@@ -26,22 +26,22 @@ func taskReviewSummaryCmd() *cobra.Command {
 	var round int
 	var file, requestID, authorModel string
 	cmd := &cobra.Command{
-		Use:   "review-summary <task-id> --round <n> --file <path|-> --request-id <id> [--author-model <model>]",
+		Use:   "review-summary <task-id> --round <n> --file <path|-> [--request-id <id>] [--author-model <model>]",
 		Short: "Record an informative summary of a settled review round",
 		Long: "Reads {\"summary\": ..., \"findings\": [{\"severity\", \"problem\", \"location\", \"fix\", \"seats\"}]} JSON from --file, or from stdin when --file is -, " +
-			"and posts it with --request-id and the optional --author-model to POST /v1/tasks/{id}/review-rounds/{round}/summaries. " +
+			"and posts it with --request-id (generated when omitted) and the optional --author-model to POST /v1/tasks/{id}/review-rounds/{round}/summaries. " +
 			"The summary changes no verdict, bounce, gate, or work order. The round must have settled, and every seat that requested changes must be cited by a finding. " +
 			"Repeating a request ID with identical content returns the recorded version.",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runTaskReviewSummary(newClient(), cmd.InOrStdin(), cmd.OutOrStdout(), args[0], round, file, requestID, authorModel)
+			return runTaskReviewSummary(newClient(), cmd.InOrStdin(), cmd.OutOrStdout(), cmd.ErrOrStderr(), args[0], round, file, requestID, authorModel)
 		},
 	}
 	cmd.Flags().IntVar(&round, "round", 0, "settled review round number (required)")
 	cmd.Flags().StringVar(&file, "file", "", "path to the {summary, findings} JSON, or - for stdin (required)")
-	cmd.Flags().StringVar(&requestID, "request-id", "", "idempotency key for this summary (required)")
+	cmd.Flags().StringVar(&requestID, "request-id", "", "idempotency key for this summary (generated when omitted)")
 	cmd.Flags().StringVar(&authorModel, "author-model", "", "self-reported model that wrote the summary")
-	for _, name := range []string{"round", "file", "request-id"} {
+	for _, name := range []string{"round", "file"} {
 		_ = cmd.MarkFlagRequired(name)
 	}
 	return cmd
@@ -79,18 +79,19 @@ func readReviewSummaryInput(stdin io.Reader, file string) (reviewSummaryFileInpu
 	return input, nil
 }
 
-func runTaskReviewSummary(c *client, stdin io.Reader, w io.Writer, taskID string, round int, file, requestID, authorModel string) error {
+func runTaskReviewSummary(c *client, stdin io.Reader, w, errOut io.Writer, taskID string, round int, file, requestID, authorModel string) error {
 	taskID = strings.TrimSpace(taskID)
 	if taskID == "" {
 		return fmt.Errorf("task ID is required")
-	}
-	if strings.TrimSpace(requestID) == "" {
-		return fmt.Errorf("--request-id is required")
 	}
 	if file == "" {
 		return fmt.Errorf("--file is required (use - for stdin)")
 	}
 	input, err := readReviewSummaryInput(stdin, file)
+	if err != nil {
+		return err
+	}
+	requestID, err = ensureRequestID(requestID, errOut)
 	if err != nil {
 		return err
 	}

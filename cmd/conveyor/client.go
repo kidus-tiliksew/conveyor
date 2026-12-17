@@ -58,21 +58,60 @@ func (c *client) createTaskWithLevel(body, repo, base string, level core.Escalat
 	return t, err
 }
 
+type taskCreateOptions struct {
+	Title         string
+	Body          string
+	Repo          string
+	Base          string
+	CrateID       string
+	Branch        string
+	Consolidation bool
+	Plan          taskIntakePlan
+	MergeApproval *bool
+	DependsOn     []string
+}
+
 // createTaskWithDependencies sends pipeline-policy intake only: the plan
 // state fields, the merge gate, and dependencies, each only when given
 // (component-runtime invariant 40). A task carries no hold (DEC-125(3)), and
 // setup selection is client-local (DEC-56(2)).
 func (c *client) createTaskWithDependencies(body, repo, base string, plan taskIntakePlan, mergeApproval *bool, dependsOn []string) (core.Task, error) {
+	return c.createTaskWithOptions(taskCreateOptions{
+		Body:          body,
+		Repo:          repo,
+		Base:          base,
+		Plan:          plan,
+		MergeApproval: mergeApproval,
+		DependsOn:     dependsOn,
+	})
+}
+
+func (c *client) createTaskWithOptions(opts taskCreateOptions) (core.Task, error) {
 	if c.token == "" {
 		return core.Task{}, fmt.Errorf("a credential is required for task creation; run `conveyor auth login`")
 	}
-	payload := map[string]any{"body": body, "repo": repo, "base_branch": base, "source": "cli"}
-	if len(dependsOn) > 0 {
-		payload["depends_on"] = dependsOn
+	payload := map[string]any{"body": opts.Body, "repo": opts.Repo, "source": "cli"}
+	if strings.TrimSpace(opts.Base) != "" {
+		payload["base_branch"] = opts.Base
 	}
-	plan.apply(payload)
-	if mergeApproval != nil {
-		payload["merge_approval"] = *mergeApproval
+	if strings.TrimSpace(opts.Title) != "" {
+		payload["title"] = opts.Title
+	}
+	if strings.TrimSpace(opts.CrateID) != "" {
+		payload["crate_id"] = opts.CrateID
+	}
+	if strings.TrimSpace(opts.Branch) != "" {
+		payload["branch"] = opts.Branch
+	}
+	if opts.Consolidation {
+		payload["consolidation"] = true
+	}
+	if len(opts.DependsOn) > 0 {
+		payload["depends_on"] = opts.DependsOn
+	}
+	opts.Plan.apply(payload)
+	if opts.MergeApproval != nil {
+		payload["merge_approval"] = *opts.MergeApproval
 	}
 	data, _ := json.Marshal(payload)
 	var task core.Task
@@ -295,6 +334,63 @@ func (c *client) reviewTask(id string, action core.InterventionAction, reasonCod
 	}
 	err := c.do(http.MethodPost, "/v1/tasks/"+id+"/review", payload, &response)
 	return response.Task, err
+}
+
+func (c *client) raiseTaskRiskTier(id, tier, reason string) (*core.TaskRisk, error) {
+	if c.token == "" {
+		return nil, fmt.Errorf("a credential is required to raise risk tier; run `conveyor auth login`")
+	}
+	payload, _ := json.Marshal(map[string]string{"tier": tier, "reason": reason})
+	var response struct {
+		TaskID string         `json:"task_id"`
+		Risk   *core.TaskRisk `json:"risk"`
+	}
+	err := c.do(http.MethodPost, "/v1/tasks/"+url.PathEscape(id)+"/risk-tier", payload, &response)
+	return response.Risk, err
+}
+
+type taskApprovalResult struct {
+	StatusCode int
+	Task       core.Task      `json:"task"`
+	Risk       *core.TaskRisk `json:"risk"`
+	Error      string         `json:"error"`
+	Message    string         `json:"message"`
+	Recorded   bool           `json:"recorded"`
+}
+
+func (c *client) postTaskApproval(path string, body any) (taskApprovalResult, error) {
+	if c.token == "" {
+		return taskApprovalResult{}, fmt.Errorf("a credential is required for approval actions; run `conveyor auth login`")
+	}
+	payload, err := json.Marshal(body)
+	if err != nil {
+		return taskApprovalResult{}, err
+	}
+	resp, err := c.send(http.MethodPost, path, payload, nil)
+	if err != nil {
+		return taskApprovalResult{}, err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return taskApprovalResult{}, err
+	}
+	var result taskApprovalResult
+	if len(bytes.TrimSpace(data)) > 0 {
+		if err := json.Unmarshal(data, &result); err != nil {
+			return taskApprovalResult{}, fmt.Errorf("decode approval response: %w", err)
+		}
+	}
+	result.StatusCode = resp.StatusCode
+	return result, nil
+}
+
+func (c *client) approveTaskHead(id, headSHA string) (taskApprovalResult, error) {
+	return c.postTaskApproval("/v1/tasks/"+url.PathEscape(id)+"/approvals", map[string]string{"head_sha": headSHA})
+}
+
+func (c *client) waiveTaskAuthorApproval(id, headSHA, reason string) (taskApprovalResult, error) {
+	return c.postTaskApproval("/v1/tasks/"+url.PathEscape(id)+"/approvals/waive-author", map[string]string{"head_sha": headSHA, "reason": reason})
 }
 
 func (c *client) requestTaskChanges(id, feedback string) (core.Task, error) {

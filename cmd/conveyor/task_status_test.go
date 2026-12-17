@@ -103,8 +103,8 @@ func TestTaskStatusChoiceEquivalents(t *testing.T) {
 	}{
 		{"approve", "POST", taskPath + "/review", "cli: conveyor task approve " + task},
 		{"redirect", "POST", taskPath + "/review", "cli: conveyor task redirect " + task + " --reason changes-requested -m <direction>"},
-		{"approve_revision", "POST", taskPath + "/review", "cli: conveyor task redirect " + task + " --reason plan-revision-approved -m <comment>"},
-		{"decline", "POST", taskPath + "/review", "cli: conveyor task redirect " + task + " --reason plan-revision-declined -m <direction>"},
+		{"approve_revision", "POST", taskPath + "/review", "cli: conveyor task plan-revision approve " + task},
+		{"decline", "POST", taskPath + "/review", "cli: conveyor task plan-revision decline " + task + " -m <direction>"},
 		{"reject", "POST", taskPath + "/review", "no CLI command; use the dashboard: POST " + taskPath + "/review"},
 		{"request_changes", "POST", taskPath + "/request-changes", "cli: conveyor task request-changes " + task},
 		{"merge", "POST", taskPath + "/merge", "cli: conveyor task merge " + task},
@@ -144,6 +144,19 @@ func TestTaskStatusChoiceEquivalents(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("plan_revision reject prints plan-revision reject command", func(t *testing.T) {
+		action := nextActionView{
+			Label: "L", Actor: "operator", Kind: "k", Summary: "S",
+			Details: nextActionDetails{GateKind: "plan_revision"},
+			Choices: []nextActionChoice{{ID: "reject", Label: "Reject", Effect: "Reject.", Method: "POST", Path: taskPath + "/review", Allowed: true}},
+		}
+		var out bytes.Buffer
+		_ = writeTaskStatus(&out, task, action)
+		if !strings.Contains(out.String(), "cli: conveyor task plan-revision reject "+task+"\n") {
+			t.Fatalf("output:\n%s", out.String())
+		}
+	})
 
 	t.Run("redispatch without current order prints the route", func(t *testing.T) {
 		action := nextActionView{Choices: []nextActionChoice{{ID: "redispatch", Method: "POST", Path: taskPath + "/redispatch", Allowed: true}}}

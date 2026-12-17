@@ -119,8 +119,11 @@ func validateSetupChangeRequest(request SetupChangeRequest) error {
 	if request.Policy == nil {
 		return Refusef("a frozen-policy change is required")
 	}
-	if request.TaskID == "" || request.RequestID == "" || request.Reason == "" {
-		return Refusef("task, request_id, and nonblank reason are required")
+	if request.TaskID == "" || request.RequestID == "" {
+		return Refusef("task and request_id are required")
+	}
+	if request.Policy.PlanState == nil && request.Reason == "" {
+		return Refusef("nonblank reason is required unless plan_state is the change")
 	}
 	return request.Policy.Validate()
 }

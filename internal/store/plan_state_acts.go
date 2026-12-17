@@ -277,8 +277,8 @@ func PrepareAttachPlanRequest(request AttachPlanRequest) (AttachPlanRequest, err
 	request.Reason = strings.TrimSpace(request.Reason)
 	request.Plan = strings.TrimSpace(request.Plan)
 	request.BaseCommit = strings.TrimSpace(request.BaseCommit)
-	if request.TaskID == "" || request.RequestID == "" || request.Reason == "" {
-		return request, Refusef("task, request_id, and nonblank reason are required")
+	if request.TaskID == "" || request.RequestID == "" {
+		return request, Refusef("task and request_id are required")
 	}
 	if request.Plan == "" {
 		return request, Refusef("plan is required")

@@ -219,11 +219,9 @@ func TestTaskAttachPlanPostsPlan(t *testing.T) {
 
 // component-runtime invariant 41: a blank reason is refused before any
 // request, and a server refusal exits non-zero.
-func TestTaskPlanCommandsRefuseBlankReasonAndSurfaceRefusals(t *testing.T) {
+func TestTaskPlanCommandsRefuseInvalidInputAndSurfaceRefusals(t *testing.T) {
 	planPath := writeTaskPlanFile(t, cliPlan)
 	for name, args := range map[string][]string{
-		"plan-state":          {"task", "plan-state", "task-1", "needed", "--reason", "  "},
-		"attach-plan":         {"task", "attach-plan", "task-1", "--plan-file", planPath, "--reason", ""},
 		"plan-state value":    {"task", "plan-state", "task-1", "awaiting_approval", "--reason", "r"},
 		"attach without file": {"task", "attach-plan", "task-1", "--reason", "r"},
 	} {
@@ -234,6 +232,21 @@ func TestTaskPlanCommandsRefuseBlankReasonAndSurfaceRefusals(t *testing.T) {
 			}
 			if requests := capture.all(); len(requests) != 0 {
 				t.Fatalf("requests = %+v, want none", requests)
+			}
+		})
+	}
+	for name, args := range map[string][]string{
+		"plan-state without reason":  {"task", "plan-state", "task-1", "needed"},
+		"attach-plan without reason": {"task", "attach-plan", "task-1", "--plan-file", planPath},
+	} {
+		t.Run(name, func(t *testing.T) {
+			capture := planCaptureServer(t, http.StatusOK, map[string]string{"request_id": "x"})
+			if _, err := runTaskRoot(t, "", args...); err != nil {
+				t.Fatalf("omitted reason failed: %v", err)
+			}
+			requests := capture.all()
+			if len(requests) != 1 || requests[0].Body["reason"] != "" {
+				t.Fatalf("requests = %+v", requests)
 			}
 		})
 	}

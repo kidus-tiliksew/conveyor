@@ -605,7 +605,6 @@ func TestOrderRetireRefusesBeforePosting(t *testing.T) {
 		// names its state in the refusal.
 		{"terminal state", "o-cancelled", "obsolete", "work order o-cancelled is cancelled; only queued or stale orders can be retired"},
 		{"missing", "o-missing", "obsolete", "work order o-missing not found"},
-		{"blank reason", "o-queued", "  ", "--reason is required"},
 		{"blank id", " ", "obsolete", "order ID is required"},
 	} {
 		err := runOrderRetire(c, io.Discard, tc.id, tc.reason, "", false)

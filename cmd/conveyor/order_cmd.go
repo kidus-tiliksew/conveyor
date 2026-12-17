@@ -203,7 +203,7 @@ func orderRetireCmd() *cobra.Command {
 	var reason, requestID string
 	asJSON := false
 	cmd := &cobra.Command{
-		Use:   "retire <order-id> --reason <text>",
+		Use:   "retire <order-id> [--reason <text>]",
 		Short: "Retire a queued or stale work order, except a review seat",
 		Long:  "Reads the order from GET /v1/work-orders and, when it is queued or stale and not a review seat, posts {reason, request_id} to POST /v1/work-orders/{id}/preempt, which retires it to cancelled. A claimed order is refused before anything is sent; stop its attempt with operator preemption instead. The request ID is generated when omitted and is also sent as X-Request-Id and X-Idempotency-Key.",
 		Args:  cobra.ExactArgs(1),
@@ -211,10 +211,24 @@ func orderRetireCmd() *cobra.Command {
 			return runOrderRetire(newClient(), cmd.OutOrStdout(), args[0], reason, requestID, asJSON)
 		},
 	}
-	cmd.Flags().StringVar(&reason, "reason", "", "why the order is retired (required)")
+	cmd.Flags().StringVar(&reason, "reason", "", "why the order is retired")
 	cmd.Flags().StringVar(&requestID, "request-id", "", "idempotency key (generated when omitted)")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "print the server body verbatim")
 	return cmd
+}
+
+func ensureRequestID(given string, errOut io.Writer) (string, error) {
+	if given = strings.TrimSpace(given); given != "" {
+		return given, nil
+	}
+	id, err := orderRequestID("")
+	if err != nil {
+		return "", err
+	}
+	if errOut != nil {
+		fmt.Fprintf(errOut, "using request_id %s (retry with --request-id %s if interrupted)\n", id, id)
+	}
+	return id, nil
 }
 
 func orderRequestID(given string) (string, error) {
@@ -371,9 +385,6 @@ func runOrderRetire(c *client, w io.Writer, orderID, reason, requestID string, a
 	orderID = strings.TrimSpace(orderID)
 	if orderID == "" {
 		return fmt.Errorf("order ID is required")
-	}
-	if strings.TrimSpace(reason) == "" {
-		return fmt.Errorf("--reason is required")
 	}
 	order, found, err := resolveWorkOrder(c, orderID)
 	if err != nil {

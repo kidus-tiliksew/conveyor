@@ -115,13 +115,11 @@ func TestTaskReviewSummary(t *testing.T) {
 		args  []string
 		want  string
 	}{
-		"unreadable file":  {"", []string{"task-3", "--round", "1", "--file", filepath.Join(t.TempDir(), "missing.json"), "--request-id", "r"}, "read review summary input"},
-		"malformed json":   {`{"summary":`, []string{"task-3", "--round", "1", "--file", "-", "--request-id", "r"}, "one {summary, findings} JSON object"},
-		"unknown field":    {`{"summary":"s","findings":[],"task_id":"x"}`, []string{"task-3", "--round", "1", "--file", "-", "--request-id", "r"}, "unknown field"},
-		"trailing value":   {`{"summary":"s"} {}`, []string{"task-3", "--round", "1", "--file", "-", "--request-id", "r"}, "one {summary, findings} JSON object"},
-		"missing request":  {`{"summary":"s"}`, []string{"task-3", "--round", "1", "--file", "-"}, "request-id"},
-		"missing round":    {`{"summary":"s"}`, []string{"task-3", "--file", "-", "--request-id", "r"}, "round"},
-		"blank request id": {`{"summary":"s"}`, []string{"task-3", "--round", "1", "--file", "-", "--request-id", " "}, "--request-id is required"},
+		"unreadable file": {"", []string{"task-3", "--round", "1", "--file", filepath.Join(t.TempDir(), "missing.json"), "--request-id", "r"}, "read review summary input"},
+		"malformed json":  {`{"summary":`, []string{"task-3", "--round", "1", "--file", "-", "--request-id", "r"}, "one {summary, findings} JSON object"},
+		"unknown field":   {`{"summary":"s","findings":[],"task_id":"x"}`, []string{"task-3", "--round", "1", "--file", "-", "--request-id", "r"}, "unknown field"},
+		"trailing value":  {`{"summary":"s"} {}`, []string{"task-3", "--round", "1", "--file", "-", "--request-id", "r"}, "one {summary, findings} JSON object"},
+		"missing round":   {`{"summary":"s"}`, []string{"task-3", "--file", "-", "--request-id", "r"}, "round"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err, calls := runTaskReviewSummaryCommand(t, tc.stdin, tc.args, createdSummary)

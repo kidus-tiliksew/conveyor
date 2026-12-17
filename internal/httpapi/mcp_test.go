@@ -734,7 +734,85 @@ func TestMCPAddTaskDependencyRunsUnderAPersonsCredential(t *testing.T) {
 	if err != nil || !result.(store.DependencyAdditionResult).Added {
 		t.Fatalf("human result=%+v err=%v", result, err)
 	}
+	noReasonArgs := map[string]any{
+		"workspace_id": "demo", "task_id": "mcp-link-dependent", "depends_on_task_id": "mcp-link-dependency",
+		"request_id": "mcp-link-request-no-reason",
+	}
+	noReasonResult, err := server.callMCPTool(humanRequest, "add_task_dependency", noReasonArgs)
+	if err != nil || noReasonResult.(store.DependencyAdditionResult).RequestID != "mcp-link-request-no-reason" {
+		t.Fatalf("noReasonResult=%+v err=%v", noReasonResult, err)
+	}
 
+}
+
+func TestMCPCreateTaskBranchAndConsolidation(t *testing.T) {
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
+	st := store.NewMemory()
+	crates := st.(store.CrateStore)
+	crateBranch := "crate/mcp"
+	crate, err := crates.CreateCrate(ctx, store.CrateInput{Name: "MCP Crate", Branch: &crateBranch})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := NewServer(st)
+	server.Workspace, server.Repos = "demo", []string{"conveyor"}
+	server.ConfigProvider = func(context.Context) (*config.Config, error) {
+		return &config.Config{Workspace: "demo", Repos: []config.Repo{{Name: "conveyor", Base: "develop"}}}, nil
+	}
+	server.GenerateTaskTitle = func(context.Context, core.Task) (string, error) {
+		return "Generated title", nil
+	}
+	req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+	req = req.WithContext(withCredentialActor(req.Context(), core.AuthenticatedCredential{ID: "pat", OwnerUserID: "operator", Kind: core.CredentialUser}))
+
+	// Omitted base_branch resolves to repo base ("develop") when not in a crate.
+	res, err := server.callMCPTool(req, "create_task", map[string]any{
+		"workspace_id": "demo", "body": "custom branch", "repo": "conveyor",
+		"branch": "feat/mcp-custom", "idempotency_key": "mcp-b-1",
+	})
+	if err != nil {
+		t.Fatalf("create_task custom branch: %v", err)
+	}
+	created := res.(map[string]any)["task"].(core.Task)
+	if created.Branch != "feat/mcp-custom" || created.BaseBranch != "develop" {
+		t.Fatalf("created = %+v", created)
+	}
+
+	// Consolidation task in crate defaults branch to crate branch ("crate/mcp") and base_branch to repo base ("develop").
+	res, err = server.callMCPTool(req, "create_task", map[string]any{
+		"workspace_id": "demo", "body": "consolidate", "repo": "conveyor",
+		"crate_id": crate.ID, "consolidation": true, "idempotency_key": "mcp-b-2",
+	})
+	if err != nil {
+		t.Fatalf("create_task consolidation: %v", err)
+	}
+	consolidated := res.(map[string]any)["task"].(core.Task)
+	if consolidated.Branch != "crate/mcp" || consolidated.BaseBranch != "develop" {
+		t.Fatalf("consolidated = %+v", consolidated)
+	}
+	updatedCrate, err := crates.GetCrate(ctx, crate.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updatedCrate.ConsolidationTaskID == nil || *updatedCrate.ConsolidationTaskID != consolidated.ID {
+		t.Fatalf("crate consolidation_task_id = %v, want %q", updatedCrate.ConsolidationTaskID, consolidated.ID)
+	}
+
+	// Invalid branch / consolidation types are refused with their error codes.
+	for name, args := range map[string]map[string]any{
+		"null branch":          {"workspace_id": "demo", "body": "b", "repo": "conveyor", "branch": nil, "idempotency_key": "mcp-b-3"},
+		"invalid branch":       {"workspace_id": "demo", "body": "b", "repo": "conveyor", "branch": "HEAD", "idempotency_key": "mcp-b-4"},
+		"null consolidation":   {"workspace_id": "demo", "body": "b", "repo": "conveyor", "consolidation": nil, "idempotency_key": "mcp-b-5"},
+		"consolidation no crt": {"workspace_id": "demo", "body": "b", "repo": "conveyor", "consolidation": true, "idempotency_key": "mcp-b-6"},
+	} {
+		if _, err := server.callMCPTool(req, "create_task", args); err == nil {
+			t.Fatalf("%s: expected error", name)
+		} else if strings.Contains(name, "branch") && !strings.Contains(err.Error(), "invalid_branch") {
+			t.Fatalf("%s: err=%v, want invalid_branch", name, err)
+		} else if strings.Contains(name, "consolidation") && !strings.Contains(err.Error(), "invalid_consolidation") {
+			t.Fatalf("%s: err=%v, want invalid_consolidation", name, err)
+		}
+	}
 }
 
 func TestMCPAttachTaskBranchRunsUnderAPersonsCredential(t *testing.T) {
