@@ -133,9 +133,9 @@ func TestTaskPolicyOverridesValidationAndPlan(t *testing.T) {
 		{name: "refresh_review full", policy: TaskPolicyChange{RefreshReview: strPtr("full")}, only: true, noMove: true},
 		{name: "refresh_review invalid", policy: TaskPolicyChange{RefreshReview: strPtr("none")}, fail: "refresh_review must be delta or full"},
 		{name: "review_min_seats valid", policy: TaskPolicyChange{ReviewMinSeats: intPtr(3)}, only: true, noMove: true},
-		{name: "review_min_seats max", policy: TaskPolicyChange{ReviewMinSeats: intPtr(MaxReviewSeatCount)}, only: true, noMove: true},
-		{name: "review_min_seats zero", policy: TaskPolicyChange{ReviewMinSeats: intPtr(0)}, fail: fmt.Sprintf("review_min_seats must be an integer from 1 to %d", MaxReviewSeatCount)},
-		{name: "review_min_seats above max", policy: TaskPolicyChange{ReviewMinSeats: intPtr(MaxReviewSeatCount + 1)}, fail: fmt.Sprintf("review_min_seats must be an integer from 1 to %d", MaxReviewSeatCount)},
+		{name: "review_min_seats max", policy: TaskPolicyChange{ReviewMinSeats: intPtr(MaxPolicyReviewMinSeats)}, only: true, noMove: true},
+		{name: "review_min_seats zero", policy: TaskPolicyChange{ReviewMinSeats: intPtr(0)}, fail: fmt.Sprintf("review_min_seats must be an integer from 1 to %d", MaxPolicyReviewMinSeats)},
+		{name: "review_min_seats above max", policy: TaskPolicyChange{ReviewMinSeats: intPtr(MaxPolicyReviewMinSeats + 1)}, fail: fmt.Sprintf("review_min_seats must be an integer from 1 to %d", MaxPolicyReviewMinSeats)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := tc.policy.Validate()

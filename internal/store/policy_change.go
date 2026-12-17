@@ -9,6 +9,10 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 )
 
+// MaxPolicyReviewMinSeats caps review_min_seats overrides to a practical seat
+// count for JSON {}-per-seat serialization in SetupContract.Review.Seats.
+const MaxPolicyReviewMinSeats = 100
+
 // TaskPolicyChange contains only the explicit, audited frozen-policy exception
 // admitted by DEC-47 and DEC-43 (component-task-lifecycle). An absent
 // ReviewDistinctModels or LaterRoundReview leaves the stored replay identity
@@ -77,8 +81,8 @@ func (p TaskPolicyChange) Validate() error {
 	if p.RefreshReview != nil && !config.ValidWorkspaceRefreshReview(*p.RefreshReview) {
 		return fmt.Errorf("refresh_review must be delta or full")
 	}
-	if p.ReviewMinSeats != nil && (*p.ReviewMinSeats < 1 || *p.ReviewMinSeats > MaxReviewSeatCount) {
-		return fmt.Errorf("review_min_seats must be an integer from 1 to %d", MaxReviewSeatCount)
+	if p.ReviewMinSeats != nil && (*p.ReviewMinSeats < 1 || *p.ReviewMinSeats > MaxPolicyReviewMinSeats) {
+		return fmt.Errorf("review_min_seats must be an integer from 1 to %d", MaxPolicyReviewMinSeats)
 	}
 	for stage, value := range p.StageTimeouts {
 		if stage != "verify" {

@@ -2,6 +2,7 @@ package storetest
 
 import (
 	"encoding/json"
+	"reflect"
 	"testing"
 	"time"
 
@@ -610,6 +611,32 @@ func runFrozenPolicyOverrides(t *testing.T, x Fixture) {
 		MaxBounces:        3,
 	}))
 
+	beforeOrders, err := st.ListTaskWorkOrders(ctx, withVerdict.ID)
+	requireOK(t, err)
+	if len(beforeOrders) != 2 {
+		t.Fatalf("expected 2 orders before review_min_seats override, got %+v", beforeOrders)
+	}
+	beforeByID := map[string]core.WorkOrder{}
+	for _, o := range beforeOrders {
+		beforeByID[o.ID] = o
+	}
+	beforeSeat1, ok1 := beforeByID[verdictSeat1ID]
+	beforeSeat2, ok2 := beforeByID[verdictSeat2ID]
+	if !ok1 || !ok2 || beforeSeat1.State != core.WorkOrderCompleted || beforeSeat2.State != core.WorkOrderQueued {
+		t.Fatalf("unexpected pre-override order states: %+v", beforeOrders)
+	}
+	beforeEvents, err := st.ListEvents(ctx, withVerdict.ID)
+	requireOK(t, err)
+	var beforeAccepted []core.Event
+	for _, ev := range beforeEvents {
+		if ev.Kind == "review.accepted" {
+			beforeAccepted = append(beforeAccepted, ev)
+		}
+	}
+	if len(beforeAccepted) != 1 {
+		t.Fatalf("expected 1 review.accepted event before override, got %d", len(beforeAccepted))
+	}
+
 	raisedSeats := 3
 	_, err = taskops.ExecuteSetupChange(ctx, st, withVerdict.ID, func(l taskops.TaskLease) (store.SetupChangeResult, error) {
 		return st.ChangeTaskPolicyCommand(ctx, l, store.SetupChangeRequest{
@@ -630,8 +657,19 @@ func runFrozenPolicyOverrides(t *testing.T, x Fixture) {
 	for _, o := range verdictOrders {
 		byID[o.ID] = o
 	}
-	if byID[verdictSeat1ID].State != core.WorkOrderSubmitted || byID[verdictSeat1ID].HeadSHA != "head-sha-1" || byID[verdictSeat2ID].State != core.WorkOrderQueued {
-		t.Fatalf("in-flight round orders mutated after review_min_seats override: %+v", verdictOrders)
+	if !reflect.DeepEqual(byID[verdictSeat1ID], beforeSeat1) || !reflect.DeepEqual(byID[verdictSeat2ID], beforeSeat2) {
+		t.Fatalf("in-flight round orders mutated after review_min_seats override:\nbefore=%+v\nafter=%+v", beforeOrders, verdictOrders)
+	}
+	afterEvents, err := st.ListEvents(ctx, withVerdict.ID)
+	requireOK(t, err)
+	var afterAccepted []core.Event
+	for _, ev := range afterEvents {
+		if ev.Kind == "review.accepted" {
+			afterAccepted = append(afterAccepted, ev)
+		}
+	}
+	if !reflect.DeepEqual(afterAccepted, beforeAccepted) {
+		t.Fatalf("recorded review.accepted verdict mutated after override:\nbefore=%+v\nafter=%+v", beforeAccepted, afterAccepted)
 	}
 	withVerdictUpdated, err := st.GetTask(ctx, withVerdict.ID)
 	requireOK(t, err)
