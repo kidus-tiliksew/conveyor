@@ -573,4 +573,69 @@ func runFrozenPolicyOverrides(t *testing.T, x Fixture) {
 	if round2.SeatCount != 3 || round2.Source != store.ReviewSeatSourceMinimum {
 		t.Fatalf("round 2 resolution = %+v, want seat_count=3 source=minimum", round2)
 	}
+
+	// (d) Overriding review_min_seats on an in-flight review round that already
+	// has a submitted verdict succeeds and preserves the submitted verdict.
+	withVerdict := core.Task{
+		ID:            core.NewTaskID(),
+		Workspace:     x.Workspace,
+		Repo:          "conveyor",
+		State:         core.TaskRunning,
+		NextStage:     core.StageReview,
+		SetupContract: config.PolicyContract{MaxBounces: 3, RefreshReview: config.RefreshReviewDelta, Review: config.ReviewPanel{Seats: make([]config.ReviewSeat, 2)}, StageTimeouts: config.PolicyStageTimeouts{Review: "1h"}},
+		CreatedAt:     time.Now().UTC(),
+	}
+	requireOK(t, st.CreateTask(ctx, withVerdict))
+	verdictSeat1ID := withVerdict.ID + "-review-1-seat-1"
+	verdictSeat2ID := withVerdict.ID + "-review-1-seat-2"
+	for i, seatID := range []string{verdictSeat1ID, verdictSeat2ID} {
+		requireOK(t, st.CreateJob(ctx, core.Job{ID: seatID, TaskID: withVerdict.ID, Stage: core.StageReview, State: core.JobPending}))
+		requireOK(t, For(st).CreateWorkOrder(ctx, core.WorkOrder{ID: seatID, TaskID: withVerdict.ID, JobID: seatID, Stage: core.StageReview, ReviewRound: 1, ReviewSeat: i + 1}))
+	}
+	_, err = For(st).ClaimWorkOrder(ctx, verdictSeat1ID, core.WorkOrderClaim{SessionID: "reviewer-verdict", ClientToken: "tok-verdict", ClaimantID: core.TaskRunClaimantID("usr-rev"), OwnerUserID: "usr-rev", Lease: time.Minute})
+	requireOK(t, err)
+	requireOK(t, taskops.New(st).AcceptReviewDecision(ctx, core.ReviewDecision{
+		TaskID:            withVerdict.ID,
+		JobID:             verdictSeat1ID,
+		ReviewWorkOrderID: verdictSeat1ID,
+		ReviewRound:       1,
+		ReviewSeat:        1,
+		ClaimSession:      "reviewer-verdict",
+		Verdict:           "approve",
+		ReasonCode:        "verified",
+		Summary:           "looks good",
+		HeadSHA:           "head-sha-1",
+		ReviewedCommitSHA: "head-sha-1",
+		PolicyVersion:     1,
+		MaxBounces:        3,
+	}))
+
+	raisedSeats := 3
+	_, err = taskops.ExecuteSetupChange(ctx, st, withVerdict.ID, func(l taskops.TaskLease) (store.SetupChangeResult, error) {
+		return st.ChangeTaskPolicyCommand(ctx, l, store.SetupChangeRequest{
+			TaskID:    withVerdict.ID,
+			RequestID: core.NewTaskID(),
+			Reason:    "raise seat minimum after submitted verdict",
+			Policy:    &store.TaskPolicyChange{ReviewMinSeats: &raisedSeats},
+		})
+	})
+	requireOK(t, err)
+
+	verdictOrders, err := st.ListTaskWorkOrders(ctx, withVerdict.ID)
+	requireOK(t, err)
+	if len(verdictOrders) != 2 {
+		t.Fatalf("expected 2 orders in round 1 after review_min_seats override, got %+v", verdictOrders)
+	}
+	byID := map[string]core.WorkOrder{}
+	for _, o := range verdictOrders {
+		byID[o.ID] = o
+	}
+	if byID[verdictSeat1ID].State != core.WorkOrderSubmitted || byID[verdictSeat1ID].HeadSHA != "head-sha-1" || byID[verdictSeat2ID].State != core.WorkOrderQueued {
+		t.Fatalf("in-flight round orders mutated after review_min_seats override: %+v", verdictOrders)
+	}
+	withVerdictUpdated, err := st.GetTask(ctx, withVerdict.ID)
+	requireOK(t, err)
+	if len(withVerdictUpdated.SetupContract.Review.Seats) != 3 {
+		t.Fatalf("expected updated review_min_seats=3, got %d", len(withVerdictUpdated.SetupContract.Review.Seats))
+	}
 }

@@ -77,8 +77,8 @@ func (p TaskPolicyChange) Validate() error {
 	if p.RefreshReview != nil && !config.ValidWorkspaceRefreshReview(*p.RefreshReview) {
 		return fmt.Errorf("refresh_review must be delta or full")
 	}
-	if p.ReviewMinSeats != nil && *p.ReviewMinSeats < 1 {
-		return fmt.Errorf("review_min_seats must be at least 1")
+	if p.ReviewMinSeats != nil && (*p.ReviewMinSeats < 1 || *p.ReviewMinSeats > MaxReviewSeatCount) {
+		return fmt.Errorf("review_min_seats must be an integer from 1 to %d", MaxReviewSeatCount)
 	}
 	for stage, value := range p.StageTimeouts {
 		if stage != "verify" {

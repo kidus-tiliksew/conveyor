@@ -2,6 +2,7 @@ package store
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -132,7 +133,9 @@ func TestTaskPolicyOverridesValidationAndPlan(t *testing.T) {
 		{name: "refresh_review full", policy: TaskPolicyChange{RefreshReview: strPtr("full")}, only: true, noMove: true},
 		{name: "refresh_review invalid", policy: TaskPolicyChange{RefreshReview: strPtr("none")}, fail: "refresh_review must be delta or full"},
 		{name: "review_min_seats valid", policy: TaskPolicyChange{ReviewMinSeats: intPtr(3)}, only: true, noMove: true},
-		{name: "review_min_seats zero", policy: TaskPolicyChange{ReviewMinSeats: intPtr(0)}, fail: "review_min_seats must be at least 1"},
+		{name: "review_min_seats max", policy: TaskPolicyChange{ReviewMinSeats: intPtr(MaxReviewSeatCount)}, only: true, noMove: true},
+		{name: "review_min_seats zero", policy: TaskPolicyChange{ReviewMinSeats: intPtr(0)}, fail: fmt.Sprintf("review_min_seats must be an integer from 1 to %d", MaxReviewSeatCount)},
+		{name: "review_min_seats above max", policy: TaskPolicyChange{ReviewMinSeats: intPtr(MaxReviewSeatCount + 1)}, fail: fmt.Sprintf("review_min_seats must be an integer from 1 to %d", MaxReviewSeatCount)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := tc.policy.Validate()
@@ -176,6 +179,20 @@ func TestTaskPolicyOverridesValidationAndPlan(t *testing.T) {
 	}
 	if planned.ReviewTransition != "policy_only" || len(planned.NewWorkOrders) != 0 {
 		t.Fatalf("planned=%+v", planned)
+	}
+
+	submitted := core.WorkOrder{ID: task.ID + "-review-1-seat-1", TaskID: task.ID, Stage: core.StageReview, State: core.WorkOrderSubmitted, ReviewRound: 1, ReviewSeat: 1}
+	plannedWithVerdict, err := PlanTaskPolicyChange(task, []core.WorkOrder{submitted}, SetupChangeRequest{
+		TaskID:    task.ID,
+		RequestID: "req-submitted-verdict",
+		Reason:    "raise seat minimum during round with submitted verdict",
+		Policy:    &TaskPolicyChange{ReviewMinSeats: intPtr(3)},
+	}, PolicyHandoffSeatInputs{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plannedWithVerdict.Setup.Review.Seats) != 3 || plannedWithVerdict.ReviewTransition != "policy_only" || len(plannedWithVerdict.NewWorkOrders)+len(plannedWithVerdict.WorkOrderUpdates)+len(plannedWithVerdict.SupersedeWorkOrderIDs) != 0 {
+		t.Fatalf("plannedWithVerdict=%+v", plannedWithVerdict)
 	}
 
 	unfrozen := core.Task{

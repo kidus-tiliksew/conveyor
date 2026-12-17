@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -206,6 +207,9 @@ func TestTaskPolicyOverridesHTTP(t *testing.T) {
 	}
 	if rec := post(`{"review_min_seats":0,"reason":"bad","request_id":"r0b"}`); rec.Code != http.StatusBadRequest {
 		t.Fatalf("review_min_seats=0: %d %s", rec.Code, rec.Body)
+	}
+	if rec := post(fmt.Sprintf(`{"review_min_seats":%d,"reason":"bad","request_id":"r0d"}`, store.MaxReviewSeatCount+1)); rec.Code != http.StatusBadRequest {
+		t.Fatalf("review_min_seats=MaxReviewSeatCount+1: %d %s", rec.Code, rec.Body)
 	}
 	if rec := post(`{"refresh_review":"none","reason":"bad","request_id":"r0c"}`); rec.Code != http.StatusBadRequest {
 		t.Fatalf("refresh_review=none: %d %s", rec.Code, rec.Body)
