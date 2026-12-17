@@ -83,7 +83,6 @@ const TAB_SLICES: Record<Exclude<TabId, 'members' | 'environments'>, (document: 
       document.review,
       document.later_round_review ?? 'delta',
       document.refresh_review ?? 'delta',
-      document.advisory_polish_skip_review ?? false,
       execution,
       document.risk_policy ?? null,
     ]
@@ -1077,20 +1076,6 @@ function PolicyTab({
                 <p className="text-xs text-faint">
                   Refuse a review seat claim that repeats the name another seat of the round reports. Names are
                   self-reported and never verified. New tasks only.
-                </p>
-              </div>
-            </div>
-            <div className="flex items-center gap-3">
-              <Switch
-                aria-label="Skip refresh review on polish"
-                checked={draft.advisory_polish_skip_review ?? false}
-                onChange={(checked) => update({ advisory_polish_skip_review: checked })}
-              />
-              <div>
-                <p className="text-sm font-medium">Skip refresh review on polish</p>
-                <p className="text-xs text-faint">
-                  Allow an approved task's polish push to skip a refresh review when the workspace policy permits it.
-                  New tasks only.
                 </p>
               </div>
             </div>

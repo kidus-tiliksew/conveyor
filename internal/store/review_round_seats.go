@@ -103,6 +103,10 @@ type ReviewRoundSeatInputs struct {
 	// submission admitted DeclaredSeatCount (RiskSeatCountAtSubmission), and
 	// 0 for a task that does not enforce.
 	DeclaredRiskSeatCount int
+	// MinimumRaisedAfterDeclaration is true when DeclaredSeatCount met the
+	// minimum when the implementation order submitted, and a later
+	// task.setup.changed raised the minimum above DeclaredSeatCount.
+	MinimumRaisedAfterDeclaration bool
 }
 
 // ReviewRoundSeatResolution is the resolved seat count of one new round and
@@ -219,11 +223,11 @@ func ResolveReviewRoundSeats(in ReviewRoundSeatInputs) ReviewRoundSeatResolution
 	// rating's agent reviews now exceed opens the tier's count with source
 	// risk (component-review invariants 2 and 7; req-review-gates-evidence
 	// AC-2.3; req-risk-based-review AC-5.10, AC-7.1).
-	case in.ImplementationWorkOrderID != "" && in.DeclaredSeatCount != nil && !in.DeclarationConsumed && riskRaisedAboveDeclaration(in, minimum, floor):
+	case in.ImplementationWorkOrderID != "" && in.DeclaredSeatCount != nil && !in.DeclarationConsumed && !in.MinimumRaisedAfterDeclaration && riskRaisedAboveDeclaration(in, minimum, floor):
 		result.SeatCount, result.Source = in.RiskSeatCount, ReviewSeatSourceRisk
 	// Every other declaration below the floor resolves as declared, and the
 	// round-building command refuses it (AC-2.3, AC-2.6).
-	case in.ImplementationWorkOrderID != "" && in.DeclaredSeatCount != nil && !in.DeclarationConsumed:
+	case in.ImplementationWorkOrderID != "" && in.DeclaredSeatCount != nil && !in.DeclarationConsumed && !in.MinimumRaisedAfterDeclaration:
 		result.SeatCount, result.Source = *in.DeclaredSeatCount, ReviewSeatSourceDeclared
 	// The tier names the source only when it raises the floor above the
 	// minimum and the planned count; a tie keeps the planned or minimum
@@ -271,6 +275,9 @@ func ReviewRoundSeatInputsFor(minimum, round int, orders []core.WorkOrder, event
 		in.ImplementationWorkOrderID = implementation.ID
 		in.DeclaredSeatCount = copySeatCount(implementation.DeclaredReviewSeats)
 		in.ImplementationHeadSHA = implementation.HeadSHA
+		if in.DeclaredSeatCount != nil {
+			in.MinimumRaisedAfterDeclaration = minimumRaisedAfterSubmission(minimum, *in.DeclaredSeatCount, implementation, events)
+		}
 	}
 	recorded := map[int]ReviewRoundSeats{}
 	for _, record := range records {
@@ -303,6 +310,40 @@ func ReviewRoundSeatInputsFor(minimum, round int, orders []core.WorkOrder, event
 		}
 	}
 	return in
+}
+
+func minimumRaisedAfterSubmission(currentMinimum, declared int, implementation *core.WorkOrder, events []core.Event) bool {
+	if currentMinimum <= declared {
+		return false
+	}
+	submittedAt := implementation.UpdatedAt
+	if submittedAt.IsZero() {
+		submittedAt = implementation.CreatedAt
+	}
+	hasMinAtSubmission := false
+	minAtSubmission := 0
+	for _, event := range events {
+		if event.Kind != "task.setup.changed" {
+			continue
+		}
+		if !submittedAt.IsZero() && !event.At.IsZero() && event.At.Before(submittedAt) {
+			continue
+		}
+		var payload struct {
+			PreviousSetup config.PolicyContract `json:"previous_setup"`
+			NewSetup      config.PolicyContract `json:"new_setup"`
+		}
+		if json.Unmarshal(event.Payload, &payload) != nil {
+			continue
+		}
+		prevMin := ReviewSeatMinimum(payload.PreviousSetup, 0)
+		newMin := ReviewSeatMinimum(payload.NewSetup, 0)
+		if newMin > prevMin && !hasMinAtSubmission {
+			minAtSubmission = prevMin
+			hasMinAtSubmission = true
+		}
+	}
+	return hasMinAtSubmission && declared >= minAtSubmission
 }
 
 // ReviewRoundSeatReader is the public read surface the resolution inputs come

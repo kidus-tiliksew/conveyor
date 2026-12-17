@@ -473,4 +473,104 @@ func runFrozenPolicyOverrides(t *testing.T, x Fixture) {
 	if _, err := apply(conflict); err == nil {
 		t.Fatal("conflicting policy override replay succeeded, want error")
 	}
+
+	// (a) Verify task.setup.changed audit record carries reason, previous_setup, and new_setup.
+	events, err := st.ListCompactEvents(ctx, task.ID)
+	requireOK(t, err)
+	var setupEvent *core.Event
+	for i := range events {
+		if events[i].Kind == "task.setup.changed" {
+			setupEvent = &events[i]
+		}
+	}
+	if setupEvent == nil {
+		t.Fatal("expected task.setup.changed event")
+	}
+	var audit struct {
+		Reason        string                `json:"reason"`
+		PreviousSetup config.PolicyContract `json:"previous_setup"`
+		NewSetup      config.PolicyContract `json:"new_setup"`
+	}
+	requireOK(t, json.Unmarshal(setupEvent.Payload, &audit))
+	if audit.Reason != "conformance override" ||
+		audit.PreviousSetup.MaxBounces != 3 || audit.PreviousSetup.RefreshReview != config.RefreshReviewDelta || len(audit.PreviousSetup.Review.Seats) != 1 ||
+		audit.NewSetup.MaxBounces != 6 || audit.NewSetup.RefreshReview != config.RefreshReviewFull || len(audit.NewSetup.Review.Seats) != 3 {
+		t.Fatalf("unexpected task.setup.changed audit payload: %+v", audit)
+	}
+
+	// (b) Overrides while an order is claimed and a review round is open must
+	// succeed without mutating in-flight work, and subsequent behavior uses the new values.
+	inFlight := core.Task{
+		ID:            core.NewTaskID(),
+		Workspace:     x.Workspace,
+		Repo:          "conveyor",
+		State:         core.TaskRunning,
+		NextStage:     core.StageReview,
+		SetupContract: config.PolicyContract{MaxBounces: 1, RefreshReview: config.RefreshReviewDelta, Review: config.ReviewPanel{Seats: []config.ReviewSeat{{}}}, StageTimeouts: config.PolicyStageTimeouts{Review: "1h"}},
+		CreatedAt:     time.Now().UTC(),
+	}
+	requireOK(t, st.CreateTask(ctx, inFlight))
+	// Record 1 prior bounce so MaxBounces=1 would hit the bounce limit on the next bounce.
+	bounceJobID := inFlight.ID + "-review-0-seat-1"
+	requireOK(t, st.CreateJob(ctx, core.Job{ID: bounceJobID, TaskID: inFlight.ID, Stage: core.StageReview, State: core.JobDone}))
+	requireOK(t, st.AppendEvent(ctx, core.Event{
+		TaskID:    inFlight.ID,
+		JobID:     bounceJobID,
+		Kind:      "pipeline.bounced",
+		ActorID:   "review:round:0",
+		ActorRole: core.ActorAgent,
+		Payload:   core.JSONPayload(map[string]any{"from": "review", "to": "implement", "count": 1}),
+		At:        time.Now().UTC(),
+	}))
+
+	seat1ID := inFlight.ID + "-review-1-seat-1"
+	requireOK(t, st.CreateJob(ctx, core.Job{ID: seat1ID, TaskID: inFlight.ID, Stage: core.StageReview, State: core.JobPending}))
+	requireOK(t, For(st).CreateWorkOrder(ctx, core.WorkOrder{ID: seat1ID, TaskID: inFlight.ID, JobID: seat1ID, Stage: core.StageReview, ReviewRound: 1, ReviewSeat: 1}))
+	_, err = For(st).ClaimWorkOrder(ctx, seat1ID, core.WorkOrderClaim{SessionID: "reviewer", ClientToken: "tok", ClaimantID: core.TaskRunClaimantID("usr-rev"), OwnerUserID: "usr-rev", Lease: time.Minute})
+	requireOK(t, err)
+
+	newBounces := 3
+	newRefresh := string(config.RefreshReviewFull)
+	newSeats := 3
+	_, err = taskops.ExecuteSetupChange(ctx, st, inFlight.ID, func(l taskops.TaskLease) (store.SetupChangeResult, error) {
+		return st.ChangeTaskPolicyCommand(ctx, l, store.SetupChangeRequest{
+			TaskID:    inFlight.ID,
+			RequestID: core.NewTaskID(),
+			Reason:    "override during open round",
+			Policy:    &store.TaskPolicyChange{MaxBounces: &newBounces, RefreshReview: &newRefresh, ReviewMinSeats: &newSeats},
+		})
+	})
+	requireOK(t, err)
+
+	orders, err := st.ListTaskWorkOrders(ctx, inFlight.ID)
+	requireOK(t, err)
+	if len(orders) != 1 || orders[0].ID != seat1ID || orders[0].State != core.WorkOrderClaimed {
+		t.Fatalf("in-flight claimed review order mutated: %+v", orders)
+	}
+
+	// (c1) Next bounce check uses the new max_bounces=3 (does not hit awaiting_human bounce limit).
+	inFlightUpdated, err := st.GetTask(ctx, inFlight.ID)
+	requireOK(t, err)
+	if inFlightUpdated.SetupContract.MaxBounces != 3 {
+		t.Fatalf("expected updated max_bounces=3, got %d", inFlightUpdated.SetupContract.MaxBounces)
+	}
+	_, err = taskops.New(st).Perform(ctx, inFlight.ID, taskops.Command{Kind: core.TaskGateMerge, RecoveryStage: core.StageImplement, ProjectStages: true})
+	requireOK(t, err)
+	userCtx := store.WithActor(ctx, core.Actor{ID: "usr-reviewer", Role: core.ActorUser})
+	bounced, err := taskops.New(st).RequestChanges(userCtx, taskops.RequestChanges{TaskID: inFlight.ID, JobID: seat1ID, Feedback: "second bounce", MaxBounces: inFlightUpdated.SetupContract.MaxBounces})
+	requireOK(t, err)
+	if bounced.State != core.TaskQueued {
+		t.Fatalf("expected second bounce under max_bounces=3 to return to queued, got %s", bounced.State)
+	}
+
+	// (c2) Next review round (round 2) uses the new review_min_seats=3.
+	inFlightEvents, err := st.ListCompactEvents(ctx, inFlight.ID)
+	requireOK(t, err)
+	inFlightRecords, err := st.ListReviewRoundSeats(ctx, inFlight.ID)
+	requireOK(t, err)
+	min := store.ReviewSeatMinimum(inFlightUpdated.SetupContract, 1)
+	round2 := store.ResolveReviewRoundSeats(store.ReviewRoundSeatInputsFor(min, 2, orders, inFlightEvents, inFlightRecords, nil))
+	if round2.SeatCount != 3 || round2.Source != store.ReviewSeatSourceMinimum {
+		t.Fatalf("round 2 resolution = %+v, want seat_count=3 source=minimum", round2)
+	}
 }
