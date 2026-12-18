@@ -2363,6 +2363,13 @@ func (m *memory) claimWorkOrderLocked(ctx context.Context, lifecycleLease taskop
 		m.tasks[task.ID] = task
 		m.appendEventLocked(ctx, core.Event{TaskID: task.ID, JobID: order.JobID, Kind: "task.state_changed", Payload: core.JSONPayload(map[string]any{"from": from, "to": state, "command": core.TaskOrderClaim})})
 	}
+	// An implement claim advances each attached design to its current
+	// confirmed version under the claim's hold, before the session reads the
+	// order, as an implement queue entry does. It reads no pending proposal
+	// and moves no pin backward (DEC-185(2); feature-stops-clear-themselves).
+	if order.Stage == core.StageImplement {
+		m.repinTaskDesignContextLocked(ctx, order.TaskID, now)
+	}
 	// A successful claim clears the order's claim-failure record in the same
 	// write (component-work-orders, Claim admission).
 	delete(m.claimFailures, order.ID)
