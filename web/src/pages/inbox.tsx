@@ -40,7 +40,11 @@ function matchesSearch(item: InboxItem, search: InboxSearch) {
 
 // The operator inbox (component-next-action invariants 21, 22; REQ-2): decisions,
 // blocked work and automatic work, each in the server's order. One read feeds
-// every band; the band chips filter it in the browser. Decisions are a
+// every band; the band chips filter it in the browser. The automatic band
+// shows in two groups split by the server's `no_judgment_needed` flag, each in
+// the server's order: items that wait for one act by a person first, then the
+// factory's own work (DEC-185(5); feature-stops-clear-themselves change 5).
+// The split reads only that flag, so it regroups nothing by kind or tier. Decisions are a
 // list-and-detail review surface (AC-2.8 to AC-2.11; DEC-82): the list holds
 // one compact row per item, and the selected item's question, context, change
 // and choices render only in the detail view beside it.
@@ -59,6 +63,9 @@ export function InboxPage() {
   const urgentKeys = new Set(decisions.filter((item) => isUrgent(item, now)).map(inboxItemKey))
   const blocked = items.filter((item) => item.band === 'blocked')
   const automatic = items.filter((item) => item.band === 'automatic')
+  const oneAct = automatic.filter((item) => item.no_judgment_needed === true)
+  const factoryWork = automatic.filter((item) => item.no_judgment_needed !== true)
+  const acts = inbox.data?.acts ?? []
   const decisionTaskIds = new Set(allDecisions.flatMap((item) => (item.task ? [item.task.id] : [])))
   const show = (band: InboxSearch['band']) => !search.band || search.band === band
   const counts = { decisions: allDecisions.length, blocked: blocked.length, automatic: automatic.length }
@@ -196,7 +203,7 @@ export function InboxPage() {
     ]),
   ]
   const showBlocked = show('blocked') && blocked.length > 0
-  const showAutomatic = show('automatic') && (automatic.length > 0 || (inbox.data?.acts.length ?? 0) > 0)
+  const showAutomatic = show('automatic') && (automatic.length > 0 || acts.length > 0)
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -206,7 +213,7 @@ export function InboxPage() {
         className="max-sm:[&>div:last-child]:ml-0 max-sm:[&>div:last-child]:w-full"
         description={
           inbox.data ? (
-            <InboxSummary decisions={allDecisions.length} urgent={urgentKeys.size} />
+            <InboxSummary decisions={allDecisions.length} urgent={urgentKeys.size} oneAct={oneAct.length > 0} />
           ) : (
             inbox.isLoading && (
               <span
@@ -308,11 +315,21 @@ export function InboxPage() {
                 </section>
               )}
               {showAutomatic && (
-                <section aria-label="Automatic" className="min-w-0">
-                  <h2 className="mb-2 flex items-baseline gap-2 text-sm font-semibold">
-                    Automatic work <span className="text-xs font-normal text-faint">{automatic.length}</span>
-                  </h2>
-                  <AutomaticBand items={automatic} acts={inbox.data.acts} />
+                <section aria-label="Automatic" className="min-w-0 space-y-6">
+                  {oneAct.length > 0 && (
+                    <div data-automatic-group="one-act" className="min-w-0">
+                      <h2 className="mb-2 text-sm font-semibold">Each item waits for one act by a person</h2>
+                      <AutomaticBand items={oneAct} />
+                    </div>
+                  )}
+                  {(factoryWork.length > 0 || acts.length > 0) && (
+                    <div data-automatic-group="factory" className="min-w-0">
+                      <h2 className="mb-2 flex items-baseline gap-2 text-sm font-semibold">
+                        Automatic work <span className="text-xs font-normal text-faint">{factoryWork.length}</span>
+                      </h2>
+                      <AutomaticBand items={factoryWork} acts={acts} />
+                    </div>
+                  )}
                 </section>
               )}
             </div>
@@ -326,12 +343,14 @@ export function InboxPage() {
 // The header's one-line summary (component-next-action). The band
 // chips beside it carry the counts, so it adds only what they do not: urgent
 // counts the listed decisions that unblock other tasks or are due within three
-// hours, and each one it counts carries an urgent mark in its row.
-function InboxSummary({ decisions, urgent }: { decisions: number; urgent: number }) {
+// hours, and each one it counts carries an urgent mark in its row. With no
+// decisions, it never says that nothing needs the operator while an item waits
+// for one act by a person (DEC-185(5)).
+function InboxSummary({ decisions, urgent, oneAct }: { decisions: number; urgent: number; oneAct: boolean }) {
   if (decisions === 0)
     return (
       <span data-inbox-summary className="text-sm text-faint">
-        Nothing needs you right now.
+        {oneAct ? 'You have work that needs one act.' : 'Nothing needs you right now.'}
       </span>
     )
   return (

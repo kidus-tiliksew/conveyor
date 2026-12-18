@@ -227,11 +227,49 @@ function decisionsFixture(): Fixture {
           { task_id: 'T-done', title: 'Elsewhere dependency', state: 'running' },
         ],
       },
+      // The automatic band, interleaved as the server orders it: an item that
+      // waits for one act by a person (`actor=operator`, `judgment=false`)
+      // carries `no_judgment_needed`; the factory's own work does not.
+      // Neither group is alphabetical.
       {
         band: 'automatic',
-        task: task('T-auto', 'Automatic redispatch', 'stalled'),
-        next_action: { kind: 'stalled', label: 'Stalled', actor: 'factory', judgment: false, summary: 'Will retry.' },
+        task: task('T-auto', 'Zulu redispatch after recovery ran out', 'stalled'),
+        next_action: { kind: 'stalled', label: 'Stalled', actor: 'operator', judgment: false, summary: 'Will retry.' },
         no_judgment_needed: true,
+      },
+      {
+        band: 'automatic',
+        task: task('T-retry', 'Yankee retry after a lost lease', 'running'),
+        next_action: {
+          kind: 'stalled',
+          label: 'Stalled',
+          actor: 'factory',
+          judgment: false,
+          summary: 'The factory retries it.',
+        },
+      },
+      {
+        band: 'automatic',
+        task: task('T-bravo', 'Bravo restart after the retry bound', 'stalled'),
+        next_action: {
+          kind: 'stalled',
+          label: 'Stalled',
+          actor: 'operator',
+          judgment: false,
+          summary: 'Restart it once.',
+        },
+        no_judgment_needed: true,
+      },
+      {
+        band: 'automatic',
+        task: task('T-kilo', 'Kilo recovery after a timeout', 'running'),
+        next_action: {
+          kind: 'stalled',
+          label: 'Stalled',
+          actor: 'factory',
+          judgment: false,
+          summary: 'The factory recovers it.',
+        },
       },
     ],
     acts: [{ id: 1, task_id: 'T-old', kind: 'redispatch', at: proposedAt, automatic: true, summary: 'Redispatched' }],
@@ -284,10 +322,20 @@ function decisionsFixture(): Fixture {
       'T-auto': {
         kind: 'stalled',
         label: 'Stalled',
-        actor: 'factory',
+        actor: 'operator',
         judgment: false,
         summary: 'Will retry.',
         choices: [choice('redispatch', 'Redispatch now', '/v1/tasks/T-auto/redispatch')],
+        deadline: null,
+        details: {},
+      },
+      'T-bravo': {
+        kind: 'stalled',
+        label: 'Stalled',
+        actor: 'operator',
+        judgment: false,
+        summary: 'Restart it once.',
+        choices: [choice('redispatch', 'Redispatch now', '/v1/tasks/T-bravo/redispatch')],
         deadline: null,
         details: {},
       },
@@ -338,6 +386,29 @@ test('bands render in server order with the decision detail the server states', 
     'Blocked',
     'Automatic',
   ])
+
+  // The automatic band splits by the server's flag alone, each group in the
+  // server's order: one-act items first, then the factory's own work with the
+  // one log (DEC-185(5); feature-stops-clear-themselves change 5). The chip
+  // keeps the combined count, and decision urgency is unchanged.
+  const automatic = page.getByRole('region', { name: 'Automatic' })
+  await expect(automatic.getByRole('heading')).toHaveText([
+    'Each item waits for one act by a person',
+    'Automatic work 2',
+  ])
+  const oneAct = automatic.locator('[data-automatic-group="one-act"]')
+  const factory = automatic.locator('[data-automatic-group="factory"]')
+  await expect(oneAct.locator('[data-inbox-item]')).toHaveText([/^Zulu redispatch/, /^Bravo restart/])
+  await expect(factory.locator('[data-inbox-item]')).toHaveText([/^Yankee retry/, /^Kilo recovery/])
+  await expect(automatic.locator('[data-acts-log]')).toHaveCount(1)
+  await expect(factory.locator('[data-acts-log]')).toHaveCount(1)
+  await expect(oneAct.getByRole('button', { name: 'Redispatch now' })).toHaveCount(2)
+  for (const button of await oneAct.getByRole('button', { name: 'Redispatch now' }).all())
+    await expect(button).toBeEnabled()
+  await expect(factory.getByRole('button')).toHaveCount(0)
+  await expect(page.locator('[data-band-chip="automatic"]')).toHaveText('Automatic4')
+  await expect(page.locator('[data-inbox-summary]')).toHaveText('2 urgent')
+  await expect(page.locator('[data-inbox-urgent]')).toBeVisible()
 
   const card = decisionDetail(page)
   await expect(card.getByText('Approve the plan', { exact: true })).toBeVisible()
@@ -662,18 +733,151 @@ test('every proposal tier still confirms and dismisses from the inbox without ta
   ])
 })
 
-test('with no decisions the header says nothing needs you and the band shows the empty state', async ({ page }) => {
-  const fixture = decisionsFixture()
-  fixture.items = fixture.items.filter((item) => item.band !== 'decisions')
-  await serve(page, fixture)
-  await page.goto('/w/demo/inbox')
+// With no decisions, the header and the automatic band follow what the band
+// holds (DEC-185(5); feature-stops-clear-themselves change 5): the header never
+// says that nothing needs you while a one-act item waits, a group shows only
+// when it has rows (or, for the factory group, acts), and the decisions panel
+// keeps its empty state. Each case reads on a fresh page; the attention count
+// matches the zero decisions. With CONVEYOR_SCREENSHOT_DIR set, the mixed case
+// is captured at 375 px and at a desktop width.
+test('with no decisions the header and the automatic groups follow the band, and the decisions panel shows the empty state', async ({
+  context,
+}, testInfo) => {
+  const full = decisionsFixture()
+  const flagged = full.items.filter((item) => item.no_judgment_needed === true)
+  const factory = full.items.filter((item) => item.band === 'automatic' && item.no_judgment_needed !== true)
+  const blocked = full.items.filter((item) => item.band === 'blocked')
+  const acts = full.acts ?? []
+  const nothing = 'Nothing needs you right now.'
+  const oneActHeader = 'You have work that needs one act.'
+  const cases: {
+    name: string
+    items: Fixture['items']
+    acts: Record<string, unknown>[]
+    header: string
+    headings: string[]
+    oneAct: RegExp[]
+    factory: RegExp[]
+    logs: number
+    // Run the visibility checks at every width.
+    widths?: boolean
+  }[] = [
+    {
+      name: 'flagged only, no acts',
+      items: flagged,
+      acts: [],
+      header: oneActHeader,
+      headings: ['Each item waits for one act by a person'],
+      oneAct: [/^Zulu redispatch/, /^Bravo restart/],
+      factory: [],
+      logs: 0,
+    },
+    {
+      name: 'mixed',
+      items: full.items.filter((item) => item.band !== 'decisions'),
+      acts,
+      header: oneActHeader,
+      headings: ['Each item waits for one act by a person', 'Automatic work 2'],
+      oneAct: [/^Zulu redispatch/, /^Bravo restart/],
+      factory: [/^Yankee retry/, /^Kilo recovery/],
+      logs: 1,
+      widths: true,
+    },
+    {
+      name: 'factory only',
+      items: [...blocked, ...factory],
+      acts,
+      header: nothing,
+      headings: ['Automatic work 2'],
+      oneAct: [],
+      factory: [/^Yankee retry/, /^Kilo recovery/],
+      logs: 1,
+    },
+    {
+      name: 'acts only',
+      items: [],
+      acts,
+      header: nothing,
+      headings: ['Automatic work 0'],
+      oneAct: [],
+      factory: [],
+      logs: 1,
+    },
+    { name: 'empty', items: [], acts: [], header: nothing, headings: [], oneAct: [], factory: [], logs: 0 },
+  ]
+  for (const entry of cases) {
+    await test.step(entry.name, async () => {
+      const page = await context.newPage()
+      await installBoundedDetail(page)
+      const fixture = decisionsFixture()
+      fixture.items = entry.items
+      fixture.acts = entry.acts
+      fixture.operatorDecisions = 0
+      await serve(page, fixture)
+      await page.goto('/w/demo/inbox')
 
-  await expect(page.locator('[data-inbox-summary]')).toHaveText('Nothing needs you right now.')
-  const empty = page.locator('[data-no-decisions]')
-  await expect(empty).toContainText("You're clear")
-  await expect(empty).toContainText('No decisions are waiting. Conveyor will put the next one here.')
-  await expect(page.getByRole('region', { name: 'Blocked' })).toContainText('Waiting on other tasks')
-  await expect(page.getByRole('region', { name: 'Automatic' })).toContainText('Automatic work')
+      // The header is shown, not only present (DEC-185(5)).
+      const summary = page.locator('[data-inbox-summary]')
+      await expect(summary).toHaveText(entry.header)
+      await expect(summary).toBeVisible()
+      const empty = page.locator('[data-no-decisions]')
+      await expect(empty).toContainText("You're clear")
+      await expect(empty).toContainText('No decisions are waiting. Conveyor will put the next one here.')
+      await expect(page.getByRole('region', { name: 'Blocked' })).toHaveCount(
+        entry.items.some((item) => item.band === 'blocked') ? 1 : 0,
+      )
+      const automatic = page.getByRole('region', { name: 'Automatic' })
+      await expect(automatic).toHaveCount(entry.headings.length > 0 ? 1 : 0)
+      await expect(automatic.getByRole('heading')).toHaveText(entry.headings)
+      const oneAct = automatic.locator('[data-automatic-group="one-act"]')
+      const factoryGroup = automatic.locator('[data-automatic-group="factory"]')
+      await expect(oneAct).toHaveCount(entry.oneAct.length > 0 ? 1 : 0)
+      await expect(oneAct.locator('[data-inbox-item]')).toHaveText(entry.oneAct)
+      if (entry.oneAct.length > 0) await expect(oneAct).toBeVisible()
+      await expect(factoryGroup).toHaveCount(entry.factory.length > 0 || entry.acts.length > 0 ? 1 : 0)
+      await expect(factoryGroup.locator('[data-inbox-item]')).toHaveText(entry.factory)
+      await expect(page.locator('[data-acts-log]')).toHaveCount(entry.logs)
+      await expect(factoryGroup.locator('[data-acts-log]')).toHaveCount(entry.logs)
+
+      // At phone, tablet, and desktop widths the header text, the band
+      // chips, and the first group stay visible, and nothing scrolls sideways.
+      // With CONVEYOR_SCREENSHOT_DIR set, the page is captured at 375 px and
+      // at 1280 px.
+      if (entry.widths) {
+        const dir = process.env.CONVEYOR_SCREENSHOT_DIR
+        const chips = page.getByRole('navigation', { name: 'Inbox bands' })
+        for (const width of [375, 768, 1024, 1279, 1280]) {
+          const at = `${width} px`
+          await page.setViewportSize({ width, height: width === 375 ? 1400 : 900 })
+          await expect(summary, at).toBeVisible()
+          await expect(summary, at).toHaveText(entry.header)
+          const summaryBox = await summary.boundingBox()
+          expect(summaryBox && summaryBox.x + summaryBox.width, at).toBeLessThanOrEqual(width)
+          await expect(chips, at).toBeVisible()
+          for (const chip of await chips.locator('[data-band-chip]').all()) await expect(chip, at).toBeInViewport()
+          expect(await chips.evaluate((node) => node.scrollWidth - node.clientWidth), at).toBeLessThanOrEqual(0)
+          await oneAct.scrollIntoViewIfNeeded()
+          await expect(
+            oneAct.getByRole('heading', { name: 'Each item waits for one act by a person' }),
+            at,
+          ).toBeVisible()
+          for (const row of await oneAct.locator('[data-inbox-item]').all()) await expect(row, at).toBeVisible()
+          const overflow = await page.evaluate(
+            () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+          )
+          expect(overflow, at).toBeLessThanOrEqual(0)
+          if (dir && (width === 375 || width === 1280)) {
+            const file = `inbox-one-act-group-${width}.png`
+            await testInfo.attach(file, {
+              body: await page.screenshot({ path: `${dir}/${file}` }),
+              contentType: 'image/png',
+            })
+          }
+        }
+      }
+      await page.close()
+    })
+  }
 })
 
 function versionView(kind: 'requirement' | 'system_design', id: string, current: number | null, pending: number) {

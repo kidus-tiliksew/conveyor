@@ -59,6 +59,7 @@ func runWorkOrders(t *testing.T, x Fixture) {
 	t.Run("GovernanceSnapshotDedup", func(t *testing.T) { runGovernanceSnapshotDedup(t, x) })
 	t.Run("WorkOrderEventsNameAuthority", func(t *testing.T) { runWorkOrderEventsNameAuthority(t, x) })
 	t.Run("ClaimSessionReads", func(t *testing.T) { runClaimSessionReads(t, x) })
+	t.Run("ImplementClaimDesignPins", func(t *testing.T) { runImplementClaimDesignPins(t, x) })
 	st, ctx := x.Backend, x.Context
 	order := newAggregateOrder(t, x)
 	claim := core.WorkOrderClaim{ClaimantID: "worker", SessionID: "session", ClientToken: "fixture", Lease: time.Minute, ExecutionTimeout: time.Hour}

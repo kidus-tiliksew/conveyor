@@ -1707,6 +1707,16 @@ func (s *Store) ClaimWorkOrderCommand(ctx context.Context, lifecycleLease taskop
 			return core.WorkOrder{}, err
 		}
 	}
+	// An implement claim advances each attached design to its current
+	// confirmed version in the claim's transaction, before the session reads
+	// the order. The read takes no design row lock, so the claim never waits
+	// on a concurrent confirmation, and a failed read or append rolls back the
+	// whole claim (DEC-185(2); feature-stops-clear-themselves).
+	if order.Stage == core.StageImplement {
+		if err = claimRepinTaskDesignContextTx(ctx, tx, q, workspace(ctx), order.TaskID, now); err != nil {
+			return core.WorkOrder{}, err
+		}
+	}
 	// A successful claim clears the order's claim-failure record in the claim
 	// transaction (component-work-orders, Claim admission).
 	if _, err := tx.Exec(ctx, `DELETE FROM work_order_claim_failures WHERE workspace_id=$1 AND work_order_id=$2`, workspace(ctx), order.ID); err != nil {
