@@ -42,7 +42,38 @@ func (m *memory) planGateRiskOrderIDLocked(ctx context.Context, task core.Task) 
 	return ""
 }
 
-func (m *memory) automaticRecoveryCandidateLocked(ctx context.Context, order core.WorkOrder, now time.Time) bool {
+// planRevisionAttemptsLocked reads, under the mutex, the released attempts
+// that plan revision requests of taskID made. It reads the task's events only
+// when one of its orders is a PlanRevisionReleaseCandidate, and it returns an
+// unreadable request event as an error instead of a partial set.
+func (m *memory) planRevisionAttemptsLocked(taskID string, orders []core.WorkOrder) (PlanRevisionAttempts, error) {
+	candidate := false
+	for _, order := range orders {
+		if PlanRevisionReleaseCandidate(order) {
+			candidate = true
+			break
+		}
+	}
+	if !candidate {
+		return nil, nil
+	}
+	attempts := PlanRevisionAttempts{}
+	for _, event := range m.events[taskID] {
+		attempt, ok, err := PlanRevisionAttemptOf(event)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			attempts[attempt] = struct{}{}
+		}
+	}
+	return attempts, nil
+}
+
+// automaticRecoveryCandidateLocked is the memory form of the SQL allowlist.
+// requested holds the plan revision attempts of the order's task, read once
+// per task by the caller.
+func (m *memory) automaticRecoveryCandidateLocked(ctx context.Context, order core.WorkOrder, requested PlanRevisionAttempts, now time.Time) bool {
 	task := m.tasks[order.TaskID]
 	policy, _ := m.recoveryPolicyLocked(task.Workspace)
 	if policy.AutomaticRecoveries == 0 {
@@ -51,6 +82,7 @@ func (m *memory) automaticRecoveryCandidateLocked(ctx context.Context, order cor
 	if !AutomaticRecoveryTaskAdmits(task, order, m.planGateRiskOrderIDLocked(ctx, task)) {
 		return false
 	}
+	order = AutomaticRecoveryDecisionOrder(order, requested)
 	if order.RetrySuppressionReason != "" && order.RetrySuppressionReason != core.AttemptRetriesExhaustedReason {
 		return false
 	}
@@ -85,6 +117,13 @@ func (m *memory) applyAutomaticRecoveryLocked(ctx context.Context, taskID string
 		}
 		return orders[i].ID < orders[j].ID
 	})
+	// A release that a plan revision request made stays with the operator.
+	// The request is read by attempt under the mutex the decision runs in
+	// (req-bounded-automatic-recovery AC-2.4).
+	requested, err := m.planRevisionAttemptsLocked(taskID, orders)
+	if err != nil {
+		return 0, err
+	}
 	acted := 0
 	for _, order := range orders {
 		current, exists := m.workOrders[order.ID]
@@ -105,7 +144,7 @@ func (m *memory) applyAutomaticRecoveryLocked(ctx context.Context, taskID string
 			}
 			continue
 		}
-		decision := DecideAutomaticRecoveryAtPlanGate(policy, task, current, planGateRiskOrderID, now)
+		decision := DecideAutomaticRecoveryAtPlanGate(policy, task, AutomaticRecoveryDecisionOrder(current, requested), planGateRiskOrderID, now)
 		switch decision.Kind {
 		case AutomaticRecoverySchedule:
 			ScheduleAutomaticRecovery(&current, decision)
