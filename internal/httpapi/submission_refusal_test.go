@@ -227,11 +227,16 @@ func TestRefusalNextStepVerificationRequests(t *testing.T) {
 		name, method, operation, query, code string
 		body                                 []byte
 	}{
-		{"repeated query field", http.MethodGet, "get-verification-context", "?context_id=a&context_id=b", "verification_query_once", nil},
+		// The repeated key is untrusted caller text; it never enters the
+		// response (finding 2 of review round 1).
+		{"repeated query field", http.MethodGet, "get-verification-context", "?" + untrustedKey + "=a&" + untrustedKey + "=b", "verification_query_once", nil},
 		{"offset", http.MethodGet, "read-verification-evidence", "?offset=x", "verification_offset", nil},
 		{"body too large", http.MethodPost, "prepare-verification", "", "verification_body", bytes.Repeat([]byte(" "), 8<<20+1)},
 		{"not one object", http.MethodPost, "prepare-verification", "", "verification_json", []byte(`{"request_key":"a"} {}`)},
 		{"field type", http.MethodPost, "prepare-verification", "", "verification_invalid", []byte(`{"workspace_id":"demo","session_id":7,"request_key":"a"}`)},
+		// Authenticated prepare input (finding 1 of review round 1).
+		{"empty request key", http.MethodPost, "prepare-verification", "", "verification_request_key", []byte(`{"workspace_id":"demo","session_id":"session","client_token":"token","request_key":""}`)},
+		{"revision limit", http.MethodPost, "prepare-verification", "", "verification_revision_limit", tooManyRevisions},
 	} {
 		response := verificationRawCall(s, ctx, tc.method, id, tc.operation, tc.query, tc.body)
 		body, ok := core.ParseRefusalBody(response.Body.Bytes())
@@ -239,12 +244,43 @@ func TestRefusalNextStepVerificationRequests(t *testing.T) {
 			body.Unchanged != verificationRefusalUnchanged || response.Header().Get(refusalErrorCodeHeader) != tc.code {
 			t.Fatalf("%s: %d %v %s", tc.name, response.Code, response.Header(), response.Body)
 		}
+		if strings.Contains(response.Body.String(), "ghs_") || strings.Contains(response.Body.String(), "untrusted") {
+			t.Fatalf("%s: response echoes caller text: %s", tc.name, response.Body)
+		}
+	}
+	// MCP carries the same prepare refusals as one complete text item and
+	// the same structured content (AC-1.4).
+	request := httptest.NewRequest(http.MethodPost, "/mcp", nil).WithContext(ctx)
+	for _, tc := range []struct {
+		code, step string
+		args       map[string]any
+	}{
+		{"verification_request_key", "Supply a nonblank request_key.", map[string]any{"request_key": ""}},
+		{"verification_revision_limit", "Send at most 99 additional revisions.", map[string]any{"request_key": "limit", "additional_revisions": revisions(100)}},
+	} {
+		tc.args["workspace_id"], tc.args["work_order_id"], tc.args["session_id"], tc.args["client_token"] = "demo", id, "session", "token"
+		_, err := s.callMCPTool(request, "prepare_verification", tc.args)
+		if !errors.Is(err, store.ErrVerificationInvalid) {
+			t.Fatalf("%s: lost the invalid class: %v", tc.code, err)
+		}
+		result := mcpToolErrorResult("", "prepare_verification", err)
+		content := result["content"].([]map[string]string)
+		text := content[0]["text"]
+		raw, _ := json.Marshal(result["structuredContent"])
+		body, ok := core.ParseRefusalBody(raw)
+		if !ok || body.Error != tc.code || body.NextStep == nil || body.NextStep.Text != tc.step || len(content) != 1 ||
+			!strings.HasPrefix(text, tc.code+": "+body.Message) || !strings.Contains(text, verificationRefusalUnchanged) || !strings.HasSuffix(text, "Next: You: "+tc.step) {
+			t.Fatalf("%s MCP: %q %s", tc.code, text, raw)
+		}
 	}
 	// Unknown and foreign scope stay indistinguishable and bare.
 	unknown := verificationRESTCall(s, ctx, "missing-order", "prepare_verification", map[string]any{"workspace_id": "demo", "work_order_id": "missing-order", "session_id": "session", "client_token": "token", "request_key": "k"})
 	foreign := verificationRESTCall(s, ctx, id, "prepare_verification", map[string]any{"workspace_id": "demo", "work_order_id": id, "session_id": "another-session", "client_token": "token", "request_key": "k"})
 	mismatched := verificationRESTCall(s, ctx, id, "prepare_verification", map[string]any{"workspace_id": "demo", "work_order_id": "other-order", "session_id": "session", "client_token": "token", "request_key": "k"})
-	for name, response := range map[string]*httptest.ResponseRecorder{"foreign": foreign, "mismatched": mismatched} {
+	// A safe prepare input error behind a hidden scope stays masked.
+	foreignEmptyKey := verificationRESTCall(s, ctx, id, "prepare_verification", map[string]any{"workspace_id": "demo", "work_order_id": id, "session_id": "another-session", "client_token": "token", "request_key": ""})
+	unknownEmptyKey := verificationRESTCall(s, ctx, "missing-order", "prepare_verification", map[string]any{"workspace_id": "demo", "work_order_id": "missing-order", "session_id": "session", "client_token": "token", "request_key": ""})
+	for name, response := range map[string]*httptest.ResponseRecorder{"foreign": foreign, "mismatched": mismatched, "foreign empty key": foreignEmptyKey, "unknown empty key": unknownEmptyKey} {
 		if response.Code != unknown.Code || response.Body.String() != unknown.Body.String() || !reflect.DeepEqual(response.Header(), unknown.Header()) {
 			t.Fatalf("%s differs from unknown: %d %v %q vs %d %v %q", name, response.Code, response.Header(), response.Body, unknown.Code, unknown.Header(), unknown.Body)
 		}
@@ -418,3 +454,22 @@ func TestRefusalNextStepDecodedArguments(t *testing.T) {
 		t.Fatalf("REST verdict: %d %v %s", response.Code, response.Header(), response.Body)
 	}
 }
+
+// untrustedKey is a query key shaped like a token, which no refusal may echo.
+var untrustedKey = "ghs_untrusted" + strings.Repeat("x", 2048)
+
+// revisions lists n additional prepare revisions.
+func revisions(n int) []any {
+	out := make([]any, n)
+	for i := range out {
+		out[i] = map[string]any{"repository": fmt.Sprintf("extra-%d", i), "sha": strings.Repeat("b", 40)}
+	}
+	return out
+}
+
+// tooManyRevisions is a prepare body whose revisions pass 100 with the task
+// head.
+var tooManyRevisions = func() []byte {
+	raw, _ := json.Marshal(map[string]any{"workspace_id": "demo", "session_id": "session", "client_token": "token", "request_key": "limit", "additional_revisions": revisions(100)})
+	return raw
+}()

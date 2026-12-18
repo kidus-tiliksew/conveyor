@@ -432,7 +432,8 @@ func (s *Service) Verification(ctx context.Context, id, session, token, operatio
 
 func (s *Service) prepareVerification(ctx context.Context, b store.VerificationStore, a store.VerificationAccess, o core.WorkOrder, r VerificationPrepareRequest) (any, error) {
 	if r.RequestKey == "" {
-		return nil, store.ErrVerificationInvalid
+		return nil, verificationPrepareInputRefusal("verification_request_key",
+			"The verification request has no request_key.", "Supply a nonblank request_key.")
 	}
 	scopeBytes, _ := json.Marshal(r)
 	scopeHash := fmt.Sprintf("%x", sha256.Sum256(scopeBytes))
@@ -467,7 +468,9 @@ func (s *Service) prepareVerification(ctx context.Context, b store.VerificationS
 	}
 	scope := append([]VerificationScopeRevision{{Repository: task.Repo, SHA: o.HeadSHA}}, r.AdditionalRevisions...)
 	if len(scope) > 100 {
-		return nil, store.ErrVerificationInvalid
+		return nil, verificationPrepareInputRefusal("verification_revision_limit",
+			"The verification request names more than 100 revisions, counting the task head.",
+			"Send at most 99 additional revisions.")
 	}
 	sort.Slice(scope, func(i, j int) bool { return scope[i].Repository < scope[j].Repository })
 	selectionPins := make([]verification.Pin, len(pins))
@@ -770,4 +773,14 @@ func verificationRetryConflict() error {
 	return core.RefuseInput(store.ErrVerificationConflict, "verification_retry_conflict",
 		"This request key already names a verification request with another scope.",
 		"Conveyor did not accept this verification request.", "Check the existing attempt before you retry.")
+}
+
+// verificationPrepareInputRefusal refuses a prepare request whose own input
+// the caller corrects. The check runs after the claim is authenticated, so
+// the refusal shows nothing beyond the caller's own request. It keeps
+// ErrVerificationInvalid as its cause, so the request still answers 400
+// (req-refusal-next-step AC-1.1, AC-1.3, AC-1.6; component-verification-service).
+func verificationPrepareInputRefusal(code, message, step string) error {
+	return core.RefuseInput(store.ErrVerificationInvalid, code, message,
+		"Conveyor did not accept this verification request.", step)
 }

@@ -130,7 +130,9 @@ func (s *Server) verificationOrder(w http.ResponseWriter, r *http.Request) {
 		args = map[string]any{}
 		for k, v := range r.URL.Query() {
 			if len(v) != 1 {
-				writeVerificationInputRefusal(w, "verification_query_once", "The query repeats the field "+k+".", "Send each query field once.")
+				// The message is fixed: a repeated key is caller text and
+				// never enters the response (req-refusal-next-step AC-1.6).
+				writeVerificationInputRefusal(w, "verification_query_once", "The query repeats a field.", "Send each query field once.")
 				return
 			}
 			if k == "offset" {
