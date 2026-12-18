@@ -19,6 +19,16 @@ verification context. Inspect exact revisions, pins, selection reasons,
 ordinary obligations and prior attempts. Read get_evidence_schemas
 before preparing typed evidence.
 
+A late task context can change kit selection. The context refresh then
+reports `authority_diverged` and names each document with its pinned and live
+versions. In that case, release the order with `release_work_order` before
+you seal, even if a context exists. Give a plain reason with no checkpoint
+and no decision request. Name each diverged document and both versions after
+the first sentence of the reason. The factory recovers a plain release after
+a delay, up to its retry limit, and the next claim pins the current versions
+(feature-stops-clear-themselves change 4). Do not release for a divergence
+that changes no kit's eligibility or for a `pin_version_drift` warning.
+
 Register ordinary obligations with pinned source citations before execution.
 Map the approved plan and governing verification instructions to selected kit
 exercises or ordinary obligations in coverage. No manifest or no selected kit
@@ -79,8 +89,9 @@ registered coverage, except a fallback subject, which needs no coverage
 source. The required act corrects the item on the verifier host
 outside the checkout, then recovers the verify order. The server records an
 unstarted subject as admission_refused, verifier-reported. Once a context
-exists, submit that checkpoint rather than calling release_work_order; an identical retry from the same claim returns the
-original receipt. A refused call names its code, field, rule and remedy;
+exists, submit that checkpoint rather than calling release_work_order. The
+one exception is the late task context release above. An identical retry
+from the same claim returns the original receipt. A refused call names its code, field, rule and remedy;
 correct that field and resubmit. Success is never admitted while discovery
 failed or a kit is invalid. Check publication
 status separately from exercise results. If required capabilities are

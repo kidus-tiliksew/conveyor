@@ -63,6 +63,7 @@ func runVerificationOperations(t *testing.T, x Fixture) {
 	t.Run("Checkpoints", func(t *testing.T) { runVerificationCheckpoints(t, x) })
 	t.Run("SealedReviewAcceptance", func(t *testing.T) { runSealedVerificationReview(t, x) })
 	t.Run("SealedReviewAuthorityDrift", func(t *testing.T) { runSealedVerificationReviewDrift(t, x) })
+	t.Run("SealedReviewSeatTakesVerifiedPins", func(t *testing.T) { runSealedReviewSeatTakesVerifiedPins(t, x) })
 	t.Run("NextActionDispositionBinding", func(t *testing.T) { runNextActionDispositionBinding(t, x) })
 	t.Run("NextActionGatedAttemptBinding", func(t *testing.T) { runNextActionGatedAttemptBinding(t, x) })
 	t.Run("RetryGateScopedToVerifyOrder", func(t *testing.T) { runVerificationRetryGateScope(t, x) })
@@ -547,28 +548,32 @@ func runSealedVerificationReview(t *testing.T, x Fixture) {
 	}
 }
 
-// runSealedVerificationReviewDrift claims the review seat after a newer
-// version of the context's governing requirement is confirmed, so the seat
-// pins v2 while the context was sealed under v1. Each backend's acceptance
+// runSealedVerificationReviewDrift covers a legacy seat: one whose
+// requirement pin was already frozen at v2 before its claim, as a seat pinned
+// before seats took their context's versions, while the context was sealed
+// under v1. The claim keeps the frozen pin. Each backend's acceptance
 // transaction refuses approve with verification_review_authority_drift and
 // writes nothing, then accepts changes_requested citing the same context and
 // bounces the task to implement (component-verification-service "Authority
-// drift between seal and review").
+// drift between seal and review"; DEC-185(4)).
 func runSealedVerificationReviewDrift(t *testing.T, x Fixture) {
 	v := newVerificationFixture(t, x, true)
 	v.apply(t, store.VerificationCommand{Kind: store.VerificationSeal, Submission: &store.VerificationSubmission{Outcome: "succeeded", Coverage: verificationFixtureCoverage(v.snapshot(t))}})
 	verify, err := x.Backend.GetWorkOrder(v.ctx, v.access.WorkOrderID)
 	requireOK(t, err)
-	job := core.Job{ID: verify.TaskID + "-review-1", TaskID: verify.TaskID, Stage: core.StageReview, State: core.JobPending}
-	order := core.WorkOrder{ID: job.ID, JobID: job.ID, TaskID: job.TaskID, Stage: core.StageReview, State: core.WorkOrderQueued, HeadSHA: verify.HeadSHA, ReviewRound: 1, ReviewSeat: 1, CreatedAt: time.Now().UTC()}
-	requireOK(t, CreateReviewRound(x.Context, x.Backend, order.TaskID, []core.Job{job}, []core.WorkOrder{order}))
 	drifted := append([]core.ServedRequirementContext{}, verify.ServedRequirementSnapshot...)
 	if len(drifted) != 1 || drifted[0].ID != "req-fixture" || drifted[0].Version != 1 {
 		t.Fatalf("verify order pins %+v, want req-fixture v1", drifted)
 	}
 	drifted[0].Version = 2
+	job := core.Job{ID: verify.TaskID + "-review-1", TaskID: verify.TaskID, Stage: core.StageReview, State: core.JobPending}
+	order := core.WorkOrder{ID: job.ID, JobID: job.ID, TaskID: job.TaskID, Stage: core.StageReview, State: core.WorkOrderQueued, HeadSHA: verify.HeadSHA, ReviewRound: 1, ReviewSeat: 1, CreatedAt: time.Now().UTC(), ServedRequirementSnapshot: drifted}
+	requireOK(t, CreateReviewRound(x.Context, x.Backend, order.TaskID, []core.Job{job}, []core.WorkOrder{order}))
 	order, err = ClaimWorkOrder(x.Context, x.Backend, order.ID, core.WorkOrderClaim{ClaimantID: core.TaskRunClaimantID("reviewer"), SessionID: "reviewer", ClientToken: "review-token", Lease: time.Hour, ExecutionTimeout: time.Hour, Requirements: drifted})
 	requireOK(t, err)
+	if len(order.ServedRequirementSnapshot) != 1 || order.ServedRequirementSnapshot[0].Version != 2 {
+		t.Fatalf("legacy seat pins %+v after claim, want its frozen req-fixture v2", order.ServedRequirementSnapshot)
+	}
 	ctx := store.WithActor(x.Context, store.Actor{ID: store.UserActorID("reviewer"), Role: core.ActorUser})
 	decision := core.ReviewDecision{TaskID: order.TaskID, JobID: order.JobID, ReviewWorkOrderID: order.ID, ClaimSession: "reviewer", ReviewRound: 1, ReviewSeat: 1, Verdict: "approve", ReasonCode: "verified", Summary: "Sealed empty fixture assessed", ReviewedCommitSHA: verify.HeadSHA, HeadSHA: verify.HeadSHA, Reviewer: "user:reviewer", MaxBounces: 3, VerificationAssessment: &core.VerificationAssessment{ContextIDs: []string{v.contextID}, RunIDs: []string{}, EvidenceIDs: []string{}, Mappings: []core.VerificationAssessmentMapping{{DocumentID: "req-fixture", Version: 1, AcceptanceCriterionID: "AC-1.1", EvidenceIDs: []string{}, Assessment: "The context was sealed under v1; v2 is unverified"}}}}
 	before := verificationPublicState(t, &v)
@@ -2818,4 +2823,158 @@ func runPrepareOperationConcurrencyAndLostReply(t *testing.T, x Fixture) {
 	if !reflect.DeepEqual(before, verificationPublicState(t, &v)) {
 		t.Fatal("lost-reply replay wrote")
 	}
+}
+
+// reviewPinDesignSection is the heading of the fixture design that coverage
+// and review mappings cite for a design pin.
+const reviewPinDesignSection = "Fixture reads"
+
+func reviewPinDesignContent(text string) string {
+	return "# Review pin fixture\n\n## " + reviewPinDesignSection + "\n\n" + text + "\n\n```conveyor:governs\n- repo: conveyor\n  paths:\n    - internal/store/**\n```\n"
+}
+
+// reviewPinRequirements is the served fixture requirement at version with
+// the given statement text.
+func reviewPinRequirements(version int, text string) []core.ServedRequirementContext {
+	return []core.ServedRequirementContext{{ID: "req-fixture", Title: "Fixture", Version: version, Statements: []core.RequirementStatement{{ID: "REQ-1", Statement: text, AcceptanceCriteria: []core.AcceptanceCriterion{{ID: "AC-1.1", Statement: text + " and retain it"}}}}}}
+}
+
+// createReviewPinDesign creates and confirms a real System Design version 1
+// and returns it as a governance snapshot.
+func createReviewPinDesign(t *testing.T, x Fixture, content string) (*core.GovernanceSnapshot, string) {
+	t.Helper()
+	id := "component-review-pin-" + fixtureTaskID()
+	design, version, err := x.Backend.CreateSystemDesign(x.Context, core.SystemDesign{ID: id, Title: "Review pin fixture " + id, Category: "Component design"}, core.SystemDesignVersion{Content: content, Origin: core.SystemDesignOriginOperator})
+	requireOK(t, err)
+	_, _, err = x.Backend.ConfirmSystemDesignVersion(x.Context, design.ID, version.Version)
+	requireOK(t, err)
+	return reviewPinGovernance(design.ID, version.Version, content), design.ID
+}
+
+func reviewPinGovernance(id string, version int, content string) *core.GovernanceSnapshot {
+	return &core.GovernanceSnapshot{Designs: []core.GovernanceDesignContext{{ID: id, Title: "Review pin fixture " + id, Category: "Component design", Version: version, Content: content, Governs: []core.GovernedScope{}}}, Decisions: []core.Decision{}, PendingDesignProposals: []core.PendingSystemDesignProposal{}}
+}
+
+// confirmReviewPinDesign proposes and confirms new content for the design
+// and returns the new version as a governance snapshot.
+func confirmReviewPinDesign(t *testing.T, x Fixture, id, content string) *core.GovernanceSnapshot {
+	t.Helper()
+	version, err := x.Backend.ProposeSystemDesignVersion(x.Context, core.SystemDesignVersion{DocumentID: id, Content: content, Origin: core.SystemDesignOriginOperator})
+	requireOK(t, err)
+	_, _, err = x.Backend.ConfirmSystemDesignVersion(x.Context, id, version.Version)
+	requireOK(t, err)
+	return reviewPinGovernance(id, version.Version, content)
+}
+
+// reclaimReviewPinSeat releases a claimed seat, recovers it as an operator
+// does, and claims it again with the given snapshots.
+func reclaimReviewPinSeat(t *testing.T, x Fixture, seat core.WorkOrder, session string, requirements []core.ServedRequirementContext, governance *core.GovernanceSnapshot) core.WorkOrder {
+	t.Helper()
+	_, err := ReleaseWorkerClaim(x.Context, x.Backend, seat.ID, seat.ClaimantID, core.WorkOrderRelease{SessionID: seat.SessionID, Reason: "model at capacity", Cause: core.WorkOrderReleaseCauseOperatorAction, Outcome: core.WorkOrderOutcomeReleased})
+	requireOK(t, err)
+	_, err = RecoverWorkOrder(x.Context, x.Backend, seat.ID, "recover-"+seat.ID, time.Hour)
+	requireOK(t, err)
+	again, err := ClaimWorkOrder(x.Context, x.Backend, seat.ID, core.WorkOrderClaim{ClaimantID: core.TaskRunClaimantID(session), SessionID: session, ClientToken: session + "-token", Lease: time.Hour, ExecutionTimeout: time.Hour, Requirements: requirements, Governance: governance})
+	requireOK(t, err)
+	return again
+}
+
+func requireReviewPins(t *testing.T, label string, got, want core.WorkOrder) {
+	t.Helper()
+	if !reflect.DeepEqual(got.ServedRequirementSnapshot, want.ServedRequirementSnapshot) {
+		t.Fatalf("%s requirements = %s, want %s", label, core.JSONPayload(got.ServedRequirementSnapshot), core.JSONPayload(want.ServedRequirementSnapshot))
+	}
+	if got.GovernanceSnapshot == nil || want.GovernanceSnapshot == nil || !reflect.DeepEqual(core.JSONPayload(got.GovernanceSnapshot), core.JSONPayload(want.GovernanceSnapshot)) {
+		t.Fatalf("%s governance = %s, want %s", label, core.JSONPayload(got.GovernanceSnapshot), core.JSONPayload(want.GovernanceSnapshot))
+	}
+	if got.GovernanceSnapshotDigest == "" || got.GovernanceSnapshotDigest != want.GovernanceSnapshotDigest {
+		t.Fatalf("%s governance digest = %q, want %q", label, got.GovernanceSnapshotDigest, want.GovernanceSnapshotDigest)
+	}
+}
+
+// runSealedReviewSeatTakesVerifiedPins seals a context under requirement v1
+// and a real design v1, then confirms design v2 before the review seat's
+// first claim, which sends requirement v2 and design v2. With the verify
+// stage on, the seat takes the verify order's whole snapshots: the same
+// bodies, versions, and digest, and the context its round names. A reclaim
+// keeps them, and approve citing the sealed versions is accepted. With the
+// verify stage off, a seat takes the claim's versions at its first claim and
+// keeps them on a reclaim (DEC-185(4); feature-stops-clear-themselves change
+// 4; component-work-orders, Claim admission).
+func runSealedReviewSeatTakesVerifiedPins(t *testing.T, x Fixture) {
+	t.Run("VerifyStageOn", func(t *testing.T) {
+		sealedContent := reviewPinDesignContent("The fixture reads state.")
+		governance, designID := createReviewPinDesign(t, x, sealedContent)
+		v := newVerificationFixtureBound(t, x, []core.VerificationRevision{{Repository: "conveyor", RemoteIdentity: "https://example.test/conveyor", SHA: strings.Repeat("a", 40)}}, nil, 1, "", "", governance, true)
+		coverage := store.VerificationCoverage{ObligationIDs: []string{}, Justification: "The empty fixture has no executable check.", Sources: []store.VerificationCoverageSource{
+			{Source: store.VerificationCoverageReference{DocumentID: "req-fixture", Version: 1, SectionID: "AC-1.1"}, Disposition: "not_applicable", Explanation: "No executable check applies to this fixture.", Subjects: []core.VerificationSubject{}},
+			{Source: store.VerificationCoverageReference{DocumentID: designID, Version: 1, SectionID: reviewPinDesignSection}, Disposition: "not_applicable", Explanation: "No executable check applies to this design section.", Subjects: []core.VerificationSubject{}},
+		}}
+		v.apply(t, store.VerificationCommand{Kind: store.VerificationSeal, Submission: &store.VerificationSubmission{Outcome: "succeeded", Coverage: coverage}})
+		verify, err := x.Backend.GetWorkOrder(v.ctx, v.access.WorkOrderID)
+		requireOK(t, err)
+		if verify.VerificationContextID != v.contextID || verify.GovernanceSnapshot == nil || len(verify.GovernanceSnapshot.Designs) != 1 || verify.GovernanceSnapshot.Designs[0].Version != 1 {
+			t.Fatalf("verify order after seal = context %q governance %s, want context %q and design v1", verify.VerificationContextID, core.JSONPayload(verify.GovernanceSnapshot), v.contextID)
+		}
+		newer := confirmReviewPinDesign(t, x, designID, reviewPinDesignContent("The fixture reads and records state."))
+		if newer.Designs[0].Version != 2 {
+			t.Fatalf("confirmed design version = %d, want 2", newer.Designs[0].Version)
+		}
+		changed := reviewPinRequirements(2, "Observe the changed state")
+		job := core.Job{ID: verify.TaskID + "-review-1", TaskID: verify.TaskID, Stage: core.StageReview, State: core.JobPending}
+		seat := core.WorkOrder{ID: job.ID, JobID: job.ID, TaskID: job.TaskID, Stage: core.StageReview, State: core.WorkOrderQueued, HeadSHA: verify.HeadSHA, ReviewRound: 1, ReviewSeat: 1, CreatedAt: time.Now().UTC()}
+		requireOK(t, CreateReviewRound(x.Context, x.Backend, seat.TaskID, []core.Job{job}, []core.WorkOrder{seat}))
+		claimed, err := ClaimWorkOrder(x.Context, x.Backend, seat.ID, core.WorkOrderClaim{ClaimantID: core.TaskRunClaimantID("reviewer"), SessionID: "reviewer", ClientToken: "review-token", Lease: time.Hour, ExecutionTimeout: time.Hour, Requirements: changed, Governance: newer})
+		requireOK(t, err)
+		if claimed.VerificationContextID != v.contextID {
+			t.Fatalf("seat names context %q, want %q", claimed.VerificationContextID, v.contextID)
+		}
+		requireReviewPins(t, "claimed seat", claimed, verify)
+		stored, err := x.Backend.GetWorkOrder(x.Context, seat.ID)
+		requireOK(t, err)
+		requireReviewPins(t, "stored seat", stored, verify)
+		if stored.ServedRequirementSnapshot[0].Version != 1 || stored.GovernanceSnapshot.Designs[0].Version != 1 || stored.GovernanceSnapshot.Designs[0].Content != sealedContent {
+			t.Fatalf("stored seat pins requirement v%d and design v%d %q, want the sealed v1 bodies", stored.ServedRequirementSnapshot[0].Version, stored.GovernanceSnapshot.Designs[0].Version, stored.GovernanceSnapshot.Designs[0].Content)
+		}
+		reclaimed := reclaimReviewPinSeat(t, x, claimed, "reviewer-again", reviewPinRequirements(3, "Observe another state"), newer)
+		requireReviewPins(t, "reclaimed seat", reclaimed, verify)
+		ctx := store.WithActor(x.Context, store.Actor{ID: store.UserActorID("reviewer-again"), Role: core.ActorUser})
+		decision := core.ReviewDecision{TaskID: seat.TaskID, JobID: seat.JobID, ReviewWorkOrderID: seat.ID, ClaimSession: "reviewer-again", ReviewRound: 1, ReviewSeat: 1, Verdict: "approve", ReasonCode: "verified", Summary: "Sealed fixture assessed under the verified versions", ReviewedCommitSHA: verify.HeadSHA, HeadSHA: verify.HeadSHA, Reviewer: "user:reviewer-again", MaxBounces: 3,
+			VerificationAssessment: &core.VerificationAssessment{ContextIDs: []string{v.contextID}, RunIDs: []string{}, EvidenceIDs: []string{}, Mappings: []core.VerificationAssessmentMapping{
+				{DocumentID: "req-fixture", Version: 1, AcceptanceCriterionID: "AC-1.1", EvidenceIDs: []string{}, Assessment: "No check applies to the verified criterion."},
+				{DocumentID: designID, Version: 1, AcceptanceCriterionID: "", EvidenceIDs: []string{}, Assessment: "No check applies to the verified design section."},
+			}}}
+		requireOK(t, taskops.New(x.Backend).AcceptReviewDecision(ctx, decision))
+		after, err := x.Backend.GetWorkOrder(x.Context, seat.ID)
+		requireOK(t, err)
+		if after.State != core.WorkOrderCompleted {
+			t.Fatalf("approved seat state = %s, want completed", after.State)
+		}
+		requireReviewPins(t, "approved seat", after, verify)
+	})
+	t.Run("VerifyStageOff", func(t *testing.T) {
+		_, designID := createReviewPinDesign(t, x, reviewPinDesignContent("The fixture reads state."))
+		newer := confirmReviewPinDesign(t, x, designID, reviewPinDesignContent("The fixture reads and records state."))
+		id := fixtureTaskID()
+		head := strings.Repeat("c", 40)
+		task := core.Task{ID: id, Workspace: x.Workspace, Repo: "conveyor", Title: id, BaseBranch: "main", Branch: "conveyor/task-" + id, State: core.TaskRunning, NextStage: core.StageReview, ReviewedHeadSHA: head, CreatedAt: time.Now().UTC()}
+		requireOK(t, x.Backend.CreateTask(x.Context, task))
+		job := core.Job{ID: id + "-review-1", TaskID: id, Stage: core.StageReview, State: core.JobPending}
+		seat := core.WorkOrder{ID: job.ID, JobID: job.ID, TaskID: id, Stage: core.StageReview, State: core.WorkOrderQueued, HeadSHA: head, ReviewRound: 1, ReviewSeat: 1, CreatedAt: time.Now().UTC()}
+		requireOK(t, CreateReviewRound(x.Context, x.Backend, id, []core.Job{job}, []core.WorkOrder{seat}))
+		changed := reviewPinRequirements(2, "Observe the changed state")
+		claimed, err := ClaimWorkOrder(x.Context, x.Backend, seat.ID, core.WorkOrderClaim{ClaimantID: core.TaskRunClaimantID("reviewer"), SessionID: "reviewer", ClientToken: "review-token", Lease: time.Hour, ExecutionTimeout: time.Hour, Requirements: changed, Governance: newer})
+		requireOK(t, err)
+		if claimed.VerificationContextID != "" {
+			t.Fatalf("verify-off seat names context %q", claimed.VerificationContextID)
+		}
+		if !reflect.DeepEqual(claimed.ServedRequirementSnapshot, changed) || claimed.GovernanceSnapshot == nil || len(claimed.GovernanceSnapshot.Designs) != 1 || claimed.GovernanceSnapshot.Designs[0].Version != 2 || claimed.GovernanceSnapshot.Designs[0].Content != newer.Designs[0].Content {
+			t.Fatalf("verify-off seat pins %s and %s, want the claim's requirement v2 and design v2", core.JSONPayload(claimed.ServedRequirementSnapshot), core.JSONPayload(claimed.GovernanceSnapshot))
+		}
+		stored, err := x.Backend.GetWorkOrder(x.Context, seat.ID)
+		requireOK(t, err)
+		requireReviewPins(t, "stored verify-off seat", stored, claimed)
+		reclaimed := reclaimReviewPinSeat(t, x, claimed, "reviewer-again", reviewPinRequirements(3, "Observe another state"), reviewPinGovernance(designID, 3, reviewPinDesignContent("Unconfirmed text")))
+		requireReviewPins(t, "reclaimed verify-off seat", reclaimed, claimed)
+	})
 }
