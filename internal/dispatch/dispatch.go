@@ -471,7 +471,11 @@ func (d *Dispatcher) dispatchSnapshot(ctx context.Context, task core.Task, check
 				return checkErr
 			}
 		}
-		return d.createWorkOrder(ctx, cfg, task, route, "")
+		reasonCode := ""
+		if task.NextStage == core.StageImplement && task.PolishPending {
+			reasonCode = core.WorkOrderReasonAdvisoryPolish
+		}
+		return d.createWorkOrder(ctx, cfg, task, route, reasonCode)
 	}
 	return fmt.Errorf("stage %s has no dispatch route", task.NextStage)
 }
@@ -875,6 +879,10 @@ func (d *Dispatcher) createWorkOrder(ctx context.Context, cfg *config.Config, ta
 		ExecutionTimeoutText: route.TimeoutText,
 		QueueEnteredAt:       now, QueueDeadline: now.Add(queueTimeout), CreatedAt: now,
 	}
+	if reasonCode == core.WorkOrderReasonAdvisoryPolish {
+		order.BaselineSHA = task.PolishBaselineSHA
+		order.ReviewRound = task.PolishRound
+	}
 	if task.NextStage == core.StageVerify {
 		order.HeadSHA = core.VerifyStageHead(task)
 		scope := task.RefreshReviewScope
@@ -910,6 +918,12 @@ func (d *Dispatcher) createWorkOrder(ctx context.Context, cfg *config.Config, ta
 			order.BaselineSHA = comparison.BaseBranch
 			if scope == store.ReviewScopeDelta {
 				order.ReviewScope = store.ReviewScopeDelta
+			}
+			if task.PolishFallbackDelta && task.PolishBaselineSHA != "" && scope == store.ReviewScopeDelta {
+				order.ReviewScope = store.ReviewScopeDelta
+				order.BaselineSHA = task.PolishBaselineSHA
+			} else if task.PolishFastCloseActive && task.PolishBaselineSHA != "" && scope == store.ReviewScopeDelta {
+				order.BaselineSHA = task.PolishBaselineSHA
 			}
 		}
 	}

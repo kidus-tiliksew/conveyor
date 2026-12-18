@@ -83,6 +83,8 @@ const TAB_SLICES: Record<Exclude<TabId, 'members' | 'environments'>, (document: 
       document.review,
       document.later_round_review ?? 'delta',
       document.refresh_review ?? 'delta',
+      document.advisory_polish_skip_review ?? false,
+      document.advisory_polish_max_lines ?? 200,
       execution,
       document.risk_policy ?? null,
     ]
@@ -1120,6 +1122,32 @@ function PolicyTab({
               errors={errors.filter((error) => error.field === 'refresh_review')}
               onChange={(value) => update({ refresh_review: value })}
             />
+            <div className="space-y-2 border-t border-line pt-3">
+              <label className="flex items-center gap-2 text-xs font-medium text-ink">
+                <input
+                  type="checkbox"
+                  checked={draft.advisory_polish_skip_review ?? false}
+                  onChange={(event) => update({ advisory_polish_skip_review: event.target.checked })}
+                />
+                Skip re-review on advisory-only polish
+              </label>
+              <p className="text-xs text-faint">
+                When enabled, an approved round with only P3/P4 findings offers one bounded polish pass that can close
+                without a new review round.
+              </p>
+              <Field label="Advisory polish line cap">
+                <Input
+                  aria-label="Advisory polish line cap"
+                  type="number"
+                  min={1}
+                  value={draft.advisory_polish_max_lines ?? 200}
+                  onChange={(event) => {
+                    const parsed = Number.parseInt(event.target.value, 10)
+                    update({ advisory_polish_max_lines: Number.isFinite(parsed) ? parsed : 200 })
+                  }}
+                />
+              </Field>
+            </div>
           </div>
         </CardContent>
       </Card>

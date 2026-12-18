@@ -428,6 +428,16 @@ type WorkOrderStore interface {
 	// SubmitImplementationCommand records an implementation submission and
 	// completes the order's own job in one atomic write (component-work-orders).
 	SubmitImplementationCommand(ctx context.Context, lease taskops.TaskLease, request ImplementationSubmission) (core.Job, error)
+	// CompleteAdvisoryPolishSubmissionCommand atomically completes an in-scope
+	// advisory-polish submission: either fast-closing to approved/merge_approval
+	// (with transaction-time RiskAcceptanceHold) when verifyStage is false, or
+	// arming polish_fast_close_active and advancing to StageVerify when true.
+	CompleteAdvisoryPolishSubmissionCommand(ctx context.Context, lease taskops.TaskLease, taskID, jobID, headSHA string, verifyStage bool) (core.Task, error)
+	// ClearAdvisoryPolishExemptionCommand atomically clears polish fast-close
+	// state, sets durable polish_fallback_delta, emits
+	// review.advisory_polish_exemption_cleared when reason is non-empty, and
+	// optionally advances to nextStage.
+	ClearAdvisoryPolishExemptionCommand(ctx context.Context, lease taskops.TaskLease, taskID, jobID, headSHA, reason string, nextStage core.Stage) (core.Task, error)
 	QueueReviewPublication(ctx context.Context, publication core.ReviewPublication) error
 	GetReviewPublication(ctx context.Context, reviewWorkOrderID string) (core.ReviewPublication, error)
 	UpdateReviewPublication(ctx context.Context, publication core.ReviewPublication) error

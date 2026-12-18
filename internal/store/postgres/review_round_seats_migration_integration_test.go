@@ -63,9 +63,9 @@ func TestReviewRoundSeatsMigrationIntegration(t *testing.T) {
 		VALUES ($1,1,'plan',0,'[]','[]',true,$2,$2,'','')`, taskID, now); err != nil {
 		t.Fatal(err)
 	}
-	// CreateJob reads today's task row. The columns migrations 157, 161, and
-	// 172 add are unrelated to this migration, and each replays over them.
-	if _, err = pool.Exec(ctx, `ALTER TABLE tasks ADD COLUMN IF NOT EXISTS check_status_deadline timestamptz, ADD COLUMN IF NOT EXISTS check_status_deadline_head text, ADD COLUMN IF NOT EXISTS plan_state text NOT NULL DEFAULT 'needed', ADD COLUMN IF NOT EXISTS crate_id text`); err != nil {
+	// CreateJob reads today's task row. The columns migrations 157, 161,
+	// 172, and 203 add are unrelated to this migration, and each replays over them.
+	if _, err = pool.Exec(ctx, `ALTER TABLE tasks ADD COLUMN IF NOT EXISTS check_status_deadline timestamptz, ADD COLUMN IF NOT EXISTS check_status_deadline_head text, ADD COLUMN IF NOT EXISTS plan_state text NOT NULL DEFAULT 'needed', ADD COLUMN IF NOT EXISTS crate_id text, ADD COLUMN IF NOT EXISTS polish_pending boolean NOT NULL DEFAULT false, ADD COLUMN IF NOT EXISTS polish_fast_close_active boolean NOT NULL DEFAULT false, ADD COLUMN IF NOT EXISTS polish_fallback_delta boolean NOT NULL DEFAULT false, ADD COLUMN IF NOT EXISTS polish_baseline_sha text NOT NULL DEFAULT '', ADD COLUMN IF NOT EXISTS polish_head_sha text NOT NULL DEFAULT '', ADD COLUMN IF NOT EXISTS polish_round integer NOT NULL DEFAULT 0, ADD COLUMN IF NOT EXISTS polish_cited_paths text NOT NULL DEFAULT '[]'`); err != nil {
 		t.Fatal(err)
 	}
 	legacy := newStore(pool)

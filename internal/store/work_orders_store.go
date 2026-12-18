@@ -977,9 +977,35 @@ func (m *memory) AcceptReviewDecisionCommand(ctx context.Context, lease taskops.
 			m.appendEventLocked(ctx, event)
 		}
 		command, next, recovery = plan.Command, plan.NextStage, plan.Recovery
-	} else if ReviewAcceptAdmitted(decision, aggregate.Verdict, riskHold) {
-		// DEC-64(8): one running -> approved edge, no intervention.
-		command, recovery = core.TaskReviewAccept, ""
+		task.PolishPending = false
+		task.PolishFastCloseActive = false
+		task.PolishFallbackDelta = false
+		task.PolishBaselineSHA = ""
+		task.PolishHeadSHA = ""
+		task.PolishRound = 0
+		task.PolishCitedPaths = nil
+	} else if offerPolish, citedPaths, findingCount := ShouldOfferAdvisoryPolish(task, decision, aggregate.Verdict, aggregate.ApprovedHeadSHA, findingEntriesSlice(m.taskFindings[task.ID]), m.events[task.ID]); offerPolish {
+		command, next, recovery = core.TaskStageAdvance, core.StageImplement, core.Stage("")
+		task.PolishPending = true
+		task.PolishFastCloseActive = false
+		task.PolishFallbackDelta = false
+		task.PolishBaselineSHA = aggregate.ApprovedHeadSHA
+		task.PolishHeadSHA = ""
+		task.PolishRound = decision.ReviewRound
+		task.PolishCitedPaths = citedPaths
+		m.appendEventLocked(ctx, AdvisoryPolishOfferedEvent(task, decision.JobID, decision.ReviewRound, aggregate.ApprovedHeadSHA, citedPaths, findingCount))
+	} else {
+		task.PolishPending = false
+		task.PolishFastCloseActive = false
+		task.PolishFallbackDelta = false
+		task.PolishBaselineSHA = ""
+		task.PolishHeadSHA = ""
+		task.PolishRound = 0
+		task.PolishCitedPaths = nil
+		if ReviewAcceptAdmitted(decision, aggregate.Verdict, riskHold) {
+			// DEC-64(8): one running -> approved edge, no intervention.
+			command, recovery = core.TaskReviewAccept, ""
+		}
 	}
 	fromState, fromStage := task.State, task.NextStage
 	state, err := core.TransitionTask(fromState, command)

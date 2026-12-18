@@ -1488,6 +1488,7 @@ export interface TaskPolicyContract {
   // (feature-delta-review-rounds DR-1).
   later_round_review?: LaterRoundReview
   advisory_polish_skip_review?: boolean
+  advisory_polish_max_lines?: number
   // Present only when the task froze a risk policy in mode record or enforce
   // (req-risk-based-review REQ-1, AC-1.1).
   risk?: RiskPolicy
@@ -1625,6 +1626,7 @@ export interface WorkspaceConfigDocument {
   later_round_review?: LaterRoundReview
   refresh_review?: WorkspaceRefreshReview
   advisory_polish_skip_review?: boolean
+  advisory_polish_max_lines?: number
   execution: ExecutionPolicy
   repos: WorkspaceConfigRepo[]
   monitor?: {

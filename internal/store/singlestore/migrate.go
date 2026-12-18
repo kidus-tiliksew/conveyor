@@ -352,6 +352,11 @@ func (s *Store) migrateFiles(ctx context.Context, files []migration) error {
 				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)
 			}
 		}
+		if file.version == advisoryPolishMigrationVersion {
+			if err := s.addNullableColumns(ctx, advisoryPolishColumns...); err != nil {
+				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)
+			}
+		}
 		if file.version == reviewSeatCoverageMigrationVersion {
 			if err := s.addNullableColumns(ctx, reviewRoundSeatsCarriedColumn); err != nil {
 				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)
@@ -612,6 +617,18 @@ var usageTelemetryColumns = []nullableColumn{
 	{"work_orders", "resolved_model", "VARCHAR(256) NULL"},
 	{"jobs", "cache_read_tokens", "BIGINT NOT NULL DEFAULT 0"},
 	{"jobs", "cache_write_tokens", "BIGINT NOT NULL DEFAULT 0"},
+}
+
+const advisoryPolishMigrationVersion = 70
+
+var advisoryPolishColumns = []nullableColumn{
+	{"tasks", "polish_pending", "TINYINT(1) NOT NULL DEFAULT 0"},
+	{"tasks", "polish_fast_close_active", "TINYINT(1) NOT NULL DEFAULT 0"},
+	{"tasks", "polish_fallback_delta", "TINYINT(1) NOT NULL DEFAULT 0"},
+	{"tasks", "polish_baseline_sha", "LONGTEXT NOT NULL DEFAULT ''"},
+	{"tasks", "polish_head_sha", "LONGTEXT NOT NULL DEFAULT ''"},
+	{"tasks", "polish_round", "INT NOT NULL DEFAULT 0"},
+	{"tasks", "polish_cited_paths", "LONGTEXT NOT NULL DEFAULT '[]'"},
 }
 
 // reviewSeatCoverageMigrationVersion adds review_round_seats.carried_seats

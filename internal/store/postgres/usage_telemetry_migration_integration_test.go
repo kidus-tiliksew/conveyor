@@ -62,6 +62,13 @@ func TestUsageTelemetryMigrationIntegration(t *testing.T) {
 	workspace := "usage-" + core.NewTaskID()
 	exec(`INSERT INTO workspaces(id, name) VALUES ($1, $1)`, workspace)
 	exec(`INSERT INTO repos(workspace_id, name, url, default_base) VALUES ($1, 'conveyor', 'https://example.test/conveyor', 'main')`, workspace)
+	// CreateTask reads today's task row. Migration 203's statements are safe
+	// to replay, so the ledger stays at usageTelemetryMigration-1 and the upgrade applies it again.
+	polish, err := migrationFiles.ReadFile("migrations/203_advisory_polish_fast_close.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec(string(polish))
 
 	st := newStore(pool)
 	ctx := store.WithWorkspace(base, workspace)

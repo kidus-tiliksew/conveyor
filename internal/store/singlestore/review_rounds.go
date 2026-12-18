@@ -543,6 +543,10 @@ ORDER BY version DESC LIMIT 1`, documentWorkspace(ctx), id, version, version, ve
 		}
 
 		command, next, recovery := core.TaskGateMerge, core.Stage(""), core.StageImplement
+		polishOffered := false
+		var polishCitedPaths []string
+		var polishBaselineSHA string
+		var polishRound int
 		if aggregate.Verdict == "changes_requested" {
 			count, window, countErr := bounceCountsTx(ctx, tx, decision.TaskID)
 			if countErr != nil {
@@ -571,11 +575,32 @@ ORDER BY version DESC LIMIT 1`, documentWorkspace(ctx), id, version, version, ve
 				}
 			}
 			command, next, recovery = plan.Command, plan.NextStage, plan.Recovery
-		} else if hold, holdErr := riskAcceptanceHoldTx(ctx, tx, before, ratings); holdErr != nil {
-			return holdErr
-		} else if store.ReviewAcceptAdmitted(decision, aggregate.Verdict, hold) {
-			// DEC-64(8): one running -> approved edge, no intervention.
-			command, recovery = core.TaskReviewAccept, ""
+		} else {
+			findings, findingsErr := listTaskFindingsTx(ctx, tx, documentWorkspace(ctx), decision.TaskID)
+			if findingsErr != nil {
+				return findingsErr
+			}
+			var taskEvents []core.Event
+			if before.SetupContract.AdvisoryPolishSkipReview {
+				if taskEvents, err = documentTaskEvents(ctx, tx, decision.TaskID); err != nil {
+					return err
+				}
+			}
+			if offerPolish, citedPaths, findingCount := store.ShouldOfferAdvisoryPolish(before, decision, aggregate.Verdict, aggregate.ApprovedHeadSHA, findings, taskEvents); offerPolish {
+				polishOffered = true
+				polishCitedPaths = citedPaths
+				polishBaselineSHA = aggregate.ApprovedHeadSHA
+				polishRound = decision.ReviewRound
+				command, next, recovery = core.TaskStageAdvance, core.StageImplement, core.Stage("")
+				if err = taskEvent(ctx, tx, store.AdvisoryPolishOfferedEvent(before, decision.JobID, decision.ReviewRound, aggregate.ApprovedHeadSHA, citedPaths, findingCount)); err != nil {
+					return err
+				}
+			} else if hold, holdErr := riskAcceptanceHoldTx(ctx, tx, before, ratings); holdErr != nil {
+				return holdErr
+			} else if store.ReviewAcceptAdmitted(decision, aggregate.Verdict, hold) {
+				// DEC-64(8): one running -> approved edge, no intervention.
+				command, recovery = core.TaskReviewAccept, ""
+			}
 		}
 		fromState := core.TaskState(before.State)
 		state, transitionErr := core.TransitionTask(fromState, command)
@@ -592,6 +617,20 @@ ORDER BY version DESC LIMIT 1`, documentWorkspace(ctx), id, version, version, ve
 			}
 		}
 		values := map[string]any{"state": state, "gate_kind": string(core.GateKindFor(state, command)), "next_stage": next, "recovery_stage": recovery}
+		if polishOffered || before.PolishPending || before.PolishFastCloseActive || before.PolishFallbackDelta || before.PolishBaselineSHA != "" || before.PolishHeadSHA != "" || before.PolishRound != 0 {
+			cited := polishCitedPaths
+			if cited == nil {
+				cited = []string{}
+			}
+			citedJSON, _ := json.Marshal(cited)
+			values["polish_pending"] = polishOffered
+			values["polish_fast_close_active"] = false
+			values["polish_fallback_delta"] = false
+			values["polish_baseline_sha"] = polishBaselineSHA
+			values["polish_head_sha"] = ""
+			values["polish_round"] = polishRound
+			values["polish_cited_paths"] = string(citedJSON)
+		}
 		if aggregate.Verdict == "approve" && aggregate.ApprovedHeadSHA != "" {
 			values["reviewed_head_sha"] = aggregate.ApprovedHeadSHA
 			if state == core.TaskApproved && !nonAdvancingRefresh {

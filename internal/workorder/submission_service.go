@@ -237,6 +237,40 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 			return nil, err
 		}
 	}
+	isPolishOrder := order.ReasonCode == core.WorkOrderReasonAdvisoryPolish
+	polishRound := task.PolishRound
+	if polishRound == 0 {
+		polishRound = order.ReviewRound
+	}
+	var polishRoundAdvisory []core.FindingLedgerEntry
+	polishCitedSet := make(map[string]struct{}, len(task.PolishCitedPaths))
+	for _, p := range task.PolishCitedPaths {
+		if cleaned := core.NormalizePolishPath(p); cleaned != "" {
+			polishCitedSet[cleaned] = struct{}{}
+		}
+	}
+	if isPolishOrder {
+		dispByFinding := make(map[string]core.FindingDisposition, len(findingDispositions))
+		for _, d := range findingDispositions {
+			dispByFinding[d.FindingID] = d
+		}
+		for _, f := range openFindings {
+			if f.ReviewRound != polishRound || f.Severity.IsBlocking() {
+				continue
+			}
+			polishRoundAdvisory = append(polishRoundAdvisory, f)
+			d, ok := dispByFinding[f.FindingID]
+			if !ok {
+				return nil, store.Refusef("advisory-polish submission requires a finding_dispositions entry for %s (%s)", f.FindingID, f.Severity)
+			}
+			if d.Status != core.FindingDispositionFixed && d.Status != core.FindingDispositionAcceptedAdvisory {
+				return nil, store.Refusef("advisory-polish submission requires disposition status fixed or accepted_advisory for %s (got %s)", f.FindingID, d.Status)
+			}
+			if p := core.NormalizePolishPath(f.Location); p != "" {
+				polishCitedSet[p] = struct{}{}
+			}
+		}
+	}
 	compactEvents, err := s.Store.ListCompactEvents(ctx, task.ID)
 	if err != nil {
 		return nil, err
@@ -529,6 +563,72 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 	if err = s.completeImplementationSubmission(ctx, order, headSHA, repo.GitHub != "", documentationEvidence, store.SubmissionReviewSeats{Declared: reviewSeats}, headRisk, governanceResult, findingDispositions, resetSeatCoverage); err != nil {
 		return nil, err
 	}
+	if isPolishOrder {
+		polishInScope, polishFallbackReason := s.evaluateAdvisoryPolishScope(ctx, task, order, repo.GitHub, headSHA, polishRoundAdvisory, polishCitedSet, findingDispositions)
+		if polishInScope {
+			updatedTask, polishErr := taskops.New(s.Store).CompleteAdvisoryPolishSubmission(ctx, task.ID, order.JobID, headSHA, task.SetupContract.VerifyStage)
+			if polishErr != nil {
+				return nil, polishErr
+			}
+			if !task.SetupContract.VerifyStage {
+				if s.Dispatcher != nil {
+					s.Dispatcher.SyncReviewPolicyStatusAfterAct(ctx, task.ID)
+					if updatedTask.State == core.TaskApproved && !updatedTask.MergeApproval {
+						s.Dispatcher.MergeVerifiedRefresh(ctx, task.ID)
+					}
+				}
+				return map[string]any{
+					"pr_url":                      prURL,
+					"advisory_polish_fast_closed": true,
+					"await_review":                false,
+					"head_sha":                    headSHA,
+					"context_freshness":           freshness,
+					"governance":                  governanceResult,
+				}, nil
+			}
+			if s.Dispatcher != nil {
+				s.Dispatcher.Enqueue(ctx, task.ID)
+			}
+			return map[string]any{
+				"pr_url": prURL,
+				"advisory_polish_fast_close_pending_verify": true,
+				"next_stage":        core.StageVerify,
+				"await_review":      false,
+				"head_sha":          headSHA,
+				"context_freshness": freshness,
+				"governance":        governanceResult,
+			}, nil
+		}
+		nextStage := core.StageReview
+		if task.SetupContract.VerifyStage {
+			nextStage = core.StageVerify
+		}
+		if _, polishErr := taskops.New(s.Store).ClearAdvisoryPolishExemption(ctx, task.ID, order.JobID, headSHA, polishFallbackReason, nextStage); polishErr != nil {
+			return nil, polishErr
+		}
+		reviewExecution := cfg.Routing.Stages["review"].Execution
+		if s.Dispatcher != nil {
+			s.Dispatcher.Enqueue(ctx, task.ID)
+		}
+		result := map[string]any{
+			"pr_url":                          prURL,
+			"review_execution":                reviewExecution,
+			"await_review":                    true,
+			"advisory_polish_fallback_delta":  true,
+			"advisory_polish_fallback_reason": polishFallbackReason,
+			"context_freshness":               freshness,
+			"governance":                      governanceResult,
+		}
+		if nextStage == core.StageVerify {
+			result["next_stage"] = nextStage
+		}
+		return withReviewSeatsResult(result, reviewSeats, true), nil
+	}
+	if task.PolishFastCloseActive || task.PolishPending {
+		if _, polishErr := taskops.New(s.Store).ClearAdvisoryPolishExemption(ctx, task.ID, order.JobID, headSHA, "head_superseded", ""); polishErr != nil {
+			return nil, polishErr
+		}
+	}
 	riskWorkOrderID, err := s.submittedHeadRiskOrder(ctx, task.ID, headRisk)
 	if err != nil {
 		return nil, err
@@ -777,6 +877,19 @@ func (s *Service) submissionReviewScope(ctx context.Context, task core.Task, ord
 			fixedPlan = &plan
 		}
 		return fields(fixed.ReviewScope, fixed.ReviewBaselineSHA, fixedPlan), nil
+	}
+	if task.PolishBaselineSHA != "" && (task.PolishFallbackDelta || order.ReasonCode == core.WorkOrderReasonAdvisoryPolish) {
+		if headSHA == "" || headSHA == task.PolishBaselineSHA {
+			return fields(store.ReviewScopeFull, baseSHA, nil), nil
+		}
+		result, ancestryErr := s.submissionAncestry(ctx, slug, task.PolishBaselineSHA, headSHA)
+		if ancestryErr != nil || result.Status != "ahead" || result.BehindBy != 0 {
+			if ancestryErr != nil {
+				s.logf("submission_review_scope task_id=%s head=%s polish_baseline=%s outcome=full ancestry_error=%v", task.ID, headSHA, task.PolishBaselineSHA, ancestryErr)
+			}
+			return fields(store.ReviewScopeFull, baseSHA, nil), nil
+		}
+		return fields(store.ReviewScopeDelta, task.PolishBaselineSHA, nil), nil
 	}
 	policy := task.SetupContract.LaterRoundReviewScope()
 	var orders []core.WorkOrder
@@ -1339,6 +1452,20 @@ func (s *Service) submissionReplayResult(ctx context.Context, order core.WorkOrd
 	}
 	refresh, refreshed := dispatchedRefresh{}, false
 	if !advanced {
+		if fastClosed, fcErr := s.submissionPolishFastClosed(ctx, order); fcErr != nil {
+			return nil, fcErr
+		} else if fastClosed {
+			result := map[string]any{
+				"advisory_polish_fast_closed": true,
+				"head_sha":                    order.HeadSHA,
+				"await_review":                false,
+				"replayed":                    true,
+			}
+			if prURL := s.recordedPRURL(ctx, task.ID); prURL != "" {
+				result["pr_url"] = prURL
+			}
+			return result, nil
+		}
 		if escalated, round, escErr := s.submissionDisputeEscalated(ctx, order); escErr != nil {
 			return nil, escErr
 		} else if escalated {

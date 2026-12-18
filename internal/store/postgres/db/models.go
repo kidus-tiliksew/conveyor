@@ -300,6 +300,13 @@ type Task struct {
 	PlanState               string             `json:"plan_state"`
 	CrateID                 pgtype.Text        `json:"crate_id"`
 	AssigneeCompanionID     pgtype.Text        `json:"assignee_companion_id"`
+	PolishPending           bool               `json:"polish_pending"`
+	PolishFastCloseActive   bool               `json:"polish_fast_close_active"`
+	PolishFallbackDelta     bool               `json:"polish_fallback_delta"`
+	PolishBaselineSha       string             `json:"polish_baseline_sha"`
+	PolishHeadSha           string             `json:"polish_head_sha"`
+	PolishRound             int32              `json:"polish_round"`
+	PolishCitedPaths        string             `json:"polish_cited_paths"`
 }
 
 type TaskDependency struct {

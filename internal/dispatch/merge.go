@@ -1583,6 +1583,10 @@ func (d *Dispatcher) MergeVerifiedRefresh(ctx context.Context, taskID string) {
 		log.Printf("[task %s] read task after verification: %v", taskID, err)
 		return
 	}
+	if task.State == core.TaskAwaiting && task.GateKind == core.GateKindMergeApproval {
+		d.syncReviewPolicyStatusAfter(ctx, task, false)
+		return
+	}
 	if task.State != core.TaskApproved {
 		return
 	}

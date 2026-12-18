@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"mime"
+	"path"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -171,21 +172,28 @@ type Task struct {
 	// IntakePlan is the plan filed with the task, recorded as plan version 1
 	// in the creating transaction and never stored on the task row
 	// (component-plan-state invariant 2).
-	IntakePlan         *IntakePlan           `json:"-"`
-	PolicyVersion      int                   `json:"policy_version"`
-	SetupName          string                `json:"-"` // retired live selector; retained for legacy row decoding
-	SetupContract      config.PolicyContract `json:"policy_contract"`
-	ReviewedHeadSHA    string                `json:"reviewed_head_sha,omitempty"`
-	ApprovedHeadSHA    string                `json:"approved_head_sha,omitempty"`
-	ApprovalStale      bool                  `json:"approval_stale,omitempty"`
-	RefreshBaselineSHA string                `json:"refresh_baseline_sha,omitempty"`
-	RefreshHeadSHA     string                `json:"refresh_head_sha,omitempty"`
-	RefreshReviewScope string                `json:"refresh_review_scope,omitempty"`
-	Repo               string                `json:"repo"` // repo name within the workspace; multi-repo sets are Phase 8
-	BaseBranch         string                `json:"base_branch"`
-	Branch             string                `json:"branch"` // current assigned branch; intake default is conveyor/task-<id>
-	State              TaskState             `json:"state"`
-	GateKind           GateKind              `json:"gate_kind,omitempty"`
+	IntakePlan            *IntakePlan           `json:"-"`
+	PolicyVersion         int                   `json:"policy_version"`
+	SetupName             string                `json:"-"` // retired live selector; retained for legacy row decoding
+	SetupContract         config.PolicyContract `json:"policy_contract"`
+	ReviewedHeadSHA       string                `json:"reviewed_head_sha,omitempty"`
+	ApprovedHeadSHA       string                `json:"approved_head_sha,omitempty"`
+	ApprovalStale         bool                  `json:"approval_stale,omitempty"`
+	RefreshBaselineSHA    string                `json:"refresh_baseline_sha,omitempty"`
+	RefreshHeadSHA        string                `json:"refresh_head_sha,omitempty"`
+	RefreshReviewScope    string                `json:"refresh_review_scope,omitempty"`
+	PolishPending         bool                  `json:"polish_pending,omitempty"`
+	PolishFastCloseActive bool                  `json:"polish_fast_close_active,omitempty"`
+	PolishFallbackDelta   bool                  `json:"polish_fallback_delta,omitempty"`
+	PolishBaselineSHA     string                `json:"polish_baseline_sha,omitempty"`
+	PolishHeadSHA         string                `json:"polish_head_sha,omitempty"`
+	PolishRound           int                   `json:"polish_round,omitempty"`
+	PolishCitedPaths      []string              `json:"polish_cited_paths,omitempty"`
+	Repo                  string                `json:"repo"` // repo name within the workspace; multi-repo sets are Phase 8
+	BaseBranch            string                `json:"base_branch"`
+	Branch                string                `json:"branch"` // current assigned branch; intake default is conveyor/task-<id>
+	State                 TaskState             `json:"state"`
+	GateKind              GateKind              `json:"gate_kind,omitempty"`
 	// CheckStatusDeadline is when the recorded check-status wait of
 	// CheckStatusDeadlineHead falls due (req-review-gates-evidence AC-1.5). A
 	// head other than the task's approved head starts fresh.
@@ -1455,6 +1463,49 @@ func NormalizeReviewFindings(findings []ReviewFinding) ([]ReviewFinding, error) 
 	return out, nil
 }
 
+const (
+	// WorkOrderReasonAdvisoryPolish marks a bounded implementation pass
+	// offered after an approved review round with only p3/p4 findings.
+	WorkOrderReasonAdvisoryPolish = "advisory-polish"
+)
+
+// NormalizePolishPath extracts a clean repository-relative file path from a
+// structured finding's location string (stripping line/column/fragment
+// suffixes). It returns "" when no valid file path is present.
+func NormalizePolishPath(location string) string {
+	s := strings.TrimSpace(location)
+	if s == "" {
+		return ""
+	}
+	if idx := strings.IndexByte(s, '#'); idx >= 0 {
+		s = s[:idx]
+	}
+	if idx := strings.LastIndexByte(s, ':'); idx > 0 {
+		suffix := s[idx+1:]
+		isLineRef := len(suffix) > 0
+		for i := 0; i < len(suffix); i++ {
+			c := suffix[i]
+			if (c < '0' || c > '9') && c != '-' && c != ':' && c != ',' && c != 'L' {
+				isLineRef = false
+				break
+			}
+		}
+		if isLineRef {
+			s = s[:idx]
+		}
+	}
+	s = strings.TrimSpace(s)
+	s = strings.TrimPrefix(s, "/")
+	if s == "" {
+		return ""
+	}
+	cleaned := path.Clean(s)
+	if cleaned == "." || cleaned == "" || strings.HasPrefix(cleaned, "..") {
+		return ""
+	}
+	return cleaned
+}
+
 // FindingDispositionStatus is the implementer's disposition for an open finding.
 type FindingDispositionStatus string
 
@@ -1496,6 +1547,9 @@ func NormalizeFindingDispositions(dispositions []FindingDisposition) ([]FindingD
 		}
 		seen[id] = struct{}{}
 		status := FindingDispositionStatus(strings.ToLower(strings.TrimSpace(string(d.Status))))
+		if status == "skipped" {
+			status = FindingDispositionAcceptedAdvisory
+		}
 		if !status.Valid() {
 			return nil, fmt.Errorf("finding_dispositions[%d]: invalid status %q (must be fixed, wont_fix, disputed, or accepted_advisory)", i, d.Status)
 		}

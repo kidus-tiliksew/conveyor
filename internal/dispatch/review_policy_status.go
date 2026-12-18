@@ -174,6 +174,18 @@ func approvingAgentReviewsAt(events []core.Event, head string) int {
 				return 0
 			}
 			head, followed = skip.ApprovedHead, true
+		case "review.advisory_polish_fast_closed":
+			var closed struct {
+				BaselineSHA string `json:"baseline_sha"`
+				HeadSHA     string `json:"head_sha"`
+			}
+			if json.Unmarshal(events[i].Payload, &closed) != nil {
+				return 0
+			}
+			if broken || closed.HeadSHA != head || closed.BaselineSHA == "" {
+				return 0
+			}
+			head, followed = closed.BaselineSHA, true
 		case "pipeline.bounced":
 			if followed {
 				return 0

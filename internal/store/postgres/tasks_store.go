@@ -562,7 +562,8 @@ SELECT t.supersedes, t.superseded_by, t.intake_operator_direction, t.id, t.works
 	t.state, t.parent_task_id, t.created_at, t.updated_at, t.next_stage, t.recovery_stage, t.intake_key,
 	t.mode, t.spec_approval, t.merge_approval, t.policy_version, t.setup_name, t.setup_contract, t.hold,
 	t.reviewed_head_sha, t.approved_head_sha, t.approval_stale, t.refresh_baseline_sha, t.refresh_head_sha,
-	t.refresh_review_scope, t.origin_spec_version, t.origin_sub_id, t.assignee_user_id, t.gate_kind, t.check_status_deadline, t.check_status_deadline_head, t.plan_state, t.crate_id, t.assignee_companion_id
+	t.refresh_review_scope, t.origin_spec_version, t.origin_sub_id, t.assignee_user_id, t.gate_kind, t.check_status_deadline, t.check_status_deadline_head, t.plan_state, t.crate_id, t.assignee_companion_id,
+	t.polish_pending, t.polish_fast_close_active, t.polish_fallback_delta, t.polish_baseline_sha, t.polish_head_sha, t.polish_round, t.polish_cited_paths
 FROM tasks t
 WHERE t.workspace_id=$1 AND t.assignee_user_id=$2
   AND t.state NOT IN ('merged','closed')
@@ -2080,6 +2081,10 @@ func taskFromDB(task db.Task) core.Task {
 		deadline := task.CheckStatusDeadline.Time.UTC()
 		checkStatusDeadline = &deadline
 	}
+	var polishCitedPaths []string
+	if task.PolishCitedPaths != "" {
+		_ = json.Unmarshal([]byte(task.PolishCitedPaths), &polishCitedPaths)
+	}
 	return core.Task{
 		CheckStatusDeadline: checkStatusDeadline, CheckStatusDeadlineHead: task.CheckStatusDeadlineHead.String,
 		ID: task.ID, Workspace: task.WorkspaceID, Source: task.Source, IntakeKey: task.IntakeKey.String,
@@ -2091,6 +2096,8 @@ func taskFromDB(task db.Task) core.Task {
 		SetupName:     task.SetupName, SetupContract: setup,
 		ReviewedHeadSHA: task.ReviewedHeadSha, ApprovedHeadSHA: task.ApprovedHeadSha, ApprovalStale: task.ApprovalStale,
 		RefreshBaselineSHA: task.RefreshBaselineSha, RefreshHeadSHA: task.RefreshHeadSha, RefreshReviewScope: task.RefreshReviewScope,
+		PolishPending: task.PolishPending, PolishFastCloseActive: task.PolishFastCloseActive, PolishFallbackDelta: task.PolishFallbackDelta,
+		PolishBaselineSHA: task.PolishBaselineSha, PolishHeadSHA: task.PolishHeadSha, PolishRound: int(task.PolishRound), PolishCitedPaths: polishCitedPaths,
 		BaseBranch: task.BaseBranch, Branch: task.Branch,
 		State: core.TaskState(task.State), GateKind: core.GateKind(task.GateKind.String), NextStage: core.Stage(task.NextStage), RecoveryStage: core.Stage(task.RecoveryStage),
 		ParentTaskID: task.ParentTaskID.String, OriginSpecVersion: int(task.OriginSpecVersion), OriginSubID: task.OriginSubID,

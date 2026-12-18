@@ -12,11 +12,13 @@ import (
 )
 
 type taskPolicyUpdatePayload struct {
-	MaxBounces     *int    `json:"max_bounces,omitempty"`
-	RefreshReview  *string `json:"refresh_review,omitempty"`
-	ReviewMinSeats *int    `json:"review_min_seats,omitempty"`
-	Reason         string  `json:"reason"`
-	RequestID      string  `json:"request_id"`
+	MaxBounces               *int    `json:"max_bounces,omitempty"`
+	RefreshReview            *string `json:"refresh_review,omitempty"`
+	ReviewMinSeats           *int    `json:"review_min_seats,omitempty"`
+	AdvisoryPolishSkipReview *bool   `json:"advisory_polish_skip_review,omitempty"`
+	AdvisoryPolishMaxLines   *int    `json:"advisory_polish_max_lines,omitempty"`
+	Reason                   string  `json:"reason"`
+	RequestID                string  `json:"request_id"`
 }
 
 func taskSetMaxBouncesCmd() *cobra.Command {
@@ -44,6 +46,57 @@ func taskSetMaxBouncesCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().IntVar(&maxBounces, "max-bounces", 0, "maximum review bounces before holding the task (at least 1, required)")
+	cmd.Flags().StringVarP(&reason, "reason", "r", "", "operator reason recorded with the change (required)")
+	return cmd
+}
+
+func taskSetAdvisoryPolishCmd() *cobra.Command {
+	var reason string
+	var skipReview string
+	var maxLines int
+	cmd := &cobra.Command{
+		Use:   "set-advisory-polish <task-id> [--skip-review on|off] [--max-lines <n>] --reason <text>",
+		Short: "Change a task's advisory-polish fast-close policy",
+		Long: "Sets the task's frozen advisory_polish_skip_review and/or advisory_polish_max_lines policy, " +
+			"with a required operator reason.",
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			payload := taskPolicyUpdatePayload{Reason: reason}
+			var parts []string
+			if cmd.Flags().Changed("skip-review") {
+				switch strings.ToLower(strings.TrimSpace(skipReview)) {
+				case "on", "true":
+					v := true
+					payload.AdvisoryPolishSkipReview = &v
+					parts = append(parts, "advisory_polish_skip_review=true")
+				case "off", "false":
+					v := false
+					payload.AdvisoryPolishSkipReview = &v
+					parts = append(parts, "advisory_polish_skip_review=false")
+				default:
+					return fmt.Errorf("--skip-review must be on or off")
+				}
+			}
+			if cmd.Flags().Changed("max-lines") {
+				if maxLines < 1 {
+					return fmt.Errorf("--max-lines must be at least 1")
+				}
+				payload.AdvisoryPolishMaxLines = &maxLines
+				parts = append(parts, fmt.Sprintf("advisory_polish_max_lines=%d", maxLines))
+			}
+			if len(parts) == 0 {
+				return fmt.Errorf("at least one of --skip-review or --max-lines is required")
+			}
+			requestID, err := newReviewSeatRequestID()
+			if err != nil {
+				return err
+			}
+			payload.RequestID = requestID
+			return runTaskPolicyUpdate(newClient(), cmd.OutOrStdout(), args[0], payload, strings.Join(parts, ", "))
+		},
+	}
+	cmd.Flags().StringVar(&skipReview, "skip-review", "", "enable or disable advisory-polish fast-close (on or off)")
+	cmd.Flags().IntVar(&maxLines, "max-lines", 0, "maximum added+removed lines for advisory-polish fast-close (at least 1)")
 	cmd.Flags().StringVarP(&reason, "reason", "r", "", "operator reason recorded with the change (required)")
 	return cmd
 }

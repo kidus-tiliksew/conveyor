@@ -550,3 +550,171 @@ func (s *Store) EnqueueCheckStatusRetry(ctx context.Context, id string) (bool, e
 	}
 	return inserted, nil
 }
+
+func (s *Store) CompleteAdvisoryPolishSubmissionCommand(ctx context.Context, lease taskops.TaskLease, taskID, jobID, headSHA string, verifyStage bool) (core.Task, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "CompleteAdvisoryPolishSubmissionCommand")
+	if _, err := store.RequireActor(ctx); err != nil {
+		return core.Task{}, err
+	}
+	if !lease.ValidFor(taskID) {
+		return core.Task{}, fmt.Errorf("advisory polish completion requires a valid taskops lease")
+	}
+	var updated core.Task
+	err := s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
+		before, err := q.GetTask(ctx, db.GetTaskParams{ID: taskID, WorkspaceID: workspace(ctx)})
+		if err != nil {
+			return err
+		}
+		task := taskFromDB(before)
+		fromState, fromStage := task.State, task.NextStage
+		if verifyStage {
+			state, transErr := core.TransitionTask(fromState, core.TaskStageAdvance)
+			if transErr != nil {
+				return transErr
+			}
+			if _, err = tx.Exec(ctx, `UPDATE tasks SET polish_pending=false, polish_fast_close_active=true, polish_fallback_delta=false, polish_head_sha=$1, reviewed_head_sha=$1, updated_at=now() WHERE id=$2 AND workspace_id=$3`, headSHA, taskID, workspace(ctx)); err != nil {
+				return err
+			}
+			if _, err = q.UpdateTaskTransition(ctx, db.UpdateTaskTransitionParams{
+				ID: taskID, WorkspaceID: workspace(ctx), ExpectedState: before.State,
+				State: string(state), NextStage: string(core.StageVerify), RecoveryStage: "",
+				GateKind: string(core.GateKindFor(state, core.TaskStageAdvance)),
+			}); err != nil {
+				return taskStateGuardError(ctx, q, taskID, string(core.TaskStageAdvance), err)
+			}
+			if err = insertEvent(ctx, q, core.Event{TaskID: taskID, JobID: jobID, Kind: "task.state_changed", Payload: core.JSONPayload(map[string]any{"from": fromState, "to": state, "command": core.TaskStageAdvance})}); err != nil {
+				return err
+			}
+			if err = insertEvent(ctx, q, core.Event{TaskID: taskID, JobID: jobID, Kind: "pipeline.transition_decided", Payload: core.JSONPayload(map[string]any{"from_stage": fromStage, "next_stage": core.StageVerify, "recovery_stage": "", "state": state})}); err != nil {
+				return err
+			}
+			if state == core.TaskQueued {
+				if _, err = s.enqueueTaskTx(ctx, tx, taskID, workspace(ctx)); err != nil {
+					return err
+				}
+			}
+			after, err := q.GetTask(ctx, db.GetTaskParams{ID: taskID, WorkspaceID: workspace(ctx)})
+			if err != nil {
+				return err
+			}
+			updated = taskFromDB(after)
+			return nil
+		}
+		var ratings []core.RiskRating
+		if task.SetupContract.Risk.Enforcing() {
+			if ratings, err = listRiskRatings(ctx, tx, taskID); err != nil {
+				return err
+			}
+		}
+		riskHold, err := riskAcceptanceHoldTx(ctx, tx, q, task, ratings)
+		if err != nil {
+			return err
+		}
+		command, next, recovery := store.AdvisoryPolishFastCloseTransition(task, riskHold)
+		state, transErr := core.TransitionTask(fromState, command)
+		if transErr != nil {
+			return transErr
+		}
+		if command == core.TaskReviewAccept {
+			if _, err = tx.Exec(ctx, `UPDATE tasks SET reviewed_head_sha=$1, approved_head_sha=$1, approval_stale=false, polish_pending=false, polish_fast_close_active=false, polish_fallback_delta=false, polish_baseline_sha='', polish_head_sha='', polish_round=0, polish_cited_paths='[]', updated_at=now() WHERE id=$2 AND workspace_id=$3`, headSHA, taskID, workspace(ctx)); err != nil {
+				return err
+			}
+		} else {
+			if _, err = tx.Exec(ctx, `UPDATE tasks SET reviewed_head_sha=$1, polish_pending=false, polish_fast_close_active=false, polish_fallback_delta=false, polish_baseline_sha='', polish_head_sha='', polish_round=0, polish_cited_paths='[]', updated_at=now() WHERE id=$2 AND workspace_id=$3`, headSHA, taskID, workspace(ctx)); err != nil {
+				return err
+			}
+		}
+		if _, err = q.UpdateTaskTransition(ctx, db.UpdateTaskTransitionParams{
+			ID: taskID, WorkspaceID: workspace(ctx), ExpectedState: before.State,
+			State: string(state), NextStage: string(next), RecoveryStage: string(recovery),
+			GateKind: string(core.GateKindFor(state, command)),
+		}); err != nil {
+			return taskStateGuardError(ctx, q, taskID, string(command), err)
+		}
+		if err = insertEvent(ctx, q, store.AdvisoryPolishFastClosedEvent(task, jobID, task.PolishRound, task.PolishBaselineSHA, headSHA, false)); err != nil {
+			return err
+		}
+		if err = insertEvent(ctx, q, core.Event{TaskID: taskID, JobID: jobID, Kind: "task.state_changed", Payload: core.JSONPayload(map[string]any{"from": fromState, "to": state, "command": command})}); err != nil {
+			return err
+		}
+		if err = insertEvent(ctx, q, core.Event{TaskID: taskID, JobID: jobID, Kind: "pipeline.transition_decided", Payload: core.JSONPayload(map[string]any{"from_stage": fromStage, "next_stage": next, "recovery_stage": recovery, "state": state})}); err != nil {
+			return err
+		}
+		if state == core.TaskQueued {
+			if _, err = s.enqueueTaskTx(ctx, tx, taskID, workspace(ctx)); err != nil {
+				return err
+			}
+		}
+		after, err := q.GetTask(ctx, db.GetTaskParams{ID: taskID, WorkspaceID: workspace(ctx)})
+		if err != nil {
+			return err
+		}
+		updated = taskFromDB(after)
+		return nil
+	})
+	return updated, err
+}
+
+func (s *Store) ClearAdvisoryPolishExemptionCommand(ctx context.Context, lease taskops.TaskLease, taskID, jobID, headSHA, reason string, nextStage core.Stage) (core.Task, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "ClearAdvisoryPolishExemptionCommand")
+	if _, err := store.RequireActor(ctx); err != nil {
+		return core.Task{}, err
+	}
+	if !lease.ValidFor(taskID) {
+		return core.Task{}, fmt.Errorf("advisory polish exemption clear requires a valid taskops lease")
+	}
+	var updated core.Task
+	err := s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
+		before, err := q.GetTask(ctx, db.GetTaskParams{ID: taskID, WorkspaceID: workspace(ctx)})
+		if err != nil {
+			return err
+		}
+		task := taskFromDB(before)
+		if nextStage != "" {
+			fromState, fromStage := task.State, task.NextStage
+			state, transErr := core.TransitionTask(fromState, core.TaskStageAdvance)
+			if transErr != nil {
+				return transErr
+			}
+			if _, err = q.UpdateTaskTransition(ctx, db.UpdateTaskTransitionParams{
+				ID: taskID, WorkspaceID: workspace(ctx), ExpectedState: before.State,
+				State: string(state), NextStage: string(nextStage), RecoveryStage: "",
+				GateKind: string(core.GateKindFor(state, core.TaskStageAdvance)),
+			}); err != nil {
+				return taskStateGuardError(ctx, q, taskID, string(core.TaskStageAdvance), err)
+			}
+			if err = insertEvent(ctx, q, core.Event{TaskID: taskID, JobID: jobID, Kind: "task.state_changed", Payload: core.JSONPayload(map[string]any{"from": fromState, "to": state, "command": core.TaskStageAdvance})}); err != nil {
+				return err
+			}
+			if err = insertEvent(ctx, q, core.Event{TaskID: taskID, JobID: jobID, Kind: "pipeline.transition_decided", Payload: core.JSONPayload(map[string]any{"from_stage": fromStage, "next_stage": nextStage, "recovery_stage": "", "state": state})}); err != nil {
+				return err
+			}
+			if state == core.TaskQueued {
+				if _, err = s.enqueueTaskTx(ctx, tx, taskID, workspace(ctx)); err != nil {
+					return err
+				}
+			}
+		}
+		if headSHA != "" {
+			if _, err = tx.Exec(ctx, `UPDATE tasks SET polish_pending=false, polish_fast_close_active=false, polish_fallback_delta=true, polish_head_sha=$1, updated_at=now() WHERE id=$2 AND workspace_id=$3`, headSHA, taskID, workspace(ctx)); err != nil {
+				return err
+			}
+		} else {
+			if _, err = tx.Exec(ctx, `UPDATE tasks SET polish_pending=false, polish_fast_close_active=false, polish_fallback_delta=true, updated_at=now() WHERE id=$1 AND workspace_id=$2`, taskID, workspace(ctx)); err != nil {
+				return err
+			}
+		}
+		if reason != "" {
+			if err = insertEvent(ctx, q, store.AdvisoryPolishExemptionClearedEvent(task, jobID, task.PolishRound, task.PolishBaselineSHA, headSHA, reason)); err != nil {
+				return err
+			}
+		}
+		after, err := q.GetTask(ctx, db.GetTaskParams{ID: taskID, WorkspaceID: workspace(ctx)})
+		if err != nil {
+			return err
+		}
+		updated = taskFromDB(after)
+		return nil
+	})
+	return updated, err
+}
