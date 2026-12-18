@@ -15,7 +15,7 @@ func runAdvisoryPolish(t *testing.T, x Fixture) {
 	task := core.Task{
 		ID:            "advisory-polish-st",
 		Workspace:     x.Workspace,
-		Repo:          "repo",
+		Repo:          "conveyor",
 		Title:         "Advisory polish conformance",
 		Branch:        "conveyor/advisory-polish-st",
 		BaseBranch:    "main",
@@ -89,7 +89,7 @@ func runAdvisoryPolish(t *testing.T, x Fixture) {
 	task2 := core.Task{
 		ID:            "advisory-polish-st-2",
 		Workspace:     x.Workspace,
-		Repo:          "repo",
+		Repo:          "conveyor",
 		Title:         "Advisory polish fallback",
 		Branch:        "conveyor/advisory-polish-st-2",
 		BaseBranch:    "main",
