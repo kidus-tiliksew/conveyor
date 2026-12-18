@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/store/storetest"
+	"github.com/kidus-tiliksew/conveyor/internal/taskops"
 )
 
 func TestReleaseCheckpointDecisionValidationAndCitations(t *testing.T) {
@@ -452,6 +454,109 @@ func TestWorkOrderRefusalServiceBranches(t *testing.T) {
 				if strings.Contains(err.Error(), retired) {
 					t.Fatalf("err %q keeps the retired sentence %q", err, retired)
 				}
+			}
+		})
+	}
+}
+
+// TestPlainReleaseClaimRefusalFollowsTheRecoveryWindow is the regression for
+// a plain release after the window's last automatic recovery. The clock has
+// recovered the order as often as the policy allows, the agent releases it
+// again, and a session claims before the clock's next check. In the same
+// window the claim answers the exhausted-recovery stop with the operator as
+// actor; in a window that has rolled it answers the factory's wait. Either
+// refusal reads the clock's decision only: the order, its ledger, and the
+// task's events stay as they were (feature-refusal-next-step change 2;
+// DEC-185(1)).
+func TestPlainReleaseClaimRefusalFollowsTheRecoveryWindow(t *testing.T) {
+	t.Parallel()
+	policy := config.DefaultRecoveryPolicy()
+	for _, c := range []struct {
+		name  string
+		start time.Time
+		code  string
+		actor core.RefusalActor
+	}{
+		{"exhausted", time.Now().UTC(), store.RefusalAutomaticRecoveryExhausted, core.RefusalOperator},
+		{"rolled", time.Now().UTC().Add(-2 * policy.Window), store.RefusalPlainReleaseWait, core.RefusalFactory},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, st, service, order := newLifecycleService(t, "window-"+c.name)
+			tick := func(at time.Time) int {
+				t.Helper()
+				acted, err := taskops.ExecuteWorkOrder(ctx, st, order.TaskID, core.WorkOrderCmdTimeout, func(lease taskops.TaskLease) (int, error) {
+					return st.ApplyWorkOrderClock(ctx, lease, order.TaskID, at)
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return acted
+			}
+			stored := func() core.WorkOrder {
+				t.Helper()
+				got, err := st.GetWorkOrder(ctx, order.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return got
+			}
+			releaseOnce := func(session string) {
+				t.Helper()
+				claim := core.WorkOrderClaim{SessionID: session, ClientToken: session + "-token", ClaimantID: "run:usr_a", Agent: "codex", Model: "gpt"}
+				if _, err := service.Claim(ctx, order.ID, claim); err != nil {
+					t.Fatalf("claim %s: %v", session, err)
+				}
+				release := core.WorkOrderRelease{SessionID: session, Reason: "I stop here.", Outcome: core.WorkOrderOutcomeReleased}
+				if _, err := service.ReleaseClaim(ctx, core.WorkOrderClaimIdentity{ClaimantID: "run:usr_a", SessionID: session}, order.ID, release); err != nil {
+					t.Fatalf("release %s: %v", session, err)
+				}
+			}
+			at := c.start
+			for recovery := 1; recovery <= policy.AutomaticRecoveries; recovery++ {
+				releaseOnce(fmt.Sprintf("session-%d", recovery))
+				tick(at)
+				due := stored().NextAutomaticRecoveryAt
+				if due.IsZero() {
+					t.Fatalf("recovery %d was not scheduled", recovery)
+				}
+				if acted := tick(due); acted != 1 {
+					t.Fatalf("recovery %d acted %d times", recovery, acted)
+				}
+				at = due.Add(time.Minute)
+			}
+			if got := stored(); got.AutomaticRecoveryCount != policy.AutomaticRecoveries {
+				t.Fatalf("recovery count = %d, want %d", got.AutomaticRecoveryCount, policy.AutomaticRecoveries)
+			}
+			releaseOnce("last")
+			before := stored()
+			events, err := st.ListEvents(ctx, order.TaskID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = service.Claim(ctx, order.ID, core.WorkOrderClaim{SessionID: "next", ClientToken: "next-token", ClaimantID: "run:usr_a", Agent: "codex", Model: "gpt"})
+			var refusal *core.Refusal
+			if !errors.As(err, &refusal) || refusal.Code != c.code || refusal.NextStep == nil || refusal.NextStep.Actor != c.actor {
+				t.Fatalf("claim before the next check = %v, want code %s for %s", err, c.code, c.actor)
+			}
+			if !strings.Contains(store.RefusalCauseText(err), "automatic retry is suppressed") {
+				t.Fatalf("the refusal lost the store's original error: %q", store.RefusalCauseText(err))
+			}
+			if c.code == store.RefusalAutomaticRecoveryExhausted && (refusal.Message != "Work order "+order.ID+" has used all of its automatic recoveries." ||
+				refusal.NextStep.Command != "conveyor task status "+order.TaskID) {
+				t.Fatalf("exhausted refusal = %q %+v", refusal.Message, refusal.NextStep)
+			}
+			if c.code == store.RefusalPlainReleaseWait && (refusal.NextStep.After != nil || !strings.Contains(refusal.NextStep.Text, "next check")) {
+				t.Fatalf("rolled-window refusal step = %+v, want the unscheduled factory wait", refusal.NextStep)
+			}
+			after := stored()
+			if after.State != before.State || after.SessionID != before.SessionID || after.RetrySuppressed != before.RetrySuppressed ||
+				after.RetrySuppressionReason != before.RetrySuppressionReason || after.AutomaticRecoveryCount != before.AutomaticRecoveryCount ||
+				!after.AutomaticRecoveryWindowStartedAt.Equal(before.AutomaticRecoveryWindowStartedAt) || !after.NextAutomaticRecoveryAt.Equal(before.NextAutomaticRecoveryAt) {
+				t.Fatalf("the refused claim changed the order: before %+v after %+v", before, after)
+			}
+			if later, err := st.ListEvents(ctx, order.TaskID); err != nil || len(later) != len(events) {
+				t.Fatalf("the refused claim appended events: %d then %d (err %v)", len(events), len(later), err)
 			}
 		})
 	}

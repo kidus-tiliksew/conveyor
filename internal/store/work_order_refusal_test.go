@@ -40,6 +40,12 @@ func TestWorkOrderRefusalTable(t *testing.T) {
 	})
 	plainScheduled := plainRelease
 	plainScheduled.NextAutomaticRecoveryAt = scheduled
+	// The window's last recovery is used: the clock's decision at now is
+	// exhausted. The same count in a window that has rolled counts from zero.
+	exhaustedWindow := plainRelease
+	exhaustedWindow.AutomaticRecoveryCount, exhaustedWindow.AutomaticRecoveryWindowStartedAt = policy.AutomaticRecoveries, now.Add(-time.Hour)
+	rolledWindow := exhaustedWindow
+	rolledWindow.AutomaticRecoveryWindowStartedAt = now.Add(-policy.Window - time.Second)
 	successor := with(func(o *core.WorkOrder) { o.ID, o.CreatedAt = "ord-2", now })
 	verifyOrder := with(func(o *core.WorkOrder) { o.Stage, o.HeadSHA = core.StageVerify, "old-head" })
 	verifyTask := core.Task{ID: "task-1", State: core.TaskRunning, NextStage: core.StageVerify, ReviewedHeadSHA: "new-head", SetupContract: config.PolicyContract{VerifyStage: true}}
@@ -132,7 +138,7 @@ func TestWorkOrderRefusalTable(t *testing.T) {
 			*o = plainRelease
 			o.Checkpoint = &core.WorkOrderCheckpoint{DecisionRequest: "x"}
 		}), cause), RefusalOperatorCheckpoint, core.RefusalOperator, OpClaim, cause, "conveyor task status task-1", nil, ""},
-		{"plan revision release", RefineClaimStop(ClaimStopRefusal(plainRelease, cause), plainRelease, task, policy, true), RefusalRevisionRelease, core.RefusalThisAgent, OpClaim, cause, `get_task_status({"task_id":"task-1"})`, nil, ""},
+		{"plan revision release", RefineClaimStop(ClaimStopRefusal(plainRelease, cause), plainRelease, task, policy, true, now), RefusalRevisionRelease, core.RefusalThisAgent, OpClaim, cause, `get_task_status({"task_id":"task-1"})`, nil, ""},
 		{"released review seat", ClaimStopRefusal(with(func(o *core.WorkOrder) {
 			*o = plainRelease
 			o.Stage = core.StageReview
@@ -151,8 +157,12 @@ func TestWorkOrderRefusalTable(t *testing.T) {
 			RefusalLegacyLeaseWait, core.RefusalFactory, OpClaim, cause, "", nil, ""},
 		{"claim that expired a run lease", ClaimExpiredLeaseRefusal(with(func(o *core.WorkOrder) { live(o); o.LeaseExpiresAt = now.Add(-time.Second) }), now, cause),
 			RefusalLeaseExpired, core.RefusalThisAgent, OpClaim, cause, `claim_work_order({"work_order_id":"ord-1"}) then get_work_order({"work_order_id":"ord-1"})`, nil, ""},
-		{"recovery off in the workspace", RefineClaimStop(ClaimStopRefusal(plainRelease, cause), plainRelease, task, config.RecoveryPolicy{}, false), RefusalRecoveryDisabled, core.RefusalThisAgent, OpClaim, cause, `get_task_status({"task_id":"task-1"})`, nil, "off"},
-		{"task does not admit recovery", RefineClaimStop(ClaimStopRefusal(plainRelease, cause), plainRelease, core.Task{ID: "task-1", State: core.TaskAwaiting}, policy, false), RefusalRecoveryNotAdmitted, core.RefusalThisAgent, OpClaim, cause, `get_task_status({"task_id":"task-1"})`, nil, ""},
+		{"plain release after the window's last recovery", RefineClaimStop(ClaimStopRefusal(exhaustedWindow, cause), exhaustedWindow, task, policy, false, now),
+			RefusalAutomaticRecoveryExhausted, core.RefusalOperator, OpClaim, cause, "conveyor task status task-1", nil, "used all of its automatic recoveries"},
+		{"plain release after the window rolled", RefineClaimStop(ClaimStopRefusal(rolledWindow, cause), rolledWindow, task, policy, false, now),
+			RefusalPlainReleaseWait, core.RefusalFactory, OpClaim, cause, "", nil, `next check. Read get_task_status({"task_id":"task-1"})`},
+		{"recovery off in the workspace", RefineClaimStop(ClaimStopRefusal(plainRelease, cause), plainRelease, task, config.RecoveryPolicy{}, false, now), RefusalRecoveryDisabled, core.RefusalThisAgent, OpClaim, cause, `get_task_status({"task_id":"task-1"})`, nil, "off"},
+		{"task does not admit recovery", RefineClaimStop(ClaimStopRefusal(plainRelease, cause), plainRelease, core.Task{ID: "task-1", State: core.TaskAwaiting}, policy, false, now), RefusalRecoveryNotAdmitted, core.RefusalThisAgent, OpClaim, cause, `get_task_status({"task_id":"task-1"})`, nil, ""},
 		{"other suppression", ClaimStopRefusal(with(func(o *core.WorkOrder) {
 			o.RetrySuppressed, o.RetrySuppressionReason = true, core.IdenticalFailureSuppressionReason
 		}), cause), RefusalRetrySuppressedOther, core.RefusalThisAgent, OpClaim, cause, `get_task_status({"task_id":"task-1"})`, nil, ""},
@@ -275,7 +285,7 @@ func TestWorkOrderRefusalTable(t *testing.T) {
 	if WorkOrderRecoveryRefusal(task, base, []core.WorkOrder{base, successor}) == nil || RefusalCode(WorkOrderRecoveryRefusal(task, base, []core.WorkOrder{base, successor})) != "" {
 		t.Errorf("recover and redispatch must keep the uncoded refusal")
 	}
-	if err := RefineClaimStop(cause, base, task, policy, false); err != cause {
+	if err := RefineClaimStop(cause, base, task, policy, false, now); err != cause {
 		t.Errorf("refinement changed an uncoded error: %v", err)
 	}
 }

@@ -724,9 +724,7 @@ func ClaimStopRefusal(order core.WorkOrder, cause error) error {
 			"Review seat "+order.ID+" has used all of its automatic recoveries.", unchanged,
 			operatorStep("Use the review round recovery action of task "+order.TaskID+".", "conveyor task status "+order.TaskID))
 	case order.RetrySuppressionReason == core.AutomaticRecoveryExhaustedReason:
-		return refusal(cause, RefusalAutomaticRecoveryExhausted,
-			"Work order "+order.ID+" has used all of its automatic recoveries.", unchanged,
-			operatorStep("Inspect the last failure of work order "+order.ID+", then use the recovery action of task "+order.TaskID+".", "conveyor task status "+order.TaskID))
+		return AutomaticRecoveryExhaustedRefusal(order, cause)
 	case order.Checkpoint != nil && order.Checkpoint.Class == core.WorkOrderCheckpointClassAuthorityConflict:
 		return refusal(cause, RefusalAuthorityConflict,
 			"Work order "+order.ID+" stopped at an authority conflict checkpoint.", unchanged,
@@ -756,6 +754,15 @@ func ClaimStopRefusal(order core.WorkOrder, cause error) error {
 	return refusal(cause, RefusalRetrySuppressedOther,
 		"Work order "+order.ID+" is held, and no rule lets Conveyor recover it by itself.", unchanged,
 		readStep(order.TaskID, "Read the task status to see what holds the order."))
+}
+
+// AutomaticRecoveryExhaustedRefusal refuses a claim of an order that has
+// used every automatic recovery of its window. The operator inspects the last
+// failure and recovers the order.
+func AutomaticRecoveryExhaustedRefusal(order core.WorkOrder, cause error) error {
+	return refusal(cause, RefusalAutomaticRecoveryExhausted,
+		"Work order "+order.ID+" has used all of its automatic recoveries.", OpClaim.Unchanged(),
+		operatorStep("Inspect the last failure of work order "+order.ID+", then use the recovery action of task "+order.TaskID+".", "conveyor task status "+order.TaskID))
 }
 
 // recoveryTimeStep is the factory's recovery, at the clock's time when set.
@@ -793,9 +800,18 @@ func RevisionReleaseRefusal(order core.WorkOrder, cause error) error {
 
 // RefineClaimStop narrows a claim stop that Conveyor would clear by itself
 // with what only the service knows: a plan revision request released the
-// order, the workspace turns automatic recovery off, or the task state does
-// not admit it. Any other error passes unchanged.
-func RefineClaimStop(err error, order core.WorkOrder, task core.Task, policy config.RecoveryPolicy, revisionRelease bool) error {
+// order, the workspace turns automatic recovery off, the task state does not
+// admit it, or the recovery window of a plain release is used up. Any other
+// error passes unchanged.
+//
+// For a plain release it asks the clock's own decision,
+// DecideAutomaticRecoveryAtPlanGate, at now. That call is pure: the refusal
+// schedules, writes, and counts nothing. When the clock would stop the order
+// as exhausted, the refusal is the exhausted-recovery stop the clock records.
+// A window that has rolled counts from zero, so the clock schedules a new
+// try and the refusal keeps the plain release wait (DEC-185(1);
+// req-refusal-next-step AC-1.1, AC-1.3).
+func RefineClaimStop(err error, order core.WorkOrder, task core.Task, policy config.RecoveryPolicy, revisionRelease bool, now time.Time) error {
 	var typed *core.Refusal
 	if !errors.As(err, &typed) {
 		return err
@@ -814,11 +830,19 @@ func RefineClaimStop(err error, order core.WorkOrder, task core.Task, policy con
 			"Automatic recovery is off in this workspace, so Conveyor does not recover work order "+order.ID+".", OpClaim.Unchanged(),
 			readStep(order.TaskID, "Read the task status to see who recovers the order."))
 	}
-	admitted := AutomaticRecoveryTaskAdmits(task, order, "") || (order.Stage == core.StageRisk && PlanGateRiskTask(task))
+	planGateRiskOrderID := ""
+	if order.Stage == core.StageRisk && PlanGateRiskTask(task) {
+		planGateRiskOrderID = order.ID
+	}
+	admitted := AutomaticRecoveryTaskAdmits(task, order, planGateRiskOrderID)
 	if !admitted {
 		return refusal(cause, RefusalRecoveryNotAdmitted,
 			"Task "+task.ID+" is "+string(task.State)+", so Conveyor does not recover work order "+order.ID+" now.", OpClaim.Unchanged(),
 			readStep(order.TaskID, "Read the task status to see what the task waits for."))
+	}
+	if typed.Code == RefusalPlainReleaseWait &&
+		DecideAutomaticRecoveryAtPlanGate(policy, task, order, planGateRiskOrderID, now).Kind == AutomaticRecoveryExhausted {
+		return AutomaticRecoveryExhaustedRefusal(order, cause)
 	}
 	return err
 }

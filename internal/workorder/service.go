@@ -608,7 +608,7 @@ func (s *Service) refineClaimRefusal(ctx context.Context, cfg *config.Config, ta
 	if !policy.Present() {
 		policy = config.DefaultRecoveryPolicy()
 	}
-	return store.RefineClaimStop(err, order, task, policy, revisionRelease)
+	return store.RefineClaimStop(err, order, task, policy, revisionRelease, time.Now().UTC())
 }
 
 // RecoverVerification recovers an order. A non-nil verification object
