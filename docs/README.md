@@ -24,6 +24,7 @@ hold no setup procedure (DEC-93).
 - [Planning guide](planning-guide.md): plan a feature with an agent, from open decisions to filed tasks
 - [Writing requirements and designs](writing-documents.md): what a good requirement and a good System Design look like, and when to write a component design or a feature design
 - [Tasks](tasks.md): how work is created, given context, executed, reviewed, and linked
+- [Approving and managing tasks](approving-tasks.md): what each decision card asks, what each button does, and what to do when a task stops
 - [Environments](environments.md): the routes, fields, key format, and events of the places the software runs
 - [Production feedback](production-feedback.md): the signal route, its body, its refusals, the listening state, resolving versions, and live status
 - [Feedback reports](feedback-reports.md): the report route, its body, its refusals, and one record for each problem
