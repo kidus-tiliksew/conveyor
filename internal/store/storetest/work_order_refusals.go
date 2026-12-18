@@ -2,6 +2,7 @@ package storetest
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -192,6 +193,123 @@ func runWorkOrderRefusals(t *testing.T, x Fixture) {
 		}
 	})
 
+	t.Run("ScheduledAndExhaustedReleases", func(t *testing.T) {
+		sessions := 0
+		releaseOnce := func(t *testing.T, order core.WorkOrder) {
+			t.Helper()
+			sessions++
+			session := fmt.Sprintf("release-%d", sessions)
+			_, err := ClaimWorkOrder(ctx, st, order.ID, runClaim(session))
+			requireOK(t, err)
+			_, err = ReleaseWorkerClaim(ctx, st, order.ID, "", core.WorkOrderRelease{SessionID: session, Reason: "I stop here.", Outcome: core.WorkOrderOutcomeReleased})
+			requireOK(t, err)
+		}
+		claimRefused := func(t *testing.T, order core.WorkOrder) (error, core.WorkOrder) {
+			t.Helper()
+			before := storedOrder(t, x, order)
+			_, err := ClaimWorkOrder(ctx, st, order.ID, runClaim("next"))
+			after := storedOrder(t, x, order)
+			if after.State != before.State || after.SessionID != before.SessionID || after.RetrySuppressed != before.RetrySuppressed ||
+				after.RetrySuppressionReason != before.RetrySuppressionReason || after.AutomaticRecoveryCount != before.AutomaticRecoveryCount ||
+				!after.NextAutomaticRecoveryAt.Equal(before.NextAutomaticRecoveryAt) || !after.AutomaticRecoveryWindowStartedAt.Equal(before.AutomaticRecoveryWindowStartedAt) {
+				t.Fatalf("a refused claim changed the order: before %+v after %+v", before, after)
+			}
+			return err, before
+		}
+
+		// The clock has set the next recovery time: the factory's step
+		// carries it as after and in its text.
+		scheduled := newAggregateOrder(t, x)
+		releaseOnce(t, scheduled)
+		t0 := time.Now().UTC().Truncate(time.Second)
+		tickTask(t, x, scheduled.TaskID, t0)
+		err, stored := claimRefused(t, scheduled)
+		if stored.NextAutomaticRecoveryAt.IsZero() {
+			t.Fatal("the clock did not schedule the plain release")
+		}
+		next := stored.NextAutomaticRecoveryAt.UTC()
+		refusal := require(t, "scheduled release", err, store.RefusalPlainReleaseWait,
+			"An agent released work order "+scheduled.ID+", and Conveyor has not recovered it yet.", granted, core.RefusalFactory, "")
+		if refusal.NextStep.After == nil || !refusal.NextStep.After.Equal(next) ||
+			refusal.NextStep.Text != "Conveyor recovers the order after a short wait. The next recovery is at "+next.Format(time.RFC3339Nano)+"." {
+			t.Fatalf("scheduled release step = %+v, want the stored time %s", refusal.NextStep, next)
+		}
+
+		// The clock has stopped the order after the window's last
+		// recovery: the operator recovers it.
+		exhausted := newAggregateOrder(t, x)
+		at := time.Now().UTC().Truncate(time.Second)
+		for recovery := 1; ; recovery++ {
+			releaseOnce(t, exhausted)
+			tickTask(t, x, exhausted.TaskID, at)
+			due := storedOrder(t, x, exhausted)
+			if due.RetrySuppressionReason == core.AutomaticRecoveryExhaustedReason {
+				break
+			}
+			if due.NextAutomaticRecoveryAt.IsZero() || recovery > 10 {
+				t.Fatalf("release %d was neither scheduled nor stopped: %+v", recovery, due)
+			}
+			if acted := tickTask(t, x, exhausted.TaskID, due.NextAutomaticRecoveryAt); acted != 1 {
+				t.Fatalf("recovery %d acted %d times", recovery, acted)
+			}
+			at = due.NextAutomaticRecoveryAt.Add(time.Minute)
+		}
+		err, _ = claimRefused(t, exhausted)
+		require(t, "exhausted release", err, store.RefusalAutomaticRecoveryExhausted,
+			"Work order "+exhausted.ID+" has used all of its automatic recoveries.", granted, core.RefusalOperator, "")
+		if refusal := refusalOf(err); refusal.NextStep.Command != "conveyor task status "+exhausted.TaskID ||
+			refusal.NextStep.Text != "Inspect the last failure of work order "+exhausted.ID+", then use the recovery action of task "+exhausted.TaskID+"." {
+			t.Fatalf("exhausted release step = %+v", refusal.NextStep)
+		}
+	})
+
+	t.Run("AcceptedReviewSeat", func(t *testing.T) {
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		id := fixtureTaskID()
+		task := core.Task{ID: id, Workspace: x.Workspace, Repo: "conveyor", Title: id, BaseBranch: "main", Branch: "conveyor/task-" + id,
+			PolicyVersion: 1, State: core.TaskRunning, NextStage: core.StageReview, CreatedAt: now}
+		requireOK(t, st.CreateTask(ctx, task))
+		job := core.Job{ID: task.ID + "-review-1-seat-1", TaskID: task.ID, Stage: core.StageReview, State: core.JobPending}
+		requireOK(t, st.CreateJob(ctx, job))
+		seat := core.WorkOrder{ID: job.ID, TaskID: task.ID, JobID: job.ID, Stage: core.StageReview, State: core.WorkOrderQueued, ReviewRound: 1, ReviewSeat: 1,
+			QueueEnteredAt: now, QueueDeadline: now.Add(time.Hour), CreatedAt: now}
+		requireOK(t, CreateWorkOrder(ctx, st, seat))
+		claimed, err := ClaimWorkOrder(ctx, st, seat.ID, runClaim("seat"))
+		requireOK(t, err)
+		claimed.State = core.WorkOrderCompleted
+		requireOK(t, UpdateWorkOrder(ctx, st, claimed, core.WorkOrderCmdSubmitReviewVerdict))
+		requireOK(t, For(st).AcceptReviewDecision(ctx, core.ReviewDecision{TaskID: task.ID, JobID: job.ID, ReviewWorkOrderID: seat.ID, ReviewRound: 1, ReviewSeat: 1,
+			Verdict: "approve", ReasonCode: "approved", Summary: "accepted", PolicyVersion: 1}))
+		before, err := st.GetWorkOrder(ctx, seat.ID)
+		requireOK(t, err)
+		message := "Review seat " + seat.ID + " already has an accepted verdict."
+		_, err = ClaimWorkOrder(ctx, st, seat.ID, runClaim("reclaim"))
+		require(t, "accepted seat claim", err, store.RefusalReviewVerdictRecorded, message, stopText(granted, task.ID), "", "")
+		_, err = ReleaseWorkerClaim(ctx, st, seat.ID, "", core.WorkOrderRelease{SessionID: "seat", Outcome: core.WorkOrderOutcomeReleased})
+		require(t, "accepted seat release", err, store.RefusalReviewVerdictRecorded, message, stopText(released, task.ID), "", "")
+		unchangedOrder(t, "refused calls on an accepted seat", seat.ID, before)
+	})
+
+	t.Run("RiskIndependence", func(t *testing.T) {
+		task := newCompanionRiskTask(t, x)
+		implement := newCompanionRiskImplementOrder(t, x, task)
+		_, err := ClaimWorkOrder(ctx, st, implement.ID, runClaim("implementer"))
+		requireOK(t, err)
+		risk := companionRiskOrder(t, x, task)
+		before, err := st.GetWorkOrder(ctx, risk.ID)
+		requireOK(t, err)
+		_, err = ClaimWorkOrder(ctx, st, risk.ID, runClaim("implementer"))
+		if !errors.Is(err, store.ErrRiskOrderNotIndependent) {
+			t.Fatalf("risk claim by the implementer = %v, want ErrRiskOrderNotIndependent in the chain", err)
+		}
+		require(t, "risk claim by the implementer", err, store.RefusalRiskNotIndependent,
+			"This session or client token already claimed a plan, implementation, or review order of task "+task.ID+".", granted, core.RefusalAnyAgent, take(risk.ID))
+		unchangedOrder(t, "a refused risk claim", risk.ID, before)
+		if _, err = ClaimWorkOrder(ctx, st, risk.ID, runClaim("independent")); err != nil {
+			t.Fatalf("an independent session's risk claim: %v", err)
+		}
+	})
+
 	t.Run("DependenciesUnmerged", func(t *testing.T) {
 		dependency := newAggregateTask(t, x)
 		order := newAggregateOrder(t, x)
@@ -207,4 +325,13 @@ func runWorkOrderRefusals(t *testing.T, x Fixture) {
 		}
 		unchangedOrder(t, "a blocked claim", order.ID, before)
 	})
+}
+
+// refusalOf is the typed refusal in err's chain, or nil.
+func refusalOf(err error) *core.Refusal {
+	var refusal *core.Refusal
+	if errors.As(err, &refusal) {
+		return refusal
+	}
+	return nil
 }
