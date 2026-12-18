@@ -35,7 +35,8 @@ and the next step with the one who takes it.
   refusal's words. Do not do the act yourself.
 - When the refusal states no next step, say so. Read the task's status
   statement with `get_task_status` or `conveyor task status <task-id>` before
-  you report.
+  you report. When your credential cannot read it, as for a Companion
+  connection, say so, and never claim a read.
 - When another session started you, report the refusal to that session only.
 
 A question that needs a person's judgment is not a refusal. It keeps the gate
@@ -969,9 +970,10 @@ seats report, ignoring letter case and surrounding whitespace. It verifies no
 name and chooses no model. A claim with a blank name is refused with
 `review_model_missing`. A claim with a name that another seat of the round
 holds is refused with `review_seat_model_not_distinct`. In both cases the seat
-stays claimable. A refused reviewer exits. It never changes its reported name
-to pass the comparison (req-review-gates-evidence AC-2.10; req-agent-skills
-AC-3.5; DEC-132(4)).
+stays claimable. A refused reviewer acts on the refusal as
+[When Conveyor refuses an act](#when-conveyor-refuses-an-act) describes. It
+never changes its reported name to pass the comparison
+(req-review-gates-evidence AC-2.10; req-agent-skills AC-3.5; DEC-132(4)).
 
 After a round settles, a session that coordinated its seats may optionally record an informative summary with `submit_review_summary` or `conveyor task review-summary <task-id> --round <n> --file <path|-> [--request-id <id>] [--author-model <model>]` (`--request-id` is auto-generated when omitted, as on `conveyor lineage rebuild`); every seat that requested changes must be cited by at least one finding, and the seat verdicts decide the round.
 

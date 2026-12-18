@@ -894,7 +894,9 @@ func TestConveyorWorkSkillShipsStageCheckoutAndSessionModeDiscipline(t *testing.
 		// A blank name and a repeated name are two refusal codes, and the
 		// refusal carries the next step (req-refusal-next-step AC-1.3, AC-2.1).
 		"A claim with a blank name is refused with `review_model_missing`. A claim with a name that another seat of the round holds is refused with `review_seat_model_not_distinct`. In both cases the seat stays claimable.",
-		"A refused reviewer exits. It never changes its reported name to pass the comparison (req-review-gates-evidence AC-2.10; req-agent-skills AC-3.5; DEC-132(4))",
+		// A blank-model refusal's step belongs to the same reviewer, so the
+		// playbook defers to the refusal instead of telling it to exit.
+		"A refused reviewer acts on the refusal as [When Conveyor refuses an act](#when-conveyor-refuses-an-act) describes. It never changes its reported name to pass the comparison (req-review-gates-evidence AC-2.10; req-agent-skills AC-3.5; DEC-132(4))",
 		// Harness-neutral agent start: the harness owns its launch mechanism.
 		"Start each agent through its harness's own subagent or separate-process mechanism, with a fresh context and the launch prompt as its only input. Never pass a token as an argument.",
 		// Waiting, bounces, approval, and gates.
@@ -2893,6 +2895,7 @@ func TestRefusalGuidanceShipsInWorkAndCoordinateSkills(t *testing.T) {
 			required: append(append([]string{}, playbookRule...),
 				"## When Conveyor refuses an act",
 				"When another session started you, report the refusal to that session only.",
+				"When your credential cannot read it, as for a Companion connection, say so, and never claim a read.",
 				"A question that needs a person's judgment is not a refusal. It keeps the gate offer rules in [Human gates](#human-gates).",
 				// Kept procedure and authority (task item 4).
 				"the claim rule, the authority boundary, an authority-conflict checkpoint, `request_plan_revision`, a truthful release, and the timeline text rules.",
@@ -2916,6 +2919,7 @@ func TestRefusalGuidanceShipsInWorkAndCoordinateSkills(t *testing.T) {
 				"That session asks the operator for a different model for the seat, saves the answer, and starts a new agent with it",
 				"refuses the subagent's claim with `review_seat_model_not_distinct`, report the refusal and wait for the operator",
 				"A refused reviewer reports the refusal to the session that started it",
+				"A refused reviewer exits.",
 			},
 		},
 		{

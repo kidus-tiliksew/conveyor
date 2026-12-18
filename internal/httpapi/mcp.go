@@ -1182,7 +1182,7 @@ const timelineTextFieldGuidance = timelineFirstSentenceGuidance + " " + personTe
 // of the call or a stop of its claim, and the rule's scope (DEC-184(5)). It is
 // guidance only and changes no schema, handler, or error
 // (req-refusal-next-step AC-2.1 to AC-2.4, DEC-184(4), (5)).
-const refusalRelayGuidance = " When Conveyor refuses this call or stops your claim, tell your reader what happened, what did not change, and the next step with the one who takes it, as the refusal states them. Offer no other way out. When the step belongs to a person, ask that person for the act in the refusal's words, and do not do it yourself. When the refusal states no next step, say so, and read get_task_status before you report. When another session started you, report the refusal to that session only. This rule covers refusals and stops, not questions that need a person's judgment."
+const refusalRelayGuidance = " When Conveyor refuses this call or stops your claim, tell your reader what happened, what did not change, and the next step with the one who takes it, as the refusal states them. Offer no other way out. When the step belongs to a person, ask that person for the act in the refusal's words, and do not do it yourself. When the refusal states no next step, say so, and read get_task_status before you report. If your credential cannot read it, say so, and never claim a read. When another session started you, report the refusal to that session only. This rule covers refusals and stops, not questions that need a person's judgment."
 
 // timelineTextSchema is a string field that carries timeline text.
 func timelineTextSchema() map[string]any {
