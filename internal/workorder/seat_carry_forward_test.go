@@ -346,3 +346,127 @@ func TestSeatCarryForwardZeroOrderFallbackFullPolicy(t *testing.T) {
 		}
 	}
 }
+
+func TestSeatCarryForwardExactPathMatching(t *testing.T) {
+	run := func(t *testing.T, changedPath string, wantCarried bool) {
+		t.Helper()
+		f := newCarryForwardFixture(t, false, false)
+		h1 := strings.Repeat("1", 40)
+		h2 := strings.Repeat("2", 40)
+		f.head = h1
+		f.service.ReviewDiffBetween = func(_ context.Context, _, _, _ string) (string, error) {
+			return "diff --git a/" + changedPath + " b/" + changedPath + "\n--- a/" + changedPath + "\n+++ b/" + changedPath + "\n@@ -1 +1 @@\n-old\n+new\n", nil
+		}
+		f.dispatcher.ReviewChangedPaths = func(context.Context, *config.Config, core.Task) ([]string, error) {
+			return []string{changedPath}, nil
+		}
+		f.mustSubmit(t)
+		r1 := f.round(t, 1)
+		c1 := claimCarryReview(t, f, r1[0], "rev-1", "model-a", "sess-1")
+		if _, err := f.service.SubmitVerdict(f.ctx, c1.ID, c1.SessionID, pipeline.Review{
+			Verdict: "approve", ReasonCode: "approved", Summary: "ok",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		c2 := claimCarryReview(t, f, r1[1], "rev-2", "model-b", "sess-2")
+		if _, err := f.service.SubmitVerdict(f.ctx, c2.ID, c2.SessionID, pipeline.Review{
+			Verdict: "changes_requested", ReasonCode: "tests", Summary: "fix a.go", Feedback: "fix a.go",
+			Findings: []core.ReviewFinding{{Severity: core.FindingSeverityP1, Location: "internal/a.go:10", Problem: "bug", RequestedFix: "fix"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.dispatcher.DispatchNow(f.ctx, f.task.ID); err != nil {
+			t.Fatal(err)
+		}
+		claimLatestImplement(t, f)
+		f.head = h2
+		f.ancestry = githubtrigger.CompareAncestryResult{Status: "ahead", AheadBy: 1, BehindBy: 0}
+		f.mustSubmit(t)
+
+		r2 := f.round(t, 2)
+		if wantCarried {
+			if len(r2) != 1 || r2[0].ReviewSeat != 2 {
+				t.Fatalf("expected seat 1 carried and only seat 2 opened, got %+v", r2)
+			}
+		} else {
+			if len(r2) != 2 {
+				t.Fatalf("expected suffix collision %q not to carry seat 1, got %+v", changedPath, r2)
+			}
+		}
+	}
+
+	t.Run("ExactPathCarries", func(t *testing.T) { run(t, "internal/a.go", true) })
+	t.Run("SuffixCollisionDoesNotCarry", func(t *testing.T) { run(t, "vendor/internal/a.go", false) })
+}
+
+func TestRetryReviewRoundVerifyStageKeepsRoundComparison(t *testing.T) {
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.Actor{ID: "operator", Role: core.ActorUser}), "demo")
+	st := store.NewMemory()
+	h1 := strings.Repeat("1", 40)
+	h2 := strings.Repeat("2", 40)
+	task := core.Task{
+		ID: "retry-verify-cf", Workspace: "demo", Repo: "app", Branch: "conveyor/task-retry-verify-cf", BaseBranch: "main",
+		State: core.TaskRunning, NextStage: core.StageReview, ReviewedHeadSHA: h2, CreatedAt: time.Now().UTC(),
+		SetupContract: config.PolicyContract{VerifyStage: true, Review: config.ReviewPanel{Seats: []config.ReviewSeat{{}, {}}}},
+	}
+	if err := st.CreateTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	for seat := 1; seat <= 2; seat++ {
+		id := task.ID + "-review-1-seat-" + string(rune('0'+seat))
+		if err := st.CreateJob(ctx, core.Job{ID: id, TaskID: task.ID, Stage: core.StageReview, State: core.JobDone}); err != nil {
+			t.Fatal(err)
+		}
+		if err := storetest.For(st).CreateWorkOrder(ctx, core.WorkOrder{
+			ID: id, TaskID: task.ID, JobID: id, Stage: core.StageReview, State: core.WorkOrderQueued,
+			ExecutionDeadline: time.Now().Add(-time.Minute), ReviewRound: 1, ReviewSeat: seat,
+			BaselineSHA: "base", HeadSHA: h2, ReviewScope: store.ReviewScopeFull,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.AppendEvent(ctx, core.Event{
+		TaskID: task.ID,
+		Kind:   store.SubmissionComparisonEventKind,
+		Payload: core.JSONPayload(map[string]any{
+			"number":              7,
+			"base_sha":            "base",
+			"head_sha":            h2,
+			"review_baseline_sha": "base",
+			"review_scope":        store.ReviewScopeFull,
+			"carry_forward_plan": store.SubmissionCarryForwardPlan{
+				HeadSHA: h2,
+				DeltaTargets: []store.SubmissionCarryForwardDeltaTarget{
+					{SeatIndex: 2, BaselineSHA: h1, HeadSHA: h2},
+				},
+			},
+		}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{
+		Workspace: "demo", WorkOrderQueueTimeout: time.Hour,
+		Repos:   []config.Repo{{Name: "app", Base: "main", GitHub: "acme/app"}},
+		Routing: config.Routing{Stages: map[string]config.StageRoute{"review": {Execution: config.ExecutionMCP, TimeoutText: "45m"}}},
+		Review:  config.ReviewPanel{Seats: []config.ReviewSeat{{}, {}}},
+	}
+	service := &Service{
+		Store:          st,
+		ConfigProvider: func(context.Context) (*config.Config, error) { return cfg, nil },
+		ReviewTarget: func(context.Context, string, string) (githubtrigger.ReviewTarget, error) {
+			return githubtrigger.ReviewTarget{Number: 7, HeadSHA: h2}, nil
+		},
+	}
+	res, err := service.RetryReviewRound(ctx, task.ID, "retry-verify", "seat timed out")
+	if err != nil {
+		t.Fatalf("RetryReviewRound failed: %v", err)
+	}
+	if len(res.WorkOrders) != 2 {
+		t.Fatalf("expected 2 retried orders, got %d", len(res.WorkOrders))
+	}
+	for _, o := range res.WorkOrders {
+		if o.ReviewScope == store.ReviewScopeDelta || o.BaselineSHA != "base" || o.HeadSHA != h2 {
+			t.Fatalf("retried verify-stage order=%+v, want round-wide baseline=base head=%s", o, h2)
+		}
+	}
+}

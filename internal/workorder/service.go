@@ -903,19 +903,7 @@ func (s *Service) retryReviewRound(ctx context.Context, taskID, requestID, reaso
 			}
 		}
 	}
-	if carryPlan != nil && len(carryPlan.DeltaTargets) > 0 {
-		targetsBySeat := make(map[int]store.SubmissionCarryForwardDeltaTarget, len(carryPlan.DeltaTargets))
-		for _, dt := range carryPlan.DeltaTargets {
-			targetsBySeat[dt.SeatIndex] = dt
-		}
-		for i := range newOrders {
-			if dt, ok := targetsBySeat[newOrders[i].ReviewSeat]; ok && dt.BaselineSHA != "" && dt.HeadSHA != "" {
-				newOrders[i].ReviewScope = store.ReviewScopeDelta
-				newOrders[i].BaselineSHA = dt.BaselineSHA
-				newOrders[i].HeadSHA = dt.HeadSHA
-			}
-		}
-	}
+	dispatch.ApplyCarryForwardDeltaTargets(task, newOrders, carryPlan)
 	request := store.ReviewRoundRetryRequest{TaskID: taskID, RequestID: requestID, Reason: reason, PriorRound: recovery.PriorRound, PRHead: target.HeadSHA, Automatic: automatic}
 	return taskops.ExecuteWorkOrder(ctx, s.Store, taskID, core.WorkOrderCmdCreate, func(lease taskops.TaskLease) (store.ReviewRoundRetryResult, error) {
 		return s.Store.RetryReviewRoundCommand(ctx, lease, request, seats, jobs, newOrders)

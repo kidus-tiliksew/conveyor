@@ -716,19 +716,7 @@ func (d *Dispatcher) createReviewRound(ctx context.Context, cfg *config.Config, 
 			}
 		}
 	}
-	if !task.SetupContract.VerifyStage && carryPlan != nil && len(carryPlan.DeltaTargets) > 0 {
-		targetsBySeat := make(map[int]store.SubmissionCarryForwardDeltaTarget, len(carryPlan.DeltaTargets))
-		for _, dt := range carryPlan.DeltaTargets {
-			targetsBySeat[dt.SeatIndex] = dt
-		}
-		for i := range orders {
-			if dt, ok := targetsBySeat[orders[i].ReviewSeat]; ok && dt.BaselineSHA != "" && dt.HeadSHA != "" {
-				orders[i].ReviewScope = store.ReviewScopeDelta
-				orders[i].BaselineSHA = dt.BaselineSHA
-				orders[i].HeadSHA = dt.HeadSHA
-			}
-		}
-	}
+	ApplyCarryForwardDeltaTargets(task, orders, carryPlan)
 	if _, err = taskops.ExecuteWorkOrder(ctx, d.Store, task.ID, core.WorkOrderCmdCreate, func(lease taskops.TaskLease) (struct{}, error) {
 		return struct{}{}, d.Store.CreateReviewRoundCommand(ctx, lease, task.ID, seats, jobs, orders)
 	}); err != nil {
@@ -751,6 +739,27 @@ func (d *Dispatcher) createReviewRound(ctx context.Context, cfg *config.Config, 
 		}
 	}
 	return d.Store.AppendEvent(ctx, core.Event{TaskID: task.ID, Kind: "pipeline.awaiting_work_order", Payload: core.JSONPayload(map[string]any{"stage": core.StageReview, "execution": "mcp", "timeout": route.TimeoutText, "review_round": round, "seat_count": seats.SeatCount, "opened_seat_count": len(orders)})})
+}
+
+// ApplyCarryForwardDeltaTargets sets per-seat delta comparison targets on
+// non-verify-stage review orders when a carry-forward plan supplies them.
+// Verify-stage tasks keep the round-wide comparison so initial and retried
+// rounds align with ValidateSealedVerificationReview.
+func ApplyCarryForwardDeltaTargets(task core.Task, orders []core.WorkOrder, carryPlan *store.SubmissionCarryForwardPlan) {
+	if task.SetupContract.VerifyStage || carryPlan == nil || len(carryPlan.DeltaTargets) == 0 {
+		return
+	}
+	targetsBySeat := make(map[int]store.SubmissionCarryForwardDeltaTarget, len(carryPlan.DeltaTargets))
+	for _, dt := range carryPlan.DeltaTargets {
+		targetsBySeat[dt.SeatIndex] = dt
+	}
+	for i := range orders {
+		if dt, ok := targetsBySeat[orders[i].ReviewSeat]; ok && dt.BaselineSHA != "" && dt.HeadSHA != "" {
+			orders[i].ReviewScope = store.ReviewScopeDelta
+			orders[i].BaselineSHA = dt.BaselineSHA
+			orders[i].HeadSHA = dt.HeadSHA
+		}
+	}
 }
 
 // BuildReviewRound freezes only review-seat shape and timeout policy. Harness,

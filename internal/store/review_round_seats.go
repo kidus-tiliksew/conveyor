@@ -749,6 +749,10 @@ func PlanReviewSeatAddition(in ReviewSeatAdditionInputs) (ReviewSeatAdditionPlan
 		timeout = config.DefaultWorkOrderQueueTimeout
 	}
 	template := members[0]
+	reviewScope, baselineSHA, headSHA := template.ReviewScope, template.BaselineSHA, template.HeadSHA
+	if compBaseline, compHead, compScope, recorded := ReviewRoundDispatchComparison(task, in.Events); (recorded || task.ApprovalStale) && compHead != "" && compHead == template.HeadSHA {
+		reviewScope, baselineSHA, headSHA = compScope, compBaseline, compHead
+	}
 	plan := ReviewSeatAdditionPlan{Jobs: make([]core.Job, 0, request.Add), Orders: make([]core.WorkOrder, 0, request.Add)}
 	ids := make([]string, 0, request.Add)
 	for seat := prior + 1; seat <= seatCount; seat++ {
@@ -758,7 +762,7 @@ func PlanReviewSeatAddition(in ReviewSeatAdditionInputs) (ReviewSeatAdditionPlan
 			ID: id, TaskID: task.ID, JobID: id, Stage: core.StageReview,
 			State: core.WorkOrderQueued, Claimable: true,
 			ReviewRound: round, ReviewSeat: seat, ReviewKind: template.ReviewKind,
-			ReviewScope: template.ReviewScope, BaselineSHA: template.BaselineSHA, HeadSHA: template.HeadSHA,
+			ReviewScope: reviewScope, BaselineSHA: baselineSHA, HeadSHA: headSHA,
 			// The added seat reviews the same sealed context as seat 1
 			// (component-verification-service).
 			VerificationContextID: template.VerificationContextID,

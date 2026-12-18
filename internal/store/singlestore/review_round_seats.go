@@ -42,6 +42,9 @@ func reviewRoundSeatsTx(ctx context.Context, db s2log.Executor, taskID string) (
 				return nil, err
 			}
 		}
+		if len(record.CarriedSeats) == 0 {
+			record.CarriedSeats = nil
+		}
 		record.CreatedAt = record.CreatedAt.UTC()
 		records = append(records, record)
 	}

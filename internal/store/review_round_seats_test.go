@@ -330,6 +330,41 @@ func TestReviewSeatAdditionPlan(t *testing.T) {
 			t.Fatalf("unexpected plan when seat 2 carried: result=%+v orders=%+v record=%+v", plan.Result, plan.Orders, plan.Record)
 		}
 	})
+	t.Run("PerSeatDeltaTargetUsesRoundComparison", func(t *testing.T) {
+		cf := in
+		perSeatDelta := seat(2, 1)
+		perSeatDelta.ReviewKind = ""
+		perSeatDelta.ReviewScope = store.ReviewScopeDelta
+		perSeatDelta.BaselineSHA = "seat1-approved"
+		perSeatDelta.HeadSHA = "head"
+		perSeatFull := seat(2, 2)
+		perSeatFull.ReviewKind = ""
+		perSeatFull.ReviewScope = store.ReviewScopeFull
+		perSeatFull.BaselineSHA = "base"
+		perSeatFull.HeadSHA = "head"
+		cf.Orders = []core.WorkOrder{perSeatDelta, perSeatFull}
+		cf.Request.Add = 1
+		cf.Events = []core.Event{{
+			Kind: store.SubmissionComparisonEventKind,
+			Payload: core.JSONPayload(map[string]any{
+				"base_sha":            "base",
+				"head_sha":            "head",
+				"review_baseline_sha": "base",
+				"review_scope":        store.ReviewScopeFull,
+			}),
+		}}
+		plan, err := store.PlanReviewSeatAddition(cf)
+		if err != nil {
+			t.Fatalf("PlanReviewSeatAddition failed: %v", err)
+		}
+		if len(plan.Orders) != 1 {
+			t.Fatalf("expected 1 added order, got %d", len(plan.Orders))
+		}
+		added := plan.Orders[0]
+		if added.ReviewScope != store.ReviewScopeFull || added.BaselineSHA != "base" || added.HeadSHA != "head" {
+			t.Fatalf("added seat inherited per-seat delta instead of round comparison: %+v", added)
+		}
+	})
 }
 
 // TestReviewRoundSeatsScope proves the round scope rule that

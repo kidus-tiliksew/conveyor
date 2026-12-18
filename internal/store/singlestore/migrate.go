@@ -352,6 +352,11 @@ func (s *Store) migrateFiles(ctx context.Context, files []migration) error {
 				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)
 			}
 		}
+		if file.version == reviewSeatCoverageMigrationVersion {
+			if err := s.addNullableColumns(ctx, reviewRoundSeatsCarriedColumn); err != nil {
+				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)
+			}
+		}
 		if file.version == forumMigrationVersion {
 			// After every 0064 statement and before the ledger row, so a stop
 			// in between replays both the DDL and this seed step.
@@ -607,8 +612,13 @@ var usageTelemetryColumns = []nullableColumn{
 	{"work_orders", "resolved_model", "VARCHAR(256) NULL"},
 	{"jobs", "cache_read_tokens", "BIGINT NOT NULL DEFAULT 0"},
 	{"jobs", "cache_write_tokens", "BIGINT NOT NULL DEFAULT 0"},
-	{"review_round_seats", "carried_seats", "JSON"},
 }
+
+// reviewSeatCoverageMigrationVersion adds review_round_seats.carried_seats
+// alongside migration 0071_review_seat_coverage.sql (AC-16.1, AC-16.2).
+const reviewSeatCoverageMigrationVersion = 71
+
+var reviewRoundSeatsCarriedColumn = nullableColumn{"review_round_seats", "carried_seats", "JSON"}
 
 // addNullableColumns adds each missing column behind an information_schema
 // check, because SingleStore DDL commits implicitly and has no ADD COLUMN IF

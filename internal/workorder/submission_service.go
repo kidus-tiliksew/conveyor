@@ -841,18 +841,18 @@ func (s *Service) resolveSubmissionCarryForwardPlan(ctx context.Context, task co
 		return nil, err
 	}
 	allFindingsHaveLocations := true
-	var openBlockingLocations []string
+	openBlockingPaths := make(map[string]bool)
 	for _, f := range findings {
 		if f.Severity.IsBlocking() && f.Status == core.FindingLedgerOpen {
-			loc := strings.TrimSpace(f.Location)
+			loc := store.NormalizeFindingPath(f.Location)
 			if loc == "" {
 				allFindingsHaveLocations = false
 			} else {
-				openBlockingLocations = append(openBlockingLocations, loc)
+				openBlockingPaths[loc] = true
 			}
 		}
 	}
-	if len(openBlockingLocations) == 0 {
+	if len(openBlockingPaths) == 0 {
 		allFindingsHaveLocations = false
 	}
 	plan := &store.SubmissionCarryForwardPlan{HeadSHA: headSHA}
@@ -870,14 +870,8 @@ func (s *Service) resolveSubmissionCarryForwardPlan(ctx context.Context, task co
 				changed := core.DiffChangedPaths(diff)
 				inScope = true
 				for _, p := range changed {
-					matched := false
-					for _, loc := range openBlockingLocations {
-						if store.MatchFindingLocationToPaths(loc, []string{p}) {
-							matched = true
-							break
-						}
-					}
-					if !matched {
+					cp := store.NormalizeFindingPath(p)
+					if cp == "" || !openBlockingPaths[cp] {
 						inScope = false
 						break
 					}
