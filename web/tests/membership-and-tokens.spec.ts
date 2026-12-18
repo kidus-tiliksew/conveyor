@@ -33,7 +33,15 @@ const workspaceConfig = {
   repos: [],
 }
 
-const notFound = { status: 404, json: { error: 'workspace_not_found', message: 'workspace not found' } }
+const notFound = {
+  status: 404,
+  json: {
+    error: 'workspace_not_found',
+    message: 'Conveyor cannot open this workspace.',
+    unchanged: 'This request changed nothing.',
+    next_step: { actor: 'operator', text: 'Choose a workspace from your workspace list.' },
+  },
+}
 
 type MembershipState = {
   members: Array<{

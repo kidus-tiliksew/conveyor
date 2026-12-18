@@ -1085,8 +1085,12 @@ func (s *Server) requireWorkspaceCapability(capability core.Capability) func(htt
 	}
 }
 
+// writeWorkspaceNotFound answers the one workspace-visibility refusal with
+// 404 and its shared body. Every cause gets the same bytes and headers
+// (req-refusal-next-step AC-1.6; DEC-19).
 func writeWorkspaceNotFound(w http.ResponseWriter) {
-	writeJSON(w, http.StatusNotFound, map[string]string{"error": "workspace_not_found", "message": "workspace not found"})
+	w.Header().Set(refusalErrorCodeHeader, workspaceNotFoundCode)
+	writeJSON(w, http.StatusNotFound, errWorkspaceNotVisible.Body())
 }
 
 // MailConfigured reports whether the process has an outbound mail sender

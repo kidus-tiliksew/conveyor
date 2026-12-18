@@ -80,7 +80,7 @@ func TestMailTestCommandReportsSafeFailures(t *testing.T) {
 			"the test email failed with a permanent error: resend mail delivery failed, permanent: the provider refused the credentials (HTTP 401)"},
 		{"mail disabled", http.StatusBadRequest, `{"error":"mail_not_configured","message":"Outbound email is not configured."}`,
 			"outbound email is not configured on the server. Set the mail settings in the conveyord environment and restart conveyord"},
-		{"not the owner", http.StatusNotFound, `{"error":"workspace_not_found","message":"workspace not found"}`,
+		{"not the owner", http.StatusNotFound, `{"error":"workspace_not_found","message":"Conveyor cannot open this workspace.","unchanged":"This request changed nothing.","next_step":{"actor":"operator","text":"Choose a workspace from your workspace list."}}`,
 			"the mail test is not available. Only the deployment owner can send a test email"},
 		{"invalid address", http.StatusUnprocessableEntity, `{"error":"validation_failed","fields":[{"field":"to","message":"must be one valid email address"}]}`,
 			"must be one valid email address"},

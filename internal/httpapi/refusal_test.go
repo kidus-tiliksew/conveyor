@@ -277,7 +277,9 @@ func TestUnconvertedErrorsAnswerAsBefore(t *testing.T) {
 		request := httptest.NewRequest(http.MethodPost, "/", nil)
 		request = request.WithContext(context.WithValue(request.Context(), middleware.RequestIDKey, "req-1"))
 		tc.write(response, request, tc.err)
-		if response.Code != tc.status || response.Header().Get(refusalErrorCodeHeader) != "" || response.Header().Get("Content-Type") != tc.contentType && tc.name != "workspace not visible" {
+		// The workspace answer is now the one shared visibility refusal
+		// (261218-075ca4), compared below with writeWorkspaceNotFound.
+		if response.Code != tc.status || response.Header().Get(refusalErrorCodeHeader) != "" && tc.name != "workspace not visible" || response.Header().Get("Content-Type") != tc.contentType && tc.name != "workspace not visible" {
 			t.Fatalf("%s: %d %v %q", tc.name, response.Code, response.Header(), response.Body)
 		}
 		if tc.body != "" && response.Body.String() != tc.body {
@@ -295,7 +297,7 @@ func TestUnconvertedErrorsAnswerAsBefore(t *testing.T) {
 		}
 	}
 	// Untyped MCP errors keep their one text item, with no structured content.
-	for _, err := range []error{plainRefusal, errWorkspaceNotVisible, fmt.Errorf("PostgreSQL %w", store.ErrBackendOperation)} {
+	for _, err := range []error{plainRefusal, fmt.Errorf("PostgreSQL %w", store.ErrBackendOperation)} {
 		raw, _ := json.Marshal(mcpToolErrorResult("req-1", "tool", err))
 		text := err.Error()
 		if errors.Is(err, store.ErrBackendOperation) {

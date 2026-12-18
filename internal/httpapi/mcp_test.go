@@ -122,7 +122,7 @@ func TestMCPReadArtifactSupportsManualSessionsAndEnforcesClaimOwnership(t *testi
 	}
 	wrongWorkspace := maps.Clone(args)
 	wrongWorkspace["workspace_id"] = "other"
-	if _, err = server.callMCPTool(request, "read_artifact", wrongWorkspace); err == nil || !strings.Contains(err.Error(), "workspace_not_found") {
+	if _, err = server.callMCPTool(request, "read_artifact", wrongWorkspace); !errors.Is(err, errWorkspaceNotVisible) {
 		t.Fatalf("wrong workspace read error=%v", err)
 	}
 }
@@ -2466,7 +2466,7 @@ func TestResolveMCPWorkspaceFallbackFailsClosed(t *testing.T) {
 	if _, err := server.resolveMCPWorkspace(store.WithActor(t.Context(), store.SystemActor()), ""); err == nil || !strings.Contains(err.Error(), "workspace_unavailable") {
 		t.Fatalf("zero-workspace omission error = %v", err)
 	}
-	if _, err := server.resolveMCPWorkspace(store.WithActor(t.Context(), store.SystemActor()), "unknown"); err == nil || !strings.Contains(err.Error(), "workspace_not_found") {
+	if _, err := server.resolveMCPWorkspace(store.WithActor(t.Context(), store.SystemActor()), "unknown"); !errors.Is(err, errWorkspaceNotVisible) {
 		t.Fatalf("zero-workspace explicit error = %v", err)
 	}
 
@@ -2477,7 +2477,7 @@ func TestResolveMCPWorkspaceFallbackFailsClosed(t *testing.T) {
 	if got, err := server.resolveMCPWorkspace(store.WithActor(t.Context(), store.SystemActor()), "alpha"); err != nil || got != "alpha" {
 		t.Fatalf("singleton explicit = %q, %v", got, err)
 	}
-	if _, err := server.resolveMCPWorkspace(store.WithActor(t.Context(), store.SystemActor()), "beta"); err == nil || !strings.Contains(err.Error(), "workspace_not_found") {
+	if _, err := server.resolveMCPWorkspace(store.WithActor(t.Context(), store.SystemActor()), "beta"); !errors.Is(err, errWorkspaceNotVisible) {
 		t.Fatalf("unknown singleton explicit error = %v", err)
 	}
 

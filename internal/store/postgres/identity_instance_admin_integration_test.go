@@ -110,7 +110,7 @@ func TestInstanceAdministrationHTTPIntegration(t *testing.T) {
 		handler.ServeHTTP(response, request)
 		return response
 	}
-	notFound := "{\"error\":\"workspace_not_found\",\"message\":\"workspace not found\"}\n"
+	notFound := "{\"error\":\"workspace_not_found\",\"message\":\"Conveyor cannot open this workspace.\",\"unchanged\":\"This request changed nothing.\",\"next_step\":{\"actor\":\"operator\",\"text\":\"Choose a workspace from your workspace list.\"}}\n"
 	// Provisioning stays owner-only: the nonowner operator is refused there.
 	// The contributor-only account is refused on both routes.
 	refusals := []struct{ token, path, body string }{

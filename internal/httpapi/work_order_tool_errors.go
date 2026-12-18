@@ -4,15 +4,28 @@ import (
 	"errors"
 	"net/http"
 
+	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/workorder"
 )
 
 // errWorkspaceNotVisible is the one workspace-visibility refusal: no binding,
-// a missing capability, or a missing membership authority. Its text is the long-standing MCP in-band
-// error, so tool callers see no change; REST callers get the canonical 404
-// that a nonexistent workspace gets (req-accounts-and-membership AC-4.2;
-// DEC-19; component-http-api).
-var errWorkspaceNotVisible = errors.New("workspace_not_found: workspace not found")
+// a missing capability, a missing membership authority, or a workspace that
+// does not exist. Every cause answers this one value, so no answer tells the
+// causes apart: the same code, message, unchanged text, and next step, with
+// no identifier, role hint, or existence signal (req-accounts-and-membership
+// AC-4.2; req-refusal-next-step AC-1.1, AC-1.6; DEC-19). MCP answers it in
+// band with the workspace_not_found code prefix, and REST callers get the 404
+// that a nonexistent workspace gets (component-http-api).
+var errWorkspaceNotVisible = core.NewRefusal(
+	errors.New("workspace_not_found: workspace not found"),
+	workspaceNotFoundCode,
+	"Conveyor cannot open this workspace.",
+	"This request changed nothing.",
+	&core.RefusalStep{Actor: core.RefusalOperator, Text: "Choose a workspace from your workspace list."},
+)
+
+// workspaceNotFoundCode is the stable code of errWorkspaceNotVisible.
+const workspaceNotFoundCode = "workspace_not_found"
 
 // invalidToolArgumentError marks a malformed or missing tool argument. Error
 // and Unwrap pass the cause through unchanged so MCP text is preserved.
