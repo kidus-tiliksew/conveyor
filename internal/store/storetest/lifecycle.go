@@ -189,3 +189,11 @@ func ReleaseWorkerClaim(ctx context.Context, st store.Store, id, workerID string
 		return st.ReleaseWorkerClaimCommand(ctx, lease, id, claim, release)
 	})
 }
+
+func (a Adapter) CompleteAdvisoryPolishSubmission(ctx context.Context, taskID, jobID, headSHA string, verifyStage bool) (core.Task, error) {
+	return taskops.New(a.Store).CompleteAdvisoryPolishSubmission(ctx, taskID, jobID, headSHA, verifyStage)
+}
+
+func (a Adapter) ClearAdvisoryPolishExemption(ctx context.Context, taskID, jobID, headSHA, reason string, nextStage core.Stage) (core.Task, error) {
+	return taskops.New(a.Store).ClearAdvisoryPolishExemption(ctx, taskID, jobID, headSHA, reason, nextStage)
+}

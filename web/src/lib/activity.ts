@@ -408,6 +408,9 @@ export const noteEventKinds = [
   'review.refresh_head_advanced',
   'review.refresh_round_created',
   'review.refresh_skipped',
+  'review.advisory_polish_offered',
+  'review.advisory_polish_fast_closed',
+  'review.advisory_polish_exemption_cleared',
   'dispatch.failed',
   'drift.repaired',
   'job.log_stream_degraded',
@@ -1706,6 +1709,25 @@ function noteContent(
       return {
         title: 'Clean head update re-armed without refresh review',
         detail: typeof payload.reason_code === 'string' ? `Reason: ${payload.reason_code}` : undefined,
+      }
+    case 'review.advisory_polish_offered': {
+      const round = payload.review_round != null ? ` (round ${String(payload.review_round)})` : ''
+      const count =
+        typeof payload.finding_count === 'number' ? `${payload.finding_count} advisory finding(s)` : undefined
+      return {
+        title: `Advisory-polish pass offered${round}`,
+        detail: count,
+      }
+    }
+    case 'review.advisory_polish_fast_closed':
+      return {
+        title: 'Advisory-polish fast-closed without re-review',
+        detail: typeof payload.head_sha === 'string' ? `Head: ${payload.head_sha.slice(0, 8)}` : undefined,
+      }
+    case 'review.advisory_polish_exemption_cleared':
+      return {
+        title: 'Advisory-polish fast-close exemption cleared; routed to delta review',
+        detail: typeof payload.reason === 'string' ? `Reason: ${payload.reason}` : undefined,
       }
     case 'dispatch.failed':
       return {

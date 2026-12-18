@@ -2615,6 +2615,17 @@ ORDER BY s.version DESC LIMIT 1`, workspace(ctx), id, version).Scan(&spec.Conten
 		}
 
 		command, next, recovery := core.TaskGateMerge, core.Stage(""), core.StageImplement
+		decodedBefore := taskFromDB(before)
+		polishOffered := false
+		polishUpdate := struct {
+			pending         bool
+			fastCloseActive bool
+			fallbackDelta   bool
+			baselineSHA     string
+			headSHA         string
+			round           int
+			citedPaths      []string
+		}{}
 		if aggregate.Verdict == "changes_requested" {
 			count, countErr := q.CountEvents(ctx, db.CountEventsParams{TaskID: nullableText(decision.TaskID), Kind: "pipeline.bounced", WorkspaceID: workspace(ctx)})
 			if countErr != nil {
@@ -2634,7 +2645,7 @@ ORDER BY s.version DESC LIMIT 1`, workspace(ctx), id, version).Scan(&spec.Conten
 				TaskID: decision.TaskID, JobID: decision.JobID, ActorID: actorID, ActorRole: core.ActorAgent,
 				ReasonCode: aggregate.ReasonCode, Feedback: aggregate.Feedback, Source: "mcp-review-panel",
 				Count: int(count), Window: int(window), MaxBounces: decision.MaxBounces, ReviewRound: decision.ReviewRound,
-				Reviews: aggregate.Reviews, ReviewPolicy: store.FrozenReviewPolicySummaryFor(taskFromDB(before).SetupContract),
+				Reviews: aggregate.Reviews, ReviewPolicy: store.FrozenReviewPolicySummaryFor(decodedBefore.SetupContract),
 				Requeue: core.TaskStageAdvance, EnforceLimit: true,
 			})
 			if core.TaskState(before.State) == core.TaskAwaiting && plan.Command == core.TaskStageBounceLimit {
@@ -2649,11 +2660,49 @@ ORDER BY s.version DESC LIMIT 1`, workspace(ctx), id, version).Scan(&spec.Conten
 				}
 			}
 			command, next, recovery = plan.Command, plan.NextStage, plan.Recovery
-		} else if hold, holdErr := riskAcceptanceHoldTx(ctx, tx, q, taskFromDB(before), ratings); holdErr != nil {
-			return holdErr
-		} else if store.ReviewAcceptAdmitted(decision, aggregate.Verdict, hold) {
-			// DEC-64(8): one running -> approved edge, no intervention.
-			command, recovery = core.TaskReviewAccept, ""
+		} else {
+			findings, findingsErr := listTaskFindingsTx(ctx, tx, workspace(ctx), decision.TaskID)
+			if findingsErr != nil {
+				return findingsErr
+			}
+			var taskEvents []core.Event
+			if decodedBefore.SetupContract.AdvisoryPolishSkipReview {
+				eventRows, evErr := q.ListEvents(ctx, db.ListEventsParams{TaskID: nullableText(decision.TaskID), WorkspaceID: workspace(ctx)})
+				if evErr != nil {
+					return evErr
+				}
+				taskEvents = make([]core.Event, len(eventRows))
+				for i, row := range eventRows {
+					taskEvents[i] = eventFromDB(row)
+				}
+			}
+			if offerPolish, citedPaths, findingCount := store.ShouldOfferAdvisoryPolish(decodedBefore, decision, aggregate.Verdict, aggregate.ApprovedHeadSHA, findings, taskEvents); offerPolish {
+				polishOffered = true
+				command, next, recovery = core.TaskStageAdvance, core.StageImplement, core.Stage("")
+				polishUpdate.pending = true
+				polishUpdate.baselineSHA = aggregate.ApprovedHeadSHA
+				polishUpdate.round = decision.ReviewRound
+				polishUpdate.citedPaths = citedPaths
+				if err = insertEvent(ctx, q, store.AdvisoryPolishOfferedEvent(decodedBefore, decision.JobID, decision.ReviewRound, aggregate.ApprovedHeadSHA, citedPaths, findingCount)); err != nil {
+					return err
+				}
+			} else if hold, holdErr := riskAcceptanceHoldTx(ctx, tx, q, decodedBefore, ratings); holdErr != nil {
+				return holdErr
+			} else if store.ReviewAcceptAdmitted(decision, aggregate.Verdict, hold) {
+				// DEC-64(8): one running -> approved edge, no intervention.
+				command, recovery = core.TaskReviewAccept, ""
+			}
+		}
+		if polishOffered || decodedBefore.PolishPending || decodedBefore.PolishFastCloseActive || decodedBefore.PolishFallbackDelta || decodedBefore.PolishBaselineSHA != "" || decodedBefore.PolishHeadSHA != "" || decodedBefore.PolishRound != 0 {
+			cited := polishUpdate.citedPaths
+			if cited == nil {
+				cited = []string{}
+			}
+			citedJSON, _ := json.Marshal(cited)
+			if _, err = tx.Exec(ctx, `UPDATE tasks SET polish_pending=$1, polish_fast_close_active=$2, polish_fallback_delta=$3, polish_baseline_sha=$4, polish_head_sha=$5, polish_round=$6, polish_cited_paths=$7, updated_at=now() WHERE id=$8 AND workspace_id=$9`,
+				polishUpdate.pending, polishUpdate.fastCloseActive, polishUpdate.fallbackDelta, polishUpdate.baselineSHA, polishUpdate.headSHA, polishUpdate.round, string(citedJSON), decision.TaskID, workspace(ctx)); err != nil {
+				return err
+			}
 		}
 		fromState := core.TaskState(before.State)
 		state, transitionErr := core.TransitionTask(fromState, command)

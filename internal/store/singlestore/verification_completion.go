@@ -3,6 +3,7 @@ package singlestore
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
@@ -22,7 +23,19 @@ func (s *Store) completeVerificationTx(ctx context.Context, tx *sql.Tx, c store.
 	if err != nil {
 		return err
 	}
-	v, err := store.PrepareVerificationCompletion(ctx, task, order, job, rows, events, c, time.Now().UTC())
+	polishRiskHold := false
+	if task.PolishFastCloseActive && c.Submission != nil && c.Submission.Outcome == "succeeded" && task.SetupContract.Risk.Enforcing() {
+		ratings, ratingsErr := lockRiskRatingsTx(ctx, tx, task.ID)
+		if ratingsErr != nil {
+			return ratingsErr
+		}
+		hold, holdErr := riskAcceptanceHoldTx(ctx, tx, task, ratings)
+		if holdErr != nil {
+			return holdErr
+		}
+		polishRiskHold = hold
+	}
+	v, err := store.PrepareVerificationCompletion(ctx, task, order, job, rows, events, c, polishRiskHold, time.Now().UTC())
 	if err != nil {
 		return err
 	}
@@ -36,6 +49,20 @@ func (s *Store) completeVerificationTx(ctx context.Context, tx *sql.Tx, c store.
 	if v.RefreshChanged {
 		values["reviewed_head_sha"], values["approved_head_sha"], values["approval_stale"] = v.Task.ReviewedHeadSHA, v.Task.ApprovedHeadSHA, v.Task.ApprovalStale
 		values["refresh_baseline_sha"], values["refresh_head_sha"], values["refresh_review_scope"] = v.Task.RefreshBaselineSHA, v.Task.RefreshHeadSHA, v.Task.RefreshReviewScope
+	}
+	if v.PolishChanged {
+		cited := v.Task.PolishCitedPaths
+		if cited == nil {
+			cited = []string{}
+		}
+		citedJSON, _ := json.Marshal(cited)
+		values["polish_pending"] = v.Task.PolishPending
+		values["polish_fast_close_active"] = v.Task.PolishFastCloseActive
+		values["polish_fallback_delta"] = v.Task.PolishFallbackDelta
+		values["polish_baseline_sha"] = v.Task.PolishBaselineSHA
+		values["polish_head_sha"] = v.Task.PolishHeadSHA
+		values["polish_round"] = v.Task.PolishRound
+		values["polish_cited_paths"] = string(citedJSON)
 	}
 	if err = taskWrite(ctx, tx, task.ID, values); err != nil {
 		return err

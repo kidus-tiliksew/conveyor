@@ -15,16 +15,18 @@ import (
 
 func (s *Server) changeTaskPolicy(w http.ResponseWriter, r *http.Request) {
 	var input struct {
-		PlanState            *string           `json:"plan_state"`
-		VerifyStage          *bool             `json:"verify_stage"`
-		StageTimeouts        map[string]string `json:"stage_timeouts"`
-		ReviewDistinctModels *bool             `json:"review_distinct_models"`
-		LaterRoundReview     *string           `json:"later_round_review"`
-		MaxBounces           *int              `json:"max_bounces"`
-		RefreshReview        *string           `json:"refresh_review"`
-		ReviewMinSeats       *int              `json:"review_min_seats"`
-		Reason               string            `json:"reason"`
-		RequestID            string            `json:"request_id"`
+		PlanState                *string           `json:"plan_state"`
+		VerifyStage              *bool             `json:"verify_stage"`
+		StageTimeouts            map[string]string `json:"stage_timeouts"`
+		ReviewDistinctModels     *bool             `json:"review_distinct_models"`
+		LaterRoundReview         *string           `json:"later_round_review"`
+		MaxBounces               *int              `json:"max_bounces"`
+		RefreshReview            *string           `json:"refresh_review"`
+		ReviewMinSeats           *int              `json:"review_min_seats"`
+		AdvisoryPolishSkipReview *bool             `json:"advisory_polish_skip_review"`
+		AdvisoryPolishMaxLines   *int              `json:"advisory_polish_max_lines"`
+		Reason                   string            `json:"reason"`
+		RequestID                string            `json:"request_id"`
 	}
 	body, err := readBoundedBody(w, r, 16384)
 	if errors.Is(err, errBodyTooLarge) {
@@ -49,13 +51,15 @@ func (s *Server) changeTaskPolicy(w http.ResponseWriter, r *http.Request) {
 	// update the task's frozen policy without moving stages or mutating
 	// in-flight rounds (feature-delta-review-rounds DR-6).
 	policy := store.TaskPolicyChange{
-		VerifyStage:          input.VerifyStage,
-		StageTimeouts:        input.StageTimeouts,
-		ReviewDistinctModels: input.ReviewDistinctModels,
-		LaterRoundReview:     input.LaterRoundReview,
-		MaxBounces:           input.MaxBounces,
-		RefreshReview:        input.RefreshReview,
-		ReviewMinSeats:       input.ReviewMinSeats,
+		VerifyStage:              input.VerifyStage,
+		StageTimeouts:            input.StageTimeouts,
+		ReviewDistinctModels:     input.ReviewDistinctModels,
+		LaterRoundReview:         input.LaterRoundReview,
+		MaxBounces:               input.MaxBounces,
+		RefreshReview:            input.RefreshReview,
+		ReviewMinSeats:           input.ReviewMinSeats,
+		AdvisoryPolishSkipReview: input.AdvisoryPolishSkipReview,
+		AdvisoryPolishMaxLines:   input.AdvisoryPolishMaxLines,
 	}
 	// plan_state is needed or not_required and travels alone; Validate
 	// answers any other value or any other policy field with 400

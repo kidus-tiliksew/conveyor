@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"encoding/json"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -27,7 +28,20 @@ func (s *Store) completeVerificationTx(ctx context.Context, tx pgx.Tx, q *db.Que
 	for i, e := range history {
 		events[i] = eventFromDB(e)
 	}
-	v, err := store.PrepareVerificationCompletion(ctx, taskFromDB(task), order, jobFromDB(job), rows, events, c, time.Now().UTC())
+	decodedTask := taskFromDB(task)
+	polishRiskHold := false
+	if decodedTask.PolishFastCloseActive && c.Submission != nil && c.Submission.Outcome == "succeeded" && decodedTask.SetupContract.Risk.Enforcing() {
+		ratings, ratingsErr := listRiskRatings(ctx, tx, decodedTask.ID)
+		if ratingsErr != nil {
+			return ratingsErr
+		}
+		hold, holdErr := riskAcceptanceHoldTx(ctx, tx, q, decodedTask, ratings)
+		if holdErr != nil {
+			return holdErr
+		}
+		polishRiskHold = hold
+	}
+	v, err := store.PrepareVerificationCompletion(ctx, decodedTask, order, jobFromDB(job), rows, events, c, polishRiskHold, time.Now().UTC())
 	if err != nil {
 		return err
 	}
@@ -51,6 +65,17 @@ func (s *Store) completeVerificationTx(ctx context.Context, tx pgx.Tx, q *db.Que
 	}
 	if v.RefreshChanged {
 		if _, err = tx.Exec(ctx, `UPDATE tasks SET reviewed_head_sha=$1, approved_head_sha=$2, approval_stale=$3, refresh_baseline_sha=$4, refresh_head_sha=$5, refresh_review_scope=$6, updated_at=now() WHERE id=$7 AND workspace_id=$8`, v.Task.ReviewedHeadSHA, v.Task.ApprovedHeadSHA, v.Task.ApprovalStale, v.Task.RefreshBaselineSHA, v.Task.RefreshHeadSHA, v.Task.RefreshReviewScope, v.Task.ID, workspace(ctx)); err != nil {
+			return err
+		}
+	}
+	if v.PolishChanged {
+		cited := v.Task.PolishCitedPaths
+		if cited == nil {
+			cited = []string{}
+		}
+		citedJSON, _ := json.Marshal(cited)
+		if _, err = tx.Exec(ctx, `UPDATE tasks SET polish_pending=$1, polish_fast_close_active=$2, polish_fallback_delta=$3, polish_baseline_sha=$4, polish_head_sha=$5, polish_round=$6, polish_cited_paths=$7, updated_at=now() WHERE id=$8 AND workspace_id=$9`,
+			v.Task.PolishPending, v.Task.PolishFastCloseActive, v.Task.PolishFallbackDelta, v.Task.PolishBaselineSHA, v.Task.PolishHeadSHA, v.Task.PolishRound, string(citedJSON), v.Task.ID, workspace(ctx)); err != nil {
 			return err
 		}
 	}

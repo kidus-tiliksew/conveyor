@@ -398,7 +398,7 @@ func (q *Queries) GetLatestSpecVersion(ctx context.Context, arg GetLatestSpecVer
 }
 
 const getTask = `-- name: GetTask :one
-SELECT id, workspace_id, source, title, body, class, escalation_level, repo_name, base_branch, branch, state, parent_task_id, created_at, updated_at, next_stage, recovery_stage, intake_key, mode, spec_approval, merge_approval, policy_version, setup_name, setup_contract, hold, reviewed_head_sha, approved_head_sha, approval_stale, refresh_baseline_sha, refresh_head_sha, refresh_review_scope, origin_spec_version, origin_sub_id, supersedes, superseded_by, intake_operator_direction, gate_kind, check_status_deadline, check_status_deadline_head, plan_state, crate_id FROM tasks WHERE id = $1 AND workspace_id = $2
+SELECT id, workspace_id, source, title, body, class, escalation_level, repo_name, base_branch, branch, state, parent_task_id, created_at, updated_at, next_stage, recovery_stage, intake_key, mode, spec_approval, merge_approval, policy_version, setup_name, setup_contract, hold, reviewed_head_sha, approved_head_sha, approval_stale, refresh_baseline_sha, refresh_head_sha, refresh_review_scope, origin_spec_version, origin_sub_id, supersedes, superseded_by, intake_operator_direction, gate_kind, check_status_deadline, check_status_deadline_head, plan_state, crate_id, polish_pending, polish_fast_close_active, polish_fallback_delta, polish_baseline_sha, polish_head_sha, polish_round, polish_cited_paths FROM tasks WHERE id = $1 AND workspace_id = $2
 `
 
 type GetTaskParams struct {
@@ -447,12 +447,19 @@ func (q *Queries) GetTask(ctx context.Context, arg GetTaskParams) (Task, error) 
 		&i.CheckStatusDeadlineHead,
 		&i.PlanState,
 		&i.CrateID,
+		&i.PolishPending,
+		&i.PolishFastCloseActive,
+		&i.PolishFallbackDelta,
+		&i.PolishBaselineSha,
+		&i.PolishHeadSha,
+		&i.PolishRound,
+		&i.PolishCitedPaths,
 	)
 	return i, err
 }
 
 const getTaskByIntakeKey = `-- name: GetTaskByIntakeKey :one
-SELECT id, workspace_id, source, title, body, class, escalation_level, repo_name, base_branch, branch, state, parent_task_id, created_at, updated_at, next_stage, recovery_stage, intake_key, mode, spec_approval, merge_approval, policy_version, setup_name, setup_contract, hold, reviewed_head_sha, approved_head_sha, approval_stale, refresh_baseline_sha, refresh_head_sha, refresh_review_scope, origin_spec_version, origin_sub_id, supersedes, superseded_by, intake_operator_direction, gate_kind, check_status_deadline, check_status_deadline_head, plan_state, crate_id FROM tasks WHERE workspace_id = $1 AND intake_key = $2
+SELECT id, workspace_id, source, title, body, class, escalation_level, repo_name, base_branch, branch, state, parent_task_id, created_at, updated_at, next_stage, recovery_stage, intake_key, mode, spec_approval, merge_approval, policy_version, setup_name, setup_contract, hold, reviewed_head_sha, approved_head_sha, approval_stale, refresh_baseline_sha, refresh_head_sha, refresh_review_scope, origin_spec_version, origin_sub_id, supersedes, superseded_by, intake_operator_direction, gate_kind, check_status_deadline, check_status_deadline_head, plan_state, crate_id, polish_pending, polish_fast_close_active, polish_fallback_delta, polish_baseline_sha, polish_head_sha, polish_round, polish_cited_paths FROM tasks WHERE workspace_id = $1 AND intake_key = $2
 `
 
 type GetTaskByIntakeKeyParams struct {
@@ -501,6 +508,13 @@ func (q *Queries) GetTaskByIntakeKey(ctx context.Context, arg GetTaskByIntakeKey
 		&i.CheckStatusDeadlineHead,
 		&i.PlanState,
 		&i.CrateID,
+		&i.PolishPending,
+		&i.PolishFastCloseActive,
+		&i.PolishFallbackDelta,
+		&i.PolishBaselineSha,
+		&i.PolishHeadSha,
+		&i.PolishRound,
+		&i.PolishCitedPaths,
 	)
 	return i, err
 }
@@ -1595,7 +1609,7 @@ func (q *Queries) ListTaskOperationsLatestPlans(ctx context.Context, arg ListTas
 }
 
 const listTaskOperationsTasks = `-- name: ListTaskOperationsTasks :many
-SELECT t.id, t.workspace_id, t.source, t.title, t.body, t.class, t.escalation_level, t.repo_name, t.base_branch, t.branch, t.state, t.parent_task_id, t.created_at, t.updated_at, t.next_stage, t.recovery_stage, t.intake_key, t.mode, t.spec_approval, t.merge_approval, t.policy_version, t.setup_name, t.setup_contract, t.hold, t.reviewed_head_sha, t.approved_head_sha, t.approval_stale, t.refresh_baseline_sha, t.refresh_head_sha, t.refresh_review_scope, t.origin_spec_version, t.origin_sub_id, supersedes, superseded_by, intake_operator_direction, gate_kind, check_status_deadline, check_status_deadline_head, plan_state, crate_id,
+SELECT t.id, t.workspace_id, t.source, t.title, t.body, t.class, t.escalation_level, t.repo_name, t.base_branch, t.branch, t.state, t.parent_task_id, t.created_at, t.updated_at, t.next_stage, t.recovery_stage, t.intake_key, t.mode, t.spec_approval, t.merge_approval, t.policy_version, t.setup_name, t.setup_contract, t.hold, t.reviewed_head_sha, t.approved_head_sha, t.approval_stale, t.refresh_baseline_sha, t.refresh_head_sha, t.refresh_review_scope, t.origin_spec_version, t.origin_sub_id, supersedes, superseded_by, intake_operator_direction, gate_kind, check_status_deadline, check_status_deadline_head, plan_state, crate_id, polish_pending, polish_fast_close_active, polish_fallback_delta, polish_baseline_sha, polish_head_sha, polish_round, polish_cited_paths,
        EXISTS (
            SELECT 1 FROM task_dependencies edge
            WHERE edge.workspace_id = t.workspace_id AND edge.task_id = t.id
@@ -1764,6 +1778,13 @@ func (q *Queries) listTaskOperationsTasksRows(ctx context.Context, query string,
 			&i.Task.CheckStatusDeadlineHead,
 			&i.Task.PlanState,
 			&i.Task.CrateID,
+			&i.Task.PolishPending,
+			&i.Task.PolishFastCloseActive,
+			&i.Task.PolishFallbackDelta,
+			&i.Task.PolishBaselineSha,
+			&i.Task.PolishHeadSha,
+			&i.Task.PolishRound,
+			&i.Task.PolishCitedPaths,
 			&i.HasDependencies,
 			&i.HasChildren,
 		); err != nil {
@@ -1778,7 +1799,7 @@ func (q *Queries) listTaskOperationsTasksRows(ctx context.Context, query string,
 }
 
 const listTasks = `-- name: ListTasks :many
-SELECT t.id, t.workspace_id, t.source, t.title, t.body, t.class, t.escalation_level, t.repo_name, t.base_branch, t.branch, t.state, t.parent_task_id, t.created_at, t.updated_at, t.next_stage, t.recovery_stage, t.intake_key, t.mode, t.spec_approval, t.merge_approval, t.policy_version, t.setup_name, t.setup_contract, t.hold, t.reviewed_head_sha, t.approved_head_sha, t.approval_stale, t.refresh_baseline_sha, t.refresh_head_sha, t.refresh_review_scope, t.origin_spec_version, t.origin_sub_id, supersedes, superseded_by, intake_operator_direction, gate_kind, check_status_deadline, check_status_deadline_head, plan_state, crate_id,
+SELECT t.id, t.workspace_id, t.source, t.title, t.body, t.class, t.escalation_level, t.repo_name, t.base_branch, t.branch, t.state, t.parent_task_id, t.created_at, t.updated_at, t.next_stage, t.recovery_stage, t.intake_key, t.mode, t.spec_approval, t.merge_approval, t.policy_version, t.setup_name, t.setup_contract, t.hold, t.reviewed_head_sha, t.approved_head_sha, t.approval_stale, t.refresh_baseline_sha, t.refresh_head_sha, t.refresh_review_scope, t.origin_spec_version, t.origin_sub_id, supersedes, superseded_by, intake_operator_direction, gate_kind, check_status_deadline, check_status_deadline_head, plan_state, crate_id, polish_pending, polish_fast_close_active, polish_fallback_delta, polish_baseline_sha, polish_head_sha, polish_round, polish_cited_paths,
        EXISTS (
            SELECT 1 FROM task_dependencies edge
            WHERE edge.workspace_id = t.workspace_id AND edge.task_id = t.id
@@ -1845,6 +1866,13 @@ func (q *Queries) ListTasks(ctx context.Context, workspaceID string) ([]ListTask
 			&i.Task.CheckStatusDeadlineHead,
 			&i.Task.PlanState,
 			&i.Task.CrateID,
+			&i.Task.PolishPending,
+			&i.Task.PolishFastCloseActive,
+			&i.Task.PolishFallbackDelta,
+			&i.Task.PolishBaselineSha,
+			&i.Task.PolishHeadSha,
+			&i.Task.PolishRound,
+			&i.Task.PolishCitedPaths,
 			&i.HasDependencies,
 			&i.HasChildren,
 		); err != nil {

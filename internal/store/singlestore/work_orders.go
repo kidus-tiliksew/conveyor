@@ -2565,3 +2565,167 @@ func lockCompanionOwnerRowsTx(ctx context.Context, tx *sql.Tx, workspaceID, owne
 	}
 	return nil
 }
+
+func (s *Store) CompleteAdvisoryPolishSubmissionCommand(ctx context.Context, lease taskops.TaskLease, taskID, jobID, headSHA string, verifyStage bool) (core.Task, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "CompleteAdvisoryPolishSubmissionCommand")
+	if _, err := store.RequireActor(ctx); err != nil {
+		return core.Task{}, err
+	}
+	if !lease.ValidFor(taskID) {
+		return core.Task{}, fmt.Errorf("advisory polish completion requires a valid taskops lease")
+	}
+	var updated core.Task
+	err := s.taskTx(ctx, taskID, func(tx *sql.Tx) error {
+		task, err := lockedTaskRow(ctx, tx, taskID)
+		if err != nil {
+			return err
+		}
+		fromState, fromStage := task.State, task.NextStage
+		if verifyStage {
+			state, transErr := core.TransitionTask(fromState, core.TaskStageAdvance)
+			if transErr != nil {
+				return transErr
+			}
+			values := map[string]any{
+				"state":                    state,
+				"gate_kind":                string(core.GateKindFor(state, core.TaskStageAdvance)),
+				"next_stage":               core.StageVerify,
+				"recovery_stage":           "",
+				"polish_pending":           false,
+				"polish_fast_close_active": true,
+				"polish_fallback_delta":    false,
+				"polish_head_sha":          headSHA,
+				"reviewed_head_sha":        headSHA,
+			}
+			if err = taskWrite(ctx, tx, taskID, values); err != nil {
+				return err
+			}
+			if err = taskEvent(ctx, tx, core.Event{TaskID: taskID, JobID: jobID, Kind: "task.state_changed", Payload: core.JSONPayload(map[string]any{"from": fromState, "to": state, "command": core.TaskStageAdvance})}); err != nil {
+				return err
+			}
+			if err = taskEvent(ctx, tx, core.Event{TaskID: taskID, JobID: jobID, Kind: "pipeline.transition_decided", Payload: core.JSONPayload(map[string]any{"from_stage": fromStage, "next_stage": core.StageVerify, "recovery_stage": "", "state": state})}); err != nil {
+				return err
+			}
+			if state == core.TaskQueued {
+				if _, err = s.enqueueTaskTx(ctx, tx, taskID, documentWorkspace(ctx)); err != nil {
+					return err
+				}
+			}
+			updated, err = getTaskRow(ctx, tx, taskID)
+			return err
+		}
+		var ratings []core.RiskRating
+		if task.SetupContract.Risk.Enforcing() {
+			if ratings, err = lockRiskRatingsTx(ctx, tx, taskID); err != nil {
+				return err
+			}
+		}
+		riskHold, err := riskAcceptanceHoldTx(ctx, tx, task, ratings)
+		if err != nil {
+			return err
+		}
+		command, next, recovery := store.AdvisoryPolishFastCloseTransition(task, riskHold)
+		state, transErr := core.TransitionTask(fromState, command)
+		if transErr != nil {
+			return transErr
+		}
+		values := map[string]any{
+			"state":                    state,
+			"gate_kind":                string(core.GateKindFor(state, command)),
+			"next_stage":               next,
+			"recovery_stage":           recovery,
+			"reviewed_head_sha":        headSHA,
+			"polish_pending":           false,
+			"polish_fast_close_active": false,
+			"polish_fallback_delta":    false,
+			"polish_baseline_sha":      "",
+			"polish_head_sha":          "",
+			"polish_round":             0,
+			"polish_cited_paths":       "[]",
+		}
+		if command == core.TaskReviewAccept {
+			values["approved_head_sha"] = headSHA
+			values["approval_stale"] = false
+		}
+		if err = taskWrite(ctx, tx, taskID, values); err != nil {
+			return err
+		}
+		if err = taskEvent(ctx, tx, store.AdvisoryPolishFastClosedEvent(task, jobID, task.PolishRound, task.PolishBaselineSHA, headSHA, false)); err != nil {
+			return err
+		}
+		if err = taskEvent(ctx, tx, core.Event{TaskID: taskID, JobID: jobID, Kind: "task.state_changed", Payload: core.JSONPayload(map[string]any{"from": fromState, "to": state, "command": command})}); err != nil {
+			return err
+		}
+		if err = taskEvent(ctx, tx, core.Event{TaskID: taskID, JobID: jobID, Kind: "pipeline.transition_decided", Payload: core.JSONPayload(map[string]any{"from_stage": fromStage, "next_stage": next, "recovery_stage": recovery, "state": state})}); err != nil {
+			return err
+		}
+		if state == core.TaskQueued {
+			if _, err = s.enqueueTaskTx(ctx, tx, taskID, documentWorkspace(ctx)); err != nil {
+				return err
+			}
+		}
+		updated, err = getTaskRow(ctx, tx, taskID)
+		return err
+	})
+	return updated, err
+}
+
+func (s *Store) ClearAdvisoryPolishExemptionCommand(ctx context.Context, lease taskops.TaskLease, taskID, jobID, headSHA, reason string, nextStage core.Stage) (core.Task, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "ClearAdvisoryPolishExemptionCommand")
+	if _, err := store.RequireActor(ctx); err != nil {
+		return core.Task{}, err
+	}
+	if !lease.ValidFor(taskID) {
+		return core.Task{}, fmt.Errorf("advisory polish exemption clear requires a valid taskops lease")
+	}
+	var updated core.Task
+	err := s.taskTx(ctx, taskID, func(tx *sql.Tx) error {
+		task, err := lockedTaskRow(ctx, tx, taskID)
+		if err != nil {
+			return err
+		}
+		values := map[string]any{
+			"polish_pending":           false,
+			"polish_fast_close_active": false,
+			"polish_fallback_delta":    true,
+		}
+		if headSHA != "" {
+			values["polish_head_sha"] = headSHA
+		}
+		var state core.TaskState
+		if nextStage != "" {
+			fromState, fromStage := task.State, task.NextStage
+			var transErr error
+			state, transErr = core.TransitionTask(fromState, core.TaskStageAdvance)
+			if transErr != nil {
+				return transErr
+			}
+			values["state"] = state
+			values["gate_kind"] = string(core.GateKindFor(state, core.TaskStageAdvance))
+			values["next_stage"] = nextStage
+			values["recovery_stage"] = ""
+			if err = taskEvent(ctx, tx, core.Event{TaskID: taskID, JobID: jobID, Kind: "task.state_changed", Payload: core.JSONPayload(map[string]any{"from": fromState, "to": state, "command": core.TaskStageAdvance})}); err != nil {
+				return err
+			}
+			if err = taskEvent(ctx, tx, core.Event{TaskID: taskID, JobID: jobID, Kind: "pipeline.transition_decided", Payload: core.JSONPayload(map[string]any{"from_stage": fromStage, "next_stage": nextStage, "recovery_stage": "", "state": state})}); err != nil {
+				return err
+			}
+		}
+		if err = taskWrite(ctx, tx, taskID, values); err != nil {
+			return err
+		}
+		if reason != "" {
+			if err = taskEvent(ctx, tx, store.AdvisoryPolishExemptionClearedEvent(task, jobID, task.PolishRound, task.PolishBaselineSHA, headSHA, reason)); err != nil {
+				return err
+			}
+		}
+		if nextStage != "" && state == core.TaskQueued {
+			if _, err = s.enqueueTaskTx(ctx, tx, taskID, documentWorkspace(ctx)); err != nil {
+				return err
+			}
+		}
+		updated, err = getTaskRow(ctx, tx, taskID)
+		return err
+	})
+	return updated, err
+}

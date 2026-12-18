@@ -19,6 +19,11 @@ type VerificationCompletion struct {
 	// RefreshChanged is true when Task holds new approval or refresh fields.
 	// The backend then writes them in the same transaction as the rest.
 	RefreshChanged bool
+	// PolishChanged is true when Task holds updated advisory-polish fields.
+	PolishChanged bool
+	// PolishRiskHold is the transaction-time RiskAcceptanceHold result when
+	// completing verification for an active advisory-polish fast-close.
+	PolishRiskHold bool
 }
 
 // refreshExemptionVerified reports whether a succeeded verification rebinds a
@@ -32,7 +37,7 @@ func refreshExemptionVerified(task core.Task, order core.WorkOrder) bool {
 
 // PrepareVerificationCompletion returns the entire lifecycle write set. Backend
 // adapters commit it together with the sealed context, under the same lock.
-func PrepareVerificationCompletion(ctx context.Context, task core.Task, order core.WorkOrder, job core.Job, rows []VerificationRow, events []core.Event, c VerificationCommand, now time.Time) (VerificationCompletion, error) {
+func PrepareVerificationCompletion(ctx context.Context, task core.Task, order core.WorkOrder, job core.Job, rows []VerificationRow, events []core.Event, c VerificationCommand, polishRiskHold bool, now time.Time) (VerificationCompletion, error) {
 	var out VerificationCompletion
 	if c.Submission == nil || !task.SetupContract.VerifyStage || order.Stage != core.StageVerify || order.HeadSHA == "" || order.HeadSHA != core.VerifyStageHead(task) || task.NextStage != core.StageVerify || task.ID != order.TaskID || job.ID != order.JobID || job.TaskID != task.ID {
 		return out, ErrVerificationState
@@ -96,6 +101,16 @@ func PrepareVerificationCompletion(ctx context.Context, task core.Task, order co
 		if scope := ClearedRefreshExemption(task.RefreshReviewScope); task.ApprovalStale && scope != task.RefreshReviewScope {
 			task.RefreshReviewScope, out.RefreshChanged = scope, true
 		}
+		if task.PolishFastCloseActive {
+			baseline := task.PolishBaselineSHA
+			round := task.PolishRound
+			task.PolishPending = false
+			task.PolishFastCloseActive = false
+			task.PolishFallbackDelta = true
+			out.PolishChanged = true
+			cleared := AdvisoryPolishExemptionClearedEvent(task, job.ID, round, baseline, order.HeadSHA, "verification_failed")
+			out.Events = append(out.Events, cleared)
+		}
 	case "operator_action_required":
 		// Ordinary checkpoint release preserves the verify route and suppresses
 		// redispatch until authenticated recovery; it does not create review.
@@ -141,6 +156,33 @@ func PrepareVerificationCompletion(ctx context.Context, task core.Task, order co
 			task.ReviewedHeadSHA, task.ApprovedHeadSHA, task.ApprovalStale = order.HeadSHA, order.HeadSHA, false
 			task.RefreshBaselineSHA, task.RefreshHeadSHA, task.RefreshReviewScope = "", "", ""
 			out.RefreshChanged = true
+		} else if task.PolishFastCloseActive && task.PolishHeadSHA != "" && order.HeadSHA == task.PolishHeadSHA {
+			baseline := task.PolishBaselineSHA
+			round := task.PolishRound
+			if !task.SetupContract.AdvisoryPolishSkipReview {
+				task.PolishPending = false
+				task.PolishFastCloseActive = false
+				task.PolishFallbackDelta = true
+				out.PolishChanged = true
+				out.Events = append(out.Events, AdvisoryPolishExemptionClearedEvent(task, job.ID, round, baseline, order.HeadSHA, "advisory_polish_disabled"))
+			} else {
+				command, next, recovery = AdvisoryPolishFastCloseTransition(task, polishRiskHold)
+				closed := AdvisoryPolishFastClosedEvent(task, job.ID, round, baseline, order.HeadSHA, true)
+				out.Events = append(out.Events, closed)
+				task.ReviewedHeadSHA = order.HeadSHA
+				if command == core.TaskReviewAccept {
+					task.ApprovedHeadSHA, task.ApprovalStale = order.HeadSHA, false
+					out.RefreshChanged = true
+				}
+				task.PolishPending = false
+				task.PolishFastCloseActive = false
+				task.PolishFallbackDelta = false
+				task.PolishBaselineSHA = ""
+				task.PolishHeadSHA = ""
+				task.PolishRound = 0
+				task.PolishCitedPaths = nil
+				out.PolishChanged = true
+			}
 		}
 	default:
 		return out, ErrVerificationInvalid

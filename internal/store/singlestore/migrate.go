@@ -352,6 +352,11 @@ func (s *Store) migrateFiles(ctx context.Context, files []migration) error {
 				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)
 			}
 		}
+		if file.version == advisoryPolishMigrationVersion {
+			if err := s.addNullableColumns(ctx, advisoryPolishColumns...); err != nil {
+				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)
+			}
+		}
 		if file.version == forumMigrationVersion {
 			// After every 0064 statement and before the ledger row, so a stop
 			// in between replays both the DDL and this seed step.
@@ -607,6 +612,18 @@ var usageTelemetryColumns = []nullableColumn{
 	{"work_orders", "resolved_model", "VARCHAR(256) NULL"},
 	{"jobs", "cache_read_tokens", "BIGINT NOT NULL DEFAULT 0"},
 	{"jobs", "cache_write_tokens", "BIGINT NOT NULL DEFAULT 0"},
+}
+
+const advisoryPolishMigrationVersion = 70
+
+var advisoryPolishColumns = []nullableColumn{
+	{"tasks", "polish_pending", "TINYINT(1) NOT NULL DEFAULT 0"},
+	{"tasks", "polish_fast_close_active", "TINYINT(1) NOT NULL DEFAULT 0"},
+	{"tasks", "polish_fallback_delta", "TINYINT(1) NOT NULL DEFAULT 0"},
+	{"tasks", "polish_baseline_sha", "LONGTEXT NOT NULL DEFAULT ''"},
+	{"tasks", "polish_head_sha", "LONGTEXT NOT NULL DEFAULT ''"},
+	{"tasks", "polish_round", "INT NOT NULL DEFAULT 0"},
+	{"tasks", "polish_cited_paths", "LONGTEXT NOT NULL DEFAULT '[]'"},
 }
 
 // addNullableColumns adds each missing column behind an information_schema
