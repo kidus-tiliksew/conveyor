@@ -24,7 +24,9 @@ export function FrozenPolicyCard({ item }: { item: ActivityItem }) {
   const refreshReview = policy?.refresh_review || 'delta'
   const failFast = policy?.review?.fail_fast ? 'on' : 'off'
   const maxBounces = policy && policy.max_bounces > 0 ? String(policy.max_bounces) : 'default'
-  const polishSkip = policy?.advisory_polish_skip_review ? 'on' : 'off'
+  const polishMaxLines =
+    policy?.advisory_polish_max_lines && policy.advisory_polish_max_lines > 0 ? policy.advisory_polish_max_lines : 200
+  const polishSkip = policy?.advisory_polish_skip_review ? `on (${polishMaxLines} lines)` : 'off'
 
   const floorCount =
     seats?.floor_seat_count ??

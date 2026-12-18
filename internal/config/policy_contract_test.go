@@ -358,4 +358,45 @@ func TestAdvisoryPolishSkipReviewFreezesAndRoundTrips(t *testing.T) {
 	if !legacy.AdvisoryPolishSkipReview {
 		t.Fatal("legacySetupContract dropped advisory_polish_skip_review")
 	}
+	if (&Config{}).FreezePolicy().AdvisoryPolishLineCap() != DefaultAdvisoryPolishMaxLines {
+		t.Fatalf("default AdvisoryPolishLineCap=%d, want %d", (&Config{}).FreezePolicy().AdvisoryPolishLineCap(), DefaultAdvisoryPolishMaxLines)
+	}
+	base := validConfig()
+	doc := base.PolicyDocument()
+	doc.AdvisoryPolishMaxLines = 75
+	raw, err := yaml.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := ParseWorkspaceDocument(raw, base, "polish-max-lines")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsed.AdvisoryPolishMaxLines != 75 || parsed.FreezePolicy().AdvisoryPolishMaxLines != 75 || parsed.FreezePolicy().AdvisoryPolishLineCap() != 75 {
+		t.Fatalf("max lines=%d frozen=%d cap=%d", parsed.AdvisoryPolishMaxLines, parsed.FreezePolicy().AdvisoryPolishMaxLines, parsed.FreezePolicy().AdvisoryPolishLineCap())
+	}
+	encoded, err := json.Marshal(parsed.FreezePolicy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var restored PolicyContract
+	if err := json.Unmarshal(encoded, &restored); err != nil {
+		t.Fatal(err)
+	}
+	if restored.AdvisoryPolishMaxLines != 75 || restored.AdvisoryPolishLineCap() != 75 {
+		t.Fatalf("restored max lines=%d cap=%d", restored.AdvisoryPolishMaxLines, restored.AdvisoryPolishLineCap())
+	}
+	parsed.AdvisoryPolishMaxLines = 12
+	if got := parsed.WithPolicy(restored).AdvisoryPolishMaxLines; got != 75 {
+		t.Fatalf("WithPolicy AdvisoryPolishMaxLines=%d, want 75", got)
+	}
+	badDoc := base.PolicyDocument()
+	badDoc.AdvisoryPolishMaxLines = -1
+	badRaw, err := yaml.Marshal(badDoc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ParseWorkspaceDocument(badRaw, base, "bad-max-lines"); err == nil {
+		t.Fatal("expected error for negative advisory_polish_max_lines")
+	}
 }

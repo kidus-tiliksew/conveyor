@@ -217,8 +217,11 @@ func TestTaskPolicyOverridesHTTP(t *testing.T) {
 	if rec := post(`{"refresh_review":"none","reason":"bad","request_id":"r0c"}`); rec.Code != http.StatusBadRequest {
 		t.Fatalf("refresh_review=none: %d %s", rec.Code, rec.Body)
 	}
+	if rec := post(`{"advisory_polish_max_lines":0,"reason":"bad","request_id":"r0f"}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("advisory_polish_max_lines=0: %d %s", rec.Code, rec.Body)
+	}
 
-	body := `{"max_bounces":6,"refresh_review":"full","review_min_seats":3,"reason":"needs deeper review","request_id":"r1"}`
+	body := `{"max_bounces":6,"refresh_review":"full","review_min_seats":3,"advisory_polish_skip_review":true,"advisory_polish_max_lines":80,"reason":"needs deeper review","request_id":"r1"}`
 	if rec := post(body); rec.Code != http.StatusOK {
 		t.Fatalf("valid override: %d %s", rec.Code, rec.Body)
 	}
@@ -235,7 +238,7 @@ func TestTaskPolicyOverridesHTTP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stored.SetupContract.MaxBounces != 6 || stored.SetupContract.RefreshReview != config.RefreshReviewFull || len(stored.SetupContract.Review.Seats) != 3 {
+	if stored.SetupContract.MaxBounces != 6 || stored.SetupContract.RefreshReview != config.RefreshReviewFull || len(stored.SetupContract.Review.Seats) != 3 || !stored.SetupContract.AdvisoryPolishSkipReview || stored.SetupContract.AdvisoryPolishMaxLines != 80 {
 		t.Fatalf("stored.SetupContract=%+v", stored.SetupContract)
 	}
 }

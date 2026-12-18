@@ -66,6 +66,13 @@ func TestTaskPolicySubcommands(t *testing.T) {
 		}
 	})
 
+	t.Run("set-advisory-polish", func(t *testing.T) {
+		out, err, calls := runTaskPolicySubcommand(t, taskSetAdvisoryPolishCmd(), []string{"task-1", "--skip-review", "on", "--max-lines", "120", "--reason", "allow polish"}, respond)
+		if err != nil || len(calls) != 1 || calls[0].body["advisory_polish_skip_review"] != true || calls[0].body["advisory_polish_max_lines"] != float64(120) || !strings.Contains(out, "advisory_polish_skip_review=true") {
+			t.Fatalf("out=%q err=%v calls=%+v", out, err, calls)
+		}
+	})
+
 	t.Run("local validation refusals", func(t *testing.T) {
 		for _, tc := range []struct {
 			cmd  *cobra.Command
@@ -76,6 +83,9 @@ func TestTaskPolicySubcommands(t *testing.T) {
 			{taskSetRefreshReviewCmd(), []string{"task-1", "--delta", "--full", "--reason", "x"}},
 			{taskSetReviewMinSeatsCmd(), []string{"task-1", "--seats", "0", "--reason", "x"}},
 			{taskSetMaxBouncesCmd(), []string{"task-1", "--max-bounces", "3", "--reason", " "}},
+			{taskSetAdvisoryPolishCmd(), []string{"task-1", "--reason", "x"}},
+			{taskSetAdvisoryPolishCmd(), []string{"task-1", "--skip-review", "maybe", "--reason", "x"}},
+			{taskSetAdvisoryPolishCmd(), []string{"task-1", "--max-lines", "0", "--reason", "x"}},
 		} {
 			_, err, calls := runTaskPolicySubcommand(t, tc.cmd, tc.args, respond)
 			if err == nil || len(calls) != 0 {

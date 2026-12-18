@@ -1,0 +1,9 @@
+-- Opt-in advisory-polish fast-close state on tasks (DEC-180, REQ-15).
+ALTER TABLE tasks
+    ADD COLUMN IF NOT EXISTS polish_pending BOOLEAN NOT NULL DEFAULT FALSE,
+    ADD COLUMN IF NOT EXISTS polish_fast_close_active BOOLEAN NOT NULL DEFAULT FALSE,
+    ADD COLUMN IF NOT EXISTS polish_fallback_delta BOOLEAN NOT NULL DEFAULT FALSE,
+    ADD COLUMN IF NOT EXISTS polish_baseline_sha TEXT NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS polish_head_sha TEXT NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS polish_round INTEGER NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS polish_cited_paths TEXT NOT NULL DEFAULT '[]';

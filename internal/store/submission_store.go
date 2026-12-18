@@ -747,3 +747,106 @@ func (m *memory) SkipTaskRefresh(ctx context.Context, id, newHeadSHA, reason str
 	m.appendEventLocked(ctx, RefreshSkippedEvent(task.Workspace, id, reason, baseline, newHeadSHA))
 	return nil
 }
+
+func (m *memory) CompleteAdvisoryPolishSubmissionCommand(ctx context.Context, lease taskops.TaskLease, taskID, jobID, headSHA string, verifyStage bool) (core.Task, error) {
+	if _, err := RequireActor(ctx); err != nil {
+		return core.Task{}, err
+	}
+	if !lease.ValidFor(taskID) {
+		return core.Task{}, fmt.Errorf("advisory polish completion requires a valid taskops lease")
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	task, ok := m.tasks[taskID]
+	if !ok {
+		return core.Task{}, fmt.Errorf("task %s: %w", taskID, ErrNotFound)
+	}
+	if verifyStage {
+		fromState, fromStage := task.State, task.NextStage
+		state, err := core.TransitionTask(fromState, core.TaskStageAdvance)
+		if err != nil {
+			return core.Task{}, err
+		}
+		task.PolishPending = false
+		task.PolishFastCloseActive = true
+		task.PolishFallbackDelta = false
+		task.PolishHeadSHA = headSHA
+		task.ReviewedHeadSHA = headSHA
+		task.State, task.NextStage, task.RecoveryStage = state, core.StageVerify, ""
+		task.GateKind = core.GateKindFor(state, core.TaskStageAdvance)
+		m.tasks[taskID] = task
+		m.appendEventLocked(ctx, core.Event{TaskID: taskID, JobID: jobID, Kind: "task.state_changed", Payload: core.JSONPayload(map[string]any{"from": fromState, "to": state, "command": core.TaskStageAdvance})})
+		m.appendEventLocked(ctx, core.Event{TaskID: taskID, JobID: jobID, Kind: "pipeline.transition_decided", Payload: core.JSONPayload(map[string]any{"from_stage": fromStage, "next_stage": core.StageVerify, "recovery_stage": "", "state": state})})
+		return task, nil
+	}
+	_, riskHold, err := RiskAcceptanceHold(task, m.riskRatingsLocked(ctx, task), m.riskAcceptanceReadsLocked(task))
+	if err != nil {
+		return core.Task{}, err
+	}
+	command, next, recovery := AdvisoryPolishFastCloseTransition(task, riskHold)
+	fromState, fromStage := task.State, task.NextStage
+	state, err := core.TransitionTask(fromState, command)
+	if err != nil {
+		return core.Task{}, err
+	}
+	baseline := task.PolishBaselineSHA
+	round := task.PolishRound
+	task.ReviewedHeadSHA = headSHA
+	if command == core.TaskReviewAccept {
+		task.ApprovedHeadSHA = headSHA
+		task.ApprovalStale = false
+	}
+	task.PolishPending = false
+	task.PolishFastCloseActive = false
+	task.PolishFallbackDelta = false
+	task.PolishBaselineSHA = ""
+	task.PolishHeadSHA = ""
+	task.PolishRound = 0
+	task.PolishCitedPaths = nil
+	task.State, task.NextStage, task.RecoveryStage = state, next, recovery
+	task.GateKind = core.GateKindFor(state, command)
+	m.tasks[taskID] = task
+	m.appendEventLocked(ctx, AdvisoryPolishFastClosedEvent(task, jobID, round, baseline, headSHA, false))
+	m.appendEventLocked(ctx, core.Event{TaskID: taskID, JobID: jobID, Kind: "task.state_changed", Payload: core.JSONPayload(map[string]any{"from": fromState, "to": state, "command": command})})
+	m.appendEventLocked(ctx, core.Event{TaskID: taskID, JobID: jobID, Kind: "pipeline.transition_decided", Payload: core.JSONPayload(map[string]any{"from_stage": fromStage, "next_stage": next, "recovery_stage": recovery, "state": state})})
+	return task, nil
+}
+
+func (m *memory) ClearAdvisoryPolishExemptionCommand(ctx context.Context, lease taskops.TaskLease, taskID, jobID, headSHA, reason string, nextStage core.Stage) (core.Task, error) {
+	if _, err := RequireActor(ctx); err != nil {
+		return core.Task{}, err
+	}
+	if !lease.ValidFor(taskID) {
+		return core.Task{}, fmt.Errorf("advisory polish exemption clear requires a valid taskops lease")
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	task, ok := m.tasks[taskID]
+	if !ok {
+		return core.Task{}, fmt.Errorf("task %s: %w", taskID, ErrNotFound)
+	}
+	baseline := task.PolishBaselineSHA
+	round := task.PolishRound
+	if nextStage != "" {
+		fromState, fromStage := task.State, task.NextStage
+		state, err := core.TransitionTask(fromState, core.TaskStageAdvance)
+		if err != nil {
+			return core.Task{}, err
+		}
+		task.State, task.NextStage, task.RecoveryStage = state, nextStage, ""
+		task.GateKind = core.GateKindFor(state, core.TaskStageAdvance)
+		m.appendEventLocked(ctx, core.Event{TaskID: taskID, JobID: jobID, Kind: "task.state_changed", Payload: core.JSONPayload(map[string]any{"from": fromState, "to": state, "command": core.TaskStageAdvance})})
+		m.appendEventLocked(ctx, core.Event{TaskID: taskID, JobID: jobID, Kind: "pipeline.transition_decided", Payload: core.JSONPayload(map[string]any{"from_stage": fromStage, "next_stage": nextStage, "recovery_stage": "", "state": state})})
+	}
+	task.PolishPending = false
+	task.PolishFastCloseActive = false
+	task.PolishFallbackDelta = true
+	if headSHA != "" {
+		task.PolishHeadSHA = headSHA
+	}
+	m.tasks[taskID] = task
+	if reason != "" {
+		m.appendEventLocked(ctx, AdvisoryPolishExemptionClearedEvent(task, jobID, round, baseline, headSHA, reason))
+	}
+	return task, nil
+}

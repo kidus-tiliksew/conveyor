@@ -166,9 +166,9 @@ func companionScriptRows(query string) [][]driver.Value {
 			row[i] = "0"
 		}
 		row[0], row[1], row[14], row[30], row[31], row[36] = companionFaultTask, companionFaultWorkspace, []byte{}, companionFaultTime, "", nil
-		// The last column is the Companion assignee: an explicit empty ID
+		// Column 40 is the Companion assignee: an explicit empty ID
 		// keeps the scripted task unassigned.
-		row[len(row)-1] = ""
+		row[40] = ""
 		return [][]driver.Value{row}
 	case strings.Contains(query, "FROM companion_connections"):
 		return [][]driver.Value{{

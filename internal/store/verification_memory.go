@@ -80,7 +80,16 @@ func (m *volatileMemory) applyVerification(ctx context.Context, lease taskops.Ta
 		if !ok {
 			return VerificationReceipt{}, ErrVerificationState
 		}
-		v, e := PrepareVerificationCompletion(ctx, m.tasks[c.Access.TaskID], m.workOrders[c.Access.WorkOrderID], job, rows, m.events[c.Access.TaskID], c, now)
+		task := m.tasks[c.Access.TaskID]
+		polishRiskHold := false
+		if task.PolishFastCloseActive && c.Submission != nil && c.Submission.Outcome == "succeeded" {
+			_, hold, holdErr := RiskAcceptanceHold(task, m.riskRatingsLocked(ctx, task), m.riskAcceptanceReadsLocked(task))
+			if holdErr != nil {
+				return VerificationReceipt{}, holdErr
+			}
+			polishRiskHold = hold
+		}
+		v, e := PrepareVerificationCompletion(ctx, task, m.workOrders[c.Access.WorkOrderID], job, rows, m.events[c.Access.TaskID], c, polishRiskHold, now)
 		if e != nil {
 			return VerificationReceipt{}, e
 		}

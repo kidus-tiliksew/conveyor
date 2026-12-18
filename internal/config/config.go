@@ -753,6 +753,9 @@ type PolicyContract struct {
 	// AdvisoryPolishSkipReview freezes whether an approved task's polish
 	// push may skip a refresh review when the workspace allows it.
 	AdvisoryPolishSkipReview bool
+	// AdvisoryPolishMaxLines freezes the maximum total added and removed lines
+	// allowed for an advisory-polish fast-close (default 200 when unset).
+	AdvisoryPolishMaxLines int
 	// Risk is the risk policy frozen by value at intake. It is nil when the
 	// workspace had no risk policy or its mode was off, so such a contract
 	// encodes exactly as it did before risk review existed
@@ -776,6 +779,7 @@ type policyContractJSON struct {
 	RefreshReview            string             `json:"refresh_review,omitempty"`
 	LaterRoundReview         string             `json:"later_round_review,omitempty"`
 	AdvisoryPolishSkipReview bool               `json:"advisory_polish_skip_review,omitempty"`
+	AdvisoryPolishMaxLines   int                `json:"advisory_polish_max_lines,omitempty"`
 	Risk                     *riskpolicy.Policy `json:"risk,omitempty"`
 }
 
@@ -788,6 +792,7 @@ func (s PolicyContract) MarshalJSON() ([]byte, error) {
 	encoded.VerifyStage, encoded.MaxBounces, encoded.RefreshReview = s.VerifyStage, s.MaxBounces, s.RefreshReview
 	encoded.LaterRoundReview = s.LaterRoundReview
 	encoded.AdvisoryPolishSkipReview = s.AdvisoryPolishSkipReview
+	encoded.AdvisoryPolishMaxLines = s.AdvisoryPolishMaxLines
 	encoded.StageTimeouts = map[string]string{
 		"verify":    s.StageTimeouts.Verify,
 		"spec":      s.StageTimeouts.Spec,
@@ -832,6 +837,7 @@ type legacySetupContract struct {
 	RefreshReview            string `json:"refresh_review"`
 	LaterRoundReview         string `json:"later_round_review"`
 	AdvisoryPolishSkipReview bool   `json:"advisory_polish_skip_review"`
+	AdvisoryPolishMaxLines   int    `json:"advisory_polish_max_lines"`
 }
 
 // errPolicyContractShape replaces encoding/json's text, which prints a number
@@ -867,6 +873,7 @@ func (s *PolicyContract) UnmarshalJSON(data []byte) error {
 			RefreshReview:            decoded.RefreshReview,
 			LaterRoundReview:         decoded.LaterRoundReview,
 			AdvisoryPolishSkipReview: decoded.AdvisoryPolishSkipReview,
+			AdvisoryPolishMaxLines:   decoded.AdvisoryPolishMaxLines,
 			legacyNamed:              decoded.Name != "",
 		}
 		return nil
@@ -883,9 +890,13 @@ func (s *PolicyContract) UnmarshalJSON(data []byte) error {
 		RefreshReview            string             `json:"refresh_review"`
 		LaterRoundReview         string             `json:"later_round_review"`
 		AdvisoryPolishSkipReview bool               `json:"advisory_polish_skip_review"`
+		AdvisoryPolishMaxLines   int                `json:"advisory_polish_max_lines"`
 		Risk                     *riskpolicy.Policy `json:"risk"`
 	}
 	if err := json.Unmarshal(data, &policy); err != nil {
+		return errPolicyContractShape
+	}
+	if policy.AdvisoryPolishMaxLines < 0 {
 		return errPolicyContractShape
 	}
 	if policy.Risk != nil && policy.Risk.Validate() != nil {
@@ -908,9 +919,24 @@ func (s *PolicyContract) UnmarshalJSON(data []byte) error {
 		RefreshReview:            policy.RefreshReview,
 		LaterRoundReview:         policy.LaterRoundReview,
 		AdvisoryPolishSkipReview: policy.AdvisoryPolishSkipReview,
+		AdvisoryPolishMaxLines:   policy.AdvisoryPolishMaxLines,
 		Risk:                     frozenRisk(policy.Risk),
 	}
 	return nil
+}
+
+// DefaultAdvisoryPolishMaxLines is the default maximum total added and
+// removed lines permitted for an advisory-polish fast-close (DEC-180).
+const DefaultAdvisoryPolishMaxLines = 200
+
+// AdvisoryPolishLineCap returns the frozen maximum total added and removed
+// lines permitted for an advisory-polish fast-close, defaulting to 200 when
+// unset in a legacy or zero-valued policy contract.
+func (s PolicyContract) AdvisoryPolishLineCap() int {
+	if s.AdvisoryPolishMaxLines <= 0 {
+		return DefaultAdvisoryPolishMaxLines
+	}
+	return s.AdvisoryPolishMaxLines
 }
 
 // LaterRoundReviewScope is the frozen later-round review scope: delta when
@@ -987,6 +1013,7 @@ type WorkspaceDocument struct {
 	LaterRoundReview         string           `yaml:"later_round_review,omitempty" json:"later_round_review,omitempty"`
 	RefreshReview            string           `yaml:"refresh_review,omitempty" json:"refresh_review,omitempty"`
 	AdvisoryPolishSkipReview bool             `yaml:"advisory_polish_skip_review,omitempty" json:"advisory_polish_skip_review,omitempty"`
+	AdvisoryPolishMaxLines   int              `yaml:"advisory_polish_max_lines,omitempty" json:"advisory_polish_max_lines,omitempty"`
 	Execution                ExecutionPolicy  `yaml:"execution" json:"execution"`
 	Repos                    []Repo           `yaml:"repos" json:"repos"`
 	Monitor                  MonitorConfig    `yaml:"monitor" json:"monitor"`
@@ -1034,6 +1061,7 @@ func (d WorkspaceDocument) MarshalJSON() ([]byte, error) {
 		LaterRoundReview          string               `json:"later_round_review,omitempty"`
 		RefreshReview             string               `json:"refresh_review,omitempty"`
 		AdvisoryPolishSkipReview  bool                 `json:"advisory_polish_skip_review,omitempty"`
+		AdvisoryPolishMaxLines    int                  `json:"advisory_polish_max_lines,omitempty"`
 		Execution                 ExecutionPolicy      `json:"execution"`
 		Repos                     []Repo               `json:"repos"`
 		Monitor                   MonitorConfig        `json:"monitor"`
@@ -1041,7 +1069,7 @@ func (d WorkspaceDocument) MarshalJSON() ([]byte, error) {
 		DeleteMergedTaskBranch    bool                 `json:"delete_merged_task_branch"`
 		AutoCrateBranch           bool                 `json:"auto_crate_branch"`
 		RiskPolicy                *riskpolicy.Settings `json:"risk_policy,omitempty"`
-	}{d.Workspace, d.MaxBounces, d.Recovery, d.WorkOrderQueueTimeoutText, d.StageTimeouts, d.Review, d.LaterRoundReview, d.RefreshReview, d.AdvisoryPolishSkipReview, d.Execution, d.Repos, d.Monitor, d.IssuePublication, d.DeleteMergedTaskBranch, d.AutoCrateBranch, d.RiskPolicy})
+	}{d.Workspace, d.MaxBounces, d.Recovery, d.WorkOrderQueueTimeoutText, d.StageTimeouts, d.Review, d.LaterRoundReview, d.RefreshReview, d.AdvisoryPolishSkipReview, d.AdvisoryPolishMaxLines, d.Execution, d.Repos, d.Monitor, d.IssuePublication, d.DeleteMergedTaskBranch, d.AutoCrateBranch, d.RiskPolicy})
 }
 
 var ErrVersionConflict = errors.New("workspace config version conflict")
@@ -1087,6 +1115,7 @@ type Config struct {
 	LaterRoundReview         string           `yaml:"-"`
 	RefreshReview            string           `yaml:"-"`
 	AdvisoryPolishSkipReview bool             `yaml:"-"`
+	AdvisoryPolishMaxLines   int              `yaml:"-"`
 	Execution                ExecutionPolicy  `yaml:"execution"`
 	Repos                    []Repo           `yaml:"repos"`
 	Monitor                  MonitorConfig    `yaml:"monitor"`
@@ -1359,6 +1388,13 @@ func normalizePolicy(next *Config, document WorkspaceDocument) (*Config, error) 
 		return nil, fmt.Errorf("refresh_review must be delta or full")
 	}
 	next.AdvisoryPolishSkipReview = document.AdvisoryPolishSkipReview
+	if document.AdvisoryPolishMaxLines < 0 {
+		return nil, fmt.Errorf("advisory_polish_max_lines must be at least 1")
+	}
+	next.AdvisoryPolishMaxLines = document.AdvisoryPolishMaxLines
+	if next.AdvisoryPolishMaxLines == 0 {
+		next.AdvisoryPolishMaxLines = DefaultAdvisoryPolishMaxLines
+	}
 	if err = normalizeMonitorConfig(&next.Monitor); err != nil {
 		return nil, err
 	}
@@ -1863,6 +1899,7 @@ func (c *Config) WorkspaceDocument() WorkspaceDocument {
 		LaterRoundReview:          c.laterRoundReview(),
 		RefreshReview:             c.refreshReview(),
 		AdvisoryPolishSkipReview:  c.AdvisoryPolishSkipReview,
+		AdvisoryPolishMaxLines:    c.advisoryPolishMaxLines(),
 		Execution:                 execution,
 		Repos:                     append(make([]Repo, 0, len(c.Repos)), c.Repos...),
 		Monitor:                   c.Monitor,
@@ -1937,8 +1974,16 @@ func (c *Config) FreezePolicy() PolicyContract {
 		RefreshReview:            policy.RefreshReview,
 		LaterRoundReview:         policy.LaterRoundReview,
 		AdvisoryPolishSkipReview: c.AdvisoryPolishSkipReview,
+		AdvisoryPolishMaxLines:   c.advisoryPolishMaxLines(),
 		Risk:                     policy.Risk,
 	}
+}
+
+func (c *Config) advisoryPolishMaxLines() int {
+	if c.AdvisoryPolishMaxLines <= 0 {
+		return DefaultAdvisoryPolishMaxLines
+	}
+	return c.AdvisoryPolishMaxLines
 }
 
 // laterRoundReview is the workspace later-round review scope, delta when the
@@ -1995,6 +2040,7 @@ func (c *Config) DefaultPolicy() (PolicyContract, bool) {
 		RefreshReview:            c.refreshReview(),
 		LaterRoundReview:         c.laterRoundReview(),
 		AdvisoryPolishSkipReview: c.AdvisoryPolishSkipReview,
+		AdvisoryPolishMaxLines:   c.advisoryPolishMaxLines(),
 		Risk:                     c.frozenWorkspaceRisk(),
 	}, true
 }
@@ -2039,6 +2085,9 @@ func (c *Config) WithPolicy(policy PolicyContract) *Config {
 	next.Review.FailFast = policy.Review.FailFast
 	next.Review.DistinctModels = policy.Review.DistinctModels
 	next.AdvisoryPolishSkipReview = policy.AdvisoryPolishSkipReview
+	if policy.AdvisoryPolishMaxLines > 0 {
+		next.AdvisoryPolishMaxLines = policy.AdvisoryPolishMaxLines
+	}
 	// The frozen risk policy replaces the workspace's current one, so a later
 	// workspace edit never reaches a filed task (req-risk-based-review
 	// AC-1.5).

@@ -523,6 +523,47 @@ func (p *Plane) RecordFindingDispositions(ctx context.Context, taskID string, di
 	return b.RecordFindingDispositionsCommand(ctx, TaskLease{taskID: taskID, seal: &leaseSeal{}}, taskID, dispositions)
 }
 
+// AdvisoryPolishBackend is implemented by stores supporting atomic
+// advisory-polish fast-close and exemption fallback transitions.
+type AdvisoryPolishBackend interface {
+	CompleteAdvisoryPolishSubmissionCommand(context.Context, TaskLease, string, string, string, bool) (core.Task, error)
+	ClearAdvisoryPolishExemptionCommand(context.Context, TaskLease, string, string, string, string, core.Stage) (core.Task, error)
+}
+
+func (p *Plane) CompleteAdvisoryPolishSubmission(ctx context.Context, taskID, jobID, headSHA string, verifyStage bool) (core.Task, error) {
+	if p == nil || p.backend == nil {
+		return core.Task{}, fmt.Errorf("taskops plane requires a backend")
+	}
+	b, ok := p.backend.(AdvisoryPolishBackend)
+	if !ok {
+		return core.Task{}, fmt.Errorf("backend does not support advisory polish submission")
+	}
+	if taskID == "" {
+		return core.Task{}, fmt.Errorf("taskops task id is required")
+	}
+	ctx, done := watch(ctx, taskID)
+	task, err := b.CompleteAdvisoryPolishSubmissionCommand(ctx, TaskLease{taskID: taskID, seal: &leaseSeal{}}, taskID, jobID, headSHA, verifyStage)
+	done(err)
+	return task, err
+}
+
+func (p *Plane) ClearAdvisoryPolishExemption(ctx context.Context, taskID, jobID, headSHA, reason string, nextStage core.Stage) (core.Task, error) {
+	if p == nil || p.backend == nil {
+		return core.Task{}, fmt.Errorf("taskops plane requires a backend")
+	}
+	b, ok := p.backend.(AdvisoryPolishBackend)
+	if !ok {
+		return core.Task{}, fmt.Errorf("backend does not support advisory polish exemption clear")
+	}
+	if taskID == "" {
+		return core.Task{}, fmt.Errorf("taskops task id is required")
+	}
+	ctx, done := watch(ctx, taskID)
+	task, err := b.ClearAdvisoryPolishExemptionCommand(ctx, TaskLease{taskID: taskID, seal: &leaseSeal{}}, taskID, jobID, headSHA, reason, nextStage)
+	done(err)
+	return task, err
+}
+
 func (p *Plane) AdjudicateFindings(ctx context.Context, taskID string, adjudications []core.FindingAdjudication, approveIfCleared bool) (core.Task, error) {
 	if p == nil || p.backend == nil {
 		return core.Task{}, fmt.Errorf("taskops plane requires a backend")

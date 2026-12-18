@@ -460,6 +460,7 @@ func taskCmd() *cobra.Command {
 		taskSetLaterRoundReviewCmd(),
 		taskSetMaxBouncesCmd(),
 		taskSetRefreshReviewCmd(),
+		taskSetAdvisoryPolishCmd(),
 		taskSetReviewMinSeatsCmd(),
 		taskPlanStateCmd(),
 		taskAttachPlanCmd(),

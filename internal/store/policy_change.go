@@ -29,10 +29,12 @@ type TaskPolicyChange struct {
 	// LaterRoundReview is the frozen later-round review scope, full or delta.
 	// It is read only at the task's next implementation submission
 	// (feature-delta-review-rounds DR-6; req-review-gates-evidence AC-12.8).
-	LaterRoundReview *string `json:"later_round_review,omitempty"`
-	MaxBounces       *int    `json:"max_bounces,omitempty"`
-	RefreshReview    *string `json:"refresh_review,omitempty"`
-	ReviewMinSeats   *int    `json:"review_min_seats,omitempty"`
+	LaterRoundReview         *string `json:"later_round_review,omitempty"`
+	MaxBounces               *int    `json:"max_bounces,omitempty"`
+	RefreshReview            *string `json:"refresh_review,omitempty"`
+	ReviewMinSeats           *int    `json:"review_min_seats,omitempty"`
+	AdvisoryPolishSkipReview *bool   `json:"advisory_polish_skip_review,omitempty"`
+	AdvisoryPolishMaxLines   *int    `json:"advisory_polish_max_lines,omitempty"`
 }
 
 // OnlyDistinctModels reports a change holding review_distinct_models and no
@@ -49,7 +51,7 @@ func (p TaskPolicyChange) OnlyDistinctModels() bool {
 // gate refusals of component-task-lifecycle invariant 45 do not apply to it
 // (feature-delta-review-rounds DR-6; req-review-gates-evidence AC-12.8).
 func (p TaskPolicyChange) OnlyLaterRoundReview() bool {
-	return (p.LaterRoundReview != nil || p.MaxBounces != nil || p.RefreshReview != nil || p.ReviewMinSeats != nil) &&
+	return (p.LaterRoundReview != nil || p.MaxBounces != nil || p.RefreshReview != nil || p.ReviewMinSeats != nil || p.AdvisoryPolishSkipReview != nil || p.AdvisoryPolishMaxLines != nil) &&
 		p.PlanState == nil && p.VerifyStage == nil && len(p.StageTimeouts) == 0 && p.ReviewDistinctModels == nil
 }
 
@@ -64,13 +66,13 @@ func (p TaskPolicyChange) Validate() error {
 		if *p.PlanState != core.PlanNeeded && *p.PlanState != core.PlanNotRequired {
 			return fmt.Errorf("plan_state must be %s or %s", core.PlanNeeded, core.PlanNotRequired)
 		}
-		if p.VerifyStage != nil || p.StageTimeouts != nil || p.ReviewDistinctModels != nil || p.LaterRoundReview != nil || p.MaxBounces != nil || p.RefreshReview != nil || p.ReviewMinSeats != nil {
+		if p.VerifyStage != nil || p.StageTimeouts != nil || p.ReviewDistinctModels != nil || p.LaterRoundReview != nil || p.MaxBounces != nil || p.RefreshReview != nil || p.ReviewMinSeats != nil || p.AdvisoryPolishSkipReview != nil || p.AdvisoryPolishMaxLines != nil {
 			return fmt.Errorf("plan_state must be the only policy field in its change")
 		}
 		return nil
 	}
-	if p.VerifyStage == nil && len(p.StageTimeouts) == 0 && p.ReviewDistinctModels == nil && p.LaterRoundReview == nil && p.MaxBounces == nil && p.RefreshReview == nil && p.ReviewMinSeats == nil {
-		return fmt.Errorf("plan_state, verify_stage, stage_timeouts.verify, review_distinct_models, later_round_review, max_bounces, refresh_review, or review_min_seats is required")
+	if p.VerifyStage == nil && len(p.StageTimeouts) == 0 && p.ReviewDistinctModels == nil && p.LaterRoundReview == nil && p.MaxBounces == nil && p.RefreshReview == nil && p.ReviewMinSeats == nil && p.AdvisoryPolishSkipReview == nil && p.AdvisoryPolishMaxLines == nil {
+		return fmt.Errorf("plan_state, verify_stage, stage_timeouts.verify, review_distinct_models, later_round_review, max_bounces, refresh_review, review_min_seats, advisory_polish_skip_review, or advisory_polish_max_lines is required")
 	}
 	if p.LaterRoundReview != nil && !config.ValidLaterRoundReview(*p.LaterRoundReview) {
 		return fmt.Errorf("later_round_review must be full or delta")
@@ -83,6 +85,9 @@ func (p TaskPolicyChange) Validate() error {
 	}
 	if p.ReviewMinSeats != nil && (*p.ReviewMinSeats < 1 || *p.ReviewMinSeats > MaxPolicyReviewMinSeats) {
 		return fmt.Errorf("review_min_seats must be an integer from 1 to %d", MaxPolicyReviewMinSeats)
+	}
+	if p.AdvisoryPolishMaxLines != nil && *p.AdvisoryPolishMaxLines < 1 {
+		return fmt.Errorf("advisory_polish_max_lines must be at least 1")
 	}
 	for stage, value := range p.StageTimeouts {
 		if stage != "verify" {
@@ -138,6 +143,12 @@ func PlanTaskPolicyChange(task core.Task, orders []core.WorkOrder, r SetupChange
 		if r.Policy.ReviewMinSeats != nil {
 			r.Setup.Review.Seats = make([]config.ReviewSeat, *r.Policy.ReviewMinSeats)
 		}
+		if r.Policy.AdvisoryPolishSkipReview != nil {
+			r.Setup.AdvisoryPolishSkipReview = *r.Policy.AdvisoryPolishSkipReview
+		}
+		if r.Policy.AdvisoryPolishMaxLines != nil {
+			r.Setup.AdvisoryPolishMaxLines = *r.Policy.AdvisoryPolishMaxLines
+		}
 		r.ReviewTransition = "policy_only"
 		r.NextStage = task.NextStage
 		r.WorkOrderUpdates, r.NewJobs, r.NewWorkOrders, r.SupersedeWorkOrderIDs = nil, nil, nil, nil
@@ -169,6 +180,12 @@ func PlanTaskPolicyChange(task core.Task, orders []core.WorkOrder, r SetupChange
 	}
 	if r.Policy.ReviewMinSeats != nil {
 		r.Setup.Review.Seats = make([]config.ReviewSeat, *r.Policy.ReviewMinSeats)
+	}
+	if r.Policy.AdvisoryPolishSkipReview != nil {
+		r.Setup.AdvisoryPolishSkipReview = *r.Policy.AdvisoryPolishSkipReview
+	}
+	if r.Policy.AdvisoryPolishMaxLines != nil {
+		r.Setup.AdvisoryPolishMaxLines = *r.Policy.AdvisoryPolishMaxLines
 	}
 	onlyDistinctModels := r.Policy.OnlyDistinctModels()
 	if r.Setup.StageTimeouts.Verify == "" && !onlyDistinctModels {
