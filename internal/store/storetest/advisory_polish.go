@@ -100,6 +100,8 @@ func runAdvisoryPolish(t *testing.T, x Fixture) {
 		SetupContract: config.PolicyContract{MaxBounces: 3, AdvisoryPolishSkipReview: true, Review: config.ReviewPanel{Seats: make([]config.ReviewSeat, 1)}},
 	}
 	requireOK(t, st.CreateTask(ctx, task2))
+	implJob2 := core.Job{ID: "ap-impl-2", TaskID: task2.ID, Stage: core.StageImplement, State: core.JobRunning}
+	requireOK(t, st.CreateJob(ctx, implJob2))
 	cleared, err := For(st).ClearAdvisoryPolishExemption(ctx, task2.ID, "ap-impl-2", "head-3", "out_of_scope_path", core.StageReview)
 	requireOK(t, err)
 	if !cleared.PolishFallbackDelta || cleared.PolishFastCloseActive || cleared.NextStage != core.StageReview {
