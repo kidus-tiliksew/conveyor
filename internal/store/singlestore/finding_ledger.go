@@ -211,6 +211,10 @@ func (s *Store) AdjudicateFindingsCommand(ctx context.Context, lease taskops.Tas
 		}); err != nil {
 			return err
 		}
+		if store.HasDisputedFindings(merged) {
+			updated = task
+			return nil
+		}
 		if !approveIfCleared || store.HasUnresolvedBlockingFindings(merged) {
 			updated, err = s.applyTaskCommandTx(ctx, tx, taskID, taskops.Command{
 				Kind:          core.TaskInterventionAdjudicateFindings,

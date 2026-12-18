@@ -6,6 +6,9 @@ package httpapi
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"net/http"
 
 	"github.com/go-chi/chi/v5"
@@ -94,11 +97,21 @@ func (s *Server) submitWorkOrderReview(w http.ResponseWriter, r *http.Request) {
 // and CLI callers enforce the same claimant, workspace, session, and finding
 // validation rules.
 func (s *Server) submitWorkOrderVerdict(w http.ResponseWriter, r *http.Request) {
+	body, err := readBoundedBody(w, r, taskRouteBodyLimit)
+	if err != nil {
+		writeBodyDecodeError(w, err)
+		return
+	}
 	var request map[string]any
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, taskRouteBodyLimit))
+	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.UseNumber()
 	if err := decoder.Decode(&request); err != nil {
-		writeBodyDecodeError(w, err)
+		writeBodyDecodeError(w, fmt.Errorf("invalid JSON body: %w", err))
+		return
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); err != io.EOF {
+		writeBodyDecodeError(w, errors.New("invalid JSON body: expected one JSON value"))
 		return
 	}
 	if request == nil {

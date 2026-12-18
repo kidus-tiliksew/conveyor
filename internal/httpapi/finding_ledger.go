@@ -24,7 +24,7 @@ func (s *Server) listTaskFindings(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusNotFound)
 			return
 		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeStoreFailure(w, r, err)
 		return
 	}
 	if entries == nil {
@@ -47,25 +47,65 @@ func (s *Server) adjudicateTaskFindings(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	taskID := chi.URLParam(r, "id")
-	task, err := taskops.New(s.Store).AdjudicateFindings(r.Context(), taskID, request.Adjudications, request.ApproveIfCleared)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			http.Error(w, err.Error(), http.StatusNotFound)
+	var (
+		task    core.Task
+		entries []core.FindingLedgerEntry
+		err     error
+	)
+	retryClearedApproval := false
+	if len(request.Adjudications) == 0 && request.ApproveIfCleared {
+		task, err = s.Store.GetTask(r.Context(), taskID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				http.Error(w, err.Error(), http.StatusNotFound)
+				return
+			}
+			writeStoreFailure(w, r, err)
 			return
 		}
-		if errors.Is(err, store.ErrRefusal) {
+		if err = store.ValidateAdjudicationTask(task); err != nil {
 			http.Error(w, err.Error(), http.StatusConflict)
 			return
 		}
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
+		entries, err = s.Store.ListTaskFindings(r.Context(), taskID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				http.Error(w, err.Error(), http.StatusNotFound)
+				return
+			}
+			writeStoreFailure(w, r, err)
+			return
+		}
+		hasOperatorDecided := false
+		for _, entry := range entries {
+			if entry.Status == core.FindingLedgerOperatorDecided {
+				hasOperatorDecided = true
+				break
+			}
+		}
+		retryClearedApproval = hasOperatorDecided && !store.HasDisputedFindings(entries) && !store.HasUnresolvedBlockingFindings(entries)
 	}
-	entries, err := s.Store.ListTaskFindings(r.Context(), taskID)
-	if err != nil {
-		writeStoreFailure(w, r, err)
-		return
+	if !retryClearedApproval {
+		task, err = taskops.New(s.Store).AdjudicateFindings(r.Context(), taskID, request.Adjudications, request.ApproveIfCleared)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				http.Error(w, err.Error(), http.StatusNotFound)
+				return
+			}
+			if errors.Is(err, store.ErrRefusal) || isOperationRefusal(err) {
+				http.Error(w, err.Error(), http.StatusConflict)
+				return
+			}
+			writeStoreFailure(w, r, err)
+			return
+		}
+		entries, err = s.Store.ListTaskFindings(r.Context(), taskID)
+		if err != nil {
+			writeStoreFailure(w, r, err)
+			return
+		}
 	}
-	if request.ApproveIfCleared && !store.HasUnresolvedBlockingFindings(entries) && task.State == core.TaskAwaiting {
+	if request.ApproveIfCleared && !store.HasDisputedFindings(entries) && !store.HasUnresolvedBlockingFindings(entries) && task.State == core.TaskAwaiting {
 		if s.OnIntervention != nil {
 			latestJob, hasJob, jobErr := s.Store.GetLatestJob(r.Context(), taskID)
 			if jobErr != nil {
@@ -122,7 +162,12 @@ func (s *Server) adjudicateTaskFindings(w http.ResponseWriter, r *http.Request) 
 			head := task.ReviewedHeadSHA
 			outcome, perfErr := taskops.New(s.Store).Perform(r.Context(), taskID, taskops.Command{Kind: core.TaskInterventionApproveReview})
 			if perfErr != nil {
-				http.Error(w, perfErr.Error(), http.StatusConflict)
+				var invalidTransition *core.ErrInvalidTransition
+				if errors.As(perfErr, &invalidTransition) || errors.Is(perfErr, store.ErrRefusal) || isOperationRefusal(perfErr) {
+					http.Error(w, perfErr.Error(), http.StatusConflict)
+					return
+				}
+				writeStoreFailure(w, r, perfErr)
 				return
 			}
 			task = outcome.Task

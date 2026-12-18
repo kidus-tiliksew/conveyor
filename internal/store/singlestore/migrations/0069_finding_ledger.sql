@@ -9,7 +9,7 @@ CREATE ROWSTORE TABLE IF NOT EXISTS task_findings (
     review_seat INT NOT NULL,
     severity VARCHAR(16) NOT NULL,
     location TEXT NOT NULL,
-    ac_ref VARCHAR(191) NOT NULL DEFAULT '',
+    ac_ref TEXT NOT NULL,
     problem TEXT NOT NULL,
     requested_fix TEXT NOT NULL,
     reopens_finding_id VARCHAR(191) NOT NULL DEFAULT '',

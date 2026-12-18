@@ -15,10 +15,22 @@ export function selectDisputedFindings(entries: FindingLedgerEntry[]): FindingLe
   return entries.filter((entry) => entry.status === 'disputed')
 }
 
+export function canRetryClearedApproval(entries: FindingLedgerEntry[]): boolean {
+  if (entries.length === 0 || selectDisputedFindings(entries).length > 0) return false
+  const hasBlockingUnresolved = entries.some(
+    (entry) =>
+      (entry.severity === 'p1' || entry.severity === 'p2') &&
+      (entry.status === 'open' || (entry.status === 'operator_decided' && entry.operator_resolution === 'upheld')),
+  )
+  if (hasBlockingUnresolved) return false
+  return entries.some((entry) => entry.status === 'operator_decided')
+}
+
 export function AdjudicationList({
   entries,
   answers,
   approveIfCleared,
+  retryClearedApproval,
   disputeDetails,
   loading,
   error,
@@ -30,6 +42,7 @@ export function AdjudicationList({
   entries: FindingLedgerEntry[]
   answers: Record<string, AdjudicationAnswer>
   approveIfCleared: boolean
+  retryClearedApproval?: boolean
   disputeDetails?: FindingDisputeDetails
   loading?: boolean
   error?: unknown
@@ -71,7 +84,11 @@ export function AdjudicationList({
           )}
         </div>
       ) : entries.length === 0 ? (
-        <p className="text-xs text-muted">No disputed findings to adjudicate.</p>
+        <p className="text-xs text-muted">
+          {retryClearedApproval
+            ? 'All disputed findings are already decided. Submit to finish approving this task.'
+            : 'No disputed findings to adjudicate.'}
+        </p>
       ) : (
         <>
           <p className="text-xs text-muted">

@@ -422,3 +422,179 @@ func TestSubmissionDispositionsAtomicOnRefusalAndUpheldRequiresDisposition(t *te
 		t.Fatalf("expected F-1-1-1 resolved after accepted retry, got %+v", entries)
 	}
 }
+
+func TestSubmissionResubmittingRejectedHeadWithAlreadyDisputedBlockingFinding(t *testing.T) {
+	ctx := store.WithActor(store.WithWorkspace(context.Background(), "test"), store.Actor{ID: "user:owner", Role: core.ActorUser})
+	st := store.NewMemory()
+	task := core.Task{
+		ID: "task-already-disputed", Workspace: "test", Repo: "app", Title: "Already disputed",
+		Branch: "conveyor/task-already-disputed", BaseBranch: "main", PolicyVersion: 1,
+		Level: core.L0, State: core.TaskRunning, NextStage: core.StageImplement, CreatedAt: time.Now(),
+		SetupContract: config.PolicyContract{MaxBounces: 5, Review: config.ReviewPanel{Seats: make([]config.ReviewSeat, 1)}, StageTimeouts: config.PolicyStageTimeouts{Implement: "1h", Review: "1h"}},
+	}
+	if err := st.CreateTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{
+		Workspace:             "test",
+		MaxBounces:            5,
+		WorkOrderQueueTimeout: time.Hour,
+		Repos:                 []config.Repo{{Name: "app", GitHub: "acme/app", Base: "main"}},
+		Review:                config.ReviewPanel{Seats: make([]config.ReviewSeat, 1)},
+		Routing: config.Routing{Stages: map[string]config.StageRoute{
+			"implement": {Execution: config.ExecutionMCP, TimeoutText: "1h"},
+			"review":    {Execution: config.ExecutionMCP, TimeoutText: "1h"},
+		}},
+	}
+	bundle, err := pack.Load("../../pack")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dispatcher := dispatch.New(st, cfg, nil)
+	dispatcher.DisableMemoryQueueForTest()
+	service := &Service{
+		Store:          st,
+		Dispatcher:     dispatcher,
+		Pack:           bundle,
+		ConfigProvider: func(context.Context) (*config.Config, error) { return cfg, nil },
+		ReviewDiffBetween: func(context.Context, string, string, string) (string, error) {
+			return "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -1 +1 @@\n-old\n+new\n", nil
+		},
+		ReviewPRDescription: func(context.Context, string, string) (string, error) { return "", nil },
+	}
+	prepareSubmissionTest(service)
+	if err := dispatcher.DispatchNow(ctx, task.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	orders, _ := st.ListTaskWorkOrders(ctx, task.ID)
+	impl1 := orders[0]
+	if _, err := service.Claim(ctx, impl1.ID, core.WorkOrderClaim{
+		SessionID: "impl-1", ClientToken: "tok-1", ClaimantID: core.TaskRunClaimantID("usr-1"), OwnerUserID: "usr-1", Lease: time.Minute,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	head1 := submissionTestHead(service)
+	if _, err := service.SubmitForReview(ctx, impl1.ID, "impl-1", head1); err != nil {
+		t.Fatal(err)
+	}
+	if err := dispatcher.DispatchNow(ctx, task.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	orders, _ = st.ListTaskWorkOrders(ctx, task.ID)
+	var rev1 core.WorkOrder
+	for _, o := range orders {
+		if o.Stage == core.StageReview && o.State == core.WorkOrderQueued {
+			rev1 = o
+		}
+	}
+	if _, err := service.Claim(ctx, rev1.ID, core.WorkOrderClaim{
+		SessionID: "rev-1", ClientToken: "rtok-1", ClaimantID: core.TaskRunClaimantID("usr-rev"), OwnerUserID: "usr-rev", Lease: time.Minute,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	applicable, citable := false, false
+	if _, err := service.SubmitVerdict(ctx, rev1.ID, "rev-1", pipeline.Review{
+		Verdict: "changes_requested", ReasonCode: "bug", Summary: "p1 bug", Feedback: "fix",
+		Findings: []core.ReviewFinding{{Severity: core.FindingSeverityP1, Location: "a.go:1", Problem: "bug", RequestedFix: "fix it"}},
+		GovernanceAssessment: &core.GovernanceAssessment{
+			DesignApplicable: &applicable, DecisionCitable: &citable,
+			CitedIDs: []string{}, UnknownIDs: []string{}, UngovernedIDs: []string{}, SupersededIDs: []string{}, Conflicts: []string{},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Pre-record F-1-1-1 as disputed in the ledger before the implementer resubmits the rejected head.
+	if err := taskops.New(st).RecordFindingDispositions(ctx, task.ID, []core.FindingDisposition{
+		{FindingID: "F-1-1-1", Status: core.FindingDispositionDisputed, Rationale: "prior dispute"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := dispatcher.DispatchNow(ctx, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	orders, _ = st.ListTaskWorkOrders(ctx, task.ID)
+	var impl2 core.WorkOrder
+	for _, o := range orders {
+		if o.Stage == core.StageImplement && o.State == core.WorkOrderQueued {
+			impl2 = o
+		}
+	}
+	if _, err := service.Claim(ctx, impl2.ID, core.WorkOrderClaim{
+		SessionID: "impl-2", ClientToken: "tok-2", ClaimantID: core.TaskRunClaimantID("usr-2"), OwnerUserID: "usr-2", Lease: time.Minute,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := service.SubmitForReviewWithOptions(ctx, impl2.ID, "impl-2", head1, SubmissionOptions{
+		FindingDispositions: []core.FindingDisposition{
+			{FindingID: "F-1-1-1", Status: core.FindingDispositionDisputed, Rationale: "still disputed"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("SubmitForReviewWithOptions failed: %v", err)
+	}
+	if res["dispute_escalated"] != true || res["gate_kind"] != string(core.GateKindFindingDispute) {
+		t.Fatalf("expected dispute_escalated=true and gate_kind=finding_dispute when resubmitting rejected head with already-disputed finding, got %+v", res)
+	}
+	updatedTask, err := st.GetTask(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updatedTask.State != core.TaskAwaiting || updatedTask.GateKind != core.GateKindFindingDispute {
+		t.Fatalf("expected task in awaiting_human (finding_dispute), got state=%s gate=%s", updatedTask.State, updatedTask.GateKind)
+	}
+}
+
+func TestConflictFixDispatchedRefreshPersistsFindingDispositions(t *testing.T) {
+	f := newConflictSubmission(t, config.PolicyContract{})
+	// Create a finding on the task so dispositions can be validated and persisted.
+	if err := f.st.CreateJob(f.ctx, core.Job{ID: "job-prev-rev", TaskID: f.task.ID, Stage: core.StageReview, State: core.JobDone}); err != nil {
+		t.Fatal(err)
+	}
+	if err := storetest.For(f.st).CreateWorkOrder(f.ctx, core.WorkOrder{
+		ID: "wo-prev-rev", TaskID: f.task.ID, JobID: "job-prev-rev", Stage: core.StageReview,
+		State: core.WorkOrderQueued, ReviewRound: 1, ReviewSeat: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := taskops.New(f.st).AcceptReviewDecision(f.ctx, core.ReviewDecision{
+		TaskID: f.task.ID, JobID: "job-prev-rev", ReviewWorkOrderID: "wo-prev-rev",
+		ReviewRound: 1, ReviewSeat: 1, Verdict: "changes_requested", ReasonCode: "bug",
+		Findings: []core.ReviewFinding{{Severity: core.FindingSeverityP1, Problem: "bug", RequestedFix: "fix"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	f.dispatchExistingRefresh(t, "fix-head", config.RefreshReviewDelta)
+
+	// Invalid finding_id is refused before completing the dispatched refresh.
+	if _, err := f.service.SubmitForReviewWithOptions(f.ctx, f.order.ID, "fixer", "fix-head", SubmissionOptions{
+		FindingDispositions: []core.FindingDisposition{
+			{FindingID: "F-99-1-1", Status: core.FindingDispositionFixed, CommitSHA: "fix-head", Evidence: "fixed"},
+		},
+	}); err == nil {
+		t.Fatal("expected unknown finding_id to be refused on dispatched refresh")
+	}
+
+	// Valid disposition is validated and persisted on dispatched refresh completion.
+	result, err := f.service.SubmitForReviewWithOptions(f.ctx, f.order.ID, "fixer", "fix-head", SubmissionOptions{
+		FindingDispositions: []core.FindingDisposition{
+			{FindingID: "F-1-1-1", Status: core.FindingDispositionFixed, CommitSHA: "fix-head", Evidence: "fixed during conflict resolution"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("SubmitForReviewWithOptions on dispatched refresh failed: %v", err)
+	}
+	if result["refresh_already_dispatched"] != true {
+		t.Fatalf("expected refresh_already_dispatched=true, got %+v", result)
+	}
+	entries, err := f.st.ListTaskFindings(f.ctx, f.task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Status != core.FindingLedgerResolved || entries[0].FixCommitSHA != "fix-head" {
+		t.Fatalf("expected F-1-1-1 resolved with fix-head, got %+v", entries)
+	}
+}

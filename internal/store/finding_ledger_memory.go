@@ -171,6 +171,9 @@ func (m *memory) AdjudicateFindingsCommand(ctx context.Context, lease taskops.Ta
 			"approve_if_cleared": approveIfCleared,
 		}),
 	})
+	if HasDisputedFindings(entries) {
+		return task, nil
+	}
 	if !approveIfCleared || HasUnresolvedBlockingFindings(entries) {
 		return m.applyTaskCommandLocked(ctx, taskID, taskops.Command{
 			Kind:          core.TaskInterventionAdjudicateFindings,

@@ -274,3 +274,111 @@ test('visual check: adjudicate_findings composer at desktop and 375px', async ({
   await expect(page.locator('[data-adjudication-entry="F-2-1-1"]')).toBeVisible()
   await page.screenshot({ path: join(dir, 'adjudicate-findings-mobile.png'), fullPage: true })
 })
+
+test('adjudicate_findings allows retrying approval when all findings are already operator_decided', async ({
+  page,
+}) => {
+  let submitted: Record<string, unknown> | undefined
+  const decidedFindings = [
+    {
+      ...disputedFindings[0],
+      status: 'operator_decided',
+      operator_resolution: 'overruled',
+      operator_rationale: 'Already overruled.',
+    },
+    {
+      ...disputedFindings[1],
+      status: 'operator_decided',
+      operator_resolution: 'wont_fix',
+      operator_rationale: 'Deferred.',
+    },
+  ]
+  await mockDisputeInbox(
+    page,
+    (body) => {
+      submitted = body
+    },
+    decidedFindings,
+  )
+
+  await page.goto('/inbox')
+  await page.locator('button[data-choice="adjudicate_findings"]').click()
+
+  const list = page.locator('[data-adjudication-list]')
+  await expect(list).toContainText('All disputed findings are already decided. Submit to finish approving this task.')
+
+  const submit = page.getByRole('button', { name: 'Adjudicate findings', exact: true })
+  await expect(submit).toBeEnabled()
+  await submit.click()
+
+  await expect
+    .poll(() => submitted)
+    .toEqual({
+      adjudications: [],
+      approve_if_cleared: true,
+    })
+})
+
+test('adjudicate_findings shows error on failed findings read and recovers on retry', async ({ page }) => {
+  let shouldFailFindings = true
+  await page.addInitScript(() => {
+    localStorage.setItem('conveyor-workspace', 'demo')
+  })
+  await page.route('**/v1/**', async (route) => {
+    const url = new URL(route.request().url())
+    if (url.pathname === '/v1/me') {
+      return route.fulfill({ json: callerIdentity({ id: 'usr_operator', role: 'operator' }, route.request()) })
+    }
+    if (url.pathname === '/v1/workspaces') {
+      return route.fulfill({ json: [{ id: 'demo', name: 'Demo', role: 'operator', is_default: true }] })
+    }
+    if (url.pathname === '/v1/next-actions') {
+      return route.fulfill({
+        headers: { 'X-Conveyor-Total': '1', 'X-Conveyor-Limit': '50', 'X-Conveyor-Offset': '0' },
+        json: {
+          items: [{ band: 'decisions', task: disputedTask, next_action: disputeAction }],
+          acts: [],
+        },
+      })
+    }
+    if (url.pathname === `/v1/tasks/${disputedTask.id}/next-action`) {
+      return route.fulfill({ json: disputeAction })
+    }
+    if (url.pathname === `/v1/tasks/${disputedTask.id}/activity`) {
+      return route.fulfill({
+        json: {
+          task: disputedTask,
+          events: [],
+          work_orders: [],
+          jobs: [],
+          interventions: [],
+          attachments: [],
+          verification_evidence: [],
+        },
+      })
+    }
+    if (url.pathname === `/v1/tasks/${disputedTask.id}/findings`) {
+      if (shouldFailFindings) {
+        return route.fulfill({ status: 500, body: 'internal server error' })
+      }
+      return route.fulfill({ json: { findings: [] } })
+    }
+    if (url.pathname === '/v1/events/stream') {
+      return route.fulfill({ status: 200, contentType: 'text/event-stream', body: '' })
+    }
+    return route.fulfill({ json: {} })
+  })
+
+  await page.goto('/inbox')
+  await page.locator('button[data-choice="adjudicate_findings"]').click()
+
+  const list = page.locator('[data-adjudication-list]')
+  await expect(list).toContainText('Could not load disputed findings.')
+  const submit = page.getByRole('button', { name: 'Adjudicate findings', exact: true })
+  await expect(submit).toBeDisabled()
+
+  shouldFailFindings = false
+  await list.getByRole('button', { name: 'Retry' }).click()
+  await expect(list).toContainText('No disputed findings to adjudicate.')
+  await expect(submit).toBeDisabled()
+})

@@ -109,6 +109,17 @@ func ValidateAdjudicationTask(task core.Task) error {
 	return nil
 }
 
+// HasDisputedFindings reports whether any finding in the ledger is still in
+// the disputed state awaiting operator adjudication.
+func HasDisputedFindings(entries []core.FindingLedgerEntry) bool {
+	for _, e := range entries {
+		if e.Status == core.FindingLedgerDisputed {
+			return true
+		}
+	}
+	return false
+}
+
 // HasUnresolvedBlockingFindings reports whether any p1/p2 finding remains open,
 // disputed, or upheld by an operator.
 func HasUnresolvedBlockingFindings(entries []core.FindingLedgerEntry) bool {

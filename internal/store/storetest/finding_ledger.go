@@ -1,6 +1,7 @@
 package storetest
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
@@ -144,8 +145,9 @@ func runFindingLedger(t *testing.T, x Fixture) {
 		FindingID: "F-1-1-1",
 		Status:    core.FindingDispositionFixed,
 		CommitSHA: "abc123",
-	}}); err == nil {
-		t.Fatal("expected disposition on overruled operator_decided finding to be refused")
+		Evidence:  "fix verified in tests",
+	}}); err == nil || !strings.Contains(err.Error(), "already decided by operator") {
+		t.Fatalf("expected operator_decided refusal, got %v", err)
 	}
 
 	// Round/seat 0 reviews without a work order do not collide on F-1-1-n.
@@ -200,4 +202,48 @@ func runFindingLedger(t *testing.T, x Fixture) {
 		CommitSHA: "deadbeef",
 		Evidence:  "fixed in commit deadbeef",
 	}}))
+
+	// When 2 disputed findings exist, adjudicating only 1 keeps the task in awaiting_human;
+	// adjudicating the 2nd moves the task via the normal route.
+	tPartial := ffTask(t, x, 1, false)
+	requireOK(t, x.Backend.CreateJob(x.Context, core.Job{ID: tPartial.ID + "-rev-1", TaskID: tPartial.ID, Stage: core.StageReview, State: core.JobRunning}))
+	requireOK(t, ffAccept(x, core.ReviewDecision{
+		TaskID: tPartial.ID, JobID: tPartial.ID + "-rev-1", ReviewWorkOrderID: tPartial.ID + "-rev-1",
+		ReviewRound: 1, ReviewSeat: 1, Verdict: "changes_requested", ReasonCode: "defect",
+		Summary: "two findings", Feedback: "fix both", PolicyVersion: 1, MaxBounces: 3,
+		Findings: []core.ReviewFinding{
+			{Severity: core.FindingSeverityP1, Problem: "first", RequestedFix: "fix 1"},
+			{Severity: core.FindingSeverityP2, Problem: "second", RequestedFix: "fix 2"},
+		},
+	}))
+	if cur, err := x.Backend.GetTask(x.Context, tPartial.ID); err != nil {
+		t.Fatal(err)
+	} else if cur.State == core.TaskQueued {
+		_, err = plane.Perform(x.Context, tPartial.ID, taskops.Command{Kind: core.TaskOrderClaim, NextStage: core.StageImplement})
+		requireOK(t, err)
+	}
+	_, err = plane.Perform(x.Context, tPartial.ID, taskops.Command{Kind: core.TaskGateFindingDispute, NextStage: core.StageImplement})
+	requireOK(t, err)
+	requireOK(t, plane.RecordFindingDispositions(x.Context, tPartial.ID, []core.FindingDisposition{
+		{FindingID: "F-1-1-1", Status: core.FindingDispositionDisputed, Rationale: "disputed 1"},
+		{FindingID: "F-1-1-2", Status: core.FindingDispositionDisputed, Rationale: "disputed 2"},
+	}))
+	partialTask, err := plane.AdjudicateFindings(x.Context, tPartial.ID, []core.FindingAdjudication{{
+		FindingID:  "F-1-1-1",
+		Resolution: core.AdjudicationOverruled,
+		Rationale:  "first overruled",
+	}}, false)
+	requireOK(t, err)
+	if partialTask.State != core.TaskAwaiting || partialTask.GateKind != core.GateKindFindingDispute {
+		t.Fatalf("expected task to stay in awaiting_human (finding_dispute) with 1 disputed finding left, got state=%s gate=%s", partialTask.State, partialTask.GateKind)
+	}
+	finalTask, err := plane.AdjudicateFindings(x.Context, tPartial.ID, []core.FindingAdjudication{{
+		FindingID:  "F-1-1-2",
+		Resolution: core.AdjudicationUpheld,
+		Rationale:  "second upheld",
+	}}, true)
+	requireOK(t, err)
+	if finalTask.State != core.TaskQueued || finalTask.NextStage != core.StageImplement {
+		t.Fatalf("expected task to requeue to implement after final disputed finding adjudicated, got state=%s next_stage=%s", finalTask.State, finalTask.NextStage)
+	}
 }

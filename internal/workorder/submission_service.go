@@ -176,11 +176,24 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 		if len(dispositions) > 0 {
 			return nil, store.Refusef("governance dispositions are refused on a completing conflict-fix refresh")
 		}
+		if len(findingDispositions) > 0 {
+			taskFindings, findingsErr := s.Store.ListTaskFindings(ctx, task.ID)
+			if findingsErr != nil {
+				return nil, findingsErr
+			}
+			findingsByID := make(map[string]core.FindingLedgerEntry, len(taskFindings))
+			for _, f := range taskFindings {
+				findingsByID[f.FindingID] = f
+			}
+			if valErr := store.ValidateFindingDispositionsAgainstLedger(findingDispositions, findingsByID); valErr != nil {
+				return nil, valErr
+			}
+		}
 		documentation, checked, gateErr := s.dispatchedRefreshDocumentationAdmission(ctx, cfg, task, headSHA)
 		if gateErr != nil {
 			return nil, gateErr
 		}
-		return s.completeDispatchedRefresh(ctx, cfg, task, order, headSHA, refresh, checked, documentation, reviewSeats)
+		return s.completeDispatchedRefresh(ctx, cfg, task, order, headSHA, refresh, checked, documentation, reviewSeats, findingDispositions)
 	}
 	// Read-only admission: the task must accept stage.advance (or gate.finding_dispute
 	// for dispute escalation) and the order's own job must be completable before
@@ -205,6 +218,7 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 	for _, f := range taskFindings {
 		findingsByID[f.FindingID] = f
 		isOpenForDisposition := f.Status == core.FindingLedgerOpen ||
+			f.Status == core.FindingLedgerDisputed ||
 			(f.Status == core.FindingLedgerOperatorDecided && f.OperatorResolution == string(core.AdjudicationUpheld))
 		if isOpenForDisposition {
 			openFindings = append(openFindings, f)
@@ -1129,7 +1143,7 @@ func refreshScopeCovers(scope, minimum string) bool {
 // own job once. The existing refresh keeps its round, seats, and dispatch; an
 // admitted review seat count is recorded unused and never becomes the order's
 // declaration (feature-review-seat-minimum RS-4).
-func (s *Service) completeDispatchedRefresh(ctx context.Context, cfg *config.Config, task core.Task, order core.WorkOrder, head string, refresh dispatchedRefresh, documentationChecked bool, documentation *core.DocumentationGateEvidence, reviewSeats *int) (map[string]any, error) {
+func (s *Service) completeDispatchedRefresh(ctx context.Context, cfg *config.Config, task core.Task, order core.WorkOrder, head string, refresh dispatchedRefresh, documentationChecked bool, documentation *core.DocumentationGateEvidence, reviewSeats *int, findingDispositions []core.FindingDisposition) (map[string]any, error) {
 	if err := s.submissionJobReady(ctx, order); err != nil {
 		return nil, err
 	}
@@ -1144,7 +1158,7 @@ func (s *Service) completeDispatchedRefresh(ctx context.Context, cfg *config.Con
 		return nil, err
 	}
 	governance := core.SubmissionGovernanceResult{Attached: []core.SubmissionGovernanceCandidate{}, Skipped: []core.SubmissionGovernanceCandidate{}}
-	if err := s.completeImplementationSubmission(ctx, order, head, documentationChecked, documentation, store.SubmissionReviewSeats{Unused: reviewSeats}, nil, governance, nil); err != nil {
+	if err := s.completeImplementationSubmission(ctx, order, head, documentationChecked, documentation, store.SubmissionReviewSeats{Unused: reviewSeats}, nil, governance, findingDispositions); err != nil {
 		return nil, err
 	}
 	result := map[string]any{"pr_url": s.recordedPRURL(ctx, task.ID), "review_execution": cfg.Routing.Stages["review"].Execution, "await_review": true, "refresh_already_dispatched": true, "governance": governance}

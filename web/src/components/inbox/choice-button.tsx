@@ -11,7 +11,7 @@ import { TaskRestartControl } from '../task/task-restart-dialog'
 import { useTaskDetail } from '../task/use-task-detail'
 import { Button } from '../ui/button'
 import { Textarea } from '../ui/input'
-import { AdjudicationList, selectDisputedFindings } from './adjudication-list'
+import { AdjudicationList, canRetryClearedApproval, selectDisputedFindings } from './adjudication-list'
 import { type AdjudicationAnswer, type AdjudicationState, choiceBody } from './choice-bodies'
 import { DispositionList } from './disposition-list'
 import { Kbd, useShortcutChoice } from './inbox-keyboard'
@@ -379,13 +379,19 @@ export function NextActionChoices({
       setApproveIfCleared(false)
       onActed?.(choice)
     },
-    onSettled: async (_result, error, _variables, context) => {
+    onSettled: async (_result, error, variables, context) => {
       inFlight.current = false
       // A conflict means the task moved under the operator: refetch so the
       // current state renders beside the refusal. Any other failure leaves the
-      // state as it was, so nothing is refetched.
-      if (error != null && !(error instanceof GateMutationError && error.status === 409)) return
+      // state as it was, so nothing is refetched, except adjudicate_findings
+      // whose post-write approval step may fail after persisting adjudications.
       const acted = context?.workspace ?? workspace
+      if (error != null && !(error instanceof GateMutationError && error.status === 409)) {
+        if (variables.choice.id === 'adjudicate_findings') {
+          await client.invalidateQueries({ queryKey: taskFindingsQueryKey(acted, taskId) })
+        }
+        return
+      }
       await Promise.all([
         client.invalidateQueries({ queryKey: nextActionsQueryKey(acted) }),
         client.invalidateQueries({ queryKey: nextActionQueryKey(acted, taskId) }),
@@ -405,6 +411,7 @@ export function NextActionChoices({
     enabled: adjudicating,
   })
   const disputedFindings = selectDisputedFindings(findingsQuery.data ?? [])
+  const retryClearedApproval = disputedFindings.length === 0 && canRetryClearedApproval(findingsQuery.data ?? [])
 
   const send = (choice: NextActionChoice, text: string) => {
     if (inFlight.current) return
@@ -417,7 +424,7 @@ export function NextActionChoices({
       chosen: answers,
       adjudication:
         choiceBody(choice.id)?.composer === 'adjudications'
-          ? { findings: disputedFindings, answers: adjudicationAnswers, approveIfCleared }
+          ? { findings: disputedFindings, answers: adjudicationAnswers, approveIfCleared, retryClearedApproval }
           : undefined,
       recovery: effects,
     })
@@ -432,12 +439,13 @@ export function NextActionChoices({
     adjudicating &&
     (findingsQuery.isPending ||
       findingsQuery.error != null ||
-      disputedFindings.length === 0 ||
-      disputedFindings.some(
-        (entry) =>
-          !adjudicationAnswers[entry.finding_id]?.resolution ||
-          !adjudicationAnswers[entry.finding_id]?.rationale.trim(),
-      ))
+      (!retryClearedApproval &&
+        (disputedFindings.length === 0 ||
+          disputedFindings.some(
+            (entry) =>
+              !adjudicationAnswers[entry.finding_id]?.resolution ||
+              !adjudicationAnswers[entry.finding_id]?.rationale.trim(),
+          ))))
   const unanswered = unansweredDispositions || unansweredAdjudications
   const reasons = choices.map((choice) => {
     const body = choiceBody(choice.id)
@@ -586,6 +594,7 @@ export function NextActionChoices({
               entries={disputedFindings}
               answers={adjudicationAnswers}
               approveIfCleared={approveIfCleared}
+              retryClearedApproval={retryClearedApproval}
               disputeDetails={details?.finding_dispute}
               loading={findingsQuery.isPending}
               error={findingsQuery.error}

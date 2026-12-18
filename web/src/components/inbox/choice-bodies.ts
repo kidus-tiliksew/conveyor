@@ -15,6 +15,7 @@ export interface AdjudicationState {
   findings: FindingLedgerEntry[]
   answers: Record<string, AdjudicationAnswer>
   approveIfCleared: boolean
+  retryClearedApproval?: boolean
 }
 
 // The request body each server choice needs, keyed by the choice id the
@@ -85,6 +86,12 @@ const adjudicateFindings: ChoiceBody = {
   body: (_input, _requestId, _details, _answers, adjudication) => {
     const findings = adjudication?.findings ?? []
     const answers = adjudication?.answers ?? {}
+    if (findings.length === 0 && adjudication?.retryClearedApproval) {
+      return {
+        adjudications: [],
+        approve_if_cleared: true,
+      }
+    }
     if (
       findings.length === 0 ||
       findings.some(
