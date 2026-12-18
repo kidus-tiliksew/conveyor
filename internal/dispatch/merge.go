@@ -1877,7 +1877,7 @@ func (d *Dispatcher) gateOnMergeReadiness(ctx context.Context, task core.Task) (
 	if !atGate && (!task.MergeApproval || task.State != core.TaskApproved) {
 		return false, nil
 	}
-	before := task.State
+	before, beforeHead := task.State, strings.TrimSpace(task.ReviewedHeadSHA)
 	if err := d.withTaskSideEffectLock(ctx, task.ID, func(lockedCtx context.Context) error {
 		_, lockedErr := d.readMergeReadinessLocked(lockedCtx, task, true)
 		return lockedErr
@@ -1888,7 +1888,9 @@ func (d *Dispatcher) gateOnMergeReadiness(ctx context.Context, task core.Task) (
 	if err != nil {
 		return false, err
 	}
-	return before != after.State, nil
+	// A clean-update skip at the gate moves only the reviewed head, and the
+	// sweep counts it as a change (req-review-gates-evidence AC-4.7).
+	return before != after.State || beforeHead != strings.TrimSpace(after.ReviewedHeadSHA), nil
 }
 
 // rateLimited reports whether err carries a rate-limited GitHub answer.

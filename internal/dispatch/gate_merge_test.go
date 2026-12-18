@@ -923,23 +923,8 @@ func TestGateRefreshLeavesOtherGatesAndActiveFixes(t *testing.T) {
 // approved head, stale mark, or review order, and the act answers the skip
 // message. A repeat starts nothing.
 func TestGateRefreshSkipUnderFrozenNone(t *testing.T) {
-	ctx := store.WithActor(forgeReconcileCtx(), gateOperator)
-	st := mergeIdentityStore{store.NewMemory()}
-	id := "gate-refresh-none"
-	task := core.Task{ID: id, Workspace: "test", Repo: "app", BaseBranch: "main", Branch: "conveyor/" + id, State: core.TaskRunning, NextStage: core.StageReview,
-		ReviewedHeadSHA: gateHead, MergeApproval: true, PolicyVersion: 1, CreatedAt: time.Now().UTC(), SetupContract: config.PolicyContract{RefreshReview: config.RefreshReviewNone}}
-	if err := st.CreateTask(ctx, task); err != nil {
-		t.Fatal(err)
-	}
-	out, err := taskops.New(st).Perform(ctx, id, taskops.Command{Kind: core.TaskGateMerge, RecoveryStage: core.StageImplement, ProjectStages: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	openPullRequest(t, st, ctx, id, 7, gateHead)
-	d := newForgeDispatcher(st)
-	forge := &gateForge{pr: githubtrigger.PullRequest{Number: 7, State: "open", Mergeable: "MERGEABLE", HeadSHA: movedHead, BaseSHA: "base", HeadRef: task.Branch}}
-	d.ViewPullRequest, d.RequestMerge = forge.view, forge.merge
-	_, err = d.MergeAtGate(ctx, out.Task, gateOperator)
+	ctx, st, id, out, d := gateSkipFixture(t, "gate-refresh-none")
+	_, err := d.MergeAtGate(ctx, out, gateOperator)
 	var notReady *ErrGateMergeNotReady
 	if !errors.As(err, &notReady) || notReady.State != "STALE" || notReady.Refresh != GateRefreshSkipped || err.Error() != GateRefreshSkippedMessage {
 		t.Fatalf("err=%v", err)
@@ -969,6 +954,46 @@ func TestGateRefreshSkipUnderFrozenNone(t *testing.T) {
 	}
 	if readiness, err := d.ReadMergeReadiness(ctx, current); err != nil || readiness.State != "MERGEABLE" {
 		t.Fatalf("readiness=%+v err=%v", readiness, err)
+	}
+}
+
+// gateSkipFixture is a task at the merge_approval gate at gateHead under a
+// frozen refresh scope none, with its pull request moved to movedHead.
+func gateSkipFixture(t *testing.T, id string) (context.Context, store.Store, string, core.Task, *Dispatcher) {
+	t.Helper()
+	ctx := store.WithActor(forgeReconcileCtx(), gateOperator)
+	st := mergeIdentityStore{store.NewMemory()}
+	task := core.Task{ID: id, Workspace: "test", Repo: "app", BaseBranch: "main", Branch: "conveyor/" + id, State: core.TaskRunning, NextStage: core.StageReview,
+		ReviewedHeadSHA: gateHead, MergeApproval: true, PolicyVersion: 1, CreatedAt: time.Now().UTC(), SetupContract: config.PolicyContract{RefreshReview: config.RefreshReviewNone}}
+	if err := st.CreateTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	out, err := taskops.New(st).Perform(ctx, id, taskops.Command{Kind: core.TaskGateMerge, RecoveryStage: core.StageImplement, ProjectStages: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	openPullRequest(t, st, ctx, id, 7, gateHead)
+	d := newForgeDispatcher(st)
+	forge := &gateForge{pr: githubtrigger.PullRequest{Number: 7, State: "open", Mergeable: "MERGEABLE", HeadSHA: movedHead, BaseSHA: "base", HeadRef: task.Branch}}
+	d.ViewPullRequest, d.RequestMerge = forge.view, forge.merge
+	return ctx, st, id, out.Task, d
+}
+
+// TestGateRefreshSkipSweepCountsOnce: a sweep whose clean-update skip moves
+// only the reviewed head counts that task once, and a repeat sweep counts
+// nothing (req-review-gates-evidence AC-4.7).
+func TestGateRefreshSkipSweepCountsOnce(t *testing.T) {
+	ctx, st, id, _, d := gateSkipFixture(t, "gate-refresh-none-sweep")
+	n, err := d.ReconcileMergeReadiness(ctx)
+	if err != nil || n != 1 {
+		t.Fatalf("first sweep n=%d err=%v", n, err)
+	}
+	current, _ := st.GetTask(ctx, id)
+	if current.State != core.TaskAwaiting || current.GateKind != core.GateKindMergeApproval || current.ReviewedHeadSHA != movedHead {
+		t.Fatalf("task=%+v", current)
+	}
+	if n, err = d.ReconcileMergeReadiness(ctx); err != nil || n != 0 {
+		t.Fatalf("repeat sweep n=%d err=%v", n, err)
 	}
 }
 
