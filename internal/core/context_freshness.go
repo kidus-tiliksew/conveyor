@@ -148,10 +148,21 @@ const ContextAuthorityDiverged = "authority_diverged"
 
 // ContextAuthorityDivergenceRemedy points a verifier at the re-pinning path:
 // a verify claim pins current authority unless a verification record binds
-// the order's pins (component-work-orders, Claim admission). A plain release
-// returns to the queue through the factory's own recovery or an operator's
-// recovery (feature-stops-clear-themselves changes 1 and 4; DEC-185(1)).
-const ContextAuthorityDivergenceRemedy = "Release this verify order with release_work_order before sealing, even after a context exists. Any sealed context binds the current pins, a checkpoint included. Wait for Conveyor to recover a plain release, or for an operator to recover the order. The next claim then pins the task's current authority. An unresolved operation of this order binds the current pins. An unconsumed recovery authorization of this order also binds them."
+// the order's pins (component-work-orders, Claim admission). The verifier
+// gives the order back with a plain release, with no checkpoint and no
+// decision request, and the factory's own recovery returns it to the queue
+// after a delay, up to the retry limit (feature-stops-clear-themselves
+// changes 1 and 4; DEC-185(1), DEC-185(4)). The quoted sentences are the
+// next-step summaries that recovery shows while it waits and at the limit
+// (nextaction StallRetrySuppressed and StallAutomaticRecoveryExhausted).
+const ContextAuthorityDivergenceRemedy = "If the change affects kit selection, use release_work_order before you seal the context. " +
+	"Give the reason without a checkpoint or decision request, even if a context exists. " +
+	"The factory recovers the order after a delay until it reaches the retry limit. " +
+	"While it waits, the next step says \"No one can claim this order yet. Conveyor waits before it recovers a plain release.\" " +
+	"At the limit, the next step says \"Automatic recovery is exhausted.\" and the factory shows the release reason. " +
+	"The next claim uses current versions unless a record binds the old versions. " +
+	"A sealed context, including a checkpoint, binds them. " +
+	"An unresolved operation or an unused recovery authorization also binds them."
 
 // CompareContextAuthority compares pinned and live authority by document ID
 // and version, sorted by kind and document ID. It reads only its arguments.

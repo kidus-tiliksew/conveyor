@@ -114,12 +114,25 @@ re-pin, so report the warning in your result instead of releasing for it.
 1. Do not seal `feedback` or `operator_action_required` for it. Any sealed
    context, a checkpoint included, binds the order's current pins.
 2. Release the order with `release_work_order`, even after a context exists.
-   Use reason `operator checkpoint reached` and a decision request that names
-   each diverged document and both versions.
-3. After an operator recovers the order, the next claim pins the task's
-   current authority and prepares a new context (`component-work-orders`).
-   That re-pin does not happen while an unresolved operation or an unconsumed
-   recovery authorization of the order binds the current pins.
+   Give a plain reason. Do not send a checkpoint or a decision request.
+3. Start the reason with a plain sentence that states what happened and what
+   happens next. Name each diverged document and both versions in a later
+   sentence.
+4. The factory recovers a plain release by itself after a delay, up to its
+   retry limit (`feature-stops-clear-themselves` change 4). The order clock
+   sets the first recovery 1 minute after its first tick that finds the
+   release. Later recoveries wait 5, 25, and then 60 minutes.
+5. While the recovery waits, the next step says "No one can claim this order
+   yet. Conveyor waits before it recovers a plain release." When a recovery is
+   set, it says "Conveyor will retry this automatically. The next retry is
+   attempt N."
+6. At the retry limit, the next step says "Automatic recovery is exhausted."
+   and the order keeps your release reason. An operator then recovers the
+   order.
+7. After a recovery, the next claim pins the task's current authority and
+   prepares a new context (`component-work-orders`). That re-pin does not
+   happen while an unresolved operation or an unconsumed recovery
+   authorization of the order binds the current pins.
 
 A divergence that changes no kit's eligibility needs no release.
 
