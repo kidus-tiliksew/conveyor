@@ -62,6 +62,8 @@ func TestMergeRefusalTable(t *testing.T) {
 		{"checks permission", checkPermissionRefusal(held), ErrCheckStatusHeld, MergeChecksPermissionCode, core.RefusalOperator, mergeUnchangedMerge, nil},
 		{"checks pending", checkPendingRefusal(fmt.Errorf("%w", ErrCheckStatusPending)), ErrCheckStatusPending, MergeChecksPendingCode, core.RefusalFactory, mergeUnchangedMerge, nil},
 		{"checks unread", checkUnreadRefusal(fmt.Errorf("%w", ErrCheckStatusUnread)), ErrCheckStatusUnread, MergeChecksUnreadCode, core.RefusalFactory, mergeUnchangedMerge, nil},
+		{"checks read hold", checkReadHoldRefusal(fmt.Errorf("%w", ErrCheckStatusUnread), "t-1", []github.Check{{Name: "build"}}), ErrCheckStatusUnread, MergeChecksReadHoldCode, core.RefusalOperator, mergeUnchangedMerge,
+			&core.RefusalStep{Actor: core.RefusalOperator, Text: "Check build on GitHub, or merge past the hold from the merge card.", Command: "conveyor task status t-1"}},
 		{"route fix pending", MergeRouteRefusalFor(fmt.Errorf("%w: o", ErrConflictFixPending), "t-1", MergeActMerge), ErrConflictFixPending, MergeFixPendingCode, core.RefusalFactory, mergeUnchangedMerge, nil},
 		{"route not conflicting", MergeRouteRefusalFor(ErrPullRequestNotConflicting, "t-1", MergeActConflictFix), ErrPullRequestNotConflicting, MergeNotConflictingCode, core.RefusalOperator, mergeUnchangedConflictFix, &status},
 		{"route fix not dispatched", MergeRouteRefusalFor(ErrConflictFixNotDispatched, "t-1", MergeActConflictFix), ErrConflictFixNotDispatched, MergeFixNotDispatchedCode, core.RefusalOperator, mergeUnchangedConflictFix, &status},

@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/nextaction"
 	github "github.com/kidus-tiliksew/conveyor/internal/trigger/github"
 )
 
@@ -49,6 +50,7 @@ const (
 	MergeChecksPermissionCode     = "merge_checks_permission"
 	MergeChecksPendingCode        = "merge_checks_pending"
 	MergeChecksUnreadCode         = "merge_checks_unread"
+	MergeChecksReadHoldCode       = "merge_checks_read_hold"
 	ApprovalNotRecordedCode       = "approval_not_recorded"
 	mergeUnchangedMerge           = "Conveyor did not merge the pull request."
 	mergeUnchangedApproval        = "Conveyor did not record your approval."
@@ -278,6 +280,27 @@ func checkPendingRefusal(cause error) error {
 func checkUnreadRefusal(cause error) error {
 	return core.NewRefusal(cause, MergeChecksUnreadCode, "Conveyor could not read the checks of the pull request.", mergeUnchangedMerge,
 		core.FactoryStep("Conveyor reads the checks again at its next scheduled read."))
+}
+
+// checkReadHoldRefusal is the refusal of a merge whose check read stayed
+// unanswered past its deadline, so a hold stands: the operator checks the
+// named check or the approved head on GitHub, or merges past it from the
+// merge card, as the hold's statement offers.
+func checkReadHoldRefusal(cause error, taskID string, checks []github.Check) error {
+	text := "Check the approved head on GitHub, or merge past the hold from the merge card."
+	if len(checks) > 0 {
+		text = "Check " + checkNames(checks) + " on GitHub, or merge past the hold from the merge card."
+	}
+	return core.NewRefusal(cause, MergeChecksReadHoldCode, "Conveyor still could not read the checks of the pull request at the deadline, so the merge is held.", mergeUnchangedMerge,
+		core.OperatorStep(text, "conveyor task status "+taskID))
+}
+
+// checksFromHold names the checks a standing hold named, if any.
+func checksFromHold(hold *nextaction.CheckHold) []github.Check {
+	if hold == nil {
+		return nil
+	}
+	return checksFromRefs(hold.Checks)
 }
 
 // crateUpdatePendingRefusal is the refusal of a merge whose pull request

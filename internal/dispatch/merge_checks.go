@@ -219,7 +219,13 @@ func (d *Dispatcher) applyFailedCheckRead(ctx context.Context, task core.Task, h
 		return err
 	}
 	if !permission {
-		return checkUnreadRefusal(fmt.Errorf("%w for head %s: %w", ErrCheckStatusUnread, head, readErr))
+		unread := fmt.Errorf("%w for head %s: %w", ErrCheckStatusUnread, head, readErr)
+		if standing.StuckStands() {
+			// The read wait has passed its deadline and the hold stands, so
+			// the person checks the head on GitHub (AC-1.9; invariant 61).
+			return checkReadHoldRefusal(unread, task.ID, checksFromHold(hold))
+		}
+		return checkUnreadRefusal(unread)
 	}
 	// The hold keeps naming what a standing hold named, so an override still
 	// names each check the last read that found any named.
