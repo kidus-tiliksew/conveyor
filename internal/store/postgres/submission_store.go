@@ -332,6 +332,11 @@ func (s *Store) SubmitImplementationCommand(ctx context.Context, lease taskops.T
 				return err
 			}
 		}
+		if request.ResetSeatCoverage {
+			if err = clearSeatApprovalCoverageTx(ctx, tx, workspace(ctx), order.TaskID); err != nil {
+				return err
+			}
+		}
 		jobs, err := q.ListJobs(ctx, db.ListJobsParams{TaskID: order.TaskID, WorkspaceID: workspace(ctx)})
 		if err != nil {
 			return err

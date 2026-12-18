@@ -556,7 +556,11 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 		}
 	}
 	freshness := s.refreshContext(ctx, order, "", "context.verdict_refresh_observed")
-	if err = s.completeImplementationSubmission(ctx, order, headSHA, repo.GitHub != "", documentationEvidence, store.SubmissionReviewSeats{Declared: reviewSeats}, headRisk, governanceResult, findingDispositions); err != nil {
+	resetSeatCoverage := task.ApprovalStale || submissionMarksApprovalStale(task, order)
+	if plan, ok := reviewScope["carry_forward_plan"].(*store.SubmissionCarryForwardPlan); ok && plan != nil && plan.Reset {
+		resetSeatCoverage = true
+	}
+	if err = s.completeImplementationSubmission(ctx, order, headSHA, repo.GitHub != "", documentationEvidence, store.SubmissionReviewSeats{Declared: reviewSeats}, headRisk, governanceResult, findingDispositions, resetSeatCoverage); err != nil {
 		return nil, err
 	}
 	if isPolishOrder {
@@ -856,37 +860,57 @@ func (s *Service) submissionReviewScope(ctx context.Context, task core.Task, ord
 	if task.ApprovalStale || submissionMarksApprovalStale(task, order) {
 		return nil, nil
 	}
-	fields := func(scope, baseline string) map[string]any {
-		return map[string]any{"review_scope": scope, "review_baseline_sha": baseline}
+	fields := func(scope, baseline string, plan *store.SubmissionCarryForwardPlan) map[string]any {
+		out := map[string]any{"review_scope": scope, "review_baseline_sha": baseline}
+		if plan != nil {
+			out["carry_forward_plan"] = plan
+		}
+		return out
 	}
 	events, err := s.Store.ListCompactEvents(ctx, task.ID)
 	if err != nil {
 		return nil, err
 	}
 	if fixed, ok := store.FixedHeadComparison(events, headSHA); ok {
-		return fields(fixed.ReviewScope, fixed.ReviewBaselineSHA), nil
+		var fixedPlan *store.SubmissionCarryForwardPlan
+		if plan, hasPlan := store.FixedHeadCarryForwardPlan(events, headSHA); hasPlan {
+			fixedPlan = &plan
+		}
+		return fields(fixed.ReviewScope, fixed.ReviewBaselineSHA, fixedPlan), nil
 	}
 	if task.PolishBaselineSHA != "" && (task.PolishFallbackDelta || order.ReasonCode == core.WorkOrderReasonAdvisoryPolish) {
 		if headSHA == "" || headSHA == task.PolishBaselineSHA {
-			return fields(store.ReviewScopeFull, baseSHA), nil
+			return fields(store.ReviewScopeFull, baseSHA, nil), nil
 		}
 		result, ancestryErr := s.submissionAncestry(ctx, slug, task.PolishBaselineSHA, headSHA)
 		if ancestryErr != nil || result.Status != "ahead" || result.BehindBy != 0 {
 			if ancestryErr != nil {
 				s.logf("submission_review_scope task_id=%s head=%s polish_baseline=%s outcome=full ancestry_error=%v", task.ID, headSHA, task.PolishBaselineSHA, ancestryErr)
 			}
-			return fields(store.ReviewScopeFull, baseSHA), nil
+			return fields(store.ReviewScopeFull, baseSHA, nil), nil
 		}
-		return fields(store.ReviewScopeDelta, task.PolishBaselineSHA), nil
+		return fields(store.ReviewScopeDelta, task.PolishBaselineSHA, nil), nil
 	}
 	policy := task.SetupContract.LaterRoundReviewScope()
-	judged := ""
-	if policy == store.ReviewScopeDelta {
-		orders, listErr := s.Store.ListWorkOrdersForTasks(ctx, []string{task.ID})
+	var orders []core.WorkOrder
+	loadOrders := func() ([]core.WorkOrder, error) {
+		if orders != nil {
+			return orders, nil
+		}
+		loaded, listErr := s.Store.ListWorkOrdersForTasks(ctx, []string{task.ID})
 		if listErr != nil {
 			return nil, listErr
 		}
-		judged, _ = store.JudgedHead(events, orders)
+		orders = loaded
+		return orders, nil
+	}
+	judged := ""
+	if policy == store.ReviewScopeDelta {
+		loaded, listErr := loadOrders()
+		if listErr != nil {
+			return nil, listErr
+		}
+		judged, _ = store.JudgedHead(events, loaded)
 	}
 	scope, baseline := store.DecideSubmissionReviewScope(store.SubmissionReviewScopeInput{
 		LaterRoundReview: policy, JudgedHead: judged, SubmittedHead: headSHA, BaseSHA: baseSHA,
@@ -898,7 +922,118 @@ func (s *Service) submissionReviewScope(ctx context.Context, task core.Task, ord
 			return store.SubmissionAncestry{Status: result.Status, BehindBy: result.BehindBy}, ancestryErr
 		},
 	})
-	return fields(scope, baseline), nil
+	plan, err := s.resolveSubmissionCarryForwardPlan(ctx, task, slug, headSHA, events, loadOrders)
+	if err != nil {
+		return nil, err
+	}
+	return fields(scope, baseline, plan), nil
+}
+
+func (s *Service) resolveSubmissionCarryForwardPlan(ctx context.Context, task core.Task, slug, headSHA string, events []core.Event, loadOrders func() ([]core.WorkOrder, error)) (*store.SubmissionCarryForwardPlan, error) {
+	coverage, err := s.Store.ListSeatApprovalCoverage(ctx, task.ID)
+	if err != nil {
+		return nil, err
+	}
+	if len(coverage) == 0 {
+		return nil, nil
+	}
+	orders, err := loadOrders()
+	if err != nil {
+		return nil, err
+	}
+	hPrev := store.LatestReviewedRoundHead(events, orders)
+	if hPrev == "" {
+		return &store.SubmissionCarryForwardPlan{HeadSHA: headSHA, Reset: true}, nil
+	}
+	ancestry, ancErr := s.submissionAncestry(ctx, slug, hPrev, headSHA)
+	if ancErr != nil || ancestry.BehindBy > 0 || ancestry.Status != "ahead" {
+		return &store.SubmissionCarryForwardPlan{HeadSHA: headSHA, Reset: true}, nil
+	}
+	findings, err := s.Store.ListTaskFindings(ctx, task.ID)
+	if err != nil {
+		return nil, err
+	}
+	allFindingsHaveLocations := true
+	openBlockingPaths := make(map[string]bool)
+	for _, f := range findings {
+		if f.Severity.IsBlocking() && f.Status == core.FindingLedgerOpen {
+			loc := store.NormalizeFindingPath(f.Location)
+			if loc == "" {
+				allFindingsHaveLocations = false
+			} else {
+				openBlockingPaths[loc] = true
+			}
+		}
+	}
+	if len(openBlockingPaths) == 0 {
+		allFindingsHaveLocations = false
+	}
+	plan := &store.SubmissionCarryForwardPlan{HeadSHA: headSHA}
+	for _, cov := range coverage {
+		if cov.ApprovedHeadSHA != hPrev {
+			seatAnc, seatErr := s.submissionAncestry(ctx, slug, cov.ApprovedHeadSHA, headSHA)
+			if seatErr != nil || seatAnc.BehindBy > 0 || seatAnc.Status != "ahead" {
+				continue
+			}
+		}
+		inScope := false
+		if allFindingsHaveLocations {
+			diff, diffErr := s.reviewDiffBetween(ctx, slug, cov.ApprovedHeadSHA, headSHA)
+			if diffErr == nil {
+				changed := core.DiffChangedPaths(diff)
+				inScope = true
+				for _, p := range changed {
+					cp := store.NormalizeChangedDiffPath(p)
+					if cp == "" || !openBlockingPaths[cp] {
+						inScope = false
+						break
+					}
+				}
+			}
+		}
+		if inScope {
+			plan.CarriedSeats = append(plan.CarriedSeats, core.CarriedSeatApproval{
+				SeatIndex:         cov.SeatIndex,
+				ApprovedHeadSHA:   cov.ApprovedHeadSHA,
+				CarriedFromRound:  cov.ReviewRound,
+				ReviewWorkOrderID: cov.ReviewWorkOrderID,
+				CoveredPaths:      append([]string(nil), cov.CoveredPaths...),
+			})
+		} else {
+			plan.DeltaTargets = append(plan.DeltaTargets, store.SubmissionCarryForwardDeltaTarget{
+				SeatIndex:   cov.SeatIndex,
+				BaselineSHA: cov.ApprovedHeadSHA,
+				HeadSHA:     headSHA,
+			})
+		}
+	}
+	// Zero-order guard: a round must open at least one review work order.
+	nextRound := 1
+	for _, o := range orders {
+		if o.Stage == core.StageReview && o.ReviewRound >= nextRound {
+			nextRound = o.ReviewRound + 1
+		}
+	}
+	cfg, cfgErr := s.config(ctx)
+	if cfgErr == nil {
+		if seats, seatErr := dispatch.ResolveTaskReviewRoundSeats(ctx, s.Store, cfg, task, nextRound); seatErr == nil {
+			if len(plan.CarriedSeats) >= seats.SeatCount {
+				if task.SetupContract.LaterRoundReviewScope() == store.ReviewScopeDelta {
+					for _, cs := range plan.CarriedSeats {
+						plan.DeltaTargets = append(plan.DeltaTargets, store.SubmissionCarryForwardDeltaTarget{
+							SeatIndex:   cs.SeatIndex,
+							BaselineSHA: cs.ApprovedHeadSHA,
+							HeadSHA:     headSHA,
+						})
+					}
+				} else {
+					plan.DeltaTargets = nil
+				}
+				plan.CarriedSeats = nil
+			}
+		}
+	}
+	return plan, nil
 }
 
 // submissionAncestry reads GitHub's comparison of base with head.
@@ -1147,7 +1282,7 @@ func (s *Service) completeDisputeEscalation(ctx context.Context, order core.Work
 // its own job atomically, with the head's risk order effects when headRisk is
 // set; a completion failure leaves none of them written
 // (component-submission-merge invariants 20 and 68).
-func (s *Service) completeImplementationSubmission(ctx context.Context, order core.WorkOrder, headSHA string, documentationChecked bool, documentation *core.DocumentationGateEvidence, reviewSeats store.SubmissionReviewSeats, headRisk *store.HeadRiskOrderRequest, governance core.SubmissionGovernanceResult, findingDispositions []core.FindingDisposition) error {
+func (s *Service) completeImplementationSubmission(ctx context.Context, order core.WorkOrder, headSHA string, documentationChecked bool, documentation *core.DocumentationGateEvidence, reviewSeats store.SubmissionReviewSeats, headRisk *store.HeadRiskOrderRequest, governance core.SubmissionGovernanceResult, findingDispositions []core.FindingDisposition, resetSeatCoverage bool) error {
 	order.State = core.WorkOrderSubmitted
 	order.HeadSHA = headSHA
 	if governance.Attached == nil {
@@ -1157,7 +1292,7 @@ func (s *Service) completeImplementationSubmission(ctx context.Context, order co
 		governance.Skipped = []core.SubmissionGovernanceCandidate{}
 	}
 	_, err := taskops.ExecuteWorkOrder(ctx, s.Store, order.TaskID, core.WorkOrderCmdSubmitForReview, func(lease taskops.TaskLease) (core.Job, error) {
-		return s.Store.SubmitImplementationCommand(ctx, lease, store.ImplementationSubmission{Order: order, EndedAt: time.Now().UTC(), DocumentationChecked: documentationChecked, DocumentationEvidence: documentation, ReviewSeats: reviewSeats, HeadRisk: headRisk, Governance: &governance, FindingDispositions: findingDispositions})
+		return s.Store.SubmitImplementationCommand(ctx, lease, store.ImplementationSubmission{Order: order, EndedAt: time.Now().UTC(), DocumentationChecked: documentationChecked, DocumentationEvidence: documentation, ReviewSeats: reviewSeats, HeadRisk: headRisk, Governance: &governance, FindingDispositions: findingDispositions, ResetSeatCoverage: resetSeatCoverage})
 	})
 	return err
 }
@@ -1271,7 +1406,7 @@ func (s *Service) completeDispatchedRefresh(ctx context.Context, cfg *config.Con
 		return nil, err
 	}
 	governance := core.SubmissionGovernanceResult{Attached: []core.SubmissionGovernanceCandidate{}, Skipped: []core.SubmissionGovernanceCandidate{}}
-	if err := s.completeImplementationSubmission(ctx, order, head, documentationChecked, documentation, store.SubmissionReviewSeats{Unused: reviewSeats}, nil, governance, findingDispositions); err != nil {
+	if err := s.completeImplementationSubmission(ctx, order, head, documentationChecked, documentation, store.SubmissionReviewSeats{Unused: reviewSeats}, nil, governance, findingDispositions, task.ApprovalStale); err != nil {
 		return nil, err
 	}
 	result := map[string]any{"pr_url": s.recordedPRURL(ctx, task.ID), "review_execution": cfg.Routing.Stages["review"].Execution, "await_review": true, "refresh_already_dispatched": true, "governance": governance}

@@ -1,11 +1,14 @@
 package dispatch
 
 import (
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
+	"github.com/kidus-tiliksew/conveyor/internal/store/storetest"
 )
 
 func deltaOpened(scope, baseline string) core.Event {
@@ -116,5 +119,120 @@ func TestDeltaReviewDispatchCarriesRecordedPair(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestPerSeatCarryForwardAlignsWithVerificationContext(t *testing.T) {
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
+	st := store.NewVolatileBackend()
+	defer st.Close()
+	h1 := strings.Repeat("1", 40)
+	h2 := strings.Repeat("2", 40)
+	h3 := strings.Repeat("3", 40)
+	task := core.Task{
+		ID: core.NewTaskID(), Workspace: "demo", Repo: "repo", State: core.TaskQueued,
+		NextStage: core.StageVerify, ReviewedHeadSHA: h3,
+	}
+	task.SetupContract.VerifyStage = true
+	task.SetupContract.LaterRoundReview = store.ReviewScopeDelta
+	task.SetupContract.Review.Seats = make([]config.ReviewSeat, 2)
+	if err := st.CreateTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AppendEvent(ctx, core.Event{
+		TaskID: task.ID,
+		Kind:   store.SubmissionComparisonEventKind,
+		Payload: core.JSONPayload(map[string]any{
+			"base_sha":            "base",
+			"head_sha":            h3,
+			"review_baseline_sha": h2,
+			"review_scope":        store.ReviewScopeDelta,
+			"carry_forward_plan": store.SubmissionCarryForwardPlan{
+				HeadSHA: h3,
+				CarriedSeats: []core.CarriedSeatApproval{
+					{SeatIndex: 2, ApprovedHeadSHA: h2, CarriedFromRound: 2},
+				},
+				DeltaTargets: []store.SubmissionCarryForwardDeltaTarget{
+					{SeatIndex: 1, BaselineSHA: h1, HeadSHA: h3},
+				},
+			},
+		}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{Workspace: "demo", Review: config.ReviewPanel{Seats: make([]config.ReviewSeat, 2)}}
+	d := New(st, cfg, nil)
+	route := config.StageRoute{Execution: config.ExecutionMCP, TimeoutText: "1h"}
+
+	// Create verify order: bound to submission-wide comparison (h2..h3, delta).
+	if err := d.createWorkOrder(ctx, cfg, task, route, ""); err != nil {
+		t.Fatal(err)
+	}
+	verifyOrders, err := st.ListTaskWorkOrders(ctx, task.ID)
+	if err != nil || len(verifyOrders) != 1 {
+		t.Fatalf("expected 1 verify order, got %+v err=%v", verifyOrders, err)
+	}
+	verifyOrder := verifyOrders[0]
+	claimedVerify, err := storetest.For(st).ClaimWorkOrder(ctx, verifyOrder.ID, core.WorkOrderClaim{
+		SessionID: "verify-sess", ClientToken: "verify-tok", ClaimantID: core.TaskRunClaimantID("verifier"), OwnerUserID: "verifier", Lease: time.Minute,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimedVerify.State = core.WorkOrderCompleted
+	claimedVerify.VerificationContextID = "vc-1"
+	if err := storetest.UpdateWorkOrder(ctx, st, claimedVerify, core.WorkOrderCmdSubmitSpec); err != nil {
+		t.Fatal(err)
+	}
+	// Advance to review and create review round.
+	task.NextStage = core.StageReview
+	if err := d.createReviewRound(ctx, cfg, task, route); err != nil {
+		t.Fatal(err)
+	}
+	orders, err := st.ListTaskWorkOrders(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reviewOrder core.WorkOrder
+	for _, o := range orders {
+		if o.Stage == core.StageReview && o.ReviewSeat == 1 {
+			reviewOrder = o
+		}
+	}
+	if reviewOrder.ID == "" {
+		t.Fatalf("expected seat 1 order opened, got orders=%+v", orders)
+	}
+	if reviewOrder.ReviewScope != verifyOrder.ReviewScope || reviewOrder.BaselineSHA != verifyOrder.BaselineSHA || reviewOrder.HeadSHA != h3 {
+		t.Fatalf("reopened review order (%s %s..%s) diverged from verify order (%s %s..%s)",
+			reviewOrder.ReviewScope, reviewOrder.BaselineSHA, reviewOrder.HeadSHA,
+			verifyOrder.ReviewScope, verifyOrder.BaselineSHA, verifyOrder.HeadSHA)
+	}
+	// Verify that ValidateSealedVerificationReview accepts a review decision against a sealed context matching verifyOrder.
+	now := time.Now().UTC()
+	revs := []core.VerificationRevision{{Repository: task.Repo, SHA: h3}}
+	vc := store.VerificationContext{
+		ID: "vc-1", TaskID: task.ID, WorkOrderID: verifyOrder.ID, WorkOrderAttemptID: "att-1",
+		ReviewScope: verifyOrder.ReviewScope, BaselineSHA: verifyOrder.BaselineSHA,
+		Revisions: revs, GoverningPins: []core.VerificationPin{}, CreatedAt: now, SealedAt: &now,
+		Result: &store.VerificationResult{
+			Submission: store.VerificationSubmission{Outcome: "succeeded"},
+			Binding: core.VerificationBinding{
+				ContextID: "vc-1", WorkOrderID: verifyOrder.ID, WorkOrderAttemptID: "att-1",
+				ReviewScope: verifyOrder.ReviewScope, BaselineSHA: verifyOrder.BaselineSHA, Revisions: revs, GoverningPins: []core.VerificationPin{},
+			},
+		},
+	}
+	decision := core.ReviewDecision{
+		Verdict: "approve", ReviewedCommitSHA: h3, ReviewScope: reviewOrder.ReviewScope, BaselineSHA: reviewOrder.BaselineSHA, HeadSHA: h3,
+		VerificationAssessment: &core.VerificationAssessment{
+			ContextIDs: []string{"vc-1"}, RunIDs: []string{}, EvidenceIDs: []string{}, Mappings: []core.VerificationAssessmentMapping{},
+		},
+	}
+	rows := []store.VerificationRow{
+		{Table: "verification_contexts", ID: "vc-1", TaskID: task.ID, ContextID: "vc-1", State: "sealed", Body: core.JSONPayload(vc)},
+		{Table: "verification_selections", ID: "sel-1", TaskID: task.ID, ContextID: "vc-1", State: "frozen", Body: core.JSONPayload(store.VerificationSelection{ID: "sel-1", ContextID: "vc-1"})},
+	}
+	if err := store.ValidateSealedVerificationReview(task, &decision, store.VerificationReviewState{Order: reviewOrder, Rows: rows}); err != nil {
+		t.Fatalf("ValidateSealedVerificationReview rejected aligned reopened seat: %v", err)
 	}
 }

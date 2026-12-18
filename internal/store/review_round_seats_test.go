@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -29,7 +30,7 @@ func TestReviewRoundSeatsDispatchParity(t *testing.T) {
 		{Round: 3, MinimumSeatCount: 1, ImplementationWorkOrderID: "impl", DeclaredSeatCount: seatValue(5)},
 		{Round: 3, MinimumSeatCount: 1, ImplementationWorkOrderID: "impl", DeclaredSeatCount: seatValue(5), DeclarationConsumed: true, PreviousRound: 2, PreviousSeatCount: 5},
 	} {
-		if shared, forwarded := store.ResolveReviewRoundSeats(in), dispatch.ResolveReviewRoundSeats(in); shared != forwarded {
+		if shared, forwarded := store.ResolveReviewRoundSeats(in), dispatch.ResolveReviewRoundSeats(in); !reflect.DeepEqual(shared, forwarded) {
 			t.Fatalf("inputs %+v: store=%+v dispatch=%+v", in, shared, forwarded)
 		}
 	}
@@ -227,7 +228,7 @@ func TestReviewSeatAdditionPlan(t *testing.T) {
 			t.Fatalf("order %d clocks=%+v", i, order)
 		}
 	}
-	if !plan.RecordExists || plan.Record != (store.ReviewRoundSeats{TaskID: "task", ReviewRound: 2, SeatCount: 4, SeatCountSource: store.ReviewSeatSourcePlanned, MinimumSeatCount: 2, ImplementationWorkOrderID: "task-implement-1", CreatedAt: now.Add(-time.Hour)}) {
+	if !plan.RecordExists || !reflect.DeepEqual(plan.Record, store.ReviewRoundSeats{TaskID: "task", ReviewRound: 2, SeatCount: 4, SeatCountSource: store.ReviewSeatSourcePlanned, MinimumSeatCount: 2, ImplementationWorkOrderID: "task-implement-1", CreatedAt: now.Add(-time.Hour)}) {
 		t.Fatalf("recorded round record=%+v exists=%t", plan.Record, plan.RecordExists)
 	}
 	if plan.Ledger != (store.ReviewSeatAddition{RequestID: "req", TaskID: "task", ReviewRound: 2, PriorSeatCount: 2, SeatCount: 4, Reason: "second opinion", ActorID: "user:operator", CreatedAt: now}) {
@@ -249,7 +250,7 @@ func TestReviewSeatAdditionPlan(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if plan.RecordExists || plan.Record != (store.ReviewRoundSeats{TaskID: "task", ReviewRound: 2, SeatCount: 4, SeatCountSource: store.ReviewSeatSourceCarried, MinimumSeatCount: 5, CreatedAt: now}) {
+		if plan.RecordExists || !reflect.DeepEqual(plan.Record, store.ReviewRoundSeats{TaskID: "task", ReviewRound: 2, SeatCount: 4, SeatCountSource: store.ReviewSeatSourceCarried, MinimumSeatCount: 5, CreatedAt: now}) {
 			t.Fatalf("legacy record=%+v exists=%t", plan.Record, plan.RecordExists)
 		}
 		if !plan.Orders[0].QueueDeadline.Equal(now.Add(config.DefaultWorkOrderQueueTimeout)) {
@@ -291,6 +292,114 @@ func TestReviewSeatAdditionPlan(t *testing.T) {
 		gap.Orders = []core.WorkOrder{seat(2, 1), seat(2, 3)}
 		if _, err := store.PlanReviewSeatAddition(gap); err == nil || errors.Is(err, store.ErrReviewRoundNotOpen) {
 			t.Fatalf("non-contiguous round error=%v", err)
+		}
+	})
+	t.Run("CarryForwardSeat1Carried", func(t *testing.T) {
+		cf := in
+		cf.Orders = []core.WorkOrder{seat(2, 2)}
+		cf.Request.Add = 1
+		cf.Records = []store.ReviewRoundSeats{{
+			TaskID: "task", ReviewRound: 2, SeatCount: 2, SeatCountSource: store.ReviewSeatSourcePlanned,
+			MinimumSeatCount: 2, ImplementationWorkOrderID: "task-implement-1",
+			CarriedSeats: []core.CarriedSeatApproval{{SeatIndex: 1, ApprovedHeadSHA: "h1", CarriedFromRound: 1}},
+			CreatedAt:    now.Add(-time.Hour),
+		}}
+		plan, err := store.PlanReviewSeatAddition(cf)
+		if err != nil {
+			t.Fatalf("PlanReviewSeatAddition failed when seat 1 carried: %v", err)
+		}
+		if plan.Result.PriorSeatCount != 2 || plan.Result.SeatCount != 3 || len(plan.Orders) != 1 || plan.Orders[0].ReviewSeat != 3 || plan.Record.SeatCount != 3 {
+			t.Fatalf("unexpected plan when seat 1 carried: result=%+v orders=%+v record=%+v", plan.Result, plan.Orders, plan.Record)
+		}
+	})
+	t.Run("CarryForwardSeat2Carried", func(t *testing.T) {
+		cf := in
+		cf.Orders = []core.WorkOrder{seat(2, 1)}
+		cf.Request.Add = 1
+		cf.Records = []store.ReviewRoundSeats{{
+			TaskID: "task", ReviewRound: 2, SeatCount: 2, SeatCountSource: store.ReviewSeatSourcePlanned,
+			MinimumSeatCount: 2, ImplementationWorkOrderID: "task-implement-1",
+			CarriedSeats: []core.CarriedSeatApproval{{SeatIndex: 2, ApprovedHeadSHA: "h1", CarriedFromRound: 1}},
+			CreatedAt:    now.Add(-time.Hour),
+		}}
+		plan, err := store.PlanReviewSeatAddition(cf)
+		if err != nil {
+			t.Fatalf("PlanReviewSeatAddition failed when seat 2 carried: %v", err)
+		}
+		if plan.Result.PriorSeatCount != 2 || plan.Result.SeatCount != 3 || len(plan.Orders) != 1 || plan.Orders[0].ReviewSeat != 3 || plan.Record.SeatCount != 3 {
+			t.Fatalf("unexpected plan when seat 2 carried: result=%+v orders=%+v record=%+v", plan.Result, plan.Orders, plan.Record)
+		}
+	})
+	t.Run("PerSeatDeltaTargetUsesRoundComparison", func(t *testing.T) {
+		cf := in
+		perSeatDelta := seat(2, 1)
+		perSeatDelta.ReviewKind = ""
+		perSeatDelta.ReviewScope = store.ReviewScopeDelta
+		perSeatDelta.BaselineSHA = "seat1-approved"
+		perSeatDelta.HeadSHA = "head"
+		perSeatFull := seat(2, 2)
+		perSeatFull.ReviewKind = ""
+		perSeatFull.ReviewScope = ""
+		perSeatFull.BaselineSHA = "base"
+		perSeatFull.HeadSHA = "head"
+		cf.Orders = []core.WorkOrder{perSeatDelta, perSeatFull}
+		cf.Request.Add = 1
+		cf.Events = []core.Event{{
+			Kind: store.SubmissionComparisonEventKind,
+			Payload: core.JSONPayload(map[string]any{
+				"base_sha":            "base",
+				"head_sha":            "head",
+				"review_baseline_sha": "base",
+				"review_scope":        store.ReviewScopeFull,
+			}),
+		}}
+		plan, err := store.PlanReviewSeatAddition(cf)
+		if err != nil {
+			t.Fatalf("PlanReviewSeatAddition failed: %v", err)
+		}
+		if len(plan.Orders) != 1 {
+			t.Fatalf("expected 1 added order, got %d", len(plan.Orders))
+		}
+		added := plan.Orders[0]
+		if added.ReviewScope != "" || added.BaselineSHA != "base" || added.HeadSHA != "head" {
+			t.Fatalf("added seat inherited per-seat delta instead of round comparison: %+v", added)
+		}
+	})
+	t.Run("VerifyStageRoundPreservesEmptyScope", func(t *testing.T) {
+		vf := in
+		vf.Task.NextStage = core.StageVerify
+		vf.Task.RefreshReviewScope = ""
+		seat1 := seat(2, 1)
+		seat1.ReviewKind = ""
+		seat1.ReviewScope = ""
+		seat1.BaselineSHA = "base"
+		seat1.HeadSHA = "head"
+		seat2 := seat(2, 2)
+		seat2.ReviewKind = ""
+		seat2.ReviewScope = ""
+		seat2.BaselineSHA = "base"
+		seat2.HeadSHA = "head"
+		vf.Orders = []core.WorkOrder{seat1, seat2}
+		vf.Request.Add = 1
+		vf.Events = []core.Event{{
+			Kind: store.SubmissionComparisonEventKind,
+			Payload: core.JSONPayload(map[string]any{
+				"base_sha":            "base",
+				"head_sha":            "head",
+				"review_baseline_sha": "base",
+				"review_scope":        store.ReviewScopeFull,
+			}),
+		}}
+		plan, err := store.PlanReviewSeatAddition(vf)
+		if err != nil {
+			t.Fatalf("PlanReviewSeatAddition failed: %v", err)
+		}
+		if len(plan.Orders) != 1 {
+			t.Fatalf("expected 1 added order, got %d", len(plan.Orders))
+		}
+		added := plan.Orders[0]
+		if added.ReviewScope != "" || added.BaselineSHA != "base" || added.HeadSHA != "head" {
+			t.Fatalf("verify-stage added seat got unexpected scope or comparison: %+v", added)
 		}
 	})
 }

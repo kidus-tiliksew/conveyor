@@ -90,8 +90,9 @@ type Dispatcher struct {
 	// ReviewDiff resolves the pushed task branch's diff against its base for
 	// the in-process review fallback, which has no checkout of its own
 	// (component-work-orders). Injectable for tests.
-	ReviewDiff         func(context.Context, *config.Config, core.Task) (string, error)
-	ReviewChangedPaths func(context.Context, *config.Config, core.Task) ([]string, error)
+	ReviewDiff                   func(context.Context, *config.Config, core.Task) (string, error)
+	ReviewChangedPaths           func(context.Context, *config.Config, core.Task) ([]string, error)
+	ReviewComparisonChangedPaths func(context.Context, *config.Config, core.Task, string, string) ([]string, error)
 	// MailSender is the process's one outbound mail sender, which the
 	// email_send worker uses. Nil means mail is disabled, and the worker
 	// completes each job without a send (component-email-delivery
@@ -665,7 +666,45 @@ func (d *Dispatcher) createReviewRound(ctx context.Context, cfg *config.Config, 
 	if err != nil {
 		return err
 	}
-	jobs, orders, err := BuildReviewRound(cfg, task, route, round, seats.SeatCount, seats.FloorSeatCount)
+	var carryPlan *store.SubmissionCarryForwardPlan
+	if !task.ApprovalStale && head != "" {
+		if plan, ok := store.FixedHeadCarryForwardPlan(events, head); ok && !plan.Reset {
+			carryPlan = &plan
+			coverage, covErr := d.Store.ListSeatApprovalCoverage(ctx, task.ID)
+			if covErr != nil {
+				return covErr
+			}
+			covBySeat := make(map[int]core.SeatApprovalCoverage, len(coverage))
+			for _, c := range coverage {
+				covBySeat[c.SeatIndex] = c
+			}
+			validCarried := make([]core.CarriedSeatApproval, 0, len(plan.CarriedSeats))
+			for _, cs := range plan.CarriedSeats {
+				if cs.SeatIndex < 1 || cs.SeatIndex > seats.SeatCount {
+					continue
+				}
+				if cov, ok := covBySeat[cs.SeatIndex]; ok && cov.ApprovedHeadSHA == cs.ApprovedHeadSHA {
+					validCarried = append(validCarried, cs)
+				}
+			}
+			if len(validCarried) >= seats.SeatCount {
+				if task.SetupContract.LaterRoundReviewScope() == store.ReviewScopeDelta {
+					for _, cs := range validCarried {
+						carryPlan.DeltaTargets = append(carryPlan.DeltaTargets, store.SubmissionCarryForwardDeltaTarget{
+							SeatIndex:   cs.SeatIndex,
+							BaselineSHA: cs.ApprovedHeadSHA,
+							HeadSHA:     head,
+						})
+					}
+				} else {
+					carryPlan.DeltaTargets = nil
+				}
+				validCarried = nil
+			}
+			seats.CarriedSeats = validCarried
+		}
+	}
+	jobs, orders, err := BuildReviewRoundSeats(cfg, task, route, round, seats.SeatCount, seats.FloorSeatCount, seats.CarriedSeats)
 	if err != nil {
 		return err
 	}
@@ -681,6 +720,7 @@ func (d *Dispatcher) createReviewRound(ctx context.Context, cfg *config.Config, 
 			}
 		}
 	}
+	ApplyCarryForwardDeltaTargets(task, orders, carryPlan)
 	if _, err = taskops.ExecuteWorkOrder(ctx, d.Store, task.ID, core.WorkOrderCmdCreate, func(lease taskops.TaskLease) (struct{}, error) {
 		return struct{}{}, d.Store.CreateReviewRoundCommand(ctx, lease, task.ID, seats, jobs, orders)
 	}); err != nil {
@@ -702,7 +742,28 @@ func (d *Dispatcher) createReviewRound(ctx context.Context, cfg *config.Config, 
 			return err
 		}
 	}
-	return d.Store.AppendEvent(ctx, core.Event{TaskID: task.ID, Kind: "pipeline.awaiting_work_order", Payload: core.JSONPayload(map[string]any{"stage": core.StageReview, "execution": "mcp", "timeout": route.TimeoutText, "review_round": round, "seat_count": len(orders)})})
+	return d.Store.AppendEvent(ctx, core.Event{TaskID: task.ID, Kind: "pipeline.awaiting_work_order", Payload: core.JSONPayload(map[string]any{"stage": core.StageReview, "execution": "mcp", "timeout": route.TimeoutText, "review_round": round, "seat_count": seats.SeatCount, "opened_seat_count": len(orders)})})
+}
+
+// ApplyCarryForwardDeltaTargets sets per-seat delta comparison targets on
+// non-verify-stage review orders when a carry-forward plan supplies them.
+// Verify-stage tasks keep the round-wide comparison so initial and retried
+// rounds align with ValidateSealedVerificationReview.
+func ApplyCarryForwardDeltaTargets(task core.Task, orders []core.WorkOrder, carryPlan *store.SubmissionCarryForwardPlan) {
+	if task.SetupContract.VerifyStage || carryPlan == nil || len(carryPlan.DeltaTargets) == 0 {
+		return
+	}
+	targetsBySeat := make(map[int]store.SubmissionCarryForwardDeltaTarget, len(carryPlan.DeltaTargets))
+	for _, dt := range carryPlan.DeltaTargets {
+		targetsBySeat[dt.SeatIndex] = dt
+	}
+	for i := range orders {
+		if dt, ok := targetsBySeat[orders[i].ReviewSeat]; ok && dt.BaselineSHA != "" && dt.HeadSHA != "" {
+			orders[i].ReviewScope = store.ReviewScopeDelta
+			orders[i].BaselineSHA = dt.BaselineSHA
+			orders[i].HeadSHA = dt.HeadSHA
+		}
+	}
 }
 
 // BuildReviewRound freezes only review-seat shape and timeout policy. Harness,
@@ -712,11 +773,21 @@ func (d *Dispatcher) createReviewRound(ctx context.Context, cfg *config.Config, 
 // seats beyond the configured list are content-free like every persisted seat
 // (feature-review-seat-minimum RS-2; DEC-56(2), DEC-77, DEC-135).
 func BuildReviewRound(cfg *config.Config, task core.Task, route config.StageRoute, round, seatCount, floor int) ([]core.Job, []core.WorkOrder, error) {
+	return BuildReviewRoundSeats(cfg, task, route, round, seatCount, floor, nil)
+}
+
+// BuildReviewRoundSeats builds jobs and work orders for a review round,
+// omitting seats whose approvals are carried forward without reopening.
+func BuildReviewRoundSeats(cfg *config.Config, task core.Task, route config.StageRoute, round, seatCount, floor int, carried []core.CarriedSeatApproval) ([]core.Job, []core.WorkOrder, error) {
 	if cfg == nil || round <= 0 {
 		return nil, nil, fmt.Errorf("review round configuration and positive round are required")
 	}
 	if seatCount < 1 || seatCount < floor {
 		return nil, nil, fmt.Errorf("review round %d seat count %d is below the seat floor %d", round, seatCount, floor)
+	}
+	carriedSet := make(map[int]struct{}, len(carried))
+	for _, cs := range carried {
+		carriedSet[cs.SeatIndex] = struct{}{}
 	}
 	if task.SetupContract.HasFrozenPolicy() {
 		cfg = cfg.WithPolicy(task.SetupContract)
@@ -730,6 +801,9 @@ func BuildReviewRound(cfg *config.Config, task core.Task, route config.StageRout
 	jobs := make([]core.Job, 0, seatCount)
 	orders := make([]core.WorkOrder, 0, seatCount)
 	for seatNumber := 1; seatNumber <= seatCount; seatNumber++ {
+		if _, isCarried := carriedSet[seatNumber]; isCarried {
+			continue
+		}
 		jobID := fmt.Sprintf("%s-review-%d-seat-%d", task.ID, round, seatNumber)
 		jobs = append(jobs, core.Job{ID: jobID, TaskID: task.ID, Stage: core.StageReview, Harness: "external-mcp", AuthMode: "byoa", Runner: "external", Confinement: "none", State: core.JobPending})
 		orders = append(orders, core.WorkOrder{
@@ -746,6 +820,9 @@ func BuildReviewRound(cfg *config.Config, task core.Task, route config.StageRout
 			ExecutionTimeoutText: route.TimeoutText,
 			QueueEnteredAt:       now, QueueDeadline: now.Add(queueTimeout), CreatedAt: now,
 		})
+	}
+	if len(orders) == 0 {
+		return nil, nil, fmt.Errorf("review round %d must open at least one seat order", round)
 	}
 	return jobs, orders, nil
 }
@@ -1571,6 +1648,28 @@ func PlanStateLabel(state core.PlanState) string {
 	return "Unknown plan state"
 }
 
+func (d *Dispatcher) decisionCoveredPaths(ctx context.Context, cfg *config.Config, task core.Task, scope, baseline, head string) []string {
+	if scope == store.ReviewScopeDelta && baseline != "" && head != "" {
+		if d.ReviewComparisonChangedPaths != nil {
+			if paths, err := d.ReviewComparisonChangedPaths(ctx, cfg, task, baseline, head); err == nil {
+				return paths
+			}
+		} else if repo, ok := cfg.Repo(task.Repo); ok && repo.GitHub != "" {
+			if forgeCtx, err := d.workspaceForgeContext(ctx, repo.GitHub); err == nil {
+				if paths, pathErr := github.CompareChangedPaths(forgeCtx, repo.GitHub, baseline, head); pathErr == nil {
+					return paths
+				}
+			}
+		}
+	}
+	if d.ReviewChangedPaths != nil {
+		if paths, err := d.ReviewChangedPaths(ctx, cfg, task); err == nil {
+			return paths
+		}
+	}
+	return nil
+}
+
 func (d *Dispatcher) applyReview(ctx context.Context, cfg *config.Config, task core.Task, job core.Job, result pipeline.Review, reviewer, reviewWorkOrderID, session, model string, servedRequirements []core.ServedRequirementContext, governance *core.GovernanceSnapshot, claimAuthorized bool, invalid func(error) error) error {
 	if servedRequirements == nil {
 		servedAuthority, err := store.ServedRequirementsForTask(ctx, d.Store, task.ID, config.ServedRequirementAuthorityNodes(cfg))
@@ -1688,10 +1787,15 @@ func (d *Dispatcher) applyReview(ctx context.Context, cfg *config.Config, task c
 			}
 		}
 	}
+	var coveredPaths []string
+	if result.Verdict == "approve" && round > 0 && seat > 0 {
+		coveredPaths = d.decisionCoveredPaths(ctx, cfg, task, decisionReviewScope, decisionBaseline, decisionHead)
+	}
 	decision := core.ReviewDecision{
 		TaskID: task.ID, JobID: job.ID, ReviewWorkOrderID: reviewWorkOrderID,
 		Verdict: result.Verdict, ReasonCode: result.ReasonCode, Summary: result.Summary,
 		Feedback: result.Feedback, ReviewedCommitSHA: reviewedCommitSHA, EvidenceIDs: evidenceIDs,
+		CoveredPaths:           coveredPaths,
 		VerificationAssessment: result.VerificationAssessment, RequirementCitations: result.RequirementCitations, DoneCriteriaAssessment: result.DoneCriteriaCoverage, GovernanceAssessment: result.GovernanceAssessment, Reviewer: reviewer,
 		DocumentationAssessment: result.DocumentationAssessment,
 		Findings:                result.Findings,

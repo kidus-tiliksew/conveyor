@@ -46,13 +46,14 @@ func ValidReviewSeatSource(source string) bool {
 // ReviewRoundSeats is one persisted review_round_seats row. A round with
 // orders and no record is a legacy round; no record is manufactured for it.
 type ReviewRoundSeats struct {
-	TaskID                    string    `json:"task_id"`
-	ReviewRound               int       `json:"review_round"`
-	SeatCount                 int       `json:"seat_count"`
-	SeatCountSource           string    `json:"seat_count_source"`
-	MinimumSeatCount          int       `json:"minimum_seat_count"`
-	ImplementationWorkOrderID string    `json:"implementation_work_order_id"`
-	CreatedAt                 time.Time `json:"created_at"`
+	TaskID                    string                     `json:"task_id"`
+	ReviewRound               int                        `json:"review_round"`
+	SeatCount                 int                        `json:"seat_count"`
+	SeatCountSource           string                     `json:"seat_count_source"`
+	MinimumSeatCount          int                        `json:"minimum_seat_count"`
+	ImplementationWorkOrderID string                     `json:"implementation_work_order_id"`
+	CarriedSeats              []core.CarriedSeatApproval `json:"carried_seats,omitempty"`
+	CreatedAt                 time.Time                  `json:"created_at"`
 }
 
 // Validate is the record check every backend runs before insert, because
@@ -112,17 +113,19 @@ type ReviewRoundSeatInputs struct {
 // ReviewRoundSeatResolution is the resolved seat count of one new round and
 // the metadata its record and review.round_created event carry.
 type ReviewRoundSeatResolution struct {
-	SeatCount                 int    `json:"seat_count"`
-	Source                    string `json:"seat_count_source"`
-	MinimumSeatCount          int    `json:"minimum_seat_count"`
-	FloorSeatCount            int    `json:"floor_seat_count"`
-	ImplementationWorkOrderID string `json:"implementation_work_order_id,omitempty"`
+	SeatCount                 int                        `json:"seat_count"`
+	Source                    string                     `json:"seat_count_source"`
+	MinimumSeatCount          int                        `json:"minimum_seat_count"`
+	FloorSeatCount            int                        `json:"floor_seat_count"`
+	ImplementationWorkOrderID string                     `json:"implementation_work_order_id,omitempty"`
+	CarriedSeats              []core.CarriedSeatApproval `json:"carried_seats,omitempty"`
 }
 
 // Record is the review_round_seats row for this resolution.
 func (r ReviewRoundSeatResolution) Record(taskID string, round int, at time.Time) ReviewRoundSeats {
+	carried := append([]core.CarriedSeatApproval(nil), r.CarriedSeats...)
 	return ReviewRoundSeats{TaskID: taskID, ReviewRound: round, SeatCount: r.SeatCount, SeatCountSource: r.Source,
-		MinimumSeatCount: r.MinimumSeatCount, ImplementationWorkOrderID: r.ImplementationWorkOrderID, CreatedAt: at}
+		MinimumSeatCount: r.MinimumSeatCount, ImplementationWorkOrderID: r.ImplementationWorkOrderID, CarriedSeats: carried, CreatedAt: at}
 }
 
 // ReviewRoundCreatedPayload is the review.round_created payload for a newly
@@ -142,9 +145,13 @@ func ReviewRoundCreatedPayload(round int, seats ReviewRoundSeatResolution, order
 		}
 	}
 	scope, baseline := ReviewRoundScope(members)
-	return map[string]any{"review_round": round, "seat_count": seats.SeatCount,
+	payload := map[string]any{"review_round": round, "seat_count": seats.SeatCount,
 		"seat_count_source": seats.Source, "minimum_seat_count": seats.MinimumSeatCount,
 		"review_scope": scope, "baseline_sha": baseline}
+	if len(seats.CarriedSeats) > 0 {
+		payload["carried_seats"] = seats.CarriedSeats
+	}
+	return payload
 }
 
 // ReviewRoundScope is the scope and baseline of one review round, read from
@@ -406,8 +413,11 @@ func CheckReviewRoundSeats(want ReviewRoundSeatResolution, setup config.PolicyCo
 	if !ValidReviewSeatSource(want.Source) {
 		return invalid("seat count source %q is unknown", want.Source)
 	}
-	if want.SeatCount < 1 || want.SeatCount != orderCount {
-		return invalid("seat count %d does not match %d seat orders", want.SeatCount, orderCount)
+	if orderCount < 1 {
+		return invalid("review round must open at least 1 seat order, got %d", orderCount)
+	}
+	if want.SeatCount < 1 || want.SeatCount != orderCount+len(want.CarriedSeats) {
+		return invalid("seat count %d does not match %d seat orders plus %d carried seats", want.SeatCount, orderCount, len(want.CarriedSeats))
 	}
 	if want.MinimumSeatCount < 1 {
 		return invalid("minimum seat count %d is not positive", want.MinimumSeatCount)
@@ -700,11 +710,34 @@ func PlanReviewSeatAddition(in ReviewSeatAdditionInputs) (ReviewSeatAdditionPlan
 		members = append(members, order)
 	}
 	sort.Slice(members, func(i, j int) bool { return members[i].ReviewSeat < members[j].ReviewSeat })
-	prior := len(members)
-	for i, order := range members {
-		if order.ReviewSeat != i+1 {
+	var existingRecord ReviewRoundSeats
+	var recordExists bool
+	for _, record := range in.Records {
+		if record.TaskID == task.ID && record.ReviewRound == round {
+			existingRecord, recordExists = record, true
+		}
+	}
+	occupied := make(map[int]bool, len(members)+len(existingRecord.CarriedSeats))
+	for _, order := range members {
+		if order.ReviewSeat < 1 || occupied[order.ReviewSeat] {
 			return ReviewSeatAdditionPlan{}, fmt.Errorf("review round %d of task %s seats are not contiguous from 1", round, task.ID)
 		}
+		occupied[order.ReviewSeat] = true
+	}
+	for _, cs := range existingRecord.CarriedSeats {
+		if cs.SeatIndex < 1 || occupied[cs.SeatIndex] {
+			return ReviewSeatAdditionPlan{}, fmt.Errorf("review round %d of task %s seats are not contiguous from 1", round, task.ID)
+		}
+		occupied[cs.SeatIndex] = true
+	}
+	prior := len(occupied)
+	for seat := 1; seat <= prior; seat++ {
+		if !occupied[seat] {
+			return ReviewSeatAdditionPlan{}, fmt.Errorf("review round %d of task %s seats are not contiguous from 1", round, task.ID)
+		}
+	}
+	if recordExists && existingRecord.SeatCount != prior {
+		return ReviewSeatAdditionPlan{}, fmt.Errorf("review round %d of task %s seats are not contiguous from 1", round, task.ID)
 	}
 	if request.Add > MaxReviewSeatCount-prior {
 		return ReviewSeatAdditionPlan{}, fmt.Errorf("%w: %d seats plus %d exceeds %d", ErrReviewSeatAdditionInvalid, prior, request.Add, MaxReviewSeatCount)
@@ -716,6 +749,15 @@ func PlanReviewSeatAddition(in ReviewSeatAdditionInputs) (ReviewSeatAdditionPlan
 		timeout = config.DefaultWorkOrderQueueTimeout
 	}
 	template := members[0]
+	reviewScope, baselineSHA, headSHA := template.ReviewScope, template.BaselineSHA, template.HeadSHA
+	if compBaseline, compHead, compScope, recorded := ReviewRoundDispatchComparison(task, in.Events); (recorded || task.ApprovalStale) && compHead != "" && compHead == template.HeadSHA {
+		baselineSHA, headSHA = compBaseline, compHead
+		if compScope == ReviewScopeDelta {
+			reviewScope = ReviewScopeDelta
+		} else {
+			reviewScope = task.RefreshReviewScope
+		}
+	}
 	plan := ReviewSeatAdditionPlan{Jobs: make([]core.Job, 0, request.Add), Orders: make([]core.WorkOrder, 0, request.Add)}
 	ids := make([]string, 0, request.Add)
 	for seat := prior + 1; seat <= seatCount; seat++ {
@@ -725,7 +767,7 @@ func PlanReviewSeatAddition(in ReviewSeatAdditionInputs) (ReviewSeatAdditionPlan
 			ID: id, TaskID: task.ID, JobID: id, Stage: core.StageReview,
 			State: core.WorkOrderQueued, Claimable: true,
 			ReviewRound: round, ReviewSeat: seat, ReviewKind: template.ReviewKind,
-			ReviewScope: template.ReviewScope, BaselineSHA: template.BaselineSHA, HeadSHA: template.HeadSHA,
+			ReviewScope: reviewScope, BaselineSHA: baselineSHA, HeadSHA: headSHA,
 			// The added seat reviews the same sealed context as seat 1
 			// (component-verification-service).
 			VerificationContextID: template.VerificationContextID,
@@ -734,12 +776,8 @@ func PlanReviewSeatAddition(in ReviewSeatAdditionInputs) (ReviewSeatAdditionPlan
 		})
 		ids = append(ids, id)
 	}
-	for _, record := range in.Records {
-		if record.TaskID == task.ID && record.ReviewRound == round {
-			plan.Record, plan.RecordExists = record, true
-		}
-	}
-	if plan.RecordExists {
+	if recordExists {
+		plan.Record, plan.RecordExists = existingRecord, true
 		plan.Record.SeatCount = seatCount
 	} else {
 		plan.Record = ReviewRoundSeats{TaskID: task.ID, ReviewRound: round, SeatCount: seatCount, SeatCountSource: ReviewSeatSourceCarried,

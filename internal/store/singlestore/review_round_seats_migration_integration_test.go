@@ -2,6 +2,7 @@ package singlestore
 
 import (
 	"errors"
+	"reflect"
 	"testing"
 	"time"
 
@@ -100,6 +101,7 @@ func TestReviewRoundSeatsMigrationIntegration(t *testing.T) {
 
 	// The previous ledger version: neither table nor column exists.
 	exec(`DELETE FROM conveyor_singlestore_migrations WHERE version=24`)
+	exec(`DELETE FROM conveyor_singlestore_migrations WHERE version=71`)
 	exec(`DROP TABLE IF EXISTS review_round_seats`)
 	exec(`DROP TABLE IF EXISTS review_seat_additions`)
 	exec(`ALTER TABLE work_orders DROP COLUMN declared_review_seats`)
@@ -111,6 +113,7 @@ func TestReviewRoundSeatsMigrationIntegration(t *testing.T) {
 
 	// A restart after partial DDL: only one column and one table exist.
 	exec(`DELETE FROM conveyor_singlestore_migrations WHERE version=24`)
+	exec(`DELETE FROM conveyor_singlestore_migrations WHERE version=71`)
 	exec(`DROP TABLE IF EXISTS review_seat_additions`)
 	exec(`ALTER TABLE task_specs DROP COLUMN review_seats`)
 	if !columnExists("work_orders", "declared_review_seats") || columnExists("task_specs", "review_seats") || !tableExists("review_round_seats") || tableExists("review_seat_additions") {
@@ -178,10 +181,41 @@ func TestReviewRoundSeatsMigrationIntegration(t *testing.T) {
 		t.Fatalf("record created_at=%s, want %s", got.CreatedAt, valid.CreatedAt)
 	}
 	got.CreatedAt = valid.CreatedAt
-	if got != valid {
+	if !reflect.DeepEqual(got, valid) {
 		t.Fatalf("record=%+v, want %+v", got, valid)
 	}
 	if foreign, err := st.ListReviewRoundSeats(store.WithWorkspace(base, ws+"-foreign"), task.ID); err != nil || len(foreign) != 0 {
 		t.Fatalf("foreign workspace records=%+v err=%v", foreign, err)
 	}
+
+	// Migration 71 upgrade: existing installations that already ran migration 68
+	// receive review_seat_coverage and review_round_seats.carried_seats when
+	// upgrading to migration 71.
+	assertCoverageMigrated := func(label string) {
+		t.Helper()
+		var ledger int
+		if err := st.db.QueryRowContext(base, `SELECT COUNT(*) FROM conveyor_singlestore_migrations WHERE version=71`).Scan(&ledger); err != nil || ledger != 1 {
+			t.Fatalf("%s: ledger rows for 0071=%d err=%v", label, ledger, err)
+		}
+		if !columnExists("review_round_seats", "carried_seats") {
+			t.Fatalf("%s: review_round_seats.carried_seats missing", label)
+		}
+		if !tableExists("review_seat_coverage") {
+			t.Fatalf("%s: table review_seat_coverage missing", label)
+		}
+	}
+	assertCoverageMigrated("fresh-71")
+	exec(`DELETE FROM conveyor_singlestore_migrations WHERE version=71`)
+	exec(`DROP TABLE IF EXISTS review_seat_coverage`)
+	exec(`ALTER TABLE review_round_seats DROP COLUMN carried_seats`)
+	if err = st.migrate(base); err != nil {
+		t.Fatal(err)
+	}
+	assertCoverageMigrated("upgrade-71")
+	exec(`DELETE FROM conveyor_singlestore_migrations WHERE version=71`)
+	exec(`ALTER TABLE review_round_seats DROP COLUMN carried_seats`)
+	if err = st.migrate(base); err != nil {
+		t.Fatal(err)
+	}
+	assertCoverageMigrated("partial-restart-71")
 }

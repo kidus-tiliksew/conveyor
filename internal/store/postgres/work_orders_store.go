@@ -465,7 +465,7 @@ func (s *Store) CreateReviewRoundCommand(ctx context.Context, lease taskops.Task
 		if err = reviewRoundRiskHoldTx(ctx, tx, workspace(ctx), task, store.ReviewRoundHead(orders)); err != nil {
 			return err
 		}
-		if err = checkReviewRoundSeatsTx(ctx, tx, workspace(ctx), task, seats, len(orders)); err != nil {
+		if err = checkReviewRoundSeatsTx(ctx, tx, workspace(ctx), task, seats, orders); err != nil {
 			return err
 		}
 		now := time.Now().UTC()
@@ -736,11 +736,16 @@ func (s *Store) RetryReviewRoundCommand(ctx context.Context, lease taskops.TaskL
 		}
 	}
 	newRound := request.PriorRound + 1
+	seenSeats := make(map[int]struct{}, len(orders))
 	for i, job := range jobs {
 		order := orders[i]
-		if job.TaskID != request.TaskID || job.Stage != core.StageReview || order.TaskID != request.TaskID || order.JobID != job.ID || order.Stage != core.StageReview || order.ReviewRound != newRound || order.ReviewSeat != i+1 {
+		if job.TaskID != request.TaskID || job.Stage != core.StageReview || order.TaskID != request.TaskID || order.JobID != job.ID || order.Stage != core.StageReview || order.ReviewRound != newRound || order.ReviewSeat < 1 || order.ReviewSeat > seats.SeatCount {
 			return store.ReviewRoundRetryResult{}, fmt.Errorf("invalid review retry member %d", i)
 		}
+		if _, dup := seenSeats[order.ReviewSeat]; dup {
+			return store.ReviewRoundRetryResult{}, fmt.Errorf("duplicate review retry seat %d", order.ReviewSeat)
+		}
+		seenSeats[order.ReviewSeat] = struct{}{}
 	}
 	retryHead := store.ReviewRoundHead(orders)
 	if retryHead == "" {
@@ -749,7 +754,7 @@ func (s *Store) RetryReviewRoundCommand(ctx context.Context, lease taskops.TaskL
 	if err = reviewRoundRiskHoldTx(ctx, tx, workspaceID, taskFromDB(before), retryHead); err != nil {
 		return store.ReviewRoundRetryResult{}, fmt.Errorf("%w: %w", store.ErrReviewRetryConflict, err)
 	}
-	if err = checkReviewRoundSeatsTx(ctx, tx, workspaceID, taskFromDB(before), seats, len(orders)); err != nil {
+	if err = checkReviewRoundSeatsTx(ctx, tx, workspaceID, taskFromDB(before), seats, orders); err != nil {
 		return store.ReviewRoundRetryResult{}, fmt.Errorf("%w: %w", store.ErrReviewRetryConflict, err)
 	}
 	// The retried round reviews the same sealed context (component-verification-service).
@@ -2583,6 +2588,32 @@ ORDER BY s.version DESC LIMIT 1`, workspace(ctx), id, version).Scan(&spec.Conten
 				return err
 			}
 		}
+		if decision.ReviewRound > 0 && decision.ReviewSeat > 0 {
+			switch decision.Verdict {
+			case "approve":
+				approvedHead := decision.ReviewedCommitSHA
+				if approvedHead == "" {
+					approvedHead = decision.HeadSHA
+				}
+				if approvedHead != "" {
+					if err := upsertSeatApprovalCoverageTx(ctx, tx, workspace(ctx), core.SeatApprovalCoverage{
+						TaskID:            decision.TaskID,
+						SeatIndex:         decision.ReviewSeat,
+						ReviewRound:       decision.ReviewRound,
+						ApprovedHeadSHA:   approvedHead,
+						CoveredPaths:      decision.CoveredPaths,
+						ReviewWorkOrderID: decision.ReviewWorkOrderID,
+						UpdatedAt:         time.Now().UTC(),
+					}, decision.ReviewScope == store.ReviewScopeDelta); err != nil {
+						return err
+					}
+				}
+			case "changes_requested":
+				if err := deleteSeatApprovalCoverageTx(ctx, tx, workspace(ctx), decision.TaskID, decision.ReviewSeat); err != nil {
+					return err
+				}
+			}
+		}
 		if decision.ClaimSession != "" {
 			if err := s.settleAcceptedReviewTx(ctx, tx, q, order, jobFromDB(job), time.Now().UTC()); err != nil {
 				return err
@@ -2596,7 +2627,29 @@ ORDER BY s.version DESC LIMIT 1`, workspace(ctx), id, version).Scan(&spec.Conten
 		if len(reviews) < required && !failFast {
 			return insertEvent(ctx, q, core.Event{TaskID: decision.TaskID, Kind: "review.round_pending", Payload: core.JSONPayload(map[string]any{"review_round": decision.ReviewRound, "completed": len(reviews), "required": required})})
 		}
-		aggregate := aggregateReviewRoundResult(decision.ReviewRound, reviews)
+		var carriedSeats []core.CarriedSeatApproval
+		if decision.ReviewRound > 0 {
+			seatRecords, seatErr := reviewRoundSeatsTx(ctx, tx, workspace(ctx), decision.TaskID)
+			if seatErr != nil {
+				return seatErr
+			}
+			for _, rec := range seatRecords {
+				if rec.ReviewRound == decision.ReviewRound {
+					carriedSeats = rec.CarriedSeats
+					break
+				}
+			}
+		}
+		if !failFast && len(carriedSeats) > 0 {
+			cov, covErr := listSeatApprovalCoverageTx(ctx, tx, workspace(ctx), decision.TaskID)
+			if covErr != nil {
+				return covErr
+			}
+			if err := store.ValidateCarriedSeatsForCompletion(carriedSeats, cov); err != nil {
+				return err
+			}
+		}
+		aggregate := aggregateReviewRoundResult(decision.ReviewRound, reviews, carriedSeats...)
 		if failFast {
 			// Fail-fast settlement retires every unfinished sibling seat in the
 			// verdict transaction that settles the round (component-work-orders).
@@ -2815,16 +2868,17 @@ type completedReviewRecord struct {
 }
 
 type reviewRoundResultRecord struct {
-	ReviewRound     int                     `json:"review_round"`
-	Verdict         string                  `json:"verdict"`
-	ReasonCode      string                  `json:"reason_code"`
-	Summary         string                  `json:"summary"`
-	Feedback        string                  `json:"feedback,omitempty"`
-	Reviews         []completedReviewRecord `json:"reviews"`
-	ApprovedHeadSHA string                  `json:"approved_head_sha,omitempty"`
-	AuthorityDrift  bool                    `json:"authority_drift,omitempty"`
-	Settlement      string                  `json:"settlement,omitempty"`
-	CancelledSeats  []int                   `json:"cancelled_seats,omitempty"`
+	ReviewRound     int                        `json:"review_round"`
+	Verdict         string                     `json:"verdict"`
+	ReasonCode      string                     `json:"reason_code"`
+	Summary         string                     `json:"summary"`
+	Feedback        string                     `json:"feedback,omitempty"`
+	Reviews         []completedReviewRecord    `json:"reviews"`
+	ApprovedHeadSHA string                     `json:"approved_head_sha,omitempty"`
+	AuthorityDrift  bool                       `json:"authority_drift,omitempty"`
+	Settlement      string                     `json:"settlement,omitempty"`
+	CancelledSeats  []int                      `json:"cancelled_seats,omitempty"`
+	CarriedSeats    []core.CarriedSeatApproval `json:"carried_seats,omitempty"`
 }
 
 func completedReviewRoundTx(ctx context.Context, tx pgx.Tx, workspaceID, taskID string, round int, workOrderID string) ([]completedReviewRecord, int, error) {
@@ -2887,7 +2941,7 @@ func completedReviewRoundTx(ctx context.Context, tx pgx.Tx, workspaceID, taskID 
 	return reviews, required, rows.Err()
 }
 
-func aggregateReviewRoundResult(round int, reviews []completedReviewRecord) reviewRoundResultRecord {
+func aggregateReviewRoundResult(round int, reviews []completedReviewRecord, carried ...core.CarriedSeatApproval) reviewRoundResultRecord {
 	sort.Slice(reviews, func(i, j int) bool { return reviews[i].ReviewSeat < reviews[j].ReviewSeat })
 	if round == 0 && len(reviews) == 1 {
 		review := reviews[0]
@@ -2897,7 +2951,7 @@ func aggregateReviewRoundResult(round int, reviews []completedReviewRecord) revi
 		}
 		return result
 	}
-	result := reviewRoundResultRecord{ReviewRound: round, Verdict: "approve", ReasonCode: "approved", Summary: "All review panel seats approved.", Reviews: reviews}
+	result := reviewRoundResultRecord{ReviewRound: round, Verdict: "approve", ReasonCode: "approved", Summary: "All review panel seats approved.", Reviews: reviews, CarriedSeats: append([]core.CarriedSeatApproval(nil), carried...)}
 	var feedback []string
 	for _, review := range reviews {
 		if review.Verdict == "changes_requested" {

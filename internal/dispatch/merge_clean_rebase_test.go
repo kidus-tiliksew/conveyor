@@ -707,6 +707,71 @@ func TestApprovingAgentReviewsFollowCleanRebaseEvidence(t *testing.T) {
 	}
 }
 
+func TestApprovingAgentReviewsAtCarriedSeats(t *testing.T) {
+	roundWithCarried := func(head string, reviews []map[string]any, carried []core.CarriedSeatApproval) core.Event {
+		return core.Event{
+			Kind: "review.round_completed",
+			Payload: core.JSONPayload(map[string]any{
+				"verdict":           "approve",
+				"approved_head_sha": head,
+				"reviews":           reviews,
+				"carried_seats":     carried,
+			}),
+		}
+	}
+	h1 := strings.Repeat("1", 40)
+	h2 := strings.Repeat("2", 40)
+	ev := roundWithCarried(h2,
+		[]map[string]any{{"review_seat": 2, "verdict": "approve", "reviewed_commit_sha": h2}},
+		[]core.CarriedSeatApproval{
+			{SeatIndex: 1, ApprovedHeadSHA: h1, CarriedFromRound: 1},
+			// Invalid/duplicate entries must be ignored.
+			{SeatIndex: 0, ApprovedHeadSHA: h1, CarriedFromRound: 1},
+			{SeatIndex: 3, ApprovedHeadSHA: "", CarriedFromRound: 1},
+			{SeatIndex: 2, ApprovedHeadSHA: h1, CarriedFromRound: 1},
+			{SeatIndex: 1, ApprovedHeadSHA: h1, CarriedFromRound: 1},
+		},
+	)
+	if got := approvingAgentReviewsAt([]core.Event{ev}, h2); got != 2 {
+		t.Fatalf("approvingAgentReviewsAt with 1 carried + 1 new = %d, want 2", got)
+	}
+
+	// Verify EvaluatePolicyAtHead counts the carried seat toward High-tier AgentReviews: 2.
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
+	st := store.NewMemory()
+	task := core.Task{
+		ID: "carried-policy-task", Workspace: "demo", Repo: "app", Title: "Carried policy",
+		Branch: "conveyor/carried-policy-task", BaseBranch: "main", State: core.TaskApproved, ApprovedHeadSHA: h2,
+		SetupContract: config.PolicyContract{
+			Risk: &riskpolicy.Policy{Mode: riskpolicy.ModeEnforce, Tiers: riskpolicy.DefaultTable()},
+			Review: config.ReviewPanel{
+				Seats: []config.ReviewSeat{{}, {}},
+			},
+		},
+	}
+	if err := st.CreateTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	ev.TaskID = task.ID
+	if err := st.AppendEvent(ctx, ev); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.RecordRiskRating(ctx, core.RiskRating{
+		TaskID: task.ID, Key: core.PathRiskKey(h2), Source: core.RiskSourcePathRule, Tier: riskpolicy.TierHigh,
+		HeadSHA: h2, BaseSHA: "main", DeclarationState: riskpolicy.DeclarationPresent, Reason: "path rule",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	d := New(st, &config.Config{Workspace: "demo"}, nil)
+	eval, err := d.EvaluatePolicyAtHead(ctx, task, h2, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if eval.RequiredAgentReviews != 2 || eval.RecordedAgentReviews != 2 || eval.MissingAgentReviews() != 0 {
+		t.Fatalf("policy eval = %+v, want required=2 recorded=2 missing=0", eval)
+	}
+}
+
 // An approved crate pull request that is strictly behind asks GitHub once per
 // head and cooldown, stays pending, and never reaches a merge request or an
 // implementer.

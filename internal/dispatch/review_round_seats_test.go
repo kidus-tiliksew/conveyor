@@ -3,6 +3,7 @@ package dispatch
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"testing"
 	"time"
 
@@ -84,7 +85,7 @@ func TestResolveReviewRoundSeats(t *testing.T) {
 			minimum := store.ReviewSeatMinimum(tc.setup, tc.workspace)
 			got := ResolveReviewRoundSeats(store.ReviewRoundSeatInputsFor(minimum, tc.round, tc.orders, tc.events, tc.records, tc.planned))
 			want := store.ReviewRoundSeatResolution{SeatCount: tc.count, Source: tc.source, MinimumSeatCount: tc.minimum, FloorSeatCount: tc.floor, ImplementationWorkOrderID: tc.impl}
-			if got != want {
+			if !reflect.DeepEqual(got, want) {
 				t.Fatalf("resolution=%+v, want %+v", got, want)
 			}
 			cfg := &config.Config{WorkOrderQueueTimeout: time.Hour}

@@ -246,6 +246,10 @@ type ImplementationSubmission struct {
 	// FindingDispositions atomically updates the task's finding ledger rows in
 	// the same transaction as the accepted submission or escalation.
 	FindingDispositions []core.FindingDisposition
+	// ResetSeatCoverage clears stored per-seat approval coverage when a
+	// non-fast-forward submission (BehindBy > 0 or unknown ancestry) reopens
+	// the full review panel (AC-16.3).
+	ResetSeatCoverage bool
 }
 
 // SubmissionReviewSeats is a submission's admitted review seat declaration
@@ -548,6 +552,13 @@ func (m *memory) SubmitImplementationCommand(ctx context.Context, lease taskops.
 	}
 	if len(request.FindingDispositions) > 0 {
 		m.applyFindingDispositionsLocked(order.TaskID, request.FindingDispositions, time.Now().UTC())
+	}
+	if request.ResetSeatCoverage {
+		workspace, _ := WorkspaceFromContext(ctx)
+		if task, ok := m.tasks[order.TaskID]; ok && task.Workspace != "" {
+			workspace = task.Workspace
+		}
+		m.clearSeatApprovalCoverageLocked(workspace, order.TaskID)
 	}
 	if request.DocumentationChecked {
 		workspace, _ := WorkspaceFromContext(ctx)

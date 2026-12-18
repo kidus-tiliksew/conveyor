@@ -408,6 +408,7 @@ func RunAll(t *testing.T, factory Factory) {
 		{"ReviewFailFast", true, runReviewFailFast},
 		{"FindingLedger", true, runFindingLedger},
 		{"AdvisoryPolish", true, runAdvisoryPolish},
+		{"SeatApprovalCoverage", true, runSeatApprovalCoverage},
 		{"RequirementInsight", true, RunRequirementInsightConformance},
 		{"Decisions", true, runDecisions},
 		{"Monitor", true, runMonitor},

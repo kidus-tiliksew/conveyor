@@ -2,6 +2,8 @@ package store
 
 import (
 	"fmt"
+	"path"
+	"path/filepath"
 	"strings"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
@@ -158,6 +160,22 @@ func NormalizeFindingPath(raw string) string {
 	return s
 }
 
+// NormalizeChangedDiffPath normalizes a repository-relative path from a Git
+// diff while preserving whitespace and '#' or ':' characters that are valid in
+// filenames.
+func NormalizeChangedDiffPath(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	s := path.Clean(filepath.ToSlash(raw))
+	s = strings.TrimPrefix(s, "./")
+	s = strings.TrimPrefix(s, "/")
+	if s == "." {
+		return ""
+	}
+	return s
+}
+
 // MatchFindingLocationToPaths reports whether a finding's location matches any
 // changed path in the current review comparison.
 func MatchFindingLocationToPaths(location string, changedPaths []string) bool {
@@ -166,7 +184,7 @@ func MatchFindingLocationToPaths(location string, changedPaths []string) bool {
 		return false
 	}
 	for _, p := range changedPaths {
-		cp := NormalizeFindingPath(p)
+		cp := NormalizeChangedDiffPath(p)
 		if cp == "" {
 			continue
 		}

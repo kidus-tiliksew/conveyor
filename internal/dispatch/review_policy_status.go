@@ -196,18 +196,31 @@ func approvingAgentReviewsAt(events []core.Event, head string) int {
 				Verdict         string `json:"verdict"`
 				ApprovedHeadSHA string `json:"approved_head_sha"`
 				Reviews         []struct {
+					ReviewSeat        int    `json:"review_seat"`
 					Verdict           string `json:"verdict"`
 					ReviewedCommitSHA string `json:"reviewed_commit_sha"`
 				} `json:"reviews"`
+				CarriedSeats []core.CarriedSeatApproval `json:"carried_seats"`
 			}
 			if json.Unmarshal(events[i].Payload, &round) != nil || round.Verdict != "approve" || round.ApprovedHeadSHA != head {
 				return 0
 			}
 			count := 0
+			countedSeats := make(map[int]bool, len(round.Reviews)+len(round.CarriedSeats))
 			for _, review := range round.Reviews {
 				if review.Verdict == "approve" && (review.ReviewedCommitSHA == "" || review.ReviewedCommitSHA == head) {
 					count++
+					if review.ReviewSeat > 0 {
+						countedSeats[review.ReviewSeat] = true
+					}
 				}
+			}
+			for _, cs := range round.CarriedSeats {
+				if cs.SeatIndex < 1 || strings.TrimSpace(cs.ApprovedHeadSHA) == "" || countedSeats[cs.SeatIndex] {
+					continue
+				}
+				countedSeats[cs.SeatIndex] = true
+				count++
 			}
 			return count
 		}

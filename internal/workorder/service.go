@@ -849,7 +849,42 @@ func (s *Service) retryReviewRound(ctx context.Context, taskID, requestID, reaso
 	if err != nil {
 		return store.ReviewRoundRetryResult{}, err
 	}
-	jobs, newOrders, err := dispatch.BuildReviewRound(cfg, task, route, recovery.PriorRound+1, seats.SeatCount, seats.FloorSeatCount)
+	var carryPlan *store.SubmissionCarryForwardPlan
+	if !task.ApprovalStale {
+		if roundRecords, recErr := s.Store.ListReviewRoundSeats(ctx, taskID); recErr == nil {
+			var priorCarried []core.CarriedSeatApproval
+			for _, rec := range roundRecords {
+				if rec.ReviewRound == recovery.PriorRound {
+					priorCarried = rec.CarriedSeats
+					break
+				}
+			}
+			if len(priorCarried) > 0 {
+				if coverage, covErr := s.Store.ListSeatApprovalCoverage(ctx, taskID); covErr == nil {
+					covBySeat := make(map[int]core.SeatApprovalCoverage, len(coverage))
+					for _, c := range coverage {
+						covBySeat[c.SeatIndex] = c
+					}
+					validCarried := make([]core.CarriedSeatApproval, 0, len(priorCarried))
+					for _, cs := range priorCarried {
+						if cs.SeatIndex < 1 || cs.SeatIndex > seats.SeatCount {
+							continue
+						}
+						if cov, ok := covBySeat[cs.SeatIndex]; ok && cov.ApprovedHeadSHA == cs.ApprovedHeadSHA {
+							validCarried = append(validCarried, cs)
+						}
+					}
+					if len(validCarried) < seats.SeatCount {
+						seats.CarriedSeats = validCarried
+					}
+				}
+			}
+		}
+		if plan, ok := store.FixedHeadCarryForwardPlan(events, target.HeadSHA); ok && !plan.Reset {
+			carryPlan = &plan
+		}
+	}
+	jobs, newOrders, err := dispatch.BuildReviewRoundSeats(cfg, task, route, recovery.PriorRound+1, seats.SeatCount, seats.FloorSeatCount, seats.CarriedSeats)
 	if err != nil {
 		return store.ReviewRoundRetryResult{}, err
 	}
@@ -868,6 +903,7 @@ func (s *Service) retryReviewRound(ctx context.Context, taskID, requestID, reaso
 			}
 		}
 	}
+	dispatch.ApplyCarryForwardDeltaTargets(task, newOrders, carryPlan)
 	request := store.ReviewRoundRetryRequest{TaskID: taskID, RequestID: requestID, Reason: reason, PriorRound: recovery.PriorRound, PRHead: target.HeadSHA, Automatic: automatic}
 	return taskops.ExecuteWorkOrder(ctx, s.Store, taskID, core.WorkOrderCmdCreate, func(lease taskops.TaskLease) (store.ReviewRoundRetryResult, error) {
 		return s.Store.RetryReviewRoundCommand(ctx, lease, request, seats, jobs, newOrders)

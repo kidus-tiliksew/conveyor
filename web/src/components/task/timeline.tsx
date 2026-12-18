@@ -700,7 +700,8 @@ function panelDot(seats: PanelSeat[], resolution: { verdict: string } | undefine
   if (seats.some((seat) => !seat.review && seat.status === 'failed')) return 'bg-failure'
   if (seats.some((seat) => !seat.review && (seat.status === 'stale' || seat.status === 'timed_out')))
     return 'bg-attention-dot'
-  if (seats.length > 0 && seats.every((seat) => seat.review?.verdict === 'approve')) return 'bg-positive'
+  if (seats.length > 0 && seats.every((seat) => seat.review?.verdict === 'approve' || seat.status === 'carried'))
+    return 'bg-positive'
   return 'bg-edge'
 }
 
@@ -986,7 +987,7 @@ function PanelEntry({
   const taskId = item.task.id
   const resolve = usePersonResolver()
   const { seats, resolution, seatMetadata } = entry
-  const verdictsIn = seats.filter((seat) => seat.review).length
+  const verdictsIn = seats.filter((seat) => seat.review || seat.status === 'carried').length
   const changes = seats.filter((seat) => seat.review?.verdict === 'changes_requested').length
   const deliberating = !resolution && seats.some((seat) => seat.status === 'deliberating')
   // A round without a verdict runs while a seat deliberates or waits for an
@@ -1059,7 +1060,9 @@ function PanelEntry({
                       ? seat.review.verdict === 'approve'
                         ? 'bg-positive'
                         : 'bg-attention-dot'
-                      : 'border-[1.5px] border-edge',
+                      : seat.status === 'carried'
+                        ? 'bg-positive'
+                        : 'border-[1.5px] border-edge',
                   )}
                 />
               ))}
@@ -1088,7 +1091,7 @@ function PanelEntry({
               index={index}
               person={seatPeople[index]}
               withPeople={seatPeople.some(Boolean)}
-              usageAvailable={usageReportedOrderIDs.has(seat.order.id)}
+              usageAvailable={seat.order ? usageReportedOrderIDs.has(seat.order.id) : false}
             />
           ))}
         </div>
@@ -1316,26 +1319,43 @@ function SeatRow({
         {person && <PersonAvatar person={person} label={personLabel(person, `seat ${seat.seat}`)} size="inline" />}
       </span>
       <span className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-1 text-[11px] tabular-nums text-muted">
-        <ModelChip
-          model={seat.model}
-          agent={seat.order.agent}
-          tokensIn={seat.job?.tokens_in || seat.order.tokens_in}
-          tokensOut={seat.job?.tokens_out || seat.order.tokens_out}
-          note={seat.order.required_effort ? `effort ${seat.order.required_effort}` : undefined}
-          usageAvailable={usageAvailable}
-          showUnavailableUsage={false}
-        />
-        <SeatRiskTier tier={seat.review?.riskTier} reason={seat.review?.riskReason} />
-        {usageAvailable && (
-          <span className="text-faint">
-            {compactTokens(seat.order.tokens_in)} in / {compactTokens(seat.order.tokens_out)} out
+        {seat.carried ? (
+          <span className="text-muted" data-seat-carried>
+            Carried from round {seat.carried.carried_from_round} ·{' '}
+            <code className="font-mono text-[11px]" title={seat.carried.approved_head_sha}>
+              {seat.carried.approved_head_sha.slice(0, 7)}
+            </code>
           </span>
+        ) : (
+          <>
+            <ModelChip
+              model={seat.model}
+              agent={seat.order?.agent}
+              tokensIn={seat.job?.tokens_in || seat.order?.tokens_in || 0}
+              tokensOut={seat.job?.tokens_out || seat.order?.tokens_out || 0}
+              note={seat.order?.required_effort ? `effort ${seat.order.required_effort}` : undefined}
+              usageAvailable={usageAvailable}
+              showUnavailableUsage={false}
+            />
+            <SeatRiskTier tier={seat.review?.riskTier} reason={seat.review?.riskReason} />
+            {seat.order?.review_scope === 'delta' && seat.order.baseline_sha && (
+              <span className="text-faint" title={`${seat.order.baseline_sha}..${seat.order.head_sha ?? ''}`}>
+                delta {seat.order.baseline_sha.slice(0, 7)}
+                {seat.order.head_sha ? `..${seat.order.head_sha.slice(0, 7)}` : ''}
+              </span>
+            )}
+            {usageAvailable && seat.order && (
+              <span className="text-faint">
+                {compactTokens(seat.order.tokens_in)} in / {compactTokens(seat.order.tokens_out)} out
+              </span>
+            )}
+          </>
         )}
       </span>
       <span className="justify-self-end">
         <SeatState seat={seat} index={index} />
       </span>
-      {progress && (
+      {progress && seat.order && (
         <div className="col-span-full min-w-0">
           <ProgressReportStepper slot="seat" orderId={seat.order.id} text={progress} print={liveProgressReport}>
             {(text) => <SeatProgress progress={text} />}
@@ -1439,7 +1459,21 @@ function SeatNote({ seat, taskId }: { seat: PanelSeat; taskId: string }) {
 // Deliberating seats pulse out of phase with one another — independent
 // minds, not one process with several labels.
 function SeatState({ seat, index }: { seat: PanelSeat; index: number }) {
-  const { review, status, job } = seat
+  const { review, status, job, carried } = seat
+  if (carried) {
+    return (
+      <span className="flex items-center justify-end gap-1 @min-[26rem]:gap-2">
+        <span
+          data-seat-verdict="carried"
+          className="inline-flex items-center rounded-full bg-positive-soft px-1 py-0.5 text-xs font-medium text-positive @min-[26rem]:gap-1 @min-[26rem]:px-2"
+          title={`Carried forward from round ${carried.carried_from_round} (${carried.approved_head_sha})`}
+        >
+          <Check aria-hidden="true" className="size-3" />
+          <span className="sr-only @min-[26rem]:not-sr-only">Carried</span>
+        </span>
+      </span>
+    )
+  }
   if (review) {
     const approved = review.verdict === 'approve'
     const took = job?.started_at ? duration(job.started_at, job.ended_at ?? review.at) : undefined

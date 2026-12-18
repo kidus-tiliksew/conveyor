@@ -874,6 +874,28 @@ func (m *memory) AcceptReviewDecisionCommand(ctx context.Context, lease taskops.
 	if len(decision.Findings) > 0 {
 		m.recordTaskFindingsLocked(decision, time.Now().UTC())
 	}
+	if decision.ReviewRound > 0 && decision.ReviewSeat > 0 {
+		switch decision.Verdict {
+		case "approve":
+			approvedHead := decision.ReviewedCommitSHA
+			if approvedHead == "" {
+				approvedHead = decision.HeadSHA
+			}
+			if approvedHead != "" {
+				m.upsertSeatApprovalCoverageLocked(task.Workspace, core.SeatApprovalCoverage{
+					TaskID:            task.ID,
+					SeatIndex:         decision.ReviewSeat,
+					ReviewRound:       decision.ReviewRound,
+					ApprovedHeadSHA:   approvedHead,
+					CoveredPaths:      decision.CoveredPaths,
+					ReviewWorkOrderID: decision.ReviewWorkOrderID,
+					UpdatedAt:         time.Now().UTC(),
+				}, decision.ReviewScope == ReviewScopeDelta)
+			}
+		case "changes_requested":
+			m.deleteSeatApprovalCoverageLocked(task.Workspace, task.ID, decision.ReviewSeat)
+		}
+	}
 	if decision.ClaimSession != "" {
 		if err := m.settleAcceptedReviewLocked(ctx, decision, order, job, time.Now().UTC()); err != nil {
 			return err
@@ -893,7 +915,19 @@ func (m *memory) AcceptReviewDecisionCommand(ctx context.Context, lease taskops.
 			return nil
 		}
 	}
-	aggregate := aggregateReviewRound(decision.ReviewRound, reviews)
+	var carriedSeats []core.CarriedSeatApproval
+	for _, rec := range m.reviewRoundSeatsLocked(task.Workspace, task.ID) {
+		if rec.ReviewRound == decision.ReviewRound {
+			carriedSeats = rec.CarriedSeats
+			break
+		}
+	}
+	if !failFast && len(carriedSeats) > 0 {
+		if err := ValidateCarriedSeatsForCompletion(carriedSeats, m.listSeatApprovalCoverageLocked(task.Workspace, task.ID)); err != nil {
+			return err
+		}
+	}
+	aggregate := aggregateReviewRound(decision.ReviewRound, reviews, carriedSeats...)
 	if failFast {
 		// Fail-fast settlement retires every unfinished sibling seat in the
 		// same critical section that settles the round (component-work-orders).
@@ -1084,8 +1118,9 @@ type reviewRoundResult struct {
 	AuthorityDrift  bool              `json:"authority_drift,omitempty"`
 	// Settlement is "fail_fast" when a changes-requested verdict settled the
 	// round before every seat answered; CancelledSeats lists the seats retired.
-	Settlement     string `json:"settlement,omitempty"`
-	CancelledSeats []int  `json:"cancelled_seats,omitempty"`
+	Settlement     string                     `json:"settlement,omitempty"`
+	CancelledSeats []int                      `json:"cancelled_seats,omitempty"`
+	CarriedSeats   []core.CarriedSeatApproval `json:"carried_seats,omitempty"`
 }
 
 func (m *memory) completedReviewRoundLocked(taskID string, round int, workOrderID string) ([]completedReview, int) {
@@ -1113,7 +1148,7 @@ func (m *memory) completedReviewRoundLocked(taskID string, round int, workOrderI
 	return reviews, required
 }
 
-func aggregateReviewRound(round int, reviews []completedReview) reviewRoundResult {
+func aggregateReviewRound(round int, reviews []completedReview, carried ...core.CarriedSeatApproval) reviewRoundResult {
 	if round == 0 && len(reviews) == 1 {
 		review := reviews[0]
 		result := reviewRoundResult{ReviewRound: round, Verdict: review.Verdict, ReasonCode: review.ReasonCode, Summary: review.Summary, Feedback: review.Feedback, Reviews: reviews, AuthorityDrift: review.AuthorityDrift}
@@ -1122,7 +1157,7 @@ func aggregateReviewRound(round int, reviews []completedReview) reviewRoundResul
 		}
 		return result
 	}
-	result := reviewRoundResult{ReviewRound: round, Verdict: "approve", ReasonCode: "approved", Summary: "All review panel seats approved.", Reviews: reviews}
+	result := reviewRoundResult{ReviewRound: round, Verdict: "approve", ReasonCode: "approved", Summary: "All review panel seats approved.", Reviews: reviews, CarriedSeats: append([]core.CarriedSeatApproval(nil), carried...)}
 	var feedback []string
 	for _, review := range reviews {
 		if review.Verdict == "changes_requested" {
@@ -1313,6 +1348,9 @@ func (m *memory) CreateReviewRoundCommand(ctx context.Context, lease taskops.Tas
 	if err := CheckReviewRoundSeats(seats, task.SetupContract, m.approvedPlannedSeatsLocked(taskID), RiskSeatCount(task, m.riskRatingsLocked(ctx, task)), m.reviewRoundSeatsLocked(task.Workspace, taskID), len(orders)); err != nil {
 		return err
 	}
+	if err := CheckReviewRoundCarriedSeats(seats, orders, m.listSeatApprovalCoverageLocked(task.Workspace, taskID)); err != nil {
+		return err
+	}
 	now := time.Now().UTC()
 	record := seats.Record(taskID, round, now)
 	if err := record.Validate(); err != nil {
@@ -1486,11 +1524,16 @@ func (m *memory) RetryReviewRoundCommand(ctx context.Context, lease taskops.Task
 		return ReviewRoundRetryResult{}, err
 	}
 	newRound := request.PriorRound + 1
+	seenSeats := make(map[int]struct{}, len(orders))
 	for i, job := range jobs {
 		order := orders[i]
-		if job.TaskID != request.TaskID || job.Stage != core.StageReview || order.TaskID != request.TaskID || order.JobID != job.ID || order.Stage != core.StageReview || order.ReviewRound != newRound || order.ReviewSeat != i+1 {
+		if job.TaskID != request.TaskID || job.Stage != core.StageReview || order.TaskID != request.TaskID || order.JobID != job.ID || order.Stage != core.StageReview || order.ReviewRound != newRound || order.ReviewSeat < 1 || order.ReviewSeat > seats.SeatCount {
 			return ReviewRoundRetryResult{}, fmt.Errorf("invalid review retry member %d", i)
 		}
+		if _, dup := seenSeats[order.ReviewSeat]; dup {
+			return ReviewRoundRetryResult{}, fmt.Errorf("duplicate review retry seat %d", order.ReviewSeat)
+		}
+		seenSeats[order.ReviewSeat] = struct{}{}
 		if _, _, exists := m.findJobLocked(job.ID); exists {
 			return ReviewRoundRetryResult{}, fmt.Errorf("%w: %w: job %s already exists", ErrReviewRetryConflict, ErrDispatchJobConflict, job.ID)
 		}
@@ -1509,6 +1552,9 @@ func (m *memory) RetryReviewRoundCommand(ctx context.Context, lease taskops.Task
 		return ReviewRoundRetryResult{}, fmt.Errorf("%w: %w", ErrReviewRetryConflict, err)
 	}
 	if err := CheckReviewRoundSeats(seats, task.SetupContract, m.approvedPlannedSeatsLocked(request.TaskID), RiskSeatCount(task, m.riskRatingsLocked(ctx, task)), m.reviewRoundSeatsLocked(task.Workspace, request.TaskID), len(orders)); err != nil {
+		return ReviewRoundRetryResult{}, fmt.Errorf("%w: %w", ErrReviewRetryConflict, err)
+	}
+	if err := CheckReviewRoundCarriedSeats(seats, orders, m.listSeatApprovalCoverageLocked(task.Workspace, request.TaskID)); err != nil {
 		return ReviewRoundRetryResult{}, fmt.Errorf("%w: %w", ErrReviewRetryConflict, err)
 	}
 	record := seats.Record(request.TaskID, newRound, now)

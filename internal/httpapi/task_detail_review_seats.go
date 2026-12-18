@@ -22,15 +22,16 @@ import (
 // store.ReviewRoundScope: an empty-scope or pre-scope round reads as full with
 // no baseline.
 type taskReviewSeatMetadata struct {
-	ReviewRound      int    `json:"review_round"`
-	SeatCount        int    `json:"seat_count"`
-	SeatCountSource  string `json:"seat_count_source"`
-	MinimumSeatCount int    `json:"minimum_seat_count"`
-	PlannedSeatCount *int   `json:"planned_seat_count,omitempty"`
-	CarriedFromRound *int   `json:"carried_from_round,omitempty"`
-	Superseded       bool   `json:"superseded,omitempty"`
-	ReviewScope      string `json:"review_scope"`
-	BaselineSHA      string `json:"baseline_sha"`
+	ReviewRound      int                        `json:"review_round"`
+	SeatCount        int                        `json:"seat_count"`
+	SeatCountSource  string                     `json:"seat_count_source"`
+	MinimumSeatCount int                        `json:"minimum_seat_count"`
+	PlannedSeatCount *int                       `json:"planned_seat_count,omitempty"`
+	CarriedFromRound *int                       `json:"carried_from_round,omitempty"`
+	CarriedSeats     []core.CarriedSeatApproval `json:"carried_seats,omitempty"`
+	Superseded       bool                       `json:"superseded,omitempty"`
+	ReviewScope      string                     `json:"review_scope"`
+	BaselineSHA      string                     `json:"baseline_sha"`
 }
 
 // taskReviewRoundSeats keys seat metadata by positive review round and, for
@@ -184,6 +185,9 @@ func projectReviewRoundSeats(minimum int, planned *int, orders []core.WorkOrder,
 		entry.ReviewScope, entry.BaselineSHA = store.ReviewRoundScope(members)
 		if record, ok := recorded[round]; ok {
 			entry.SeatCount, entry.SeatCountSource, entry.MinimumSeatCount = record.SeatCount, record.SeatCountSource, record.MinimumSeatCount
+			if len(record.CarriedSeats) > 0 {
+				entry.CarriedSeats = append([]core.CarriedSeatApproval(nil), record.CarriedSeats...)
+			}
 		} else {
 			entry.SeatCount, entry.SeatCountSource, entry.MinimumSeatCount = live[round], store.ReviewSeatSourceMinimum, minimum
 		}

@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -23,7 +24,7 @@ func (s *Store) ListReviewRoundSeats(ctx context.Context, taskID string) ([]stor
 }
 
 func reviewRoundSeatsTx(ctx context.Context, q boundaryQuerier, workspaceID, taskID string) ([]store.ReviewRoundSeats, error) {
-	rows, err := q.Query(ctx, `SELECT task_id,review_round,seat_count,seat_count_source,minimum_seat_count,implementation_work_order_id,created_at
+	rows, err := q.Query(ctx, `SELECT task_id,review_round,seat_count,seat_count_source,minimum_seat_count,implementation_work_order_id,carried_seats,created_at
 		FROM review_round_seats WHERE workspace_id=$1 AND task_id=$2 ORDER BY review_round`, workspaceID, taskID)
 	if err != nil {
 		return nil, err
@@ -32,8 +33,14 @@ func reviewRoundSeatsTx(ctx context.Context, q boundaryQuerier, workspaceID, tas
 	records := []store.ReviewRoundSeats{}
 	for rows.Next() {
 		var record store.ReviewRoundSeats
-		if err = rows.Scan(&record.TaskID, &record.ReviewRound, &record.SeatCount, &record.SeatCountSource, &record.MinimumSeatCount, &record.ImplementationWorkOrderID, &record.CreatedAt); err != nil {
+		var carriedJSON []byte
+		if err = rows.Scan(&record.TaskID, &record.ReviewRound, &record.SeatCount, &record.SeatCountSource, &record.MinimumSeatCount, &record.ImplementationWorkOrderID, &carriedJSON, &record.CreatedAt); err != nil {
 			return nil, err
+		}
+		if len(carriedJSON) > 0 {
+			if err = json.Unmarshal(carriedJSON, &record.CarriedSeats); err != nil {
+				return nil, err
+			}
 		}
 		record.CreatedAt = record.CreatedAt.UTC()
 		records = append(records, record)
@@ -61,7 +68,7 @@ func approvedPlannedSeatsTx(ctx context.Context, q boundaryQuerier, workspaceID,
 
 // checkReviewRoundSeatsTx revalidates caller-resolved seats against the
 // stored setup, approved plan count, and records read in the transaction.
-func checkReviewRoundSeatsTx(ctx context.Context, q boundaryQuerier, workspaceID string, task core.Task, seats store.ReviewRoundSeatResolution, orderCount int) error {
+func checkReviewRoundSeatsTx(ctx context.Context, q boundaryQuerier, workspaceID string, task core.Task, seats store.ReviewRoundSeatResolution, orders []core.WorkOrder) error {
 	planned, err := approvedPlannedSeatsTx(ctx, q, workspaceID, task.ID)
 	if err != nil {
 		return err
@@ -78,15 +85,103 @@ func checkReviewRoundSeatsTx(ctx context.Context, q boundaryQuerier, workspaceID
 		}
 		risk = store.RiskSeatCount(task, ratings)
 	}
-	return store.CheckReviewRoundSeats(seats, task.SetupContract, planned, risk, records, orderCount)
+	if err := store.CheckReviewRoundSeats(seats, task.SetupContract, planned, risk, records, len(orders)); err != nil {
+		return err
+	}
+	if len(seats.CarriedSeats) > 0 {
+		coverage, err := listSeatApprovalCoverageTx(ctx, q, workspaceID, task.ID)
+		if err != nil {
+			return err
+		}
+		if err := store.CheckReviewRoundCarriedSeats(seats, orders, coverage); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func insertReviewRoundSeatsTx(ctx context.Context, q boundaryQuerier, workspaceID string, record store.ReviewRoundSeats) error {
 	if err := record.Validate(); err != nil {
 		return err
 	}
-	_, err := q.Exec(ctx, `INSERT INTO review_round_seats (workspace_id,task_id,review_round,seat_count,seat_count_source,minimum_seat_count,implementation_work_order_id,created_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, workspaceID, record.TaskID, record.ReviewRound, record.SeatCount, record.SeatCountSource, record.MinimumSeatCount, record.ImplementationWorkOrderID, record.CreatedAt)
+	carried := record.CarriedSeats
+	if carried == nil {
+		carried = []core.CarriedSeatApproval{}
+	}
+	_, err := q.Exec(ctx, `INSERT INTO review_round_seats (workspace_id,task_id,review_round,seat_count,seat_count_source,minimum_seat_count,implementation_work_order_id,carried_seats,created_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`, workspaceID, record.TaskID, record.ReviewRound, record.SeatCount, record.SeatCountSource, record.MinimumSeatCount, record.ImplementationWorkOrderID, core.JSONPayload(carried), record.CreatedAt)
+	return err
+}
+
+// ListSeatApprovalCoverage returns per-seat approval coverage rows for a task.
+func (s *Store) ListSeatApprovalCoverage(ctx context.Context, taskID string) ([]core.SeatApprovalCoverage, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "ListSeatApprovalCoverage")
+	return listSeatApprovalCoverageTx(ctx, s.boundary, workspace(ctx), taskID)
+}
+
+func listSeatApprovalCoverageTx(ctx context.Context, q boundaryQuerier, workspaceID, taskID string) ([]core.SeatApprovalCoverage, error) {
+	rows, err := q.Query(ctx, `SELECT workspace_id,task_id,seat_index,review_round,approved_head_sha,covered_paths,review_work_order_id,updated_at
+		FROM review_seat_coverage WHERE workspace_id=$1 AND task_id=$2 ORDER BY seat_index`, workspaceID, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []core.SeatApprovalCoverage{}
+	for rows.Next() {
+		var cov core.SeatApprovalCoverage
+		var pathsJSON []byte
+		if err = rows.Scan(&cov.WorkspaceID, &cov.TaskID, &cov.SeatIndex, &cov.ReviewRound, &cov.ApprovedHeadSHA, &pathsJSON, &cov.ReviewWorkOrderID, &cov.UpdatedAt); err != nil {
+			return nil, err
+		}
+		if len(pathsJSON) > 0 {
+			if err = json.Unmarshal(pathsJSON, &cov.CoveredPaths); err != nil {
+				return nil, err
+			}
+		}
+		cov.UpdatedAt = cov.UpdatedAt.UTC()
+		out = append(out, cov)
+	}
+	return out, rows.Err()
+}
+
+func upsertSeatApprovalCoverageTx(ctx context.Context, q boundaryQuerier, workspaceID string, cov core.SeatApprovalCoverage, isDelta bool) error {
+	var existingPaths []string
+	if isDelta {
+		var raw []byte
+		err := q.QueryRow(ctx, `SELECT covered_paths FROM review_seat_coverage WHERE workspace_id=$1 AND task_id=$2 AND seat_index=$3`,
+			workspaceID, cov.TaskID, cov.SeatIndex).Scan(&raw)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		if len(raw) > 0 {
+			if err := json.Unmarshal(raw, &existingPaths); err != nil {
+				return err
+			}
+		}
+	}
+	merged := store.MergeCoveredPaths(existingPaths, cov.CoveredPaths)
+	if merged == nil {
+		merged = []string{}
+	}
+	_, err := q.Exec(ctx, `INSERT INTO review_seat_coverage (workspace_id,task_id,seat_index,review_round,approved_head_sha,covered_paths,review_work_order_id,updated_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+		ON CONFLICT (workspace_id,task_id,seat_index) DO UPDATE SET
+			review_round=EXCLUDED.review_round,
+			approved_head_sha=EXCLUDED.approved_head_sha,
+			covered_paths=EXCLUDED.covered_paths,
+			review_work_order_id=EXCLUDED.review_work_order_id,
+			updated_at=EXCLUDED.updated_at`,
+		workspaceID, cov.TaskID, cov.SeatIndex, cov.ReviewRound, cov.ApprovedHeadSHA, core.JSONPayload(merged), cov.ReviewWorkOrderID, cov.UpdatedAt.UTC())
+	return err
+}
+
+func deleteSeatApprovalCoverageTx(ctx context.Context, q boundaryQuerier, workspaceID, taskID string, seatIndex int) error {
+	_, err := q.Exec(ctx, `DELETE FROM review_seat_coverage WHERE workspace_id=$1 AND task_id=$2 AND seat_index=$3`, workspaceID, taskID, seatIndex)
+	return err
+}
+
+func clearSeatApprovalCoverageTx(ctx context.Context, q boundaryQuerier, workspaceID, taskID string) error {
+	_, err := q.Exec(ctx, `DELETE FROM review_seat_coverage WHERE workspace_id=$1 AND task_id=$2`, workspaceID, taskID)
 	return err
 }
 
