@@ -1541,10 +1541,14 @@ func (s *Server) reviewTask(w http.ResponseWriter, r *http.Request) {
 				writePlanRiskRatingOpen(w, riskOpen)
 			case errors.Is(err, store.ErrApproveWithoutReview):
 				writeApproveWithoutReview(w)
-			case errors.As(err, &invalidTransition), errors.Is(err, dispatch.ErrReviewedHeadUnavailable), errors.As(err, &notReady):
+			case errors.As(err, &notReady), errors.Is(err, dispatch.ErrReviewedHeadUnavailable):
 				// An approve at the merge gate on a moved head started the
 				// review of the new commits and recorded nothing
-				// (req-review-gates-evidence AC-4.7).
+				// (req-review-gates-evidence AC-4.7). The refusal names the
+				// readiness cause and its next step (req-refusal-next-step
+				// AC-1.1; DEC-184(2)).
+				writeMergeRouteError(w, r, err, task.ID, dispatch.MergeActApprove)
+			case errors.As(err, &invalidTransition):
 				http.Error(w, err.Error(), http.StatusConflict)
 			case github.ErrorCategory(err) != "" && !errors.Is(err, store.ErrBackendOperation):
 				// A forge failure keeps its answer and its remedy.
@@ -1655,7 +1659,7 @@ func (s *Server) mergeTask(w http.ResponseWriter, r *http.Request) {
 			s.writeRiskApprovalPending(w, r, id, pending)
 			return
 		}
-		writeMergeRouteError(w, r, err)
+		writeMergeRouteError(w, r, err, id, dispatch.MergeActMerge)
 		return
 	}
 	updated, err := s.Store.GetTask(r.Context(), id)
@@ -1664,7 +1668,7 @@ func (s *Server) mergeTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if updated.State != core.TaskMerged {
-		http.Error(w, "merge was not confirmed by the forge", http.StatusConflict)
+		writeActionRefusal(w, http.StatusConflict, dispatch.MergeNotConfirmedRefusal(id))
 		return
 	}
 	s.writeTaskJSON(w, r, http.StatusOK, updated)
@@ -1699,16 +1703,18 @@ func (s *Server) mergeTaskAtGate(w http.ResponseWriter, r *http.Request, task co
 		s.writeRiskApprovalPending(w, r, task.ID, pending)
 		return
 	case errors.As(err, &notReady):
-		writeJSON(w, http.StatusConflict, map[string]string{"error": notReady.Error(), "readiness": notReady.State})
+		// The refusal keeps the readiness state beside the shared body
+		// (req-refusal-next-step AC-1.1; DEC-64(2,3)).
+		writeGateNotReady(w, dispatch.GateNotReadyRefusal(notReady, task.ID, dispatch.MergeActMerge), notReady.State)
 		return
 	case errors.Is(err, dispatch.ErrGateMergeUnconfirmed):
-		http.Error(w, "merge was not confirmed by the forge", http.StatusConflict)
+		writeActionRefusal(w, http.StatusConflict, dispatch.MergeNotConfirmedRefusal(task.ID))
 		return
 	case err != nil:
-		writeMergeRouteError(w, r, err)
+		writeMergeRouteError(w, r, err, task.ID, dispatch.MergeActMerge)
 		return
 	case updated.State != core.TaskMerged:
-		http.Error(w, "merge was not confirmed by the forge", http.StatusConflict)
+		writeActionRefusal(w, http.StatusConflict, dispatch.MergeNotConfirmedRefusal(task.ID))
 		return
 	}
 	s.mergeReadiness.forget(r.Context(), task.ID)
@@ -1736,7 +1742,7 @@ func (s *Server) fixMergeConflict(w http.ResponseWriter, r *http.Request) {
 		if errors.As(err, &fixRecorded) {
 			s.participate(r.Context(), task.Workspace, task.ID)
 		}
-		writeMergeRouteError(w, r, err)
+		writeMergeRouteError(w, r, err, task.ID, dispatch.MergeActConflictFix)
 		return
 	}
 	// Fixing a merge conflict is the person's participation in the task
@@ -1749,9 +1755,18 @@ func (s *Server) fixMergeConflict(w http.ResponseWriter, r *http.Request) {
 // failure keeps 409 and its remedy, and a store failure answers the generic 500
 // (DEC-105(1); req-delivery-and-forge AC-1.4, AC-1.8). A typed refusal answers
 // the shared refusal body with 409 (DEC-184(2)).
-func writeMergeRouteError(w http.ResponseWriter, r *http.Request, err error) {
+func writeMergeRouteError(w http.ResponseWriter, r *http.Request, err error, taskID string, act dispatch.MergeAct) {
 	if dispatch.MergeRouteRefusal(err) {
 		if writeTypedRefusal(w, err, http.StatusConflict) {
+			return
+		}
+		if refusal := dispatch.MergeRouteRefusalFor(err, taskID, act); refusal != nil {
+			var notReady *dispatch.ErrGateMergeNotReady
+			if errors.As(err, &notReady) {
+				writeGateNotReady(w, refusal, notReady.State)
+				return
+			}
+			writeActionRefusal(w, http.StatusConflict, refusal)
 			return
 		}
 		http.Error(w, err.Error(), http.StatusConflict)

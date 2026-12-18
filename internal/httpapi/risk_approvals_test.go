@@ -237,7 +237,10 @@ func TestApprovalsRouteOnAMovedHeadStartsTheReview(t *testing.T) {
 	f := approvalHTTPFixture(t)
 	f.forge.HeadSHA, f.forge.BaseSHA = "moved-head", "base"
 	response := f.post("operator-token", "risk-approve", "/approvals", `{"head_sha":"`+approvalHead+`"}`)
-	want := `{"error":"approval_not_recorded","message":"` + dispatch.GateRefreshStartedMessage + `","readiness":"STALE"}`
+	// The answer keeps the public code and the readiness state, and names
+	// Conveyor's review of the new commits as the next step
+	// (req-refusal-next-step AC-1.1; req-review-gates-evidence AC-4.7).
+	want := `{"error":"approval_not_recorded","message":"` + dispatch.GateRefreshStartedMessage + `","unchanged":"Conveyor recorded no approval and did not merge.","next_step":{"actor":"factory","text":"Conveyor reviews the new commits and brings the merge card back after the review passes."},"readiness":"STALE"}`
 	if response.Code != http.StatusConflict || strings.TrimSpace(response.Body) != want {
 		t.Fatalf("status=%d body=%s", response.Code, response.Body)
 	}

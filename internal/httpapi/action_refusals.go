@@ -90,3 +90,15 @@ func recoverCommand(taskID string) string {
 	}
 	return "conveyor task recover " + taskID
 }
+
+// writeGateNotReady answers a merge gate refusal with 409, the shared body,
+// and the readiness state at the top level, as the gate answered before the
+// refusal had a shape (DEC-64(2,3); req-refusal-next-step AC-1.1).
+func writeGateNotReady(w http.ResponseWriter, refusal *core.Refusal, readiness string) {
+	body := struct {
+		core.RefusalBody
+		Readiness string `json:"readiness"`
+	}{refusal.Body(), readiness}
+	w.Header().Set(refusalErrorCodeHeader, refusal.Code)
+	writeJSON(w, http.StatusConflict, body)
+}

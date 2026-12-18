@@ -394,11 +394,11 @@ func TestMergeRoutesKeepRefusalsAndForgeRemedies(t *testing.T) {
 		{"permission", github.PermissionError(errors.New(remedy)), remedy},
 		{"categorized request", github.CategorizeError(errors.New("connection reset")), "connection reset"},
 		{"marked remedy", store.Refusef("no pull request found for branch b; push it"), "push it"},
-		{"conflict fix pending", fmt.Errorf("%w: work order o is queued", dispatch.ErrConflictFixPending), "conflict fix pending"},
-		{"readiness pending", fmt.Errorf("pull request r#1 %w", dispatch.ErrMergeReadinessPending), "readiness"},
+		{"conflict fix pending", fmt.Errorf("%w: work order o is queued", dispatch.ErrConflictFixPending), dispatch.MergeFixPendingCode},
+		{"readiness pending", fmt.Errorf("pull request r#1 %w", dispatch.ErrMergeReadinessPending), dispatch.MergeReadinessPendingCode},
 		{"invalid transition", &core.ErrInvalidTransition{Space: core.TaskLifecycle, From: "merged", Command: "c"}, "invalid"},
-		{"not conflicting", fmt.Errorf("%w (MERGEABLE)", dispatch.ErrPullRequestNotConflicting), "not conflicting (MERGEABLE)"},
-		{"blocked by recovery", dispatch.ErrConflictFixNotDispatched, "not dispatched"},
+		{"not conflicting", fmt.Errorf("%w (MERGEABLE)", dispatch.ErrPullRequestNotConflicting), dispatch.MergeNotConflictingCode},
+		{"blocked by recovery", dispatch.ErrConflictFixNotDispatched, dispatch.MergeFixNotDispatchedCode},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server, base := failureClassesFixture(t)
@@ -424,7 +424,7 @@ func TestFixMergeConflictRefusesEmptyOrder(t *testing.T) {
 		return core.WorkOrder{}, dispatch.ErrConflictFixNotDispatched
 	}
 	response := failureRequest(t, server, http.MethodPost, "/v1/tasks/failure-task/merge-conflict-fix", "")
-	if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), "interrupted review recovery") {
+	if response.Code != http.StatusConflict || response.Header().Get(refusalErrorCodeHeader) != dispatch.MergeFixNotDispatchedCode || !strings.Contains(response.Body.String(), "Conveyor did not start a conflict fix.") {
 		t.Fatalf("status=%d body=%q", response.Code, response.Body.String())
 	}
 }
@@ -597,7 +597,7 @@ func TestInterventionRoutesClassifyFailures(t *testing.T) {
 	}{
 		{"review marked refusal", "/v1/tasks/failure-gate/review", review, store.Refusef("work order o was superseded"), http.StatusConflict, "superseded"},
 		{"review invalid transition", "/v1/tasks/failure-gate/review", review, &core.ErrInvalidTransition{Space: core.TaskLifecycle, From: "closed", Command: "c"}, http.StatusConflict, "invalid"},
-		{"review head unavailable", "/v1/tasks/failure-gate/review", review, dispatch.ErrReviewedHeadUnavailable, http.StatusConflict, "unavailable"},
+		{"review head unavailable", "/v1/tasks/failure-gate/review", review, dispatch.ErrReviewedHeadUnavailable, http.StatusConflict, dispatch.MergeHeadMissingCode},
 		{"review forge failure", "/v1/tasks/failure-gate/review", review, github.PermissionError(errors.New(remedy)), http.StatusInternalServerError, remedy},
 		{"review store failure", "/v1/tasks/failure-gate/review", review, errors.New(failingStoreDriverText), http.StatusInternalServerError, "internal server error"},
 		{"review marked backend failure", "/v1/tasks/failure-gate/review", review, store.Refuse(backend), http.StatusInternalServerError, "internal server error"},

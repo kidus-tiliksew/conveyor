@@ -191,7 +191,7 @@ func TestRefusalWriters(t *testing.T) {
 			return http.StatusConflict
 		},
 		"writeMergeRouteError": func(w http.ResponseWriter, r *http.Request, err error) int {
-			writeMergeRouteError(w, r, err)
+			writeMergeRouteError(w, r, err, "task-1", dispatch.MergeActMerge)
 			return http.StatusConflict
 		},
 	}
@@ -245,12 +245,18 @@ func TestUnconvertedErrorsAnswerAsBefore(t *testing.T) {
 			writeOperationError(w, r, err, http.StatusConflict)
 		}},
 		{"tool refusal", plainRefusal.Error() + "\n", "text/plain; charset=utf-8", http.StatusConflict, plainRefusal, writeWorkOrderToolError},
-		{"merge refusal", "merge readiness is still pending\n", "text/plain; charset=utf-8", http.StatusConflict, dispatch.ErrMergeReadinessPending, writeMergeRouteError},
+		// A merge refusal that no merge cause names keeps its plain answer;
+		// readiness pending now has its typed refusal (261218-075ca4).
+		{"merge refusal", store.ErrDispatchJobConflict.Error() + "\n", "text/plain; charset=utf-8", http.StatusConflict, store.ErrDispatchJobConflict, func(w http.ResponseWriter, r *http.Request, err error) {
+			writeMergeRouteError(w, r, err, "task-1", dispatch.MergeActMerge)
+		}},
 		{"masked refusal", "", "", 0, maskedRefusal{refusal}, nil},
 		{"store failure over a refusal", "internal server error\n", "text/plain; charset=utf-8", http.StatusInternalServerError, core.NewRefusal(store.ErrBackendOperation, "c", "M.", "U.", nil), func(w http.ResponseWriter, r *http.Request, err error) {
 			writeOperationError(w, r, err, http.StatusConflict)
 		}},
-		{"untyped error", "internal server error\n", "text/plain; charset=utf-8", http.StatusInternalServerError, errors.New("driver detail"), writeMergeRouteError},
+		{"untyped error", "internal server error\n", "text/plain; charset=utf-8", http.StatusInternalServerError, errors.New("driver detail"), func(w http.ResponseWriter, r *http.Request, err error) {
+			writeMergeRouteError(w, r, err, "task-1", dispatch.MergeActMerge)
+		}},
 		{"workspace not visible", "", "", http.StatusNotFound, fmt.Errorf("x: %w", errWorkspaceNotVisible), writeWorkOrderToolError},
 		{"invalid argument", "missing session_id\n", "text/plain; charset=utf-8", http.StatusBadRequest, invalidToolArgument(errors.New("missing session_id")), writeWorkOrderToolError},
 		{"seat floor", "", "application/json", http.StatusUnprocessableEntity, &workorder.ReviewSeatsBelowFloorError{ReviewSeats: 1, SeatFloor: 2, MinimumSeatCount: 2, PlannedSeatCount: 0}, writeWorkOrderToolError},

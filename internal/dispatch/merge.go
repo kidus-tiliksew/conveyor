@@ -1229,14 +1229,14 @@ func (d *Dispatcher) mergeApprovedTaskLocked(ctx context.Context, task core.Task
 	}
 	if current.State != core.TaskApproved {
 		if (current.State != core.TaskQueued && current.State != core.TaskRunning) || current.MergeApproval {
-			return ineligibleMerge(fmt.Errorf("task %s is not approved for merge", task.ID))
+			return notApprovedRefusal(ineligibleMerge(fmt.Errorf("task %s is not approved for merge", task.ID)), task.ID)
 		}
 		recoverable, evidenceErr := d.hasRecoverableApprovedReview(ctx, current)
 		if evidenceErr != nil {
 			return evidenceErr
 		}
 		if !recoverable {
-			return ineligibleMerge(fmt.Errorf("task %s has no accepted review evidence for merge recovery", task.ID))
+			return noReviewRefusal(ineligibleMerge(fmt.Errorf("task %s has no accepted review evidence for merge recovery", task.ID)), task.ID)
 		}
 	}
 	author := core.ForgeAuthoringIdentity{Class: core.ForgeAuthorWorkspace}
@@ -1516,7 +1516,7 @@ func (d *Dispatcher) updateBehindCrateBranchLocked(ctx context.Context, task cor
 	if !crate {
 		return false, nil
 	}
-	pending := fmt.Errorf("pull request %s#%d is behind crate branch %s, and GitHub accepted a request to update it: %w", githubRepo, pr.Number, task.BaseBranch, ErrMergeReadinessPending)
+	pending := crateUpdatePendingRefusal(fmt.Errorf("pull request %s#%d is behind crate branch %s, and GitHub accepted a request to update it: %w", githubRepo, pr.Number, task.BaseBranch, ErrMergeReadinessPending))
 	key := branchUpdateKey{workspace: task.Workspace, taskID: task.ID, headSHA: pr.HeadSHA}
 	now := time.Now()
 	if d.Now != nil {
@@ -2014,9 +2014,9 @@ func ineligibleMerge(err error) error {
 // recordIneligibleMerge records a definitive refusal as merge.failed and
 // marks it ineligible; a failed record stays a retryable store failure.
 func (d *Dispatcher) recordIneligibleMerge(ctx context.Context, task core.Task, reason string, mergeErr error, author core.ForgeAuthoringIdentity) error {
-	err := d.recordMergeFailureWithAuthor(ctx, task, reason, mergeErr, author)
+	err := d.recordMergeFailureEvent(ctx, task, reason, mergeErr, author)
 	if err == mergeErr {
-		return ineligibleMerge(err)
+		return mergeFailureRefusal(reason, task.ID, ineligibleMerge(err))
 	}
 	return err
 }
@@ -2064,6 +2064,19 @@ func (d *Dispatcher) confirmTaskMergedWith(ctx context.Context, taskID string, f
 }
 
 func (d *Dispatcher) recordMergeFailureWithAuthor(ctx context.Context, task core.Task, reason string, mergeErr error, author core.ForgeAuthoringIdentity) error {
+	err := d.recordMergeFailureEvent(ctx, task, reason, mergeErr, author)
+	if err == mergeErr {
+		// The failure is recorded: a refusal gets its typed shape by the
+		// recorded reason, and the event keeps the earlier text
+		// (req-refusal-next-step AC-1.1, AC-1.3).
+		return mergeFailureRefusal(reason, task.ID, err)
+	}
+	return err
+}
+
+// recordMergeFailureEvent appends merge.failed with mergeErr's text and
+// returns mergeErr, or the failed write joined to it.
+func (d *Dispatcher) recordMergeFailureEvent(ctx context.Context, task core.Task, reason string, mergeErr error, author core.ForgeAuthoringIdentity) error {
 	payload := map[string]any{"reason_code": reason, "error": mergeErr.Error()}
 	if category := github.ErrorCategory(mergeErr); category != "" {
 		payload["forge_error_category"] = category

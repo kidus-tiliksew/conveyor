@@ -2497,7 +2497,7 @@ func TestReviewApprovalWithoutReviewedHeadConflictsBeforeIntervention(t *testing
 	request.Header.Set("Authorization", "Bearer token")
 	response := httptest.NewRecorder()
 	s.Handler().ServeHTTP(response, request)
-	if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), "reviewed head SHA is unavailable") {
+	if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), dispatch.MergeHeadMissingCode) {
 		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
 	}
 	current, err := st.GetTask(ctx, task.ID)
@@ -2689,7 +2689,7 @@ func TestMergeTaskDoesNotReportUnconfirmedSuccess(t *testing.T) {
 	request.Header.Set("Authorization", "Bearer token")
 	response := httptest.NewRecorder()
 	s.Handler().ServeHTTP(response, request)
-	if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), "not confirmed") {
+	if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), dispatch.MergeUnconfirmedCode) {
 		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
 	}
 }

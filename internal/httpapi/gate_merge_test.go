@@ -39,14 +39,23 @@ func TestMergeTaskAtGateRoutesToGateMerge(t *testing.T) {
 		wantBody   string
 	}{
 		{name: "merged", wantStatus: http.StatusOK, wantBody: `"merged"`},
-		{name: "not ready", answer: &dispatch.ErrGateMergeNotReady{State: "STALE"}, wantStatus: http.StatusConflict, wantBody: `"readiness":"STALE"`},
+		// Each readiness state answers the shared refusal body with its own
+		// code and next step, and keeps the readiness state at the top level
+		// (req-refusal-next-step AC-1.1, AC-1.3; DEC-64(2,3)).
+		{name: "not ready", answer: &dispatch.ErrGateMergeNotReady{State: "STALE"}, wantStatus: http.StatusConflict,
+			wantBody: `{"error":"merge_head_changed","message":"New commits need review. Conveyor will review them and bring this card back when they pass.","unchanged":"Conveyor did not merge the pull request.","next_step":{"actor":"factory","text":"Conveyor reviews the new commits and brings the merge card back after the review passes."},"readiness":"STALE"}`},
 		// A moved head started the review of the new commits
 		// (req-review-gates-evidence AC-4.7; DEC-185(3)).
 		{name: "review started", answer: &dispatch.ErrGateMergeNotReady{State: "STALE", Refresh: dispatch.GateRefreshStarted}, wantStatus: http.StatusConflict,
-			wantBody: `{"error":"The pull request changed. Conveyor started reviewing the new commits. The merge card will return after review passes.","readiness":"STALE"}`},
+			wantBody: `{"error":"merge_review_started","message":"The pull request changed. Conveyor started reviewing the new commits. The merge card will return after review passes.","unchanged":"Conveyor recorded no approval and did not merge.","next_step":{"actor":"factory","text":"Conveyor reviews the new commits and brings the merge card back after the review passes."},"readiness":"STALE"}`},
 		{name: "reviewed head updated", answer: &dispatch.ErrGateMergeNotReady{State: "STALE", Refresh: dispatch.GateRefreshSkipped}, wantStatus: http.StatusConflict,
-			wantBody: `{"error":"The pull request changed. Conveyor updated the reviewed head without another review. Check the merge card again.","readiness":"STALE"}`},
-		{name: "unconfirmed", answer: dispatch.ErrGateMergeUnconfirmed, wantStatus: http.StatusConflict, wantBody: "not confirmed"},
+			wantBody: `{"error":"merge_review_updated","message":"The pull request changed. Conveyor updated the reviewed head without another review. Check the merge card again.","unchanged":"Conveyor recorded no approval and did not merge.","next_step":{"actor":"operator","text":"There is no action to take here. Check the task status.","tool":"get_task_status({\"task_id\":\"gate\"})","command":"conveyor task status gate"},"readiness":"STALE"}`},
+		{name: "conflicting", answer: &dispatch.ErrGateMergeNotReady{State: "CONFLICTING"}, wantStatus: http.StatusConflict,
+			wantBody: `{"error":"merge_conflicting","message":"The pull request has a merge conflict with its base branch.","unchanged":"Conveyor did not merge the pull request.","next_step":{"actor":"operator","text":"Request changes on the task, so that an agent resolves the conflict.","command":"conveyor task request-changes gate -f \u003cfeedback\u003e"},"readiness":"CONFLICTING"}`},
+		{name: "unknown", answer: &dispatch.ErrGateMergeNotReady{State: "UNKNOWN"}, wantStatus: http.StatusConflict, wantBody: `"error":"merge_readiness_unknown"`},
+		{name: "unknown fix pending", answer: &dispatch.ErrGateMergeNotReady{State: "UNKNOWN", Cause: dispatch.GateUnknownFixPending}, wantStatus: http.StatusConflict, wantBody: `"error":"merge_fix_pending"`},
+		{name: "merged head mismatch", answer: &dispatch.ErrGateMergeNotReady{State: "MERGED_HEAD_MISMATCH"}, wantStatus: http.StatusConflict, wantBody: `"error":"merge_merged_head_mismatch","message":"GitHub merged the pull request at a commit that is not the reviewed commit.","unchanged":"Conveyor did not record the merge."`},
+		{name: "unconfirmed", answer: dispatch.ErrGateMergeUnconfirmed, wantStatus: http.StatusConflict, wantBody: `"error":"merge_unconfirmed"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := gateMergeServer(t)
@@ -172,7 +181,7 @@ func TestApproveAtGateOnAMovedHeadAnswersTheStartedReview(t *testing.T) {
 	request.Header.Set("Authorization", "Bearer token")
 	response := httptest.NewRecorder()
 	s.Handler().ServeHTTP(response, request)
-	if response.Code != http.StatusConflict || strings.TrimSpace(response.Body.String()) != dispatch.GateRefreshStartedMessage {
+	if body, ok := core.ParseRefusalBody(response.Body.Bytes()); response.Code != http.StatusConflict || !ok || body.Error != dispatch.MergeReviewStartedCode || body.Message != dispatch.GateRefreshStartedMessage || body.NextStep.Actor != core.RefusalFactory {
 		t.Fatalf("status=%d body=%q", response.Code, response.Body.String())
 	}
 	items, err := s.Store.ListInterventions(store.WithActor(context.Background(), store.SystemActor()), "gate")

@@ -26,9 +26,14 @@ import (
 // the review of the new commits, or moved the reviewed head under a frozen
 // refresh scope none (req-review-gates-evidence AC-4.7; DEC-185(3)). An
 // empty Refresh started nothing.
+//
+// Cause names what made an UNKNOWN readiness unknown when the act knows it, so
+// its refusal states that cause (req-refusal-next-step AC-1.3). It changes no
+// readiness state and no peek.
 type ErrGateMergeNotReady struct {
 	State   string
 	Refresh GateRefreshOutcome
+	Cause   GateUnknownCause
 }
 
 func (e *ErrGateMergeNotReady) Error() string {
@@ -159,6 +164,23 @@ func (d *Dispatcher) MergeAtGate(ctx context.Context, task core.Task, actor core
 	return out, err
 }
 
+// gateUnknownCause names what made a readiness peek UNKNOWN, by the peek's
+// own conditions: an open conflict fix, or a reviewed or pull request head
+// that Conveyor does not know. It returns empty for any other state and for
+// the forge's own unknown answer. A failed read names no cause.
+func (d *Dispatcher) gateUnknownCause(ctx context.Context, task core.Task, pr github.PullRequest, state string) GateUnknownCause {
+	if state != "UNKNOWN" {
+		return ""
+	}
+	if _, active, err := d.activeImplementationWorkOrder(ctx, task.ID, "merge-conflict"); err == nil && active {
+		return GateUnknownFixPending
+	}
+	if d.gateReviewedHead(ctx, task) == "" || pr.HeadSHA == "" {
+		return GateUnknownHeadMissing
+	}
+	return ""
+}
+
 func (d *Dispatcher) mergeAtGateLocked(ctx context.Context, taskID string, actor core.Actor) (core.Task, error) {
 	current, err := d.Store.GetTask(ctx, taskID)
 	if err != nil {
@@ -181,12 +203,12 @@ func (d *Dispatcher) mergeAtGateLocked(ctx context.Context, taskID string, actor
 	}
 	repo, ok := cfg.Repo(current.Repo)
 	if !ok || strings.TrimSpace(repo.GitHub) == "" {
-		return core.Task{}, &ErrGateMergeNotReady{State: "UNKNOWN"}
+		return core.Task{}, &ErrGateMergeNotReady{State: "UNKNOWN", Cause: GateUnknownRepoUnavailable}
 	}
 	pr, err := d.readPullRequestMergeability(ctx, repo.GitHub, current.Branch)
 	if err != nil {
 		log.Printf("gate merge readiness for %s: %v", current.ID, err)
-		return core.Task{}, &ErrGateMergeNotReady{State: "UNKNOWN"}
+		return core.Task{}, &ErrGateMergeNotReady{State: "UNKNOWN", Cause: GateUnknownPRUnreadable}
 	}
 	if pr.Merged {
 		return d.reconcileGateMergedLocked(ctx, current, repo.GitHub, pr)
@@ -202,7 +224,7 @@ func (d *Dispatcher) mergeAtGateLocked(ctx context.Context, taskID string, actor
 		return core.Task{}, err
 	}
 	if state != "MERGEABLE" {
-		return core.Task{}, &ErrGateMergeNotReady{State: state}
+		return core.Task{}, &ErrGateMergeNotReady{State: state, Cause: d.gateUnknownCause(ctx, current, pr, state)}
 	}
 	// An enforcing task counts approvals after the readiness peek: a merge
 	// short of the required number records the person's approval and lands
@@ -270,7 +292,7 @@ func (d *Dispatcher) mergeAtGateLocked(ctx context.Context, taskID string, actor
 func (d *Dispatcher) reconcileGateMergedLocked(ctx context.Context, current core.Task, githubRepo string, pr github.PullRequest) (core.Task, error) {
 	head, eligible := d.observedMergeExpectedHead(ctx, current)
 	if !eligible || pr.MergeCommitSHA == "" {
-		return core.Task{}, &ErrGateMergeNotReady{State: "UNKNOWN"}
+		return core.Task{}, &ErrGateMergeNotReady{State: "UNKNOWN", Cause: GateUnknownHeadMissing}
 	}
 	matched, err := d.reconcileForgeMergeLocked(ctx, current, githubRepo, pr, head, "merged_outside_conveyor")
 	if err != nil {
@@ -571,14 +593,14 @@ func (d *Dispatcher) refuseApproveOnMovedHeadLocked(ctx context.Context, task co
 	pr, err := d.readPullRequestMergeability(ctx, repo.GitHub, task.Branch)
 	if err != nil {
 		log.Printf("approve readiness for %s: %v", task.ID, err)
-		return &ErrGateMergeNotReady{State: "UNKNOWN"}
+		return &ErrGateMergeNotReady{State: "UNKNOWN", Cause: GateUnknownPRUnreadable}
 	}
 	if pr.Merged {
 		return nil
 	}
 	head := strings.TrimSpace(pr.HeadSHA)
 	if head == "" {
-		return &ErrGateMergeNotReady{State: "UNKNOWN"}
+		return &ErrGateMergeNotReady{State: "UNKNOWN", Cause: GateUnknownHeadMissing}
 	}
 	if err = d.refuseMovedGateHeadLocked(ctx, task, pr); err != nil {
 		return err
@@ -588,7 +610,7 @@ func (d *Dispatcher) refuseApproveOnMovedHeadLocked(ctx context.Context, task co
 	// head. The act answers UNKNOWN, as the merge act's readiness peek does,
 	// and the fix stays in control (req-review-gates-evidence AC-4.7).
 	if d.gateReviewedHead(ctx, task) != head {
-		return &ErrGateMergeNotReady{State: "UNKNOWN"}
+		return &ErrGateMergeNotReady{State: "UNKNOWN", Cause: GateUnknownFixPending}
 	}
 	return nil
 }

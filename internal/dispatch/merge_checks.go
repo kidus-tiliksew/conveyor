@@ -166,7 +166,7 @@ func (d *Dispatcher) applyCheckStatusLocked(ctx context.Context, task core.Task,
 		if err := d.recordCheckHold(ctx, task, head, standing.Hold, nextaction.CheckHoldStuck, append(failed, pending...), ""); err != nil {
 			return "", err
 		}
-		return "", fmt.Errorf("%w: head %s", ErrCheckStatusHeld, head)
+		return "", checkHoldRefusal(fmt.Errorf("%w: head %s", ErrCheckStatusHeld, head), task.ID, true, append(failed, pending...))
 	case len(failed) > 0:
 		if len(pending) > 0 {
 			if err := d.recordPendingDeadline(ctx, task, head, standing, pending); err != nil {
@@ -178,7 +178,7 @@ func (d *Dispatcher) applyCheckStatusLocked(ctx context.Context, task core.Task,
 		if err := d.recordCheckHold(ctx, task, head, standing.Hold, nextaction.CheckHoldFailed, append(failed, pending...), ""); err != nil {
 			return "", err
 		}
-		return "", fmt.Errorf("%w: head %s has failed checks", ErrCheckStatusHeld, head)
+		return "", checkHoldRefusal(fmt.Errorf("%w: head %s has failed checks", ErrCheckStatusHeld, head), task.ID, false, failed)
 	case len(pending) > 0:
 		if err := d.recordPendingDeadline(ctx, task, head, standing, pending); err != nil {
 			return "", err
@@ -186,7 +186,7 @@ func (d *Dispatcher) applyCheckStatusLocked(ctx context.Context, task core.Task,
 		if err := d.clearCheckHold(ctx, task, head, standing.Hold, "pending"); err != nil {
 			return "", err
 		}
-		return "", fmt.Errorf("%w: head %s has pending checks", ErrCheckStatusPending, head)
+		return "", checkPendingRefusal(fmt.Errorf("%w: head %s has pending checks", ErrCheckStatusPending, head))
 	}
 	if err := d.clearCheckDeadline(ctx, task); err != nil {
 		return "", err
@@ -219,7 +219,7 @@ func (d *Dispatcher) applyFailedCheckRead(ctx context.Context, task core.Task, h
 		return err
 	}
 	if !permission {
-		return fmt.Errorf("%w for head %s: %w", ErrCheckStatusUnread, head, readErr)
+		return checkUnreadRefusal(fmt.Errorf("%w for head %s: %w", ErrCheckStatusUnread, head, readErr))
 	}
 	// The hold keeps naming what a standing hold named, so an override still
 	// names each check the last read that found any named.
@@ -230,7 +230,7 @@ func (d *Dispatcher) applyFailedCheckRead(ctx context.Context, task core.Task, h
 	if err := d.recordCheckHold(ctx, task, head, hold, nextaction.CheckHoldPermission, named, checkReadFailure(readErr)); err != nil {
 		return err
 	}
-	return fmt.Errorf("%w: GitHub refused the read of head %s: %w", ErrCheckStatusHeld, head, readErr)
+	return checkPermissionRefusal(fmt.Errorf("%w: GitHub refused the read of head %s: %w", ErrCheckStatusHeld, head, readErr))
 }
 
 // recordUnansweredRead records merge.check_pending and the deadline for a read
