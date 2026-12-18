@@ -121,6 +121,25 @@ func TestDecideAutomaticRecoveryAtPlanGate(t *testing.T) {
 		{"recovery refusal", gated, risk(func(o *core.WorkOrder) {
 			o.RecoveryRefusal, o.NextAutomaticRecoveryAt = "refused", due
 		}), "t-risk-1", policy, AutomaticRecoveryNone, 0},
+		// A risk agent's release with no decision request is recovered as a
+		// plain release is, and the gate stays as it is
+		// (feature-stops-clear-themselves change 1; DEC-185(1)).
+		{"schedules a plain release", gated, risk(func(o *core.WorkOrder) {
+			o.State, o.LastAttemptOutcome, o.LastAttemptID, o.RetrySuppressed = core.WorkOrderQueued, core.WorkOrderOutcomeReleased, "attempt-1", true
+		}), "t-risk-1", policy, AutomaticRecoverySchedule, 1},
+		{"recovers a plain release when due", gated, risk(func(o *core.WorkOrder) {
+			o.State, o.LastAttemptOutcome, o.LastAttemptID, o.RetrySuppressed, o.NextAutomaticRecoveryAt = core.WorkOrderQueued, core.WorkOrderOutcomeReleased, "attempt-1", true, due
+		}), "t-risk-1", policy, AutomaticRecoveryRecover, 1},
+		{"plain release at the bound", gated, risk(func(o *core.WorkOrder) {
+			o.State, o.LastAttemptOutcome, o.LastAttemptID, o.RetrySuppressed, o.NextAutomaticRecoveryAt = core.WorkOrderQueued, core.WorkOrderOutcomeReleased, "attempt-3", true, due
+			o.AutomaticRecoveryCount, o.AutomaticRecoveryWindowStartedAt = 2, now.Add(-time.Hour)
+		}), "t-risk-1", policy, AutomaticRecoveryExhausted, 2},
+		{"plain release under record", planGateTask(riskpolicy.ModeRecord, core.TaskAwaiting, core.GateKindPlanApproval), risk(func(o *core.WorkOrder) {
+			o.State, o.LastAttemptOutcome, o.LastAttemptID, o.RetrySuppressed, o.NextAutomaticRecoveryAt = core.WorkOrderQueued, core.WorkOrderOutcomeReleased, "attempt-1", true, due
+		}), "t-risk-1", policy, AutomaticRecoveryNone, 0},
+		{"plain release of another version's order", gated, risk(func(o *core.WorkOrder) {
+			o.State, o.LastAttemptOutcome, o.LastAttemptID, o.RetrySuppressed, o.NextAutomaticRecoveryAt = core.WorkOrderQueued, core.WorkOrderOutcomeReleased, "attempt-1", true, due
+		}), "t-risk-2", policy, AutomaticRecoveryNone, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := DecideAutomaticRecoveryAtPlanGate(tc.policy, tc.task, tc.order, tc.id, now)
