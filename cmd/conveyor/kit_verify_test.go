@@ -1915,3 +1915,44 @@ func TestKitCheckpointAndLocalRecoveryGuidance(t *testing.T) {
 		}
 	}
 }
+
+// TestKitRPCReadsStructuredRefusalCode: a typed verification refusal names
+// its code in structured content, and the runner prefers it. A reply without
+// structured content keeps the text fallback for the older "<code> at" text
+// and the newer "<code>:" text. A structured code that is not a verification
+// code, or a partial body, falls back to the text. Redaction is unchanged
+// (feature-refusal-next-step change 1; component-verification-runner).
+func TestKitRPCReadsStructuredRefusalCode(t *testing.T) {
+	reply := func(result map[string]any) kitRPC {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": result})
+		}))
+		t.Cleanup(server.Close)
+		return kitRPC{client: &client{base: server.URL, token: "factory-secret-fixture", workspace: "demo"}, order: "order", session: "session", claimToken: "claim-secret-fixture"}
+	}
+	newText := store.VerificationCodeEvidenceTooLarge + ": The batch is too large claim-secret-fixture Field: evidence. Conveyor did not accept this verification request. Next: You: Send a smaller batch."
+	typed := map[string]any{"error": store.VerificationCodeEvidenceTooLarge, "message": "The batch is too large.", "unchanged": "Conveyor did not accept this verification request.",
+		"next_step": map[string]any{"actor": "this_agent", "text": "Send a smaller batch."}, "code": store.VerificationCodeEvidenceTooLarge, "field": "evidence"}
+	content := func(text string) []map[string]string { return []map[string]string{{"type": "text", "text": text}} }
+	for _, tc := range []struct {
+		name   string
+		result map[string]any
+		code   string
+	}{
+		{"structured", map[string]any{"isError": true, "content": content(newText), "structuredContent": typed}, store.VerificationCodeEvidenceTooLarge},
+		{"new text only", map[string]any{"isError": true, "content": content(newText)}, store.VerificationCodeEvidenceTooLarge},
+		{"old text", map[string]any{"isError": true, "content": content(store.VerificationCodeSubjectUnstarted + " at outcome: rule remedy")}, store.VerificationCodeSubjectUnstarted},
+		{"foreign structured code", map[string]any{"isError": true, "content": content(store.VerificationCodeSubjectUnstarted + " at outcome: rule"), "structuredContent": map[string]any{"error": "work_order_already_claimed", "message": "M.", "unchanged": "U.", "next_step": nil}}, store.VerificationCodeSubjectUnstarted},
+		{"partial structured", map[string]any{"isError": true, "content": content("not a code"), "structuredContent": map[string]any{"error": store.VerificationCodeEvidenceTooLarge}}, ""},
+		{"plain text", map[string]any{"isError": true, "content": content("work order not found")}, ""},
+	} {
+		err := reply(tc.result).call(t.Context(), "submit_verification_evidence", map[string]any{}, nil)
+		var refusal *kitRPCRefusal
+		if !errors.As(err, &refusal) {
+			t.Fatalf("%s: err=%v", tc.name, err)
+		}
+		if refusal.code != tc.code || strings.Contains(err.Error(), "claim-secret-fixture") || !strings.HasPrefix(err.Error(), "submit_verification_evidence refused: ") {
+			t.Fatalf("%s: err=%v code=%q, want %q", tc.name, err, refusal.code, tc.code)
+		}
+	}
+}

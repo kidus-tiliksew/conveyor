@@ -1568,7 +1568,7 @@ func (s *Store) ClaimWorkOrderCommand(ctx context.Context, lifecycleLease taskop
 		return core.WorkOrder{}, fmt.Errorf("%w: %s", store.ErrWorkOrderTimedOut, id)
 	}
 	if order.State == core.WorkOrderClaimed && order.LeaseExpiresAt.After(now) {
-		return core.WorkOrder{}, fmt.Errorf("work order %s is already claimed", id)
+		return core.WorkOrder{}, store.WorkOrderAlreadyClaimed(order)
 	}
 	if order.State == core.WorkOrderClaimed {
 		if _, err = s.expireWorkOrderClaimTx(ctx, tx, order, now); err != nil {

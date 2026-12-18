@@ -1379,7 +1379,8 @@ func (d *Dispatcher) mergeApprovedTaskLocked(ctx context.Context, task core.Task
 		}
 	}
 	if pr.Mergeable != "MERGEABLE" {
-		return d.recordIneligibleMerge(ctx, current, "pull_request_not_mergeable", fmt.Errorf("pull request %s#%d is not mergeable (%s); update the branch or resolve required checks and retry", repo.GitHub, pr.Number, pr.Mergeable), author)
+		mergeErr := d.recordIneligibleMerge(ctx, current, "pull_request_not_mergeable", fmt.Errorf("pull request %s#%d is not mergeable (%s); update the branch or resolve required checks and retry", repo.GitHub, pr.Number, pr.Mergeable), author)
+		return pullRequestNotMergeable(mergeErr, current.ID, repo.GitHub, pr.Number, pr.Mergeable)
 	}
 	if pr.MergeableState == "behind" && current.State == core.TaskApproved && !current.ApprovalStale && approvedHead == pr.HeadSHA {
 		if updating, updateErr := d.updateBehindCrateBranchLocked(ctx, current, repo.GitHub, pr, author); updateErr != nil || updating {
@@ -1959,8 +1960,9 @@ func MergeRouteRefusal(err error) bool {
 	}
 	var invalid *core.ErrInvalidTransition
 	var notReady *ErrGateMergeNotReady
+	var refusal *core.Refusal
 	switch {
-	case errors.As(err, &invalid), errors.As(err, &notReady), github.ErrorCategory(err) != "":
+	case errors.As(err, &invalid), errors.As(err, &notReady), errors.As(err, &refusal), github.ErrorCategory(err) != "":
 		return true
 	}
 	for _, refusal := range []error{
@@ -1974,6 +1976,30 @@ func MergeRouteRefusal(err error) bool {
 		}
 	}
 	return false
+}
+
+// PullRequestNotMergeableCode is the stable code of a merge refused because
+// the forge reports the pull request in a state other than mergeable
+// (req-refusal-next-step AC-1.3).
+const PullRequestNotMergeableCode = "pull_request_not_mergeable"
+
+// pullRequestNotMergeable wraps the recorded ineligible merge error in its
+// refusal: the forge's state, that Conveyor did not merge, and the task status
+// read as the next step (req-refusal-next-step AC-1.1, AC-1.5; DEC-184(1);
+// feature-refusal-next-step change 1). Only a definitive ineligible result is
+// wrapped, so a failed merge.failed write stays a store failure.
+func pullRequestNotMergeable(mergeErr error, taskID, repository string, number int, state string) error {
+	var ineligible *ineligibleMergeError
+	if !errors.As(mergeErr, &ineligible) {
+		return mergeErr
+	}
+	if state == "" {
+		state = "no mergeable state"
+	}
+	return core.NewRefusal(mergeErr, PullRequestNotMergeableCode,
+		fmt.Sprintf("The forge reports %s for pull request %s#%d.", state, repository, number),
+		"Conveyor did not merge the pull request.",
+		store.TaskStatusStep(taskID))
 }
 
 func ineligibleMerge(err error) error {

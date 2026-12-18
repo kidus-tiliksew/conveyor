@@ -176,6 +176,13 @@ func mcpToolErrorResult(requestID, tool string, err error) map[string]any {
 	if requestID != "" && errors.Is(err, store.ErrBackendOperation) {
 		text += " (request_id " + requestID + ")"
 	}
+	// A typed refusal keeps one text item that holds every part by itself,
+	// and adds the same object as REST answers as structured content
+	// (req-refusal-next-step AC-1.4; DEC-184(2); feature-refusal-next-step
+	// change 1). Any other error answers as before.
+	if refusal, ok := refusalFromError(err); ok {
+		return map[string]any{"content": []map[string]string{{"type": "text", "text": refusal.toolText()}}, "structuredContent": refusal.restBody(), "isError": true}
+	}
 	return map[string]any{"content": []map[string]string{{"type": "text", "text": text}}, "isError": true}
 }
 
