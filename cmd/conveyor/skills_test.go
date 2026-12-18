@@ -2648,7 +2648,7 @@ var riskAgentRules = map[string][]string{
 		"The risk order and the verification order are claimable side by side (DEC-135(10)).",
 		"**Record.** Nothing waits for the rating. Start the risk agent anyway.",
 		"An unclaimed risk order waits in the queue like every other order. No clock cancels or escalates it.",
-		"The raise cancels the task's open risk orders in the same act, and the wait ends",
+		"Only raising to `high` cancels the task's open risk orders in the same act and ends the risk wait",
 		"The session never raises a tier itself to end a wait.",
 		"Under an enforce risk mode, do not offer plan approval while the plan version's risk order is neither completed nor cancelled.",
 		// An open risk order is one neither completed nor cancelled, so a

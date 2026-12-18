@@ -51,6 +51,12 @@ thread prompt follows that prompt, which ends it after its own submission.
 
 ## Enter the claimed loop
 
+If you are attaching an existing branch from a linked non-primary worktree,
+attach it **before** claiming a work order (when no PR or claimed order exists)
+with `conveyor checkout <task-id> --attach` or MCP `attach_task_branch`
+(`task_id` and `branch`); branch reassignment refuses an active claim or
+recorded PR.
+
 1. Call `list_work_orders` in the task's workspace and select the claimable
    pending order whose `task_id` matches the requested task. Do not infer the
    current stage from a branch or an old order.
@@ -396,12 +402,29 @@ describes.
   Preview candidates with `conveyor submit <task-id> --governance-preview` or
   `submit_for_review` with `governance_preview`. Attach by default. Skip only
   with a reason that names why the design's invariants do not apply to the
-  matching paths.
+  matching paths. When prior rounds left open findings, `finding_dispositions`
+  (`fixed`, `wont_fix`, `disputed`, or `accepted_advisory`) is **mandatory** via
+  `conveyor submit <task-id> --finding-dispositions-file <path>` or
+  `submit_for_review` — the server refuses any submission that omits any open
+  finding (unless `dispute_escalation: true` is sent). Resubmitting an
+  already-rejected `head_sha` is refused unless:
+  - every open `p1`/`p2` finding is marked `disputed` with a rationale (which
+    automatically escalates straight to a `finding_dispute` gate even without
+    `dispute_escalation: true`, including via `conveyor submit`),
+  - `submit_for_review` passes explicit `dispute_escalation: true` with
+    `dispute_rationale` (`conveyor submit` has no flags for those fields), or
+  - the rejection was for `review_authority_drift`: when `verify_stage` is off
+    this requires a fresh succeeded verification attempt under current authority;
+    when `verify_stage` is on, submission queues verification directly.
 - A verification order ends with `submit_verification`, following the
   `conveyor-kit-verify` skill.
-- An independently claimed review order ends with `submit_review_verdict`.
-  Implementation and review must use separate sessions; an implementer never
-  claims or judges its own review order (DEC-11).
+- An independently claimed review order ends with `submit_review_verdict` (or
+  `conveyor order verdict <order-id> --verdict-file <path> [--findings-file
+  <path>]`). Structured `findings[]` require `severity` (`p1`–`p4`), `problem`,
+  and `requested_fix`; `location`, `ac_ref`, `reopens_finding_id`, and
+  `reopen_evidence` are optional (advisory fast-close and per-seat
+  carry-forward require `location`). Implementation and review must use separate sessions; an
+  implementer never claims or judges its own review order (DEC-11).
 - A risk order ends with `submit_risk_rating`, as
   [Rate a plan or a change](#rate-a-plan-or-a-change) describes. A session
   that claimed a plan, implementation, or review order of the task cannot
@@ -677,6 +700,18 @@ the registration instead of sending another field.
   and the previous round's seat count, including seats an operator added, or
   the floor when the task has no earlier round (AC-2.4). A new declaration may
   choose any count at or above the floor, even one below the previous round's.
+  On a focused fast-forward fix touching only cited open `p1`/`p2` paths (when
+  every open blocking finding has a `location`), approving seats carry forward
+  rather than reopening — unless every seat would carry forward, in which case
+  all of them reopen under the configured later-round review policy (as
+  per-seat `approved_head_sha..head_sha` delta reviews when `later_round_review`
+  is `delta` and `verify_stage` is off, retaining the sealed round-wide
+  comparison for `verify_stage` tasks, or as full-round reviews when the policy
+  is `full`) so the round still opens. When
+  changes spill outside those paths, affected seats reopen (as per-seat
+  `approved_head_sha..head_sha` delta reviews when `verify_stage` is off;
+  `verify_stage` tasks retain the sealed round-wide comparison), and
+  non-fast-forward history resets all seats.
 - A declaration applies only to the round its submission starts. A submission
   that completes an already dispatched refresh keeps the existing round, starts
   none, and reports `review_seats_applied: false`.
@@ -832,10 +867,16 @@ cancels or escalates it. It stays queued until an agent claims it, a later
 plan version or head replaces it, or the task merges or closes
 (component-work-orders invariants 5 and 66).
 
-A person who holds `operate_gates` can raise the task's tier to high. The
-raise cancels the task's open risk orders in the same act, and the wait ends
-(DEC-135(11); component-work-orders invariant 66). The session never raises a
-tier itself to end a wait.
+A person who holds `operate_gates` can raise the task's tier to a strictly
+higher level (`medium` or `high`; unrated tasks start at `low`, so raising to
+`low` never succeeds) with
+`conveyor task risk raise <task-id> <low|medium|high> --reason <text>`. Only
+raising to `high` cancels the task's open risk orders in the same act and ends
+the risk wait (DEC-135(11); component-work-orders invariant 66). The session
+never raises a tier itself to end a wait. Operators can also record head or
+author approvals
+with `conveyor task approve-head <task-id> --head <sha>` and
+`conveyor task waive-author <task-id> --head <sha> --reason <text>`.
 A risk agent never decides a gate.
 
 ### Start verifier and reviewer agents
@@ -911,7 +952,7 @@ operator for a different model for the seat, saves the answer, and starts a new
 agent with it (req-review-gates-evidence AC-2.10; req-agent-skills AC-3.5;
 DEC-132(4)).
 
-After a round settles, a session that coordinated its seats may optionally record an informative summary with `submit_review_summary`; every seat that requested changes must be cited by at least one finding, and the seat verdicts decide the round.
+After a round settles, a session that coordinated its seats may optionally record an informative summary with `submit_review_summary` or `conveyor task review-summary <task-id> --round <n> --file <path|-> [--request-id <id>] [--author-model <model>]` (`--request-id` is auto-generated when omitted, as on `conveyor lineage rebuild`); every seat that requested changes must be cited by at least one finding, and the seat verdicts decide the round.
 
 #### A seat that cannot finish
 
@@ -1205,7 +1246,34 @@ that submitted it. Each call waits up to `timeout_seconds`, at most 600.
      push, and submit for refresh review (`component-submission-merge`).
    - Never resolve a conflict by rewriting history.
 5. Validate, commit, set the [CLI environment](#cli-environment) to the new
-   order and session, and run `conveyor submit <task-id>`.
+   order and session, and run `conveyor submit <task-id>` (passing
+   `--finding-dispositions-file <path>` is mandatory when open findings exist
+   from prior rounds; marking every open `p1`/`p2` finding `disputed` with a
+   rationale on an unchanged rejected head automatically escalates to
+   `finding_dispute`).
+   - **Advisory-polish fast-close:** when `advisory_polish_skip_review` is
+     enabled (defaults off) and an implement order offered for `PolishPending`
+     (reason `advisory-polish`) submits `accepted_advisory` on an unchanged head
+     or a confined fast-forward polish fix within `advisory_polish_max_lines`
+     (default 200), Conveyor fast-closes without opening a new review round when
+     `verify_stage` is off, or keeps closure pending verification when
+     `verify_stage` is on; out-of-scope or over-cap changes fall back to normal
+     review/verification.
+   - **Per-seat carry-forward:** on focused fast-forward fixes touching only
+     cited open `p1`/`p2` paths (when every open blocking finding has a
+     `location`), approving seats carry forward — unless every seat would carry
+     forward, in which case all open under the configured later-round review
+     policy (delta when `later_round_review` is `delta` and `verify_stage` is
+     off, sealed round-wide comparison for `verify_stage` tasks, or full-round
+     when `full`) so the round still opens;
+     changes outside those paths reopen affected seats (as per-seat
+     `approved_head_sha..head_sha` delta reviews when `verify_stage` is off,
+     while `verify_stage` tasks keep the sealed round-wide comparison), and
+     non-fast-forward history resets all seats.
+   - **Recovery:** use `conveyor task recover <task-id>`,
+     `conveyor task redispatch <task-id>`, and `conveyor order ops <order-id>`
+     for parked/stuck tasks and order operations (`task plan-state`,
+     `task attach-plan`, and `order retire` also accept optional `--reason`).
 6. When the result names `risk_work_order_id`, start a risk agent as
    [Start a risk agent](#start-a-risk-agent) describes. In every case, then
    return to
@@ -1320,8 +1388,13 @@ verifier, or reviewer that the session started never runs the fast-forward.
 
 ### Human gates
 
-A plan approval, merge approval, pending merge act, plan-revision decision, or
-authority-conflict checkpoint can block the task's next order. A pending
+A plan approval, merge approval, pending merge act, plan-revision decision,
+finding-dispute gate, or authority-conflict checkpoint can block the task's next
+order. Risk tiers with `auto_approve_plan: true` auto-approve at
+`plan_approval` without human intervention only when the risk policy is in
+enforce mode and a matching risk order has completed for the current plan
+version; otherwise the task stays at `plan_approval` and needs an operator
+decision. A pending
 document proposal is not a task gate and blocks nothing (DEC-102(6)). Read the
 gate from `get_task` (state `awaiting_human`, or state `approved` with
 `merge_approval: true` for the pending merge act), from the `pending_gate` field
@@ -1379,6 +1452,7 @@ List each reply that the table below allows for the gate, plus `Wait`:
 | Merge approval | Approve and merge · Approve only · Request changes · Wait |
 | Pending merge act | Merge · Wait |
 | Plan-revision decision | Approve · Decline · Reject · Wait |
+| Finding dispute | Adjudicate findings · Reject · Wait |
 | Authority-conflict checkpoint | Confirm or dismiss each cited proposal · Recover with direction · Wait |
 
 Never preselect, rank, or mark a reply as recommended. Request changes,
@@ -1439,8 +1513,10 @@ risk agent that the session started never does these acts either.
 | Plan-revision decision | approve | `conveyor task plan-revision approve <task-id> [-m <comment>]` |
 | Plan-revision decision | decline with direction | `conveyor task plan-revision decline <task-id> -m <direction>` |
 | Plan-revision decision | reject | `conveyor task plan-revision reject <task-id>` |
-| Authority-conflict checkpoint | confirm or dismiss a cited requirement proposal | `POST /v1/requirements/{id}/versions/{version}/confirm` or `.../dismiss` |
-| Authority-conflict checkpoint | confirm or dismiss a cited System Design proposal | `POST /v1/system-designs/{id}/versions/{version}/confirm` or `.../dismiss` |
+| Finding dispute | adjudicate findings | `conveyor task adjudicate <task-id> --finding <id> --resolution <upheld\|overruled\|wont_fix> --rationale "<text>" [--approve-if-cleared]` or `conveyor task adjudicate <task-id> --file <path> [--approve-if-cleared]` (`--file` ignores inline flags) |
+| Finding dispute | reject with reason | `conveyor task reject <task-id> --reason <reason-code> -m <comment>` |
+| Authority-conflict checkpoint | confirm or dismiss a cited requirement proposal | `conveyor confirm requirement <id> <version>` or `conveyor dismiss requirement <id> <version>` (`POST /v1/requirements/{id}/versions/{version}/confirm` or `.../dismiss`) |
+| Authority-conflict checkpoint | confirm or dismiss a cited System Design proposal | `conveyor confirm system-design <id> <version>` or `conveyor dismiss system-design <id> <version>` (`POST /v1/system-designs/{id}/versions/{version}/confirm` or `.../dismiss`) |
 | Authority-conflict checkpoint | recover with direction | `conveyor order recover <order-id> --direction <direction>` |
 
 **Record an out-of-band answer.** An answer to a question the session posted

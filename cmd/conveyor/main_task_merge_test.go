@@ -150,13 +150,15 @@ func TestTaskMergeCommandAtGateConfirmsHeadAndPullRequest(t *testing.T) {
 }
 
 // TestTaskMergeCommandAtGatePrintsReadinessRefusal pins the 409 answer: the
-// readiness state is surfaced and success is never printed.
+// readiness state and the server's message are surfaced, the command exits
+// non-zero, and success is never printed. A moved head answers that the
+// review of the new commits started (req-review-gates-evidence AC-4.7).
 func TestTaskMergeCommandAtGatePrintsReadinessRefusal(t *testing.T) {
 	output, err, _ := runTaskMergeCommand(t, gateDetail, "", []string{"--yes"}, func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusConflict)
-		_, _ = w.Write([]byte(`{"error":"merge is not offered: readiness STALE","readiness":"STALE"}`))
+		_, _ = w.Write([]byte(`{"error":"` + dispatch.GateRefreshStartedMessage + `","readiness":"STALE"}`))
 	})
-	if err == nil || !strings.Contains(err.Error(), "STALE") || strings.Contains(output, "merged task") {
+	if err == nil || !strings.Contains(err.Error(), "STALE") || !strings.Contains(err.Error()+output, "Conveyor started reviewing the new commits") || strings.Contains(output, "merged task") {
 		t.Fatalf("err=%v output=%q", err, output)
 	}
 }

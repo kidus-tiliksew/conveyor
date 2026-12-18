@@ -37,6 +37,7 @@ func TestTaskLifecycleT1ThroughT22(t *testing.T) {
 		{"T18 gate recover", TaskAwaiting, TaskMergeRecover, TaskMerged},
 		{"T18 gate merge (DEC-64)", TaskAwaiting, TaskInterventionMerge, TaskMerged},
 		{"T19", TaskApproved, TaskRefreshReview, TaskQueued},
+		{"T19 gate refresh (AC-4.7)", TaskAwaiting, TaskRefreshReview, TaskQueued},
 		{"T20", TaskApproved, TaskConflictDispatch, TaskQueued},
 		{"T21", TaskParked, TaskRecover, TaskQueued},
 		{"T23 plan.reroute queued", TaskQueued, TaskPlanReroute, TaskQueued},
@@ -232,6 +233,7 @@ func TestLifecycleStateDiagramIsGeneratedFromCanonicalTables(t *testing.T) {
 		"task_queued --> task_queued: plan.reroute",
 		"task_running --> task_queued: plan.reroute",
 		"task_awaiting_human --> task_queued: plan.reroute",
+		"task_awaiting_human --> task_queued: refresh.review",
 		"task_queued --> task_awaiting_human: gate.spec",
 		"task_running --> task_awaiting_human: gate.spec",
 	} {
@@ -320,5 +322,35 @@ func TestInvalidTransitionOmitsAnEmptyAllowedClause(t *testing.T) {
 	allowed := &ErrInvalidTransition{Space: TaskLifecycle, From: "queued", Command: "x", Allowed: []TransitionAlternative{{Command: "a", To: "b"}, {Command: "c", To: "d"}}}
 	if text := allowed.Error(); !strings.Contains(text, "(allowed: a->b, c->d)") {
 		t.Fatalf("allowed text = %q", text)
+	}
+}
+
+// TestGateRefreshLeavesAwaitingOnlyAtTheMergeApprovalGate covers the
+// refresh.review edge out of awaiting_human: it applies only at the
+// merge_approval gate, and the gate has no conflict edge
+// (req-review-gates-evidence AC-4.7; DEC-185(3); DEC-64(4)).
+func TestGateRefreshLeavesAwaitingOnlyAtTheMergeApprovalGate(t *testing.T) {
+	if to, err := TransitionGateRefresh(TaskAwaiting, GateKindMergeApproval); err != nil || to != TaskQueued {
+		t.Fatalf("merge_approval gate: to=%s err=%v", to, err)
+	}
+	if got := GateKindFor(TaskQueued, TaskRefreshReview); got != "" {
+		t.Fatalf("refresh.review gate_kind=%q, want empty", got)
+	}
+	for _, kind := range []GateKind{"", GateKindPlanApproval, GateKindPlanRevision, GateKindReviewBounceLimit, GateKindFindingDispute, GateKindJobFailure} {
+		var invalid *ErrInvalidTransition
+		if _, err := TransitionGateRefresh(TaskAwaiting, kind); !errors.As(err, &invalid) || invalid.Command != string(TaskRefreshReview) {
+			t.Fatalf("gate %q: err=%v", kind, err)
+		}
+	}
+	if to, err := TransitionGateRefresh(TaskApproved, ""); err != nil || to != TaskQueued {
+		t.Fatalf("approved: to=%s err=%v", to, err)
+	}
+	for _, from := range []TaskState{TaskClaiming, TaskQueued, TaskRunning, TaskParked, TaskMerged, TaskClosed} {
+		if _, err := TransitionGateRefresh(from, ""); err == nil {
+			t.Fatalf("refresh.review accepted from %s", from)
+		}
+	}
+	if _, err := TransitionTask(TaskAwaiting, TaskConflictDispatch); err == nil {
+		t.Fatal("awaiting_human accepted conflict.dispatch")
 	}
 }

@@ -99,11 +99,19 @@ cites:
 
 - File via MCP `create_task`: `body`, `repo`, `idempotency_key`
   (required — kebab slug + date, e.g. `phase8-3-plan-stage-20260807`),
-  optional `title`, `depends_on: [task-ids]`, `plan_state`, `plan`,
+  optional `title`, `base_branch`, `branch`, `consolidation` (requires
+  `crate_id`), `depends_on: [task-ids]`, `plan_state`, `plan`,
   `plan_base_commit`, `plan_review_seats`, `merge_approval`, `crate_id`. An
   omitted `plan_state` or
   `merge_approval` takes the workspace default. A task carries no hold or
   other reservation (DEC-125); never send `hold`.
+- Or file via CLI `conveyor task new`: `--repo`, `-m`/`--message`, optional
+  `--title`, `--base` (defaults to the crate branch or repository base),
+  `--crate`, `--branch`, `--consolidation` (requires `--crate`), `--depends-on`,
+  `--plan-state`, `--plan-file`, `--plan-base`, `--approve-plan`, and
+  `--merge-approval`. `conveyor task new` cannot attach `requirement_ids`; use
+  MCP `create_task` or a planning bundle (`conveyor plan push`) when filing
+  tasks that serve requirements.
 - `crate_id` names an open crate of the workspace. The task joins that crate
   when it is created. Send it only when the operator names the crate; omit
   `crate_id` to file an independent (uncrated) task. A crate
@@ -124,9 +132,10 @@ cites:
   task (`req-crates` AC-6.4).
 - A consolidation task merges a crate's branch into the repository's base
   branch. File one in a planning draft with `crate: <crate-id>` and
-  `consolidation: true`, or through `POST /v1/tasks` with `crate_id` and
-  `consolidation: true`. MCP `create_task` takes neither `consolidation` nor
-  `branch` (`req-crates` AC-7.8).
+  `consolidation: true`, via `conveyor task new --crate <crate-id> --consolidation`,
+  via MCP `create_task` with `crate_id` and `consolidation: true` (and optional
+  `branch`), or through `POST /v1/tasks` with `crate_id` and
+  `consolidation: true` (`req-crates` AC-7.8).
   - An omitted `branch` takes the crate's branch. A crate without a branch
     needs an explicit `branch`. An omitted `base_branch` takes the
     repository's configured base branch, not the crate's branch.
@@ -185,7 +194,7 @@ cites:
   `conveyor crate approve-plans <crate-id>`. The act needs `operate_gates`. No
   MCP tool does it (`req-task-plan-state` AC-3.6).
 - When tasks are filed out of order, use the human-only MCP
-  `add_task_dependency` tool with `task_id`, `depends_on_task_id`, an audit
+  `add_task_dependency` tool with `task_id`, `depends_on_task_id`, optional
   `reason`, and a stable `request_id`. It applies the same open-task and
   same-workspace rules as intake, rejects cycles, and changes ordering only;
   it never changes branches or interrupts claimed work.

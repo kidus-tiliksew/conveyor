@@ -229,6 +229,28 @@ func TestApprovalsRouteRefusals(t *testing.T) {
 	}
 }
 
+// An approval at the merge gate whose pull request head moved records
+// nothing, starts the review of the new commits, and answers 409 in the
+// approval envelope with the started message (req-review-gates-evidence
+// AC-4.7; DEC-185(3)).
+func TestApprovalsRouteOnAMovedHeadStartsTheReview(t *testing.T) {
+	f := approvalHTTPFixture(t)
+	f.forge.HeadSHA, f.forge.BaseSHA = "moved-head", "base"
+	response := f.post("operator-token", "risk-approve", "/approvals", `{"head_sha":"`+approvalHead+`"}`)
+	want := `{"error":"approval_not_recorded","message":"` + dispatch.GateRefreshStartedMessage + `","readiness":"STALE"}`
+	if response.Code != http.StatusConflict || strings.TrimSpace(response.Body) != want {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body)
+	}
+	if records := f.records(t, "risk-approve"); len(records) != 0 {
+		t.Fatalf("recorded %+v", records)
+	}
+	task, err := f.st.GetTask(f.ctx, "risk-approve")
+	requireOKHTTP(t, err)
+	if task.State != core.TaskQueued || task.GateKind != "" || task.ApprovedHeadSHA != "" || !task.ApprovalStale || task.RefreshHeadSHA != "moved-head" {
+		t.Fatalf("task=%+v", task)
+	}
+}
+
 // The waiver is refused for an author, recorded once for a non-author with an
 // audited event, and leaves the required number unchanged (AC-8.5).
 func TestWaiveAuthorRoute(t *testing.T) {

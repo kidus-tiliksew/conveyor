@@ -11,6 +11,7 @@ import (
 	"log"
 	"strings"
 
+	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/taskops"
@@ -19,9 +20,24 @@ import (
 
 // ErrGateMergeNotReady refuses a one-act gate merge whose readiness peek is
 // not MERGEABLE. Nothing is appended and the gate stays pending (DEC-64(2,3)).
-type ErrGateMergeNotReady struct{ State string }
+//
+// Refresh names what a STALE refusal started: the act found a pull request
+// head that moved past the reviewed head, recorded no approval, and started
+// the review of the new commits, or moved the reviewed head under a frozen
+// refresh scope none (req-review-gates-evidence AC-4.7; DEC-185(3)). An
+// empty Refresh started nothing.
+type ErrGateMergeNotReady struct {
+	State   string
+	Refresh GateRefreshOutcome
+}
 
 func (e *ErrGateMergeNotReady) Error() string {
+	switch e.Refresh {
+	case GateRefreshStarted:
+		return GateRefreshStartedMessage
+	case GateRefreshSkipped:
+		return GateRefreshSkippedMessage
+	}
 	return "merge is not offered: readiness " + e.State
 }
 
@@ -174,6 +190,12 @@ func (d *Dispatcher) mergeAtGateLocked(ctx context.Context, taskID string, actor
 	}
 	if pr.Merged {
 		return d.reconcileGateMergedLocked(ctx, current, repo.GitHub, pr)
+	}
+	// A head that moved past the reviewed head starts the review of the new
+	// commits before any risk count or merge request, and the act records
+	// nothing (req-review-gates-evidence AC-4.7; DEC-185(3)).
+	if err = d.refuseMovedGateHeadLocked(ctx, current, pr); err != nil {
+		return core.Task{}, err
 	}
 	state, err := d.peekGateMergeReadinessLocked(ctx, current, pr)
 	if err != nil {
@@ -380,4 +402,256 @@ func (d *Dispatcher) creditVisibleGateMergeLocked(ctx context.Context, task core
 		return false, nil
 	}
 	return d.reconcileForgeMergeLocked(ctx, task, repo.GitHub, pr, head, "merged_outside_conveyor")
+}
+
+// The refresh started at the merge_approval gate (req-review-gates-evidence
+// AC-4.2, AC-4.7; DEC-185(3); feature-stops-clear-themselves change 3). When
+// a task waits at merge_approval and its pull request head differs from the
+// reviewed head, the sweep, a check delivery, a push to the base branch, and
+// a refused merge or approve act start the refresh review of the new commits
+// from the reviewed head. The refresh records no approval and binds no
+// approved head. The gate peek and every read start nothing, and a conflict
+// at the gate starts no fix (DEC-64(4)).
+
+// GateRefreshOutcome names what a moved head at the merge_approval gate
+// started. The empty outcome started nothing.
+type GateRefreshOutcome string
+
+const (
+	// GateRefreshStarted marks the review, or the verification first, of
+	// the new commits as started: the task left the gate for the queue.
+	GateRefreshStarted GateRefreshOutcome = "review_started"
+	// GateRefreshSkipped marks a frozen refresh scope none that skipped as
+	// clean-update: the reviewed head moved and the task stays at the gate.
+	GateRefreshSkipped GateRefreshOutcome = "reviewed_head_updated"
+)
+
+// GateRefreshStartedMessage is the refusal of a merge or approve act that
+// found a moved head and started its review (req-review-gates-evidence
+// AC-4.7).
+const GateRefreshStartedMessage = "The pull request changed. Conveyor started reviewing the new commits. The merge card will return after review passes."
+
+// GateRefreshSkippedMessage is the refusal of a merge or approve act that
+// found a moved head under a frozen refresh scope none: no review ran, and
+// the gate now offers the new head.
+const GateRefreshSkippedMessage = "The pull request changed. Conveyor updated the reviewed head without another review. Check the merge card again."
+
+// gateRefreshRefusal is the refusal of a merge or approve act that found a
+// moved head: readiness STALE with what the act started.
+func gateRefreshRefusal(outcome GateRefreshOutcome) *ErrGateMergeNotReady {
+	return &ErrGateMergeNotReady{State: "STALE", Refresh: outcome}
+}
+
+// refreshMovedGateHeadLocked is the one locked gate step that the sweep, a
+// check delivery, a push to the base branch, and the merge and approve acts
+// share. The caller holds the task side-effect lock and passes the task and
+// the pull request it read under that lock. It starts the refresh only for
+// an unmerged task waiting at merge_approval whose nonempty pull request
+// head differs from the nonempty reviewed head, and only while no
+// conflict-fix order is active. A moved head comes before mergeability, and
+// a conflict alone starts nothing.
+func (d *Dispatcher) refreshMovedGateHeadLocked(ctx context.Context, task core.Task, pr github.PullRequest) (GateRefreshOutcome, error) {
+	if !store.AtMergeApprovalGate(task) || pr.Merged {
+		return "", nil
+	}
+	if _, active, err := d.activeImplementationWorkOrder(ctx, task.ID, "merge-conflict"); err != nil {
+		return "", err
+	} else if active {
+		return "", nil
+	}
+	reviewed := d.gateReviewedHead(ctx, task)
+	head := strings.TrimSpace(pr.HeadSHA)
+	if reviewed == "" || head == "" || reviewed == head {
+		return "", nil
+	}
+	_, outcome, err := d.beginRefreshOutcomeLocked(ctx, task, pr, "head-changed", false)
+	return outcome, err
+}
+
+// beginGateRefreshLocked completes beginRefreshOutcomeLocked for a task at
+// the merge_approval gate, after the documentation evidence, the path
+// rating, and the risk order of a reviewing scope are recorded.
+//
+// A frozen scope none that skips as clean-update moves the reviewed head
+// only. Under enforce the new head still gets its risk order, so approvals
+// of the old head stop counting.
+//
+// Otherwise one lifecycle command marks the reviewed head stale and leaves
+// the gate for the queue in the same transaction (refresh.review with the
+// gate stale mark). The round or the verification of the new head is then
+// dispatched as for an approved task; a dispatch failure leaves durable
+// queued work for the queue to retry.
+func (d *Dispatcher) beginGateRefreshLocked(ctx context.Context, cfg *config.Config, task core.Task, observed github.PullRequest, rated refreshPathRead, refresh taskops.GateRefresh, skipped bool) (GateRefreshOutcome, error) {
+	if task.SetupContract.Risk.Enforcing() && strings.TrimSpace(observed.BaseSHA) == "" {
+		// An enforcing head change needs the pull request base for its risk
+		// order; without it nothing proceeds (req-risk-based-review AC-5.8).
+		return "", fmt.Errorf("task %s: the pull request base is unavailable for the risk order of head %s", task.ID, observed.HeadSHA)
+	}
+	if skipped {
+		if task.SetupContract.Risk.Enforcing() {
+			if err := d.ensureRefreshHeadRiskOrder(ctx, cfg, task, observed, rated); err != nil {
+				return "", err
+			}
+		}
+		if err := d.Store.SkipTaskRefresh(ctx, task.ID, refresh.Head, "clean-update"); err != nil {
+			return "", err
+		}
+		return GateRefreshSkipped, nil
+	}
+	nextStage := core.StageReview
+	if task.SetupContract.VerifyStage {
+		nextStage = core.StageVerify
+	}
+	outcome, err := taskops.New(d.Store).Perform(ctx, task.ID, taskops.Command{
+		Kind: core.TaskRefreshReview, NextStage: nextStage, ProjectStages: true, GateRefresh: &refresh,
+	})
+	if err != nil {
+		return "", err
+	}
+	if outcome.NoOp {
+		// Another observer or a competing act moved the gate on first.
+		return "", nil
+	}
+	if !outcome.Enqueued {
+		d.Enqueue(ctx, task.ID)
+	}
+	current, err := d.Store.GetTask(ctx, task.ID)
+	if err != nil {
+		return GateRefreshStarted, err
+	}
+	if current.State != core.TaskQueued {
+		return GateRefreshStarted, nil
+	}
+	if current.NextStage == core.StageVerify {
+		// The caller observed this head under the task lock, so the
+		// pre-dispatch base check is skipped here.
+		return GateRefreshStarted, d.dispatchSnapshot(ctx, current, false)
+	}
+	return GateRefreshStarted, d.createReviewRound(ctx, cfg, current, cfg.Routing.Stages[string(core.StageReview)])
+}
+
+// refuseMovedGateHeadLocked is the merge and approve acts' step: when the
+// pull request head moved past the reviewed head of a task at the gate, it
+// starts the refresh and returns the act's STALE refusal. It returns nil when
+// it started nothing, and the act's own readiness check then answers. A
+// refresh that started and then failed to dispatch its round is still the
+// started refusal: the queue retries the dispatch.
+func (d *Dispatcher) refuseMovedGateHeadLocked(ctx context.Context, task core.Task, pr github.PullRequest) error {
+	outcome, err := d.refreshMovedGateHeadLocked(ctx, task, pr)
+	if err != nil {
+		if outcome == "" {
+			return err
+		}
+		log.Printf("[task %s] gate refresh of head %s started; its dispatch failed and the queue retries it: %v", task.ID, pr.HeadSHA, err)
+	}
+	if outcome == "" {
+		return nil
+	}
+	return gateRefreshRefusal(outcome)
+}
+
+// refuseApproveOnMovedHeadLocked is the ordinary approve act's gate step.
+// At merge_approval it reads the pull request even without a pending merge
+// request, before any approval is written. A moved head starts the refresh
+// and refuses the act; an unreadable pull request or head fails closed and
+// records nothing. A repository without GitHub has no pull request head to
+// compare, and a merged pull request takes the act's merged handling.
+func (d *Dispatcher) refuseApproveOnMovedHeadLocked(ctx context.Context, task core.Task) error {
+	if !store.AtMergeApprovalGate(task) {
+		return nil
+	}
+	cfg, err := d.currentConfig(ctx)
+	if err != nil {
+		return err
+	}
+	repo, ok := cfg.Repo(task.Repo)
+	if !ok || strings.TrimSpace(repo.GitHub) == "" {
+		return nil
+	}
+	pr, err := d.readPullRequestMergeability(ctx, repo.GitHub, task.Branch)
+	if err != nil {
+		log.Printf("approve readiness for %s: %v", task.ID, err)
+		return &ErrGateMergeNotReady{State: "UNKNOWN"}
+	}
+	if pr.Merged {
+		return nil
+	}
+	head := strings.TrimSpace(pr.HeadSHA)
+	if head == "" {
+		return &ErrGateMergeNotReady{State: "UNKNOWN"}
+	}
+	if err = d.refuseMovedGateHeadLocked(ctx, task, pr); err != nil {
+		return err
+	}
+	// A moved head that started nothing, as while an active conflict-fix
+	// order keeps the gate, still never lets approve bind the old reviewed
+	// head. The act answers UNKNOWN, as the merge act's readiness peek does,
+	// and the fix stays in control (req-review-gates-evidence AC-4.7).
+	if d.gateReviewedHead(ctx, task) != head {
+		return &ErrGateMergeNotReady{State: "UNKNOWN"}
+	}
+	return nil
+}
+
+// ApplyBasePushDelivery applies a push delivery to the merge_approval gates
+// of the repository: a push to refs/heads/<base> reads the pull request of
+// each repository task waiting at merge_approval whose base branch is
+// exactly that branch, and starts the gate refresh when its head moved. It
+// starts no sweep and requests no merge. The retryable failures are
+// returned joined, so the webhook applier retries the delivery
+// (req-review-gates-evidence AC-4.7; DEC-185(3)).
+func (d *Dispatcher) ApplyBasePushDelivery(ctx context.Context, githubRepo, ref string) error {
+	branch, ok := strings.CutPrefix(ref, "refs/heads/")
+	if !ok || branch == "" {
+		return nil
+	}
+	repo, ok, err := d.webhookRepository(ctx, githubRepo)
+	if err != nil || !ok {
+		return err
+	}
+	tasks, err := d.Store.ListTasksFiltered(ctx, store.TaskFilter{States: []core.TaskState{core.TaskAwaiting}, Repositories: []string{repo.Name}})
+	if err != nil {
+		return err
+	}
+	var failures []error
+	for _, task := range tasks {
+		if !store.AtMergeApprovalGate(task) || task.Repo != repo.Name || task.BaseBranch != branch {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := d.gateMergeReadinessFromPush(ctx, task, repo.GitHub); err != nil {
+			log.Printf("[task %s] gate refresh after base push: %v", task.ID, err)
+			if retryableMergeError(err) {
+				failures = append(failures, fmt.Errorf("task %s: %w", task.ID, err))
+			}
+		}
+	}
+	return errors.Join(failures...)
+}
+
+// gateMergeReadinessFromPush reads one gate task's pull request under the
+// task side-effect lock and applies the gate step.
+func (d *Dispatcher) gateMergeReadinessFromPush(ctx context.Context, task core.Task, githubRepo string) error {
+	return d.withTaskSideEffectLock(ctx, task.ID, func(lockedCtx context.Context) error {
+		current, err := d.Store.GetTask(lockedCtx, task.ID)
+		if err != nil {
+			return err
+		}
+		if !store.AtMergeApprovalGate(current) {
+			return nil
+		}
+		pr, err := d.readPullRequestMergeability(lockedCtx, githubRepo, current.Branch)
+		if err != nil {
+			return err
+		}
+		if pr.Merged {
+			// A merged pull request takes the sweep's merged short-circuit.
+			_, err = d.readMergeReadinessLocked(lockedCtx, current, true)
+			return err
+		}
+		_, err = d.refreshMovedGateHeadLocked(lockedCtx, current, pr)
+		return err
+	})
 }

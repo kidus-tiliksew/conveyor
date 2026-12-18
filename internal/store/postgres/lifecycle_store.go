@@ -113,6 +113,13 @@ func (s *Store) applyTaskCommandTx(ctx context.Context, tx pgx.Tx, q *db.Queries
 				return specErr
 			}
 		}
+		if command.GateRefresh != nil && !store.GateRefreshDue(taskFromDB(before), command.GateRefresh) {
+			// Another observer or a competing act moved the gate on first
+			// (component-submission-merge invariants 21 and 31).
+			taskops.NoteNoOpCommand(ctx)
+			result = taskFromDB(before)
+			return nil
+		}
 		// The caller holds the task-operation lock the plan acts take, so the
 		// plan state read here is the one the proceed step commits against.
 		if command, err = store.PrepareTaskCommand(command, core.TaskState(before.State), core.GateKind(before.GateKind.String), core.PlanState(before.PlanState)); err != nil {
@@ -178,6 +185,22 @@ func (s *Store) applyTaskCommandTx(ctx context.Context, tx pgx.Tx, q *db.Queries
 				return bypassErr
 			}
 			bypass = &event
+		}
+		if command.GateRefresh != nil {
+			// The stale mark commits with the transition, so no reader sees
+			// an unreviewed head still offered at the gate
+			// (req-review-gates-evidence AC-4.7).
+			refresh := *command.GateRefresh
+			if _, err = tx.Exec(ctx, `UPDATE tasks SET approved_head_sha='', approval_stale=true, refresh_baseline_sha=$1, refresh_head_sha=$2, reviewed_head_sha=$2, refresh_review_scope=$3, updated_at=now() WHERE workspace_id=$4 AND id=$5`,
+				refresh.Baseline, refresh.Head, refresh.Scope, workspace(ctx), id); err != nil {
+				return err
+			}
+			if err = s.supersedeVerificationTx(ctx, tx, id, refresh.Head); err != nil {
+				return err
+			}
+			if err = insertEvent(ctx, q, store.GateRefreshStaleEvent(before.WorkspaceID, id, refresh)); err != nil {
+				return err
+			}
 		}
 		if command.ProjectStages {
 			updated, updateErr := q.UpdateTaskTransition(ctx, db.UpdateTaskTransitionParams{

@@ -403,6 +403,7 @@ func RunAll(t *testing.T, factory Factory) {
 		{"Verification", true, runVerification},
 		{"WorkOrders", true, runWorkOrders},
 		{"CheckStatusDeadline", true, runCheckStatusDeadline},
+		{"GateRefresh", true, runGateRefresh},
 		{"ContextFreshness", true, runContextFreshness},
 		{"ReviewSummary", true, runReviewSummary},
 		{"ReviewFailFast", true, runReviewFailFast},

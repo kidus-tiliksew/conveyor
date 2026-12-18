@@ -1528,12 +1528,16 @@ func (s *Server) reviewTask(w http.ResponseWriter, r *http.Request) {
 			}
 			var invalidTransition *core.ErrInvalidTransition
 			var riskOpen *store.PlanRiskRatingOpenError
+			var notReady *dispatch.ErrGateMergeNotReady
 			switch {
 			case errors.As(err, &riskOpen):
 				writePlanRiskRatingOpen(w, riskOpen)
 			case errors.Is(err, store.ErrApproveWithoutReview):
 				writeApproveWithoutReview(w)
-			case errors.As(err, &invalidTransition), errors.Is(err, dispatch.ErrReviewedHeadUnavailable):
+			case errors.As(err, &invalidTransition), errors.Is(err, dispatch.ErrReviewedHeadUnavailable), errors.As(err, &notReady):
+				// An approve at the merge gate on a moved head started the
+				// review of the new commits and recorded nothing
+				// (req-review-gates-evidence AC-4.7).
 				http.Error(w, err.Error(), http.StatusConflict)
 			case github.ErrorCategory(err) != "" && !errors.Is(err, store.ErrBackendOperation):
 				// A forge failure keeps its answer and its remedy.

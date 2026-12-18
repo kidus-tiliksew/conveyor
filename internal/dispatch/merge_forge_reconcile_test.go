@@ -794,7 +794,6 @@ func TestApproveAtMergeGateUnmergedOrUnreadableStaysApproved(t *testing.T) {
 		err  error
 	}{
 		{name: "open", pr: githubtrigger.PullRequest{Number: 121, State: "open", Mergeable: "MERGEABLE", HeadSHA: "reviewed-head"}},
-		{name: "unreadable", err: errors.New("github unavailable")},
 		{name: "no-commit", pr: githubtrigger.PullRequest{Number: 123, State: "closed", Merged: true, HeadSHA: "reviewed-head"}},
 	}
 	for _, test := range cases {
@@ -816,6 +815,47 @@ func TestApproveAtMergeGateUnmergedOrUnreadableStaysApproved(t *testing.T) {
 			}
 			if count, _ := st.CountEvents(ctx, task.ID, "merge.reconciled"); count != 0 {
 				t.Fatalf("reconciled events=%d", count)
+			}
+		})
+	}
+}
+
+// TestApproveAtMergeGateUnreadableRecordsNothing: an approve at the merge
+// approval gate reads the pull request head before any write, and an
+// unreadable pull request or head fails closed. The task stays at the gate
+// with no intervention, approval, or refresh (req-review-gates-evidence
+// AC-4.7).
+func TestApproveAtMergeGateUnreadableRecordsNothing(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		pr   githubtrigger.PullRequest
+		err  error
+	}{
+		{name: "unreadable", err: errors.New("github unavailable")},
+		{name: "no-head", pr: githubtrigger.PullRequest{Number: 122, State: "open", Mergeable: "MERGEABLE"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := forgeReconcileCtx()
+			st := store.NewMemory()
+			task := enterMergeGate(t, st, ctx, "approve-"+test.name, "reviewed-head", "", true)
+			d := newForgeDispatcher(st)
+			d.ViewPullRequest = func(context.Context, string, string) (githubtrigger.PullRequest, error) {
+				return test.pr, test.err
+			}
+			forbidMergeCalls(t, d)
+			err := d.HandleIntervention(ctx, task, core.Job{}, core.Intervention{TaskID: task.ID, Action: core.InterventionApprove, ReasonCode: "approved"})
+			var notReady *ErrGateMergeNotReady
+			if !errors.As(err, &notReady) || notReady.State != "UNKNOWN" || notReady.Refresh != "" {
+				t.Fatalf("err=%v", err)
+			}
+			current, err := st.GetTask(ctx, task.ID)
+			if err != nil || current.State != core.TaskAwaiting || current.GateKind != core.GateKindMergeApproval || current.ApprovedHeadSHA != "" || current.ApprovalStale {
+				t.Fatalf("task=%+v err=%v", current, err)
+			}
+			for _, kind := range []string{"intervention.approve", "approval.bound", "approval.stale"} {
+				if count, _ := st.CountEvents(ctx, task.ID, kind); count != 0 {
+					t.Fatalf("%s events=%d", kind, count)
+				}
 			}
 		})
 	}

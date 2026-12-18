@@ -755,6 +755,19 @@ func (m *memory) SkipTaskRefresh(ctx context.Context, id, newHeadSHA, reason str
 	if task.SetupContract.VerifyStage {
 		return fmt.Errorf("verify-stage tasks cannot skip refresh verification")
 	}
+	if AtMergeApprovalGate(task) {
+		// At the merge approval gate the skip moves the reviewed head only
+		// (req-review-gates-evidence AC-4.7).
+		if !GateRefreshSkipDue(task, newHeadSHA) {
+			return nil
+		}
+		baseline := task.ReviewedHeadSHA
+		task = ReturnToGateAfterRefresh(task, newHeadSHA)
+		m.supersedeVerificationLocked(ctx, id, newHeadSHA)
+		m.tasks[id] = task
+		m.appendEventLocked(ctx, RefreshSkippedEvent(task.Workspace, id, reason, baseline, newHeadSHA))
+		return nil
+	}
 	baseline := task.ApprovedHeadSHA
 	task.ReviewedHeadSHA, task.ApprovedHeadSHA, task.ApprovalStale = newHeadSHA, newHeadSHA, false
 	task.RefreshBaselineSHA, task.RefreshHeadSHA, task.RefreshReviewScope = "", "", ""

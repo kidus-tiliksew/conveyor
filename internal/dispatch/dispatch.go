@@ -2217,6 +2217,13 @@ func (d *Dispatcher) handleIntervention(ctx context.Context, task core.Task, lat
 			if strings.TrimSpace(head) == "" {
 				return fmt.Errorf("%w for task %s; publish and review a task head before approving", ErrReviewedHeadUnavailable, current.ID)
 			}
+			// At merge_approval a pull request head that moved past the
+			// reviewed head starts the review of the new commits, and this
+			// approve binds nothing (req-review-gates-evidence AC-4.7;
+			// DEC-185(3)).
+			if err = d.refuseApproveOnMovedHeadLocked(lockedCtx, current); err != nil {
+				return err
+			}
 			if err = d.transition(lockedCtx, current.ID, core.TaskInterventionApproveReview, "", ""); err != nil {
 				return err
 			}

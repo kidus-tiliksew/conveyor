@@ -972,8 +972,22 @@ export class GateMutationError extends Error {
 // server names in its 409 answer (DEC-64(3)).
 export const mergeReadinessRefusals: Record<string, string> = {
   CONFLICTING: 'Not merged: the pull request has merge conflicts.',
-  STALE: 'Not merged: the pull request head moved past the reviewed head.',
+  STALE: 'Not merged: new commits need review. Conveyor will review them and bring this card back when they pass.',
   UNKNOWN: 'Not merged: GitHub cannot confirm the pull request is mergeable right now.',
+}
+
+// The server's STALE answer when a frozen refresh scope of none moved the
+// reviewed head without a review. It is shown as the server sends it, so the
+// card never claims that a review started (req-review-gates-evidence AC-4.7).
+export const staleReviewedHeadUpdated =
+  'The pull request changed. Conveyor updated the reviewed head without another review. Check the merge card again.'
+
+function staleRefusal(parsed: unknown) {
+  if (!parsed || typeof parsed !== 'object') return undefined
+  const envelope = parsed as { error?: unknown; message?: unknown }
+  return envelope.error === staleReviewedHeadUpdated || envelope.message === staleReviewedHeadUpdated
+    ? staleReviewedHeadUpdated
+    : undefined
 }
 
 // TaskRestartError is a failed restart. The message is the decoded API text
@@ -1004,7 +1018,9 @@ async function gateMutationError(response: Response) {
       ? parsed.readiness
       : undefined
   const message = readiness
-    ? (mergeReadinessRefusals[readiness] ?? `Not merged: the pull request is ${readiness}.`)
+    ? ((readiness === 'STALE' ? staleRefusal(parsed) : undefined) ??
+      mergeReadinessRefusals[readiness] ??
+      `Not merged: the pull request is ${readiness}.`)
     : apiErrorMessage(body, response.statusText)
   return new GateMutationError(message, response.status, readiness, body)
 }

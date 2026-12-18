@@ -162,7 +162,7 @@ var taskLifecycleTable = lifecycleTable{
 	string(TaskClaiming): {string(TaskIntakeFinalize): string(TaskQueued), string(TaskCancel): string(TaskClosed), string(TaskStartOver): string(TaskClosed)},
 	string(TaskQueued):   {string(TaskDispatchStart): string(TaskRunning), string(TaskOrderClaim): string(TaskRunning), string(TaskDispatchFailRetry): string(TaskQueued), string(TaskDispatchFailFinal): string(TaskParked), string(TaskRecoverRefresh): string(TaskQueued), string(TaskPlanReroute): string(TaskQueued), string(TaskGateSpec): string(TaskAwaiting), string(TaskMergeRecover): string(TaskMerged), string(TaskCancel): string(TaskClosed), string(TaskStartOver): string(TaskClosed), string(TaskBlueprintClose): string(TaskClosed)},
 	string(TaskRunning):  {string(TaskStageAdvance): string(TaskQueued), string(TaskStageBounce): string(TaskQueued), string(TaskStageBounceLimit): string(TaskAwaiting), string(TaskJobFail): string(TaskAwaiting), string(TaskTriagePark): string(TaskParked), string(TaskDispatchFailFinal): string(TaskParked), string(TaskGateSpec): string(TaskAwaiting), string(TaskGatePlanRevision): string(TaskAwaiting), string(TaskGateMerge): string(TaskAwaiting), string(TaskGateFindingDispute): string(TaskAwaiting), string(TaskReviewAccept): string(TaskApproved), string(TaskRecoverRefresh): string(TaskQueued), string(TaskPlanReroute): string(TaskQueued), string(TaskMergeRecover): string(TaskMerged), string(TaskCancel): string(TaskClosed), string(TaskStartOver): string(TaskClosed)},
-	string(TaskAwaiting): {string(TaskStageBounceLimit): string(TaskAwaiting), string(TaskInterventionReject): string(TaskClosed), string(TaskInterventionApproveSpec): string(TaskQueued), string(TaskInterventionApproveReview): string(TaskApproved), string(TaskInterventionRedirect): string(TaskQueued), string(TaskInterventionAdjudicateFindings): string(TaskQueued), string(TaskPlanReroute): string(TaskQueued), string(TaskMergeRecover): string(TaskMerged), string(TaskInterventionMerge): string(TaskMerged), string(TaskCancel): string(TaskClosed), string(TaskStartOver): string(TaskClosed)},
+	string(TaskAwaiting): {string(TaskStageBounceLimit): string(TaskAwaiting), string(TaskInterventionReject): string(TaskClosed), string(TaskInterventionApproveSpec): string(TaskQueued), string(TaskInterventionApproveReview): string(TaskApproved), string(TaskInterventionRedirect): string(TaskQueued), string(TaskInterventionAdjudicateFindings): string(TaskQueued), string(TaskPlanReroute): string(TaskQueued), string(TaskRefreshReview): string(TaskQueued), string(TaskMergeRecover): string(TaskMerged), string(TaskInterventionMerge): string(TaskMerged), string(TaskCancel): string(TaskClosed), string(TaskStartOver): string(TaskClosed)},
 	string(TaskApproved): {string(TaskMergeConfirm): string(TaskMerged), string(TaskRefreshReview): string(TaskQueued), string(TaskConflictDispatch): string(TaskQueued), string(TaskCancel): string(TaskClosed), string(TaskStartOver): string(TaskClosed)},
 	string(TaskParked):   {string(TaskRecover): string(TaskQueued), string(TaskCancel): string(TaskClosed), string(TaskStartOver): string(TaskClosed)},
 }
@@ -210,6 +210,22 @@ func TransitionPlanReroute(from TaskState, kind GateKind) (TaskState, error) {
 	}
 	if from == TaskAwaiting && kind != GateKindPlanApproval {
 		return "", &ErrInvalidTransition{Space: TaskLifecycle, From: string(from) + "/" + string(kind), Command: string(TaskPlanReroute)}
+	}
+	return to, nil
+}
+
+// TransitionGateRefresh applies refresh.review. From awaiting_human it
+// applies only at the merge_approval gate, where a pull request head that
+// moved past the reviewed head starts the refresh review of the new commits
+// (req-review-gates-evidence AC-4.7; DEC-185(3)). Every other gate is the
+// typed transition error. No conflict edge leaves the gate (DEC-64(4)).
+func TransitionGateRefresh(from TaskState, kind GateKind) (TaskState, error) {
+	to, err := TransitionTask(from, TaskRefreshReview)
+	if err != nil {
+		return "", err
+	}
+	if from == TaskAwaiting && kind != GateKindMergeApproval {
+		return "", &ErrInvalidTransition{Space: TaskLifecycle, From: string(from) + "/" + string(kind), Command: string(TaskRefreshReview)}
 	}
 	return to, nil
 }

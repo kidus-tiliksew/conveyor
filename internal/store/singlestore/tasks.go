@@ -897,6 +897,14 @@ func (s *Store) UpdateTaskClassification(ctx context.Context, id, class string) 
 func approvalValues(head string) map[string]any {
 	return map[string]any{"reviewed_head_sha": head, "approved_head_sha": head, "approval_stale": false, "refresh_baseline_sha": "", "refresh_head_sha": "", "refresh_review_scope": ""}
 }
+
+// gateReturnValues are the task columns of a gate refresh that returns to
+// merge_approval at head: the reviewed head moves, and the stale mark, the
+// refresh fields, and the approved head are cleared
+// (req-review-gates-evidence AC-4.7).
+func gateReturnValues(head string) map[string]any {
+	return map[string]any{"reviewed_head_sha": head, "approved_head_sha": "", "approval_stale": false, "refresh_baseline_sha": "", "refresh_head_sha": "", "refresh_review_scope": ""}
+}
 func (s *Store) BindTaskApproval(ctx context.Context, id, head string) error {
 	ctx = dbmetrics.WithReadLabel(ctx, "BindTaskApproval")
 	head = strings.TrimSpace(head)
@@ -977,6 +985,20 @@ func (s *Store) SkipTaskRefresh(ctx context.Context, id, head, reason string) er
 		}
 		if t.SetupContract.VerifyStage {
 			return fmt.Errorf("verify-stage tasks cannot skip refresh verification")
+		}
+		if store.AtMergeApprovalGate(t) {
+			// At the merge approval gate the skip moves the reviewed head
+			// only (req-review-gates-evidence AC-4.7).
+			if !store.GateRefreshSkipDue(t, head) {
+				return nil
+			}
+			if err = taskWrite(ctx, tx, id, gateReturnValues(head)); err != nil {
+				return err
+			}
+			if err = s.supersedeVerificationTx(ctx, tx, id, head); err != nil {
+				return err
+			}
+			return taskEvent(ctx, tx, store.RefreshSkippedEvent(t.Workspace, id, reason, t.ReviewedHeadSHA, head))
 		}
 		if err = taskWrite(ctx, tx, id, approvalValues(head)); err != nil {
 			return err
@@ -1603,6 +1625,13 @@ func (s *Store) applyTaskCommandClaimedTx(ctx context.Context, tx *sql.Tx, id st
 				return specErr
 			}
 		}
+		if command.GateRefresh != nil && !store.GateRefreshDue(before, command.GateRefresh) {
+			// Another observer or a competing act moved the gate on first
+			// (component-submission-merge invariants 21 and 31).
+			taskops.NoteNoOpCommand(ctx)
+			result = before
+			return nil
+		}
 		if command, err = store.PrepareTaskCommand(command, core.TaskState(before.State), before.GateKind, before.PlanState); err != nil {
 			return err
 		}
@@ -1661,6 +1690,15 @@ func (s *Store) applyTaskCommandClaimedTx(ctx context.Context, tx *sql.Tx, id st
 		kind := core.GateKindFor(state, command.Kind)
 		values := map[string]any{"state": state, "gate_kind": string(kind)}
 		result = before
+		if command.GateRefresh != nil {
+			// The stale mark commits with the transition, so no reader sees
+			// an unreviewed head still offered at the gate
+			// (req-review-gates-evidence AC-4.7).
+			result = store.ApplyGateRefreshMark(result, *command.GateRefresh)
+			values["approved_head_sha"], values["approval_stale"] = "", true
+			values["refresh_baseline_sha"], values["refresh_head_sha"] = command.GateRefresh.Baseline, command.GateRefresh.Head
+			values["refresh_review_scope"], values["reviewed_head_sha"] = command.GateRefresh.Scope, command.GateRefresh.Head
+		}
 		result.State = state
 		result.GateKind = kind
 		if planMove != nil {
@@ -1687,6 +1725,14 @@ func (s *Store) applyTaskCommandClaimedTx(ctx context.Context, tx *sql.Tx, id st
 			}
 			actor := store.ActorFromContext(ctx)
 			if _, err := cancelTaskWorkOrdersTx(ctx, tx, id, command.Kind, actor.ID, actor.Role, time.Now().UTC()); err != nil {
+				return err
+			}
+		}
+		if command.GateRefresh != nil {
+			if err := s.supersedeVerificationTx(ctx, tx, id, command.GateRefresh.Head); err != nil {
+				return err
+			}
+			if err := taskEvent(ctx, tx, store.GateRefreshStaleEvent(before.Workspace, id, *command.GateRefresh)); err != nil {
 				return err
 			}
 		}

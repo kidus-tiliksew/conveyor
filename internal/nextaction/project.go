@@ -329,6 +329,11 @@ func dependencyUnsatisfiable(in Input) bool {
 	return hit != nil && hit.DependencyUnsatisfiable
 }
 
+// MergeApprovalStaleSummary is the merge gate's summary when the cached
+// readiness is STALE: it names the factory's own remedy, and it does not ask
+// a person to merge commits no review saw.
+const MergeApprovalStaleSummary = "New commits need review. Conveyor will review them and bring this card back when they pass."
+
 func stalled(in Input) bool {
 	hit := stallIn(in)
 	return hit != nil && hit.Reason != ""
@@ -352,6 +357,12 @@ func finish(in Input, row built, secondary []Secondary) NextAction {
 	summary := render(entry.Summary, vars)
 	if row.kind == KindRetrying {
 		summary = summaryWithRetry(summary, vars)
+	}
+	if row.kind == KindMergeApproval && in.MergeReadiness != nil && in.MergeReadiness.State == "STALE" {
+		// A moved head at the merge gate needs no person: the factory reviews
+		// the new commits and the gate returns (req-review-gates-evidence
+		// AC-4.7; DEC-185(3)).
+		summary = MergeApprovalStaleSummary
 	}
 	specs := entry.Choices
 	switch {

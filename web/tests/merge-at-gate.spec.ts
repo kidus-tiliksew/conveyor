@@ -1,0 +1,179 @@
+import { join } from 'node:path'
+import { expect, type Page, type Route } from '@playwright/test'
+import { generateLedger, test } from './helpers/bounded-detail'
+import { callerIdentity } from './helpers/caller-identity'
+
+// The merge approval gate after the pull request head moved past the reviewed
+// head (req-review-gates-evidence AC-4.7; DEC-185(3)). The card says that
+// Conveyor reviews the new commits and brings the card back, and a merge the
+// server refuses on a moved head shows the same remedy. With
+// CONVEYOR_SCREENSHOT_DIR set, the second test captures the task page, the
+// refusal, and the Inbox detail at 375 px and at 1280 px.
+
+const staleSummary = 'New commits need review. Conveyor will review them and bring this card back when they pass.'
+const staleCard = 'New commits need review. Conveyor will review them and bring this card back when they pass.'
+const staleRefusal =
+  'Not merged: new commits need review. Conveyor will review them and bring this card back when they pass.'
+const startedAnswer =
+  'The pull request changed. Conveyor started reviewing the new commits. The merge card will return after review passes.'
+const skippedAnswer =
+  'The pull request changed. Conveyor updated the reviewed head without another review. Check the merge card again.'
+
+const head = 'feedfacecafebeef00112233445566778899aabb'
+
+function choice(task: string, id: string, label: string, path: string) {
+  return {
+    id,
+    label,
+    effect: `${label} effect`,
+    method: 'POST',
+    path: path.replace('{id}', task),
+    capability: 'operate_gates',
+    allowed: true,
+  }
+}
+
+// The server's statement at merge_approval: a STALE peek refuses the merge
+// and names the factory's remedy; a MERGEABLE peek offers it.
+function gateAction(task: string, stale: boolean) {
+  const approve = choice(task, 'approve', 'Approve only', '/v1/tasks/{id}/review')
+  const changes = choice(task, 'request_changes', 'Request changes…', '/v1/tasks/{id}/request-changes')
+  return {
+    kind: 'merge_approval',
+    label: 'Approve merge',
+    actor: 'operator',
+    judgment: true,
+    summary: stale ? staleSummary : 'The reviewed branch is waiting for merge approval.',
+    question: '',
+    deadline: null,
+    choices: stale ? [approve, changes] : [choice(task, 'merge', 'Merge', '/v1/tasks/{id}/merge'), approve, changes],
+    details: stale ? { refusals: [{ choice: 'merge', text: 'merge readiness STALE' }] } : {},
+  }
+}
+
+function gateDetail(task: string, stale: boolean) {
+  const { item } = generateLedger({
+    taskId: task,
+    total: 40,
+    reconciled: 20,
+    human: 2,
+    title: 'Refresh the merge card',
+  })
+  return { ...item, merge_readiness: { state: stale ? 'STALE' : 'MERGEABLE', head_sha: head, number: 4242 } }
+}
+
+// serve answers the task detail, the next action, the Inbox, and the merge
+// act. mergeAnswer is the 409 body the merge act answers.
+async function serve(page: Page, mergeAnswer: () => Record<string, string>) {
+  await page.addInitScript(() => localStorage.setItem('conveyor-workspace', 'demo'))
+  await page.route('**/v1/**', async (route: Route) => {
+    const request = route.request()
+    const path = new URL(request.url()).pathname
+    if (path === '/v1/workspaces') return route.fulfill({ json: [{ id: 'demo', name: 'Demo' }] })
+    if (path === '/v1/me')
+      return route.fulfill({ json: callerIdentity({ id: 'usr_operator', role: 'operator' }, request) })
+    if (path === '/v1/workspace') return route.fulfill({ json: { workspace: 'demo', repos: ['widgets'] } })
+    if (path.endsWith('/events/stream')) return route.fulfill({ status: 204, body: '' })
+    if (path === '/v1/next-actions') {
+      const detail = gateDetail('gate-stale', true)
+      const { label, actor, kind, judgment, summary, deadline } = gateAction('gate-stale', true)
+      return route.fulfill({
+        json: {
+          items: [
+            { band: 'decisions', task: detail.task, next_action: { label, actor, kind, judgment, summary, deadline } },
+          ],
+          acts: [],
+        },
+        headers: { 'X-Conveyor-Total': '1' },
+      })
+    }
+    if (path === '/v1/pending-proposals')
+      return route.fulfill({
+        json: { items: [], attention: { task_count: 1, pending_proposal_count: 0, operator_decisions: 1, total: 1 } },
+      })
+    const nextAction = path.match(/^\/v1\/tasks\/([^/]+)\/next-action$/)
+    if (nextAction) {
+      const task = decodeURIComponent(nextAction[1])
+      return route.fulfill({ json: gateAction(task, task === 'gate-stale') })
+    }
+    const activity = path.match(/^\/v1\/tasks\/([^/]+)\/activity$/)
+    if (activity) {
+      const task = decodeURIComponent(activity[1])
+      return route.fulfill({ json: gateDetail(task, task === 'gate-stale') })
+    }
+    const subscription = path.match(/^\/v1\/tasks\/([^/]+)\/subscription$/)
+    if (subscription)
+      return route.fulfill({
+        json: {
+          task_id: decodeURIComponent(subscription[1]),
+          state: null,
+          effective_scope: 'subscribed',
+          subscribed: false,
+        },
+      })
+    if (request.method() === 'POST' && path.endsWith('/merge'))
+      return route.fulfill({ status: 409, json: mergeAnswer() })
+    return route.fulfill({ json: [] })
+  })
+}
+
+const humanGate = (page: Page) => page.getByRole('region', { name: 'Next action' })
+
+async function refuseMerge(page: Page) {
+  await humanGate(page).getByRole('button', { name: 'Merge', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: 'Confirm merge' })
+  await dialog.locator('[data-confirm-merge]').click()
+  return dialog
+}
+
+test('a moved head names the factory review on the card and in the merge refusal', async ({ page }) => {
+  let answer: Record<string, string> = { error: startedAnswer, readiness: 'STALE' }
+  await serve(page, () => answer)
+  await page.goto('/w/demo/tasks/gate-stale/full')
+  const status = humanGate(page).locator('[data-merge-status="STALE"]')
+  await expect(status).toHaveText(staleCard)
+  await expect(page.getByText("Can't merge.")).toHaveCount(0)
+  await expect(page.getByText('moved since review')).toHaveCount(0)
+  await expect(humanGate(page).getByRole('button', { name: 'Approve only' })).toBeEnabled()
+
+  // A merge offered at a cached MERGEABLE peek that the server refuses on a
+  // moved head shows the remedy; the skip answer is shown as the server sends
+  // it, so no review is claimed.
+  for (const [served, shown] of [
+    [startedAnswer, staleRefusal],
+    [skippedAnswer, skippedAnswer],
+  ]) {
+    answer = { error: served, readiness: 'STALE' }
+    await page.goto('/w/demo/tasks/gate-moved/full')
+    const dialog = await refuseMerge(page)
+    await expect(dialog.getByText(shown, { exact: true })).toBeVisible()
+    await expect(page.getByText('moved past the reviewed head')).toHaveCount(0)
+  }
+})
+
+test('the moved-head card, refusal, and Inbox detail render at phone and desktop widths', async ({ page }) => {
+  const dir = process.env.CONVEYOR_SCREENSHOT_DIR
+  test.skip(!dir, 'captures screenshots only when CONVEYOR_SCREENSHOT_DIR is set')
+  await serve(page, () => ({ error: startedAnswer, readiness: 'STALE' }))
+  for (const width of [375, 1280]) {
+    await page.setViewportSize({ width, height: 900 })
+    await page.goto('/w/demo/tasks/gate-stale/full')
+    const status = humanGate(page).locator('[data-merge-status="STALE"]')
+    await expect(status).toHaveText(staleCard)
+    await humanGate(page).scrollIntoViewIfNeeded()
+    await page.screenshot({ path: join(dir as string, `merge-gate-stale-task-${width}.png`), fullPage: false })
+
+    await page.goto('/w/demo/tasks/gate-moved/full')
+    const dialog = await refuseMerge(page)
+    await expect(dialog.getByText(staleRefusal, { exact: true })).toBeVisible()
+    await page.screenshot({ path: join(dir as string, `merge-gate-stale-refusal-${width}.png`) })
+
+    await page.goto('/w/demo/inbox')
+    const detail = page.locator('[data-inbox-detail] [data-inbox-item]')
+    // A phone shows the list first; the row opens the detail.
+    if (width < 768) await page.locator('[data-inbox-row-item]').filter({ hasText: 'Refresh the merge card' }).click()
+    await expect(detail.locator('[data-merge-status="STALE"]')).toHaveText(staleCard)
+    await expect(detail.locator('[data-merge-status="STALE"]')).toBeVisible()
+    await page.screenshot({ path: join(dir as string, `merge-gate-stale-inbox-${width}.png`) })
+  }
+})

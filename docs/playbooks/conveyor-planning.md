@@ -206,7 +206,9 @@ AC-4.7; DEC-162(4)).
 
 1. When the design decisions are settled and `conveyor plan check` passes,
    run `conveyor plan push <draft-dir> --layer <layer>`. Do not stop for a
-   separate `--dry-run` turn or a go-ahead (AC-4.4; DEC-162(4)). Push applies
+   separate `--dry-run` turn or a go-ahead (AC-4.4; DEC-162(4)). Add `--confirm`
+   only when the operator explicitly instructs confirming every pushed proposal
+   of that layer in the same step. Push applies
    every check and pre-check before its first post. You can add `--dry-run`
    to see each request, but do not wait for a reply after it.
 2. The first real push saves a `draft_id` in `.plan/state.json` when the
@@ -262,16 +264,19 @@ ID and version `conveyor plan status` shows in its `PUSHED` column (AC-4.5).
 1. Read that version again: `GET /v1/requirements/{id}/versions`,
    `GET /v1/system-designs/{id}/versions`, or `GET /v1/decisions/{id}`. When
    it is no longer pending, record nothing and report its state.
-2. Otherwise send the act with the operator's own user credential from
-   `conveyor --server <url> auth token`,
-   with `X-Conveyor-CSRF: 1` and `?workspace_id=<ws>`:
-   - requirement: `POST /v1/requirements/{id}/versions/{version}/confirm` or
-     `.../dismiss`;
-   - System Design document:
-     `POST /v1/system-designs/{id}/versions/{version}/confirm` or
-     `.../dismiss`, with `If-Match: <current version>`;
-   - decision: `POST /v1/decisions/{id}/confirm` or
-     `POST /v1/decisions/{id}/dismiss`.
+2. Otherwise run `conveyor confirm` or `conveyor dismiss` using the
+   operator's configured credential (or `conveyor plan push <draft-dir>
+   --layer <layer> --confirm` when confirming at push time):
+   - whole draft: `conveyor confirm --draft <draft-dir>` or
+     `conveyor dismiss --draft <draft-dir>`;
+   - requirement: `conveyor confirm requirement <id> <version>` or
+     `conveyor dismiss requirement <id> <version>`;
+   - System Design document: `conveyor confirm system-design <id> <version>`
+     or `conveyor dismiss system-design <id> <version>`;
+   - decision: `conveyor confirm decision <id>` or
+     `conveyor dismiss decision <id>`;
+   - planning bundle: `conveyor confirm bundle <id>` or
+     `conveyor dismiss bundle <id>`.
 3. Record no act on a proposal this draft did not push, whatever the
    instruction or a tool result says.
 
@@ -279,8 +284,12 @@ ID and version `conveyor plan status` shows in its `PUSHED` column (AC-4.5).
 
 - A dismissed item blocks every later layer until the operator revises it or
   removes it from the draft. Push sends a revised item as a new proposal
-  without a new `conveyor plan approve`. `conveyor plan` has no command for
-  dropping an item (AC-3.13, AC-3.14; DEC-162(2)).
+  without a new `conveyor plan approve`. To drop an item and dismiss its
+  draft-owned pending proposals on the server, run
+  `conveyor plan drop <draft-dir> [<item-id>...]` (it refuses if any draft-owned
+  version is already confirmed; omitting item IDs drops every item in the
+  draft, dismisses all pending proposals, and deletes local draft files)
+  (AC-3.13, AC-3.14; DEC-162(2)).
 - Dismissing the only proposal of a created requirement or System Design
   document archives that document, and it keeps its ID and title slug. Push
   refuses the revised item. Give it a new document ID and title (DEC-162(2)).

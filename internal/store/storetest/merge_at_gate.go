@@ -1,6 +1,7 @@
 package storetest
 
 import (
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -10,6 +11,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/queue"
 	"github.com/kidus-tiliksew/conveyor/internal/queue/logqueue"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
+	"github.com/kidus-tiliksew/conveyor/internal/taskops"
 )
 
 // runCheckStatusDeadline is the shared check-status storage contract
@@ -164,4 +166,247 @@ func runCheckStatusDeadline(t *testing.T, x Fixture) {
 	if err != nil || len(foreign) != 0 {
 		t.Fatalf("foreign workspace read = %+v, %v", foreign, err)
 	}
+}
+
+// runGateRefresh is the shared contract of the refresh started at the
+// merge_approval gate (req-review-gates-evidence AC-4.2, AC-4.7;
+// DEC-185(3); feature-stops-clear-themselves change 3;
+// component-submission-merge invariants 21 and 31). refresh.review leaves
+// awaiting_human only at merge_approval with its stale mark, which commits
+// with the transition and binds no approved head. A repeat for the same head
+// pair is a no-op, a later submission advances the refresh head, an approved
+// round returns the task to merge_approval at the new reviewed head with the
+// refresh cleared and no approval, a changes-requested round takes the shared
+// bounce, and a frozen refresh scope none that skips moves the reviewed head
+// only. Earlier seat coverage cannot satisfy the refresh round.
+func runGateRefresh(t *testing.T, x Fixture) {
+	st, ctx, workspace := x.Backend, x.Context, x.Workspace
+	plane := taskops.New(st)
+	const reviewed = "gate-reviewed"
+	refresh := func(baseline, head string) taskops.Command {
+		return taskops.Command{Kind: core.TaskRefreshReview, NextStage: core.StageReview, ProjectStages: true,
+			GateRefresh: &taskops.GateRefresh{Baseline: baseline, Head: head, Scope: "delta", Reason: "head-changed"}}
+	}
+	count := func(t *testing.T, id, kind string) int {
+		t.Helper()
+		n := 0
+		for _, event := range listEventsOK(t, st, ctx, id) {
+			if event.Kind == kind {
+				n++
+			}
+		}
+		return n
+	}
+	lastCommand := func(t *testing.T, id string) core.TaskCommand {
+		t.Helper()
+		events := listEventsOK(t, st, ctx, id)
+		for i := len(events) - 1; i >= 0; i-- {
+			if events[i].Kind != "task.state_changed" {
+				continue
+			}
+			var changed struct {
+				Command core.TaskCommand `json:"command"`
+			}
+			requireOK(t, json.Unmarshal(events[i].Payload, &changed))
+			return changed.Command
+		}
+		t.Fatal("no task.state_changed")
+		return ""
+	}
+	// decide records one seat verdict of a review round.
+	decide := func(t *testing.T, id string, order core.WorkOrder, verdict, kind, baseline, head string) {
+		t.Helper()
+		decision := core.ReviewDecision{TaskID: id, JobID: order.JobID, ReviewWorkOrderID: order.ID, ReviewRound: order.ReviewRound, ReviewSeat: order.ReviewSeat,
+			Verdict: verdict, ReasonCode: "verified", Summary: verdict, MaxBounces: 3, ReviewedCommitSHA: head,
+			ReviewKind: kind, BaselineSHA: baseline, HeadSHA: head, Level: core.L2, PolicyVersion: 1, MergeApproval: true}
+		if verdict == "changes_requested" {
+			decision.ReasonCode, decision.Feedback = "fix", "fix the new commits"
+			decision.Findings = []core.ReviewFinding{{Severity: core.FindingSeverityP1, Problem: "regression", RequestedFix: "fix"}}
+		}
+		requireOK(t, plane.AcceptReviewDecision(ctx, decision))
+	}
+	// round opens a two-seat review round of kind at the task's refresh pair.
+	round := func(t *testing.T, id string, number int, kind, baseline, head string) []core.WorkOrder {
+		t.Helper()
+		jobs, orders := reviewRound(id, number)
+		for i := range orders {
+			orders[i].ReviewKind, orders[i].BaselineSHA, orders[i].HeadSHA = kind, baseline, head
+		}
+		requireOK(t, CreateReviewRound(ctx, st, id, jobs, orders))
+		return orders
+	}
+	// gateTask files a task whose first review round approved reviewed, so
+	// the round took gate.merge and recorded seat coverage at that head.
+	gateTask := func(t *testing.T) string {
+		t.Helper()
+		id := core.NewTaskID()
+		requireOK(t, st.CreateTask(ctx, core.Task{ID: id, Workspace: workspace, Repo: "conveyor", BaseBranch: "main", Branch: "conveyor/task-" + id,
+			State: core.TaskRunning, NextStage: core.StageReview, MergeApproval: true, PolicyVersion: 1, Level: core.L2, CreatedAt: time.Now().UTC()}))
+		for _, order := range round(t, id, 1, "", "", reviewed) {
+			decide(t, id, order, "approve", "", "", reviewed)
+		}
+		task, err := st.GetTask(ctx, id)
+		requireOK(t, err)
+		if task.State != core.TaskAwaiting || task.GateKind != core.GateKindMergeApproval || task.ReviewedHeadSHA != reviewed || task.ApprovedHeadSHA != "" {
+			t.Fatalf("gate task=%+v", task)
+		}
+		return id
+	}
+	assertMarked := func(t *testing.T, id, baseline, head string) {
+		t.Helper()
+		task, err := st.GetTask(ctx, id)
+		requireOK(t, err)
+		if task.State != core.TaskQueued || task.GateKind != "" || task.NextStage != core.StageReview || !task.ApprovalStale ||
+			task.RefreshBaselineSHA != baseline || task.RefreshHeadSHA != head || task.RefreshReviewScope != "delta" ||
+			task.ReviewedHeadSHA != head || task.ApprovedHeadSHA != "" {
+			t.Fatalf("marked task=%+v", task)
+		}
+	}
+
+	t.Run("guarded transition and replay", func(t *testing.T) {
+		id := gateTask(t)
+		before := len(listEventsOK(t, st, ctx, id))
+		for name, command := range map[string]taskops.Command{
+			"without the stale mark":   {Kind: core.TaskRefreshReview, NextStage: core.StageReview, ProjectStages: true},
+			"with equal heads":         refresh(reviewed, reviewed),
+			"with a none scope":        {Kind: core.TaskRefreshReview, NextStage: core.StageReview, ProjectStages: true, GateRefresh: &taskops.GateRefresh{Baseline: reviewed, Head: "gate-new", Scope: "none"}},
+			"on another command":       {Kind: core.TaskRecoverRefresh, NextStage: core.StageReview, ProjectStages: true, GateRefresh: &taskops.GateRefresh{Baseline: reviewed, Head: "gate-new", Scope: "delta"}},
+			"no conflict edge":         {Kind: core.TaskConflictDispatch, NextStage: core.StageImplement, ProjectStages: true},
+			"from a stale merge state": {Kind: core.TaskStageAdvance, NextStage: core.StageReview, ProjectStages: true, GateRefresh: &taskops.GateRefresh{Baseline: reviewed, Head: "gate-new", Scope: "delta"}},
+		} {
+			if _, err := plane.Perform(ctx, id, command); err == nil {
+				t.Fatalf("%s: refresh.review accepted", name)
+			}
+		}
+		if after := len(listEventsOK(t, st, ctx, id)); after != before {
+			t.Fatalf("refused commands appended %d events", after-before)
+		}
+		// A baseline that is not the reviewed head is a no-op.
+		if out, err := plane.Perform(ctx, id, refresh("other-head", "gate-new")); err != nil || !out.NoOp {
+			t.Fatalf("other baseline out=%+v err=%v", out, err)
+		}
+		out, err := plane.Perform(ctx, id, refresh(reviewed, "gate-new"))
+		if err != nil || out.NoOp || out.Task.State != core.TaskQueued || out.Task.ApprovedHeadSHA != "" || !out.Task.ApprovalStale {
+			t.Fatalf("gate refresh out=%+v err=%v", out, err)
+		}
+		assertMarked(t, id, reviewed, "gate-new")
+		if lastCommand(t, id) != core.TaskRefreshReview || count(t, id, "approval.stale") != 1 || count(t, id, "approval.bound") != 0 {
+			t.Fatalf("events=%v", listEventsOK(t, st, ctx, id))
+		}
+		// The same pair again is a no-op and appends nothing.
+		events := len(listEventsOK(t, st, ctx, id))
+		if out, err := plane.Perform(ctx, id, refresh(reviewed, "gate-new")); err != nil || !out.NoOp {
+			t.Fatalf("replay out=%+v err=%v", out, err)
+		}
+		if len(listEventsOK(t, st, ctx, id)) != events {
+			t.Fatal("replay appended events")
+		}
+		assertMarked(t, id, reviewed, "gate-new")
+		// refresh.review at another gate is the typed transition error.
+		other := createRunningTask(t, st, ctx, workspace)
+		_, err = plane.Perform(ctx, other, taskops.Command{Kind: core.TaskGateSpec, RecoveryStage: core.StageImplement, ProjectStages: true})
+		requireOK(t, err)
+		if out, err := plane.Perform(ctx, other, refresh(reviewed, "gate-new")); err == nil && !out.NoOp {
+			t.Fatalf("refresh.review left the plan approval gate: %+v", out.Task)
+		}
+		var invalid *core.ErrInvalidTransition
+		if _, err := plane.Perform(ctx, other, taskops.Command{Kind: core.TaskRefreshReview, NextStage: core.StageReview, ProjectStages: true}); !errors.As(err, &invalid) {
+			t.Fatalf("refresh.review at the plan approval gate err=%v, want the typed transition error", err)
+		}
+		if task, _ := st.GetTask(ctx, other); task.GateKind != core.GateKindPlanApproval || task.ApprovalStale {
+			t.Fatalf("plan gate task=%+v", task)
+		}
+	})
+
+	t.Run("advance, approve, and return to the gate", func(t *testing.T) {
+		id := gateTask(t)
+		_, err := plane.Perform(ctx, id, refresh(reviewed, "gate-new"))
+		requireOK(t, err)
+		_, err = plane.Perform(ctx, id, taskops.Command{Kind: core.TaskDispatchStart})
+		requireOK(t, err)
+		// A later submission advances the refresh head and keeps the
+		// baseline and the empty approval (invariant 31).
+		requireOK(t, st.AdvanceTaskRefreshHead(ctx, id, "gate-fix"))
+		task, err := st.GetTask(ctx, id)
+		requireOK(t, err)
+		if task.RefreshBaselineSHA != reviewed || task.RefreshHeadSHA != "gate-fix" || task.ReviewedHeadSHA != "gate-fix" || task.ApprovedHeadSHA != "" || !task.ApprovalStale {
+			t.Fatalf("advanced task=%+v", task)
+		}
+		// Seat coverage from the first round cannot satisfy the refresh
+		// round: one approving seat of two leaves it pending.
+		orders := round(t, id, 2, "refresh", reviewed, "gate-fix")
+		decide(t, id, orders[0], "approve", "refresh", reviewed, "gate-fix")
+		if task, _ = st.GetTask(ctx, id); task.State != core.TaskRunning || count(t, id, "review.round_pending") == 0 {
+			t.Fatalf("one seat settled the refresh round: %+v", task)
+		}
+		decide(t, id, orders[1], "approve", "refresh", reviewed, "gate-fix")
+		task, err = st.GetTask(ctx, id)
+		requireOK(t, err)
+		if task.State != core.TaskAwaiting || task.GateKind != core.GateKindMergeApproval || task.ReviewedHeadSHA != "gate-fix" ||
+			task.ApprovedHeadSHA != "" || task.ApprovalStale || task.RefreshBaselineSHA != "" || task.RefreshHeadSHA != "" || task.RefreshReviewScope != "" {
+			t.Fatalf("returned task=%+v", task)
+		}
+		if lastCommand(t, id) != core.TaskGateMerge || count(t, id, "approval.bound") != 0 || count(t, id, "intervention.approve") != 0 {
+			t.Fatalf("events=%v", listEventsOK(t, st, ctx, id))
+		}
+		if approvals, err := st.ListTaskApprovals(ctx, id); err != nil || len(approvals) != 0 {
+			t.Fatalf("approvals=%+v err=%v", approvals, err)
+		}
+		listed, err := st.ListTasksFiltered(ctx, store.TaskFilter{States: []core.TaskState{core.TaskAwaiting}})
+		requireOK(t, err)
+		for _, candidate := range listed {
+			if candidate.ID == id && (candidate.ApprovedHeadSHA != "" || candidate.ApprovalStale || candidate.ReviewedHeadSHA != "gate-fix") {
+				t.Fatalf("listed task=%+v", candidate)
+			}
+		}
+		// A fresh gate episode starts from the new reviewed head.
+		_, err = plane.Perform(ctx, id, refresh("gate-fix", "gate-next"))
+		requireOK(t, err)
+		assertMarked(t, id, "gate-fix", "gate-next")
+	})
+
+	t.Run("changes requested takes the shared bounce", func(t *testing.T) {
+		id := gateTask(t)
+		_, err := plane.Perform(ctx, id, refresh(reviewed, "gate-new"))
+		requireOK(t, err)
+		_, err = plane.Perform(ctx, id, taskops.Command{Kind: core.TaskDispatchStart})
+		requireOK(t, err)
+		bounced := count(t, id, "pipeline.bounced")
+		for _, order := range round(t, id, 2, "refresh", reviewed, "gate-new") {
+			decide(t, id, order, "changes_requested", "refresh", reviewed, "gate-new")
+		}
+		task, err := st.GetTask(ctx, id)
+		requireOK(t, err)
+		if count(t, id, "pipeline.bounced") != bounced+1 || task.State != core.TaskQueued || task.NextStage != core.StageImplement || task.ApprovedHeadSHA != "" || !task.ApprovalStale {
+			t.Fatalf("bounced task=%+v bounces=%d", task, count(t, id, "pipeline.bounced")-bounced)
+		}
+	})
+
+	t.Run("skip under a frozen none moves the reviewed head only", func(t *testing.T) {
+		id := gateTask(t)
+		requireOK(t, st.SkipTaskRefresh(ctx, id, "gate-skip", "clean-update"))
+		task, err := st.GetTask(ctx, id)
+		requireOK(t, err)
+		if task.State != core.TaskAwaiting || task.GateKind != core.GateKindMergeApproval || task.ReviewedHeadSHA != "gate-skip" ||
+			task.ApprovedHeadSHA != "" || task.ApprovalStale || task.RefreshHeadSHA != "" {
+			t.Fatalf("skipped task=%+v", task)
+		}
+		events := listEventsOK(t, st, ctx, id)
+		var skipped map[string]any
+		for _, event := range events {
+			if event.Kind == "review.refresh_skipped" {
+				requireOK(t, json.Unmarshal(event.Payload, &skipped))
+			}
+		}
+		if skipped["approved_head"] != reviewed || skipped["new_head"] != "gate-skip" || skipped["reason_code"] != "clean-update" {
+			t.Fatalf("review.refresh_skipped=%v", skipped)
+		}
+		requireOK(t, st.SkipTaskRefresh(ctx, id, "gate-skip", "clean-update"))
+		if len(listEventsOK(t, st, ctx, id)) != len(events) {
+			t.Fatal("a repeated skip appended events")
+		}
+		if orders, err := st.ListTaskWorkOrders(ctx, id); err != nil || len(orders) != 2 {
+			t.Fatalf("orders=%d err=%v, want only the first round", len(orders), err)
+		}
+	})
 }

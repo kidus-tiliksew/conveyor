@@ -235,7 +235,14 @@ export function mergeStatus({
     case 'CONFLICTING':
       return { tone: 'attention', state, lead: "Can't merge.", text: ` ${Pr} conflicts with its base branch.` }
     case 'STALE':
-      return { tone: 'attention', state, lead: "Can't merge.", text: ` ${Pr} moved since review.` }
+      // A moved head needs no person: Conveyor reviews the new commits and
+      // the card returns (req-review-gates-evidence AC-4.7).
+      return {
+        tone: 'attention',
+        state,
+        lead: 'New commits need review.',
+        text: ' Conveyor will review them and bring this card back when they pass.',
+      }
     default:
       return { tone: 'attention', state, lead: '', text: refusal }
   }
