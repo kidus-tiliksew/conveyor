@@ -32,6 +32,32 @@ when `--server` names a different server, and the source that won is reported by
 errors, never the credential itself. Requests carry
 `Authorization: Bearer <token>` and `X-Workspace-ID`.
 
+### Refusals
+
+Some server refusals have a typed body. The body holds a stable code in
+`error`, the `message`, the `unchanged` text, and a `next_step` with its
+actor. For such a body, the command prints one line on standard error and
+exits non-zero:
+
+```text
+error: <message> <unchanged> Next: <actor>: <step> (<command>)
+```
+
+- The actor is `You`, `Another agent`, `The operator`, or `Conveyor`.
+- When the step has an earliest time, `Not before <time>.` follows the step.
+- When the step names no command, the tool call is in the parentheses.
+- When the step names neither, the line has no parentheses.
+- When the refusal has no next step, the line has no `Next:` part. The
+  `unchanged` text then names `conveyor task status <id>`.
+
+Run the command in the parentheses with its IDs as printed. The error keeps
+the code for a caller in the CLI. The server also sends the code in the
+`X-Conveyor-Error-Code` header.
+
+Every other refusal prints as before: `error: <status>: <body>`. A 401 still
+names the credential source. A body that is not a complete typed refusal
+prints as the server sent it.
+
 `checkout`, `config`, and `kit verify` also resolve a local configuration
 file, in this order: explicit `--config`, `CONVEYOR_CONFIG`, an existing
 `./conveyor.yaml`, then the per-user default at
