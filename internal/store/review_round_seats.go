@@ -710,11 +710,34 @@ func PlanReviewSeatAddition(in ReviewSeatAdditionInputs) (ReviewSeatAdditionPlan
 		members = append(members, order)
 	}
 	sort.Slice(members, func(i, j int) bool { return members[i].ReviewSeat < members[j].ReviewSeat })
-	prior := len(members)
-	for i, order := range members {
-		if order.ReviewSeat != i+1 {
+	var existingRecord ReviewRoundSeats
+	var recordExists bool
+	for _, record := range in.Records {
+		if record.TaskID == task.ID && record.ReviewRound == round {
+			existingRecord, recordExists = record, true
+		}
+	}
+	occupied := make(map[int]bool, len(members)+len(existingRecord.CarriedSeats))
+	for _, order := range members {
+		if order.ReviewSeat < 1 || occupied[order.ReviewSeat] {
 			return ReviewSeatAdditionPlan{}, fmt.Errorf("review round %d of task %s seats are not contiguous from 1", round, task.ID)
 		}
+		occupied[order.ReviewSeat] = true
+	}
+	for _, cs := range existingRecord.CarriedSeats {
+		if cs.SeatIndex < 1 || occupied[cs.SeatIndex] {
+			return ReviewSeatAdditionPlan{}, fmt.Errorf("review round %d of task %s seats are not contiguous from 1", round, task.ID)
+		}
+		occupied[cs.SeatIndex] = true
+	}
+	prior := len(occupied)
+	for seat := 1; seat <= prior; seat++ {
+		if !occupied[seat] {
+			return ReviewSeatAdditionPlan{}, fmt.Errorf("review round %d of task %s seats are not contiguous from 1", round, task.ID)
+		}
+	}
+	if recordExists && existingRecord.SeatCount != prior {
+		return ReviewSeatAdditionPlan{}, fmt.Errorf("review round %d of task %s seats are not contiguous from 1", round, task.ID)
 	}
 	if request.Add > MaxReviewSeatCount-prior {
 		return ReviewSeatAdditionPlan{}, fmt.Errorf("%w: %d seats plus %d exceeds %d", ErrReviewSeatAdditionInvalid, prior, request.Add, MaxReviewSeatCount)
@@ -744,12 +767,8 @@ func PlanReviewSeatAddition(in ReviewSeatAdditionInputs) (ReviewSeatAdditionPlan
 		})
 		ids = append(ids, id)
 	}
-	for _, record := range in.Records {
-		if record.TaskID == task.ID && record.ReviewRound == round {
-			plan.Record, plan.RecordExists = record, true
-		}
-	}
-	if plan.RecordExists {
+	if recordExists {
+		plan.Record, plan.RecordExists = existingRecord, true
 		plan.Record.SeatCount = seatCount
 	} else {
 		plan.Record = ReviewRoundSeats{TaskID: task.ID, ReviewRound: round, SeatCount: seatCount, SeatCountSource: ReviewSeatSourceCarried,

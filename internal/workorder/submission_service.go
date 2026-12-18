@@ -911,12 +911,16 @@ func (s *Service) resolveSubmissionCarryForwardPlan(ctx context.Context, task co
 	if cfgErr == nil {
 		if seats, seatErr := dispatch.ResolveTaskReviewRoundSeats(ctx, s.Store, cfg, task, nextRound); seatErr == nil {
 			if len(plan.CarriedSeats) >= seats.SeatCount {
-				for _, cs := range plan.CarriedSeats {
-					plan.DeltaTargets = append(plan.DeltaTargets, store.SubmissionCarryForwardDeltaTarget{
-						SeatIndex:   cs.SeatIndex,
-						BaselineSHA: cs.ApprovedHeadSHA,
-						HeadSHA:     headSHA,
-					})
+				if task.SetupContract.LaterRoundReviewScope() == store.ReviewScopeDelta {
+					for _, cs := range plan.CarriedSeats {
+						plan.DeltaTargets = append(plan.DeltaTargets, store.SubmissionCarryForwardDeltaTarget{
+							SeatIndex:   cs.SeatIndex,
+							BaselineSHA: cs.ApprovedHeadSHA,
+							HeadSHA:     headSHA,
+						})
+					}
+				} else {
+					plan.DeltaTargets = nil
 				}
 				plan.CarriedSeats = nil
 			}

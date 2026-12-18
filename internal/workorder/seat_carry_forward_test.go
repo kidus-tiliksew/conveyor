@@ -17,6 +17,10 @@ import (
 )
 
 func newCarryForwardFixture(t *testing.T, failFast, distinctModels bool) *deltaFixture {
+	return newCarryForwardFixtureWithPolicy(t, failFast, distinctModels, store.ReviewScopeDelta)
+}
+
+func newCarryForwardFixtureWithPolicy(t *testing.T, failFast, distinctModels bool, laterRoundReview string) *deltaFixture {
 	t.Helper()
 	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
 	memory := store.NewMemory()
@@ -30,7 +34,7 @@ func newCarryForwardFixture(t *testing.T, failFast, distinctModels bool) *deltaF
 	f.task = core.Task{
 		ID: "carry-task", Workspace: "demo", Repo: "app", Title: "Carry", Branch: "conveyor/carry-task", BaseBranch: "main", PolicyVersion: 1,
 		State: core.TaskRunning, NextStage: core.StageImplement, CreatedAt: time.Now().UTC(),
-		SetupContract: config.PolicyContract{MaxBounces: 5, Review: reviewCfg, StageTimeouts: config.PolicyStageTimeouts{Review: "1h"}, LaterRoundReview: store.ReviewScopeDelta},
+		SetupContract: config.PolicyContract{MaxBounces: 5, Review: reviewCfg, StageTimeouts: config.PolicyStageTimeouts{Review: "1h"}, LaterRoundReview: laterRoundReview},
 	}
 	if err := memory.CreateTask(ctx, f.task); err != nil {
 		t.Fatal(err)
@@ -270,5 +274,75 @@ func TestSeatCarryForwardRebaseClearsAndFailFastReopensUncovered(t *testing.T) {
 	r2 := f.round(t, 2)
 	if len(r2) != 2 {
 		t.Fatalf("expected all 2 seats reopened after fail_fast/rebase, got %d", len(r2))
+	}
+}
+
+type allSeatsCoveredStore struct {
+	store.Store
+	extra []core.SeatApprovalCoverage
+}
+
+func (s allSeatsCoveredStore) ListSeatApprovalCoverage(ctx context.Context, taskID string) ([]core.SeatApprovalCoverage, error) {
+	got, err := s.Store.ListSeatApprovalCoverage(ctx, taskID)
+	if err != nil {
+		return nil, err
+	}
+	return append(got, s.extra...), nil
+}
+
+func TestSeatCarryForwardZeroOrderFallbackFullPolicy(t *testing.T) {
+	f := newCarryForwardFixtureWithPolicy(t, false, false, store.ReviewScopeFull)
+	h1 := strings.Repeat("1", 40)
+	h2 := strings.Repeat("2", 40)
+	f.head = h1
+	f.service.ReviewDiffBetween = func(_ context.Context, _, _, _ string) (string, error) {
+		return "diff --git a/internal/a.go b/internal/a.go\n--- a/internal/a.go\n+++ b/internal/a.go\n@@ -1 +1 @@\n-old\n+new\n", nil
+	}
+	f.dispatcher.ReviewChangedPaths = func(context.Context, *config.Config, core.Task) ([]string, error) {
+		return []string{"internal/a.go"}, nil
+	}
+	f.mustSubmit(t)
+	r1 := f.round(t, 1)
+	if len(r1) != 2 {
+		t.Fatalf("expected 2 orders in round 1, got %d", len(r1))
+	}
+	// Seat 1 approves (records coverage at h1); Seat 2 requests changes on internal/a.go:10 (records open P1 finding).
+	c1 := claimCarryReview(t, f, r1[0], "rev-1", "model-a", "sess-1")
+	if _, err := f.service.SubmitVerdict(f.ctx, c1.ID, c1.SessionID, pipeline.Review{
+		Verdict: "approve", ReasonCode: "approved", Summary: "ok",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	c2 := claimCarryReview(t, f, r1[1], "rev-2", "model-b", "sess-2")
+	if _, err := f.service.SubmitVerdict(f.ctx, c2.ID, c2.SessionID, pipeline.Review{
+		Verdict: "changes_requested", ReasonCode: "tests", Summary: "fix a.go", Feedback: "fix a.go",
+		Findings: []core.ReviewFinding{{Severity: core.FindingSeverityP1, Location: "internal/a.go:10", Problem: "bug", RequestedFix: "fix"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Expose coverage for Seat 2 at h1 as well so all seats would be carried on H2.
+	wrapped := allSeatsCoveredStore{
+		Store: f.st,
+		extra: []core.SeatApprovalCoverage{{TaskID: f.task.ID, SeatIndex: 2, ApprovedHeadSHA: h1, ReviewRound: 1, CoveredPaths: []string{"internal/a.go"}}},
+	}
+	f.service.Store = wrapped
+	f.dispatcher.Store = wrapped
+	if err := f.dispatcher.DispatchNow(f.ctx, f.task.ID); err != nil {
+		t.Fatal(err)
+	}
+	claimLatestImplement(t, f)
+	f.head = h2
+	f.ancestry = githubtrigger.CompareAncestryResult{Status: "ahead", AheadBy: 1, BehindBy: 0}
+	f.mustSubmit(t)
+
+	// Zero-order fallback with later_round_review=full must open full-round orders, not delta targets.
+	r2 := f.round(t, 2)
+	if len(r2) != 2 {
+		t.Fatalf("expected 2 orders in round 2, got %d", len(r2))
+	}
+	for _, o := range r2 {
+		if o.ReviewScope == store.ReviewScopeDelta || o.BaselineSHA != f.base || o.HeadSHA != h2 {
+			t.Fatalf("expected full-round order with baseline=%s head=%s, got %+v", f.base, h2, o)
+		}
 	}
 }

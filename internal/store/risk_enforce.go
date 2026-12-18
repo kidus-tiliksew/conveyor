@@ -268,7 +268,7 @@ func PlanRiskSeatAddition(in RiskSeatAdditionInputs) (ReviewSeatAdditionPlan, bo
 		return ReviewSeatAdditionPlan{}, false, nil
 	}
 	superseded := SupersededReviewWorkOrders(in.Events)
-	members := 0
+	occupied := make(map[int]bool)
 	for _, order := range in.Orders {
 		if order.TaskID != task.ID || order.Stage != core.StageReview || order.ReviewRound != round {
 			continue
@@ -276,8 +276,18 @@ func PlanRiskSeatAddition(in RiskSeatAdditionInputs) (ReviewSeatAdditionPlan, bo
 		if superseded[order.ID] {
 			return ReviewSeatAdditionPlan{}, false, nil
 		}
-		members++
+		occupied[order.ReviewSeat] = true
 	}
+	for _, record := range in.Records {
+		if record.TaskID == task.ID && record.ReviewRound == round {
+			for _, cs := range record.CarriedSeats {
+				if cs.SeatIndex > 0 {
+					occupied[cs.SeatIndex] = true
+				}
+			}
+		}
+	}
+	members := len(occupied)
 	if members >= required {
 		return ReviewSeatAdditionPlan{}, false, nil
 	}

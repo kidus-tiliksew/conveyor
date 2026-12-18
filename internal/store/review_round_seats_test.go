@@ -294,6 +294,42 @@ func TestReviewSeatAdditionPlan(t *testing.T) {
 			t.Fatalf("non-contiguous round error=%v", err)
 		}
 	})
+	t.Run("CarryForwardSeat1Carried", func(t *testing.T) {
+		cf := in
+		cf.Orders = []core.WorkOrder{seat(2, 2)}
+		cf.Request.Add = 1
+		cf.Records = []store.ReviewRoundSeats{{
+			TaskID: "task", ReviewRound: 2, SeatCount: 2, SeatCountSource: store.ReviewSeatSourcePlanned,
+			MinimumSeatCount: 2, ImplementationWorkOrderID: "task-implement-1",
+			CarriedSeats: []core.CarriedSeatApproval{{SeatIndex: 1, ApprovedHeadSHA: "h1", CarriedFromRound: 1}},
+			CreatedAt:    now.Add(-time.Hour),
+		}}
+		plan, err := store.PlanReviewSeatAddition(cf)
+		if err != nil {
+			t.Fatalf("PlanReviewSeatAddition failed when seat 1 carried: %v", err)
+		}
+		if plan.Result.PriorSeatCount != 2 || plan.Result.SeatCount != 3 || len(plan.Orders) != 1 || plan.Orders[0].ReviewSeat != 3 || plan.Record.SeatCount != 3 {
+			t.Fatalf("unexpected plan when seat 1 carried: result=%+v orders=%+v record=%+v", plan.Result, plan.Orders, plan.Record)
+		}
+	})
+	t.Run("CarryForwardSeat2Carried", func(t *testing.T) {
+		cf := in
+		cf.Orders = []core.WorkOrder{seat(2, 1)}
+		cf.Request.Add = 1
+		cf.Records = []store.ReviewRoundSeats{{
+			TaskID: "task", ReviewRound: 2, SeatCount: 2, SeatCountSource: store.ReviewSeatSourcePlanned,
+			MinimumSeatCount: 2, ImplementationWorkOrderID: "task-implement-1",
+			CarriedSeats: []core.CarriedSeatApproval{{SeatIndex: 2, ApprovedHeadSHA: "h1", CarriedFromRound: 1}},
+			CreatedAt:    now.Add(-time.Hour),
+		}}
+		plan, err := store.PlanReviewSeatAddition(cf)
+		if err != nil {
+			t.Fatalf("PlanReviewSeatAddition failed when seat 2 carried: %v", err)
+		}
+		if plan.Result.PriorSeatCount != 2 || plan.Result.SeatCount != 3 || len(plan.Orders) != 1 || plan.Orders[0].ReviewSeat != 3 || plan.Record.SeatCount != 3 {
+			t.Fatalf("unexpected plan when seat 2 carried: result=%+v orders=%+v record=%+v", plan.Result, plan.Orders, plan.Record)
+		}
+	})
 }
 
 // TestReviewRoundSeatsScope proves the round scope rule that

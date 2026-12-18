@@ -144,6 +144,29 @@ func TestPlanRiskSeatAddition(t *testing.T) {
 			t.Fatalf("%s: add=%t err=%v, want no addition", name, add, err)
 		}
 	}
+
+	// Carry-forward round: seat 1 carried + seat 2 opened already satisfies High (2 seats).
+	carriedRecord := []ReviewRoundSeats{{
+		TaskID: task.ID, ReviewRound: 1, SeatCount: 2, SeatCountSource: ReviewSeatSourcePlanned, MinimumSeatCount: 1,
+		CarriedSeats: []core.CarriedSeatApproval{{SeatIndex: 1, ApprovedHeadSHA: "h0", CarriedFromRound: 0}},
+		CreatedAt:    time.Now().UTC(),
+	}}
+	if _, add, err := PlanRiskSeatAddition(RiskSeatAdditionInputs{Task: task, Orders: []core.WorkOrder{seat(1, 2)}, Records: carriedRecord, Ratings: high, Trigger: trigger, Now: time.Now()}); err != nil || add {
+		t.Fatalf("carry-forward High already satisfied: add=%t err=%v, want no addition", add, err)
+	}
+	// Carry-forward round: seat 2 carried + seat 1 opened when 3 seats required adds seat 3 without colliding with seat 2.
+	threeSeatTask := riskTask(riskpolicy.ModeEnforce, false)
+	threeSeatTask.State = core.TaskRunning
+	threeSeatTask.SetupContract.Risk.Tiers.High.AgentReviews = 3
+	carriedSeat2Record := []ReviewRoundSeats{{
+		TaskID: threeSeatTask.ID, ReviewRound: 1, SeatCount: 2, SeatCountSource: ReviewSeatSourcePlanned, MinimumSeatCount: 1,
+		CarriedSeats: []core.CarriedSeatApproval{{SeatIndex: 2, ApprovedHeadSHA: "h0", CarriedFromRound: 0}},
+		CreatedAt:    time.Now().UTC(),
+	}}
+	plan, add, err = PlanRiskSeatAddition(RiskSeatAdditionInputs{Task: threeSeatTask, Orders: []core.WorkOrder{seat(1, 1)}, Records: carriedSeat2Record, Ratings: high, Trigger: trigger, Now: time.Now()})
+	if err != nil || !add || len(plan.Orders) != 1 || plan.Orders[0].ReviewSeat != 3 || plan.Record.SeatCount != 3 {
+		t.Fatalf("carry-forward 3-seat addition: plan=%+v add=%t err=%v", plan, add, err)
+	}
 }
 
 // TestRiskApprovalsRequiredErrorWording names the count with its noun.

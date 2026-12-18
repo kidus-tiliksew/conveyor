@@ -684,12 +684,16 @@ func (d *Dispatcher) createReviewRound(ctx context.Context, cfg *config.Config, 
 				}
 			}
 			if len(validCarried) >= seats.SeatCount {
-				for _, cs := range validCarried {
-					carryPlan.DeltaTargets = append(carryPlan.DeltaTargets, store.SubmissionCarryForwardDeltaTarget{
-						SeatIndex:   cs.SeatIndex,
-						BaselineSHA: cs.ApprovedHeadSHA,
-						HeadSHA:     head,
-					})
+				if task.SetupContract.LaterRoundReviewScope() == store.ReviewScopeDelta {
+					for _, cs := range validCarried {
+						carryPlan.DeltaTargets = append(carryPlan.DeltaTargets, store.SubmissionCarryForwardDeltaTarget{
+							SeatIndex:   cs.SeatIndex,
+							BaselineSHA: cs.ApprovedHeadSHA,
+							HeadSHA:     head,
+						})
+					}
+				} else {
+					carryPlan.DeltaTargets = nil
 				}
 				validCarried = nil
 			}
@@ -712,7 +716,7 @@ func (d *Dispatcher) createReviewRound(ctx context.Context, cfg *config.Config, 
 			}
 		}
 	}
-	if carryPlan != nil && len(carryPlan.DeltaTargets) > 0 {
+	if !task.SetupContract.VerifyStage && carryPlan != nil && len(carryPlan.DeltaTargets) > 0 {
 		targetsBySeat := make(map[int]store.SubmissionCarryForwardDeltaTarget, len(carryPlan.DeltaTargets))
 		for _, dt := range carryPlan.DeltaTargets {
 			targetsBySeat[dt.SeatIndex] = dt
