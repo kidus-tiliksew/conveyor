@@ -21,8 +21,8 @@ import {
   forumKeys,
   forumRefusal,
   forumScopeKey,
-  onForumAccessRefusal,
   isCurrentForumScope,
+  onForumAccessRefusal,
   pagingProgress,
   scoped,
   setCurrentForumScope,
@@ -360,8 +360,6 @@ function ForumLayout() {
   )
   return (
     <ForumFrame actions={actions}>
-      {/* The header shows this sentence from the xl width; below it, here. */}
-      <p className="border-b border-border bg-surface px-4 py-2 text-xs text-muted xl:hidden">{forumFraming}</p>
       <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto lg:flex-row lg:overflow-hidden">
         {showList && (
           <SubforumRail

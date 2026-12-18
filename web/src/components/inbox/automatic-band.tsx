@@ -7,10 +7,11 @@ import { NextActionChoices } from './choice-button'
 import { KindIcon } from './inbox-kind'
 import { useNextAction } from './use-next-actions'
 
-// Work on the factory's side of the line (AC-2.5), in one panel with the log of
-// what it did. An item the server marks `no_judgment_needed` offers its one
-// server choice; the rest only report.
-export function AutomaticBand({ items, acts }: { items: InboxItem[]; acts: FactoryAct[] }) {
+// One panel of the automatic band (AC-2.5), in the server's order. The Inbox
+// shows two: the items the server marks `no_judgment_needed`, which offer
+// their one server choice, and the factory's own work, which only reports. The
+// log of what the factory did is passed only to the factory panel.
+export function AutomaticBand({ items, acts }: { items: InboxItem[]; acts?: FactoryAct[] }) {
   return (
     <div className="overflow-hidden rounded-xl border border-border bg-card">
       {items.length > 0 && (
@@ -18,7 +19,7 @@ export function AutomaticBand({ items, acts }: { items: InboxItem[]; acts: Facto
           {items.map((item) => (item.task ? <AutomaticRow key={item.task.id} item={item} task={item.task} /> : null))}
         </ul>
       )}
-      <ActsLog acts={acts} bordered={items.length > 0} />
+      {acts && <ActsLog acts={acts} bordered={items.length > 0} />}
     </div>
   )
 }
