@@ -94,6 +94,68 @@ func (d *recordingChecksDispatcher) ApplyChecksDelivery(context.Context, string,
 	return d.err
 }
 
+type recordingPushDispatcher struct {
+	gitHubWebhookDispatcher
+	refs []string
+	err  error
+}
+
+func (d *recordingPushDispatcher) ApplyBasePushDelivery(_ context.Context, repository, ref string) error {
+	d.refs = append(d.refs, repository+" "+ref)
+	return d.err
+}
+
+// TestPushDeliveryRunsGateRefreshAndMonitorPollWhateverTheOtherDoes: a push
+// delivery reaches the merge approval gates of its base whatever the monitor
+// settings, the monitor callback still runs, and either failure returns so
+// the applier retries the delivery (req-review-gates-evidence AC-4.7).
+func TestPushDeliveryRunsGateRefreshAndMonitorPollWhateverTheOtherDoes(t *testing.T) {
+	gateFailure, pollFailure := errors.New("gate refresh failed"), errors.New("poll failed")
+	for _, test := range []struct {
+		name       string
+		gate, poll error
+		noMonitor  bool
+	}{
+		{name: "both succeed"},
+		{name: "no monitor callback", noMonitor: true},
+		{name: "gate refresh fails", gate: gateFailure},
+		{name: "poll fails", poll: pollFailure},
+		{name: "both fail", gate: gateFailure, poll: pollFailure},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			st := store.NewVolatileBackend()
+			defer st.Close()
+			dispatcher := &recordingPushDispatcher{err: test.gate}
+			polls := 0
+			pushed := func(_ context.Context, repository, ref string) error {
+				polls++
+				if repository != "acme/api" || ref != "refs/heads/main" {
+					t.Errorf("poll for %s %s", repository, ref)
+				}
+				return test.poll
+			}
+			if test.noMonitor {
+				pushed = nil
+			}
+			applier := newGitHubWebhookApplier(st, dispatcher, pushed, nil, nil, func(string) {}, t.Logf)
+			err := applier.Handlers.Push(t.Context(), "acme/api", "refs/heads/main")
+			wantPolls := 1
+			if test.noMonitor {
+				wantPolls = 0
+			}
+			if len(dispatcher.refs) != 1 || dispatcher.refs[0] != "acme/api refs/heads/main" || polls != wantPolls {
+				t.Fatalf("gate refs=%v polls=%d", dispatcher.refs, polls)
+			}
+			if !errors.Is(err, test.gate) && test.gate != nil || !errors.Is(err, test.poll) && test.poll != nil {
+				t.Fatalf("err=%v", err)
+			}
+			if test.gate == nil && test.poll == nil && err != nil {
+				t.Fatalf("err=%v", err)
+			}
+		})
+	}
+}
+
 // TestChecksDeliveryRunsReadinessAndPollWhateverTheOtherDoes: neither half
 // hides the other, and either failure returns so the applier retries the
 // delivery (component-runtime invariant 31).

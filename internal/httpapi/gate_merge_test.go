@@ -40,6 +40,12 @@ func TestMergeTaskAtGateRoutesToGateMerge(t *testing.T) {
 	}{
 		{name: "merged", wantStatus: http.StatusOK, wantBody: `"merged"`},
 		{name: "not ready", answer: &dispatch.ErrGateMergeNotReady{State: "STALE"}, wantStatus: http.StatusConflict, wantBody: `"readiness":"STALE"`},
+		// A moved head started the review of the new commits
+		// (req-review-gates-evidence AC-4.7; DEC-185(3)).
+		{name: "review started", answer: &dispatch.ErrGateMergeNotReady{State: "STALE", Refresh: dispatch.GateRefreshStarted}, wantStatus: http.StatusConflict,
+			wantBody: `{"error":"The pull request changed. Conveyor started reviewing the new commits. The merge card will return after review passes.","readiness":"STALE"}`},
+		{name: "reviewed head updated", answer: &dispatch.ErrGateMergeNotReady{State: "STALE", Refresh: dispatch.GateRefreshSkipped}, wantStatus: http.StatusConflict,
+			wantBody: `{"error":"The pull request changed. Conveyor updated the reviewed head without another review. Check the merge card again.","readiness":"STALE"}`},
 		{name: "unconfirmed", answer: dispatch.ErrGateMergeUnconfirmed, wantStatus: http.StatusConflict, wantBody: "not confirmed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -149,5 +155,28 @@ func TestTaskRunReadinessKeyFollowsReviewedHeadAtGate(t *testing.T) {
 	moved.ReviewedHeadSHA = "b"
 	if mergeReadinessKey(approved) != mergeReadinessKey(moved) {
 		t.Fatal("approved task key must follow the approved head")
+	}
+}
+
+// TestApproveAtGateOnAMovedHeadAnswersTheStartedReview: an approve
+// intervention at the merge gate whose head moved answers 409 with the
+// dispatcher's message in the ordinary intervention envelope and records no
+// intervention (req-review-gates-evidence AC-4.7; DEC-185(3)).
+func TestApproveAtGateOnAMovedHeadAnswersTheStartedReview(t *testing.T) {
+	t.Parallel()
+	s := gateMergeServer(t)
+	s.OnIntervention = func(context.Context, core.Task, core.Job, core.Intervention) error {
+		return &dispatch.ErrGateMergeNotReady{State: "STALE", Refresh: dispatch.GateRefreshStarted}
+	}
+	request := httptest.NewRequest(http.MethodPost, "/v1/tasks/gate/review", strings.NewReader(`{"action":"approve","reason_code":"approved"}`))
+	request.Header.Set("Authorization", "Bearer token")
+	response := httptest.NewRecorder()
+	s.Handler().ServeHTTP(response, request)
+	if response.Code != http.StatusConflict || strings.TrimSpace(response.Body.String()) != dispatch.GateRefreshStartedMessage {
+		t.Fatalf("status=%d body=%q", response.Code, response.Body.String())
+	}
+	items, err := s.Store.ListInterventions(store.WithActor(context.Background(), store.SystemActor()), "gate")
+	if err != nil || len(items) != 0 {
+		t.Fatalf("interventions=%+v err=%v", items, err)
 	}
 }

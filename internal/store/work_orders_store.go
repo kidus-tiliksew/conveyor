@@ -1002,7 +1002,7 @@ func (m *memory) AcceptReviewDecisionCommand(ctx context.Context, lease taskops.
 		task.PolishHeadSHA = ""
 		task.PolishRound = 0
 		task.PolishCitedPaths = nil
-		if ReviewAcceptAdmitted(decision, aggregate.Verdict, riskHold) {
+		if ReviewAcceptAdmitted(decision, aggregate.Verdict, riskHold) && !GateRefreshRound(task, decision) {
 			// DEC-64(8): one running -> approved edge, no intervention.
 			command, recovery = core.TaskReviewAccept, ""
 		}
@@ -1020,10 +1020,15 @@ func (m *memory) AcceptReviewDecisionCommand(ctx context.Context, lease taskops.
 		})})
 	}
 	if aggregate.Verdict == "approve" && aggregate.ApprovedHeadSHA != "" {
+		gateRefresh := GateRefreshRound(task, decision)
 		task.ReviewedHeadSHA = aggregate.ApprovedHeadSHA
 		if state == core.TaskApproved && !nonAdvancingRefresh {
 			task.ApprovedHeadSHA, task.ApprovalStale = aggregate.ApprovedHeadSHA, false
 			task.RefreshBaselineSHA, task.RefreshHeadSHA, task.RefreshReviewScope = "", "", ""
+		} else if state == core.TaskAwaiting && gateRefresh && !nonAdvancingRefresh {
+			// A gate refresh returns to merge_approval at the new reviewed
+			// head and binds no approval (req-review-gates-evidence AC-4.7).
+			task = ReturnToGateAfterRefresh(task, aggregate.ApprovedHeadSHA)
 		}
 	}
 	task.State, task.NextStage, task.RecoveryStage = state, next, recovery

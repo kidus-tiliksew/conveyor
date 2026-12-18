@@ -155,13 +155,18 @@ func TestUnreadyHeadRecordsNoApproval(t *testing.T) {
 	if _, err := d.RecordApproval(ctx, task, gateOperator, gateHead); !errors.As(err, &notReady) {
 		t.Fatalf("conflicting approval err=%v", err)
 	}
-	forge.pr.Mergeable, forge.pr.HeadSHA = "MERGEABLE", "moved-head"
-	if _, err := d.RecordApproval(ctx, task, gateOperator, gateHead); !errors.As(err, &notReady) || notReady.State != "STALE" {
-		t.Fatalf("moved head approval err=%v", err)
-	}
-	forge.pr.HeadSHA = gateHead
+	forge.pr.Mergeable = "MERGEABLE"
 	if _, err := d.RecordApproval(ctx, task, gateOperator, "other-head"); !errors.Is(err, store.ErrRefusal) {
 		t.Fatalf("stale requested head err=%v", err)
+	}
+	// A moved head starts the review of the new commits and records no
+	// approval (req-review-gates-evidence AC-4.7).
+	forge.pr.HeadSHA, forge.pr.BaseSHA = "moved-head", "base"
+	if _, err := d.RecordApproval(ctx, task, gateOperator, gateHead); !errors.As(err, &notReady) || notReady.State != "STALE" || notReady.Refresh != GateRefreshStarted {
+		t.Fatalf("moved head approval err=%v", err)
+	}
+	if current, _ := st.GetTask(ctx, task.ID); current.State != core.TaskQueued || current.ApprovedHeadSHA != "" || current.RefreshHeadSHA != "moved-head" {
+		t.Fatalf("task=%+v", current)
 	}
 	if approvals, _ := st.ListTaskApprovals(ctx, task.ID); len(approvals) != 0 {
 		t.Fatalf("approvals=%+v, want none", approvals)

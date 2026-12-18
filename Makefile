@@ -352,8 +352,8 @@ singlestore_pattern_space := $(subst ,, )
 singlestore_pattern_list = $(subst $(singlestore_pattern_space),|,$(strip $(1)))
 SINGLESTORE_CONFORMANCE_SUITES_1 = $(call singlestore_pattern_list, \
 	AutomaticPublicationRecovery ChangeNotices CheckStatusDeadline \
-	EventRecency FeedbackStatus ListPages MonitorPullRequestEvents OAuth \
-	PlanningBundles RepositoryInstall RequirementInsight \
+	EventRecency FeedbackStatus GateRefresh ListPages MonitorPullRequestEvents \
+	OAuth PlanningBundles RepositoryInstall RequirementInsight \
 	ReviewPolicyStatuses RiskRatings TaskDetailReads Verification)
 SINGLESTORE_CONFORMANCE_SUITES_2 = $(call singlestore_pattern_list, \
 	ActivityMarkerReviewRounds BoardConformance CommandRefusals \

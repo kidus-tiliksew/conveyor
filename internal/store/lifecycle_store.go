@@ -553,6 +553,12 @@ func (m *memory) applyTaskCommandLocked(ctx context.Context, id string, command 
 			return task, nil
 		}
 	}
+	if command.GateRefresh != nil && !GateRefreshDue(task, command.GateRefresh) {
+		// Another observer or a competing act moved the gate on first
+		// (component-submission-merge invariants 21 and 31).
+		taskops.NoteNoOpCommand(ctx)
+		return task, nil
+	}
 	fromState, fromStage := task.State, task.NextStage
 	command, err := PrepareTaskCommand(command, task.State, task.GateKind, task.PlanState)
 	if err != nil {
@@ -606,6 +612,14 @@ func (m *memory) applyTaskCommandLocked(ctx context.Context, id string, command 
 		}
 	}
 	fromPlanState := task.PlanState
+	if command.GateRefresh != nil {
+		// The stale mark commits with the transition, so no reader sees an
+		// unreviewed head still offered at the gate (req-review-gates-evidence
+		// AC-4.7).
+		task = ApplyGateRefreshMark(task, *command.GateRefresh)
+		m.supersedeVerificationLocked(ctx, id, command.GateRefresh.Head)
+		m.appendEventLocked(ctx, GateRefreshStaleEvent(task.Workspace, id, *command.GateRefresh))
+	}
 	task.State = state
 	task.GateKind = core.GateKindFor(state, command.Kind)
 	if command.ProjectStages {
