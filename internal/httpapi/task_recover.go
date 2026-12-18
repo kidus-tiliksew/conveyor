@@ -29,12 +29,12 @@ func (s *Server) recoverTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		http.Error(w, "invalid recovery request", http.StatusBadRequest)
+		writeActionRefusal(w, http.StatusBadRequest, recoveryInvalidRequest(err))
 		return
 	}
 	if len(strings.TrimSpace(string(raw))) > 0 {
 		if err := core.DecodeVerificationRequest(raw, &request); err != nil {
-			http.Error(w, "invalid recovery request", http.StatusBadRequest)
+			writeActionRefusal(w, http.StatusBadRequest, recoveryInvalidRequest(err))
 			return
 		}
 	}
@@ -42,7 +42,7 @@ func (s *Server) recoverTask(w http.ResponseWriter, r *http.Request) {
 		request.RequestID = r.Header.Get("X-Idempotency-Key")
 	}
 	if _, err := core.NormalizeWorkOrderOperatorDirection(request.Direction); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		writeActionRefusal(w, http.StatusBadRequest, recoveryInvalidDirection(err))
 		return
 	}
 
@@ -79,11 +79,11 @@ func (s *Server) recoverTask(w http.ResponseWriter, r *http.Request) {
 		return strings.HasSuffix(c.Path, "/review-round/recover")
 	}); ok {
 		if request.Verification != nil {
-			http.Error(w, "verification dispositions are only valid when recovering a verification order", http.StatusBadRequest)
+			writeActionRefusal(w, http.StatusBadRequest, recoveryVerificationUnexpected(taskID))
 			return
 		}
 		if strings.TrimSpace(request.RequestID) == "" {
-			http.Error(w, "interrupted review recovery request_id is required", http.StatusBadRequest)
+			writeActionRefusal(w, http.StatusBadRequest, reviewRecoveryRequestIDMissing(taskID))
 			return
 		}
 		if s.WorkOrders == nil {
@@ -107,11 +107,11 @@ func (s *Server) recoverTask(w http.ResponseWriter, r *http.Request) {
 				strings.HasSuffix(c.Path, "/recover")
 		}); ok {
 			if request.Verification != nil && action.Kind != nextaction.KindVerificationDisposition {
-				http.Error(w, "verification dispositions are only valid when recovering a verification order", http.StatusBadRequest)
+				writeActionRefusal(w, http.StatusBadRequest, recoveryVerificationUnexpected(taskID))
 				return
 			}
 			if (choice.ID == "record_dispositions" || action.Kind == nextaction.KindVerificationDisposition) && request.Verification == nil {
-				http.Error(w, "verification dispositions are required when recovering a verification order", http.StatusBadRequest)
+				writeActionRefusal(w, http.StatusBadRequest, recoveryVerificationRequired(taskID))
 				return
 			}
 			if s.WorkOrders == nil {
@@ -134,7 +134,7 @@ func (s *Server) recoverTask(w http.ResponseWriter, r *http.Request) {
 		return (c.ID == "recover" || c.ID == "redispatch") && strings.HasSuffix(c.Path, "/redispatch")
 	}); ok {
 		if request.Verification != nil {
-			http.Error(w, "verification dispositions are only valid when recovering a verification order", http.StatusBadRequest)
+			writeActionRefusal(w, http.StatusBadRequest, recoveryVerificationUnexpected(taskID))
 			return
 		}
 		s.performTaskRedispatch(w, r, taskID)
@@ -143,7 +143,7 @@ func (s *Server) recoverTask(w http.ResponseWriter, r *http.Request) {
 
 	if action.Kind == nextaction.KindQueued || action.Kind == nextaction.KindWorking {
 		if request.Verification != nil {
-			http.Error(w, "verification dispositions are only valid when recovering a verification order", http.StatusBadRequest)
+			writeActionRefusal(w, http.StatusBadRequest, recoveryVerificationUnexpected(taskID))
 			return
 		}
 		message := "Task is already queued and needs no recovery."
@@ -159,7 +159,7 @@ func (s *Server) recoverTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	http.Error(w, taskRecoverRefusalMessage(task.ID, action), http.StatusConflict)
+	writeActionRefusal(w, http.StatusConflict, taskRecoverRefusal(task.ID, action))
 }
 
 func findTaskRecoverChoice(action nextaction.NextAction, match func(nextaction.Choice) bool) (nextaction.Choice, bool) {
@@ -178,6 +178,52 @@ func workOrderIDFromRecoverPath(path string) string {
 		return unescaped
 	}
 	return trimmed
+}
+
+// taskRecoverRefusal is the refusal of POST /v1/tasks/{id}/recover when the
+// task's next action offers nothing to recover. Its code names the action
+// kind, its message states the step the task is at, and its next step is the
+// offered command, a choice among the offered commands, or the status read
+// when the action offers none (req-refusal-next-step AC-1.1, AC-1.2, AC-1.5;
+// DEC-184(1)). The earlier text stays the wrapped cause.
+func taskRecoverRefusal(taskID string, action nextaction.NextAction) *core.Refusal {
+	label := strings.TrimSpace(action.Label)
+	if label == "" {
+		label = action.Kind
+	}
+	cause := errors.New(taskRecoverRefusalMessage(taskID, action))
+	code := "task_recover_" + taskRecoverCodeSuffix(action.Kind)
+	message := "The task is not stopped, so there is nothing to recover. It is at this step: " + label + "."
+	unchanged := "Conveyor did not change the task."
+	commands := taskRecoverAlternativeCommands(taskID, action)
+	var step *core.RefusalStep
+	switch len(commands) {
+	case 0:
+		step = core.StatusStep(taskID, core.RefusalOperator)
+	case 1:
+		step = core.OperatorStep("Take the step that the task offers.", commands[0])
+	default:
+		step = core.OperatorStep("Choose one of the steps that the task offers: "+strings.Join(commands, "; ")+".", "")
+	}
+	return core.NewRefusal(cause, code, message, unchanged, step)
+}
+
+// taskRecoverCodeSuffix keeps a refusal code to lower-case letters, digits,
+// and underscores.
+func taskRecoverCodeSuffix(kind string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(kind) {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('_')
+		}
+	}
+	if b.Len() == 0 {
+		return "unknown"
+	}
+	return b.String()
 }
 
 func taskRecoverRefusalMessage(taskID string, action nextaction.NextAction) string {

@@ -1,6 +1,7 @@
 package core
 
 import (
+	"errors"
 	"strings"
 	"testing"
 )
@@ -52,28 +53,28 @@ func TestVerifyUsesOrdinaryLifecycleEdges(t *testing.T) {
 
 func TestValidateVerifyDispatchNamesEachCondition(t *testing.T) {
 	order := WorkOrder{ID: "verify-1", TaskID: "task", Stage: StageVerify, HeadSHA: "head"}
-	if err := ValidateVerifyDispatch(Task{ID: "task", NextStage: StageVerify, ReviewedHeadSHA: "head"}, order); err == nil || !strings.Contains(err.Error(), "verify stage is off in task task's frozen policy") {
+	if err := ValidateVerifyDispatch(Task{ID: "task", NextStage: StageVerify, ReviewedHeadSHA: "head"}, order); err == nil || RefusalCodeOf(err) != VerifyDisabledCode || !strings.Contains(errors.Unwrap(err).Error(), "verify stage is off in task task's frozen policy") {
 		t.Fatalf("off err=%v", err)
 	}
 	task := Task{ID: "task", NextStage: StageImplement, ReviewedHeadSHA: "head"}
 	task.SetupContract.VerifyStage = true
-	if err := ValidateVerifyDispatch(task, order); err == nil || !strings.Contains(err.Error(), "next_stage is implement, not verify") {
+	if err := ValidateVerifyDispatch(task, order); err == nil || RefusalCodeOf(err) != VerifyStageChangedCode || !strings.Contains(errors.Unwrap(err).Error(), "next_stage is implement, not verify") {
 		t.Fatalf("next_stage err=%v", err)
 	}
 	task.NextStage = StageVerify
 	blank := order
 	blank.HeadSHA = ""
-	if err := ValidateVerifyDispatch(task, blank); err == nil || !strings.Contains(err.Error(), "the order has no head") {
+	if err := ValidateVerifyDispatch(task, blank); err == nil || RefusalCodeOf(err) != VerifyHeadMissingCode || !strings.Contains(errors.Unwrap(err).Error(), "the order has no head") {
 		t.Fatalf("missing head err=%v", err)
 	}
 	mismatch := order
 	mismatch.HeadSHA = "other"
-	if err := ValidateVerifyDispatch(task, mismatch); err == nil || !strings.Contains(err.Error(), "order head other differs from the verify head head") {
+	if err := ValidateVerifyDispatch(task, mismatch); err == nil || RefusalCodeOf(err) != VerifyHeadMismatchCode || !strings.Contains(errors.Unwrap(err).Error(), "order head other differs from the verify head head") {
 		t.Fatalf("mismatch err=%v", err)
 	}
 	task.ApprovalStale = true
 	task.RefreshHeadSHA = "refresh"
-	if err := ValidateVerifyDispatch(task, mismatch); err == nil || !strings.Contains(err.Error(), "differs from the verify head refresh (the refresh head, because approval_stale is set)") {
+	if err := ValidateVerifyDispatch(task, mismatch); err == nil || RefusalCodeOf(err) != VerifyHeadMismatchCode || !strings.Contains(errors.Unwrap(err).Error(), "differs from the verify head refresh (the refresh head, because approval_stale is set)") || !strings.Contains(err.Error(), "new commits") {
 		t.Fatalf("refresh err=%v", err)
 	}
 	if err := ValidateVerifyDispatch(task, WorkOrder{ID: "impl", Stage: StageImplement}); err != nil {

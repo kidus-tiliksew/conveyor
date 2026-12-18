@@ -738,7 +738,7 @@ func (s *Server) performTaskRedispatch(w http.ResponseWriter, r *http.Request, i
 	// action, so a choice is offered only when this route would accept it
 	// (req-operator-next-action AC-1.4; component-next-action, Invariants 7).
 	if t.State == core.TaskRunning {
-		http.Error(w, core.TaskRedispatchActiveRefusal, http.StatusConflict)
+		writeActionRefusal(w, http.StatusConflict, core.TaskAlreadyActive(t.ID))
 		return
 	}
 	if s.refuseRedispatchAtPlanRevisionGate(w, r, id) {
@@ -751,7 +751,7 @@ func (s *Server) performTaskRedispatch(w http.ResponseWriter, r *http.Request, i
 				return
 			}
 			if errors.Is(err, store.ErrTaskHeldByWorkOrder) {
-				http.Error(w, err.Error(), http.StatusConflict)
+				writeActionRefusal(w, http.StatusConflict, core.TaskStageHeld(err, t.ID))
 				return
 			}
 			writeStoreFailure(w, r, err)
@@ -760,7 +760,7 @@ func (s *Server) performTaskRedispatch(w http.ResponseWriter, r *http.Request, i
 	} else {
 		nextStage := core.TaskRedispatchStage(t)
 		if nextStage == "" {
-			http.Error(w, core.TaskRedispatchNoStageRefusal, http.StatusConflict)
+			writeActionRefusal(w, http.StatusConflict, core.TaskNoNextStage(t.ID))
 			return
 		}
 		command := core.TaskRedispatchCommand(t.State)
@@ -776,7 +776,7 @@ func (s *Server) performTaskRedispatch(w http.ResponseWriter, r *http.Request, i
 		if transitionErr != nil {
 			var invalidTransition *core.ErrInvalidTransition
 			if errors.As(transitionErr, &invalidTransition) {
-				http.Error(w, transitionErr.Error(), http.StatusConflict)
+				writeActionRefusal(w, http.StatusConflict, core.InvalidTransitionRefusal(transitionErr, core.RecoveryOpTaskRedispatch, t.ID))
 				return
 			}
 			writeStoreFailure(w, r, transitionErr)
@@ -809,11 +809,11 @@ func (s *Server) refuseRedispatchAtPlanRevisionGate(w http.ResponseWriter, r *ht
 	switch {
 	case errors.Is(err, store.ErrPlanRevisionGateUnreadable):
 		log.Printf("httpapi: redispatch refused at unreadable plan-revision gate: request_id=%q method=%s path=%q error=%q", middleware.GetReqID(r.Context()), r.Method, r.URL.Path, redactedErrorLogText(err))
-		http.Error(w, core.TaskRedispatchPlanRevisionUnreadableRefusal, http.StatusConflict)
+		writeActionRefusal(w, http.StatusConflict, core.TaskPlanRevisionRefusal(errors.New(core.TaskRedispatchPlanRevisionUnreadableRefusal), id, true))
 	case err != nil:
 		writeClassifiedStoreError(w, r, err, refuseSentinel(store.ErrNotFound, http.StatusNotFound, "task not found"))
 	case pending:
-		http.Error(w, core.TaskRedispatchPlanRevisionRefusal, http.StatusConflict)
+		writeActionRefusal(w, http.StatusConflict, core.TaskPlanRevisionRefusal(errors.New(core.TaskRedispatchPlanRevisionRefusal), id, false))
 	default:
 		return false
 	}
@@ -1308,7 +1308,7 @@ func (s *Server) closeTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if core.TaskTerminal(task.State) {
-		http.Error(w, store.ErrTaskTerminal.Error(), http.StatusConflict)
+		writeActionRefusal(w, http.StatusConflict, core.TaskTerminalRefusal(store.ErrTaskTerminal, core.RecoveryOpClose, task.ID))
 		return
 	}
 	var request closeTaskRequest
@@ -1354,6 +1354,13 @@ func (s *Server) closeTask(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		var invalid *core.ErrInvalidTransition
 		if errors.Is(err, store.ErrTaskTerminal) || errors.Is(err, store.ErrRefusal) || errors.As(err, &invalid) {
+			if refusal := taskActRefusal(err, core.RecoveryOpClose, task.ID); refusal != nil {
+				writeActionRefusal(w, http.StatusConflict, refusal)
+				return
+			}
+			if writeTypedRefusal(w, err, http.StatusConflict) {
+				return
+			}
 			http.Error(w, err.Error(), http.StatusConflict)
 			return
 		}

@@ -1062,7 +1062,7 @@ func ApplyRecoveryRefusal(order *core.WorkOrder, task core.Task, taskOrders []co
 		return
 	}
 	if pendingPlanRevision {
-		order.RecoveryRefusal = fmt.Sprintf("work order %s cannot be recovered while task %s awaits the pending plan-revision decision; use the plan-revision decision gate", order.ID, task.ID)
+		order.RecoveryRefusal = core.PlanRevisionPendingMessage
 	} else if err := WorkOrderRecoveryRefusal(task, *order, taskOrders); err != nil {
 		order.RecoveryRefusal = err.Error()
 	}

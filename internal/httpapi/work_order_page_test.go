@@ -105,7 +105,7 @@ func TestClaimablePageExcludesAssignedAndPendingRevision(t *testing.T) {
 	if order, ok := seen["assigned-page-order"]; !ok || order.Claimable || order.Assignee == nil || order.Assignee.UserID != "usr-alice" {
 		t.Fatalf("assigned=%+v present=%v", order, ok)
 	}
-	if order, ok := seen[pendingID]; !ok || order.Claimable || !strings.Contains(order.RecoveryRefusal, "awaits the pending plan-revision decision") {
+	if order, ok := seen[pendingID]; !ok || order.Claimable || order.RecoveryRefusal != core.PlanRevisionPendingMessage {
 		t.Fatalf("pending=%+v present=%v", order, ok)
 	}
 	claimable := list("claimable")

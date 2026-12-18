@@ -410,7 +410,7 @@ func TestWorkOrderRecoveryHTTPConflictsWithPendingPlanRevisionDecision(t *testin
 	request.Header.Set("Content-Type", "application/json")
 	response := httptest.NewRecorder()
 	server.Handler().ServeHTTP(response, request)
-	if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), "pending plan-revision decision") {
+	if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), core.OrderPlanRevisionPendingCode) {
 		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
 	}
 	order, err := st.GetWorkOrder(ctx, orderID)
@@ -1248,7 +1248,7 @@ func TestRedispatchRejectsTaskHeldByWorkOrder(t *testing.T) {
 	request.Header.Set("Authorization", "Bearer token")
 	response := httptest.NewRecorder()
 	s.Handler().ServeHTTP(response, request)
-	if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), orderID) {
+	if response.Code != http.StatusConflict || response.Header().Get(refusalErrorCodeHeader) != core.TaskStageHeldCode || orderID == "" {
 		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
 	}
 	select {
@@ -2362,7 +2362,7 @@ func TestCloseMapsInvalidTransitionToConflictAndHidesOtherFailures(t *testing.T)
 	}{
 		{name: "invalid transition", failure: &core.ErrInvalidTransition{Space: core.TaskLifecycle, From: "running", Command: string(core.TaskCancel)}, wantStatus: http.StatusConflict, wantBody: "invalid"},
 		{name: "wrapped invalid transition", failure: fmt.Errorf("cancel: %w", &core.ErrInvalidTransition{Space: core.TaskLifecycle, From: "running", Command: string(core.TaskCancel)}), wantStatus: http.StatusConflict, wantBody: "invalid"},
-		{name: "terminal", failure: store.ErrTaskTerminal, wantStatus: http.StatusConflict, wantBody: store.ErrTaskTerminal.Error()},
+		{name: "terminal", failure: store.ErrTaskTerminal, wantStatus: http.StatusConflict, wantBody: core.TaskTerminalCode},
 		{name: "store failure", failure: errors.New("connection detail"), wantStatus: http.StatusInternalServerError, wantBody: "internal server error"},
 	} {
 		t.Run(test.name, func(t *testing.T) {

@@ -29,27 +29,47 @@ func VerifyReviewReady(task Task, orders []WorkOrder) bool {
 	return false
 }
 
+// ValidateVerifyDispatch is the claim's verify-order check:
+// ValidateVerifyDispatchFor with RecoveryOpClaim.
 func ValidateVerifyDispatch(task Task, order WorkOrder) error {
+	if refusal := ValidateVerifyDispatchFor(RecoveryOpClaim, task, order); refusal != nil {
+		return refusal
+	}
+	return nil
+}
+
+// ValidateVerifyDispatchFor refuses op on a verify order that the task's
+// frozen policy, its next stage, or its verify head no longer admits. Each
+// cause has its own code and plain message, and the refusal wraps the earlier
+// formatted diagnostic (req-refusal-next-step AC-1.1, AC-1.3). The message
+// names no order, task, or commit, and op states what did not change.
+func ValidateVerifyDispatchFor(op RecoveryOperation, task Task, order WorkOrder) *Refusal {
 	if order.Stage != StageVerify {
 		return nil
 	}
 	prefix := fmt.Sprintf("verify order %s cannot be claimed: ", order.ID)
 	if !task.SetupContract.VerifyStage {
-		return fmt.Errorf("%sverify stage is off in task %s's frozen policy", prefix, task.ID)
+		return RecoveryRefusal(fmt.Errorf("%sverify stage is off in task %s's frozen policy", prefix, task.ID), op, task.ID,
+			VerifyDisabledCode, "The verify stage is off in the task's frozen policy.")
 	}
 	if task.NextStage != StageVerify {
-		return fmt.Errorf("%stask %s next_stage is %s, not verify", prefix, task.ID, task.NextStage)
+		return RecoveryRefusal(fmt.Errorf("%stask %s next_stage is %s, not verify", prefix, task.ID, task.NextStage), op, task.ID,
+			VerifyStageChangedCode, "The task is no longer at the verify stage.")
 	}
 	if order.HeadSHA == "" {
-		return fmt.Errorf("%sthe order has no head", prefix)
+		return RecoveryRefusal(fmt.Errorf("%sthe order has no head", prefix), op, task.ID,
+			VerifyHeadMissingCode, "This verify order has no commit to verify.")
 	}
 	want := VerifyStageHead(task)
 	if order.HeadSHA != want {
 		suffix := ""
+		message := "This verify order is for a different commit than the one the task must verify."
 		if task.ApprovalStale && task.RefreshHeadSHA != "" {
 			suffix = " (the refresh head, because approval_stale is set)"
+			message = "This verify order is for a different commit than the new commits the task must verify."
 		}
-		return fmt.Errorf("%sorder head %s differs from the verify head %s%s", prefix, order.HeadSHA, want, suffix)
+		return RecoveryRefusal(fmt.Errorf("%sorder head %s differs from the verify head %s%s", prefix, order.HeadSHA, want, suffix), op, task.ID,
+			VerifyHeadMismatchCode, message)
 	}
 	return nil
 }

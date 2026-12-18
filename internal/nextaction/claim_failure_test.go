@@ -58,7 +58,7 @@ func TestClaimFailingStall(t *testing.T) {
 		if len(got.Choices) != 1 || got.Choices[0].ID != "start_over" || got.Choices[0].Path != "/v1/tasks/t/restart" {
 			t.Fatalf("choices = %+v, want start over only", got.Choices)
 		}
-		if !hasRefusalText(got, "recover", "work order t-review-1-seat-1 is not released, expired, or retry-suppressed") {
+		if !hasRefusalText(got, "recover", "This work order waits in the queue and has not run yet.") {
 			t.Fatalf("refusals = %+v, want the recover route's refusal", got.Details.Refusals)
 		}
 		for _, choice := range got.Choices {

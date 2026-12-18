@@ -1450,7 +1450,7 @@ func (s *Store) ClaimWorkOrderCommand(ctx context.Context, lifecycleLease taskop
 	// A stored stale order is a queued order the clock has not yet returned
 	// (component-work-orders invariant 5), so it meets the same refusals.
 	if order.State == core.WorkOrderQueued || order.State == core.WorkOrderStale {
-		if err := store.WorkOrderRecoveryRefusal(task, order, taskOrders); err != nil {
+		if err := store.WorkOrderRecoveryRefusalFor(core.RecoveryOpClaim, task, order, taskOrders); err != nil {
 			return core.WorkOrder{}, err
 		}
 		eventRows, eventErr := tx.Query(ctx, `SELECT kind, payload_json FROM events WHERE workspace_id=$1 AND task_id=$2 ORDER BY at,id`, workspace(ctx), order.TaskID)
@@ -1472,7 +1472,7 @@ func (s *Store) ClaimWorkOrderCommand(ctx context.Context, lifecycleLease taskop
 			return core.WorkOrder{}, eventErr
 		}
 		eventRows.Close()
-		if err := store.WorkOrderPlanRevisionRefusal(task, events, order.ID); err != nil {
+		if err := store.WorkOrderPlanRevisionRefusalFor(core.RecoveryOpClaim, task, events, order.ID); err != nil {
 			return core.WorkOrder{}, err
 		}
 	}
@@ -1803,20 +1803,20 @@ func (s *Store) RedispatchWorkOrderCommand(ctx context.Context, lease taskops.Ta
 	}
 	now := time.Now().UTC()
 	if order.State == core.WorkOrderClaimed && order.LeaseExpiresAt.After(now) {
-		return core.WorkOrder{}, fmt.Errorf("work order %s has an active claim and cannot be redispatched", id)
+		return core.WorkOrder{}, core.OrderClaimActive(order)
 	}
 	projected := store.ProjectWorkOrderAt(order, now)
 	if projected.State != core.WorkOrderStale {
-		return core.WorkOrder{}, fmt.Errorf("work order %s is not stale and cannot be redispatched", id)
+		return core.WorkOrder{}, core.OrderNotStale(projected)
 	}
 	if !projected.ExecutionStartedAt.IsZero() {
-		return core.WorkOrder{}, fmt.Errorf("work order %s was already claimed and requires operator recovery", id)
+		return core.WorkOrder{}, core.OrderPreviouslyClaimed(projected)
 	}
-	if err = workOrderSupersessionGuardTx(ctx, tx, workspace(ctx), projected); err != nil {
+	if err = workOrderSupersessionGuardTx(ctx, tx, workspace(ctx), projected, core.RecoveryOpRedispatch); err != nil {
 		return core.WorkOrder{}, err
 	}
 	if order.State != core.WorkOrderStale {
-		return core.WorkOrder{}, fmt.Errorf("work order %s is not stale and cannot be redispatched", id)
+		return core.WorkOrder{}, core.OrderNotStale(order)
 	}
 	if _, transitionErr := core.TransitionWorkOrder(order.State, core.WorkOrderCmdRedispatch); transitionErr != nil {
 		return core.WorkOrder{}, transitionErr
@@ -1878,7 +1878,7 @@ func (s *Store) RecoverWorkOrderCommand(ctx context.Context, lease taskops.TaskL
 	}
 	requestID = strings.TrimSpace(requestID)
 	if requestID == "" {
-		return core.WorkOrder{}, store.Refusef("recovery request_id is required")
+		return core.WorkOrder{}, store.RecoveryRequestIDMissing()
 	}
 	if queueTimeout <= 0 {
 		return core.WorkOrder{}, fmt.Errorf("work-order queue timeout must be positive")
@@ -1903,7 +1903,7 @@ func (s *Store) RecoverWorkOrderCommand(ctx context.Context, lease taskops.TaskL
 		return core.WorkOrder{}, fmt.Errorf("work-order recovery requires a valid taskops lease")
 	}
 	if store.VerificationRecoveryFromContext(ctx) != nil {
-		if err = workOrderSupersessionGuardTx(ctx, tx, workspace(ctx), store.ProjectWorkOrderAt(order, time.Now().UTC())); err != nil {
+		if err = workOrderSupersessionGuardTx(ctx, tx, workspace(ctx), store.ProjectWorkOrderAt(order, time.Now().UTC()), core.RecoveryOpRecover); err != nil {
 			return core.WorkOrder{}, err
 		}
 		q := s.queries.WithTx(tx)
@@ -1945,11 +1945,11 @@ func (s *Store) RecoverWorkOrderCommand(ctx context.Context, lease taskops.TaskL
 	}
 	now := time.Now().UTC()
 	projected := store.ProjectWorkOrderAt(order, now)
-	if err = workOrderSupersessionGuardTx(ctx, tx, workspace(ctx), projected); err != nil {
+	if err = workOrderSupersessionGuardTx(ctx, tx, workspace(ctx), projected, core.RecoveryOpRecover); err != nil {
 		return core.WorkOrder{}, err
 	}
-	if refusal := core.WorkOrderRecoverStateRefusal(projected); refusal != "" {
-		return core.WorkOrder{}, store.Refuse(errors.New(refusal))
+	if refusal := core.WorkOrderRecoverStateRefusalError(projected); refusal != nil {
+		return core.WorkOrder{}, store.Refuse(refusal)
 	}
 	prior := order.LastAttemptOutcome
 	priorAttemptID := order.LastAttemptID
@@ -1983,7 +1983,7 @@ func (s *Store) RecoverWorkOrderCommand(ctx context.Context, lease taskops.TaskL
 	}
 	order, err = writeRecoveredWorkOrder(ctx, tx, id, now, queueTimeout, direction, order.ExecutionTimeoutText, 0, time.Time{})
 	if errors.Is(err, pgx.ErrNoRows) {
-		return core.WorkOrder{}, store.Refusef("work order %s changed during recovery", id)
+		return core.WorkOrder{}, store.Refuse(core.OrderRecoveryChanged(fmt.Errorf("work order %s changed during recovery", id), order.TaskID))
 	}
 	if err != nil {
 		return core.WorkOrder{}, err

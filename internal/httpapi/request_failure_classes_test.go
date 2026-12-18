@@ -315,7 +315,7 @@ func TestTaskRoutesKeepNamedRefusals(t *testing.T) {
 		{"usage claim lost", http.MethodPost, "/v1/work-orders/failure-order/usage", `{"session_id":"s","tokens_in":1,"tokens_out":1}`, "", nil, http.StatusConflict, "no longer held"},
 		{"submit missing order", http.MethodPost, "/v1/work-orders/absent/submit-for-review", `{"session_id":"s","head_sha":"h","workspace_id":"demo"}`, "", nil, http.StatusConflict, "no longer held"},
 		{"context refresh invalid argument", http.MethodPost, "/v1/work-orders/failure-order/context-refresh", `{"workspace_id":"demo"}`, "", nil, http.StatusBadRequest, "required"},
-		{"recover state refusal", http.MethodPost, "/v1/work-orders/failure-order/recover", `{"request_id":"q"}`, "", nil, http.StatusConflict, "retry-suppressed"},
+		{"recover state refusal", http.MethodPost, "/v1/work-orders/failure-order/recover", `{"request_id":"q"}`, "", nil, http.StatusConflict, core.OrderNotRecoverableCode},
 		{"preempt missing order", http.MethodPost, "/v1/work-orders/absent/preempt", `{"reason":"r","request_id":"q"}`, "", nil, http.StatusBadRequest, "not found"},
 		{"preempt missing fields", http.MethodPost, "/v1/work-orders/failure-order/preempt", `{}`, "", nil, http.StatusBadRequest, "are required"},
 		{"retry no round", http.MethodPost, "/v1/tasks/failure-task/review-round/retry", `{"request_id":"q","reason":"r"}`, "", nil, http.StatusConflict, "does not have a recoverable"},
@@ -573,7 +573,7 @@ func TestOptionalBodiesStayOptional(t *testing.T) {
 	}{
 		{"/v1/work-orders/failure-order/preempt", http.StatusBadRequest, "are required"},
 		{"/v1/tasks/failure-task/review-round/retry", http.StatusBadRequest, "are required"},
-		{"/v1/tasks/failure-task/review-round/recover", http.StatusBadRequest, "is required"},
+		{"/v1/tasks/failure-task/review-round/recover", http.StatusBadRequest, reviewRecoveryRequestIDMissingCode},
 	} {
 		response := failureRequest(t, server, http.MethodPost, tc.path, "")
 		if response.Code != tc.status || !strings.Contains(response.Body.String(), tc.contains) {

@@ -59,7 +59,7 @@ func TestRedispatchAtUnreadableGateKeepsTheCauseInTheLog(t *testing.T) {
 	}
 	captured := captureStandardLog(t)
 	response := postRedispatchAtGate(server, taskID, "gate-request-7")
-	if response.Code != http.StatusConflict || strings.TrimSpace(response.Body.String()) != core.TaskRedispatchPlanRevisionUnreadableRefusal {
+	if response.Code != http.StatusConflict || response.Header().Get(refusalErrorCodeHeader) != core.PlanRevisionUnreadableCode || !strings.Contains(response.Body.String(), core.PlanRevisionUnreadableMessage) {
 		t.Fatalf("status=%d body=%q", response.Code, response.Body.String())
 	}
 	requireGateUntouched(t, ctx, st, taskID, len(events), dispatched)

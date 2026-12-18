@@ -213,12 +213,12 @@ func (s *Server) recoverWorkOrder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		http.Error(w, "invalid recovery request", http.StatusBadRequest)
+		writeActionRefusal(w, http.StatusBadRequest, recoveryInvalidRequest(err))
 		return
 	}
 	if len(strings.TrimSpace(string(raw))) > 0 {
 		if err := core.DecodeVerificationRequest(raw, &request); err != nil {
-			http.Error(w, "invalid recovery request", http.StatusBadRequest)
+			writeActionRefusal(w, http.StatusBadRequest, recoveryInvalidRequest(err))
 			return
 		}
 	}
@@ -226,7 +226,7 @@ func (s *Server) recoverWorkOrder(w http.ResponseWriter, r *http.Request) {
 		request.RequestID = r.Header.Get("X-Idempotency-Key")
 	}
 	if _, err := core.NormalizeWorkOrderOperatorDirection(request.Direction); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		writeActionRefusal(w, http.StatusBadRequest, recoveryInvalidDirection(err))
 		return
 	}
 	r, releaseRouting := s.holdRouting(r)
@@ -292,7 +292,7 @@ func (s *Server) recoverInterruptedReviewRound(w http.ResponseWriter, r *http.Re
 		request.RequestID = r.Header.Get("X-Idempotency-Key")
 	}
 	if strings.TrimSpace(request.RequestID) == "" {
-		http.Error(w, "interrupted review recovery request_id is required", http.StatusBadRequest)
+		writeActionRefusal(w, http.StatusBadRequest, reviewRecoveryRequestIDMissing(chi.URLParam(r, "id")))
 		return
 	}
 	r, releaseRouting := s.holdRouting(r)

@@ -15,7 +15,7 @@ import (
 func TestRecoverRouteChoicesFollowTheRouteEligibility(t *testing.T) {
 	now := time.Date(2026, 10, 17, 10, 25, 46, 0, time.UTC)
 	ineligible := core.WorkOrder{ID: "o", State: core.WorkOrderQueued, Stage: core.StageImplement, Claimable: true, RedispatchCount: 1, OperatorDirection: "Continue."}
-	routeText := "work order o is not released, expired, or retry-suppressed"
+	routeText := core.OrderNotRecoverable(ineligible).Message
 	if got := core.WorkOrderRecoverStateRefusal(ineligible); got != routeText {
 		t.Fatalf("route refusal = %q, want %q", got, routeText)
 	}
@@ -68,7 +68,7 @@ func TestRecoverRouteChoicesFollowTheRouteEligibility(t *testing.T) {
 		t.Fatalf("kind = %s, want verification_disposition", got.Kind)
 	}
 	for _, id := range []string{"record_dispositions"} {
-		if hasChoice(got, id) || !hasRefusalText(got, id, "work order v is not released, expired, or retry-suppressed") {
+		if hasChoice(got, id) || !hasRefusalText(got, id, "This work order waits in the queue and has not run yet.") {
 			t.Fatalf("row 11 %s: choices %+v refusals %+v", id, got.Choices, got.Details.Refusals)
 		}
 	}

@@ -13,30 +13,28 @@ func RecoverableQueuedWorkOrder(order WorkOrder) bool {
 // WorkOrderRecoverStateRefusal is the recover route's state refusal on a
 // clock-projected order. The memory, PostgreSQL, and SingleStore recover
 // paths and NextActionRecoverRefusal all call it, so an offered recover-route
-// choice is one the route accepts (req-operator-next-action AC-1.4).
+// choice is one the route accepts (req-operator-next-action AC-1.4). The text
+// is the message of WorkOrderRecoverStateRefusalError, which the recover paths
+// return (req-refusal-next-step AC-1.1).
 func WorkOrderRecoverStateRefusal(order WorkOrder) string {
-	if RecoverableQueuedWorkOrder(order) || order.State == WorkOrderStale || order.State == WorkOrderTimedOut {
-		return ""
+	if refusal := WorkOrderRecoverStateRefusalError(order); refusal != nil {
+		return refusal.Message
 	}
-	return fmt.Sprintf("work order %s is not released, expired, or retry-suppressed", order.ID)
+	return ""
 }
 
 // NextActionRecoverRefusal is the recover route's state check. A claimed
 // order is refused. Empty means the route would accept the order's state;
-// a stamped RecoveryRefusal is returned as the refusal text.
+// a stamped RecoveryRefusal is returned as the refusal text. Every other text
+// is the message of NextActionRecoverRefusalError.
 func NextActionRecoverRefusal(order WorkOrder) string {
-	if order.State == WorkOrderClaimed {
-		return fmt.Sprintf("work order %s cannot be recovered while it is claimed", order.ID)
-	}
-	if order.RecoveryRefusal != "" {
+	if order.State != WorkOrderClaimed && order.RecoveryRefusal != "" {
 		return order.RecoveryRefusal
 	}
-	switch order.State {
-	case WorkOrderQueued, WorkOrderStale, WorkOrderTimedOut:
-		return WorkOrderRecoverStateRefusal(order)
-	default:
-		return fmt.Sprintf("work order %s cannot be recovered from %s", order.ID, order.State)
+	if refusal := NextActionRecoverRefusalError(order); refusal != nil {
+		return refusal.Message
 	}
+	return ""
 }
 
 // NextActionPlainApproveRefusal refuses a plain approve while a plan revision
@@ -171,22 +169,36 @@ func TaskRedispatchCommand(state TaskState) TaskCommand {
 // hold. No statement needs them: every awaiting task states its gate, and no
 // gate's choices name the redispatch route.
 func NextActionRedispatchRefusal(task Task, orders []WorkOrder) string {
-	switch task.State {
-	case TaskRunning:
-		return TaskRedispatchActiveRefusal
-	case TaskQueued:
-		if holding, held := WorkOrderHoldsStage(withStoredClaims(orders), task.NextStage); held {
-			return fmt.Sprintf("%s: task %s waits on work order %s", TaskHeldByWorkOrderRefusal, task.ID, holding.ID)
-		}
-		return ""
-	}
-	if TaskRedispatchStage(task) == "" {
-		return TaskRedispatchNoStageRefusal
-	}
-	if _, err := TransitionTask(task.State, TaskRedispatchCommand(task.State)); err != nil {
-		return err.Error()
+	if refusal := NextActionRedispatchRefusalError(task, orders); refusal != nil {
+		return refusal.Message
 	}
 	return ""
+}
+
+// NextActionRedispatchRefusalError is NextActionRedispatchRefusal as the
+// typed refusal the route answers, or nil when the route would accept. The
+// string projection is its message, so a withheld choice and the route state
+// the same cause (req-refusal-next-step AC-1.1, AC-1.2).
+func NextActionRedispatchRefusalError(task Task, orders []WorkOrder) *Refusal {
+	switch task.State {
+	case TaskRunning:
+		return TaskAlreadyActive(task.ID)
+	case TaskQueued:
+		if holding, held := WorkOrderHoldsStage(withStoredClaims(orders), task.NextStage); held {
+			return TaskStageHeld(fmt.Errorf("%s: task %s waits on work order %s", TaskHeldByWorkOrderRefusal, task.ID, holding.ID), task.ID)
+		}
+		return nil
+	}
+	if TaskRedispatchStage(task) == "" {
+		return TaskNoNextStage(task.ID)
+	}
+	if _, err := TransitionTask(task.State, TaskRedispatchCommand(task.State)); err != nil {
+		if refusal := InvalidTransitionRefusal(err, RecoveryOpTaskRedispatch, task.ID); refusal != nil {
+			return refusal
+		}
+		return RecoveryRefusal(err, RecoveryOpTaskRedispatch, task.ID, InvalidTransitionCode, "The current state does not allow this act.")
+	}
+	return nil
 }
 
 // withStoredClaims returns orders with each claim whose elapsed expiry only a

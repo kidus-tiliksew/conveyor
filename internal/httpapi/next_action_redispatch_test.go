@@ -147,8 +147,11 @@ func (h *redispatchHarness) requireRefused(id string, action nextaction.NextActi
 	if response.Code != http.StatusConflict {
 		h.t.Fatalf("route status=%d body=%s, want 409 (refusal %q)", response.Code, response.Body.String(), text)
 	}
-	if got := strings.TrimSpace(response.Body.String()); got != text {
-		h.t.Fatalf("route answered %q, refusal says %q", got, text)
+	// The route answers the shared refusal body, and its message is the
+	// withheld choice's text (req-refusal-next-step AC-1.1).
+	body, ok := core.ParseRefusalBody(response.Body.Bytes())
+	if !ok || body.Message != text || body.NextStep == nil || body.NextStep.Actor != core.RefusalOperator || body.NextStep.Command != "conveyor task status "+id {
+		h.t.Fatalf("route answered %q, refusal says %q", response.Body.String(), text)
 	}
 	select {
 	case got := <-h.dispatched:
