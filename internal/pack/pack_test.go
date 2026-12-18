@@ -1055,10 +1055,14 @@ func timelineTextSection(role string) string {
 // Every role prompt states the first-sentence timeline rules that apply to it
 // and the core plain-English profile rules inline, in a section under 120
 // words, because a stage agent can run where the profile skill is not
-// installed (req-readable-agent-text AC-1.1 to AC-1.4; DEC-126(1), (2)). The
-// planning role keeps the profile off the documents it drafts (DEC-126(3)).
-// The test checks the published guidance only. No test or gate checks agent
-// prose against the profile (DEC-126(4)).
+// installed (req-readable-agent-text AC-1.1 to AC-1.4; DEC-126(1), (2)). Each
+// role states the three person-text rules immediately before that section
+// (req-readable-agent-text AC-2.1 to AC-2.3; DEC-186(2), (3), (5)). The
+// planning role applies the profile as advice to the requirements, System
+// Design documents, decisions, and proposal notes it drafts, and keeps task
+// bodies and reference documents exempt (DEC-186(8)). The test checks the
+// published guidance only. No test or gate checks agent prose against the
+// profile (DEC-126(4)).
 func TestRolePromptsStateReadableTimelineText(t *testing.T) {
 	bundle, err := Load("")
 	if err != nil {
@@ -1092,6 +1096,10 @@ func TestRolePromptsStateReadableTimelineText(t *testing.T) {
 		`in plain English: at most 20 words per instruction and 25 per description, active voice, only "can", "must", and "will" as helping verbs, one instruction per sentence, no semicolons or contractions, and one name per item.`,
 		"The `conveyor-plain-english` skill holds the full profile when installed.",
 	}
+	const personText = "For people, explain factory terms outside the profile's list for people in the same sentence.\n" +
+		"Put each identifier after its meaning in the same sentence.\n" +
+		"Give the product or code choice, then each answer's effect, then the gate.\n\n" +
+		"Timeline text:\n\n"
 	if len(roles) != len(opener) {
 		t.Fatalf("checked roles = %d, want %d", len(roles), len(opener))
 	}
@@ -1100,6 +1108,9 @@ func TestRolePromptsStateReadableTimelineText(t *testing.T) {
 		if section == "" {
 			t.Errorf("%s role has no Timeline text section", name)
 			continue
+		}
+		if strings.Count(role, personText) != 1 {
+			t.Errorf("%s role does not state the person-text rules once immediately before its Timeline text section", name)
 		}
 		if words := len(strings.Fields(section)); words >= 120 {
 			t.Errorf("%s Timeline text section has %d words, want under 120", name, words)
@@ -1115,8 +1126,12 @@ func TestRolePromptsStateReadableTimelineText(t *testing.T) {
 			t.Errorf("%s role still repeats the retired plain-words line", name)
 		}
 	}
-	if !strings.Contains(strings.Join(strings.Fields(timelineTextSection(planning)), " "), "Do not apply this profile to the documents, decisions, task bodies, or bundles you draft.") {
-		t.Error("planning role applies the profile to the documents it drafts")
+	planningSection := strings.Join(strings.Fields(timelineTextSection(planning)), " ")
+	if !strings.Contains(planningSection, "Apply the profile as advice to new or changed requirements, System Design documents, decisions and proposal notes. Keep task bodies and reference documents exempt.") {
+		t.Error("planning role does not apply the profile as advice to the documents it drafts")
+	}
+	if strings.Contains(planningSection, "Do not apply this profile to the documents") {
+		t.Error("planning role still keeps the profile off the documents it drafts")
 	}
 }
 

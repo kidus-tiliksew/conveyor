@@ -121,6 +121,10 @@ per concept and one idea per sentence. Cut generic praise, filler, hedging
 stacks, ornamental adverbs, synonym cycling, restating bold labels, forced
 groups of three, and conversational framing.
 
+For people, explain factory terms outside the profile's list for people in the same sentence.
+Put each identifier after its meaning in the same sentence.
+Give the product or code choice, then each answer's effect, then the gate.
+
 Timeline text:
 
 - Open every progress message, release reason, and checkpoint

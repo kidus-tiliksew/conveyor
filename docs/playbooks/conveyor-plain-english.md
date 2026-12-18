@@ -7,12 +7,17 @@ working factory's own confirmed corpus, as the delivered contract directs.
 
 This playbook defines "plain language" for Conveyor guidance (DEC-126(1)).
 The profile is a small subset of ASD-STE100 Simplified Technical English.
-It adds a glossary of Conveyor names that the profile accepts as written.
+It adds a word list for people and a glossary of Conveyor names for agents.
 A reader with only this playbook can decide if a sentence meets each rule.
+
+Text for a person and text for an agent follow different word rules. A person
+who manages tasks reads text with the word list for people. An agent reads
+text that can use every glossary name.
 
 ## Scope
 
-The profile applies to new and changed text of these kinds (DEC-126(2)):
+The profile applies to new and changed text of these kinds (DEC-126(2);
+DEC-186(7), (8)):
 
 - Timeline text: progress messages, release and checkpoint reasons, verdict
   summaries, decision reasons, and verification summaries.
@@ -21,10 +26,16 @@ The profile applies to new and changed text of these kinds (DEC-126(2)):
 - The text of embedded skill wrappers and playbooks.
 - The interface text of the Conveyor web dashboard.
 - The messages that the `conveyor` and `conveyord` commands print.
+- The opening section of an execution plan, the summary of a pull request
+  body, and the note that goes with a document proposal
+  (req-readable-agent-text AC-2.5).
+- Requirements, System Design documents, and decisions, as
+  [Documents for the person who confirms them](#documents-for-the-person-who-confirms-them)
+  describes (DEC-186(8)).
 
 The profile does not apply to these kinds of text (DEC-126(3)):
 
-- Requirements, System Design documents, decisions, and reference documents.
+- Reference documents.
 - Task bodies.
 
 Apply the profile to new and changed text only. Do not rewrite old text only
@@ -49,8 +60,9 @@ Each rule is a test that a reader can apply to one sentence or one paragraph.
 6. **One instruction.** Write one instruction in each sentence.
 7. **Punctuation.** Do not use semicolons. Do not use contractions such as
    "don't" or "it's".
-8. **One name.** Use one name for one item. When the glossary has a name for
-   the item, use that name.
+8. **One name.** Use one name for one item. In text for a person, use the
+   name from [Names for people](#names-for-people). In text for an agent, use
+   the glossary name.
 9. **Noun clusters.** Write noun clusters of at most three words. This rule
    does not apply to identifiers.
 10. **No "-ing" verbs.** Do not use the "-ing" form of a verb. A glossary
@@ -77,6 +89,145 @@ Each rule is a test that a reader can apply to one sentence or one paragraph.
 | in the event that | if |
 | due to the fact that | because |
 
+## Text for a person
+
+Text that the factory or an agent addresses to a person who manages tasks
+has one reader (DEC-186(1)). Write to that person as "you". The person has not
+read the design documents. This text includes questions, gate offers, status
+lines, timeline text, dashboard text, and command messages. It follows rules 1
+to 11 and four more rules (req-readable-agent-text AC-2.1 to AC-2.3):
+
+12. **Word list.** Use the words in the
+    [word list for people](#word-list-for-people) freely. Give any other
+    factory word its meaning in the same sentence (AC-2.1).
+13. **Meaning before identifier.** Put each identifier after its meaning in
+    words, in the same sentence. Never use an identifier in place of its
+    meaning (AC-2.2). This rule covers requirement and criterion numbers,
+    decision numbers, design names and versions, and task and work order IDs.
+14. **One name for people.** Use the name in
+    [Names for people](#names-for-people) for each thing that has several
+    names today.
+15. **Choice first.** In a question, state the choice in terms of the product
+    or the code. Then state what each answer causes. Name the gate only after
+    that (AC-2.3).
+
+An example of rule 13:
+
+> Before: See AC-2.1.
+>
+> After: Explain each unfamiliar factory word in the same sentence (AC-2.1).
+
+### Word list for people
+
+A person can read these 41 words without a meaning in the same sentence
+(DEC-186(2)). Each word has one line of meaning.
+
+**Places and things**
+
+| Word | Meaning |
+| --- | --- |
+| workspace | One shared place for repositories, documents, tasks, and the people who work on them. |
+| repository | The code project on GitHub that a task changes. |
+| task | One change to one repository. It goes through steps until it merges or closes. |
+| crate | A group of tasks that you track together. The tasks can share one branch. |
+| pull request | The GitHub page that shows the change of a task and its checks. |
+| agent | An AI program that plans, changes, checks, or reviews code for a task. |
+| Inbox | The dashboard list of the decisions and questions that wait for you. |
+
+**Steps**
+
+| Word | Meaning |
+| --- | --- |
+| stage | One step of a task, such as plan, implement, or review. |
+| triage | The first step. An agent reads a new task and lets it continue or parks it. |
+| plan | The step in which an agent writes how it will do the task. The word also names that written plan. |
+| implement | The step in which an agent changes the code and opens a pull request. |
+| verify | The step in which an agent runs the checks of the repository and records what they show. |
+| review | The step in which other agents read the change and approve it or ask for changes. |
+| merge | The act that adds an approved change to the shared code of the repository. |
+
+**People and waiting**
+
+| Word | Meaning |
+| --- | --- |
+| role | What a person can do in a workspace, for example decide at gates or only read. |
+| assignee | The one person or outside program that a task is given to. |
+| blocked | A task that waits for another task to merge first. |
+| gate | A point where a task stops until a person decides. |
+| plan approval | The gate where you approve a plan, ask for changes, or reject it. |
+| merge approval | The gate where you decide if an approved change merges. |
+| plan change request | A request from an agent to change the approved plan, or to plan a task that had no plan. |
+| agent question | A question that an agent stopped to ask, because the work needs your decision. |
+| parked | A task that stopped with a reason. It waits until a person recovers or closes it. |
+
+**Acts**
+
+| Word | Meaning |
+| --- | --- |
+| approve | Accept a plan, a change, or a request, so that the work continues. |
+| ask for changes | Send the work back to the agent with your instructions. |
+| reject | Refuse a plan or a request. A rejected plan closes its task. |
+| close | Stop a task without a merge. A closed task does not start again. |
+| recover | Put stopped work back, so that an agent can continue it with your instructions. |
+| start over | Close a task and make a new task with the same description. |
+| confirm | Accept a proposal, so that it becomes the current requirement, design, or decision. |
+| dismiss | Refuse a proposal. The current requirement, design, or decision stays as it is. |
+
+**What you read**
+
+| Word | Meaning |
+| --- | --- |
+| task state | Where a task is now, for example queued, running, merged, or closed. |
+| check status | The result of the GitHub checks on the pull request: passed, failed, or pending. |
+| done criteria | The list in a plan of what must be true when the task is done. |
+| risk level | How much harm a plan or a change can do: low, medium, or high. |
+| approvals needed | How many agent reviews and person approvals a change needs before it merges. |
+| evidence | A recorded result that shows what a check did and what it found. |
+
+**Documents**
+
+| Word | Meaning |
+| --- | --- |
+| requirement | A document that states what a customer can see the system do. |
+| design | A document that states the parts, rules, and failure behavior of one part of the system. |
+| decision | A record of one choice that people confirmed, with its reasons. |
+| proposal | A new or changed requirement, design, or decision that waits for a person to confirm or dismiss it. |
+
+### Names for people
+
+For a person, one thing has one name (DEC-186(4)). This table gives the name
+for each thing that has several names today.
+
+| Thing and its other names | Name for people |
+| --- | --- |
+| The reader: operator, user, human | you |
+| Send work back: request changes, bounce, changes requested | ask for changes |
+| Put stopped work back: redispatch, requeue, resume | recover |
+| An agent returns work: release, checkpoint, hand back | give work back |
+| A task that ended with no merge: cancelled, abandoned | closed without a merge |
+| The execution plan: spec, specification, plan version | plan |
+| A task that waits for a person: `awaiting_human`, Awaiting human, held | needs you |
+| The commit that was reviewed: reviewed head, head SHA, judged head | commit the agent reviewed |
+
+When you name a commit, explain it as a saved version of the code. Keep a
+reply label, such as `Request changes`, exactly as the gate tables give it.
+
+## Documents for the person who confirms them
+
+A person reads and confirms each requirement, System Design document, and
+decision. Write each one for that person first (DEC-186(8)).
+
+- Open the statement of a decision with one sentence that says what is
+  decided.
+- Write a statement with more than one rule as a numbered list. Put one rule
+  in each item.
+- Open a requirement or a System Design document with a few plain sentences.
+  They say what the document is for.
+- Apply the profile to new and changed text of these three kinds, as advice.
+  Code, identifiers, commands, paths, quoted text, and official names stay
+  exempt.
+- Do not revise a confirmed document for form alone.
+
 ## Exemptions
 
 - **Fixed text.** The profile never changes code, identifiers, commands,
@@ -84,7 +235,8 @@ Each rule is a test that a reader can apply to one sentence or one paragraph.
   they are. A fixed statement that Conveyor ships byte for byte is quoted
   text. The citation-scope statement is an example.
 - **Short labels.** A button, a column header, a state badge, or another
-  label of one word or a few words follows only rule 8.
+  label of one word or a few words follows only rules 8 and 14. A label for a
+  person uses the word list for people or a name for people.
 - **Advice only.** A profile finding is advice (DEC-126(4)). A reviewer can
   note a finding. No gate, CI job, or validator fails on a profile finding
   alone.
@@ -105,8 +257,10 @@ in full. The profile adds to these rules and does not replace them.
 
 ## Glossary
 
-The profile accepts these names as written. Each name has one entry
-and one short description.
+The profile accepts these names as written in text for an agent. Each name
+has one entry and one short description. In text for a person, give a name
+that is not in the [word list for people](#word-list-for-people) its meaning
+in the same sentence.
 
 ### Profile names
 
@@ -198,9 +352,10 @@ these pairs are samples.
 > Before: Claimed 260101-abc123-implement-1, worktree is set up at base
 > 1a2b3c4d; now implementing plan step 3 (AC-2.1), should be quick.
 >
-> After: The task worktree is ready, and next I will add the install tests.
-> Work order 260101-abc123-implement-1 starts from base 1a2b3c4d. This step
-> serves AC-2.1.
+> After: I added the install check and will test whether it protects your
+> files. The check serves the done criterion that the installer leaves files
+> you wrote alone (AC-2.1). I started from commit 1a2b3c4d, a saved version of
+> the code.
 
 **Release reason.**
 
@@ -208,10 +363,11 @@ these pairs are samples.
 > component-example v12 clause 7, which would conflict with DEC-40; operator
 > input needed.
 >
-> After: I stopped the work because the plan needs a change to a confirmed
-> design, and an operator must decide. Done criterion 4 conflicts with
-> component-example v12 clause 7. The operator can revise that design or the
-> plan.
+> After: I stopped because the plan replaces your files without permission,
+> and you must decide whether to change the plan. The fourth done criterion
+> tells the installer to replace each file. The install design says that the
+> installer never replaces a file you wrote (component-example v12, clause 7).
+> You can change the plan, or ask for a change to that design.
 
 **Review verdict summary.**
 
@@ -227,11 +383,16 @@ these pairs are samples.
 > Before: Plan for 260101-abc123 is ready. I'd recommend approving since it's
 > low risk. Reply approve or changes (default: approve).
 >
-> After: The plan for the install test task is ready, and it waits for your
-> decision. Reply with one of these words: approve, changes, or wait. The plan
-> belongs to task 260101-abc123.
+> After:
+>
+> 1. Do you want the installer to protect files you wrote?
+> 2. Approval starts work. Changes send the plan back with your instructions.
+>    Rejection closes the task. If you wait, nothing changes.
+> 3. Plan approval gate: [Protect your files](https://conveyor.example/tasks/260101-abc123).
+> 4. I can record your reply: Approve · Request changes · Reject · Wait.
 
-The gate question gives no default and no recommendation.
+The gate question gives no default and no recommendation. It states the
+choice first, then the effect of each reply, then the gate and the task link.
 
 ## Check list
 
@@ -247,11 +408,17 @@ Read the text once for each item before you send it.
 7. Replace "should", "would", "could", "may", and "might".
 8. Remove semicolons and contractions.
 9. Replace each "-ing" verb that is not a glossary name.
-10. Use the glossary name for each Conveyor item.
+10. In text for an agent, use the glossary name for each Conveyor item.
 11. Break each noun cluster of four or more words.
 12. Replace each hard word with its simple word from the table.
 13. Keep code, identifiers, commands, paths, quoted text, and official names
     exactly as they are.
+14. In text for a person, give each factory word outside the word list for
+    people its meaning in the same sentence.
+15. In text for a person, put each identifier after its meaning.
+16. In text for a person, use the name from the table of names for people.
+17. In a question to a person, state the choice, then the effect of each
+    answer, then the gate.
 
 ## Source
 

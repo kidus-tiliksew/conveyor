@@ -366,6 +366,155 @@ func TestConveyorPlainEnglishSkillListsAndInstallsForEveryTool(t *testing.T) {
 	}
 }
 
+// personWordList is the word list for people of DEC-186(2), in its order and
+// groups. The profile gives each word one line of meaning.
+var personWordList = [][]string{
+	{"workspace", "repository", "task", "crate", "pull request", "agent", "Inbox"},
+	{"stage", "triage", "plan", "implement", "verify", "review", "merge"},
+	{"role", "assignee", "blocked", "gate", "plan approval", "merge approval", "plan change request", "agent question", "parked"},
+	{"approve", "ask for changes", "reject", "close", "recover", "start over", "confirm", "dismiss"},
+	{"task state", "check status", "done criteria", "risk level", "approvals needed", "evidence"},
+	{"requirement", "design", "decision", "proposal"},
+}
+
+// The plain-English profile, its wrapper, and the planning playbook carry the
+// rules for text that a person reads, in the source, embedded, and installed
+// copies: the reader, the word list for people with one meaning each, meaning
+// before identifier, the names for people, choice first, the wider scope,
+// the repaired examples, and the decision form (req-readable-agent-text AC-2.1
+// to AC-2.3, AC-2.5; DEC-186(1) to (5), (7), (8)). The test checks guidance
+// text only, never whether agent output meets the profile (DEC-126(4)).
+func TestPlainEnglishGuidanceShipsPersonTextRules(t *testing.T) {
+	t.Parallel()
+	required := map[string][]string{
+		"conveyor-plain-english/conveyor-plain-english.md": {
+			"Write to that person as \"you\". The person has not read the design documents.",
+			"12. **Word list.** Use the words in the [word list for people](#word-list-for-people) freely. Give any other factory word its meaning in the same sentence (AC-2.1).",
+			"13. **Meaning before identifier.** Put each identifier after its meaning in words, in the same sentence. Never use an identifier in place of its meaning (AC-2.2).",
+			"14. **One name for people.** Use the name in [Names for people](#names-for-people) for each thing that has several names today.",
+			"15. **Choice first.** In a question, state the choice in terms of the product or the code. Then state what each answer causes. Name the gate only after that (AC-2.3).",
+			"Before: See AC-2.1. After: Explain each unfamiliar factory word in the same sentence (AC-2.1).",
+			"- The opening section of an execution plan, the summary of a pull request body, and the note that goes with a document proposal (req-readable-agent-text AC-2.5).",
+			"- Requirements, System Design documents, and decisions, as [Documents for the person who confirms them](#documents-for-the-person-who-confirms-them) describes (DEC-186(8)).",
+			"The profile does not apply to these kinds of text (DEC-126(3)): - Reference documents. - Task bodies.",
+			"- Open the statement of a decision with one sentence that says what is decided.",
+			"- Write a statement with more than one rule as a numbered list. Put one rule in each item.",
+			"- Open a requirement or a System Design document with a few plain sentences. They say what the document is for.",
+			"- Do not revise a confirmed document for form alone.",
+			"| The reader: operator, user, human | you |",
+			"| Send work back: request changes, bounce, changes requested | ask for changes |",
+			"| Put stopped work back: redispatch, requeue, resume | recover |",
+			"| An agent returns work: release, checkpoint, hand back | give work back |",
+			"| A task that ended with no merge: cancelled, abandoned | closed without a merge |",
+			"| The execution plan: spec, specification, plan version | plan |",
+			"| A task that waits for a person: `awaiting_human`, Awaiting human, held | needs you |",
+			"| The commit that was reviewed: reviewed head, head SHA, judged head | commit the agent reviewed |",
+			"When you name a commit, explain it as a saved version of the code.",
+			"After: I added the install check and will test whether it protects your files.",
+			"After: I stopped because the plan replaces your files without permission, and you must decide whether to change the plan.",
+			"1. Do you want the installer to protect files you wrote? 2. Approval starts work. Changes send the plan back with your instructions. Rejection closes the task. If you wait, nothing changes. 3. Plan approval gate: [Protect your files](https://conveyor.example/tasks/260101-abc123). 4. I can record your reply: Approve · Request changes · Reject · Wait.",
+			"No gate, CI job, or validator fails on a profile finding alone.",
+		},
+		"conveyor-plain-english/SKILL.md": {
+			"Write text for a person to \"you\". Give each factory word outside the word list for people its meaning in the same sentence.",
+			"Put each identifier after its meaning in the same sentence.",
+			"In a question, state the product or code choice, then the effect of each answer, then the gate.",
+			"Apply the profile, as advice, to the opening of an execution plan, a pull request summary, a document proposal note, and new or changed requirements, System Design documents, and decisions.",
+		},
+		"conveyor-plan/conveyor-planning.md": {
+			"The statement opens with one sentence that says what is decided. A statement with more than one rule continues as a numbered list with one rule in each item (DEC-186(8)).",
+			`{"statement": "The installer protects your files.\n\n1. It leaves files you wrote alone.\n2. It reports each file it skips.",`,
+			"After the title, open with a few plain sentences that say what the requirement is for.",
+			"After the title, open with a few plain sentences that say what the document is for.",
+			"so a document can cite one clause as DEC-n(k).",
+		},
+	}
+	retired := map[string][]string{
+		"conveyor-plain-english/conveyor-plain-english.md": {
+			"- Requirements, System Design documents, decisions, and reference documents.",
+			"This step serves AC-2.1.",
+			"Reply with one of these words: approve, changes, or wait.",
+			"The operator can revise that design or the plan.",
+		},
+		"conveyor-plan/conveyor-planning.md": {
+			"<the posture, one enforceable sentence>",
+			`"(1) … (2) …"`,
+		},
+	}
+	check := func(label, file string, content []byte) {
+		t.Helper()
+		// Quoted examples compare without their blockquote markers.
+		normalized := wordsOutsideBlockquotes(string(content))
+		for _, fragment := range required[file] {
+			if !strings.Contains(normalized, fragment) {
+				t.Errorf("%s %s lacks %q", label, file, fragment)
+			}
+		}
+		for _, fragment := range retired[file] {
+			if strings.Contains(normalized, fragment) {
+				t.Errorf("%s %s still carries %q", label, file, fragment)
+			}
+		}
+		if file != "conveyor-plain-english/conveyor-plain-english.md" {
+			return
+		}
+		text := string(content)
+		start := strings.Index(text, "### Word list for people\n")
+		end := strings.Index(text, "### Names for people\n")
+		if start < 0 || end < start {
+			t.Errorf("%s profile has no word list for people before its names for people", label)
+			return
+		}
+		var groups [][]string
+		for _, line := range strings.Split(text[start:end], "\n") {
+			switch {
+			case strings.HasPrefix(line, "**"):
+				groups = append(groups, nil)
+			case strings.HasPrefix(line, "| ") && !strings.HasPrefix(line, "| Word |") && !strings.HasPrefix(line, "| --- |") && len(groups) > 0:
+				cells := strings.Split(line, "|")
+				if len(cells) != 4 || strings.TrimSpace(cells[2]) == "" {
+					t.Errorf("%s profile word row %q has no one-line meaning", label, line)
+					continue
+				}
+				groups[len(groups)-1] = append(groups[len(groups)-1], strings.TrimSpace(cells[1]))
+			}
+		}
+		if !reflect.DeepEqual(groups, personWordList) {
+			t.Errorf("%s profile word list for people = %q, want %q", label, groups, personWordList)
+		}
+	}
+	for file, source := range map[string]string{
+		"conveyor-plain-english/conveyor-plain-english.md": "docs/playbooks/conveyor-plain-english.md",
+		"conveyor-plain-english/SKILL.md":                  ".claude/skills/conveyor-plain-english/SKILL.md",
+		"conveyor-plan/conveyor-planning.md":               "docs/playbooks/conveyor-planning.md",
+	} {
+		content, err := os.ReadFile(filepath.Join("..", "..", filepath.FromSlash(source)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		check("source", file, content)
+		embedded, err := embeddedSkills.ReadFile("skills_assets/" + file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		check("embedded", file, embedded)
+	}
+	base := t.TempDir()
+	destinations := skillDestinations(base, supportedSkillTools, false)
+	if _, _, err := installEmbeddedSkillsForDestinations(base, destinations, "v1", false); err != nil {
+		t.Fatal(err)
+	}
+	for _, destination := range destinations {
+		for file := range required {
+			content, err := os.ReadFile(filepath.Join(destination.root, filepath.FromSlash(file)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			check("installed "+destination.tool.name, file, content)
+		}
+	}
+}
+
 var markdownLinkTarget = regexp.MustCompile(`\]\(([^)\s]+)\)`)
 
 // Installed skills carry only their embedded files (req-agent-guidance-install
@@ -2098,6 +2247,11 @@ func TestConveyorWorkSkillShipsStructuredGateChoices(t *testing.T) {
 		"A blocking question holds the turn, so the session cannot run `conveyor task wait` or observe a gate that resolves elsewhere",
 		"Put summary items 1–3 before the replies, including the dashboard link",
 		"List each reply that the table below allows for the gate, plus `Wait`",
+		// req-readable-agent-text AC-2.3; DEC-186(5): the choice, then the
+		// effect of each answer, then the gate with its link, then the replies.
+		"State the choice first and name the gate after it (req-readable-agent-text AC-2.3): 1. The choice, in terms of the product or the code. 2. What each answer causes, in the order of the replies. 3. The gate kind,",
+		"Name the gate, such as `Plan approval gate` or `Merge approval gate`, only after the choice and the effect of each answer.",
+		"1. Do you want the installer to protect files you wrote? 2. Approval starts work. Changes send the plan back with your instructions. Rejection closes the task. If you wait, nothing changes. 3. Plan approval gate: [Protect your files](https://conveyor.example/tasks/260101-abc123). 4. I can record your reply: Approve · Request changes · Reject · Wait.",
 		"| Plan approval | Approve · Request changes · Reject · Wait |",
 		"| Merge approval | Approve and merge · Approve only · Request changes · Wait |",
 		"| Pending merge act | Merge · Wait |",
@@ -2127,6 +2281,9 @@ func TestConveyorWorkSkillShipsStructuredGateChoices(t *testing.T) {
 		"structured question tool",
 		"offer the replies through it",
 		"through the harness's structured question tool",
+		// The retired gate-first offer (req-readable-agent-text AC-2.3).
+		"name the gate in the first line",
+		"1. What is pending: the gate kind",
 		"Never write the replies as a text multiple-choice question",
 		"within the tool's option limit",
 		"the tool's free-text answer",

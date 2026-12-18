@@ -1102,17 +1102,31 @@ func boolArg(args map[string]any, key string) *bool {
 // JSON Schema counts in Unicode characters, the same unit as the release's
 // rune limit (component-mcp-protocol, Checkpoint decision requests on
 // release; req-260820-394cac REQ-1).
+// The checkpoint question also carries the first-sentence and person-text
+// guidance, because the operator reads it to decide (req-readable-agent-text
+// AC-1.2, AC-2.1 to AC-2.3).
 var decisionRequestSchema = map[string]any{
 	"type": "string", "maxLength": core.WorkOrderDecisionRequestLimit,
-	"description": fmt.Sprintf("The operator-facing decision or act needed, at most %d Unicode characters (runes). Required when reason is `operator checkpoint reached`.", core.WorkOrderDecisionRequestLimit),
+	"description": fmt.Sprintf("The operator-facing decision or act needed, at most %d Unicode characters (runes). Required when reason is `operator checkpoint reached`. %s", core.WorkOrderDecisionRequestLimit, timelineTextFieldGuidance),
 }
 
-// timelineTextFieldGuidance is the one sentence that every MCP field carrying
+// timelineFirstSentenceGuidance is the one sentence that states the
+// first-sentence rules of timeline text. It stays under 40 words
+// (req-readable-agent-text AC-1.2 to AC-1.4).
+const timelineFirstSentenceGuidance = "The first sentence states in plain language what happened and what happens next and names no work-order or session ID, file path, migration number, commit SHA, or REQ-n, AC-n.m, or DEC-n ID, which later sentences can carry."
+
+// personTextGuidance states the rules for text that a person reads: words
+// outside the profile's list for people carry their meaning, an identifier
+// follows its meaning, and a question puts the choice before the gate
+// (req-readable-agent-text AC-2.1 to AC-2.3; DEC-186(2), (3), (5)).
+const personTextGuidance = "For people, explain factory terms outside the profile's list for people in the same sentence. Put each identifier after its meaning in the same sentence. Give the product or code choice, then each answer's effect, then the gate."
+
+// timelineTextFieldGuidance is the description that every MCP field carrying
 // timeline text publishes: report_progress message, release_work_order reason,
 // submit_review_verdict summary, and submit_verification feedback. It is
 // guidance only. No validator reads it (req-readable-agent-text AC-1.2 to
-// AC-1.4; DEC-126(4)).
-const timelineTextFieldGuidance = "The first sentence states in plain language what happened and what happens next and names no work-order or session ID, file path, migration number, commit SHA, or REQ-n, AC-n.m, or DEC-n ID, which later sentences can carry."
+// AC-1.4, AC-2.1 to AC-2.3; DEC-126(4)).
+const timelineTextFieldGuidance = timelineFirstSentenceGuidance + " " + personTextGuidance
 
 // timelineTextSchema is a string field that carries timeline text.
 func timelineTextSchema() map[string]any {

@@ -41,6 +41,10 @@ answer, suspected affected areas, and risks or ambiguities. Triage attaches
 each justified document directly with source triage. It does not leave the
 attachment for an operator to confirm.
 
+For people, explain factory terms outside the profile's list for people in the same sentence.
+Put each identifier after its meaning in the same sentence.
+Give the product or code choice, then each answer's effect, then the gate.
+
 Timeline text:
 
 - Open the `summary` with a plain sentence. It states what the task asks for
