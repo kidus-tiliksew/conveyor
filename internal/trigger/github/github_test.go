@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/kidus-tiliksew/conveyor/internal/core"
 )
 
 func TestCredentialedForgeRequestIgnoresAmbientToken(t *testing.T) {
@@ -1023,5 +1025,34 @@ func TestCompareAncestry(t *testing.T) {
 	}
 	if _, err := compareAncestry(t.Context(), "acme/app", "", "head-sha", nil); err == nil {
 		t.Fatal("a blank base was read")
+	}
+}
+
+// TestRefusalNextStepSubmissionPullRequest lists the three pull request
+// refusals of a change submission. Each keeps its text, which starts with its
+// code, and names the one act that corrects the pull request
+// (req-refusal-next-step AC-1.1, AC-1.3; feature-refusal-next-step change 3).
+func TestRefusalNextStepSubmissionPullRequest(t *testing.T) {
+	pr := SubmissionPullRequest{Number: 7}
+	pr.Head.SHA, pr.Head.Ref, pr.Base.Ref = "head-1", "task-branch", "main"
+	wrongBase := pr
+	wrongBase.Base.Ref = "develop"
+	cases := []struct {
+		name, code, step, message string
+		err                       error
+	}{
+		{"missing", "pull_request_missing", "Open the pull request of the branch from the executing machine.", "pull_request_missing: branch task-branch expected head head-1 observed head <none>; open the pull request from the executing machine", ValidateSubmissionPR(SubmissionPullRequest{}, "task-branch", "main", "head-1")},
+		{"head", "pull_request_head_mismatch", "Push head head-2 to branch task-branch of the pull request.", "pull_request_head_mismatch: branch task-branch expected head head-2 observed head head-1", ValidateSubmissionPR(pr, "task-branch", "main", "head-2")},
+		{"base", "pull_request_base_mismatch", "Set the base branch of the pull request to main.", "pull_request_base_mismatch: branch task-branch expected head head-1 observed head head-1; expected base main observed base develop", ValidateSubmissionPR(wrongBase, "task-branch", "main", "head-1")},
+	}
+	for _, tc := range cases {
+		var refusal *core.Refusal
+		if !errors.As(tc.err, &refusal) || refusal.Code != tc.code || tc.err.Error() != tc.message || refusal.Unchanged != core.RefusalUnchangedChange ||
+			refusal.NextStep == nil || refusal.NextStep.Actor != core.RefusalThisAgent || refusal.NextStep.Text != tc.step {
+			t.Fatalf("%s: err=%v refusal=%+v", tc.name, tc.err, refusal)
+		}
+	}
+	if err := ValidateSubmissionPR(pr, "task-branch", "main", "head-1"); err != nil {
+		t.Fatalf("matching pull request err=%v", err)
 	}
 }

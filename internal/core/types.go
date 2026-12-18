@@ -1431,23 +1431,23 @@ func NormalizeReviewFindings(findings []ReviewFinding) ([]ReviewFinding, error) 
 	for i, f := range findings {
 		sev := FindingSeverity(strings.ToLower(strings.TrimSpace(string(f.Severity))))
 		if !sev.Valid() {
-			return nil, fmt.Errorf("finding[%d]: severity %q must be p1, p2, p3, or p4", i, f.Severity)
+			return nil, refuseVerdictInput("finding_severity", "Set severity to p1, p2, p3, or p4.", "finding[%d]: severity %q must be p1, p2, p3, or p4", i, f.Severity)
 		}
 		problem := strings.TrimSpace(f.Problem)
 		if problem == "" {
-			return nil, fmt.Errorf("finding[%d]: problem is required", i)
+			return nil, refuseVerdictInput("finding_problem", "Describe the problem in the finding.", "finding[%d]: problem is required", i)
 		}
 		requestedFix := strings.TrimSpace(f.RequestedFix)
 		if requestedFix == "" {
-			return nil, fmt.Errorf("finding[%d]: requested_fix is required", i)
+			return nil, refuseVerdictInput("finding_fix", "Describe the requested fix in the finding.", "finding[%d]: requested_fix is required", i)
 		}
 		reopensID := strings.TrimSpace(f.ReopensFindingID)
 		reopenEvidence := strings.TrimSpace(f.ReopenEvidence)
 		if reopensID != "" && reopenEvidence == "" {
-			return nil, fmt.Errorf("finding[%d]: reopen_evidence is required when reopens_finding_id is set", i)
+			return nil, refuseVerdictInput("reopen_evidence", "Supply the evidence for reopening the finding.", "finding[%d]: reopen_evidence is required when reopens_finding_id is set", i)
 		}
 		if reopenEvidence != "" && reopensID == "" {
-			return nil, fmt.Errorf("finding[%d]: reopens_finding_id is required when reopen_evidence is set", i)
+			return nil, refuseVerdictInput("reopen_id", "Name the finding to reopen.", "finding[%d]: reopens_finding_id is required when reopen_evidence is set", i)
 		}
 		out[i] = ReviewFinding{
 			ID:               strings.TrimSpace(f.ID),
@@ -1540,10 +1540,10 @@ func NormalizeFindingDispositions(dispositions []FindingDisposition) ([]FindingD
 	for i, d := range dispositions {
 		id := strings.TrimSpace(d.FindingID)
 		if id == "" {
-			return nil, fmt.Errorf("finding_dispositions[%d]: finding_id is required", i)
+			return nil, refuseChangeInput("disposition_id", "Supply the finding ID.", "finding_dispositions[%d]: finding_id is required", i)
 		}
 		if _, dup := seen[id]; dup {
-			return nil, fmt.Errorf("finding_dispositions[%d]: duplicate finding_id %q", i, id)
+			return nil, refuseChangeInput("disposition_duplicate", "List each finding once.", "finding_dispositions[%d]: duplicate finding_id %q", i, id)
 		}
 		seen[id] = struct{}{}
 		status := FindingDispositionStatus(strings.ToLower(strings.TrimSpace(string(d.Status))))
@@ -1551,7 +1551,7 @@ func NormalizeFindingDispositions(dispositions []FindingDisposition) ([]FindingD
 			status = FindingDispositionAcceptedAdvisory
 		}
 		if !status.Valid() {
-			return nil, fmt.Errorf("finding_dispositions[%d]: invalid status %q (must be fixed, wont_fix, disputed, or accepted_advisory)", i, d.Status)
+			return nil, refuseChangeInput("disposition_status", "Choose fixed, wont_fix, disputed, or accepted_advisory.", "finding_dispositions[%d]: invalid status %q (must be fixed, wont_fix, disputed, or accepted_advisory)", i, d.Status)
 		}
 		commitSHA := strings.TrimSpace(d.CommitSHA)
 		evidence := strings.TrimSpace(d.Evidence)
@@ -1559,14 +1559,14 @@ func NormalizeFindingDispositions(dispositions []FindingDisposition) ([]FindingD
 		switch status {
 		case FindingDispositionFixed:
 			if commitSHA == "" {
-				return nil, fmt.Errorf("finding_dispositions[%d] (%s): commit_sha is required when status is fixed", i, id)
+				return nil, refuseChangeInput("fixed_commit", "Cite the commit that fixes the finding.", "finding_dispositions[%d] (%s): commit_sha is required when status is fixed", i, id)
 			}
 			if evidence == "" {
-				return nil, fmt.Errorf("finding_dispositions[%d] (%s): evidence is required when status is fixed", i, id)
+				return nil, refuseChangeInput("fixed_evidence", "Include evidence for the fix.", "finding_dispositions[%d] (%s): evidence is required when status is fixed", i, id)
 			}
 		case FindingDispositionWontFix, FindingDispositionDisputed:
 			if rationale == "" {
-				return nil, fmt.Errorf("finding_dispositions[%d] (%s): rationale is required when status is %s", i, id, status)
+				return nil, refuseChangeInput("disposition_rationale", "Explain this disposition in the rationale.", "finding_dispositions[%d] (%s): rationale is required when status is %s", i, id, status)
 			}
 		}
 		out = append(out, FindingDisposition{
@@ -1674,4 +1674,88 @@ func NormalizeFindingAdjudications(items []FindingAdjudication) ([]FindingAdjudi
 		})
 	}
 	return out, nil
+}
+
+// Refusal texts and constructors for plan and change submissions, review
+// verdicts, and verification requests (req-refusal-next-step AC-1.1 to
+// AC-1.3; DEC-184(1); feature-refusal-next-step change 3). Each refusal keeps
+// the error it replaces as its cause, so every errors.Is and errors.As check
+// keeps its result.
+const (
+	// RefusalUnchangedPlan is what a refused plan submission leaves.
+	RefusalUnchangedPlan = "Conveyor did not record a plan version. Your claim stays in place."
+	// RefusalUnchangedChange is what a refused change submission leaves.
+	RefusalUnchangedChange = "Conveyor did not hand this change to review."
+	// RefusalUnchangedPreview is what a refused submission preview leaves.
+	RefusalUnchangedPreview = "Conveyor applied no design dispositions."
+	// RefusalUnchangedVerdict is what a refused review verdict leaves.
+	RefusalUnchangedVerdict = "Conveyor did not record this verdict. Any earlier decision stays as it is."
+)
+
+// RefusalStatusStep is a next step that reads the task status, with the real
+// task ID in the tool call and the command (req-refusal-next-step AC-1.5).
+func RefusalStatusStep(actor RefusalActor, text, taskID string) *RefusalStep {
+	return &RefusalStep{
+		Actor:   actor,
+		Text:    text,
+		Tool:    `get_task_status({"task_id":"` + taskID + `"})`,
+		Command: "conveyor task status " + taskID,
+	}
+}
+
+// RefuseInput is a refusal whose next step the calling agent takes: it
+// corrects its input or its act as step states.
+func RefuseInput(cause error, code, message, unchanged, step string) error {
+	return NewRefusal(cause, code, message, unchanged, &RefusalStep{Actor: RefusalThisAgent, Text: step})
+}
+
+// RefuseActor is a refusal whose one next step actor takes.
+func RefuseActor(cause error, code, message, unchanged string, actor RefusalActor, step string) error {
+	return NewRefusal(cause, code, message, unchanged, &RefusalStep{Actor: actor, Text: step})
+}
+
+// RefuseWithoutStep is a refusal with no next step. Its unchanged text ends
+// with the task status read for taskID (req-refusal-next-step AC-1.2).
+func RefuseWithoutStep(cause error, code, message, unchanged, taskID string) error {
+	return NewRefusal(cause, code, message, strings.TrimSpace(unchanged+" "+RefusalNoNextStep(taskID)), nil)
+}
+
+// refuseVerdictInput is a refused review verdict that the calling agent
+// corrects. Its message is the text the error had before, so direct error
+// readers see no change.
+func refuseVerdictInput(code, step, format string, args ...any) error {
+	err := fmt.Errorf(format, args...)
+	return RefuseInput(err, code, err.Error(), RefusalUnchangedVerdict, step)
+}
+
+// refuseChangeInput is a refused change submission that the calling agent
+// corrects, with the text the error had before as its message.
+func refuseChangeInput(code, step, format string, args ...any) error {
+	err := fmt.Errorf(format, args...)
+	return RefuseInput(err, code, err.Error(), RefusalUnchangedChange, step)
+}
+
+// Blocking-finding verdict refusals. The pipeline and store verdict checks share them, so
+// one cause has one code and one text (req-refusal-next-step AC-1.3).
+const (
+	// BlockingFindingRequiredCode refuses changes_requested without a p1 or
+	// p2 finding.
+	BlockingFindingRequiredCode = "blocking_finding_required"
+	// ApprovalBlockedCode refuses an approval that carries a p1 or p2 finding.
+	ApprovalBlockedCode = "approval_blocked"
+)
+
+// BlockingFindingRequired refuses a changes_requested verdict that holds no
+// p1 or p2 finding. Its step names the finding the verdict needs.
+func BlockingFindingRequired() error {
+	err := fmt.Errorf("changes_requested verdict requires at least one p1 or p2 finding")
+	return RefuseInput(err, BlockingFindingRequiredCode, err.Error(), RefusalUnchangedVerdict,
+		"Cite at least one real p1 or p2 finding with its problem and requested fix.")
+}
+
+// ApprovalBlocked refuses an approve verdict that holds a p1 or p2 finding.
+func ApprovalBlocked() error {
+	err := fmt.Errorf("approve verdict cannot include p1 or p2 findings")
+	return RefuseInput(err, ApprovalBlockedCode, err.Error(), RefusalUnchangedVerdict,
+		"Request changes for the blocking findings.")
 }

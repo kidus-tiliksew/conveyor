@@ -3521,3 +3521,65 @@ func completeStageOutputForTest(t *testing.T, ctx context.Context, d *Dispatcher
 		t.Fatal(err)
 	}
 }
+
+// TestRefusalNextStepDispatchVerdictChecks lists each converted verdict and
+// plan seat refusal of the dispatcher with its code and the one step the
+// reviewer takes. Each keeps the text the error had before and wraps it, so
+// a typed seat error stays readable with errors.As (req-refusal-next-step
+// AC-1.1, AC-1.3; feature-refusal-next-step change 3).
+func TestRefusalNextStepDispatchVerdictChecks(t *testing.T) {
+	served := []core.ServedRequirementContext{{ID: "req-a", Statements: []core.RequirementStatement{{ID: "REQ-1"}}}}
+	citations := func(assessment *core.RequirementCitationAssessment, requirements []core.ServedRequirementContext) error {
+		return validateReviewCitations(&pipeline.Review{RequirementCitations: assessment}, requirements)
+	}
+	snapshot := core.GovernanceSnapshot{
+		Designs:   []core.GovernanceDesignContext{{ID: "component-a"}},
+		Decisions: []core.Decision{{ID: "DEC-1", Status: core.DecisionConfirmed}, {ID: "DEC-2", Status: core.DecisionSuperseded}},
+	}
+	governance := func(snap core.GovernanceSnapshot, assessment *core.GovernanceAssessment) error {
+		return validateGovernanceAssessment(snap, &pipeline.Review{GovernanceAssessment: assessment})
+	}
+	assess := func(design, decision bool, change func(*core.GovernanceAssessment)) *core.GovernanceAssessment {
+		a := &core.GovernanceAssessment{DesignApplicable: &design, DecisionCitable: &decision}
+		if change != nil {
+			change(a)
+		}
+		return a
+	}
+	two := 2
+	d := &Dispatcher{}
+	cases := []struct {
+		name, code, step, unchanged string
+		err                         error
+	}{
+		{"requirements unpinned", "review_requirements_unpinned", "Release this review order, because it has no pinned requirement authority.", core.RefusalUnchangedVerdict, d.ApplyExternalReviewPinned(context.Background(), core.Task{}, core.Job{}, pipeline.Review{}, "rev-1", "s", "m", nil, &core.GovernanceSnapshot{})},
+		{"governance unpinned", "review_governance_unpinned", "Release this review order, because it has no pinned governance authority.", core.RefusalUnchangedVerdict, d.ApplyExternalReviewPinned(context.Background(), core.Task{}, core.Job{}, pipeline.Review{}, "rev-1", "s", "m", []core.ServedRequirementContext{}, nil)},
+		{"citations required", "citations_required", "Assess the served requirements in requirement_citations.", core.RefusalUnchangedVerdict, citations(nil, served)},
+		{"citations applicability", "citations_applicability", "Set requirement_citations applicable to true to match the confirmed served requirements.", core.RefusalUnchangedVerdict, citations(&core.RequirementCitationAssessment{}, served)},
+		{"citations unexpected", "citations_unexpected", "Empty the requirement_citations findings, because the task serves no requirement.", core.RefusalUnchangedVerdict, citations(&core.RequirementCitationAssessment{CitedIDs: []string{"REQ-9"}}, nil)},
+		{"citation unknown", "citation_unknown", "Cite only IDs from the pinned served requirement version.", core.RefusalUnchangedVerdict, citations(&core.RequirementCitationAssessment{Applicable: true, CitedIDs: []string{"REQ-9"}}, served)},
+		{"citation misplaced", "citation_misplaced", "Move the served ID to cited_ids.", core.RefusalUnchangedVerdict, citations(&core.RequirementCitationAssessment{Applicable: true, UnknownIDs: []string{"REQ-1"}}, served)},
+		{"citations overlap", "citations_overlap", "Put each ID in one requirement_citations list.", core.RefusalUnchangedVerdict, citations(&core.RequirementCitationAssessment{Applicable: true, UnknownIDs: []string{"REQ-9"}, UnservedIDs: []string{"REQ-9"}}, served)},
+		{"governance required", "governance_required", "Assess the pinned designs and decisions in governance_assessment.", core.RefusalUnchangedVerdict, governance(snapshot, nil)},
+		{"governance flags", "governance_flags", "Supply design_applicable and decision_citable.", core.RefusalUnchangedVerdict, governance(snapshot, &core.GovernanceAssessment{})},
+		{"governance applicable", "governance_applicable", "Set design_applicable to true to match the pinned designs.", core.RefusalUnchangedVerdict, governance(snapshot, assess(false, true, nil))},
+		{"governance citable", "governance_citable", "Set decision_citable to true to match the confirmed decisions.", core.RefusalUnchangedVerdict, governance(snapshot, assess(true, false, nil))},
+		{"governance unexpected", "governance_unexpected", "Empty the governance_assessment findings, because the pinned authority is empty.", core.RefusalUnchangedVerdict, governance(core.GovernanceSnapshot{}, assess(false, false, func(a *core.GovernanceAssessment) { a.CitedIDs = []string{"DEC-9"} }))},
+		{"governance citation", "governance_citation", "Cite only confirmed governing IDs from the pinned snapshot.", core.RefusalUnchangedVerdict, governance(snapshot, assess(true, true, func(a *core.GovernanceAssessment) { a.CitedIDs = []string{"DEC-9"} }))},
+		{"governance superseded", "governance_superseded", "List only superseded decisions in superseded_ids.", core.RefusalUnchangedVerdict, governance(snapshot, assess(true, true, func(a *core.GovernanceAssessment) { a.SupersededIDs = []string{"DEC-1"} }))},
+		{"governance known", "governance_known", "Move the pinned ID to cited_ids.", core.RefusalUnchangedVerdict, governance(snapshot, assess(true, true, func(a *core.GovernanceAssessment) { a.UnknownIDs = []string{"component-a"} }))},
+		{"governance old", "governance_old", "Move the superseded decision to superseded_ids.", core.RefusalUnchangedVerdict, governance(snapshot, assess(true, true, func(a *core.GovernanceAssessment) { a.UngovernedIDs = []string{"DEC-2"} }))},
+		{"seats below minimum", "review_seats_below_minimum", "Raise review_seats to at least 3, or omit it.", core.RefusalUnchangedPlan, CheckPlanReviewSeats(&config.Config{Review: config.ReviewPanel{Seats: []config.ReviewSeat{{}, {}, {}}}}, core.Task{}, &two)},
+	}
+	for _, tc := range cases {
+		var refusal *core.Refusal
+		if !errors.As(tc.err, &refusal) || refusal.Code != tc.code || refusal.Unchanged != tc.unchanged || refusal.Message != tc.err.Error() ||
+			refusal.Unwrap() == nil || refusal.NextStep == nil || refusal.NextStep.Actor != core.RefusalThisAgent || refusal.NextStep.Text != tc.step {
+			t.Fatalf("%s: err=%v refusal=%+v", tc.name, tc.err, refusal)
+		}
+	}
+	var below *PlanReviewSeatsBelowMinimumError
+	if err := cases[len(cases)-1].err; !errors.As(err, &below) || below.MinimumSeatCount != 3 || !strings.HasPrefix(err.Error(), "review_seats_below_minimum: ") {
+		t.Fatalf("seat minimum lost its typed error: %v", err)
+	}
+}

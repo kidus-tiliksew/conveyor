@@ -125,7 +125,7 @@ func (s *Server) submitWorkOrderVerdict(w http.ResponseWriter, r *http.Request) 
 	}
 	result, err := s.callMCPTool(r, "submit_review_verdict", request)
 	if err != nil {
-		writeWorkOrderToolError(w, r, err)
+		writeVerdictError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, result)
@@ -188,4 +188,47 @@ func (s *Server) getSubmissionTemplate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, result)
+}
+
+// verdictValidationCodes are the verdict refusals that validation checks
+// build. Only these keep the 500 their cause answered before. A refusal of
+// another family on the verdict route, such as a claim refusal, answers as
+// writeWorkOrderToolError does (feature-refusal-next-step changes 2 and 3).
+var verdictValidationCodes = map[string]bool{
+	"verdict_shape": true, "verdict_stage": true, "verdict_job_missing": true, "verdict_value": true,
+	"verdict_reason": true, "verdict_feedback": true, "governance_flags": true,
+	"governance_pair": true, "governance_legacy": true, "governance_duplicate": true,
+	"documentation_duplicate": true, "finding_severity": true, "finding_problem": true,
+	"finding_fix": true, "reopen_evidence": true, "reopen_id": true,
+	"blocking_finding_required": true, "approval_blocked": true, "coverage_required": true,
+	"coverage_applicability": true, "coverage_summary": true, "coverage_unexpected": true,
+	"coverage_blank": true, "coverage_overlap": true, "coverage_blocks_approval": true,
+	"review_requirements_unpinned": true, "review_governance_unpinned": true,
+	"refresh_head_missing": true, "citations_required": true, "citations_applicability": true,
+	"citations_unexpected": true, "citation_unknown": true, "citation_misplaced": true,
+	"citations_overlap": true, "governance_required": true, "governance_applicable": true,
+	"governance_citable": true, "governance_unexpected": true, "governance_citation": true,
+	"governance_superseded": true, "governance_known": true, "governance_old": true,
+	"docs_unexpected": true, "docs_unresolved": true, "docs_required": true, "docs_applicable": true,
+	"docs_summary": true, "docs_blank": true, "docs_overlap": true, "docs_paths_mismatch": true,
+	"docs_blocks_approval": true, "review_round_settled": true, "review_head_stale": true,
+	"review_verification_unavailable": true, "review_verify_head": true, "review_verify_scope": true,
+}
+
+// writeVerdictError answers a refused review verdict with the status it had
+// before the verdict refusals took the shared shape. A verdict validation
+// refusal whose cause was no operation refusal answered the generic 500, so
+// it keeps 500 and now carries the shared body. A store failure still answers
+// the generic 500. Every other error answers as writeWorkOrderToolError does
+// (req-refusal-next-step AC-1.1; DEC-105(1); feature-refusal-next-step
+// change 3).
+func writeVerdictError(w http.ResponseWriter, r *http.Request, err error) {
+	var invalid *invalidToolArgumentError
+	if !errors.As(err, &invalid) && !errors.Is(err, errWorkspaceNotVisible) {
+		if refusal, ok := refusalFromError(err); ok && refusal.verification == nil && verdictValidationCodes[refusal.body.Error] && !refusalCauseIsOperationRefusal(err) {
+			writeRefusal(w, http.StatusInternalServerError, refusal)
+			return
+		}
+	}
+	writeWorkOrderToolError(w, r, err)
 }

@@ -203,7 +203,7 @@ func TestSubmitForReviewReplayKeepsSuccessfulReceiptAfterFailedReconcile(t *test
 		return nil
 	}
 	head := submissionTestHead(f.service)
-	if _, err := f.service.SubmitForReview(f.ctx, f.job.ID, "implementer", head); err == nil || !strings.Contains(err.Error(), "reconcile failed") {
+	if _, err := f.service.SubmitForReview(f.ctx, f.job.ID, "implementer", head); err == nil || !strings.Contains(refusalCauseText(err), "reconcile failed") {
 		t.Fatalf("first submit err=%v", err)
 	}
 	order, err := f.st.GetWorkOrder(f.ctx, f.job.ID)

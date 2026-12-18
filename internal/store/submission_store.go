@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -48,17 +49,18 @@ func ValidateReviewAcceptance(ctx context.Context, reader ExecutionDocumentReade
 		}
 	}
 	if decision.Verdict == "changes_requested" && !hasBlocking {
-		return Refusef("changes_requested verdict requires at least one p1 or p2 finding")
+		return Refuse(core.BlockingFindingRequired())
 	}
 	if decision.Verdict == "approve" && hasBlocking {
-		return Refusef("approve verdict cannot include p1 or p2 findings")
+		return Refuse(core.ApprovalBlocked())
 	}
 	if decision.VerificationAssessment != nil {
 		decision.VerificationAssessment.Actor = ActorFromContext(ctx).ID
 	}
 	if task.SetupContract.VerifyStage {
 		if len(verification) != 1 {
-			return ErrVerificationState
+			return core.RefuseWithoutStep(ErrVerificationState, "review_verification_unavailable",
+				"Conveyor cannot read the sealed verification for this review.", core.RefusalUnchangedVerdict, task.ID)
 		}
 		if err := ValidateSealedVerificationReview(task, decision, verification[0]); err != nil {
 			return err
@@ -82,16 +84,16 @@ func ValidateDoneCriteriaCoverage(coverage **core.DoneCriteriaAssessment, verdic
 	assessment := *coverage
 	if assessment == nil {
 		if hasPlan {
-			return fmt.Errorf("review done_criteria_coverage assessment is required when an execution plan is present")
+			return refuseCoverage("coverage_required", "Assess the done criteria of the plan in done_criteria_coverage.", "review done_criteria_coverage assessment is required when an execution plan is present")
 		}
 		*coverage = &core.DoneCriteriaAssessment{Summary: "No execution plan is available", Satisfied: []string{}, Unsatisfied: []string{}, Unverified: []string{}, Conflicts: []string{}}
 		return nil
 	}
 	if assessment.Applicable != hasPlan {
-		return fmt.Errorf("review done_criteria_coverage applicable=%t does not match execution plan present=%t", assessment.Applicable, hasPlan)
+		return refuseCoverage("coverage_applicability", fmt.Sprintf("Set applicable to %t to match whether the task has a plan.", hasPlan), "review done_criteria_coverage applicable=%t does not match execution plan present=%t", assessment.Applicable, hasPlan)
 	}
 	if strings.TrimSpace(assessment.Summary) == "" {
-		return fmt.Errorf("review done_criteria_coverage summary is required")
+		return refuseCoverage("coverage_summary", "Summarize the done criteria coverage.", "review done_criteria_coverage summary is required")
 	}
 	lists := []struct {
 		name  string
@@ -100,7 +102,7 @@ func ValidateDoneCriteriaCoverage(coverage **core.DoneCriteriaAssessment, verdic
 	if !hasPlan {
 		for _, list := range lists {
 			if len(list.items) != 0 {
-				return fmt.Errorf("review done_criteria_coverage %s must be empty when no execution plan exists", list.name)
+				return refuseCoverage("coverage_unexpected", fmt.Sprintf("Empty the %s list, because the task has no plan.", list.name), "review done_criteria_coverage %s must be empty when no execution plan exists", list.name)
 			}
 		}
 		return nil
@@ -110,10 +112,10 @@ func ValidateDoneCriteriaCoverage(coverage **core.DoneCriteriaAssessment, verdic
 		for _, item := range list.items {
 			key := strings.TrimSpace(item)
 			if key == "" {
-				return fmt.Errorf("review done_criteria_coverage %s contains an empty finding", list.name)
+				return refuseCoverage("coverage_blank", fmt.Sprintf("Fill in or remove the empty finding in the %s list.", list.name), "review done_criteria_coverage %s contains an empty finding", list.name)
 			}
 			if prior, exists := seen[key]; exists {
-				return fmt.Errorf("review done_criteria_coverage finding %q appears in both %s and %s; the finding lists are disjoint", key, prior, list.name)
+				return refuseCoverage("coverage_overlap", "Put each criterion in one list.", "review done_criteria_coverage finding %q appears in both %s and %s; the finding lists are disjoint", key, prior, list.name)
 			}
 			seen[key] = list.name
 		}
@@ -126,7 +128,7 @@ func ValidateDoneCriteriaCoverage(coverage **core.DoneCriteriaAssessment, verdic
 			}
 		}
 		if len(blocking) > 0 {
-			return fmt.Errorf("review done_criteria_coverage blocks approve: unresolved criteria in %s; correct the assessment or submit changes_requested", strings.Join(blocking, ", "))
+			return refuseCoverage("coverage_blocks_approval", "Resolve the reported coverage gaps before you approve.", "review done_criteria_coverage blocks approve: unresolved criteria in %s; correct the assessment or submit changes_requested", strings.Join(blocking, ", "))
 		}
 	}
 	return nil
@@ -265,11 +267,11 @@ type SubmissionReviewSeats struct {
 // normalize copies both counts and refuses a count below 1 or both set.
 func (s SubmissionReviewSeats) normalize() (SubmissionReviewSeats, error) {
 	if s.Declared != nil && s.Unused != nil {
-		return SubmissionReviewSeats{}, fmt.Errorf("implementation submission review seats are either declared or unused, not both")
+		return SubmissionReviewSeats{}, core.RefuseInput(errors.New("implementation submission review seats are either declared or unused, not both"), "seats_conflict", "implementation submission review seats are either declared or unused, not both", core.RefusalUnchangedChange, "Declare the review seat count only once.")
 	}
 	for _, count := range []*int{s.Declared, s.Unused} {
 		if count != nil && *count < 1 {
-			return SubmissionReviewSeats{}, fmt.Errorf("implementation submission review_seats must be at least 1")
+			return SubmissionReviewSeats{}, core.RefuseInput(errors.New("implementation submission review_seats must be at least 1"), "submission_seats", "implementation submission review_seats must be at least 1", core.RefusalUnchangedChange, "Supply an integer review_seats of 1 or more.")
 		}
 	}
 	return SubmissionReviewSeats{Declared: copySeatCount(s.Declared), Unused: copySeatCount(s.Unused)}, nil
@@ -354,10 +356,12 @@ func NormalizeImplementationSubmission(ctx context.Context, request Implementati
 // non-running job before any submission write.
 func ValidateSubmissionJob(order core.WorkOrder, job core.Job, found bool) error {
 	if !found || job.TaskID != order.TaskID {
-		return Refusef("work order %s job %s not found for task %s", order.ID, order.JobID, order.TaskID)
+		cause := Refusef("work order %s job %s not found for task %s", order.ID, order.JobID, order.TaskID)
+		return core.RefuseWithoutStep(cause, "submission_job_missing", cause.Error(), core.RefusalUnchangedChange, order.TaskID)
 	}
 	if job.State != core.JobRunning {
-		return Refusef("work order %s job %s is %s; submission requires a running job", order.ID, job.ID, job.State)
+		cause := Refusef("work order %s job %s is %s; submission requires a running job", order.ID, job.ID, job.State)
+		return core.RefuseWithoutStep(cause, "submission_job_not_running", cause.Error(), core.RefusalUnchangedChange, order.TaskID)
 	}
 	return ValidateJobTransition(job.State, core.JobDone)
 }
@@ -873,4 +877,12 @@ func (m *memory) ClearAdvisoryPolishExemptionCommand(ctx context.Context, lease 
 		m.appendEventLocked(ctx, AdvisoryPolishExemptionClearedEvent(task, jobID, round, baseline, headSHA, reason))
 	}
 	return task, nil
+}
+
+// refuseCoverage is a refused review verdict whose done criteria coverage the
+// calling agent corrects. Its message is the text the error had before
+// (req-refusal-next-step AC-1.1, AC-1.3).
+func refuseCoverage(code, step, format string, args ...any) error {
+	err := fmt.Errorf(format, args...)
+	return core.RefuseInput(err, code, err.Error(), core.RefusalUnchangedVerdict, step)
 }

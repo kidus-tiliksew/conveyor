@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
@@ -555,3 +556,48 @@ func TestStructuredPlanReviewSeats(t *testing.T) {
 }
 
 func intPointer(value int) *int { return &value }
+
+// TestRefusalNextStepPipelineChecks lists each converted plan and verdict
+// refusal of the pipeline checks with its code, step, and unchanged text. A
+// changes_requested verdict without a p1 or p2 finding names the finding it
+// needs (req-refusal-next-step AC-1.1, AC-1.3; feature-refusal-next-step
+// change 3).
+func TestRefusalNextStepPipelineChecks(t *testing.T) {
+	plan := "## Approach\nx\n## Files touched\nx\n## Ordering\nx\n## Risks\nx\n## Done criteria\nx\n"
+	review := func(value Review) error { _, err := ValidateReview(value); return err }
+	zero := 0
+	cases := []struct {
+		name, code, step, unchanged, message string
+		err                                  error
+	}{
+		{"verdict value", "verdict_value", "Choose approve or changes_requested.", core.RefusalUnchangedVerdict, "review verdict must be approve or changes_requested", review(Review{Verdict: "maybe"})},
+		{"verdict reason", "verdict_reason", "Supply reason_code and summary.", core.RefusalUnchangedVerdict, "review reason_code and summary are required", review(Review{Verdict: "approve"})},
+		{"verdict feedback", "verdict_feedback", "Explain the requested changes in feedback.", core.RefusalUnchangedVerdict, "review feedback is required when changes are requested", review(Review{Verdict: "changes_requested", ReasonCode: "r", Summary: "s"})},
+		{"governance flags", "governance_flags", "Supply design_applicable and decision_citable.", core.RefusalUnchangedVerdict, "governance assessment requires design_applicable and decision_citable (or legacy applicable)", review(Review{Verdict: "approve", ReasonCode: "r", Summary: "s", GovernanceAssessment: &core.GovernanceAssessment{}})},
+		{"documentation duplicate", "documentation_duplicate", "Put each finding in one documentation category.", core.RefusalUnchangedVerdict, `documentation assessment finding "x" appears in more than one category`, review(Review{Verdict: "approve", ReasonCode: "r", Summary: "s", DocumentationAssessment: &core.DocumentationAssessment{Unresolved: []string{"x"}, Conflicts: []string{"x"}}})},
+		{"finding severity", "finding_severity", "Set severity to p1, p2, p3, or p4.", core.RefusalUnchangedVerdict, `finding[0]: severity "p9" must be p1, p2, p3, or p4`, review(Review{Verdict: "approve", ReasonCode: "r", Summary: "s", Findings: []core.ReviewFinding{{Severity: "p9", Problem: "x", RequestedFix: "y"}}})},
+		{"blocking finding required", "blocking_finding_required", "Cite at least one real p1 or p2 finding with its problem and requested fix.", core.RefusalUnchangedVerdict, "changes_requested verdict requires at least one p1 or p2 finding", review(Review{Verdict: "changes_requested", ReasonCode: "r", Summary: "s", Feedback: "f", Findings: []core.ReviewFinding{{Severity: "p3", Problem: "x", RequestedFix: "y"}}})},
+		{"approval blocked", "approval_blocked", "Request changes for the blocking findings.", core.RefusalUnchangedVerdict, "approve verdict cannot include p1 or p2 findings", review(Review{Verdict: "approve", ReasonCode: "r", Summary: "s", Findings: []core.ReviewFinding{{Severity: "p1", Problem: "x", RequestedFix: "y"}}})},
+		{"plan empty", "plan_empty", "Supply the plan Markdown.", core.RefusalUnchangedPlan, "plan markdown is required", func() error { _, err := ParsePlan(" ", nil); return err }()},
+		{"plan decomposition", "plan_decomposition", "Send an empty decomposition.", core.RefusalUnchangedPlan, "plans cannot contain a decomposition; report oversized scope through progress/check-in instead", func() error { _, err := ParsePlan(plan, []DecompositionItem{{}}); return err }()},
+		{"plan machine fence", "plan_machine_fence", "Remove the conveyor: machine fence from the plan.", core.RefusalUnchangedPlan, "plans cannot contain conveyor: machine fences", func() error { _, err := ParsePlan(plan+"```conveyor:spec\n```\n", nil); return err }()},
+		{"plan heading", "plan_heading", "Add a risks heading to the plan.", core.RefusalUnchangedPlan, "plan requires a recognizable risks heading", func() error { _, err := ParsePlan(strings.Replace(plan, "## Risks", "## Hazards", 1), nil); return err }()},
+		{"plan what changes heading", "plan_heading", "Start the plan with a What changes heading.", core.RefusalUnchangedPlan, "plan requires a recognizable What changes heading as its first heading: start the plan with \"## What changes\" and say what will be different when the task is done", func() error { _, err := ParsePlan(plan, nil); return err }()},
+		{"plan seats", "plan_seats", "Set review_seats to 1 or more, or omit it.", core.RefusalUnchangedPlan, "plan review_seats must be at least 1", ValidatePlanReviewSeats(&zero)},
+		{"plan base", "plan_base", "Supply the full HEAD commit of the checkout: 40 lowercase hex characters.", core.RefusalUnchangedPlan, "plan base_commit must be the checkout's full HEAD commit: 40 lowercase hex characters", ValidatePlanBaseCommit("abc")},
+	}
+	for _, tc := range cases {
+		var refusal *core.Refusal
+		if !errors.As(tc.err, &refusal) {
+			t.Fatalf("%s: %v is not a refusal", tc.name, tc.err)
+		}
+		if refusal.Code != tc.code || refusal.Message != tc.message || tc.err.Error() != tc.message || refusal.Unchanged != tc.unchanged ||
+			refusal.NextStep == nil || refusal.NextStep.Actor != core.RefusalThisAgent || refusal.NextStep.Text != tc.step || refusal.Unwrap() == nil {
+			t.Fatalf("%s: got %+v step %+v", tc.name, refusal, refusal.NextStep)
+		}
+	}
+	// A stored plan keeps its text and its meaning (the refusal wraps it).
+	if _, err := ParseStoredPlan(" "); err == nil || err.Error() != "plan markdown is required" {
+		t.Fatalf("stored plan err=%v", err)
+	}
+}

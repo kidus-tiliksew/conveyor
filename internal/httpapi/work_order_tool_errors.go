@@ -5,6 +5,7 @@ import (
 	"net/http"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/workorder"
 )
 
@@ -52,6 +53,10 @@ func invalidToolArgument(err error) error {
 // component-http-api). The visibility, argument, and seat floor answers come
 // first. A typed refusal then answers the shared refusal body with its 409
 // through writeOperationError (DEC-184(2); feature-refusal-next-step change 1).
+// A typed refusal keeps the status its cause answered before it took the
+// shared shape: an invalid argument stays 400 and the seat floor stays 422
+// with its counts, each with the shared fields added (req-refusal-next-step
+// AC-1.1; feature-refusal-next-step change 3).
 func writeWorkOrderToolError(w http.ResponseWriter, r *http.Request, err error) {
 	if errors.Is(err, errWorkspaceNotVisible) {
 		writeWorkspaceNotFound(w)
@@ -59,17 +64,36 @@ func writeWorkOrderToolError(w http.ResponseWriter, r *http.Request, err error) 
 	}
 	var invalid *invalidToolArgumentError
 	if errors.As(err, &invalid) {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		if !writeTypedRefusal(w, err, http.StatusBadRequest) {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+		}
 		return
 	}
 	var belowFloor *workorder.ReviewSeatsBelowFloorError
 	if errors.As(err, &belowFloor) {
-		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
+		body := map[string]any{
 			"error": workorder.ReviewSeatsBelowFloorCode, "message": belowFloor.Error(),
 			"review_seats": belowFloor.ReviewSeats, "seat_floor": belowFloor.SeatFloor,
 			"minimum_seat_count": belowFloor.MinimumSeatCount, "planned_seat_count": belowFloor.PlannedSeatCount,
-		})
+		}
+		if refusal, ok := refusalFromError(err); ok {
+			body["unchanged"], body["next_step"] = refusal.body.Unchanged, refusal.body.NextStep
+			w.Header().Set(refusalErrorCodeHeader, refusal.body.Error)
+		}
+		writeJSON(w, http.StatusUnprocessableEntity, body)
 		return
 	}
 	writeOperationError(w, r, err, http.StatusConflict)
+}
+
+// refusalCauseIsOperationRefusal reports whether err answered an operation
+// refusal status before a verdict refusal wrapped its cause: the cause itself
+// is one, or a Refuse mark outside the typed refusal makes it one. It never
+// reads error text (component-http-api invariants 15, 16).
+func refusalCauseIsOperationRefusal(err error) bool {
+	var typed *core.Refusal
+	if !errors.As(err, &typed) {
+		return isOperationRefusal(err)
+	}
+	return isOperationRefusal(typed.Unwrap()) || errors.Is(err, store.ErrRefusal)
 }
