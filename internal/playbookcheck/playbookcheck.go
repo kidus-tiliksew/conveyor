@@ -124,14 +124,16 @@ var assignment = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=`)
 func isAssignment(word string) bool { return assignment.MatchString(word) }
 
 // splitShell tokenizes a shell command into operator-separated segments of
-// words. Quotes group words, `<placeholder>` is one word, `$(` opens a
-// nested segment, and a redirection ends the words of its segment. With
-// literalPipe, `|` stays inside the word.
+// words. Quotes group words, `<placeholder>` is one word, outer `[...]`
+// optional-argument brackets are stripped so flags inside them are checked,
+// `$(` opens a nested segment, and a redirection ends the words of its
+// segment. With literalPipe or inside `[...]`, `|` stays inside the word.
 func splitShell(command string, literalPipe bool) [][]string {
 	var segments [][]string
 	var words []string
 	var word strings.Builder
 	inWord, quote, redirected := false, byte(0), false
+	bracketDepth := 0
 	flushWord := func() {
 		if inWord && !redirected {
 			words = append(words, word.String())
@@ -144,7 +146,7 @@ func splitShell(command string, literalPipe bool) [][]string {
 		if len(words) > 0 {
 			segments = append(segments, words)
 		}
-		words, redirected = nil, false
+		words, redirected, bracketDepth = nil, false, 0
 	}
 	for i := 0; i < len(command); i++ {
 		c := command[i]
@@ -162,8 +164,12 @@ func splitShell(command string, literalPipe bool) [][]string {
 			return segments
 		case c == ' ' || c == '\t' || c == '\n':
 			flushWord()
-		case c == '<' && !inWord:
-			if end := strings.IndexByte(command[i:], '>'); end > 1 && !strings.ContainsAny(command[i+1:i+end], " \t<|;&") {
+		case c == '[' && !inWord:
+			bracketDepth++
+		case c == ']' && bracketDepth > 0:
+			bracketDepth--
+		case c == '<' && (!inWord || strings.HasSuffix(word.String(), "=")):
+			if end := strings.IndexByte(command[i:], '>'); end > 1 && !strings.ContainsAny(command[i+1:i+end], " \t\n<;&") {
 				word.WriteString(command[i : i+end+1])
 				inWord = true
 				i += end
@@ -178,7 +184,7 @@ func splitShell(command string, literalPipe bool) [][]string {
 			}
 			flushWord()
 			redirected = true
-		case c == '|' && literalPipe:
+		case c == '|' && (literalPipe || bracketDepth > 0):
 			word.WriteByte(c)
 			inWord = true
 		case c == '|' || c == ';' || c == '&' || c == '(' || c == ')':
@@ -209,8 +215,9 @@ func isDigits(value string) bool {
 
 // CheckCobra resolves args against root's command tree. It fails on an
 // unregistered subcommand or flag. A word may list alternatives with `|`,
-// such as `create|edit`, and every alternative must resolve. A positional
-// argument is accepted only by a runnable command.
+// such as `create|edit`, and every alternative must resolve. A trailing `...`
+// or `…` is accepted as a synopsis placeholder for remaining subcommands or
+// arguments. A positional argument is accepted only by a runnable command.
 func CheckCobra(root *cobra.Command, args []string) error {
 	return checkCobra(root, args, false)
 }
@@ -223,14 +230,31 @@ func checkCobra(command *cobra.Command, args []string, positional bool) error {
 	for index := 0; index < len(args); index++ {
 		word := args[index]
 		if strings.HasPrefix(word, "-") && word != "-" && word != "--" {
-			consumesValue, err := cobraFlag(command, word)
-			if err != nil {
-				return err
+			flagPart, valPart, hasEq := strings.Cut(word, "=")
+			consumesValue := false
+			for _, alt := range strings.Split(flagPart, "|") {
+				if alt == "" || !strings.HasPrefix(alt, "-") || alt == "-" || alt == "--" {
+					return fmt.Errorf("unknown flag %q for %q", word, command.CommandPath())
+				}
+				candidate := alt
+				if hasEq {
+					candidate = alt + "=" + valPart
+				}
+				altConsumes, err := cobraFlag(command, candidate)
+				if err != nil {
+					return err
+				}
+				if altConsumes {
+					consumesValue = true
+				}
 			}
 			if consumesValue {
 				index++
 			}
 			continue
+		}
+		if (word == "..." || word == "…") && index == len(args)-1 {
+			return nil
 		}
 		if positional || !command.HasSubCommands() {
 			if !command.Runnable() {
@@ -317,13 +341,23 @@ func CheckFlagSurface(surface FlagSurface, args []string) error {
 		if !strings.HasPrefix(word, "-") || word == "-" {
 			return fmt.Errorf("unknown command or argument %q for %q", word, label)
 		}
-		name, _, hasValue := strings.Cut(strings.TrimLeft(word, "-"), "=")
-		found := flags.Lookup(name)
-		if found == nil {
-			return fmt.Errorf("unknown flag %q for %q", word, label)
+		flagPart, _, hasValue := strings.Cut(word, "=")
+		consumesValue := false
+		for _, alt := range strings.Split(flagPart, "|") {
+			if alt == "" || !strings.HasPrefix(alt, "-") || alt == "-" {
+				return fmt.Errorf("unknown flag %q for %q", word, label)
+			}
+			name := strings.TrimLeft(alt, "-")
+			found := flags.Lookup(name)
+			if found == nil {
+				return fmt.Errorf("unknown flag %q for %q", alt, label)
+			}
+			boolean, isBool := found.Value.(interface{ IsBoolFlag() bool })
+			if !hasValue && !(isBool && boolean.IsBoolFlag()) {
+				consumesValue = true
+			}
 		}
-		boolean, isBool := found.Value.(interface{ IsBoolFlag() bool })
-		if !hasValue && !(isBool && boolean.IsBoolFlag()) {
+		if consumesValue {
 			index++
 		}
 	}
