@@ -101,6 +101,7 @@ func TestRefusalNextStepSubmissionTransports(t *testing.T) {
 		{"seat count shape", "submission_seats", "You: Supply an integer review_seats from 1 to", "named-head", map[string]any{"head_sha": "named-head", "review_seats": "two"}, http.StatusBadRequest},
 		{"preview flag shape", "preview_type", "You: Send governance_preview as a boolean.", "named-head", map[string]any{"head_sha": "named-head", "governance_preview": "yes"}, http.StatusBadRequest},
 		{"rationale outside escalation", "rationale_unexpected", "You: Omit dispute_rationale when you do not escalate a dispute.", "named-head", map[string]any{"head_sha": "named-head", "dispute_rationale": "why"}, http.StatusBadRequest},
+		{"preview dispute", "preview_dispute", "You: Omit dispute_escalation from the preview.", "named-head", map[string]any{"head_sha": "named-head", "governance_preview": true, "dispute_escalation": true, "dispute_rationale": "not a bug"}, http.StatusBadRequest},
 		{"preview dispositions", "preview_dispositions", "You: Omit governance_dispositions from the preview.", "named-head", map[string]any{"head_sha": "named-head", "governance_preview": true, "governance_dispositions": []any{map[string]any{"design_id": "d", "disposition": "attach"}}}, http.StatusBadRequest},
 		{"head mismatch", "pull_request_head_mismatch", "You: Push head named-head to branch conveyor/task-refusal-delivery of the pull request.", "observed-head", map[string]any{"head_sha": "named-head"}, http.StatusConflict},
 	} {
@@ -354,5 +355,59 @@ func TestRefusalNextStepMCPArguments(t *testing.T) {
 			refusal.body.Unchanged != core.RefusalUnchangedChange {
 			t.Fatalf("%s: err=%v refusal=%+v", tc.code, tc.err, refusal.body)
 		}
+	}
+}
+
+func refusalToolCall(t *testing.T, handler http.Handler, tool string, args map[string]any) (string, core.RefusalBody) {
+	t.Helper()
+	payload := map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": tool, "arguments": args}}
+	raw, _ := json.Marshal(payload)
+	request := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(raw))
+	request.Header.Set("Authorization", "Bearer agent-bearer")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	var envelope struct {
+		Result struct {
+			Content           []map[string]string `json:"content"`
+			StructuredContent json.RawMessage     `json:"structuredContent"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &envelope); err != nil || len(envelope.Result.Content) != 1 {
+		t.Fatalf("%s: %s", tool, response.Body)
+	}
+	body, _ := core.ParseRefusalBody(envelope.Result.StructuredContent)
+	return envelope.Result.Content[0]["text"], body
+}
+
+// TestRefusalNextStepDecodedArguments sends a plan and a verdict whose
+// fields have the wrong JSON type. MCP answers the plan_shape and
+// verdict_shape refusals, and the REST verdict route keeps the 500 that the
+// decode error answered before, now with the shared body and code header
+// (req-refusal-next-step AC-1.1, AC-1.4; feature-refusal-next-step change 3).
+func TestRefusalNextStepDecodedArguments(t *testing.T) {
+	handler, orderID := refusalDeliveryServer(t, "named-head")
+	base := func() map[string]any {
+		return map[string]any{"workspace_id": "demo", "work_order_id": orderID, "session_id": "session"}
+	}
+	plan := base()
+	plan["markdown"] = 7
+	text, body := refusalToolCall(t, handler, "submit_plan", plan)
+	if body.Error != "plan_shape" || body.Unchanged != core.RefusalUnchangedPlan || !strings.HasPrefix(text, "plan_shape: invalid structured plan: ") || !strings.Contains(text, "Next: You: Supply the plan fields with their declared types.") {
+		t.Fatalf("plan shape: %q %+v", text, body)
+	}
+	verdict := base()
+	verdict["verdict"] = 7
+	text, body = refusalToolCall(t, handler, "submit_review_verdict", verdict)
+	if body.Error != "verdict_shape" || body.Unchanged != core.RefusalUnchangedVerdict || !strings.HasPrefix(text, "verdict_shape: invalid review verdict: ") {
+		t.Fatalf("verdict shape: %q %+v", text, body)
+	}
+	raw, _ := json.Marshal(map[string]any{"workspace_id": "demo", "session_id": "session", "verdict": 7})
+	request := httptest.NewRequest(http.MethodPost, "/v1/work-orders/"+orderID+"/verdict", bytes.NewReader(raw))
+	request.Header.Set("Authorization", "Bearer agent-bearer")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	rest, ok := core.ParseRefusalBody(response.Body.Bytes())
+	if response.Code != http.StatusInternalServerError || !ok || !reflect.DeepEqual(rest, body) || response.Header().Get(refusalErrorCodeHeader) != "verdict_shape" {
+		t.Fatalf("REST verdict: %d %v %s", response.Code, response.Header(), response.Body)
 	}
 }
