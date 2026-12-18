@@ -2242,7 +2242,7 @@ func (m *memory) claimWorkOrderLocked(ctx context.Context, lifecycleLease taskop
 		return core.WorkOrder{}, fmt.Errorf("%w: %s", ErrWorkOrderTimedOut, id)
 	}
 	if order.State == core.WorkOrderClaimed && order.LeaseExpiresAt.After(now) {
-		return core.WorkOrder{}, fmt.Errorf("work order %s is already claimed", id)
+		return core.WorkOrder{}, WorkOrderAlreadyClaimed(order)
 	}
 	if order.State != core.WorkOrderQueued && order.State != core.WorkOrderClaimed {
 		return core.WorkOrder{}, fmt.Errorf("work order %s is not claimable", id)

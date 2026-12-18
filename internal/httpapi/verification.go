@@ -181,7 +181,14 @@ func (s *Server) verificationOrder(w http.ResponseWriter, r *http.Request) {
 		if errors.As(err, &refusal) {
 			// component-verification-service: a correctable refusal follows scope
 			// authentication; its rule can name records in the caller's workspace.
+			// It answers the shared refusal body under its own status 400 or 409,
+			// with error holding its code and code, field, rule, and remedy kept
+			// (feature-refusal-next-step change 1; DEC-184(2)).
 			status := refusal.HTTPStatus()
+			if typed, ok := refusalFromError(err); ok && typed.verification != nil {
+				writeRefusal(w, status, typed)
+				return
+			}
 			message := "invalid verification request"
 			if status == http.StatusConflict {
 				message = "verification transition or retry conflict"
