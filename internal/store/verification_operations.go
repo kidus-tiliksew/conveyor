@@ -224,16 +224,38 @@ func verificationOperationMutation(ctx context.Context, ops VerificationOperatio
 
 const unresolvedOperationRemedy = "Do not repeat the operation. Reconcile the outcome only under the original authority with a live verify claim and any required operator authorization. Otherwise ask an operator to investigate."
 
+// operationOutcomeUnresolved refuses a repeat of an operation with no
+// confirmed outcome. The check holds no live authorization state, so its one
+// next step is the calling verifier's safe act: it stops and hands the
+// investigation to a person (req-refusal-next-step AC-1.1;
+// component-verification-service).
 func operationOutcomeUnresolved() error {
-	return verificationRefusal(ErrVerificationState, VerificationCodeOperationOutcomeUnresolved, "key",
-		unresolvedOperationRemedy, "The earlier operation has no confirmed outcome.")
+	return withVerificationStep(verificationRefusal(ErrVerificationState, VerificationCodeOperationOutcomeUnresolved, "key",
+		unresolvedOperationRemedy, "The earlier operation has no confirmed outcome."),
+		core.RefusalThisAgent, "Do not repeat the operation. Submit operator_action_required, so that an operator can investigate the unknown outcome.")
+}
+
+// operationInvestigation is the person's act for an operation conflict whose
+// earlier outcome is unresolved. A missing original context always needs it.
+var operationInvestigation = map[string]string{
+	VerificationCodeOperationInputsChanged:             "Investigate the unresolved operation, whose inputs changed.",
+	VerificationCodeOperationIdentityMismatch:          "Investigate the identity of the unresolved operation.",
+	VerificationCodeOperationPolicyMismatch:            "Investigate the original retry contract of the unresolved operation.",
+	VerificationCodeOperationAuthorityAndInputsChanged: "Investigate the unresolved operation under its original authority and inputs.",
+	VerificationCodeOperationAuthorityChanged:          "Investigate the unresolved operation under its original authority.",
+	VerificationCodeOperationBindingMissing:            "Investigate the missing original verification context.",
 }
 
 func operationConflict(state, code, field, remedy, rule string) error {
-	if !verificationOperationResolved(state) {
+	resolved := verificationOperationResolved(state)
+	if !resolved {
 		remedy += " The earlier outcome is unresolved. " + unresolvedOperationRemedy
 	}
-	return verificationRefusal(ErrVerificationConflict, code, field, remedy, rule)
+	err := verificationRefusal(ErrVerificationConflict, code, field, remedy, rule)
+	if !resolved || code == VerificationCodeOperationBindingMissing {
+		return withVerificationStep(err, core.RefusalOperator, operationInvestigation[code])
+	}
+	return err
 }
 
 func operationInputsChanged(state string) error {
@@ -424,7 +446,10 @@ func verificationForeignOperationConflicts(ctx context.Context, ops Verification
 		if old.InputDigest != v.InputDigest {
 			class = ErrVerificationConflict
 		}
-		return verificationRefusal(class, VerificationCodeOperationHeldByAnotherTask, "step_id", verificationRemedyForeignOperation, "Subject %s, step %s, target %s is held by task %s and verify order %s with retry policy %s.", v.SubjectKey, v.StepID, v.Target, row.TaskID, old.Original.WorkOrderID, old.RetryPolicy)
+		// The holder's claim state is not read here, so the one next step is
+		// the calling verifier's own act (req-refusal-next-step AC-1.1).
+		return withVerificationStep(verificationRefusal(class, VerificationCodeOperationHeldByAnotherTask, "step_id", verificationRemedyForeignOperation, "Subject %s, step %s, target %s is held by task %s and verify order %s with retry policy %s.", v.SubjectKey, v.StepID, v.Target, row.TaskID, old.Original.WorkOrderID, old.RetryPolicy),
+			core.RefusalThisAgent, "Report this attempt blocked and submit operator_action_required.")
 	}
 	if out != nil {
 		out.PassedOverOperations = append(out.PassedOverOperations, passed...)

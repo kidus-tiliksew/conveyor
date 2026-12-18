@@ -75,6 +75,12 @@ func verificationRefusalBody(v *store.VerificationRefusal) core.RefusalBody {
 		}
 		body.NextStep = &core.RefusalStep{Actor: actor, Text: v.Remedy}
 	}
+	// A refusal whose remedy names several actors carries its one applicable
+	// step (feature-refusal-next-step change 3).
+	if v.Step != nil {
+		step := *v.Step
+		body.NextStep = &step
+	}
 	return body
 }
 

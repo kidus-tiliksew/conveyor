@@ -153,7 +153,7 @@ func TestSubmissionChannelsValidateHeadAndClaimBeforeSideEffects(t *testing.T) {
 						handler.ServeHTTP(response, request)
 						body := response.Body.String()
 						accepted := response.Code == 200 && strings.Contains(body, "replayed") && !strings.Contains(body, "already submitted")
-						if accepted != replay.ok || (!replay.ok && !strings.Contains(body, "already submitted")) {
+						if accepted != replay.ok || (!replay.ok && (!strings.Contains(body, "already submitted") || !strings.Contains(body, "submission_replay_head"))) {
 							t.Fatalf("replay head=%s status=%d body=%s", replay.head, response.Code, body)
 						}
 					}

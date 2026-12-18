@@ -147,13 +147,13 @@ func ParseReview(output string) (Review, error) {
 // verbatim done-criteria coverage (component-mcp-protocol).
 func ValidateReview(value Review) (Review, error) {
 	if value.Verdict != "approve" && value.Verdict != "changes_requested" {
-		return value, fmt.Errorf("review verdict must be approve or changes_requested")
+		return value, refuseVerdict("verdict_value", "Choose approve or changes_requested.", "review verdict must be approve or changes_requested")
 	}
 	if strings.TrimSpace(value.ReasonCode) == "" || strings.TrimSpace(value.Summary) == "" {
-		return value, fmt.Errorf("review reason_code and summary are required")
+		return value, refuseVerdict("verdict_reason", "Supply reason_code and summary.", "review reason_code and summary are required")
 	}
 	if value.Verdict == "changes_requested" && strings.TrimSpace(value.Feedback) == "" {
-		return value, fmt.Errorf("review feedback is required when changes are requested")
+		return value, refuseVerdict("verdict_feedback", "Explain the requested changes in feedback.", "review feedback is required when changes are requested")
 	}
 	if value.RequirementCitations != nil {
 		value.RequirementCitations.CitedIDs = nonNilStrings(value.RequirementCitations.CitedIDs)
@@ -188,10 +188,10 @@ func ValidateReview(value Review) (Review, error) {
 		}
 	}
 	if value.Verdict == "changes_requested" && !hasBlocking {
-		return value, fmt.Errorf("changes_requested verdict requires at least one p1 or p2 finding")
+		return value, core.BlockingFindingRequired()
 	}
 	if value.Verdict == "approve" && hasBlocking {
-		return value, fmt.Errorf("approve verdict cannot include p1 or p2 findings")
+		return value, core.ApprovalBlocked()
 	}
 	return value, nil
 }
@@ -248,7 +248,7 @@ func normalizePlanHeading(name string) string {
 func requirePlanWhatChanges(markdown string) error {
 	matches := planHeadingPattern.FindAllStringSubmatchIndex(markdown, -1)
 	if len(matches) == 0 || normalizePlanHeading(markdown[matches[0][2]:matches[0][3]]) != planWhatChangesHeading {
-		return fmt.Errorf("plan requires a recognizable What changes heading as its first heading: start the plan with \"## What changes\" and say what will be different when the task is done")
+		return refusePlan("plan_heading", "Start the plan with a What changes heading.", "plan requires a recognizable What changes heading as its first heading: start the plan with \"## What changes\" and say what will be different when the task is done")
 	}
 	end := len(markdown)
 	if len(matches) > 1 {
@@ -266,15 +266,15 @@ func parsePlanStructure(markdown string, decomposition []DecompositionItem) (Spe
 	// invariant 27).
 	markdown = strings.TrimSpace(strings.ReplaceAll(markdown, "\r\n", "\n"))
 	if markdown == "" {
-		return Spec{}, fmt.Errorf("plan markdown is required")
+		return Spec{}, refusePlan("plan_empty", "Supply the plan Markdown.", "plan markdown is required")
 	}
 	if len(decomposition) != 0 {
-		return Spec{}, fmt.Errorf("plans cannot contain a decomposition; report oversized scope through progress/check-in instead")
+		return Spec{}, refusePlan("plan_decomposition", "Send an empty decomposition.", "plans cannot contain a decomposition; report oversized scope through progress/check-in instead")
 	}
 	for _, line := range strings.Split(strings.ReplaceAll(markdown, "\r\n", "\n"), "\n") {
 		trimmed := strings.TrimSpace(line)
 		if strings.HasPrefix(trimmed, "```") && strings.Contains(strings.ToLower(trimmed), "conveyor:") {
-			return Spec{}, fmt.Errorf("plans cannot contain conveyor: machine fences")
+			return Spec{}, refusePlan("plan_machine_fence", "Remove the conveyor: machine fence from the plan.", "plans cannot contain conveyor: machine fences")
 		}
 	}
 	headings := map[string]bool{}
@@ -294,7 +294,7 @@ func parsePlanStructure(markdown string, decomposition []DecompositionItem) (Spe
 	}
 	for _, required := range []string{"approach", "files", "ordering", "risks", "done criteria"} {
 		if !headings[required] {
-			return Spec{}, fmt.Errorf("plan requires a recognizable %s heading", required)
+			return Spec{}, refusePlan("plan_heading", fmt.Sprintf("Add a %s heading to the plan.", required), "plan requires a recognizable %s heading", required)
 		}
 	}
 	return Spec{Markdown: markdown, Acceptance: []AcceptanceCriterion{}, Decomposition: []DecompositionItem{}}, nil
@@ -324,7 +324,7 @@ func StructuredPlanSchema() map[string]any {
 // 1; nil means the plan states no count (feature-review-seat-minimum RS-3).
 func ValidatePlanReviewSeats(seats *int) error {
 	if seats != nil && *seats < 1 {
-		return fmt.Errorf("plan review_seats must be at least 1")
+		return refusePlan("plan_seats", "Set review_seats to 1 or more, or omit it.", "plan review_seats must be at least 1")
 	}
 	return nil
 }
@@ -360,7 +360,7 @@ func ValidatePlanBaseCommit(commit string) error {
 	if commit == "" || core.ValidPlanBaseCommit(commit) {
 		return nil
 	}
-	return fmt.Errorf("plan base_commit must be the checkout's full HEAD commit: 40 lowercase hex characters")
+	return refusePlan("plan_base", "Supply the full HEAD commit of the checkout: 40 lowercase hex characters.", "plan base_commit must be the checkout's full HEAD commit: 40 lowercase hex characters")
 }
 
 func RenderStructuredPlan(output string) (Spec, error) {
@@ -602,4 +602,19 @@ func fences(output, kind string) []string {
 		}
 	}
 	return blocks
+}
+
+// refuseVerdict is a refused review verdict that the calling agent corrects.
+// Its message is the text the error had before.
+func refuseVerdict(code, step, format string, args ...any) error {
+	err := fmt.Errorf(format, args...)
+	return core.RefuseInput(err, code, err.Error(), core.RefusalUnchangedVerdict, step)
+}
+
+// refusePlan is a refused plan submission that the calling agent corrects.
+// Its message is the text the error had before, and the claim stays in place
+// (component-work-orders invariant 56).
+func refusePlan(code, step, format string, args ...any) error {
+	err := fmt.Errorf(format, args...)
+	return core.RefuseInput(err, code, err.Error(), core.RefusalUnchangedPlan, step)
 }

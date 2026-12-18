@@ -48,7 +48,8 @@ func (s *Service) admitReviewSeats(ctx context.Context, cfg *config.Config, task
 		return nil
 	}
 	if *reviewSeats < 1 {
-		return fmt.Errorf("review_seats must be at least 1")
+		cause := fmt.Errorf("review_seats must be at least 1")
+		return core.RefuseInput(cause, "submission_seats", cause.Error(), core.RefusalUnchangedChange, "Supply an integer review_seats of 1 or more.")
 	}
 	workspaceSeats := 0
 	if cfg != nil {
@@ -84,7 +85,8 @@ func (s *Service) admitReviewSeats(ctx context.Context, cfg *config.Config, task
 	if planned != nil {
 		refusal.PlannedSeatCount = *planned
 	}
-	return refusal
+	return core.RefuseInput(refusal, ReviewSeatsBelowFloorCode, refusal.Error(), core.RefusalUnchangedChange,
+		fmt.Sprintf("Raise review_seats to at least %d, or omit it.", floor))
 }
 
 // withReviewSeatsResult adds the declared count and whether it sizes the

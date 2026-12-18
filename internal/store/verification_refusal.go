@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+
+	"github.com/kidus-tiliksew/conveyor/internal/core"
 )
 
 // VerificationRefusal names the field, rule, and remedy of a refused
@@ -19,6 +21,11 @@ type VerificationRefusal struct {
 	// Class is the sentinel the refusal unwraps to: ErrVerificationInvalid,
 	// ErrVerificationState, ErrVerificationConflict, or ErrVerificationAccess.
 	Class error
+	// Step is the one next step of a refusal whose remedy names several
+	// actors, chosen from the state the refusing check holds. It is nil when
+	// the remedy is the step and the code names its actor
+	// (req-refusal-next-step AC-1.1; feature-refusal-next-step change 3).
+	Step *core.RefusalStep
 }
 
 // VerificationRemedyError is the original name of the outcome remedies.
@@ -176,4 +183,14 @@ func VerificationRequestShapeRefusal(field, rule string) error {
 		field = field[:verificationRuleLimit-3] + "..."
 	}
 	return verificationRefusal(ErrVerificationInvalid, VerificationCodeRequestShape, field, verificationRemedyShape, rule)
+}
+
+// withVerificationStep sets the one next step of the verification refusal err
+// and returns err.
+func withVerificationStep(err error, actor core.RefusalActor, text string) error {
+	var refusal *VerificationRefusal
+	if errors.As(err, &refusal) {
+		refusal.Step = &core.RefusalStep{Actor: actor, Text: text}
+	}
+	return err
 }

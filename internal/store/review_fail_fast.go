@@ -35,10 +35,13 @@ func ValidateFailFastReviewDecision(task core.Task, decision core.ReviewDecision
 		return nil
 	}
 	if roundSettled {
-		return fmt.Errorf("%w: review round %d settled on an earlier changes-requested verdict", ErrReviewRoundSettled, decision.ReviewRound)
+		cause := fmt.Errorf("%w: review round %d settled on an earlier changes-requested verdict", ErrReviewRoundSettled, decision.ReviewRound)
+		return core.RefuseWithoutStep(cause, "review_round_settled", cause.Error(), core.RefusalUnchangedVerdict, task.ID)
 	}
 	if decision.Verdict == "changes_requested" && decision.HeadSHA != "" && decision.ReviewedCommitSHA != "" && decision.ReviewedCommitSHA != decision.HeadSHA {
-		return fmt.Errorf("%w: verdict reviewed %s but review round %d is for %s", ErrReviewHeadStale, decision.ReviewedCommitSHA, decision.ReviewRound, decision.HeadSHA)
+		cause := fmt.Errorf("%w: verdict reviewed %s but review round %d is for %s", ErrReviewHeadStale, decision.ReviewedCommitSHA, decision.ReviewRound, decision.HeadSHA)
+		return core.NewRefusal(cause, "review_head_stale", cause.Error(), core.RefusalUnchangedVerdict,
+			core.RefusalStatusStep(core.RefusalThisAgent, "Check the current review head in the task status.", task.ID))
 	}
 	return nil
 }

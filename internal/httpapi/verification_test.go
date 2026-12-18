@@ -2185,8 +2185,14 @@ func decodeVerificationRESTRefusal(response *httptest.ResponseRecorder, refusal 
 	if json.Unmarshal(response.Body.Bytes(), &body) != nil || refusal == nil {
 		return body, false
 	}
+	// A remedy that names several actors gives its one applicable step;
+	// any other remedy is the step (feature-refusal-next-step change 3).
+	wantStep := refusal.Remedy
+	if refusal.Step != nil {
+		wantStep = refusal.Step.Text
+	}
 	ok := body.Error == refusal.Code && body.Code == refusal.Code && body.Message == refusal.Rule && body.Rule == refusal.Rule &&
 		body.Remedy == refusal.Remedy && body.Unchanged == verificationRefusalUnchanged && body.NextStep != nil &&
-		body.NextStep.Text == refusal.Remedy && response.Header().Get(refusalErrorCodeHeader) == refusal.Code
+		body.NextStep.Text == wantStep && response.Header().Get(refusalErrorCodeHeader) == refusal.Code
 	return body, ok
 }

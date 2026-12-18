@@ -73,16 +73,16 @@ func ValidateFindingDispositionsAgainstLedger(dispositions []core.FindingDisposi
 	for _, d := range dispositions {
 		entry, ok := existing[d.FindingID]
 		if !ok {
-			return Refusef("finding_id %q does not exist on this task", d.FindingID)
+			return refuseDisposition("finding_unknown", "Use a finding ID from this task.", "finding_id %q does not exist on this task", d.FindingID)
 		}
 		if entry.Status == core.FindingLedgerResolved {
-			return Refusef("finding %s is already resolved", d.FindingID)
+			return refuseDisposition("finding_resolved", "Omit the resolved finding.", "finding %s is already resolved", d.FindingID)
 		}
 		if entry.Status == core.FindingLedgerOperatorDecided && entry.OperatorResolution != string(core.AdjudicationUpheld) {
-			return Refusef("finding %s was already decided by operator (%s)", d.FindingID, entry.OperatorResolution)
+			return refuseDisposition("finding_decided", "Omit the finding that the operator settled.", "finding %s was already decided by operator (%s)", d.FindingID, entry.OperatorResolution)
 		}
 		if d.Status == core.FindingDispositionAcceptedAdvisory && entry.Severity.IsBlocking() {
-			return Refusef("finding %s has severity %s and cannot be dismissed as accepted_advisory", d.FindingID, entry.Severity)
+			return refuseDisposition("finding_blocking", "Address the blocking finding instead of accepting it as advisory.", "finding %s has severity %s and cannot be dismissed as accepted_advisory", d.FindingID, entry.Severity)
 		}
 	}
 	return nil
@@ -193,4 +193,12 @@ func MatchFindingLocationToPaths(location string, changedPaths []string) bool {
 		}
 	}
 	return false
+}
+
+// refuseDisposition is a refused finding disposition of a change submission
+// that the calling agent corrects. It keeps the Refusef mark and text
+// (req-refusal-next-step AC-1.1, AC-1.3).
+func refuseDisposition(code, step, format string, args ...any) error {
+	cause := Refusef(format, args...)
+	return core.RefuseInput(cause, code, cause.Error(), core.RefusalUnchangedChange, step)
 }
