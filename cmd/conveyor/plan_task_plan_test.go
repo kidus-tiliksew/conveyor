@@ -8,8 +8,9 @@ import (
 )
 
 // planFixturePlan is an execution plan that passes ParsePlan with an empty
-// decomposition, the rule submit_plan applies.
-const planFixturePlan = "# Plan\n\n## Approach\n\nAdd the check following draft:dec/use-cli.\n\n## Files touched\n\n- cmd/check.go\n\n## Ordering\n\n1. Check.\n\n## Risks\n\nNone.\n\n" + planFixtureRiskTier + "\n\n## Done criteria\n\n- The check prints failures.\n"
+// decomposition, the rule submit_plan applies. It opens with What changes
+// (req-readable-agent-text AC-2.4).
+const planFixturePlan = "## What changes\n\nThe check names each plan file that fails.\n\n## Approach\n\nAdd the check following draft:dec/use-cli.\n\n## Files touched\n\n- cmd/check.go\n\n## Ordering\n\n1. Check.\n\n## Risks\n\nNone.\n\n" + planFixtureRiskTier + "\n\n## Done criteria\n\n- The check prints failures.\n"
 
 // planFixtureRiskTier is a line in the retired plan tier format. The fixture
 // keeps it to show that a plan holding it passes as plan text
@@ -63,6 +64,13 @@ func TestPlanCheckTaskPlanRules(t *testing.T) {
 			plan:      strings.Replace(planFixturePlan, "## Risks\n\nNone.\n\n", "", 1),
 			prefix:    "draft:task/build: req-task-plan-state AC-2.2: ",
 			fragments: []string{"build.plan.md", "plan requires a recognizable risks heading"},
+		},
+		{
+			name:      "plan without What changes",
+			task:      planFixtureBuildTask,
+			plan:      strings.Replace(planFixturePlan, "## What changes\n\nThe check names each plan file that fails.\n\n", "# Plan\n\n", 1),
+			prefix:    "draft:task/build: req-task-plan-state AC-2.2: ",
+			fragments: []string{"build.plan.md", "plan requires a recognizable What changes heading as its first heading", "## What changes"},
 		},
 		{
 			name:      "plan with a conveyor fence",

@@ -16,9 +16,13 @@ import (
 )
 
 const (
-	intakeTestPlan   = "## Approach\nAdd the plan state.\n\n## Files touched\n- internal/store/plan_state.go\n\n## Ordering\n1. Store, then intake.\n\n## Risks\n- None.\n\n## Done criteria\n- Every task read carries plan_state."
+	intakeTestPlan   = "## What changes\nA new task can carry its plan.\n\n## Approach\nAdd the plan state.\n\n## Files touched\n- internal/store/plan_state.go\n\n## Ordering\n1. Store, then intake.\n\n## Risks\n- None.\n\n## Done criteria\n- Every task read carries plan_state."
 	intakeTestCommit = "0123456789abcdef0123456789abcdef01234567"
 )
+
+// fiveSectionIntakePlan is intakeTestPlan without its opening What changes
+// section: the shape of a plan filed before that section was required.
+var fiveSectionIntakePlan = strings.TrimPrefix(intakeTestPlan, "## What changes\nA new task can carry its plan.\n\n")
 
 type restIntakeResult struct {
 	status int
@@ -125,6 +129,9 @@ func TestRESTIntakePlanRefusalsPrecedeTheIdempotencyLookup(t *testing.T) {
 		extra map[string]any
 	}{
 		{"invalid plan", map[string]any{"plan": "## Approach\nOnly an approach."}},
+		// A plan with only the five sections of an earlier plan is refused by
+		// name, also on a retry of the key (req-readable-agent-text AC-2.4).
+		{"plan without What changes", map[string]any{"plan": fiveSectionIntakePlan}},
 		{"plan with a conveyor fence", map[string]any{"plan": intakeTestPlan + "\n\n```conveyor:spec\n{}\n```"}},
 		{"plan_state with plan", map[string]any{"plan": intakeTestPlan, "plan_state": "needed"}},
 		{"disagreeing spec_approval and plan_state", map[string]any{"spec_approval": true, "plan_state": "not_required"}},
@@ -156,6 +163,9 @@ func TestRESTIntakePlanRefusalsPrecedeTheIdempotencyLookup(t *testing.T) {
 			}
 			if result.status != http.StatusBadRequest || result.code() != invalidPlanIntake {
 				t.Fatalf("%s (%s): status=%d body=%s", refusal.name, surface, result.status, result.body)
+			}
+			if strings.Contains(refusal.name, "What changes") && !strings.Contains(result.body, "What changes") {
+				t.Fatalf("%s (%s): refusal does not name the section: %s", refusal.name, surface, result.body)
 			}
 			f.requireNoSideEffects(t, refusal.name+" ("+surface+")", tasks, titles, notified)
 		}
@@ -459,12 +469,13 @@ func TestMCPCreateTaskPlanArguments(t *testing.T) {
 		"plan boolean":         {"plan": true},
 		"base commit number":   {"plan": intakeTestPlan, "plan_base_commit": 7},
 		"invalid plan":         {"plan": "## Approach\nOnly."},
+		"no What changes":      {"plan": fiveSectionIntakePlan},
 		"plan_state with plan": {"plan": intakeTestPlan, "plan_state": "needed"},
 		"short base commit":    {"plan": intakeTestPlan, "plan_base_commit": "abc"},
 	} {
 		tasks, titles, notified := f.taskCount(t), f.titles.Load(), f.notified.Load()
 		result := f.callMCP(t, token, "create_task", intakeArgs("mcp-plan", extra))
-		if !strings.HasPrefix(result.errText, invalidPlanIntake+": ") {
+		if !strings.HasPrefix(result.errText, invalidPlanIntake+": ") || (strings.Contains(name, "What changes") && !strings.Contains(result.errText, "What changes")) {
 			t.Fatalf("%s: err=%q", name, result.errText)
 		}
 		f.requireNoSideEffects(t, name, tasks, titles, notified)

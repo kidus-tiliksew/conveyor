@@ -1,6 +1,7 @@
 package pack
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -1195,5 +1196,50 @@ func TestRolePromptsSendClosingSummaryBeforeSubmission(t *testing.T) {
 		if !strings.HasSuffix(section, want) {
 			t.Errorf("%s role Timeline text list does not end with %q", stage, want)
 		}
+	}
+}
+
+// TestSpecRoleOpensPlansWithWhatChanges proves the plan role lists What
+// changes as the first required section, for the person who approves the
+// plan, and that its submit_plan example passes the new-plan rules
+// (req-readable-agent-text AC-2.4, AC-2.5; DEC-186(6), (7)).
+func TestSpecRoleOpensPlansWithWhatChanges(t *testing.T) {
+	t.Parallel()
+	spec, err := Loader{Dir: filepath.Join("..", "..", "pack")}.Role(core.StageSpec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, shape, found := strings.Cut(spec, "Required plan shape:\n\n")
+	if !found {
+		t.Fatal("spec role has no required plan shape")
+	}
+	if !strings.HasPrefix(shape, "- `## What changes` — the first section, for the person who approves the\n  plan.") {
+		t.Fatalf("spec role does not list What changes first: %q", shape[:min(len(shape), 200)])
+	}
+	firstBullet, _, _ := strings.Cut(shape, "\n- `## Approach`")
+	normalized := strings.Join(strings.Fields(firstBullet), " ")
+	for _, required := range []string{
+		"what users or operators will see that is different, and what stays the same",
+		"Write no file path.",
+		"Explain each identifier in the same sentence.",
+		"`conveyor-plain-english` profile",
+	} {
+		if !strings.Contains(normalized, required) {
+			t.Errorf("What changes bullet is missing %q: %s", required, normalized)
+		}
+	}
+	_, example, found := strings.Cut(spec, "```json\n")
+	example, _, _ = strings.Cut(example, "```")
+	var payload struct {
+		Markdown string `json:"markdown"`
+	}
+	if !found || json.Unmarshal([]byte(example), &payload) != nil {
+		t.Fatalf("spec role submit_plan example is not JSON: %q", example)
+	}
+	if !strings.HasPrefix(payload.Markdown, "## What changes\n") {
+		t.Fatalf("submit_plan example does not open with What changes: %q", payload.Markdown)
+	}
+	if _, err = pipeline.ParsePlan(payload.Markdown, nil); err != nil {
+		t.Fatalf("submit_plan example fails the plan rules: %v", err)
 	}
 }

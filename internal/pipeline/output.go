@@ -204,14 +204,60 @@ var planHeadingPattern = regexp.MustCompile(`(?im)^#{1,6}[ \t]+([^\r\n#]+?)[ \t]
 // tier from a plan: a plan states no tier, and a line such as `Risk tier:` is
 // ordinary plan text, however it is written or placed
 // (req-risk-based-review REQ-4; component-risk-review invariant 8).
+//
+// A newly submitted plan must also open with a nonblank What changes section
+// for the person who approves it (req-readable-agent-text AC-2.4; DEC-186(6)).
+// That check runs after the five structure checks, so an incomplete plan keeps
+// its earlier refusal. ParseStoredPlan does not apply it, so a plan version
+// recorded before the rule stays readable.
 func ParsePlan(markdown string, decomposition []DecompositionItem) (Spec, error) {
-	return parsePlanStructure(markdown, decomposition)
+	spec, err := parsePlanStructure(markdown, decomposition)
+	if err != nil {
+		return Spec{}, err
+	}
+	if err = requirePlanWhatChanges(spec.Markdown); err != nil {
+		return Spec{}, err
+	}
+	return spec, nil
 }
 
-// ParseStoredPlan reads a recorded plan version with ParsePlan's structure
-// rules, so recorded versions stay readable and keep their meaning as plans.
+// ParseStoredPlan reads a recorded plan version with the five structure rules
+// that ParsePlan applies, without the What changes rule for new plans, so
+// recorded versions stay readable and keep their meaning as plans
+// (req-readable-agent-text AC-2.4).
 func ParseStoredPlan(markdown string) (Spec, error) {
 	return parsePlanStructure(markdown, nil)
+}
+
+// planWhatChangesHeading is the normalized name of the section that opens a
+// new plan (req-readable-agent-text AC-2.4; DEC-186(6)).
+const planWhatChangesHeading = "what changes"
+
+// normalizePlanHeading lowercases a heading name, reads a hyphen as a space,
+// and collapses runs of white space, as every plan heading rule does.
+func normalizePlanHeading(name string) string {
+	name = strings.ToLower(strings.TrimSpace(name))
+	name = strings.ReplaceAll(name, "-", " ")
+	return strings.Join(strings.Fields(name), " ")
+}
+
+// requirePlanWhatChanges refuses normalized plan Markdown whose first heading
+// is not What changes, or whose What changes section holds no text before the
+// next heading. It does not judge the prose: a plain-English finding is
+// advice (req-readable-agent-text AC-2.5; DEC-186(7)).
+func requirePlanWhatChanges(markdown string) error {
+	matches := planHeadingPattern.FindAllStringSubmatchIndex(markdown, -1)
+	if len(matches) == 0 || normalizePlanHeading(markdown[matches[0][2]:matches[0][3]]) != planWhatChangesHeading {
+		return fmt.Errorf("plan requires a recognizable What changes heading as its first heading: start the plan with \"## What changes\" and say what will be different when the task is done")
+	}
+	end := len(markdown)
+	if len(matches) > 1 {
+		end = matches[1][0]
+	}
+	if strings.TrimSpace(markdown[matches[0][1]:end]) == "" {
+		return fmt.Errorf("plan What changes section is empty: say what will be different when the task is done")
+	}
+	return nil
 }
 
 func parsePlanStructure(markdown string, decomposition []DecompositionItem) (Spec, error) {
@@ -233,10 +279,7 @@ func parsePlanStructure(markdown string, decomposition []DecompositionItem) (Spe
 	}
 	headings := map[string]bool{}
 	for _, match := range planHeadingPattern.FindAllStringSubmatch(markdown, -1) {
-		name := strings.ToLower(strings.TrimSpace(match[1]))
-		name = strings.ReplaceAll(name, "-", " ")
-		name = strings.Join(strings.Fields(name), " ")
-		switch name {
+		switch normalizePlanHeading(match[1]) {
 		case "approach":
 			headings["approach"] = true
 		case "files touched", "files to touch":

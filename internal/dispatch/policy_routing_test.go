@@ -90,7 +90,7 @@ func TestFrozenPolicySurvivesWorkspacePolicyEdits(t *testing.T) {
 }
 
 // routingPlan is a valid execution plan for plan-state routing tests.
-const routingPlan = "## Approach\nRoute it.\n\n## Files touched\n- internal/dispatch/dispatch.go\n\n## Ordering\n1. Route.\n\n## Risks\n- None.\n\n## Done criteria\n- Routing follows the plan state."
+const routingPlan = "## What changes\nThe task follows its plan state.\n\n## Approach\nRoute it.\n\n## Files touched\n- internal/dispatch/dispatch.go\n\n## Ordering\n1. Route.\n\n## Risks\n- None.\n\n## Done criteria\n- Routing follows the plan state."
 
 // routingPlanStateMoves returns the plan-state moves a task recorded after
 // intake.

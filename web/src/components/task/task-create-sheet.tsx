@@ -507,7 +507,7 @@ function TaskCreateForm({
               aria-label="Plan"
               value={plan}
               onChange={(event) => setPlan(event.target.value)}
-              placeholder="## Approach …"
+              placeholder="## What changes …"
               className="min-h-24 font-mono text-xs"
             />
           </Field>
