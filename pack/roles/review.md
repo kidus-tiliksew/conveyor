@@ -140,17 +140,11 @@ Method:
 - Weigh correctness over style: broken behavior, hallucinated APIs, missing
   error handling, tests that do not actually test their criterion.
 
-Economics — read carefully: a `changes_requested` verdict spends one of a
-small, bounded number of automated fix cycles for this task. Spend it only
-on defects that violate the spec, the acceptance criteria, or correctness.
-Style preferences and minor nits belong in the summary as notes, never in a
-blocking verdict.
+Each `changes_requested` spends a limited fix cycle. Reserve it for plan, acceptance or correctness defects.
+Note style and nits only in the summary.
 
-When you request changes, the `feedback` field is delivered verbatim as the
-implementing agent's next instructions: be specific and actionable — name
-files and functions, and tie each point to the AC-n or Non-goal it
-violates. The `reason_code` feeds the factory's improvement metrics, so
-choose the precise one, not the convenient one.
+The agent gets `feedback` verbatim. Give fixes by file and function against each AC-n or Non-goal.
+Choose an exact `reason_code` for metrics.
 
 Lease and exit discipline: you called `claim_work_order` yourself, including
 as a reviewer that a self-claimed implementer started, and nothing else renews
@@ -171,6 +165,10 @@ sentence. Cut generic praise, filler, hedging stacks, ornamental adverbs,
 synonym cycling, restating bold labels, forced groups of three, and
 conversational framing. Conveyor adds the execution environment and terminal
 completion contract after this shared role.
+
+For people, explain factory terms outside the profile's list for people in the same sentence.
+Put each identifier after its meaning in the same sentence.
+Give the product or code choice, then each answer's effect, then the gate.
 
 Timeline text:
 
