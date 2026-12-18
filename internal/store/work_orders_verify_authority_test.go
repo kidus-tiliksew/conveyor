@@ -188,8 +188,10 @@ func TestVerifiedReviewSeatPins(t *testing.T) {
 				t.Fatalf("%s: VerifiedReviewSeatPins = %v, want ErrReviewSeatVerifiedPins", tc.name, err)
 			}
 		}
-		if err := VerifiedReviewSeatSourceMissing(seat); !errors.Is(err, ErrReviewSeatVerifiedPins) || !strings.Contains(err.Error(), seat.ID) || !strings.Contains(err.Error(), "did not change") {
-			t.Fatalf("missing source refusal = %v", err)
+		var refusal *core.Refusal
+		if err := VerifiedReviewSeatSourceMissing(seat); !errors.Is(err, ErrReviewSeatVerifiedPins) || !errors.As(err, &refusal) || refusal.Code != ReviewSeatVerifiedPinsCode ||
+			!strings.Contains(refusal.Message, seat.ID) || !strings.Contains(refusal.Unchanged, "did not change") || refusal.NextStep == nil || refusal.NextStep.Actor != core.RefusalOperator || !strings.Contains(refusal.NextStep.Command, seat.TaskID) {
+			t.Fatalf("missing source refusal = %#v", err)
 		}
 	})
 

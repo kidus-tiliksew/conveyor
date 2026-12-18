@@ -87,8 +87,21 @@ func ReviewSeatFirstPin(order core.WorkOrder) bool {
 // context cannot supply the seat's pins. The refusal writes nothing.
 var ErrReviewSeatVerifiedPins = errors.New("review seat pins unavailable")
 
+// ReviewSeatVerifiedPinsCode is the stable code of that refusal
+// (req-refusal-next-step AC-1.3).
+const ReviewSeatVerifiedPinsCode = "review_seat_verified_pins_unavailable"
+
+// reviewSeatPinRefusal states what happened, that the seat and the context
+// did not change, and that an operator reads the task's status next. It wraps
+// ErrReviewSeatVerifiedPins (DEC-184(1); req-refusal-next-step AC-1.1).
 func reviewSeatPinRefusal(seat core.WorkOrder, reason string) error {
-	return fmt.Errorf("%w: review seat %s was not claimed because %s. The seat and its sealed verification context %s did not change. An operator must check the task's verification records before the seat is claimed again", ErrReviewSeatVerifiedPins, seat.ID, reason, seat.VerificationContextID)
+	return core.NewRefusal(
+		fmt.Errorf("%w: review seat %s, verification context %s: %s", ErrReviewSeatVerifiedPins, seat.ID, seat.VerificationContextID, reason),
+		ReviewSeatVerifiedPinsCode,
+		"Review seat "+seat.ID+" was not claimed because "+reason+".",
+		"The seat and its sealed verification context "+seat.VerificationContextID+" did not change.",
+		&core.RefusalStep{Actor: core.RefusalOperator, Text: "Check the task's verification records.", Tool: `get_task_status({"task_id":"` + seat.TaskID + `"})`, Command: "conveyor task status " + seat.TaskID},
+	)
 }
 
 // VerifiedReviewSeatSourceMissing refuses a review claim whose named context
