@@ -62,6 +62,8 @@ func TestCheckCobraAcceptsRegisteredCommandsAndFlags(t *testing.T) {
 		{"--server", "<server-url>", "skills", "install", "--project", "--tool", "claude"},
 		{"skills", "install", "--tool=codex"},
 		{"setup", "create|edit", "main", "--config", "c.yaml"},
+		{"setup", "..."},
+		{"setup", "…"},
 		{"run", "<task-id>"},
 		{"skills", "install", "--help"},
 	} {
@@ -80,6 +82,8 @@ func TestCheckCobraRefusesUnregisteredCommandsAndFlags(t *testing.T) {
 		{args: []string{"skills", "instal"}, want: `unknown command "instal" for "conveyor skills"`},
 		{args: []string{"skills", "install", "--projet"}, want: `unknown flag "--projet"`},
 		{args: []string{"setup", "create|delete", "main"}, want: `unknown command "create|delete"`},
+		{args: []string{"bogus", "..."}, want: `unknown command "bogus" for "conveyor"`},
+		{args: []string{"setup", "...", "--bogus"}, want: `unknown command "..." for "conveyor setup"`},
 		{args: []string{"--sever", "x", "run"}, want: `unknown flag "--sever"`},
 	} {
 		err := CheckCobra(testTree(), test.args)

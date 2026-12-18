@@ -53,6 +53,44 @@ func TestInstallPlaybookConveyordCommandsExist(t *testing.T) {
 	}
 }
 
+// Every conveyord verb and flag across all playbooks under docs/playbooks/
+// exists in this binary.
+func TestAllPlaybooksConveyordCommandsExist(t *testing.T) {
+	_, currentFile, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("resolve test source path")
+	}
+	playbooksDir := filepath.Join(filepath.Dir(currentFile), "..", "..", "docs", "playbooks")
+	paths, err := filepath.Glob(filepath.Join(playbooksDir, "*.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(paths) < 10 {
+		t.Fatalf("found %d playbooks in %s, want at least 10", len(paths), playbooksDir)
+	}
+	surface := conveyordSurface()
+	for _, path := range paths {
+		rel := filepath.ToSlash(filepath.Join("docs", "playbooks", filepath.Base(path)))
+		t.Run(rel, func(t *testing.T) {
+			content, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checked := 0
+			for _, invocation := range playbookcheck.Extract(content) {
+				if invocation.Program != "conveyord" {
+					continue
+				}
+				checked++
+				if err := playbookcheck.CheckFlagSurface(surface, invocation.Args); err != nil {
+					t.Errorf("%s %s: %v", rel, invocation, err)
+				}
+			}
+			t.Logf("checked %d conveyord invocations in %s", checked, rel)
+		})
+	}
+}
+
 // A misspelled verb or flag in a playbook fixture fails the same check.
 func TestInstallPlaybookConveyordCheckRefusesMisspellings(t *testing.T) {
 	fixture := "```sh\n" +

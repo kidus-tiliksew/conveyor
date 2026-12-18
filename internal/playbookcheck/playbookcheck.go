@@ -209,8 +209,9 @@ func isDigits(value string) bool {
 
 // CheckCobra resolves args against root's command tree. It fails on an
 // unregistered subcommand or flag. A word may list alternatives with `|`,
-// such as `create|edit`, and every alternative must resolve. A positional
-// argument is accepted only by a runnable command.
+// such as `create|edit`, and every alternative must resolve. A trailing `...`
+// or `…` is accepted as a synopsis placeholder for remaining subcommands or
+// arguments. A positional argument is accepted only by a runnable command.
 func CheckCobra(root *cobra.Command, args []string) error {
 	return checkCobra(root, args, false)
 }
@@ -231,6 +232,9 @@ func checkCobra(command *cobra.Command, args []string, positional bool) error {
 				index++
 			}
 			continue
+		}
+		if (word == "..." || word == "…") && index == len(args)-1 {
+			return nil
 		}
 		if positional || !command.HasSubCommands() {
 			if !command.Runnable() {
