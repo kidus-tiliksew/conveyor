@@ -17,6 +17,7 @@ import { callerIdentity } from './helpers/caller-identity'
 import { expectNoNextActionOmissions } from './helpers/next-action-omissions'
 import {
   parkedRecoverEffect,
+  projectNextAction,
   serveNextActionsFromActivity,
   stalledRecoverEffect,
   startOverEffect,
@@ -2861,6 +2862,64 @@ test('checkpoint recovery requires and submits operator direction', async ({ pag
         contentType: 'image/png',
       })
     }
+  }
+})
+
+// With CONVEYOR_SCREENSHOT_DIR set, a refused Recover is captured in the task
+// summary sheet and in the Inbox detail at 375 px and at a desktop width: the
+// notice prints the server's message for a known refusal code and no ID
+// (req-refusal-next-step AC-1.1; component-web-dashboard invariant 13). CI
+// leaves the variable unset, so the test skips.
+test('visual check: a refused recovery choice in the task summary and the Inbox', async ({ page }) => {
+  const dir = process.env.CONVEYOR_SCREENSHOT_DIR
+  test.skip(!dir, 'set CONVEYOR_SCREENSHOT_DIR to capture the visual check')
+  const taskId = 'released-diagnostic'
+  const message = 'A newer work order took over this stage of the task.'
+  await page.route('**/v1/work-orders/*/recover*', (route) =>
+    route.fulfill({
+      status: 409,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        error: 'order_superseded',
+        message,
+        unchanged: 'Conveyor did not recover the work order.',
+        next_step: { actor: 'operator', text: 'There is no action to take here. Check the task status.' },
+      }),
+    }),
+  )
+  const item = activity(taskId, false)
+  const action = projectNextAction(item)
+  await page.route('**/v1/next-actions*', (route) =>
+    route.fulfill({
+      json: { items: [{ band: 'decisions', task: item.task, next_action: action }], acts: [] },
+      headers: { 'X-Conveyor-Total': '1' },
+    }),
+  )
+  await page.route('**/v1/pending-proposals*', (route) =>
+    route.fulfill({
+      json: { items: [], attention: { task_count: 1, pending_proposal_count: 0, operator_decisions: 1, total: 1 } },
+    }),
+  )
+  for (const width of [375, 1280]) {
+    await page.setViewportSize({ width, height: 900 })
+    await page.goto(`/w/demo/tasks/${taskId}`)
+    const sheet = page.getByRole('dialog')
+    await waitForSheetSettled(sheet)
+    await sheet.locator('[data-choice="recover"]').click()
+    await expect(sheet.locator('[data-choice-refusal] p.text-failure')).toHaveText(message)
+    await expectNoNextActionOmissions(sheet.locator('[data-choice-refusal]'), {
+      identifiers: ['attempt-recovery-implement', taskId],
+    })
+    await sheet.locator('[data-choice-refusal]').scrollIntoViewIfNeeded()
+    await page.screenshot({ path: `${dir}/refused-choice-summary-${width}.png` })
+
+    await page.goto('/w/demo/inbox')
+    if (width < 768) await page.locator('[data-inbox-row-item]').first().click()
+    const detail = page.locator('[data-inbox-detail] [data-inbox-item]')
+    await detail.locator('[data-choice="recover"]').click()
+    await expect(detail.locator('[data-choice-refusal] p.text-failure')).toHaveText(message)
+    await detail.locator('[data-choice-refusal]').scrollIntoViewIfNeeded()
+    await page.screenshot({ path: `${dir}/refused-choice-inbox-${width}.png` })
   }
 })
 
