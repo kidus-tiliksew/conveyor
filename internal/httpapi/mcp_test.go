@@ -3227,3 +3227,57 @@ func TestMCPTimelineFieldsPublishFirstSentenceRules(t *testing.T) {
 		t.Fatalf("timeline fields checked on %v, want %d tools", seen, len(fields))
 	}
 }
+
+// TestMCPRefusalGuidanceInLifecycleToolDescriptions checks that the claim,
+// renew, and release descriptions end with the refusal rule and keep their
+// lease, identity, release, and checkpoint details, and that no other tool
+// carries the rule. The change is description text only
+// (req-refusal-next-step AC-2.1 to AC-2.4; DEC-184(4), (5)).
+func TestMCPRefusalGuidanceInLifecycleToolDescriptions(t *testing.T) {
+	t.Parallel()
+	for _, fragment := range []string{
+		// DEC-184(5): the rule covers refusals and stops.
+		"When Conveyor refuses this call or stops your claim, tell your reader what happened, what did not change, and the next step with the one who takes it, as the refusal states them.",
+		"Offer no other way out.",
+		"When the step belongs to a person, ask that person for the act in the refusal's words, and do not do it yourself.",
+		"When the refusal states no next step, say so, and read get_task_status before you report.",
+		// A Companion connection cannot read get_task_status, so the
+		// description gives it a truthful fallback.
+		"If your credential cannot read it, say so, and never claim a read.",
+		"When another session started you, report the refusal to that session only.",
+		"This rule covers refusals and stops, not questions that need a person's judgment.",
+	} {
+		if !strings.Contains(refusalRelayGuidance, fragment) {
+			t.Errorf("refusal guidance lacks %q: %s", fragment, refusalRelayGuidance)
+		}
+	}
+	kept := map[string][]string{
+		"claim_work_order":   {"Claim a work order with a bounded lease.", "claimant_id", "authenticated credential", "refuses a risk order claim", "governance_references"},
+		"renew_work_order":   {"without extending its fixed attempt deadline", "lease_seconds", "1-3600", "five-minute default", "execution deadline"},
+		"release_work_order": {"without allowing a stale child to alter a newer claim", "Operator checkpoints require checkpoint.decision_request."},
+	}
+	seen := 0
+	for _, tool := range mcpTools() {
+		name, _ := tool["name"].(string)
+		description, _ := tool["description"].(string)
+		phrases, lifecycle := kept[name]
+		if !lifecycle {
+			if strings.Contains(description, "When Conveyor refuses this call or stops your claim") {
+				t.Errorf("%s description carries the lifecycle refusal guidance", name)
+			}
+			continue
+		}
+		seen++
+		if !strings.HasSuffix(description, refusalRelayGuidance) || strings.Count(description, refusalRelayGuidance) != 1 {
+			t.Errorf("%s description does not end with the refusal guidance once: %s", name, description)
+		}
+		for _, phrase := range phrases {
+			if !strings.Contains(description, phrase) {
+				t.Errorf("%s description lost %q: %s", name, phrase, description)
+			}
+		}
+	}
+	if seen != len(kept) {
+		t.Fatalf("found %d lifecycle tools, want %d", seen, len(kept))
+	}
+}

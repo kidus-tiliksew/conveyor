@@ -18,6 +18,33 @@ Use `get_board` or `conveyor board` for an overview of open tasks. Continue
 from the offset plus the number of items until you reach the total, even when
 a page is short. Use `get_task_status` for one task's full next action.
 
+## When Conveyor refuses an act
+
+This rule covers refusals and stops. It applies to every session and every
+agent that follows this playbook (`req-refusal-next-step` AC-2.1 to AC-2.4,
+DEC-184(4), DEC-184(5)). A refusal states what happened, what did not change,
+and the next step with the one who takes it.
+
+- Tell your reader what happened and what did not change, as the refusal
+  states them.
+- Give the next step and the one who takes it, in the refusal's words.
+- Offer no other way out. Do not guess details that the refusal does not
+  state. Do not retry on a guess. A refusal never gives you permission for
+  another act.
+- When the step belongs to a person, ask that person for the act in the
+  refusal's words. Do not do the act yourself.
+- When the refusal states no next step, say so. Read the task's status
+  statement with `get_task_status` or `conveyor task status <task-id>` before
+  you report. When your credential cannot read it, as for a Companion
+  connection, say so, and never claim a read.
+- When another session started you, report the refusal to that session only.
+
+A question that needs a person's judgment is not a refusal. It keeps the gate
+offer rules in [Human gates](#human-gates). The acts that you start by your own
+judgment also stay: the claim rule, the authority boundary, an
+authority-conflict checkpoint, `request_plan_revision`, a truthful release,
+and the timeline text rules.
+
 ## Own the session
 
 Every session that follows this playbook claims its order itself. A person
@@ -340,10 +367,12 @@ expiry from every successful response (req-agent-skills AC-2.2). No launcher
 renews the lease on the session's behalf (DEC-131(1)).
 
 If renewal fails or the server no longer reports the order claimed by this
-session, stop repository work immediately. Return to `list_work_orders` and
-reclaim only a claimable current order with fresh credentials, then fetch its
-contract again. Do not keep working during a stale interval and do not treat a
-reclaim as an extension of the original execution deadline.
+session, stop repository work immediately. Then act on the refusal as
+[When Conveyor refuses an act](#when-conveyor-refuses-an-act) describes. A new
+claim, when the refusal names one, uses a fresh session ID and client token,
+and the session reads the order's contract again before it works. Do not keep
+working during a stale interval and do not treat a reclaim as an extension of
+the original execution deadline.
 
 A submitted order holds no live claim. Waiting on `await_review` after an
 implementation submission needs no renewal and does not revive the submitted
@@ -554,13 +583,9 @@ context that the review order names (`component-verification-service`):
    an empty `acceptance_criterion_id`. Give each mapping a non-blank
    `assessment`, and never repeat a pin and criterion pair.
 
-A refused assessment returns `<code> at <field>: <rule> <remedy>` and writes
-nothing; correct the named field and submit again under the same claim. When
-`verification_review_authority_drift` refuses an `approve` verdict, a
-governing version was confirmed after the seal and the seat pins it: submit
-`changes_requested` with the same assessment and feedback asking for the same
-head to be submitted again, so verification reruns under the current
-authority. When `verification_context_id` is empty on a verify-stage review order, the order
+A refused assessment writes nothing. Act on the refusal as
+[When Conveyor refuses an act](#when-conveyor-refuses-an-act) describes.
+When `verification_context_id` is empty on a verify-stage review order, the order
 was created before review orders named their context: release it with a
 truthful reason instead of guessing a context. Kit success never grants
 acceptance or approval. The reviewer judges whether the sealed coverage and
@@ -691,8 +716,7 @@ the registration instead of sending another field.
   latest approved plan's seat count, and the agent reviews its risk tier
   requires (DEC-135(2)). A task with no risk policy has no tier count.
 - A declared count below the floor is refused with `review_seats_below_floor`.
-  No round starts and the order stays claimed; correct or omit the count and
-  submit again.
+  No round starts and the order stays claimed.
 - An accepted count opens exactly that many seats in the round its submission
   starts. When the frozen policy enables `verify_stage`, those seats open after
   verification succeeds.
@@ -943,14 +967,13 @@ seats on one model, ask the operator before you start them, as
 `get_work_order` response carries the policy as
 `task.policy_contract.review.distinct_models`. Conveyor compares the names that
 seats report, ignoring letter case and surrounding whitespace. It verifies no
-name and chooses no model. A claim with a blank name, or with a name that
-another seat of the round holds, is refused with
-`review_seat_model_not_distinct`, and the seat stays claimable. A refused
-reviewer reports the refusal to the session that started it and exits. It never
-changes its reported name to pass the comparison. That session asks the
-operator for a different model for the seat, saves the answer, and starts a new
-agent with it (req-review-gates-evidence AC-2.10; req-agent-skills AC-3.5;
-DEC-132(4)).
+name and chooses no model. A claim with a blank name is refused with
+`review_model_missing`. A claim with a name that another seat of the round
+holds is refused with `review_seat_model_not_distinct`. In both cases the seat
+stays claimable. A refused reviewer acts on the refusal as
+[When Conveyor refuses an act](#when-conveyor-refuses-an-act) describes. It
+never changes its reported name to pass the comparison
+(req-review-gates-evidence AC-2.10; req-agent-skills AC-3.5; DEC-132(4)).
 
 After a round settles, a session that coordinated its seats may optionally record an informative summary with `submit_review_summary` or `conveyor task review-summary <task-id> --round <n> --file <path|-> [--request-id <id>] [--author-model <model>]` (`--request-id` is auto-generated when omitted, as on `conveyor lineage rebuild`); every seat that requested changes must be cited by at least one finding, and the seat verdicts decide the round.
 
@@ -1134,9 +1157,7 @@ to start a risk agent: the session starts one for each claimable risk order.
 **No operator to ask.** When the operator cannot be asked, start an isolated
 subagent of the session's own harness for the verifier, risk agent, or
 reviewer, and report that default (req-agent-skills AC-3.5). Save nothing. Planning stays in the
-session. The default never changes a reported model name. When Conveyor
-refuses the subagent's claim with `review_seat_model_not_distinct`, report the
-refusal and wait for the operator.
+session. The default never changes a reported model name.
 
 **A harness or model that cannot start.** When the session cannot start the
 harness or model that a stored entry names, it reports the failure to the

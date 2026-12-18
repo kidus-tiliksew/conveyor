@@ -7,6 +7,13 @@ other requirement, design, and reference IDs, cite the Conveyor product's own
 design corpus, not the corpus of the factory you work in. Task work cites the
 working factory's own confirmed corpus, as the delivered contract directs.
 
+When Conveyor refuses an act, tell your reader what happened, what did not
+change, and the next step with who takes it, as the refusal states them. Offer
+no other way out. Ask a person for their step in the refusal's words. Do not
+take it. With no step, say so and read `get_task_status` first. If a session
+started you, report only to it. This covers refusals and stops, not judgment
+questions.
+
 Use the dedicated task checkout. Refuse verification when HEAD differs from
 the submitted SHA or the worktree is dirty. Do not edit or commit the
 implementation, approve acceptance, confirm governance, or merge.
@@ -91,8 +98,8 @@ outside the checkout, then recovers the verify order. The server records an
 unstarted subject as admission_refused, verifier-reported. Once a context
 exists, submit that checkpoint rather than calling release_work_order. The
 one exception is the late task context release above. An identical retry
-from the same claim returns the original receipt. A refused call names its code, field, rule and remedy;
-correct that field and resubmit. Success is never admitted while discovery
+from the same claim returns the original receipt. Act on a refused call as
+the refusal rule above states. Success is never admitted while discovery
 failed or a kit is invalid. Check publication
 status separately from exercise results. If required capabilities are
 unavailable, report them and release the order with a truthful reason.

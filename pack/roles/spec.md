@@ -14,6 +14,13 @@ other requirement, design, and reference IDs, cite the Conveyor product's own
 design corpus, not the corpus of the factory you work in. Task work cites the
 working factory's own confirmed corpus, as the delivered contract directs.
 
+When Conveyor refuses an act, tell your reader what happened, what did not
+change, and the next step with who takes it, as the refusal states them. Offer
+no other way out. Ask a person for their step in the refusal's words. Do not
+take it. With no step, say so and read `get_task_status` first. If a session
+started you, report only to it. This covers refusals and stops, not judgment
+questions.
+
 Who started you decides what happens after `submit_plan` succeeds:
 
 - **Self-claimed session.** You called `claim_work_order` yourself. Conveyor

@@ -1243,3 +1243,92 @@ func TestSpecRoleOpensPlansWithWhatChanges(t *testing.T) {
 		t.Fatalf("submit_plan example fails the plan rules: %v", err)
 	}
 }
+
+// TestRefusalGuidanceInEveryRole checks that every role prompt states the
+// refusal rule once: what happened and what did not change, the step and its
+// actor as the refusal states them, no other way out, a person's step asked
+// for in the refusal's words and never taken, the no-step case, and the scope
+// sentence. A claimed role reads the status statement and reports only to a
+// session that started it. Triage and planning state the same status-read and
+// delegated-relay rules, then their limits: no status-read tool, so they say
+// so, claim no read, name the statement, and report in their own output
+// (req-refusal-next-step AC-2.1 to AC-2.4; DEC-184(4), (5)). The review and verify prompts no longer
+// restate a field correction that the refusal now carries.
+func TestRefusalGuidanceInEveryRole(t *testing.T) {
+	bundle, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	roles := map[string]string{}
+	for _, stage := range pipelineStages {
+		role, err := bundle.Role(stage)
+		if err != nil {
+			t.Fatal(err)
+		}
+		roles[string(stage)] = role
+	}
+	planning, err := bundle.PlanningRole()
+	if err != nil {
+		t.Fatal(err)
+	}
+	roles["planning"] = planning
+	const claimed = "When Conveyor refuses an act, tell your reader what happened, what did not change, and the next step with who takes it, as the refusal states them. " +
+		"Offer no other way out. Ask a person for their step in the refusal's words. Do not take it. " +
+		"With no step, say so and read `get_task_status` first. If a session started you, report only to it. " +
+		"This covers refusals and stops, not judgment questions."
+	// Planning and triage state the whole rule, the status read (AC-2.3) and
+	// the delegated relay (AC-2.4) included, before their limits. They have no
+	// status-read tool, so they disclose that and never claim a read, and they
+	// keep their own output channel.
+	inProcessRule := []string{
+		"Offer no other way out.",
+		"When the refusal states no step, say so, and read the task's status statement before you report.",
+		"A delegated agent reports a refusal only to the session that started it.",
+		"Your limits under that rule: you have no tool that reads the task's status statement. Say that you could not read it, and never claim a read. Name the statement as the place to see what the task waits for.",
+	}
+	for _, test := range []struct {
+		role      string
+		required  []string
+		forbidden []string
+	}{
+		{role: "implement", required: []string{claimed}},
+		{role: "spec", required: []string{claimed}},
+		{role: "risk", required: []string{claimed}},
+		{role: "review", required: []string{claimed, "A refused assessment writes nothing. Act on the refusal as the refusal rule above states."}, forbidden: []string{"correct that field and resubmit"}},
+		{role: "verify", required: []string{claimed, "Act on a refused call as the refusal rule above states."}, forbidden: []string{"correct that field and resubmit"}},
+		{role: "planning", required: append([]string{
+			"When Conveyor refuses an act, tell the operator in `response_text` what happened, what did not change, and the next step with who takes it, as the refusal states them.",
+			"This covers refusals and stops, not judgment questions.",
+			"The operator's planning session started you, so report only in `response_text`.",
+			"Ask a person for their step in the refusal's words. Do not take it.",
+		}, inProcessRule...), forbidden: []string{"get_task_status"}},
+		{role: "triage", required: append([]string{
+			"When Conveyor refuses an act, tell your reader what happened, what did not change, and the next step with who takes it, as the refusal states them.",
+			"Ask for a person's step in the refusal's words. Do not take it.",
+			"This covers refusals and stops.",
+			"Conveyor starts you in process, so report only in your final answer.",
+		}, inProcessRule...), forbidden: []string{"get_task_status"}},
+	} {
+		role, ok := roles[test.role]
+		if !ok {
+			t.Fatalf("role %s is not loaded", test.role)
+		}
+		normalized := strings.Join(strings.Fields(role), " ")
+		if count := strings.Count(normalized, "When Conveyor refuses an act,"); count != 1 {
+			t.Errorf("%s role states the refusal rule %d times, want 1", test.role, count)
+		}
+		for _, fragment := range test.required {
+			if !strings.Contains(normalized, fragment) {
+				t.Errorf("%s role missing %q", test.role, fragment)
+			}
+		}
+		for _, fragment := range test.forbidden {
+			if strings.Contains(normalized, fragment) {
+				t.Errorf("%s role still holds %q", test.role, fragment)
+			}
+		}
+	}
+	if len(roles) != 7 {
+		t.Fatalf("checked %d roles, want 7", len(roles))
+	}
+}
