@@ -183,7 +183,7 @@ func TestRecoveryRejectsSupersededOrderAndAllowsLatestIntegration(t *testing.T) 
 	if err = storetest.For(st).CreateWorkOrder(ctx, target); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = storetest.For(st).RecoverWorkOrder(ctx, target.ID, "recover-superseded", time.Hour); err == nil || !strings.Contains(err.Error(), successor.ID) {
+	if _, err = storetest.For(st).RecoverWorkOrder(ctx, target.ID, "recover-superseded", time.Hour); store.RefusalCode(err) != store.RefusalOrderSuperseded || !strings.Contains(storetest.RefusalDiagnostic(err), successor.ID) {
 		t.Fatalf("superseded recovery err=%v", err)
 	}
 	if recovered, recoverErr := storetest.For(st).RecoverWorkOrder(ctx, successor.ID, "recover-latest", time.Hour); recoverErr != nil || recovered.State != core.WorkOrderQueued || !recovered.Claimable {

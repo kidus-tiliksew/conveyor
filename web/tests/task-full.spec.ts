@@ -2597,276 +2597,101 @@ test('checkpoint recovery requires and submits operator direction', async ({ pag
       }
     }
   }
-  // A refused choice answers 409 with the route's refusal text, which can
-  // name the order or the task. The card states the refused condition in
-  // plain words, refetches, and sends the choice once (req-operator-next-action
-  // AC-1.4, AC-1.9; component-web-task-surfaces invariant 46). Recover on a
-  // stalled card posts to the work-order route; Recover on a parked card posts
-  // to the task redispatch route.
+  // A refused choice answers 409 with the shared refusal body. The card
+  // shows the server's message for a refusal code it knows, reads no message
+  // text, refetches, and sends the choice once (req-operator-next-action
+  // AC-1.4, AC-1.9; req-refusal-next-step AC-1.3; component-web-dashboard
+  // invariant 13; component-web-task-surfaces invariant 46). Recover on a
+  // stalled card posts to the work-order route; Recover on a parked card
+  // posts to the task redispatch route.
   const order = 'attempt-recovery-implement-1'
   const successor = 'attempt-recovery-implement-2'
-  // The store's exact refusals of a transition, with their allowed lists
-  // (core.ErrInvalidTransition).
-  const queuedRecoverRefusal =
-    'invalid task transition from "queued" with command "task.recover" (allowed: blueprint.close->closed, dispatch.fail_final->parked, dispatch.fail_retry->queued, dispatch.start->running, gate.spec->awaiting_human, merge.recover->merged, order.claim->running, plan.reroute->queued, refresh.recover->queued, task.cancel->closed, task.start_over->closed)'
-  const claimedRecoverRefusal =
-    'invalid work_order transition from "claimed" with command "order.recover" (allowed: claim.expire->queued, claim.preempt->queued, claim.release->queued, claim.renew->claimed, order.cancel->cancelled, order.stale->stale, order.timeout->timed_out, request_plan_revision->queued, submit_for_review->submitted, submit_review_verdict->completed, submit_risk_rating->completed, submit_spec->completed, submit_verification->completed)'
   const workOrderRoute = '**/v1/work-orders/*/recover*'
   const redispatchRoute = '**/v1/tasks/*/redispatch*'
-  // Each command a card choice applies, a source state core refuses it from
-  // (internal/core/lifecycle.go), the card sentence, and whether the
-  // refusal lists allowed transitions. The queued task.recover and the
-  // claimed order.recover rows use the store's exact text above.
-  const transitionRows: [string, string, string, string, boolean][] = [
-    ['task', 'task.recover', 'claiming', 'This task is still being taken in, so Conveyor cannot do this yet.', true],
-    ['task', 'task.recover', 'running', 'This task is already running.', true],
-    ['task', 'task.recover', 'awaiting_human', 'This task is waiting for a decision from a person.', true],
-    ['task', 'task.recover', 'approved', 'This task is approved and waiting to merge.', true],
-    ['task', 'task.recover', 'merged', 'This task is already merged.', false],
-    ['task', 'task.recover', 'closed', 'This task is already closed.', false],
-    ['task', 'task.cancel', 'merged', 'This task is already merged.', false],
-    ['task', 'task.cancel', 'closed', 'This task is already closed.', false],
+  const refusalBody = (code: string, message: string) =>
+    JSON.stringify({
+      error: code,
+      message,
+      unchanged: 'Conveyor did not recover the work order.',
+      next_step: { actor: 'operator', text: 'There is no action to take here. Check the task status.' },
+    })
+  const generic = 'Conveyor refused this choice in the current state of the task. The card now shows that state.'
+  // Each code the card knows, with a message the card has never seen: the
+  // card shows the message as sent, so a changed sentence still reads.
+  const knownCodes: [string, string, string][] = [
+    ['released-diagnostic', 'order_not_recoverable', 'This work order waits in the queue and has not run yet.'],
+    ['released-diagnostic', 'plan_revision_pending', 'The task waits for a decision on its plan revision request.'],
+    ['released-diagnostic', 'order_recovery_changed', 'The work order changed while Conveyor recovered it.'],
+    ['released-diagnostic', 'order_recovery_request_id_missing', 'The recovery request has no request ID.'],
+    ['released-diagnostic', 'order_superseded', 'A newer work order took over this stage of the task.'],
+    ['released-diagnostic', 'merge_gate_reached', 'The task has reached the merge gate.'],
+    ['released-diagnostic', 'invalid_order_stage', 'This work order has a stage that Conveyor does not know.'],
+    ['released-diagnostic', 'plan_gate_passed', 'The task has moved past the plan stage.'],
+    ['released-diagnostic', 'verify_superseded', 'The task has moved past the verify stage.'],
+    ['released-diagnostic', 'implementation_passed_review', 'The task has moved on to review.'],
+    ['released-diagnostic', 'implementation_passed_verify', 'The task has moved on to verify.'],
+    ['released-diagnostic', 'verify_disabled', "The verify stage is off in the task's frozen policy."],
+    ['released-diagnostic', 'verify_not_next', 'The task is no longer at the verify stage.'],
+    ['released-diagnostic', 'verify_head_missing', 'This verify order has no commit to verify.'],
     [
-      'task',
-      'intervention.redirect',
-      'claiming',
-      'This task is still being taken in, so Conveyor cannot do this yet.',
-      true,
+      'released-diagnostic',
+      'verify_head_changed',
+      'This verify order is for a different commit than the one the task must verify.',
     ],
-    ['task', 'intervention.redirect', 'queued', 'This task is already in the queue.', true],
-    ['task', 'intervention.redirect', 'running', 'This task is already running.', true],
-    ['task', 'intervention.redirect', 'approved', 'This task is approved and waiting to merge.', true],
-    ['task', 'intervention.redirect', 'merged', 'This task is already merged.', false],
-    ['task', 'intervention.redirect', 'closed', 'This task is already closed.', false],
-    ['task', 'intervention.redirect', 'parked', 'This task is parked.', true],
-    ['task', 'refresh.review', 'claiming', 'This task is still being taken in, so Conveyor cannot do this yet.', true],
-    ['task', 'refresh.review', 'queued', 'This task is already in the queue.', true],
-    ['task', 'refresh.review', 'running', 'This task is already running.', true],
-    ['task', 'refresh.review', 'awaiting_human', 'This task is waiting for a decision from a person.', true],
-    ['task', 'refresh.review', 'merged', 'This task is already merged.', false],
-    ['task', 'refresh.review', 'closed', 'This task is already closed.', false],
-    ['task', 'refresh.review', 'parked', 'This task is parked.', true],
-    ['task', 'intake.finalize', 'queued', 'This task is already in the queue.', true],
-    ['task', 'intake.finalize', 'running', 'This task is already running.', true],
-    ['task', 'intake.finalize', 'awaiting_human', 'This task is waiting for a decision from a person.', true],
-    ['task', 'intake.finalize', 'approved', 'This task is approved and waiting to merge.', true],
-    ['task', 'intake.finalize', 'merged', 'This task is already merged.', false],
-    ['task', 'intake.finalize', 'closed', 'This task is already closed.', false],
-    ['task', 'intake.finalize', 'parked', 'This task is parked.', true],
-    ['work_order', 'order.recover', 'queued', 'This work order is already in the queue.', true],
-    ['work_order', 'order.recover', 'submitted', 'This work order is already submitted for review.', true],
-    ['work_order', 'order.recover', 'completed', 'This work order is already finished.', false],
-    ['work_order', 'order.recover', 'cancelled', 'This work order was cancelled.', false],
+    ['released-diagnostic', 'plan_revision_unreadable', 'Conveyor cannot read the plan revision request of this task.'],
+    ['released-diagnostic', 'invalid_transition', 'An agent is already working on the work order.'],
+    ['parked', 'task_already_active', 'The task is already running.'],
+    ['parked', 'task_stage_held', 'A work order holds the current stage of the task.'],
+    ['parked', 'task_no_next_stage', 'The task has no next stage to go back to.'],
+    ['parked', 'task_terminal', 'The task is already merged or closed.'],
+    ['parked', 'invalid_transition', 'The task is already in the queue.'],
   ]
   const refusals = [
+    ...knownCodes.map(([task, code, message]) => ({
+      task,
+      route: task === 'parked' ? redispatchRoute : workOrderRoute,
+      body: refusalBody(code, message),
+      reason: message,
+    })),
+    // An unknown code, even with prose an older card matched, reads as the
+    // generic refusal; so does a legacy plain-text refusal, a misleading
+    // transition string, and a malformed body. No message text is read.
     {
       task: 'released-diagnostic',
       route: workOrderRoute,
-      body: `work order ${order} is not released, expired, or retry-suppressed`,
-      reason: 'Conveyor can recover this work order only after it is released, expires, or has its retries paused.',
+      body: refusalBody('order_newly_refused', `work order ${order} is not released, expired, or retry-suppressed`),
+      reason: generic,
     },
-    {
-      task: 'released-diagnostic',
-      route: workOrderRoute,
-      body: `work order ${order} cannot be recovered while task released-diagnostic awaits the pending plan-revision decision; use the plan-revision decision gate`,
-      reason: 'Conveyor cannot recover this work order while the task waits for a plan revision decision.',
-    },
-    {
-      task: 'released-diagnostic',
-      route: workOrderRoute,
-      body: `work order ${order} changed during recovery`,
-      reason: 'The work order changed while Conveyor recovered it.',
-    },
-    {
-      task: 'released-diagnostic',
-      route: workOrderRoute,
-      body: `work order ${order}: resource not found`,
-      reason: 'Conveyor cannot find this work order or task.',
-    },
-    // The recovery guard both store backends run before the state check
-    // (store.WorkOrderRecoveryRefusal), and the rest of the recover route.
     {
       task: 'released-diagnostic',
       route: workOrderRoute,
       body: `work order ${order} was superseded by same-stage successor ${successor}`,
-      reason: 'A newer work order took over this stage.',
+      reason: generic,
     },
     {
-      task: 'released-diagnostic',
-      route: workOrderRoute,
-      body: `work order ${order} cannot be recovered because task released-diagnostic has advanced to review`,
-      reason: 'The task has moved past the stage of this work order, to review.',
-    },
-    {
-      task: 'released-diagnostic',
-      route: workOrderRoute,
-      body: `work order ${order} cannot be recovered because task released-diagnostic has advanced to verify`,
-      reason: 'The task has moved past the stage of this work order, to verify.',
-    },
-    {
-      task: 'released-diagnostic',
-      route: workOrderRoute,
-      body: `work order ${order} cannot be recovered because task released-diagnostic has passed the plan gate`,
-      reason: 'The task has moved past the plan stage of this work order.',
-    },
-    {
-      task: 'released-diagnostic',
-      route: workOrderRoute,
-      body: `verify work order ${order} is superseded`,
-      reason: 'The task has moved past the verify stage of this work order.',
-    },
-    {
-      task: 'released-diagnostic',
-      route: workOrderRoute,
-      body: `work order ${order} cannot be recovered after its task reached the terminal task state`,
-      reason: 'The task is approved, merged, or closed, so this work order cannot be recovered.',
-    },
-    {
-      task: 'released-diagnostic',
-      route: workOrderRoute,
-      body: `work order ${order} cannot be recovered after its task reached the merge gate`,
-      reason: 'The task has reached the merge gate, so this work order cannot be recovered.',
-    },
-    {
-      task: 'released-diagnostic',
-      route: workOrderRoute,
-      body: `work order ${order} cannot be recovered because stage triage is not a work-order stage`,
-      reason: 'This work order has a stage that Conveyor cannot recover.',
-    },
-    {
-      task: 'released-diagnostic',
-      route: workOrderRoute,
-      body: `verify order ${order} cannot be claimed: verify stage is off in task released-diagnostic's frozen policy`,
-      reason: 'The verify stage is off for this task.',
-    },
-    {
-      task: 'released-diagnostic',
-      route: workOrderRoute,
-      body: `verify order ${order} cannot be claimed: task released-diagnostic next_stage is review, not verify`,
-      reason: 'The task is no longer at the verify stage.',
-    },
-    {
-      task: 'released-diagnostic',
-      route: workOrderRoute,
-      body: `verify order ${order} cannot be claimed: the order has no head`,
-      reason: 'This verify order has no commit to verify.',
-    },
-    {
-      task: 'released-diagnostic',
-      route: workOrderRoute,
-      body: `verify order ${order} cannot be claimed: order head ${'a'.repeat(40)} differs from the verify head ${'b'.repeat(40)}`,
-      reason: 'This verify order is for a different commit than the one to verify.',
-    },
-    {
-      task: 'released-diagnostic',
-      route: workOrderRoute,
-      body: 'decode plan-revision request for released-diagnostic: plan-revision gate is unreadable',
-      reason: 'Conveyor cannot read the plan revision request of this task.',
-    },
-    {
-      task: 'released-diagnostic',
-      route: workOrderRoute,
-      body: 'recovery request_id is required',
-      reason: 'The recovery request was incomplete.',
-    },
-    {
-      task: 'released-diagnostic',
-      route: workOrderRoute,
-      body: 'invalid work_order transition from "queued" with command "recover"',
-      reason: 'The current state of this task does not allow this choice.',
+      task: 'parked',
+      route: redispatchRoute,
+      body: 'invalid task transition from "queued" with command "task.recover" (allowed: task.cancel->closed)',
+      reason: generic,
     },
     {
       task: 'parked',
       route: redispatchRoute,
       body: 'task is already active',
-      reason: 'This task is already running, so Conveyor cannot put it back in the queue.',
+      reason: generic,
     },
     {
       task: 'parked',
       route: redispatchRoute,
-      body: 'task stage is held by a work order; redispatch or recover the work order instead',
-      reason: 'A work order holds the stage of this task. Recover that work order instead.',
+      body: '{"error":"task_already_active","message":"The task is already running.",',
+      reason: generic,
     },
+    // A known code without the rest of the shared shape is no refusal.
     {
       task: 'parked',
       route: redispatchRoute,
-      body: 'task is waiting at the plan-revision decision gate; record the plan-revision decision instead',
-      reason: 'This task waits for a plan revision decision.',
-    },
-    {
-      task: 'parked',
-      route: redispatchRoute,
-      body: 'task has no decided next stage; record an explicit review redirect instead',
-      reason: 'This task has no next stage to go back to.',
-    },
-    {
-      task: 'parked',
-      route: redispatchRoute,
-      body: 'invalid task transition from "parked" with command "task.recover"',
-      reason: 'The current state of this task does not allow this choice.',
-    },
-    // The shared decoder drops text that holds an angle bracket, such as a
-    // transition's allowed list; the card classifies the raw response first,
-    // so the condition is still named.
-    {
-      task: 'parked',
-      route: redispatchRoute,
-      body: 'invalid task transition from "parked" with command "task.recover" (allowed: task.cancel->closed)',
-      reason: 'The current state of this task does not allow this choice.',
-    },
-    // A Redispatch that races a parked-to-queued move: the store refuses
-    // task.recover from queued and lists every allowed transition.
-    {
-      task: 'parked',
-      route: redispatchRoute,
-      body: queuedRecoverRefusal,
-      reason: 'This task is already in the queue.',
-    },
-    // Every other source state core refuses each card command from names
-    // that state (round 6).
-    ...transitionRows
-      .filter(([space]) => space === 'task')
-      .map(([space, command, state, reason, allowed]) => ({
-        task: 'parked',
-        route: redispatchRoute,
-        body: `invalid ${space} transition from "${state}" with command "${command}"${allowed ? ' (allowed: task.cancel->closed)' : ''}`,
-        reason,
-      })),
-    {
-      task: 'parked',
-      route: redispatchRoute,
-      body: 'task is already terminal',
-      reason: 'This task is already closed or merged.',
-    },
-    // A refusal with no mapped condition keeps a plain generic reason.
-    {
-      task: 'released-diagnostic',
-      route: workOrderRoute,
-      body: `work order ${order} hit an unlisted refusal`,
-      reason: 'Conveyor refused this choice in the current state of the task. The card now shows that state.',
-    },
-    // Refusals the shared decoder drops on the recover route: a work-order
-    // transition with its allowed list, and a verify head mismatch whose
-    // long order ID and refresh suffix pass 240 characters.
-    {
-      task: 'released-diagnostic',
-      route: workOrderRoute,
-      body: claimedRecoverRefusal,
-      reason: 'An agent is already working on this work order.',
-    },
-    ...transitionRows
-      .filter(([space]) => space === 'work_order')
-      .map(([space, command, state, reason, allowed]) => ({
-        task: 'released-diagnostic',
-        route: workOrderRoute,
-        body: `invalid ${space} transition from "${state}" with command "${command}"${allowed ? ' (allowed: order.cancel->cancelled)' : ''}`,
-        reason,
-      })),
-    {
-      task: 'released-diagnostic',
-      route: workOrderRoute,
-      body: `verify order ${order}-verify-attempt-0000000001 cannot be claimed: order head ${'a'.repeat(40)} differs from the verify head ${'b'.repeat(40)} (the refresh head, because approval_stale is set)`,
-      reason: 'This verify order is for a different commit than the one to verify.',
+      body: JSON.stringify({ error: 'task_already_active', message: 'The task is already running.' }),
+      reason: generic,
     },
     // Failures that are not refusals read by their kind, with no refetch.
     {
@@ -2875,6 +2700,13 @@ test('checkpoint recovery requires and submits operator direction', async ({ pag
       body: 'internal server error',
       status: 500,
       reason: 'Conveyor could not record this choice because of a server error.',
+    },
+    {
+      task: 'released-diagnostic',
+      route: workOrderRoute,
+      body: refusalBody('resource_not_found', 'Conveyor cannot find this.'),
+      status: 404,
+      reason: 'Conveyor cannot find this work order or task.',
     },
     {
       task: 'released-diagnostic',
@@ -2900,7 +2732,11 @@ test('checkpoint recovery requires and submits operator direction', async ({ pag
       posts++
       return refusal.abort
         ? route.abort('failed')
-        : route.fulfill({ status: refusal.status ?? 409, body: `${refusal.body}\n` })
+        : route.fulfill({
+            status: refusal.status ?? 409,
+            contentType: refusal.body.startsWith('{') ? 'application/json' : 'text/plain',
+            body: `${refusal.body}\n`,
+          })
     })
     const refused = !refusal.abort && (refusal.status ?? 409) === 409
     if (loaded !== refusal.task) {
@@ -2949,7 +2785,7 @@ test('checkpoint recovery requires and submits operator direction', async ({ pag
         ? refusal.task
         : refusal === refusals.find((row) => row.task === 'parked')
           ? refusal.task
-          : refusal.body.includes('same-stage successor')
+          : refusal.body.includes('"order_superseded"')
             ? 'successor'
             : ''
     if (shots && shot) {
@@ -2976,7 +2812,8 @@ test('checkpoint recovery requires and submits operator direction', async ({ pag
     tookOver = true
     return route.fulfill({
       status: 409,
-      body: `work order ${order} was superseded by same-stage successor ${successor}\n`,
+      contentType: 'application/json',
+      body: `${refusalBody('order_superseded', 'A newer work order took over this stage of the task.')}\n`,
     })
   })
   await page.route('**/v1/tasks/released-diagnostic/activity*', (route) => {
@@ -3009,7 +2846,7 @@ test('checkpoint recovery requires and submits operator direction', async ({ pag
   const notice = afterBanner.locator('[data-choice-refusal]')
   await expect(notice.locator('p')).toHaveText([
     'Conveyor refused Recover.',
-    'A newer work order took over this stage.',
+    'A newer work order took over this stage of the task.',
   ])
   expect(takeoverPosts).toBe(1)
   await expectNoNextActionOmissions(notice, {
