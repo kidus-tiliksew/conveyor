@@ -453,14 +453,19 @@ func ReviewSeatModelClaimRefusal(order core.WorkOrder, model string, cause error
 	if cause == nil || !errors.Is(cause, ErrReviewSeatModelNotDistinct) {
 		return cause
 	}
+	holds := "The other seats of the round report no model."
+	var typed *reviewSeatModelError
+	if errors.As(cause, &typed) && len(typed.held) > 0 {
+		holds = "The other seats of the round report " + strings.Join(typed.held, ", ") + "."
+	}
 	if strings.TrimSpace(model) == "" {
 		return refusal(cause, RefusalReviewModelMissing,
-			fmt.Sprintf("Review round %d of task %s needs the reported model of each seat, and this claim reports none.", order.ReviewRound, order.TaskID),
+			fmt.Sprintf("Review round %d of task %s needs the reported model of each seat, and this claim reports none. %s", order.ReviewRound, order.TaskID, holds),
 			OpClaim.Unchanged(),
 			agentStep("Claim review seat "+order.ID+" again with model set to the model that runs the session.", orderTool(OpClaim, order.ID)))
 	}
 	return refusal(cause, RefusalReviewSeatModelNotDistinct,
-		fmt.Sprintf("Another seat of review round %d of task %s already reports model %s.", order.ReviewRound, order.TaskID, strings.TrimSpace(model)),
+		fmt.Sprintf("Model %s repeats the model of another seat of review round %d of task %s. %s", strings.TrimSpace(model), order.ReviewRound, order.TaskID, holds),
 		OpClaim.Unchanged(),
 		takeStep(core.RefusalAnyAgent, order.ID, "An agent that runs on a different model can claim review seat "+order.ID+"."))
 }

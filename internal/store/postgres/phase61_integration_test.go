@@ -352,7 +352,7 @@ func TestPhase61BlueprintAndTransactionalDependencyGateIntegration(t *testing.T)
 	if _, err = storetest.For(st).CreateStageWorkOrder(ctx, job, order); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = storetest.For(st).ClaimWorkOrder(ctx, order.ID, core.WorkOrderClaim{SessionID: "blocked", ClientToken: "secret"}); err == nil || !strings.Contains(err.Error(), bySub["SUB-1"].ID) {
+	if _, err = storetest.For(st).ClaimWorkOrder(ctx, order.ID, core.WorkOrderClaim{SessionID: "blocked", ClientToken: "secret"}); err == nil || store.RefusalCode(err) != store.RefusalDependenciesUnmerged || !strings.Contains(store.RefusalCauseText(err), bySub["SUB-1"].ID) {
 		t.Fatalf("transactional blocked claim error=%v", err)
 	}
 	if blocked, getErr := st.GetWorkOrder(ctx, order.ID); getErr != nil || blocked.QueueBlockedAt.IsZero() ||
