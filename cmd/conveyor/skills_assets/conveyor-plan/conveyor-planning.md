@@ -305,6 +305,9 @@ factory revisions (AC-4.8).
 
 Prose + exactly one `conveyor:requirements` fence.
 The first non-blank line must be a non-empty `# <title>` heading, and lines beginning with `REQ-n:` or `AC-n.m:` or a YAML `- id: REQ-`/`- id: AC-` item must stay inside that fence; inline identifier citations remain legal.
+After the title, open with a few plain sentences that say what the requirement
+is for. Put them before any technical detail, because a person reads and
+confirms the document (DEC-186(8)).
 
 Statement schema:
 
@@ -344,6 +347,10 @@ Statement schema:
   edge; never add one by posting outside push.
 
 ## System Design (normative mechanism)
+
+After the title, open with a few plain sentences that say what the document is
+for. Put them before any technical detail, because a person reads and confirms
+the document (DEC-186(8)).
 
 Markdown with exactly one `conveyor:governs` fence declaring governed
 paths:
@@ -428,6 +435,9 @@ A component design takes this shape:
 ````markdown
 # <Component title>
 
+<A few plain sentences that say what this component is for, written for the
+person who confirms the document.>
+
 Domain component. Implements `req-<capability>` REQ-1, REQ-2 (AC-2.1, AC-2.3);
 `req-<other>` REQ-4. Follows DEC-<n>.
 
@@ -471,6 +481,9 @@ A feature design takes this shape:
 ````markdown
 # <Feature title>
 
+<A few plain sentences that say what this change is for, written for the person
+who confirms the document.>
+
 Implements `req-<capability>` REQ-1. Follows DEC-<n>.
 
 ## Change
@@ -488,29 +501,34 @@ Implements `req-<capability>` REQ-1. Follows DEC-<n>.
 ```
 ````
 
-The opening line lists the document-qualified REQ/AC identifiers that are current
+The line after the purpose sentences lists the document-qualified REQ/AC identifiers that are current
 at proposal time, and the boundary names the owner of every neighbouring concern
 the invariants touch.
 
 ## Decisions (DEC-n)
 
 Propose when deliberation settles an enforceable posture with real
-rejected alternatives — extraction, not description. Shape:
+rejected alternatives — extraction, not description. The statement opens with
+one sentence that says what is decided. A statement with more than one rule
+continues as a numbered list with one rule in each item (DEC-186(8)). Shape:
 
 ```json
-{"statement": "<the posture, one enforceable sentence>",
+{"statement": "The installer protects your files.\n\n1. It leaves files you wrote alone.\n2. It reports each file it skips.",
  "context": "<what was deliberated and why this holds>",
  "alternatives_rejected": "<what was considered and why not>",
  "supersedes": ""}
 ```
 
+The example shows the form of a statement, not a product rule.
+
 - A decision item has no DEC-n: push chooses one above the highest DEC-n
   that `GET /v1/decisions` lists and records it before posting. Set
   `supersedes` only against a currently **confirmed** decision — list first
   (`GET /v1/decisions`).
-- Number the clauses of a multi-part decision, "(1) … (2) …", so a document
-  can cite one clause as DEC-n(k). Word every clause to match what the code
-  does; fixing a misstated clause takes a successor decision.
+- Number the rules of a multi-part decision as a numbered list, one rule in
+  each item, so a document can cite one clause as DEC-n(k). Word every clause
+  to match what the code does; fixing a misstated clause takes a successor
+  decision.
 - `supersedes` names exactly one decision, and only one confirmed decision
   can supersede a given one. Consolidating two decisions therefore takes one
   successor for each.

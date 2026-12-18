@@ -62,6 +62,10 @@ cumulative `tokens_in` and `tokens_out`. Add `cache_read_tokens`,
 an unknown value. The same session can still report after the rating, also with
 `conveyor order report-usage`. Missing usage never blocks a rating (DEC-1).
 
+For people, explain factory terms outside the profile's list for people in the same sentence.
+Put each identifier after its meaning in the same sentence.
+Give the product or code choice, then each answer's effect, then the gate.
+
 Timeline text:
 
 - Open every progress message and release reason with a plain sentence. It

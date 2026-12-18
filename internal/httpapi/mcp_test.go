@@ -2740,9 +2740,10 @@ func TestMCPExactReviewSeatsArguments(t *testing.T) {
 	}
 }
 
-// The release schema states the decision request's rune limit and asks for
-// confirmed citation versions (component-mcp-protocol; req-260820-394cac REQ-1,
-// AC-2.6).
+// The release schema states the decision request's rune limit, its fixed
+// reason condition, and the first-sentence and person-text guidance, and asks
+// for confirmed citation versions (component-mcp-protocol; req-260820-394cac
+// REQ-1, AC-2.6; req-readable-agent-text AC-1.2, AC-2.1 to AC-2.3).
 func TestMCPReleaseSchemaStatesCheckpointContract(t *testing.T) {
 	properties := func(tool map[string]any) map[string]any {
 		return tool["inputSchema"].(map[string]any)["properties"].(map[string]any)
@@ -2757,6 +2758,14 @@ func TestMCPReleaseSchemaStatesCheckpointContract(t *testing.T) {
 			description, _ := request["description"].(string)
 			if request["type"] != "string" || request["maxLength"] != core.WorkOrderDecisionRequestLimit || core.WorkOrderDecisionRequestLimit != 1024 || !strings.Contains(description, "1024") {
 				t.Fatalf("decision_request schema = %+v", request)
+			}
+			if want := "The operator-facing decision or act needed, at most 1024 Unicode characters (runes). Required when reason is `operator checkpoint reached`. " + timelineFirstSentenceGuidance + " " + personTextGuidance; description != want {
+				t.Fatalf("decision_request description = %q, want %q", description, want)
+			}
+			for _, fragment := range personTextFragments {
+				if !strings.Contains(description, fragment) {
+					t.Fatalf("decision_request description is missing %q", fragment)
+				}
 			}
 			citation := checkpoint["citations"].(map[string]any)["items"].(map[string]any)["properties"].(map[string]any)
 			version := citation["cited_version"].(map[string]any)
@@ -3134,19 +3143,32 @@ func TestClaimSessionCheckReadsNoWorkspaceOrders(t *testing.T) {
 	})
 }
 
+// personTextFragments are the three person-text rules every timeline field
+// and the checkpoint question publish (req-readable-agent-text AC-2.1 to
+// AC-2.3; DEC-186(2), (3), (5)).
+var personTextFragments = []string{
+	"For people, explain factory terms outside the profile's list for people in the same sentence.",
+	"Put each identifier after its meaning in the same sentence.",
+	"Give the product or code choice, then each answer's effect, then the gate.",
+}
+
 // Every MCP field that carries timeline text publishes the first-sentence
-// rules in one sentence under 40 words. The field stays a string with no new
-// validation, and each tool's required fields stay as they were
-// (req-readable-agent-text AC-1.2 to AC-1.4; DEC-126(4)).
+// rules in one sentence under 40 words, followed by the three person-text
+// rules. The field stays a string with no new validation, and each tool's
+// required fields stay as they were (req-readable-agent-text AC-1.2 to AC-1.4,
+// AC-2.1 to AC-2.3; DEC-126(4)).
 func TestMCPTimelineFieldsPublishFirstSentenceRules(t *testing.T) {
 	t.Parallel()
-	if words := len(strings.Fields(timelineTextFieldGuidance)); words >= 40 {
-		t.Fatalf("timeline field guidance has %d words, want under 40", words)
+	if words := len(strings.Fields(timelineFirstSentenceGuidance)); words >= 40 {
+		t.Fatalf("first-sentence guidance has %d words, want under 40", words)
 	}
 	for _, fragment := range []string{"first sentence", "plain language", "what happened and what happens next", "work-order or session ID", "file path", "migration number", "commit SHA", "REQ-n, AC-n.m, or DEC-n ID", "later sentences"} {
-		if !strings.Contains(timelineTextFieldGuidance, fragment) {
-			t.Fatalf("timeline field guidance is missing %q", fragment)
+		if !strings.Contains(timelineFirstSentenceGuidance, fragment) {
+			t.Fatalf("first-sentence guidance is missing %q", fragment)
 		}
+	}
+	if want := timelineFirstSentenceGuidance + " " + strings.Join(personTextFragments, " "); timelineTextFieldGuidance != want {
+		t.Fatalf("timeline field guidance = %q, want %q", timelineTextFieldGuidance, want)
 	}
 	type field struct {
 		name     string
@@ -3169,6 +3191,15 @@ func TestMCPTimelineFieldsPublishFirstSentenceRules(t *testing.T) {
 		property, _ := schema["properties"].(map[string]any)[want.name].(map[string]any)
 		if len(property) != 2 || property["type"] != "string" || property["description"] != timelineTextFieldGuidance {
 			t.Errorf("%s %s schema = %+v", name, want.name, property)
+		}
+		description, _ := property["description"].(string)
+		if !strings.HasPrefix(description, timelineFirstSentenceGuidance+" ") {
+			t.Errorf("%s %s description does not open with the first-sentence guidance: %q", name, want.name, description)
+		}
+		for _, fragment := range personTextFragments {
+			if !strings.Contains(description, fragment) {
+				t.Errorf("%s %s description is missing %q", name, want.name, fragment)
+			}
 		}
 		if want.required != nil && !reflect.DeepEqual(schema["required"], want.required) {
 			t.Errorf("%s required = %v, want %v", name, schema["required"], want.required)

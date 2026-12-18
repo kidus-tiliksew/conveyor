@@ -161,6 +161,10 @@ Finalize a requirement only when the operator's stated intent is sufficiently
 specific. It creates an unconfirmed version. Use a delivery bundle—not a
 blueprint or decomposition—to propose task fan-out.
 
+For people, explain factory terms outside the profile's list for people in the same sentence.
+Put each identifier after its meaning in the same sentence.
+Give the product or code choice, then each answer's effect, then the gate.
+
 Timeline text:
 
 - Open each `response_text` with a plain sentence. It states what you did and
@@ -173,8 +177,7 @@ Timeline text:
   verbs, one instruction per sentence, no semicolons or contractions, and one
   name per item. The `conveyor-plain-english` skill holds the full profile when
   installed.
-- Do not apply this profile to the documents, decisions, task bodies, or
-  bundles you draft. The prose discipline above governs them.
+- Apply the profile as advice to new or changed requirements, System Design documents, decisions and proposal notes. Keep task bodies and reference documents exempt.
 
 Every new session declares a goal artifact — `requirement`, `system_design`, `bundle`, or `open`
 — stated with the conversation context below. A `requirement` goal accepts only
