@@ -1390,7 +1390,7 @@ func TestSubmittedOwnerObservationAndTelemetryAreLeaseExempt(t *testing.T) {
 }
 
 func TestSubmitPlanUsesPlanLifecycle(t *testing.T) {
-	plan := pipeline.StructuredPlan{Markdown: "## Approach\nReuse it.\n\n## Files touched\n- internal/workorder/service.go\n\n## Ordering\n1. Submit.\n\n## Risks\n- Drift.\n\n## Done criteria\n- The plan is gated.", Decomposition: []pipeline.DecompositionItem{}}
+	plan := pipeline.StructuredPlan{Markdown: "## What changes\nAn approver sees the plan before work starts.\n\n## Approach\nReuse it.\n\n## Files touched\n- internal/workorder/service.go\n\n## Ordering\n1. Submit.\n\n## Risks\n- Drift.\n\n## Done criteria\n- The plan is gated.", Decomposition: []pipeline.DecompositionItem{}}
 	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
 	st := store.NewMemory()
 	task := core.Task{ID: "plan-submit", Workspace: "demo", Repo: "api", PolicyVersion: 1, SpecApproval: true, State: core.TaskRunning, NextStage: core.StageSpec, CreatedAt: time.Now()}
@@ -1414,6 +1414,19 @@ func TestSubmitPlanUsesPlanLifecycle(t *testing.T) {
 	claimed, _ := st.GetWorkOrder(ctx, job.ID)
 	if invalidErr == nil || !strings.Contains(invalidErr.Error(), "done criteria heading") || claimed.State != core.WorkOrderClaimed {
 		t.Fatalf("invalid plan error=%v order=%+v", invalidErr, claimed)
+	}
+	// A new plan without the opening What changes section is refused by
+	// name, records no version, and keeps the claim live, so the corrected
+	// plan below is accepted under the same claim
+	// (req-readable-agent-text AC-2.4; DEC-186(6)).
+	noOpening := pipeline.StructuredPlan{Markdown: strings.Replace(plan.Markdown, "## What changes\nAn approver sees the plan before work starts.\n\n", "", 1), Decomposition: []pipeline.DecompositionItem{}}
+	_, invalidErr = service.SubmitPlan(ctx, job.ID, "plan-session", noOpening)
+	claimed, _ = st.GetWorkOrder(ctx, job.ID)
+	if invalidErr == nil || !strings.Contains(invalidErr.Error(), "What changes") || claimed.State != core.WorkOrderClaimed || claimed.SessionID != "plan-session" {
+		t.Fatalf("plan without What changes error=%v order=%+v", invalidErr, claimed)
+	}
+	if _, recorded, latestErr := st.GetLatestSpecVersion(ctx, task.ID); latestErr != nil || recorded {
+		t.Fatalf("refused plan recorded a version: recorded=%t err=%v", recorded, latestErr)
 	}
 	var err error
 	_, err = service.SubmitPlan(ctx, job.ID, "plan-session", plan)

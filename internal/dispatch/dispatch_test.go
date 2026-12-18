@@ -1108,7 +1108,7 @@ func TestPlanSubmissionPreservesSpecGateLifecycleSequences(t *testing.T) {
 				d := New(st, &config.Config{Workspace: "demo", Repos: []config.Repo{{Name: "api"}}}, nil)
 				var err error
 				if plan {
-					_, err = d.ApplyExternalPlan(ctx, task, job, pipeline.StructuredPlan{Markdown: "## Approach\nReuse lifecycle.\n\n## Files touched\n- internal/dispatch/dispatch.go\n\n## Ordering\n1. Submit.\n\n## Risks\n- Drift.\n\n## Done criteria\n- Events match.", Decomposition: []pipeline.DecompositionItem{}}, "codex", "gpt")
+					_, err = d.ApplyExternalPlan(ctx, task, job, pipeline.StructuredPlan{Markdown: "## What changes\nPlan events match spec events.\n\n## Approach\nReuse lifecycle.\n\n## Files touched\n- internal/dispatch/dispatch.go\n\n## Ordering\n1. Submit.\n\n## Risks\n- Drift.\n\n## Done criteria\n- Events match.", Decomposition: []pipeline.DecompositionItem{}}, "codex", "gpt")
 				} else {
 					legacy, parseErr := pipeline.RenderStructuredSpec(`{"markdown":"## Intent\nReuse lifecycle.\n\n## Non-goals\nNone.","acceptance":[{"id":"AC-1","criterion":"Events match","verify":"test"}],"decomposition":[]}`)
 					if parseErr != nil {
@@ -1150,7 +1150,7 @@ func TestPlanSubmissionPreservesSpecGateLifecycleSequences(t *testing.T) {
 	}
 }
 
-const planReviewSeatsMarkdown = "## Approach\nPlan the panel.\n\n## Files touched\n- internal/dispatch/dispatch.go\n\n## Ordering\n1. Submit.\n\n## Risks\n- Loss.\n\n## Done criteria\n- The planned count reaches review."
+const planReviewSeatsMarkdown = "## What changes\nA plan can ask for more review seats.\n\n## Approach\nPlan the panel.\n\n## Files touched\n- internal/dispatch/dispatch.go\n\n## Ordering\n1. Submit.\n\n## Risks\n- Loss.\n\n## Done criteria\n- The planned count reaches review."
 
 // newPlanReviewSeatsTask creates a plan-stage task with a frozen panel of
 // minimum seats and its spec job.
@@ -1590,7 +1590,7 @@ func TestSpecStructuredValidationFeedsPreciseErrorIntoRetry(t *testing.T) {
 
 func structuredSpecOutput(markdown, criterion, ref string) string {
 	value := map[string]any{
-		"markdown":      "## Approach\n" + markdown + "\n\n## Files touched\n- internal/example.go\n\n## Ordering\n1. Implement safely.\n\n## Risks\n- Preserve lifecycle semantics.\n\n## Done criteria\n- Repository checks pass.",
+		"markdown":      "## What changes\nThe task gets a plan.\n\n## Approach\n" + markdown + "\n\n## Files touched\n- internal/example.go\n\n## Ordering\n1. Implement safely.\n\n## Risks\n- Preserve lifecycle semantics.\n\n## Done criteria\n- Repository checks pass.",
 		"decomposition": []any{},
 	}
 	encoded, _ := json.Marshal(value)

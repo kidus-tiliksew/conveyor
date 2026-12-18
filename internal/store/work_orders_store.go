@@ -2287,7 +2287,28 @@ func (m *memory) claimWorkOrderLocked(ctx context.Context, lifecycleLease taskop
 			return core.WorkOrder{}, DependenciesUnmergedRefusal(order, fmt.Errorf("task %s is blocked by unmerged dependencies: %s", order.TaskID, strings.Join(blockingTaskIDs, ", ")))
 		}
 	}
-	if order.Stage == core.StageReview || order.Stage == core.StageVerify {
+	if task := m.tasks[order.TaskID]; ReviewSeatTakesVerifiedPins(task, order) {
+		// A review seat of a task whose verify stage is on takes the pins of
+		// the sealed context its round names at its first claim, and keeps
+		// them after. The claim's own snapshots are never read
+		// (DEC-185(4); feature-stops-clear-themselves change 4).
+		if ReviewSeatFirstPin(order) {
+			vc, err := VerifiedReviewSeatContext(task, order, m.verificationRowsLocked(task.Workspace, order.TaskID, VerificationReviewPinTables))
+			if err != nil {
+				return core.WorkOrder{}, err
+			}
+			source, ok := m.workOrders[vc.WorkOrderID]
+			if !ok {
+				return core.WorkOrder{}, VerifiedReviewSeatSourceMissing(order)
+			}
+			requirements, governance, err := VerifiedReviewSeatPins(task, order, vc, source)
+			if err != nil {
+				return core.WorkOrder{}, err
+			}
+			order.ServedRequirementSnapshot, order.GovernanceSnapshot = requirements, governance
+			m.persistGovernanceSnapshotLocked(&order)
+		}
+	} else if order.Stage == core.StageReview || order.Stage == core.StageVerify {
 		repin := VerifyClaimRepinsAuthority(order, m.verificationRowsLocked(m.tasks[order.TaskID].Workspace, order.TaskID, VerificationRepinTables))
 		if (order.ServedRequirementSnapshot == nil || repin) && claim.Requirements != nil {
 			order.ServedRequirementSnapshot = append([]core.ServedRequirementContext{}, claim.Requirements...)

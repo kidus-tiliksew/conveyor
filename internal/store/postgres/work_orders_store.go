@@ -393,6 +393,31 @@ func (s *Store) CreateWorkOrderCommand(ctx context.Context, lease taskops.TaskLe
 	})
 }
 
+// verifiedReviewSeatPinsTx reads, in the claim transaction, the sealed
+// context a review seat names and the verify order that sealed it, and returns
+// that order's snapshots for the seat's first claim. It reads only the task's
+// verification_contexts rows. A read error or a refused source rolls back the
+// claim before any claim write (DEC-185(4); feature-stops-clear-themselves
+// change 4).
+func verifiedReviewSeatPinsTx(ctx context.Context, tx pgx.Tx, q *db.Queries, task core.Task, seat core.WorkOrder) ([]core.ServedRequirementContext, *core.GovernanceSnapshot, error) {
+	records, err := q.ListVerificationRecords(ctx, workspace(ctx), seat.TaskID, store.VerificationReviewPinTables)
+	if err != nil {
+		return nil, nil, err
+	}
+	vc, err := store.VerifiedReviewSeatContext(task, seat, verificationRows(records))
+	if err != nil {
+		return nil, nil, err
+	}
+	source, err := scanWorkOrder(tx.QueryRow(ctx, "SELECT "+workOrderColumns+" FROM work_orders WHERE workspace_id=$1 AND task_id=$2 AND id=$3", workspace(ctx), seat.TaskID, vc.WorkOrderID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil, store.VerifiedReviewSeatSourceMissing(seat)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	return store.VerifiedReviewSeatPins(task, seat, vc, source)
+}
+
 // reviewVerificationContextIDTx reads the sealed context a review round
 // reviews, as store.ReviewVerificationContextID selects it: the completed
 // verify order at the verify head carrying a context, updated last. It is
@@ -1662,7 +1687,21 @@ func (s *Store) ClaimWorkOrderCommand(ctx context.Context, lifecycleLease taskop
 		}
 		repin = store.VerifyClaimRepinsAuthority(order, verificationRows(records))
 	}
-	store.PinClaimGovernance(&order, claim.Governance, repin)
+	// claimRequirements feeds the UPDATE below. A review seat of a task whose
+	// verify stage is on takes the pins of the sealed context its round names
+	// at its first claim, and keeps them after; the claim's own snapshots are
+	// never read (DEC-185(4); feature-stops-clear-themselves change 4).
+	claimRequirements, claimGovernance := claim.Requirements, claim.Governance
+	if store.ReviewSeatTakesVerifiedPins(task, order) {
+		claimRequirements, claimGovernance = nil, nil
+		if store.ReviewSeatFirstPin(order) {
+			claimRequirements, claimGovernance, err = verifiedReviewSeatPinsTx(ctx, tx, s.queries.WithTx(tx), task, order)
+			if err != nil {
+				return core.WorkOrder{}, err
+			}
+		}
+	}
+	store.PinClaimGovernance(&order, claimGovernance, repin)
 	// Only a Companion claim stores the claim attribution; a claim by a
 	// person stores NULL in all three columns, also when OwnerUserID names
 	// that person (component-companions; component-work-orders).
@@ -1673,7 +1712,7 @@ func (s *Store) ClaimWorkOrderCommand(ctx context.Context, lifecycleLease taskop
 	}
 	row := tx.QueryRow(ctx, "UPDATE work_orders SET state='claimed', claimant_id=$1, session_id=$2, attempt_id=$3, client_token_hash=$4, agent=$5, model=$6, worker_id=$7, lease_expires_at=$8, execution_started_at=$9, execution_deadline=$10, model_enforcement=$11, updated_at=$12, served_requirement_snapshot=CASE WHEN $17 AND $13::jsonb IS NOT NULL THEN $13::jsonb ELSE COALESCE(served_requirement_snapshot,$13::jsonb) END, governance_snapshot_digest=COALESCE($14, governance_snapshot_digest), companion_id=NULLIF($18,''), owner_user_id=NULLIF($19,''), agent_handle=NULLIF($20,'') WHERE workspace_id=$15 AND id=$16 RETURNING "+workOrderColumns,
 		claim.ClaimantID, claim.SessionID, attemptID, hash, claim.Agent, claim.Model, "", expires,
-		executionStarted, nullableTimeValue(executionDeadline), order.ModelEnforcement, now, servedRequirementSnapshotJSON(claim.Requirements), digest, workspace(ctx), id, repin,
+		executionStarted, nullableTimeValue(executionDeadline), order.ModelEnforcement, now, servedRequirementSnapshotJSON(claimRequirements), digest, workspace(ctx), id, repin,
 		companionID, companionOwner, companionHandle)
 	order, err = scanWorkOrder(row)
 	if err != nil {

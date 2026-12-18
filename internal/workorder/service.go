@@ -543,14 +543,20 @@ func (s *Service) claim(ctx context.Context, id string, claim core.WorkOrderClai
 	// unless a verification record binds the order's existing pins
 	// (store.VerifyClaimRepinsAuthority; component-work-orders, Claim admission).
 	liveVerify := order.Stage == core.StageVerify
-	if (order.Stage == core.StageReview || order.Stage == core.StageVerify) && (order.ServedRequirementSnapshot == nil || liveVerify) {
+	// A review seat of a task whose verify stage is on takes the pins of the
+	// sealed context its round names, so the claim reads no live authority
+	// for it. The store decides from the stored task and seat and ignores
+	// any snapshot a caller sends (DEC-185(4); feature-stops-clear-themselves
+	// change 4).
+	verifiedSeat := store.ReviewSeatTakesVerifiedPins(task, order)
+	if !verifiedSeat && (order.Stage == core.StageReview || order.Stage == core.StageVerify) && (order.ServedRequirementSnapshot == nil || liveVerify) {
 		servedAuthority, resolveErr := store.ServedRequirementsForTask(ctx, s.Store, order.TaskID, config.ServedRequirementAuthorityNodes(cfg))
 		if resolveErr != nil {
 			return core.WorkOrder{}, fmt.Errorf("pin served requirements for review claim: %w", resolveErr)
 		}
 		claim.Requirements = append([]core.ServedRequirementContext{}, servedAuthority.Requirements...)
 	}
-	if order.Stage == core.StageReview || order.Stage == core.StageVerify {
+	if !verifiedSeat && (order.Stage == core.StageReview || order.Stage == core.StageVerify) {
 		task, getErr := s.Store.GetTask(ctx, order.TaskID)
 		if getErr != nil {
 			return core.WorkOrder{}, getErr

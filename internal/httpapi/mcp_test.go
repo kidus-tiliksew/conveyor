@@ -23,6 +23,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/dispatch"
+	"github.com/kidus-tiliksew/conveyor/internal/pipeline"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/store/storetest"
 	"github.com/kidus-tiliksew/conveyor/internal/taskops"
@@ -1138,7 +1139,7 @@ func TestMCPClaimantBoundToolsRejectForeignUsers(t *testing.T) {
 					"workspace_id": "demo", "work_order_id": orderID, "session_id": "victim-session", "head_sha": "named-head",
 					"message": "progress", "tokens_in": 1.0, "tokens_out": 1.0, "cost_usd": 0.0,
 					"transcript":    "redacted",
-					"markdown":      "## Approach\nUse the approved path.\n\n## Files touched\n- internal/httpapi/mcp.go\n\n## Ordering\n1. Implement.\n\n## Risks\n- Drift.\n\n## Done criteria\n- The change is tested.",
+					"markdown":      "## What changes\nThe approved path stays in use.\n\n## Approach\nUse the approved path.\n\n## Files touched\n- internal/httpapi/mcp.go\n\n## Ordering\n1. Implement.\n\n## Risks\n- Drift.\n\n## Done criteria\n- The change is tested.",
 					"decomposition": []any{}, "timeout_seconds": 0.001,
 					"verdict": "changes_requested", "reason_code": "tests", "summary": "claimant admission succeeds", "feedback": "add coverage",
 					"findings":               []any{map[string]any{"severity": "p2", "problem": "missing coverage", "requested_fix": "add coverage"}},
@@ -1695,7 +1696,7 @@ func TestMCPClaimedPlanSubmissionStillUsesSpecLifecycle(t *testing.T) {
 	if _, err := server.callMCPTool(request, "claim_work_order", claimArgs); err != nil {
 		t.Fatal(err)
 	}
-	markdown := "## Approach\nReuse it.\n\n## Files touched\n- internal/httpapi/mcp.go\n\n## Ordering\n1. Submit.\n\n## Risks\n- Drift.\n\n## Done criteria\n- The plan is gated."
+	markdown := "## What changes\nAn approver sees the plan before work starts.\n\n## Approach\nReuse it.\n\n## Files touched\n- internal/httpapi/mcp.go\n\n## Ordering\n1. Submit.\n\n## Risks\n- Drift.\n\n## Done criteria\n- The plan is gated."
 	if _, err := server.callMCPTool(request, "submit_plan", map[string]any{
 		"workspace_id": "demo", "work_order_id": job.ID, "session_id": "plan-session", "markdown": markdown, "decomposition": []any{},
 	}); err != nil {
@@ -1741,7 +1742,7 @@ func TestMCPSubmitPlanReviewSeatsSchema(t *testing.T) {
 	if required, _ := schema["required"].([]string); !slices.Equal(required, []string{"work_order_id", "session_id", "markdown", "decomposition"}) {
 		t.Fatalf("submit_plan required=%v", required)
 	}
-	if description, _ := tool["description"].(string); !strings.Contains(description, "review_seats_below_minimum") || !strings.Contains(description, "leave the order claimed") {
+	if description, _ := tool["description"].(string); !strings.Contains(description, "review_seats_below_minimum") || !strings.Contains(description, "leave the order claimed") || !strings.Contains(description, "Open it with a What changes section") {
 		t.Fatalf("submit_plan description=%q", description)
 	}
 	if _, err := json.Marshal(tool); err != nil {
@@ -1775,6 +1776,19 @@ func TestMCPPlanStateToolSchemas(t *testing.T) {
 	if text, _ := plan["description"].(string); !strings.Contains(text, "base_commit is your checkout's HEAD") || !strings.Contains(text, "record no plan version") || !strings.Contains(text, "waits for a person's approval") {
 		t.Fatalf("submit_plan description=%q", text)
 	}
+	// Both plan-carrying tools name the opening What changes section, and
+	// the submit_plan Markdown example passes the new-plan rules
+	// (req-readable-agent-text AC-2.4).
+	if text, _ := tools["create_task"]["description"].(string); !strings.Contains(text, "opens with a What changes section and has Approach, Files touched, Ordering, Risks, and Done criteria headings") {
+		t.Fatalf("create_task description=%q", text)
+	}
+	markdown, _ := properties["markdown"].(map[string]any)
+	example, _ := markdown["description"].(string)
+	example, isExample := strings.CutPrefix(example, "Example: ")
+	example = strings.ReplaceAll(example, `\n`, "\n")
+	if _, err := pipeline.ParsePlan(example, nil); !isExample || !strings.HasPrefix(example, "## What changes\n") || err != nil {
+		t.Fatalf("submit_plan markdown example=%q err=%v", example, err)
+	}
 	revision, _ := tools["request_plan_revision"]["description"].(string)
 	for _, want := range []string{"revise the approved execution plan", "no plan required", "asks that the task be planned", "planning needed"} {
 		if !strings.Contains(revision, want) {
@@ -1790,7 +1804,7 @@ func TestMCPPlanStateToolSchemas(t *testing.T) {
 // component-work-orders invariant 56).
 func TestMCPSubmitPlanBaseCommit(t *testing.T) {
 	t.Parallel()
-	markdown := "## Approach\nPlan it.\n\n## Files touched\n- internal/httpapi/mcp.go\n\n## Ordering\n1. Submit.\n\n## Risks\n- Drift.\n\n## Done criteria\n- The base commit persists."
+	markdown := "## What changes\nThe plan keeps its base commit.\n\n## Approach\nPlan it.\n\n## Files touched\n- internal/httpapi/mcp.go\n\n## Ordering\n1. Submit.\n\n## Risks\n- Drift.\n\n## Done criteria\n- The base commit persists."
 	const commit = "0123456789abcdef0123456789abcdef01234567"
 	for _, tc := range []struct {
 		name  string
@@ -1884,7 +1898,7 @@ func TestMCPSubmitPlanBaseCommit(t *testing.T) {
 // stores the accepted count (req-review-gates-evidence AC-2.8;
 // feature-review-seat-minimum RS-3).
 func TestMCPSubmitPlanReviewSeats(t *testing.T) {
-	markdown := "## Approach\nPlan seats.\n\n## Files touched\n- internal/httpapi/mcp.go\n\n## Ordering\n1. Submit.\n\n## Risks\n- Loss.\n\n## Done criteria\n- The count persists."
+	markdown := "## What changes\nA plan can ask for more review seats.\n\n## Approach\nPlan seats.\n\n## Files touched\n- internal/httpapi/mcp.go\n\n## Ordering\n1. Submit.\n\n## Risks\n- Loss.\n\n## Done criteria\n- The count persists."
 	setup := func(t *testing.T, id string) (context.Context, store.Store, *Server, *http.Request, string) {
 		t.Helper()
 		ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")

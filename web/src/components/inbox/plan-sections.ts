@@ -3,32 +3,58 @@
 // (req-operator-next-action AC-2.3).
 export const planHeadings = ['Approach', 'Files touched', 'Ordering', 'Risks', 'Done criteria'] as const
 
-export type PlanHeading = (typeof planHeadings)[number]
+// The section that opens a plan for the person who approves it. A plan
+// submitted after the rule opens with it, and an older plan has none, so it is
+// optional here (req-readable-agent-text AC-2.4).
+export const whatChangesHeading = 'What changes'
 
-export interface PlanSections {
-  // Text before the first required heading, shown above the sections.
-  preamble: string
-  sections: Record<PlanHeading, string>
+export type PlanHeading = (typeof planHeadings)[number] | typeof whatChangesHeading
+
+export interface PlanSection {
+  heading: PlanHeading
+  body: string
 }
 
-// Splits plan markdown at its five required `##` headings without dropping
-// any text: whatever precedes the first required heading is the preamble,
-// and any other heading stays inside the section it falls in. A plan missing
-// any required heading returns null, so the caller renders it whole.
+export interface PlanSections {
+  // Text before the first recognized heading, shown above the sections.
+  preamble: string
+  // What changes first when the plan opens with it, then the five required
+  // sections in the order of planHeadings.
+  sections: PlanSection[]
+}
+
+// Splits plan markdown at its `##` headings without dropping any text:
+// whatever precedes the first recognized heading is the preamble, and any
+// other heading stays inside the section it falls in. What changes is
+// recognized only as the plan's first `##` heading, so a What changes heading
+// later in an older plan stays inside its section. A plan missing any of the
+// five required headings returns null, so the caller renders it whole.
 export function splitPlanSections(markdown: string): PlanSections | null {
   const starts: { heading: PlanHeading; at: number; body: number }[] = []
   const pattern = /^##[ \t]+(.+?)[ \t]*#*[ \t]*$/gm
+  let first = true
   for (let match = pattern.exec(markdown); match; match = pattern.exec(markdown)) {
-    const heading = planHeadings.find((name) => name.toLowerCase() === match?.[1].trim().toLowerCase())
+    const name = match[1].trim().toLowerCase()
+    const heading: PlanHeading | undefined =
+      first && name === whatChangesHeading.toLowerCase()
+        ? whatChangesHeading
+        : planHeadings.find((required) => required.toLowerCase() === name)
+    first = false
     if (heading && !starts.some((start) => start.heading === heading))
       starts.push({ heading, at: match.index, body: match.index + match[0].length })
   }
-  if (starts.length !== planHeadings.length) return null
-  const sections = {} as Record<PlanHeading, string>
+  if (planHeadings.some((required) => !starts.some((start) => start.heading === required))) return null
+  const bodies = new Map<PlanHeading, string>()
   starts.forEach((start, index) => {
-    sections[start.heading] = markdown.slice(start.body, starts[index + 1]?.at ?? markdown.length).trim()
+    bodies.set(start.heading, markdown.slice(start.body, starts[index + 1]?.at ?? markdown.length).trim())
   })
-  return { preamble: markdown.slice(0, starts[0].at).trim(), sections }
+  const order: PlanHeading[] = bodies.has(whatChangesHeading)
+    ? [whatChangesHeading, ...planHeadings]
+    : [...planHeadings]
+  return {
+    preamble: markdown.slice(0, starts[0].at).trim(),
+    sections: order.map((heading) => ({ heading, body: bodies.get(heading) ?? '' })),
+  }
 }
 
 export interface PlanFile {

@@ -55,6 +55,10 @@ risks, and completion rather than repeating the task description.
 
 Required plan shape:
 
+- `## What changes` — the first section, for the person who approves the
+  plan. In plain words, state what users or operators will see that is
+  different, and what stays the same. Write no file path. Explain each
+  identifier in the same sentence. Follow the `conveyor-plain-english` profile.
 - `## Approach` — the implementation strategy.
 - `## Files touched` — concrete paths expected to change.
 - `## Ordering` — the safe implementation sequence and dependencies.
@@ -66,7 +70,7 @@ Populate `submit_plan` like this, replacing every example value:
 
 ```json
 {
-  "markdown": "## Approach\nUse the existing service boundary.\n\n## Files touched\n- internal/example/service.go\n\n## Ordering\n1. Add validation.\n2. Wire the handler.\n\n## Risks\n- Preserve lifecycle events.\n\n## Done criteria\n- Invalid input stays in-band.\n- Repository checks pass.",
+  "markdown": "## What changes\nA person who sends a bad request sees why it was refused. Valid requests work as before.\n\n## Approach\nUse the existing service boundary.\n\n## Files touched\n- internal/example/service.go\n\n## Ordering\n1. Add validation.\n2. Wire the handler.\n\n## Risks\n- Preserve lifecycle events.\n\n## Done criteria\n- Invalid input stays in-band.\n- Repository checks pass.",
   "decomposition": [],
   "base_commit": "0123456789abcdef0123456789abcdef01234567"
 }
