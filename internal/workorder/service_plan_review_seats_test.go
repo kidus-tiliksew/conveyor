@@ -25,7 +25,7 @@ import (
 // approved plan's count is the plan's contribution to the seat floor
 // (req-review-gates-evidence AC-2.8, AC-2.3, AC-2.4; DEC-135).
 
-const planSeatsMarkdown = "## Approach\nPlan the panel.\n\n## Files touched\n- internal/workorder/service.go\n\n## Ordering\n1. Submit.\n\n## Risks\n- Drift.\n\n## Done criteria\n- The planned count persists."
+const planSeatsMarkdown = "## What changes\nA plan can ask for more review seats.\n\n## Approach\nPlan the panel.\n\n## Files touched\n- internal/workorder/service.go\n\n## Ordering\n1. Submit.\n\n## Risks\n- Drift.\n\n## Done criteria\n- The planned count persists."
 
 type planSeatsEnv struct {
 	ctx     context.Context

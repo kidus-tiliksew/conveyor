@@ -331,7 +331,10 @@ function submittedTask(raw: string): Record<string, unknown> {
   if (!match) throw new Error(`no task part in ${raw}`)
   return JSON.parse(match[1]) as Record<string, unknown>
 }
-const intakePlan = '## Approach\nSplit the reader.\n\n## Done criteria\n- The reader is split.'
+// A plan opens with What changes, for the person who approves it
+// (req-readable-agent-text AC-2.4).
+const intakePlan =
+  '## What changes\nThe reader shows each part on its own.\n\n## Approach\nSplit the reader.\n\n## Files touched\n- web/src/reader.ts\n\n## Ordering\n1. Split.\n\n## Risks\n- None.\n\n## Done criteria\n- The reader is split.'
 
 test('an unchanged plan state select opens on the workspace default and sends no plan_state', async ({ page }) => {
   const { submitted } = await mockTaskCreateAPIs(page, { defaultPlanState: 'not_required' })
@@ -423,17 +426,49 @@ test('Approve this plan is hidden without operate_gates', async ({ page }) => {
   expect(submittedTask(submitted())).not.toHaveProperty('plan_approved')
 })
 
+// The server's refusal of a plan without its opening What changes section.
+const whatChangesRefusal =
+  'invalid plan: plan requires a recognizable What changes heading as its first heading: start the plan with "## What changes" and say what will be different when the task is done'
+
 test('a refused plan shows the server message', async ({ page }) => {
   await mockTaskCreateAPIs(page, {
-    createRefusal: { status: 400, message: 'invalid plan: missing Done criteria heading' },
+    createRefusal: { status: 400, message: whatChangesRefusal },
   })
   await page.goto('/w/demo/new')
   const sheet = page.getByRole('dialog', { name: 'New task' })
   await descriptionEditor(page).fill('A plan the server refuses')
-  await sheet.getByRole('textbox', { name: 'Plan' }).fill('## Approach\nOnly an approach.')
+  // The plan field's example starts with the What changes heading.
+  await expect(sheet.getByRole('textbox', { name: 'Plan' })).toHaveAttribute('placeholder', /^## What changes/)
+  await sheet.getByRole('textbox', { name: 'Plan' }).fill(intakePlan.replace(/^## What changes\n.*\n\n/, ''))
   await sheet.getByRole('button', { name: 'Create task' }).click()
-  await expect(sheet.getByText('invalid plan: missing Done criteria heading')).toBeVisible()
+  await expect(sheet.getByText(whatChangesRefusal)).toBeVisible()
   // Nothing was created: the sheet stays open on the same input.
   await expect(sheet).toBeVisible()
   await expect(page).not.toHaveURL(/\/tasks\//)
+})
+
+// Screenshots of the new-task form for the pull request: the Plan field's
+// example and the refusal of a plan without What changes. Set
+// CONVEYOR_VISUAL_CHECK_DIR to a directory outside the checkout to write them.
+// They are never committed.
+const visualCheckDir = process.env.CONVEYOR_VISUAL_CHECK_DIR
+test('the new-task form shows the What changes example and refusal at 375 px and 1280 px', async ({ page }) => {
+  test.skip(!visualCheckDir, 'set CONVEYOR_VISUAL_CHECK_DIR to capture the visual check')
+  await mockTaskCreateAPIs(page, { createRefusal: { status: 400, message: whatChangesRefusal } })
+  for (const width of [375, 1280]) {
+    await page.setViewportSize({ width, height: 1000 })
+    await page.goto('/w/demo/new')
+    const sheet = page.getByRole('dialog', { name: 'New task' })
+    await expect(sheet.getByRole('textbox', { name: 'Plan' })).toHaveAttribute('placeholder', /^## What changes/)
+    await sheet.getByRole('textbox', { name: 'Plan' }).scrollIntoViewIfNeeded()
+    await page.screenshot({ path: `${visualCheckDir}/task-create-plan-${width}.png` })
+    await descriptionEditor(page).fill('A plan the server refuses')
+    await sheet.getByRole('textbox', { name: 'Plan' }).fill(intakePlan.replace(/^## What changes\n.*\n\n/, ''))
+    await sheet.getByRole('button', { name: 'Create task' }).click()
+    await expect(sheet.getByText(whatChangesRefusal)).toBeVisible()
+    await sheet.getByText(whatChangesRefusal).scrollIntoViewIfNeeded()
+    // The long refusal wraps inside the sheet at every width.
+    expect(await sheet.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true)
+    await page.screenshot({ path: `${visualCheckDir}/task-create-refusal-${width}.png` })
+  }
 })

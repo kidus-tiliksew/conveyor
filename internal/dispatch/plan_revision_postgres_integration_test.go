@@ -67,7 +67,7 @@ func TestPostgresPlanRevisionDecisionLoopIntegration(t *testing.T) {
 	if err != nil || orderContext.PlanRevision == nil || orderContext.PlanRevision.ContestedPlanVersion != 1 || orderContext.PlanRevision.PriorWorkOrderID != contested.ID {
 		t.Fatalf("plan context=%+v err=%v", orderContext.PlanRevision, err)
 	}
-	revised := pipeline.StructuredPlan{Markdown: "## Approach\nRevise the adapter.\n\n## Files touched\n- internal/dispatch/dispatch.go\n\n## Ordering\n1. Preserve compatibility.\n\n## Risks\n- Drift.\n\n## Done criteria\n- The revised adapter is covered.", Decomposition: []pipeline.DecompositionItem{}}
+	revised := pipeline.StructuredPlan{Markdown: "## What changes\nThe old adapter keeps working.\n\n## Approach\nRevise the adapter.\n\n## Files touched\n- internal/dispatch/dispatch.go\n\n## Ordering\n1. Preserve compatibility.\n\n## Risks\n- Drift.\n\n## Done criteria\n- The revised adapter is covered.", Decomposition: []pipeline.DecompositionItem{}}
 	result, err := service.SubmitPlan(ctx, planOrder.ID, planOrder.SessionID, revised)
 	if err != nil || result["version"] != 2 || result["approved"] != false {
 		t.Fatalf("submit revised plan result=%+v err=%v", result, err)

@@ -176,7 +176,7 @@ func TestParseReviewNormalizesRequirementCitationLists(t *testing.T) {
 
 func TestParsePlanValidatesShapeAndExtractsDoneCriteria(t *testing.T) {
 	t.Parallel()
-	valid := "## Approach\nUse the current lifecycle.\n\n## Files touched\n- internal/httpapi/mcp.go\n\n## Ordering\n1. Validate.\n\n## Risks\n- Event drift.\n\n## Done criteria\n- Both tool names work.\n"
+	valid := "## What changes\nAgents can use both plan tool names.\n\n## Approach\nUse the current lifecycle.\n\n## Files touched\n- internal/httpapi/mcp.go\n\n## Ordering\n1. Validate.\n\n## Risks\n- Event drift.\n\n## Done criteria\n- Both tool names work.\n"
 	parsed, err := ParsePlan(valid, []DecompositionItem{})
 	if err != nil || parsed.Markdown != strings.TrimSpace(valid) || len(parsed.Acceptance) != 0 || len(parsed.Decomposition) != 0 {
 		t.Fatalf("plan=%+v err=%v", parsed, err)
@@ -198,6 +198,67 @@ func TestParsePlanValidatesShapeAndExtractsDoneCriteria(t *testing.T) {
 				t.Fatal("invalid plan succeeded")
 			}
 		})
+	}
+}
+
+// TestParsePlanRequiresWhatChangesOnlyForNewPlans proves that a new plan must
+// open with a nonblank What changes section, that the refusal names the
+// section, and that a recorded five-section plan still reads through
+// ParseStoredPlan (req-readable-agent-text AC-2.4; DEC-186(6)).
+func TestParsePlanRequiresWhatChangesOnlyForNewPlans(t *testing.T) {
+	t.Parallel()
+	const fiveSections = "## Approach\nUse the current lifecycle.\n\n## Files touched\n- internal/httpapi/mcp.go\n\n## Ordering\n1. Validate.\n\n## Risks\n- Event drift.\n\n## Done criteria\n- Both tool names work.\n"
+	const opening = "## What changes\nAgents can use both plan tool names.\n\n"
+	for _, tc := range []struct {
+		name    string
+		plan    string
+		refusal string
+	}{
+		{name: "opening section", plan: opening + fiveSections},
+		{name: "level one heading", plan: "# What changes\nPeople see the change.\n\n" + fiveSections},
+		{name: "heading spacing and case", plan: "##   what   CHANGES  ##\nPeople see the change.\n\n" + fiveSections},
+		{name: "hyphenated heading", plan: "## What-changes\nPeople see the change.\n\n" + fiveSections},
+		{name: "preamble before the opening", plan: "Short note.\n\n" + opening + fiveSections},
+		{name: "leading white space", plan: "\n\n  \n" + opening + fiveSections},
+		{name: "crlf line endings", plan: strings.ReplaceAll(opening+fiveSections, "\n", "\r\n")},
+		{name: "later extra heading", plan: opening + fiveSections + "\n## Notes\nMore detail.\n"},
+		{name: "later second what changes", plan: opening + fiveSections + "\n## What changes\nRepeated.\n"},
+		{name: "five sections only", plan: fiveSections, refusal: "What changes heading"},
+		{name: "prior title", plan: "# Plan\n\n" + opening + fiveSections, refusal: "What changes heading"},
+		{name: "misplaced section", plan: strings.Replace(fiveSections, "## Done criteria", opening+"## Done criteria", 1), refusal: "What changes heading"},
+		{name: "blank section", plan: "## What changes\n\n   \n" + fiveSections, refusal: "What changes section is empty"},
+		{name: "blank crlf section", plan: strings.ReplaceAll("## What changes\n\n"+fiveSections, "\n", "\r\n"), refusal: "What changes section is empty"},
+		{name: "incomplete plan keeps earlier refusal", plan: opening + strings.Replace(fiveSections, "## Risks", "## Hazards", 1), refusal: "recognizable risks heading"},
+		{name: "incomplete plan without opening", plan: strings.Replace(fiveSections, "## Risks", "## Hazards", 1), refusal: "recognizable risks heading"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ParsePlan(tc.plan, nil)
+			if tc.refusal == "" {
+				if err != nil {
+					t.Fatalf("ParsePlan() error = %v", err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tc.refusal) {
+				t.Fatalf("ParsePlan() error = %v, want %q", err, tc.refusal)
+			}
+			if strings.Contains(tc.refusal, "What changes") && !strings.Contains(err.Error(), "say what will be different") {
+				t.Fatalf("ParsePlan() refusal %q does not tell the author what to add", err)
+			}
+			if _, structured := RenderStructuredPlan(`{"markdown":` + jsonString(tc.plan) + `,"decomposition":[]}`); (structured == nil) != (err == nil) {
+				t.Fatalf("RenderStructuredPlan() error = %v, ParsePlan() error = %v", structured, err)
+			}
+		})
+	}
+	// The same recorded five-section text reads as a plan but is refused as
+	// a new submission.
+	stored, err := ParseStoredPlan(fiveSections)
+	if err != nil || stored.Markdown != strings.TrimSpace(fiveSections) {
+		t.Fatalf("ParseStoredPlan() = %+v, %v", stored, err)
+	}
+	if _, err = ParsePlan(fiveSections, nil); err == nil || !strings.Contains(err.Error(), "What changes") {
+		t.Fatalf("ParsePlan() error = %v, want a refusal that names What changes", err)
+	}
+	if done, ok := PlanDoneCriteria(fiveSections); !ok || !strings.Contains(done, "Both tool names work") {
+		t.Fatalf("PlanDoneCriteria() = %q, %t", done, ok)
 	}
 }
 
@@ -408,7 +469,7 @@ func TestParseDocumentationAssessment(t *testing.T) {
 // malformed values (req-review-gates-evidence AC-2.8;
 // feature-review-seat-minimum RS-3).
 func TestStructuredPlanReviewSeats(t *testing.T) {
-	const markdown = "## Approach\nPlan seats.\n\n## Files touched\n- internal/pipeline/output.go\n\n## Ordering\n1. Submit.\n\n## Risks\n- Loss.\n\n## Done criteria\n- Seats persist."
+	const markdown = "## What changes\nA plan can ask for more review seats.\n\n## Approach\nPlan seats.\n\n## Files touched\n- internal/pipeline/output.go\n\n## Ordering\n1. Submit.\n\n## Risks\n- Loss.\n\n## Done criteria\n- Seats persist."
 	encoded, err := json.Marshal(markdown)
 	if err != nil {
 		t.Fatal(err)
