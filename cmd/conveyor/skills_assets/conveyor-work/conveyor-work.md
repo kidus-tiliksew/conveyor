@@ -1341,16 +1341,26 @@ and wait as **Wait otherwise** describes. Offer the gate after the risk order
 completes or is cancelled. Under a record risk mode, offer the gate at once.
 
 **Offer the decision.** Give the operator a summary of no more than four lines
-and offer to record the decision (req-agent-skills AC-3.7):
+and offer to record the decision (req-agent-skills AC-3.7). State the choice
+first and name the gate after it (req-readable-agent-text AC-2.3):
 
-1. What is pending: the gate kind, with the proposal ID and version when the
-   decision is on a proposal an authority-conflict checkpoint cites.
-2. What the decision would change.
-3. A dashboard link built from the server origin:
+1. The choice, in terms of the product or the code.
+2. What each answer causes, in the order of the replies.
+3. The gate kind, with the proposal ID and version when the decision is on a
+   proposal an authority-conflict checkpoint cites, and a dashboard link built
+   from the server origin:
    - plan, merge, or plan-revision gate: `<origin>/tasks/<task-id>`;
    - authority-conflict checkpoint: `<origin>/tasks/<task-id>`.
 4. The replies the session accepts, from the table below, plus `wait`, offered
    as **Text replies** describes.
+
+A plan approval offer reads like this example:
+
+1. Do you want the installer to protect files you wrote?
+2. Approval starts work. Changes send the plan back with your instructions.
+   Rejection closes the task. If you wait, nothing changes.
+3. Plan approval gate: [Protect your files](https://conveyor.example/tasks/260101-abc123).
+4. I can record your reply: Approve · Request changes · Reject · Wait.
 
 **Text replies.** List the replies as message text. Never offer them through a
 question tool that blocks the turn until the operator answers in this chat: not
@@ -1359,9 +1369,9 @@ question tool that blocks the turn until the operator answers in this chat: not
 such a tool is available. A blocking question holds the turn, so the session
 cannot run `conveyor task wait` or observe a gate that resolves elsewhere
 (req-agent-skills AC-3.7, AC-3.11). Put summary items 1–3 before the replies,
-including the dashboard link, and name the gate in the first line, such as
-`Plan gate` or `Merge gate`. List each reply that the table below allows for
-the gate, plus `Wait`:
+including the dashboard link. Name the gate, such as `Plan approval gate` or
+`Merge approval gate`, only after the choice and the effect of each answer.
+List each reply that the table below allows for the gate, plus `Wait`:
 
 | Pending decision | Replies |
 | --- | --- |
