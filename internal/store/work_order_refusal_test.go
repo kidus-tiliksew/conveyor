@@ -42,6 +42,8 @@ func TestWorkOrderRefusalTable(t *testing.T) {
 	plainScheduled.NextAutomaticRecoveryAt = scheduled
 	// The window's last recovery is used: the clock's decision at now is
 	// exhausted. The same count in a window that has rolled counts from zero.
+	releasedSeat := plainRelease
+	releasedSeat.Stage = core.StageReview
 	exhaustedWindow := plainRelease
 	exhaustedWindow.AutomaticRecoveryCount, exhaustedWindow.AutomaticRecoveryWindowStartedAt = policy.AutomaticRecoveries, now.Add(-time.Hour)
 	rolledWindow := exhaustedWindow
@@ -162,6 +164,8 @@ func TestWorkOrderRefusalTable(t *testing.T) {
 		{"plain release after the window rolled", RefineClaimStop(ClaimStopRefusal(rolledWindow, cause), rolledWindow, task, policy, false, now),
 			RefusalPlainReleaseWait, core.RefusalFactory, OpClaim, cause, "", nil, `next check. Read get_task_status({"task_id":"task-1"})`},
 		{"recovery off in the workspace", RefineClaimStop(ClaimStopRefusal(plainRelease, cause), plainRelease, task, config.RecoveryPolicy{}, false, now), RefusalRecoveryDisabled, core.RefusalThisAgent, OpClaim, cause, `get_task_status({"task_id":"task-1"})`, nil, "off"},
+		{"released review seat with recovery off", RefineClaimStop(ClaimStopRefusal(releasedSeat, cause), releasedSeat, task, config.RecoveryPolicy{}, false, now),
+			RefusalRecoveryDisabled, core.RefusalThisAgent, OpClaim, cause, `get_task_status({"task_id":"task-1"})`, nil, "off"},
 		{"task does not admit recovery", RefineClaimStop(ClaimStopRefusal(plainRelease, cause), plainRelease, core.Task{ID: "task-1", State: core.TaskAwaiting}, policy, false, now), RefusalRecoveryNotAdmitted, core.RefusalThisAgent, OpClaim, cause, `get_task_status({"task_id":"task-1"})`, nil, ""},
 		{"other suppression", ClaimStopRefusal(with(func(o *core.WorkOrder) {
 			o.RetrySuppressed, o.RetrySuppressionReason = true, core.IdenticalFailureSuppressionReason
@@ -265,12 +269,13 @@ func TestWorkOrderRefusalTable(t *testing.T) {
 	// DEC-19): an unknown or hidden order, a session another identity
 	// holds, and an earlier worker's order.
 	for name, err := range map[string]error{
-		"unknown or hidden order": loss(OpRelease, nil, "s-1"),
-		"identity mismatch":       loss(OpRenew, ptr(with(func(o *core.WorkOrder) { live(o); o.ClaimantID = "run:usr_b"; o.LeaseExpiresAt = now.Add(-time.Second) })), "s-1"),
-		"live claim, other check": loss(OpRelease, ptr(with(live)), "s-1"),
-		"former worker":           ClaimLoss{Op: OpRenew, OrderID: "ord-1", Order: ptr(with(func(o *core.WorkOrder) { live(o); o.WorkerID = "w-1" })), SessionID: "s-1", Now: now}.Refusal(),
-		"opaque companion":        CompanionRefusal(OpClaim, base, companionClaimRefused("the companion connection is not in this workspace")),
-		"other risk error":        RiskNotIndependentRefusal(base, cause),
+		"unknown or hidden order":   loss(OpRelease, nil, "s-1"),
+		"other person's live claim": loss(OpRelease, ptr(with(func(o *core.WorkOrder) { live(o); o.SessionID, o.ClaimantID = "s-2", "run:usr_b" })), "s-1"),
+		"identity mismatch":         loss(OpRenew, ptr(with(func(o *core.WorkOrder) { live(o); o.ClaimantID = "run:usr_b"; o.LeaseExpiresAt = now.Add(-time.Second) })), "s-1"),
+		"live claim, other check":   loss(OpRelease, ptr(with(live)), "s-1"),
+		"former worker":             ClaimLoss{Op: OpRenew, OrderID: "ord-1", Order: ptr(with(func(o *core.WorkOrder) { live(o); o.WorkerID = "w-1" })), SessionID: "s-1", Now: now}.Refusal(),
+		"opaque companion":          CompanionRefusal(OpClaim, base, companionClaimRefused("the companion connection is not in this workspace")),
+		"other risk error":          RiskNotIndependentRefusal(base, cause),
 	} {
 		if code := RefusalCode(err); code != "" {
 			t.Errorf("%s: code %q, want the earlier answer", name, code)

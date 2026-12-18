@@ -278,6 +278,14 @@ func (l ClaimLoss) Refusal() error {
 		now = time.Now().UTC()
 	}
 	order := ProjectWorkOrderAt(raw, now)
+	// A claim that another person's credential holds keeps the generic
+	// answer whatever session the caller presents: the refusal names no
+	// cause for an unauthorized credential (plan: no new code for
+	// unauthorized credentials or foreign sessions; AC-1.6). The projected
+	// row is compared, so every backend judges the same holder.
+	if order.ClaimantID != "" && l.ClaimantID != "" && order.ClaimantID != l.ClaimantID {
+		return cause
+	}
 	switch {
 	case order.State == core.WorkOrderTimedOut:
 		return ExecutionDeadlineRefusal(l.Op, raw, cause)
@@ -825,7 +833,10 @@ func RefineClaimStop(err error, order core.WorkOrder, task core.Task, policy con
 	if typed.Code == RefusalPlainReleaseWait && revisionRelease {
 		return RevisionReleaseRefusal(order, cause)
 	}
-	if typed.Code != RefusalReviewRoundWait && policy.AutomaticRecoveries == 0 {
+	// A bound of 0 turns off the order clock and the review round's
+	// automatic act alike (DecideAutomaticReviewAct), so no wait names the
+	// factory then.
+	if policy.AutomaticRecoveries == 0 {
 		return refusal(cause, RefusalRecoveryDisabled,
 			"Automatic recovery is off in this workspace, so Conveyor does not recover work order "+order.ID+".", OpClaim.Unchanged(),
 			readStep(order.TaskID, "Read the task status to see who recovers the order."))
