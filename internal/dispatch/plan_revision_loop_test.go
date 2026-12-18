@@ -62,7 +62,18 @@ func TestPlanRevisionApproveReentersPlanAndBindsFreshImplementationToV2(t *testi
 		}
 	}
 
-	revised := pipeline.StructuredPlan{Markdown: "## Approach\nRevise the adapter.\n\n## Files touched\n- internal/dispatch/dispatch.go\n\n## Ordering\n1. Preserve compatibility.\n\n## Risks\n- Drift.\n\n## Done criteria\n- The revised adapter is covered.", Decomposition: []pipeline.DecompositionItem{}}
+	// The approved v1 has only the five sections. Its revision is a new
+	// plan, so it must open with What changes: the five-section revision is
+	// refused by name with no version recorded, and the corrected revision is
+	// accepted under the same claim (req-readable-agent-text AC-2.4).
+	fiveSections := "## Approach\nRevise the adapter.\n\n## Files touched\n- internal/dispatch/dispatch.go\n\n## Ordering\n1. Preserve compatibility.\n\n## Risks\n- Drift.\n\n## Done criteria\n- The revised adapter is covered."
+	if _, refusal := service.SubmitPlan(ctx, planOrder.ID, planOrder.SessionID, pipeline.StructuredPlan{Markdown: fiveSections, Decomposition: []pipeline.DecompositionItem{}}); refusal == nil || !strings.Contains(refusal.Error(), "What changes") {
+		t.Fatalf("five-section revision error=%v, want a refusal that names What changes", refusal)
+	}
+	if latestPlan, ok, latestErr := st.GetLatestSpecVersion(ctx, task.ID); latestErr != nil || !ok || latestPlan.Version != 1 {
+		t.Fatalf("refused revision changed the latest plan: plan=%+v ok=%t err=%v", latestPlan, ok, latestErr)
+	}
+	revised := pipeline.StructuredPlan{Markdown: "## What changes\nThe old adapter keeps working.\n\n" + fiveSections, Decomposition: []pipeline.DecompositionItem{}}
 	result, err := service.SubmitPlan(ctx, planOrder.ID, planOrder.SessionID, revised)
 	if err != nil || result["version"] != 2 || result["approved"] != false {
 		t.Fatalf("submit revised plan result=%+v err=%v", result, err)
@@ -260,7 +271,7 @@ func TestPlanningRequestFromNoPlanRequiredTask(t *testing.T) {
 		if planContext.PlanRevision == nil || planContext.PlanRevision.ContestedPlanVersion != 0 || !strings.Contains(planContext.RolePrompt, "asked that this task, which required no plan, be planned") || !strings.Contains(planContext.RolePrompt, "the public API changed") {
 			t.Fatalf("planning request context=%+v prompt=%s", planContext.PlanRevision, planContext.RolePrompt)
 		}
-		plan := pipeline.StructuredPlan{Markdown: "## Approach\nPlan it.\n\n## Files touched\n- new.go\n\n## Ordering\n1. Plan.\n\n## Risks\n- Drift.\n\n## Done criteria\n- The migration is planned.", Decomposition: []pipeline.DecompositionItem{}}
+		plan := pipeline.StructuredPlan{Markdown: "## What changes\nThe migration has a plan.\n\n## Approach\nPlan it.\n\n## Files touched\n- new.go\n\n## Ordering\n1. Plan.\n\n## Risks\n- Drift.\n\n## Done criteria\n- The migration is planned.", Decomposition: []pipeline.DecompositionItem{}}
 		result, err := service.SubmitPlan(ctx, planOrder.ID, planOrder.SessionID, plan)
 		if err != nil || result["version"] != 1 || result["approved"] != false {
 			t.Fatalf("submit plan result=%+v err=%v", result, err)

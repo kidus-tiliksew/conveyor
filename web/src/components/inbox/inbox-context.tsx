@@ -14,7 +14,7 @@ import { citedDocumentsOf, documentName } from '../task/work-order-recovery-card
 import { ErrorState } from '../ui/error-state'
 import { MarkdownProse } from '../ui/markdown-prose'
 import { Skeleton } from '../ui/skeleton'
-import { planFiles, planHeadings, splitPlanSections } from './plan-sections'
+import { planFiles, splitPlanSections } from './plan-sections'
 import { useNextAction } from './use-next-actions'
 
 type JobEntry = Extract<TimelineEntry, { type: 'job' }>
@@ -340,9 +340,11 @@ function CheckpointContext({ item }: { item: ActivityItem }) {
   )
 }
 
-// A plan split at its five required headings, under a header naming the
-// version, the served requirements, and who submitted it. A plan without
-// those headings renders whole through the task-detail plan card.
+// A plan split at its five required headings, after its opening What
+// changes section when it has one (req-readable-agent-text AC-2.4), under a
+// header naming the version, the served requirements, and who submitted it. A
+// plan without the five headings renders whole through the task-detail plan
+// card.
 function PlanContext({ item, spec }: { item: ActivityItem; spec: SpecVersion }) {
   const sections = splitPlanSections(spec.content)
   const planner = item.work_orders
@@ -380,13 +382,13 @@ function PlanContext({ item, spec }: { item: ActivityItem; spec: SpecVersion }) 
               <MarkdownProse className="text-sm">{sections.preamble}</MarkdownProse>
             </div>
           )}
-          {planHeadings.map((heading) => (
+          {sections.sections.map(({ heading, body }) => (
             <section key={heading} aria-label={heading} data-plan-section={heading}>
               <h4 className="mb-1.5 text-xs font-medium text-muted">{heading}</h4>
               {heading === 'Files touched' ? (
-                <PlanFiles section={sections.sections[heading]} />
+                <PlanFiles section={body} />
               ) : (
-                <MarkdownProse className="text-sm">{sections.sections[heading]}</MarkdownProse>
+                <MarkdownProse className="text-sm">{body}</MarkdownProse>
               )}
             </section>
           ))}

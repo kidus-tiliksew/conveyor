@@ -207,19 +207,25 @@ func (e planStateContractEnv) contract(t *testing.T, stage core.Stage) Context {
 // req-task-plan-state REQ-4, AC-1.5).
 func TestContractByPlanState(t *testing.T) {
 	t.Parallel()
+	// A plan version approved before plans opened with What changes has
+	// only the five sections. It stays an approved plan with its content
+	// and review instructions unchanged (req-readable-agent-text AC-2.4).
+	const fiveSectionPlan = "## Approach\nPlan the panel.\n\n## Files touched\n- internal/workorder/service.go\n\n## Ordering\n1. Submit.\n\n## Risks\n- Drift.\n\n## Done criteria\n- The planned count persists."
 	for _, tc := range []struct {
-		name string
-		base *string
-		want string
+		name    string
+		base    *string
+		want    string
+		content string
 	}{
-		{name: "base commit", base: ptr(planStateBaseCommit), want: "Base commit: `" + planStateBaseCommit + "`."},
-		{name: "none recorded", want: "Base commit: none recorded."},
+		{name: "base commit", base: ptr(planStateBaseCommit), want: "Base commit: `" + planStateBaseCommit + "`.", content: planSeatsMarkdown},
+		{name: "none recorded", want: "Base commit: none recorded.", content: planSeatsMarkdown},
+		{name: "five section plan", want: "Base commit: none recorded.", content: fiveSectionPlan},
 	} {
 		t.Run("completed "+tc.name, func(t *testing.T) {
-			env := newPlanStateContractEnv(t, "plan-contract-"+strings.ReplaceAll(tc.name, " ", "-"), core.PlanCompleted, &core.SpecVersion{Content: planSeatsMarkdown, Origin: core.PlanOriginPlanOrder, BaseCommit: tc.base})
+			env := newPlanStateContractEnv(t, "plan-contract-"+strings.ReplaceAll(tc.name, " ", "-"), core.PlanCompleted, &core.SpecVersion{Content: tc.content, Origin: core.PlanOriginPlanOrder, BaseCommit: tc.base})
 			implement := env.contract(t, core.StageImplement)
 			plan := implement.ApprovedSpec
-			if plan == nil || plan.Version != 1 || plan.Content != planSeatsMarkdown || plan.Origin != core.PlanOriginPlanOrder || plan.ApprovedAt.IsZero() || (plan.BaseCommit == nil) != (tc.base == nil) {
+			if plan == nil || plan.Version != 1 || plan.Content != tc.content || plan.Origin != core.PlanOriginPlanOrder || plan.ApprovedAt.IsZero() || (plan.BaseCommit == nil) != (tc.base == nil) {
 				t.Fatalf("implement approved_spec=%+v", plan)
 			}
 			approvedAt := "Approved at: " + plan.ApprovedAt.UTC().Format(time.RFC3339) + "."

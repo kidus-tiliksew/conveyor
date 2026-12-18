@@ -959,6 +959,9 @@ function markdownProseFixture(): Fixture {
         task_id: 'T-zeta',
         version: 2,
         content: [
+          '## What changes',
+          'Plan file notes show *formatted* text.',
+          '',
           '## Approach',
           'Render it.',
           '',
@@ -1020,7 +1023,7 @@ async function expectNoMarkdownSource(locator: Locator) {
 test('Inbox decision prose renders Markdown in the recommendation, plan notes, checkpoint, and runs', async ({
   page,
 }) => {
-  await serve(page, markdownProseFixture())
+  const harness = await serve(page, markdownProseFixture())
   await page.goto('/w/demo/inbox')
   const detail = decisionDetail(page)
 
@@ -1070,7 +1073,87 @@ test('Inbox decision prose renders Markdown in the recommendation, plan notes, c
   await expect(latest.locator('code')).toHaveText('go vet')
   await expect(latest.locator('li')).toHaveText('Fix the import')
   await expectNoMarkdownSource(latest)
+
+  // A plan that opens with What changes shows it first. An older plan with
+  // only the five sections shows them as before, with no empty card, and a
+  // What changes heading later in its text stays inside its section. A plan
+  // without the five headings renders whole (req-readable-agent-text AC-2.4).
+  const five = ['Approach', 'Files touched', 'Ordering', 'Risks', 'Done criteria']
+  const plans: { name: string; content: string; sections: string[]; whatChanges?: string; inside?: string }[] = [
+    {
+      name: 'new plan',
+      content: '## What changes\nApprovers see the change first.\n\n' + fivePlanSections,
+      sections: ['What changes', ...five],
+      whatChanges: 'Approvers see the change first.',
+    },
+    { name: 'older plan', content: fivePlanSections, sections: five },
+    {
+      name: 'older plan with a later What changes heading',
+      content: fivePlanSections.replace('## Risks', '## What changes\nNotes.\n\n## Risks'),
+      sections: five,
+      inside: 'Ordering',
+    },
+    { name: 'plan without the five headings', content: '## Approach\nOnly an approach.', sections: [] },
+  ]
+  const zeta = harness.fixture.activity?.['T-zeta'] as { spec: { content: string } }
+  for (const plan of plans) {
+    zeta.spec.content = plan.content
+    await page.reload()
+    const shown = await select(page, 'Zeta plan everyone waits on')
+    const context = shown.locator('[data-plan-context]')
+    await expect(context.locator('[data-plan-section]'), plan.name).toHaveCount(plan.sections.length)
+    for (const [index, heading] of plan.sections.entries())
+      await expect(context.locator('[data-plan-section]').nth(index), plan.name).toHaveAttribute(
+        'data-plan-section',
+        heading,
+      )
+    if (plan.whatChanges)
+      await expect(context.locator('[data-plan-section="What changes"]'), plan.name).toHaveText(
+        `What changes${plan.whatChanges}`,
+      )
+    if (plan.inside)
+      await expect(context.locator(`[data-plan-section="${plan.inside}"]`), plan.name).toContainText('What changes')
+    await expect(context.locator('[data-plan-preamble]'), plan.name).toHaveCount(0)
+    if (!plan.sections.length) await expect(context, plan.name).toContainText('Only an approach.')
+  }
 })
+
+// Screenshots of the Inbox plan for the pull request, with and without the
+// opening What changes section. Set CONVEYOR_VISUAL_CHECK_DIR to a directory
+// outside the checkout to write them. They are never committed.
+const visualCheckDir = process.env.CONVEYOR_VISUAL_CHECK_DIR
+test('the Inbox plan shows What changes first at 375 px and 1280 px', async ({ page }) => {
+  test.skip(!visualCheckDir, 'set CONVEYOR_VISUAL_CHECK_DIR to capture the visual check')
+  const harness = await serve(page, markdownProseFixture())
+  const zeta = harness.fixture.activity?.['T-zeta'] as { spec: { content: string } }
+  const plans = [
+    {
+      name: 'what-changes',
+      content:
+        '## What changes\nWhen you open a new plan, you see what will change for you and what stays the same. Long names such as `request_plan_revision_refusal_message_for_the_operator` wrap.\n\n' +
+        fivePlanSections,
+    },
+    { name: 'five-sections', content: fivePlanSections },
+  ]
+  for (const width of [375, 1280]) {
+    await page.setViewportSize({ width, height: 1000 })
+    for (const plan of plans) {
+      zeta.spec.content = plan.content
+      await page.goto('/w/demo/inbox')
+      const context = (await select(page, 'Zeta plan everyone waits on')).locator('[data-plan-context]')
+      await expect(context.locator('[data-plan-section="Approach"]')).toBeVisible()
+      // Long words and headings wrap inside the plan at every width.
+      expect(await context.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true)
+      await context.scrollIntoViewIfNeeded()
+      await page.screenshot({ path: `${visualCheckDir}/inbox-plan-${plan.name}-${width}.png`, fullPage: true })
+    }
+  }
+})
+
+// The five required sections of a plan, as a plan recorded before What
+// changes was required holds them.
+const fivePlanSections =
+  '## Approach\nRender it.\n\n## Files touched\n- `web/a.tsx`\n\n## Ordering\n1. Render.\n\n## Risks\n- None.\n\n## Done criteria\n- Tests pass.'
 
 // Reports from production in the Inbox (component-feedback-reports v5
 // invariants 19, 25, 26; component-next-action invariants 21, 22, 34, 37, 38;

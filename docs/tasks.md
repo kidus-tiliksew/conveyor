@@ -443,8 +443,15 @@ the primary checkout is never touched. Spec-stage orders are the exception:
 they run read-only and never check out.
 
 If the task's plan state is planning needed, the plan stage comes first: the
-agent submits a Markdown plan with required headings (Approach, Files touched,
-Ordering, Risks, Done criteria). No submission approves a plan. The task moves
+agent submits a Markdown plan with required headings (What changes, Approach,
+Files touched, Ordering, Risks, Done criteria). What changes is the first
+section. It tells the person who approves the plan what will be different when
+the task is done, and what stays the same. The same headings apply to a plan
+filed with a new task, a plan attached to a task, and a plan file that
+`conveyor plan check` reads. A plan approved before What changes was required
+has no such section. It stays approved and readable, and the Inbox shows it
+as before. A new version of that plan must open with What changes. No
+submission approves a plan. The task moves
 to plan awaiting approval, and a person approves the plan or redirects it at
 the plan approval gate. When the workspace's `issue_publication.enabled`
 setting is on, approval also publishes a GitHub issue carrying the approved

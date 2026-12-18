@@ -8,7 +8,7 @@ import (
 
 // riskPlan builds a plan whose Risks section holds risks verbatim.
 func riskPlan(risks string) string {
-	return "## Approach\n\nDo it.\n\n## Files touched\n\n- a.go\n\n## Ordering\n\n1. a\n\n## Risks\n\n" + risks + "\n\n## Done criteria\n\n- done\n"
+	return "## What changes\n\nApprovers see risks as plan text.\n\n## Approach\n\nDo it.\n\n## Files touched\n\n- a.go\n\n## Ordering\n\n1. a\n\n## Risks\n\n" + risks + "\n\n## Done criteria\n\n- done\n"
 }
 
 // TestPlanTierLineIsPlanText shows that no plan parser reads a tier line: a
