@@ -1249,9 +1249,10 @@ func TestSpecRoleOpensPlansWithWhatChanges(t *testing.T) {
 // actor as the refusal states them, no other way out, a person's step asked
 // for in the refusal's words and never taken, the no-step case, and the scope
 // sentence. A claimed role reads the status statement and reports only to a
-// session that started it. Triage and planning have no status read, name the
-// statement instead, and report in their own output (req-refusal-next-step
-// AC-2.1 to AC-2.4; DEC-184(4), (5)). The review and verify prompts no longer
+// session that started it. Triage and planning state the same status-read and
+// delegated-relay rules, then their limits: no status-read tool, so they say
+// so, claim no read, name the statement, and report in their own output
+// (req-refusal-next-step AC-2.1 to AC-2.4; DEC-184(4), (5)). The review and verify prompts no longer
 // restate a field correction that the refusal now carries.
 func TestRefusalGuidanceInEveryRole(t *testing.T) {
 	bundle, err := Load("")
@@ -1275,6 +1276,16 @@ func TestRefusalGuidanceInEveryRole(t *testing.T) {
 		"Offer no other way out. Ask a person for their step in the refusal's words. Do not take it. " +
 		"With no step, say so and read `get_task_status` first. If a session started you, report only to it. " +
 		"This covers refusals and stops, not judgment questions."
+	// Planning and triage state the whole rule, the status read (AC-2.3) and
+	// the delegated relay (AC-2.4) included, before their limits. They have no
+	// status-read tool, so they disclose that and never claim a read, and they
+	// keep their own output channel.
+	inProcessRule := []string{
+		"Offer no other way out.",
+		"When the refusal states no step, say so, and read the task's status statement before you report.",
+		"A delegated agent reports a refusal only to the session that started it.",
+		"Your limits under that rule: you have no tool that reads the task's status statement. Say that you could not read it, and never claim a read. Name the statement as the place to see what the task waits for.",
+	}
 	for _, test := range []struct {
 		role      string
 		required  []string
@@ -1285,19 +1296,18 @@ func TestRefusalGuidanceInEveryRole(t *testing.T) {
 		{role: "risk", required: []string{claimed}},
 		{role: "review", required: []string{claimed, "A refused assessment writes nothing. Act on the refusal as the refusal rule above states."}, forbidden: []string{"correct that field and resubmit"}},
 		{role: "verify", required: []string{claimed, "Act on a refused call as the refusal rule above states."}, forbidden: []string{"correct that field and resubmit"}},
-		{role: "planning", required: []string{
+		{role: "planning", required: append([]string{
 			"When Conveyor refuses an act, tell the operator in `response_text` what happened, what did not change, and the next step with who takes it, as the refusal states them.",
-			"Offer no other way out. Ask a person for their step in the refusal's words. Do not take it.",
-			"With no step, say so. You have no tool that reads the task's status statement, so name it as the place to see what the task waits for.",
 			"This covers refusals and stops, not judgment questions.",
-		}, forbidden: []string{"get_task_status"}},
-		{role: "triage", required: []string{
-			"When Conveyor refuses an act, tell your reader in your final answer what happened, what did not change, and the next step with who takes it, as the refusal states them.",
-			"You report only in that answer. Offer no other way out.",
+			"The operator's planning session started you, so report only in `response_text`.",
+			"Ask a person for their step in the refusal's words. Do not take it.",
+		}, inProcessRule...), forbidden: []string{"get_task_status"}},
+		{role: "triage", required: append([]string{
+			"When Conveyor refuses an act, tell your reader what happened, what did not change, and the next step with who takes it, as the refusal states them.",
 			"Ask for a person's step in the refusal's words. Do not take it.",
-			"With no step, say so. You have no tool that reads the task's status statement, so name it as the place to see what the task waits for.",
 			"This covers refusals and stops.",
-		}, forbidden: []string{"get_task_status"}},
+			"Conveyor starts you in process, so report only in your final answer.",
+		}, inProcessRule...), forbidden: []string{"get_task_status"}},
 	} {
 		role, ok := roles[test.role]
 		if !ok {
