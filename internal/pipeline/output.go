@@ -248,7 +248,7 @@ func normalizePlanHeading(name string) string {
 func requirePlanWhatChanges(markdown string) error {
 	matches := planHeadingPattern.FindAllStringSubmatchIndex(markdown, -1)
 	if len(matches) == 0 || normalizePlanHeading(markdown[matches[0][2]:matches[0][3]]) != planWhatChangesHeading {
-		return fmt.Errorf("plan requires a recognizable What changes heading as its first heading: start the plan with \"## What changes\" and say what will be different when the task is done")
+		return refusePlan("plan_heading", "Start the plan with a What changes heading.", "plan requires a recognizable What changes heading as its first heading: start the plan with \"## What changes\" and say what will be different when the task is done")
 	}
 	end := len(markdown)
 	if len(matches) > 1 {
