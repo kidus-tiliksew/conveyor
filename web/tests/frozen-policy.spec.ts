@@ -121,7 +121,7 @@ test('task detail FrozenPolicyCard renders frozen policy fields and seat floor b
   await expect(fieldValue('Refresh review')).toHaveText('delta')
   await expect(fieldValue('Fail-fast review')).toHaveText('on')
   await expect(fieldValue('Max bounces')).toHaveText('3')
-  await expect(fieldValue('Polish skip review')).toHaveText('on')
+  await expect(fieldValue('Polish skip review')).toHaveText('on (200 lines)')
   await expect(fieldValue('Review seat floor')).toContainText('3 (risk)')
   await expect(fieldValue('Review seat floor')).toContainText('minimum 1, planned 2, risk 3')
 })

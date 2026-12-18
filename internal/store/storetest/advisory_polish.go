@@ -14,7 +14,7 @@ func runAdvisoryPolish(t *testing.T, x Fixture) {
 
 	task := core.Task{
 		ID:            "advisory-polish-st",
-		Workspace:     "demo",
+		Workspace:     x.Workspace,
 		Repo:          "repo",
 		Title:         "Advisory polish conformance",
 		Branch:        "conveyor/advisory-polish-st",
@@ -65,6 +65,19 @@ func runAdvisoryPolish(t *testing.T, x Fixture) {
 		t.Fatalf("unexpected task after polish offer: %+v", got)
 	}
 
+	implJob := core.Job{ID: "ap-impl-1", TaskID: task.ID, Stage: core.StageImplement, State: core.JobRunning}
+	requireOK(t, st.CreateJob(ctx, implJob))
+	implOrder := core.WorkOrder{
+		ID: "ap-impl-wo-1", TaskID: task.ID, JobID: implJob.ID, Stage: core.StageImplement,
+		ReasonCode: core.WorkOrderReasonAdvisoryPolish, BaselineSHA: "head-1", HeadSHA: "head-1",
+	}
+	requireOK(t, For(st).CreateWorkOrder(ctx, implOrder))
+	_, err = For(st).ClaimWorkOrder(ctx, implOrder.ID, core.WorkOrderClaim{
+		ClaimantID: core.TaskRunClaimantID("implementer"), SessionID: "ap-impl-sess-1",
+		ClientToken: "ap-impl-tok-1", OwnerUserID: "usr-ap", Agent: "codex", Model: "implementer", Lease: time.Minute,
+	})
+	requireOK(t, err)
+
 	// Verify CompleteAdvisoryPolishSubmissionCommand (verifyStage=false -> approved)
 	fastClosed, err := For(st).CompleteAdvisoryPolishSubmission(ctx, task.ID, "ap-impl-1", "head-2", false)
 	requireOK(t, err)
@@ -75,7 +88,7 @@ func runAdvisoryPolish(t *testing.T, x Fixture) {
 	// Verify ClearAdvisoryPolishExemptionCommand sets durable fallback flag
 	task2 := core.Task{
 		ID:            "advisory-polish-st-2",
-		Workspace:     "demo",
+		Workspace:     x.Workspace,
 		Repo:          "repo",
 		Title:         "Advisory polish fallback",
 		Branch:        "conveyor/advisory-polish-st-2",
