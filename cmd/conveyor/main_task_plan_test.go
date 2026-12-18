@@ -73,7 +73,10 @@ func writeTaskPlanFile(t *testing.T, content string) string {
 	return path
 }
 
-const cliPlan = "## Approach\nDo it.\n\n## Done criteria\n- Done."
+// cliPlan is a complete plan that opens with What changes, as the server
+// requires of a filed or attached plan (req-readable-agent-text AC-2.4). The
+// command sends the file or stdin text as it is.
+const cliPlan = "## What changes\nThe task carries its plan.\n\n## Approach\nDo it.\n\n## Files touched\n- cmd/conveyor/main.go\n\n## Ordering\n1. Do it.\n\n## Risks\n- None.\n\n## Done criteria\n- Done."
 
 // component-runtime invariant 40: each filing flag maps to its intake field,
 // and an omitted flag sends no field.

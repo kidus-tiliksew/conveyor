@@ -14,7 +14,11 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/store/storetest"
 )
 
-const httpPlan = "## Approach\nAttach a plan.\n\n## Files touched\n- internal/store/plan_state_acts.go\n\n## Ordering\n1. Store.\n\n## Risks\n- None.\n\n## Done criteria\n- The plan waits for approval."
+const httpPlan = "## What changes\nA person can attach a plan to a task.\n\n## Approach\nAttach a plan.\n\n## Files touched\n- internal/store/plan_state_acts.go\n\n## Ordering\n1. Store.\n\n## Risks\n- None.\n\n## Done criteria\n- The plan waits for approval."
+
+// fiveSectionHTTPPlan is httpPlan without its opening What changes section:
+// the shape of a plan recorded before that section was required.
+var fiveSectionHTTPPlan = strings.TrimPrefix(httpPlan, "## What changes\nA person can attach a plan to a task.\n\n")
 
 func planActsRequest(t *testing.T, handler http.Handler, method, path, body string) *httptest.ResponseRecorder {
 	t.Helper()
@@ -115,7 +119,7 @@ func TestPolicyPlanStateBodyRules(t *testing.T) {
 // intake plan rules, the 409s of component-plan-state invariant 5, the
 // recorded version, and request-ID replay (req-task-plan-state AC-3.2).
 func TestAttachPlanRoute(t *testing.T) {
-	_, st, handler := policyHTTPFixture(t)
+	server, st, handler := policyHTTPFixture(t)
 	seedPlanActsTask(t, st, "plan-attach", planActsFixtureTask{state: core.TaskQueued, next: core.StageImplement, planState: core.PlanNotRequired, order: core.StageImplement})
 	seedPlanActsTask(t, st, "plan-completed", planActsFixtureTask{state: core.TaskQueued, next: core.StageImplement, planState: core.PlanCompleted})
 	seedPlanActsTask(t, st, "plan-claimed", planActsFixtureTask{state: core.TaskRunning, next: core.StageImplement, planState: core.PlanNotRequired, order: core.StageImplement, claimed: true})
@@ -129,6 +133,7 @@ func TestAttachPlanRoute(t *testing.T) {
 		{"unknown field", "plan-attach", body(map[string]any{"plan": httpPlan, "reason": "x", "request_id": "a-1", "plan_approved": true}), http.StatusBadRequest},
 		{"missing plan", "plan-attach", body(map[string]any{"reason": "x", "request_id": "a-2"}), http.StatusBadRequest},
 		{"invalid plan", "plan-attach", body(map[string]any{"plan": "## Approach\nOnly an approach.", "reason": "x", "request_id": "a-3"}), http.StatusBadRequest},
+		{"five sections without What changes", "plan-attach", body(map[string]any{"plan": fiveSectionHTTPPlan, "reason": "x", "request_id": "a-3b"}), http.StatusBadRequest},
 		{"short base commit", "plan-attach", body(map[string]any{"plan": httpPlan, "base_commit": "abc123", "reason": "x", "request_id": "a-4"}), http.StatusBadRequest},
 		{"blank request id", "plan-attach", body(map[string]any{"plan": httpPlan, "reason": "x", "request_id": ""}), http.StatusBadRequest},
 		{"trailing json", "plan-attach", body(valid) + " {}", http.StatusBadRequest},
@@ -139,6 +144,9 @@ func TestAttachPlanRoute(t *testing.T) {
 		response := planActsRequest(t, handler, http.MethodPost, "/v1/tasks/"+tc.task+"/plan", tc.body)
 		if response.Code != tc.status {
 			t.Fatalf("%s: %d %s", tc.name, response.Code, response.Body)
+		}
+		if strings.Contains(tc.name, "What changes") && !strings.Contains(response.Body.String(), "What changes") {
+			t.Fatalf("%s: refusal does not name the section: %s", tc.name, response.Body)
 		}
 	}
 	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
@@ -163,6 +171,29 @@ func TestAttachPlanRoute(t *testing.T) {
 	changed := map[string]any{"plan": httpPlan, "reason": "another reason", "request_id": "attach-1"}
 	if conflict := planActsRequest(t, handler, http.MethodPost, "/v1/tasks/plan-attach/plan", body(changed)); conflict.Code != http.StatusConflict {
 		t.Fatalf("reused request ID with different input: %d %s", conflict.Code, conflict.Body)
+	}
+	// An attach of a five-section plan that Conveyor accepted before plans
+	// opened with What changes is not replayed: the plan rules run before the
+	// request-ID lookup, so an identical retry is refused by name, and the
+	// recorded version stays as it was with no new version
+	// (component-plan-state invariants 2 and 5; req-readable-agent-text
+	// AC-2.4).
+	seedPlanActsTask(t, st, "plan-attach-earlier", planActsFixtureTask{state: core.TaskQueued, next: core.StageImplement, planState: core.PlanNotRequired, order: core.StageImplement})
+	earlier := store.AttachPlanRequest{TaskID: "plan-attach-earlier", RequestID: "attach-earlier", Reason: "operator plan", Plan: fiveSectionHTTPPlan}
+	personCtx := store.WithWorkspace(store.WithActor(t.Context(), store.Actor{ID: store.UserActorID("local-operator"), Role: core.ActorUser}), "demo")
+	if accepted, attachErr := server.attachPlan(personCtx, earlier); attachErr != nil || accepted.PlanVersion != 1 {
+		t.Fatalf("seed earlier attach = %+v err=%v", accepted, attachErr)
+	}
+	retry := planActsRequest(t, handler, http.MethodPost, "/v1/tasks/plan-attach-earlier/plan", body(map[string]any{"plan": fiveSectionHTTPPlan, "reason": "operator plan", "request_id": "attach-earlier"}))
+	if retry.Code != http.StatusBadRequest || !strings.Contains(retry.Body.String(), "What changes") {
+		t.Fatalf("retry of an earlier five-section attach: %d %s", retry.Code, retry.Body)
+	}
+	recorded, ok, err := st.GetSpecVersion(ctx, "plan-attach-earlier", 1)
+	if err != nil || !ok || recorded.Content != fiveSectionHTTPPlan || recorded.Approved {
+		t.Fatalf("earlier plan version after retry = %+v ok=%t err=%v", recorded, ok, err)
+	}
+	if latest, ok, err := st.GetLatestSpecVersion(ctx, "plan-attach-earlier"); err != nil || !ok || latest.Version != 1 {
+		t.Fatalf("retry recorded a new plan version: %+v ok=%t err=%v", latest, ok, err)
 	}
 	seedPlanActsTask(t, st, "plan-attach-no-reason", planActsFixtureTask{state: core.TaskQueued, next: core.StageImplement, planState: core.PlanNotRequired, order: core.StageImplement})
 	if noReason := planActsRequest(t, handler, http.MethodPost, "/v1/tasks/plan-attach-no-reason/plan", body(map[string]any{"plan": httpPlan, "request_id": "attach-no-reason"})); noReason.Code != http.StatusOK {

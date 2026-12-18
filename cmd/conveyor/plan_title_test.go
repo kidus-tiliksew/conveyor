@@ -79,16 +79,23 @@ func TestPlanTitleAndSeatsCheck(t *testing.T) {
 // TestPlanTitleAndSeatsRequestAndDigest: title and plan_review_seats travel
 // only when the front matter states them, and the digest covers each stated
 // value. An item without them keeps the digest it had before the fields
-// existed, also when its body starts with a heading.
+// existed, also when its body starts with a heading. The digest reads the
+// request and not the plan rules, so a plan file written before plans opened
+// with What changes keeps its earlier digest (req-readable-agent-text AC-2.4).
 func TestPlanTitleAndSeatsRequestAndDigest(t *testing.T) {
 	const heading, plain = "# Ship the train\n\nShip req-demo AC-1.1.\n", "Ship req-demo AC-1.1.\n"
-	const plan = "# Plan\n\n## Approach\n\nShip it.\n\n## Files touched\n\n- cmd/check.go\n\n## Ordering\n\n1. Ship.\n\n## Risks\n\nNone.\n\n## Done criteria\n\n- It ships.\n"
+	const plan = "## What changes\n\nThe train ships.\n\n## Approach\n\nShip it.\n\n## Files touched\n\n- cmd/check.go\n\n## Ordering\n\n1. Ship.\n\n## Risks\n\nNone.\n\n## Done criteria\n\n- It ships.\n"
+	const earlierPlan = "# Plan\n\n## Approach\n\nShip it.\n\n## Files touched\n\n- cmd/check.go\n\n## Ordering\n\n1. Ship.\n\n## Risks\n\nNone.\n\n## Done criteria\n\n- It ships.\n"
 	// Each digest is the SHA-256 of the canonical request of the release
 	// before the fields existed. TestPlanCrateRequestAndDigest pins the first.
+	// headingPlanDigest is the canonical request of the plan that opens with
+	// What changes. earlierPlanDigest is the request digest the earlier plan
+	// file had, kept as a historical request check.
 	const (
 		plainDigest       = "sha256:6a977ea074376039383f82dba6e510170653d977e291c5a09b060683e38fbb9a"
 		headingDigest     = "sha256:20a7888c7f168c0e526efbdc98921c62569240f497ec8065dfdbc60e8fd721f1"
-		headingPlanDigest = "sha256:18cda0214b95c5f93d4513f27560fb06ee188a6dc916a254f11b5fc3e96f834b"
+		headingPlanDigest = "sha256:3bb88f5e01afd49f8231a9160b080b07d56545ea41b3c94e03eb5544830baf81"
+		earlierPlanDigest = "sha256:18cda0214b95c5f93d4513f27560fb06ee188a6dc916a254f11b5fc3e96f834b"
 	)
 	digests := map[string]string{}
 	for _, tc := range []struct {
@@ -99,6 +106,7 @@ func TestPlanTitleAndSeatsRequestAndDigest(t *testing.T) {
 		{"no fields", "", plain, "", nil, nil, plainDigest},
 		{"no fields, heading", "", heading, "", nil, nil, headingDigest},
 		{"no fields, heading and plan", "", heading, plan, nil, nil, headingPlanDigest},
+		{"no fields, heading and earlier plan", "", heading, earlierPlan, nil, nil, earlierPlanDigest},
 		{"title", "title: '  Ship the train  '\n", heading, "", "Ship the train", nil, ""},
 		{"another title", "title: Ship the bus\n", heading, "", "Ship the bus", nil, ""},
 		{"title and plan", "title: Ship the train\n", heading, plan, "Ship the train", nil, ""},
