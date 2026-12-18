@@ -1,5 +1,22 @@
 import { defaultReasonCode, planRevisionReasonCodes } from '../../lib/contracts'
-import type { DispositionAnswer, NextActionDetails } from '../../lib/types'
+import type {
+  DispositionAnswer,
+  FindingAdjudicationResolution,
+  FindingLedgerEntry,
+  NextActionDetails,
+} from '../../lib/types'
+
+export interface AdjudicationAnswer {
+  resolution?: FindingAdjudicationResolution
+  rationale: string
+}
+
+export interface AdjudicationState {
+  findings: FindingLedgerEntry[]
+  answers: Record<string, AdjudicationAnswer>
+  approveIfCleared: boolean
+  retryClearedApproval?: boolean
+}
 
 // The request body each server choice needs, keyed by the choice id the
 // server's catalogue states (internal/nextaction/choices.go). The server owns
@@ -19,15 +36,15 @@ export interface ChoiceBody {
     requestId: string,
     details?: NextActionDetails,
     answers?: Record<string, DispositionAnswer>,
+    adjudication?: AdjudicationState,
   ) => Record<string, unknown> | undefined
   // Why the act cannot be sent from the state the server stated, or undefined when it can.
   unavailable?: (details?: NextActionDetails) => string | undefined
   // An act whose request a dedicated dialog builds: the choice opens that
   // dialog instead of posting `body`.
   dialog?: 'restart'
-  // An act whose composer asks for one answer for each attempt of the
-  // disposition set, above its typed input.
-  composer?: 'dispositions'
+  // An act whose composer asks for structured answers above or instead of its typed input.
+  composer?: 'dispositions' | 'adjudications'
 }
 
 // Recording dispositions answers every attempt of the disposition set the
@@ -60,6 +77,36 @@ const recordDispositions: ChoiceBody = {
           disposition: answers?.[entry.run_id],
         })),
       },
+    }
+  },
+}
+
+const adjudicateFindings: ChoiceBody = {
+  composer: 'adjudications',
+  body: (_input, _requestId, _details, _answers, adjudication) => {
+    const findings = adjudication?.findings ?? []
+    const answers = adjudication?.answers ?? {}
+    if (findings.length === 0 && adjudication?.retryClearedApproval) {
+      return {
+        adjudications: [],
+        approve_if_cleared: true,
+      }
+    }
+    if (
+      findings.length === 0 ||
+      findings.some(
+        (finding) => !answers[finding.finding_id]?.resolution || !answers[finding.finding_id]?.rationale.trim(),
+      )
+    ) {
+      throw new Error('Choose a resolution and enter a rationale for each disputed finding.')
+    }
+    return {
+      adjudications: findings.map((finding) => ({
+        finding_id: finding.finding_id,
+        resolution: answers[finding.finding_id].resolution,
+        rationale: answers[finding.finding_id].rationale.trim(),
+      })),
+      approve_if_cleared: Boolean(adjudication?.approveIfCleared),
     }
   },
 }
@@ -108,6 +155,7 @@ export const choiceBodies: Record<string, ChoiceBody> = {
     body: (input, requestId) => ({ request_id: requestId, reason: input.trim() }),
   },
   record_dispositions: recordDispositions,
+  adjudicate_findings: adjudicateFindings,
 }
 
 // A task-context proposal choice names its target in the id

@@ -233,7 +233,11 @@ func TestRecoveryAllowsChangesRequestedBounceIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = storetest.For(st).AcceptReviewDecision(ctx, core.ReviewDecision{TaskID: task.ID, JobID: review.JobID, ReviewWorkOrderID: review.ID, ClaimSession: claimedReview.SessionID, ReviewRound: 1, ReviewSeat: 1, Verdict: "changes_requested", ReasonCode: "tests", Summary: "revise", Feedback: "fix it", MaxBounces: 3}); err != nil {
+	if err = storetest.For(st).AcceptReviewDecision(ctx, core.ReviewDecision{
+		TaskID: task.ID, JobID: review.JobID, ReviewWorkOrderID: review.ID, ClaimSession: claimedReview.SessionID,
+		ReviewRound: 1, ReviewSeat: 1, Verdict: "changes_requested", ReasonCode: "tests", Summary: "revise", Feedback: "fix it", MaxBounces: 3,
+		Findings: []core.ReviewFinding{{Severity: core.FindingSeverityP1, Problem: "revise", RequestedFix: "fix it"}},
+	}); err != nil {
 		t.Fatal(err)
 	}
 	implementTwo := core.WorkOrder{ID: task.ID + "-implement-2", TaskID: task.ID, JobID: task.ID + "-implement-2", Stage: core.StageImplement, State: core.WorkOrderQueued, QueueEnteredAt: now, QueueDeadline: now.Add(time.Hour), CreatedAt: now.Add(-time.Minute)}

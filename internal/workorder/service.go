@@ -151,8 +151,9 @@ type Context struct {
 	// a task that is no report's fix task has neither field, and both stay
 	// outside the context-freshness snapshot (component-feedback-reports
 	// invariant 34; req-production-feedback AC-10.5; DEC-149(3)).
-	FixReports          []reports.FixReportEntry `json:"fix_reports,omitempty"`
-	FixReportsTruncated *bool                    `json:"fix_reports_truncated,omitempty"`
+	FixReports          []reports.FixReportEntry  `json:"fix_reports,omitempty"`
+	FixReportsTruncated *bool                     `json:"fix_reports_truncated,omitempty"`
+	FindingLedger       []core.FindingLedgerEntry `json:"finding_ledger,omitempty"`
 }
 
 // PlanRevisionContext carries the durable request that caused a plan-stage
@@ -1239,6 +1240,29 @@ func (s *Service) contextForOrder(ctx context.Context, order core.WorkOrder) (Co
 	}
 	result.Diff, result.ReviewComparison, result.PullRequestDescription = review.diff, review.comparison, review.description
 	result.ChangeSummary = review.summary
+	ledger, ledgerErr := s.Store.ListTaskFindings(ctx, task.ID)
+	if ledgerErr != nil {
+		return Context{}, fmt.Errorf("list task findings: %w", ledgerErr)
+	}
+	if len(ledger) > 0 {
+		var changedPaths []string
+		if result.ChangeSummary != nil {
+			for _, f := range result.ChangeSummary.Files {
+				if f.Path != "" {
+					changedPaths = append(changedPaths, f.Path)
+				}
+				if f.PreviousPath != "" {
+					changedPaths = append(changedPaths, f.PreviousPath)
+				}
+			}
+		}
+		for i := range ledger {
+			if store.MatchFindingLocationToPaths(ledger[i].Location, changedPaths) {
+				ledger[i].PathMatched = true
+			}
+		}
+		result.FindingLedger = ledger
+	}
 	return result, nil
 }
 

@@ -406,6 +406,7 @@ func RunAll(t *testing.T, factory Factory) {
 		{"ContextFreshness", true, runContextFreshness},
 		{"ReviewSummary", true, runReviewSummary},
 		{"ReviewFailFast", true, runReviewFailFast},
+		{"FindingLedger", true, runFindingLedger},
 		{"RequirementInsight", true, RunRequirementInsightConformance},
 		{"Decisions", true, runDecisions},
 		{"Monitor", true, runMonitor},

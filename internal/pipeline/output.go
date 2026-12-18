@@ -47,6 +47,7 @@ type Review struct {
 	RequirementCitations    *core.RequirementCitationAssessment `json:"requirement_citations,omitempty"`
 	DoneCriteriaCoverage    *core.DoneCriteriaAssessment        `json:"done_criteria_coverage,omitempty"`
 	GovernanceAssessment    *core.GovernanceAssessment          `json:"governance_assessment,omitempty"`
+	Findings                []core.ReviewFinding                `json:"findings,omitempty"`
 }
 
 type AcceptanceCriterion struct {
@@ -173,6 +174,24 @@ func ValidateReview(value Review) (Review, error) {
 	}
 	if err := core.NormalizeDocumentationAssessment(value.DocumentationAssessment); err != nil {
 		return value, err
+	}
+	normalizedFindings, err := core.NormalizeReviewFindings(value.Findings)
+	if err != nil {
+		return value, err
+	}
+	value.Findings = normalizedFindings
+	hasBlocking := false
+	for _, f := range value.Findings {
+		if f.Severity.IsBlocking() {
+			hasBlocking = true
+			break
+		}
+	}
+	if value.Verdict == "changes_requested" && !hasBlocking {
+		return value, fmt.Errorf("changes_requested verdict requires at least one p1 or p2 finding")
+	}
+	if value.Verdict == "approve" && hasBlocking {
+		return value, fmt.Errorf("approve verdict cannot include p1 or p2 findings")
 	}
 	return value, nil
 }

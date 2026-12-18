@@ -79,7 +79,7 @@ func runNextActionReadFixtures(t *testing.T, st store.Store, ctx context.Context
 	}
 	bounceID := createRunningTask(t, st, ctx, workspace)
 	acceptReviewRound(t, st, ctx, bounceID, func(order core.WorkOrder, seat int) core.ReviewDecision {
-		return core.ReviewDecision{TaskID: bounceID, JobID: order.JobID, ReviewWorkOrderID: order.ID, ReviewRound: 1, ReviewSeat: seat, Verdict: "changes_requested", ReasonCode: "fix", Summary: "bounce", Feedback: "again", MaxBounces: 1}
+		return core.ReviewDecision{TaskID: bounceID, JobID: order.JobID, ReviewWorkOrderID: order.ID, ReviewRound: 1, ReviewSeat: seat, Verdict: "changes_requested", ReasonCode: "fix", Summary: "bounce", Feedback: "again", MaxBounces: 1, Findings: []core.ReviewFinding{{Severity: core.FindingSeverityP1, Problem: "again", RequestedFix: "fix"}}}
 	})
 	// A review-sourced limit, recorded without a source, keeps the review
 	// wording and Approve.

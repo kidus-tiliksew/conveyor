@@ -2494,6 +2494,17 @@ ORDER BY s.version DESC LIMIT 1`, workspace(ctx), id, version).Scan(&spec.Conten
 		if err := store.ValidateReviewAcceptance(ctx, lookup, taskFromDB(before), &decision, verificationState); err != nil {
 			return err
 		}
+		if len(decision.Findings) > 0 {
+			existing, err := listTaskFindingsTx(ctx, tx, workspace(ctx), decision.TaskID)
+			if err != nil {
+				return err
+			}
+			byID := findingsMap(existing)
+			store.AssignFindingIDs(&decision, byID)
+			if err := store.ValidateFindingReopens(decision.Findings, byID); err != nil {
+				return err
+			}
+		}
 
 		job, err := q.GetJob(ctx, db.GetJobParams{ID: decision.JobID, WorkspaceID: workspace(ctx)})
 		if err != nil || job.TaskID != decision.TaskID {
@@ -2566,6 +2577,11 @@ ORDER BY s.version DESC LIMIT 1`, workspace(ctx), id, version).Scan(&spec.Conten
 		}
 		if err := insertEvent(ctx, q, core.Event{TaskID: decision.TaskID, JobID: decision.JobID, Kind: "review.accepted", Payload: core.JSONPayload(map[string]any{"review_work_order_id": decision.ReviewWorkOrderID, "review_round": decision.ReviewRound, "review_seat": decision.ReviewSeat})}); err != nil {
 			return err
+		}
+		if len(decision.Findings) > 0 {
+			if err := recordTaskFindingsTx(ctx, tx, workspace(ctx), decision, time.Now().UTC()); err != nil {
+				return err
+			}
 		}
 		if decision.ClaimSession != "" {
 			if err := s.settleAcceptedReviewTx(ctx, tx, q, order, jobFromDB(job), time.Now().UTC()); err != nil {
@@ -2883,6 +2899,9 @@ func reviewDecisionPayload(decision core.ReviewDecision) []byte {
 	}
 	if decision.DocumentationAssessment != nil {
 		payload["documentation_assessment"] = decision.DocumentationAssessment
+	}
+	if len(decision.Findings) > 0 {
+		payload["findings"] = decision.Findings
 	}
 	return core.JSONPayload(payload)
 }

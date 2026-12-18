@@ -582,6 +582,7 @@ func runSealedVerificationReviewDrift(t *testing.T, x Fixture) {
 	}
 	decision.Verdict, decision.ReasonCode = "changes_requested", "reverify"
 	decision.Feedback = "req-fixture v2 was confirmed after the seal; submit the same head again for re-verification."
+	decision.Findings = []core.ReviewFinding{{Severity: core.FindingSeverityP1, Problem: decision.Feedback, RequestedFix: "re-verify under current authority"}}
 	requireOK(t, taskops.New(x.Backend).AcceptReviewDecision(ctx, decision))
 	task, err := x.Backend.GetTask(ctx, order.TaskID)
 	requireOK(t, err)

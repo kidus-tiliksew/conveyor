@@ -135,7 +135,25 @@ func (f *deltaFixture) claim(t *testing.T, id string) {
 }
 
 func (f *deltaFixture) submit() (map[string]any, error) {
-	return f.service.SubmitForReview(f.ctx, f.implement, f.sessionID(), f.head)
+	findings, err := f.st.ListTaskFindings(f.ctx, f.task.ID)
+	if err != nil {
+		return nil, err
+	}
+	var dispositions []core.FindingDisposition
+	for _, entry := range findings {
+		if entry.Status == core.FindingLedgerOpen {
+			dispositions = append(dispositions, core.FindingDisposition{
+				FindingID: entry.FindingID,
+				Status:    core.FindingDispositionFixed,
+				CommitSHA: f.head,
+				Evidence:  "fixed in follow-up head",
+				Rationale: "fixed in follow-up head",
+			})
+		}
+	}
+	return f.service.SubmitForReviewWithOptions(f.ctx, f.implement, f.sessionID(), f.head, SubmissionOptions{
+		FindingDispositions: dispositions,
+	})
 }
 
 func (f *deltaFixture) mustSubmit(t *testing.T) {
@@ -176,7 +194,7 @@ func (f *deltaFixture) bounce(t *testing.T, round int) {
 		if _, err := f.service.Claim(f.ctx, seat.ID, core.WorkOrderClaim{SessionID: session, ClientToken: "token-" + seat.ID, ClaimantID: "reviewer-" + seat.ID, OwnerUserID: "usr-reviewer", Agent: "codex", Model: "reviewer", Lease: time.Hour}); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := f.service.SubmitVerdict(f.ctx, seat.ID, session, pipeline.Review{Verdict: "changes_requested", ReasonCode: "tests", Summary: "revise", Feedback: "add a test for the empty input", GovernanceAssessment: &core.GovernanceAssessment{
+		if _, err := f.service.SubmitVerdict(f.ctx, seat.ID, session, pipeline.Review{Verdict: "changes_requested", ReasonCode: "tests", Summary: "revise", Feedback: "add a test for the empty input", Findings: []core.ReviewFinding{{Severity: core.FindingSeverityP2, Problem: "missing test", RequestedFix: "add a test for the empty input"}}, GovernanceAssessment: &core.GovernanceAssessment{
 			DesignApplicable: &applicable, DecisionCitable: &citable, CitedIDs: []string{}, UnknownIDs: []string{}, UngovernedIDs: []string{}, SupersededIDs: []string{}, Conflicts: []string{},
 		}}); err != nil {
 			t.Fatal(err)

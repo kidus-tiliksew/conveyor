@@ -32,6 +32,15 @@ Method:
   against the recorded SHA pair. Otherwise page the change with
   `read_review_material`.
 <!-- conveyor:delta-round -->
+- When `finding_ledger` is present in `get_work_order`, inspect the Finding and
+  Decision Ledger first (prioritizing entries with `path_matched: true`).
+  - You may always raise new `p1`/`p2` findings on any code in the reviewed change.
+  - When revisiting an item whose ledger status is `resolved`, `wont_fix`, or
+    `operator_decided`, you MUST cite `reopens_finding_id` and provide
+    concrete `reopen_evidence`; otherwise do not re-raise it.
+  - Classify every finding as `p1` (critical/correctness/security), `p2` (blocking
+    defect or missing AC/test), or `p3`/`p4` (advisory-only). `changes_requested`
+    requires at least one `p1` or `p2` finding; `approve` forbids `p1`/`p2`.
 - When the comparison scope is `delta` and the order's `review_kind` is not
   `refresh`, a complete review panel already judged the baseline commit.
   Review this round as follows:

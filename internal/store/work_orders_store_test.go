@@ -260,7 +260,7 @@ func TestMemoryReviewRequeueRecordsStageAdvance(t *testing.T) {
 	if err := storetestFor(st).CreateWorkOrder(ctx, core.WorkOrder{ID: job.ID, TaskID: task.ID, JobID: job.ID, Stage: job.Stage, ReviewRound: 1, ReviewSeat: 1}); err != nil {
 		t.Fatal(err)
 	}
-	if err := storetestFor(st).AcceptReviewDecision(ctx, core.ReviewDecision{TaskID: task.ID, JobID: job.ID, ReviewWorkOrderID: job.ID, ReviewRound: 1, ReviewSeat: 1, Verdict: "changes_requested", ReasonCode: "tests", Summary: "revise", Feedback: "fix it", MaxBounces: 3}); err != nil {
+	if err := storetestFor(st).AcceptReviewDecision(ctx, core.ReviewDecision{TaskID: task.ID, JobID: job.ID, ReviewWorkOrderID: job.ID, ReviewRound: 1, ReviewSeat: 1, Verdict: "changes_requested", ReasonCode: "tests", Summary: "revise", Feedback: "fix it", MaxBounces: 3, Findings: []core.ReviewFinding{{Severity: core.FindingSeverityP1, Problem: "fix it", RequestedFix: "fix"}}}); err != nil {
 		t.Fatal(err)
 	}
 	persisted, err := st.GetTask(ctx, task.ID)

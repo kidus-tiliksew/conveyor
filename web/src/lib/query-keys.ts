@@ -11,6 +11,10 @@ export function taskDetailQueryKey(workspace: string, taskId: string) {
   return ['task', workspace, taskId] as const
 }
 
+export function taskFindingsQueryKey(workspace: string, taskId: string) {
+  return ['task-findings', workspace, taskId] as const
+}
+
 /**
  * The one task-history page key (component-web-task-surfaces, History pages).
  * The empty cursor is the newest page. The task stream, dependency polling, and

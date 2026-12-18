@@ -720,3 +720,67 @@ func TestOrderRecoverDispositionsAtSealedCheckpoint(t *testing.T) {
 		t.Fatalf("recovery sent a direction: %+v", requests[0].body)
 	}
 }
+
+func TestOrderVerdictWithVerdictFileAndApprovedPlan(t *testing.T) {
+	c, seen := serveOrders(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/v1/work-orders/order-rev-plan-1/verdict" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"accepted":true,"verdict":"changes_requested"}`))
+			return
+		}
+		http.NotFound(w, r)
+	})
+
+	verdictPath := filepath.Join(t.TempDir(), "verdict.json")
+	verdictDoc := `{
+		"session_id": "sess-plan-1",
+		"verdict": "changes_requested",
+		"reason_code": "defect",
+		"summary": "missing plan criterion",
+		"feedback": "add validation",
+		"findings": [
+			{"severity": "p1", "location": "internal/store/finding_ledger.go:10", "ac_ref": "AC-1.1", "problem": "missing check", "requested_fix": "add check"}
+		],
+		"done_criteria_coverage": {
+			"applicable": true,
+			"summary": "AC-1.1 unsatisfied",
+			"satisfied": [],
+			"unsatisfied": ["AC-1.1"],
+			"unverified": [],
+			"conflicts": []
+		},
+		"requirement_citations": {
+			"cited_ids": [],
+			"unknown_ids": [],
+			"unserved_ids": [],
+			"conflicts": []
+		},
+		"governance_assessment": {
+			"design_applicable": false,
+			"decision_citable": false,
+			"cited_ids": [],
+			"unknown_ids": [],
+			"ungoverned_ids": [],
+			"superseded_ids": [],
+			"conflicts": []
+		}
+	}`
+	if err := os.WriteFile(verdictPath, []byte(verdictDoc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	stderr, code := runConveyorMain(t, c.base, "order", "verdict", "order-rev-plan-1", "--verdict-file", verdictPath)
+	if code != 0 {
+		t.Fatalf("order verdict with --verdict-file failed: exit=%d stderr=%q", code, stderr)
+	}
+	requests := posted(seen())
+	if len(requests) != 1 || requests[0].path != "/v1/work-orders/order-rev-plan-1/verdict" {
+		t.Fatalf("requests = %+v", requests)
+	}
+	if _, ok := requests[0].body["done_criteria_coverage"]; !ok {
+		t.Fatalf("expected done_criteria_coverage in verdict body: %+v", requests[0].body)
+	}
+	if _, ok := requests[0].body["governance_assessment"]; !ok {
+		t.Fatalf("expected governance_assessment in verdict body: %+v", requests[0].body)
+	}
+}

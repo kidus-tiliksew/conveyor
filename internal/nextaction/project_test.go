@@ -224,7 +224,7 @@ func TestDecisionWording(t *testing.T) {
 	for _, kind := range Kinds() {
 		entry, _ := Lookup(kind, "", "", "")
 		for _, choice := range entry.Choices {
-			typed := choice.ID == "redirect" || choice.ID == "decline" || choice.ID == "request_changes" || choice.ID == "answer" || choice.ID == "record_dispositions" || ((kind == KindMergeExecution || kind == KindCheckHold) && choice.ID == "close")
+			typed := choice.ID == "redirect" || choice.ID == "decline" || choice.ID == "request_changes" || choice.ID == "answer" || choice.ID == "record_dispositions" || choice.ID == "adjudicate_findings" || ((kind == KindMergeExecution || kind == KindCheckHold) && choice.ID == "close")
 			if typed != strings.HasSuffix(choice.Label, "…") {
 				t.Fatalf("%s choice %s label %q: ellipsis must mark typed input", kind, choice.ID, choice.Label)
 			}
@@ -735,6 +735,9 @@ func TestEscalationGateDetails(t *testing.T) {
 	})
 	if dispute.Kind != KindFindingDispute {
 		t.Fatalf("dispute kind=%s", dispute.Kind)
+	}
+	if len(dispute.Choices) == 0 || dispute.Choices[0].ID != "adjudicate_findings" || dispute.Choices[0].Path != "/v1/tasks/t2/adjudicate-findings" {
+		t.Fatalf("dispute choices=%+v, want adjudicate_findings on /v1/tasks/t2/adjudicate-findings", dispute.Choices)
 	}
 	if dispute.Details.FindingDispute == nil || dispute.Details.FindingDispute.HeadSHA != "abc1234" || dispute.Details.FindingDispute.ReviewRound != 2 || dispute.Details.FrozenReviewPolicy == nil {
 		t.Fatalf("dispute details=%+v", dispute.Details)

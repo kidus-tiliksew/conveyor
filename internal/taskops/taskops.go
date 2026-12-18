@@ -502,6 +502,44 @@ func (p *Plane) AcceptReviewDecision(ctx context.Context, decision core.ReviewDe
 	return err
 }
 
+// FindingLedgerBackend is implemented by stores supporting durable finding
+// dispositions and operator adjudications.
+type FindingLedgerBackend interface {
+	RecordFindingDispositionsCommand(context.Context, TaskLease, string, []core.FindingDisposition) error
+	AdjudicateFindingsCommand(context.Context, TaskLease, string, []core.FindingAdjudication, bool) (core.Task, error)
+}
+
+func (p *Plane) RecordFindingDispositions(ctx context.Context, taskID string, dispositions []core.FindingDisposition) error {
+	if p == nil || p.backend == nil {
+		return fmt.Errorf("taskops plane requires a backend")
+	}
+	b, ok := p.backend.(FindingLedgerBackend)
+	if !ok {
+		return fmt.Errorf("backend does not support finding dispositions")
+	}
+	if taskID == "" {
+		return fmt.Errorf("taskops task id is required")
+	}
+	return b.RecordFindingDispositionsCommand(ctx, TaskLease{taskID: taskID, seal: &leaseSeal{}}, taskID, dispositions)
+}
+
+func (p *Plane) AdjudicateFindings(ctx context.Context, taskID string, adjudications []core.FindingAdjudication, approveIfCleared bool) (core.Task, error) {
+	if p == nil || p.backend == nil {
+		return core.Task{}, fmt.Errorf("taskops plane requires a backend")
+	}
+	b, ok := p.backend.(FindingLedgerBackend)
+	if !ok {
+		return core.Task{}, fmt.Errorf("backend does not support finding adjudication")
+	}
+	if taskID == "" {
+		return core.Task{}, fmt.Errorf("taskops task id is required")
+	}
+	ctx, done := watch(ctx, taskID)
+	task, err := b.AdjudicateFindingsCommand(ctx, TaskLease{taskID: taskID, seal: &leaseSeal{}}, taskID, adjudications, approveIfCleared)
+	done(err)
+	return task, err
+}
+
 // TickOrderClock sends deadline commands for every task with elapsed work-order
 // clocks. Candidate discovery is a pure read; each task's transitions execute
 // under the same unforgeable, workspace-qualified command-plane lease.

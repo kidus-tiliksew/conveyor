@@ -833,6 +833,12 @@ func (m *memory) AcceptReviewDecisionCommand(ctx context.Context, lease taskops.
 	if err != nil {
 		return err
 	}
+	if len(decision.Findings) > 0 {
+		AssignFindingIDs(&decision, m.taskFindings[decision.TaskID])
+		if err := ValidateFindingReopens(decision.Findings, m.taskFindings[decision.TaskID]); err != nil {
+			return err
+		}
+	}
 	// A verdict records no rating and adds no seat: only a completed risk
 	// order gives an agent's rating, and a person's raise adds seats in its
 	// own act (req-risk-based-review AC-5.7, AC-7.2; component-review
@@ -865,6 +871,9 @@ func (m *memory) AcceptReviewDecisionCommand(ctx context.Context, lease taskops.
 		}
 	}
 	m.appendEventLocked(ctx, core.Event{TaskID: task.ID, JobID: decision.JobID, Kind: "review.accepted", Payload: core.JSONPayload(map[string]any{"review_work_order_id": decision.ReviewWorkOrderID, "review_round": decision.ReviewRound, "review_seat": decision.ReviewSeat})})
+	if len(decision.Findings) > 0 {
+		m.recordTaskFindingsLocked(decision, time.Now().UTC())
+	}
 	if decision.ClaimSession != "" {
 		if err := m.settleAcceptedReviewLocked(ctx, decision, order, job, time.Now().UTC()); err != nil {
 			return err
@@ -1138,6 +1147,9 @@ func reviewDecisionPayload(decision core.ReviewDecision) []byte {
 	}
 	if decision.DocumentationAssessment != nil {
 		payload["documentation_assessment"] = decision.DocumentationAssessment
+	}
+	if len(decision.Findings) > 0 {
+		payload["findings"] = decision.Findings
 	}
 	return core.JSONPayload(payload)
 }

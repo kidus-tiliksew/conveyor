@@ -3046,7 +3046,7 @@ func TestRecoverWorkOrderAfterChangesRequestedBounce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = storetest.For(st).AcceptReviewDecision(ctx, core.ReviewDecision{TaskID: task.ID, JobID: review.JobID, ReviewWorkOrderID: review.ID, ClaimSession: claimedReview.SessionID, ReviewRound: 1, ReviewSeat: 1, Verdict: "changes_requested", ReasonCode: "tests", Summary: "revise", Feedback: "fix it", MaxBounces: 3}); err != nil {
+	if err = storetest.For(st).AcceptReviewDecision(ctx, core.ReviewDecision{TaskID: task.ID, JobID: review.JobID, ReviewWorkOrderID: review.ID, ClaimSession: claimedReview.SessionID, ReviewRound: 1, ReviewSeat: 1, Verdict: "changes_requested", ReasonCode: "tests", Summary: "revise", Feedback: "fix it", MaxBounces: 3, Findings: []core.ReviewFinding{{Severity: core.FindingSeverityP1, Problem: "fix it", RequestedFix: "fix"}}}); err != nil {
 		t.Fatal(err)
 	}
 	implementTwo := core.WorkOrder{ID: task.ID + "-implement-2", TaskID: task.ID, JobID: task.ID + "-implement-2", Stage: core.StageImplement, State: core.WorkOrderQueued, QueueEnteredAt: now, QueueDeadline: now.Add(time.Hour), CreatedAt: now.Add(-time.Minute)}
@@ -3640,7 +3640,7 @@ func TestWarmSessionBounceClaimsNextOrderReusesPRAndCannotSelfReview(t *testing.
 		t.Fatal(err)
 	}
 	designApplicable, decisionCitable := true, false
-	if _, err = service.SubmitVerdict(ctx, firstReview.ID, "independent-review-1", pipeline.Review{Verdict: "changes_requested", ReasonCode: "tests", Summary: "add coverage", Feedback: "add the loop test", GovernanceAssessment: &core.GovernanceAssessment{
+	if _, err = service.SubmitVerdict(ctx, firstReview.ID, "independent-review-1", pipeline.Review{Verdict: "changes_requested", ReasonCode: "tests", Summary: "add coverage", Feedback: "add the loop test", Findings: []core.ReviewFinding{{Severity: core.FindingSeverityP2, Problem: "missing loop test", RequestedFix: "add the loop test"}}, GovernanceAssessment: &core.GovernanceAssessment{
 		DesignApplicable: &designApplicable, DecisionCitable: &decisionCitable, CitedIDs: []string{}, UnknownIDs: []string{}, UngovernedIDs: []string{}, SupersededIDs: []string{}, Conflicts: []string{},
 	}}); err != nil {
 		t.Fatal(err)
@@ -3667,7 +3667,15 @@ func TestWarmSessionBounceClaimsNextOrderReusesPRAndCannotSelfReview(t *testing.
 	}
 	reviewTargetHead = "commit-sha-2"
 	prepareSubmissionTest(service)
-	secondSubmit, err := service.SubmitForReview(ctx, secondImplement.ID, implementSession, submissionTestHead(service))
+	secondSubmit, err := service.SubmitForReviewWithOptions(ctx, secondImplement.ID, implementSession, submissionTestHead(service), SubmissionOptions{
+		FindingDispositions: []core.FindingDisposition{{
+			FindingID: "F-1-1-1",
+			Status:    core.FindingDispositionFixed,
+			CommitSHA: submissionTestHead(service),
+			Evidence:  "added loop test",
+			Rationale: "added loop test",
+		}},
+	})
 	if err != nil || secondSubmit["pr_url"] != firstSubmit["pr_url"] || openCalls != 2 {
 		t.Fatalf("second submit=%v first=%v calls=%d err=%v", secondSubmit, firstSubmit, openCalls, err)
 	}
@@ -3871,6 +3879,7 @@ func TestSubmitVerdictUnresolvedApprovalRemainsRetryable(t *testing.T) {
 				t.Fatal("refusal queued publication")
 			}
 			review.Verdict, review.ReasonCode, review.Feedback = "changes_requested", "validation", "Complete required validation"
+			review.Findings = []core.ReviewFinding{{Severity: core.FindingSeverityP2, Problem: "missing validation", RequestedFix: "Complete required validation"}}
 			if _, err = service.SubmitVerdict(ctx, job.ID, "review-session", review); err != nil {
 				t.Fatal(err)
 			}

@@ -26,6 +26,7 @@ func submitCmd() *cobra.Command {
 	var reviewSeatsFlag int
 	var governancePreview bool
 	var skipDesigns, attachDesigns []string
+	var findingDispositionsFile string
 	cmd := &cobra.Command{Use: "submit <task-id>", Short: "Push the task branch, open its pull request locally, and submit for review", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 		// --review-seats declares the next round's review seat count only when
 		// set; an invalid count is refused before any credential, template,
@@ -50,7 +51,17 @@ func submitCmd() *cobra.Command {
 		if err != nil {
 			return err
 		}
-		result, err := c.submitTaskWith(cmd.Context(), args[0], os.Getenv("CONVEYOR_WORK_ORDER_ID"), os.Getenv("CONVEYOR_SESSION_ID"), directory, reviewSeats, governancePreview, dispositions)
+		var findingDispositions []core.FindingDisposition
+		if strings.TrimSpace(findingDispositionsFile) != "" {
+			raw, readErr := os.ReadFile(findingDispositionsFile)
+			if readErr != nil {
+				return fmt.Errorf("read finding dispositions: %w", readErr)
+			}
+			if decErr := json.Unmarshal(raw, &findingDispositions); decErr != nil {
+				return fmt.Errorf("parse finding dispositions: %w", decErr)
+			}
+		}
+		result, err := c.submitTaskWithOptions(cmd.Context(), args[0], os.Getenv("CONVEYOR_WORK_ORDER_ID"), os.Getenv("CONVEYOR_SESSION_ID"), directory, reviewSeats, governancePreview, dispositions, findingDispositions)
 		if err != nil {
 			return err
 		}
@@ -70,6 +81,7 @@ func submitCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&governancePreview, "governance-preview", false, "list unattached governs-matched designs without submitting")
 	cmd.Flags().StringArrayVar(&skipDesigns, "skip-design", nil, "skip a candidate as id=reason; repeatable")
 	cmd.Flags().StringArrayVar(&attachDesigns, "attach-design", nil, "attach a candidate by id; repeatable")
+	cmd.Flags().StringVar(&findingDispositionsFile, "finding-dispositions-file", "", "path to JSON array of finding dispositions")
 	return cmd
 }
 
@@ -106,6 +118,10 @@ func (c *client) submitTask(ctx context.Context, taskID, orderID, session, direc
 }
 
 func (c *client) submitTaskWith(ctx context.Context, taskID, orderID, session, directory string, reviewSeats *int, preview bool, dispositions []core.SubmissionGovernanceDisposition) (result map[string]any, retErr error) {
+	return c.submitTaskWithOptions(ctx, taskID, orderID, session, directory, reviewSeats, preview, dispositions, nil)
+}
+
+func (c *client) submitTaskWithOptions(ctx context.Context, taskID, orderID, session, directory string, reviewSeats *int, preview bool, dispositions []core.SubmissionGovernanceDisposition, findingDispositions []core.FindingDisposition) (result map[string]any, retErr error) {
 	if orderID == "" || session == "" {
 		return nil, fmt.Errorf("CONVEYOR_WORK_ORDER_ID and CONVEYOR_SESSION_ID are required; run from the claimed task session")
 	}
@@ -246,6 +262,9 @@ func (c *client) submitTaskWith(ctx context.Context, taskID, orderID, session, d
 	}
 	if len(dispositions) > 0 {
 		request["governance_dispositions"] = dispositions
+	}
+	if len(findingDispositions) > 0 {
+		request["finding_dispositions"] = findingDispositions
 	}
 	body, _ := json.Marshal(request)
 	err = c.workerDoContext(ctx, http.MethodPost, endpoint+"/submit-for-review", body, &result, c.token)

@@ -1183,6 +1183,7 @@ type ReviewDecision struct {
 	ReviewScope             string
 	BaselineSHA             string
 	HeadSHA                 string
+	Findings                []ReviewFinding
 	RequiredModel           string
 	RequiredHarness         string
 	RequiredEffort          string
@@ -1356,4 +1357,243 @@ type VerificationDelivery struct {
 	CreatedAt, UpdatedAt                                                       time.Time
 	LastAttemptAt, NextAttemptAt                                               *time.Time
 	Summary                                                                    string
+}
+
+// FindingSeverity classifies review findings from blocking (p1, p2) to
+// advisory-only (p3, p4).
+type FindingSeverity string
+
+const (
+	FindingSeverityP1 FindingSeverity = "p1"
+	FindingSeverityP2 FindingSeverity = "p2"
+	FindingSeverityP3 FindingSeverity = "p3"
+	FindingSeverityP4 FindingSeverity = "p4"
+)
+
+func (s FindingSeverity) Valid() bool {
+	return s == FindingSeverityP1 || s == FindingSeverityP2 || s == FindingSeverityP3 || s == FindingSeverityP4
+}
+
+func (s FindingSeverity) IsBlocking() bool {
+	return s == FindingSeverityP1 || s == FindingSeverityP2
+}
+
+// ReviewFinding is a structured finding emitted on a review verdict.
+type ReviewFinding struct {
+	ID               string          `json:"id,omitempty"`
+	Severity         FindingSeverity `json:"severity"`
+	Location         string          `json:"location,omitempty"`
+	ACRef            string          `json:"ac_ref,omitempty"`
+	Problem          string          `json:"problem"`
+	RequestedFix     string          `json:"requested_fix"`
+	ReopensFindingID string          `json:"reopens_finding_id,omitempty"`
+	ReopenEvidence   string          `json:"reopen_evidence,omitempty"`
+}
+
+// NormalizeReviewFindings trims, validates, and normalizes structured review findings.
+func NormalizeReviewFindings(findings []ReviewFinding) ([]ReviewFinding, error) {
+	if len(findings) == 0 {
+		return nil, nil
+	}
+	out := make([]ReviewFinding, len(findings))
+	for i, f := range findings {
+		sev := FindingSeverity(strings.ToLower(strings.TrimSpace(string(f.Severity))))
+		if !sev.Valid() {
+			return nil, fmt.Errorf("finding[%d]: severity %q must be p1, p2, p3, or p4", i, f.Severity)
+		}
+		problem := strings.TrimSpace(f.Problem)
+		if problem == "" {
+			return nil, fmt.Errorf("finding[%d]: problem is required", i)
+		}
+		requestedFix := strings.TrimSpace(f.RequestedFix)
+		if requestedFix == "" {
+			return nil, fmt.Errorf("finding[%d]: requested_fix is required", i)
+		}
+		reopensID := strings.TrimSpace(f.ReopensFindingID)
+		reopenEvidence := strings.TrimSpace(f.ReopenEvidence)
+		if reopensID != "" && reopenEvidence == "" {
+			return nil, fmt.Errorf("finding[%d]: reopen_evidence is required when reopens_finding_id is set", i)
+		}
+		if reopenEvidence != "" && reopensID == "" {
+			return nil, fmt.Errorf("finding[%d]: reopens_finding_id is required when reopen_evidence is set", i)
+		}
+		out[i] = ReviewFinding{
+			ID:               strings.TrimSpace(f.ID),
+			Severity:         sev,
+			Location:         strings.TrimSpace(f.Location),
+			ACRef:            strings.TrimSpace(f.ACRef),
+			Problem:          problem,
+			RequestedFix:     requestedFix,
+			ReopensFindingID: reopensID,
+			ReopenEvidence:   reopenEvidence,
+		}
+	}
+	return out, nil
+}
+
+// FindingDispositionStatus is the implementer's disposition for an open finding.
+type FindingDispositionStatus string
+
+const (
+	FindingDispositionFixed            FindingDispositionStatus = "fixed"
+	FindingDispositionWontFix          FindingDispositionStatus = "wont_fix"
+	FindingDispositionDisputed         FindingDispositionStatus = "disputed"
+	FindingDispositionAcceptedAdvisory FindingDispositionStatus = "accepted_advisory"
+)
+
+func (s FindingDispositionStatus) Valid() bool {
+	return s == FindingDispositionFixed || s == FindingDispositionWontFix ||
+		s == FindingDispositionDisputed || s == FindingDispositionAcceptedAdvisory
+}
+
+// FindingDisposition records an implementer's response to a ledger finding.
+type FindingDisposition struct {
+	FindingID string                   `json:"finding_id"`
+	Status    FindingDispositionStatus `json:"status"`
+	CommitSHA string                   `json:"commit_sha,omitempty"`
+	Evidence  string                   `json:"evidence,omitempty"`
+	Rationale string                   `json:"rationale,omitempty"`
+}
+
+// NormalizeFindingDispositions trims and validates implementer finding dispositions.
+func NormalizeFindingDispositions(dispositions []FindingDisposition) ([]FindingDisposition, error) {
+	if len(dispositions) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(dispositions))
+	out := make([]FindingDisposition, 0, len(dispositions))
+	for i, d := range dispositions {
+		id := strings.TrimSpace(d.FindingID)
+		if id == "" {
+			return nil, fmt.Errorf("finding_dispositions[%d]: finding_id is required", i)
+		}
+		if _, dup := seen[id]; dup {
+			return nil, fmt.Errorf("finding_dispositions[%d]: duplicate finding_id %q", i, id)
+		}
+		seen[id] = struct{}{}
+		status := FindingDispositionStatus(strings.ToLower(strings.TrimSpace(string(d.Status))))
+		if !status.Valid() {
+			return nil, fmt.Errorf("finding_dispositions[%d]: invalid status %q (must be fixed, wont_fix, disputed, or accepted_advisory)", i, d.Status)
+		}
+		commitSHA := strings.TrimSpace(d.CommitSHA)
+		evidence := strings.TrimSpace(d.Evidence)
+		rationale := strings.TrimSpace(d.Rationale)
+		switch status {
+		case FindingDispositionFixed:
+			if commitSHA == "" {
+				return nil, fmt.Errorf("finding_dispositions[%d] (%s): commit_sha is required when status is fixed", i, id)
+			}
+			if evidence == "" {
+				return nil, fmt.Errorf("finding_dispositions[%d] (%s): evidence is required when status is fixed", i, id)
+			}
+		case FindingDispositionWontFix, FindingDispositionDisputed:
+			if rationale == "" {
+				return nil, fmt.Errorf("finding_dispositions[%d] (%s): rationale is required when status is %s", i, id, status)
+			}
+		}
+		out = append(out, FindingDisposition{
+			FindingID: id,
+			Status:    status,
+			CommitSHA: commitSHA,
+			Evidence:  evidence,
+			Rationale: rationale,
+		})
+	}
+	return out, nil
+}
+
+// FindingLedgerStatus is the durable lifecycle state of a finding in the
+// Finding and Decision Ledger.
+type FindingLedgerStatus string
+
+const (
+	FindingLedgerOpen            FindingLedgerStatus = "open"
+	FindingLedgerResolved        FindingLedgerStatus = "resolved"
+	FindingLedgerWontFix         FindingLedgerStatus = "wont_fix"
+	FindingLedgerDisputed        FindingLedgerStatus = "disputed"
+	FindingLedgerOperatorDecided FindingLedgerStatus = "operator_decided"
+)
+
+func (s FindingLedgerStatus) RequiresReopenEvidence() bool {
+	return s == FindingLedgerResolved || s == FindingLedgerWontFix || s == FindingLedgerOperatorDecided
+}
+
+// FindingLedgerEntry is one durable row in the task's Finding and Decision Ledger.
+type FindingLedgerEntry struct {
+	FindingID          string                   `json:"finding_id"`
+	TaskID             string                   `json:"task_id"`
+	ReviewWorkOrderID  string                   `json:"review_work_order_id"`
+	ReviewRound        int                      `json:"review_round"`
+	ReviewSeat         int                      `json:"review_seat"`
+	Severity           FindingSeverity          `json:"severity"`
+	Location           string                   `json:"location,omitempty"`
+	ACRef              string                   `json:"ac_ref,omitempty"`
+	Problem            string                   `json:"problem"`
+	RequestedFix       string                   `json:"requested_fix"`
+	ReopensFindingID   string                   `json:"reopens_finding_id,omitempty"`
+	ReopenEvidence     string                   `json:"reopen_evidence,omitempty"`
+	Status             FindingLedgerStatus      `json:"status"`
+	DispositionStatus  FindingDispositionStatus `json:"disposition_status,omitempty"`
+	FixCommitSHA       string                   `json:"fix_commit_sha,omitempty"`
+	FixEvidence        string                   `json:"fix_evidence,omitempty"`
+	DispositionReason  string                   `json:"disposition_reason,omitempty"`
+	OperatorResolution string                   `json:"operator_resolution,omitempty"`
+	OperatorRationale  string                   `json:"operator_rationale,omitempty"`
+	OperatorActorID    string                   `json:"operator_actor_id,omitempty"`
+	PathMatched        bool                     `json:"path_matched,omitempty"`
+	CreatedAt          time.Time                `json:"created_at"`
+	UpdatedAt          time.Time                `json:"updated_at"`
+}
+
+// FindingAdjudicationResolution is the operator's ruling on a disputed finding.
+type FindingAdjudicationResolution string
+
+const (
+	AdjudicationUpheld    FindingAdjudicationResolution = "upheld"
+	AdjudicationOverruled FindingAdjudicationResolution = "overruled"
+	AdjudicationWontFix   FindingAdjudicationResolution = "wont_fix"
+)
+
+func (r FindingAdjudicationResolution) Valid() bool {
+	return r == AdjudicationUpheld || r == AdjudicationOverruled || r == AdjudicationWontFix
+}
+
+// FindingAdjudication records an operator's decision for one ledger finding.
+type FindingAdjudication struct {
+	FindingID  string                        `json:"finding_id"`
+	Resolution FindingAdjudicationResolution `json:"resolution"`
+	Rationale  string                        `json:"rationale"`
+}
+
+// NormalizeFindingAdjudications trims and validates operator finding adjudications.
+func NormalizeFindingAdjudications(items []FindingAdjudication) ([]FindingAdjudication, error) {
+	if len(items) == 0 {
+		return nil, fmt.Errorf("adjudications are required")
+	}
+	seen := make(map[string]struct{}, len(items))
+	out := make([]FindingAdjudication, 0, len(items))
+	for i, item := range items {
+		id := strings.TrimSpace(item.FindingID)
+		if id == "" {
+			return nil, fmt.Errorf("adjudications[%d]: finding_id is required", i)
+		}
+		if _, dup := seen[id]; dup {
+			return nil, fmt.Errorf("adjudications[%d]: duplicate finding_id %q", i, id)
+		}
+		seen[id] = struct{}{}
+		res := FindingAdjudicationResolution(strings.ToLower(strings.TrimSpace(string(item.Resolution))))
+		if !res.Valid() {
+			return nil, fmt.Errorf("adjudications[%d] (%s): invalid resolution %q (must be upheld, overruled, or wont_fix)", i, id, item.Resolution)
+		}
+		rationale := strings.TrimSpace(item.Rationale)
+		if rationale == "" {
+			return nil, fmt.Errorf("adjudications[%d] (%s): rationale is required for operator_decided", i, id)
+		}
+		out = append(out, FindingAdjudication{
+			FindingID:  id,
+			Resolution: res,
+			Rationale:  rationale,
+		})
+	}
+	return out, nil
 }

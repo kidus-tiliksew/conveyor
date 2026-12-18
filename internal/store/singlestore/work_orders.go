@@ -1176,6 +1176,11 @@ func (s *Store) SubmitImplementationCommand(ctx context.Context, lease taskops.T
 		if err = store.ValidateSubmissionJob(order, job, found); err != nil {
 			return err
 		}
+		if len(request.FindingDispositions) > 0 {
+			if err = recordFindingDispositionsTx(ctx, tx, documentWorkspace(ctx), order.TaskID, request.FindingDispositions); err != nil {
+				return err
+			}
+		}
 		ended := request.EndedAt.UTC()
 		if ended.IsZero() {
 			ended = time.Now().UTC()

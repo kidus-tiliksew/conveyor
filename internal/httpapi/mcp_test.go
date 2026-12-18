@@ -1141,6 +1141,7 @@ func TestMCPClaimantBoundToolsRejectForeignUsers(t *testing.T) {
 					"markdown":      "## Approach\nUse the approved path.\n\n## Files touched\n- internal/httpapi/mcp.go\n\n## Ordering\n1. Implement.\n\n## Risks\n- Drift.\n\n## Done criteria\n- The change is tested.",
 					"decomposition": []any{}, "timeout_seconds": 0.001,
 					"verdict": "changes_requested", "reason_code": "tests", "summary": "claimant admission succeeds", "feedback": "add coverage",
+					"findings":               []any{map[string]any{"severity": "p2", "problem": "missing coverage", "requested_fix": "add coverage"}},
 					"requirement_citations":  map[string]any{"applicable": false, "cited_ids": []any{}, "unknown_ids": []any{}, "unserved_ids": []any{}, "conflicts": []any{}},
 					"done_criteria_coverage": map[string]any{"applicable": false, "summary": "No execution plan is available", "satisfied": []any{}, "unsatisfied": []any{}, "unverified": []any{}, "conflicts": []any{}},
 					"governance_assessment":  map[string]any{"design_applicable": false, "decision_citable": false, "cited_ids": []any{}, "unknown_ids": []any{}, "ungoverned_ids": []any{}, "superseded_ids": []any{}, "conflicts": []any{}},
@@ -2544,6 +2545,7 @@ func TestMCPApprovalCoverageGuardForUser(t *testing.T) {
 				t.Fatalf("MCP refusal consumed claim or appended events: state=%s events %d->%d", order.State, len(before), len(after))
 			}
 			args["verdict"], args["reason_code"], args["feedback"] = "changes_requested", "validation", "Complete required validation"
+			args["findings"] = []any{map[string]any{"severity": "p2", "problem": "missing validation", "requested_fix": "Complete required validation"}}
 			if _, err = server.callMCPTool(request, "submit_review_verdict", args); err != nil {
 				t.Fatalf("corrected verdict: %v", err)
 			}

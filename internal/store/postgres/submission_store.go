@@ -327,6 +327,11 @@ func (s *Store) SubmitImplementationCommand(ctx context.Context, lease taskops.T
 		if err = store.ValidateSubmissionJob(order, core.Job{ID: order.JobID, TaskID: jobTaskID, State: current}, found); err != nil {
 			return err
 		}
+		if len(request.FindingDispositions) > 0 {
+			if err = recordFindingDispositionsTx(ctx, tx, workspace(ctx), order.TaskID, request.FindingDispositions); err != nil {
+				return err
+			}
+		}
 		jobs, err := q.ListJobs(ctx, db.ListJobsParams{TaskID: order.TaskID, WorkspaceID: workspace(ctx)})
 		if err != nil {
 			return err

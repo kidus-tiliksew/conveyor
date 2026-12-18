@@ -250,6 +250,9 @@ func TestReviewAcceptanceTransactionIntegration(t *testing.T) {
 			claimed, err := storetest.For(s).ClaimWorkOrder(ctx, order.ID, core.WorkOrderClaim{SessionID: task.ID + "-session", ClientToken: task.ID + "-token", Lease: time.Minute, ExecutionTimeout: time.Hour})
 			taskTestOK(t, err)
 			decision := core.ReviewDecision{TaskID: task.ID, JobID: job.ID, ReviewWorkOrderID: order.ID, ClaimSession: claimed.SessionID, ReviewRound: 1, ReviewSeat: 1, Verdict: verdict, ReasonCode: verdict, Summary: "checked", Feedback: "Update the implementation.", ReviewedCommitSHA: "head", PublicationEligible: true, MaxBounces: 3}
+			if verdict == "changes_requested" {
+				decision.Findings = []core.ReviewFinding{{Severity: core.FindingSeverityP1, Problem: "blocking defect", RequestedFix: "Update the implementation."}}
+			}
 			// A rejected audit insert must leave the claimed attempt and all
 			// acceptance projections intact for a retry with the same decision.
 			bad := store.WithActor(ctx, store.Actor{ID: "bad\x00actor", Role: core.ActorUser})

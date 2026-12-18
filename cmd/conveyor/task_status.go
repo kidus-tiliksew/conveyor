@@ -320,6 +320,8 @@ func choiceCommand(taskID string, action nextActionView, choice nextActionChoice
 		return "conveyor task restart " + taskID, true
 	case onTask && choice.ID == "close":
 		return "conveyor task close " + taskID, true
+	case onTask && strings.HasSuffix(choice.Path, "/adjudicate-findings") && choice.ID == "adjudicate_findings":
+		return "conveyor task adjudicate " + taskID + ` --finding <id> --resolution <upheld|overruled|wont_fix> --rationale "<rationale>"`, true
 	case onTask && choice.ID == "remove_dependency":
 		dependency := pathSegmentAfter(choice.Path, "dependencies")
 		if dependency == "" {

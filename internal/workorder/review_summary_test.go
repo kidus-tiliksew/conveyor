@@ -114,6 +114,9 @@ func newSummaryFixture(t *testing.T) *summaryFixture {
 		session := fmt.Sprintf("seat-%d-session", i+1)
 		f.claim(orders[i].ID, session)
 		decision := core.ReviewDecision{TaskID: f.taskID, JobID: orders[i].JobID, ReviewWorkOrderID: orders[i].ID, ReviewRound: 1, ReviewSeat: i + 1, ClaimSession: session, Verdict: verdict, ReasonCode: "verified", Summary: "seat verdict", Feedback: "seat feedback", PolicyVersion: 1, MaxBounces: 5}
+		if verdict == "changes_requested" {
+			decision.Findings = []core.ReviewFinding{{Severity: core.FindingSeverityP1, Problem: "seat defect", RequestedFix: "fix"}}
+		}
 		f.ok(taskops.New(st).AcceptReviewDecision(base, decision))
 	}
 	return f

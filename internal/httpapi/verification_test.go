@@ -1508,6 +1508,7 @@ func TestVerificationReviewAuthorityDrift(t *testing.T) {
 		args["verdict"], args["verification_assessment"] = verdict, assessment
 		if verdict == "changes_requested" {
 			args["reason_code"], args["feedback"] = "reverify", "component-fixture v4 was confirmed after the seal; submit the same head again so verification runs under v4."
+			args["findings"] = []any{map[string]any{"severity": "p2", "problem": "authority drift", "requested_fix": "submit the same head again so verification runs under v4"}}
 		}
 		args["governance_assessment"] = map[string]any{"design_applicable": true, "decision_citable": false, "cited_ids": []any{"component-fixture"}, "unknown_ids": []any{}, "ungoverned_ids": []any{}, "superseded_ids": []any{}, "conflicts": []any{}}
 		args["workspace_id"], args["work_order_id"], args["session_id"] = "demo", review.ID, "review-session"

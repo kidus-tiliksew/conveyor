@@ -877,6 +877,11 @@ func (f *fixture) review(changes ...bool) {
 		review.Verdict = "changes_requested"
 		review.ReasonCode = "tests"
 		review.Feedback = "Fixture requires a new source revision and fresh verification."
+		review.Findings = []core.ReviewFinding{{
+			Severity:     core.FindingSeverityP2,
+			Problem:      "fixture requires new source revision",
+			RequestedFix: "push a new source revision and re-verify",
+		}}
 	}
 	if err := f.rpc("submit_review_verdict", review, nil); err != nil {
 		actual, getErr := f.b.GetWorkOrder(f.ctx, f.order.ID)
@@ -980,7 +985,16 @@ func Run(t *testing.T, factory func(*testing.T) store.Backend) {
 		f.uiObserved = false
 		f.uiComplete = false
 		f.mu.Unlock()
-		must(t, f.rpc("submit_for_review", map[string]string{"head_sha": f.head}, nil))
+		must(t, f.rpc("submit_for_review", map[string]any{
+			"head_sha": f.head,
+			"finding_dispositions": []core.FindingDisposition{{
+				FindingID: "F-1-1-1",
+				Status:    core.FindingDispositionFixed,
+				CommitSHA: f.head,
+				Evidence:  "fixture: next revision",
+				Rationale: "pushed new source revision",
+			}},
+		}, nil))
 		f.claim(core.StageVerify)
 		must(t, f.rpc("prepare_verification", workorder.VerificationPrepareRequest{RequestKey: "new-head"}, &f.snapshot))
 		if f.snapshot.Contexts[0].ID == old.Contexts[0].ID || f.snapshot.Contexts[0].Revisions[0].SHA == old.Contexts[0].Revisions[0].SHA {

@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -9,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -23,7 +26,7 @@ import (
 
 func orderCmd() *cobra.Command {
 	cmd := &cobra.Command{Use: "order", Short: "List, recover, redispatch, or retire work orders, or report usage"}
-	cmd.AddCommand(orderListCmd(), orderRecoverCmd(), orderRedispatchCmd(), orderRetireCmd(), orderReportUsageCmd(), orderOpsCmd())
+	cmd.AddCommand(orderListCmd(), orderRecoverCmd(), orderRedispatchCmd(), orderRetireCmd(), orderReportUsageCmd(), orderVerdictCmd(), orderOpsCmd())
 	return cmd
 }
 
@@ -476,4 +479,80 @@ func writeOrderResult(w io.Writer, response json.RawMessage, asJSON bool, human 
 	}
 	_, err := fmt.Fprintln(w, human)
 	return err
+}
+
+func orderVerdictCmd() *cobra.Command {
+	var session, verdict, reasonCode, summary, feedback, findingsFile, verdictFile string
+	var asJSON bool
+	cmd := &cobra.Command{
+		Use:   "verdict <order-id>",
+		Short: "Submit a structured review verdict for a claimed review work order",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runOrderVerdict(cmd.Context(), newClient(), cmd.OutOrStdout(), args[0], session, verdict, reasonCode, summary, feedback, findingsFile, verdictFile, asJSON)
+		},
+	}
+	cmd.Flags().StringVar(&session, "session", "", "claiming session ID")
+	cmd.Flags().StringVar(&verdict, "verdict", "", "review verdict: approve or changes_requested")
+	cmd.Flags().StringVar(&reasonCode, "reason-code", "", "short verdict reason code")
+	cmd.Flags().StringVar(&summary, "summary", "", "concise verdict summary")
+	cmd.Flags().StringVar(&feedback, "feedback", "", "verdict feedback")
+	cmd.Flags().StringVar(&findingsFile, "findings-file", "", "path to JSON array of structured P1-P4 findings")
+	cmd.Flags().StringVar(&verdictFile, "verdict-file", "", "path to JSON verdict document (including required assessments)")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "print the server body verbatim")
+	return cmd
+}
+
+func runOrderVerdict(ctx context.Context, c *client, w io.Writer, orderID, session, verdict, reasonCode, summary, feedback, findingsFile, verdictFile string, asJSON bool) error {
+	payload := map[string]any{}
+	if strings.TrimSpace(verdictFile) != "" {
+		raw, err := os.ReadFile(verdictFile)
+		if err != nil {
+			return fmt.Errorf("read verdict file: %w", err)
+		}
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.UseNumber()
+		if err := dec.Decode(&payload); err != nil {
+			return fmt.Errorf("parse verdict file: %w", err)
+		}
+		if payload == nil {
+			payload = map[string]any{}
+		}
+	}
+	if s := strings.TrimSpace(session); s != "" || payload["session_id"] == nil {
+		payload["session_id"] = s
+	}
+	if v := strings.TrimSpace(verdict); v != "" || payload["verdict"] == nil {
+		payload["verdict"] = v
+	}
+	if rc := strings.TrimSpace(reasonCode); rc != "" || payload["reason_code"] == nil {
+		payload["reason_code"] = rc
+	}
+	if summary != "" || payload["summary"] == nil {
+		payload["summary"] = summary
+	}
+	if feedback != "" || payload["feedback"] == nil {
+		payload["feedback"] = feedback
+	}
+	if strings.TrimSpace(findingsFile) != "" {
+		raw, err := os.ReadFile(findingsFile)
+		if err != nil {
+			return fmt.Errorf("read findings file: %w", err)
+		}
+		var findings []json.RawMessage
+		if err := json.Unmarshal(raw, &findings); err != nil {
+			return fmt.Errorf("parse findings file: %w", err)
+		}
+		payload["findings"] = findings
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	var out json.RawMessage
+	if err := c.workerDoContext(ctx, http.MethodPost, "/v1/work-orders/"+url.PathEscape(orderID)+"/verdict", body, &out, c.token); err != nil {
+		return err
+	}
+	verdictLabel, _ := payload["verdict"].(string)
+	return writeOrderResult(w, out, asJSON, fmt.Sprintf("submitted verdict %s for work order %s", verdictLabel, orderID))
 }

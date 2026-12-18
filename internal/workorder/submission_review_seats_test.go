@@ -107,7 +107,26 @@ func (f *reviewSeatsFixture) plan(t *testing.T, count *int, approve bool) {
 }
 
 func (f *reviewSeatsFixture) submit(seats *int) (map[string]any, error) {
-	return f.service.SubmitForReviewWithReviewSeats(f.ctx, f.implement, reviewSeatsSession, f.headSHA, seats, nil)
+	findings, err := f.st.ListTaskFindings(f.ctx, f.task.ID)
+	if err != nil {
+		return nil, err
+	}
+	var dispositions []core.FindingDisposition
+	for _, entry := range findings {
+		if entry.Status == core.FindingLedgerOpen {
+			dispositions = append(dispositions, core.FindingDisposition{
+				FindingID: entry.FindingID,
+				Status:    core.FindingDispositionFixed,
+				CommitSHA: f.headSHA,
+				Evidence:  "fixed in follow-up head",
+				Rationale: "fixed in follow-up head",
+			})
+		}
+	}
+	return f.service.SubmitForReviewWithOptions(f.ctx, f.implement, reviewSeatsSession, f.headSHA, SubmissionOptions{
+		ReviewSeats:         seats,
+		FindingDispositions: dispositions,
+	})
 }
 
 // reviewSeatsState is every durable surface a refused submission must leave
@@ -192,7 +211,7 @@ func (f *reviewSeatsFixture) bounce(t *testing.T, round int) {
 		if _, err := f.service.Claim(f.ctx, seat.ID, core.WorkOrderClaim{SessionID: session, ClientToken: "token-" + seat.ID, ClaimantID: "reviewer-" + seat.ID, OwnerUserID: "usr-reviewer", Agent: "codex", Model: "reviewer", Lease: time.Hour}); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := f.service.SubmitVerdict(f.ctx, seat.ID, session, pipeline.Review{Verdict: "changes_requested", ReasonCode: "tests", Summary: "revise", Feedback: "add a test", GovernanceAssessment: &core.GovernanceAssessment{
+		if _, err := f.service.SubmitVerdict(f.ctx, seat.ID, session, pipeline.Review{Verdict: "changes_requested", ReasonCode: "tests", Summary: "revise", Feedback: "add a test", Findings: []core.ReviewFinding{{Severity: core.FindingSeverityP2, Problem: "missing test", RequestedFix: "add a test"}}, GovernanceAssessment: &core.GovernanceAssessment{
 			DesignApplicable: &applicable, DecisionCitable: &citable, CitedIDs: []string{}, UnknownIDs: []string{}, UngovernedIDs: []string{}, SupersededIDs: []string{}, Conflicts: []string{},
 		}}); err != nil {
 			t.Fatal(err)

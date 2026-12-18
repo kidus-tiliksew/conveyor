@@ -202,6 +202,7 @@ func SeedTaskFlowScenarios(t *testing.T, st store.Backend, ctx context.Context, 
 		requireOK(t, plane.AcceptReviewDecision(ctx, core.ReviewDecision{
 			TaskID: redirectID, JobID: order.JobID, ReviewWorkOrderID: order.ID, ReviewRound: 3, ReviewSeat: i + 1,
 			Verdict: "changes_requested", ReasonCode: "fix", Summary: "bounce", Feedback: "again", MaxBounces: 5,
+			Findings: []core.ReviewFinding{{Severity: core.FindingSeverityP1, Problem: "again", RequestedFix: "fix"}},
 		}))
 	}
 	add("redirect window", redirectID, nil)

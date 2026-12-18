@@ -77,6 +77,9 @@ func (f *governanceAuthFixture) settledSummaryTask(name string) (string, []strin
 	for i, verdict := range []string{"changes_requested", "approve"} {
 		f.claimRun(ids[i], "usr_seat", ids[i]+"-session")
 		decision := core.ReviewDecision{TaskID: taskID, JobID: ids[i], ReviewWorkOrderID: ids[i], ReviewRound: 1, ReviewSeat: i + 1, ClaimSession: ids[i] + "-session", Verdict: verdict, ReasonCode: "verified", Summary: "seat verdict", Feedback: "seat feedback", PolicyVersion: 1, MaxBounces: 5}
+		if verdict == "changes_requested" {
+			decision.Findings = []core.ReviewFinding{{Severity: core.FindingSeverityP1, Problem: "seat defect", RequestedFix: "fix"}}
+		}
 		if err = taskops.New(f.store).AcceptReviewDecision(f.ctx, decision); err != nil {
 			f.t.Fatal(err)
 		}

@@ -1,0 +1,30 @@
+-- Structured P1-P4 review findings, implementer dispositions, and operator
+-- adjudications for the durable Finding and Decision Ledger.
+CREATE ROWSTORE TABLE IF NOT EXISTS task_findings (
+    workspace_id VARCHAR(191) NOT NULL,
+    task_id VARCHAR(191) NOT NULL,
+    finding_id VARCHAR(191) NOT NULL,
+    review_work_order_id VARCHAR(191) NOT NULL,
+    review_round INT NOT NULL,
+    review_seat INT NOT NULL,
+    severity VARCHAR(16) NOT NULL,
+    location TEXT NOT NULL,
+    ac_ref TEXT NOT NULL,
+    problem TEXT NOT NULL,
+    requested_fix TEXT NOT NULL,
+    reopens_finding_id VARCHAR(191) NOT NULL DEFAULT '',
+    reopen_evidence TEXT NOT NULL,
+    status VARCHAR(32) NOT NULL DEFAULT 'open',
+    disposition_status VARCHAR(32) NOT NULL DEFAULT '',
+    fix_commit_sha VARCHAR(191) NOT NULL DEFAULT '',
+    fix_evidence TEXT NOT NULL,
+    disposition_reason TEXT NOT NULL,
+    operator_resolution VARCHAR(32) NOT NULL DEFAULT '',
+    operator_rationale TEXT NOT NULL,
+    operator_actor_id VARCHAR(191) NOT NULL DEFAULT '',
+    created_at DATETIME(6) NOT NULL,
+    updated_at DATETIME(6) NOT NULL,
+    PRIMARY KEY (workspace_id, task_id, finding_id),
+    KEY task_findings_task_status_idx (workspace_id, task_id, status, review_round, review_seat),
+    SHARD KEY (workspace_id, task_id)
+) COLLATE utf8mb4_bin;

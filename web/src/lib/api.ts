@@ -16,6 +16,7 @@ import type {
   ActivitySummary,
   Artifact,
   BlueprintView,
+  FindingLedgerEntry,
   InboxBand,
   InterventionAction,
   LineageImpact,
@@ -279,6 +280,18 @@ export function fetchTaskActivity(workspace: string, taskId: string, signal?: Ab
     workspaceURL(`/v1/tasks/${encodeURIComponent(taskId)}/activity?view=bounded`, workspace),
     signal,
   )
+}
+
+export async function fetchTaskFindings(
+  workspace: string,
+  taskId: string,
+  signal?: AbortSignal,
+): Promise<FindingLedgerEntry[]> {
+  const body = await getJSON<{ findings?: FindingLedgerEntry[] | null }>(
+    workspaceURL(`/v1/tasks/${encodeURIComponent(taskId)}/findings`, workspace),
+    signal,
+  )
+  return body.findings ?? []
 }
 
 /**

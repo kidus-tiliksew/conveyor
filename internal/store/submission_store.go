@@ -35,6 +35,24 @@ func (lookup ExecutionDocumentLookup) GetSpecVersion(ctx context.Context, id str
 // ValidateReviewAcceptance enforces plan coverage before any review acceptance
 // side effect (REQ-4, req-task-centric-delivery; component-work-orders).
 func ValidateReviewAcceptance(ctx context.Context, reader ExecutionDocumentReader, task core.Task, decision *core.ReviewDecision, verification ...VerificationReviewState) error {
+	normalizedFindings, err := core.NormalizeReviewFindings(decision.Findings)
+	if err != nil {
+		return Refuse(err)
+	}
+	decision.Findings = normalizedFindings
+	hasBlocking := false
+	for _, f := range decision.Findings {
+		if f.Severity.IsBlocking() {
+			hasBlocking = true
+			break
+		}
+	}
+	if decision.Verdict == "changes_requested" && !hasBlocking {
+		return Refusef("changes_requested verdict requires at least one p1 or p2 finding")
+	}
+	if decision.Verdict == "approve" && hasBlocking {
+		return Refusef("approve verdict cannot include p1 or p2 findings")
+	}
 	if decision.VerificationAssessment != nil {
 		decision.VerificationAssessment.Actor = ActorFromContext(ctx).ID
 	}
@@ -225,6 +243,9 @@ type ImplementationSubmission struct {
 	// DisputeEscalation atomically parks the task in awaiting_human at the
 	// finding_dispute gate instead of advancing to review.
 	DisputeEscalation *DisputeEscalation
+	// FindingDispositions atomically updates the task's finding ledger rows in
+	// the same transaction as the accepted submission or escalation.
+	FindingDispositions []core.FindingDisposition
 }
 
 // SubmissionReviewSeats is a submission's admitted review seat declaration
@@ -289,6 +310,13 @@ func NormalizeImplementationSubmission(ctx context.Context, request Implementati
 	}
 	if order.Stage != core.StageImplement || order.State != core.WorkOrderSubmitted || strings.TrimSpace(order.HeadSHA) == "" || order.SessionID == "" {
 		return request, fmt.Errorf("implementation submission for %s requires a submitted implement order with session and head", order.ID)
+	}
+	if len(request.FindingDispositions) > 0 {
+		normalizedDispositions, err := core.NormalizeFindingDispositions(request.FindingDispositions)
+		if err != nil {
+			return request, Refuse(err)
+		}
+		request.FindingDispositions = normalizedDispositions
 	}
 	if request.DocumentationEvidence != nil {
 		if !request.DocumentationChecked || request.DocumentationEvidence.TaskID != order.TaskID || request.DocumentationEvidence.HeadSHA != order.HeadSHA {
@@ -510,8 +538,16 @@ func (m *memory) SubmitImplementationCommand(ctx context.Context, lease taskops.
 			return core.Job{}, err
 		}
 	}
+	if len(request.FindingDispositions) > 0 {
+		if err := ValidateFindingDispositionsAgainstLedger(request.FindingDispositions, m.taskFindings[order.TaskID]); err != nil {
+			return core.Job{}, err
+		}
+	}
 	if err := m.updateWorkOrderSubmissionLocked(ctx, lease, order, request.ReviewSeats, request.Governance, core.WorkOrderCmdSubmitForReview); err != nil {
 		return core.Job{}, err
+	}
+	if len(request.FindingDispositions) > 0 {
+		m.applyFindingDispositionsLocked(order.TaskID, request.FindingDispositions, time.Now().UTC())
 	}
 	if request.DocumentationChecked {
 		workspace, _ := WorkspaceFromContext(ctx)
