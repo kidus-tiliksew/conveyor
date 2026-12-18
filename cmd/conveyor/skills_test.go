@@ -763,7 +763,9 @@ func TestConveyorWorkSkillShipsSealedReviewAssessment(t *testing.T) {
 		"Map every governing pin of the context at least once",
 		"A requirement mapping names an acceptance criterion of the served version",
 		"A design mapping sends an empty `acceptance_criterion_id`",
-		"A refused assessment returns `<code> at <field>: <rule> <remedy>` and writes nothing",
+		// The refusal itself states its next step; the playbook keeps only
+		// the no-write fact (req-refusal-next-step AC-2.1; DEC-184(4)).
+		"A refused assessment writes nothing. Act on the refusal as [When Conveyor refuses an act](#when-conveyor-refuses-an-act) describes.",
 		"Kit success never grants acceptance or approval",
 	}
 	for _, destination := range destinations {
@@ -889,7 +891,10 @@ func TestConveyorWorkSkillShipsStageCheckoutAndSessionModeDiscipline(t *testing.
 		"The session awaits the verdicts itself",
 		"Claim no order, submit no verdict, and do not call await_review. Write no stage preference, ask the operator nothing, and record no gate or proposal decision.",
 		"A review primary that a self-claimed session started holds no order and submits nothing",
-		"That session asks the operator for a different model for the seat, saves the answer, and starts a new agent with it (req-review-gates-evidence AC-2.10; req-agent-skills AC-3.5; DEC-132(4))",
+		// A blank name and a repeated name are two refusal codes, and the
+		// refusal carries the next step (req-refusal-next-step AC-1.3, AC-2.1).
+		"A claim with a blank name is refused with `review_model_missing`. A claim with a name that another seat of the round holds is refused with `review_seat_model_not_distinct`. In both cases the seat stays claimable.",
+		"A refused reviewer exits. It never changes its reported name to pass the comparison (req-review-gates-evidence AC-2.10; req-agent-skills AC-3.5; DEC-132(4))",
 		// Harness-neutral agent start: the harness owns its launch mechanism.
 		"Start each agent through its harness's own subagent or separate-process mechanism, with a fresh context and the launch prompt as its only input. Never pass a token as an argument.",
 		// Waiting, bounces, approval, and gates.
@@ -2840,6 +2845,109 @@ func TestConveyorPlanSkillShipsDirectPush(t *testing.T) {
 				t.Fatal(err)
 			}
 			assertConveyorPlanDirectPush(t, "installed "+destination.tool.name, name, content)
+		}
+	}
+}
+
+// TestRefusalGuidanceShipsInWorkAndCoordinateSkills checks that the installed
+// work wrapper and both installed playbooks state the refusal rule, that the
+// per-refusal sentences it replaces are gone, and that the procedures it does
+// not replace stay (req-refusal-next-step AC-2.1 to AC-2.4, DEC-184(4), (5);
+// feature-refusal-next-step change 5).
+func TestRefusalGuidanceShipsInWorkAndCoordinateSkills(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	destinations := skillDestinations(base, supportedSkillTools, false)
+	if _, _, err := installEmbeddedSkillsForDestinations(base, destinations, "v1", false); err != nil {
+		t.Fatal(err)
+	}
+	playbookRule := []string{
+		// AC-2.1: what happened, what did not change, the step and its actor.
+		"Tell your reader what happened and what did not change, as the refusal states them.",
+		"Give the next step and the one who takes it, in the refusal's words.",
+		"Offer no other way out. Do not guess details that the refusal does not state. Do not retry on a guess. A refusal never gives you permission for another act.",
+		// AC-2.2: a person's step is asked for, never performed.
+		"When the step belongs to a person, ask that person for the act in the refusal's words. Do not do the act yourself.",
+		// AC-2.3: no step means saying so and reading the status statement.
+		"When the refusal states no next step, say so. Read the task's status statement with `get_task_status` or `conveyor task status <task-id>` before you report.",
+		// DEC-184(5): the scope sentence.
+		"This rule covers refusals and stops",
+	}
+	for _, file := range []struct {
+		name      string
+		required  []string
+		forbidden []string
+	}{
+		{
+			name: "conveyor-work/SKILL.md",
+			required: []string{
+				"When Conveyor refuses an act, tell your reader what happened, what did not change, and the next step with the one who takes it, as the refusal states them. Offer no other way out.",
+				"When the step belongs to a person, ask that person for the act in the refusal's words, and do not do it yourself.",
+				"When the refusal states no next step, say so, and read the task's status statement with `get_task_status` or `conveyor task status <task-id>` before you report.",
+				"When another session started you, report the refusal to that session only.",
+				"This rule covers refusals and stops. A question that needs a person's judgment keeps the gate offer rules",
+			},
+		},
+		{
+			name: "conveyor-work/conveyor-work.md",
+			required: append(append([]string{}, playbookRule...),
+				"## When Conveyor refuses an act",
+				"When another session started you, report the refusal to that session only.",
+				"A question that needs a person's judgment is not a refusal. It keeps the gate offer rules in [Human gates](#human-gates).",
+				// Kept procedure and authority (task item 4).
+				"the claim rule, the authority boundary, an authority-conflict checkpoint, `request_plan_revision`, a truthful release, and the timeline text rules.",
+				"If renewal fails or the server no longer reports the order claimed by this session, stop repository work immediately.",
+				"A new claim, when the refusal names one, uses a fresh session ID and client token, and the session reads the order's contract again before it works.",
+				"do not treat a reclaim as an extension of the original execution deadline",
+				"No round starts and the order stays claimed.",
+				"A refused assessment writes nothing.",
+				"release it with a truthful reason instead of guessing a context",
+				"While that order is neither completed nor cancelled, Conveyor refuses the approval with `plan_risk_rating_open` and changes no plan state",
+				"It never changes its reported name to pass the comparison",
+				"### Human gates",
+				"Release with `release_work_order`, reason `operator checkpoint reached`, and a checkpoint of class `authority_conflict`.",
+			),
+			forbidden: []string{
+				// Removed sentences whose refusal now carries the step.
+				"Return to `list_work_orders` and reclaim only a claimable current order with fresh credentials, then fetch its contract again.",
+				"correct or omit the count and submit again",
+				"correct the named field and submit again under the same claim",
+				"submit `changes_requested` with the same assessment and feedback asking for the same head to be submitted again",
+				"That session asks the operator for a different model for the seat, saves the answer, and starts a new agent with it",
+				"refuses the subagent's claim with `review_seat_model_not_distinct`, report the refusal and wait for the operator",
+				"A refused reviewer reports the refusal to the session that started it",
+			},
+		},
+		{
+			name: "conveyor-coordinate/conveyor-coordinate.md",
+			required: append(append([]string{}, playbookRule[1:]...),
+				"**When Conveyor refuses an act.** This rule covers refusals and stops",
+				"It applies to a refusal of your own act and to a refusal that a thread reports to you.",
+				"Tell the operator what happened and what did not change, as the refusal states them.",
+				"Each thread that you start reports a refusal to you only.",
+				// The escalation keeps its recommendation (task item 5).
+				"An escalation of a question that needs the operator's judgment is not a refusal. It keeps your recommendation, as **Escalate** below describes.",
+				"**Escalate.** Present the decision to the operator with a recommendation",
+				"Conveyor refuses the approval with `plan_risk_rating_open`",
+			),
+		},
+	} {
+		for _, destination := range destinations {
+			data, err := os.ReadFile(filepath.Join(destination.root, filepath.FromSlash(file.name)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			normalized := strings.Join(strings.Fields(string(data)), " ")
+			for _, fragment := range file.required {
+				if !strings.Contains(normalized, fragment) {
+					t.Errorf("%s installed %s missing %q", destination.tool.name, file.name, fragment)
+				}
+			}
+			for _, fragment := range file.forbidden {
+				if strings.Contains(normalized, fragment) {
+					t.Errorf("%s installed %s still holds %q", destination.tool.name, file.name, fragment)
+				}
+			}
 		}
 	}
 }

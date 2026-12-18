@@ -451,6 +451,30 @@ Record each one with the operator's own user credential, through the commands
 and endpoints in the `conveyor-work` Human gates table.
 Never use a credential issued for execution.
 
+**When Conveyor refuses an act.** This rule covers refusals and stops
+(`req-refusal-next-step` AC-2.1 to AC-2.4, DEC-184(4), DEC-184(5)). It applies
+to a refusal of your own act and to a refusal that a thread reports to you. A
+refusal states what happened, what did not change, and the next step with the
+one who takes it.
+
+- Tell the operator what happened and what did not change, as the refusal
+  states them.
+- Give the next step and the one who takes it, in the refusal's words.
+- Offer no other way out. Do not guess details that the refusal does not
+  state. Do not retry on a guess. A refusal never gives you permission for
+  another act.
+- When the step belongs to a person, ask that person for the act in the
+  refusal's words. Do not do the act yourself.
+- When the refusal states no next step, say so. Read the task's status
+  statement with `get_task_status` or `conveyor task status <task-id>` before
+  you report.
+- Each thread that you start reports a refusal to you only. Its launch prompt
+  says so.
+
+An escalation of a question that needs the operator's judgment is not a
+refusal. It keeps your recommendation, as **Escalate** below describes. A gate
+offer keeps its own rules.
+
 **Escalate.** Present the decision to the operator with a recommendation
 instead of recording it when it would do any of the following
 (req-agent-coordination AC-2.2):

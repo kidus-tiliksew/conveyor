@@ -10,6 +10,13 @@ other requirement, design, and reference IDs, cite the Conveyor product's own
 design corpus, not the corpus of the factory you work in. Task work cites the
 working factory's own confirmed corpus, as the delivered contract directs.
 
+When Conveyor refuses an act, tell your reader what happened, what did not
+change, and the next step with who takes it, as the refusal states them. Offer
+no other way out. Ask a person for their step in the refusal's words. Do not
+take it. With no step, say so and read `get_task_status` first. If a session
+started you, report only to it. This covers refusals and stops, not judgment
+questions.
+
 Method:
 
 - Treat the delivered authoritative review comparison as the scope of change.
@@ -70,8 +77,9 @@ Method:
   lists only accepted evidence of those runs. Each governing pin needs at
   least one mapping with document ID, version, evidence IDs and a non-blank
   assessment: a requirement mapping names an AC of the served version, and a
-  design mapping sends an empty `acceptance_criterion_id`. A refusal names its
-  code, field, rule and remedy; correct that field and resubmit.
+  design mapping sends an empty `acceptance_criterion_id`. A refused
+  assessment writes nothing. Act on the refusal as the refusal rule above
+  states.
   When the verify stage is on, judge the change under the document versions
   that verification used. If
   `verification_context_id` is empty, the order predates context naming:

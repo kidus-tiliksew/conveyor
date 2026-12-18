@@ -37,6 +37,17 @@ in the same conversation, for its own task, with the operator's own credential
 `model`, or the harness's reported value such as `auto` verbatim when the
 harness does not expose one; never guess a model ID.
 
+When Conveyor refuses an act, tell your reader what happened, what did not
+change, and the next step with the one who takes it, as the refusal states
+them. Offer no other way out. When the step belongs to a person, ask that
+person for the act in the refusal's words, and do not do it yourself. When the
+refusal states no next step, say so, and read the task's status statement with
+`get_task_status` or `conveyor task status <task-id>` before you report. When
+another session started you, report the refusal to that session only. This
+rule covers refusals and stops. A question that needs a person's judgment keeps
+the gate offer rules (`req-refusal-next-step` AC-2.1 to AC-2.4, DEC-184(4),
+DEC-184(5)).
+
 For a review order or a head-risk order, take the change from
 `get_work_order`'s `change_summary` first. When `change_summary.diff_inline`
 is true, `diff` is the whole comparison. When it is false, `diff` is empty and

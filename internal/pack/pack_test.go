@@ -1243,3 +1243,82 @@ func TestSpecRoleOpensPlansWithWhatChanges(t *testing.T) {
 		t.Fatalf("submit_plan example fails the plan rules: %v", err)
 	}
 }
+
+// TestRefusalGuidanceInEveryRole checks that every role prompt states the
+// refusal rule once: what happened and what did not change, the step and its
+// actor as the refusal states them, no other way out, a person's step asked
+// for in the refusal's words and never taken, the no-step case, and the scope
+// sentence. A claimed role reads the status statement and reports only to a
+// session that started it. Triage and planning have no status read, name the
+// statement instead, and report in their own output (req-refusal-next-step
+// AC-2.1 to AC-2.4; DEC-184(4), (5)). The review and verify prompts no longer
+// restate a field correction that the refusal now carries.
+func TestRefusalGuidanceInEveryRole(t *testing.T) {
+	bundle, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	roles := map[string]string{}
+	for _, stage := range pipelineStages {
+		role, err := bundle.Role(stage)
+		if err != nil {
+			t.Fatal(err)
+		}
+		roles[string(stage)] = role
+	}
+	planning, err := bundle.PlanningRole()
+	if err != nil {
+		t.Fatal(err)
+	}
+	roles["planning"] = planning
+	const claimed = "When Conveyor refuses an act, tell your reader what happened, what did not change, and the next step with who takes it, as the refusal states them. " +
+		"Offer no other way out. Ask a person for their step in the refusal's words. Do not take it. " +
+		"With no step, say so and read `get_task_status` first. If a session started you, report only to it. " +
+		"This covers refusals and stops, not judgment questions."
+	for _, test := range []struct {
+		role      string
+		required  []string
+		forbidden []string
+	}{
+		{role: "implement", required: []string{claimed}},
+		{role: "spec", required: []string{claimed}},
+		{role: "risk", required: []string{claimed}},
+		{role: "review", required: []string{claimed, "A refused assessment writes nothing. Act on the refusal as the refusal rule above states."}, forbidden: []string{"correct that field and resubmit"}},
+		{role: "verify", required: []string{claimed, "Act on a refused call as the refusal rule above states."}, forbidden: []string{"correct that field and resubmit"}},
+		{role: "planning", required: []string{
+			"When Conveyor refuses an act, tell the operator in `response_text` what happened, what did not change, and the next step with who takes it, as the refusal states them.",
+			"Offer no other way out. Ask a person for their step in the refusal's words. Do not take it.",
+			"With no step, say so. You have no tool that reads the task's status statement, so name it as the place to see what the task waits for.",
+			"This covers refusals and stops, not judgment questions.",
+		}, forbidden: []string{"get_task_status"}},
+		{role: "triage", required: []string{
+			"When Conveyor refuses an act, tell your reader in your final answer what happened, what did not change, and the next step with who takes it, as the refusal states them.",
+			"You report only in that answer. Offer no other way out.",
+			"Ask for a person's step in the refusal's words. Do not take it.",
+			"With no step, say so. You have no tool that reads the task's status statement, so name it as the place to see what the task waits for.",
+			"This covers refusals and stops.",
+		}, forbidden: []string{"get_task_status"}},
+	} {
+		role, ok := roles[test.role]
+		if !ok {
+			t.Fatalf("role %s is not loaded", test.role)
+		}
+		normalized := strings.Join(strings.Fields(role), " ")
+		if count := strings.Count(normalized, "When Conveyor refuses an act,"); count != 1 {
+			t.Errorf("%s role states the refusal rule %d times, want 1", test.role, count)
+		}
+		for _, fragment := range test.required {
+			if !strings.Contains(normalized, fragment) {
+				t.Errorf("%s role missing %q", test.role, fragment)
+			}
+		}
+		for _, fragment := range test.forbidden {
+			if strings.Contains(normalized, fragment) {
+				t.Errorf("%s role still holds %q", test.role, fragment)
+			}
+		}
+	}
+	if len(roles) != 7 {
+		t.Fatalf("checked %d roles, want 7", len(roles))
+	}
+}
