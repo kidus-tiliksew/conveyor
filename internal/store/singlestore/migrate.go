@@ -607,6 +607,7 @@ var usageTelemetryColumns = []nullableColumn{
 	{"work_orders", "resolved_model", "VARCHAR(256) NULL"},
 	{"jobs", "cache_read_tokens", "BIGINT NOT NULL DEFAULT 0"},
 	{"jobs", "cache_write_tokens", "BIGINT NOT NULL DEFAULT 0"},
+	{"review_round_seats", "carried_seats", "JSON"},
 }
 
 // addNullableColumns adds each missing column behind an information_schema

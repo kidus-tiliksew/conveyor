@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -29,7 +30,7 @@ func TestReviewRoundSeatsDispatchParity(t *testing.T) {
 		{Round: 3, MinimumSeatCount: 1, ImplementationWorkOrderID: "impl", DeclaredSeatCount: seatValue(5)},
 		{Round: 3, MinimumSeatCount: 1, ImplementationWorkOrderID: "impl", DeclaredSeatCount: seatValue(5), DeclarationConsumed: true, PreviousRound: 2, PreviousSeatCount: 5},
 	} {
-		if shared, forwarded := store.ResolveReviewRoundSeats(in), dispatch.ResolveReviewRoundSeats(in); shared != forwarded {
+		if shared, forwarded := store.ResolveReviewRoundSeats(in), dispatch.ResolveReviewRoundSeats(in); !reflect.DeepEqual(shared, forwarded) {
 			t.Fatalf("inputs %+v: store=%+v dispatch=%+v", in, shared, forwarded)
 		}
 	}
@@ -227,7 +228,7 @@ func TestReviewSeatAdditionPlan(t *testing.T) {
 			t.Fatalf("order %d clocks=%+v", i, order)
 		}
 	}
-	if !plan.RecordExists || plan.Record != (store.ReviewRoundSeats{TaskID: "task", ReviewRound: 2, SeatCount: 4, SeatCountSource: store.ReviewSeatSourcePlanned, MinimumSeatCount: 2, ImplementationWorkOrderID: "task-implement-1", CreatedAt: now.Add(-time.Hour)}) {
+	if !plan.RecordExists || !reflect.DeepEqual(plan.Record, store.ReviewRoundSeats{TaskID: "task", ReviewRound: 2, SeatCount: 4, SeatCountSource: store.ReviewSeatSourcePlanned, MinimumSeatCount: 2, ImplementationWorkOrderID: "task-implement-1", CreatedAt: now.Add(-time.Hour)}) {
 		t.Fatalf("recorded round record=%+v exists=%t", plan.Record, plan.RecordExists)
 	}
 	if plan.Ledger != (store.ReviewSeatAddition{RequestID: "req", TaskID: "task", ReviewRound: 2, PriorSeatCount: 2, SeatCount: 4, Reason: "second opinion", ActorID: "user:operator", CreatedAt: now}) {
@@ -249,7 +250,7 @@ func TestReviewSeatAdditionPlan(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if plan.RecordExists || plan.Record != (store.ReviewRoundSeats{TaskID: "task", ReviewRound: 2, SeatCount: 4, SeatCountSource: store.ReviewSeatSourceCarried, MinimumSeatCount: 5, CreatedAt: now}) {
+		if plan.RecordExists || !reflect.DeepEqual(plan.Record, store.ReviewRoundSeats{TaskID: "task", ReviewRound: 2, SeatCount: 4, SeatCountSource: store.ReviewSeatSourceCarried, MinimumSeatCount: 5, CreatedAt: now}) {
 			t.Fatalf("legacy record=%+v exists=%t", plan.Record, plan.RecordExists)
 		}
 		if !plan.Orders[0].QueueDeadline.Equal(now.Add(config.DefaultWorkOrderQueueTimeout)) {

@@ -1181,6 +1181,11 @@ func (s *Store) SubmitImplementationCommand(ctx context.Context, lease taskops.T
 				return err
 			}
 		}
+		if request.ResetSeatCoverage {
+			if err = clearSeatApprovalCoverageTx(ctx, tx, order.TaskID); err != nil {
+				return err
+			}
+		}
 		ended := request.EndedAt.UTC()
 		if ended.IsZero() {
 			ended = time.Now().UTC()

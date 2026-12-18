@@ -46,13 +46,14 @@ func ValidReviewSeatSource(source string) bool {
 // ReviewRoundSeats is one persisted review_round_seats row. A round with
 // orders and no record is a legacy round; no record is manufactured for it.
 type ReviewRoundSeats struct {
-	TaskID                    string    `json:"task_id"`
-	ReviewRound               int       `json:"review_round"`
-	SeatCount                 int       `json:"seat_count"`
-	SeatCountSource           string    `json:"seat_count_source"`
-	MinimumSeatCount          int       `json:"minimum_seat_count"`
-	ImplementationWorkOrderID string    `json:"implementation_work_order_id"`
-	CreatedAt                 time.Time `json:"created_at"`
+	TaskID                    string                     `json:"task_id"`
+	ReviewRound               int                        `json:"review_round"`
+	SeatCount                 int                        `json:"seat_count"`
+	SeatCountSource           string                     `json:"seat_count_source"`
+	MinimumSeatCount          int                        `json:"minimum_seat_count"`
+	ImplementationWorkOrderID string                     `json:"implementation_work_order_id"`
+	CarriedSeats              []core.CarriedSeatApproval `json:"carried_seats,omitempty"`
+	CreatedAt                 time.Time                  `json:"created_at"`
 }
 
 // Validate is the record check every backend runs before insert, because
@@ -112,17 +113,19 @@ type ReviewRoundSeatInputs struct {
 // ReviewRoundSeatResolution is the resolved seat count of one new round and
 // the metadata its record and review.round_created event carry.
 type ReviewRoundSeatResolution struct {
-	SeatCount                 int    `json:"seat_count"`
-	Source                    string `json:"seat_count_source"`
-	MinimumSeatCount          int    `json:"minimum_seat_count"`
-	FloorSeatCount            int    `json:"floor_seat_count"`
-	ImplementationWorkOrderID string `json:"implementation_work_order_id,omitempty"`
+	SeatCount                 int                        `json:"seat_count"`
+	Source                    string                     `json:"seat_count_source"`
+	MinimumSeatCount          int                        `json:"minimum_seat_count"`
+	FloorSeatCount            int                        `json:"floor_seat_count"`
+	ImplementationWorkOrderID string                     `json:"implementation_work_order_id,omitempty"`
+	CarriedSeats              []core.CarriedSeatApproval `json:"carried_seats,omitempty"`
 }
 
 // Record is the review_round_seats row for this resolution.
 func (r ReviewRoundSeatResolution) Record(taskID string, round int, at time.Time) ReviewRoundSeats {
+	carried := append([]core.CarriedSeatApproval(nil), r.CarriedSeats...)
 	return ReviewRoundSeats{TaskID: taskID, ReviewRound: round, SeatCount: r.SeatCount, SeatCountSource: r.Source,
-		MinimumSeatCount: r.MinimumSeatCount, ImplementationWorkOrderID: r.ImplementationWorkOrderID, CreatedAt: at}
+		MinimumSeatCount: r.MinimumSeatCount, ImplementationWorkOrderID: r.ImplementationWorkOrderID, CarriedSeats: carried, CreatedAt: at}
 }
 
 // ReviewRoundCreatedPayload is the review.round_created payload for a newly
@@ -142,9 +145,13 @@ func ReviewRoundCreatedPayload(round int, seats ReviewRoundSeatResolution, order
 		}
 	}
 	scope, baseline := ReviewRoundScope(members)
-	return map[string]any{"review_round": round, "seat_count": seats.SeatCount,
+	payload := map[string]any{"review_round": round, "seat_count": seats.SeatCount,
 		"seat_count_source": seats.Source, "minimum_seat_count": seats.MinimumSeatCount,
 		"review_scope": scope, "baseline_sha": baseline}
+	if len(seats.CarriedSeats) > 0 {
+		payload["carried_seats"] = seats.CarriedSeats
+	}
+	return payload
 }
 
 // ReviewRoundScope is the scope and baseline of one review round, read from
@@ -406,8 +413,11 @@ func CheckReviewRoundSeats(want ReviewRoundSeatResolution, setup config.PolicyCo
 	if !ValidReviewSeatSource(want.Source) {
 		return invalid("seat count source %q is unknown", want.Source)
 	}
-	if want.SeatCount < 1 || want.SeatCount != orderCount {
-		return invalid("seat count %d does not match %d seat orders", want.SeatCount, orderCount)
+	if orderCount < 1 {
+		return invalid("review round must open at least 1 seat order, got %d", orderCount)
+	}
+	if want.SeatCount < 1 || want.SeatCount != orderCount+len(want.CarriedSeats) {
+		return invalid("seat count %d does not match %d seat orders plus %d carried seats", want.SeatCount, orderCount, len(want.CarriedSeats))
 	}
 	if want.MinimumSeatCount < 1 {
 		return invalid("minimum seat count %d is not positive", want.MinimumSeatCount)

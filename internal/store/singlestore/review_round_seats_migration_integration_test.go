@@ -2,6 +2,7 @@ package singlestore
 
 import (
 	"errors"
+	"reflect"
 	"testing"
 	"time"
 
@@ -178,7 +179,7 @@ func TestReviewRoundSeatsMigrationIntegration(t *testing.T) {
 		t.Fatalf("record created_at=%s, want %s", got.CreatedAt, valid.CreatedAt)
 	}
 	got.CreatedAt = valid.CreatedAt
-	if got != valid {
+	if !reflect.DeepEqual(got, valid) {
 		t.Fatalf("record=%+v, want %+v", got, valid)
 	}
 	if foreign, err := st.ListReviewRoundSeats(store.WithWorkspace(base, ws+"-foreign"), task.ID); err != nil || len(foreign) != 0 {

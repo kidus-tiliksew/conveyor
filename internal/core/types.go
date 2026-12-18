@@ -1195,6 +1195,30 @@ type ReviewDecision struct {
 	PolicyVersion           int
 	MergeApproval           bool
 	MaxBounces              int
+	CoveredPaths            []string
+}
+
+// SeatApprovalCoverage records the latest commit head and changed paths
+// approved by a specific review seat for a task (AC-16.1, AC-16.2).
+type SeatApprovalCoverage struct {
+	WorkspaceID       string    `json:"workspace_id"`
+	TaskID            string    `json:"task_id"`
+	SeatIndex         int       `json:"seat_index"`
+	ReviewRound       int       `json:"review_round"`
+	ApprovedHeadSHA   string    `json:"approved_head_sha"`
+	CoveredPaths      []string  `json:"covered_paths,omitempty"`
+	ReviewWorkOrderID string    `json:"review_work_order_id"`
+	UpdatedAt         time.Time `json:"updated_at"`
+}
+
+// CarriedSeatApproval records a seat approval carried forward from an earlier
+// review round without opening a new work order (AC-16.2).
+type CarriedSeatApproval struct {
+	SeatIndex         int      `json:"seat_index"`
+	ApprovedHeadSHA   string   `json:"approved_head_sha"`
+	CarriedFromRound  int      `json:"carried_from_round"`
+	ReviewWorkOrderID string   `json:"review_work_order_id,omitempty"`
+	CoveredPaths      []string `json:"covered_paths,omitempty"`
 }
 
 type ArtifactRole string

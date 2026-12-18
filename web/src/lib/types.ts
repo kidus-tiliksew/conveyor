@@ -835,6 +835,14 @@ export type ReviewRoundScope = 'full' | 'delta'
 // from its seat orders (feature-delta-review-rounds DR-7;
 // req-review-gates-evidence AC-12.7). A round recorded before scopes existed,
 // or whose orders hold an empty scope, reads as full with no baseline.
+export interface CarriedSeatApproval {
+  seat_index: number
+  approved_head_sha: string
+  carried_from_round: number
+  review_work_order_id?: string
+  covered_paths?: string[]
+}
+
 export interface TaskReviewSeatMetadata {
   review_round: number
   seat_count: number
@@ -842,6 +850,7 @@ export interface TaskReviewSeatMetadata {
   minimum_seat_count: number
   planned_seat_count?: number
   carried_from_round?: number
+  carried_seats?: CarriedSeatApproval[]
   superseded?: boolean
   review_scope?: ReviewRoundScope
   baseline_sha?: string

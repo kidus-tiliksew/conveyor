@@ -2,6 +2,7 @@ import { type GroupKey, stageLabels, taskStateLabels, workOrderStageLabels } fro
 import type {
   ActivityItem,
   ActivitySummary,
+  CarriedSeatApproval,
   Intervention,
   Job,
   NextAction,
@@ -1011,7 +1012,15 @@ export type TimelineEntry =
 // One review round is rendered as a single deliberating body: seats appear
 // inside one card instead of N sibling job cards. A seat is
 // a review work order plus whatever exists of its job and verdict.
-export type PanelSeatStatus = 'waiting' | 'deliberating' | 'verdict' | 'stale' | 'timed_out' | 'failed' | 'cancelled'
+export type PanelSeatStatus =
+  | 'waiting'
+  | 'deliberating'
+  | 'verdict'
+  | 'carried'
+  | 'stale'
+  | 'timed_out'
+  | 'failed'
+  | 'cancelled'
 
 export interface PanelSeatReview {
   verdict: 'approve' | 'changes_requested'
@@ -1027,11 +1036,12 @@ export interface PanelSeatReview {
 
 export interface PanelSeat {
   seat: number
-  order: WorkOrder
+  order?: WorkOrder
   job?: Job
   model: string
   status: PanelSeatStatus
   review?: PanelSeatReview
+  carried?: CarriedSeatApproval
 }
 
 export interface PanelResolution {
@@ -1155,6 +1165,19 @@ function buildReviewPanels(item: ActivityItem): PanelIndex {
       group.round > 0
         ? summaries?.review_round_seats?.by_round?.[String(group.round)]
         : summaries?.review_round_seats?.by_order?.[group.orders[0].id]
+    if (seatMetadata?.carried_seats?.length) {
+      for (const carried of seatMetadata.carried_seats) {
+        if (!seats.some((s) => s.seat === carried.seat_index)) {
+          seats.push({
+            seat: carried.seat_index,
+            model: 'carried',
+            status: 'carried',
+            carried,
+          })
+        }
+      }
+      seats.sort((a, b) => a.seat - b.seat)
+    }
     const seatAdditionOpen =
       group.round > 0 &&
       group.round === latestRound &&
@@ -1199,7 +1222,7 @@ export function liveProgressReport(progress?: string): string | undefined {
 // A deliberating seat prints its order's progress report in its panel row.
 export function deliberatingSeatProgress(seat: PanelSeat): string | undefined {
   if (seat.status !== 'deliberating') return undefined
-  return liveProgressReport(seat.order.progress)
+  return liveProgressReport(seat.order?.progress)
 }
 
 function seatStatus(order: WorkOrder, job: Job | undefined, review?: PanelSeatReview): PanelSeatStatus {
