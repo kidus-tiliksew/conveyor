@@ -78,8 +78,8 @@ func TestHumanTimelineEventKindsMatchDashboard(t *testing.T) {
 			want = append(want, kind)
 		}
 	}
-	if len(humanTimelineEventKinds) != 34 || len(sorted(humanTimelineEventKinds)) != len(humanTimelineEventKinds) {
-		t.Fatalf("Go human kinds must be 34 distinct kinds: %v", humanTimelineEventKinds)
+	if len(humanTimelineEventKinds) != 37 || len(sorted(humanTimelineEventKinds)) != len(humanTimelineEventKinds) {
+		t.Fatalf("Go human kinds must be 37 distinct kinds: %v", humanTimelineEventKinds)
 	}
 	// A plan-state move is a hidden kind on both lists: the dashboard hides
 	// it and neither human selection holds it (component-web-task-surfaces

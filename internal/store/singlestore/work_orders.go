@@ -2567,6 +2567,7 @@ func lockCompanionOwnerRowsTx(ctx context.Context, tx *sql.Tx, workspaceID, owne
 }
 
 func (s *Store) CompleteAdvisoryPolishSubmissionCommand(ctx context.Context, lease taskops.TaskLease, taskID, jobID, headSHA string, verifyStage bool) (core.Task, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "CompleteAdvisoryPolishSubmissionCommand")
 	if _, err := store.RequireActor(ctx); err != nil {
 		return core.Task{}, err
 	}
@@ -2670,6 +2671,7 @@ func (s *Store) CompleteAdvisoryPolishSubmissionCommand(ctx context.Context, lea
 }
 
 func (s *Store) ClearAdvisoryPolishExemptionCommand(ctx context.Context, lease taskops.TaskLease, taskID, jobID, headSHA, reason string, nextStage core.Stage) (core.Task, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "ClearAdvisoryPolishExemptionCommand")
 	if _, err := store.RequireActor(ctx); err != nil {
 		return core.Task{}, err
 	}
