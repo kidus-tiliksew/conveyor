@@ -1,6 +1,7 @@
 package store
 
 import (
+	"encoding/json"
 	"errors"
 	"testing"
 
@@ -71,6 +72,7 @@ func TestWorkOrderRecoveryRefusalMessages(t *testing.T) {
 				if !errors.As(err, &refusal) || !errors.Is(err, ErrRefusal) {
 					t.Fatalf("err=%v, want a typed refusal that keeps ErrRefusal", err)
 				}
+				logRefusalRow(t, tc.name+"/"+string(op), refusal.Body())
 				if tc.name == "verify superseded" {
 					// A verify order with no verify stage meets the
 					// verify check first; the guard order is unchanged.
@@ -136,4 +138,13 @@ func TestWorkOrderPlanRevisionRefusalCodes(t *testing.T) {
 			t.Fatalf("a refusal with no resolved task names a task: %+v", refusal.NextStep)
 		}
 	}
+}
+
+// logRefusalRow logs one refusal table row as JSON, so a run with -v prints
+// every row's code, message, unchanged text, and step for comparison across
+// changes.
+func logRefusalRow(t *testing.T, name string, body any) {
+	t.Helper()
+	raw, _ := json.Marshal(body)
+	t.Logf("REFUSAL-ROW %s %s", name, raw)
 }

@@ -78,6 +78,7 @@ func TestMergeRefusalTable(t *testing.T) {
 			if !errors.As(tc.refusal, &refusal) {
 				t.Fatalf("no typed refusal: %v", tc.refusal)
 			}
+			logRefusalRow(t, tc.name, refusal.Body())
 			if refusal.Code != tc.code || refusal.Unchanged != tc.unchanged || refusal.NextStep == nil || refusal.NextStep.Actor != tc.actor {
 				t.Fatalf("refusal = %+v step=%+v", refusal, refusal.NextStep)
 			}
@@ -139,4 +140,13 @@ func mustJSON(t *testing.T, v any) []byte {
 		t.Fatal(err)
 	}
 	return data
+}
+
+// logRefusalRow logs one refusal table row as JSON, so a run with -v prints
+// every row's code, message, unchanged text, and step for comparison across
+// changes.
+func logRefusalRow(t *testing.T, name string, body any) {
+	t.Helper()
+	raw, _ := json.Marshal(body)
+	t.Logf("REFUSAL-ROW %s %s", name, raw)
 }

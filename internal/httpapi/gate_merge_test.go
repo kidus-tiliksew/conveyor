@@ -72,6 +72,9 @@ func TestMergeTaskAtGateRoutesToGateMerge(t *testing.T) {
 			request.Header.Set("Authorization", "Bearer token")
 			response := httptest.NewRecorder()
 			s.Handler().ServeHTTP(response, request)
+			if response.Code != http.StatusOK {
+				t.Logf("REFUSAL-ROW gate %s %d %s", tc.name, response.Code, strings.TrimSpace(response.Body.String()))
+			}
 			if response.Code != tc.wantStatus || !strings.Contains(response.Body.String(), tc.wantBody) || len(actors) != 1 || actors[0].ID == "" {
 				t.Fatalf("status=%d body=%s actors=%+v", response.Code, response.Body.String(), actors)
 			}

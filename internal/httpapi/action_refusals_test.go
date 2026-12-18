@@ -35,6 +35,7 @@ func TestTaskRecoverRefusalSteps(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			refusal := taskRecoverRefusal("t-9", tc.action)
+			logRefusalRow(t, tc.name, refusal.Body())
 			if refusal.Code != tc.code || refusal.Unchanged != "Conveyor did not change the task." || !strings.Contains(refusal.Message, tc.action.Label) {
 				t.Fatalf("refusal = %+v", refusal)
 			}
@@ -64,6 +65,7 @@ func TestRecoveryRequestRefusalCodes(t *testing.T) {
 		{recoveryVerificationUnexpected("t-9"), recoveryVerificationUnexpectedCode, "conveyor task recover t-9"},
 		{reviewRecoveryRequestIDMissing(""), reviewRecoveryRequestIDMissingCode, ""},
 	} {
+		logRefusalRow(t, "recovery request "+tc.code+" "+tc.command, tc.refusal.Body())
 		if tc.refusal.Code != tc.code || tc.refusal.NextStep == nil || tc.refusal.NextStep.Actor != core.RefusalOperator || tc.refusal.NextStep.Command != tc.command || tc.refusal.Unchanged != recoveryRequestUnchanged {
 			t.Fatalf("%s refusal = %+v step=%+v", tc.code, tc.refusal, tc.refusal.NextStep)
 		}
@@ -108,4 +110,13 @@ func TestWorkspaceNotVisibleIsOneAnswer(t *testing.T) {
 	if !errors.Is(fmt.Errorf("x: %w", errWorkspaceNotVisible), errWorkspaceNotVisible) || errors.Is(store.ErrNotFound, errWorkspaceNotVisible) {
 		t.Fatal("the visibility sentinel check changed")
 	}
+}
+
+// logRefusalRow logs one refusal table row as JSON, so a run with -v prints
+// every row's code, message, unchanged text, and step for comparison across
+// changes.
+func logRefusalRow(t *testing.T, name string, body any) {
+	t.Helper()
+	raw, _ := json.Marshal(body)
+	t.Logf("REFUSAL-ROW %s %s", name, raw)
 }
