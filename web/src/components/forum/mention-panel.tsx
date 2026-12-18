@@ -274,12 +274,12 @@ export function MentionTextarea({
     if (open && placement) {
       if (event.key === 'ArrowDown') {
         event.preventDefault()
-        setActive((activeIndex + 1) % options.length)
+        setActive((current) => (Math.min(current, options.length - 1) + 1) % options.length)
         return
       }
       if (event.key === 'ArrowUp') {
         event.preventDefault()
-        setActive((activeIndex - 1 + options.length) % options.length)
+        setActive((current) => (Math.min(current, options.length - 1) - 1 + options.length) % options.length)
         return
       }
       if (event.key === 'Enter' || event.key === 'Tab') {

@@ -1383,6 +1383,7 @@ test('the mention picker lists people and agents, works by keyboard, and inserts
   await expect(box).toBeFocused()
   await box.pressSequentially('then @')
   await expect(listbox.getByRole('option')).toHaveCount(3)
+  await expect(listbox).toBeVisible()
   await page.keyboard.press('ArrowDown')
   await page.keyboard.press('ArrowDown')
   await expect(listbox.getByRole('option', { selected: true })).toHaveAccessibleName(/Agent @reviewer/)
