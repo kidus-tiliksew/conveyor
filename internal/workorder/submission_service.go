@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -870,7 +872,7 @@ func (s *Service) resolveSubmissionCarryForwardPlan(ctx context.Context, task co
 				changed := core.DiffChangedPaths(diff)
 				inScope = true
 				for _, p := range changed {
-					cp := store.NormalizeFindingPath(p)
+					cp := normalizeChangedDiffPath(p)
 					if cp == "" || !openBlockingPaths[cp] {
 						inScope = false
 						break
@@ -921,6 +923,20 @@ func (s *Service) resolveSubmissionCarryForwardPlan(ctx context.Context, task co
 		}
 	}
 	return plan, nil
+}
+
+func normalizeChangedDiffPath(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	s = path.Clean(filepath.ToSlash(s))
+	s = strings.TrimPrefix(s, "./")
+	s = strings.TrimPrefix(s, "/")
+	if s == "." {
+		return ""
+	}
+	return s
 }
 
 // submissionAncestry reads GitHub's comparison of base with head.

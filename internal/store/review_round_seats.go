@@ -751,7 +751,12 @@ func PlanReviewSeatAddition(in ReviewSeatAdditionInputs) (ReviewSeatAdditionPlan
 	template := members[0]
 	reviewScope, baselineSHA, headSHA := template.ReviewScope, template.BaselineSHA, template.HeadSHA
 	if compBaseline, compHead, compScope, recorded := ReviewRoundDispatchComparison(task, in.Events); (recorded || task.ApprovalStale) && compHead != "" && compHead == template.HeadSHA {
-		reviewScope, baselineSHA, headSHA = compScope, compBaseline, compHead
+		baselineSHA, headSHA = compBaseline, compHead
+		if compScope == ReviewScopeDelta {
+			reviewScope = ReviewScopeDelta
+		} else {
+			reviewScope = task.RefreshReviewScope
+		}
 	}
 	plan := ReviewSeatAdditionPlan{Jobs: make([]core.Job, 0, request.Add), Orders: make([]core.WorkOrder, 0, request.Add)}
 	ids := make([]string, 0, request.Add)

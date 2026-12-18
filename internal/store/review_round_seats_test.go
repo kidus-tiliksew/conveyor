@@ -339,7 +339,7 @@ func TestReviewSeatAdditionPlan(t *testing.T) {
 		perSeatDelta.HeadSHA = "head"
 		perSeatFull := seat(2, 2)
 		perSeatFull.ReviewKind = ""
-		perSeatFull.ReviewScope = store.ReviewScopeFull
+		perSeatFull.ReviewScope = ""
 		perSeatFull.BaselineSHA = "base"
 		perSeatFull.HeadSHA = "head"
 		cf.Orders = []core.WorkOrder{perSeatDelta, perSeatFull}
@@ -361,8 +361,45 @@ func TestReviewSeatAdditionPlan(t *testing.T) {
 			t.Fatalf("expected 1 added order, got %d", len(plan.Orders))
 		}
 		added := plan.Orders[0]
-		if added.ReviewScope != store.ReviewScopeFull || added.BaselineSHA != "base" || added.HeadSHA != "head" {
+		if added.ReviewScope != "" || added.BaselineSHA != "base" || added.HeadSHA != "head" {
 			t.Fatalf("added seat inherited per-seat delta instead of round comparison: %+v", added)
+		}
+	})
+	t.Run("VerifyStageRoundPreservesEmptyScope", func(t *testing.T) {
+		vf := in
+		vf.Task.NextStage = core.StageVerify
+		vf.Task.RefreshReviewScope = ""
+		seat1 := seat(2, 1)
+		seat1.ReviewKind = ""
+		seat1.ReviewScope = ""
+		seat1.BaselineSHA = "base"
+		seat1.HeadSHA = "head"
+		seat2 := seat(2, 2)
+		seat2.ReviewKind = ""
+		seat2.ReviewScope = ""
+		seat2.BaselineSHA = "base"
+		seat2.HeadSHA = "head"
+		vf.Orders = []core.WorkOrder{seat1, seat2}
+		vf.Request.Add = 1
+		vf.Events = []core.Event{{
+			Kind: store.SubmissionComparisonEventKind,
+			Payload: core.JSONPayload(map[string]any{
+				"base_sha":            "base",
+				"head_sha":            "head",
+				"review_baseline_sha": "base",
+				"review_scope":        store.ReviewScopeFull,
+			}),
+		}}
+		plan, err := store.PlanReviewSeatAddition(vf)
+		if err != nil {
+			t.Fatalf("PlanReviewSeatAddition failed: %v", err)
+		}
+		if len(plan.Orders) != 1 {
+			t.Fatalf("expected 1 added order, got %d", len(plan.Orders))
+		}
+		added := plan.Orders[0]
+		if added.ReviewScope != "" || added.BaselineSHA != "base" || added.HeadSHA != "head" {
+			t.Fatalf("verify-stage added seat got unexpected scope or comparison: %+v", added)
 		}
 	})
 }
