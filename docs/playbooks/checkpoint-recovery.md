@@ -20,8 +20,11 @@ substitute your own.
 
 1. Run matching Conveyor server and CLI versions.
 2. Resolve only a gate that actually requires recovery, through its ordinary
-   operator action. Give the direction the next session needs; it arrives
-   with the recovered order's delivered context.
+   operator action (or `conveyor task recover <task-id> [--direction <text>]`
+   / `conveyor order recover <order-id>`, and `conveyor task redispatch <task-id>`
+   when re-queuing a parked task). Inspect order operations with
+   `conveyor order ops <order-id>`. Give the direction the next session needs;
+   it arrives with the recovered order's delivered context.
 3. Start an agent session in your own harness and ask it to work the task with
    the `conveyor-work` skill. It claims the recovered order over MCP under a
    fresh session ID and client token, and reads the order's contract and

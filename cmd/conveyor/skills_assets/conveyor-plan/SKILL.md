@@ -24,7 +24,10 @@ approval, at the digest the operator was shown (DEC-162(4)). Use
 `conveyor plan approve <draft-dir> --all-tasks` only when the operator approved
 every task item that has a plan file. Every push is a
 **proposal** — the operator confirms, in the UI or on their explicit word in
-this conversation, never you. Offer confirm or dismiss as message text, never
+this conversation (using `conveyor confirm`, `conveyor dismiss`, or
+`conveyor plan push --confirm`), never you. Use `conveyor plan drop <draft-dir>
+[<item-id>...]` to dismiss pending draft-owned proposals and remove items from
+a draft. Offer confirm or dismiss as message text, never
 through a question tool that blocks the turn. No
 operator-only acts (gate approvals, drift resolution). No fabricated lineage
 or origins. The confirmed factory document corpus — requirements with

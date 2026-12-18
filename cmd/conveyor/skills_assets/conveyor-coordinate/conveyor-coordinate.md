@@ -459,6 +459,9 @@ instead of recording it when it would do any of the following
   design, or agreed scope or priority;
 - accept a material unresolved risk;
 - waive mandatory validation;
+- adjudicate a disputed review finding at the `finding_dispute` gate (where an
+  author escalated a rejected head; the operator uses
+  `conveyor task adjudicate` or rejects);
 - perform an act the factory reserves to the operator, such as confirming a
   corpus document.
 
@@ -486,7 +489,13 @@ confirmed authority; this procedure creates none of them.
 
 **Frozen policy.** Before admitting a task to work, display its frozen plan
 and merge policy. Preserve that policy for the task's lifetime. Never change a
-gate to manufacture permission.
+gate to manufacture permission. When the operator explicitly instructs recovery
+or per-task policy tuning, use the operator-credential CLI commands:
+`conveyor task recover`, `conveyor task redispatch`, `conveyor order ops`,
+`conveyor task set-max-bounces`, `conveyor task set-advisory-polish`,
+`conveyor task set-refresh-review`, `conveyor task set-review-min-seats`,
+`conveyor task risk raise`, `conveyor task approve-head`, and
+`conveyor task waive-author`.
 
 **Review admission and merge policy.** Before admitting a task to review,
 inspect its frozen `merge_approval` and apply the matching outcome in
@@ -545,11 +554,23 @@ Use these outcomes when reporting queue progress:
 - **Changed head:** bind an approval to the reviewed head. If the pull request
   head moves, do not reuse the approval; follow the existing refresh-review or
   conflict-fix path and obtain a decision for the new exact head when required.
-  Conveyor makes one exception, for a clean rebase on a crate branch. It keeps
-  the approval when the new head carries exactly the approved change and the
-  task requires no human approval. With `verify_stage` on, the new head must
-  pass verification first. `review.refresh_skipped` with the reason
-  `clean-rebase` records both heads. Never make this judgment yourself.
+  Conveyor recognizes three narrow exceptions / carry-forward rules:
+  1. **Clean rebase on a crate branch:** Conveyor keeps the approval when the
+     new head carries exactly the approved change and the task requires no
+     human approval. With `verify_stage` on, the new head must pass
+     verification first. `review.refresh_skipped` with the reason
+     `clean-rebase` records both heads. Never make this judgment yourself.
+  2. **Advisory-polish fast-close:** when an `advisory_polish` implement order
+     submits `accepted_advisory` on an unchanged head or a confined
+     fast-forward polish fix within `advisory_polish_max_lines`, Conveyor
+     fast-closes without opening a new review round (or falls back to normal
+     review when out-of-scope or over the line cap).
+  3. **Per-seat approval carry-forward:** on a focused fast-forward fix
+     touching only cited open `p1`/`p2` paths, approving seats carry forward
+     rather than reopening; when changes spill outside those paths, only
+     affected seats reopen as per-seat delta reviews
+     (`approved_head_sha..head_sha`), and non-fast-forward history resets all
+     seats.
 - **Behind its crate branch:** Conveyor asks GitHub to update an approved pull
   request that is `behind` its crate branch with no conflict. Report the merge
   as pending, and start no implementer for it. When `merge.failed` names
@@ -572,6 +593,7 @@ never replaces the escalation in this conversation:
   and version that the question covers.
 - A gate or proposal decision (plan approval, merge approval, pending merge
   act, plan-revision decision, or proposal) follows the `conveyor-work` offer
+  rule. Finding-dispute decisions follow the same offer rule. List the replies its Human gates table allows for that decision,
   rule. List the replies its Human gates table allows for that decision,
   including `Wait`. Set no recommendation, preselection, or default answer.
   The recommendation that req-agent-coordination AC-2.2 requires stays in the

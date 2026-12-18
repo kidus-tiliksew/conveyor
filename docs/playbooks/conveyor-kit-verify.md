@@ -148,7 +148,7 @@ know it, and never send an unknown cost as zero (req-usage-telemetry AC-2.1,
 AC-2.4). The same session can still report
 after `submit_verification` completes the order, with `report_usage` or
 `conveyor order report-usage`.
-Leave `source` unset or `self_reported`; `worker_fallback` belongs to workers.
+Leave `source` unset or `self_reported`; the server refuses the retired `worker_fallback` value.
 A session without figures skips the call and invents none. Missing usage never
 delays or blocks a verification submission (DEC-1).
 

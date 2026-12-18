@@ -43,7 +43,7 @@ It changes a saved choice only on the operator's direct instruction, and it
 reports an unavailable host, harness, or model as a blocker. Threads never write
 a stage preference. The coordinator records only
 routine decisions within the scope the operator delegated, with the operator's
-own credential, and brings product, scope, risk, validation-waiver, and
-operator-reserved decisions to the operator. The first sentence of every
+own credential, and brings product, scope, risk, validation-waiver,
+finding-dispute, and operator-reserved decisions to the operator. The first sentence of every
 progress message, decision reason, and review summary says in plain language
 what happened and what happens next, with no internal identifiers.
