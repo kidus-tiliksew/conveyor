@@ -103,7 +103,7 @@ func (s *Store) RenewWorkerClaimCommand(ctx context.Context, taskLease taskops.T
 			}
 			if (current.LastAttemptID != "" && current.LastAttemptID == claim.SessionID) || matches ||
 				(current.WorkerID == claim.WorkerID && current.ClaimantID == claim.ClaimantID && current.SessionID == claim.SessionID) {
-				return core.WorkOrder{}, store.ErrWorkOrderCancelled
+				return core.WorkOrder{}, store.OrderCancelledRefusal(store.OpRenew, current, store.ErrWorkOrderCancelled)
 			}
 		}
 		if getErr == nil && current.WorkerID == claim.WorkerID && current.ClaimantID == claim.ClaimantID && current.SessionID == claim.SessionID && (current.State == core.WorkOrderSubmitted || current.State == core.WorkOrderCompleted) {
@@ -132,7 +132,7 @@ func (s *Store) RenewWorkerClaimCommand(ctx context.Context, taskLease taskops.T
 				return core.WorkOrder{}, matchErr
 			}
 			if releasedByClaim {
-				return core.WorkOrder{}, store.ErrWorkOrderReleasedAtCheckpoint
+				return core.WorkOrder{}, store.ReleasedAtCheckpointRefusal(store.OpRenew, current, store.ErrWorkOrderReleasedAtCheckpoint)
 			}
 		}
 		var preempted bool
@@ -143,9 +143,15 @@ func (s *Store) RenewWorkerClaimCommand(ctx context.Context, taskLease taskops.T
 			return core.WorkOrder{}, preemptErr
 		}
 		if preempted {
-			return core.WorkOrder{}, store.ErrWorkOrderPreempted
+			return core.WorkOrder{}, store.ClaimPreemptedRefusal(store.OpRenew, current, store.ErrWorkOrderPreempted)
 		}
-		return core.WorkOrder{}, store.ErrWorkOrderClaimLost
+		// The renewal judges the row its last read returned; a failed read
+		// keeps the generic answer (DEC-105(1)).
+		loss := store.ClaimLoss{Op: store.OpRenew, OrderID: workOrderID, SessionID: claim.SessionID, ClaimantID: claim.ClaimantID, WorkerID: claim.WorkerID, Now: now}
+		if getErr == nil {
+			loss.Order = &current
+		}
+		return core.WorkOrder{}, loss.Refusal()
 	}
 	if err != nil {
 		return core.WorkOrder{}, err
@@ -211,7 +217,7 @@ func (s *Store) ReleaseWorkerClaimCommand(ctx context.Context, taskLease taskops
 	now := time.Now().UTC()
 	current, err := scanWorkOrder(tx.QueryRow(ctx, `SELECT `+workOrderColumns+` FROM work_orders WHERE workspace_id=$1 AND id=$2 FOR UPDATE`, workspace(ctx), workOrderID))
 	if errors.Is(err, pgx.ErrNoRows) {
-		return core.WorkOrder{}, store.ErrWorkOrderClaimLost
+		return core.WorkOrder{}, store.ClaimLoss{Op: store.OpRelease, OrderID: workOrderID, SessionID: release.SessionID}.Refusal()
 	}
 	if err != nil {
 		return core.WorkOrder{}, err
@@ -225,7 +231,7 @@ func (s *Store) ReleaseWorkerClaimCommand(ctx context.Context, taskLease taskops
 			return core.WorkOrder{}, acceptedErr
 		}
 		if accepted {
-			return core.WorkOrder{}, fmt.Errorf("accepted review seat %s is terminal", workOrderID)
+			return core.WorkOrder{}, store.ReviewVerdictRecordedRefusal(store.OpRelease, current, fmt.Errorf("accepted review seat %s is terminal", workOrderID))
 		}
 	}
 	if current.State == core.WorkOrderCancelled {
@@ -235,11 +241,12 @@ func (s *Store) ReleaseWorkerClaimCommand(ctx context.Context, taskLease taskops
 		}
 		if (current.LastAttemptID != "" && current.LastAttemptID == release.SessionID) || matches ||
 			(current.WorkerID == claim.WorkerID && current.SessionID == release.SessionID) {
-			return core.WorkOrder{}, store.ErrWorkOrderCancelled
+			return core.WorkOrder{}, store.OrderCancelledRefusal(store.OpRelease, current, store.ErrWorkOrderCancelled)
 		}
 	}
+	loss := store.ClaimLoss{Op: store.OpRelease, OrderID: workOrderID, Order: &current, SessionID: release.SessionID, ClaimantID: claim.ClaimantID, WorkerID: claim.WorkerID, Now: now}
 	if current.SessionID == "" || current.SessionID != release.SessionID || current.State != core.WorkOrderClaimed {
-		return core.WorkOrder{}, store.ErrWorkOrderClaimLost
+		return core.WorkOrder{}, loss.Refusal()
 	}
 	if _, transitionErr := core.TransitionWorkOrder(current.State, core.WorkOrderCmdRelease); transitionErr != nil {
 		return core.WorkOrder{}, transitionErr
@@ -251,7 +258,7 @@ func (s *Store) ReleaseWorkerClaimCommand(ctx context.Context, taskLease taskops
 		if err = tx.Commit(ctx); err != nil {
 			return core.WorkOrder{}, err
 		}
-		return core.WorkOrder{}, store.ErrWorkOrderClaimLost
+		return core.WorkOrder{}, loss.Refusal()
 	}
 	if !current.LeaseExpiresAt.After(now) {
 		if _, err = s.expireWorkOrderClaimTx(ctx, tx, current, now); err != nil {
@@ -260,7 +267,7 @@ func (s *Store) ReleaseWorkerClaimCommand(ctx context.Context, taskLease taskops
 		if err = tx.Commit(ctx); err != nil {
 			return core.WorkOrder{}, err
 		}
-		return core.WorkOrder{}, store.ErrWorkOrderClaimLost
+		return core.WorkOrder{}, loss.Refusal()
 	}
 	if current.WorkerID != claim.WorkerID || current.ClaimantID != claim.ClaimantID {
 		return core.WorkOrder{}, store.ErrWorkOrderClaimUnauthorized

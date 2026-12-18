@@ -25,7 +25,8 @@ var claimToolRoots = []string{
 // claimReadExceptions are the named direct order reads the approved plan
 // allows on the claim tool paths, each one read site of one getter:
 // claim reads a prospective order, recordClaimFailure looks up the task for
-// a factory notification watch, enforce reads only the terminal state,
+// a factory notification watch, enforce and the claim's enforceClaim read
+// only the terminal state,
 // planRevisionContextForOrder reads a different, historical order, and
 // DeliverFreshness reads only the stage and task for governance references
 // after RefreshContext judged the caller.
@@ -33,6 +34,7 @@ var claimReadExceptions = map[string]int{
 	"Service.claim:GetWorkOrder":                                       1,
 	"Service.recordClaimFailure:GetWorkOrder":                          1,
 	"Service.enforce:GetWorkOrderWithoutSnapshots":                     1,
+	"Service.enforceClaim:GetWorkOrderWithoutSnapshots":                1,
 	"Service.planRevisionContextForOrder:GetWorkOrderWithoutSnapshots": 1,
 	"Service.DeliverFreshness:GetWorkOrderWithoutSnapshots":            1,
 }

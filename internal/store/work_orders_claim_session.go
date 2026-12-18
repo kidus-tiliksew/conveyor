@@ -26,26 +26,53 @@ type ClaimSessionReader interface {
 // scan of ListWorkOrders gave (component-mcp-protocol, Claim-bound
 // authorization; component-work-orders invariant 23).
 func ResolveClaimSession(ctx context.Context, st ClaimSessionReader, workOrderID, sessionID string) (core.WorkOrder, error) {
+	order, _, err := resolveClaimSession(ctx, st, workOrderID, sessionID)
+	return order, err
+}
+
+// resolveClaimSession is ResolveClaimSession that also returns the row its
+// read found when the answer is ErrWorkOrderClaimLost, or nil when the read
+// found no order or did not run.
+func resolveClaimSession(ctx context.Context, st ClaimSessionReader, workOrderID, sessionID string) (core.WorkOrder, *core.WorkOrder, error) {
 	if sessionID == "" {
-		return core.WorkOrder{}, ErrWorkOrderClaimLost
+		return core.WorkOrder{}, nil, ErrWorkOrderClaimLost
 	}
 	order, err := st.GetWorkOrderWithoutSnapshots(ctx, workOrderID)
 	if err != nil && !errors.Is(err, ErrNotFound) {
 		// A failed read is a store failure and never reads as a lost claim
 		// (DEC-105(1)).
-		return core.WorkOrder{}, err
+		return core.WorkOrder{}, nil, err
 	}
 	if err == nil && order.SessionID == sessionID {
-		return order, nil
+		return order, nil, nil
+	}
+	var found *core.WorkOrder
+	if err == nil {
+		found = &order
 	}
 	held, err := st.OtherWorkOrderHoldsSession(ctx, workOrderID, sessionID)
 	if err != nil {
-		return core.WorkOrder{}, err
+		return core.WorkOrder{}, nil, err
 	}
 	if held {
-		return core.WorkOrder{}, ErrWorkOrderClaimUnauthorized
+		return core.WorkOrder{}, nil, ErrWorkOrderClaimUnauthorized
 	}
-	return core.WorkOrder{}, ErrWorkOrderClaimLost
+	return core.WorkOrder{}, found, ErrWorkOrderClaimLost
+}
+
+// ResolveReleaseSession is ResolveClaimSession for release_work_order. It
+// makes the same reads in the same order and returns the same order and the
+// same ErrWorkOrderClaimUnauthorized. Where ResolveClaimSession answers
+// ErrWorkOrderClaimLost, it names the one cause that the row it read shows
+// (feature-refusal-next-step change 2). An unknown order keeps the generic
+// answer, because an order of another workspace reads the same (AC-1.6;
+// DEC-19). Other tools keep ResolveClaimSession.
+func ResolveReleaseSession(ctx context.Context, st ClaimSessionReader, workOrderID, sessionID, claimantID string) (core.WorkOrder, error) {
+	order, found, err := resolveClaimSession(ctx, st, workOrderID, sessionID)
+	if err == nil || !errors.Is(err, ErrWorkOrderClaimLost) {
+		return order, err
+	}
+	return core.WorkOrder{}, ClaimLoss{Op: OpRelease, OrderID: workOrderID, Order: found, SessionID: sessionID, ClaimantID: claimantID, Now: time.Now().UTC(), Cause: err}.Refusal()
 }
 
 // GetWorkOrderWithoutSnapshots reads one order of the selected workspace as

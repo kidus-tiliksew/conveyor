@@ -1,13 +1,19 @@
 package workorder
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/store/storetest"
+	"github.com/kidus-tiliksew/conveyor/internal/taskops"
 )
 
 func TestReleaseCheckpointDecisionValidationAndCitations(t *testing.T) {
@@ -40,14 +46,14 @@ func TestReleaseCheckpointDecisionValidationAndCitations(t *testing.T) {
 	}
 
 	release := core.WorkOrderRelease{SessionID: claim.SessionID, Reason: core.WorkOrderReleaseReasonOperatorCheckpointReached, Cause: core.WorkOrderReleaseCauseOperatorAction, Outcome: core.WorkOrderOutcomeReleased}
-	if _, err = service.ReleaseClaim(ctx, claim, job.ID, release); err == nil || !strings.Contains(err.Error(), "checkpoint.decision_request is required") {
+	if _, err = service.ReleaseClaim(ctx, claim, job.ID, release); err == nil || store.RefusalCode(err) != store.RefusalCheckpointRequestRequired || !strings.Contains(store.RefusalCauseText(err), "checkpoint.decision_request is required") {
 		t.Fatalf("missing decision request error=%v", err)
 	}
 	if order, getErr := st.GetWorkOrder(ctx, job.ID); getErr != nil || order.State != core.WorkOrderClaimed {
 		t.Fatalf("missing request mutated order=%+v err=%v", order, getErr)
 	}
 	release.Checkpoint = &core.WorkOrderCheckpoint{DecisionRequest: "Resolve the cited conflict.", Class: core.WorkOrderCheckpointClassAuthorityConflict, Citations: []core.WorkOrderAuthorityConflictCitation{{DocumentID: "missing-document", CitedVersion: 1}}}
-	if _, err = service.ReleaseClaim(ctx, claim, job.ID, release); err == nil || !strings.Contains(err.Error(), "does not exist in this workspace") {
+	if _, err = service.ReleaseClaim(ctx, claim, job.ID, release); err == nil || store.RefusalCode(err) != store.RefusalCitationDocumentUnknown || !strings.Contains(store.RefusalCauseText(err), "does not exist in this workspace") {
 		t.Fatalf("unknown document error=%v", err)
 	}
 	if order, getErr := st.GetWorkOrder(ctx, job.ID); getErr != nil || order.State != core.WorkOrderClaimed {
@@ -116,7 +122,7 @@ func TestReleaseCheckpointKeepsCodeFormattedHeadingCitations(t *testing.T) {
 
 	release := core.WorkOrderRelease{SessionID: claim.SessionID, Reason: core.WorkOrderReleaseReasonOperatorCheckpointReached, Cause: core.WorkOrderReleaseCauseOperatorAction, Outcome: core.WorkOrderOutcomeReleased,
 		Checkpoint: &core.WorkOrderCheckpoint{DecisionRequest: strings.Repeat("é", core.WorkOrderDecisionRequestLimit+1)}}
-	if _, err = service.ReleaseClaim(ctx, claim, job.ID, release); err == nil || err.Error() != "checkpoint.decision_request exceeds 1024 Unicode characters (runes)" {
+	if _, err = service.ReleaseClaim(ctx, claim, job.ID, release); err == nil || store.RefusalCode(err) != store.RefusalCheckpointRequestTooLong || store.RefusalCauseText(err) != "checkpoint.decision_request exceeds 1024 Unicode characters (runes)" {
 		t.Fatalf("over-limit decision request error=%v", err)
 	}
 	release.Checkpoint = &core.WorkOrderCheckpoint{DecisionRequest: strings.Repeat("é", core.WorkOrderDecisionRequestLimit), Class: core.WorkOrderCheckpointClassAuthorityConflict, Citations: []core.WorkOrderAuthorityConflictCitation{
@@ -290,5 +296,268 @@ func TestRequestPlanRevisionClaimRequiresSessionAndRationale(t *testing.T) {
 	claim.SessionID = "plan-session"
 	if _, err := service.RequestPlanRevisionClaim(ctx, claim, "missing-order", "  "); err == nil || !strings.Contains(err.Error(), "rationale is required") {
 		t.Fatalf("blank rationale error=%v", err)
+	}
+}
+
+// TestWorkOrderRefusalServiceBranches covers the refusals that only the
+// work-order service decides: claim and release inputs, the stage timeout,
+// and the narrowing of a plain release wait by the workspace recovery policy
+// and by a plan revision request's event (feature-refusal-next-step
+// change 2). Each row is one cause in one table test.
+func TestWorkOrderRefusalServiceBranches(t *testing.T) {
+	t.Parallel()
+	identity := func(session string) core.WorkOrderClaimIdentity {
+		return core.WorkOrderClaimIdentity{ClaimantID: "run:usr_a", SessionID: session}
+	}
+	claimWith := func(session string) core.WorkOrderClaim {
+		return core.WorkOrderClaim{SessionID: session, ClientToken: session + "-token", ClaimantID: "run:usr_a", Agent: "codex", Model: "gpt"}
+	}
+	release := func(session string) core.WorkOrderRelease {
+		return core.WorkOrderRelease{SessionID: session, Reason: "I stop here.", Outcome: core.WorkOrderOutcomeReleased}
+	}
+	// plainReleased claims and plainly releases the order, so the next
+	// claim waits for the factory's recovery.
+	plainReleased := func(t *testing.T, id string) (context.Context, store.Store, *Service, core.WorkOrder) {
+		t.Helper()
+		ctx, st, service, order := newLifecycleService(t, id)
+		if _, err := service.Claim(ctx, order.ID, claimWith("first")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := service.ReleaseClaim(ctx, identity("first"), order.ID, release("first")); err != nil {
+			t.Fatal(err)
+		}
+		stored, err := st.GetWorkOrder(ctx, order.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ctx, st, service, stored
+	}
+	var disabled config.RecoveryPolicy
+	if err := json.Unmarshal([]byte(`{"automatic_recoveries":0,"window":"24h"}`), &disabled); err != nil {
+		t.Fatal(err)
+	}
+	rows := []struct {
+		name string
+		run  func(t *testing.T) error
+		code string
+	}{
+		{"claim without session", func(t *testing.T) error {
+			ctx, _, service, order := newLifecycleService(t, "refusal-session")
+			_, err := service.Claim(ctx, order.ID, core.WorkOrderClaim{ClientToken: "t", ClaimantID: "run:usr_a"})
+			return err
+		}, store.RefusalSessionRequired},
+		{"claim without client token", func(t *testing.T) error {
+			ctx, _, service, order := newLifecycleService(t, "refusal-token")
+			_, err := service.Claim(ctx, order.ID, core.WorkOrderClaim{SessionID: "s", ClaimantID: "run:usr_a"})
+			return err
+		}, store.RefusalClientTokenRequired},
+		{"claim of a blank order ID", func(t *testing.T) error {
+			ctx, _, service, _ := newLifecycleService(t, "refusal-blank")
+			_, err := service.Claim(ctx, "", claimWith("s"))
+			return err
+		}, store.RefusalOrderIDRequired},
+		{"stage without a timeout", func(t *testing.T) error {
+			ctx, _, service, order := newLifecycleService(t, "refusal-timeout")
+			service.ConfigProvider = func(context.Context) (*config.Config, error) { return &config.Config{}, nil }
+			_, err := service.Claim(ctx, order.ID, claimWith("s"))
+			return err
+		}, store.RefusalTimeoutUnavailable},
+		{"plain release before recovery", func(t *testing.T) error {
+			ctx, _, service, order := plainReleased(t, "refusal-plain")
+			_, err := service.Claim(ctx, order.ID, claimWith("second"))
+			return err
+		}, store.RefusalPlainReleaseWait},
+		{"plain release with recovery off", func(t *testing.T) error {
+			ctx, _, service, order := plainReleased(t, "refusal-disabled")
+			service.ConfigProvider = func(context.Context) (*config.Config, error) {
+				return &config.Config{Recovery: disabled, Routing: config.Routing{Stages: map[string]config.StageRoute{"implement": {Timeout: time.Hour}}}}, nil
+			}
+			_, err := service.Claim(ctx, order.ID, claimWith("second"))
+			return err
+		}, store.RefusalRecoveryDisabled},
+		{"release that a plan revision request made", func(t *testing.T) error {
+			ctx, st, service, order := plainReleased(t, "refusal-revision")
+			if err := st.AppendEvent(ctx, core.Event{TaskID: order.TaskID, Kind: store.PlanRevisionRequestedEventKind, Payload: core.JSONPayload(map[string]any{"work_order_id": order.ID, "attempt_id": order.LastAttemptID})}); err != nil {
+				t.Fatal(err)
+			}
+			_, err := service.Claim(ctx, order.ID, claimWith("second"))
+			return err
+		}, store.RefusalRevisionRelease},
+		{"renewal without session", func(t *testing.T) error {
+			ctx, _, service, order := newLifecycleService(t, "refusal-renew")
+			_, err := service.RenewClaimWithLease(ctx, identity(""), order.ID, time.Minute)
+			return err
+		}, store.RefusalSessionRequired},
+		{"release without session", func(t *testing.T) error {
+			ctx, _, service, order := newLifecycleService(t, "refusal-release")
+			_, err := service.ReleaseClaim(ctx, identity(""), order.ID, release(""))
+			return err
+		}, store.RefusalSessionRequired},
+		{"release with another session", func(t *testing.T) error {
+			ctx, _, service, order := newLifecycleService(t, "refusal-mismatch")
+			_, err := service.ReleaseClaim(ctx, identity("first"), order.ID, release("other"))
+			if !errors.Is(err, store.ErrWorkOrderClaimLost) {
+				t.Fatalf("mismatch lost the lost-claim error: %v", err)
+			}
+			return err
+		}, store.RefusalClaimSessionMismatch},
+		{"release cause unsupported", func(t *testing.T) error {
+			ctx, _, service, order := newLifecycleService(t, "refusal-cause")
+			r := release("first")
+			r.Cause = "bogus"
+			_, err := service.ReleaseClaim(ctx, identity("first"), order.ID, r)
+			return err
+		}, store.RefusalReleaseCauseInvalid},
+		{"release outcome unsupported", func(t *testing.T) error {
+			ctx, _, service, order := newLifecycleService(t, "refusal-outcome")
+			r := release("first")
+			r.Outcome = "bogus"
+			_, err := service.ReleaseClaim(ctx, identity("first"), order.ID, r)
+			return err
+		}, store.RefusalReleaseOutcomeInvalid},
+		{"checkpoint class unknown", func(t *testing.T) error {
+			ctx, _, service, order := newLifecycleService(t, "refusal-class")
+			r := release("first")
+			r.Checkpoint = &core.WorkOrderCheckpoint{DecisionRequest: "Decide.", Class: "bogus"}
+			_, err := service.ReleaseClaim(ctx, identity("first"), order.ID, r)
+			return err
+		}, store.RefusalCheckpointClassInvalid},
+		{"checkpoint citations without class", func(t *testing.T) error {
+			ctx, _, service, order := newLifecycleService(t, "refusal-class-required")
+			r := release("first")
+			r.Checkpoint = &core.WorkOrderCheckpoint{DecisionRequest: "Decide.", Citations: []core.WorkOrderAuthorityConflictCitation{{DocumentID: "d", CitedVersion: 1}}}
+			_, err := service.ReleaseClaim(ctx, identity("first"), order.ID, r)
+			return err
+		}, store.RefusalCheckpointClassRequired},
+		{"authority conflict without citations", func(t *testing.T) error {
+			ctx, _, service, order := newLifecycleService(t, "refusal-citations")
+			r := release("first")
+			r.Checkpoint = &core.WorkOrderCheckpoint{DecisionRequest: "Decide.", Class: core.WorkOrderCheckpointClassAuthorityConflict}
+			_, err := service.ReleaseClaim(ctx, identity("first"), order.ID, r)
+			return err
+		}, store.RefusalCheckpointCitationsRequired},
+		{"citation without document", func(t *testing.T) error {
+			ctx, _, service, order := newLifecycleService(t, "refusal-document")
+			r := release("first")
+			r.Checkpoint = &core.WorkOrderCheckpoint{DecisionRequest: "Decide.", Class: core.WorkOrderCheckpointClassAuthorityConflict, Citations: []core.WorkOrderAuthorityConflictCitation{{CitedVersion: 1}}}
+			_, err := service.ReleaseClaim(ctx, identity("first"), order.ID, r)
+			return err
+		}, store.RefusalCitationDocumentRequired},
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			err := row.run(t)
+			if code := store.RefusalCode(err); code != row.code {
+				t.Fatalf("code = %q (err %v), want %q", code, err, row.code)
+			}
+			for _, retired := range []string{"claimant_id is required", "operator recovery is required", "requires redispatch"} {
+				if strings.Contains(err.Error(), retired) {
+					t.Fatalf("err %q keeps the retired sentence %q", err, retired)
+				}
+			}
+		})
+	}
+}
+
+// TestPlainReleaseClaimRefusalFollowsTheRecoveryWindow is the regression for
+// a plain release after the window's last automatic recovery. The clock has
+// recovered the order as often as the policy allows, the agent releases it
+// again, and a session claims before the clock's next check. In the same
+// window the claim answers the exhausted-recovery stop with the operator as
+// actor; in a window that has rolled it answers the factory's wait. Either
+// refusal reads the clock's decision only: the order, its ledger, and the
+// task's events stay as they were (feature-refusal-next-step change 2;
+// DEC-185(1)).
+func TestPlainReleaseClaimRefusalFollowsTheRecoveryWindow(t *testing.T) {
+	t.Parallel()
+	policy := config.DefaultRecoveryPolicy()
+	for _, c := range []struct {
+		name  string
+		start time.Time
+		code  string
+		actor core.RefusalActor
+	}{
+		{"exhausted", time.Now().UTC(), store.RefusalAutomaticRecoveryExhausted, core.RefusalOperator},
+		{"rolled", time.Now().UTC().Add(-2 * policy.Window), store.RefusalPlainReleaseWait, core.RefusalFactory},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, st, service, order := newLifecycleService(t, "window-"+c.name)
+			tick := func(at time.Time) int {
+				t.Helper()
+				acted, err := taskops.ExecuteWorkOrder(ctx, st, order.TaskID, core.WorkOrderCmdTimeout, func(lease taskops.TaskLease) (int, error) {
+					return st.ApplyWorkOrderClock(ctx, lease, order.TaskID, at)
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return acted
+			}
+			stored := func() core.WorkOrder {
+				t.Helper()
+				got, err := st.GetWorkOrder(ctx, order.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return got
+			}
+			releaseOnce := func(session string) {
+				t.Helper()
+				claim := core.WorkOrderClaim{SessionID: session, ClientToken: session + "-token", ClaimantID: "run:usr_a", Agent: "codex", Model: "gpt"}
+				if _, err := service.Claim(ctx, order.ID, claim); err != nil {
+					t.Fatalf("claim %s: %v", session, err)
+				}
+				release := core.WorkOrderRelease{SessionID: session, Reason: "I stop here.", Outcome: core.WorkOrderOutcomeReleased}
+				if _, err := service.ReleaseClaim(ctx, core.WorkOrderClaimIdentity{ClaimantID: "run:usr_a", SessionID: session}, order.ID, release); err != nil {
+					t.Fatalf("release %s: %v", session, err)
+				}
+			}
+			at := c.start
+			for recovery := 1; recovery <= policy.AutomaticRecoveries; recovery++ {
+				releaseOnce(fmt.Sprintf("session-%d", recovery))
+				tick(at)
+				due := stored().NextAutomaticRecoveryAt
+				if due.IsZero() {
+					t.Fatalf("recovery %d was not scheduled", recovery)
+				}
+				if acted := tick(due); acted != 1 {
+					t.Fatalf("recovery %d acted %d times", recovery, acted)
+				}
+				at = due.Add(time.Minute)
+			}
+			if got := stored(); got.AutomaticRecoveryCount != policy.AutomaticRecoveries {
+				t.Fatalf("recovery count = %d, want %d", got.AutomaticRecoveryCount, policy.AutomaticRecoveries)
+			}
+			releaseOnce("last")
+			before := stored()
+			events, err := st.ListEvents(ctx, order.TaskID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = service.Claim(ctx, order.ID, core.WorkOrderClaim{SessionID: "next", ClientToken: "next-token", ClaimantID: "run:usr_a", Agent: "codex", Model: "gpt"})
+			var refusal *core.Refusal
+			if !errors.As(err, &refusal) || refusal.Code != c.code || refusal.NextStep == nil || refusal.NextStep.Actor != c.actor {
+				t.Fatalf("claim before the next check = %v, want code %s for %s", err, c.code, c.actor)
+			}
+			if !strings.Contains(store.RefusalCauseText(err), "automatic retry is suppressed") {
+				t.Fatalf("the refusal lost the store's original error: %q", store.RefusalCauseText(err))
+			}
+			if c.code == store.RefusalAutomaticRecoveryExhausted && (refusal.Message != "Work order "+order.ID+" has used all of its automatic recoveries." ||
+				refusal.NextStep.Command != "conveyor task status "+order.TaskID) {
+				t.Fatalf("exhausted refusal = %q %+v", refusal.Message, refusal.NextStep)
+			}
+			if c.code == store.RefusalPlainReleaseWait && (refusal.NextStep.After != nil || !strings.Contains(refusal.NextStep.Text, "next check")) {
+				t.Fatalf("rolled-window refusal step = %+v, want the unscheduled factory wait", refusal.NextStep)
+			}
+			after := stored()
+			if after.State != before.State || after.SessionID != before.SessionID || after.RetrySuppressed != before.RetrySuppressed ||
+				after.RetrySuppressionReason != before.RetrySuppressionReason || after.AutomaticRecoveryCount != before.AutomaticRecoveryCount ||
+				!after.AutomaticRecoveryWindowStartedAt.Equal(before.AutomaticRecoveryWindowStartedAt) || !after.NextAutomaticRecoveryAt.Equal(before.NextAutomaticRecoveryAt) {
+				t.Fatalf("the refused claim changed the order: before %+v after %+v", before, after)
+			}
+			if later, err := st.ListEvents(ctx, order.TaskID); err != nil || len(later) != len(events) {
+				t.Fatalf("the refused claim appended events: %d then %d (err %v)", len(events), len(later), err)
+			}
+		})
 	}
 }

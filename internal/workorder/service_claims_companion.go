@@ -31,11 +31,11 @@ func companionClaimAdmission(ctx context.Context, st store.Store, claim *core.Wo
 		return nil
 	}
 	if !actor.Complete() {
-		return store.ErrCompanionClaimRefused
+		return store.WithCompanionCause(store.CompanionCauseIncomplete, store.ErrCompanionClaimRefused)
 	}
 	companions, ok := st.(store.CompanionStore)
 	if !ok {
-		return store.ErrCompanionClaimRefused
+		return store.WithCompanionCause(store.CompanionCauseStoreUnavailable, store.ErrCompanionClaimRefused)
 	}
 	claim.CompanionID, claim.OwnerUserID, claim.AgentHandle = actor.CompanionID, actor.OwnerUserID, strings.TrimSpace(actor.AgentHandle)
 	connection, err := companions.GetCompanionConnection(ctx, task.Workspace, actor.CompanionID)
@@ -47,7 +47,7 @@ func companionClaimAdmission(ctx context.Context, st store.Store, claim *core.Wo
 	}
 	if claim.AgentHandle != "" {
 		if _, err = companions.GetCompanionAgent(ctx, task.Workspace, actor.CompanionID, claim.AgentHandle); errors.Is(err, store.ErrNotFound) {
-			return store.ErrCompanionClaimRefused
+			return store.WithCompanionCause(store.CompanionCauseHandleUnknown, store.ErrCompanionClaimRefused)
 		} else if err != nil {
 			return err
 		}

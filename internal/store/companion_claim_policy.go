@@ -109,25 +109,25 @@ func CompanionClaimRefusal(state CompanionClaimState, subject CompanionClaimSubj
 		return companionClaimRefused("the companion connection is not in this workspace")
 	}
 	if !connection.Active() {
-		return companionClaimRefused("the companion connection is revoked")
+		return WithCompanionCause(CompanionCauseRevoked, companionClaimRefused("the companion connection is revoked"))
 	}
 	if !state.OwnerEligible || connection.OwnerUserID != strings.TrimSpace(subject.OwnerUserID) {
-		return companionClaimRefused("the companion connection's owner is not an active operator of the workspace")
+		return WithCompanionCause(CompanionCauseOwnerInactive, companionClaimRefused("the companion connection's owner is not an active operator of the workspace"))
 	}
 	if !slices.Contains(connection.Capabilities, core.CapabilityClaimWork) {
-		return companionClaimRefused("the companion connection does not hold claim_work")
+		return WithCompanionCause(CompanionCauseCapabilityMissing, companionClaimRefused("the companion connection does not hold claim_work"))
 	}
 	if !CompanionStageAllows(connection.AllowedStages, subject.Stage) {
-		return companionClaimRefused("%s", CompanionStageRefusalText(subject.Stage))
+		return WithCompanionCause(CompanionCauseStageDenied, companionClaimRefused("%s", CompanionStageRefusalText(subject.Stage)))
 	}
 	// A connection reaches only an unassigned task or a task assigned to
 	// itself. A member assignee, the owning operator included, and another
 	// connection refuse it (component-companions invariant 2).
 	if subject.Assignee != nil && subject.Assignee.CompanionID != companionID {
-		return companionClaimRefused("%s", assignedRefusalText(subject.Assignee))
+		return WithCompanionCause(CompanionCauseAssigned, companionClaimRefused("%s", assignedRefusalText(subject.Assignee)))
 	}
 	if handle := strings.TrimSpace(subject.AgentHandle); handle != "" && !slices.Contains(connection.RosterHandles, handle) {
-		return companionClaimRefused("agent handle %s is not registered by this companion connection", handle)
+		return WithCompanionCause(CompanionCauseHandleUnknown, companionClaimRefused("agent handle %s is not registered by this companion connection", handle))
 	}
 	return nil
 }
@@ -174,7 +174,7 @@ func CompanionClaimSubjectFor(workspaceID string, claim core.WorkOrderClaim, ord
 type memoryCompanionPolicy func(subject CompanionClaimSubject) error
 
 func refuseMemoryCompanionClaim(CompanionClaimSubject) error {
-	return companionClaimRefused("this store keeps no companion connections")
+	return WithCompanionCause(CompanionCauseStoreUnavailable, companionClaimRefused("this store keeps no companion connections"))
 }
 
 // companionClaimStateLocked reads the live Companion claim state from the
@@ -268,8 +268,15 @@ func MemberClaimRefusal(taskID string, assignee *core.TaskAssignee, userID strin
 	case assignee.UserID == strings.TrimSpace(userID) && assignee.UserID != "":
 		return nil
 	}
-	return fmt.Errorf("task %s is assigned to %s; only that assignee may claim its work orders", taskID, assignee.AssigneeID())
+	return &memberAssignedError{text: fmt.Sprintf("task %s is assigned to %s; only that assignee may claim its work orders", taskID, assignee.AssigneeID())}
 }
+
+// memberAssignedError is MemberClaimRefusal's error. Its text is the
+// sentence the dashboard matches; its type lets a claim site code it
+// without reading the text.
+type memberAssignedError struct{ text string }
+
+func (e *memberAssignedError) Error() string { return e.text }
 
 // AssigneeReservedFor reports whether the task's assignee reserves an order
 // of stage away from a caller. companionID is the calling connection, or ""
