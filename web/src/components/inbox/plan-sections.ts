@@ -48,7 +48,9 @@ export function splitPlanSections(markdown: string): PlanSections | null {
   starts.forEach((start, index) => {
     bodies.set(start.heading, markdown.slice(start.body, starts[index + 1]?.at ?? markdown.length).trim())
   })
-  const order: PlanHeading[] = bodies.has(whatChangesHeading) ? [whatChangesHeading, ...planHeadings] : [...planHeadings]
+  const order: PlanHeading[] = bodies.has(whatChangesHeading)
+    ? [whatChangesHeading, ...planHeadings]
+    : [...planHeadings]
   return {
     preamble: markdown.slice(0, starts[0].at).trim(),
     sections: order.map((heading) => ({ heading, body: bodies.get(heading) ?? '' })),
