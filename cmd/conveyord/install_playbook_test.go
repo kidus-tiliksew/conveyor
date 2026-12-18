@@ -54,23 +54,32 @@ func TestInstallPlaybookConveyordCommandsExist(t *testing.T) {
 }
 
 // Every conveyord verb and flag across all playbooks under docs/playbooks/
-// exists in this binary.
+// and skill wrappers under .claude/skills/ exists in this binary.
 func TestAllPlaybooksConveyordCommandsExist(t *testing.T) {
 	_, currentFile, _, ok := runtime.Caller(0)
 	if !ok {
 		t.Fatal("resolve test source path")
 	}
-	playbooksDir := filepath.Join(filepath.Dir(currentFile), "..", "..", "docs", "playbooks")
-	paths, err := filepath.Glob(filepath.Join(playbooksDir, "*.md"))
+	repoRoot := filepath.Join(filepath.Dir(currentFile), "..", "..")
+	playbookPaths, err := filepath.Glob(filepath.Join(repoRoot, "docs", "playbooks", "*.md"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(paths) < 10 {
-		t.Fatalf("found %d playbooks in %s, want at least 10", len(paths), playbooksDir)
+	if len(playbookPaths) < 10 {
+		t.Fatalf("found %d playbooks in docs/playbooks, want at least 10", len(playbookPaths))
 	}
+	skillPaths, err := filepath.Glob(filepath.Join(repoRoot, ".claude", "skills", "*", "SKILL.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	paths := append(playbookPaths, skillPaths...)
 	surface := conveyordSurface()
 	for _, path := range paths {
-		rel := filepath.ToSlash(filepath.Join("docs", "playbooks", filepath.Base(path)))
+		rel, err := filepath.Rel(repoRoot, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rel = filepath.ToSlash(rel)
 		t.Run(rel, func(t *testing.T) {
 			content, err := os.ReadFile(path)
 			if err != nil {

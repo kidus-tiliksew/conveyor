@@ -16,6 +16,15 @@ func testTree() *cobra.Command {
 	install := &cobra.Command{Use: "install", Run: run}
 	install.Flags().Bool("project", false, "")
 	install.Flags().String("tool", "", "")
+	install.Flags().Int("count", 1, "")
+	install.Flags().StringP("comment", "m", "", "")
+	install.Flags().Bool("dry-run", false, "")
+	install.Flags().Bool("delta", false, "")
+	install.Flags().Bool("full", false, "")
+	install.Flags().String("reason", "", "")
+	install.Flags().String("request-id", "", "")
+	install.Flags().String("rationale", "", "")
+	install.Flags().Bool("approve-if-cleared", false, "")
 	skills.AddCommand(install)
 	setup := &cobra.Command{Use: "setup"}
 	setup.PersistentFlags().String("config", "", "")
@@ -61,6 +70,7 @@ func TestCheckCobraAcceptsRegisteredCommandsAndFlags(t *testing.T) {
 		{"--version"},
 		{"--server", "<server-url>", "skills", "install", "--project", "--tool", "claude"},
 		{"skills", "install", "--tool=codex"},
+		{"skills", "install", "--count", "2", "-m|--comment", "hi", "--delta|--full", "--dry-run"},
 		{"setup", "create|edit", "main", "--config", "c.yaml"},
 		{"setup", "..."},
 		{"setup", "…"},
@@ -81,6 +91,8 @@ func TestCheckCobraRefusesUnregisteredCommandsAndFlags(t *testing.T) {
 		{args: []string{"skils", "install"}, want: `unknown command "skils" for "conveyor"`},
 		{args: []string{"skills", "instal"}, want: `unknown command "instal" for "conveyor skills"`},
 		{args: []string{"skills", "install", "--projet"}, want: `unknown flag "--projet"`},
+		{args: []string{"skills", "install", "-m|--bogus", "x"}, want: `unknown flag "--bogus"`},
+		{args: []string{"skills", "install", "--delta|--bogus"}, want: `unknown flag "--bogus"`},
 		{args: []string{"setup", "create|delete", "main"}, want: `unknown command "create|delete"`},
 		{args: []string{"bogus", "..."}, want: `unknown command "bogus" for "conveyor"`},
 		{args: []string{"setup", "...", "--bogus"}, want: `unknown command "..." for "conveyor setup"`},
@@ -124,6 +136,63 @@ func TestShellBlocksReturnsShellFencesVerbatim(t *testing.T) {
 	for index := range want {
 		if got[index] != want[index] {
 			t.Errorf("block %d = %#v, want %#v", index, got[index], want[index])
+		}
+	}
+}
+
+func TestExtractAndCheckBracketedOptionalFlags(t *testing.T) {
+	markdown := "Inline `conveyor skills install [--count 2] [-m|--comment <text>] [--delta|--full] [--dry-run]`.\n\n" +
+		"```sh\n" +
+		"conveyor skills install [--count 3] [-m <text>] [--dry-run]\n" +
+		"conveyor skills install [--bogus-flag N]\n" +
+		"conveyor skills install [-m|--bogus <text>]\n" +
+		"```\n"
+	invocations := Extract([]byte(markdown))
+	if len(invocations) != 4 {
+		t.Fatalf("Extract = %d invocations, want 4: %#v", len(invocations), invocations)
+	}
+	for _, index := range []int{0, 1} {
+		if err := CheckCobra(testTree(), invocations[index].Args); err != nil {
+			t.Errorf("invocation %d (%s): %v", index, invocations[index], err)
+		}
+	}
+	for index, want := range map[int]string{
+		2: `unknown flag "--bogus-flag" for "conveyor skills install"`,
+		3: `unknown flag "--bogus" for "conveyor skills install"`,
+	} {
+		err := CheckCobra(testTree(), invocations[index].Args)
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("invocation %d (%s): err = %v, want %s", index, invocations[index], err, want)
+		}
+	}
+}
+
+func TestExtractAndCheckPipePlaceholdersPreserveSubsequentFlags(t *testing.T) {
+	markdown := "Inline `conveyor skills install <low|medium|high> --reason <text>` and " +
+		"`conveyor skills install <path|-> [--request-id <id>]` and " +
+		"`conveyor skills install <upheld\\|overruled\\|wont_fix> --rationale \"<text>\" [--approve-if-cleared]`.\n\n" +
+		"```sh\n" +
+		"conveyor skills install <low|medium|high> --bogus <text>\n" +
+		"conveyor skills install <path|-> [--bogus <id>]\n" +
+		"conveyor skills install --tool=<a|b> --bogus\n" +
+		"```\n"
+	invocations := Extract([]byte(markdown))
+	if len(invocations) != 6 {
+		t.Fatalf("Extract = %d invocations, want 6: %#v", len(invocations), invocations)
+	}
+	for _, index := range []int{0, 1, 2} {
+		if err := CheckCobra(testTree(), invocations[index].Args); err != nil {
+			t.Errorf("invocation %d (%s): %v", index, invocations[index], err)
+		}
+	}
+	for index, want := range map[int]string{
+		3: `unknown flag "--bogus" for "conveyor skills install"`,
+		4: `unknown flag "--bogus" for "conveyor skills install"`,
+		5: `unknown flag "--bogus" for "conveyor skills install"`,
+	} {
+		err := CheckCobra(testTree(), invocations[index].Args)
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("invocation %d (%s): err = %v, want %s", index, invocations[index], err, want)
 		}
 	}
 }

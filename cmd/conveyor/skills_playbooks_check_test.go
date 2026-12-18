@@ -46,6 +46,7 @@ func TestAllBundledPlaybooksConveyorCommandsExist(t *testing.T) {
 	}
 	sources = append(sources, "docs/playbooks/checkpoint-recovery.md")
 
+	totalChecked := 0
 	for _, source := range sources {
 		t.Run(source, func(t *testing.T) {
 			content, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(source)))
@@ -53,11 +54,18 @@ func TestAllBundledPlaybooksConveyorCommandsExist(t *testing.T) {
 				t.Fatal(err)
 			}
 			checked, errs := checkPlaybookConveyorCommands(source, content)
+			totalChecked += checked
+			if source == "docs/playbooks/conveyor-work.md" && checked == 0 {
+				t.Errorf("checked 0 conveyor invocations in %s, want > 0", source)
+			}
 			for _, err := range errs {
 				t.Error(err)
 			}
 			t.Logf("checked %d conveyor invocations in %s", checked, source)
 		})
+	}
+	if totalChecked == 0 {
+		t.Fatalf("checked 0 conveyor invocations across %d bundled sources, want > 0", len(sources))
 	}
 }
 
@@ -83,6 +91,21 @@ func TestAllBundledPlaybooksCheckRefusesUnknownSubcommandOrFlag(t *testing.T) {
 			name:   "unknown flag",
 			append: "\n```sh\nconveyor task list --bogus-flag\n```\n",
 			want:   `unknown flag "--bogus-flag" for "conveyor task list"`,
+		},
+		{
+			name:   "unknown bracketed optional flag",
+			append: "\n```sh\nconveyor task add-review-seats <task-id> --reason <text> [--bogus-flag N]\n```\n",
+			want:   `unknown flag "--bogus-flag" for "conveyor task add-review-seats"`,
+		},
+		{
+			name:   "unknown flag after pipe placeholder",
+			append: "\nRun `conveyor task risk raise <task-id> <low|medium|high> --bogus <text>`.\n",
+			want:   `unknown flag "--bogus" for "conveyor task risk raise"`,
+		},
+		{
+			name:   "unknown flag after path-or-stdin placeholder",
+			append: "\nRun `conveyor task review-summary <task-id> --round <n> --file <path|-> [--bogus <id>]`.\n",
+			want:   `unknown flag "--bogus" for "conveyor task review-summary"`,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
