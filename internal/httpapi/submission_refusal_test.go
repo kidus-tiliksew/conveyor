@@ -178,6 +178,13 @@ func TestRefusalNextStepRouteStatuses(t *testing.T) {
 			t.Fatalf("store failure %v: %d %s", failure, response.Code, response.Body)
 		}
 	}
+	// A refusal of another family on the verdict route, such as a claim
+	// refusal with a plain cause, keeps the 409 the shared writer gives it.
+	response0 := httptest.NewRecorder()
+	writeVerdictError(response0, httptest.NewRequest(http.MethodPost, "/", nil), core.NewRefusal(errors.New("claim lost"), "work_order_claim_lost", "The claim ended.", "U.", nil))
+	if response0.Code != http.StatusConflict || response0.Header().Get(refusalErrorCodeHeader) != "work_order_claim_lost" {
+		t.Fatalf("claim refusal on the verdict route: %d %s", response0.Code, response0.Body)
+	}
 	// A plain refusal from the submission route keeps the 409 the shared
 	// writer gives every typed refusal.
 	response := httptest.NewRecorder()
