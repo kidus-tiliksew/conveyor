@@ -108,6 +108,25 @@ type Command struct {
 	// version equals ApprovedPlanVersion, and (c) that version is approved. When
 	// any condition fails, the command is a no-op returning the current task.
 	ApprovedPlanVersion int
+	// GateRefresh, set only on refresh.review from awaiting_human at the
+	// merge_approval gate, marks the reviewed head stale in the same
+	// transaction as the transition: the stale pair, the refresh scope, the
+	// new reviewed head, and one approval.stale event commit with the state
+	// change, the gate clearing, the stage, and the queue write. It binds no
+	// approved head. The backend rechecks the gate and the reviewed head
+	// under the task-operation lock, and a task that moved on is a no-op
+	// (req-review-gates-evidence AC-4.7; DEC-185(3)).
+	GateRefresh *GateRefresh
+}
+
+// GateRefresh is the stale mark a refresh started at the merge_approval gate
+// commits with its transition. Baseline is the reviewed head the gate
+// offered; Head is the pull request head that replaced it.
+type GateRefresh struct {
+	Baseline string
+	Head     string
+	Scope    string
+	Reason   string
 }
 
 // PlanStateMove is the plan-state move a lifecycle command commits with its

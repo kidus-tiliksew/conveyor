@@ -108,6 +108,34 @@ func (s *Store) SkipTaskRefresh(ctx context.Context, id, newHeadSHA, reason stri
 		if taskFromDB(before).SetupContract.VerifyStage {
 			return fmt.Errorf("verify-stage tasks cannot skip refresh verification")
 		}
+		if current := taskFromDB(before); store.AtMergeApprovalGate(current) {
+			// At the merge approval gate the skip moves the reviewed head
+			// only: a scoped update, not the approved-task binding query
+			// (req-review-gates-evidence AC-4.7).
+			if err = lockWorkOrderTaskTx(ctx, tx, workspace(ctx), id); err != nil {
+				return err
+			}
+			locked, lockErr := q.GetTask(ctx, db.GetTaskParams{ID: id, WorkspaceID: workspace(ctx)})
+			if lockErr != nil {
+				return notFound(lockErr, "task %s", id)
+			}
+			current = taskFromDB(locked)
+			if !store.GateRefreshSkipDue(current, newHeadSHA) {
+				return nil
+			}
+			tag, updateErr := tx.Exec(ctx, `UPDATE tasks SET reviewed_head_sha=$1, approved_head_sha='', approval_stale=false, refresh_baseline_sha='', refresh_head_sha='', refresh_review_scope='', updated_at=now()
+				WHERE workspace_id=$2 AND id=$3 AND state=$4 AND gate_kind=$5`, newHeadSHA, workspace(ctx), id, string(core.TaskAwaiting), string(core.GateKindMergeApproval))
+			if updateErr != nil {
+				return updateErr
+			}
+			if tag.RowsAffected() != 1 {
+				return nil
+			}
+			if err = s.supersedeVerificationTx(ctx, tx, id, newHeadSHA); err != nil {
+				return err
+			}
+			return insertEvent(ctx, q, store.RefreshSkippedEvent(locked.WorkspaceID, id, reason, current.ReviewedHeadSHA, newHeadSHA))
+		}
 		if _, err = q.SkipTaskRefresh(ctx, db.SkipTaskRefreshParams{ID: id, WorkspaceID: workspace(ctx), HeadSha: newHeadSHA}); err != nil {
 			return err
 		}

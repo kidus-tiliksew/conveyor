@@ -55,6 +55,12 @@ func TestMergeApprovalOffersMergeOnlyAtMergeable(t *testing.T) {
 			if !approve {
 				t.Fatalf("approve only missing: %+v", na.Choices)
 			}
+			// A moved head names the factory's remedy and asks no one to
+			// merge it (req-review-gates-evidence AC-4.7).
+			stale := tc.readiness != nil && tc.readiness.State == "STALE"
+			if got := na.Summary == MergeApprovalStaleSummary; got != stale {
+				t.Fatalf("summary=%q, stale=%v", na.Summary, stale)
+			}
 		})
 	}
 }

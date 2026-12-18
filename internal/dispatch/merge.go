@@ -503,6 +503,16 @@ func (d *Dispatcher) targetsCrateBranch(ctx context.Context, task core.Task, pr 
 // approval: the task is then approved at observed's head, and the caller can
 // go on with it.
 func (d *Dispatcher) beginRefreshLocked(ctx context.Context, task core.Task, observed github.PullRequest, reason string, conflict bool) (rebound bool, err error) {
+	rebound, _, err = d.beginRefreshOutcomeLocked(ctx, task, observed, reason, conflict)
+	return rebound, err
+}
+
+// beginRefreshOutcomeLocked is beginRefreshLocked that also reports what a
+// refresh of a task waiting at the merge_approval gate did. At the gate the
+// baseline is the reviewed head the gate offered, no conflict fix starts,
+// and no approval is recorded or bound (req-review-gates-evidence AC-4.7;
+// DEC-185(3); DEC-64(4)).
+func (d *Dispatcher) beginRefreshOutcomeLocked(ctx context.Context, task core.Task, observed github.PullRequest, reason string, conflict bool) (rebound bool, outcome GateRefreshOutcome, err error) {
 	// A refresh rates the new head and stales the old approval, so the
 	// policy status of both heads is evaluated again (req-risk-based-review
 	// AC-10.1).
@@ -512,8 +522,12 @@ func (d *Dispatcher) beginRefreshLocked(ctx context.Context, task core.Task, obs
 	if baseline == "" {
 		baseline = task.ReviewedHeadSHA
 	}
+	atGate := store.AtMergeApprovalGate(task)
+	if atGate {
+		baseline, conflict = d.gateReviewedHead(ctx, task), false
+	}
 	if baseline == "" || newHead == "" || baseline == newHead {
-		return false, fmt.Errorf("task %s requires distinct approved and current heads for refresh", task.ID)
+		return false, "", fmt.Errorf("task %s requires distinct approved and current heads for refresh", task.ID)
 	}
 	scope := d.refreshScope(task, conflict)
 	// A refresh already engaged for this exact head pair must not be
@@ -525,18 +539,18 @@ func (d *Dispatcher) beginRefreshLocked(ctx context.Context, task core.Task, obs
 	// atomically for concurrent observers; only a changed head pair or a
 	// rebound approval starts a new episode.
 	if task.ApprovalStale && task.RefreshBaselineSHA == baseline && task.RefreshHeadSHA == newHead {
-		return false, nil
+		return false, "", nil
 	}
 	cfg, err := d.currentConfig(ctx)
 	if err != nil {
-		return false, err
+		return false, "", err
 	}
 	if task.SetupContract.HasFrozenPolicy() {
 		cfg = cfg.WithPolicy(task.SetupContract)
 	}
 	evidence, err := d.refreshDocumentationEvidence(ctx, cfg, task, observed)
 	if err != nil {
-		return false, err
+		return false, "", err
 	}
 	documentationHold := evidence != nil && evidence.Status != ""
 	if evidence != nil {
@@ -544,7 +558,7 @@ func (d *Dispatcher) beginRefreshLocked(ctx context.Context, task core.Task, obs
 			scope = config.RefreshReviewDelta
 		}
 		if err := d.Store.RecordDocumentationGateEvidence(ctx, *evidence); err != nil {
-			return false, err
+			return false, "", err
 		}
 	}
 	// The refresh head's path minimums are recorded before its approval is
@@ -552,12 +566,12 @@ func (d *Dispatcher) beginRefreshLocked(ctx context.Context, task core.Task, obs
 	// (req-risk-based-review AC-5.1).
 	rated, err := d.recordRefreshPathRisk(ctx, cfg, task, observed)
 	if err != nil {
-		return false, err
+		return false, "", err
 	}
 	carried := false
-	if !conflict && !documentationHold {
+	if !conflict && !documentationHold && !atGate {
 		if carried, err = d.cleanRebaseCarries(ctx, cfg, task, observed, rated); err != nil {
-			return false, err
+			return false, "", err
 		}
 	}
 	// A refresh that reviews the head creates its risk order, and cancels
@@ -571,15 +585,15 @@ func (d *Dispatcher) beginRefreshLocked(ctx context.Context, task core.Task, obs
 		// rebinds the approval only with that record and the none scope.
 		scope, reason = config.RefreshReviewNone, store.RefreshReasonCleanRebase
 		if err = d.cancelEarlierHeadRiskOrders(ctx, cfg, task, observed); err != nil {
-			return false, err
+			return false, "", err
 		}
 		if !task.SetupContract.VerifyStage {
 			// One store act rebinds the approval and records the evidence, so a
 			// failure leaves the old approval for the next read to try again.
 			if err = d.Store.SkipTaskRefresh(ctx, task.ID, newHead, store.RefreshReasonCleanRebase); err != nil {
-				return false, err
+				return false, "", err
 			}
-			return true, nil
+			return true, "", nil
 		}
 	} else {
 		if scope == config.RefreshReviewNone && task.SetupContract.VerifyStage {
@@ -590,19 +604,23 @@ func (d *Dispatcher) beginRefreshLocked(ctx context.Context, task core.Task, obs
 		skipped = scope == config.RefreshReviewNone && !conflict
 		if !skipped {
 			if err = d.ensureRefreshHeadRiskOrder(ctx, cfg, task, observed, rated); err != nil {
-				return false, err
+				return false, "", err
 			}
 		}
 	}
+	if atGate {
+		outcome, err = d.beginGateRefreshLocked(ctx, cfg, task, observed, rated, taskops.GateRefresh{Baseline: baseline, Head: newHead, Scope: scope, Reason: reason}, skipped)
+		return false, outcome, err
+	}
 	created, err := d.Store.MarkTaskApprovalStale(ctx, task.ID, baseline, newHead, scope, reason)
 	if err != nil {
-		return false, err
+		return false, "", err
 	}
 	if !created {
-		return false, nil
+		return false, "", nil
 	}
 	if skipped {
-		return false, d.Store.SkipTaskRefresh(ctx, task.ID, newHead, "clean-update")
+		return false, "", d.Store.SkipTaskRefresh(ctx, task.ID, newHead, "clean-update")
 	}
 	command := core.TaskRefreshReview
 	if task.State != core.TaskApproved {
@@ -613,18 +631,18 @@ func (d *Dispatcher) beginRefreshLocked(ctx context.Context, task core.Task, obs
 		nextStage = core.StageVerify
 	}
 	if err := d.transition(ctx, task.ID, command, nextStage, ""); err != nil {
-		return false, err
+		return false, "", err
 	}
 	current, err := d.Store.GetTask(ctx, task.ID)
 	if err != nil {
-		return false, err
+		return false, "", err
 	}
 	if current.NextStage == core.StageVerify {
 		// Readiness has just observed this head and holds the task lock, so
 		// the pre-dispatch base check is skipped here.
-		return false, d.dispatchSnapshot(ctx, current, false)
+		return false, "", d.dispatchSnapshot(ctx, current, false)
 	}
-	return false, d.createReviewRound(ctx, cfg, current, cfg.Routing.Stages[string(core.StageReview)])
+	return false, "", d.createReviewRound(ctx, cfg, current, cfg.Routing.Stages[string(core.StageReview)])
 }
 
 // ReadMergeReadiness resolves the gate-facing PR state with bounded backoff.
@@ -640,9 +658,12 @@ func (d *Dispatcher) ReadMergeReadiness(ctx context.Context, task core.Task) (Me
 	return result, err
 }
 
-// mergedOnly limits the read to the merged short-circuit: the gate-on sweep
-// never dispatches a conflict fix, begins a refresh, or appends merge.blocked
-// (component-submission-merge).
+// mergedOnly selects reconciliation, the gate-on sweep and a check delivery:
+// it never dispatches a conflict fix, begins an approved-task refresh, or
+// appends merge.blocked (component-submission-merge). Past the merged
+// short-circuit it applies only the gate step to a task waiting at
+// merge_approval (refreshMovedGateHeadLocked). Without it the read is the
+// public readiness read, which starts nothing at the gate.
 func (d *Dispatcher) readMergeReadinessLocked(ctx context.Context, task core.Task, mergedOnly bool) (MergeReadiness, error) {
 	var result MergeReadiness
 	current, err := d.Store.GetTask(ctx, task.ID)
@@ -693,12 +714,19 @@ func (d *Dispatcher) readMergeReadinessLocked(ctx context.Context, task core.Tas
 		result.State, err = d.peekGateMergeReadinessLocked(ctx, current, pr)
 		return result, err
 	}
-	// The gate-on sweep (mergedOnly) and a merge-gate wait are read-only except
-	// for the merged short-circuit above: conflict fixes and stale refreshes
-	// would bind an approval the operator never gave. Other reads keep the
-	// existing conflict and refresh path.
+	// The gate-on sweep (mergedOnly) and a merge-gate wait start no conflict
+	// fix and bind no approval: a conflict fix or an approved-task refresh
+	// would bind an approval the operator never gave. The sweep and a check
+	// delivery reconcile a task waiting at merge_approval through the one
+	// gate step, which starts the refresh of a moved head and records no
+	// approval (req-review-gates-evidence AC-4.7; DEC-185(3)). The public
+	// read above answers the gate peek and starts nothing. Other reads keep
+	// the existing conflict and refresh path.
 	if mergedOnly || current.State == core.TaskAwaiting {
-		return result, nil
+		if mergedOnly {
+			_, err = d.refreshMovedGateHeadLocked(ctx, current, pr)
+		}
+		return result, err
 	}
 	// A queued or claimed conflict-fix order owns the conflict episode and its
 	// refresh: readiness stays pending and mutates nothing until the order's

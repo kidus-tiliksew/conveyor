@@ -187,7 +187,13 @@ func (s *Server) writeApprovalOutcome(w http.ResponseWriter, r *http.Request, ta
 		s.writeRiskApprovalPending(w, r, taskID, pending)
 		return
 	case errors.As(err, &notReady):
-		writeJSON(w, http.StatusConflict, map[string]string{"error": "approval_not_recorded", "message": "the head is not ready to merge, so no approval was recorded: readiness " + notReady.State, "readiness": notReady.State})
+		message := "the head is not ready to merge, so no approval was recorded: readiness " + notReady.State
+		if notReady.Refresh != "" {
+			// A moved head started the review of the new commits
+			// (req-review-gates-evidence AC-4.7).
+			message = notReady.Error()
+		}
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "approval_not_recorded", "message": message, "readiness": notReady.State})
 		return
 	case err != nil && isApprovalRefusal(err):
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "approval_refused", "message": err.Error()})

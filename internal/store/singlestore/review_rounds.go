@@ -597,7 +597,7 @@ ORDER BY version DESC LIMIT 1`, documentWorkspace(ctx), id, version, version, ve
 				}
 			} else if hold, holdErr := riskAcceptanceHoldTx(ctx, tx, before, ratings); holdErr != nil {
 				return holdErr
-			} else if store.ReviewAcceptAdmitted(decision, aggregate.Verdict, hold) {
+			} else if store.ReviewAcceptAdmitted(decision, aggregate.Verdict, hold) && !store.GateRefreshRound(before, decision) {
 				// DEC-64(8): one running -> approved edge, no intervention.
 				command, recovery = core.TaskReviewAccept, ""
 			}
@@ -635,6 +635,12 @@ ORDER BY version DESC LIMIT 1`, documentWorkspace(ctx), id, version, version, ve
 			values["reviewed_head_sha"] = aggregate.ApprovedHeadSHA
 			if state == core.TaskApproved && !nonAdvancingRefresh {
 				for k, v := range approvalValues(aggregate.ApprovedHeadSHA) {
+					values[k] = v
+				}
+			} else if state == core.TaskAwaiting && store.GateRefreshRound(before, decision) && !nonAdvancingRefresh {
+				// A gate refresh returns to merge_approval at the new reviewed
+				// head and binds no approval (req-review-gates-evidence AC-4.7).
+				for k, v := range gateReturnValues(aggregate.ApprovedHeadSHA) {
 					values[k] = v
 				}
 			}

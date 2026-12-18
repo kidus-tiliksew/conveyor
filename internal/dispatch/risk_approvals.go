@@ -299,6 +299,13 @@ func (d *Dispatcher) RecordApproval(ctx context.Context, task core.Task, actor c
 		if err != nil {
 			return err
 		}
+		// At merge_approval a head that moved past the reviewed head starts
+		// the review of the new commits before any approval is recorded or a
+		// shortfall returned (req-review-gates-evidence AC-4.7; DEC-185(3)).
+		if err = d.refuseMovedGateHeadLocked(lockedCtx, current, pr); err != nil {
+			out = evaluation
+			return err
+		}
 		out, err = d.recordApprovalLocked(lockedCtx, current, userID, pr, "approval", evaluation)
 		// A recorded approval can complete the head's requirements
 		// (req-risk-based-review AC-10.1).

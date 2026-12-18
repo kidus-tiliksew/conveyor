@@ -467,8 +467,9 @@ func ResolveTriageProceed(command taskops.Command, current core.PlanState) (task
 
 // PrepareTaskCommand applies the plan-state preconditions of a lifecycle
 // command to the task row the backend read under the task-operation lock:
-// a triage proceed takes the step the plan state selects, and plan.reroute
-// leaves awaiting_human only at the plan_approval gate
+// a triage proceed takes the step the plan state selects, plan.reroute
+// leaves awaiting_human only at the plan_approval gate, and refresh.review
+// leaves it only at the merge_approval gate with its stale mark
 // (component-task-lifecycle invariant 2; component-plan-state invariant 5).
 // An empty state skips the gate check.
 func PrepareTaskCommand(command taskops.Command, state core.TaskState, gate core.GateKind, current core.PlanState) (taskops.Command, error) {
@@ -476,6 +477,11 @@ func PrepareTaskCommand(command taskops.Command, state core.TaskState, gate core
 		if _, err := core.TransitionPlanReroute(state, gate); err != nil {
 			return command, err
 		}
+	}
+	// refresh.review leaves awaiting_human only at merge_approval, with the
+	// gate refresh stale mark (req-review-gates-evidence AC-4.7).
+	if err := prepareGateRefresh(command, state, gate); err != nil {
+		return command, err
 	}
 	return resolveTriageProceed(command, current)
 }

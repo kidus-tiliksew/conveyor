@@ -22,6 +22,7 @@ import (
 type gitHubWebhookDispatcher interface {
 	ApplyPullRequestDelivery(ctx context.Context, repository string, pr githubtrigger.PullRequest) error
 	ApplyChecksDelivery(ctx context.Context, repository, sha string, branches []string) error
+	ApplyBasePushDelivery(ctx context.Context, repository, ref string) error
 	IntakeReadyIssue(ctx context.Context, repository string, issue githubtrigger.Issue) error
 }
 
@@ -38,7 +39,17 @@ func newGitHubWebhookApplier(webhooks store.GitHubWebhookStore, d gitHubWebhookD
 			Checks: func(ctx context.Context, repository, sha string, branches []string) error {
 				return errors.Join(d.ApplyChecksDelivery(ctx, repository, sha, branches), checked(ctx, repository, branches))
 			},
-			Push:             pushed,
+			// A push to a task's base branch reads the merge approval gates
+			// of that base, whatever the monitor settings, and the monitor
+			// poll runs whatever its result; either failure retries the
+			// delivery (req-review-gates-evidence AC-4.7).
+			Push: func(ctx context.Context, repository, ref string) error {
+				var monitorErr error
+				if pushed != nil {
+					monitorErr = pushed(ctx, repository, ref)
+				}
+				return errors.Join(d.ApplyBasePushDelivery(ctx, repository, ref), monitorErr)
+			},
 			ReadyIssue:       d.IntakeReadyIssue,
 			DeploymentStatus: deployed,
 		},

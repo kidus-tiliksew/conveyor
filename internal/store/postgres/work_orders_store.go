@@ -2751,7 +2751,7 @@ ORDER BY s.version DESC LIMIT 1`, workspace(ctx), id, version).Scan(&spec.Conten
 				}
 			} else if hold, holdErr := riskAcceptanceHoldTx(ctx, tx, q, decodedBefore, ratings); holdErr != nil {
 				return holdErr
-			} else if store.ReviewAcceptAdmitted(decision, aggregate.Verdict, hold) {
+			} else if store.ReviewAcceptAdmitted(decision, aggregate.Verdict, hold) && !store.GateRefreshRound(decodedBefore, decision) {
 				// DEC-64(8): one running -> approved edge, no intervention.
 				command, recovery = core.TaskReviewAccept, ""
 			}
@@ -2788,6 +2788,12 @@ ORDER BY s.version DESC LIMIT 1`, workspace(ctx), id, version).Scan(&spec.Conten
 					query = `UPDATE tasks SET reviewed_head_sha=$1,approved_head_sha=$1,approval_stale=false,refresh_baseline_sha='',refresh_head_sha='',refresh_review_scope='',updated_at=now() WHERE workspace_id=$2 AND id=$3`
 				}
 				if _, err = tx.Exec(ctx, query, aggregate.ApprovedHeadSHA, workspace(ctx), decision.TaskID); err != nil {
+					return err
+				}
+			} else if state == core.TaskAwaiting && store.GateRefreshRound(decodedBefore, decision) && !nonAdvancingRefresh {
+				// A gate refresh returns to merge_approval at the new reviewed
+				// head and binds no approval (req-review-gates-evidence AC-4.7).
+				if _, err = tx.Exec(ctx, `UPDATE tasks SET reviewed_head_sha=$1,approved_head_sha='',approval_stale=false,refresh_baseline_sha='',refresh_head_sha='',refresh_review_scope='',updated_at=now() WHERE workspace_id=$2 AND id=$3`, aggregate.ApprovedHeadSHA, workspace(ctx), decision.TaskID); err != nil {
 					return err
 				}
 			} else if _, err = tx.Exec(ctx, `UPDATE tasks SET reviewed_head_sha=$1,updated_at=now() WHERE workspace_id=$2 AND id=$3`, aggregate.ApprovedHeadSHA, workspace(ctx), decision.TaskID); err != nil {
