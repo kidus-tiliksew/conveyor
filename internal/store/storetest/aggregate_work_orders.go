@@ -4,12 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/taskops"
@@ -59,6 +63,7 @@ func runWorkOrders(t *testing.T, x Fixture) {
 	t.Run("GovernanceSnapshotDedup", func(t *testing.T) { runGovernanceSnapshotDedup(t, x) })
 	t.Run("WorkOrderEventsNameAuthority", func(t *testing.T) { runWorkOrderEventsNameAuthority(t, x) })
 	t.Run("ClaimSessionReads", func(t *testing.T) { runClaimSessionReads(t, x) })
+	t.Run("PlainReleaseRecovery", func(t *testing.T) { runPlainReleaseRecovery(t, x) })
 	st, ctx := x.Backend, x.Context
 	order := newAggregateOrder(t, x)
 	claim := core.WorkOrderClaim{ClaimantID: "worker", SessionID: "session", ClientToken: "fixture", Lease: time.Minute, ExecutionTimeout: time.Hour}
@@ -1110,4 +1115,319 @@ func runGovernanceSnapshotDedup(t *testing.T, x Fixture) {
 	if !found {
 		t.Fatal("missing work_order.claimed event")
 	}
+}
+
+// plainReleaseAct is one automatic act of the order clock on one order: a
+// recovery with its number, or the exhaustion stop with its count and last
+// failure text.
+type plainReleaseAct struct {
+	kind        string
+	actorID     string
+	number      int
+	count       int
+	lastFailure string
+}
+
+// automaticOrderActs reads the order clock's audited acts on one order from
+// the task history.
+func automaticOrderActs(t *testing.T, x Fixture, order core.WorkOrder) []plainReleaseAct {
+	t.Helper()
+	events, err := x.Backend.ListEvents(x.Context, order.TaskID)
+	requireOK(t, err)
+	var acts []plainReleaseAct
+	for _, event := range events {
+		var payload struct {
+			WorkOrderID    string `json:"work_order_id"`
+			Automatic      bool   `json:"automatic"`
+			RecoveryNumber int    `json:"recovery_number"`
+			RecoveryCount  int    `json:"recovery_count"`
+			LastFailure    string `json:"last_failure_message"`
+		}
+		switch event.Kind {
+		case "work_order.recovered", "work_order.redispatched", "work_order.recovery_exhausted":
+		default:
+			continue
+		}
+		requireOK(t, json.Unmarshal(event.Payload, &payload))
+		if payload.WorkOrderID != order.ID || event.Kind != "work_order.recovery_exhausted" && !payload.Automatic {
+			continue
+		}
+		acts = append(acts, plainReleaseAct{kind: event.Kind, actorID: event.ActorID, number: payload.RecoveryNumber, count: payload.RecoveryCount, lastFailure: payload.LastFailure})
+	}
+	return acts
+}
+
+// runPlainReleaseRecovery proves on every backend that the order clock
+// recovers an order an agent released with no decision request: discovery
+// finds it, the first tick schedules the backoff without counting, no
+// session claims it before the recovery, the recovery is audited once and
+// counted, and the third release in the window stops with
+// automatic_recovery_exhausted and the agent's release reason. An operator
+// recovery ends the wait and resets the ledger, a rolled window counts from
+// zero, a bound of zero disables the clock, and a checkpoint release or a
+// released review seat stays out (req-bounded-automatic-recovery AC-1.1 to
+// AC-1.6, AC-2.2, AC-2.4, AC-5.1; feature-stops-clear-themselves change 1;
+// component-review invariant 29; DEC-185(1)).
+func runPlainReleaseRecovery(t *testing.T, x Fixture) {
+	st, ctx := x.Backend, x.Context
+	sessions := 0
+	claim := func(order core.WorkOrder) (core.WorkOrder, error) {
+		sessions++
+		session := fmt.Sprintf("plain-release-%d-%s", sessions, order.ID)
+		return ClaimWorkOrder(ctx, st, order.ID, core.WorkOrderClaim{ClaimantID: "worker", SessionID: session, ClientToken: session, Lease: time.Hour, ExecutionTimeout: time.Hour})
+	}
+	release := func(t *testing.T, order core.WorkOrder, reason string, checkpoint *core.WorkOrderCheckpoint) core.WorkOrder {
+		t.Helper()
+		claimed, err := claim(order)
+		requireOK(t, err)
+		released, err := ReleaseWorkerClaim(ctx, st, order.ID, claimed.ClaimantID, core.WorkOrderRelease{SessionID: claimed.SessionID, Reason: reason, Checkpoint: checkpoint,
+			Cause: core.WorkOrderReleaseCauseOperatorAction, Outcome: core.WorkOrderOutcomeReleased})
+		requireOK(t, err)
+		stored := storedOrder(t, x, order)
+		if stored.State != core.WorkOrderQueued || !stored.RetrySuppressed || stored.LastAttemptOutcome != core.WorkOrderOutcomeReleased || stored.LastAttemptID != claimed.AttemptID || released.Claimable {
+			t.Fatalf("release of %s stored %s suppressed=%v outcome=%q attempt=%q claimable=%v, want a queued suppressed release of attempt %q",
+				order.ID, stored.State, stored.RetrySuppressed, stored.LastAttemptOutcome, stored.LastAttemptID, released.Claimable, claimed.AttemptID)
+		}
+		return stored
+	}
+	refuseClaim := func(t *testing.T, order core.WorkOrder, label string) {
+		t.Helper()
+		if _, err := claim(order); err == nil {
+			t.Fatalf("%s: a session claimed order %s before its recovery", label, order.ID)
+		}
+		if stored := storedOrder(t, x, order); stored.State != core.WorkOrderQueued || stored.SessionID != "" {
+			t.Fatalf("%s: refused claim changed order %s to %s session %q", label, order.ID, stored.State, stored.SessionID)
+		}
+	}
+	discovered := func(t *testing.T, taskID string, at time.Time) bool {
+		t.Helper()
+		ids, err := st.ListElapsedWorkOrderTaskIDs(ctx, at)
+		requireOK(t, err)
+		return slices.Contains(ids, taskID)
+	}
+	requireActs := func(t *testing.T, order core.WorkOrder, numbers ...int) []plainReleaseAct {
+		t.Helper()
+		acts := automaticOrderActs(t, x, order)
+		var recoveries []plainReleaseAct
+		for _, act := range acts {
+			if act.kind != "work_order.recovery_exhausted" {
+				recoveries = append(recoveries, act)
+			}
+		}
+		if len(recoveries) != len(numbers) {
+			t.Fatalf("automatic recoveries of %s = %+v, want numbers %v", order.ID, recoveries, numbers)
+		}
+		for i, number := range numbers {
+			if recoveries[i].number != number || recoveries[i].actorID != store.SystemActor("queue:"+order.JobID).ID {
+				t.Fatalf("automatic recovery %d of %s = %+v, want number %d by the system", i, order.ID, recoveries[i], number)
+			}
+		}
+		return acts
+	}
+	start := func() time.Time { return time.Now().UTC().Add(time.Minute).Truncate(time.Second) }
+
+	t.Run("RecoveredAfterBackoffCountedAndExhausted", func(t *testing.T) {
+		order := newAggregateOrder(t, x)
+		taskBefore, err := st.GetTask(ctx, order.TaskID)
+		requireOK(t, err)
+		first := release(t, order, "model at capacity", nil)
+		refuseClaim(t, order, "before the first tick")
+
+		t0 := start()
+		if !discovered(t, order.TaskID, t0) {
+			t.Fatal("discovery missed the plain release")
+		}
+		tickTask(t, x, order.TaskID, t0)
+		scheduled := storedOrder(t, x, order)
+		if !scheduled.NextAutomaticRecoveryAt.Equal(t0.Add(time.Minute)) || scheduled.AutomaticRecoveryCount != 0 || !scheduled.RetrySuppressed ||
+			scheduled.State != core.WorkOrderQueued || scheduled.LastAttemptID != first.LastAttemptID {
+			t.Fatalf("first tick stored next=%s count=%d suppressed=%v state=%s attempt=%q, want one minute of backoff and no count",
+				scheduled.NextAutomaticRecoveryAt, scheduled.AutomaticRecoveryCount, scheduled.RetrySuppressed, scheduled.State, scheduled.LastAttemptID)
+		}
+		requireActs(t, order)
+		refuseClaim(t, order, "while the recovery waits")
+
+		early := t0.Add(30 * time.Second)
+		if discovered(t, order.TaskID, early) {
+			t.Fatal("discovery selected the order before its recovery time")
+		}
+		if acted := tickTask(t, x, order.TaskID, early); acted != 0 {
+			t.Fatalf("an early tick acted %d times", acted)
+		}
+		if got := storedOrder(t, x, order); !got.NextAutomaticRecoveryAt.Equal(scheduled.NextAutomaticRecoveryAt) || !got.RetrySuppressed {
+			t.Fatalf("an early tick changed the schedule to %s suppressed=%v", got.NextAutomaticRecoveryAt, got.RetrySuppressed)
+		}
+
+		r1 := scheduled.NextAutomaticRecoveryAt
+		if !discovered(t, order.TaskID, r1) {
+			t.Fatal("discovery missed the due recovery")
+		}
+		if acted := tickTask(t, x, order.TaskID, r1); acted != 1 {
+			t.Fatalf("the due tick acted %d times, want 1", acted)
+		}
+		recovered := storedOrder(t, x, order)
+		if recovered.State != core.WorkOrderQueued || recovered.RetrySuppressed || recovered.RetrySuppressionReason != "" || recovered.LastAttemptOutcome != "" ||
+			!recovered.NextAutomaticRecoveryAt.IsZero() || recovered.AutomaticRecoveryCount != 1 || !recovered.AutomaticRecoveryWindowStartedAt.Equal(r1) ||
+			!recovered.QueueEnteredAt.Equal(r1) || recovered.Stage != order.Stage || recovered.HeadSHA != order.HeadSHA || recovered.OperatorDirection != first.OperatorDirection {
+			t.Fatalf("recovered order = %+v, want it queued at the tail, claimable, counted once, and unchanged in stage, head, and direction", recovered)
+		}
+		taskAfter, err := st.GetTask(ctx, order.TaskID)
+		requireOK(t, err)
+		if taskAfter.State != taskBefore.State || taskAfter.NextStage != taskBefore.NextStage || taskAfter.PolicyVersion != taskBefore.PolicyVersion ||
+			!reflect.DeepEqual(taskAfter.SetupContract, taskBefore.SetupContract) {
+			t.Fatalf("recovery changed the task: %s/%s policy %d, want %s/%s policy %d", taskAfter.State, taskAfter.NextStage, taskAfter.PolicyVersion, taskBefore.State, taskBefore.NextStage, taskBefore.PolicyVersion)
+		}
+		if acted := tickTask(t, x, order.TaskID, r1.Add(time.Second)); acted != 0 {
+			t.Fatalf("a repeated tick acted %d times", acted)
+		}
+		requireActs(t, order, 1)
+
+		release(t, order, "model at capacity again", nil)
+		t1 := r1.Add(2 * time.Minute)
+		tickTask(t, x, order.TaskID, t1)
+		second := storedOrder(t, x, order)
+		if !second.NextAutomaticRecoveryAt.Equal(t1.Add(5*time.Minute)) || second.AutomaticRecoveryCount != 1 {
+			t.Fatalf("second schedule next=%s count=%d, want five minutes of backoff and count 1", second.NextAutomaticRecoveryAt, second.AutomaticRecoveryCount)
+		}
+		refuseClaim(t, order, "while the second recovery waits")
+		if acted := tickTask(t, x, order.TaskID, second.NextAutomaticRecoveryAt); acted != 1 {
+			t.Fatalf("the second due tick acted %d times, want 1", acted)
+		}
+		if got := storedOrder(t, x, order); got.AutomaticRecoveryCount != 2 || !got.AutomaticRecoveryWindowStartedAt.Equal(r1) || got.RetrySuppressed {
+			t.Fatalf("second recovery count=%d window=%s suppressed=%v, want count 2 in the first window", got.AutomaticRecoveryCount, got.AutomaticRecoveryWindowStartedAt, got.RetrySuppressed)
+		}
+		requireActs(t, order, 1, 2)
+
+		release(t, order, "the build cache is full", nil)
+		t2 := t1.Add(10 * time.Minute)
+		if !discovered(t, order.TaskID, t2) {
+			t.Fatal("discovery missed the third release")
+		}
+		tickTask(t, x, order.TaskID, t2)
+		exhausted := storedOrder(t, x, order)
+		if !exhausted.RetrySuppressed || exhausted.RetrySuppressionReason != core.AutomaticRecoveryExhaustedReason || exhausted.LastFailureMessage != "the build cache is full" ||
+			exhausted.AutomaticRecoveryCount != 2 || !exhausted.NextAutomaticRecoveryAt.IsZero() || exhausted.State != core.WorkOrderQueued {
+			t.Fatalf("third release stored %+v, want the exhaustion stop with the agent's release reason", exhausted)
+		}
+		acts := requireActs(t, order, 1, 2)
+		last := acts[len(acts)-1]
+		if last.kind != "work_order.recovery_exhausted" || last.count != 2 || last.lastFailure != "the build cache is full" || last.actorID != store.SystemActor("queue:"+order.JobID).ID {
+			t.Fatalf("exhaustion act = %+v, want count 2 and the release reason by the system", last)
+		}
+		refuseClaim(t, order, "after exhaustion")
+		later := t2.Add(time.Hour)
+		if discovered(t, order.TaskID, later) {
+			t.Fatal("discovery selected an exhausted order")
+		}
+		if acted := tickTask(t, x, order.TaskID, later); acted != 0 {
+			t.Fatalf("a tick after exhaustion acted %d times", acted)
+		}
+		if got := automaticOrderActs(t, x, order); len(got) != len(acts) {
+			t.Fatalf("a tick after exhaustion recorded %+v", got[len(acts):])
+		}
+
+		reset, err := RecoverWorkOrder(ctx, st, order.ID, "operator-recover-"+order.ID, time.Hour)
+		requireOK(t, err)
+		if reset.RetrySuppressed || reset.AutomaticRecoveryCount != 0 || !reset.AutomaticRecoveryWindowStartedAt.IsZero() || !reset.NextAutomaticRecoveryAt.IsZero() {
+			t.Fatalf("operator recovery = %+v, want a reset ledger", reset)
+		}
+		if _, err = claim(order); err != nil {
+			t.Fatalf("claim after the operator recovery: %v", err)
+		}
+	})
+
+	t.Run("OperatorRecoveryEndsTheWait", func(t *testing.T) {
+		order := newAggregateOrder(t, x)
+		release(t, order, "model at capacity", nil)
+		t0 := start()
+		tickTask(t, x, order.TaskID, t0)
+		scheduled := storedOrder(t, x, order)
+		if scheduled.NextAutomaticRecoveryAt.IsZero() {
+			t.Fatal("the first tick did not schedule the recovery")
+		}
+		recovered, err := RecoverWorkOrder(ctx, st, order.ID, "operator-early-"+order.ID, time.Hour)
+		requireOK(t, err)
+		if recovered.RetrySuppressed || !recovered.NextAutomaticRecoveryAt.IsZero() || recovered.AutomaticRecoveryCount != 0 {
+			t.Fatalf("operator recovery = %+v, want the wait ended and the ledger reset", recovered)
+		}
+		claimed, err := claim(order)
+		requireOK(t, err)
+		if acted := tickTask(t, x, order.TaskID, scheduled.NextAutomaticRecoveryAt); acted != 0 {
+			t.Fatalf("the old schedule acted %d times on a live claim", acted)
+		}
+		if got := storedOrder(t, x, order); got.State != core.WorkOrderClaimed || got.AttemptID != claimed.AttemptID {
+			t.Fatalf("the clock touched the live claim: %s attempt %q", got.State, got.AttemptID)
+		}
+		requireActs(t, order)
+	})
+
+	t.Run("WindowRollover", func(t *testing.T) {
+		order := newAggregateOrder(t, x)
+		release(t, order, "first", nil)
+		t0 := start()
+		tickTask(t, x, order.TaskID, t0)
+		r1 := t0.Add(time.Minute)
+		tickTask(t, x, order.TaskID, r1)
+		release(t, order, "second", nil)
+		tickTask(t, x, order.TaskID, r1.Add(time.Minute))
+		tickTask(t, x, order.TaskID, r1.Add(6*time.Minute))
+		release(t, order, "third", nil)
+		rolled := r1.Add(config.DefaultRecoveryWindow + time.Minute)
+		tickTask(t, x, order.TaskID, rolled)
+		got := storedOrder(t, x, order)
+		if got.RetrySuppressionReason != "" || !got.NextAutomaticRecoveryAt.Equal(rolled.Add(time.Minute)) || got.AutomaticRecoveryCount != 0 {
+			t.Fatalf("after the window rolled: reason %q next %s count %d, want a first recovery scheduled in a new window", got.RetrySuppressionReason, got.NextAutomaticRecoveryAt, got.AutomaticRecoveryCount)
+		}
+		requireActs(t, order, 1, 2)
+	})
+
+	t.Run("DisabledRecovery", func(t *testing.T) {
+		restore := setAutomaticRecoveryBound(t, st, ctx, 0)
+		defer restore()
+		order := newAggregateOrder(t, x)
+		release(t, order, "model at capacity", nil)
+		at := start().Add(time.Hour)
+		if discovered(t, order.TaskID, at) {
+			t.Fatal("discovery selected a plain release with recovery disabled")
+		}
+		if acted := tickTask(t, x, order.TaskID, at); acted != 0 {
+			t.Fatalf("a disabled clock acted %d times", acted)
+		}
+		if got := storedOrder(t, x, order); !got.NextAutomaticRecoveryAt.IsZero() || !got.RetrySuppressed {
+			t.Fatalf("a disabled clock scheduled %s suppressed=%v", got.NextAutomaticRecoveryAt, got.RetrySuppressed)
+		}
+		requireActs(t, order)
+	})
+
+	t.Run("ExcludedReleasesStayWithTheOperator", func(t *testing.T) {
+		checkpoint := release(t, newAggregateOrder(t, x), core.WorkOrderReleaseReasonOperatorCheckpointReached, &core.WorkOrderCheckpoint{DecisionRequest: "Which schema applies?"})
+		_, seats := ffRound(t, x, 1, false)
+		seat := release(t, seats[0], "model at capacity", nil)
+		for _, excluded := range []struct {
+			name  string
+			order core.WorkOrder
+		}{{"checkpoint release", checkpoint}, {"released review seat", seat}} {
+			t.Run(excluded.name, func(t *testing.T) {
+				task, err := st.GetTask(ctx, excluded.order.TaskID)
+				requireOK(t, err)
+				if task.State != core.TaskRunning {
+					t.Fatalf("task %s is %s, want running so only the exclusion holds the order", task.ID, task.State)
+				}
+				for _, at := range []time.Time{start(), start().Add(time.Hour)} {
+					if discovered(t, excluded.order.TaskID, at) {
+						t.Fatalf("discovery selected the %s", excluded.name)
+					}
+					if acted := tickTask(t, x, excluded.order.TaskID, at); acted != 0 {
+						t.Fatalf("the clock acted %d times on the %s", acted, excluded.name)
+					}
+				}
+				got := storedOrder(t, x, excluded.order)
+				if !got.NextAutomaticRecoveryAt.IsZero() || got.AutomaticRecoveryCount != 0 || got.LastAttemptID != excluded.order.LastAttemptID ||
+					got.LastAttemptOutcome != core.WorkOrderOutcomeReleased || !got.RetrySuppressed {
+					t.Fatalf("the clock changed the %s: %+v", excluded.name, got)
+				}
+				requireActs(t, excluded.order)
+			})
+		}
+	})
 }

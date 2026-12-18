@@ -2052,9 +2052,24 @@ func (m *memory) ListElapsedWorkOrderTaskIDs(ctx context.Context, now time.Time)
 	defer m.mu.RUnlock()
 	selected, _ := WorkspaceFromContext(ctx)
 	seen := map[string]struct{}{}
+	// The plan revision attempts are read once per task that has a
+	// candidate order (req-bounded-automatic-recovery AC-2.4).
+	taskOrders := map[string][]core.WorkOrder{}
+	for _, order := range m.workOrders {
+		taskOrders[order.TaskID] = append(taskOrders[order.TaskID], order)
+	}
+	requestedByTask := map[string]PlanRevisionAttempts{}
 	for _, order := range m.workOrders {
 		if selected != "" && m.tasks[order.TaskID].Workspace != selected {
 			continue
+		}
+		requested, read := requestedByTask[order.TaskID]
+		if !read {
+			var err error
+			if requested, err = m.planRevisionAttemptsLocked(order.TaskID, taskOrders[order.TaskID]); err != nil {
+				return nil, err
+			}
+			requestedByTask[order.TaskID] = requested
 		}
 		elapsedExecution := (order.State == core.WorkOrderQueued || order.State == core.WorkOrderClaimed) &&
 			!order.ExecutionDeadline.IsZero() && !order.ExecutionDeadline.After(now)
@@ -2066,7 +2081,7 @@ func (m *memory) ListElapsedWorkOrderTaskIDs(ctx context.Context, now time.Time)
 		// A released authority conflict is a candidate whatever the recovery
 		// bound (feature-bounded-automatic-recovery AR-3a).
 		answered := AnsweredAuthorityCandidate(m.tasks[order.TaskID], order)
-		if elapsedExecution || elapsedClaim || legacyStale || answered || m.automaticRecoveryCandidateLocked(ctx, order, now) {
+		if elapsedExecution || elapsedClaim || legacyStale || answered || m.automaticRecoveryCandidateLocked(ctx, order, requested, now) {
 			seen[order.TaskID] = struct{}{}
 		}
 	}

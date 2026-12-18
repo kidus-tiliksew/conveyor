@@ -37,6 +37,12 @@ func readClockPolicyTx(ctx context.Context, tx *sql.Tx) (config.RecoveryPolicy, 
 	return config.ReadClockPolicy([]byte(raw))
 }
 
+// automaticRecoveryElapsedSQL selects the orders of a queued or running task
+// that the shared decision may act on. A plain release mirrors
+// store.PlainReleaseStop, and the anti-join on the task's own event shard
+// leaves out an implement attempt that a plan revision request released
+// (req-bounded-automatic-recovery AC-1.1, AC-2.4; DEC-185(1)). The per-task
+// transaction decides again on locked rows.
 const automaticRecoveryElapsedSQL = ` OR (
 			EXISTS (SELECT 1 FROM tasks t WHERE t.workspace_id=work_orders.workspace_id AND t.id=work_orders.task_id AND t.state IN ('queued','running'))
 			AND (retry_suppression_reason='' OR retry_suppression_reason='attempt retries exhausted')
@@ -45,6 +51,11 @@ const automaticRecoveryElapsedSQL = ` OR (
 				state='timed_out'
 				OR (state='queued' AND last_attempt_outcome='expired')
 				OR (state='queued' AND retry_suppressed AND retry_suppression_reason='attempt retries exhausted')
+				OR (state='queued' AND last_attempt_outcome='released' AND retry_suppressed AND retry_suppression_reason='' AND stage<>'review'
+					AND (stage<>'implement' OR NOT EXISTS (SELECT 1 FROM events_columnstore e WHERE e.workspace_id=work_orders.workspace_id
+						AND e.event_shard_key=work_orders.task_id AND e.task_id=work_orders.task_id AND e.kind='work_order.plan_revision_requested'
+						AND JSON_EXTRACT_STRING(e.payload_json,'work_order_id')=work_orders.id
+						AND JSON_EXTRACT_STRING(e.payload_json,'attempt_id')=work_orders.last_attempt_id)))
 				OR (state='claimed' AND lease_expires_at IS NOT NULL AND lease_expires_at<=?)
 			)
 			AND (next_automatic_recovery_at IS NULL OR next_automatic_recovery_at<=?)
@@ -72,9 +83,50 @@ const planGateRiskElapsedSQL = `SELECT DISTINCT w.task_id FROM work_orders w
 				w.state='timed_out'
 				OR (w.state='queued' AND w.last_attempt_outcome='expired')
 				OR (w.state='queued' AND w.retry_suppressed AND w.retry_suppression_reason='attempt retries exhausted')
+				OR (w.state='queued' AND w.last_attempt_outcome='released' AND w.retry_suppressed AND w.retry_suppression_reason='')
 				OR (w.state='claimed' AND w.lease_expires_at IS NOT NULL AND w.lease_expires_at<=?)
 			)
 			AND (w.next_automatic_recovery_at IS NULL OR w.next_automatic_recovery_at<=?)`
+
+// planRevisionAttemptsTx reads, inside the clock's task transaction, the
+// released implement attempts of orders that plan revision requests made. It
+// reads the task's own event shard, only the request events that name a
+// candidate order's last attempt, and it returns a read error instead of a
+// partial set (req-bounded-automatic-recovery AC-2.4).
+func planRevisionAttemptsTx(ctx context.Context, tx *sql.Tx, taskID string, orders []core.WorkOrder) (store.PlanRevisionAttempts, error) {
+	var attempts []string
+	for _, order := range orders {
+		if store.PlanRevisionReleaseCandidate(order) {
+			attempts = append(attempts, order.LastAttemptID)
+		}
+	}
+	if len(attempts) == 0 {
+		return nil, nil
+	}
+	args := []any{documentWorkspace(ctx), taskID, store.PlanRevisionRequestedEventKind}
+	for _, attempt := range padStrings(attempts) {
+		args = append(args, attempt)
+	}
+	rows, err := documentRows(ctx, tx, `SELECT COALESCE(JSON_EXTRACT_STRING(payload_json,'work_order_id'),''),COALESCE(JSON_EXTRACT_STRING(payload_json,'attempt_id'),'')
+		FROM events_columnstore WHERE workspace_id=? AND event_shard_key=? AND task_id=event_shard_key AND kind=?
+		AND JSON_EXTRACT_STRING(payload_json,'attempt_id') IN (`+paddedPlaceholders(len(attempts))+`)`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	requested := store.PlanRevisionAttempts{}
+	for rows.Next() {
+		var attempt store.PlanRevisionAttempt
+		if err = rows.Scan(&attempt.WorkOrderID, &attempt.AttemptID); err != nil {
+			return nil, err
+		}
+		requested[attempt] = struct{}{}
+	}
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return requested, nil
+}
 
 // planGateRiskOrderIDTx resolves, inside the clock's task transaction, the
 // risk order the decision may act for while the task waits at its plan
@@ -183,6 +235,10 @@ func (s *Store) applyAutomaticRecoveryTx(ctx context.Context, tx *sql.Tx, taskID
 	if err != nil {
 		return 0, err
 	}
+	requested, err := planRevisionAttemptsTx(ctx, tx, taskID, orders)
+	if err != nil {
+		return 0, err
+	}
 	sort.Slice(orders, func(i, j int) bool {
 		if !orders[i].QueueEnteredAt.Equal(orders[j].QueueEnteredAt) {
 			return orders[i].QueueEnteredAt.Before(orders[j].QueueEnteredAt)
@@ -205,7 +261,7 @@ func (s *Store) applyAutomaticRecoveryTx(ctx context.Context, tx *sql.Tx, taskID
 			}
 			continue
 		}
-		decision := store.DecideAutomaticRecoveryAtPlanGate(policy, task, order, planGateRiskOrderID, now)
+		decision := store.DecideAutomaticRecoveryAtPlanGate(policy, task, store.AutomaticRecoveryDecisionOrder(order, requested), planGateRiskOrderID, now)
 		switch decision.Kind {
 		case store.AutomaticRecoverySchedule:
 			store.ScheduleAutomaticRecovery(&order, decision)

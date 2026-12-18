@@ -117,12 +117,73 @@ func TestDecideAutomaticRecovery(t *testing.T) {
 			order.NextAutomaticRecoveryAt = due
 			return order
 		}(), policy: recoveryPolicy(0, window), now: now, want: AutomaticRecoveryNone},
+		// An agent's release with no decision request is a mechanical stop:
+		// the first tick schedules its recovery after the backoff
+		// (req-bounded-automatic-recovery AC-1.1, AC-1.6;
+		// feature-stops-clear-themselves change 1; DEC-185(1)).
 		{name: "ordinary release", task: running, order: func() core.WorkOrder {
 			order := base(core.WorkOrderQueued)
+			order.Stage = core.StageImplement
+			order.LastAttemptOutcome = core.WorkOrderOutcomeReleased
+			order.LastAttemptID = "attempt-1"
 			order.RetrySuppressed = true
+			return order
+		}(), policy: policy, now: now, want: AutomaticRecoverySchedule, at: now.Add(time.Minute), number: 1},
+		// Suppression alone is not a stop: an order with no released attempt
+		// waits as it is.
+		{name: "suppressed with no release", task: running, order: func() core.WorkOrder {
+			order := base(core.WorkOrderQueued)
+			order.RetrySuppressed = true
+			order.NextAutomaticRecoveryAt = due
 			return order
 		}(), policy: policy, now: now, want: AutomaticRecoveryNone},
 	}
+	// A checkpoint release, a released review seat, a release that a plan
+	// revision request made, and a release whose retry is not suppressed or
+	// carries another reason stay out (req-bounded-automatic-recovery AC-2.1,
+	// AC-2.2, AC-2.4; component-review invariant 29).
+	plainRelease := func(mutate func(*core.WorkOrder)) core.WorkOrder {
+		order := base(core.WorkOrderQueued)
+		order.Stage = core.StageImplement
+		order.LastAttemptOutcome = core.WorkOrderOutcomeReleased
+		order.LastAttemptID = "attempt-1"
+		order.RetrySuppressed = true
+		order.NextAutomaticRecoveryAt = due
+		if mutate != nil {
+			mutate(&order)
+		}
+		return order
+	}
+	for _, excluded := range []struct {
+		name   string
+		mutate func(*core.WorkOrder)
+	}{
+		{"release with checkpoint", func(o *core.WorkOrder) {
+			o.Checkpoint = &core.WorkOrderCheckpoint{DecisionRequest: "Which schema?"}
+		}},
+		{"release with authority checkpoint", func(o *core.WorkOrder) {
+			o.Checkpoint = &core.WorkOrderCheckpoint{Class: core.WorkOrderCheckpointClassAuthorityConflict, DecisionRequest: "Confirm the revision?"}
+		}},
+		{"released review seat", func(o *core.WorkOrder) { o.Stage = core.StageReview }},
+		{"release by plan revision request", func(o *core.WorkOrder) {
+			o.RetrySuppressionReason = core.WorkOrderReleaseReasonPlanRevisionRequested
+		}},
+		{"release with identical failure", func(o *core.WorkOrder) {
+			o.RetrySuppressionReason = core.IdenticalFailureSuppressionReason
+		}},
+		{"release already exhausted", func(o *core.WorkOrder) {
+			o.RetrySuppressionReason = core.AutomaticRecoveryExhaustedReason
+		}},
+		{"release not suppressed", func(o *core.WorkOrder) { o.RetrySuppressed = false }},
+		{"release refused by policy", func(o *core.WorkOrder) { o.RecoveryRefusal = "verify dispatch refused" }},
+	} {
+		rows = append(rows, row{name: excluded.name, task: running, order: plainRelease(excluded.mutate), policy: policy, now: now, want: AutomaticRecoveryNone})
+	}
+	rows = append(rows,
+		row{name: "release bound zero", task: running, order: plainRelease(nil), policy: recoveryPolicy(0, window), now: now, want: AutomaticRecoveryNone},
+		row{name: "release while awaiting human", task: core.Task{State: core.TaskAwaiting}, order: plainRelease(nil), policy: policy, now: now, want: AutomaticRecoveryNone},
+		row{name: "released verify order", task: running, order: plainRelease(func(o *core.WorkOrder) { o.Stage = core.StageVerify }), policy: policy, now: now, want: AutomaticRecoveryRecover, number: 1},
+	)
 	// An order nobody has claimed since it entered the queue schedules and
 	// counts nothing, however long it waited and whatever the retired queue
 	// clock left on it. These rows replace the retired expectation that a
@@ -179,7 +240,7 @@ func TestDecideAutomaticRecovery(t *testing.T) {
 	for _, sample := range []struct {
 		name  string
 		order core.WorkOrder
-	}{{"queued expired", expired}, {"queued retry limit", retryLimit}, {"expired lease claim", lostClaim}} {
+	}{{"queued expired", expired}, {"queued retry limit", retryLimit}, {"expired lease claim", lostClaim}, {"queued plain release", plainRelease(func(o *core.WorkOrder) { o.NextAutomaticRecoveryAt = time.Time{} })}} {
 		unscheduled := sample.order
 		futureOrder := sample.order
 		futureOrder.NextAutomaticRecoveryAt = future
@@ -313,3 +374,67 @@ func TestDecideAutomaticRecoveryProperty(t *testing.T) {
 }
 
 type configKind = AutomaticRecoveryKind
+
+// The decision reads a release that a plan revision request made as that
+// cause, matched by order and attempt, and never writes the cause back. An
+// earlier request does not hold back a later plain release of the same order
+// (req-bounded-automatic-recovery AC-2.4).
+func TestAutomaticRecoveryDecisionOrder(t *testing.T) {
+	now := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
+	released := core.WorkOrder{ID: "o", TaskID: "t", Stage: core.StageImplement, State: core.WorkOrderQueued,
+		LastAttemptOutcome: core.WorkOrderOutcomeReleased, LastAttemptID: "attempt-2", RetrySuppressed: true,
+		LastFailureMessage: core.WorkOrderReleaseReasonPlanRevisionRequested, QueueEnteredAt: now.Add(-time.Hour)}
+	requested := PlanRevisionAttempts{{WorkOrderID: "o", AttemptID: "attempt-2"}: {}}
+	for _, tc := range []struct {
+		name      string
+		order     core.WorkOrder
+		requested PlanRevisionAttempts
+		marked    bool
+	}{
+		{"request of this attempt", released, requested, true},
+		{"no request read", released, nil, false},
+		{"earlier attempt's request", released, PlanRevisionAttempts{{WorkOrderID: "o", AttemptID: "attempt-1"}: {}}, false},
+		{"another order's request", released, PlanRevisionAttempts{{WorkOrderID: "other", AttemptID: "attempt-2"}: {}}, false},
+		{"recovered order", func() core.WorkOrder { o := released; o.LastAttemptOutcome = ""; return o }(), requested, false},
+		{"verify order", func() core.WorkOrder { o := released; o.Stage = core.StageVerify; return o }(), requested, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := AutomaticRecoveryDecisionOrder(tc.order, tc.requested)
+			if tc.order.RetrySuppressionReason != "" {
+				t.Fatal("the decision copy changed the caller's order")
+			}
+			if marked := got.RetrySuppressionReason == core.WorkOrderReleaseReasonPlanRevisionRequested; marked != tc.marked {
+				t.Fatalf("marked=%v want %v", marked, tc.marked)
+			}
+			decision := DecideAutomaticRecovery(recoveryPolicy(2, 24*time.Hour), core.Task{State: core.TaskRunning}, got, now)
+			want := AutomaticRecoverySchedule
+			if tc.marked || !PlainReleaseStop(tc.order) {
+				want = AutomaticRecoveryNone
+			}
+			if decision.Kind != want {
+				t.Fatalf("decision=%s want %s", decision.Kind, want)
+			}
+		})
+	}
+	// A plain release whose reason reads like a revision request is still a
+	// plain release: only the request event names the cause.
+	if got := DecideAutomaticRecovery(recoveryPolicy(2, 24*time.Hour), core.Task{State: core.TaskRunning}, AutomaticRecoveryDecisionOrder(released, nil), now); got.Kind != AutomaticRecoverySchedule {
+		t.Fatalf("plain release with the revision words decision=%s", got.Kind)
+	}
+}
+
+func TestPlanRevisionAttemptOf(t *testing.T) {
+	event := core.Event{ID: 7, Kind: PlanRevisionRequestedEventKind, Payload: PlanRevisionRequestedPayload("o", "attempt-1", "s", "replan", 1)}
+	if got, ok, err := PlanRevisionAttemptOf(event); err != nil || !ok || got != (PlanRevisionAttempt{WorkOrderID: "o", AttemptID: "attempt-1"}) {
+		t.Fatalf("attempt=%+v ok=%v err=%v", got, ok, err)
+	}
+	if _, ok, err := PlanRevisionAttemptOf(core.Event{Kind: "work_order.released", Payload: event.Payload}); ok || err != nil {
+		t.Fatalf("another kind ok=%v err=%v", ok, err)
+	}
+	if _, ok, err := PlanRevisionAttemptOf(core.Event{Kind: PlanRevisionRequestedEventKind, Payload: []byte(`{"work_order_id":"o"}`)}); ok || err != nil {
+		t.Fatalf("no attempt ok=%v err=%v", ok, err)
+	}
+	if _, _, err := PlanRevisionAttemptOf(core.Event{ID: 9, Kind: PlanRevisionRequestedEventKind, Payload: []byte(`{`)}); err == nil {
+		t.Fatal("an unreadable request event read as no request")
+	}
+}

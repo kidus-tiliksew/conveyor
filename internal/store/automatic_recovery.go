@@ -1,6 +1,8 @@
 package store
 
 import (
+	"encoding/json"
+	"fmt"
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
@@ -188,10 +190,88 @@ func AutomaticRecoveryDelay(n int) time.Duration {
 // A set checkpoint or any suppression reason other than attempt-retry
 // exhaustion is not recoverable. Claimed orders are recoverable only after
 // the claim lease has expired; the clock's deadline pass turns those into
-// queued orders with outcome expired before it decides.
+// queued orders with outcome expired before it decides. A plain release is
+// recoverable as PlainReleaseStop states. The caller passes the copy that
+// AutomaticRecoveryDecisionOrder returns, so a release that a plan revision
+// request made is not.
 func RecoverableStop(order core.WorkOrder, now time.Time) bool {
 	ok, _ := recoverableOrder(order, now)
 	return ok
+}
+
+// PlainReleaseStop reports whether order is a queued order that an agent
+// released with no decision request: its last attempt ended released, retry
+// stays suppressed with no suppression reason, it carries no checkpoint, and
+// it is not a review seat. A released review seat belongs to its round's own
+// recovery (component-review invariant 29). A release that a plan revision
+// request made reads as a plain release in the stored row, so the decision
+// reads it through AutomaticRecoveryDecisionOrder, which names that cause
+// (req-bounded-automatic-recovery AC-1.1, AC-1.6, AC-2.4;
+// feature-stops-clear-themselves change 1; DEC-185(1)).
+func PlainReleaseStop(order core.WorkOrder) bool {
+	return order.State == core.WorkOrderQueued && order.LastAttemptOutcome == core.WorkOrderOutcomeReleased &&
+		order.RetrySuppressed && order.RetrySuppressionReason == "" && order.Checkpoint == nil &&
+		order.Stage != core.StageReview
+}
+
+// PlanRevisionRequestedEventKind is the event a plan revision request
+// appends beside its release, on every backend.
+const PlanRevisionRequestedEventKind = "work_order.plan_revision_requested"
+
+// PlanRevisionAttempt names one attempt that a plan revision request
+// released: the order and the attempt that the request's event names.
+type PlanRevisionAttempt struct {
+	WorkOrderID string
+	AttemptID   string
+}
+
+// PlanRevisionAttempts is the set of released attempts that plan revision
+// requests made, as the clock reads them for one task.
+type PlanRevisionAttempts map[PlanRevisionAttempt]struct{}
+
+// PlanRevisionReleaseCandidate reports whether a plan revision request can
+// have made the order's last release: a queued implement order whose last
+// attempt ended released. Only such an order needs the event lookup.
+func PlanRevisionReleaseCandidate(order core.WorkOrder) bool {
+	return order.Stage == core.StageImplement && order.State == core.WorkOrderQueued &&
+		order.LastAttemptOutcome == core.WorkOrderOutcomeReleased && order.LastAttemptID != ""
+}
+
+// PlanRevisionAttemptOf reads the order and attempt of one
+// work_order.plan_revision_requested event. It reports false for another
+// kind or a payload that names no order or attempt.
+func PlanRevisionAttemptOf(event core.Event) (PlanRevisionAttempt, bool, error) {
+	if event.Kind != PlanRevisionRequestedEventKind {
+		return PlanRevisionAttempt{}, false, nil
+	}
+	var payload struct {
+		WorkOrderID string `json:"work_order_id"`
+		AttemptID   string `json:"attempt_id"`
+	}
+	if err := json.Unmarshal(event.Payload, &payload); err != nil {
+		return PlanRevisionAttempt{}, false, fmt.Errorf("read plan revision request event %d: %w", event.ID, err)
+	}
+	if payload.WorkOrderID == "" || payload.AttemptID == "" {
+		return PlanRevisionAttempt{}, false, nil
+	}
+	return PlanRevisionAttempt{WorkOrderID: payload.WorkOrderID, AttemptID: payload.AttemptID}, true, nil
+}
+
+// AutomaticRecoveryDecisionOrder returns the copy of order that the shared
+// decision reads. When requested holds the order's last released attempt,
+// the copy carries the plan revision reason as its suppression reason, so the
+// decision leaves the order to the operator (req-bounded-automatic-recovery
+// AC-2.4). The match is by order and attempt, so an earlier request never
+// holds back a later plain release. The copy is for the decision only: no
+// caller writes it back.
+func AutomaticRecoveryDecisionOrder(order core.WorkOrder, requested PlanRevisionAttempts) core.WorkOrder {
+	if !PlanRevisionReleaseCandidate(order) {
+		return order
+	}
+	if _, ok := requested[PlanRevisionAttempt{WorkOrderID: order.ID, AttemptID: order.LastAttemptID}]; ok {
+		order.RetrySuppressionReason = core.WorkOrderReleaseReasonPlanRevisionRequested
+	}
+	return order
 }
 
 func recoverableOrder(order core.WorkOrder, now time.Time) (bool, bool) {
@@ -212,6 +292,16 @@ func recoverableOrder(order core.WorkOrder, now time.Time) (bool, bool) {
 	case core.WorkOrderQueued:
 		if order.LastAttemptOutcome == core.WorkOrderOutcomeExpired {
 			return true, false
+		}
+		// An agent's release with no decision request is a mechanical stop
+		// that the clock recovers after the backoff. Retry stays suppressed
+		// until that recovery, so no session claims the order first. This
+		// branch and the attempt-retry branch below are disjoint: a release
+		// carries no suppression reason (component-work-orders invariants 16
+		// and 46, as feature-stops-clear-themselves change 1 states them;
+		// DEC-185(1)).
+		if order.LastAttemptOutcome == core.WorkOrderOutcomeReleased {
+			return PlainReleaseStop(order), false
 		}
 		if order.RetrySuppressed && order.RetrySuppressionReason == core.AttemptRetriesExhaustedReason {
 			return true, false
