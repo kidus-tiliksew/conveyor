@@ -1638,7 +1638,7 @@ func (s *Server) mergeTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if task.State != core.TaskApproved && task.State != core.TaskMerged {
-		http.Error(w, "task is not approved for merge", http.StatusConflict)
+		writeActionRefusal(w, http.StatusConflict, dispatch.MergeNotApprovedRefusal(errors.New("task is not approved for merge"), task.ID))
 		return
 	}
 	if s.OnMerge == nil {
@@ -1712,6 +1712,10 @@ func (s *Server) mergeTaskAtGate(w http.ResponseWriter, r *http.Request, task co
 		writeGateNotReady(w, dispatch.GateNotReadyRefusal(notReady, task.ID, dispatch.MergeActMerge), notReady.State)
 		return
 	case errors.Is(err, dispatch.ErrGateMergeUnconfirmed):
+		// A recorded uncertain merge keeps the refusal of its own cause.
+		if writeTypedRefusal(w, err, http.StatusConflict) {
+			return
+		}
 		writeActionRefusal(w, http.StatusConflict, dispatch.MergeNotConfirmedRefusal(task.ID))
 		return
 	case err != nil:

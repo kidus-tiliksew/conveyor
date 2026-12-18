@@ -278,7 +278,13 @@ func (d *Dispatcher) mergeAtGateLocked(ctx context.Context, taskID string, actor
 		return core.Task{}, &MergeAttemptRecordedError{Err: d.recordMergeFailureWithAuthor(ctx, current, "merge_unconfirmed", fmt.Errorf("%w: pull request %s#%d is not merged", ErrGateMergeUnconfirmed, repo.GitHub, pr.Number), author)}
 	}
 	if confirmed.HeadSHA != head || confirmed.MergeCommitSHA == "" {
-		return core.Task{}, &MergeAttemptRecordedError{Err: d.recordMergeFailureWithAuthor(ctx, current, "merge_verification_failed", fmt.Errorf("%w: pull request %s#%d merged at %q with merge commit %q, not reviewed head %s", ErrGateMergeUnconfirmed, repo.GitHub, pr.Number, confirmed.HeadSHA, confirmed.MergeCommitSHA, head), author)}
+		// The kind names which cause the read found; the recorded reason
+		// and text are unchanged (req-refusal-next-step AC-1.3).
+		kind := uncertainCommitMissing
+		if confirmed.HeadSHA != head {
+			kind = uncertainHeadMismatch
+		}
+		return core.Task{}, &MergeAttemptRecordedError{Err: d.recordMergeFailureWithAuthor(ctx, current, "merge_verification_failed", uncertain(kind, fmt.Errorf("%w: pull request %s#%d merged at %q with merge commit %q, not reviewed head %s", ErrGateMergeUnconfirmed, repo.GitHub, pr.Number, confirmed.HeadSHA, confirmed.MergeCommitSHA, head)), author)}
 	}
 	merged, err := d.completeGateMergeLocked(ctx, current, repo.GitHub, confirmed, author, final)
 	if err != nil {

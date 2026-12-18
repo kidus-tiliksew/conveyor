@@ -11,6 +11,7 @@ package dispatch
 import (
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/nextaction"
@@ -30,6 +31,12 @@ const (
 	MergeHeadMissingCode          = "merge_head_missing"
 	MergeMergedHeadMismatchCode   = "merge_merged_head_mismatch"
 	MergeAlreadyMergedCode        = "merge_already_merged"
+	MergeStaleReconciliationCode  = "merge_stale_reconciliation"
+	MergeApprovalChangedCode      = "merge_approval_changed"
+	MergeFixDispatchedCode        = "merge_fix_dispatched"
+	MergeFixBlockedCode           = "merge_fix_blocked"
+	MergeConfirmationUnreadCode   = "merge_confirmation_unread"
+	MergeCommitMissingCode        = "merge_commit_missing"
 	MergeNotApprovedCode          = "merge_not_approved"
 	MergeNoReviewCode             = "merge_no_review"
 	MergeUnsupportedRepoCode      = "merge_unsupported_repository"
@@ -172,6 +179,14 @@ func mergeFailureRefusal(reason, taskID string, err error) error {
 		return err
 	}
 	status := mergeStatusStep(taskID)
+	// An uncertain merge names which of its causes the read found before the
+	// recorded reason maps it, so a failed read, an unmerged pull request, a
+	// different merged head, and a missing merge commit read apart. None of
+	// them shows that Conveyor recorded the merge.
+	var uncertain *uncertainMergeError
+	if errors.As(err, &uncertain) {
+		return uncertainMergeRefusal(uncertain.kind, err, taskID)
+	}
 	switch reason {
 	case "unsupported_repository":
 		return core.NewRefusal(err, MergeUnsupportedRepoCode, "The repository of this task does not use GitHub, so Conveyor cannot merge it.", mergeUnchangedMerge, status)
@@ -313,11 +328,119 @@ func crateUpdatePendingRefusal(cause error) error {
 // notApprovedRefusal is the refusal of a merge of a task that is not
 // approved; noReviewRefusal of one with no accepted review evidence.
 func notApprovedRefusal(cause error, taskID string) error {
-	return core.NewRefusal(cause, MergeNotApprovedCode, "The task is not approved for merge.", mergeUnchangedMerge, mergeStatusStep(taskID))
+	return MergeNotApprovedRefusal(cause, taskID)
 }
 
 func noReviewRefusal(cause error, taskID string) error {
 	return core.NewRefusal(cause, MergeNoReviewCode, "The task has no accepted review for this merge.", mergeUnchangedMerge, mergeStatusStep(taskID))
+}
+
+// uncertainMergeKind names what a merge whose outcome Conveyor could not
+// establish found when it read the pull request.
+type uncertainMergeKind string
+
+const (
+	// uncertainReadFailed: the merge request failed and the confirming read
+	// of the pull request failed too.
+	uncertainReadFailed uncertainMergeKind = "read_failed"
+	// uncertainNotMerged: the merge request failed and the pull request is
+	// not merged.
+	uncertainNotMerged uncertainMergeKind = "not_merged"
+	// uncertainHeadMismatch: GitHub reports the pull request merged at a head
+	// other than the one Conveyor asked to merge.
+	uncertainHeadMismatch uncertainMergeKind = "head_mismatch"
+	// uncertainCommitMissing: GitHub reports the pull request merged but names
+	// no merge commit.
+	uncertainCommitMissing uncertainMergeKind = "commit_missing"
+)
+
+// uncertainMergeError marks the cause of an uncertain merge. Its text is the
+// wrapped error's text, so the merge.failed event records the same text and
+// reason as before, and errors.Is and errors.As see through it.
+type uncertainMergeError struct {
+	kind uncertainMergeKind
+	err  error
+}
+
+func (e *uncertainMergeError) Error() string { return e.err.Error() }
+func (e *uncertainMergeError) Unwrap() error { return e.err }
+
+// uncertain marks err with kind.
+func uncertain(kind uncertainMergeKind, err error) error {
+	return &uncertainMergeError{kind: kind, err: err}
+}
+
+// uncertainMergeRefusal is the refusal of each uncertain merge cause. Each
+// states that Conveyor did not record the merge and names the status read,
+// never another merge (req-refusal-next-step AC-1.1, AC-1.3).
+func uncertainMergeRefusal(kind uncertainMergeKind, cause error, taskID string) error {
+	status := mergeStatusStep(taskID)
+	switch kind {
+	case uncertainReadFailed:
+		return core.NewRefusal(cause, MergeConfirmationUnreadCode, "The merge request failed, and Conveyor could not read the pull request after it, so Conveyor does not know whether GitHub merged it.", mergeUnchangedUncertain, status)
+	case uncertainNotMerged:
+		return core.NewRefusal(cause, MergeUnconfirmedCode, "The merge request failed, and GitHub reports that the pull request is not merged.", mergeUnchangedUncertain, status)
+	case uncertainHeadMismatch:
+		return core.NewRefusal(cause, MergeMergedHeadMismatchCode, "GitHub reports the pull request merged at a commit that is not the approved commit.", mergeUnchangedUncertain, status)
+	}
+	return core.NewRefusal(cause, MergeCommitMissingCode, "GitHub reports the pull request as merged, but it names no merge commit.", mergeUnchangedUncertain, status)
+}
+
+// MergeNotApprovedRefusal is the refusal of a merge of a task that is not
+// approved for merge. The merge route answers it before any merge act, and
+// the merge act answers it when the task left the approved state.
+func MergeNotApprovedRefusal(cause error, taskID string) *core.Refusal {
+	return core.NewRefusal(cause, MergeNotApprovedCode, "The task is not approved for merge.", mergeUnchangedMerge, mergeStatusStep(taskID))
+}
+
+// staleReconciliationRefusal is the refusal to record a pull request that
+// GitHub merged while the task's approval is stale.
+func staleReconciliationRefusal(cause error, taskID string) error {
+	return core.NewRefusal(cause, MergeStaleReconciliationCode, "GitHub merged the pull request, but the approval of the task is stale.", mergeUnchangedUncertain, mergeStatusStep(taskID))
+}
+
+// observedHeadMismatchRefusal is the refusal to record a pull request that
+// GitHub merged at a head other than the approved one.
+func observedHeadMismatchRefusal(cause error, taskID string) error {
+	return core.NewRefusal(cause, MergeMergedHeadMismatchCode, "GitHub merged the pull request at a commit that is not the approved commit.", mergeUnchangedUncertain, mergeStatusStep(taskID))
+}
+
+// headChangedRefreshRefusal is the refusal of a merge whose pull request
+// moved past the approved head, after Conveyor started the review of the
+// new commits.
+func headChangedRefreshRefusal(cause error) error {
+	return core.NewRefusal(cause, MergeHeadChangedCode, "New commits reached the pull request after approval. Conveyor started reviewing them.", mergeUnchangedMerge,
+		core.FactoryStep("Conveyor reviews the new commits. The task returns for merge after the review passes."))
+}
+
+// approvalChangedRefusal is the refusal of a merge whose task is no longer
+// approved at the pull request's current head.
+func approvalChangedRefusal(cause error, taskID string) error {
+	return core.NewRefusal(cause, MergeApprovalChangedCode, "The task is no longer approved at the current head of the pull request.", mergeUnchangedMerge, mergeStatusStep(taskID))
+}
+
+// conflictFixDispatchedRefusal is the refusal of a merge whose pull request
+// has merge conflicts, after Conveyor started a conflict fix.
+func conflictFixDispatchedRefusal(cause error) error {
+	return core.NewRefusal(cause, MergeFixDispatchedCode, "The pull request has merge conflicts. Conveyor started a conflict fix.", mergeUnchangedMerge,
+		core.FactoryStep("Conveyor runs the conflict fix that it started."))
+}
+
+// conflictFixBlockedRefusal is the refusal of a merge whose pull request has
+// merge conflicts when Conveyor started no conflict fix. A recovery that owns
+// the fix keeps its code; a scheduled retry names Conveyor's step at its
+// time; an exhausted budget names the status read.
+func conflictFixBlockedRefusal(cause error, taskID string, recoveryBlocked bool, retryAt time.Time) error {
+	if recoveryBlocked {
+		return core.NewRefusal(cause, MergeFixNotDispatchedCode, "The recovery of an interrupted review owns the conflict fix of this task.", mergeUnchangedMerge, mergeStatusStep(taskID))
+	}
+	if !retryAt.IsZero() {
+		at := retryAt.UTC()
+		step := core.FactoryStep("Conveyor tries the conflict fix again at its scheduled time.")
+		step.After = &at
+		return core.NewRefusal(cause, MergeFixBlockedCode, "The pull request has merge conflicts, and Conveyor waits before it tries the conflict fix again.", mergeUnchangedMerge, step)
+	}
+	return core.NewRefusal(cause, MergeFixBlockedCode, "The pull request has merge conflicts, and the task has used all of its conflict fix attempts.", mergeUnchangedMerge, mergeStatusStep(taskID))
 }
 
 // MergeNotConfirmedRefusal is the refusal of a merge act whose task is not

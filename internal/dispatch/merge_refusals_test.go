@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
@@ -23,6 +24,7 @@ func TestMergeRefusalTable(t *testing.T) {
 	skipped := &ErrGateMergeNotReady{State: "STALE", Refresh: GateRefreshSkipped}
 	unknown := &ErrGateMergeNotReady{State: "UNKNOWN"}
 	held := fmt.Errorf("%w: head h has failed checks", ErrCheckStatusHeld)
+	retryAt := time.Date(2026, 12, 18, 18, 0, 0, 0, time.UTC)
 	cases := []struct {
 		name      string
 		refusal   error
@@ -71,6 +73,21 @@ func TestMergeRefusalTable(t *testing.T) {
 		{"route readiness pending", MergeRouteRefusalFor(ErrMergeReadinessPending, "t-1", MergeActMerge), ErrMergeReadinessPending, MergeReadinessPendingCode, core.RefusalFactory, mergeUnchangedMerge, nil},
 		{"route forge refused", MergeRouteRefusalFor(fmt.Errorf("%w: x", ErrGateMergeRefused), "t-1", MergeActMerge), ErrGateMergeRefused, MergeForgeRefusedCode, core.RefusalOperator, mergeUnchangedMerge, &status},
 		{"not confirmed", MergeNotConfirmedRefusal("t-1"), ErrGateMergeUnconfirmed, MergeUnconfirmedCode, core.RefusalOperator, mergeUnchangedUncertain, &status},
+		// Review round 1: the remaining merge and conflict-fix causes, and the
+		// four uncertain merge causes.
+		{"merge not approved", MergeNotApprovedRefusal(errors.New("task is not approved for merge"), "t-1"), nil, MergeNotApprovedCode, core.RefusalOperator, mergeUnchangedMerge, &status},
+		{"stale reconciliation", staleReconciliationRefusal(ineligibleMerge(errors.New("stale")), "t-1"), errMergeIneligible, MergeStaleReconciliationCode, core.RefusalOperator, mergeUnchangedUncertain, &status},
+		{"observed head mismatch", observedHeadMismatchRefusal(ineligibleMerge(errors.New("head")), "t-1"), errMergeIneligible, MergeMergedHeadMismatchCode, core.RefusalOperator, mergeUnchangedUncertain, &status},
+		{"head changed, review started", headChangedRefreshRefusal(ineligibleMerge(errors.New("refresh review dispatched"))), errMergeIneligible, MergeHeadChangedCode, core.RefusalFactory, mergeUnchangedMerge, nil},
+		{"approval changed", approvalChangedRefusal(ineligibleMerge(errors.New("no longer approved")), "t-1"), errMergeIneligible, MergeApprovalChangedCode, core.RefusalOperator, mergeUnchangedMerge, &status},
+		{"conflict fix dispatched", conflictFixDispatchedRefusal(store.Refusef("dispatched")), store.ErrRefusal, MergeFixDispatchedCode, core.RefusalFactory, mergeUnchangedMerge, nil},
+		{"conflict fix exhausted", conflictFixBlockedRefusal(store.Refusef("budget exhausted"), "t-1", false, time.Time{}), store.ErrRefusal, MergeFixBlockedCode, core.RefusalOperator, mergeUnchangedMerge, &status},
+		{"conflict fix backing off", conflictFixBlockedRefusal(store.Refusef("backing off"), "t-1", false, retryAt), store.ErrRefusal, MergeFixBlockedCode, core.RefusalFactory, mergeUnchangedMerge, nil},
+		{"conflict fix recovery blocked", conflictFixBlockedRefusal(store.Refusef("recovery blocked"), "t-1", true, time.Time{}), store.ErrRefusal, MergeFixNotDispatchedCode, core.RefusalOperator, mergeUnchangedMerge, &status},
+		{"uncertain read failed", mergeFailureRefusal("merge_unconfirmed", "t-1", uncertain(uncertainReadFailed, store.Refusef("read"))), store.ErrRefusal, MergeConfirmationUnreadCode, core.RefusalOperator, mergeUnchangedUncertain, &status},
+		{"uncertain not merged", mergeFailureRefusal("merge_unconfirmed", "t-1", uncertain(uncertainNotMerged, store.Refusef("not merged"))), store.ErrRefusal, MergeUnconfirmedCode, core.RefusalOperator, mergeUnchangedUncertain, &status},
+		{"uncertain head mismatch", mergeFailureRefusal("merge_verification_failed", "t-1", uncertain(uncertainHeadMismatch, store.Refusef("head"))), store.ErrRefusal, MergeMergedHeadMismatchCode, core.RefusalOperator, mergeUnchangedUncertain, &status},
+		{"uncertain commit missing", mergeFailureRefusal("merge_verification_failed", "t-1", uncertain(uncertainCommitMissing, fmt.Errorf("%w: commit", ErrGateMergeUnconfirmed))), ErrGateMergeUnconfirmed, MergeCommitMissingCode, core.RefusalOperator, mergeUnchangedUncertain, &status},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -95,6 +112,11 @@ func TestMergeRefusalTable(t *testing.T) {
 				t.Fatalf("body %+v does not parse", refusal.Body())
 			}
 		})
+	}
+	// A scheduled conflict fix retry names its time; no other refusal does.
+	var backoff *core.Refusal
+	if !errors.As(conflictFixBlockedRefusal(store.Refusef("backing off"), "t-1", false, retryAt), &backoff) || backoff.NextStep.After == nil || !backoff.NextStep.After.Equal(retryAt) {
+		t.Fatalf("backoff step = %+v", backoff)
 	}
 	// A stale refusal that started a review keeps the exact sentence of the
 	// gate refresh, and a passive stale never says that a round started.
@@ -149,4 +171,17 @@ func logRefusalRow(t *testing.T, name string, body any) {
 	t.Helper()
 	raw, _ := json.Marshal(body)
 	t.Logf("REFUSAL-ROW %s %s", name, raw)
+}
+
+// refusalCause is the text of the error that the typed refusal in err's chain
+// wraps: the diagnostic the cause kept.
+func refusalCause(err error) string {
+	var refusal *core.Refusal
+	if errors.As(err, &refusal) && refusal.Unwrap() != nil {
+		return refusal.Unwrap().Error()
+	}
+	if err == nil {
+		return ""
+	}
+	return err.Error()
 }

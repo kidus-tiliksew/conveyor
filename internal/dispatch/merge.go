@@ -1140,9 +1140,10 @@ func (d *Dispatcher) dispatchConflictFixLockedCommitting(ctx context.Context, cu
 // confirmed by the forge".
 func (d *Dispatcher) gateOnConflictMergeError(ctx context.Context, current core.Task, githubRepo string, number int, order core.WorkOrder) error {
 	if order.ID != "" {
-		return store.Refusef("pull request %s#%d has merge conflicts; conflict fix %s dispatched", githubRepo, number, order.ID)
+		return conflictFixDispatchedRefusal(store.Refusef("pull request %s#%d has merge conflicts; conflict fix %s dispatched", githubRepo, number, order.ID))
 	}
 	reason := "budget exhausted"
+	recoveryBlocked, retryAt := false, time.Time{}
 	episode, present, err := d.currentMergeConflictEpisode(ctx, current.ID)
 	if err != nil {
 		return err
@@ -1159,13 +1160,15 @@ func (d *Dispatcher) gateOnConflictMergeError(ctx context.Context, current core.
 		switch {
 		case state.RecoveryBlocked:
 			reason = "interrupted review recovery blocked"
+			recoveryBlocked = true
 		case state.Exhausted:
 			reason = "budget exhausted"
 		case !state.NextRetryAt.IsZero():
 			reason = "backing off until " + state.NextRetryAt.UTC().Format(time.RFC3339)
+			retryAt = state.NextRetryAt
 		}
 	}
-	return store.Refusef("pull request %s#%d has merge conflicts; conflict fix not dispatched (%s)", githubRepo, number, reason)
+	return conflictFixBlockedRefusal(store.Refusef("pull request %s#%d has merge conflicts; conflict fix not dispatched (%s)", githubRepo, number, reason), current.ID, recoveryBlocked, retryAt)
 }
 
 // mergeAct names who asks for a merge. A nil operator is the automatic merge,
@@ -1271,7 +1274,7 @@ func (d *Dispatcher) mergeApprovedTaskLocked(ctx context.Context, task core.Task
 	}
 	if pr.Merged {
 		if current.ApprovalStale {
-			return ineligibleMerge(fmt.Errorf("approval is stale for task %s; refresh review before reconciling the merged pull request", current.ID))
+			return staleReconciliationRefusal(ineligibleMerge(fmt.Errorf("approval is stale for task %s; refresh review before reconciling the merged pull request", current.ID)), current.ID)
 		}
 		expected := current.ApprovedHeadSHA
 		if expected == "" {
@@ -1282,7 +1285,7 @@ func (d *Dispatcher) mergeApprovedTaskLocked(ctx context.Context, task core.Task
 			return reconcileErr
 		}
 		if !matched {
-			return ineligibleMerge(fmt.Errorf("observed merge head %s does not match expected head %s for task %s", pr.HeadSHA, expected, current.ID))
+			return observedHeadMismatchRefusal(ineligibleMerge(fmt.Errorf("observed merge head %s does not match expected head %s for task %s", pr.HeadSHA, expected, current.ID)), current.ID)
 		}
 		return nil
 	}
@@ -1356,7 +1359,7 @@ func (d *Dispatcher) mergeApprovedTaskLocked(ctx context.Context, task core.Task
 			return refreshErr
 		}
 		if !rebound {
-			return ineligibleMerge(fmt.Errorf("approval is stale: reviewed head %s differs from current head %s; refresh review dispatched", approvedHead, pr.HeadSHA))
+			return headChangedRefreshRefusal(ineligibleMerge(fmt.Errorf("approval is stale: reviewed head %s differs from current head %s; refresh review dispatched", approvedHead, pr.HeadSHA)))
 		}
 		// The approval now stands at the head just read, so the merge goes on
 		// with the task as rebound. Every later guard, the policy status
@@ -1365,7 +1368,7 @@ func (d *Dispatcher) mergeApprovedTaskLocked(ctx context.Context, task core.Task
 			return err
 		}
 		if current.State != core.TaskApproved || current.ApprovalStale || current.ApprovedHeadSHA != pr.HeadSHA {
-			return ineligibleMerge(fmt.Errorf("task %s is no longer approved at head %s", task.ID, pr.HeadSHA))
+			return approvalChangedRefusal(ineligibleMerge(fmt.Errorf("task %s is no longer approved at head %s", task.ID, pr.HeadSHA)), task.ID)
 		}
 		approvedHead = current.ApprovedHeadSHA
 		// A check status that the caller read belongs to the replaced head, so
@@ -1639,14 +1642,17 @@ func (d *Dispatcher) MergeVerifiedRefresh(ctx context.Context, taskID string) {
 func (d *Dispatcher) readUncertainMerge(ctx context.Context, task core.Task, githubRepo string, number int, expectedHead string, requestErr error) (github.PullRequest, string, error) {
 	confirmed, readErr := d.ViewPullRequest(ctx, githubRepo, task.Branch)
 	switch {
+	// Each cause keeps its recorded reason and text; uncertain names which
+	// one it is, so its refusal states that cause (req-refusal-next-step
+	// AC-1.3).
 	case readErr != nil:
-		return confirmed, "merge_unconfirmed", store.Refuse(fmt.Errorf("GitHub did not confirm the merge. The pull request can already be merged. Merge request for %s#%d: %w. Pull request read: %v", githubRepo, number, requestErr, readErr))
+		return confirmed, "merge_unconfirmed", uncertain(uncertainReadFailed, store.Refuse(fmt.Errorf("GitHub did not confirm the merge. The pull request can already be merged. Merge request for %s#%d: %w. Pull request read: %v", githubRepo, number, requestErr, readErr)))
 	case !confirmed.Merged:
-		return confirmed, "merge_unconfirmed", store.Refuse(fmt.Errorf("GitHub did not confirm the merge. The pull request can already be merged. Merge request for %s#%d: %w", githubRepo, number, requestErr))
+		return confirmed, "merge_unconfirmed", uncertain(uncertainNotMerged, store.Refuse(fmt.Errorf("GitHub did not confirm the merge. The pull request can already be merged. Merge request for %s#%d: %w", githubRepo, number, requestErr)))
 	case expectedHead != "" && confirmed.HeadSHA != expectedHead:
-		return confirmed, "merge_verification_failed", store.Refuse(fmt.Errorf("GitHub merged pull request %s#%d at head %q, not at approved head %s. Merge request: %w", githubRepo, number, confirmed.HeadSHA, expectedHead, requestErr))
+		return confirmed, "merge_verification_failed", uncertain(uncertainHeadMismatch, store.Refuse(fmt.Errorf("GitHub merged pull request %s#%d at head %q, not at approved head %s. Merge request: %w", githubRepo, number, confirmed.HeadSHA, expectedHead, requestErr)))
 	case confirmed.MergeCommitSHA == "":
-		return confirmed, "merge_verification_failed", store.Refuse(fmt.Errorf("GitHub reports pull request %s#%d as merged but names no merge commit. Merge request: %w", githubRepo, number, requestErr))
+		return confirmed, "merge_verification_failed", uncertain(uncertainCommitMissing, store.Refuse(fmt.Errorf("GitHub reports pull request %s#%d as merged but names no merge commit. Merge request: %w", githubRepo, number, requestErr)))
 	}
 	return confirmed, "", nil
 }
