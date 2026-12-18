@@ -2433,7 +2433,7 @@ test('checkpoint recovery requires and submits operator direction', async ({ pag
   // (req-260820-394cac AC-1.3). The server's summary is the card's only
   // headline, so the card prints no generic paused title.
   await expect(nextActionBox(page).getByRole('heading', { level: 2 })).toHaveText(
-    'Automatic retries for this work order are paused.',
+    'No one can claim this order yet. Conveyor waits before it recovers a plain release.',
   )
   await expect(executionTitle(page)).toHaveCount(0)
   await expect(page.getByText(/A decision is required before this work can continue/)).toBeVisible()
@@ -2460,7 +2460,7 @@ test('checkpoint recovery requires and submits operator direction', async ({ pag
   // invariants 1, 2). With CONVEYOR_SCREENSHOT_DIR set, each card is captured
   // at 375 px and at a desktop width.
   const stalled = {
-    summary: 'Automatic retries for this work order are paused.',
+    summary: 'No one can claim this order yet. Conveyor waits before it recovers a plain release.',
     recover: stalledRecoverEffect,
     code: 'retry_suppressed',
     route: '/v1/work-orders/',
@@ -4560,7 +4560,7 @@ function expectAssignmentWordings() {
       actor: 'operator',
       kind: 'stalled',
       judgment: false,
-      summary: 'Automatic retries for this work order are paused.',
+      summary: 'No one can claim this order yet. Conveyor waits before it recovers a plain release.',
       deadline: null,
       choices: [],
       current_order: { id: order.id },

@@ -342,7 +342,7 @@ func init() {
 		catalogueTable[catalogueKey{KindAgentQuestion, "", "", "", item.variant}] = entry
 	}
 	for _, reason := range []struct{ code, label, summary string }{
-		{StallRetrySuppressed, "Needs recovery", "Automatic retries for this work order are paused."},
+		{StallRetrySuppressed, "Needs recovery", "No one can claim this order yet. Conveyor waits before it recovers a plain release."},
 		{StallTimedOut, "Timed out", "The execution deadline passed."},
 		{StallUnclaimable, "Unclaimable", "No eligible claimant can take this order."},
 		{StallDispatchFailing, "Dispatch failing", "Dispatch is failing repeatedly."},

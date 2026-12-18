@@ -415,8 +415,19 @@ report a claim, submission, or merge to the operator, read the work order's
 claim, lease, and stage, or the task's state, from the factory
 (req-agent-coordination AC-1.8). Before starting a replacement thread for an
 order, confirm that the previous thread's claim ended by submission, release,
-or expiry. Use the supported recovery path for released or suppressed work.
-Never rewrite database state, reset task history, or fabricate an approval.
+or expiry.
+
+A thread can release an order with no decision request. Wait until that order
+is claimable. Then start a replacement thread. By default, Conveyor waits one
+minute before the first recovery and five minutes before the second. It
+recovers up to two releases in 24 hours by default. The clock sets the
+recovery time when it next checks the order. An expired claim or a timed-out
+attempt of the same order counts toward the same limit. An operator can
+recover the order earlier. At the third release in that window, Conveyor
+stops and shows the release reason. Bring that stop to the operator as an
+escalation. A released review seat waits for its review round's own recovery.
+For other suppressed work, use the supported recovery path. Never rewrite
+database state, reset task history, or fabricate an approval.
 
 Track dependencies between tasks and the files each task touches. Start a task
 only after its dependencies merge, and serialize tasks that edit the same

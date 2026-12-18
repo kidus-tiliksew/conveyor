@@ -151,7 +151,7 @@ func TestRecoverAndStartOverEffectsStateTheirDifference(t *testing.T) {
 	if stalled.Kind != KindStalled || StallRetrySuppressed != "retry_suppressed" || stalled.Details.StallReason != StallRetrySuppressed {
 		t.Fatalf("stalled = %s / %q, want stalled / retry_suppressed", stalled.Kind, stalled.Details.StallReason)
 	}
-	if stalled.Label != "Needs recovery" || stalled.Summary != "Automatic retries for this work order are paused." {
+	if stalled.Label != "Needs recovery" || stalled.Summary != "No one can claim this order yet. Conveyor waits before it recovers a plain release." {
 		t.Fatalf("label %q summary %q, want the plain retry-pause wording", stalled.Label, stalled.Summary)
 	}
 	parked := Project(Input{Task: core.Task{ID: "t", State: core.TaskParked, RecoveryStage: core.StageImplement}, Markers: Markers{ParkCommand: "triage.park"}, Capabilities: allCaps(), Now: now})
@@ -180,5 +180,51 @@ func TestRecoverAndStartOverEffectsStateTheirDifference(t *testing.T) {
 				t.Fatalf("%s: operator text %q carries a machine identifier", tc.name, text)
 			}
 		}
+	}
+}
+
+// A plain release reads, in turn, as an order that no one can claim yet, as
+// the factory's retry while its recovery waits, with the recovery time as the
+// deadline, and as the exhaustion stop at the bound
+// (feature-stops-clear-themselves change 1; component-next-action; DEC-185(1);
+// req-bounded-automatic-recovery AC-1.2, AC-5.2).
+func TestPlainReleaseProjectsWaitRetryAndExhaustion(t *testing.T) {
+	now := time.Date(2026, 12, 18, 11, 0, 0, 0, time.UTC)
+	next := now.Add(time.Minute)
+	released := core.WorkOrder{ID: "o", TaskID: "t", Stage: core.StageImplement, State: core.WorkOrderQueued, RetrySuppressed: true,
+		LastAttemptOutcome: core.WorkOrderOutcomeReleased, LastFailureMessage: "model at capacity"}
+	exhausted := released
+	exhausted.RetrySuppressionReason = core.AutomaticRecoveryExhaustedReason
+	for _, tc := range []struct {
+		name     string
+		order    core.WorkOrder
+		recovery map[string]AutomaticRecovery
+		kind     string
+		actor    string
+		label    string
+		summary  string
+		stall    string
+		deadline *time.Time
+	}{
+		{"before the first tick", released, nil, KindStalled, ActorOperator, "Needs recovery",
+			"No one can claim this order yet. Conveyor waits before it recovers a plain release.", StallRetrySuppressed, nil},
+		{"recovery scheduled", released, map[string]AutomaticRecovery{"o": {NextAt: &next, Attempt: 1}}, KindRetrying, ActorFactory, "Retrying",
+			"Conveyor will retry this automatically. The next retry is attempt 1.", "", &next},
+		{"recovery exhausted", exhausted, map[string]AutomaticRecovery{"o": {Exhausted: true}}, KindStalled, ActorOperator, "Recovery exhausted",
+			"Automatic recovery is exhausted.", StallAutomaticRecoveryExhausted, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := Project(Input{Task: core.Task{ID: "t", State: core.TaskRunning}, Orders: []core.WorkOrder{tc.order}, Recovery: tc.recovery, Capabilities: allCaps(), Now: now})
+			if got.Kind != tc.kind || got.Actor != tc.actor || got.Label != tc.label || got.Summary != tc.summary || got.Details.StallReason != tc.stall {
+				t.Fatalf("projection = %s/%s %q %q stall %q, want %s/%s %q %q stall %q", got.Kind, got.Actor, got.Label, got.Summary, got.Details.StallReason,
+					tc.kind, tc.actor, tc.label, tc.summary, tc.stall)
+			}
+			if (tc.deadline == nil) != (got.Deadline == nil) || tc.deadline != nil && !got.Deadline.Equal(*tc.deadline) {
+				t.Fatalf("deadline = %v, want %v", got.Deadline, tc.deadline)
+			}
+			if got.CurrentOrder == nil || got.CurrentOrder.ID != "o" {
+				t.Fatalf("current order = %+v, want o", got.CurrentOrder)
+			}
+		})
 	}
 }
