@@ -2,7 +2,9 @@ package storetest
 
 import (
 	"encoding/json"
+	"errors"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -259,8 +261,24 @@ func runVerifyAdmission(t *testing.T, x Fixture) {
 	// A pending proposal holds no verify claim (req-260810-23b69f REQ-3).
 	claimed, err := ClaimWorkOrder(ctx, st, order.ID, claim)
 	requireOK(t, err)
-	if _, err = ClaimWorkOrder(ctx, st, order.ID, claim); err == nil {
+	_, err = ClaimWorkOrder(ctx, st, order.ID, claim)
+	if err == nil {
 		t.Fatal("verify admitted a concurrent claim")
+	}
+	// The live lease refusal is one shared refusal on every backend: its
+	// code, message, unchanged text, and the task status read with the real
+	// IDs, never the holder's session or token. It wraps the earlier text
+	// (req-refusal-next-step AC-1.1, AC-1.3, AC-1.5; feature-refusal-next-step
+	// change 1).
+	var live *core.Refusal
+	if !errors.As(err, &live) || live.Code != store.WorkOrderAlreadyClaimedCode || err.Error() != "Work order "+order.ID+" already has a live claim." ||
+		live.Unchanged != "The current agent keeps the lease." || live.NextStep == nil || *live.NextStep != *store.TaskStatusStep(order.TaskID) ||
+		live.NextStep.Command != "conveyor task status "+order.TaskID || errors.Unwrap(err) == nil || errors.Unwrap(err).Error() != "work order "+order.ID+" is already claimed" {
+		t.Fatalf("live claim refusal: %#v", err)
+	}
+	text := live.Body().ToolText("")
+	if strings.Contains(text, claimed.SessionID) || strings.Contains(text, claim.ClientToken) {
+		t.Fatalf("live claim refusal disclosed the holder: %q", text)
 	}
 	_, _, err = st.ConfirmSystemDesignVersion(ctx, document.ID, proposal.Version)
 	requireOK(t, err)

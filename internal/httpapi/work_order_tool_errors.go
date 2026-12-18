@@ -36,7 +36,9 @@ func invalidToolArgument(err error) error {
 // its counts (component-review), every other claim or lifecycle refusal and a
 // forge failure keep 409, and anything else is a store failure that answers the
 // generic 500 (req-accounts-and-membership AC-4.2; DEC-105(1);
-// component-http-api).
+// component-http-api). The visibility, argument, and seat floor answers come
+// first. A typed refusal then answers the shared refusal body with its 409
+// through writeOperationError (DEC-184(2); feature-refusal-next-step change 1).
 func writeWorkOrderToolError(w http.ResponseWriter, r *http.Request, err error) {
 	if errors.Is(err, errWorkspaceNotVisible) {
 		writeWorkspaceNotFound(w)

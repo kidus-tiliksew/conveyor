@@ -1736,9 +1736,13 @@ func (s *Server) fixMergeConflict(w http.ResponseWriter, r *http.Request) {
 
 // writeMergeRouteError answers a merge act's failure: a refusal or a forge
 // failure keeps 409 and its remedy, and a store failure answers the generic 500
-// (DEC-105(1); req-delivery-and-forge AC-1.4, AC-1.8).
+// (DEC-105(1); req-delivery-and-forge AC-1.4, AC-1.8). A typed refusal answers
+// the shared refusal body with 409 (DEC-184(2)).
 func writeMergeRouteError(w http.ResponseWriter, r *http.Request, err error) {
 	if dispatch.MergeRouteRefusal(err) {
+		if writeTypedRefusal(w, err, http.StatusConflict) {
+			return
+		}
 		http.Error(w, err.Error(), http.StatusConflict)
 		return
 	}

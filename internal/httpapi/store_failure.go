@@ -86,12 +86,13 @@ func isOperationRefusal(err error) bool {
 		return true
 	}
 	var (
+		refusal    *core.Refusal
 		remedy     *store.VerificationRemedyError
 		dependency *store.TaskDependencyError
 		branch     *store.BranchInUseError
 		invalid    *core.ErrInvalidTransition
 	)
-	if errors.As(err, &remedy) || errors.As(err, &dependency) || errors.As(err, &branch) || errors.As(err, &invalid) {
+	if errors.As(err, &refusal) || errors.As(err, &remedy) || errors.As(err, &dependency) || errors.As(err, &branch) || errors.As(err, &invalid) {
 		return true
 	}
 	for _, refusal := range []error{
@@ -112,11 +113,15 @@ func isOperationRefusal(err error) bool {
 }
 
 // writeOperationError answers an operation's refusal with status and the
-// refusal's text, and any other error as a store failure.
+// refusal's text, and any other error as a store failure. A typed refusal
+// answers the shared refusal body with the same status (DEC-184(2)).
 func writeOperationError(w http.ResponseWriter, r *http.Request, err error, status int) {
-	if isOperationRefusal(err) {
-		http.Error(w, err.Error(), status)
+	if !isOperationRefusal(err) {
+		writeStoreFailure(w, r, err)
 		return
 	}
-	writeStoreFailure(w, r, err)
+	if writeTypedRefusal(w, err, status) {
+		return
+	}
+	http.Error(w, err.Error(), status)
 }

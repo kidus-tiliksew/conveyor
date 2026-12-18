@@ -1256,7 +1256,7 @@ func Run(t *testing.T, factory func(*testing.T) store.Backend) {
 		coverage := notApplicable(f)
 		before, err := f.b.ListEvents(f.ctx, f.task.ID)
 		must(t, err)
-		if err := f.rpc("submit_verification", workorder.VerificationSubmitRequest{ContextID: f.snapshot.Contexts[0].ID, Outcome: "succeeded", Coverage: coverage}, nil); err == nil || !strings.Contains(err.Error(), "verification_discovery_not_valid at outcome") {
+		if err := f.rpc("submit_verification", workorder.VerificationSubmitRequest{ContextID: f.snapshot.Contexts[0].ID, Outcome: "succeeded", Coverage: coverage}, nil); err == nil || !strings.Contains(err.Error(), "submit_verification: verification_discovery_not_valid: ") || !strings.Contains(err.Error(), " Field: outcome. ") {
 			t.Fatalf("malformed declaration passed: %v", err)
 		}
 		after, err := f.b.ListEvents(f.ctx, f.task.ID)
