@@ -42,7 +42,10 @@ func readClockPolicyTx(ctx context.Context, tx pgx.Tx) (config.RecoveryPolicy, t
 // on. A task must be queued or running, except for the risk order of the
 // plan version at the plan approval gate of an enforcing task, which the
 // clock decides while the task is awaiting_human (component-work-orders
-// invariant 46). The per-task transaction decides again on locked rows.
+// invariant 46). A plain release mirrors store.PlainReleaseStop, and the
+// anti-join leaves out an implement attempt that a plan revision request
+// released (req-bounded-automatic-recovery AC-1.1, AC-2.4; DEC-185(1)). The
+// per-task transaction decides again on locked rows.
 const automaticRecoveryElapsedSQL = ` OR (
 			EXISTS (SELECT 1 FROM tasks t WHERE t.workspace_id=work_orders.workspace_id AND t.id=work_orders.task_id AND (
 				t.state IN ('queued','running')
@@ -56,10 +59,51 @@ const automaticRecoveryElapsedSQL = ` OR (
 				state='timed_out'
 				OR (state='queued' AND last_attempt_outcome='expired')
 				OR (state='queued' AND retry_suppressed AND retry_suppression_reason='attempt retries exhausted')
+				OR (state='queued' AND last_attempt_outcome='released' AND retry_suppressed AND retry_suppression_reason='' AND stage<>'review'
+					AND (stage<>'implement' OR NOT EXISTS (SELECT 1 FROM events e WHERE e.workspace_id=work_orders.workspace_id AND e.task_id=work_orders.task_id
+						AND e.kind='work_order.plan_revision_requested' AND e.payload_json->>'work_order_id'=work_orders.id
+						AND e.payload_json->>'attempt_id'=work_orders.last_attempt_id)))
 				OR (state='claimed' AND lease_expires_at IS NOT NULL AND lease_expires_at<=$2)
 			)
 			AND (next_automatic_recovery_at IS NULL OR next_automatic_recovery_at<=$2)
 		)`
+
+// planRevisionAttemptsTx reads, inside the clock's per-task transaction, the
+// released implement attempts of orders that plan revision requests made. It
+// reads only the request events that name a candidate order's own last
+// attempt, and it returns a read error instead of a partial set
+// (req-bounded-automatic-recovery AC-2.4).
+func planRevisionAttemptsTx(ctx context.Context, tx pgx.Tx, taskID string, orders []core.WorkOrder) (store.PlanRevisionAttempts, error) {
+	var ids, attempts []string
+	for _, order := range orders {
+		if store.PlanRevisionReleaseCandidate(order) {
+			ids = append(ids, order.ID)
+			attempts = append(attempts, order.LastAttemptID)
+		}
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	rows, err := tx.Query(ctx, `SELECT COALESCE(payload_json->>'work_order_id',''),COALESCE(payload_json->>'attempt_id','') FROM events
+		WHERE workspace_id=$1 AND task_id=$2 AND kind=$3 AND payload_json->>'work_order_id'=ANY($4) AND payload_json->>'attempt_id'=ANY($5)`,
+		workspace(ctx), taskID, store.PlanRevisionRequestedEventKind, ids, attempts)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	requested := store.PlanRevisionAttempts{}
+	for rows.Next() {
+		var attempt store.PlanRevisionAttempt
+		if err = rows.Scan(&attempt.WorkOrderID, &attempt.AttemptID); err != nil {
+			return nil, err
+		}
+		requested[attempt] = struct{}{}
+	}
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return requested, nil
+}
 
 func writeRecoveredWorkOrder(ctx context.Context, tx pgx.Tx, id string, now time.Time, queueTimeout time.Duration, direction, timeoutText string, count int, window time.Time) (core.WorkOrder, error) {
 	var windowValue any
@@ -125,6 +169,10 @@ func (s *Store) applyAutomaticRecoveryTx(ctx context.Context, tx pgx.Tx, taskID 
 	if err != nil {
 		return 0, err
 	}
+	requested, err := planRevisionAttemptsTx(ctx, tx, taskID, orders)
+	if err != nil {
+		return 0, err
+	}
 	sort.Slice(orders, func(i, j int) bool {
 		if !orders[i].QueueEnteredAt.Equal(orders[j].QueueEnteredAt) {
 			return orders[i].QueueEnteredAt.Before(orders[j].QueueEnteredAt)
@@ -147,7 +195,7 @@ func (s *Store) applyAutomaticRecoveryTx(ctx context.Context, tx pgx.Tx, taskID 
 			}
 			continue
 		}
-		decision := store.DecideAutomaticRecoveryAtPlanGate(policy, task, order, planGateRiskOrderID, now)
+		decision := store.DecideAutomaticRecoveryAtPlanGate(policy, task, store.AutomaticRecoveryDecisionOrder(order, requested), planGateRiskOrderID, now)
 		switch decision.Kind {
 		case store.AutomaticRecoverySchedule:
 			store.ScheduleAutomaticRecovery(&order, decision)

@@ -148,8 +148,10 @@ const ContextAuthorityDiverged = "authority_diverged"
 
 // ContextAuthorityDivergenceRemedy points a verifier at the re-pinning path:
 // a verify claim pins current authority unless a verification record binds
-// the order's pins (component-work-orders, Claim admission).
-const ContextAuthorityDivergenceRemedy = "Release this verify order with release_work_order before sealing, even after a context exists; any sealed context, a checkpoint included, binds the current pins. After an operator recovers the order, the next claim pins the task's current authority unless an unresolved operation or an unconsumed recovery authorization of this order binds the current pins."
+// the order's pins (component-work-orders, Claim admission). A plain release
+// returns to the queue through the factory's own recovery or an operator's
+// recovery (feature-stops-clear-themselves changes 1 and 4; DEC-185(1)).
+const ContextAuthorityDivergenceRemedy = "Release this verify order with release_work_order before sealing, even after a context exists. Any sealed context binds the current pins, a checkpoint included. Wait for Conveyor to recover a plain release, or for an operator to recover the order. The next claim then pins the task's current authority. An unresolved operation of this order binds the current pins. An unconsumed recovery authorization of this order also binds them."
 
 // CompareContextAuthority compares pinned and live authority by document ID
 // and version, sorted by kind and document ID. It reads only its arguments.

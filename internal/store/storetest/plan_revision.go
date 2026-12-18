@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -195,6 +196,20 @@ func RunPlanRevisionConformance(t *testing.T, st store.Store, ctx context.Contex
 			t.Fatal(err)
 		}
 		requireNoPlanStateMove(t, events)
+		requirePlanRevisionReleaseHeld(t, st, ctx, fixture)
+	})
+
+	// A plain release whose reason uses the same words as a plan revision
+	// request is still a plain release: the clock schedules its recovery.
+	// Only the request's own event names the cause
+	// (req-bounded-automatic-recovery AC-1.1, AC-2.4).
+	t.Run("plain release with the revision words is recovered", func(t *testing.T) {
+		fixture := newPlanRevisionFixtureIn(t, st, ctx, core.StageImplement, core.PlanNotRequired, false, true)
+		release := core.WorkOrderRelease{SessionID: fixture.sessionID, Reason: core.WorkOrderReleaseReasonPlanRevisionRequested, Cause: core.WorkOrderReleaseCauseOperatorAction, Outcome: core.WorkOrderOutcomeReleased}
+		if _, err := ReleaseWorkerClaim(ctx, st, fixture.order.ID, fixture.workerID, release); err != nil {
+			t.Fatal(err)
+		}
+		requirePlainReleaseScheduled(t, st, ctx, fixture.order)
 	})
 
 	// At the plan_approval gate, approve records the version approval and
@@ -385,6 +400,90 @@ func newPlanRevisionFixtureIn(t *testing.T, st store.Store, ctx context.Context,
 		fixture.order = claimedOrder
 	}
 	return fixture
+}
+
+// planRevisionClockTick runs the order clock for one task at at, through
+// discovery and through direct application, and reports whether discovery
+// selected the task and how many acts the application took.
+func planRevisionClockTick(t *testing.T, st store.Store, ctx context.Context, taskID string, at time.Time) (bool, int) {
+	t.Helper()
+	ids, err := st.ListElapsedWorkOrderTaskIDs(ctx, at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acted, err := taskops.ExecuteWorkOrder(ctx, st, taskID, core.WorkOrderCmdTimeout, func(lease taskops.TaskLease) (int, error) {
+		return st.ApplyWorkOrderClock(ctx, lease, taskID, at)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return slices.Contains(ids, taskID), acted
+}
+
+// requirePlanRevisionReleaseHeld proves that the order clock leaves alone the
+// release a plan revision request made, after the task left the plan
+// revision gate and is queued or running again, so only the release's cause
+// holds the order.
+// An operator recovery then returns the order, and a later plain release of
+// the same order is recovered by the clock, so the earlier request holds back
+// only its own attempt (req-bounded-automatic-recovery AC-2.4).
+func requirePlanRevisionReleaseHeld(t *testing.T, st store.Store, ctx context.Context, fixture planRevisionFixture) {
+	t.Helper()
+	task, err := st.GetTask(ctx, fixture.order.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := st.GetWorkOrder(ctx, fixture.order.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if task.State != core.TaskQueued && task.State != core.TaskRunning || before.State != core.WorkOrderQueued || before.LastAttemptOutcome != core.WorkOrderOutcomeReleased ||
+		!before.RetrySuppressed || before.LastAttemptID != fixture.order.AttemptID {
+		t.Fatalf("after the decline task=%s order=%s outcome=%q suppressed=%v attempt=%q, want a queued or running task holding the released revision attempt %q",
+			task.State, before.State, before.LastAttemptOutcome, before.RetrySuppressed, before.LastAttemptID, fixture.order.AttemptID)
+	}
+	start := time.Now().UTC().Add(time.Minute).Truncate(time.Second)
+	for _, at := range []time.Time{start, start.Add(time.Hour)} {
+		discovered, acted := planRevisionClockTick(t, st, ctx, fixture.order.TaskID, at)
+		if discovered || acted != 0 {
+			t.Fatalf("the clock at %s selected=%v acted=%d on a plan revision release", at, discovered, acted)
+		}
+	}
+	after, err := st.GetWorkOrder(ctx, fixture.order.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !after.NextAutomaticRecoveryAt.IsZero() || after.AutomaticRecoveryCount != 0 || after.LastAttemptID != before.LastAttemptID ||
+		after.LastAttemptOutcome != core.WorkOrderOutcomeReleased || !after.RetrySuppressed || after.RetrySuppressionReason != "" {
+		t.Fatalf("the clock changed the plan revision release: %+v", after)
+	}
+	if _, err = RecoverWorkOrder(ctx, st, fixture.order.ID, "decline-"+fixture.order.ID, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := For(st).ClaimWorkOrder(ctx, fixture.order.ID, core.WorkOrderClaim{SessionID: "after-decline", ClientToken: fixture.order.ID + "-after", Agent: "codex", Model: "model", Lease: time.Minute, ExecutionTimeout: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	release := core.WorkOrderRelease{SessionID: claimed.SessionID, Reason: "model at capacity", Cause: core.WorkOrderReleaseCauseOperatorAction, Outcome: core.WorkOrderOutcomeReleased}
+	if _, err = ReleaseWorkerClaim(ctx, st, fixture.order.ID, fixture.workerID, release); err != nil {
+		t.Fatal(err)
+	}
+	requirePlainReleaseScheduled(t, st, ctx, fixture.order)
+}
+
+// requirePlainReleaseScheduled proves that the clock schedules the first
+// recovery of the order's plain release one minute after its first tick.
+func requirePlainReleaseScheduled(t *testing.T, st store.Store, ctx context.Context, order core.WorkOrder) {
+	t.Helper()
+	at := time.Now().UTC().Add(time.Minute).Truncate(time.Second)
+	discovered, _ := planRevisionClockTick(t, st, ctx, order.TaskID, at)
+	scheduled, err := st.GetWorkOrder(ctx, order.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !discovered || !scheduled.NextAutomaticRecoveryAt.Equal(at.Add(time.Minute)) || !scheduled.RetrySuppressed {
+		t.Fatalf("plain release selected=%v next=%s suppressed=%v, want its first recovery scheduled", discovered, scheduled.NextAutomaticRecoveryAt, scheduled.RetrySuppressed)
+	}
 }
 
 func requestPlanRevision(ctx context.Context, st store.Store, taskID, orderID, workerID, sessionID, rationale string) (store.PlanRevisionRequestResult, error) {

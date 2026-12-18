@@ -784,13 +784,23 @@ rating.
 **When the agent stops.** A risk agent can report a failure or end without a
 rating. Read `list_work_orders` again:
 
-- When the order is claimable again, start a new agent for it. A released
-  order returns to the queue. An order whose claim expired returns after the
-  factory recovers it.
 - When the agent released the order because it could not read the subject,
   start no new agent for it. The agent's report or the order's
   `last_failure_message` shows the reason. Report the failure to the operator
   and wait for an instruction.
+- When the agent released the order for another reason, wait until the order
+  is claimable. Then start a new agent for it. By default, Conveyor waits one
+  minute before the first recovery and five minutes before the second. It
+  recovers up to two releases in 24 hours by default.
+- Conveyor sets the recovery time when its clock next checks the order. An
+  expired claim or a timed-out attempt of the same order counts toward the
+  same limit. An operator can recover the order earlier.
+- When the agent releases the order a third time in that window, Conveyor
+  stops. The task shows `automatic_recovery_exhausted` with the agent's
+  release reason. Report the stop to the operator and wait for an
+  instruction.
+- An order whose claim expired returns after the factory recovers it. Start
+  a new agent only when `list_work_orders` shows the order as claimable.
 - When the order is cancelled, start no agent for it. Start one for the order
   that replaced it, if one exists.
 - When you cannot start the `risk` harness or model, report the failure to
@@ -911,13 +921,23 @@ filesystem that refuses to write `FETCH_HEAD`:
 
 - The agent releases its order with `release_work_order` and a truthful reason
   that names the failure, such as `model at capacity`. It never submits a
-  verdict or a verification result for work it did not finish. The release
-  returns the order to the queue as a claimable order
-  (`component-work-orders`).
+  verdict or a verification result for work it did not finish.
+- No session can claim a released verification order at once. By default,
+  Conveyor waits one minute before the first recovery and five minutes before
+  the second. It recovers up to two releases in 24 hours by default. The clock
+  sets the recovery time when it next checks the order. An operator can
+  recover the order earlier (`component-work-orders`).
+- At the third release in that window, Conveyor stops. The task shows
+  `automatic_recovery_exhausted` with the agent's release reason, and an
+  operator must recover the order.
+- A released review seat does not use that clock. The review round recovers
+  its own seats once per round. A second stop on the same round needs the
+  operator (`component-review`).
 - The starting session reports the failure with `report_progress` on the
   submitted implementation order, naming the order, the agent's harness and
-  model, and the reason. It then starts a new agent for the redispatched order
-  as step 1 describes.
+  model, and the reason. It waits until `list_work_orders` shows the order
+  as claimable. It then starts a new agent for the redispatched order as
+  step 1 describes.
 - The starting session never submits a verdict or a verification result for
   the seat itself. An implementer never claims or judges its own review order
   (DEC-11).

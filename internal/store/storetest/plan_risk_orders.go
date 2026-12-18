@@ -3,6 +3,7 @@ package storetest
 import (
 	"errors"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -355,6 +356,89 @@ func RunPlanRiskOrderConformance(t *testing.T, x Fixture) {
 		})
 		requireOK(t, err)
 		requireOK(t, st.ApproveSpecVersion(ctx, cancelled.ID, 1))
+	})
+
+	// A risk agent's release with no decision request at the plan approval
+	// gate of an enforcing task is recovered as a plain release is: the clock
+	// schedules it, recovers it once, and leaves the gate, the plan state, and
+	// the ratings as they are. Under record, the clock leaves the gated
+	// task's released risk order alone (feature-stops-clear-themselves
+	// change 1; component-work-orders invariant 46; DEC-185(1);
+	// req-bounded-automatic-recovery AC-1.1, AC-2.3).
+	t.Run("ClockRecoversAReleasedPlanGateRiskOrder", func(t *testing.T) {
+		releaseRisk := func(t *testing.T, taskID, orderID string) {
+			t.Helper()
+			session := "release-" + orderID
+			claimed, err := ClaimWorkOrder(ctx, st, orderID, core.WorkOrderClaim{ClaimantID: "run:plan-risk", SessionID: session, ClientToken: session + "-token",
+				Agent: "claude-code", Model: "risk-model", Lease: time.Hour, ExecutionTimeout: time.Hour})
+			requireOK(t, err)
+			_, err = ReleaseWorkerClaim(ctx, st, orderID, claimed.ClaimantID, core.WorkOrderRelease{SessionID: session, Reason: "model at capacity",
+				Cause: core.WorkOrderReleaseCauseOperatorAction, Outcome: core.WorkOrderOutcomeReleased})
+			requireOK(t, err)
+			if released := orderState(t, orderID); released.State != core.WorkOrderQueued || !released.RetrySuppressed || released.LastAttemptOutcome != core.WorkOrderOutcomeReleased {
+				t.Fatalf("released risk order=%+v", released)
+			}
+		}
+		discovered := func(t *testing.T, taskID string, at time.Time) bool {
+			t.Helper()
+			ids, err := st.ListElapsedWorkOrderTaskIDs(ctx, at)
+			requireOK(t, err)
+			return slices.Contains(ids, taskID)
+		}
+		requireGate := func(t *testing.T, taskID string) {
+			t.Helper()
+			gated, err := st.GetTask(ctx, taskID)
+			requireOK(t, err)
+			if gated.State != core.TaskAwaiting || gated.GateKind != core.GateKindPlanApproval || gated.PlanState != core.PlanAwaitingApproval {
+				t.Fatalf("task after the clock=%s/%s plan %s, want it still at the plan approval gate", gated.State, gated.GateKind, gated.PlanState)
+			}
+			ratings, err := st.ListTaskRiskRatings(ctx, taskID)
+			requireOK(t, err)
+			if len(ratings) != 0 {
+				t.Fatalf("the clock recorded ratings %+v", ratings)
+			}
+		}
+
+		task := planningTask(t, riskpolicy.ModeEnforce)
+		mustSubmit(t, task.ID)
+		order := requireOrders(t, task.ID, 1)[0].Order
+		releaseRisk(t, task.ID, order.ID)
+		at := time.Now().UTC().Add(time.Minute).Truncate(time.Second)
+		if !discovered(t, task.ID, at) {
+			t.Fatal("discovery missed the released plan gate risk order")
+		}
+		tickTask(t, x, task.ID, at)
+		scheduled := orderState(t, order.ID)
+		if !scheduled.NextAutomaticRecoveryAt.Equal(at.Add(time.Minute)) || !scheduled.RetrySuppressed || scheduled.AutomaticRecoveryCount != 0 {
+			t.Fatalf("scheduled risk order next=%s suppressed=%v count=%d", scheduled.NextAutomaticRecoveryAt, scheduled.RetrySuppressed, scheduled.AutomaticRecoveryCount)
+		}
+		requireGate(t, task.ID)
+		if acted := tickTask(t, x, task.ID, scheduled.NextAutomaticRecoveryAt); acted != 1 {
+			t.Fatalf("the due tick acted %d times, want 1", acted)
+		}
+		recovered := orderState(t, order.ID)
+		if recovered.State != core.WorkOrderQueued || recovered.RetrySuppressed || recovered.AutomaticRecoveryCount != 1 || recovered.LastAttemptOutcome != "" {
+			t.Fatalf("recovered risk order=%+v, want it claimable and counted once", recovered)
+		}
+		requireGate(t, task.ID)
+		if open := requireOrders(t, task.ID, 1)[0]; !open.Open() {
+			t.Fatalf("recovered risk order is not open: %+v", open)
+		}
+
+		recorded := planningTask(t, riskpolicy.ModeRecord)
+		mustSubmit(t, recorded.ID)
+		held := requireOrders(t, recorded.ID, 1)[0].Order
+		releaseRisk(t, recorded.ID, held.ID)
+		later := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
+		if discovered(t, recorded.ID, later) {
+			t.Fatal("discovery selected a released risk order of a gated record task")
+		}
+		if acted := tickTask(t, x, recorded.ID, later); acted != 0 {
+			t.Fatalf("the clock acted %d times on a gated record task", acted)
+		}
+		if got := orderState(t, held.ID); !got.NextAutomaticRecoveryAt.IsZero() || !got.RetrySuppressed {
+			t.Fatalf("record risk order next=%s suppressed=%v, want it left alone", got.NextAutomaticRecoveryAt, got.RetrySuppressed)
+		}
 	})
 
 	t.Run("RatingCountsWhenApprovedInEitherOrder", func(t *testing.T) {

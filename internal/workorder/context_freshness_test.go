@@ -308,6 +308,25 @@ func TestVerifyRefreshReportsLiveAuthorityDivergence(t *testing.T) {
 	if diverged.ComparisonStatus != core.ContextAuthorityDiverged || diverged.AuthorityDivergenceCount != 2 || diverged.AuthorityDivergenceRemedy != core.ContextAuthorityDivergenceRemedy || !reflect.DeepEqual(diverged.AuthorityDivergence, want) {
 		t.Fatalf("diverged refresh = status %q count %d remedy %q entries %+v", diverged.ComparisonStatus, diverged.AuthorityDivergenceCount, diverged.AuthorityDivergenceRemedy, diverged.AuthorityDivergence)
 	}
+	// The remedy names the factory's own recovery of a plain release beside
+	// an operator's recovery, and keeps the pre-seal release, the sealed
+	// context warning, and both pin exceptions (feature-stops-clear-themselves
+	// changes 1 and 4; DEC-185(1)).
+	for _, sentence := range []string{
+		"Release this verify order with release_work_order before sealing, even after a context exists.",
+		"Any sealed context binds the current pins, a checkpoint included.",
+		"Wait for Conveyor to recover a plain release, or for an operator to recover the order.",
+		"The next claim then pins the task's current authority.",
+		"An unresolved operation of this order binds the current pins.",
+		"An unconsumed recovery authorization of this order also binds them.",
+	} {
+		if !strings.Contains(diverged.AuthorityDivergenceRemedy, sentence) {
+			t.Fatalf("remedy %q lacks %q", diverged.AuthorityDivergenceRemedy, sentence)
+		}
+	}
+	if strings.Contains(diverged.AuthorityDivergenceRemedy, "After an operator recovers the order") {
+		t.Fatalf("remedy %q still names only an operator's recovery", diverged.AuthorityDivergenceRemedy)
+	}
 	stored, err := st.GetWorkOrder(ctx, order.ID)
 	if err != nil {
 		t.Fatal(err)
