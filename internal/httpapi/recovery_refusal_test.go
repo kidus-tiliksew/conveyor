@@ -55,6 +55,9 @@ func TestRecoverRefusesUnclaimableVerify(t *testing.T) {
 		req.Header.Set("Content-Type", "application/json")
 		return req
 	}
+	claimCause := "verify order " + order.ID + " cannot be claimed: task recover-refusal next_stage is implement, not verify"
+	// The projected refusal of the list and activity reads is the recovery
+	// guard's plain message (req-refusal-next-step AC-1.1).
 	want := "The task is no longer at the verify stage."
 	mcpReq := auth(httptest.NewRequest(http.MethodPost, "/mcp?workspace_id=demo", nil))
 	mcpReq = mcpReq.WithContext(withCredentialActor(mcpReq.Context(), core.AuthenticatedCredential{ID: "op", OwnerUserID: "op", Kind: core.CredentialUser}))
@@ -62,7 +65,7 @@ func TestRecoverRefusesUnclaimableVerify(t *testing.T) {
 		"workspace_id": "demo", "work_order_id": order.ID, "session_id": "mcp-claim",
 		"client_token": "mcp-claim", "agent": "test", "model": "test",
 	})
-	if mcpErr == nil || mcpErr.Error() != want || core.RefusalCodeOf(mcpErr) != core.VerifyStageChangedCode {
+	if mcpErr == nil || store.RefusalCode(mcpErr) != store.RefusalVerifyNotNext || store.RefusalCauseText(mcpErr) != claimCause {
 		t.Fatalf("mcp claim err=%v want %q", mcpErr, want)
 	}
 	if _, err := taskops.ExecuteWorkOrder(ctx, st, task.ID, core.WorkOrderCmdMarkStale, func(lease taskops.TaskLease) (int, error) {
@@ -76,7 +79,7 @@ func TestRecoverRefusesUnclaimableVerify(t *testing.T) {
 	// The recovery states that it recovered nothing, where the claim above
 	// stated that it gave no claim: one cause, the actual act
 	// (req-refusal-next-step AC-1.1).
-	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `"error":"verify_stage_changed"`) || !strings.Contains(rec.Body.String(), core.RecoveryOpRecover.Unchanged()) {
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `"error":"verify_not_next"`) || !strings.Contains(rec.Body.String(), core.RecoveryOpRecover.Unchanged()) {
 		t.Fatalf("recover status=%d body=%s", rec.Code, rec.Body.String())
 	}
 

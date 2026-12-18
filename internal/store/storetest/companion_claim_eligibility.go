@@ -301,7 +301,7 @@ func runCompanionClaimEligibility(t *testing.T, f companionFixture) {
 		_, err = st.UpdateCompanionConnection(f.ctx, f.Workspace, implementOnly.ID, store.CompanionConnectionUpdate{AllowedStages: &both})
 		requireOK(t, err)
 		same := implementClaim
-		if _, err = ClaimWorkOrder(ctx, st, seats[0].ID, same); err == nil || errors.Is(err, store.ErrCompanionClaimRefused) || !strings.Contains(err.Error(), "self-review forbidden") {
+		if _, err = ClaimWorkOrder(ctx, st, seats[0].ID, same); err == nil || errors.Is(err, store.ErrCompanionClaimRefused) || store.RefusalCode(err) != store.RefusalReviewNotIndependent || !strings.Contains(store.RefusalCauseText(err), "self-review forbidden") {
 			t.Fatalf("the implementing session's review claim err=%v, want the self-review refusal", err)
 		}
 		reviewed, err := ClaimWorkOrder(ctx, st, seats[0].ID, companionClaim(implementOnly, ""))
@@ -1507,7 +1507,7 @@ func runCompanionAssignment(t *testing.T, f companionFixture) {
 								t.Fatalf("other-assignee refusal = %v", err)
 							}
 						case stage, both:
-							if !errors.Is(err, store.ErrCompanionClaimRefused) || !strings.Contains(err.Error(), "allowed stages") {
+							if !errors.Is(err, store.ErrCompanionClaimRefused) || store.RefusalCode(err) != store.RefusalCompanionStageDenied || !strings.Contains(store.RefusalCauseText(err), "allowed stages") {
 								t.Fatalf("stage refusal = %v", err)
 							}
 						}
@@ -1531,7 +1531,7 @@ func runCompanionAssignment(t *testing.T, f companionFixture) {
 			t.Fatalf("a connection that allows the stage on another connection's task = %v", err)
 		}
 		_, err = ClaimWorkOrder(ctx, st, order.ID, connectionClaim(reviewOnly))
-		if !errors.Is(err, store.ErrCompanionClaimRefused) || !strings.Contains(err.Error(), "allowed stages") {
+		if !errors.Is(err, store.ErrCompanionClaimRefused) || store.RefusalCode(err) != store.RefusalCompanionStageDenied || !strings.Contains(store.RefusalCauseText(err), "allowed stages") {
 			t.Fatalf("the assigned connection outside its stages = %v", err)
 		}
 		_, err = ClaimWorkOrder(ctx, st, order.ID, memberClaim(memberA))
@@ -2004,7 +2004,7 @@ func runCompanionAssignment(t *testing.T, f companionFixture) {
 				t.Fatalf("%s: claim = %+v", what, claimed)
 			}
 			_, err := RenewWorkerClaim(ctx, st, order.ID, "worker", claimed.SessionID, 2*time.Minute)
-			if !errors.Is(err, store.ErrCompanionClaimRefused) || !strings.Contains(err.Error(), "allowed stages") {
+			if !errors.Is(err, store.ErrCompanionClaimRefused) || !strings.Contains(store.RefusalCauseText(err), "allowed stages") {
 				t.Fatalf("%s: a renewal after the edit = %v", what, err)
 			}
 		}
@@ -2038,7 +2038,7 @@ func runCompanionAssignment(t *testing.T, f companionFixture) {
 			what := fmt.Sprintf("attempt %d connection", attempt)
 			claimed, claimErr, doneAtRead, doneDuringHold := watchedClaim(t, what, order, connectionClaim(edited), removeImplement(edited), false)
 			if claimErr != nil {
-				if !errors.Is(claimErr, store.ErrCompanionClaimRefused) || !strings.Contains(claimErr.Error(), "allowed stages") {
+				if !errors.Is(claimErr, store.ErrCompanionClaimRefused) || !strings.Contains(store.RefusalCauseText(claimErr), "allowed stages") {
 					t.Fatalf("%s: refusal = %v", what, claimErr)
 				}
 				requireUnwritten(t, what, order)
@@ -2062,7 +2062,7 @@ func runCompanionAssignment(t *testing.T, f companionFixture) {
 		order = newAggregateOrder(t, f.Fixture)
 		assign(t, order.TaskID, "", edited.ID)
 		requireOK(t, removeImplement(edited)())
-		if _, err := ClaimWorkOrder(ctx, st, order.ID, connectionClaim(edited)); !errors.Is(err, store.ErrCompanionClaimRefused) || !strings.Contains(err.Error(), "allowed stages") {
+		if _, err := ClaimWorkOrder(ctx, st, order.ID, connectionClaim(edited)); !errors.Is(err, store.ErrCompanionClaimRefused) || !strings.Contains(store.RefusalCauseText(err), "allowed stages") {
 			t.Fatalf("edit first: claim = %v", err)
 		}
 		requireUnwritten(t, "edit first", order)

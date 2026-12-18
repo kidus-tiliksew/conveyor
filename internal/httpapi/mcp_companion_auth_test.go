@@ -777,7 +777,7 @@ func TestMCPCompanionClaimAdmission(t *testing.T) {
 	h.want(http.StatusOK, h.operator(), http.MethodPatch, "/v1/workspaces/alpha/companions/"+h.companionID, `{"allowed_stages":["review"]}`)
 	renew := map[string]any{"workspace_id": "alpha", "work_order_id": implement.ID, "session_id": "renewal", "lease_seconds": 900}
 	before := h.order(implement.ID)
-	h.mcpRefused(h.companion, "renew_work_order", renew, "allowed stages")
+	h.mcpRefused(h.companion, "renew_work_order", renew, "companion_stage_denied: The companion connection may not work the implement stage.")
 	if got := h.order(implement.ID); got.LeaseExpiresAt != before.LeaseExpiresAt {
 		t.Fatalf("refused renewal moved the lease")
 	}

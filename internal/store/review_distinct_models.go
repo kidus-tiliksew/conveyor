@@ -65,13 +65,25 @@ func ReviewSeatModelRefusal(task core.Task, order core.WorkOrder, model string, 
 		holds = "holds model names " + strings.Join(held, ", ")
 	}
 	if reported == "" {
-		return fmt.Errorf("%w: review round %d requires a nonblank reported model name and %s", ErrReviewSeatModelNotDistinct, order.ReviewRound, holds)
+		return &reviewSeatModelError{err: fmt.Errorf("%w: review round %d requires a nonblank reported model name and %s", ErrReviewSeatModelNotDistinct, order.ReviewRound, holds), held: held}
 	}
 	if repeated {
-		return fmt.Errorf("%w: review round %d %s, so seat %d cannot claim with model %s", ErrReviewSeatModelNotDistinct, order.ReviewRound, holds, order.ReviewSeat, reported)
+		return &reviewSeatModelError{err: fmt.Errorf("%w: review round %d %s, so seat %d cannot claim with model %s", ErrReviewSeatModelNotDistinct, order.ReviewRound, holds, order.ReviewSeat, reported), held: held}
 	}
 	return nil
 }
+
+// reviewSeatModelError is ReviewSeatModelRefusal's error. Its text and its
+// errors.Is result are those of the wrapped error; held carries the model
+// names the round holds, so a claim site can name them without reading the
+// text (feature-refusal-next-step change 2).
+type reviewSeatModelError struct {
+	err  error
+	held []string
+}
+
+func (e *reviewSeatModelError) Error() string { return e.err.Error() }
+func (e *reviewSeatModelError) Unwrap() error { return e.err }
 
 // reviewSeatHoldsModel excludes released, expired, and cancelled seats. A
 // claimed seat whose lease or execution deadline has passed has expired even

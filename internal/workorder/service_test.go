@@ -2731,7 +2731,7 @@ func TestExpiredAttemptRequiresRecoveryAndStartsFreshExecutionWindow(t *testing.
 	if err = storetest.For(st).UpdateWorkOrder(ctx, claimed); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = service.Claim(ctx, order.ID, core.WorkOrderClaim{SessionID: "second", ClientToken: "second-token", ClaimantID: "agent", Agent: "codex", Model: "gpt", Lease: 30 * time.Minute}); err == nil || !strings.Contains(err.Error(), "operator recovery") {
+	if _, err = service.Claim(ctx, order.ID, core.WorkOrderClaim{SessionID: "second", ClientToken: "second-token", ClaimantID: "agent", Agent: "codex", Model: "gpt", Lease: 30 * time.Minute}); err == nil || store.RefusalCode(err) != store.RefusalLegacyLeaseWait {
 		t.Fatalf("claim after expiry error = %v", err)
 	}
 	expired, err := st.GetWorkOrder(ctx, order.ID)
@@ -3004,10 +3004,10 @@ func TestRecoverySupersessionGuardNamesSuccessorAndGate(t *testing.T) {
 	now := time.Now().UTC()
 	target := core.WorkOrder{ID: "task-spec-1", TaskID: "task", Stage: core.StageSpec, State: core.WorkOrderStale, CreatedAt: now}
 	successor := core.WorkOrder{ID: "task-spec-2", TaskID: "task", Stage: core.StageSpec, State: core.WorkOrderQueued, CreatedAt: now.Add(time.Second)}
-	if err := store.WorkOrderRecoveryRefusal(core.Task{ID: "task", State: core.TaskRunning}, target, []core.WorkOrder{target, successor}); core.RefusalCodeOf(err) != core.OrderSupersededCode || !strings.Contains(errors.Unwrap(errors.Unwrap(err)).Error(), successor.ID) {
+	if err := store.WorkOrderRecoveryRefusal(core.Task{ID: "task", State: core.TaskRunning}, target, []core.WorkOrder{target, successor}); core.RefusalCodeOf(err) != store.RefusalOrderSuperseded || !strings.Contains(errors.Unwrap(errors.Unwrap(err)).Error(), successor.ID) {
 		t.Fatalf("successor guard err=%v", err)
 	}
-	if err := store.WorkOrderRecoveryRefusal(core.Task{ID: "task", State: core.TaskAwaiting, RecoveryStage: core.StageImplement}, target, []core.WorkOrder{target}); core.RefusalCodeOf(err) != core.OrderPlanPassedCode || !errors.Is(err, store.ErrRefusal) {
+	if err := store.WorkOrderRecoveryRefusal(core.Task{ID: "task", State: core.TaskAwaiting, RecoveryStage: core.StageImplement}, target, []core.WorkOrder{target}); core.RefusalCodeOf(err) != store.RefusalPlanGatePassed || !errors.Is(err, store.ErrRefusal) {
 		t.Fatalf("gate guard err=%v", err)
 	}
 	latest := core.WorkOrder{ID: "task-implement-1", TaskID: "task", Stage: core.StageImplement, State: core.WorkOrderStale, CreatedAt: now}
@@ -3019,10 +3019,10 @@ func TestRecoverySupersessionGuardNamesSuccessorAndGate(t *testing.T) {
 	if err := store.WorkOrderRecoveryRefusal(core.Task{ID: "task", State: core.TaskRunning, NextStage: core.StageImplement}, latest, []core.WorkOrder{latest, laterReview}); err != nil {
 		t.Fatalf("bounce projection contradicted by completed review: %v", err)
 	}
-	if err := store.WorkOrderRecoveryRefusal(core.Task{ID: "task", State: core.TaskRunning, NextStage: core.StageReview}, latest, []core.WorkOrder{latest, laterReview}); core.RefusalCodeOf(err) != core.OrderAdvancedReviewCode || err.Error() != "The task has moved on to review." {
+	if err := store.WorkOrderRecoveryRefusal(core.Task{ID: "task", State: core.TaskRunning, NextStage: core.StageReview}, latest, []core.WorkOrder{latest, laterReview}); core.RefusalCodeOf(err) != store.RefusalImplementationPassedReview || err.Error() != "The task has moved on to review." {
 		t.Fatalf("genuine review advancement err=%v", err)
 	}
-	if err := store.WorkOrderRecoveryRefusal(core.Task{ID: "task", State: core.TaskClosed}, latest, []core.WorkOrder{latest}); core.RefusalCodeOf(err) != core.OrderTaskTerminalCode || err.Error() != "The task is already closed." {
+	if err := store.WorkOrderRecoveryRefusal(core.Task{ID: "task", State: core.TaskClosed}, latest, []core.WorkOrder{latest}); core.RefusalCodeOf(err) != store.RefusalTaskTerminal || err.Error() != "The task is already closed." {
 		t.Fatalf("terminal guard err=%v", err)
 	}
 }
@@ -3176,7 +3176,9 @@ func TestClaimRejectsEmptyClaimantIdentity(t *testing.T) {
 		_, err := service.Claim(ctx, order.ID, core.WorkOrderClaim{
 			SessionID: "session", ClientToken: "token", ClaimantID: claimantID, Agent: "codex", Model: "gpt",
 		})
-		if err == nil || !strings.Contains(err.Error(), "claimant_id is required") {
+		// The claimant comes from the credential; the refusal never asks for
+		// the ignored claimant_id argument (req-refusal-next-step AC-1.1).
+		if err == nil || store.RefusalCode(err) != store.RefusalClaimantIdentityMissing || strings.Contains(err.Error(), "claimant_id is required") {
 			t.Fatalf("claimant_id %q error = %v", claimantID, err)
 		}
 	}
@@ -3707,7 +3709,7 @@ func TestWarmSessionBounceClaimsNextOrderReusesPRAndCannotSelfReview(t *testing.
 	if secondReview.ID == "" {
 		t.Fatalf("second review order missing: %+v", orders)
 	}
-	if _, err = service.Claim(ctx, secondReview.ID, core.WorkOrderClaim{SessionID: implementSession, ClientToken: implementToken, ClaimantID: "implementer", OwnerUserID: "usr-loop", Agent: "codex", Model: "reviewer", Lease: time.Minute}); err == nil || !strings.Contains(err.Error(), "self-review forbidden") {
+	if _, err = service.Claim(ctx, secondReview.ID, core.WorkOrderClaim{SessionID: implementSession, ClientToken: implementToken, ClaimantID: "implementer", OwnerUserID: "usr-loop", Agent: "codex", Model: "reviewer", Lease: time.Minute}); err == nil || store.RefusalCode(err) != store.RefusalReviewNotIndependent || !strings.Contains(store.RefusalCauseText(err), "self-review forbidden") {
 		t.Fatalf("self-review error = %v", err)
 	}
 }

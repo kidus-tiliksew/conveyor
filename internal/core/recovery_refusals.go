@@ -9,14 +9,11 @@ import (
 // RecoveryOperation names the act that a shared recovery guard refused. The
 // guard's message states a neutral fact about the task or the order, and the
 // operation states what this act did not do and who takes the next step, so a
-// claim never reads as a failed recovery and a recovery never reads as a
-// failed claim (req-refusal-next-step AC-1.1; DEC-184(1);
+// recovery never reads as a failed claim (req-refusal-next-step AC-1.1; DEC-184(1);
 // feature-refusal-next-step change 4).
 type RecoveryOperation string
 
 const (
-	// RecoveryOpClaim is an agent's claim of a queued or stale order.
-	RecoveryOpClaim RecoveryOperation = "claim"
 	// RecoveryOpRecover is a person's recovery of a work order.
 	RecoveryOpRecover RecoveryOperation = "recover"
 	// RecoveryOpRedispatch is a work order's redispatch.
@@ -30,8 +27,6 @@ const (
 // Unchanged is what the refused act did not do.
 func (op RecoveryOperation) Unchanged() string {
 	switch op {
-	case RecoveryOpClaim:
-		return "Conveyor did not give you a claim on the work order."
 	case RecoveryOpRedispatch:
 		return "Conveyor did not queue the work order again."
 	case RecoveryOpTaskRedispatch:
@@ -42,41 +37,31 @@ func (op RecoveryOperation) Unchanged() string {
 	return "Conveyor did not recover the work order."
 }
 
-// Actor is who takes the status step of a refused act: the calling agent for
-// a claim and a person for every other act.
+// Actor is who takes the status step of a refused act: a person, since each
+// operation is a person's act. A claim's refusals are the claim tool's own
+// (internal/store work_order_refusal.go).
 func (op RecoveryOperation) Actor() RefusalActor {
-	if op == RecoveryOpClaim {
-		return RefusalThisAgent
-	}
 	return RefusalOperator
 }
 
 // Stable codes of recovery and redispatch refusals (req-refusal-next-step
 // AC-1.3). The dashboard keys its choice-refusal text on these codes and on no
-// message text (component-web-dashboard invariant 13).
+// message text (component-web-dashboard invariant 13). A cause that the
+// claim refusals in internal/store also name keeps their code, with one
+// spelling: the recovery guard's branches use the store's Refusal* codes, and
+// the plan revision codes below equal store.RefusalPlanRevisionPending and
+// store.RefusalPlanRevisionUnreadable.
 const (
 	OrderNotRecoverableCode           = "order_not_recoverable"
-	OrderPlanRevisionPendingCode      = "order_plan_revision_pending"
+	OrderPlanRevisionPendingCode      = "plan_revision_pending"
 	OrderRecoveryChangedCode          = "order_recovery_changed"
 	OrderRecoveryRequestIDMissingCode = "order_recovery_request_id_missing"
 	TaskAlreadyActiveCode             = "task_already_active"
-	TaskPlanRevisionPendingCode       = "task_plan_revision_pending"
+	TaskPlanRevisionPendingCode       = "plan_revision_pending"
 	PlanRevisionUnreadableCode        = "plan_revision_unreadable"
 	TaskStageHeldCode                 = "task_stage_held"
 	TaskNoNextStageCode               = "task_no_next_stage"
 	TaskTerminalCode                  = "task_terminal"
-	OrderSupersededCode               = "order_superseded"
-	OrderMergeGateCode                = "order_merge_gate"
-	OrderTaskTerminalCode             = "order_task_terminal"
-	OrderInvalidStageCode             = "order_invalid_stage"
-	OrderPlanPassedCode               = "order_plan_passed"
-	VerifySupersededCode              = "verify_superseded"
-	OrderAdvancedReviewCode           = "order_advanced_review"
-	OrderAdvancedVerifyCode           = "order_advanced_verify"
-	VerifyDisabledCode                = "verify_disabled"
-	VerifyStageChangedCode            = "verify_stage_changed"
-	VerifyHeadMissingCode             = "verify_head_missing"
-	VerifyHeadMismatchCode            = "verify_head_mismatch"
 	InvalidTransitionCode             = "invalid_transition"
 	OrderNotStaleCode                 = "order_not_stale"
 	OrderClaimActiveCode              = "order_claim_active"

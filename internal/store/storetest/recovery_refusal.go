@@ -634,13 +634,13 @@ func runPlainQueuedClaimRefusal(t *testing.T, x Fixture) {
 	_, err := ClaimWorkOrder(ctx, st, older.ID, core.WorkOrderClaim{
 		SessionID: "plain-queued", ClientToken: "plain-queued", ClaimantID: "worker", Lease: time.Minute,
 	})
-	if core.RefusalCodeOf(err) != core.OrderSupersededCode || !strings.Contains(RefusalDiagnostic(err), "was superseded by same-stage successor") || refusalUnchanged(err) != core.RecoveryOpClaim.Unchanged() {
+	if err == nil || store.RefusalCode(err) != store.RefusalOrderSuperseded || !strings.Contains(store.RefusalCauseText(err), "was superseded by same-stage successor") {
 		t.Fatalf("claim err=%v", err)
 	}
 	_, err = ClaimWorkOrder(ctx, st, newer.ID, core.WorkOrderClaim{
 		SessionID: "plain-queued-next", ClientToken: "plain-queued-next", ClaimantID: "worker", Lease: time.Minute,
 	})
-	if core.RefusalCodeOf(err) != core.VerifyStageChangedCode || !strings.Contains(RefusalDiagnostic(err), "next_stage is implement, not verify") {
+	if err == nil || store.RefusalCode(err) != store.RefusalVerifyNotNext || !strings.Contains(store.RefusalCauseText(err), "next_stage is implement, not verify") {
 		t.Fatalf("newer claim err=%v", err)
 	}
 }
@@ -857,7 +857,7 @@ func runAdvancedStageQueuedClaimRefusal(t *testing.T, x Fixture) {
 	_, err := ClaimWorkOrder(ctx, st, order.ID, core.WorkOrderClaim{
 		SessionID: "advanced-stage", ClientToken: "advanced-stage", ClaimantID: "worker", Lease: time.Minute,
 	})
-	if core.RefusalCodeOf(err) != core.OrderAdvancedReviewCode || !strings.Contains(RefusalDiagnostic(err), "has advanced to review") || refusalUnchanged(err) != core.RecoveryOpClaim.Unchanged() {
+	if err == nil || store.RefusalCode(err) != store.RefusalImplementationPassedReview || !strings.Contains(store.RefusalCauseText(err), "has advanced to review") {
 		t.Fatalf("claim error=%v", err)
 	}
 }
@@ -886,7 +886,7 @@ func runClaimPlanRevisionAfterListing(t *testing.T, x Fixture) {
 	_, err := ClaimWorkOrder(ctx, st, order.ID, core.WorkOrderClaim{
 		SessionID: "plan-revision-after-list", ClientToken: "plan-revision-after-list", ClaimantID: "worker", Lease: time.Minute,
 	})
-	if core.RefusalCodeOf(err) != core.PlanRevisionUnreadableCode || !strings.Contains(RefusalDiagnostic(err), "unreadable plan-revision request") || refusalUnchanged(err) != core.RecoveryOpClaim.Unchanged() {
+	if err == nil || store.RefusalCode(err) != store.RefusalPlanRevisionUnreadable || !strings.Contains(store.RefusalCauseText(err), "unreadable plan-revision request") {
 		t.Fatalf("claim error=%v", err)
 	}
 }

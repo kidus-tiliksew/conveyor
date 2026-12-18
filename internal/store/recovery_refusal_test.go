@@ -36,33 +36,33 @@ func TestWorkOrderRecoveryRefusalMessages(t *testing.T) {
 		diagnostic string
 	}{
 		{"terminal", core.Task{ID: "t", State: core.TaskClosed, NextStage: core.StageVerify}, verifyOrder, nil,
-			core.OrderTaskTerminalCode, "The task is already closed.", "work order o cannot be recovered after its task reached the terminal task state"},
+			RefusalTaskTerminal, "The task is already closed.", "work order o cannot be recovered after its task reached the terminal task state"},
 		{"approved", core.Task{ID: "t", State: core.TaskApproved}, implement, nil,
-			core.OrderTaskTerminalCode, "The task is approved and waits to merge.", "work order o cannot be recovered after its task reached the terminal task state"},
+			RefusalTaskTerminal, "The task is approved and waits to merge.", "work order o cannot be recovered after its task reached the terminal task state"},
 		{"merge gate", core.Task{ID: "t", State: core.TaskApproved}, review, nil,
-			core.OrderMergeGateCode, "The task has reached the merge gate.", "work order o cannot be recovered after its task reached the merge gate"},
+			RefusalMergeGateReached, "The task has reached the merge gate.", "work order o cannot be recovered after its task reached the merge gate"},
 		{"superseded", core.Task{ID: "t", State: core.TaskRunning, NextStage: core.StageSpec}, spec, []core.WorkOrder{spec, later},
-			core.OrderSupersededCode, "A newer work order took over this stage of the task.", "work order o was superseded by same-stage successor o2"},
+			RefusalOrderSuperseded, "A newer work order took over this stage of the task.", "work order o was superseded by same-stage successor o2"},
 		{"invalid stage", core.Task{ID: "t", State: core.TaskRunning}, core.WorkOrder{ID: "o", TaskID: "t", Stage: core.StageMerge, State: core.WorkOrderStale}, nil,
-			core.OrderInvalidStageCode, "This work order has a stage that Conveyor does not know.", "work order o cannot be recovered because stage merge is not a work-order stage"},
+			RefusalInvalidOrderStage, "This work order has a stage that Conveyor does not know.", "work order o cannot be recovered because stage merge is not a work-order stage"},
 		{"verify off", core.Task{ID: "t", State: core.TaskRunning, NextStage: core.StageVerify, ReviewedHeadSHA: "head"}, verifyOrder, nil,
-			core.VerifyDisabledCode, "The verify stage is off in the task's frozen policy.", "verify order o cannot be claimed: verify stage is off in task t's frozen policy"},
+			RefusalVerifyDisabled, "The verify stage is off in the task's frozen policy.", "verify order o cannot be claimed: verify stage is off in task t's frozen policy"},
 		{"verify stage changed", nextImplement, verifyOrder, nil,
-			core.VerifyStageChangedCode, "The task is no longer at the verify stage.", "verify order o cannot be claimed: task t next_stage is implement, not verify"},
+			RefusalVerifyNotNext, "The task is no longer at the verify stage.", "verify order o cannot be claimed: task t next_stage is implement, not verify"},
 		{"verify head missing", verifyOn, noHead, nil,
-			core.VerifyHeadMissingCode, "This verify order has no commit to verify.", "verify order o cannot be claimed: the order has no head"},
+			RefusalVerifyHeadMissing, "This verify order has no commit to verify.", "verify order o cannot be claimed: the order has no head"},
 		{"verify refresh head", refresh, verifyOrder, nil,
-			core.VerifyHeadMismatchCode, "This verify order is for a different commit than the new commits the task must verify.", "verify order o cannot be claimed: order head head differs from the verify head refresh (the refresh head, because approval_stale is set)"},
+			RefusalVerifyHeadChanged, "This verify order is for a different commit than the new commits the task must verify.", "verify order o cannot be claimed: order head head differs from the verify head refresh (the refresh head, because approval_stale is set)"},
 		{"plan passed", core.Task{ID: "t", State: core.TaskRunning, NextStage: core.StageImplement}, spec, nil,
-			core.OrderPlanPassedCode, "The task has moved past the plan stage.", "work order o cannot be recovered because task t has passed the plan gate"},
+			RefusalPlanGatePassed, "The task has moved past the plan stage.", "work order o cannot be recovered because task t has passed the plan gate"},
 		{"verify superseded", core.Task{ID: "t", State: core.TaskRunning, NextStage: core.StageReview}, core.WorkOrder{ID: "o", TaskID: "t", Stage: core.StageVerify, State: core.WorkOrderStale}, nil,
-			core.VerifyStageChangedCode, "The task is no longer at the verify stage.", "verify order o cannot be claimed: verify stage is off in task t's frozen policy"},
+			RefusalVerifyNotNext, "The task is no longer at the verify stage.", "verify order o cannot be claimed: verify stage is off in task t's frozen policy"},
 		{"advanced to review", core.Task{ID: "t", State: core.TaskRunning, NextStage: core.StageReview}, implement, nil,
-			core.OrderAdvancedReviewCode, "The task has moved on to review.", "work order o cannot be recovered because task t has advanced to review"},
+			RefusalImplementationPassedReview, "The task has moved on to review.", "work order o cannot be recovered because task t has advanced to review"},
 		{"advanced to verify", core.Task{ID: "t", State: core.TaskRunning, NextStage: core.StageVerify}, implement, nil,
-			core.OrderAdvancedVerifyCode, "The task has moved on to verify.", "work order o cannot be recovered because task t has advanced to verify"},
+			RefusalImplementationPassedVerify, "The task has moved on to verify.", "work order o cannot be recovered because task t has advanced to verify"},
 	}
-	ops := []core.RecoveryOperation{core.RecoveryOpClaim, core.RecoveryOpRecover, core.RecoveryOpRedispatch}
+	ops := []core.RecoveryOperation{core.RecoveryOpRecover, core.RecoveryOpRedispatch}
 	for _, tc := range cases {
 		for _, op := range ops {
 			t.Run(tc.name+"/"+string(op), func(t *testing.T) {
@@ -74,7 +74,7 @@ func TestWorkOrderRecoveryRefusalMessages(t *testing.T) {
 				if tc.name == "verify superseded" {
 					// A verify order with no verify stage meets the
 					// verify check first; the guard order is unchanged.
-					tc.code, tc.message = core.VerifyDisabledCode, "The verify stage is off in the task's frozen policy."
+					tc.code, tc.message = RefusalVerifyDisabled, "The verify stage is off in the task's frozen policy."
 				}
 				if refusal.Code != tc.code || err.Error() != tc.message || refusal.Message != tc.message {
 					t.Fatalf("code=%q message=%q, want %q %q", refusal.Code, err.Error(), tc.code, tc.message)
@@ -88,10 +88,21 @@ func TestWorkOrderRecoveryRefusalMessages(t *testing.T) {
 			})
 		}
 	}
-	// A claim states that it gave no claim, and a recovery states that it
-	// recovered nothing: neither names the other act.
-	if core.RecoveryOpClaim.Unchanged() == core.RecoveryOpRecover.Unchanged() || core.RecoveryOpClaim.Actor() != core.RefusalThisAgent || core.RecoveryOpRecover.Actor() != core.RefusalOperator {
-		t.Fatal("claim and recovery share one unchanged text or actor")
+	// A recovery states that it recovered nothing and a redispatch that it
+	// queued nothing; the claim keeps its own refusal (ClaimRecoveryRefusal),
+	// under the same code for the same cause.
+	if core.RecoveryOpRedispatch.Unchanged() == core.RecoveryOpRecover.Unchanged() || core.RecoveryOpRecover.Actor() != core.RefusalOperator {
+		t.Fatal("recovery and redispatch share one unchanged text")
+	}
+	for _, tc := range cases {
+		claim := ClaimRecoveryRefusal(tc.task, tc.order, tc.sibs)
+		recovery := WorkOrderRecoveryRefusal(tc.task, tc.order, tc.sibs)
+		if RefusalCode(claim) != core.RefusalCodeOf(recovery) || RefusalCauseText(claim) != RefusalCauseText(recovery) {
+			t.Fatalf("%s: claim %q (%v) and recovery %q (%v) differ", tc.name, RefusalCode(claim), claim, core.RefusalCodeOf(recovery), recovery)
+		}
+	}
+	if core.OrderPlanRevisionPendingCode != RefusalPlanRevisionPending || core.PlanRevisionUnreadableCode != RefusalPlanRevisionUnreadable {
+		t.Fatal("the plan revision codes have two spellings")
 	}
 	if err := WorkOrderRecoveryRefusal(verifyOn, verifyOrder, nil); err != nil {
 		t.Fatalf("eligible order refused: %v", err)
@@ -104,7 +115,7 @@ func TestWorkOrderRecoveryRefusalMessages(t *testing.T) {
 func TestWorkOrderPlanRevisionRefusalCodes(t *testing.T) {
 	task := core.Task{ID: "t", State: core.TaskAwaiting}
 	unreadable := []core.Event{{Kind: "task.state_changed", Payload: []byte("not json")}}
-	for _, op := range []core.RecoveryOperation{core.RecoveryOpClaim, core.RecoveryOpRecover} {
+	for _, op := range []core.RecoveryOperation{core.RecoveryOpRecover, core.RecoveryOpRedispatch} {
 		err := WorkOrderPlanRevisionRefusalFor(op, task, unreadable, "o")
 		var refusal *core.Refusal
 		if !errors.As(err, &refusal) || refusal.Code != core.PlanRevisionUnreadableCode || refusal.Message != core.PlanRevisionUnreadableMessage ||
@@ -112,7 +123,7 @@ func TestWorkOrderPlanRevisionRefusalCodes(t *testing.T) {
 			t.Fatalf("%s unreadable refusal = %+v", op, refusal)
 		}
 	}
-	pending := core.OrderPlanRevisionRefusal(errors.New("cause"), core.RecoveryOpClaim, "t", false)
+	pending := core.OrderPlanRevisionRefusal(errors.New("cause"), core.RecoveryOpRecover, "t", false)
 	if pending.Code != core.OrderPlanRevisionPendingCode || pending.NextStep.Actor != core.RefusalOperator || pending.NextStep.Command != "conveyor task status t" {
 		t.Fatalf("pending refusal = %+v", pending)
 	}
