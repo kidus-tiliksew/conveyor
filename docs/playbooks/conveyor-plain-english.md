@@ -282,6 +282,7 @@ in the same sentence.
 | drift | A difference between the repository and the confirmed corpus, for example after a merge outside Conveyor. |
 | evidence | A recorded result that shows what a check did and what it found. |
 | factory | One Conveyor installation: its server, its workspaces, and the people and agents that do its work. |
+| finding dispute | A gate where an operator adjudicates disputed review findings after an author escalates a rejected head. |
 | gate | A point where a task stops until an operator decides. |
 | implement | The stage in which an agent changes the code and opens a pull request. |
 | kit | A repository verification kit. It declares checks that the verify stage runs. |
@@ -293,9 +294,10 @@ in the same sentence.
 | reference document | An informative document, such as a product overview. It is never authority. |
 | requirement | A document of REQ-n and AC-n.m items that states what a customer can see the system do. |
 | review | The stage in which a reviewer agent reads the change and submits a verdict. |
+| review finding | A structured P1-P4 issue recorded on a review verdict, tracked until resolved or adjudicated. |
 | review seat | One reviewer place in a review round. Each seat has its own work order and session. |
 | session | One agent conversation in a harness. It claims work orders under its own session ID. |
-| stage | One step of a task: triage, plan, implement, verify, or review. |
+| stage | One step of a task: triage, plan, risk, implement, verify, or review. |
 | System Design document | A document that states the boundaries, surfaces, invariants, and failure behavior of one component or feature. |
 | task | One change to one repository. It moves through stages until it merges or closes. |
 | timeline text | The text that the task timeline shows, such as progress messages and verdict summaries. |
@@ -315,7 +317,7 @@ that the dashboard prints for each name.
 | `claiming` | Claiming | A new task before intake completes. |
 | `queued` | Queued, Waiting for an agent, Ready | A task or work order that waits for a session to claim its next work order. |
 | `running` | Running, Working | A task with a claimed work order, or a check that has started. |
-| `awaiting_human` | Awaiting human, Needs you, Plan gate, Merge gate | A task that waits for an operator decision at a gate. |
+| `awaiting_human` | Awaiting human, Needs you, Plan gate, Merge gate, Finding dispute | A task that waits for an operator decision at a gate. |
 | `approved` | Approved | A task that review approved. It waits for its merge. |
 | `merged` | Merged, Finished | A task whose pull request merged. The task is done. |
 | `closed` | Closed | A task that stopped without a merge. |
