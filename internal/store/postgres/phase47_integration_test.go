@@ -230,7 +230,7 @@ func TestPhase47PersistenceIntegration(t *testing.T) {
 	if _, err = storetest.For(st).ClaimWorkOrder(ctx, task.ID+"-implement", claim); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = storetest.For(st).ClaimWorkOrder(ctx, task.ID+"-review", claim); err == nil || !strings.Contains(err.Error(), "self-review forbidden") {
+	if _, err = storetest.For(st).ClaimWorkOrder(ctx, task.ID+"-review", claim); err == nil || store.RefusalCode(err) != store.RefusalReviewNotIndependent || !strings.Contains(store.RefusalCauseText(err), "self-review forbidden") {
 		t.Fatalf("self review error = %v", err)
 	}
 

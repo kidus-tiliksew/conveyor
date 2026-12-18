@@ -106,7 +106,7 @@ var cascadeTriggers = []cascadeTrigger{
 // missing connection, or an excluded stage, fails.
 func requireTriggerRefusal(t *testing.T, what string, err error, trigger cascadeTrigger) {
 	t.Helper()
-	if !errors.Is(err, store.ErrCompanionClaimRefused) || !strings.Contains(err.Error(), trigger.claimRefusal) {
+	if !errors.Is(err, store.ErrCompanionClaimRefused) || !strings.Contains(store.RefusalCauseText(err), trigger.claimRefusal) {
 		t.Fatalf("%s: err=%v, want ErrCompanionClaimRefused because %s", what, err, trigger.claimRefusal)
 	}
 }

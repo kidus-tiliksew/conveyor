@@ -325,8 +325,8 @@ func TestMCPAuthorityConflictReleaseNeedsNoProposal(t *testing.T) {
 		checkpoint map[string]any
 		want       string
 	}{
-		{"missing document", checkpoint("design-missing", 1, "Clause"), "does not exist in this workspace"},
-		{"nonpositive cited version", checkpoint(governanceDesignID, 0, "Clause"), "cited_version must be positive"},
+		{"missing document", checkpoint("design-missing", 1, "Clause"), "citation_document_unknown: "},
+		{"nonpositive cited version", checkpoint(governanceDesignID, 0, "Clause"), "citation_version_invalid: "},
 		{"no decision request", map[string]any{"class": core.WorkOrderCheckpointClassAuthorityConflict, "citations": []any{map[string]any{"document_id": governanceDesignID, "cited_version": 1}}}, "decision"},
 	} {
 		t.Run("refuses "+refusal.name, func(t *testing.T) {

@@ -421,24 +421,28 @@ func (m *memory) renewWorkerClaimLocked(ctx context.Context, taskLease taskops.T
 		((order.LastAttemptID != "" && order.LastAttemptID == claim.SessionID) ||
 			m.cancelledSessionMatchesLocked(order, claim.SessionID) ||
 			(order.WorkerID == claim.WorkerID && order.ClaimantID == claim.ClaimantID && order.SessionID == claim.SessionID)) {
-		return core.WorkOrder{}, ErrWorkOrderCancelled
+		return core.WorkOrder{}, OrderCancelledRefusal(OpRenew, order, ErrWorkOrderCancelled)
 	}
 	if ok {
 		for i := len(m.events[order.TaskID]) - 1; i >= 0; i-- {
 			if WorkOrderPreemptEventMatches(m.events[order.TaskID][i], workOrderID, claim.WorkerID, claim.SessionID) {
-				return core.WorkOrder{}, ErrWorkOrderPreempted
+				return core.WorkOrder{}, ClaimPreemptedRefusal(OpRenew, order, ErrWorkOrderPreempted)
 			}
 		}
 	}
 	if ok && deliberateCheckpointRelease(order) {
 		for i := len(m.events[order.TaskID]) - 1; i >= 0; i-- {
 			if ReleasedCheckpointClaimEventMatches(m.events[order.TaskID][i], order, claim) {
-				return core.WorkOrder{}, ErrWorkOrderReleasedAtCheckpoint
+				return core.WorkOrder{}, ReleasedAtCheckpointRefusal(OpRenew, order, ErrWorkOrderReleasedAtCheckpoint)
 			}
 		}
 	}
+	loss := ClaimLoss{Op: OpRenew, OrderID: workOrderID, SessionID: claim.SessionID, ClaimantID: claim.ClaimantID, WorkerID: claim.WorkerID, Now: now}
+	if ok {
+		loss.Order = &order
+	}
 	if !ok || order.WorkerID != claim.WorkerID || order.ClaimantID != claim.ClaimantID || order.SessionID == "" || order.SessionID != claim.SessionID {
-		return core.WorkOrder{}, ErrWorkOrderClaimLost
+		return core.WorkOrder{}, loss.Refusal()
 	}
 	// The caller is judged against the order read under m.mu, so a claim
 	// that another caller holds with the same session is never renewed
@@ -450,7 +454,7 @@ func (m *memory) renewWorkerClaimLocked(ctx context.Context, taskLease taskops.T
 		return order, nil
 	}
 	if order.State != core.WorkOrderClaimed {
-		return core.WorkOrder{}, ErrWorkOrderClaimLost
+		return core.WorkOrder{}, loss.Refusal()
 	}
 	if _, err := core.TransitionWorkOrder(order.State, core.WorkOrderCmdRenew); err != nil {
 		return core.WorkOrder{}, err
@@ -458,7 +462,7 @@ func (m *memory) renewWorkerClaimLocked(ctx context.Context, taskLease taskops.T
 	if order.CompanionID != "" {
 		task := m.tasks[order.TaskID]
 		if err := companion(CompanionRenewalSubject(task.Workspace, order, m.taskAssigneeLocked(order.TaskID))); err != nil {
-			return core.WorkOrder{}, err
+			return core.WorkOrder{}, CompanionRefusal(OpRenew, order, err)
 		}
 	}
 	expires := now.Add(lease)
@@ -490,17 +494,21 @@ func (m *memory) ReleaseWorkerClaimCommand(ctx context.Context, taskLease taskop
 		order = m.refreshWorkOrderLocked(ctx, order, now)
 	}
 	if ok && order.Stage == core.StageReview && m.reviewSeatAcceptedLocked(order) {
-		return core.WorkOrder{}, fmt.Errorf("accepted review seat %s is terminal", workOrderID)
+		return core.WorkOrder{}, ReviewVerdictRecordedRefusal(OpRelease, order, fmt.Errorf("accepted review seat %s is terminal", workOrderID))
 	}
 	if ok && order.State == core.WorkOrderCancelled &&
 		((order.LastAttemptID != "" && order.LastAttemptID == release.SessionID) ||
 			m.cancelledSessionMatchesLocked(order, release.SessionID) ||
 			(order.WorkerID == claim.WorkerID && order.SessionID == release.SessionID)) {
-		return core.WorkOrder{}, ErrWorkOrderCancelled
+		return core.WorkOrder{}, OrderCancelledRefusal(OpRelease, order, ErrWorkOrderCancelled)
 	}
 	if !ok || order.SessionID == "" || order.SessionID != release.SessionID || order.State != core.WorkOrderClaimed ||
 		!order.LeaseExpiresAt.After(now) || (!order.ExecutionDeadline.IsZero() && !order.ExecutionDeadline.After(now)) {
-		return core.WorkOrder{}, ErrWorkOrderClaimLost
+		loss := ClaimLoss{Op: OpRelease, OrderID: workOrderID, SessionID: release.SessionID, ClaimantID: claim.ClaimantID, WorkerID: claim.WorkerID, Now: now}
+		if ok {
+			loss.Order = &order
+		}
+		return core.WorkOrder{}, loss.Refusal()
 	}
 	if order.WorkerID != claim.WorkerID || order.ClaimantID != claim.ClaimantID {
 		return core.WorkOrder{}, ErrWorkOrderClaimUnauthorized
@@ -2211,13 +2219,13 @@ func (m *memory) claimWorkOrderLocked(ctx context.Context, lifecycleLease taskop
 	if strings.TrimSpace(claim.CompanionID) != "" {
 		task := m.tasks[order.TaskID]
 		if err := companion(CompanionClaimSubjectFor(task.Workspace, claim, order, assignee)); err != nil {
-			return core.WorkOrder{}, err
+			return core.WorkOrder{}, CompanionRefusal(OpClaim, order, err)
 		}
 	} else if err := MemberClaimRefusal(order.TaskID, assignee, claim.OwnerUserID, order.Stage); err != nil {
-		return core.WorkOrder{}, err
+		return core.WorkOrder{}, AssignedElsewhereRefusal(OpClaim, order, err)
 	}
 	if !core.ValidWorkOrderStage(order.Stage) {
-		return core.WorkOrder{}, fmt.Errorf("invalid work-order stage %s", order.Stage)
+		return core.WorkOrder{}, InvalidOrderStageRefusal(order, fmt.Errorf("invalid work-order stage %s", order.Stage))
 	}
 	var claimOrders []core.WorkOrder
 	for _, candidate := range m.workOrders {
@@ -2228,16 +2236,16 @@ func (m *memory) claimWorkOrderLocked(ctx context.Context, lifecycleLease taskop
 	// A stored stale order is a queued order the clock has not yet returned
 	// (component-work-orders invariant 5), so it meets the same refusals.
 	if order.State == core.WorkOrderQueued || order.State == core.WorkOrderStale {
-		if err := WorkOrderRecoveryRefusal(m.tasks[order.TaskID], order, claimOrders); err != nil {
+		if err := ClaimRecoveryRefusal(m.tasks[order.TaskID], order, claimOrders); err != nil {
 			return core.WorkOrder{}, err
 		}
-		if err := WorkOrderPlanRevisionRefusal(m.tasks[order.TaskID], m.events[order.TaskID], order.ID); err != nil {
+		if err := ClaimPlanRevisionRefusal(m.tasks[order.TaskID], m.events[order.TaskID], order); err != nil {
 			return core.WorkOrder{}, err
 		}
 	}
 	for _, other := range m.workOrders {
 		if core.ConflictingExecutorClaims(order, other) {
-			return core.WorkOrder{}, fmt.Errorf("conflicting claimed order %s", other.ID)
+			return core.WorkOrder{}, ActiveClaimConflictRefusal(order, other.Stage, fmt.Errorf("conflicting claimed order %s", other.ID))
 		}
 	}
 	now := time.Now().UTC()
@@ -2248,25 +2256,24 @@ func (m *memory) claimWorkOrderLocked(ctx context.Context, lifecycleLease taskop
 	}
 	order = m.refreshWorkOrderLocked(ctx, order, now)
 	if order.Stage == core.StageReview && m.reviewSeatAcceptedLocked(order) {
-		return core.WorkOrder{}, fmt.Errorf("accepted review seat %s is terminal and cannot be claimed", id)
+		return core.WorkOrder{}, ReviewVerdictRecordedRefusal(OpClaim, order, fmt.Errorf("accepted review seat %s is terminal and cannot be claimed", id))
 	}
-	if order.State == core.WorkOrderStale {
-		return core.WorkOrder{}, fmt.Errorf("%w: %s", ErrWorkOrderStale, id)
-	}
+	// refreshWorkOrderLocked has returned a stored stale order to queued, so
+	// no stale state reaches here (component-work-orders invariant 5).
 	if order.State == core.WorkOrderTimedOut {
-		return core.WorkOrder{}, fmt.Errorf("%w: %s", ErrWorkOrderTimedOut, id)
+		return core.WorkOrder{}, ExecutionDeadlineRefusal(OpClaim, order, fmt.Errorf("%w: %s", ErrWorkOrderTimedOut, id))
 	}
 	if order.State == core.WorkOrderClaimed && order.LeaseExpiresAt.After(now) {
 		return core.WorkOrder{}, WorkOrderAlreadyClaimed(order)
 	}
 	if order.State != core.WorkOrderQueued && order.State != core.WorkOrderClaimed {
-		return core.WorkOrder{}, fmt.Errorf("work order %s is not claimable", id)
+		return core.WorkOrder{}, OrderNotClaimableRefusal(order, fmt.Errorf("work order %s is not claimable", id))
 	}
 	if !order.ClaimableAt(now) {
 		if order.RetrySuppressed {
-			return core.WorkOrder{}, fmt.Errorf("work order %s automatic retry is suppressed; operator recovery is required", id)
+			return core.WorkOrder{}, ClaimStopRefusal(order, fmt.Errorf("work order %s automatic retry is suppressed; operator recovery is required", id))
 		}
-		return core.WorkOrder{}, fmt.Errorf("work order %s is in retry backoff until %s", id, order.NextRetryAt.Format(time.RFC3339Nano))
+		return core.WorkOrder{}, RetryBackoffRefusal(order, fmt.Errorf("work order %s is in retry backoff until %s", id, order.NextRetryAt.Format(time.RFC3339Nano)))
 	}
 	if order.Stage == core.StageImplement || order.Stage == core.StageVerify {
 		var blockingTaskIDs []string
@@ -2277,7 +2284,7 @@ func (m *memory) claimWorkOrderLocked(ctx context.Context, lifecycleLease taskop
 		}
 		if len(blockingTaskIDs) > 0 {
 			sort.Strings(blockingTaskIDs)
-			return core.WorkOrder{}, fmt.Errorf("task %s is blocked by unmerged dependencies: %s", order.TaskID, strings.Join(blockingTaskIDs, ", "))
+			return core.WorkOrder{}, DependenciesUnmergedRefusal(order, fmt.Errorf("task %s is blocked by unmerged dependencies: %s", order.TaskID, strings.Join(blockingTaskIDs, ", ")))
 		}
 	}
 	if order.Stage == core.StageReview || order.Stage == core.StageVerify {
@@ -2296,7 +2303,7 @@ func (m *memory) claimWorkOrderLocked(ctx context.Context, lifecycleLease taskop
 			if candidate.ID != order.ID && candidate.TaskID == order.TaskID &&
 				(candidate.Stage == core.StageImplement || (candidate.Stage == core.StageReview && candidate.ReviewRound == order.ReviewRound)) &&
 				((claim.SessionID != "" && candidate.SessionID == claim.SessionID) || (claim.ClientToken != "" && candidate.ClientTokenHash == tokenHash(claim.ClientToken))) {
-				return core.WorkOrder{}, fmt.Errorf("self-review forbidden: review session independence requires a fresh session and client token")
+				return core.WorkOrder{}, ReviewNotIndependentRefusal(order, fmt.Errorf("self-review forbidden: review session independence requires a fresh session and client token"))
 			}
 		}
 		for _, event := range m.events[order.TaskID] {
@@ -2307,11 +2314,11 @@ func (m *memory) claimWorkOrderLocked(ctx context.Context, lifecycleLease taskop
 			if json.Unmarshal(event.Payload, &prior) == nil && prior.ID != order.ID &&
 				(prior.Stage == core.StageImplement || (prior.Stage == core.StageReview && prior.ReviewRound == order.ReviewRound)) &&
 				claim.SessionID != "" && prior.SessionID == claim.SessionID {
-				return core.WorkOrder{}, fmt.Errorf("self-review forbidden: review session independence requires a session not used by another seat or the implementer")
+				return core.WorkOrder{}, ReviewNotIndependentRefusal(order, fmt.Errorf("self-review forbidden: review session independence requires a session not used by another seat or the implementer"))
 			}
 		}
 		if err := ReviewSeatModelRefusal(m.tasks[order.TaskID], order, claim.Model, claimOrders, now); err != nil {
-			return core.WorkOrder{}, err
+			return core.WorkOrder{}, ReviewSeatModelClaimRefusal(order, claim.Model, err)
 		}
 		order.ModelEnforcement = "self-reported"
 	}
@@ -2320,14 +2327,14 @@ func (m *memory) claimWorkOrderLocked(ctx context.Context, lifecycleLease taskop
 	// component-work-orders invariant 63). The refusal writes nothing.
 	tokenHistoryGaps, err := m.riskClaimCheckLocked(ctx, order, claim)
 	if err != nil {
-		return core.WorkOrder{}, err
+		return core.WorkOrder{}, RiskNotIndependentRefusal(order, err)
 	}
 	if !order.ExecutionStartedAt.IsZero() && order.ExecutionDeadline.IsZero() && claim.ExecutionTimeout > 0 {
 		order.ExecutionDeadline = order.ExecutionStartedAt.Add(claim.ExecutionTimeout)
 		m.workOrders[id] = order
 		order = m.refreshWorkOrderLocked(ctx, order, now)
 		if order.State == core.WorkOrderTimedOut {
-			return core.WorkOrder{}, fmt.Errorf("%w: %s", ErrWorkOrderTimedOut, id)
+			return core.WorkOrder{}, ExecutionDeadlineRefusal(OpClaim, order, fmt.Errorf("%w: %s", ErrWorkOrderTimedOut, id))
 		}
 	}
 	lease := claim.Lease

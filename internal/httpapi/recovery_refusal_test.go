@@ -62,7 +62,7 @@ func TestRecoverRefusesUnclaimableVerify(t *testing.T) {
 		"workspace_id": "demo", "work_order_id": order.ID, "session_id": "mcp-claim",
 		"client_token": "mcp-claim", "agent": "test", "model": "test",
 	})
-	if mcpErr == nil || mcpErr.Error() != want {
+	if mcpErr == nil || store.RefusalCode(mcpErr) != store.RefusalVerifyNotNext || store.RefusalCauseText(mcpErr) != want {
 		t.Fatalf("mcp claim err=%v want %q", mcpErr, want)
 	}
 	if _, err := taskops.ExecuteWorkOrder(ctx, st, task.ID, core.WorkOrderCmdMarkStale, func(lease taskops.TaskLease) (int, error) {

@@ -40,14 +40,14 @@ func TestReleaseCheckpointDecisionValidationAndCitations(t *testing.T) {
 	}
 
 	release := core.WorkOrderRelease{SessionID: claim.SessionID, Reason: core.WorkOrderReleaseReasonOperatorCheckpointReached, Cause: core.WorkOrderReleaseCauseOperatorAction, Outcome: core.WorkOrderOutcomeReleased}
-	if _, err = service.ReleaseClaim(ctx, claim, job.ID, release); err == nil || !strings.Contains(err.Error(), "checkpoint.decision_request is required") {
+	if _, err = service.ReleaseClaim(ctx, claim, job.ID, release); err == nil || store.RefusalCode(err) != store.RefusalCheckpointRequestRequired || !strings.Contains(store.RefusalCauseText(err), "checkpoint.decision_request is required") {
 		t.Fatalf("missing decision request error=%v", err)
 	}
 	if order, getErr := st.GetWorkOrder(ctx, job.ID); getErr != nil || order.State != core.WorkOrderClaimed {
 		t.Fatalf("missing request mutated order=%+v err=%v", order, getErr)
 	}
 	release.Checkpoint = &core.WorkOrderCheckpoint{DecisionRequest: "Resolve the cited conflict.", Class: core.WorkOrderCheckpointClassAuthorityConflict, Citations: []core.WorkOrderAuthorityConflictCitation{{DocumentID: "missing-document", CitedVersion: 1}}}
-	if _, err = service.ReleaseClaim(ctx, claim, job.ID, release); err == nil || !strings.Contains(err.Error(), "does not exist in this workspace") {
+	if _, err = service.ReleaseClaim(ctx, claim, job.ID, release); err == nil || store.RefusalCode(err) != store.RefusalCitationDocumentUnknown || !strings.Contains(store.RefusalCauseText(err), "does not exist in this workspace") {
 		t.Fatalf("unknown document error=%v", err)
 	}
 	if order, getErr := st.GetWorkOrder(ctx, job.ID); getErr != nil || order.State != core.WorkOrderClaimed {
@@ -116,7 +116,7 @@ func TestReleaseCheckpointKeepsCodeFormattedHeadingCitations(t *testing.T) {
 
 	release := core.WorkOrderRelease{SessionID: claim.SessionID, Reason: core.WorkOrderReleaseReasonOperatorCheckpointReached, Cause: core.WorkOrderReleaseCauseOperatorAction, Outcome: core.WorkOrderOutcomeReleased,
 		Checkpoint: &core.WorkOrderCheckpoint{DecisionRequest: strings.Repeat("é", core.WorkOrderDecisionRequestLimit+1)}}
-	if _, err = service.ReleaseClaim(ctx, claim, job.ID, release); err == nil || err.Error() != "checkpoint.decision_request exceeds 1024 Unicode characters (runes)" {
+	if _, err = service.ReleaseClaim(ctx, claim, job.ID, release); err == nil || store.RefusalCode(err) != store.RefusalCheckpointRequestTooLong || store.RefusalCauseText(err) != "checkpoint.decision_request exceeds 1024 Unicode characters (runes)" {
 		t.Fatalf("over-limit decision request error=%v", err)
 	}
 	release.Checkpoint = &core.WorkOrderCheckpoint{DecisionRequest: strings.Repeat("é", core.WorkOrderDecisionRequestLimit), Class: core.WorkOrderCheckpointClassAuthorityConflict, Citations: []core.WorkOrderAuthorityConflictCitation{

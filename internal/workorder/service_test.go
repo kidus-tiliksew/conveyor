@@ -2720,7 +2720,7 @@ func TestExpiredAttemptRequiresRecoveryAndStartsFreshExecutionWindow(t *testing.
 	if err = storetest.For(st).UpdateWorkOrder(ctx, claimed); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = service.Claim(ctx, order.ID, core.WorkOrderClaim{SessionID: "second", ClientToken: "second-token", ClaimantID: "agent", Agent: "codex", Model: "gpt", Lease: 30 * time.Minute}); err == nil || !strings.Contains(err.Error(), "operator recovery") {
+	if _, err = service.Claim(ctx, order.ID, core.WorkOrderClaim{SessionID: "second", ClientToken: "second-token", ClaimantID: "agent", Agent: "codex", Model: "gpt", Lease: 30 * time.Minute}); err == nil || store.RefusalCode(err) != store.RefusalLegacyLeaseWait {
 		t.Fatalf("claim after expiry error = %v", err)
 	}
 	expired, err := st.GetWorkOrder(ctx, order.ID)
@@ -3165,7 +3165,9 @@ func TestClaimRejectsEmptyClaimantIdentity(t *testing.T) {
 		_, err := service.Claim(ctx, order.ID, core.WorkOrderClaim{
 			SessionID: "session", ClientToken: "token", ClaimantID: claimantID, Agent: "codex", Model: "gpt",
 		})
-		if err == nil || !strings.Contains(err.Error(), "claimant_id is required") {
+		// The claimant comes from the credential; the refusal never asks for
+		// the ignored claimant_id argument (req-refusal-next-step AC-1.1).
+		if err == nil || store.RefusalCode(err) != store.RefusalClaimantIdentityMissing || strings.Contains(err.Error(), "claimant_id is required") {
 			t.Fatalf("claimant_id %q error = %v", claimantID, err)
 		}
 	}
@@ -3696,7 +3698,7 @@ func TestWarmSessionBounceClaimsNextOrderReusesPRAndCannotSelfReview(t *testing.
 	if secondReview.ID == "" {
 		t.Fatalf("second review order missing: %+v", orders)
 	}
-	if _, err = service.Claim(ctx, secondReview.ID, core.WorkOrderClaim{SessionID: implementSession, ClientToken: implementToken, ClaimantID: "implementer", OwnerUserID: "usr-loop", Agent: "codex", Model: "reviewer", Lease: time.Minute}); err == nil || !strings.Contains(err.Error(), "self-review forbidden") {
+	if _, err = service.Claim(ctx, secondReview.ID, core.WorkOrderClaim{SessionID: implementSession, ClientToken: implementToken, ClaimantID: "implementer", OwnerUserID: "usr-loop", Agent: "codex", Model: "reviewer", Lease: time.Minute}); err == nil || store.RefusalCode(err) != store.RefusalReviewNotIndependent || !strings.Contains(store.RefusalCauseText(err), "self-review forbidden") {
 		t.Fatalf("self-review error = %v", err)
 	}
 }

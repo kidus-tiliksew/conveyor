@@ -80,7 +80,7 @@ func TestBlueprintMaterializationDependencyClaimsAndParentClose(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = taskops.New(st).ClaimWorkOrder(ctx, order.TaskID, order.ID, core.WorkOrderClaim{SessionID: "blocked", ClientToken: "secret"}); err == nil || !strings.Contains(err.Error(), bySub["SUB-1"].ID) {
+	if _, err = taskops.New(st).ClaimWorkOrder(ctx, order.TaskID, order.ID, core.WorkOrderClaim{SessionID: "blocked", ClientToken: "secret"}); err == nil || RefusalCode(err) != RefusalDependenciesUnmerged || !strings.Contains(RefusalCauseText(err), bySub["SUB-1"].ID) {
 		t.Fatalf("blocked claim error=%v", err)
 	}
 	transitionTaskToMerged(t, ctx, st, bySub["SUB-1"].ID)

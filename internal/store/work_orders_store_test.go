@@ -343,7 +343,7 @@ func TestMemoryWorkOrderRejectsSelfReview(t *testing.T) {
 	if _, err := storetestFor(st).ClaimWorkOrder(ctx, "implement", claim); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := storetestFor(st).ClaimWorkOrder(ctx, "review", claim); err == nil || !strings.Contains(err.Error(), "self-review forbidden") {
+	if _, err := storetestFor(st).ClaimWorkOrder(ctx, "review", claim); err == nil || RefusalCode(err) != RefusalReviewNotIndependent || !strings.Contains(RefusalCauseText(err), "self-review forbidden") {
 		t.Fatalf("self review error=%v", err)
 	}
 	claim.SessionID = "session-b"
@@ -514,7 +514,7 @@ func TestMemoryWorkerFailureBackoffSuppressionAndRecovery(t *testing.T) {
 			if released.RetrySuppressed || released.AutomaticRetryCount != attempt+1 || released.NextRetryAt.Sub(released.LastFailureAt) != wantDelays[attempt] {
 				t.Fatalf("release %d retry state: %+v", attempt, released)
 			}
-			if _, claimErr := storetestFor(st).ClaimWorkOrder(ctx, job.ID, core.WorkOrderClaim{SessionID: "too-soon", ClientToken: "too-soon"}); claimErr == nil || !strings.Contains(claimErr.Error(), "backoff") {
+			if _, claimErr := storetestFor(st).ClaimWorkOrder(ctx, job.ID, core.WorkOrderClaim{SessionID: "too-soon", ClientToken: "too-soon"}); claimErr == nil || RefusalCode(claimErr) != RefusalRetryBackoff || !strings.Contains(RefusalCauseText(claimErr), "backoff") {
 				t.Fatalf("release %d immediate claim error=%v", attempt, claimErr)
 			}
 			released.NextRetryAt = time.Now().Add(-time.Millisecond)

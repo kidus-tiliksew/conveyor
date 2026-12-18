@@ -87,7 +87,7 @@ func (s *Store) RenewWorkerClaimCommand(ctx context.Context, lease taskops.TaskL
 				// at the time the checks finished.
 				now = time.Now().UTC()
 				if !claimAlive(o, c, now) {
-					return store.ErrWorkOrderClaimLost
+					return store.ClaimLoss{Op: store.OpRenew, OrderID: id, Order: &o, SessionID: c.SessionID, ClaimantID: c.ClaimantID, WorkerID: c.WorkerID, Now: now}.Refusal()
 				}
 			}
 			expires := now.Add(duration).Truncate(time.Microsecond)
@@ -108,7 +108,7 @@ func (s *Store) RenewWorkerClaimCommand(ctx context.Context, lease taskops.TaskL
 				return err
 			}
 			if (o.LastAttemptID != "" && o.LastAttemptID == c.SessionID) || match || claimMatches(o, c) {
-				return store.ErrWorkOrderCancelled
+				return store.OrderCancelledRefusal(store.OpRenew, o, store.ErrWorkOrderCancelled)
 			}
 		}
 		if claimMatches(o, c) && (o.State == core.WorkOrderSubmitted || o.State == core.WorkOrderCompleted) {
@@ -136,7 +136,7 @@ func (s *Store) RenewWorkerClaimCommand(ctx context.Context, lease taskops.TaskL
 					return err
 				}
 				if previous.ID == id && previous.AttemptID == o.LastAttemptID && previous.SessionID == c.SessionID && previous.ClaimantID == c.ClaimantID && ((c.WorkerID != "" && previous.WorkerID == c.WorkerID) || (c.WorkerID == "" && core.IsTaskRunClaimantID(c.ClaimantID) && previous.WorkerID == "")) {
-					return store.ErrWorkOrderReleasedAtCheckpoint
+					return store.ReleasedAtCheckpointRefusal(store.OpRenew, o, store.ErrWorkOrderReleasedAtCheckpoint)
 				}
 			}
 		}
@@ -145,9 +145,9 @@ func (s *Store) RenewWorkerClaimCommand(ctx context.Context, lease taskops.TaskL
 			return err
 		}
 		if preempted {
-			return store.ErrWorkOrderPreempted
+			return store.ClaimPreemptedRefusal(store.OpRenew, o, store.ErrWorkOrderPreempted)
 		}
-		return store.ErrWorkOrderClaimLost
+		return store.ClaimLoss{Op: store.OpRenew, OrderID: id, Order: &o, SessionID: c.SessionID, ClaimantID: c.ClaimantID, WorkerID: c.WorkerID, Now: now}.Refusal()
 	})
 	return result, err
 }
@@ -165,7 +165,7 @@ func (s *Store) ReleaseWorkerClaimCommand(ctx context.Context, taskLease taskops
 				return err
 			}
 			if accepted {
-				return fmt.Errorf("accepted review seat %s is terminal", id)
+				return store.ReviewVerdictRecordedRefusal(store.OpRelease, current, fmt.Errorf("accepted review seat %s is terminal", id))
 			}
 		}
 		if current.State == core.WorkOrderCancelled {
@@ -174,29 +174,30 @@ func (s *Store) ReleaseWorkerClaimCommand(ctx context.Context, taskLease taskops
 				return err
 			}
 			if (current.LastAttemptID != "" && current.LastAttemptID == release.SessionID) || matches || (current.WorkerID == claim.WorkerID && current.SessionID == release.SessionID) {
-				return store.ErrWorkOrderCancelled
+				return store.OrderCancelledRefusal(store.OpRelease, current, store.ErrWorkOrderCancelled)
 			}
 		}
+		now := time.Now().UTC()
+		loss := store.ClaimLoss{Op: store.OpRelease, OrderID: id, Order: &current, SessionID: release.SessionID, ClaimantID: claim.ClaimantID, WorkerID: claim.WorkerID, Now: now}
 		if current.SessionID == "" || current.SessionID != release.SessionID || current.State != core.WorkOrderClaimed {
-			return store.ErrWorkOrderClaimLost
+			return loss.Refusal()
 		}
 		if _, err := core.TransitionWorkOrder(current.State, core.WorkOrderCmdRelease); err != nil {
 			return err
 		}
-		now := time.Now().UTC()
 		var err error
 		if !current.ExecutionDeadline.IsZero() && !current.ExecutionDeadline.After(now) {
 			if _, err = s.transitionWorkOrderTx(ctx, tx, current, core.WorkOrderCmdTimeout, "work_order.timed_out", now); err != nil {
 				return err
 			}
-			lifecycleErr = store.ErrWorkOrderClaimLost
+			lifecycleErr = loss.Refusal()
 			return nil
 		}
 		if !current.LeaseExpiresAt.After(now) {
 			if _, err = s.expireWorkOrderClaimTx(ctx, tx, current, now); err != nil {
 				return err
 			}
-			lifecycleErr = store.ErrWorkOrderClaimLost
+			lifecycleErr = loss.Refusal()
 			return nil
 		}
 		if current.WorkerID != claim.WorkerID || current.ClaimantID != claim.ClaimantID {

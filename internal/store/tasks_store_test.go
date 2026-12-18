@@ -79,7 +79,7 @@ func TestMemoryDependencyOutcomesUnlinkAndQueueClock(t *testing.T) {
 	}
 	if _, err := storetestFor(st).ClaimWorkOrder(ctx, dependent.ID+"-implement", core.WorkOrderClaim{
 		SessionID: "implement-session", ClientToken: "implement-token", Lease: time.Minute, ExecutionTimeout: time.Hour,
-	}); err == nil || !strings.Contains(err.Error(), dependency.ID) {
+	}); err == nil || RefusalCode(err) != RefusalDependenciesUnmerged || !strings.Contains(RefusalCauseText(err), dependency.ID) {
 		t.Fatalf("blocked implement claim error=%v", err)
 	}
 

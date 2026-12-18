@@ -620,7 +620,7 @@ func runFailFastDistinctModelRefusal(t *testing.T, x Fixture) {
 	requireOK(t, claim(orders[0], "claude-sonnet-5-5"))
 	before := ffSnapshot(t, x, task.ID)
 	err := claim(orders[1], "  Claude-Sonnet-5-5\t")
-	if !errors.Is(err, store.ErrReviewSeatModelNotDistinct) || !strings.Contains(err.Error(), "claude-sonnet-5-5") {
+	if !errors.Is(err, store.ErrReviewSeatModelNotDistinct) || store.RefusalCode(err) != store.RefusalReviewSeatModelNotDistinct || !strings.Contains(store.RefusalCauseText(err), "claude-sonnet-5-5") {
 		t.Fatalf("repeated model claim err=%v", err)
 	}
 	ffRequireUnchanged(t, "refused claim", ffSnapshot(t, x, task.ID), before)

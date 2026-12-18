@@ -258,6 +258,12 @@ func WorkOrderRecoveryRefusal(task core.Task, order core.WorkOrder, taskOrders [
 }
 
 func workOrderRecoveryRefusal(task core.Task, order core.WorkOrder, taskOrders []core.WorkOrder) error {
+	return workOrderRecoveryCause(task, order, taskOrders).err
+}
+
+// workOrderRecoveryCause is the shared predicate with the claim code of the
+// branch that refused. Only ClaimRecoveryRefusal reads the code.
+func workOrderRecoveryCause(task core.Task, order core.WorkOrder, taskOrders []core.WorkOrder) recoveryRefusalCause {
 	laterThanTarget := func(candidate core.WorkOrder) bool {
 		return candidate.CreatedAt.After(order.CreatedAt) || candidate.CreatedAt.Equal(order.CreatedAt) && candidate.ID > order.ID
 	}
@@ -270,7 +276,7 @@ func workOrderRecoveryRefusal(task core.Task, order core.WorkOrder, taskOrders [
 				continue
 			}
 			if laterThanTarget(candidate) {
-				return fmt.Errorf("work order %s was superseded by same-stage successor %s", order.ID, candidate.ID)
+				return recoveryRefusalCause{RefusalOrderSuperseded, fmt.Errorf("work order %s was superseded by same-stage successor %s", order.ID, candidate.ID)}
 			}
 		}
 	}
@@ -296,38 +302,52 @@ func workOrderRecoveryRefusal(task core.Task, order core.WorkOrder, taskOrders [
 	}
 	if (task.State == core.TaskApproved || task.State == core.TaskMerged || task.State == core.TaskClosed) &&
 		(order.State != core.WorkOrderQueued || strings.TrimSpace(order.LastAttemptOutcome) != "") {
-		gate := "terminal task state"
+		gate, code := "terminal task state", RefusalTaskTerminal
 		if order.Stage == core.StageReview {
-			gate = "merge gate"
+			gate, code = "merge gate", RefusalMergeGateReached
 		}
-		return fmt.Errorf("work order %s cannot be recovered after its task reached the %s", order.ID, gate)
+		return recoveryRefusalCause{code, fmt.Errorf("work order %s cannot be recovered after its task reached the %s", order.ID, gate)}
 	}
 	if !core.ValidWorkOrderStage(order.Stage) {
-		return fmt.Errorf("work order %s cannot be recovered because stage %s is not a work-order stage", order.ID, order.Stage)
+		return recoveryRefusalCause{RefusalInvalidOrderStage, fmt.Errorf("work order %s cannot be recovered because stage %s is not a work-order stage", order.ID, order.Stage)}
 	}
 	if err := core.ValidateVerifyDispatch(task, order); err != nil {
-		return err
+		return recoveryRefusalCause{verifyDispatchCode(task, order), err}
 	}
 	switch order.Stage {
 	case core.StageSpec:
 		if pastStage(core.StageSpec) || task.NextStage == core.StageImplement || task.NextStage == core.StageVerify || task.NextStage == core.StageReview ||
 			task.RecoveryStage == core.StageImplement || task.RecoveryStage == core.StageVerify || task.RecoveryStage == core.StageReview {
-			return fmt.Errorf("work order %s cannot be recovered because task %s has passed the plan gate", order.ID, task.ID)
+			return recoveryRefusalCause{RefusalPlanGatePassed, fmt.Errorf("work order %s cannot be recovered because task %s has passed the plan gate", order.ID, task.ID)}
 		}
 	case core.StageVerify:
 		if pastStage(core.StageVerify) || task.NextStage == core.StageReview || task.RecoveryStage == core.StageReview {
-			return fmt.Errorf("verify work order %s is superseded", order.ID)
+			return recoveryRefusalCause{RefusalVerifySuperseded, fmt.Errorf("verify work order %s is superseded", order.ID)}
 		}
 	case core.StageImplement:
 		if pastStage(core.StageImplement) || task.NextStage == core.StageVerify || task.NextStage == core.StageReview || task.RecoveryStage == core.StageVerify || task.RecoveryStage == core.StageReview {
-			reached := "review"
+			reached, code := "review", RefusalImplementationPassedReview
 			if !pastStage(core.StageImplement) && task.NextStage != core.StageReview && task.RecoveryStage != core.StageReview {
-				reached = "verify"
+				reached, code = "verify", RefusalImplementationPassedVerify
 			}
-			return fmt.Errorf("work order %s cannot be recovered because task %s has advanced to %s", order.ID, task.ID, reached)
+			return recoveryRefusalCause{code, fmt.Errorf("work order %s cannot be recovered because task %s has advanced to %s", order.ID, task.ID, reached)}
 		}
 	}
-	return nil
+	return recoveryRefusalCause{}
+}
+
+// verifyDispatchCode names the ValidateVerifyDispatch branch that refused,
+// with the same order of checks.
+func verifyDispatchCode(task core.Task, order core.WorkOrder) string {
+	switch {
+	case !task.SetupContract.VerifyStage:
+		return RefusalVerifyDisabled
+	case task.NextStage != core.StageVerify:
+		return RefusalVerifyNotNext
+	case order.HeadSHA == "":
+		return RefusalVerifyHeadMissing
+	}
+	return RefusalVerifyHeadChanged
 }
 
 // PlanRevisionRequest is the readable work_order.plan_revision_requested
