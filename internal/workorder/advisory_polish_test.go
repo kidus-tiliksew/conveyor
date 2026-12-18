@@ -22,18 +22,20 @@ import (
 )
 
 type polishFixture struct {
-	ctx        context.Context
-	memory     store.Store
-	st         store.Store
-	task       core.Task
-	cfg        *config.Config
-	dispatcher *dispatch.Dispatcher
-	service    *Service
-	head       string
-	base       string
-	diffText   string
-	diffErr    error
-	session    int
+	ctx         context.Context
+	memory      store.Store
+	st          store.Store
+	task        core.Task
+	cfg         *config.Config
+	dispatcher  *dispatch.Dispatcher
+	service     *Service
+	head        string
+	base        string
+	diffText    string
+	diffErr     error
+	ancestry    githubtrigger.CompareAncestryResult
+	ancestryErr error
+	session     int
 }
 
 func newPolishFixture(t *testing.T, contract config.PolicyContract) *polishFixture {
@@ -49,6 +51,9 @@ func newPolishFixture(t *testing.T, contract config.PolicyContract) *polishFixtu
 		st:     memory,
 		head:   head,
 		base:   base,
+		ancestry: githubtrigger.CompareAncestryResult{
+			Status: "ahead",
+		},
 	}
 	f.task = core.Task{
 		ID:              "polish-task",
@@ -114,6 +119,9 @@ func newPolishFixture(t *testing.T, contract config.PolicyContract) *polishFixtu
 				return "", f.diffErr
 			}
 			return f.diffText, nil
+		},
+		SubmissionAncestry: func(_ context.Context, _, _, _ string) (githubtrigger.CompareAncestryResult, error) {
+			return f.ancestry, f.ancestryErr
 		},
 	}
 	prepareSubmissionTest(f.service)
@@ -348,6 +356,9 @@ func TestAdvisoryPolishMergeApprovalAndRiskHold(t *testing.T) {
 			ReconcileSubmissionPR: func(context.Context, string, githubtrigger.SubmissionPullRequest, string) error { return nil },
 			SubmissionChangedPaths: func(context.Context, *config.Config, core.Task) ([]string, error) {
 				return []string{"internal/foo.go"}, nil
+			},
+			SubmissionAncestry: func(context.Context, string, string, string) (githubtrigger.CompareAncestryResult, error) {
+				return githubtrigger.CompareAncestryResult{Status: "ahead"}, nil
 			},
 		}
 		prepareSubmissionTest(f.service)
@@ -664,4 +675,288 @@ func TestAdvisoryPolishWithVerifyStage(t *testing.T) {
 
 	t.Run("succeeded", func(t *testing.T) { runVerifyCase(t, "succeeded") })
 	t.Run("feedback", func(t *testing.T) { runVerifyCase(t, "feedback") })
+}
+
+func TestAdvisoryPolishNonAncestorHeadFallsBackToFullReview(t *testing.T) {
+	cases := []struct {
+		name        string
+		ancestry    githubtrigger.CompareAncestryResult
+		ancestryErr error
+	}{
+		{
+			name:     "diverged_head",
+			ancestry: githubtrigger.CompareAncestryResult{Status: "diverged", AheadBy: 1, BehindBy: 1},
+		},
+		{
+			name:        "ancestry_error",
+			ancestryErr: errors.New("github unavailable"),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			contract := config.PolicyContract{
+				MaxBounces: 5, Review: config.ReviewPanel{Seats: make([]config.ReviewSeat, 1)},
+				StageTimeouts:            config.PolicyStageTimeouts{Review: "1h", Implement: "1h"},
+				LaterRoundReview:         config.LaterRoundReviewDelta,
+				AdvisoryPolishSkipReview: true, AdvisoryPolishMaxLines: 50,
+			}
+			f := newPolishFixture(t, contract)
+			finding := f.settleRound1ApproveWithAdvisory(t, "internal/foo.go:10")
+			claimed := f.dispatchAndClaimPolishOrder(t)
+			polishedHead := strings.Repeat("e", 40)
+			f.head = polishedHead
+			f.diffText = "diff --git a/internal/foo.go b/internal/foo.go\n--- a/internal/foo.go\n+++ b/internal/foo.go\n@@ -1,1 +1,1 @@\n-a\n+b\n"
+			f.ancestry = tc.ancestry
+			f.ancestryErr = tc.ancestryErr
+
+			res, err := f.service.SubmitForReviewWithOptions(f.ctx, claimed.ID, claimed.SessionID, polishedHead, SubmissionOptions{
+				FindingDispositions: []core.FindingDisposition{{
+					FindingID: finding.FindingID,
+					Status:    core.FindingDispositionFixed,
+					CommitSHA: polishedHead,
+					Evidence:  "rewrote branch",
+				}},
+			})
+			if err != nil {
+				t.Fatalf("SubmitForReviewWithOptions failed: %v", err)
+			}
+			if fallback, _ := res["advisory_polish_fallback_delta"].(bool); !fallback {
+				t.Fatalf("expected fallback to review, got %+v", res)
+			}
+			if reason, _ := res["advisory_polish_fallback_reason"].(string); reason != "non_ancestor_head" {
+				t.Fatalf("reason=%q, want non_ancestor_head", reason)
+			}
+			if err := f.dispatcher.DispatchNow(f.ctx, f.task.ID); err != nil {
+				t.Fatal(err)
+			}
+			orders, _ := f.memory.ListWorkOrdersForTasks(f.ctx, []string{f.task.ID})
+			var r2 core.WorkOrder
+			for _, o := range orders {
+				if o.Stage == core.StageReview && o.ReviewRound == 2 {
+					r2 = o
+				}
+			}
+			if r2.ReviewScope == store.ReviewScopeDelta || r2.BaselineSHA != f.base {
+				t.Fatalf("expected full review round 2 from base %s, got scope=%q baseline=%s", f.base, r2.ReviewScope, r2.BaselineSHA)
+			}
+		})
+	}
+}
+
+func TestParseUnifiedDiffScopeHunkTracking(t *testing.T) {
+	diff := strings.Join([]string{
+		"diff --git a/internal/foo.go b/internal/foo.go",
+		"--- a/internal/foo.go",
+		"+++ b/internal/foo.go",
+		"@@ -1,2 +1,5 @@",
+		" keep",
+		"--- removed-marker",
+		"+++ added-marker",
+		"+added-1",
+		"+added-2",
+		"+added-3",
+	}, "\n") + "\n"
+	paths, totalLines, binary := parseUnifiedDiffScope(diff)
+	if binary {
+		t.Fatal("expected binary=false")
+	}
+	if len(paths) != 1 || paths[0] != "internal/foo.go" {
+		t.Fatalf("paths=%v, want [internal/foo.go]", paths)
+	}
+	// 1 removed line ("--- removed-marker") + 4 added lines ("+++ added-marker", "+added-1..3") = 5
+	if totalLines != 5 {
+		t.Fatalf("totalLines=%d, want 5", totalLines)
+	}
+}
+
+func TestAdvisoryPolishDisabledBeforeFastClose(t *testing.T) {
+	t.Run("at_submission", func(t *testing.T) {
+		contract := config.PolicyContract{
+			MaxBounces: 5, Review: config.ReviewPanel{Seats: make([]config.ReviewSeat, 1)},
+			StageTimeouts:            config.PolicyStageTimeouts{Review: "1h", Implement: "1h"},
+			AdvisoryPolishSkipReview: true, AdvisoryPolishMaxLines: 50,
+		}
+		f := newPolishFixture(t, contract)
+		finding := f.settleRound1ApproveWithAdvisory(t, "internal/foo.go:10")
+		claimed := f.dispatchAndClaimPolishOrder(t)
+
+		// Disable AdvisoryPolishSkipReview before polish submission.
+		disabled := false
+		if _, err := storetest.ChangeTaskPolicyUnderSideEffectLock(f.ctx, f.st, store.SetupChangeRequest{
+			TaskID:    f.task.ID,
+			RequestID: "disable-polish-at-sub",
+			Reason:    "disable advisory polish",
+			Policy:    &store.TaskPolicyChange{AdvisoryPolishSkipReview: &disabled},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		polishedHead := strings.Repeat("d", 40)
+		f.head = polishedHead
+		f.diffText = "diff --git a/internal/foo.go b/internal/foo.go\n--- a/internal/foo.go\n+++ b/internal/foo.go\n@@ -1,1 +1,1 @@\n-a\n+b\n"
+
+		res, err := f.service.SubmitForReviewWithOptions(f.ctx, claimed.ID, claimed.SessionID, polishedHead, SubmissionOptions{
+			FindingDispositions: []core.FindingDisposition{{
+				FindingID: finding.FindingID,
+				Status:    core.FindingDispositionFixed,
+				CommitSHA: polishedHead,
+				Evidence:  "fixed",
+			}},
+		})
+		if err != nil {
+			t.Fatalf("SubmitForReviewWithOptions failed: %v", err)
+		}
+		if fallback, _ := res["advisory_polish_fallback_delta"].(bool); !fallback {
+			t.Fatalf("expected fallback when AdvisoryPolishSkipReview disabled, got %+v", res)
+		}
+		if reason, _ := res["advisory_polish_fallback_reason"].(string); reason != "advisory_polish_disabled" {
+			t.Fatalf("reason=%q, want advisory_polish_disabled", reason)
+		}
+		updated, _ := f.memory.GetTask(f.ctx, f.task.ID)
+		if updated.NextStage != core.StageReview || updated.State == core.TaskApproved {
+			t.Fatalf("expected routing to StageReview, got state=%s next=%s", updated.State, updated.NextStage)
+		}
+	})
+
+	t.Run("after_verification", func(t *testing.T) {
+		contract := config.PolicyContract{
+			MaxBounces: 5, Review: config.ReviewPanel{Seats: make([]config.ReviewSeat, 1)},
+			StageTimeouts:            config.PolicyStageTimeouts{Review: "1h", Implement: "1h", Verify: "1h"},
+			VerifyStage:              true,
+			AdvisoryPolishSkipReview: true, AdvisoryPolishMaxLines: 50,
+		}
+		f := newPolishFixture(t, contract)
+		// Seed completed verification for the initial head when VerifyStage is on.
+		if _, err := taskops.New(f.st).Perform(f.ctx, f.task.ID, taskops.Command{Kind: core.TaskStageAdvance, NextStage: core.StageVerify, ProjectStages: true}); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.memory.CreateJob(f.ctx, core.Job{ID: "verify-init", TaskID: f.task.ID, Stage: core.StageVerify, State: core.JobPending}); err != nil {
+			t.Fatal(err)
+		}
+		if err := storetest.For(f.st).CreateWorkOrder(f.ctx, core.WorkOrder{
+			ID: "verify-init", TaskID: f.task.ID, JobID: "verify-init", Stage: core.StageVerify,
+			BaselineSHA: f.base, HeadSHA: f.head, VerificationContextID: "vc-init",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		vInitClaimed, err := storetest.For(f.st).ClaimWorkOrder(f.ctx, "verify-init", core.WorkOrderClaim{
+			ClaimantID: core.TaskRunClaimantID("verifier"), SessionID: "v-init-sess",
+			ClientToken: "v-init-tok", OwnerUserID: "usr-v", Agent: "codex", Model: "verifier", Lease: time.Minute,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		vInitCtx := store.WithActor(f.ctx, core.Actor{ID: "user:verifier", Role: core.ActorUser})
+		vInitAccess := store.VerificationAccess{TaskID: f.task.ID, WorkOrderID: vInitClaimed.ID, WorkOrderAttemptID: vInitClaimed.AttemptID, ClientToken: "v-init-tok", Claim: core.WorkOrderClaimIdentity{ClaimantID: vInitClaimed.ClaimantID, SessionID: vInitClaimed.SessionID}}
+		vsInit := f.st.(store.VerificationStore)
+		initReceipt, err := vsInit.ApplyVerification(vInitCtx, store.VerificationCommand{
+			Kind: store.VerificationCreateContext, Key: "vc-init-key", Access: vInitAccess,
+			Context: &store.VerificationContext{
+				BaselineSHA:   f.base,
+				Revisions:     []core.VerificationRevision{{Repository: "app", RemoteIdentity: "https://github.com/acme/app", SHA: f.head}},
+				GoverningPins: []core.VerificationPin{},
+				Discovery:     []json.RawMessage{core.JSONPayload(map[string]any{"repository": "app", "revision": f.head, "state": "no_manifest"})},
+			},
+			Selection: &store.VerificationSelection{
+				Receipt:  verification.SelectionReceipt{SchemaVersion: 1, Stage: "verify", ContextPins: []verification.Pin{}, Kits: []verification.KitReceipt{}},
+				Subjects: []store.VerificationSubjectContract{},
+			},
+		})
+		if err != nil {
+			t.Fatalf("create init context: %v", err)
+		}
+		if _, err := vsInit.ApplyVerification(vInitCtx, store.VerificationCommand{
+			Kind: store.VerificationSeal, Access: vInitAccess, ContextID: initReceipt.ID,
+			Submission: &store.VerificationSubmission{
+				Outcome: "succeeded", Feedback: "verify init ok",
+				Coverage: store.VerificationCoverage{ObligationIDs: []string{}, Justification: "No applicable checks", Sources: []store.VerificationCoverageSource{}},
+			},
+		}); err != nil {
+			t.Fatalf("seal init context: %v", err)
+		}
+		finding := f.settleRound1ApproveWithAdvisory(t, "internal/foo.go:10")
+		claimed := f.dispatchAndClaimPolishOrder(t)
+		polishedHead := strings.Repeat("d", 40)
+		f.head = polishedHead
+		f.diffText = "diff --git a/internal/foo.go b/internal/foo.go\n--- a/internal/foo.go\n+++ b/internal/foo.go\n@@ -1,1 +1,1 @@\n-a\n+b\n"
+
+		res, err := f.service.SubmitForReviewWithOptions(f.ctx, claimed.ID, claimed.SessionID, polishedHead, SubmissionOptions{
+			FindingDispositions: []core.FindingDisposition{{
+				FindingID: finding.FindingID,
+				Status:    core.FindingDispositionFixed,
+				CommitSHA: polishedHead,
+				Evidence:  "fixed",
+			}},
+		})
+		if err != nil {
+			t.Fatalf("SubmitForReviewWithOptions failed: %v", err)
+		}
+		if pending, _ := res["advisory_polish_fast_close_pending_verify"].(bool); !pending {
+			t.Fatalf("expected pending verify, got %+v", res)
+		}
+
+		// Disable AdvisoryPolishSkipReview while verification is running.
+		disabled := false
+		if _, err := storetest.ChangeTaskPolicyUnderSideEffectLock(f.ctx, f.st, store.SetupChangeRequest{
+			TaskID:    f.task.ID,
+			RequestID: "disable-polish-during-verify",
+			Reason:    "disable advisory polish",
+			Policy:    &store.TaskPolicyChange{AdvisoryPolishSkipReview: &disabled},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := f.dispatcher.DispatchNow(f.ctx, f.task.ID); err != nil {
+			t.Fatal(err)
+		}
+		orders, _ := f.memory.ListWorkOrdersForTasks(f.ctx, []string{f.task.ID})
+		var verifyOrder core.WorkOrder
+		for _, o := range orders {
+			if o.Stage == core.StageVerify && o.State == core.WorkOrderQueued {
+				verifyOrder = o
+			}
+		}
+		if verifyOrder.ID == "" {
+			t.Fatalf("expected queued verify order, got %+v", orders)
+		}
+		vClaimed, err := storetest.For(f.st).ClaimWorkOrder(f.ctx, verifyOrder.ID, core.WorkOrderClaim{
+			ClaimantID: core.TaskRunClaimantID("verifier"), SessionID: "v-sess-1",
+			ClientToken: "v-tok", OwnerUserID: "usr-v", Agent: "codex", Model: "verifier", Lease: time.Minute,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		vCtx := store.WithActor(f.ctx, core.Actor{ID: "user:verifier", Role: core.ActorUser})
+		access := store.VerificationAccess{TaskID: f.task.ID, WorkOrderID: vClaimed.ID, WorkOrderAttemptID: vClaimed.AttemptID, ClientToken: "v-tok", Claim: core.WorkOrderClaimIdentity{ClaimantID: vClaimed.ClaimantID, SessionID: vClaimed.SessionID}}
+		vs := f.st.(store.VerificationStore)
+		receipt, err := vs.ApplyVerification(vCtx, store.VerificationCommand{
+			Kind: store.VerificationCreateContext, Key: "vc-key-disabled", Access: access,
+			Context: &store.VerificationContext{
+				ReviewScope: verifyOrder.ReviewScope, BaselineSHA: verifyOrder.BaselineSHA,
+				Revisions:     []core.VerificationRevision{{Repository: "app", RemoteIdentity: "https://github.com/acme/app", SHA: polishedHead}},
+				GoverningPins: []core.VerificationPin{},
+				Discovery:     []json.RawMessage{core.JSONPayload(map[string]any{"repository": "app", "revision": polishedHead, "state": "no_manifest"})},
+			},
+			Selection: &store.VerificationSelection{
+				Receipt:  verification.SelectionReceipt{SchemaVersion: 1, Stage: "verify", ContextPins: []verification.Pin{}, Kits: []verification.KitReceipt{}},
+				Subjects: []store.VerificationSubjectContract{},
+			},
+		})
+		if err != nil {
+			t.Fatalf("create polish context: %v", err)
+		}
+		if _, err := vs.ApplyVerification(vCtx, store.VerificationCommand{
+			Kind: store.VerificationSeal, Access: access, ContextID: receipt.ID,
+			Submission: &store.VerificationSubmission{
+				Outcome: "succeeded", Feedback: "verify succeeded",
+				Coverage: store.VerificationCoverage{ObligationIDs: []string{}, Justification: "No applicable checks", Sources: []store.VerificationCoverageSource{}},
+			},
+		}); err != nil {
+			t.Fatalf("seal polish context: %v", err)
+		}
+		after, _ := f.memory.GetTask(f.ctx, f.task.ID)
+		if after.State == core.TaskApproved || after.PolishFastCloseActive || !after.PolishFallbackDelta || after.NextStage != core.StageReview {
+			t.Fatalf("expected disabled exemption to route through StageReview, got %+v", after)
+		}
+	})
 }

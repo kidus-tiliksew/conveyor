@@ -867,6 +867,16 @@ func (s *Service) submissionReviewScope(ctx context.Context, task core.Task, ord
 		return fields(fixed.ReviewScope, fixed.ReviewBaselineSHA), nil
 	}
 	if task.PolishBaselineSHA != "" && (task.PolishFallbackDelta || order.ReasonCode == core.WorkOrderReasonAdvisoryPolish) {
+		if headSHA == "" || headSHA == task.PolishBaselineSHA {
+			return fields(store.ReviewScopeFull, baseSHA), nil
+		}
+		result, ancestryErr := s.submissionAncestry(ctx, slug, task.PolishBaselineSHA, headSHA)
+		if ancestryErr != nil || result.Status != "ahead" || result.BehindBy != 0 {
+			if ancestryErr != nil {
+				s.logf("submission_review_scope task_id=%s head=%s polish_baseline=%s outcome=full ancestry_error=%v", task.ID, headSHA, task.PolishBaselineSHA, ancestryErr)
+			}
+			return fields(store.ReviewScopeFull, baseSHA), nil
+		}
 		return fields(store.ReviewScopeDelta, task.PolishBaselineSHA), nil
 	}
 	policy := task.SetupContract.LaterRoundReviewScope()

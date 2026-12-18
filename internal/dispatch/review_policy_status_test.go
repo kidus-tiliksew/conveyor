@@ -606,3 +606,39 @@ func TestMergeRechecksAPublishedSuccess(t *testing.T) {
 		t.Fatalf("writes=%v steps=%v, want the job, the refused recheck, and the retry before its merge", got, policy.steps)
 	}
 }
+
+func TestPolicyEvaluationRecognizesAdvisoryPolishFastClosed(t *testing.T) {
+	ctx, st, task, d, _ := riskApprovedTask(t, "policy-polish-fast-close", riskMergeCase{riskpolicy.ModeEnforce, riskpolicy.TierMedium, 0})
+	// Human approval recorded on baseline gateHead before polish fast-close.
+	personCtx := store.WithActor(ctx, gateOperator)
+	if _, _, err := st.RecordTaskApproval(personCtx, core.TaskApproval{
+		TaskID: task.ID, Kind: core.TaskApprovalPerson, HeadSHA: gateHead, ReviewRound: 1,
+		UserID: gateOperator.ID, Source: "ui",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an advisory-polish fast-close to a new polishedHead without a new review round.
+	polishedHead := strings.Repeat("f", 40)
+	if err := st.AppendEvent(ctx, store.AdvisoryPolishFastClosedEvent(task, "", 1, gateHead, polishedHead, false)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Baseline human approval on gateHead must NOT satisfy polishedHead.
+	evalBefore, err := d.EvaluatePolicyAtHead(ctx, task, polishedHead, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if evalBefore.RecordedAgentReviews != 2 || evalBefore.Approvals.Status.Satisfied || evalBefore.Met {
+		t.Fatalf("expected 2 baseline agent reviews but unsatisfied human approval on polishedHead, got %+v", evalBefore)
+	}
+
+	// Prospective human approval bound to polishedHead satisfies policy evaluation.
+	evalAfter, err := d.EvaluatePolicyAtHead(ctx, task, polishedHead, gateOperator.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if evalAfter.RecordedAgentReviews != 2 || !evalAfter.Approvals.Status.Satisfied || !evalAfter.Met {
+		t.Fatalf("expected satisfied policy evaluation after human approval on polishedHead, got %+v", evalAfter)
+	}
+}

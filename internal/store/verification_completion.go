@@ -159,22 +159,30 @@ func PrepareVerificationCompletion(ctx context.Context, task core.Task, order co
 		} else if task.PolishFastCloseActive && task.PolishHeadSHA != "" && order.HeadSHA == task.PolishHeadSHA {
 			baseline := task.PolishBaselineSHA
 			round := task.PolishRound
-			command, next, recovery = AdvisoryPolishFastCloseTransition(task, polishRiskHold)
-			closed := AdvisoryPolishFastClosedEvent(task, job.ID, round, baseline, order.HeadSHA, true)
-			out.Events = append(out.Events, closed)
-			task.ReviewedHeadSHA = order.HeadSHA
-			if command == core.TaskReviewAccept {
-				task.ApprovedHeadSHA, task.ApprovalStale = order.HeadSHA, false
-				out.RefreshChanged = true
+			if !task.SetupContract.AdvisoryPolishSkipReview {
+				task.PolishPending = false
+				task.PolishFastCloseActive = false
+				task.PolishFallbackDelta = true
+				out.PolishChanged = true
+				out.Events = append(out.Events, AdvisoryPolishExemptionClearedEvent(task, job.ID, round, baseline, order.HeadSHA, "advisory_polish_disabled"))
+			} else {
+				command, next, recovery = AdvisoryPolishFastCloseTransition(task, polishRiskHold)
+				closed := AdvisoryPolishFastClosedEvent(task, job.ID, round, baseline, order.HeadSHA, true)
+				out.Events = append(out.Events, closed)
+				task.ReviewedHeadSHA = order.HeadSHA
+				if command == core.TaskReviewAccept {
+					task.ApprovedHeadSHA, task.ApprovalStale = order.HeadSHA, false
+					out.RefreshChanged = true
+				}
+				task.PolishPending = false
+				task.PolishFastCloseActive = false
+				task.PolishFallbackDelta = false
+				task.PolishBaselineSHA = ""
+				task.PolishHeadSHA = ""
+				task.PolishRound = 0
+				task.PolishCitedPaths = nil
+				out.PolishChanged = true
 			}
-			task.PolishPending = false
-			task.PolishFastCloseActive = false
-			task.PolishFallbackDelta = false
-			task.PolishBaselineSHA = ""
-			task.PolishHeadSHA = ""
-			task.PolishRound = 0
-			task.PolishCitedPaths = nil
-			out.PolishChanged = true
 		}
 	default:
 		return out, ErrVerificationInvalid

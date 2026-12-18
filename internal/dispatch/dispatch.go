@@ -842,10 +842,10 @@ func (d *Dispatcher) createWorkOrder(ctx context.Context, cfg *config.Config, ta
 			if scope == store.ReviewScopeDelta {
 				order.ReviewScope = store.ReviewScopeDelta
 			}
-			if task.PolishFallbackDelta && task.PolishBaselineSHA != "" {
+			if task.PolishFallbackDelta && task.PolishBaselineSHA != "" && scope == store.ReviewScopeDelta {
 				order.ReviewScope = store.ReviewScopeDelta
 				order.BaselineSHA = task.PolishBaselineSHA
-			} else if task.PolishFastCloseActive && task.PolishBaselineSHA != "" {
+			} else if task.PolishFastCloseActive && task.PolishBaselineSHA != "" && scope == store.ReviewScopeDelta {
 				order.BaselineSHA = task.PolishBaselineSHA
 			}
 		}
