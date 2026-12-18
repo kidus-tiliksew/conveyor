@@ -23,6 +23,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/kidus-tiliksew/conveyor/internal/core"
 )
 
 // ReadyLabel dispatches an issue into the factory (DEC-8).
@@ -1815,13 +1817,13 @@ func submissionPRForBranch(ctx context.Context, repo, branch string, run ghRunne
 
 func ValidateSubmissionPR(pr SubmissionPullRequest, branch, base, head string) error {
 	if pr.Number == 0 {
-		return fmt.Errorf("pull_request_missing: branch %s expected head %s observed head <none>; open the pull request from the executing machine", branch, head)
+		return refuseSubmissionPR("pull_request_missing", "Open the pull request of the branch from the executing machine.", "pull_request_missing: branch %s expected head %s observed head <none>; open the pull request from the executing machine", branch, head)
 	}
 	if pr.Head.SHA != head || pr.Head.Ref != branch {
-		return fmt.Errorf("pull_request_head_mismatch: branch %s expected head %s observed head %s", branch, head, pr.Head.SHA)
+		return refuseSubmissionPR("pull_request_head_mismatch", "Push head "+head+" to branch "+branch+" of the pull request.", "pull_request_head_mismatch: branch %s expected head %s observed head %s", branch, head, pr.Head.SHA)
 	}
 	if pr.Base.Ref != base {
-		return fmt.Errorf("pull_request_base_mismatch: branch %s expected head %s observed head %s; expected base %s observed base %s", branch, head, pr.Head.SHA, base, pr.Base.Ref)
+		return refuseSubmissionPR("pull_request_base_mismatch", "Set the base branch of the pull request to "+base+".", "pull_request_base_mismatch: branch %s expected head %s observed head %s; expected base %s observed base %s", branch, head, pr.Head.SHA, base, pr.Base.Ref)
 	}
 	return nil
 }
@@ -2262,4 +2264,13 @@ func preserveVerificationRegions(body string) (string, []string) {
 		offset = i
 	}
 	return body, regions
+}
+
+// refuseSubmissionPR is a refused change submission whose pull request does
+// not match the task branch, head, or base. Its message is the text the error
+// had before, which starts with the code (req-refusal-next-step AC-1.1,
+// AC-1.3).
+func refuseSubmissionPR(code, step, format string, args ...any) error {
+	err := fmt.Errorf(format, args...)
+	return core.RefuseInput(err, code, err.Error(), core.RefusalUnchangedChange, step)
 }

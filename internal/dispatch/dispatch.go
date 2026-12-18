@@ -1478,10 +1478,10 @@ func (d *Dispatcher) failInvalidTriage(ctx context.Context, job core.Job, source
 // citation authority stored on its claimed work order.
 func (d *Dispatcher) ApplyExternalReviewPinned(ctx context.Context, task core.Task, job core.Job, result pipeline.Review, reviewWorkOrderID, session, model string, servedRequirements []core.ServedRequirementContext, governance *core.GovernanceSnapshot, claimAuthorized ...bool) error {
 	if servedRequirements == nil {
-		return fmt.Errorf("review work order %s predates pinned served-requirement authority; release and reclaim it through the current server", reviewWorkOrderID)
+		return refuseVerdict("review_requirements_unpinned", "Release this review order, because it has no pinned requirement authority.", "review work order %s predates pinned served-requirement authority; release and reclaim it through the current server", reviewWorkOrderID)
 	}
 	if governance == nil {
-		return fmt.Errorf("review work order %s predates pinned governance authority; release and reclaim it through the current server", reviewWorkOrderID)
+		return refuseVerdict("review_governance_unpinned", "Release this review order, because it has no pinned governance authority.", "review work order %s predates pinned governance authority; release and reclaim it through the current server", reviewWorkOrderID)
 	}
 	cfg, err := d.currentConfig(ctx)
 	if err != nil {
@@ -1544,7 +1544,9 @@ func CheckPlanReviewSeats(cfg *config.Config, task core.Task, seats *int) error 
 		workspaceSeats = len(cfg.Review.Seats)
 	}
 	if minimum := store.ReviewSeatMinimum(task.SetupContract, workspaceSeats); *seats < minimum {
-		return &PlanReviewSeatsBelowMinimumError{ReviewSeats: *seats, MinimumSeatCount: minimum}
+		below := &PlanReviewSeatsBelowMinimumError{ReviewSeats: *seats, MinimumSeatCount: minimum}
+		return core.RefuseInput(below, "review_seats_below_minimum", below.Error(), core.RefusalUnchangedPlan,
+			fmt.Sprintf("Raise review_seats to at least %d, or omit it.", minimum))
 	}
 	return nil
 }
@@ -1769,7 +1771,8 @@ func (d *Dispatcher) applyReview(ctx context.Context, cfg *config.Config, task c
 	reviewedCommitSHA := ""
 	if decisionReviewKind == "refresh" {
 		if decisionHead == "" {
-			return fmt.Errorf("refresh review work order %s has no reviewed head SHA", reviewWorkOrderID)
+			cause := fmt.Errorf("refresh review work order %s has no reviewed head SHA", reviewWorkOrderID)
+			return core.RefuseWithoutStep(cause, "refresh_head_missing", cause.Error(), core.RefusalUnchangedVerdict, task.ID)
 		}
 		reviewedCommitSHA = decisionHead
 	} else {
@@ -1815,7 +1818,8 @@ func (d *Dispatcher) applyReview(ctx context.Context, cfg *config.Config, task c
 	if task.SetupContract.VerifyStage {
 		reader, ok := d.Store.(store.VerificationReviewReader)
 		if !ok {
-			return store.ErrVerificationState
+			return core.RefuseWithoutStep(store.ErrVerificationState, "review_verification_unavailable",
+				"Conveyor cannot read the sealed verification for this review.", core.RefusalUnchangedVerdict, task.ID)
 		}
 		state, err := reader.ReadVerificationReview(ctx, task.ID, reviewWorkOrderID)
 		if err != nil {
@@ -1862,13 +1866,13 @@ func validateReviewCitations(result *pipeline.Review, servedRequirements []core.
 		result.RequirementCitations = &core.RequirementCitationAssessment{CitedIDs: []string{}, UnknownIDs: []string{}, UnservedIDs: []string{}, Conflicts: []string{}}
 	}
 	if result.RequirementCitations == nil {
-		return fmt.Errorf("review requirement_citations assessment is required for a task with confirmed served requirements")
+		return refuseVerdict("citations_required", "Assess the served requirements in requirement_citations.", "review requirement_citations assessment is required for a task with confirmed served requirements")
 	}
 	if result.RequirementCitations.Applicable != (len(servedRequirements) > 0) {
-		return fmt.Errorf("review requirement_citations applicable=%t does not match confirmed served requirements=%t", result.RequirementCitations.Applicable, len(servedRequirements) > 0)
+		return refuseVerdict("citations_applicability", fmt.Sprintf("Set requirement_citations applicable to %t to match the confirmed served requirements.", len(servedRequirements) > 0), "review requirement_citations applicable=%t does not match confirmed served requirements=%t", result.RequirementCitations.Applicable, len(servedRequirements) > 0)
 	}
 	if len(servedRequirements) == 0 && (len(result.RequirementCitations.CitedIDs) > 0 || len(result.RequirementCitations.UnknownIDs) > 0 || len(result.RequirementCitations.UnservedIDs) > 0 || len(result.RequirementCitations.Conflicts) > 0) {
-		return fmt.Errorf("review requirement_citations findings must be empty when no confirmed serves relation exists")
+		return refuseVerdict("citations_unexpected", "Empty the requirement_citations findings, because the task serves no requirement.", "review requirement_citations findings must be empty when no confirmed serves relation exists")
 	}
 	servedIDs := map[string]bool{}
 	for _, requirement := range servedRequirements {
@@ -1880,7 +1884,7 @@ func validateReviewCitations(result *pipeline.Review, servedRequirements []core.
 	}
 	for _, id := range result.RequirementCitations.CitedIDs {
 		if !servedIDs[id] {
-			return fmt.Errorf("review requirement_citations cited id %q is not present in the confirmed served requirement version", id)
+			return refuseVerdict("citation_unknown", "Cite only IDs from the pinned served requirement version.", "review requirement_citations cited id %q is not present in the confirmed served requirement version", id)
 		}
 	}
 	// The finding lists are disjoint classifications of cited IDs: an ID in
@@ -1897,10 +1901,10 @@ func validateReviewCitations(result *pipeline.Review, servedRequirements []core.
 	}{{"unknown_ids", result.RequirementCitations.UnknownIDs}, {"unserved_ids", result.RequirementCitations.UnservedIDs}} {
 		for _, id := range list.ids {
 			if servedIDs[id] {
-				return fmt.Errorf("review requirement_citations %s entry %q is present in the pinned served requirement version and belongs in cited_ids", list.name, id)
+				return refuseVerdict("citation_misplaced", "Move the served ID to cited_ids.", "review requirement_citations %s entry %q is present in the pinned served requirement version and belongs in cited_ids", list.name, id)
 			}
 			if prior, duplicated := seen[id]; duplicated {
-				return fmt.Errorf("review requirement_citations id %q appears in both %s and %s; the finding lists are disjoint", id, prior, list.name)
+				return refuseVerdict("citations_overlap", "Put each ID in one requirement_citations list.", "review requirement_citations id %q appears in both %s and %s; the finding lists are disjoint", id, prior, list.name)
 			}
 			seen[id] = list.name
 		}
@@ -1927,7 +1931,7 @@ func validateGovernanceAssessment(snapshot core.GovernanceSnapshot, result *pipe
 		result.GovernanceAssessment = &core.GovernanceAssessment{DesignApplicable: &design, DecisionCitable: &decisions}
 	}
 	if result.GovernanceAssessment == nil {
-		return fmt.Errorf("review governance_assessment is required when pinned System Design or decision authority exists")
+		return refuseVerdict("governance_required", "Assess the pinned designs and decisions in governance_assessment.", "review governance_assessment is required when pinned System Design or decision authority exists")
 	}
 	if err := core.NormalizeGovernanceAssessment(result.GovernanceAssessment); err != nil {
 		return err
@@ -1938,23 +1942,23 @@ func validateGovernanceAssessment(snapshot core.GovernanceSnapshot, result *pipe
 		assessment.DecisionCitable = &decisionCitable
 	}
 	if *assessment.DesignApplicable != (len(governing) > 0) {
-		return fmt.Errorf("review governance_assessment design_applicable=%t does not match pinned governing System Design authority=%t", *assessment.DesignApplicable, len(governing) > 0)
+		return refuseVerdict("governance_applicable", fmt.Sprintf("Set design_applicable to %t to match the pinned designs.", len(governing) > 0), "review governance_assessment design_applicable=%t does not match pinned governing System Design authority=%t", *assessment.DesignApplicable, len(governing) > 0)
 	}
 	if *assessment.DecisionCitable != (len(confirmed) > 0) {
-		return fmt.Errorf("review governance_assessment decision_citable=%t does not match pinned confirmed decision authority=%t", *assessment.DecisionCitable, len(confirmed) > 0)
+		return refuseVerdict("governance_citable", fmt.Sprintf("Set decision_citable to %t to match the confirmed decisions.", len(confirmed) > 0), "review governance_assessment decision_citable=%t does not match pinned confirmed decision authority=%t", *assessment.DecisionCitable, len(confirmed) > 0)
 	}
 	if len(governing) == 0 && len(snapshot.Decisions) == 0 && (len(assessment.CitedIDs)+len(assessment.UnknownIDs)+len(assessment.UngovernedIDs)+len(assessment.SupersededIDs)+len(assessment.Conflicts) > 0) {
-		return fmt.Errorf("review governance_assessment findings must be empty when the pinned governance authority is empty")
+		return refuseVerdict("governance_unexpected", "Empty the governance_assessment findings, because the pinned authority is empty.", "review governance_assessment findings must be empty when the pinned governance authority is empty")
 	}
 	for _, id := range assessment.CitedIDs {
 		if governing[id] || confirmed[id] {
 			continue
 		}
-		return fmt.Errorf("review governance_assessment cited id %q is not confirmed governing authority in the pinned snapshot", id)
+		return refuseVerdict("governance_citation", "Cite only confirmed governing IDs from the pinned snapshot.", "review governance_assessment cited id %q is not confirmed governing authority in the pinned snapshot", id)
 	}
 	for _, id := range assessment.SupersededIDs {
 		if !superseded[id] {
-			return fmt.Errorf("review governance_assessment superseded id %q is not a superseded decision in the pinned snapshot", id)
+			return refuseVerdict("governance_superseded", "List only superseded decisions in superseded_ids.", "review governance_assessment superseded id %q is not a superseded decision in the pinned snapshot", id)
 		}
 	}
 	for _, list := range []struct {
@@ -1963,10 +1967,10 @@ func validateGovernanceAssessment(snapshot core.GovernanceSnapshot, result *pipe
 	}{{"unknown_ids", assessment.UnknownIDs}, {"ungoverned_ids", assessment.UngovernedIDs}} {
 		for _, id := range list.ids {
 			if governing[id] || confirmed[id] {
-				return fmt.Errorf("review governance_assessment %s entry %q is present in the pinned governing authority and belongs in cited_ids", list.name, id)
+				return refuseVerdict("governance_known", "Move the pinned ID to cited_ids.", "review governance_assessment %s entry %q is present in the pinned governing authority and belongs in cited_ids", list.name, id)
 			}
 			if superseded[id] {
-				return fmt.Errorf("review governance_assessment %s entry %q is a pinned superseded decision and belongs in superseded_ids", list.name, id)
+				return refuseVerdict("governance_old", "Move the superseded decision to superseded_ids.", "review governance_assessment %s entry %q is a pinned superseded decision and belongs in superseded_ids", list.name, id)
 			}
 		}
 	}
@@ -2620,4 +2624,13 @@ func DeliveredApprovedPlan(ctx context.Context, st store.ExecutionDocumentReader
 		return core.SpecVersion{}, false, nil
 	}
 	return store.ApprovedExecutionDocument(ctx, st, task)
+}
+
+// refuseVerdict is a refused review verdict that the calling agent corrects.
+// Its message is the text the error had before, so direct error readers see
+// no change (req-refusal-next-step AC-1.1, AC-1.3; feature-refusal-next-step
+// change 3).
+func refuseVerdict(code, step, format string, args ...any) error {
+	err := fmt.Errorf(format, args...)
+	return core.RefuseInput(err, code, err.Error(), core.RefusalUnchangedVerdict, step)
 }

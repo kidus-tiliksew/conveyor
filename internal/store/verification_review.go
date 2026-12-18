@@ -129,7 +129,12 @@ func ValidateSealedVerificationReview(task core.Task, decision *core.ReviewDecis
 	}
 	head := core.VerifyStageHead(task)
 	if head == "" || decision.ReviewedCommitSHA != head || (decision.HeadSHA != "" && decision.HeadSHA != head) {
-		return ErrVerificationState
+		// The cited context is the task's own, so the head mismatch adds no
+		// detail beyond what the caller already sees (req-refusal-next-step
+		// AC-1.6).
+		return core.NewRefusal(ErrVerificationState, "review_verify_head",
+			"The reviewed head is not the head that verification sealed.", core.RefusalUnchangedVerdict,
+			core.RefusalStatusStep(core.RefusalThisAgent, "Check the verified head in the task status.", task.ID))
 	}
 	bound := false
 	for _, r := range vc.Revisions {
@@ -137,8 +142,15 @@ func ValidateSealedVerificationReview(task core.Task, decision *core.ReviewDecis
 			bound = true
 		}
 	}
-	if decision.ReviewScope != state.Order.ReviewScope || decision.BaselineSHA != state.Order.BaselineSHA || state.Order.TaskID != task.ID || state.Order.Stage != core.StageReview || state.Order.HeadSHA != head {
+	if state.Order.TaskID != task.ID || state.Order.Stage != core.StageReview {
+		// An order of another task or stage stays the bare refusal (DEC-19;
+		// req-refusal-next-step AC-1.6).
 		return ErrVerificationState
+	}
+	if decision.ReviewScope != state.Order.ReviewScope || decision.BaselineSHA != state.Order.BaselineSHA || state.Order.HeadSHA != head {
+		return core.RefuseInput(ErrVerificationState, "review_verify_scope",
+			"The verdict's review scope does not match the seat.", core.RefusalUnchangedVerdict,
+			"Check the current seat scope in the work order.")
 	}
 	if vc.ReviewScope != state.Order.ReviewScope || vc.BaselineSHA != state.Order.BaselineSHA || !bound {
 		return notCurrent()

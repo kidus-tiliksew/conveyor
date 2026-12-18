@@ -2,7 +2,6 @@ package core
 
 import (
 	"encoding/json"
-	"fmt"
 	"sort"
 	"strings"
 )
@@ -33,7 +32,7 @@ func NormalizeDocumentationAssessment(value *DocumentationAssessment) error {
 			unique[item] = true
 			if item != "" {
 				if prior, ok := seen[item]; ok && prior != i {
-					return fmt.Errorf("documentation assessment finding %q appears in more than one category", item)
+					return refuseVerdictInput("documentation_duplicate", "Put each finding in one documentation category.", "documentation assessment finding %q appears in more than one category", item)
 				}
 				seen[item] = i
 			}

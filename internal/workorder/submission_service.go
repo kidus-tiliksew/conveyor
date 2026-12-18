@@ -114,7 +114,8 @@ func claimSubmission(headSHA string) claimMode {
 		}
 		head := strings.TrimSpace(headSHA)
 		if head == "" || current.HeadSHA == "" || head != current.HeadSHA {
-			return store.Refusef("work order %s is not claimed: it was already submitted at head %q; only that head replays the handoff", id, current.HeadSHA)
+			return refuseChange(store.Refusef("work order %s is not claimed: it was already submitted at head %q; only that head replays the handoff", id, current.HeadSHA),
+				"submission_replay_head", core.RefusalThisAgent, "Replay the submission with the recorded head "+current.HeadSHA+".", unchangedReplay)
 		}
 		return nil
 	}}
@@ -131,11 +132,11 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 		return s.submissionReplayResult(ctx, order)
 	}
 	if order.Stage != core.StageImplement {
-		return nil, store.Refusef("work order %s is not implement", id)
+		return nil, refuseChange(store.Refusef("work order %s is not implement", id), "submission_stage", core.RefusalThisAgent, "Submit the change with the implementation order of the task.", core.RefusalUnchangedChange)
 	}
 	headSHA = strings.TrimSpace(headSHA)
 	if headSHA == "" {
-		return nil, store.Refusef("head_sha is required")
+		return nil, refuseChange(store.Refusef("head_sha is required"), "head_required", core.RefusalThisAgent, "Supply the pushed commit ID in head_sha.", core.RefusalUnchangedChange)
 	}
 	if err = s.enforce(ctx, order); err != nil {
 		return nil, err
@@ -171,10 +172,10 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 		return nil, refreshErr
 	} else if ok {
 		if opts.DisputeEscalation {
-			return nil, store.Refusef("dispute_escalation is refused on a completing conflict-fix refresh")
+			return nil, refuseChange(store.Refusef("dispute_escalation is refused on a completing conflict-fix refresh"), "refresh_dispute", core.RefusalThisAgent, "Omit dispute_escalation on a conflict-fix refresh.", core.RefusalUnchangedChange)
 		}
 		if len(dispositions) > 0 {
-			return nil, store.Refusef("governance dispositions are refused on a completing conflict-fix refresh")
+			return nil, refuseChange(store.Refusef("governance dispositions are refused on a completing conflict-fix refresh"), "refresh_governance", core.RefusalThisAgent, "Omit governance_dispositions on a conflict-fix refresh.", core.RefusalUnchangedChange)
 		}
 		if len(findingDispositions) > 0 {
 			taskFindings, findingsErr := s.Store.ListTaskFindings(ctx, task.ID)
@@ -200,10 +201,10 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 	// any submission side effect.
 	if opts.DisputeEscalation {
 		if _, err = core.TransitionTask(task.State, core.TaskGateFindingDispute); err != nil {
-			return nil, store.Refuse(fmt.Errorf("submission refused before side effects: %w", err))
+			return nil, refuseChangeWithoutStep(store.Refuse(fmt.Errorf("submission refused before side effects: %w", err)), "dispute_state", task.ID)
 		}
 	} else if _, err = core.TransitionTask(task.State, core.TaskStageAdvance); err != nil {
-		return nil, store.Refuse(fmt.Errorf("submission refused before side effects: %w", err))
+		return nil, refuseChangeWithoutStep(store.Refuse(fmt.Errorf("submission refused before side effects: %w", err)), "submission_state", task.ID)
 	}
 	if err = s.submissionJobReady(ctx, order); err != nil {
 		return nil, err
@@ -261,10 +262,10 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 			polishRoundAdvisory = append(polishRoundAdvisory, f)
 			d, ok := dispByFinding[f.FindingID]
 			if !ok {
-				return nil, store.Refusef("advisory-polish submission requires a finding_dispositions entry for %s (%s)", f.FindingID, f.Severity)
+				return nil, refuseChange(store.Refusef("advisory-polish submission requires a finding_dispositions entry for %s (%s)", f.FindingID, f.Severity), "polish_missing", core.RefusalThisAgent, "Add a finding_dispositions entry for advisory finding "+f.FindingID+".", core.RefusalUnchangedChange)
 			}
 			if d.Status != core.FindingDispositionFixed && d.Status != core.FindingDispositionAcceptedAdvisory {
-				return nil, store.Refusef("advisory-polish submission requires disposition status fixed or accepted_advisory for %s (got %s)", f.FindingID, d.Status)
+				return nil, refuseChange(store.Refusef("advisory-polish submission requires disposition status fixed or accepted_advisory for %s (got %s)", f.FindingID, d.Status), "polish_status", core.RefusalThisAgent, "Mark finding "+f.FindingID+" fixed or accepted_advisory, as the evidence shows.", core.RefusalUnchangedChange)
 			}
 			if p := core.NormalizePolishPath(f.Location); p != "" {
 				polishCitedSet[p] = struct{}{}
@@ -296,7 +297,7 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 	}
 	if sameRejectedHead && allBlockingDisputed && !opts.DisputeEscalation {
 		if _, err = core.TransitionTask(task.State, core.TaskGateFindingDispute); err != nil {
-			return nil, store.Refuse(fmt.Errorf("submission refused before side effects: %w", err))
+			return nil, refuseChangeWithoutStep(store.Refuse(fmt.Errorf("submission refused before side effects: %w", err)), "dispute_state", task.ID)
 		}
 		escalation := &store.DisputeEscalation{
 			HeadSHA:     headSHA,
@@ -328,19 +329,19 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 			}
 		}
 		if len(missing) > 0 {
-			return nil, store.Refusef("finding_dispositions must address all open findings (%s)", strings.Join(missing, ", "))
+			return nil, refuseChange(store.Refusef("finding_dispositions must address all open findings (%s)", strings.Join(missing, ", ")), "findings_open", core.RefusalThisAgent, "Add a finding_dispositions entry for each listed open finding.", core.RefusalUnchangedChange)
 		}
 	}
 	if opts.DisputeEscalation {
 		rationale := strings.TrimSpace(opts.DisputeRationale)
 		if rationale == "" {
-			return nil, store.Refusef("dispute_rationale is required when dispute_escalation is true")
+			return nil, refuseChange(store.Refusef("dispute_rationale is required when dispute_escalation is true"), "dispute_reason", core.RefusalThisAgent, "Explain the dispute in dispute_rationale.", core.RefusalUnchangedChange)
 		}
 		if !sameRejectedHead {
-			return nil, store.Refusef("dispute_escalation requires resubmitting the just-rejected head commit")
+			return nil, refuseChange(store.Refusef("dispute_escalation requires resubmitting the just-rejected head commit"), "dispute_head", core.RefusalThisAgent, "Submit the dispute with the head commit that review just rejected.", core.RefusalUnchangedChange)
 		}
 		if len(dispositions) > 0 {
-			return nil, store.Refusef("governance_dispositions are refused when dispute_escalation is true")
+			return nil, refuseChange(store.Refusef("governance_dispositions are refused when dispute_escalation is true"), "dispute_governance", core.RefusalThisAgent, "Remove governance_dispositions from the dispute.", core.RefusalUnchangedChange)
 		}
 		escalation := &store.DisputeEscalation{
 			HeadSHA:     headSHA,
@@ -369,21 +370,23 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 			if !task.SetupContract.VerifyStage {
 				reader, hasReader := s.Store.(store.FreshVerificationAttemptReader)
 				if !hasReader {
-					return nil, store.Refusef("head_sha %s was rejected for %s; fresh verification reader is unavailable", headSHA, store.VerificationCodeReviewAuthorityDrift)
+					return nil, refuseChangeWithoutStep(store.Refusef("head_sha %s was rejected for %s; fresh verification reader is unavailable", headSHA, store.VerificationCodeReviewAuthorityDrift), "verification_reader_missing", task.ID)
 				}
 				fresh, freshErr := reader.HasFreshVerificationAttempt(ctx, task, order, headSHA, rejected.At)
 				if freshErr != nil {
 					return nil, freshErr
 				}
 				if !fresh {
-					return nil, store.Refusef("head_sha %s was rejected for %s; run fresh verification under current authority before resubmitting", headSHA, store.VerificationCodeReviewAuthorityDrift)
+					cause := store.Refusef("head_sha %s was rejected for %s; run fresh verification under current authority before resubmitting", headSHA, store.VerificationCodeReviewAuthorityDrift)
+					return nil, core.NewRefusal(cause, "verification_stale", cause.Error(), core.RefusalUnchangedChange,
+						core.RefusalStatusStep(core.RefusalThisAgent, "Read the task status for fresh verification under current authority.", task.ID))
 				}
 			}
 		} else {
 			if rejected.ReviewRound > 0 {
-				return nil, store.Refusef("head_sha %s was already rejected in review round %d; push a new commit, or pass dispute_escalation=true with dispute_rationale to escalate to an operator", headSHA, rejected.ReviewRound)
+				return nil, refuseRejectedHead(store.Refusef("head_sha %s was already rejected in review round %d; push a new commit, or pass dispute_escalation=true with dispute_rationale to escalate to an operator", headSHA, rejected.ReviewRound), headSHA)
 			}
-			return nil, store.Refusef("head_sha %s was already rejected; push a new commit, or pass dispute_escalation=true with dispute_rationale to escalate to an operator", headSHA)
+			return nil, refuseRejectedHead(store.Refusef("head_sha %s was already rejected; push a new commit, or pass dispute_escalation=true with dispute_rationale to escalate to an operator", headSHA), headSHA)
 		}
 	}
 	// Eligible task-owned evidence reaches the review seats and the pull
@@ -395,7 +398,7 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 	}
 	repo, ok := cfg.Repo(task.Repo)
 	if !ok {
-		return nil, store.Refusef("repo %s not found", task.Repo)
+		return nil, refuseChange(store.Refusef("repo %s not found", task.Repo), "submission_repo_missing", core.RefusalOperator, "Restore the configuration of task repository "+task.Repo+".", core.RefusalUnchangedChange)
 	}
 	var target github.SubmissionPullRequest
 	var documentationEvidence *core.DocumentationGateEvidence
@@ -412,17 +415,17 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 			// is admitted without an association (req-delivery-and-forge
 			// AC-8.2, AC-8.4; component-submission-merge).
 			if task.GitHub.Repository != repo.GitHub {
-				return nil, store.Refusef("task GitHub association repository %q does not match configured repository %q", task.GitHub.Repository, repo.GitHub)
+				return nil, refuseChange(store.Refusef("task GitHub association repository %q does not match configured repository %q", task.GitHub.Repository, repo.GitHub), "submission_repo_mismatch", core.RefusalOperator, "Correct the GitHub repository association of the task.", core.RefusalUnchangedChange)
 			}
 			if task.GitHub.State != core.GitHubPublicationPublished || task.GitHub.IssueNumber <= 0 {
-				return nil, store.Refusef("GitHub issue publication for task %s is %s; retry after publication reconciliation", task.ID, task.GitHub.State)
+				return nil, refuseChange(store.Refusef("GitHub issue publication for task %s is %s; retry after publication reconciliation", task.ID, task.GitHub.State), "publication_pending", core.RefusalFactory, "Reconcile the GitHub issue publication of the task.", core.RefusalUnchangedChange)
 			}
 		}
 		lookup := s.SubmissionPR
 		if lookup == nil {
 			forgeCtx, err = s.workspaceForgeContext(ctx, repo.GitHub)
 			if err != nil {
-				return nil, store.Refuse(err)
+				return nil, refuseForgeContext(store.Refuse(err), core.RefusalUnchangedChange)
 			}
 			lookup = github.SubmissionPRForBranch
 		}
@@ -454,10 +457,10 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 		if repo.GitHub != "" {
 			diff, diffErr := s.reviewDiffBetween(ctx, repo.GitHub, comparisonTask.BaseBranch, headSHA)
 			if diffErr != nil {
-				return nil, store.Refuse(fmt.Errorf("resolve submission diff for head %s: %w", headSHA, diffErr))
+				return nil, refuseChangeSafe(store.Refuse(fmt.Errorf("resolve submission diff for head %s: %w", headSHA, diffErr)), "submission_diff", "Conveyor cannot read the review diff for head "+headSHA+" from GitHub.", core.RefusalThisAgent, "Check that GitHub can read the base and head commits of the comparison.")
 			}
 			if len(diff) > 25<<20 {
-				return nil, store.Refusef("submission diff for head %s exceeds the 25 MiB review input limit", headSHA)
+				return nil, refuseChange(store.Refusef("submission diff for head %s exceeds the 25 MiB review input limit", headSHA), "submission_diff_limit", core.RefusalThisAgent, "Reduce the review diff to 25 MiB or less.", core.RefusalUnchangedChange)
 			}
 		}
 		if repo.GitHub != "" {
@@ -529,11 +532,11 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 			reconcile = github.ReconcileSubmissionPR
 			forgeCtx, err = s.workspaceForgeContext(ctx, repo.GitHub)
 			if err != nil {
-				return nil, store.Refuse(err)
+				return nil, refuseForgeContext(store.Refuse(err), core.RefusalUnchangedChange)
 			}
 		}
 		if err = reconcile(forgeCtx, repo.GitHub, target, dispatch.PRBody(task, dispatch.PRBodyContext{PublicURL: s.PublicURL, Repository: repo.GitHub}, evidence...)); err != nil {
-			return nil, store.Refuse(fmt.Errorf("reconcile pull request body: %w", err))
+			return nil, refuseChangeSafe(store.Refuse(fmt.Errorf("reconcile pull request body: %w", err)), "pr_body_sync", "Conveyor cannot update the task link in the pull request body.", core.RefusalThisAgent, "Check that Conveyor can update the pull request body.")
 		}
 		evidenceIDs := make([]string, 0, len(evidence))
 		for _, item := range evidence {
@@ -717,7 +720,7 @@ func (s *Service) readSubmissionGovernancePaths(ctx, forgeCtx context.Context, c
 	}
 	paths, pathErr := changedPaths(forgeCtx, cfg, comparisonTask)
 	if pathErr != nil {
-		return submissionGovernanceRead{}, store.Refuse(fmt.Errorf("resolve submission diff changed paths: %w", pathErr))
+		return submissionGovernanceRead{}, refuseChangeSafe(store.Refuse(fmt.Errorf("resolve submission diff changed paths: %w", pathErr)), "governance_paths", "Conveyor cannot list the changed paths for the design check.", core.RefusalThisAgent, "Check the base and head commits that list the changed paths.")
 	}
 	out.paths = paths
 	out.read = true
@@ -732,11 +735,11 @@ func (s *Service) PreviewSubmissionGovernance(ctx context.Context, id, session, 
 		return nil, err
 	}
 	if order.Stage != core.StageImplement {
-		return nil, store.Refusef("work order %s is not implement", id)
+		return nil, refuseChange(store.Refusef("work order %s is not implement", id), "submission_stage", core.RefusalThisAgent, "Preview the change with the implementation order of the task.", core.RefusalUnchangedPreview)
 	}
 	headSHA = strings.TrimSpace(headSHA)
 	if headSHA == "" {
-		return nil, store.Refusef("head_sha is required")
+		return nil, refuseChange(store.Refusef("head_sha is required"), "head_required", core.RefusalThisAgent, "Supply the pushed commit ID in head_sha.", core.RefusalUnchangedPreview)
 	}
 	if err = s.enforce(ctx, order); err != nil {
 		return nil, err
@@ -754,7 +757,7 @@ func (s *Service) PreviewSubmissionGovernance(ctx context.Context, id, session, 
 	}
 	repo, ok := cfg.Repo(task.Repo)
 	if !ok {
-		return nil, store.Refusef("repo %s not found", task.Repo)
+		return nil, refuseChange(store.Refusef("repo %s not found", task.Repo), "submission_repo_missing", core.RefusalOperator, "Restore the configuration of task repository "+task.Repo+".", core.RefusalUnchangedPreview)
 	}
 	var target github.SubmissionPullRequest
 	forgeCtx := ctx
@@ -763,7 +766,7 @@ func (s *Service) PreviewSubmissionGovernance(ctx context.Context, id, session, 
 		if lookup == nil {
 			forgeCtx, err = s.workspaceForgeContext(ctx, repo.GitHub)
 			if err != nil {
-				return nil, store.Refuse(err)
+				return nil, refuseForgeContext(store.Refuse(err), core.RefusalUnchangedPreview)
 			}
 			lookup = github.SubmissionPRForBranch
 		}
@@ -1114,7 +1117,7 @@ func documentationSubmissionEvidence(ctx context.Context, taskID, headSHA string
 		return nil, nil
 	case "present":
 		if declaration.Revision != target.Base.SHA || declaration.Policy == nil {
-			return nil, store.Refusef("submission refused before side effects: documentation declaration revision mismatch")
+			return nil, refuseChange(store.Refusef("submission refused before side effects: documentation declaration revision mismatch"), "docs_revision", core.RefusalThisAgent, "Check the documentation policy at the pull request base.", core.RefusalUnchangedChange)
 		}
 		policyJSON, err := json.Marshal(declaration.Policy)
 		if err != nil {
@@ -1130,7 +1133,7 @@ func documentationSubmissionEvidence(ctx context.Context, taskID, headSHA string
 		}
 		return &evidence, nil
 	default:
-		return nil, store.Refusef("submission refused before side effects: documentation declaration %s at base %s", declaration.State, target.Base.SHA)
+		return nil, refuseChange(store.Refusef("submission refused before side effects: documentation declaration %s at base %s", declaration.State, target.Base.SHA), "docs_declaration", core.RefusalOperator, "Check the documentation declaration at base "+target.Base.SHA+".", core.RefusalUnchangedChange)
 	}
 }
 
@@ -1168,7 +1171,7 @@ func (s *Service) dispatchedRefreshDocumentationAdmission(ctx context.Context, c
 		var err error
 		forgeCtx, err = s.workspaceForgeContext(ctx, repo.GitHub)
 		if err != nil {
-			return nil, true, store.Refuse(fmt.Errorf("resolve conflict-fix forge context: %w", err))
+			return nil, true, refuseChangeSafe(store.Refuse(fmt.Errorf("resolve conflict-fix forge context: %w", err)), "refresh_forge", "Conveyor cannot reach GitHub for the conflict fix.", core.RefusalOperator, "Check the GitHub access of the workspace for the conflict fix.")
 		}
 		lookup = github.SubmissionPRForBranch
 	}
@@ -1186,7 +1189,7 @@ func (s *Service) dispatchedRefreshDocumentationAdmission(ctx context.Context, c
 		}
 	}
 	if err != nil {
-		return nil, true, store.Refuse(fmt.Errorf("read conflict-fix pull request: %w", err))
+		return nil, true, refuseChangeSafe(store.Refuse(fmt.Errorf("read conflict-fix pull request: %w", err)), "refresh_pr_read", "Conveyor cannot read the conflict-fix pull request.", core.RefusalThisAgent, "Check that the conflict-fix pull request exists and GitHub can read it.")
 	}
 	if target.Base.SHA != declaration.Revision {
 		declaration = s.discoverDocumentationPolicy(ctx, repo.GitHub, target.Base.SHA)
@@ -1196,7 +1199,7 @@ func (s *Service) dispatchedRefreshDocumentationAdmission(ctx context.Context, c
 		return evidence, true, err
 	}
 	if target.Head.SHA != head || target.Head.Ref != task.Branch || target.Base.Ref != task.BaseBranch {
-		return nil, true, store.Refusef("submission refused before side effects: documentation declaration pull request does not match the conflict-fix head and branch")
+		return nil, true, refuseChange(store.Refusef("submission refused before side effects: documentation declaration pull request does not match the conflict-fix head and branch"), "refresh_pr_binding", core.RefusalThisAgent, "Match the pull request head and branch to the conflict fix.", core.RefusalUnchangedChange)
 	}
 	comparison := task
 	comparison.ReviewedHeadSHA, comparison.BaseBranch = head, target.Base.SHA
@@ -1209,7 +1212,7 @@ func (s *Service) dispatchedRefreshDocumentationAdmission(ctx context.Context, c
 	}
 	paths, err := changedPaths(forgeCtx, cfg, comparison)
 	if err != nil {
-		return nil, true, store.Refuse(fmt.Errorf("resolve documentation admission changed paths: %w", err))
+		return nil, true, refuseChangeSafe(store.Refuse(fmt.Errorf("resolve documentation admission changed paths: %w", err)), "docs_paths", "Conveyor cannot list the changed paths for the documentation check.", core.RefusalThisAgent, "Check that GitHub can read the commits of the documentation comparison.")
 	}
 	evidence, err := documentationSubmissionEvidence(ctx, task.ID, head, target, paths, declaration)
 	return evidence, true, err
@@ -1225,7 +1228,7 @@ func (s *Service) observeSubmissionPR(ctx, forgeCtx context.Context, lookup func
 	for attempt := 0; ; attempt++ {
 		target, err := lookup(forgeCtx, repo, branch)
 		if err != nil {
-			return github.SubmissionPullRequest{}, store.Refuse(fmt.Errorf("read pull request for branch %s expected head %s: %w", branch, head, err))
+			return github.SubmissionPullRequest{}, refuseChangeSafe(store.Refuse(fmt.Errorf("read pull request for branch %s expected head %s: %w", branch, head, err)), "pr_read", "Conveyor cannot read the pull request of branch "+branch+".", core.RefusalThisAgent, "Check that GitHub can read the pull request of the branch.")
 		}
 		lagging := target.Number > 0 && target.Head.Ref == branch && target.Base.Ref == base && target.Head.SHA != head
 		if !lagging || attempt >= len(submissionPRHeadBackoff) {
@@ -1235,7 +1238,7 @@ func (s *Service) observeSubmissionPR(ctx, forgeCtx context.Context, lookup func
 			return target, nil
 		}
 		if err = s.waitSubmissionPR(ctx, submissionPRHeadBackoff[attempt]); err != nil {
-			return github.SubmissionPullRequest{}, store.Refuse(fmt.Errorf("read pull request for branch %s expected head %s observed head %s: %w", branch, head, target.Head.SHA, err))
+			return github.SubmissionPullRequest{}, refuseChangeSafe(store.Refuse(fmt.Errorf("read pull request for branch %s expected head %s observed head %s: %w", branch, head, target.Head.SHA, err)), "pr_head_wait", "The pull request of branch "+branch+" still shows head "+target.Head.SHA+", not "+head+".", core.RefusalThisAgent, "Check the published head of the pull request, then submit again.")
 		}
 	}
 }
@@ -1440,7 +1443,11 @@ func (s *Service) submissionReplayResult(ctx context.Context, order core.WorkOrd
 		}
 	}
 	if !completed {
-		return nil, store.Refusef("work order %s was submitted at head %s but its job %s is not complete; recovery is an operator action", order.ID, order.HeadSHA, order.JobID)
+		cause := store.Refusef("work order %s was submitted at head %s but its job %s is not complete; recovery is an operator action", order.ID, order.HeadSHA, order.JobID)
+		return nil, core.NewRefusal(cause, "submission_job_incomplete",
+			"Work order "+order.ID+" was submitted at head "+order.HeadSHA+", but its job "+order.JobID+" is not complete.",
+			unchangedReplay+" The submission job is not complete.",
+			core.RefusalStatusStep(core.RefusalOperator, "Read the task status to check the unfinished job.", order.TaskID))
 	}
 	task, err := s.Store.GetTask(ctx, order.TaskID)
 	if err != nil {
@@ -1489,7 +1496,11 @@ func (s *Service) submissionReplayResult(ctx context.Context, order core.WorkOrd
 		}
 	}
 	if !advanced && !refreshed {
-		return nil, store.Refusef("work order %s was submitted at head %s but its review handoff was not recorded (no stage advance or head-bound refresh); the submission is partial and recovery is an operator action", order.ID, order.HeadSHA)
+		cause := store.Refusef("work order %s was submitted at head %s but its review handoff was not recorded (no stage advance or head-bound refresh); the submission is partial and recovery is an operator action", order.ID, order.HeadSHA)
+		return nil, core.NewRefusal(cause, "submission_handoff_missing",
+			"Work order "+order.ID+" was submitted at head "+order.HeadSHA+", but Conveyor recorded no review handoff for it.",
+			unchangedReplay+" No review handoff exists.",
+			core.RefusalStatusStep(core.RefusalOperator, "Read the task status to check where review stopped.", order.TaskID))
 	}
 	cfg, err := s.config(ctx)
 	if err != nil {
@@ -1699,4 +1710,42 @@ func (s *Service) taskVerificationEvidence(ctx context.Context, taskID string) (
 		return evidence[i].CreatedAt.Before(evidence[j].CreatedAt)
 	})
 	return evidence, nil
+}
+
+// unchangedReplay is what a refused submission replay leaves.
+const unchangedReplay = "The recorded head stays as it is."
+
+// refuseChange is a refused submission whose message is the text cause had
+// before, so direct error readers see no change. cause keeps its Refuse mark,
+// and so its status (req-refusal-next-step AC-1.1, AC-1.3; DEC-184(1);
+// feature-refusal-next-step change 3).
+func refuseChange(cause error, code string, actor core.RefusalActor, step, unchanged string) error {
+	return core.RefuseActor(cause, code, cause.Error(), unchanged, actor, step)
+}
+
+// refuseChangeSafe is a refused change submission whose message states the
+// cause without the forge, driver, or token text that cause carries.
+func refuseChangeSafe(cause error, code, message string, actor core.RefusalActor, step string) error {
+	return core.RefuseActor(cause, code, message, core.RefusalUnchangedChange, actor, step)
+}
+
+// refuseChangeWithoutStep is a refused change submission with no next step.
+// It names the task status read (req-refusal-next-step AC-1.2).
+func refuseChangeWithoutStep(cause error, code, taskID string) error {
+	return core.RefuseWithoutStep(cause, code, cause.Error(), core.RefusalUnchangedChange, taskID)
+}
+
+// refuseRejectedHead refuses a submission of a head that review already
+// rejected. Its one next step is a new commit; a dispute is its own request
+// (req-refusal-next-step AC-1.1, AC-1.3).
+func refuseRejectedHead(cause error, headSHA string) error {
+	return core.RefuseInput(cause, "submitted_head_rejected", "Review already rejected head "+headSHA+".",
+		core.RefusalUnchangedChange, "Push a new commit that addresses the findings.")
+}
+
+// refuseForgeContext refuses a submission or preview when Conveyor cannot
+// resolve the workspace's GitHub access. The forge text stays in the cause.
+func refuseForgeContext(cause error, unchanged string) error {
+	return core.RefuseActor(cause, "forge_context", "Conveyor cannot reach GitHub with the workspace's GitHub connection.",
+		unchanged, core.RefusalOperator, "Check the GitHub connection of the workspace.")
 }

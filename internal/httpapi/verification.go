@@ -99,7 +99,7 @@ func (s *Server) callVerificationMCP(r *http.Request, name string, args map[stri
 		switch k {
 		case "workspace_id", "work_order_id", "session_id", "client_token":
 			if _, ok := v.(string); !ok {
-				return nil, store.ErrVerificationInvalid
+				return nil, verificationRequestRefusal(store.ErrVerificationInvalid, "verification_invalid", "The verification request has a field of the wrong type.", "Check the request against the schema of the operation.")
 			}
 		default:
 			payload[k] = v
@@ -107,7 +107,7 @@ func (s *Server) callVerificationMCP(r *http.Request, name string, args map[stri
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
-		return nil, store.ErrVerificationInvalid
+		return nil, verificationRequestRefusal(store.ErrVerificationInvalid, "verification_invalid", "Conveyor cannot encode the verification request.", "Check the request against the schema of the operation.")
 	}
 	if s.WorkOrders == nil {
 		return nil, store.ErrVerificationAccess
@@ -130,13 +130,13 @@ func (s *Server) verificationOrder(w http.ResponseWriter, r *http.Request) {
 		args = map[string]any{}
 		for k, v := range r.URL.Query() {
 			if len(v) != 1 {
-				http.Error(w, "invalid verification request", 400)
+				writeVerificationInputRefusal(w, "verification_query_once", "The query repeats the field "+k+".", "Send each query field once.")
 				return
 			}
 			if k == "offset" {
 				n, err := strconv.Atoi(v[0])
 				if err != nil {
-					http.Error(w, "invalid verification request", 400)
+					writeVerificationInputRefusal(w, "verification_offset", "The offset is not an integer.", "Supply offset as an integer.")
 					return
 				}
 				args[k] = n
@@ -147,11 +147,11 @@ func (s *Server) verificationOrder(w http.ResponseWriter, r *http.Request) {
 	} else {
 		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 8<<20))
 		if err != nil {
-			http.Error(w, "invalid verification request", 400)
+			writeVerificationInputRefusal(w, "verification_body", "Conveyor cannot read the request body, or it is larger than 8 MiB.", "Send a readable request body of 8 MiB or less.")
 			return
 		}
 		if err = core.DecodeVerificationRequest(raw, &args); err != nil {
-			http.Error(w, "invalid verification request", 400)
+			writeVerificationInputRefusal(w, "verification_json", "The request body is not one valid verification request object.", "Send one valid JSON object for the verification request.")
 			return
 		}
 	}
@@ -203,7 +203,13 @@ func (s *Server) verificationOrder(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, store.ErrVerificationConflict) || errors.Is(err, store.ErrVerificationState) {
 			code = http.StatusConflict
 		}
-		// Foreign scope and underlying database/forge errors never carry payloads.
+		// A refusal that its origin proved safe answers the shared body under
+		// the same status. Foreign scope, masked answers, and underlying
+		// database or forge errors never carry payloads (req-refusal-next-step
+		// AC-1.6; DEC-19).
+		if code != http.StatusNotFound && writeTypedRefusal(w, err, code) {
+			return
+		}
 		message := "invalid verification request"
 		if code == 404 {
 			message = "verification access refused"
@@ -215,4 +221,23 @@ func (s *Server) verificationOrder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, result)
+}
+
+// verificationUnchanged is what a refused verification request leaves.
+const verificationUnchanged = "Conveyor did not accept this verification request."
+
+// verificationRequestRefusal is a refused verification request that the
+// caller corrects. It is returned only after the workspace authorization, so
+// it shows nothing beyond the caller's own request (req-refusal-next-step
+// AC-1.1, AC-1.6).
+func verificationRequestRefusal(class error, code, message, step string) error {
+	return core.RefuseInput(class, code, message, verificationUnchanged, step)
+}
+
+// writeVerificationInputRefusal answers a request whose query or body cannot
+// be read. The refusal concerns the caller's own input alone, so it keeps its
+// 400 and carries the shared body (feature-refusal-next-step change 3).
+func writeVerificationInputRefusal(w http.ResponseWriter, code, message, step string) {
+	refusal, _ := refusalFromError(verificationRequestRefusal(store.ErrVerificationInvalid, code, message, step))
+	writeRefusal(w, http.StatusBadRequest, refusal)
 }

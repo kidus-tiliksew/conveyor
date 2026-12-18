@@ -125,7 +125,7 @@ func (s *Server) submitWorkOrderVerdict(w http.ResponseWriter, r *http.Request) 
 	}
 	result, err := s.callMCPTool(r, "submit_review_verdict", request)
 	if err != nil {
-		writeWorkOrderToolError(w, r, err)
+		writeVerdictError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, result)
@@ -188,4 +188,22 @@ func (s *Server) getSubmissionTemplate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, result)
+}
+
+// writeVerdictError answers a refused review verdict with the status it had
+// before the verdict refusals took the shared shape. A verdict refusal whose
+// cause was no operation refusal answered the generic 500, so it keeps 500
+// and now carries the shared body. Only validation checks build these
+// refusals, so a store failure still answers the generic 500. Every other
+// error answers as writeWorkOrderToolError does (req-refusal-next-step AC-1.1;
+// DEC-105(1); feature-refusal-next-step change 3).
+func writeVerdictError(w http.ResponseWriter, r *http.Request, err error) {
+	var invalid *invalidToolArgumentError
+	if !errors.As(err, &invalid) && !errors.Is(err, errWorkspaceNotVisible) {
+		if refusal, ok := refusalFromError(err); ok && refusal.verification == nil && !refusalCauseIsOperationRefusal(err) {
+			writeRefusal(w, http.StatusInternalServerError, refusal)
+			return
+		}
+	}
+	writeWorkOrderToolError(w, r, err)
 }

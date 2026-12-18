@@ -438,7 +438,7 @@ func (s *Service) prepareVerification(ctx context.Context, b store.VerificationS
 	scopeHash := fmt.Sprintf("%x", sha256.Sum256(scopeBytes))
 	if snapshot, err := b.ReadVerification(ctx, a, "request:"+r.RequestKey); err == nil {
 		if snapshot.Contexts[0].WorkOrderAttemptID != a.WorkOrderAttemptID || snapshot.Contexts[0].RequestDigest != scopeHash {
-			return nil, store.ErrVerificationConflict
+			return nil, verificationRetryConflict()
 		}
 		return snapshot, nil
 	} else if !errors.Is(err, store.ErrVerificationAccess) {
@@ -551,7 +551,7 @@ func (s *Service) prepareVerification(ctx context.Context, b store.VerificationS
 			return nil, readErr
 		}
 		if snapshot.Contexts[0].RequestDigest != scopeHash {
-			return nil, store.ErrVerificationConflict
+			return nil, verificationRetryConflict()
 		}
 		return snapshot, nil
 	}
@@ -759,4 +759,15 @@ func verificationDeclarationDiagnostics(repository string, m *verification.Manif
 		out = append(out, verification.Diagnostic{Path: "discovery." + repository + "." + d.Path, Message: message})
 	}
 	return out
+}
+
+// verificationRetryConflict refuses a prepare request whose key names an
+// earlier request of the caller's own order with another scope. The check runs
+// after the claim is authenticated, so the refusal shows nothing beyond the
+// caller's own order (req-refusal-next-step AC-1.1, AC-1.6;
+// component-verification-service).
+func verificationRetryConflict() error {
+	return core.RefuseInput(store.ErrVerificationConflict, "verification_retry_conflict",
+		"This request key already names a verification request with another scope.",
+		"Conveyor did not accept this verification request.", "Check the existing attempt before you retry.")
 }

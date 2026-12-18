@@ -589,16 +589,16 @@ func NormalizeGovernanceAssessment(value *GovernanceAssessment) error {
 	}
 	if value.DesignApplicable == nil && value.DecisionCitable == nil {
 		if value.Applicable == nil {
-			return fmt.Errorf("governance assessment requires design_applicable and decision_citable (or legacy applicable)")
+			return refuseVerdictInput("governance_flags", "Supply design_applicable and decision_citable.", "governance assessment requires design_applicable and decision_citable (or legacy applicable)")
 		}
 		value.legacyApplicable = true
 		design, decision := *value.Applicable, *value.Applicable
 		value.DesignApplicable, value.DecisionCitable = &design, &decision
 	} else if value.DesignApplicable == nil || value.DecisionCitable == nil {
-		return fmt.Errorf("governance assessment requires both design_applicable and decision_citable")
+		return refuseVerdictInput("governance_pair", "Supply design_applicable and decision_citable together.", "governance assessment requires both design_applicable and decision_citable")
 	}
 	if value.Applicable != nil && *value.Applicable != *value.DesignApplicable {
-		return fmt.Errorf("governance assessment legacy applicable must match design_applicable")
+		return refuseVerdictInput("governance_legacy", "Set applicable to the same value as design_applicable.", "governance assessment legacy applicable must match design_applicable")
 	}
 	lists := []*[]string{&value.CitedIDs, &value.UnknownIDs, &value.UngovernedIDs, &value.SupersededIDs, &value.Conflicts}
 	seen := map[string]int{}
@@ -611,7 +611,7 @@ func NormalizeGovernanceAssessment(value *GovernanceAssessment) error {
 				continue
 			}
 			if prior, exists := seen[item]; exists && prior != i {
-				return fmt.Errorf("governance assessment finding %q appears in more than one category", item)
+				return refuseVerdictInput("governance_duplicate", "Put each finding in one governance category.", "governance assessment finding %q appears in more than one category", item)
 			}
 			seen[item], unique[item] = i, true
 			out = append(out, item)

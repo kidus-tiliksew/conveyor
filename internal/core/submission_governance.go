@@ -70,21 +70,21 @@ func ValidateSubmissionGovernanceDispositions(dispositions []SubmissionGovernanc
 	for _, item := range dispositions {
 		id := strings.TrimSpace(item.DesignID)
 		if id == "" {
-			return fmt.Errorf("design_id is required")
+			return refuseChangeInput("design_required", "Supply a design ID for each governance disposition.", "design_id is required")
 		}
 		disposition := strings.TrimSpace(item.Disposition)
 		if disposition != SubmissionGovernanceAttach && disposition != SubmissionGovernanceSkip {
-			return fmt.Errorf("unknown governance disposition %q", item.Disposition)
+			return refuseChangeInput("design_action", "Choose attach or skip for the design.", "unknown governance disposition %q", item.Disposition)
 		}
 		if seen[id] {
-			return fmt.Errorf("repeated design_id %q", id)
+			return refuseChangeInput("design_repeat", "List the design once.", "repeated design_id %q", id)
 		}
 		seen[id] = true
 		if disposition == SubmissionGovernanceSkip && strings.TrimSpace(item.Reason) == "" {
-			return fmt.Errorf("skip reason is required")
+			return refuseChangeInput("skip_reason", "Explain why you skipped the design.", "skip reason is required")
 		}
 		if len(item.Reason) > SubmissionGovernanceReasonMaxBytes {
-			return fmt.Errorf("reason exceeds %d bytes", SubmissionGovernanceReasonMaxBytes)
+			return refuseChangeInput("reason_size", fmt.Sprintf("Shorten the reason to at most %d bytes.", SubmissionGovernanceReasonMaxBytes), "reason exceeds %d bytes", SubmissionGovernanceReasonMaxBytes)
 		}
 	}
 	return nil
@@ -103,7 +103,7 @@ func ValidateSubmissionGovernanceCandidateMembership(dispositions []SubmissionGo
 	for _, item := range dispositions {
 		id := strings.TrimSpace(item.DesignID)
 		if !allowed[id] {
-			return fmt.Errorf("governance disposition design_id %q is not a current candidate (candidates: %s)", id, strings.Join(ids, ", "))
+			return refuseChangeInput("design_not_candidate", "Use only the current preview candidates.", "governance disposition design_id %q is not a current candidate (candidates: %s)", id, strings.Join(ids, ", "))
 		}
 	}
 	return nil

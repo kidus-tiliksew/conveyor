@@ -166,7 +166,7 @@ func TestSubmitForReviewGovernanceFailuresPrecedeReviewSideEffects(t *testing.T)
 				},
 			}
 			prepareSubmissionTest(service)
-			if _, err = service.SubmitForReview(ctx, job.ID, "implementer", submissionTestHead(service)); err == nil || !strings.Contains(err.Error(), test.wantDetail) {
+			if _, err = service.SubmitForReview(ctx, job.ID, "implementer", submissionTestHead(service)); err == nil || !strings.Contains(refusalCauseText(err), test.wantDetail) {
 				t.Fatalf("submit error=%v", err)
 			}
 			order, orderErr := base.GetWorkOrder(ctx, job.ID)
@@ -1021,19 +1021,20 @@ func TestConflictFixSubmissionPullRequestRefusals(t *testing.T) {
 		lookup func(context.Context, string, string) (githubtrigger.SubmissionPullRequest, error)
 		wait   func(context.Context, time.Duration) error
 		want   string
+		code   string
 		reads  int
 		waits  []time.Duration
 	}{
-		{name: "permanent mismatch", head: func(int) string { return "conflict-head" }, want: "pull_request_head_mismatch: branch conveyor/conflict-submit expected head fix-head observed head conflict-head", reads: 6, waits: submissionPRHeadBackoff},
-		{name: "wrong base", base: "release", want: "pull_request_base_mismatch", reads: 1},
-		{name: "wrong base and head", head: func(int) string { return "conflict-head" }, base: "release", want: "pull_request_head_mismatch", reads: 1},
+		{name: "permanent mismatch", head: func(int) string { return "conflict-head" }, want: "pull_request_head_mismatch: branch conveyor/conflict-submit expected head fix-head observed head conflict-head", code: "pull_request_head_mismatch", reads: 6, waits: submissionPRHeadBackoff},
+		{name: "wrong base", base: "release", want: "pull_request_base_mismatch", code: "pull_request_base_mismatch", reads: 1},
+		{name: "wrong base and head", head: func(int) string { return "conflict-head" }, base: "release", want: "pull_request_head_mismatch", code: "pull_request_head_mismatch", reads: 1},
 		{name: "missing pull request", lookup: func(context.Context, string, string) (githubtrigger.SubmissionPullRequest, error) {
 			return githubtrigger.SubmissionPullRequest{}, nil
-		}, want: "pull_request_missing", reads: 0},
+		}, want: "pull_request_missing", code: "pull_request_missing", reads: 0},
 		{name: "forge failure", lookup: func(context.Context, string, string) (githubtrigger.SubmissionPullRequest, error) {
 			return githubtrigger.SubmissionPullRequest{}, errors.New("forge unavailable")
-		}, want: "read pull request for branch conveyor/conflict-submit expected head fix-head: forge unavailable", reads: 0},
-		{name: "cancelled wait", head: func(int) string { return "conflict-head" }, wait: func(context.Context, time.Duration) error { return context.Canceled }, want: "context canceled", reads: 1},
+		}, want: "read pull request for branch conveyor/conflict-submit expected head fix-head: forge unavailable", code: "pr_read", reads: 0},
+		{name: "cancelled wait", head: func(int) string { return "conflict-head" }, wait: func(context.Context, time.Duration) error { return context.Canceled }, want: "context canceled", code: "pr_head_wait", reads: 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f := newConflictSubmission(t, config.PolicyContract{})
@@ -1051,7 +1052,10 @@ func TestConflictFixSubmissionPullRequestRefusals(t *testing.T) {
 			}
 			events := f.eventCount(t)
 			_, err := f.submit("fixer", "fix-head")
-			if err == nil || !strings.Contains(err.Error(), test.want) {
+			// The forge text stays in the cause and never in the message
+			// (req-refusal-next-step AC-1.1; feature-refusal-next-step).
+			if err == nil || !strings.Contains(refusalCauseText(err), test.want) || refusalCode(err) != test.code ||
+				(test.code == "pr_read" && strings.Contains(err.Error(), "forge unavailable")) {
 				t.Fatalf("err=%v want %q", err, test.want)
 			}
 			if f.reads != test.reads || len(f.waits) != len(test.waits) || (len(test.waits) > 0 && !reflect.DeepEqual(f.waits, test.waits)) {
@@ -1324,7 +1328,13 @@ func TestConflictFixSubmissionRefusesUnprovenRefreshAndForeignReplays(t *testing
 			t.Fatal(err)
 		}
 		events := f.eventCount(t)
-		if _, err = f.submit("fixer", "fix-head"); err == nil || !strings.Contains(err.Error(), "is not complete") || f.eventCount(t) != events {
+		_, err = f.submit("fixer", "fix-head")
+		var incomplete *core.Refusal
+		if !errors.As(err, &incomplete) || (incomplete.Code != "submission_job_incomplete" || incomplete.NextStep == nil || incomplete.NextStep.Actor != core.RefusalOperator ||
+			incomplete.NextStep.Command != "conveyor task status "+f.task.ID || !errors.Is(err, store.ErrRefusal)) {
+			t.Fatalf("job incomplete refusal = %+v", incomplete)
+		}
+		if err == nil || !strings.Contains(err.Error(), "is not complete") || f.eventCount(t) != events {
 			t.Fatalf("err=%v events %d→%d", err, events, f.eventCount(t))
 		}
 	})
@@ -1491,7 +1501,7 @@ func assertPartialSubmissionRefused(t *testing.T, st store.Store, ctx context.Co
 	}
 	for attempt := 0; attempt < 2; attempt++ {
 		result, err := service.SubmitForReview(ctx, orderID, session, head)
-		if err == nil || result != nil || !strings.Contains(err.Error(), "review handoff was not recorded") {
+		if err == nil || result != nil || refusalCode(err) != "submission_handoff_missing" || !strings.Contains(refusalCauseText(err), "review handoff was not recorded") {
 			t.Fatalf("retry %d of a partial submission result=%v err=%v", attempt, result, err)
 		}
 	}
@@ -1665,7 +1675,7 @@ func TestConflictFixSubmissionRefusesSupersededRefreshRound(t *testing.T) {
 		}
 		f.supersedeRound(t, 2)
 		events := f.eventCount(t)
-		if replay, err := f.submit("fixer", "fix-head"); err == nil || replay != nil || !strings.Contains(err.Error(), "review handoff was not recorded") {
+		if replay, err := f.submit("fixer", "fix-head"); err == nil || replay != nil || refusalCode(err) != "submission_handoff_missing" || !strings.Contains(refusalCauseText(err), "review handoff was not recorded") {
 			t.Fatalf("superseded refresh replay=%v err=%v", replay, err)
 		}
 		if f.eventCount(t) != events || f.reconciled != 0 {

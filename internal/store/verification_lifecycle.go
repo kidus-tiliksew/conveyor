@@ -320,7 +320,11 @@ func verificationAttemptMutation(c VerificationCommand, rows []VerificationRow, 
 				}
 			}
 			if successorAuthorization < 0 {
-				return verificationRefusal(ErrVerificationState, VerificationCodeRetryAuthorizationRequired, "subject", verificationRemedyRetry, "the latest attempt %s of %s has retry policy operator_action_required and no unused operator authorization matches.", gated.ID, verificationSubjectName(v.Subject))
+				// The verifier's checkpoint comes before a person can
+				// authorize a retry, so the caller takes the next step
+				// (req-refusal-next-step AC-1.1).
+				return withVerificationStep(verificationRefusal(ErrVerificationState, VerificationCodeRetryAuthorizationRequired, "subject", verificationRemedyRetry, "the latest attempt %s of %s has retry policy operator_action_required and no unused operator authorization matches.", gated.ID, verificationSubjectName(v.Subject)),
+					core.RefusalThisAgent, "Submit operator_action_required, so that the operator can authorize one retry.")
 			}
 			// The Successor binding below keeps the authorization single-use.
 			// One recovery records its ID on every attempt it names, so the ID

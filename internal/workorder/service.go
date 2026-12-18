@@ -1972,7 +1972,8 @@ func (s *Service) submitStageDocumentLocked(ctx context.Context, id, session str
 		return nil, err
 	}
 	if order.Stage != core.StageSpec {
-		return nil, fmt.Errorf("work order %s is not spec", id)
+		cause := fmt.Errorf("work order %s is not spec", id)
+		return nil, core.RefuseInput(cause, "plan_stage", cause.Error(), core.RefusalUnchangedPlan, "Submit the plan with the plan order of the task.")
 	}
 	if err = s.enforce(ctx, order); err != nil {
 		return nil, err
@@ -1994,7 +1995,8 @@ func (s *Service) submitStageDocumentLocked(ctx context.Context, id, session str
 		}
 	}
 	if !found {
-		return nil, fmt.Errorf("spec job unavailable")
+		cause := fmt.Errorf("spec job unavailable")
+		return nil, core.RefuseWithoutStep(cause, "plan_job_missing", cause.Error(), core.RefusalUnchangedPlan, task.ID)
 	}
 	submitted, err := apply(ctx, task, job, order)
 	if err != nil {
@@ -2399,7 +2401,8 @@ func (s *Service) SubmitVerdict(ctx context.Context, id, session string, review 
 		return nil, err
 	}
 	if order.Stage != core.StageReview {
-		return nil, fmt.Errorf("work order %s is not review", id)
+		cause := fmt.Errorf("work order %s is not review", id)
+		return nil, core.RefuseInput(cause, "verdict_stage", cause.Error(), core.RefusalUnchangedVerdict, "Submit the verdict with a review order.")
 	}
 	if err = s.enforce(ctx, order); err != nil {
 		return nil, err
@@ -2425,7 +2428,8 @@ func (s *Service) SubmitVerdict(ctx context.Context, id, session string, review 
 	if task.SetupContract.VerifyStage {
 		reader, ok := s.Store.(store.VerificationReviewReader)
 		if !ok {
-			return nil, store.ErrVerificationState
+			return nil, core.RefuseWithoutStep(store.ErrVerificationState, "review_verification_unavailable",
+				"Conveyor cannot read the sealed verification for this review.", core.RefusalUnchangedVerdict, task.ID)
 		}
 		state, e := reader.ReadVerificationReview(ctx, task.ID, order.ID)
 		if e != nil {
@@ -2449,7 +2453,8 @@ func (s *Service) SubmitVerdict(ctx context.Context, id, session string, review 
 		}
 	}
 	if !found {
-		return nil, fmt.Errorf("review job unavailable")
+		cause := fmt.Errorf("review job unavailable")
+		return nil, core.RefuseWithoutStep(cause, "verdict_job_missing", cause.Error(), core.RefusalUnchangedVerdict, task.ID)
 	}
 	freshness := s.refreshContext(ctx, order, "", "context.verdict_refresh_observed")
 	// The decision command judges the caller's credential-derived claimant,
