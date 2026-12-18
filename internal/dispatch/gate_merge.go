@@ -576,10 +576,21 @@ func (d *Dispatcher) refuseApproveOnMovedHeadLocked(ctx context.Context, task co
 	if pr.Merged {
 		return nil
 	}
-	if strings.TrimSpace(pr.HeadSHA) == "" {
+	head := strings.TrimSpace(pr.HeadSHA)
+	if head == "" {
 		return &ErrGateMergeNotReady{State: "UNKNOWN"}
 	}
-	return d.refuseMovedGateHeadLocked(ctx, task, pr)
+	if err = d.refuseMovedGateHeadLocked(ctx, task, pr); err != nil {
+		return err
+	}
+	// A moved head that started nothing, as while an active conflict-fix
+	// order keeps the gate, still never lets approve bind the old reviewed
+	// head. The act answers UNKNOWN, as the merge act's readiness peek does,
+	// and the fix stays in control (req-review-gates-evidence AC-4.7).
+	if d.gateReviewedHead(ctx, task) != head {
+		return &ErrGateMergeNotReady{State: "UNKNOWN"}
+	}
+	return nil
 }
 
 // ApplyBasePushDelivery applies a push delivery to the merge_approval gates

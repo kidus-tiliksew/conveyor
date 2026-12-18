@@ -890,6 +890,31 @@ func TestGateRefreshLeavesOtherGatesAndActiveFixes(t *testing.T) {
 			t.Fatalf("err=%v", err)
 		}
 		assertNoGateRefresh(t, st, ctx, task.ID, before)
+		// The ordinary approve act on the moved head refuses as UNKNOWN,
+		// which the intervention route answers with 409. It binds no old
+		// head, records no approval or intervention, and starts no
+		// competing refresh while the fix keeps control
+		// (req-review-gates-evidence AC-4.7).
+		err = d.HandleIntervention(ctx, task, core.Job{}, core.Intervention{TaskID: task.ID, Action: core.InterventionApprove, ReasonCode: "approved"})
+		notReady = nil
+		if !errors.As(err, &notReady) || notReady.State != "UNKNOWN" || notReady.Refresh != "" {
+			t.Fatalf("approve err=%v", err)
+		}
+		assertNoGateRefresh(t, st, ctx, task.ID, before)
+		current, _ := st.GetTask(ctx, task.ID)
+		if current.ApprovedHeadSHA != "" || current.RefreshHeadSHA != "" {
+			t.Fatalf("task=%+v", current)
+		}
+		if items, _ := st.ListInterventions(ctx, task.ID); len(items) != 0 {
+			t.Fatalf("interventions=%+v", items)
+		}
+		if approvals, _ := st.ListTaskApprovals(ctx, task.ID); len(approvals) != 0 {
+			t.Fatalf("approvals=%+v", approvals)
+		}
+		orders, _ := st.ListTaskWorkOrders(ctx, task.ID)
+		if len(orders) != 1 || orders[0].ID != job.ID || orders[0].State != core.WorkOrderQueued {
+			t.Fatalf("orders=%+v", orders)
+		}
 	})
 }
 
