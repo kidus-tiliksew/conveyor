@@ -581,6 +581,9 @@ func (c *client) send(method, path string, body []byte, headers map[string]strin
 		if resp.StatusCode == http.StatusUnauthorized {
 			return nil, &apiStatusError{Status: resp.StatusCode, message: fmt.Sprintf("%s: %s (%s)", resp.Status, bytes.TrimSpace(msg), c.credentialDiagnostic())}
 		}
+		if refusal, ok := core.ParseRefusalBody(msg); ok {
+			return nil, &apiStatusError{Status: resp.StatusCode, Body: msg, Code: refusal.Error, message: refusal.CommandText()}
+		}
 		return nil, &apiStatusError{Status: resp.StatusCode, Body: msg, message: fmt.Sprintf("%s: %s", resp.Status, bytes.TrimSpace(msg))}
 	}
 	return resp, nil
@@ -588,12 +591,17 @@ func (c *client) send(method, path string, body []byte, headers map[string]strin
 
 // apiStatusError is a refused request. Its text is the status and the
 // server's message; Status lets a caller branch on one status, such as a 404
-// from a server that predates a route.
+// from a server that predates a route. A typed refusal body reads as
+// "<message> <unchanged> Next: <step> (<command>)" in place of the status and
+// raw body, and Code holds its code (DEC-184(2); feature-refusal-next-step
+// change 1).
 type apiStatusError struct {
 	Status int
 	// Body is the response body as the server sent it, for a caller that
 	// reads a structured refusal. It is unset on a 401.
-	Body    []byte
+	Body []byte
+	// Code is a typed refusal's code, and "" for any other body.
+	Code    string
 	message string
 }
 
@@ -771,15 +779,37 @@ func (c *client) restartPullRequest(ctx context.Context, task core.Task) (github
 type workerHTTPError struct {
 	StatusCode int
 	Status     string
-	Message    string
-	Code       string
+	// Message is the response body as the server sent it, trimmed.
+	Message string
+	// Code is a typed refusal body's code, or the X-Conveyor-Error-Code
+	// header that an older server may send.
+	Code string
+	// refusal is a typed refusal body's text, "" for any other body.
+	refusal string
 }
 
 func (e *workerHTTPError) Error() string {
+	if e.refusal != "" {
+		return e.refusal
+	}
 	if e.Message == "" {
 		return e.Status
 	}
 	return e.Status + ": " + e.Message
+}
+
+// newWorkerHTTPError reads one failed response. A typed refusal body supplies
+// the code and the text "<message> <unchanged> Next: <step> (<command>)";
+// any other body keeps its status and raw text, and its code comes from the
+// X-Conveyor-Error-Code header (DEC-184(2); feature-refusal-next-step
+// change 1).
+func newWorkerHTTPError(resp *http.Response) *workerHTTPError {
+	message, _ := io.ReadAll(resp.Body)
+	failure := &workerHTTPError{StatusCode: resp.StatusCode, Status: resp.Status, Message: string(bytes.TrimSpace(message)), Code: resp.Header.Get("X-Conveyor-Error-Code")}
+	if refusal, ok := core.ParseRefusalBody(message); ok {
+		failure.Code, failure.refusal = refusal.Error, refusal.CommandText()
+	}
+	return failure
 }
 
 // transientWorkerError is deliberately narrow: authentication, conflicts,
@@ -825,8 +855,7 @@ func (c *client) workerObserveContext(ctx context.Context, path, ifNoneMatch str
 		return ifNoneMatch, true, nil
 	}
 	if resp.StatusCode >= 300 {
-		message, _ := io.ReadAll(resp.Body)
-		return "", false, &workerHTTPError{StatusCode: resp.StatusCode, Status: resp.Status, Message: string(bytes.TrimSpace(message)), Code: resp.Header.Get("X-Conveyor-Error-Code")}
+		return "", false, newWorkerHTTPError(resp)
 	}
 	if out != nil {
 		if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
@@ -868,8 +897,7 @@ func (c *client) workerDoContext(ctx context.Context, method, path string, body 
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
-		message, _ := io.ReadAll(resp.Body)
-		return &workerHTTPError{StatusCode: resp.StatusCode, Status: resp.Status, Message: string(bytes.TrimSpace(message)), Code: resp.Header.Get("X-Conveyor-Error-Code")}
+		return newWorkerHTTPError(resp)
 	}
 	if resp.StatusCode == http.StatusNoContent || out == nil {
 		return nil

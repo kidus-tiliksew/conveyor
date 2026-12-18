@@ -1111,3 +1111,36 @@ A few properties hold across the whole surface:
   Quote that ID when reporting the failure: it finds the server's log line
   for the call. The backend logs the driver error just before that line, and
   the driver error never reaches the client.
+- A typed refusal keeps one text item, and that text is complete by itself.
+  It reads `<code>: <message> <unchanged> Next: <actor>: <step>
+  (tool <call>; command <command>)`.
+  - The actor is `You`, `Another agent`, `The operator`, or `Conveyor`.
+  - A step with an earliest time adds `Not before <time>.`.
+  - The parentheses name only the invocations that the step has, with the
+    real task or work order ID in place.
+  - A refusal with no next step has no `Next:` part. Its unchanged text names
+    `conveyor task status <id>`.
+  - A verification refusal adds `Field: <field>.` after its message.
+
+  The result also carries the REST body as `structuredContent`:
+
+  ```json
+  {"error": "work_order_already_claimed",
+   "message": "Work order <order-id> already has a live claim.",
+   "unchanged": "The current agent keeps the lease.",
+   "next_step": {"actor": "this_agent", "text": "Read the task status.",
+                 "tool": "get_task_status({\"task_id\":\"<task-id>\"})",
+                 "command": "conveyor task status <task-id>"}}
+  ```
+
+  - `error` is the stable code. Branch on it, never on the text.
+  - `actor` is `this_agent`, `any_agent`, `operator`, or `factory`.
+  - `tool`, `command`, and `after` appear only when they are set. `after` is
+    an RFC 3339 UTC time.
+  - `next_step` is `null` when the refusal has no next step.
+  - A verification refusal keeps `code`, `field`, `rule`, and `remedy`. Its
+    rule is the `message`, and its remedy is the step text.
+  - The REST route that refuses sends the same body, with the code in the
+    `X-Conveyor-Error-Code` header, and keeps its status.
+  - Every other tool error keeps its text and has no `structuredContent`.
+  - A refusal of something the caller cannot see adds no detail.

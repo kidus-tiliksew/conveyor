@@ -402,8 +402,8 @@ func TestVerificationOperationPrepareMismatchSurfaces(t *testing.T) {
 			t.Fatalf("MCP %s: %v, want %s at %s", code, mcpErr, code, field)
 		}
 		response := verificationRESTCall(s, ctx, id, "prepare_verification_operation", args)
-		var body map[string]string
-		if response.Code != http.StatusConflict || json.Unmarshal(response.Body.Bytes(), &body) != nil || body["code"] != code || body["field"] != field || body["rule"] != refusal.Rule || body["remedy"] != refusal.Remedy {
+		body, ok := decodeVerificationRESTRefusal(response, refusal)
+		if response.Code != http.StatusConflict || !ok || body.Code != code || body.Field != field {
 			t.Fatalf("REST %s: %d %s", code, response.Code, response.Body)
 		}
 		after, listErr := s.Store.ListEvents(ctx, order.TaskID)
@@ -552,8 +552,8 @@ func TestVerificationCheckpointRemedyAndMissingGrant(t *testing.T) {
 			t.Fatalf("MCP %s: %v", outcome, err)
 		}
 		response := verificationRESTCall(s, ctx, id, "submit_verification", args)
-		var body map[string]string
-		if response.Code != http.StatusBadRequest || json.Unmarshal(response.Body.Bytes(), &body) != nil || body["code"] != "verification_outcome_unsupported" || body["remedy"] != store.VerificationOutcomeRemedy || strings.Contains(response.Body.String(), vc.ID) {
+		var body verificationRESTRefusal
+		if response.Code != http.StatusBadRequest || json.Unmarshal(response.Body.Bytes(), &body) != nil || body.Code != "verification_outcome_unsupported" || body.Error != body.Code || body.Remedy != store.VerificationOutcomeRemedy || strings.Contains(response.Body.String(), vc.ID) {
 			t.Fatalf("REST %s: %d %s", outcome, response.Code, response.Body)
 		}
 		args["session_id"] = "foreign"
@@ -703,8 +703,8 @@ func (f *noEligibleKitFixture) refused(name string, input any, code, field strin
 	if !errors.As(err, &refusal) || refusal.Code != code || refusal.Field != field || refusal.Rule == "" || refusal.Remedy == "" || !strings.Contains(err.Error(), code+" at "+field+": ") {
 		f.t.Fatalf("%s MCP: %v, want %s at %s", name, err, code, field)
 	}
-	var body map[string]string
-	if response.Code != status || json.Unmarshal(response.Body.Bytes(), &body) != nil || body["code"] != code || body["field"] != field || body["rule"] != refusal.Rule || body["remedy"] != refusal.Remedy {
+	body, ok := decodeVerificationRESTRefusal(response, refusal)
+	if response.Code != status || !ok || body.Code != code || body.Field != field {
 		f.t.Fatalf("%s REST: %d %s, want %d %s", name, response.Code, response.Body, status, code)
 	}
 	after, err := f.s.Store.ListEvents(f.ctx, f.order.TaskID)
@@ -2086,8 +2086,8 @@ func TestVerificationPermissionRoutesRemoved(t *testing.T) {
 		t.Fatalf("MCP start with grant_id: %v", err)
 	}
 	response := verificationRESTCall(s, ctx, id, "start_verification_attempt", start)
-	var body map[string]string
-	if response.Code != http.StatusBadRequest || json.Unmarshal(response.Body.Bytes(), &body) != nil || body["code"] != store.VerificationCodeRequestShape || body["field"] != "grant_id" {
+	var body verificationRESTRefusal
+	if response.Code != http.StatusBadRequest || json.Unmarshal(response.Body.Bytes(), &body) != nil || body.Code != store.VerificationCodeRequestShape || body.Error != body.Code || body.Field != "grant_id" {
 		t.Fatalf("REST start with grant_id: %d %s", response.Code, response.Body)
 	}
 	after, err := s.Store.ListEvents(ctx, "verification-http")
@@ -2098,4 +2098,33 @@ func TestVerificationPermissionRoutesRemoved(t *testing.T) {
 	if err != nil || len(snapshot.Attempts) != 0 {
 		t.Fatalf("refused start wrote an attempt: %+v %v", snapshot.Attempts, err)
 	}
+}
+
+// verificationRESTRefusal is a verification refusal's REST body: the shared
+// refusal fields and the verification code, field, rule, and remedy
+// (feature-refusal-next-step change 1).
+type verificationRESTRefusal struct {
+	Error     string            `json:"error"`
+	Message   string            `json:"message"`
+	Unchanged string            `json:"unchanged"`
+	NextStep  *core.RefusalStep `json:"next_step"`
+	Code      string            `json:"code"`
+	Field     string            `json:"field"`
+	Rule      string            `json:"rule"`
+	Remedy    string            `json:"remedy"`
+}
+
+// decodeVerificationRESTRefusal reads a verification refusal's REST body and
+// reports whether it carries refusal as the shared shape: error is the code,
+// message is the rule, the remedy is the next step unchanged, and the code
+// header matches.
+func decodeVerificationRESTRefusal(response *httptest.ResponseRecorder, refusal *store.VerificationRefusal) (verificationRESTRefusal, bool) {
+	var body verificationRESTRefusal
+	if json.Unmarshal(response.Body.Bytes(), &body) != nil || refusal == nil {
+		return body, false
+	}
+	ok := body.Error == refusal.Code && body.Code == refusal.Code && body.Message == refusal.Rule && body.Rule == refusal.Rule &&
+		body.Remedy == refusal.Remedy && body.Unchanged == verificationRefusalUnchanged && body.NextStep != nil &&
+		body.NextStep.Text == refusal.Remedy && response.Header().Get(refusalErrorCodeHeader) == refusal.Code
+	return body, ok
 }

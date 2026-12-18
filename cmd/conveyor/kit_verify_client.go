@@ -10,6 +10,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/redact"
 )
 
@@ -91,6 +92,7 @@ func (k kitRPC) call(ctx context.Context, name string, input any, result any) er
 			Content []struct {
 				Text string `json:"text"`
 			} `json:"content"`
+			StructuredContent json.RawMessage `json:"structuredContent"`
 		} `json:"result"`
 		Error *struct {
 			Message string `json:"message"`
@@ -100,14 +102,15 @@ func (k kitRPC) call(ctx context.Context, name string, input any, result any) er
 		return err
 	}
 	if envelope.Error != nil {
-		return k.refused(name, envelope.Error.Message)
+		return k.refused(name, envelope.Error.Message, "")
 	}
 	if envelope.Result.IsError || len(envelope.Result.Content) != 1 {
-		text := ""
+		text, code := "", ""
 		if envelope.Result.IsError && len(envelope.Result.Content) == 1 {
 			text = envelope.Result.Content[0].Text
+			code = kitStructuredRefusalCode(envelope.Result.StructuredContent)
 		}
-		return k.refused(name, text)
+		return k.refused(name, text, code)
 	}
 	if result == nil {
 		return nil
@@ -126,13 +129,36 @@ type kitRPCRefusal struct {
 
 func (e *kitRPCRefusal) Error() string { return e.message }
 
+// kitStructuredRefusalCode reads the code of a typed refusal from an MCP
+// tool error's structured content (feature-refusal-next-step change 1). It
+// returns "" when the content is absent, is not a complete refusal body, or
+// names no verification code, so the reader falls back to the text.
+func kitStructuredRefusalCode(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	body, ok := core.ParseRefusalBody(raw)
+	if !ok || !kitVerificationCode(body.Error) {
+		return ""
+	}
+	return body.Error
+}
+
+// kitVerificationCode reports whether code is a verification refusal code.
+func kitVerificationCode(code string) bool {
+	return strings.HasPrefix(code, "verification_") && strings.Trim(code, "abcdefghijklmnopqrstuvwxyz0123456789_") == ""
+}
+
 // refused carries the server's refusal text, such as
+// "<code>: <rule> Field: <field>. <unchanged> Next: <step>" or the older
 // "<code> at <field>: <rule> <remedy>", so a verifier can correct the call.
-// The text passes the runner's exact-value redactor before it leaves the
-// runner. Without text it keeps the generic sentence. The result is an
-// ordinary error, so admission and checkpoint classification are unchanged
+// structured is the code that the tool error's structured content names, and
+// is preferred; without it the code is the text's first word, as an older
+// server sends it. The text passes the runner's exact-value redactor before it
+// leaves the runner. Without text it keeps the generic sentence. The result is
+// an ordinary error, so admission and checkpoint classification are unchanged
 // (component-verification-runner; component-verification-service).
-func (k kitRPC) refused(name, text string) error {
+func (k kitRPC) refused(name, text, structured string) error {
 	clean, _ := redact.New(append(kitParentSecrets(), k.client.token, k.claimToken)).Redact(text)
 	clean = strings.TrimSpace(strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) {
@@ -150,8 +176,12 @@ func (k kitRPC) refused(name, text string) error {
 		}
 		clean = clean[:cut] + "..."
 	}
-	code, _, _ := strings.Cut(clean, " ")
-	if !strings.HasPrefix(code, "verification_") || strings.Trim(code, "abcdefghijklmnopqrstuvwxyz0123456789_") != "" {
+	code := structured
+	if code == "" {
+		code, _, _ = strings.Cut(clean, " ")
+		code = strings.TrimSuffix(code, ":")
+	}
+	if !kitVerificationCode(code) {
 		code = ""
 	}
 	return &kitRPCRefusal{message: fmt.Sprintf("%s refused: %s", name, clean), code: code}
