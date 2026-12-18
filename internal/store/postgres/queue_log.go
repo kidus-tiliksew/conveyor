@@ -136,22 +136,21 @@ WHERE t.workspace_id = $1
           AND (
               EXISTS (
                   SELECT 1 FROM task_specs s
-                  WHERE s.workspace_id = t.workspace_id
-                    AND s.task_id = t.id
-                    AND s.version = (SELECT MAX(s2.version) FROM task_specs s2 WHERE s2.workspace_id = t.workspace_id AND s2.task_id = t.id)
+                  WHERE s.task_id = t.id
+                    AND s.version = (SELECT MAX(s2.version) FROM task_specs s2 WHERE s2.task_id = t.id)
                     AND s.approved
               )
               OR (
                   EXISTS (
                       SELECT 1 FROM work_orders wo
                       JOIN risk_orders ro ON ro.workspace_id = wo.workspace_id AND ro.work_order_id = wo.id
-                      JOIN task_specs s ON s.workspace_id = t.workspace_id AND s.task_id = t.id AND s.version = ro.plan_version
+                      JOIN task_specs s ON s.task_id = t.id AND s.version = ro.plan_version
                       WHERE wo.workspace_id = t.workspace_id
                         AND wo.task_id = t.id
                         AND wo.stage = 'risk'
                         AND wo.state = 'completed'
                         AND ro.plan_version > 0
-                        AND s.version = (SELECT MAX(s2.version) FROM task_specs s2 WHERE s2.workspace_id = t.workspace_id AND s2.task_id = t.id)
+                        AND s.version = (SELECT MAX(s2.version) FROM task_specs s2 WHERE s2.task_id = t.id)
                   )
                   AND NOT EXISTS (
                       SELECT 1 FROM work_orders wo_open

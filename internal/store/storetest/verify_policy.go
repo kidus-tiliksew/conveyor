@@ -435,6 +435,7 @@ func runFrozenPolicyOverrides(t *testing.T, x Fixture) {
 		SetupContract: config.PolicyContract{MaxBounces: 3, RefreshReview: config.RefreshReviewDelta, Review: config.ReviewPanel{Seats: []config.ReviewSeat{{}}}, StageTimeouts: config.PolicyStageTimeouts{Review: "1h"}},
 		CreatedAt:     time.Now().UTC(),
 	}
+	task.Branch = "conveyor/task-" + task.ID
 	requireOK(t, st.CreateTask(ctx, task))
 
 	maxBounces := 6
@@ -510,6 +511,7 @@ func runFrozenPolicyOverrides(t *testing.T, x Fixture) {
 		SetupContract: config.PolicyContract{MaxBounces: 1, RefreshReview: config.RefreshReviewDelta, Review: config.ReviewPanel{Seats: []config.ReviewSeat{{}}}, StageTimeouts: config.PolicyStageTimeouts{Review: "1h"}},
 		CreatedAt:     time.Now().UTC(),
 	}
+	inFlight.Branch = "conveyor/task-" + inFlight.ID
 	requireOK(t, st.CreateTask(ctx, inFlight))
 	// Record 1 prior bounce so MaxBounces=1 would hit the bounce limit on the next bounce.
 	bounceJobID := inFlight.ID + "-review-0-seat-1"
