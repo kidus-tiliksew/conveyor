@@ -109,7 +109,9 @@ cites:
   `--title`, `--base` (defaults to the crate branch or repository base),
   `--crate`, `--branch`, `--consolidation` (requires `--crate`), `--depends-on`,
   `--plan-state`, `--plan-file`, `--plan-base`, `--approve-plan`, and
-  `--merge-approval`.
+  `--merge-approval`. `conveyor task new` cannot attach `requirement_ids`; use
+  MCP `create_task` or a planning bundle (`conveyor plan push`) when filing
+  tasks that serve requirements.
 - `crate_id` names an open crate of the workspace. The task joins that crate
   when it is created. Send it only when the operator names the crate; omit
   `crate_id` to file an independent (uncrated) task. A crate

@@ -560,17 +560,21 @@ Use these outcomes when reporting queue progress:
      human approval. With `verify_stage` on, the new head must pass
      verification first. `review.refresh_skipped` with the reason
      `clean-rebase` records both heads. Never make this judgment yourself.
-  2. **Advisory-polish fast-close:** when an `advisory_polish` implement order
-     submits `accepted_advisory` on an unchanged head or a confined
-     fast-forward polish fix within `advisory_polish_max_lines`, Conveyor
-     fast-closes without opening a new review round (or falls back to normal
-     review when out-of-scope or over the line cap).
+  2. **Advisory-polish fast-close:** when `advisory_polish_skip_review` is
+     enabled (defaults off) and an implement order offered for `PolishPending`
+     (reason `advisory-polish`) submits `accepted_advisory` on an unchanged head
+     or a confined fast-forward polish fix within `advisory_polish_max_lines`,
+     Conveyor fast-closes without opening a new review round when `verify_stage`
+     is off, or leaves closure pending verification when `verify_stage` is on
+     (falling back to normal review/verification when out-of-scope or over the
+     line cap).
   3. **Per-seat approval carry-forward:** on a focused fast-forward fix
-     touching only cited open `p1`/`p2` paths, approving seats carry forward
-     rather than reopening; when changes spill outside those paths, only
-     affected seats reopen as per-seat delta reviews
-     (`approved_head_sha..head_sha`), and non-fast-forward history resets all
-     seats.
+     touching only cited open `p1`/`p2` paths (when every open blocking finding
+     has a `location`), approving seats carry forward rather than reopening;
+     when changes spill outside those paths, only affected seats reopen (as
+     per-seat `approved_head_sha..head_sha` delta reviews when `verify_stage` is
+     off; `verify_stage` tasks keep the sealed round-wide comparison), and
+     non-fast-forward history resets all seats.
 - **Behind its crate branch:** Conveyor asks GitHub to update an approved pull
   request that is `behind` its crate branch with no conflict. Report the merge
   as pending, and start no implementer for it. When `merge.failed` names
@@ -593,9 +597,9 @@ never replaces the escalation in this conversation:
   and version that the question covers.
 - A gate or proposal decision (plan approval, merge approval, pending merge
   act, plan-revision decision, or proposal) follows the `conveyor-work` offer
-  rule. Finding-dispute decisions follow the same offer rule. List the replies its Human gates table allows for that decision,
-  rule. List the replies its Human gates table allows for that decision,
-  including `Wait`. Set no recommendation, preselection, or default answer.
+  rule. Finding-dispute decisions follow the same offer rule. List the replies
+  its Human gates table allows for that decision, including `Wait`. Set no
+  recommendation, preselection, or default answer.
   The recommendation that req-agent-coordination AC-2.2 requires stays in the
   escalation in this conversation. When a channel requires a recommendation
   or a default answer, do not post the gate or proposal question there.
