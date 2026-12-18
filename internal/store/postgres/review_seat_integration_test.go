@@ -56,7 +56,7 @@ func TestAcceptedReviewSeatRejectsReclaimIntegration(t *testing.T) {
 	if err = storetest.For(st).AcceptReviewDecision(ctx, core.ReviewDecision{TaskID: task.ID, JobID: job.ID, ReviewWorkOrderID: order.ID, ReviewRound: 1, ReviewSeat: 1, Verdict: "approve", ReasonCode: "approved", Summary: "accepted", PolicyVersion: 1, MergeApproval: false}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = storetest.For(st).ClaimWorkOrder(ctx, order.ID, core.WorkOrderClaim{SessionID: "reclaim", ClientToken: "reclaim-token", Lease: time.Hour}); err == nil || !strings.Contains(err.Error(), "accepted review seat") {
+	if _, err = storetest.For(st).ClaimWorkOrder(ctx, order.ID, core.WorkOrderClaim{SessionID: "reclaim", ClientToken: "reclaim-token", Lease: time.Hour}); err == nil || store.RefusalCode(err) != store.RefusalReviewVerdictRecorded || !strings.Contains(store.RefusalCauseText(err), "accepted review seat") {
 		t.Fatalf("accepted reclaim err=%v", err)
 	}
 	persisted, err := st.GetWorkOrder(ctx, order.ID)

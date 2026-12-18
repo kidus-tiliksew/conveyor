@@ -186,7 +186,7 @@ func TestPhase52ConcurrentReviewClaimsEnforceIndependenceIntegration(t *testing.
 				switch {
 				case claimErr == nil:
 					succeeded++
-				case strings.Contains(claimErr.Error(), "session independence"):
+				case strings.Contains(store.RefusalCauseText(claimErr), "session independence"):
 					blocked++
 				default:
 					t.Fatalf("unexpected concurrent claim error: %v", claimErr)

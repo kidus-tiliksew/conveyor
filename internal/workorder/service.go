@@ -460,20 +460,26 @@ func (s *Service) recordClaimFailure(ctx context.Context, id string) {
 }
 
 func (s *Service) claim(ctx context.Context, id string, claim core.WorkOrderClaim) (core.WorkOrder, error) {
+	// Input refusals keep their order and gain a code and a next step
+	// (req-refusal-next-step AC-1.1, AC-1.3; feature-refusal-next-step
+	// change 2).
 	if strings.TrimSpace(claim.SessionID) == "" {
-		return core.WorkOrder{}, fmt.Errorf("session_id is required")
+		return core.WorkOrder{}, store.SessionRequiredRefusal(store.OpClaim, id, fmt.Errorf("session_id is required"))
 	}
 	if strings.TrimSpace(claim.ClientToken) == "" {
-		return core.WorkOrder{}, fmt.Errorf("client_token is required")
+		return core.WorkOrder{}, store.ClientTokenRequiredRefusal(id, fmt.Errorf("client_token is required"))
 	}
 	if strings.TrimSpace(claim.ClaimantID) == "" {
-		return core.WorkOrder{}, fmt.Errorf("claimant_id is required")
+		return core.WorkOrder{}, store.ClaimantIdentityMissingRefusal(id, fmt.Errorf("claimant identity is missing from the credential"))
 	}
 	if claim.Lease <= 0 {
 		claim.Lease = core.DefaultWorkOrderClaimLease
 	}
 	order, err := s.Store.GetWorkOrder(ctx, id)
 	if err != nil {
+		if strings.TrimSpace(id) == "" && errors.Is(err, store.ErrNotFound) {
+			return core.WorkOrder{}, store.OrderIDRequiredRefusal(store.OpClaim, err)
+		}
 		return core.WorkOrder{}, err
 	}
 	task, taskErr := s.Store.GetTask(ctx, order.TaskID)
@@ -486,13 +492,16 @@ func (s *Service) claim(ctx context.Context, id string, claim core.WorkOrderClai
 	}
 	_, pendingPlanRevision, gateErr := dispatch.PendingPlanRevisionGate(ctx, s.Store, order.TaskID)
 	if gateErr != nil {
+		if pendingPlanRevision && errors.Is(gateErr, store.ErrPlanRevisionGateUnreadable) {
+			return core.WorkOrder{}, store.PlanRevisionUnreadableRefusal(order, gateErr)
+		}
 		return core.WorkOrder{}, gateErr
 	}
 	if order.State == core.WorkOrderQueued {
 		if pendingPlanRevision {
-			return core.WorkOrder{}, fmt.Errorf("work order %s cannot be recovered while task %s awaits the pending plan-revision decision; use the plan-revision decision gate", order.ID, order.TaskID)
+			return core.WorkOrder{}, store.PlanRevisionPendingRefusal(order, fmt.Errorf("work order %s cannot be recovered while task %s awaits the pending plan-revision decision; use the plan-revision decision gate", order.ID, order.TaskID))
 		}
-		if err = store.WorkOrderRecoveryRefusal(task, order, taskOrders); err != nil {
+		if err = store.ClaimRecoveryRefusal(task, order, taskOrders); err != nil {
 			return core.WorkOrder{}, err
 		}
 	}
@@ -500,7 +509,7 @@ func (s *Service) claim(ctx context.Context, id string, claim core.WorkOrderClai
 	// side effect; a person's claim keeps no Companion attribution
 	// (component-companions invariants 2 and 5).
 	if err = companionClaimAdmission(ctx, s.Store, &claim, order, task); err != nil {
-		return core.WorkOrder{}, err
+		return core.WorkOrder{}, store.CompanionRefusal(store.OpClaim, order, err)
 	}
 	cfg, err := s.config(ctx)
 	if err != nil {
@@ -517,14 +526,14 @@ func (s *Service) claim(ctx context.Context, id string, claim core.WorkOrderClai
 		var parseErr error
 		timeout, parseErr = time.ParseDuration(order.ExecutionTimeoutText)
 		if parseErr != nil || timeout <= 0 {
-			return core.WorkOrder{}, fmt.Errorf("work-order execution timeout snapshot is invalid")
+			return core.WorkOrder{}, store.TimeoutSnapshotInvalidRefusal(order, fmt.Errorf("work-order execution timeout snapshot is invalid"))
 		}
 	}
 	if !ok || timeout <= 0 {
-		return core.WorkOrder{}, fmt.Errorf("work-order execution timeout unavailable")
+		return core.WorkOrder{}, store.TimeoutUnavailableRefusal(order, fmt.Errorf("work-order execution timeout unavailable"))
 	}
 	claim.ExecutionTimeout = timeout
-	if err = s.enforce(ctx, order); err != nil {
+	if err = s.enforceClaim(ctx, order); err != nil {
 		return core.WorkOrder{}, err
 	}
 	if err = s.ensureCrateBranchForClaim(ctx, cfg, task, order); err != nil {
@@ -560,11 +569,46 @@ func (s *Service) claim(ctx context.Context, id string, claim core.WorkOrderClai
 			claim.Governance = &governance
 		}
 	}
-	order, err = taskops.New(s.Store).ClaimWorkOrder(ctx, order.TaskID, id, claim)
+	claimed, err := taskops.New(s.Store).ClaimWorkOrder(ctx, order.TaskID, id, claim)
 	if err != nil {
-		return core.WorkOrder{}, err
+		return core.WorkOrder{}, s.refineClaimRefusal(ctx, cfg, task, order, err)
 	}
-	return order, nil
+	return claimed, nil
+}
+
+// refineClaimRefusal codes a backend's Companion refusal and narrows a
+// recovery wait with what only the service knows: the workspace recovery
+// policy, the task state, and whether a plan revision request released the
+// order. The events are read only for a plain release wait; a failed read is
+// returned as the store failure it is (DEC-105(1)).
+func (s *Service) refineClaimRefusal(ctx context.Context, cfg *config.Config, task core.Task, order core.WorkOrder, err error) error {
+	err = store.CompanionRefusal(store.OpClaim, order, err)
+	var typed *core.Refusal
+	if !errors.As(err, &typed) {
+		return err
+	}
+	revisionRelease := false
+	if typed.Code == store.RefusalPlainReleaseWait && store.PlanRevisionReleaseCandidate(order) {
+		events, readErr := s.Store.ListEvents(ctx, order.TaskID)
+		if readErr != nil {
+			return readErr
+		}
+		for _, event := range events {
+			attempt, ok, decodeErr := store.PlanRevisionAttemptOf(event)
+			if decodeErr != nil {
+				return decodeErr
+			}
+			if ok && attempt.WorkOrderID == order.ID && attempt.AttemptID == order.LastAttemptID {
+				revisionRelease = true
+				break
+			}
+		}
+	}
+	policy := cfg.Recovery
+	if !policy.Present() {
+		policy = config.DefaultRecoveryPolicy()
+	}
+	return store.RefineClaimStop(err, order, task, policy, revisionRelease, time.Now().UTC())
 }
 
 // RecoverVerification recovers an order. A non-nil verification object
@@ -1415,7 +1459,7 @@ func (s *Service) ensureCrateBranchForClaim(ctx context.Context, cfg *config.Con
 	}
 	crates, ok := s.Store.(store.CrateStore)
 	if !ok {
-		return store.Refusef("claim refused before side effects: read crate %s of task %s: the store keeps no crates", crateID, task.ID)
+		return store.CrateStoreUnavailableRefusal(order, crateID, store.Refusef("claim refused before side effects: read crate %s of task %s: the store keeps no crates", crateID, task.ID))
 	}
 	crate, err := crates.GetCrate(ctx, crateID)
 	if err != nil {
@@ -1427,10 +1471,10 @@ func (s *Service) ensureCrateBranchForClaim(ctx context.Context, cfg *config.Con
 	branch := *crate.Branch
 	repo, ok := cfg.Repo(task.Repo)
 	if !ok || strings.TrimSpace(repo.GitHub) == "" {
-		return store.Refuse(github.PermissionError(fmt.Errorf("claim refused before side effects: crate branch %s cannot be ensured because repository %s has no GitHub repository configured", branch, task.Repo)))
+		return store.CrateRepositoryUnconfiguredRefusal(order, task.Repo, store.Refuse(github.PermissionError(fmt.Errorf("claim refused before side effects: crate branch %s cannot be ensured because repository %s has no GitHub repository configured", branch, task.Repo))))
 	}
 	if _, err = s.ensureCrateBranch(ctx, repo.GitHub, branch, repo.Base); err != nil {
-		return store.Refuse(fmt.Errorf("claim refused before side effects: crate branch %s could not be ensured on %s from %s: %w", branch, repo.GitHub, repo.Base, err))
+		return store.CrateBranchUnavailableRefusal(order, branch, repo.GitHub, store.Refuse(fmt.Errorf("claim refused before side effects: crate branch %s could not be ensured on %s from %s: %w", branch, repo.GitHub, repo.Base, err)))
 	}
 	return nil
 }
@@ -2507,6 +2551,18 @@ func (s *Service) reviewRoundResult(ctx context.Context, taskID string, round in
 		}
 	}
 	return nil, fmt.Errorf("review pending")
+}
+
+// enforceClaim is the claim's recheck of the stored order. It reads what
+// enforce reads and codes the timed-out and cancelled states. The read
+// normalizes a stored stale order, so the claim has no stale answer
+// (component-work-orders invariant 5).
+func (s *Service) enforceClaim(ctx context.Context, order core.WorkOrder) error {
+	current, err := s.Store.GetWorkOrderWithoutSnapshots(ctx, order.ID)
+	if err != nil {
+		return err
+	}
+	return store.ClaimEnforceRefusal(current)
 }
 
 func (s *Service) enforce(ctx context.Context, order core.WorkOrder) error {

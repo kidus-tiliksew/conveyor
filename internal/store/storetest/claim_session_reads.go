@@ -654,7 +654,7 @@ func RunRenewalReads(t *testing.T, x Fixture, scale ClaimSessionScale, renew Ren
 		order, err := renewThrough(dbmetrics.WithReadLabel(ctx, label), test.claim, test.workOrder, time.Hour)
 		switch {
 		case test.message != "":
-			if err == nil || err.Error() != test.message {
+			if err == nil || store.RefusalCauseText(err) != test.message {
 				t.Fatalf("%s renewal = %v, want %q", test.name, err, test.message)
 			}
 		case !errors.Is(err, test.want):

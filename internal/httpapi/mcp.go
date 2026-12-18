@@ -544,13 +544,15 @@ func (s *Server) callMCPTool(r *http.Request, name string, args map[string]any) 
 		}
 		return s.WorkOrders.DeliverOrder(ctx, order), nil
 	case "release_work_order":
-		claim, err := s.authorizeClaimMutation(ctx, stringArg("work_order_id"), session)
+		claim, err := s.authorizeReleaseClaim(ctx, stringArg("work_order_id"), session)
 		if err != nil {
 			return nil, err
 		}
 		checkpoint, err := checkpointArg(args)
 		if err != nil {
-			return nil, err
+			return nil, store.ReleaseInputRefusal(stringArg("work_order_id"), store.RefusalCheckpointInvalid,
+				"The checkpoint is not a valid object.",
+				"Send checkpoint as an object with decision_request, and with class and citations when they apply.", err)
 		}
 		return outboundWorkOrderResult(s.WorkOrders.ReleaseClaim(ctx, claim, stringArg("work_order_id"), core.WorkOrderRelease{SessionID: session, Reason: stringArg("reason"), Checkpoint: checkpoint, Cause: core.WorkOrderReleaseCauseOperatorAction, Outcome: core.WorkOrderOutcomeReleased}))
 	case "request_plan_revision":
@@ -894,14 +896,20 @@ func (s *Server) authorizeClaimantSession(ctx context.Context, workOrderID, sess
 	if err != nil {
 		return core.WorkOrderClaimIdentity{}, err
 	}
+	return claimantIdentity(ctx, order), nil
+}
+
+// claimantIdentity is the claim identity of the caller over an order that
+// claimantOwnsOrder admitted.
+func claimantIdentity(ctx context.Context, order core.WorkOrder) core.WorkOrderClaimIdentity {
 	// The identity the claim commands carry is the caller's own: the
 	// session the request names and the credential-derived run:<owner>,
 	// which claimantSessionOrder has just matched against the row.
 	claimant, ok := mcpCallerClaimant(ctx)
 	if !ok {
-		return claimIdentity(order), nil
+		return claimIdentity(order)
 	}
-	return core.WorkOrderClaimIdentity{ClaimantID: claimant, SessionID: order.SessionID}, nil
+	return core.WorkOrderClaimIdentity{ClaimantID: claimant, SessionID: order.SessionID}
 }
 
 // mcpCallerClaimant is the caller's credential-derived run:<owner> claimant:
@@ -925,6 +933,13 @@ func (s *Server) claimantSessionOrder(ctx context.Context, workOrderID, sessionI
 	if err != nil {
 		return core.WorkOrder{}, err
 	}
+	return claimantOwnsOrder(ctx, order)
+}
+
+// claimantOwnsOrder admits the caller over the order its session resolved:
+// the credential, a historical worker, the Companion attribution, and the
+// claimant must all match.
+func claimantOwnsOrder(ctx context.Context, order core.WorkOrder) (core.WorkOrder, error) {
 	connection, isCompanion := mcpCompanionFromContext(ctx)
 	credential, ok := store.CredentialFromContext(ctx)
 	if !ok && !isCompanion {
@@ -953,6 +968,38 @@ func (s *Server) claimantSessionOrder(ctx context.Context, workOrderID, sessionI
 		return order, nil
 	}
 	return core.WorkOrder{}, store.ErrWorkOrderClaimUnauthorized
+}
+
+// authorizeReleaseClaim is authorizeClaimMutation for release_work_order.
+// It makes the same reads and checks in the same order. Where they answer a
+// generic lost claim for an order the caller may see, the answer names the
+// one cause the read row shows (feature-refusal-next-step change 2). A
+// credential, a Companion attribution, or a former worker that does not match
+// keeps its earlier answer (AC-1.6; DEC-19). request_plan_revision and every
+// other tool keep authorizeClaimMutation.
+func (s *Server) authorizeReleaseClaim(ctx context.Context, workOrderID, sessionID string) (core.WorkOrderClaimIdentity, error) {
+	claimant, _ := mcpCallerClaimant(ctx)
+	resolved, err := store.ResolveReleaseSession(ctx, s.Store, workOrderID, sessionID, claimant)
+	if err != nil {
+		return core.WorkOrderClaimIdentity{}, err
+	}
+	owned, err := claimantOwnsOrder(ctx, resolved)
+	if err != nil {
+		return core.WorkOrderClaimIdentity{}, err
+	}
+	claim := claimantIdentity(ctx, owned)
+	order, err := s.Store.GetWorkOrder(ctx, workOrderID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return core.WorkOrderClaimIdentity{}, err
+	}
+	now := time.Now()
+	if err != nil {
+		return core.WorkOrderClaimIdentity{}, store.ErrWorkOrderClaimLost
+	}
+	if !liveWorkOrderClaim(order, now) {
+		return core.WorkOrderClaimIdentity{}, store.ClaimLoss{Op: store.OpRelease, OrderID: workOrderID, Order: &order, SessionID: sessionID, ClaimantID: claimant, Now: now.UTC()}.Refusal()
+	}
+	return claim, nil
 }
 
 // authorizeClaimMutation resolves the authenticated owner of one live claim

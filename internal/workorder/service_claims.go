@@ -31,7 +31,7 @@ const (
 func (s *Service) RenewClaimWithLease(ctx context.Context, claim core.WorkOrderClaimIdentity, id string, lease time.Duration) (core.WorkOrder, error) {
 	sessionID := claim.SessionID
 	if strings.TrimSpace(sessionID) == "" {
-		return core.WorkOrder{}, fmt.Errorf("session_id is required")
+		return core.WorkOrder{}, store.SessionRequiredRefusal(store.OpRenew, id, fmt.Errorf("session_id is required"))
 	}
 	// The task lookup reads no authority snapshot, so a refused renewal
 	// decodes none; a missing order answers not found as GetWorkOrder did
@@ -42,13 +42,18 @@ func (s *Service) RenewClaimWithLease(ctx context.Context, claim core.WorkOrderC
 	// (component-mcp-protocol v48 invariant 8).
 	order, bound, err := s.claimBoundOrder(ctx, id, sessionID, claimRenewal(claim))
 	if err != nil {
+		if strings.TrimSpace(id) == "" && errors.Is(err, store.ErrNotFound) {
+			return core.WorkOrder{}, store.OrderIDRequiredRefusal(store.OpRenew, err)
+		}
 		return core.WorkOrder{}, err
 	}
 	renewed, err := taskops.ExecuteWorkOrder(bound, s.Store, order.TaskID, core.WorkOrderCmdRenew, func(taskLease taskops.TaskLease) (core.WorkOrder, error) {
 		return s.Store.RenewWorkerClaimCommand(bound, taskLease, id, claim, lease)
 	})
 	if err != nil {
-		return core.WorkOrder{}, err
+		// A backend's live Companion recheck names its cause; every other
+		// refusal is coded where the store decided it.
+		return core.WorkOrder{}, store.CompanionRefusal(store.OpRenew, order, err)
 	}
 	return renewed, nil
 }
@@ -58,13 +63,13 @@ func (s *Service) RenewClaimWithLease(ctx context.Context, claim core.WorkOrderC
 // (component-work-orders, Release and automatic retry).
 func (s *Service) ReleaseClaim(ctx context.Context, claim core.WorkOrderClaimIdentity, id string, release core.WorkOrderRelease) (core.WorkOrder, error) {
 	if strings.TrimSpace(release.SessionID) == "" {
-		return core.WorkOrder{}, fmt.Errorf("session_id is required")
+		return core.WorkOrder{}, store.SessionRequiredRefusal(store.OpRelease, id, fmt.Errorf("session_id is required"))
 	}
 	if claim.SessionID != release.SessionID {
-		return core.WorkOrder{}, store.ErrWorkOrderClaimLost
+		return core.WorkOrder{}, store.ClaimSessionMismatchRefusal(id, store.ErrWorkOrderClaimLost)
 	}
 	release.Reason = strings.TrimSpace(release.Reason)
-	checkpoint, err := s.normalizeCheckpoint(ctx, release.Reason, release.Checkpoint)
+	checkpoint, err := s.normalizeCheckpoint(ctx, id, release.Reason, release.Checkpoint)
 	if err != nil {
 		return core.WorkOrder{}, err
 	}
@@ -74,14 +79,18 @@ func (s *Service) ReleaseClaim(ctx context.Context, claim core.WorkOrderClaimIde
 		release.Cause = core.WorkOrderReleaseCauseSessionExit
 	}
 	if !core.ValidWorkOrderReleaseCause(release.Cause) {
-		return core.WorkOrder{}, fmt.Errorf("invalid work-order release cause %q", release.Cause)
+		return core.WorkOrder{}, store.ReleaseInputRefusal(id, store.RefusalReleaseCauseInvalid,
+			"The release cause is not a supported cause.", "Use a supported release cause.",
+			fmt.Errorf("invalid work-order release cause %q", release.Cause))
 	}
 	release.FailureDetail = boundedFailureDetail(release.FailureDetail)
 	if release.Outcome == "" {
 		release.Outcome = core.WorkOrderOutcomeReleased
 	}
 	if release.Outcome != core.WorkOrderOutcomeChildFailure && release.Outcome != core.WorkOrderOutcomeStalled && release.Outcome != core.WorkOrderOutcomeReleased && release.Outcome != core.WorkOrderOutcomeCancelled {
-		return core.WorkOrder{}, fmt.Errorf("invalid work-order release outcome %q", release.Outcome)
+		return core.WorkOrder{}, store.ReleaseInputRefusal(id, store.RefusalReleaseOutcomeInvalid,
+			"The release outcome is not a supported outcome.", "Use a supported release outcome.",
+			fmt.Errorf("invalid work-order release outcome %q", release.Outcome))
 	}
 	if release.Outcome == core.WorkOrderOutcomeChildFailure && release.FailureCategory == "" {
 		switch {
@@ -137,10 +146,16 @@ func (s *Service) ReleaseClaim(ctx context.Context, claim core.WorkOrderClaimIde
 	return order, nil
 }
 
-func (s *Service) normalizeCheckpoint(ctx context.Context, reason string, checkpoint *core.WorkOrderCheckpoint) (*core.WorkOrderCheckpoint, error) {
+func (s *Service) normalizeCheckpoint(ctx context.Context, orderID, reason string, checkpoint *core.WorkOrderCheckpoint) (*core.WorkOrderCheckpoint, error) {
+	requestRequired := func() error {
+		return store.ReleaseInputRefusal(orderID, store.RefusalCheckpointRequestRequired,
+			"The release reason is \""+core.WorkOrderReleaseReasonOperatorCheckpointReached+"\", and the checkpoint has no decision_request.",
+			"Give the operator decision that you need in checkpoint.decision_request.",
+			fmt.Errorf("checkpoint.decision_request is required when reason is %q", core.WorkOrderReleaseReasonOperatorCheckpointReached))
+	}
 	if checkpoint == nil {
 		if reason == core.WorkOrderReleaseReasonOperatorCheckpointReached {
-			return nil, fmt.Errorf("checkpoint.decision_request is required when reason is %q", core.WorkOrderReleaseReasonOperatorCheckpointReached)
+			return nil, requestRequired()
 		}
 		return nil, nil
 	}
@@ -149,35 +164,58 @@ func (s *Service) normalizeCheckpoint(ctx context.Context, reason string, checkp
 		Class:           strings.TrimSpace(checkpoint.Class),
 	}
 	if utf8.RuneCountInString(normalized.DecisionRequest) > core.WorkOrderDecisionRequestLimit {
-		return nil, fmt.Errorf("checkpoint.decision_request exceeds %d Unicode characters (runes)", core.WorkOrderDecisionRequestLimit)
+		limit := fmt.Sprint(core.WorkOrderDecisionRequestLimit)
+		return nil, store.ReleaseInputRefusal(orderID, store.RefusalCheckpointRequestTooLong,
+			"The checkpoint decision_request is longer than "+limit+" Unicode characters.",
+			"Shorten checkpoint.decision_request to at most "+limit+" Unicode characters.",
+			fmt.Errorf("checkpoint.decision_request exceeds %d Unicode characters (runes)", core.WorkOrderDecisionRequestLimit))
 	}
 	if reason == core.WorkOrderReleaseReasonOperatorCheckpointReached && normalized.DecisionRequest == "" {
-		return nil, fmt.Errorf("checkpoint.decision_request is required when reason is %q", core.WorkOrderReleaseReasonOperatorCheckpointReached)
+		return nil, requestRequired()
 	}
 	if normalized.Class != "" && normalized.Class != core.WorkOrderCheckpointClassAuthorityConflict {
-		return nil, fmt.Errorf("checkpoint.class %q is not recognized; allowed value is %q", normalized.Class, core.WorkOrderCheckpointClassAuthorityConflict)
+		return nil, store.ReleaseInputRefusal(orderID, store.RefusalCheckpointClassInvalid,
+			"The checkpoint class is not a known class.",
+			"Set checkpoint.class to \""+core.WorkOrderCheckpointClassAuthorityConflict+"\" or leave it out.",
+			fmt.Errorf("checkpoint.class %q is not recognized; allowed value is %q", normalized.Class, core.WorkOrderCheckpointClassAuthorityConflict))
 	}
 	if normalized.Class == "" && len(checkpoint.Citations) > 0 {
-		return nil, fmt.Errorf("checkpoint.class must be %q when citations are supplied", core.WorkOrderCheckpointClassAuthorityConflict)
+		return nil, store.ReleaseInputRefusal(orderID, store.RefusalCheckpointClassRequired,
+			"The checkpoint has citations but no class.",
+			"Set checkpoint.class to \""+core.WorkOrderCheckpointClassAuthorityConflict+"\" when you send citations.",
+			fmt.Errorf("checkpoint.class must be %q when citations are supplied", core.WorkOrderCheckpointClassAuthorityConflict))
 	}
 	if normalized.Class == core.WorkOrderCheckpointClassAuthorityConflict && len(checkpoint.Citations) == 0 {
-		return nil, fmt.Errorf("checkpoint.citations is required when checkpoint.class is %q", core.WorkOrderCheckpointClassAuthorityConflict)
+		return nil, store.ReleaseInputRefusal(orderID, store.RefusalCheckpointCitationsRequired,
+			"The authority conflict checkpoint has no citations.",
+			"Cite each confirmed clause in conflict in checkpoint.citations.",
+			fmt.Errorf("checkpoint.citations is required when checkpoint.class is %q", core.WorkOrderCheckpointClassAuthorityConflict))
 	}
 	for i, citation := range checkpoint.Citations {
 		citation.DocumentID = strings.TrimSpace(citation.DocumentID)
 		citation.StatementOrSectionID = strings.TrimSpace(citation.StatementOrSectionID)
+		field := fmt.Sprintf("checkpoint.citations[%d]", i)
 		if citation.DocumentID == "" {
-			return nil, fmt.Errorf("checkpoint.citations[%d].document_id is required", i)
+			return nil, store.ReleaseInputRefusal(orderID, store.RefusalCitationDocumentRequired,
+				"Citation "+field+" has no document_id.",
+				"Give the ID of the cited document in "+field+".document_id.",
+				fmt.Errorf("checkpoint.citations[%d].document_id is required", i))
 		}
 		if citation.CitedVersion <= 0 {
-			return nil, fmt.Errorf("checkpoint.citations[%d].cited_version must be positive", i)
+			return nil, store.ReleaseInputRefusal(orderID, store.RefusalCitationVersionInvalid,
+				"Citation "+field+" has a cited_version that is not a positive number.",
+				"Give the confirmed version that you cite as a positive number in "+field+".cited_version.",
+				fmt.Errorf("checkpoint.citations[%d].cited_version must be positive", i))
 		}
 		exists, clauseKnown, err := s.checkpointCitation(ctx, citation)
 		if err != nil {
 			return nil, err
 		}
 		if !exists {
-			return nil, fmt.Errorf("checkpoint.citations[%d].document_id %q does not exist in this workspace", i, citation.DocumentID)
+			return nil, store.ReleaseInputRefusal(orderID, store.RefusalCitationDocumentUnknown,
+				"Citation "+field+" names a document_id that this workspace does not have.",
+				"Check the document ID in "+field+".document_id.",
+				fmt.Errorf("checkpoint.citations[%d].document_id %q does not exist in this workspace", i, citation.DocumentID))
 		}
 		if !clauseKnown {
 			citation.StatementOrSectionID = ""

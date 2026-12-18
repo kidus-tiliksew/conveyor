@@ -1422,7 +1422,7 @@ func (s *Store) ClaimWorkOrderCommand(ctx context.Context, lifecycleLease taskop
 		return core.WorkOrder{}, fmt.Errorf("work-order claim requires a valid taskops lease")
 	}
 	if !core.ValidWorkOrderStage(order.Stage) {
-		return core.WorkOrder{}, fmt.Errorf("invalid work-order stage %s", order.Stage)
+		return core.WorkOrder{}, store.InvalidOrderStageRefusal(order, fmt.Errorf("invalid work-order stage %s", order.Stage))
 	}
 	taskRow, err := s.queries.WithTx(tx).GetTask(ctx, db.GetTaskParams{ID: order.TaskID, WorkspaceID: workspace(ctx)})
 	if err != nil {
@@ -1450,7 +1450,7 @@ func (s *Store) ClaimWorkOrderCommand(ctx context.Context, lifecycleLease taskop
 	// A stored stale order is a queued order the clock has not yet returned
 	// (component-work-orders invariant 5), so it meets the same refusals.
 	if order.State == core.WorkOrderQueued || order.State == core.WorkOrderStale {
-		if err := store.WorkOrderRecoveryRefusal(task, order, taskOrders); err != nil {
+		if err := store.ClaimRecoveryRefusal(task, order, taskOrders); err != nil {
 			return core.WorkOrder{}, err
 		}
 		eventRows, eventErr := tx.Query(ctx, `SELECT kind, payload_json FROM events WHERE workspace_id=$1 AND task_id=$2 ORDER BY at,id`, workspace(ctx), order.TaskID)
@@ -1472,7 +1472,7 @@ func (s *Store) ClaimWorkOrderCommand(ctx context.Context, lifecycleLease taskop
 			return core.WorkOrder{}, eventErr
 		}
 		eventRows.Close()
-		if err := store.WorkOrderPlanRevisionRefusal(task, events, order.ID); err != nil {
+		if err := store.ClaimPlanRevisionRefusal(task, events, order); err != nil {
 			return core.WorkOrder{}, err
 		}
 	}
@@ -1480,11 +1480,12 @@ func (s *Store) ClaimWorkOrderCommand(ctx context.Context, lifecycleLease taskop
 	// (component-task-lifecycle invariant 2).
 	if order.Stage != core.StageReview && order.Stage != core.StageRisk {
 		var activeSiblingID string
-		activeErr := tx.QueryRow(ctx, `SELECT id FROM work_orders
+		var activeSiblingStage core.Stage
+		activeErr := tx.QueryRow(ctx, `SELECT id, stage FROM work_orders
 			WHERE workspace_id=$1 AND task_id=$2 AND (stage=$3 OR ($3='verify' AND stage='implement') OR ($3='implement' AND stage='verify')) AND id<>$4 AND state='claimed'
-			ORDER BY created_at,id LIMIT 1`, workspace(ctx), order.TaskID, order.Stage, order.ID).Scan(&activeSiblingID)
+			ORDER BY created_at,id LIMIT 1`, workspace(ctx), order.TaskID, order.Stage, order.ID).Scan(&activeSiblingID, &activeSiblingStage)
 		if activeErr == nil {
-			return core.WorkOrder{}, fmt.Errorf("work order %s cannot be claimed while same-stage order %s is actively claimed", order.ID, activeSiblingID)
+			return core.WorkOrder{}, store.ActiveClaimConflictRefusal(order, activeSiblingStage, fmt.Errorf("work order %s cannot be claimed while same-stage order %s is actively claimed", order.ID, activeSiblingID))
 		}
 		if !errors.Is(activeErr, pgx.ErrNoRows) {
 			return core.WorkOrder{}, activeErr
@@ -1495,7 +1496,7 @@ func (s *Store) ClaimWorkOrderCommand(ctx context.Context, lifecycleLease taskop
 		// the task's assignee read in this transaction, never from the
 		// owner's capabilities (component-companions invariants 2 and 3).
 		if err := companionClaimAdmissionTx(ctx, tx, workspace(ctx), claim, order); err != nil {
-			return core.WorkOrder{}, err
+			return core.WorkOrder{}, store.CompanionRefusal(store.OpClaim, order, err)
 		}
 	} else {
 		// A member's claim reads both assignee columns under the task's
@@ -1519,7 +1520,7 @@ func (s *Store) ClaimWorkOrderCommand(ctx context.Context, lifecycleLease taskop
 			}
 		}
 		if err := store.MemberClaimRefusal(order.TaskID, assignee, claim.OwnerUserID, order.Stage); err != nil {
-			return core.WorkOrder{}, err
+			return core.WorkOrder{}, store.AssignedElsewhereRefusal(store.OpClaim, order, err)
 		}
 	}
 	if order.Stage == core.StageReview {
@@ -1528,7 +1529,7 @@ func (s *Store) ClaimWorkOrderCommand(ctx context.Context, lifecycleLease taskop
 			return core.WorkOrder{}, acceptedErr
 		}
 		if accepted {
-			return core.WorkOrder{}, fmt.Errorf("accepted review seat %s is terminal and cannot be claimed", id)
+			return core.WorkOrder{}, store.ReviewVerdictRecordedRefusal(store.OpClaim, order, fmt.Errorf("accepted review seat %s is terminal and cannot be claimed", id))
 		}
 	}
 	now := time.Now().UTC()
@@ -1557,7 +1558,7 @@ func (s *Store) ClaimWorkOrderCommand(ctx context.Context, lifecycleLease taskop
 		}
 		blockingRows.Close()
 		if len(blockingTaskIDs) > 0 {
-			return core.WorkOrder{}, fmt.Errorf("task %s is blocked by unmerged dependencies: %s", order.TaskID, strings.Join(blockingTaskIDs, ", "))
+			return core.WorkOrder{}, store.DependenciesUnmergedRefusal(order, fmt.Errorf("task %s is blocked by unmerged dependencies: %s", order.TaskID, strings.Join(blockingTaskIDs, ", ")))
 		}
 		if !order.QueueBlockedAt.IsZero() {
 			order.QueueDeadline = order.QueueDeadline.Add(now.Sub(order.QueueBlockedAt))
@@ -1577,7 +1578,7 @@ func (s *Store) ClaimWorkOrderCommand(ctx context.Context, lifecycleLease taskop
 		if err = tx.Commit(ctx); err != nil {
 			return core.WorkOrder{}, err
 		}
-		return core.WorkOrder{}, fmt.Errorf("%w: %s", store.ErrWorkOrderTimedOut, id)
+		return core.WorkOrder{}, store.ExecutionDeadlineRefusal(store.OpClaim, order, fmt.Errorf("%w: %s", store.ErrWorkOrderTimedOut, id))
 	}
 	// No queue deadline refuses a claim. A stored stale order returns to
 	// queued in the claim's transaction and is then claimed in its queue
@@ -1590,7 +1591,7 @@ func (s *Store) ClaimWorkOrderCommand(ctx context.Context, lifecycleLease taskop
 		}
 	}
 	if order.State == core.WorkOrderTimedOut {
-		return core.WorkOrder{}, fmt.Errorf("%w: %s", store.ErrWorkOrderTimedOut, id)
+		return core.WorkOrder{}, store.ExecutionDeadlineRefusal(store.OpClaim, order, fmt.Errorf("%w: %s", store.ErrWorkOrderTimedOut, id))
 	}
 	if order.State == core.WorkOrderClaimed && order.LeaseExpiresAt.After(now) {
 		return core.WorkOrder{}, store.WorkOrderAlreadyClaimed(order)
@@ -1602,16 +1603,16 @@ func (s *Store) ClaimWorkOrderCommand(ctx context.Context, lifecycleLease taskop
 		if err = tx.Commit(ctx); err != nil {
 			return core.WorkOrder{}, err
 		}
-		return core.WorkOrder{}, fmt.Errorf("work order %s lease expired; operator recovery is required", id)
+		return core.WorkOrder{}, store.ClaimExpiredLeaseRefusal(order, now, fmt.Errorf("work order %s lease expired; operator recovery is required", id))
 	}
 	if order.State != core.WorkOrderQueued && order.State != core.WorkOrderClaimed {
-		return core.WorkOrder{}, fmt.Errorf("work order %s is not claimable", id)
+		return core.WorkOrder{}, store.OrderNotClaimableRefusal(order, fmt.Errorf("work order %s is not claimable", id))
 	}
 	if !order.ClaimableAt(now) {
 		if order.RetrySuppressed {
-			return core.WorkOrder{}, fmt.Errorf("work order %s automatic retry is suppressed; operator recovery is required", id)
+			return core.WorkOrder{}, store.ClaimStopRefusal(order, fmt.Errorf("work order %s automatic retry is suppressed; operator recovery is required", id))
 		}
-		return core.WorkOrder{}, fmt.Errorf("work order %s is in retry backoff until %s", id, order.NextRetryAt.Format(time.RFC3339Nano))
+		return core.WorkOrder{}, store.RetryBackoffRefusal(order, fmt.Errorf("work order %s is in retry backoff until %s", id, order.NextRetryAt.Format(time.RFC3339Nano)))
 	}
 	hash := ""
 	if claim.ClientToken != "" {
@@ -1632,10 +1633,10 @@ func (s *Store) ClaimWorkOrderCommand(ctx context.Context, lifecycleLease taskop
 			return core.WorkOrder{}, err
 		}
 		if blocked {
-			return core.WorkOrder{}, fmt.Errorf("self-review forbidden: review session independence requires a fresh session and client token")
+			return core.WorkOrder{}, store.ReviewNotIndependentRefusal(order, fmt.Errorf("self-review forbidden: review session independence requires a fresh session and client token"))
 		}
 		if err := store.ReviewSeatModelRefusal(task, order, claim.Model, taskOrders, now); err != nil {
-			return core.WorkOrder{}, err
+			return core.WorkOrder{}, store.ReviewSeatModelClaimRefusal(order, claim.Model, err)
 		}
 		order.ModelEnforcement = "self-reported"
 	}
@@ -1644,7 +1645,7 @@ func (s *Store) ClaimWorkOrderCommand(ctx context.Context, lifecycleLease taskop
 	// The refusal returns before any write, so the order stays claimable.
 	tokenHistoryGaps, err := riskClaimCheckTx(ctx, tx, order, claim.SessionID, hash, taskOrders)
 	if err != nil {
-		return core.WorkOrder{}, err
+		return core.WorkOrder{}, store.RiskNotIndependentRefusal(order, err)
 	}
 	if !order.ExecutionStartedAt.IsZero() && order.ExecutionDeadline.IsZero() && claim.ExecutionTimeout > 0 {
 		order.ExecutionDeadline = order.ExecutionStartedAt.Add(claim.ExecutionTimeout)
@@ -1659,7 +1660,7 @@ func (s *Store) ClaimWorkOrderCommand(ctx context.Context, lifecycleLease taskop
 			if err = tx.Commit(ctx); err != nil {
 				return core.WorkOrder{}, err
 			}
-			return core.WorkOrder{}, fmt.Errorf("%w: %s", store.ErrWorkOrderTimedOut, id)
+			return core.WorkOrder{}, store.ExecutionDeadlineRefusal(store.OpClaim, order, fmt.Errorf("%w: %s", store.ErrWorkOrderTimedOut, id))
 		}
 	}
 	lease := claim.Lease
