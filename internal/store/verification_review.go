@@ -143,11 +143,13 @@ func ValidateSealedVerificationReview(task core.Task, decision *core.ReviewDecis
 	if vc.ReviewScope != state.Order.ReviewScope || vc.BaselineSHA != state.Order.BaselineSHA || !bound {
 		return notCurrent()
 	}
-	// A seat pins current authority at its first claim, so a version confirmed
-	// after the seal leaves the seat's pins ahead of the context's. Approval
-	// needs evidence gathered under the seat's authority; changes_requested
-	// stays available, and its bounce re-verifies at the same head
-	// (component-verification-service "Authority drift between seal and review").
+	// A seat whose round names this context takes the context's pins at its
+	// first claim (ReviewSeatTakesVerifiedPins; DEC-185(4)), so its pins match.
+	// Only a seat pinned before that rule can hold pins that differ from the
+	// context's. For such a seat, approval needs evidence gathered under the
+	// seat's authority; changes_requested stays available, and its bounce
+	// re-verifies at the same head (component-verification-service "Authority
+	// drift between seal and review").
 	authority := vc
 	if seatPins := verificationOrderPins(state.Order); !verificationEqual(seatPins, sortedVerificationPins(vc.GoverningPins)) {
 		if decision.Verdict != "changes_requested" {

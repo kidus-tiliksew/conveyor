@@ -1558,6 +1558,32 @@ func (s *Store) reviewClaimGuardTx(ctx context.Context, tx *sql.Tx, o core.WorkO
 	}
 	return nil
 }
+
+// verifiedReviewSeatPinsTx reads, in the claim transaction, the sealed
+// context a review seat names and the verify order that sealed it, and returns
+// that order's snapshots for the seat's first claim. It reads only the task's
+// verification_contexts rows. A read error or a refused source rolls back the
+// claim before any claim write (DEC-185(4); feature-stops-clear-themselves
+// change 4).
+func verifiedReviewSeatPinsTx(ctx context.Context, tx *sql.Tx, task core.Task, seat core.WorkOrder) ([]core.ServedRequirementContext, *core.GovernanceSnapshot, error) {
+	rows, err := verificationRowsTx(ctx, tx, documentWorkspace(ctx), seat.TaskID, store.VerificationReviewPinTables)
+	if err != nil {
+		return nil, nil, err
+	}
+	vc, err := store.VerifiedReviewSeatContext(task, seat, rows)
+	if err != nil {
+		return nil, nil, err
+	}
+	source, err := getOrderRow(ctx, tx, vc.WorkOrderID)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, nil, store.VerifiedReviewSeatSourceMissing(seat)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	return store.VerifiedReviewSeatPins(task, seat, vc, source)
+}
+
 func (s *Store) ClaimWorkOrderCommand(ctx context.Context, lease taskops.TaskLease, id string, claim core.WorkOrderClaim) (core.WorkOrder, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ClaimWorkOrderCommand")
 	var result core.WorkOrder
@@ -1719,6 +1745,19 @@ func (s *Store) ClaimWorkOrderCommand(ctx context.Context, lease taskops.TaskLea
 		if err != nil {
 			return err
 		}
+		// A review seat of a task whose verify stage is on takes the pins of
+		// the sealed context its round names at its first claim, and keeps
+		// them after; the claim's own snapshots are never read. The seat's
+		// first claim is decided before the claim fields change
+		// (DEC-185(4); feature-stops-clear-themselves change 4).
+		verifiedSeat := store.ReviewSeatTakesVerifiedPins(task, o)
+		var verifiedRequirements []core.ServedRequirementContext
+		var verifiedGovernance *core.GovernanceSnapshot
+		if verifiedSeat && store.ReviewSeatFirstPin(o) {
+			if verifiedRequirements, verifiedGovernance, err = verifiedReviewSeatPinsTx(ctx, tx, task, o); err != nil {
+				return err
+			}
+		}
 		recordSeatClaim := store.ReviewSeatModelsCompared(task, o)
 		var replacedAt time.Time
 		if recordSeatClaim {
@@ -1753,11 +1792,18 @@ func (s *Store) ClaimWorkOrderCommand(ctx context.Context, lease taskops.TaskLea
 			}
 			repin = store.VerifyClaimRepinsAuthority(o, verificationRows)
 		}
-		if o.ServedRequirementSnapshot == nil || (repin && claim.Requirements != nil) {
-			o.ServedRequirementSnapshot = claim.Requirements
-		}
-		if claim.Governance != nil {
-			store.PinClaimGovernance(&o, claim.Governance, repin)
+		if verifiedSeat {
+			if verifiedRequirements != nil {
+				o.ServedRequirementSnapshot = verifiedRequirements
+			}
+			store.PinClaimGovernance(&o, verifiedGovernance, false)
+		} else {
+			if o.ServedRequirementSnapshot == nil || (repin && claim.Requirements != nil) {
+				o.ServedRequirementSnapshot = claim.Requirements
+			}
+			if claim.Governance != nil {
+				store.PinClaimGovernance(&o, claim.Governance, repin)
+			}
 		}
 		if err = orderWrite(ctx, tx, o); err != nil {
 			return err

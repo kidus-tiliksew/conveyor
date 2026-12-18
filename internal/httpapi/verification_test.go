@@ -59,7 +59,7 @@ func verificationHTTPFixtureWith(t *testing.T, governance *core.GovernanceSnapsh
 	if _, err := storetest.CreateStageWorkOrder(ctx, b, job, o); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := storetest.ClaimWorkOrder(ctx, b, o.ID, core.WorkOrderClaim{Requirements: []core.ServedRequirementContext{{ID: "req-fixture", Version: 1, Statements: []core.RequirementStatement{{ID: "REQ-1", Statement: "Observe"}}}}, Governance: governance, ClaimantID: core.TaskRunClaimantID("fixture"), SessionID: "session", ClientToken: "token", Lease: time.Hour, ExecutionTimeout: time.Hour}); err != nil {
+	if _, err := storetest.ClaimWorkOrder(ctx, b, o.ID, core.WorkOrderClaim{Requirements: verificationHTTPRequirements(), Governance: governance, ClaimantID: core.TaskRunClaimantID("fixture"), SessionID: "session", ClientToken: "token", Lease: time.Hour, ExecutionTimeout: time.Hour}); err != nil {
 		t.Fatal(err)
 	}
 	ctx = withCredentialActor(ctx, core.AuthenticatedCredential{ID: "pat-fixture", OwnerUserID: "fixture", Kind: core.CredentialUser, Scope: core.CredentialScopeUser})
@@ -68,6 +68,14 @@ func verificationHTTPFixtureWith(t *testing.T, governance *core.GovernanceSnapsh
 	s.WorkOrders = &workorder.Service{Store: b, ConfigProvider: func(context.Context) (*config.Config, error) { return cfg, nil }}
 	return s, ctx, o.ID
 }
+
+// verificationHTTPRequirements is the served fixture requirement the verify
+// order pins. A review seat of a verify-on task takes it from the verify order
+// at its first claim (DEC-185(4)).
+func verificationHTTPRequirements() []core.ServedRequirementContext {
+	return []core.ServedRequirementContext{{ID: "req-fixture", Version: 1, Statements: []core.RequirementStatement{{ID: "REQ-1", Statement: "Observe", AcceptanceCriteria: []core.AcceptanceCriterion{{ID: "AC-1.1", Statement: "Retain the observation"}}}}}}
+}
+
 func verificationRESTCall(s *Server, ctx context.Context, id, name string, args map[string]any) *httptest.ResponseRecorder {
 	raw, _ := json.Marshal(args)
 	r := httptest.NewRequest(http.MethodPost, "/v1/work-orders/"+id+"/verification/"+name, bytes.NewReader(raw)).WithContext(ctx)
@@ -1207,18 +1215,26 @@ func reviewClaimFixture(t *testing.T) (*Server, *http.Request, core.WorkOrder, s
 	}
 	access := store.VerificationAccess{TaskID: order.TaskID, WorkOrderID: id, WorkOrderAttemptID: order.AttemptID, ClientToken: "token", Claim: core.WorkOrderClaimIdentity{ClaimantID: core.TaskRunClaimantID("fixture"), SessionID: "session"}}
 	sealed := storetest.SealEmptyVerificationFixture(t, ctx, s.Store.(store.VerificationStore), access, result.(store.VerificationSnapshot).Contexts[0], "REQ-1")
-	request, review := claimReviewSeat(t, s, ctx, order, &core.GovernanceSnapshot{})
+	request, review := claimReviewSeat(t, s, ctx, order, &core.GovernanceSnapshot{}, false)
 	return s, request, review, sealed.ID, result.(store.VerificationSnapshot).Contexts[0].ID
 }
 
 // claimReviewSeat creates review round 1 through the store, claims its seat
 // as a distinct reviewer with the given governance snapshot, and wires the
-// server for verdicts (component-verification-service).
-func claimReviewSeat(t *testing.T, s *Server, ctx context.Context, order core.WorkOrder, governance *core.GovernanceSnapshot) (*http.Request, core.WorkOrder) {
+// server for verdicts (component-verification-service). A seat of this
+// verify-on task takes the sealed context's pins at its first claim and
+// ignores the claim's snapshots (DEC-185(4)). When frozen is true, the round
+// records the given snapshots on the seat before its claim, as a seat pinned
+// before that rule holds them, and the claim keeps them.
+func claimReviewSeat(t *testing.T, s *Server, ctx context.Context, order core.WorkOrder, governance *core.GovernanceSnapshot, frozen bool) (*http.Request, core.WorkOrder) {
 	t.Helper()
 	request := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+	served := verificationHTTPRequirements()
 	job := core.Job{ID: order.TaskID + "-review-1-seat-1", TaskID: order.TaskID, Stage: core.StageReview, State: core.JobPending}
 	review := core.WorkOrder{ID: job.ID, JobID: job.ID, TaskID: order.TaskID, Stage: core.StageReview, ReviewRound: 1, ReviewSeat: 1, HeadSHA: order.HeadSHA, State: core.WorkOrderQueued, CreatedAt: time.Now().UTC()}
+	if frozen {
+		review.ServedRequirementSnapshot, review.GovernanceSnapshot = served, governance
+	}
 	if err := storetest.CreateReviewRound(ctx, s.Store, order.TaskID, []core.Job{job}, []core.WorkOrder{review}); err != nil {
 		t.Fatal(err)
 	}
@@ -1226,7 +1242,6 @@ func claimReviewSeat(t *testing.T, s *Server, ctx context.Context, order core.Wo
 	if err := s.Store.AppendEvent(ctx, core.Event{TaskID: order.TaskID, Kind: "pull_request.opened", Payload: core.JSONPayload(map[string]any{"base_sha": strings.Repeat("b", 40), "head_sha": order.HeadSHA})}); err != nil {
 		t.Fatal(err)
 	}
-	served := []core.ServedRequirementContext{{ID: "req-fixture", Version: 1, Statements: []core.RequirementStatement{{ID: "REQ-1", Statement: "Observe", AcceptanceCriteria: []core.AcceptanceCriterion{{ID: "AC-1.1", Statement: "Retain the observation"}}}}}}
 	review, err := storetest.ClaimWorkOrder(ctx, s.Store, review.ID, core.WorkOrderClaim{Requirements: served, Governance: governance, ClaimantID: core.TaskRunClaimantID("reviewer"), SessionID: "review-session", ClientToken: "review-token", Lease: time.Hour, ExecutionTimeout: time.Hour})
 	if err != nil {
 		t.Fatal(err)
@@ -1419,13 +1434,16 @@ func TestVerificationReviewAssessmentRefusals(t *testing.T) {
 // context, run and evidence IDs (component-verification-service).
 func attemptedReviewClaimFixture(t *testing.T) (*Server, *http.Request, core.WorkOrder, string, string, string) {
 	t.Helper()
-	return attemptedReviewClaimFixtureSeatDesign(t, 3)
+	return attemptedReviewClaimFixtureSeatDesign(t, 3, false)
 }
 
 // attemptedReviewClaimFixtureSeatDesign seals the same context under
 // component-fixture v3 and claims review seat 1 with the given version of that
-// design, as a seat does whose first claim follows a newer confirmation.
-func attemptedReviewClaimFixtureSeatDesign(t *testing.T, seatDesignVersion int) (*Server, *http.Request, core.WorkOrder, string, string, string) {
+// design, as a claim does that follows a newer confirmation. Unless frozen,
+// the seat takes the sealed v3 pins and ignores the claim's version. When
+// frozen is true, the seat already holds that version before its claim, as a
+// seat pinned before seats took their context's versions (DEC-185(4)).
+func attemptedReviewClaimFixtureSeatDesign(t *testing.T, seatDesignVersion int, frozen bool) (*Server, *http.Request, core.WorkOrder, string, string, string) {
 	t.Helper()
 	design := core.GovernanceDesignContext{ID: "component-fixture", Title: "Fixture", Category: "component", Version: 3, Content: "# Fixture\n\n## Fixture section\n\nThe fixture reads state.\n"}
 	governance := &core.GovernanceSnapshot{Designs: []core.GovernanceDesignContext{design}}
@@ -1482,7 +1500,7 @@ func attemptedReviewClaimFixtureSeatDesign(t *testing.T, seatDesignVersion int) 
 	}
 	seatDesign := design
 	seatDesign.Version = seatDesignVersion
-	request, review := claimReviewSeat(t, s, ctx, order, &core.GovernanceSnapshot{Designs: []core.GovernanceDesignContext{seatDesign}})
+	request, review := claimReviewSeat(t, s, ctx, order, &core.GovernanceSnapshot{Designs: []core.GovernanceDesignContext{seatDesign}}, frozen)
 	if review.VerificationContextID != contextID {
 		t.Fatalf("review order names context %q, want %q", review.VerificationContextID, contextID)
 	}
@@ -1490,14 +1508,18 @@ func attemptedReviewClaimFixtureSeatDesign(t *testing.T, seatDesignVersion int) 
 }
 
 // TestVerificationReviewAuthorityDrift seals a context under governing design
-// component-fixture v3 and claims the review seat after v4 is confirmed, so the
-// seat pins v4. Over MCP, approve is refused with the coded drift refusal and
-// no write; changes_requested citing the same context is accepted and bounces
-// the task to implement without a restart, so the successor submission can
-// re-verify the same head under v4 (component-verification-service "Authority
-// drift between seal and review"; req-verification-kits AC-4.2).
+// component-fixture v3 and claims a legacy review seat that already holds v4
+// from before seats took their context's versions. Over MCP, approve is
+// refused with the coded drift refusal and no write; changes_requested citing
+// the same context is accepted and bounces the task to implement without a
+// restart, so the successor submission can re-verify the same head under v4
+// (component-verification-service "Authority drift between seal and review";
+// req-verification-kits AC-4.2; DEC-185(4)).
 func TestVerificationReviewAuthorityDrift(t *testing.T) {
-	s, request, review, contextID, run, evidence := attemptedReviewClaimFixtureSeatDesign(t, 4)
+	s, request, review, contextID, run, evidence := attemptedReviewClaimFixtureSeatDesign(t, 4, true)
+	if review.GovernanceSnapshot == nil || len(review.GovernanceSnapshot.Designs) != 1 || review.GovernanceSnapshot.Designs[0].Version != 4 {
+		t.Fatalf("legacy seat pins %s, want its frozen component-fixture v4", core.JSONPayload(review.GovernanceSnapshot))
+	}
 	assessment := map[string]any{"context_ids": []any{contextID}, "run_ids": []any{run}, "evidence_ids": []any{evidence}, "mappings": []any{
 		map[string]any{"document_id": "req-fixture", "version": 1, "acceptance_criterion_id": "AC-1.1", "evidence_ids": []any{evidence}, "assessment": "The succeeded run's execution report supports the criterion."},
 		map[string]any{"document_id": "component-fixture", "version": 3, "acceptance_criterion_id": "", "evidence_ids": []any{}, "assessment": "The run observed the sealed v3 section; v4 has not been verified."},
@@ -1560,6 +1582,46 @@ func TestVerificationReviewAuthorityDrift(t *testing.T) {
 		}
 	}
 	t.Fatal("accepted changes_requested did not record the cited context")
+}
+
+// TestVerificationReviewSeatTakesSealedVersions seals a context under
+// component-fixture v3 and claims a new review seat with v4, as a claim that
+// follows a newer confirmation does. The seat takes the sealed v3 pins and the
+// verify order's digest, and an ordinary approve over MCP that cites the
+// sealed v3 versions is accepted with no drift recorded (DEC-185(4);
+// feature-stops-clear-themselves change 4).
+func TestVerificationReviewSeatTakesSealedVersions(t *testing.T) {
+	s, request, review, contextID, run, evidence := attemptedReviewClaimFixtureSeatDesign(t, 4, false)
+	verify, err := s.Store.GetWorkOrder(request.Context(), "verification-http-verify-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if review.GovernanceSnapshot == nil || len(review.GovernanceSnapshot.Designs) != 1 || review.GovernanceSnapshot.Designs[0].Version != 3 || review.GovernanceSnapshotDigest != verify.GovernanceSnapshotDigest || !reflect.DeepEqual(review.ServedRequirementSnapshot, verify.ServedRequirementSnapshot) {
+		t.Fatalf("seat pins %s digest %q, want the verify order's v3 pins and digest %q", core.JSONPayload(review.GovernanceSnapshot), review.GovernanceSnapshotDigest, verify.GovernanceSnapshotDigest)
+	}
+	verdict := reviewClaimVerdict(contextID)
+	verdict["verification_assessment"] = map[string]any{"context_ids": []any{contextID}, "run_ids": []any{run}, "evidence_ids": []any{evidence}, "mappings": []any{
+		map[string]any{"document_id": "req-fixture", "version": 1, "acceptance_criterion_id": "AC-1.1", "evidence_ids": []any{evidence}, "assessment": "The succeeded run's execution report supports the criterion."},
+		map[string]any{"document_id": "component-fixture", "version": 3, "acceptance_criterion_id": "", "evidence_ids": []any{}, "assessment": "The run observed the sealed v3 section."},
+	}}
+	verdict["governance_assessment"] = map[string]any{"design_applicable": true, "decision_citable": false, "cited_ids": []any{"component-fixture"}, "unknown_ids": []any{}, "ungoverned_ids": []any{}, "superseded_ids": []any{}, "conflicts": []any{}}
+	verdict["workspace_id"], verdict["work_order_id"], verdict["session_id"] = "demo", review.ID, "review-session"
+	if _, err := s.callMCPTool(request, "submit_review_verdict", verdict); err != nil {
+		t.Fatalf("approve under the sealed versions: %v", err)
+	}
+	events, err := s.Store.ListEvents(request.Context(), review.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range events {
+		if e.Kind == "review.completed" && strings.Contains(string(e.Payload), contextID) {
+			if strings.Contains(string(e.Payload), `"authority_drift":true`) {
+				t.Fatalf("accepted approve recorded drift: %s", e.Payload)
+			}
+			return
+		}
+	}
+	t.Fatal("accepted approve did not record the cited context")
 }
 
 // TestVerificationReviewAssessmentOnAttemptedContext submits, over MCP, the

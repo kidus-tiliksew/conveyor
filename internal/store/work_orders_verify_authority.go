@@ -1,6 +1,12 @@
 package store
 
-import "github.com/kidus-tiliksew/conveyor/internal/core"
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+
+	"github.com/kidus-tiliksew/conveyor/internal/core"
+)
 
 // VerifyClaimRepinsAuthority reports whether a claim of a verify order
 // replaces its served-requirement and governance snapshots with the task's
@@ -48,4 +54,104 @@ func VerifyClaimRepinsAuthority(order core.WorkOrder, rows []VerificationRow) bo
 		}
 	}
 	return true
+}
+
+// VerificationReviewPinTables is what VerifiedReviewSeatContext decodes: the
+// task's contexts only.
+var VerificationReviewPinTables = VerificationTableSet{"verification_contexts"}
+
+// ReviewSeatTakesVerifiedPins reports whether a claim of order takes its pins
+// from the sealed verification context its round names. It reads only the
+// stored task policy and the stored seat: a review seat of a task whose
+// verify_stage is on and whose seat names a context. A caller's snapshots
+// never decide it. A seat that names no context, as a round recorded before
+// verification_context_id existed, keeps the claim's own pins and never
+// guesses a context (DEC-185(4); feature-stops-clear-themselves change 4).
+func ReviewSeatTakesVerifiedPins(task core.Task, order core.WorkOrder) bool {
+	return order.Stage == core.StageReview && task.SetupContract.VerifyStage && order.VerificationContextID != ""
+}
+
+// ReviewSeatFirstPin reports whether a review seat holds no pin and has never
+// been claimed. Only such a seat takes the verified pins. A seat that holds
+// any pin keeps it exactly, a partial or mismatched pin included, and a seat
+// claimed before keeps what it has, so a seat's versions never change after
+// its first claim. The test reads the stored order before the claim changes
+// it, and it reads the attempt history as well as the start time, because a
+// recovery clears the start time (component-work-orders, Claim admission).
+func ReviewSeatFirstPin(order core.WorkOrder) bool {
+	return order.ServedRequirementSnapshot == nil && order.GovernanceSnapshot == nil && order.GovernanceSnapshotDigest == "" &&
+		order.AttemptID == "" && order.LastAttemptID == "" && order.ExecutionStartedAt.IsZero()
+}
+
+// ErrReviewSeatVerifiedPins refuses a review claim whose named verification
+// context cannot supply the seat's pins. The refusal writes nothing.
+var ErrReviewSeatVerifiedPins = errors.New("review seat pins unavailable")
+
+func reviewSeatPinRefusal(seat core.WorkOrder, reason string) error {
+	return fmt.Errorf("%w: review seat %s was not claimed because %s. The seat and its sealed verification context %s did not change. An operator must check the task's verification records before the seat is claimed again", ErrReviewSeatVerifiedPins, seat.ID, reason, seat.VerificationContextID)
+}
+
+// VerifiedReviewSeatSourceMissing refuses a review claim whose named context
+// points at a verify order the task does not hold.
+func VerifiedReviewSeatSourceMissing(seat core.WorkOrder) error {
+	return reviewSeatPinRefusal(seat, "the verify order of the verification context does not exist")
+}
+
+// VerifiedReviewSeatContext finds the sealed context a review seat names
+// among the task's context rows and checks it the way sealed review
+// acceptance does: the row is the task's own and sealed, and its body is the
+// same context with a successful result whose binding matches the body
+// (ValidateSealedVerificationReview). A missing, foreign, unsealed, or
+// inconsistent context is refused. The caller then reads the verify order the
+// context names.
+func VerifiedReviewSeatContext(task core.Task, seat core.WorkOrder, rows []VerificationRow) (VerificationContext, error) {
+	row, ok := verificationFind(rows, "verification_contexts", seat.VerificationContextID)
+	if !ok || row.TaskID != task.ID || seat.TaskID != task.ID {
+		return VerificationContext{}, reviewSeatPinRefusal(seat, "the task has no such verification context")
+	}
+	if row.State != "sealed" {
+		return VerificationContext{}, reviewSeatPinRefusal(seat, "the verification context is not sealed")
+	}
+	var vc VerificationContext
+	if err := json.Unmarshal(row.Body, &vc); err != nil {
+		return VerificationContext{}, reviewSeatPinRefusal(seat, "the verification context record cannot be read")
+	}
+	if vc.ID != row.ID || vc.TaskID != task.ID || (vc.WorkspaceID != "" && vc.WorkspaceID != task.Workspace) || vc.WorkOrderID == "" {
+		return VerificationContext{}, reviewSeatPinRefusal(seat, "the verification context record names another task or no verify order")
+	}
+	if vc.SealedAt == nil || vc.Result == nil || vc.Result.Submission.Outcome != "succeeded" || vc.Result.Binding.ContextID != vc.ID || vc.Result.Binding.ReviewScope != vc.ReviewScope || vc.Result.Binding.BaselineSHA != vc.BaselineSHA || !verificationEqual(vc.Result.Binding.Revisions, vc.Revisions) || !verificationEqual(vc.Result.Binding.GoverningPins, vc.GoverningPins) {
+		return VerificationContext{}, reviewSeatPinRefusal(seat, "the verification context has no successful sealed result that matches it")
+	}
+	return vc, nil
+}
+
+// VerifiedReviewSeatPins returns the pins a review seat takes at its first
+// claim: independent copies of the whole served-requirement and governance
+// snapshots of the completed verify order that sealed vc, with statements,
+// criteria, design content, and metadata. The verify order must be the task's
+// completed verify order of that context, and its pins must equal the
+// context's governing pins. Empty authority is an explicit empty snapshot, so
+// a later claim cannot fill it from live documents. Live text is never a
+// fallback (DEC-185(4); feature-stops-clear-themselves change 4).
+func VerifiedReviewSeatPins(task core.Task, seat core.WorkOrder, vc VerificationContext, source core.WorkOrder) ([]core.ServedRequirementContext, *core.GovernanceSnapshot, error) {
+	if source.ID != vc.WorkOrderID || source.TaskID != task.ID || source.Stage != core.StageVerify || source.State != core.WorkOrderCompleted || source.VerificationContextID != vc.ID {
+		return nil, nil, reviewSeatPinRefusal(seat, "the verify order of the verification context is not its completed verify order")
+	}
+	if !verificationEqual(verificationOrderPins(source), sortedVerificationPins(vc.GoverningPins)) {
+		return nil, nil, reviewSeatPinRefusal(seat, "the verify order's document versions differ from the verification context's")
+	}
+	requirements := []core.ServedRequirementContext{}
+	if len(source.ServedRequirementSnapshot) > 0 {
+		if err := json.Unmarshal(core.JSONPayload(source.ServedRequirementSnapshot), &requirements); err != nil {
+			return nil, nil, reviewSeatPinRefusal(seat, "the verify order's requirement snapshot cannot be copied")
+		}
+	}
+	governance := &core.GovernanceSnapshot{Designs: []core.GovernanceDesignContext{}, Decisions: []core.Decision{}, PendingDesignProposals: []core.PendingSystemDesignProposal{}}
+	if source.GovernanceSnapshot != nil {
+		governance = &core.GovernanceSnapshot{}
+		if err := json.Unmarshal(core.JSONPayload(source.GovernanceSnapshot), governance); err != nil {
+			return nil, nil, reviewSeatPinRefusal(seat, "the verify order's governance snapshot cannot be copied")
+		}
+	}
+	return requirements, governance, nil
 }
