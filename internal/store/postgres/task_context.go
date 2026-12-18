@@ -53,7 +53,27 @@ func activatePendingTaskContextTx(ctx context.Context, tx pgx.Tx, q *db.Queries,
 	return nil
 }
 
+// repinTaskDesignContextTx advances each attached design of a task to its
+// current confirmed version at an implement queue entry or a recovery. It
+// reads each design row FOR SHARE.
 func repinTaskDesignContextTx(ctx context.Context, tx pgx.Tx, q *db.Queries, workspaceID, taskID string, at time.Time) error {
+	return advanceTaskDesignContextTx(ctx, tx, q, workspaceID, taskID, at, true)
+}
+
+// claimRepinTaskDesignContextTx advances the pins at an implement claim. It
+// reads each design's committed current_version with a plain SELECT, so the
+// claim, which already holds the task lock, never waits for a confirmation
+// that holds the design row and then activates task context (DEC-185(2);
+// feature-stops-clear-themselves).
+func claimRepinTaskDesignContextTx(ctx context.Context, tx pgx.Tx, q *db.Queries, workspaceID, taskID string, at time.Time) error {
+	return advanceTaskDesignContextTx(ctx, tx, q, workspaceID, taskID, at, false)
+}
+
+// advanceTaskDesignContextTx folds the task's active design attachments and
+// appends one task.context_design_added event for each pin that
+// store.AdvancedTaskContextDesignPins moves. shareDesigns reads each design
+// row FOR SHARE; otherwise the read takes no row lock.
+func advanceTaskDesignContextTx(ctx context.Context, tx pgx.Tx, q *db.Queries, workspaceID, taskID string, at time.Time, shareDesigns bool) error {
 	rows, err := tx.Query(ctx, `SELECT kind,payload_json FROM events
 		WHERE workspace_id=$1 AND task_id=$2 AND kind=ANY($3::text[]) ORDER BY at,id`,
 		workspaceID, taskID, []string{store.TaskContextDesignAdded, store.TaskContextDesignRemoved})
@@ -78,8 +98,13 @@ func repinTaskDesignContextTx(ctx context.Context, tx pgx.Tx, q *db.Queries, wor
 	confirmed := make(map[string]int, len(pinned))
 	for id := range pinned {
 		var current pgtype.Int4
-		err = tx.QueryRow(ctx, `SELECT current_version FROM system_designs
-			WHERE workspace_id=$1 AND id=$2 FOR SHARE`, workspaceID, id).Scan(&current)
+		query := `SELECT current_version FROM system_designs
+			WHERE workspace_id=$1 AND id=$2`
+		if shareDesigns {
+			query = `SELECT current_version FROM system_designs
+			WHERE workspace_id=$1 AND id=$2 FOR SHARE`
+		}
+		err = tx.QueryRow(ctx, query, workspaceID, id).Scan(&current)
 		if errors.Is(err, pgx.ErrNoRows) {
 			continue
 		}
