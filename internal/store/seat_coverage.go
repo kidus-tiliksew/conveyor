@@ -100,13 +100,13 @@ func MergeCoveredPaths(existing, added []string) []string {
 	}
 	seen := make(map[string]struct{}, len(existing)+len(added))
 	for _, p := range existing {
-		norm := NormalizeFindingPath(p)
+		norm := NormalizeChangedDiffPath(p)
 		if norm != "" {
 			seen[norm] = struct{}{}
 		}
 	}
 	for _, p := range added {
-		norm := NormalizeFindingPath(p)
+		norm := NormalizeChangedDiffPath(p)
 		if norm != "" {
 			seen[norm] = struct{}{}
 		}

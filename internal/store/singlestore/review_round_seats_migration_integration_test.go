@@ -101,6 +101,7 @@ func TestReviewRoundSeatsMigrationIntegration(t *testing.T) {
 
 	// The previous ledger version: neither table nor column exists.
 	exec(`DELETE FROM conveyor_singlestore_migrations WHERE version=24`)
+	exec(`DELETE FROM conveyor_singlestore_migrations WHERE version=71`)
 	exec(`DROP TABLE IF EXISTS review_round_seats`)
 	exec(`DROP TABLE IF EXISTS review_seat_additions`)
 	exec(`ALTER TABLE work_orders DROP COLUMN declared_review_seats`)
@@ -112,6 +113,7 @@ func TestReviewRoundSeatsMigrationIntegration(t *testing.T) {
 
 	// A restart after partial DDL: only one column and one table exist.
 	exec(`DELETE FROM conveyor_singlestore_migrations WHERE version=24`)
+	exec(`DELETE FROM conveyor_singlestore_migrations WHERE version=71`)
 	exec(`DROP TABLE IF EXISTS review_seat_additions`)
 	exec(`ALTER TABLE task_specs DROP COLUMN review_seats`)
 	if !columnExists("work_orders", "declared_review_seats") || columnExists("task_specs", "review_seats") || !tableExists("review_round_seats") || tableExists("review_seat_additions") {
