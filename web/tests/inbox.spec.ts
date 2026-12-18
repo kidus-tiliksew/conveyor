@@ -759,7 +759,8 @@ test('with no decisions the header and the automatic groups follow the band, and
     oneAct: RegExp[]
     factory: RegExp[]
     logs: number
-    screenshot?: boolean
+    // Run the visibility checks at every width.
+    widths?: boolean
   }[] = [
     {
       name: 'flagged only, no acts',
@@ -780,7 +781,7 @@ test('with no decisions the header and the automatic groups follow the band, and
       oneAct: [/^Zulu redispatch/, /^Bravo restart/],
       factory: [/^Yankee retry/, /^Kilo recovery/],
       logs: 1,
-      screenshot: true,
+      widths: true,
     },
     {
       name: 'factory only',
@@ -815,7 +816,10 @@ test('with no decisions the header and the automatic groups follow the band, and
       await serve(page, fixture)
       await page.goto('/w/demo/inbox')
 
-      await expect(page.locator('[data-inbox-summary]')).toHaveText(entry.header)
+      // The header is shown, not only present (DEC-185(5)).
+      const summary = page.locator('[data-inbox-summary]')
+      await expect(summary).toHaveText(entry.header)
+      await expect(summary).toBeVisible()
       const empty = page.locator('[data-no-decisions]')
       await expect(empty).toContainText("You're clear")
       await expect(empty).toContainText('No decisions are waiting. Conveyor will put the next one here.')
@@ -829,21 +833,46 @@ test('with no decisions the header and the automatic groups follow the band, and
       const factoryGroup = automatic.locator('[data-automatic-group="factory"]')
       await expect(oneAct).toHaveCount(entry.oneAct.length > 0 ? 1 : 0)
       await expect(oneAct.locator('[data-inbox-item]')).toHaveText(entry.oneAct)
+      if (entry.oneAct.length > 0) await expect(oneAct).toBeVisible()
       await expect(factoryGroup).toHaveCount(entry.factory.length > 0 || entry.acts.length > 0 ? 1 : 0)
       await expect(factoryGroup.locator('[data-inbox-item]')).toHaveText(entry.factory)
       await expect(page.locator('[data-acts-log]')).toHaveCount(entry.logs)
       await expect(factoryGroup.locator('[data-acts-log]')).toHaveCount(entry.logs)
 
-      const dir = process.env.CONVEYOR_SCREENSHOT_DIR
-      if (entry.screenshot && dir) {
-        for (const width of [375, 1280]) {
+      // At phone, tablet, and desktop widths the header text, the band
+      // chips, and the first group stay visible, and nothing scrolls sideways.
+      // With CONVEYOR_SCREENSHOT_DIR set, the page is captured at 375 px and
+      // at 1280 px.
+      if (entry.widths) {
+        const dir = process.env.CONVEYOR_SCREENSHOT_DIR
+        const chips = page.getByRole('navigation', { name: 'Inbox bands' })
+        for (const width of [375, 768, 1024, 1279, 1280]) {
+          const at = `${width} px`
           await page.setViewportSize({ width, height: width === 375 ? 1400 : 900 })
-          await expect(oneAct.locator('[data-inbox-item]')).toHaveCount(2)
-          const file = `inbox-one-act-group-${width}.png`
-          await testInfo.attach(file, {
-            body: await page.screenshot({ path: `${dir}/${file}` }),
-            contentType: 'image/png',
-          })
+          await expect(summary, at).toBeVisible()
+          await expect(summary, at).toHaveText(entry.header)
+          const summaryBox = await summary.boundingBox()
+          expect(summaryBox && summaryBox.x + summaryBox.width, at).toBeLessThanOrEqual(width)
+          await expect(chips, at).toBeVisible()
+          for (const chip of await chips.locator('[data-band-chip]').all()) await expect(chip, at).toBeInViewport()
+          expect(await chips.evaluate((node) => node.scrollWidth - node.clientWidth), at).toBeLessThanOrEqual(0)
+          await oneAct.scrollIntoViewIfNeeded()
+          await expect(
+            oneAct.getByRole('heading', { name: 'Each item waits for one act by a person' }),
+            at,
+          ).toBeVisible()
+          for (const row of await oneAct.locator('[data-inbox-item]').all()) await expect(row, at).toBeVisible()
+          const overflow = await page.evaluate(
+            () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+          )
+          expect(overflow, at).toBeLessThanOrEqual(0)
+          if (dir && (width === 375 || width === 1280)) {
+            const file = `inbox-one-act-group-${width}.png`
+            await testInfo.attach(file, {
+              body: await page.screenshot({ path: `${dir}/${file}` }),
+              contentType: 'image/png',
+            })
+          }
         }
       }
       await page.close()
