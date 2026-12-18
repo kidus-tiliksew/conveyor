@@ -473,6 +473,12 @@ func TestRetryReviewRoundVerifyStageKeepsRoundComparison(t *testing.T) {
 
 func assertCarryForwardDoesNotMatchChangedFile(t *testing.T, changedFile, findingLoc string) {
 	t.Helper()
+	diffText := "diff --git a/" + changedFile + " b/" + changedFile + "\n--- a/" + changedFile + "\n+++ b/" + changedFile + "\n@@ -1 +1 @@\n-old\n+new\n"
+	assertCarryForwardDoesNotMatchDiff(t, changedFile, diffText, findingLoc)
+}
+
+func assertCarryForwardDoesNotMatchDiff(t *testing.T, label, diffText, findingLoc string) {
+	t.Helper()
 	f := newCarryForwardFixture(t, false, false)
 	h1 := strings.Repeat("1", 40)
 	h2 := strings.Repeat("2", 40)
@@ -511,13 +517,13 @@ func assertCarryForwardDoesNotMatchChangedFile(t *testing.T, changedFile, findin
 	f.head = h2
 	f.ancestry = githubtrigger.CompareAncestryResult{Status: "ahead", AheadBy: 1, BehindBy: 0}
 	f.service.ReviewDiffBetween = func(_ context.Context, _, _, _ string) (string, error) {
-		return "diff --git a/" + changedFile + " b/" + changedFile + "\n--- a/" + changedFile + "\n+++ b/" + changedFile + "\n@@ -1 +1 @@\n-old\n+new\n", nil
+		return diffText, nil
 	}
 	f.mustSubmit(t)
 
 	r2 := f.round(t, 2)
 	if len(r2) != 2 {
-		t.Fatalf("expected both seats opened in round 2 when %q changed (must not falsely match %q), got %d", changedFile, findingLoc, len(r2))
+		t.Fatalf("expected both seats opened in round 2 when %q changed (must not falsely match %q), got %d", label, findingLoc, len(r2))
 	}
 	if r2[0].ReviewSeat != 1 || r2[0].ReviewScope != store.ReviewScopeDelta || r2[0].BaselineSHA != h1 || r2[0].HeadSHA != h2 {
 		t.Fatalf("expected seat 1 delta %s..%s, got %+v", h1, h2, r2[0])
@@ -542,16 +548,88 @@ func TestSeatCarryForwardDoesNotTruncateChangedFilenamesAtHashOrColon(t *testing
 
 func TestSeatCarryForwardPreservesWhitespaceInChangedFilenames(t *testing.T) {
 	cases := []struct {
-		name        string
-		changedFile string
+		name     string
+		diffText string
 	}{
-		{name: "TrailingSpace", changedFile: "internal/a.go "},
-		{name: "LeadingSpace", changedFile: " internal/a.go"},
-		{name: "TrailingTab", changedFile: "internal/a.go\t"},
+		{
+			name:     "TrailingSpace",
+			diffText: "diff --git a/internal/a.go  b/internal/a.go \n--- a/internal/a.go \t\n+++ b/internal/a.go \t\n@@ -1 +1 @@\n-old\n+new\n",
+		},
+		{
+			name:     "LeadingSpace",
+			diffText: "diff --git a/ internal/a.go b/ internal/a.go\n--- a/ internal/a.go\t\n+++ b/ internal/a.go\t\n@@ -1 +1 @@\n-old\n+new\n",
+		},
+		{
+			name:     "TrailingTab",
+			diffText: "diff --git \"a/internal/a.go\\t\" \"b/internal/a.go\\t\"\n--- \"a/internal/a.go\\t\"\n+++ \"b/internal/a.go\\t\"\n@@ -1 +1 @@\n-old\n+new\n",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			assertCarryForwardDoesNotMatchChangedFile(t, tc.changedFile, "internal/a.go:10")
+			assertCarryForwardDoesNotMatchDiff(t, tc.name, tc.diffText, "internal/a.go:10")
 		})
 	}
+
+	t.Run("SpacedFilename", func(t *testing.T) {
+		f := newCarryForwardFixture(t, false, false)
+		h1 := strings.Repeat("1", 40)
+		h2 := strings.Repeat("2", 40)
+		spacedDiff := "diff --git a/docs/my file.md b/docs/my file.md\n--- a/docs/my file.md\t\n+++ b/docs/my file.md\t\n@@ -1 +1 @@\n-old\n+new\n"
+
+		f.head = h1
+		f.service.ReviewDiffBetween = func(_ context.Context, _, _, _ string) (string, error) {
+			return spacedDiff, nil
+		}
+		f.dispatcher.ReviewChangedPaths = func(context.Context, *config.Config, core.Task) ([]string, error) {
+			return []string{"docs/my file.md"}, nil
+		}
+		f.mustSubmit(t)
+
+		r1 := f.round(t, 1)
+		if len(r1) != 2 {
+			t.Fatalf("expected 2 orders in round 1, got %d", len(r1))
+		}
+		c1 := claimCarryReview(t, f, r1[0], "rev-1", "model-a", "sess-1")
+		if _, err := f.service.SubmitVerdict(f.ctx, c1.ID, c1.SessionID, pipeline.Review{
+			Verdict: "approve", ReasonCode: "approved", Summary: "ok",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		c2 := claimCarryReview(t, f, r1[1], "rev-2", "model-b", "sess-2")
+		if _, err := f.service.SubmitVerdict(f.ctx, c2.ID, c2.SessionID, pipeline.Review{
+			Verdict: "changes_requested", ReasonCode: "tests", Summary: "fix", Feedback: "fix",
+			Findings: []core.ReviewFinding{{Severity: core.FindingSeverityP1, Location: "docs/my file.md:10", Problem: "bug", RequestedFix: "fix"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := f.dispatcher.DispatchNow(f.ctx, f.task.ID); err != nil {
+			t.Fatal(err)
+		}
+		claimLatestImplement(t, f)
+		f.head = h2
+		f.ancestry = githubtrigger.CompareAncestryResult{Status: "ahead", AheadBy: 1, BehindBy: 0}
+		f.mustSubmit(t)
+
+		r2 := f.round(t, 2)
+		if len(r2) != 1 || r2[0].ReviewSeat != 2 {
+			t.Fatalf("expected only seat 2 opened in round 2 when spaced filename matched, got %+v", r2)
+		}
+		roundSeats, err := f.st.ListReviewRoundSeats(f.ctx, f.task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(roundSeats) != 2 || len(roundSeats[1].CarriedSeats) != 1 || roundSeats[1].CarriedSeats[0].SeatIndex != 1 || roundSeats[1].CarriedSeats[0].ApprovedHeadSHA != h1 {
+			t.Fatalf("expected seat 1 carried at %s in round 2, got %+v", h1, roundSeats)
+		}
+
+		c2r2 := claimCarryReview(t, f, r2[0], "rev-2", "model-b", "sess-2b")
+		assembled, err := f.service.Get(f.ctx, c2r2.ID, c2r2.SessionID)
+		if err != nil {
+			t.Fatalf("Get failed: %v", err)
+		}
+		if len(assembled.FindingLedger) != 1 || !assembled.FindingLedger[0].PathMatched {
+			t.Fatalf("expected PathMatched=true on finding ledger entry for spaced filename, got %+v", assembled.FindingLedger)
+		}
+	})
 }

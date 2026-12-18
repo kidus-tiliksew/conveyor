@@ -359,6 +359,10 @@ func DecodeDiffPath(raw, prefix string) (string, bool) {
 			return "", false
 		}
 		path = decoded
+	} else {
+		// Git appends a trailing tab to unquoted ---/+++ header paths that
+		// contain spaces, while paths containing a literal tab are C-quoted.
+		path = strings.TrimSuffix(raw, "\t")
 	}
 	if path == "/dev/null" || !strings.HasPrefix(path, prefix) {
 		return "", false
