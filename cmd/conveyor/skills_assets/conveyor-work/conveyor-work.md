@@ -703,7 +703,11 @@ the registration instead of sending another field.
   On a focused fast-forward fix touching only cited open `p1`/`p2` paths (when
   every open blocking finding has a `location`), approving seats carry forward
   rather than reopening — unless every seat would carry forward, in which case
-  all of them are scheduled for delta review so the round still opens. When
+  all of them reopen under the configured later-round review policy (as
+  per-seat `approved_head_sha..head_sha` delta reviews when `later_round_review`
+  is `delta` and `verify_stage` is off, retaining the sealed round-wide
+  comparison for `verify_stage` tasks, or as full-round reviews when the policy
+  is `full`) so the round still opens. When
   changes spill outside those paths, affected seats reopen (as per-seat
   `approved_head_sha..head_sha` delta reviews when `verify_stage` is off;
   `verify_stage` tasks retain the sealed round-wide comparison), and
@@ -863,12 +867,14 @@ cancels or escalates it. It stays queued until an agent claims it, a later
 plan version or head replaces it, or the task merges or closes
 (component-work-orders invariants 5 and 66).
 
-A person who holds `operate_gates` can set the task's tier (`low`, `medium`, or
-`high`) with
-`conveyor task risk raise <task-id> <low|medium|high> --reason <text>`. The
-raise cancels the task's open risk orders in the same act, and the wait ends
-(DEC-135(11); component-work-orders invariant 66). The session never raises a
-tier itself to end a wait. Operators can also record head or author approvals
+A person who holds `operate_gates` can raise the task's tier to a strictly
+higher level (`medium` or `high`; unrated tasks start at `low`, so raising to
+`low` never succeeds) with
+`conveyor task risk raise <task-id> <low|medium|high> --reason <text>`. Only
+raising to `high` cancels the task's open risk orders in the same act and ends
+the risk wait (DEC-135(11); component-work-orders invariant 66). The session
+never raises a tier itself to end a wait. Operators can also record head or
+author approvals
 with `conveyor task approve-head <task-id> --head <sha>` and
 `conveyor task waive-author <task-id> --head <sha> --reason <text>`.
 A risk agent never decides a gate.
@@ -1256,7 +1262,10 @@ that submitted it. Each call waits up to `timeout_seconds`, at most 600.
    - **Per-seat carry-forward:** on focused fast-forward fixes touching only
      cited open `p1`/`p2` paths (when every open blocking finding has a
      `location`), approving seats carry forward — unless every seat would carry
-     forward, in which case all open for delta review so the round still opens;
+     forward, in which case all open under the configured later-round review
+     policy (delta when `later_round_review` is `delta` and `verify_stage` is
+     off, sealed round-wide comparison for `verify_stage` tasks, or full-round
+     when `full`) so the round still opens;
      changes outside those paths reopen affected seats (as per-seat
      `approved_head_sha..head_sha` delta reviews when `verify_stage` is off,
      while `verify_stage` tasks keep the sealed round-wide comparison), and

@@ -286,8 +286,8 @@ ID and version `conveyor plan status` shows in its `PUSHED` column (AC-4.5).
   removes it from the draft. Push sends a revised item as a new proposal
   without a new `conveyor plan approve`. To drop an item and dismiss its
   draft-owned pending proposals on the server, run
-  `conveyor plan drop <draft-dir> <item-id>` (it refuses if any draft-owned
-  version is already confirmed; omitting item IDs selects every item in the
+  `conveyor plan drop <draft-dir> [<item-id>...]` (it refuses if any draft-owned
+  version is already confirmed; omitting item IDs drops every item in the
   draft, dismisses all pending proposals, and deletes local draft files)
   (AC-3.13, AC-3.14; DEC-162(2)).
 - Dismissing the only proposal of a created requirement or System Design
