@@ -456,8 +456,10 @@ func TestOrderRedispatchReportsPlanRevisionGateRefusal(t *testing.T) {
 		refusal string
 		corrupt bool
 	}{
-		{name: "pending", refusal: core.TaskRedispatchPlanRevisionRefusal},
-		{name: "unreadable", refusal: core.TaskRedispatchPlanRevisionUnreadableRefusal, corrupt: true},
+		// The route answers the shared refusal, which the CLI prints with
+		// its next step (req-refusal-next-step AC-1.1; DEC-184(2)).
+		{name: "pending", refusal: core.PlanRevisionPendingMessage + " Conveyor did not queue the task again. Next: The operator: Decide the plan revision request on the task."},
+		{name: "unreadable", refusal: core.PlanRevisionUnreadableMessage + " Conveyor did not queue the task again. Next: The operator: " + core.StatusStepText, corrupt: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			taskID, orderID := pendingGate()
@@ -466,14 +468,14 @@ func TestOrderRedispatchReportsPlanRevisionGateRefusal(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			want := "409 Conflict: " + test.refusal
+			want := test.refusal
 			stderr, code := runConveyorMain(t, httpServer.URL, "order", "redispatch", orderID)
 			if code != 1 || !strings.Contains(stderr, want) || strings.Contains(stderr, eventCanary) {
 				t.Fatalf("exit=%d stderr=%q, want exit 1 with %q", code, stderr, want)
 			}
 			var out bytes.Buffer
 			err := runOrderRedispatch(&client{base: httpServer.URL, token: taskWaitTestToken, workspace: "demo"}, &out, orderID, "", false)
-			if err == nil || err.Error() != want {
+			if err == nil || !strings.Contains(err.Error(), want) {
 				t.Fatalf("err = %v, want %q", err, want)
 			}
 			if out.Len() != 0 {

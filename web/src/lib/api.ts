@@ -959,13 +959,27 @@ export class GateMutationError extends Error {
     readonly status: number,
     // The merge readiness a refused one-act merge names (DEC-64(3)).
     readonly readiness?: string,
-    // The undecoded response body. A caller may match it against refusals it
-    // knows, so a known refusal is named even when plainErrorText drops its
-    // text; it is never printed (req-operator-next-action AC-1.4, AC-1.9).
-    readonly body?: string,
+    // The stable code of a structured refusal, which a caller branches on in
+    // place of message text (req-refusal-next-step AC-1.3;
+    // component-web-dashboard invariant 13). It is undefined for every other
+    // answer.
+    readonly code?: string,
   ) {
     super(message)
   }
+}
+
+// structuredRefusal reads a decoded body as the shared refusal shape: a code
+// of lower-case letters, digits, and underscores, a message, and what did not
+// change (DEC-184(2)). It reads no other text and reports undefined for any
+// other body.
+function structuredRefusal(parsed: unknown): { code: string; message: string } | undefined {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
+  const envelope = parsed as { error?: unknown; message?: unknown; unchanged?: unknown }
+  if (typeof envelope.error !== 'string' || !/^[a-z][a-z0-9_]*$/.test(envelope.error)) return undefined
+  if (typeof envelope.message !== 'string' || !envelope.message.trim()) return undefined
+  if (typeof envelope.unchanged !== 'string' || !envelope.unchanged.trim()) return undefined
+  return { code: envelope.error, message: envelope.message.trim() }
 }
 
 // The sentence a refused one-act merge shows, keyed by the readiness state the
@@ -1002,9 +1016,11 @@ export class TaskRestartError extends Error {
   }
 }
 
-// A refused one-act merge answers 409 {error, readiness}; the readiness it
-// names becomes the sentence shown (DEC-64(3)). Every other refusal keeps the
-// decoded API text.
+// The body is decoded once. A structured refusal keeps its code and shows
+// its own message, before any readiness copy (req-refusal-next-step AC-1.1).
+// A legacy refused one-act merge answers 409 {error, readiness}; the readiness
+// it names becomes the sentence shown (DEC-64(3)). Every other refusal keeps
+// the decoded API text.
 async function gateMutationError(response: Response) {
   const body = await response.text()
   let parsed: unknown
@@ -1017,12 +1033,14 @@ async function gateMutationError(response: Response) {
     parsed && typeof parsed === 'object' && 'readiness' in parsed && typeof parsed.readiness === 'string'
       ? parsed.readiness
       : undefined
+  const refusal = structuredRefusal(parsed)
+  if (refusal) return new GateMutationError(refusal.message, response.status, readiness, refusal.code)
   const message = readiness
     ? ((readiness === 'STALE' ? staleRefusal(parsed) : undefined) ??
       mergeReadinessRefusals[readiness] ??
       `Not merged: the pull request is ${readiness}.`)
     : apiErrorMessage(body, response.statusText)
-  return new GateMutationError(message, response.status, readiness, body)
+  return new GateMutationError(message, response.status, readiness)
 }
 
 // API failures arrive either as a JSON envelope or as plain text. This is the

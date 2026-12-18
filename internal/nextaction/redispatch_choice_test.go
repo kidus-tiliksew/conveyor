@@ -75,13 +75,13 @@ func TestStalledRedispatchWithheldWhenTheRouteRefuses(t *testing.T) {
 			if running.Kind != KindStalled || running.Details.StallReason != reason {
 				t.Fatalf("running = %s/%s", running.Kind, running.Details.StallReason)
 			}
-			requireWithheld(t, running, "redispatch", core.TaskRedispatchActiveRefusal)
+			requireWithheld(t, running, "redispatch", core.TaskAlreadyActive("t").Message)
 
 			queued := Project(stalledInput(core.Task{ID: "t", State: core.TaskQueued, NextStage: core.StageImplement}, reason))
 			if queued.Kind != KindStalled || queued.Details.StallReason != reason {
 				t.Fatalf("queued = %s/%s", queued.Kind, queued.Details.StallReason)
 			}
-			requireWithheld(t, queued, "redispatch", core.TaskHeldByWorkOrderRefusal+": task t waits on work order t-implement-1")
+			requireWithheld(t, queued, "redispatch", core.TaskStageHeldMessage)
 		})
 	}
 }
@@ -123,7 +123,7 @@ func TestStalledRedispatchFollowsTheStageHold(t *testing.T) {
 	if held.Details.StallReason != StallTimedOut {
 		t.Fatalf("stall = %q", held.Details.StallReason)
 	}
-	requireWithheld(t, held, "redispatch", "waits on work order t-review-1-seat-2")
+	requireWithheld(t, held, "redispatch", core.TaskStageHeldMessage)
 }
 
 // A dead claim behind a later order still holds its stage until the order clock
@@ -141,7 +141,7 @@ func TestStalledRedispatchSeesAnUnpersistedClaimExpiry(t *testing.T) {
 	expired.ClaimExpiryUnpersisted = true
 	orders := []core.WorkOrder{expired, seat}
 	held := Project(Input{Task: task, Orders: orders, Capabilities: allCaps(), Now: redispatchNow})
-	requireWithheld(t, held, "redispatch", "waits on work order t-implement-1")
+	requireWithheld(t, held, "redispatch", core.TaskStageHeldMessage)
 	if orders[0].State != core.WorkOrderQueued {
 		t.Fatalf("the predicate mutated the projected order: %s", orders[0].State)
 	}
@@ -175,7 +175,7 @@ func TestDispatchExhaustedRedispatchFollowsTheRoute(t *testing.T) {
 			noStage := task
 			noStage.RecoveryStage = ""
 			refused := Project(Input{Task: noStage, Markers: markers, Orders: orders, Capabilities: allCaps(), Now: redispatchNow})
-			requireWithheld(t, refused, "redispatch", core.TaskRedispatchNoStageRefusal)
+			requireWithheld(t, refused, "redispatch", core.TaskNoNextStage("t").Message)
 		})
 	}
 }
@@ -196,7 +196,7 @@ func TestParkedRecoverFollowsTheRoute(t *testing.T) {
 	if got.Kind != KindParked {
 		t.Fatalf("kind = %s", got.Kind)
 	}
-	requireWithheld(t, got, "recover", core.TaskRedispatchNoStageRefusal)
+	requireWithheld(t, got, "recover", core.TaskNoNextStage("t").Message)
 	if !hasChoice(got, "close") || !hasChoice(got, "start_over") {
 		t.Fatalf("choices = %+v, want close and start over kept", got.Choices)
 	}
@@ -216,7 +216,7 @@ func TestClaimFailingChoicesKeepOnlyTheRedispatchException(t *testing.T) {
 		}
 	}
 	running := Project(stalledInput(core.Task{ID: "t", State: core.TaskRunning, NextStage: core.StageImplement}, StallClaimFailing))
-	requireWithheld(t, running, "redispatch", core.TaskRedispatchActiveRefusal)
+	requireWithheld(t, running, "redispatch", core.TaskAlreadyActive("t").Message)
 	if hasChoice(running, "change_policy") || !hasRefusal(running, "change_policy") {
 		t.Fatalf("change_policy: choices %+v refusals %+v", running.Choices, running.Details.Refusals)
 	}

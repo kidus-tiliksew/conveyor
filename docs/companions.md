@@ -65,8 +65,9 @@ order serializes as before.
   also keeps
   `"fields":[{"field":"<request field>","message":"<plain explanation>"}]`.
   Refusals written by the existing workspace guards keep their own bodies;
-  the concealed-workspace answer is
-  `{"error":"workspace_not_found","message":"workspace not found"}`.
+  the concealed-workspace answer is the shared refusal
+  `{"error":"workspace_not_found","message":"Conveyor cannot open this workspace.","unchanged":"This request changed nothing.","next_step":{"actor":"operator","text":"Choose a workspace from your workspace list."}}`,
+  the same for every cause.
 - A store failure while a Companion bearer token is verified answers 500
   with the plain text `credential verification failed`, as the existing
   credential guards answer, and the redacted cause is logged with the

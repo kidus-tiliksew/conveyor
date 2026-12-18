@@ -499,7 +499,7 @@ func retireWorkOrderSiblingsTx(ctx context.Context, tx pgx.Tx, q *db.Queries, wo
 	return nil
 }
 
-func workOrderSupersessionGuardTx(ctx context.Context, tx pgx.Tx, workspaceID string, order core.WorkOrder) error {
+func workOrderSupersessionGuardTx(ctx context.Context, tx pgx.Tx, workspaceID string, order core.WorkOrder, op core.RecoveryOperation) error {
 	var task core.Task
 	var policy []byte
 	if err := tx.QueryRow(ctx, `SELECT id,state,next_stage,recovery_stage,setup_contract,reviewed_head_sha,approval_stale,refresh_head_sha FROM tasks WHERE workspace_id=$1 AND id=$2 FOR UPDATE`, workspaceID, order.TaskID).
@@ -529,7 +529,7 @@ func workOrderSupersessionGuardTx(ctx context.Context, tx pgx.Tx, workspaceID st
 		return err
 	}
 	rows.Close()
-	if err := store.WorkOrderRecoveryRefusal(task, order, taskOrders); err != nil {
+	if err := store.WorkOrderRecoveryRefusalFor(op, task, order, taskOrders); err != nil {
 		return err
 	}
 	eventRows, err := tx.Query(ctx, `SELECT kind, payload_json FROM events WHERE workspace_id=$1 AND task_id=$2 ORDER BY at,id`, workspaceID, order.TaskID)
@@ -551,7 +551,7 @@ func workOrderSupersessionGuardTx(ctx context.Context, tx pgx.Tx, workspaceID st
 		return err
 	}
 	eventRows.Close()
-	return store.WorkOrderPlanRevisionRefusal(task, events, order.ID)
+	return store.WorkOrderPlanRevisionRefusalFor(op, task, events, order.ID)
 }
 
 // setTaskPlanStateTx writes one plan-state move inside the caller's

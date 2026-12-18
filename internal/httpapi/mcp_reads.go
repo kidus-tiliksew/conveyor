@@ -257,11 +257,11 @@ func (s *Server) callMCPRead(r *http.Request, name string, args map[string]any) 
 	}
 	workspace := args["workspace_id"].(string)
 	if s.Memberships == nil {
-		return nil, fmt.Errorf("workspace_not_found: workspace not found")
+		return nil, errWorkspaceNotVisible
 	}
 	allowed, err := s.Memberships.AuthorizeWorkspace(r.Context(), credential.OwnerUserID, workspace, mcpCapability(name))
 	if err != nil || !allowed {
-		return nil, fmt.Errorf("workspace_not_found: workspace not found")
+		return nil, errWorkspaceNotVisible
 	}
 	ctx := store.WithWorkspace(r.Context(), workspace)
 	if name == "list_feedback_reports" {
@@ -424,7 +424,7 @@ func mcpDocumentClaimRefusal(name string) error {
 func (s *Server) authorizeDocumentReadClaim(ctx context.Context, name string, credential core.AuthenticatedCredential, workspace string, args map[string]any) error {
 	allowed, err := s.Memberships.AuthorizeWorkspace(ctx, credential.OwnerUserID, workspace, core.CapabilityClaimWork)
 	if err != nil || !allowed {
-		return fmt.Errorf("workspace_not_found: workspace not found")
+		return errWorkspaceNotVisible
 	}
 	order, err := s.claimantSessionOrder(ctx, readString(args, "work_order_id"), readString(args, "session_id"))
 	if err != nil {

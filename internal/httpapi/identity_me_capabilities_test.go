@@ -231,8 +231,8 @@ func TestCallerIdentityProjectionRequiresAuthorizedWorkspace(t *testing.T) {
 	if foreign.Code != http.StatusNotFound || missing.Code != http.StatusNotFound || foreign.Body.String() != missing.Body.String() || identities.calls != before {
 		t.Fatalf("foreign=%d %s missing=%d %s identity_calls=%d", foreign.Code, foreign.Body.String(), missing.Code, missing.Body.String(), identities.calls-before)
 	}
-	var refusal map[string]string
-	if err := json.Unmarshal(foreign.Body.Bytes(), &refusal); err != nil || refusal["error"] != "workspace_not_found" {
+	var refusal map[string]any
+	if err := json.Unmarshal(foreign.Body.Bytes(), &refusal); err != nil || refusal["error"] != "workspace_not_found" || refusal["next_step"] == nil {
 		t.Fatalf("foreign refusal=%s err=%v", foreign.Body.String(), err)
 	}
 

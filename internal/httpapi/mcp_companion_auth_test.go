@@ -408,7 +408,7 @@ func TestMCPCompanionWorkspaceIsolation(t *testing.T) {
 	for _, tool := range mcpTools() {
 		name := tool["name"].(string)
 		for _, workspace := range []any{"beta", "missing", " alpha2", 7} {
-			h.mcpRefused(h.companion, name, map[string]any{"workspace_id": workspace, "thread_id": betaThread["id"], "body": "x"}, "workspace_not_found: workspace not found")
+			h.mcpRefused(h.companion, name, map[string]any{"workspace_id": workspace, "thread_id": betaThread["id"], "body": "x"}, "workspace_not_found: Conveyor cannot open this workspace. This request changed nothing. Next: The operator: Choose a workspace from your workspace list.")
 		}
 	}
 	// A Forum read requires workspace_id, so omission is an argument error.

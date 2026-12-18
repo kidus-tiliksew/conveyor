@@ -752,7 +752,7 @@ func runPlanRevisionRefusalRecency(t *testing.T, x Fixture) {
 		stateChanged(task.ID, core.TaskGatePlanRevision, at.Add(2*time.Second), 10),
 	})
 	want := "work order " + order.ID + " cannot be recovered while task " + task.ID + " awaits the pending plan-revision decision; use the plan-revision decision gate"
-	if _, err := RecoverWorkOrder(ctx, st, order.ID, "plan-revision-recency-"+order.ID, time.Hour); err == nil || err.Error() != want {
+	if _, err := RecoverWorkOrder(ctx, st, order.ID, "plan-revision-recency-"+order.ID, time.Hour); err == nil || RefusalDiagnostic(err) != want || core.RefusalCodeOf(err) != core.OrderPlanRevisionPendingCode {
 		t.Fatalf("recover err=%v want %q", err, want)
 	}
 	// The order waited past its stored queue deadline unclaimed and never went

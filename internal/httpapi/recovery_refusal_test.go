@@ -55,14 +55,17 @@ func TestRecoverRefusesUnclaimableVerify(t *testing.T) {
 		req.Header.Set("Content-Type", "application/json")
 		return req
 	}
-	want := "verify order " + order.ID + " cannot be claimed: task recover-refusal next_stage is implement, not verify"
+	claimCause := "verify order " + order.ID + " cannot be claimed: task recover-refusal next_stage is implement, not verify"
+	// The projected refusal of the list and activity reads is the recovery
+	// guard's plain message (req-refusal-next-step AC-1.1).
+	want := "The task is no longer at the verify stage."
 	mcpReq := auth(httptest.NewRequest(http.MethodPost, "/mcp?workspace_id=demo", nil))
 	mcpReq = mcpReq.WithContext(withCredentialActor(mcpReq.Context(), core.AuthenticatedCredential{ID: "op", OwnerUserID: "op", Kind: core.CredentialUser}))
 	_, mcpErr := server.callMCPTool(mcpReq, "claim_work_order", map[string]any{
 		"workspace_id": "demo", "work_order_id": order.ID, "session_id": "mcp-claim",
 		"client_token": "mcp-claim", "agent": "test", "model": "test",
 	})
-	if mcpErr == nil || store.RefusalCode(mcpErr) != store.RefusalVerifyNotNext || store.RefusalCauseText(mcpErr) != want {
+	if mcpErr == nil || store.RefusalCode(mcpErr) != store.RefusalVerifyNotNext || store.RefusalCauseText(mcpErr) != claimCause {
 		t.Fatalf("mcp claim err=%v want %q", mcpErr, want)
 	}
 	if _, err := taskops.ExecuteWorkOrder(ctx, st, task.ID, core.WorkOrderCmdMarkStale, func(lease taskops.TaskLease) (int, error) {
@@ -73,7 +76,10 @@ func TestRecoverRefusesUnclaimableVerify(t *testing.T) {
 	req := auth(httptest.NewRequest(http.MethodPost, "/v1/work-orders/"+order.ID+"/recover?workspace_id=demo", strings.NewReader(`{"request_id":"http-recover"}`)))
 	rec := httptest.NewRecorder()
 	server.Handler().ServeHTTP(rec, req)
-	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "next_stage is implement, not verify") {
+	// The recovery states that it recovered nothing, where the claim above
+	// stated that it gave no claim: one cause, the actual act
+	// (req-refusal-next-step AC-1.1).
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `"error":"verify_not_next"`) || !strings.Contains(rec.Body.String(), core.RecoveryOpRecover.Unchanged()) {
 		t.Fatalf("recover status=%d body=%s", rec.Code, rec.Body.String())
 	}
 

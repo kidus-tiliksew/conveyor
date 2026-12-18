@@ -127,7 +127,8 @@ func requireJSONError(t *testing.T, response *httptest.ResponseRecorder, status 
 	if response.Code != status {
 		t.Fatalf("status=%d body=%s, want %d %s", response.Code, response.Body, status, code)
 	}
-	var body map[string]string
+	// The body can carry a nested next_step beside the code.
+	var body map[string]any
 	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil || body["error"] != code {
 		t.Fatalf("body=%s, want error %s", response.Body, code)
 	}

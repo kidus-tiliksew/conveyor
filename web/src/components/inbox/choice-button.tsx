@@ -20,70 +20,40 @@ import { nextActionQueryKey, nextActionsQueryKey } from './use-next-actions'
 // The choices whose effects a recovery decision prints under its row.
 const effectChoiceIds = new Set(['recover', 'start_over'])
 
-// The refusals the routes behind a recovery decision's choices answer, by
-// their text, and the condition each states in plain words. The routes answer
-// plain text with no error code, and the text can name a work order or task
-// ID. Recover posts to the work-order recover route, Redispatch and a parked
-// task's Recover to the task redispatch route, and Close to the task close
-// route; Start over opens its own dialog and Change policy is not sent from
-// this page (req-operator-next-action AC-1.4, AC-1.9; component-next-action
-// invariant 41).
-const recoveryRefusals: [RegExp, string][] = [
-  // core.WorkOrderRecoverStateRefusal
-  [
-    /is not released, expired, or retry-suppressed/,
-    'Conveyor can recover this work order only after it is released, expires, or has its retries paused.',
-  ],
-  // workorder.Service.Recover, a pending plan revision
-  [
-    /awaits the pending plan-revision decision/,
-    'Conveyor cannot recover this work order while the task waits for a plan revision decision.',
-  ],
-  // RecoverWorkOrderCommand, a concurrent change
-  [/changed during recovery/, 'The work order changed while Conveyor recovered it.'],
-  // workorder.Service.Recover, no request ID
-  [/recovery request_id is required/, 'The recovery request was incomplete.'],
-  // core.TaskRedispatchActiveRefusal
-  [/^task is already active$/, 'This task is already running, so Conveyor cannot put it back in the queue.'],
-  // core.TaskRedispatchPlanRevisionRefusal
-  [/waiting at the plan-revision decision gate/, 'This task waits for a plan revision decision.'],
-  // core.TaskRedispatchPlanRevisionUnreadableRefusal and store.ErrPlanRevisionGateUnreadable
-  [
-    /unreadable plan-revision request|plan-revision gate is unreadable/,
-    'Conveyor cannot read the plan revision request of this task.',
-  ],
-  // core.TaskHeldByWorkOrderRefusal
-  [/stage is held by a work order/, 'A work order holds the stage of this task. Recover that work order instead.'],
-  // core.TaskRedispatchNoStageRefusal
-  [/has no decided next stage/, 'This task has no next stage to go back to.'],
-  // store.ErrTaskTerminal
-  [/task is already terminal/, 'This task is already closed or merged.'],
-  // store.WorkOrderRecoveryRefusal (internal/store/lifecycle_store.go), the
-  // recovery guard both store backends run before the state check
-  [/was superseded by same-stage successor/, 'A newer work order took over this stage.'],
-  [
-    /cannot be recovered after its task reached the merge gate/,
-    'The task has reached the merge gate, so this work order cannot be recovered.',
-  ],
-  [
-    /cannot be recovered after its task reached the terminal task state/,
-    'The task is approved, merged, or closed, so this work order cannot be recovered.',
-  ],
-  [/is not a work-order stage/, 'This work order has a stage that Conveyor cannot recover.'],
-  [/has passed the plan gate/, 'The task has moved past the plan stage of this work order.'],
-  [/^verify work order \S+ is superseded$/, 'The task has moved past the verify stage of this work order.'],
-  [/has advanced to review/, 'The task has moved past the stage of this work order, to review.'],
-  [/has advanced to verify/, 'The task has moved past the stage of this work order, to verify.'],
-  // core.ValidateVerifyDispatch, through the recovery guard
-  [/verify stage is off in task/, 'The verify stage is off for this task.'],
-  [/next_stage is \S+, not verify/, 'The task is no longer at the verify stage.'],
-  [/cannot be claimed: the order has no head/, 'This verify order has no commit to verify.'],
-  [/differs from the verify head/, 'This verify order is for a different commit than the one to verify.'],
-  // core.ErrInvalidTransition
-  [/^invalid \S+ transition from/, 'The current state of this task does not allow this choice.'],
-  // store.ErrNotFound
-  [/resource not found/, 'Conveyor cannot find this work order or task.'],
-]
+// The refusal codes of the routes behind a recovery decision's choices whose
+// message this card prints as the server sends it. Recover posts to the
+// work-order recover route, Redispatch and a parked task's Recover to the
+// task redispatch route, and Close to the task close route; Start over opens
+// its own dialog and Change policy is not sent from this page. The card reads
+// the code alone and parses no message text, so a changed message still shows
+// and a refusal with an unknown code reads as the generic refusal
+// (req-operator-next-action AC-1.4, AC-1.9; req-refusal-next-step AC-1.3;
+// component-web-dashboard invariant 13; component-next-action invariant 41).
+// A cause that the claim refusals also name keeps their code, with one
+// spelling.
+export const recoveryRefusalCodes: ReadonlySet<string> = new Set([
+  'order_not_recoverable',
+  'plan_revision_pending',
+  'order_recovery_changed',
+  'order_recovery_request_id_missing',
+  'task_already_active',
+  'plan_revision_unreadable',
+  'task_stage_held',
+  'task_no_next_stage',
+  'task_terminal',
+  'order_superseded',
+  'merge_gate_reached',
+  'invalid_order_stage',
+  'plan_gate_passed',
+  'verify_superseded',
+  'implementation_passed_review',
+  'implementation_passed_verify',
+  'verify_disabled',
+  'verify_not_next',
+  'verify_head_missing',
+  'verify_head_changed',
+  'invalid_transition',
+])
 
 // What a recovery decision's failed choice says, held for its task in the
 // dashboard session rather than in the choice row. A 409 refetch can change the
@@ -116,83 +86,15 @@ export function useChoiceRefusal(workspace: string, taskId: string) {
   return useSyncExternalStore(subscribeChoiceRefusals, () => choiceRefusals.get(choiceRefusalKey(workspace, taskId)))
 }
 
-// The lifecycle commands a recovery decision's choices can apply, and each
-// source state from which internal/core/lifecycle.go refuses the command, in
-// plain words. Redispatch applies task.recover, or intervention.redirect,
-// refresh.review, or intake.finalize by the state its handler read
-// (core.TaskRedispatchCommand); Close applies task.cancel; Recover applies
-// order.recover. The store's refusal names the state it found, so a race such
-// as a parked task that enters the queue before task.recover lands names the
-// queue. The command, the allowed transitions, and any ID stay off the card;
-// a pair outside this table keeps the generic sentence
-// (req-operator-next-action AC-1.4, AC-1.9).
-const taskStateSentences: Record<string, string> = {
-  claiming: 'This task is still being taken in, so Conveyor cannot do this yet.',
-  queued: 'This task is already in the queue.',
-  running: 'This task is already running.',
-  awaiting_human: 'This task is waiting for a decision from a person.',
-  approved: 'This task is approved and waiting to merge.',
-  merged: 'This task is already merged.',
-  closed: 'This task is already closed.',
-  parked: 'This task is parked.',
-}
-const workOrderStateSentences: Record<string, string> = {
-  queued: 'This work order is already in the queue.',
-  claimed: 'An agent is already working on this work order.',
-  submitted: 'This work order is already submitted for review.',
-  completed: 'This work order is already finished.',
-  cancelled: 'This work order was cancelled.',
-}
-const refusedTransitions: Record<string, { sentences: Record<string, string>; states: string[] }> = {
-  'task task.recover': {
-    sentences: taskStateSentences,
-    states: ['claiming', 'queued', 'running', 'awaiting_human', 'approved', 'merged', 'closed'],
-  },
-  'task task.cancel': { sentences: taskStateSentences, states: ['merged', 'closed'] },
-  'task intervention.redirect': {
-    sentences: taskStateSentences,
-    states: ['claiming', 'queued', 'running', 'approved', 'merged', 'closed', 'parked'],
-  },
-  'task refresh.review': {
-    sentences: taskStateSentences,
-    states: ['claiming', 'queued', 'running', 'awaiting_human', 'merged', 'closed', 'parked'],
-  },
-  'task intake.finalize': {
-    sentences: taskStateSentences,
-    states: ['queued', 'running', 'awaiting_human', 'approved', 'merged', 'closed', 'parked'],
-  },
-  'work_order order.recover': {
-    sentences: workOrderStateSentences,
-    states: ['queued', 'claimed', 'submitted', 'completed', 'cancelled'],
-  },
-}
-
-// The plain sentence for a refused lifecycle transition that names a known
-// command and a source state core refuses it from; undefined for any other
-// text.
-function refusedTransitionState(text: string): string | undefined {
-  const match = /^invalid (task|work_order) transition from "([a-z_]+)" with command "([a-z_.]+)"/.exec(text)
-  if (!match) return undefined
-  const entry = refusedTransitions[`${match[1]} ${match[3]}`]
-  return entry?.states.includes(match[2]) ? entry.sentences[match[2]] : undefined
-}
-
-// The plain sentence for a recovery decision's failed choice. A 409 is
-// classified from the raw response body first, so a known refusal is named
-// even when the shared decoder drops its text (an invalid transition lists its
-// allowed transitions with "->"), and then from the decoded message; text that
-// matches no row reads as a generic refusal. Any other failure reads by its
-// status, and no answer at all reads as a network failure. No server text is
-// printed.
+// The plain sentence for a recovery decision's failed choice. A 409 with a
+// known refusal code shows the server's own message as text; any other 409
+// reads as a generic refusal. Any other failure reads by its status, and no
+// answer at all reads as a network failure. No body is scanned and no message
+// is matched.
 function recoveryFailure(error: unknown, label: string): ChoiceRefusal {
   if (error instanceof GateMutationError) {
     if (error.status === 409) {
-      const raw = (error.body ?? '').trim()
-      const known =
-        refusedTransitionState(raw) ??
-        refusedTransitionState(error.message) ??
-        recoveryRefusals.find(([pattern]) => pattern.test(raw))?.[1] ??
-        recoveryRefusals.find(([pattern]) => pattern.test(error.message))?.[1]
+      const known = error.code !== undefined && recoveryRefusalCodes.has(error.code) ? error.message : undefined
       return {
         label,
         refused: true,

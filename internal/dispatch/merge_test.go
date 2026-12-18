@@ -378,7 +378,7 @@ func TestMergeApprovedTaskRefusesChangedObservedHead(t *testing.T) {
 		return githubtrigger.PullRequest{Number: 12, State: "closed", Merged: true, HeadSHA: "outside-head"}, nil
 	}
 	err := d.MergeApprovedTaskAutomatically(ctx, task)
-	if err == nil || !strings.Contains(err.Error(), "outside-head") || !strings.Contains(err.Error(), "reviewed-head") {
+	if core.RefusalCodeOf(err) != MergeMergedHeadMismatchCode || !strings.Contains(refusalCause(err), "outside-head") || !strings.Contains(refusalCause(err), "reviewed-head") || !errors.Is(err, errMergeIneligible) {
 		t.Fatalf("changed head error=%v", err)
 	}
 	if count, _ := st.CountEvents(ctx, task.ID, "merge.failed"); count != 1 {
@@ -1245,7 +1245,7 @@ func TestStaleApprovalDispatchesDeltaRefreshRound(t *testing.T) {
 	d.ViewPullRequest = func(context.Context, string, string) (githubtrigger.PullRequest, error) {
 		return githubtrigger.PullRequest{Number: 12, State: "open", Mergeable: "MERGEABLE", HeadSHA: "new-head"}, nil
 	}
-	if err := d.MergeApprovedTaskAutomatically(ctx, task); err == nil || !strings.Contains(err.Error(), "refresh review dispatched") {
+	if err := d.MergeApprovedTaskAutomatically(ctx, task); core.RefusalCodeOf(err) != MergeHeadChangedCode || !strings.Contains(refusalCause(err), "refresh review dispatched") {
 		t.Fatalf("err=%v", err)
 	}
 	current, _ := st.GetTask(ctx, task.ID)
@@ -1670,7 +1670,7 @@ func TestGateOnConflictingMergeActDispatchesFixWithoutMerging(t *testing.T) {
 	if listErr != nil || len(orders) != 1 || orders[0].ReasonCode != "merge-conflict" || orders[0].BaselineSHA != "approved-head" {
 		t.Fatalf("orders=%+v err=%v", orders, listErr)
 	}
-	if err == nil || !strings.Contains(err.Error(), "merge conflicts") || !strings.Contains(err.Error(), "conflict fix "+orders[0].ID+" dispatched") {
+	if core.RefusalCodeOf(err) != MergeFixDispatchedCode || !errors.Is(err, store.ErrRefusal) || !strings.Contains(refusalCause(err), "conflict fix "+orders[0].ID+" dispatched") {
 		t.Fatalf("err=%v", err)
 	}
 	if merges != 0 {
@@ -1698,7 +1698,7 @@ func TestGateOnConflictMergeActReportsUndispatchedReason(t *testing.T) {
 	}
 	err := d.MergeApprovedTaskAutomatically(ctx, task)
 	wantBackoff := "backing off until " + now.Add(time.Minute).Format(time.RFC3339)
-	if err == nil || !strings.Contains(err.Error(), "merge conflicts") || !strings.Contains(err.Error(), wantBackoff) || failing.calls != 1 {
+	if core.RefusalCodeOf(err) != MergeFixBlockedCode || !strings.Contains(refusalCause(err), wantBackoff) || failing.calls != 1 {
 		t.Fatalf("backoff err=%v calls=%d", err, failing.calls)
 	}
 	for _, advance := range []time.Duration{time.Minute, 2 * time.Minute} {
@@ -1712,7 +1712,7 @@ func TestGateOnConflictMergeActReportsUndispatchedReason(t *testing.T) {
 	}
 	now = now.Add(30 * time.Minute)
 	err = d.MergeApprovedTaskAutomatically(ctx, task)
-	if err == nil || !strings.Contains(err.Error(), "conflict fix not dispatched (budget exhausted)") || failing.calls != 3 {
+	if core.RefusalCodeOf(err) != MergeFixBlockedCode || !strings.Contains(refusalCause(err), "conflict fix not dispatched (budget exhausted)") || failing.calls != 3 {
 		t.Fatalf("exhausted err=%v calls=%d", err, failing.calls)
 	}
 }
@@ -1742,7 +1742,7 @@ func TestGateOnConflictMergeActNamesBlockedReviewRecovery(t *testing.T) {
 		return githubtrigger.PullRequest{Number: 12, State: "open", Mergeable: "CONFLICTING", HeadSHA: "conflicting-head"}, nil
 	}
 	err := d.MergeApprovedTaskAutomatically(ctx, task)
-	if err == nil || !strings.Contains(err.Error(), "recovery blocked") || strings.Contains(err.Error(), "budget exhausted") || merges != 0 {
+	if core.RefusalCodeOf(err) != MergeFixNotDispatchedCode || !strings.Contains(refusalCause(err), "recovery blocked") || strings.Contains(refusalCause(err), "budget exhausted") || merges != 0 {
 		t.Fatalf("err=%v merges=%d", err, merges)
 	}
 	if blocked, countErr := st.CountEvents(ctx, task.ID, "merge.conflict_recovery_blocked"); countErr != nil || blocked != 1 {

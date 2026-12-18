@@ -426,10 +426,12 @@ func requireResumedQueuedAction(t *testing.T, st store.Store, ctx context.Contex
 	want := "work order " + orderID + " is not released, expired, or retry-suppressed"
 	stored, err := st.GetWorkOrder(ctx, orderID)
 	requireOK(t, err)
-	if got := core.NextActionRecoverRefusal(store.ProjectWorkOrderAt(stored, time.Now().UTC())); got != want {
-		t.Fatalf("projection refusal = %q, want %q", got, want)
+	projected := store.ProjectWorkOrderAt(stored, time.Now().UTC())
+	if refusal := core.NextActionRecoverRefusalError(projected); refusal == nil || refusal.Code != core.OrderNotRecoverableCode ||
+		core.NextActionRecoverRefusal(projected) != refusal.Message || RefusalDiagnostic(refusal) != want {
+		t.Fatalf("projection refusal = %v, want %q", refusal, want)
 	}
-	if _, err := RecoverWorkOrderWithDirection(ctx, st, orderID, "recover-again-"+orderID+"-"+core.NewTaskID(), "Recover again.", time.Hour); err == nil || err.Error() != want {
+	if _, err := RecoverWorkOrderWithDirection(ctx, st, orderID, "recover-again-"+orderID+"-"+core.NewTaskID(), "Recover again.", time.Hour); err == nil || RefusalDiagnostic(err) != want || core.RefusalCodeOf(err) != core.OrderNotRecoverableCode {
 		t.Fatalf("second recovery err = %v, want %q", err, want)
 	}
 }

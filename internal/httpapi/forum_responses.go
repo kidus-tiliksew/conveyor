@@ -166,6 +166,12 @@ const forumInternalMessage = "An internal error occurred."
 // after a redacted log line with the request ID (component-forum, State and
 // failure; DEC-105(1)).
 func writeForumError(w http.ResponseWriter, r *http.Request, err error) {
+	if typed := forum.AsError(err); typed != nil && typed.Code == forum.CodeWorkspaceNotFound {
+		// The Forum's workspace answer is the one visibility refusal
+		// (req-refusal-next-step AC-1.6; DEC-19).
+		writeWorkspaceNotFound(w)
+		return
+	}
 	if typed := forum.AsError(err); typed != nil {
 		if typed.Status == http.StatusUnauthorized {
 			w.Header().Set("WWW-Authenticate", "Bearer")

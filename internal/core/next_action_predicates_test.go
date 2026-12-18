@@ -1,6 +1,7 @@
 package core
 
 import (
+	"errors"
 	"testing"
 	"time"
 )
@@ -12,7 +13,7 @@ import (
 // req-operator-next-action AC-1.4).
 func TestRecoverStateRefusalSharesTheRouteEligibility(t *testing.T) {
 	retry := time.Date(2026, 10, 17, 10, 30, 0, 0, time.UTC)
-	routeText := "work order o is not released, expired, or retry-suppressed"
+	routeText := OrderNotRecoverableCode
 	cases := []struct {
 		name        string
 		order       WorkOrder
@@ -29,8 +30,8 @@ func TestRecoverStateRefusalSharesTheRouteEligibility(t *testing.T) {
 		{name: "queued all flags", order: WorkOrder{State: WorkOrderQueued, LastAttemptOutcome: WorkOrderOutcomeReleased, RetrySuppressed: true, NextRetryAt: retry}, recoverable: true},
 		{name: "stale", order: WorkOrder{State: WorkOrderStale}},
 		{name: "timed out", order: WorkOrder{State: WorkOrderTimedOut}},
-		{name: "claimed", order: WorkOrder{State: WorkOrderClaimed, LastAttemptOutcome: WorkOrderOutcomeReleased}, state: routeText, nextAction: "work order o cannot be recovered while it is claimed"},
-		{name: "submitted", order: WorkOrder{State: WorkOrderSubmitted}, state: routeText, nextAction: "work order o cannot be recovered from submitted"},
+		{name: "claimed", order: WorkOrder{State: WorkOrderClaimed, LastAttemptOutcome: WorkOrderOutcomeReleased}, state: routeText, nextAction: routeText},
+		{name: "submitted", order: WorkOrder{State: WorkOrderSubmitted}, state: routeText, nextAction: routeText},
 		{name: "stamped refusal", order: WorkOrder{State: WorkOrderQueued, LastAttemptOutcome: WorkOrderOutcomeReleased, RecoveryRefusal: "frozen policy refuses"}, recoverable: true, nextAction: "frozen policy refuses"},
 	}
 	for _, tc := range cases {
@@ -39,11 +40,27 @@ func TestRecoverStateRefusalSharesTheRouteEligibility(t *testing.T) {
 			if got := RecoverableQueuedWorkOrder(tc.order); got != tc.recoverable {
 				t.Fatalf("RecoverableQueuedWorkOrder = %v, want %v", got, tc.recoverable)
 			}
-			if got := WorkOrderRecoverStateRefusal(tc.order); got != tc.state {
-				t.Fatalf("WorkOrderRecoverStateRefusal = %q, want %q", got, tc.state)
+			// The string projections are the typed refusals' messages, and the
+			// code names the cause (req-refusal-next-step AC-1.3).
+			stateErr := WorkOrderRecoverStateRefusalError(tc.order)
+			if got := RefusalCodeOf(errOrNil(stateErr)); got != tc.state {
+				t.Fatalf("WorkOrderRecoverStateRefusalError code = %q, want %q", got, tc.state)
 			}
-			if got := NextActionRecoverRefusal(tc.order); got != tc.nextAction {
-				t.Fatalf("NextActionRecoverRefusal = %q, want %q", got, tc.nextAction)
+			if got := WorkOrderRecoverStateRefusal(tc.order); stateErr != nil && got != stateErr.Message || stateErr == nil && got != "" {
+				t.Fatalf("WorkOrderRecoverStateRefusal = %q, want the refusal message", got)
+			}
+			nextErr := NextActionRecoverRefusalError(tc.order)
+			got := NextActionRecoverRefusal(tc.order)
+			switch {
+			case tc.order.RecoveryRefusal != "":
+				if got != tc.nextAction || nextErr != nil {
+					t.Fatalf("NextActionRecoverRefusal = %q, want the stamped %q", got, tc.nextAction)
+				}
+			case RefusalCodeOf(errOrNil(nextErr)) != tc.nextAction || nextErr != nil && got != nextErr.Message:
+				t.Fatalf("NextActionRecoverRefusal = %q (%v), want code %q", got, nextErr, tc.nextAction)
+			}
+			if stateErr != nil && (stateErr.Unchanged != RecoveryOpRecover.Unchanged() || *stateErr.NextStep != *StatusStep(tc.order.TaskID, RefusalOperator)) {
+				t.Fatalf("state refusal = %+v", stateErr)
 			}
 		})
 	}
@@ -59,34 +76,42 @@ func TestNextActionRedispatchRefusalStatesTheRouteConditions(t *testing.T) {
 		orders []WorkOrder
 		want   string
 	}{
-		{"running", Task{ID: "t", State: TaskRunning, NextStage: StageImplement}, nil, TaskRedispatchActiveRefusal},
-		{"queued and held", Task{ID: "t", State: TaskQueued, NextStage: StageImplement}, held, TaskHeldByWorkOrderRefusal + ": task t waits on work order o"},
+		{"running", Task{ID: "t", State: TaskRunning, NextStage: StageImplement}, nil, TaskAlreadyActiveCode},
+		{"queued and held", Task{ID: "t", State: TaskQueued, NextStage: StageImplement}, held, TaskStageHeldCode},
 		{"queued with another stage next", Task{ID: "t", State: TaskQueued, NextStage: StageReview}, held, ""},
 		{"queued with no orders", Task{ID: "t", State: TaskQueued, NextStage: StageImplement}, nil, ""},
 		{"queued with no next stage", Task{ID: "t", State: TaskQueued}, held, ""},
 		{"parked at its recovery stage", Task{ID: "t", State: TaskParked, RecoveryStage: StageImplement}, held, ""},
 		{"parked at its next stage", Task{ID: "t", State: TaskParked, NextStage: StageImplement}, nil, ""},
-		{"parked with no stage", Task{ID: "t", State: TaskParked}, nil, TaskRedispatchNoStageRefusal},
+		{"parked with no stage", Task{ID: "t", State: TaskParked}, nil, TaskNoNextStageCode},
 		{"awaiting with a stage", Task{ID: "t", State: TaskAwaiting, NextStage: StageImplement}, nil, ""},
-		{"awaiting with only a recovery stage", Task{ID: "t", State: TaskAwaiting, RecoveryStage: StageImplement}, nil, TaskRedispatchNoStageRefusal},
+		{"awaiting with only a recovery stage", Task{ID: "t", State: TaskAwaiting, RecoveryStage: StageImplement}, nil, TaskNoNextStageCode},
 		{"approved with a stage", Task{ID: "t", State: TaskApproved, NextStage: StageReview}, nil, ""},
-		{"approved with no stage", Task{ID: "t", State: TaskApproved}, nil, TaskRedispatchNoStageRefusal},
+		{"approved with no stage", Task{ID: "t", State: TaskApproved}, nil, TaskNoNextStageCode},
 		{"claiming with a stage", Task{ID: "t", State: TaskClaiming, NextStage: StageImplement}, nil, ""},
-		{"claiming with no stage", Task{ID: "t", State: TaskClaiming}, nil, TaskRedispatchNoStageRefusal},
-		{"merged with no stage", Task{ID: "t", State: TaskMerged}, nil, TaskRedispatchNoStageRefusal},
+		{"claiming with no stage", Task{ID: "t", State: TaskClaiming}, nil, TaskNoNextStageCode},
+		{"merged with no stage", Task{ID: "t", State: TaskMerged}, nil, TaskNoNextStageCode},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := NextActionRedispatchRefusal(tc.task, tc.orders); got != tc.want {
-				t.Fatalf("refusal = %q, want %q", got, tc.want)
+			refusal := NextActionRedispatchRefusalError(tc.task, tc.orders)
+			if got := RefusalCodeOf(errOrNil(refusal)); got != tc.want {
+				t.Fatalf("refusal code = %q, want %q", got, tc.want)
+			}
+			if got := NextActionRedispatchRefusal(tc.task, tc.orders); refusal != nil && got != refusal.Message || refusal == nil && got != "" {
+				t.Fatalf("refusal = %q, want the typed message", got)
+			}
+			if refusal != nil && (refusal.Unchanged != "Conveyor did not queue the task again." || *refusal.NextStep != *StatusStep("t", RefusalOperator)) {
+				t.Fatalf("refusal = %+v", refusal)
 			}
 		})
 	}
 	for _, state := range []TaskState{TaskMerged, TaskClosed} {
-		got := NextActionRedispatchRefusal(Task{ID: "t", State: state, NextStage: StageImplement}, nil)
+		refusal := NextActionRedispatchRefusalError(Task{ID: "t", State: state, NextStage: StageImplement}, nil)
 		_, err := TransitionTask(state, TaskRecover)
-		if err == nil || got != err.Error() {
-			t.Fatalf("%s refusal = %q, want the transition error %v", state, got, err)
+		var invalid *ErrInvalidTransition
+		if err == nil || refusal == nil || refusal.Code != InvalidTransitionCode || !errors.As(refusal, &invalid) || refusal.Message != "The task is already "+string(state)+"." {
+			t.Fatalf("%s refusal = %+v, want the transition refusal of %v", state, refusal, err)
 		}
 	}
 }
@@ -99,9 +124,8 @@ func TestNextActionRedispatchRefusalReadsStoredClaims(t *testing.T) {
 		{ID: "seat", Stage: StageReview, ReviewRound: 1, State: WorkOrderQueued},
 	}
 	task := Task{ID: "t", State: TaskQueued, NextStage: StageImplement}
-	want := TaskHeldByWorkOrderRefusal + ": task t waits on work order claim"
-	if got := NextActionRedispatchRefusal(task, orders); got != want {
-		t.Fatalf("refusal = %q, want %q", got, want)
+	if got := NextActionRedispatchRefusalError(task, orders); got == nil || got.Code != TaskStageHeldCode || got.Unwrap().Error() != TaskHeldByWorkOrderRefusal+": task t waits on work order claim" {
+		t.Fatalf("refusal = %+v, want the held stage", got)
 	}
 	if orders[0].State != WorkOrderQueued {
 		t.Fatalf("projected order mutated: %s", orders[0].State)
@@ -110,4 +134,12 @@ func TestNextActionRedispatchRefusalReadsStoredClaims(t *testing.T) {
 	if got := NextActionRedispatchRefusal(task, orders); got != "" {
 		t.Fatalf("persisted expiry refusal = %q", got)
 	}
+}
+
+// errOrNil returns refusal as an error, or a nil error for a nil refusal.
+func errOrNil(refusal *Refusal) error {
+	if refusal == nil {
+		return nil
+	}
+	return refusal
 }

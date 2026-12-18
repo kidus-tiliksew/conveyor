@@ -1140,9 +1140,10 @@ func (d *Dispatcher) dispatchConflictFixLockedCommitting(ctx context.Context, cu
 // confirmed by the forge".
 func (d *Dispatcher) gateOnConflictMergeError(ctx context.Context, current core.Task, githubRepo string, number int, order core.WorkOrder) error {
 	if order.ID != "" {
-		return store.Refusef("pull request %s#%d has merge conflicts; conflict fix %s dispatched", githubRepo, number, order.ID)
+		return conflictFixDispatchedRefusal(store.Refusef("pull request %s#%d has merge conflicts; conflict fix %s dispatched", githubRepo, number, order.ID))
 	}
 	reason := "budget exhausted"
+	recoveryBlocked, retryAt := false, time.Time{}
 	episode, present, err := d.currentMergeConflictEpisode(ctx, current.ID)
 	if err != nil {
 		return err
@@ -1159,13 +1160,15 @@ func (d *Dispatcher) gateOnConflictMergeError(ctx context.Context, current core.
 		switch {
 		case state.RecoveryBlocked:
 			reason = "interrupted review recovery blocked"
+			recoveryBlocked = true
 		case state.Exhausted:
 			reason = "budget exhausted"
 		case !state.NextRetryAt.IsZero():
 			reason = "backing off until " + state.NextRetryAt.UTC().Format(time.RFC3339)
+			retryAt = state.NextRetryAt
 		}
 	}
-	return store.Refusef("pull request %s#%d has merge conflicts; conflict fix not dispatched (%s)", githubRepo, number, reason)
+	return conflictFixBlockedRefusal(store.Refusef("pull request %s#%d has merge conflicts; conflict fix not dispatched (%s)", githubRepo, number, reason), current.ID, recoveryBlocked, retryAt)
 }
 
 // mergeAct names who asks for a merge. A nil operator is the automatic merge,
@@ -1229,14 +1232,14 @@ func (d *Dispatcher) mergeApprovedTaskLocked(ctx context.Context, task core.Task
 	}
 	if current.State != core.TaskApproved {
 		if (current.State != core.TaskQueued && current.State != core.TaskRunning) || current.MergeApproval {
-			return ineligibleMerge(fmt.Errorf("task %s is not approved for merge", task.ID))
+			return notApprovedRefusal(ineligibleMerge(fmt.Errorf("task %s is not approved for merge", task.ID)), task.ID)
 		}
 		recoverable, evidenceErr := d.hasRecoverableApprovedReview(ctx, current)
 		if evidenceErr != nil {
 			return evidenceErr
 		}
 		if !recoverable {
-			return ineligibleMerge(fmt.Errorf("task %s has no accepted review evidence for merge recovery", task.ID))
+			return noReviewRefusal(ineligibleMerge(fmt.Errorf("task %s has no accepted review evidence for merge recovery", task.ID)), task.ID)
 		}
 	}
 	author := core.ForgeAuthoringIdentity{Class: core.ForgeAuthorWorkspace}
@@ -1271,7 +1274,7 @@ func (d *Dispatcher) mergeApprovedTaskLocked(ctx context.Context, task core.Task
 	}
 	if pr.Merged {
 		if current.ApprovalStale {
-			return ineligibleMerge(fmt.Errorf("approval is stale for task %s; refresh review before reconciling the merged pull request", current.ID))
+			return staleReconciliationRefusal(ineligibleMerge(fmt.Errorf("approval is stale for task %s; refresh review before reconciling the merged pull request", current.ID)), current.ID)
 		}
 		expected := current.ApprovedHeadSHA
 		if expected == "" {
@@ -1282,7 +1285,7 @@ func (d *Dispatcher) mergeApprovedTaskLocked(ctx context.Context, task core.Task
 			return reconcileErr
 		}
 		if !matched {
-			return ineligibleMerge(fmt.Errorf("observed merge head %s does not match expected head %s for task %s", pr.HeadSHA, expected, current.ID))
+			return observedHeadMismatchRefusal(ineligibleMerge(fmt.Errorf("observed merge head %s does not match expected head %s for task %s", pr.HeadSHA, expected, current.ID)), current.ID)
 		}
 		return nil
 	}
@@ -1356,7 +1359,7 @@ func (d *Dispatcher) mergeApprovedTaskLocked(ctx context.Context, task core.Task
 			return refreshErr
 		}
 		if !rebound {
-			return ineligibleMerge(fmt.Errorf("approval is stale: reviewed head %s differs from current head %s; refresh review dispatched", approvedHead, pr.HeadSHA))
+			return headChangedRefreshRefusal(ineligibleMerge(fmt.Errorf("approval is stale: reviewed head %s differs from current head %s; refresh review dispatched", approvedHead, pr.HeadSHA)))
 		}
 		// The approval now stands at the head just read, so the merge goes on
 		// with the task as rebound. Every later guard, the policy status
@@ -1365,7 +1368,7 @@ func (d *Dispatcher) mergeApprovedTaskLocked(ctx context.Context, task core.Task
 			return err
 		}
 		if current.State != core.TaskApproved || current.ApprovalStale || current.ApprovedHeadSHA != pr.HeadSHA {
-			return ineligibleMerge(fmt.Errorf("task %s is no longer approved at head %s", task.ID, pr.HeadSHA))
+			return approvalChangedRefusal(ineligibleMerge(fmt.Errorf("task %s is no longer approved at head %s", task.ID, pr.HeadSHA)), task.ID)
 		}
 		approvedHead = current.ApprovedHeadSHA
 		// A check status that the caller read belongs to the replaced head, so
@@ -1516,7 +1519,7 @@ func (d *Dispatcher) updateBehindCrateBranchLocked(ctx context.Context, task cor
 	if !crate {
 		return false, nil
 	}
-	pending := fmt.Errorf("pull request %s#%d is behind crate branch %s, and GitHub accepted a request to update it: %w", githubRepo, pr.Number, task.BaseBranch, ErrMergeReadinessPending)
+	pending := crateUpdatePendingRefusal(fmt.Errorf("pull request %s#%d is behind crate branch %s, and GitHub accepted a request to update it: %w", githubRepo, pr.Number, task.BaseBranch, ErrMergeReadinessPending))
 	key := branchUpdateKey{workspace: task.Workspace, taskID: task.ID, headSHA: pr.HeadSHA}
 	now := time.Now()
 	if d.Now != nil {
@@ -1639,14 +1642,17 @@ func (d *Dispatcher) MergeVerifiedRefresh(ctx context.Context, taskID string) {
 func (d *Dispatcher) readUncertainMerge(ctx context.Context, task core.Task, githubRepo string, number int, expectedHead string, requestErr error) (github.PullRequest, string, error) {
 	confirmed, readErr := d.ViewPullRequest(ctx, githubRepo, task.Branch)
 	switch {
+	// Each cause keeps its recorded reason and text; uncertain names which
+	// one it is, so its refusal states that cause (req-refusal-next-step
+	// AC-1.3).
 	case readErr != nil:
-		return confirmed, "merge_unconfirmed", store.Refuse(fmt.Errorf("GitHub did not confirm the merge. The pull request can already be merged. Merge request for %s#%d: %w. Pull request read: %v", githubRepo, number, requestErr, readErr))
+		return confirmed, "merge_unconfirmed", uncertain(uncertainReadFailed, store.Refuse(fmt.Errorf("GitHub did not confirm the merge. The pull request can already be merged. Merge request for %s#%d: %w. Pull request read: %v", githubRepo, number, requestErr, readErr)))
 	case !confirmed.Merged:
-		return confirmed, "merge_unconfirmed", store.Refuse(fmt.Errorf("GitHub did not confirm the merge. The pull request can already be merged. Merge request for %s#%d: %w", githubRepo, number, requestErr))
+		return confirmed, "merge_unconfirmed", uncertain(uncertainNotMerged, store.Refuse(fmt.Errorf("GitHub did not confirm the merge. The pull request can already be merged. Merge request for %s#%d: %w", githubRepo, number, requestErr)))
 	case expectedHead != "" && confirmed.HeadSHA != expectedHead:
-		return confirmed, "merge_verification_failed", store.Refuse(fmt.Errorf("GitHub merged pull request %s#%d at head %q, not at approved head %s. Merge request: %w", githubRepo, number, confirmed.HeadSHA, expectedHead, requestErr))
+		return confirmed, "merge_verification_failed", uncertain(uncertainHeadMismatch, store.Refuse(fmt.Errorf("GitHub merged pull request %s#%d at head %q, not at approved head %s. Merge request: %w", githubRepo, number, confirmed.HeadSHA, expectedHead, requestErr)))
 	case confirmed.MergeCommitSHA == "":
-		return confirmed, "merge_verification_failed", store.Refuse(fmt.Errorf("GitHub reports pull request %s#%d as merged but names no merge commit. Merge request: %w", githubRepo, number, requestErr))
+		return confirmed, "merge_verification_failed", uncertain(uncertainCommitMissing, store.Refuse(fmt.Errorf("GitHub reports pull request %s#%d as merged but names no merge commit. Merge request: %w", githubRepo, number, requestErr)))
 	}
 	return confirmed, "", nil
 }
@@ -2014,9 +2020,9 @@ func ineligibleMerge(err error) error {
 // recordIneligibleMerge records a definitive refusal as merge.failed and
 // marks it ineligible; a failed record stays a retryable store failure.
 func (d *Dispatcher) recordIneligibleMerge(ctx context.Context, task core.Task, reason string, mergeErr error, author core.ForgeAuthoringIdentity) error {
-	err := d.recordMergeFailureWithAuthor(ctx, task, reason, mergeErr, author)
+	err := d.recordMergeFailureEvent(ctx, task, reason, mergeErr, author)
 	if err == mergeErr {
-		return ineligibleMerge(err)
+		return mergeFailureRefusal(reason, task.ID, ineligibleMerge(err))
 	}
 	return err
 }
@@ -2064,6 +2070,19 @@ func (d *Dispatcher) confirmTaskMergedWith(ctx context.Context, taskID string, f
 }
 
 func (d *Dispatcher) recordMergeFailureWithAuthor(ctx context.Context, task core.Task, reason string, mergeErr error, author core.ForgeAuthoringIdentity) error {
+	err := d.recordMergeFailureEvent(ctx, task, reason, mergeErr, author)
+	if err == mergeErr {
+		// The failure is recorded: a refusal gets its typed shape by the
+		// recorded reason, and the event keeps the earlier text
+		// (req-refusal-next-step AC-1.1, AC-1.3).
+		return mergeFailureRefusal(reason, task.ID, err)
+	}
+	return err
+}
+
+// recordMergeFailureEvent appends merge.failed with mergeErr's text and
+// returns mergeErr, or the failed write joined to it.
+func (d *Dispatcher) recordMergeFailureEvent(ctx context.Context, task core.Task, reason string, mergeErr error, author core.ForgeAuthoringIdentity) error {
 	payload := map[string]any{"reason_code": reason, "error": mergeErr.Error()}
 	if category := github.ErrorCategory(mergeErr); category != "" {
 		payload["forge_error_category"] = category

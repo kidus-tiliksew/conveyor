@@ -287,8 +287,10 @@ func TestWorkOrderRefusalTable(t *testing.T) {
 	if err := ClaimRecoveryRefusal(task, base, []core.WorkOrder{base}); err != nil {
 		t.Errorf("claimable order refused: %v", err)
 	}
-	if WorkOrderRecoveryRefusal(task, base, []core.WorkOrder{base, successor}) == nil || RefusalCode(WorkOrderRecoveryRefusal(task, base, []core.WorkOrder{base, successor})) != "" {
-		t.Errorf("recover and redispatch must keep the uncoded refusal")
+	// Recover and redispatch carry their own typed refusal under the claim's
+	// code for the same cause (261218-075ca4; req-refusal-next-step AC-1.3).
+	if RefusalCode(WorkOrderRecoveryRefusal(task, base, []core.WorkOrder{base, successor})) != RefusalOrderSuperseded {
+		t.Errorf("recover and redispatch must code the cause as the claim does")
 	}
 	if err := RefineClaimStop(cause, base, task, policy, false, now); err != cause {
 		t.Errorf("refinement changed an uncoded error: %v", err)

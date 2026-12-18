@@ -404,12 +404,12 @@ func (d *Dispatcher) gatePullRequest(ctx context.Context, task core.Task) (githu
 	}
 	repo, ok := cfg.Repo(task.Repo)
 	if !ok || strings.TrimSpace(repo.GitHub) == "" {
-		return github.PullRequest{}, &ErrGateMergeNotReady{State: "UNKNOWN"}
+		return github.PullRequest{}, &ErrGateMergeNotReady{State: "UNKNOWN", Cause: GateUnknownRepoUnavailable}
 	}
 	pr, err := d.readPullRequestMergeability(ctx, repo.GitHub, task.Branch)
 	if err != nil {
 		log.Printf("approval readiness for %s: %v", task.ID, err)
-		return github.PullRequest{}, &ErrGateMergeNotReady{State: "UNKNOWN"}
+		return github.PullRequest{}, &ErrGateMergeNotReady{State: "UNKNOWN", Cause: GateUnknownPRUnreadable}
 	}
 	if pr.Merged {
 		return github.PullRequest{}, &ErrGateMergeNotReady{State: "MERGED"}

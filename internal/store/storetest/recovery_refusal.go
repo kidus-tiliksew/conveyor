@@ -368,13 +368,13 @@ func refuseRecoverWriteFree(t *testing.T, x Fixture, mutate func(*core.Task, *co
 	beforeOrder, beforeJob, beforeTask, beforeEvents := snapshotRecovery(t, x, task.ID, order.ID)
 	requestID := "refuse-recover-" + task.ID
 	_, err = RecoverWorkOrder(ctx, st, order.ID, requestID, time.Hour)
-	if err == nil || !strings.Contains(err.Error(), want) {
+	if err == nil || !strings.Contains(RefusalDiagnostic(err), want) || core.RefusalCodeOf(err) == "" {
 		t.Fatalf("recover err=%v want %q", err, want)
 	}
 	afterOrder, afterJob, afterTask, afterEvents := snapshotRecovery(t, x, task.ID, order.ID)
 	assertUnchanged(t, beforeOrder, afterOrder, beforeJob, afterJob, beforeTask, afterTask, beforeEvents, afterEvents)
 	_, retry := RecoverWorkOrder(ctx, st, order.ID, requestID, time.Hour)
-	if retry == nil || !strings.Contains(retry.Error(), want) {
+	if retry == nil || !strings.Contains(RefusalDiagnostic(retry), want) {
 		t.Fatalf("retry recover err=%v", retry)
 	}
 	afterRetry, _, _, afterRetryEvents := snapshotRecovery(t, x, task.ID, order.ID)
@@ -572,7 +572,10 @@ func runRecoveryRefusalMatrix(t *testing.T, x Fixture) {
 			want := item.want(task.ID, current.ID, successorID)
 			_, recoverErr := RecoverWorkOrder(ctx, st, current.ID, "matrix-"+current.ID, time.Hour)
 			if want != "" {
-				if recoverErr == nil || recoverErr.Error() != want {
+				// The typed refusal keeps the earlier diagnostic as its cause
+				// and names the cause with a stable code
+				// (req-refusal-next-step AC-1.3).
+				if recoverErr == nil || RefusalDiagnostic(recoverErr) != want || core.RefusalCodeOf(recoverErr) == "" || !errors.Is(recoverErr, store.ErrRefusal) {
 					t.Fatalf("recover err=%v want %q", recoverErr, want)
 				}
 			} else if recoverErr != nil {
@@ -742,7 +745,7 @@ func runRedispatchStaleNeverClaimedGuard(t *testing.T, x Fixture) {
 				requireOK(t, UpdateWorkOrder(ctx, st, claimed, tc.command))
 			}
 			beforeOrder, beforeJob, beforeTask, beforeEvents := snapshotRecovery(t, x, order.TaskID, order.ID)
-			if _, err = RedispatchWorkOrder(ctx, st, order.ID, time.Hour); err == nil || !strings.Contains(err.Error(), tc.want) {
+			if _, err = RedispatchWorkOrder(ctx, st, order.ID, time.Hour); err == nil || !strings.Contains(RefusalDiagnostic(err), tc.want) || core.RefusalCodeOf(err) == "" {
 				t.Fatalf("redispatch err=%v, want %q", err, tc.want)
 			}
 			afterOrder, afterJob, afterTask, afterEvents := snapshotRecovery(t, x, order.TaskID, order.ID)
@@ -919,7 +922,7 @@ func runDispositionRecoverRefusal(t *testing.T, x Fixture) {
 	want := "was superseded by same-stage successor"
 	requestID := "disposition-refuse-" + v.access.TaskID
 	_, err = RecoverWorkOrder(store.WithVerificationRecovery(operator, disposition), st, order.ID, requestID, time.Hour)
-	if err == nil || !strings.Contains(err.Error(), want) {
+	if err == nil || !strings.Contains(RefusalDiagnostic(err), want) {
 		t.Fatalf("disposition recover err=%v want %q", err, want)
 	}
 	afterOrder, afterJob, afterTask, afterEvents := snapshotRecovery(t, x, v.access.TaskID, order.ID)
@@ -927,4 +930,29 @@ func runDispositionRecoverRefusal(t *testing.T, x Fixture) {
 	if !reflect.DeepEqual(beforeSnapshot, verificationPublicState(t, &observer)) {
 		t.Fatal("disposition recover changed verification snapshot")
 	}
+}
+
+// RefusalDiagnostic is the earlier diagnostic text that a typed refusal in
+// err's chain wraps, or err's own text when err holds no typed refusal. The
+// refusal's message is plain text for a person; the diagnostic keeps the IDs
+// that a conformance case checks.
+func RefusalDiagnostic(err error) string {
+	var refusal *core.Refusal
+	if errors.As(err, &refusal) && refusal.Unwrap() != nil {
+		return refusal.Unwrap().Error()
+	}
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+// refusalUnchanged is what the typed refusal in err's chain states did not
+// change, or empty when err holds none.
+func refusalUnchanged(err error) string {
+	var refusal *core.Refusal
+	if errors.As(err, &refusal) {
+		return refusal.Unchanged
+	}
+	return ""
 }

@@ -698,18 +698,16 @@ func TestListAndLookupKeepProjectionsForMixedFixture(t *testing.T) {
 	seedListedOrder(t, ctx, st, "timed-out", core.StageImplement, 1, core.WorkOrderTimedOut, at(10))
 	seedListedOrder(t, ctx, st, "claimed", core.StageImplement, 1, core.WorkOrderClaimed, at(11))
 
-	pendingText := func(orderID, taskID string) string {
-		return "work order " + orderID + " cannot be recovered while task " + taskID + " awaits the pending plan-revision decision; use the plan-revision decision gate"
-	}
+	pendingText := func(string, string) string { return core.PlanRevisionPendingMessage }
 	want := []struct {
 		id         string
 		projection listedProjection
 	}{
 		{"clean-implement-1", listedProjection{claimable: true}},
 		{"blocked-implement-1", listedProjection{blocking: "dep-closed,dep-open", unsatisfy: "dep-closed"}},
-		{"verify-next-stage-verify-1", listedProjection{refusal: "verify order verify-next-stage-verify-1 cannot be claimed: task verify-next-stage next_stage is implement, not verify"}},
-		{"verify-refresh-head-verify-1", listedProjection{refusal: "verify order verify-refresh-head-verify-1 cannot be claimed: order head reviewed differs from the verify head refresh (the refresh head, because approval_stale is set)"}},
-		{"superseded-implement-1", listedProjection{refusal: "work order superseded-implement-1 was superseded by same-stage successor superseded-implement-2"}},
+		{"verify-next-stage-verify-1", listedProjection{refusal: "The task is no longer at the verify stage."}},
+		{"verify-refresh-head-verify-1", listedProjection{refusal: "This verify order is for a different commit than the new commits the task must verify."}},
+		{"superseded-implement-1", listedProjection{refusal: "A newer work order took over this stage of the task."}},
 		{"verify-clean-verify-1", listedProjection{claimable: true}},
 		{"pending-implement-1", listedProjection{refusal: pendingText("pending-implement-1", "pending")}},
 		{"unreadable-implement-1", listedProjection{refusal: pendingText("unreadable-implement-1", "unreadable")}},
@@ -2776,7 +2774,7 @@ func TestRecoverRejectsPendingPlanRevisionDecision(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = service.Recover(ctx, order.ID, "recover-pending-plan"); err == nil || !strings.Contains(err.Error(), "pending plan-revision decision") {
+	if _, err = service.Recover(ctx, order.ID, "recover-pending-plan"); core.RefusalCodeOf(err) != core.OrderPlanRevisionPendingCode || !strings.Contains(errors.Unwrap(errors.Unwrap(err)).Error(), "pending plan-revision decision") {
 		t.Fatalf("recovery error = %v", err)
 	}
 	persisted, getErr := st.GetWorkOrder(ctx, order.ID)
@@ -3006,10 +3004,10 @@ func TestRecoverySupersessionGuardNamesSuccessorAndGate(t *testing.T) {
 	now := time.Now().UTC()
 	target := core.WorkOrder{ID: "task-spec-1", TaskID: "task", Stage: core.StageSpec, State: core.WorkOrderStale, CreatedAt: now}
 	successor := core.WorkOrder{ID: "task-spec-2", TaskID: "task", Stage: core.StageSpec, State: core.WorkOrderQueued, CreatedAt: now.Add(time.Second)}
-	if err := store.WorkOrderRecoveryRefusal(core.Task{ID: "task", State: core.TaskRunning}, target, []core.WorkOrder{target, successor}); err == nil || !strings.Contains(err.Error(), successor.ID) {
+	if err := store.WorkOrderRecoveryRefusal(core.Task{ID: "task", State: core.TaskRunning}, target, []core.WorkOrder{target, successor}); core.RefusalCodeOf(err) != store.RefusalOrderSuperseded || !strings.Contains(errors.Unwrap(errors.Unwrap(err)).Error(), successor.ID) {
 		t.Fatalf("successor guard err=%v", err)
 	}
-	if err := store.WorkOrderRecoveryRefusal(core.Task{ID: "task", State: core.TaskAwaiting, RecoveryStage: core.StageImplement}, target, []core.WorkOrder{target}); err == nil || !strings.Contains(err.Error(), "plan gate") {
+	if err := store.WorkOrderRecoveryRefusal(core.Task{ID: "task", State: core.TaskAwaiting, RecoveryStage: core.StageImplement}, target, []core.WorkOrder{target}); core.RefusalCodeOf(err) != store.RefusalPlanGatePassed || !errors.Is(err, store.ErrRefusal) {
 		t.Fatalf("gate guard err=%v", err)
 	}
 	latest := core.WorkOrder{ID: "task-implement-1", TaskID: "task", Stage: core.StageImplement, State: core.WorkOrderStale, CreatedAt: now}
@@ -3021,10 +3019,10 @@ func TestRecoverySupersessionGuardNamesSuccessorAndGate(t *testing.T) {
 	if err := store.WorkOrderRecoveryRefusal(core.Task{ID: "task", State: core.TaskRunning, NextStage: core.StageImplement}, latest, []core.WorkOrder{latest, laterReview}); err != nil {
 		t.Fatalf("bounce projection contradicted by completed review: %v", err)
 	}
-	if err := store.WorkOrderRecoveryRefusal(core.Task{ID: "task", State: core.TaskRunning, NextStage: core.StageReview}, latest, []core.WorkOrder{latest, laterReview}); err == nil || !strings.Contains(err.Error(), "advanced to review") {
+	if err := store.WorkOrderRecoveryRefusal(core.Task{ID: "task", State: core.TaskRunning, NextStage: core.StageReview}, latest, []core.WorkOrder{latest, laterReview}); core.RefusalCodeOf(err) != store.RefusalImplementationPassedReview || err.Error() != "The task has moved on to review." {
 		t.Fatalf("genuine review advancement err=%v", err)
 	}
-	if err := store.WorkOrderRecoveryRefusal(core.Task{ID: "task", State: core.TaskClosed}, latest, []core.WorkOrder{latest}); err == nil || !strings.Contains(err.Error(), "terminal task state") {
+	if err := store.WorkOrderRecoveryRefusal(core.Task{ID: "task", State: core.TaskClosed}, latest, []core.WorkOrder{latest}); core.RefusalCodeOf(err) != store.RefusalTaskTerminal || err.Error() != "The task is already closed." {
 		t.Fatalf("terminal guard err=%v", err)
 	}
 }
@@ -4163,7 +4161,7 @@ func TestListRecoveryRefusal(t *testing.T) {
 	if len(listed) != 1 {
 		t.Fatalf("listed=%d", len(listed))
 	}
-	want := "verify order " + order.ID + " cannot be claimed: task list-refusal next_stage is implement, not verify"
+	want := "The task is no longer at the verify stage."
 	if listed[0].RecoveryRefusal != want {
 		t.Fatalf("recovery_refusal=%q want %q", listed[0].RecoveryRefusal, want)
 	}
@@ -4209,7 +4207,7 @@ func TestListUnreadablePlanRevisionGateIsRecoveryBlocked(t *testing.T) {
 	if len(listed) != 1 || listed[0].RecoveryRefusal == "" || listed[0].Claimable {
 		t.Fatalf("listed=%+v", listed)
 	}
-	if !strings.Contains(listed[0].RecoveryRefusal, "plan-revision decision") {
+	if listed[0].RecoveryRefusal != core.PlanRevisionPendingMessage {
 		t.Fatalf("recovery_refusal=%q", listed[0].RecoveryRefusal)
 	}
 }
@@ -4301,10 +4299,10 @@ func TestListProjectsLiveOrdersWithFullRecoveryHistory(t *testing.T) {
 		}
 	}
 	// superseded's queued order has a newer submitted same-stage sibling that
-	// the live read never returns; its refusal must still name it. The
+	// the live read never returns; its refusal must still state the supersession. The
 	// sibling is written first, because creating an order retires its open
 	// predecessors.
-	newer := seedListedOrder(t, ctx, memory, "superseded", core.StageImplement, 2, core.WorkOrderSubmitted, now)
+	_ = seedListedOrder(t, ctx, memory, "superseded", core.StageImplement, 2, core.WorkOrderSubmitted, now)
 	older := seedListedOrder(t, ctx, memory, "superseded", core.StageImplement, 1, core.WorkOrderQueued, now.Add(-time.Hour))
 	recoverable := seedListedOrder(t, ctx, memory, "recoverable", core.StageImplement, 1, core.WorkOrderQueued, now)
 	if err := memory.CreateTask(ctx, core.Task{ID: "history-plan", Workspace: "demo", Repo: "conveyor", State: core.TaskRunning, NextStage: core.StageSpec, CreatedAt: now}); err != nil {
@@ -4325,7 +4323,7 @@ func TestListProjectsLiveOrdersWithFullRecoveryHistory(t *testing.T) {
 	if len(listed) != 2 || byID[older.ID].ID == "" || byID[recoverable.ID].ID == "" {
 		t.Fatalf("listed=%v, want only the two queued orders", listed)
 	}
-	want := "work order " + older.ID + " was superseded by same-stage successor " + newer.ID
+	want := "A newer work order took over this stage of the task."
 	if got := byID[older.ID]; got.RecoveryRefusal != want || got.Claimable {
 		t.Fatalf("superseded order refusal=%q claimable=%v, want %q", got.RecoveryRefusal, got.Claimable, want)
 	}
@@ -4367,7 +4365,7 @@ func TestLookupProjectsAnyState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := "work order " + older.ID + " was superseded by same-stage successor " + submitted.ID; got.RecoveryRefusal != want {
+	if want := "A newer work order took over this stage of the task."; got.RecoveryRefusal != want {
 		t.Fatalf("lookup refusal=%q, want the list's %q", got.RecoveryRefusal, want)
 	}
 	if _, err = service.Lookup(ctx, "lookup-implement-9"); err == nil {

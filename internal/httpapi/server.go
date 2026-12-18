@@ -738,7 +738,7 @@ func (s *Server) performTaskRedispatch(w http.ResponseWriter, r *http.Request, i
 	// action, so a choice is offered only when this route would accept it
 	// (req-operator-next-action AC-1.4; component-next-action, Invariants 7).
 	if t.State == core.TaskRunning {
-		http.Error(w, core.TaskRedispatchActiveRefusal, http.StatusConflict)
+		writeActionRefusal(w, http.StatusConflict, core.TaskAlreadyActive(t.ID))
 		return
 	}
 	if s.refuseRedispatchAtPlanRevisionGate(w, r, id) {
@@ -751,7 +751,7 @@ func (s *Server) performTaskRedispatch(w http.ResponseWriter, r *http.Request, i
 				return
 			}
 			if errors.Is(err, store.ErrTaskHeldByWorkOrder) {
-				http.Error(w, err.Error(), http.StatusConflict)
+				writeActionRefusal(w, http.StatusConflict, core.TaskStageHeld(err, t.ID))
 				return
 			}
 			writeStoreFailure(w, r, err)
@@ -760,7 +760,7 @@ func (s *Server) performTaskRedispatch(w http.ResponseWriter, r *http.Request, i
 	} else {
 		nextStage := core.TaskRedispatchStage(t)
 		if nextStage == "" {
-			http.Error(w, core.TaskRedispatchNoStageRefusal, http.StatusConflict)
+			writeActionRefusal(w, http.StatusConflict, core.TaskNoNextStage(t.ID))
 			return
 		}
 		command := core.TaskRedispatchCommand(t.State)
@@ -776,7 +776,7 @@ func (s *Server) performTaskRedispatch(w http.ResponseWriter, r *http.Request, i
 		if transitionErr != nil {
 			var invalidTransition *core.ErrInvalidTransition
 			if errors.As(transitionErr, &invalidTransition) {
-				http.Error(w, transitionErr.Error(), http.StatusConflict)
+				writeActionRefusal(w, http.StatusConflict, core.InvalidTransitionRefusal(transitionErr, core.RecoveryOpTaskRedispatch, t.ID))
 				return
 			}
 			writeStoreFailure(w, r, transitionErr)
@@ -809,11 +809,11 @@ func (s *Server) refuseRedispatchAtPlanRevisionGate(w http.ResponseWriter, r *ht
 	switch {
 	case errors.Is(err, store.ErrPlanRevisionGateUnreadable):
 		log.Printf("httpapi: redispatch refused at unreadable plan-revision gate: request_id=%q method=%s path=%q error=%q", middleware.GetReqID(r.Context()), r.Method, r.URL.Path, redactedErrorLogText(err))
-		http.Error(w, core.TaskRedispatchPlanRevisionUnreadableRefusal, http.StatusConflict)
+		writeActionRefusal(w, http.StatusConflict, core.TaskPlanRevisionRefusal(errors.New(core.TaskRedispatchPlanRevisionUnreadableRefusal), id, true))
 	case err != nil:
 		writeClassifiedStoreError(w, r, err, refuseSentinel(store.ErrNotFound, http.StatusNotFound, "task not found"))
 	case pending:
-		http.Error(w, core.TaskRedispatchPlanRevisionRefusal, http.StatusConflict)
+		writeActionRefusal(w, http.StatusConflict, core.TaskPlanRevisionRefusal(errors.New(core.TaskRedispatchPlanRevisionRefusal), id, false))
 	default:
 		return false
 	}
@@ -1085,8 +1085,12 @@ func (s *Server) requireWorkspaceCapability(capability core.Capability) func(htt
 	}
 }
 
+// writeWorkspaceNotFound answers the one workspace-visibility refusal with
+// 404 and its shared body. Every cause gets the same bytes and headers
+// (req-refusal-next-step AC-1.6; DEC-19).
 func writeWorkspaceNotFound(w http.ResponseWriter) {
-	writeJSON(w, http.StatusNotFound, map[string]string{"error": "workspace_not_found", "message": "workspace not found"})
+	w.Header().Set(refusalErrorCodeHeader, workspaceNotFoundCode)
+	writeJSON(w, http.StatusNotFound, errWorkspaceNotVisible.Body())
 }
 
 // MailConfigured reports whether the process has an outbound mail sender
@@ -1308,7 +1312,7 @@ func (s *Server) closeTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if core.TaskTerminal(task.State) {
-		http.Error(w, store.ErrTaskTerminal.Error(), http.StatusConflict)
+		writeActionRefusal(w, http.StatusConflict, core.TaskTerminalRefusal(store.ErrTaskTerminal, core.RecoveryOpClose, task.ID))
 		return
 	}
 	var request closeTaskRequest
@@ -1354,6 +1358,13 @@ func (s *Server) closeTask(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		var invalid *core.ErrInvalidTransition
 		if errors.Is(err, store.ErrTaskTerminal) || errors.Is(err, store.ErrRefusal) || errors.As(err, &invalid) {
+			if refusal := taskActRefusal(err, core.RecoveryOpClose, task.ID); refusal != nil {
+				writeActionRefusal(w, http.StatusConflict, refusal)
+				return
+			}
+			if writeTypedRefusal(w, err, http.StatusConflict) {
+				return
+			}
 			http.Error(w, err.Error(), http.StatusConflict)
 			return
 		}
@@ -1534,10 +1545,14 @@ func (s *Server) reviewTask(w http.ResponseWriter, r *http.Request) {
 				writePlanRiskRatingOpen(w, riskOpen)
 			case errors.Is(err, store.ErrApproveWithoutReview):
 				writeApproveWithoutReview(w)
-			case errors.As(err, &invalidTransition), errors.Is(err, dispatch.ErrReviewedHeadUnavailable), errors.As(err, &notReady):
+			case errors.As(err, &notReady), errors.Is(err, dispatch.ErrReviewedHeadUnavailable):
 				// An approve at the merge gate on a moved head started the
 				// review of the new commits and recorded nothing
-				// (req-review-gates-evidence AC-4.7).
+				// (req-review-gates-evidence AC-4.7). The refusal names the
+				// readiness cause and its next step (req-refusal-next-step
+				// AC-1.1; DEC-184(2)).
+				writeMergeRouteError(w, r, err, task.ID, dispatch.MergeActApprove)
+			case errors.As(err, &invalidTransition):
 				http.Error(w, err.Error(), http.StatusConflict)
 			case github.ErrorCategory(err) != "" && !errors.Is(err, store.ErrBackendOperation):
 				// A forge failure keeps its answer and its remedy.
@@ -1623,7 +1638,7 @@ func (s *Server) mergeTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if task.State != core.TaskApproved && task.State != core.TaskMerged {
-		http.Error(w, "task is not approved for merge", http.StatusConflict)
+		writeActionRefusal(w, http.StatusConflict, dispatch.MergeNotApprovedRefusal(errors.New("task is not approved for merge"), task.ID))
 		return
 	}
 	if s.OnMerge == nil {
@@ -1648,7 +1663,7 @@ func (s *Server) mergeTask(w http.ResponseWriter, r *http.Request) {
 			s.writeRiskApprovalPending(w, r, id, pending)
 			return
 		}
-		writeMergeRouteError(w, r, err)
+		writeMergeRouteError(w, r, err, id, dispatch.MergeActMerge)
 		return
 	}
 	updated, err := s.Store.GetTask(r.Context(), id)
@@ -1657,7 +1672,7 @@ func (s *Server) mergeTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if updated.State != core.TaskMerged {
-		http.Error(w, "merge was not confirmed by the forge", http.StatusConflict)
+		writeActionRefusal(w, http.StatusConflict, dispatch.MergeNotConfirmedRefusal(id))
 		return
 	}
 	s.writeTaskJSON(w, r, http.StatusOK, updated)
@@ -1692,16 +1707,22 @@ func (s *Server) mergeTaskAtGate(w http.ResponseWriter, r *http.Request, task co
 		s.writeRiskApprovalPending(w, r, task.ID, pending)
 		return
 	case errors.As(err, &notReady):
-		writeJSON(w, http.StatusConflict, map[string]string{"error": notReady.Error(), "readiness": notReady.State})
+		// The refusal keeps the readiness state beside the shared body
+		// (req-refusal-next-step AC-1.1; DEC-64(2,3)).
+		writeGateNotReady(w, dispatch.GateNotReadyRefusal(notReady, task.ID, dispatch.MergeActMerge), notReady.State)
 		return
 	case errors.Is(err, dispatch.ErrGateMergeUnconfirmed):
-		http.Error(w, "merge was not confirmed by the forge", http.StatusConflict)
+		// A recorded uncertain merge keeps the refusal of its own cause.
+		if writeTypedRefusal(w, err, http.StatusConflict) {
+			return
+		}
+		writeActionRefusal(w, http.StatusConflict, dispatch.MergeNotConfirmedRefusal(task.ID))
 		return
 	case err != nil:
-		writeMergeRouteError(w, r, err)
+		writeMergeRouteError(w, r, err, task.ID, dispatch.MergeActMerge)
 		return
 	case updated.State != core.TaskMerged:
-		http.Error(w, "merge was not confirmed by the forge", http.StatusConflict)
+		writeActionRefusal(w, http.StatusConflict, dispatch.MergeNotConfirmedRefusal(task.ID))
 		return
 	}
 	s.mergeReadiness.forget(r.Context(), task.ID)
@@ -1729,7 +1750,7 @@ func (s *Server) fixMergeConflict(w http.ResponseWriter, r *http.Request) {
 		if errors.As(err, &fixRecorded) {
 			s.participate(r.Context(), task.Workspace, task.ID)
 		}
-		writeMergeRouteError(w, r, err)
+		writeMergeRouteError(w, r, err, task.ID, dispatch.MergeActConflictFix)
 		return
 	}
 	// Fixing a merge conflict is the person's participation in the task
@@ -1742,9 +1763,18 @@ func (s *Server) fixMergeConflict(w http.ResponseWriter, r *http.Request) {
 // failure keeps 409 and its remedy, and a store failure answers the generic 500
 // (DEC-105(1); req-delivery-and-forge AC-1.4, AC-1.8). A typed refusal answers
 // the shared refusal body with 409 (DEC-184(2)).
-func writeMergeRouteError(w http.ResponseWriter, r *http.Request, err error) {
+func writeMergeRouteError(w http.ResponseWriter, r *http.Request, err error, taskID string, act dispatch.MergeAct) {
 	if dispatch.MergeRouteRefusal(err) {
 		if writeTypedRefusal(w, err, http.StatusConflict) {
+			return
+		}
+		if refusal := dispatch.MergeRouteRefusalFor(err, taskID, act); refusal != nil {
+			var notReady *dispatch.ErrGateMergeNotReady
+			if errors.As(err, &notReady) {
+				writeGateNotReady(w, refusal, notReady.State)
+				return
+			}
+			writeActionRefusal(w, http.StatusConflict, refusal)
 			return
 		}
 		http.Error(w, err.Error(), http.StatusConflict)

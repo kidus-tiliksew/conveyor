@@ -315,7 +315,7 @@ func TestTaskRoutesKeepNamedRefusals(t *testing.T) {
 		{"usage claim lost", http.MethodPost, "/v1/work-orders/failure-order/usage", `{"session_id":"s","tokens_in":1,"tokens_out":1}`, "", nil, http.StatusConflict, "no longer held"},
 		{"submit missing order", http.MethodPost, "/v1/work-orders/absent/submit-for-review", `{"session_id":"s","head_sha":"h","workspace_id":"demo"}`, "", nil, http.StatusConflict, "no longer held"},
 		{"context refresh invalid argument", http.MethodPost, "/v1/work-orders/failure-order/context-refresh", `{"workspace_id":"demo"}`, "", nil, http.StatusBadRequest, "required"},
-		{"recover state refusal", http.MethodPost, "/v1/work-orders/failure-order/recover", `{"request_id":"q"}`, "", nil, http.StatusConflict, "retry-suppressed"},
+		{"recover state refusal", http.MethodPost, "/v1/work-orders/failure-order/recover", `{"request_id":"q"}`, "", nil, http.StatusConflict, core.OrderNotRecoverableCode},
 		{"preempt missing order", http.MethodPost, "/v1/work-orders/absent/preempt", `{"reason":"r","request_id":"q"}`, "", nil, http.StatusBadRequest, "not found"},
 		{"preempt missing fields", http.MethodPost, "/v1/work-orders/failure-order/preempt", `{}`, "", nil, http.StatusBadRequest, "are required"},
 		{"retry no round", http.MethodPost, "/v1/tasks/failure-task/review-round/retry", `{"request_id":"q","reason":"r"}`, "", nil, http.StatusConflict, "does not have a recoverable"},
@@ -394,11 +394,11 @@ func TestMergeRoutesKeepRefusalsAndForgeRemedies(t *testing.T) {
 		{"permission", github.PermissionError(errors.New(remedy)), remedy},
 		{"categorized request", github.CategorizeError(errors.New("connection reset")), "connection reset"},
 		{"marked remedy", store.Refusef("no pull request found for branch b; push it"), "push it"},
-		{"conflict fix pending", fmt.Errorf("%w: work order o is queued", dispatch.ErrConflictFixPending), "conflict fix pending"},
-		{"readiness pending", fmt.Errorf("pull request r#1 %w", dispatch.ErrMergeReadinessPending), "readiness"},
+		{"conflict fix pending", fmt.Errorf("%w: work order o is queued", dispatch.ErrConflictFixPending), dispatch.MergeFixPendingCode},
+		{"readiness pending", fmt.Errorf("pull request r#1 %w", dispatch.ErrMergeReadinessPending), dispatch.MergeReadinessPendingCode},
 		{"invalid transition", &core.ErrInvalidTransition{Space: core.TaskLifecycle, From: "merged", Command: "c"}, "invalid"},
-		{"not conflicting", fmt.Errorf("%w (MERGEABLE)", dispatch.ErrPullRequestNotConflicting), "not conflicting (MERGEABLE)"},
-		{"blocked by recovery", dispatch.ErrConflictFixNotDispatched, "not dispatched"},
+		{"not conflicting", fmt.Errorf("%w (MERGEABLE)", dispatch.ErrPullRequestNotConflicting), dispatch.MergeNotConflictingCode},
+		{"blocked by recovery", dispatch.ErrConflictFixNotDispatched, dispatch.MergeFixNotDispatchedCode},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server, base := failureClassesFixture(t)
@@ -424,7 +424,7 @@ func TestFixMergeConflictRefusesEmptyOrder(t *testing.T) {
 		return core.WorkOrder{}, dispatch.ErrConflictFixNotDispatched
 	}
 	response := failureRequest(t, server, http.MethodPost, "/v1/tasks/failure-task/merge-conflict-fix", "")
-	if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), "interrupted review recovery") {
+	if response.Code != http.StatusConflict || response.Header().Get(refusalErrorCodeHeader) != dispatch.MergeFixNotDispatchedCode || !strings.Contains(response.Body.String(), "Conveyor did not start a conflict fix.") {
 		t.Fatalf("status=%d body=%q", response.Code, response.Body.String())
 	}
 }
@@ -573,7 +573,7 @@ func TestOptionalBodiesStayOptional(t *testing.T) {
 	}{
 		{"/v1/work-orders/failure-order/preempt", http.StatusBadRequest, "are required"},
 		{"/v1/tasks/failure-task/review-round/retry", http.StatusBadRequest, "are required"},
-		{"/v1/tasks/failure-task/review-round/recover", http.StatusBadRequest, "is required"},
+		{"/v1/tasks/failure-task/review-round/recover", http.StatusBadRequest, reviewRecoveryRequestIDMissingCode},
 	} {
 		response := failureRequest(t, server, http.MethodPost, tc.path, "")
 		if response.Code != tc.status || !strings.Contains(response.Body.String(), tc.contains) {
@@ -597,7 +597,7 @@ func TestInterventionRoutesClassifyFailures(t *testing.T) {
 	}{
 		{"review marked refusal", "/v1/tasks/failure-gate/review", review, store.Refusef("work order o was superseded"), http.StatusConflict, "superseded"},
 		{"review invalid transition", "/v1/tasks/failure-gate/review", review, &core.ErrInvalidTransition{Space: core.TaskLifecycle, From: "closed", Command: "c"}, http.StatusConflict, "invalid"},
-		{"review head unavailable", "/v1/tasks/failure-gate/review", review, dispatch.ErrReviewedHeadUnavailable, http.StatusConflict, "unavailable"},
+		{"review head unavailable", "/v1/tasks/failure-gate/review", review, dispatch.ErrReviewedHeadUnavailable, http.StatusConflict, dispatch.MergeHeadMissingCode},
 		{"review forge failure", "/v1/tasks/failure-gate/review", review, github.PermissionError(errors.New(remedy)), http.StatusInternalServerError, remedy},
 		{"review store failure", "/v1/tasks/failure-gate/review", review, errors.New(failingStoreDriverText), http.StatusInternalServerError, "internal server error"},
 		{"review marked backend failure", "/v1/tasks/failure-gate/review", review, store.Refuse(backend), http.StatusInternalServerError, "internal server error"},

@@ -253,9 +253,9 @@ func TestMCPForumArgumentBounds(t *testing.T) {
 	// workspace_not_found. A Companion without forum_participate is refused
 	// by the tool set before its arguments are judged.
 	h.mcpRefused(viewer, mcpForumCreateComment, map[string]any{"workspace_id": "alpha", "thread_id": threadID}, "body is required")
-	h.mcpRefused(viewer, mcpForumCreateComment, map[string]any{"workspace_id": "alpha", "thread_id": threadID, "body": "b"}, "workspace_not_found: workspace not found")
+	h.mcpRefused(viewer, mcpForumCreateComment, map[string]any{"workspace_id": "alpha", "thread_id": threadID, "body": "b"}, "workspace_not_found: Conveyor cannot open this workspace. This request changed nothing. Next: The operator: Choose a workspace from your workspace list.")
 	h.mcpRefused(h.noGrant, mcpForumCreateComment, map[string]any{"workspace_id": "alpha"}, errMCPCompanionToolRefused.Error())
-	h.mcpRefused(h.foreign, mcpForumListThreads, map[string]any{"workspace_id": "alpha"}, "workspace_not_found: workspace not found")
+	h.mcpRefused(h.foreign, mcpForumListThreads, map[string]any{"workspace_id": "alpha"}, "workspace_not_found: Conveyor cannot open this workspace. This request changed nothing. Next: The operator: Choose a workspace from your workspace list.")
 }
 
 // TestMCPForumCreates proves the two creates through the shared Forum

@@ -290,7 +290,7 @@ func (h *instanceAdminHarness) deactivate(userID string) {
 	}
 }
 
-const uniformNotFound = "{\"error\":\"workspace_not_found\",\"message\":\"workspace not found\"}\n"
+const uniformNotFound = "{\"error\":\"workspace_not_found\",\"message\":\"Conveyor cannot open this workspace.\",\"unchanged\":\"This request changed nothing.\",\"next_step\":{\"actor\":\"operator\",\"text\":\"Choose a workspace from your workspace list.\"}}\n"
 
 const workspaceConflict = "{\"error\":\"workspace_conflict\",\"message\":\"workspace could not be created\"}\n"
 

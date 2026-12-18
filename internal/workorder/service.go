@@ -632,7 +632,7 @@ func (s *Service) RecoverVerification(ctx context.Context, id, requestID, direct
 
 func (s *Service) Recover(ctx context.Context, id, requestID string, suppliedDirection ...string) (core.WorkOrder, error) {
 	if strings.TrimSpace(requestID) == "" {
-		return core.WorkOrder{}, store.Refusef("recovery request_id is required")
+		return core.WorkOrder{}, store.RecoveryRequestIDMissing()
 	}
 	direction := ""
 	if len(suppliedDirection) > 0 {
@@ -666,7 +666,7 @@ func (s *Service) Recover(ctx context.Context, id, requestID string, suppliedDir
 		// The plan-revision decision is the exclusive route back to planning or
 		// implementation while a plan is contested (REQ-2, AC-2.1;
 		// component-work-orders). Generic recovery must not bypass that gate.
-		return core.WorkOrder{}, store.Refusef("work order %s cannot be recovered while task %s awaits the pending plan-revision decision; use the plan-revision decision gate", id, order.TaskID)
+		return core.WorkOrder{}, store.Refuse(core.OrderPlanRevisionRefusal(fmt.Errorf("work order %s cannot be recovered while task %s awaits the pending plan-revision decision; use the plan-revision decision gate", id, order.TaskID), core.RecoveryOpRecover, order.TaskID, false))
 	}
 	// A recovery result or refusal can open stalled (component-operator-
 	// notifications invariant 13).

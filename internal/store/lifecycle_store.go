@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -252,9 +253,66 @@ func (m *memory) retireWorkOrderSiblingsLocked(ctx context.Context, authoritativ
 
 // WorkOrderRecoveryRefusal is the shared deterministic predicate recover and
 // redispatch apply before any write. Callers hold the task-operation
-// serialization boundary while evaluating it.
+// serialization boundary while evaluating it. It is
+// WorkOrderRecoveryRefusalFor with the recover operation.
 func WorkOrderRecoveryRefusal(task core.Task, order core.WorkOrder, taskOrders []core.WorkOrder) error {
-	return Refuse(workOrderRecoveryRefusal(task, order, taskOrders))
+	return WorkOrderRecoveryRefusalFor(core.RecoveryOpRecover, task, order, taskOrders)
+}
+
+// WorkOrderRecoveryRefusalFor is the shared guard for a recovery or a
+// redispatch. Each branch is a typed refusal under the code that the claim's
+// ClaimRecoveryRefusal gives the same cause, with a neutral message that
+// names no ID; op states what did not change and who takes the status step,
+// so a recovery never reads as a failed claim (req-refusal-next-step AC-1.1,
+// AC-1.3; DEC-184(1)). The refusal wraps the branch's earlier diagnostic and
+// keeps ErrRefusal.
+func WorkOrderRecoveryRefusalFor(op core.RecoveryOperation, task core.Task, order core.WorkOrder, taskOrders []core.WorkOrder) error {
+	cause := workOrderRecoveryCause(task, order, taskOrders)
+	if cause.err == nil {
+		return nil
+	}
+	return Refuse(core.RecoveryRefusal(cause.err, op, task.ID, cause.code, recoveryCauseMessage(cause.code, task)))
+}
+
+// recoveryCauseMessage is the plain sentence of a recovery guard branch, by
+// its code.
+func recoveryCauseMessage(code string, task core.Task) string {
+	switch code {
+	case RefusalOrderSuperseded:
+		return "A newer work order took over this stage of the task."
+	case RefusalTaskTerminal:
+		switch task.State {
+		case core.TaskMerged:
+			return "The task is already merged."
+		case core.TaskClosed:
+			return "The task is already closed."
+		}
+		return "The task is approved and waits to merge."
+	case RefusalMergeGateReached:
+		return "The task has reached the merge gate."
+	case RefusalInvalidOrderStage:
+		return "This work order has a stage that Conveyor does not know."
+	case RefusalPlanGatePassed:
+		return "The task has moved past the plan stage."
+	case RefusalVerifySuperseded:
+		return "The task has moved past the verify stage."
+	case RefusalImplementationPassedReview:
+		return "The task has moved on to review."
+	case RefusalImplementationPassedVerify:
+		return "The task has moved on to verify."
+	case RefusalVerifyDisabled:
+		return "The verify stage is off in the task's frozen policy."
+	case RefusalVerifyNotNext:
+		return "The task is no longer at the verify stage."
+	case RefusalVerifyHeadMissing:
+		return "This verify order has no commit to verify."
+	case RefusalVerifyHeadChanged:
+		if task.ApprovalStale && task.RefreshHeadSHA != "" {
+			return "This verify order is for a different commit than the new commits the task must verify."
+		}
+		return "This verify order is for a different commit than the one the task must verify."
+	}
+	return "The current state of the task does not allow this act."
 }
 
 func workOrderRecoveryRefusal(task core.Task, order core.WorkOrder, taskOrders []core.WorkOrder) error {
@@ -417,7 +475,9 @@ func PlanRevisionGateState(task core.Task, events []core.Event) (PlanRevisionReq
 
 // WorkOrderPlanRevisionRefusal refuses recover and redispatch while the task
 // awaits a plan-revision decision. The event remains the authority because
-// TaskAwaiting is shared by every operator gate.
+// TaskAwaiting is shared by every operator gate. The claim reads its plain
+// error through ClaimPlanRevisionRefusal; recover and redispatch read the
+// typed refusal of WorkOrderPlanRevisionRefusalFor.
 func WorkOrderPlanRevisionRefusal(task core.Task, events []core.Event, orderID string) error {
 	_, pending, err := PlanRevisionGateState(task, events)
 	if !pending {
@@ -427,6 +487,26 @@ func WorkOrderPlanRevisionRefusal(task core.Task, events []core.Event, orderID s
 		return fmt.Errorf("work order %s cannot be recovered while task %s has an unreadable plan-revision request; use the plan-revision decision gate", orderID, task.ID)
 	}
 	return fmt.Errorf("work order %s cannot be recovered while task %s awaits the pending plan-revision decision; use the plan-revision decision gate", orderID, task.ID)
+}
+
+// WorkOrderPlanRevisionRefusalFor is WorkOrderPlanRevisionRefusal for a
+// recovery or a redispatch: the same error, wrapped in its typed refusal with
+// its own code for an unreadable request, and kept as ErrRefusal
+// (req-refusal-next-step AC-1.1, AC-1.3).
+func WorkOrderPlanRevisionRefusalFor(op core.RecoveryOperation, task core.Task, events []core.Event, orderID string) error {
+	_, _, readErr := PlanRevisionGateState(task, events)
+	err := WorkOrderPlanRevisionRefusal(task, events, orderID)
+	if err == nil {
+		return nil
+	}
+	return Refuse(core.OrderPlanRevisionRefusal(err, op, task.ID, readErr != nil))
+}
+
+// RecoveryRequestIDMissing refuses a recovery request with no request ID. The
+// request has resolved no order yet, so the step names the status read in
+// words only (req-refusal-next-step AC-1.2). It keeps ErrRefusal.
+func RecoveryRequestIDMissing() error {
+	return Refuse(core.OrderRecoveryRequestIDMissing(errors.New("recovery request_id is required"), ""))
 }
 
 // WorkOrderRecoverySupersessionError is the historical name of

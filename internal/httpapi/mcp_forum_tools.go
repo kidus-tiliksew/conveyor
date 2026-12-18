@@ -425,6 +425,11 @@ func (e *mcpForumInternalError) Is(target error) bool { return target == store.E
 func (e *mcpForumInternalError) mcpLogCause() error { return e.cause }
 
 func mcpForumError(err error) error {
+	if typed := forum.AsError(err); typed != nil && typed.Code == forum.CodeWorkspaceNotFound {
+		// The Forum's workspace answer is the one visibility refusal
+		// (req-refusal-next-step AC-1.6; DEC-19).
+		return errWorkspaceNotVisible
+	}
 	if typed := forum.AsError(err); typed != nil {
 		return &mcpForumRefusal{refusal: typed}
 	}

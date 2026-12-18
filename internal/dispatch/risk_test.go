@@ -163,7 +163,7 @@ func TestRefreshRatesHeadBeforeStaleMark(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := d.MergeApprovedTaskAutomatically(ctx, current); err == nil || !strings.Contains(err.Error(), "refresh review dispatched") {
+			if err := d.MergeApprovedTaskAutomatically(ctx, current); core.RefusalCodeOf(err) != MergeHeadChangedCode || !strings.Contains(refusalCause(err), "refresh review dispatched") {
 				t.Fatalf("err=%v", err)
 			}
 			after, _ := st.GetTask(ctx, task.ID)

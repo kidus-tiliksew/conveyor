@@ -167,7 +167,7 @@ func TestFailedInvitationRevocationLeavesInvitationRedeemableIntegration(t *test
 	}
 
 	missing := call(http.MethodDelete, "/v1/workspaces/"+workspaceID+"/invitations/missing@example.test", "")
-	canonicalNotFound := "{\"error\":\"workspace_not_found\",\"message\":\"workspace not found\"}\n"
+	canonicalNotFound := "{\"error\":\"workspace_not_found\",\"message\":\"Conveyor cannot open this workspace.\",\"unchanged\":\"This request changed nothing.\",\"next_step\":{\"actor\":\"operator\",\"text\":\"Choose a workspace from your workspace list.\"}}\n"
 	if missing.Code != http.StatusNotFound || missing.Body.String() != canonicalNotFound {
 		t.Fatalf("missing invitation status=%d body=%q", missing.Code, missing.Body.String())
 	}

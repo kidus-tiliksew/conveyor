@@ -191,7 +191,7 @@ func TestRefusalWriters(t *testing.T) {
 			return http.StatusConflict
 		},
 		"writeMergeRouteError": func(w http.ResponseWriter, r *http.Request, err error) int {
-			writeMergeRouteError(w, r, err)
+			writeMergeRouteError(w, r, err, "task-1", dispatch.MergeActMerge)
 			return http.StatusConflict
 		},
 	}
@@ -245,12 +245,18 @@ func TestUnconvertedErrorsAnswerAsBefore(t *testing.T) {
 			writeOperationError(w, r, err, http.StatusConflict)
 		}},
 		{"tool refusal", plainRefusal.Error() + "\n", "text/plain; charset=utf-8", http.StatusConflict, plainRefusal, writeWorkOrderToolError},
-		{"merge refusal", "merge readiness is still pending\n", "text/plain; charset=utf-8", http.StatusConflict, dispatch.ErrMergeReadinessPending, writeMergeRouteError},
+		// A merge refusal that no merge cause names keeps its plain answer;
+		// readiness pending now has its typed refusal (261218-075ca4).
+		{"merge refusal", store.ErrDispatchJobConflict.Error() + "\n", "text/plain; charset=utf-8", http.StatusConflict, store.ErrDispatchJobConflict, func(w http.ResponseWriter, r *http.Request, err error) {
+			writeMergeRouteError(w, r, err, "task-1", dispatch.MergeActMerge)
+		}},
 		{"masked refusal", "", "", 0, maskedRefusal{refusal}, nil},
 		{"store failure over a refusal", "internal server error\n", "text/plain; charset=utf-8", http.StatusInternalServerError, core.NewRefusal(store.ErrBackendOperation, "c", "M.", "U.", nil), func(w http.ResponseWriter, r *http.Request, err error) {
 			writeOperationError(w, r, err, http.StatusConflict)
 		}},
-		{"untyped error", "internal server error\n", "text/plain; charset=utf-8", http.StatusInternalServerError, errors.New("driver detail"), writeMergeRouteError},
+		{"untyped error", "internal server error\n", "text/plain; charset=utf-8", http.StatusInternalServerError, errors.New("driver detail"), func(w http.ResponseWriter, r *http.Request, err error) {
+			writeMergeRouteError(w, r, err, "task-1", dispatch.MergeActMerge)
+		}},
 		{"workspace not visible", "", "", http.StatusNotFound, fmt.Errorf("x: %w", errWorkspaceNotVisible), writeWorkOrderToolError},
 		{"invalid argument", "missing session_id\n", "text/plain; charset=utf-8", http.StatusBadRequest, invalidToolArgument(errors.New("missing session_id")), writeWorkOrderToolError},
 		{"seat floor", "", "application/json", http.StatusUnprocessableEntity, &workorder.ReviewSeatsBelowFloorError{ReviewSeats: 1, SeatFloor: 2, MinimumSeatCount: 2, PlannedSeatCount: 0}, writeWorkOrderToolError},
@@ -271,7 +277,9 @@ func TestUnconvertedErrorsAnswerAsBefore(t *testing.T) {
 		request := httptest.NewRequest(http.MethodPost, "/", nil)
 		request = request.WithContext(context.WithValue(request.Context(), middleware.RequestIDKey, "req-1"))
 		tc.write(response, request, tc.err)
-		if response.Code != tc.status || response.Header().Get(refusalErrorCodeHeader) != "" || response.Header().Get("Content-Type") != tc.contentType && tc.name != "workspace not visible" {
+		// The workspace answer is now the one shared visibility refusal
+		// (261218-075ca4), compared below with writeWorkspaceNotFound.
+		if response.Code != tc.status || response.Header().Get(refusalErrorCodeHeader) != "" && tc.name != "workspace not visible" || response.Header().Get("Content-Type") != tc.contentType && tc.name != "workspace not visible" {
 			t.Fatalf("%s: %d %v %q", tc.name, response.Code, response.Header(), response.Body)
 		}
 		if tc.body != "" && response.Body.String() != tc.body {
@@ -289,7 +297,7 @@ func TestUnconvertedErrorsAnswerAsBefore(t *testing.T) {
 		}
 	}
 	// Untyped MCP errors keep their one text item, with no structured content.
-	for _, err := range []error{plainRefusal, errWorkspaceNotVisible, fmt.Errorf("PostgreSQL %w", store.ErrBackendOperation)} {
+	for _, err := range []error{plainRefusal, fmt.Errorf("PostgreSQL %w", store.ErrBackendOperation)} {
 		raw, _ := json.Marshal(mcpToolErrorResult("req-1", "tool", err))
 		text := err.Error()
 		if errors.Is(err, store.ErrBackendOperation) {

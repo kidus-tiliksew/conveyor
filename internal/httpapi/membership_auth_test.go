@@ -702,7 +702,7 @@ func TestViewerMCPToolsRefuseNamedCapabilities(t *testing.T) {
 	for _, tool := range []string{"request_plan_revision"} {
 		fixture.capabilityCalls = nil
 		_, err := server.callMCPTool(request, tool, map[string]any{"workspace_id": "alpha", "work_order_id": "missing", "session_id": "missing"})
-		if err == nil || !strings.Contains(err.Error(), "workspace_not_found") {
+		if !errors.Is(err, errWorkspaceNotVisible) {
 			t.Fatalf("viewer MCP governance tool %s error=%v, want workspace_not_found", tool, err)
 		}
 		if len(fixture.capabilityCalls) == 0 || fixture.capabilityCalls[len(fixture.capabilityCalls)-1] != core.CapabilityClaimWork {
@@ -738,7 +738,7 @@ func TestMCPGovernanceToolsRemainClaimGatedForEveryRole(t *testing.T) {
 				// lookup; every other role reaches the claim gate
 				// (req-accounts-and-membership AC-2.2-AC-2.4).
 				if role == core.WorkspaceRoleViewer {
-					if err == nil || !strings.Contains(err.Error(), "workspace_not_found") {
+					if !errors.Is(err, errWorkspaceNotVisible) {
 						t.Fatalf("%s error=%v, want workspace_not_found", tool, err)
 					}
 				} else if !errors.Is(err, store.ErrWorkOrderClaimLost) {
@@ -935,7 +935,7 @@ func TestDurableWorkspaceAuthorizationWithoutMembershipsFailsClosed(t *testing.T
 		}
 	}
 	ctx := withCredentialActor(store.WithActor(t.Context(), store.SystemActor()), core.AuthenticatedCredential{ID: "pat", OwnerUserID: "operator", Kind: core.CredentialUser})
-	if _, err := server.resolveMCPWorkspace(ctx, "alpha"); err == nil || err.Error() != "workspace_not_found: workspace not found" {
+	if _, err := server.resolveMCPWorkspace(ctx, "alpha"); !errors.Is(err, errWorkspaceNotVisible) || err.Error() != "Conveyor cannot open this workspace." {
 		t.Fatalf("MCP fail-closed error=%v", err)
 	}
 }

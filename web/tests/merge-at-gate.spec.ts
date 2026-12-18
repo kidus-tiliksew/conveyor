@@ -64,7 +64,7 @@ function gateDetail(task: string, stale: boolean) {
 
 // serve answers the task detail, the next action, the Inbox, and the merge
 // act. mergeAnswer is the 409 body the merge act answers.
-async function serve(page: Page, mergeAnswer: () => Record<string, string>) {
+async function serve(page: Page, mergeAnswer: () => Record<string, unknown>) {
   await page.addInitScript(() => localStorage.setItem('conveyor-workspace', 'demo'))
   await page.route('**/v1/**', async (route: Route) => {
     const request = route.request()
@@ -127,7 +127,7 @@ async function refuseMerge(page: Page) {
 }
 
 test('a moved head names the factory review on the card and in the merge refusal', async ({ page }) => {
-  let answer: Record<string, string> = { error: startedAnswer, readiness: 'STALE' }
+  let answer: Record<string, unknown> = { error: startedAnswer, readiness: 'STALE' }
   await serve(page, () => answer)
   await page.goto('/w/demo/tasks/gate-stale/full')
   const status = humanGate(page).locator('[data-merge-status="STALE"]')
@@ -139,11 +139,26 @@ test('a moved head names the factory review on the card and in the merge refusal
   // A merge offered at a cached MERGEABLE peek that the server refuses on a
   // moved head shows the remedy; the skip answer is shown as the server sends
   // it, so no review is claimed.
+  // The shared refusal body shows its own message before any readiness copy,
+  // and the legacy {error, readiness} answer keeps its readiness sentence
+  // (req-refusal-next-step AC-1.1; DEC-64(3)).
+  const typed = (code: string, message: string, readiness: string) => ({
+    error: code,
+    message,
+    unchanged: 'Conveyor did not merge the pull request.',
+    next_step: { actor: 'operator', text: 'There is no action to take here. Check the task status.' },
+    readiness,
+  })
   for (const [served, shown] of [
-    [startedAnswer, staleRefusal],
-    [skippedAnswer, skippedAnswer],
-  ]) {
-    answer = { error: served, readiness: 'STALE' }
+    [{ error: startedAnswer, readiness: 'STALE' }, staleRefusal],
+    [{ error: skippedAnswer, readiness: 'STALE' }, skippedAnswer],
+    [typed('merge_review_started', startedAnswer, 'STALE'), startedAnswer],
+    [
+      typed('merge_conflicting', 'The pull request has a merge conflict with its base branch.', 'CONFLICTING'),
+      'The pull request has a merge conflict with its base branch.',
+    ],
+  ] as [Record<string, unknown>, string][]) {
+    answer = served
     await page.goto('/w/demo/tasks/gate-moved/full')
     const dialog = await refuseMerge(page)
     await expect(dialog.getByText(shown, { exact: true })).toBeVisible()
@@ -154,7 +169,17 @@ test('a moved head names the factory review on the card and in the merge refusal
 test('the moved-head card, refusal, and Inbox detail render at phone and desktop widths', async ({ page }) => {
   const dir = process.env.CONVEYOR_SCREENSHOT_DIR
   test.skip(!dir, 'captures screenshots only when CONVEYOR_SCREENSHOT_DIR is set')
-  await serve(page, () => ({ error: startedAnswer, readiness: 'STALE' }))
+  // The served refusal is the shared refusal body the gate answers.
+  await serve(page, () => ({
+    error: 'merge_review_started',
+    message: startedAnswer,
+    unchanged: 'Conveyor recorded no approval and did not merge.',
+    next_step: {
+      actor: 'factory',
+      text: 'Conveyor reviews the new commits and brings the merge card back after the review passes.',
+    },
+    readiness: 'STALE',
+  }))
   for (const width of [375, 1280]) {
     await page.setViewportSize({ width, height: 900 })
     await page.goto('/w/demo/tasks/gate-stale/full')
@@ -165,7 +190,7 @@ test('the moved-head card, refusal, and Inbox detail render at phone and desktop
 
     await page.goto('/w/demo/tasks/gate-moved/full')
     const dialog = await refuseMerge(page)
-    await expect(dialog.getByText(staleRefusal, { exact: true })).toBeVisible()
+    await expect(dialog.getByText(startedAnswer, { exact: true })).toBeVisible()
     await page.screenshot({ path: join(dir as string, `merge-gate-stale-refusal-${width}.png`) })
 
     await page.goto('/w/demo/inbox')

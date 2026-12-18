@@ -166,9 +166,17 @@ func (f *crateFixture) recorded(t *testing.T) string {
 
 func crateErrorCode(t *testing.T, raw []byte) map[string]string {
 	t.Helper()
-	var payload map[string]string
-	if err := json.Unmarshal(raw, &payload); err != nil {
+	// A refusal body can carry a nested next_step beside its string fields
+	// (req-refusal-next-step AC-1.1); only the string fields are returned.
+	var decoded map[string]any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
 		t.Fatalf("refusal body %s: %v", raw, err)
+	}
+	payload := map[string]string{}
+	for key, value := range decoded {
+		if text, ok := value.(string); ok {
+			payload[key] = text
+		}
 	}
 	return payload
 }

@@ -461,7 +461,7 @@ func runTaskRecoveryReads(t *testing.T, x Fixture, ctx context.Context) {
 				if fmt.Sprint(fromTask) != fmt.Sprint(fromBatch) {
 					t.Fatalf("GetTask refusal=%v batched refusal=%v", fromTask, fromBatch)
 				}
-				if tc.want == "" && fromBatch != nil || tc.want != "" && (fromBatch == nil || !strings.Contains(fromBatch.Error(), tc.want)) {
+				if tc.want == "" && fromBatch != nil || tc.want != "" && (fromBatch == nil || !strings.Contains(RefusalDiagnostic(fromBatch), tc.want)) {
 					t.Fatalf("refusal=%v want %q", fromBatch, tc.want)
 				}
 			})

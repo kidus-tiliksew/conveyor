@@ -154,12 +154,25 @@ func TestTaskMergeCommandAtGateConfirmsHeadAndPullRequest(t *testing.T) {
 // non-zero, and success is never printed. A moved head answers that the
 // review of the new commits started (req-review-gates-evidence AC-4.7).
 func TestTaskMergeCommandAtGatePrintsReadinessRefusal(t *testing.T) {
-	output, err, _ := runTaskMergeCommand(t, gateDetail, "", []string{"--yes"}, func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusConflict)
-		_, _ = w.Write([]byte(`{"error":"` + dispatch.GateRefreshStartedMessage + `","readiness":"STALE"}`))
-	})
-	if err == nil || !strings.Contains(err.Error(), "STALE") || !strings.Contains(err.Error()+output, "Conveyor started reviewing the new commits") || strings.Contains(output, "merged task") {
-		t.Fatalf("err=%v output=%q", err, output)
+	// The legacy body and the shared refusal body with readiness both
+	// print the server's message, and the typed body adds the next step
+	// (req-refusal-next-step AC-1.1; DEC-184(2)).
+	for _, tc := range []struct {
+		name, body, want string
+	}{
+		{"legacy", `{"error":"` + dispatch.GateRefreshStartedMessage + `","readiness":"STALE"}`, "Conveyor started reviewing the new commits"},
+		{"typed", `{"error":"merge_review_started","message":"` + dispatch.GateRefreshStartedMessage + `","unchanged":"Conveyor recorded no approval and did not merge.","next_step":{"actor":"factory","text":"Conveyor reviews the new commits and brings the merge card back after the review passes."},"readiness":"STALE"}`, "Next: Conveyor: Conveyor reviews the new commits"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			output, err, _ := runTaskMergeCommand(t, gateDetail, "", []string{"--yes"}, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte(tc.body))
+			})
+			if err == nil || !strings.Contains(err.Error()+output, "Conveyor started reviewing the new commits") || !strings.Contains(err.Error()+output, tc.want) || strings.Contains(output, "merged task") {
+				t.Fatalf("err=%v output=%q", err, output)
+			}
+		})
 	}
 }
 
