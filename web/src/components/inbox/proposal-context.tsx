@@ -4,6 +4,7 @@ import { errorMessage } from '../../lib/errors'
 import type { Decision, PendingProposal, RequirementView, SystemDesignView } from '../../lib/types'
 import { useWorkspaceSelection } from '../app-shell'
 import { alternativeRows } from '../decisions/decision-model'
+import { pendingSizeWarnings, SizeNote } from '../documents/size-note'
 import { DocumentComparison } from '../documents/version-diff'
 import { Button } from '../ui/button'
 import { MarkdownProse } from '../ui/markdown-prose'
@@ -58,6 +59,7 @@ function VersionChanges({ proposal, version }: { proposal: PendingProposal; vers
               ? `Confirmed v${current.version} compared with proposed v${target.version}.`
               : `No version is confirmed yet: proposed v${target.version} is shown against an empty base.`}
           </p>
+          <SizeNote warnings={pendingSizeWarnings(target)} />
           <DocumentComparison
             key={`${current?.version ?? 0}:${target.version}`}
             before={current ?? { content: '' }}
@@ -82,6 +84,7 @@ function DecisionText({ id }: { id: string }) {
     <section aria-label="Proposed decision" data-proposal-decision aria-busy={!decision && error == null}>
       {!decision && error == null && <Skeleton className="h-24" />}
       {error != null && <ReadError error={error} retrying={isFetching} retry={() => void refetch()} />}
+      {decision?.status === 'proposed' && <SizeNote warnings={decision.size_warnings} className="mt-0 mb-3" />}
       {decision && (
         <dl className="space-y-3 text-sm">
           {(

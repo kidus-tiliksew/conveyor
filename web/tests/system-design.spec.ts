@@ -1334,3 +1334,158 @@ test('a large requirement compares on Requirements Changes and in the Inbox prev
   await showsComparison()
   await attachScreens(page, testInfo, 'inbox-preview', marks)
 })
+
+// The size note sits above a pending version's text, keeps every act
+// enabled, and follows each successful read (req-short-documents REQ-3;
+// DEC-188). At 375 px a long number or word wraps inside the note, so
+// neither the note nor the page scrolls sideways. A run with
+// CONVEYOR_SCREENSHOT_DIR set also saves each image there.
+test('a pending System Design version shows its size sentences in the Inbox and on its page', async ({
+  page,
+}, testInfo) => {
+  test.setTimeout(60_000)
+  await initialize(page)
+  const number = '1234567890'.repeat(6)
+  const word = `Unbroken${'word'.repeat(24)}`
+  let warnings: string[] | undefined = [
+    `This design has ${number} words. The limit is 600.`,
+    `1 sentence is longer than 25 words. The longest has ${word}.`,
+  ]
+  // The confirmed version carries a list too, which the page must not show.
+  const confirmed = { ...first, size_warnings: ['A confirmed version shows no note.'] }
+  const view = () => ({
+    ...design,
+    current_version: confirmed,
+    pending_versions: [{ ...pending, ...(warnings ? { size_warnings: warnings } : {}) }],
+    versions: [confirmed, pending],
+    drift: [],
+  })
+  await page.route('**/v1/**', async (route) => {
+    const handled = shell(route)
+    if (handled) return await handled
+    const path = new URL(route.request().url()).pathname
+    if (path === '/v1/system-designs') return route.fulfill({ json: [summarizeDesign(view())] })
+    if (path === '/v1/system-designs/design-dispatch') return route.fulfill({ json: view() })
+    if (path === '/v1/system-designs/design-dispatch/events') return route.fulfill({ json: documentEventPage([]) })
+    if (path === '/v1/next-actions')
+      return route.fulfill({
+        json: {
+          items: [
+            {
+              band: 'decisions',
+              kind: 'document_proposal',
+              label: 'System Design proposal',
+              question: 'Confirm or dismiss this proposed version?',
+              if_ignored: 'The proposal stays pending.',
+              proposal: {
+                id: 'design-dispatch',
+                title: 'Dispatch ownership',
+                tier: 'system_design',
+                version: 2,
+                origin_type: 'operator',
+                proposed_at: '2026-08-05T09:00:00Z',
+                age_seconds: 3600,
+              },
+            },
+          ],
+          acts: [],
+        },
+        headers: { 'X-Conveyor-Total': '1' },
+      })
+    if (path === '/v1/pending-proposals')
+      return route.fulfill({
+        json: { items: [], attention: { task_count: 0, pending_proposal_count: 1, operator_decisions: 1, total: 1 } },
+      })
+    return route.fulfill({ json: [] })
+  })
+  const notes = page.locator('[data-size-note]')
+  const lines = notes.locator('p')
+  // Each width keeps the note and the page inside the viewport.
+  const fits = async (name: string, revealInbox: boolean) => {
+    for (const [width, height] of [
+      [375, 812],
+      [1280, 900],
+    ]) {
+      await page.setViewportSize({ width, height })
+      if (revealInbox && !(await notes.isVisible())) await page.locator('[data-inbox-row]').first().click()
+      await expect(lines).toHaveText(warnings ?? [])
+      await notes.evaluate((element) => element.scrollIntoView({ block: 'center' }))
+      expect(await notes.evaluate((element) => element.scrollWidth - element.clientWidth)).toBe(0)
+      expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBe(0)
+      // At 375 px the long number wraps: its line is taller than one line.
+      if (width === 375)
+        expect(
+          await lines
+            .first()
+            .evaluate(
+              (element) =>
+                element.getBoundingClientRect().height / Number.parseFloat(getComputedStyle(element).lineHeight),
+            ),
+        ).toBeGreaterThan(1.5)
+      await page.evaluate(() => document.fonts.ready)
+      const file = `size-note-${name}-${width}.png`
+      const dir = process.env.CONVEYOR_SCREENSHOT_DIR
+      const body = await page.screenshot({ ...(dir ? { path: `${dir}/${file}` } : {}) })
+      await testInfo.attach(file, { body, contentType: 'image/png' })
+    }
+  }
+
+  // Inbox: the two sentences in order, after the comparison caption and
+  // directly above the comparison, with Confirm and Dismiss still enabled.
+  await page.setViewportSize({ width: 1280, height: 900 })
+  await page.goto('/w/demo/inbox')
+  const changes = page.getByRole('region', { name: 'Proposed changes' })
+  await expect(changes.locator('[data-size-note] p')).toHaveText(warnings)
+  await expect(notes).toHaveCount(1)
+  const order = await changes.evaluate((section) => {
+    const note = section.querySelector('[data-size-note]')
+    const caption = section.querySelector('[data-comparison-base]')
+    return caption?.nextElementSibling === note && note?.nextElementSibling?.getAttribute('aria-label')
+  })
+  expect(order).toBe('Version comparison')
+  const footer = page.locator('[data-decision-footer]')
+  await expect(footer.getByRole('button', { name: 'Confirm' })).toBeEnabled()
+  await expect(footer.getByRole('button', { name: 'Dismiss' })).toBeEnabled()
+  await fits('inbox', true)
+
+  // System Design: the note sits above the pending version's text on
+  // Document and above the comparison on Changes, and the confirmed version
+  // shows none.
+  await page.goto('/w/demo/system-design?document=design-dispatch&target=2')
+  const text = page.getByText('The dispatcher owns durable stage transitions and work-order leases.')
+  await expect(text).toBeVisible()
+  await expect(lines).toHaveText(warnings)
+  expect((await notes.boundingBox())?.y ?? Infinity).toBeLessThan((await text.boundingBox())?.y ?? 0)
+  await fits('system-design', false)
+  await page.setViewportSize({ width: 1280, height: 900 })
+  await page.getByRole('tab', { name: 'Changes' }).click()
+  await expect(page.getByRole('region', { name: 'Version comparison', exact: true })).toBeVisible()
+  await expect(lines).toHaveText(warnings)
+  await page.getByLabel('Target version', { exact: true }).selectOption('1')
+  await expect(page.getByLabel('Target version', { exact: true })).toHaveValue('1')
+  await expect(notes).toHaveCount(0)
+  await page.getByRole('tab', { name: 'Document' }).click()
+  await expect(page.getByText('The dispatcher owns durable stage transitions.', { exact: true })).toBeVisible()
+  await expect(notes).toHaveCount(0)
+
+  // A later successful read replaces the list, and one without the field (an
+  // older server or a shorter version) removes the note. The Inbox reads the
+  // detail on every mount, and the page shows what the last read returned.
+  await page.goto('/w/demo/system-design?document=design-dispatch&target=2')
+  await expect(lines).toHaveText(warnings)
+  warnings = ['This design has 9 steps. The limit is 8.']
+  await page.getByRole('navigation', { name: 'Primary' }).getByRole('link', { name: 'Inbox' }).click()
+  await expect(changes.locator('[data-size-note] p')).toHaveText(warnings)
+  await expect(footer.getByRole('button', { name: 'Confirm' })).toBeEnabled()
+  await page.goBack()
+  await expect(page.getByText('The dispatcher owns durable stage transitions and work-order leases.')).toBeVisible()
+  await expect(lines).toHaveText(warnings)
+  warnings = undefined
+  await page.goForward()
+  await expect(changes.getByRole('region', { name: 'Version comparison', exact: true })).toBeVisible()
+  await expect(notes).toHaveCount(0)
+  await expect(footer.getByRole('button', { name: 'Dismiss' })).toBeEnabled()
+  await page.goBack()
+  await expect(page.getByText('The dispatcher owns durable stage transitions and work-order leases.')).toBeVisible()
+  await expect(notes).toHaveCount(0)
+})

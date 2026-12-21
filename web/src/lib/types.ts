@@ -2193,6 +2193,8 @@ export interface RequirementVersion {
   version: number
   content: string
   statements: RequirementStatement[]
+  // Size sentences on a pending version of the detail read only (DEC-188).
+  size_warnings?: string[]
   origin: 'chat' | 'drift_amendment' | 'feature_migration' | 'operator' | 'implementation'
   origin_session_id?: string
   origin_task_id?: string
@@ -2427,6 +2429,8 @@ export interface SystemDesignVersion {
   version: number
   content: string
   governs: GovernedScope[]
+  // Size sentences on a pending version of the detail read only (DEC-188).
+  size_warnings?: string[]
   origin: 'planning_session' | 'implementation_deliberation' | 'operator'
   origin_session_id?: string
   origin_task_id?: string
@@ -2460,6 +2464,8 @@ export interface Decision {
   context: string
   alternatives_rejected: string
   status: 'proposed' | 'confirmed' | 'dismissed' | 'superseded'
+  // Size sentences on a proposed decision of the detail read only (DEC-188).
+  size_warnings?: string[]
   origin: 'planning_session' | 'implementation_deliberation' | 'operator'
   origin_task_id?: string
   origin_session_id?: string

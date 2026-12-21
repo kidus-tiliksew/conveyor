@@ -3,8 +3,10 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -414,5 +416,170 @@ func TestSystemDesignOnlyProposalDismissalArchiveHTTP(t *testing.T) {
 	response = call(http.MethodPost, base+"/restore", "")
 	if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), "no confirmed version to restore to") {
 		t.Fatalf("restore=%d %s", response.Code, response.Body)
+	}
+}
+
+// sizeWarningsDesign returns a design body with the given numbers of steps and
+// rules. Its governs block is fenced, so the measure drops it.
+func sizeWarningsDesign(steps, rules int) string {
+	var body strings.Builder
+	body.WriteString("# Sizes\n\nThe part keeps records.\n\n## How it works\n\n")
+	for index := 1; index <= steps; index++ {
+		fmt.Fprintf(&body, "%d. Step %d runs.\n", index, index)
+	}
+	body.WriteString("\n## Rules\n\n")
+	for index := 1; index <= rules; index++ {
+		fmt.Fprintf(&body, "%d. Rule %d holds.\n", index, index)
+	}
+	body.WriteString("\n```conveyor:governs\n- repo: conveyor\n  paths:\n    - internal/**\n```")
+	return body.String()
+}
+
+// The System Design detail read carries the shared size measure's sentences
+// on each pending version that passes a limit, and never on current_version,
+// versions, a dismissed version, or another read (req-short-documents REQ-3;
+// DEC-188).
+func TestSystemDesignDetailSizeWarnings(t *testing.T) {
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
+	st := store.NewMemory()
+	oversized, short := sizeWarningsDesign(9, 11), sizeWarningsDesign(2, 2)
+	document, _, err := st.CreateSystemDesign(ctx, core.SystemDesign{ID: "design-size", Title: "Sizes", Category: "Architecture"}, core.SystemDesignVersion{Content: oversized, Origin: core.SystemDesignOriginOperator})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = st.ConfirmSystemDesignVersion(ctx, document.ID, 1); err != nil {
+		t.Fatal(err)
+	}
+	for _, content := range []string{oversized, short, oversized} {
+		if _, err = st.ProposeSystemDesignVersion(ctx, core.SystemDesignVersion{DocumentID: document.ID, Content: content, Origin: core.SystemDesignOriginOperator}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, _, err = st.DismissSystemDesignVersion(ctx, document.ID, 4); err != nil {
+		t.Fatal(err)
+	}
+	want := core.DocumentSizeWarnings(core.SizeKindSystemDesign, core.SizeContent{Markdown: oversized})
+	if !reflect.DeepEqual(want, []string{"This design has 9 steps. The limit is 8.", "This design has 11 rules. The limit is 10."}) {
+		t.Fatalf("shared measure sentences=%q", want)
+	}
+	server := NewServer(st)
+	server.Workspace = "demo"
+	handler := server.Handler()
+	read := func(path string) []byte {
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, authenticatedMemoryRead(server, httptest.NewRequest(http.MethodGet, path, nil)))
+		if response.Code != http.StatusOK {
+			t.Fatalf("GET %s status=%d body=%s", path, response.Code, response.Body.String())
+		}
+		return response.Body.Bytes()
+	}
+
+	detail := read("/v1/system-designs/design-size")
+	if got := sizeWarningsByVersion(t, detail); !reflect.DeepEqual(got, map[int][]string{2: want, 3: nil}) {
+		t.Fatalf("pending size warnings=%q body=%s", got, detail)
+	}
+	// versions lists version 2 again, and current_version is oversized, but
+	// only the pending entry carries the key.
+	if count := strings.Count(string(detail), `"size_warnings"`); count != 1 {
+		t.Fatalf("size_warnings keys=%d want 1 body=%s", count, detail)
+	}
+	for _, path := range []string{"/v1/system-designs", "/v1/system-designs/design-size/versions", "/v1/system-designs/design-size/events"} {
+		if body := read(path); strings.Contains(string(body), "size_warnings") {
+			t.Fatalf("GET %s carries size_warnings: %s", path, body)
+		}
+	}
+
+	// Confirming version 3 dismisses the earlier proposal, version 2.
+	if _, _, err = st.ConfirmSystemDesignVersion(ctx, document.ID, 3); err != nil {
+		t.Fatal(err)
+	}
+	detail = read("/v1/system-designs/design-size")
+	if got := sizeWarningsByVersion(t, detail); len(got) != 0 || strings.Contains(string(detail), "size_warnings") {
+		t.Fatalf("after confirmation pending=%q body=%s", got, detail)
+	}
+}
+
+// The decision detail read carries the shared size measure's sentences only
+// while the decision is proposed (req-short-documents REQ-3; DEC-188).
+func TestDecisionDetailSizeWarnings(t *testing.T) {
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
+	st := store.NewMemory()
+	var statement strings.Builder
+	for index := 1; index <= 6; index++ {
+		fmt.Fprintf(&statement, "%d. Rule %d holds.\n", index, index)
+	}
+	oversized := core.Decision{Statement: statement.String(), Context: "Records stay intact.", AlternativesRejected: "Mutable rows.", Origin: core.DecisionOriginOperator}
+	short := core.Decision{Statement: "Keep events append-only.", Context: "Records stay intact.", AlternativesRejected: "Mutable rows.", Origin: core.DecisionOriginOperator}
+	want := core.DocumentSizeWarnings(core.SizeKindDecision, core.SizeContent{Decision: oversized})
+	if !reflect.DeepEqual(want, []string{"This decision has 6 rules. The limit is 5."}) {
+		t.Fatalf("shared measure sentences=%q", want)
+	}
+	propose := func(decision core.Decision) core.Decision {
+		proposed, err := st.ProposeDecision(ctx, decision)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return proposed
+	}
+	pending, quiet, confirmed, dismissed := propose(oversized), propose(short), propose(oversized), propose(oversized)
+	if _, err := st.ConfirmDecision(ctx, confirmed.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DismissDecision(ctx, dismissed.ID); err != nil {
+		t.Fatal(err)
+	}
+	superseded := propose(oversized)
+	if _, err := st.ConfirmDecision(ctx, superseded.ID); err != nil {
+		t.Fatal(err)
+	}
+	successor := short
+	successor.Supersedes = superseded.ID
+	if _, err := st.ConfirmDecision(ctx, propose(successor).ID); err != nil {
+		t.Fatal(err)
+	}
+	server := NewServer(st)
+	server.Workspace = "demo"
+	handler := server.Handler()
+	read := func(path string) []byte {
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, authenticatedMemoryRead(server, httptest.NewRequest(http.MethodGet, path, nil)))
+		if response.Code != http.StatusOK {
+			t.Fatalf("GET %s status=%d body=%s", path, response.Code, response.Body.String())
+		}
+		return response.Body.Bytes()
+	}
+	for _, check := range []struct {
+		id     string
+		status core.DecisionStatus
+		want   []string
+	}{
+		{pending.ID, core.DecisionProposed, want},
+		{quiet.ID, core.DecisionProposed, nil},
+		{confirmed.ID, core.DecisionConfirmed, nil},
+		{dismissed.ID, core.DecisionDismissed, nil},
+		{superseded.ID, core.DecisionSuperseded, nil},
+	} {
+		body := read("/v1/decisions/" + check.id)
+		var raw map[string]json.RawMessage
+		var decision core.Decision
+		if err := json.Unmarshal(body, &raw); err != nil || json.Unmarshal(body, &decision) != nil || decision.Status != check.status {
+			t.Fatalf("decision %s status=%q want %q err=%v body=%s", check.id, decision.Status, check.status, err, body)
+		}
+		warnings, present := raw["size_warnings"]
+		if check.want == nil {
+			if present {
+				t.Fatalf("decision %s (%s) carries size_warnings: %s", check.id, check.status, body)
+			}
+			continue
+		}
+		var got []string
+		if err := json.Unmarshal(warnings, &got); err != nil || !reflect.DeepEqual(got, check.want) {
+			t.Fatalf("decision %s size_warnings=%s want %q err=%v", check.id, warnings, check.want, err)
+		}
+	}
+	for _, path := range []string{"/v1/decisions", "/v1/pending-proposals"} {
+		if body := read(path); strings.Contains(string(body), "size_warnings") {
+			t.Fatalf("GET %s carries size_warnings: %s", path, body)
+		}
 	}
 }
