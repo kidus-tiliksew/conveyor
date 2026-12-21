@@ -4766,30 +4766,6 @@ test('an authority-conflict checkpoint states the decision request and groups se
   await expect.poll(() => recoveries.at(-1)?.direction).toBe('Continue under the confirmed revisions.')
 })
 
-// The context section starts closed, headed by its counts of outcomes and
-// guidance, and opens to its rows (component-web-task-surfaces invariant 78).
-test('task detail links attached product and design context', async ({ page }) => {
-  await page.goto('/w/demo/tasks/attached-context/full')
-  const context = page.getByRole('region', { name: 'Attached context' })
-  const toggle = context.getByRole('button', { name: /Context/ })
-  await expect(toggle).toHaveAttribute('aria-expanded', 'false')
-  await expect(toggle).toContainText('1 outcome · 1 guidance')
-  await expect(context.getByRole('link', { name: 'Confirmed product outcome' })).toBeHidden()
-  await toggle.click()
-  await expect(toggle).toHaveAttribute('aria-expanded', 'true')
-  await expect(context.getByRole('link', { name: 'Confirmed product outcome' })).toHaveAttribute(
-    'href',
-    /requirements.*requirement=req-context/,
-  )
-  await expect(context.getByRole('link', { name: 'Confirmed technical guidance' })).toHaveAttribute(
-    'href',
-    /system-design.*document=design-context/,
-  )
-  await expect(context).toContainText('v3')
-  await expect(context).toContainText('v2')
-  await expect(context.getByText('Archived', { exact: true })).toBeVisible()
-})
-
 // A blocked task with one waiting and one merged dependency, an agent prompt,
 // attached context, and a plan, served with a stated wait on another task.
 const blockedSummary = 'Server summary: this task waits for Backend contract to merge.'
@@ -4830,8 +4806,9 @@ async function routeBlockedLayout(page: Page) {
 // From lg up the full page keeps properties, dependencies, and context in its
 // side column. A task that only waits on other tasks shows no next-action card
 // and no summary; its status and its dependency list, blocking rows first,
-// state the wait (component-web-task-surfaces invariants 32, 76, and 77;
-// component-next-action invariant 33; req-operator-next-action AC-7.1; DEC-192).
+// state the wait. Context starts closed and opens to its linked rows
+// (component-web-task-surfaces invariants 32, 76, 77, and 78; component-next-action
+// invariant 33; req-operator-next-action AC-7.1; DEC-192).
 test('task detail reads in one order on both routes, and a blocked task shows its dependency list instead of a card', async ({
   page,
 }) => {
@@ -4896,6 +4873,28 @@ test('task detail reads in one order on both routes, and a blocked task shows it
   expect(await top(page.getByRole('region', { name: 'Execution plan' }))).toBeLessThan(
     await top(page.getByLabel('Task activity view')),
   )
+
+  // The context section starts closed, headed by its counts of outcomes and
+  // guidance, and opens to its rows and their links (invariant 78).
+  await page.goto('/w/demo/tasks/attached-context/full')
+  const context = page.getByRole('region', { name: 'Attached context' })
+  const toggle = context.getByRole('button', { name: /Context/ })
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false')
+  await expect(toggle).toContainText('1 outcome · 1 guidance')
+  await expect(context.getByRole('link', { name: 'Confirmed product outcome' })).toBeHidden()
+  await toggle.click()
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true')
+  await expect(context.getByRole('link', { name: 'Confirmed product outcome' })).toHaveAttribute(
+    'href',
+    /requirements.*requirement=req-context/,
+  )
+  await expect(context.getByRole('link', { name: 'Confirmed technical guidance' })).toHaveAttribute(
+    'href',
+    /system-design.*document=design-context/,
+  )
+  await expect(context).toContainText('v3')
+  await expect(context).toContainText('v2')
+  await expect(context.getByText('Archived', { exact: true })).toBeVisible()
 })
 
 // The visual check (AGENTS.md): set CONVEYOR_SCREENSHOT_DIR to a directory
