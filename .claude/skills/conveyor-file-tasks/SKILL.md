@@ -35,6 +35,6 @@ an acceptance-criteria exception.
 Write task bodies for people and agents who never saw the filing session:
 attribute actions and observations to people by name, never personal host aliases,
 SSH config names, home-directory paths, or IP addresses; carry evidence inline or
-cite an uploaded artifact or a PR/task/event reference; never point to a file only
-one machine can read or require preserving or relying on filer-only machine state
-(DEC-28).
+cite an uploaded artifact or a PR/task/event reference. Never point to a file only
+one machine can read. Never require anyone to preserve or rely on state only the
+filer has.

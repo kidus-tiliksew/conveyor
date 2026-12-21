@@ -221,12 +221,23 @@ decision. Write each one for that person first (DEC-186(8)).
   decided.
 - Write a statement with more than one rule as a numbered list. Put one rule
   in each item.
-- Open a requirement or a System Design document with a few plain sentences.
-  They say what the document is for.
+- **Requirement.** After the title, say what people get and why.
+- **Component and feature design.** Give both designs a title and one or two
+  sentences about their purpose.
+- Requirement: 250 words. Design: 600 words. Decision: 120 words. A sentence
+  has at most 25 words. These limits are ceilings, not targets (DEC-191).
+- After the opening, put dependencies on one line:
+  `Links: <requirements, decisions and designs>`. Use words elsewhere, not
+  requirement, criterion or decision numbers (DEC-189).
 - Apply the profile to new and changed text of these three kinds, as advice.
   Code, identifiers, commands, paths, quoted text, and official names stay
   exempt.
-- Do not revise a confirmed document for form alone.
+- Rewrite confirmed documents in batches after the checks and guidance ship.
+  Until its batch, keep the current shape. Add no detail that fails the content
+  test. In a reference document, list each removed rule and its new home: code,
+  a test or nowhere. Check removed rules for sign-in and permissions, merge,
+  review and document confirmation. File a task to add a test for each one
+  without a test (DEC-190).
 
 ## Exemptions
 
