@@ -184,7 +184,33 @@ func (s *Server) getRequirement(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, http.StatusOK, views[0])
+	writeJSON(w, http.StatusOK, requirementDetailWithSizeWarnings(views[0]))
+}
+
+// requirementDetailView is the GET /v1/requirements/{id} response. Each
+// pending version carries the shared size measure's sentences, computed when
+// the request is served and never stored (req-short-documents REQ-3; DEC-188).
+// No other read of a requirement carries them.
+type requirementDetailView struct {
+	requirementView
+	PendingVersions []requirementPendingVersion `json:"pending_versions"`
+}
+
+type requirementPendingVersion struct {
+	core.RequirementVersion
+	SizeWarnings []string `json:"size_warnings,omitempty"`
+}
+
+func requirementDetailWithSizeWarnings(view requirementView) requirementDetailView {
+	detail := requirementDetailView{requirementView: view, PendingVersions: make([]requirementPendingVersion, 0, len(view.PendingVersions))}
+	for _, version := range view.PendingVersions {
+		item := requirementPendingVersion{RequirementVersion: version}
+		if !version.Confirmed && !version.Retired {
+			item.SizeWarnings = core.DocumentSizeWarnings(core.SizeKindRequirement, core.SizeContent{Markdown: version.Content, Statements: version.Statements})
+		}
+		detail.PendingVersions = append(detail.PendingVersions, item)
+	}
+	return detail
 }
 
 func (s *Server) listRequirementVersions(w http.ResponseWriter, r *http.Request) {

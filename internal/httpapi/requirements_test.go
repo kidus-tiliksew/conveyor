@@ -2093,3 +2093,112 @@ func TestRequirementOnlyProposalDismissalArchiveHTTP(t *testing.T) {
 		t.Fatalf("restore=%d %s", response.Code, response.Body)
 	}
 }
+
+// sizeWarningsByVersion reads the pending versions of a detail response and
+// returns each version's size_warnings. A version without the key maps to nil,
+// and a key that is present but null or empty fails the test.
+func sizeWarningsByVersion(t *testing.T, body []byte) map[int][]string {
+	t.Helper()
+	var detail struct {
+		PendingVersions []map[string]json.RawMessage `json:"pending_versions"`
+	}
+	if err := json.Unmarshal(body, &detail); err != nil || detail.PendingVersions == nil {
+		t.Fatalf("decode pending versions err=%v body=%s", err, body)
+	}
+	byVersion := map[int][]string{}
+	for _, raw := range detail.PendingVersions {
+		var version int
+		if err := json.Unmarshal(raw["version"], &version); err != nil {
+			t.Fatalf("decode pending version err=%v body=%s", err, body)
+		}
+		byVersion[version] = nil
+		if warnings, ok := raw["size_warnings"]; ok {
+			var sentences []string
+			if err := json.Unmarshal(warnings, &sentences); err != nil || len(sentences) == 0 {
+				t.Fatalf("version %d size_warnings=%s err=%v", version, warnings, err)
+			}
+			byVersion[version] = sentences
+		}
+	}
+	return byVersion
+}
+
+// A sentence of 30 words, which passes the 25-word sentence limit.
+var sizeWarningsLongSentence = strings.TrimSpace(strings.Repeat("word ", 29)) + " end."
+
+// The requirement detail read carries the shared size measure's sentences on
+// each pending version that passes a limit, and on nothing else
+// (req-short-documents REQ-3; DEC-188).
+func TestRequirementDetailSizeWarnings(t *testing.T) {
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
+	st := store.NewMemory()
+	oversized := func() []core.RequirementStatement {
+		statements := []core.RequirementStatement{{ID: "REQ-1", Statement: sizeWarningsLongSentence}}
+		for index := 2; index <= 8; index++ {
+			statements = append(statements, core.RequirementStatement{ID: fmt.Sprintf("REQ-%d", index), Statement: "Records stay intact."})
+		}
+		return statements
+	}
+	short := []core.RequirementStatement{{ID: "REQ-1", Statement: "Records stay intact."}}
+	requirement, _, err := st.CreateRequirement(ctx, core.Requirement{ID: "req-size", Title: "Sizes"}, core.RequirementVersion{
+		Content: "# Sizes", Origin: core.RequirementOriginOperator, Statements: oversized(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = st.ConfirmRequirementVersion(ctx, requirement.ID, 1); err != nil {
+		t.Fatal(err)
+	}
+	for _, statements := range [][]core.RequirementStatement{oversized(), short, oversized()} {
+		if _, err = st.ProposeRequirementVersion(ctx, core.RequirementVersion{
+			RequirementID: requirement.ID, Content: "# Sizes", Origin: core.RequirementOriginOperator, Statements: statements,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Version 4 passes the limits too, and its dismissal leaves no note.
+	if _, _, err = st.DismissRequirementVersion(ctx, requirement.ID, 4); err != nil {
+		t.Fatal(err)
+	}
+	want := core.DocumentSizeWarnings(core.SizeKindRequirement, core.SizeContent{Markdown: "# Sizes", Statements: oversized()})
+	if !reflect.DeepEqual(want, []string{
+		"This requirement has 8 statements. The limit is 7.",
+		"1 sentence is longer than 25 words. The longest has 30.",
+	}) {
+		t.Fatalf("shared measure sentences=%q", want)
+	}
+	server := NewServer(st)
+	server.Workspace = "demo"
+	handler := server.Handler()
+	read := func(path string) []byte {
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, authenticatedMemoryRead(server, httptest.NewRequest(http.MethodGet, path, nil)))
+		if response.Code != http.StatusOK {
+			t.Fatalf("GET %s status=%d body=%s", path, response.Code, response.Body.String())
+		}
+		return response.Body.Bytes()
+	}
+
+	detail := read("/v1/requirements/req-size")
+	if got := sizeWarningsByVersion(t, detail); !reflect.DeepEqual(got, map[int][]string{2: want, 3: nil}) {
+		t.Fatalf("pending size warnings=%q body=%s", got, detail)
+	}
+	// The oversized confirmed version 1 and the dismissed version 4 carry none.
+	if count := bytes.Count(detail, []byte(`"size_warnings"`)); count != 1 {
+		t.Fatalf("size_warnings keys=%d want 1 body=%s", count, detail)
+	}
+	for _, path := range []string{"/v1/requirements", "/v1/requirements/req-size/versions", "/v1/requirements/req-size/events"} {
+		if body := read(path); bytes.Contains(body, []byte("size_warnings")) {
+			t.Fatalf("GET %s carries size_warnings: %s", path, body)
+		}
+	}
+
+	// Confirming version 3 supersedes version 2, so no version carries a note.
+	if _, _, err = st.ConfirmRequirementVersion(ctx, requirement.ID, 3); err != nil {
+		t.Fatal(err)
+	}
+	detail = read("/v1/requirements/req-size")
+	if got := sizeWarningsByVersion(t, detail); len(got) != 0 || bytes.Contains(detail, []byte("size_warnings")) {
+		t.Fatalf("after confirmation pending=%q body=%s", got, detail)
+	}
+}

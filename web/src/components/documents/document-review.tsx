@@ -5,6 +5,7 @@ import { Button } from '../ui/button'
 import { Select } from '../ui/input'
 import { Tabs, tabPanelProps } from '../ui/tabs'
 import type { ReviewSource } from './document-review-model'
+import { pendingSizeWarnings, SizeNote } from './size-note'
 import { DocumentComparison } from './version-diff'
 
 export type ReviewSearch = { tab?: 'document' | 'changes' | 'history'; base?: number; target?: number }
@@ -25,6 +26,7 @@ export type ReviewVersion = ReviewSource & {
   dismissed_by?: string
   dismissed_at?: string
   dismissal_note?: string
+  size_warnings?: string[]
 }
 export function validateReviewSearch(search: Record<string, unknown>): ReviewSearch {
   const version = (value: unknown, minimum: number) => {
@@ -250,6 +252,8 @@ export function DocumentReview({
                     Comparing against an empty base{!current ? ': no confirmed version exists yet' : ''}.
                   </p>
                 )}
+                {/* Only the pending target's note shows, never the base's (DEC-188). */}
+                <SizeNote warnings={pendingSizeWarnings(target)} className="mt-3" />
                 <DocumentComparison
                   key={`${baseNumber}:${target?.version}`}
                   before={base ?? { content: '' }}

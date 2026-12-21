@@ -42,6 +42,7 @@ import {
   DocumentTreeToolbar,
 } from '../components/documents/document-tree'
 import { DriftResolutionForm } from '../components/documents/drift-resolution-form'
+import { pendingSizeWarnings, SizeNote } from '../components/documents/size-note'
 import { SuccessorLinks } from '../components/documents/successor-links'
 import { VersionDiff } from '../components/documents/version-diff'
 import { VersionDismissDialog } from '../components/documents/version-dismiss-dialog'
@@ -1126,7 +1127,10 @@ function RequirementDetailCanvas({
           <>
             <div className="mt-8">
               {displayed ? (
-                <RequirementDocument version={displayed} title={item.requirement.title} />
+                <>
+                  <SizeNote warnings={pendingSizeWarnings(displayed)} className="mt-0 mb-4" />
+                  <RequirementDocument version={displayed} title={item.requirement.title} />
+                </>
               ) : (
                 <p className="text-sm text-muted">Nothing has been proposed for this requirement yet.</p>
               )}
