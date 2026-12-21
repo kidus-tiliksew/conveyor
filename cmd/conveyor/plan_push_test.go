@@ -1349,6 +1349,43 @@ func planDryRunPayloads(t *testing.T, out string) map[string]map[string]any {
 	return payloads
 }
 
+// req-short-documents REQ-3; DEC-188(1): push and its dry run print the
+// same size warning, and the warning changes nothing that push posts.
+func TestPlanPushSizeWarning(t *testing.T) {
+	f := newPlanFakeFactory(t)
+	root := newPlanFixture(t)
+	writePlanFile(t, root, "decisions/use-cli.yaml", planLongDecision)
+	approveAllPlanItems(t, root)
+	out := mustPushPlan(t, root, PlanLayerRequirements)
+	expectPlanLine(t, out, planLongDecisionWarning)
+	f.confirmAll()
+
+	state, posts := readPlanStateBytes(t, root), f.postCount()
+	dryOut, dryErr := pushPlan(t, root, PlanLayerDecisions, "--dry-run")
+	if dryErr != nil || f.postCount() != posts || !bytes.Equal(state, readPlanStateBytes(t, root)) {
+		t.Fatalf("dry run: %v, posts %d→%d\n%s", dryErr, posts, f.postCount(), dryOut)
+	}
+	expectPlanLine(t, dryOut, planLongDecisionWarning)
+	expectPlanLine(t, dryOut, "plan push: decisions layer:", "would post 1")
+	predicted := planDryRunPayloads(t, dryOut)
+
+	out = mustPushPlan(t, root, PlanLayerDecisions)
+	expectPlanLine(t, out, planLongDecisionWarning)
+	if strings.Count(out, ": size: ") != 1 || strings.Count(dryOut, ": size: ") != 1 {
+		t.Fatalf("want one size warning each:\ndry run:\n%s\npush:\n%s", dryOut, out)
+	}
+	sent := f.postsTo("/v1/decisions")
+	if len(sent) != 1 || !reflect.DeepEqual(predicted["draft:dec/use-cli"], sent[0].Body) {
+		t.Fatalf("dry run printed %v, push sent %+v", predicted["draft:dec/use-cli"], sent)
+	}
+	if context, _ := sent[0].Body["context"].(string); !strings.HasSuffix(context, "Short drafts stay easy reading.") || strings.Count(context, "Short drafts") != 22 {
+		t.Fatalf("push changed the long context: %q", context)
+	}
+	if record := planPushRecord(t, root, "draft:dec/use-cli"); record.Phase != PlanPushPosted {
+		t.Fatalf("record = %+v", record)
+	}
+}
+
 // AC-3.3: a dry run applies every check, exits as push would, prints the
 // payloads push sends, posts nothing, and changes no state.
 func TestPlanPushDryRunParity(t *testing.T) {

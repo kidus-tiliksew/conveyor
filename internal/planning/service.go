@@ -139,6 +139,18 @@ type toolExecution struct {
 	Exploration bool
 }
 
+// withSizeWarnings adds the shared size measure's findings to a document
+// tool's result under size_warnings, each sentence unchanged, and omits the
+// key when there is none (req-short-documents REQ-3; DEC-188). A finding never
+// fails the tool or stops it storing a proposal. The result's byte limit
+// counts the warnings like every other field.
+func withSizeWarnings(output map[string]any, kind string, content core.SizeContent) map[string]any {
+	if warnings := core.DocumentSizeWarnings(kind, content); len(warnings) > 0 {
+		output["size_warnings"] = warnings
+	}
+	return output
+}
+
 // CreateSessionInput opens a durable planning session. Goal is declared once
 // and never updated; an empty goal is compatible and
 // reads back as `open`. There is no title input: the service selects the
@@ -2279,7 +2291,7 @@ func (s *Service) systemDesignTool(ctx context.Context, session core.PlanningSes
 		if strings.TrimSpace(args.Title) == "" || strings.TrimSpace(args.Category) == "" {
 			return toolExecution{}, fmt.Errorf("title and category are required")
 		}
-		return toolExecution{Output: map[string]any{"title": strings.TrimSpace(args.Title), "category": strings.TrimSpace(args.Category), "content": version.Content, "governs": version.Governs}}, nil
+		return toolExecution{Output: withSizeWarnings(map[string]any{"title": strings.TrimSpace(args.Title), "category": strings.TrimSpace(args.Category), "content": version.Content, "governs": version.Governs}, core.SizeKindSystemDesign, core.SizeContent{Markdown: version.Content})}, nil
 	}
 	if call.Name == "revise_system_design" {
 		if targetID == "" {
@@ -2289,7 +2301,7 @@ func (s *Service) systemDesignTool(ctx context.Context, session core.PlanningSes
 		if err != nil {
 			return toolExecution{}, planningStoreError(err)
 		}
-		return toolExecution{Output: map[string]any{"document": document, "content": version.Content, "governs": version.Governs}}, nil
+		return toolExecution{Output: withSizeWarnings(map[string]any{"document": document, "content": version.Content, "governs": version.Governs}, core.SizeKindSystemDesign, core.SizeContent{Markdown: version.Content})}, nil
 	}
 	var document core.SystemDesign
 	var err error
@@ -2320,7 +2332,7 @@ func (s *Service) systemDesignTool(ctx context.Context, session core.PlanningSes
 	s.notifyProposal(ctx, func(workspace, actor string) (notifications.Event, bool) {
 		return notifications.SystemDesignProposalEvent(workspace, document.Title, version, actor)
 	})
-	return toolExecution{Output: map[string]any{"document": document, "version": version, "confirmation_required": true}, Produced: &produced{SystemDesignID: targetID, Title: document.Title}}, nil
+	return toolExecution{Output: withSizeWarnings(map[string]any{"document": document, "version": version, "confirmation_required": true}, core.SizeKindSystemDesign, core.SizeContent{Markdown: version.Content}), Produced: &produced{SystemDesignID: targetID, Title: document.Title}}, nil
 }
 
 func (s *Service) decisionTool(ctx context.Context, session core.PlanningSession, call toolCall) (toolExecution, error) {
@@ -2335,7 +2347,7 @@ func (s *Service) decisionTool(ctx context.Context, session core.PlanningSession
 	s.notifyProposal(ctx, func(workspace, actor string) (notifications.Event, bool) {
 		return notifications.DecisionProposalEvent(workspace, decision, actor)
 	})
-	return toolExecution{Output: map[string]any{"decision": decision, "confirmation_required": true}}, nil
+	return toolExecution{Output: withSizeWarnings(map[string]any{"decision": decision, "confirmation_required": true}, core.SizeKindDecision, core.SizeContent{Decision: decision})}, nil
 }
 
 func (s *Service) requirementTool(ctx context.Context, session core.PlanningSession, call toolCall) (toolExecution, error) {
@@ -2367,7 +2379,7 @@ func (s *Service) requirementTool(ctx context.Context, session core.PlanningSess
 		if strings.TrimSpace(args.Title) == "" {
 			return toolExecution{}, fmt.Errorf("title is required")
 		}
-		return toolExecution{Output: map[string]any{"title": strings.TrimSpace(args.Title), "content": document.Markdown, "statements": document.Statements}}, nil
+		return toolExecution{Output: withSizeWarnings(map[string]any{"title": strings.TrimSpace(args.Title), "content": document.Markdown, "statements": document.Statements}, core.SizeKindRequirement, requirementSize(document))}, nil
 	}
 	if call.Name == "revise_requirement" {
 		if targetRequirementID == "" {
@@ -2390,7 +2402,7 @@ func (s *Service) requirementTool(ctx context.Context, session core.PlanningSess
 		if err = core.ValidateRequirementRevision(requirement.StatementHighWaterMark, issued, document.Statements); err != nil {
 			return toolExecution{}, err
 		}
-		return toolExecution{Output: map[string]any{"requirement": requirement, "content": document.Markdown, "statements": document.Statements}}, nil
+		return toolExecution{Output: withSizeWarnings(map[string]any{"requirement": requirement, "content": document.Markdown, "statements": document.Statements}, core.SizeKindRequirement, requirementSize(document))}, nil
 	}
 
 	requirementID := targetRequirementID
@@ -2483,9 +2495,13 @@ func (s *Service) requirementTool(ctx context.Context, session core.PlanningSess
 		})
 	}
 	return toolExecution{
-		Output:   map[string]any{"requirement": requirement, "version": version, "confirmation_required": true},
+		Output:   withSizeWarnings(map[string]any{"requirement": requirement, "version": version, "confirmation_required": true}, core.SizeKindRequirement, core.SizeContent{Markdown: version.Content, Statements: version.Statements}),
 		Produced: &produced{RequirementID: requirementID, Title: requirement.Title},
 	}, nil
+}
+
+func requirementSize(document pipeline.RequirementDocument) core.SizeContent {
+	return core.SizeContent{Markdown: document.Markdown, Statements: document.Statements}
 }
 
 func sameRequirementDerivation(left, right *core.RequirementDerivation) bool {
