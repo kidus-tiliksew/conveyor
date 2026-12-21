@@ -8,10 +8,9 @@ working factory's own confirmed corpus, as the delivered contract directs.
 A testing-strategy System Design document tells reviewers how to judge
 verification for a defined scope. Confirmed DEC-53 makes reviewers judge
 verification adequacy against that document, and against sealed verify-stage
-evidence when a task's frozen `verify_stage` is on, while confirmed DEC-28
-requires the result
-to be dense, decidable, and tool-neutral. Discover the repository first; a
-strategy inferred from generic testing practice is boilerplate, not authority.
+evidence when a task's frozen `verify_stage` is on. Discover the repository
+first; a strategy inferred from generic testing practice is boilerplate, not
+authority.
 
 ## Discover before writing
 
@@ -83,11 +82,11 @@ database-backed behavior on their backends. Anything outside those surfaces
 remains unverified until an authenticated surface or reproducible fixture
 exists.
 
-## Use a stable document skeleton
+## Use the shared design shape
 
-Write the System Design document as a description of the current verification
-mechanism, not a rollout plan. Keep these sections, omitting only examples that
-do not exist for the scope:
+Use the shared design shape. Treat the topics below as research questions, not
+required sections. Keep commands and fixtures in the repository. State only the
+rules for judging evidence.
 
 1. **Purpose and scope** — the behavior and repository surfaces whose testing
    strategy the document governs.
@@ -175,8 +174,7 @@ reviewer judgment and rejects a mandatory evidence gate on every submission;
 changing that posture requires a new confirmed decision, not inventive fields
 in a testing document.
 
-Use DEC-28's house style in this playbook and every document it produces:
-prefer narrow scope, citable and decidable claims, and a dense normative core.
+Use the planning playbook for short, tool-neutral designs (DEC-187; DEC-191).
 For creation, revision, proposal, and operator confirmation mechanics, follow
 the `conveyor-plan` skill's `conveyor-planning.md` playbook. Do not duplicate
 its endpoints or bypass its propose-to-confirm authority boundary.

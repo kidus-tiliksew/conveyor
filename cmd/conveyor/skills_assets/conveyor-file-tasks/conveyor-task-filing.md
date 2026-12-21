@@ -9,10 +9,9 @@ Tasks are the factory's only transition object. The body you write is the
 contract the spec, implement, and review agents are held to — write it
 for them, not for the operator.
 
-The corpus documentation discipline applies to task bodies too (DEC-28):
-every contract item must be decidable by the implementing agent alone,
-anchored to citable IDs and `file:line` evidence, with rationale cited
-(REQ-n / DEC-n) rather than restated at length.
+The implementing agent must be able to judge each task contract item alone.
+Cite stable IDs and `file:line` evidence. Cite the reason instead of repeating
+it.
 Apply the sentence rules in ref-260823-f4729f v2 (informative): name the actor,
 mechanism, source, field, or measurement, and keep one term per concept and one
 idea per sentence. Cut generic praise, filler, hedging, ornamental adverbs,
@@ -277,9 +276,9 @@ Structure that has survived contact with the agents:
    gate is exact-head green CI recorded in the pull request body: run URL,
    attempt, each job's conclusion, head SHA, and any failed attempts.
 
-Task bodies are read by people and agents who never saw the filing session
-(DEC-28). Attribute actions and observations to people by name, never by
-personal host aliases, SSH config names, home-directory paths, or IP addresses.
+People and agents who missed the filing session read task bodies. Attribute
+actions and observations to people by name, never by personal host aliases, SSH
+config names, home-directory paths, or IP addresses.
 Carry evidence inline in the body, or cite an uploaded artifact or a PR/task/event
 reference. Never point at a file that only one machine can read. Do not tell the
 implementer to preserve or rely on state that exists only on the filer's machine.

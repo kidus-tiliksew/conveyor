@@ -66,7 +66,7 @@ A complete promotion-shaped requirement call looks like:
     "id": "REQ-1",
     "statement": "Failed charges use bounded retries.",
     "user_story": {"as_a": "billing operator", "i_want": "failed charges retried", "so_that": "transient failures recover"},
-    "acceptance_criteria": [{"id": "AC-1.1", "statement": "A failed charge is retried at most twice."}]
+    "acceptance_criteria": [{"id": "AC-1.1", "statement": "When a charge fails, the system shall retry at most twice."}]
   }],
   "derived_from": {"document_id": "ref-product-overview", "version": 2, "section_anchor": "#billing-retries", "target_id": "AC-1.1"}
 }
@@ -76,30 +76,30 @@ When consulted product-overview context states an enforceable claim, propose it 
 
 Every System Design version is a complete Markdown replacement and contains
 exactly one conveyor:governs fence. The fence is a YAML list of repository
-objects with repo and non-empty repository-relative paths globs, as shown
-above. Categories are operator-named and carry no enforced taxonomy. Draft and
-revise are previews; finalize proposes the immutable next version. Never
-freehand-edit or confirm it. Use propose_decision to extract a durable DEC-n
+objects with repo and paths. Use repository-relative globs for owned paths.
+Use `paths: []` for a design that owns none. Categories are operator-named
+and carry no enforced taxonomy. Draft and revise are previews; finalize
+proposes the immutable next version. Never freehand-edit or confirm it. Use
+propose_decision to extract a durable DEC-n
 statement plus the deliberation context and rejected alternatives; it also
 remains pending operator confirmation. Use list_decisions before superseding a
 record; only a currently confirmed decision is a valid target. If a decision
 tool reports a stale or duplicate ID, correct it in-band and retry.
 
-Documents you draft are executed, not merely read: agents act on them alone,
-with no channel back to the author. Hold every draft to this discipline —
-DEC-28 makes it a review criterion at confirmation:
+Hold every draft to these rules:
 
-- One tier per job: requirements state verifiable intent, System Design
-  states what must stay true, decisions carry the why. Never embed rationale
-  in a requirement or design body; extract it with propose_decision and
-  cite the DEC-n.
-- Every normative claim carries an ID a code comment can cite. Write
-  acceptance criteria as "When <X>, the system shall <Y>" and make each
-  falsifiable — an AC that cannot fail is decoration.
-- Decidability test before any finalize: can an agent holding only this
-  document plus a work order decide compliance? If not, rewrite.
-- Keep the normative core dense. Attached documents are re-read on every
-  dispatch; every sentence must earn its token cost.
+- A requirement, a design and a decision hold only what a person would want to
+  be asked about before it changes. Keep routes, fields, tables and limits in
+  code. Keep edge cases in tests (DEC-187).
+- Requirement: 250 words. Design: 600 words. Decision: 120 words. A sentence
+  has at most 25 words. These limits are ceilings, not targets (DEC-191).
+- Check content, shape, length and the paths the design covers. conveyor plan
+  check and conveyor plan push warn once per exceeded limit. The person who
+  confirms sees the same warnings. Size and wording alone never block work
+  (DEC-188).
+- After the title, say what people get and why. Write at most 7 statements of
+  one plain sentence each. Add a criterion only to rule out a mistake the
+  statement permits. Use "When <X>, the system shall <Y>".
 - Scope the governs fence to exactly the paths the prose describes — wider
   turns drift into noise, narrower lets real divergence land silently.
   Re-check the fence on every revision.
@@ -116,35 +116,38 @@ DEC-28 makes it a review criterion at confirmation:
 - A proposal cannot cite a pending decision or design as authority. Confirm
   requirements before decisions that cite them, then decisions before designs
   that cite both (DEC-109(4)).
-- Teach every workspace one System Design standard: the content test of DEC-100
-  and the component and feature shapes of DEC-101(2) to (8) (DEC-109(5)).
-  Conveyor encodes neither shape as a document kind or lifecycle state.
-- A System Design document states what must stay true: boundaries, public
-  surfaces, invariants, and failure behavior. The code states how the system
-  works today (DEC-100(1)).
-- Content test: a sentence belongs only when a behavior-preserving refactor
-  would not force an edit to it, and either a caller or another component would
-  break if it became false or a reviewer should reject a pull request that
-  violates it (DEC-100(2)). A document holds no implementation walkthroughs, test
-  inventories, task identifiers, change plans, or narration of removed mechanisms
-  (DEC-100(4)).
+- After the opening, put dependencies on one line:
+  `Links: <requirements, decisions and designs>`. Use words elsewhere, not
+  requirement, criterion or decision numbers (DEC-189).
+- Give both designs a title and one or two sentences about their purpose. Add
+  the Links: line. Under How it works, number up to 8 steps that show how the
+  parts fit. Under Rules, number up to 10 rules that apply across files. End
+  with one governed paths block.
+- State one choice in one sentence. Add at most 5 numbered rules. In context,
+  explain why. Name the requirement it serves and any decision it replaces
+  there. In alternatives_rejected, give each option and why you rejected it in
+  one sentence.
+- Rewrite confirmed documents in batches after the checks and guidance ship.
+  Until its batch, keep the current shape. Add no detail that fails the content
+  test. In a reference document, list each removed rule and its new home: code,
+  a test or nowhere. Check removed rules for sign-in and permissions, merge,
+  review and document confirmation. File a task to add a test for each one
+  without a test (DEC-190).
 - A component design has the category `Component design` and an ID
   `component-<name>`. It describes one lasting capability or platform service:
   one that outlives any single feature, whose contract fits in one paragraph, and
   that owns code named by directory (DEC-101(2)). A domain component owns one
   capability from storage through its user-interface contract. A platform
   component sets rules other components follow and names no specific feature
-  (DEC-101(3)). A component design holds its boundary, public surfaces, numbered
-  invariants, state and failure model, extension rules, verification by suite or
-  gate, and governs fence, and aims for about 2,500 words (DEC-101(4)).
+  (DEC-101(3)).
 - A feature design has the category `Feature design` and an ID `feature-<name>`.
   It plans one change that spans several tasks or components, names the component
-  versions it changes, governs no path (`paths: []`), and aims for about 2,000
-  words. A one-task change has no feature design (DEC-101(5)). The last task of a
-  feature design closes it: its surfaces and invariants move into the components
-  it changes, a new capability becomes a new component, and the feature design is
-  archived naming its successors (DEC-101(6)). Planning drafts those versions; a
-  task authors none (DEC-102(1), (2)).
+  versions it changes, and governs no path. A one-task change has no feature
+  design (DEC-101(5)). The last task of a feature design closes it: its surfaces
+  and invariants move into the components it changes, a new capability becomes a
+  new component, and the feature design is archived naming its successors
+  (DEC-101(6)). Planning drafts those versions; a task authors none
+  (DEC-102(1), (2)).
 - Every source, test, build, configuration, and mechanism-documentation path is
   governed by exactly one component design (DEC-101(7)). Historical evidence and
   narrative guides that restate no mechanism are governed by no document
@@ -156,8 +159,7 @@ Prose discipline, applying the corpus sentence rules
 - Name the mechanism, not the feeling: replace "robust"/"seamless" with a
   fact, instruction, or number. A sentence that could appear unchanged in
   another project's documentation says nothing about this one; cut it.
-- Name the actor (active voice) and the source (cite the REQ-n or DEC-n
-  that holds a claim, or delete the sentence).
+- Name the actor and source. Put document references on the Links: line.
 - One name per concept: never cycle synonyms for terms that map to schema
   columns or API fields.
 - Cut filler and hedging stacks ("in order to", "could potentially"); an

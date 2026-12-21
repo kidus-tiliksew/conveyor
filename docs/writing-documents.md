@@ -3,10 +3,7 @@
 The [planning guide](planning-guide.md) shows how you and an agent write
 documents together. This guide shows what a good document looks like.
 
-In Conveyor, an agent builds only from your documents. It did not see your
-conversation, and it cannot speak to you. A second agent then examines the
-work against the same documents. If a sentence is not clear, the first agent
-makes a guess, and the reviewer cannot find the error.
+The code and tests hold the details that you do not need to decide.
 
 ## Four kinds of document
 
@@ -23,14 +20,28 @@ document.
 The code tells how the system works today. Do not copy that into a document.
 A copy of the code becomes incorrect when the code changes.
 
+## What a document holds
+
+A requirement, a design and a decision hold only what a person would want to be
+asked about before it changes. Keep routes, fields, tables and limits in code.
+Keep edge cases in tests.
+
+Each kind of document has a limit. Requirement: 250 words. Design: 600 words.
+Decision: 120 words. A sentence has at most 25 words. These limits are
+ceilings, not targets.
+
+After the opening, put dependencies on one line:
+`Links: <requirements, decisions and designs>`. Use words elsewhere, not
+requirement, criterion or decision numbers.
+
 ## Requirements
 
 A requirement tells what users get. It does not tell how the system does it.
 Write one capability in each requirement document.
 
-Write each acceptance criterion in this form: "When _X_, the system shall _Y_."
-Then use this question: can an agent with only this sentence decide if the
-behavior is correct? If the answer is no, write the sentence again.
+After the title, say what people get and why. Write at most 7 statements of one
+plain sentence each. Add a criterion only to rule out a mistake the statement
+permits. Use "When _X_, the system shall _Y_."
 
 A good criterion:
 
@@ -50,26 +61,16 @@ Criteria with problems:
 
 More rules:
 
-- Write the criteria for failures too: an empty list, a refused request, an
-  incomplete write.
 - Do not use a REQ or AC ID again after you delete it. Old code comments and
   reviews still refer to it.
-- Write each rule in one document only. Other documents refer to it by its ID.
+- Write each rule in one document only.
 
 ## System Designs
 
-A System Design tells what must stay true in one part of the system. It gives
-the boundaries, the public surfaces, the rules, and what occurs when a step
-fails.
-
-Use these three questions for each sentence:
-
-1. If you change the code but not its behavior, must this sentence change?
-   If yes, remove it.
-2. If this sentence becomes false, does a caller or a different component
-   fail? If yes, keep it.
-3. Must a reviewer reject a pull request that makes this sentence false?
-   If yes, keep it.
+Give both designs a title and one or two sentences about their purpose. Add the
+Links: line. Under How it works, number up to 8 steps that show how the parts
+fit. Under Rules, number up to 10 rules that apply across files. End with one
+governed paths block.
 
 The rules are the most important part. Give each rule a number. Then a
 review can refer to it. This rule is from Conveyor:
@@ -110,32 +111,12 @@ There are two kinds of component:
   Examples: storage, the HTTP API. It does not give the name of a specific
   feature.
 
-Do not split one capability across many layers. In the past, our storage,
-API, and web designs each described the same features. Each change then had
-to update three documents, and the storage design increased to 21,000 words.
-Now each capability has one domain component, and the storage design has
-approximately 2,500 words.
-
-A component design has these sections:
-
-1. **Boundary.** What it owns, and which components own the parts next to it.
-2. **Public surfaces.** The routes, tools, commands, events, and settings that
-   other code uses.
-3. **Rules.** Each rule has a number and refers to the requirement or decision
-   that it serves.
-4. **State and failure.** The states, and what occurs when each step fails.
-5. **Extensions.** The changes that the rules permit without a new version.
-6. **Verification.** The test suite that proves each group of rules.
-7. **Governed paths.** The directories that it owns.
-
-Write the extensions section carefully. If it says that a new route is
-permitted, the next task can add a route and not change the design.
+Do not split one capability across many layers.
 
 ### Feature designs
 
 A feature design is a plan for one large change. The change has many tasks,
-or it changes many components. The feature design gives the components that
-the change updates and the order of the tasks.
+or it changes many components. Name the component versions the change affects.
 
 A feature design obeys three rules:
 
@@ -200,10 +181,9 @@ own rules gets no real review.
 
 ## Before you approve a draft
 
-- Can an agent with only this text decide if the work is correct?
-- Does each rule have an ID?
-- Is a reason in a requirement or a design? Move it to a decision.
-- Does a requirement tell how the system works inside? Move that to a design.
+- Does each item need your agreement before it changes?
+- Does the draft follow its shape and limits?
+- Do the paths match the design?
 - Is the same rule in two documents?
 - Does a feature design govern no code? Does it have a last task that closes
   it?
