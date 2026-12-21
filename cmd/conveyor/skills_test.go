@@ -399,8 +399,9 @@ func TestPlainEnglishGuidanceShipsPersonTextRules(t *testing.T) {
 			"The profile does not apply to these kinds of text (DEC-126(3)): - Reference documents. - Task bodies.",
 			"- Open the statement of a decision with one sentence that says what is decided.",
 			"- Write a statement with more than one rule as a numbered list. Put one rule in each item.",
-			"- Open a requirement or a System Design document with a few plain sentences. They say what the document is for.",
-			"- Do not revise a confirmed document for form alone.",
+			"- **Requirement.** After the title, say what people get and why.",
+			"- **Component and feature design.** Give both designs a title and one or two sentences about their purpose.",
+			"- Rewrite confirmed documents in batches after the checks and guidance ship. Until its batch, keep the current shape. Add no detail that fails the content test. In a reference document, list each removed rule and its new home: code, a test or nowhere. Check removed rules for sign-in and permissions, merge, review and document confirmation. File a task to add a test for each one without a test (DEC-190).",
 			"| The reader: operator, user, human | you |",
 			"| Send work back: request changes, bounce, changes requested | ask for changes |",
 			"| Put stopped work back: redispatch, requeue, resume | recover |",
@@ -422,11 +423,11 @@ func TestPlainEnglishGuidanceShipsPersonTextRules(t *testing.T) {
 			"Apply the profile, as advice, to the opening of an execution plan, a pull request summary, a document proposal note, and new or changed requirements, System Design documents, and decisions.",
 		},
 		"conveyor-plan/conveyor-planning.md": {
-			"The statement opens with one sentence that says what is decided. A statement with more than one rule continues as a numbered list with one rule in each item (DEC-186(8)).",
+			"State one choice in one sentence. Add at most 5 numbered rules. In `context`, explain why. Name the requirement it serves and any decision it replaces there. In `alternatives_rejected`, give each option and why you rejected it in one sentence (DEC-189; DEC-191).",
 			`{"statement": "The installer protects your files.\n\n1. It leaves files you wrote alone.\n2. It reports each file it skips.",`,
-			"After the title, open with a few plain sentences that say what the requirement is for.",
-			"After the title, open with a few plain sentences that say what the document is for.",
-			"so a document can cite one clause as DEC-n(k).",
+			"After the title, say what people get and why.",
+			"Give both designs a title and one or two sentences about their purpose.",
+			"Use one rule per item. A task can cite a clause as DEC-n(k).",
 		},
 	}
 	retired := map[string][]string{
@@ -1209,6 +1210,44 @@ func TestClaimingSkillsShipClaimIdentityAndUsageReporting(t *testing.T) {
 	}
 }
 
+// The planning playbook and the planning role prompt teach the content test
+// and the three word limits, in their repository sources and in the copies
+// that the CLI and the server embed, so every workspace gets the same rules
+// (req-short-documents REQ-1, REQ-2, REQ-4; DEC-187; DEC-191). The test checks
+// guidance text only; a size finding stays advice (DEC-188; DEC-126(4)).
+func TestShortDocumentGuidanceShipsContentAndLimits(t *testing.T) {
+	t.Parallel()
+	read := func(label string, content []byte, err error) [2]string {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("read %s: %v", label, err)
+		}
+		return [2]string{label, strings.Join(strings.Fields(string(content)), " ")}
+	}
+	playbook, playbookErr := os.ReadFile(filepath.Join("..", "..", "docs", "playbooks", "conveyor-planning.md"))
+	role, roleErr := os.ReadFile(filepath.Join("..", "..", "pack", "roles", "planning.md"))
+	embeddedPlaybook, embeddedPlaybookErr := embeddedSkills.ReadFile("skills_assets/conveyor-plan/conveyor-planning.md")
+	embeddedRole, embeddedRoleErr := embeddedpack.RoleFiles.ReadFile("roles/planning.md")
+	sources := [][2]string{
+		read("planning playbook source", playbook, playbookErr),
+		read("planning role source", role, roleErr),
+		read("embedded planning playbook", embeddedPlaybook, embeddedPlaybookErr),
+		read("embedded planning role", embeddedRole, embeddedRoleErr),
+	}
+	for _, source := range sources {
+		for _, fragment := range []string{
+			"A requirement, a design and a decision hold only what a person would want to be asked about before it changes.",
+			"Requirement: 250 words.",
+			"Design: 600 words.",
+			"Decision: 120 words.",
+		} {
+			if !strings.Contains(source[1], fragment) {
+				t.Errorf("%s lacks %q", source[0], fragment)
+			}
+		}
+	}
+}
+
 func TestQueueOversightSkillsShipFrozenPolicyAndExactHeadDiscipline(t *testing.T) {
 	t.Parallel()
 	base := t.TempDir()
@@ -1224,7 +1263,7 @@ func TestQueueOversightSkillsShipFrozenPolicyAndExactHeadDiscipline(t *testing.T
 		{
 			path: filepath.Join("conveyor-file-tasks", "conveyor-task-filing.md"),
 			required: []string{
-				"Task bodies are read by people and agents who never saw the filing session (DEC-28)",
+				"People and agents who missed the filing session read task bodies.",
 				"Attribute actions and observations to people by name, never by personal host aliases, SSH config names, home-directory paths, or IP addresses",
 				"Carry evidence inline in the body, or cite an uploaded artifact or a PR/task/event reference",
 				"Never point at a file that only one machine can read",
@@ -1244,7 +1283,7 @@ func TestQueueOversightSkillsShipFrozenPolicyAndExactHeadDiscipline(t *testing.T
 				"Write task bodies for people and agents who never saw the filing session:",
 				"attribute actions and observations to people by name, never personal host aliases, SSH config names, home-directory paths, or IP addresses",
 				"carry evidence inline or cite an uploaded artifact or a PR/task/event reference",
-				"never point to a file only one machine can read or require preserving or relying on filer-only machine state (DEC-28)",
+				"Never point to a file only one machine can read. Never require anyone to preserve or rely on state only the filer has.",
 			},
 		},
 		{

@@ -54,7 +54,7 @@ Operators need to recover a lost sign-in without database surgery.
     so_that: a locked-out teammate can get back in
   acceptance_criteria:   # optional, IDs are AC-<parent>.<m>
     - id: AC-1.1
-      statement: When the email has no account or invitation, the command fails without minting a token.
+      statement: When the email has no account or invitation, the system shall issue no token.
 ```
 ````
 
@@ -103,31 +103,36 @@ which pins a version as usual. The document still has exactly one code block,
 and the list must be written out: a repository entry with an absent or null
 `paths` is refused, so a misspelled key cannot empty a scope.
 
-## The System Design standard
+## The document standard
 
-Conveyor's planning playbooks and skills teach every factory one System Design
-standard: the content test of DEC-100 and the component and feature shapes of
-DEC-101(2) to (8) (DEC-109(5)). Conveyor encodes neither shape as a document
-kind or lifecycle state, and a category selects no behavior.
+Conveyor's planning playbooks and skills teach every factory one standard for
+requirements, System Design documents, and decisions (DEC-109(5)). Conveyor
+encodes neither design shape as a document kind or lifecycle state, and a
+category selects no behavior.
 
 ### The content test
 
-A System Design document states what must stay true: boundaries, public
-surfaces, invariants, and failure behavior. The code states how the system
-works today (DEC-100(1)).
+A requirement, a design and a decision hold only what a person would want to be
+asked about before it changes. Keep routes, fields, tables and limits in code.
+Keep edge cases in tests (DEC-187).
 
-A sentence belongs in a System Design document only when a behavior-preserving
-refactor would not force an edit to it, and either a caller or another component
-would break if it became false or a reviewer should reject a pull request that
-violates it (DEC-100(2)).
+### Limits
 
-A component design changes only when a rule a reviewer should enforce changes, a
-public surface is broken or removed or is added outside the component's
-extension rules, a boundary or dependency between components changes, or behavior
-a requirement demands changes (DEC-100(3)).
+Requirement: 250 words. Design: 600 words. Decision: 120 words. A sentence has
+at most 25 words. These limits are ceilings, not targets (DEC-191).
 
-A System Design document holds no implementation walkthroughs, test inventories,
-task identifiers, change plans, or narration of removed mechanisms (DEC-100(4)).
+### Links
+
+After the opening, put dependencies on one line:
+`Links: <requirements, decisions and designs>`. Use words elsewhere, not
+requirement, criterion or decision numbers (DEC-189).
+
+### Design shape
+
+Give both designs a title and one or two sentences about their purpose. Add the
+Links: line. Under How it works, number up to 8 steps that show how the parts
+fit. Under Rules, number up to 10 rules that apply across files. End with one
+governed paths block (DEC-191(2)).
 
 ### Component designs
 
@@ -142,16 +147,12 @@ specific feature (DEC-101(3)). The `conveyor` workspace's HTTP API, MCP protocol
 and web dashboard documents keep the platform label although they name specific
 features (DEC-109(6)).
 
-A component design holds its boundary, public surfaces, numbered invariants,
-state and failure model, extension rules, verification by suite or gate, and
-governs fence, and aims for about 2,500 words (DEC-101(4)).
-
 ### Feature designs
 
 A feature design has the category `Feature design` and an ID `feature-<name>`.
 It plans one change that spans several tasks or components, names the component
-versions it changes, governs no path, and aims for about 2,000 words. A one-task
-change has no feature design (DEC-101(5)).
+versions it changes, and governs no path. A one-task change has no feature
+design (DEC-101(5)).
 
 The last task of a feature design closes it. Its surfaces and invariants move
 into the components it changes, a new capability becomes a new component, and the

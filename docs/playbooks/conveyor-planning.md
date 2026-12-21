@@ -35,31 +35,23 @@ design, and the proposal path is not a limitation to work around.
 
 ## House style
 
-Planning documents are executed, not merely read — agents act on them
-alone. DEC-28 makes this discipline a review criterion at the
-propose-confirm boundary; the incidents behind each rule are in the
-"Documentation style and organization" reference document
-(ref-260823-f4729f, current version; informative).
-
-- One tier per job: requirements say what, System Design says what must stay
-  true, decisions say why, reference documents orient. Rationale never rides in
-  a what-tier — extract a DEC-n and cite it.
-- Every normative claim carries a citable ID; acceptance criteria are
-  falsifiable "When <X>, the system shall <Y>" statements.
-- Decidability test before any push: can an agent holding only this text
-  plus a work order decide compliance? If not, rewrite.
-- Dense normative core: every word in a governing document is a tax paid
-  on every dispatch that attaches it. Push elaboration into decisions or
-  reference documents.
-- Governs scopes match what the prose actually describes, re-checked on
-  every revision.
-- Several tight design documents beat one broad one — pins attach whole
-  documents by version. A component design aims for about 2,500 words and a
-  feature design for about 2,000 (DEC-101(4), (5)).
+- A requirement, a design and a decision hold only what a person would want to
+  be asked about before it changes. Keep routes, fields, tables and limits in
+  code. Keep edge cases in tests (DEC-187).
+- Requirement: 250 words. Design: 600 words. Decision: 120 words. A sentence
+  has at most 25 words. These limits are ceilings, not targets (DEC-191).
+- Check content, shape, length and the paths the design covers.
+  `conveyor plan check` and `conveyor plan push` warn once per exceeded limit.
+  The person who confirms sees the same warnings. Size and wording alone never
+  block work (DEC-188).
+- Rewrite confirmed documents in batches after the checks and guidance ship.
+  Until its batch, keep the current shape. Add no detail that fails the content
+  test. In a reference document, list each removed rule and its new home: code,
+  a test or nowhere. Check removed rules for sign-in and permissions, merge,
+  review and document confirmation. File a task to add a test for each one
+  without a test (DEC-190).
 - Verify every mechanism claim against the code at the current head before
   writing it, and record each correction where a reviewer can see it.
-- Point to the owning statement ("as req-X REQ-n specifies") instead of
-  restating it; copies of one rule drift apart.
 - Keep the workspace's orientation indexes (requirements by title, decisions
   by label, components by what they own, moved identifiers) current: update
   them in the same session as the confirmation that changes them.
@@ -72,12 +64,7 @@ propose-confirm boundary; the incidents behind each rule are in the
 - A proposal cannot cite a pending decision or design as authority; confirm
   requirements before decisions that cite them, then decisions before designs
   that cite both (DEC-109(4)).
-- Teach every workspace one System Design standard: the content test of
-  DEC-100 and the component and feature shapes of DEC-101(2) to (8)
-  (DEC-109(5)). [System Design](#system-design-normative-mechanism) states them.
-  Conveyor encodes neither shape as a document kind or lifecycle state.
-- Name the mechanism, actor, and source. Replace generic praise with a fact,
-  instruction, or number, and cite the REQ-n or DEC-n that holds each claim.
+- Name the actor and source. Put document references on the Links: line.
 - Use one name per concept, especially for schema columns and API fields.
 - Cut filler, hedging stacks, and ornamental adverbs; state the measurement or
   remove the claim.
@@ -314,9 +301,13 @@ factory revisions (AC-4.8).
 
 Prose + exactly one `conveyor:requirements` fence.
 The first non-blank line must be a non-empty `# <title>` heading, and lines beginning with `REQ-n:` or `AC-n.m:` or a YAML `- id: REQ-`/`- id: AC-` item must stay inside that fence; inline identifier citations remain legal.
-After the title, open with a few plain sentences that say what the requirement
-is for. Put them before any technical detail, because a person reads and
-confirms the document (DEC-186(8)).
+After the title, say what people get and why. Write at most 7 statements of
+one plain sentence each. Add a criterion only to rule out a mistake the
+statement permits. Use "When <X>, the system shall <Y>" (DEC-187; DEC-191).
+
+After the opening, put dependencies on one line:
+`Links: <requirements, decisions and designs>`. Use words elsewhere, not
+requirement, criterion or decision numbers (DEC-189).
 
 Statement schema:
 
@@ -357,12 +348,28 @@ Statement schema:
 
 ## System Design (normative mechanism)
 
-After the title, open with a few plain sentences that say what the document is
-for. Put them before any technical detail, because a person reads and confirms
-the document (DEC-186(8)).
+A System Design document is a component design or a feature design. Give both
+designs a title and one or two sentences about their purpose. Add the Links:
+line. Under How it works, number up to 8 steps that show how the parts fit.
+Under Rules, number up to 10 rules that apply across files. End with one
+governed paths block (DEC-187; DEC-189; DEC-191).
 
-Markdown with exactly one `conveyor:governs` fence declaring governed
-paths:
+````markdown
+# <Title>
+
+<One or two sentences about the purpose of this part or change.>
+
+Links: <requirements, decisions and designs>
+
+## How it works
+
+1. <A step that shows how the parts fit.>
+2. <Up to 8 steps.>
+
+## Rules
+
+1. <A rule that applies across files.>
+2. <Up to 10 rules.>
 
 ```conveyor:governs
 - repo: conveyor
@@ -370,24 +377,13 @@ paths:
     - internal/workorder/**
     - internal/httpapi/mcp.go
 ```
+````
+
+Each document has exactly one `conveyor:governs` fence that declares its
+governed paths.
 
 - Glob dialect is `*`, `?`, `**` only — no `[..]` character classes (the
   server rejects them). Paths are repo-relative, case-sensitive.
-- A System Design document states what must stay true: boundaries, public
-  surfaces, invariants, and failure behavior. The code states how the system
-  works today (DEC-100(1)).
-- Content test: a sentence belongs only when a behavior-preserving refactor
-  would not force an edit to it, and either a caller or another component would
-  break if it became false or a reviewer should reject a pull request that
-  violates it (DEC-100(2)).
-- A component design changes only when a rule a reviewer should enforce changes,
-  a public surface is broken or removed or is added outside the component's
-  extension rules, a boundary or dependency between components changes, or
-  behavior a requirement demands changes (DEC-100(3)).
-- A System Design document holds no implementation walkthroughs, test
-  inventories, task identifiers, change plans, or narration of removed
-  mechanisms (DEC-100(4)). A component design carries no history; a removed
-  mechanism is deleted from the text, not described as retired.
 - Category is operator-named and immutable after creation. Name it
   `Component design` or `Feature design` (DEC-101(2), (5)).
 - A component design has an ID `component-<name>`. It describes one lasting
@@ -395,10 +391,7 @@ paths:
   contract fits in one paragraph, and that owns code named by directory
   (DEC-101(2)). A domain component owns one capability from storage through its
   user-interface contract. A platform component sets rules other components
-  follow and names no specific feature (DEC-101(3)). A component design holds
-  its boundary, public surfaces, numbered invariants, state and failure model,
-  extension rules, verification by suite or gate, and governs fence
-  (DEC-101(4)).
+  follow and names no specific feature (DEC-101(3)).
 - A feature design has an ID `feature-<name>`. It plans one change that spans
   several tasks or components, names the component versions it changes, and
   governs no path. A one-task change has no feature design (DEC-101(5)).
@@ -439,92 +432,19 @@ stays in history with its actor and time and cannot be confirmed later.
 Dismissing the only proposal of a created document archives that document, as
 [Dismissed and changed items](#dismissed-and-changed-items) describes.
 
-A component design takes this shape:
-
-````markdown
-# <Component title>
-
-<A few plain sentences that say what this component is for, written for the
-person who confirms the document.>
-
-Domain component. Implements `req-<capability>` REQ-1, REQ-2 (AC-2.1, AC-2.3);
-`req-<other>` REQ-4. Follows DEC-<n>.
-
-## Boundary
-
-This component owns <its concerns>. `component-<neighbour>` owns <the
-adjacent concern>. `component-<other>` owns <the next adjacent concern>.
-
-## Public surfaces
-
-<The routes, tools, commands, events, and tables that callers or other
-components depend on.>
-
-## Invariants
-
-1. **<Rule name>.** <What must stay true, stated so a reviewer can reject a pull
-   request that violates it.> (`req-<capability>` AC-2.1; DEC-<n>)
-
-## State and failure
-
-<The states, and what happens on each failure.>
-
-## Extending this component
-
-<Which additions stay inside these rules, and which need a planning revision of
-this document.>
-
-## Verification
-
-- <Behavior class>: <the suite or gate that proves it>.
-
-```conveyor:governs
-- repo: <repo>
-  paths:
-    - path/to/package/**
-```
-````
-
-A feature design takes this shape:
-
-````markdown
-# <Feature title>
-
-<A few plain sentences that say what this change is for, written for the person
-who confirms the document.>
-
-Implements `req-<capability>` REQ-1. Follows DEC-<n>.
-
-## Change
-
-<The one change this plans, and the tasks or components it spans.>
-
-## Components changed
-
-- `component-<name>` v<n>: <the surfaces and invariants this change moves into
-  it>.
-
-```conveyor:governs
-- repo: <repo>
-  paths: []
-```
-````
-
-The line after the purpose sentences lists the document-qualified REQ/AC identifiers that are current
-at proposal time, and the boundary names the owner of every neighbouring concern
-the invariants touch.
-
 ## Decisions (DEC-n)
 
 Propose when deliberation settles an enforceable posture with real
-rejected alternatives — extraction, not description. The statement opens with
-one sentence that says what is decided. A statement with more than one rule
-continues as a numbered list with one rule in each item (DEC-186(8)). Shape:
+rejected alternatives — extraction, not description. State one choice in one
+sentence. Add at most 5 numbered rules. In `context`, explain why. Name the
+requirement it serves and any decision it replaces there. In
+`alternatives_rejected`, give each option and why you rejected it in one
+sentence (DEC-189; DEC-191). Shape:
 
 ```json
 {"statement": "The installer protects your files.\n\n1. It leaves files you wrote alone.\n2. It reports each file it skips.",
- "context": "<what was deliberated and why this holds>",
- "alternatives_rejected": "<what was considered and why not>",
+ "context": "<Give the reason, the requirement served and any decision replaced.>",
+ "alternatives_rejected": "<Give each option and why you rejected it in one sentence.>",
  "supersedes": ""}
 ```
 
@@ -534,10 +454,9 @@ The example shows the form of a statement, not a product rule.
   that `GET /v1/decisions` lists and records it before posting. Set
   `supersedes` only against a currently **confirmed** decision — list first
   (`GET /v1/decisions`).
-- Number the rules of a multi-part decision as a numbered list, one rule in
-  each item, so a document can cite one clause as DEC-n(k). Word every clause
-  to match what the code does; fixing a misstated clause takes a successor
-  decision.
+- Use one rule per item. A task can cite a clause as DEC-n(k). Word every
+  clause to match what the code does; fixing a misstated clause takes a
+  successor decision.
 - `supersedes` names exactly one decision, and only one confirmed decision
   can supersede a given one. Consolidating two decisions therefore takes one
   successor for each.
