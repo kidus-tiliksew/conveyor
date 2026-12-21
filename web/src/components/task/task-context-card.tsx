@@ -1,10 +1,11 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
-import { FileText, Target, X } from 'lucide-react'
-import { useState } from 'react'
+import { ChevronDown, ChevronUp, FileText, Target, X } from 'lucide-react'
+import { useId, useState } from 'react'
 import { updateTaskContext } from '../../lib/api'
 import { errorMessage } from '../../lib/errors'
 import type { TaskContext, TaskContextProposal, TaskState } from '../../lib/types'
+import { cn } from '../../lib/utils'
 import { useWorkspaceCapability, useWorkspaceSelection } from '../app-shell'
 import { SuccessorLinks } from '../documents/successor-links'
 import { Badge } from '../ui/badge'
@@ -15,7 +16,8 @@ import { KindLabel, SectionHeading } from './section-heading'
 
 // The task's pinned authority: the confirmed outcomes and technical guidance
 // the factory serves to this task's sessions. Rows, not prose — the link is
-// the point and the version pin is the caveat.
+// the point and the version pin is the caveat. The rows start closed; earlier
+// suggestions keep their own card.
 export function TaskContextCard({
   taskId,
   taskState,
@@ -70,6 +72,8 @@ export function TaskContextCard({
         <X /> <span className={compact ? 'sr-only' : 'max-sm:sr-only'}>Remove</span>
       </Button>
     )
+  const [open, setOpen] = useState(false)
+  const rowsId = useId()
   const requirements = context?.requirements ?? []
   const designs = context?.designs ?? []
   const proposals = context?.proposals ?? []
@@ -78,10 +82,31 @@ export function TaskContextCard({
     <div className="space-y-3">
       {(requirements.length > 0 || designs.length > 0) && (
         <section aria-label="Attached context" className="rounded-lg border border-border bg-card">
-          <SectionHeading className="border-b border-border px-4 py-3" count={requirements.length + designs.length}>
-            Context
-          </SectionHeading>
-          <ul className="px-2 py-1.5">
+          {/* Closed until opened, headed by its counts of outcomes and
+              guidance (component-web-task-surfaces invariant 78; DEC-192). The
+              parent keys the card by workspace and task, so another task
+              starts closed. */}
+          <button
+            type="button"
+            aria-expanded={open}
+            aria-controls={rowsId}
+            onClick={() => setOpen((value) => !value)}
+            className={cn(
+              'flex w-full min-w-0 items-center gap-2 rounded-lg px-4 py-3 text-left hover:bg-surface focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary',
+              open && 'rounded-b-none border-b border-border',
+            )}
+          >
+            {open ? (
+              <ChevronUp aria-hidden className="size-3.5 shrink-0 text-faint" />
+            ) : (
+              <ChevronDown aria-hidden className="size-3.5 shrink-0 text-faint" />
+            )}
+            <SectionHeading as="span">Context</SectionHeading>
+            <span className="min-w-0 truncate text-xs text-muted" data-context-counts>
+              {contextCounts(requirements.length, designs.length)}
+            </span>
+          </button>
+          <ul id={rowsId} hidden={!open} className="px-2 py-1.5">
             {requirements.map((item) => (
               <ContextRow
                 key={item.id}
@@ -232,6 +257,11 @@ function SuggestedContextCard({ proposals }: { proposals: TaskContextProposal[] 
       </ul>
     </section>
   )
+}
+
+// "1 outcome · 2 guidance": the closed header names both counts.
+function contextCounts(outcomes: number, guidance: number) {
+  return `${outcomes} ${outcomes === 1 ? 'outcome' : 'outcomes'} · ${guidance} guidance`
 }
 
 function sourceLabel(source: TaskContextProposal['source']) {

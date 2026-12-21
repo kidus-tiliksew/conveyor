@@ -16,12 +16,11 @@ import { Button } from '../ui/button'
 import { Sheet } from '../ui/sheet'
 import { Skeleton } from '../ui/skeleton'
 import { AttachmentsCard } from './attachments-card'
-import { FrozenPolicyCard } from './frozen-policy-card'
 import { NextActionCard } from './next-action-card'
 import { isReviewable } from './review-panel'
 import { TaskActivityTabs, useTaskActivityView } from './task-activity-tabs'
 import { TaskContextCard } from './task-context-card'
-import { TaskAgentPrompt, TaskFacts, TaskIdentity } from './task-header'
+import { TaskAgentPrompt, TaskDependencies, TaskFacts, TaskIdentity } from './task-header'
 import { TaskControlsPlaceholder, TaskLoadError } from './task-load-error'
 import { TaskPlanSection } from './task-plan-section'
 import { taskHasVerifyStage, useTaskDetail, useTaskOrder, useTaskVerification } from './use-task-detail'
@@ -260,8 +259,10 @@ function SheetNavButton({
   )
 }
 
-// What the task is, then what it needs from you, then the work's plan; reference
-// facts follow, so the next action is never below them.
+// The one reading order of task detail (component-web-task-surfaces invariant
+// 32; DEC-192): what the task is, what it needs from you, the agent prompt, its
+// properties and dependencies, then the plan, the context, the attachments,
+// and the activity. Each section mounts once.
 function SheetBody({
   item,
   headingRef,
@@ -269,16 +270,24 @@ function SheetBody({
   item: ActivityItem
   headingRef: (heading: HTMLHeadingElement | null) => void
 }) {
+  const { workspace } = useWorkspaceSelection()
   const { view, select } = useTaskActivityView()
+  // Disclosures start closed again for another task or workspace.
+  const taskKey = `${workspace}:${item.task.id}`
   return (
     <div className="space-y-4">
       <TaskIdentity item={item} variant="sheet" headingRef={headingRef} />
       <NextActionCard item={item} routeVariant="sheet" view={view} />
-      <TaskPlanSection item={item} variant="sheet" />
+      <TaskAgentPrompt key={taskKey} item={item} />
       <TaskFacts item={item} variant="sheet" columns="one" className="mt-0" />
-      <TaskAgentPrompt item={item} />
-      <TaskContextCard taskId={item.task.id} taskState={item.task.state} context={item.task.context} />
-      <FrozenPolicyCard item={item} />
+      <TaskDependencies key={`dependencies:${taskKey}`} item={item} variant="sheet" />
+      <TaskPlanSection item={item} variant="sheet" />
+      <TaskContextCard
+        key={`context:${taskKey}`}
+        taskId={item.task.id}
+        taskState={item.task.state}
+        context={item.task.context}
+      />
       {/* While a gate is open the evidence belongs with the decision, and the
           gate card renders it there — showing it twice on one page does not. */}
       {!isReviewable(item) && (

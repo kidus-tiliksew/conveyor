@@ -493,6 +493,37 @@ test('the dependency mark names every blocker on hover and focus, and reads atte
   await expect(closed).toHaveClass(/text-attention/)
 })
 
+// Opened from the Board, a task that only waits on other tasks shows no
+// next-action card and no summary: its status and its dependency list state
+// the wait. A dependency closed without merging reads as needing attention in
+// the header and the list, and the list keeps its unlink control
+// (req-operator-next-action AC-7.1; component-next-action invariant 33;
+// component-web-task-surfaces invariants 76 and 77).
+test('a blocked task sheet lists its dependencies instead of a next-action card', async ({ page }) => {
+  await mockBoard(page)
+  await page.goto('/')
+  await cardFor(page, 'Wire the timeline attempt').click()
+  const sheet = page.getByRole('dialog', { name: 'Task detail' })
+  const dependencies = sheet.getByRole('region', { name: 'Depends on' })
+  await expect(dependencies.locator('[data-dependency-summary]')).toHaveText('2 waiting')
+  await expect(dependencies.getByRole('link')).toHaveText(['Build the opt-in stripe', 'Paginate lineage reads'])
+  await expect(dependencies.getByRole('link', { name: 'Build the opt-in stripe · Waiting' })).toBeVisible()
+  await expect(sheet.getByRole('region', { name: 'Next action' })).toHaveCount(0)
+  await expect(sheet.getByText(blocked.summary)).toHaveCount(0)
+  await expect(sheet.getByText('Waiting on dependencies')).toHaveCount(0)
+  await expect(sheet.getByRole('button', { name: /^Unlink dependency/ })).toHaveCount(0)
+
+  await page.goto('/w/demo/tasks/task-unsatisfiable')
+  const closed = page.getByRole('dialog', { name: 'Task detail' })
+  await expect(closed.getByText('Dependency needs attention', { exact: true }).first()).toBeVisible()
+  const list = closed.getByRole('region', { name: 'Depends on' })
+  await expect(list.locator('[data-dependency-summary]')).toHaveText('1 needs attention')
+  await expect(list.getByRole('link', { name: 'Abandoned prerequisite · Needs attention' })).toBeVisible()
+  await expect(closed.getByRole('region', { name: 'Next action' })).toHaveCount(0)
+  await list.getByRole('button', { name: 'Unlink dependency Abandoned prerequisite' }).click()
+  await expect(page.getByRole('dialog', { name: 'Unlink dependency' })).toBeVisible()
+})
+
 test('Board search still matches a task ID', async ({ page }) => {
   const counts = await mockBoard(page)
   await page.goto('/')
