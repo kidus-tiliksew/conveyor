@@ -52,6 +52,13 @@ like it, tell your agent to save that as your preference, in its memory or in
 your `CLAUDE.md` or `AGENTS.md`, so future planning sessions use it without being
 asked.
 
+In [T3 Code](https://github.com/pingdotgg/t3code) you can plan without Lavish. The
+agent shows the decisions and draft cards inline in the thread with `html_render`,
+then asks for your answers and approvals with the question tool, which selects
+nothing for you. Lavish still helps with a large review, because it puts every item
+on one page and lets you comment on a single passage. It also helps when you may be
+away from the thread, because the agent can send you its link.
+
 ## Step by step
 
 ### 1. Describe the feature
