@@ -49,59 +49,95 @@ type SizeContent struct {
 }
 
 var (
-	sizeFenceOpen    = regexp.MustCompile("^ {0,3}(`{3,}|~{3,})")
-	sizeHeading      = regexp.MustCompile(`^ {0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*$`)
+	sizeFenceOpen    = regexp.MustCompile("^ {0,3}(`{3,}|~{3,})(.*)$")
+	sizeHeadingOpen  = regexp.MustCompile(`^ {0,3}(#{1,6})(?:[ \t]+(.*))?$`)
+	sizeClosingHash  = regexp.MustCompile(`(?:^|[ \t]+)#+[ \t]*$`)
 	sizeNumberedItem = regexp.MustCompile(`^\s*[0-9]{1,9}[.)](?:\s|$)`)
 	sizeListItem     = regexp.MustCompile(`^\s*(?:[-*+]|[0-9]{1,9}[.)])(?:\s|$)`)
-	sizeTableRow     = regexp.MustCompile(`^\s*\|`)
+	sizeBreak        = regexp.MustCompile(`^ {0,3}(?:(?:[-*_=][ \t]*){3,})$`)
+	sizeDelimiterRow = regexp.MustCompile(`^:?-+:?$`)
 )
 
-const requirementsFence = "```conveyor:requirements"
+const requirementsBlockInfo = "conveyor:requirements"
+
+// sizeCounts is what the measure reads from one document.
+type sizeCounts struct {
+	words         int
+	statements    int
+	steps         int
+	rules         int
+	longSentences int
+	longest       int
+}
 
 // DocumentSizeWarnings measures one document against the limits of its kind
 // and returns one sentence for each limit it passes: totals first, then the
 // sentence-length summary. An unknown kind returns no finding.
 func DocumentSizeWarnings(kind string, content SizeContent) []string {
-	var measure sizeMeasure
+	counts, ok := measureDocument(kind, content)
+	if !ok {
+		return nil
+	}
 	var warnings []string
 	switch kind {
 	case SizeKindRequirement:
-		measure.markdown(content.Markdown, sizeSkipRequirementsBlock)
-		for _, statement := range content.Statements {
-			measure.unit(statement.Statement)
-			if story := statement.UserStory; story != nil {
-				measure.unit(story.AsA)
-				measure.unit(story.IWant)
-				measure.unit(story.SoThat)
-			}
-			for _, criterion := range statement.AcceptanceCriteria {
-				measure.unit(criterion.Statement)
-			}
-		}
-		warnings = appendSizeWarning(warnings, "requirement", measure.words, "words", RequirementWordLimit)
-		warnings = appendSizeWarning(warnings, "requirement", len(content.Statements), "statements", RequirementStatementLimit)
+		warnings = appendSizeWarning(warnings, "requirement", counts.words, "words", RequirementWordLimit)
+		warnings = appendSizeWarning(warnings, "requirement", counts.statements, "statements", RequirementStatementLimit)
 	case SizeKindSystemDesign:
-		measure.markdown(content.Markdown, sizeSkipAllFences)
-		warnings = appendSizeWarning(warnings, "design", measure.words, "words", SystemDesignWordLimit)
-		warnings = appendSizeWarning(warnings, "design", measure.sectionItems["How it works"], "steps", SystemDesignStepLimit)
-		warnings = appendSizeWarning(warnings, "design", measure.sectionItems["Rules"], "rules", SystemDesignRuleLimit)
+		warnings = appendSizeWarning(warnings, "design", counts.words, "words", SystemDesignWordLimit)
+		warnings = appendSizeWarning(warnings, "design", counts.steps, "steps", SystemDesignStepLimit)
+		warnings = appendSizeWarning(warnings, "design", counts.rules, "rules", SystemDesignRuleLimit)
 	case SizeKindDecision:
-		measure.markdown(content.Decision.Statement, sizeSkipAllFences)
-		rules := measure.numberedItems
-		measure.markdown(content.Decision.Context, sizeSkipAllFences)
-		measure.markdown(content.Decision.AlternativesRejected, sizeSkipAllFences)
-		warnings = appendSizeWarning(warnings, "decision", measure.words, "words", DecisionWordLimit)
-		warnings = appendSizeWarning(warnings, "decision", rules, "rules", DecisionRuleLimit)
-	default:
-		return nil
+		warnings = appendSizeWarning(warnings, "decision", counts.words, "words", DecisionWordLimit)
+		warnings = appendSizeWarning(warnings, "decision", counts.rules, "rules", DecisionRuleLimit)
 	}
 	switch {
-	case measure.longSentences == 1:
-		warnings = append(warnings, fmt.Sprintf("1 sentence is longer than %d words. The longest has %d.", SentenceWordLimit, measure.longest))
-	case measure.longSentences > 1:
-		warnings = append(warnings, fmt.Sprintf("%d sentences are longer than %d words. The longest has %d.", measure.longSentences, SentenceWordLimit, measure.longest))
+	case counts.longSentences == 1:
+		warnings = append(warnings, fmt.Sprintf("1 sentence is longer than %d words. The longest has %d.", SentenceWordLimit, counts.longest))
+	case counts.longSentences > 1:
+		warnings = append(warnings, fmt.Sprintf("%d sentences are longer than %d words. The longest has %d.", counts.longSentences, SentenceWordLimit, counts.longest))
 	}
 	return warnings
+}
+
+// measureDocument reads every counted text of a document through the same
+// Markdown block reader. The one difference between kinds is fenced text: a
+// design drops it, and a requirement and a decision count it. A requirement
+// body always drops its conveyor:requirements block, whose statement text is
+// read from the decoded Statements instead.
+func measureDocument(kind string, content SizeContent) (sizeCounts, bool) {
+	var measure sizeMeasure
+	var counts sizeCounts
+	switch kind {
+	case SizeKindRequirement:
+		measure.markdown(content.Markdown, func(info string) bool { return info == requirementsBlockInfo })
+		for _, statement := range content.Statements {
+			measure.markdown(statement.Statement, sizeKeepFences)
+			if story := statement.UserStory; story != nil {
+				measure.markdown(story.AsA, sizeKeepFences)
+				measure.markdown(story.IWant, sizeKeepFences)
+				measure.markdown(story.SoThat, sizeKeepFences)
+			}
+			for _, criterion := range statement.AcceptanceCriteria {
+				measure.markdown(criterion.Statement, sizeKeepFences)
+			}
+		}
+		counts.statements = len(content.Statements)
+	case SizeKindSystemDesign:
+		measure.markdown(content.Markdown, sizeDropFences)
+		counts.steps = measure.sectionItems["How it works"]
+		counts.rules = measure.sectionItems["Rules"]
+	case SizeKindDecision:
+		counts.rules = measure.markdown(content.Decision.Statement, sizeKeepFences)
+		measure.markdown(content.Decision.Context, sizeKeepFences)
+		measure.markdown(content.Decision.AlternativesRejected, sizeKeepFences)
+	default:
+		return sizeCounts{}, false
+	}
+	counts.words = measure.words
+	counts.longSentences = measure.longSentences
+	counts.longest = measure.longest
+	return counts, true
 }
 
 func appendSizeWarning(warnings []string, name string, count int, unit string, limit int) []string {
@@ -111,12 +147,12 @@ func appendSizeWarning(warnings []string, name string, count int, unit string, l
 	return append(warnings, fmt.Sprintf("This %s has %d %s. The limit is %d.", name, count, unit, limit))
 }
 
-type sizeFenceRule int
+// sizeFencePolicy reports whether the measure drops a fenced block, given its
+// info string.
+type sizeFencePolicy func(info string) bool
 
-const (
-	sizeSkipAllFences sizeFenceRule = iota
-	sizeSkipRequirementsBlock
-)
+func sizeDropFences(string) bool { return true }
+func sizeKeepFences(string) bool { return false }
 
 // sizeMeasure accumulates word, sentence, and list counts over the counted
 // text of one document.
@@ -124,19 +160,35 @@ type sizeMeasure struct {
 	words         int
 	longSentences int
 	longest       int
-	// numberedItems counts numbered list items in the last markdown call.
-	numberedItems int
 	// sectionItems counts numbered list items under each heading text, up
 	// to the next heading of the same or a higher level.
 	sectionItems map[string]int
 	sentence     int
 }
 
-// markdown reads Markdown text. A heading, a list item, a paragraph, and the
-// end of the text each end a sentence. A table row's words count, but the row
-// is not checked for sentence length. Fenced code is skipped by rule.
-func (m *sizeMeasure) markdown(text string, rule sizeFenceRule) {
-	m.numberedItems = 0
+type sizeFence struct {
+	marker string
+	drop   bool
+}
+
+// markdown reads one counted text as Markdown blocks and returns the number
+// of numbered list items in it.
+//
+//   - A paragraph runs over soft-wrapped lines; a blank line ends it.
+//   - A list item, an ATX heading, a table, a fence, and a thematic break
+//     each start a new block, and every block end ends a sentence.
+//   - An ATX heading drops its closing hashes only when white space comes
+//     before them, as CommonMark states.
+//   - A table is a header row with a pipe, then a delimiter row with a pipe
+//     whose cells hold only hyphens and colons; outer pipes are optional. Its
+//     rows run to a blank line or the next block. Their words count, and they
+//     are not checked for sentence length.
+//   - Fenced text is dropped or counted by policy. Counted fenced text is one
+//     block of plain text: no list item, heading, or table inside it.
+//
+// A sentence ends at `.`, `?`, or `!` before white space, and at the end of
+// a block.
+func (m *sizeMeasure) markdown(text string, drop sizeFencePolicy) int {
 	if m.sectionItems == nil {
 		m.sectionItems = map[string]int{}
 	}
@@ -145,36 +197,39 @@ func (m *sizeMeasure) markdown(text string, rule sizeFenceRule) {
 		text  string
 	}
 	var sections []section
-	fence := ""
-	for _, line := range strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n") {
-		if fence != "" {
-			if trimmed := strings.TrimSpace(line); strings.HasPrefix(trimmed, fence) && strings.Trim(trimmed, fence[:1]) == "" {
-				fence = ""
+	var fence *sizeFence
+	inTable, delimiterRow := false, -1
+	numbered := 0
+	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
+	for index, line := range lines {
+		if fence != nil {
+			if sizeClosesFence(line, fence.marker) {
+				fence = nil
+				m.endSentence()
+				continue
+			}
+			if !fence.drop {
+				m.words += sizeWordCount(line)
+				m.text(line)
 			}
 			continue
-		}
-		switch rule {
-		case sizeSkipRequirementsBlock:
-			if line == requirementsFence {
-				m.endSentence()
-				fence = "```"
-				continue
-			}
-		default:
-			if match := sizeFenceOpen.FindStringSubmatch(line); match != nil {
-				m.endSentence()
-				fence = match[1]
-				continue
-			}
 		}
 		if strings.TrimSpace(line) == "" {
+			inTable = false
 			m.endSentence()
 			continue
 		}
-		if match := sizeHeading.FindStringSubmatch(line); match != nil {
+		if match := sizeFenceOpen.FindStringSubmatch(line); match != nil && !(match[1][0] == '`' && strings.Contains(match[2], "`")) {
+			inTable = false
+			m.endSentence()
+			fence = &sizeFence{marker: match[1], drop: drop(strings.TrimSpace(match[2]))}
+			continue
+		}
+		if match := sizeHeadingOpen.FindStringSubmatch(line); match != nil {
+			inTable = false
 			m.endSentence()
 			level := len(match[1])
-			heading := strings.TrimSpace(strings.TrimRight(match[2], "#"))
+			heading := strings.TrimSpace(sizeClosingHash.ReplaceAllString(strings.TrimRight(match[2], " \t"), ""))
 			for len(sections) > 0 && sections[len(sections)-1].level >= level {
 				sections = sections[:len(sections)-1]
 			}
@@ -184,15 +239,25 @@ func (m *sizeMeasure) markdown(text string, rule sizeFenceRule) {
 			m.endSentence()
 			continue
 		}
-		if sizeTableRow.MatchString(line) {
+		if inTable && index != delimiterRow && (sizeListItem.MatchString(line) || sizeBreak.MatchString(line)) {
+			inTable = false
+		}
+		if !inTable && index+1 < len(lines) && sizeTableStart(line, lines[index+1]) {
+			inTable, delimiterRow = true, index+1
 			m.endSentence()
+		}
+		if inTable {
 			m.words += sizeWordCount(line)
+			continue
+		}
+		if sizeBreak.MatchString(line) {
+			m.endSentence()
 			continue
 		}
 		if sizeListItem.MatchString(line) {
 			m.endSentence()
 			if sizeNumberedItem.MatchString(line) {
-				m.numberedItems++
+				numbered++
 				seen := map[string]bool{}
 				for _, open := range sections {
 					if !seen[open.text] {
@@ -206,13 +271,44 @@ func (m *sizeMeasure) markdown(text string, rule sizeFenceRule) {
 		m.text(line)
 	}
 	m.endSentence()
+	return numbered
 }
 
-// unit reads one statement field: plain text whose end ends a sentence.
-func (m *sizeMeasure) unit(text string) {
-	m.words += sizeWordCount(text)
-	m.text(text)
-	m.endSentence()
+// sizeClosesFence reports whether line closes a fence opened by marker: the
+// same character, at least as many, and nothing else but white space.
+func sizeClosesFence(line, marker string) bool {
+	trimmed := strings.TrimRight(line, " \t")
+	indent := len(trimmed) - len(strings.TrimLeft(trimmed, " "))
+	if indent > 3 {
+		return false
+	}
+	trimmed = trimmed[indent:]
+	return strings.HasPrefix(trimmed, marker) && strings.Trim(trimmed, marker[:1]) == ""
+}
+
+// sizeTableStart reports whether header and delimiter begin a table.
+func sizeTableStart(header, delimiter string) bool {
+	if !strings.Contains(header, "|") || !strings.Contains(delimiter, "|") {
+		return false
+	}
+	cells := sizeTableCells(delimiter)
+	for _, cell := range cells {
+		if !sizeDelimiterRow.MatchString(cell) {
+			return false
+		}
+	}
+	return len(cells) == len(sizeTableCells(header))
+}
+
+func sizeTableCells(row string) []string {
+	row = strings.TrimSpace(strings.ReplaceAll(row, `\|`, ""))
+	row = strings.TrimPrefix(row, "|")
+	row = strings.TrimSuffix(row, "|")
+	cells := strings.Split(row, "|")
+	for index := range cells {
+		cells[index] = strings.TrimSpace(cells[index])
+	}
+	return cells
 }
 
 // text adds the words of text to the open sentence. A sentence ends at `.`,

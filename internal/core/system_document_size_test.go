@@ -142,6 +142,26 @@ func TestDocumentSizeWarnings(t *testing.T) {
 		{"a table row's words count", SizeKindSystemDesign, SizeContent{Markdown: "| Kind | Limit |\n| --- | --- |\n" + strings.Repeat("| word word | 600 |\n", 300) + sizeProse(1)},
 			[]string{"This design has 603 words. The limit is 600."}},
 
+		// Review round 1 findings: each kind reads Markdown blocks the same
+		// way, and only a design drops fenced text.
+		{"decision counts words in a fence", SizeKindDecision, SizeContent{Decision: Decision{Statement: sizeProse(120), Context: "```\nword\n```"}},
+			[]string{"This decision has 121 words. The limit is 120."}},
+		{"decision fence is never a numbered rule", SizeKindDecision, SizeContent{Decision: Decision{Statement: "```\n" + sizeNumbered(6) + "\n```"}}, nil},
+		{"requirement field honors paragraphs", SizeKindRequirement, SizeContent{
+			Markdown:   "# Title",
+			Statements: []RequirementStatement{{ID: "REQ-1", Statement: strings.Repeat("word ", 13) + "\n\n" + strings.Repeat("word ", 13)}},
+		}, nil},
+		{"requirement field soft-wrapped paragraph is one sentence", SizeKindRequirement, SizeContent{
+			Markdown:   "# Title",
+			Statements: []RequirementStatement{{ID: "REQ-1", Statement: strings.Repeat("word ", 13) + "\n" + strings.Repeat("word ", 13)}},
+		}, []string{"1 sentence is longer than 25 words. The longest has 26."}},
+		{"table without outer pipes is a table", SizeKindSystemDesign, SizeContent{Markdown: "Name | Value\n--- | ---\n" + strings.Repeat("word ", 26) + "| 9"}, nil},
+		{"table without outer pipes counts its words", SizeKindSystemDesign, SizeContent{Markdown: "Name | Value\n--- | ---\n" + strings.Repeat("word word | 9\n", 300) + "word."},
+			[]string{"This design has 603 words. The limit is 600."}},
+		{"attached closing hash is heading text", SizeKindSystemDesign, SizeContent{Markdown: "## Rules#\n\n" + sizeNumbered(11)}, nil},
+		{"spaced closing hash is dropped", SizeKindSystemDesign, SizeContent{Markdown: "## Rules #\n\n" + sizeNumbered(11)},
+			[]string{"This design has 11 rules. The limit is 10."}},
+
 		// Totals come before the sentence summary, one finding each.
 		{"findings in order", SizeKindDecision, SizeContent{Decision: Decision{Statement: sizeNumbered(6) + "\n\n" + sizeSentence(30), Context: sizeProse(100)}},
 			[]string{"This decision has 136 words. The limit is 120.", "This decision has 6 rules. The limit is 5.", "1 sentence is longer than 25 words. The longest has 30."}},
@@ -182,5 +202,61 @@ func TestDocumentSizeWordRule(t *testing.T) {
 	want := []string{"This decision has 120 rules. The limit is 5."}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("markers counted as words: %q", got)
+	}
+}
+
+// Every counted text goes through one Markdown block reader: the design
+// body, the requirement body, each decoded requirement field, and each
+// decision field. The one difference is that a design drops fenced text and
+// the other kinds count it. rules is the design's Rules count for a design
+// and the numbered items of the statement for a decision.
+func TestDocumentSizeBlockShapes(t *testing.T) {
+	w := func(n int) string { return strings.TrimSuffix(strings.Repeat("word ", n), " ") }
+	type counts struct{ words, long, longest, rules int }
+	cases := []struct {
+		name   string
+		text   string
+		counts counts // requirement and decision
+		design counts
+	}{
+		{"plain paragraph", "Short words here.", counts{3, 0, 0, 0}, counts{3, 0, 0, 0}},
+		{"soft-wrapped paragraph", w(13) + "\n" + w(13), counts{26, 1, 26, 0}, counts{26, 1, 26, 0}},
+		{"two paragraphs", w(13) + "\n\n" + w(13), counts{26, 0, 0, 0}, counts{26, 0, 0, 0}},
+		{"list items", "- " + w(13) + "\n- " + w(13), counts{26, 0, 0, 0}, counts{26, 0, 0, 0}},
+		{"list item continued", "- " + w(13) + "\n  " + w(13), counts{26, 1, 26, 0}, counts{26, 1, 26, 0}},
+		{"numbered list items", "1. " + w(13) + "\n2) " + w(13), counts{26, 0, 0, 2}, counts{26, 0, 0, 0}},
+		{"ATX heading", "## " + w(13) + "\n" + w(13), counts{26, 0, 0, 0}, counts{26, 0, 0, 0}},
+		{"ATX heading with spaced closing hashes", "## Rules ##\n\n1. Step.\n2. Step.", counts{3, 0, 0, 2}, counts{3, 0, 0, 2}},
+		{"ATX heading with attached hash", "## Rules#\n\n1. Step.\n2. Step.", counts{3, 0, 0, 2}, counts{3, 0, 0, 0}},
+		{"fence", "```text\n" + w(13) + "\n" + w(13) + "\n1. Step.\n## Rules\n| a | b |\n```", counts{30, 1, 26, 0}, counts{0, 0, 0, 0}},
+		{"unclosed tilde fence", "~~~\n" + w(26), counts{26, 1, 26, 0}, counts{0, 0, 0, 0}},
+		{"table with outer pipes", "| Name | Value |\n| --- | :---: |\n| " + w(26) + " | 9 |", counts{28, 0, 0, 0}, counts{28, 0, 0, 0}},
+		{"table without outer pipes", "Name | Value\n--- | ---\n" + w(26) + " | 9", counts{28, 0, 0, 0}, counts{28, 0, 0, 0}},
+		{"pipes without a delimiter row are a paragraph", "Name | " + w(25), counts{26, 1, 26, 0}, counts{26, 1, 26, 0}},
+		{"a blank line ends a table", "A | B\n--- | ---\n" + w(26) + " | 9\n\n" + w(26), counts{54, 1, 26, 0}, counts{54, 1, 26, 0}},
+	}
+	for _, test := range cases {
+		places := []struct {
+			place string
+			kind  string
+			in    SizeContent
+			want  counts
+		}{
+			{"design body", SizeKindSystemDesign, SizeContent{Markdown: test.text}, test.design},
+			{"requirement body", SizeKindRequirement, SizeContent{Markdown: test.text}, counts{test.counts.words, test.counts.long, test.counts.longest, 0}},
+			{"requirement field", SizeKindRequirement, SizeContent{Statements: []RequirementStatement{{ID: "REQ-1", Statement: test.text}}}, counts{test.counts.words, test.counts.long, test.counts.longest, 0}},
+			{"decision statement", SizeKindDecision, SizeContent{Decision: Decision{Statement: test.text}}, test.counts},
+			{"decision context", SizeKindDecision, SizeContent{Decision: Decision{Context: test.text}}, counts{test.counts.words, test.counts.long, test.counts.longest, 0}},
+		}
+		for _, place := range places {
+			measured, ok := measureDocument(place.kind, place.in)
+			if !ok {
+				t.Fatalf("%s in %s: kind refused", test.name, place.place)
+			}
+			got := counts{measured.words, measured.longSentences, measured.longest, measured.rules}
+			if got != place.want {
+				t.Errorf("%s in %s: got %+v, want %+v", test.name, place.place, got, place.want)
+			}
+		}
 	}
 }
