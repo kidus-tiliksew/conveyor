@@ -17,6 +17,7 @@ import { useTaskDetail, useTaskOrder } from '../components/task/use-task-detail'
 import { Button } from '../components/ui/button'
 import { Skeleton } from '../components/ui/skeleton'
 import type { ActivityItem } from '../lib/types'
+import { useMediaQuery, wideLayoutQuery } from '../lib/use-media-query'
 import { cn } from '../lib/utils'
 
 // The full task page keeps its route header fixed while the task content uses
@@ -155,10 +156,13 @@ const readingMeasure = 'w-full min-w-0 lg:mx-auto lg:max-w-[47.5rem]'
 // agent prompt, plan, and activity, and the side column holds properties,
 // dependencies, context, and attachments. It spans every row and sticks with
 // its own scrolling, so they stay beside the timeline however long the page
-// runs. Below lg the side column is no box of its own: its sections join the
-// one column, and context, attachments, and activity order after the plan, so
-// the page reads as the sheet does: identity, next action, agent prompt,
-// properties, dependencies, plan, context, attachments, then activity.
+// runs. Below lg the side column is no box of its own, and the DOM order is the
+// reading order, so Tab and screen readers meet the sections as the sheet shows
+// them: identity, next action, agent prompt, properties, dependencies, plan,
+// context, attachments, then activity. The context and attachments section
+// sits after the plan in the tree below lg and inside the side column from lg
+// up. The stylesheet's lg breakpoint picks the place, and the section mounts
+// in one place at a time, so crossing the breakpoint remounts it.
 function FullBody({
   item,
   headingRef,
@@ -168,8 +172,26 @@ function FullBody({
 }) {
   const { workspace } = useWorkspaceSelection()
   const { view, select } = useTaskActivityView()
+  const wide = useMediaQuery(wideLayoutQuery)
   // Disclosures start closed again for another task or workspace.
   const taskKey = `${workspace}:${item.task.id}`
+  const inspector = (
+    <section aria-label="Task inspector" className="min-w-0 space-y-5 empty:hidden">
+      <TaskContextCard
+        key={`context:${taskKey}`}
+        taskId={item.task.id}
+        taskState={item.task.state}
+        context={item.task.context}
+        compact
+      />
+      <AttachmentsCard attachments={item.attachments ?? []} />
+      {/* While a gate is open the evidence belongs with the decision, and
+          the gate card renders it there — not twice on one page. */}
+      {!isReviewable(item) && (
+        <AttachmentsCard attachments={item.verification_evidence ?? []} title="Verification evidence" />
+      )}
+    </section>
+  )
   return (
     <section
       aria-label="Task content"
@@ -199,31 +221,18 @@ function FullBody({
             <TaskFacts item={item} variant="full" columns="one" className="mt-0 gap-y-1.5 border-y-0 py-1" />
           </section>
           <TaskDependencies key={`dependencies:${taskKey}`} item={item} variant="full" />
-          <section aria-label="Task inspector" className="min-w-0 space-y-5 empty:hidden max-lg:order-1">
-            <TaskContextCard
-              key={`context:${taskKey}`}
-              taskId={item.task.id}
-              taskState={item.task.state}
-              context={item.task.context}
-              compact
-            />
-            <AttachmentsCard attachments={item.attachments ?? []} />
-            {/* While a gate is open the evidence belongs with the decision, and
-                the gate card renders it there — not twice on one page. */}
-            {!isReviewable(item) && (
-              <AttachmentsCard attachments={item.verification_evidence ?? []} title="Verification evidence" />
-            )}
-          </section>
+          {wide && inspector}
         </div>
         <div className={cn(readingMeasure, 'empty:hidden lg:col-start-1 lg:row-start-2 lg:mt-5')}>
           <TaskPlanSection item={item} variant="full" />
         </div>
+        {!wide && inspector}
         {/* The static relationship graph is gone: relationships are read in
             the explorer panel, and one page does not carry two renderings of
             the same lineage. */}
         <section
           aria-label="Activity"
-          className={cn(readingMeasure, 'space-y-4 max-lg:order-1 lg:col-start-1 lg:row-start-3 lg:mt-5')}
+          className={cn(readingMeasure, 'space-y-4 lg:col-start-1 lg:row-start-3 lg:mt-5')}
         >
           <TaskActivityTabs item={item} routeVariant="full" view={view} onSelectView={select} />
         </section>

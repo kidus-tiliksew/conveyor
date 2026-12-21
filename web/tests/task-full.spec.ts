@@ -5,6 +5,7 @@ import { buildTimeline, deriveCurrentExecutionState, historyNoteEntries, type Ti
 import type {
   ActivityItem,
   NextAction,
+  PlanActs,
   TaskAssignee,
   TaskEventView,
   TaskReviewSeatMetadata,
@@ -4769,10 +4770,11 @@ test('an authority-conflict checkpoint states the decision request and groups se
 // A blocked task with one waiting and one merged dependency, an agent prompt,
 // attached context, and a plan, served with a stated wait on another task.
 const blockedSummary = 'Server summary: this task waits for Backend contract to merge.'
-async function routeBlockedLayout(page: Page) {
+async function routeBlockedLayout(page: Page, planActs?: PlanActs) {
   await page.route('**/v1/tasks/blocked-refresh/activity*', async (route) => {
     const item = activity('blocked-refresh', false)
     item.checkout_available = true
+    if (planActs) item.plan_acts = planActs
     item.task.dependencies = [
       { id: 'persistence-dependency', title: 'Persistence', state: 'merged' },
       { id: 'refresh-dependency', title: 'Backend contract', state: 'running' },
@@ -4812,7 +4814,8 @@ async function routeBlockedLayout(page: Page) {
 test('task detail reads in one order on both routes, and a blocked task shows its dependency list instead of a card', async ({
   page,
 }) => {
-  await routeBlockedLayout(page)
+  // An admitted plan act gives the plan a control for the focus-order check.
+  await routeBlockedLayout(page, { set_needed: false, set_not_required: true, attach: false })
   const top = async (locator: Locator) => (await locator.boundingBox())?.y ?? Number.NaN
   const left = async (locator: Locator) => (await locator.boundingBox())?.x ?? Number.NaN
   const sections = (scope: Page | Locator) => [
@@ -4837,6 +4840,21 @@ test('task detail reads in one order on both routes, and a blocked task shows it
     const tops: number[] = []
     for (const section of ordered) tops.push(await top(section))
     expect(tops, `${route || 'sheet'} at ${width} reads in order`).toEqual([...tops].sort((a, b) => a - b))
+    // The document holds the sections in the same order, so assistive
+    // technology reads them as they show; no CSS order reorders them.
+    const handles = await Promise.all(ordered.map((section) => section.elementHandle()))
+    expect(
+      await page.evaluate(
+        (elements) =>
+          elements.every(
+            (element, index) =>
+              index === 0 ||
+              (elements[index - 1]!.compareDocumentPosition(element!) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0,
+          ),
+        handles,
+      ),
+      `${route || 'sheet'} at ${width} holds the sections in reading order in the DOM`,
+    ).toBe(true)
 
     await expect(scope.getByRole('region', { name: 'Next action' })).toHaveCount(0)
     await expect(scope.getByText(blockedSummary)).toHaveCount(0)
@@ -4859,6 +4877,31 @@ test('task detail reads in one order on both routes, and a blocked task shows it
     await expect(scope.locator('[data-context-counts]')).toHaveText('1 outcome · 2 guidance')
     await expect(scope.getByRole('link', { name: 'Confirmed product outcome' })).toBeHidden()
   }
+
+  // Below lg, Tab follows the reading order on the full page: from the last
+  // dependency row, focus reaches the plan's act, then context, then the
+  // activity view, and never steps back to an earlier section.
+  await page.setViewportSize({ width: 375, height: 900 })
+  await page.goto('/w/demo/tasks/blocked-refresh/full')
+  await expect(page.getByRole('button', { name: 'Change plan state' })).toBeVisible()
+  await page.getByRole('link', { name: 'Persistence · Satisfied' }).focus()
+  const stops: string[] = []
+  for (let step = 0; step < 20 && stops.at(-1) !== 'activity'; step++) {
+    await page.keyboard.press('Tab')
+    stops.push(
+      await page.evaluate(() => {
+        const focused = document.activeElement
+        if (focused?.closest('[aria-label="Execution plan"]')) return 'plan'
+        if (focused?.closest('[aria-label="Attached context"]')) return 'context'
+        if (focused?.closest('[aria-label="Task activity view"]')) return 'activity'
+        return focused?.closest('[aria-label]')?.getAttribute('aria-label') ?? focused?.tagName ?? ''
+      }),
+    )
+  }
+  expect(
+    stops.filter((stop, index) => stop !== stops[index - 1]),
+    `Tab stops: ${stops.join(' → ')}`,
+  ).toEqual(['plan', 'context', 'activity'])
 
   // From lg up the full page keeps properties, dependencies, and context in
   // the side column, beside a reading column that holds the prompt and plan.
