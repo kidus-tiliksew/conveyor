@@ -1,5 +1,7 @@
+import { Shield } from 'lucide-react'
+import { useId, useRef, useState } from 'react'
 import type { ActivityItem, TaskSummaries } from '../../lib/types'
-import { Card, CardContent, CardHeader, CardTitle } from '../ui/card'
+import { AnchoredPopover } from '../ui/anchored-popover'
 
 function seatFloorBreakdown(policy: NonNullable<TaskSummaries['review_seat_policy']>): string {
   const parts = [`minimum ${policy.minimum_seat_count}`]
@@ -12,12 +14,53 @@ function seatFloorBreakdown(policy: NonNullable<TaskSummaries['review_seat_polic
   return parts.join(', ')
 }
 
-export function FrozenPolicyCard({ item }: { item: ActivityItem }) {
-  const policy = item.task.policy_contract
-  const seats = item.summaries?.review_seat_policy
-  if (!policy && !seats) {
+// The Policy control in the task header's status row: a shield button beside
+// the subscription control that opens the task's frozen policy and review seat
+// floor in a popover. Task detail renders no policy card
+// (component-web-task-surfaces invariant 76; DEC-192). It renders nothing when
+// the task has neither a policy contract nor a seat policy. The popover takes
+// z-50 so it opens above the z-40 sheet that holds its trigger.
+export function TaskPolicyButton({ item }: { item: ActivityItem }) {
+  const [open, setOpen] = useState(false)
+  const trigger = useRef<HTMLButtonElement>(null)
+  const panelId = useId()
+  if (!item.task.policy_contract && !item.summaries?.review_seat_policy) {
     return null
   }
+  return (
+    <>
+      {/* A native button, so the popover can hold its ref for placement and
+          focus return. It matches the ghost icon buttons beside it. */}
+      <button
+        ref={trigger}
+        type="button"
+        aria-label="Policy"
+        aria-expanded={open}
+        aria-controls={open ? panelId : undefined}
+        onClick={() => setOpen((value) => !value)}
+        className="inline-flex size-8 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-raised/70 hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+      >
+        <Shield aria-hidden className="size-3.5" />
+      </button>
+      {open && (
+        <AnchoredPopover
+          id={panelId}
+          label="Frozen policy"
+          trigger={trigger}
+          onClose={() => setOpen(false)}
+          className="z-50"
+        >
+          <FrozenPolicyValues item={item} />
+        </AnchoredPopover>
+      )}
+    </>
+  )
+}
+
+// The values the frozen policy card showed, unchanged.
+function FrozenPolicyValues({ item }: { item: ActivityItem }) {
+  const policy = item.task.policy_contract
+  const seats = item.summaries?.review_seat_policy
   // Mirror Go's PolicyContract.LaterRoundReviewScope(): an absent or empty
   // frozen value on a pre-existing task reads as full, not delta.
   const laterRoundReview = policy?.later_round_review === 'delta' ? 'delta' : 'full'
@@ -34,45 +77,41 @@ export function FrozenPolicyCard({ item }: { item: ActivityItem }) {
   const floorSource = seats?.floor_source ?? 'minimum'
 
   return (
-    <Card aria-label="Frozen policy">
-      <CardHeader className="py-3">
-        <CardTitle className="text-sm">Frozen policy</CardTitle>
-      </CardHeader>
-      <CardContent className="pb-3">
-        <dl className="grid grid-cols-2 gap-x-4 gap-y-2 text-xs">
-          <div>
-            <dt className="text-faint">Later review rounds</dt>
-            <dd className="font-mono font-medium text-ink">{laterRoundReview}</dd>
+    <div>
+      <p className="mb-2 text-sm font-semibold text-foreground">Frozen policy</p>
+      <dl className="grid grid-cols-2 gap-x-4 gap-y-2 text-xs">
+        <div>
+          <dt className="text-faint">Later review rounds</dt>
+          <dd className="font-mono font-medium text-ink">{laterRoundReview}</dd>
+        </div>
+        <div>
+          <dt className="text-faint">Refresh review</dt>
+          <dd className="font-mono font-medium text-ink">{refreshReview}</dd>
+        </div>
+        <div>
+          <dt className="text-faint">Fail-fast review</dt>
+          <dd className="font-mono font-medium text-ink">{failFast}</dd>
+        </div>
+        <div>
+          <dt className="text-faint">Max bounces</dt>
+          <dd className="font-mono font-medium text-ink">{maxBounces}</dd>
+        </div>
+        <div>
+          <dt className="text-faint">Polish skip review</dt>
+          <dd className="font-mono font-medium text-ink">{polishSkip}</dd>
+        </div>
+        {seats && (
+          <div className="col-span-2">
+            <dt className="text-faint">Review seat floor</dt>
+            <dd className="font-medium text-ink">
+              <span className="font-mono">
+                {floorCount} ({floorSource})
+              </span>
+              <span className="ml-1.5 text-faint">— {seatFloorBreakdown(seats)}</span>
+            </dd>
           </div>
-          <div>
-            <dt className="text-faint">Refresh review</dt>
-            <dd className="font-mono font-medium text-ink">{refreshReview}</dd>
-          </div>
-          <div>
-            <dt className="text-faint">Fail-fast review</dt>
-            <dd className="font-mono font-medium text-ink">{failFast}</dd>
-          </div>
-          <div>
-            <dt className="text-faint">Max bounces</dt>
-            <dd className="font-mono font-medium text-ink">{maxBounces}</dd>
-          </div>
-          <div>
-            <dt className="text-faint">Polish skip review</dt>
-            <dd className="font-mono font-medium text-ink">{polishSkip}</dd>
-          </div>
-          {seats && (
-            <div className="col-span-2">
-              <dt className="text-faint">Review seat floor</dt>
-              <dd className="font-medium text-ink">
-                <span className="font-mono">
-                  {floorCount} ({floorSource})
-                </span>
-                <span className="ml-1.5 text-faint">— {seatFloorBreakdown(seats)}</span>
-              </dd>
-            </div>
-          )}
-        </dl>
-      </CardContent>
-    </Card>
+        )}
+      </dl>
+    </div>
   )
 }

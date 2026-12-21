@@ -260,8 +260,6 @@ export function Timeline({
           )}
         </ol>
       </section>
-      {/* Remounted closed for another task or workspace, which aborts its read. */}
-      <TechnicalActivity key={`${workspace}:${item.task.id}`} item={item} workspace={workspace} />
     </ProgressReportProvider>
   )
 }
@@ -283,113 +281,9 @@ function usageText(order: WorkOrder, available: boolean): string {
     .join(' · ')
 }
 
-// The technical activity disclosure (component-web-task-surfaces, History
-// pages). Its open state is the component's own: closed, it mounts no event
-// rows and issues no request; open, it pages the technical selection of the
-// task's stored events, at most 50 rows at a time.
-function TechnicalActivity({ item, workspace }: { item: ActivityItem; workspace: string }) {
-  const [open, setOpen] = useState(false)
-  const contentID = useId()
-  return (
-    <section className="mt-5 rounded-lg border border-border bg-surface/35 text-xs text-muted">
-      <button
-        type="button"
-        aria-expanded={open}
-        aria-controls={contentID}
-        className="flex w-full cursor-pointer items-center gap-1.5 rounded-lg px-3 py-2.5 text-left font-medium text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
-        onClick={() => setOpen((value) => !value)}
-      >
-        {open ? <ChevronUp aria-hidden className="size-3.5" /> : <ChevronDown aria-hidden className="size-3.5" />}
-        Show technical activity
-      </button>
-      {open && (
-        <div id={contentID}>
-          <TaskUsage item={item} workspace={workspace} />
-          <HistoryPages
-            workspace={workspace}
-            taskId={item.task.id}
-            selection="technical"
-            newest=""
-            label="Technical activity history"
-            emptyText="No technical activity recorded."
-            renderRows={(events) => (
-              <ol aria-label="Technical activity events" className="divide-y divide-border border-t border-border">
-                {events.map((event) => (
-                  <li key={event.id} className="px-3 py-2">
-                    <div className="flex flex-wrap items-baseline gap-2">
-                      <code className="text-[11px] text-foreground">{event.kind}</code>
-                      <span className="text-[11px] text-faint">Event {event.id}</span>
-                      <time className="ml-auto text-[11px] text-faint">{absoluteTime(event.at)}</time>
-                    </div>
-                    {(event.audit_available ||
-                      event.payload_omitted ||
-                      (event.payload && Object.keys(event.payload).length > 0)) && (
-                      <AuditDisclosure
-                        key={`${workspace}:${item.task.id}:event:${event.id}`}
-                        taskId={item.task.id}
-                        kind="event"
-                        recordId={event.id}
-                        label="Event payload"
-                        event={event}
-                      />
-                    )}
-                  </li>
-                ))}
-              </ol>
-            )}
-          />
-        </div>
-      )}
-    </section>
-  )
-}
-
-function TaskUsage({ item, workspace }: { item: ActivityItem; workspace: string }) {
-  const reported = reportedUsageOrderIDs(item)
-  const orders = item.work_orders ?? []
-  if (orders.length === 0) return null
-  const measured = orders.filter((order) => reported.has(order.id))
-  const totals = measured.reduce(
-    (sum, order) => ({
-      tokensIn: sum.tokensIn + order.tokens_in,
-      tokensOut: sum.tokensOut + order.tokens_out,
-    }),
-    { tokensIn: 0, tokensOut: 0 },
-  )
-  return (
-    <section aria-label="Task usage telemetry" className="border-t border-border px-3 py-3">
-      <p className="font-medium text-foreground">Task usage</p>
-      <p className="mt-1 text-[11px] tabular-nums">
-        {measured.length > 0
-          ? `${compactTokens(totals.tokensIn)} in / ${compactTokens(totals.tokensOut)} out across ${measured.length} reported work ${measured.length === 1 ? 'order' : 'orders'}`
-          : 'Usage unavailable for every work order'}
-        {orders.length > measured.length
-          ? ` · ${orders.length - measured.length} ${orders.length - measured.length === 1 ? 'order' : 'orders'} unavailable`
-          : ''}
-      </p>
-      <ul className="mt-2 space-y-1" aria-label="Work-order usage">
-        {orders.map((order) => (
-          <li key={order.id} className="flex flex-wrap items-baseline gap-x-2 text-[11px] tabular-nums">
-            <span className="text-foreground">{stageLabels[order.stage] ?? order.stage}</span>
-            <code className="text-faint">{order.id}</code>
-            <span className="ml-auto">{usageText(order, reported.has(order.id))}</span>
-            <AuditDisclosure
-              key={`${workspace}:${item.task.id}:work-order:${order.id}`}
-              taskId={item.task.id}
-              kind="work-order"
-              recordId={order.id}
-              label={`Work-order audit ${order.id} (current record)`}
-            />
-          </li>
-        ))}
-      </ul>
-    </section>
-  )
-}
-
 // Earlier human history: the bounded view holds the newest human entries, and
 // this disclosure pages the older ones from the view's `older_cursor` with the
-// same bound, controls, and states as technical activity. Its rows render
+// bound history pager below. Its rows render
 // through `noteFor`, so an omitted payload still renders a note.
 function EarlierHistory({
   item,
@@ -455,7 +349,8 @@ function EarlierHistory({
   )
 }
 
-// One bounded history pager shared by technical activity and Earlier history.
+// The bounded history pager of Earlier history. Task detail shows no technical
+// activity (component-web-task-surfaces invariants 24 and 30; DEC-192).
 // Each step replaces the page, so at most one page of rows is mounted and only
 // the current page's data is kept. The control that moved keeps its place in
 // the viewport and its focus while the next page replaces the rows.
@@ -833,10 +728,10 @@ function TimelineRow({
       />
     )
   }
-  // A work-order entry carries no usage; per-order usage stays in TaskUsage
-  // inside technical activity (component-web-task-surfaces, Work-order
-  // timeline entries). A risk order's card is the exception: its footer is
-  // its job's card footer, with that footer's model chip.
+  // A work-order entry carries no usage: per-order usage shows on its job's
+  // card footer (component-web-task-surfaces, Work-order timeline entries). A
+  // risk order's card is the exception: its footer is its job's card footer,
+  // with that footer's model chip.
   if (entry.type === 'order') {
     const person = resolve(runClaimantUserId(entry.order.claimed_by))
     const claimed = entry.order.state === 'claimed'

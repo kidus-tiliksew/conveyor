@@ -104,7 +104,21 @@ async function mockTaskPage(page: Page, activity: CompleteActivity) {
   })
 }
 
-test('task detail FrozenPolicyCard renders frozen policy fields and seat floor breakdown', async ({ page }) => {
+// The frozen policy and review seat floor open from the Policy control in the
+// task header's status row, and no policy card renders
+// (component-web-task-surfaces invariant 76; DEC-192).
+const policyPanel = (page: Page) => page.getByRole('dialog', { name: 'Frozen policy' })
+
+async function openPolicy(page: Page) {
+  const control = page.getByRole('button', { name: 'Policy', exact: true })
+  await expect(control).toHaveAttribute('aria-expanded', 'false')
+  await control.click()
+  await expect(control).toHaveAttribute('aria-expanded', 'true')
+  await expect(policyPanel(page)).toBeVisible()
+  return control
+}
+
+test('the Policy control opens the frozen policy above the task sheet, and Escape closes it', async ({ page }) => {
   const activity = makeTaskActivity({
     id: 'frozen-policy-delta',
     later_round_review: 'delta',
@@ -112,11 +126,15 @@ test('task detail FrozenPolicyCard renders frozen policy fields and seat floor b
   })
   await mockTaskPage(page, activity)
   await page.goto('/w/demo/tasks/frozen-policy-delta')
+  const sheet = page.getByRole('dialog', { name: 'Task detail' })
+  await expect(sheet.getByRole('heading', { name: 'Task frozen-policy-delta' })).toBeVisible()
+  // No policy card renders on either route.
+  await expect(page.getByLabel('Frozen policy')).toHaveCount(0)
 
-  const card = page.getByLabel('Frozen policy')
-  await expect(card).toBeVisible()
+  const control = await openPolicy(page)
+  const panel = policyPanel(page)
   const fieldValue = (label: string) =>
-    card.locator('dl > div', { has: page.locator('dt', { hasText: label }) }).locator('dd')
+    panel.locator('dl > div', { has: page.locator('dt', { hasText: label }) }).locator('dd')
   await expect(fieldValue('Later review rounds')).toHaveText('delta')
   await expect(fieldValue('Refresh review')).toHaveText('delta')
   await expect(fieldValue('Fail-fast review')).toHaveText('on')
@@ -124,16 +142,32 @@ test('task detail FrozenPolicyCard renders frozen policy fields and seat floor b
   await expect(fieldValue('Polish skip review')).toHaveText('on (200 lines)')
   await expect(fieldValue('Review seat floor')).toContainText('3 (risk)')
   await expect(fieldValue('Review seat floor')).toContainText('minimum 1, planned 2, risk 3')
+  // The popover is the topmost layer at its own centre, above the z-40 sheet.
+  expect(
+    await panel.evaluate((element) => {
+      const box = element.getBoundingClientRect()
+      const top = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)
+      return top !== null && element.contains(top)
+    }),
+  ).toBe(true)
+
+  // Escape closes the popover alone, returns focus to the control, and keeps
+  // the sheet open.
+  await page.keyboard.press('Escape')
+  await expect(panel).toHaveCount(0)
+  await expect(control).toBeFocused()
+  await expect(control).toHaveAttribute('aria-expanded', 'false')
+  await expect(sheet).toBeVisible()
 })
 
-test('task detail FrozenPolicyCard displays empty frozen later_round_review as full', async ({ page }) => {
+test('the Policy popover reads an empty frozen later_round_review as full', async ({ page }) => {
   const activity = makeTaskActivity({ id: 'frozen-policy-legacy' })
   await mockTaskPage(page, activity)
-  await page.goto('/w/demo/tasks/frozen-policy-legacy')
+  await page.goto('/w/demo/tasks/frozen-policy-legacy/full')
 
-  const card = page.getByLabel('Frozen policy')
-  await expect(card).toBeVisible()
-  await expect(card.locator('dd').first()).toHaveText('full')
+  await openPolicy(page)
+  await expect(policyPanel(page).locator('dd').first()).toHaveText('full')
+  await expect(policyPanel(page).locator('dl > div', { hasText: 'Polish skip review' }).locator('dd')).toHaveText('off')
 })
 
 test('frozen policy visual check screenshots', async ({ page }) => {
@@ -148,12 +182,13 @@ test('frozen policy visual check screenshots', async ({ page }) => {
   })
   await mockTaskPage(page, activity)
 
-  await page.setViewportSize({ width: 1440, height: 900 })
-  await page.goto('/w/demo/tasks/frozen-policy-visual')
-  await expect(page.getByLabel('Frozen policy')).toBeVisible()
-  await page.screenshot({ path: join(dir!, 'frozen-policy-desktop.png'), fullPage: true })
-
-  await page.setViewportSize({ width: 375, height: 812 })
-  await expect(page.getByLabel('Frozen policy')).toBeVisible()
-  await page.screenshot({ path: join(dir!, 'frozen-policy-mobile.png'), fullPage: true })
+  for (const [width, height, name] of [
+    [1440, 900, 'desktop'],
+    [375, 812, 'mobile'],
+  ] as const) {
+    await page.setViewportSize({ width, height })
+    await page.goto('/w/demo/tasks/frozen-policy-visual')
+    await openPolicy(page)
+    await page.screenshot({ path: join(dir!, `frozen-policy-${name}.png`) })
+  }
 })

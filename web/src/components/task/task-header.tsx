@@ -54,6 +54,7 @@ import { DropdownMenu, DropdownMenuItem } from '../ui/dropdown-menu'
 import { Input, Textarea } from '../ui/input'
 import { MarkdownProse, withoutLeadingTitle } from '../ui/markdown-prose'
 import { AssigneeChip } from './assignee-chip'
+import { TaskPolicyButton } from './frozen-policy-card'
 import { RiskTierValue } from './risk-tier'
 import { SectionHeading } from './section-heading'
 import { TaskRestartControl, TaskRestartNotice } from './task-restart-dialog'
@@ -135,17 +136,8 @@ export function TaskIdentity({
   headingRef?: (heading: HTMLHeadingElement | null) => void
 }) {
   const { workspace } = useWorkspaceSelection()
-  const {
-    restartLinks,
-    closeOutcome,
-    canOperate,
-    relatedRoute,
-    blockingIDs,
-    unsatisfiableIDs,
-    triageFailure,
-    action,
-    stateLabel,
-  } = useTaskHeaderState(item, variant)
+  const { restartLinks, closeOutcome, canOperate, relatedRoute, unsatisfiableIDs, triageFailure, action, stateLabel } =
+    useTaskHeaderState(item, variant)
   const Heading = variant === 'full' ? 'h1' : 'h2'
   return (
     <div>
@@ -184,22 +176,25 @@ export function TaskIdentity({
               Started over as {restartLinks.to}
             </Link>
           )}
-          {unsatisfiableIDs.size > 0
-            ? // The next action already names this state when it is the open one.
-              action?.kind !== 'dependency_unsatisfiable' && (
-                <Badge variant="attention">Dependency needs attention</Badge>
-              )
-            : blockingIDs.size > 0 && <Badge variant="mono">Waiting on dependencies</Badge>}
-          {item.task.class && <Badge>{sentenceCase(item.task.class)}</Badge>}
-          <span className="min-w-0 font-mono text-[11px] text-faint [overflow-wrap:anywhere]">{item.task.id}</span>
+          {/* The status badge and the dependency list state a wait on other
+              tasks, so no waiting badge repeats it. The task ID shows only in
+              the properties (component-web-task-surfaces invariant 76). The
+              next action already names this state when it is the open one. */}
+          {unsatisfiableIDs.size > 0 && action?.kind !== 'dependency_unsatisfiable' && (
+            <Badge variant="attention">Dependency needs attention</Badge>
+          )}
+          {item.task.class && <span className="text-xs text-muted">{sentenceCase(item.task.class)}</span>}
         </div>
         {/* The caller's own subscription. Every member who can view the task
             sees it, so it sits outside the gate capability check
             (req-operator-notifications AC-4.3). From sm up it sits beside the
             status group. Below sm it takes its own row under the status row
             and above the title. */}
-        <div className="order-last flex min-h-8 basis-full items-center sm:order-none sm:basis-auto">
+        <div className="order-last flex min-h-8 basis-full items-center gap-1 sm:order-none sm:basis-auto">
           <TaskSubscriptionButton key={`${workspace}:${item.task.id}`} workspace={workspace} taskId={item.task.id} />
+          {/* The frozen policy and review seat floor open from here, and no
+              policy card renders (invariant 76; DEC-192). */}
+          <TaskPolicyButton key={`policy:${workspace}:${item.task.id}`} item={item} />
         </div>
         {/* Controls sit apart from the status chips, and never wrap under
             them: a destructive action does not belong in the row the eye reads
@@ -234,8 +229,8 @@ export function TaskIdentity({
   )
 }
 
-// The facts grid, the unlink control for an unsatisfiable dependency, and the
-// blueprint children. `columns: 'two'` pairs facts from lg up; the full
+// The facts grid, a merged task's live status and open reports, and the
+// blueprint children. Dependencies have their own section, TaskDependencies. `columns: 'two'` pairs facts from lg up; the full
 // route's inspector keeps one column.
 export function TaskFacts({
   item,
@@ -249,8 +244,7 @@ export function TaskFacts({
   className?: string
 }) {
   const { workspace } = useWorkspaceSelection()
-  const { creator, canOperate, prURL, relatedRoute, parent, blockingIDs, unsatisfiableIDs, childRollup } =
-    useTaskHeaderState(item, variant)
+  const { creator, prURL, relatedRoute, parent, childRollup } = useTaskHeaderState(item, variant)
   return (
     <div>
       <dl
@@ -345,48 +339,6 @@ export function TaskFacts({
             }
           />
         )}
-        {(item.task.dependencies?.length ?? 0) > 0 && (
-          <Fact
-            label="Depends on"
-            value={
-              <span className="flex min-w-0 flex-col gap-1">
-                {item.task.dependencies!.map((dependency) => {
-                  const relation = dependencyRelationLabel(
-                    dependency.state,
-                    blockingIDs.has(dependency.id),
-                    unsatisfiableIDs.has(dependency.id),
-                  )
-                  return (
-                    // The title truncates on its own line; the relation is a
-                    // separate chip so it is never clipped with the title.
-                    <span key={dependency.id} className="flex min-w-0 items-center gap-2">
-                      <Link
-                        to={relatedRoute}
-                        params={{ workspaceId: workspace, taskId: dependency.id }}
-                        aria-label={`${dependency.title || dependency.id} · ${relation}`}
-                        className="min-w-0 truncate hover:text-primary hover:underline"
-                      >
-                        {dependency.title || dependency.id}
-                      </Link>
-                      <Badge
-                        variant={
-                          unsatisfiableIDs.has(dependency.id)
-                            ? 'attention'
-                            : dependency.state === 'merged'
-                              ? 'positive'
-                              : 'default'
-                        }
-                        className="shrink-0"
-                      >
-                        {relation}
-                      </Badge>
-                    </span>
-                  )
-                })}
-              </span>
-            }
-          />
-        )}
         {/* A labelled fact answers "who holds this?", so it says Unassigned
             rather than going blank — unlike the list rows and board cards,
             where absence is the answer. */}
@@ -459,10 +411,6 @@ export function TaskFacts({
           invariant 26). */}
       {item.task.state === 'merged' && <TaskReports taskId={item.task.id} />}
 
-      {canOperate && unsatisfiableIDs.size > 0 && (
-        <UnlinkDependencyControl item={item} dependencyIDs={[...unsatisfiableIDs]} />
-      )}
-
       {(item.task.children?.length ?? 0) > 0 && (
         <section className="mt-5 rounded-md border border-border">
           <div className="flex items-baseline justify-between gap-3 border-b border-border px-3 py-2">
@@ -487,6 +435,87 @@ export function TaskFacts({
         </section>
       )}
     </div>
+  )
+}
+
+// The order the dependency summary names its groups in. A relation outside
+// these three, such as a state label, follows them in the order rows show it.
+const dependencyGroupOrder = ['Needs attention', 'Waiting', 'Satisfied']
+
+// The tasks this task depends on, in their own section after the properties
+// and never as a property (component-web-task-surfaces invariant 77). The
+// heading names the count and how many rows are in each relation, omitting
+// empty groups. Rows that still block come first, each linking its task and
+// stating its relation. With the status badge, this list states a wait on
+// other tasks, so that wait has no next-action card (req-operator-next-action
+// AC-7.1, AC-6.11; DEC-192).
+export function TaskDependencies({ item, variant }: { item: ActivityItem; variant: 'sheet' | 'full' }) {
+  const { workspace } = useWorkspaceSelection()
+  const { canOperate, relatedRoute, blockingIDs, unsatisfiableIDs } = useTaskHeaderState(item, variant)
+  const dependencies = item.task.dependencies ?? []
+  if (dependencies.length === 0) return null
+  const blocks = (id: string) => blockingIDs.has(id) || unsatisfiableIDs.has(id)
+  // A stable partition keeps the server's order inside each group.
+  const rows = [
+    ...dependencies.filter((dependency) => blocks(dependency.id)),
+    ...dependencies.filter((dependency) => !blocks(dependency.id)),
+  ].map((dependency) => ({
+    dependency,
+    relation: dependencyRelationLabel(
+      dependency.state,
+      blockingIDs.has(dependency.id),
+      unsatisfiableIDs.has(dependency.id),
+    ),
+  }))
+  const counts = new Map<string, number>()
+  for (const label of dependencyGroupOrder) counts.set(label, 0)
+  for (const { relation } of rows) counts.set(relation, (counts.get(relation) ?? 0) + 1)
+  const summary = [...counts]
+    .filter(([, count]) => count > 0)
+    .map(([label, count]) => `${count} ${label.toLowerCase()}`)
+    .join(' · ')
+  return (
+    <section aria-label="Depends on" className="min-w-0 rounded-md border border-border">
+      <div className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5 border-b border-border px-3 py-2">
+        <SectionHeading count={dependencies.length}>Depends on</SectionHeading>
+        <span className="text-[11px] text-faint" data-dependency-summary>
+          {summary}
+        </span>
+      </div>
+      <ul className="space-y-1.5 px-3 py-2.5">
+        {rows.map(({ dependency, relation }) => (
+          // The title truncates on its own; the relation is a separate chip so
+          // it is never clipped with the title.
+          <li key={dependency.id} className="flex min-w-0 items-center gap-2 text-sm" data-dependency-row>
+            <Link
+              to={relatedRoute}
+              params={{ workspaceId: workspace, taskId: dependency.id }}
+              aria-label={`${dependency.title || dependency.id} · ${relation}`}
+              className="min-w-0 flex-1 truncate hover:text-primary hover:underline"
+            >
+              {dependency.title || dependency.id}
+            </Link>
+            <Badge
+              variant={
+                unsatisfiableIDs.has(dependency.id)
+                  ? 'attention'
+                  : dependency.state === 'merged'
+                    ? 'positive'
+                    : 'default'
+              }
+              className="shrink-0"
+            >
+              {relation}
+            </Badge>
+          </li>
+        ))}
+      </ul>
+      {canOperate && unsatisfiableIDs.size > 0 && (
+        <div className="px-3 pb-3 [&>section]:mt-0">
+          <UnlinkDependencyControl item={item} dependencyIDs={[...unsatisfiableIDs]} />
+        </div>
+      )}
+    </section>
   )
 }
 

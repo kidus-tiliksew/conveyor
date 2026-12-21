@@ -62,7 +62,12 @@ export function NextActionCard({
   // state maps (a claimed refresh-review round does not), and it renders once.
   const preemptOrder = canRecover ? claimedWorkOrder(item) : undefined
   if (isLoading) return <Skeleton className={gateOpen && gateSurface ? 'h-11' : 'h-20'} />
-  if (!action || action.kind === 'terminal') {
+  // A finished task has no card. A task that only waits on other tasks has no
+  // card either, in both views: its status badge and its dependency list state
+  // the wait, so its summary prints nowhere on task detail. A claimed order's
+  // stop control and a refused choice still render
+  // (req-operator-next-action AC-7.1; component-next-action invariant 33; DEC-192).
+  if (!action || action.kind === 'terminal' || action.kind === 'blocked') {
     if (refusalNotice)
       return (
         <section aria-label="Next action" className="min-w-0 space-y-2">

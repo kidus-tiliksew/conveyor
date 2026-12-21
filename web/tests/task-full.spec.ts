@@ -2926,8 +2926,10 @@ test('visual check: a refused recovery choice in the task summary and the Inbox'
 // A released checkpoint order's report reads in its recovery card. The
 // timeline adds no separate agent activity note for it, and its lifecycle
 // note stays (component-web-task-surfaces invariant 72; req-operator-next-action
-// AC-7.3). The closed disclosures issue no request, and a non-event wake does
-// not refetch loaded history.
+// AC-7.3). Task detail shows no technical activity and no task usage
+// totals (component-web-task-surfaces invariants 24 and 30; DEC-192). The
+// closed disclosures issue no request, Earlier history reads only the human
+// selection, and a non-event wake does not refetch loaded history.
 test('task timeline adds no agent activity note and the checkpoint card keeps the report', async ({ page }) => {
   // case: EVT-011
   // case: EVT-012
@@ -2957,6 +2959,21 @@ test('task timeline adds no agent activity note and the checkpoint card keeps th
     if (url.includes('/history')) history.push(url)
     if (url.includes('/audit')) audit.push(url)
   })
+  // Older events than the bounded view holds, so Earlier history has a page.
+  await page.route('**/v1/tasks/operator-checkpoint/activity*', async (route) => {
+    const item = activity('operator-checkpoint', false)
+    const older = Array.from({ length: 110 }, (_, index) => ({
+      id: 5000 + index,
+      task_id: 'operator-checkpoint',
+      job_id: '',
+      kind: 'task.assignee.cleared',
+      actor_id: 'operator',
+      actor_role: 'human' as const,
+      payload: {},
+      at: new Date(Date.parse('2026-07-14T00:00:00Z') + index * 1000).toISOString(),
+    }))
+    await route.fulfill({ json: { ...item, events: [...older, ...(item.events ?? [])] } })
+  })
   await page.goto('/w/demo/tasks/operator-checkpoint/full')
   const checkpointMessage = page.getByText('Agent checkpoint message').locator('..')
   await expect(checkpointMessage.getByText(checkpointProgress, { exact: true })).toBeVisible()
@@ -2965,10 +2982,18 @@ test('task timeline adds no agent activity note and the checkpoint card keeps th
   await expect(timeline.getByText(/Agent activity/)).toHaveCount(0)
   await expect(timeline.getByText('Show full progress report')).toHaveCount(0)
   await expect(page.getByText(checkpointProgress, { exact: true })).toHaveCount(1)
-  expect(history, 'a closed technical disclosure issues no history request').toEqual([])
+  await expect(page.getByRole('button', { name: 'Show technical activity' })).toHaveCount(0)
+  await expect(page.getByRole('region', { name: 'Task usage telemetry' })).toHaveCount(0)
+  await expect(page.getByText('Task usage', { exact: true })).toHaveCount(0)
+  expect(history, 'a closed Earlier history disclosure issues no history request').toEqual([])
   expect(audit, 'a closed audit disclosure issues no audit request').toEqual([])
-  await page.getByRole('button', { name: 'Show technical activity' }).click()
+  await page.getByRole('button', { name: 'Earlier history' }).click()
   await expect.poll(() => history.length).toBeGreaterThan(0)
+  await expect(page.getByRole('list', { name: 'Earlier history events' })).toBeVisible()
+  expect(
+    history.map((url) => new URL(url).searchParams.get('selection')),
+    'task detail reads no technical history',
+  ).toEqual(history.map(() => 'human'))
   await expect(timeline.locator('li').first()).toBeVisible()
   await page.waitForLoadState('networkidle')
   const loaded = history.length
@@ -4741,9 +4766,17 @@ test('an authority-conflict checkpoint states the decision request and groups se
   await expect.poll(() => recoveries.at(-1)?.direction).toBe('Continue under the confirmed revisions.')
 })
 
+// The context section starts closed, headed by its counts of outcomes and
+// guidance, and opens to its rows (component-web-task-surfaces invariant 78).
 test('task detail links attached product and design context', async ({ page }) => {
   await page.goto('/w/demo/tasks/attached-context/full')
   const context = page.getByRole('region', { name: 'Attached context' })
+  const toggle = context.getByRole('button', { name: /Context/ })
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false')
+  await expect(toggle).toContainText('1 outcome · 1 guidance')
+  await expect(context.getByRole('link', { name: 'Confirmed product outcome' })).toBeHidden()
+  await toggle.click()
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true')
   await expect(context.getByRole('link', { name: 'Confirmed product outcome' })).toHaveAttribute(
     'href',
     /requirements.*requirement=req-context/,
@@ -4755,6 +4788,144 @@ test('task detail links attached product and design context', async ({ page }) =
   await expect(context).toContainText('v3')
   await expect(context).toContainText('v2')
   await expect(context.getByText('Archived', { exact: true })).toBeVisible()
+})
+
+// A blocked task with one waiting and one merged dependency, an agent prompt,
+// attached context, and a plan, served with a stated wait on another task.
+const blockedSummary = 'Server summary: this task waits for Backend contract to merge.'
+async function routeBlockedLayout(page: Page) {
+  await page.route('**/v1/tasks/blocked-refresh/activity*', async (route) => {
+    const item = activity('blocked-refresh', false)
+    item.checkout_available = true
+    item.task.dependencies = [
+      { id: 'persistence-dependency', title: 'Persistence', state: 'merged' },
+      { id: 'refresh-dependency', title: 'Backend contract', state: 'running' },
+    ]
+    item.task.context = {
+      requirements: [{ id: 'req-context', title: 'Confirmed product outcome', version: 3 }],
+      designs: [
+        { id: 'design-context', title: 'Confirmed technical guidance', version: 2 },
+        { id: 'design-layout', title: 'Task detail layout', version: 81 },
+      ],
+    }
+    await route.fulfill({ json: item })
+  })
+  await page.route('**/v1/tasks/blocked-refresh/next-action', (route) =>
+    route.fulfill({
+      json: {
+        kind: 'blocked',
+        label: 'Blocked',
+        actor: 'dependency',
+        judgment: false,
+        summary: blockedSummary,
+        choices: [],
+        details: {},
+      },
+    }),
+  )
+}
+
+// Both routes read in one order: title and description, next action, agent
+// prompt, properties, dependency list, plan, context, attachments, activity.
+// From lg up the full page keeps properties, dependencies, and context in its
+// side column. A task that only waits on other tasks shows no next-action card
+// and no summary; its status and its dependency list, blocking rows first,
+// state the wait (component-web-task-surfaces invariants 32, 76, and 77;
+// component-next-action invariant 33; req-operator-next-action AC-7.1; DEC-192).
+test('task detail reads in one order on both routes, and a blocked task shows its dependency list instead of a card', async ({
+  page,
+}) => {
+  await routeBlockedLayout(page)
+  const top = async (locator: Locator) => (await locator.boundingBox())?.y ?? Number.NaN
+  const left = async (locator: Locator) => (await locator.boundingBox())?.x ?? Number.NaN
+  const sections = (scope: Page | Locator) => [
+    scope.getByRole('heading', { name: 'Short task' }),
+    scope.getByRole('region', { name: 'Agent prompt' }),
+    scope.getByText('Repository', { exact: true }),
+    scope.getByRole('region', { name: 'Depends on' }),
+    scope.getByRole('region', { name: 'Execution plan' }),
+    scope.getByRole('region', { name: 'Attached context' }),
+    scope.getByLabel('Task activity view'),
+  ]
+  for (const [route, width] of [
+    ['', 375],
+    ['', 1440],
+    ['/full', 375],
+  ] as const) {
+    await page.setViewportSize({ width, height: 900 })
+    await page.goto(`/w/demo/tasks/blocked-refresh${route}`)
+    const scope = route ? page : page.getByRole('dialog', { name: 'Task detail' })
+    const ordered = sections(scope)
+    for (const section of ordered) await expect(section, `${route || 'sheet'} at ${width}`).toBeVisible()
+    const tops: number[] = []
+    for (const section of ordered) tops.push(await top(section))
+    expect(tops, `${route || 'sheet'} at ${width} reads in order`).toEqual([...tops].sort((a, b) => a - b))
+
+    await expect(scope.getByRole('region', { name: 'Next action' })).toHaveCount(0)
+    await expect(scope.getByText(blockedSummary)).toHaveCount(0)
+    await expect(scope.getByText('Waiting on dependencies')).toHaveCount(0)
+    // The class is plain text, and the task ID shows only in the properties.
+    await expect(scope.getByText('Bug', { exact: true })).toBeVisible()
+    await expect(scope.locator('[data-task-id-value]')).toHaveText('blocked-refresh')
+    const dependencies = scope.getByRole('region', { name: 'Depends on' })
+    await expect(dependencies.getByRole('heading', { name: /Depends on/ })).toContainText('2')
+    await expect(dependencies.locator('[data-dependency-summary]')).toHaveText('1 waiting · 1 satisfied')
+    await expect(dependencies.locator('[data-dependency-row]')).toHaveText([
+      /Backend contract\s*Waiting/,
+      /Persistence\s*Satisfied/,
+    ])
+    await expect(dependencies.getByRole('link', { name: 'Backend contract · Waiting' })).toHaveAttribute(
+      'href',
+      route ? '/w/demo/tasks/refresh-dependency/full' : /\/w\/demo\/tasks\/refresh-dependency$/,
+    )
+    // Context starts closed and names its counts.
+    await expect(scope.locator('[data-context-counts]')).toHaveText('1 outcome · 2 guidance')
+    await expect(scope.getByRole('link', { name: 'Confirmed product outcome' })).toBeHidden()
+  }
+
+  // From lg up the full page keeps properties, dependencies, and context in
+  // the side column, beside a reading column that holds the prompt and plan.
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto('/w/demo/tasks/blocked-refresh/full')
+  const reading = await left(page.getByRole('region', { name: 'Execution plan' }))
+  for (const name of ['Properties', 'Depends on', 'Attached context'])
+    expect(await left(page.getByRole('region', { name })), name).toBeGreaterThan(reading + 400)
+  expect(await top(page.getByRole('region', { name: 'Agent prompt' }))).toBeLessThan(
+    await top(page.getByRole('region', { name: 'Execution plan' })),
+  )
+  expect(await top(page.getByRole('region', { name: 'Execution plan' }))).toBeLessThan(
+    await top(page.getByLabel('Task activity view')),
+  )
+})
+
+// The visual check (AGENTS.md): set CONVEYOR_SCREENSHOT_DIR to a directory
+// outside the checkout to capture the sheet and the full page at a phone and a
+// desktop width, for a blocked task with a dependency and for a merged task.
+test('visual check: task detail order for a blocked task and a merged task', async ({ page }) => {
+  const outputDir = process.env.CONVEYOR_SCREENSHOT_DIR
+  test.skip(!outputDir, 'set CONVEYOR_SCREENSHOT_DIR to capture the visual check')
+  test.setTimeout(120_000)
+  mkdirSync(outputDir!, { recursive: true })
+  await routeBlockedLayout(page)
+  for (const [task, name] of [
+    ['blocked-refresh', 'blocked'],
+    ['merged-retained-review', 'merged'],
+  ] as const) {
+    for (const width of [375, 1440]) {
+      await page.setViewportSize({ width, height: 900 })
+      await page.goto(`/w/demo/tasks/${task}`)
+      const sheet = page.getByRole('dialog', { name: 'Task detail' })
+      await expect(sheet.getByRole('heading', { name: 'Short task' })).toBeVisible()
+      await waitForSheetSettled(sheet)
+      await page.screenshot({ path: join(outputDir!, `task-detail-sheet-${name}-${width}.png`) })
+      // The full page scrolls inside its content region, so the phone capture
+      // takes a taller viewport to show every section down to the activity.
+      if (width === 375) await page.setViewportSize({ width, height: 1500 })
+      await page.goto(`/w/demo/tasks/${task}/full`)
+      await expect(page.getByRole('heading', { name: 'Short task' })).toBeVisible()
+      await page.screenshot({ path: join(outputDir!, `task-detail-full-${name}-${width}.png`) })
+    }
+  }
 })
 
 test('review card renders authorized verification evidence with accessible preview and download fallback', async ({
