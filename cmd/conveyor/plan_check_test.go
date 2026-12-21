@@ -612,6 +612,38 @@ func TestPlanCheckWarningOnly(t *testing.T) {
 	}
 }
 
+// planLongDecision is the fixture decision, still cited and valid, grown to
+// 130 words in short sentences: 20 fixture words and 22 five-word sentences.
+var planLongDecision = "statement: Check drafts in the CLI, as req-demo REQ-1 requires.\ncontext: req-demo AC-1.1 needs an offline check." +
+	strings.Repeat(" Short drafts stay easy reading.", 22) + "\nalternatives_rejected: A server-side check was rejected.\n"
+
+const planLongDecisionWarning = "warning: draft:dec/use-cli: size: This decision has 130 words. The limit is 120."
+
+// req-short-documents REQ-3; DEC-188(1): a draft whose only problem is a
+// 130-word decision prints one size warning, exits zero, and opens no
+// network connection.
+func TestPlanCheckSizeWarning(t *testing.T) {
+	var requests atomic.Int32
+	transport := planFailingTransport{t: t, requests: &requests}
+	previousTransport, previousClient := http.DefaultTransport, http.DefaultClient.Transport
+	http.DefaultTransport, http.DefaultClient.Transport = transport, transport
+	t.Cleanup(func() { http.DefaultTransport, http.DefaultClient.Transport = previousTransport, previousClient })
+
+	_, draft := newPlanRepo(t, true)
+	writePlanFile(t, draft, "decisions/use-cli.yaml", planLongDecision)
+	out, err := runPlanCommand(t, "check", draft)
+	if err != nil {
+		t.Fatalf("size warning failed the check: %v\n%s", err, out)
+	}
+	want := planLongDecisionWarning + "\nplan check: 5 item(s) passed with 1 warning(s)"
+	if strings.TrimSpace(out) != want {
+		t.Fatalf("output = %q, want %q", out, want)
+	}
+	if requests.Load() != 0 {
+		t.Fatalf("plan check made %d request(s)", requests.Load())
+	}
+}
+
 // AC-1.2: a draft outside every git working tree passes the git rule.
 func TestPlanCheckOutsideGit(t *testing.T) {
 	root := newPlanFixture(t)

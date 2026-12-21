@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -1648,6 +1649,222 @@ func TestRequirementToolRevisesTheSessionContextDocument(t *testing.T) {
 	}
 	if !strings.Contains(prompt, "opened from requirement "+existing.ID) {
 		t.Fatalf("prompt omitted the context document:\n%s", prompt)
+	}
+}
+
+// sizeTestProse returns n words in five-word sentences.
+func sizeTestProse(n int) string {
+	words := make([]string, 0, n)
+	for index := 1; index <= n; index++ {
+		if index%5 == 0 || index == n {
+			words = append(words, "word.")
+		} else {
+			words = append(words, "word")
+		}
+	}
+	return strings.Join(words, " ")
+}
+
+const sizeTestGoverns = "\n\n```conveyor:governs\n- repo: conveyor\n  paths:\n    - internal/**\n```\n"
+
+// req-short-documents REQ-3; DEC-188(2): the seven document tools add
+// size_warnings with the shared measure's sentences, unchanged, and omit the
+// key when there is no finding. The tool still succeeds, a finalizer still
+// stores its proposal, and a draft or revision still stores nothing.
+func TestPlanningDocumentToolsReturnSizeWarnings(t *testing.T) {
+	for _, long := range []bool{true, false} {
+		name := "short"
+		if long {
+			name = "long"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, st, session := planningFixture(t, "session-261221-size-"+name)
+			seedRequirement, _, err := st.CreateRequirement(ctx,
+				core.Requirement{ID: "req-size", Slug: "size", Title: "Size"},
+				core.RequirementVersion{
+					Content:    "# Size\n\n```conveyor:requirements\n- id: REQ-1\n  statement: Short.\n```",
+					Statements: []core.RequirementStatement{{ID: "REQ-1", Statement: "Short."}},
+					Origin:     core.RequirementOriginChat, OriginSessionID: "session-seed",
+				})
+			if err != nil {
+				t.Fatal(err)
+			}
+			seedDesign, _, err := st.CreateSystemDesign(ctx,
+				core.SystemDesign{ID: "component-size", Title: "Size", Category: "Component design"},
+				core.SystemDesignVersion{Content: "# Size\n\nShort." + sizeTestGoverns, Origin: core.SystemDesignOriginOperator})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			statements := []core.RequirementStatement{{ID: "REQ-1", Statement: "Short."}}
+			designContent := "# Size\n\n" + sizeTestProse(20) + sizeTestGoverns
+			decisionStatement := "Keep it short."
+			var requirementWarnings, designWarnings, decisionWarnings []string
+			if long {
+				statements = nil
+				for index := 1; index <= 9; index++ {
+					statements = append(statements, core.RequirementStatement{ID: fmt.Sprintf("REQ-%d", index), Statement: "Short."})
+				}
+				designContent = "# Size\n\n" + sizeTestProse(940) + sizeTestGoverns
+				decisionStatement = "**Keep it short.**\n\n1. One.\n2. Two.\n3. Three.\n4. Four.\n5. Five.\n6. Six."
+				requirementWarnings = []string{"This requirement has 9 statements. The limit is 7."}
+				designWarnings = []string{"This design has 941 words. The limit is 600."}
+				decisionWarnings = []string{"This decision has 6 rules. The limit is 5."}
+			}
+			requirement := func(extra map[string]any) string {
+				args := map[string]any{"prose": "# Size", "statements": statements}
+				for key, value := range extra {
+					args[key] = value
+				}
+				return jsonString(t, args)
+			}
+			design := func(extra map[string]any) string {
+				args := map[string]any{"content": designContent}
+				for key, value := range extra {
+					args[key] = value
+				}
+				return jsonString(t, args)
+			}
+			service := &Service{Store: st, Model: "planner", Prompt: testPlanningPrompt}
+			tools := []struct {
+				call toolCall
+				keys []string
+				want []string
+			}{
+				{toolCall{Name: "draft_requirement", ArgumentsJSON: requirement(map[string]any{"title": "Size"})}, []string{"title", "content", "statements"}, requirementWarnings},
+				{toolCall{Name: "revise_requirement", ArgumentsJSON: requirement(map[string]any{"requirement_id": seedRequirement.ID})}, []string{"requirement", "content", "statements"}, requirementWarnings},
+				{toolCall{Name: "finalize_requirement", ArgumentsJSON: requirement(map[string]any{"title": "Size again"})}, []string{"requirement", "version", "confirmation_required"}, requirementWarnings},
+				{toolCall{Name: "draft_system_design", ArgumentsJSON: design(map[string]any{"title": "Size", "category": "Component design"})}, []string{"title", "category", "content", "governs"}, designWarnings},
+				{toolCall{Name: "revise_system_design", ArgumentsJSON: design(map[string]any{"document_id": seedDesign.ID})}, []string{"document", "content", "governs"}, designWarnings},
+				{toolCall{Name: "finalize_system_design", ArgumentsJSON: design(map[string]any{"title": "Size again", "category": "Component design"})}, []string{"document", "version", "confirmation_required"}, designWarnings},
+				{toolCall{Name: "propose_decision", ArgumentsJSON: jsonString(t, map[string]any{"statement": decisionStatement, "context": "Serves req-size REQ-1.", "alternatives_rejected": "None."})}, []string{"decision", "confirmation_required"}, decisionWarnings},
+			}
+			for _, tool := range tools {
+				execution, err := service.executeTool(ctx, session, tool.call, "planner")
+				if err != nil {
+					t.Fatalf("%s: %v", tool.call.Name, err)
+				}
+				bounded, err := service.boundedOutput(execution.Output)
+				if err != nil {
+					t.Fatalf("%s: %v", tool.call.Name, err)
+				}
+				output := bounded.(map[string]any)
+				for _, key := range tool.keys {
+					if _, ok := output[key]; !ok {
+						t.Fatalf("%s: result lost %q: %v", tool.call.Name, key, output)
+					}
+				}
+				wantKeys := len(tool.keys)
+				if tool.want != nil {
+					wantKeys++
+				}
+				if len(output) != wantKeys {
+					t.Fatalf("%s: result keys = %v", tool.call.Name, output)
+				}
+				got, present := output["size_warnings"]
+				if tool.want == nil {
+					if present {
+						t.Fatalf("%s: size_warnings = %v, want the key omitted", tool.call.Name, got)
+					}
+					continue
+				}
+				want := make([]any, len(tool.want))
+				for index, sentence := range tool.want {
+					want[index] = sentence
+				}
+				if !reflect.DeepEqual(got, want) {
+					t.Fatalf("%s: size_warnings = %#v, want %#v", tool.call.Name, got, want)
+				}
+			}
+
+			// Draft and revise are previews; finalizers store one proposal each.
+			if versions, err := st.ListRequirementVersions(ctx, seedRequirement.ID); err != nil || len(versions) != 1 {
+				t.Fatalf("seed requirement versions = %d, %v; a preview stored a version", len(versions), err)
+			}
+			if versions, err := st.ListSystemDesignVersions(ctx, seedDesign.ID); err != nil || len(versions) != 1 {
+				t.Fatalf("seed design versions = %d, %v; a preview stored a version", len(versions), err)
+			}
+			if versions, err := st.ListRequirementVersions(ctx, "req-"+plannedID(session.ID)); err != nil || len(versions) != 1 || versions[0].Confirmed {
+				t.Fatalf("finalized requirement versions = %+v, %v", versions, err)
+			}
+			if versions, err := st.ListSystemDesignVersions(ctx, "design-"+plannedID(session.ID)); err != nil || len(versions) != 1 || versions[0].Confirmed {
+				t.Fatalf("finalized design versions = %+v, %v", versions, err)
+			}
+			if decisions, err := st.ListDecisions(ctx); err != nil || len(decisions) != 1 || decisions[0].Status != core.DecisionProposed || decisions[0].Statement != decisionStatement {
+				t.Fatalf("proposed decisions = %+v, %v", decisions, err)
+			}
+		})
+	}
+}
+
+// component-planning v14 (Turns): the result byte limit counts
+// size_warnings. A result that fits only without its warnings gets the
+// existing limit error unchanged; a result that fits with them keeps every
+// warning.
+func TestPlanningSizeWarningsCountTowardTheResultLimit(t *testing.T) {
+	ctx, _, session := planningFixture(t, "session-261221-size-limit")
+	service := &Service{Store: store.NewMemory(), Model: "planner", Prompt: testPlanningPrompt}
+	steps, rules := "", ""
+	for index := 1; index <= 9; index++ {
+		steps += fmt.Sprintf("%d. Step.\n", index)
+	}
+	for index := 1; index <= 11; index++ {
+		rules += fmt.Sprintf("%d. Rule.\n", index)
+	}
+	body := "# Size\n\n## How it works\n\n" + steps + "\n## Rules\n\n" + rules + "\n" + sizeTestProse(600) + "\n\n" + strings.Repeat("word ", 30) + "end."
+	draft := func(padding int) map[string]any {
+		t.Helper()
+		content := body + "\n\n```text\n" + strings.Repeat("x", padding) + "\n```" + sizeTestGoverns
+		call := toolCall{Name: "draft_system_design", ArgumentsJSON: jsonString(t, map[string]any{"title": "Size", "category": "Component design", "content": content})}
+		execution, err := service.executeTool(ctx, session, call, "planner")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return execution.Output.(map[string]any)
+	}
+	size := func(output map[string]any) int {
+		return len(jsonString(t, output))
+	}
+	withoutWarnings := func(output map[string]any) map[string]any {
+		copied := map[string]any{}
+		for key, value := range output {
+			if key != "size_warnings" {
+				copied[key] = value
+			}
+		}
+		return copied
+	}
+	wantWarnings := []any{
+		"This design has 656 words. The limit is 600.",
+		"This design has 9 steps. The limit is 8.",
+		"This design has 11 rules. The limit is 10.",
+		"1 sentence is longer than 25 words. The longest has 31.",
+	}
+
+	// Padding that makes the result with its warnings exactly the limit.
+	padding := DefaultMaxToolBytes - size(draft(0))
+	exact := draft(padding)
+	if size(exact) != DefaultMaxToolBytes {
+		t.Fatalf("result is %d bytes, want %d", size(exact), DefaultMaxToolBytes)
+	}
+	bounded, err := service.boundedOutput(exact)
+	if err != nil {
+		t.Fatalf("a result that fits with its warnings was refused: %v", err)
+	}
+	if got := bounded.(map[string]any)["size_warnings"]; !reflect.DeepEqual(got, wantWarnings) {
+		t.Fatalf("size_warnings = %#v, want %#v", got, wantWarnings)
+	}
+
+	// One more byte: the result fits without its warnings, not with them.
+	over := draft(padding + 1)
+	if size(withoutWarnings(over)) > DefaultMaxToolBytes {
+		t.Fatalf("result without warnings is %d bytes; the test needs it to fit", size(withoutWarnings(over)))
+	}
+	if _, err := service.boundedOutput(withoutWarnings(over)); err != nil {
+		t.Fatalf("result without warnings: %v", err)
+	}
+	if _, err = service.boundedOutput(over); err == nil || err.Error() != "output exceeds the 262144-byte limit" {
+		t.Fatalf("result over the limit: err = %v, want the existing limit error", err)
 	}
 }
 
