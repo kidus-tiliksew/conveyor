@@ -26,6 +26,7 @@ import {
   DocumentTreeToolbar,
 } from '../components/documents/document-tree'
 import { DriftResolutionForm } from '../components/documents/drift-resolution-form'
+import { pendingSizeWarnings, SizeNote } from '../components/documents/size-note'
 import { SuccessorLinks } from '../components/documents/successor-links'
 import { VersionDismissDialog } from '../components/documents/version-dismiss-dialog'
 import { VersionReviseDialog } from '../components/documents/version-revise-dialog'
@@ -638,6 +639,7 @@ function DesignCanvas({
         document={
           <>
             <section className="mt-8">
+              {displayed && <SizeNote warnings={pendingSizeWarnings(displayed)} className="mt-0 mb-4" />}
               {displayed && (
                 <MarkdownProse>{withoutLeadingTitle(displayed.content, item.document.title)}</MarkdownProse>
               )}

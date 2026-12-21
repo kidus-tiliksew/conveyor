@@ -160,7 +160,33 @@ func (s *Server) getSystemDesign(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, http.StatusOK, view)
+	writeJSON(w, http.StatusOK, systemDesignDetailWithSizeWarnings(view))
+}
+
+// systemDesignDetailView is the GET /v1/system-designs/{id} response. Each
+// pending version carries the shared size measure's sentences, computed when
+// the request is served and never stored (req-short-documents REQ-3; DEC-188).
+// current_version and versions carry none.
+type systemDesignDetailView struct {
+	systemDesignView
+	PendingVersions []systemDesignPendingVersion `json:"pending_versions"`
+}
+
+type systemDesignPendingVersion struct {
+	core.SystemDesignVersion
+	SizeWarnings []string `json:"size_warnings,omitempty"`
+}
+
+func systemDesignDetailWithSizeWarnings(view systemDesignView) systemDesignDetailView {
+	detail := systemDesignDetailView{systemDesignView: view, PendingVersions: make([]systemDesignPendingVersion, 0, len(view.PendingVersions))}
+	for _, version := range view.PendingVersions {
+		item := systemDesignPendingVersion{SystemDesignVersion: version}
+		if !version.Confirmed && !version.Dismissed {
+			item.SizeWarnings = core.DocumentSizeWarnings(core.SizeKindSystemDesign, core.SizeContent{Markdown: version.Content})
+		}
+		detail.PendingVersions = append(detail.PendingVersions, item)
+	}
+	return detail
 }
 func (s *Server) listSystemDesignVersions(w http.ResponseWriter, r *http.Request) {
 	items, err := s.Store.ListSystemDesignVersions(r.Context(), chi.URLParam(r, "id"))
@@ -413,7 +439,24 @@ func (s *Server) getDecision(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusNotFound)
 		return
 	}
-	writeJSON(w, http.StatusOK, item)
+	writeJSON(w, http.StatusOK, decisionDetailWithSizeWarnings(item))
+}
+
+// decisionDetailView is the GET /v1/decisions/{id} response. A proposed
+// decision carries the shared size measure's sentences, computed when the
+// request is served and never stored (req-short-documents REQ-3; DEC-188).
+// A confirmed, dismissed, or superseded decision carries none.
+type decisionDetailView struct {
+	core.Decision
+	SizeWarnings []string `json:"size_warnings,omitempty"`
+}
+
+func decisionDetailWithSizeWarnings(item core.Decision) decisionDetailView {
+	detail := decisionDetailView{Decision: item}
+	if item.Status == core.DecisionProposed {
+		detail.SizeWarnings = core.DocumentSizeWarnings(core.SizeKindDecision, core.SizeContent{Decision: item})
+	}
+	return detail
 }
 func (s *Server) proposeDecision(w http.ResponseWriter, r *http.Request) {
 	var input core.Decision
