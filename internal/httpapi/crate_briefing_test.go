@@ -25,6 +25,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/dispatch"
 	"github.com/kidus-tiliksew/conveyor/internal/inprocess"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
+	"github.com/kidus-tiliksew/conveyor/internal/taskops"
 	"github.com/kidus-tiliksew/conveyor/internal/workorder"
 )
 
@@ -49,7 +50,7 @@ func newCrateBriefingHarness(t *testing.T) *crateBriefingHarness {
 	h.crate = h.createCrate(t, h.editor, map[string]any{"name": "Spring release"})
 	h.members = []core.Task{h.task(t, h.crate.ID), h.task(t, h.crate.ID)}
 	h.agent = &insightAgent{}
-	h.agent.reply = insightReply{output: h.reply(t, crateinsight.BriefingEntry{TaskID: h.members[0].ID, Tone: crateinsight.ToneAttention, Reason: "It is the next task to review."}), model: "served-model-2026", in: 900, out: 120}
+	h.agent.reply = insightReply{output: h.reply(t, crateBriefingModelEntry{TaskID: h.members[0].ID, Reason: "It is the next task to review."}), model: "served-model-2026", in: 900, out: 120}
 	h.install(h.agent, config.TriageRoute{Model: "triage-model", Timeout: time.Minute, TimeoutText: "1m"})
 	return h
 }
@@ -60,10 +61,19 @@ func (h *crateBriefingHarness) install(agent inprocess.Agent, route config.Triag
 	h.server.WorkOrders.RedactionSecrets = insightSecretSource{secrets: []string{crateBriefingSecret}}
 }
 
-func (h *crateBriefingHarness) reply(t *testing.T, entries ...crateinsight.BriefingEntry) string {
+// crateBriefingModelEntry is a look_first entry as the model writes it: a task
+// and a reason, with no tone. A stored entry is a crateinsight.BriefingEntry
+// and has the tone the server set (DEC-231(1)).
+type crateBriefingModelEntry struct {
+	TaskID string `json:"task_id"`
+	Reason string `json:"reason"`
+}
+
+// reply renders a model reply with these look_first entries.
+func (h *crateBriefingHarness) reply(t *testing.T, entries ...crateBriefingModelEntry) string {
 	t.Helper()
 	if entries == nil {
-		entries = []crateinsight.BriefingEntry{}
+		entries = []crateBriefingModelEntry{}
 	}
 	raw, err := json.Marshal(map[string]any{"headline": crateBriefingHeadline, "account": crateBriefingAccount, "look_first": entries})
 	if err != nil {
@@ -358,7 +368,8 @@ func TestCrateBriefingRouteGeneratesOnceAndServesCurrent(t *testing.T) {
 	status, raw := h.do(t, h.editor, http.MethodPost, crateBriefingPath(h.crate.ID), nil)
 	view := decodeCrateBriefing(t, status, raw, http.StatusOK)
 	requireCrateBriefingKeys(t, raw, true)
-	wantEntries := []crateinsight.BriefingEntry{{TaskID: h.members[0].ID, Tone: crateinsight.ToneAttention, Reason: "It is the next task to review."}}
+	// The member is queued, so the server stores the tone info.
+	wantEntries := []crateinsight.BriefingEntry{{TaskID: h.members[0].ID, Tone: "info", Reason: "It is the next task to review."}}
 	if view.Fingerprint != fingerprint || !view.CanGenerate || view.Briefing.Headline != crateBriefingHeadline || view.Briefing.Account != crateBriefingAccount ||
 		!slices.Equal(view.Briefing.LookFirst, wantEntries) || view.Briefing.Model != "served-model-2026" || !view.Briefing.Current || view.Briefing.GeneratedAt.Before(before) {
 		t.Fatalf("POST view %s", raw)
@@ -394,7 +405,9 @@ func TestCrateBriefingRouteGeneratesOnceAndServesCurrent(t *testing.T) {
 // editor can regenerate. A change while the model runs is stamped with the
 // fingerprint actually sent, so the next read reports it out of date
 // (component-requirement-insights invariant 15, through component-crates
-// invariant 29).
+// invariant 29). The tone of the look_first entry comes from the phase that
+// was sent, so a member that merges while the model runs keeps the tone of its
+// earlier phase until the next generation (DEC-231(1)).
 func TestCrateBriefingRouteReadsFreshness(t *testing.T) {
 	h := newCrateBriefingHarness(t)
 	if status, raw := h.do(t, h.editor, http.MethodPost, crateBriefingPath(h.crate.ID), nil); status != http.StatusOK {
@@ -406,21 +419,77 @@ func TestCrateBriefingRouteReadsFreshness(t *testing.T) {
 	if view.Briefing == nil || view.Briefing.Current {
 		t.Fatalf("after a new member the briefing reads %s, want out of date", raw)
 	}
-	// The regeneration's model call adds another member while it runs.
+	// While the regeneration's model call runs, another member joins, and the
+	// member the reply names merges: it was queued in the data sent.
 	h.agent.replies = nil
-	h.install(&mutatingAgent{inner: h.agent, mutate: func() { h.task(t, h.crate.ID) }}, config.TriageRoute{Model: "triage-model"})
+	change := func() {
+		h.task(t, h.crate.ID)
+		if _, err := taskops.New(h.store).Perform(h.ctx, h.members[0].ID, taskops.Command{Kind: core.TaskMergeRecover}); err != nil {
+			t.Error(err)
+		}
+	}
+	h.install(&mutatingAgent{inner: h.agent, mutate: change}, config.TriageRoute{Model: "triage-model"})
 	sent, _ := h.expectedFingerprint(t)
 	status, raw = h.do(t, h.editor, http.MethodPost, crateBriefingPath(h.crate.ID), nil)
 	posted := decodeCrateBriefing(t, status, raw, http.StatusOK)
 	if posted.Fingerprint != sent || !posted.Briefing.Current {
 		t.Fatalf("regenerate view %s, want the sent fingerprint %s as current", raw, sent)
 	}
-	if stored, _ := h.stored(t); stored.Fingerprint != sent {
-		t.Fatalf("stored fingerprint %s, want the one sent %s", stored.Fingerprint, sent)
+	entries := func(tone string) []crateinsight.BriefingEntry {
+		return []crateinsight.BriefingEntry{{TaskID: h.members[0].ID, Tone: tone, Reason: "It is the next task to review."}}
+	}
+	if stored, _ := h.stored(t); stored.Fingerprint != sent || !slices.Equal(stored.LookFirst, entries("info")) {
+		t.Fatalf("stored fingerprint %s and entries %+v, want the one sent %s and the tone of the queued phase sent", stored.Fingerprint, stored.LookFirst, sent)
 	}
 	status, raw = h.do(t, h.viewer, http.MethodGet, crateBriefingPath(h.crate.ID), nil)
 	if view := decodeCrateBriefing(t, status, raw, http.StatusOK); view.Briefing.Current || view.Fingerprint == sent {
 		t.Fatalf("a change during generation reads as current: %s", raw)
+	}
+	// The next generation sends the merged phase, so the tone follows it.
+	h.install(h.agent, config.TriageRoute{Model: "triage-model"})
+	status, raw = h.do(t, h.editor, http.MethodPost, crateBriefingPath(h.crate.ID), nil)
+	if view := decodeCrateBriefing(t, status, raw, http.StatusOK); !slices.Equal(view.Briefing.LookFirst, entries("positive")) {
+		t.Fatalf("regenerate for the merged member %s, want the tone positive", raw)
+	}
+}
+
+// TestCrateBriefingRouteLegacyTones: a briefing stored before the data
+// carried the task state, with a tone the model wrote, stays readable. GET
+// serves it as out of date with its own tone and reason and calls no model.
+// One POST replaces it and sets the tone from the member's phase, and a second
+// POST with unchanged input calls no model (DEC-231(1), (3)).
+func TestCrateBriefingRouteLegacyTones(t *testing.T) {
+	h := newCrateBriefingHarness(t)
+	_, document := h.expectedFingerprint(t)
+	// The document as the server sent it before: the same bytes without the
+	// state of the two queued members.
+	earlier := bytes.ReplaceAll(document, []byte(`"state":"queued",`), nil)
+	if bytes.Count(document, []byte(`"state":"queued",`)) != len(h.members) {
+		t.Fatalf("the document does not state each member as queued: %s", document)
+	}
+	legacy := []crateinsight.BriefingEntry{{TaskID: h.members[0].ID, Tone: "attention", Reason: "The model chose this tone."}}
+	if _, err := h.store.(crateBackend).RecordCrateBriefing(h.ctx, store.CrateBriefing{CrateID: h.crate.ID, Fingerprint: crateinsight.BriefingFingerprintOf(earlier), Headline: "An earlier headline.", Account: "An earlier account.", LookFirst: legacy, Model: "earlier-model", GeneratedBy: "user:earlier"}); err != nil {
+		t.Fatal(err)
+	}
+	status, raw := h.do(t, h.viewer, http.MethodGet, crateBriefingPath(h.crate.ID), nil)
+	view := decodeCrateBriefing(t, status, raw, http.StatusOK)
+	if view.Briefing == nil || view.Briefing.Current || view.Briefing.Headline != "An earlier headline." || !slices.Equal(view.Briefing.LookFirst, legacy) {
+		t.Fatalf("GET of the earlier briefing %s, want it out of date with its own tone", raw)
+	}
+	if calls := h.agent.callCount(); calls != 0 {
+		t.Fatalf("a read of the earlier briefing called the model %d times", calls)
+	}
+	status, raw = h.do(t, h.editor, http.MethodPost, crateBriefingPath(h.crate.ID), nil)
+	view = decodeCrateBriefing(t, status, raw, http.StatusOK)
+	if want := []crateinsight.BriefingEntry{{TaskID: h.members[0].ID, Tone: "info", Reason: "It is the next task to review."}}; !view.Briefing.Current || !slices.Equal(view.Briefing.LookFirst, want) {
+		t.Fatalf("regenerate %s, want current with entries %+v", raw, want)
+	}
+	status, raw = h.do(t, h.editor, http.MethodPost, crateBriefingPath(h.crate.ID), nil)
+	if code := crateErrorCode(t, raw); status != http.StatusConflict || code["error"] != "crate_briefing_current" {
+		t.Fatalf("POST with unchanged input status=%d body=%s", status, raw)
+	}
+	if calls := h.agent.callCount(); calls != 1 {
+		t.Fatalf("model calls=%d, want 1", calls)
 	}
 }
 
@@ -510,7 +579,7 @@ func TestCrateBriefingRouteFailuresKeepStoredBriefing(t *testing.T) {
 		{"invalid reply", insightReply{output: `{"headline":"` + echo + `","account":"","look_first":[]}`, model: "served"}, nil, func(detail string) bool {
 			return strings.Contains(detail, "the account is empty")
 		}},
-		{"nonmember entry", insightReply{output: `{"headline":"H.","account":"A ` + echo + `.","look_first":[{"task_id":"261119-ffffff","tone":"info","reason":"` + echo + `"}]}`, model: "served"}, nil, func(detail string) bool {
+		{"nonmember entry", insightReply{output: `{"headline":"H.","account":"A ` + echo + `.","look_first":[{"task_id":"261119-ffffff","reason":"` + echo + `"}]}`, model: "served"}, nil, func(detail string) bool {
 			return strings.Contains(detail, "not a member of the crate")
 		}},
 		{"two-sentence headline", insightReply{output: `{"headline":"Work started. ` + echo + ` follows.","account":"A.","look_first":[]}`, model: "served"}, nil, func(detail string) bool {
@@ -740,7 +809,7 @@ func TestCrateBriefingRouteSerializesGeneration(t *testing.T) {
 	other := h.createCrate(t, h.editor, map[string]any{"name": "Other crate"})
 	otherMember := h.task(t, other.ID)
 	agent := &insightAgent{started: make(chan struct{}, 8), release: make(chan struct{}), replies: []insightReply{h.agent.reply}}
-	agent.reply = insightReply{output: h.reply(t, crateinsight.BriefingEntry{TaskID: otherMember.ID, Tone: crateinsight.ToneInfo, Reason: "It is the only task."}), model: "served"}
+	agent.reply = insightReply{output: h.reply(t, crateBriefingModelEntry{TaskID: otherMember.ID, Reason: "It is the only task."}), model: "served"}
 	h.install(agent, config.TriageRoute{Model: "triage-model"})
 	key := requirementInsightKey{workspace: "alpha", requirement: h.crate.ID}
 

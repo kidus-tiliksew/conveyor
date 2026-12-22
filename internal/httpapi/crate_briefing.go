@@ -54,11 +54,13 @@ type crateBriefingStoredView struct {
 }
 
 // crateBriefingState is one observation of a crate for its briefing: the
-// insight state, the briefing document built from it, and the document's
-// fingerprint (component-crates invariants 30 and 31).
+// insight state, the briefing document built from it, the phase the document
+// states for each member, and the document's fingerprint (component-crates
+// invariants 30 and 31).
 type crateBriefingState struct {
 	insight     crateInsightState
 	document    []byte
+	phases      map[string]crateinsight.Phase
 	fingerprint string
 }
 
@@ -67,8 +69,8 @@ func (s *Server) readCrateBriefingState(ctx context.Context, backend crateBacken
 	if err != nil {
 		return crateBriefingState{}, err
 	}
-	document := crateinsight.BriefingDocument(state.inputs, state.actions, state.now)
-	return crateBriefingState{insight: state, document: document, fingerprint: crateinsight.BriefingFingerprintOf(document)}, nil
+	document, phases := crateinsight.BriefingDocumentPhases(state.inputs, state.actions, state.now)
+	return crateBriefingState{insight: state, document: document, phases: phases, fingerprint: crateinsight.BriefingFingerprintOf(document)}, nil
 }
 
 // storedCrateBriefing returns the stored row, or nil when the crate has none.
@@ -262,11 +264,7 @@ func (s *Server) runCrateBriefing(ctx context.Context, backend crateBackend, cra
 		result.outcome = crateBriefingUnconfigured
 		return result, nil
 	}
-	memberIDs := make([]string, len(state.insight.inputs.Members))
-	for i, member := range state.insight.inputs.Members {
-		memberIDs[i] = member.Task.ID
-	}
-	generated, err := s.WorkOrders.Dispatcher.GenerateCrateBriefing(ctx, dispatch.CrateBriefingInput{Document: state.document, MemberIDs: memberIDs})
+	generated, err := s.WorkOrders.Dispatcher.GenerateCrateBriefing(ctx, dispatch.CrateBriefingInput{Document: state.document, MemberPhases: state.phases})
 	if errors.Is(err, dispatch.ErrCrateBriefingUnconfigured) {
 		result.outcome = crateBriefingUnconfigured
 		return result, nil
