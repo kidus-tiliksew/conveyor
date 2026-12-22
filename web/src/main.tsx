@@ -17,6 +17,12 @@ if (typeof crypto.randomUUID !== 'function') {
     ) as ReturnType<typeof crypto.randomUUID>
 }
 
+declare global {
+  interface Window {
+    __conveyorQueryClient?: QueryClient
+  }
+}
+
 const queryClient = new QueryClient({
   defaultOptions: { queries: { staleTime: 5_000, retry: 1, refetchOnWindowFocus: true } },
 })
@@ -25,6 +31,12 @@ queryClient.setQueryDefaults(['workspaces'], workspacesQueryDefaults)
 // outside the shell that set no stale time (component-web-dashboard).
 for (const family of ['caller-identity', 'workspace-members', 'blueprints']) {
   queryClient.setQueryDefaults([family], slowReadQueryDefaults)
+}
+
+// Browser tests read the caches through this hook to prove that a one-time
+// secret never enters them (component-web-dashboard, rule 6). The build drops it.
+if (import.meta.env.DEV) {
+  window.__conveyorQueryClient = queryClient
 }
 
 createRoot(document.getElementById('root')!).render(
