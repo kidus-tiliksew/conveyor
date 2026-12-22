@@ -120,7 +120,16 @@ const review = (action: string, reasonCode: string) => (input: string) => ({
 export const choiceBodies: Record<string, ChoiceBody> = {
   approve: { body: review('approve', defaultReasonCode.approve) },
   redirect: { input: { label: 'Guidance', required: true }, body: review('redirect', defaultReasonCode.redirect) },
-  reject: { input: { label: 'Rejection note', required: false }, body: review('reject', defaultReasonCode.reject) },
+  // Every gate offers the same Reject, but the plan-revision gate accepts only
+  // its own reason code (req-operator-next-action REQ-2).
+  reject: {
+    input: { label: 'Rejection note', required: false },
+    body: (input, _requestId, details) =>
+      review(
+        'reject',
+        details?.gate_kind === 'plan_revision' ? planRevisionReasonCodes.reject : defaultReasonCode.reject,
+      )(input),
+  },
   approve_revision: {
     input: { label: 'Revision direction', required: false },
     body: review('redirect', planRevisionReasonCodes.approve),
