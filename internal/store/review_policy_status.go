@@ -45,6 +45,22 @@ type ReviewPolicyStatusStore interface {
 // writer has since changed.
 var ErrReviewPolicyStatusStale = fmt.Errorf("policy status row changed since it was read")
 
+// NormalizeReviewPolicyStatusAuthor returns row with its author class. The
+// workspace's GitHub App writes every policy status, so a row that has no
+// class, such as one stored before the field existed, gets workspace. Any
+// other class is an error and is never replaced (req-delivery-and-forge
+// AC-3.4; component-git-delivery).
+func NormalizeReviewPolicyStatusAuthor(row core.ReviewPolicyStatus) (core.ReviewPolicyStatus, error) {
+	switch row.ForgeAuthorClass {
+	case "":
+		row.ForgeAuthorClass = core.ForgeAuthorWorkspace
+	case core.ForgeAuthorWorkspace:
+	default:
+		return core.ReviewPolicyStatus{}, fmt.Errorf("policy status of task %s head %s has author class %q, not %s", row.TaskID, row.HeadSHA, row.ForgeAuthorClass, core.ForgeAuthorWorkspace)
+	}
+	return row, nil
+}
+
 // PlanReviewPolicyStatusQueue decides a queue request against the stored row,
 // which is nil when the head has none. It returns the row to write and true,
 // or the stored row and false when nothing changes.
@@ -58,10 +74,13 @@ func PlanReviewPolicyStatusQueue(task core.Task, existing *core.ReviewPolicyStat
 	}
 	now = now.UTC()
 	if existing == nil {
-		row := core.ReviewPolicyStatus{TaskID: task.ID, HeadSHA: head, Desired: desired, State: core.ReviewPolicyStatusQueued, Revision: 1, CreatedAt: now, UpdatedAt: now}
+		row := core.ReviewPolicyStatus{TaskID: task.ID, HeadSHA: head, Desired: desired, State: core.ReviewPolicyStatusQueued, ForgeAuthorClass: core.ForgeAuthorWorkspace, Revision: 1, CreatedAt: now, UpdatedAt: now}
 		return row, true, row.Validate()
 	}
-	row := *existing
+	row, err := NormalizeReviewPolicyStatusAuthor(*existing)
+	if err != nil {
+		return core.ReviewPolicyStatus{}, false, err
+	}
 	if row.Desired == desired {
 		switch row.State {
 		case core.ReviewPolicyStatusQueued, core.ReviewPolicyStatusRetrying:
@@ -86,8 +105,12 @@ func PlanReviewPolicyStatusQueue(task core.Task, existing *core.ReviewPolicyStat
 // PlanReviewPolicyStatusReopen reopens a row for re-evaluation in the
 // transaction of an act that can leave its head short of what it published,
 // a tier raise. A queued or retrying row already has a job whose handler
-// re-reads the requirements, so it is left alone and false is returned.
+// re-reads the requirements, so it is left alone and false is returned. The
+// caller has already refused a row whose stored author class is wrong.
 func PlanReviewPolicyStatusReopen(row core.ReviewPolicyStatus, now time.Time) (core.ReviewPolicyStatus, bool) {
+	if row.ForgeAuthorClass == "" {
+		row.ForgeAuthorClass = core.ForgeAuthorWorkspace
+	}
 	switch row.State {
 	case core.ReviewPolicyStatusQueued, core.ReviewPolicyStatusRetrying:
 		return row, false
@@ -100,8 +123,17 @@ func PlanReviewPolicyStatusReopen(row core.ReviewPolicyStatus, now time.Time) (c
 }
 
 // PrepareReviewPolicyStatusUpdate validates an update against the stored row
-// and stamps its revision and time.
+// and stamps its revision and time. It refuses an author class other than
+// workspace before it stamps anything, and fills an empty one.
 func PrepareReviewPolicyStatusUpdate(current, next core.ReviewPolicyStatus, now time.Time) (core.ReviewPolicyStatus, error) {
+	next, err := NormalizeReviewPolicyStatusAuthor(next)
+	if err != nil {
+		return core.ReviewPolicyStatus{}, err
+	}
+	current, err = NormalizeReviewPolicyStatusAuthor(current)
+	if err != nil {
+		return core.ReviewPolicyStatus{}, err
+	}
 	if next.TaskID != current.TaskID || next.HeadSHA != current.HeadSHA {
 		return core.ReviewPolicyStatus{}, fmt.Errorf("policy status update names another row")
 	}
@@ -185,7 +217,13 @@ func (m *memory) GetReviewPolicyStatus(ctx context.Context, taskID, head string)
 		return core.ReviewPolicyStatus{}, false, err
 	}
 	row, ok := m.reviewPolicyStatuses[key][head]
-	return row, ok, nil
+	if !ok {
+		return core.ReviewPolicyStatus{}, false, nil
+	}
+	if row, err = NormalizeReviewPolicyStatusAuthor(row); err != nil {
+		return core.ReviewPolicyStatus{}, false, err
+	}
+	return row, true, nil
 }
 
 func (m *memory) ListReviewPolicyStatuses(ctx context.Context, taskID string) ([]core.ReviewPolicyStatus, error) {
@@ -197,6 +235,10 @@ func (m *memory) ListReviewPolicyStatuses(ctx context.Context, taskID string) ([
 	}
 	rows := []core.ReviewPolicyStatus{}
 	for _, row := range m.reviewPolicyStatuses[key] {
+		row, err := NormalizeReviewPolicyStatusAuthor(row)
+		if err != nil {
+			return nil, err
+		}
 		rows = append(rows, row)
 	}
 	SortReviewPolicyStatuses(rows)
@@ -236,9 +278,14 @@ func (m *memory) ListOpenReviewPolicyStatuses(ctx context.Context) ([]core.Revie
 			continue
 		}
 		for _, row := range heads {
-			if row.State != core.ReviewPolicyStatusPublished {
-				rows = append(rows, row)
+			if row.State == core.ReviewPolicyStatusPublished {
+				continue
 			}
+			row, err := NormalizeReviewPolicyStatusAuthor(row)
+			if err != nil {
+				return nil, err
+			}
+			rows = append(rows, row)
 		}
 	}
 	SortReviewPolicyStatuses(rows)
@@ -275,6 +322,21 @@ func (m *volatileMemory) QueueReviewPolicyStatus(ctx context.Context, taskID, he
 		return core.ReviewPolicyStatus{}, false, err
 	}
 	return row, true, nil
+}
+
+// checkReviewPolicyStatusAuthorsLocked refuses a raise of an enforcing task
+// that holds a row with a wrong stored author class. The raise calls it
+// before its first write, so a refused raise changes nothing.
+func (m *memory) checkReviewPolicyStatusAuthorsLocked(key memoryScopedKey, task core.Task) error {
+	if !task.SetupContract.Risk.Enforcing() {
+		return nil
+	}
+	for _, row := range m.reviewPolicyStatuses[key] {
+		if _, err := NormalizeReviewPolicyStatusAuthor(row); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // reopenReviewPolicyStatusesLocked reopens every published or failed row of
