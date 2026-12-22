@@ -68,7 +68,7 @@ func Run(t *testing.T, st store.Backend, registrations Registrations) {
 			h := newHarness(t, st, registrations, tc.state)
 			h.faults.arm(tc.fail, tc.committed, 1)
 			h.exhaust(t, "provider refused the dispatch")
-			h.runToDiscard(t, 1, func() bool { return h.parked(t) || tc.fail == bounce && tc.committed && len(h.faults.seen()) > 0 })
+			h.runToDiscard(t, 1)
 			if tc.fail != "" {
 				if seen := h.faults.seen(); len(seen) != 1 || !slices.Equal(seen[0], tc.atFault) {
 					t.Fatalf("steps at the fault=%v, want one fault at %v", seen, tc.atFault)
@@ -80,6 +80,7 @@ func Run(t *testing.T, st store.Backend, registrations Registrations) {
 	}
 	t.Run("DiscardWithAnotherReasonAfterWork", func(t *testing.T) { runOtherReason(t, st, registrations) })
 	t.Run("NewGenerationRecordsItsOwnFailure", func(t *testing.T) { runGenerations(t, st, registrations) })
+	t.Run("RunningRecovery", func(t *testing.T) { runRecovery(t, st, registrations) })
 }
 
 // runOtherReason stops the process whose last attempt recorded the failure and
@@ -95,7 +96,7 @@ func runOtherReason(t *testing.T, st store.Backend, registrations Registrations)
 	want := h.failure(1, "provider refused the dispatch")
 	h.requireSteps(t, expected([]step{record, bounce}, want))
 	h.faults.arm("", false, 0)
-	h.clearReasons()
+	h.clearCalls()
 	// The second process's clock is past the rescue threshold.
 	stop = h.start(t, pastRescue)
 	h.waitDiscarded(t, 1)
@@ -112,17 +113,67 @@ func runOtherReason(t *testing.T, st store.Backend, registrations Registrations)
 func runGenerations(t *testing.T, st store.Backend, registrations Registrations) {
 	h := newHarness(t, st, registrations, core.TaskQueued)
 	h.exhaust(t, "first generation failed")
-	h.runToDiscard(t, 1, func() bool { return h.parked(t) })
+	h.runToDiscard(t, 1)
 	if _, err := taskops.New(st).Perform(h.ctx, h.taskID, taskops.Command{Kind: core.TaskRecover, NextStage: core.StageImplement, ProjectStages: true}); err != nil {
 		t.Fatalf("recover: %v", err)
 	}
 	h.exhaust(t, "second generation failed")
-	h.runToDiscard(t, 2, func() bool { return h.parked(t) })
+	h.runToDiscard(t, 2)
 	want := expected([]step{record, park}, h.failure(1, "first generation failed"))
 	want = append(want, string(core.TaskRecover))
 	want = append(want, expected([]step{record, park}, h.failure(2, "second generation failed"))...)
 	h.requireSteps(t, want)
 	h.requireParked(t)
+}
+
+// runRecovery recovers a running task after its final failure. The recovery
+// alone opens the job's next generation, a worker attempts that one, and the
+// earlier generation neither runs nor parks the task again.
+func runRecovery(t *testing.T, st store.Backend, registrations Registrations) {
+	h := newHarness(t, st, registrations, core.TaskRunning)
+	h.exhaust(t, "first generation failed")
+	h.runToDiscard(t, 1)
+	h.requireParked(t)
+	discarded := h.job(t).Head
+	if _, err := taskops.New(st).Perform(h.ctx, h.taskID, taskops.Command{Kind: core.TaskRecover, NextStage: core.StageImplement, ProjectStages: true}); err != nil {
+		t.Fatalf("recover: %v", err)
+	}
+	if job := h.job(t); job.Generation != 2 || job.Attempt != 0 || job.State != logqueue.StateAvailable {
+		t.Fatalf("job after the recovery: state=%s generation=%d attempt=%d, want available, 2 and 0", job.State, job.Generation, job.Attempt)
+	}
+	h.clearCalls()
+	h.failWith("second generation failed")
+	// A clock that stands still keeps the first attempt's retry from falling due.
+	now := time.Now()
+	stop := h.start(t, func() time.Time { return now })
+	h.wait(t, "the recovered job's first attempt", func() bool { return h.job(t).State == logqueue.StateScheduled })
+	stop()
+	if got, want := h.attemptList(), []string{h.failure(2, "").JobID + " attempt=1"}; !slices.Equal(got, want) {
+		t.Fatalf("handler calls after the recovery=%q, want %q", got, want)
+	}
+	if reasons := h.reasonList(); len(reasons) != 0 {
+		t.Fatalf("discard handler calls after the recovery=%q, want none", reasons)
+	}
+	events, err := st.Log().Read(h.ctx, h.workspace, h.job(t).Stream, discarded, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var kinds []string
+	for _, event := range events {
+		kinds = append(kinds, event.Kind)
+	}
+	// The one claim is the new generation's. Its failed attempt returns the task
+	// to the queue, which asks the running job for a rerun.
+	if want := []string{logqueue.KindEnqueued, logqueue.KindClaimed, logqueue.KindRerunRequested, logqueue.KindFailed}; !slices.Equal(kinds, want) {
+		t.Fatalf("job events after the discard=%q, want %q", kinds, want)
+	}
+	retried := h.failure(2, "second generation failed")
+	retried.JobID, retried.Attempt = "", 1 // A failure that is not final names no job.
+	want := expected([]step{record, bounce, park}, h.failure(1, "first generation failed"))
+	h.requireSteps(t, append(want, string(core.TaskRecover), failureStep(retried), string(core.TaskDispatchFailRetry)))
+	if h.parked(t) {
+		t.Fatal("the recovered task parked again")
+	}
 }
 
 // RunRepair pins start-up repair of a running task whose dispatch job was
@@ -183,6 +234,7 @@ type harness struct {
 	mu       sync.Mutex
 	dispatch string
 	reasons  []string
+	attempts []string
 }
 
 func newHarness(t *testing.T, st store.Backend, registrations Registrations, state core.TaskState) *harness {
@@ -231,14 +283,19 @@ func (h *harness) job(t *testing.T) logqueue.Job {
 // claim is the last attempt, and sets the error that attempt meets.
 func (h *harness) exhaust(t *testing.T, dispatchError string) {
 	t.Helper()
-	h.mu.Lock()
-	h.dispatch = dispatchError
-	h.mu.Unlock()
+	h.failWith(dispatchError)
 	now := time.Now().UTC()
 	if _, err := logqueue.Enqueue(h.ctx, h.st.Log(), h.workspace, h.args().Kind(), h.taskID, h.args(), queue.DispatchTaskMaxAttempts, now); err != nil {
 		t.Fatalf("enqueue: %v", err)
 	}
 	seedAttempts(t, h.ctx, h.st, h.workspace, h.job(t), queue.DispatchTaskMaxAttempts-1, false)
+}
+
+// failWith sets the error that every dispatch meets.
+func (h *harness) failWith(dispatchError string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.dispatch = dispatchError
 }
 
 // start runs one process's queue runtime over the task's workspace.
@@ -253,7 +310,13 @@ func (h *harness) start(t *testing.T, now func() time.Time) func() {
 		return nil, errors.New(h.dispatch)
 	}) {
 		if registration.Kind == h.args().Kind() {
-			discarded := registration.Discarded
+			handle, discarded := registration.Handle, registration.Discarded
+			registration.Handle = func(ctx context.Context, job queue.Job) error {
+				h.mu.Lock()
+				h.attempts = append(h.attempts, fmt.Sprintf("%s attempt=%d", job.ID, job.Attempt))
+				h.mu.Unlock()
+				return handle(ctx, job)
+			}
 			registration.Discarded = func(ctx context.Context, job queue.Job, reason string) error {
 				h.mu.Lock()
 				h.reasons = append(h.reasons, reason)
@@ -284,18 +347,12 @@ func (h *harness) start(t *testing.T, now func() time.Time) func() {
 // of every claim the fixture makes.
 func pastRescue() time.Time { return time.Now().Add(3 * time.Hour) }
 
-// runToDiscard runs one process until handled reports that it can do no more,
-// then the job to its discard. A committed stage.bounce asks the running job
-// for a rerun, which moves the stream past this process's own claim. A later
-// process then rescues the job and finishes any step that is left.
-func (h *harness) runToDiscard(t *testing.T, generation int, handled func() bool) {
+// runToDiscard runs one process until it discards the job, well inside the
+// rescue threshold. A committed stage.bounce asks the running job for a rerun,
+// which moves the stream past this process's own claim and leaves the job its own.
+func (h *harness) runToDiscard(t *testing.T, generation int) {
 	t.Helper()
 	stop := h.start(t, time.Now)
-	h.wait(t, "the first process to handle the failure", handled)
-	stop()
-	if h.job(t).State != logqueue.StateDiscarded {
-		stop = h.start(t, pastRescue)
-	}
 	h.waitDiscarded(t, generation)
 	stop()
 }
@@ -315,10 +372,16 @@ func (h *harness) reasonList() []string {
 	return slices.Clone(h.reasons)
 }
 
-func (h *harness) clearReasons() {
+func (h *harness) attemptList() []string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.reasons = nil
+	return slices.Clone(h.attempts)
+}
+
+func (h *harness) clearCalls() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.reasons, h.attempts = nil, nil
 }
 
 func (h *harness) wait(t *testing.T, what string, done func() bool) {
