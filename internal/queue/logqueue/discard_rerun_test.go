@@ -299,19 +299,24 @@ func TestAnyOtherEventDropsTheDiscard(t *testing.T) {
 		}
 	}
 	for _, movement := range movements {
+		var moved string // The stream's events once the job moved on.
+		move := func(r *discardRun, job Job) {
+			movement.move(r, job)
+			moved = r.kinds()
+		}
 		for _, stage := range []struct {
 			name  string
 			calls int
 			run   func(r *discardRun)
 		}{
-			{"BeforeTheClaim", 0, func(r *discardRun) { moveBefore(r, KindClaimed, movement.move) }},
-			{"BeforeTheFinalWrite", 1, func(r *discardRun) { moveBefore(r, KindDiscarded, movement.move) }},
+			{"BeforeTheClaim", 0, func(r *discardRun) { moveBefore(r, KindClaimed, move) }},
+			{"BeforeTheFinalWrite", 1, func(r *discardRun) { moveBefore(r, KindDiscarded, move) }},
 			{"BeforeTheRetry", 1, func(r *discardRun) {
 				r.discarded = func(int) error { return errors.New("store unavailable") }
 				if err := r.rescue(); err == nil {
 					r.Fatal("rescue reported no failure")
 				}
-				movement.move(r, jobState(r.T, r.log.NotifyingLog, r.stream))
+				move(r, jobState(r.T, r.log.NotifyingLog, r.stream))
 				r.catchUp()
 			}},
 		} {
@@ -321,7 +326,10 @@ func TestAnyOtherEventDropsTheDiscard(t *testing.T) {
 				if err := r.rescue(); err != nil {
 					t.Fatalf("rescue err=%v", err)
 				}
-				kinds, tried := r.kinds(), len(r.log.tried)
+				tried := len(r.log.tried)
+				if kinds := r.kinds(); kinds != moved {
+					t.Fatalf("wrote after the job moved on: kinds=%s, want %s", kinds, moved)
+				}
 				if len(r.ws.discards) != 0 || r.calls != stage.calls {
 					t.Fatalf("retries=%+v discard handler calls=%d, want none and %d", r.ws.discards, r.calls, stage.calls)
 				}
@@ -333,8 +341,8 @@ func TestAnyOtherEventDropsTheDiscard(t *testing.T) {
 					return // The dead worker's claim is still the last, so the next rescue may take it.
 				}
 				r.clock.Advance(loadRetryMax)
-				if err := r.rescue(); err != nil || r.kinds() != kinds || len(r.log.tried) != tried || r.calls != stage.calls {
-					t.Fatalf("a dropped discard acted again: err=%v kinds=%s, want %s", err, r.kinds(), kinds)
+				if err := r.rescue(); err != nil || r.kinds() != moved || len(r.log.tried) != tried || r.calls != stage.calls {
+					t.Fatalf("a dropped discard acted again: err=%v kinds=%s, want %s", err, r.kinds(), moved)
 				}
 			})
 		}
