@@ -578,10 +578,11 @@ func TestSingleStoreClaimRollbackRestoresJobIndexRowIntegration(t *testing.T) {
 	}
 }
 
-// tableIndex is one index of a table: whether it is unique, and its columns
-// in key order.
+// tableIndex is one index of a table: whether it is the primary key, whether
+// it is unique, as a primary key also is, and its columns in key order.
 type tableIndex struct {
 	name    string
+	primary bool
 	unique  bool
 	columns []string
 }
@@ -602,7 +603,8 @@ func schemaIndexes(t *testing.T, table string) []tableIndex {
 			for i := range columns {
 				columns[i] = strings.TrimSpace(columns[i])
 			}
-			out = append(out, tableIndex{name: strings.TrimSpace(match[1] + " " + match[2]), unique: kind == "PRIMARY KEY" || strings.HasPrefix(kind, "UNIQUE"), columns: columns})
+			primary := kind == "PRIMARY KEY"
+			out = append(out, tableIndex{name: strings.TrimSpace(match[1] + " " + match[2]), primary: primary, unique: primary || strings.HasPrefix(kind, "UNIQUE"), columns: columns})
 		}
 		return out
 	}
@@ -610,27 +612,30 @@ func schemaIndexes(t *testing.T, table string) []tableIndex {
 	return nil
 }
 
-// liveIndexes reads a table's indexes from the test database.
+// liveIndexes reads a table's indexes from the test database. The server's
+// constraint type tells a primary key from a unique secondary index.
 func liveIndexes(t *testing.T, ctx context.Context, db *sql.DB, table string) []tableIndex {
 	t.Helper()
 	rows, err := db.QueryContext(ctx, `
-SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME
-FROM information_schema.STATISTICS
-WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?
-ORDER BY INDEX_NAME, SEQ_IN_INDEX`, table)
+SELECT s.INDEX_NAME, COALESCE(c.CONSTRAINT_TYPE, ''), s.NON_UNIQUE, s.COLUMN_NAME
+FROM information_schema.STATISTICS s
+LEFT JOIN information_schema.TABLE_CONSTRAINTS c
+  ON c.TABLE_SCHEMA = s.TABLE_SCHEMA AND c.TABLE_NAME = s.TABLE_NAME AND c.CONSTRAINT_NAME = s.INDEX_NAME
+WHERE s.TABLE_SCHEMA = DATABASE() AND s.TABLE_NAME = ?
+ORDER BY s.INDEX_NAME, s.SEQ_IN_INDEX`, table)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer rows.Close()
 	var out []tableIndex
 	for rows.Next() {
-		var name, column string
+		var name, constraint, column string
 		var nonUnique int
-		if err := rows.Scan(&name, &nonUnique, &column); err != nil {
+		if err := rows.Scan(&name, &constraint, &nonUnique, &column); err != nil {
 			t.Fatal(err)
 		}
 		if len(out) == 0 || out[len(out)-1].name != name {
-			out = append(out, tableIndex{name: name, unique: nonUnique == 0})
+			out = append(out, tableIndex{name: name, primary: constraint == "PRIMARY KEY", unique: nonUnique == 0})
 		}
 		out[len(out)-1].columns = append(out[len(out)-1].columns, column)
 	}
@@ -642,7 +647,8 @@ ORDER BY INDEX_NAME, SEQ_IN_INDEX`, table)
 
 // requireStreamKeys checks that event_log's stream key is an index without
 // uniqueness, that no unique index of event_log implies a unique stream
-// version, and that a stream head row is unique.
+// version, and that a stream head row has the primary key. A unique secondary
+// index on the same columns is not enough.
 func requireStreamKeys(t *testing.T, source string, events, heads []tableIndex) {
 	t.Helper()
 	streamKey, headKey := []string{"workspace_id", "stream_id", "version"}, []string{"workspace_id", "stream_id"}
@@ -659,7 +665,7 @@ func requireStreamKeys(t *testing.T, source string, events, heads []tableIndex) 
 	if !found {
 		t.Fatalf("%s: event_log has no index on %v: %+v", source, streamKey, events)
 	}
-	if !slices.ContainsFunc(heads, func(index tableIndex) bool { return index.unique && slices.Equal(index.columns, headKey) }) {
+	if !slices.ContainsFunc(heads, func(index tableIndex) bool { return index.primary && slices.Equal(index.columns, headKey) }) {
 		t.Fatalf("%s: event_log_streams has no primary key on %v: %+v", source, headKey, heads)
 	}
 }
