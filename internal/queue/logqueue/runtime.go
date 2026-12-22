@@ -553,8 +553,7 @@ func (rt *Runtime) run(ws *workspace, kind string, job Job) {
 		current.State, current.Attempt, current.ClaimedAt, current.ClaimedBy, current.Head = StateRunning, attempt, now, rt.opts.WorkerID, head
 	}
 	rt.mu.Unlock()
-	job.Head = head
-	job.Attempt = attempt
+	job.State, job.Attempt, job.ClaimedAt, job.ClaimedBy, job.Head = StateRunning, attempt, now, rt.opts.WorkerID, head
 
 	handlerErr := reg.Handle(rt.runCtx, queue.Job{
 		WorkspaceID: ws.id, ID: job.ID(), Kind: kind, Attempt: attempt, MaxAttempts: job.MaxAttempts, Args: job.Args,
@@ -618,12 +617,15 @@ func (rt *Runtime) refresh(ws *workspace, stream eventlog.StreamID) {
 		return
 	}
 	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if current, ok := ws.jobs[stream]; ok && current.Head > job.Head {
+		return // The tail folded a later event during the read.
+	}
 	if job.Head > 0 {
 		ws.jobs[stream] = &job
 	} else {
 		delete(ws.jobs, stream)
 	}
-	rt.mu.Unlock()
 }
 
 // Snapshot returns the runtime's view of a workspace's jobs, for tests.
