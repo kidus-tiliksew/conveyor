@@ -11,6 +11,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/queue"
 	"github.com/kidus-tiliksew/conveyor/internal/queue/logqueue"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
+	"github.com/kidus-tiliksew/conveyor/internal/testsupport/dispatchfailurefixture"
 )
 
 // TestLogQueueEnqueuesInsideStoreTransactions: with the store on the log
@@ -142,6 +143,15 @@ func TestLogQueueExhaustedDispatchParksRunningTask(t *testing.T) {
 	if !recorded {
 		t.Fatalf("no dispatch.failed event records the exhausted dispatch: %+v", events)
 	}
+}
+
+// TestLogQueueDispatchRepairRecordsFailureFirst: start-up repair records the
+// exhausted job's failure once and before the state change that parks the task
+// (component-durable-queue rule 9).
+func TestLogQueueDispatchRepairRecordsFailureFirst(t *testing.T) {
+	st, _, _ := newPhase61IntegrationStore(t)
+	t.Cleanup(st.Close)
+	dispatchfailurefixture.RunRepair(t, st, nil)
 }
 
 func appendQueueEvent(t *testing.T, st *Store, workspace string, stream eventlog.StreamID, expected eventlog.Version, kind string, payload map[string]any) {

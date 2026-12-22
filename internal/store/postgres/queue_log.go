@@ -17,6 +17,7 @@ import (
 
 type exhaustedDispatch struct {
 	taskID      string
+	jobID       string
 	stage       core.Stage
 	attempt     int
 	maxAttempts int
@@ -275,7 +276,7 @@ ORDER BY t.created_at, t.id`, workspace)
 			return nil, err
 		}
 		if discarded {
-			out = append(out, exhaustedDispatch{taskID: r.id, stage: r.stage, attempt: job.Attempt, maxAttempts: job.MaxAttempts})
+			out = append(out, exhaustedDispatch{taskID: r.id, jobID: job.ID(), stage: r.stage, attempt: job.Attempt, maxAttempts: job.MaxAttempts})
 		}
 	}
 	return out, nil

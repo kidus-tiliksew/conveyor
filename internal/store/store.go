@@ -216,6 +216,15 @@ type TaskStore interface {
 	// AC-3.1; component-persistence).
 	ListTaskMap(ctx context.Context, query TaskMapQuery) (TaskMap, error)
 	ApplyTaskCommand(ctx context.Context, lease taskops.TaskLease, id string, command taskops.Command) (core.Task, error)
+	// GetDispatchFailure returns the first dispatch.failed event the task's
+	// whole history holds for jobID, the queue job's stream and generation. An
+	// event that names no job never matches (component-durable-queue rule 9).
+	GetDispatchFailure(ctx context.Context, taskID, jobID string) (DispatchFailure, bool, error)
+	// RecordDispatchFailure appends dispatch.failed for failure.JobID, or
+	// appends nothing when the history already holds one, and returns the
+	// recorded failure. The check and the append run under the task-operation
+	// lock, so competing calls for one job leave one event.
+	RecordDispatchFailure(ctx context.Context, taskID string, failure DispatchFailure) (DispatchFailure, error)
 	// AttachTaskBranch remaps Task.Branch under WithTaskSideEffectLock.
 	// Same-name is a no-op. A collision names the other open task id.
 	AttachTaskBranch(ctx context.Context, taskID, branch string) (core.Task, error)

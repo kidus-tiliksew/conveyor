@@ -25,8 +25,11 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/dispatch"
+	"github.com/kidus-tiliksew/conveyor/internal/queue"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/store/backend"
+	"github.com/kidus-tiliksew/conveyor/internal/testsupport/dispatchfailurefixture"
 )
 
 // DEC-39; component-runtime. Both durable selections execute real migrations,
@@ -231,6 +234,25 @@ func TestConveyordDurableStartupIntegration(t *testing.T) {
 			if caller, err := st.GetCallerIdentity(t.Context(), second.ID, "startup"); err != nil || caller.Role != core.WorkspaceRoleOperator {
 				t.Fatalf("second operator binding=%+v err=%v", caller, err)
 			}
+		})
+		if name != "singlestore" {
+			// PostgreSQL runs the same table in the dispatch package, as
+			// TestDispatchFinalFailureIntegration.
+			continue
+		}
+		// component-durable-queue rule 9: the real dispatch handler records a
+		// job's last failure first and once.
+		t.Run(name+"/DispatchFinalFailure", func(t *testing.T) {
+			st, err := backend.Open(store.WithActor(t.Context(), store.SystemActor()), config.Database{Backend: name, URL: database(t)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			dispatchfailurefixture.Run(t, st, func(st store.Store, cfg func(context.Context) (*config.Config, error)) []queue.Registration {
+				dispatcher := dispatch.New(st, &config.Config{}, nil)
+				dispatcher.ConfigProvider = cfg
+				return dispatcher.Registrations(&dispatch.ShutdownMarker{})
+			})
 		})
 	}
 }

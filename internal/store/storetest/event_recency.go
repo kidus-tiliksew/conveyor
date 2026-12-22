@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -43,6 +44,7 @@ func runEventRecency(t *testing.T, x Fixture) {
 	t.Run("recovery refusal reads the newest state change by (at,id)", func(t *testing.T) { runPlanRevisionRefusalRecency(t, x) })
 	t.Run("confirmation activates pending context by (at,id)", func(t *testing.T) { runPendingContextActivationRecency(t, x) })
 	t.Run("ledger lists and verdict status order by (at,id)", func(t *testing.T) { runEventListPositionOrder(t, x) })
+	t.Run("dispatch failure records once per queue job", func(t *testing.T) { runDispatchFailureOnce(t, x) })
 	t.Run("CompactEvents: compact reads leave historical snapshot bodies in the database", func(t *testing.T) { runCompactEventReads(t, x) })
 }
 
@@ -1109,4 +1111,173 @@ func requireSameFold(t *testing.T, name string, full, compact any) {
 	if !reflect.DeepEqual(full, compact) {
 		t.Fatalf("%s differs between the reads:\nfull:    %#v\ncompact: %#v", name, full, compact)
 	}
+}
+
+// dispatchFailureSteps lists a task's dispatch.failed events, by job ID and
+// error, and its state changes, by command, in event order.
+func dispatchFailureSteps(t *testing.T, ctx context.Context, st store.Store, taskID string) []string {
+	t.Helper()
+	steps := []string{}
+	for _, event := range mustEvents(t, ctx, st, taskID) {
+		var payload struct {
+			store.DispatchFailure
+			Command string `json:"command"`
+		}
+		switch event.Kind {
+		case store.DispatchFailedEventKind:
+			requireOK(t, json.Unmarshal(event.Payload, &payload))
+			steps = append(steps, "failed "+payload.JobID+": "+payload.Error)
+		case "task.state_changed":
+			requireOK(t, json.Unmarshal(event.Payload, &payload))
+			steps = append(steps, payload.Command)
+		}
+	}
+	return steps
+}
+
+// runDispatchFailureOnce pins the final dispatch failure evidence: one
+// dispatch.failed for each queue job, whatever its attempt number, with the
+// first recorded error, and before dispatch.fail_final's state change
+// (component-durable-queue rule 9).
+func runDispatchFailureOnce(t *testing.T, x Fixture) {
+	st, ctx := x.Backend, x.Context
+	requireSteps := func(t *testing.T, taskID string, want ...string) {
+		t.Helper()
+		if got := dispatchFailureSteps(t, ctx, st, taskID); !slices.Equal(got, want) {
+			t.Fatalf("steps=%q, want %q", got, want)
+		}
+	}
+	failure := func(jobID, message string) store.DispatchFailure {
+		return store.DispatchFailure{JobID: jobID, Attempt: 6, MaxAttempts: 6, Error: message}
+	}
+	final := func(f store.DispatchFailure) taskops.Command {
+		return taskops.Command{Kind: core.TaskDispatchFailFinal, RecoveryStage: core.StageImplement, ProjectStages: true,
+			FailureMessage: f.Error, Attempt: f.Attempt, MaxAttempts: f.MaxAttempts, FailureJobID: f.JobID}
+	}
+	perform := func(t *testing.T, taskID string, command taskops.Command) {
+		t.Helper()
+		_, err := taskops.New(st).Perform(ctx, taskID, command)
+		requireOK(t, err)
+	}
+	// newTask returns a queued task and the steps its creation recorded.
+	newTask := func(t *testing.T) (string, []string) {
+		t.Helper()
+		task := newAggregateTask(t, x)
+		current, err := st.GetTask(ctx, task.ID)
+		requireOK(t, err)
+		if current.State == core.TaskRunning {
+			perform(t, task.ID, taskops.Command{Kind: core.TaskStageBounce, NextStage: core.StageImplement, ProjectStages: true})
+		}
+		return task.ID, dispatchFailureSteps(t, ctx, st, task.ID)
+	}
+
+	t.Run("competing records leave one failure", func(t *testing.T) {
+		id, before := newTask(t)
+		const writers = 6
+		recorded, errs := make([]store.DispatchFailure, writers), make([]error, writers)
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := range writers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				for range 5 {
+					recorded[i], errs[i] = st.RecordDispatchFailure(ctx, id, failure("job@1", "writer "+string(rune('a'+i))))
+					if !errors.Is(errs[i], store.ErrRetryable) {
+						return
+					}
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+		for i := range writers {
+			requireOK(t, errs[i])
+			if recorded[i] != recorded[0] {
+				t.Fatalf("writer %d saw %+v, writer 0 saw %+v", i, recorded[i], recorded[0])
+			}
+		}
+		requireSteps(t, id, append(before, "failed job@1: "+recorded[0].Error)...)
+	})
+	t.Run("replay keeps the first error and each job has its own", func(t *testing.T) {
+		id, before := newTask(t)
+		if _, found, err := st.GetDispatchFailure(ctx, id, "job@1"); err != nil || found {
+			t.Fatalf("lookup before any failure found=%t err=%v", found, err)
+		}
+		// A failure that names no job belongs to an earlier attempt or release.
+		requireOK(t, st.AppendEvent(ctx, core.Event{TaskID: id, Kind: store.DispatchFailedEventKind, Payload: core.JSONPayload(map[string]any{"attempt": 6, "max_attempts": 6, "error": "unkeyed"})}))
+		first := failure("job@1", "original")
+		for _, message := range []string{"original", "rescued"} {
+			got, err := st.RecordDispatchFailure(ctx, id, failure("job@1", message))
+			requireOK(t, err)
+			if got != first {
+				t.Fatalf("recorded=%+v, want %+v", got, first)
+			}
+		}
+		got, err := st.RecordDispatchFailure(ctx, id, failure("job@2", "second generation"))
+		requireOK(t, err)
+		if got.JobID != "job@2" || got.Error != "second generation" {
+			t.Fatalf("second job recorded=%+v", got)
+		}
+		if got, found, err := st.GetDispatchFailure(ctx, id, "job@1"); err != nil || !found || got != first {
+			t.Fatalf("lookup=%+v found=%t err=%v, want %+v", got, found, err, first)
+		}
+		requireSteps(t, id, append(before, "failed : unkeyed", "failed job@1: original", "failed job@2: second generation")...)
+	})
+	t.Run("lookup returns the first failure by (at,id)", func(t *testing.T) {
+		id, _ := newTask(t)
+		at := seedTime()
+		later, earlier := failure("job@1", "later").Event(id), failure("job@1", "earlier").Event(id)
+		later.ID, later.At = 10, at.Add(time.Second)
+		earlier.ID, earlier.At = 20, at
+		x.SeedEvents(t, ctx, 0, []core.Event{earlier, later})
+		if got, found, err := st.GetDispatchFailure(ctx, id, "job@1"); err != nil || !found || got.Error != "earlier" {
+			t.Fatalf("lookup=%+v found=%t err=%v, want the earlier failure", got, found, err)
+		}
+	})
+	t.Run("the final command records an absent failure before its state change", func(t *testing.T) {
+		id, before := newTask(t)
+		perform(t, id, final(failure("job@1", "repair")))
+		requireSteps(t, id, append(before, "failed job@1: repair", "dispatch.fail_final")...)
+		// The command's own record is the job's failure for later callers.
+		got, err := st.RecordDispatchFailure(ctx, id, failure("job@1", "rescued"))
+		requireOK(t, err)
+		if got.Error != "repair" {
+			t.Fatalf("recorded=%+v, want the command's failure", got)
+		}
+		requireSteps(t, id, append(before, "failed job@1: repair", "dispatch.fail_final")...)
+	})
+	t.Run("the final command repeats no recorded failure", func(t *testing.T) {
+		id, before := newTask(t)
+		_, err := st.RecordDispatchFailure(ctx, id, failure("job@1", "original"))
+		requireOK(t, err)
+		perform(t, id, final(failure("job@1", "another reason")))
+		requireSteps(t, id, append(before, "failed job@1: original", "dispatch.fail_final")...)
+	})
+	t.Run("a command without a job keeps its evidence", func(t *testing.T) {
+		id, before := newTask(t)
+		retry := final(failure("", "attempt failed"))
+		retry.Kind, retry.NextStage, retry.RecoveryStage = core.TaskDispatchFailRetry, core.StageImplement, ""
+		perform(t, id, retry)
+		perform(t, id, final(failure("", "unkeyed")))
+		requireSteps(t, id, append(before, "dispatch.fail_retry", "failed : attempt failed", "failed : unkeyed", "dispatch.fail_final")...)
+		silent, before := newTask(t)
+		perform(t, silent, final(store.DispatchFailure{JobID: "job@1"}))
+		requireSteps(t, silent, append(before, "dispatch.fail_final")...)
+	})
+	t.Run("a refused command records nothing", func(t *testing.T) {
+		id, before := newTask(t)
+		perform(t, id, final(store.DispatchFailure{}))
+		if _, err := taskops.New(st).Perform(ctx, id, final(failure("job@1", "too late"))); err == nil {
+			t.Fatal("a parked task accepted dispatch.fail_final")
+		}
+		if _, err := st.RecordDispatchFailure(ctx, id, failure("", "no job")); err == nil {
+			t.Fatal("a failure without a job was recorded")
+		}
+		if _, err := st.RecordDispatchFailure(ctx, "missing-"+core.NewTaskID(), failure("job@1", "no task")); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("missing task err=%v", err)
+		}
+		requireSteps(t, id, append(before, "dispatch.fail_final")...)
+	})
 }

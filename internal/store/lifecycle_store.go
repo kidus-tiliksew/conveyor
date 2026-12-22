@@ -624,6 +624,112 @@ func TerminalSweepPayload(id, attemptID, sessionID string, from core.WorkOrderSt
 	return core.JSONPayload(payload)
 }
 
+// DispatchFailure is the evidence that one dispatch job failed its last
+// attempt. JobID names the job's stream and generation, so a job enqueued
+// again after recovery has its own failure (component-durable-queue rule 9).
+type DispatchFailure struct {
+	JobID       string `json:"job_id"`
+	Attempt     int    `json:"attempt"`
+	MaxAttempts int    `json:"max_attempts"`
+	Error       string `json:"error"`
+}
+
+// DispatchFailedEventKind is the event kind of a failed dispatch attempt.
+const DispatchFailedEventKind = "dispatch.failed"
+
+// Event is the dispatch.failed event that records f for the task.
+func (f DispatchFailure) Event(taskID string) core.Event {
+	return core.Event{TaskID: taskID, Kind: DispatchFailedEventKind, Payload: core.JSONPayload(f)}
+}
+
+// Validate refuses a failure that names no job, which no lookup could find.
+func (f DispatchFailure) Validate() error {
+	if f.JobID == "" {
+		return fmt.Errorf("dispatch failure requires a queue job id")
+	}
+	return nil
+}
+
+// FirstDispatchFailure returns the earliest failure events record for jobID,
+// by event time and then ID. Every backend decides with it, so an event whose
+// payload names no job, or names one in another shape, matches on none.
+func FirstDispatchFailure(events []core.Event, jobID string) (DispatchFailure, bool) {
+	var first core.Event
+	var recorded DispatchFailure
+	found := false
+	for _, event := range events {
+		if event.Kind != DispatchFailedEventKind || jobID == "" {
+			continue
+		}
+		var failure DispatchFailure
+		if err := json.Unmarshal(event.Payload, &failure); err != nil || failure.JobID != jobID {
+			continue
+		}
+		if !found || event.At.Before(first.At) || event.At.Equal(first.At) && event.ID < first.ID {
+			first, recorded, found = event, failure, true
+		}
+	}
+	return recorded, found
+}
+
+// CommandDispatchFailure returns the event a dispatch.fail_final command must
+// append before its task.state_changed event, or false when it appends none:
+// another command, no failure message, or a failure recorded already holds for
+// its job. recorded is asked only for a command that names its job. A command
+// without a job ID keeps its unkeyed event.
+func CommandDispatchFailure(taskID string, command taskops.Command, recorded func(jobID string) (bool, error)) (core.Event, bool, error) {
+	if command.Kind != core.TaskDispatchFailFinal || command.FailureMessage == "" {
+		return core.Event{}, false, nil
+	}
+	if command.FailureJobID == "" {
+		return UnkeyedDispatchFailedEvent(taskID, command), true, nil
+	}
+	exists, err := recorded(command.FailureJobID)
+	if err != nil || exists {
+		return core.Event{}, false, err
+	}
+	return DispatchFailure{
+		JobID: command.FailureJobID, Attempt: command.Attempt, MaxAttempts: command.MaxAttempts, Error: command.FailureMessage,
+	}.Event(taskID), true, nil
+}
+
+// UnkeyedDispatchFailedEvent is the dispatch.failed event of a command that
+// names no queue job, such as a retry.
+func UnkeyedDispatchFailedEvent(taskID string, command taskops.Command) core.Event {
+	return core.Event{TaskID: taskID, Kind: DispatchFailedEventKind, Payload: core.JSONPayload(map[string]any{
+		"attempt": command.Attempt, "max_attempts": command.MaxAttempts, "error": command.FailureMessage,
+	})}
+}
+
+func (m *memory) GetDispatchFailure(_ context.Context, taskID, jobID string) (DispatchFailure, bool, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if _, ok := m.tasks[taskID]; !ok {
+		return DispatchFailure{}, false, fmt.Errorf("task %s: %w", taskID, ErrNotFound)
+	}
+	failure, found := FirstDispatchFailure(m.events[taskID], jobID)
+	return failure, found, nil
+}
+
+func (m *memory) RecordDispatchFailure(ctx context.Context, taskID string, failure DispatchFailure) (DispatchFailure, error) {
+	if _, err := RequireActor(ctx); err != nil {
+		return DispatchFailure{}, err
+	}
+	if err := failure.Validate(); err != nil {
+		return DispatchFailure{}, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.tasks[taskID]; !ok {
+		return DispatchFailure{}, fmt.Errorf("task %s: %w", taskID, ErrNotFound)
+	}
+	if recorded, found := FirstDispatchFailure(m.events[taskID], failure.JobID); found {
+		return recorded, nil
+	}
+	m.appendEventLocked(ctx, failure.Event(taskID))
+	return failure, nil
+}
+
 func (m *memory) ApplyTaskCommand(ctx context.Context, lease taskops.TaskLease, id string, command taskops.Command) (core.Task, error) {
 	if _, err := RequireActor(ctx); err != nil {
 		return core.Task{}, err
@@ -735,6 +841,14 @@ func (m *memory) applyTaskCommandLocked(ctx context.Context, id string, command 
 		actor := ActorFromContext(ctx)
 		m.cancelTaskWorkOrdersLocked(ctx, id, command.Kind, actor.ID, actor.Role, time.Now().UTC())
 	}
+	// The failure that parks the task precedes its state change
+	// (component-durable-queue rule 9). The memory lookup cannot fail.
+	if failed, due, _ := CommandDispatchFailure(id, command, func(jobID string) (bool, error) {
+		_, exists := FirstDispatchFailure(m.events[id], jobID)
+		return exists, nil
+	}); due {
+		m.appendEventLocked(ctx, failed)
+	}
 	m.appendEventLocked(ctx, core.Event{TaskID: id, Kind: "task.state_changed", Payload: core.JSONPayload(map[string]any{"from": fromState, "to": state, "command": command.Kind})})
 	if planMove != nil {
 		m.appendEventLocked(ctx, *planMove)
@@ -754,10 +868,8 @@ func (m *memory) applyTaskCommandLocked(ctx context.Context, id string, command 
 	if bypass != nil {
 		m.appendEventLocked(ctx, *bypass)
 	}
-	if command.FailureMessage != "" {
-		m.appendEventLocked(ctx, core.Event{TaskID: id, Kind: "dispatch.failed", Payload: core.JSONPayload(map[string]any{
-			"attempt": command.Attempt, "max_attempts": command.MaxAttempts, "error": command.FailureMessage,
-		})})
+	if command.FailureMessage != "" && command.Kind != core.TaskDispatchFailFinal {
+		m.appendEventLocked(ctx, UnkeyedDispatchFailedEvent(id, command))
 	}
 	m.recordDependencyOutcomeLocked(ctx, id, state, time.Now().UTC())
 	if command.ProjectStages {

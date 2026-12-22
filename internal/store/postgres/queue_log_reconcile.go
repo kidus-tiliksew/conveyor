@@ -60,7 +60,7 @@ func (s *Store) ReconcileQueuedTasks(ctx context.Context) (int, error) {
 		_, applyErr := taskops.New(s).Perform(ctx, candidate.taskID, taskops.Command{
 			Kind: core.TaskDispatchFailFinal, RecoveryStage: candidate.stage, ProjectStages: true,
 			FailureMessage: "the queue discarded the dispatch job after its final attempt",
-			Attempt:        candidate.attempt, MaxAttempts: candidate.maxAttempts,
+			Attempt:        candidate.attempt, MaxAttempts: candidate.maxAttempts, FailureJobID: candidate.jobID,
 		})
 		if applyErr != nil {
 			return repaired, applyErr

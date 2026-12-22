@@ -65,9 +65,14 @@ type Command struct {
 	ProjectStages bool
 	// Failure fields let a recovery command persist existing dispatch.failed
 	// evidence in the same transaction as its lifecycle transition.
+	// dispatch.fail_final records it before its task.state_changed event.
 	FailureMessage string
 	Attempt        int
 	MaxAttempts    int
+	// FailureJobID names the queue job whose last attempt failed. With it,
+	// dispatch.fail_final records the failure only when the task's history
+	// holds none for that job (component-durable-queue rule 9).
+	FailureJobID string
 	// PlanState, when set, moves the task's plan state in the same
 	// transaction as the lifecycle transition and appends
 	// task.plan_state_changed with its cause (component-plan-state

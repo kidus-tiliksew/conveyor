@@ -1572,6 +1572,94 @@ func (s *Store) approveAndMaterializeTx(ctx context.Context, tx *sql.Tx, taskID 
 	return children, created, nil
 }
 
+// dispatchFailureClaimKey names the claim row that names the dispatch.failed
+// event of one queue job. The parts are length-framed, so no other workspace,
+// task and job name the same key.
+func dispatchFailureClaimKey(ws, taskID, jobID string) string {
+	return "dispatch-failure:" + strconv.Itoa(len(ws)) + ":" + ws + ":" + strconv.Itoa(len(taskID)) + ":" + taskID + ":" + jobID
+}
+
+// claimedDispatchFailureTx locks the job's failure claim and returns the first
+// failure the task's whole history records for the job. The caller already
+// holds the task-operation lock, and always takes the two in that order. A
+// commit that spans partitions can release the task lock before the
+// predecessor's event is visible (see claimKey), so the read runs only after
+// the event the claim names is visible. A wait that runs out returns
+// store.ErrRetryable and is never read as absence.
+func claimedDispatchFailureTx(ctx context.Context, tx *sql.Tx, taskID, jobID string) (store.DispatchFailure, bool, error) {
+	ws := documentWorkspace(ctx)
+	if _, _, err := awaitClaimedRecord(ctx, tx, dispatchFailureClaimKey(ws, taskID, jobID), ws, taskID); err != nil {
+		return store.DispatchFailure{}, false, err
+	}
+	rows, err := documentRows(ctx, tx, `SELECT id,COALESCE(task_id,''),COALESCE(job_id,''),kind,actor_id,actor_role,payload_json,at FROM events_columnstore WHERE workspace_id=? AND event_shard_key=? AND task_id=event_shard_key AND kind=? ORDER BY at,id`, ws, taskID, store.DispatchFailedEventKind)
+	if err != nil {
+		return store.DispatchFailure{}, false, err
+	}
+	events, err := scanDocumentEvents(rows)
+	if err != nil {
+		return store.DispatchFailure{}, false, err
+	}
+	failure, found := store.FirstDispatchFailure(events, jobID)
+	return failure, found, nil
+}
+
+// appendDispatchFailureTx appends the job's failure event and names it on the
+// claim claimedDispatchFailureTx locked, before any other insert of the
+// transaction, so the event and its name commit or roll back together.
+func appendDispatchFailureTx(ctx context.Context, tx *sql.Tx, taskID, jobID string, event core.Event) error {
+	if err := taskEvent(ctx, tx, event); err != nil {
+		return err
+	}
+	ws := documentWorkspace(ctx)
+	appended, err := lastInsertedRecord(ctx, tx, claimedEventsTable, ws, true)
+	if err != nil {
+		return err
+	}
+	return recordClaimedRecord(ctx, tx, dispatchFailureClaimKey(ws, taskID, jobID), appended)
+}
+
+func (s *Store) GetDispatchFailure(ctx context.Context, taskID, jobID string) (failure store.DispatchFailure, found bool, err error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "GetDispatchFailure")
+	err = s.taskTx(ctx, taskID, func(tx *sql.Tx) error {
+		if _, readErr := getTaskRow(ctx, tx, taskID); readErr != nil {
+			return readErr
+		}
+		var readErr error
+		failure, found, readErr = claimedDispatchFailureTx(ctx, tx, taskID, jobID)
+		return readErr
+	})
+	if err != nil {
+		return store.DispatchFailure{}, false, err
+	}
+	return failure, found, nil
+}
+
+func (s *Store) RecordDispatchFailure(ctx context.Context, taskID string, failure store.DispatchFailure) (store.DispatchFailure, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "RecordDispatchFailure")
+	if err := failure.Validate(); err != nil {
+		return store.DispatchFailure{}, err
+	}
+	recorded := failure
+	err := s.taskTx(ctx, taskID, func(tx *sql.Tx) error {
+		if _, err := getTaskRow(ctx, tx, taskID); err != nil {
+			return err
+		}
+		existing, found, err := claimedDispatchFailureTx(ctx, tx, taskID, failure.JobID)
+		if err != nil {
+			return err
+		}
+		if found {
+			recorded = existing
+			return nil
+		}
+		return appendDispatchFailureTx(ctx, tx, taskID, failure.JobID, failure.Event(taskID))
+	})
+	if err != nil {
+		return store.DispatchFailure{}, err
+	}
+	return recorded, nil
+}
+
 func (s *Store) ApplyTaskCommand(ctx context.Context, lease taskops.TaskLease, id string, command taskops.Command) (core.Task, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ApplyTaskCommand")
 	if command.Kind == core.TaskStartOver {
@@ -1607,6 +1695,15 @@ func (s *Store) applyTaskCommandClaimedTx(ctx context.Context, tx *sql.Tx, id st
 			if err := claimTaskTerminal(ctx, tx, id, command.Kind); err != nil {
 				return err
 			}
+		}
+		// A final failure takes its claim after the task-operation lock and
+		// before the task row, as the terminal claim does.
+		failed, failureDue, err := store.CommandDispatchFailure(id, command, func(jobID string) (bool, error) {
+			_, exists, readErr := claimedDispatchFailureTx(ctx, tx, id, jobID)
+			return exists, readErr
+		})
+		if err != nil {
+			return err
 		}
 		before, err := lockedTaskRow(ctx, tx, id)
 		if err != nil {
@@ -1736,6 +1833,17 @@ func (s *Store) applyTaskCommandClaimedTx(ctx context.Context, tx *sql.Tx, id st
 				return err
 			}
 		}
+		// The failure that parks the task precedes its state change
+		// (component-durable-queue rule 9).
+		if failureDue && command.FailureJobID != "" {
+			if err := appendDispatchFailureTx(ctx, tx, id, command.FailureJobID, failed); err != nil {
+				return err
+			}
+		} else if failureDue {
+			if err := taskEvent(ctx, tx, failed); err != nil {
+				return err
+			}
+		}
 		if err := taskEvent(ctx, tx, core.Event{TaskID: id, Kind: "task.state_changed", Payload: core.JSONPayload(map[string]any{"from": before.State, "to": state, "command": command.Kind})}); err != nil {
 			return err
 		}
@@ -1763,10 +1871,8 @@ func (s *Store) applyTaskCommandClaimedTx(ctx context.Context, tx *sql.Tx, id st
 				return err
 			}
 		}
-		if command.FailureMessage != "" {
-			if err := taskEvent(ctx, tx, core.Event{TaskID: id, Kind: "dispatch.failed", Payload: core.JSONPayload(map[string]any{
-				"attempt": command.Attempt, "max_attempts": command.MaxAttempts, "error": command.FailureMessage,
-			})}); err != nil {
+		if command.FailureMessage != "" && command.Kind != core.TaskDispatchFailFinal {
+			if err := taskEvent(ctx, tx, store.UnkeyedDispatchFailedEvent(id, command)); err != nil {
 				return err
 			}
 		}
