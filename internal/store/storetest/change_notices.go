@@ -2,7 +2,9 @@ package storetest
 
 import (
 	"context"
+	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -126,6 +128,8 @@ func RunChangeNoticeConformance(t *testing.T, x Fixture) {
 		}
 	})
 
+	t.Run("WorkspaceActs", func(t *testing.T) { runWorkspaceActs(t, x) })
+
 	t.Run("PeersOn", func(t *testing.T) {
 		notifies := st.EnablePeers(ctx)
 		if again := st.EnablePeers(ctx); again != notifies {
@@ -172,6 +176,279 @@ func expectQuiet(t *testing.T, s *changes.Subscription, what string) {
 	case n := <-s.C():
 		t.Fatalf("%s raised %+v", what, n)
 	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+// workspaceAct is one proposal or membership act of runWorkspaceActs. The
+// kind is written out, never read from the production list, so a kind that
+// leaves the list fails its row.
+type workspaceAct struct {
+	name, kind string
+	// prepare commits the row's setup. It returns a refused form of the act
+	// and the act itself, which reports the payload members its event states.
+	prepare func(t *testing.T) (refuse func() error, commit func(t *testing.T) map[string]any)
+}
+
+// runWorkspaceActs proves each proposal, confirmation, dismissal, and
+// membership act commits one task-less event of its kind and wakes a
+// workspace subscriber once, and that a refused act does neither (DEC-226;
+// component-persistence, Change notices). Each row subscribes only after its
+// setup committed. A local commit publishes before its write returns and
+// replays nothing to a new subscriber, so no row waits for silence.
+func runWorkspaceActs(t *testing.T, x Fixture) {
+	st, ws := x.Backend, x.Workspace
+	if x.WorkspaceEvents == nil {
+		t.Fatal("conformance fixture must provide WorkspaceEvents for the workspace act cases")
+	}
+	docs := store.WithActor(x.Context, store.Actor{ID: requirementConformanceActor, Role: core.ActorHuman})
+	owner, _ := bootstrapOwner(t, x)
+
+	// Each document's title is its content's heading, so no confirmation
+	// renames it, and it carries the ID, because a title is unique.
+	requirementVersion := func(id, statement string) core.RequirementVersion {
+		version := authorityRequirementVersion(statement)
+		version.Content = strings.Replace(version.Content, "# Authority", "# Authority "+id, 1)
+		version.RequirementID, version.Origin = id, core.RequirementOriginOperator
+		return version
+	}
+	createRequirement := func(t *testing.T, id string, confirm bool) {
+		t.Helper()
+		_, created, err := st.CreateRequirement(docs, core.Requirement{ID: id, Title: "Authority " + id}, requirementVersion(id, "First."))
+		requireOK(t, err)
+		if confirm {
+			_, _, err = st.ConfirmRequirementVersion(docs, id, created.Version)
+			requireOK(t, err)
+		}
+	}
+	designVersion := func(id, suffix string) core.SystemDesignVersion {
+		return core.SystemDesignVersion{DocumentID: id, Content: designContent(id) + suffix, Origin: core.SystemDesignOriginOperator}
+	}
+	createDesign := func(t *testing.T, id string, confirm bool) {
+		t.Helper()
+		_, created, err := st.CreateSystemDesign(docs, core.SystemDesign{ID: id, Title: "Queue authority " + id, Category: "Component design"}, designVersion(id, ""))
+		requireOK(t, err)
+		if confirm {
+			_, _, err = st.ConfirmSystemDesignVersion(docs, id, created.Version)
+			requireOK(t, err)
+		}
+	}
+	decision := func(id, statement string) core.Decision {
+		return core.Decision{ID: id, Statement: statement, Context: "Notice fixture.", AlternativesRejected: "None.", Origin: core.DecisionOriginOperator}
+	}
+	proposeDecision := func(t *testing.T, id string) {
+		t.Helper()
+		_, err := st.ProposeDecision(docs, decision(id, "Notice decision."))
+		requireOK(t, err)
+	}
+	// newMember provisions an account with no assignment or invitation, bound
+	// to role unless role is empty.
+	newMember := func(t *testing.T, email string, role core.WorkspaceRole) core.IdentityUser {
+		t.Helper()
+		user, err := st.ProvisionIdentityUser(owner, email, "Notice Member")
+		requireOK(t, err)
+		if role != "" {
+			_, err = st.GrantWorkspaceRole(owner, user.Email, ws, role)
+			requireOK(t, err)
+		}
+		return user
+	}
+	requireRole := func(t *testing.T, user core.IdentityUser, want core.WorkspaceRole) {
+		t.Helper()
+		caller, err := st.GetCallerIdentity(owner, user.ID, ws)
+		if want == "" {
+			if !errors.Is(err, store.ErrNotFound) {
+				t.Fatalf("member still bound: role=%q err=%v", caller.Role, err)
+			}
+			return
+		}
+		requireOK(t, err)
+		if caller.Role != want {
+			t.Fatalf("role=%q want=%q", caller.Role, want)
+		}
+	}
+	grant := func(email string, before, after core.WorkspaceRole) func(*testing.T) (func() error, func(*testing.T) map[string]any) {
+		return func(t *testing.T) (func() error, func(*testing.T) map[string]any) {
+			user := newMember(t, email, before)
+			requireRole(t, user, before)
+			return func() error {
+					_, err := st.GrantWorkspaceRole(owner, user.Email, ws, "invalid-role")
+					return err
+				}, func(t *testing.T) map[string]any {
+					_, err := st.GrantWorkspaceRole(owner, user.Email, ws, after)
+					requireOK(t, err)
+					requireRole(t, user, after)
+					return map[string]any{"email": user.Email, "role": after, "invitation": false}
+				}
+		}
+	}
+
+	acts := []workspaceAct{
+		{"RPropose", "requirement.version_proposed", func(t *testing.T) (func() error, func(*testing.T) map[string]any) {
+			const id = "req-notice-propose"
+			createRequirement(t, id, true)
+			return func() error {
+					_, err := st.ProposeRequirementVersion(docs, requirementVersion("req-notice-missing", "Second."))
+					return err
+				}, func(t *testing.T) map[string]any {
+					proposed, err := st.ProposeRequirementVersion(docs, requirementVersion(id, "Second."))
+					requireOK(t, err)
+					return map[string]any{"requirement_id": id, "version": proposed.Version}
+				}
+		}},
+		{"RConfirm", "requirement.version_confirmed", func(t *testing.T) (func() error, func(*testing.T) map[string]any) {
+			const id = "req-notice-confirm"
+			createRequirement(t, id, false)
+			return func() error { _, _, err := st.ConfirmRequirementVersion(docs, id, 99); return err }, func(t *testing.T) map[string]any {
+				_, _, err := st.ConfirmRequirementVersion(docs, id, 1)
+				requireOK(t, err)
+				return map[string]any{"requirement_id": id, "version": 1}
+			}
+		}},
+		{"RDismiss", "requirement.version_dismissed", func(t *testing.T) (func() error, func(*testing.T) map[string]any) {
+			const id = "req-notice-dismiss"
+			createRequirement(t, id, true)
+			_, err := st.ProposeRequirementVersion(docs, requirementVersion(id, "Second."))
+			requireOK(t, err)
+			return func() error { _, _, err := st.DismissRequirementVersion(docs, id, 99); return err }, func(t *testing.T) map[string]any {
+				document, _, err := st.DismissRequirementVersion(docs, id, 2)
+				requireOK(t, err)
+				if document.Archived || document.CurrentVersion != 1 {
+					t.Fatalf("dismissed revision changed the document: archived=%t current=%d", document.Archived, document.CurrentVersion)
+				}
+				return map[string]any{"requirement_id": id, "version": 2}
+			}
+		}},
+		{"SPropose", "system_design.version_proposed", func(t *testing.T) (func() error, func(*testing.T) map[string]any) {
+			const id = "component-notice-propose"
+			createDesign(t, id, true)
+			return func() error {
+					_, err := st.ProposeSystemDesignVersion(docs, designVersion("component-notice-missing", "\n\nRevised."))
+					return err
+				}, func(t *testing.T) map[string]any {
+					proposed, err := st.ProposeSystemDesignVersion(docs, designVersion(id, "\n\nRevised."))
+					requireOK(t, err)
+					return map[string]any{"document_id": id, "version": proposed.Version}
+				}
+		}},
+		{"SConfirm", "system_design.version_confirmed", func(t *testing.T) (func() error, func(*testing.T) map[string]any) {
+			const id = "component-notice-confirm"
+			createDesign(t, id, false)
+			return func() error { _, _, err := st.ConfirmSystemDesignVersion(docs, id, 99); return err }, func(t *testing.T) map[string]any {
+				_, _, err := st.ConfirmSystemDesignVersion(docs, id, 1)
+				requireOK(t, err)
+				return map[string]any{"document_id": id, "version": 1}
+			}
+		}},
+		{"SDismiss", "system_design.version_dismissed", func(t *testing.T) (func() error, func(*testing.T) map[string]any) {
+			const id = "component-notice-dismiss"
+			createDesign(t, id, true)
+			_, err := st.ProposeSystemDesignVersion(docs, designVersion(id, "\n\nRevised."))
+			requireOK(t, err)
+			return func() error { _, _, err := st.DismissSystemDesignVersion(docs, id, 99); return err }, func(t *testing.T) map[string]any {
+				document, _, err := st.DismissSystemDesignVersion(docs, id, 2)
+				requireOK(t, err)
+				if document.Archived || document.CurrentVersion != 1 {
+					t.Fatalf("dismissed revision changed the document: archived=%t current=%d", document.Archived, document.CurrentVersion)
+				}
+				return map[string]any{"document_id": id, "version": 2}
+			}
+		}},
+		{"DPropose", "decision.proposed", func(*testing.T) (func() error, func(*testing.T) map[string]any) {
+			const id = "DEC-9001"
+			return func() error { _, err := st.ProposeDecision(docs, decision(id, " ")); return err }, func(t *testing.T) map[string]any {
+				proposeDecision(t, id)
+				return map[string]any{"decision_id": id}
+			}
+		}},
+		{"DConfirm", "decision.confirmed", func(t *testing.T) (func() error, func(*testing.T) map[string]any) {
+			const id = "DEC-9002"
+			proposeDecision(t, id)
+			return func() error { _, err := st.ConfirmDecision(docs, "DEC-9999"); return err }, func(t *testing.T) map[string]any {
+				_, err := st.ConfirmDecision(docs, id)
+				requireOK(t, err)
+				return map[string]any{"decision_id": id}
+			}
+		}},
+		{"DDismiss", "decision.dismissed", func(t *testing.T) (func() error, func(*testing.T) map[string]any) {
+			const id = "DEC-9003"
+			proposeDecision(t, id)
+			return func() error { _, err := st.DismissDecision(docs, "DEC-9999"); return err }, func(t *testing.T) map[string]any {
+				_, err := st.DismissDecision(docs, id)
+				requireOK(t, err)
+				return map[string]any{"decision_id": id}
+			}
+		}},
+		{"Grant", "workspace.membership_granted", grant("notice-grant@example.test", "", core.WorkspaceRoleViewer)},
+		// A role change writes the same kind as a first grant.
+		{"Change", "workspace.membership_granted", grant("notice-change@example.test", core.WorkspaceRoleViewer, core.WorkspaceRoleExecutor)},
+		{"Revoke", "workspace.membership_revoked", func(t *testing.T) (func() error, func(*testing.T) map[string]any) {
+			user := newMember(t, "notice-revoke@example.test", core.WorkspaceRoleViewer)
+			requireRole(t, user, core.WorkspaceRoleViewer)
+			return func() error { return st.RevokeWorkspaceRole(owner, "missing-user", ws) }, func(t *testing.T) map[string]any {
+				requireOK(t, st.RevokeWorkspaceRole(owner, user.ID, ws))
+				requireRole(t, user, "")
+				return map[string]any{"user_id": user.ID}
+			}
+		}},
+	}
+	for _, act := range acts {
+		t.Run(act.name, func(t *testing.T) {
+			ledger := func() []core.Event {
+				t.Helper()
+				events, err := x.WorkspaceEvents(x.Context, "")
+				requireOK(t, err)
+				return events
+			}
+			refuse, commit := act.prepare(t)
+			notices := st.Changes().Subscribe(ws, changes.Workspace)
+			defer notices.Close()
+
+			before := ledger()
+			if err := refuse(); err == nil {
+				t.Fatal("refused act was accepted")
+			}
+			if added := addedEvents(before, ledger()); len(added) != 0 {
+				t.Fatalf("refused act wrote %s", eventKinds(added))
+			}
+			expectNoneQueued(t, notices, "refused act")
+
+			want := commit(t)
+			if n := awaitNotice(t, notices, "workspace notice after "+act.kind); n.Kind != changes.Workspace || n.Workspace != ws || n.TaskID != "" {
+				t.Fatalf("workspace notice=%+v", n)
+			}
+			added := addedEvents(before, ledger())
+			if len(added) != 1 || added[0].Kind != act.kind || added[0].TaskID != "" {
+				t.Fatalf("act wrote %s, want one %s", eventKinds(added), act.kind)
+			}
+			requirePayload(t, added[0], want)
+			expectNoneQueued(t, notices, "second delivery")
+		})
+	}
+}
+
+// addedEvents returns the events of after whose IDs before does not hold.
+func addedEvents(before, after []core.Event) []core.Event {
+	known := make(map[int64]bool, len(before))
+	for _, event := range before {
+		known[event.ID] = true
+	}
+	var added []core.Event
+	for _, event := range after {
+		if !known[event.ID] {
+			added = append(added, event)
+		}
+	}
+	return added
+}
+
+// expectNoneQueued requires an empty channel without waiting: a local commit
+// has published before its write returned.
+func expectNoneQueued(t *testing.T, s *changes.Subscription, what string) {
+	t.Helper()
+	select {
+	case n := <-s.C():
+		t.Fatalf("%s raised %+v", what, n)
+	default:
 	}
 }
 

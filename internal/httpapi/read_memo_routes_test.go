@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -301,6 +302,140 @@ func TestMemoInboxReturnsPrivateMutableResults(t *testing.T) {
 	}
 	if len(f.counted.calls) != 0 {
 		t.Fatalf("warm shared inbox reads: %v", f.counted.calls)
+	}
+}
+
+// newMemoInboxActsFixture binds the memo fixture's store reads, writes, and
+// membership checks to one volatile backend, because store.NewMemory has no
+// memberships. The fixture context is the workspace owner, an operator.
+func newMemoInboxActsFixture(t *testing.T) (*activityConditionalFixture, store.Backend) {
+	t.Helper()
+	const token = "memo-inbox-owner"
+	f := newMemoRouteFixture(t)
+	backend := store.NewVolatileBackend()
+	t.Cleanup(backend.Close)
+	f.base, f.counted.Store, f.server.Memberships = backend, backend, backend
+	if _, err := backend.BootstrapWorkspaceConfig(f.ctx, &config.Config{Workspace: "demo"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := backend.BootstrapIdentity(f.ctx, config.FirstOperatorIdentity{OrganizationName: "Memo", Email: "owner@example.test", DisplayName: "Owner"}, token); err != nil {
+		t.Fatal(err)
+	}
+	owner, err := backend.VerifyPersonalAccessToken(f.ctx, token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.ctx = store.WithCredential(f.ctx, core.AuthenticatedCredential{ID: "owner", OwnerUserID: owner.ID, Kind: core.CredentialUser, Scope: core.CredentialScopeOperator})
+	f.ctx = store.WithActor(f.ctx, store.Actor{ID: store.UserActorID(owner.ID), Role: core.ActorUser})
+	if _, err := backend.GrantWorkspaceRole(f.ctx, owner.Email, "demo", core.WorkspaceRoleOperator); err != nil {
+		t.Fatal(err)
+	}
+	return f, backend
+}
+
+// TestMemoInboxWorkspaceActs proves the store's own change notice drops the
+// cached Inbox: after a proposal is confirmed, or another member's role is
+// revoked, the same reader's next read builds again while the clock stands
+// still (DEC-226; component-next-action invariant 58).
+func TestMemoInboxWorkspaceActs(t *testing.T) {
+	const decisionID = "DEC-1"
+	for _, tc := range []struct {
+		name string
+		// prepare commits the act's setup and returns the act.
+		prepare func(t *testing.T, ctx context.Context, backend store.Backend) func() error
+		// proposals counts the listed decision proposals before and after.
+		before, after int
+	}{
+		{"DConfirm", func(t *testing.T, ctx context.Context, backend store.Backend) func() error {
+			if _, err := backend.ProposeDecision(ctx, core.Decision{ID: decisionID, Statement: "Memo decision.", Context: "Memo fixture.", AlternativesRejected: "None.", Origin: core.DecisionOriginOperator}); err != nil {
+				t.Fatal(err)
+			}
+			return func() error {
+				_, err := backend.ConfirmDecision(ctx, decisionID)
+				return err
+			}
+		}, 1, 0},
+		{"Revoke", func(t *testing.T, ctx context.Context, backend store.Backend) func() error {
+			member, err := backend.ProvisionIdentityUser(ctx, "member@example.test", "Member")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := backend.GrantWorkspaceRole(ctx, member.Email, "demo", core.WorkspaceRoleViewer); err != nil {
+				t.Fatal(err)
+			}
+			return func() error { return backend.RevokeWorkspaceRole(ctx, member.ID, "demo") }
+		}, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, backend := newMemoInboxActsFixture(t)
+			f.task("memo-act", core.TaskQueued)
+			act := tc.prepare(t, f.ctx, backend)
+			memo := f.server.readMemo
+			memo.subscribe(backend.Changes())
+			t.Cleanup(func() {
+				for _, sub := range memo.notices {
+					sub.Close()
+				}
+			})
+			opts, err := f.server.nextActionOptionsFor(f.ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			scope := func() string {
+				t.Helper()
+				_, _, key, err := f.server.memoReadScope(f.ctx, "inbox", []any{"", store.TaskFilter{}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return key
+			}
+			// read returns the Inbox and the store reads that it made.
+			read := func(proposals int) ([]inboxItem, map[string]int) {
+				t.Helper()
+				f.counted.reset()
+				items, err := f.server.readInbox(f.ctx, opts, "", store.TaskFilter{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				tasks, listed := 0, 0
+				for _, item := range items {
+					if item.Task != nil && item.Task.ID == "memo-act" {
+						tasks++
+					}
+					if item.Proposal != nil {
+						listed++
+					}
+				}
+				if tasks != 1 || listed != proposals {
+					t.Fatalf("inbox tasks=%d proposals=%d, want 1 and %d", tasks, listed, proposals)
+				}
+				return items, f.counted.reset()
+			}
+
+			key := scope()
+			cold, calls := read(tc.before)
+			if calls["ReadActivityInputs"] != 1 || calls["ReadActivityValidation"] != 0 {
+				t.Fatalf("cold reads: %v", calls)
+			}
+			warm, calls := read(tc.before)
+			if len(calls) != 0 || !reflect.DeepEqual(warm, cold) {
+				t.Fatalf("warm reads: %v", calls)
+			}
+			generation := memo.generation
+			if err := act(); err != nil {
+				t.Fatal(err)
+			}
+			_, calls = read(tc.after)
+			if calls["ReadActivityInputs"] != 1 || calls["ReadActivityValidation"] != 0 {
+				t.Fatalf("reads after the act: %v", calls)
+			}
+			if memo.generation == generation {
+				t.Fatal("the act's notice did not advance the memo generation")
+			}
+			if scope() != key {
+				t.Fatal("the act changed the reader's memo scope")
+			}
+		})
 	}
 }
 
