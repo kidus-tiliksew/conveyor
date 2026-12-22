@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -379,5 +381,398 @@ func TestRepairJobIndexRebuildsStaleRowsIntegration(t *testing.T) {
 	assertIndexMatchesFold(t, ctx, pool, log, ws)
 	if repaired, err := log.RepairJobIndex(ctx, ws); err != nil || repaired != 0 {
 		t.Fatalf("second repair=%d err=%v, want 0", repaired, err)
+	}
+}
+
+// The rows an append locks, by table: the workspace position first, then the
+// stream head. The job index row is written after both.
+const (
+	logPositionRow = "event_log_positions"
+	logHeadRow     = "event_log_streams"
+	logIndexRow    = "event_log_job_index"
+)
+
+// logLockPhase bounds each wait of the lock tests. A wait polls the server's
+// own view of the state it needs, so elapsed time never decides an outcome.
+const logLockPhase = 5 * time.Second
+
+// claimFixture is one committed, available job at stream version 1, and the
+// claim that moves it to version 2. Its times are whole microseconds in UTC.
+type claimFixture struct {
+	pool      *pgxpool.Pool
+	log       *pglog.Store
+	ws        string
+	stream    eventlog.StreamID
+	claimedAt time.Time
+}
+
+func newClaimFixture(t *testing.T, pool *pgxpool.Pool) *claimFixture {
+	t.Helper()
+	enqueuedAt := time.Date(2026, 11, 1, 12, 0, 0, 123456000, time.UTC)
+	f := &claimFixture{pool: pool, log: pglog.New(pool), ws: "claim-" + core.NewTaskID(), stream: jobindex.StreamFor("demo", "k"), claimedAt: enqueuedAt.Add(time.Minute)}
+	enqueued := f.event(t, jobindex.KindEnqueued, jobindex.EnqueuedPayload{Kind: "demo", Key: "k", Args: json.RawMessage(`{"key":"k"}`), MaxAttempts: 3}, enqueuedAt)
+	if head, err := f.log.Append(t.Context(), f.ws, f.stream, eventlog.ExpectNew, enqueued); err != nil || head != 1 {
+		t.Fatalf("seed the job: head=%d err=%v", head, err)
+	}
+	return f
+}
+
+func (f *claimFixture) event(t *testing.T, kind string, payload any, at time.Time) []eventlog.NewEvent {
+	t.Helper()
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return []eventlog.NewEvent{{Kind: kind, ActorID: "test", ActorRole: "system", Payload: raw, At: at}}
+}
+
+func (f *claimFixture) claim(t *testing.T) []eventlog.NewEvent {
+	t.Helper()
+	return f.event(t, jobindex.KindClaimed, jobindex.ClaimedPayload{Attempt: 1, Worker: "w", ClaimedAt: f.claimedAt}, f.claimedAt)
+}
+
+// logSession is one pinned connection. Its backend PID names it in
+// pg_stat_activity and pg_blocking_pids.
+type logSession struct {
+	name string
+	conn *pgx.Conn
+	pid  uint32
+}
+
+// logStep is one statement, or one append, that a session runs in its open
+// transaction and that can wait for a row lock. value and err are set before
+// done closes.
+type logStep struct {
+	session *logSession
+	what    string
+	done    chan struct{}
+	value   int64
+	err     error
+}
+
+func (s *logStep) finished() bool {
+	select {
+	case <-s.done:
+		return true
+	default:
+		return false
+	}
+}
+
+// logLockFixture runs one append against sessions that hold or probe the
+// rows it locks.
+type logLockFixture struct {
+	*claimFixture
+	ctx      context.Context
+	observer *logSession
+	steps    []*logStep
+}
+
+func newLogLockFixture(t *testing.T, pool *pgxpool.Pool) *logLockFixture {
+	t.Helper()
+	// t.Context ends before cleanups run, which would cancel the sessions'
+	// transactions before the cleanup below joins them.
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	f := &logLockFixture{claimFixture: newClaimFixture(t, pool), ctx: ctx}
+	// Registered before any session, so it runs after every session closed.
+	t.Cleanup(cancel)
+	f.observer = f.session(t, "observer")
+	return f
+}
+
+// session opens a connection outside the pool, whose size depends on the
+// machine. Its cleanup joins the session's steps and closes the connection,
+// which rolls back its open transaction.
+func (f *logLockFixture) session(t *testing.T, name string) *logSession {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(f.ctx, logLockPhase)
+	defer cancel()
+	conn, err := pgx.ConnectConfig(ctx, f.pool.Config().ConnConfig.Copy())
+	if err != nil {
+		t.Fatalf("connect the %s session: %v", name, err)
+	}
+	s := &logSession{name: name, conn: conn, pid: conn.PgConn().PID()}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), logLockPhase)
+		defer cancel()
+		for _, step := range f.steps {
+			if step.session != s || step.finished() {
+				continue
+			}
+			// Closing the socket ends the statement that still waits.
+			_ = s.conn.PgConn().Conn().Close()
+			select {
+			case <-step.done:
+			case <-ctx.Done():
+				t.Errorf("%s did not stop: %s", s.name, step.what)
+				return
+			}
+		}
+		_ = s.conn.Close(ctx)
+	})
+	return s
+}
+
+func (f *logLockFixture) begin(t *testing.T, s *logSession) pgx.Tx {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(f.ctx, logLockPhase)
+	defer cancel()
+	tx, err := s.conn.Begin(ctx)
+	if err != nil {
+		t.Fatalf("%s: begin: %v", s.name, err)
+	}
+	return tx
+}
+
+func (f *logLockFixture) start(s *logSession, what string, run func() (int64, error)) *logStep {
+	step := &logStep{session: s, what: what, done: make(chan struct{})}
+	f.steps = append(f.steps, step)
+	go func() {
+		defer close(step.done)
+		step.value, step.err = run()
+	}()
+	return step
+}
+
+// lock selects one existing row by its whole primary key, for update.
+func (f *logLockFixture) lock(s *logSession, tx pgx.Tx, table string) *logStep {
+	query, args := `SELECT version FROM `+table+` WHERE workspace_id = $1 AND stream_id = $2 FOR UPDATE`, []any{f.ws, string(f.stream)}
+	if table == logPositionRow {
+		query, args = `SELECT position FROM `+table+` WHERE workspace_id = $1 FOR UPDATE`, []any{f.ws}
+	}
+	return f.start(s, "lock the "+table+" row", func() (int64, error) {
+		var value int64
+		err := tx.QueryRow(f.ctx, query, args...).Scan(&value)
+		return value, err
+	})
+}
+
+// observe reads which backends block s and the statement s runs.
+func (f *logLockFixture) observe(ctx context.Context, s *logSession) (blockers []int32, statement string, err error) {
+	err = f.observer.conn.QueryRow(ctx, `SELECT pg_blocking_pids(pid), COALESCE(query, '') FROM pg_stat_activity WHERE pid = $1::integer`, int64(s.pid)).Scan(&blockers, &statement)
+	return blockers, statement, err
+}
+
+// await polls until ready reports true for what the server shows of step's
+// session. It fails when the phase ends first.
+func (f *logLockFixture) await(t *testing.T, step *logStep, phase string, ready func(blockers []int32, statement string) bool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(f.ctx, logLockPhase)
+	defer cancel()
+	ticker := time.NewTicker(2 * time.Millisecond)
+	defer ticker.Stop()
+	var blockers []int32
+	var statement string
+	for {
+		seen, text, err := f.observe(ctx, step.session)
+		if err == nil {
+			blockers, statement = seen, text
+			if ready(blockers, statement) {
+				return
+			}
+		} else if ctx.Err() == nil {
+			t.Fatalf("%s: observe %s: %v", phase, step.session.name, err)
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("%s: not reached for %s stream %s: %s (pid %d) %s, finished=%v; last seen blocked by %v in %q",
+				phase, f.ws, f.stream, step.session.name, step.session.pid, step.what, step.finished(), blockers, statement)
+		case <-ticker.C:
+		}
+	}
+}
+
+// requireBlocked waits until the server shows step's session waiting in a
+// statement on table for blocker's session, and for no other session.
+func (f *logLockFixture) requireBlocked(t *testing.T, phase string, step *logStep, blocker *logSession, table string) {
+	t.Helper()
+	f.await(t, step, phase, func(blockers []int32, statement string) bool {
+		if step.finished() {
+			t.Fatalf("%s: %s (pid %d) did not wait for %s (pid %d) on %s: %s finished with %d, %v",
+				phase, step.session.name, step.session.pid, blocker.name, blocker.pid, table, step.what, step.value, step.err)
+		}
+		return slices.Equal(blockers, []int32{int32(blocker.pid)}) && strings.Contains(statement, table)
+	})
+}
+
+// requireDone waits for step's own result.
+func (f *logLockFixture) requireDone(t *testing.T, phase string, step *logStep) int64 {
+	t.Helper()
+	f.await(t, step, phase, func([]int32, string) bool { return step.finished() })
+	if step.err != nil {
+		t.Fatalf("%s: %s: %s: %v", phase, step.session.name, step.what, step.err)
+	}
+	return step.value
+}
+
+// requireFree locks table's row in a probe session while the append waits,
+// which proves that the append does not hold it, and rolls the probe back.
+func (f *logLockFixture) requireFree(t *testing.T, phase string, table string, waiting *logStep) {
+	t.Helper()
+	probe := f.session(t, "probe of "+table)
+	tx := f.begin(t, probe)
+	step := f.lock(probe, tx, table)
+	f.await(t, step, phase, func(blockers []int32, _ string) bool {
+		if !step.finished() && len(blockers) > 0 {
+			t.Fatalf("%s: the %s row is already locked: %s (pid %d) waits for pids %v, and %s is pid %d",
+				phase, table, probe.name, probe.pid, blockers, waiting.session.name, waiting.session.pid)
+		}
+		return step.finished()
+	})
+	if step.err != nil {
+		t.Fatalf("%s: %s: %v", phase, step.what, step.err)
+	}
+	f.rollback(t, probe, tx)
+	if waiting.finished() {
+		t.Fatalf("%s: %s finished with %d, %v while the row it needs was held", phase, waiting.what, waiting.value, waiting.err)
+	}
+}
+
+func (f *logLockFixture) rollback(t *testing.T, s *logSession, tx pgx.Tx) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(f.ctx, logLockPhase)
+	defer cancel()
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatalf("%s: rollback: %v", s.name, err)
+	}
+}
+
+// TestAppendLockOrderIntegration: an append locks the workspace position row,
+// then the stream head row, then writes the job index row, and holds both
+// locks until its caller commits (component-durable-queue, rule 4). Each case
+// holds one of the two rows and asks PostgreSQL which session waits for which.
+func TestAppendLockOrderIntegration(t *testing.T) {
+	pool, _ := isolatedPool(t, "append_lock_order", nil)
+	if err := pglog.EnsureSchema(t.Context(), pool); err != nil {
+		t.Fatal(err)
+	}
+	for _, held := range []string{logPositionRow, logHeadRow} {
+		t.Run("holding_"+held, func(t *testing.T) {
+			f := newLogLockFixture(t, pool)
+			holder, appender := f.session(t, "holder"), f.session(t, "appender")
+			positionProbe, headProbe := f.session(t, "position probe"), f.session(t, "head probe")
+			holderTx, appendTx := f.begin(t, holder), f.begin(t, appender)
+			positionTx, headTx := f.begin(t, positionProbe), f.begin(t, headProbe)
+
+			f.requireDone(t, "hold the "+held+" row", f.lock(holder, holderTx, held))
+			claim := f.claim(t)
+			appending := f.start(appender, "append the claim at head 1", func() (int64, error) {
+				head, err := f.log.Append(pglog.WithTx(f.ctx, appendTx), f.ws, f.stream, 1, claim)
+				return int64(head), err
+			})
+			f.requireBlocked(t, "the append waits for the held row", appending, holder, held)
+
+			var position *logStep
+			if held == logPositionRow {
+				f.requireFree(t, "the append does not lock the stream head before the position", logHeadRow, appending)
+			} else {
+				f.requireFree(t, "the append does not touch the job index before it holds the stream head", logIndexRow, appending)
+				position = f.lock(positionProbe, positionTx, logPositionRow)
+				f.requireBlocked(t, "the append already holds the position", position, appender, logPositionRow)
+			}
+
+			f.rollback(t, holder, holderTx)
+			if head := f.requireDone(t, "the append finishes once the row is free", appending); head != 2 {
+				t.Fatalf("append returned head %d, want 2", head)
+			}
+			if position == nil {
+				position = f.lock(positionProbe, positionTx, logPositionRow)
+			}
+			head := f.lock(headProbe, headTx, logHeadRow)
+			f.requireBlocked(t, "the append holds the position until its caller commits", position, appender, logPositionRow)
+			f.requireBlocked(t, "the append holds the stream head until its caller commits", head, appender, logHeadRow)
+
+			ctx, cancel := context.WithTimeout(f.ctx, logLockPhase)
+			defer cancel()
+			if err := appendTx.Commit(ctx); err != nil {
+				t.Fatalf("commit the append: %v", err)
+			}
+			if got := f.requireDone(t, "the commit frees the position", position); got != 2 {
+				t.Fatalf("position after commit=%d, want 2", got)
+			}
+			if got := f.requireDone(t, "the commit frees the stream head", head); got != 2 {
+				t.Fatalf("stream head row after commit=%d, want 2", got)
+			}
+			f.rollback(t, positionProbe, positionTx)
+			f.rollback(t, headProbe, headTx)
+			if got, err := f.log.Head(ctx, f.ws, f.stream); err != nil || got != 2 {
+				t.Fatalf("durable head=%d err=%v, want 2", got, err)
+			}
+		})
+	}
+}
+
+// TestClaimRollbackRestoresJobIndexRowIntegration: a claim inside a caller's
+// transaction changes an existing index row there, a rollback restores the
+// whole old row with the old history and head, and a commit leaves the row of
+// a full fold (component-durable-queue, step 6).
+func TestClaimRollbackRestoresJobIndexRowIntegration(t *testing.T) {
+	pool, _ := isolatedPool(t, "claim_rollback", nil)
+	if err := pglog.EnsureSchema(t.Context(), pool); err != nil {
+		t.Fatal(err)
+	}
+	f := newClaimFixture(t, pool)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	stored := func() (eventlog.Version, jobindex.Row, []eventlog.Event) {
+		t.Helper()
+		head, err := f.log.Head(ctx, f.ws, f.stream)
+		if err != nil {
+			t.Fatal(err)
+		}
+		row, ok, err := f.log.JobIndexRow(ctx, f.ws, f.stream)
+		if err != nil || !ok {
+			t.Fatalf("index row present=%v err=%v", ok, err)
+		}
+		events, err := f.log.Read(ctx, f.ws, f.stream, 0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return head, row, events
+	}
+	// claimInTx appends the claim and checks what its own transaction reads.
+	claimInTx := func() pgx.Tx {
+		t.Helper()
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
+		inside := pglog.WithTx(ctx, tx)
+		if head, err := f.log.Append(inside, f.ws, f.stream, 1, f.claim(t)); err != nil || head != 2 {
+			t.Fatalf("claim inside the transaction: head=%d err=%v", head, err)
+		}
+		row, ok, err := f.log.JobIndexRow(inside, f.ws, f.stream)
+		if err != nil || !ok || row.State != jobindex.StateRunning || row.Version != 2 || !row.ClaimedAt.Equal(f.claimedAt) {
+			t.Fatalf("row inside the transaction=%+v present=%v err=%v, want running at version 2 claimed at %v", row, ok, err, f.claimedAt)
+		}
+		return tx
+	}
+
+	oldHead, oldRow, oldEvents := stored()
+	if oldHead != 1 || oldRow.State != jobindex.StateAvailable || oldRow.Version != 1 || len(oldEvents) != 1 {
+		t.Fatalf("seeded head=%d row=%+v events=%d", oldHead, oldRow, len(oldEvents))
+	}
+	if err := claimInTx().Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	head, row, events := stored()
+	if !sameIndexRow(row, oldRow) {
+		t.Fatalf("index row survived the rollback: %+v, want %+v", row, oldRow)
+	}
+	if head != oldHead || !reflect.DeepEqual(events, oldEvents) {
+		t.Fatalf("after rollback head=%d events=%+v, want head %d events %+v", head, events, oldHead, oldEvents)
+	}
+
+	if err := claimInTx().Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	head, row, events = stored()
+	job, err := jobindex.Fold(f.ws, f.stream, events)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := jobindex.RowOf(job); head != 2 || len(events) != 2 || !sameIndexRow(row, want) || row.State != jobindex.StateRunning {
+		t.Fatalf("after commit head=%d events=%d row=%+v, full fold=%+v", head, len(events), row, want)
 	}
 }
