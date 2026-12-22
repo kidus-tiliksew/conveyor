@@ -406,7 +406,9 @@ test('a member sees the roster read-only, with no management controls', async ({
 })
 
 test('a token secret is shown once, is never re-rendered, and the token can be revoked', async ({ page }) => {
-  const secret = 'cv_pat_pat_abc123_supersecretvalue'
+  const secret = `cv_pat_${crypto.randomUUID()}`
+  const refusal = 'Conveyor refused the second token.'
+  let issueRequests = 0
   const tokens: Array<{
     id: string
     user_id: string
@@ -443,6 +445,8 @@ test('a token secret is shown once, is never re-rendered, and the token can be r
     if (path === '/v1/workspaces') return route.fulfill({ json: [{ id: 'demo', name: 'Demo' }] })
     if (path === '/v1/tokens' && request.method() === 'GET') return route.fulfill({ json: tokens })
     if (path === '/v1/tokens' && request.method() === 'POST') {
+      issueRequests += 1
+      if (issueRequests > 1) return route.fulfill({ status: 422, json: { error: 'token_refused', message: refusal } })
       const body = request.postDataJSON() as { label: string }
       const created = {
         id: 'pat_new',
@@ -490,6 +494,57 @@ test('a token secret is shown once, is never re-rendered, and the token can be r
   await expect(deploymentDialog).toHaveCount(0)
   expect(deleteRequests).toEqual(['pat_deployment'])
 
+  // Reads both caches through the dev server's browser cache hook, and both
+  // browser storage areas. JSON drops an Error's message and stack, so the
+  // replacer spells them out (component-web-dashboard, rule 6).
+  const readCaches = () =>
+    page.evaluate(() => {
+      type Entry = { state: { status: string }; options: { mutationKey?: unknown; scope?: unknown; meta?: unknown } }
+      type Client = {
+        getQueryCache(): { getAll(): Array<Entry & { queryKey: unknown }> }
+        getMutationCache(): { getAll(): Array<Entry & { mutationId: number }> }
+      }
+      const client = (window as unknown as { __conveyorQueryClient?: Client }).__conveyorQueryClient
+      const text = (value: unknown) =>
+        JSON.stringify(value, (_key, item) =>
+          item instanceof Error ? { ...item, name: item.name, message: item.message, stack: item.stack } : item,
+        ) ?? ''
+      const queries = client?.getQueryCache().getAll() ?? []
+      const mutations = client?.getMutationCache().getAll() ?? []
+      return {
+        hook: client !== undefined,
+        queries: queries.length,
+        mutations: mutations.length,
+        issues: mutations
+          .filter((item) => text(item.options.mutationKey) === '["issue-personal-access-token"]')
+          .map((item) => ({ id: item.mutationId, status: item.state.status })),
+        contents: {
+          'query keys': text(queries.map((item) => item.queryKey)),
+          'query state and data': text(queries.map((item) => item.state)),
+          'mutation keys': text(mutations.map((item) => item.options.mutationKey)),
+          'mutation state, data and variables': text(mutations.map((item) => item.state)),
+          'mutation scope and meta': text(mutations.map((item) => [item.options.scope, item.options.meta])),
+          localStorage: text(Object.entries(localStorage)),
+          sessionStorage: text(Object.entries(sessionStorage)),
+        },
+      }
+    })
+  // Reads once and never polls: a poll could wait until a leaked value is gone.
+  const expectNoSecret = async (moment: string, issues: Array<{ id: number; status: string }>) => {
+    const caches = await readCaches()
+    expect(caches.hook, `${moment}: the browser cache hook exists`).toBe(true)
+    expect(caches.queries, `${moment}: the query cache holds entries`).toBeGreaterThan(0)
+    expect(caches.mutations, `${moment}: the mutation cache holds entries`).toBeGreaterThan(0)
+    expect(caches.issues, `${moment}: the mutation cache holds each issue`).toEqual(issues)
+    for (const [place, content] of Object.entries(caches.contents))
+      expect(content.includes(secret), `${moment}: ${place} must not hold the token value`).toBe(false)
+  }
+
+  const before = await readCaches()
+  expect(before.hook, 'the browser cache hook exists').toBe(true)
+  expect(before.queries, 'the query cache holds entries').toBeGreaterThan(0)
+  expect(before.issues).toEqual([])
+
   await card.getByLabel('Token name').fill('Release runner')
   await card.getByRole('button', { name: 'Create token' }).click()
 
@@ -497,9 +552,41 @@ test('a token secret is shown once, is never re-rendered, and the token can be r
   await expect(page.getByText(secret)).toBeVisible()
   await expect(page.getByRole('button', { name: 'Copy token' })).toBeVisible()
 
+  // The issue settles only after its token list invalidation.
+  await expect
+    .poll(async () => (await readCaches()).issues.map((item) => item.status), { message: 'the issue settles' })
+    .toEqual(['success'])
+  const [issued] = (await readCaches()).issues
+  await expectNoSecret('while the value shows', [issued])
+
+  // A refused second issue shows its error and leaves the first value alone.
+  await card.getByLabel('Token name').fill('Second runner')
+  await card.getByRole('button', { name: 'Create token' }).click()
+  await expect
+    .poll(async () => (await readCaches()).issues.map((item) => item.status), { message: 'the second issue settles' })
+    .toEqual(['success', 'error'])
+  const refused = (await readCaches()).issues[1]
+  expect(refused.id).not.toBe(issued.id)
+  await expect(card.getByText(refusal)).toBeVisible()
+  await expect(page.getByText(secret), 'the first value stays after a refusal').toBeVisible()
+  await expect(page.getByRole('button', { name: 'Copy token' })).toBeVisible()
+  await expectNoSecret('after the refused second issue', [issued, refused])
+
   await page.getByRole('button', { name: 'Done' }).click()
   await expect(page.getByText(secret)).toHaveCount(0)
   await expect(page.getByText('Release runner')).toBeVisible()
+  await expectNoSecret('after Done', [issued, refused])
+
+  // Leaving inside the app keeps the query client, which a reload replaces.
+  const navigation = page.getByRole('navigation', { name: 'Primary' })
+  await navigation.getByRole('link', { name: 'Tasks', exact: true }).click()
+  await expect(page).toHaveURL(/\/w\/demo\/$/)
+  await expect(page.locator('[data-settings-row]')).toHaveCount(0)
+  await expectNoSecret('after leaving Settings', [issued, refused])
+  await navigation.getByRole('link', { name: 'Settings', exact: true }).click()
+  await openSettingsRow(page, 'Access tokens')
+  await expect(page.getByText('Release runner')).toBeVisible()
+  await expect(page.getByText(secret)).toHaveCount(0)
 
   // A reload proves the value was never persisted anywhere the surface reads.
   await page.reload()

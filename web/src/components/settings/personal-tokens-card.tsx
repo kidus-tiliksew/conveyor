@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { KeyRound, Plus } from 'lucide-react'
-import { useState } from 'react'
+import { useLayoutEffect, useRef, useState } from 'react'
 import { fetchPersonalAccessTokens, issuePersonalAccessToken, revokePersonalAccessToken } from '../../lib/api'
 import { errorMessage } from '../../lib/errors'
 import { fullTime } from '../../lib/utils'
@@ -21,9 +21,11 @@ const deploymentRevokeConfirmation = 'REVOKE DEPLOYMENT CREDENTIAL'
 /**
  * The signed-in person's own access tokens.
  *
- * A freshly issued value lives in component state and nowhere else: it is never
- * written to a query cache, never stored, and no listing response carries it,
- * so leaving this screen is the same as losing it.
+ * A freshly issued value lives in component state and nowhere else: the issue
+ * mutation stores it here and resolves with no value, so neither the query
+ * cache nor the mutation cache holds it. It is never stored, and no listing
+ * response carries it, so leaving this screen is the same as losing it
+ * (component-web-dashboard, rule 6).
  */
 export function PersonalTokensCard({ defaultOpen = false }: { defaultOpen?: boolean }) {
   const queryClient = useQueryClient()
@@ -36,10 +38,22 @@ export function PersonalTokensCard({ defaultOpen = false }: { defaultOpen?: bool
     queryKey: ['personal-access-tokens'],
     queryFn: () => fetchPersonalAccessTokens(),
   })
+  // The mutation cache keeps this mutation, and so its reference to this card,
+  // after the card unmounts. A response that arrives by then is dropped.
+  const live = useRef(false)
+  useLayoutEffect(() => {
+    live.current = true
+    return () => {
+      live.current = false
+    }
+  }, [])
   const issue = useMutation({
-    mutationFn: () => issuePersonalAccessToken(label.trim()),
-    onSuccess: async (created) => {
-      setIssuedValue(created.value)
+    mutationKey: ['issue-personal-access-token'],
+    mutationFn: async (): Promise<void> => {
+      const created = await issuePersonalAccessToken(label.trim())
+      if (live.current) setIssuedValue(created.value)
+    },
+    onSuccess: async () => {
       setLabel('')
       await queryClient.invalidateQueries({ queryKey: ['personal-access-tokens'] })
     },
