@@ -549,6 +549,7 @@ test('bands render in server order with the decision detail the server states', 
 
 test('a choice sends one request as stated, refetches the inbox and the badge, and the item leaves', async ({
   page,
+  context,
 }) => {
   const fixture = decisionsFixture()
   const harness = await serve(page, fixture, (_request, path) => {
@@ -599,6 +600,65 @@ test('a choice sends one request as stated, refetches the inbox and the badge, a
   await expect(page.getByRole('region', { name: 'Next action' })).toContainText(
     'An agent is implementing the approved plan.',
   )
+
+  // Reject posts to one route at every gate, and its reason code follows the
+  // gate that the next action states (req-operator-next-action REQ-2).
+  for (const row of [
+    { gate: 'plan_revision', id: 'T-revision', reasonCode: 'plan-revision-rejected', note: 'Stop revision' },
+    { gate: 'plan_approval', id: 'T-approval', reasonCode: 'rejected', note: 'Stop approval' },
+  ]) {
+    const rejectPage = await context.newPage()
+    try {
+      await installBoundedDetail(rejectPage)
+      const title = `Reject at ${row.gate}`
+      const path = `/v1/tasks/${row.id}/review`
+      const nextAction = {
+        kind: row.gate,
+        label: title,
+        actor: 'operator',
+        judgment: true,
+        summary: 'The plan waits.',
+        deadline: soon,
+      }
+      const rejectFixture = decisionsFixture()
+      rejectFixture.items[0] = { band: 'decisions', task: task(row.id, title), next_action: nextAction, deadline: soon }
+      rejectFixture.actions[row.id] = {
+        ...nextAction,
+        choices: [choice('reject', 'Reject', path)],
+        details: { gate_kind: row.gate },
+      }
+      // Any write removes the item, so a wrong path fails on the path check below.
+      const rejectHarness = await serve(rejectPage, rejectFixture, () => {
+        rejectFixture.items = rejectFixture.items.filter((item) => item.task?.id !== row.id)
+        rejectFixture.operatorDecisions = 2
+        return undefined
+      })
+      await rejectPage.goto('/w/demo/inbox')
+      const badge = rejectPage.getByRole('navigation', { name: 'Primary' }).getByRole('link', { name: /Inbox/ })
+      await expect(badge.getByText('3', { exact: true })).toBeVisible()
+      await expect(decisionRows(rejectPage)).toHaveCount(3)
+      const detail = decisionDetail(rejectPage)
+      await expect(detail.locator('[data-detail-title]')).toHaveText(title)
+      const reads = rejectHarness.inboxRequests.length
+
+      await detail.locator('[data-choice="reject"]').click()
+      await detail.getByRole('textbox', { name: 'Rejection note' }).fill(`  ${row.note}  `)
+      // The composer's own button repeats the choice's label.
+      await detail.locator('button:not([data-choice])').getByText('Reject', { exact: true }).click()
+      await expect(decisionRows(rejectPage)).toHaveCount(2)
+      await expect(detail.locator('[data-detail-title]')).toHaveText('Alpha agent question')
+      await expect(badge.getByText('2', { exact: true })).toBeVisible()
+      expect(rejectHarness.inboxRequests.length).toBeGreaterThan(reads)
+
+      expect(rejectHarness.posts).toHaveLength(1)
+      const [sent] = rejectHarness.posts
+      expect(sent.method()).toBe('POST')
+      expect(new URL(sent.url()).pathname).toBe(path)
+      expect(sent.postDataJSON()).toEqual({ action: 'reject', reason_code: row.reasonCode, comment: row.note })
+    } finally {
+      await rejectPage.close()
+    }
+  }
 })
 
 const longDecision =
