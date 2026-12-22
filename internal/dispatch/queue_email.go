@@ -10,12 +10,15 @@ import (
 
 	"github.com/kidus-tiliksew/conveyor/internal/mailer"
 	"github.com/kidus-tiliksew/conveyor/internal/queue"
+	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
 
 // The email_send worker sends one queued email through the process's one
 // sender (req-outbound-email AC-3.1; component-email-delivery invariant 8;
 // DEC-160(2)). Its outcomes:
 //
+//   - the arguments name another workspace than the queue's: one log line,
+//     then complete with no recipient check and no send, mail disabled or not;
 //   - mail disabled: one log line, then complete with no send;
 //   - the recipient check refuses: one log line, then complete with no send;
 //   - the recipient check cannot read: a transient failure;
@@ -64,12 +67,17 @@ func (w *emailSendWorker) logf(format string, args ...any) {
 // Work handles one email_send job. The workspace comes from the runtime
 // envelope, never from the arguments.
 func (w *emailSendWorker) Work(ctx context.Context, job queue.Job) error {
+	args, err := queue.DecodeArgs[queue.EmailSendArgs](job)
+	if err == nil && !queue.ArgsWorkspaceMatches(job, args.WorkspaceID) {
+		w.logf("email not sent: the job data names another workspace, so the email job completes with no send. %s recipient_domain=%s", foreignJobNames(job, args.WorkspaceID), recipientDomain(args.To))
+		return nil
+	}
+	ctx = store.WithWorkspace(ctx, job.WorkspaceID)
 	sender := w.dispatcher.MailSender
 	if sender == nil {
 		w.logf("email not sent: mail delivery is disabled, so the email job completes with no send. workspace=%s", job.WorkspaceID)
 		return nil
 	}
-	args, err := queue.DecodeArgs[queue.EmailSendArgs](job)
 	if err != nil || args.IdempotencyKey == "" {
 		return w.failed(job, emailUnknown, emailUnknown, errEmailJobInvalid)
 	}
