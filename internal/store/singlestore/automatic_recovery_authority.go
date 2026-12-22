@@ -146,55 +146,19 @@ func citedDecisionsTx(ctx context.Context, tx *sql.Tx, ws string, ids []string) 
 	if len(ids) == 0 {
 		return out, nil
 	}
-	read := func(where string, args ...any) error {
-		rows, err := documentRows(ctx, tx, `SELECT `+citedDecisionColumns+` FROM decisions d WHERE d.workspace_id=? AND `+where+` FOR UPDATE`, append([]any{ws}, args...)...)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		found, err := collectCitedDecisions(rows)
-		if err != nil {
-			return err
-		}
-		for id, decision := range found {
-			out[id] = decision
-		}
-		return nil
-	}
+	const lock = ` FOR UPDATE`
 	cited := append([]string(nil), ids...)
 	sort.Strings(cited)
 	for _, id := range cited {
-		if err := read(`d.id=?`, id); err != nil {
+		if err := readCitedDecisions(ctx, tx, ws, lock, out, `d.id=?`, id); err != nil {
 			return nil, err
 		}
 	}
-	if err := read(`d.supersedes IN (`+taskMapMarks(len(cited))+`)`, taskMapArgs(cited)...); err != nil {
+	if err := readCitedDecisions(ctx, tx, ws, lock, out, `d.supersedes IN (`+taskMapMarks(len(cited))+`)`, taskMapArgs(cited)...); err != nil {
 		return nil, err
 	}
-	// ends holds the last decision reached on each cited decision's chain.
-	ends := cited
-	for replacements := 0; replacements < nextaction.MaxDecisionReplacements; replacements++ {
-		var next, missing []string
-		for _, id := range ends {
-			successor := out[id].SupersededBy
-			if successor == "" {
-				continue
-			}
-			next = append(next, successor)
-			if _, ok := out[successor]; !ok {
-				missing = append(missing, successor)
-			}
-		}
-		if len(next) == 0 {
-			break
-		}
-		if len(missing) > 0 {
-			sort.Strings(missing)
-			if err := read(`d.id IN (`+taskMapMarks(len(missing))+`)`, taskMapArgs(missing)...); err != nil {
-				return nil, err
-			}
-		}
-		ends = next
+	if err := followCitedDecisions(ctx, tx, ws, lock, out, cited); err != nil {
+		return nil, err
 	}
 	return out, nil
 }

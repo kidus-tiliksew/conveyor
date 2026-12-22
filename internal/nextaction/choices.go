@@ -172,9 +172,9 @@ const decisionTier = "decision"
 
 // MaxDecisionReplacements is the most replacements followed from a cited
 // decision to the confirmed decision that answers it. Every store read and
-// the shared answer use this one limit, because SingleStore stops a recursive
-// read by depth. The decision at the limit answers the citation only when it
-// is confirmed and nothing replaced it (DEC-199).
+// the shared answer use this one limit, so a cycle ends everywhere alike. The
+// decision at the limit answers the citation only when it is confirmed and
+// nothing replaced it (DEC-199).
 const MaxDecisionReplacements = 64
 
 // CitedAuthorityFacts is what one read found for the cited items: each

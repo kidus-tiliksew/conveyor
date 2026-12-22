@@ -72,7 +72,8 @@ type decisionQuerier interface {
 }
 
 func (s *Store) ListCitedDecisions(ctx context.Context, ids []string) (map[string]core.Decision, error) {
-	return citedDecisions(dbmetrics.WithReadLabel(ctx, "ListCitedDecisions"), s.boundary, ids)
+	ctx = dbmetrics.WithReadLabel(ctx, "ListCitedDecisions")
+	return citedDecisions(ctx, s.boundary, ids)
 }
 
 // citedDecisions runs the one cited-decision statement on the pool for a page

@@ -2,8 +2,12 @@ package singlestore
 
 import (
 	"context"
+	"maps"
+	"slices"
+	"sort"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/eventlog/s2log"
 	"github.com/kidus-tiliksew/conveyor/internal/nextaction"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/store/dbmetrics"
@@ -64,39 +68,72 @@ func collectDocumentMetadata(rows detailRows) (store.DocumentMetadataSet, error)
 // citedDecisionColumns are the fields of one cited-decision row.
 const citedDecisionColumns = `d.id,d.statement,d.status,d.origin,COALESCE(d.origin_session_id,''),COALESCE(d.origin_task_id,''),COALESCE(d.supersedes,''),COALESCE(d.superseded_by,''),d.created_at`
 
-// citedDecisionsSQL selects, for the requested decisions, each one and the
-// decisions that replaced it in turn, and at depth zero the decisions proposed
-// to replace it. SingleStore's recursive part takes UNION ALL and removes no
-// duplicates, so recursion stops at the shared depth limit and a cycle ends
-// there too; a row that two chains share is returned for each. Every join is
-// on the shard key (DEC-199).
-func citedDecisionsSQL(marks string) string {
-	return `WITH RECURSIVE chain(workspace_id,id,superseded_by,depth) AS (
-	SELECT workspace_id,id,superseded_by,0 FROM decisions WHERE workspace_id=? AND id IN (` + marks + `)
-	UNION ALL
-	SELECT d.workspace_id,d.id,d.superseded_by,c.depth+1 FROM chain c
-	JOIN decisions d ON d.workspace_id=c.workspace_id AND d.id=c.superseded_by WHERE c.depth<?
-)
-SELECT ` + citedDecisionColumns + `
-FROM chain c JOIN decisions d ON d.workspace_id=c.workspace_id AND (d.id=c.id OR (c.depth=0 AND d.status='proposed' AND d.supersedes=c.id))`
-}
-
 func (s *Store) ListCitedDecisions(ctx context.Context, ids []string) (map[string]core.Decision, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ListCitedDecisions")
+	out := map[string]core.Decision{}
 	if len(ids) == 0 {
-		return map[string]core.Decision{}, nil
+		return out, nil
 	}
 	ws, err := workspace(ctx)
 	if err != nil {
 		return nil, err
 	}
-	args := append([]any{ws}, taskMapArgs(ids)...)
-	rows, err := documentRows(ctx, s.db, citedDecisionsSQL(taskMapMarks(len(ids))), append(args, nextaction.MaxDecisionReplacements)...)
-	if err != nil {
+	marks := taskMapMarks(len(ids))
+	if err = readCitedDecisions(ctx, s.db, ws, "", out, `(d.id IN (`+marks+`) OR (d.status='proposed' AND d.supersedes IN (`+marks+`)))`, append(taskMapArgs(ids), taskMapArgs(ids)...)...); err != nil {
 		return nil, err
 	}
+	if err = followCitedDecisions(ctx, s.db, ws, "", out, ids); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// readCitedDecisions adds the decision rows that where selects to out. lock is
+// empty for a page read and FOR UPDATE for the order clock's transaction.
+func readCitedDecisions(ctx context.Context, db s2log.Executor, ws, lock string, out map[string]core.Decision, where string, args ...any) error {
+	rows, err := documentRows(ctx, db, `SELECT `+citedDecisionColumns+` FROM decisions d WHERE d.workspace_id=? AND `+where+lock, append([]any{ws}, args...)...)
+	if err != nil {
+		return err
+	}
 	defer rows.Close()
-	return collectCitedDecisions(rows)
+	found, err := collectCitedDecisions(rows)
+	if err != nil {
+		return err
+	}
+	maps.Copy(out, found)
+	return nil
+}
+
+// followCitedDecisions reads the decisions that replaced the cited ones, one
+// step at a time, with one set query for every chain still open. It stops at
+// the shared limit, so a cycle ends there too. SingleStore fails a recursive
+// query at that depth (error 2741), so no statement here recurses (DEC-199).
+func followCitedDecisions(ctx context.Context, db s2log.Executor, ws, lock string, out map[string]core.Decision, cited []string) error {
+	ends := cited
+	for range nextaction.MaxDecisionReplacements {
+		var next, missing []string
+		for _, id := range ends {
+			successor := out[id].SupersededBy
+			if successor == "" || slices.Contains(next, successor) {
+				continue
+			}
+			next = append(next, successor)
+			if _, ok := out[successor]; !ok {
+				missing = append(missing, successor)
+			}
+		}
+		if len(next) == 0 {
+			return nil
+		}
+		if len(missing) > 0 {
+			sort.Strings(missing)
+			if err := readCitedDecisions(ctx, db, ws, lock, out, `d.id IN (`+taskMapMarks(len(missing))+`)`, taskMapArgs(missing)...); err != nil {
+				return err
+			}
+		}
+		ends = next
+	}
+	return nil
 }
 
 func collectCitedDecisions(rows detailRows) (map[string]core.Decision, error) {

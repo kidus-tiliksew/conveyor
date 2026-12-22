@@ -88,8 +88,9 @@ func TestTaskDetailReadsSelectBoundedRowsIntegration(t *testing.T) {
 }
 
 // TestCitedDecisionsBatch observes the cited-decision read at the driver: one
-// statement for several cited decisions and their chains, no result with a
-// failed row, and an end to a cycle that only raw SQL can record (DEC-199).
+// set statement for each step of the longest chain, however many decisions are
+// cited, no result with a failed row, and an end to a cycle that only raw SQL
+// can record (DEC-199).
 func TestCitedDecisionsBatch(t *testing.T) {
 	st := integrationStore(t)
 	workspaceID := "cited-decisions-" + strings.ToLower(core.NewTaskID())
@@ -112,14 +113,18 @@ func TestCitedDecisionsBatch(t *testing.T) {
 	db := sql.OpenDB(recordingConnector{Connector: connector, recorder: recorder})
 	t.Cleanup(func() { _ = db.Close() })
 	recorded := &Store{db: db, log: s2log.New(db)}
-	recorder.start()
-	decisions, err := recorded.ListCitedDecisions(ctx, roots)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rows, _ := recorder.totals()
-	if queries, _ := recorder.stop(); len(queries) != 1 || rows != 12 || len(decisions) != 12 {
-		t.Fatalf("read issued %d statements for %d rows and %d decisions, want 1 for 12: %q", len(queries), rows, len(decisions), queries)
+	// Each cited decision was replaced twice, so its chain has three steps:
+	// the cited decision with its proposal, and each replacement.
+	var decisions map[string]core.Decision
+	for _, cited := range [][]string{roots[:1], roots} {
+		recorder.start()
+		if decisions, err = recorded.ListCitedDecisions(ctx, cited); err != nil {
+			t.Fatal(err)
+		}
+		rows, _ := recorder.totals()
+		if queries, _ := recorder.stop(); len(queries) != 3 || rows != 4*len(cited) || len(decisions) != rows {
+			t.Fatalf("%d cited decisions took %d statements for %d rows and %d decisions, want 3 for %d: %q", len(cited), len(queries), rows, len(decisions), 4*len(cited), queries)
+		}
 	}
 	recorder.start()
 	if _, err = recorded.ListCitedDecisions(ctx, nil); err != nil {
