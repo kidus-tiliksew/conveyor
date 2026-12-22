@@ -194,6 +194,56 @@ func (h *boundHarness) calls(t *testing.T, child bool) []boundCall {
 	return out
 }
 
+// boundReply is one answer the stand-in docker gave a child.
+type boundReply struct {
+	Attempt string   `json:"attempt"`
+	Argv    []string `json:"argv"`
+	Status  int      `json:"status"`
+	Stdout  string   `json:"stdout"`
+}
+
+// replies returns the stand-in docker's inspect and exec answers to the child
+// of one attempt directory, in order.
+func (h *boundHarness) replies(t *testing.T, attempt string) []boundReply {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(h.state, "docker-replies.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []boundReply
+	for line := range strings.Lines(string(raw)) {
+		var r boundReply
+		if err := json.Unmarshal([]byte(line), &r); err != nil {
+			t.Fatal(err)
+		}
+		if r.Attempt == attempt {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// requireBracketedExec requires exactly a successful reading, a successful
+// exec whose arguments start with psql and flag, and a second successful
+// reading. It returns the exec's output and whether the readings differ.
+func requireBracketedExec(t *testing.T, replies []boundReply, flag string) (string, bool) {
+	t.Helper()
+	inspect := []string{"container", "inspect", boundIDA}
+	if len(replies) != 3 {
+		t.Fatalf("want a reading, an exec and a reading, got %+v", replies)
+	}
+	if !slices.Equal(replies[0].Argv, inspect) || replies[0].Status != 0 {
+		t.Fatalf("first reading: %+v", replies[0])
+	}
+	if argv := replies[1].Argv; len(argv) != 6 || !slices.Equal(argv[:5], []string{"container", "exec", boundIDA, "psql", flag}) || replies[1].Status != 0 {
+		t.Fatalf("exec: %+v", replies[1])
+	}
+	if !slices.Equal(replies[2].Argv, inspect) || replies[2].Status != 0 {
+		t.Fatalf("second reading: %+v", replies[2])
+	}
+	return strings.TrimSpace(replies[1].Stdout), replies[0].Stdout != replies[2].Stdout
+}
+
 func (h *boundHarness) childEnv(t *testing.T) map[string]string {
 	t.Helper()
 	raw, err := os.ReadFile(filepath.Join(h.state, "child-env.json"))
@@ -365,11 +415,20 @@ func TestKitBoundContainerFullRun(t *testing.T) {
 // Plan case 2, BC-15, BC-35, BC-36: a rolled-back or unacknowledged
 // transaction leaves the operation outcome_unknown, and the observation-only
 // reconciliation entrypoint reads the marker row; relayed, the observation is
-// recorded, and the runner reads nothing around it.
+// recorded, and the runner reads nothing around it. A port map that changes
+// between the entrypoint's two readings yields no observation, so the
+// operation stays unresolved (component-verification-runner rule 8).
 // case: BC-15, BC-35, BC-36
 func TestKitBoundContainerRollbackAndLostAcknowledgement(t *testing.T) {
-	for _, tc := range []struct{ mode, observation string }{{"rollback", "not_applied"}, {"lost", "applied"}} {
-		t.Run(tc.mode, func(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode, query, observation string
+		changed                        bool
+	}{
+		{"rollback", "rollback", "0", "not_applied", false},
+		{"lost", "lost", "1", "applied", false},
+		{"lost, port map changes after the query", "lost", "1", "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			h := newBoundHarness(t, func(h *boundHarness) verification.Exercise {
 				return boundExercise(h.child(), boundPermissions(), []verification.Operation{{ID: "seed", TargetBinding: "pg"}})
 			}, boundActions(), nil, true)
@@ -387,12 +446,40 @@ func TestKitBoundContainerRollbackAndLostAcknowledgement(t *testing.T) {
 			runnerBefore := len(h.calls(t, false))
 			env := h.childEnv(t)
 			marker := env["CONVEYOR_KIT_ATTEMPT_DIR"]
-			env["CONVEYOR_KIT_ATTEMPT_DIR"] = t.TempDir()
+			attempt := t.TempDir()
+			env["CONVEYOR_KIT_ATTEMPT_DIR"] = attempt
+			if tc.changed {
+				h.scenario(t, map[string]any{
+					"records":           map[string]any{boundIDA: boundRecord(boundIDA, true, "127.0.0.1", "54322")},
+					"record_after_exec": map[string]any{boundIDA: boundRecordPorts(boundIDA, map[string]any{"5432/tcp": boundPublish("127.0.0.1", "54322"), "8080/tcp": boundPublish("127.0.0.1", "18080")})},
+				})
+			}
 			command := exec.Command(h.python, filepath.Join(h.kit, "reconcile.py"), marker)
 			for key, value := range env {
 				command.Env = append(command.Env, key+"="+value)
 			}
 			out, err := command.Output()
+			if tc.changed {
+				var exit *exec.ExitError
+				if !errors.As(err, &exit) {
+					t.Errorf("reconciliation of a changed container exited zero: %v", err)
+				}
+				if len(out) != 0 {
+					t.Errorf("reconciliation of a changed container printed %q", out)
+				}
+				if len(h.f.unknown) != 1 || len(h.f.reconciled) != 0 {
+					t.Errorf("unknown=%v reconciled=%v, want one unresolved operation", h.f.unknown, h.f.reconciled)
+				}
+				if runner := h.calls(t, false); len(runner) != 1 {
+					t.Errorf("runner docker calls: %+v", runner)
+				}
+			}
+			if query, changed := requireBracketedExec(t, h.replies(t, attempt), "--query"); query != tc.query || changed != tc.changed {
+				t.Fatalf("query=%q changed=%t, want %q %t", query, changed, tc.query, tc.changed)
+			}
+			if tc.changed {
+				return
+			}
 			if err != nil {
 				t.Fatalf("reconciliation entrypoint: %v", err)
 			}
@@ -440,6 +527,68 @@ func TestKitBoundContainerRestartDetection(t *testing.T) {
 	}
 	if len(h.f.unknown) != 1 {
 		t.Fatalf("restarted operation not left unresolved: %v", h.f.unknown)
+	}
+}
+
+// The exercise compares the port map and the loopback publication, not only
+// the running state and start time (component-verification-runner rule 8).
+func TestKitBoundContainerExerciseReadings(t *testing.T) {
+	granted := boundRecord(boundIDA, true, "127.0.0.1", "54322")
+	wildcard := boundRecord(boundIDA, true, "0.0.0.0", "54322")
+	offLoopback := boundRecord(boundIDA, true, "192.168.1.5", "54322")
+	added := boundRecordPorts(boundIDA, map[string]any{"5432/tcp": boundPublish("127.0.0.1", "54322"), "8080/tcp": boundPublish("127.0.0.1", "18080")})
+	one := func(record map[string]any) map[string]any { return map[string]any{boundIDA: record} }
+	for _, tc := range []struct {
+		name       string
+		scenario   map[string]any
+		dispatched bool
+		completed  bool
+	}{
+		{"stable wildcard publication", map[string]any{"records": one(wildcard)}, true, true},
+		{"mapping added after the exec", map[string]any{"records": one(granted), "record_after_exec": one(added)}, true, false},
+		{"publication leaves loopback after the exec", map[string]any{"records": one(granted), "record_after_exec": one(offLoopback)}, true, false},
+		{"publication off loopback at both readings", map[string]any{"records": one(granted), "child_records": one(offLoopback)}, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newBoundHarness(t, func(h *boundHarness) verification.Exercise {
+				return boundExercise(h.child(), boundPermissions(), []verification.Operation{{ID: "seed", TargetBinding: "pg"}})
+			}, boundActions(), nil, true)
+			h.f.uniqueRuns = true
+			h.scenario(t, tc.scenario)
+			err := h.verify(t)
+			if h.f.starts != 1 || (err == nil) != tc.completed || (h.f.outcome == "succeeded") != tc.completed {
+				t.Errorf("starts=%d outcome=%q err=%v, want success=%t", h.f.starts, h.f.outcome, err, tc.completed)
+			}
+			var actions []string
+			h.f.mu.Lock()
+			for _, s := range h.f.signals {
+				actions = append(actions, s.Action)
+			}
+			h.f.mu.Unlock()
+			var want []string
+			if tc.dispatched {
+				want = append(want, "dispatching")
+			}
+			if tc.completed {
+				want = append(want, "completed")
+			}
+			if !slices.Equal(actions, want) {
+				t.Errorf("signals %v, want %v", actions, want)
+			}
+			if !tc.dispatched {
+				if rows := h.rows(t); len(rows) != 0 {
+					t.Errorf("rows were written without a dispatch: %v", rows)
+				}
+				return
+			}
+			if !tc.completed && len(h.f.unknown) != 1 {
+				t.Errorf("operations left unresolved: %v", h.f.unknown)
+			}
+			_, changed := requireBracketedExec(t, h.replies(t, h.childEnv(t)["CONVEYOR_KIT_ATTEMPT_DIR"]), "--marker")
+			if changed == tc.completed {
+				t.Errorf("readings differ=%t, want %t", changed, !tc.completed)
+			}
+		})
 	}
 }
 

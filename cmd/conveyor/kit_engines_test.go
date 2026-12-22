@@ -1,11 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -27,7 +30,8 @@ import (
 // The reference kit under testdata/kit-engines runs against a real PostgreSQL
 // or SingleStore service container only when CI names an engine
 // (TestKitEngines, through make test-kit-engines-ci).
-// TestKitEnginesManifestValidates runs without an engine.
+// TestKitEnginesManifestValidates and the TestKitChild tests run without an
+// engine.
 
 const (
 	kitEnginesKitID    = "kit-engines"
@@ -188,6 +192,255 @@ func TestKitEnginesManifestValidates(t *testing.T) {
 		if hasCredential != (engine == "singlestore") {
 			t.Fatalf("%s credential prerequisite = %v", engine, hasCredential)
 		}
+	}
+}
+
+// --- the child binary against a stand-in docker, without an engine ---
+
+const kitChildID = "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3"
+
+// kitChildDocker is the stand-in docker of the TestKitChild tests. It answers
+// one container's inspect, by call count, and the seed marker query, refuses
+// every other call, and logs every answer in order.
+const kitChildDocker = `#!%s -I
+import json, sys
+directory, container = %q, %q
+args = sys.argv[1:]
+stdin = ""
+def reply(status, stdout=""):
+    with open(directory + "/replies.jsonl", "a") as log:
+        log.write(json.dumps({"argv": args, "stdin": stdin, "status": status, "stdout": stdout}) + "\n")
+    sys.stdout.write(stdout)
+    sys.exit(status)
+with open(directory + "/answers.json") as f:
+    answers = json.load(f)
+if args == ["container", "inspect", container]:
+    try:
+        with open(directory + "/inspects") as f:
+            count = int(f.read())
+    except FileNotFoundError:
+        count = 0
+    with open(directory + "/inspects", "w") as f:
+        f.write(str(count + 1))
+    if count < len(answers["inspects"]):
+        reply(0, json.dumps([answers["inspects"][count]]))
+elif args[:5] == ["container", "exec", "-i", container, "psql"] and args[-2:] == ["-v", "run=run1"]:
+    stdin = sys.stdin.read()
+    if stdin.startswith("SELECT count(*) FROM kit_engines_rows ") and "marker:seed" in stdin:
+        reply(answers["query"], "1\n" if answers["query"] == 0 else "")
+reply(125)
+`
+
+type kitChildReply struct {
+	Argv   []string `json:"argv"`
+	Stdin  string   `json:"stdin"`
+	Status int      `json:"status"`
+	Stdout string   `json:"stdout"`
+}
+
+// kitChild is one run of the built child with only the stand-in docker on its
+// search path.
+type kitChild struct{ binary, dir string }
+
+func newKitChild(t *testing.T, childDir string, query int, inspects ...map[string]any) kitChild {
+	t.Helper()
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Fatalf("python3 is required by the stand-in docker: %v", err)
+	}
+	c := kitChild{binary: filepath.Join(childDir, "kit-engines-child"), dir: t.TempDir()}
+	for name, file := range map[string]struct {
+		content []byte
+		mode    os.FileMode
+	}{
+		"docker":       {fmt.Appendf(nil, kitChildDocker, python, c.dir, kitChildID), 0o700},
+		"answers.json": {core.JSONPayload(map[string]any{"query": query, "inspects": inspects}), 0o600},
+	} {
+		if err := os.WriteFile(filepath.Join(c.dir, name), file.content, file.mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return c
+}
+
+func kitChildRecord(startedAt, port string) map[string]any {
+	return map[string]any{"Id": kitChildID, "State": map[string]any{"Running": true, "StartedAt": startedAt}, "NetworkSettings": map[string]any{"Ports": map[string]any{"5432/tcp": boundPublish("127.0.0.1", port)}}}
+}
+
+// reconcile runs the child's seed reconciliation for run1 and returns its
+// standard output and error. The error is nil or a nonzero exit.
+func (c kitChild) reconcile(t *testing.T, target string, extra ...string) (string, string, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, c.binary, "reconcile", "seed", "run1")
+	cmd.WaitDelay = time.Second
+	cmd.Env = append([]string{
+		"PATH=" + c.dir, "HOME=" + c.dir, "DOCKER_HOST=unix://" + filepath.Join(c.dir, "d.sock"),
+		"CONVEYOR_KIT_BOUND_CONTAINER_ENGINE=" + kitChildID,
+		"CONVEYOR_KIT_BINDING_ENGINE=" + target,
+	}, extra...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	var exit *exec.ExitError
+	if ctx.Err() != nil || (err != nil && !errors.As(err, &exit)) {
+		t.Fatalf("the child did not run to its own exit: %v %v\n%s", err, ctx.Err(), stderr.String())
+	}
+	return stdout.String(), stderr.String(), err
+}
+
+func (c kitChild) replies(t *testing.T) []kitChildReply {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(c.dir, "replies.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []kitChildReply
+	for line := range strings.Lines(string(raw)) {
+		var r kitChildReply
+		if err := json.Unmarshal([]byte(line), &r); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+// TestKitChildReconcile runs the reference kit's own reconciliation. The
+// child reads the container again after its query, also when the query failed,
+// and a changed reading prints no observation (component-verification-runner
+// rule 8).
+func TestKitChildReconcile(t *testing.T) {
+	childDir := buildKitEnginesChild(t)
+	first := kitChildRecord("2026-12-02T09:00:00Z", "54322")
+	restarted := kitChildRecord("2026-12-02T10:00:00Z", "54322")
+	for _, tc := range []struct {
+		name   string
+		query  int
+		second map[string]any
+		want   string
+	}{
+		{"stable", 0, first, "applied"},
+		{"restarted after the query", 0, restarted, ""},
+		{"query failed", 3, first, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newKitChild(t, childDir, tc.query, first, tc.second)
+			stdout, stderr, err := c.reconcile(t, "postgres://127.0.0.1:54322")
+			replies := c.replies(t)
+			inspect := []string{"container", "inspect", kitChildID}
+			if len(replies) < 1 || !slices.Equal(replies[0].Argv, inspect) || replies[0].Status != 0 {
+				t.Errorf("the first reading did not succeed: %+v", replies)
+			}
+			if len(replies) < 2 || replies[1].Stdin == "" || replies[1].Status != tc.query {
+				t.Errorf("the marker query did not run after the first reading: %+v", replies)
+			}
+			if len(replies) != 3 || !slices.Equal(replies[2].Argv, inspect) || replies[2].Status != 0 {
+				t.Errorf("no second reading followed the query: %+v", replies)
+			} else if changed := replies[2].Stdout != replies[0].Stdout; changed != (tc.second["State"].(map[string]any)["StartedAt"] != first["State"].(map[string]any)["StartedAt"]) {
+				t.Errorf("readings differ=%t", changed)
+			}
+			if tc.want == "" {
+				if err == nil {
+					t.Error("the reconciliation exited zero")
+				}
+				if len(stdout) != 0 {
+					t.Errorf("the reconciliation printed %q", stdout)
+				}
+				return
+			}
+			var observed struct {
+				Observation string `json:"observation"`
+				Reference   string `json:"provider_reference"`
+			}
+			if err != nil {
+				t.Fatalf("stable reconciliation: %v\n%s", err, stderr)
+			}
+			if err := json.Unmarshal([]byte(stdout), &observed); err != nil || observed.Observation != tc.want || observed.Reference != kitChildID {
+				t.Fatalf("observation %q (%v), want %s", stdout, err, tc.want)
+			}
+		})
+	}
+}
+
+// kitChildListener accepts and at once closes every loopback connection until
+// its deadline or its close.
+type kitChildListener struct {
+	*net.TCPListener
+	remotes chan string
+}
+
+func newKitChildListener(t *testing.T) kitChildListener {
+	t.Helper()
+	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := kitChildListener{TCPListener: listener, remotes: make(chan string, 64)}
+	if err := l.SetDeadline(time.Now().Add(15 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		defer close(l.remotes)
+		for {
+			connection, err := l.Accept()
+			if err != nil {
+				return
+			}
+			l.remotes <- connection.RemoteAddr().String()
+			_ = connection.Close()
+		}
+	}()
+	t.Cleanup(func() { _ = l.Close() })
+	return l
+}
+
+func (l kitChildListener) port() string { return fmt.Sprint(l.Addr().(*net.TCPAddr).Port) }
+
+// arrivals counts the connections that came before this call. The test's own
+// last connection marks the end of the listener's queue, so an earlier
+// connection cannot be missed. It then closes the listener and joins its loop.
+func (l kitChildListener) arrivals(t *testing.T) int {
+	t.Helper()
+	last, err := net.DialTimeout("tcp4", l.Addr().String(), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer last.Close()
+	count := 0
+	for remote := range l.remotes {
+		if remote != last.LocalAddr().String() {
+			count++
+			continue
+		}
+		_ = l.Close()
+		for range l.remotes {
+			t.Error("a connection arrived after the child exited")
+		}
+		return count
+	}
+	t.Fatal("the listener reached its deadline before the last connection")
+	return 0
+}
+
+// TestKitChildBoundAddress proves that the SingleStore path connects only to
+// the bound loopback address. The listener ends each connection before the
+// MySQL greeting, so the query fails and no observation is printed.
+func TestKitChildBoundAddress(t *testing.T) {
+	childDir := buildKitEnginesChild(t)
+	bound, decoy := newKitChildListener(t), newKitChildListener(t)
+	record := kitChildRecord("2026-12-02T09:00:00Z", bound.port())
+	c := newKitChild(t, childDir, 0, record, record)
+	stdout, stderr, err := c.reconcile(t, "mysql://127.0.0.1:"+bound.port(), kitEnginesPassword+"=stand-in-password")
+	if err == nil || len(stdout) != 0 {
+		t.Errorf("a reconciliation without a database answer: err=%v stdout=%q", err, stdout)
+	}
+	if got := bound.arrivals(t); got == 0 {
+		t.Errorf("no connection arrived at the bound address\n%s", stderr)
+	}
+	if got := decoy.arrivals(t); got != 0 {
+		t.Errorf("%d connections arrived at an address that is not bound", got)
 	}
 }
 

@@ -3,7 +3,11 @@
 
 It logs every call (argv and environment) to calls.jsonl beside the socket
 named by DOCKER_HOST, and to docker-calls.jsonl in CONVEYOR_KIT_ATTEMPT_DIR
-when a child calls it. scenario.json beside the socket scripts the answers.
+when a child calls it. Each inspect or exec answer to a child goes, in order,
+to docker-replies.jsonl beside the socket, with the attempt directory it
+answered. scenario.json beside the socket scripts the answers:
+child_records replaces a record for children only, and record_after_exec
+replaces it for one attempt directory after a successful exec of that attempt.
 Only info, container inspect <id> and container exec <id> psql are answered;
 exec is refused unless <id> is a container the scenario's records name.
 """
@@ -27,6 +31,17 @@ if state and os.path.exists(os.path.join(state, "scenario.json")):
     with open(os.path.join(state, "scenario.json")) as f:
         scenario = json.load(f)
 
+
+def reply(status, stdout="", stderr=""):
+    """Records the answer to a child, then answers and exits."""
+    if state and attempt:
+        with open(os.path.join(state, "docker-replies.jsonl"), "a") as log:
+            log.write(json.dumps({"attempt": attempt, "argv": args, "status": status, "stdout": stdout}) + "\n")
+    sys.stdout.write(stdout)
+    sys.stderr.write(stderr)
+    sys.exit(status)
+
+
 if args == ["info"]:
     print("stand-in docker")
     sys.exit(0)
@@ -34,34 +49,35 @@ if args == ["info"]:
 if len(args) == 3 and args[:2] == ["container", "inspect"]:
     mode = scenario.get("inspect", "record")
     if mode == "missing":
-        print("Error: No such container: " + args[2], file=sys.stderr)
-        sys.exit(1)
+        reply(1, stderr="Error: No such container: " + args[2] + "\n")
     if mode == "fail":
-        print("unrelated failure", file=sys.stderr)
-        sys.exit(2)
+        reply(2, stderr="unrelated failure\n")
     if mode == "sleep":
         time.sleep(30)
         sys.exit(0)
     record = scenario.get("records", {}).get(args[2])
+    if attempt:
+        record = scenario.get("child_records", {}).get(args[2], record)
+        if os.path.exists(os.path.join(attempt, "exec-succeeded")):
+            record = scenario.get("record_after_exec", {}).get(args[2], record)
     if record is None:
-        print("[]")
-        sys.exit(0)
+        reply(0, "[]\n")
     if scenario.get("restart_after_exec") and os.path.exists(os.path.join(state, "exec-done")):
         record = dict(record, State=dict(record.get("State", {}), StartedAt="2026-12-02T10:00:00Z"))
     if scenario.get("child_sees_stopped") and attempt:
         record = dict(record, State=dict(record.get("State", {}), Running=False))
-    print(json.dumps([record]))
-    sys.exit(0)
+    reply(0, json.dumps([record]) + "\n")
 
 if len(args) >= 4 and args[:2] == ["container", "exec"] and args[3] == "psql":
     record = scenario.get("records", {}).get(args[2])
     if record is None or record.get("Id") != args[2]:
-        print("Error: No such container: " + args[2], file=sys.stderr)
-        sys.exit(1)
+        reply(1, stderr="Error: No such container: " + args[2] + "\n")
     psql = os.path.join(os.path.dirname(os.path.realpath(__file__)), "psql")
-    code = subprocess.call([sys.executable, psql] + args[4:], env=dict(os.environ, STANDIN_STATE_DIR=state))
+    client = subprocess.run([sys.executable, psql] + args[4:], env=dict(os.environ, STANDIN_STATE_DIR=state), capture_output=True, text=True)
     open(os.path.join(state, "exec-done"), "w").close()
-    sys.exit(code)
+    if attempt and client.returncode == 0:
+        open(os.path.join(attempt, "exec-succeeded"), "w").close()
+    reply(client.returncode, client.stdout, client.stderr)
 
 print("stand-in docker refuses: " + " ".join(args), file=sys.stderr)
 sys.exit(125)
