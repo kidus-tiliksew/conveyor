@@ -433,9 +433,8 @@ func (c *lockOrderCase) finishWriter(w lockOrderWriter, f *lockOrderFixture, cal
 // waiting in the read that takes that lock, with every earlier lock held and
 // the next one free, so a skipped or reversed lock fails. It then proves that
 // a request which waits behind a key's revocation is refused after the commit
-// and stores nothing (component-persistence, Lock order rule 4;
-// component-environments invariant 6; component-reply-links invariants 2 and
-// 4).
+// and stores nothing (component-persistence rule 4; component-environments
+// rules 4 and 6; component-reply-links rules 3 and 6).
 func TestFeedbackLockOrderIntegration(t *testing.T) {
 	st, err := Open(store.WithActor(t.Context(), store.SystemActor()), integrationDatabaseURL(t))
 	if err != nil {

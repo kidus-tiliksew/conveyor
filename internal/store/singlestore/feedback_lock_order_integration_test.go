@@ -534,9 +534,9 @@ func lockOrderWriters() []lockOrderWriter {
 // earlier lock held by the writer's session and the next one free, so a
 // skipped or reversed lock fails. A claim row and a data row are separate
 // steps. It then proves that a request which waits behind a revocation is
-// refused after the commit and stores nothing (component-persistence, Lock
-// order rule 4 and invariant 8; component-environments invariant 6;
-// component-reply-links invariants 2, 4, and 5).
+// refused after the commit and stores nothing (component-persistence step 5
+// and rule 4; component-environments rules 4 and 6; component-reply-links
+// rules 3, 6, and 8).
 func TestFeedbackLockOrderIntegration(t *testing.T) {
 	st := integrationStore(t)
 
