@@ -235,7 +235,12 @@ func CompareContext(current ContextSnapshot, prior *ContextSnapshot) ContextFres
 			f.PriorAuthorityReferences = append([]string{}, prior.AuthorityReferences...)
 			f.PriorAuthorityDigest = prior.AuthorityDigest
 		}
-		if current.Revision == prior.Revision {
+		if prior.Artifacts.Truncated || prior.Omissions.Truncated || current.Artifacts.Truncated || current.Omissions.Truncated {
+			// A cut-short list cannot prove what changed, even at equal
+			// revisions, so the comparison stays unavailable with no deltas
+			// (component-work-orders).
+			f.Truncated = true
+		} else if current.Revision == prior.Revision {
 			f.ComparisonStatus = "unchanged"
 		} else {
 			f.ComparisonStatus = "changed"
@@ -259,14 +264,6 @@ func CompareContext(current ContextSnapshot, prior *ContextSnapshot) ContextFres
 				if _, ok := next[key(d)]; !ok {
 					removed = append(removed, d)
 				}
-			}
-			// A truncated baseline cannot prove that an unlisted identity is new.
-			if prior.Artifacts.Truncated || prior.Omissions.Truncated || current.Artifacts.Truncated || current.Omissions.Truncated {
-				f.ComparisonStatus = "unavailable"
-				added = nil
-				removed = nil
-				changed = nil
-				f.Truncated = true
 			}
 		}
 	}
