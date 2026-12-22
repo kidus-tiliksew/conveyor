@@ -2801,9 +2801,10 @@ func TestMCPReleaseSchemaStatesCheckpointContract(t *testing.T) {
 	}
 }
 
-// A real release_work_order call that cites a decision with no cited_version
-// is accepted, and the stored checkpoint keeps the clause and no version
-// (component-work-orders rule 9; DEC-199).
+// A real release_work_order call that cites a decision is accepted with no
+// cited_version and with zero, and the stored checkpoint keeps the clause and
+// no version. Any other version is refused (component-work-orders rule 9;
+// DEC-199).
 func TestMCPReleaseDecisionCitation(t *testing.T) {
 	f := newGovernanceAuthFixture(t)
 	human := store.WithActor(f.ctx, store.Actor{ID: "operator", Role: core.ActorHuman})
@@ -2815,30 +2816,38 @@ func TestMCPReleaseDecisionCitation(t *testing.T) {
 		t.Fatal(err)
 	}
 	token := f.user("usr_decision", core.WorkspaceRoleExecutor)
-	orderID := f.order("decision", core.StageImplement)
-	f.claimRun(orderID, "usr_decision", "decision-session")
-	release := func(citation map[string]any) (string, bool) {
-		return f.call(token, "release_work_order", map[string]any{
-			"workspace_id": governanceWorkspace, "work_order_id": orderID, "session_id": "decision-session", "reason": core.WorkOrderReleaseReasonOperatorCheckpointReached,
-			"checkpoint": map[string]any{"decision_request": "Replace the queue decision.", "class": core.WorkOrderCheckpointClassAuthorityConflict, "citations": []any{citation}},
+	for name, tc := range map[string]struct {
+		citation map[string]any
+		stored   string
+	}{
+		"absent":  {map[string]any{"document_id": decision.ID, "statement_or_section_id": "1"}, `[{"document_id":"` + decision.ID + `","statement_or_section_id":"1"}]`},
+		"zero":    {map[string]any{"document_id": decision.ID, "cited_version": 0}, `[{"document_id":"` + decision.ID + `"}]`},
+		"version": {map[string]any{"document_id": decision.ID, "cited_version": 1}, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			orderID, session := f.order("decision-"+name, core.StageImplement), "decision-session-"+name
+			f.claimRun(orderID, "usr_decision", session)
+			text, isErr := f.call(token, "release_work_order", map[string]any{
+				"workspace_id": governanceWorkspace, "work_order_id": orderID, "session_id": session, "reason": core.WorkOrderReleaseReasonOperatorCheckpointReached,
+				"checkpoint": map[string]any{"decision_request": "Replace the queue decision.", "class": core.WorkOrderCheckpointClassAuthorityConflict, "citations": []any{tc.citation}},
+			})
+			order, err := f.store.GetWorkOrder(f.ctx, orderID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.stored == "" {
+				if !isErr || !strings.Contains(text, "Decision "+decision.ID+" has no versions.") || order.State != core.WorkOrderClaimed || order.SessionID != session {
+					t.Fatalf("versioned citation: isError=%v %s order=%+v, want a refusal and the live claim", isErr, text, order)
+				}
+				return
+			}
+			if isErr || order.State == core.WorkOrderClaimed || order.Checkpoint == nil {
+				t.Fatalf("decision citation: isError=%v %s order=%+v, want a release", isErr, text, order)
+			}
+			if raw, err := json.Marshal(order.Checkpoint.Citations); err != nil || string(raw) != tc.stored {
+				t.Fatalf("stored citations = %s (%v), want %s", raw, err, tc.stored)
+			}
 		})
-	}
-	if text, isErr := release(map[string]any{"document_id": decision.ID, "cited_version": 1}); !isErr || !strings.Contains(text, "Decision "+decision.ID+" has no versions.") {
-		t.Fatalf("versioned decision citation: isError=%v %s", isErr, text)
-	}
-	if text, isErr := release(map[string]any{"document_id": decision.ID, "statement_or_section_id": "1"}); isErr {
-		t.Fatalf("decision citation refused: %s", text)
-	}
-	released, err := f.store.GetWorkOrder(f.ctx, orderID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if released.State == core.WorkOrderClaimed || released.Checkpoint == nil {
-		t.Fatalf("order was not released at the checkpoint: %+v", released)
-	}
-	raw, err := json.Marshal(released.Checkpoint.Citations)
-	if want := `[{"document_id":"` + decision.ID + `","statement_or_section_id":"1"}]`; err != nil || string(raw) != want {
-		t.Fatalf("stored citations = %s (%v), want %s", raw, err, want)
 	}
 }
 

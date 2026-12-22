@@ -4896,6 +4896,16 @@ test('an authority-conflict checkpoint states the decision request and groups se
   await direction.fill('Continue under the confirmed revisions.')
   await page.getByRole('button', { name: 'Recover work order' }).click()
   await expect.poll(() => recoveries.at(-1)?.direction).toBe('Continue under the confirmed revisions.')
+
+  // A card that cites documents only keeps its combined act: it confirms each
+  // version in turn and calls no recovery.
+  const bulk = await routeSevenCitationCheckpoint(page, new Set<string>())
+  await page.goto('/w/demo/tasks/operator-checkpoint/full')
+  await card.getByRole('button', { name: 'Confirm 4 revisions & resume' }).click()
+  await expect(card.getByText('Confirmed — resuming')).toBeVisible()
+  expect(bulk.confirms.map((confirm) => confirm.ifMatch)).toEqual(['"43"', '"7"', '"25"', '"3"'])
+  expect(bulk.recoveries).toEqual([])
+
   await expectDecisionStopCards(page)
 })
 

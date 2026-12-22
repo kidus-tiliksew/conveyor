@@ -126,6 +126,18 @@ func TestReleaseCheckpointDecisionValidationAndCitations(t *testing.T) {
 		return service.ReleaseClaim(ctx, identity, job.ID, core.WorkOrderRelease{SessionID: identity.SessionID, Reason: core.WorkOrderReleaseReasonOperatorCheckpointReached, Cause: core.WorkOrderReleaseCauseOperatorAction, Outcome: core.WorkOrderOutcomeReleased,
 			Checkpoint: &core.WorkOrderCheckpoint{DecisionRequest: "Resolve the cited conflict.", Class: core.WorkOrderCheckpointClassAuthorityConflict, Citations: []core.WorkOrderAuthorityConflictCitation{citation}}})
 	}
+	for i, tc := range []struct{ clause, kept string }{
+		{"", ""}, {"1", "1"}, {"(1)", "(1)"}, {" 2 ", "2"}, {confirmed + "(3)", confirmed + "(3)"},
+		{"4", ""}, {"10", ""}, {"0", ""}, {"01", ""}, {"First clause", ""}, {successor + "(1)", ""}, {"1.", ""},
+	} {
+		order, err := cite(claimAgain(fmt.Sprintf("accepted-%d", i)), core.WorkOrderAuthorityConflictCitation{DocumentID: " " + confirmed + " ", StatementOrSectionID: tc.clause})
+		if err != nil {
+			t.Fatalf("clause %q: %v", tc.clause, err)
+		}
+		if want := (core.WorkOrderAuthorityConflictCitation{DocumentID: confirmed, StatementOrSectionID: tc.kept}); order.State == core.WorkOrderClaimed || order.Checkpoint == nil || len(order.Checkpoint.Citations) != 1 || order.Checkpoint.Citations[0] != want {
+			t.Fatalf("clause %q: released order = %+v checkpoint %+v, want citation %+v", tc.clause, order, order.Checkpoint, want)
+		}
+	}
 	for i, tc := range []struct {
 		name         string
 		citation     core.WorkOrderAuthorityConflictCitation
@@ -164,18 +176,6 @@ func TestReleaseCheckpointDecisionValidationAndCitations(t *testing.T) {
 		}
 		if order, getErr := st.GetWorkOrder(ctx, job.ID); getErr != nil || order.State != core.WorkOrderClaimed || !reflect.DeepEqual(order, before) {
 			t.Fatalf("%s: refused release changed the claim: %+v err=%v", tc.name, order, getErr)
-		}
-	}
-	for i, tc := range []struct{ clause, kept string }{
-		{"", ""}, {"1", "1"}, {"(1)", "(1)"}, {" 2 ", "2"}, {confirmed + "(3)", confirmed + "(3)"},
-		{"4", ""}, {"10", ""}, {"0", ""}, {"01", ""}, {"First clause", ""}, {successor + "(1)", ""}, {"1.", ""},
-	} {
-		order, err := cite(claimAgain(fmt.Sprintf("accepted-%d", i)), core.WorkOrderAuthorityConflictCitation{DocumentID: " " + confirmed + " ", StatementOrSectionID: tc.clause})
-		if err != nil {
-			t.Fatalf("clause %q: %v", tc.clause, err)
-		}
-		if want := (core.WorkOrderAuthorityConflictCitation{DocumentID: confirmed, StatementOrSectionID: tc.kept}); order.State == core.WorkOrderClaimed || order.Checkpoint == nil || len(order.Checkpoint.Citations) != 1 || order.Checkpoint.Citations[0] != want {
-			t.Fatalf("clause %q: released order = %+v checkpoint %+v, want citation %+v", tc.clause, order, order.Checkpoint, want)
 		}
 	}
 	// A store failure is not a refusal, and it releases nothing.
