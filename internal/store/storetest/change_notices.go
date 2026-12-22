@@ -1,10 +1,16 @@
 package storetest
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -12,8 +18,11 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/eventlog"
+	"github.com/kidus-tiliksew/conveyor/internal/nextaction"
+	"github.com/kidus-tiliksew/conveyor/internal/queue"
 	"github.com/kidus-tiliksew/conveyor/internal/queue/logqueue"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
+	"github.com/kidus-tiliksew/conveyor/internal/taskops"
 )
 
 // RunChangeNoticeConformance proves every backend raises task, job, and
@@ -27,6 +36,8 @@ func RunChangeNoticeConformance(t *testing.T, x Fixture) {
 	if hub == nil {
 		t.Fatal("backend has no change-notice hub")
 	}
+	// First, while the workspace holds no other task or deadline.
+	t.Run("DecisionWake", func(t *testing.T) { runDecisionWake(t, x) })
 	taskID := createTask(t, st, ctx, ws, core.TaskRunning, "")
 	// The refused write targets its own task, so a peer listener's
 	// republished copy of an earlier notice cannot be mistaken for it.
@@ -424,6 +435,312 @@ func runWorkspaceActs(t *testing.T, x Fixture) {
 			expectNoneQueued(t, notices, "second delivery")
 		})
 	}
+}
+
+// decisionWakeBudget bounds each wait of runDecisionWake. Every wait ends on a
+// signal, so the bound decides no outcome.
+const decisionWakeBudget = 20 * time.Second
+
+// decisionAlarm is one real deadline alarm on the backend's own log and hub,
+// whose clock handler is the task plane's order clock.
+type decisionAlarm struct {
+	x       Fixture
+	runtime *logqueue.Runtime
+	// passes counts completed clock passes, and reads the deadline read that
+	// ends each one.
+	started, passes atomic.Int64
+	reads           chan struct{}
+}
+
+func startDecisionAlarm(t *testing.T, x Fixture) *decisionAlarm {
+	t.Helper()
+	a := &decisionAlarm{x: x, reads: make(chan struct{}, 1024)}
+	a.runtime = logqueue.NewRuntime(x.Backend.Log(), logqueue.Options{
+		Workspaces: []string{x.Workspace}, Changes: x.Backend.Changes(), Logf: t.Logf,
+		Deadlines: func(ctx context.Context, workspace string, after time.Time) (time.Time, bool, error) {
+			next, ok, err := x.Backend.NextDeadline(store.WithWorkspace(ctx, workspace), after)
+			a.reads <- struct{}{}
+			return next, ok, err
+		},
+	})
+	a.runtime.Register(queue.Registration{Kind: queue.OrderClockArgs{}.Kind(), Handle: func(ctx context.Context, _ queue.Job) error {
+		a.started.Add(1)
+		_, err := taskops.New(x.Backend).TickOrderClock(store.WithActor(store.WithWorkspace(ctx, x.Workspace), store.SystemActor()), time.Now().UTC())
+		a.passes.Add(1)
+		return err
+	}})
+	requireOK(t, a.runtime.Start(context.Background()))
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), decisionWakeBudget)
+		defer cancel()
+		_ = a.runtime.StopAndCancel(ctx)
+	})
+	a.awaitPass(t, 0, "startup")
+	return a
+}
+
+// awaitPass waits until a clock pass numbered above before has completed with
+// its deadline read, and the alarm then sleeps with nothing due soon.
+func (a *decisionAlarm) awaitPass(t *testing.T, before int64, what string) {
+	t.Helper()
+	deadline := time.After(decisionWakeBudget)
+	for a.passes.Load() <= before {
+		select {
+		case <-a.reads:
+		case <-deadline:
+			t.Fatalf("%s ran no clock pass: %d passes", what, a.passes.Load())
+		}
+	}
+	for {
+		passes := a.passes.Load()
+		if target, armed := a.runtime.AlarmTarget(a.x.Workspace); (!armed || time.Until(target) > 30*time.Minute) && a.started.Load() == passes {
+			// The alarm can still hold a notice it has not taken; a quiet
+			// moment with no new pass shows that it does not.
+			select {
+			case <-a.reads:
+			case <-time.After(50 * time.Millisecond):
+				if a.started.Load() == passes {
+					return
+				}
+			}
+			continue
+		}
+		select {
+		case <-a.reads:
+		case <-time.After(5 * time.Millisecond):
+		case <-deadline:
+			t.Fatalf("the alarm never went idle after %s", what)
+		}
+	}
+}
+
+// commit runs one act against the idle alarm. The act must commit a deadline
+// notice, and that notice must run a clock pass; the test itself runs none.
+func (a *decisionAlarm) commit(t *testing.T, what string, act func()) {
+	t.Helper()
+	before := a.passes.Load()
+	notices := a.x.Backend.Changes().Subscribe(a.x.Workspace, changes.Deadline)
+	defer notices.Close()
+	act()
+	if n := awaitNotice(t, notices, "deadline notice after "+what); n.Kind != changes.Deadline || n.Workspace != a.x.Workspace {
+		t.Fatalf("%s raised %+v", what, n)
+	}
+	a.awaitPass(t, before, what)
+}
+
+// runDecisionWake proves that confirming or dismissing a decision through its
+// real route wakes an idle workspace's alarm, and that the pass it runs
+// resumes a stop that cites a decision once, only when every citation is
+// answered and no proposal names a cited decision (component-work-orders rule
+// 9; component-durable-queue rule 7; DEC-199).
+func runDecisionWake(t *testing.T, x Fixture) {
+	if x.LineageHTTP == nil {
+		t.Fatal("conformance fixture must provide LineageHTTP for the decision routes")
+	}
+	st, ctx, handler := x.Backend, x.Context, x.LineageHTTP(t)
+	docs := store.WithActor(ctx, store.Actor{ID: requirementConformanceActor, Role: core.ActorHuman})
+	call := func(t *testing.T, method, path string) (int, []byte) {
+		t.Helper()
+		request := httptest.NewRequest(method, path, nil)
+		request.Header.Set("Authorization", "Bearer "+LineageHTTPToken)
+		request.Header.Set("X-Workspace-ID", x.Workspace)
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		return response.Code, response.Body.Bytes()
+	}
+	post := func(t *testing.T, path string, want int) {
+		t.Helper()
+		if code, body := call(t, http.MethodPost, path); code != want {
+			t.Fatalf("POST %s = %d %s, want %d", path, code, body, want)
+		}
+	}
+	// stop claims the order and releases it at a checkpoint with citations.
+	stop := func(t *testing.T, orderID, session string, citations ...core.WorkOrderAuthorityConflictCitation) {
+		t.Helper()
+		_, err := ClaimWorkOrder(ctx, st, orderID, core.WorkOrderClaim{ClaimantID: "worker-" + session, SessionID: session, ClientToken: session + "-token", Lease: time.Hour, ExecutionTimeout: time.Hour})
+		requireOK(t, err)
+		_, err = ReleaseWorkerClaim(ctx, st, orderID, "worker-"+session, core.WorkOrderRelease{
+			SessionID: session, Reason: core.WorkOrderReleaseReasonOperatorCheckpointReached, Cause: core.WorkOrderReleaseCauseOperatorAction, Outcome: core.WorkOrderOutcomeReleased,
+			Checkpoint: &core.WorkOrderCheckpoint{DecisionRequest: "Replace the cited decision.", Class: core.WorkOrderCheckpointClassAuthorityConflict, Citations: citations},
+		})
+		requireOK(t, err)
+	}
+	stopped := func(t *testing.T, citations ...core.WorkOrderAuthorityConflictCitation) (string, string) {
+		t.Helper()
+		taskID := createTask(t, st, ctx, x.Workspace, core.TaskRunning, core.StageImplement)
+		orderID, now := taskID+"-implement-1", time.Now().UTC()
+		requireOK(t, st.CreateJob(ctx, core.Job{ID: orderID, TaskID: taskID, Stage: core.StageImplement, State: core.JobPending}))
+		requireOK(t, CreateWorkOrder(ctx, st, core.WorkOrder{ID: orderID, TaskID: taskID, JobID: orderID, Stage: core.StageImplement, State: core.WorkOrderQueued, QueueEnteredAt: now, QueueDeadline: now.Add(time.Hour), CreatedAt: now}))
+		stop(t, orderID, "first-"+taskID, citations...)
+		return taskID, orderID
+	}
+	type recovery struct {
+		RequestID string          `json:"request_id"`
+		Direction string          `json:"direction"`
+		Reason    string          `json:"reason"`
+		Automatic bool            `json:"automatic"`
+		Citations json.RawMessage `json:"citations"`
+	}
+	recoveries := func(t *testing.T, taskID string) []recovery {
+		t.Helper()
+		events, err := st.ListEvents(ctx, taskID)
+		requireOK(t, err)
+		var out []recovery
+		for _, event := range events {
+			if event.Kind != "work_order.recovered" {
+				continue
+			}
+			var payload recovery
+			requireOK(t, json.Unmarshal(event.Payload, &payload))
+			out = append(out, payload)
+		}
+		return out
+	}
+	requireStopped := func(t *testing.T, taskID, orderID, what string) {
+		t.Helper()
+		order, err := st.GetWorkOrder(ctx, orderID)
+		requireOK(t, err)
+		if order.LastAttemptOutcome != core.WorkOrderOutcomeReleased || order.Checkpoint == nil || order.OperatorDirection != "" || order.RedispatchCount != 0 {
+			t.Fatalf("%s: order = %+v, want its original stop", what, order)
+		}
+		if got := recoveries(t, taskID); len(got) != 0 {
+			t.Fatalf("%s: recoveries = %+v, want none", what, got)
+		}
+	}
+	// requireRecovered also runs one later pass by hand, which must write
+	// nothing: it probes the once-per-release rule and is never the wake.
+	requireRecovered := func(t *testing.T, taskID, orderID string, count int, direction, citations string) string {
+		t.Helper()
+		var got []recovery
+		for _, pass := range []string{"after the wake", "after a later pass"} {
+			got = recoveries(t, taskID)
+			if len(got) != count {
+				t.Fatalf("%s: recoveries = %+v, want %d", pass, got, count)
+			}
+			_, err := taskops.New(st).TickOrderClock(ctx, time.Now().UTC())
+			requireOK(t, err)
+		}
+		last := got[count-1]
+		var compact bytes.Buffer
+		requireOK(t, json.Compact(&compact, last.Citations))
+		var gotCitations, wantCitations any
+		requireOK(t, json.Unmarshal(compact.Bytes(), &gotCitations))
+		requireOK(t, json.Unmarshal([]byte(citations), &wantCitations))
+		if last.Direction != direction || last.Reason != store.AuthorityConfirmedRecoveryReason || !last.Automatic || !reflect.DeepEqual(gotCitations, wantCitations) {
+			t.Fatalf("recovery = %+v citations %s, want %q with %s", last, compact.Bytes(), direction, citations)
+		}
+		order, err := st.GetWorkOrder(ctx, orderID)
+		requireOK(t, err)
+		if order.State != core.WorkOrderQueued || order.LastAttemptOutcome != "" || order.Checkpoint != nil || order.OperatorDirection != direction || order.RedispatchCount != count {
+			t.Fatalf("order = %+v, want it queued with the direction", order)
+		}
+		if order.AutomaticRecoveryCount != 0 || !order.AutomaticRecoveryWindowStartedAt.IsZero() || order.AutomaticRetryCount != 0 {
+			t.Fatalf("recovery spent the automatic bound: %+v", order)
+		}
+		return last.RequestID
+	}
+	// offers lists the decision choices the next action offers and the
+	// reasons it withholds one.
+	offers := func(t *testing.T, taskID string) ([]string, []nextaction.Refusal) {
+		t.Helper()
+		var action nextaction.NextAction
+		claimFailureGet(t, handler, x.Workspace, "/v1/tasks/"+taskID+"/next-action", &action)
+		var paths []string
+		for _, choice := range action.Choices {
+			if choice.ID != "answer" {
+				paths = append(paths, choice.Path)
+			}
+		}
+		return paths, action.Details.Refusals
+	}
+	confirmPath := func(id string) string { return "/v1/decisions/" + id + "/confirm" }
+	dismissPath := func(id string) string { return "/v1/decisions/" + id + "/dismiss" }
+	decisionCitation := func(cited, successor string) string {
+		return `{"document_id":"` + cited + `","document_kind":"decision","confirmed_successor_id":"` + successor + `"}`
+	}
+
+	// Each competing proposal is confirmed first in one of two independent
+	// setups, so both were confirmable before either won.
+	for _, winner := range []string{"first proposal wins", "second proposal wins"} {
+		t.Run(winner, func(t *testing.T) {
+			cited := ConfirmCitedDecision(t, st, ctx, "")
+			won, left := ProposeCitedDecision(t, st, ctx, cited), ProposeCitedDecision(t, st, ctx, cited)
+			lower, higher := won, left
+			if winner == "second proposal wins" {
+				won, left = left, won
+			}
+			taskID, orderID := stopped(t, core.WorkOrderAuthorityConflictCitation{DocumentID: cited}, core.WorkOrderAuthorityConflictCitation{DocumentID: cited, StatementOrSectionID: "1"})
+			alarm := startDecisionAlarm(t, x)
+			requireStopped(t, taskID, orderID, "two proposals")
+			if got, withheld := offers(t, taskID); !slices.Equal(got, []string{confirmPath(lower), dismissPath(lower), confirmPath(higher), dismissPath(higher)}) || len(withheld) != 0 {
+				t.Fatalf("offers = %q withheld %+v, want confirm and dismiss for %s and %s", got, withheld, lower, higher)
+			}
+
+			alarm.commit(t, "confirming "+won, func() { post(t, confirmPath(won), http.StatusOK) })
+			requireStopped(t, taskID, orderID, "one proposal left")
+			reason := cited + " was replaced by " + won + ". You can dismiss " + left + "."
+			if got, withheld := offers(t, taskID); !slices.Equal(got, []string{dismissPath(left)}) || len(withheld) != 1 || withheld[0].Text != reason {
+				t.Fatalf("offers = %q withheld %+v, want only dismiss of %s and %q", got, withheld, left, reason)
+			}
+			post(t, confirmPath(left), http.StatusConflict)
+			requireStopped(t, taskID, orderID, "refused confirm")
+
+			alarm.commit(t, "dismissing "+left, func() { post(t, dismissPath(left), http.StatusOK) })
+			first := requireRecovered(t, taskID, orderID, 1, "Continue under the newly confirmed authority: "+cited+" by "+won+".",
+				"["+decisionCitation(cited, won)+","+decisionCitation(cited, won)+"]")
+
+			// A later release of the same order, citing the replacement, is
+			// answered on its own.
+			stop(t, orderID, "second-"+taskID, core.WorkOrderAuthorityConflictCitation{DocumentID: won})
+			next := ProposeCitedDecision(t, st, ctx, won)
+			alarm.commit(t, "confirming "+next, func() { post(t, confirmPath(next), http.StatusOK) })
+			second := requireRecovered(t, taskID, orderID, 2, "Continue under the newly confirmed authority: "+won+" by "+next+".", "["+decisionCitation(won, next)+"]")
+			if first == second || first == "" || second == "" {
+				t.Fatalf("request IDs = %q and %q, want one per release", first, second)
+			}
+		})
+	}
+
+	t.Run("mixed citations", func(t *testing.T) {
+		const id = "component-decision-wake"
+		_, created, err := st.CreateSystemDesign(docs, core.SystemDesign{ID: id, Title: "Decision wake", Category: "Component design"}, core.SystemDesignVersion{Content: designContent(id), Origin: core.SystemDesignOriginOperator})
+		requireOK(t, err)
+		_, _, err = st.ConfirmSystemDesignVersion(docs, id, created.Version)
+		requireOK(t, err)
+		cited := ConfirmCitedDecision(t, st, ctx, "")
+		replacement := ProposeCitedDecision(t, st, ctx, cited)
+		taskID, orderID := stopped(t, core.WorkOrderAuthorityConflictCitation{DocumentID: id, CitedVersion: 1}, core.WorkOrderAuthorityConflictCitation{DocumentID: cited})
+		alarm := startDecisionAlarm(t, x)
+		revised, err := st.ProposeSystemDesignVersion(docs, core.SystemDesignVersion{DocumentID: id, Content: designContent(id) + "\n\nRevised.", Origin: core.SystemDesignOriginOperator})
+		requireOK(t, err)
+		alarm.commit(t, "confirming the design", func() {
+			_, _, err := st.ConfirmSystemDesignVersion(docs, id, revised.Version)
+			requireOK(t, err)
+		})
+		requireStopped(t, taskID, orderID, "answered document beside an unanswered decision")
+		alarm.commit(t, "confirming "+replacement, func() { post(t, confirmPath(replacement), http.StatusOK) })
+		requireRecovered(t, taskID, orderID, 1, "Continue under the newly confirmed authority: "+id+" v2, "+cited+" by "+replacement+".",
+			`[{"document_id":"`+id+`","cited_version":1,"confirmed_version":2},`+decisionCitation(cited, replacement)+`]`)
+	})
+
+	t.Run("unrelated confirmation and a proposal on the replacement", func(t *testing.T) {
+		cited := ConfirmCitedDecision(t, st, ctx, "")
+		held, heldOrder := stopped(t, core.WorkOrderAuthorityConflictCitation{DocumentID: cited})
+		replaced := ConfirmCitedDecision(t, st, ctx, "")
+		freed, freedOrder := stopped(t, core.WorkOrderAuthorityConflictCitation{DocumentID: replaced})
+		middle := ConfirmCitedDecision(t, st, ctx, replaced)
+		last := ConfirmCitedDecision(t, st, ctx, middle)
+		ProposeCitedDecision(t, st, ctx, last)
+		unrelated := ProposeCitedDecision(t, st, ctx, "")
+		alarm := startDecisionAlarm(t, x)
+		requireRecovered(t, freed, freedOrder, 1, "Continue under the newly confirmed authority: "+replaced+" by "+last+".", "["+decisionCitation(replaced, last)+"]")
+		alarm.commit(t, "confirming the unrelated "+unrelated, func() { post(t, confirmPath(unrelated), http.StatusOK) })
+		requireStopped(t, held, heldOrder, "unrelated confirmation")
+		// Dismissing the only proposal is not an answer.
+		only := ProposeCitedDecision(t, st, ctx, cited)
+		alarm.commit(t, "dismissing "+only, func() { post(t, dismissPath(only), http.StatusOK) })
+		requireStopped(t, held, heldOrder, "dismissal without a replacement")
+	})
 }
 
 // addedEvents returns the events of after whose IDs before does not hold.

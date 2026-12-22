@@ -1044,10 +1044,26 @@ const (
 	WorkOrderVerificationGroundTextLimit = 512
 )
 
+// WorkOrderAuthorityConflictCitation is one cited clause. A requirement or
+// System Design citation names the confirmed version in conflict. A decision
+// has no versions, so its citation leaves CitedVersion at zero (DEC-199).
 type WorkOrderAuthorityConflictCitation struct {
 	DocumentID           string `json:"document_id"`
 	CitedVersion         int    `json:"cited_version"`
 	StatementOrSectionID string `json:"statement_or_section_id,omitempty"`
+}
+
+// MarshalJSON leaves out the version that a decision citation does not have.
+// Every other citation keeps its recorded fields.
+func (c WorkOrderAuthorityConflictCitation) MarshalJSON() ([]byte, error) {
+	if c.CitedVersion == 0 && IsDecisionID(c.DocumentID) {
+		return json.Marshal(struct {
+			DocumentID           string `json:"document_id"`
+			StatementOrSectionID string `json:"statement_or_section_id,omitempty"`
+		}{c.DocumentID, c.StatementOrSectionID})
+	}
+	type recorded WorkOrderAuthorityConflictCitation
+	return json.Marshal(recorded(c))
 }
 
 func WorkOrderOutcomeConsumesRetry(outcome string) bool {

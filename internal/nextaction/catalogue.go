@@ -76,11 +76,17 @@ type catalogueKey struct {
 // Agent-question catalogue variants for an authority_conflict checkpoint: the
 // operator is asked to decide cited pending revisions, to recover once every
 // cited document has a newer confirmed version, or to author a revision
-// otherwise (req-260820-394cac AC-3.2; feature-operator-next-action NA-4).
+// otherwise (req-260820-394cac AC-3.2; feature-operator-next-action NA-4). The
+// last three state the same three cases for a checkpoint that cites a
+// decision, alone or beside documents: a decision has no revision, and the
+// work can continue by itself (DEC-199).
 const (
-	AgentQuestionCitedRevisions = "cited_revisions"
-	AgentQuestionCitedConfirmed = "cited_revisions_confirmed"
-	AgentQuestionRevisionNeeded = "revision_needed"
+	AgentQuestionCitedRevisions    = "cited_revisions"
+	AgentQuestionCitedConfirmed    = "cited_revisions_confirmed"
+	AgentQuestionRevisionNeeded    = "revision_needed"
+	AgentQuestionProposalsPending  = "cited_proposals_pending"
+	AgentQuestionConflictsAnswered = "cited_conflicts_answered"
+	AgentQuestionAnswerNeeded      = "cited_answer_needed"
 )
 
 // Gate catalogue variants keyed on the gate's recorded source
@@ -341,6 +347,24 @@ func init() {
 		entry.Label, entry.Summary, entry.Question = item.label, text(item.summary), text(item.question)
 		catalogueTable[catalogueKey{KindAgentQuestion, "", "", "", item.variant}] = entry
 	}
+	for _, item := range []struct{ variant, label, summary, question, ifIgnored string }{
+		{AgentQuestionProposalsPending, "Cited proposals need a decision",
+			"The agent stopped on a conflict with a confirmed decision. Confirm or dismiss each proposal. A stopped implementation continues by itself once every conflict has an answer and no proposal is left.",
+			"Which proposals will you confirm or dismiss?",
+			"The order stays released until every conflict has an answer and no proposal is left."},
+		{AgentQuestionConflictsAnswered, "Every cited conflict has an answer",
+			"Each cited item has a confirmed replacement, and no proposal is left. A stopped implementation continues by itself. You can also recover the order with direction.",
+			"Recover the order with direction to continue under the confirmed replacements?",
+			"A stopped implementation continues by itself. Any other order stays released."},
+		{AgentQuestionAnswerNeeded, "A cited conflict needs an answer",
+			"The agent stopped on a conflict with a confirmed decision, and a cited item has no confirmed replacement. Propose one, or recover the order with your written direction.",
+			"Will you propose a replacement, or recover the order with direction?",
+			"The order stays released until every conflict has an answer and no proposal is left."},
+	} {
+		entry := catalogueTable[catalogueKey{KindAgentQuestion, "", "", "", ""}]
+		entry.Label, entry.Summary, entry.Question, entry.IfIgnored = item.label, text(item.summary), text(item.question), text(item.ifIgnored)
+		catalogueTable[catalogueKey{KindAgentQuestion, "", "", "", item.variant}] = entry
+	}
 	for _, reason := range []struct{ code, label, summary string }{
 		{StallRetrySuppressed, "Needs recovery", "No one can claim this order yet. Conveyor waits before it recovers a plain release."},
 		{StallTimedOut, "Timed out", "The execution deadline passed."},
@@ -418,7 +442,7 @@ func LookupVariant(kind, stall, release, gate, variant string) (Entry, bool) {
 
 // AgentQuestionVariants are the agent-question variants the catalogue must cover.
 func AgentQuestionVariants() []string {
-	return []string{AgentQuestionCitedRevisions, AgentQuestionCitedConfirmed, AgentQuestionRevisionNeeded}
+	return []string{AgentQuestionCitedRevisions, AgentQuestionCitedConfirmed, AgentQuestionRevisionNeeded, AgentQuestionProposalsPending, AgentQuestionConflictsAnswered, AgentQuestionAnswerNeeded}
 }
 
 func StallReasons() []string {

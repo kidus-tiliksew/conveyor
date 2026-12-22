@@ -8,6 +8,7 @@ import (
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/nextaction"
 )
 
 func (m *memory) recoveryPolicyLocked(workspace string) (config.RecoveryPolicy, time.Duration) {
@@ -190,12 +191,14 @@ const (
 	recoveryAuthorityConfirmed
 )
 
-// recoverAnsweredAuthorityLocked reads the cited documents under the mutex,
-// decides, and recovers the order once for its release (DEC-73).
+// recoverAnsweredAuthorityLocked reads the cited documents and decisions under
+// the mutex every document and decision write takes, decides, and recovers the
+// order once for its release (component-work-orders rule 9; DEC-199).
 func (m *memory) recoverAnsweredAuthorityLocked(ctx context.Context, task core.Task, order core.WorkOrder, queueTimeout time.Duration, now time.Time) (bool, error) {
 	workspace := workspaceOrDefault(ctx, "")
-	documents := m.authorityDocumentsLocked(workspace, AnsweredAuthorityDocumentIDs(order))
-	decision := DecideAnsweredAuthorityRecovery(task, order, documents)
+	documentIDs, decisionIDs := nextaction.SplitCitedIDs(AnsweredAuthorityDocumentIDs(order))
+	authority := CitedAuthority{Documents: m.authorityDocumentsLocked(workspace, documentIDs), Decisions: m.citedDecisionsLocked(workspace, decisionIDs)}
+	decision := DecideAnsweredAuthorityRecovery(task, order, authority)
 	if !decision.Recover {
 		return false, nil
 	}

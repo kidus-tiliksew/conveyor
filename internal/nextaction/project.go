@@ -22,6 +22,10 @@ type built struct {
 	class       string
 	citations   []core.WorkOrderAuthorityConflictCitation
 	variant     string
+	// details states each citation, and direction is the suggested recovery
+	// direction once every cited item is answered.
+	details   []CitationRef
+	direction string
 }
 
 type rule struct {
@@ -263,8 +267,8 @@ func DispositionDecidesRow(in Input) bool {
 
 // agentQuestionBuild presents the latest queued order's checkpoint. An
 // authority_conflict class selects the catalogue variant by whether any cited
-// document has a pending proposal and, when none has, by whether every cited
-// document is confirmed past its citations; other classes keep the base entry
+// item has a pending proposal and, when none has, by whether every cited item
+// has a confirmed answer; other classes keep the base entry
 // (req-operator-next-action AC-1.6; req-260820-394cac AC-3.2;
 // feature-operator-next-action NA-4).
 func agentQuestionBuild(in Input) built {
@@ -275,18 +279,10 @@ func agentQuestionBuild(in Input) built {
 		order:     latestQueued(in.Orders),
 	}
 	if row.class != core.WorkOrderCheckpointClassAuthorityConflict {
+		row.details = citationDetails(row.citations, CitedAuthorityFacts{})
 		return row
 	}
-	row.proposals = CitedProposals(in.Markers.Citations, in.PendingProposals)
-	switch {
-	case len(row.proposals) > 0:
-		row.variant = AgentQuestionCitedRevisions
-	case CitedRevisionsConfirmed(row.citations, in.CitedDocuments):
-		row.variant = AgentQuestionCitedConfirmed
-	default:
-		row.variant = AgentQuestionRevisionNeeded
-	}
-	return row
+	return citedQuestion(row, in)
 }
 
 // verificationDisposition matches row 11 only when it can select a verify
@@ -383,7 +379,7 @@ func finish(in Input, row built, secondary []Secondary) NextAction {
 		Details: Details{
 			GateKind: row.gate, ReasonCode: row.reason, StallReason: row.stall, ReleaseOutcome: row.release,
 			OrderIDs: orderIDs(row.order), Checkpoint: row.checkpoint, CheckpointClass: row.class,
-			Citations: row.citations, PendingProposals: row.proposals,
+			Citations: row.details, PendingProposals: row.proposals,
 			Secondary: secondary, Refusals: refusals,
 		},
 	}

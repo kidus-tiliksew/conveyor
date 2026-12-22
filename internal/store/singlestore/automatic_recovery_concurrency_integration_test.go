@@ -2,6 +2,7 @@ package singlestore
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"strings"
 	"sync"
@@ -581,4 +582,259 @@ func TestClockOrderRowLockKeepsLockOrderIntegration(t *testing.T) {
 			}
 		})
 	}
+}
+
+// hold takes a row lock on one decision from its own transaction, outside the
+// corpus lock, and returns the transaction. Only a row lock can stop a reader
+// here, so corpus serialization cannot hide a missing one.
+func (r *clockRace) hold(t *testing.T, decision string) *sql.Tx {
+	t.Helper()
+	tx, err := r.st.db.BeginTx(r.ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tx.Rollback() })
+	var held string
+	if err = tx.QueryRowContext(r.ctx, `SELECT id FROM decisions WHERE workspace_id=? AND id=? FOR UPDATE`, clockRaceWorkspace, decision).Scan(&held); err != nil {
+		t.Fatal(err)
+	}
+	return tx
+}
+
+func (r *clockRace) start(call func() error) <-chan error {
+	done := make(chan error, 1)
+	go func() { done <- call() }()
+	return done
+}
+
+// awaitWaiting is awaitBlockedQuery that also fails when the call returned
+// instead of waiting.
+func (r *clockRace) awaitWaiting(t *testing.T, done <-chan error, fragments ...string) {
+	t.Helper()
+	pattern := "%" + strings.Join(fragments, "%") + "%"
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		var n int
+		if err := r.st.db.QueryRowContext(r.ctx, `SELECT COUNT(*) FROM information_schema.MV_BLOCKED_QUERIES WHERE QUERY_TEXT LIKE ?`, pattern).Scan(&n); err != nil {
+			t.Fatalf("read blocked queries: %v", err)
+		}
+		if n > 0 {
+			return
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("the call returned (%v) instead of waiting at %q", err, pattern)
+		case <-r.ctx.Done():
+			t.Fatalf("nothing waited at %q: %v", pattern, r.ctx.Err())
+		case <-ticker.C:
+		}
+	}
+}
+
+func (r *clockRace) finish(t *testing.T, done <-chan error, what string) error {
+	t.Helper()
+	select {
+	case err := <-done:
+		return err
+	case <-r.ctx.Done():
+		t.Fatalf("%s never finished: %v", what, r.ctx.Err())
+	}
+	return nil
+}
+
+func (r *clockRace) tick() error {
+	_, err := taskops.New(r.st).TickOrderClock(r.ctx, time.Now().UTC())
+	return err
+}
+
+// stopOnDecision releases the order at a checkpoint that cites the decision.
+func (r *clockRace) stopOnDecision(t *testing.T, cited string) {
+	t.Helper()
+	r.claim(t, time.Hour, time.Hour)
+	if _, err := storetest.ReleaseWorkerClaim(r.ctx, r.st, r.order, "worker", core.WorkOrderRelease{SessionID: "race-session", Reason: core.WorkOrderReleaseReasonOperatorCheckpointReached, Cause: core.WorkOrderReleaseCauseOperatorAction, Outcome: core.WorkOrderOutcomeReleased,
+		Checkpoint: &core.WorkOrderCheckpoint{DecisionRequest: "Replace the cited decision.", Class: core.WorkOrderCheckpointClassAuthorityConflict, Citations: []core.WorkOrderAuthorityConflictCitation{{DocumentID: cited}}}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// requireAnswer checks the order, its recovery events, and its ledger rows:
+// none and the original stop, or one that names successor.
+func (r *clockRace) requireAnswer(t *testing.T, cited, successor string) {
+	t.Helper()
+	order, events, ledger := r.read(t, core.WorkOrderQueued), r.events(t, "work_order.recovered"), r.ledgerRows(t)
+	if successor == "" {
+		if events != 0 || ledger != 0 || order.Checkpoint == nil || order.LastAttemptOutcome != core.WorkOrderOutcomeReleased {
+			t.Fatalf("events=%d ledger=%d order=%+v, want the original stop", events, ledger, order)
+		}
+		return
+	}
+	want := "Continue under the newly confirmed authority: " + cited + " by " + successor + "."
+	if events != 1 || ledger != 1 || order.OperatorDirection != want || order.Checkpoint != nil || order.AutomaticRecoveryCount != 0 {
+		t.Fatalf("events=%d ledger=%d order=%+v, want one recovery %q", events, ledger, order, want)
+	}
+}
+
+// TestDecisionClockSerialization runs each decision writer against the order
+// clock in both orders. A row lock held outside the corpus lock stops one side
+// inside its transaction, the server reports the other side blocked, and only
+// then does the first side go on, so no timing decides an outcome
+// (component-work-orders rule 9; DEC-199).
+func TestDecisionClockSerialization(t *testing.T) {
+	st := integrationStore(t)
+	const corpusWait = "FROM conveyor_locks"
+	type fixture struct {
+		*clockRace
+		human            context.Context
+		cited, won, left string
+	}
+	setup := func(t *testing.T) *fixture {
+		t.Helper()
+		integrationStore(t)
+		r := newClockRace(t, st)
+		f := &fixture{clockRace: r, human: store.WithActor(r.ctx, store.Actor{ID: "operator", Role: core.ActorHuman})}
+		f.cited = storetest.ConfirmCitedDecision(t, st, r.ctx, "")
+		f.won, f.left = storetest.ProposeCitedDecision(t, st, r.ctx, f.cited), storetest.ProposeCitedDecision(t, st, r.ctx, f.cited)
+		r.stopOnDecision(t, f.cited)
+		return f
+	}
+	confirm := func(f *fixture, id string) func() error {
+		return func() error { _, err := st.ConfirmDecision(f.human, id); return err }
+	}
+	dismiss := func(f *fixture, id string) func() error {
+		return func() error { _, err := st.DismissDecision(f.human, id); return err }
+	}
+	propose := func(f *fixture, supersedes string) func() error {
+		return func() error {
+			_, err := st.ProposeDecision(f.human, core.Decision{Statement: "Racing decision.", Context: "Race.", AlternativesRejected: "None.", Origin: core.DecisionOriginOperator, Supersedes: supersedes})
+			return err
+		}
+	}
+	must := func(t *testing.T, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Writer first: each writer stops on a held row with the corpus lock
+	// taken, the clock waits behind it, and the clock then reads what the
+	// writer committed.
+	t.Run("the clock waits for a confirmation, then for a dismissal", func(t *testing.T) {
+		f := setup(t)
+		holder := f.hold(t, f.cited)
+		confirmed := f.start(confirm(f, f.won))
+		f.awaitWaiting(t, confirmed, "SELECT status FROM decisions", f.cited, "FOR UPDATE")
+		ticked := f.start(f.tick)
+		f.awaitWaiting(t, ticked, corpusWait)
+		must(t, holder.Rollback())
+		must(t, f.finish(t, confirmed, "confirmation"))
+		must(t, f.finish(t, ticked, "clock"))
+		f.requireAnswer(t, f.cited, "")
+
+		holder = f.hold(t, f.left)
+		dismissed := f.start(dismiss(f, f.left))
+		f.awaitWaiting(t, dismissed, "FROM decisions", f.left, "FOR UPDATE")
+		ticked = f.start(f.tick)
+		f.awaitWaiting(t, ticked, corpusWait)
+		must(t, holder.Rollback())
+		must(t, f.finish(t, dismissed, "dismissal"))
+		must(t, f.finish(t, ticked, "clock"))
+		f.requireAnswer(t, f.cited, f.won)
+	})
+	t.Run("the clock waits for a proposal", func(t *testing.T) {
+		f := setup(t)
+		must(t, dismiss(f, f.left)())
+		holder := f.hold(t, f.cited)
+		proposed := f.start(propose(f, f.cited))
+		f.awaitWaiting(t, proposed, "SELECT status FROM decisions", f.cited, "FOR UPDATE")
+		ticked := f.start(f.tick)
+		f.awaitWaiting(t, ticked, corpusWait)
+		must(t, holder.Rollback())
+		must(t, f.finish(t, proposed, "proposal"))
+		must(t, f.finish(t, ticked, "clock"))
+		must(t, confirm(f, f.won)())
+		must(t, f.tick())
+		f.requireAnswer(t, f.cited, "")
+	})
+
+	// Row locks alone: a holder outside the corpus lock changes a row, and the
+	// clock's read of that row waits and then sees the committed change.
+	t.Run("the cited row lock reads the committed row", func(t *testing.T) {
+		f := setup(t)
+		must(t, dismiss(f, f.left)())
+		holder := f.hold(t, f.cited)
+		if _, err := holder.ExecContext(f.ctx, `UPDATE decisions SET status='superseded',superseded_by=? WHERE workspace_id=? AND id=?`, f.won, clockRaceWorkspace, f.cited); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := holder.ExecContext(f.ctx, `UPDATE decisions SET status='confirmed' WHERE workspace_id=? AND id=?`, clockRaceWorkspace, f.won); err != nil {
+			t.Fatal(err)
+		}
+		ticked := f.start(f.tick)
+		f.awaitWaiting(t, ticked, "FROM decisions d WHERE d.workspace_id=", "d.id=", f.cited, "FOR UPDATE")
+		must(t, holder.Commit())
+		must(t, f.finish(t, ticked, "clock"))
+		f.requireAnswer(t, f.cited, f.won)
+	})
+	t.Run("the sibling row lock reads the committed row", func(t *testing.T) {
+		f := setup(t)
+		must(t, confirm(f, f.won)())
+		holder := f.hold(t, f.left)
+		if _, err := holder.ExecContext(f.ctx, `UPDATE decisions SET status='dismissed' WHERE workspace_id=? AND id=?`, clockRaceWorkspace, f.left); err != nil {
+			t.Fatal(err)
+		}
+		ticked := f.start(f.tick)
+		f.awaitWaiting(t, ticked, "FROM decisions d WHERE d.workspace_id=", "d.supersedes IN", "FOR UPDATE")
+		must(t, holder.Commit())
+		must(t, f.finish(t, ticked, "clock"))
+		f.requireAnswer(t, f.cited, f.won)
+	})
+
+	// Clock first: the clock stops in its second read with the cited row
+	// locked. A writer waits on the corpus lock, and an independent reader of
+	// the cited row waits on that row's lock, until the clock commits.
+	t.Run("a writer and a row reader wait for the clock", func(t *testing.T) {
+		f := setup(t)
+		must(t, confirm(f, f.won)())
+		must(t, dismiss(f, f.left)())
+		holder := f.hold(t, f.won)
+		ticked := f.start(f.tick)
+		f.awaitWaiting(t, ticked, "FROM decisions d WHERE d.workspace_id=", "d.supersedes IN", "FOR UPDATE")
+		proposed := f.start(propose(f, f.cited))
+		f.awaitWaiting(t, proposed, corpusWait)
+		probed := f.start(func() error {
+			tx, err := st.db.BeginTx(f.ctx, nil)
+			if err != nil {
+				return err
+			}
+			defer tx.Rollback()
+			var origin string
+			return tx.QueryRowContext(f.ctx, `SELECT origin FROM decisions WHERE workspace_id=? AND id=? FOR UPDATE`, clockRaceWorkspace, f.cited).Scan(&origin)
+		})
+		f.awaitWaiting(t, probed, "SELECT origin FROM decisions", f.cited, "FOR UPDATE")
+		must(t, holder.Rollback())
+		must(t, f.finish(t, ticked, "clock"))
+		must(t, f.finish(t, probed, "row reader"))
+		if err := f.finish(t, proposed, "proposal"); !errors.Is(err, store.ErrDecisionSupersessionConflict) {
+			t.Fatalf("proposal against the replaced decision = %v, want the supersession conflict", err)
+		}
+		f.requireAnswer(t, f.cited, f.won)
+	})
+
+	// The clock names the last confirmed decision of the chain that it read.
+	t.Run("a later replacement", func(t *testing.T) {
+		f := setup(t)
+		must(t, confirm(f, f.won)())
+		must(t, dismiss(f, f.left)())
+		later := storetest.ProposeCitedDecision(t, st, f.ctx, f.won)
+		holder := f.hold(t, f.won)
+		confirmed := f.start(confirm(f, later))
+		f.awaitWaiting(t, confirmed, "SELECT status FROM decisions", f.won, "FOR UPDATE")
+		ticked := f.start(f.tick)
+		f.awaitWaiting(t, ticked, corpusWait)
+		must(t, holder.Rollback())
+		must(t, f.finish(t, confirmed, "confirmation"))
+		must(t, f.finish(t, ticked, "clock"))
+		f.requireAnswer(t, f.cited, later)
+	})
 }

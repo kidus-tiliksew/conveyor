@@ -8,6 +8,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/nextaction"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/store/postgres/db"
 )
@@ -25,12 +26,13 @@ const answeredAuthorityElapsedSQL = ` OR (
 // holds the task-operation lock and the order rows. It locks the cited
 // document rows FOR SHARE before reading them, so a concurrent proposal,
 // confirmation, or dismissal either commits first or waits (component-persistence).
+// citedAuthorityTx states the same for cited decisions.
 func (s *Store) recoverAnsweredAuthorityTx(ctx context.Context, tx pgx.Tx, q *db.Queries, task core.Task, order core.WorkOrder, queueTimeout time.Duration, now time.Time) (bool, error) {
-	documents, err := authorityDocumentsTx(ctx, tx, store.AnsweredAuthorityDocumentIDs(order))
+	authority, err := citedAuthorityTx(ctx, tx, store.AnsweredAuthorityDocumentIDs(order))
 	if err != nil {
 		return false, err
 	}
-	decision := store.DecideAnsweredAuthorityRecovery(task, order, documents)
+	decision := store.DecideAnsweredAuthorityRecovery(task, order, authority)
 	if !decision.Recover {
 		return false, nil
 	}
@@ -71,6 +73,38 @@ func (s *Store) recoverAnsweredAuthorityTx(ctx context.Context, tx pgx.Tx, q *db
 		return false, err
 	}
 	return true, nil
+}
+
+// citedAuthorityTx reads every cited item under row locks: documents first,
+// then decisions. Proposing and confirming a replacement both lock the cited
+// decision FOR UPDATE, so each commits before this lock or waits for the clock.
+// The replacements and proposals are read in a second statement, whose
+// snapshot is taken after the lock wait and therefore holds what such a writer
+// committed. That statement locks no proposal, because a confirmation locks
+// its proposal before the cited decision. A dismissal locks only its proposal:
+// one this read misses keeps the order stopped, and its own deadline notice
+// runs the clock again. A replacement confirmed further along the chain after
+// that snapshot does not change this recovery (component-work-orders rule 9;
+// DEC-199).
+func citedAuthorityTx(ctx context.Context, tx pgx.Tx, ids []string) (store.CitedAuthority, error) {
+	documentIDs, decisionIDs := nextaction.SplitCitedIDs(ids)
+	documents, err := authorityDocumentsTx(ctx, tx, documentIDs)
+	if err != nil {
+		return store.CitedAuthority{}, err
+	}
+	sort.Strings(decisionIDs)
+	for _, id := range decisionIDs {
+		var locked string
+		err = tx.QueryRow(ctx, `SELECT id FROM decisions WHERE workspace_id=$1 AND id=$2 FOR SHARE`, workspace(ctx), id).Scan(&locked)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return store.CitedAuthority{}, err
+		}
+	}
+	decisions, err := citedDecisions(ctx, tx, decisionIDs)
+	if err != nil {
+		return store.CitedAuthority{}, err
+	}
+	return store.CitedAuthority{Documents: documents, Decisions: decisions}, nil
 }
 
 // authorityDocumentsTx locks and reads each cited document in kind and ID

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/nextaction"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
 
@@ -57,6 +58,8 @@ func runTaskDetailReads(t *testing.T, x Fixture) {
 		// The live context still reads every selection.
 		ReadTaskDetailSelections(t, st, ctx, seed)
 	})
+
+	t.Run("CitedDecisions", func(t *testing.T) { runCitedDecisions(t, st, ctx, foreign) })
 
 	t.Run("DocumentMetadataKeepsBothTiers", func(t *testing.T) {
 		suffix := core.NewTaskID()
@@ -113,6 +116,129 @@ func runTaskDetailReads(t *testing.T, x Fixture) {
 			got, readErr := st.ListDocumentMetadata(readCtx, selection.ids)
 			if readErr != nil || got.Requirements == nil || got.Designs == nil || len(got.Requirements)+len(got.Designs) != 0 {
 				t.Fatalf("%s metadata = %+v, %v", label, got, readErr)
+			}
+		}
+	})
+}
+
+// ProposeCitedDecision proposes one decision, replacing supersedes when it is
+// set, and returns its minted ID.
+func ProposeCitedDecision(t *testing.T, st store.Store, ctx context.Context, supersedes string) string {
+	t.Helper()
+	human := store.WithActor(ctx, store.Actor{ID: "operator", Role: core.ActorHuman})
+	decision, err := st.ProposeDecision(human, core.Decision{Statement: "Cited decision fixture.", Context: "Fixture.", AlternativesRejected: "None.", Origin: core.DecisionOriginOperator, Supersedes: supersedes})
+	requireOK(t, err)
+	return decision.ID
+}
+
+// ConfirmCitedDecision proposes one decision and confirms it.
+func ConfirmCitedDecision(t *testing.T, st store.Store, ctx context.Context, supersedes string) string {
+	t.Helper()
+	id := ProposeCitedDecision(t, st, ctx, supersedes)
+	_, err := st.ConfirmDecision(store.WithActor(ctx, store.Actor{ID: "operator", Role: core.ActorHuman}), id)
+	requireOK(t, err)
+	return id
+}
+
+// runCitedDecisions proves the cited-decision read on every backend: each
+// requested decision with its replacements up to the shared limit and its own
+// proposals, equal to the same backend's single reads, and nothing else
+// (DEC-199).
+func runCitedDecisions(t *testing.T, st store.Store, ctx, foreign context.Context) {
+	human := store.WithActor(ctx, store.Actor{ID: "operator", Role: core.ActorHuman})
+	resolve := func(t *testing.T, ids ...string) nextaction.CitedAuthority {
+		t.Helper()
+		decisions, err := st.ListCitedDecisions(ctx, ids)
+		requireOK(t, err)
+		citations := make([]core.WorkOrderAuthorityConflictCitation, len(ids))
+		for i, id := range ids {
+			citations[i].DocumentID = id
+		}
+		return nextaction.ResolveCitedAuthority(citations, nextaction.CitedAuthorityFacts{Decisions: decisions})
+	}
+
+	t.Run("RootsReplacementsAndProposals", func(t *testing.T) {
+		alone := ConfirmCitedDecision(t, st, ctx, "")
+		root := ConfirmCitedDecision(t, st, ctx, "")
+		sibling, dismissed := ProposeCitedDecision(t, st, ctx, root), ProposeCitedDecision(t, st, ctx, root)
+		_, err := st.DismissDecision(human, dismissed)
+		requireOK(t, err)
+		second := ConfirmCitedDecision(t, st, ctx, root)
+		third := ConfirmCitedDecision(t, st, ctx, second)
+		uncited := ProposeCitedDecision(t, st, ctx, third)
+		selected := []string{alone, root, second, third, sibling}
+		// A repeated ID and a missing one change nothing.
+		got, err := st.ListCitedDecisions(ctx, []string{alone, root, "DEC-999999", root})
+		requireOK(t, err)
+		want := map[string]core.Decision{}
+		for _, id := range selected {
+			decision, getErr := st.GetDecision(ctx, id)
+			requireOK(t, getErr)
+			want[id] = store.CitedDecisionFields(decision)
+		}
+		if len(got) != len(want) {
+			t.Fatalf("selected %d decisions %+v, want %v without %s and %s", len(got), got, selected, dismissed, uncited)
+		}
+		for id, decision := range want {
+			read := got[id]
+			if !read.CreatedAt.Equal(decision.CreatedAt) {
+				t.Fatalf("%s created at %s, want %s", id, read.CreatedAt, decision.CreatedAt)
+			}
+			read.CreatedAt = decision.CreatedAt
+			if !reflect.DeepEqual(read, decision) {
+				t.Fatalf("%s = %+v, want %+v", id, read, decision)
+			}
+		}
+		answer := resolve(t, alone, root)
+		if answer.Citations[0].Successor != "" || answer.Citations[1].Successor != third || !answer.Blocked || len(answer.Pending) != 1 || answer.Pending[0].ID != sibling {
+			t.Fatalf("answer = %+v, want %s by %s held by %s", answer, root, third, sibling)
+		}
+		// Citing the second decision too shares its rows, once each.
+		if shared := resolve(t, second, root); shared.Citations[0].Successor != third || shared.Citations[1].Successor != third {
+			t.Fatalf("shared chain = %+v, want both ended by %s", shared, third)
+		}
+	})
+
+	t.Run("ReplacementLimit", func(t *testing.T) {
+		neighbor := ConfirmCitedDecision(t, st, ctx, "")
+		answer := ConfirmCitedDecision(t, st, ctx, neighbor)
+		first := ConfirmCitedDecision(t, st, ctx, "")
+		next, last := "", first
+		for replaced := 0; replaced <= nextaction.MaxDecisionReplacements; replaced++ {
+			last = ConfirmCitedDecision(t, st, ctx, last)
+			if replaced == 0 {
+				next = last
+			}
+		}
+		// The chain now holds one replacement more than the limit from first,
+		// and exactly the limit from the decision after it.
+		direction := fmt.Sprintf("Continue under the newly confirmed authority: %s by %s, %s by %s.", next, last, neighbor, answer)
+		if got := resolve(t, next, neighbor); !got.Answered || got.Direction != direction {
+			t.Fatalf("%d replacements = %+v, want %q", nextaction.MaxDecisionReplacements, got, direction)
+		}
+		got := resolve(t, first, neighbor)
+		if got.Answered || got.Direction != "" || got.Citations[0].Successor != "" || got.Citations[1].Successor != answer {
+			t.Fatalf("%d replacements = %+v, want no answer beside %s", nextaction.MaxDecisionReplacements+1, got, answer)
+		}
+	})
+
+	t.Run("NoPartialResult", func(t *testing.T) {
+		cited := ConfirmCitedDecision(t, st, ctx, "")
+		read, err := st.ListCitedDecisions(ctx, []string{cited})
+		if err != nil || len(read) != 1 {
+			t.Fatalf("live read = %+v, %v", read, err)
+		}
+		done, cancel := context.WithCancel(ctx)
+		cancel()
+		if got, err := st.ListCitedDecisions(done, []string{cited}); err == nil || got != nil {
+			t.Fatalf("read with a done context = %+v, %v; want no result and an error", got, err)
+		}
+		for label, read := range map[string]func() (map[string]core.Decision, error){
+			"empty":             func() (map[string]core.Decision, error) { return st.ListCitedDecisions(ctx, nil) },
+			"foreign workspace": func() (map[string]core.Decision, error) { return st.ListCitedDecisions(foreign, []string{cited}) },
+		} {
+			if got, err := read(); err != nil || got == nil || len(got) != 0 {
+				t.Fatalf("%s selection = %+v, %v; want an empty result", label, got, err)
 			}
 		}
 	})

@@ -4,9 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"sort"
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/nextaction"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
 
@@ -29,11 +31,16 @@ func (s *Store) recoverAnsweredAuthorityTx(ctx context.Context, tx *sql.Tx, task
 	if err := lockKey(ctx, tx, "document-corpus:"+ws); err != nil {
 		return false, err
 	}
-	documents, err := authorityDocumentsTx(ctx, tx, ws, store.AnsweredAuthorityDocumentIDs(order))
+	documentIDs, decisionIDs := nextaction.SplitCitedIDs(store.AnsweredAuthorityDocumentIDs(order))
+	documents, err := authorityDocumentsTx(ctx, tx, ws, documentIDs)
 	if err != nil {
 		return false, err
 	}
-	decision := store.DecideAnsweredAuthorityRecovery(task, order, documents)
+	decisions, err := citedDecisionsTx(ctx, tx, ws, decisionIDs)
+	if err != nil {
+		return false, err
+	}
+	decision := store.DecideAnsweredAuthorityRecovery(task, order, store.CitedAuthority{Documents: documents, Decisions: decisions})
 	if !decision.Recover {
 		return false, nil
 	}
@@ -122,6 +129,72 @@ func authorityDocumentsTx(ctx context.Context, tx *sql.Tx, ws string, ids []stri
 			return nil, err
 		}
 		out[id] = document
+	}
+	return out, nil
+}
+
+// citedDecisionsTx reads the cited decisions under row locks, after the corpus
+// lock: each cited row in ID order, then in a second statement every decision
+// that names one of them as replaced, then each further replacement up to the
+// shared limit. The corpus lock row can live on another partition, whose
+// release says nothing about these rows. All decision rows of a workspace
+// share one partition, and every decision writer locks or changes one of the
+// rows read here, so the holder of a row lock reads the committed state
+// (component-work-orders rule 9; DEC-199).
+func citedDecisionsTx(ctx context.Context, tx *sql.Tx, ws string, ids []string) (map[string]core.Decision, error) {
+	out := map[string]core.Decision{}
+	if len(ids) == 0 {
+		return out, nil
+	}
+	read := func(where string, args ...any) error {
+		rows, err := documentRows(ctx, tx, `SELECT `+citedDecisionColumns+` FROM decisions d WHERE d.workspace_id=? AND `+where+` FOR UPDATE`, append([]any{ws}, args...)...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		found, err := collectCitedDecisions(rows)
+		if err != nil {
+			return err
+		}
+		for id, decision := range found {
+			out[id] = decision
+		}
+		return nil
+	}
+	cited := append([]string(nil), ids...)
+	sort.Strings(cited)
+	for _, id := range cited {
+		if err := read(`d.id=?`, id); err != nil {
+			return nil, err
+		}
+	}
+	if err := read(`d.supersedes IN (`+taskMapMarks(len(cited))+`)`, taskMapArgs(cited)...); err != nil {
+		return nil, err
+	}
+	// ends holds the last decision reached on each cited decision's chain.
+	ends := cited
+	for replacements := 0; replacements < nextaction.MaxDecisionReplacements; replacements++ {
+		var next, missing []string
+		for _, id := range ends {
+			successor := out[id].SupersededBy
+			if successor == "" {
+				continue
+			}
+			next = append(next, successor)
+			if _, ok := out[successor]; !ok {
+				missing = append(missing, successor)
+			}
+		}
+		if len(next) == 0 {
+			break
+		}
+		if len(missing) > 0 {
+			sort.Strings(missing)
+			if err := read(`d.id IN (`+taskMapMarks(len(missing))+`)`, taskMapArgs(missing)...); err != nil {
+				return nil, err
+			}
+		}
+		ends = next
 	}
 	return out, nil
 }
