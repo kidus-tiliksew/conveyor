@@ -2,6 +2,9 @@ package store
 
 import (
 	"context"
+
+	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/nextaction"
 )
 
 // TaskDetailReadStore serves the request-scoped task detail with one set read
@@ -14,6 +17,14 @@ type TaskDetailReadStore interface {
 	// ListDocumentMetadata returns each requested requirement and System
 	// Design row keyed separately by tier, so a shared ID appears in both.
 	ListDocumentMetadata(ctx context.Context, ids []string) (DocumentMetadataSet, error)
+	// ListCitedDecisions returns, by ID, each requested decision, the
+	// decisions that replaced it in turn, and the decisions proposed to
+	// replace a requested one. It follows at most
+	// nextaction.MaxDecisionReplacements replacements, so a longer chain or a
+	// cycle arrives without its end and answers nothing. Each decision
+	// carries its ID, statement, status, origin, replacement links, and
+	// creation time only (DEC-199).
+	ListCitedDecisions(ctx context.Context, ids []string) (map[string]core.Decision, error)
 }
 
 // DocumentMetadata is one document's scalar metadata: no version, content,
@@ -68,4 +79,47 @@ func (m *memory) ListDocumentMetadata(ctx context.Context, ids []string) (Docume
 		}
 	}
 	return out, nil
+}
+
+func (m *memory) ListCitedDecisions(ctx context.Context, ids []string) (map[string]core.Decision, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.citedDecisionsLocked(workspaceOrDefault(ctx, ""), ids), nil
+}
+
+// citedDecisionsLocked is the volatile backend's cited-decision selection, for
+// the page read and the order clock. The caller holds the mutex.
+func (m *memory) citedDecisionsLocked(workspace string, ids []string) map[string]core.Decision {
+	out := map[string]core.Decision{}
+	cited := map[string]bool{}
+	for _, id := range ids {
+		cited[id] = true
+		next := id
+		for replacements := 0; next != "" && replacements <= nextaction.MaxDecisionReplacements; replacements++ {
+			decision, ok := m.decisions[memoryScopedKey{workspace: workspace, id: next}]
+			if !ok {
+				break
+			}
+			out[next] = CitedDecisionFields(decision)
+			next = decision.SupersededBy
+		}
+	}
+	for key, decision := range m.decisions {
+		if key.workspace == workspace && decision.Status == core.DecisionProposed && cited[decision.Supersedes] {
+			out[key.id] = CitedDecisionFields(decision)
+		}
+	}
+	return out
+}
+
+// CitedDecisionFields keeps the fields ListCitedDecisions returns.
+func CitedDecisionFields(decision core.Decision) core.Decision {
+	return core.Decision{
+		ID: decision.ID, Statement: decision.Statement, Status: decision.Status, Origin: decision.Origin,
+		OriginSessionID: decision.OriginSessionID, OriginTaskID: decision.OriginTaskID,
+		Supersedes: decision.Supersedes, SupersededBy: decision.SupersededBy, CreatedAt: decision.CreatedAt,
+	}
 }

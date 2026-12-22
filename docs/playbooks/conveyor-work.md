@@ -550,9 +550,15 @@ REQ-1–REQ-3):
   a checkpoint of class `authority_conflict`. Its `decision_request` is at most
   1024 Unicode characters (runes), describes the conflict, and states the
   operator decision needed. It needs no proposal identifier.
-- In each citation, cite the confirmed version in conflict. When every cited
-  document then gains a newer confirmed version and none has a pending proposal,
-  the factory recovers the order once by itself (AC-2.6; DEC-73).
+- In each citation of a requirement or a System Design, cite the confirmed
+  version in conflict. To cite a decision, give its `DEC-n` ID and no version.
+  Cite the confirmed decision, never a proposal. You can name one of its
+  numbered clauses as `2`, `(2)`, or `DEC-n(2)`.
+- Conveyor recovers a stopped implementation order once by itself when every
+  citation has an answer and no cited item has a pending proposal
+  (`component-work-orders` rule 9; DEC-199). A newer confirmed version answers
+  a document citation. The confirmed decision that replaced a cited decision
+  answers its citation. A dismissed proposal is not an answer.
 - A System Design clause may name a heading with or without its code
   formatting, or by its anchor.
 
@@ -1568,15 +1574,17 @@ operator with the result.
 **Authority-conflict checkpoint.** The task's next action is `agent_question`
 with checkpoint class `authority_conflict`, and the released implement order is
 its current order. Its statement prints the decision request, each citation,
-and a confirm and dismiss choice for each pending proposal on a cited document;
-once every cited document has a newer confirmed version and no pending
-proposal, it asks only for recovery and prints
-`conveyor order recover <order-id> --direction '<suggested direction>'`, whose
-suggested direction names the confirmed versions. Recovery re-pins each cited
-System Design in the same act. The factory's own recovery (AC-2.6) can move the
-task on first, as the re-read before recording shows. Use the suggested
-direction only when the operator says so. Recovery never runs under an agent
-claim (DEC-84).
+and a confirm and dismiss choice for each pending proposal on a cited document
+or decision. A proposal whose cited decision is already replaced can only be
+dismissed, and the statement gives the reason. Once every citation has a
+confirmed answer and no proposal is pending, it asks only for recovery and prints
+`conveyor order recover <order-id> --direction '<suggested direction>'`. The
+suggested direction names each document's confirmed version and each decision's
+replacement, for example `DEC-1 by DEC-2`. Recovery re-pins each cited
+System Design in the same act. The factory's own recovery
+(`component-work-orders` rule 9) can move the task on first, as the re-read
+before recording shows. Use the suggested direction only when the operator says
+so. Recovery never runs under an agent claim (DEC-84).
 
 **Merge is a separate act.** With the merge gate on, `conveyor task approve`
 binds the reviewed head and moves the task to `approved`. It never merges, and

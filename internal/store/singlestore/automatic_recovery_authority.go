@@ -4,9 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"sort"
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/nextaction"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
 
@@ -29,11 +31,16 @@ func (s *Store) recoverAnsweredAuthorityTx(ctx context.Context, tx *sql.Tx, task
 	if err := lockKey(ctx, tx, "document-corpus:"+ws); err != nil {
 		return false, err
 	}
-	documents, err := authorityDocumentsTx(ctx, tx, ws, store.AnsweredAuthorityDocumentIDs(order))
+	documentIDs, decisionIDs := nextaction.SplitCitedIDs(store.AnsweredAuthorityDocumentIDs(order))
+	documents, err := authorityDocumentsTx(ctx, tx, ws, documentIDs)
 	if err != nil {
 		return false, err
 	}
-	decision := store.DecideAnsweredAuthorityRecovery(task, order, documents)
+	decisions, err := citedDecisionsTx(ctx, tx, ws, decisionIDs)
+	if err != nil {
+		return false, err
+	}
+	decision := store.DecideAnsweredAuthorityRecovery(task, order, store.CitedAuthority{Documents: documents, Decisions: decisions})
 	if !decision.Recover {
 		return false, nil
 	}
@@ -122,6 +129,36 @@ func authorityDocumentsTx(ctx context.Context, tx *sql.Tx, ws string, ids []stri
 			return nil, err
 		}
 		out[id] = document
+	}
+	return out, nil
+}
+
+// citedDecisionsTx reads the cited decisions under row locks, after the corpus
+// lock: each cited row in ID order, then in a second statement every decision
+// that names one of them as replaced, then each further replacement up to the
+// shared limit. The corpus lock row can live on another partition, whose
+// release says nothing about these rows. All decision rows of a workspace
+// share one partition, and every decision writer locks or changes one of the
+// rows read here, so the holder of a row lock reads the committed state
+// (component-work-orders rule 9; DEC-199).
+func citedDecisionsTx(ctx context.Context, tx *sql.Tx, ws string, ids []string) (map[string]core.Decision, error) {
+	out := map[string]core.Decision{}
+	if len(ids) == 0 {
+		return out, nil
+	}
+	const lock = ` FOR UPDATE`
+	cited := append([]string(nil), ids...)
+	sort.Strings(cited)
+	for _, id := range cited {
+		if err := readCitedDecisions(ctx, tx, ws, lock, out, `d.id=?`, id); err != nil {
+			return nil, err
+		}
+	}
+	if err := readCitedDecisions(ctx, tx, ws, lock, out, `d.supersedes IN (`+taskMapMarks(len(cited))+`)`, taskMapArgs(cited)...); err != nil {
+		return nil, err
+	}
+	if err := followCitedDecisions(ctx, tx, ws, lock, out, cited); err != nil {
+		return nil, err
 	}
 	return out, nil
 }

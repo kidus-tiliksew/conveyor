@@ -92,9 +92,8 @@ Working discipline:
   - a nonblank `decision_request`: the concise operator-facing decision or act
     needed, distinct from the progress report, describing the conflict when
     there is one; it needs no proposal identifier; and
-  - for a conflict with a confirmed document, `class: authority_conflict` and
-    `citations` for the confirmed clauses in conflict, each naming its
-    `document_id`, `cited_version`, and `statement_or_section_id`.
+  - for conflicts, `class: authority_conflict` and `citations`: confirmed `document_id`,
+    `cited_version`, `statement_or_section_id`; DEC-n: optional clause, no version.
   The existing `released` outcome is the successful agent handoff: do not report
   a child failure, stall, recovery request, or task completion, and do not enter
   an automatic recovery loop.

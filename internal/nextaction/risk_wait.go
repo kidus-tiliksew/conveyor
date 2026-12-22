@@ -106,18 +106,10 @@ func planRiskQuestionBuild(in Input, order *core.WorkOrder) built {
 		order:     order,
 	}
 	if row.class != core.WorkOrderCheckpointClassAuthorityConflict {
+		row.details = citationDetails(row.citations, CitedAuthorityFacts{})
 		return row
 	}
-	row.proposals = CitedProposals(checkpoint.Citations, in.PendingProposals)
-	switch {
-	case len(row.proposals) > 0:
-		row.variant = AgentQuestionCitedRevisions
-	case CitedRevisionsConfirmed(row.citations, in.CitedDocuments):
-		row.variant = AgentQuestionCitedConfirmed
-	default:
-		row.variant = AgentQuestionRevisionNeeded
-	}
-	return row
+	return citedQuestion(row, in)
 }
 
 // SelectableOrders is the view of a task's orders that every next-action order

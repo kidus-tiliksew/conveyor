@@ -3,7 +3,9 @@ package nextaction
 import (
 	"fmt"
 	"net/url"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
@@ -111,10 +113,37 @@ const (
 )
 
 // citedProposalChoices offers confirm and dismiss for each cited pending
-// version. They precede the answer choice and never recover the order
-// (req-260820-394cac AC-2.3, AC-2.5).
+// version and for each decision proposed to replace a cited decision. They
+// precede the answer choice and never recover the order
+// (req-260820-394cac AC-2.3, AC-2.5; DEC-199).
 func citedProposalChoices(refs []ProposalRef) []ChoiceSpec {
-	return versionProposalChoices(refs, citedConfirmEffect, citedDismissEffect)
+	out := make([]ChoiceSpec, 0, 2*len(refs))
+	for _, ref := range refs {
+		if ref.Tier == decisionTier {
+			out = append(out, decisionProposalChoices(ref)...)
+			continue
+		}
+		out = append(out, versionProposalChoices([]ProposalRef{ref}, citedConfirmEffect, citedDismissEffect)...)
+	}
+	return out
+}
+
+// decisionContinueEffect says when deciding a decision proposal lets the work
+// go on without a recovery act (component-work-orders rule 9; DEC-199).
+const decisionContinueEffect = " A stopped implementation continues by itself once every conflict has an answer and no proposal is left."
+
+// decisionProposalChoices builds the confirm and dismiss choices of one
+// decision proposed to replace a cited decision, on the decision routes. The
+// confirm route refuses a proposal whose cited decision is already replaced,
+// so that confirm is withheld with the reason while dismiss stays offered
+// (DEC-199; component-next-action rule 5).
+func decisionProposalChoices(ref ProposalRef) []ChoiceSpec {
+	route := "/v1/decisions/" + url.PathEscape(ref.ID)
+	key := decisionTier + ":" + ref.ID
+	return []ChoiceSpec{
+		{ID: "confirm:" + key, Label: "Confirm " + ref.ID, Effect: "Confirms " + ref.ID + " in place of " + ref.Supersedes + "." + decisionContinueEffect, Method: "POST", Path: route + "/confirm", Capability: core.CapabilityConfirmDocuments, Refusal: ref.ConfirmWithheldReason},
+		{ID: "dismiss:" + key, Label: "Dismiss " + ref.ID, Effect: "Dismisses " + ref.ID + ". A dismissal does not answer the conflict." + decisionContinueEffect, Method: "POST", Path: route + "/dismiss", Capability: core.CapabilityConfirmDocuments},
+	}
 }
 
 // versionProposalChoices builds one confirm and one dismiss choice per
@@ -138,19 +167,124 @@ func versionProposalChoices(refs []ProposalRef, confirmEffect, dismissEffect str
 	return out
 }
 
-// CitedProposals returns the pending requirement and System Design versions
-// whose document an authority-conflict citation names, whatever their
-// origin, deduplicated and ordered by tier, document ID, and version.
-// Decision and task-context proposals never match (component-work-orders,
-// Next action; req-operator-next-action AC-1.6).
-func CitedProposals(citations []core.WorkOrderAuthorityConflictCitation, pending []ProposalRef) []ProposalRef {
+// decisionTier is the proposal tier and document kind of a decision.
+const decisionTier = "decision"
+
+// MaxDecisionReplacements is the most replacements followed from a cited
+// decision to the confirmed decision that answers it. Every store read and
+// the shared answer use this one limit, so a cycle ends everywhere alike. The
+// decision at the limit answers the citation only when it is confirmed and
+// nothing replaced it (DEC-199).
+const MaxDecisionReplacements = 64
+
+// CitedAuthorityFacts is what one read found for the cited items: each
+// document's confirmed version, the workspace's pending versions, and the
+// cited decisions with their replacements and proposed replacements, by ID.
+type CitedAuthorityFacts struct {
+	Documents map[string]CitedDocument
+	Pending   []ProposalRef
+	Decisions map[string]core.Decision
+}
+
+// CitedAnswer is the state of one citation. Successor is set only for a
+// cited decision whose replacements end at a confirmed decision.
+type CitedAnswer struct {
+	DocumentID       string
+	Decision         bool
+	Title            string
+	ConfirmedVersion int
+	Successor        string
+	// Newer reports a confirmed answer: a version newer than the cited one,
+	// or a confirmed replacement of the cited decision.
+	Newer   bool
+	Pending []ProposalRef
+}
+
+// CitedAuthority is the one answer every surface reads for an
+// authority-conflict stop: the order clock, the task read, and the next
+// action (component-work-orders rule 9; DEC-199). Answered needs every
+// citation answered and no pending proposal on a cited item, and only then is
+// Direction set.
+type CitedAuthority struct {
+	Citations []CitedAnswer
+	Pending   []ProposalRef
+	Blocked   bool
+	Answered  bool
+	Direction string
+}
+
+// ResolveCitedAuthority answers citations in their order. A cited decision is
+// answered by the confirmed decision its replacements lead to. Only a
+// proposal that names the cited decision itself holds it, and a dismissal is
+// never an answer. Missing, cyclic, or over-long replacement links leave that
+// one citation unanswered (DEC-199).
+func ResolveCitedAuthority(citations []core.WorkOrderAuthorityConflictCitation, facts CitedAuthorityFacts) CitedAuthority {
+	out := CitedAuthority{Citations: make([]CitedAnswer, 0, len(citations)), Pending: CitedProposals(citations, facts), Answered: len(citations) > 0}
+	out.Blocked = len(out.Pending) > 0
+	for _, citation := range citations {
+		answer := CitedAnswer{DocumentID: citation.DocumentID, Decision: core.IsDecisionID(citation.DocumentID)}
+		if answer.Decision {
+			answer.Title = core.DecisionSummary(facts.Decisions[citation.DocumentID].Statement)
+			answer.Successor = decisionSuccessor(citation.DocumentID, facts.Decisions)
+			answer.Newer = answer.Successor != ""
+		} else {
+			answer.ConfirmedVersion = facts.Documents[citation.DocumentID].CurrentVersion
+			answer.Newer = answer.ConfirmedVersion > citation.CitedVersion
+		}
+		for _, ref := range out.Pending {
+			if ref.citedID() == citation.DocumentID {
+				answer.Pending = append(answer.Pending, ref)
+			}
+		}
+		out.Answered = out.Answered && answer.Newer
+		out.Citations = append(out.Citations, answer)
+	}
+	out.Answered = out.Answered && !out.Blocked
+	if out.Answered {
+		out.Direction = ConfirmedAuthorityDirection(CitedDocumentIDs(citations), facts)
+	}
+	return out
+}
+
+// decisionSuccessor follows the replacements of a cited decision to the
+// confirmed decision at their end, or returns "" when there is none. Each
+// link must be recorded on both decisions. A chain longer than
+// MaxDecisionReplacements, and therefore a cycle, has no answer, and no
+// decision from its middle is named.
+func decisionSuccessor(id string, decisions map[string]core.Decision) string {
+	current, ok := decisions[id]
+	for replacements := 0; ok && replacements <= MaxDecisionReplacements; replacements++ {
+		if current.Status == core.DecisionConfirmed && current.SupersededBy == "" {
+			if replacements == 0 {
+				return ""
+			}
+			return current.ID
+		}
+		if current.Status != core.DecisionSuperseded || current.SupersededBy == "" {
+			return ""
+		}
+		next, found := decisions[current.SupersededBy]
+		ok = found && next.Supersedes == current.ID
+		current = next
+	}
+	return ""
+}
+
+// CitedProposals returns the pending proposals on the cited items, whatever
+// their origin, deduplicated and ordered by tier, ID, and version: each
+// pending version of a cited requirement or System Design, and each decision
+// proposed to replace a cited decision. A decision proposal is matched by the
+// decision it replaces, never by its own ID, and it states whether its
+// confirm route can still accept it. Task-context proposals never match
+// (component-work-orders rule 9; req-operator-next-action AC-1.6; DEC-199).
+func CitedProposals(citations []core.WorkOrderAuthorityConflictCitation, facts CitedAuthorityFacts) []ProposalRef {
 	cited := map[string]bool{}
 	for _, citation := range citations {
 		cited[citation.DocumentID] = true
 	}
 	seen := map[ProposalRef]bool{}
 	var out []ProposalRef
-	for _, ref := range pending {
+	for _, ref := range facts.Pending {
 		if ref.Tier != "requirement" && ref.Tier != "system_design" {
 			continue
 		}
@@ -160,11 +294,20 @@ func CitedProposals(citations []core.WorkOrderAuthorityConflictCitation, pending
 		seen[ref] = true
 		out = append(out, ref)
 	}
+	for _, decision := range facts.Decisions {
+		if decision.Status != core.DecisionProposed || !core.IsDecisionID(decision.Supersedes) || !cited[decision.Supersedes] {
+			continue
+		}
+		out = append(out, decisionProposalRef(decision, facts.Decisions))
+	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Tier != out[j].Tier {
 			return out[i].Tier < out[j].Tier
 		}
 		if out[i].ID != out[j].ID {
+			if out[i].Tier == decisionTier {
+				return decisionNumber(out[i].ID) < decisionNumber(out[j].ID)
+			}
 			return out[i].ID < out[j].ID
 		}
 		return out[i].Version < out[j].Version
@@ -172,7 +315,31 @@ func CitedProposals(citations []core.WorkOrderAuthorityConflictCitation, pending
 	return out
 }
 
-// CitedDocumentIDs lists each cited document once, in first-citation order.
+// decisionProposalRef states one proposed replacement of a cited decision and
+// whether the confirm route can still accept it: that route refuses a
+// proposal whose predecessor is no longer confirmed.
+func decisionProposalRef(proposal core.Decision, decisions map[string]core.Decision) ProposalRef {
+	canConfirm := decisions[proposal.Supersedes].Status == core.DecisionConfirmed
+	ref := ProposalRef{Tier: decisionTier, ID: proposal.ID, Supersedes: proposal.Supersedes, CanConfirm: &canConfirm}
+	if canConfirm {
+		return ref
+	}
+	reason := proposal.Supersedes + " is no longer a confirmed decision."
+	if successor := decisionSuccessor(proposal.Supersedes, decisions); successor != "" {
+		reason = proposal.Supersedes + " was replaced by " + successor + "."
+	}
+	ref.ConfirmWithheldReason = reason + " You can dismiss " + proposal.ID + "."
+	return ref
+}
+
+// decisionNumber is the n of DEC-n, so DEC-9 sorts before DEC-10.
+func decisionNumber(id string) int {
+	n, _ := strconv.Atoi(strings.TrimPrefix(id, "DEC-"))
+	return n
+}
+
+// CitedDocumentIDs lists each cited document or decision once, in
+// first-citation order.
 func CitedDocumentIDs(citations []core.WorkOrderAuthorityConflictCitation) []string {
 	seen := map[string]bool{}
 	var ids []string
@@ -186,27 +353,62 @@ func CitedDocumentIDs(citations []core.WorkOrderAuthorityConflictCitation) []str
 	return ids
 }
 
+// SplitCitedIDs separates cited decision IDs from cited requirement and
+// System Design IDs, keeping the order of each.
+func SplitCitedIDs(ids []string) (documents, decisions []string) {
+	for _, id := range ids {
+		if core.IsDecisionID(id) {
+			decisions = append(decisions, id)
+		} else {
+			documents = append(documents, id)
+		}
+	}
+	return documents, decisions
+}
+
 // ConfirmedAuthorityDirection is the one sentence that names each cited
-// document and its newly confirmed version: the direction an
-// authority-confirmed recovery records and the direction the answer choice
-// suggests (feature-bounded-automatic-recovery AR-3a;
-// feature-operator-next-action NA-4).
-func ConfirmedAuthorityDirection(ids []string, versions map[string]int) string {
+// document with its newly confirmed version, and each cited decision with the
+// decision that replaced it: the direction an authority-confirmed recovery
+// records and the direction the answer choice suggests
+// (feature-bounded-automatic-recovery AR-3a; feature-operator-next-action
+// NA-4; DEC-199).
+func ConfirmedAuthorityDirection(ids []string, facts CitedAuthorityFacts) string {
 	named := make([]string, 0, len(ids))
 	for _, id := range ids {
-		named = append(named, fmt.Sprintf("%s v%d", id, versions[id]))
+		if core.IsDecisionID(id) {
+			named = append(named, id+" by "+decisionSuccessor(id, facts.Decisions))
+			continue
+		}
+		named = append(named, fmt.Sprintf("%s v%d", id, facts.Documents[id].CurrentVersion))
 	}
 	return "Continue under the newly confirmed authority: " + strings.Join(named, ", ") + "."
 }
 
-// CitedRevisionsConfirmed reports whether every cited document has a
-// confirmed version newer than the lowest version its citations name. The
-// lowest version is the one compared because a checkpoint may also cite the
-// version it proposed. It selects presentation only and never recovers the
-// order (req-260820-394cac AC-2.4, AC-2.5; feature-operator-next-action NA-4).
-func CitedRevisionsConfirmed(citations []core.WorkOrderAuthorityConflictCitation, documents map[string]CitedDocument) bool {
+// citesDecision reports whether any citation names a decision.
+func citesDecision(citations []core.WorkOrderAuthorityConflictCitation) bool {
+	return slices.ContainsFunc(citations, func(citation core.WorkOrderAuthorityConflictCitation) bool {
+		return core.IsDecisionID(citation.DocumentID)
+	})
+}
+
+// CitedRevisionsConfirmed reports whether every cited item has a confirmed
+// answer. When only documents are cited, each one's confirmed version is
+// compared with the lowest version its citations name, because a checkpoint
+// may also cite the version it proposed. When a decision is cited too, every
+// document citation must be answered, as the order clock requires. It selects
+// presentation only and never recovers the order (req-260820-394cac AC-2.4,
+// AC-2.5; feature-operator-next-action NA-4; DEC-199).
+func CitedRevisionsConfirmed(citations []core.WorkOrderAuthorityConflictCitation, facts CitedAuthorityFacts) bool {
 	if len(citations) == 0 {
 		return false
+	}
+	if citesDecision(citations) {
+		for _, answer := range ResolveCitedAuthority(citations, facts).Citations {
+			if !answer.Newer {
+				return false
+			}
+		}
+		return true
 	}
 	lowest := map[string]int{}
 	for _, citation := range citations {
@@ -215,7 +417,7 @@ func CitedRevisionsConfirmed(citations []core.WorkOrderAuthorityConflictCitation
 		}
 	}
 	for id, cited := range lowest {
-		document, ok := documents[id]
+		document, ok := facts.Documents[id]
 		if !ok || document.CurrentVersion <= cited {
 			return false
 		}
@@ -223,9 +425,50 @@ func CitedRevisionsConfirmed(citations []core.WorkOrderAuthorityConflictCitation
 	return true
 }
 
+// citedQuestion completes an authority_conflict question from the cited
+// items: the pending proposals to decide, the catalogue variant, and each
+// citation as details state it. Rows 3a and 10 share it.
+func citedQuestion(row built, in Input) built {
+	facts := in.citedFacts()
+	row.proposals = CitedProposals(row.citations, facts)
+	row.details = citationDetails(row.citations, facts)
+	pending, confirmed, needed := AgentQuestionCitedRevisions, AgentQuestionCitedConfirmed, AgentQuestionRevisionNeeded
+	if citesDecision(row.citations) {
+		pending, confirmed, needed = AgentQuestionProposalsPending, AgentQuestionConflictsAnswered, AgentQuestionAnswerNeeded
+	}
+	switch {
+	case len(row.proposals) > 0:
+		row.variant = pending
+	case CitedRevisionsConfirmed(row.citations, facts):
+		row.variant = confirmed
+		row.direction = ConfirmedAuthorityDirection(CitedDocumentIDs(row.citations), facts)
+	default:
+		row.variant = needed
+	}
+	return row
+}
+
+// citationDetails states each citation in order. A document citation keeps
+// its recorded fields; a decision citation adds its title and answer.
+func citationDetails(citations []core.WorkOrderAuthorityConflictCitation, facts CitedAuthorityFacts) []CitationRef {
+	if len(citations) == 0 {
+		return nil
+	}
+	answers := ResolveCitedAuthority(citations, facts).Citations
+	out := make([]CitationRef, len(citations))
+	for i, citation := range citations {
+		out[i] = CitationRef{DocumentID: citation.DocumentID, CitedVersion: citation.CitedVersion, StatementOrSectionID: citation.StatementOrSectionID}
+		if answers[i].Decision {
+			out[i].DocumentKind, out[i].DocumentTitle = decisionTier, answers[i].Title
+			out[i].ConfirmedSuccessorID, out[i].NewerConfirmed = answers[i].Successor, answers[i].Newer
+		}
+	}
+	return out
+}
+
 // authorityAnswerChoices adapts an authority_conflict checkpoint's answer
-// choice. When every cited document is confirmed past its citations, the
-// choice suggests the direction naming the confirmed versions; in every case
+// choice. When every cited item has a confirmed answer and no pending
+// proposal, the choice suggests the direction naming those answers; in every case
 // its effect names each cited design pin that recovery advances, because
 // recovering an implement order re-pins the task's designs in the same
 // transaction (feature-operator-next-action NA-4; component-task-lifecycle).
@@ -236,12 +479,8 @@ func authorityAnswerChoices(base []ChoiceSpec, row built, documents map[string]C
 		if out[i].ID != "answer" {
 			continue
 		}
-		if row.variant == AgentQuestionCitedConfirmed {
-			versions := make(map[string]int, len(ids))
-			for _, id := range ids {
-				versions[id] = documents[id].CurrentVersion
-			}
-			out[i].Direction = ConfirmedAuthorityDirection(ids, versions)
+		if row.direction != "" {
+			out[i].Direction = row.direction
 			out[i].Label = "Recover with direction…"
 			out[i].Effect = "Recovers the order. Suggested direction: " + out[i].Direction
 		}
@@ -448,7 +687,7 @@ func refuseChoiceText(in Input, spec ChoiceSpec, order *core.WorkOrder) string {
 		}
 		return ""
 	default:
-		return ""
+		return spec.Refusal
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -83,6 +84,116 @@ func TestReleaseCheckpointDecisionValidationAndCitations(t *testing.T) {
 	if !found {
 		t.Fatalf("release event omitted checkpoint: %+v", events)
 	}
+
+	// Decisions. Every refused row leaves the live claim, and every accepted
+	// row releases a fresh claim (component-work-orders rule 9; DEC-199).
+	human := store.WithActor(ctx, store.Actor{ID: "operator", Role: core.ActorHuman})
+	decide := func(supersedes string, confirm bool) string {
+		t.Helper()
+		decision, err := st.ProposeDecision(human, core.Decision{Statement: "The queue keeps order.\n\n1. First clause.\n  2) Second clause.\n(3) Third clause.\n10.Not a clause.\nSee 4. inside a line.", Context: "Fixture.", AlternativesRejected: "None.", Origin: core.DecisionOriginOperator, Supersedes: supersedes})
+		if err == nil && confirm {
+			decision, err = st.ConfirmDecision(human, decision.ID)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return decision.ID
+	}
+	confirmed, replaced := decide("", true), decide("", true)
+	successor, proposed, dismissed := decide(replaced, true), decide(confirmed, false), decide("", false)
+	if _, err = st.DismissDecision(human, dismissed); err != nil {
+		t.Fatal(err)
+	}
+	claimAgain := func(session string) core.WorkOrderClaimIdentity {
+		t.Helper()
+		if order, getErr := st.GetWorkOrder(ctx, job.ID); getErr != nil {
+			t.Fatal(getErr)
+		} else if order.State != core.WorkOrderClaimed {
+			if _, err := storetest.For(st).RecoverWorkOrder(ctx, job.ID, "again-"+session, time.Hour); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := storetest.For(st).ClaimWorkOrder(ctx, job.ID, core.WorkOrderClaim{ClaimantID: claim.ClaimantID, SessionID: session, ClientToken: session + "-token", Lease: time.Minute}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		order, err := st.GetWorkOrder(ctx, job.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return core.WorkOrderClaimIdentity{ClaimantID: order.ClaimantID, SessionID: order.SessionID}
+	}
+	cite := func(identity core.WorkOrderClaimIdentity, citation core.WorkOrderAuthorityConflictCitation) (core.WorkOrder, error) {
+		return service.ReleaseClaim(ctx, identity, job.ID, core.WorkOrderRelease{SessionID: identity.SessionID, Reason: core.WorkOrderReleaseReasonOperatorCheckpointReached, Cause: core.WorkOrderReleaseCauseOperatorAction, Outcome: core.WorkOrderOutcomeReleased,
+			Checkpoint: &core.WorkOrderCheckpoint{DecisionRequest: "Resolve the cited conflict.", Class: core.WorkOrderCheckpointClassAuthorityConflict, Citations: []core.WorkOrderAuthorityConflictCitation{citation}}})
+	}
+	for i, tc := range []struct{ clause, kept string }{
+		{"", ""}, {"1", "1"}, {"(1)", "(1)"}, {" 2 ", "2"}, {confirmed + "(3)", confirmed + "(3)"},
+		{"4", ""}, {"10", ""}, {"0", ""}, {"01", ""}, {"First clause", ""}, {successor + "(1)", ""}, {"1.", ""},
+	} {
+		order, err := cite(claimAgain(fmt.Sprintf("accepted-%d", i)), core.WorkOrderAuthorityConflictCitation{DocumentID: " " + confirmed + " ", StatementOrSectionID: tc.clause})
+		if err != nil {
+			t.Fatalf("clause %q: %v", tc.clause, err)
+		}
+		if want := (core.WorkOrderAuthorityConflictCitation{DocumentID: confirmed, StatementOrSectionID: tc.kept}); order.State == core.WorkOrderClaimed || order.Checkpoint == nil || len(order.Checkpoint.Citations) != 1 || order.Checkpoint.Citations[0] != want {
+			t.Fatalf("clause %q: released order = %+v checkpoint %+v, want citation %+v", tc.clause, order, order.Checkpoint, want)
+		}
+	}
+	for i, tc := range []struct {
+		name         string
+		citation     core.WorkOrderAuthorityConflictCitation
+		code         string
+		message, fix string
+	}{
+		{"version 1", core.WorkOrderAuthorityConflictCitation{DocumentID: confirmed, CitedVersion: 1}, store.RefusalCitationVersionInvalid, "Decision " + confirmed + " has no versions.", "Omit cited_version for " + confirmed + "."},
+		{"version -1", core.WorkOrderAuthorityConflictCitation{DocumentID: confirmed, CitedVersion: -1}, store.RefusalCitationVersionInvalid, "Decision " + confirmed + " has no versions.", "Omit cited_version for " + confirmed + "."},
+		{"unknown decision with a version", core.WorkOrderAuthorityConflictCitation{DocumentID: "DEC-999", CitedVersion: 1}, store.RefusalCitationVersionInvalid, "Decision DEC-999 has no versions.", "Omit cited_version for DEC-999."},
+		{"unknown decision", core.WorkOrderAuthorityConflictCitation{DocumentID: "DEC-999"}, store.RefusalCitationDocumentUnknown, "This workspace has no decision DEC-999.", "Check the decision ID and cite a confirmed decision in this workspace."},
+		{"proposed", core.WorkOrderAuthorityConflictCitation{DocumentID: proposed}, store.RefusalCitationDocumentUnknown, "Decision " + proposed + " is still proposed.", "Cite a confirmed decision instead of the proposal."},
+		{"dismissed", core.WorkOrderAuthorityConflictCitation{DocumentID: dismissed}, store.RefusalCitationDocumentUnknown, "Decision " + dismissed + " was dismissed.", "Cite a confirmed decision instead of the dismissed proposal."},
+		{"replaced", core.WorkOrderAuthorityConflictCitation{DocumentID: replaced}, store.RefusalCitationDocumentUnknown, "Decision " + replaced + " was replaced by " + successor + ".", "Check the replacement and cite the current confirmed decision."},
+		{"blank", core.WorkOrderAuthorityConflictCitation{DocumentID: "  "}, store.RefusalCitationDocumentRequired, "", ""},
+		{"leading zero", core.WorkOrderAuthorityConflictCitation{DocumentID: "DEC-01"}, store.RefusalCitationVersionInvalid, "", ""},
+		{"zero decision", core.WorkOrderAuthorityConflictCitation{DocumentID: "DEC-0"}, store.RefusalCitationVersionInvalid, "", ""},
+		{"no number", core.WorkOrderAuthorityConflictCitation{DocumentID: "DEC-"}, store.RefusalCitationVersionInvalid, "", ""},
+		{"lower case", core.WorkOrderAuthorityConflictCitation{DocumentID: strings.ToLower(confirmed)}, store.RefusalCitationVersionInvalid, "", ""},
+		{"inner space", core.WorkOrderAuthorityConflictCitation{DocumentID: "DEC- 1"}, store.RefusalCitationVersionInvalid, "", ""},
+		{"lower case with a version", core.WorkOrderAuthorityConflictCitation{DocumentID: strings.ToLower(confirmed), CitedVersion: 1}, store.RefusalCitationDocumentUnknown, "", ""},
+		{"requirement without a version", core.WorkOrderAuthorityConflictCitation{DocumentID: requirement.ID}, store.RefusalCitationVersionInvalid, "", ""},
+		{"unknown document without a version", core.WorkOrderAuthorityConflictCitation{DocumentID: "missing-document"}, store.RefusalCitationVersionInvalid, "", ""},
+	} {
+		identity := claimAgain(fmt.Sprintf("refused-%d", i))
+		before, err := st.GetWorkOrder(ctx, job.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = cite(identity, tc.citation)
+		var refusal *core.Refusal
+		if !errors.As(err, &refusal) || refusal.Code != tc.code {
+			t.Fatalf("%s: error = %v, want code %s", tc.name, err, tc.code)
+		}
+		if tc.message != "" && (refusal.Message != tc.message || refusal.Unchanged != "This call did not release the order." || refusal.NextStep == nil || refusal.NextStep.Text != tc.fix+" Then release work order "+job.ID+" again with the session_id that claimed it.") {
+			t.Fatalf("%s: refusal = %+v next %+v, want %q / %q", tc.name, refusal, refusal.NextStep, tc.message, tc.fix)
+		}
+		if order, getErr := st.GetWorkOrder(ctx, job.ID); getErr != nil || order.State != core.WorkOrderClaimed || !reflect.DeepEqual(order, before) {
+			t.Fatalf("%s: refused release changed the claim: %+v err=%v", tc.name, order, getErr)
+		}
+	}
+	// A store failure is not a refusal, and it releases nothing.
+	service.Store = failingDecisionStore{st}
+	identity := claimAgain("store-failure")
+	if _, err = cite(identity, core.WorkOrderAuthorityConflictCitation{DocumentID: confirmed}); err == nil || store.RefusalCode(err) != "" {
+		t.Fatalf("failed decision read = %v, want the plain error", err)
+	}
+	if order, getErr := st.GetWorkOrder(ctx, job.ID); getErr != nil || order.State != core.WorkOrderClaimed {
+		t.Fatalf("failed decision read released the order: %+v err=%v", order, getErr)
+	}
+}
+
+// failingDecisionStore fails the decision read of a release.
+type failingDecisionStore struct{ store.Store }
+
+func (failingDecisionStore) GetDecision(context.Context, string) (core.Decision, error) {
+	return core.Decision{}, errors.New("decision read failed")
 }
 
 // A System Design citation that names a code-formatted heading keeps its

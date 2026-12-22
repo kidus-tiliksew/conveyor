@@ -1,7 +1,10 @@
 package nextaction
 
 import (
+	"encoding/json"
+	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -48,7 +51,7 @@ func TestAgentQuestionAuthorityConflictPresentation(t *testing.T) {
 		got.Question != "Will you confirm or dismiss the cited revisions, then recover the order with direction?" {
 		t.Fatalf("copy = %q / %q / %q", got.Label, got.Summary, got.Question)
 	}
-	if got.Details.Checkpoint != "Confirm component-http-api v44." || got.Details.CheckpointClass != core.WorkOrderCheckpointClassAuthorityConflict || !reflect.DeepEqual(got.Details.Citations, citations) {
+	if got.Details.Checkpoint != "Confirm component-http-api v44." || got.Details.CheckpointClass != core.WorkOrderCheckpointClassAuthorityConflict || !reflect.DeepEqual(got.Details.Citations, documentCitationRefs(citations)) {
 		t.Fatalf("details = %+v", got.Details)
 	}
 	wantChoices := []Choice{
@@ -137,7 +140,7 @@ func TestCitedProposalsDeduplicateAndOrder(t *testing.T) {
 		{Tier: "requirement", ID: "b", Version: 4}, {Tier: "system_design", ID: "a", Version: 9},
 		{Tier: "system_design", ID: "b", Version: 1}, {Tier: "system_design", ID: "b", Version: 2},
 	}
-	if got := CitedProposals(citations, pending); !reflect.DeepEqual(got, want) {
+	if got := CitedProposals(citations, CitedAuthorityFacts{Pending: pending}); !reflect.DeepEqual(got, want) {
 		t.Fatalf("cited = %+v, want %+v", got, want)
 	}
 }
@@ -241,7 +244,7 @@ func TestAgentQuestionConfirmedCitedRevisionsAsksForRecovery(t *testing.T) {
 		got.Question != "Recover the order with direction to continue under the confirmed versions?" {
 		t.Fatalf("next action = %s/%s %q / %q / %q", got.Actor, got.Kind, got.Label, got.Summary, got.Question)
 	}
-	if strings.Contains(got.Question, "author") || len(got.Details.PendingProposals) != 0 || !reflect.DeepEqual(got.Details.Citations, citations) {
+	if strings.Contains(got.Question, "author") || len(got.Details.PendingProposals) != 0 || !reflect.DeepEqual(got.Details.Citations, documentCitationRefs(citations)) {
 		t.Fatalf("question %q proposals %+v citations %+v", got.Question, got.Details.PendingProposals, got.Details.Citations)
 	}
 	direction := "Continue under the newly confirmed authority: req-installation-and-agent-guidance v8, component-installer v10, component-agent-skill v9."
@@ -316,24 +319,226 @@ func TestAgentQuestionPendingProposalOutranksConfirmedCase(t *testing.T) {
 	}
 }
 
+// documentCitationRefs is how details state document citations: unchanged.
+func documentCitationRefs(citations []core.WorkOrderAuthorityConflictCitation) []CitationRef {
+	out := make([]CitationRef, len(citations))
+	for i, citation := range citations {
+		out[i] = CitationRef{DocumentID: citation.DocumentID, CitedVersion: citation.CitedVersion, StatementOrSectionID: citation.StatementOrSectionID}
+	}
+	return out
+}
+
 // The suggested direction is the sentence an authority-confirmed recovery
-// records (feature-bounded-automatic-recovery AR-3a).
+// records (feature-bounded-automatic-recovery AR-3a). It names a document by
+// its new version and a decision by its replacement, each once, in
+// first-citation order (DEC-199).
 func TestConfirmedAuthorityDirectionNamesEachDocumentOnce(t *testing.T) {
 	citations := []core.WorkOrderAuthorityConflictCitation{{DocumentID: "b", CitedVersion: 1}, {DocumentID: "a", CitedVersion: 2}, {DocumentID: "b", CitedVersion: 3}}
 	ids := CitedDocumentIDs(citations)
 	if !reflect.DeepEqual(ids, []string{"b", "a"}) {
 		t.Fatalf("ids = %v", ids)
 	}
-	if got := ConfirmedAuthorityDirection(ids, map[string]int{"a": 3, "b": 4}); got != "Continue under the newly confirmed authority: b v4, a v3." {
+	documents := func(a, b int) CitedAuthorityFacts {
+		return CitedAuthorityFacts{Documents: map[string]CitedDocument{"a": {CurrentVersion: a}, "b": {CurrentVersion: b}}, Decisions: decisionFacts("DEC-1 superseded by DEC-2", "DEC-2 confirmed for DEC-1")}
+	}
+	if got := ConfirmedAuthorityDirection(ids, documents(3, 4)); got != "Continue under the newly confirmed authority: b v4, a v3." {
 		t.Fatalf("direction = %q", got)
 	}
-	if !CitedRevisionsConfirmed(citations, map[string]CitedDocument{"a": {CurrentVersion: 3}, "b": {CurrentVersion: 2}}) {
+	mixed := []core.WorkOrderAuthorityConflictCitation{{DocumentID: "b", CitedVersion: 1}, {DocumentID: "DEC-1"}, {DocumentID: "a", CitedVersion: 2}, {DocumentID: "DEC-1", StatementOrSectionID: "2"}, {DocumentID: "b", CitedVersion: 3}}
+	if got := ResolveCitedAuthority(mixed, documents(3, 4)); !got.Answered || got.Direction != "Continue under the newly confirmed authority: b v4, DEC-1 by DEC-2, a v3." {
+		t.Fatalf("mixed answer = %+v", got)
+	}
+	if !CitedRevisionsConfirmed(citations, documents(3, 2)) {
 		t.Fatal("every document is newer than its lowest citation, want confirmed")
 	}
-	if CitedRevisionsConfirmed(citations, map[string]CitedDocument{"a": {CurrentVersion: 3}, "b": {CurrentVersion: 1}}) {
+	if CitedRevisionsConfirmed(citations, documents(3, 1)) {
 		t.Fatal("b v1 is not newer than its lowest citation v1, want unconfirmed")
 	}
-	if CitedRevisionsConfirmed(nil, map[string]CitedDocument{"a": {CurrentVersion: 3}}) {
+	if CitedRevisionsConfirmed(mixed, documents(3, 2)) {
+		t.Fatal("a stop that also cites a decision needs every document citation answered, want unconfirmed")
+	}
+	if CitedRevisionsConfirmed(nil, documents(3, 0)) {
 		t.Fatal("a checkpoint without citations is never confirmed")
+	}
+}
+
+// decisionFacts indexes decisions written as "ID status [by|for ID]...": by
+// names the replacement, and for names the decision it replaces.
+func decisionFacts(rows ...string) map[string]core.Decision {
+	out := map[string]core.Decision{}
+	for _, row := range rows {
+		fields := strings.Fields(row)
+		decision := core.Decision{ID: fields[0], Statement: "Statement of " + fields[0], Status: core.DecisionStatus(fields[1])}
+		for i := 2; i+1 < len(fields); i += 2 {
+			if fields[i] == "by" {
+				decision.SupersededBy = fields[i+1]
+			} else {
+				decision.Supersedes = fields[i+1]
+			}
+		}
+		out[decision.ID] = decision
+	}
+	return out
+}
+
+// Each state of a cited decision, alone and beside a document citation in
+// both orders, gives one set of offers, one withheld reason, and one
+// suggested direction (component-work-orders rule 9; component-next-action
+// rule 5; DEC-199).
+func TestAgentQuestionCitedDecisionStates(t *testing.T) {
+	now := time.Date(2026, 12, 22, 9, 0, 0, 0, time.UTC)
+	const (
+		proposed = "Cited proposals need a decision"
+		answered = "Every cited conflict has an answer"
+		needed   = "A cited conflict needs an answer"
+		withheld = "DEC-1 was replaced by DEC-2. You can dismiss DEC-3."
+	)
+	states := []struct {
+		name      string
+		decisions map[string]core.Decision
+		offers    []string
+		refusals  []Refusal
+		successor string
+	}{
+		{name: "a confirmed alone", decisions: decisionFacts("DEC-1 confirmed")},
+		{name: "b one proposed", decisions: decisionFacts("DEC-1 confirmed", "DEC-2 proposed for DEC-1"),
+			offers: []string{"confirm DEC-2", "dismiss DEC-2"}},
+		{name: "c two proposed", decisions: decisionFacts("DEC-1 confirmed", "DEC-10 proposed for DEC-1", "DEC-9 proposed for DEC-1"),
+			offers: []string{"confirm DEC-9", "dismiss DEC-9", "confirm DEC-10", "dismiss DEC-10"}},
+		{name: "d one won, one proposed", decisions: decisionFacts("DEC-1 superseded by DEC-2", "DEC-2 confirmed for DEC-1", "DEC-3 proposed for DEC-1"),
+			offers: []string{"dismiss DEC-3"}, refusals: []Refusal{{Choice: "confirm:decision:DEC-3", Text: withheld}}, successor: "DEC-2"},
+		{name: "e replaced", decisions: decisionFacts("DEC-1 superseded by DEC-2", "DEC-2 confirmed for DEC-1"), successor: "DEC-2"},
+		{name: "f replaced twice, proposal on the middle", decisions: decisionFacts("DEC-1 superseded by DEC-2", "DEC-2 superseded by DEC-3 for DEC-1", "DEC-3 confirmed for DEC-2", "DEC-4 proposed for DEC-2"), successor: "DEC-3"},
+		{name: "g last proposal dismissed", decisions: decisionFacts("DEC-1 confirmed", "DEC-2 dismissed for DEC-1")},
+		{name: "unread decision", decisions: nil},
+		{name: "missing replacement", decisions: decisionFacts("DEC-1 superseded by DEC-2")},
+		{name: "link on one side only", decisions: decisionFacts("DEC-1 superseded by DEC-2", "DEC-2 confirmed")},
+		{name: "cycle", decisions: decisionFacts("DEC-1 superseded by DEC-2 for DEC-2", "DEC-2 superseded by DEC-1 for DEC-1")},
+	}
+	documents := []struct {
+		name            string
+		current         int
+		pending         int
+		answered, holds bool
+	}{
+		{name: "no document", answered: true},
+		{name: "unchanged document", current: 1},
+		{name: "pending version", current: 1, pending: 2, holds: true},
+		{name: "newer version", current: 2, answered: true},
+		{name: "pending above a newer version", current: 2, pending: 3, answered: true, holds: true},
+	}
+	for _, state := range states {
+		for _, document := range documents {
+			for _, shape := range []string{"once", "twice", "reversed"} {
+				if document.current == 0 && shape == "reversed" {
+					continue
+				}
+				t.Run(state.name+"/"+document.name+"/"+shape, func(t *testing.T) {
+					citations := []core.WorkOrderAuthorityConflictCitation{{DocumentID: "DEC-1"}}
+					if shape == "twice" {
+						citations = append(citations, core.WorkOrderAuthorityConflictCitation{DocumentID: "DEC-1", StatementOrSectionID: "3"})
+					}
+					named := "DEC-1 by " + state.successor
+					if document.current > 0 {
+						cited := core.WorkOrderAuthorityConflictCitation{DocumentID: "req-a", CitedVersion: 1}
+						if shape == "reversed" {
+							citations, named = append([]core.WorkOrderAuthorityConflictCitation{cited}, citations...), "req-a v2, "+named
+						} else {
+							citations, named = append(citations, cited), named+", req-a v2"
+						}
+					}
+					in := checkpointInput(now, core.WorkOrderCheckpointClassAuthorityConflict, citations, []ProposalRef{{Tier: "decision", ID: "DEC-1"}, {Tier: "system_design", ID: "component-unrelated", Version: 2}})
+					in.Capabilities, in.CitedDecisions = allCaps(), state.decisions
+					in.CitedDocuments = map[string]CitedDocument{"req-a": {CurrentVersion: document.current}}
+					offers := slices.Clone(state.offers)
+					if document.holds {
+						in.PendingProposals = append(in.PendingProposals, ProposalRef{Tier: "requirement", ID: "req-a", Version: document.pending})
+						name := fmt.Sprintf("req-a v%d", document.pending)
+						offers = append(offers, "confirm "+name, "dismiss "+name)
+					}
+					direction := ""
+					label := needed
+					switch {
+					case len(offers) > 0:
+						label = proposed
+					case state.successor != "" && document.answered:
+						label, direction = answered, "Continue under the newly confirmed authority: "+named+"."
+					}
+
+					got := Project(in)
+					if got.Kind != KindAgentQuestion || got.Label != label {
+						t.Fatalf("next action = %s %q, want %q", got.Kind, got.Label, label)
+					}
+					var offered []string
+					for _, choice := range got.Choices {
+						if choice.ID == "answer" {
+							if choice.Direction != direction || !choice.Allowed {
+								t.Fatalf("answer = %+v, want direction %q", choice, direction)
+							}
+							continue
+						}
+						offered = append(offered, strings.ToLower(choice.Label[:1])+choice.Label[1:])
+						if id, isDecision := strings.CutPrefix(choice.Label[len("confirm "):], "DEC-"); isDecision {
+							act := choice.Label[:len("confirm")]
+							if want := "/v1/decisions/DEC-" + id + "/" + strings.ToLower(act); choice.Path != want || choice.Method != "POST" || choice.Capability != string(core.CapabilityConfirmDocuments) || strings.Contains(choice.Effect, " v0") {
+								t.Fatalf("decision choice = %+v, want POST %s", choice, want)
+							}
+						}
+					}
+					if !slices.Equal(offered, offers) || !hasChoice(got, "answer") {
+						t.Fatalf("offers = %q, want %q and an answer", offered, offers)
+					}
+					if !reflect.DeepEqual(got.Details.Refusals, state.refusals) {
+						t.Fatalf("refusals = %+v, want %+v", got.Details.Refusals, state.refusals)
+					}
+					for _, ref := range got.Details.PendingProposals {
+						if ref.Tier != "decision" {
+							continue
+						}
+						wantConfirm := slices.Contains(state.offers, "confirm "+ref.ID)
+						if ref.Supersedes != "DEC-1" || ref.Version != 0 || ref.CanConfirm == nil || *ref.CanConfirm != wantConfirm || (ref.ConfirmWithheldReason == "") != wantConfirm {
+							t.Fatalf("proposal = %+v, want can_confirm %v", ref, wantConfirm)
+						}
+					}
+					if len(got.Details.Citations) != len(citations) {
+						t.Fatalf("citations = %+v", got.Details.Citations)
+					}
+					for i, ref := range got.Details.Citations {
+						raw, err := json.Marshal(ref)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if ref.DocumentID == "req-a" {
+							if want := `{"document_id":"req-a","cited_version":1}`; string(raw) != want {
+								t.Fatalf("document citation = %s, want %s", raw, want)
+							}
+							continue
+						}
+						if ref.DocumentKind != "decision" || ref.StatementOrSectionID != citations[i].StatementOrSectionID || ref.ConfirmedSuccessorID != state.successor || ref.NewerConfirmed != (state.successor != "") || strings.Contains(string(raw), "version") {
+							t.Fatalf("decision citation = %s, want successor %q and no version", raw, state.successor)
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
+// A chain of exactly the limit resolves to its last decision. One more
+// replacement leaves only that citation unanswered and names no decision from
+// the middle (DEC-199).
+func TestResolveCitedAuthorityReplacementLimit(t *testing.T) {
+	for _, tc := range []struct {
+		replacements int
+		successor    string
+	}{{1, "DEC-101"}, {MaxDecisionReplacements, fmt.Sprintf("DEC-%d", 100+MaxDecisionReplacements)}, {MaxDecisionReplacements + 1, ""}} {
+		rows := []string{"DEC-1 superseded by DEC-2", "DEC-2 confirmed for DEC-1", fmt.Sprintf("DEC-%d confirmed for DEC-%d", 100+tc.replacements, 99+tc.replacements)}
+		for i := range tc.replacements {
+			rows = append(rows, fmt.Sprintf("DEC-%d superseded by DEC-%d for DEC-%d", 100+i, 101+i, 99+i))
+		}
+		got := ResolveCitedAuthority([]core.WorkOrderAuthorityConflictCitation{{DocumentID: "DEC-100"}, {DocumentID: "DEC-1"}}, CitedAuthorityFacts{Decisions: decisionFacts(rows...)})
+		if got.Citations[0].Successor != tc.successor || got.Citations[1].Successor != "DEC-2" || got.Answered != (tc.successor != "") || (got.Direction == "") != (tc.successor == "") {
+			t.Fatalf("%d replacements = %+v, want successor %q", tc.replacements, got, tc.successor)
+		}
 	}
 }

@@ -31,6 +31,10 @@ type NextActionOptions struct {
 	// ProposalsLoaded distinguishes a loaded empty selection from an unread one.
 	ProposalsLoaded bool
 	Proposals       []core.PendingProposal
+	// CitedDecisionsLoaded shares the caller's ListCitedDecisions read, which
+	// must cover every decision the tasks' checkpoints cite.
+	CitedDecisionsLoaded bool
+	CitedDecisions       map[string]core.Decision
 	// MergeReadiness returns the last-known readiness peek of a
 	// merge_approval gate without a forge call, or nil when none is known
 	// (DEC-64(3); DEC-61).
@@ -190,6 +194,9 @@ func ReadNextActions(ctx context.Context, st Store, tasks []core.Task, opts Next
 		}
 	}
 	if err := readCitedDocuments(ctx, st, tasks, inputs, checkpointed); err != nil {
+		return nil, err
+	}
+	if err := readCitedDecisions(ctx, st, inputs, opts); err != nil {
 		return nil, err
 	}
 	out := make(map[string]nextaction.NextAction, len(tasks))
@@ -444,11 +451,15 @@ func readCitedDocuments(ctx context.Context, st Store, tasks []core.Task, inputs
 	var documentIDs []string
 	for _, i := range checkpointed {
 		taskIDs = append(taskIDs, tasks[i].ID)
-		for _, id := range nextaction.CitedDocumentIDs(assemblerCitations(inputs[i])) {
+		cited, _ := nextaction.SplitCitedIDs(nextaction.CitedDocumentIDs(assemblerCitations(inputs[i])))
+		for _, id := range cited {
 			if !slices.Contains(documentIDs, id) {
 				documentIDs = append(documentIDs, id)
 			}
 		}
+	}
+	if len(documentIDs) == 0 {
+		return nil
 	}
 	sort.Strings(documentIDs)
 	heads, err := st.ListDocumentHeads(ctx, documentIDs)
@@ -460,7 +471,7 @@ func readCitedDocuments(ctx context.Context, st Store, tasks []core.Task, inputs
 		return err
 	}
 	for _, i := range checkpointed {
-		ids := nextaction.CitedDocumentIDs(assemblerCitations(inputs[i]))
+		ids, _ := nextaction.SplitCitedIDs(nextaction.CitedDocumentIDs(assemblerCitations(inputs[i])))
 		out := make(map[string]nextaction.CitedDocument, len(ids))
 		for _, id := range ids {
 			head, ok := heads[id]
@@ -481,14 +492,15 @@ func readCitedDocuments(ctx context.Context, st Store, tasks []core.Task, inputs
 // readCitedProposals reads, in one ListPendingProposalsForDocuments call, the
 // pending revisions of every document a batch task's citations name, and
 // issues none when no task cites a document. Task-origin, decision, and
-// task-context proposals are never read: the projection selects only
-// nextaction.CitedProposals.
+// task-context proposals are never read here: the projection selects only
+// nextaction.CitedProposals, and readCitedDecisions reads the proposed
+// replacements of cited decisions.
 func readCitedProposals(ctx context.Context, st Store, inputs []nextaction.Input) error {
 	perTask := make([][]string, len(inputs))
 	seen := map[string]bool{}
 	var documentIDs []string
 	for i := range inputs {
-		ids := nextaction.CitedDocumentIDs(slices.Concat(nextaction.PlanRiskCheckpointCitations(inputs[i]), inputs[i].Markers.Citations))
+		ids, _ := nextaction.SplitCitedIDs(inputCitedIDs(inputs[i]))
 		perTask[i] = ids
 		for _, id := range ids {
 			if !seen[id] {
@@ -517,6 +529,44 @@ func readCitedProposals(ctx context.Context, st Store, inputs []nextaction.Input
 			}
 		}
 		inputs[i].PendingProposals = pendingProposalRefs(mine)
+	}
+	return nil
+}
+
+// inputCitedIDs lists every document and decision that the input's plan risk
+// order or its checkpoint order cites.
+func inputCitedIDs(input nextaction.Input) []string {
+	return nextaction.CitedDocumentIDs(slices.Concat(nextaction.PlanRiskCheckpointCitations(input), input.Markers.Citations))
+}
+
+// readCitedDecisions fills CitedDecisions for the batch's tasks that cite a
+// decision, from one ListCitedDecisions call or the caller's shared read, and
+// issues none when no task cites one. Each input holds the whole batch's
+// decisions: the projection reads only those its citations reach. Any read
+// error fails the projection (component-next-action rule 1; DEC-199).
+func readCitedDecisions(ctx context.Context, st Store, inputs []nextaction.Input, opts NextActionOptions) error {
+	var citing []int
+	var decisionIDs []string
+	for i := range inputs {
+		_, ids := nextaction.SplitCitedIDs(inputCitedIDs(inputs[i]))
+		if len(ids) > 0 {
+			citing = append(citing, i)
+			decisionIDs = append(decisionIDs, ids...)
+		}
+	}
+	if len(citing) == 0 {
+		return nil
+	}
+	decisions := opts.CitedDecisions
+	if !opts.CitedDecisionsLoaded {
+		sort.Strings(decisionIDs)
+		var err error
+		if decisions, err = st.ListCitedDecisions(ctx, slices.Compact(decisionIDs)); err != nil {
+			return err
+		}
+	}
+	for _, i := range citing {
+		inputs[i].CitedDecisions = decisions
 	}
 	return nil
 }

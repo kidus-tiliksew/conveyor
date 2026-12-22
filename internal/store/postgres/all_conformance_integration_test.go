@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/kidus-tiliksew/conveyor/internal/changes"
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/httpapi"
@@ -23,6 +24,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/store/dbmetrics"
 	"github.com/kidus-tiliksew/conveyor/internal/store/postgres/db"
 	"github.com/kidus-tiliksew/conveyor/internal/store/storetest"
+	"github.com/kidus-tiliksew/conveyor/internal/taskops"
 	githubtrigger "github.com/kidus-tiliksew/conveyor/internal/trigger/github"
 	"github.com/kidus-tiliksew/conveyor/internal/workorder"
 )
@@ -666,4 +668,467 @@ func oauthStoredRows(t *testing.T, ctx context.Context, st *Store) []storetest.O
 		}
 	}
 	return out
+}
+
+// decisionClockRace is one released order that cites a decision, with the
+// writers and the order clock run against it on real transactions.
+type decisionClockRace struct {
+	st            *Store
+	ctx, human    context.Context
+	taskID, order string
+	cited         string
+}
+
+func newDecisionClockRace(t *testing.T) *decisionClockRace {
+	t.Helper()
+	st := conformanceStore(t)
+	workspaceID := "decision-race-" + strings.ToLower(core.NewTaskID())
+	base, cancel := context.WithTimeout(store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), workspaceID), time.Minute)
+	t.Cleanup(cancel)
+	if _, err := st.BootstrapWorkspaceConfig(base, &config.Config{Workspace: workspaceID, Repos: []config.Repo{{Name: "conveyor", URL: "https://example.test/conveyor", Base: "main"}}}); err != nil {
+		t.Fatal(err)
+	}
+	r := &decisionClockRace{st: st, ctx: base, human: store.WithActor(base, store.Actor{ID: "operator", Role: core.ActorHuman})}
+	r.cited = storetest.ConfirmCitedDecision(t, st, base, "")
+	r.taskID = core.NewTaskID()
+	r.order = r.taskID + "-implement-1"
+	now := time.Now().UTC()
+	if err := st.CreateTask(base, core.Task{ID: r.taskID, Workspace: workspaceID, Repo: "conveyor", Title: "Decision race", BaseBranch: "main", Branch: "conveyor/task-" + r.taskID, State: core.TaskRunning, NextStage: core.StageImplement, CreatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateJob(base, core.Job{ID: r.order, TaskID: r.taskID, Stage: core.StageImplement, State: core.JobPending}); err != nil {
+		t.Fatal(err)
+	}
+	if err := storetest.CreateWorkOrder(base, st, core.WorkOrder{ID: r.order, TaskID: r.taskID, JobID: r.order, Stage: core.StageImplement, State: core.WorkOrderQueued, QueueEnteredAt: now, QueueDeadline: now.Add(time.Hour), CreatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := storetest.ClaimWorkOrder(base, st, r.order, core.WorkOrderClaim{ClaimantID: "worker", SessionID: "session", ClientToken: "token", Lease: time.Hour, ExecutionTimeout: time.Hour}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := storetest.ReleaseWorkerClaim(base, st, r.order, "worker", core.WorkOrderRelease{
+		SessionID: "session", Reason: core.WorkOrderReleaseReasonOperatorCheckpointReached, Cause: core.WorkOrderReleaseCauseOperatorAction, Outcome: core.WorkOrderOutcomeReleased,
+		Checkpoint: &core.WorkOrderCheckpoint{DecisionRequest: "Replace the cited decision.", Class: core.WorkOrderCheckpointClassAuthorityConflict, Citations: []core.WorkOrderAuthorityConflictCitation{{DocumentID: r.cited}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+// hold blocks every insert into table from its own connection, so the next
+// transaction that writes there stops with its earlier row locks held. It
+// returns the holder's backend and its release.
+func (r *decisionClockRace) hold(t *testing.T, table string) (uint32, func()) {
+	t.Helper()
+	conn, err := conformanceSchema.admin.Acquire(r.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := conn.Begin(r.ctx)
+	if err != nil {
+		conn.Release()
+		t.Fatal(err)
+	}
+	release := sync.OnceFunc(func() {
+		_ = tx.Rollback(context.WithoutCancel(r.ctx))
+		conn.Release()
+	})
+	t.Cleanup(release)
+	if _, err = tx.Exec(r.ctx, "LOCK TABLE "+pgx.Identifier{conformanceSchema.name, table}.Sanitize()+" IN SHARE MODE"); err != nil {
+		t.Fatal(err)
+	}
+	return conn.Conn().PgConn().PID(), release
+}
+
+// awaitBlockedBy returns the backend that waits for holder and runs a
+// statement holding fragment. It reads the server's own lock view and fails
+// when done reports that the waiting call returned instead.
+func (r *decisionClockRace) awaitBlockedBy(t *testing.T, holder uint32, fragment string, done <-chan error) uint32 {
+	t.Helper()
+	ticker := time.NewTicker(2 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		var pid int64
+		err := conformanceSchema.admin.QueryRow(r.ctx, `SELECT pid FROM pg_stat_activity WHERE $1::integer=ANY(pg_blocking_pids(pid)) AND position($2::text in query)>0 LIMIT 1`, int64(holder), fragment).Scan(&pid)
+		if err == nil {
+			return uint32(pid)
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			t.Fatalf("read blocked backends: %v", err)
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("the call returned (%v) instead of waiting at %q", err, fragment)
+		case <-r.ctx.Done():
+			t.Fatalf("nothing waited at %q: %v", fragment, r.ctx.Err())
+		case <-ticker.C:
+		}
+	}
+}
+
+func (r *decisionClockRace) start(call func() error) <-chan error {
+	done := make(chan error, 1)
+	go func() { done <- call() }()
+	return done
+}
+
+func (r *decisionClockRace) finish(t *testing.T, done <-chan error, what string) error {
+	t.Helper()
+	select {
+	case err := <-done:
+		return err
+	case <-r.ctx.Done():
+		t.Fatalf("%s never finished: %v", what, r.ctx.Err())
+	}
+	return nil
+}
+
+func (r *decisionClockRace) tick() error {
+	_, err := taskops.New(r.st).TickOrderClock(r.ctx, time.Now().UTC())
+	return err
+}
+
+func (r *decisionClockRace) confirm(id string) func() error {
+	return func() error { _, err := r.st.ConfirmDecision(r.human, id); return err }
+}
+
+func (r *decisionClockRace) dismiss(id string) func() error {
+	return func() error { _, err := r.st.DismissDecision(r.human, id); return err }
+}
+
+// requireDecision reads one decision's committed row.
+func (r *decisionClockRace) requireDecision(t *testing.T, id string, status core.DecisionStatus, supersededBy string) {
+	t.Helper()
+	decision, err := r.st.GetDecision(r.ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decision.Status != status || decision.SupersededBy != supersededBy {
+		t.Fatalf("%s is %s by %q, want %s by %q", id, decision.Status, decision.SupersededBy, status, supersededBy)
+	}
+}
+
+// proposals lists the committed proposals that name the cited decision.
+func (r *decisionClockRace) proposals(t *testing.T) []string {
+	t.Helper()
+	decisions, err := r.st.ListDecisions(r.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, decision := range decisions {
+		if decision.Status == core.DecisionProposed && decision.Supersedes == r.cited {
+			out = append(out, decision.ID)
+		}
+	}
+	return out
+}
+
+func (r *decisionClockRace) propose(supersedes string) func() error {
+	return func() error {
+		_, err := r.st.ProposeDecision(r.human, core.Decision{Statement: "Racing decision.", Context: "Race.", AlternativesRejected: "None.", Origin: core.DecisionOriginOperator, Supersedes: supersedes})
+		return err
+	}
+}
+
+// requireRecoveries checks the order, its recovery events, and its ledger
+// rows: none and the original stop, or one that names successor.
+func (r *decisionClockRace) requireRecoveries(t *testing.T, successor string) {
+	t.Helper()
+	order, err := r.st.GetWorkOrder(r.ctx, r.order)
+	if err != nil {
+		t.Fatal(err)
+	}
+	events, err := r.st.ListEvents(r.ctx, r.taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var directions []string
+	for _, event := range events {
+		if event.Kind == "work_order.recovered" {
+			var payload struct {
+				Direction string `json:"direction"`
+			}
+			if err = json.Unmarshal(event.Payload, &payload); err != nil {
+				t.Fatal(err)
+			}
+			directions = append(directions, payload.Direction)
+		}
+	}
+	var ledger int
+	if err = conformanceSchema.pool.QueryRow(r.ctx, `SELECT count(*) FROM work_order_recoveries WHERE workspace_id=$1 AND work_order_id=$2`, workspace(r.ctx), r.order).Scan(&ledger); err != nil {
+		t.Fatal(err)
+	}
+	if successor == "" {
+		if len(directions) != 0 || ledger != 0 || order.Checkpoint == nil || order.LastAttemptOutcome != core.WorkOrderOutcomeReleased {
+			t.Fatalf("directions=%q ledger=%d order=%+v, want the original stop", directions, ledger, order)
+		}
+		return
+	}
+	want := "Continue under the newly confirmed authority: " + r.cited + " by " + successor + "."
+	if len(directions) != 1 || directions[0] != want || ledger != 1 || order.OperatorDirection != want || order.Checkpoint != nil || order.AutomaticRecoveryCount != 0 {
+		t.Fatalf("directions=%q ledger=%d order=%+v, want one recovery %q", directions, ledger, order, want)
+	}
+}
+
+// TestDecisionClockSerialization runs each decision writer against the order
+// clock's cited-decision read in both orders. A table lock stops one side
+// inside its transaction, the server reports the other side waiting, and only
+// then does the first side go on, so no timing decides an outcome
+// (component-work-orders rule 9; DEC-199).
+func TestDecisionClockSerialization(t *testing.T) {
+	integrationDatabaseURL(t)
+	const locking = "FROM decisions WHERE workspace_id=$1 AND id=$2 FOR SHARE"
+
+	t.Run("the clock waits for a confirmation and names it", func(t *testing.T) {
+		r := newDecisionClockRace(t)
+		won := storetest.ProposeCitedDecision(t, r.st, r.ctx, r.cited)
+		holder, release := r.hold(t, "events")
+		confirmed := r.start(r.confirm(won))
+		writer := r.awaitBlockedBy(t, holder, "events", confirmed)
+		ticked := r.start(r.tick)
+		r.awaitBlockedBy(t, writer, locking, ticked)
+		release()
+		if err := errors.Join(r.finish(t, confirmed, "confirmation"), r.finish(t, ticked, "clock")); err != nil {
+			t.Fatal(err)
+		}
+		r.requireRecoveries(t, won)
+	})
+
+	t.Run("the clock waits for a confirmation and still sees its sibling", func(t *testing.T) {
+		r := newDecisionClockRace(t)
+		won, left := storetest.ProposeCitedDecision(t, r.st, r.ctx, r.cited), storetest.ProposeCitedDecision(t, r.st, r.ctx, r.cited)
+		holder, release := r.hold(t, "events")
+		confirmed := r.start(r.confirm(won))
+		writer := r.awaitBlockedBy(t, holder, "events", confirmed)
+		ticked := r.start(r.tick)
+		r.awaitBlockedBy(t, writer, locking, ticked)
+		release()
+		if err := errors.Join(r.finish(t, confirmed, "confirmation"), r.finish(t, ticked, "clock")); err != nil {
+			t.Fatal(err)
+		}
+		r.requireRecoveries(t, "")
+
+		// A dismissal locks only its proposal, so the clock does not wait for
+		// it: it holds the order, and the dismissal's own committed notice
+		// brings the pass that resumes it.
+		holder, release = r.hold(t, "events")
+		dismissed := r.start(r.dismiss(left))
+		r.awaitBlockedBy(t, holder, "events", dismissed)
+		if err := r.tick(); err != nil {
+			t.Fatal(err)
+		}
+		r.requireRecoveries(t, "")
+		notices := r.st.Changes().Subscribe(workspace(r.ctx), changes.Deadline)
+		defer notices.Close()
+		select {
+		case n := <-notices.C():
+			t.Fatalf("uncommitted dismissal raised %+v", n)
+		default:
+		}
+		release()
+		if err := r.finish(t, dismissed, "dismissal"); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-notices.C():
+		case <-r.ctx.Done():
+			t.Fatal("the committed dismissal raised no deadline notice")
+		}
+		if err := r.tick(); err != nil {
+			t.Fatal(err)
+		}
+		r.requireRecoveries(t, won)
+	})
+
+	// The proposal is inserted while the clock's locking statement already
+	// waits, so only a second statement's snapshot can hold it.
+	t.Run("the clock reads a proposal committed during its wait", func(t *testing.T) {
+		r := newDecisionClockRace(t)
+		holder, release := r.hold(t, "events")
+		proposed := r.start(r.propose(r.cited))
+		writer := r.awaitBlockedBy(t, holder, "events", proposed)
+		var authority store.CitedAuthority
+		read := r.start(func() error {
+			return pgx.BeginFunc(r.ctx, conformanceSchema.pool, func(tx pgx.Tx) (err error) {
+				authority, err = citedAuthorityTx(r.ctx, tx, []string{r.cited})
+				return err
+			})
+		})
+		r.awaitBlockedBy(t, writer, locking, read)
+		release()
+		if err := errors.Join(r.finish(t, proposed, "proposal"), r.finish(t, read, "clock read")); err != nil {
+			t.Fatal(err)
+		}
+		pending := 0
+		for _, decision := range authority.Decisions {
+			if decision.Status == core.DecisionProposed && decision.Supersedes == r.cited {
+				pending++
+			}
+		}
+		if pending != 1 || len(authority.Decisions) != 2 {
+			t.Fatalf("clock read = %+v, want %s and the proposal committed during the wait", authority.Decisions, r.cited)
+		}
+		if err := r.tick(); err != nil {
+			t.Fatal(err)
+		}
+		r.requireRecoveries(t, "")
+	})
+
+	// Clock first: a transaction holds the clock's own read, uncommitted. Each
+	// writer has its own fixture, so neither result depends on the other.
+	const writing = "FROM decisions WHERE workspace_id=$1 AND id=$2 FOR UPDATE"
+	readClock := func(t *testing.T, r *decisionClockRace) (pgx.Tx, store.CitedAuthority) {
+		t.Helper()
+		tx, err := conformanceSchema.pool.Begin(r.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = tx.Rollback(context.WithoutCancel(r.ctx)) })
+		authority, err := citedAuthorityTx(r.ctx, tx, []string{r.cited})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tx, authority
+	}
+	t.Run("a proposal waits for the clock", func(t *testing.T) {
+		r := newDecisionClockRace(t)
+		tx, authority := readClock(t, r)
+		if len(authority.Decisions) != 1 {
+			t.Fatalf("clock read = %+v, want %s alone", authority.Decisions, r.cited)
+		}
+		written := r.start(r.propose(r.cited))
+		r.awaitBlockedBy(t, tx.Conn().PgConn().PID(), writing, written)
+		if got := r.proposals(t); len(got) != 0 {
+			t.Fatalf("proposals while the clock holds its read = %v, want none", got)
+		}
+		if err := tx.Commit(r.ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.finish(t, written, "proposal"); err != nil {
+			t.Fatal(err)
+		}
+		if got := r.proposals(t); len(got) != 1 {
+			t.Fatalf("proposals after the clock committed = %v, want the new one", got)
+		}
+		if err := r.tick(); err != nil {
+			t.Fatal(err)
+		}
+		r.requireRecoveries(t, "")
+	})
+	t.Run("a confirmation waits for the clock", func(t *testing.T) {
+		r := newDecisionClockRace(t)
+		rival := storetest.ProposeCitedDecision(t, r.st, r.ctx, r.cited)
+		tx, authority := readClock(t, r)
+		if authority.Decisions[rival].Status != core.DecisionProposed {
+			t.Fatalf("clock read = %+v, want the pending %s", authority.Decisions, rival)
+		}
+		written := r.start(r.confirm(rival))
+		r.awaitBlockedBy(t, tx.Conn().PgConn().PID(), writing, written)
+		r.requireDecision(t, r.cited, core.DecisionConfirmed, "")
+		if err := tx.Commit(r.ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.finish(t, written, "confirmation"); err != nil {
+			t.Fatal(err)
+		}
+		r.requireDecision(t, r.cited, core.DecisionSuperseded, rival)
+		r.requireDecision(t, rival, core.DecisionConfirmed, "")
+		r.requireRecoveries(t, "")
+		if err := r.tick(); err != nil {
+			t.Fatal(err)
+		}
+		r.requireRecoveries(t, rival)
+	})
+	// A dismissal locks only its own proposal, which the clock's read does not
+	// lock, so it commits while the clock still holds that read. The clock
+	// decides from what it read and keeps the order stopped, and the
+	// dismissal's own notice brings the pass that resumes it.
+	t.Run("a dismissal does not wait for the clock and wakes the next pass", func(t *testing.T) {
+		r := newDecisionClockRace(t)
+		won, left := storetest.ProposeCitedDecision(t, r.st, r.ctx, r.cited), storetest.ProposeCitedDecision(t, r.st, r.ctx, r.cited)
+		if err := r.confirm(won)(); err != nil {
+			t.Fatal(err)
+		}
+		tx, authority := readClock(t, r)
+		if authority.Decisions[left].Status != core.DecisionProposed || authority.Decisions[r.cited].SupersededBy != won {
+			t.Fatalf("clock read = %+v, want %s by %s with %s pending", authority.Decisions, r.cited, won, left)
+		}
+		notices := r.st.Changes().Subscribe(workspace(r.ctx), changes.Deadline)
+		defer notices.Close()
+		if err := r.finish(t, r.start(r.dismiss(left)), "dismissal while the clock holds its read"); err != nil {
+			t.Fatal(err)
+		}
+		r.requireDecision(t, left, core.DecisionDismissed, "")
+		order, err := r.st.GetWorkOrder(r.ctx, r.order)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if held := store.DecideAnsweredAuthorityRecovery(core.Task{ID: r.taskID, State: core.TaskRunning}, order, authority); held.Recover {
+			t.Fatalf("the clock's read resumed the order past %s: %+v", left, held)
+		}
+		if err := tx.Commit(r.ctx); err != nil {
+			t.Fatal(err)
+		}
+		r.requireRecoveries(t, "")
+		select {
+		case <-notices.C():
+		case <-r.ctx.Done():
+			t.Fatal("the committed dismissal raised no deadline notice")
+		}
+		if err := r.tick(); err != nil {
+			t.Fatal(err)
+		}
+		r.requireRecoveries(t, won)
+	})
+
+	// The clock stops after its read, before it records the recovery.
+	pausedClock := func(t *testing.T, r *decisionClockRace) (<-chan error, uint32, func()) {
+		t.Helper()
+		holder, release := r.hold(t, "work_order_recoveries")
+		ticked := r.start(r.tick)
+		return ticked, r.awaitBlockedBy(t, holder, "INSERT INTO work_order_recoveries", ticked), release
+	}
+	t.Run("a competing proposal waits for the recovery", func(t *testing.T) {
+		r := newDecisionClockRace(t)
+		won := storetest.ConfirmCitedDecision(t, r.st, r.ctx, r.cited)
+		ticked, clock, release := pausedClock(t, r)
+		proposed := r.start(r.propose(r.cited))
+		r.awaitBlockedBy(t, clock, writing, proposed)
+		release()
+		if err := r.finish(t, ticked, "clock"); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.finish(t, proposed, "proposal"); !errors.Is(err, store.ErrDecisionSupersessionConflict) {
+			t.Fatalf("proposal against the replaced decision = %v, want the supersession conflict", err)
+		}
+		r.requireRecoveries(t, won)
+	})
+
+	// The read's snapshot is the moment that counts: a replacement further
+	// along the chain that commits after it does not change this recovery.
+	for _, before := range []bool{true, false} {
+		t.Run(fmt.Sprintf("a later replacement commits before the read=%t", before), func(t *testing.T) {
+			r := newDecisionClockRace(t)
+			won := storetest.ConfirmCitedDecision(t, r.st, r.ctx, r.cited)
+			later := storetest.ProposeCitedDecision(t, r.st, r.ctx, won)
+			want := won
+			if before {
+				if err := r.confirm(later)(); err != nil {
+					t.Fatal(err)
+				}
+				want = later
+			}
+			ticked, _, release := pausedClock(t, r)
+			if !before {
+				if err := r.confirm(later)(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			release()
+			if err := r.finish(t, ticked, "clock"); err != nil {
+				t.Fatal(err)
+			}
+			r.requireRecoveries(t, want)
+		})
+	}
 }

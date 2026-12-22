@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -237,6 +238,82 @@ func TestMCPGetTaskStatusAgentQuestionParity(t *testing.T) {
 	}
 	if len(action.Choices) != 3 || action.Choices[0].Path != "/v1/system-designs/component-question/versions/2/confirm" || action.Choices[2].ID != "answer" {
 		t.Fatalf("choices = %+v", action.Choices)
+	}
+
+	// The same two reads agree on a decision stop: the proposal that can no
+	// longer be confirmed offers dismiss only, with the reason (DEC-199).
+	human := store.WithActor(f.ctx, store.Actor{ID: "operator", Role: core.ActorHuman})
+	propose := func(supersedes string) string {
+		t.Helper()
+		decision, err := f.store.ProposeDecision(human, core.Decision{Statement: "Question decision.", Context: "Fixture.", AlternativesRejected: "None.", Origin: core.DecisionOriginOperator, Supersedes: supersedes})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return decision.ID
+	}
+	confirm := func(id string) {
+		t.Helper()
+		if _, err := f.store.ConfirmDecision(human, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cited := propose("")
+	confirm(cited)
+	won, left := propose(cited), propose(cited)
+	decisionOrder := f.order("decision-question", core.StageImplement)
+	f.claimRun(decisionOrder, "usr_question", "decision-session")
+	if _, err = storetest.ReleaseWorkerClaim(f.ctx, f.store, decisionOrder, "worker-question", core.WorkOrderRelease{
+		SessionID: "decision-session", Reason: core.WorkOrderReleaseReasonOperatorCheckpointReached, Cause: core.WorkOrderReleaseCauseOperatorAction, Outcome: core.WorkOrderOutcomeReleased,
+		Checkpoint: &core.WorkOrderCheckpoint{DecisionRequest: "Replace the decision.", Class: core.WorkOrderCheckpointClassAuthorityConflict, Citations: []core.WorkOrderAuthorityConflictCitation{{DocumentID: cited, StatementOrSectionID: "1"}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	read := func(label string) nextaction.NextAction {
+		t.Helper()
+		text, isErr := f.call(userToken, "get_task_status", map[string]any{"workspace_id": governanceWorkspace, "task_id": "gov-task-decision-question"})
+		rest := f.rest(userToken, "/v1/tasks/gov-task-decision-question/next-action?workspace_id="+governanceWorkspace)
+		if got, want := decodeJSON(t, []byte(text)), decodeJSON(t, rest); isErr || !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s: MCP and REST next actions differ:\nmcp=%s\nrest=%s", label, text, rest)
+		}
+		if strings.Contains(text, `"cited_version"`) || strings.Contains(text, `"version"`) {
+			t.Fatalf("%s: a decision carries a version: %s", label, text)
+		}
+		var action nextaction.NextAction
+		if err := json.Unmarshal(rest, &action); err != nil {
+			t.Fatal(err)
+		}
+		return action
+	}
+	paths := func(action nextaction.NextAction) []string {
+		var out []string
+		for _, choice := range action.Choices {
+			out = append(out, choice.Path)
+		}
+		return out
+	}
+	recoverPath := "/v1/work-orders/" + decisionOrder + "/recover"
+	both := read("two proposals")
+	if want := []string{"/v1/decisions/" + won + "/confirm", "/v1/decisions/" + won + "/dismiss", "/v1/decisions/" + left + "/confirm", "/v1/decisions/" + left + "/dismiss", recoverPath}; !slices.Equal(paths(both), want) {
+		t.Fatalf("two proposals offer %q, want %q", paths(both), want)
+	}
+	confirm(won)
+	one := read("one won")
+	reason := cited + " was replaced by " + won + ". You can dismiss " + left + "."
+	if want := []string{"/v1/decisions/" + left + "/dismiss", recoverPath}; !slices.Equal(paths(one), want) || len(one.Details.Refusals) != 1 || one.Details.Refusals[0].Text != reason {
+		t.Fatalf("one won offers %q refusals %+v, want %q and %q", paths(one), one.Details.Refusals, want, reason)
+	}
+	if refs := one.Details.PendingProposals; len(refs) != 1 || refs[0].ID != left || refs[0].CanConfirm == nil || *refs[0].CanConfirm || refs[0].ConfirmWithheldReason != reason {
+		t.Fatalf("proposals = %+v, want %s withheld", refs, left)
+	}
+	if citation := one.Details.Citations[0]; citation.ConfirmedSuccessorID != won || citation.StatementOrSectionID != "1" || citation.DocumentTitle != "Question decision." {
+		t.Fatalf("citation = %+v, want %s by %s", citation, cited, won)
+	}
+	if _, err = f.store.DismissDecision(human, left); err != nil {
+		t.Fatal(err)
+	}
+	answered := read("answered")
+	if want := "Continue under the newly confirmed authority: " + cited + " by " + won + "."; len(answered.Choices) != 1 || answered.Choices[0].Direction != want {
+		t.Fatalf("answered choices = %+v, want the direction %q", answered.Choices, want)
 	}
 }
 

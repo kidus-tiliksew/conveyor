@@ -144,6 +144,11 @@ func (c *countingStore) ListDocumentHeads(ctx context.Context, ids []string) (ma
 	return c.Store.ListDocumentHeads(ctx, ids)
 }
 
+func (c *countingStore) ListCitedDecisions(ctx context.Context, ids []string) (map[string]core.Decision, error) {
+	c.count("ListCitedDecisions", ids)
+	return c.Store.ListCitedDecisions(ctx, ids)
+}
+
 func (c *countingStore) GetRequirement(ctx context.Context, id string) (core.Requirement, error) {
 	c.count("GetRequirement", []string{id})
 	return c.Store.GetRequirement(ctx, id)
@@ -919,4 +924,89 @@ func TestReadNextActionsReadsOnlyCitedProposalsAndMatchesGlobalOracle(t *testing
 	if _, err := store.ReadNextActions(f.ctx, failingProposalStore{f.st}, f.requested, opts); err == nil {
 		t.Fatal("failed proposal read returned no error")
 	}
+
+	// No task above cites a decision, so none of those reads selected one.
+	if _, err := store.ReadNextActions(f.ctx, counter, f.requested, opts); err != nil {
+		t.Fatal(err)
+	}
+	if calls := counter.reset(); calls["ListCitedDecisions"] != 0 || calls["ListDocumentHeads"] != 1 {
+		t.Fatalf("batch without a decision citation: %v, want its document read and no decision read", calls)
+	}
+
+	// Two tasks that cite decisions share one sorted selection, and each reads
+	// the proposals of its own cited decision only (DEC-199).
+	human := store.WithActor(f.ctx, store.Actor{ID: "operator", Role: core.ActorHuman})
+	propose := func(supersedes string) string {
+		t.Helper()
+		decision, err := f.st.ProposeDecision(human, core.Decision{Statement: "Batch decision.", Context: "Fixture.", AlternativesRejected: "None.", Origin: core.DecisionOriginOperator, Supersedes: supersedes})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return decision.ID
+	}
+	confirm := func(supersedes string) string {
+		t.Helper()
+		id := propose(supersedes)
+		if _, err := f.st.ConfirmDecision(human, id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	replaced, waiting := confirm(""), confirm("")
+	proposal, successor := propose(waiting), confirm(replaced)
+	batch := slices.Clone(f.requested)
+	cite := func(name string, citations ...core.WorkOrderAuthorityConflictCitation) string {
+		t.Helper()
+		task := f.task(t, name, core.TaskRunning, "")
+		f.order(t, task, core.StageImplement, 1, func(order *core.WorkOrder) {
+			order.State, order.LastAttemptOutcome = core.WorkOrderQueued, core.WorkOrderOutcomeReleased
+			order.Checkpoint = &core.WorkOrderCheckpoint{DecisionRequest: "Replace the cited decision.", Class: core.WorkOrderCheckpointClassAuthorityConflict, Citations: citations}
+		})
+		stored, err := f.st.GetTask(f.ctx, task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		batch = append(batch, stored)
+		return task.ID
+	}
+	answeredTask := cite("cites a replaced decision", core.WorkOrderAuthorityConflictCitation{DocumentID: replaced}, core.WorkOrderAuthorityConflictCitation{DocumentID: replaced})
+	waitingTask := cite("cites a decision with a proposal", core.WorkOrderAuthorityConflictCitation{DocumentID: waiting}, core.WorkOrderAuthorityConflictCitation{DocumentID: replaced})
+	cited, err := store.ReadNextActions(f.ctx, counter, batch, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if selections := counter.args["ListCitedDecisions"]; len(selections) != 1 || !slices.Equal(selections[0], []string{replaced, waiting}) {
+		t.Fatalf("cited decision selections=%v, want one of %s and %s", selections, replaced, waiting)
+	}
+	counter.reset()
+	if details := cited[answeredTask].Details; len(details.PendingProposals) != 0 || len(details.Citations) != 2 || details.Citations[0].ConfirmedSuccessorID != successor {
+		t.Fatalf("answered task details=%+v, want %s by %s", details, replaced, successor)
+	}
+	if details := cited[waitingTask].Details; len(details.PendingProposals) != 1 || details.PendingProposals[0].ID != proposal || details.PendingProposals[0].Supersedes != waiting {
+		t.Fatalf("waiting task details=%+v, want the proposal %s", details, proposal)
+	}
+	// A caller's shared read is used as given, and a failed read fails the
+	// whole read.
+	decisions, err := f.st.ListCitedDecisions(f.ctx, []string{replaced, waiting})
+	if err != nil {
+		t.Fatal(err)
+	}
+	shared := opts
+	shared.CitedDecisionsLoaded, shared.CitedDecisions = true, decisions
+	if got, err := store.ReadNextActions(f.ctx, counter, batch, shared); err != nil || !reflect.DeepEqual(got, cited) {
+		t.Fatalf("shared decisions changed the actions (%v)", err)
+	}
+	if calls := counter.reset(); calls["ListCitedDecisions"] != 0 {
+		t.Fatalf("shared decisions read again: %v", calls)
+	}
+	if got, err := store.ReadNextActions(f.ctx, failingDecisionStore{f.st}, batch, opts); err == nil || got != nil {
+		t.Fatalf("failed decision read = %v, %v; want no actions and an error", got, err)
+	}
+}
+
+// failingDecisionStore fails the cited-decision read.
+type failingDecisionStore struct{ store.Store }
+
+func (failingDecisionStore) ListCitedDecisions(context.Context, []string) (map[string]core.Decision, error) {
+	return nil, fmt.Errorf("decision read failed")
 }

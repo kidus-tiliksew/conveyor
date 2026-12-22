@@ -50,6 +50,9 @@ func TestEventDeadlineNotice(t *testing.T) {
 		{name: "configuration update is due at once", kind: "config.updated", payload: []byte(`{}`), want: at},
 		{name: "requirement confirmation is due at once", kind: "requirement.version_confirmed", payload: []byte(`{}`), want: at},
 		{name: "System Design confirmation is due at once", kind: "system_design.version_confirmed", payload: []byte(`{}`), want: at},
+		{name: "decision confirmation is due at once", kind: "decision.confirmed", payload: []byte(`{}`), want: at},
+		{name: "decision dismissal is due at once", kind: "decision.dismissed", payload: []byte(`{}`), want: at},
+		{name: "a proposed decision raises nothing", kind: "decision.proposed", payload: []byte(`{}`), none: true},
 		{name: "an unrelated event raises nothing", kind: "task.state_changed", payload: []byte(`{}`), none: true},
 		{name: "a review publication retry raises nothing", kind: "review.publication_retry", payload: []byte(`{}`), none: true},
 		// A verify order that loses its claim is due at once, so the next fire

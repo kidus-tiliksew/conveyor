@@ -1,10 +1,11 @@
 package nextaction
 
 import (
-	"github.com/kidus-tiliksew/conveyor/internal/riskpolicy"
+	"encoding/json"
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/riskpolicy"
 )
 
 const (
@@ -85,6 +86,10 @@ type Input struct {
 	// or unconfirmed document is absent (feature-operator-next-action NA-3,
 	// Agent-question presentation).
 	CitedDocuments map[string]CitedDocument
+	// CitedDecisions holds, by ID, each cited decision the store has, the
+	// decisions that replaced it in turn, and those proposed to replace it. A
+	// decision the workspace does not have is absent (DEC-199).
+	CitedDecisions map[string]core.Decision
 
 	Blockers []BlockerRef
 	// Blocks is the task's open dependents: the tasks whose latest queued
@@ -269,6 +274,11 @@ type CitedDocument struct {
 	PinnedVersion  int
 }
 
+// citedFacts gathers what the input read for the cited items.
+func (in Input) citedFacts() CitedAuthorityFacts {
+	return CitedAuthorityFacts{Documents: in.CitedDocuments, Pending: in.PendingProposals, Decisions: in.CitedDecisions}
+}
+
 type SpecRef struct {
 	Version int
 }
@@ -280,10 +290,56 @@ type PlanRiskOrderRef struct {
 	Order       core.WorkOrder
 }
 
+// ProposalRef names one pending proposal. A document version carries Version.
+// A decision proposal has no version: it names the decision it would replace
+// and whether that replacement can still be confirmed, with the reason when it
+// cannot (DEC-199).
 type ProposalRef struct {
-	Tier    string `json:"tier"`
-	ID      string `json:"id"`
-	Version int    `json:"version"`
+	Tier                  string `json:"tier"`
+	ID                    string `json:"id"`
+	Version               int    `json:"version,omitempty"`
+	Supersedes            string `json:"supersedes,omitempty"`
+	CanConfirm            *bool  `json:"can_confirm,omitempty"`
+	ConfirmWithheldReason string `json:"confirm_withheld_reason,omitempty"`
+}
+
+// citedID is the cited item the proposal would change: the decision a
+// decision proposal replaces, or the document itself.
+func (ref ProposalRef) citedID() string {
+	if ref.Tier == decisionTier {
+		return ref.Supersedes
+	}
+	return ref.ID
+}
+
+// CitationRef is one checkpoint citation as details state it. A document
+// citation carries the cited version and clause unchanged. A decision has no
+// version, so its citation carries its title and its confirmed replacement
+// instead (req-260820-394cac AC-4.1; DEC-199).
+type CitationRef struct {
+	DocumentID           string `json:"document_id"`
+	CitedVersion         int    `json:"cited_version"`
+	StatementOrSectionID string `json:"statement_or_section_id,omitempty"`
+	DocumentKind         string `json:"document_kind,omitempty"`
+	DocumentTitle        string `json:"document_title,omitempty"`
+	ConfirmedSuccessorID string `json:"confirmed_successor_id,omitempty"`
+	NewerConfirmed       bool   `json:"newer_confirmed,omitempty"`
+}
+
+// MarshalJSON leaves cited_version out of a decision citation and always
+// states newer_confirmed there; a document citation keeps its recorded fields.
+func (ref CitationRef) MarshalJSON() ([]byte, error) {
+	if ref.DocumentKind != decisionTier {
+		return json.Marshal(core.WorkOrderAuthorityConflictCitation{DocumentID: ref.DocumentID, CitedVersion: ref.CitedVersion, StatementOrSectionID: ref.StatementOrSectionID})
+	}
+	return json.Marshal(struct {
+		DocumentKind         string `json:"document_kind"`
+		DocumentID           string `json:"document_id"`
+		DocumentTitle        string `json:"document_title"`
+		StatementOrSectionID string `json:"statement_or_section_id,omitempty"`
+		ConfirmedSuccessorID string `json:"confirmed_successor_id,omitempty"`
+		NewerConfirmed       bool   `json:"newer_confirmed"`
+	}{ref.DocumentKind, ref.DocumentID, ref.DocumentTitle, ref.StatementOrSectionID, ref.ConfirmedSuccessorID, ref.NewerConfirmed})
 }
 
 type BlockerRef struct {
@@ -332,7 +388,7 @@ type Choice struct {
 	Allowed    bool   `json:"allowed"`
 	// Direction is the suggested recovery direction a client may offer as
 	// the editable default. Only the answer choice of a checkpoint whose
-	// cited revisions are all confirmed carries it (req-260820-394cac AC-2.4;
+	// cited items all have a confirmed answer carries it (req-260820-394cac AC-2.4;
 	// feature-operator-next-action NA-4).
 	Direction string `json:"direction,omitempty"`
 }
@@ -407,11 +463,11 @@ type Details struct {
 	FindingDispute     *FindingDisputeDetails     `json:"finding_dispute,omitempty"`
 	// Citations are the checkpoint's citations with the cited version and
 	// statement or section unchanged (req-260820-394cac AC-4.1).
-	Citations        []core.WorkOrderAuthorityConflictCitation `json:"citations,omitempty"`
-	PendingProposals []ProposalRef                             `json:"pending_proposals,omitempty"`
-	Secondary        []Secondary                               `json:"secondary,omitempty"`
-	Refusals         []Refusal                                 `json:"refusals,omitempty"`
-	MergeReadiness   string                                    `json:"merge_readiness,omitempty"`
+	Citations        []CitationRef `json:"citations,omitempty"`
+	PendingProposals []ProposalRef `json:"pending_proposals,omitempty"`
+	Secondary        []Secondary   `json:"secondary,omitempty"`
+	Refusals         []Refusal     `json:"refusals,omitempty"`
+	MergeReadiness   string        `json:"merge_readiness,omitempty"`
 	// Dispositions is present only on verification_disposition, and only on a
 	// full read: a compact read skips it (component-next-action invariant 15).
 	Dispositions []Disposition `json:"dispositions,omitempty"`

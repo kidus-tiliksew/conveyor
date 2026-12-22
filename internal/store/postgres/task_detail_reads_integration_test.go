@@ -3,6 +3,8 @@ package postgres
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -15,6 +17,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/httpapi"
+	"github.com/kidus-tiliksew/conveyor/internal/nextaction"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/store/storetest"
 )
@@ -253,4 +256,98 @@ func TestTaskDetailSelectsNoPinBodyIntegration(t *testing.T) {
 			t.Fatalf("detail%s audit marks = %v, want only %s", view, marks, pinned)
 		}
 	}
+}
+
+// TestCitedDecisionsBatch observes the cited-decision read at the driver: one
+// statement for several cited decisions and their chains, no result with a
+// failed row, and an end to a cycle that only raw SQL can record (DEC-199).
+func TestCitedDecisionsBatch(t *testing.T) {
+	cfg, err := pgxpool.ParseConfig(integrationDatabaseURL(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tracer := &detailReadTracer{}
+	cfg.ConnConfig.Tracer = tracer
+	pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	if err = Migrate(store.WithActor(t.Context(), store.SystemActor()), pool); err != nil {
+		t.Fatal(err)
+	}
+	st := newStore(pool)
+	workspaceID := "cited-decisions-" + core.NewTaskID()
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), workspaceID)
+	if _, err = st.BootstrapWorkspaceConfig(ctx, &config.Config{Workspace: workspaceID, Repos: []config.Repo{{Name: "conveyor", URL: "https://example.test/conveyor", Base: "main"}}}); err != nil {
+		t.Fatal(err)
+	}
+	var roots []string
+	for range 3 {
+		root := storetest.ConfirmCitedDecision(t, st, ctx, "")
+		storetest.ProposeCitedDecision(t, st, ctx, root)
+		storetest.ConfirmCitedDecision(t, st, ctx, storetest.ConfirmCitedDecision(t, st, ctx, root))
+		roots = append(roots, root)
+	}
+	var decisions map[string]core.Decision
+	queries, rows := tracer.observe(t, func() (readErr error) {
+		decisions, readErr = st.ListCitedDecisions(ctx, roots)
+		return readErr
+	})
+	if len(queries) != 1 || rows != 12 || len(decisions) != 12 {
+		t.Fatalf("read issued %d statements for %d rows and %d decisions, want 1 for 12: %q", len(queries), rows, len(decisions), queries)
+	}
+	if queries, _ := tracer.observe(t, func() error { _, err := st.ListCitedDecisions(ctx, nil); return err }); len(queries) != 0 {
+		t.Fatalf("empty selection issued %q", queries)
+	}
+
+	cyclic := decisions[roots[0]]
+	if _, err = pool.Exec(ctx, `UPDATE decisions SET superseded_by=$3 WHERE workspace_id=$1 AND id=$2`, workspaceID, cyclic.SupersededBy, cyclic.ID); err != nil {
+		t.Fatal(err)
+	}
+	if decisions, err = st.ListCitedDecisions(ctx, roots[:2]); err != nil {
+		t.Fatalf("a cycle failed the read: %v", err)
+	}
+	answer := nextaction.ResolveCitedAuthority([]core.WorkOrderAuthorityConflictCitation{{DocumentID: roots[0]}, {DocumentID: roots[1]}}, nextaction.CitedAuthorityFacts{Decisions: decisions})
+	if answer.Answered || answer.Direction != "" || answer.Citations[0].Successor != "" || answer.Citations[1].Successor == "" {
+		t.Fatalf("answer = %+v, want only %s answered", answer, roots[1])
+	}
+
+	requireNoPartialDecisions(t, collectCitedDecisions)
+}
+
+// requireNoPartialDecisions fails the second row, and then the iteration
+// after two good rows, and requires no decision with either error.
+func requireNoPartialDecisions(t *testing.T, collect func(detailRows) (map[string]core.Decision, error)) {
+	t.Helper()
+	if got, err := collect(&failingDecisionRows{rows: 2}); err != nil || len(got) != 2 {
+		t.Fatalf("good rows = %+v, %v", got, err)
+	}
+	for name, rows := range map[string]*failingDecisionRows{"scan": {rows: 2, scanErrAt: 2}, "iteration": {rows: 2, iterationErr: true}} {
+		if got, err := collect(rows); err == nil || got != nil {
+			t.Fatalf("%s error returned %+v, %v; want no decision and the error", name, got, err)
+		}
+	}
+}
+
+type failingDecisionRows struct {
+	rows, scanErrAt, read int
+	iterationErr          bool
+}
+
+func (r *failingDecisionRows) Next() bool { r.read++; return r.read <= r.rows }
+
+func (r *failingDecisionRows) Scan(dest ...any) error {
+	if r.read == r.scanErrAt {
+		return errors.New("scan failed")
+	}
+	*dest[0].(*string) = fmt.Sprintf("DEC-%d", r.read)
+	return nil
+}
+
+func (r *failingDecisionRows) Err() error {
+	if r.iterationErr {
+		return errors.New("iteration failed")
+	}
+	return nil
 }
