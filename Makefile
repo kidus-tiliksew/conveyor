@@ -185,7 +185,13 @@ ui: web-deps
 	cd web && npm run build
 
 dashboard-fresh: ui
-	git diff --exit-code -- internal/httpapi/dashboard
+	@files=$$(git ls-files --others -- internal/httpapi/dashboard) || exit 1; \
+	status=0; \
+	if [ -n "$$files" ]; then \
+		printf 'dashboard-fresh: untracked bundle files:\n%s\n' "$$files" >&2; status=1; \
+	fi; \
+	git diff --exit-code -- internal/httpapi/dashboard || status=1; \
+	exit $$status
 
 TEST_PREREQUISITES = compose-check dashboard-fresh test-release test-validation test-validation-environment vk10-runtime
 test: $(TEST_PREREQUISITES)
