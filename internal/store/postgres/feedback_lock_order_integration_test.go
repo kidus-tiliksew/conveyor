@@ -84,13 +84,14 @@ type lockOrderWriter struct {
 
 // lockOrderCase is one bounded case. st observes and probes, and first and
 // second each hold one connection, so their backend PID names the one session
-// a call runs on.
+// a call runs on. bystanders hold rows that no call may wait for.
 type lockOrderCase struct {
 	*testing.T
 	ctx           context.Context
 	cancel        context.CancelFunc
 	st            *Store
 	first, second *Store
+	bystanders    []*lockOrderHold
 }
 
 func newLockOrderCase(t *testing.T, st, first, second *Store) (*lockOrderCase, *lockOrderFixture) {
@@ -211,6 +212,16 @@ FROM pg_locks l JOIN pg_stat_activity a ON a.pid=l.pid WHERE a.pid=$1 AND NOT l.
 	return wait, true
 }
 
+// requireNoBystander fails the case when the call waits for a bystander.
+func (c *lockOrderCase) requireNoBystander(call *lockOrderCall, wait lockOrderWait) {
+	c.Helper()
+	for _, bystander := range c.bystanders {
+		if slices.Contains(wait.blockers, bystander.pid) {
+			c.Fatalf("%s on session %d waits for session %d, which holds only rows it must not lock: %+v", call.name, call.pid, bystander.pid, wait)
+		}
+	}
+}
+
 // awaitWait returns once PostgreSQL reports that the call's session waits for
 // the blocker in the locking read of row. A wait for the blocker in any other
 // statement, such as a later UPDATE of the same row, fails: that call skipped
@@ -223,6 +234,7 @@ func (c *lockOrderCase) awaitWait(call *lockOrderCall, blocker int32, row lockOr
 	for {
 		if wait, waiting := c.waitOf(call); waiting {
 			last = wait
+			c.requireNoBystander(call, wait)
 			if slices.Contains(wait.blockers, blocker) {
 				if strings.HasPrefix(wait.statement, "SELECT ") && strings.Contains(wait.statement, " FROM "+row.table+" WHERE ") && strings.HasSuffix(wait.statement, " FOR "+row.mode) {
 					return
@@ -240,9 +252,8 @@ func (c *lockOrderCase) awaitWait(call *lockOrderCall, blocker int32, row lockOr
 	}
 }
 
-// awaitDone returns the call's result. The call fails the case when it waits
-// for a session of holds, which hold rows the call must not lock.
-func (c *lockOrderCase) awaitDone(call *lockOrderCall, holds ...*lockOrderHold) error {
+// awaitDone returns the call's result.
+func (c *lockOrderCase) awaitDone(call *lockOrderCall) error {
 	c.Helper()
 	ticker := time.NewTicker(lockOrderPoll)
 	defer ticker.Stop()
@@ -255,16 +266,9 @@ func (c *lockOrderCase) awaitDone(call *lockOrderCall, holds ...*lockOrderHold) 
 			c.Fatalf("%s on session %d never finished: %v, last wait %+v", call.name, call.pid, c.ctx.Err(), last)
 		case <-ticker.C:
 		}
-		if len(holds) == 0 {
-			continue
-		}
 		if wait, waiting := c.waitOf(call); waiting {
 			last = wait
-			for _, hold := range holds {
-				if slices.Contains(wait.blockers, hold.pid) {
-					c.Fatalf("%s on session %d waits for session %d, which holds only rows it must not lock: %+v", call.name, call.pid, hold.pid, wait)
-				}
-			}
+			c.requireNoBystander(call, wait)
 		}
 	}
 }
@@ -400,11 +404,11 @@ func lockOrderWriters() []lockOrderWriter {
 	}
 }
 
-// finishWriter requires the writer to finish while the unlocked rows are
-// still held, and checks what it stored.
-func (c *lockOrderCase) finishWriter(w lockOrderWriter, f *lockOrderFixture, call *lockOrderCall, holds ...*lockOrderHold) {
+// finishWriter requires the writer to finish while the bystanders still hold
+// their rows, and checks what it stored.
+func (c *lockOrderCase) finishWriter(w lockOrderWriter, f *lockOrderFixture, call *lockOrderCall) {
 	c.Helper()
-	c.must(w.name, c.awaitDone(call, holds...))
+	c.must(w.name, c.awaitDone(call))
 	w.check(c, f)
 	if after := c.keyState(f, f.oldKeyID); after != f.oldKey {
 		c.Fatalf("%s changed the old key from %s to %s", w.name, f.oldKey, after)
@@ -439,14 +443,13 @@ func TestFeedbackLockOrderIntegration(t *testing.T) {
 	first, second := oneConnection(), oneConnection()
 
 	for _, w := range lockOrderWriters() {
-		begin := func(t *testing.T) (*lockOrderCase, *lockOrderFixture, []lockOrderRow, []*lockOrderHold) {
+		begin := func(t *testing.T) (*lockOrderCase, *lockOrderFixture, []lockOrderRow) {
 			t.Helper()
 			c, f := newLockOrderCase(t, st, first, second)
-			var holds []*lockOrderHold
 			if w.unlocked != nil {
-				holds = append(holds, c.hold(w.unlocked(f)...))
+				c.bystanders = append(c.bystanders, c.hold(w.unlocked(f)...))
 			}
-			return c, f, w.locks(f), holds
+			return c, f, w.locks(f)
 		}
 		run := func(c *lockOrderCase, f *lockOrderFixture) *lockOrderCall {
 			return c.start(w.name, c.first, func(ctx context.Context, st *Store) error { return w.run(ctx, st, f) })
@@ -454,7 +457,7 @@ func TestFeedbackLockOrderIntegration(t *testing.T) {
 		count := len(w.locks(&lockOrderFixture{}))
 		for k := range count {
 			t.Run(w.name+"/waits for "+w.locks(&lockOrderFixture{})[k].table, func(t *testing.T) {
-				c, f, locks, holds := begin(t)
+				c, f, locks := begin(t)
 				// The writer's own order must be free to take before lock k.
 				c.hold(locks[:k]...).release()
 				blocker := c.hold(locks[k])
@@ -467,13 +470,13 @@ func TestFeedbackLockOrderIntegration(t *testing.T) {
 					c.Fatalf("%s on session %d waits for %s and already holds %s %v", w.name, call.pid, locks[k].table, locks[k+1].table, locks[k+1].args)
 				}
 				blocker.release()
-				c.finishWriter(w, f, call, holds...)
+				c.finishWriter(w, f, call)
 			})
 		}
 		// No later wait shows the strength of the last lock. A FOR KEY SHARE
 		// holder blocks FOR UPDATE and not FOR NO KEY UPDATE.
 		t.Run(w.name+"/strength of the last lock", func(t *testing.T) {
-			c, f, locks, holds := begin(t)
+			c, f, locks := begin(t)
 			last := locks[count-1]
 			shared := last
 			shared.mode = "KEY SHARE"
@@ -483,9 +486,9 @@ func TestFeedbackLockOrderIntegration(t *testing.T) {
 				c.awaitWait(call, sharer.pid, last)
 				sharer.release()
 			} else {
-				holds = append(holds, sharer)
+				c.bystanders = append(c.bystanders, sharer)
 			}
-			c.finishWriter(w, f, call, holds...)
+			c.finishWriter(w, f, call)
 		})
 	}
 
