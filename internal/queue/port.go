@@ -39,6 +39,17 @@ func DecodeArgs[T any](job Job) (T, error) {
 	return args, nil
 }
 
+// ArgsWorkspaceMatches reports whether the workspace a job's arguments name is
+// the workspace of the log partition that holds the job. A handler calls it
+// right after it decodes the arguments. On false it completes the job with no
+// read, no write, and no outside call, because a retry cannot repair the job.
+// On true it works in job.WorkspaceID. The comparison is exact, and a job with
+// no partition workspace matches nothing (component-durable-queue, How it
+// works, step 1).
+func ArgsWorkspaceMatches(job Job, argsWorkspace string) bool {
+	return job.WorkspaceID != "" && argsWorkspace == job.WorkspaceID
+}
+
 // Handler works one job. Returning nil completes it; returning a SnoozeError
 // reschedules the same row after its duration without counting a failure;
 // any other error records a failed attempt and the driver retries per the

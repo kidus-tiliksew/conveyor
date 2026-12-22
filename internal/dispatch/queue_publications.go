@@ -26,8 +26,12 @@ func (w *githubIssuePublicationWorker) Work(ctx context.Context, job queue.Job) 
 	if err != nil {
 		return err
 	}
+	if !queue.ArgsWorkspaceMatches(job, args.WorkspaceID) {
+		logForeignJob(job, args.WorkspaceID)
+		return nil
+	}
 	ctx = store.WithActor(ctx, store.SystemActor(fmt.Sprintf("queue:github-issue-publication:%s", job.ID)))
-	ctx = store.WithWorkspace(ctx, args.WorkspaceID)
+	ctx = store.WithWorkspace(ctx, job.WorkspaceID)
 	lifecycle, ok, err := w.dispatcher.Store.GetGitHubLifecycle(ctx, args.TaskID)
 	if err != nil || !ok || lifecycle.State == core.GitHubPublicationPublished || lifecycle.State == core.GitHubPublicationSkipped {
 		return err
@@ -162,8 +166,11 @@ func (w *githubIssuePublicationWorker) Discarded(ctx context.Context, job queue.
 		log.Printf("queue job %s: discard: decode job: %v", job.ID, err)
 		return nil
 	}
+	if !queue.ArgsWorkspaceMatches(job, args.WorkspaceID) {
+		return nil
+	}
 	ctx = store.WithActor(ctx, store.SystemActor(fmt.Sprintf("queue:github-issue-publication:%s", job.ID)))
-	ctx = store.WithWorkspace(ctx, args.WorkspaceID)
+	ctx = store.WithWorkspace(ctx, job.WorkspaceID)
 	lifecycle, ok, err := w.dispatcher.Store.GetGitHubLifecycle(ctx, args.TaskID)
 	if err != nil || !ok {
 		return err
@@ -185,8 +192,12 @@ func (w *reviewPublicationWorker) Work(ctx context.Context, job queue.Job) error
 	if err != nil {
 		return err
 	}
+	if !queue.ArgsWorkspaceMatches(job, args.WorkspaceID) {
+		logForeignJob(job, args.WorkspaceID)
+		return nil
+	}
 	ctx = store.WithActor(ctx, store.SystemActor(fmt.Sprintf("queue:review-publication:%s", job.ID)))
-	ctx = store.WithWorkspace(ctx, args.WorkspaceID)
+	ctx = store.WithWorkspace(ctx, job.WorkspaceID)
 	publication, err := w.dispatcher.Store.GetReviewPublication(ctx, args.ReviewWorkOrderID)
 	if err != nil || (publication.State == core.ReviewPublicationPublished && publication.CommentID > 0) {
 		return err
@@ -304,8 +315,11 @@ func (w *reviewPublicationWorker) Discarded(ctx context.Context, job queue.Job, 
 		log.Printf("queue job %s: discard: decode job: %v", job.ID, err)
 		return nil
 	}
+	if !queue.ArgsWorkspaceMatches(job, args.WorkspaceID) {
+		return nil
+	}
 	ctx = store.WithActor(ctx, store.SystemActor(fmt.Sprintf("queue:review-publication:%s", job.ID)))
-	ctx = store.WithWorkspace(ctx, args.WorkspaceID)
+	ctx = store.WithWorkspace(ctx, job.WorkspaceID)
 	publication, err := w.dispatcher.Store.GetReviewPublication(ctx, args.ReviewWorkOrderID)
 	if errors.Is(err, store.ErrNotFound) {
 		return nil
