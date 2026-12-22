@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"slices"
 	"strings"
@@ -12,7 +13,6 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
 
@@ -96,7 +96,7 @@ type lockOrderCase struct {
 
 func newLockOrderCase(t *testing.T, st, first, second *Store) (*lockOrderCase, *lockOrderFixture) {
 	t.Helper()
-	f := &lockOrderFixture{workspace: "lock-order-" + core.NewTaskID()}
+	f := &lockOrderFixture{workspace: "lock-order-" + strings.ToLower(rand.Text())}
 	ctx, cancel := context.WithTimeout(store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), f.workspace), lockOrderCaseLimit)
 	t.Cleanup(cancel)
 	c := &lockOrderCase{T: t, ctx: ctx, cancel: cancel, st: st, first: first, second: second}
@@ -198,7 +198,20 @@ type lockOrderWait struct {
 	blockers            []int32
 }
 
+// waitOf reads the wait of the call's session. PostgreSQL samples the
+// statement and the lock at different moments, so the read that finds a new
+// wait can pair it with the statement before it. The rows stay held while the
+// case looks, so a second read, begun after the wait was seen, pairs the wait
+// with its own statement.
 func (c *lockOrderCase) waitOf(call *lockOrderCall) (lockOrderWait, bool) {
+	c.Helper()
+	if _, waiting := c.sampleWait(call); !waiting {
+		return lockOrderWait{}, false
+	}
+	return c.sampleWait(call)
+}
+
+func (c *lockOrderCase) sampleWait(call *lockOrderCall) (lockOrderWait, bool) {
 	c.Helper()
 	var wait lockOrderWait
 	err := c.st.pool.QueryRow(c.ctx, `SELECT l.locktype, a.query, pg_blocking_pids(a.pid)

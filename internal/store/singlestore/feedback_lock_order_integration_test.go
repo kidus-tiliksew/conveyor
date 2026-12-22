@@ -2,6 +2,7 @@ package singlestore
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"errors"
 	"strconv"
@@ -12,7 +13,6 @@ import (
 	"github.com/go-sql-driver/mysql"
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
-	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
 
@@ -145,7 +145,7 @@ type lockOrderCase struct {
 
 func newLockOrderCase(t *testing.T, st *Store) (*lockOrderCase, *lockOrderFixture) {
 	t.Helper()
-	f := &lockOrderFixture{workspace: "lock-order-" + core.NewTaskID()}
+	f := &lockOrderFixture{workspace: "lock-order-" + strings.ToLower(rand.Text())}
 	ctx, cancel := context.WithTimeout(store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), f.workspace), lockOrderCaseLimit)
 	t.Cleanup(cancel)
 	c := &lockOrderCase{T: t, ctx: ctx, cancel: cancel, st: st}
@@ -277,7 +277,13 @@ func (c *lockOrderCase) awaitWait(call *lockOrderCall, blocker int64, step lockO
 	ticker := time.NewTicker(lockOrderPoll)
 	defer ticker.Stop()
 	for {
-		for _, wait := range c.waits("BLOCKING_ID", blocker) {
+		waits := c.waits("BLOCKING_ID", blocker)
+		if len(waits) > 0 {
+			// The blocker stays held, so a read that begins after a wait was
+			// seen cannot pair that wait with an earlier statement.
+			waits = c.waits("BLOCKING_ID", blocker)
+		}
+		for _, wait := range waits {
 			if !step.matches(wait.statement) {
 				c.Fatalf("%s waits for session %d in the wrong statement, want its %s %q: %+v", call.name, blocker, step.name, step.statement, wait)
 			}
