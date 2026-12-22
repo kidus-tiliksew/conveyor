@@ -10,7 +10,6 @@ import (
 	"reflect"
 	"slices"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -438,36 +437,47 @@ func runWorkspaceActs(t *testing.T, x Fixture) {
 }
 
 // decisionWakeBudget bounds each wait of runDecisionWake. Every wait ends on a
-// signal, so the bound decides no outcome.
+// recorded pass or on the alarm's own target. Running out of time only fails.
 const decisionWakeBudget = 20 * time.Second
+
+// decisionPass is one fire of the alarm: its order-clock pass and the deadline
+// read that follows it.
+type decisionPass struct {
+	started           time.Time
+	clockErr, readErr error
+}
 
 // decisionAlarm is one real deadline alarm on the backend's own log and hub,
 // whose clock handler is the task plane's order clock.
 type decisionAlarm struct {
 	x       Fixture
 	runtime *logqueue.Runtime
-	// passes counts completed clock passes, and reads the deadline read that
-	// ends each one.
-	started, passes atomic.Int64
-	reads           chan struct{}
+	// passes holds each fire once its deadline read has returned.
+	passes chan decisionPass
+	// marker is the time of the last marker notice. Each one is earlier than
+	// the one before, so it becomes the alarm's target.
+	marker time.Time
 }
 
 func startDecisionAlarm(t *testing.T, x Fixture) *decisionAlarm {
 	t.Helper()
-	a := &decisionAlarm{x: x, reads: make(chan struct{}, 1024)}
+	// Every stored deadline of the suite is an hour away, past each marker.
+	a := &decisionAlarm{x: x, passes: make(chan decisionPass, 1024), marker: time.Now().UTC().Truncate(time.Second).Add(30 * time.Minute)}
+	// The alarm runs the clock and then reads the deadline on one goroutine.
+	var fire decisionPass
 	a.runtime = logqueue.NewRuntime(x.Backend.Log(), logqueue.Options{
 		Workspaces: []string{x.Workspace}, Changes: x.Backend.Changes(), Logf: t.Logf,
 		Deadlines: func(ctx context.Context, workspace string, after time.Time) (time.Time, bool, error) {
 			next, ok, err := x.Backend.NextDeadline(store.WithWorkspace(ctx, workspace), after)
-			a.reads <- struct{}{}
+			fire.readErr = err
+			a.passes <- fire
 			return next, ok, err
 		},
 	})
 	a.runtime.Register(queue.Registration{Kind: queue.OrderClockArgs{}.Kind(), Handle: func(ctx context.Context, _ queue.Job) error {
-		a.started.Add(1)
-		_, err := taskops.New(x.Backend).TickOrderClock(store.WithActor(store.WithWorkspace(ctx, x.Workspace), store.SystemActor()), time.Now().UTC())
-		a.passes.Add(1)
-		return err
+		fire = decisionPass{started: time.Now().UTC()}
+		_, fire.clockErr = taskops.New(x.Backend).TickOrderClock(store.WithActor(store.WithWorkspace(ctx, x.Workspace), store.SystemActor()), fire.started)
+		return fire.clockErr
 	}})
 	requireOK(t, a.runtime.Start(context.Background()))
 	t.Cleanup(func() {
@@ -475,57 +485,99 @@ func startDecisionAlarm(t *testing.T, x Fixture) *decisionAlarm {
 		defer cancel()
 		_ = a.runtime.StopAndCancel(ctx)
 	})
-	a.awaitPass(t, 0, "startup")
+	a.awaitPass(t, "startup")
+	a.drain(t)
 	return a
 }
 
-// awaitPass waits until a clock pass numbered above before has completed with
-// its deadline read, and the alarm then sleeps with nothing due soon.
-func (a *decisionAlarm) awaitPass(t *testing.T, before int64, what string) {
+// succeeded fails the test on a fire whose clock pass or deadline read failed,
+// because a pass that did nothing proves nothing.
+func (a *decisionAlarm) succeeded(t *testing.T, pass decisionPass, what string) {
+	t.Helper()
+	if pass.clockErr != nil {
+		t.Fatalf("the clock pass after %s failed: %v", what, pass.clockErr)
+	}
+	if pass.readErr != nil {
+		t.Fatalf("the deadline read after %s failed: %v", what, pass.readErr)
+	}
+}
+
+// awaitPass returns the next successful fire.
+func (a *decisionAlarm) awaitPass(t *testing.T, what string) decisionPass {
+	t.Helper()
+	select {
+	case pass := <-a.passes:
+		a.succeeded(t, pass, what)
+		return pass
+	case <-time.After(decisionWakeBudget):
+		t.Fatalf("%s ran no clock pass", what)
+	}
+	return decisionPass{}
+}
+
+// drain returns once the alarm has served every notice raised before the call
+// and sleeps, and reports how many fires that took. It publishes a marker
+// notice with a time of its own, far ahead. A subscription holds one notice,
+// so an alarm that sleeps until exactly that time has taken every earlier one,
+// has no retry waiting, and starts its next pass for a later notice only. A
+// marker that merged into an earlier notice is lost with that notice's fire,
+// so the next one follows it.
+func (a *decisionAlarm) drain(t *testing.T) int {
 	t.Helper()
 	deadline := time.After(decisionWakeBudget)
-	for a.passes.Load() <= before {
-		select {
-		case <-a.reads:
-		case <-deadline:
-			t.Fatalf("%s ran no clock pass: %d passes", what, a.passes.Load())
-		}
-	}
+	poll := time.NewTicker(time.Millisecond)
+	defer poll.Stop()
+	fires := 0
 	for {
-		passes := a.passes.Load()
-		if target, armed := a.runtime.AlarmTarget(a.x.Workspace); (!armed || time.Until(target) > 30*time.Minute) && a.started.Load() == passes {
-			// The alarm can still hold a notice it has not taken; a quiet
-			// moment with no new pass shows that it does not.
-			select {
-			case <-a.reads:
-			case <-time.After(50 * time.Millisecond):
-				if a.started.Load() == passes {
-					return
+		a.marker = a.marker.Add(-time.Second)
+		a.x.Backend.Changes().Publish(changes.Notice{Workspace: a.x.Workspace, Kind: changes.Deadline, At: a.marker})
+		for lost := false; !lost; {
+			if target, armed := a.runtime.AlarmTarget(a.x.Workspace); armed && target.Equal(a.marker) {
+				// The alarm sleeps, so every fire so far is recorded.
+				for {
+					select {
+					case pass := <-a.passes:
+						a.succeeded(t, pass, "an earlier notice")
+						fires++
+						continue
+					default:
+					}
+					return fires
 				}
 			}
-			continue
-		}
-		select {
-		case <-a.reads:
-		case <-time.After(5 * time.Millisecond):
-		case <-deadline:
-			t.Fatalf("the alarm never went idle after %s", what)
+			select {
+			case pass := <-a.passes:
+				a.succeeded(t, pass, "an earlier notice")
+				fires++
+				lost = true
+			case <-poll.C:
+			case <-deadline:
+				target, armed := a.runtime.AlarmTarget(a.x.Workspace)
+				t.Fatalf("the alarm never slept until the marker %s: target %s armed %t", a.marker, target, armed)
+			}
 		}
 	}
 }
 
-// commit runs one act against the idle alarm. The act must commit a deadline
-// notice, and that notice must run a clock pass; the test itself runs none.
+// commit runs one act against the drained alarm. The act must commit a
+// deadline notice. The alarm sleeps with nothing else to serve, so its next
+// fire answers that notice, and it must be the only one.
 func (a *decisionAlarm) commit(t *testing.T, what string, act func()) {
 	t.Helper()
-	before := a.passes.Load()
+	a.drain(t)
 	notices := a.x.Backend.Changes().Subscribe(a.x.Workspace, changes.Deadline)
 	defer notices.Close()
 	act()
-	if n := awaitNotice(t, notices, "deadline notice after "+what); n.Kind != changes.Deadline || n.Workspace != a.x.Workspace {
+	n := awaitNotice(t, notices, "deadline notice after "+what)
+	if n.Kind != changes.Deadline || n.Workspace != a.x.Workspace || n.At.IsZero() {
 		t.Fatalf("%s raised %+v", what, n)
 	}
-	a.awaitPass(t, before, what)
+	if pass := a.awaitPass(t, what); pass.started.Before(n.At) {
+		t.Fatalf("the pass after %s started at %s, before its notice at %s", what, pass.started, n.At)
+	}
+	if more := a.drain(t); more != 0 {
+		t.Fatalf("%s ran %d more passes for one committed notice", what, more)
+	}
 }
 
 // runDecisionWake proves that confirming or dismissing a decision through its
@@ -697,6 +749,17 @@ func runDecisionWake(t *testing.T, x Fixture) {
 			second := requireRecovered(t, taskID, orderID, 2, "Continue under the newly confirmed authority: "+won+" by "+next+".", "["+decisionCitation(won, next)+"]")
 			if first == second || first == "" || second == "" {
 				t.Fatalf("request IDs = %q and %q, want one per release", first, second)
+			}
+			// Both request IDs are in the recovery ledger: a recovery that
+			// repeats either one changes nothing.
+			before, err := st.GetWorkOrder(ctx, orderID)
+			requireOK(t, err)
+			for _, requestID := range []string{first, second} {
+				repeated, err := RecoverWorkOrderWithDirection(ctx, st, orderID, requestID, "Repeat.", time.Hour)
+				requireOK(t, err)
+				if repeated.OperatorDirection != before.OperatorDirection || repeated.RedispatchCount != before.RedispatchCount || len(recoveries(t, taskID)) != 2 {
+					t.Fatalf("repeating %s changed the order: %+v, want %+v", requestID, repeated, before)
+				}
 			}
 		})
 	}

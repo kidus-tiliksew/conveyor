@@ -791,6 +791,38 @@ func (r *decisionClockRace) confirm(id string) func() error {
 	return func() error { _, err := r.st.ConfirmDecision(r.human, id); return err }
 }
 
+func (r *decisionClockRace) dismiss(id string) func() error {
+	return func() error { _, err := r.st.DismissDecision(r.human, id); return err }
+}
+
+// requireDecision reads one decision's committed row.
+func (r *decisionClockRace) requireDecision(t *testing.T, id string, status core.DecisionStatus, supersededBy string) {
+	t.Helper()
+	decision, err := r.st.GetDecision(r.ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decision.Status != status || decision.SupersededBy != supersededBy {
+		t.Fatalf("%s is %s by %q, want %s by %q", id, decision.Status, decision.SupersededBy, status, supersededBy)
+	}
+}
+
+// proposals lists the committed proposals that name the cited decision.
+func (r *decisionClockRace) proposals(t *testing.T) []string {
+	t.Helper()
+	decisions, err := r.st.ListDecisions(r.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, decision := range decisions {
+		if decision.Status == core.DecisionProposed && decision.Supersedes == r.cited {
+			out = append(out, decision.ID)
+		}
+	}
+	return out
+}
+
 func (r *decisionClockRace) propose(supersedes string) func() error {
 	return func() error {
 		_, err := r.st.ProposeDecision(r.human, core.Decision{Statement: "Racing decision.", Context: "Race.", AlternativesRejected: "None.", Origin: core.DecisionOriginOperator, Supersedes: supersedes})
@@ -880,7 +912,7 @@ func TestDecisionClockSerialization(t *testing.T) {
 		// it: it holds the order, and the dismissal's own committed notice
 		// brings the pass that resumes it.
 		holder, release = r.hold(t, "events")
-		dismissed := r.start(func() error { _, err := r.st.DismissDecision(r.human, left); return err })
+		dismissed := r.start(r.dismiss(left))
 		r.awaitBlockedBy(t, holder, "events", dismissed)
 		if err := r.tick(); err != nil {
 			t.Fatal(err)
@@ -942,27 +974,111 @@ func TestDecisionClockSerialization(t *testing.T) {
 		r.requireRecoveries(t, "")
 	})
 
-	t.Run("each writer waits for the clock", func(t *testing.T) {
+	// Clock first: a transaction holds the clock's own read, uncommitted. Each
+	// writer has its own fixture, so neither result depends on the other.
+	const writing = "FROM decisions WHERE workspace_id=$1 AND id=$2 FOR UPDATE"
+	readClock := func(t *testing.T, r *decisionClockRace) (pgx.Tx, store.CitedAuthority) {
+		t.Helper()
+		tx, err := conformanceSchema.pool.Begin(r.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = tx.Rollback(context.WithoutCancel(r.ctx)) })
+		authority, err := citedAuthorityTx(r.ctx, tx, []string{r.cited})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tx, authority
+	}
+	t.Run("a proposal waits for the clock", func(t *testing.T) {
+		r := newDecisionClockRace(t)
+		tx, authority := readClock(t, r)
+		if len(authority.Decisions) != 1 {
+			t.Fatalf("clock read = %+v, want %s alone", authority.Decisions, r.cited)
+		}
+		written := r.start(r.propose(r.cited))
+		r.awaitBlockedBy(t, tx.Conn().PgConn().PID(), writing, written)
+		if got := r.proposals(t); len(got) != 0 {
+			t.Fatalf("proposals while the clock holds its read = %v, want none", got)
+		}
+		if err := tx.Commit(r.ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.finish(t, written, "proposal"); err != nil {
+			t.Fatal(err)
+		}
+		if got := r.proposals(t); len(got) != 1 {
+			t.Fatalf("proposals after the clock committed = %v, want the new one", got)
+		}
+		if err := r.tick(); err != nil {
+			t.Fatal(err)
+		}
+		r.requireRecoveries(t, "")
+	})
+	t.Run("a confirmation waits for the clock", func(t *testing.T) {
 		r := newDecisionClockRace(t)
 		rival := storetest.ProposeCitedDecision(t, r.st, r.ctx, r.cited)
-		for name, write := range map[string]func() error{"proposal": r.propose(r.cited), "confirmation": r.confirm(rival)} {
-			tx, err := conformanceSchema.pool.Begin(r.ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer func() { _ = tx.Rollback(context.WithoutCancel(r.ctx)) }()
-			if _, err = citedAuthorityTx(r.ctx, tx, []string{r.cited}); err != nil {
-				t.Fatal(err)
-			}
-			written := r.start(write)
-			r.awaitBlockedBy(t, tx.Conn().PgConn().PID(), "FROM decisions WHERE workspace_id=$1 AND id=$2 FOR UPDATE", written)
-			if err = tx.Commit(r.ctx); err != nil {
-				t.Fatal(err)
-			}
-			if err = r.finish(t, written, name); err != nil {
-				t.Fatalf("%s after the clock committed: %v", name, err)
-			}
+		tx, authority := readClock(t, r)
+		if authority.Decisions[rival].Status != core.DecisionProposed {
+			t.Fatalf("clock read = %+v, want the pending %s", authority.Decisions, rival)
 		}
+		written := r.start(r.confirm(rival))
+		r.awaitBlockedBy(t, tx.Conn().PgConn().PID(), writing, written)
+		r.requireDecision(t, r.cited, core.DecisionConfirmed, "")
+		if err := tx.Commit(r.ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.finish(t, written, "confirmation"); err != nil {
+			t.Fatal(err)
+		}
+		r.requireDecision(t, r.cited, core.DecisionSuperseded, rival)
+		r.requireDecision(t, rival, core.DecisionConfirmed, "")
+		r.requireRecoveries(t, "")
+		if err := r.tick(); err != nil {
+			t.Fatal(err)
+		}
+		r.requireRecoveries(t, rival)
+	})
+	// A dismissal locks only its own proposal, which the clock's read does not
+	// lock, so it commits while the clock still holds that read. The clock
+	// decides from what it read and keeps the order stopped, and the
+	// dismissal's own notice brings the pass that resumes it.
+	t.Run("a dismissal does not wait for the clock and wakes the next pass", func(t *testing.T) {
+		r := newDecisionClockRace(t)
+		won, left := storetest.ProposeCitedDecision(t, r.st, r.ctx, r.cited), storetest.ProposeCitedDecision(t, r.st, r.ctx, r.cited)
+		if err := r.confirm(won)(); err != nil {
+			t.Fatal(err)
+		}
+		tx, authority := readClock(t, r)
+		if authority.Decisions[left].Status != core.DecisionProposed || authority.Decisions[r.cited].SupersededBy != won {
+			t.Fatalf("clock read = %+v, want %s by %s with %s pending", authority.Decisions, r.cited, won, left)
+		}
+		notices := r.st.Changes().Subscribe(workspace(r.ctx), changes.Deadline)
+		defer notices.Close()
+		if err := r.finish(t, r.start(r.dismiss(left)), "dismissal while the clock holds its read"); err != nil {
+			t.Fatal(err)
+		}
+		r.requireDecision(t, left, core.DecisionDismissed, "")
+		order, err := r.st.GetWorkOrder(r.ctx, r.order)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if held := store.DecideAnsweredAuthorityRecovery(core.Task{ID: r.taskID, State: core.TaskRunning}, order, authority); held.Recover {
+			t.Fatalf("the clock's read resumed the order past %s: %+v", left, held)
+		}
+		if err := tx.Commit(r.ctx); err != nil {
+			t.Fatal(err)
+		}
+		r.requireRecoveries(t, "")
+		select {
+		case <-notices.C():
+		case <-r.ctx.Done():
+			t.Fatal("the committed dismissal raised no deadline notice")
+		}
+		if err := r.tick(); err != nil {
+			t.Fatal(err)
+		}
+		r.requireRecoveries(t, won)
 	})
 
 	// The clock stops after its read, before it records the recovery.
@@ -977,7 +1093,7 @@ func TestDecisionClockSerialization(t *testing.T) {
 		won := storetest.ConfirmCitedDecision(t, r.st, r.ctx, r.cited)
 		ticked, clock, release := pausedClock(t, r)
 		proposed := r.start(r.propose(r.cited))
-		r.awaitBlockedBy(t, clock, "FROM decisions WHERE workspace_id=$1 AND id=$2 FOR UPDATE", proposed)
+		r.awaitBlockedBy(t, clock, writing, proposed)
 		release()
 		if err := r.finish(t, ticked, "clock"); err != nil {
 			t.Fatal(err)
