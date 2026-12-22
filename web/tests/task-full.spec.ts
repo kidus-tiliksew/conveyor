@@ -5042,6 +5042,7 @@ async function expectDecisionStopCards(page: Page) {
       release = resolve
     })
     await card.getByRole('button', { name: 'Confirm DEC-2' }).click()
+    await expect.poll(() => acts, 'the confirm posts to the decision route').toEqual(['/v1/decisions/DEC-2/confirm'])
     const buttons = card.getByRole('button', { name: /DEC-[23]$/ })
     await expect(card.getByRole('button', { name: 'Confirming DEC-2' })).toBeDisabled()
     for (const button of await buttons.all()) await expect(button).toBeDisabled()
