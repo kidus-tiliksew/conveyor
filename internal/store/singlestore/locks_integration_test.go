@@ -138,7 +138,7 @@ func TestTaskSideEffectLockHoldsItsOwnConnectionIntegration(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			heldKey, controlKey := "task-operation:"+workspaceID+":"+held, "task-operation:"+workspaceID+":control-"+held
+			heldKey, controlKey := "task-operation:"+workspaceID+":"+held, "task-operation:"+workspaceID+":"+other
 			// tryLock takes key in a fresh transaction on conn and rolls it back.
 			tryLock := func(conn *sql.Conn, key string, wait time.Duration) (err, waitErr error) {
 				t.Helper()
@@ -161,16 +161,20 @@ func TestTaskSideEffectLockHoldsItsOwnConnectionIntegration(t *testing.T) {
 				t.Cleanup(func() { conn.Close() })
 				return conn
 			}
-			// Both lock rows exist before the probe, so it waits on a row lock
-			// and never on the insert that creates a missing row.
-			setup := connect()
-			for _, key := range []string{heldKey, controlKey} {
-				if err, _ := tryLock(setup, key, 5*time.Second); err != nil {
-					t.Fatalf("create the lock row of %s: %v", key, err)
-				}
-			}
 			prober := connect()
 			proberID := connectionID(t, ctx, prober)
+			// Creating each task committed the lock row of its key, so both probes
+			// lock an existing row and neither times the insert that creates a
+			// missing one. tryLock rolls back, so it cannot prepare a missing row.
+			for _, key := range []string{heldKey, controlKey} {
+				var rows int
+				if err := prober.QueryRowContext(ctx, "SELECT COUNT(*) FROM conveyor_locks WHERE `key`=?", lockRowKey(key)).Scan(&rows); err != nil {
+					t.Fatalf("count the committed lock rows of %s: %v", key, err)
+				}
+				if rows != 1 {
+					t.Fatalf("%s has %d committed lock rows before the probes, want 1", key, rows)
+				}
+			}
 
 			err := st.WithTaskSideEffectLock(ctx, held, func(lockedCtx context.Context) error {
 				owner, ok := lockedCtx.Value(taskLockOwnerKey{}).(*taskLockOwner)
