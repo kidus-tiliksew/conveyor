@@ -1,6 +1,9 @@
 package core
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 // The policy status row lifecycle (component-git-delivery invariant 37).
 func TestReviewPolicyStatusTransitions(t *testing.T) {
@@ -30,20 +33,28 @@ func TestReviewPolicyStatusTransitions(t *testing.T) {
 }
 
 func TestReviewPolicyStatusValidate(t *testing.T) {
-	good := ReviewPolicyStatus{TaskID: "t", HeadSHA: "h", Desired: PolicyStatusPending, State: ReviewPolicyStatusQueued}
+	good := ReviewPolicyStatus{TaskID: "t", HeadSHA: "h", Desired: PolicyStatusPending, State: ReviewPolicyStatusQueued, ForgeAuthorClass: ForgeAuthorWorkspace}
 	if err := good.Validate(); err != nil {
 		t.Fatal(err)
 	}
-	for name, row := range map[string]ReviewPolicyStatus{
-		"NoTask":              {HeadSHA: "h", Desired: PolicyStatusPending, State: ReviewPolicyStatusQueued},
-		"BlankHead":           {TaskID: "t", HeadSHA: " ", Desired: PolicyStatusPending, State: ReviewPolicyStatusQueued},
-		"FailureDesired":      {TaskID: "t", HeadSHA: "h", Desired: "failure", State: ReviewPolicyStatusQueued},
-		"PublishedWithout":    {TaskID: "t", HeadSHA: "h", Desired: PolicyStatusSuccess, State: ReviewPolicyStatusPublished},
-		"BadPublished":        {TaskID: "t", HeadSHA: "h", Desired: PolicyStatusSuccess, Published: "error", State: ReviewPolicyStatusPublished},
-		"UnknownLifecycleRow": {TaskID: "t", HeadSHA: "h", Desired: PolicyStatusSuccess, State: "skipped"},
+	// Every row but the author class rows has the valid class, so each row
+	// fails for the reason it names.
+	for name, tc := range map[string]struct {
+		row  ReviewPolicyStatus
+		want string
+	}{
+		"NoTask":              {ReviewPolicyStatus{HeadSHA: "h", Desired: PolicyStatusPending, State: ReviewPolicyStatusQueued, ForgeAuthorClass: ForgeAuthorWorkspace}, "needs a task and a head"},
+		"BlankHead":           {ReviewPolicyStatus{TaskID: "t", HeadSHA: " ", Desired: PolicyStatusPending, State: ReviewPolicyStatusQueued, ForgeAuthorClass: ForgeAuthorWorkspace}, "needs a task and a head"},
+		"FailureDesired":      {ReviewPolicyStatus{TaskID: "t", HeadSHA: "h", Desired: "failure", State: ReviewPolicyStatusQueued, ForgeAuthorClass: ForgeAuthorWorkspace}, `desired state "failure"`},
+		"PublishedWithout":    {ReviewPolicyStatus{TaskID: "t", HeadSHA: "h", Desired: PolicyStatusSuccess, State: ReviewPolicyStatusPublished, ForgeAuthorClass: ForgeAuthorWorkspace}, "names the state GitHub accepted"},
+		"BadPublished":        {ReviewPolicyStatus{TaskID: "t", HeadSHA: "h", Desired: PolicyStatusSuccess, Published: "error", State: ReviewPolicyStatusPublished, ForgeAuthorClass: ForgeAuthorWorkspace}, `published state "error"`},
+		"UnknownLifecycleRow": {ReviewPolicyStatus{TaskID: "t", HeadSHA: "h", Desired: PolicyStatusSuccess, State: "skipped", ForgeAuthorClass: ForgeAuthorWorkspace}, `state "skipped" is unknown`},
+		"NoAuthor":            {ReviewPolicyStatus{TaskID: "t", HeadSHA: "h", Desired: PolicyStatusPending, State: ReviewPolicyStatusQueued}, `author class ""`},
+		"ExecutingUserAuthor": {ReviewPolicyStatus{TaskID: "t", HeadSHA: "h", Desired: PolicyStatusPending, State: ReviewPolicyStatusQueued, ForgeAuthorClass: ForgeAuthorExecutingUser}, `author class "executing_user"`},
+		"UnknownAuthor":       {ReviewPolicyStatus{TaskID: "t", HeadSHA: "h", Desired: PolicyStatusPending, State: ReviewPolicyStatusQueued, ForgeAuthorClass: "host"}, `author class "host"`},
 	} {
-		if err := row.Validate(); err == nil {
-			t.Errorf("%s was accepted", name)
+		if err := tc.row.Validate(); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s err=%v, want %q", name, err, tc.want)
 		}
 	}
 }

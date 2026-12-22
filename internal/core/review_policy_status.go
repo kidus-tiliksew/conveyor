@@ -51,6 +51,11 @@ type ReviewPolicyStatus struct {
 	Attempts           int                     `json:"attempts"`
 	ForgeErrorCategory string                  `json:"forge_error_category,omitempty"`
 	LastError          string                  `json:"last_error,omitempty"`
+	// ForgeAuthorClass is always ForgeAuthorWorkspace: the workspace's GitHub
+	// App writes every policy status (req-delivery-and-forge AC-3.4;
+	// component-git-delivery). A stored row that has no class predates the
+	// field, and each store reads it as ForgeAuthorWorkspace.
+	ForgeAuthorClass ForgeAuthorClass `json:"forge_author_class,omitempty"`
 	// Revision counts the row's writes from 1, so a backend can wait until
 	// its latest write is visible.
 	Revision  int       `json:"revision"`
@@ -82,6 +87,9 @@ func (s ReviewPolicyStatus) Validate() error {
 		}
 	default:
 		return fmt.Errorf("policy status state %q is unknown", s.State)
+	}
+	if s.ForgeAuthorClass != ForgeAuthorWorkspace {
+		return fmt.Errorf("policy status author class %q is not %s", s.ForgeAuthorClass, ForgeAuthorWorkspace)
 	}
 	return nil
 }
