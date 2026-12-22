@@ -525,8 +525,6 @@ func (a *decisionAlarm) awaitPass(t *testing.T, what string) decisionPass {
 func (a *decisionAlarm) drain(t *testing.T) int {
 	t.Helper()
 	deadline := time.After(decisionWakeBudget)
-	poll := time.NewTicker(time.Millisecond)
-	defer poll.Stop()
 	fires := 0
 	for {
 		a.marker = a.marker.Add(-time.Second)
@@ -550,7 +548,7 @@ func (a *decisionAlarm) drain(t *testing.T) int {
 				a.succeeded(t, pass, "an earlier notice")
 				fires++
 				lost = true
-			case <-poll.C:
+			case <-time.After(time.Millisecond):
 			case <-deadline:
 				target, armed := a.runtime.AlarmTarget(a.x.Workspace)
 				t.Fatalf("the alarm never slept until the marker %s: target %s armed %t", a.marker, target, armed)
