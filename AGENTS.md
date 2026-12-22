@@ -3,7 +3,7 @@
 The factory's confirmed document corpus is the design authority: Requirements,
 System Design documents, and DEC-n decisions served through the workspace API
 and UI. Authority changes only through propose-confirm revisions; decision
-supersession replaces the retired amendment process (DEC-48). Product overview
+supersession replaces the retired amendment process (DEC-265). Product overview
 and Roadmap reference documents are informative and never authority. Current
 and historical phase status lives in the "Roadmap" reference document.
 
@@ -32,13 +32,13 @@ and historical phase status lives in the "Roadmap" reference document.
   aggregate: Go tests plus web typecheck, Biome lint/format checking, and
   Playwright. Review evidence for these heavy gates is a green run of every
   `.github/workflows/ci.yml` job on the task pull request at the exact reviewed
-  head (DEC-108(1)); its PostgreSQL service uses the CI-only
+  head (DEC-200); its PostgreSQL service uses the CI-only
   `make test-integration-ci` entrypoint. Do not run `make validate`,
   `make test-integration`, or `make test-integration-singlestore-ci` locally
   to satisfy review, and record the CI run URL, attempt, head SHA, and every
   job's conclusion, including failed attempts. With the merge gate off, Conveyor
   reads the approved head's check status before an automatic merge and holds
-  it on a failed or pending check (DEC-108(5)). With the merge gate on, the
+  it on a failed or pending check (DEC-200 rule 3). With the merge gate on, the
   operator decides, and no code path reads check status.
 - Run local validation in this repository only through the Make targets
   above. Never run raw `docker compose down` commands here: validation
@@ -73,7 +73,7 @@ and historical phase status lives in the "Roadmap" reference document.
   interface, or a `conveyor` or `conveyord` message follows the
   `conveyor-plain-english` profile in
   [docs/playbooks/conveyor-plain-english.md](docs/playbooks/conveyor-plain-english.md)
-  (DEC-126). A profile finding is advice. No gate, CI job, or validator fails
+  (DEC-213). A profile finding is advice. No gate, CI job, or validator fails
   on a profile finding alone.
 - Code changes reach `main` only through a Conveyor task. Documentation-only
   changes may reach `main` without a Conveyor task. Documentation-only means
@@ -116,14 +116,14 @@ These rules extend the filing playbook's body house style for this repository:
   a task's `## Boundaries` when the task touches edge kinds.
 - Source boundaries: for web-only work, state that regenerating
   `internal/httpapi/dashboard` is expected build output of the web change
-  under DEC-16. Never impose a blanket "no changes under `internal/**`"
+  under DEC-238. Never impose a blanket "no changes under `internal/**`"
   boundary; exclude unrelated internal source explicitly without excluding the
   generated dashboard bundle.
 
 ## Scope bars
 
 - Memory-store scope is defined by DEC-9.
-- Task priority, phase, assignment, queue-order, and hold-retirement scope is defined by DEC-125.
+- Task priority, phase, assignment, queue-order, and hold-retirement scope is defined by DEC-247.
 
 This repository maintains the Conveyor skill sources and keeps its guidance
 in a regular `AGENTS.md` with no `CLAUDE.md`. Refresh its guidance directly in
