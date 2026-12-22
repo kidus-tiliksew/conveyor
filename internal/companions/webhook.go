@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/queue"
+	"github.com/kidus-tiliksew/conveyor/internal/redact"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
 
@@ -155,11 +156,20 @@ func (d *Deliverer) client() *http.Client {
 // subscribed connection, and invalid job data complete the job.
 func (d *Deliverer) Work(ctx context.Context, job queue.Job) error {
 	args, err := queue.DecodeArgs[queue.CompanionWebhookDeliveryArgs](job)
-	if err != nil || args.WorkspaceID == "" || args.WorkspaceID != job.WorkspaceID || args.DeliveryID == "" || args.CompanionID == "" || len(args.Body) == 0 {
+	if err == nil && !queue.ArgsWorkspaceMatches(job, args.WorkspaceID) {
+		// The arguments are not trusted: each name is quoted and credential
+		// shapes are redacted.
+		names, _ := redact.New(nil).Redact(fmt.Sprintf("workspace=%q args_workspace=%q", job.WorkspaceID, args.WorkspaceID))
+		d.logf("companion webhook not sent: the job data names another workspace, so the job completes. %s", names)
+		return nil
+	}
+	if err != nil || args.DeliveryID == "" || args.CompanionID == "" || len(args.Body) == 0 {
 		d.logf("companion webhook not sent: the job data is not valid, so the job completes. workspace=%s", job.WorkspaceID)
 		return nil
 	}
-	ctx = store.WithWorkspace(store.WithActor(ctx, store.SystemActor("companion-webhook")), args.WorkspaceID)
+	// The target read and the status write below name the workspace from args.
+	args.WorkspaceID = job.WorkspaceID
+	ctx = store.WithWorkspace(store.WithActor(ctx, store.SystemActor("companion-webhook")), job.WorkspaceID)
 	target, ok, err := d.currentTarget(ctx, args)
 	if err != nil {
 		return fmt.Errorf("companion webhook %s: connection state unavailable", args.DeliveryID)

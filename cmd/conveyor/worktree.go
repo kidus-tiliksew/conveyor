@@ -485,21 +485,78 @@ func skippedOccupiedWorktreeCleanup() worktreeCleanupResult {
 	return worktreeCleanupResult{Worktree: "skipped", Branch: "retained", Path: "-"}
 }
 
+// repositoryCheckoutMode says which checkout of the repository a command can
+// run from.
+type repositoryCheckoutMode int
+
+const (
+	// anyRepositoryCheckout admits the primary checkout or a linked worktree,
+	// for conveyor checkout.
+	anyRepositoryCheckout repositoryCheckoutMode = iota
+	// primaryRepositoryCheckout admits only the primary checkout, for
+	// conveyor done.
+	primaryRepositoryCheckout
+)
+
+// verifyTaskRepository is the one origin check that conveyor checkout and
+// conveyor done share. It reads the workspace configuration with the caller's
+// credential before any Git command, then requires the current checkout's
+// origin to be the task's configured repository. It returns the checked root
+// and the configured URL (component-git-delivery).
+func verifyTaskRepository(ctx context.Context, c *client, task core.Task, mode repositoryCheckoutMode) (string, string, error) {
+	record, err := c.getWorkspaceConfig()
+	if err != nil {
+		return "", "", fmt.Errorf("load configured identity for repository %q: %w", task.Repo, err)
+	}
+	repoURL := ""
+	for _, configured := range record.Document.Repos {
+		if configured.Name == task.Repo {
+			repoURL = configured.URL
+			break
+		}
+	}
+	if strings.TrimSpace(repoURL) == "" {
+		return "", "", fmt.Errorf("assigned repository %q is missing from workspace configuration", task.Repo)
+	}
+	var root string
+	if mode == primaryRepositoryCheckout {
+		if root, err = donePrimaryCheckout(ctx); err != nil {
+			return "", "", err
+		}
+	} else if root, err = repositoryRoot(ctx); err != nil {
+		return "", "", fmt.Errorf("checkout must run from inside the target repository; change into its primary checkout: %w", err)
+	}
+	if err := localgit.VerifyRepositoryIdentity(ctx, root, task.Repo, repoURL); err != nil {
+		return "", "", err
+	}
+	return root, repoURL, nil
+}
+
+// donePrimaryCheckout resolves the primary checkout and refuses when the
+// working directory is outside it (component-git-delivery).
+func donePrimaryCheckout(ctx context.Context) (string, error) {
+	root, err := repositoryRoot(ctx)
+	if err != nil {
+		return "", fmt.Errorf("done must run inside the repository's primary checkout: %w", err)
+	}
+	primary, err := primaryWorktreeRoot(ctx, root)
+	if err != nil {
+		return "", err
+	}
+	if filepath.Clean(root) != filepath.Clean(primary) {
+		return "", fmt.Errorf("done must run inside the repository's primary checkout")
+	}
+	return primary, nil
+}
+
 func removeTaskWorktree(ctx context.Context, branch string, state core.TaskState) (worktreeCleanupResult, error) {
 	result := worktreeCleanupResult{Worktree: "skipped", Branch: "absent", Path: "-"}
 	if state != core.TaskMerged && state != core.TaskClosed {
 		return result, fmt.Errorf("task must be merged or closed before worktree cleanup (state %s)", state)
 	}
-	root, err := repositoryRoot(ctx)
-	if err != nil {
-		return result, fmt.Errorf("done must run inside the repository's primary checkout: %w", err)
-	}
-	primary, err := primaryWorktreeRoot(ctx, root)
+	primary, err := donePrimaryCheckout(ctx)
 	if err != nil {
 		return result, err
-	}
-	if filepath.Clean(root) != filepath.Clean(primary) {
-		return result, fmt.Errorf("done must run inside the repository's primary checkout")
 	}
 	return removeTaskWorktreeAtPrimary(ctx, primary, branch, state)
 }
