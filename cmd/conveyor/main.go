@@ -700,19 +700,9 @@ func checkoutCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			record, err := client.getWorkspaceConfig()
+			root, repoURL, err := verifyTaskRepository(cmd.Context(), client, task, anyRepositoryCheckout)
 			if err != nil {
-				return fmt.Errorf("load configured identity for repository %q: %w", task.Repo, err)
-			}
-			repoURL := ""
-			for _, configured := range record.Document.Repos {
-				if configured.Name == task.Repo {
-					repoURL = configured.URL
-					break
-				}
-			}
-			if strings.TrimSpace(repoURL) == "" {
-				return fmt.Errorf("assigned repository %q is missing from workspace configuration", task.Repo)
+				return err
 			}
 			base, repo := task.BaseBranch, task.Repo
 			// Plain checkout never attaches implicitly; only --attach remaps
@@ -726,10 +716,6 @@ func checkoutCmd() *cobra.Command {
 					return err
 				}
 			} else {
-				root, err := repositoryRoot(cmd.Context())
-				if err != nil {
-					return fmt.Errorf("checkout must run from inside the target repository; change into its primary checkout: %w", err)
-				}
 				writerPath, err := worktreeWriterPath(cmd.Context(), root, branch, repo, repoURL)
 				if err != nil {
 					return err
@@ -776,6 +762,12 @@ func doneCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			// The origin check precedes the holder read, so neither the skip nor
+			// the removal runs in another repository (component-git-delivery).
+			primary, _, err := verifyTaskRepository(cmd.Context(), client, task, primaryRepositoryCheckout)
+			if err != nil {
+				return err
+			}
 			tasks, err := client.listOpenTasksHoldingBranch(task.Repo, task.Branch)
 			if err != nil {
 				return err
@@ -787,7 +779,7 @@ func doneCmd() *cobra.Command {
 				}
 				return nil
 			}
-			result, err := removeTaskWorktree(cmd.Context(), task.Branch, task.State)
+			result, err := removeTaskWorktreeAtPrimary(cmd.Context(), primary, task.Branch, task.State)
 			if err != nil {
 				return err
 			}

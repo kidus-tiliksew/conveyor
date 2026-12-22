@@ -7,29 +7,45 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 
+	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 )
 
+const (
+	doneConfigRead = "GET /v1/workspace/config"
+	doneHolderRead = "GET /v1/tasks"
+)
+
 // doneCleanupServer serves the reads conveyor done makes and records every
-// cleanup request; status answers the recording request.
+// request in order; status answers the recording request. The workspace
+// configuration read answers with repos, unless configFailure handles it.
 type doneCleanupServer struct {
-	t        *testing.T
-	task     core.Task
-	holders  []core.Task
-	status   int
+	t       *testing.T
+	task    core.Task
+	holders []core.Task
+	status  int
+
+	repos         []config.Repo
+	configFailure http.HandlerFunc
+
 	mu       sync.Mutex
 	paths    []string
 	recorded []terminalCleanupRecord
 }
 
-func newDoneCleanupServer(t *testing.T, task core.Task, status int, holders ...core.Task) *doneCleanupServer {
+func newDoneCleanupServer(t *testing.T, repoURL string, task core.Task, status int, holders ...core.Task) *doneCleanupServer {
 	t.Helper()
-	server := &doneCleanupServer{t: t, task: task, holders: holders, status: status}
+	server := &doneCleanupServer{t: t, task: task, holders: holders, status: status, repos: []config.Repo{{Name: "conveyor", URL: repoURL}}}
 	httpServer := httptest.NewServer(http.HandlerFunc(server.serve))
+	// The HTTP client repeats a read that fails on a reused connection, so
+	// each request gets its own connection and paths counts it once.
+	httpServer.Config.SetKeepAlivesEnabled(false)
 	t.Cleanup(httpServer.Close)
 	t.Setenv("CONVEYOR_ADDR", httpServer.URL)
 	t.Setenv("CONVEYOR_API_TOKEN", "done-token")
@@ -47,6 +63,12 @@ func (s *doneCleanupServer) serve(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.Method == http.MethodGet && r.URL.Path == "/v1/tasks/"+s.task.ID:
 		_ = json.NewEncoder(w).Encode(s.task)
+	case r.Method == http.MethodGet && r.URL.Path == "/v1/workspace/config":
+		if s.configFailure != nil {
+			s.configFailure(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(config.VersionedDocument{Document: config.WorkspaceDocument{Repos: s.repos}})
 	case r.Method == http.MethodGet && r.URL.Path == "/v1/tasks":
 		_ = json.NewEncoder(w).Encode(append([]core.Task{}, s.holders...))
 	case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/"+s.task.ID+"/worktree-cleanup":
@@ -65,6 +87,16 @@ func (s *doneCleanupServer) serve(w http.ResponseWriter, r *http.Request) {
 	default:
 		s.t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
 		http.NotFound(w, r)
+	}
+}
+
+// assertConfigReadFirst requires one configuration read before the first
+// read of the branch's holders (component-git-delivery).
+func (s *doneCleanupServer) assertConfigReadFirst(t *testing.T) {
+	t.Helper()
+	read, holders := slices.Index(s.paths, doneConfigRead), slices.Index(s.paths, doneHolderRead)
+	if read < 0 || holders < 0 || read > holders {
+		t.Fatalf("requests = %v, want %q before %q", s.paths, doneConfigRead, doneHolderRead)
 	}
 }
 
@@ -88,7 +120,7 @@ func TestDoneRecordsCleanupOnUserRouteOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := newDoneCleanupServer(t, core.Task{ID: "recorded", Repo: "conveyor", Branch: branch, State: core.TaskMerged}, http.StatusOK)
+	server := newDoneCleanupServer(t, fixture.origin, core.Task{ID: "recorded", Repo: "conveyor", Branch: branch, State: core.TaskMerged}, http.StatusOK)
 	stdout, stderr, err := runDone(t, "recorded")
 	if err != nil {
 		t.Fatal(err)
@@ -96,6 +128,7 @@ func TestDoneRecordsCleanupOnUserRouteOnly(t *testing.T) {
 	if !strings.Contains(stdout, "worktree=removed branch=retained path="+destination) || strings.Contains(stderr, "not recorded") {
 		t.Fatalf("stdout=%q stderr=%q", stdout, stderr)
 	}
+	server.assertConfigReadFirst(t)
 	if len(server.recorded) != 1 || server.recorded[0].Repository != "conveyor" || server.recorded[0].Branch != branch || server.recorded[0].Worktree != "removed" || server.recorded[0].BranchResult != "retained" || server.recorded[0].Path != destination {
 		t.Fatalf("recorded = %+v", server.recorded)
 	}
@@ -107,6 +140,9 @@ func TestDoneRecordsCleanupOnUserRouteOnly(t *testing.T) {
 	if _, err := os.Stat(destination); !os.IsNotExist(err) {
 		t.Fatalf("worktree still exists: %v", err)
 	}
+	if !gitRefExists(context.Background(), fixture.primary, "refs/heads/"+branch) {
+		t.Fatal("done deleted the task branch")
+	}
 }
 
 // A refused recording leaves the local result and the exit status unchanged
@@ -117,7 +153,7 @@ func TestDoneRecordingRefusalWarnsWithoutFailing(t *testing.T) {
 	if _, err := checkoutTask(context.Background(), branch, "main", "conveyor", fixture.origin, "refused", ""); err != nil {
 		t.Fatal(err)
 	}
-	server := newDoneCleanupServer(t, core.Task{ID: "refused", Repo: "conveyor", Branch: branch, State: core.TaskClosed}, http.StatusNotFound)
+	server := newDoneCleanupServer(t, fixture.origin, core.Task{ID: "refused", Repo: "conveyor", Branch: branch, State: core.TaskClosed}, http.StatusNotFound)
 	stdout, stderr, err := runDone(t, "refused")
 	if err != nil {
 		t.Fatal(err)
@@ -125,6 +161,7 @@ func TestDoneRecordingRefusalWarnsWithoutFailing(t *testing.T) {
 	if !strings.Contains(stdout, "worktree=removed") || strings.Count(stderr, "warning: worktree cleanup not recorded:") != 1 {
 		t.Fatalf("stdout=%q stderr=%q", stdout, stderr)
 	}
+	server.assertConfigReadFirst(t)
 	if len(server.recorded) != 1 {
 		t.Fatalf("recorded = %+v", server.recorded)
 	}
@@ -140,7 +177,7 @@ func TestDoneRecordsSkippedOccupiedBranch(t *testing.T) {
 		t.Fatal(err)
 	}
 	holder := core.Task{ID: "holder", Repo: "conveyor", Branch: branch, State: core.TaskRunning}
-	server := newDoneCleanupServer(t, core.Task{ID: "shared", Repo: "conveyor", Branch: branch, State: core.TaskMerged}, http.StatusOK, holder)
+	server := newDoneCleanupServer(t, fixture.origin, core.Task{ID: "shared", Repo: "conveyor", Branch: branch, State: core.TaskMerged}, http.StatusOK, holder)
 	stdout, _, err := runDone(t, "shared")
 	if err != nil {
 		t.Fatal(err)
@@ -148,10 +185,195 @@ func TestDoneRecordsSkippedOccupiedBranch(t *testing.T) {
 	if !strings.Contains(stdout, "worktree=skipped branch="+branch+" path=- other_task=holder") {
 		t.Fatalf("stdout=%q", stdout)
 	}
+	server.assertConfigReadFirst(t)
 	if len(server.recorded) != 1 || server.recorded[0].Worktree != "skipped" {
 		t.Fatalf("recorded = %+v", server.recorded)
 	}
-	if _, err := os.Stat(destination); err != nil {
-		t.Fatalf("occupied worktree was removed: %v", err)
+	assertTaskWorktreeIntact(t, fixture, destination, branch)
+}
+
+// assertTaskWorktreeIntact requires the worktree directory, its registration
+// in the primary checkout, and its branch.
+func assertTaskWorktreeIntact(t *testing.T, fixture gitFixture, path, branch string) {
+	t.Helper()
+	assertBranch(t, path, branch)
+	if listing := mustGitOutput(t, fixture.primary, "worktree", "list", "--porcelain"); !strings.Contains(listing, "worktree "+path+"\n") {
+		t.Fatalf("worktree %s is not registered:\n%s", path, listing)
+	}
+	if !gitRefExists(context.Background(), fixture.primary, "refs/heads/"+branch) {
+		t.Fatalf("branch %s is missing", branch)
+	}
+}
+
+// runDoneTracingGit runs conveyor done and returns its error with a log of
+// the Git commands it started. The log is empty when it started none.
+func runDoneTracingGit(t *testing.T, taskID string) (stdout, stderr, gitLog string, err error) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "git-trace.log")
+	t.Setenv("GIT_TRACE", path)
+	stdout, stderr, err = runDone(t, taskID)
+	t.Setenv("GIT_TRACE", "")
+	trace, readErr := os.ReadFile(path)
+	if readErr != nil && !os.IsNotExist(readErr) {
+		t.Fatal(readErr)
+	}
+	return stdout, stderr, string(trace), err
+}
+
+// conveyor done refuses before it reads the branch's holders, removes a
+// worktree, or records a cleanup, unless it runs in the primary checkout of
+// the task's configured repository. A configuration failure refuses before
+// any Git command (component-git-delivery).
+func TestDoneRefusesUnverifiedRepository(t *testing.T) {
+	const (
+		branch   = "conveyor/task-guarded"
+		assigned = "https://github.com/acme/conveyor.git"
+		other    = "https://github.com/acme/other.git"
+		mismatch = `repository identity mismatch: assigned "conveyor" (github.com/acme/conveyor), current `
+	)
+	origin := func(url string) func(*testing.T, gitFixture, string) {
+		return func(t *testing.T, fixture gitFixture, _ string) {
+			mustGit(t, fixture.primary, "remote", "set-url", "origin", url)
+		}
+	}
+	repos := func(repos ...config.Repo) func(*doneCleanupServer) {
+		return func(server *doneCleanupServer) { server.repos = repos }
+	}
+	configFailure := func(handler http.HandlerFunc) func(*doneCleanupServer) {
+		return func(server *doneCleanupServer) { server.configFailure = handler }
+	}
+	for _, test := range []struct {
+		name string
+		// setup changes the fixture after the clean task worktree exists.
+		setup    func(t *testing.T, fixture gitFixture, worktree string)
+		server   func(*doneCleanupServer)
+		occupied bool
+		// want is the exact error, or its prefix when wantPrefix is set.
+		want       string
+		wantPrefix bool
+		wantGit    bool
+	}{
+		{name: "wrong origin", setup: origin(other), want: mismatch + "repository is github.com/acme/other", wantGit: true},
+		{name: "wrong origin on an occupied branch", setup: origin(other), occupied: true, want: mismatch + "repository is github.com/acme/other", wantGit: true},
+		{
+			name: "two origin identities",
+			setup: func(t *testing.T, fixture gitFixture, _ string) {
+				mustGit(t, fixture.primary, "remote", "set-url", "origin", assigned)
+				mustGit(t, fixture.primary, "remote", "set-url", "--add", "origin", other)
+			},
+			want:    mismatch + `unavailable: current repository has ambiguous origin identities "github.com/acme/conveyor, github.com/acme/other"`,
+			wantGit: true,
+		},
+		{name: "missing repository", setup: origin(assigned), server: repos(config.Repo{Name: "other", URL: other}), want: `assigned repository "conveyor" is missing from workspace configuration`},
+		{name: "empty repository URL", setup: origin(assigned), server: repos(config.Repo{Name: "conveyor"}), want: `assigned repository "conveyor" is missing from workspace configuration`},
+		{name: "blank repository URL", setup: origin(assigned), server: repos(config.Repo{Name: "conveyor", URL: " \t"}), want: `assigned repository "conveyor" is missing from workspace configuration`},
+		{
+			name:  "denied configuration read",
+			setup: origin(assigned),
+			server: configFailure(func(w http.ResponseWriter, _ *http.Request) {
+				http.Error(w, "view_workspace is required", http.StatusForbidden)
+			}),
+			want: `load configured identity for repository "conveyor": 403 Forbidden: view_workspace is required`,
+		},
+		{
+			name:       "disconnected configuration read",
+			setup:      origin(assigned),
+			server:     configFailure(func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }),
+			want:       `load configured identity for repository "conveyor": Get `,
+			wantPrefix: true,
+		},
+		{
+			name: "linked checkout",
+			setup: func(t *testing.T, fixture gitFixture, worktree string) {
+				mustGit(t, fixture.primary, "remote", "set-url", "origin", assigned)
+				t.Chdir(worktree)
+			},
+			want:    "done must run inside the repository's primary checkout",
+			wantGit: true,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fixture := newGitFixture(t)
+			worktree, err := checkoutTask(context.Background(), branch, "main", "conveyor", fixture.origin, "guarded", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			test.setup(t, fixture, worktree)
+			var holders []core.Task
+			if test.occupied {
+				holders = append(holders, core.Task{ID: "holder", Repo: "conveyor", Branch: branch, State: core.TaskRunning})
+			}
+			server := newDoneCleanupServer(t, assigned, core.Task{ID: "guarded", Repo: "conveyor", Branch: branch, State: core.TaskMerged}, http.StatusOK, holders...)
+			if test.server != nil {
+				test.server(server)
+			}
+
+			stdout, stderr, gitLog, err := runDoneTracingGit(t, "guarded")
+			if err == nil || (err.Error() != test.want && !(test.wantPrefix && strings.HasPrefix(err.Error(), test.want))) {
+				t.Errorf("error = %v\nwant    %s", err, test.want)
+			}
+			if strings.Contains(stdout+stderr, "worktree=") {
+				t.Errorf("refusal printed a cleanup result: stdout=%q stderr=%q", stdout, stderr)
+			}
+			if want := []string{"GET /v1/tasks/guarded", doneConfigRead}; !slices.Equal(server.paths, want) {
+				t.Errorf("requests = %v, want %v", server.paths, want)
+			}
+			if (gitLog != "") != test.wantGit {
+				t.Errorf("Git ran = %t, want %t:\n%s", gitLog != "", test.wantGit, gitLog)
+			}
+			if _, err := os.Stat(worktree); err != nil {
+				t.Fatalf("refusal removed the worktree: %v", err)
+			}
+			assertTaskWorktreeIntact(t, fixture, worktree, branch)
+		})
+	}
+}
+
+// An SSH origin satisfies the configured HTTPS URL of the same repository.
+// The wrong SSH origin runs first as the control that shows the comparison
+// ran (component-git-delivery).
+func TestDoneAcceptsEquivalentOrigin(t *testing.T) {
+	fixture := newGitFixture(t)
+	branch := "conveyor/task-equivalent"
+	worktree, err := checkoutTask(context.Background(), branch, "main", "conveyor", fixture.origin, "equivalent", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := newDoneCleanupServer(t, "https://github.com/acme/conveyor.git", core.Task{ID: "equivalent", Repo: "conveyor", Branch: branch, State: core.TaskMerged}, http.StatusOK)
+
+	mustGit(t, fixture.primary, "remote", "set-url", "origin", "git@github.com:acme/other.git")
+	_, _, err = runDone(t, "equivalent")
+	if want := `repository identity mismatch: assigned "conveyor" (github.com/acme/conveyor), current repository is github.com/acme/other`; err == nil || err.Error() != want {
+		t.Fatalf("wrong SSH origin error = %v, want %s", err, want)
+	}
+	assertTaskWorktreeIntact(t, fixture, worktree, branch)
+	if len(server.recorded) != 0 {
+		t.Fatalf("refusal recorded %+v", server.recorded)
+	}
+
+	mustGit(t, fixture.primary, "remote", "set-url", "origin", "git@github.com:acme/conveyor.git")
+	stdout, stderr, err := runDone(t, "equivalent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(stdout, "worktree=removed branch=retained path="+worktree) {
+		t.Fatalf("stdout=%q stderr=%q", stdout, stderr)
+	}
+	if _, err := os.Stat(worktree); !os.IsNotExist(err) {
+		t.Fatalf("worktree still exists: %v", err)
+	}
+	if !gitRefExists(context.Background(), fixture.primary, "refs/heads/"+branch) {
+		t.Fatal("done deleted the task branch")
+	}
+	want := []string{
+		"GET /v1/tasks/equivalent", doneConfigRead,
+		"GET /v1/tasks/equivalent", doneConfigRead, doneHolderRead,
+		"POST /v1/tasks/equivalent/worktree-cleanup",
+	}
+	if !slices.Equal(server.paths, want) {
+		t.Fatalf("requests = %v, want %v", server.paths, want)
+	}
+	if len(server.recorded) != 1 || server.recorded[0].Worktree != "removed" || server.recorded[0].BranchResult != "retained" || server.recorded[0].Path != worktree {
+		t.Fatalf("recorded = %+v", server.recorded)
 	}
 }
