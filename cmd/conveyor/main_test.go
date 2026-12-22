@@ -1837,6 +1837,69 @@ func TestListRegisteredWorktreesReadsOlderGitByLine(t *testing.T) {
 	}
 }
 
+// An older Git cannot list a path with a newline safely, so checkout stops
+// before it reads the listing by line. It stops as well when it cannot read
+// where a registered worktree is (DEC-284).
+func TestCheckoutOnOlderGitStopsWhenAWorktreePathIsNotReadableByLine(t *testing.T) {
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git unavailable")
+	}
+	const nextStep = " has a line break in its path, which this Git version cannot list safely; use Git 2.36 or later, or move that "
+	for _, test := range []struct {
+		name string
+		// apply returns the primary checkout's path and the expected error.
+		apply func(*testing.T, gitFixture) (string, string)
+	}{
+		{"newline in a registered worktree", func(t *testing.T, f gitFixture) (string, string) {
+			mustGit(t, f.primary, "worktree", "add", "-b", "earlier", filepath.Join(f.primary, ".trees", "first\nsecond"), "origin/main")
+			return f.primary, "registered worktree " + filepath.Join(f.primary, ".trees", `first\nsecond`) + nextStep + "worktree to a folder name without a line break"
+		}},
+		{"newline in the primary checkout", func(t *testing.T, f gitFixture) (string, string) {
+			moved := filepath.Join(f.tmp, "pri\nmary")
+			if err := os.Rename(f.primary, moved); err != nil {
+				t.Fatal(err)
+			}
+			return moved, "primary checkout " + filepath.Join(f.tmp, `pri\nmary`) + nextStep + "checkout to a folder name without a line break"
+		}},
+		{"registration without its path", func(t *testing.T, f gitFixture) (string, string) {
+			mustGit(t, f.primary, "worktree", "add", "-b", "earlier", filepath.Join(f.tmp, "earlier"), "origin/main")
+			gitdir := filepath.Join(f.primary, ".git", "worktrees", "earlier", "gitdir")
+			if err := os.Remove(gitdir); err != nil {
+				t.Fatal(err)
+			}
+			return f.primary, "read the path of a registered worktree: open " + gitdir + ": no such file or directory"
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fixture := newGitFixture(t)
+			branch := startCheckoutCommand(t, fixture, "older", "  mode: machine\n")
+			primary, want := test.apply(t, fixture)
+			t.Chdir(primary)
+			standIn := filepath.Join(fixture.tmp, "bin")
+			if err := os.Mkdir(standIn, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			script := "#!/bin/sh\ncase \"$*\" in 'worktree list '*' -z') echo refused >&2; exit 129;; esac\nexec '" + git + "' \"$@\"\n"
+			if err := os.WriteFile(filepath.Join(standIn, "git"), []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", standIn+string(os.PathListSeparator)+os.Getenv("PATH"))
+			destination := filepath.Join(fixture.tmp, "outside")
+			stdout, stderr, err := runCheckoutCmdStreams(t, "older", "--path", destination)
+			if err == nil || err.Error() != want || stdout != "" || stderr != "" {
+				t.Errorf("checkout = %q, %q, %v; want only error %q", stdout, stderr, err, want)
+			}
+			if gitRefExists(context.Background(), primary, "refs/heads/"+branch) {
+				t.Error("task branch created on an unreadable listing")
+			}
+			if _, statErr := os.Stat(destination); !os.IsNotExist(statErr) {
+				t.Errorf("destination created on an unreadable listing: %v", statErr)
+			}
+		})
+	}
+}
+
 // A control character in a name must not split a message or reach the terminal.
 func TestCheckoutMessagesKeepControlCharactersOnOneLine(t *testing.T) {
 	fixture := newGitFixture(t)

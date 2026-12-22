@@ -832,12 +832,15 @@ const gitUsageExitCode = 129
 
 // listRegisteredWorktrees reads the registered worktrees with NUL-separated
 // fields, so a path keeps every character, also a newline. Git before 2.36
-// refuses `-z` as a usage error. Only then is the listing read by line, which
-// cuts a path at its first newline.
+// refuses `-z` as a usage error. Only then is the listing read by line, and only
+// after requireLineReadableWorktrees finds no path that a line would cut.
 func listRegisteredWorktrees(ctx context.Context, root string) ([]registeredWorktree, error) {
 	separator := "\x00"
 	listing, exitCode, err := gitStdout(ctx, root, "worktree", "list", "--porcelain", "-z")
 	if exitCode == gitUsageExitCode {
+		if err := requireLineReadableWorktrees(ctx, root); err != nil {
+			return nil, err
+		}
 		separator = "\n"
 		listing, _, err = gitStdout(ctx, root, "worktree", "list", "--porcelain")
 	}
@@ -860,6 +863,51 @@ func listRegisteredWorktrees(ctx context.Context, root string) ([]registeredWork
 		}
 	}
 	return entries, nil
+}
+
+// requireLineReadableWorktrees refuses when the path of the primary checkout or
+// of a registered worktree contains a newline. The listing by line would cut
+// that path, and checkout would take the worktree for a missing one (DEC-284).
+// It reads each path from the gitdir file that Git keeps for the worktree. A
+// missing worktrees folder means that no linked worktree exists. Every other
+// failed read is an error, also a missing or empty gitdir file, because the
+// path is then unknown and not absent.
+func requireLineReadableWorktrees(ctx context.Context, root string) error {
+	output, _, err := gitStdout(ctx, root, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	if err != nil {
+		return err
+	}
+	commonDir := strings.TrimSuffix(output, "\n")
+	if strings.Contains(commonDir, "\n") {
+		return lineBreakError("primary checkout", commonDir, "checkout")
+	}
+	registrations := filepath.Join(commonDir, "worktrees")
+	entries, err := os.ReadDir(registrations)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read registered worktrees: %w", err)
+	}
+	for _, entry := range entries {
+		data, err := os.ReadFile(filepath.Join(registrations, entry.Name(), "gitdir"))
+		if err != nil {
+			return fmt.Errorf("read the path of a registered worktree: %w", err)
+		}
+		gitFile := strings.TrimSuffix(string(data), "\n")
+		if gitFile == "" {
+			return fmt.Errorf("read the path of a registered worktree: %s is empty", filepath.Join(registrations, entry.Name(), "gitdir"))
+		}
+		if strings.Contains(gitFile, "\n") {
+			return lineBreakError("registered worktree", gitFile, "worktree")
+		}
+	}
+	return nil
+}
+
+// lineBreakError names the folder that holds gitPath, its .git file or folder.
+func lineBreakError(subject, gitPath, noun string) error {
+	return fmt.Errorf("%s %s has a line break in its path, which this Git version cannot list safely; use Git 2.36 or later, or move that %s to a folder name without a line break", subject, printableName(strings.TrimSuffix(gitPath, "/.git")), noun)
 }
 
 func requireSafeWorktree(ctx context.Context, path string) (string, error) {
