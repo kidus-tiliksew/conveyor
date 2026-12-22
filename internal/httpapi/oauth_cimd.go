@@ -222,7 +222,7 @@ func (resolver *oauthMetadataResolver) fetch(ctx context.Context, clientID strin
 	if raw.ClientID != clientID || raw.TokenEndpointAuthMethod == nil || *raw.TokenEndpointAuthMethod != "none" {
 		return oauthMetadataDocument{}, errOAuthClientUnverified
 	}
-	if err := validateOAuthGrantTypes(raw.GrantTypes); err != nil {
+	if _, err := validateOAuthGrantTypes(raw.GrantTypes); err != nil {
 		return oauthMetadataDocument{}, errOAuthClientUnverified
 	}
 	if err := validateOAuthResponseTypes(raw.ResponseTypes); err != nil {

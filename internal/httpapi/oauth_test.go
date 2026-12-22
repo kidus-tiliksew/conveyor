@@ -8,11 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -613,6 +615,7 @@ func TestOAuthRegistrationAdmitsOnlyBoundedPublicClients(t *testing.T) {
 		"missing auth method":   {`{"redirect_uris":["https://app.example/cb"]}`, "application/json", "invalid_client_metadata"},
 		"secret auth method":    {`{"redirect_uris":["https://app.example/cb"],"token_endpoint_auth_method":"client_secret_basic"}`, "application/json", "invalid_client_metadata"},
 		"client credentials":    {`{"redirect_uris":["https://app.example/cb"],"token_endpoint_auth_method":"none","grant_types":["client_credentials"]}`, "application/json", "invalid_client_metadata"},
+		"unsupported grants":    {`{"redirect_uris":["https://app.example/cb"],"token_endpoint_auth_method":"none","grant_types":["` + oauthJWTBearerGrant + `","client_credentials"]}`, "application/json", "invalid_client_metadata"},
 		"refresh only":          {`{"redirect_uris":["https://app.example/cb"],"token_endpoint_auth_method":"none","grant_types":["refresh_token"]}`, "application/json", "invalid_client_metadata"},
 		"implicit response":     {`{"redirect_uris":["https://app.example/cb"],"token_endpoint_auth_method":"none","response_types":["token"]}`, "application/json", "invalid_client_metadata"},
 		"no redirect URIs":      {`{"redirect_uris":[],"token_endpoint_auth_method":"none"}`, "application/json", "invalid_redirect_uri"},
@@ -644,6 +647,9 @@ func TestOAuthRegistrationAdmitsOnlyBoundedPublicClients(t *testing.T) {
 		if strings.Contains(fmt.Sprint(body), "ghp_0123") || strings.Contains(fmt.Sprint(body), "0123456789abcdefghij") {
 			t.Fatalf("%s: refusal echoed a secret-shaped value: %v", name, body)
 		}
+		if strings.Contains(response.Body.String(), oauthJWTBearerGrant) {
+			t.Fatalf("%s: refusal echoed an unsupported grant type: %v", name, body)
+		}
 		expectNoStore(t, response)
 		h.oauth.mu.Lock()
 		registrations := h.oauth.registrations
@@ -654,6 +660,133 @@ func TestOAuthRegistrationAdmitsOnlyBoundedPublicClients(t *testing.T) {
 			t.Fatalf("%s: invalid input reached the store %d times", name, registrations-before)
 		}
 		_ = name
+	}
+}
+
+// oauthJWTBearerGrant is a grant type that Claude lists and Conveyor does not
+// support.
+const oauthJWTBearerGrant = "urn:ietf:params:oauth:grant-type:jwt-bearer"
+
+// TestOAuthRegistrationGrantTypes proves that a registration stores and
+// returns only the supported grant types, and that an ignored value reaches
+// neither the answer nor a log line.
+func TestOAuthRegistrationGrantTypes(t *testing.T) {
+	h := newOAuthHarness(t)
+	logs := captureOAuthLogs(t)
+	const unknown = "urn:example:unlisted-grant"
+	for _, test := range []struct {
+		name       string
+		grantTypes []string
+		want       []string
+	}{
+		{"Claude", []string{"authorization_code", "refresh_token", oauthJWTBearerGrant}, []string{"authorization_code", "refresh_token"}},
+		{"reversed duplicates", []string{"refresh_token", "authorization_code", "refresh_token", "authorization_code"}, []string{"authorization_code", "refresh_token"}},
+		{"code and an unknown grant", []string{unknown, "authorization_code"}, []string{"authorization_code"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			body, _ := json.Marshal(map[string]any{"client_name": "Claude", "redirect_uris": []string{oauthTestRedirect}, "token_endpoint_auth_method": "none", "grant_types": test.grantTypes, "response_types": []string{"code"}})
+			response := h.do(oauthRequest{method: http.MethodPost, path: "/oauth/register", body: string(body), contentType: "application/json", remote: h.nextSource()})
+			if response.Code != http.StatusCreated {
+				t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+			}
+			var registered struct {
+				ClientID   string   `json:"client_id"`
+				GrantTypes []string `json:"grant_types"`
+			}
+			if err := json.Unmarshal(response.Body.Bytes(), &registered); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(registered.GrantTypes, test.want) {
+				t.Errorf("answered grant_types = %q, want %q", registered.GrantTypes, test.want)
+			}
+			client, err := h.st.GetOAuthClient(t.Context(), registered.ClientID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(client.GrantTypes, test.want) {
+				t.Errorf("stored grant types = %q, want %q", client.GrantTypes, test.want)
+			}
+			for _, ignored := range []string{oauthJWTBearerGrant, unknown} {
+				if strings.Contains(response.Body.String(), ignored) || strings.Contains(logs.String(), ignored) {
+					t.Errorf("ignored grant %q was repeated: body=%s logs=%s", ignored, response.Body.String(), logs.String())
+				}
+			}
+		})
+	}
+	if !strings.Contains(logs.String(), "/oauth/register") {
+		t.Fatalf("the captured log holds no registration request: %s", logs.String())
+	}
+}
+
+// TestOAuthGrantListBounds proves the list bounds on both client routes. A
+// grant_types list holds at most 16 entries, counted before unsupported
+// values are ignored, and a response_types list holds at most 4.
+func TestOAuthGrantListBounds(t *testing.T) {
+	h := newOAuthHarness(t)
+	fixture := newMetadataFixture(t)
+	// codeLast returns count entries. Only the last one is supported.
+	codeLast := func(count int) []string {
+		grantTypes := make([]string, count)
+		for index := range grantTypes {
+			grantTypes[index] = fmt.Sprintf("urn:example:grant-%d", index)
+		}
+		grantTypes[count-1] = "authorization_code"
+		return grantTypes
+	}
+	codes := func(count int) []string { return slices.Repeat([]string{"code"}, count) }
+	for index, test := range []struct {
+		name     string
+		change   map[string]any
+		accepted bool
+	}{
+		{"omitted grant types", nil, true},
+		{"empty grant types", map[string]any{"grant_types": []string{}}, true},
+		{"16 grant types", map[string]any{"grant_types": codeLast(16)}, true},
+		{"17 grant types", map[string]any{"grant_types": codeLast(17)}, false},
+		{"4 response types", map[string]any{"response_types": codes(4)}, true},
+		{"5 response types", map[string]any{"response_types": codes(5)}, false},
+	} {
+		client := func() map[string]any {
+			body := map[string]any{"redirect_uris": []string{oauthTestRedirect}, "token_endpoint_auth_method": "none"}
+			maps.Copy(body, test.change)
+			return body
+		}
+		t.Run("registration/"+test.name, func(t *testing.T) {
+			body, _ := json.Marshal(client())
+			response := h.do(oauthRequest{method: http.MethodPost, path: "/oauth/register", body: string(body), contentType: "application/json", remote: h.nextSource()})
+			if !test.accepted {
+				expectOAuthError(t, response, http.StatusBadRequest, "invalid_client_metadata")
+				return
+			}
+			if response.Code != http.StatusCreated {
+				t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+			}
+			registered := decodeOAuthJSON(t, response)
+			stored, err := h.st.GetOAuthClient(t.Context(), registered["client_id"].(string))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if fmt.Sprint(registered["grant_types"]) != "[authorization_code]" || !slices.Equal(stored.GrantTypes, []string{"authorization_code"}) {
+				t.Fatalf("answered grant types %v, stored %q, want only authorization_code", registered["grant_types"], stored.GrantTypes)
+			}
+		})
+		t.Run("document/"+test.name, func(t *testing.T) {
+			path := fmt.Sprintf("/bounds-%d.json", index)
+			clientID := fixture.url("example.com", path)
+			body := client()
+			body["client_id"] = clientID
+			fixture.publish(path, body)
+			document, err := fixture.resolver(true).resolve(t.Context(), clientID)
+			if !test.accepted {
+				if !errors.Is(err, errOAuthClientUnverified) {
+					t.Fatalf("err = %v, want %v", err, errOAuthClientUnverified)
+				}
+				return
+			}
+			if err != nil || document.ClientID != clientID {
+				t.Fatalf("document = %+v, err = %v", document, err)
+			}
+		})
 	}
 }
 
@@ -1143,6 +1276,7 @@ func TestOAuthCodeExchangeVerifiesEveryBindingAndIsSingleUse(t *testing.T) {
 		"missing client":    {withForm(codeExchangeForm(code, clientID, oauthTestRedirect), "client_id", ""), http.StatusBadRequest, "invalid_request"},
 		"missing code":      {withForm(codeExchangeForm(code, clientID, oauthTestRedirect), "code", ""), http.StatusBadRequest, "invalid_request"},
 		"unknown grant":     {withForm(codeExchangeForm(code, clientID, oauthTestRedirect), "grant_type", "password"), http.StatusBadRequest, "unsupported_grant_type"},
+		"JWT bearer grant":  {withForm(codeExchangeForm(code, clientID, oauthTestRedirect), "grant_type", oauthJWTBearerGrant), http.StatusBadRequest, "unsupported_grant_type"},
 		"missing grant":     {withForm(codeExchangeForm(code, clientID, oauthTestRedirect), "grant_type", ""), http.StatusBadRequest, "invalid_request"},
 		"unknown code":      {codeExchangeForm("cv_oac_oac_unknown_0123456789abcdefghijk", clientID, oauthTestRedirect), http.StatusBadRequest, "invalid_grant"},
 		"metadata mismatch": {codeExchangeForm(code, "https://app.example/client.json", oauthTestRedirect), http.StatusBadRequest, "invalid_client"},
@@ -2060,6 +2194,11 @@ func (f *metadataFixture) document(path, clientID, method string, redirects ...s
 	if method != "" {
 		body["token_endpoint_auth_method"] = method
 	}
+	f.publish(path, body)
+}
+
+// publish serves body as the metadata document at path.
+func (f *metadataFixture) publish(path string, body map[string]any) {
 	encoded, _ := json.Marshal(body)
 	f.mu.Lock()
 	f.documents[path] = string(encoded)
@@ -2208,6 +2347,15 @@ func TestOAuthMetadataResolverRefusesUnsafeOrInvalidDocuments(t *testing.T) {
 	fixture.documents["/not-json.json"] = `<html>`
 	fixture.documents["/implicit.json"] = `{"client_id":"` + fixture.url("example.com", "/implicit.json") + `","token_endpoint_auth_method":"none","redirect_uris":["https://app.example/cb"],"grant_types":["implicit"]}`
 	fixture.mu.Unlock()
+	for path, change := range map[string]map[string]any{
+		"/unsupported-grants.json": {"grant_types": []string{oauthJWTBearerGrant, "client_credentials"}},
+		"/refresh-only.json":       {"grant_types": []string{"refresh_token"}},
+		"/token-response.json":     {"response_types": []string{"token"}},
+	} {
+		body := map[string]any{"client_id": fixture.url("example.com", path), "token_endpoint_auth_method": "none", "redirect_uris": []string{"https://app.example/cb"}}
+		maps.Copy(body, change)
+		fixture.publish(path, body)
+	}
 	for name, clientID := range map[string]string{
 		"document names another client": fixture.url("example.com", "/mismatch.json"),
 		"secret client":                 fixture.url("example.com", "/secret.json"),
@@ -2215,6 +2363,9 @@ func TestOAuthMetadataResolverRefusesUnsafeOrInvalidDocuments(t *testing.T) {
 		"no redirect URIs":              fixture.url("example.com", "/no-redirects.json"),
 		"insecure redirect URI":         fixture.url("example.com", "/bad-redirect.json"),
 		"implicit grant":                fixture.url("example.com", "/implicit.json"),
+		"unsupported grants only":       fixture.url("example.com", "/unsupported-grants.json"),
+		"refresh only":                  fixture.url("example.com", "/refresh-only.json"),
+		"token response":                fixture.url("example.com", "/token-response.json"),
 		"oversized document":            fixture.url("example.com", "/huge.json"),
 		"not JSON":                      fixture.url("example.com", "/not-json.json"),
 		"missing document":              fixture.url("example.com", "/missing.json"),
@@ -2342,6 +2493,45 @@ func TestOAuthMetadataDocumentClientCompletesTheFlow(t *testing.T) {
 		t.Fatalf("grants = %+v, %v", grants, err)
 	}
 	decodeTokenPair(t, h.token(refreshForm(pair.RefreshToken, clientID)))
+}
+
+// TestOAuthClaudeMetadataFlow proves that a client whose metadata document has
+// the shape of Claude's, with a grant type that Conveyor does not support,
+// completes the sign-in. The fixture serves the document locally.
+func TestOAuthClaudeMetadataFlow(t *testing.T) {
+	h := newOAuthHarness(t)
+	fixture := newMetadataFixture(t)
+	clientID := fixture.url("example.com", "/oauth/mcp-oauth-client-metadata")
+	redirect := "https://app.example/api/mcp/auth_callback"
+	fixture.publish("/oauth/mcp-oauth-client-metadata", map[string]any{
+		"client_id": clientID, "client_name": "Claude", "client_uri": "https://app.example", "redirect_uris": []string{redirect},
+		"grant_types":    []string{"authorization_code", "refresh_token", oauthJWTBearerGrant},
+		"response_types": []string{"code"}, "token_endpoint_auth_method": "none",
+	})
+	h.server.oauthResolver = fixture.resolver(true)
+	consent := h.do(oauthRequest{method: http.MethodGet, path: "/v1/oauth/authorize?" + oauthAuthorizeQuery(clientID, redirect, "claude"), session: h.memberSession})
+	if consent.Code != http.StatusOK {
+		t.Fatalf("consent status=%d body=%s", consent.Code, consent.Body.String())
+	}
+	var view oauthConsentView
+	if err := json.Unmarshal(consent.Body.Bytes(), &view); err != nil {
+		t.Fatal(err)
+	}
+	if view.Client.Kind != oauthClientKindMetadataDocument || view.Client.Name != "Claude" || view.RedirectHost != "app.example" {
+		t.Fatalf("consent view = %+v", view)
+	}
+	target := h.approve(h.memberSession, clientID, redirect, "claude")
+	if target.Query().Get("state") != "claude" || target.Scheme+"://"+target.Host+target.Path != redirect {
+		t.Fatalf("redirect_to = %s", target)
+	}
+	pair := decodeTokenPair(t, h.token(codeExchangeForm(target.Query().Get("code"), clientID, redirect)))
+	if result := h.mcp(pair.AccessToken, getStagePreferencesTool, map[string]any{"workspace_id": "alpha"}); result.status != http.StatusOK || result.isError {
+		t.Fatalf("token on /mcp: %+v", result)
+	}
+	refreshed := decodeTokenPair(t, h.token(refreshForm(pair.RefreshToken, clientID)))
+	if result := h.mcp(refreshed.AccessToken, getStagePreferencesTool, map[string]any{"workspace_id": "alpha"}); result.status != http.StatusOK || result.isError {
+		t.Fatalf("refreshed token on /mcp: %+v", result)
+	}
 }
 
 // --- Redirect URI membership (AC-2.1, AC-2.4) ---

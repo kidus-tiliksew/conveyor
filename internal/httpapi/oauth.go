@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -50,8 +51,11 @@ const (
 	oauthRedirectURIMaxBytes = 2048
 	// oauthRegistrationMaxRedirectURIs bounds a registration's redirect list.
 	oauthRegistrationMaxRedirectURIs = 8
-	// oauthRegistrationMaxListEntries bounds grant_types and response_types.
-	oauthRegistrationMaxListEntries = 4
+	// oauthClientMaxGrantTypes bounds a client's grant_types list, counted
+	// before unsupported values are ignored.
+	oauthClientMaxGrantTypes = 16
+	// oauthClientMaxResponseTypes bounds a client's response_types list.
+	oauthClientMaxResponseTypes = 4
 	// oauthStateMaxBytes bounds the state value a client asks to be echoed.
 	oauthStateMaxBytes = 2048
 	// oauthTokenMaxBytes bounds a code, token, or verifier value.
@@ -622,34 +626,32 @@ func oauthLoopbackURIWithoutPort(uri string) (string, bool) {
 	return "", false
 }
 
-// validateOAuthGrantTypes admits authorization_code with optional
-// refresh_token. An omitted list means authorization_code (RFC 7591).
-func validateOAuthGrantTypes(grantTypes []string) error {
+// validateOAuthGrantTypes returns the supported grant types of a client's
+// list in a new slice: authorization_code, then refresh_token when listed. An
+// omitted or empty list means authorization_code (RFC 7591 section 2). Any
+// other list must hold authorization_code. An unsupported value is ignored,
+// because a client may list grants that this server does not offer
+// (req-mcp-oauth REQ-2; DEC-228(2)). No error names a listed value.
+func validateOAuthGrantTypes(grantTypes []string) ([]string, error) {
+	if len(grantTypes) > oauthClientMaxGrantTypes {
+		return nil, errors.New("too many grant types")
+	}
+	supported := []string{"authorization_code"}
 	if len(grantTypes) == 0 {
-		return nil
+		return supported, nil
 	}
-	if len(grantTypes) > oauthRegistrationMaxListEntries {
-		return errors.New("too many grant types")
+	if !slices.Contains(grantTypes, "authorization_code") {
+		return nil, errors.New("grant_types must include authorization_code")
 	}
-	code := false
-	for _, grantType := range grantTypes {
-		switch grantType {
-		case "authorization_code":
-			code = true
-		case "refresh_token":
-		default:
-			return errors.New("only authorization_code and refresh_token are supported")
-		}
+	if slices.Contains(grantTypes, "refresh_token") {
+		supported = append(supported, "refresh_token")
 	}
-	if !code {
-		return errors.New("grant_types must include authorization_code")
-	}
-	return nil
+	return supported, nil
 }
 
 // validateOAuthResponseTypes admits only the code response type.
 func validateOAuthResponseTypes(responseTypes []string) error {
-	if len(responseTypes) > oauthRegistrationMaxListEntries {
+	if len(responseTypes) > oauthClientMaxResponseTypes {
 		return errors.New("too many response types")
 	}
 	for _, responseType := range responseTypes {
@@ -712,7 +714,7 @@ func (s *Server) verifyOAuthClient(ctx context.Context, provider oauthServer, cl
 	if err != nil {
 		return oauthVerifiedClient{}, errOAuthClientLookup{err: err}
 	}
-	if validateOAuthGrantTypes(client.GrantTypes) != nil {
+	if _, err := validateOAuthGrantTypes(client.GrantTypes); err != nil {
 		return oauthVerifiedClient{}, errOAuthClientUnverified
 	}
 	return oauthVerifiedClient{ID: client.ID, Name: client.Name, Kind: oauthClientKindDynamicRegistration, RedirectURIs: client.RedirectURIs}, nil
@@ -768,7 +770,8 @@ func (s *Server) registerOAuthClient(w http.ResponseWriter, r *http.Request) {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_client_metadata", "token_endpoint_auth_method must be none")
 		return
 	}
-	if err := validateOAuthGrantTypes(request.GrantTypes); err != nil {
+	grantTypes, err := validateOAuthGrantTypes(request.GrantTypes)
+	if err != nil {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_client_metadata", err.Error())
 		return
 	}
@@ -789,10 +792,6 @@ func (s *Server) registerOAuthClient(w http.ResponseWriter, r *http.Request) {
 			writeOAuthError(w, http.StatusBadRequest, "invalid_redirect_uri", err.Error())
 			return
 		}
-	}
-	grantTypes := request.GrantTypes
-	if len(grantTypes) == 0 {
-		grantTypes = []string{"authorization_code"}
 	}
 	if err := s.cleanupExpiredOAuthClients(r.Context(), provider); err != nil {
 		writeStoreFailure(w, r, err)

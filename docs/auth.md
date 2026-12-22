@@ -300,9 +300,12 @@ A client identifies itself in one of two ways.
   path, at most 2,048 bytes, with no fragment, user information, or dot
   segments. Conveyor fetches the JSON document at that URL when you open the
   consent page and again when the client exchanges its code. The document must
-  name the same `client_id`, set `token_endpoint_auth_method` to `none`, allow
-  only the `authorization_code` and `refresh_token` grants, and list 1 to 16
-  redirect URIs. The fetch uses no proxy. It resolves the host, refuses the
+  name the same `client_id`, set `token_endpoint_auth_method` to `none`, and
+  list 1 to 16 redirect URIs. `grant_types` holds at most 16 entries, ignored
+  values included. An omitted or empty list means `authorization_code`. Any
+  other list must hold `authorization_code`. Conveyor supports
+  `authorization_code` and `refresh_token` and ignores every other value. The
+  fetch uses no proxy. It resolves the host, refuses the
   fetch when any address is private, loopback, link-local, unspecified,
   multicast, documentation, or another special-purpose range, and connects
   to the checked address while still verifying TLS for the host name. Each redirect is
@@ -314,8 +317,11 @@ A client identifies itself in one of two ways.
   5 minutes, at most 256 documents per process.
 - **Dynamic Client Registration.** `POST /oauth/register` (RFC 7591) takes a
   JSON body of at most 16 KiB. It needs `token_endpoint_auth_method` `none`
-  and 1 to 8 `redirect_uris`. `grant_types` may hold `authorization_code` and
-  `refresh_token` and defaults to `authorization_code`. `response_types` may
+  and 1 to 8 `redirect_uris`. `grant_types` follows the rules above for a
+  metadata document: at most 16 entries, `authorization_code` as the default
+  and required in any other list, and unsupported values ignored. Conveyor
+  stores and returns only the supported values, each once, with
+  `authorization_code` first. `response_types` may
   hold only `code`. `client_name` is optional, at most 256 bytes. Other RFC
   7591 fields are ignored. Each source address may register 10 clients per
   minute; more answer `429` with `Retry-After`. Invalid input answers `400`
