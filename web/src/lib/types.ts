@@ -1843,7 +1843,14 @@ export interface NextActionDetails {
   release_outcome?: string
   order_ids?: string[]
   checkpoint?: string
-  pending_proposals?: { tier: string; id: string; version: number }[]
+  pending_proposals?: {
+    tier: string
+    id: string
+    version?: number
+    supersedes?: string
+    can_confirm?: boolean
+    confirm_withheld_reason?: string
+  }[]
   secondary?: { kind: string; reason_code?: string }[]
   refusals?: { choice: string; text: string; code?: string }[]
   merge_readiness?: string
@@ -2065,6 +2072,9 @@ export interface WorkOrderCheckpoint {
   decision_request?: string
   class?: 'authority_conflict' | string
   citations?: WorkOrderCheckpointCitation[]
+  /** The direction the order clock would record, present only once every
+   * citation has a confirmed answer and no cited item has a pending proposal. */
+  suggested_direction?: string
   verification?: WorkOrderVerificationCheckpoint
 }
 
@@ -2107,7 +2117,9 @@ export interface WorkOrderVerificationCheckpointPermission {
   path?: string
 }
 
-export interface WorkOrderCheckpointCitation {
+export type WorkOrderCheckpointCitation = WorkOrderCheckpointDocumentCitation | WorkOrderCheckpointDecisionCitation
+
+export interface WorkOrderCheckpointDocumentCitation {
   document_id: string
   document_kind: 'requirement' | 'system_design'
   document_title: string
@@ -2118,6 +2130,18 @@ export interface WorkOrderCheckpointCitation {
   pending_proposals: WorkOrderCheckpointPendingProposal[]
 }
 
+// A decision has no versions. Its confirmed replacement answers the citation
+// (component-work-orders rule 9; DEC-199).
+export interface WorkOrderCheckpointDecisionCitation {
+  document_id: string
+  document_kind: 'decision'
+  document_title: string
+  statement_or_section_id?: string
+  confirmed_successor_id?: string
+  newer_confirmed: boolean
+  pending_proposals: WorkOrderCheckpointDecisionProposal[]
+}
+
 export interface WorkOrderCheckpointPendingProposal {
   id: string
   title: string
@@ -2126,6 +2150,21 @@ export interface WorkOrderCheckpointPendingProposal {
   origin_type: 'task' | 'session' | 'drift' | 'operator'
   origin_id?: string
   proposed_at: string
+}
+
+// A proposed replacement of a cited decision. The server states whether its
+// confirm route can still accept it.
+export interface WorkOrderCheckpointDecisionProposal {
+  id: string
+  title: string
+  tier: 'decision'
+  version?: undefined
+  origin_type: 'task' | 'session' | 'drift' | 'operator'
+  origin_id?: string
+  proposed_at: string
+  supersedes: string
+  can_confirm: boolean
+  confirm_withheld_reason?: string
 }
 
 export interface Artifact {

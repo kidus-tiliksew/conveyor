@@ -243,6 +243,35 @@ func TestTaskStatusPrintsAgentQuestionCheckpoint(t *testing.T) {
 	if raw.String() != taskStatusAgentQuestionFixture+"\n" {
 		t.Fatalf("--json did not print the server body verbatim:\n%s", raw.String())
 	}
+
+	// A decision has no version in any line: its citation names its
+	// replacement, and its proposal names the decision it would replace.
+	const decisions = `{"label": "Cited proposals need a decision", "actor": "operator", "kind": "agent_question", "judgment": true, "summary": "s", "deadline": null,
+	  "choices": [{"id": "dismiss:decision:DEC-3", "label": "Dismiss DEC-3", "effect": "Dismisses DEC-3.", "method": "POST", "path": "/v1/decisions/DEC-3/dismiss", "capability": "confirm_documents", "allowed": true}],
+	  "details": {"checkpoint": "Replace DEC-1.", "checkpoint_class": "authority_conflict",
+	    "citations": [{"document_kind": "decision", "document_id": "DEC-1", "document_title": "Queue rule", "statement_or_section_id": "2", "confirmed_successor_id": "DEC-2", "newer_confirmed": true}, {"document_id": "req-checkpoints", "cited_version": 2}, {"document_kind": "decision", "document_id": "DEC-7", "document_title": "Other rule", "newer_confirmed": false}],
+	    "pending_proposals": [{"tier": "decision", "id": "DEC-3", "supersedes": "DEC-1", "can_confirm": false, "confirm_withheld_reason": "DEC-1 was replaced by DEC-2. You can dismiss DEC-3."}, {"tier": "requirement", "id": "req-checkpoints", "version": 3}],
+	    "refusals": [{"choice": "confirm:decision:DEC-3", "text": "DEC-1 was replaced by DEC-2. You can dismiss DEC-3."}]}}`
+	out.Reset()
+	if err := runTaskStatus(serveTaskStatus(t, decisions), &out, taskStatusTestTask, false); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"cites:         DEC-1 (2), replaced by DEC-2\n",
+		"cites:         req-checkpoints v2\n",
+		"cites:         DEC-7\n",
+		"proposal:      DEC-3 in place of DEC-1 (decision, pending)\n",
+		"proposal:      req-checkpoints v3 (requirement, pending)\n",
+		"      no CLI command; use the dashboard: POST /v1/decisions/DEC-3/dismiss\n",
+		"refused:       confirm:decision:DEC-3: DEC-1 was replaced by DEC-2. You can dismiss DEC-3.\n",
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("missing %q in:\n%s", want, out.String())
+		}
+	}
+	if strings.Contains(out.String(), "v0") {
+		t.Fatalf("a decision printed a version:\n%s", out.String())
+	}
 }
 
 func TestTaskStatusJSONVerbatim(t *testing.T) {

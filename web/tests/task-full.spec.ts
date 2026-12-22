@@ -4683,9 +4683,140 @@ async function routeSevenCitationCheckpoint(page: Page, confirmed: Set<string>) 
   return { confirms, recoveries }
 }
 
+// A stop that cites DEC-1, as the task read states it in each state of the
+// decision: the proposals that name it with the server's confirm eligibility,
+// and its confirmed replacement (component-work-orders rule 9; DEC-199).
+type DecisionStop = {
+  proposals: string[]
+  successor?: string
+  clauses?: string[]
+  // A requirement cited beside the decision, with its confirmed version.
+  document?: { confirmed: number; pending?: number }
+}
+
+function decisionStopCheckpoint({ proposals, successor, clauses = [''], document }: DecisionStop) {
+  const answered = successor != null && proposals.length === 0
+  const documentAnswered = !document || (document.confirmed > 1 && document.pending == null)
+  const names = [`DEC-1 by ${successor}`, ...(document ? [`req-a v${document.confirmed}`] : [])]
+  return {
+    decision_request: 'Replace the queue decision.',
+    class: 'authority_conflict',
+    ...(answered && documentAnswered
+      ? { suggested_direction: `Continue under the newly confirmed authority: ${names.join(', ')}.` }
+      : {}),
+    citations: [
+      ...clauses.map((clause) => ({
+        document_id: 'DEC-1',
+        document_kind: 'decision' as const,
+        document_title: 'New work waits behind older work.',
+        ...(clause ? { statement_or_section_id: clause } : {}),
+        ...(successor ? { confirmed_successor_id: successor } : {}),
+        newer_confirmed: successor != null,
+        pending_proposals: proposals.map((id) => ({
+          id,
+          title: `Replacement ${id}`,
+          tier: 'decision' as const,
+          origin_type: 'operator' as const,
+          proposed_at: createdAt,
+          supersedes: 'DEC-1',
+          can_confirm: successor == null,
+          ...(successor ? { confirm_withheld_reason: decisionWithheld(successor, id) } : {}),
+        })),
+      })),
+      ...(document
+        ? [
+            {
+              document_id: 'req-a',
+              document_kind: 'requirement' as const,
+              document_title: 'Queue requirement',
+              cited_version: 1,
+              current_confirmed_version: document.confirmed,
+              newer_confirmed: document.confirmed > 1,
+              pending_proposals:
+                document.pending == null
+                  ? []
+                  : [
+                      {
+                        id: 'req-a',
+                        title: 'Queue requirement',
+                        tier: 'requirement' as const,
+                        version: document.pending,
+                        origin_type: 'operator' as const,
+                        proposed_at: createdAt,
+                      },
+                    ],
+            },
+          ]
+        : []),
+    ],
+  }
+}
+
+const decisionWithheld = (successor: string, id: string) => `DEC-1 was replaced by ${successor}. You can dismiss ${id}.`
+
+// The server's statement of the same state: the label and summary its catalogue
+// gives a stop that cites a decision (internal/nextaction/catalogue.go).
+function decisionStopLabel(stop: DecisionStop) {
+  if (stop.proposals.length > 0 || stop.document?.pending != null) return 'Cited proposals need a decision'
+  return decisionStopCheckpoint(stop).suggested_direction
+    ? 'Every cited conflict has an answer'
+    : 'A cited conflict needs an answer'
+}
+
+function decisionStopItem(stop: DecisionStop) {
+  const item = activity('operator-checkpoint', false)
+  const order = item.work_orders?.[0]
+  if (!order) throw new Error('Expected the checkpoint fixture to include a work order.')
+  order.checkpoint = decisionStopCheckpoint(stop)
+  item.next_action = { ...projectNextAction(item), label: decisionStopLabel(stop) }
+  return item
+}
+
+// Serves the stop from the state it is given, answers the decision routes from
+// that state, and records every act the page sends.
+async function routeDecisionStop(page: Page, stop: DecisionStop) {
+  const served = { stop, failReads: 0, failActs: 0, reads: 0, hold: undefined as Promise<void> | undefined }
+  const acts: string[] = []
+  await page.route('**/v1/tasks/operator-checkpoint/activity*', async (route) => {
+    served.reads++
+    if (served.failReads > 0) {
+      served.failReads--
+      await route.fulfill({ status: 503, body: 'unavailable' })
+      return
+    }
+    await route.fulfill({ json: decisionStopItem(served.stop) })
+  })
+  const act = (kind: string) => async (route: Route) => {
+    const path = new URL(route.request().url()).pathname
+    acts.push(path)
+    if (kind !== 'decision') {
+      await route.fulfill({ json: {} })
+      return
+    }
+    await served.hold
+    const [, , , id, action] = path.split('/')
+    if (served.failActs > 0) {
+      served.failActs--
+      await route.fulfill({ status: 409, body: `confirm decision: ${id} changed` })
+      return
+    }
+    const proposals = served.stop.proposals.filter((proposal) => proposal !== id)
+    served.stop = { ...served.stop, proposals, ...(action === 'confirm' ? { successor: id } : {}) }
+    await route.fulfill({ json: { id } })
+  }
+  await page.route('**/v1/decisions/**', act('decision'))
+  await page.route('**/v1/system-designs/*/versions/**', act('document'))
+  await page.route('**/v1/requirements/*/versions/**', act('document'))
+  await page.route('**/v1/work-orders/*/recover*', act('recovery'))
+  return { served, acts }
+}
+
 test('an authority-conflict checkpoint states the decision request and groups seven citations into four documents', async ({
   page,
 }) => {
+  // The decision states below open the page once each.
+  test.setTimeout(120_000)
+  await installQueryClientProbe(page)
   const confirmed = new Set<string>()
   const { confirms, recoveries } = await routeSevenCitationCheckpoint(page, confirmed)
   await page.goto('/w/demo/tasks/operator-checkpoint/full')
@@ -4765,7 +4896,273 @@ test('an authority-conflict checkpoint states the decision request and groups se
   await direction.fill('Continue under the confirmed revisions.')
   await page.getByRole('button', { name: 'Recover work order' }).click()
   await expect.poll(() => recoveries.at(-1)?.direction).toBe('Continue under the confirmed revisions.')
+  await expectDecisionStopCards(page)
 })
+
+// The card for each state of a cited decision: which proposal it lets the
+// person confirm or dismiss, the reason it withholds a confirm, and the
+// direction it suggests. No row has a combined confirm and resume, and no
+// decision shows a version (component-web-task-surfaces rule 8; DEC-199).
+async function expectDecisionStopCards(page: Page) {
+  const by = (successor: string) => `Continue under the newly confirmed authority: DEC-1 by ${successor}.`
+  // Each open adds routes above the earlier ones, so its own state is served.
+  const open = async (stop: DecisionStop) => {
+    const routed = await routeDecisionStop(page, stop)
+    await page.goto('/w/demo/tasks/operator-checkpoint/full')
+    const card = page.getByRole('region', { name: 'Checkpoint decision and recovery' })
+    await card.getByRole('button', { name: 'Review', exact: true }).click()
+    return { ...routed, card, direction: page.getByLabel('Operator direction') }
+  }
+  type Row = {
+    name: string
+    stop: DecisionStop
+    confirm: string[]
+    dismiss: string[]
+    reason?: string
+    direction: string
+  }
+  const rows: Row[] = [
+    { name: 'confirmed alone', stop: { proposals: [] }, confirm: [], dismiss: [], direction: '' },
+    {
+      name: 'one proposed',
+      stop: { proposals: ['DEC-2'] },
+      confirm: ['DEC-2'],
+      dismiss: ['DEC-2'],
+      direction: '',
+    },
+    {
+      name: 'two proposed',
+      stop: { proposals: ['DEC-2', 'DEC-3'] },
+      confirm: ['DEC-2', 'DEC-3'],
+      dismiss: ['DEC-2', 'DEC-3'],
+      direction: '',
+    },
+    {
+      name: 'one won, one proposed',
+      stop: { proposals: ['DEC-3'], successor: 'DEC-2' },
+      confirm: [],
+      dismiss: ['DEC-3'],
+      reason: decisionWithheld('DEC-2', 'DEC-3'),
+      direction: '',
+    },
+    { name: 'replaced', stop: { proposals: [], successor: 'DEC-2' }, confirm: [], dismiss: [], direction: by('DEC-2') },
+    {
+      name: 'replaced twice',
+      stop: { proposals: [], successor: 'DEC-3' },
+      confirm: [],
+      dismiss: [],
+      direction: by('DEC-3'),
+    },
+    {
+      name: 'cited twice',
+      stop: { proposals: ['DEC-2'], clauses: ['', '3'] },
+      confirm: ['DEC-2'],
+      dismiss: ['DEC-2'],
+      direction: '',
+    },
+    {
+      name: 'beside an unchanged document',
+      stop: { proposals: [], successor: 'DEC-2', document: { confirmed: 1 } },
+      confirm: [],
+      dismiss: [],
+      direction: '',
+    },
+    {
+      name: 'beside a pending document version',
+      stop: { proposals: ['DEC-2'], document: { confirmed: 1, pending: 2 } },
+      confirm: ['DEC-2', 'v2'],
+      dismiss: ['DEC-2'],
+      direction: '',
+    },
+    {
+      name: 'answered beside an answered document',
+      stop: { proposals: [], successor: 'DEC-2', document: { confirmed: 2 } },
+      confirm: [],
+      dismiss: [],
+      direction: 'Continue under the newly confirmed authority: DEC-1 by DEC-2, req-a v2.',
+    },
+  ]
+  for (const row of rows) {
+    const { card, direction, acts } = await open(row.stop)
+    await expect(card.getByText(decisionStopLabel(row.stop), { exact: true }), row.name).toBeVisible()
+    const names = (act: string) => card.getByRole('button', { name: new RegExp(`^${act} (DEC-|v)`) })
+    await expect(names('Confirm'), row.name).toHaveText(row.confirm.map((id) => `Confirm ${id}`))
+    await expect(names('Dismiss'), row.name).toHaveText(row.dismiss.map((id) => `Dismiss ${id}`))
+    await expect(card.getByRole('button', { name: /resume/ }), row.name).toHaveCount(0)
+    await expect(direction, row.name).toHaveValue(row.direction)
+    await expect(direction, row.name).toBeEditable()
+    const group = card.getByRole('list', { name: 'Citations of DEC-1' })
+    await expect(group, row.name).toHaveCount(1)
+    await expect(group.getByRole('listitem'), row.name).toHaveText(
+      (row.stop.clauses ?? ['']).map((clause) => (clause ? `Cited clause ${clause}` : 'Cited as a whole')),
+    )
+    await expect(
+      card.getByText(row.stop.successor ? `Replaced by ${row.stop.successor}` : 'No confirmed replacement', {
+        exact: true,
+      }),
+      row.name,
+    ).toHaveCount(1)
+    await expect(card.getByText(/^DEC-1 was replaced by/), row.name).toHaveText(row.reason ? [row.reason] : [])
+    await expect(card.getByRole('link', { name: /^DEC-1/ }), row.name).toHaveAttribute(
+      'href',
+      '/w/demo/decisions/DEC-1',
+    )
+    await expect(card.getByText(/v0|undefined|NaN/), row.name).toHaveCount(0)
+    await expect(card.getByRole('link', { name: /^Review or dismiss v/ }), row.name).toHaveCount(
+      row.stop.document?.pending ? 1 : 0,
+    )
+    expect(acts, row.name).toEqual([])
+    const shots = process.env.CONVEYOR_SCREENSHOT_DIR
+    if (shots) {
+      const size = page.viewportSize()
+      for (const width of [375, 1280]) {
+        await page.setViewportSize({ width, height: 900 })
+        await card.screenshot({ path: join(shots, `decision-stop-${row.name.replaceAll(' ', '-')}-${width}.png`) })
+      }
+      if (size) await page.setViewportSize(size)
+    }
+  }
+
+  // Two competing proposals: a confirm and a dismiss post to the decision
+  // routes alone. Every act stays locked while one is in flight.
+  {
+    const { card, direction, acts, served } = await open({ proposals: ['DEC-2', 'DEC-3'] })
+    let release = () => {}
+    served.hold = new Promise((resolve) => {
+      release = resolve
+    })
+    await card.getByRole('button', { name: 'Confirm DEC-2' }).click()
+    const buttons = card.getByRole('button', { name: /DEC-[23]$/ })
+    await expect(card.getByRole('button', { name: 'Confirming DEC-2' })).toBeDisabled()
+    for (const button of await buttons.all()) await expect(button).toBeDisabled()
+    release()
+    await expect(card.getByText('Replaced by DEC-2', { exact: true })).toBeVisible()
+    await expect(card.getByText(decisionWithheld('DEC-2', 'DEC-3'), { exact: true })).toBeVisible()
+    await expect(card.getByRole('button', { name: /^Confirm DEC-/ })).toHaveCount(0)
+    await expect(direction).toHaveValue('')
+    await card.getByRole('button', { name: 'Dismiss DEC-3' }).click()
+    await expect(direction).toHaveValue(by('DEC-2'))
+    expect(acts).toEqual(['/v1/decisions/DEC-2/confirm', '/v1/decisions/DEC-3/dismiss'])
+  }
+
+  // A refused act shows its error and keeps the draft, and the refreshed card
+  // offers the act again. A failed refresh keeps the acts locked until a read
+  // succeeds.
+  {
+    const { card, direction, acts, served } = await open({ proposals: ['DEC-2'] })
+    await direction.fill('My own words.')
+    served.failActs = 1
+    await card.getByRole('button', { name: 'Confirm DEC-2' }).click()
+    await expect(card.getByText(/DEC-2 changed/)).toBeVisible()
+    await expect(card.getByRole('button', { name: 'Confirm DEC-2' })).toBeEnabled()
+    await expect(direction).toHaveValue('My own words.')
+    served.failReads = 100
+    await card.getByRole('button', { name: 'Confirm DEC-2' }).click()
+    const alert = card.getByRole('alert').filter({ hasText: 'Could not refresh this task' })
+    await expect(alert).toBeVisible({ timeout: 20_000 })
+    await expect(card.getByRole('button', { name: 'Confirm DEC-2' })).toBeDisabled()
+    await expect(card.getByRole('button', { name: 'Dismiss DEC-2' })).toBeDisabled()
+    served.failReads = 0
+    await alert.getByRole('button', { name: 'Refresh' }).click()
+    await expect(card.getByText('Replaced by DEC-2', { exact: true })).toBeVisible()
+    // The edited draft stays and is marked for review.
+    await expect(direction).toHaveValue('My own words.')
+    await expect(card.getByText(/^The cited decisions changed after you wrote this direction\./)).toBeVisible()
+    await page.getByRole('button', { name: 'Recover work order' }).click()
+    await expect.poll(() => acts.at(-1)).toMatch(/\/recover$/)
+    expect(acts).toEqual([
+      '/v1/decisions/DEC-2/confirm',
+      '/v1/decisions/DEC-2/confirm',
+      '/v1/work-orders/attempt-recovery-implement-1/recover',
+    ])
+  }
+
+  // An untouched suggestion follows the server: a later replacement changes it
+  // and a new proposal withdraws it. A direction the person edited stays and is
+  // marked for review.
+  {
+    const { card, direction, served } = await open({ proposals: [], successor: 'DEC-2' })
+    await expect(direction).toHaveValue(by('DEC-2'))
+    const reread = async (stop: DecisionStop) => {
+      served.stop = stop
+      const reads = served.reads
+      await withQueryClient(
+        page,
+        (client, key) =>
+          (
+            client as unknown as { invalidateQueries(filter: { queryKey: unknown[] }): Promise<void> }
+          ).invalidateQueries({ queryKey: key }),
+        ['task'],
+      )
+      await expect.poll(() => served.reads).toBeGreaterThan(reads)
+    }
+    const outdated = card.getByText(/^The cited decisions changed after you wrote this direction\./)
+    await reread({ proposals: [], successor: 'DEC-3' })
+    await expect(direction).toHaveValue(by('DEC-3'))
+    await reread({ proposals: ['DEC-4'], successor: 'DEC-3' })
+    await expect(direction).toHaveValue('')
+    await reread({ proposals: [], successor: 'DEC-3' })
+    await expect(direction).toHaveValue(by('DEC-3'))
+    await expect(outdated).toHaveCount(0)
+    await direction.fill('Keep the old order for one release.')
+    await reread({ proposals: [], successor: 'DEC-5' })
+    await expect(card.getByText('Replaced by DEC-5', { exact: true })).toBeVisible()
+    await expect(direction).toHaveValue('Keep the old order for one release.')
+    await expect(outdated).toBeVisible()
+    await direction.press('End')
+    await direction.pressSequentially(' Then follow DEC-5.')
+    await expect(outdated).toHaveCount(0)
+  }
+
+  // The Inbox names the cited decision, its replacement, and each proposal
+  // with its reason, and links each to its decision page.
+  {
+    const stop = { proposals: ['DEC-3'], successor: 'DEC-2' }
+    await routeDecisionStop(page, stop)
+    const item = decisionStopItem(stop)
+    await page.route('**/v1/next-actions*', (route) =>
+      route.fulfill({
+        json: { items: [{ band: 'decisions', task: item.task, next_action: projectNextAction(item) }], acts: [] },
+        headers: { 'X-Conveyor-Total': '1' },
+      }),
+    )
+    await page.goto('/w/demo/inbox')
+    const asked = page.getByRole('region', { name: 'Agent checkpoint' })
+    await expect(asked.getByRole('listitem')).toHaveText([
+      'DEC-1 · New work waits behind older work. Replaced by DEC-2.',
+    ])
+    await expect(asked.getByRole('link', { name: 'DEC-1' })).toHaveAttribute('href', '/w/demo/decisions/DEC-1')
+    const proposed = page.getByRole('region', { name: 'Proposed replacements of cited decisions' })
+    await expect(proposed.getByRole('listitem')).toHaveText([/^DEC-3 · Replacement DEC-3/])
+    await expect(proposed.getByText(decisionWithheld('DEC-2', 'DEC-3'), { exact: true })).toBeVisible()
+    await expect(proposed.getByRole('link', { name: 'DEC-3' })).toHaveAttribute('href', '/w/demo/decisions/DEC-3')
+    await expect(page.getByRole('region', { name: 'Pending revisions of cited documents' })).toHaveCount(0)
+  }
+
+  // Without confirm_documents the decision acts are hidden and the state still
+  // reads; the direction and recovery keep their own rule.
+  {
+    await page.route('**/v1/me**', (route) =>
+      route.fulfill({
+        json: callerIdentity(
+          {
+            id: 'usr_ada',
+            email: 'ada@example.test',
+            display_name: 'Ada Owner',
+            role: 'operator',
+            capabilities: ['view_workspace', 'operate_gates', 'recover_work'],
+          },
+          route.request(),
+        ),
+      }),
+    )
+    const { card, direction } = await open({ proposals: ['DEC-2', 'DEC-3'] })
+    await expect(card.getByText('Replacement DEC-2', { exact: true })).toBeVisible()
+    await expect(card.getByRole('button', { name: /^(Confirm|Dismiss) DEC-/ })).toHaveCount(0)
+    await direction.fill('Go on without a replacement.')
+    await expect(page.getByRole('button', { name: 'Recover work order' })).toBeEnabled()
+  }
+}
 
 // A blocked task with one waiting and one merged dependency, an agent prompt,
 // attached context, and a plan, served with a stated wait on another task.

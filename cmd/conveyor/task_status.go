@@ -63,16 +63,22 @@ type nextActionRefusal struct {
 	Text   string `json:"text"`
 }
 
+// nextActionCitation is one citation. A decision has no versions: its
+// citation carries document_kind "decision" and, once it is replaced, the
+// confirmed decision that replaced it.
 type nextActionCitation struct {
 	DocumentID           string `json:"document_id"`
+	DocumentKind         string `json:"document_kind,omitempty"`
 	CitedVersion         int    `json:"cited_version"`
 	StatementOrSectionID string `json:"statement_or_section_id,omitempty"`
+	ConfirmedSuccessorID string `json:"confirmed_successor_id,omitempty"`
 }
 
 type nextActionProposal struct {
-	Tier    string `json:"tier"`
-	ID      string `json:"id"`
-	Version int    `json:"version"`
+	Tier       string `json:"tier"`
+	ID         string `json:"id"`
+	Version    int    `json:"version"`
+	Supersedes string `json:"supersedes,omitempty"`
 }
 
 type nextActionFrozenReviewPolicy struct {
@@ -180,12 +186,23 @@ func writeTaskStatus(w io.Writer, taskID string, action nextActionView) error {
 	}
 	for _, citation := range action.Details.Citations {
 		line := fmt.Sprintf("%s v%d", citation.DocumentID, citation.CitedVersion)
+		if citation.DocumentKind == "decision" {
+			line = citation.DocumentID
+		}
 		if citation.StatementOrSectionID != "" {
 			line += " (" + citation.StatementOrSectionID + ")"
+		}
+		if citation.ConfirmedSuccessorID != "" {
+			line += ", replaced by " + citation.ConfirmedSuccessorID
 		}
 		fmt.Fprintf(&b, "cites:         %s\n", line)
 	}
 	for _, proposal := range action.Details.PendingProposals {
+		if proposal.Tier == "decision" {
+			// The refused: lines below state why one cannot be confirmed.
+			fmt.Fprintf(&b, "proposal:      %s in place of %s (decision, pending)\n", proposal.ID, proposal.Supersedes)
+			continue
+		}
 		fmt.Fprintf(&b, "proposal:      %s v%d (%s, pending)\n", proposal.ID, proposal.Version, proposal.Tier)
 	}
 	if action.Details.BounceFeedback != "" {

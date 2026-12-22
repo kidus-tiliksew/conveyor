@@ -3358,7 +3358,14 @@ func (s *Server) getTaskActivity(w http.ResponseWriter, r *http.Request) {
 		writeStoreFailure(w, r, err)
 		return
 	}
-	workOrderViews, err := checkpointViewsFromMetadata(workOrders, proposals, metadata)
+	// The checkpoint cards and the next action share one read of the cited
+	// decisions, so both state the same replacements and proposals (DEC-199).
+	decisions, err := s.citedDecisions(r.Context(), workOrders)
+	if err != nil {
+		writeStoreFailure(w, r, err)
+		return
+	}
+	workOrderViews, err := checkpointViewsFromMetadata(workOrders, proposals, metadata, decisions)
 	if err != nil {
 		writeStoreFailure(w, r, err)
 		return
@@ -3371,6 +3378,7 @@ func (s *Server) getTaskActivity(w http.ResponseWriter, r *http.Request) {
 		writeStoreFailure(w, r, err)
 		return
 	}
+	opts.CitedDecisionsLoaded, opts.CitedDecisions = true, decisions
 	action, err := store.ReadNextActionForTask(r.Context(), s.Store, task, projectionOrders, opts)
 	if err != nil {
 		writeStoreFailure(w, r, err)

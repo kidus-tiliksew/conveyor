@@ -9,8 +9,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
@@ -201,6 +203,13 @@ func (s *Service) normalizeCheckpoint(ctx context.Context, orderID, reason strin
 				"Give the ID of the cited document in "+field+".document_id.",
 				fmt.Errorf("checkpoint.citations[%d].document_id is required", i))
 		}
+		if core.IsDecisionID(citation.DocumentID) {
+			if err := s.checkpointDecision(ctx, orderID, field, &citation); err != nil {
+				return nil, err
+			}
+			normalized.Citations = append(normalized.Citations, citation)
+			continue
+		}
 		if citation.CitedVersion <= 0 {
 			return nil, store.ReleaseInputRefusal(orderID, store.RefusalCitationVersionInvalid,
 				"Citation "+field+" has a cited_version that is not a positive number.",
@@ -226,6 +235,67 @@ func (s *Service) normalizeCheckpoint(ctx context.Context, orderID, reason strin
 		return nil, nil
 	}
 	return normalized, nil
+}
+
+// checkpointDecision admits a citation of a confirmed decision. A decision has
+// no versions, so an absent or zero cited_version is its value. A clause that
+// names none of the decision's numbered clauses is dropped, as an unknown
+// document section is (component-work-orders rule 9; DEC-199, DEC-255).
+func (s *Service) checkpointDecision(ctx context.Context, orderID, field string, citation *core.WorkOrderAuthorityConflictCitation) error {
+	id := citation.DocumentID
+	unknown := func(message, fix string) error {
+		return store.ReleaseInputRefusal(orderID, store.RefusalCitationDocumentUnknown, message, fix, fmt.Errorf("%s.document_id %q is not a confirmed decision", field, id))
+	}
+	if citation.CitedVersion != 0 {
+		return store.ReleaseInputRefusal(orderID, store.RefusalCitationVersionInvalid,
+			"Decision "+id+" has no versions.", "Omit cited_version for "+id+".",
+			fmt.Errorf("%s.cited_version must be absent or zero for a decision", field))
+	}
+	decision, err := s.Store.GetDecision(ctx, id)
+	if errors.Is(err, store.ErrNotFound) {
+		return unknown("This workspace has no decision "+id+".", "Check the decision ID and cite a confirmed decision in this workspace.")
+	}
+	if err != nil {
+		return err
+	}
+	switch decision.Status {
+	case core.DecisionConfirmed:
+	case core.DecisionProposed:
+		return unknown("Decision "+id+" is still proposed.", "Cite a confirmed decision instead of the proposal.")
+	case core.DecisionDismissed:
+		return unknown("Decision "+id+" was dismissed.", "Cite a confirmed decision instead of the dismissed proposal.")
+	case core.DecisionSuperseded:
+		return unknown("Decision "+id+" was replaced by "+decision.SupersededBy+".", "Check the replacement and cite the current confirmed decision.")
+	default:
+		return fmt.Errorf("decision %s has the unknown status %q", id, decision.Status)
+	}
+	if !decisionClauseExists(decision, citation.StatementOrSectionID) {
+		citation.StatementOrSectionID = ""
+	}
+	return nil
+}
+
+// decisionClausePattern reads a clause written as N, (N), or DEC-n(N).
+var decisionClausePattern = regexp.MustCompile(`^(?:([1-9][0-9]*)|(DEC-[1-9][0-9]*)?\(([1-9][0-9]*)\))$`)
+
+// decisionClauseExists reports whether clause names a numbered clause of the
+// decision's own statement: a line that starts with N., N), or (N) and a
+// space.
+func decisionClauseExists(decision core.Decision, clause string) bool {
+	match := decisionClausePattern.FindStringSubmatch(clause)
+	if match == nil || (match[2] != "" && match[2] != decision.ID) {
+		return false
+	}
+	number := match[1] + match[3]
+	for _, line := range strings.Split(decision.Statement, "\n") {
+		line = strings.TrimSpace(line)
+		for _, marker := range []string{number + ".", number + ")", "(" + number + ")"} {
+			if rest, ok := strings.CutPrefix(line, marker); ok && strings.TrimLeftFunc(rest, unicode.IsSpace) != rest {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (s *Service) checkpointCitation(ctx context.Context, citation core.WorkOrderAuthorityConflictCitation) (bool, bool, error) {

@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -19,6 +21,13 @@ import (
 // reaches through (component-http-api, Activity and attention reads).
 type batchedReadStore struct {
 	store.Store
+	// decisions records each cited-decision selection.
+	decisions [][]string
+}
+
+func (c *batchedReadStore) ListCitedDecisions(ctx context.Context, ids []string) (map[string]core.Decision, error) {
+	c.decisions = append(c.decisions, append([]string(nil), ids...))
+	return c.Store.ListCitedDecisions(ctx, ids)
 }
 
 func (c *batchedReadStore) ReadVerificationReviews(ctx context.Context, refs []store.VerificationReviewRef) (map[string]store.VerificationReviewState, error) {
@@ -284,5 +293,71 @@ func TestNextActionReadsStayEqualThroughBatchedLoaders(t *testing.T) {
 	}
 	if proposalIDs[standalone] != 1 || proposalIDs[design.ID] != 2 || projection.Attention.PendingProposalCount != len(projection.Items) {
 		t.Fatalf("pending proposals=%+v attention=%+v", proposalIDs, projection.Attention)
+	}
+
+	// A page reads the cited decisions of all its tasks in one store call, and
+	// a page whose tasks cite none reads no decision. Every surface states the
+	// same action for a task as its own statement does (DEC-199).
+	counter := &batchedReadStore{Store: f.st}
+	// Each read gets its own server, so none is answered from the short read
+	// cache.
+	page := func(path string) json.RawMessage {
+		t.Helper()
+		paged := NewServer(counter)
+		paged.BearerToken, paged.Workspace = "operator-token", "demo"
+		var body json.RawMessage
+		batchHTTPGet(t, paged, path, &body)
+		return body
+	}
+	pages := []string{"/v1/next-actions?workspace_id=demo&limit=200", "/v1/activity?workspace_id=demo", "/v1/board?workspace_id=demo"}
+	for _, path := range pages {
+		body := page(path)
+		if len(counter.decisions) != 0 || !strings.Contains(string(body), checkpoint.ID) {
+			t.Fatalf("%s without a decision citation read %v: %s", path, counter.decisions, body)
+		}
+	}
+	human := store.WithActor(f.ctx, store.Actor{ID: "operator", Role: core.ActorHuman})
+	decide := func(supersedes string, confirm bool) string {
+		t.Helper()
+		decision, err := f.st.ProposeDecision(human, core.Decision{Statement: "Batch decision.", Context: "Fixture.", AlternativesRejected: "None.", Origin: core.DecisionOriginOperator, Supersedes: supersedes})
+		if err == nil && confirm {
+			decision, err = f.st.ConfirmDecision(human, decision.ID)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return decision.ID
+	}
+	replaced, waiting := decide("", true), decide("", true)
+	decide(waiting, false)
+	decide(replaced, true)
+	labels := map[string]string{}
+	for label, citations := range map[string][]core.WorkOrderAuthorityConflictCitation{
+		"Every cited conflict has an answer": {{DocumentID: replaced}},
+		"Cited proposals need a decision":    {{DocumentID: waiting}, {DocumentID: replaced}},
+	} {
+		task := f.task(t, "decision stop", core.TaskRunning, "")
+		f.order(t, task, core.StageImplement, func(order *core.WorkOrder) {
+			order.LastAttemptOutcome = core.WorkOrderOutcomeReleased
+			order.Checkpoint = &core.WorkOrderCheckpoint{DecisionRequest: "Replace the decision.", Class: core.WorkOrderCheckpointClassAuthorityConflict, Citations: citations}
+		})
+		labels[task.ID] = label
+	}
+	for _, path := range pages {
+		counter.decisions = nil
+		body := page(path)
+		if len(counter.decisions) != 1 || !slices.Equal(counter.decisions[0], []string{replaced, waiting}) {
+			t.Fatalf("%s decision reads = %v, want one of %s and %s", path, counter.decisions, replaced, waiting)
+		}
+		for id, label := range labels {
+			if !strings.Contains(string(body), id) || !strings.Contains(string(body), label) {
+				t.Fatalf("%s lost task %s or its label %q: %s", path, id, label, body)
+			}
+			var action nextaction.NextAction
+			batchHTTPGet(t, server, "/v1/tasks/"+id+"/next-action?workspace_id=demo", &action)
+			if action.Label != label {
+				t.Fatalf("task %s label = %q, want %q", id, action.Label, label)
+			}
+		}
 	}
 }

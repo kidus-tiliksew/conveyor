@@ -539,6 +539,7 @@ func TestRolePromptsEnforceOperatorAuthorityBoundary(t *testing.T) {
 		"document_id",
 		"cited_version",
 		"statement_or_section_id",
+		"DEC-n: optional clause, no version",
 		"request_plan_revision",
 		"repository reality conflicts with the approved plan while confirmed documents stand",
 		"never authorize changing or departing from the approved plan",

@@ -10,7 +10,7 @@ import { MergeGateReviewCard } from '../task/review-panel'
 import { SpecCard } from '../task/spec-card'
 import { useTaskDetail } from '../task/use-task-detail'
 import { VerificationEntry } from '../task/verification-entry'
-import { citedDocumentsOf, documentName } from '../task/work-order-recovery-card'
+import { citedDecisionsOf, citedDocumentsOf, documentName } from '../task/work-order-recovery-card'
 import { ErrorState } from '../ui/error-state'
 import { MarkdownProse } from '../ui/markdown-prose'
 import { Skeleton } from '../ui/skeleton'
@@ -264,6 +264,9 @@ function CheckpointContext({ item }: { item: ActivityItem }) {
   // authored them (req-operator-next-action AC-1.6, AC-2.3; req-260820-394cac
   // AC-2.3).
   const proposed = citedDocumentsOf(checkpoint?.citations ?? []).filter((document) => document.proposals.length > 0)
+  const proposedDecisions = citedDecisionsOf(checkpoint?.citations ?? []).filter(
+    (decision) => decision.proposals.length > 0,
+  )
   if (isPending) return <Skeleton className="h-24" />
   return (
     <div className="space-y-3">
@@ -278,16 +281,60 @@ function CheckpointContext({ item }: { item: ActivityItem }) {
         )}
         {(checkpoint?.citations?.length ?? 0) > 0 && (
           <ul className="mt-2 space-y-1 text-xs text-muted">
-            {checkpoint?.citations?.map((citation) => (
-              <li key={`${citation.document_kind}:${citation.document_id}`} className="break-words">
-                {citation.document_title} ({citation.document_id}) cites v{citation.cited_version}
-                {citation.statement_or_section_id ? ` ${citation.statement_or_section_id}` : ''}; current v
-                {citation.current_confirmed_version}
-              </li>
-            ))}
+            {checkpoint?.citations?.map((citation) =>
+              citation.document_kind === 'decision' ? (
+                <li key={`${citation.document_id}:${citation.statement_or_section_id ?? ''}`} className="break-words">
+                  <Link
+                    to="/w/$workspaceId/decisions/$decisionId"
+                    params={{ workspaceId: workspace, decisionId: citation.document_id }}
+                    className="text-primary hover:underline"
+                  >
+                    {citation.document_id}
+                  </Link>{' '}
+                  · {citation.document_title}
+                  {citation.statement_or_section_id ? ` Cites clause ${citation.statement_or_section_id}.` : ''}{' '}
+                  {citation.confirmed_successor_id
+                    ? `Replaced by ${citation.confirmed_successor_id}.`
+                    : 'No confirmed replacement.'}
+                </li>
+              ) : (
+                <li key={`${citation.document_kind}:${citation.document_id}`} className="break-words">
+                  {citation.document_title} ({citation.document_id}) cites v{citation.cited_version}
+                  {citation.statement_or_section_id ? ` ${citation.statement_or_section_id}` : ''}; current v
+                  {citation.current_confirmed_version}
+                </li>
+              ),
+            )}
           </ul>
         )}
       </section>
+      {proposedDecisions.length > 0 && (
+        <section
+          aria-label="Proposed replacements of cited decisions"
+          className="rounded-lg border border-border px-3 py-3"
+        >
+          <h3 className="text-xs font-medium text-muted">Proposed replacements of the cited decisions</h3>
+          <ul className="mt-1 space-y-2 text-sm">
+            {proposedDecisions.flatMap((decision) =>
+              decision.proposals.map((proposal) => (
+                <li key={proposal.id} className="break-words">
+                  <Link
+                    to="/w/$workspaceId/decisions/$decisionId"
+                    params={{ workspaceId: workspace, decisionId: proposal.id }}
+                    className="text-primary hover:underline"
+                  >
+                    {proposal.id}
+                  </Link>{' '}
+                  · {proposal.title}
+                  {proposal.confirm_withheld_reason && (
+                    <p className="text-xs text-muted">{proposal.confirm_withheld_reason}</p>
+                  )}
+                </li>
+              )),
+            )}
+          </ul>
+        </section>
+      )}
       {proposed.length > 0 && (
         <section
           aria-label="Pending revisions of cited documents"

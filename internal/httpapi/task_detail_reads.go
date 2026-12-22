@@ -15,7 +15,8 @@ import (
 
 // taskDetailDocumentIDs is the one metadata selection of a detail read: every
 // active context reference and every checkpoint citation's document ID, in
-// first-seen order without duplicates.
+// first-seen order without duplicates. A cited decision is no document;
+// citedDecisions reads it.
 func taskDetailDocumentIDs(requirements map[string]bool, designs map[string]int, orders []core.WorkOrder) []string {
 	seen := map[string]bool{}
 	var ids []string
@@ -36,10 +37,34 @@ func taskDetailDocumentIDs(requirements map[string]bool, designs map[string]int,
 			continue
 		}
 		for _, citation := range order.Checkpoint.Citations {
-			add(citation.DocumentID)
+			if !core.IsDecisionID(citation.DocumentID) {
+				add(citation.DocumentID)
+			}
 		}
 	}
 	return ids
+}
+
+// citedDecisions reads every decision the orders' checkpoints cite, with its
+// replacements and proposed replacements, in one set read, and reads nothing
+// when none is cited (component-http-api, Request-scoped detail reads;
+// DEC-199).
+func (s *Server) citedDecisions(ctx context.Context, orders []core.WorkOrder) (map[string]core.Decision, error) {
+	cited := map[string]bool{}
+	for _, order := range orders {
+		if order.Checkpoint == nil {
+			continue
+		}
+		for _, citation := range order.Checkpoint.Citations {
+			if core.IsDecisionID(citation.DocumentID) {
+				cited[citation.DocumentID] = true
+			}
+		}
+	}
+	if len(cited) == 0 {
+		return nil, nil
+	}
+	return s.Store.ListCitedDecisions(ctx, sortedKeys(cited))
 }
 
 func sortedKeys[V any](values map[string]V) []string {

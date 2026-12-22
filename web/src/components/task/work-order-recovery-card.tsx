@@ -1,12 +1,19 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
-import { Check, Clock3, Link2, RotateCcw, TriangleAlert } from 'lucide-react'
+import { Check, Clock3, Link2, RotateCcw, TriangleAlert, X } from 'lucide-react'
 import { useEffect, useId, useRef, useState } from 'react'
 import type { CurrentExecutionState } from '../../lib/activity'
-import { confirmRequirementVersion, confirmSystemDesignVersion, recoverWorkOrder } from '../../lib/api'
+import { confirmRequirementVersion, confirmSystemDesignVersion, recoverWorkOrder, resolveDecision } from '../../lib/api'
 import { errorMessage } from '../../lib/errors'
-import { type MutationWorkspace, taskDetailQueryKey } from '../../lib/query-keys'
-import type { ActivityItem, WorkOrderCheckpointCitation, WorkOrderCheckpointPendingProposal } from '../../lib/types'
+import { decisionsQueryKey, type MutationWorkspace, taskDetailQueryKey } from '../../lib/query-keys'
+import type {
+  ActivityItem,
+  WorkOrderCheckpointCitation,
+  WorkOrderCheckpointDecisionCitation,
+  WorkOrderCheckpointDecisionProposal,
+  WorkOrderCheckpointDocumentCitation,
+  WorkOrderCheckpointPendingProposal,
+} from '../../lib/types'
 import { cn } from '../../lib/utils'
 import { useWorkspaceCapability, useWorkspaceSelection } from '../app-shell'
 import { Badge } from '../ui/badge'
@@ -158,8 +165,16 @@ function WorkOrderRecoveryState({ item, state }: { item: ActivityItem; state: Cu
   const requestedDecision = order.checkpoint?.decision_request?.trim() ?? ''
   const authorityConflict = order.checkpoint?.class === 'authority_conflict'
   const citedDocuments = citedDocumentsOf(order.checkpoint?.citations ?? [])
-  const resolvedDirection = checkpointResolvedDirection(order.checkpoint?.class, citedDocuments)
+  const citedDecisions = citedDecisionsOf(order.checkpoint?.citations ?? [])
+  // A card that cites a decision takes the server's answer: the direction is
+  // present only once every citation is answered and no proposal is left.
+  const citesDecision = authorityConflict && citedDecisions.length > 0
+  const resolvedDirection = citesDecision
+    ? (order.checkpoint?.suggested_direction ?? '')
+    : checkpointResolvedDirection(order.checkpoint?.class, citedDocuments)
   const [direction, setDirection] = useState(resolvedDirection)
+  const suggestedDirection = useRef(resolvedDirection)
+  const [directionOutdated, setDirectionOutdated] = useState(false)
   const [attachingContext, setAttachingContext] = useState(false)
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [focusDirection, setFocusDirection] = useState(false)
@@ -173,16 +188,27 @@ function WorkOrderRecoveryState({ item, state }: { item: ActivityItem; state: Cu
     const timer = window.setInterval(() => setNow(Date.now()), 1000)
     return () => window.clearInterval(timer)
   }, [state.kind])
+  // A document card fills an empty direction. A card that cites a decision also
+  // replaces its own untouched suggestion when the server's changes, and marks
+  // a direction the person wrote for review instead of changing it.
   useEffect(() => {
-    if (!resolvedDirection) return
-    setDirection((current) => (current.trim() ? current : resolvedDirection))
-  }, [resolvedDirection])
+    const previous = suggestedDirection.current
+    if (previous === resolvedDirection) return
+    suggestedDirection.current = resolvedDirection
+    if (!direction.trim() || (citesDecision && direction === previous)) {
+      setDirection(resolvedDirection)
+    } else if (citesDecision) {
+      setDirectionOutdated(true)
+    }
+  }, [resolvedDirection, direction, citesDecision])
   useEffect(() => {
     if (!drawerOpen || !focusDirection) return
     directionRef.current?.focus()
     setFocusDirection(false)
   }, [drawerOpen, focusDirection])
-  const answered = authorityConflict && citedDocuments.length > 0 && citedDocuments.every(isAnswered)
+  const answered = citesDecision
+    ? resolvedDirection !== ''
+    : authorityConflict && citedDocuments.length > 0 && citedDocuments.every(isAnswered)
   // A refreshed order that is still released and not answered is an AC-2.7
   // case: the operator recovers it, so the drawer opens on the recovery form.
   useEffect(() => {
@@ -227,6 +253,20 @@ function WorkOrderRecoveryState({ item, state }: { item: ActivityItem; state: Cu
     ])
     return current
   }
+  // Confirms or dismisses one proposed replacement of a cited decision on the
+  // decision routes. Every act stays locked until task detail is read again,
+  // so a competing proposal is never offered from the state before the act.
+  const decideProposal = useMutation({
+    mutationFn: ({ id, action }: { id: string; action: 'confirm' | 'dismiss' }) =>
+      resolveDecision(workspace, id, action),
+    onMutate: () => setProjection('refreshing'),
+    onSettled: () =>
+      Promise.all([
+        refreshDocumentFamilies(),
+        queryClient.invalidateQueries({ queryKey: decisionsQueryKey(workspace) }),
+        queryClient.invalidateQueries({ queryKey: ['activity'] }),
+      ]),
+  })
   const retryProjection = async () => {
     if (await refreshProjection()) setResume((current) => (current === 'resuming' ? 'refreshed' : current))
   }
@@ -235,7 +275,7 @@ function WorkOrderRecoveryState({ item, state }: { item: ActivityItem; state: Cu
       citation,
       proposal,
     }: {
-      citation: WorkOrderCheckpointCitation
+      citation: WorkOrderCheckpointDocumentCitation
       proposal: WorkOrderCheckpointPendingProposal
     }) => {
       if (proposal.version == null) throw new Error('This proposal did not include a version.')
@@ -256,7 +296,9 @@ function WorkOrderRecoveryState({ item, state }: { item: ActivityItem; state: Cu
     onMutate: () => setProjection('refreshing'),
     onSettled: refreshDocumentFamilies,
   })
-  const bulk = authorityConflict ? bulkConfirmation(citedDocuments) : undefined
+  // Competing replacements of one decision are never picked in bulk, so a card
+  // that cites a decision has no confirm and resume.
+  const bulk = authorityConflict && !citesDecision ? bulkConfirmation(citedDocuments) : undefined
   // Confirm and resume: the click's plan is frozen, confirmations run in
   // ascending version order per document with If-Match advancing from the
   // version confirmed before, and nothing calls the recovery route.
@@ -279,10 +321,15 @@ function WorkOrderRecoveryState({ item, state }: { item: ActivityItem; state: Cu
       if (error == null && current) setResume('refreshed')
     },
   })
-  const documentDecisionPending = confirmProposal.isPending || confirmAll.isPending || projection !== 'current'
+  const documentDecisionPending =
+    confirmProposal.isPending || confirmAll.isPending || decideProposal.isPending || projection !== 'current'
   const projectionAlert = projection === 'stale' && (
     <div role="alert" className="flex flex-wrap items-center gap-2 text-xs text-failure">
-      <span>Could not refresh this task after the confirmation. Refresh it before confirming again.</span>
+      <span>
+        {citesDecision
+          ? 'Could not refresh this task after your decision. Refresh it before you decide again.'
+          : 'Could not refresh this task after the confirmation. Refresh it before confirming again.'}
+      </span>
       <Button variant="secondary" size="sm" onClick={() => void retryProjection()}>
         <RotateCcw aria-hidden /> Refresh
       </Button>
@@ -314,7 +361,12 @@ function WorkOrderRecoveryState({ item, state }: { item: ActivityItem; state: Cu
   const recoveryForm = (
     <>
       <div className="space-y-2 text-xs leading-5 text-muted">
-        {checkpointReleased && authorityConflict && citedDocuments.length > 0 ? (
+        {checkpointReleased && citesDecision ? (
+          <DecisionConflictGuidance
+            answered={answered}
+            proposed={[...citedDecisions, ...citedDocuments].some((cited) => cited.proposals.length > 0)}
+          />
+        ) : checkpointReleased && authorityConflict && citedDocuments.length > 0 ? (
           <AuthorityConflictGuidance documents={citedDocuments} />
         ) : checkpointReleased ? (
           <p>
@@ -334,6 +386,19 @@ function WorkOrderRecoveryState({ item, state }: { item: ActivityItem; state: Cu
         {checkpointReleased && authorityConflict && (
           <section className="space-y-2" aria-label="Authority conflict references">
             <p className="font-medium text-foreground">Authority in question</p>
+            {citesDecision &&
+              citedDecisions.map((decision) => (
+                <CitedDecisionBlock
+                  key={decision.id}
+                  decision={decision}
+                  canDecide={canConfirmDocuments}
+                  active={decideProposal.variables}
+                  isPending={documentDecisionPending}
+                  inFlight={decideProposal.isPending}
+                  error={decideProposal.error}
+                  onDecide={(id, action) => decideProposal.mutate({ id, action })}
+                />
+              ))}
             {citedDocuments.map((document) => (
               <CitedDocumentBlock
                 key={document.key}
@@ -377,11 +442,19 @@ function WorkOrderRecoveryState({ item, state }: { item: ActivityItem; state: Cu
             maxLength={4096}
             rows={4}
             value={direction}
-            onChange={(event) => setDirection(event.target.value)}
+            onChange={(event) => {
+              setDirection(event.target.value)
+              setDirectionOutdated(false)
+            }}
             placeholder="State the decision or instruction the agent should follow."
             className="w-full resize-y rounded-md border border-edge bg-surface px-3 py-2 text-sm text-foreground outline-none placeholder:text-faint focus-visible:ring-2 focus-visible:ring-primary"
           />
         </label>
+        {directionOutdated && (
+          <p role="status" className="text-attention">
+            The cited decisions changed after you wrote this direction. Read it again before you recover the order.
+          </p>
+        )}
       </div>
       {order.last_failure_detail && (
         <details className="text-xs text-muted">
@@ -542,7 +615,7 @@ interface BulkConfirmation {
   count: number
   documents: Array<{
     id: string
-    kind: WorkOrderCheckpointCitation['document_kind']
+    kind: WorkOrderCheckpointDocumentCitation['document_kind']
     expected: number
     versions: number[]
   }>
@@ -583,7 +656,7 @@ function bulkConfirmation(documents: CitedDocument[]): BulkConfirmation | undefi
 // is newer-confirmed, and each pending proposal appears once.
 interface CitedDocument {
   key: string
-  citations: WorkOrderCheckpointCitation[]
+  citations: WorkOrderCheckpointDocumentCitation[]
   currentConfirmedVersion: number
   newerConfirmed: boolean
   proposals: WorkOrderCheckpointPendingProposal[]
@@ -592,6 +665,7 @@ interface CitedDocument {
 export function citedDocumentsOf(citations: WorkOrderCheckpointCitation[]): CitedDocument[] {
   const documents = new Map<string, CitedDocument>()
   for (const citation of citations) {
+    if (citation.document_kind === 'decision') continue
     const key = `${citation.document_kind}:${citation.document_id}`
     const document = documents.get(key)
     if (!document) {
@@ -615,6 +689,37 @@ export function citedDocumentsOf(citations: WorkOrderCheckpointCitation[]): Cite
     document.proposals.sort((left, right) => (left.version ?? 0) - (right.version ?? 0))
   }
   return [...documents.values()]
+}
+
+// One cited decision, however many of its clauses a checkpoint cites. Its
+// proposals are the decisions that would replace it, each under its own ID,
+// because none has a version.
+interface CitedDecision {
+  id: string
+  title: string
+  citations: WorkOrderCheckpointDecisionCitation[]
+  successor?: string
+  proposals: WorkOrderCheckpointDecisionProposal[]
+}
+
+export function citedDecisionsOf(citations: WorkOrderCheckpointCitation[]): CitedDecision[] {
+  const decisions = new Map<string, CitedDecision>()
+  for (const citation of citations) {
+    if (citation.document_kind !== 'decision') continue
+    const decision = decisions.get(citation.document_id)
+    if (decision) {
+      decision.citations.push(citation)
+      continue
+    }
+    decisions.set(citation.document_id, {
+      id: citation.document_id,
+      title: citation.document_title,
+      citations: [citation],
+      successor: citation.confirmed_successor_id,
+      proposals: citation.pending_proposals,
+    })
+  }
+  return [...decisions.values()]
 }
 
 export function documentName(document: CitedDocument) {
@@ -650,6 +755,31 @@ function AuthorityConflictGuidance({ documents }: { documents: CitedDocument[] }
         <p>No revision is waiting for {nameList(unproposed)}. Author one if the conflict remains.</p>
       )}
     </div>
+  )
+}
+
+// What a stop that cites a decision needs next. Only an implementation
+// continues without a person, as the server's own statement says.
+function DecisionConflictGuidance({ answered, proposed }: { answered: boolean; proposed: boolean }) {
+  if (answered)
+    return (
+      <p>
+        Each cited item has a confirmed replacement. A stopped implementation continues by itself. You can also recover
+        the order with the direction below.
+      </p>
+    )
+  if (proposed)
+    return (
+      <p>
+        Confirm or dismiss each proposal. A stopped implementation continues by itself once every conflict has an answer
+        and no proposal is left. A dismissal does not answer the conflict.
+      </p>
+    )
+  return (
+    <p>
+      No proposal is waiting, and a cited item has no confirmed replacement. Propose one, or write a direction and
+      recover the order.
+    </p>
   )
 }
 
@@ -771,5 +901,110 @@ function CitedDocumentBlock({
         </div>
       )}
     </div>
+  )
+}
+
+function CitedDecisionBlock({
+  decision,
+  canDecide,
+  active,
+  isPending,
+  inFlight,
+  error,
+  onDecide,
+}: {
+  decision: CitedDecision
+  canDecide: boolean
+  active: { id: string; action: 'confirm' | 'dismiss' } | undefined
+  isPending: boolean
+  inFlight: boolean
+  error: Error | null
+  onDecide: (id: string, action: 'confirm' | 'dismiss') => void
+}) {
+  const { workspace } = useWorkspaceSelection()
+  const acting = (id: string, action: 'confirm' | 'dismiss') =>
+    inFlight && active?.id === id && active.action === action
+  return (
+    <div className="space-y-2 rounded border border-border bg-surface/60 p-2">
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div className="min-w-0">
+          <Link
+            to="/w/$workspaceId/decisions/$decisionId"
+            params={{ workspaceId: workspace, decisionId: decision.id }}
+            className="break-words font-medium text-primary hover:underline"
+          >
+            {decision.id} · {decision.title}
+          </Link>
+          <ul aria-label={`Citations of ${decision.id}`} className="text-muted">
+            {decision.citations.map((citation, index) => (
+              <li key={index}>
+                {citation.statement_or_section_id
+                  ? `Cited clause ${citation.statement_or_section_id}`
+                  : 'Cited as a whole'}
+              </li>
+            ))}
+          </ul>
+        </div>
+        <Badge variant={decision.successor ? 'positive' : 'attention'}>
+          {decision.successor ? `Replaced by ${decision.successor}` : 'No confirmed replacement'}
+        </Badge>
+      </div>
+      {decision.proposals.length === 0 ? (
+        !decision.successor && <p>No proposal to replace this decision is waiting.</p>
+      ) : (
+        <ul aria-label={`Proposals to replace ${decision.id}`} className="space-y-2">
+          {decision.proposals.map((proposal) => (
+            <li key={proposal.id} className="space-y-1">
+              <p className="break-words text-foreground">
+                <span className="font-medium">{proposal.id}</span> · <span>{proposal.title}</span>
+              </p>
+              {!proposal.can_confirm && proposal.confirm_withheld_reason && <p>{proposal.confirm_withheld_reason}</p>}
+              {canDecide && (
+                <div className="flex flex-wrap items-center gap-2">
+                  {proposal.can_confirm && (
+                    <Button size="sm" disabled={isPending} onClick={() => onDecide(proposal.id, 'confirm')}>
+                      <Check aria-hidden />
+                      {acting(proposal.id, 'confirm') ? 'Confirming' : 'Confirm'} {proposal.id}
+                    </Button>
+                  )}
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={isPending}
+                    onClick={() => onDecide(proposal.id, 'dismiss')}
+                  >
+                    <X aria-hidden />
+                    {acting(proposal.id, 'dismiss') ? 'Dismissing' : 'Dismiss'} {proposal.id}
+                  </Button>
+                </div>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+      {!canDecide && decision.proposals.length > 0 && <p>Document confirmation capability is required.</p>}
+      {error != null && !inFlight && active && (
+        <DecisionActError decision={decision} id={active.id} action={active.action} error={error} />
+      )}
+    </div>
+  )
+}
+
+function DecisionActError({
+  decision,
+  id,
+  action,
+  error,
+}: {
+  decision: CitedDecision
+  id: string
+  action: 'confirm' | 'dismiss'
+  error: Error
+}) {
+  if (!decision.proposals.some((proposal) => proposal.id === id)) return null
+  return (
+    <p role="alert" className="text-xs text-failure">
+      {errorMessage(error, `Could not ${action} ${id}.`)}
+    </p>
   )
 }

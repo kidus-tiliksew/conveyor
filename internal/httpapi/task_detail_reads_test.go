@@ -584,6 +584,11 @@ func (c *taskDetailCountingStore) ListEvents(a0 context.Context, a1 string) ([]c
 	return c.Store.ListEvents(a0, a1)
 }
 
+func (c *taskDetailCountingStore) ListCitedDecisions(a0 context.Context, a1 []string) (map[string]core.Decision, error) {
+	c.count("ListCitedDecisions")
+	return c.Store.ListCitedDecisions(a0, a1)
+}
+
 func (c *taskDetailCountingStore) ListCompactEvents(a0 context.Context, a1 string) ([]core.Event, error) {
 	c.count("ListCompactEvents")
 	return c.Store.ListCompactEvents(a0, a1)
@@ -1379,7 +1384,7 @@ func legacyCheckpointWorkOrderViews(s *Server, ctx context.Context, orders []cor
 			checkpoint.Citations = make([]checkpointCitationActivityView, 0, len(order.Checkpoint.Citations))
 		}
 		for _, citation := range order.Checkpoint.Citations {
-			enriched := checkpointCitationActivityView{DocumentID: citation.DocumentID, CitedVersion: citation.CitedVersion, StatementOrSectionID: citation.StatementOrSectionID, PendingProposals: []core.PendingProposal{}}
+			enriched := checkpointCitationActivityView{DocumentID: citation.DocumentID, CitedVersion: citation.CitedVersion, StatementOrSectionID: citation.StatementOrSectionID, PendingProposals: []checkpointProposalView{}}
 			if requirement, err := s.Store.GetRequirement(ctx, citation.DocumentID); err == nil {
 				enriched.DocumentKind, enriched.DocumentTitle, enriched.CurrentConfirmedVersion = "requirement", requirement.Title, requirement.CurrentVersion
 			} else if document, designErr := s.Store.GetSystemDesign(ctx, citation.DocumentID); designErr == nil {
@@ -1390,7 +1395,7 @@ func legacyCheckpointWorkOrderViews(s *Server, ctx context.Context, orders []cor
 			enriched.NewerConfirmed = enriched.CurrentConfirmedVersion > enriched.CitedVersion
 			for _, proposal := range proposals {
 				if proposal.ID == citation.DocumentID && proposal.Tier == enriched.DocumentKind {
-					enriched.PendingProposals = append(enriched.PendingProposals, proposal)
+					enriched.PendingProposals = append(enriched.PendingProposals, checkpointProposalView{PendingProposal: proposal})
 				}
 			}
 			checkpoint.Citations = append(checkpoint.Citations, enriched)
@@ -2087,6 +2092,202 @@ func TestTaskDetailDocumentAndArtifactSelections(t *testing.T) {
 	failing := NewServer(metadataFailingStore{f.st})
 	if response := serveDetail(t, failing.getTaskActivity, task.ID, true); response.Code != http.StatusInternalServerError {
 		t.Fatalf("metadata failure: %d %s", response.Code, response.Body)
+	}
+}
+
+// decisionFailingStore fails the detail's one cited-decision read.
+type decisionFailingStore struct{ store.Store }
+
+func (decisionFailingStore) ListCitedDecisions(context.Context, []string) (map[string]core.Decision, error) {
+	return nil, errors.New("decisions unavailable")
+}
+
+// The task detail states each decision citation with its title, replacement,
+// and proposals and no version, beside unchanged document citations. One read
+// serves the cards and the next action, so they agree (component-work-orders
+// rule 9; component-http-api, Request-scoped detail reads; DEC-199).
+func TestTaskDetailDecisionCheckpoint(t *testing.T) {
+	f := &detailFixture{batchHTTPFixture: newBatchHTTPFixture(t), branches: map[string]string{}}
+	human := store.WithActor(f.ctx, store.Actor{ID: "operator", Role: core.ActorHuman})
+	propose := func(supersedes string) string {
+		t.Helper()
+		decision, err := f.st.ProposeDecision(human, core.Decision{Statement: "Detail decision\nwith two lines.", Context: "Fixture.", AlternativesRejected: "None.", Origin: core.DecisionOriginOperator, Supersedes: supersedes})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return decision.ID
+	}
+	confirm := func(id string) string {
+		t.Helper()
+		if _, err := f.st.ConfirmDecision(human, id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	requirement := f.requirement(t, "decision detail", true)
+	cited := confirm(propose(""))
+	won, left := propose(cited), propose(cited)
+	stop := func(name string, citations ...core.WorkOrderAuthorityConflictCitation) core.Task {
+		t.Helper()
+		task := f.task(t, name, core.TaskRunning, "")
+		f.order(t, task, core.StageImplement, func(order *core.WorkOrder) {
+			order.LastAttemptID, order.LastAttemptOutcome = "attempt-"+task.ID, core.WorkOrderOutcomeReleased
+			order.Checkpoint = &core.WorkOrderCheckpoint{DecisionRequest: "Replace the cited decision.", Class: core.WorkOrderCheckpointClassAuthorityConflict, Citations: citations}
+		})
+		return task
+	}
+	alone := stop("decision only", core.WorkOrderAuthorityConflictCitation{DocumentID: cited}, core.WorkOrderAuthorityConflictCitation{DocumentID: cited, StatementOrSectionID: "2"})
+	mixed := stop("mixed", core.WorkOrderAuthorityConflictCitation{DocumentID: requirement, CitedVersion: 1}, core.WorkOrderAuthorityConflictCitation{DocumentID: cited})
+	documents := stop("documents only", core.WorkOrderAuthorityConflictCitation{DocumentID: requirement, CitedVersion: 1})
+
+	type citationJSON struct {
+		DocumentID string `json:"document_id"`
+		Kind       string `json:"document_kind"`
+		Title      string `json:"document_title"`
+		Cited      *int   `json:"cited_version"`
+		Current    *int   `json:"current_confirmed_version"`
+		Clause     string `json:"statement_or_section_id"`
+		Successor  string `json:"confirmed_successor_id"`
+		Newer      *bool  `json:"newer_confirmed"`
+		Pending    []struct {
+			ID         string    `json:"id"`
+			Title      string    `json:"title"`
+			Tier       string    `json:"tier"`
+			Version    *int      `json:"version"`
+			Origin     string    `json:"origin_type"`
+			ProposedAt time.Time `json:"proposed_at"`
+			Supersedes string    `json:"supersedes"`
+			CanConfirm *bool     `json:"can_confirm"`
+			Reason     string    `json:"confirm_withheld_reason"`
+		} `json:"pending_proposals"`
+	}
+	type checkpointJSON struct {
+		Citations []citationJSON `json:"citations"`
+		Direction string         `json:"suggested_direction"`
+	}
+	d := newDetailServer(f)
+	read := func(task core.Task, decisionReads int) (checkpointJSON, nextaction.NextAction) {
+		t.Helper()
+		var checkpoint checkpointJSON
+		for _, bounded := range []bool{false, true} {
+			d.counter.reset()
+			response := d.get(t, detailPath(task.ID, bounded))
+			if response.Code != http.StatusOK {
+				t.Fatalf("detail bounded=%v: %d %s", bounded, response.Code, response.Body)
+			}
+			if calls := d.counter.reset(); calls["ListCitedDecisions"] != decisionReads {
+				t.Fatalf("detail bounded=%v read decisions %d times, want %d", bounded, calls["ListCitedDecisions"], decisionReads)
+			}
+			var body struct {
+				WorkOrders []struct {
+					Checkpoint checkpointJSON `json:"checkpoint"`
+				} `json:"work_orders"`
+			}
+			if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil || len(body.WorkOrders) != 1 {
+				t.Fatalf("detail body (%v): %s", err, response.Body)
+			}
+			checkpoint = body.WorkOrders[0].Checkpoint
+		}
+		var action nextaction.NextAction
+		batchHTTPGet(t, d.server, "/v1/tasks/"+task.ID+"/next-action?workspace_id=demo", &action)
+		return checkpoint, action
+	}
+	requireDecision := func(label string, got citationJSON, clause, successor string, pending ...string) {
+		t.Helper()
+		if got.DocumentID != cited || got.Kind != "decision" || got.Title != "Detail decision with two lines." || got.Cited != nil || got.Current != nil || got.Clause != clause || got.Successor != successor || got.Newer == nil || *got.Newer != (successor != "") || got.Pending == nil || len(got.Pending) != len(pending) {
+			t.Fatalf("%s: citation = %+v, want %s by %q with %v", label, got, cited, successor, pending)
+		}
+		for i, id := range pending {
+			proposal := got.Pending[i]
+			reason := ""
+			if successor != "" {
+				reason = cited + " was replaced by " + successor + ". You can dismiss " + id + "."
+			}
+			if proposal.ID != id || proposal.Tier != "decision" || proposal.Version != nil || proposal.Title != "Detail decision with two lines." || proposal.Origin != "operator" || proposal.ProposedAt.IsZero() || proposal.Supersedes != cited || proposal.CanConfirm == nil || *proposal.CanConfirm != (successor == "") || proposal.Reason != reason {
+				t.Fatalf("%s: proposal = %+v, want %s with reason %q", label, proposal, id, reason)
+			}
+		}
+	}
+	requireDocument := func(label string, got citationJSON, current int) {
+		t.Helper()
+		if got.DocumentID != requirement || got.Kind != "requirement" || got.Cited == nil || *got.Cited != 1 || got.Current == nil || *got.Current != current || got.Successor != "" || got.Newer == nil || *got.Newer != (current > 1) || len(got.Pending) != 0 {
+			t.Fatalf("%s: citation = %+v, want the requirement at v%d", label, got, current)
+		}
+	}
+	direction := func(action nextaction.NextAction) string {
+		for _, choice := range action.Choices {
+			if choice.ID == "answer" {
+				return choice.Direction
+			}
+		}
+		t.Fatalf("no answer choice in %+v", action.Choices)
+		return ""
+	}
+	check := func(label, successor string, current int, aloneDirection, mixedDirection string, pending ...string) {
+		t.Helper()
+		got, action := read(alone, 1)
+		requireDecision(label+" alone", got.Citations[0], "", successor, pending...)
+		requireDecision(label+" alone, second clause", got.Citations[1], "2", successor, pending...)
+		if got.Direction != aloneDirection || direction(action) != aloneDirection {
+			t.Fatalf("%s alone: detail direction %q, next action %q, want %q", label, got.Direction, direction(action), aloneDirection)
+		}
+		got, action = read(mixed, 1)
+		requireDocument(label+" mixed", got.Citations[0], current)
+		requireDecision(label+" mixed", got.Citations[1], "", successor, pending...)
+		if got.Direction != mixedDirection || direction(action) != mixedDirection {
+			t.Fatalf("%s mixed: detail direction %q, next action %q, want %q", label, got.Direction, direction(action), mixedDirection)
+		}
+	}
+	const prefix = "Continue under the newly confirmed authority: "
+	check("two proposals", "", 1, "", "", won, left)
+	confirm(won)
+	check("one won", won, 1, "", "", left)
+	if _, err := f.st.DismissDecision(human, left); err != nil {
+		t.Fatal(err)
+	}
+	check("answered beside an unanswered document", won, 1, prefix+cited+" by "+won+".", "")
+	revised, err := f.st.ProposeRequirementVersion(f.ctx, core.RequirementVersion{RequirementID: requirement, Content: "# Decision detail v2", Statements: []core.RequirementStatement{{ID: "REQ-1", Statement: "The read states both."}}, Origin: core.RequirementOriginOperator})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = f.st.ConfirmRequirementVersion(f.ctx, requirement, revised.Version); err != nil {
+		t.Fatal(err)
+	}
+	last := confirm(propose(won))
+	check("replaced twice", last, 2, prefix+cited+" by "+last+".", prefix+requirement+" v2, "+cited+" by "+last+".")
+
+	// A stop that cites documents only reads no decision.
+	if got, _ := read(documents, 0); got.Direction != prefix+requirement+" v2." {
+		t.Fatalf("document direction = %q", got.Direction)
+	}
+	// The standalone activity assembly reads the same decisions.
+	orders, err := f.st.ListTaskWorkOrders(f.ctx, mixed.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	views, err := d.server.checkpointWorkOrderViews(f.ctx, orders, nil)
+	if err != nil || len(views) != 1 || views[0].Checkpoint.Citations[1].ConfirmedSuccessorID != last || views[0].Checkpoint.SuggestedDirection == "" {
+		t.Fatalf("standalone views = %+v, %v", views, err)
+	}
+	// A checkpoint stored before decision citations decodes unchanged.
+	const stored = `{"decision_request":"Decide.","class":"authority_conflict","citations":[{"document_id":"req-old","cited_version":3,"statement_or_section_id":"REQ-1"}]}`
+	var legacy core.WorkOrderCheckpoint
+	if err = json.Unmarshal([]byte(stored), &legacy); err != nil {
+		t.Fatal(err)
+	}
+	if raw, err := json.Marshal(legacy); err != nil || string(raw) != stored {
+		t.Fatalf("legacy checkpoint = %s (%v), want %s", raw, err, stored)
+	}
+
+	// A failed read, and a citation of a decision the workspace does not
+	// have, fail the detail instead of dropping the citation.
+	failing := NewServer(decisionFailingStore{f.st})
+	if response := serveDetail(t, failing.getTaskActivity, alone.ID, true); response.Code != http.StatusInternalServerError {
+		t.Fatalf("decision read failure: %d %s", response.Code, response.Body)
+	}
+	missing := stop("missing decision", core.WorkOrderAuthorityConflictCitation{DocumentID: "DEC-999"})
+	if response := serveDetail(t, d.server.getTaskActivity, missing.ID, true); response.Code != http.StatusInternalServerError {
+		t.Fatalf("missing decision: %d %s", response.Code, response.Body)
 	}
 }
 

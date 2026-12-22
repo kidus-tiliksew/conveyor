@@ -1,6 +1,7 @@
 package nextaction
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -446,6 +447,43 @@ func TestPlanRiskWaitAuthorityQuestion(t *testing.T) {
 	}
 	requireRiskOrder(t, na, "t-risk-1", string(core.WorkOrderQueued))
 	requireNoPlanApproval(t, na)
+	// The risk order's own decision citation offers both proposals that name the
+	// cited decision, then only dismiss once one of them won, then the
+	// direction (DEC-199).
+	order.Checkpoint = &core.WorkOrderCheckpoint{DecisionRequest: "The tier table conflicts with a decision.", Class: core.WorkOrderCheckpointClassAuthorityConflict,
+		Citations: []core.WorkOrderAuthorityConflictCitation{{DocumentID: "DEC-1"}}}
+	for _, tc := range []struct {
+		decisions map[string]core.Decision
+		label     string
+		offers    []string
+		refused   int
+		direction string
+	}{
+		{decisionFacts("DEC-1 confirmed", "DEC-2 proposed for DEC-1", "DEC-3 proposed for DEC-1"), "Cited proposals need a decision",
+			[]string{"/v1/decisions/DEC-2/confirm", "/v1/decisions/DEC-2/dismiss", "/v1/decisions/DEC-3/confirm", "/v1/decisions/DEC-3/dismiss"}, 0, ""},
+		{decisionFacts("DEC-1 superseded by DEC-2", "DEC-2 confirmed for DEC-1", "DEC-3 proposed for DEC-1"), "Cited proposals need a decision",
+			[]string{"/v1/decisions/DEC-3/dismiss"}, 1, ""},
+		{decisionFacts("DEC-1 superseded by DEC-2", "DEC-2 confirmed for DEC-1"), "Every cited conflict has an answer",
+			nil, 0, "Continue under the newly confirmed authority: DEC-1 by DEC-2."},
+	} {
+		in := withRiskOrder(in, order)
+		in.CitedDecisions = tc.decisions
+		na := Project(in)
+		requireRiskOrder(t, na, "t-risk-1", string(core.WorkOrderQueued))
+		requireNoPlanApproval(t, na)
+		var offers []string
+		direction := ""
+		for _, choice := range na.Choices {
+			if choice.ID == "answer" {
+				direction = choice.Direction
+				continue
+			}
+			offers = append(offers, choice.Path)
+		}
+		if na.Kind != KindAgentQuestion || na.Label != tc.label || !slices.Equal(offers, tc.offers) || len(na.Details.Refusals) != tc.refused || direction != tc.direction {
+			t.Fatalf("risk decision question = %s %q offers %q refusals %+v direction %q, want %+v", na.Kind, na.Label, offers, na.Details.Refusals, direction, tc)
+		}
+	}
 	// A plain question carries no citations to read.
 	order.Checkpoint = &core.WorkOrderCheckpoint{DecisionRequest: "Which plan step?"}
 	if got := PlanRiskCheckpointCitations(withRiskOrder(in, order)); got != nil {
