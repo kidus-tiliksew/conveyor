@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"reflect"
 	"strings"
 	"testing"
@@ -53,14 +54,22 @@ func crateBriefingFixture() CrateBriefingInput {
 		crateBriefingMembers[1]: {Actor: nextaction.ActorAgent, Kind: nextaction.KindQueued, Label: "Waiting for an agent", Summary: crateBriefingSentinel},
 	}
 	now := time.Date(2026, 11, 19, 12, 0, 0, 0, time.UTC)
-	return CrateBriefingInput{Document: crateinsight.BriefingDocument(inputs, actions, now), MemberIDs: crateBriefingMembers}
+	document, phases := crateinsight.BriefingDocumentPhases(inputs, actions, now)
+	return CrateBriefingInput{Document: document, MemberPhases: phases}
 }
 
-// crateBriefingReplyJSON renders a reply from its parts.
-func crateBriefingReplyJSON(t *testing.T, headline, account string, entries ...crateinsight.BriefingEntry) string {
+// crateBriefingModelEntry is a look_first entry as the model writes it: a task
+// and a reason, with no tone (DEC-231(1)).
+type crateBriefingModelEntry struct {
+	TaskID string `json:"task_id"`
+	Reason string `json:"reason"`
+}
+
+// crateBriefingReplyJSON renders a model reply from its parts.
+func crateBriefingReplyJSON(t *testing.T, headline, account string, entries ...crateBriefingModelEntry) string {
 	t.Helper()
 	if entries == nil {
-		entries = []crateinsight.BriefingEntry{}
+		entries = []crateBriefingModelEntry{}
 	}
 	raw, err := json.Marshal(map[string]any{"headline": headline, "account": account, "look_first": entries})
 	if err != nil {
@@ -129,7 +138,7 @@ func TestCrateBriefingUsesTheTitleRoute(t *testing.T) {
 			t.Setenv(config.PlanningModelEnv, "planning-override")
 			cfg := headlineConfig(config.TriageRoute{Model: "deployment-triage", Timeout: time.Minute, TimeoutText: "1m"})
 			before := cfg.Routing
-			entry := crateinsight.BriefingEntry{TaskID: crateBriefingMembers[0], Tone: crateinsight.ToneAttention, Reason: " It waits for review. "}
+			entry := crateBriefingModelEntry{TaskID: crateBriefingMembers[0], Reason: " It waits for review. "}
 			agent := &headlineAgent{result: inprocess.Result{Output: "\n" + crateBriefingReplyJSON(t, " "+crateBriefingHeadline+" ", crateBriefingAccount, entry) + "\n", Model: "served-model", TokensIn: 300, TokensOut: 40}}
 			d := New(store.NewMemory(), nil, agent)
 			d.ConfigProvider = func(context.Context) (*config.Config, error) { return cfg, nil }
@@ -138,7 +147,7 @@ func TestCrateBriefingUsesTheTitleRoute(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			want := CrateBriefing{Headline: crateBriefingHeadline, Account: crateBriefingAccount, LookFirst: []crateinsight.BriefingEntry{{TaskID: crateBriefingMembers[0], Tone: crateinsight.ToneAttention, Reason: "It waits for review."}}, Model: "served-model", TokensIn: 300, TokensOut: 40}
+			want := CrateBriefing{Headline: crateBriefingHeadline, Account: crateBriefingAccount, LookFirst: []crateinsight.BriefingEntry{{TaskID: crateBriefingMembers[0], Tone: crateinsight.ToneInfo, Reason: "It waits for review."}}, Model: "served-model", TokensIn: 300, TokensOut: 40}
 			if !reflect.DeepEqual(briefing, want) || agent.model != test.want {
 				t.Fatalf("briefing=%+v model=%q, want %+v from %q", briefing, agent.model, want, test.want)
 			}
@@ -206,8 +215,8 @@ func TestCrateBriefingReplyRefusals(t *testing.T) {
 	input := crateBriefingFixture()
 	const echo = "ECHO-MARKER"
 	member := crateBriefingMembers[0]
-	entry := func(taskID, tone, reason string) crateinsight.BriefingEntry {
-		return crateinsight.BriefingEntry{TaskID: taskID, Tone: tone, Reason: reason}
+	entry := func(taskID, reason string) crateBriefingModelEntry {
+		return crateBriefingModelEntry{TaskID: taskID, Reason: reason}
 	}
 	valid := crateBriefingReplyJSON(t, crateBriefingHeadline+" "+echo, crateBriefingAccount)
 	for _, test := range []struct {
@@ -223,7 +232,9 @@ func TestCrateBriefingReplyRefusals(t *testing.T) {
 		{"text after the object", valid + " " + echo, "output after the JSON object"},
 		{"second object", valid + valid, "output after the JSON object"},
 		{"unknown field", `{"headline":"` + echo + `","account":"A.","look_first":[],"watch":[]}`, "not one JSON object"},
-		{"unknown entry field", `{"headline":"H ` + echo + `.","account":"A.","look_first":[{"task_id":"` + member + `","tone":"info","reason":"R.","text":"x"}]}`, "not one JSON object"},
+		{"unknown entry field", `{"headline":"H ` + echo + `.","account":"A.","look_first":[{"task_id":"` + member + `","reason":"R.","text":"x"}]}`, "not one JSON object"},
+		{"entry with a tone", `{"headline":"H ` + echo + `.","account":"A.","look_first":[{"task_id":"` + member + `","tone":"info","reason":"R."}]}`, "not one JSON object"},
+		{"entry with a null tone", `{"headline":"H ` + echo + `.","account":"A.","look_first":[{"task_id":"` + member + `","tone":null,"reason":"R."}]}`, "not one JSON object"},
 		{"missing headline", `{"account":"A ` + echo + `.","look_first":[]}`, "lacks headline, account, or look_first"},
 		{"missing account", `{"headline":"H ` + echo + `.","look_first":[]}`, "lacks headline, account, or look_first"},
 		{"missing look_first", `{"headline":"H ` + echo + `.","account":"A."}`, "lacks headline, account, or look_first"},
@@ -240,28 +251,27 @@ func TestCrateBriefingReplyRefusals(t *testing.T) {
 		{"heading in account", crateBriefingReplyJSON(t, crateBriefingHeadline, "### "+echo), "the account contains a Markdown heading"},
 		{"backtick fence in account", crateBriefingReplyJSON(t, crateBriefingHeadline, "See ```"+echo+"```"), "the account contains a fenced block"},
 		{"tilde fence in headline", crateBriefingReplyJSON(t, "See ~~~ "+echo, crateBriefingAccount), "the headline contains a fenced block"},
-		{"four entries", crateBriefingReplyJSON(t, crateBriefingHeadline, crateBriefingAccount, entry(member, "info", "One "+echo+"."), entry(member, "info", "Two."), entry(member, "info", "Three."), entry(member, "info", "Four.")), "more than three entries"},
-		{"entry names a nonmember", crateBriefingReplyJSON(t, crateBriefingHeadline, crateBriefingAccount, entry("261119-"+strings.ToLower("ffffff"), "info", "Look "+echo+".")), "not a member of the crate"},
-		{"entry names an empty task", crateBriefingReplyJSON(t, crateBriefingHeadline, crateBriefingAccount, entry("", "info", "Look "+echo+".")), "not a member of the crate"},
-		{"entry lacks a tone", `{"headline":"H ` + echo + `.","account":"A.","look_first":[{"task_id":"` + member + `","reason":"R."}]}`, "lacks task_id, tone, or reason"},
-		{"unknown tone", crateBriefingReplyJSON(t, crateBriefingHeadline, crateBriefingAccount, entry(member, "urgent", "Look "+echo+".")), "tone other than attention, info, or positive"},
-		{"tone in another case", crateBriefingReplyJSON(t, crateBriefingHeadline, crateBriefingAccount, entry(member, "Attention", "Look "+echo+".")), "tone other than attention, info, or positive"},
-		{"empty reason", crateBriefingReplyJSON(t, "The "+echo+" work is on track.", crateBriefingAccount, entry(member, "info", "  ")), "reason is empty"},
-		{"reason of 161 characters", crateBriefingReplyJSON(t, crateBriefingHeadline, crateBriefingAccount, entry(member, "info", echo+strings.Repeat("é", 161-len(echo)))), "reason exceeds 160 characters"},
-		{"line break in reason", crateBriefingReplyJSON(t, crateBriefingHeadline, crateBriefingAccount, entry(member, "info", "Look\n"+echo)), "reason contains a line break"},
+		{"four entries", crateBriefingReplyJSON(t, crateBriefingHeadline, crateBriefingAccount, entry(member, "One "+echo+"."), entry(member, "Two."), entry(member, "Three."), entry(member, "Four.")), "more than three entries"},
+		{"entry names a nonmember", crateBriefingReplyJSON(t, crateBriefingHeadline, crateBriefingAccount, entry("261119-"+strings.ToLower("ffffff"), "Look "+echo+".")), "not a member of the crate"},
+		{"entry names an empty task", crateBriefingReplyJSON(t, crateBriefingHeadline, crateBriefingAccount, entry("", "Look "+echo+".")), "not a member of the crate"},
+		{"entry lacks a task", `{"headline":"H ` + echo + `.","account":"A.","look_first":[{"reason":"R."}]}`, "a look_first entry lacks task_id or reason"},
+		{"entry lacks a reason", `{"headline":"H ` + echo + `.","account":"A.","look_first":[{"task_id":"` + member + `"}]}`, "a look_first entry lacks task_id or reason"},
+		{"empty reason", crateBriefingReplyJSON(t, "The "+echo+" work is on track.", crateBriefingAccount, entry(member, "  ")), "reason is empty"},
+		{"reason of 161 characters", crateBriefingReplyJSON(t, crateBriefingHeadline, crateBriefingAccount, entry(member, echo+strings.Repeat("é", 161-len(echo)))), "reason exceeds 160 characters"},
+		{"line break in reason", crateBriefingReplyJSON(t, crateBriefingHeadline, crateBriefingAccount, entry(member, "Look\n"+echo)), "reason contains a line break"},
 		{"member ID in headline", crateBriefingReplyJSON(t, "Task "+member+" is late "+echo+".", crateBriefingAccount), "holds a member task ID"},
 		{"member ID in account in another case", crateBriefingReplyJSON(t, crateBriefingHeadline, "Task "+strings.ToUpper(member)+" is late "+echo+"."), "holds a member task ID"},
-		{"member ID in reason", crateBriefingReplyJSON(t, crateBriefingHeadline, crateBriefingAccount, entry(member, "info", "It blocks "+crateBriefingMembers[1]+" "+echo+".")), "holds a member task ID"},
+		{"member ID in reason", crateBriefingReplyJSON(t, crateBriefingHeadline, crateBriefingAccount, entry(member, "It blocks "+crateBriefingMembers[1]+" "+echo+".")), "holds a member task ID"},
 		{"other task ID shape in account", crateBriefingReplyJSON(t, crateBriefingHeadline, "It waits on 261001-0a1b2c "+echo+"."), "task, requirement, or document identifier"},
 		{"requirement statement ID", crateBriefingReplyJSON(t, "REQ-5 is close "+echo+".", crateBriefingAccount), "task, requirement, or document identifier"},
 		{"acceptance criterion ID", crateBriefingReplyJSON(t, crateBriefingHeadline, "AC-5.3 holds "+echo+"."), "task, requirement, or document identifier"},
-		{"decision ID", crateBriefingReplyJSON(t, crateBriefingHeadline, crateBriefingAccount, entry(member, "info", "DEC-142 applies "+echo+".")), "task, requirement, or document identifier"},
+		{"decision ID", crateBriefingReplyJSON(t, crateBriefingHeadline, crateBriefingAccount, entry(member, "DEC-142 applies "+echo+".")), "task, requirement, or document identifier"},
 		{"requirement document ID", crateBriefingReplyJSON(t, crateBriefingHeadline, "It serves req-crate-insights "+echo+"."), "task, requirement, or document identifier"},
 		{"design document ID", crateBriefingReplyJSON(t, crateBriefingHeadline, "It follows component-crates and feature-crate-insights "+echo+"."), "task, requirement, or document identifier"},
 		{"crate ID", crateBriefingReplyJSON(t, "crate-261119-d9973f is on track "+echo+".", crateBriefingAccount), "task, requirement, or document identifier"},
 		{"component-crates alone", crateBriefingReplyJSON(t, crateBriefingHeadline, "It follows component-crates "+echo+"."), "task, requirement, or document identifier"},
 		{"feature-crate-insights alone", crateBriefingReplyJSON(t, crateBriefingHeadline, "It follows feature-crate-insights "+echo+"."), "task, requirement, or document identifier"},
-		{"feature-briefing in a reason", crateBriefingReplyJSON(t, crateBriefingHeadline, crateBriefingAccount, entry(member, "info", "It follows feature-briefing "+echo+".")), "task, requirement, or document identifier"},
+		{"feature-briefing in a reason", crateBriefingReplyJSON(t, crateBriefingHeadline, crateBriefingAccount, entry(member, "It follows feature-briefing "+echo+".")), "task, requirement, or document identifier"},
 		{"lower-case decision ID", crateBriefingReplyJSON(t, "It follows dec-142 "+echo+".", crateBriefingAccount), "task, requirement, or document identifier"},
 		{"mixed-case requirement statement ID", crateBriefingReplyJSON(t, crateBriefingHeadline, "It meets Req-5 "+echo+"."), "task, requirement, or document identifier"},
 		{"lower-case acceptance criterion ID", crateBriefingReplyJSON(t, crateBriefingHeadline, "It meets ac-5.3 "+echo+"."), "task, requirement, or document identifier"},
@@ -287,7 +297,7 @@ func TestCrateBriefingReplyRefusals(t *testing.T) {
 		{"two-sentence headline with full-width marks", crateBriefingReplyJSON(t, "Work started\uff01Review follows\uff1f", crateBriefingAccount), "the headline is not exactly one sentence"},
 		{"headline of only dots", `{"headline":"...","account":"Work started.","look_first":[]}`, "the headline holds no letter or digit"},
 		{"account of only punctuation", crateBriefingReplyJSON(t, crateBriefingHeadline, "?! \u2026 \u2014 ..."), "the account holds no letter or digit"},
-		{"reason of only punctuation", crateBriefingReplyJSON(t, crateBriefingHeadline, crateBriefingAccount, entry(member, "info", "... !?")), "a look_first reason holds no letter or digit"},
+		{"reason of only punctuation", crateBriefingReplyJSON(t, crateBriefingHeadline, crateBriefingAccount, entry(member, "... !?")), "a look_first reason holds no letter or digit"},
 		{"two-sentence headline with a double exclamation mark", crateBriefingReplyJSON(t, "Work started\u203c Review follows.", crateBriefingAccount), "the headline is not exactly one sentence"},
 		{"two-sentence headline with an exclamation question mark", crateBriefingReplyJSON(t, "Work started\u2049 Review follows.", crateBriefingAccount), "the headline is not exactly one sentence"},
 		{"two-sentence headline with a full-width full stop", crateBriefingReplyJSON(t, "Work started\uff0e Review follows.", crateBriefingAccount), "the headline is not exactly one sentence"},
@@ -301,13 +311,13 @@ func TestCrateBriefingReplyRefusals(t *testing.T) {
 		{"account with a trailing line feed", crateBriefingReplyJSON(t, crateBriefingHeadline, "Work started.\n"), "the account contains a line break"},
 		{"account with a leading carriage return and line feed", crateBriefingReplyJSON(t, crateBriefingHeadline, "\r\nWork started."), "the account contains a line break"},
 		{"account with a trailing line separator", crateBriefingReplyJSON(t, crateBriefingHeadline, "Work started.\u2028"), "the account contains a line break"},
-		{"reason with a trailing line feed", crateBriefingReplyJSON(t, crateBriefingHeadline, crateBriefingAccount, entry(member, "info", "Work started.\n")), "a look_first reason contains a line break"},
-		{"reason with a leading carriage return and line feed", crateBriefingReplyJSON(t, crateBriefingHeadline, crateBriefingAccount, entry(member, "info", "\r\nWork started.")), "a look_first reason contains a line break"},
-		{"reason with a trailing line separator", crateBriefingReplyJSON(t, crateBriefingHeadline, crateBriefingAccount, entry(member, "info", "Work started.\u2028")), "a look_first reason contains a line break"},
+		{"reason with a trailing line feed", crateBriefingReplyJSON(t, crateBriefingHeadline, crateBriefingAccount, entry(member, "Work started.\n")), "a look_first reason contains a line break"},
+		{"reason with a leading carriage return and line feed", crateBriefingReplyJSON(t, crateBriefingHeadline, crateBriefingAccount, entry(member, "\r\nWork started.")), "a look_first reason contains a line break"},
+		{"reason with a trailing line separator", crateBriefingReplyJSON(t, crateBriefingHeadline, crateBriefingAccount, entry(member, "Work started.\u2028")), "a look_first reason contains a line break"},
 		{"headline of 200 letters and a leading space", crateBriefingReplyJSON(t, " "+echo+strings.Repeat("a", 200-len(echo)), crateBriefingAccount), "the headline exceeds 200 characters"},
 		{"account of 800 characters and a trailing space", crateBriefingReplyJSON(t, crateBriefingHeadline, echo+strings.Repeat("\u00e9", 800-len(echo))+" "), "the account exceeds 800 characters"},
-		{"reason of 160 characters and a space", crateBriefingReplyJSON(t, crateBriefingHeadline, crateBriefingAccount, entry(member, "info", echo+strings.Repeat("\u00e9", 160-len(echo))+" ")), "a look_first reason exceeds 160 characters"},
-		{"same look_first task twice", crateBriefingReplyJSON(t, crateBriefingHeadline, crateBriefingAccount, entry(member, "attention", "It waits "+echo+"."), entry(member, "info", "It is late.")), "look_first names the same task twice"},
+		{"reason of 160 characters and a space", crateBriefingReplyJSON(t, crateBriefingHeadline, crateBriefingAccount, entry(member, echo+strings.Repeat("\u00e9", 160-len(echo))+" ")), "a look_first reason exceeds 160 characters"},
+		{"same look_first task twice", crateBriefingReplyJSON(t, crateBriefingHeadline, crateBriefingAccount, entry(member, "It waits "+echo+"."), entry(member, "It is late.")), "look_first names the same task twice"},
 		{"reference document ID", crateBriefingReplyJSON(t, crateBriefingHeadline, "It follows ref-260823-f4729f "+echo+"."), "task, requirement, or document identifier"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -329,19 +339,29 @@ func TestCrateBriefingReplyRefusals(t *testing.T) {
 }
 
 // TestCrateBriefingReplyAccepted: replies at each bound, an empty
-// look_first, three entries for three different members, every tone, plain
-// numbers and dates, a one-sentence headline with a three-sentence account,
+// look_first, three entries for three different members, plain numbers and
+// dates, a one-sentence headline with a three-sentence account,
 // closing quotes and brackets, decimals, and hyphenated words that are no
 // identifier, including each allowlisted design-shaped word, are accepted
-// and trimmed.
+// and trimmed. Each stored entry has the tone of its member's phase: attention
+// for a task that waits on a person or is blocked, positive for a merged one,
+// and info for every other phase, including one the server does not know
+// (DEC-231(1)).
 func TestCrateBriefingReplyAccepted(t *testing.T) {
 	clearControlPlaneModelOverrides(t)
 	input := crateBriefingFixture()
 	headline200, account800, reason160 := strings.Repeat("é", 200), strings.Repeat("é", 800), strings.Repeat("é", 160)
-	three := []crateinsight.BriefingEntry{
-		{TaskID: crateBriefingMembers[0], Tone: crateinsight.ToneAttention, Reason: reason160},
-		{TaskID: crateBriefingMembers[1], Tone: crateinsight.ToneInfo, Reason: "It waits for an agent."},
-		{TaskID: crateBriefingMembers[2], Tone: crateinsight.TonePositive, Reason: "It merged on Nov 18."},
+	// The fixture's members are all building or queued, so each stored entry
+	// has the tone info.
+	three := []crateBriefingModelEntry{
+		{TaskID: crateBriefingMembers[0], Reason: reason160},
+		{TaskID: crateBriefingMembers[1], Reason: "It waits for an agent."},
+		{TaskID: crateBriefingMembers[2], Reason: "It is late."},
+	}
+	storedThree := []crateinsight.BriefingEntry{
+		{TaskID: crateBriefingMembers[0], Tone: "info", Reason: reason160},
+		{TaskID: crateBriefingMembers[1], Tone: "info", Reason: "It waits for an agent."},
+		{TaskID: crateBriefingMembers[2], Tone: "info", Reason: "It is late."},
 	}
 	type accepted struct {
 		output string
@@ -354,7 +374,7 @@ func TestCrateBriefingReplyAccepted(t *testing.T) {
 		name string
 		accepted
 	}{
-		{"bounds and three entries", accepted{crateBriefingReplyJSON(t, headline200, account800, three...), CrateBriefing{Headline: headline200, Account: account800, LookFirst: three}}},
+		{"bounds and three entries", accepted{crateBriefingReplyJSON(t, headline200, account800, three...), CrateBriefing{Headline: headline200, Account: account800, LookFirst: storedThree}}},
 		{"empty look_first", prose(crateBriefingHeadline, crateBriefingAccount)},
 		{"plain words", prose("Two of 5 tasks merged by Nov 26, 2026.", "The follow-up work on the sign-in page is in review. Task #3 is the C# client.")},
 		{"hyphenated words", prose("The crate-level target of Nov 26 looks safe.", "The reference-data import and the shared cleanup merged. A feature flag guards the re-run.")},
@@ -372,6 +392,40 @@ func TestCrateBriefingReplyAccepted(t *testing.T) {
 			briefing, err := crateBriefingDispatcher(agent, config.TriageRoute{Model: "triage"}).GenerateCrateBriefing(t.Context(), input)
 			if err != nil || !reflect.DeepEqual(briefing, test.want) {
 				t.Fatalf("briefing=%+v err=%v, want %+v", briefing, err, test.want)
+			}
+		})
+	}
+	// A reply holds at most three entries, so three replies cover the phases.
+	// The tones are written out here, not read from the code under test.
+	for _, test := range []struct {
+		name   string
+		phases []crateinsight.Phase
+		tones  []string
+	}{
+		{"waiting on a person, blocked, and merged", []crateinsight.Phase{"needs_you", "blocked", "merged"}, []string{"attention", "attention", "positive"}},
+		{"building, queued, and planning", []crateinsight.Phase{"building", "queued", "planning"}, []string{"info", "info", "info"}},
+		{"in review, closed, and an unknown phase", []crateinsight.Phase{"review", "closed", "phase-from-a-later-version"}, []string{"info", "info", "info"}},
+	} {
+		t.Run("tones for "+test.name, func(t *testing.T) {
+			input := CrateBriefingInput{Document: input.Document, MemberPhases: map[string]crateinsight.Phase{}}
+			var entries []crateBriefingModelEntry
+			want := map[string]crateinsight.BriefingEntry{}
+			for i, member := range crateBriefingMembers {
+				input.MemberPhases[member] = test.phases[i]
+				entries = append(entries, crateBriefingModelEntry{TaskID: member, Reason: "Look at it now."})
+				want[member] = crateinsight.BriefingEntry{TaskID: member, Tone: test.tones[i], Reason: "Look at it now."}
+			}
+			agent := &headlineAgent{result: inprocess.Result{Output: crateBriefingReplyJSON(t, crateBriefingHeadline, crateBriefingAccount, entries...)}}
+			briefing, err := crateBriefingDispatcher(agent, config.TriageRoute{Model: "triage"}).GenerateCrateBriefing(t.Context(), input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := map[string]crateinsight.BriefingEntry{}
+			for _, entry := range briefing.LookFirst {
+				got[entry.TaskID] = entry
+			}
+			if len(briefing.LookFirst) != len(entries) || !maps.Equal(got, want) {
+				t.Fatalf("stored entries %+v, want %+v", briefing.LookFirst, want)
 			}
 		})
 	}

@@ -1,8 +1,9 @@
 """Bound-container exercise child. It records its environment beside the
 Docker socket, reads the container, and for the seed operation signals
 dispatching, runs one transaction through container exec, and signals
-completion with the container ID unless the container restarted meanwhile.
-A container that is not running on the first reading gets no dispatch.
+completion with the container ID only when the second reading shows the same
+ID, running state, start time and port map, with the bound port still
+published on loopback. A first reading that does not match gets no dispatch.
 Every other declared operation is signalled without a provider call.
 With the argument --remove it first asks docker to remove the container,
 which the stand-in refuses. With --exec-target <id> it runs the transaction
@@ -13,6 +14,9 @@ import os
 import subprocess
 import sys
 import urllib.request
+
+sys.dont_write_bytecode = True  # keep the checkout clean
+import reading  # noqa: E402
 
 channel = json.loads(os.environ["CONVEYOR_KIT_OPERATIONS"])
 state = os.path.dirname(os.environ["DOCKER_HOST"][len("unix://"):])
@@ -31,18 +35,13 @@ def signal(kind, step, reference=None):
         return json.load(response)
 
 
-def reading():
-    out = subprocess.run(["docker", "container", "inspect", container], check=True, capture_output=True, text=True).stdout
-    state = json.loads(out)[0].get("State", {})
-    return state.get("Running"), state.get("StartedAt")
-
-
 subprocess.run(["docker", "info"], check=True, capture_output=True)
 if "--remove" in sys.argv[1:]:
     subprocess.run(["docker", "rm", container], check=True)
-before = reading()
-if not before[0]:
-    sys.exit("bound container pg: the container is not running; no operation was dispatched")
+try:
+    before = reading.read()
+except reading.ReadingError as error:
+    sys.exit(f"{error}; no operation was dispatched")
 for step in sorted(channel["operations"]):
     if step != "seed":
         if signal("operation.dispatching", step).get("DispatchAuthorized"):
@@ -50,8 +49,13 @@ for step in sorted(channel["operations"]):
         continue
     if not signal("operation.dispatching", step).get("DispatchAuthorized"):
         sys.exit("dispatch was not durably authorized")
-    if subprocess.run(["docker", "container", "exec", exec_target, "psql", "--marker", os.environ["CONVEYOR_KIT_ATTEMPT_DIR"]]).returncode != 0:
+    status = subprocess.run(["docker", "container", "exec", exec_target, "psql", "--marker", os.environ["CONVEYOR_KIT_ATTEMPT_DIR"]]).returncode
+    try:
+        after = reading.read()
+    except reading.ReadingError as error:
+        sys.exit(f"{error}; the operation is not completed")
+    if status != 0:
         sys.exit("transaction outcome unknown")
-    if reading() != before:
-        sys.exit("container restarted during the operation")
+    if after != before:
+        sys.exit("bound container pg: the container changed during the operation")
     signal("operation.completed", step, container)

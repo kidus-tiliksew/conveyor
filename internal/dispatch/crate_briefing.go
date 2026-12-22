@@ -58,10 +58,13 @@ type CrateBriefingInput struct {
 	// verbatim. The stored fingerprint hashes these bytes after
 	// crateinsight.BriefingInstructions (component-crates invariant 31).
 	Document []byte
-	// MemberIDs are the crate's current member task IDs. They never reach
-	// the model: the reply checks keep a look_first entry only for a member
-	// and refuse prose that holds a member's ID (invariant 32).
-	MemberIDs []string
+	// MemberPhases holds the phase that Document states for each current
+	// member, by task ID, as crateinsight.BriefingDocumentPhases returns it.
+	// The map itself never reaches the model: the reply checks keep a
+	// look_first entry only for a member, refuse prose that holds a member's
+	// ID (invariant 32), and set each entry's tone from its phase
+	// (DEC-231(1)).
+	MemberPhases map[string]crateinsight.Phase
 }
 
 // CrateBriefing is one validated briefing with the model the result names
@@ -203,7 +206,7 @@ func (d *Dispatcher) GenerateCrateBriefing(ctx context.Context, input CrateBrief
 	if err != nil {
 		return CrateBriefing{}, err
 	}
-	briefing, err := ValidateCrateBriefing(result.Output, input.MemberIDs)
+	briefing, err := ValidateCrateBriefing(result.Output, input.MemberPhases)
 	if err != nil {
 		return CrateBriefing{}, err
 	}
@@ -263,10 +266,26 @@ type crateBriefingReply struct {
 	LookFirst *[]crateBriefingEntry `json:"look_first"`
 }
 
+// crateBriefingEntry is one look_first entry of the reply. It has no tone, so
+// a reply that carries one is refused as any unknown field is (DEC-231(1)).
 type crateBriefingEntry struct {
 	TaskID *string `json:"task_id"`
-	Tone   *string `json:"tone"`
 	Reason *string `json:"reason"`
+}
+
+// crateBriefingTone returns the tone of a look_first entry from the phase that
+// the model was sent for its task (DEC-231(1)): attention for a task that
+// waits on a person or is blocked, positive for a merged one, and info for
+// every other phase, including one this switch does not name.
+func crateBriefingTone(phase crateinsight.Phase) string {
+	switch phase {
+	case crateinsight.PhaseNeedsYou, crateinsight.PhaseBlocked:
+		return crateinsight.ToneAttention
+	case crateinsight.PhaseMerged:
+		return crateinsight.TonePositive
+	default:
+		return crateinsight.ToneInfo
+	}
 }
 
 // invalidCrateBriefing wraps ErrCrateBriefingInvalid with a fixed reason.
@@ -286,12 +305,13 @@ func invalidCrateBriefing(reason string) error {
 // headline is exactly one sentence and the account at most three, as
 // crateBriefingSentences counts them
 // (req-crate-insights AC-5.1). look_first holds at most three entries, each
-// naming a different current member with the tone attention, info, or
-// positive and a non-empty reason of at most 160 characters on one line. No
-// text may hold a member's task ID or another identifier
-// (req-crate-insights AC-5.3). Every refusal is
+// naming a different current member, a key of memberPhases, with a non-empty
+// reason of at most 160 characters on one line. An entry that carries a tone
+// is refused as an unknown field, and crateBriefingTone sets the stored tone
+// from the member's phase (DEC-231(1)). No text may hold a member's task ID or
+// another identifier (req-crate-insights AC-5.3). Every refusal is
 // ErrCrateBriefingInvalid with a fixed reason that never echoes the reply.
-func ValidateCrateBriefing(output string, memberIDs []string) (CrateBriefing, error) {
+func ValidateCrateBriefing(output string, memberPhases map[string]crateinsight.Phase) (CrateBriefing, error) {
 	if !utf8.ValidString(output) {
 		return CrateBriefing{}, invalidCrateBriefing("the reply is not valid UTF-8")
 	}
@@ -328,17 +348,15 @@ func ValidateCrateBriefing(output string, memberIDs []string) (CrateBriefing, er
 	briefing := CrateBriefing{LookFirst: make([]crateinsight.BriefingEntry, 0, len(*reply.LookFirst))}
 	texts := []string{headline, account}
 	for _, entry := range *reply.LookFirst {
-		if entry.TaskID == nil || entry.Tone == nil || entry.Reason == nil {
-			return CrateBriefing{}, invalidCrateBriefing("a look_first entry lacks task_id, tone, or reason")
+		if entry.TaskID == nil || entry.Reason == nil {
+			return CrateBriefing{}, invalidCrateBriefing("a look_first entry lacks task_id or reason")
 		}
-		if !slices.Contains(memberIDs, *entry.TaskID) {
+		phase, member := memberPhases[*entry.TaskID]
+		if !member {
 			return CrateBriefing{}, invalidCrateBriefing("a look_first entry names a task that is not a member of the crate")
 		}
 		if slices.ContainsFunc(briefing.LookFirst, func(kept crateinsight.BriefingEntry) bool { return kept.TaskID == *entry.TaskID }) {
 			return CrateBriefing{}, invalidCrateBriefing("look_first names the same task twice")
-		}
-		if !slices.Contains(crateinsight.BriefingTones, *entry.Tone) {
-			return CrateBriefing{}, invalidCrateBriefing("a look_first entry has a tone other than attention, info, or positive")
 		}
 		reason := *entry.Reason
 		switch {
@@ -352,11 +370,11 @@ func ValidateCrateBriefing(output string, memberIDs []string) (CrateBriefing, er
 			return CrateBriefing{}, invalidCrateBriefing("a look_first reason holds no letter or digit")
 		}
 		texts = append(texts, reason)
-		briefing.LookFirst = append(briefing.LookFirst, crateinsight.BriefingEntry{TaskID: *entry.TaskID, Tone: *entry.Tone, Reason: crateBriefingStorageTrim(reason)})
+		briefing.LookFirst = append(briefing.LookFirst, crateinsight.BriefingEntry{TaskID: *entry.TaskID, Tone: crateBriefingTone(phase), Reason: crateBriefingStorageTrim(reason)})
 	}
 	for _, text := range texts {
 		lower := strings.ToLower(text)
-		for _, id := range memberIDs {
+		for id := range memberPhases {
 			if id != "" && strings.Contains(lower, strings.ToLower(id)) {
 				return CrateBriefing{}, invalidCrateBriefing("the text holds a member task ID")
 			}

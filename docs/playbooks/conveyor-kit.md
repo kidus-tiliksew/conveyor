@@ -256,36 +256,51 @@ Such a binding covers the whole container and the whole server: any command
 inside the container, and every database and login on the server that the
 exercise's credentials allow. Conveyor cannot narrow it to one database,
 schema or table. The binding admits the kit's code and does not confine it, so
-the kit itself must follow these steps (`component-verification-runner`
-invariants 38, 40, 42 and 43):
+the kit itself must follow these steps (DEC-248;
+`component-verification-runner` rules 6 to 8):
 
 1. Address the container by the bound full ID. Run commands only inside a
    container whose ID the local `kit_permissions` record supplied.
-2. Make only these calls without an operation: `docker info`, a read of a
-   container record by its full ID, and the status command of the tool that
-   started the stack, such as `supabase status`, each with the delivered
-   environment. They identify targets; they never prove which container or
-   server answered.
+2. Make only these discovery calls without an operation: `docker info`, a
+   read of a container record by its full ID, and the status command of the
+   tool that started the stack, such as `supabase status`, each with the
+   delivered environment. They read connection details only. They never select
+   a target or prove identity. The bound ID from the local settings is the
+   only identity of the container.
 3. Declare every change as an operation, with a reconciliation entrypoint
    that only observes. Change, remove or restore only the data the
    exercise's own operations wrote. Never drop, truncate or reset other data.
 4. Run one operation for each dispatch: one atomic database transaction, or
-   one statement that must stand alone, such as a schema statement on a
-   MySQL-protocol server or `CREATE DATABASE` on PostgreSQL. Send it through
-   one `docker container exec` of one database client that names the bound
-   ID, or through one connection to the bound loopback target.
+   one statement that must stand alone. Send it through one
+   `docker container exec` of one database client that names the bound ID, or
+   through one connection to the bound loopback target. The operation is what
+   that client changes. Each of these statements must stand alone. Make each
+   one its own operation, and never put it inside a transaction operation:
+   - a statement that commits by itself, such as a schema statement on a
+     MySQL-protocol server
+   - a statement that cannot be rolled back
+   - a statement that acts outside the database
+   - a statement that the server refuses inside a transaction, such as
+     `CREATE DATABASE` on PostgreSQL
 5. Signal completion only after the server acknowledges the commit, with the
    container ID as the provider reference. After a rollback, an error before
    the commit, or a lost acknowledgement, signal nothing.
 6. Read the container record by the bound ID before the first command or
    statement, and immediately before and after each operation. Each reading
    must show the same ID, start time and port map, with the container
-   running. On a mismatch before dispatch, ask for no dispatch and fail; on a
-   mismatch after the call, signal nothing and fail.
+   running. With a `database` permission, each reading must also show the
+   bound port published on loopback over TCP. The published address must be
+   the bound address or the unspecified address of the same family. On a
+   mismatch before dispatch, ask for no dispatch and fail. On a mismatch after
+   the call, signal nothing and fail.
 7. Use the delivered `DOCKER_HOST`. Pass no `--host`, `--context` or
    `--config` option, and change no `DOCKER_*` variable.
-8. Never create, start, stop, restart or remove a container, pull an image,
-   or run a stack's stop or reset command.
+8. Never create, start, stop, restart, remove, rename or relabel a container,
+   and never change a volume or a network. Never pull an image or run a
+   stack's stop or reset command.
+9. In a reconciliation entrypoint, read the container record by the bound ID
+   before and after the check, and compare the two readings as step 6 says.
+   On a failed reading or a mismatch, report no observation and fail.
 
 ## Toolchain environment and executable prerequisites
 
@@ -337,7 +352,7 @@ An exercise that declares a bound container cannot use `safe_to_replay`,
 because an unfinished change must be observed before any replay. It uses
 `reconciliation_required` with a reconciliation entrypoint on every operation,
 or `operator_action_required` (`component-verification-kit-contract`
-invariant 26). Runner invariant 43 says what one atomic operation is.
+invariant 26). Runner rule 8 says what one atomic operation is.
 
 ```yaml
       - id: seed-and-read
