@@ -323,6 +323,12 @@ function WorkOrderRecoveryState({ item, state }: { item: ActivityItem; state: Cu
   })
   const documentDecisionPending =
     confirmProposal.isPending || confirmAll.isPending || decideProposal.isPending || projection !== 'current'
+  // On a card that cites a decision, a proposal act and a recovery exclude each
+  // other: neither starts while the other runs, and a recovery also waits until
+  // the state after an act has been read. A card that cites documents only
+  // keeps both available.
+  const proposalActsLocked = documentDecisionPending || (citesDecision && mutation.isPending)
+  const recoveryLocked = citesDecision && documentDecisionPending
   const projectionAlert = projection === 'stale' && (
     <div role="alert" className="flex flex-wrap items-center gap-2 text-xs text-failure">
       <span>
@@ -393,7 +399,7 @@ function WorkOrderRecoveryState({ item, state }: { item: ActivityItem; state: Cu
                   decision={decision}
                   canDecide={canConfirmDocuments}
                   active={decideProposal.variables}
-                  isPending={documentDecisionPending}
+                  isPending={proposalActsLocked}
                   inFlight={decideProposal.isPending}
                   error={decideProposal.error}
                   onDecide={(id, action) => decideProposal.mutate({ id, action })}
@@ -409,7 +415,8 @@ function WorkOrderRecoveryState({ item, state }: { item: ActivityItem; state: Cu
                     ? `${confirmProposal.variables.citation.document_id}:${confirmProposal.variables.proposal.version ?? 0}`
                     : ''
                 }
-                isPending={documentDecisionPending}
+                isPending={proposalActsLocked}
+                inFlight={documentDecisionPending}
                 error={confirmProposal.error}
                 onConfirm={(proposal) =>
                   confirmProposal.mutate({
@@ -486,7 +493,7 @@ function WorkOrderRecoveryState({ item, state }: { item: ActivityItem; state: Cu
       <Button
         variant="secondary"
         size="sm"
-        disabled={!canRecoverWork || !recoveryFormValid}
+        disabled={!canRecoverWork || !recoveryFormValid || recoveryLocked}
         onClick={() => mutation.mutate()}
       >
         <RotateCcw aria-hidden />
@@ -801,6 +808,7 @@ function CitedDocumentBlock({
   canConfirm,
   activeKey,
   isPending,
+  inFlight,
   error,
   onConfirm,
 }: {
@@ -808,6 +816,7 @@ function CitedDocumentBlock({
   canConfirm: boolean
   activeKey: string
   isPending: boolean
+  inFlight: boolean
   error: Error | null
   onConfirm: (proposal: WorkOrderCheckpointPendingProposal) => void
 }) {
@@ -870,7 +879,7 @@ function CitedDocumentBlock({
                 <div key={key} className="flex flex-wrap items-center gap-2">
                   <Button size="sm" disabled={!canConfirm || isPending} onClick={() => onConfirm(proposal)}>
                     <Check aria-hidden />
-                    {isPending && activeKey === key ? 'Confirming…' : `Confirm v${proposal.version}`}
+                    {inFlight && activeKey === key ? 'Confirming…' : `Confirm v${proposal.version}`}
                   </Button>
                   {canConfirm && (
                     <Link

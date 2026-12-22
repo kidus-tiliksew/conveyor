@@ -4775,10 +4775,20 @@ function decisionStopItem(stop: DecisionStop) {
 // Serves the stop from the state it is given, answers the decision routes from
 // that state, and records every act the page sends.
 async function routeDecisionStop(page: Page, stop: DecisionStop) {
-  const served = { stop, failReads: 0, failActs: 0, reads: 0, hold: undefined as Promise<void> | undefined }
+  const served = {
+    stop,
+    failReads: 0,
+    failActs: 0,
+    failRecoveries: 0,
+    reads: 0,
+    // Each holds its requests open until the test releases it.
+    hold: undefined as Promise<void> | undefined,
+    holdReads: undefined as Promise<void> | undefined,
+  }
   const acts: string[] = []
   await page.route('**/v1/tasks/operator-checkpoint/activity*', async (route) => {
     served.reads++
+    await served.holdReads
     if (served.failReads > 0) {
       served.failReads--
       await route.fulfill({ status: 503, body: 'unavailable' })
@@ -4789,11 +4799,17 @@ async function routeDecisionStop(page: Page, stop: DecisionStop) {
   const act = (kind: string) => async (route: Route) => {
     const path = new URL(route.request().url()).pathname
     acts.push(path)
-    if (kind !== 'decision') {
+    if (kind === 'document') {
       await route.fulfill({ json: {} })
       return
     }
     await served.hold
+    if (kind === 'recovery') {
+      const failed = served.failRecoveries > 0
+      if (failed) served.failRecoveries--
+      await route.fulfill(failed ? { status: 409, body: 'recovery refused' } : { json: {} })
+      return
+    }
     const [, , , id, action] = path.split('/')
     if (served.failActs > 0) {
       served.failActs--
@@ -4905,6 +4921,45 @@ test('an authority-conflict checkpoint states the decision request and groups se
   await expect(card.getByText('Confirmed — resuming')).toBeVisible()
   expect(bulk.confirms.map((confirm) => confirm.ifMatch)).toEqual(['"43"', '"7"', '"25"', '"3"'])
   expect(bulk.recoveries).toEqual([])
+
+  // It also keeps a recovery and a confirm available beside each other.
+  {
+    const documents = await routeSevenCitationCheckpoint(page, new Set<string>())
+    let release = () => {}
+    const held = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    await page.route('**/v1/system-designs/component-http-api/versions/44/confirm**', async (route) => {
+      await held
+      await route.fallback()
+    })
+    await page.goto('/w/demo/tasks/operator-checkpoint/full')
+    await card.getByRole('button', { name: 'Review', exact: true }).click()
+    await direction.fill('Continue under the older version.')
+    await card.getByRole('button', { name: 'Confirm v44' }).click()
+    await expect(card.getByRole('button', { name: 'Confirming…' })).toBeDisabled()
+    const recover = card.getByRole('button', { name: 'Recover work order' })
+    await expect(recover, 'a document card keeps recovery on during a confirm').toBeEnabled()
+    release()
+    await expect(card.getByText('Now confirmed at v44')).toBeVisible()
+    expect(documents.confirms).toHaveLength(1)
+    let releaseRecovery = () => {}
+    const heldRecovery = new Promise<void>((resolve) => {
+      releaseRecovery = resolve
+    })
+    await page.route('**/v1/work-orders/*/recover*', async (route) => {
+      await heldRecovery
+      await route.fallback()
+    })
+    await recover.click()
+    await expect(card.getByRole('button', { name: 'Retrying…' })).toBeDisabled()
+    await expect(
+      card.getByRole('button', { name: 'Confirm v8' }),
+      'a document card keeps a confirm on during a recovery',
+    ).toBeEnabled()
+    releaseRecovery()
+    await expect.poll(() => documents.recoveries.at(-1)?.direction).toBe('Continue under the older version.')
+  }
 
   await expectDecisionStopCards(page)
 })
@@ -5058,34 +5113,75 @@ async function expectDecisionStopCards(page: Page) {
 
   // A refused act shows its error and keeps the draft, and the refreshed card
   // offers the act again. A failed refresh keeps the acts locked until a read
-  // succeeds.
+  // succeeds. A proposal act and a recovery exclude each other in both
+  // directions: each is off while the other runs, and a recovery is also off
+  // while the page refreshes and after a failed refresh.
   {
-    const { card, direction, acts, served } = await open({ proposals: ['DEC-2'] })
+    const { card, direction, acts, served } = await open({
+      proposals: ['DEC-2', 'DEC-3'],
+      document: { confirmed: 1, pending: 2 },
+    })
+    const gate = () => {
+      let release = () => {}
+      const closed = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      return { closed, release }
+    }
+    const confirm = card.getByRole('button', { name: 'Confirm DEC-2' })
+    const dismiss = card.getByRole('button', { name: 'Dismiss DEC-3' })
+    const confirmDocument = card.getByRole('button', { name: 'Confirm v2' })
+    const recover = card.getByRole('button', { name: 'Recover work order' })
     await direction.fill('My own words.')
+    await expect(recover).toBeEnabled()
+
+    const refusal = gate()
+    served.hold = refusal.closed
     served.failActs = 1
-    await card.getByRole('button', { name: 'Confirm DEC-2' }).click()
+    await confirm.click()
+    await expect.poll(() => acts.length).toBe(1)
+    await expect(recover, 'recovery is off while a proposal act runs').toBeDisabled()
+    refusal.release()
     await expect(card.getByText(/DEC-2 changed/)).toBeVisible()
-    await expect(card.getByRole('button', { name: 'Confirm DEC-2' })).toBeEnabled()
+    for (const control of [confirm, dismiss, confirmDocument, recover]) await expect(control).toBeEnabled()
     await expect(direction).toHaveValue('My own words.')
+
+    const refresh = gate()
+    served.holdReads = refresh.closed
+    const reads = served.reads
+    await confirm.click()
+    await expect.poll(() => served.reads).toBeGreaterThan(reads)
+    await expect(recover, 'recovery is off while the page refreshes').toBeDisabled()
     served.failReads = 100
-    await card.getByRole('button', { name: 'Confirm DEC-2' }).click()
+    refresh.release()
     const alert = card.getByRole('alert').filter({ hasText: 'Could not refresh this task' })
     await expect(alert).toBeVisible({ timeout: 20_000 })
-    await expect(card.getByRole('button', { name: 'Confirm DEC-2' })).toBeDisabled()
-    await expect(card.getByRole('button', { name: 'Dismiss DEC-2' })).toBeDisabled()
+    for (const control of [confirm, dismiss, confirmDocument]) await expect(control).toBeDisabled()
+    await expect(recover, 'recovery is off after a failed refresh').toBeDisabled()
+    await expect(direction).toHaveValue('My own words.')
+
     served.failReads = 0
     await alert.getByRole('button', { name: 'Refresh' }).click()
     await expect(card.getByText('Replaced by DEC-2', { exact: true })).toBeVisible()
-    // The edited draft stays and is marked for review.
+    for (const control of [dismiss, confirmDocument, recover]) await expect(control).toBeEnabled()
     await expect(direction).toHaveValue('My own words.')
-    await expect(card.getByText(/^The cited decisions changed after you wrote this direction\./)).toBeVisible()
-    await page.getByRole('button', { name: 'Recover work order' }).click()
-    await expect.poll(() => acts.at(-1)).toMatch(/\/recover$/)
-    expect(acts).toEqual([
-      '/v1/decisions/DEC-2/confirm',
-      '/v1/decisions/DEC-2/confirm',
-      '/v1/work-orders/attempt-recovery-implement-1/recover',
-    ])
+
+    const recovery = gate()
+    served.hold = recovery.closed
+    served.failRecoveries = 1
+    await recover.click()
+    await expect(card.getByRole('button', { name: 'Retrying…' })).toBeDisabled()
+    await expect(dismiss, 'a decision act is off while a recovery runs').toBeDisabled()
+    await expect(confirmDocument, 'a document act is off while a recovery runs').toBeDisabled()
+    recovery.release()
+    await expect(card.getByText('recovery refused')).toBeVisible()
+    for (const control of [dismiss, confirmDocument, recover]) await expect(control).toBeEnabled()
+    await expect(direction).toHaveValue('My own words.')
+    await recover.click()
+    const recoverPath = '/v1/work-orders/attempt-recovery-implement-1/recover'
+    await expect
+      .poll(() => acts)
+      .toEqual(['/v1/decisions/DEC-2/confirm', '/v1/decisions/DEC-2/confirm', recoverPath, recoverPath])
   }
 
   // An untouched suggestion follows the server: a later replacement changes it
@@ -5167,11 +5263,12 @@ async function expectDecisionStopCards(page: Page) {
         ),
       }),
     )
-    const { card, direction } = await open({ proposals: ['DEC-2', 'DEC-3'] })
+    const { card, direction, acts } = await open({ proposals: ['DEC-2', 'DEC-3'] })
     await expect(card.getByText('Replacement DEC-2', { exact: true })).toBeVisible()
     await expect(card.getByRole('button', { name: /^(Confirm|Dismiss) DEC-/ })).toHaveCount(0)
     await direction.fill('Go on without a replacement.')
-    await expect(page.getByRole('button', { name: 'Recover work order' })).toBeEnabled()
+    await card.getByRole('button', { name: 'Recover work order' }).click()
+    await expect.poll(() => acts).toEqual(['/v1/work-orders/attempt-recovery-implement-1/recover'])
   }
 }
 
