@@ -1,0 +1,15 @@
+#!/usr/bin/env python3
+"""Stand-in stack status command for bound-container tests. It contacts no
+service. It logs every call to status.jsonl beside the socket named by
+DOCKER_HOST: the arguments and CONVEYOR_KIT_ATTEMPT_DIR, which only a child
+has. Only status is answered."""
+import json
+import os
+import sys
+
+state = os.path.dirname(os.environ["DOCKER_HOST"][len("unix://"):])
+with open(os.path.join(state, "status.jsonl"), "a") as log:
+    log.write(json.dumps({"argv": sys.argv[1:], "attempt": os.environ.get("CONVEYOR_KIT_ATTEMPT_DIR", "")}) + "\n")
+if sys.argv[1:] != ["status"]:
+    sys.exit("stand-in supabase refuses: " + " ".join(sys.argv[1:]))
+print("stand-in stack is running")

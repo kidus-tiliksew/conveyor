@@ -34,6 +34,11 @@ func TestKitPermissionLocalCoverage(t *testing.T) {
 		{"credential missing", []VerificationPermission{key}, []VerificationPermission{api}, "local binding for credential binding key"},
 		{"container_use missing", []VerificationPermission{use, db}, []VerificationPermission{db}, "local binding for container_use"},
 		{"database missing", []VerificationPermission{use, db}, []VerificationPermission{use}, "local binding for database"},
+		// DEC-248: neither the Docker socket nor a Docker address stands in
+		// for the binding of a container.
+		{"container_use covered by its own record", []VerificationPermission{use}, []VerificationPermission{use}, ""},
+		{"Docker socket file for container_use", []VerificationPermission{use}, []VerificationPermission{{Kind: "filesystem_read", Binding: "db", Target: "/var/run/docker.sock"}}, "missing local binding for container_use binding db"},
+		{"Docker address for container_use", []VerificationPermission{use}, []VerificationPermission{{Kind: "network", Binding: "db", Target: "http://127.0.0.1:2375"}}, "missing local binding for container_use binding db"},
 		{"other origin", []VerificationPermission{api}, []VerificationPermission{{Kind: "network", Binding: "api", Target: "https://other.test"}}, "network"},
 		{"other binding", []VerificationPermission{key}, []VerificationPermission{{Kind: "credential", Binding: "other", Target: "API_KEY"}}, "credential"},
 		{"other handle", []VerificationPermission{key}, []VerificationPermission{{Kind: "credential", Binding: "key", Target: "OTHER"}}, "credential"},
@@ -227,6 +232,7 @@ func TestKitPermissionBoundTargetsGrammar(t *testing.T) {
 		{"BC-G17 uppercase hex digit", "container_use", testDockerID[:len(testDockerID)-1] + "F", idMsg},
 		{"BC-G18 container name", "container_use", "docker-id:postgres", idMsg},
 		{"BC-G18 bare name", "container_use", "postgres", idMsg},
+		{"Docker socket path", "container_use", "/var/run/docker.sock", idMsg},
 		{"BC-G19 sha256 prefix", "container_use", "sha256:" + testDockerID[len("docker-id:"):], idMsg},
 		{"BC-G19 no prefix", "container_use", testDockerID[len("docker-id:"):], idMsg},
 		{"BC-G19 empty target", "container_use", "", idMsg},
