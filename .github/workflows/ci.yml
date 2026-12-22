@@ -37,6 +37,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      # The checkout is the pull request's merge commit; its first parent is
+      # the base branch.
+      - name: Refuse edits to shipped migrations
+        if: github.event_name == 'pull_request'
+        run: make migration-edit-guard BASE=HEAD^1 HEAD=HEAD
       - uses: actions/setup-go@v6
         with:
           go-version-file: ${{ env.GO_VERSION_FILE }}

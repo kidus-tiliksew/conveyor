@@ -77,6 +77,91 @@ DEV_COMPOSE := docker compose --env-file $(ENV_FILE) -f compose.dev.yaml
 
 all: build
 
+define migration_guard
+import os, re, subprocess, sys
+def stop(msg):
+    print(msg, file=sys.stderr)
+    sys.exit(2)
+def git(label, *args):
+    try:
+        return subprocess.run(["git", *args], check=True, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE).stdout
+    except (OSError, subprocess.CalledProcessError):
+        stop("could not read " + label)
+def resolve(key):
+    ref = os.environ.get(key, "")
+    if not ref:
+        stop(key + " is required")
+    label = key.lower() + " " + ref
+    return label, git(label, "rev-parse", "--verify", "--end-of-options",
+                      ref + "^{commit}").strip().decode("ascii")
+def fields(data):
+    return data.removesuffix(b"\0").split(b"\0") if data else []
+bl, b = resolve("BASE")
+hl, h = resolve("HEAD")
+def diff(kind):
+    rows = fields(git(bl+" or "+hl+" (git diff "+kind+")", "diff",
+                      "--no-renames", "--name-status", "-z", "--diff-filter="+kind,
+                      b, h, "--"))
+    if len(rows) % 2:
+        stop("could not read git diff " + kind)
+    return list(zip(rows[::2], rows[1::2]))
+edits, adds = diff("MD"), diff("A")
+bad = []
+def reject(code, path):
+    bad.append("DEC-225: " + code + " " + ascii(os.fsdecode(path)))
+def number(path):
+    match = re.match(rb"([0-9]+)_", path.rsplit(b"/",1)[-1])
+    return int(match[1], 10) if match else 0
+for backend in (b"postgres", b"singlestore"):
+    root = b"internal/store/" + backend + b"/"
+    directory, pins = root+b"migrations/", root+b"migrate_pins.txt"
+    def tree(label, rev):
+        return fields(git(label+" (git ls-tree)", "ls-tree", "-r", "-z",
+                          "--name-only", rev, "--", directory, pins))
+    def sql(p):
+        return p.startswith(directory) and p.endswith(b".sql")
+    before, after = tree(bl,b), tree(hl,h)
+    high = 0
+    for p in before:
+        if sql(p):
+            n = number(p)
+            if not n:
+                reject("missing or invalid migration number for", p)
+            high = max(high,n)
+    for status,p in edits:
+        if sql(p):
+            reject("edited" if status == b"M" else "deleted",p)
+    if pins in before:
+        def read(label, rev):
+            return git(label+" (git show "+pins.decode()+")", "show", rev+":"+pins.decode())
+        old = read(bl,b)
+        if pins not in after:
+            reject("deleted pin list",pins)
+        else:
+            new = read(hl,h)
+            if not old.endswith(b"\n") or not new.startswith(old) or not new.endswith(b"\n"):
+                reject("changed or removed existing pin lines in",pins)
+    for _,p in adds:
+        if sql(p):
+            n = number(p)
+            if not n:
+                reject("missing or invalid migration number for",p)
+            elif n <= high:
+                reject("migration number must be greater than "+str(high)+" for",p)
+for line in bad:
+    print(line, file=sys.stderr)
+if bad:
+    print("DEC-225 forbids editing a shipped migration; add a new numbered file instead. A real exception needs a new decision first.", file=sys.stderr)
+sys.exit(int(bool(bad)))
+endef
+.PHONY: migration-edit-guard
+migration-edit-guard: export BASE := $(BASE)
+migration-edit-guard: export HEAD := $(HEAD)
+migration-edit-guard: export MIGRATION_GUARD := $(migration_guard)
+migration-edit-guard:
+	@python3 -c "$$MIGRATION_GUARD"
+
 # component-validation-tooling ("The ordinary validation session"): one Make
 # graph shares web-deps and ui across the complete ordinary validation session.
 .PHONY: validate test-validation test-validation-docker test-validation-environment test-worker-environment
