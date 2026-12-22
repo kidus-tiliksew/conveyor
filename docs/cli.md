@@ -561,9 +561,10 @@ container comes from the `worktree_location` your local configuration file
 records:
 
 - `repository`: `<primary checkout>/_worktrees` (or the configured `dir`).
-  Checkout adds `_worktrees/` to `.git/info/exclude` before it checks the
-  primary checkout, refuses a `dir` with tracked files, and refuses a `dir`
-  that resolves outside the repository. It never edits `.gitignore`.
+  Checkout adds `_worktrees/` to `.git/info/exclude` once, even when another
+  ignore rule already hides the folder. It refuses a `dir` with tracked files
+  and a `dir` that resolves outside the repository. It never edits
+  `.gitignore`.
 - `machine`: the configured `root` (`~/.conveyor/worktrees` by default).
 
 There is no silent default. With no location, an interactive checkout (both
@@ -575,10 +576,39 @@ location.
 
 Checkout is deliberately conservative. It must run inside the target
 repository, verifies the repository's identity before fetching, refuses a
-dirty or mid-operation primary checkout, refuses a diverged task branch, and
-never resets, rebases, or force-recreates anything. If the branch already has
-a registered worktree it is reused; if the remote is strictly ahead the
-worktree is fast-forwarded.
+diverged task branch, and never resets, rebases, or force-recreates anything.
+If the branch already has a registered worktree it is reused; if the remote is
+strictly ahead the worktree is fast-forwarded.
+
+Unrelated work in the primary checkout does not stop a new worktree. Checkout
+leaves that work as it is. After it creates the worktree, it prints one line on
+standard error for each condition that it found:
+
+```text
+warning: primary checkout <path> has uncommitted changes
+warning: primary checkout <path> has untracked files
+warning: primary checkout <path> has a detached HEAD
+```
+
+Only four conditions of the primary checkout stop a new worktree:
+
+- A Git operation, such as a merge or a rebase, is in progress there. This
+  condition also stops reuse of a registered worktree.
+- The task branch is checked out there.
+- The destination is the primary checkout itself.
+- A worktree folder inside the primary checkout has no entry in
+  `.git/info/exclude`. Without the entry, `git add -A` in the primary checkout
+  could stage the nested worktree.
+
+The last check covers the destination and every registered worktree inside the
+primary checkout, including the worktrees of other tools. A rule in
+`.gitignore` or in a global ignore file does not count. The entry must name a
+folder that holds the worktree, such as `.trees/`, without wildcards. Checkout
+adds the entry only for its own configured folder. For any other folder, add
+the entry yourself.
+
+Reuse of a registered worktree prints no warning and does not check these
+entries.
 
 ```sh
 conveyor done <task-id>

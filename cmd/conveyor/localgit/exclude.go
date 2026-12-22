@@ -5,17 +5,75 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 )
 
-// EnsureExcluded prepares an in-repository worktree container before the
-// primary-cleanliness check, because nested worktrees read as untracked files
-// in the primary checkout unless their directory is ignored. It refuses a dir
-// that holds tracked files and appends one "<dir>/" line to the repository's
-// info/exclude only when Git does not already ignore the dir; it never edits a
-// tracked .gitignore (component-git-delivery). It reports whether it appended.
+// LocalExclude holds the literal folder entries of one repository's own
+// info/exclude file. Other ignore sources, such as a tracked .gitignore, never
+// count: they can change with any commit (component-git-delivery; DEC-284).
+type LocalExclude struct {
+	path    string
+	data    []byte
+	folders map[string]bool
+}
+
+// ReadLocalExclude reads the info/exclude file that Git uses for the primary
+// checkout. A missing file holds no entry. Any other read error is returned.
+func ReadLocalExclude(ctx context.Context, primary string) (LocalExclude, error) {
+	excludePath, err := commandOutput(ctx, primary, "git", "rev-parse", "--path-format=absolute", "--git-path", "info/exclude")
+	if err != nil {
+		return LocalExclude{}, err
+	}
+	exclude := LocalExclude{path: strings.TrimRight(excludePath, "\r\n"), folders: map[string]bool{}}
+	exclude.data, err = os.ReadFile(exclude.path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return LocalExclude{}, fmt.Errorf("read %s: %w", exclude.path, err)
+	}
+	for _, line := range strings.Split(string(exclude.data), "\n") {
+		if folder, ok := literalExcludeFolder(strings.TrimSuffix(line, "\r")); ok {
+			exclude.folders[folder] = true
+		}
+	}
+	return exclude, nil
+}
+
+// literalExcludeFolder returns the folder that one exclude line names with a
+// positive literal pattern. It allows one leading and one trailing slash.
+// Blank lines, comments, negations, globs, and escapes name no folder.
+func literalExcludeFolder(line string) (string, bool) {
+	if strings.HasPrefix(line, "#") || strings.HasPrefix(line, "!") || strings.ContainsAny(line, `*?[\`) {
+		return "", false
+	}
+	folder := strings.TrimSuffix(strings.TrimPrefix(line, "/"), "/")
+	if folder == "" || strings.HasPrefix(folder, "/") || strings.HasSuffix(folder, "/") {
+		return "", false
+	}
+	return folder, true
+}
+
+// Covers reports whether an entry names folder or one of its parent folders.
+// folder is a slash-separated path relative to the primary checkout.
+func (e LocalExclude) Covers(folder string) bool {
+	for {
+		if e.folders[folder] {
+			return true
+		}
+		cut := strings.LastIndexByte(folder, '/')
+		if cut < 0 {
+			return false
+		}
+		folder = folder[:cut]
+	}
+}
+
+// EnsureExcluded gives an in-repository worktree container its local exclude
+// entry before a worktree is created in it, so `git add -A` in the primary
+// checkout cannot stage the nested worktree. It refuses a dir that holds
+// tracked files and appends one "<dir>/" line to the repository's info/exclude
+// unless an entry there already covers the dir, also when another ignore rule
+// hides the dir. It never edits a tracked .gitignore (component-git-delivery;
+// DEC-284). It reports whether it appended.
 func EnsureExcluded(ctx context.Context, primary, dir string) (bool, error) {
 	if !LiteralGitPath(dir) {
 		return false, fmt.Errorf("in-repository worktree directory %q must use only ASCII letters, digits, '.', '_', and '-' in each path component, so Git reads it as a literal path", dir)
@@ -27,36 +85,27 @@ func EnsureExcluded(ctx context.Context, primary, dir string) (bool, error) {
 	if tracked {
 		return false, fmt.Errorf("in-repository worktree directory %s holds tracked files; choose another worktree_location dir", dir)
 	}
-	ignored, err := Ignored(ctx, primary, dir)
-	if err != nil || ignored {
+	exclude, err := ReadLocalExclude(ctx, primary)
+	if err != nil || exclude.Covers(dir) {
 		return false, err
 	}
-	excludePath, err := commandOutput(ctx, primary, "git", "rev-parse", "--path-format=absolute", "--git-path", "info/exclude")
-	if err != nil {
-		return false, err
-	}
-	excludePath = strings.TrimSpace(excludePath)
-	if err = os.MkdirAll(filepath.Dir(excludePath), 0o755); err != nil {
-		return false, fmt.Errorf("create %s: %w", filepath.Dir(excludePath), err)
-	}
-	existing, err := os.ReadFile(excludePath)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return false, fmt.Errorf("read %s: %w", excludePath, err)
+	if err = os.MkdirAll(filepath.Dir(exclude.path), 0o755); err != nil {
+		return false, fmt.Errorf("create %s: %w", filepath.Dir(exclude.path), err)
 	}
 	line := dir + "/\n"
-	if len(existing) > 0 && existing[len(existing)-1] != '\n' {
+	if len(exclude.data) > 0 && exclude.data[len(exclude.data)-1] != '\n' {
 		line = "\n" + line
 	}
-	file, err := os.OpenFile(excludePath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	file, err := os.OpenFile(exclude.path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 	if err != nil {
-		return false, fmt.Errorf("open %s: %w", excludePath, err)
+		return false, fmt.Errorf("open %s: %w", exclude.path, err)
 	}
 	_, err = file.WriteString(line)
 	if closeErr := file.Close(); err == nil {
 		err = closeErr
 	}
 	if err != nil {
-		return false, fmt.Errorf("append %s: %w", excludePath, err)
+		return false, fmt.Errorf("append %s: %w", exclude.path, err)
 	}
 	return true, nil
 }
@@ -90,40 +139,4 @@ func TrackedUnder(ctx context.Context, primary, dir string) (bool, error) {
 		return false, err
 	}
 	return out != "", nil
-}
-
-// Ignored reports whether Git's ignore rules, including info/exclude, ignore
-// dir as a directory.
-func Ignored(ctx context.Context, primary, dir string) (bool, error) {
-	cmd := exec.CommandContext(ctx, "git", "check-ignore", "-q", "--", dir+"/")
-	cmd.Dir = primary
-	out, err := cmd.CombinedOutput()
-	if err == nil {
-		return true, nil
-	}
-	var exit *exec.ExitError
-	if errors.As(err, &exit) && exit.ExitCode() == 1 {
-		return false, nil
-	}
-	return false, fmt.Errorf("git check-ignore %s/: %w: %s", dir, err, out)
-}
-
-// UntrackedOnlyUnder reports whether the checkout's status is non-empty and
-// every entry is an untracked path under dir, which means only an unignored
-// in-repository worktree container makes the checkout look dirty.
-func UntrackedOnlyUnder(ctx context.Context, checkout, dir string) (bool, error) {
-	out, err := commandOutput(ctx, checkout, "git", "status", "--porcelain", "--untracked-files=normal", "-z")
-	if err != nil {
-		return false, err
-	}
-	entries := strings.Split(strings.TrimRight(out, "\x00"), "\x00")
-	if len(entries) == 0 || entries[0] == "" {
-		return false, nil
-	}
-	for _, entry := range entries {
-		if !strings.HasPrefix(entry, "?? ") || !strings.HasPrefix(strings.TrimPrefix(entry, "?? "), dir+"/") {
-			return false, nil
-		}
-	}
-	return true, nil
 }

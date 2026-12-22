@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -326,18 +327,19 @@ func TestCheckoutPathOverrideBypassesImplicitContainerGuard(t *testing.T) {
 func TestCheckoutFailsSafelyForDirtyInProgressAndExistingPaths(t *testing.T) {
 	t.Run("dirty primary", func(t *testing.T) {
 		fixture := newGitFixture(t)
-		writeFile(t, filepath.Join(fixture.primary, "unrelated.txt"), "do not touch\n")
+		writeFile(t, filepath.Join(fixture.primary, "README.md"), "do not touch\n")
+		before := capturePrimary(t, fixture.primary)
 		destination := filepath.Join(fixture.tmp, "dirty-task")
-		_, err := checkoutTask(context.Background(), "conveyor/task-dirty", "main", "conveyor", fixture.origin, "dirty", destination)
-		if err == nil || !strings.Contains(err.Error(), "primary checkout is unsafe") {
-			t.Fatalf("checkout error = %v", err)
+		var warnings strings.Builder
+		got, err := checkoutTaskWithPlacement(context.Background(), "conveyor/task-dirty", "main", "conveyor", fixture.origin, "dirty", destination, worktreePlacement{}, &warnings)
+		if err != nil || got != destination {
+			t.Fatalf("checkout = %q, %v; want %q", got, err, destination)
 		}
-		if _, statErr := os.Stat(destination); !os.IsNotExist(statErr) {
-			t.Fatalf("destination created after dirty-state failure: %v", statErr)
+		assertBranch(t, destination, "conveyor/task-dirty")
+		if want := "warning: primary checkout " + fixture.primary + " has uncommitted changes\n"; warnings.String() != want {
+			t.Fatalf("warnings = %q, want %q", warnings.String(), want)
 		}
-		if gitRefExists(context.Background(), fixture.primary, "refs/heads/conveyor/task-dirty") {
-			t.Fatal("task branch created after dirty-state failure")
-		}
+		before.assertUnchanged(t)
 	})
 
 	t.Run("in-progress operation", func(t *testing.T) {
@@ -493,8 +495,8 @@ func TestCheckoutRefusesTaskBranchHeldByDirtyPrimary(t *testing.T) {
 }
 
 // A conflicted merge leaves the primary both dirty and mid-operation. The
-// in-progress refusal is checked first and names the operation, so it does
-// not depend on the dirty-primary refusal.
+// in-progress refusal is checked first and names the operation. The
+// uncommitted files alone would only cause a warning (DEC-284).
 func TestCheckoutNamesInProgressMergeInDirtyPrimary(t *testing.T) {
 	fixture := newGitFixture(t)
 	mustGit(t, fixture.primary, "checkout", "-b", "side")
@@ -1147,7 +1149,7 @@ func checkoutWithLocationConfig(t *testing.T, fixture gitFixture, configPath, ta
 	if err != nil {
 		return "", err
 	}
-	return checkoutTaskWithPlacement(context.Background(), "conveyor/task-"+taskID, "main", "conveyor", fixture.origin, taskID, destination, placement)
+	return checkoutTaskWithPlacement(context.Background(), "conveyor/task-"+taskID, "main", "conveyor", fixture.origin, taskID, destination, placement, io.Discard)
 }
 
 func TestCheckoutWorktreeLocationNonInteractiveRefusesAndCreatesNothing(t *testing.T) {
@@ -1229,8 +1231,8 @@ func TestCheckoutWorktreeLocationInteractivePromptPersistsChoice(t *testing.T) {
 func TestCheckoutWorktreeLocationRepositoryModeExcludesBeforeCleanlinessCheck(t *testing.T) {
 	fixture := newGitFixture(t)
 	configPath := worktreeLocationTestConfig(t, "  mode: repository\n")
-	// A leftover, unignored container would make the primary read as dirty;
-	// checkout adds the exclude entry before its cleanliness check.
+	// Checkout adds the local exclude entry before it reads the primary's
+	// condition, so a leftover container does not count as untracked files.
 	if err := os.MkdirAll(filepath.Join(fixture.primary, "_worktrees", "leftover"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -1450,15 +1452,418 @@ func newCheckoutTestServer(t *testing.T, origin string, task core.Task) *checkou
 
 func runCheckoutCmd(t *testing.T, args ...string) (string, error) {
 	t.Helper()
-	var stdout strings.Builder
+	stdout, _, err := runCheckoutCmdStreams(t, args...)
+	return strings.TrimSpace(stdout), err
+}
+
+// runCheckoutCmdStreams returns the exact standard output and standard error of
+// the command. main prints the returned error itself, so standard error holds
+// only the warnings.
+func runCheckoutCmdStreams(t *testing.T, args ...string) (string, string, error) {
+	t.Helper()
+	var stdout, stderr strings.Builder
 	cmd := checkoutCmd()
 	cmd.SilenceUsage = true
 	cmd.SilenceErrors = true
 	cmd.SetOut(&stdout)
-	cmd.SetErr(io.Discard)
+	cmd.SetErr(&stderr)
 	cmd.SetArgs(args)
 	err := cmd.Execute()
-	return strings.TrimSpace(stdout.String()), err
+	return stdout.String(), stderr.String(), err
+}
+
+// primaryState is what checkout must never change in the primary checkout.
+type primaryState struct {
+	dir   string
+	index string
+	head  string
+	files map[string]string
+}
+
+func capturePrimary(t *testing.T, primary string) primaryState {
+	t.Helper()
+	read := func(path string) string {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+	// The raw HEAD and index bytes also show a write that git status would hide.
+	state := primaryState{
+		dir:   primary,
+		index: read(filepath.Join(primary, ".git", "index")),
+		head:  read(filepath.Join(primary, ".git", "HEAD")) + mustGitOutput(t, primary, "rev-parse", "HEAD"),
+		files: map[string]string{},
+	}
+	entries, err := os.ReadDir(primary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			state.files[entry.Name()] = "directory"
+			continue
+		}
+		state.files[entry.Name()] = read(filepath.Join(primary, entry.Name()))
+	}
+	return state
+}
+
+func (before primaryState) assertUnchanged(t *testing.T) {
+	t.Helper()
+	after := capturePrimary(t, before.dir)
+	if after.index != before.index {
+		t.Error("primary index changed")
+	}
+	if after.head != before.head {
+		t.Errorf("primary HEAD changed: got %q want %q", after.head, before.head)
+	}
+	if !maps.Equal(after.files, before.files) {
+		t.Errorf("primary files changed: got %q want %q", after.files, before.files)
+	}
+}
+
+// startCheckoutCommand prepares one task for `conveyor checkout` and returns
+// its branch.
+func startCheckoutCommand(t *testing.T, fixture gitFixture, taskID, location string) string {
+	t.Helper()
+	t.Setenv("CONVEYOR_CONFIG", worktreeLocationTestConfig(t, location))
+	branch := "conveyor/task-" + taskID
+	newCheckoutTestServer(t, fixture.origin, core.Task{ID: taskID, Workspace: "demo", Repo: "conveyor", Branch: branch, BaseBranch: "main", State: core.TaskRunning})
+	return branch
+}
+
+func missingEntryError(folder, taskID string) string {
+	return "primary checkout is unsafe: in-repository worktree directory " + folder + "/ is not excluded from Git; run `conveyor checkout " + taskID + "` to add " + folder + "/ to .git/info/exclude. If checkout uses another folder, add " + folder + "/ to .git/info/exclude yourself before retrying."
+}
+
+// Unrelated changes and a detached HEAD in the primary never stop a new task
+// worktree, and each condition gets its own warning line (DEC-284).
+func TestCheckoutWarnsAboutUnrelatedPrimaryConditions(t *testing.T) {
+	unstaged := func(t *testing.T, f gitFixture) {
+		writeFile(t, filepath.Join(f.primary, "README.md"), "operator edit\n")
+	}
+	staged := func(t *testing.T, f gitFixture) {
+		writeFile(t, filepath.Join(f.primary, "staged.txt"), "staged\n")
+		mustGit(t, f.primary, "add", "staged.txt")
+	}
+	renamed := func(t *testing.T, f gitFixture) { mustGit(t, f.primary, "mv", "README.md", "RENAMED.md") }
+	untracked := func(t *testing.T, f gitFixture) {
+		writeFile(t, filepath.Join(f.primary, "notes.txt"), "operator notes\n")
+	}
+	detached := func(t *testing.T, f gitFixture) { mustGit(t, f.primary, "checkout", "--detach") }
+	const changes, files, head = "uncommitted changes", "untracked files", "a detached HEAD"
+	for _, test := range []struct {
+		name  string
+		apply []func(*testing.T, gitFixture)
+		want  []string
+	}{
+		{name: "clean"},
+		{"unstaged edit", []func(*testing.T, gitFixture){unstaged}, []string{changes}},
+		{"staged change", []func(*testing.T, gitFixture){staged}, []string{changes}},
+		{"staged rename", []func(*testing.T, gitFixture){renamed}, []string{changes}},
+		{"staged and unstaged", []func(*testing.T, gitFixture){staged, unstaged}, []string{changes}},
+		{"untracked file", []func(*testing.T, gitFixture){untracked}, []string{files}},
+		{"detached HEAD", []func(*testing.T, gitFixture){detached}, []string{head}},
+		{"all three", []func(*testing.T, gitFixture){detached, untracked, staged}, []string{changes, files, head}},
+	} {
+		for _, explicit := range []bool{false, true} {
+			t.Run(test.name+" explicit="+strconv.FormatBool(explicit), func(t *testing.T) {
+				fixture := newGitFixture(t)
+				branch := startCheckoutCommand(t, fixture, "conditions", "  mode: machine\n")
+				for _, apply := range test.apply {
+					apply(t, fixture)
+				}
+				before := capturePrimary(t, fixture.primary)
+				destination, args := filepath.Join(fixture.tmp, ".conveyor", "worktrees", "conveyor-task-conditions"), []string{"conditions"}
+				if explicit {
+					destination = filepath.Join(fixture.tmp, "explicit")
+					args = append(args, "--path", destination)
+				}
+				stdout, stderr, err := runCheckoutCmdStreams(t, args...)
+				if err != nil {
+					t.Fatalf("checkout error = %v", err)
+				}
+				var want strings.Builder
+				for _, condition := range test.want {
+					want.WriteString("warning: primary checkout " + fixture.primary + " has " + condition + "\n")
+				}
+				if stdout != destination+"\n" || stderr != want.String() {
+					t.Fatalf("stdout = %q, stderr = %q; want %q and %q", stdout, stderr, destination+"\n", want.String())
+				}
+				assertBranch(t, destination, branch)
+				before.assertUnchanged(t)
+			})
+		}
+	}
+}
+
+// A refusal prints no warning, no path, and creates nothing, even when the
+// primary also has unrelated changes.
+func TestCheckoutRefusalsStaySilentAboutUnrelatedConditions(t *testing.T) {
+	outside := func(f gitFixture) string { return filepath.Join(f.tmp, "refused") }
+	for _, test := range []struct {
+		name        string
+		apply       func(*testing.T, gitFixture)
+		destination func(gitFixture) string
+		want        func(gitFixture) string
+	}{
+		{"operation in progress", func(t *testing.T, f gitFixture) {
+			writeFile(t, filepath.Join(f.primary, ".git", "MERGE_HEAD"), mustGitOutput(t, f.primary, "rev-parse", "HEAD")+"\n")
+		}, outside, func(gitFixture) string {
+			return "primary checkout is unsafe: Git operation MERGE_HEAD is in progress"
+		}},
+		{"task branch in primary", func(t *testing.T, f gitFixture) {
+			mustGit(t, f.primary, "checkout", "-b", "conveyor/task-refused")
+		}, outside, func(f gitFixture) string {
+			return "task branch conveyor/task-refused is checked out in the shared primary checkout " + f.primary
+		}},
+		{"primary as destination", nil, func(f gitFixture) string { return f.primary }, func(f gitFixture) string {
+			return "refusing to use the primary checkout " + f.primary + " as the task worktree"
+		}},
+		{"missing local entry", nil, func(f gitFixture) string { return filepath.Join(f.primary, "direct") }, func(gitFixture) string {
+			return missingEntryError("direct", "refused")
+		}},
+		{"unreadable index", func(t *testing.T, f gitFixture) {
+			writeFile(t, filepath.Join(f.primary, ".git", "index"), "not an index")
+		}, outside, func(f gitFixture) string {
+			return "read primary checkout " + f.primary + ": git --no-optional-locks status"
+		}},
+		{"unreadable HEAD", func(t *testing.T, f gitFixture) {
+			mustGit(t, f.primary, "symbolic-ref", "HEAD", "refs/heads/unborn")
+		}, outside, func(f gitFixture) string { return "read HEAD of primary checkout " + f.primary + ": git rev-parse" }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fixture := newGitFixture(t)
+			branch := startCheckoutCommand(t, fixture, "refused", "  mode: machine\n")
+			writeFile(t, filepath.Join(fixture.primary, "README.md"), "operator edit\n")
+			writeFile(t, filepath.Join(fixture.primary, "notes.txt"), "operator notes\n")
+			if test.apply != nil {
+				test.apply(t, fixture)
+			}
+			fixture.advanceMain(t, "fresh-base.txt", "fresh base\n")
+			refs := mustGitOutput(t, fixture.primary, "for-each-ref")
+			destination, want := test.destination(fixture), test.want(fixture)
+			stdout, stderr, err := runCheckoutCmdStreams(t, "--path", destination, "refused")
+			if err == nil || !strings.HasPrefix(err.Error(), want) {
+				t.Fatalf("checkout error = %v, want %q", err, want)
+			}
+			if stdout != "" || stderr != "" {
+				t.Fatalf("refusal printed stdout %q and stderr %q", stdout, stderr)
+			}
+			if after := mustGitOutput(t, fixture.primary, "for-each-ref"); after != refs {
+				t.Fatalf("refusal for %s changed refs: got %q want %q", branch, after, refs)
+			}
+			if _, statErr := os.Stat(destination); destination != fixture.primary && !os.IsNotExist(statErr) {
+				t.Fatalf("destination created after refusal: %v", statErr)
+			}
+		})
+	}
+}
+
+// Reuse reads neither the primary's unrelated conditions nor its local exclude
+// entries.
+func TestCheckoutReuseStaysSilentAboutPrimaryConditions(t *testing.T) {
+	fixture := newGitFixture(t)
+	branch := startCheckoutCommand(t, fixture, "reuse-silent", "  mode: machine\n")
+	assigned := filepath.Join(fixture.primary, ".trees", "assigned")
+	mustGit(t, fixture.primary, "worktree", "add", "-b", branch, assigned, "origin/main")
+	writeFile(t, filepath.Join(fixture.primary, "README.md"), "operator edit\n")
+	mustGit(t, fixture.primary, "checkout", "--detach")
+	for _, args := range [][]string{{"reuse-silent"}, {"reuse-silent", "--path", fixture.primary}} {
+		if stdout, stderr, err := runCheckoutCmdStreams(t, args...); err != nil || stdout != assigned+"\n" || stderr != "" {
+			t.Fatalf("reuse %v = %q, %q, %v; want only %q", args, stdout, stderr, err, assigned)
+		}
+	}
+}
+
+func TestParsePorcelainStatusReadsRecords(t *testing.T) {
+	for _, test := range []struct {
+		status                 string
+		uncommitted, untracked bool
+		fails                  bool
+	}{
+		{status: ""},
+		{status: " M a\x00", uncommitted: true},
+		{status: "?? a b\x00", untracked: true},
+		{status: "A  a\x00?? b\x00", uncommitted: true, untracked: true},
+		// A rename or copy source is a path, never a record of its own.
+		{status: "R  new\x00?? old\x00", uncommitted: true},
+		{status: " C new\x00?? old\x00?? c\x00", uncommitted: true, untracked: true},
+		{status: "UU a\x00", uncommitted: true},
+		{status: " M a", fails: true},
+		{status: "M\x00", fails: true},
+		{status: "   a\x00", fails: true},
+		{status: "ZZ a\x00", fails: true},
+		{status: "R  new\x00", fails: true},
+		{status: "warning: text\x00", fails: true},
+	} {
+		uncommitted, untracked, err := parsePorcelainStatus(test.status)
+		if (err != nil) != test.fails || uncommitted != test.uncommitted || untracked != test.untracked {
+			t.Errorf("parsePorcelainStatus(%q) = %v, %v, %v", test.status, uncommitted, untracked, err)
+		}
+	}
+}
+
+// Every worktree nested in the primary needs a local exclude entry before
+// checkout creates another worktree, whatever else hides its folder (DEC-284).
+func TestCheckoutRefusesNestedWorktreeWithoutLocalExcludeEntry(t *testing.T) {
+	hideTracked := func(t *testing.T, f gitFixture) {
+		writeFile(t, filepath.Join(f.primary, ".gitignore"), ".trees/\n")
+		mustGit(t, f.primary, "add", ".gitignore")
+		mustGit(t, f.primary, "commit", "-m", "ignore the folder")
+	}
+	hideGlobally := func(t *testing.T, f gitFixture) {
+		writeFile(t, filepath.Join(f.tmp, "global-excludes"), ".trees/\n.claude/\n")
+		mustGit(t, f.primary, "config", "--global", "core.excludesFile", filepath.Join(f.tmp, "global-excludes"))
+	}
+	for _, test := range []struct {
+		name     string
+		apply    func(*testing.T, gitFixture)
+		nested   string
+		exclude  string
+		implicit bool
+		dirty    bool
+		folder   string
+	}{
+		{name: "dirty primary", nested: ".trees/earlier", dirty: true, folder: ".trees"},
+		{name: "clean primary", apply: hideGlobally, nested: ".trees/earlier", folder: ".trees"},
+		{name: "hidden by tracked gitignore", apply: hideTracked, nested: ".trees/earlier", folder: ".trees"},
+		{name: "worktree of another tool", apply: hideGlobally, nested: ".claude/worktrees/x", folder: ".claude"},
+		{name: "entry only for a sibling", nested: ".trees/b/earlier", exclude: ".trees/a/\n", dirty: true, folder: ".trees"},
+		{name: "entry only for a name prefix", nested: ".trees/earlier", exclude: ".tree/\n", dirty: true, folder: ".trees"},
+		{name: "implicit placement elsewhere", nested: ".trees/earlier", implicit: true, dirty: true, folder: ".trees"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fixture := newGitFixture(t)
+			branch := startCheckoutCommand(t, fixture, "nested", "  mode: repository\n")
+			if test.apply != nil {
+				test.apply(t, fixture)
+			}
+			mustGit(t, fixture.primary, "worktree", "add", "-b", "earlier", filepath.Join(fixture.primary, test.nested), "origin/main")
+			mustGit(t, fixture.primary, "worktree", "lock", filepath.Join(fixture.primary, test.nested))
+			excludePath := filepath.Join(fixture.primary, ".git", "info", "exclude")
+			writeFile(t, excludePath, test.exclude)
+			if status := mustGitOutput(t, fixture.primary, "status", "--porcelain"); (status != "") != test.dirty {
+				t.Fatalf("primary status = %q, want dirty=%v", status, test.dirty)
+			}
+			before := capturePrimary(t, fixture.primary)
+			destination, args := filepath.Join(fixture.tmp, "outside"), []string{"nested"}
+			if test.implicit {
+				destination = filepath.Join(fixture.primary, "_worktrees", "conveyor-task-nested")
+			} else {
+				args = append(args, "--path", destination)
+			}
+			stdout, stderr, err := runCheckoutCmdStreams(t, args...)
+			if err == nil || err.Error() != missingEntryError(test.folder, "nested") {
+				t.Fatalf("checkout error = %v, want %q", err, missingEntryError(test.folder, "nested"))
+			}
+			if stdout != "" || stderr != "" {
+				t.Fatalf("refusal printed stdout %q and stderr %q", stdout, stderr)
+			}
+			if gitRefExists(context.Background(), fixture.primary, "refs/heads/"+branch) {
+				t.Fatal("task branch created without the local entry")
+			}
+			if _, statErr := os.Stat(destination); !os.IsNotExist(statErr) {
+				t.Fatalf("destination created without the local entry: %v", statErr)
+			}
+			before.assertUnchanged(t)
+		})
+	}
+}
+
+// The first explicit destination in an in-repository folder needs the entry
+// too. Checkout never creates the missing parent folder.
+func TestCheckoutFirstInRepositoryPathNeedsLocalExcludeEntry(t *testing.T) {
+	fixture := newGitFixture(t)
+	branch := startCheckoutCommand(t, fixture, "first", "  mode: machine\n")
+	folder := filepath.Join(fixture.primary, ".trees")
+	destination := filepath.Join(folder, "task-a")
+	refused := func(want string) {
+		t.Helper()
+		stdout, stderr, err := runCheckoutCmdStreams(t, "--path", destination, "first")
+		if err == nil || !strings.HasPrefix(err.Error(), want) || stdout != "" || stderr != "" {
+			t.Fatalf("checkout = %q, %q, %v; want error %q", stdout, stderr, err, want)
+		}
+		if gitRefExists(context.Background(), fixture.primary, "refs/heads/"+branch) {
+			t.Fatal("task branch created after refusal")
+		}
+	}
+
+	refused(missingEntryError(".trees", "first"))
+	if _, err := os.Stat(folder); !os.IsNotExist(err) {
+		t.Fatalf("checkout created the parent folder: %v", err)
+	}
+	writeFile(t, filepath.Join(fixture.primary, ".git", "info", "exclude"), ".trees/\n")
+	refused("resolve worktree parent " + folder)
+	if err := os.Mkdir(folder, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(fixture.primary, ".git", "info", "exclude"), "")
+	refused(missingEntryError(".trees", "first"))
+	writeFile(t, filepath.Join(fixture.primary, ".git", "info", "exclude"), ".trees/\n")
+	if stdout, stderr, err := runCheckoutCmdStreams(t, "--path", destination, "first"); err != nil || stdout != destination+"\n" || stderr != "" {
+		t.Fatalf("checkout with the entry = %q, %q, %v", stdout, stderr, err)
+	}
+	assertBranch(t, destination, branch)
+}
+
+// A configured folder without a worktree, and a registered worktree whose
+// folder is gone, hold nothing that Git could stage.
+func TestCheckoutIgnoresFoldersWithoutNestedWorktree(t *testing.T) {
+	fixture := newGitFixture(t)
+	startCheckoutCommand(t, fixture, "unused", "  mode: repository\n  dir: trees\n")
+	gone := filepath.Join(fixture.primary, ".gone", "earlier")
+	mustGit(t, fixture.primary, "worktree", "add", "-b", "earlier", gone, "origin/main")
+	if err := os.RemoveAll(filepath.Dir(gone)); err != nil {
+		t.Fatal(err)
+	}
+	excludePath := filepath.Join(fixture.primary, ".git", "info", "exclude")
+	writeFile(t, excludePath, "")
+	destination := filepath.Join(fixture.tmp, "outside")
+	if stdout, stderr, err := runCheckoutCmdStreams(t, "--path", destination, "unused"); err != nil || stdout != destination+"\n" || stderr != "" {
+		t.Fatalf("checkout = %q, %q, %v", stdout, stderr, err)
+	}
+	if exclude, err := os.ReadFile(excludePath); err != nil || len(exclude) != 0 {
+		t.Fatalf("explicit checkout edited the exclude file: %q, %v", exclude, err)
+	}
+}
+
+// Implicit placement adds one local entry for its container. Later checkouts
+// find it there, for a nested machine root as well.
+func TestCheckoutImplicitPlacementInstallsLocalEntryOnce(t *testing.T) {
+	for _, test := range []struct {
+		name, folder string
+		location     func(gitFixture) string
+	}{
+		{"tracked gitignore", "_worktrees", func(gitFixture) string { return "  mode: repository\n" }},
+		{"nested machine root", "a/b", func(f gitFixture) string {
+			return "  mode: machine\n  root: " + filepath.Join(f.primary, "a", "b") + "\n"
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fixture := newGitFixture(t)
+			ignore := test.folder + "/\n"
+			writeFile(t, filepath.Join(fixture.primary, ".gitignore"), ignore)
+			mustGit(t, fixture.primary, "add", ".gitignore")
+			mustGit(t, fixture.primary, "commit", "-m", "ignore the folder")
+			writeFile(t, filepath.Join(fixture.primary, ".git", "info", "exclude"), "")
+			for _, taskID := range []string{"once-one", "once-two"} {
+				startCheckoutCommand(t, fixture, taskID, test.location(fixture))
+				want := filepath.Join(fixture.primary, filepath.FromSlash(test.folder), "conveyor-task-"+taskID)
+				if stdout, stderr, err := runCheckoutCmdStreams(t, taskID); err != nil || stdout != want+"\n" || stderr != "" {
+					t.Fatalf("checkout %s = %q, %q, %v; want %q", taskID, stdout, stderr, err, want)
+				}
+				if exclude, err := os.ReadFile(filepath.Join(fixture.primary, ".git", "info", "exclude")); err != nil || string(exclude) != ignore {
+					t.Fatalf("exclude after %s = %q, %v; want one %q", taskID, exclude, err, ignore)
+				}
+			}
+			if data, err := os.ReadFile(filepath.Join(fixture.primary, ".gitignore")); err != nil || string(data) != ignore {
+				t.Fatalf(".gitignore changed: %q, %v", data, err)
+			}
+		})
+	}
 }
 
 func TestCheckoutFromSiblingWorktreeCreatesTaskWorktreeUnderPrimary(t *testing.T) {
