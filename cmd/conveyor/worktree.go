@@ -2,11 +2,15 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/kidus-tiliksew/conveyor/cmd/conveyor/localgit"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
@@ -27,15 +31,18 @@ type worktreeCleanupResult struct {
 	ProcessWarnings []string
 }
 
-// checkoutTaskAtRoot resolves the task worktree with a fixed container.
+// checkoutTaskAtRoot resolves the task worktree with a fixed container and
+// discards the primary checkout warnings.
 func checkoutTaskAtRoot(ctx context.Context, branch, base, repo, repoURL, taskID, destination, worktreeRoot string) (string, error) {
-	return checkoutTaskWithPlacement(ctx, branch, base, repo, repoURL, taskID, destination, fixedWorktreePlacement(worktreeRoot))
+	return checkoutTaskWithPlacement(ctx, branch, base, repo, repoURL, taskID, destination, fixedWorktreePlacement(worktreeRoot), io.Discard)
 }
 
 // checkoutTaskWithPlacement resolves one safe, task-dedicated checkout without
 // switching or rewriting the operator's primary checkout (component-git-delivery;
-// DEC-10). The placement is read only when a new worktree is created.
-func checkoutTaskWithPlacement(ctx context.Context, branch, base, repo, repoURL, taskID, destination string, placement worktreePlacement) (string, error) {
+// DEC-10). The placement is read only when a new worktree is created. After it
+// creates a worktree, it writes one line to warnings for each unrelated
+// condition of the primary checkout (DEC-284).
+func checkoutTaskWithPlacement(ctx context.Context, branch, base, repo, repoURL, taskID, destination string, placement worktreePlacement, warnings io.Writer) (string, error) {
 	root, err := repositoryRoot(ctx)
 	if err != nil {
 		return "", fmt.Errorf("checkout must run from inside the target repository; change into its primary checkout: %w", err)
@@ -70,49 +77,37 @@ func checkoutTaskWithPlacement(ctx context.Context, branch, base, repo, repoURL,
 		}
 		assigned = entry
 	}
-	reusingAssigned := assigned != nil && filepath.Clean(assigned.Path) != filepath.Clean(primary)
+	// Four conditions of the primary checkout block a new task worktree, at any
+	// destination (DEC-284; component-git-delivery; req-delegated-execution
+	// REQ-3):
+	//   - a Git operation in progress in the primary, refused here for creation
+	//     and for reuse;
+	//   - the task branch checked out in the primary, refused below as the
+	//     shared primary checkout, and by Git itself;
+	//   - the primary as the destination, refused below;
+	//   - an in-repository worktree folder without its local exclude entry,
+	//     because `git add -A` in the primary could stage the nested worktree.
+	//     requireLocalExcludeEntries refuses it below.
+	// Uncommitted changes, untracked files, and a detached HEAD in the primary
+	// guard no Git hazard, so each one is only named in a warning:
+	//   - Fetches write only refs/remotes/origin/*, and `worktree add -b`
+	//     refuses an existing name, so no command below moves the primary's
+	//     branch or overwrites a branch (DEC-10).
+	//   - No command below writes the primary's index or working tree, so its
+	//     uncommitted files stay as they are.
 	if operation, err := inProgressGitOperation(ctx, primary); err != nil {
 		return "", err
 	} else if operation != "" {
 		return "", fmt.Errorf("primary checkout is unsafe: Git operation %s is in progress", operation)
 	}
 	// The implicit container is resolved only for a new worktree. An
-	// in-repository container gets its exclude entry before the cleanliness
-	// check, since its nested worktrees would otherwise read as untracked.
+	// in-repository container gets its local exclude entry here, before the
+	// entries of all nested worktrees are checked.
 	implicitDestination := destination == ""
 	var worktreeRoot string
 	if implicitDestination && assigned == nil {
 		if worktreeRoot, err = placement.prepare(ctx, primary, repo, taskID, branch); err != nil {
 			return "", err
-		}
-	}
-	// Dirty-primary refusal: creating a new worktree, at any destination,
-	// requires a primary checkout on a named branch with no uncommitted or
-	// untracked changes (component-git-delivery; req-delegated-execution
-	// REQ-3). AC-3.7 exempts reuse of a registered non-primary worktree. The
-	// hazards near this refusal, and what guards each:
-	//   - Git operation in progress in the primary: applies to any
-	//     destination; refused above for creation and reuse (AC-3.7).
-	//   - Task branch checked out in the primary: applies; refused below as
-	//     the shared primary checkout (AC-3.6; req-task-branch-assignment
-	//     AC-2.6), and by Git itself. A dirty primary is refused here first.
-	//   - Primary as the destination: applies; refused below (AC-3.6).
-	//   - In-repository worktree directory missing its exclude entry, which
-	//     exposes nested task worktrees to `git add -A` in the primary:
-	//     applies; only this check detects it, and unsafePrimaryError names
-	//     it (component-git-delivery).
-	//   - Fetches or ref updates moving the primary's branch: does not apply.
-	//     Fetches write only refs/remotes/origin/*, and `worktree add -b`
-	//     refuses an existing name (AC-3.2; DEC-10).
-	//   - Loss of the primary's uncommitted files: does not apply. No command
-	//     below writes the primary's index or working tree.
-	// Other dirt, and a detached primary HEAD, guard no Git hazard for a
-	// separate destination; the refusal stays as a tripwire for edits made in
-	// the primary before checkout (REQ-3). Narrowing it needs a confirmed
-	// decision.
-	if !reusingAssigned {
-		if _, err := requireSafeWorktree(ctx, primary); err != nil {
-			return "", unsafePrimaryError(ctx, primary, taskID, inRepositoryWorktreeCandidates(primary, placement, worktrees), err)
 		}
 	}
 	if implicitDestination {
@@ -123,8 +118,16 @@ func checkoutTaskWithPlacement(ctx context.Context, branch, base, repo, repoURL,
 			}
 		}
 	} else {
-		destination, err = resolveExplicitDestination(destination)
+		requested := destination
+		destination, err = resolveExplicitDestination(requested)
 		if err != nil {
+			if assigned == nil {
+				// The parent folder may not exist yet. Name a missing local
+				// exclude entry first, from the part of the path that exists.
+				if entryErr := requireEntryForUnresolvedDestination(ctx, primary, taskID, requested); entryErr != nil {
+					return "", entryErr
+				}
+			}
 			return "", err
 		}
 	}
@@ -162,6 +165,15 @@ func checkoutTaskWithPlacement(ctx context.Context, branch, base, repo, repoURL,
 	}
 	if assigned == nil && filepath.Clean(destination) == canonicalPrimary {
 		return "", fmt.Errorf("refusing to use the primary checkout %s as the task worktree", primary)
+	}
+	var conditions []string
+	if assigned == nil {
+		if err := requireLocalExcludeEntries(ctx, primary, taskID, destination, worktrees); err != nil {
+			return "", err
+		}
+		if conditions, err = unrelatedPrimaryConditions(ctx, primary); err != nil {
+			return "", err
+		}
 	}
 	baseRef := "refs/remotes/origin/" + base
 	if _, err := gitOutput(ctx, primary, "fetch", "--no-tags", "origin", "refs/heads/"+base+":"+baseRef); err != nil {
@@ -258,7 +270,106 @@ func checkoutTaskWithPlacement(ctx context.Context, branch, base, repo, repoURL,
 	if actualBranch != branch {
 		return "", fmt.Errorf("created task worktree owns %s instead of %s", actualBranch, branch)
 	}
+	for _, condition := range conditions {
+		fmt.Fprintf(warnings, "warning: primary checkout %s has %s\n", printableName(primary), condition)
+	}
 	return destination, nil
+}
+
+// requireEntryForUnresolvedDestination checks the local exclude entry of an
+// explicit destination whose parent folder does not exist. It creates nothing.
+// A nil result, also for a path that cannot be resolved at all, leaves the
+// caller's own path error in place.
+func requireEntryForUnresolvedDestination(ctx context.Context, primary, taskID, destination string) error {
+	absolute, err := filepath.Abs(destination)
+	if err != nil {
+		return nil
+	}
+	resolved, err := canonicalPathThroughExistingParent(absolute)
+	if err != nil {
+		return nil
+	}
+	return requireLocalExcludeEntries(ctx, primary, taskID, resolved, nil)
+}
+
+// unrelatedPrimaryConditions names each condition of the primary checkout that
+// checkout reports without refusing, in a fixed order (DEC-284). It reads the
+// primary without taking Git's optional index lock, and it returns every read
+// failure.
+func unrelatedPrimaryConditions(ctx context.Context, primary string) ([]string, error) {
+	status, _, err := gitStdout(ctx, primary, "--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=normal")
+	if err != nil {
+		return nil, fmt.Errorf("read primary checkout %s: %w", printableName(primary), err)
+	}
+	uncommitted, untracked, err := parsePorcelainStatus(status)
+	if err != nil {
+		return nil, fmt.Errorf("read primary checkout %s: %w", printableName(primary), err)
+	}
+	if _, _, err := gitStdout(ctx, primary, "rev-parse", "--verify", "--quiet", "HEAD^{commit}"); err != nil {
+		return nil, fmt.Errorf("read HEAD of primary checkout %s: %w", printableName(primary), err)
+	}
+	_, exitCode, err := gitStdout(ctx, primary, "symbolic-ref", "--quiet", "HEAD")
+	detached := exitCode == 1
+	if err != nil && !detached {
+		return nil, fmt.Errorf("read HEAD of primary checkout %s: %w", printableName(primary), err)
+	}
+	var conditions []string
+	if uncommitted {
+		conditions = append(conditions, "uncommitted changes")
+	}
+	if untracked {
+		conditions = append(conditions, "untracked files")
+	}
+	if detached {
+		conditions = append(conditions, "a detached HEAD")
+	}
+	return conditions, nil
+}
+
+// printableName returns a file name for a message. A name with a control
+// character, such as a newline, is escaped, so it stays on one line and cannot
+// change the terminal. Any other name is returned unchanged.
+func printableName(name string) string {
+	if !strings.ContainsFunc(name, unicode.IsControl) {
+		return name
+	}
+	quoted := strconv.Quote(name)
+	return quoted[1 : len(quoted)-1]
+}
+
+// parsePorcelainStatus reads `git status --porcelain=v1 -z` records. Each
+// record is "XY <path>" and ends with NUL. A rename or copy has one more record
+// that holds only its source path.
+func parsePorcelainStatus(status string) (uncommitted, untracked bool, err error) {
+	if status == "" {
+		return false, false, nil
+	}
+	body, terminated := strings.CutSuffix(status, "\x00")
+	if !terminated {
+		return false, false, fmt.Errorf("git status output ends inside a record")
+	}
+	records := strings.Split(body, "\x00")
+	for i := 0; i < len(records); i++ {
+		record := records[i]
+		if len(record) < 4 || record[2] != ' ' {
+			return false, false, fmt.Errorf("git status record %q is malformed", record)
+		}
+		code := record[:2]
+		if code == "??" {
+			untracked = true
+			continue
+		}
+		if code == "  " || strings.Trim(code, " MTADRCU") != "" {
+			return false, false, fmt.Errorf("git status record %q is malformed", record)
+		}
+		uncommitted = true
+		if strings.ContainsAny(code, "RC") {
+			if i++; i >= len(records) || records[i] == "" {
+				return false, false, fmt.Errorf("git status record %q names no source path", record)
+			}
+		}
+	}
+	return uncommitted, untracked, nil
 }
 
 func worktreeBranch(ctx context.Context, path string) (string, error) {
@@ -715,27 +826,88 @@ func safeImplicitCheckoutComponent(value string) bool {
 	return true
 }
 
+// gitUsageExitCode is Git's exit status for a command line it does not accept,
+// such as an unknown option.
+const gitUsageExitCode = 129
+
+// listRegisteredWorktrees reads the registered worktrees with NUL-separated
+// fields, so a path keeps every character, also a newline. Git before 2.36
+// refuses `-z` as a usage error. Only then is the listing read by line, and only
+// after requireLineReadableWorktrees finds no path that a line would cut.
 func listRegisteredWorktrees(ctx context.Context, root string) ([]registeredWorktree, error) {
-	listing, err := gitOutput(ctx, root, "worktree", "list", "--porcelain")
+	separator := "\x00"
+	listing, exitCode, err := gitStdout(ctx, root, "worktree", "list", "--porcelain", "-z")
+	if exitCode == gitUsageExitCode {
+		if err := requireLineReadableWorktrees(ctx, root); err != nil {
+			return nil, err
+		}
+		separator = "\n"
+		listing, _, err = gitStdout(ctx, root, "worktree", "list", "--porcelain")
+	}
 	if err != nil {
 		return nil, err
 	}
 	var entries []registeredWorktree
 	var current *registeredWorktree
-	for _, line := range strings.Split(listing, "\n") {
+	for _, field := range strings.Split(listing, separator) {
 		switch {
-		case strings.HasPrefix(line, "worktree "):
-			entries = append(entries, registeredWorktree{Path: filepath.Clean(strings.TrimPrefix(line, "worktree "))})
+		case strings.HasPrefix(field, "worktree "):
+			entries = append(entries, registeredWorktree{Path: filepath.Clean(strings.TrimPrefix(field, "worktree "))})
 			current = &entries[len(entries)-1]
-		case current != nil && strings.HasPrefix(line, "branch "):
-			current.Branch = strings.TrimPrefix(line, "branch ")
-		case current != nil && strings.HasPrefix(line, "locked"):
+		case current != nil && strings.HasPrefix(field, "branch "):
+			current.Branch = strings.TrimPrefix(field, "branch ")
+		case current != nil && strings.HasPrefix(field, "locked"):
 			current.Locked = true
-		case current != nil && strings.HasPrefix(line, "prunable"):
+		case current != nil && strings.HasPrefix(field, "prunable"):
 			current.Prunable = true
 		}
 	}
 	return entries, nil
+}
+
+// requireLineReadableWorktrees refuses when the path of the primary checkout or
+// of a registered worktree contains a newline. The listing by line would cut
+// that path, and checkout would take the worktree for a missing one (DEC-284).
+// It reads each path from the gitdir file that Git keeps for the worktree. A
+// missing worktrees folder means that no linked worktree exists. Every other
+// failed read is an error, also a missing or empty gitdir file, because the
+// path is then unknown and not absent.
+func requireLineReadableWorktrees(ctx context.Context, root string) error {
+	output, _, err := gitStdout(ctx, root, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	if err != nil {
+		return err
+	}
+	commonDir := strings.TrimSuffix(output, "\n")
+	if strings.Contains(commonDir, "\n") {
+		return lineBreakError("primary checkout", commonDir, "checkout")
+	}
+	registrations := filepath.Join(commonDir, "worktrees")
+	entries, err := os.ReadDir(registrations)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read registered worktrees: %w", err)
+	}
+	for _, entry := range entries {
+		data, err := os.ReadFile(filepath.Join(registrations, entry.Name(), "gitdir"))
+		if err != nil {
+			return fmt.Errorf("read the path of a registered worktree: %w", err)
+		}
+		gitFile := strings.TrimSuffix(string(data), "\n")
+		if gitFile == "" {
+			return fmt.Errorf("read the path of a registered worktree: %s is empty", filepath.Join(registrations, entry.Name(), "gitdir"))
+		}
+		if strings.Contains(gitFile, "\n") {
+			return lineBreakError("registered worktree", gitFile, "worktree")
+		}
+	}
+	return nil
+}
+
+// lineBreakError names the folder that holds gitPath, its .git file or folder.
+func lineBreakError(subject, gitPath, noun string) error {
+	return fmt.Errorf("%s %s has a line break in its path, which this Git version cannot list safely; use Git 2.36 or later, or move that %s to a folder name without a line break", subject, printableName(strings.TrimSuffix(gitPath, "/.git")), noun)
 }
 
 func requireSafeWorktree(ctx context.Context, path string) (string, error) {
@@ -789,6 +961,25 @@ func gitOutput(ctx context.Context, dir string, args ...string) (string, error) 
 		return "", fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
 	}
 	return string(out), nil
+}
+
+// gitStdout runs Git and returns only its standard output, so a diagnostic on
+// standard error never mixes with parsed output. It also returns the exit code,
+// which is -1 when Git did not run to an exit.
+func gitStdout(ctx context.Context, dir string, args ...string) (string, int, error) {
+	command := exec.CommandContext(ctx, "git", args...)
+	command.Dir = dir
+	var stdout, stderr strings.Builder
+	command.Stdout, command.Stderr = &stdout, &stderr
+	if err := command.Run(); err != nil {
+		exitCode := -1
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			exitCode = exit.ExitCode()
+		}
+		return "", exitCode, fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
+	}
+	return stdout.String(), 0, nil
 }
 
 func gitRefExists(ctx context.Context, dir, ref string) bool {

@@ -726,7 +726,7 @@ func checkoutCmd() *cobra.Command {
 				}
 			}
 			defer exclusive.close()
-			path, err := checkoutTaskWithPlacement(cmd.Context(), branch, base, repo, repoURL, args[0], destination, placement)
+			path, err := checkoutTaskWithPlacement(cmd.Context(), branch, base, repo, repoURL, args[0], destination, placement, cmd.ErrOrStderr())
 			if err != nil {
 				return err
 			}

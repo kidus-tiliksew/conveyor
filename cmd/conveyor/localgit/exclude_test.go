@@ -45,31 +45,26 @@ func TestEnsureExcludedAppendsOnceAndNeverDuplicates(t *testing.T) {
 	if count := strings.Count(readExclude(t, primary), "_worktrees/\n"); count != 1 {
 		t.Fatalf("exclude entry count = %d in %q", count, readExclude(t, primary))
 	}
-	if err := os.MkdirAll(filepath.Join(primary, "_worktrees", "repo-task-1"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(primary, "_worktrees", "repo-task-1", "file"), []byte("x"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if only, err := UntrackedOnlyUnder(ctx, primary, "_worktrees"); err != nil || only {
-		t.Fatalf("excluded container still reads as untracked: %v, %v", only, err)
-	}
 }
 
-func TestEnsureExcludedLeavesAnAlreadyIgnoredDirectoryAlone(t *testing.T) {
+// Another ignore rule can hide the directory, but only the local entry keeps it
+// hidden when that rule changes (DEC-284).
+func TestEnsureExcludedAddsTheLocalEntryWhenGitignoreHidesTheDirectory(t *testing.T) {
 	primary := excludeFixture(t)
 	if err := os.WriteFile(filepath.Join(primary, ".gitignore"), []byte("_worktrees/\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	appended, err := EnsureExcluded(context.Background(), primary, "_worktrees")
-	if err != nil || appended {
-		t.Fatalf("EnsureExcluded = %v, %v; want no append", appended, err)
+	for i, want := range []bool{true, false} {
+		appended, err := EnsureExcluded(context.Background(), primary, "_worktrees")
+		if err != nil || appended != want {
+			t.Fatalf("EnsureExcluded call %d = %v, %v; want %v", i+1, appended, err, want)
+		}
+		if count := strings.Count(readExclude(t, primary), "_worktrees/\n"); count != 1 {
+			t.Fatalf("local entry count after call %d = %d in %q", i+1, count, readExclude(t, primary))
+		}
 	}
-	if strings.Contains(readExclude(t, primary), "_worktrees") {
-		t.Fatalf("exclude edited although .gitignore already ignores the dir: %q", readExclude(t, primary))
-	}
-	if data, _ := os.ReadFile(filepath.Join(primary, ".gitignore")); string(data) != "_worktrees/\n" {
-		t.Fatalf(".gitignore changed: %q", data)
+	if data, err := os.ReadFile(filepath.Join(primary, ".gitignore")); err != nil || string(data) != "_worktrees/\n" {
+		t.Fatalf(".gitignore changed: %q, %v", data, err)
 	}
 }
 
@@ -95,26 +90,74 @@ func TestEnsureExcludedRefusesATrackedDirectory(t *testing.T) {
 	}
 }
 
-func TestUntrackedOnlyUnderNamesOnlyAnUnignoredContainer(t *testing.T) {
-	primary := excludeFixture(t)
+func TestLocalExcludeCoversOnlyLiteralFolderEntries(t *testing.T) {
 	ctx := context.Background()
-	if only, err := UntrackedOnlyUnder(ctx, primary, "_worktrees"); err != nil || only {
-		t.Fatalf("clean checkout = %v, %v", only, err)
+	for _, test := range []struct {
+		name, exclude, folder string
+		want                  bool
+	}{
+		{"trailing slash", "a/b/\n", "a/b", true},
+		{"both slashes", "/a/b/\n", "a/b", true},
+		{"no slash", "a/b\n", "a/b", true},
+		{"leading slash", "/a/b\n", "a/b", true},
+		{"CRLF", "x\r\na/b/\r\n", "a/b", true},
+		{"no final newline", "x\na/b/", "a/b", true},
+		{"parent folder", "a/\n", "a/b", true},
+		{"deeper folder", "a/b/c/\n", "a/b", false},
+		{"sibling folder", "a/c/\n", "a/b", false},
+		{"partial name", "a/bb/\na/\n", "aa/b", false},
+		{"name prefix", "a/b/\n", "a/bb", false},
+		{"other depth", "b/\n", "a/b", false},
+		{"blank lines", "\n/\n//\n", "a/b", false},
+		{"two leading slashes", "//a/b/\n", "a/b", false},
+		{"two trailing slashes", "a/b//\n", "a/b", false},
+		{"comment", "#a/b/\n", "a/b", false},
+		{"negation", "!a/b/\n", "a/b", false},
+		{"star", "a/*\n", "a/b", false},
+		{"question mark", "a/?\n", "a/b", false},
+		{"class", "a/[b]/\n", "a/b", false},
+		{"escape", "a/\\b/\n", "a/b", false},
+		{"empty file", "", "a/b", false},
+	} {
+		primary := excludeFixture(t)
+		if err := os.WriteFile(filepath.Join(primary, ".git", "info", "exclude"), []byte(test.exclude), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		exclude, err := ReadLocalExclude(ctx, primary)
+		if err != nil {
+			t.Fatalf("%s: %v", test.name, err)
+		}
+		if got := exclude.Covers(test.folder); got != test.want {
+			t.Errorf("%s: exclude %q covers %s = %v, want %v", test.name, test.exclude, test.folder, got, test.want)
+		}
+		if test.want {
+			check := exec.Command("git", "check-ignore", "-q", "--", test.folder+"/")
+			check.Dir = primary
+			if err := check.Run(); err != nil {
+				t.Errorf("%s: Git does not read %q as an entry for %s: %v", test.name, test.exclude, test.folder, err)
+			}
+		}
 	}
-	if err := os.MkdirAll(filepath.Join(primary, "_worktrees", "repo-task-1"), 0o755); err != nil {
+}
+
+func TestReadLocalExcludeReadsMissingAsEmptyAndStopsOnOtherErrors(t *testing.T) {
+	ctx := context.Background()
+	primary := excludeFixture(t)
+	excludePath := filepath.Join(primary, ".git", "info", "exclude")
+	if err := os.RemoveAll(excludePath); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(primary, "_worktrees", "repo-task-1", "file"), []byte("x"), 0o644); err != nil {
+	if exclude, err := ReadLocalExclude(ctx, primary); err != nil || exclude.Covers("_worktrees") {
+		t.Fatalf("missing file = %+v, %v; want no entry", exclude, err)
+	}
+	if err := os.Mkdir(excludePath, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if only, err := UntrackedOnlyUnder(ctx, primary, "_worktrees"); err != nil || !only {
-		t.Fatalf("container-only status = %v, %v", only, err)
+	if _, err := ReadLocalExclude(ctx, primary); err == nil || !strings.Contains(err.Error(), "read "+excludePath) {
+		t.Fatalf("unreadable file error = %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(primary, "other.txt"), []byte("x"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if only, err := UntrackedOnlyUnder(ctx, primary, "_worktrees"); err != nil || only {
-		t.Fatalf("mixed status = %v, %v", only, err)
+	if appended, err := EnsureExcluded(ctx, primary, "_worktrees"); err == nil || appended {
+		t.Fatalf("EnsureExcluded with an unreadable file = %v, %v", appended, err)
 	}
 }
 

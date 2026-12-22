@@ -288,8 +288,8 @@ func checkoutWorktreePlacement(configPath string) (worktreePlacement, error) {
 }
 
 // prepare resolves the container and, when it lies inside the primary
-// checkout, refuses an escaping or tracked dir and ensures the exclude entry
-// before the caller's primary-cleanliness check.
+// checkout, refuses an escaping or tracked dir and ensures the local exclude
+// entry before the caller checks the entries of every nested worktree.
 func (p worktreePlacement) prepare(ctx context.Context, primary, repo, taskID, branch string) (string, error) {
 	container := strings.TrimSpace(p.container)
 	if container == "" {
@@ -373,46 +373,61 @@ func inRepositoryWorktreeDir(primary, container string) (string, bool, error) {
 	return filepath.ToSlash(relative), true, nil
 }
 
-// unsafePrimaryError names a missing exclude entry when every untracked entry
-// in the primary checkout lies under an in-repository worktree container,
-// instead of reporting a generic unsafe primary (component-git-delivery).
-func unsafePrimaryError(ctx context.Context, primary, taskID string, candidates []string, cause error) error {
-	seen := map[string]bool{}
-	for _, dir := range candidates {
-		if dir == "" || seen[dir] {
-			continue
-		}
-		seen[dir] = true
-		if only, err := localgit.UntrackedOnlyUnder(ctx, primary, dir); err == nil && only {
-			return fmt.Errorf("primary checkout is unsafe: in-repository worktree directory %s/ is not excluded from Git; run `conveyor checkout %s` to add %s/ to .git/info/exclude", dir, taskID, dir)
-		}
-	}
-	return fmt.Errorf("primary checkout is unsafe: %w", cause)
-}
-
-// inRepositoryWorktreeCandidates lists dirs that may hold nested task
-// worktrees: the placement's own container and the top-level directory of
-// every registered worktree inside the primary checkout.
-func inRepositoryWorktreeCandidates(primary string, placement worktreePlacement, worktrees []registeredWorktree) []string {
-	var candidates []string
-	if placement.location != nil && placement.location.Mode == config.WorktreeLocationRepository {
-		candidates = append(candidates, placement.location.Dir)
-	}
-	if placement.container != "" {
-		if dir, inside, err := inRepositoryWorktreeDir(primary, placement.container); err == nil && inside {
-			candidates = append(candidates, dir)
-		}
-	}
+// requireLocalExcludeEntries refuses when a worktree folder inside the primary
+// checkout has no entry in the repository's own info/exclude, because
+// `git add -A` in the primary could then stage the nested worktree. It checks
+// the canonical destination first, then every existing registered worktree
+// nested in the primary, whichever tool made it. Each worktree is checked by
+// its own path, so an entry for one folder never covers its sibling. A
+// configured folder that holds no worktree is not checked
+// (component-git-delivery; DEC-284).
+func requireLocalExcludeEntries(ctx context.Context, primary, taskID, destination string, worktrees []registeredWorktree) error {
 	canonicalPrimary, err := canonicalWorktreePath(primary)
 	if err != nil {
-		return candidates
+		return err
 	}
+	paths := []string{destination}
 	for _, entry := range worktrees {
-		relative, err := filepath.Rel(canonicalPrimary, filepath.Clean(entry.Path))
-		if err != nil || relative == "." || strings.HasPrefix(relative, "..") {
+		if _, err := os.Lstat(entry.Path); errors.Is(err, os.ErrNotExist) {
+			continue
+		} else if err != nil {
+			return fmt.Errorf("inspect registered worktree %s: %w", entry.Path, err)
+		}
+		canonical, err := canonicalWorktreePath(entry.Path)
+		if err != nil {
+			return err
+		}
+		paths = append(paths, canonical)
+	}
+	exclude, err := localgit.ReadLocalExclude(ctx, primary)
+	if err != nil {
+		return err
+	}
+	for _, path := range paths {
+		relative, nested := pathInsidePrimary(canonicalPrimary, path)
+		if !nested {
 			continue
 		}
-		candidates = append(candidates, strings.SplitN(filepath.ToSlash(relative), "/", 2)[0])
+		// The entry names a folder that holds the worktree. A worktree directly
+		// in the primary root has no such folder, so its own folder counts.
+		folder := relative
+		if cut := strings.LastIndexByte(relative, '/'); cut >= 0 {
+			folder = relative[:cut]
+		}
+		if !exclude.Covers(folder) {
+			top, _, _ := strings.Cut(relative, "/")
+			return fmt.Errorf("primary checkout is unsafe: in-repository worktree directory %[1]s/ is not excluded from Git; run `conveyor checkout %[2]s` to add %[1]s/ to .git/info/exclude. If checkout uses another folder, add %[1]s/ to .git/info/exclude yourself before retrying.", printableName(top), taskID)
+		}
 	}
-	return candidates
+	return nil
+}
+
+// pathInsidePrimary returns the slash-separated path relative to the primary
+// checkout when path lies strictly inside it. Both paths are canonical.
+func pathInsidePrimary(canonicalPrimary, path string) (string, bool) {
+	relative, err := filepath.Rel(canonicalPrimary, path)
+	if err != nil || relative == "." || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+		return "", false
+	}
+	return filepath.ToSlash(relative), true
 }
