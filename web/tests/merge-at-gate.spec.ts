@@ -122,8 +122,34 @@ const humanGate = (page: Page) => page.getByRole('region', { name: 'Next action'
 async function refuseMerge(page: Page) {
   await humanGate(page).getByRole('button', { name: 'Merge', exact: true }).click()
   const dialog = page.getByRole('dialog', { name: 'Confirm merge' })
+  const refused = page.waitForResponse(
+    (response) => response.request().method() === 'POST' && new URL(response.url()).pathname.endsWith('/merge'),
+  )
   await dialog.locator('[data-confirm-merge]').click()
+  expect((await refused).status()).toBe(409)
   return dialog
+}
+
+// typed is the shared refusal body of the gate. For merge_review_updated it is
+// the exact body that the server sends for the gate-moved task.
+function typed(code: string, message: string, readiness: string) {
+  const updated = code === 'merge_review_updated'
+  return {
+    error: code,
+    message,
+    unchanged: updated
+      ? 'Conveyor recorded no approval and did not merge.'
+      : 'Conveyor did not merge the pull request.',
+    next_step: {
+      actor: 'operator',
+      text: 'There is no action to take here. Check the task status.',
+      ...(updated && {
+        tool: 'get_task_status({"task_id":"gate-moved"})',
+        command: 'conveyor task status gate-moved',
+      }),
+    },
+    readiness,
+  }
 }
 
 test('a moved head names the factory review on the card and in the merge refusal', async ({ page }) => {
@@ -131,27 +157,21 @@ test('a moved head names the factory review on the card and in the merge refusal
   await serve(page, () => answer)
   await page.goto('/w/demo/tasks/gate-stale/full')
   const status = humanGate(page).locator('[data-merge-status="STALE"]')
+  await expect(status).toBeVisible()
   await expect(status).toHaveText(staleCard)
+  await expect(humanGate(page).getByRole('button', { name: 'Approve only' })).toBeEnabled()
   await expect(page.getByText("Can't merge.")).toHaveCount(0)
   await expect(page.getByText('moved since review')).toHaveCount(0)
-  await expect(humanGate(page).getByRole('button', { name: 'Approve only' })).toBeEnabled()
 
-  // A merge offered at a cached MERGEABLE peek that the server refuses on a
-  // moved head shows the remedy; the skip answer is shown as the server sends
-  // it, so no review is claimed.
-  // The shared refusal body shows its own message before any readiness copy,
-  // and the legacy {error, readiness} answer keeps its readiness sentence
-  // (req-refusal-next-step AC-1.1; DEC-64(3)).
-  const typed = (code: string, message: string, readiness: string) => ({
-    error: code,
-    message,
-    unchanged: 'Conveyor did not merge the pull request.',
-    next_step: { actor: 'operator', text: 'There is no action to take here. Check the task status.' },
-    readiness,
-  })
+  // The server refuses a merge that was offered at a cached MERGEABLE peek. A
+  // typed refusal shows its own message before any readiness copy. An untyped
+  // body with a readiness state shows that state's sentence, whatever text it
+  // carries (DEC-255(2)).
   for (const [served, shown] of [
     [{ error: startedAnswer, readiness: 'STALE' }, staleRefusal],
-    [{ error: skippedAnswer, readiness: 'STALE' }, skippedAnswer],
+    [typed('merge_review_updated', skippedAnswer, 'STALE'), skippedAnswer],
+    [{ error: skippedAnswer, readiness: 'STALE' }, staleRefusal],
+    [{ message: skippedAnswer, readiness: 'STALE' }, staleRefusal],
     [typed('merge_review_started', startedAnswer, 'STALE'), startedAnswer],
     [
       typed('merge_conflicting', 'The pull request has a merge conflict with its base branch.', 'CONFLICTING'),
@@ -162,6 +182,7 @@ test('a moved head names the factory review on the card and in the merge refusal
     await page.goto('/w/demo/tasks/gate-moved/full')
     const dialog = await refuseMerge(page)
     await expect(dialog.getByText(shown, { exact: true })).toBeVisible()
+    if (shown !== skippedAnswer) await expect(dialog.getByText(skippedAnswer)).toHaveCount(0)
     await expect(page.getByText('moved past the reviewed head')).toHaveCount(0)
   }
 })
@@ -170,16 +191,7 @@ test('the moved-head card, refusal, and Inbox detail render at phone and desktop
   const dir = process.env.CONVEYOR_SCREENSHOT_DIR
   test.skip(!dir, 'captures screenshots only when CONVEYOR_SCREENSHOT_DIR is set')
   // The served refusal is the shared refusal body the gate answers.
-  await serve(page, () => ({
-    error: 'merge_review_started',
-    message: startedAnswer,
-    unchanged: 'Conveyor recorded no approval and did not merge.',
-    next_step: {
-      actor: 'factory',
-      text: 'Conveyor reviews the new commits and brings the merge card back after the review passes.',
-    },
-    readiness: 'STALE',
-  }))
+  await serve(page, () => typed('merge_review_updated', skippedAnswer, 'STALE'))
   for (const width of [375, 1280]) {
     await page.setViewportSize({ width, height: 900 })
     await page.goto('/w/demo/tasks/gate-stale/full')
@@ -190,7 +202,8 @@ test('the moved-head card, refusal, and Inbox detail render at phone and desktop
 
     await page.goto('/w/demo/tasks/gate-moved/full')
     const dialog = await refuseMerge(page)
-    await expect(dialog.getByText(startedAnswer, { exact: true })).toBeVisible()
+    await expect(dialog.getByText(skippedAnswer, { exact: true })).toBeVisible()
+    await expect(dialog.getByText('started reviewing')).toHaveCount(0)
     await page.screenshot({ path: join(dir as string, `merge-gate-stale-refusal-${width}.png`) })
 
     await page.goto('/w/demo/inbox')
