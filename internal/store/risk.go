@@ -197,6 +197,9 @@ func (m *memory) RaiseTaskRiskTier(ctx context.Context, raise core.RiskRating, s
 	if err != nil {
 		return core.RiskRating{}, err
 	}
+	if err := m.checkReviewPolicyStatusAuthorsLocked(key, task); err != nil {
+		return core.RiskRating{}, err
+	}
 	m.insertRiskRatingLocked(ctx, key, prepared)
 	if add {
 		if err := m.applyReviewSeatAdditionLocked(ctx, task, plan); err != nil {

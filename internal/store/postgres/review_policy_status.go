@@ -149,6 +149,10 @@ func getReviewPolicyStatus(ctx context.Context, q reviewPolicyStatusQuerier, tas
 	if err := json.Unmarshal(raw, &row); err != nil {
 		return core.ReviewPolicyStatus{}, false, err
 	}
+	// A row stored before the author class existed has none.
+	if row, err = store.NormalizeReviewPolicyStatusAuthor(row); err != nil {
+		return core.ReviewPolicyStatus{}, false, err
+	}
 	return row, true, nil
 }
 
@@ -166,6 +170,9 @@ func queryReviewPolicyStatuses(ctx context.Context, q reviewPolicyStatusQuerier,
 		}
 		var row core.ReviewPolicyStatus
 		if err := json.Unmarshal(raw, &row); err != nil {
+			return nil, err
+		}
+		if row, err = store.NormalizeReviewPolicyStatusAuthor(row); err != nil {
 			return nil, err
 		}
 		out = append(out, row)
