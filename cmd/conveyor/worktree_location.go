@@ -416,7 +416,7 @@ func requireLocalExcludeEntries(ctx context.Context, primary, taskID, destinatio
 		}
 		if !exclude.Covers(folder) {
 			top, _, _ := strings.Cut(relative, "/")
-			return fmt.Errorf("primary checkout is unsafe: in-repository worktree directory %[1]s/ is not excluded from Git; run `conveyor checkout %[2]s` to add %[1]s/ to .git/info/exclude. If checkout uses another folder, add %[1]s/ to .git/info/exclude yourself before retrying.", top, taskID)
+			return fmt.Errorf("primary checkout is unsafe: in-repository worktree directory %[1]s/ is not excluded from Git; run `conveyor checkout %[2]s` to add %[1]s/ to .git/info/exclude. If checkout uses another folder, add %[1]s/ to .git/info/exclude yourself before retrying.", printableName(top), taskID)
 		}
 	}
 	return nil

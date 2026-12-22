@@ -8,7 +8,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/kidus-tiliksew/conveyor/cmd/conveyor/localgit"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
@@ -269,7 +271,7 @@ func checkoutTaskWithPlacement(ctx context.Context, branch, base, repo, repoURL,
 		return "", fmt.Errorf("created task worktree owns %s instead of %s", actualBranch, branch)
 	}
 	for _, condition := range conditions {
-		fmt.Fprintf(warnings, "warning: primary checkout %s has %s\n", primary, condition)
+		fmt.Fprintf(warnings, "warning: primary checkout %s has %s\n", printableName(primary), condition)
 	}
 	return destination, nil
 }
@@ -297,19 +299,19 @@ func requireEntryForUnresolvedDestination(ctx context.Context, primary, taskID, 
 func unrelatedPrimaryConditions(ctx context.Context, primary string) ([]string, error) {
 	status, _, err := gitStdout(ctx, primary, "--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=normal")
 	if err != nil {
-		return nil, fmt.Errorf("read primary checkout %s: %w", primary, err)
+		return nil, fmt.Errorf("read primary checkout %s: %w", printableName(primary), err)
 	}
 	uncommitted, untracked, err := parsePorcelainStatus(status)
 	if err != nil {
-		return nil, fmt.Errorf("read primary checkout %s: %w", primary, err)
+		return nil, fmt.Errorf("read primary checkout %s: %w", printableName(primary), err)
 	}
 	if _, _, err := gitStdout(ctx, primary, "rev-parse", "--verify", "--quiet", "HEAD^{commit}"); err != nil {
-		return nil, fmt.Errorf("read HEAD of primary checkout %s: %w", primary, err)
+		return nil, fmt.Errorf("read HEAD of primary checkout %s: %w", printableName(primary), err)
 	}
 	_, exitCode, err := gitStdout(ctx, primary, "symbolic-ref", "--quiet", "HEAD")
 	detached := exitCode == 1
 	if err != nil && !detached {
-		return nil, fmt.Errorf("read HEAD of primary checkout %s: %w", primary, err)
+		return nil, fmt.Errorf("read HEAD of primary checkout %s: %w", printableName(primary), err)
 	}
 	var conditions []string
 	if uncommitted {
@@ -322,6 +324,17 @@ func unrelatedPrimaryConditions(ctx context.Context, primary string) ([]string, 
 		conditions = append(conditions, "a detached HEAD")
 	}
 	return conditions, nil
+}
+
+// printableName returns a file name for a message. A name with a control
+// character, such as a newline, is escaped, so it stays on one line and cannot
+// change the terminal. Any other name is returned unchanged.
+func printableName(name string) string {
+	if !strings.ContainsFunc(name, unicode.IsControl) {
+		return name
+	}
+	quoted := strconv.Quote(name)
+	return quoted[1 : len(quoted)-1]
 }
 
 // parsePorcelainStatus reads `git status --porcelain=v1 -z` records. Each
@@ -813,23 +826,36 @@ func safeImplicitCheckoutComponent(value string) bool {
 	return true
 }
 
+// gitUsageExitCode is Git's exit status for a command line it does not accept,
+// such as an unknown option.
+const gitUsageExitCode = 129
+
+// listRegisteredWorktrees reads the registered worktrees with NUL-separated
+// fields, so a path keeps every character, also a newline. Git before 2.36
+// refuses `-z` as a usage error. Only then is the listing read by line, which
+// cuts a path at its first newline.
 func listRegisteredWorktrees(ctx context.Context, root string) ([]registeredWorktree, error) {
-	listing, err := gitOutput(ctx, root, "worktree", "list", "--porcelain")
+	separator := "\x00"
+	listing, exitCode, err := gitStdout(ctx, root, "worktree", "list", "--porcelain", "-z")
+	if exitCode == gitUsageExitCode {
+		separator = "\n"
+		listing, _, err = gitStdout(ctx, root, "worktree", "list", "--porcelain")
+	}
 	if err != nil {
 		return nil, err
 	}
 	var entries []registeredWorktree
 	var current *registeredWorktree
-	for _, line := range strings.Split(listing, "\n") {
+	for _, field := range strings.Split(listing, separator) {
 		switch {
-		case strings.HasPrefix(line, "worktree "):
-			entries = append(entries, registeredWorktree{Path: filepath.Clean(strings.TrimPrefix(line, "worktree "))})
+		case strings.HasPrefix(field, "worktree "):
+			entries = append(entries, registeredWorktree{Path: filepath.Clean(strings.TrimPrefix(field, "worktree "))})
 			current = &entries[len(entries)-1]
-		case current != nil && strings.HasPrefix(line, "branch "):
-			current.Branch = strings.TrimPrefix(line, "branch ")
-		case current != nil && strings.HasPrefix(line, "locked"):
+		case current != nil && strings.HasPrefix(field, "branch "):
+			current.Branch = strings.TrimPrefix(field, "branch ")
+		case current != nil && strings.HasPrefix(field, "locked"):
 			current.Locked = true
-		case current != nil && strings.HasPrefix(line, "prunable"):
+		case current != nil && strings.HasPrefix(field, "prunable"):
 			current.Prunable = true
 		}
 	}

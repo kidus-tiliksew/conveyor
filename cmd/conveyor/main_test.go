@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -1692,6 +1693,7 @@ func TestParsePorcelainStatusReadsRecords(t *testing.T) {
 		{status: "R  new\x00?? old\x00", uncommitted: true},
 		{status: " C new\x00?? old\x00?? c\x00", uncommitted: true, untracked: true},
 		{status: "UU a\x00", uncommitted: true},
+		{status: "?? a\n M b\x00", untracked: true},
 		{status: " M a", fails: true},
 		{status: "M\x00", fails: true},
 		{status: "   a\x00", fails: true},
@@ -1770,6 +1772,89 @@ func TestCheckoutRefusesNestedWorktreeWithoutLocalExcludeEntry(t *testing.T) {
 			}
 			before.assertUnchanged(t)
 		})
+	}
+}
+
+// A registered worktree with a newline in its folder name is checked like any
+// other: Git can stage it too.
+func TestCheckoutChecksRegisteredWorktreeWithNewlineInItsName(t *testing.T) {
+	for _, name := range []string{"first\nsecond", "last\n"} {
+		t.Run(strconv.Quote(name), func(t *testing.T) {
+			fixture := newGitFixture(t)
+			branch := startCheckoutCommand(t, fixture, "newline", "  mode: machine\n")
+			nested := filepath.Join(fixture.primary, ".trees", name)
+			mustGit(t, fixture.primary, "worktree", "add", "-b", "earlier", nested, "origin/main")
+			destination := filepath.Join(fixture.tmp, "outside")
+			stdout, stderr, err := runCheckoutCmdStreams(t, "newline", "--path", destination)
+			if err == nil || err.Error() != missingEntryError(".trees", "newline") || stdout != "" || stderr != "" {
+				t.Fatalf("checkout = %q, %q, %v; want only error %q", stdout, stderr, err, missingEntryError(".trees", "newline"))
+			}
+			if gitRefExists(context.Background(), fixture.primary, "refs/heads/"+branch) {
+				t.Fatal("task branch created without the local entry")
+			}
+			if _, statErr := os.Stat(destination); !os.IsNotExist(statErr) {
+				t.Fatalf("destination created without the local entry: %v", statErr)
+			}
+			writeFile(t, filepath.Join(fixture.primary, ".git", "info", "exclude"), ".trees/\n")
+			if stdout, stderr, err := runCheckoutCmdStreams(t, "newline", "--path", destination); err != nil || stdout != destination+"\n" || stderr != "" {
+				t.Fatalf("checkout with the entry = %q, %q, %v", stdout, stderr, err)
+			}
+		})
+	}
+}
+
+// Git before 2.36 has no -z option for the worktree listing. Its usage error
+// selects the reading by line, and every other failure stays an error.
+func TestListRegisteredWorktreesReadsOlderGitByLine(t *testing.T) {
+	fixture := newGitFixture(t)
+	mustGit(t, fixture.primary, "worktree", "add", "-b", "earlier", filepath.Join(fixture.tmp, "earlier"), "origin/main")
+	mustGit(t, fixture.primary, "worktree", "lock", "--reason", "kept", filepath.Join(fixture.tmp, "earlier"))
+	want, err := listRegisteredWorktrees(context.Background(), fixture.primary)
+	if err != nil || len(want) != 2 || want[1] != (registeredWorktree{Path: filepath.Join(fixture.tmp, "earlier"), Branch: "refs/heads/earlier", Locked: true}) {
+		t.Fatalf("worktrees = %+v, %v", want, err)
+	}
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	standIn := filepath.Join(fixture.tmp, "bin")
+	if err := os.Mkdir(standIn, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", standIn+string(os.PathListSeparator)+os.Getenv("PATH"))
+	for _, status := range []int{gitUsageExitCode, 128} {
+		script := "#!/bin/sh\ncase \" $* \" in *\" -z \"*) echo refused >&2; exit " + strconv.Itoa(status) + ";; esac\nexec '" + git + "' \"$@\"\n"
+		if err := os.WriteFile(filepath.Join(standIn, "git"), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		got, err := listRegisteredWorktrees(context.Background(), fixture.primary)
+		if status == gitUsageExitCode && (err != nil || !slices.Equal(got, want)) {
+			t.Fatalf("worktrees from an older Git = %+v, %v; want %+v", got, err, want)
+		}
+		if status != gitUsageExitCode && (err == nil || !strings.Contains(err.Error(), "refused")) {
+			t.Fatalf("worktrees after exit status %d = %+v, %v; want the error", status, got, err)
+		}
+	}
+}
+
+// A control character in a name must not split a message or reach the terminal.
+func TestCheckoutMessagesKeepControlCharactersOnOneLine(t *testing.T) {
+	fixture := newGitFixture(t)
+	startCheckoutCommand(t, fixture, "control", "  mode: machine\n")
+	_, stderr, err := runCheckoutCmdStreams(t, "control", "--path", filepath.Join(fixture.primary, "one\ntwo\x1b[31m"))
+	if want := missingEntryError(`one\ntwo\x1b[31m`, "control"); err == nil || err.Error() != want || stderr != "" {
+		t.Fatalf("refusal = %v, stderr %q; want %q", err, stderr, want)
+	}
+	moved := filepath.Join(fixture.tmp, "pri\nmary")
+	if err := os.Rename(fixture.primary, moved); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(moved)
+	mustGit(t, moved, "checkout", "--detach")
+	destination := filepath.Join(fixture.tmp, "outside")
+	stdout, stderr, err := runCheckoutCmdStreams(t, "control", "--path", destination)
+	if want := "warning: primary checkout " + filepath.Join(fixture.tmp, `pri\nmary`) + " has a detached HEAD\n"; err != nil || stdout != destination+"\n" || stderr != want {
+		t.Fatalf("checkout = %q, %q, %v; want warning %q", stdout, stderr, err, want)
 	}
 }
 
