@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -375,5 +376,76 @@ func TestDoneAcceptsEquivalentOrigin(t *testing.T) {
 	}
 	if len(server.recorded) != 1 || server.recorded[0].Worktree != "removed" || server.recorded[0].BranchResult != "retained" || server.recorded[0].Path != worktree {
 		t.Fatalf("recorded = %+v", server.recorded)
+	}
+}
+
+// After an attach gives the task another branch, done removes the worktree of
+// that branch only. The worktree of the earlier branch stays
+// (component-git-delivery).
+func TestB96AttachedDone(t *testing.T) {
+	b96GitIsolate(t)
+	fixture := newGitFixture(t)
+	t.Setenv("CONVEYOR_CONFIG", worktreeLocationTestConfig(t, b96GitMachine))
+	task := b96GitTask("b96-attached")
+	const current = "feature/b96-current"
+	earlier := task.Branch
+	server := newCheckoutTestServer(t, fixture.origin, task)
+	stdout, _, err := b96GitExecute(t.Context(), "checkout", task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	earlierPath, currentPath := strings.TrimSpace(stdout), filepath.Join(fixture.tmp, "current")
+	mustGit(t, fixture.primary, "worktree", "add", "-b", current, currentPath, "origin/main")
+
+	t.Chdir(currentPath)
+	stdout, _, err = b96GitExecute(t.Context(), "checkout", task.ID, "--attach")
+	if err != nil || strings.TrimSpace(stdout) != currentPath {
+		t.Fatalf("attach = %q, %v; want %s", stdout, err, currentPath)
+	}
+	if server.attachRequests != 1 || len(server.events) != 1 {
+		t.Fatalf("attach requests = %d, events = %+v", server.attachRequests, server.events)
+	}
+	var attached struct{ Previous, Branch string }
+	if err := json.Unmarshal(server.events[0].Payload, &attached); err != nil || attached.Previous != earlier || attached.Branch != current {
+		t.Fatalf("attach event = %s, %v", server.events[0].Payload, err)
+	}
+
+	// The closed task carries the branch that the attach request recorded.
+	closed := server.task
+	closed.State = core.TaskClosed
+	if closed.Branch != current {
+		t.Fatalf("attached branch = %q, want %q", closed.Branch, current)
+	}
+	t.Chdir(fixture.primary)
+	for path, branch := range map[string]string{earlierPath: earlier, currentPath: current} {
+		assertTaskWorktreeIntact(t, fixture, path, branch)
+		if status := mustGitOutput(t, path, "status", "--porcelain"); status != "" {
+			t.Fatalf("worktree %s is not clean: %s", path, status)
+		}
+	}
+	if listing := mustGitOutput(t, fixture.primary, "worktree", "list", "--porcelain"); strings.Contains(listing, "\nlocked") {
+		t.Fatalf("a worktree is locked:\n%s", listing)
+	}
+	refs := b96GitRefs(t, fixture.primary)
+	files, err := os.ReadFile(filepath.Join(earlierPath, "README.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	newDoneCleanupServer(t, fixture.origin, closed, http.StatusOK)
+	stdout, _, err = b96GitExecute(t.Context(), "done", task.ID)
+	if err != nil || !strings.Contains(stdout, "worktree=removed branch=retained path="+currentPath) {
+		t.Errorf("done = %q, %v", stdout, err)
+	}
+	listing := mustGitOutput(t, fixture.primary, "worktree", "list", "--porcelain")
+	if _, err := os.Stat(currentPath); !os.IsNotExist(err) || strings.Contains(listing, "worktree "+currentPath+"\n") {
+		t.Errorf("current worktree survived: %v\n%s", err, listing)
+	}
+	if data, err := os.ReadFile(filepath.Join(earlierPath, "README.md")); err != nil || !bytes.Equal(data, files) || !strings.Contains(listing, "worktree "+earlierPath+"\n") {
+		t.Fatalf("earlier worktree lost: %v\n%s", err, listing)
+	}
+	assertTaskWorktreeIntact(t, fixture, earlierPath, earlier)
+	if after := b96GitRefs(t, fixture.primary); !maps.Equal(after, refs) || after["refs/heads/"+earlier] == "" || after["refs/heads/"+current] == "" {
+		t.Errorf("done changed refs: %v, want %v", after, refs)
 	}
 }
