@@ -94,7 +94,11 @@ func (w *pullRequestCloseWorker) Work(ctx context.Context, job queue.Job) error 
 	if err != nil {
 		return err
 	}
-	ctx = store.WithWorkspace(ctx, args.WorkspaceID)
+	if !queue.ArgsWorkspaceMatches(job, args.WorkspaceID) {
+		logForeignJob(job, args.WorkspaceID)
+		return nil
+	}
+	ctx = store.WithWorkspace(ctx, job.WorkspaceID)
 	ctx = store.WithActor(ctx, store.SystemActor("queue:pull-request-close:"+job.ID))
 	return w.dispatcher.Store.WithTaskSideEffectLock(ctx, args.TaskID, func(ctx context.Context) error {
 		p, ok, err := w.dispatcher.Store.GetPullRequestClose(ctx, args.TaskID)

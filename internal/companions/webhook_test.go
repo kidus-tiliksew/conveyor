@@ -6,10 +6,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -296,6 +298,87 @@ func TestDeliveryFailures(t *testing.T) {
 	}
 	if len(r.requests()) != before || last().ErrorClass != ClassRevoked {
 		t.Fatalf("a revoked connection sent %d requests, recorded %+v", len(r.requests())-before, last())
+	}
+}
+
+// workspaceStore records the workspace each target read runs in and counts
+// the delivery status writes.
+type workspaceStore struct {
+	store.CompanionStore
+	bound, named []string
+	records      int
+}
+
+func (s *workspaceStore) ListCompanionWebhookTargets(ctx context.Context, workspaceID, eventType string) ([]store.CompanionConnection, error) {
+	bound, _ := store.WorkspaceFromContext(ctx)
+	s.bound, s.named = append(s.bound, bound), append(s.named, workspaceID)
+	return s.CompanionStore.ListCompanionWebhookTargets(ctx, workspaceID, eventType)
+}
+
+func (s *workspaceStore) RecordCompanionWebhookDelivery(ctx context.Context, workspaceID, companionID string, status store.CompanionDeliveryStatus) error {
+	s.records++
+	return s.CompanionStore.RecordCompanionWebhookDelivery(ctx, workspaceID, companionID, status)
+}
+
+// TestDeliveryWorksInTheEnvelopeWorkspace proves the queue's workspace rule
+// for a webhook job (component-durable-queue, How it works, step 1). A job
+// whose data names another workspace completes with one line that names both,
+// and with no target read, status write, or request. A matching job reads its
+// target in the envelope's workspace and is delivered.
+func TestDeliveryWorksInTheEnvelopeWorkspace(t *testing.T) {
+	f := newFixture(t)
+	r := newReceiver(t)
+	f.create(t, "Workspace", store.CompanionConnectionInput{SubscribedEventTypes: []string{store.CompanionEventGateResolved}, WebhookURL: r.server.URL})
+	q := &recordingQueue{}
+	(&Emitter{Store: f.st, Enqueue: q.enqueue}).Emit(f.opCtx, "alpha", store.CompanionEventInput{EventID: "gate.resolved:task-w:1", EventType: store.CompanionEventGateResolved, Payload: store.CompanionEventPayload{TaskID: "task-w"}})
+	jobs := q.all()
+	if len(jobs) != 1 {
+		t.Fatalf("jobs = %d", len(jobs))
+	}
+	matching := jobOf(t, jobs[0], 1)
+	heldByAnother := matching
+	heldByAnother.WorkspaceID = "beta"
+	foreignArgs := jobs[0]
+	foreignArgs.WorkspaceID = "beta"
+	namesAnother := jobOf(t, foreignArgs, 1)
+	namesAnother.WorkspaceID = "alpha"
+	// The context arrives bound to a workspace that neither name uses.
+	ambient := store.WithWorkspace(t.Context(), "ambient")
+	for _, c := range []struct {
+		name, line string
+		job        queue.Job
+	}{
+		{"held by another", ` workspace="beta" args_workspace="alpha"`, heldByAnother},
+		{"names another", ` workspace="alpha" args_workspace="beta"`, namesAnother},
+	} {
+		observed := &workspaceStore{CompanionStore: f.st}
+		var lines []string
+		d := testDeliverer(f, r)
+		d.Store, d.Logf = observed, func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
+		if err := d.Work(ambient, c.job); err != nil {
+			t.Errorf("%s: err=%v, want the job complete", c.name, err)
+		}
+		if len(lines) != 1 || !strings.Contains(lines[0], c.line) {
+			t.Errorf("%s: log lines=%q, want one that names both workspaces", c.name, lines)
+		}
+		if len(observed.bound) != 0 || observed.records != 0 || len(r.requests()) != 0 {
+			t.Errorf("%s: target reads=%d status writes=%d requests=%d, want none", c.name, len(observed.bound), observed.records, len(r.requests()))
+		}
+	}
+	if t.Failed() {
+		return
+	}
+	observed := &workspaceStore{CompanionStore: f.st}
+	d := testDeliverer(f, r)
+	d.Store = observed
+	if err := d.Work(ambient, matching); err != nil {
+		t.Fatalf("a matching job failed: %v", err)
+	}
+	if !slices.Equal(observed.bound, []string{"alpha"}) || !slices.Equal(observed.named, []string{"alpha"}) {
+		t.Fatalf("target reads bound to %q and named %q, want one in the envelope's workspace", observed.bound, observed.named)
+	}
+	if len(r.requests()) != 1 || observed.records != 1 {
+		t.Fatalf("requests=%d status writes=%d, want one of each", len(r.requests()), observed.records)
 	}
 }
 

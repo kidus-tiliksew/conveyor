@@ -504,9 +504,13 @@ func (w *reviewPolicyStatusWorker) Work(ctx context.Context, job queue.Job) erro
 	if err != nil {
 		return err
 	}
+	if !queue.ArgsWorkspaceMatches(job, args.WorkspaceID) {
+		logForeignJob(job, args.WorkspaceID)
+		return nil
+	}
 	d := w.dispatcher
 	ctx = store.WithActor(ctx, store.SystemActor(fmt.Sprintf("queue:review-policy-status:%s", job.ID)))
-	ctx = store.WithWorkspace(ctx, args.WorkspaceID)
+	ctx = store.WithWorkspace(ctx, job.WorkspaceID)
 	return d.Store.WithTaskSideEffectLock(ctx, args.TaskID, func(lockedCtx context.Context) error {
 		return w.publishLocked(lockedCtx, job, args)
 	})
@@ -583,8 +587,11 @@ func (w *reviewPolicyStatusWorker) Discarded(ctx context.Context, job queue.Job,
 		log.Printf("queue job %s: discard: decode job: %v", job.ID, err)
 		return nil
 	}
+	if !queue.ArgsWorkspaceMatches(job, args.WorkspaceID) {
+		return nil
+	}
 	ctx = store.WithActor(ctx, store.SystemActor(fmt.Sprintf("queue:review-policy-status:%s", job.ID)))
-	ctx = store.WithWorkspace(ctx, args.WorkspaceID)
+	ctx = store.WithWorkspace(ctx, job.WorkspaceID)
 	row, found, err := w.dispatcher.Store.GetReviewPolicyStatus(ctx, args.TaskID, args.HeadSHA)
 	if errors.Is(err, store.ErrNotFound) || (err == nil && !found) {
 		return nil
