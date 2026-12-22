@@ -17,6 +17,7 @@ import (
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/verification"
 	"github.com/kidus-tiliksew/conveyor/internal/workorder"
 	"gopkg.in/yaml.v3"
@@ -955,6 +956,68 @@ func TestKitBoundContainerReservedDockerKeys(t *testing.T) {
 			assertBoundRefusedBeforeStart(t, h, h.verify(t), tc.input, "reserved")
 		})
 	}
+	// DEC-248, component-verification-runner rule 9: a credential never
+	// changes the endpoint. Its value here is another endpoint, where nothing
+	// listens.
+	credential := func(t *testing.T, handle string) (*boundHarness, string) {
+		t.Helper()
+		boundGuardPrivateHost(t)
+		other := t.TempDir()
+		t.Setenv(handle, "unix://"+filepath.Join(other, "other.sock"))
+		h := newBoundHarness(t, func(h *boundHarness) verification.Exercise {
+			e := boundExercise(h.child(), boundPermissions(), []verification.Operation{{ID: "seed", TargetBinding: "pg"}})
+			e.Prerequisites = []verification.Prerequisite{{ID: "auth", Kind: "credential", EnvironmentBinding: "auth"}}
+			return e
+		}, append(boundActions(), verification.VerificationPermission{Kind: "credential", Binding: "auth", Target: handle}), nil, true)
+		h.f.uniqueRuns = true
+		return h, other
+	}
+	t.Run("credential-prefix", func(t *testing.T) {
+		h, other := credential(t, "DOCKER_HOST")
+		if err := boundGuardDocker(t, h, nil, "info"); err != nil {
+			t.Fatalf("runner probe: %v", err)
+		}
+		err := h.verify(t)
+		// These come before the refusal text, so work that started is named
+		// even when nothing was refused.
+		if h.f.starts != 0 || len(h.f.keys) != 0 || h.f.outcome != "" {
+			t.Errorf("refusal started work: starts=%d keys=%d outcome=%q", h.f.starts, len(h.f.keys), h.f.outcome)
+		}
+		for _, dir := range []string{h.state, other} {
+			if _, err := os.Stat(filepath.Join(dir, "child-env.json")); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("a child ran after a pre-start refusal: %v", err)
+			}
+		}
+		if calls := boundGuardCalls(t, h); len(calls) != 1 || calls[0].Child || !slices.Equal(calls[0].Argv, []string{"info"}) {
+			t.Errorf("docker calls after a pre-start refusal: want only the probe, got %s", boundGuardArgv(calls))
+		}
+		assertBoundRefusedBeforeStart(t, h, err, "missing approved credential handle for auth (use CONVEYOR_KIT_SECRET_*)")
+		// Control: a child's call does reach this log.
+		if err := boundGuardDocker(t, h, []string{"CONVEYOR_KIT_ATTEMPT_DIR=" + t.TempDir()}, "info"); err != nil {
+			t.Fatalf("child probe: %v", err)
+		}
+		if calls := boundGuardCalls(t, h); len(calls) != 2 || !calls[1].Child {
+			t.Fatalf("the log misses a child call: %s", boundGuardArgv(calls))
+		}
+	})
+	t.Run("credential-endpoint", func(t *testing.T) {
+		const handle = "CONVEYOR_KIT_SECRET_DOCKER_HOST"
+		h, other := credential(t, handle)
+		mark := boundGuardStart(t, h)
+		boundGuardCheck(t, mark, "credential", h.verify(t))
+		// A child with the wrong endpoint writes its environment there.
+		state := h.state
+		if _, err := os.Stat(filepath.Join(state, "child-env.json")); errors.Is(err, os.ErrNotExist) {
+			state = other
+		}
+		env := (&boundHarness{state: state}).childEnv(t)
+		if env[handle] != os.Getenv(handle) {
+			t.Error("credential key/value mismatch: the child did not get the value under its handle")
+		}
+		if env["DOCKER_HOST"] != h.endpoint {
+			t.Errorf("child Docker endpoint mismatch: got %q, want the configured %q", env["DOCKER_HOST"], h.endpoint)
+		}
+	})
 	t.Run("plain exercise gets no Docker key", func(t *testing.T) {
 		t.Setenv("DOCKER_HOST", "tcp://x:1")
 		t.Setenv("DOCKER_CONTEXT", "remote")
@@ -973,4 +1036,285 @@ func TestKitBoundContainerReservedDockerKeys(t *testing.T) {
 			t.Fatal("runner read Docker for an exercise without a bound container")
 		}
 	})
+}
+
+// boundGuardPrivateHost keeps the host's Git, Docker and home settings out of
+// one test.
+func boundGuardPrivateHost(t *testing.T) {
+	t.Helper()
+	home := t.TempDir()
+	for key, value := range map[string]string{
+		"HOME": home, "XDG_CONFIG_HOME": filepath.Join(home, "config"), "XDG_CACHE_HOME": filepath.Join(home, "cache"), "XDG_STATE_HOME": filepath.Join(home, "state"),
+		"DOCKER_HOST": "", "DOCKER_CONTEXT": "", "DOCKER_CONFIG": filepath.Join(home, "docker"),
+		"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.DevNull, "GIT_CONFIG_PARAMETERS": "",
+		"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "credential.helper", "GIT_CONFIG_VALUE_0": "",
+		"GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "", "SSH_ASKPASS": "",
+	} {
+		t.Setenv(key, value)
+	}
+}
+
+// boundGuardDocker calls the stand-in docker outside a run, at the harness
+// endpoint and with a private search path. Without extra the stand-in logs a
+// runner call.
+func boundGuardDocker(t *testing.T, h *boundHarness, extra []string, args ...string) error {
+	t.Helper()
+	bin := t.TempDir()
+	if err := os.Symlink(h.python, filepath.Join(bin, "python3")); err != nil {
+		t.Fatal(err)
+	}
+	command := exec.Command(filepath.Join(h.kit, "bin", "docker"), args...)
+	command.Env = append([]string{"PATH=" + bin, "HOME=" + bin, "DOCKER_HOST=" + h.endpoint}, extra...)
+	return command.Run()
+}
+
+// boundGuardLog reads a whole stand-in log. A missing, empty, malformed or cut
+// log is an error, never an empty answer.
+func boundGuardLog[T any](t *testing.T, h *boundHarness, name string) []T {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(h.state, name))
+	if err != nil {
+		t.Errorf("%s is missing: %v", name, err)
+		return nil
+	}
+	if len(raw) == 0 || raw[len(raw)-1] != '\n' {
+		t.Errorf("%s is empty or cut", name)
+		return nil
+	}
+	var out []T
+	for line := range strings.Lines(string(raw)) {
+		var entry T
+		decoder := json.NewDecoder(strings.NewReader(line))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&entry); err != nil || decoder.More() {
+			t.Errorf("%s holds a malformed line: %v", name, err)
+			return nil
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
+func boundGuardCalls(t *testing.T, h *boundHarness) []boundCall {
+	t.Helper()
+	calls := boundGuardLog[boundCall](t, h, "calls.jsonl")
+	for _, c := range calls {
+		if len(c.Argv) == 0 || len(c.Env) == 0 {
+			t.Error("calls.jsonl holds a call without arguments or environment")
+		}
+	}
+	return calls
+}
+
+// boundGuardArgv renders calls without their environments.
+func boundGuardArgv(calls []boundCall) string {
+	var out []string
+	for _, c := range calls {
+		out = append(out, strings.Join(c.Argv, " "))
+	}
+	return fmt.Sprintf("%q", out)
+}
+
+// boundGuardMark is how much the stand-ins and the fixture server had recorded
+// before one run, so a check reads only that run's entries.
+type boundGuardMark struct {
+	h                                                  *boundHarness
+	calls, starts, operations, keys, prepared, signals int
+}
+
+func boundGuardStart(t *testing.T, h *boundHarness) boundGuardMark {
+	t.Helper()
+	calls := len(h.calls(t, false)) + len(h.calls(t, true))
+	h.f.mu.Lock()
+	defer h.f.mu.Unlock()
+	return boundGuardMark{h, calls, h.f.starts, len(h.f.operations), len(h.f.keys), len(h.f.prepared), len(h.f.signals)}
+}
+
+// boundGuardCheck requires one successful run of child.py whose only operation
+// is seed on pg. It reads every record and log also when the run failed, and
+// it returns the child's attempt directory.
+func boundGuardCheck(t *testing.T, mark boundGuardMark, name string, err error) string {
+	t.Helper()
+	h := mark.h
+	h.f.mu.Lock()
+	if h.f.starts != mark.starts+1 || h.f.outcome != "succeeded" || err != nil {
+		t.Errorf("%s run did not succeed: starts=%d outcome=%q err=%v", name, h.f.starts-mark.starts, h.f.outcome, err)
+	}
+	run := fmt.Sprintf("run-%d", mark.starts+1)
+	operations, keys := h.f.operations[mark.operations:], h.f.keys[mark.keys:]
+	prepared, signals := h.f.prepared[mark.prepared:], h.f.signals[mark.signals:]
+	var steps, actions []string
+	for _, op := range prepared {
+		steps = append(steps, op.StepID)
+	}
+	if !slices.Equal(steps, []string{"seed"}) || len(keys) != 1 {
+		t.Errorf("prepared steps: want only seed, got %v with %d keys", steps, len(keys))
+	}
+	for _, s := range signals {
+		actions = append(actions, s.Action)
+		// A signal names its operation by ID only.
+		i := slices.IndexFunc(prepared, func(op store.VerificationOperation) bool { return op.ID == s.OperationID })
+		if i < 0 || prepared[i].RunID != run || s.RunID != run || prepared[i].StepID != "seed" || prepared[i].Target != "pg" {
+			t.Errorf("%s not mapped to seed/pg of %s: operation %q", map[string]string{"dispatching": "dispatch", "completed": "completion"}[s.Action], run, s.OperationID)
+		}
+		if s.Action == "completed" && s.ProviderReference != boundIDA {
+			t.Errorf("seed completion: want A, got %q", s.ProviderReference)
+		}
+	}
+	if !slices.Equal(actions, []string{"dispatching", "completed"}) {
+		t.Errorf("unexpected operation signals: %v", actions)
+	}
+	if !slices.Equal(operations, []string{"prepare", "dispatching", "completed"}) {
+		t.Errorf("unexpected operation requests: %v", operations)
+	}
+	h.f.mu.Unlock()
+
+	inspectA := []string{"container", "inspect", boundIDA}
+	calls := boundGuardCalls(t, h)
+	calls = calls[min(mark.calls, len(calls)):]
+	inspected := false
+	var child []boundCall
+	for _, c := range calls {
+		switch {
+		case c.Child:
+			child = append(child, c)
+		case slices.Equal(c.Argv, inspectA) && c.Env["DOCKER_HOST"] == h.endpoint && !inspected:
+			inspected = true
+		case len(c.Argv) > 1 && slices.Equal(c.Argv[:2], inspectA[:2]) && !slices.Equal(c.Argv, inspectA):
+			t.Errorf("runner inspect: want A, got %q", c.Argv)
+		default:
+			t.Errorf("unexpected runner call: %s", strings.Join(c.Argv, " "))
+		}
+	}
+	if !inspected {
+		t.Error("missing runner inspect at configured endpoint")
+	}
+
+	attempt := ""
+	if len(child) > 0 {
+		attempt = child[0].Env["CONVEYOR_KIT_ATTEMPT_DIR"]
+	}
+	want := [][]string{{"info"}, inspectA, {"container", "exec", boundIDA, "psql", "--marker", attempt}, inspectA}
+	at := slices.IndexFunc(child, func(c boundCall) bool { return len(c.Argv) > 2 && c.Argv[1] == "exec" })
+	before := child[:max(at, 0)]
+	if !slices.ContainsFunc(child, func(c boundCall) bool { return slices.Equal(c.Argv, want[0]) }) {
+		t.Error("missing child info")
+	}
+	if !slices.ContainsFunc(before, func(c boundCall) bool { return slices.Equal(c.Argv, inspectA) }) {
+		t.Error("missing pre-exec inspect A")
+	}
+	if at < 0 || child[at].Argv[2] != boundIDA {
+		t.Errorf("child exec: want A, got %s", boundGuardArgv(child[max(at, 0):]))
+	}
+	if !slices.EqualFunc(child, want, func(c boundCall, argv []string) bool {
+		return slices.Equal(c.Argv, argv) && c.Env["CONVEYOR_KIT_ATTEMPT_DIR"] == attempt
+	}) {
+		t.Errorf("child docker calls of one attempt: want info, inspect A, exec A, inspect A, got %s", boundGuardArgv(child))
+	}
+	if attempt == "" {
+		t.Error("no child call names an attempt directory")
+		return ""
+	}
+	if _, changed := requireBracketedExec(t, h.replies(t, attempt), "--marker"); changed {
+		t.Error("the readings around the exec differ")
+	}
+	return attempt
+}
+
+// DEC-248, component-verification-runner rules 6 and 7: beside a leftover
+// container of the same task, each attempt reaches only the bound ID, and the
+// runner sends no label, list, adoption or removal. The exact call list is the
+// proof; the unchanged records also catch a direct edit.
+func TestKitBoundContainerLeftover(t *testing.T) {
+	boundGuardPrivateHost(t)
+	h := newBoundHarness(t, func(h *boundHarness) verification.Exercise {
+		return boundExercise(h.child(), boundPermissions(), []verification.Operation{{ID: "seed", TargetBinding: "pg"}})
+	}, boundActions(), nil, true)
+	h.f.uniqueRuns = true
+	leftover := boundRecord(boundIDB, true, "", "")
+	leftover["Name"] = "/conveyor-task-pg-old"
+	leftover["Config"] = map[string]any{"Labels": map[string]string{"conveyor.task": "task", "conveyor.attempt": "old", "conveyor.owner": "task/old"}}
+	h.scenario(t, map[string]any{"records": map[string]any{boundIDA: boundRecord(boundIDA, true, "127.0.0.1", "54322"), boundIDB: leftover}})
+	scenario := filepath.Join(h.state, "scenario.json")
+	snapshot, err := os.ReadFile(scenario)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stored struct {
+		Records map[string]struct {
+			ID     string `json:"Id"`
+			Name   string
+			Config struct{ Labels map[string]string }
+		} `json:"records"`
+	}
+	if err := json.Unmarshal(snapshot, &stored); err != nil || len(stored.Records) != 2 || stored.Records[boundIDA].ID != boundIDA || stored.Records[boundIDB].ID != boundIDB ||
+		stored.Records[boundIDB].Name != "/conveyor-task-pg-old" || stored.Records[boundIDB].Config.Labels["conveyor.owner"] != "task/old" {
+		t.Fatalf("the leftover fixture is incomplete: %v", err)
+	}
+
+	// Control: the log does show commands that the stand-in refuses.
+	probes := [][]string{{"label", boundIDB, "conveyor.owner=task"}, {"ps", "-a"}}
+	for _, argv := range probes {
+		var exit *exec.ExitError
+		if err := boundGuardDocker(t, h, nil, argv...); !errors.As(err, &exit) {
+			t.Fatalf("stand-in docker did not refuse %v: %v", argv, err)
+		}
+	}
+	if calls := boundGuardCalls(t, h); !slices.EqualFunc(calls, probes, func(c boundCall, argv []string) bool { return !c.Child && slices.Equal(c.Argv, argv) }) {
+		t.Fatalf("the log misses a refused runner call: %s", boundGuardArgv(calls))
+	}
+
+	previous := ""
+	for _, name := range []string{"first", "second"} {
+		if name == "second" {
+			h.options.retryKey = name
+		}
+		mark := boundGuardStart(t, h)
+		err := h.verify(t)
+		if now, readErr := os.ReadFile(scenario); readErr != nil || !slices.Equal(now, snapshot) {
+			t.Errorf("scenario changed in the %s run: the container records must stay as they were (%v)", name, readErr)
+		}
+		attempt := boundGuardCheck(t, mark, name, err)
+		if attempt == previous {
+			t.Errorf("%s run has no fresh attempt directory", name)
+		}
+		if t.Failed() {
+			t.FailNow()
+		}
+		previous = attempt
+	}
+}
+
+// DEC-248: reading the daemon, the bound container by ID, or a stack status
+// needs no operation. The kit runs each read itself, and the runner registers
+// and refuses nothing for them.
+func TestKitBoundContainerDiscovery(t *testing.T) {
+	boundGuardPrivateHost(t)
+	h := newBoundHarness(t, func(h *boundHarness) verification.Exercise {
+		return boundExercise(append(h.child(), "--status"), boundPermissions(), []verification.Operation{{ID: "seed", TargetBinding: "pg"}})
+	}, boundActions(), nil, true)
+	h.f.uniqueRuns = true
+	mark := boundGuardStart(t, h)
+	err := h.verify(t)
+	type statusCall struct {
+		Argv    []string `json:"argv"`
+		Attempt string   `json:"attempt"`
+	}
+	child := ""
+	for _, c := range boundGuardLog[statusCall](t, h, "status.jsonl") {
+		switch {
+		case c.Attempt == "":
+			t.Errorf("unexpected runner status: %q", c.Argv)
+		case child != "" || !slices.Equal(c.Argv, []string{"status"}):
+			t.Errorf("unexpected child status: %q", c.Argv)
+		default:
+			child = c.Attempt
+		}
+	}
+	if child == "" {
+		t.Error("missing child status")
+	}
+	if attempt := boundGuardCheck(t, mark, "discovery", err); attempt != child {
+		t.Errorf("status ran in attempt %q, docker in %q", child, attempt)
+	}
 }

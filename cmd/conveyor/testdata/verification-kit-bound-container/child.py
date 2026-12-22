@@ -7,7 +7,9 @@ published on loopback. A first reading that does not match gets no dispatch.
 Every other declared operation is signalled without a provider call.
 With the argument --remove it first asks docker to remove the container,
 which the stand-in refuses. With --exec-target <id> it runs the transaction
-against that ID instead (a negative control for a wrong exec target)."""
+against that ID instead (a negative control for a wrong exec target).
+With --status it also reads the stack status after the first reading. That
+read, like docker info and the container reading, needs no operation."""
 import datetime
 import json
 import os
@@ -42,6 +44,8 @@ try:
     before = reading.read()
 except reading.ReadingError as error:
     sys.exit(f"{error}; no operation was dispatched")
+if "--status" in sys.argv[1:]:
+    subprocess.run(["supabase", "status"], check=True, capture_output=True)
 for step in sorted(channel["operations"]):
     if step != "seed":
         if signal("operation.dispatching", step).get("DispatchAuthorized"):
