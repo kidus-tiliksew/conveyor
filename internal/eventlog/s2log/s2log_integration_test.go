@@ -417,7 +417,8 @@ func (f *lockFixture) requireFree(t *testing.T, phase string, table string, wait
 	tx := f.begin(t, probe)
 	step := f.lock(probe, tx, table)
 	f.await(t, step, phase, func(seen []blockedOn) bool {
-		if !step.finished() && len(seen) > 0 {
+		locked := slices.ContainsFunc(seen, func(b blockedOn) bool { return strings.Contains(b.kind, "row lock") })
+		if locked && !step.finished() {
 			t.Fatalf("%s: the %s row is already locked: %s %+v waits %+v, and %s is %+v",
 				phase, table, probe.name, probe.id, seen, waiting.session.name, waiting.session.id)
 		}
