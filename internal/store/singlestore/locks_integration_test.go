@@ -106,6 +106,129 @@ func TestKeyLocksIntegration(t *testing.T) {
 		})
 	}
 }
+
+// TestTaskSideEffectLockHoldsItsOwnConnectionIntegration proves one open
+// transaction on one connection holds a task's side-effect lock for the whole
+// callback, while store work on another task completes, and that the lock is
+// free after the callback returns (component-persistence rule 3).
+func TestTaskSideEffectLockHoldsItsOwnConnectionIntegration(t *testing.T) {
+	st := integrationStore(t)
+	workspaceID := "pinned-lock-" + core.NewTaskID()
+	root := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), workspaceID)
+	if _, err := st.CreateWorkspace(root, workspaceID, workspaceID, &config.Config{Workspace: workspaceID}); err != nil {
+		t.Fatal(err)
+	}
+	connectionID := func(t *testing.T, ctx context.Context, q interface {
+		QueryRowContext(context.Context, string, ...any) *sql.Row
+	}) (id int64) {
+		t.Helper()
+		if err := q.QueryRowContext(ctx, `SELECT CONNECTION_ID()`).Scan(&id); err != nil {
+			t.Fatalf("read a connection ID: %v", err)
+		}
+		return id
+	}
+	errCallback := errors.New("callback failed")
+	for name, want := range map[string]error{"success": nil, "error": errCallback} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(root, 5*time.Second)
+			defer cancel()
+			held, other := "held-"+core.NewTaskID(), "other-"+core.NewTaskID()
+			for _, id := range []string{held, other} {
+				if err := st.CreateTask(ctx, core.Task{ID: id, Workspace: workspaceID, Repo: "repo", Title: id, Branch: "conveyor/" + id, State: core.TaskRunning, NextStage: core.StageImplement}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			heldKey, controlKey := "task-operation:"+workspaceID+":"+held, "task-operation:"+workspaceID+":control-"+held
+			// tryLock takes key in a fresh transaction on conn and rolls it back.
+			tryLock := func(conn *sql.Conn, key string, wait time.Duration) (err, waitErr error) {
+				t.Helper()
+				tx, err := conn.BeginTx(ctx, nil)
+				if err != nil {
+					t.Fatalf("begin a probe of %s: %v", key, err)
+				}
+				defer tx.Rollback()
+				waitCtx, cancel := context.WithTimeout(ctx, wait)
+				defer cancel()
+				err = lockKey(waitCtx, tx, key)
+				return err, waitCtx.Err()
+			}
+			connect := func() *sql.Conn {
+				t.Helper()
+				conn, err := st.db.Conn(ctx)
+				if err != nil {
+					t.Fatalf("open a probe session: %v", err)
+				}
+				t.Cleanup(func() { conn.Close() })
+				return conn
+			}
+			// Both lock rows exist before the probe, so it waits on a row lock
+			// and never on the insert that creates a missing row.
+			setup := connect()
+			for _, key := range []string{heldKey, controlKey} {
+				if err, _ := tryLock(setup, key, 5*time.Second); err != nil {
+					t.Fatalf("create the lock row of %s: %v", key, err)
+				}
+			}
+			prober := connect()
+			proberID := connectionID(t, ctx, prober)
+
+			err := st.WithTaskSideEffectLock(ctx, held, func(lockedCtx context.Context) error {
+				owner, ok := lockedCtx.Value(taskLockOwnerKey{}).(*taskLockOwner)
+				if !ok || owner.tx == nil {
+					t.Fatal("the callback context carries no lock transaction")
+				}
+				// An unheld key locks well inside the wait. A probe that times out
+				// therefore waits for the lock and not for a slow server.
+				for attempt := 1; ; attempt++ {
+					started := time.Now()
+					err, _ := tryLock(prober, controlKey, 5*time.Second)
+					if err != nil {
+						t.Fatalf("session %d could not lock the free key %s: %v", proberID, controlKey, err)
+					}
+					if took := time.Since(started); took < keyLockWait/2 {
+						break
+					} else if attempt == 5 {
+						t.Fatalf("session %d took %s to lock the free key %s, want under %s", proberID, took, controlKey, keyLockWait/2)
+					}
+				}
+				err, waitErr := tryLock(prober, heldKey, keyLockWait)
+				if err == nil {
+					t.Fatalf("session %d took the lock of %s while the callback runs", proberID, held)
+				}
+				if !errors.Is(waitErr, context.DeadlineExceeded) || !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+					t.Fatalf("probe of the held lock failed with %v (wait %v, case %v), want its own deadline", err, waitErr, ctx.Err())
+				}
+
+				ownerID := connectionID(t, ctx, owner.tx)
+				if ownerID == proberID {
+					t.Fatalf("the probe ran on the owner's session %d", ownerID)
+				}
+				// The original context names no owner, so this work locks the other
+				// task on a connection of its own.
+				if err := st.WithTaskSideEffectLock(ctx, other, func(otherCtx context.Context) error {
+					if id := connectionID(t, ctx, otherCtx.Value(taskLockOwnerKey{}).(*taskLockOwner).tx); id == ownerID {
+						t.Fatalf("the other task's lock runs on the owner's session %d", ownerID)
+					}
+					return st.AppendEvent(otherCtx, core.Event{TaskID: other, Kind: "fixture.other_task"})
+				}); err != nil {
+					t.Fatalf("work on another task while the lock is held: %v", err)
+				}
+				if id := connectionID(t, ctx, owner.tx); id != ownerID {
+					t.Fatalf("the lock moved from session %d to session %d", ownerID, id)
+				}
+				return want
+			})
+			if !errors.Is(err, want) {
+				t.Fatalf("lock result=%v, want %v", err, want)
+			}
+			// The timed-out probe lost its session, so this one is new.
+			if err, _ := tryLock(connect(), heldKey, 2*time.Second); err != nil {
+				t.Fatalf("the lock of %s is not free after the callback: %v", held, err)
+			}
+		})
+	}
+}
+
 func TestSessionLockCancellationAndCallbackCleanupIntegration(t *testing.T) {
 	st := integrationStore(t)
 	ctx, cancel := context.WithCancel(store.WithActor(t.Context(), store.SystemActor()))

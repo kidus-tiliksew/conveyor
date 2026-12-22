@@ -2,13 +2,16 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"github.com/kidus-tiliksew/conveyor/internal/store/storetest"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
+	"github.com/kidus-tiliksew/conveyor/internal/store/postgres/db"
 	"github.com/kidus-tiliksew/conveyor/internal/taskops"
 )
 
@@ -219,6 +222,193 @@ func TestTaskSideEffectLockAllowsNestedLifecycleTransitionIntegration(t *testing
 	}
 	if current.State != core.TaskMerged {
 		t.Fatalf("state=%s want=%s", current.State, core.TaskMerged)
+	}
+}
+
+// TestTaskSideEffectLockKeepsItsSessionOutOfThePoolIntegration proves the
+// session that holds a task's side-effect lock serves no other pool borrower
+// while the callback runs, and returns to the pool only without the lock
+// (component-persistence rule 3). A second session sees the lock held even
+// when its owner went back to the pool, so the test also borrows every other
+// connection of a two-slot pool and compares backend PIDs.
+func TestTaskSideEffectLockKeepsItsSessionOutOfThePoolIntegration(t *testing.T) {
+	databaseURL := integrationDatabaseURL(t)
+	root := store.WithActor(context.Background(), store.SystemActor())
+	st, err := Open(root, databaseURL, WithMaxConns(2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(st.Close)
+	if size := st.pool.Stat().MaxConns(); size != 2 {
+		t.Fatalf("pool size=%d, want 2: CONVEYOR_TEST_DATABASE_URL must not set pool_max_conns", size)
+	}
+	probe, err := pgxpool.New(root, databaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(probe.Close)
+	workspaceID := "pinned-lock-" + core.NewTaskID()
+	if _, err = st.CreateWorkspace(store.WithActor(root, store.Actor{ID: "test", Role: core.ActorHuman}), workspaceID, "Pinned lock "+workspaceID, isolationConfig(workspaceID)); err != nil {
+		t.Fatal(err)
+	}
+	workspaceCtx := store.WithWorkspace(root, workspaceID)
+
+	backendPID := func(t *testing.T, ctx context.Context, conn *pgxpool.Conn) (pid uint32) {
+		t.Helper()
+		if err := conn.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
+			t.Fatalf("read a backend PID: %v", err)
+		}
+		return pid
+	}
+	// drain borrows both pool slots and returns their connections.
+	drain := func(t *testing.T, ctx context.Context) [2]*pgxpool.Conn {
+		t.Helper()
+		var conns [2]*pgxpool.Conn
+		for i := range conns {
+			conn, err := st.pool.Acquire(ctx)
+			if err != nil {
+				t.Fatalf("borrow pool slot %d: %v", i+1, err)
+			}
+			t.Cleanup(conn.Release)
+			conns[i] = conn
+		}
+		return conns
+	}
+	t.Run("prewarm", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(workspaceCtx, 5*time.Second)
+		defer cancel()
+		drain(t, ctx)
+	})
+
+	errCallback, errPanic := errors.New("callback failed"), errors.New("callback panicked")
+	for _, exit := range []struct {
+		name  string
+		err   error
+		panic error
+	}{{name: "success"}, {name: "error", err: errCallback}, {name: "panic", panic: errPanic}} {
+		t.Run(exit.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(workspaceCtx, 5*time.Second)
+			defer cancel()
+			task := isolationTask(workspaceID, "pinned-"+core.NewTaskID())
+			if err := st.CreateTask(ctx, task); err != nil {
+				t.Fatal(err)
+			}
+			key := "conveyor:task-operation:" + workspaceID + ":" + task.ID
+			prober, err := probe.Acquire(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer prober.Release()
+			tryLock := func(phase string) (locked bool) {
+				t.Helper()
+				if err := prober.QueryRow(ctx, `SELECT pg_try_advisory_lock(hashtext($1))`, key).Scan(&locked); err != nil {
+					t.Fatalf("%s: try the lock of %s: %v", phase, key, err)
+				}
+				if locked {
+					var unlocked bool
+					if err := prober.QueryRow(ctx, `SELECT pg_advisory_unlock(hashtext($1))`, key).Scan(&unlocked); err != nil || !unlocked {
+						t.Fatalf("%s: release the probe's lock of %s: unlocked=%v err=%v", phase, key, unlocked, err)
+					}
+				}
+				return locked
+			}
+
+			var owner uint32
+			callback := func(lockedCtx context.Context) error {
+				// A bigint advisory key shows its high half in classid, its low
+				// half in objid, and objsubid 1.
+				if err := prober.QueryRow(ctx, `SELECT coalesce(max(pid), 0) FROM pg_locks
+					WHERE locktype='advisory' AND granted AND objsubid=1
+					AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
+					AND classid::bigint=((hashtext($1)::bigint >> 32) & 4294967295)
+					AND objid::bigint=(hashtext($1)::bigint & 4294967295)`, key).Scan(&owner); err != nil {
+					t.Fatalf("read the holder of %s: %v", key, err)
+				}
+				if owner == 0 {
+					t.Fatalf("no session holds the lock of %s while the callback runs", key)
+				}
+				// The original context names no owner, so this read uses the pool.
+				if _, err := st.ListEvents(ctx, task.ID); err != nil {
+					t.Fatalf("store read while the lock is held: %v", err)
+				}
+				other, err := st.pool.Acquire(ctx)
+				if err != nil {
+					t.Fatalf("borrow the other pool slot: %v", err)
+				}
+				defer other.Release()
+				borrowed := append([]*pgxpool.Conn{other}, st.pool.AcquireAllIdle(ctx)...)
+				for _, conn := range borrowed[1:] {
+					defer conn.Release()
+				}
+				for _, conn := range borrowed {
+					if pid := backendPID(t, ctx, conn); pid == owner {
+						t.Fatalf("the pool lent the lock owner's session %d while the callback runs", owner)
+					}
+					if _, err := db.New(conn).GetTask(ctx, db.GetTaskParams{ID: task.ID, WorkspaceID: workspaceID}); err != nil {
+						t.Fatalf("read on the borrowed connection: %v", err)
+					}
+				}
+				if stat := st.pool.Stat(); len(borrowed) != 1 || stat.AcquiredConns() != 2 || stat.IdleConns() != 0 {
+					t.Fatalf("while the callback runs: borrowed=%d acquired=%d idle=%d, want 1, 2, and 0", len(borrowed), stat.AcquiredConns(), stat.IdleConns())
+				}
+				conn, ok := lockedCtx.Value(sideEffectConnKey{}).(*pgxpool.Conn)
+				if !ok {
+					t.Fatal("the callback context carries no lock connection")
+				}
+				if pid := backendPID(t, ctx, conn); pid != owner {
+					t.Fatalf("nested work runs on session %d, but session %d holds the lock", pid, owner)
+				}
+				if tryLock("while the callback runs") {
+					t.Fatalf("another session took the lock of %s while the callback runs", key)
+				}
+				if exit.panic != nil {
+					panic(exit.panic)
+				}
+				return exit.err
+			}
+			err, recovered := func() (err error, recovered any) {
+				defer func() { recovered = recover() }()
+				return st.WithTaskSideEffectLock(ctx, task.ID, callback), nil
+			}()
+			if exit.panic != nil {
+				if recovered != any(exit.panic) {
+					t.Fatalf("recovered %v, want %v", recovered, exit.panic)
+				}
+			} else if recovered != nil || !errors.Is(err, exit.err) {
+				t.Fatalf("lock result err=%v panic=%v, want %v", err, recovered, exit.err)
+			}
+
+			var held int
+			if err := prober.QueryRow(ctx, `SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND pid=$1`, int64(owner)).Scan(&held); err != nil {
+				t.Fatalf("read the owner's locks after the callback: %v", err)
+			}
+			if held != 0 {
+				t.Fatalf("session %d still holds %d advisory locks after the callback", owner, held)
+			}
+			if !tryLock("after the callback") {
+				t.Fatalf("the lock of %s is not free after the callback", key)
+			}
+			returned := false
+			for _, conn := range drain(t, ctx) {
+				if backendPID(t, ctx, conn) != owner {
+					continue
+				}
+				returned = true
+				if err := conn.QueryRow(ctx, `SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND pid=pg_backend_pid()`).Scan(&held); err != nil {
+					t.Fatalf("read the returned session's locks: %v", err)
+				}
+				if held != 0 {
+					t.Fatalf("session %d returned to the pool with %d advisory locks", owner, held)
+				}
+			}
+			// A session that did not return was closed. The server ends its
+			// backend a moment after the client closes the connection.
+			for alive := !returned; alive; {
+				if err := prober.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid=$1)`, int64(owner)).Scan(&alive); err != nil {
+					t.Fatalf("session %d neither returned to the pool nor ended: %v", owner, err)
+				}
+			}
+		})
 	}
 }
 

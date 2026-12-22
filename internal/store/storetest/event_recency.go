@@ -35,6 +35,7 @@ func runEventRecency(t *testing.T, x Fixture) {
 	t.Run("activity delta keeps a newer lower-ID event after the frontier", func(t *testing.T) { runActivityDeltaFrontier(t, x) })
 	t.Run("intervention windows compare time, not ID", func(t *testing.T) { runInterventionWindowRecency(t, x) })
 	t.Run("numeric snapshot ceilings expose late lower-ID commits", func(t *testing.T) { runSnapshotCeilingResiduals(t, x) })
+	t.Run("no read renumbers committed events", func(t *testing.T) { runCommittedEventIdentity(t, x) })
 	t.Run("causal merge windows compare (at,id) tuples", func(t *testing.T) { runCausalMergeRecency(t, x) })
 	t.Run("checkpoint candidates fold requirement context chronologically", func(t *testing.T) { runCheckpointCandidateRecency(t, x) })
 	t.Run("recovery reads the newest transient failure by (at,id)", func(t *testing.T) { runRecoveryTransientRecency(t, x) })
@@ -480,6 +481,74 @@ func runSnapshotCeilingResiduals(t *testing.T, x Fixture) {
 	requireOK(t, err)
 	if next.Total != 3 || next.SnapshotID != page.SnapshotID {
 		t.Fatalf("document snapshot residual changed: total=%d snapshot=%d, want the lower-ID late commit visible as Total 3", next.Total, next.SnapshotID)
+	}
+}
+
+// committedEvent is the identity a committed event keeps for its lifetime.
+type committedEvent struct {
+	ID            int64
+	At            int64
+	Kind, Payload string
+}
+
+func committedEvents(events []core.Event) []committedEvent {
+	out := make([]committedEvent, len(events))
+	for i, event := range events {
+		out[i] = committedEvent{ID: event.ID, At: event.At.UnixNano(), Kind: event.Kind, Payload: string(event.Payload)}
+	}
+	return out
+}
+
+// runCommittedEventIdentity pins that later appends, a repair record that
+// names an earlier event, and repeated reads leave every committed event's
+// ID, time, and place in the order as they were (component-persistence).
+func runCommittedEventIdentity(t *testing.T, x Fixture) {
+	st, ctx := x.Backend, x.Context
+	task := newAggregateTask(t, x)
+	at := seedTime()
+	add := func(kind string, at time.Time) {
+		t.Helper()
+		requireOK(t, st.AppendEvent(ctx, core.Event{TaskID: task.ID, Kind: kind, At: at}))
+	}
+	add("fixture.first", at)
+	add("fixture.second", at.Add(time.Minute))
+	add("fixture.third", at.Add(time.Hour))
+	first := mustEvents(t, ctx, st, task.ID)
+	original := committedEvents(first)
+	if len(first) < 3 || first[len(first)-2].Kind != "fixture.second" {
+		t.Fatalf("fixture events are missing or out of order: %+v", original)
+	}
+	repaired := first[len(first)-2].ID
+
+	// The backdated event lands between two committed ones.
+	add("fixture.later", at.Add(2*time.Hour))
+	add("fixture.backdated", at.Add(30*time.Second))
+	requireOK(t, st.AppendEvent(ctx, core.Event{TaskID: task.ID, Kind: "dispatch.reconciled", At: at.Add(3 * time.Hour), Payload: core.JSONPayload(map[string]any{"repairs_event_id": repaired})}))
+
+	var reread []committedEvent
+	for _, read := range []string{"read after the repair", "repeated read"} {
+		current := committedEvents(mustEvents(t, ctx, st, task.ID))
+		added := map[string]int{"fixture.later": 0, "fixture.backdated": 0, "dispatch.reconciled": 0}
+		kept := make([]committedEvent, 0, len(current))
+		for _, event := range current {
+			if _, isNew := added[event.Kind]; isNew {
+				added[event.Kind]++
+				continue
+			}
+			kept = append(kept, event)
+		}
+		for kind, count := range added {
+			if count != 1 {
+				t.Fatalf("%s returned %s %d times, want once", read, kind, count)
+			}
+		}
+		if !slices.Equal(kept, original) {
+			t.Fatalf("%s changed a committed event's ID, time, or order:\n got %+v\nwant %+v", read, kept, original)
+		}
+		if reread != nil && !slices.Equal(current, reread) {
+			t.Fatalf("%s differs from the read before it:\n got %+v\nwant %+v", read, current, reread)
+		}
+		reread = current
 	}
 }
 
