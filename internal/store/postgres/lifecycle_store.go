@@ -90,6 +90,82 @@ func taskStateGuardError(ctx context.Context, q *db.Queries, id, command string,
 	return &core.ErrInvalidTransition{Space: core.TaskLifecycle, From: string(current), Command: command, Allowed: core.TaskTransitionAlternatives(current)}
 }
 
+// dispatchFailureTx reads every dispatch.failed event of the task and returns
+// the first one recorded for jobID. A caller that appends on absence holds the
+// task-operation lock first: this statement then sees every event an earlier
+// holder committed.
+func dispatchFailureTx(ctx context.Context, tx pgx.Tx, taskID, jobID string) (store.DispatchFailure, bool, error) {
+	rows, err := tx.Query(ctx, `SELECT e.id, e.payload_json, e.at FROM events e JOIN tasks t ON t.id = e.task_id
+WHERE e.task_id = $1 AND t.workspace_id = $2 AND e.kind = $3`, taskID, workspace(ctx), store.DispatchFailedEventKind)
+	if err != nil {
+		return store.DispatchFailure{}, false, err
+	}
+	defer rows.Close()
+	var events []core.Event
+	for rows.Next() {
+		event := core.Event{TaskID: taskID, Kind: store.DispatchFailedEventKind}
+		var payload []byte
+		if err := rows.Scan(&event.ID, &payload, &event.At); err != nil {
+			return store.DispatchFailure{}, false, err
+		}
+		event.Payload = payload
+		events = append(events, event)
+	}
+	if err := rows.Err(); err != nil {
+		return store.DispatchFailure{}, false, err
+	}
+	failure, found := store.FirstDispatchFailure(events, jobID)
+	return failure, found, nil
+}
+
+// lockedDispatchFailureTx takes the task-operation lock, checks that the task
+// exists, and reads the failure recorded for jobID.
+func lockedDispatchFailureTx(ctx context.Context, tx pgx.Tx, q *db.Queries, taskID, jobID string) (store.DispatchFailure, bool, error) {
+	if err := lockTaskOperationTx(ctx, tx, workspace(ctx), taskID); err != nil {
+		return store.DispatchFailure{}, false, err
+	}
+	if _, err := q.GetTask(ctx, db.GetTaskParams{ID: taskID, WorkspaceID: workspace(ctx)}); err != nil {
+		return store.DispatchFailure{}, false, notFound(err, "task %s", taskID)
+	}
+	return dispatchFailureTx(ctx, tx, taskID, jobID)
+}
+
+func (s *Store) GetDispatchFailure(ctx context.Context, taskID, jobID string) (failure store.DispatchFailure, found bool, err error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "GetDispatchFailure")
+	err = s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
+		var readErr error
+		failure, found, readErr = lockedDispatchFailureTx(ctx, tx, q, taskID, jobID)
+		return readErr
+	})
+	if err != nil {
+		return store.DispatchFailure{}, false, err
+	}
+	return failure, found, nil
+}
+
+func (s *Store) RecordDispatchFailure(ctx context.Context, taskID string, failure store.DispatchFailure) (store.DispatchFailure, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "RecordDispatchFailure")
+	if err := failure.Validate(); err != nil {
+		return store.DispatchFailure{}, err
+	}
+	recorded := failure
+	err := s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
+		existing, found, err := lockedDispatchFailureTx(ctx, tx, q, taskID, failure.JobID)
+		if err != nil {
+			return err
+		}
+		if found {
+			recorded = existing
+			return nil
+		}
+		return insertEvent(ctx, q, failure.Event(taskID))
+	})
+	if err != nil {
+		return store.DispatchFailure{}, err
+	}
+	return recorded, nil
+}
+
 // applyTaskCommandTx applies one lifecycle command inside a transaction that
 // already holds the task-operation lock (component-task-lifecycle).
 func (s *Store) applyTaskCommandTx(ctx context.Context, tx pgx.Tx, q *db.Queries, id string, command taskops.Command) (core.Task, error) {
@@ -227,6 +303,20 @@ func (s *Store) applyTaskCommandTx(ctx context.Context, tx pgx.Tx, q *db.Queries
 				return err
 			}
 		}
+		// The failure that parks the task precedes its state change
+		// (component-durable-queue rule 9).
+		failed, failureDue, err := store.CommandDispatchFailure(id, command, func(jobID string) (bool, error) {
+			_, exists, readErr := dispatchFailureTx(ctx, tx, id, jobID)
+			return exists, readErr
+		})
+		if err != nil {
+			return err
+		}
+		if failureDue {
+			if err := insertEvent(ctx, q, failed); err != nil {
+				return err
+			}
+		}
 		if err := insertEvent(ctx, q, core.Event{TaskID: id, Kind: "task.state_changed", Payload: core.JSONPayload(map[string]any{"from": before.State, "to": state, "command": command.Kind})}); err != nil {
 			return err
 		}
@@ -258,10 +348,8 @@ func (s *Store) applyTaskCommandTx(ctx context.Context, tx pgx.Tx, q *db.Queries
 				return err
 			}
 		}
-		if command.FailureMessage != "" {
-			if err := insertEvent(ctx, q, core.Event{TaskID: id, Kind: "dispatch.failed", Payload: core.JSONPayload(map[string]any{
-				"attempt": command.Attempt, "max_attempts": command.MaxAttempts, "error": command.FailureMessage,
-			})}); err != nil {
+		if command.FailureMessage != "" && command.Kind != core.TaskDispatchFailFinal {
+			if err := insertEvent(ctx, q, store.UnkeyedDispatchFailedEvent(id, command)); err != nil {
 				return err
 			}
 		}

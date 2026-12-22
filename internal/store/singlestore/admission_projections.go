@@ -422,7 +422,7 @@ func (s *Store) ReconcileQueuedTasks(ctx context.Context) (int, error) {
 			return n, err
 		}
 		if discarded {
-			_, err = taskops.New(s).Perform(ctx, t.ID, taskops.Command{Kind: core.TaskDispatchFailFinal, RecoveryStage: t.NextStage, ProjectStages: true, FailureMessage: "the queue discarded the dispatch job after its final attempt", Attempt: job.Attempt, MaxAttempts: job.MaxAttempts})
+			_, err = taskops.New(s).Perform(ctx, t.ID, taskops.Command{Kind: core.TaskDispatchFailFinal, RecoveryStage: t.NextStage, ProjectStages: true, FailureMessage: "the queue discarded the dispatch job after its final attempt", Attempt: job.Attempt, MaxAttempts: job.MaxAttempts, FailureJobID: job.ID()})
 			if err != nil {
 				return n, err
 			}

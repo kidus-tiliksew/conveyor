@@ -2,8 +2,10 @@ package dispatch
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -24,37 +26,60 @@ import (
 
 const rescueReason = "rescued: claim exceeded 1h0m0s"
 
-func requireFailFinal(t *testing.T, st store.Store, ctx context.Context, taskID string, wantBounce bool) {
+// finalFailureSteps lists a task's dispatch.failed events, with their whole
+// evidence, and its state changes, by command, in event order.
+func finalFailureSteps(t *testing.T, st store.Store, ctx context.Context, taskID string) []string {
+	t.Helper()
+	events, err := st.ListEvents(ctx, taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var steps []string
+	for _, event := range events {
+		var payload struct {
+			store.DispatchFailure
+			Command string `json:"command"`
+		}
+		if event.Kind != "dispatch.failed" && event.Kind != "task.state_changed" {
+			continue
+		}
+		if err := json.Unmarshal(event.Payload, &payload); err != nil {
+			t.Fatal(err)
+		}
+		if event.Kind == "dispatch.failed" {
+			steps = append(steps, failedStep(payload.JobID, payload.Attempt, payload.Error))
+			continue
+		}
+		steps = append(steps, payload.Command)
+	}
+	return steps
+}
+
+func failedStep(jobID string, attempt int, message string) string {
+	return fmt.Sprintf("dispatch.failed %s attempt %d: %s", jobID, attempt, message)
+}
+
+func requireSteps(t *testing.T, st store.Store, ctx context.Context, taskID string, want ...string) {
+	t.Helper()
+	if got := finalFailureSteps(t, st, ctx, taskID); !slices.Equal(got, want) {
+		t.Fatalf("steps=%q, want %q", got, want)
+	}
+}
+
+// requireFailFinal requires a parked task whose job recorded message once,
+// before stage.bounce, when the task was running, and dispatch.fail_final
+// (component-durable-queue rule 9).
+func requireFailFinal(t *testing.T, st store.Store, ctx context.Context, taskID, jobID, message string, wantBounce bool) {
 	t.Helper()
 	task, err := st.GetTask(ctx, taskID)
 	if err != nil || task.State != core.TaskParked || task.RecoveryStage != core.StageImplement {
 		t.Fatalf("task=%+v err=%v", task, err)
 	}
-	events, err := st.ListEvents(ctx, taskID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var failed, bounced, final int
-	for _, event := range events {
-		switch {
-		case event.Kind == "dispatch.failed":
-			failed++
-			if !strings.Contains(string(event.Payload), rescueReason) {
-				t.Fatalf("dispatch.failed payload=%s", event.Payload)
-			}
-		case event.Kind == "task.state_changed" && strings.Contains(string(event.Payload), `"command":"stage.bounce"`):
-			bounced++
-		case event.Kind == "task.state_changed" && strings.Contains(string(event.Payload), `"command":"dispatch.fail_final"`):
-			final++
-		}
-	}
-	wantBounces := 0
+	want := []string{failedStep(jobID, queue.DispatchTaskMaxAttempts, message)}
 	if wantBounce {
-		wantBounces = 1
+		want = append(want, string(core.TaskStageBounce))
 	}
-	if failed != 1 || bounced != wantBounces || final != 1 {
-		t.Fatalf("dispatch.failed=%d stage.bounce=%d dispatch.fail_final=%d, want 1/%d/1", failed, bounced, final, wantBounces)
-	}
+	requireSteps(t, st, ctx, taskID, append(want, string(core.TaskDispatchFailFinal))...)
 }
 
 // A dispatch_task job that rescue discards reaches the final-attempt stop of
@@ -81,11 +106,11 @@ func TestDiscardedDispatchJobParksTheTask(t *testing.T) {
 			if err := worker.Discarded(ctx, job, rescueReason); err != nil {
 				t.Fatal(err)
 			}
-			requireFailFinal(t, st, ctx, taskID, tc.state == core.TaskRunning)
+			requireFailFinal(t, st, ctx, taskID, job.ID, rescueReason, tc.state == core.TaskRunning)
 			if err := worker.Discarded(ctx, job, rescueReason); err != nil {
 				t.Fatalf("repeat: %v", err)
 			}
-			requireFailFinal(t, st, ctx, taskID, tc.state == core.TaskRunning)
+			requireFailFinal(t, st, ctx, taskID, job.ID, rescueReason, tc.state == core.TaskRunning)
 		})
 	}
 }
@@ -267,6 +292,11 @@ type flakyStore struct {
 	getTask, updateReview, updateIssue atomic.Int32
 	failCommand                        core.TaskCommand
 	commandFailures                    atomic.Int32
+	// recordFailures fails RecordDispatchFailure, and lookupFailures fails
+	// GetDispatchFailure. commitFailed commits a failed command or record
+	// first, as a lost reply does.
+	recordFailures, lookupFailures atomic.Int32
+	commitFailed                   bool
 }
 
 var errStoreOutage = errors.New("store unavailable")
@@ -294,9 +324,33 @@ func (s *flakyStore) UpdateGitHubLifecycle(ctx context.Context, lifecycle core.G
 
 func (s *flakyStore) ApplyTaskCommand(ctx context.Context, lease taskops.TaskLease, id string, cmd taskops.Command) (core.Task, error) {
 	if cmd.Kind == s.failCommand && s.commandFailures.Add(-1) >= 0 {
+		if s.commitFailed {
+			if _, err := s.Store.ApplyTaskCommand(ctx, lease, id, cmd); err != nil {
+				return core.Task{}, err
+			}
+		}
 		return core.Task{}, errStoreOutage
 	}
 	return s.Store.ApplyTaskCommand(ctx, lease, id, cmd)
+}
+
+func (s *flakyStore) RecordDispatchFailure(ctx context.Context, taskID string, failure store.DispatchFailure) (store.DispatchFailure, error) {
+	if s.recordFailures.Add(-1) >= 0 {
+		if s.commitFailed {
+			if _, err := s.Store.RecordDispatchFailure(ctx, taskID, failure); err != nil {
+				return store.DispatchFailure{}, err
+			}
+		}
+		return store.DispatchFailure{}, errStoreOutage
+	}
+	return s.Store.RecordDispatchFailure(ctx, taskID, failure)
+}
+
+func (s *flakyStore) GetDispatchFailure(ctx context.Context, taskID, jobID string) (store.DispatchFailure, bool, error) {
+	if s.lookupFailures.Add(-1) >= 0 {
+		return store.DispatchFailure{}, false, errStoreOutage
+	}
+	return s.Store.GetDispatchFailure(ctx, taskID, jobID)
 }
 
 // stuckJobLog holds one job claimed by a dead worker on its last attempt.
@@ -485,45 +539,173 @@ func TestDiscardedPublicationRecoversFromAStoreFailureWithoutANotice(t *testing.
 	})
 }
 
-// A retry after any failed step applies each final transition and the
-// dispatch.failed evidence once, including when the handler's own last attempt
-// failed before the discard handler ran.
+// A retry after any failed step records the failure and applies each final
+// transition once, in order, and keeps the original error when the retry has
+// another reason. The retry is the discard handler or a second run of the last
+// attempt, which dispatches nothing again (component-durable-queue rule 9).
 func TestDispatchFinalStepsApplyOnceAcrossRetries(t *testing.T) {
 	t.Parallel()
+	const original, jobID = "provider refused the dispatch", "job/dispatch_task:final@1"
+	failed := failedStep(jobID, queue.DispatchTaskMaxAttempts, original)
+	bounce, park := string(core.TaskStageBounce), string(core.TaskDispatchFailFinal)
+	discard := func(w *dispatchTaskWorker, ctx context.Context, job queue.Job) error {
+		return w.Discarded(ctx, job, original)
+	}
+	work := func(w *dispatchTaskWorker, ctx context.Context, job queue.Job) error { return w.Work(ctx, job) }
 	for _, tc := range []struct {
 		name    string
-		command core.TaskCommand
+		command core.TaskCommand // Empty fails the record.
+		lost    bool
 		first   func(*dispatchTaskWorker, context.Context, queue.Job) error
+		prefix  []string
 	}{
-		{"DiscardBounceFails", core.TaskStageBounce, func(w *dispatchTaskWorker, ctx context.Context, job queue.Job) error {
-			return w.Discarded(ctx, job, rescueReason)
-		}},
-		{"DiscardParkFails", core.TaskDispatchFailFinal, func(w *dispatchTaskWorker, ctx context.Context, job queue.Job) error {
-			return w.Discarded(ctx, job, rescueReason)
-		}},
-		{"LastAttemptParkFails", core.TaskDispatchFailFinal, func(w *dispatchTaskWorker, ctx context.Context, job queue.Job) error {
-			return w.handleFailure(ctx, job, errors.New(rescueReason))
-		}},
+		{"DiscardBounceFails", core.TaskStageBounce, false, discard, []string{failed}},
+		{"DiscardParkFails", core.TaskDispatchFailFinal, false, discard, []string{failed, bounce}},
+		{"DiscardParkReplyLost", core.TaskDispatchFailFinal, true, discard, []string{failed, bounce, park}},
+		{"LastAttemptRecordReplyLost", "", true, work, []string{failed}},
+		{"LastAttemptBounceFails", core.TaskStageBounce, false, work, []string{failed}},
+		{"LastAttemptBounceReplyLost", core.TaskStageBounce, true, work, []string{failed, bounce}},
+		{"LastAttemptParkFails", core.TaskDispatchFailFinal, false, work, []string{failed, bounce}},
+		{"LastAttemptParkReplyLost", core.TaskDispatchFailFinal, true, work, []string{failed, bounce, park}},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			ctx, inner, worker, taskID := dispatchFailureFixture(t, false)
-			st := &flakyStore{Store: inner, failCommand: tc.command}
-			st.commandFailures.Store(1)
-			worker.dispatcher.Store = st
-			job := dispatchTaskJob(taskID, queue.DispatchTaskMaxAttempts, queue.DispatchTaskMaxAttempts)
-			if err := tc.first(worker, ctx, job); !errors.Is(err, errStoreOutage) {
-				t.Fatalf("first err=%v", err)
-			}
-			if err := worker.Discarded(ctx, job, rescueReason); err != nil {
-				t.Fatal(err)
-			}
-			if err := worker.Discarded(ctx, job, rescueReason); err != nil {
-				t.Fatalf("repeat: %v", err)
-			}
-			requireFailFinal(t, inner, ctx, taskID, true)
-		})
+		for _, replay := range []string{"Discard", "Work"} {
+			t.Run(tc.name+"Then"+replay, func(t *testing.T) {
+				t.Parallel()
+				ctx, inner, worker, taskID := dispatchFailureFixture(t, false)
+				st := &flakyStore{Store: inner, failCommand: tc.command, commitFailed: tc.lost}
+				if tc.command == "" {
+					st.recordFailures.Store(1)
+				} else {
+					st.commandFailures.Store(1)
+				}
+				runs := failingDispatch(worker, st, original)
+				job := dispatchTaskJob(taskID, queue.DispatchTaskMaxAttempts, queue.DispatchTaskMaxAttempts)
+				job.ID = jobID
+				if err := tc.first(worker, ctx, job); !errors.Is(err, errStoreOutage) {
+					t.Fatalf("first err=%v", err)
+				}
+				requireSteps(t, inner, ctx, taskID, tc.prefix...)
+				dispatched := runs.Load()
+				if replay == "Work" {
+					if err := worker.Work(ctx, job); err == nil || err.Error() != original {
+						t.Fatalf("replayed attempt err=%v, want the recorded error", err)
+					}
+				}
+				for range 2 {
+					if err := worker.Discarded(ctx, job, rescueReason); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if runs.Load() != dispatched {
+					t.Fatalf("the replay dispatched the task again: %d runs, then %d", dispatched, runs.Load())
+				}
+				requireFailFinal(t, inner, ctx, taskID, job.ID, original, true)
+			})
+		}
 	}
+}
+
+// failingDispatch makes every dispatch of the worker fail with message over st,
+// and counts them.
+func failingDispatch(worker *dispatchTaskWorker, st store.Store, message string) *atomic.Int32 {
+	runs := &atomic.Int32{}
+	worker.dispatcher.Store, worker.shutdown = st, &ShutdownMarker{}
+	worker.dispatcher.ConfigProvider = func(context.Context) (*config.Config, error) {
+		runs.Add(1)
+		return nil, errors.New(message)
+	}
+	return runs
+}
+
+// When nothing recorded the failure before the store failed, the last attempt
+// returns the dispatch error as its text, which the queue hands to the discard
+// handler, so the first record still names the original error.
+func TestDispatchFinalFailureKeepsTheDispatchErrorText(t *testing.T) {
+	t.Parallel()
+	ctx, inner, worker, taskID := dispatchFailureFixture(t, false)
+	st := &flakyStore{Store: inner}
+	st.recordFailures.Store(1)
+	failingDispatch(worker, st, "provider refused the dispatch")
+	job := dispatchTaskJob(taskID, queue.DispatchTaskMaxAttempts, queue.DispatchTaskMaxAttempts)
+	err := worker.Work(ctx, job)
+	if !errors.Is(err, errStoreOutage) || err.Error() != "provider refused the dispatch" {
+		t.Fatalf("last attempt err=%v", err)
+	}
+	requireSteps(t, inner, ctx, taskID)
+	if err = worker.Discarded(ctx, job, err.Error()); err != nil {
+		t.Fatal(err)
+	}
+	requireFailFinal(t, inner, ctx, taskID, job.ID, "provider refused the dispatch", true)
+}
+
+// A last attempt that cannot read whether its failure is recorded neither
+// dispatches nor moves the task, and a daemon shutdown hands the attempt back.
+func TestDispatchFinalReplayStopsOnAFailedLookup(t *testing.T) {
+	t.Parallel()
+	ctx, inner, worker, taskID := dispatchFailureFixture(t, false)
+	st := &flakyStore{Store: inner}
+	st.lookupFailures.Store(1)
+	runs := failingDispatch(worker, st, "unused")
+	job := dispatchTaskJob(taskID, queue.DispatchTaskMaxAttempts, queue.DispatchTaskMaxAttempts)
+	if err := worker.Work(ctx, job); !errors.Is(err, errStoreOutage) || runs.Load() != 0 {
+		t.Fatalf("err=%v dispatches=%d", err, runs.Load())
+	}
+	worker.dispatcher.Store = cancelledLookupStore{inner}
+	worker.shutdown.Mark()
+	var snooze *queue.SnoozeError
+	if err := worker.Work(ctx, job); !errors.As(err, &snooze) || runs.Load() != 0 {
+		t.Fatalf("shutdown err=%v dispatches=%d, want a snooze", err, runs.Load())
+	}
+	requireSteps(t, inner, ctx, taskID)
+}
+
+type cancelledLookupStore struct{ store.Store }
+
+func (cancelledLookupStore) GetDispatchFailure(context.Context, string, string) (store.DispatchFailure, bool, error) {
+	return store.DispatchFailure{}, false, context.Canceled
+}
+
+// A task recovered after its job's last failure can exhaust the next job at the
+// same attempt number. Each job records its own failure.
+func TestDispatchFinalFailureIsRecordedForEachGeneration(t *testing.T) {
+	t.Parallel()
+	ctx, st, worker, taskID := dispatchFailureFixture(t, false)
+	exhaust := func(jobID, message string) {
+		t.Helper()
+		failingDispatch(worker, st, message)
+		job := dispatchTaskJob(taskID, queue.DispatchTaskMaxAttempts, queue.DispatchTaskMaxAttempts)
+		job.ID = jobID
+		if err := worker.Work(ctx, job); err == nil || err.Error() != message {
+			t.Fatalf("last attempt err=%v", err)
+		}
+		if err := worker.Discarded(ctx, job, rescueReason); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exhaust("job@1", "first")
+	if _, err := taskops.New(st).Perform(ctx, taskID, taskops.Command{Kind: core.TaskRecover, NextStage: core.StageImplement, ProjectStages: true}); err != nil {
+		t.Fatal(err)
+	}
+	exhaust("job@2", "second")
+	requireSteps(t, st, ctx, taskID,
+		failedStep("job@1", queue.DispatchTaskMaxAttempts, "first"), string(core.TaskStageBounce), string(core.TaskDispatchFailFinal),
+		string(core.TaskRecover),
+		failedStep("job@2", queue.DispatchTaskMaxAttempts, "second"), string(core.TaskDispatchFailFinal))
+}
+
+// A task another command already moved on keeps its history: the last attempt
+// records no failure for it.
+func TestDispatchFinalFailureLeavesAMovedTaskAlone(t *testing.T) {
+	t.Parallel()
+	ctx, st, worker, taskID := dispatchFailureFixture(t, false)
+	if _, err := taskops.New(st).Perform(ctx, taskID, taskops.Command{Kind: core.TaskCancel}); err != nil {
+		t.Fatal(err)
+	}
+	wantErr := errors.New("provider refused the dispatch")
+	if err := worker.handleFailure(ctx, dispatchTaskJob(taskID, queue.DispatchTaskMaxAttempts, queue.DispatchTaskMaxAttempts), wantErr); !errors.Is(err, wantErr) {
+		t.Fatalf("err=%v", err)
+	}
+	requireSteps(t, st, ctx, taskID, string(core.TaskCancel))
 }
 
 // A task that no longer exists has nothing to finalize, so a retry ends.

@@ -309,28 +309,23 @@ func TestDispatchGenuineFailureStillRequeues(t *testing.T) {
 	}
 }
 
+// The last attempt records its failure, returns the running task to the queue,
+// and parks it, in that order (component-durable-queue rule 9).
 func TestDispatchFinalRunningFailureParksWithFailFinal(t *testing.T) {
 	t.Parallel()
 	ctx, st, worker, taskID := dispatchFailureFixture(t, false)
 	wantErr := errors.New("database unavailable")
+	job := dispatchTaskJob(taskID, queue.DispatchTaskMaxAttempts, queue.DispatchTaskMaxAttempts)
+	job.ID = "job/dispatch_task:" + taskID + "@3"
 
-	if err := worker.handleFailure(ctx, dispatchTaskJob(taskID, queue.DispatchTaskMaxAttempts, queue.DispatchTaskMaxAttempts), wantErr); !errors.Is(err, wantErr) {
+	if err := worker.handleFailure(ctx, job, wantErr); !errors.Is(err, wantErr) {
 		t.Fatalf("failure error = %v, want %v", err, wantErr)
 	}
-	current, err := st.GetTask(ctx, taskID)
-	if err != nil || current.State != core.TaskParked || current.RecoveryStage != core.StageImplement {
-		t.Fatalf("task=%+v err=%v", current, err)
+	requireFailFinal(t, st, ctx, taskID, job.ID, "database unavailable", true)
+	recorded, found, err := st.GetDispatchFailure(ctx, taskID, job.ID)
+	if want := (store.DispatchFailure{JobID: job.ID, Attempt: job.Attempt, MaxAttempts: job.MaxAttempts, Error: "database unavailable"}); err != nil || !found || recorded != want {
+		t.Fatalf("recorded failure=%+v found=%t err=%v, want %+v", recorded, found, err, want)
 	}
-	events, err := st.ListEvents(ctx, taskID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, event := range events {
-		if event.Kind == "task.state_changed" && strings.Contains(string(event.Payload), `"command":"dispatch.fail_final"`) {
-			return
-		}
-	}
-	t.Fatal("final dispatch failure did not record dispatch.fail_final")
 }
 
 func TestDispatchRetryDelayTableMatchesSpec(t *testing.T) {

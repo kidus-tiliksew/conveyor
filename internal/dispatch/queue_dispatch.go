@@ -32,6 +32,11 @@ func (w *dispatchTaskWorker) Work(ctx context.Context, job queue.Job) error {
 	if settled, outcome := w.checkReadOutcome(ctx, job, args.TaskID); settled {
 		return outcome
 	}
+	if job.Attempt >= job.MaxAttempts {
+		if resumed, outcome := w.resumeFinalFailure(ctx, job, args.TaskID); resumed {
+			return outcome
+		}
+	}
 	err = w.dispatcher.runTask(ctx, args.TaskID)
 	if err == nil {
 		// An in-process review may have just approved the task and found the
@@ -107,6 +112,67 @@ func (w *dispatchTaskWorker) checkReadOutcome(ctx context.Context, job queue.Job
 	return checkReadRowApplies(current), nil
 }
 
+// resumeFinalFailure finishes a last attempt whose failure this job already
+// recorded, instead of dispatching the task again, and reports whether it
+// settled the attempt. The outcome is the recorded error, so the queue still
+// discards the job. A read that fails also settles the attempt: the task moves
+// only on known history (component-durable-queue rule 9).
+func (w *dispatchTaskWorker) resumeFinalFailure(ctx context.Context, job queue.Job, taskID string) (bool, error) {
+	recorded, found, err := w.dispatcher.Store.GetDispatchFailure(ctx, taskID, job.ID)
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		return false, nil // The dispatch itself reports a missing task.
+	case err != nil && w.shutdown.Stopping() && errors.Is(err, context.Canceled):
+		log.Printf("[task %s] queue job %s interrupted by daemon shutdown; preserving attempt %d", taskID, job.ID, job.Attempt)
+		return true, queue.Snooze(shutdownRetryDelay)
+	case err != nil:
+		return true, fmt.Errorf("read recorded dispatch failure: %w", err)
+	case !found:
+		return false, nil
+	}
+	original := errors.New(recorded.Error)
+	open, err := w.finalFailureOpen(ctx, taskID)
+	if err == nil && open {
+		err = w.parkAfterFinalAttempt(ctx, taskID, job, original)
+	}
+	if err != nil {
+		return true, w.unfinishedFinalFailure(taskID, original, err)
+	}
+	return true, original
+}
+
+// finalFailureOpen reports whether a dispatch job's final failure still has a
+// task to stop: a queued or running one that is no blueprint anchor and that
+// no work order holds.
+func (w *dispatchTaskWorker) finalFailureOpen(ctx context.Context, taskID string) (bool, error) {
+	task, err := w.dispatcher.Store.GetTask(ctx, taskID)
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if task.State != core.TaskQueued && task.State != core.TaskRunning || isBlueprintAnchor(task) {
+		return false, nil
+	}
+	_, active, err := w.dispatcher.activeWorkOrder(ctx, task.ID, task.NextStage, "")
+	return err == nil && !active, err
+}
+
+// finalFailureError is a last attempt whose stop did not finish. It reads as
+// the dispatch error alone, because the queue passes the text to the discard
+// handler, which records it when no failure is recorded yet. The write error
+// stays reachable through errors.Is.
+type finalFailureError struct{ dispatch, cause error }
+
+func (e *finalFailureError) Error() string   { return e.dispatch.Error() }
+func (e *finalFailureError) Unwrap() []error { return []error{e.dispatch, e.cause} }
+
+func (w *dispatchTaskWorker) unfinishedFinalFailure(taskID string, dispatchErr, cause error) error {
+	log.Printf("[task %s] %v", taskID, cause)
+	return &finalFailureError{dispatch: dispatchErr, cause: cause}
+}
+
 func (w *dispatchTaskWorker) handleFailure(ctx context.Context, job queue.Job, err error) error {
 	args, decodeErr := queue.DecodeArgs[queue.DispatchTaskArgs](job)
 	if decodeErr != nil {
@@ -125,7 +191,7 @@ func (w *dispatchTaskWorker) handleFailure(ctx context.Context, job queue.Job, e
 	}
 	if job.Attempt >= job.MaxAttempts {
 		if stateErr := w.parkAfterFinalAttempt(ctx, args.TaskID, job, err); stateErr != nil {
-			return stateErr
+			return w.unfinishedFinalFailure(args.TaskID, err, stateErr)
 		}
 		return err
 	}
@@ -156,13 +222,30 @@ func (w *dispatchTaskWorker) handleFailure(ctx context.Context, job queue.Job, e
 	return err
 }
 
-// parkAfterFinalAttempt applies the final-attempt row of the dispatch outcome
-// table. A running task takes stage.bounce, then dispatch.fail_final parks the
-// task and records dispatch.failed in the same transaction, so a retry after
-// any failed step applies each transition and that evidence once
-// (component-durable-queue, Handlers; req-task-lifecycle-and-queue AC-6.2).
+// parkAfterFinalAttempt stops a queued or running task after its dispatch
+// job's last attempt. It records dispatch.failed once for the job, returns a
+// running task to the queue with stage.bounce, then parks the task with
+// dispatch.fail_final. A retry after any failed step finds the recorded
+// failure, keeps its error, and applies only the steps the task's state still
+// needs (component-durable-queue rule 9).
 func (w *dispatchTaskWorker) parkAfterFinalAttempt(ctx context.Context, taskID string, job queue.Job, err error) error {
 	task, taskErr := w.dispatcher.Store.GetTask(ctx, taskID)
+	if taskErr != nil {
+		return fmt.Errorf("dispatch failed: %v; load task before the final failure: %w", err, taskErr)
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return fmt.Errorf("dispatch failed: %v; before the final failure: %w", err, ctxErr)
+	}
+	if task.State != core.TaskQueued && task.State != core.TaskRunning {
+		return nil // Another command already moved the task on.
+	}
+	recorded, recordErr := w.dispatcher.Store.RecordDispatchFailure(ctx, taskID, store.DispatchFailure{
+		JobID: job.ID, Attempt: job.Attempt, MaxAttempts: job.MaxAttempts, Error: err.Error(),
+	})
+	if recordErr != nil {
+		return fmt.Errorf("dispatch failed: %v; record the final failure: %w", err, recordErr)
+	}
+	task, taskErr = w.dispatcher.Store.GetTask(ctx, taskID)
 	if taskErr != nil {
 		return fmt.Errorf("dispatch failed: %v; load recovery transition: %w", err, taskErr)
 	}
@@ -170,20 +253,21 @@ func (w *dispatchTaskWorker) parkAfterFinalAttempt(ctx context.Context, taskID s
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return fmt.Errorf("dispatch failed: %v; before final dispatch transitions: %w", err, ctxErr)
 	}
-	if task.State == core.TaskRunning {
-		// Return the failed stage to queued before applying T13. This preserves
-		// the canonical queued -> parked edge and records dispatch.fail_final
-		// for operator visibility (component-durable-queue).
+	switch task.State {
+	case core.TaskRunning:
 		if _, stateErr := taskops.New(w.dispatcher.Store).Perform(ctx, taskID, taskops.Command{Kind: core.TaskStageBounce, NextStage: recoveryStage, ProjectStages: true}); stateErr != nil {
 			return fmt.Errorf("dispatch failed: %v; requeue before final dispatch failure: %w", err, stateErr)
 		}
+	case core.TaskQueued:
+	default:
+		return nil
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return fmt.Errorf("dispatch failed: %v; before final dispatch failure: %w", err, ctxErr)
 	}
 	if _, stateErr := taskops.New(w.dispatcher.Store).Perform(ctx, taskID, taskops.Command{
 		Kind: core.TaskDispatchFailFinal, RecoveryStage: recoveryStage, ProjectStages: true,
-		FailureMessage: err.Error(), Attempt: job.Attempt, MaxAttempts: job.MaxAttempts,
+		FailureMessage: recorded.Error, Attempt: recorded.Attempt, MaxAttempts: recorded.MaxAttempts, FailureJobID: recorded.JobID,
 	}); stateErr != nil {
 		return fmt.Errorf("dispatch failed: %v; park after final dispatch attempt: %w", err, stateErr)
 	}
@@ -217,20 +301,9 @@ func (w *dispatchTaskWorker) Discarded(ctx context.Context, job queue.Job, reaso
 	}
 	ctx = store.WithActor(ctx, store.SystemActor(fmt.Sprintf("queue:%s", job.ID)))
 	ctx = store.WithWorkspace(ctx, job.WorkspaceID)
-	task, err := w.dispatcher.Store.GetTask(ctx, args.TaskID)
-	if errors.Is(err, store.ErrNotFound) {
-		return nil
-	}
-	if err != nil {
+	open, err := w.finalFailureOpen(ctx, args.TaskID)
+	if err != nil || !open {
 		return err
-	}
-	if task.State != core.TaskQueued && task.State != core.TaskRunning || isBlueprintAnchor(task) {
-		return nil
-	}
-	if _, active, activeErr := w.dispatcher.activeWorkOrder(ctx, task.ID, task.NextStage, ""); activeErr != nil {
-		return activeErr
-	} else if active {
-		return nil
 	}
 	return w.parkAfterFinalAttempt(ctx, args.TaskID, job, errors.New(reason))
 }

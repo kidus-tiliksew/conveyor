@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/kidus-tiliksew/conveyor/internal/changes"
+	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/eventlog"
 	"github.com/kidus-tiliksew/conveyor/internal/eventlog/jobindex"
@@ -22,6 +23,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/queue/logqueue"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	storepg "github.com/kidus-tiliksew/conveyor/internal/store/postgres"
+	"github.com/kidus-tiliksew/conveyor/internal/testsupport/dispatchfailurefixture"
 )
 
 // TestLogQueueShutdownInterruptionPreservesAttemptIntegration: the
@@ -207,6 +209,22 @@ func TestDiscardFinalizationRecoversOnPostgresIntegration(t *testing.T) {
 	if finals != 1 {
 		t.Fatalf("dispatch.fail_final transitions=%d", finals)
 	}
+}
+
+// TestDispatchFinalFailureIntegration runs the final dispatch failure table on
+// PostgreSQL. The SingleStore run is a subtest of
+// TestConveyordDurableStartupIntegration (component-durable-queue rule 9).
+func TestDispatchFinalFailureIntegration(t *testing.T) {
+	st, err := storepg.Open(store.WithActor(t.Context(), store.SystemActor()), dispatchIntegrationDatabaseURL(t))
+	if err != nil {
+		t.Fatal("this step returned an error")
+	}
+	defer st.Close()
+	dispatchfailurefixture.Run(t, st, func(st store.Store, cfg func(context.Context) (*config.Config, error)) []queue.Registration {
+		dispatcher := New(st, &config.Config{}, nil)
+		dispatcher.ConfigProvider = cfg
+		return dispatcher.Registrations(&ShutdownMarker{})
+	})
 }
 
 // jobIndexPool opens a pool on schema, or on a fresh schema named after
