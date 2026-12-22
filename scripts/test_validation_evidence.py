@@ -2546,6 +2546,10 @@ if call == 'npm run build':
     time.sleep(0.03)
     (root/'built').touch()
     if os.environ.get('DRIFT'): (root/'internal/httpapi/dashboard/index.html').write_text('drift')
+    if os.environ.get('UNTRACKED'):
+        assets = root/'internal/httpapi/dashboard/assets'
+        assets.mkdir(parents=True, exist_ok=True)
+        (assets/'new.js').write_text('new')
 if name == 'go' and (sys.argv[1] in ['build', 'vet']):
     if os.environ.get('EXPECT_UI'): assert (root/'built').exists(), 'raced dashboard generation'
 '''
@@ -2608,6 +2612,54 @@ if name == 'go' and (sys.argv[1] in ['build', 'vet']):
         self.assertNotEqual(self.make("validate", DRIFT="1").returncode, 0)
         self.assertNotEqual(self.make("test").returncode, 0)
         self.assertNotEqual(self.make("dashboard-fresh").returncode, 0)
+
+    def test_dashboard_fresh_refuses_untracked_output(self):
+        # A rebuild adds no file (component-web-dashboard rule 10), and no
+        # ignore rule can hide one.
+        dashboard = "internal/httpapi/dashboard"
+        new_file = self.root / dashboard / "assets/new.js"
+        diagnostic = f"dashboard-fresh: untracked bundle files:\n{dashboard}/assets/new.js\n"
+        exclude = self.root / ".git/info/exclude"
+        original_exclude = exclude.read_bytes() if exclude.exists() else None
+        for name in ("UNTRACKED", "DRIFT", "FAIL"):
+            self.env.pop(name, None)
+
+        def reset():
+            new_file.unlink(missing_ok=True)
+            if new_file.parent.exists():
+                new_file.parent.rmdir()
+            if original_exclude is None:
+                exclude.unlink(missing_ok=True)
+            else:
+                exclude.write_bytes(original_exclude)
+            run(self.root, "git", "checkout", "HEAD", "--", f"{dashboard}/index.html")
+            for name in ("calls", "installed", "built"):
+                (self.root / name).unlink(missing_ok=True)
+
+        for target, untracked, ignored, refused in (
+            ("ui", True, False, False),
+            ("dashboard-fresh", True, False, True),
+            ("dashboard-fresh", True, True, True),
+            ("dashboard-fresh", False, False, False),
+            ("validate", True, False, True),
+            ("test", True, False, True),
+        ):
+            with self.subTest(target=target, untracked=untracked, ignored=ignored):
+                reset()
+                try:
+                    if ignored:
+                        exclude.parent.mkdir(exist_ok=True)
+                        exclude.write_bytes((original_exclude or b"") + f"\n/{dashboard}/assets/new.js\n".encode())
+                    result = self.make(target, **({"UNTRACKED": "1"} if untracked else {}))
+                    output = result.stdout + result.stderr
+                    self.assertEqual(new_file.exists(), untracked, output)
+                    if refused:
+                        self.assertNotEqual(result.returncode, 0, output)
+                        self.assertIn(diagnostic, output)
+                    else:
+                        self.assertEqual(result.returncode, 0, output)
+                finally:
+                    reset()
 
 
 if __name__ == "__main__":
