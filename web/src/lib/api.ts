@@ -990,20 +990,6 @@ export const mergeReadinessRefusals: Record<string, string> = {
   UNKNOWN: 'Not merged: GitHub cannot confirm the pull request is mergeable right now.',
 }
 
-// The server's STALE answer when a frozen refresh scope of none moved the
-// reviewed head without a review. It is shown as the server sends it, so the
-// card never claims that a review started (req-review-gates-evidence AC-4.7).
-export const staleReviewedHeadUpdated =
-  'The pull request changed. Conveyor updated the reviewed head without another review. Check the merge card again.'
-
-function staleRefusal(parsed: unknown) {
-  if (!parsed || typeof parsed !== 'object') return undefined
-  const envelope = parsed as { error?: unknown; message?: unknown }
-  return envelope.error === staleReviewedHeadUpdated || envelope.message === staleReviewedHeadUpdated
-    ? staleReviewedHeadUpdated
-    : undefined
-}
-
 // TaskRestartError is a failed restart. The message is the decoded API text
 // and never includes the request ID; that stays in requestId for the dialog.
 export class TaskRestartError extends Error {
@@ -1016,11 +1002,10 @@ export class TaskRestartError extends Error {
   }
 }
 
-// The body is decoded once. A structured refusal keeps its code and shows
-// its own message, before any readiness copy (req-refusal-next-step AC-1.1).
-// A legacy refused one-act merge answers 409 {error, readiness}; the readiness
-// it names becomes the sentence shown (DEC-64(3)). Every other refusal keeps
-// the decoded API text.
+// The body is decoded once. A typed refusal keeps its code and shows its own
+// message, before any readiness copy. An untyped body that names a readiness
+// state shows that state's sentence, whatever text it carries (DEC-255(2)).
+// Every other body keeps the decoded API text.
 async function gateMutationError(response: Response) {
   const body = await response.text()
   let parsed: unknown
@@ -1036,9 +1021,7 @@ async function gateMutationError(response: Response) {
   const refusal = structuredRefusal(parsed)
   if (refusal) return new GateMutationError(refusal.message, response.status, readiness, refusal.code)
   const message = readiness
-    ? ((readiness === 'STALE' ? staleRefusal(parsed) : undefined) ??
-      mergeReadinessRefusals[readiness] ??
-      `Not merged: the pull request is ${readiness}.`)
+    ? (mergeReadinessRefusals[readiness] ?? `Not merged: the pull request is ${readiness}.`)
     : apiErrorMessage(body, response.statusText)
   return new GateMutationError(message, response.status, readiness)
 }
