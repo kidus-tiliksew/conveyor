@@ -157,10 +157,11 @@ test('a moved head names the factory review on the card and in the merge refusal
   await serve(page, () => answer)
   await page.goto('/w/demo/tasks/gate-stale/full')
   const status = humanGate(page).locator('[data-merge-status="STALE"]')
+  await expect(status).toBeVisible()
   await expect(status).toHaveText(staleCard)
+  await expect(humanGate(page).getByRole('button', { name: 'Approve only' })).toBeEnabled()
   await expect(page.getByText("Can't merge.")).toHaveCount(0)
   await expect(page.getByText('moved since review')).toHaveCount(0)
-  await expect(humanGate(page).getByRole('button', { name: 'Approve only' })).toBeEnabled()
 
   // The server refuses a merge that was offered at a cached MERGEABLE peek. A
   // typed refusal shows its own message before any readiness copy. An untyped
