@@ -11,8 +11,10 @@
 // reading of the container, and for each declared operation reads again, asks
 // for dispatch, runs the operation as one statement or one transaction, reads
 // again, and signals completion only when both readings match the baseline
-// and the engine acknowledged the work. reconcile only reads: it prints one
-// JSON observation, or exits nonzero with nothing printed when it cannot read.
+// and the engine acknowledged the work. reconcile only reads: it reads the
+// container before and after its query and prints one JSON observation, or
+// exits nonzero with nothing printed when it cannot read or the readings
+// differ.
 package main
 
 import (
@@ -312,7 +314,7 @@ func splitRows(out string) []string {
 	return strings.Split(out, "\n")
 }
 
-// --- container readings (component-verification-runner invariant 40) ---
+// --- container readings (component-verification-runner rule 8) ---
 
 type reading struct {
 	ID      string `json:"Id"`
@@ -350,6 +352,18 @@ func readContainer(ctx context.Context, container string, t target) (reading, er
 		return reading{}, errors.New("the granted container does not publish the granted loopback port")
 	}
 	return got, nil
+}
+
+// unchanged reads the container again and requires the first reading.
+func unchanged(ctx context.Context, container string, t target, first reading) error {
+	now, err := readContainer(ctx, container, t)
+	if err != nil {
+		return err
+	}
+	if !reflect.DeepEqual(now, first) {
+		return errors.New("the granted container changed between two readings")
+	}
+	return nil
 }
 
 func publishes(r reading, t target) bool {
@@ -507,14 +521,7 @@ func (x *exerciseRun) operate(step string) error {
 
 // same reads the container again and requires the baseline reading.
 func (x *exerciseRun) same() error {
-	now, err := readContainer(x.ctx, x.container, x.target)
-	if err != nil {
-		return err
-	}
-	if !reflect.DeepEqual(now, x.baseline) {
-		return errors.New("the granted container changed during the exercise")
-	}
-	return nil
+	return unchanged(x.ctx, x.container, x.target, x.baseline)
 }
 
 func (x *exerciseRun) observe(key string, rows []string) (string, error) {
@@ -617,6 +624,8 @@ func (x *exerciseRun) afterFailedSeed(seedErr error) error {
 
 // reconcile prints whether one step's work is applied for one run. The
 // verifier appends the run ID after the declared argv; nothing here infers it.
+// The query's answer counts only when the container reads the same before and
+// after it, so nothing is printed before the second reading.
 func reconcile(ctx context.Context, step, run string) error {
 	if !runIDPattern.MatchString(run) {
 		return errors.New("a run ID argument is required")
@@ -636,11 +645,12 @@ func reconcile(ctx context.Context, step, run string) error {
 	if !slices.Contains(be.steps(), step) {
 		return fmt.Errorf("step %s is not declared for this engine", step)
 	}
-	if _, err := readContainer(ctx, container, t); err != nil {
+	first, err := readContainer(ctx, container, t)
+	if err != nil {
 		return err
 	}
-	applied, err := be.applied(ctx, step, run)
-	if err != nil {
+	applied, queryErr := be.applied(ctx, step, run)
+	if err := errors.Join(queryErr, unchanged(ctx, container, t, first)); err != nil {
 		return err
 	}
 	observation := "not_applied"
