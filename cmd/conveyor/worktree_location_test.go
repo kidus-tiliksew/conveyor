@@ -1,11 +1,14 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/spf13/cobra"
@@ -220,5 +223,103 @@ func assertResolvedLocalConfig(t *testing.T, command *cobra.Command, flagValue, 
 	}
 	if resolved.Path != wantPath || resolved.Source != wantSource {
 		t.Fatalf("resolved=%+v want path=%q source=%q", resolved, wantPath, wantSource)
+	}
+}
+
+// A location write puts a new file with mode 0600 in place of the old one. The
+// write runs in a process of its own with umask 000, which hides no broad mode
+// and changes no other test (component-git-delivery).
+func TestB96LocationFile(t *testing.T) {
+	const helper = "B96_GIT_LOCATION_FILE"
+	for _, name := range []string{"create", "replace"} {
+		t.Run(name, func(t *testing.T) {
+			if os.Getenv(helper) == name {
+				b96GitWriteLocationFile(t, name == "replace")
+				return
+			}
+			executable, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), b96GitWait)
+			defer cancel()
+			child := exec.CommandContext(ctx, executable, "-test.v", "-test.count=1", "-test.run=^TestB96LocationFile$/^"+name+"$")
+			child.Env = append(os.Environ(), helper+"="+name)
+			output, err := child.CombinedOutput()
+			if err != nil || !strings.Contains(string(output), "--- PASS: TestB96LocationFile/"+name+" ") {
+				t.Fatalf("location write in its own process: %v\n%s", err, output)
+			}
+		})
+	}
+}
+
+func b96GitWriteLocationFile(t *testing.T, replace bool) {
+	t.Helper()
+	syscall.Umask(0)
+	directory := t.TempDir()
+	t.Setenv("HOME", directory)
+	stat := func(path string) os.FileInfo {
+		t.Helper()
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return info
+	}
+	control := filepath.Join(directory, "control")
+	if err := os.WriteFile(control, nil, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	if mode := stat(control).Mode(); mode != 0o666 {
+		t.Fatalf("umask hides modes: control = %v", mode)
+	}
+
+	path, link := filepath.Join(directory, "conveyor.yaml"), filepath.Join(directory, "old")
+	const original = "worktree_location:\n    mode: machine\n    root: /srv/b96-old\n"
+	if replace {
+		if err := os.WriteFile(path, []byte(original), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if mode := stat(path).Mode(); mode != 0o644 {
+			t.Fatalf("existing mode = %v", mode)
+		}
+		// The second name keeps the old file, so a write in place changes it.
+		if err := os.Link(path, link); err != nil {
+			t.Fatal(err)
+		}
+	} else if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("location file exists before the write: %v", err)
+	}
+
+	want := config.WorktreeLocation{Mode: config.WorktreeLocationMachine, Root: "/srv/b96-new"}
+	if err := writeWorktreeLocation(path, want); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := loadLocalConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if location, ok := loaded.ConfiguredWorktreeLocation(); !ok || location != want {
+		t.Errorf("location = %+v, %v; want %+v", location, ok, want)
+	}
+	written := stat(path)
+	if !replace {
+		if written.Mode() != 0o600 {
+			t.Errorf("created mode not 0600: %v", written.Mode())
+		}
+		return
+	}
+	if written.Mode() != 0o600 {
+		t.Errorf("replacement mode not 0600: %v", written.Mode())
+	}
+	old, err := os.ReadFile(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.SameFile(written, stat(link)) || string(old) != original {
+		t.Errorf("old inode reused: old file = %q", old)
 	}
 }

@@ -1577,6 +1577,13 @@ func TestCheckoutWarnsAboutUnrelatedPrimaryConditions(t *testing.T) {
 					apply(t, fixture)
 				}
 				before := capturePrimary(t, fixture.primary)
+				var branches map[string]string
+				if test.name == "detached HEAD" {
+					branches = b96GitDetachedBranches(t, fixture.primary)
+					if branches["refs/heads/main"] == "" || branches["refs/heads/"+branch] != "" {
+						t.Fatalf("local branches before checkout = %v", branches)
+					}
+				}
 				destination, args := filepath.Join(fixture.tmp, ".conveyor", "worktrees", "conveyor-task-conditions"), []string{"conditions"}
 				if explicit {
 					destination = filepath.Join(fixture.tmp, "explicit")
@@ -1595,6 +1602,17 @@ func TestCheckoutWarnsAboutUnrelatedPrimaryConditions(t *testing.T) {
 				}
 				assertBranch(t, destination, branch)
 				before.assertUnchanged(t)
+				if test.name == "detached HEAD" {
+					after := b96GitDetachedBranches(t, fixture.primary)
+					for name, commit := range branches {
+						if after[name] != commit {
+							t.Errorf("pre-existing branch changed: %s is %q, want %q", name, after[name], commit)
+						}
+					}
+					if after["refs/heads/"+branch] == "" {
+						t.Errorf("checkout created no local branch %s: %v", branch, after)
+					}
+				}
 			})
 		}
 	}
