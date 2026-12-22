@@ -20,8 +20,12 @@ func (w *dispatchTaskWorker) Work(ctx context.Context, job queue.Job) error {
 	if err != nil {
 		return err
 	}
+	if !queue.ArgsWorkspaceMatches(job, args.WorkspaceID) {
+		logForeignJob(job, args.WorkspaceID)
+		return nil
+	}
 	ctx = store.WithActor(ctx, store.SystemActor(fmt.Sprintf("queue:%s", job.ID)))
-	ctx = store.WithWorkspace(ctx, args.WorkspaceID)
+	ctx = store.WithWorkspace(ctx, job.WorkspaceID)
 	// Invariant 37's check-status rows return from here, so their errors never
 	// reach handleFailure. A task the read moved out of approved runs as usual
 	// with this job, because the transition can't enqueue while it is active.
@@ -208,8 +212,11 @@ func (w *dispatchTaskWorker) Discarded(ctx context.Context, job queue.Job, reaso
 		log.Printf("queue job %s: discard: decode job: %v", job.ID, err)
 		return nil
 	}
+	if !queue.ArgsWorkspaceMatches(job, args.WorkspaceID) {
+		return nil
+	}
 	ctx = store.WithActor(ctx, store.SystemActor(fmt.Sprintf("queue:%s", job.ID)))
-	ctx = store.WithWorkspace(ctx, args.WorkspaceID)
+	ctx = store.WithWorkspace(ctx, job.WorkspaceID)
 	task, err := w.dispatcher.Store.GetTask(ctx, args.TaskID)
 	if errors.Is(err, store.ErrNotFound) {
 		return nil

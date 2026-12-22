@@ -12,13 +12,21 @@ import (
 )
 
 // testJob builds a queue job the way the runtime would hand it to a
-// handler. The args types are plain structs, so marshalling cannot fail.
+// handler. The args types are plain structs, so marshalling cannot fail. The
+// envelope's workspace is the one the arguments name, as for every job a
+// producer enqueues; a refusal test sets another one on the returned job.
 func testJob(args interface{ Kind() string }, id int64, attempt, maxAttempts int) queue.Job {
 	encoded, err := json.Marshal(args)
 	if err != nil {
 		panic(err)
 	}
-	return queue.Job{ID: strconv.FormatInt(id, 10), Kind: args.Kind(), Attempt: attempt, MaxAttempts: maxAttempts, Args: encoded}
+	var named struct {
+		WorkspaceID string `json:"workspace_id"`
+	}
+	if err := json.Unmarshal(encoded, &named); err != nil {
+		panic(err)
+	}
+	return queue.Job{WorkspaceID: named.WorkspaceID, ID: strconv.FormatInt(id, 10), Kind: args.Kind(), Attempt: attempt, MaxAttempts: maxAttempts, Args: encoded}
 }
 
 // testRuntime builds the queue runtime the daemon would, with every

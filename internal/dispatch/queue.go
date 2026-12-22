@@ -17,6 +17,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/queue"
 	"github.com/kidus-tiliksew/conveyor/internal/queue/logqueue"
+	"github.com/kidus-tiliksew/conveyor/internal/redact"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/taskops"
 )
@@ -101,6 +102,20 @@ func (c *MarkedRuntime) StopAndCancel(ctx context.Context) error {
 	return c.runtime.StopAndCancel(ctx)
 }
 
+// foreignJobNames is the part of a refusal line that names both workspaces of
+// a job whose arguments name a workspace other than the queue's. The arguments
+// are not trusted, so each name is quoted and credential shapes are redacted.
+func foreignJobNames(job queue.Job, argsWorkspace string) string {
+	names, _ := redact.New(nil).Redact(fmt.Sprintf("workspace=%q args_workspace=%q", job.WorkspaceID, argsWorkspace))
+	return names
+}
+
+// logForeignJob writes the one log line of a refused job. It holds no other
+// job data: not the arguments, and not the job ID, which carries the job's key.
+func logForeignJob(job queue.Job, argsWorkspace string) {
+	log.Printf("queue job not run: its data names another workspace, so the job completes and changes nothing. kind=%s %s", job.Kind, foreignJobNames(job, argsWorkspace))
+}
+
 type orderClockWorker struct {
 	dispatcher *Dispatcher
 }
@@ -115,8 +130,12 @@ func (w *orderClockWorker) Work(ctx context.Context, job queue.Job) error {
 	if err != nil {
 		return err
 	}
+	if !queue.ArgsWorkspaceMatches(job, args.WorkspaceID) {
+		logForeignJob(job, args.WorkspaceID)
+		return nil
+	}
 	ctx = store.WithActor(ctx, store.SystemActor(fmt.Sprintf("queue:%s", job.ID)))
-	ctx = store.WithWorkspace(ctx, args.WorkspaceID)
+	ctx = store.WithWorkspace(ctx, job.WorkspaceID)
 	st := w.dispatcher.Store
 	var errs []error
 	now := time.Now().UTC()
@@ -125,23 +144,23 @@ func (w *orderClockWorker) Work(ctx context.Context, job queue.Job) error {
 	}
 	// Bounded automatic recovery AR-5 (feature-bounded-automatic-recovery).
 	if reenqueued, reenqueueErr := store.ReconcileFailedPublications(ctx, st, now); reenqueueErr != nil {
-		log.Printf("automatic publication recovery in workspace %s: %v", args.WorkspaceID, reenqueueErr)
+		log.Printf("automatic publication recovery in workspace %s: %v", job.WorkspaceID, reenqueueErr)
 		errs = append(errs, fmt.Errorf("automatic publication recovery: %w", reenqueueErr))
 	} else if reenqueued != 0 {
-		log.Printf("automatically re-enqueued %d failed publication(s) in workspace %s", reenqueued, args.WorkspaceID)
+		log.Printf("automatically re-enqueued %d failed publication(s) in workspace %s", reenqueued, job.WorkspaceID)
 	}
 	if recover := w.dispatcher.AutomaticReviewRecovery; recover != nil {
 		if reviewActs, reviewErr := recover(ctx, now); reviewErr != nil {
-			log.Printf("automatic review recovery in workspace %s: %v", args.WorkspaceID, reviewErr)
+			log.Printf("automatic review recovery in workspace %s: %v", job.WorkspaceID, reviewErr)
 			errs = append(errs, fmt.Errorf("automatic review recovery: %w", reviewErr))
 		} else if reviewActs != 0 {
-			log.Printf("automatically recovered %d review round(s) in workspace %s", reviewActs, args.WorkspaceID)
+			log.Printf("automatically recovered %d review round(s) in workspace %s", reviewActs, job.WorkspaceID)
 		}
 	}
 	// A due check-status deadline reads that head once
 	// (component-submission-merge invariant 61).
 	if deadlineErr := w.dispatcher.ApplyDueCheckStatusDeadlines(ctx); deadlineErr != nil {
-		log.Printf("check-status deadlines in workspace %s: %v", args.WorkspaceID, deadlineErr)
+		log.Printf("check-status deadlines in workspace %s: %v", job.WorkspaceID, deadlineErr)
 		errs = append(errs, fmt.Errorf("check-status deadlines: %w", deadlineErr))
 	}
 	// A failed verification delivery whose next_attempt_at passed is enqueued
@@ -149,11 +168,11 @@ func (w *orderClockWorker) Work(ctx context.Context, job queue.Job) error {
 	if deliveries, ok := st.(store.VerificationDeliveryStore); ok {
 		deliveryCtx := store.WithActor(ctx, store.SystemActor("verification-publication"))
 		if deliveryErr := deliveries.ReconcileVerificationDeliveries(deliveryCtx); deliveryErr != nil {
-			log.Printf("verification delivery recovery in workspace %s: %v", args.WorkspaceID, deliveryErr)
+			log.Printf("verification delivery recovery in workspace %s: %v", job.WorkspaceID, deliveryErr)
 			errs = append(errs, fmt.Errorf("verification delivery recovery: %w", deliveryErr))
 		}
 	}
-	if err := reconcileVerificationHousekeeping(ctx, st, args.WorkspaceID); err != nil {
+	if err := reconcileVerificationHousekeeping(ctx, st, job.WorkspaceID); err != nil {
 		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
