@@ -405,12 +405,17 @@ func (s *Store) GetWorkOrderWithoutSnapshots(ctx context.Context, id string) (co
 // store.ProjectWorkOrderAt clears it (component-work-orders invariant 23).
 func (s *Store) OtherWorkOrderHoldsSession(ctx context.Context, workOrderID, sessionID string) (bool, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "OtherWorkOrderHoldsSession")
+	return otherWorkOrderHoldsSession(ctx, s.db, workOrderID, sessionID, time.Now().UTC())
+}
+
+// otherWorkOrderHoldsSession is the predicate of OtherWorkOrderHoldsSession
+// at now. The refused renewal passes its own transaction.
+func otherWorkOrderHoldsSession(ctx context.Context, db s2log.Executor, workOrderID, sessionID string, now time.Time) (bool, error) {
 	if sessionID == "" {
 		return false, nil
 	}
-	now := time.Now().UTC()
 	var held bool
-	err := documentRow(ctx, s.db, `SELECT EXISTS (
+	err := documentRow(ctx, db, `SELECT EXISTS (
 		SELECT 1 FROM work_orders WHERE workspace_id=? AND session_id=? AND id<>?
 		AND NOT (state='claimed' AND ((execution_deadline IS NOT NULL AND execution_deadline<=?) OR (lease_expires_at IS NOT NULL AND lease_expires_at<=?)))
 	)`, documentWorkspace(ctx), sessionID, workOrderID, now, now).Scan(&held)
