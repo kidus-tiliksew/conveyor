@@ -2,10 +2,11 @@
 // v2, Public surfaces; req-companion-connections AC-5.1, AC-5.2;
 // req-security-boundaries AC-2.9). The routes, records, and refusal codes are
 // the ones docs/companions.md states. A helper reads only `error` from a
-// refusal body, and `fields` for validation_failed; it never keeps the
-// server's message. A one-time bearer token or webhook signing secret is
-// returned to the caller apart from the sanitized record and never enters an
-// error, a log, or a query cache. No helper logs a request or a response.
+// refusal body, and the field names and optional field codes in `fields` for
+// validation_failed; it never reads message text (DEC-255). A one-time bearer
+// token or webhook signing secret is returned to the caller apart from the
+// sanitized record and never enters an error, a log, or a query cache. No
+// helper logs a request or a response.
 
 export const companionCapabilities = ['forum_participate', 'claim_work', 'request_changes'] as const
 export const companionStages = ['plan', 'implement', 'verify', 'review', 'risk'] as const
@@ -123,11 +124,6 @@ export class CompanionRequestError extends Error {
   }
 }
 
-// The fixed explanation the server gives a refused webhook secret while the
-// process key is not configured (internal/companions SigningKeyMessage). The
-// card compares it and writes its own sentence; it shows no server text.
-const signingKeyRefusal = 'webhook signing encryption is not configured'
-
 export function companionsQueryKey(workspace: string) {
   return ['companions', workspace] as const
 }
@@ -192,7 +188,7 @@ function refusal(status: number, text: string): CompanionRequestError {
       const field = plainObject(entry)
       if (typeof field?.field !== 'string') continue
       fields.push({ field: field.field })
-      if (field.message === signingKeyRefusal) signingKeyMissing = true
+      if (field.code === 'signing_key_unavailable') signingKeyMissing = true
     }
     return new CompanionRequestError('validation', status, code, fields, signingKeyMissing)
   }

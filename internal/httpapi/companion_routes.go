@@ -39,10 +39,17 @@ var errCompanionInvalidJSON = errors.New("request body is not a JSON object")
 type companionFieldMessage struct {
 	Field   string `json:"field"`
 	Message string `json:"message"`
+	Code    string `json:"code,omitempty"`
 }
 
 func writeCompanionValidation(w http.ResponseWriter, field, message string) {
-	writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": "validation_failed", "message": companionRefusalMessages["validation_failed"], "fields": []companionFieldMessage{{Field: field, Message: message}}})
+	writeCompanionFieldRefusal(w, companionFieldMessage{Field: field, Message: message})
+}
+
+// writeCompanionFieldRefusal answers 422 with one field entry. The entry's
+// code is present only when the refusal has one (DEC-255).
+func writeCompanionFieldRefusal(w http.ResponseWriter, entry companionFieldMessage) {
+	writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": "validation_failed", "message": companionRefusalMessages["validation_failed"], "fields": []companionFieldMessage{entry}})
 }
 
 // readCompanionObject reads a body that is empty or one JSON object and
@@ -235,7 +242,7 @@ func writeCompanionFailure(w http.ResponseWriter, r *http.Request, what string, 
 	case errors.Is(err, errCompanionInvalidJSON):
 		writeCompanionError(w, http.StatusBadRequest, "invalid_request")
 	case errors.As(err, &field):
-		writeCompanionValidation(w, field.Field, field.Message)
+		writeCompanionFieldRefusal(w, companionFieldMessage{Field: field.Field, Message: field.Message, Code: field.Code})
 	case errors.Is(err, companions.ErrNotFound):
 		writeCompanionError(w, http.StatusNotFound, "companion_not_found")
 	case errors.Is(err, companions.ErrRevoked):

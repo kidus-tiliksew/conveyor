@@ -17,9 +17,11 @@ requirements are `req-companion-connections` and
   `CONVEYOR_GITHUB_APP_KEY_ENCRYPTION_KEY` supplies. The ciphertext is bound
   to the workspace, the connection ID, and the signing purpose. Creation with
   a webhook URL, the first URL on an update, and secret rotation return the
-  secret once. While the key is not configured, a request that would store a
-  secret is refused with 422 `validation_failed` on `webhook_url` (or
-  `webhook_secret` for rotation) and stores nothing.
+  secret once. While the key is not configured, Conveyor refuses a request
+  that would store a secret with 422 `validation_failed` and stores nothing.
+  The field entry carries the code `signing_key_unavailable` on `webhook_url`
+  for creation or the first URL on update, or on `webhook_secret` for
+  rotation.
 - No other read returns a token, a salt, a hash, ciphertext, or a secret.
   Responses that carry a one-time secret send `Cache-Control: no-store`.
 
@@ -60,10 +62,13 @@ order serializes as before.
 - Paths use `{id}` for the workspace and `{companionID}` for the connection.
 - Every JSON refusal these routes write is
   `{"error":"<code>","message":"<sentence naming the problem>"}`. A client
-  branches on `error` only; `message` is a fixed sentence and never carries
-  a token, a secret, store error text, or SQL. A `validation_failed` body
-  also keeps
+  branches on `error` and can also branch on a field entry's optional `code`,
+  never on message text. `message` is a fixed sentence and never carries a
+  token, a secret, store error text, or SQL. A `validation_failed` body also
+  keeps
   `"fields":[{"field":"<request field>","message":"<plain explanation>"}]`.
+  Only the missing signing key adds `"code":"signing_key_unavailable"` to the
+  entry today. Other entries omit `code`.
   Refusals written by the existing workspace guards keep their own bodies;
   the concealed-workspace answer is the shared refusal
   `{"error":"workspace_not_found","message":"Conveyor cannot open this workspace.","unchanged":"This request changed nothing.","next_step":{"actor":"operator","text":"Choose a workspace from your workspace list."}}`,

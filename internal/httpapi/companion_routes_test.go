@@ -130,6 +130,51 @@ func (h *companionHarness) create(body string) (map[string]any, string) {
 	return got["companion"].(map[string]any), token
 }
 
+// wantFieldRefusal requires the exact 422 body of a refusal with one field
+// entry. An empty code means that the entry has no code key.
+func (h *companionHarness) wantFieldRefusal(what, method, path, body, field, message, code string) {
+	h.t.Helper()
+	response := h.do(h.operator(), method, path, body)
+	var refusal struct {
+		Error   string                       `json:"error"`
+		Message string                       `json:"message"`
+		Fields  []map[string]json.RawMessage `json:"fields"`
+	}
+	var keys map[string]any
+	if response.Code != http.StatusUnprocessableEntity || json.Unmarshal(response.Body.Bytes(), &refusal) != nil || json.Unmarshal(response.Body.Bytes(), &keys) != nil {
+		h.t.Fatalf("%s: status=%d body=%s", what, response.Code, response.Body)
+	}
+	requireKeys(h.t, what, keys, "error", "message", "fields")
+	if refusal.Error != "validation_failed" || refusal.Message != "A request field is not valid." || len(refusal.Fields) != 1 {
+		h.t.Fatalf("%s: body=%s", what, response.Body)
+	}
+	entry := map[string]string{}
+	for key, raw := range refusal.Fields[0] {
+		var value string
+		if err := json.Unmarshal(raw, &value); err != nil {
+			h.t.Fatalf("%s: entry key %s holds %s: %v", what, key, raw, err)
+		}
+		entry[key] = value
+	}
+	if entry["field"] != field || entry["message"] != message {
+		h.t.Fatalf("%s: entry=%v, want field %q and message %q", what, entry, field, message)
+	}
+	got, present := entry["code"]
+	if code == "" && present {
+		h.t.Fatalf("%s: unexpected code key %q in the field entry", what, got)
+	}
+	if code != "" && got != code {
+		h.t.Fatalf("%s: code=%q, want %q", what, got, code)
+	}
+	want := 2
+	if code != "" {
+		want = 3
+	}
+	if len(entry) != want {
+		h.t.Fatalf("%s: entry=%v holds an unknown key", what, entry)
+	}
+}
+
 func requireKeys(t *testing.T, what string, object map[string]any, keys ...string) {
 	t.Helper()
 	got := make([]string, 0, len(object))
@@ -296,19 +341,33 @@ func TestCompanionRequestValidation(t *testing.T) {
 			t.Fatalf("%s: a non-validation refusal carries fields", c.body)
 		}
 	}
-	h.create(`{"name":"` + strings.Repeat("é", 120) + `"}`)
+	h.wantFieldRefusal("bad URL", http.MethodPost, "/v1/workspaces/alpha/companions", `{"name":"A","webhook_url":"http://hooks.example.test"}`,
+		"webhook_url", "webhook_url must be an absolute https URL with a host and no user information", "")
+	kept, _ := h.create(`{"name":"` + strings.Repeat("é", 120) + `"}`)
 	h.wantError(http.StatusConflict, "name_conflict", h.operator(), http.MethodPost, "/v1/workspaces/alpha/companions", `{"name":"`+strings.Repeat("é", 120)+`"}`)
 	// Without the process key a URL is refused on webhook_url, with the
-	// plain message, and nothing is stored.
+	// plain message and the code a client branches on (DEC-255), and nothing
+	// is stored.
+	const keyMessage, keyCode = "webhook signing encryption is not configured", "signing_key_unavailable"
 	h.st.ConfigureGitHubAppKeyEncryptionKey(nil)
-	response := h.do(h.operator(), http.MethodPost, "/v1/workspaces/alpha/companions", `{"name":"Keyless","webhook_url":"https://hooks.example.test"}`)
-	if response.Code != http.StatusUnprocessableEntity || !strings.Contains(response.Body.String(), `"field":"webhook_url"`) || !strings.Contains(response.Body.String(), "webhook signing encryption is not configured") {
-		t.Fatalf("a missing key status=%d body=%s", response.Code, response.Body)
-	}
+	h.wantFieldRefusal("create without the key", http.MethodPost, "/v1/workspaces/alpha/companions", `{"name":"Keyless","webhook_url":"https://hooks.example.test"}`,
+		"webhook_url", keyMessage, keyCode)
 	listed, err := h.st.ListCompanionConnections(h.ctx, "alpha")
-	if err != nil || len(listed) != 1 {
-		t.Fatalf("refused requests stored %d connections err=%v", len(listed), err)
+	if err != nil || len(listed) != 1 || listed[0].ID != kept["id"] {
+		t.Fatalf("refused requests stored %+v err=%v", listed, err)
 	}
+	h.wantFieldRefusal("first URL without the key", http.MethodPatch, "/v1/workspaces/alpha/companions/"+listed[0].ID, `{"webhook_url":"https://hooks.example.test"}`,
+		"webhook_url", keyMessage, keyCode)
+	// Rotation needs a connection that got its secret while the key was set.
+	rotation := newCompanionHarness(t)
+	hooked := rotation.want(http.StatusCreated, rotation.operator(), http.MethodPost, "/v1/workspaces/alpha/companions", `{"name":"Hooked","webhook_url":"https://hooks.example.test"}`)
+	if secret, _ := hooked["webhook_secret"].(string); secret == "" {
+		t.Fatal("a create with the key issued no secret")
+	}
+	hookedID, _ := hooked["companion"].(map[string]any)["id"].(string)
+	rotation.st.ConfigureGitHubAppKeyEncryptionKey(nil)
+	rotation.wantFieldRefusal("rotation without the key", http.MethodPost, "/v1/workspaces/alpha/companions/"+hookedID+"/rotate-webhook-secret", "",
+		"webhook_secret", keyMessage, keyCode)
 	// PATCH rules: an empty update, a null list, and an unknown field.
 	id := listed[0].ID
 	for _, body := range []string{`{}`, `{"capabilities":null}`, `{"token_hash":"x"}`, `{"name":null}`} {
