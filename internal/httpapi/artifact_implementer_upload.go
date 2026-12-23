@@ -41,7 +41,7 @@ func implementerEvidenceMCPTool() map[string]any {
 			"The chunk at index 0 names content_type and can name size_bytes. Each chunk returns upload_id, next_index, and received_bytes. " +
 			"Finalize returns the stored artifact. You can repeat a chunk or a finalize whose reply was lost. " +
 			"Index 0 with a new upload_id discards the claim's unfinished upload. " +
-			"Images are PNG, JPEG, or WebP of at most 10 MiB. Recordings are MP4 or WebM of at most 25 MiB." + refusalRelayGuidance,
+			"Images are PNG, JPEG, or WebP of at most 10 MiB. Recordings are MP4 or WebM of at most 25 MiB.",
 		"inputSchema": map[string]any{
 			"type": "object", "additionalProperties": false,
 			"properties": map[string]any{

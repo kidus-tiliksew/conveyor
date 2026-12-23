@@ -517,6 +517,10 @@ func TestMCPCompanionClaimBinding(t *testing.T) {
 	if got := h.order(queued.ID); got.Progress != "Companion progress." {
 		t.Fatalf("progress = %q", got.Progress)
 	}
+	if chunk := h.mcpOK(h.companion, "upload_implementer_evidence", map[string]any{"workspace_id": "alpha", "work_order_id": queued.ID, "session_id": "companion-session",
+		"upload_id": "own", "index": 0, "content": "eA==", "content_type": "image/png"}); chunk["next_index"] != 1.0 || chunk["received_bytes"] != 1.0 {
+		t.Fatalf("Companion evidence chunk = %v", chunk)
+	}
 	h.mcpOK(h.companion, "release_work_order", map[string]any{"workspace_id": "alpha", "work_order_id": queued.ID, "session_id": "companion-session", "reason": "The Companion stops, so the order returns to the queue."})
 	if got := h.order(queued.ID); got.State == core.WorkOrderClaimed {
 		t.Fatalf("released order = %+v", got)
