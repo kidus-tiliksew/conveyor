@@ -1378,9 +1378,10 @@ func TestStartupPRCallerIsolation(t *testing.T) {
 type startupPRFaultStore struct {
 	crateIdentityStore
 	// failChecks fails the next read of the check-status events, failLock the
-	// next task lock, enqueueErr every retry job, and failEvent every append of
-	// that event kind.
+	// next task lock, failStatus every policy status update, enqueueErr every
+	// retry job, and failEvent every append of that event kind.
 	failChecks, failLock bool
+	failStatus           bool
 	enqueueErr           error
 	failEvent            string
 }
@@ -1399,6 +1400,13 @@ func (s *startupPRFaultStore) WithTaskSideEffectLock(ctx context.Context, taskID
 		return errStartupPRLock
 	}
 	return s.crateIdentityStore.WithTaskSideEffectLock(ctx, taskID, fn)
+}
+
+func (s *startupPRFaultStore) UpdateReviewPolicyStatus(ctx context.Context, row core.ReviewPolicyStatus) (core.ReviewPolicyStatus, error) {
+	if s.failStatus {
+		return core.ReviewPolicyStatus{}, errors.New("status row unavailable")
+	}
+	return s.crateIdentityStore.UpdateReviewPolicyStatus(ctx, row)
 }
 
 func (s *startupPRFaultStore) EnqueueCheckStatusRetry(ctx context.Context, taskID string) (bool, error) {
@@ -1496,6 +1504,11 @@ func TestStartupPRKeepsEveryLimit(t *testing.T) {
 		f.d.ObserveDesignMerge = func(context.Context, monitor.Observation, string) error { return nil }
 		f.d.ListPullRequestFiles = func(context.Context, string, int) ([]string, error) { return nil, answer() }
 	}
+	publish := func(f *startupPRFaultFixture, answer func() error) {
+		f.d.PublishPolicyStatus = func(context.Context, githubtrigger.PolicyStatusPublication) (githubtrigger.PolicyStatusResult, error) {
+			return githubtrigger.PolicyStatusResult{Written: true}, answer()
+		}
+	}
 	paths := func(f *startupPRFaultFixture, answer func() error) {
 		f.d.ReviewChangedPaths = func(context.Context, *config.Config, core.Task) ([]string, error) {
 			return []string{"app/main.go"}, answer()
@@ -1536,14 +1549,17 @@ func TestStartupPRKeepsEveryLimit(t *testing.T) {
 			event:    store.EventCheckPending,
 		},
 		{
-			name: "policy status", setup: rebaseCase{mode: riskpolicy.ModeEnforce},
-			call: func(f *startupPRFaultFixture, answer func() error) {
-				f.d.PublishPolicyStatus = func(context.Context, githubtrigger.PolicyStatusPublication) (githubtrigger.PolicyStatusResult, error) {
-					return githubtrigger.PolicyStatusResult{Written: true}, answer()
-				}
-			},
+			name: "policy status, then the merge.failed write fails", setup: rebaseCase{mode: riskpolicy.ModeEnforce},
+			call:     publish,
 			fault:    func(st *startupPRFaultStore) { st.failEvent = "merge.failed" },
 			standard: []string{startupPRSweepLine + "record merge failure: append unavailable"},
+		},
+		{
+			name: "policy status, then its row write fails", setup: rebaseCase{mode: riskpolicy.ModeEnforce},
+			call:     publish,
+			fault:    func(st *startupPRFaultStore) { st.failStatus = true },
+			standard: []string{startupPRSweepLine + "record policy status failure: status row unavailable"},
+			event:    "merge.failed",
 		},
 		{
 			name: "merge request that landed",
@@ -1743,5 +1759,26 @@ func TestStartupPRReportsOtherFailures(t *testing.T) {
 			requireStartupPRLines(t, "start-up", f.logged, tc.startup)
 			requireStartupPRLines(t, "process log", f.standard, startupPRSweepLine+tc.standard)
 		})
+	}
+}
+
+// TestStartupPRErrorTypesKeepTextAndUnwrapping: the two private error types a
+// start takes apart read and unwrap for every other caller as the plain wrapped
+// errors do.
+func TestStartupPRErrorTypesKeepTextAndUnwrapping(t *testing.T) {
+	read, request, write := startupPRLimit(), errors.New("connection reset"), errors.New("append unavailable")
+	for _, tc := range []struct{ typed, plain error }{
+		{
+			typed: &unreadConfirmationError{repository: "acme/app", number: 7, request: request, read: read},
+			plain: fmt.Errorf("GitHub did not confirm the merge. The pull request can already be merged. Merge request for %s#%d: %w. Pull request read: %v", "acme/app", 7, request, read),
+		},
+		{
+			typed: &unrecordedMergeFailureError{failure: read, err: write},
+			plain: fmt.Errorf("%v; record merge failure: %w", read, write),
+		},
+	} {
+		if tc.typed.Error() != tc.plain.Error() || errors.Unwrap(tc.typed) != errors.Unwrap(tc.plain) || rateLimited(tc.typed) {
+			t.Errorf("error %q unwraps to %v, want %q and %v", tc.typed, errors.Unwrap(tc.typed), tc.plain, errors.Unwrap(tc.plain))
+		}
 	}
 }
