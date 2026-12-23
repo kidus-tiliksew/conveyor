@@ -336,15 +336,21 @@ func TestMCPAdmissionF41292Tools(t *testing.T) {
 	})
 }
 
+// f41292Role is a person named by the role they hold.
+type f41292Role struct {
+	name   string
+	person core.AuthenticatedCredential
+}
+
 // f41292RoleSetup is one server with a person who holds a capability and one
 // who does not.
 type f41292RoleSetup struct {
 	server    *Server
 	workspace string
 	args      map[string]any
-	// admitted and refused name each person by role.
-	admitted map[string]core.AuthenticatedCredential
-	refused  map[string]core.AuthenticatedCredential
+	// admitted lists the roles that hold the capability, lowest first.
+	admitted []f41292Role
+	refused  f41292Role
 	// untouched fails when a refused call changed state, and applied fails
 	// when an admitted call did not do its work.
 	untouched func(t *testing.T)
@@ -360,8 +366,8 @@ func TestMCPAdmissionF41292Roles(t *testing.T) {
 		f.user("f41292-out", refused)
 		return f, f41292RoleSetup{
 			server: f.server, workspace: governanceWorkspace,
-			admitted: map[string]core.AuthenticatedCredential{string(admitted): f41292Person("f41292-in")},
-			refused:  map[string]core.AuthenticatedCredential{string(refused): f41292Person("f41292-out")},
+			admitted: []f41292Role{{string(admitted), f41292Person("f41292-in")}},
+			refused:  f41292Role{string(refused), f41292Person("f41292-out")},
 		}
 	}
 	for _, row := range []struct {
@@ -376,11 +382,10 @@ func TestMCPAdmissionF41292Roles(t *testing.T) {
 			s, _ := newMCPReadFixture(t)
 			setup := f41292RoleSetup{
 				server: s, workspace: "demo",
-				args:     map[string]any{"workspace_id": "demo"},
-				admitted: map[string]core.AuthenticatedCredential{},
+				args: map[string]any{"workspace_id": "demo"},
 				// Every member role holds view_workspace, so only a person
 				// with no role lacks it.
-				refused:   map[string]core.AuthenticatedCredential{"nonmember": f41292Person("denied")},
+				refused:   f41292Role{"nonmember", f41292Person("denied")},
 				untouched: func(*testing.T) {},
 				applied: func(t *testing.T, result any) {
 					if page := f41292Page(t, result, nil); page.Total != 1 || readItem(t, page, 0)["name"] != "conveyor" {
@@ -391,7 +396,7 @@ func TestMCPAdmissionF41292Roles(t *testing.T) {
 			roles := s.Memberships.(*membershipFixture).roles
 			for _, role := range []core.WorkspaceRole{core.WorkspaceRoleViewer, core.WorkspaceRoleExecutor, core.WorkspaceRoleContributor, core.WorkspaceRoleMaintainer, core.WorkspaceRoleOperator} {
 				roles["f41292-"+string(role)] = map[string]core.WorkspaceRole{"demo": role}
-				setup.admitted[string(role)] = f41292Person("f41292-" + string(role))
+				setup.admitted = append(setup.admitted, f41292Role{string(role), f41292Person("f41292-" + string(role))})
 			}
 			return setup
 		}},
@@ -413,8 +418,8 @@ func TestMCPAdmissionF41292Roles(t *testing.T) {
 			return f41292RoleSetup{
 				server: f.server, workspace: "alpha",
 				args:      intakeArgs("f41292-create", nil),
-				admitted:  map[string]core.AuthenticatedCredential{"maintainer": f41292Person(intakeOwner(core.WorkspaceRoleMaintainer))},
-				refused:   map[string]core.AuthenticatedCredential{"contributor": f41292Person(intakeOwner(core.WorkspaceRoleContributor))},
+				admitted:  []f41292Role{{"maintainer", f41292Person(intakeOwner(core.WorkspaceRoleMaintainer))}},
+				refused:   f41292Role{"contributor", f41292Person(intakeOwner(core.WorkspaceRoleContributor))},
 				untouched: func(t *testing.T) { f.requireNoSideEffects(t, "refused create", 0, 0, 0) },
 				applied: func(t *testing.T, _ any) {
 					if count := f.taskCount(t); count != 1 {
@@ -467,8 +472,8 @@ func TestMCPAdmissionF41292Roles(t *testing.T) {
 			return f41292RoleSetup{
 				server: h.server, workspace: "alpha",
 				args:     map[string]any{"workspace_id": "alpha", "subforum_id": "default-general", "title": "Title", "body": "Body"},
-				admitted: map[string]core.AuthenticatedCredential{"executor": f41292Person(h.users[core.WorkspaceRoleExecutor])},
-				refused:  map[string]core.AuthenticatedCredential{"viewer": f41292Person(h.users[core.WorkspaceRoleViewer])},
+				admitted: []f41292Role{{"executor", f41292Person(h.users[core.WorkspaceRoleExecutor])}},
+				refused:  f41292Role{"viewer", f41292Person(h.users[core.WorkspaceRoleViewer])},
 				untouched: func(t *testing.T) {
 					if count := threads(t); count != 0 {
 						t.Fatalf("threads after a refused post=%d", count)
@@ -493,30 +498,30 @@ func TestMCPAdmissionF41292Roles(t *testing.T) {
 				return append(want, f41292Check{user: person.OwnerUserID, workspace: setup.workspace, capability: row.capability, allowed: allowed})
 			}
 			refuse := func() {
-				for role, person := range setup.refused {
-					members.take()
-					result, err := f41292Call(t, setup.server, person, row.tool, setup.args)
-					got := members.take()
-					if err == nil || result != nil {
-						t.Fatalf("%s admitted to %s: result=%v err=%v checks=%+v", role, row.name, result, err, got)
-					}
-					if want := checks(person, false); !reflect.DeepEqual(got, want) || !errors.Is(err, errWorkspaceNotVisible) {
-						t.Fatalf("%s refused %s: checks=%+v want %+v, err=%v", role, row.name, got, want, err)
-					}
-					setup.untouched(t)
+				role, person := setup.refused.name, setup.refused.person
+				members.take()
+				result, err := f41292Call(t, setup.server, person, row.tool, setup.args)
+				got := members.take()
+				// The answer to the last check decides admission. A service
+				// behind it can refuse the same person for its own reasons.
+				if err == nil || result != nil || len(got) != 0 && got[len(got)-1].allowed {
+					t.Fatalf("%s admitted to %s: result=%v err=%v checks=%+v", role, row.name, result, err, got)
 				}
+				if want := checks(person, false); !reflect.DeepEqual(got, want) || !errors.Is(err, errWorkspaceNotVisible) {
+					t.Fatalf("%s refused %s: checks=%+v want %+v, err=%v", role, row.name, got, want, err)
+				}
+				setup.untouched(t)
 			}
 			// The refused person calls first, on state no call has changed. The
 			// view row has no state to change and starts with the members.
 			if row.name != "view" {
 				refuse()
 			}
-			for _, role := range slices.Sorted(maps.Keys(setup.admitted)) {
-				person := setup.admitted[role]
+			for _, role := range setup.admitted {
 				members.take()
-				result, err := f41292Call(t, setup.server, person, row.tool, setup.args)
-				if got, want := members.take(), checks(person, true); err != nil || !reflect.DeepEqual(got, want) {
-					t.Fatalf("%s denied %s: err=%v checks=%+v want %+v", role, row.name, err, got, want)
+				result, err := f41292Call(t, setup.server, role.person, row.tool, setup.args)
+				if got, want := members.take(), checks(role.person, true); err != nil || !reflect.DeepEqual(got, want) {
+					t.Fatalf("%s denied %s: err=%v checks=%+v want %+v", role.name, row.name, err, got, want)
 				}
 				setup.applied(t, result)
 			}
@@ -902,8 +907,8 @@ func TestMCPAdmissionF41292Pages(t *testing.T) {
 	})
 
 	// firstPages reads the page with demo and the page with private. Neither
-	// holds zulu.
-	firstPages := func(t *testing.T, s *Server, members *f41292Members) map[string]any {
+	// holds zulu. It returns the arguments and the checks of the second page.
+	firstPages := func(t *testing.T, s *Server, members *f41292Members) (map[string]any, []f41292Check) {
 		t.Helper()
 		result, err := f41292Call(t, s, person, "list_workspaces", map[string]any{"workspace_id": "demo", "limit": float64(1)})
 		first := f41292Page(t, result, err)
@@ -916,24 +921,24 @@ func TestMCPAdmissionF41292Pages(t *testing.T) {
 		if second := f41292Page(t, result, err); second.Total != 3 || !slices.Equal(f41292IDs(t, second), []string{"private"}) {
 			t.Fatalf("second page=%+v", second)
 		}
-		want := []f41292Check{view("demo", true), view("demo", true), view("private", true), view("zulu", true)}
-		if checks := members.take(); !reflect.DeepEqual(checks, want) {
-			t.Fatalf("second page checks=%+v want %+v", checks, want)
-		}
-		return next
+		return next, members.take()
 	}
 
 	t.Run("recheck", func(t *testing.T) {
 		s, locked, members := setup(t)
-		next := firstPages(t, s, members)
+		next, served := firstPages(t, s, members)
 		locked.setRole("reader", "zulu", "")
 		result, err := f41292Call(t, s, person, "list_workspaces", next)
 		if result != nil || err == nil || err.Error() != unavailable {
 			t.Fatalf("stale page survived zulu removal: result=%v err=%v", result, err)
 		}
-		want := []f41292Check{view("demo", true), view("demo", true), view("private", true), view("zulu", false)}
-		if checks := members.take(); !reflect.DeepEqual(checks, want) {
-			t.Fatalf("recheck checks=%+v want %+v", checks, want)
+		// Both reads of the snapshot asked about zulu, which neither page
+		// holds: the first was allowed, and the second was not.
+		for allowed, checks := range map[bool][]f41292Check{true: served, false: members.take()} {
+			want := []f41292Check{view("demo", true), view("demo", true), view("private", true), view("zulu", allowed)}
+			if !reflect.DeepEqual(checks, want) {
+				t.Fatalf("recheck checks=%+v want %+v", checks, want)
+			}
 		}
 	})
 
