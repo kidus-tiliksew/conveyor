@@ -70,6 +70,26 @@ func TestTakeInReadyIssueRedactsTitleAndRecordsCounts(t *testing.T) {
 	if *moved != 1 {
 		t.Fatalf("label moves = %d", *moved)
 	}
+	// Issue intake alone records the issue as the source, byte for byte
+	// (req-intake-and-triage REQ-4).
+	if detail.Source != "github:acme/api#7" {
+		t.Fatalf("source = %q, want %q", detail.Source, "github:acme/api#7")
+	}
+	// The recorded source makes a repeated intake skip the issue once the task
+	// left claiming: no second dispatch and no second task.
+	if detail.State == core.TaskClaiming {
+		t.Fatal("intake left the task claiming")
+	}
+	if err := d.TakeInReadyIssue(ctx, ctx, "demo", issueTitleRepo, github.Issue{Number: 7, Title: "Fix " + issueTitleStoredKey, Body: body}); err != nil {
+		t.Fatal(err)
+	}
+	if *moved != 1 {
+		t.Fatalf("dispatch calls after a repeated intake = %d, want 1", *moved)
+	}
+	all, err := st.ListTasks(ctx)
+	if err != nil || len(all) != 1 || all[0].ID != task.ID {
+		t.Fatalf("tasks after a repeated intake = %d err = %v, want the first task", len(all), err)
+	}
 	events, err := st.ListEvents(ctx, task.ID)
 	if err != nil {
 		t.Fatal(err)
