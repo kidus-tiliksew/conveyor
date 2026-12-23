@@ -3,6 +3,7 @@ package workorder
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -425,11 +426,11 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 		if lookup == nil {
 			forgeCtx, err = s.workspaceForgeContext(ctx, repo.GitHub)
 			if err != nil {
-				return nil, refuseForgeContext(store.Refuse(err), core.RefusalUnchangedChange)
+				return nil, submissionLimit(refuseForgeContext(store.Refuse(err), core.RefusalUnchangedChange), submitStep)
 			}
 			lookup = github.SubmissionPRForBranch
 		}
-		target, err = s.observeSubmissionPR(ctx, forgeCtx, lookup, repo.GitHub, task.Branch, task.BaseBranch, headSHA)
+		target, err = s.observeSubmissionPR(ctx, forgeCtx, lookup, repo.GitHub, task.Branch, task.BaseBranch, headSHA, submitStep)
 		if err != nil {
 			return nil, err
 		}
@@ -444,7 +445,7 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 			return nil, err
 		}
 	}
-	read, err := s.readSubmissionGovernancePaths(ctx, forgeCtx, cfg, task, repo, headSHA, target.Base.SHA)
+	read, err := s.readSubmissionGovernancePaths(ctx, forgeCtx, cfg, task, repo, headSHA, target.Base.SHA, submitStep)
 	if err != nil {
 		return nil, err
 	}
@@ -457,7 +458,7 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 		if repo.GitHub != "" {
 			diff, diffErr := s.reviewDiffBetween(ctx, repo.GitHub, comparisonTask.BaseBranch, headSHA)
 			if diffErr != nil {
-				return nil, refuseChangeSafe(store.Refuse(fmt.Errorf("resolve submission diff for head %s: %w", headSHA, diffErr)), "submission_diff", "Conveyor cannot read the review diff for head "+headSHA+" from GitHub.", core.RefusalThisAgent, "Check that GitHub can read the base and head commits of the comparison.")
+				return nil, submissionLimit(refuseChangeSafe(store.Refuse(fmt.Errorf("resolve submission diff for head %s: %w", headSHA, diffErr)), "submission_diff", "Conveyor cannot read the review diff for head "+headSHA+" from GitHub.", core.RefusalThisAgent, "Check that GitHub can read the base and head commits of the comparison."), submitStep)
 			}
 			if len(diff) > 25<<20 {
 				return nil, refuseChange(store.Refusef("submission diff for head %s exceeds the 25 MiB review input limit", headSHA), "submission_diff_limit", core.RefusalThisAgent, "Reduce the review diff to 25 MiB or less.", core.RefusalUnchangedChange)
@@ -532,11 +533,11 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 			reconcile = github.ReconcileSubmissionPR
 			forgeCtx, err = s.workspaceForgeContext(ctx, repo.GitHub)
 			if err != nil {
-				return nil, refuseForgeContext(store.Refuse(err), core.RefusalUnchangedChange)
+				return nil, submissionLimit(refuseForgeContext(store.Refuse(err), core.RefusalUnchangedChange), submitStep)
 			}
 		}
 		if err = reconcile(forgeCtx, repo.GitHub, target, dispatch.PRBody(task, dispatch.PRBodyContext{PublicURL: s.PublicURL, Repository: repo.GitHub}, evidence...)); err != nil {
-			return nil, refuseChangeSafe(store.Refuse(fmt.Errorf("reconcile pull request body: %w", err)), "pr_body_sync", "Conveyor cannot update the task link in the pull request body.", core.RefusalThisAgent, "Check that Conveyor can update the pull request body.")
+			return nil, submissionLimit(refuseChangeSafe(store.Refuse(fmt.Errorf("reconcile pull request body: %w", err)), "pr_body_sync", "Conveyor cannot update the task link in the pull request body.", core.RefusalThisAgent, "Check that Conveyor can update the pull request body."), submitStep)
 		}
 		evidenceIDs := make([]string, 0, len(evidence))
 		for _, item := range evidence {
@@ -703,7 +704,7 @@ func (s *Service) submissionChangedPathResolver() func(context.Context, *config.
 	return changedPaths
 }
 
-func (s *Service) readSubmissionGovernancePaths(ctx, forgeCtx context.Context, cfg *config.Config, task core.Task, repo config.Repo, headSHA, baseSHA string) (submissionGovernanceRead, error) {
+func (s *Service) readSubmissionGovernancePaths(ctx, forgeCtx context.Context, cfg *config.Config, task core.Task, repo config.Repo, headSHA, baseSHA, step string) (submissionGovernanceRead, error) {
 	comparisonTask := task
 	comparisonTask.ReviewedHeadSHA = headSHA
 	if baseSHA != "" {
@@ -720,7 +721,7 @@ func (s *Service) readSubmissionGovernancePaths(ctx, forgeCtx context.Context, c
 	}
 	paths, pathErr := changedPaths(forgeCtx, cfg, comparisonTask)
 	if pathErr != nil {
-		return submissionGovernanceRead{}, refuseChangeSafe(store.Refuse(fmt.Errorf("resolve submission diff changed paths: %w", pathErr)), "governance_paths", "Conveyor cannot list the changed paths for the design check.", core.RefusalThisAgent, "Check the base and head commits that list the changed paths.")
+		return submissionGovernanceRead{}, submissionLimit(refuseChangeSafe(store.Refuse(fmt.Errorf("resolve submission diff changed paths: %w", pathErr)), "governance_paths", "Conveyor cannot list the changed paths for the design check.", core.RefusalThisAgent, "Check the base and head commits that list the changed paths."), step)
 	}
 	out.paths = paths
 	out.read = true
@@ -766,16 +767,16 @@ func (s *Service) PreviewSubmissionGovernance(ctx context.Context, id, session, 
 		if lookup == nil {
 			forgeCtx, err = s.workspaceForgeContext(ctx, repo.GitHub)
 			if err != nil {
-				return nil, refuseForgeContext(store.Refuse(err), core.RefusalUnchangedPreview)
+				return nil, submissionLimit(refuseForgeContext(store.Refuse(err), core.RefusalUnchangedPreview), previewStep)
 			}
 			lookup = github.SubmissionPRForBranch
 		}
-		target, err = s.observeSubmissionPR(ctx, forgeCtx, lookup, repo.GitHub, task.Branch, task.BaseBranch, headSHA)
+		target, err = s.observeSubmissionPR(ctx, forgeCtx, lookup, repo.GitHub, task.Branch, task.BaseBranch, headSHA, previewStep)
 		if err != nil {
 			return nil, err
 		}
 	}
-	read, err := s.readSubmissionGovernancePaths(ctx, forgeCtx, cfg, task, repo, headSHA, target.Base.SHA)
+	read, err := s.readSubmissionGovernancePaths(ctx, forgeCtx, cfg, task, repo, headSHA, target.Base.SHA, previewStep)
 	if err != nil {
 		return nil, err
 	}
@@ -1171,7 +1172,7 @@ func (s *Service) dispatchedRefreshDocumentationAdmission(ctx context.Context, c
 		var err error
 		forgeCtx, err = s.workspaceForgeContext(ctx, repo.GitHub)
 		if err != nil {
-			return nil, true, refuseChangeSafe(store.Refuse(fmt.Errorf("resolve conflict-fix forge context: %w", err)), "refresh_forge", "Conveyor cannot reach GitHub for the conflict fix.", core.RefusalOperator, "Check the GitHub access of the workspace for the conflict fix.")
+			return nil, true, submissionLimit(refuseChangeSafe(store.Refuse(fmt.Errorf("resolve conflict-fix forge context: %w", err)), "refresh_forge", "Conveyor cannot reach GitHub for the conflict fix.", core.RefusalOperator, "Check the GitHub access of the workspace for the conflict fix."), conflictFixStep)
 		}
 		lookup = github.SubmissionPRForBranch
 	}
@@ -1179,6 +1180,10 @@ func (s *Service) dispatchedRefreshDocumentationAdmission(ctx context.Context, c
 	var err error
 	for attempt := range 3 {
 		target, err = lookup(forgeCtx, repo.GitHub, task.Branch)
+		// A read before the reset time can only fail again.
+		if _, limited := github.RateLimitRetryAt(err); limited {
+			break
+		}
 		if err == nil || !github.IsTransientReadError(err) || attempt == 2 {
 			break
 		}
@@ -1189,7 +1194,7 @@ func (s *Service) dispatchedRefreshDocumentationAdmission(ctx context.Context, c
 		}
 	}
 	if err != nil {
-		return nil, true, refuseChangeSafe(store.Refuse(fmt.Errorf("read conflict-fix pull request: %w", err)), "refresh_pr_read", "Conveyor cannot read the conflict-fix pull request.", core.RefusalThisAgent, "Check that the conflict-fix pull request exists and GitHub can read it.")
+		return nil, true, submissionLimit(refuseChangeSafe(store.Refuse(fmt.Errorf("read conflict-fix pull request: %w", err)), "refresh_pr_read", "Conveyor cannot read the conflict-fix pull request.", core.RefusalThisAgent, "Check that the conflict-fix pull request exists and GitHub can read it."), conflictFixStep)
 	}
 	if target.Base.SHA != declaration.Revision {
 		declaration = s.discoverDocumentationPolicy(ctx, repo.GitHub, target.Base.SHA)
@@ -1212,7 +1217,7 @@ func (s *Service) dispatchedRefreshDocumentationAdmission(ctx context.Context, c
 	}
 	paths, err := changedPaths(forgeCtx, cfg, comparison)
 	if err != nil {
-		return nil, true, refuseChangeSafe(store.Refuse(fmt.Errorf("resolve documentation admission changed paths: %w", err)), "docs_paths", "Conveyor cannot list the changed paths for the documentation check.", core.RefusalThisAgent, "Check that GitHub can read the commits of the documentation comparison.")
+		return nil, true, submissionLimit(refuseChangeSafe(store.Refuse(fmt.Errorf("resolve documentation admission changed paths: %w", err)), "docs_paths", "Conveyor cannot list the changed paths for the documentation check.", core.RefusalThisAgent, "Check that GitHub can read the commits of the documentation comparison."), conflictFixStep)
 	}
 	evidence, err := documentationSubmissionEvidence(ctx, task.ID, head, target, paths, declaration)
 	return evidence, true, err
@@ -1224,11 +1229,11 @@ func (s *Service) dispatchedRefreshDocumentationAdmission(ctx context.Context, c
 // equality is accepted; exhaustion keeps the pull_request_head_mismatch
 // refusal for the final observed head. Missing, mis-based, malformed, and
 // forge-failed reads keep their existing refusal without mismatch retries.
-func (s *Service) observeSubmissionPR(ctx, forgeCtx context.Context, lookup func(context.Context, string, string) (github.SubmissionPullRequest, error), repo, branch, base, head string) (github.SubmissionPullRequest, error) {
+func (s *Service) observeSubmissionPR(ctx, forgeCtx context.Context, lookup func(context.Context, string, string) (github.SubmissionPullRequest, error), repo, branch, base, head, step string) (github.SubmissionPullRequest, error) {
 	for attempt := 0; ; attempt++ {
 		target, err := lookup(forgeCtx, repo, branch)
 		if err != nil {
-			return github.SubmissionPullRequest{}, refuseChangeSafe(store.Refuse(fmt.Errorf("read pull request for branch %s expected head %s: %w", branch, head, err)), "pr_read", "Conveyor cannot read the pull request of branch "+branch+".", core.RefusalThisAgent, "Check that GitHub can read the pull request of the branch.")
+			return github.SubmissionPullRequest{}, submissionLimit(refuseChangeSafe(store.Refuse(fmt.Errorf("read pull request for branch %s expected head %s: %w", branch, head, err)), "pr_read", "Conveyor cannot read the pull request of branch "+branch+".", core.RefusalThisAgent, "Check that GitHub can read the pull request of the branch."), step)
 		}
 		lagging := target.Number > 0 && target.Head.Ref == branch && target.Base.Ref == base && target.Head.SHA != head
 		if !lagging || attempt >= len(submissionPRHeadBackoff) {
@@ -1748,4 +1753,41 @@ func refuseRejectedHead(cause error, headSHA string) error {
 func refuseForgeContext(cause error, unchanged string) error {
 	return core.RefuseActor(cause, "forge_context", "Conveyor cannot reach GitHub with the workspace's GitHub connection.",
 		unchanged, core.RefusalOperator, "Check the GitHub connection of the workspace.")
+}
+
+// The step that a used-up GitHub request limit leaves to the calling agent,
+// by the act it repeats.
+const (
+	submitStep      = "Submit the same head again."
+	previewStep     = "Run the preview again."
+	conflictFixStep = "Submit the same conflict-fix head again."
+)
+
+// submissionLimit restates err, the refusal of a failed GitHub call, when the
+// workspace's GitHub App has used up its request limit. The connection, the
+// pull request and the commits are fine then, so the calling agent repeats its
+// act once the limit resets, and no person acts. The step names the reset time
+// only when GitHub gave one, rounded up to the second that a refusal shows, so
+// it is never early. What did not change and the cause stay. Every other
+// failure keeps err (req-refusal-next-step REQ-1, AC-1.3; DEC-255;
+// component-submission-merge).
+func submissionLimit(err error, text string) error {
+	t, limited := github.RateLimitRetryAt(err)
+	if !limited {
+		return err
+	}
+	var old *core.Refusal
+	if !errors.As(err, &old) {
+		return err
+	}
+	step := &core.RefusalStep{Actor: core.RefusalThisAgent, Text: "Wait for the limit to reset. " + text}
+	if !t.IsZero() {
+		step.Text = text
+		after := t.UTC().Truncate(time.Second)
+		if after.Before(t) {
+			after = after.Add(time.Second)
+		}
+		step.After = &after
+	}
+	return core.NewRefusal(old.Unwrap(), "submission_github_rate_limited", "The workspace's GitHub App has used up its GitHub request limit.", old.Unchanged, step)
 }

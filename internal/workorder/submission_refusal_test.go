@@ -2,16 +2,30 @@ package workorder
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"reflect"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/docsconfig"
 	"github.com/kidus-tiliksew/conveyor/internal/pipeline"
+	"github.com/kidus-tiliksew/conveyor/internal/riskpolicy"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/store/storetest"
+	githubtrigger "github.com/kidus-tiliksew/conveyor/internal/trigger/github"
 )
 
 // refusalCauseText is the refusal's message followed by the text of the error
@@ -213,5 +227,536 @@ func TestRefusalNextStepSubmissionHelpers(t *testing.T) {
 	}
 	if !errors.Is(cases[0].err, store.ErrRefusal) || !errors.Is(cases[4].err, store.ErrVerificationConflict) {
 		t.Fatal("refusal lost its class")
+	}
+}
+
+// Texts that a failing GitHub call holds and no refusal may show.
+const (
+	limitToken    = "ghs_limit-token-sentinel"
+	limitResponse = "github-response-sentinel"
+)
+
+// limitFixture is a claimed submission whose GitHub calls are recorded in
+// order. The call named failAt fails with fail for as long as fail is set.
+type limitFixture struct {
+	ctx           context.Context
+	st            store.Store
+	service       *Service
+	task, order   string
+	session, head string
+	calls         []string
+	failAt        string
+	fail          error
+	served        []error
+	tokens        []string
+	restore       func()
+	designID      string
+}
+
+func (f *limitFixture) call(name string) error {
+	f.calls = append(f.calls, name)
+	if f.fail == nil || name != f.failAt {
+		return nil
+	}
+	f.served = append(f.served, f.fail)
+	return f.fail
+}
+
+// newLimitFixture serves an ordinary submission with one matching design and
+// a recorded risk mode, or a conflict fix whose refresh is already dispatched.
+func newLimitFixture(t *testing.T, conflictFix bool, privateKey string) *limitFixture {
+	t.Helper()
+	f := &limitFixture{}
+	changed, policyState, base := []string{"internal/server.go"}, "absent", strings.Repeat("b", 40)
+	workspace := "demo"
+	if conflictFix {
+		c := newConflictSubmission(t, config.PolicyContract{})
+		c.dispatchExistingRefresh(t, strings.Repeat("a", 40), config.RefreshReviewDelta)
+		f.ctx, f.st, f.service, f.task, f.order, f.session, f.head = c.ctx, c.st, c.service, c.task.ID, c.order.ID, "fixer", strings.Repeat("a", 40)
+		changed, policyState, workspace = []string{"README.md"}, "present", "test"
+	} else {
+		d := documentationSubmission(t, "absent", "", nil, withRiskPolicy(riskpolicy.ModeRecord))
+		f.ctx, f.st, f.service, f.task, f.order, f.session, f.head = d.ctx, d.st, d.service, d.task.ID, d.job.ID, "implementer", strings.Repeat("a", 40)
+		design, version, err := f.st.CreateSystemDesign(f.ctx, core.SystemDesign{ID: "DESIGN-gov", Title: "Gov", Category: "Architecture"}, core.SystemDesignVersion{
+			Content: "# Gov\n\n```conveyor:governs\n- repo: app\n  paths:\n    - internal/**\n```", Origin: core.SystemDesignOriginOperator,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err = f.st.ConfirmSystemDesignVersion(f.ctx, design.ID, version.Version); err != nil {
+			t.Fatal(err)
+		}
+		f.designID = design.ID
+	}
+	policy, err := docsconfig.Parse([]byte("schema_version: 1\ndocs:\n  - path: docs/api.md\n    governs: [internal/**]\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.service.DiscoverDocumentationPolicy = func(_ context.Context, _, revision string) githubtrigger.DocumentationPolicyDiscovery {
+		_ = f.call("policy")
+		return githubtrigger.DocumentationPolicyDiscovery{Revision: revision, State: policyState, Policy: policy}
+	}
+	f.service.DiscoverRiskDeclaration = func(context.Context, string, string) riskpolicy.DeclarationInput {
+		_ = f.call("risk")
+		return riskpolicy.DeclarationInput{State: riskpolicy.DeclarationAbsent}
+	}
+	f.service.SubmissionChangedPaths = func(_ context.Context, _ *config.Config, task core.Task) ([]string, error) {
+		if err := f.call("paths"); err != nil {
+			return nil, fmt.Errorf("compare head %s: %w", task.ReviewedHeadSHA, err)
+		}
+		return changed, nil
+	}
+	f.restore = func() {
+		f.fail = nil
+		f.service.SubmissionPR = func(_ context.Context, _, branch string) (githubtrigger.SubmissionPullRequest, error) {
+			if err := f.call("pr"); err != nil {
+				return githubtrigger.SubmissionPullRequest{}, err
+			}
+			pr := githubtrigger.SubmissionPullRequest{Number: 54, URL: "https://github.com/acme/app/pull/54"}
+			pr.Head.SHA, pr.Head.Ref, pr.Base.SHA, pr.Base.Ref = f.head, branch, base, "main"
+			return pr, nil
+		}
+		f.service.ReviewDiffBetween = func(_ context.Context, _, _, head string) (string, error) {
+			if err := f.call("diff"); err != nil {
+				return "", fmt.Errorf("compare diff head %s: %w", head, err)
+			}
+			return "diff", nil
+		}
+		f.service.ReconcileSubmissionPR = func(context.Context, string, githubtrigger.SubmissionPullRequest, string) error {
+			return f.call("body")
+		}
+	}
+	f.restore()
+	f.service.WorkspaceGitHubApps = documentationAppStore{credential: core.WorkspaceGitHubAppCredential{
+		WorkspaceGitHubAppStatus: core.WorkspaceGitHubAppStatus{WorkspaceID: workspace, AppID: 41, InstallationID: 12, Connected: true}, PrivateKey: privateKey,
+	}}
+	f.service.GitHubApps = &githubtrigger.AppClient{Runner: func(token, _ string) githubtrigger.AppRunner {
+		return func(_ context.Context, args ...string) ([]byte, error) {
+			switch endpoint := args[1]; {
+			case strings.HasSuffix(endpoint, "/access_tokens"):
+				if err := f.call("token"); err != nil {
+					return nil, err
+				}
+				return json.Marshal(map[string]any{"token": limitToken, "expires_at": time.Now().Add(30 * time.Minute)})
+			case strings.HasPrefix(endpoint, "/app/installations/"):
+				if err := f.call("installation"); err != nil {
+					return nil, err
+				}
+				return []byte(`{"id":12,"app_id":41,"account":{"login":"acme"}}`), nil
+			default:
+				f.tokens = append(f.tokens, token)
+				if err := f.call("repositories"); err != nil {
+					return nil, err
+				}
+				return []byte(`[{"repositories":[{"full_name":"acme/app"}]}]`), nil
+			}
+		}
+	}}
+	return f
+}
+
+func (f *limitFixture) act(preview bool, dispositions ...core.SubmissionGovernanceDisposition) (map[string]any, error) {
+	if preview {
+		return f.service.PreviewSubmissionGovernance(f.ctx, f.order, f.session, f.head)
+	}
+	return f.service.SubmitForReviewWithOptions(f.ctx, f.order, f.session, f.head, SubmissionOptions{Dispositions: dispositions})
+}
+
+// limitState is what a refusal must leave: the claimed order, its running
+// job, the task, and the history.
+type limitState struct {
+	order  core.WorkOrder
+	jobs   []core.Job
+	task   core.Task
+	events []core.Event
+}
+
+func (f *limitFixture) state(t *testing.T) limitState {
+	t.Helper()
+	var state limitState
+	var errs [4]error
+	state.order, errs[0] = f.st.GetWorkOrder(f.ctx, f.order)
+	state.jobs, errs[1] = f.st.ListJobs(f.ctx, f.task)
+	state.task, errs[2] = f.st.GetTask(f.ctx, f.task)
+	state.events, errs[3] = f.st.ListEvents(f.ctx, f.task)
+	if err := errors.Join(errs[:]...); err != nil {
+		t.Fatal(err)
+	}
+	return state
+}
+
+// added lists the kinds of the events after before, once before is proved to
+// be the unchanged start of the history.
+func (s limitState) added(t *testing.T, before limitState) []string {
+	t.Helper()
+	if len(s.events) < len(before.events) || !reflect.DeepEqual(s.events[:len(before.events)], before.events) {
+		t.Fatal("the earlier history changed")
+	}
+	kinds := []string{}
+	for _, event := range s.events[len(before.events):] {
+		kinds = append(kinds, event.Kind)
+	}
+	return kinds
+}
+
+func (s limitState) running(order string) bool {
+	for _, job := range s.jobs {
+		if job.ID == order {
+			return s.order.State == core.WorkOrderClaimed && job.State == core.JobRunning
+		}
+	}
+	return false
+}
+
+// checkLimitRefusal compares the whole refusal with want, its texts included.
+func checkLimitRefusal(t *testing.T, err error, want core.RefusalBody) {
+	t.Helper()
+	var refusal *core.Refusal
+	if !errors.As(err, &refusal) || !errors.Is(err, store.ErrRefusal) {
+		t.Fatalf("no typed refusal marked as a refusal: %v", err)
+	}
+	got := refusal.Body()
+	after, words := "", ""
+	if got.NextStep != nil && got.NextStep.After != nil {
+		after = got.NextStep.After.Format(time.RFC3339Nano)
+	}
+	if want.NextStep.After != nil {
+		words = " Not before " + want.NextStep.After.Format(time.RFC3339) + "."
+	}
+	raw, marshalErr := json.Marshal(got)
+	if marshalErr != nil {
+		t.Fatal(marshalErr)
+	}
+	for _, text := range []string{err.Error(), string(raw), got.ToolText(""), got.CommandText()} {
+		if strings.Contains(text, limitResponse) || strings.Contains(text, limitToken) {
+			t.Errorf("a GitHub response or token sentinel is in the text %q", text)
+		}
+	}
+	if !reflect.DeepEqual(got, want) {
+		wanted, _ := json.Marshal(want)
+		t.Errorf("refusal\n got %s after=%q\nwant %s", raw, after, wanted)
+	}
+	text := want.Message + " " + want.Unchanged + " Next: " + want.NextStep.Actor.Words() + ": " + want.NextStep.Text + words
+	if got.CommandText() != text || got.ToolText("") != want.Error+": "+text {
+		t.Errorf("texts\n got %q\n and %q\nwant %q", got.CommandText(), got.ToolText(""), text)
+	}
+}
+
+// limitBody is the answer to a used-up request limit. An empty after means
+// that GitHub gave no time.
+func limitBody(t *testing.T, unchanged, step, after string) core.RefusalBody {
+	t.Helper()
+	next := &core.RefusalStep{Actor: core.RefusalThisAgent, Text: "Wait for the limit to reset. " + step}
+	if after != "" {
+		at, err := time.Parse(time.RFC3339, after)
+		if err != nil {
+			t.Fatal(err)
+		}
+		at = at.UTC()
+		next.Text, next.After = step, &at
+	}
+	return core.RefusalBody{Error: "submission_github_rate_limited", Message: "The workspace's GitHub App has used up its GitHub request limit.", Unchanged: unchanged, NextStep: next}
+}
+
+// TestSubmissionLimit fails each GitHub call of a submission, a preview and a
+// conflict fix once with a used-up request limit and once with every other
+// failure. The limit has its own code, the calling agent as the one who acts,
+// and a reset time that is never early. Every other failure keeps its answer.
+// The refusal leaves the claim, and the same act succeeds afterwards
+// (req-refusal-next-step REQ-1, AC-1.3; DEC-255; component-submission-merge).
+func TestSubmissionLimit(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	privateKey := string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}))
+	const (
+		change  = "Conveyor did not hand this change to review."
+		applied = "Conveyor applied no design dispositions."
+		submit  = "Submit the same head again."
+		preview = "Run the preview again."
+		fix     = "Submit the same conflict-fix head again."
+		agent   = core.RefusalThisAgent
+		person  = core.RefusalOperator
+	)
+	early := []string{}
+	late := []string{"risk.rated", "task.context_design_added"}
+	noPR := func(s *Service) { s.SubmissionPR = nil }
+	noDiff := func(s *Service) { s.ReviewDiffBetween = nil }
+	noBody := func(s *Service) { s.ReconcileSubmissionPR = nil }
+	head := strings.Repeat("a", 40)
+	// access marks a call that first gets the workspace's GitHub access: the
+	// installation, the token and the repository list. Leaving its hook out
+	// makes the service read that access.
+	rows := []struct {
+		name      string
+		access    func(*Service)
+		calls     []string
+		code      string
+		message   string
+		actor     core.RefusalActor
+		step      string
+		unchanged string
+		again     string
+		added     []string
+	}{
+		{"S1", noPR, nil, "forge_context", "Conveyor cannot reach GitHub with the workspace's GitHub connection.", person, "Check the GitHub connection of the workspace.", change, submit, early},
+		{"P1", noPR, nil, "forge_context", "Conveyor cannot reach GitHub with the workspace's GitHub connection.", person, "Check the GitHub connection of the workspace.", applied, preview, early},
+		{"S2", nil, []string{"pr"}, "pr_read", "Conveyor cannot read the pull request of branch conveyor/evidence-task.", agent, "Check that GitHub can read the pull request of the branch.", change, submit, early},
+		{"P2", nil, []string{"pr"}, "pr_read", "Conveyor cannot read the pull request of branch conveyor/evidence-task.", agent, "Check that GitHub can read the pull request of the branch.", change, preview, early},
+		{"S3", nil, []string{"pr", "paths"}, "governance_paths", "Conveyor cannot list the changed paths for the design check.", agent, "Check the base and head commits that list the changed paths.", change, submit, early},
+		{"P3", nil, []string{"pr", "paths"}, "governance_paths", "Conveyor cannot list the changed paths for the design check.", agent, "Check the base and head commits that list the changed paths.", change, preview, early},
+		{"S4", noDiff, []string{"pr", "paths"}, "submission_diff", "Conveyor cannot read the review diff for head " + head + " from GitHub.", agent, "Check that GitHub can read the base and head commits of the comparison.", change, submit, early},
+		{"S5", nil, []string{"pr", "paths", "diff"}, "submission_diff", "Conveyor cannot read the review diff for head " + head + " from GitHub.", agent, "Check that GitHub can read the base and head commits of the comparison.", change, submit, early},
+		{"S6", noBody, []string{"pr", "paths", "diff", "policy", "risk"}, "forge_context", "Conveyor cannot reach GitHub with the workspace's GitHub connection.", person, "Check the GitHub connection of the workspace.", change, submit, late},
+		{"S7", nil, []string{"pr", "paths", "diff", "policy", "risk", "body"}, "pr_body_sync", "Conveyor cannot update the task link in the pull request body.", agent, "Check that Conveyor can update the pull request body.", change, submit, late},
+		{"F1", noPR, []string{"policy"}, "refresh_forge", "Conveyor cannot reach GitHub for the conflict fix.", person, "Check the GitHub access of the workspace for the conflict fix.", change, fix, early},
+		{"F2", nil, []string{"policy", "pr"}, "refresh_pr_read", "Conveyor cannot read the conflict-fix pull request.", agent, "Check that the conflict-fix pull request exists and GitHub can read it.", change, fix, early},
+		{"F3", nil, []string{"policy", "pr", "policy", "paths"}, "docs_paths", "Conveyor cannot list the changed paths for the documentation check.", agent, "Check that GitHub can read the commits of the documentation comparison.", change, fix, early},
+	}
+	detail := errors.New(limitResponse + " for " + limitToken)
+	reset := time.Date(2026, 12, 23, 10, 7, 36, 0, time.FixedZone("UTC+3", 3*60*60))
+	kinds := []struct {
+		name      string
+		fail      error
+		limited   bool
+		at        time.Time
+		after     string
+		category  githubtrigger.ForgeErrorCategory
+		transient bool
+	}{
+		{"untimed", githubtrigger.RateLimitedError(time.Time{}, detail), true, time.Time{}, "", githubtrigger.ForgeRateLimited, false},
+		{"exact", githubtrigger.RateLimitedError(reset, detail), true, reset, "2026-12-23T07:07:36Z", githubtrigger.ForgeRateLimited, false},
+		{"fractional", githubtrigger.RateLimitedError(reset.Add(time.Millisecond), detail), true, reset.Add(time.Millisecond), "2026-12-23T07:07:37Z", githubtrigger.ForgeRateLimited, false},
+		{"permission", githubtrigger.PermissionError(detail), false, time.Time{}, "", githubtrigger.ForgePermission, false},
+		{"transport", &githubtrigger.Error{Category: githubtrigger.ForgeRequest, Err: detail}, false, time.Time{}, "", githubtrigger.ForgeRequest, true},
+		{"status", githubtrigger.StatusError(http.StatusBadGateway, detail), false, time.Time{}, "", githubtrigger.ForgeStatus, true},
+		{"limit words", githubtrigger.StatusError(http.StatusConflict, fmt.Errorf("API rate limit exceeded: %w", detail)), false, time.Time{}, "", githubtrigger.ForgeStatus, false},
+	}
+	for _, row := range rows {
+		stages := []string{""}
+		if row.access != nil {
+			stages = []string{"installation", "token", "repositories"}
+		}
+		for i, stage := range stages {
+			name, calls := row.name, slices.Clone(row.calls)
+			if stage != "" {
+				name, calls = name+" "+stage, append(calls, stages[:i+1]...)
+			}
+			for _, kind := range kinds {
+				t.Run(name+"/"+kind.name, func(t *testing.T) {
+					isPreview, isFix := row.name[0] == 'P', row.name[0] == 'F'
+					f := newLimitFixture(t, isFix, privateKey)
+					if row.access != nil {
+						row.access(f.service)
+					}
+					f.failAt, f.fail = calls[len(calls)-1], kind.fail
+					before := f.state(t)
+					result, err := f.act(isPreview)
+					if result != nil || err == nil {
+						t.Fatalf("result=%v err=%v", result, err)
+					}
+					// The call failed as injected, after each earlier call
+					// succeeded once. A used-up limit is never read again.
+					wantCalls := slices.Clone(calls)
+					if row.name == "F2" && kind.transient {
+						wantCalls = append(wantCalls, "pr", "pr")
+					}
+					if !slices.Equal(f.calls, wantCalls) {
+						t.Errorf("GitHub calls %v, want %v", f.calls, wantCalls)
+					}
+					if len(f.served) == 0 || !strings.Contains(f.served[0].Error(), limitResponse) || !strings.Contains(f.served[0].Error(), limitToken) {
+						t.Fatalf("the fake returned %v without the sentinels", f.served)
+					}
+					if row.access == nil && (!strings.Contains(refusalCauseText(err), limitResponse) || !strings.Contains(refusalCauseText(err), limitToken)) {
+						t.Errorf("the cause lost the GitHub detail: %s", refusalCauseText(err))
+					}
+					if stage == "repositories" && !slices.Equal(f.tokens, []string{limitToken}) {
+						t.Errorf("the repository read used tokens %q", f.tokens)
+					}
+					want := core.RefusalBody{Error: row.code, Message: row.message, Unchanged: row.unchanged, NextStep: &core.RefusalStep{Actor: row.actor, Text: row.step}}
+					if kind.limited {
+						want = limitBody(t, row.unchanged, row.again, kind.after)
+					}
+					checkLimitRefusal(t, err, want)
+					if at, limited := githubtrigger.RateLimitRetryAt(err); limited != kind.limited || !at.Equal(kind.at) || githubtrigger.ErrorCategory(err) != kind.category {
+						t.Errorf("cause: limited=%t at=%s category=%s", limited, at, githubtrigger.ErrorCategory(err))
+					}
+					after := f.state(t)
+					if !after.running(f.order) || !reflect.DeepEqual(after.order, before.order) || !reflect.DeepEqual(after.jobs, before.jobs) || !reflect.DeepEqual(after.task, before.task) {
+						t.Errorf("the refusal changed the claim:\nbefore %+v\n after %+v", before, after)
+					}
+					if added := after.added(t, before); !slices.Equal(added, row.added) {
+						t.Errorf("the refusal added events %q, want %q", added, row.added)
+					}
+					// The same act then succeeds, and the same reads show the
+					// writes that the refusal did not make.
+					f.restore()
+					result, err = f.act(isPreview)
+					if err != nil {
+						t.Fatal(err)
+					}
+					done := f.state(t)
+					added := done.added(t, after)
+					switch {
+					case isPreview:
+						raw, _ := json.Marshal(result["governance_candidates"])
+						if !strings.Contains(string(raw), f.designID) || len(added) != 0 {
+							t.Errorf("preview %s added %q", raw, added)
+						}
+					case isFix:
+						if result["refresh_already_dispatched"] != true || result["replayed"] != nil || done.order.State != core.WorkOrderSubmitted || !slices.Contains(added, "work_order.updated") {
+							t.Errorf("conflict fix %v added %q", result, added)
+						}
+					default:
+						if result["await_review"] != true || done.order.State != core.WorkOrderSubmitted || !slices.Contains(added, "pull_request.opened") || !slices.Contains(added, "work_order.updated") {
+							t.Errorf("submission %v added %q", result, added)
+						}
+					}
+				})
+			}
+		}
+	}
+
+	// A failure that can pass still gets its next read.
+	t.Run("F2/read again", func(t *testing.T) {
+		f := newLimitFixture(t, true, privateKey)
+		read := f.service.SubmissionPR
+		f.failAt, f.fail = "pr", githubtrigger.StatusError(http.StatusBadGateway, detail)
+		f.service.SubmissionPR = func(ctx context.Context, repo, branch string) (githubtrigger.SubmissionPullRequest, error) {
+			pr, err := read(ctx, repo, branch)
+			f.fail = nil
+			return pr, err
+		}
+		result, err := f.act(false)
+		if want := []string{"policy", "pr", "pr", "policy", "paths"}; err != nil || result["refresh_already_dispatched"] != true || len(f.served) != 1 || !slices.Equal(f.calls, want) {
+			t.Fatalf("result=%v err=%v served=%v calls=%v", result, err, f.served, f.calls)
+		}
+	})
+
+	// Conveyor has already rated the head and attached the designs when a late
+	// limit refuses. The same head then goes through admission again.
+	attach := core.SubmissionGovernanceDisposition{DesignID: "DESIGN-gov", Disposition: core.SubmissionGovernanceAttach}
+	skip := core.SubmissionGovernanceDisposition{DesignID: "DESIGN-gov", Disposition: core.SubmissionGovernanceSkip, Reason: "the invariants do not apply"}
+	for _, failAt := range []string{"repositories", "body"} {
+		for _, tc := range []struct {
+			name         string
+			dispositions []core.SubmissionGovernanceDisposition
+			attached     int
+		}{{"default", nil, 1}, {"attach", []core.SubmissionGovernanceDisposition{attach}, 1}, {"skip", []core.SubmissionGovernanceDisposition{skip}, 0}} {
+			t.Run("late "+failAt+"/"+tc.name, func(t *testing.T) {
+				f := newLimitFixture(t, false, privateKey)
+				if failAt == "repositories" {
+					noBody(f.service)
+				}
+				f.failAt, f.fail = failAt, githubtrigger.RateLimitedError(reset, detail)
+				_, err := f.act(false, tc.dispositions...)
+				checkLimitRefusal(t, err, limitBody(t, change, submit, "2026-12-23T07:07:36Z"))
+				refused := f.state(t)
+				designs, designErr := store.TaskContextForTask(f.ctx, f.st, f.task)
+				ratings, ratingErr := f.st.ListTaskRiskRatings(f.ctx, f.task)
+				if len(f.served) != 1 || designErr != nil || ratingErr != nil || len(designs.Designs) != tc.attached || len(ratings) != 1 || !refused.running(f.order) {
+					t.Fatalf("after the limit: served=%v designs=%+v ratings=%+v errors=%v %v", f.served, designs.Designs, ratings, designErr, ratingErr)
+				}
+				f.restore()
+				result, err := f.act(false, tc.dispositions...)
+				if tc.name == "attach" {
+					// The design is attached, so it is no longer a candidate.
+					checkLimitRefusal(t, err, core.RefusalBody{Error: "design_not_candidate", Message: `governance disposition design_id "DESIGN-gov" is not a current candidate (candidates: )`,
+						Unchanged: change, NextStep: &core.RefusalStep{Actor: agent, Text: "Use only the current preview candidates."}})
+					if again := f.state(t); !reflect.DeepEqual(again, refused) {
+						t.Fatalf("the second refusal changed state:\nbefore %+v\n after %+v", refused, again)
+					}
+					candidates, previewErr := f.act(true)
+					if left, ok := candidates["governance_candidates"].([]core.SubmissionGovernanceCandidate); previewErr != nil || !ok || len(left) != 0 {
+						t.Fatalf("preview=%v err=%v", candidates, previewErr)
+					}
+					result, err = f.act(false)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				receipt, ok := result["governance"].(core.SubmissionGovernanceResult)
+				if !ok || len(receipt.Attached) != 0 || len(receipt.Skipped) != 1-tc.attached || result["replayed"] != nil {
+					t.Fatalf("result=%v", result)
+				}
+				done := f.state(t)
+				designs, designErr = store.TaskContextForTask(f.ctx, f.st, f.task)
+				ratings, ratingErr = f.st.ListTaskRiskRatings(f.ctx, f.task)
+				added := done.added(t, refused)
+				if designErr != nil || ratingErr != nil || len(designs.Designs) != tc.attached || len(ratings) != 1 || done.order.State != core.WorkOrderSubmitted ||
+					!slices.Contains(added, "pull_request.opened") || slices.Contains(added, "risk.rated") || slices.Contains(added, "task.context_design_added") {
+					t.Fatalf("after the second submission: designs=%+v ratings=%+v added=%q errors=%v %v", designs.Designs, ratings, added, designErr, ratingErr)
+				}
+			})
+		}
+	}
+
+	// The real GitHub client carries the limit from an HTTP answer to the
+	// refusal, on every request that a submission makes and on a later page.
+	// Each access reads the repository list again.
+	original := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = original })
+	requests := []string{"installation", "token", "repositories 1", "repositories 1 page 2", "pull request", "repositories 2", "changed files", "repositories 3", "diff", "repositories 4", "body"}
+	for i := range len(requests) + 1 {
+		limited := append(slices.Clone(requests), "none")[i]
+		t.Run("REST/"+limited, func(t *testing.T) {
+			f := newLimitFixture(t, false, privateKey)
+			f.service.GitHubApps = &githubtrigger.AppClient{}
+			f.service.Dispatcher.GitHubApps, f.service.Dispatcher.WorkspaceGitHubApps = f.service.GitHubApps, f.service.WorkspaceGitHubApps
+			f.service.SubmissionPR, f.service.SubmissionChangedPaths, f.service.ReviewDiffBetween, f.service.ReconcileSubmissionPR = nil, nil, nil, nil
+			var seen []string
+			lists := 0
+			http.DefaultTransport = appTestTransport(func(r *http.Request) (*http.Response, error) {
+				name, body, header := "", "", http.Header{}
+				switch path := r.URL.Path; {
+				case path == "/app/installations/12":
+					name, body = "installation", `{"id":12,"app_id":41,"account":{"login":"acme"}}`
+				case path == "/app/installations/12/access_tokens":
+					name, body = "token", fmt.Sprintf(`{"token":%q,"expires_at":%q}`, limitToken, time.Now().Add(30*time.Minute).Format(time.RFC3339))
+				case path == "/installation/repositories" && r.URL.Query().Get("page") == "2":
+					name, body = fmt.Sprintf("repositories %d page 2", lists), `{"repositories":[{"full_name":"acme/app"}]}`
+				case path == "/installation/repositories":
+					lists++
+					name, body = fmt.Sprintf("repositories %d", lists), `{"repositories":[{"full_name":"acme/app"}]}`
+					if lists == 1 {
+						body = `{"repositories":[]}`
+						header.Set("Link", `<https://api.github.com/installation/repositories?per_page=100&page=2>; rel="next"`)
+					}
+				case path == "/repos/acme/app/pulls":
+					name, body = "pull request", fmt.Sprintf(`[{"number":54,"html_url":"https://github.com/acme/app/pull/54","head":{"sha":%q,"ref":"conveyor/evidence-task"},"base":{"sha":%q,"ref":"main"}}]`, f.head, strings.Repeat("b", 40))
+				case strings.HasPrefix(path, "/repos/acme/app/compare/") && strings.Contains(r.Header.Get("Accept"), "diff"):
+					name, body = "diff", "diff"
+				case strings.HasPrefix(path, "/repos/acme/app/compare/"):
+					name, body = "changed files", `{"files":[{"filename":"internal/server.go"}]}`
+				case path == "/repos/acme/app/pulls/54" && r.Method == http.MethodPatch:
+					name, body = "body", "{}"
+				default:
+					t.Errorf("unexpected GitHub request %s %s", r.Method, r.URL)
+				}
+				if len(seen) > 1 && r.Header.Get("Authorization") != "Bearer "+limitToken {
+					t.Errorf("%s did not use the workspace token", name)
+				}
+				seen = append(seen, name)
+				status := http.StatusOK
+				if name == limited {
+					status, body = http.StatusForbidden, fmt.Sprintf(`{"message":%q}`, detail)
+					header.Set("X-RateLimit-Remaining", "0")
+					header.Set("X-RateLimit-Reset", strconv.FormatInt(reset.Unix(), 10))
+				}
+				return &http.Response{StatusCode: status, Header: header, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+			})
+			result, err := f.act(false)
+			if want := requests[:min(i+1, len(requests))]; !slices.Equal(seen, want) {
+				t.Fatalf("GitHub requests %q, want %q", seen, want)
+			}
+			if limited == "none" {
+				if err != nil || result["await_review"] != true {
+					t.Fatalf("result=%v err=%v", result, err)
+				}
+				return
+			}
+			checkLimitRefusal(t, err, limitBody(t, change, submit, "2026-12-23T07:07:36Z"))
+		})
 	}
 }
