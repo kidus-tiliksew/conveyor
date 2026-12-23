@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -92,12 +93,30 @@ type taskMapWire struct {
 		MergedTaskCount int    `json:"merged_task_count"`
 		TotalTaskCount  int    `json:"total_task_count"`
 	} `json:"requirements"`
+	HiddenDependencies []taskMapHiddenDependency `json:"hidden_dependencies"`
+	StatusLabels       []taskMapStatusLabel      `json:"status_labels"`
+	LegendGroups       []taskMapLegendGroup      `json:"legend_groups"`
 }
+
+// The words the map prints, in served order.
+var (
+	wantTaskMapStatusLabels = []taskMapStatusLabel{
+		{"blocked", "Blocked"}, {"plan_gate", "Plan gate"}, {"merge_gate", "Merge gate"}, {"needs_you", "Needs you"},
+		{"running", "Running"}, {"ready", "Ready"}, {"parked", "Parked"},
+	}
+	wantTaskMapLegendGroups = []taskMapLegendGroup{
+		{"needs_you", "Needs you", "needs_you"}, {"working", "Working", "running"}, {"queued", "Queued", "ready"},
+		{"blocked", "Blocked", "blocked"}, {"finished", "Finished", "merged"},
+	}
+)
+
+const taskMapTestEvent = "TASK-MAP-HANDLER-EVENT-SENTINEL"
 
 // The task map answers one compact envelope per req-board-map AC-3.1: the
 // strict field allowlist, both finished-task scopes, the repository filter
-// with its alias, counts independent of the filters, and the shared compact
-// next action (DEC-61).
+// with its alias, counts independent of the filters, the shared compact next
+// action, and the map's own words: each hidden dependency's label and the
+// status and legend labels (DEC-276).
 func TestTaskMapEnvelopeScopesAndFilters(t *testing.T) {
 	ctx := store.WithActor(t.Context(), store.SystemActor())
 	st := store.NewMemory()
@@ -125,13 +144,18 @@ func TestTaskMapEnvelopeScopesAndFilters(t *testing.T) {
 		if err := json.Unmarshal(response.Body.Bytes(), &envelope); err != nil {
 			t.Fatalf("%s decode envelope: %v body=%s", query, err, raw)
 		}
-		if keys := mapKeys(envelope); !slices.Equal(keys, []string{"requirements", "tasks"}) {
+		if keys := mapKeys(envelope); !slices.Equal(keys, []string{"hidden_dependencies", "legend_groups", "requirements", "status_labels", "tasks"}) {
 			t.Fatalf("%s envelope keys=%v", query, keys)
 		}
 		allowed := []string{"blocking_task_ids", "depends_on", "id", "last_event_at", "next_action", "repo", "requirements", "state", "title", "unsatisfiable_task_ids"}
 		for _, item := range envelope["tasks"] {
 			if keys := mapKeys(item); !slices.Equal(keys, allowed) {
 				t.Fatalf("%s task keys=%v want %v", query, keys, allowed)
+			}
+		}
+		for _, item := range envelope["hidden_dependencies"] {
+			if keys := mapKeys(item); !slices.Equal(keys, []string{"id", "label", "state", "title"}) {
+				t.Fatalf("%s hidden dependency keys=%v", query, keys)
 			}
 		}
 		var decoded taskMapWire
@@ -156,6 +180,12 @@ func TestTaskMapEnvelopeScopesAndFilters(t *testing.T) {
 		}
 		if len(decoded.Requirements) != 1 || decoded.Requirements[0].ID != f.requirement || decoded.Requirements[0].OpenTaskCount != 2 || decoded.Requirements[0].MergedTaskCount != 2 || decoded.Requirements[0].TotalTaskCount != 4 {
 			t.Fatalf("%s requirements=%+v", query, decoded.Requirements)
+		}
+		if !slices.Equal(decoded.StatusLabels, wantTaskMapStatusLabels) {
+			t.Fatalf("%s status labels=%+v want %+v", query, decoded.StatusLabels, wantTaskMapStatusLabels)
+		}
+		if !slices.Equal(decoded.LegendGroups, wantTaskMapLegendGroups) {
+			t.Fatalf("%s legend groups=%+v want %+v", query, decoded.LegendGroups, wantTaskMapLegendGroups)
 		}
 		return decoded
 	}
@@ -193,9 +223,67 @@ func TestTaskMapEnvelopeScopesAndFilters(t *testing.T) {
 	read("&include_finished=true&repository=conveyor", f.openConveyor, f.depClosed, f.unrelated)
 	read("&include_finished=false", f.openConveyor, f.openApp, f.depMerged, f.depClosed)
 	empty := call("&repository=absent")
-	if empty.Code != http.StatusOK || !strings.Contains(empty.Body.String(), `"tasks":[]`) {
+	if empty.Code != http.StatusOK || !strings.Contains(empty.Body.String(), `"tasks":[]`) || !strings.Contains(empty.Body.String(), `"hidden_dependencies":[],`+taskMapTestWords) {
 		t.Fatalf("empty selection status=%d body=%s", empty.Code, empty.Body.String())
 	}
+
+	// One web task waits on an open, a merged, and a closed api task. The
+	// filter hides all three, and the answer states each one's title, state,
+	// and label, and nothing else of it.
+	seedCtx := store.WithActor(store.WithWorkspace(ctx, "demo"), store.Actor{ID: "operator", Role: core.ActorHuman})
+	seed := func(title, repo string, dependencies ...string) string {
+		t.Helper()
+		id := "demo-" + core.NewTaskID()
+		task := core.Task{ID: id, Workspace: "demo", Repo: repo, BaseBranch: "main", Branch: "conveyor/task-" + id, Title: title, Body: taskMapTestBody, State: core.TaskQueued, NextStage: core.StageImplement, CreatedAt: time.Now().UTC()}
+		if err := st.CreateTaskWithDependencies(seedCtx, task, dependencies); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	open, merged, closed := seed("open api", "api"), seed("merged api", "api"), seed("closed api", "api")
+	waiting := seed("waiting web", "web", open, merged, closed)
+	if err := st.AppendEvent(seedCtx, core.Event{TaskID: open, Kind: "pipeline.dispatched", ActorRole: core.ActorSystem, At: time.Now().UTC(), Payload: core.JSONPayload(map[string]any{"note": taskMapTestEvent})}); err != nil {
+		t.Fatal(err)
+	}
+	plane := taskops.New(st)
+	for id, command := range map[string]core.TaskCommand{merged: core.TaskMergeRecover, closed: core.TaskCancel} {
+		if _, err := plane.Perform(seedCtx, id, taskops.Command{Kind: command}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := []taskMapHiddenDependency{
+		{open, "open api", core.TaskQueued, "Hidden by the repository filter"},
+		{merged, "merged api", core.TaskMerged, "Merged"},
+		{closed, "closed api", core.TaskClosed, "Closed"},
+	}
+	sort.Slice(want, func(i, j int) bool { return want[i].ID < want[j].ID })
+	filtered := read("&repository=web", waiting)
+	if !slices.Equal(filtered.HiddenDependencies, want) {
+		t.Fatalf("hidden dependencies=%+v want %+v", filtered.HiddenDependencies, want)
+	}
+	if body := call("&repository=web").Body.String(); strings.Contains(body, taskMapTestEvent) {
+		t.Fatalf("the answer carried a hidden task's event: %s", body)
+	}
+	if finished := read("&include_finished=true&repository=web", waiting); !slices.Equal(finished.HiddenDependencies, want) {
+		t.Fatalf("hidden dependencies with Finished on=%+v want %+v", finished.HiddenDependencies, want)
+	}
+	both := read("&repository=web&repository=api", waiting, open, merged, closed)
+	if len(both.HiddenDependencies) != 0 {
+		t.Fatalf("an answer that carries every dependency hides %+v", both.HiddenDependencies)
+	}
+	// The body and event the answers leave out are stored.
+	stored, err := st.GetTask(seedCtx, open)
+	if err != nil {
+		t.Fatal(err)
+	}
+	events, err := st.ListEvents(seedCtx, open)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Body != taskMapTestBody || !slices.ContainsFunc(events, func(event core.Event) bool { return strings.Contains(string(event.Payload), taskMapTestEvent) }) {
+		t.Fatalf("the hidden task stores no sentinel: body=%q events=%d", stored.Body, len(events))
+	}
+
 	for _, query := range []string{"&include_finished=maybe", "&include_finished=", "&state=unknown"} {
 		if response := call(query); response.Code != http.StatusBadRequest {
 			t.Fatalf("%s status=%d body=%s", query, response.Code, response.Body.String())
@@ -263,7 +351,7 @@ func TestTaskMapAuthorizationAndWorkspaceIsolation(t *testing.T) {
 		t.Fatalf("other map status=%d body=%s", operated.Code, operated.Body.String())
 	}
 	empty := call("viewer", "?workspace_id=empty")
-	if empty.Code != http.StatusOK || strings.TrimSpace(empty.Body.String()) != `{"tasks":[],"requirements":[]}` {
+	if empty.Code != http.StatusOK || strings.TrimSpace(empty.Body.String()) != `{"tasks":[],"requirements":[],"hidden_dependencies":[],`+taskMapTestWords+`}` {
 		t.Fatalf("empty workspace status=%d body=%s", empty.Code, empty.Body.String())
 	}
 }
@@ -275,4 +363,89 @@ func mapKeys[V any](values map[string]V) []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+// taskMapTestWords is the status and legend labels as every answer carries
+// them, an empty one included.
+const taskMapTestWords = `"status_labels":[{"id":"blocked","label":"Blocked"},{"id":"plan_gate","label":"Plan gate"},{"id":"merge_gate","label":"Merge gate"},{"id":"needs_you","label":"Needs you"},{"id":"running","label":"Running"},{"id":"ready","label":"Ready"},{"id":"parked","label":"Parked"}],` +
+	`"legend_groups":[{"id":"needs_you","label":"Needs you","status":"needs_you"},{"id":"working","label":"Working","status":"running"},{"id":"queued","label":"Queued","status":"ready"},{"id":"blocked","label":"Blocked","status":"blocked"},{"id":"finished","label":"Finished","status":"merged"}]`
+
+// taskMapFailingStore answers one of the map's reads with its real data and
+// an error together, so a handler that ignored the error would serve the data.
+type taskMapFailingStore struct {
+	store.Store
+	// failing names the read, and failAt the call of it that fails.
+	failing string
+	failAt  int
+	calls   map[string]int
+	// populated records that the failing call returned data.
+	populated bool
+}
+
+var errTaskMapTest = errors.New("TASK-MAP-STORE-ERROR-SENTINEL")
+
+func (s *taskMapFailingStore) result(read string, populated bool, err error) error {
+	s.calls[read]++
+	if err != nil || s.failing != read || s.calls[read] != s.failAt {
+		return err
+	}
+	s.populated = populated
+	return errTaskMapTest
+}
+
+func (s *taskMapFailingStore) ListTaskMap(ctx context.Context, query store.TaskMapQuery) (store.TaskMap, error) {
+	got, err := s.Store.ListTaskMap(ctx, query)
+	return got, s.result("map", len(got.Tasks) > 0 && len(got.HiddenDependencies) > 0, err)
+}
+
+func (s *taskMapFailingStore) ReadActivityInputs(ctx context.Context, taskIDs []string, at time.Time) (store.ActivityInputs, error) {
+	got, err := s.Store.ReadActivityInputs(ctx, taskIDs, at)
+	return got, s.result("activity", len(got.Markers) > 0, err)
+}
+
+func (s *taskMapFailingStore) ListDependencyBlockers(ctx context.Context, taskIDs []string) (map[string]store.DependencyBlockers, error) {
+	got, err := s.Store.ListDependencyBlockers(ctx, taskIDs)
+	return got, s.result("blockers", len(got) > 0, err)
+}
+
+// A failed store read fails the whole map: the answer is the generic error,
+// with no task and no store error text in it (component-web-task-surfaces
+// rule 3).
+func TestTaskMapFailsWhole(t *testing.T) {
+	ctx := store.WithActor(t.Context(), store.SystemActor())
+	st := store.NewMemory()
+	f := seedTaskMap(t, ctx, st, "demo")
+	call := func(failing *taskMapFailingStore) *httptest.ResponseRecorder {
+		failing.Store, failing.calls = st, map[string]int{}
+		server := NewServer(failing)
+		server.BearerToken, server.Workspace = "token", "demo"
+		server.Credentials = staticCredentialVerifier{"token": {ID: "pat_1", OwnerUserID: "usr_1", Kind: core.CredentialUser, Scope: core.CredentialScopeOperator}}
+		response := httptest.NewRecorder()
+		server.Handler().ServeHTTP(response, authenticatedMemoryRead(server, httptest.NewRequest(http.MethodGet, "/v1/task-map?workspace_id=demo&repository=conveyor", nil)))
+		return response
+	}
+	for _, c := range []struct {
+		read   string
+		failAt int
+	}{
+		{"map", 1},
+		{"activity", 1},
+		// The next-action projection reads the blockers as its input, and the
+		// route then reads them for its own two arrays.
+		{"blockers", 1},
+		{"blockers", 2},
+	} {
+		good := call(&taskMapFailingStore{})
+		if good.Code != http.StatusOK || !strings.Contains(good.Body.String(), f.openConveyor) || !strings.Contains(good.Body.String(), "merged dependency") {
+			t.Fatalf("%s call %d: working read status=%d body=%s", c.read, c.failAt, good.Code, good.Body.String())
+		}
+		failing := &taskMapFailingStore{failing: c.read, failAt: c.failAt}
+		response := call(failing)
+		if failing.calls[c.read] != c.failAt || !failing.populated {
+			t.Fatalf("%s call %d: calls=%v populated=%v, want this call to fail with data", c.read, c.failAt, failing.calls, failing.populated)
+		}
+		if response.Code != http.StatusInternalServerError || response.Body.String() != "internal server error\n" {
+			t.Fatalf("%s call %d: failed read status=%d body=%s", c.read, c.failAt, response.Code, response.Body.String())
+		}
+	}
 }

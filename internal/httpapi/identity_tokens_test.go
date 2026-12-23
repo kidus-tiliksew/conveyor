@@ -232,3 +232,36 @@ func TestPersonalAccessTokenRoutesAreAbsentWithoutADurableCredentialStore(t *tes
 		t.Fatalf("memory-store list status=%d body=%s", response.Code, response.Body.String())
 	}
 }
+
+func TestOwnTokenArrayPages(t *testing.T) {
+	owned := []core.PersonalAccessToken{
+		{ID: "pat_b", UserID: "owner", Label: "second", CreatedAt: time.Unix(2, 0).UTC()},
+		{ID: "pat_c", UserID: "owner", Label: "third", CreatedAt: time.Unix(3, 0).UTC()},
+		{ID: "pat_a", UserID: "owner", Label: "first", CreatedAt: time.Unix(1, 0).UTC()},
+	}
+	serve := func(nilRows bool, failure error) (*Server, func() []string) {
+		tokens := &personalTokenFixture{listErr: failure, tokens: map[string][]core.PersonalAccessToken{
+			"owner": owned,
+			"other": {{ID: "pat_other", UserID: "other", Label: "not listed"}},
+		}}
+		if nilRows || failure != nil {
+			tokens.tokens["owner"] = nil
+		}
+		return newPersonalTokenServer(tokens), func() []string { return tokens.listOwners }
+	}
+	for _, route := range []corpusArrayPageRoute{
+		{name: "tokens", path: "/v1/tokens", rows: corpusPageRows(t, owned), nilBody: "[]\n", readCalls: []string{"owner"}, serve: serve},
+	} {
+		t.Run(route.name, func(t *testing.T) {
+			requireCorpusArrayPages(t, route, "owner-token")
+			t.Run("no token service", func(t *testing.T) {
+				server, calls := serve(false, nil)
+				requireCorpusPageAnswer(t, "configured limit=0", corpusPageGet(server, route.path, "limit=0", "owner-token"), calls(), corpusArrayPageAnswer{status: http.StatusBadRequest, body: "limit must be between 1 and 200\n"})
+				server, calls = serve(false, nil)
+				server.PersonalTokens = nil
+				requireCorpusPageAnswer(t, "absent limit=0", corpusPageGet(server, route.path, "limit=0", "owner-token"), calls(), corpusArrayPageAnswer{status: http.StatusNotFound, body: "personal access tokens unavailable\n"})
+				requireCorpusSecondRow(t, route, "owner-token")
+			})
+		})
+	}
+}

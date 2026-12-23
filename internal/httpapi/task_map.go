@@ -16,10 +16,39 @@ import (
 
 // taskMapResponse is the workspace task map envelope (req-board-map AC-3.1;
 // component-http-api). It carries no task body, policy contract, child
-// rollup, plan, governance document, or event list.
+// rollup, plan, governance document, or event list. Every array is present
+// in every answer, and the status and legend labels keep the store's display
+// order, so the page prints no label of its own (DEC-276).
 type taskMapResponse struct {
-	Tasks        []taskMapItem        `json:"tasks"`
-	Requirements []taskMapRequirement `json:"requirements"`
+	Tasks              []taskMapItem             `json:"tasks"`
+	Requirements       []taskMapRequirement      `json:"requirements"`
+	HiddenDependencies []taskMapHiddenDependency `json:"hidden_dependencies"`
+	StatusLabels       []taskMapStatusLabel      `json:"status_labels"`
+	LegendGroups       []taskMapLegendGroup      `json:"legend_groups"`
+}
+
+// taskMapHiddenDependency is one dependency of a returned task that the read
+// does not return as a task, with the label the map prints for it. It names
+// no repository and carries no body, event, or next action.
+type taskMapHiddenDependency struct {
+	ID    string         `json:"id"`
+	Title string         `json:"title"`
+	State core.TaskState `json:"state"`
+	Label string         `json:"label"`
+}
+
+// taskMapStatusLabel is the label of one status in a requirement's summary.
+type taskMapStatusLabel struct {
+	ID    string `json:"id"`
+	Label string `json:"label"`
+}
+
+// taskMapLegendGroup is one group of the status legend; Status names the
+// status whose icon and colour it shows.
+type taskMapLegendGroup struct {
+	ID     string `json:"id"`
+	Label  string `json:"label"`
+	Status string `json:"status"`
 }
 
 // taskMapItem is one map node: identity, the stated compact next action,
@@ -93,7 +122,22 @@ func (s *Server) getTaskMap(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return
 	}
-	response := taskMapResponse{Tasks: make([]taskMapItem, 0, len(taskMap.Tasks)), Requirements: make([]taskMapRequirement, 0, len(taskMap.Requirements))}
+	response := taskMapResponse{
+		Tasks:              make([]taskMapItem, 0, len(taskMap.Tasks)),
+		Requirements:       make([]taskMapRequirement, 0, len(taskMap.Requirements)),
+		HiddenDependencies: make([]taskMapHiddenDependency, 0, len(taskMap.HiddenDependencies)),
+		StatusLabels:       []taskMapStatusLabel{},
+		LegendGroups:       []taskMapLegendGroup{},
+	}
+	for _, hidden := range taskMap.HiddenDependencies {
+		response.HiddenDependencies = append(response.HiddenDependencies, taskMapHiddenDependency(hidden))
+	}
+	for _, status := range store.TaskMapStatusLabels() {
+		response.StatusLabels = append(response.StatusLabels, taskMapStatusLabel(status))
+	}
+	for _, group := range store.TaskMapLegendGroups() {
+		response.LegendGroups = append(response.LegendGroups, taskMapLegendGroup(group))
+	}
 	for _, requirement := range taskMap.Requirements {
 		response.Requirements = append(response.Requirements, taskMapRequirement{
 			ID: requirement.ID, Title: requirement.Title, OpenTaskCount: requirement.OpenTaskCount,

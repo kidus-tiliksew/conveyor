@@ -189,6 +189,10 @@ func systemDesignDetailWithSizeWarnings(view systemDesignView) systemDesignDetai
 	return detail
 }
 func (s *Server) listSystemDesignVersions(w http.ResponseWriter, r *http.Request) {
+	page, ok := readListPage(w, r, 0)
+	if !ok {
+		return
+	}
 	items, err := s.Store.ListSystemDesignVersions(r.Context(), chi.URLParam(r, "id"))
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusNotFound)
@@ -197,6 +201,7 @@ func (s *Server) listSystemDesignVersions(w http.ResponseWriter, r *http.Request
 	if items == nil {
 		items = []core.SystemDesignVersion{}
 	}
+	items = sliceTokenAndCorpusPage(w, page, items)
 	writeJSON(w, http.StatusOK, items)
 }
 
@@ -405,6 +410,10 @@ func (s *Server) dismissSystemDesignVersion(w http.ResponseWriter, r *http.Reque
 }
 
 func (s *Server) listDecisions(w http.ResponseWriter, r *http.Request) {
+	page, ok := readListPage(w, r, 0)
+	if !ok {
+		return
+	}
 	items, err := s.Store.ListDecisions(r.Context())
 	if err != nil {
 		log.Printf("handle system design request: %v", err)
@@ -414,6 +423,7 @@ func (s *Server) listDecisions(w http.ResponseWriter, r *http.Request) {
 	if items == nil {
 		items = []core.Decision{}
 	}
+	items = sliceTokenAndCorpusPage(w, page, items)
 	writeJSON(w, http.StatusOK, items)
 }
 

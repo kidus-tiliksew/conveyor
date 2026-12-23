@@ -213,8 +213,28 @@ func requirementDetailWithSizeWarnings(view requirementView) requirementDetailVi
 	return detail
 }
 
+// sliceTokenAndCorpusPage cuts a list that has no default page to the page the
+// request names, and writes the paging headers with the full row count. Without
+// limit it returns the rows unchanged, nil included, and writes no header
+// (DEC-197 rule 4). Call it only after the store list succeeds.
+func sliceTokenAndCorpusPage[T any](w http.ResponseWriter, page listPage, rows []T) []T {
+	if !page.Paged {
+		return rows
+	}
+	page.writeHeaders(w, len(rows))
+	if page.Offset >= len(rows) {
+		return []T{}
+	}
+	tail := rows[page.Offset:]
+	return tail[:min(page.Limit, len(tail))]
+}
+
 func (s *Server) listRequirementVersions(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
+	page, ok := readListPage(w, r, 0)
+	if !ok {
+		return
+	}
 	if _, err := s.Store.GetRequirement(r.Context(), id); err != nil {
 		http.Error(w, err.Error(), http.StatusNotFound)
 		return
@@ -228,6 +248,7 @@ func (s *Server) listRequirementVersions(w http.ResponseWriter, r *http.Request)
 	if versions == nil {
 		versions = []core.RequirementVersion{}
 	}
+	versions = sliceTokenAndCorpusPage(w, page, versions)
 	writeJSON(w, http.StatusOK, versions)
 }
 
