@@ -145,7 +145,7 @@ governed paths block (DEC-191(2)).
 A component design has an ID `component-<name>`. In the `conveyor` workspace its
 category is `Component design`. It describes one lasting capability or platform
 service: one that outlives any single feature, whose contract fits in one
-paragraph, and that owns code named by directory (DEC-101(2)).
+paragraph, and that owns code named by directory (DEC-194(1)).
 
 A domain component owns one capability from storage through its user-interface
 contract. A platform component sets rules other components follow and names no
@@ -158,7 +158,7 @@ features (DEC-109(6)).
 A feature design has an ID `feature-<name>`. In the `conveyor` workspace its
 category is `Feature design`. It plans one change that spans several tasks or
 components, names the component versions it changes, and governs no path. A
-one-task change has no feature design (DEC-101(5)).
+one-task change has no feature design (DEC-194(3)).
 
 The last task of a feature design closes it. Its surfaces and invariants move
 into the components it changes, a new capability becomes a new component, and the

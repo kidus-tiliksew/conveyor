@@ -394,7 +394,7 @@ governed paths.
   from the document page or with `conveyor category apply`. A workspace may use
   subject categories. The `component-` or `feature-` ID prefix still tells the
   two design shapes apart. `Component design` and `Feature design` stay the
-  categories of the `conveyor` workspace (DEC-101(2), (5)).
+  categories of the `conveyor` workspace (DEC-194).
 - A component design has an ID `component-<name>`. It describes one lasting
   capability or platform service: one that outlives any single feature, whose
   contract fits in one paragraph, and that owns code named by directory
