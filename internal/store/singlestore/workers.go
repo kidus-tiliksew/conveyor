@@ -147,7 +147,9 @@ func (s *Store) RenewWorkerClaimCommand(ctx context.Context, lease taskops.TaskL
 		if preempted {
 			return store.ClaimPreemptedRefusal(store.OpRenew, o, store.ErrWorkOrderPreempted)
 		}
-		return store.ClaimLoss{Op: store.OpRenew, OrderID: id, Order: &o, SessionID: c.SessionID, ClaimantID: c.ClaimantID, WorkerID: c.WorkerID, Now: now}.Refusal()
+		return store.RenewalClaimRefusal(store.ClaimLoss{Op: store.OpRenew, OrderID: id, Order: &o, SessionID: c.SessionID, ClaimantID: c.ClaimantID, WorkerID: c.WorkerID, Now: now}, func() (bool, error) {
+			return otherWorkOrderHoldsSession(ctx, tx, id, c.SessionID, now)
+		})
 	})
 	return result, err
 }

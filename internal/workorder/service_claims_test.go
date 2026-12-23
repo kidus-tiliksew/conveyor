@@ -672,3 +672,147 @@ func TestPlainReleaseClaimRefusalFollowsTheRecoveryWindow(t *testing.T) {
 		})
 	}
 }
+
+// renewalReadStore counts the reads and the command of one renewal and can
+// fail either read.
+type renewalReadStore struct {
+	store.Store
+	fullReads, targetReads, holderReads, commands int
+	targetErr, holderErr                          error
+}
+
+func (s *renewalReadStore) GetWorkOrder(ctx context.Context, id string) (core.WorkOrder, error) {
+	s.fullReads++
+	return s.Store.GetWorkOrder(ctx, id)
+}
+
+func (s *renewalReadStore) GetWorkOrderWithoutSnapshots(ctx context.Context, id string) (core.WorkOrder, error) {
+	s.targetReads++
+	if s.targetErr != nil {
+		return core.WorkOrder{}, s.targetErr
+	}
+	return s.Store.GetWorkOrderWithoutSnapshots(ctx, id)
+}
+
+func (s *renewalReadStore) OtherWorkOrderHoldsSession(ctx context.Context, id, session string) (bool, error) {
+	s.holderReads++
+	if s.holderErr != nil {
+		return false, s.holderErr
+	}
+	return s.Store.OtherWorkOrderHoldsSession(ctx, id, session)
+}
+
+func (s *renewalReadStore) RenewWorkerClaimCommand(ctx context.Context, lease taskops.TaskLease, id string, claim core.WorkOrderClaimIdentity, duration time.Duration) (core.WorkOrder, error) {
+	s.commands++
+	return s.Store.RenewWorkerClaimCommand(ctx, lease, id, claim, duration)
+}
+
+// TestRenewalRefusalIdentity proves which error a refused renewal wraps, that
+// the answers about a session another order holds, another claimant, and a
+// missing order carry no refusal, and which reads each refusal makes
+// (component-work-orders rule 2; req-refusal-next-step AC-1.6).
+func TestRenewalRefusalIdentity(t *testing.T) {
+	t.Parallel()
+	ctx, st, service, live := newLifecycleService(t, "renewal-identity")
+	task := core.Task{ID: "renewal-holder-task", Workspace: "test", State: core.TaskRunning, CreatedAt: time.Now()}
+	job := core.Job{ID: "renewal-holder-job", TaskID: task.ID, Stage: core.StageImplement, State: core.JobPending}
+	if err := st.CreateTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateJob(ctx, job); err != nil {
+		t.Fatal(err)
+	}
+	if err := storetest.For(st).CreateWorkOrder(ctx, core.WorkOrder{ID: job.ID, TaskID: task.ID, JobID: job.ID, Stage: core.StageImplement, State: core.WorkOrderQueued}); err != nil {
+		t.Fatal(err)
+	}
+	owner := func(session string) core.WorkOrderClaimIdentity {
+		return core.WorkOrderClaimIdentity{ClaimantID: "run:owner", SessionID: session}
+	}
+	for id, session := range map[string]string{live.ID: "live-session", job.ID: "holder-session"} {
+		if _, err := storetest.For(st).ClaimWorkOrder(ctx, id, core.WorkOrderClaim{ClaimantID: "run:owner", SessionID: session, ClientToken: session + "-token", Lease: time.Minute, ExecutionTimeout: time.Hour}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	type record struct {
+		Order  core.WorkOrder
+		Events []core.Event
+	}
+	records := func() [2]record {
+		t.Helper()
+		var out [2]record
+		for i, id := range []string{live.ID, job.ID} {
+			order, err := st.GetWorkOrder(ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			events, err := st.ListEvents(ctx, order.TaskID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out[i] = record{order, events}
+		}
+		return out
+	}
+	lost, unauthorized := store.ErrWorkOrderClaimLost, store.ErrWorkOrderClaimUnauthorized
+	holderErr, targetErr := errors.New("holder read failed"), errors.New("target read failed")
+	for _, test := range []struct {
+		name, order          string
+		claim                core.WorkOrderClaimIdentity
+		targetErr, holderErr error
+		want                 error
+		code                 string
+		reads                [3]int // target reads, holder reads, commands
+	}{
+		{"foreign", live.ID, owner("holder-session"), nil, nil, unauthorized, "", [3]int{1, 0, 1}},
+		{"other-claimant", live.ID, core.WorkOrderClaimIdentity{ClaimantID: "run:other", SessionID: "live-session"}, nil, nil, unauthorized, "", [3]int{1, 0, 1}},
+		{"empty", live.ID, owner(""), nil, nil, lost, store.RefusalSessionRequired, [3]int{}},
+		{"blank", live.ID, owner(" \t"), nil, nil, lost, store.RefusalSessionRequired, [3]int{}},
+		{"missing", "missing-order", owner("holder-session"), nil, nil, unauthorized, "", [3]int{1, 1, 0}},
+		{"missing-free", "missing-order", owner("free-session"), nil, nil, lost, "", [3]int{1, 1, 0}},
+		{"blank-id", " ", owner("holder-session"), nil, nil, store.ErrNotFound, store.RefusalOrderIDRequired, [3]int{1, 0, 0}},
+		{"holder-error", "missing-order", owner("holder-session"), nil, holderErr, holderErr, "", [3]int{1, 1, 0}},
+		{"target-error", "missing-order", owner("holder-session"), targetErr, nil, targetErr, "", [3]int{1, 0, 0}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			before := records()
+			reads := &renewalReadStore{Store: st, targetErr: test.targetErr, holderErr: test.holderErr}
+			renewing := *service
+			renewing.Store = reads
+			order, err := renewing.RenewClaimWithLease(ctx, test.claim, test.order, time.Minute)
+			if !errors.Is(err, test.want) {
+				t.Fatalf("%s renewal = %v, want %v", test.name, err, test.want)
+			}
+			var refusal *core.Refusal
+			if typed := errors.As(err, &refusal); typed != (test.code != "") || (!typed && (err != test.want || err.Error() != test.want.Error())) {
+				t.Fatalf("%s renewal = %#v, want code %q or the bare %q", test.name, err, test.code, test.want)
+			}
+			if test.code != "" && refusal.Code != test.code {
+				t.Fatalf("%s renewal code = %q, want %q", test.name, refusal.Code, test.code)
+			}
+			if test.code == store.RefusalSessionRequired && (refusal.Unchanged != "This call did not extend a lease." || refusal.NextStep == nil || refusal.NextStep.Actor != core.RefusalThisAgent ||
+				refusal.NextStep.Text != "Send the session_id that claimed work order "+live.ID+"." || refusal.NextStep.Tool != `renew_work_order({"work_order_id":"`+live.ID+`"})`) {
+				t.Fatalf("%s renewal refusal = %+v step %+v", test.name, refusal, refusal.NextStep)
+			}
+			if !reflect.DeepEqual(order, core.WorkOrder{}) {
+				t.Fatalf("%s renewal returned %+v with its refusal", test.name, order)
+			}
+			if got := [3]int{reads.targetReads, reads.holderReads, reads.commands}; got != test.reads || reads.fullReads != 0 {
+				t.Fatalf("%s renewal made %v target reads, holder reads, and commands and %d full reads, want %v and 0", test.name, got, reads.fullReads, test.reads)
+			}
+			if after := records(); !reflect.DeepEqual(after, before) {
+				t.Fatalf("%s renewal changed an order or event:\nbefore %+v\nafter  %+v", test.name, before, after)
+			}
+		})
+	}
+	// The owner's renewal succeeds and shows in the same records.
+	before := records()
+	renewed, err := service.RenewClaimWithLease(ctx, owner("live-session"), live.ID, 30*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	after := records()
+	if !after[0].Order.LeaseExpiresAt.Equal(renewed.LeaseExpiresAt) || !renewed.LeaseExpiresAt.After(before[0].Order.LeaseExpiresAt) ||
+		len(after[0].Events) != len(before[0].Events)+1 || after[0].Events[len(after[0].Events)-1].Kind != "work_order.lease_renewed" || !reflect.DeepEqual(after[1], before[1]) {
+		t.Fatalf("the owner's renewal left %+v, want a longer lease and one lease event on the live order alone", after)
+	}
+}

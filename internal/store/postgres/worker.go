@@ -151,7 +151,11 @@ func (s *Store) RenewWorkerClaimCommand(ctx context.Context, taskLease taskops.T
 		if getErr == nil {
 			loss.Order = &current
 		}
-		return core.WorkOrder{}, loss.Refusal()
+		// The holder read can see a newer state than the row read. That only
+		// selects between two refusals, and nothing is written.
+		return core.WorkOrder{}, store.RenewalClaimRefusal(loss, func() (bool, error) {
+			return otherWorkOrderHoldsSession(ctx, s.boundary, workspace(ctx), workOrderID, claim.SessionID, now)
+		})
 	}
 	if err != nil {
 		return core.WorkOrder{}, err

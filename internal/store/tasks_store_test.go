@@ -211,7 +211,7 @@ func TestMemoryCancelTaskIsAtomicAndCancelledSessionIsTerminal(t *testing.T) {
 	}
 	if _, err = taskops.ExecuteWorkOrder(ctx, st, task.ID, core.WorkOrderCmdRenew, func(lease taskops.TaskLease) (core.WorkOrder, error) {
 		return st.RenewWorkerClaimCommand(ctx, lease, job.ID, core.WorkOrderClaimIdentity{ClaimantID: "different-claimant", SessionID: "session"}, time.Minute)
-	}); !errors.Is(err, ErrWorkOrderClaimLost) {
+	}); !errors.Is(err, ErrWorkOrderClaimUnauthorized) {
 		t.Fatalf("wrong-claimant renew error=%v", err)
 	}
 	attemptID := claimed.AttemptID
