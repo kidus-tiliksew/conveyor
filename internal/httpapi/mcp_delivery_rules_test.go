@@ -1312,15 +1312,22 @@ func TestFa2ddePacing(t *testing.T) {
 		}
 		tools := map[string]string{"thread": mcpForumCreateThread, "comment": mcpForumCreateComment}
 		paths := map[string]string{"thread": forumBase + "/threads", "comment": forumBase + "/threads/" + threadID + "/comments"}
-		start := len(h.committedPosts())
 		for _, kind := range []string{"thread", "comment"} {
 			payload, _ := json.Marshal(args(kind, false))
 			h.want(http.StatusCreated, token, http.MethodPost, paths[kind], string(payload))
 		}
 		h.mcpOK(token, tools[tool], args(tool, true))
 		posts, events := h.committedPosts(), h.forumEvents("alpha")
-		if len(posts) != start+3 {
-			t.Fatalf("the claim made %d posts, want 3", len(posts)-start)
+		attributed := 0
+		for _, event := range events {
+			var audit store.ForumEventAudit
+			requireOKHTTP(t, json.Unmarshal(event.Payload, &audit))
+			if audit.OriginWorkOrderID == order.ID {
+				attributed++
+			}
+		}
+		if attributed != 3 {
+			t.Fatalf("%d posts name the claim's order, want 3", attributed)
 		}
 		requireNothingPosted := func(what string) {
 			t.Helper()
