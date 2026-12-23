@@ -472,9 +472,9 @@ func TestSingleStoreCorpusWindowStatements(t *testing.T) {
 			var want []monitorPageStatement
 			switch read.label {
 			case "ListRequirementPageDrift":
-				want = []monitorPageStatement{{"SELECT " + driftColumns + " FROM repository_drift WHERE workspace_id=? AND resolved_at IS NULL AND (requirement_id IN (?,?,?,?) OR task_id IN (?)) ORDER BY detected_at,id", []any{"demo", "req-a", "req-b", "req-a", "req-a", "task-a"}}}
+				want = []monitorPageStatement{{query: "SELECT " + driftColumns + " FROM repository_drift WHERE workspace_id=? AND resolved_at IS NULL AND (requirement_id IN (?,?,?,?) OR task_id IN (?)) ORDER BY detected_at,id", args: []any{"demo", "req-a", "req-b", "req-a", "req-a", "task-a"}}}
 			case "ListPageDesignDriftCounts":
-				want = []monitorPageStatement{{"SELECT system_design_id,COUNT(*) FROM repository_drift WHERE workspace_id=? AND resolved_at IS NULL AND system_design_id IN (?,?,?,?) GROUP BY system_design_id", []any{"demo", "design-a", "design-b", "design-a", "design-a"}}}
+				want = []monitorPageStatement{{query: "SELECT system_design_id,COUNT(*) FROM repository_drift WHERE workspace_id=? AND resolved_at IS NULL AND system_design_id IN (?,?,?,?) GROUP BY system_design_id", args: []any{"demo", "design-a", "design-b", "design-a", "design-a"}}}
 			default:
 				args := append([]any{"demo"}, read.args...)
 				if len(got) < 2 {
@@ -485,12 +485,15 @@ func TestSingleStoreCorpusWindowStatements(t *testing.T) {
 					t.Fatalf("page selects %q, want table %s", selection, read.tables[0])
 				}
 				want = []monitorPageStatement{
-					{"SELECT COUNT(*) FROM " + read.tables[0] + " WHERE " + read.where, args},
-					{selection + " WHERE " + read.where + " ORDER BY " + read.order + " LIMIT ? OFFSET ?", append(slices.Clone(args), 2, 3)},
+					{query: "SELECT COUNT(*) FROM " + read.tables[0] + " WHERE " + read.where, args: args},
+					{query: selection + " WHERE " + read.where + " ORDER BY " + read.order + " LIMIT ? OFFSET ?", args: append(slices.Clone(args), 2, 3)},
 				}
 			}
 			if read.label == "ListDecisionPage" {
-				want = append(want, monitorPageStatement{decisionSupersessionSweepSelect + " WHERE workspace_id=? AND decision_id IN (?,?,?,?) ORDER BY decision_id,document_tier,document_id", []any{"demo", "row-1", "row-2", "row-1", "row-1"}})
+				want = append(want, monitorPageStatement{query: decisionSupersessionSweepSelect + " WHERE workspace_id=? AND decision_id IN (?,?,?,?) ORDER BY decision_id,document_tier,document_id", args: []any{"demo", "row-1", "row-2", "row-1", "row-1"}})
+			}
+			for i := range want {
+				want[i].label = read.label
 			}
 			if !reflect.DeepEqual(got, want) {
 				t.Fatalf("statements\n%+v\nwant\n%+v", got, want)
@@ -509,7 +512,7 @@ func TestSingleStoreCorpusWindowStatements(t *testing.T) {
 		if _, err = st.ListRequirementPageDrift(ctx, nil, []string{"task-a"}); err != nil {
 			t.Fatal(err)
 		}
-		want := []monitorPageStatement{{"SELECT " + driftColumns + " FROM repository_drift WHERE workspace_id=? AND resolved_at IS NULL AND (task_id IN (?)) ORDER BY detected_at,id", []any{"demo", "task-a"}}}
+		want := []monitorPageStatement{{query: "SELECT " + driftColumns + " FROM repository_drift WHERE workspace_id=? AND resolved_at IS NULL AND (task_id IN (?)) ORDER BY detected_at,id", args: []any{"demo", "task-a"}, label: "ListRequirementPageDrift"}}
 		if got := connector.recorded(); !reflect.DeepEqual(got, want) {
 			t.Fatalf("one task: statements %+v, want %+v", got, want)
 		}
@@ -528,8 +531,8 @@ func TestSingleStoreCorpusWindowStatements(t *testing.T) {
 		}
 		const selection = " FROM repository_drift WHERE workspace_id=? AND resolved_at IS NULL AND ("
 		want := []monitorPageStatement{
-			{"SELECT " + driftColumns + selection + "requirement_id IN (?) OR task_id IN (?)) ORDER BY detected_at,id", []any{"demo", "req-a", "task-a"}},
-			{"SELECT " + driftColumns + selection + "requirement_id IN (?)) ORDER BY detected_at,id", []any{"demo", "req-b"}},
+			{query: "SELECT " + driftColumns + selection + "requirement_id IN (?) OR task_id IN (?)) ORDER BY detected_at,id", args: []any{"demo", "req-a", "task-a"}, label: "ListRequirementPageDrift"},
+			{query: "SELECT " + driftColumns + selection + "requirement_id IN (?)) ORDER BY detected_at,id", args: []any{"demo", "req-b"}, label: "ListRequirementPageDrift"},
 		}
 		if got := connector.recorded(); !reflect.DeepEqual(got, want) {
 			t.Fatalf("statements %+v, want %+v", got, want)
