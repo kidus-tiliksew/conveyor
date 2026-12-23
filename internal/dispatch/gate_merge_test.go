@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -1065,4 +1067,581 @@ func TestGateRefreshUnderEnforceClearsApprovalsAndOpensTheHeadRiskOrder(t *testi
 	if evaluation.Head != movedHead || evaluation.Status.Recorded != 0 || evaluation.Status.Satisfied {
 		t.Fatalf("evaluation=%+v", evaluation)
 	}
+}
+
+// Tests for the act's locked pull request read, the commit trailer, and the
+// credit of the latest merge request (DEC-271; DEC-272;
+// component-submission-merge rules 4 to 6 and 10; req-delivery-and-forge
+// AC-3.4).
+
+// gateProofRecord is what one task has recorded. Each Text is the JSON of its
+// list or task, taken at the read, so a later change through a value that the
+// read shares with the store still shows.
+type gateProofRecord struct {
+	Task                                                   core.Task
+	Orders                                                 []core.WorkOrder
+	Approvals                                              []core.TaskApproval
+	Interventions                                          []core.Intervention
+	Events                                                 []core.Event
+	TaskText, OrdersText, ApprovalsText, InterventionsText string
+}
+
+func gateProofRead(t *testing.T, st store.Store, ctx context.Context, id string) gateProofRecord {
+	t.Helper()
+	var record gateProofRecord
+	var err error
+	if record.Task, err = st.GetTask(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	if record.Orders, err = st.ListTaskWorkOrders(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	if record.Approvals, err = st.ListTaskApprovals(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	if record.Interventions, err = st.ListInterventions(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	if record.Events, err = st.ListEvents(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	text := func(value any) string {
+		t.Helper()
+		raw, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+	record.TaskText, record.OrdersText = text(record.Task), text(record.Orders)
+	record.ApprovalsText, record.InterventionsText = text(record.Approvals), text(record.Interventions)
+	return record
+}
+
+func gateProofSame(before, after any, beforeText, afterText string) bool {
+	return reflect.DeepEqual(before, after) && beforeText == afterText
+}
+
+func gateProofCount(t *testing.T, st store.Store, ctx context.Context, id, kind string) int {
+	t.Helper()
+	count, err := st.CountEvents(ctx, id, kind)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return count
+}
+
+// payloads returns the decoded payloads of the recorded events of kind, in
+// order.
+func (r gateProofRecord) payloads(t *testing.T, kind string) []map[string]any {
+	t.Helper()
+	var out []map[string]any
+	for _, event := range r.Events {
+		if event.Kind != kind {
+			continue
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(event.Payload, &payload); err != nil {
+			t.Fatalf("%s payload: %v", kind, err)
+		}
+		out = append(out, payload)
+	}
+	return out
+}
+
+// commands counts the recorded state changes that command made.
+func (r gateProofRecord) commands(t *testing.T, command core.TaskCommand) int {
+	t.Helper()
+	count := 0
+	for _, payload := range r.payloads(t, "task.state_changed") {
+		if payload["command"] == string(command) {
+			count++
+		}
+	}
+	return count
+}
+
+// gateProofStep is one step of a merge act: the task lock, a pull request
+// read, a merge request, or the unlock.
+type gateProofStep struct {
+	Step, Task, Head, Mergeable string
+	PR                          int
+}
+
+type gateProofTrace struct {
+	mu    sync.Mutex
+	steps []gateProofStep
+}
+
+func (r *gateProofTrace) add(step gateProofStep) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.steps = append(r.steps, step)
+}
+
+func (r *gateProofTrace) all() []gateProofStep {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]gateProofStep(nil), r.steps...)
+}
+
+// gateProofLockStore records when the task lock is taken and released. The
+// lock itself is the wrapped store's.
+type gateProofLockStore struct {
+	mergeIdentityStore
+	trace *gateProofTrace
+}
+
+func (s gateProofLockStore) WithTaskSideEffectLock(ctx context.Context, taskID string, fn func(context.Context) error) error {
+	err := s.mergeIdentityStore.WithTaskSideEffectLock(ctx, taskID, func(lockedCtx context.Context) error {
+		s.trace.add(gateProofStep{Step: "lock", Task: taskID})
+		return fn(lockedCtx)
+	})
+	s.trace.add(gateProofStep{Step: "unlock", Task: taskID})
+	return err
+}
+
+// gateProofLockedFixture is gateMergeFixture whose lock, pull request reads,
+// and merge requests all record in one trace.
+func gateProofLockedFixture(t *testing.T, id string) (context.Context, store.Store, core.Task, *Dispatcher, *gateForge, *gateProofTrace) {
+	t.Helper()
+	ctx, st, task, d, forge := gateMergeFixture(t, id)
+	trace := &gateProofTrace{}
+	identities, ok := st.(mergeIdentityStore)
+	if !ok {
+		t.Fatalf("fixture store is %T", st)
+	}
+	d.Store = gateProofLockStore{identities, trace}
+	d.ViewPullRequest = func(ctx context.Context, repo, branch string) (githubtrigger.PullRequest, error) {
+		pr, err := forge.view(ctx, repo, branch)
+		trace.add(gateProofStep{Step: "read", Task: strings.TrimPrefix(branch, "conveyor/"), Head: pr.HeadSHA, Mergeable: pr.Mergeable, PR: pr.Number})
+		return pr, err
+	}
+	d.RequestMerge = func(ctx context.Context, repo string, number int) error {
+		trace.add(gateProofStep{Step: "merge", Task: task.ID, Head: githubtrigger.ExpectedHead(ctx), PR: number})
+		return forge.merge(ctx, repo, number)
+	}
+	return ctx, st, task, d, forge, trace
+}
+
+// TestGateProofLockedRead: the merge act takes the task lock, reads the pull
+// request under it, and only then asks GitHub to merge. A read that answers
+// CONFLICTING asks for no merge, whatever an earlier read answered.
+func TestGateProofLockedRead(t *testing.T) {
+	t.Run("lock then read then merge", func(t *testing.T) {
+		ctx, st, task, d, forge, trace := gateProofLockedFixture(t, "gate-proof-lock-order")
+		// A transport failure keeps the request unconfirmed, so the act makes
+		// no second read to confirm the merge.
+		forge.answer = func(*githubtrigger.PullRequest) error { return errors.New("connection reset") }
+		_, err := d.MergeAtGate(ctx, task, gateOperator)
+		got := trace.all()
+		if len(got) == 0 || got[0].Step != "lock" {
+			t.Fatalf("want lock before PR read, got %+v", got)
+		}
+		want := []gateProofStep{
+			{Step: "lock", Task: task.ID},
+			{Step: "read", Task: task.ID, PR: 7, Head: gateHead, Mergeable: "MERGEABLE"},
+			{Step: "merge", Task: task.ID, PR: 7, Head: gateHead},
+			{Step: "unlock", Task: task.ID},
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("want lock/read/merge/unlock %+v, got %+v", want, got)
+		}
+		if requested := gateProofCount(t, st, ctx, task.ID, "merge.requested"); requested != 1 || forge.merges != 1 {
+			t.Fatalf("merge.requested events=%d merge calls=%d, want 1 of each", requested, forge.merges)
+		}
+		if !errors.Is(err, ErrGateMergeUnconfirmed) {
+			t.Fatalf("err=%v, want %v", err, ErrGateMergeUnconfirmed)
+		}
+	})
+	t.Run("conflict on the locked read", func(t *testing.T) {
+		ctx, st, task, d, forge, trace := gateProofLockedFixture(t, "gate-proof-lock-conflict")
+		if readiness, err := d.ReadMergeReadiness(ctx, task); err != nil || readiness.State != "MERGEABLE" {
+			t.Fatalf("readiness=%+v err=%v, want MERGEABLE before the act", readiness, err)
+		}
+		earlier := len(trace.all())
+		forge.mu.Lock()
+		forge.pr.Mergeable = "CONFLICTING"
+		forge.mu.Unlock()
+		_, err := d.MergeAtGate(ctx, task, gateOperator)
+		got := trace.all()[earlier:]
+		for _, step := range got {
+			if step.Step == "merge" {
+				t.Fatalf("conflicting reread reached merge: got %+v, want no merge step", got)
+			}
+		}
+		want := []gateProofStep{
+			{Step: "lock", Task: task.ID},
+			{Step: "read", Task: task.ID, PR: 7, Head: gateHead, Mergeable: "CONFLICTING"},
+			{Step: "unlock", Task: task.ID},
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("want lock/read CONFLICTING/unlock %+v, got %+v", want, got)
+		}
+		var notReady *ErrGateMergeNotReady
+		if !errors.As(err, &notReady) || notReady.State != "CONFLICTING" {
+			t.Fatalf("err=%v, want readiness CONFLICTING", err)
+		}
+		if requested := gateProofCount(t, st, ctx, task.ID, "merge.requested"); requested != 0 || forge.merges != 0 {
+			t.Fatalf("merge.requested events=%d merge calls=%d, want 0 of each", requested, forge.merges)
+		}
+		assertGatePending(t, st, ctx, task.ID)
+	})
+}
+
+// gateProofIdentityStore answers each person's own identity.
+type gateProofIdentityStore struct {
+	mergeIdentityStore
+	people map[string]core.CallerIdentity
+}
+
+func (s gateProofIdentityStore) GetCallerIdentity(_ context.Context, userID, _ string) (core.CallerIdentity, error) {
+	person, ok := s.people[userID]
+	if !ok {
+		return core.CallerIdentity{}, fmt.Errorf("person %s: %w", userID, store.ErrNotFound)
+	}
+	return person, nil
+}
+
+// The people of these tests. The author holds no gate capability, so the
+// author is untrusted and another person's approval counts.
+const (
+	gateProofAuthor   = "no-gates-proof-author"
+	gateProofAssignee = "usr-proof-assignee"
+	gateProofFirst    = "usr-proof-first"
+	gateProofSecond   = "usr-proof-second"
+	gateProofReviewer = "usr-proof-reviewer"
+)
+
+func gateProofPeople() map[string]core.CallerIdentity {
+	return map[string]core.CallerIdentity{
+		gateProofAuthor:   {ID: gateProofAuthor, DisplayName: "Ada Author", Email: "ada.author@example.com"},
+		gateProofAssignee: {ID: gateProofAssignee, DisplayName: "Asa Assignee", Email: "asa.assignee@example.com"},
+		gateProofFirst:    {ID: gateProofFirst, DisplayName: "Fay First", Email: "fay.first@example.com"},
+		gateProofSecond:   {ID: gateProofSecond, DisplayName: "Sol Second", Email: "sol.second@example.com"},
+		gateProofReviewer: {ID: gateProofReviewer, DisplayName: "Ren Reviewer", Email: "ren.reviewer@example.com"},
+	}
+}
+
+func gateProofActor(userID string) core.Actor {
+	return core.Actor{ID: store.UserActorID(userID), Role: core.ActorUser}
+}
+
+// gateProofRiskFixture is riskGateFixture for a gate-on enforcing task that
+// the author created, assigned to another member, whose people each have
+// their own identity.
+func gateProofRiskFixture(t *testing.T, id string, tier riskpolicy.Tier) (context.Context, store.Store, core.Task, *Dispatcher, *gateForge) {
+	t.Helper()
+	ctx := store.WithActor(forgeReconcileCtx(), gateProofActor(gateProofAuthor))
+	st := gateProofIdentityStore{mergeIdentityStore{store.NewMemory()}, gateProofPeople()}
+	task := core.Task{ID: id, Workspace: "test", Repo: "app", BaseBranch: "main", Branch: "conveyor/" + id, State: core.TaskRunning, NextStage: core.StageReview,
+		ReviewedHeadSHA: gateHead, MergeApproval: true, PolicyVersion: 1, CreatedAt: time.Now().UTC(), Assignee: &core.TaskAssignee{UserID: gateProofAssignee},
+		SetupContract: config.PolicyContract{Risk: riskPolicyFor(riskpolicy.ModeEnforce)}}
+	if err := st.CreateTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	recordPathRating(t, st, ctx, id, riskMergeCase{riskpolicy.ModeEnforce, tier, 0})
+	out, err := taskops.New(st).Perform(ctx, id, taskops.Command{Kind: core.TaskGateMerge, RecoveryStage: core.StageImplement, ProjectStages: true})
+	if err != nil || out.Task.State != core.TaskAwaiting || out.Task.GateKind != core.GateKindMergeApproval || !out.Task.MergeApproval || out.Task.ReviewedHeadSHA != gateHead {
+		t.Fatalf("gate task=%+v err=%v", out.Task, err)
+	}
+	openPullRequest(t, st, ctx, id, 7, gateHead)
+	createReviewRound(t, st, ctx, id, 1)
+	d := newForgeDispatcher(st)
+	forge := &gateForge{pr: githubtrigger.PullRequest{Number: 7, State: "open", Mergeable: "MERGEABLE", HeadSHA: gateHead, HeadRef: task.Branch, URL: "https://github.test/acme/app/pull/7"}}
+	d.ViewPullRequest, d.RequestMerge = forge.view, forge.merge
+	if err := d.SyncReviewPolicyStatus(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	return ctx, st, out.Task, d, forge
+}
+
+// gateProofApprovedFixture is gateProofRiskFixture at the low tier after the
+// reviewer approved the head. The gate requires one person, so that approval
+// meets every requirement before anyone asks for the merge.
+func gateProofApprovedFixture(t *testing.T, id string) (context.Context, store.Store, core.Task, *Dispatcher, *gateForge) {
+	t.Helper()
+	ctx, st, task, d, forge := gateProofRiskFixture(t, id, riskpolicy.TierLow)
+	reviewer := gateProofActor(gateProofReviewer)
+	if _, err := d.RecordApproval(store.WithActor(ctx, reviewer), task, reviewer, gateHead); err != nil {
+		t.Fatal(err)
+	}
+	evaluation, err := d.EvaluateApprovals(ctx, task, "")
+	if err != nil || !evaluation.Enforced || evaluation.Head != gateHead || evaluation.ReviewRound != 1 || evaluation.Status.Required != 1 || evaluation.Status.Recorded != 1 || !evaluation.Status.Satisfied {
+		t.Fatalf("evaluation=%+v err=%v, want requirements already met by one approval", evaluation, err)
+	}
+	return ctx, st, task, d, forge
+}
+
+// TestGateProofActingTrailer: the commit message that reaches GitHub names the
+// person who performed the merge act, not the author, the assignee, or the
+// earlier approver, and the App's installation token sends it.
+func TestGateProofActingTrailer(t *testing.T) {
+	const installationToken, personalToken = "proof-installation-token", "proof-synthetic-personal-token"
+	ctx, st, task, d, forge := gateProofRiskFixture(t, "gate-proof-trailer", riskpolicy.TierHigh)
+	if err := st.AppendEvent(ctx, core.Event{TaskID: task.ID, Kind: "work_order.claimed", Payload: core.JSONPayload(core.WorkOrder{
+		ID: task.ID + "-implement-1", TaskID: task.ID, Stage: core.StageImplement, ClaimantID: core.TaskRunClaimantID(gateProofAuthor)})}); err != nil {
+		t.Fatal(err)
+	}
+
+	type sentRequest struct{ method, url, authorization, body string }
+	var sent []sentRequest
+	client := githubtrigger.NewAppClient(&http.Client{Transport: appTestTransport(func(r *http.Request) (*http.Response, error) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			return nil, err
+		}
+		sent = append(sent, sentRequest{r.Method, r.URL.String(), r.Header.Get("Authorization"), string(body)})
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"merged":true}`)), Request: r}, nil
+	})}, "https://github.invalid")
+	run := client.Runner(installationToken, githubtrigger.AppIdentity("test"))
+	d.RequestMerge = func(ctx context.Context, repo string, number int) error {
+		if _, err := run(ctx, "pr", "merge", strconv.Itoa(number), "--repo", repo, "--merge", "--match-head-commit", githubtrigger.ExpectedHead(ctx)); err != nil {
+			return err
+		}
+		return forge.merge(ctx, repo, number)
+	}
+	// In this fake only the App path above may send the merge, so a direct
+	// call of the credential path is a bypass.
+	var bypassed []string
+	d.RequestMergeWithCredential = func(_ context.Context, _ string, _ int, token string) error {
+		bypassed = append(bypassed, token)
+		return errors.New("credential path is not the App path")
+	}
+
+	// The earlier approver's act records an approval and sends nothing.
+	first, second := gateProofActor(gateProofFirst), gateProofActor(gateProofSecond)
+	var pending *RiskApprovalPending
+	if _, err := d.MergeAtGate(store.WithActor(ctx, first), task, first); !errors.As(err, &pending) || !pending.Recorded || pending.Evaluation.Status.Remaining != 1 {
+		t.Fatalf("earlier approval err=%v pending=%+v, want one recorded with one remaining", err, pending)
+	}
+	before := gateProofRead(t, st, ctx, task.ID)
+	authors, unknown := store.TaskAuthors(before.Events, before.Orders)
+	if unknown || !reflect.DeepEqual(authors, []string{gateProofAuthor}) {
+		t.Fatalf("authors=%v unknown=%t, want %s", authors, unknown, gateProofAuthor)
+	}
+	if created := before.Events[0]; created.Kind != "task.created" || created.ActorID != store.UserActorID(gateProofAuthor) {
+		t.Fatalf("first event=%+v, want task.created by %s", created, gateProofAuthor)
+	}
+	if before.Task.Assignee == nil || before.Task.Assignee.UserID != gateProofAssignee {
+		t.Fatalf("assignee=%+v, want %s", before.Task.Assignee, gateProofAssignee)
+	}
+	if len(before.Approvals) != 1 || before.Approvals[0].UserID != gateProofFirst || before.Approvals[0].HeadSHA != gateHead {
+		t.Fatalf("approvals=%s, want one by %s at %s", before.ApprovalsText, gateProofFirst, gateHead)
+	}
+	evaluation, err := d.EvaluateApprovals(ctx, before.Task, gateProofSecond)
+	if err != nil || !evaluation.Status.ProspectiveEligible || evaluation.Status.Recorded != 2 || !evaluation.Status.Satisfied {
+		t.Fatalf("evaluation=%+v err=%v, want %s to complete two approvals", evaluation.Status, err, gateProofSecond)
+	}
+	if len(sent) != 0 || forge.merges != 0 {
+		t.Fatalf("requests before the last act=%+v merges=%d, want none", sent, forge.merges)
+	}
+
+	out, err := d.MergeAtGate(store.WithActor(ctx, second), task, second)
+	if len(bypassed) != 0 {
+		t.Fatalf("personal credential path called: got %d calls, want 0", len(bypassed))
+	}
+	if len(sent) != 1 || sent[0].method != http.MethodPut || sent[0].url != "https://github.invalid/repos/acme/app/pulls/7/merge" {
+		t.Fatalf("requests=%+v err=%v, want one PUT of pull request 7's merge", sent, err)
+	}
+	if sent[0].authorization != "Bearer "+installationToken {
+		t.Fatalf("authorization=%q, want the installation token", sent[0].authorization)
+	}
+	var body map[string]any
+	if err := json.Unmarshal([]byte(sent[0].body), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body["sha"] != gateHead {
+		t.Fatalf("merge sha=%v, want %s", body["sha"], gateHead)
+	}
+	if want := "Approved-by: Sol Second <sol.second@example.com>"; body["commit_message"] != want {
+		t.Fatalf("Approved-by names wrong operator: got %q, want %q", body["commit_message"], want)
+	}
+	if err != nil || out.State != core.TaskMerged || forge.merges != 1 {
+		t.Fatalf("out=%+v err=%v merges=%d, want a confirmed merge", out, err, forge.merges)
+	}
+	after := gateProofRead(t, st, ctx, task.ID)
+	for _, kind := range []string{"merge.requested", "merge.confirmed"} {
+		payloads := after.payloads(t, kind)
+		if len(payloads) != 1 || payloads[0]["approving_operator_user_id"] != gateProofSecond || payloads[0]["approving_operator_display_name"] != "Sol Second" {
+			t.Fatalf("%s=%v, want one naming %s", kind, payloads, gateProofSecond)
+		}
+	}
+	for _, event := range after.Events {
+		if strings.Contains(string(event.Payload), installationToken) {
+			t.Fatalf("%s stores the installation token", event.Kind)
+		}
+	}
+
+	// The trap above does see a direct call.
+	if err := d.RequestMergeWithCredential(ctx, "acme/app", 7, personalToken); err == nil || !reflect.DeepEqual(bypassed, []string{personalToken}) {
+		t.Fatalf("bypass trap recorded %d calls err=%v, want the one direct call", len(bypassed), err)
+	}
+}
+
+// gateProofCredit is whom a task's recorded merge credits.
+type gateProofCredit struct {
+	Interventions, Approvals, Bound, Confirmed, Reconciled []string
+}
+
+func gateProofReadCredit(t *testing.T, st store.Store, ctx context.Context, id string) gateProofCredit {
+	t.Helper()
+	record := gateProofRead(t, st, ctx, id)
+	var credit gateProofCredit
+	for _, item := range record.Interventions {
+		credit.Interventions = append(credit.Interventions, fmt.Sprintf("%s %s by %s", item.Action, item.ReasonCode, item.ActorID))
+	}
+	for _, approval := range record.Approvals {
+		credit.Approvals = append(credit.Approvals, fmt.Sprintf("%s %s round %d by %s", approval.Kind, approval.HeadSHA, approval.ReviewRound, approval.UserID))
+	}
+	for _, payload := range record.payloads(t, "approval.bound") {
+		credit.Bound = append(credit.Bound, fmt.Sprint(payload["approved_head"]))
+	}
+	for _, payload := range record.payloads(t, "merge.confirmed") {
+		credit.Confirmed = append(credit.Confirmed, fmt.Sprintf("%v for %v merged by %v", payload["head_sha"], payload["approving_operator_user_id"], payload["merged_by"]))
+	}
+	for _, payload := range record.payloads(t, "merge.reconciled") {
+		credit.Reconciled = append(credit.Reconciled, fmt.Sprintf("%v merged by %v", payload["head_sha"], payload["merged_by"]))
+	}
+	return credit
+}
+
+func gateProofApprovalOf(userID string) string {
+	return string(core.TaskApprovalPerson) + " " + gateHead + " round 1 by " + userID
+}
+
+// gateProofNoCredit is a task that holds only the reviewer's approval from
+// before any merge request, with the given reconciled merges.
+func gateProofNoCredit(reconciled ...string) gateProofCredit {
+	return gateProofCredit{Approvals: []string{gateProofApprovalOf(gateProofReviewer)}, Reconciled: reconciled}
+}
+
+// gateProofCreditOf is the credit of one person's confirmed merge.
+func gateProofCreditOf(userID, mergedBy string) gateProofCredit {
+	return gateProofCredit{
+		Interventions: []string{"approve merge-at-gate by " + store.UserActorID(userID)},
+		Approvals:     []string{gateProofApprovalOf(gateProofReviewer), gateProofApprovalOf(userID)},
+		Bound:         []string{gateHead},
+		Confirmed:     []string{gateHead + " for " + userID + " merged by " + mergedBy},
+	}
+}
+
+// gateProofControlMerge lets one person merge a fresh gate, so the readers
+// that find no credit for that person elsewhere are seen to find it here.
+func gateProofControlMerge(t *testing.T, id, userID string) {
+	t.Helper()
+	ctx, st, task, d, _ := gateProofApprovedFixture(t, id)
+	actor := gateProofActor(userID)
+	if out, err := d.MergeAtGate(store.WithActor(ctx, actor), task, actor); err != nil || out.State != core.TaskMerged {
+		t.Fatalf("control merge by %s out=%+v err=%v", userID, out, err)
+	}
+	if got, want := gateProofReadCredit(t, st, ctx, task.ID), gateProofCreditOf(userID, "conveyor-app"); !reflect.DeepEqual(got, want) {
+		t.Fatalf("control credit=%+v, want %+v", got, want)
+	}
+}
+
+// gateProofTwoRequests has the first person's merge request end in a
+// connection reset, then the second person's in answer, at one gate. It checks
+// what is stored before GitHub merges anything.
+func gateProofTwoRequests(t *testing.T, id string, answer, wantErr error, wantReason string) (context.Context, store.Store, core.Task, *Dispatcher, *gateForge) {
+	t.Helper()
+	ctx, st, task, d, forge := gateProofApprovedFixture(t, id)
+	for _, act := range []struct {
+		userID  string
+		answer  error
+		wantErr error
+	}{
+		{gateProofFirst, errors.New("connection reset"), ErrGateMergeUnconfirmed},
+		{gateProofSecond, answer, wantErr},
+	} {
+		prospective, err := d.EvaluateApprovals(ctx, task, act.userID)
+		if err != nil || !prospective.Status.ProspectiveEligible {
+			t.Fatalf("%s evaluation=%+v err=%v, want an eligible person", act.userID, prospective.Status, err)
+		}
+		forge.answer = func(*githubtrigger.PullRequest) error { return act.answer }
+		actor := gateProofActor(act.userID)
+		if _, err := d.MergeAtGate(store.WithActor(ctx, actor), task, actor); !errors.Is(err, act.wantErr) {
+			t.Fatalf("%s merge err=%v, want %v", act.userID, err, act.wantErr)
+		}
+	}
+	record := gateProofRead(t, st, ctx, task.ID)
+	var reasons []string
+	for _, failed := range record.payloads(t, "merge.failed") {
+		reasons = append(reasons, fmt.Sprintf("%v by %v", failed["reason_code"], failed["approving_operator_user_id"]))
+	}
+	if want := []string{"merge_unconfirmed by " + gateProofFirst, wantReason + " by " + gateProofSecond}; !reflect.DeepEqual(reasons, want) {
+		t.Fatalf("merge.failed=%v, want %v", reasons, want)
+	}
+	// The gate opened once, and both requests follow it.
+	var episode []string
+	for _, event := range record.Events {
+		var payload map[string]any
+		if event.Kind != "task.state_changed" && event.Kind != "merge.requested" {
+			continue
+		}
+		if err := json.Unmarshal(event.Payload, &payload); err != nil {
+			t.Fatal(err)
+		}
+		if event.Kind == "task.state_changed" {
+			if payload["command"] == string(core.TaskGateMerge) {
+				episode = append(episode, "gate")
+			}
+			continue
+		}
+		episode = append(episode, fmt.Sprintf("%v %v at %v %v", payload["approving_operator_user_id"], payload["approving_operator_display_name"], payload["gate_kind"], payload["head_sha"]))
+	}
+	if want := []string{"gate", gateProofFirst + " Fay First at merge_approval " + gateHead, gateProofSecond + " Sol Second at merge_approval " + gateHead}; !reflect.DeepEqual(episode, want) {
+		t.Fatalf("gate episode=%v, want %v", episode, want)
+	}
+	if forge.merges != 2 {
+		t.Fatalf("merge calls=%d, want 2", forge.merges)
+	}
+	assertGatePending(t, st, ctx, task.ID)
+	if credit := gateProofReadCredit(t, st, ctx, task.ID); !reflect.DeepEqual(credit, gateProofNoCredit()) {
+		t.Fatalf("credit before GitHub merged=%+v, want %+v", credit, gateProofNoCredit())
+	}
+	return ctx, st, task, d, forge
+}
+
+// TestGateProofLatestPending: two people request the merge at one gate and
+// neither request is refused. A later GitHub merge credits only the second
+// person (DEC-271; DEC-272).
+func TestGateProofLatestPending(t *testing.T) {
+	ctx, st, task, d, forge := gateProofTwoRequests(t, "gate-proof-latest-pending", errors.New("connection reset"), ErrGateMergeUnconfirmed, "merge_unconfirmed")
+	observeOutside(t, ctx, d, forge, task.ID)
+	if got, want := gateProofReadCredit(t, st, ctx, task.ID), gateProofCreditOf(gateProofSecond, "github-operator"); !reflect.DeepEqual(got, want) {
+		t.Fatalf("latest credit: want B only %+v, got %+v", want, got)
+	}
+	assertGateMergedBy(t, st, ctx, task.ID, gateProofSecond)
+
+	gateProofControlMerge(t, "gate-proof-latest-pending-control", gateProofFirst)
+	// The credited merge reconciled nothing; a merge that nobody requested
+	// does, and the same reader shows it.
+	ctx, st, task, d, forge = gateProofApprovedFixture(t, "gate-proof-latest-pending-outside")
+	observeOutside(t, ctx, d, forge, task.ID)
+	if got, want := gateProofReadCredit(t, st, ctx, task.ID), gateProofNoCredit(gateHead+" merged by github-operator"); !reflect.DeepEqual(got, want) {
+		t.Fatalf("control credit=%+v, want %+v", got, want)
+	}
+}
+
+// TestGateProofLatestRefused: GitHub refuses the second person's request, so
+// no request is pending. A later GitHub merge credits neither person and
+// records the GitHub actor (DEC-272).
+func TestGateProofLatestRefused(t *testing.T) {
+	ctx, st, task, d, forge := gateProofTwoRequests(t, "gate-proof-latest-refused",
+		githubtrigger.StatusError(http.StatusConflict, errors.New("409 head moved")), ErrGateMergeRefused, "forge_merge_failed")
+	observeOutside(t, ctx, d, forge, task.ID)
+	if command := lastStateCommand(t, st, ctx, task.ID); command != core.TaskMergeRecover {
+		t.Fatalf("refused request: want merge.recover, got %s with credit %+v", command, gateProofReadCredit(t, st, ctx, task.ID))
+	}
+	if reconciled := reconciledPayload(t, st, ctx, task.ID); reconciled["merged_by"] != "github-operator" || reconciled["head_sha"] != gateHead {
+		t.Fatalf("merge.reconciled: want github-operator at %s, got %v at %v", gateHead, reconciled["merged_by"], reconciled["head_sha"])
+	}
+	assertRecoveredOutside(t, st, ctx, task.ID)
+	if got, want := gateProofReadCredit(t, st, ctx, task.ID), gateProofNoCredit(gateHead+" merged by github-operator"); !reflect.DeepEqual(got, want) {
+		t.Fatalf("refused credit=%+v, want %+v", got, want)
+	}
+
+	gateProofControlMerge(t, "gate-proof-latest-refused-first", gateProofFirst)
+	gateProofControlMerge(t, "gate-proof-latest-refused-second", gateProofSecond)
 }
