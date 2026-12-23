@@ -27,9 +27,10 @@ type MergeReadiness = ActivityItem['merge_readiness']
 // button. The confirm names the head and pull request from the task's
 // merge_readiness, read through the task detail query so the task page reuses
 // its cache; at check_hold it also lists the checks that hold the merge
-// (component-next-action, The statement; DEC-108(6)). Exactly one button is
-// primary: the merge when the server offers it, otherwise the first choice
-// that renders enabled (component-web-task-surfaces).
+// (component-next-action, The statement; DEC-108(6)). The primary button is
+// the choice that shortcutChoiceId returns, which is also the one the Inbox
+// action key takes. When it returns null, no button is primary
+// (component-web-task-surfaces).
 // At merge_approval a status line above the choices states the merge
 // readiness in plain words. On a phone the choices stack, with the merge button
 // on its own full-width line and the other choices in two columns below it;
