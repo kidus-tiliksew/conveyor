@@ -2810,6 +2810,20 @@ func TestPendingProposalsEndpointUsesOnlyBoundedStoreProjection(t *testing.T) {
 		t.Fatal(err)
 	}
 	observed := &observedStore{Store: base}
+	// One direct call of each read shows that its counter works.
+	_, _, projectionErr := observed.PendingProposalsProjectionPage(ctx, store.PageQuery{Limit: 1})
+	_, tasksErr := observed.ListTasks(ctx)
+	_, markersErr := observed.ListActivityMarkers(ctx)
+	_, ordersErr := observed.ListWorkOrders(ctx)
+	_, proposalsErr := observed.ListPendingProposals(ctx)
+	if err := errors.Join(projectionErr, tasksErr, markersErr, ordersErr, proposalsErr); err != nil {
+		t.Fatal(err)
+	}
+	if observed.pendingProjectionCalls != 1 || observed.listTasksCalls != 1 || observed.listActivityMarkersCalls != 1 || observed.listWorkOrdersCalls != 1 || observed.listPendingCalls != 1 {
+		t.Fatalf("direct calls: projection=%d tasks=%d markers=%d orders=%d proposals=%d", observed.pendingProjectionCalls,
+			observed.listTasksCalls, observed.listActivityMarkersCalls, observed.listWorkOrdersCalls, observed.listPendingCalls)
+	}
+	*observed = observedStore{Store: base}
 	server := NewServer(observed)
 	server.Workspace = "demo"
 	server.BearerToken = "token"

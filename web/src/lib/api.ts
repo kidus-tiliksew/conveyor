@@ -1676,10 +1676,10 @@ export async function createRequirementStalenessFollowUp(workspace: string, requ
   return response.json() as Promise<{ task: Task; created: boolean }>
 }
 export function fetchPlanningSessions(workspace: string) {
-  return getJSON<PlanningSession[]>(workspaceURL('/v1/planning-sessions', workspace))
+  return readCorpusPages<PlanningSession>(workspaceURL('/v1/planning-sessions', workspace), (session) => session.id)
 }
 export function fetchPlanningBundles(workspace: string) {
-  return getJSON<PlanningBundle[]>(workspaceURL('/v1/planning-bundles', workspace))
+  return readCorpusPages<PlanningBundle>(workspaceURL('/v1/planning-bundles', workspace), (bundle) => bundle.id)
 }
 export async function decidePlanningBundle(workspace: string, id: string, decision: 'approve' | 'reject') {
   const response = await fetch(workspaceURL(`/v1/planning-bundles/${encodeURIComponent(id)}/${decision}`, workspace), {
@@ -1693,8 +1693,9 @@ export function fetchPlanningSession(workspace: string, sessionId: string) {
   return getJSON<PlanningSession>(workspaceURL(`/v1/planning-sessions/${encodeURIComponent(sessionId)}`, workspace))
 }
 export function fetchPlanningMessages(workspace: string, sessionId: string) {
-  return getJSON<PlanningMessage[]>(
+  return readCorpusPages<PlanningMessage>(
     workspaceURL(`/v1/planning-sessions/${encodeURIComponent(sessionId)}/messages`, workspace),
+    (message) => JSON.stringify([message.session_id, message.seq]),
   )
 }
 export async function createPlanningSession(
