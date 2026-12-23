@@ -25,8 +25,8 @@ import (
 )
 
 // refusalDeliveryServer serves a claimed implement order whose branch pull
-// request has the observed head.
-func refusalDeliveryServer(t *testing.T, observedHead string) (http.Handler, string) {
+// request has the observed head. Each adjust changes the service first.
+func refusalDeliveryServer(t *testing.T, observedHead string, adjust ...func(*workorder.Service)) (http.Handler, string) {
 	t.Helper()
 	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
 	st := store.NewMemory()
@@ -58,6 +58,9 @@ func refusalDeliveryServer(t *testing.T, observedHead string) (http.Handler, str
 		ReconcileSubmissionPR: func(context.Context, string, githubtrigger.SubmissionPullRequest, string) error {
 			return errors.New("unexpected write")
 		},
+	}
+	for _, change := range adjust {
+		change(orders)
 	}
 	claim := core.WorkOrderClaim{SessionID: "session", ClientToken: "claim-token", ClaimantID: core.TaskRunClaimantID("owner"), OwnerUserID: "owner", Lease: time.Minute}
 	if _, err := storetest.For(st).ClaimWorkOrder(ctx, job.ID, claim); err != nil {
@@ -131,6 +134,78 @@ func TestRefusalNextStepSubmissionTransports(t *testing.T) {
 			structured, ok := core.ParseRefusalBody(envelope.Result.StructuredContent)
 			if !ok || !reflect.DeepEqual(structured, body) {
 				t.Fatalf("MCP structured %s, REST %s", envelope.Result.StructuredContent, rest.Body)
+			}
+		})
+	}
+}
+
+// TestSubmissionLimitTransports submits one head through REST and MCP while
+// GitHub refuses the pull request read for a used-up request limit. REST keeps
+// 409 and carries the reset time as after, or no after when GitHub gave none.
+// The one MCP text item holds the cause, what did not change, the step and the
+// time by itself, and the command text holds the same
+// (req-refusal-next-step AC-1.3, AC-1.4; DEC-255).
+func TestSubmissionLimitTransports(t *testing.T) {
+	const (
+		token  = "ghs_limit-token-sentinel"
+		answer = "github-response-sentinel"
+		text   = "The workspace's GitHub App has used up its GitHub request limit. Conveyor did not hand this change to review. Next: You: "
+		head   = `{"error":"submission_github_rate_limited","message":"The workspace's GitHub App has used up its GitHub request limit.","unchanged":"Conveyor did not hand this change to review.","next_step":{"actor":"this_agent","text":`
+	)
+	for _, tc := range []struct {
+		name string
+		at   time.Time
+		body string
+		step string
+	}{
+		{"timed", time.Date(2026, 12, 23, 7, 7, 36, int(time.Millisecond), time.UTC), head + `"Submit the same head again.","after":"2026-12-23T07:07:37Z"}}`, "Submit the same head again. Not before 2026-12-23T07:07:37Z."},
+		{"untimed", time.Time{}, head + `"Wait for the limit to reset. Submit the same head again."}}`, "Wait for the limit to reset. Submit the same head again."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, channel := range []string{"rest", "mcp"} {
+				var served []error
+				handler, orderID := refusalDeliveryServer(t, "named-head", func(service *workorder.Service) {
+					service.SubmissionPR = func(context.Context, string, string) (githubtrigger.SubmissionPullRequest, error) {
+						served = append(served, githubtrigger.RateLimitedError(tc.at, errors.New(answer+" for "+token)))
+						return githubtrigger.SubmissionPullRequest{}, served[0]
+					}
+				})
+				response := refusalSubmit(t, handler, channel, orderID, map[string]any{"head_sha": "named-head"})
+				if len(served) != 1 || !strings.Contains(served[0].Error(), answer) || !strings.Contains(served[0].Error(), token) {
+					t.Fatalf("%s: the pull request read returned %v", channel, served)
+				}
+				if raw := response.Body.String(); strings.Contains(raw, answer) || strings.Contains(raw, token) {
+					t.Errorf("%s shows GitHub text: %s", channel, raw)
+				}
+				raw := bytes.TrimSpace(response.Body.Bytes())
+				if channel == "rest" {
+					if response.Code != http.StatusConflict || response.Header().Get(refusalErrorCodeHeader) != "submission_github_rate_limited" {
+						t.Errorf("REST: %d %v", response.Code, response.Header())
+					}
+				} else {
+					var envelope struct {
+						Result struct {
+							Content           []map[string]string `json:"content"`
+							StructuredContent json.RawMessage     `json:"structuredContent"`
+							IsError           bool                `json:"isError"`
+						} `json:"result"`
+					}
+					if err := json.Unmarshal(raw, &envelope); err != nil || response.Code != http.StatusOK || !envelope.Result.IsError {
+						t.Fatalf("MCP: %d %s", response.Code, raw)
+					}
+					want := []map[string]string{{"type": "text", "text": "submission_github_rate_limited: " + text + tc.step}}
+					if !reflect.DeepEqual(envelope.Result.Content, want) {
+						t.Errorf("MCP content\n got %q\nwant %q", envelope.Result.Content, want)
+					}
+					raw = envelope.Result.StructuredContent
+				}
+				if string(raw) != tc.body {
+					t.Errorf("%s body\n got %s\nwant %s", channel, raw, tc.body)
+				}
+				body, ok := core.ParseRefusalBody(raw)
+				if !ok || body.CommandText() != text+tc.step {
+					t.Errorf("%s command text %q, want %q", channel, body.CommandText(), text+tc.step)
+				}
 			}
 		})
 	}
