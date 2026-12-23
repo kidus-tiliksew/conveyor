@@ -466,7 +466,12 @@ test('CorpusWindow keeps every document', async ({ page }) => {
   await serve(page)
   const count = 201
   const numbers = Array.from({ length: count }, (_, index) => index + 1)
-  const version = (parent: string, id: string) => numbers.map((n) => ({ [parent]: id, version: n, content: `${n}` }))
+  // The last row belongs to another document and repeats a version number, so a
+  // reader that keys on the number alone loses it.
+  const version = (parent: string, id: string) => [
+    ...numbers.map((n) => ({ [parent]: id, version: n, content: `${n}` })),
+    { [parent]: `${id}-other`, version: 1, content: 'other' },
+  ]
   const lists: Record<string, unknown[]> = {
     '/v1/decisions': numbers.map((n) => ({
       id: `DEC-${n}`,

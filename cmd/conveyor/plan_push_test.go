@@ -2325,6 +2325,11 @@ func TestPlanCorpusWindow(t *testing.T) {
 		f.seedRequirement(t, "req-window", "Window", 0, 0, contents...)
 		f.seedDesign("component-window", "Window component", 0, designs...)
 		wantRequirements, wantDesigns = append(wantRequirements, "req-window"), append(wantDesigns, "component-window")
+		// A row of another document shares its number with the first version.
+		// The reader keeps both, and plan drop refuses such a list itself.
+		f.requirements["req-window"].versions = append(f.requirements["req-window"].versions, core.RequirementVersion{RequirementID: "req-other", Version: 1})
+		f.designs["component-window"].versions = append(f.designs["component-window"].versions, core.SystemDesignVersion{DocumentID: "component-other", Version: 1})
+		wantRequirementVersions, wantDesignVersions = append(wantRequirementVersions, "req-other v1"), append(wantDesignVersions, "component-other v1")
 		api, ctx := newPlanAPI(), t.Context()
 		for _, read := range []struct {
 			name, path string
