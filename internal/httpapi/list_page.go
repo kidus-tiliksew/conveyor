@@ -18,7 +18,7 @@ const (
 	// defaultHistoryPageLimit is the default page of a task's jobs and events,
 	// of the suggested environments, of the seven document lists, and of the
 	// artifact, crate, and blueprint lists.
-	defaultHistoryPageLimit = 100
+	defaultHistoryPageLimit = store.DefaultHistoryPageLimit
 )
 
 // listPage is one list route's parsed page parameters. Paged is false only for
