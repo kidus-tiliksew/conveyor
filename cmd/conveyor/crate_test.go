@@ -3,9 +3,12 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -96,9 +99,9 @@ func TestCrateCommandsCallTheirRoutes(t *testing.T) {
 		body   string
 		text   []string
 	}{
-		{"list", []string{"list"}, "[" + crateRowBody + "]", http.MethodGet, "/v1/crates", "", "", []string{"crate-261118-abcdef", "open", "2026-12-01", "no branch", "2 open, 1 merged, 3 total", "Spring release", "1 crates"}},
-		{"list closed", []string{"list", "--state", "closed"}, "[]", http.MethodGet, "/v1/crates", "state=closed", "", []string{"0 crates"}},
-		{"list all", []string{"list", "--state", "all"}, "[]", http.MethodGet, "/v1/crates", "state=all", "", []string{"0 crates"}},
+		{"list", []string{"list"}, "[" + crateRowBody + "]", http.MethodGet, "/v1/crates", "limit=200&offset=0", "", []string{"crate-261118-abcdef", "open", "2026-12-01", "no branch", "2 open, 1 merged, 3 total", "Spring release", "1 crates"}},
+		{"list closed", []string{"list", "--state", "closed"}, "[]", http.MethodGet, "/v1/crates", "state=closed&limit=200&offset=0", "", []string{"0 crates"}},
+		{"list all", []string{"list", "--state", "all"}, "[]", http.MethodGet, "/v1/crates", "state=all&limit=200&offset=0", "", []string{"0 crates"}},
 		{"show", []string{"show", "crate-261118-abcdef"}, `{"id":"crate-261118-abcdef","name":"Spring release","target_date":null,"state":"open","shipped":true,"open_task_count":0,"merged_task_count":1,"total_task_count":1,"requirements":[{"id":"req-a","title":"Req A","task_count":0}],"undeclared_requirements":[{"id":"req-b","title":"Req B","task_count":1}],"tasks":[{"id":"261118-aaaaaa","title":"A task","state":"merged","branch":"b","pull_request":null,"next_action":{"label":"Merged"}}]}`, http.MethodGet, "/v1/crates/crate-261118-abcdef", "", "", []string{"no target date", "no branch", "Shipped", "req-a  0 tasks  Req A", "does not declare", "req-b  1 tasks  Req B", "261118-aaaaaa  merged  A task  Merged"}},
 		{"show consolidated", []string{"show", "crate-261118-abcdef"}, `{"id":"crate-261118-abcdef","name":"Spring release","target_date":null,"consolidation_task_id":"261118-aaaaaa","state":"open","shipped":true,"open_task_count":1,"merged_task_count":1,"total_task_count":2,"requirements":[],"undeclared_requirements":[],"tasks":[]}`, http.MethodGet, "/v1/crates/crate-261118-abcdef", "", "", []string{"Consolidation task: 261118-aaaaaa", "Shipped: the consolidation task is merged."}},
 		{"create", []string{"create", "--name", "Spring release", "--target-date", "2026-12-01", "--requirement", "req-a", "--requirement", "req-b"}, crateRowBody, http.MethodPost, "/v1/crates", "", `{"name":"Spring release","requirement_ids":["req-a","req-b"],"target_date":"2026-12-01"}`, []string{"Created crate crate-261118-abcdef."}},
@@ -293,5 +296,115 @@ func TestCrateApprovePlans(t *testing.T) {
 	s.status, s.reply = http.StatusNotFound, `{"error":"crate_not_found","crate_id":"crate-1","message":"crate crate-1 was not found"}`
 	if out, err := s.run(t, "approve-plans", "crate-1"); err == nil || out != "" || !strings.Contains(err.Error(), "crate_not_found") {
 		t.Fatalf("out=%q err=%v", out, err)
+	}
+}
+
+// crateHistoryAnswer is one scripted answer to a crate list request.
+type crateHistoryAnswer struct {
+	rows   []string // each crate as raw JSON
+	total  string   // the count header, or no header when empty
+	status int      // a failure when set
+	body   string   // the raw body when set
+}
+
+// TestCrateHistoryPages: crate list reads every page of the state it was asked
+// for and prints each crate once, in text and as one JSON array that keeps
+// every field and number as the server sent it. It stops at the count, at an
+// answer that adds no crate, and at an answer with no count. A failed read
+// prints nothing (DEC-197 rule 5; req-crates AC-6.3).
+func TestCrateHistoryPages(t *testing.T) {
+	crates := func(from, to int) []string {
+		rows := []string{}
+		for n := from; n <= to; n++ {
+			// The command knows no "extra" field, and 1.50 is not how Go
+			// prints the number.
+			rows = append(rows, fmt.Sprintf(`{"id":"crate-%03d","name":"Crate %03d","state":"open", "extra":{"cost":1.50}}`, n, n))
+		}
+		return rows
+	}
+	page := func(total int, rows ...string) crateHistoryAnswer {
+		return crateHistoryAnswer{rows: rows, total: strconv.Itoa(total)}
+	}
+	for _, row := range []struct {
+		name    string
+		answers []crateHistoryAnswer
+		offsets []string
+		want    []string
+		refusal string
+	}{
+		{"no count", []crateHistoryAnswer{{rows: crates(1, 200)}}, []string{"0"}, crates(1, 200), ""},
+		{"two pages", []crateHistoryAnswer{page(201, crates(1, 200)...), page(201, crates(201, 201)...)}, []string{"0", "200"}, crates(1, 201), ""},
+		{"empty second page", []crateHistoryAnswer{page(201, crates(1, 200)...), page(201)}, []string{"0", "200"}, crates(1, 200), ""},
+		{"only repeats on the second page", []crateHistoryAnswer{page(401, crates(1, 200)...), page(401, crates(1, 200)...)}, []string{"0", "200"}, crates(1, 200), ""},
+		{"list shrinks", []crateHistoryAnswer{page(401, crates(1, 200)...), page(201, append(crates(3, 200), crates(201, 201)...)...)}, []string{"0", "200"}, crates(1, 201), ""},
+		{"list grows", []crateHistoryAnswer{page(201, crates(1, 200)...), page(401, crates(201, 400)...), page(401, crates(401, 401)...)}, []string{"0", "200", "400"}, crates(1, 401), ""},
+		{"no count on the second page", []crateHistoryAnswer{page(401, crates(1, 200)...), {rows: crates(201, 210)}}, []string{"0", "200"}, crates(1, 210), ""},
+		{"second page fails", []crateHistoryAnswer{page(201, crates(1, 200)...), {status: http.StatusInternalServerError}}, []string{"0", "200"}, nil, "500"},
+		{"second page is no JSON", []crateHistoryAnswer{page(201, crates(1, 200)...), {body: "[{", total: "201"}}, []string{"0", "200"}, nil, "decode crates"},
+		{"count is no number", []crateHistoryAnswer{{rows: crates(1, 1), total: "many"}}, []string{"0"}, nil, "is not a whole number"},
+		{"count is negative", []crateHistoryAnswer{{rows: crates(1, 1), total: "-1"}}, []string{"0"}, nil, "is not a whole number"},
+		{"crate twice in one answer", []crateHistoryAnswer{page(2, append(crates(1, 1), crates(1, 1)...)...)}, []string{"0"}, nil, `crate "crate-001" more than once`},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			var offsets []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				query := r.URL.Query()
+				if r.Method != http.MethodGet || r.URL.Path != "/v1/crates" || query.Get("state") != "all" || query.Get("limit") != "200" ||
+					r.Header.Get("X-Workspace-ID") != "alpha" || r.Header.Get("Authorization") != "Bearer crate-token" {
+					t.Errorf("unexpected request %s %s with headers %v", r.Method, r.URL, r.Header)
+				}
+				offsets = append(offsets, query.Get("offset"))
+				if len(offsets) > len(row.answers) {
+					t.Errorf("request %d has no scripted answer", len(offsets))
+					http.Error(w, "unexpected request", http.StatusTeapot)
+					return
+				}
+				answer := row.answers[len(offsets)-1]
+				if answer.total != "" {
+					w.Header().Set("X-Conveyor-Total", answer.total)
+				}
+				switch {
+				case answer.status != 0:
+					http.Error(w, "internal server error", answer.status)
+				case answer.body != "":
+					fmt.Fprint(w, answer.body)
+				default:
+					fmt.Fprint(w, "["+strings.Join(answer.rows, ",")+"]\n")
+				}
+			}))
+			defer server.Close()
+			pages := &crateTestServer{Server: server}
+			for _, asJSON := range []bool{true, false} {
+				offsets = nil
+				args := []string{"list", "--state", "all"}
+				want := "[" + strings.Join(row.want, ",") + "]\n"
+				if asJSON {
+					args = append(args, "--json")
+				} else {
+					var text strings.Builder
+					for _, raw := range row.want {
+						var crate crateRow
+						if err := json.Unmarshal([]byte(raw), &crate); err != nil {
+							t.Fatal(err)
+						}
+						fmt.Fprintln(&text, crateLine(crate))
+					}
+					want = fmt.Sprintf("%s%d crates\n", text.String(), len(row.want))
+				}
+				out, err := pages.run(t, args...)
+				if !slices.Equal(offsets, row.offsets) {
+					t.Fatalf("json=%t: offsets %v, want %v", asJSON, offsets, row.offsets)
+				}
+				if row.refusal != "" {
+					if err == nil || !strings.Contains(err.Error(), row.refusal) || out != "" {
+						t.Fatalf("json=%t: output %.200q, err %v, want only an error with %q", asJSON, out, err, row.refusal)
+					}
+					continue
+				}
+				if err != nil || out != want {
+					t.Fatalf("json=%t: output %.300q, err %v, want %.300q", asJSON, out, err, want)
+				}
+			}
+		})
 	}
 }

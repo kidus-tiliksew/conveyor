@@ -13,6 +13,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -76,16 +78,17 @@ func crateCmd() *cobra.Command { return crateCmdWith(newClient) }
 func crateCmdWith(connect func() *client) *cobra.Command {
 	command := &cobra.Command{Use: "crate", Short: "List, read, create, and edit crates, and add or remove tasks", SilenceUsage: true, SilenceErrors: true}
 	var asJSON bool
-	command.PersistentFlags().BoolVar(&asJSON, "json", false, "print the server's response body")
+	command.PersistentFlags().BoolVar(&asJSON, "json", false, "print the server's response body, or one array of every row when list reads more than one page")
 
 	var state string
-	list := &cobra.Command{Use: "list", Short: "List the crates of the workspace", Args: cobra.NoArgs,
+	list := &cobra.Command{Use: "list", Short: "List every crate of the workspace in one state", Args: cobra.NoArgs,
+		Long: "List every crate of the workspace in one state. The command reads all pages of the list before it prints. A failed page prints nothing.",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			path := "/v1/crates"
 			if cmd.Flags().Changed("state") {
 				path += "?" + url.Values{"state": {state}}.Encode()
 			}
-			body, err := crateRequest(connect(), http.MethodGet, path, nil)
+			body, err := readCratePages(connect(), path)
 			if err != nil {
 				return err
 			}
@@ -241,22 +244,104 @@ func crateEditFields(cmd *cobra.Command, fields map[string]any, targetDate strin
 	}
 }
 
+// readCratePages reads every page of the crate list at path, because the server
+// answers a request without a page with the first 100 crates (DEC-197 rule 5).
+// It returns the answer of a list that one request holds as the server sent it,
+// and otherwise one array of the rows, each as the server sent it.
+//
+// It stops when it holds as many crates as the latest answer counts, when an
+// answer adds no new crate, or when an answer carries no count, which is the
+// whole list of a server without pages. The first copy of a crate that two
+// answers repeat stays. The next page starts after the rows received. A failed
+// request, an answer that repeats a crate, or an unreadable count fails the
+// whole read, as readPlanCorpusPages does.
+func readCratePages(c *client, path string) ([]byte, error) {
+	separator := "?"
+	if strings.Contains(path, "?") {
+		separator = "&"
+	}
+	var crates [][]byte
+	seen := map[string]bool{}
+	offset := 0
+	for request := range planCorpusRequestLimit {
+		body, header, err := crateExchange(c, http.MethodGet, fmt.Sprintf("%s%slimit=%d&offset=%d", path, separator, planCorpusPageLimit, offset), nil)
+		if err != nil {
+			return nil, err
+		}
+		counts := header.Values("X-Conveyor-Total")
+		if request == 0 && len(counts) == 0 {
+			return body, nil
+		}
+		var rows []json.RawMessage
+		if err = json.Unmarshal(body, &rows); err != nil {
+			return nil, fmt.Errorf("decode crates: %w", err)
+		}
+		held := len(crates)
+		answered := make(map[string]bool, len(rows))
+		for _, row := range rows {
+			var crate struct {
+				ID string `json:"id"`
+			}
+			if err = json.Unmarshal(row, &crate); err != nil {
+				return nil, fmt.Errorf("decode crates: %w", err)
+			}
+			if answered[crate.ID] {
+				return nil, fmt.Errorf("the server answered with crate %q more than once", crate.ID)
+			}
+			answered[crate.ID] = true
+			if !seen[crate.ID] {
+				seen[crate.ID] = true
+				crates = append(crates, row)
+			}
+		}
+		done := len(counts) == 0 || len(crates) == held
+		if len(counts) > 0 {
+			total, err := strconv.Atoi(counts[0])
+			if err != nil || total < 0 {
+				return nil, fmt.Errorf("the server's crate count %q is not a whole number", counts[0])
+			}
+			done = done || len(crates) >= total
+		}
+		switch {
+		case done && request == 0:
+			return body, nil
+		case done:
+			return slices.Concat([]byte("["), bytes.Join(crates, []byte(",")), []byte("]")), nil
+		}
+		offset += len(rows)
+		if offset > planCorpusMaxOffset {
+			return nil, fmt.Errorf("the crate list is longer than %d crates", planCorpusMaxOffset)
+		}
+	}
+	return nil, fmt.Errorf("the crate list still grows after %d requests", planCorpusRequestLimit)
+}
+
 // crateRequest sends one request and returns the response body. A refusal
 // returns the route's status and message as the error.
 func crateRequest(c *client, method, path string, fields map[string]any) ([]byte, error) {
+	body, _, err := crateExchange(c, method, path, fields)
+	return body, err
+}
+
+// crateExchange is crateRequest that also returns the response headers.
+func crateExchange(c *client, method, path string, fields map[string]any) ([]byte, http.Header, error) {
 	var body []byte
 	if fields != nil {
 		var err error
 		if body, err = json.Marshal(fields); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	response, err := c.send(method, path, body, nil)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer response.Body.Close()
-	return io.ReadAll(response.Body)
+	answer, err := io.ReadAll(response.Body)
+	if err != nil {
+		return nil, nil, err
+	}
+	return answer, response.Header, nil
 }
 
 func printCrateJSON(w io.Writer, body []byte) error {
