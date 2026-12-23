@@ -10,24 +10,24 @@ import { Button } from '../ui/button'
 import { Skeleton } from '../ui/skeleton'
 import type { CrateEmphasis } from './crate-emphasis'
 
-// The crate briefing (req-crate-insights REQ-5; component-crates invariants
-// 33 and 35; DEC-144): one headline, a short account of where the delivery
-// stands, and the tasks to look at first. It sits between the header with
-// the line and the branch map. The server writes and stores the text and
-// says whether it is current. The page shows it as plain text, with no
-// generated marker, model name, or generation time (DEC-144(7)).
+// The crate briefing (req-crate-insights REQ-5; component-crates; DEC-231):
+// one headline, a short account of where the delivery stands, and the tasks
+// to look at first. It sits between the header with the line and the branch
+// map. The server writes and stores the text and says whether it is current.
+// The page shows it as plain text, with no generated marker, model name, or
+// generation time (DEC-231 rule 5).
 //
-// The page asks for a briefing only as invariant 35 states: each opening
-// decides once, on its first answered read, and posts only when the crate
-// has a member, the user may generate one, and either no briefing is stored
-// or the stored one is out of date and was generated more than 30 minutes
-// before that read. Refetches never post again.
+// Each opening decides once, on its first answered read (DEC-231 rules 2 and
+// 3). It posts only when the crate has a member, the user may generate a
+// briefing, and either none is stored or the stored one was generated more
+// than 30 minutes before that read. Whether that read calls the briefing
+// current does not count: the server compares the input again and generates
+// nothing when it is unchanged. Refetches never post again.
 
 type Target = { workspace: string; crateId: string }
 
 // A stored briefing is old once its generation time is more than this
-// before the read that decides (component-crates invariant 35;
-// req-crate-insights AC-5.2; DEC-144(4)(b), (c)).
+// before the read that decides (DEC-231 rule 3).
 export const briefingStaleAfterMs = 30 * 60 * 1000
 
 // Whether a briefing generated at `generatedAt` is old at `readAt`, a time
@@ -143,8 +143,7 @@ export function CrateBriefingSection({
     if (!first || first.opening !== opening || identity.status === 'pending') return
     decided.current = opening
     const stored = first.view.briefing
-    const wanted =
-      stored === null || (stored.current === false && briefingOlderThanLimit(stored.generated_at, first.readAt))
+    const wanted = stored === null || briefingOlderThanLimit(stored.generated_at, first.readAt)
     if (wanted && first.view.can_generate && mayCreate && members > 0) post()
   }, [answered, view, read.dataUpdatedAt, opening, members, identity.status, mayCreate])
 

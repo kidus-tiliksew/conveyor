@@ -37,6 +37,19 @@ type Result struct {
 	FunctionCalls     []FunctionCall
 	ResponseItems     []json.RawMessage
 	ToolCallsExecuted int
+	// DocumentReads names each confirmed document whose whole text a corpus
+	// read put before the model in this run, once each (component-triage rule 10).
+	DocumentReads []DocumentRead
+	// NeutralVerdict marks an Output that the triage loop wrote in place of a
+	// model verdict (component-triage rule 6). It never comes from model text.
+	NeutralVerdict bool
+}
+
+// DocumentRead identifies one document that a corpus read returned. Kind is a
+// task context kind, because a requirement and a design can share an ID.
+type DocumentRead struct {
+	Kind string
+	ID   string
 }
 
 type Diagnostic struct {
@@ -82,6 +95,9 @@ type Input struct {
 	Continuation              *Continuation
 	ServedRequirementSnapshot []core.ServedRequirementContext
 	GovernanceSnapshot        *core.GovernanceSnapshot
+	// PromptRequirementIDs names the served requirements whose text the triage
+	// prompt carries. Only triage sets it (component-triage rule 10).
+	PromptRequirementIDs []string
 }
 
 // FunctionTool is one strict native Responses API function declaration.

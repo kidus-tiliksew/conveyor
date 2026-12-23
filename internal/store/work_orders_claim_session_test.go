@@ -2,6 +2,7 @@ package store_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -37,6 +38,43 @@ func TestClaimSessionAndActivityReadsAtScale(t *testing.T) {
 // (component-work-orders invariant 23).
 func TestRenewalReadsAtScale(t *testing.T) {
 	storetest.RunRenewalReads(t, claimSessionScaleFixture(t), storetest.ClaimSessionScale{}, renewThroughService)
+}
+
+// TestRenewalHolderFailure proves that a failed holder read is a refused
+// renewal's answer, that a successful read decides the same loss, and that
+// the caller's own session needs no holder read (component-work-orders rule 2;
+// req-refusal-next-step AC-1.6).
+func TestRenewalHolderFailure(t *testing.T) {
+	now := time.Now().UTC()
+	order := core.WorkOrder{ID: "order-1", TaskID: "task-1", State: core.WorkOrderClaimed, SessionID: "own", ClaimantID: "run:owner", LeaseExpiresAt: now.Add(time.Minute), ExecutionDeadline: now.Add(time.Hour)}
+	failure := errors.New("holder read failed")
+	for _, test := range []struct {
+		name, session, claimant, worker string
+		held                            bool
+		failure                         error
+		reads                           int
+		want                            error
+		code                            string
+	}{
+		{"failed read", "foreign", "run:owner", "", false, failure, 1, failure, ""},
+		{"held elsewhere", "foreign", "run:owner", "", true, nil, 1, store.ErrWorkOrderClaimUnauthorized, ""},
+		{"held nowhere", "foreign", "run:owner", "", false, nil, 1, store.ErrWorkOrderClaimLost, store.RefusalClaimReassigned},
+		{"own session, other claimant", "own", "run:other", "", false, failure, 0, store.ErrWorkOrderClaimUnauthorized, ""},
+		{"own session, other worker", "own", "run:owner", "worker", false, failure, 0, store.ErrWorkOrderClaimLost, ""},
+	} {
+		reads := 0
+		loss := store.ClaimLoss{Op: store.OpRenew, OrderID: order.ID, Order: &order, SessionID: test.session, ClaimantID: test.claimant, WorkerID: test.worker, Now: now}
+		err := store.RenewalClaimRefusal(loss, func() (bool, error) {
+			reads++
+			return test.held, test.failure
+		})
+		if !errors.Is(err, test.want) || (test.code == "" && err != test.want) || store.RefusalCode(err) != test.code {
+			t.Fatalf("%s: refusal = %#v, want %v with code %q", test.name, err, test.want, test.code)
+		}
+		if reads != test.reads {
+			t.Fatalf("%s: %d holder reads, want %d", test.name, reads, test.reads)
+		}
+	}
 }
 
 // renewThroughService is the renewal route MCP renew_work_order calls.
