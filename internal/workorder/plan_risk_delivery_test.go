@@ -279,6 +279,16 @@ func (f *planRiskDeliveryFixture) ratings(id string, source core.RiskSource, tie
 	return ratings
 }
 
+// unrated requires that the server sees no rating of the task.
+func (f *planRiskDeliveryFixture) unrated(id string) {
+	f.t.Helper()
+	ratings, err := f.view.ListTaskRiskRatings(f.ctx, id)
+	planRiskDeliveryOK(f.t, err)
+	if len(ratings) != 0 {
+		f.t.Fatalf("ratings of %s = %+v, want none", id, ratings)
+	}
+}
+
 // order creates an order of the stage and claims it through the MCP tool.
 func (f *planRiskDeliveryFixture) order(id string, stage core.Stage) string {
 	f.t.Helper()
@@ -464,6 +474,7 @@ func TestPlanRiskDeliveryByStage(t *testing.T) {
 		{"late", func(t *testing.T, stage core.Stage) {
 			f := newPlanRiskDeliveryFixture(t, stage)
 			planOrder, _ := f.owner(riskpolicy.ModeRecord, planRiskDeliveryOwnerV1, "")
+			f.unrated("owner")
 			orderID := f.order("owner", stage)
 			f.expect(orderID, stage, "owner", 1, planRiskDeliveryOwnerV1, "")
 			f.rate(planOrder, medium)
@@ -501,6 +512,7 @@ func TestPlanRiskDeliveryByStage(t *testing.T) {
 			const content = "## Approach\nOWNER-PLAN-ONE\n\n## Risks\n\nRisk tier: high — the plan says so.\n"
 			f := newPlanRiskDeliveryFixture(t, stage)
 			planOrder, _ := f.owner(riskpolicy.ModeRecord, content, "")
+			f.unrated("owner")
 			orderID := f.order("owner", stage)
 			f.expect(orderID, stage, "owner", 1, content, "")
 			f.rate(planOrder, low)
@@ -526,9 +538,7 @@ func TestPlanRiskDeliveryByStage(t *testing.T) {
 		{"empty", func(t *testing.T, stage core.Stage) {
 			f := newPlanRiskDeliveryFixture(t, stage)
 			planOrder, _ := f.owner(riskpolicy.ModeRecord, planRiskDeliveryOwnerV1, "")
-			if _, stored := f.records("owner", 1); len(stored) != 0 {
-				t.Fatalf("stored ratings = %+v, want none", stored)
-			}
+			f.unrated("owner")
 			orderID := f.order("owner", stage)
 			f.expect(orderID, stage, "owner", 1, planRiskDeliveryOwnerV1, "")
 			f.rate(planOrder, low)
