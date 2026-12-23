@@ -629,6 +629,11 @@ func RunRenewalReads(t *testing.T, x Fixture, scale ClaimSessionScale, renew Ren
 	checkpoint := claimSessionOrder(t, x, "checkpoint-"+suffix, time.Hour)
 	_, err = ReleaseWorkerClaim(ctx, st, checkpoint.ID, "", core.WorkOrderRelease{SessionID: checkpoint.SessionID, Reason: core.WorkOrderReleaseReasonOperatorCheckpointReached, Cause: core.WorkOrderReleaseCauseOperatorAction, Outcome: core.WorkOrderOutcomeReleased})
 	requireOK(t, err)
+	revisionFixture := newPlanRevisionFixture(t, st, ctx, core.StageImplement, true, false)
+	revision, err := ClaimWorkOrder(ctx, st, revisionFixture.order.ID, core.WorkOrderClaim{ClaimantID: claimant, SessionID: "plan-revision-" + suffix, ClientToken: "plan-revision-" + suffix, Lease: time.Hour, ExecutionTimeout: 2 * time.Hour})
+	requireOK(t, err)
+	_, err = requestPlanRevision(ctx, st, revision.TaskID, revision.ID, "", revision.SessionID, "the approved plan contradicts the code")
+	requireOK(t, err)
 	preempted := claimSessionOrder(t, x, "preempted-"+suffix, time.Hour)
 	_, err = taskops.ExecuteWorkOrder(ctx, st, preempted.TaskID, core.WorkOrderCmdPreempt, func(lease taskops.TaskLease) (store.WorkOrderPreemptResult, error) {
 		return st.PreemptWorkOrderCommand(ctx, lease, store.WorkOrderPreemptRequest{WorkOrderID: preempted.ID, RequestID: "preempt-" + suffix, Reason: "fixture preempt"})
@@ -678,7 +683,7 @@ func RunRenewalReads(t *testing.T, x Fixture, scale ClaimSessionScale, renew Ren
 	// change. The expired order is not among them, because its clock can
 	// persist.
 	unchanged := map[string]orderRecord{}
-	for _, order := range []core.WorkOrder{live, holder, released, checkpoint, preempted, cancelled} {
+	for _, order := range []core.WorkOrder{live, holder, released, checkpoint, revision, preempted, cancelled} {
 		unchanged[order.ID] = record(t, order)
 	}
 	answers := map[string]error{}
@@ -752,6 +757,7 @@ func RunRenewalReads(t *testing.T, x Fixture, scale ClaimSessionScale, renew Ren
 		{name: "expired", workOrder: expired.ID, claim: identity(expired.SessionID), want: lost, code: store.RefusalLeaseExpired},
 		{name: "released", workOrder: released.ID, claim: identity(released.SessionID), want: lost, code: store.RefusalClaimNotHeld},
 		{name: "checkpoint", workOrder: checkpoint.ID, claim: identity(checkpoint.SessionID), want: store.ErrWorkOrderReleasedAtCheckpoint, code: store.RefusalReleasedAtCheckpoint},
+		{name: "plan-revision", workOrder: revision.ID, claim: identity(revision.SessionID), want: store.ErrWorkOrderReleasedAtCheckpoint, code: store.RefusalReleasedAtCheckpoint},
 		{name: "preempted", workOrder: preempted.ID, claim: identity(preempted.SessionID), want: store.ErrWorkOrderPreempted, code: store.RefusalClaimPreempted},
 		{name: "cancelled", workOrder: cancelled.ID, claim: identity(cancelled.SessionID), want: store.ErrWorkOrderCancelled, code: store.RefusalOrderCancelled},
 	} {

@@ -497,6 +497,41 @@ func TestSingleStoreConformanceIntegration(t *testing.T) {
 				if rows, err := result.RowsAffected(); err != nil || rows != 1 {
 					t.Fatalf("seed stored stale rows=%d err=%v", rows, err)
 				}
+			}, ClaimIdentities: func(ctx context.Context, taskID string) ([]store.ClaimIdentity, error) {
+				rows, err := st.db.QueryContext(ctx, `SELECT task_id,work_order_id,attempt_id,stage,session_id,client_token_hash,claimed_at
+					FROM work_order_claim_identities WHERE workspace_id=? AND task_id=?`, ws, taskID)
+				if err != nil {
+					return nil, err
+				}
+				defer rows.Close() //nolint:errcheck
+				var identities []store.ClaimIdentity
+				for rows.Next() {
+					var identity store.ClaimIdentity
+					if err = rows.Scan(&identity.TaskID, &identity.WorkOrderID, &identity.AttemptID, &identity.Stage, &identity.SessionID, &identity.ClientTokenHash, &identity.ClaimedAt); err != nil {
+						return nil, err
+					}
+					identities = append(identities, identity)
+				}
+				if err = rows.Err(); err != nil {
+					return nil, err
+				}
+				return identities, rows.Close()
+			}, SeedClaimRulePins: func(t *testing.T, ctx context.Context, orderID string, pins storetest.ClaimRulePins) {
+				// SingleStore reports no affected row for a write that repeats
+				// the stored values, so the case reads the pins back instead.
+				if _, err := st.db.ExecContext(ctx, `UPDATE work_orders SET required_model=?,required_harness=?,required_effort=?,required_harness_config=? WHERE workspace_id=? AND id=?`,
+					pins.Model, pins.Harness, pins.Effort, string(harnessSnapshotJSON(pins.HarnessConfig)), ws, orderID); err != nil {
+					t.Fatal(err)
+				}
+			}, StoredClaimRulePins: func(t *testing.T, ctx context.Context, orderID string) storetest.ClaimRulePins {
+				var pins storetest.ClaimRulePins
+				var raw []byte
+				if err := st.db.QueryRowContext(ctx, `SELECT required_model,required_harness,required_effort,required_harness_config FROM work_orders WHERE workspace_id=? AND id=?`, ws, orderID).
+					Scan(&pins.Model, &pins.Harness, &pins.Effort, &raw); err != nil {
+					t.Fatal(err)
+				}
+				pins.HarnessConfig = storetest.DecodeClaimRuleHarness(t, raw)
+				return pins
 			}, SeedLegacySpecGate: func(t *testing.T, ctx context.Context, taskID string, version int) {
 				if _, err := st.db.ExecContext(ctx, `INSERT INTO legacy_spec_gate_versions (workspace_id,task_id,spec_version) VALUES (?,?,?)`, ws, taskID, version); err != nil {
 					t.Fatal(err)
