@@ -292,6 +292,16 @@ async function mockMap(page: Page, server: MapServer = defaultServer) {
   return seen
 }
 
+// The change stream reports a task change, so the open map reads again.
+async function refreshMap(page: Page) {
+  await page.route(
+    '**/v1/workspaces/demo/changes',
+    (route) => route.fulfill({ contentType: 'text/event-stream', body: 'event: activity\ndata: {}\n\n' }),
+    { times: 1 },
+  )
+  await page.evaluate(() => window.dispatchEvent(new Event('online')))
+}
+
 const group = (page: Page, id: string) => page.getByTestId(`rf__node-frame:${id}`)
 const groups = (page: Page) => page.locator('.react-flow__node-frame')
 const node = (page: Page, id: string) => page.getByTestId(`rf__node-${id}`)
@@ -389,6 +399,103 @@ async function expectEveryGroupInPane(page: Page) {
     expect(box.right, `${box.id} right`).toBeLessThanOrEqual(pane.x + pane.width + 1)
     expect(box.bottom, `${box.id} bottom`).toBeLessThanOrEqual(pane.y + pane.height + 1)
   }
+}
+
+// Serves the ELK worker script with a wrapper after it. Every response is
+// uncached, so a fresh worker fetches the script again.
+async function wrapLayoutWorker(page: Page, wrapper: (fetched: number) => string) {
+  const served = { fetched: 0 }
+  // The worker script itself, not Vite's module that exports its URL.
+  const script = (url: URL) => url.pathname.endsWith('/elk-worker.min.js') && url.search === ''
+  await page.route(script, async (route) => {
+    served.fetched++
+    const response = await route.fetch()
+    return route.fulfill({
+      response,
+      body: (await response.text()) + wrapper(served.fetched),
+      headers: { ...response.headers(), 'cache-control': 'no-store' },
+    })
+  })
+  return served
+}
+
+const layoutWorkers = (page: Page) => page.workers().filter((worker) => worker.url().endsWith('/elk-worker.min.js'))
+
+interface LayoutBox {
+  id: string
+  x: number
+  y: number
+  width: number
+  height: number
+  layoutOptions?: Record<string, string>
+  children?: LayoutBox[]
+}
+
+interface LayoutLog {
+  requests: Array<{ id: number; graph: LayoutBox }>
+  replies: Array<{ id: number; graph: LayoutBox }>
+}
+
+// Records every layout the page asks the worker for, except the warm-up, and
+// every answer as it leaves the worker. `shift` moves the groups of an answer,
+// so a page that places them again loses the move. `drop` leaves the last
+// group out.
+async function recordLayouts(page: Page) {
+  const answer = { shift: { x: 0, y: 0 }, drop: false }
+  await wrapLayoutWorker(
+    page,
+    () => `
+;(() => {
+  const { shift, drop } = ${JSON.stringify(answer)}
+  const dispatch = self.onmessage
+  const post = self.postMessage.bind(self)
+  const asked = new Set()
+  self.layouts = { requests: [], replies: [] }
+  self.onmessage = (event) => {
+    const { id, cmd, graph } = event.data
+    if (cmd === 'layout' && graph.id !== 'warm') {
+      asked.add(id)
+      self.layouts.requests.push(structuredClone({ id, graph }))
+    }
+    dispatch.call(self, event)
+  }
+  self.postMessage = (message) => {
+    if (!asked.has(message.id) || !message.data) return post(message)
+    const graph = structuredClone(message.data)
+    for (const child of graph.children) {
+      child.x += shift.x
+      child.y += shift.y
+    }
+    if (drop) graph.children.pop()
+    self.layouts.replies.push({ id: message.id, graph })
+    post({ id: message.id, data: graph })
+  }
+  // Lays a graph out in this worker without an answer to the page.
+  self.probe = (graph) => {
+    const toPage = self.postMessage
+    let reply
+    self.postMessage = (message) => {
+      reply = message
+    }
+    dispatch.call(self, { data: { id: 'probe', cmd: 'layout', graph } })
+    self.postMessage = toPage
+    return reply.data
+  }
+})()`,
+  )
+  return answer
+}
+
+async function layoutLog(page: Page) {
+  let log: LayoutLog | undefined
+  await expect
+    .poll(async () => {
+      const [worker] = layoutWorkers(page)
+      log = await worker?.evaluate(() => (self as unknown as { layouts?: LayoutLog }).layouts)
+      return log?.replies.length ?? 0
+    })
+    .toBeGreaterThan(0)
+  return log as LayoutLog
 }
 
 test('the Graph switch writes view=map, and the address restores arrangement, requirement, and task', async ({
@@ -662,13 +769,246 @@ test('the dependency arrangement lays every open task and its finished prerequis
   page,
 }) => {
   await mockMap(page)
+  await recordLayouts(page)
   await page.goto('/?view=map&arrangement=dependencies')
   for (const item of [...openTasks, ...finishedPrerequisites]) await expect(node(page, item.id)).toHaveCount(1)
   await expect(node(page, 'f2')).toHaveCount(0)
+  // This arrangement asks for its own layout, left to right.
+  const { requests } = await layoutLog(page)
+  const directions = requests.map(({ graph }) => graph.layoutOptions?.['elk.direction'])
+  expect(new Set(directions)).toEqual(new Set(['RIGHT']))
   const x = async (id: string) => (await node(page, id).boundingBox())?.x ?? Number.NaN
   expect(await x('f1')).toBeLessThan(await x('a2'))
   expect(await x('a2')).toBeLessThan(await x('a1'))
   expect(await x('c1')).toBeLessThan(await x('g3'))
+})
+
+// One chain of tasks for each requirement, with `blocked` of them blocked, and
+// `unlinked` tasks that serve no requirement. The read names the unlinked tasks
+// first and the requirements in reverse, and no list is in ID order, so only
+// the page's own order puts the most blocked group first.
+function chainsAndCards(blockedCounts: Record<string, number>, unlinked: number): TaskMapResponse {
+  const chains = Object.entries(blockedCounts).map(([req, count]) =>
+    Array.from({ length: count + 1 }, (_, index) => {
+      const waits = index === 0 ? [] : [`${req}-${index - 1}`]
+      return task(`${req}-${index}`, `Step ${index} of ${req}`, index === 0 ? working : blocked, {
+        depends: waits,
+        blocking: waits,
+        reqs: [req],
+      })
+    }),
+  )
+  const cards = Array.from({ length: unlinked }, (_, index) => {
+    const id = `u${String((index * 38 + 20) % 61).padStart(2, '0')}`
+    return task(id, `Unlinked task ${id}`, queued, { state: 'queued' })
+  })
+  return {
+    tasks: [...cards, ...chains.reverse().flat()],
+    requirements: Object.entries(blockedCounts).map(([id, count]) => ({
+      id,
+      title: id,
+      open_task_count: count + 1,
+      merged_task_count: 0,
+      total_task_count: count + 1,
+    })),
+    hidden_dependencies: [],
+    ...servedWords,
+  }
+}
+
+// Where the page draws each node, in the map's own coordinates.
+async function drawn(page: Page) {
+  const nodes = await page.locator('.react-flow__node').evaluateAll((elements) =>
+    elements.map((element) => {
+      const { m41, m42 } = new DOMMatrixReadOnly((element as HTMLElement).style.transform)
+      return [element.getAttribute('data-id') ?? '', { x: Math.round(m41 * 100), y: Math.round(m42 * 100) }] as const
+    }),
+  )
+  return Object.fromEntries(nodes)
+}
+
+// Where an answer puts each group, card, and hub, in the same coordinates.
+function answered(graph: LayoutBox) {
+  const at = (id: string, x: number, y: number) => [id, { x: Math.round(x * 100), y: Math.round(y * 100) }] as const
+  return Object.fromEntries(
+    (graph.children ?? []).flatMap((frame) => [
+      at(frame.id, frame.x, frame.y),
+      ...(frame.children ?? []).map((child) => at(child.id, frame.x + child.x, frame.y + child.y)),
+    ]),
+  )
+}
+
+const firstRow = (boxes: LayoutBox[]) => {
+  const top = Math.min(...boxes.map((box) => box.y))
+  return boxes.filter((box) => box.y === top).map((box) => box.id)
+}
+
+// Every box follows the ones before it, in reading order, and the least gap
+// between any two is at least `gap`.
+function expectRowsInOrder(boxes: LayoutBox[], gap: number, name: string) {
+  const outOfOrder: string[] = []
+  let least = Number.POSITIVE_INFINITY
+  boxes.forEach((box, index) => {
+    for (const later of boxes.slice(index + 1)) {
+      const across = later.x - box.x - box.width
+      const down = later.y - box.y - box.height
+      if (!(later.y > box.y || (later.y === box.y && across >= 0))) outOfOrder.push(`${box.id} before ${later.id}`)
+      least = Math.min(least, Math.max(across, down, box.x - later.x - later.width))
+    }
+  })
+  expect(outOfOrder, `${name}: order`).toEqual([])
+  expect(least, `${name}: least gap`).toBeGreaterThanOrEqual(gap)
+}
+
+test('the layout worker places every group and card in one answer, and the page draws them there', async ({ page }) => {
+  // Five page loads, each with a new worker.
+  test.setTimeout(60_000)
+  await page.addInitScript(() => {
+    const started = { count: 0 }
+    const Original = window.Worker
+    window.Worker = class extends Original {
+      constructor(url: string | URL, options?: WorkerOptions) {
+        super(url, options)
+        if (String(url).includes('elk-worker')) started.count++
+      }
+    }
+    Object.assign(window, { layoutWorkersStarted: started })
+  })
+  const workersStarted = () =>
+    page.evaluate(() => (window as unknown as { layoutWorkersStarted: { count: number } }).layoutWorkersStarted.count)
+  let map = chainsAndCards({ 'req-alpha': 2 }, 5)
+  await mockMap(page, () => map)
+  const answer = await recordLayouts(page)
+
+  // The Board starts no layout worker until Graph asks for the map.
+  await page.goto('/')
+  await expect(page.getByRole('button', { name: 'Kanban' })).toHaveAttribute('aria-pressed', 'true')
+  await expect(page.getByRole('button', { name: 'Graph' })).toBeEnabled()
+  expect(await workersStarted()).toBe(0)
+  await page.getByRole('button', { name: 'Graph' }).click()
+  await expect.poll(workersStarted).toBe(1)
+
+  // One answer holds both groups, the most blocked first, and every position.
+  const first = await layoutLog(page)
+  const [mixed] = first.replies
+  expect(mixed.graph.children?.map(({ id }) => id)).toEqual(['frame:req-alpha', 'frame:__none'])
+  for (const frame of mixed.graph.children ?? []) {
+    expect(frame.children?.length, frame.id).toBeGreaterThan(0)
+    for (const box of [frame, ...(frame.children ?? [])])
+      expect([box.x, box.y, box.width, box.height].every(Number.isFinite), box.id).toBe(true)
+  }
+  await expect(groups(page)).toHaveCount(2)
+  const settled = await layoutLog(page)
+  expect(settled.requests, 'one layout request').toHaveLength(1)
+  expect(settled.replies.map(({ id }) => id)).toEqual(settled.requests.map(({ id }) => id))
+
+  // An answer moved in the worker is drawn where it was moved to: nothing on
+  // the page places a group or a card again.
+  answer.shift = { x: 37, y: 19 }
+  await page.goto('/?view=map')
+  await expect(groups(page)).toHaveCount(2)
+  const [moved] = (await layoutLog(page)).replies
+  const movedTo = await drawn(page)
+  expect(movedTo['frame:req-alpha']).toEqual({ x: 6100, y: 4300 })
+  expect(movedTo).toEqual(answered(moved.graph))
+  expect((await layoutLog(page)).requests, 'one layout request').toHaveLength(1)
+  answer.shift = { x: 0, y: 0 }
+
+  // The groups pack toward the canvas's shape, in order and 96 px apart.
+  const root = first.requests[0].graph.layoutOptions ?? {}
+  expect(root).toMatchObject({ 'elk.algorithm': 'rectpacking', 'elk.aspectRatio': '1.7' })
+  expect(mixed.graph.children?.[0]).toMatchObject({ x: 24, y: 24 })
+  expectRowsInOrder(mixed.graph.children ?? [], 96, 'one chain and five cards')
+  // A requirement's tasks still flow down into its hub.
+  const flow = ['req-alpha-0', 'req-alpha-1', 'req-alpha-2', 'doc:req-alpha'].map(
+    (id) => mixed.graph.children?.[0].children?.find((child) => child.id === id)?.y ?? Number.NaN,
+  )
+  expect(flow, 'the chain flows down into its hub').toEqual([...flow].sort((a, b) => a - b))
+
+  // Four unlinked cards keep the layered layout. More wrap into a grid, in the
+  // served order: count, columns, frame width, frame height. A
+  // task change makes the open map read again, and each count adds cards, so
+  // all of them show only once the new layout does.
+  const cardsOf = (graph: LayoutBox) => graph.children?.find((frame) => frame.id === 'frame:__none')
+  for (const [count, columns, width, height] of [
+    [4, 0, 0, 0],
+    [5, 3, 892, 282],
+    [6, 3, 892, 282],
+    [9, 4, 1174, 380],
+    [12, 5, 1456, 380],
+    [25, 6, 1738, 576],
+    [60, 10, 2866, 674],
+  ]) {
+    map = chainsAndCards({ 'req-alpha': 2 }, count)
+    if (count === 4) await page.goto('/?view=map')
+    else await refreshMap(page)
+    await expect(taskNodes(page)).toHaveCount(count + 3)
+    const log = await layoutLog(page)
+    const [request, reply] = [log.requests.at(-1)?.graph, log.replies.at(-1)?.graph]
+    if (!request || !reply) throw new Error('no layout')
+    const name = `${count} cards`
+    expect(cardsOf(request)?.layoutOptions?.['elk.algorithm'], name).toBe(columns === 0 ? 'layered' : 'rectpacking')
+    expect(await drawn(page), name).toEqual(answered(reply))
+    if (columns === 0) continue
+    const grid = cardsOf(reply)
+    expect(
+      grid?.children?.map(({ id, x, y }) => ({ id, x, y })),
+      name,
+    ).toEqual(
+      map.tasks.slice(0, count).map(({ id }, index) => ({
+        id,
+        x: 32 + 282 * (index % columns),
+        y: 72 + 98 * Math.floor(index / columns),
+      })),
+    )
+    expect(grid, name).toMatchObject({ width, height })
+  }
+
+  // With several rows of groups, the first row holds the most blocked ones,
+  // and the map opens on it.
+  map = chainsAndCards({ 'req-1': 6, 'req-2': 5, 'req-3': 4, 'req-4': 3, 'req-5': 2, 'req-6': 1 }, 12)
+  await page.goto('/?view=map')
+  const urgency = ['req-1', 'req-2', 'req-3', 'req-4', 'req-5', 'req-6', '__none']
+  expect(await groupOrder(page)).toEqual(urgency)
+  const rows = (await layoutLog(page)).replies[0].graph.children ?? []
+  expectRowsInOrder(rows, 96, 'seven groups')
+  const top = firstRow(rows)
+  expect(top.length).toBeGreaterThan(1)
+  expect(top.length).toBeLessThan(rows.length)
+  expect(top).toEqual(urgency.slice(0, top.length).map((id) => `frame:${id}`))
+  await waitForCamera(groups(page).first())
+  await expect(group(page, 'req-1')).toBeInViewport()
+
+  // Frames of mixed sizes under the options the page sent: order, sizes, and
+  // gaps hold exactly, and the shape stays near the canvas's.
+  const widths = [560, 892, 610, 1174, 650]
+  const heights = [552, 320, 812, 418, 656, 250, 962]
+  for (const count of [1, 2, 7, 30, 80]) {
+    const children = Array.from({ length: count }, (_, index) => ({
+      id: `${index}`,
+      width: widths[index % widths.length],
+      height: heights[index % heights.length],
+    }))
+    const packed = await layoutWorkers(page)[0].evaluate(
+      (graph) => (self as unknown as { probe: (graph: unknown) => LayoutBox }).probe(graph),
+      { id: 'mixed', layoutOptions: root, children },
+    )
+    const boxes = packed.children ?? []
+    expect(boxes.map(({ id, width, height }) => ({ id, width, height }))).toEqual(children)
+    expectRowsInOrder(boxes, 96, `${count} mixed frames`)
+    if (count < 7) continue
+    const shape =
+      (Math.max(...boxes.map((box) => box.x + box.width)) - 24) /
+      (Math.max(...boxes.map((box) => box.y + box.height)) - 24)
+    expect(shape, `${count} mixed frames`).toBeGreaterThan(1.2)
+    expect(shape, `${count} mixed frames`).toBeLessThan(2.4)
+  }
+
+  // An answer that leaves a group out is a failed layout, never a partial map.
+  answer.drop = true
+  await page.goto('/?view=map')
+  await expect(page.getByRole('alert').filter({ hasText: 'Could not lay out the map' })).toBeVisible()
+  await expect(groups(page)).toHaveCount(0)
 })
 
 test('repository and Finished filters travel to the one map read in both arrangements', async ({ page }) => {
@@ -913,13 +1253,8 @@ test('a failed first read offers Retry, which loads the map', async ({ page }) =
   }
 
   // An incomplete refresh keeps the last complete map and says so.
-  await page.route(
-    '**/v1/workspaces/demo/changes',
-    (route) => route.fulfill({ contentType: 'text/event-stream', body: 'event: activity\ndata: {}\n\n' }),
-    { times: 1 },
-  )
   server = without('status_labels')
-  await page.evaluate(() => window.dispatchEvent(new Event('online')))
+  await refreshMap(page)
   const notice = page.getByRole('status').filter({ hasText: 'Could not refresh the map' })
   await expect(notice).toBeVisible()
   await expect(group(page, 'req-alpha')).toBeVisible()
@@ -933,21 +1268,13 @@ test('a failed first read offers Retry, which loads the map', async ({ page }) =
 // while the worker's `failLayouts` flag is set; the warm-up layout passes. An
 // `elk-error` worker answers with an ELK error. A `worker-error` worker
 // throws, which is a dying worker, and only the first fetch is wrapped, so
-// the fresh worker Retry starts lays the map out. Every response is
-// uncached, so a fresh worker fetches the script again.
+// the fresh worker Retry starts lays the map out.
 async function serveLayoutWorker(page: Page, how: 'elk-error' | 'worker-error') {
-  const served = { fetched: 0 }
-  // The worker script itself, not Vite's module that exports its URL.
-  const script = (url: URL) => url.pathname.endsWith('/elk-worker.min.js') && url.search === ''
-  await page.route(script, async (route) => {
-    served.fetched++
-    const response = await route.fetch()
-    const source = await response.text()
-    const fail =
-      how === 'elk-error'
-        ? "self.postMessage({ id: message.id, error: { message: 'injected layout failure' } })"
-        : "throw new Error('injected worker failure')"
-    const wrapper = `
+  const fail =
+    how === 'elk-error'
+      ? "self.postMessage({ id: message.id, error: { message: 'injected layout failure' } })"
+      : "throw new Error('injected worker failure')"
+  const wrapper = `
 ;(() => {
   const dispatch = self.onmessage
   self.failLayouts = true
@@ -960,18 +1287,12 @@ async function serveLayoutWorker(page: Page, how: 'elk-error' | 'worker-error') 
     dispatch.call(self, event)
   }
 })()`
-    return route.fulfill({
-      response,
-      body: how === 'elk-error' || served.fetched === 1 ? source + wrapper : source,
-      headers: { ...response.headers(), 'cache-control': 'no-store' },
-    })
-  })
-  return served
+  return wrapLayoutWorker(page, (fetched) => (how === 'elk-error' || fetched === 1 ? wrapper : ''))
 }
 
 // The live layout worker's flag; the page has one ELK worker at a time.
 async function setLayoutsFailing(page: Page, failing: boolean) {
-  const workers = page.workers().filter((worker) => worker.url().endsWith('/elk-worker.min.js'))
+  const workers = layoutWorkers(page)
   expect(workers).toHaveLength(1)
   await workers[0].evaluate((value) => {
     ;(self as unknown as { failLayouts: boolean }).failLayouts = value

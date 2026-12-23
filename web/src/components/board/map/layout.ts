@@ -1,5 +1,5 @@
-// ELK's layered layout, run in a web worker so a few hundred tasks never stall
-// the page (DEC-76).
+// ELK's layered and rectangle-packing layouts, run in a web worker so a few
+// hundred tasks never stall the page (DEC-276).
 import ELK, { type ELK as ElkApi, type ElkNode } from 'elkjs/lib/elk-api'
 import workerUrl from 'elkjs/lib/elk-worker.min.js?url'
 import { adoptLayoutWorker } from './layout-worker'
@@ -67,7 +67,7 @@ export interface LayoutEdge {
   target: string
 }
 
-export interface LayoutNode {
+interface LayoutNode {
   id: string
   width: number
   height: number
@@ -101,7 +101,7 @@ export async function layoutGraph(nodes: LayoutNode[], edges: LayoutEdge[], dire
   return positions
 }
 
-export interface ClusterInput {
+interface ClusterInput {
   id: string
   hubId?: string
   taskIds: string[]
@@ -113,10 +113,13 @@ export const CLUSTER_HEADER = 72
 // below the node and is about 40px tall (feature-requirement-insights RI-7).
 const HUB_FOOT = 76
 // The narrowest frame still holds its header's title and open count.
-export const FRAME_MIN_WIDTH = 560
+const FRAME_MIN_WIDTH = 560
 const FRAME_GAP = 96
 const FRAME_PADDING = 24
 const CANVAS_ASPECT = 1.7
+const FRAME_PREFIX = 'frame:'
+const FRAME_SIDE = 32
+const CARD_GAP = 18
 
 export interface Rect {
   x: number
@@ -144,114 +147,108 @@ export function layoutClusters(key: string, clusters: ClusterInput[]) {
   return entry.layout
 }
 
+// Rows in the given order, left to right and top to bottom, each frame or card
+// at its row's top edge: ELK sorts nothing by size, compacts nothing into an
+// earlier row, and stretches nothing to fill a gap.
+const ROWS_IN_ORDER = {
+  'elk.algorithm': 'rectpacking',
+  'elk.separateConnectedComponents': 'false',
+  'elk.aspectRatio': `${CANVAS_ASPECT}`,
+  'elk.rectpacking.orderBySize': 'false',
+  'elk.rectpacking.packing.strategy': 'SIMPLE',
+  'elk.rectpacking.whiteSpaceElimination.strategy': 'NONE',
+  'elk.rectpacking.widthApproximation.lastPlaceShift': 'true',
+}
+
 // A group with no links between its tasks has nothing for a layered layout to
 // show, and one long row shrinks the whole map to fit it. Its cards wrap into a
 // grid close to the canvas's own shape instead.
-function gridFrame(cluster: ClusterInput) {
-  const count = cluster.taskIds.length
-  const columns = Math.max(1, Math.ceil(Math.sqrt(count * 1.4)))
-  const rows = Math.ceil(count / columns)
+function isGrid(cluster: ClusterInput) {
+  return !cluster.hubId && cluster.edges.length === 0 && cluster.taskIds.length > 4
+}
+
+// The width a grid's cards wrap at; ELK places the cards and sizes the frame.
+function gridWidth(count: number) {
+  const columns = Math.ceil(Math.sqrt(count * 1.4))
+  return columns * (CARD_WIDTH + CARD_GAP) - CARD_GAP
+}
+
+function gridOptions(cluster: ClusterInput) {
   return {
-    id: `frame:${cluster.id}`,
-    width: 64 + columns * CARD_WIDTH + (columns - 1) * 18,
-    height: CLUSTER_HEADER + 32 + rows * CARD_HEIGHT + (rows - 1) * 18,
-    children: cluster.taskIds.map((id, index) => ({
-      id,
-      x: 32 + (index % columns) * (CARD_WIDTH + 18),
-      y: CLUSTER_HEADER + Math.floor(index / columns) * (CARD_HEIGHT + 18),
-    })),
+    ...ROWS_IN_ORDER,
+    'elk.padding': `[top=${CLUSTER_HEADER},left=${FRAME_SIDE},bottom=${FRAME_SIDE},right=${FRAME_SIDE}]`,
+    'elk.spacing.nodeNode': `${CARD_GAP}`,
+    'elk.rectpacking.widthApproximation.strategy': 'TARGET_WIDTH',
+    'elk.rectpacking.widthApproximation.targetWidth': `${gridWidth(cluster.taskIds.length)}`,
   }
 }
 
+function layeredOptions(cluster: ClusterInput) {
+  return {
+    'elk.algorithm': 'layered',
+    'elk.direction': 'DOWN',
+    // A requirement's group keeps room below its node for the insight
+    // toolbar, so the frame border passes below the pill.
+    'elk.padding': `[top=${CLUSTER_HEADER},left=${FRAME_SIDE},bottom=${cluster.hubId ? HUB_FOOT : FRAME_SIDE},right=${FRAME_SIDE}]`,
+    'elk.layered.spacing.nodeNodeBetweenLayers': '56',
+    'elk.spacing.nodeNode': `${CARD_GAP}`,
+    'elk.layered.nodePlacement.strategy': 'NETWORK_SIMPLEX',
+    // Without a requirement's node, unrelated tasks wrap into rows instead
+    // of one long line that shrinks the whole map to fit it.
+    'elk.separateConnectedComponents': cluster.hubId ? 'false' : 'true',
+    ...(cluster.hubId ? {} : { 'elk.aspectRatio': '1.6', 'elk.spacing.componentComponent': `${CARD_GAP}` }),
+    'elk.nodeSize.constraints': 'MINIMUM_SIZE',
+    'elk.nodeSize.minimum': `(${FRAME_MIN_WIDTH}, 0)`,
+    'elk.contentAlignment': 'H_CENTER V_TOP',
+  }
+}
+
+// The worker sizes every group and places the frames in one answer; the page
+// only reads the positions (DEC-276; component-web-task-surfaces).
 async function placeClusters(clusters: ClusterInput[]) {
-  const isGrid = (cluster: ClusterInput) => !cluster.hubId && cluster.edges.length === 0 && cluster.taskIds.length > 4
-  const grids = new Map(clusters.filter(isGrid).map((cluster) => [cluster.id, gridFrame(cluster)]))
   const result = await runLayout({
     id: 'root',
-    // ELK only sizes the frames; placeFrames places them.
-    layoutOptions: { 'elk.algorithm': 'fixed' },
-    children: clusters
-      .filter((cluster) => !isGrid(cluster))
-      .map((cluster) => ({
-        id: `frame:${cluster.id}`,
-        layoutOptions: {
-          'elk.algorithm': 'layered',
-          'elk.direction': 'DOWN',
-          // A requirement's group keeps room below its node for the insight
-          // toolbar, so the frame border passes below the pill.
-          'elk.padding': `[top=${CLUSTER_HEADER},left=32,bottom=${cluster.hubId ? HUB_FOOT : 32},right=32]`,
-          'elk.layered.spacing.nodeNodeBetweenLayers': '56',
-          'elk.spacing.nodeNode': '18',
-          'elk.layered.nodePlacement.strategy': 'NETWORK_SIMPLEX',
-          // Without a requirement's node, unrelated tasks wrap into rows instead
-          // of one long line that shrinks the whole map to fit it.
-          'elk.separateConnectedComponents': cluster.hubId ? 'false' : 'true',
-          ...(cluster.hubId ? {} : { 'elk.aspectRatio': '1.6', 'elk.spacing.componentComponent': '18' }),
-          'elk.nodeSize.constraints': 'MINIMUM_SIZE',
-          'elk.nodeSize.minimum': `(${FRAME_MIN_WIDTH}, 0)`,
-          'elk.contentAlignment': 'H_CENTER V_TOP',
-        },
-        children: [
-          ...cluster.taskIds.map((id) => ({ id, width: CARD_WIDTH, height: CARD_HEIGHT })),
-          ...(cluster.hubId ? [{ id: cluster.hubId, width: HUB_WIDTH, height: HUB_HEIGHT }] : []),
-        ],
-        edges: cluster.edges.map((edge) => ({ id: edge.id, sources: [edge.source], targets: [edge.target] })),
-      })),
+    layoutOptions: {
+      ...ROWS_IN_ORDER,
+      'elk.padding': `[top=${FRAME_PADDING},left=${FRAME_PADDING},bottom=${FRAME_PADDING},right=${FRAME_PADDING}]`,
+      'elk.spacing.nodeNode': `${FRAME_GAP}`,
+    },
+    children: clusters.map((cluster) => ({
+      id: `${FRAME_PREFIX}${cluster.id}`,
+      layoutOptions: isGrid(cluster) ? gridOptions(cluster) : layeredOptions(cluster),
+      children: [
+        ...cluster.taskIds.map((id) => ({ id, width: CARD_WIDTH, height: CARD_HEIGHT })),
+        ...(cluster.hubId ? [{ id: cluster.hubId, width: HUB_WIDTH, height: HUB_HEIGHT }] : []),
+      ],
+      edges: cluster.edges.map((edge) => ({ id: edge.id, sources: [edge.source], targets: [edge.target] })),
+    })),
   })
-  const elkFrames = new Map((result.children ?? []).map((frame) => [frame.id, frame]))
-  const sized = clusters.map((cluster) => {
-    const frame = grids.get(cluster.id) ?? elkFrames.get(`frame:${cluster.id}`)
-    return { id: cluster.id, width: frame?.width ?? 0, height: frame?.height ?? 0, children: frame?.children ?? [] }
-  })
-  const placed = placeFrames(sized)
   const positions = new Map<string, { x: number; y: number }>()
   const frames = new Map<string, Rect>()
-  sized.forEach((frame, index) => {
-    const { x, y } = placed[index]
-    frames.set(frame.id, { x, y, width: frame.width, height: frame.height })
-    for (const child of frame.children) positions.set(child.id, { x: x + (child.x ?? 0), y: y + (child.y ?? 0) })
-  })
+  for (const child of result.children ?? []) {
+    const frame = placed(child)
+    frames.set(child.id.slice(FRAME_PREFIX.length), frame)
+    for (const node of child.children ?? []) {
+      const { x, y } = placed(node)
+      positions.set(node.id, { x: frame.x + x, y: frame.y + y })
+    }
+  }
+  // An answer that leaves out a group or a node is a failed layout.
+  for (const cluster of clusters)
+    if (
+      !frames.has(cluster.id) ||
+      !cluster.taskIds.every((id) => positions.has(id)) ||
+      (cluster.hubId && !positions.has(cluster.hubId))
+    )
+      throw incompleteLayout()
   return { positions, frames }
 }
 
-// Rows in the given order, left to right and top to bottom, so no frame
-// splits across rows or overlaps another. The row width is the widest frame or
-// the width of some run of consecutive frames: whichever brings the canvas
-// closest to 1.7 times wider than tall.
-export function placeFrames(sizes: Array<{ width: number; height: number }>) {
-  const widths = new Set([sizes.reduce((max, size) => Math.max(max, size.width), 0)])
-  for (let first = 0; first < sizes.length; first++) {
-    let run = -FRAME_GAP
-    for (let last = first; last < sizes.length; last++) {
-      run += sizes[last].width + FRAME_GAP
-      widths.add(run)
-    }
-  }
-  let best: { placed: Array<{ x: number; y: number }>; score: number } | undefined
-  for (const rowWidth of widths) {
-    const { placed, width, height } = placeRows(sizes, rowWidth)
-    const score = Math.abs(Math.log(width / Math.max(height, 1) / CANVAS_ASPECT))
-    if (!best || score < best.score) best = { placed, score }
-  }
-  return best?.placed ?? []
+function placed({ x, y, width, height }: ElkNode): Rect {
+  if (x === undefined || y === undefined || width === undefined || height === undefined) throw incompleteLayout()
+  return { x, y, width, height }
 }
 
-function placeRows(sizes: Array<{ width: number; height: number }>, rowWidth: number) {
-  const placed: Array<{ x: number; y: number }> = []
-  let x = 0
-  let y = 0
-  let rowHeight = 0
-  let width = 0
-  for (const size of sizes) {
-    if (x > 0 && x + size.width > rowWidth) {
-      x = 0
-      y += rowHeight + FRAME_GAP
-      rowHeight = 0
-    }
-    placed.push({ x: FRAME_PADDING + x, y: FRAME_PADDING + y })
-    width = Math.max(width, x + size.width)
-    x += size.width + FRAME_GAP
-    rowHeight = Math.max(rowHeight, size.height)
-  }
-  return { placed, width, height: y + rowHeight }
+function incompleteLayout() {
+  return new Error('The layout worker answered without every position.')
 }
