@@ -226,7 +226,7 @@ func TestArtifactRouteAnswers(t *testing.T) {
 		{"failures/repair", "repair", outage, failed, generic},
 	} {
 		t.Run(row.name, func(t *testing.T) {
-			answers[row.name] = artifactAnswerRow(t, newStore(t), routes[row.route], row.cause, row.status, row.body)
+			artifactAnswerRow(t, newStore(t), routes[row.route], row.cause, row.status, row.body, func(response *httptest.ResponseRecorder) { answers[row.name] = response })
 		})
 	}
 
@@ -355,8 +355,8 @@ func artifactAnswerWorkspaceMismatch(t *testing.T) {
 
 // artifactAnswerRow proves one row: the route answers 2xx on the wrapped
 // store, and the same request answers status and body once the store call fails
-// with cause.
-func artifactAnswerRow(t *testing.T, st *artifactAnswerStore, route artifactAnswerRoute, cause func(string) error, status int, body string) *httptest.ResponseRecorder {
+// with cause. keep receives that answer before any check of it.
+func artifactAnswerRow(t *testing.T, st *artifactAnswerStore, route artifactAnswerRoute, cause func(string) error, status int, body string, keep func(*httptest.ResponseRecorder)) {
 	t.Helper()
 	server := artifactAnswerServer(st)
 	control := artifactAnswerServe(server, route.request(t))
@@ -369,6 +369,7 @@ func artifactAnswerRow(t *testing.T, st *artifactAnswerStore, route artifactAnsw
 	st.failure = cause(marker)
 	captured := captureStandardLog(t)
 	response := artifactAnswerServe(server, route.request(t))
+	keep(response)
 	artifactAnswerRequireCall(t, st, route.call)
 	if response.Code != status || response.Body.String() != body {
 		t.Fatalf("status=%d body=%q, want %d %q", response.Code, response.Body, status, body)
@@ -379,7 +380,6 @@ func artifactAnswerRow(t *testing.T, st *artifactAnswerStore, route artifactAnsw
 		}
 	}
 	artifactAnswerRequireLog(t, captured.String(), marker, status == http.StatusInternalServerError)
-	return response
 }
 
 // artifactAnswerRequireCall proves that the last request made exactly the one
@@ -408,23 +408,23 @@ func artifactAnswerRequireCall(t *testing.T, st *artifactAnswerStore, want artif
 // set.
 func artifactAnswerRequireLog(t *testing.T, logged, marker string, want bool) {
 	t.Helper()
-	if strings.Contains(logged, failingStoreCredential) {
-		t.Fatalf("the log holds the credential: %q", logged)
-	}
 	lines := []string{}
 	for line := range strings.Lines(logged) {
 		if strings.Contains(line, marker) {
 			lines = append(lines, line)
 		}
 	}
-	if !want {
-		if len(lines) != 0 {
-			t.Fatalf("a refusal was logged as a failure: %q", lines)
-		}
-		return
+	if !want && len(lines) != 0 {
+		t.Fatalf("a refusal was logged as a failure: %q", lines)
 	}
-	if len(lines) != 1 || !strings.Contains(lines[0], fmt.Sprintf("request_id=%q", artifactAnswerRequestID)) || !strings.Contains(lines[0], "[REDACTED") {
-		t.Fatalf("failure log lines=%q, want one redacted line with the request ID", lines)
+	if want && (len(lines) != 1 || !strings.Contains(lines[0], fmt.Sprintf("request_id=%q", artifactAnswerRequestID))) {
+		t.Fatalf("failure log lines=%q, want one with the request ID", lines)
+	}
+	if strings.Contains(logged, failingStoreCredential) {
+		t.Fatalf("the log holds the credential: %q", logged)
+	}
+	if want && !strings.Contains(lines[0], "[REDACTED") {
+		t.Fatalf("the log line shows no redaction: %q", lines[0])
 	}
 }
 
