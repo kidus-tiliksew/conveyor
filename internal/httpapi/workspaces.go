@@ -168,38 +168,69 @@ func (s *Server) provisionIdentityUser(w http.ResponseWriter, r *http.Request) {
 // provisioningAcknowledgement is the only provisioning success body.
 var provisioningAcknowledgement = map[string]bool{"accepted": true}
 
+// writeWorkspaceMembershipPage answers a workspace, member or invitation list
+// with every row, or with the requested page and the total in the paging
+// headers. A page is an array even when it holds no row. A list without limit
+// keeps its order and its bytes (DEC-197(4); component-http-api).
+func writeWorkspaceMembershipPage[T any](w http.ResponseWriter, page listPage, items []T) {
+	total := len(items)
+	if page.Paged {
+		start := min(page.Offset, total)
+		n := min(page.Limit, total-start)
+		items = items[start : start+n]
+		if items == nil {
+			items = []T{}
+		}
+	}
+	page.writeHeaders(w, total)
+	writeJSON(w, http.StatusOK, items)
+}
+
+// listWorkspaces reads the page only after the checks that hide a workspace,
+// so a bad page never changes a hidden answer (DEC-197(5);
+// component-http-api).
 func (s *Server) listWorkspaces(w http.ResponseWriter, r *http.Request) {
 	if s.Workspaces == nil {
+		page, ok := readListPage(w, r, 0)
+		if !ok {
+			return
+		}
 		items := []core.Workspace{}
 		if s.Workspace != "" {
 			items = append(items, core.Workspace{ID: s.Workspace, Name: s.Workspace, ConfigVersion: 1})
 		}
-		writeJSON(w, http.StatusOK, items)
+		writeWorkspaceMembershipPage(w, page, items)
 		return
 	}
 	if s.Memberships == nil {
 		writeWorkspaceNotFound(w)
 		return
 	}
-	var items []core.Workspace
-	var err error
-	if credential, ok := store.CredentialFromContext(r.Context()); ok {
-		items, err = s.Memberships.ListWorkspacesForUser(r.Context(), credential.OwnerUserID)
-	} else {
+	credential, ok := store.CredentialFromContext(r.Context())
+	if !ok {
 		writeWorkspaceNotFound(w)
 		return
 	}
+	page, ok := readListPage(w, r, 0)
+	if !ok {
+		return
+	}
+	items, err := s.Memberships.ListWorkspacesForUser(r.Context(), credential.OwnerUserID)
 	if err != nil {
 		log.Printf("handle workspace request: %v", err)
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, http.StatusOK, items)
+	writeWorkspaceMembershipPage(w, page, items)
 }
 
 func (s *Server) listWorkspaceMembers(w http.ResponseWriter, r *http.Request) {
+	page, ok := readListPage(w, r, 0)
+	if !ok {
+		return
+	}
 	if s.Memberships == nil {
-		writeJSON(w, http.StatusOK, []core.WorkspaceMembership{})
+		writeWorkspaceMembershipPage(w, page, []core.WorkspaceMembership{})
 		return
 	}
 	credential, _ := store.CredentialFromContext(r.Context())
@@ -210,7 +241,7 @@ func (s *Server) listWorkspaceMembers(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, http.StatusOK, items)
+	writeWorkspaceMembershipPage(w, page, items)
 }
 
 // listWorkspaceInvitations reads the pending invitations of the resolved
@@ -218,8 +249,12 @@ func (s *Server) listWorkspaceMembers(w http.ResponseWriter, r *http.Request) {
 // only while unredeemed, so the response says nothing about whether any address
 // has an account (REQ-1/AC-1.3, REQ-3/AC-3.2).
 func (s *Server) listWorkspaceInvitations(w http.ResponseWriter, r *http.Request) {
+	page, ok := readListPage(w, r, 0)
+	if !ok {
+		return
+	}
 	if s.Memberships == nil {
-		writeJSON(w, http.StatusOK, []core.WorkspaceInvitation{})
+		writeWorkspaceMembershipPage(w, page, []core.WorkspaceInvitation{})
 		return
 	}
 	workspaceID, _ := store.WorkspaceFromContext(r.Context())
@@ -232,7 +267,7 @@ func (s *Server) listWorkspaceInvitations(w http.ResponseWriter, r *http.Request
 	if items == nil {
 		items = []core.WorkspaceInvitation{}
 	}
-	writeJSON(w, http.StatusOK, items)
+	writeWorkspaceMembershipPage(w, page, items)
 }
 
 func (s *Server) grantWorkspaceMembership(w http.ResponseWriter, r *http.Request) {
