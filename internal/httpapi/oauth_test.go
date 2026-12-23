@@ -25,6 +25,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
+	"github.com/kidus-tiliksew/conveyor/internal/store/dbmetrics"
 )
 
 // These tests prove the built-in `/mcp` OAuth 2.1 server at the HTTP
@@ -2107,6 +2108,95 @@ func TestOAuthAccessTokenIsRefusedOnEveryNonMCPRoute(t *testing.T) {
 		if response.Code != http.StatusOK || strings.Contains(response.Body.String(), `"isError":true`) {
 			t.Fatalf("/mcp with %q: status=%d body=%s", strings.Fields(header)[0], response.Code, response.Body.String())
 		}
+	}
+}
+
+// TestOAuthRESTRejectsUnspentCodeAndRefresh proves that REST refuses an
+// authorization code and a refresh token as a bearer, with and without a
+// dashboard session, and that no refusal spends the credential (DEC-228(4)).
+// Server-Timing marks every request that passes the early guard, so its
+// absence tells the guard's refusal from a later sign-in check that would
+// answer the same.
+func TestOAuthRESTRejectsUnspentCodeAndRefresh(t *testing.T) {
+	routes := []struct{ name, path string }{{"version", "/v1/version"}, {"tasks", "/v1/tasks"}, {"workspaces", "/v1/workspaces"}}
+	for _, kind := range []struct {
+		name string
+		// issue returns an unspent credential and the form that spends it.
+		issue func(*oauthHarness) (string, url.Values)
+	}{
+		{"code", func(h *oauthHarness) (string, url.Values) {
+			clientID := h.register(oauthTestRedirect)
+			code := h.approve(h.memberSession, clientID, oauthTestRedirect, "s1").Query().Get("code")
+			return code, codeExchangeForm(code, clientID, oauthTestRedirect)
+		}},
+		{"refresh", func(h *oauthHarness) (string, url.Values) {
+			clientID, pair := h.grant()
+			return pair.RefreshToken, refreshForm(pair.RefreshToken, clientID)
+		}},
+	} {
+		t.Run(kind.name, func(t *testing.T) {
+			h := newOAuthHarness(t)
+			h.server.Store = measuredStore{Backend: h.st, capability: dbmetrics.QueryCount}
+			credential, form := kind.issue(h)
+			if credential == "" {
+				t.Fatalf("%s: no credential issued", kind.name)
+			}
+
+			// Without the credential the same requests reach their handlers.
+			requireServed := func(name, mode string, request oauthRequest) {
+				t.Helper()
+				response := h.do(request)
+				if response.Code != http.StatusOK {
+					t.Fatalf("%s control %s: want 200, got %d", name, mode, response.Code)
+				}
+				if len(response.Header().Values("Server-Timing")) == 0 {
+					t.Fatalf("%s control %s: no Server-Timing", name, mode)
+				}
+			}
+			requireServed("version", "open", oauthRequest{method: http.MethodGet, path: "/v1/version"})
+			for _, route := range routes {
+				requireServed(route.name, "session", oauthRequest{method: http.MethodGet, path: route.path, session: h.memberSession, proof: true})
+			}
+
+			for _, mode := range []struct {
+				name, session string
+				proof         bool
+			}{{"alone", "", false}, {"session", h.memberSession, true}} {
+				for _, route := range routes {
+					what := kind.name + " " + route.name + " " + mode.name
+					response := h.do(oauthRequest{method: http.MethodGet, path: route.path, bearer: credential, session: mode.session, proof: mode.proof})
+					if response.Code != http.StatusUnauthorized {
+						t.Fatalf("%s: want 401, got %d", what, response.Code)
+					}
+					if challenge := response.Header().Values("WWW-Authenticate"); !slices.Equal(challenge, []string{"Bearer"}) {
+						t.Fatalf("%s: want single Bearer challenge, got %q", what, challenge)
+					}
+					if response.Body.String() != "unauthorized\n" {
+						t.Fatalf("%s: wrong refusal body", what)
+					}
+					if len(response.Header().Values("Server-Timing")) != 0 {
+						t.Fatalf("%s: refusal reached downstream middleware", what)
+					}
+				}
+			}
+
+			// Neither answer is printed: a success carries live tokens.
+			first := h.token(form)
+			if first.Code != http.StatusOK {
+				t.Fatalf("%s after REST: want 200, got %d", kind.name, first.Code)
+			}
+			var pair oauthTokenResponse
+			if err := json.Unmarshal(first.Body.Bytes(), &pair); err != nil || pair.AccessToken == "" || pair.RefreshToken == "" {
+				t.Fatalf("%s after REST: want a nonempty token pair", kind.name)
+			}
+			replay := h.token(form)
+			var refusal struct {
+				Error string `json:"error"`
+			}
+			if err := json.Unmarshal(replay.Body.Bytes(), &refusal); err != nil || replay.Code != http.StatusBadRequest || refusal.Error != "invalid_grant" {
+				t.Fatalf("%s replay: want 400 invalid_grant, got %d %q", kind.name, replay.Code, refusal.Error)
+			}
+		})
 	}
 }
 

@@ -68,17 +68,17 @@ func (s *Server) CreateMonitorTask(ctx context.Context, request monitor.TaskRequ
 }
 
 // defaultMonitorPageLimit is the default page of each monitor history
-// (component-monitor-drift; DEC-105(4)).
+// and of the open drift (component-monitor-drift; DEC-197).
 const defaultMonitorPageLimit = 50
 
 // getMonitorStatus serves GET /v1/monitor. limit and offset bound the
-// observations and activity, each on its own and newest first, with a default
-// page of 50. The body carries both workspace totals, and X-Conveyor-Total
-// carries the observation total. drift lists every unresolved record, and the
+// observations, activity, and open drift, each on its own, with a default page
+// of 50. The histories are newest first and drift is oldest first. The body
+// carries both history totals, and drift_count and oldest_drift_age cover
+// every open record. X-Conveyor-Total carries the observation total, and the
 // repository rows are never paged. An invalid page answers 400 before any
 // store read, and a store failure answers a generic 500 with no partial body
-// (component-monitor-drift; component-http-api invariants 16 and 19;
-// DEC-105(1), (4)).
+// (component-monitor-drift; component-http-api; DEC-197).
 func (s *Server) getMonitorStatus(w http.ResponseWriter, r *http.Request) {
 	if s.Monitor == nil {
 		http.Error(w, "monitor is not configured", http.StatusNotImplemented)

@@ -391,6 +391,53 @@ func TestSingleStoreConformanceIntegration(t *testing.T) {
 				if n, err := result.RowsAffected(); err != nil || n == 0 {
 					t.Fatalf("restore superseded delivery: %d rows, %v", n, err)
 				}
+			}, ImplementerEvidenceRows: func(t *testing.T, ctx context.Context) storetest.ImplementerEvidenceRows {
+				t.Helper()
+				column := func(query string) (values []string) {
+					rows, err := st.db.QueryContext(ctx, query, ws)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer rows.Close()
+					for rows.Next() {
+						var value string
+						if err = rows.Scan(&value); err != nil {
+							t.Fatal(err)
+						}
+						values = append(values, value)
+					}
+					if err = rows.Err(); err != nil {
+						t.Fatal(err)
+					}
+					return values
+				}
+				return storetest.ImplementerEvidenceRows{
+					Staging: column(`SELECT CONCAT(attempt_id,'|',upload_id,'|',chunk_index,'|',IF(chunk_index<0,SHA2(header,256),SHA2(content,256))) FROM implementer_uploads WHERE workspace_id=?`),
+					Blobs:   column(`SELECT id FROM artifacts WHERE workspace_id=?`),
+					Links:   column(`SELECT CONCAT(artifact_id,'|',COALESCE(task_id,''),'|',role) FROM artifact_links WHERE workspace_id=?`),
+				}
+			}, AwaitImplementerEvidenceWait: func(t *testing.T, ctx context.Context, taskID string, done <-chan struct{}) {
+				t.Helper()
+				// The upload's first statement locks the task-operation row,
+				// which earlier chunks created, so a blocked read of that
+				// row's key is the second upload.
+				pattern := "%conveyor_locks%" + lockRowKey("task-operation:"+ws+":"+taskID) + "%FOR UPDATE%"
+				for {
+					select {
+					case <-done:
+						t.Fatal("the second upload finished without waiting for the task-operation lock")
+					case <-ctx.Done():
+						t.Fatalf("the second upload never waited: %v", ctx.Err())
+					default:
+					}
+					var waiting int
+					if err := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.MV_BLOCKED_QUERIES WHERE BLOCKING_ID IS NOT NULL AND QUERY_TEXT LIKE ?`, pattern).Scan(&waiting); err != nil {
+						t.Fatalf("read the waiting upload: %v", err)
+					}
+					if waiting > 0 {
+						return
+					}
+				}
 			}, ReopenVerification: func(t *testing.T) store.Backend {
 				reopened, err := Open(t.Context(), sharedDatabase.cfg.FormatDSN())
 				if err != nil {
