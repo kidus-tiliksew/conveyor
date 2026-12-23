@@ -28,17 +28,20 @@ import {
   useState,
 } from 'react'
 import * as THREE from 'three'
-import type { CrateInsightTask, CratePhase, CrateStation } from '../../lib/types'
+import type { CrateInsightTask, CrateLineStation, CratePhase } from '../../lib/types'
 import { cn } from '../../lib/utils'
 import { DependencyDetails } from './dependency-details'
 import { linksKey, type WaitLink } from './dependency-model'
-import { type LineBlock, type LineStation, phaseMeta } from './line-model'
+import { type LineBlock, phaseColors, type ShownLine } from './line-model'
+import { BELT_Y, type Layout, layoutFor, lineSigns, type Place, place, type Zone, zones } from './line-placement'
 
 export interface LineSceneProps {
   blocks: LineBlock[]
-  // The station counts the signs print: the same counts as the page's text
-  // list of them.
-  counts: Record<LineStation, number>
+  // The served files of each station, cached together with the blocks.
+  files: ShownLine['files']
+  // The served stations: the counts and labels the signs print, the same as
+  // in the page's text list, and the tone of each sign.
+  stations: CrateLineStation[]
   shipped: boolean
   closed: boolean
   compact: boolean
@@ -65,179 +68,7 @@ export interface LineSceneProps {
   padBottom: number
 }
 
-const MODULE = 0.6
-const BELT_Y = 1.0
 const BELT_HALF_WIDTH = 0.82
-
-type Zone = 'plan' | 'build' | 'review' | 'gate'
-const zones: Zone[] = ['plan', 'build', 'review', 'gate']
-
-interface Layout {
-  beltFrom: number
-  beltTo: number
-  zones: Record<Zone, [number, number]>
-  pallet: number
-  crate: number
-  crateSize: number
-}
-
-function layoutFor(compact: boolean): Layout {
-  const k = compact ? 0.56 : 1
-  return {
-    beltFrom: -5.9 * k,
-    beltTo: 4.3 * k,
-    zones: {
-      plan: [-5.5 * k, -3.5 * k],
-      build: [-2.9 * k, -0.5 * k],
-      review: [0.1 * k, 2.3 * k],
-      gate: [2.9 * k, 4.0 * k],
-    },
-    pallet: -5.9 * k - (compact ? 1.05 : 1.25),
-    crate: 4.3 * k + (compact ? 1.5 : 1.75),
-    crateSize: compact ? 2.1 : 2.5,
-  }
-}
-
-type Place = {
-  position: THREE.Vector3
-  kind: 'belt' | 'crate' | 'pallet' | 'aside'
-  size: number
-  tilt?: number
-}
-
-// Where every block sits. Belt blocks fill their zone from the end nearest
-// the next station, two abreast, then stack. At the present, a member that
-// waits on a member at the same station stands behind it on the belt when
-// the station has room for every block in file (req-crate-insights AC-6.5).
-function place(blocks: LineBlock[], layout: Layout, links: WaitLink[]): Map<string, Place> {
-  const places = new Map<string, Place>()
-  const by = (station: CrateStation) => blocks.filter((block) => block.station === station)
-
-  for (const zone of zones) {
-    const [from, to] = layout.zones[zone]
-    const columns = Math.max(1, Math.floor((to - from) / (MODULE + 0.16)))
-    const here = by(zone)
-    const inFile = fileSpots(here, links, to - from)
-    if (inFile) {
-      for (const spot of inFile.spots)
-        places.set(spot.id, {
-          kind: 'belt',
-          size: MODULE,
-          position: new THREE.Vector3(
-            to - MODULE / 2 - 0.05 - spot.column * inFile.gap,
-            BELT_Y + 0.05 + MODULE / 2,
-            inFile.single ? 0 : spot.row === 0 ? 0.36 : -0.36,
-          ),
-        })
-      continue
-    }
-    here.forEach((block, index) => {
-      const perLayer = columns * 2
-      const layer = Math.floor(index / perLayer)
-      const slot = index % perLayer
-      const column = Math.floor(slot / 2)
-      const row = slot % 2
-      places.set(block.id, {
-        kind: 'belt',
-        size: MODULE,
-        position: new THREE.Vector3(
-          to - MODULE / 2 - 0.1 - column * (MODULE + 0.16),
-          BELT_Y + 0.05 + MODULE / 2 + layer * (MODULE + 0.02),
-          row === 0 ? 0.36 : -0.36,
-        ),
-      })
-    })
-  }
-
-  by('intake').forEach((block, index) => {
-    const layer = Math.floor(index / 4)
-    const slot = index % 4
-    places.set(block.id, {
-      kind: 'pallet',
-      size: MODULE,
-      position: new THREE.Vector3(
-        layout.pallet + (slot % 2 === 0 ? -0.34 : 0.34),
-        0.2 + MODULE / 2 + layer * (MODULE + 0.02),
-        slot < 2 ? 0.34 : -0.34,
-      ),
-    })
-  })
-
-  // The crate packs a square grid that grows with what it holds.
-  const merged = by('crate')
-  const grid = merged.length <= 18 ? 3 : merged.length <= 48 ? 4 : 5
-  const inner = layout.crateSize - 0.34
-  const cell = inner / grid
-  const size = Math.min(MODULE, cell - 0.08)
-  merged.forEach((block, index) => {
-    const layer = Math.floor(index / (grid * grid))
-    const slot = index % (grid * grid)
-    places.set(block.id, {
-      kind: 'crate',
-      size,
-      position: new THREE.Vector3(
-        layout.crate - inner / 2 + cell / 2 + (slot % grid) * cell,
-        0.2 + size / 2 + layer * (size + 0.03),
-        inner / 2 - cell / 2 - Math.floor(slot / grid) * cell,
-      ),
-    })
-  })
-
-  // Closed tasks are set aside on the floor in front of the line.
-  by('aside').forEach((block, index) => {
-    places.set(block.id, {
-      kind: 'aside',
-      size: MODULE * 0.9,
-      tilt: 0.5 + index * 0.9,
-      position: new THREE.Vector3(layout.beltFrom + 0.7 + index * 0.95, MODULE * 0.45, 1.55),
-    })
-  })
-  return places
-}
-
-// The places of one station's blocks in file. The blocks that links join
-// form one file, each member standing ahead of every member that waits on
-// it, toward the next station. Files fill the belt's two rows. Null when no
-// two blocks here are linked, when a link loop leaves no order, or when the
-// files do not fit the station without stacking.
-function fileSpots(here: LineBlock[], links: WaitLink[], length: number) {
-  const ids = new Set(here.map((block) => block.id))
-  const inZone = links.filter((link) => ids.has(link.from) && ids.has(link.to))
-  if (inZone.length === 0) return null
-  // The linked groups, in the served block order of their first block.
-  const group = new Map(here.map((block) => [block.id, block.id]))
-  const root = (id: string): string => {
-    const parent = group.get(id) as string
-    return parent === id ? id : root(parent)
-  }
-  for (const link of inZone) group.set(root(link.to), root(link.from))
-  const files = new Map<string, string[]>()
-  for (const block of here) files.set(root(block.id), [...(files.get(root(block.id)) ?? []), block.id])
-  // Each file in dependency order: a block takes its place once every block
-  // it waits on here has one, and ties keep the served order.
-  const ordered: string[][] = []
-  for (const members of files.values()) {
-    const waitsOn = new Map(members.map((id) => [id, inZone.filter((link) => link.to === id).length]))
-    const file: string[] = []
-    while (file.length < members.length) {
-      const next = members.find((id) => !file.includes(id) && waitsOn.get(id) === 0)
-      if (next === undefined) return null
-      file.push(next)
-      for (const link of inZone) if (link.from === next) waitsOn.set(link.to, (waitsOn.get(link.to) ?? 0) - 1)
-    }
-    ordered.push(file)
-  }
-  const used = [0, 0]
-  const spots: Array<{ id: string; row: number; column: number }> = []
-  for (const file of ordered) {
-    const row = used[0] <= used[1] ? 0 : 1
-    for (const id of file) spots.push({ id, row, column: used[row]++ })
-  }
-  const longest = Math.max(...used)
-  const gap = longest > 1 ? Math.min(MODULE + 0.3, (length - MODULE) / (longest - 1)) : MODULE + 0.3
-  if (gap < MODULE + 0.08) return null
-  return { spots, gap, single: used[1] === 0 }
-}
 
 interface Palette {
   phase: Record<CratePhase, string>
@@ -256,8 +87,8 @@ function readPalette(dark: boolean): Palette {
   const style = getComputedStyle(document.documentElement)
   const token = (name: string, fallback: string) => style.getPropertyValue(name).trim() || fallback
   const phase = Object.fromEntries(
-    (Object.keys(phaseMeta) as CratePhase[]).map((key) => {
-      const name = phaseMeta[key].color.replace(/^var\((.*)\)$/, '$1')
+    (Object.keys(phaseColors) as CratePhase[]).map((key) => {
+      const name = phaseColors[key].replace(/^var\((.*)\)$/, '$1')
       return [key, token(name, '#888')]
     }),
   ) as Record<CratePhase, string>
@@ -1054,7 +885,8 @@ function Rig({
 
 export default function LineScene({
   blocks,
-  counts,
+  files,
+  stations,
   shipped,
   closed,
   compact,
@@ -1071,7 +903,8 @@ export default function LineScene({
   padBottom,
 }: LineSceneProps) {
   const layout = useMemo(() => layoutFor(compact), [compact])
-  const places = useMemo(() => place(blocks, layout, links), [blocks, layout, links])
+  const merged = stations.find((station) => station.id === 'crate')?.count ?? 0
+  const places = useMemo(() => place(blocks, files, layout, merged), [blocks, files, layout, merged])
   const palette = useMemo(() => readPalette(dark), [dark])
   // The camera fits the line and every block on it, so a long row of
   // closed tasks or a tall stack at a station stays in view.
@@ -1208,48 +1041,10 @@ export default function LineScene({
     },
     [],
   )
-  const zoneMid = (zone: Zone) => (layout.zones[zone][0] + layout.zones[zone][1]) / 2
   const tone = (phase: CratePhase) => palette.phase[phase]
-  const stationTone: Record<Zone, string> = {
-    plan: tone('planning'),
-    build: tone('building'),
-    review: tone('review'),
-    gate: tone('needs_you'),
-  }
-  const hasAttention = (zone: Zone) => blocks.some((block) => block.station === zone && block.phase === 'needs_you')
-
   // The six station signs and the pointed-at task's card, as page elements.
-  const signs: Array<{
-    id: LineStation
-    label: string
-    count: number
-    color: string
-    position: [number, number, number]
-  }> = [
-    {
-      id: 'intake',
-      label: 'Queued',
-      count: counts.intake,
-      color: tone('queued'),
-      position: [layout.pallet + (compact ? 0.25 : 0), 2.05, 0],
-    },
-    // On a narrow screen the signs alternate between two heights, so
-    // neighbours never cover each other.
-    ...zones.map((zone, index) => ({
-      id: zone,
-      label: zone === 'gate' ? (compact ? 'Gate' : 'Merge gate') : zone[0].toUpperCase() + zone.slice(1),
-      count: counts[zone],
-      color: hasAttention(zone) ? tone('needs_you') : stationTone[zone],
-      position: [zoneMid(zone), BELT_Y + (compact && index % 2 === 0 ? 3.0 : 1.78), 0] as [number, number, number],
-    })),
-    {
-      id: 'crate',
-      label: 'Merged',
-      count: counts.crate,
-      color: tone('merged'),
-      position: [layout.crate, compact ? BELT_Y + 3.0 : 2.7, 0],
-    },
-  ]
+  const signs = lineSigns(stations, layout, compact)
+  const signOf = (zone: Zone) => signs.find((sign) => sign.id === zone)
   const emphasized = emphasizedId ? blocks.find((block) => block.id === emphasizedId) : undefined
   const anchors: Anchor[] = signs.map((sign) => ({ id: sign.id, position: sign.position }))
   // The links the line draws: one for each served `waiting` member entry of
@@ -1297,17 +1092,21 @@ export default function LineScene({
         <Rig bounds={bounds} padTop={padTop} padBottom={padBottom} reducedMotion={reducedMotion}>
           <Belt layout={layout} palette={palette} reducedMotion={reducedMotion} />
           <Pallet x={layout.pallet} palette={palette} />
-          {zones.map((zone) => (
-            <Arch
-              key={zone}
-              x={layout.zones[zone][0] - 0.22}
-              color={hasAttention(zone) ? tone('needs_you') : stationTone[zone]}
-              active={counts[zone] > 0}
-              scanner={zone === 'review'}
-              palette={palette}
-              reducedMotion={reducedMotion}
-            />
-          ))}
+          {zones.map((zone) => {
+            const sign = signOf(zone)
+            if (!sign) return null
+            return (
+              <Arch
+                key={zone}
+                x={layout.zones[zone][0] - 0.22}
+                color={tone(sign.tone)}
+                active={sign.count > 0}
+                scanner={zone === 'review'}
+                palette={palette}
+                reducedMotion={reducedMotion}
+              />
+            )
+          })}
           <CrateBox
             x={layout.crate}
             size={layout.crateSize}
@@ -1441,7 +1240,7 @@ export default function LineScene({
           >
             <span
               className="size-1.5 rounded-full"
-              style={{ background: sign.count === 0 ? 'var(--color-edge)' : sign.color }}
+              style={{ background: sign.count === 0 ? 'var(--color-edge)' : tone(sign.tone) }}
             />
             {sign.label}
             <span className="font-medium tabular-nums">{sign.count}</span>
@@ -1472,10 +1271,7 @@ export default function LineScene({
                 <p className="break-words text-xs font-medium leading-snug text-foreground">{cardBlock.title}</p>
               )}
               <p className="mt-0.5 flex flex-wrap items-center gap-x-1.5 text-[11px] text-muted">
-                <span
-                  className="size-1.5 shrink-0 rounded-full"
-                  style={{ background: phaseMeta[cardBlock.phase].color }}
-                />
+                <span className="size-1.5 shrink-0 rounded-full" style={{ background: phaseColors[cardBlock.phase] }} />
                 {cardBlock.label !== undefined && <span data-line-card-label>{cardBlock.label}</span>}
                 <span className="font-mono text-faint">→ {cardBlock.baseBranch}</span>
               </p>

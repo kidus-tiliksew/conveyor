@@ -139,6 +139,47 @@ const (
 	WhereaboutsMerged = "merged"
 )
 
+// LineStation is one station of the crate's line as the page draws it: the
+// words of its sign, its number of tasks, the colour class of its sign, and
+// the files its tasks stand in (component-crates rule 9; DEC-227(3);
+// DEC-232(5); req-crate-insights REQ-1).
+type LineStation struct {
+	// ID is the station. StationAside is off the line and has no entry.
+	ID Station `json:"id"`
+	// Label is the station's name.
+	Label string `json:"label"`
+	// ShortLabel is the station's name on a narrow screen's sign.
+	ShortLabel string `json:"short_label"`
+	// Count is the number of members at the station.
+	Count int `json:"count"`
+	// Files holds member IDs. The outer order is the order of the files,
+	// and each file runs from the member nearest the next station to the
+	// last. It is empty when no member at the station waits on another
+	// member there, and then the view's task order places the members.
+	Files [][]string `json:"files"`
+	// Tone is the phase whose colour the station's sign and arch take.
+	Tone Phase `json:"tone"`
+}
+
+// LineLegend is one phase of the line's legend (DEC-227(3)).
+type LineLegend struct {
+	// Phase is the phase the entry names.
+	Phase Phase `json:"phase"`
+	// Label is the phase's name.
+	Label string `json:"label"`
+	// Visible is true when a member, a closed one included, has the phase.
+	Visible bool `json:"visible"`
+}
+
+// Line is every count, label, and order value of the crate's line of
+// stations (component-crates rule 9; DEC-227(3); DEC-232(5)).
+type Line struct {
+	// Stations holds the six stations from Queued to Merged.
+	Stations []LineStation `json:"stations"`
+	// Legend holds the eight phases in the legend's order.
+	Legend []LineLegend `json:"legend"`
+}
+
 // Task is one member on the insight view (component-crates, Insight view).
 type Task struct {
 	// ID is the member's task ID.
@@ -231,6 +272,8 @@ type Span struct {
 type View struct {
 	// Tasks holds one entry per member in the order of invariant 28.
 	Tasks []Task `json:"tasks"`
+	// Line holds the counts, labels, and order values of the line.
+	Line Line `json:"line"`
 	// Branches lists each member's base branch once, in lane order.
 	Branches []string `json:"branches"`
 	// Whereabouts holds the branch map's groups in invariant 26's order.

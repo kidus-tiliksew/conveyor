@@ -16,6 +16,7 @@ import type {
   FeedbackReportLink,
   MonitorStatus,
 } from '../src/lib/types'
+import { withLine } from './crate-line-fixtures'
 import { callerIdentity } from './helpers/caller-identity'
 import { controlWorkspaceChanges, type WorkspaceChangeControl } from './helpers/workspace-changes'
 
@@ -264,7 +265,7 @@ export function crate(lines: CrateEnvironmentLine[] = [crateLine()]): CrateDetai
 
 function crateInsight(detail: CrateDetail) {
   const start = '2026-11-10T09:00:00Z'
-  return {
+  return withLine({
     tasks: detail.tasks.map((item) => ({
       id: item.id,
       phase: 'merged',
@@ -296,7 +297,7 @@ function crateInsight(detail: CrateDetail) {
     first_review: { approved: 0, reviewed: 0 },
     forecast_days_before_target: null,
     span: { start, end: '2026-11-26T10:00:00Z' },
-  }
+  } as Parameters<typeof withLine>[0])
 }
 
 /**

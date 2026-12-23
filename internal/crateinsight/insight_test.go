@@ -476,13 +476,31 @@ func TestViewFieldsAreExactlyTheInsightView(t *testing.T) {
 	if err := json.Unmarshal(raw, &view); err != nil {
 		t.Fatal(err)
 	}
-	requireKeys("view", view.Top, "tasks", "branches", "whereabouts", "progress", "first_review", "forecast_days_before_target", "span")
+	requireKeys("view", view.Top, "tasks", "line", "branches", "whereabouts", "progress", "first_review", "forecast_days_before_target", "span")
 	requireKeys("task", view.Tasks[0], "id", "phase", "station", "base_branch", "created_at", "pull_request_opened_at", "changes_requested_at", "review_rounds", "merged_at", "closed_at", "depends_on", "wait_depth", "waited_on_by")
 	var dependsOn []map[string]json.RawMessage
 	if err := json.Unmarshal(view.Tasks[0]["depends_on"], &dependsOn); err != nil || len(dependsOn) != 1 {
 		t.Fatalf("depends_on of %s = %s (%v), want one entry", view.Tasks[0]["id"], view.Tasks[0]["depends_on"], err)
 	}
 	requireKeys("depends_on", dependsOn[0], "id", "title", "state", "member", "waiting")
+	var line struct {
+		Stations []map[string]json.RawMessage `json:"stations"`
+		Legend   []map[string]json.RawMessage `json:"legend"`
+	}
+	if err := json.Unmarshal(view.Top["line"], &line); err != nil || len(line.Stations) != 6 || len(line.Legend) != 8 {
+		t.Fatalf("line = %s (%v), want six stations and eight legend entries", view.Top["line"], err)
+	}
+	var lineKeys map[string]json.RawMessage
+	if err := json.Unmarshal(view.Top["line"], &lineKeys); err != nil {
+		t.Fatal(err)
+	}
+	requireKeys("line", lineKeys, "stations", "legend")
+	for _, station := range line.Stations {
+		requireKeys("station", station, "id", "label", "short_label", "count", "files", "tone")
+	}
+	for _, entry := range line.Legend {
+		requireKeys("legend", entry, "phase", "label", "visible")
+	}
 	requireKeys("whereabouts", view.Whereabouts[0], "key", "branch", "task_ids")
 	requireKeys("first_review", view.FirstReview, "approved", "reviewed")
 	requireKeys("span", view.Span, "start", "end")
@@ -716,4 +734,249 @@ func TestDependencyValuesSurviveMalformedInput(t *testing.T) {
 	if again := DependenciesOf(inputs.Members); !reflect.DeepEqual(first, again) {
 		t.Fatal("dependency values are not deterministic for one input")
 	}
+}
+
+// lineWords are the names of the line's six stations, as id, label, and
+// short label, and lineLegendWords those of the legend's eight phases, each
+// in the served order.
+var (
+	lineWords = [][3]string{
+		{"intake", "Queued", "Queued"}, {"plan", "Plan", "Plan"}, {"build", "Build", "Build"},
+		{"review", "Review", "Review"}, {"gate", "Merge gate", "Gate"}, {"crate", "Merged", "Merged"},
+	}
+	lineLegendWords = [][2]string{
+		{"queued", "Queued"}, {"planning", "Planning"}, {"building", "Building"}, {"review", "In review"},
+		{"needs_you", "Waits on a person"}, {"blocked", "Blocked by a task"}, {"merged", "Merged"}, {"closed", "Closed"},
+	}
+)
+
+// servedLine is the crate's line as a client reads it. The line's tests read
+// JSON, so a value that the view does not serve fails them too.
+type servedLine struct {
+	Stations []struct {
+		ID         string          `json:"id"`
+		Label      string          `json:"label"`
+		ShortLabel string          `json:"short_label"`
+		Count      *int            `json:"count"`
+		Files      json.RawMessage `json:"files"`
+		Tone       string          `json:"tone"`
+	} `json:"stations"`
+	Legend []struct {
+		Phase   string `json:"phase"`
+		Label   string `json:"label"`
+		Visible bool   `json:"visible"`
+	} `json:"legend"`
+}
+
+func readLine(t *testing.T, view View) servedLine {
+	t.Helper()
+	raw, err := json.Marshal(view)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var served struct {
+		Line servedLine `json:"line"`
+	}
+	if err := json.Unmarshal(raw, &served); err != nil {
+		t.Fatal(err)
+	}
+	return served.Line
+}
+
+// files returns the served files of one station as JSON, and none for a
+// station that the line does not serve.
+func (line servedLine) files(id string) string {
+	for _, station := range line.Stations {
+		if station.ID == id {
+			return string(station.Files)
+		}
+	}
+	return "none"
+}
+
+// TestLineValues holds the served counts, labels, tones, and files of the
+// crate's line for a crate with a chain of waiting members at one station,
+// for one whose members wait on nothing, and for an empty crate
+// (component-crates rule 9; DEC-227(3); DEC-232(5); req-crate-insights
+// REQ-1).
+func TestLineValues(t *testing.T) {
+	waits := func(member Member, on string, state core.TaskState) Member {
+		member.Dependencies = append(member.Dependencies, Dependency{ID: on, Title: "Task " + on, State: state})
+		return member
+	}
+	at := func(id string, state core.TaskState, stage core.Stage, age int) Member {
+		return Member{Task: task(id, state, stage, ago(time.Duration(age)*hour))}
+	}
+	chain := Inputs{Members: []Member{
+		at("a", core.TaskRunning, core.StageImplement, 10),
+		// c is older than b, so the task order is a, c, b and the file is not.
+		waits(at("c", core.TaskQueued, core.StageImplement, 9), "b", core.TaskQueued),
+		waits(at("b", core.TaskQueued, core.StageImplement, 8), "a", core.TaskRunning),
+		at("p", core.TaskAwaiting, core.StageImplement, 7),
+		at("m", core.TaskMerged, "", 20),
+		at("x", core.TaskClosed, core.StageImplement, 19),
+	}}
+	chainActions := map[string]nextaction.Compact{"a": working, "b": dependency, "c": dependency, "p": planApproval, "m": terminal, "x": terminal}
+	plain := Inputs{Members: []Member{
+		at("a", core.TaskRunning, core.StageImplement, 10),
+		waits(at("b", core.TaskQueued, core.StageImplement, 8), "m", core.TaskMerged),
+		at("g", core.TaskAwaiting, core.StageGate, 7),
+		at("m", core.TaskMerged, "", 20),
+	}}
+	plainActions := map[string]nextaction.Compact{"a": working, "b": queued, "g": mergeGate, "m": terminal}
+	for _, tc := range []struct {
+		name    string
+		inputs  Inputs
+		actions map[string]nextaction.Compact
+		counts  []int
+		visible []string
+		tones   []string
+		build   string
+	}{
+		{"chain", chain, chainActions, []int{0, 1, 3, 0, 0, 1}, []string{"building", "needs_you", "blocked", "merged", "closed"},
+			[]string{"queued", "needs_you", "building", "review", "needs_you", "merged"}, `[["a","b","c"]]`},
+		{"no waiting member", plain, plainActions, []int{0, 0, 2, 0, 1, 1}, []string{"queued", "building", "needs_you", "merged"},
+			[]string{"queued", "planning", "building", "review", "needs_you", "merged"}, `[]`},
+		{"empty", Inputs{}, nil, []int{0, 0, 0, 0, 0, 0}, []string{},
+			[]string{"queued", "planning", "building", "review", "needs_you", "merged"}, `[]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			line := readLine(t, Compute(tc.inputs, tc.actions, now))
+			counts, tones, words := []int{}, []string{}, [][3]string{}
+			for _, station := range line.Stations {
+				if station.Count == nil {
+					t.Fatalf("station %s serves no count", station.ID)
+				}
+				counts = append(counts, *station.Count)
+				tones = append(tones, station.Tone)
+				words = append(words, [3]string{station.ID, station.Label, station.ShortLabel})
+			}
+			if !slices.Equal(counts, tc.counts) {
+				t.Fatalf("station counts %v, want %v", counts, tc.counts)
+			}
+			if !slices.Equal(words, lineWords) {
+				t.Fatalf("station names %v, want %v", words, lineWords)
+			}
+			visible, legend := []string{}, [][2]string{}
+			for _, entry := range line.Legend {
+				legend = append(legend, [2]string{entry.Phase, entry.Label})
+				if entry.Visible {
+					visible = append(visible, entry.Phase)
+				}
+			}
+			if !slices.Equal(legend, lineLegendWords) {
+				t.Fatalf("legend names %v, want %v", legend, lineLegendWords)
+			}
+			if !slices.Equal(visible, tc.visible) {
+				t.Fatalf("visible phases %v, want %v", visible, tc.visible)
+			}
+			if !slices.Equal(tones, tc.tones) {
+				t.Fatalf("station tones %v, want %v", tones, tc.tones)
+			}
+			for _, words := range lineWords {
+				want := "[]"
+				if words[0] == "build" {
+					want = tc.build
+				}
+				if got := line.files(words[0]); got != want {
+					t.Fatalf("%s files %s, want %s", words[0], got, want)
+				}
+			}
+		})
+	}
+}
+
+// TestLineFilesFrozen holds each station's files to the order the page drew
+// before the server served it (DEC-232(5)). Every want is the output of the
+// page's own fileSpots at commit e39438cf, taken just before it filled the
+// belt's rows, and nil is its null. served names the members in task order,
+// and edges holds "ab" when a stands before b, so b waits on a.
+func TestLineFilesFrozen(t *testing.T) {
+	const build, review = core.StageImplement, core.StageReview
+	// compute serves members in the order of served: each is an hour younger
+	// than the one before it. merged names the members that are merged, and an
+	// edge from an ID outside served names a task outside the crate.
+	compute := func(served string, edges []string, stage func(id string) core.Stage, merged string) View {
+		state := func(id string) core.TaskState {
+			if strings.Contains(merged, id) {
+				return core.TaskMerged
+			}
+			return core.TaskQueued
+		}
+		inputs, actions := Inputs{}, map[string]nextaction.Compact{}
+		for i, r := range served {
+			id := string(r)
+			member := Member{Task: task(id, state(id), stage(id), ago(time.Duration(100-i)*hour))}
+			for _, edge := range edges {
+				if edge[1:] == id {
+					member.Dependencies = append(member.Dependencies, Dependency{ID: edge[:1], Title: "Task " + edge[:1], State: state(edge[:1])})
+				}
+			}
+			inputs.Members = append(inputs.Members, member)
+			actions[id] = queued
+		}
+		return Compute(inputs, actions, now)
+	}
+	check := func(name string, view View, id Station, want [][]string) {
+		t.Helper()
+		if want == nil {
+			want = [][]string{}
+		}
+		raw, err := json.Marshal(want)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := readLine(t, view).files(string(id)); got != string(raw) {
+			t.Errorf("%s: files %s, want %s", name, got, raw)
+		}
+	}
+	atBuild := func(string) core.Stage { return build }
+	for _, tc := range []struct {
+		served string
+		edges  string
+		want   [][]string
+	}{
+		{"cba", "ab bc", [][]string{{"a", "b", "c"}}},
+		{"cba", "", nil},
+		{"acb", "ab ac", [][]string{{"a", "c", "b"}}},
+		{"cab", "ac bc", [][]string{{"a", "b", "c"}}},
+		{"dcba", "ab ac bd cd", [][]string{{"a", "c", "b", "d"}}},
+		{"cba", "ab", [][]string{{"c"}, {"a", "b"}}},
+		{"dcba", "ab cd", [][]string{{"c", "d"}, {"a", "b"}}},
+		{"cab", "ab ba", nil},
+		{"a", "aa", nil},
+		{"abcd", "ab cd dc", nil},
+		// x is outside the crate here, and at another station below.
+		{"ba", "xa", nil},
+		{"dbca", "ab bd cd", [][]string{{"c", "a", "b", "d"}}},
+	} {
+		view := compute(tc.served, strings.Fields(tc.edges), atBuild, "")
+		check(tc.served+" / "+tc.edges, view, StationBuild, tc.want)
+	}
+
+	xAtReview := func(id string) core.Stage {
+		if id == "x" {
+			return review
+		}
+		return build
+	}
+	view := compute("xba", []string{"xa"}, xAtReview, "")
+	check("ba / xa at another station", view, StationBuild, nil)
+	check("x at another station", view, StationReview, nil)
+
+	// A valid edge keeps its file beside links the station must leave out: a
+	// member at another station, a task outside the crate, and a merged
+	// member. Each of them would join or move c.
+	view = compute("xmcba", []string{"ab", "xa", "xc", "zb", "zc", "ma", "mc"}, xAtReview, "m")
+	check("links left out beside a valid edge", view, StationBuild, [][]string{{"c"}, {"a", "b"}})
+
+	// A loop drops the files of its own station only.
+	view = compute("dcba", []string{"ab", "cd", "dc"}, func(id string) core.Stage {
+		if id == "c" || id == "d" {
+			return review
+		}
+		return build
+	}, "")
+	check("station with a loop", view, StationReview, nil)
+	check("station beside a loop", view, StationBuild, [][]string{{"a", "b"}})
 }
