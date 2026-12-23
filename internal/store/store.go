@@ -590,6 +590,14 @@ type DocumentStore interface {
 	// body (component-document-corpus, Decision citations;
 	// req-document-operating-surfaces AC-8.5).
 	ListDecisionCitations(ctx context.Context) ([]core.DecisionCitation, error)
+	// ListDecisionCitationPage reads one page of the citations that
+	// core.DeriveDecisionCitations states for the workspace, in the order of
+	// core.SortDecisionCitations, and counts all of them. A backend evaluates
+	// membership, order, and the page in the database, in one statement for
+	// the rows and then one for the count, so the count can include a write
+	// that the rows precede. A failure returns no row and no count (DEC-197
+	// rule 5; component-document-corpus).
+	ListDecisionCitationPage(ctx context.Context, page PageQuery) ([]core.DecisionCitation, int, error)
 	DismissDecisionSupersessionSweep(ctx context.Context, decisionID, documentTier, documentID string) (core.DecisionSupersessionSweepEntry, error)
 	// ListPendingProposals normalizes unresolved proposals across the
 	// requirement, System Design, and decision tiers (REQ-1, AC-1.2).
