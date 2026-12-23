@@ -24,6 +24,17 @@ import (
 // taskMapBodySentinel must never appear in a map read.
 const taskMapBodySentinel = "TASK-MAP-BODY-SENTINEL"
 
+// taskMapRepos registers the common repositories and one pair for each hidden
+// dependency case, so a repository filter selects that case's tasks alone.
+func taskMapRepos() []config.Repo {
+	names := []string{"conveyor", "app", "map-web", "map-api", "map-isolated", "map-isolated-target", "map-hides-1", "map-hides-1-target", "map-hides-12", "map-hides-12-target"}
+	repos := make([]config.Repo, len(names))
+	for i, name := range names {
+		repos[i] = config.Repo{Name: name, URL: "https://example.test/" + name, Base: "main"}
+	}
+	return repos
+}
+
 // RunTaskMapConformance runs unchanged against memory, PostgreSQL, and
 // SingleStore (DEC-38, DEC-39). It covers the map's finished-task scopes,
 // repository selection, served-requirement fold and aggregates, body

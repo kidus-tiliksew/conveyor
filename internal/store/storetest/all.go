@@ -335,7 +335,7 @@ func RunAll(t *testing.T, factory Factory) {
 	run("TaskStartOver", func(t *testing.T) { runTaskStartOver(t, factory) })
 	run("MutationOutcomes", func(t *testing.T) { runMutationOutcomes(t, factory) })
 	run("StartOverSubscriptions", func(t *testing.T) { runStartOverSubscriptions(t, factory) })
-	run("TaskMap", func(t *testing.T) { RunTaskMapConformance(t, factory.fresh(t, nil)) })
+	run("TaskMap", func(t *testing.T) { RunTaskMapConformance(t, factory.fresh(t, taskMapRepos())) })
 	run("TaskUpdatedRange", func(t *testing.T) { RunTaskUpdatedRangeConformance(t, factory.fresh(t, nil)) })
 	run("ActivityValidation", func(t *testing.T) { RunActivityValidationConformance(t, factory.fresh(t, nil)) })
 	run("DocumentationGate", func(t *testing.T) { runDocumentationGate(t, factory.fresh(t, nil)) })
