@@ -92,6 +92,7 @@ type Context struct {
 	Task                      core.Task                       `json:"task"`
 	AuthoritySource           string                          `json:"authority_source"`
 	ApprovedSpec              *core.SpecVersion               `json:"approved_spec,omitempty"`
+	ApprovedSpecRiskTier      riskpolicy.Tier                 `json:"approved_spec_risk_tier,omitempty"`
 	PriorSpec                 *core.SpecVersion               `json:"prior_spec,omitempty"`
 	TriageBrief               *pipeline.TriageBrief           `json:"triage_brief,omitempty"`
 	RolePrompt                string                          `json:"role_prompt"`
@@ -1323,16 +1324,22 @@ func (s *Service) contextForOrder(ctx context.Context, order core.WorkOrder) (Co
 	} else if spec, ok, getErr := dispatch.DeliveredApprovedPlan(ctx, s.Store, task); getErr != nil {
 		return Context{}, getErr
 	} else if ok {
+		owner := task
 		if spec.TaskID == task.ParentTaskID && task.ParentTaskID != "" {
 			parent, parentErr := s.Store.GetTask(ctx, task.ParentTaskID)
 			if parentErr != nil {
 				return Context{}, parentErr
 			}
+			owner = parent
 			spec.MaterializedChildren = append([]core.TaskRelation(nil), parent.Children...)
 		} else {
 			spec.MaterializedChildren = append([]core.TaskRelation(nil), task.Children...)
 		}
-		result.ApprovedSpec = &spec
+		tier, tierErr := s.deliveredPlanRiskTier(ctx, owner, spec)
+		if tierErr != nil {
+			return Context{}, tierErr
+		}
+		result.ApprovedSpec, result.ApprovedSpecRiskTier = &spec, tier
 	}
 	result.RolePrompt += pack.DoneCriteriaReference(order.Stage, result.ApprovedSpec, task.Body, task.Source, len(servedRequirements) > 0)
 	for _, event := range events {
@@ -1402,6 +1409,45 @@ func (s *Service) contextForOrder(ctx context.Context, order core.WorkOrder) (Co
 		result.FindingLedger = ledger
 	}
 	return result, nil
+}
+
+// deliveredPlanRiskTier returns the highest tier recorded for exactly the
+// delivered plan version, or no tier when nobody rated that version. The plan
+// can come from a parent task, so owner is the task that holds the plan: its
+// ratings count and its frozen risk mode decides. A failed read is an error,
+// because an empty tier would show a rated plan as unrated.
+func (s *Service) deliveredPlanRiskTier(ctx context.Context, owner core.Task, spec core.SpecVersion) (riskpolicy.Tier, error) {
+	if !owner.SetupContract.Risk.Enabled() {
+		return "", nil
+	}
+	ratings, err := s.Store.ListTaskRiskRatings(ctx, spec.TaskID)
+	if err != nil {
+		return "", fmt.Errorf("list risk ratings of approved plan %s version %d: %w", spec.TaskID, spec.Version, err)
+	}
+	var highest riskpolicy.Tier
+	for _, rating := range ratings {
+		if ratesDeliveredPlan(rating, spec) && rating.Tier.Rank() > highest.Rank() {
+			highest = rating.Tier
+		}
+	}
+	return highest, nil
+}
+
+// ratesDeliveredPlan reports whether the rating judged this plan version. Only
+// a risk agent rates a plan, and before risk orders the plan stated its own
+// rating. A path rule, a person's raise, and an old reviewer rating judge the
+// change or the task, so they do not count even when they name a version.
+func ratesDeliveredPlan(rating core.RiskRating, spec core.SpecVersion) bool {
+	if rating.TaskID != spec.TaskID || rating.HeadSHA != "" || rating.PlanVersion <= 0 || rating.PlanVersion != spec.Version {
+		return false
+	}
+	switch rating.Source {
+	case core.RiskSourceRiskAgent:
+		return rating.RiskWorkOrderID != ""
+	case core.RiskSourcePlan:
+		return rating.Key == core.PlanRiskKey(spec.Version)
+	}
+	return false
 }
 
 // reviewMaterial is what a review order reads from the forge.
