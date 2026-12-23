@@ -385,6 +385,7 @@ export function MapView({
             data: {
               doc: { ...doc, kind: index.kind },
               stats: stats ?? { total: 0, merged: 0, open: 0, byStatus: {} },
+              statusLabels: model.statusLabels,
               // The node is outlined while its insight panel is open.
               emphasis: chain && !touched ? 'dim' : insight && cluster.id === selected ? 'focus' : 'normal',
               vertical: true,

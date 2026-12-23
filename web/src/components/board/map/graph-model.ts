@@ -1,19 +1,10 @@
 // The Board map's model (req-board-map; component-web-task-surfaces, Board
 // map), built in the browser from the one task-map read. Every status comes
-// from the stated next action (DEC-61).
+// from the stated next action, and every label from the read (DEC-276).
 import { Ban, Check, CircleDot, Diamond, GitMerge, type LucideIcon, Pause, Play, UserRound, X } from 'lucide-react'
-import type { TaskMapItem } from '../../../lib/types'
+import type { TaskMapItem, TaskMapLegendGroupId, TaskMapResponse, TaskMapStatus } from '../../../lib/types'
 
-export type GraphStatus =
-  | 'blocked'
-  | 'plan_gate'
-  | 'merge_gate'
-  | 'needs_you'
-  | 'running'
-  | 'ready'
-  | 'parked'
-  | 'merged'
-  | 'closed'
+export type GraphStatus = TaskMapStatus | 'merged' | 'closed'
 
 export interface GraphTask {
   id: string
@@ -34,6 +25,8 @@ export interface GraphTask {
   // Present only for tasks the read named as a dependency but did not return
   // as an item of its own.
   stub?: boolean
+  // A stub's served label. It has no next action to state one.
+  stubLabel?: string
 }
 
 export interface TaskGraphModel {
@@ -43,6 +36,10 @@ export interface TaskGraphModel {
   // transitively, which its node shows only when it is at least one
   // (req-board-map AC-2.2).
   unblocks: Map<string, number>
+  // The served label of each status a requirement's summary counts.
+  statusLabels: Map<GraphStatus, string>
+  // The served legend groups, in the server's order.
+  legendGroups: TaskMapResponse['legend_groups']
 }
 
 // The treatment follows only the stated actor, judgment flag, and kind
@@ -68,7 +65,52 @@ export function statusOf(item: Pick<TaskMapItem, 'next_action'> & { state?: Task
 
 export const DONE: ReadonlySet<GraphStatus> = new Set(['merged', 'closed'])
 
-export function buildModel(items: TaskMapItem[]): TaskGraphModel {
+const legendGroupIds: TaskMapLegendGroupId[] = ['needs_you', 'working', 'queued', 'blocked', 'finished']
+
+const isText = (value: unknown) => typeof value === 'string' && value.trim() !== ''
+
+// The read, once it holds everything the map prints: each task's label, one
+// labelled entry for each dependency it does not carry, and the summary and
+// legend labels. An answer that lacks any of it, as an older server's does, is
+// an error before it can replace the last complete map
+// (component-web-task-surfaces rule 3).
+export function completeTaskMap(map: TaskMapResponse): TaskMapResponse {
+  const arrays = [map?.tasks, map?.requirements, map?.hidden_dependencies, map?.status_labels, map?.legend_groups]
+  if (!arrays.every(Array.isArray)) throw incompleteMap()
+  const carried = new Set([...map.tasks, ...map.hidden_dependencies].map((entry) => entry.id))
+  const statuses = new Set(map.status_labels.filter((entry) => isText(entry.label)).map((entry) => entry.id))
+  const groups = new Set(
+    map.legend_groups
+      .filter((entry) => isText(entry.label) && Object.hasOwn(statusMeta, entry.status))
+      .map((entry) => entry.id),
+  )
+  const complete =
+    map.tasks.every(
+      (item) => isText(item.next_action?.label) && (item.depends_on ?? []).every((id) => carried.has(id)),
+    ) &&
+    map.hidden_dependencies.every(
+      (entry) => isText(entry.id) && typeof entry.title === 'string' && isText(entry.state) && isText(entry.label),
+    ) &&
+    summaryOrder.every((id) => statuses.has(id)) &&
+    legendGroupIds.every((id) => groups.has(id))
+  if (!complete) throw incompleteMap()
+  return map
+}
+
+const incompleteMap = () => new Error('The server sent an incomplete map.')
+
+export const EMPTY_TASK_MAP: TaskMapResponse = {
+  tasks: [],
+  requirements: [],
+  hidden_dependencies: [],
+  status_labels: [],
+  legend_groups: [],
+}
+
+// Takes a map completeTaskMap accepted, or the empty one before the first
+// read.
+export function buildModel(map: Omit<TaskMapResponse, 'requirements'>): TaskGraphModel {
+  const items = map.tasks
   const tasks = new Map<string, GraphTask>()
   for (const item of items) {
     tasks.set(item.id, {
@@ -86,29 +128,26 @@ export function buildModel(items: TaskMapItem[]): TaskGraphModel {
       requirements: (item.requirements ?? []).map(({ id, title }) => ({ id, title })),
     })
   }
-  // A dependency the read did not carry (the repository filter hid it) still
-  // deserves a node, named by what the dependent's next action states. An
-  // edge the server does not list as blocking is satisfied: it merged.
+  // A dependency the read did not carry as a task still deserves a node, with
+  // the title, state, and label the read serves for it.
+  const hidden = new Map(map.hidden_dependencies.map((entry) => [entry.id, entry]))
   for (const item of items) {
     for (const id of item.depends_on ?? []) {
       if (tasks.has(id)) continue
-      const named = item.next_action?.blocked_by?.find((blocker) => blocker.task_id === id)
-      const state = item.unsatisfiable_task_ids?.includes(id)
-        ? 'closed'
-        : item.blocking_task_ids?.includes(id)
-          ? (named?.state ?? '')
-          : 'merged'
+      const entry = hidden.get(id)
+      if (!entry) throw incompleteMap()
       tasks.set(id, {
         id,
-        title: named?.title || id,
+        title: entry.title || id,
         repo: '',
-        status: state === 'merged' ? 'merged' : state === 'closed' ? 'closed' : 'parked',
-        state,
+        status: entry.state === 'merged' ? 'merged' : entry.state === 'closed' ? 'closed' : 'parked',
+        state: entry.state,
         lastEventAt: '',
         dependsOn: [],
         blocking: [],
         requirements: [],
         stub: true,
+        stubLabel: entry.label,
       })
     }
   }
@@ -129,7 +168,13 @@ export function buildModel(items: TaskMapItem[]): TaskGraphModel {
       else dependents.set(id, [task.id])
     }
   }
-  return { tasks, dependents, unblocks: openDownstreamCounts(tasks, dependents).counts }
+  return {
+    tasks,
+    dependents,
+    unblocks: openDownstreamCounts(tasks, dependents).counts,
+    statusLabels: new Map(map.status_labels.map((entry) => [entry.id, entry.label])),
+    legendGroups: map.legend_groups,
+  }
 }
 
 // Each task's count of distinct open tasks downstream, in one pass per build
@@ -269,40 +314,27 @@ export const statusIcon: Record<GraphStatus, LucideIcon> = {
   closed: X,
 }
 
-export const statusMeta: Record<GraphStatus, { label: string; tone: string; ring: string; dot: string }> = {
-  blocked: { label: 'Blocked', tone: 'text-failure', ring: 'border-failure', dot: 'bg-failure' },
-  plan_gate: { label: 'Plan gate', tone: 'text-attention', ring: 'border-attention-dot', dot: 'bg-attention-dot' },
-  merge_gate: { label: 'Merge gate', tone: 'text-attention', ring: 'border-attention-dot', dot: 'bg-attention-dot' },
-  needs_you: { label: 'Needs you', tone: 'text-attention', ring: 'border-attention-dot', dot: 'bg-attention-dot' },
-  running: { label: 'Running', tone: 'text-primary', ring: 'border-primary', dot: 'bg-primary' },
-  ready: { label: 'Ready', tone: 'text-positive', ring: 'border-positive', dot: 'bg-positive' },
-  parked: { label: 'Parked', tone: 'text-muted', ring: 'border-muted', dot: 'bg-muted' },
-  merged: { label: 'Merged', tone: 'text-positive', ring: 'border-positive', dot: 'bg-positive' },
-  closed: { label: 'Closed', tone: 'text-faint', ring: 'border-edge', dot: 'bg-faint' },
+export const statusMeta: Record<GraphStatus, { tone: string; ring: string; dot: string }> = {
+  blocked: { tone: 'text-failure', ring: 'border-failure', dot: 'bg-failure' },
+  plan_gate: { tone: 'text-attention', ring: 'border-attention-dot', dot: 'bg-attention-dot' },
+  merge_gate: { tone: 'text-attention', ring: 'border-attention-dot', dot: 'bg-attention-dot' },
+  needs_you: { tone: 'text-attention', ring: 'border-attention-dot', dot: 'bg-attention-dot' },
+  running: { tone: 'text-primary', ring: 'border-primary', dot: 'bg-primary' },
+  ready: { tone: 'text-positive', ring: 'border-positive', dot: 'bg-positive' },
+  parked: { tone: 'text-muted', ring: 'border-muted', dot: 'bg-muted' },
+  merged: { tone: 'text-positive', ring: 'border-positive', dot: 'bg-positive' },
+  closed: { tone: 'text-faint', ring: 'border-edge', dot: 'bg-faint' },
 }
 
 // What a task shows as its status text: the stated next action's label,
-// verbatim. Only a dependency the read did not carry has none: it shows its
-// terminal state, or that the repository filter hides it.
-export const labelOf = (task: GraphTask) =>
-  task.actionLabel ??
-  (task.stub && !DONE.has(task.status) ? 'Hidden by the repository filter' : statusMeta[task.status].label)
+// verbatim, or the served label of a dependency the read did not carry.
+export const labelOf = (task: GraphTask) => task.stubLabel ?? task.actionLabel ?? ''
 
 // The map's status legend gathers the stated labels into the five states a
 // person scans for. A factory step reads as work in hand, and a mechanical
 // operator step, such as a job failure, as the operator's; the labels stay
-// verbatim in the legend's detail.
-export type StatusGroup = 'needs_you' | 'working' | 'queued' | 'blocked' | 'finished'
-
-export const statusGroups: Array<{ id: StatusGroup; label: string; status: GraphStatus }> = [
-  { id: 'needs_you', label: 'Needs you', status: 'needs_you' },
-  { id: 'working', label: 'Working', status: 'running' },
-  { id: 'queued', label: 'Queued', status: 'ready' },
-  { id: 'blocked', label: 'Blocked', status: 'blocked' },
-  { id: 'finished', label: 'Finished', status: 'merged' },
-]
-
-export function statusGroupOf(task: GraphTask): StatusGroup {
+// verbatim in the legend's detail. The server names the groups.
+export function statusGroupOf(task: GraphTask): TaskMapLegendGroupId {
   switch (task.status) {
     case 'blocked':
       return 'blocked'
@@ -324,7 +356,8 @@ export function statusGroupOf(task: GraphTask): StatusGroup {
   }
 }
 
-export const statusOrder: GraphStatus[] = [
+// Every open treatment statusOf yields, the neutral one included.
+export const summaryOrder: TaskMapStatus[] = [
   'blocked',
   'plan_gate',
   'merge_gate',
@@ -332,6 +365,6 @@ export const statusOrder: GraphStatus[] = [
   'running',
   'ready',
   'parked',
-  'merged',
-  'closed',
 ]
+
+export const statusOrder: GraphStatus[] = [...summaryOrder, 'merged', 'closed']

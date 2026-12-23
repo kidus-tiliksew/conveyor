@@ -47,20 +47,30 @@ func referenceUpload(w http.ResponseWriter, r *http.Request) (string, string, st
 }
 
 func (s *Server) listReferenceDocuments(w http.ResponseWriter, r *http.Request) {
+	page, ok := readListPage(w, r, 0)
+	if !ok {
+		return
+	}
 	documents, err := s.Store.ListReferenceDocuments(r.Context(), false)
 	if err != nil {
 		log.Printf("handle reference document request: %v", err)
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return
 	}
+	documents = sliceTokenAndCorpusPage(w, page, documents)
 	writeJSON(w, 200, documents)
 }
 func (s *Server) listReferenceDocumentVersions(w http.ResponseWriter, r *http.Request) {
+	page, ok := readListPage(w, r, 0)
+	if !ok {
+		return
+	}
 	versions, err := s.Store.ListReferenceDocumentVersions(r.Context(), chi.URLParam(r, "id"))
 	if err != nil {
 		writeStoreError(w, err)
 		return
 	}
+	versions = sliceTokenAndCorpusPage(w, page, versions)
 	writeJSON(w, 200, versions)
 }
 func (s *Server) createReferenceDocument(w http.ResponseWriter, r *http.Request) {

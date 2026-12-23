@@ -51,15 +51,88 @@ type TaskMapRequirement struct {
 	TotalTaskCount  int
 }
 
+// TaskMapHiddenDependency is one direct dependency of a returned task that
+// the read does not return as a node of its own. It carries only what the
+// map prints for it: no repository, body, event, or next action.
+type TaskMapHiddenDependency struct {
+	ID    string
+	Title string
+	State core.TaskState
+	Label string
+}
+
+// TaskMapStatusLabel is the label of one status a requirement's summary
+// counts.
+type TaskMapStatusLabel struct {
+	ID    string
+	Label string
+}
+
+// TaskMapLegendGroup is one group of the map's status legend. Status names
+// the status whose icon and colour the group shows.
+type TaskMapLegendGroup struct {
+	ID     string
+	Label  string
+	Status string
+}
+
+// taskMapHiddenLabel is what an open dependency outside the read shows in
+// place of a next action.
+const taskMapHiddenLabel = "Hidden by the repository filter"
+
+// The map's own words, in display order. The server states them so the page
+// prints no label of its own (DEC-276).
+var (
+	taskMapStatusLabels = []TaskMapStatusLabel{
+		{ID: "blocked", Label: "Blocked"},
+		{ID: "plan_gate", Label: "Plan gate"},
+		{ID: "merge_gate", Label: "Merge gate"},
+		{ID: "needs_you", Label: "Needs you"},
+		{ID: "running", Label: "Running"},
+		{ID: "ready", Label: "Ready"},
+		{ID: "parked", Label: "Parked"},
+	}
+	taskMapLegendGroups = []TaskMapLegendGroup{
+		{ID: "needs_you", Label: "Needs you", Status: "needs_you"},
+		{ID: "working", Label: "Working", Status: "running"},
+		{ID: "queued", Label: "Queued", Status: "ready"},
+		{ID: "blocked", Label: "Blocked", Status: "blocked"},
+		{ID: "finished", Label: "Finished", Status: "merged"},
+	}
+)
+
+// TaskMapStatusLabels returns the summary status labels in display order.
+func TaskMapStatusLabels() []TaskMapStatusLabel { return slices.Clone(taskMapStatusLabels) }
+
+// TaskMapLegendGroups returns the legend groups in display order.
+func TaskMapLegendGroups() []TaskMapLegendGroup { return slices.Clone(taskMapLegendGroups) }
+
+// taskMapHiddenDependencyLabel is the label of a dependency outside the
+// read: the task flow's word for a finished task, or the filter label for any
+// open one, whatever left it out.
+func taskMapHiddenDependencyLabel(state core.TaskState) string {
+	switch state {
+	case core.TaskMerged:
+		return flowMergedLabel
+	case core.TaskClosed:
+		return flowSideLabels[FlowSideClosed]
+	default:
+		return taskMapHiddenLabel
+	}
+}
+
 // TaskMap is one bounded map read. Tasks are the selected nodes ordered by
-// ID. OpenTasks are every open task in the workspace, whatever the
-// repository selection, so the shared next-action dependency view can name
-// dependents outside the selection without a second task read.
-// Requirements are ordered by ID and never change with the query.
+// ID. HiddenDependencies are the direct dependencies of those nodes that are
+// not nodes themselves, once each and ordered by ID. OpenTasks are every open
+// task in the workspace, whatever the repository selection, so the shared
+// next-action dependency view can name dependents outside the selection
+// without a second task read. Requirements are ordered by ID and never change
+// with the query.
 type TaskMap struct {
-	Tasks        []TaskMapTask
-	OpenTasks    []core.Task
-	Requirements []TaskMapRequirement
+	Tasks              []TaskMapTask
+	HiddenDependencies []TaskMapHiddenDependency
+	OpenTasks          []core.Task
+	Requirements       []TaskMapRequirement
 }
 
 // TaskMapAttachment is one active task/requirement serves attachment: the
@@ -126,11 +199,14 @@ func TaskMapSelects(query TaskMapQuery, task core.Task, dependedOnByOpen bool) b
 
 // AssembleTaskMap partitions loaded rows into the map read. Loaded holds
 // every open workspace task plus any finished candidate; edges maps each
-// loaded task to its dependency IDs.
-func AssembleTaskMap(query TaskMapQuery, loaded []core.Task, edges map[string][]string, attachments []TaskMapAttachment) TaskMap {
+// loaded task to its dependency IDs, and targets holds the head of each
+// dependency found in the bound workspace. A returned task's dependency that
+// is neither returned nor in targets fails the whole read, because the map
+// has no title or state to show for it (component-web-task-surfaces rule 3).
+func AssembleTaskMap(query TaskMapQuery, loaded []core.Task, edges map[string][]string, targets map[string]TaskHead, attachments []TaskMapAttachment) (TaskMap, error) {
 	served, requirements := FoldTaskMapAttachments(attachments)
 	finishedDependency := map[string]bool{}
-	result := TaskMap{Tasks: []TaskMapTask{}, OpenTasks: []core.Task{}, Requirements: requirements}
+	result := TaskMap{Tasks: []TaskMapTask{}, HiddenDependencies: []TaskMapHiddenDependency{}, OpenTasks: []core.Task{}, Requirements: requirements}
 	for _, task := range loaded {
 		if core.TaskTerminal(task.State) {
 			continue
@@ -152,9 +228,31 @@ func AssembleTaskMap(query TaskMapQuery, loaded []core.Task, edges map[string][]
 		refs := append([]TaskMapRequirementRef{}, served[task.ID]...)
 		result.Tasks = append(result.Tasks, TaskMapTask{Task: task, DependsOn: dependsOn, Requirements: refs})
 	}
+	// Each node or hidden dependency is carried once, however many edges
+	// name it.
+	carried := make(map[string]bool, len(result.Tasks))
+	for _, node := range result.Tasks {
+		carried[node.Task.ID] = true
+	}
+	for _, node := range result.Tasks {
+		for _, id := range node.DependsOn {
+			if carried[id] {
+				continue
+			}
+			carried[id] = true
+			target, ok := targets[id]
+			if !ok {
+				return TaskMap{}, fmt.Errorf("task map: dependency %s of task %s has no task in the workspace", id, node.Task.ID)
+			}
+			result.HiddenDependencies = append(result.HiddenDependencies, TaskMapHiddenDependency{ID: id, Title: target.Title, State: target.State, Label: taskMapHiddenDependencyLabel(target.State)})
+		}
+	}
 	sort.Slice(result.Tasks, func(i, j int) bool { return result.Tasks[i].Task.ID < result.Tasks[j].Task.ID })
+	sort.Slice(result.HiddenDependencies, func(i, j int) bool {
+		return result.HiddenDependencies[i].ID < result.HiddenDependencies[j].ID
+	})
 	sort.Slice(result.OpenTasks, func(i, j int) bool { return result.OpenTasks[i].ID < result.OpenTasks[j].ID })
-	return result
+	return result, nil
 }
 
 // ListTaskMap reads the volatile store's map under one lock. It follows the
@@ -166,11 +264,13 @@ func (m *memory) ListTaskMap(ctx context.Context, query TaskMapQuery) (TaskMap, 
 	workspace := workspaceOrDefault(ctx, "")
 	var loaded []core.Task
 	edges := map[string][]string{}
+	targets := map[string]TaskHead{}
 	var attachments []TaskMapAttachment
 	for _, task := range m.tasks {
 		if task.Workspace != workspace {
 			continue
 		}
+		targets[task.ID] = TaskHead{ID: task.ID, Title: task.Title, State: task.State}
 		task.Body = ""
 		task.Dependencies, task.BlockingTaskIDs, task.Children = nil, nil, nil
 		task.Assignee = m.hydrateAssigneeLocked(task.Workspace, task.Assignee)
@@ -187,7 +287,7 @@ func (m *memory) ListTaskMap(ctx context.Context, query TaskMapQuery) (TaskMap, 
 			attachments = append(attachments, TaskMapAttachment{TaskID: task.ID, TaskState: task.State, RequirementID: id, RequirementTitle: requirement.Title})
 		}
 	}
-	return AssembleTaskMap(query, loaded, edges, attachments), nil
+	return AssembleTaskMap(query, loaded, edges, targets, attachments)
 }
 
 func (m *memory) sortedEventsLocked(taskID string) []core.Event {

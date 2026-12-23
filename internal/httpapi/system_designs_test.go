@@ -583,3 +583,66 @@ func TestDecisionDetailSizeWarnings(t *testing.T) {
 		}
 	}
 }
+
+// corpusDesignPageStore records the design version and decision list reads.
+// Another design ID reaches the memory store, so a missing design gets its
+// answer.
+type corpusDesignPageStore struct {
+	store.Store
+	versions  []core.SystemDesignVersion
+	decisions []core.Decision
+	err       error
+	calls     []string
+}
+
+const corpusPageDesign = "component-array-pages"
+
+func (st *corpusDesignPageStore) ListSystemDesignVersions(ctx context.Context, id string) ([]core.SystemDesignVersion, error) {
+	st.calls = append(st.calls, "ListSystemDesignVersions "+id)
+	if id != corpusPageDesign {
+		return st.Store.ListSystemDesignVersions(ctx, id)
+	}
+	return st.versions, st.err
+}
+
+func (st *corpusDesignPageStore) ListDecisions(context.Context) ([]core.Decision, error) {
+	st.calls = append(st.calls, "ListDecisions")
+	return st.decisions, st.err
+}
+
+func TestDesignAndDecisionArrayPages(t *testing.T) {
+	versions := []core.SystemDesignVersion{
+		{DocumentID: corpusPageDesign, Version: 2, Content: "second"},
+		{DocumentID: corpusPageDesign, Version: 3, Content: "third"},
+		{DocumentID: corpusPageDesign, Version: 1, Content: "first"},
+	}
+	decisions := []core.Decision{
+		{ID: "DEC-2", Statement: "second"},
+		{ID: "DEC-3", Statement: "third"},
+		{ID: "DEC-1", Statement: "first"},
+	}
+	serve := func(nilRows bool, failure error) (*Server, func() []string) {
+		st := &corpusDesignPageStore{Store: store.NewMemory(), versions: versions, decisions: decisions, err: failure}
+		if nilRows || failure != nil {
+			st.versions, st.decisions = nil, nil
+		}
+		server := NewServer(st)
+		server.Workspace, server.BearerToken = "demo", "token"
+		return server, func() []string { return st.calls }
+	}
+	designVersions := corpusArrayPageRoute{
+		name: "design versions", path: "/v1/system-designs/" + corpusPageDesign + "/versions", rows: corpusPageRows(t, versions),
+		nilBody: "[]\n", readCalls: []string{"ListSystemDesignVersions " + corpusPageDesign}, serve: serve,
+	}
+	for _, route := range []corpusArrayPageRoute{
+		designVersions,
+		{name: "decisions", path: "/v1/decisions", rows: corpusPageRows(t, decisions), nilBody: "[]\n", readCalls: []string{"ListDecisions"}, serve: serve},
+	} {
+		t.Run(route.name, func(t *testing.T) { requireCorpusArrayPages(t, route, "token") })
+	}
+	t.Run("missing design", func(t *testing.T) {
+		server, calls := serve(false, nil)
+		requireCorpusPageAnswer(t, "missing", corpusPageGet(server, "/v1/system-designs/component-absent/versions", "", "token"), calls(), corpusArrayPageAnswer{status: http.StatusOK, body: "[]\n", calls: []string{"ListSystemDesignVersions component-absent"}})
+		requireCorpusSecondRow(t, designVersions, "token")
+	})
+}
