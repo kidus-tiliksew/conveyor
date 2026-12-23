@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -881,8 +882,7 @@ func TestMCPOwnClaimToolsCompareThePersonalClaimant(t *testing.T) {
 	} {
 		before := h.order(order.ID)
 		answer := h.mcpCall(otherToken, name, args(extra))
-		// Renewal keeps its own claim-lost refusal.
-		if !answer.isError || !(strings.Contains(answer.text, store.ErrWorkOrderClaimUnauthorized.Error()) || (name == "renew_work_order" && strings.Contains(answer.text, store.ErrWorkOrderClaimLost.Error()))) {
+		if !answer.isError || !strings.Contains(answer.text, store.ErrWorkOrderClaimUnauthorized.Error()) {
 			t.Fatalf("%s by another person with the claim's session: isError=%v text=%q", name, answer.isError, answer.text)
 		}
 		if after := h.order(order.ID); after.State != before.State || after.ClaimantID != before.ClaimantID || after.AttemptID != before.AttemptID ||
@@ -893,6 +893,93 @@ func TestMCPOwnClaimToolsCompareThePersonalClaimant(t *testing.T) {
 	h.mcpOK(ownerToken, "report_progress", args(map[string]any{"message": "Own progress."}))
 	h.mcpOK(ownerToken, "renew_work_order", args(map[string]any{"lease_seconds": 900}))
 	h.mcpOK(ownerToken, "release_work_order", args(map[string]any{"reason": "The person stops, so the order returns to the queue."}))
+}
+
+// TestMCPRenewalRefusalIdentity proves the exact renew_work_order result over
+// /mcp. A session another order holds, another person, and a missing order
+// get one generic text item and nothing else, as for the other claim tools;
+// an empty session gets the session_required refusal as text and as
+// structured content (component-work-orders rule 2; req-refusal-next-step
+// AC-1.4 and AC-1.6).
+func TestMCPRenewalRefusalIdentity(t *testing.T) {
+	h := newMCPForumHarness(t)
+	ownerID, ownerToken := h.member("renewal-owner@example.test", "Renewal owner", "alpha", core.WorkspaceRoleOperator)
+	_, otherToken := h.member("renewal-other@example.test", "Renewal other", "alpha", core.WorkspaceRoleOperator)
+	live := h.claim(ownerID, "", "renewal-live-session")
+	holder := h.claim(ownerID, "", "renewal-holder-session")
+	args := func(order, session string) map[string]any {
+		return map[string]any{"workspace_id": "alpha", "work_order_id": order, "session_id": session, "lease_seconds": 900}
+	}
+	result := func(answer mcpAnswer) map[string]any {
+		t.Helper()
+		var envelope map[string]any
+		if answer.status != http.StatusOK || json.Unmarshal([]byte(answer.raw), &envelope) != nil {
+			t.Fatalf("renewal answer = %+v", answer)
+		}
+		decoded, _ := envelope["result"].(map[string]any)
+		return decoded
+	}
+	type record struct {
+		Order  core.WorkOrder
+		Events []core.Event
+	}
+	records := func() [2]record {
+		t.Helper()
+		var out [2]record
+		for i, order := range []core.WorkOrder{live, holder} {
+			events, err := h.st.ListEvents(store.WithWorkspace(h.system, "alpha"), order.TaskID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out[i] = record{h.order(order.ID), events}
+		}
+		return out
+	}
+	unauthorized, lost := store.ErrWorkOrderClaimUnauthorized.Error(), store.ErrWorkOrderClaimLost.Error()
+	step := map[string]any{"actor": "this_agent", "text": "Send the session_id that claimed work order " + live.ID + ".", "tool": `renew_work_order({"work_order_id":"` + live.ID + `"})`}
+	for _, test := range []struct {
+		name, token, order, session, want string
+		typed                             bool
+	}{
+		{"foreign", ownerToken, live.ID, holder.SessionID, unauthorized, false},
+		{"other-claimant", otherToken, live.ID, live.SessionID, unauthorized, false},
+		{"missing", ownerToken, "missing-order", holder.SessionID, unauthorized, false},
+		{"missing-free", ownerToken, "missing-order", "free-session", lost, false},
+		{"empty", ownerToken, live.ID, "", "", true},
+		{"blank", ownerToken, live.ID, "  ", "", true},
+	} {
+		before := records()
+		got := result(h.mcpCall(test.token, "renew_work_order", args(test.order, test.session)))
+		if !test.typed {
+			want := map[string]any{"content": []any{map[string]any{"type": "text", "text": test.want}}, "isError": true}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("%s renewal result = %v, want exactly %v", test.name, got, want)
+			}
+		} else {
+			structured := map[string]any{"error": store.RefusalSessionRequired, "message": "The call has no session_id.", "unchanged": "This call did not extend a lease.", "next_step": step}
+			content, _ := got["content"].([]any)
+			if len(content) != 1 || got["isError"] != true || !reflect.DeepEqual(got["structuredContent"], structured) {
+				t.Fatalf("%s renewal result = %v, want one text item and %v", test.name, got, structured)
+			}
+			text, _ := content[0].(map[string]any)["text"].(string)
+			for _, part := range []string{store.RefusalSessionRequired, "The call has no session_id.", "This call did not extend a lease.", step["text"].(string), step["tool"].(string)} {
+				if !strings.Contains(text, part) {
+					t.Fatalf("%s renewal text = %q, want it to hold %q", test.name, text, part)
+				}
+			}
+		}
+		if after := records(); !reflect.DeepEqual(after, before) {
+			t.Fatalf("%s renewal changed an order or event:\nbefore %+v\nafter  %+v", test.name, before, after)
+		}
+	}
+	// The owner's renewal succeeds and shows in the same records.
+	before := records()
+	h.mcpOK(ownerToken, "renew_work_order", args(live.ID, live.SessionID))
+	after := records()
+	if after[0].Order.LeaseExpiresAt.Equal(before[0].Order.LeaseExpiresAt) || len(after[0].Events) != len(before[0].Events)+1 ||
+		after[0].Events[len(after[0].Events)-1].Kind != "work_order.lease_renewed" || !reflect.DeepEqual(after[1], before[1]) {
+		t.Fatalf("the owner's renewal left %+v, want a new lease and one lease event on the live order alone", after)
+	}
 }
 
 // assignToConnection assigns an order's task to a Companion connection

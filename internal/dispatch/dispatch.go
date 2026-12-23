@@ -1034,7 +1034,10 @@ func (d *Dispatcher) runTriage(ctx context.Context, cfg *config.Config, task cor
 	if err := d.Store.UpdateJob(ctx, job); err != nil {
 		return err
 	}
-	return d.completeOutput(ctx, cfg, task, job, result.Output, "in-process", result.ToolCallsExecuted, reviewAuthority{requirements: input.ServedRequirementSnapshot, governance: input.GovernanceSnapshot})
+	return d.completeOutput(ctx, cfg, task, job, result.Output, "in-process", result.ToolCallsExecuted, completionData{
+		requirements: input.ServedRequirementSnapshot, governance: input.GovernanceSnapshot,
+		triage: newTriageEvidence(input, result),
+	})
 }
 
 func (d *Dispatcher) modelInputArtifactSummary(ctx context.Context, cfg *config.Config, task core.Task) (int, []string) {
@@ -1083,6 +1086,12 @@ func (d *Dispatcher) buildStageInput(ctx context.Context, cfg *config.Config, st
 	if stage == core.StageTriage {
 		for _, tool := range corpus.FunctionTools() {
 			input.Tools = append(input.Tools, inprocess.FunctionTool{Type: tool.Type, Name: tool.Name, Description: tool.Description, Parameters: tool.Parameters, Strict: tool.Strict})
+		}
+		// The citation contract below prints each entry's statements, so the
+		// entries, and no other text in the prompt, count as carried
+		// (component-triage rule 10).
+		for _, requirement := range servedRequirements {
+			input.PromptRequirementIDs = append(input.PromptRequirementIDs, requirement.ID)
 		}
 	}
 	if stage == core.StageReview {
@@ -1389,12 +1398,15 @@ func modelAttachmentKind(artifact core.Artifact) (inprocess.AttachmentKind, erro
 	return "", fmt.Errorf("unsupported context artifact %s (%s, %s); pipeline context was not prepared", artifact.ID, artifact.Name, artifact.ContentType)
 }
 
-type reviewAuthority struct {
+// completionData is what one in-process attempt knows beside its output: the
+// authority a review binds to, and what a triage run put before the model.
+type completionData struct {
 	requirements []core.ServedRequirementContext
 	governance   *core.GovernanceSnapshot
+	triage       triageEvidence
 }
 
-func (d *Dispatcher) completeOutput(ctx context.Context, cfg *config.Config, task core.Task, job core.Job, output, reviewer string, toolCallsExecuted int, authorities ...reviewAuthority) error {
+func (d *Dispatcher) completeOutput(ctx context.Context, cfg *config.Config, task core.Task, job core.Job, output, reviewer string, toolCallsExecuted int, attempt ...completionData) error {
 	invalid := func(parseErr error) error {
 		kind := string(job.Stage) + ".output_invalid"
 		if err := d.Store.AppendEvent(ctx, core.Event{TaskID: task.ID, JobID: job.ID, Kind: kind, Payload: core.JSONPayload(map[string]string{"error": parseErr.Error()})}); err != nil {
@@ -1410,19 +1422,40 @@ func (d *Dispatcher) completeOutput(ctx context.Context, cfg *config.Config, tas
 		}
 		return d.transition(ctx, task.ID, core.TaskStageBounce, job.Stage, "")
 	}
+	var data completionData
+	if len(attempt) > 0 {
+		data = attempt[0]
+	}
 	switch job.Stage {
 	case core.StageTriage:
 		result, err := pipeline.ParseTriage(output)
 		if err != nil {
 			return invalid(err)
 		}
+		// A list that cannot be read is no fault of the model. The error leaves
+		// here before any write, and the dispatch queue retries the task.
+		unread, err := d.unreadTriageCitations(ctx, task, result, data.triage)
+		if err != nil {
+			return err
+		}
+		if len(unread) > 0 {
+			return invalid(unreadCitationError(unread))
+		}
+		result, dropped := data.triage.keepReadProposals(result)
 		if err = d.Store.UpdateTaskClassification(ctx, task.ID, result.Class); err != nil {
 			return err
 		}
 		payload := map[string]any{}
 		_ = json.Unmarshal(core.JSONPayload(result), &payload)
 		payload["tool_calls_executed"] = toolCallsExecuted
-		_ = d.Store.AppendEvent(ctx, core.Event{TaskID: task.ID, JobID: job.ID, Kind: "triage.completed", Payload: core.JSONPayload(payload)})
+		payload["read_document_ids"] = data.triage.readIDs()
+		payload["prompt_requirement_ids"] = sortedTriageIDs(data.triage.promptRequirements)
+		payload["dropped_unread_proposals"] = dropped
+		// Nothing attaches without the record that shows its read
+		// (req-intake-and-triage REQ-6).
+		if err = d.Store.AppendEvent(ctx, core.Event{TaskID: task.ID, JobID: job.ID, Kind: "triage.completed", Payload: core.JSONPayload(payload)}); err != nil {
+			return err
+		}
 		d.attachTriageContext(ctx, task, result)
 		if result.Route == "parked" {
 			return d.transition(ctx, task.ID, core.TaskTriagePark, "", core.StageTriage)
@@ -1442,11 +1475,7 @@ func (d *Dispatcher) completeOutput(ctx context.Context, cfg *config.Config, tas
 		if err != nil {
 			return invalid(err)
 		}
-		var authority reviewAuthority
-		if len(authorities) > 0 {
-			authority = authorities[0]
-		}
-		return d.applyReview(ctx, cfg, task, job, result, reviewer, job.ID, "", job.ModelTier, authority.requirements, authority.governance, false, invalid)
+		return d.applyReview(ctx, cfg, task, job, result, reviewer, job.ID, "", job.ModelTier, data.requirements, data.governance, false, invalid)
 	default:
 		return fmt.Errorf("unsupported in-process stage %s", job.Stage)
 	}

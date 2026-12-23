@@ -3181,8 +3181,8 @@ func TestClaimSessionCheckReadsNoWorkspaceOrders(t *testing.T) {
 		want                     error
 	}{
 		{"mismatched", "named-implement-1", "unknown-session", store.ErrWorkOrderClaimLost},
-		{"missing order", "missing-implement-1", "unknown-session", store.ErrNotFound},
-		{"foreign", "named-implement-1", "holder-session", store.ErrWorkOrderClaimLost},
+		{"missing order", "missing-implement-1", "unknown-session", store.ErrWorkOrderClaimLost},
+		{"foreign", "named-implement-1", "holder-session", store.ErrWorkOrderClaimUnauthorized},
 	} {
 		t.Run("renew_work_order/"+test.name, func(t *testing.T) {
 			f := newClaimSessionFixture(t)

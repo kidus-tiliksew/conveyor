@@ -600,14 +600,16 @@ const memberNextAction = {
 }
 
 // The stored briefing as internal/httpapi/crate_briefing.go writes it. The
-// page shows none of `model`, `generated_at`, or `generated_by`.
+// page shows none of `model`, `generated_at`, or `generated_by`. It is
+// generated as the fixture is built, so an opening finds it fresh and
+// requests none (DEC-231 rule 3).
 function storedBriefing(overrides: Partial<CrateBriefing> = {}): CrateBriefing {
   return {
     headline: 'Two tasks wait on a person before the crate can ship.',
     account: 'One task merged this week. Review moves slowly, and the ranking change waits on a merge approval.',
     look_first: [],
     model: 'served-model-name',
-    generated_at: '2026-11-19T10:00:00Z',
+    generated_at: new Date().toISOString(),
     generated_by: 'usr_operator',
     current: true,
     ...overrides,
@@ -623,17 +625,18 @@ type BriefingReply = { status: number; json?: unknown; body?: string; contentTyp
 // `insights` replaces the served insight view of the crates it names. A spec
 // may change it between page loads: the fake server reads it per request.
 // `briefings` holds the stored briefing of the crates it names, null for none.
-// A crate it leaves out has a current briefing with no task to look at first.
+// A crate it leaves out has a current briefing with no task to look at first,
+// generated as the fake server starts, so opening its page requests none.
 // The fake server reads and writes the object per request, so a spec can
 // change it while the page is open. `briefingPost` answers a POST in place of
-// the default, which stores a new current briefing. `openList` replaces the
-// served open crates list; without it the fake server serves `openCrates`.
-// `closedList` does the same for the closed list and `closedCrates`.
-// A served row that states no `briefing` carries one generated as the list
-// is read. `autoCrateBranch` is the served workspace configuration's
-// auto_crate_branch, left out when undefined. The configuration read waits
-// for `configHold` and answers 500 while `configFail` is set; both are read
-// per request.
+// the default, which stores a new current briefing generated at the POST.
+// `openList` replaces the served open crates list; without it the fake server
+// serves `openCrates`. `closedList` does the same for the closed list and
+// `closedCrates`. A served row that states no `briefing` carries one
+// generated as the list is read. `autoCrateBranch` is the served workspace
+// configuration's auto_crate_branch, left out when undefined. The
+// configuration read waits for `configHold` and answers 500 while
+// `configFail` is set; both are read per request.
 async function serveCrates(
   page: Page,
   options: {
@@ -660,6 +663,7 @@ async function serveCrates(
 ) {
   const role = options.role ?? 'operator'
   const briefings = options.briefings ?? {}
+  const freshBriefing = storedBriefing()
   const briefingGets: string[] = []
   const briefingPosts: string[] = []
   const details: Record<string, CrateDetail> = {
@@ -781,17 +785,14 @@ async function serveCrates(
       const crate = details[id]
       if (!crate) return route.fulfill({ status: 404, json: { error: 'crate_not_found', crate_id: id } })
       const view = (): CrateBriefingView => ({
-        briefing: id in briefings ? briefings[id] : storedBriefing(),
+        briefing: id in briefings ? briefings[id] : freshBriefing,
         fingerprint: 'fingerprint-live',
         can_generate: role !== 'viewer',
       })
       if (posted) {
         if (crate.tasks.length === 0)
           return route.fulfill({ status: 409, json: { error: 'crate_empty', crate_id: id, message: 'Empty.' } })
-        briefings[id] = storedBriefing({
-          headline: 'A new briefing came back from the server.',
-          generated_at: '2026-11-19T12:00:00Z',
-        })
+        briefings[id] = storedBriefing({ headline: 'A new briefing came back from the server.' })
         return route.fulfill({ json: view() })
       }
       briefingGets.push(id)
@@ -1409,6 +1410,115 @@ test('crate page shows the header, requirements with the uncovered mark, verbati
   ]) {
     await page.goto(`/w/demo/crates/${id}`)
     await expect(hero.locator('[data-shipped-statement]')).toHaveText(statement)
+  }
+
+  // Each opening requests a briefing when none is stored or the stored one is
+  // more than 30 minutes old, whatever `current` says (DEC-231 rule 3). The
+  // server still decides whether the model runs, so a request for unchanged
+  // input gets a 409 and the page keeps the stored text.
+  const openedAt = Date.parse(lineNow)
+  const oldHeadline = 'The stored briefing from the last visit.'
+  const oldAccount = 'One task waits on a review.'
+  const newHeadline = 'A new briefing came back from the server.'
+  const unchanged: BriefingReply = {
+    status: 409,
+    json: {
+      error: 'crate_briefing_current',
+      crate_id: billing.id,
+      message: 'The stored briefing is current. Nothing changed.',
+    },
+  }
+  const openings: Array<{
+    name: string
+    stored: { current: boolean; minutes: number } | null
+    posts: string[]
+    reply?: BriefingReply
+    headline: string
+  }> = [
+    { name: 'none stored', stored: null, posts: [billing.id], headline: newHeadline },
+    {
+      name: 'current, 31 minutes old',
+      stored: { current: true, minutes: 31 },
+      posts: [billing.id],
+      reply: unchanged,
+      headline: oldHeadline,
+    },
+    {
+      name: 'out of date, 31 minutes old',
+      stored: { current: false, minutes: 31 },
+      posts: [billing.id],
+      headline: newHeadline,
+    },
+    { name: 'current, 5 minutes old', stored: { current: true, minutes: 5 }, posts: [], headline: oldHeadline },
+  ]
+  for (const { name, stored, posts, reply, headline } of openings) {
+    const opened = await page.context().newPage()
+    try {
+      await opened.clock.setFixedTime(openedAt)
+      const answer = Promise.withResolvers<void>()
+      const server = await serveCrates(opened, {
+        briefings: {
+          [billing.id]:
+            stored &&
+            storedBriefing({
+              headline: oldHeadline,
+              account: oldAccount,
+              generated_at: new Date(openedAt - stored.minutes * 60_000).toISOString(),
+              current: stored.current,
+            }),
+        },
+        briefingPost: async () => {
+          await answer.promise
+          return reply
+        },
+      })
+      const answered = (method: string, path: string) =>
+        opened.waitForResponse(
+          (response) =>
+            response.ok() && response.request().method() === method && new URL(response.url()).pathname === path,
+        )
+      const briefingPath = `/v1/crates/${billing.id}/briefing`
+      await Promise.all([
+        answered('GET', '/v1/me'),
+        answered('GET', briefingPath),
+        opened.goto(`/w/demo/crates/${billing.id}`),
+      ])
+      const section = opened.locator('[data-crate-briefing]')
+      const shownHeadline = section.locator('[data-briefing-headline]')
+      if (stored) {
+        await expect(shownHeadline, name).toHaveText(oldHeadline)
+        await expect(section.locator('[data-briefing-account]'), name).toHaveText(oldAccount)
+        await expect(section.getByRole('button', { name: 'Regenerate' }), name).toBeVisible()
+      }
+      if (posts.length > 0) {
+        await expect.poll(() => server.briefingPosts, name).toEqual(posts)
+        // The request is held, so the old text and the busy status show together.
+        await expect(section.getByRole('status'), name).toBeVisible()
+        if (stored) await expect(shownHeadline, name).toHaveText(oldHeadline)
+        const reread = answered('GET', briefingPath)
+        answer.resolve()
+        await reread
+      } else {
+        // Two frames let the first read render and its effect run. The read
+        // after them reaches the fake server behind any request of that effect.
+        await opened.evaluate(async (path) => {
+          for (let frame = 0; frame < 2; frame++) await new Promise((resolve) => requestAnimationFrame(resolve))
+          await fetch(path)
+        }, `/v1/crates/${billing.id}/activity`)
+      }
+      expect(server.briefingPosts, name).toEqual(posts)
+      // The outcome: the request ends with no notice, and the page makes no
+      // second one after it reads the briefing again. A notice shows once the
+      // busy status is gone, so that check comes first.
+      await expect(shownHeadline, name).toHaveText(headline)
+      if (headline === oldHeadline)
+        await expect(section.locator('[data-briefing-account]'), name).toHaveText(oldAccount)
+      await expect(section.getByRole('status'), name).toHaveCount(0)
+      await expect(section.getByRole('alert'), `${name}: no briefing alert`).toHaveCount(0)
+      expect(server.briefingPosts, name).toEqual(posts)
+    } finally {
+      await opened.close()
+    }
   }
 })
 
