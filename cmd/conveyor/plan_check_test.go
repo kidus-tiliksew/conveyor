@@ -796,6 +796,52 @@ func TestShortDocExcludedDetailWarnings(t *testing.T) {
 	})
 }
 
+func TestShortDocDesignProse(t *testing.T) {
+	const (
+		apiList   = "possible excluded detail: API endpoint or RPC list"
+		constant  = "possible excluded detail: code-level constant or threshold"
+		implStep  = "possible excluded detail: implementation step"
+		citations = "inline citation(s) outside Links: "
+	)
+	for _, tc := range []struct {
+		name, prose, want string
+	}{
+		{"heading after the Links section", "## Links\n\n- req-demo REQ-1, AC-1.1.\n\n## Rules under DEC-42\n\nKeeps drafts local.", citations + "DEC-42\n"},
+		{"headings inside the Links section", "## Links\n\n### Decisions such as DEC-42\n\n- req-demo REQ-1.", ""},
+		{"limit assignment", "The client uses retry_limit = 5.", constant},
+		{"camel case limit assignment", "The client uses `retryLimit := 5`.", constant},
+		{"threshold literal", "threshold: 250ms", constant},
+		{"number in ordinary prose", "The retry limit is 5 attempts, and 3 people can wait.", ""},
+		{"numbered routes", "1. GET /tasks\n2. POST /tasks", apiList},
+		{"numbered routes with parentheses", "1) GET /tasks\n2) POST /tasks", apiList},
+		{"single numbered route", "1. GET /tasks\n2. Show the answer.", ""},
+		{"fenced numbered routes", "```text\n1. GET /tasks\n2. POST /tasks\n```", ""},
+		{"indented marker does not close a fence", "```text\n    ```\nMAX_RETRY_COUNT = 9\n```\n\nKeeps drafts local.", ""},
+		{"prose after the real closing fence", "```text\n    ```\n```\n\nMAX_RETRY_COUNT = 9", constant},
+		{"function edit instruction", "Edit CheckPlanDraft() to add the check.", implStep},
+		{"function named without an edit", "The check runs in CheckPlanDraft() before each push.", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, draft := newPlanRepo(t, true)
+			writePlanFile(t, draft, "system-designs/feature-demo.md",
+				"---\nmode: create\ntitle: Demo design\ncategory: Feature design\n---\n# Demo design\n\n"+tc.prose+"\n\n"+
+					"Links: req-demo REQ-1, draft:dec/use-cli.\n\n"+
+					"```conveyor:governs\n- repo: elsewhere\n  paths:\n    - src/**\n```\n")
+			out, err := runPlanCommand(t, "check", draft)
+			if err != nil {
+				t.Fatalf("warning failed the check: %v\n%s", err, out)
+			}
+			got := strings.Count(out, "short-docs:")
+			if tc.want == "" && got != 0 {
+				t.Errorf("unexpected short-docs warning:\n%s", out)
+			}
+			if tc.want != "" && (got != 1 || !strings.Contains(out, "warning: feature-demo: short-docs: "+tc.want)) {
+				t.Errorf("want only the warning %q in:\n%s", tc.want, out)
+			}
+		})
+	}
+}
+
 func TestShortDocStructuralCeilings(t *testing.T) {
 	t.Run("requirement prose bullet ceiling", func(t *testing.T) {
 		_, draft := newPlanRepo(t, true)

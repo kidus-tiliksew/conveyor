@@ -31,26 +31,32 @@ var (
 	shortDocClosingHashPattern = regexp.MustCompile(`(?:^|[ \t]+)#+[ \t]*$`)
 	shortDocBulletPattern      = regexp.MustCompile(`^\s*[-*+]\s+\S`)
 	shortDocNumberedPattern    = regexp.MustCompile(`^\s*[0-9]{1,9}[.)]\s+\S`)
-	shortDocHTTPRoutePattern   = regexp.MustCompile("^\\s*(?:[-*+]\\s+)?`?(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\\s+/[A-Za-z0-9_./:{}-]+")
+	shortDocHTTPRoutePattern   = regexp.MustCompile("^\\s*(?:(?:[-*+]|[0-9]{1,9}[.)])\\s+)?`?(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\\s+/[A-Za-z0-9_./:{}-]+")
 	shortDocRPCPattern         = regexp.MustCompile(`(?i)\brpc\s+[A-Za-z][A-Za-z0-9_]*\s*\(`)
 	shortDocSQLDDLPattern      = regexp.MustCompile(`(?i)\b(?:CREATE\s+TABLE|ALTER\s+TABLE|DROP\s+TABLE|PRIMARY\s+KEY|FOREIGN\s+KEY)\b`)
 	shortDocTableDelimPattern  = regexp.MustCompile(`^\s*\|?\s*:?-{2,}:?\s*\|`)
 	shortDocConstAssignPattern = regexp.MustCompile(`\b(?:[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\s*(?:=|:)\s*(?:"[^"]*"|'[^']*'|[0-9][0-9A-Za-z._-]*)|const\s+[A-Za-z_][A-Za-z0-9_]*\s*=\s*(?:"[^"]*"|[0-9]))`)
+	// A name that holds "limit" or "threshold" and is assigned a number is a code
+	// value. Prose such as "the limit is 5" has no assignment, so it passes.
+	shortDocLimitAssignPattern = regexp.MustCompile("(?i)\\b[a-z0-9_]*(?:limit|threshold)[a-z0-9_]*`?\\s*(?::=|=|:)\\s*`?[0-9]")
 	shortDocImplStepPattern    = regexp.MustCompile(`(?i)\b(?:edit|modify|update|create|add|delete|remove|change|rename|refactor|wire)\b[^.\n]{0,60}(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+\.(?:go|ts|tsx|js|jsx|py|sql|ya?ml|json)\b|\b[A-Za-z0-9_-]+\.(?:go|ts|tsx|js|jsx|py|sql)\b|\bfunc\s+[A-Za-z_][A-Za-z0-9_]*\()`)
+	// The call must directly follow the edit verb, so prose that only names a
+	// function passes.
+	shortDocFuncEditPattern    = regexp.MustCompile("(?i)\\b(?:edit|modify|update|create|add|delete|remove|change|rename|refactor|wire)\\s+(?:the\\s+)?`?[a-z_][a-z0-9_.]*\\([^)]*\\)")
 	shortDocCitationPattern    = regexp.MustCompile(`\b(?:REQ-[1-9][0-9]*|AC-[1-9][0-9]*\.[1-9][0-9]*|DEC-[1-9][0-9]*)\b`)
 	shortDocLinksPrefixPattern = regexp.MustCompile(`(?i)^(?:[-*+]\s+)?(?:\*\*)?links:(?:\*\*)?(?:\s|$)`)
 )
 
 // shortDocNonFencedLines returns lines outside fenced code blocks, preserving
 // original order. A fence opens with 3+ backticks or tildes and closes with a
-// matching marker of at least the same length.
+// matching marker of at least the same length, indented at most three spaces.
 func shortDocNonFencedLines(text string) []string {
 	var out []string
 	var marker string
 	for _, line := range strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n") {
 		if marker != "" {
 			trimmed := strings.TrimLeft(line, " ")
-			if strings.HasPrefix(trimmed, marker) && strings.Trim(strings.TrimRight(trimmed, " \t"), marker[:1]) == "" {
+			if len(line)-len(trimmed) <= 3 && strings.HasPrefix(trimmed, marker) && strings.Trim(strings.TrimRight(trimmed, " \t"), marker[:1]) == "" {
 				marker = ""
 			}
 			continue
@@ -164,10 +170,10 @@ func (c *planChecker) checkShortDocExcludedDetail(itemID string, lines []string)
 				hasSchemaTable = true
 			}
 		}
-		if shortDocConstAssignPattern.MatchString(line) {
+		if shortDocConstAssignPattern.MatchString(line) || shortDocLimitAssignPattern.MatchString(line) {
 			hasConst = true
 		}
-		if shortDocImplStepPattern.MatchString(line) {
+		if shortDocImplStepPattern.MatchString(line) || shortDocFuncEditPattern.MatchString(line) {
 			hasImplStep = true
 		}
 	}
@@ -201,7 +207,6 @@ func (c *planChecker) checkShortDocStrayCitations(itemID string, lines []string)
 			if strings.EqualFold(heading, "Links") {
 				linksSectionLevel = level
 			}
-			continue
 		}
 		if linksSectionLevel > 0 {
 			continue
