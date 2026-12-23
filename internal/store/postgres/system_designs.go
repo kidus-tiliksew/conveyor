@@ -1100,16 +1100,12 @@ func decisionSupersessionSweep(entries []core.DecisionSupersessionSweepEntry) co
 	return core.DecisionSupersessionSweep{Clean: clean, Entries: entries}
 }
 
-// decisionCitationQuery is one bounded decision-citation statement. It reads
-// each source's current confirmed version by its primary key, keeps only the
-// columns membership needs, and returns citation metadata rather than
-// document bodies. The normalized content carries one separator for every
-// character that cannot appear inside a decision token, so the four boundary
-// spellings of a batch's token are plain string searches
-// (component-document-corpus, Decision citations).
-const decisionCitationQuery = `
-SELECT k.decision_id,doc.tier,doc.document_id,doc.title,doc.version
-FROM (
+// decisionCitationSourcesSQL selects the workspace's live documents for a
+// citation statement. It reads each source's current confirmed version by its
+// primary key and keeps only the columns membership needs. The normalized
+// content carries one separator for every character that cannot appear inside a
+// decision token.
+const decisionCitationSourcesSQL = `
 	SELECT 'requirement' AS tier,r.id AS document_id,r.title AS title,r.current_version AS version,
 		'|'||regexp_replace(v.content,'` + core.DecisionCitationTokenClass + `','|','g')||'|' AS tokens
 	FROM requirements r
@@ -1121,12 +1117,44 @@ FROM (
 	FROM system_designs d
 	JOIN system_design_versions v ON v.workspace_id=d.workspace_id AND v.document_id=d.id AND v.version=d.current_version
 	WHERE d.workspace_id=$1 AND d.archived_at IS NULL AND v.confirmed
-) doc
-CROSS JOIN unnest($2::text[]) AS k(decision_id)
-WHERE strpos(doc.tokens,'|'||k.decision_id||'|')>0
+`
+
+// decisionCitationMembershipSQL finds a decision's whole token in normalized
+// content. The four boundary spellings are plain searches that compare bytes.
+const decisionCitationMembershipSQL = `strpos(doc.tokens,'|'||k.decision_id||'|')>0
 	OR strpos(doc.tokens,'|'||k.decision_id||'-')>0
 	OR strpos(doc.tokens,'-'||k.decision_id||'|')>0
 	OR strpos(doc.tokens,'-'||k.decision_id||'-')>0`
+
+// decisionCitationQuery is one bounded decision-citation statement. It returns
+// citation metadata rather than document bodies (component-document-corpus,
+// Decision citations).
+const decisionCitationQuery = `
+SELECT k.decision_id,doc.tier,doc.document_id,doc.title,doc.version
+FROM (` + decisionCitationSourcesSQL + `) doc
+CROSS JOIN unnest($2::text[]) AS k(decision_id)
+WHERE ` + decisionCitationMembershipSQL
+
+// decisionCitationPageFromSQL is the selection that a citation page and its
+// count share: every decision of the workspace with every live document that
+// names it, one row for each pair. $1 is the workspace, for the decisions and
+// for both document tiers. Only a canonical DEC-n ID matches, as in
+// core.IsDecisionID, so a stored DEC-04 takes no citation.
+const decisionCitationPageFromSQL = `
+FROM (` + decisionCitationSourcesSQL + `) doc
+CROSS JOIN (SELECT id AS decision_id FROM decisions WHERE workspace_id=$1) k
+WHERE k.decision_id COLLATE "C" ~ '^DEC-[1-9][0-9]*$'
+	AND (` + decisionCitationMembershipSQL + `)`
+
+// decisionCitationPageSQL orders the selection as core.SortDecisionCitations
+// does. A longer number is a larger one, so no ID is cast to a number, and
+// every text key compares bytes.
+const decisionCitationPageSQL = `SELECT k.decision_id,doc.tier,doc.document_id,doc.title,doc.version` + decisionCitationPageFromSQL + `
+ORDER BY octet_length(substr(k.decision_id,5)),substr(k.decision_id,5) COLLATE "C",
+	CASE doc.tier WHEN 'requirement' THEN 0 ELSE 1 END,doc.title COLLATE "C",doc.document_id COLLATE "C"
+LIMIT $2 OFFSET $3`
+
+const decisionCitationCountSQL = `SELECT COUNT(*)` + decisionCitationPageFromSQL
 
 // ListDecisionCitations issues one workspace-scoped statement for the
 // workspace's decision IDs and one statement per bounded batch of them. Each
@@ -1178,6 +1206,38 @@ func (s *Store) ListDecisionCitations(ctx context.Context) ([]core.DecisionCitat
 	}
 	core.SortDecisionCitations(citations)
 	return citations, nil
+}
+
+// ListDecisionCitationPage reads one page of the workspace's citations and then
+// counts all of them. Both statements match in the database, so only the page's
+// metadata and one number leave it. Any failure discards both.
+func (s *Store) ListDecisionCitationPage(ctx context.Context, page store.PageQuery) ([]core.DecisionCitation, int, error) {
+	if err := page.Validate(); err != nil {
+		return nil, 0, err
+	}
+	ctx = dbmetrics.WithReadLabel(ctx, "ListDecisionCitationPage")
+	rows, err := s.boundary.Query(ctx, decisionCitationPageSQL, workspace(ctx), page.Limit, page.Offset)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	citations := []core.DecisionCitation{}
+	for rows.Next() {
+		var citation core.DecisionCitation
+		if err = rows.Scan(&citation.DecisionID, &citation.Tier, &citation.DocumentID, &citation.Title, &citation.Version); err != nil {
+			return nil, 0, err
+		}
+		citations = append(citations, citation)
+	}
+	rows.Close()
+	if err = rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	var total int
+	if err = s.boundary.QueryRow(ctx, decisionCitationCountSQL, workspace(ctx)).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	return citations, total, nil
 }
 
 func recomputeDecisionSupersessionSweepTx(ctx context.Context, tx pgx.Tx, q *db.Queries, decision core.Decision) error {

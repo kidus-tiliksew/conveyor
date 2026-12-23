@@ -333,6 +333,65 @@ func (s *Store) ListDecisionCitations(ctx context.Context) ([]core.DecisionCitat
 	return citations, nil
 }
 
+// decisionCitationPageFromSQL is the selection that a citation page and its
+// count share: every decision of the workspace with every live document that
+// names it, one row for each pair. The workspace binds three times, for the
+// requirements, the System Designs and the decisions. Only a canonical DEC-n ID
+// matches, as in core.IsDecisionID, so a stored DEC-04 takes no citation: after
+// "DEC-" come digits alone, at least one, and the first is not 0. BINARY makes
+// each comparison one of bytes.
+const decisionCitationPageFromSQL = `
+FROM (` + decisionCitationSourcesSQL + `) doc
+JOIN (SELECT id AS decision_id FROM decisions WHERE workspace_id=?) k ON ` + decisionCitationMembershipSQL + `
+WHERE BINARY(LEFT(k.decision_id,4))=BINARY('DEC-')
+	AND LENGTH(SUBSTRING(k.decision_id,5))>0 AND BINARY(SUBSTRING(k.decision_id,5,1))<>BINARY('0')
+	AND BINARY(REGEXP_REPLACE(SUBSTRING(k.decision_id,5),'[^0-9]','','g'))=BINARY(SUBSTRING(k.decision_id,5))`
+
+// decisionCitationPageSQL orders the selection as core.SortDecisionCitations
+// does. A longer number is a larger one, so no ID is cast to a number, and
+// every text key compares bytes.
+const decisionCitationPageSQL = `SELECT k.decision_id,doc.tier,doc.document_id,doc.title,doc.version` + decisionCitationPageFromSQL + `
+ORDER BY LENGTH(SUBSTRING(k.decision_id,5)),BINARY SUBSTRING(k.decision_id,5),
+	CASE doc.tier WHEN 'requirement' THEN 0 ELSE 1 END,BINARY doc.title,BINARY doc.document_id
+LIMIT ? OFFSET ?`
+
+const decisionCitationCountSQL = `SELECT COUNT(*)` + decisionCitationPageFromSQL
+
+// ListDecisionCitationPage reads one page of the workspace's citations and then
+// counts all of them. Both statements match in the database, so only the page's
+// metadata and one number leave it. Any failure discards both.
+func (s *Store) ListDecisionCitationPage(ctx context.Context, page store.PageQuery) ([]core.DecisionCitation, int, error) {
+	if err := page.Validate(); err != nil {
+		return nil, 0, err
+	}
+	ctx = dbmetrics.WithReadLabel(ctx, "ListDecisionCitationPage")
+	scope := documentWorkspace(ctx)
+	rows, err := documentRows(ctx, s.db, decisionCitationPageSQL, scope, scope, scope, page.Limit, page.Offset)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	citations := []core.DecisionCitation{}
+	for rows.Next() {
+		var citation core.DecisionCitation
+		if err = rows.Scan(&citation.DecisionID, &citation.Tier, &citation.DocumentID, &citation.Title, &citation.Version); err != nil {
+			return nil, 0, err
+		}
+		citations = append(citations, citation)
+	}
+	if err = rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	if err = rows.Close(); err != nil {
+		return nil, 0, err
+	}
+	var total int
+	if err = documentRow(ctx, s.db, decisionCitationCountSQL, scope, scope, scope).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	return citations, total, nil
+}
+
 // ListDecisionPage reads one page of ListDecisions, then the supersession
 // records of that page's decisions in one statement. The unpaged read loads no
 // supersession record.
