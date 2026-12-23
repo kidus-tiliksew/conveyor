@@ -29,6 +29,10 @@ func (s *Server) listOwnPersonalAccessTokens(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	credential, _ := store.CredentialFromContext(r.Context())
+	page, ok := readListPage(w, r, 0)
+	if !ok {
+		return
+	}
 	items, err := s.PersonalTokens.ListOwnPersonalAccessTokens(r.Context(), credential.OwnerUserID)
 	if err != nil {
 		log.Printf("list personal access tokens: %v", err)
@@ -38,6 +42,7 @@ func (s *Server) listOwnPersonalAccessTokens(w http.ResponseWriter, r *http.Requ
 	if items == nil {
 		items = []core.PersonalAccessToken{}
 	}
+	items = sliceTokenAndCorpusPage(w, page, items)
 	writeJSON(w, http.StatusOK, items)
 }
 
