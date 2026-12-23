@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/url"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -216,25 +215,18 @@ func (d *Dispatcher) ReconcileGitHubLifecycles(ctx context.Context) (int, error)
 	return repaired, nil
 }
 
+// sourceIssueNumber returns the issue number of a source in the given
+// repository, compared as written, and 0 for a source with no issue reference.
 func sourceIssueNumber(repository, source string) (int, error) {
-	slug, rawNumber := "", ""
-	if value, ok := strings.CutPrefix(strings.TrimSpace(source), "github:"); ok {
-		slug, rawNumber, _ = strings.Cut(value, "#")
-	} else if parsed, err := url.Parse(strings.TrimSpace(source)); err == nil && strings.EqualFold(parsed.Host, "github.com") {
-		parts := strings.Split(strings.Trim(parsed.Path, "/"), "/")
-		if len(parts) == 4 && parts[2] == "issues" {
-			slug, rawNumber = parts[0]+"/"+parts[1], parts[3]
-		}
-	}
-	if slug == "" || rawNumber == "" {
+	issue := core.ParseTaskIssueSource(source)
+	if issue.Slug == "" || issue.RawNumber == "" {
 		return 0, nil
 	}
-	if slug != repository {
-		return 0, fmt.Errorf("GitHub source repository %q does not match configured repository %q", slug, repository)
+	if issue.Slug != repository {
+		return 0, fmt.Errorf("GitHub source repository %q does not match configured repository %q", issue.Slug, repository)
 	}
-	number, err := strconv.Atoi(rawNumber)
-	if err != nil || number <= 0 {
+	if issue.Number == 0 {
 		return 0, fmt.Errorf("invalid GitHub source issue %q", source)
 	}
-	return number, nil
+	return issue.Number, nil
 }
