@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -218,10 +219,17 @@ type CrateStore interface {
 	// another workspace's briefing. On PostgreSQL and SingleStore it runs a
 	// fixed number of set-based statements whatever the number of crates.
 	// It reads no insight input and computes no fingerprint. Only GET
-	// /v1/crates reads it: MCP crate reads, the crate read, and work-order
+	// /v1/crates serves these rows, one page at a time through
+	// ListCrateWithBriefingsPage: MCP crate reads, the crate read, and work-order
 	// context use ListCrates and GetCrate (component-crates invariants 14
 	// and 17, Public surfaces; req-crates AC-5.1; DEC-144(2)).
 	ListCratesWithBriefings(ctx context.Context, query CrateListQuery) ([]CrateListRow, error)
+	// ListCrateWithBriefingsPage returns one page of the
+	// ListCratesWithBriefings rows for the query, with the count of every
+	// crate the query selects. Declared requirements, member counts, and
+	// briefing summaries are read for the page's crates only (DEC-197 rule 5;
+	// component-http-api invariant 19; component-crates invariant 10).
+	ListCrateWithBriefingsPage(ctx context.Context, query CrateListQuery, page PageQuery) ([]CrateListRow, int, error)
 	// SetTaskCrate makes the task a member of the open crate crateID only.
 	// repoBases maps repository name to the configured base branch at the
 	// time of the join (req-crates AC-7.2; component-crates invariant 40;
@@ -855,21 +863,19 @@ func ApplyCrateMemberCounts(crates []Crate, members []CrateMember) {
 
 // SortCrates orders crates by target date, soonest first, then crates with no
 // date, then name, then ID (component-crates invariant 10; req-crates AC-5.1).
-func SortCrates(crates []Crate) {
-	sort.SliceStable(crates, func(i, j int) bool {
-		a, b := crates[i], crates[j]
-		switch {
-		case a.TargetDate != nil && b.TargetDate == nil:
-			return true
-		case a.TargetDate == nil && b.TargetDate != nil:
-			return false
-		case a.TargetDate != nil && *a.TargetDate != *b.TargetDate:
-			return *a.TargetDate < *b.TargetDate
-		case a.Name != b.Name:
-			return a.Name < b.Name
-		}
-		return a.ID < b.ID
-	})
+func SortCrates(crates []Crate) { slices.SortStableFunc(crates, compareCrates) }
+
+// compareCrates is the SortCrates order. Text compares bytewise.
+func compareCrates(a, b Crate) int {
+	switch {
+	case a.TargetDate != nil && b.TargetDate == nil:
+		return -1
+	case a.TargetDate == nil && b.TargetDate != nil:
+		return 1
+	case a.TargetDate != nil && *a.TargetDate != *b.TargetDate:
+		return cmp.Compare(*a.TargetDate, *b.TargetDate)
+	}
+	return cmp.Or(cmp.Compare(a.Name, b.Name), cmp.Compare(a.ID, b.ID))
 }
 
 // CrateListMatches reports whether a crate's state passes the list query.

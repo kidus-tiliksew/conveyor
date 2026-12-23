@@ -83,6 +83,11 @@ func RecoveryActFromEvent(id int64, taskID, eventKind string, at time.Time) next
 	return nextaction.Act{ID: id, TaskID: taskID, Kind: recoveryActKinds[eventKind], At: at, Automatic: true}
 }
 
+// HistoryLinksIDs returns the distinct non-empty IDs of ids, sorted. The reads
+// that a page of blueprints or crates joins select by it on every backend, so
+// an empty selection reads nothing.
+func HistoryLinksIDs(ids []string) []string { return DriftSelectionIDs(ids) }
+
 func pageBounds(page PageQuery, total int) (int, int) {
 	start := min(page.Offset, total)
 	return start, min(start+page.Limit, total)

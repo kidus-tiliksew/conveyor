@@ -1798,8 +1798,7 @@ func (q *Queries) listTaskOperationsTasksRows(ctx context.Context, query string,
 	return items, nil
 }
 
-const listTasks = `-- name: ListTasks :many
-SELECT t.id, t.workspace_id, t.source, t.title, t.body, t.class, t.escalation_level, t.repo_name, t.base_branch, t.branch, t.state, t.parent_task_id, t.created_at, t.updated_at, t.next_stage, t.recovery_stage, t.intake_key, t.mode, t.spec_approval, t.merge_approval, t.policy_version, t.setup_name, t.setup_contract, t.hold, t.reviewed_head_sha, t.approved_head_sha, t.approval_stale, t.refresh_baseline_sha, t.refresh_head_sha, t.refresh_review_scope, t.origin_spec_version, t.origin_sub_id, supersedes, superseded_by, intake_operator_direction, gate_kind, check_status_deadline, check_status_deadline_head, plan_state, crate_id, polish_pending, polish_fast_close_active, polish_fallback_delta, polish_baseline_sha, polish_head_sha, polish_round, polish_cited_paths,
+const listTasksSelect = `SELECT t.id, t.workspace_id, t.source, t.title, t.body, t.class, t.escalation_level, t.repo_name, t.base_branch, t.branch, t.state, t.parent_task_id, t.created_at, t.updated_at, t.next_stage, t.recovery_stage, t.intake_key, t.mode, t.spec_approval, t.merge_approval, t.policy_version, t.setup_name, t.setup_contract, t.hold, t.reviewed_head_sha, t.approved_head_sha, t.approval_stale, t.refresh_baseline_sha, t.refresh_head_sha, t.refresh_review_scope, t.origin_spec_version, t.origin_sub_id, supersedes, superseded_by, intake_operator_direction, gate_kind, check_status_deadline, check_status_deadline_head, plan_state, crate_id, polish_pending, polish_fast_close_active, polish_fallback_delta, polish_baseline_sha, polish_head_sha, polish_round, polish_cited_paths,
        EXISTS (
            SELECT 1 FROM task_dependencies edge
            WHERE edge.workspace_id = t.workspace_id AND edge.task_id = t.id
@@ -1809,7 +1808,10 @@ SELECT t.id, t.workspace_id, t.source, t.title, t.body, t.class, t.escalation_le
            WHERE child.workspace_id = t.workspace_id AND child.parent_task_id = t.id
        ) AS has_children
 FROM tasks t
-WHERE t.workspace_id = $1
+`
+
+const listTasks = `-- name: ListTasks :many
+` + listTasksSelect + `WHERE t.workspace_id = $1
 ORDER BY t.created_at DESC, t.id
 `
 
@@ -1820,62 +1822,19 @@ type ListTasksRow struct {
 }
 
 func (q *Queries) ListTasks(ctx context.Context, workspaceID string) ([]ListTasksRow, error) {
-	rows, err := q.db.Query(ctx, listTasks, workspaceID)
+	return q.listTasksRows(ctx, listTasks, workspaceID)
+}
+
+func (q *Queries) listTasksRows(ctx context.Context, query string, args ...any) ([]ListTasksRow, error) {
+	rows, err := q.db.Query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	items := []ListTasksRow{}
 	for rows.Next() {
-		var i ListTasksRow
-		if err := rows.Scan(
-			&i.Task.ID,
-			&i.Task.WorkspaceID,
-			&i.Task.Source,
-			&i.Task.Title,
-			&i.Task.Body,
-			&i.Task.Class,
-			&i.Task.EscalationLevel,
-			&i.Task.RepoName,
-			&i.Task.BaseBranch,
-			&i.Task.Branch,
-			&i.Task.State,
-			&i.Task.ParentTaskID,
-			&i.Task.CreatedAt,
-			&i.Task.UpdatedAt,
-			&i.Task.NextStage,
-			&i.Task.RecoveryStage,
-			&i.Task.IntakeKey,
-			&i.Task.Mode,
-			&i.Task.SpecApproval,
-			&i.Task.MergeApproval,
-			&i.Task.PolicyVersion,
-			&i.Task.SetupName,
-			&i.Task.SetupContract,
-			&i.Task.Hold,
-			&i.Task.ReviewedHeadSha,
-			&i.Task.ApprovedHeadSha,
-			&i.Task.ApprovalStale,
-			&i.Task.RefreshBaselineSha,
-			&i.Task.RefreshHeadSha,
-			&i.Task.RefreshReviewScope,
-			&i.Task.OriginSpecVersion,
-			&i.Task.OriginSubID, &i.Task.Supersedes, &i.Task.SupersededBy, &i.Task.IntakeOperatorDirection,
-			&i.Task.GateKind,
-			&i.Task.CheckStatusDeadline,
-			&i.Task.CheckStatusDeadlineHead,
-			&i.Task.PlanState,
-			&i.Task.CrateID,
-			&i.Task.PolishPending,
-			&i.Task.PolishFastCloseActive,
-			&i.Task.PolishFallbackDelta,
-			&i.Task.PolishBaselineSha,
-			&i.Task.PolishHeadSha,
-			&i.Task.PolishRound,
-			&i.Task.PolishCitedPaths,
-			&i.HasDependencies,
-			&i.HasChildren,
-		); err != nil {
+		i, err := scanListTasksRow(rows)
+		if err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -1884,6 +1843,95 @@ func (q *Queries) ListTasks(ctx context.Context, workspaceID string) ([]ListTask
 		return nil, err
 	}
 	return items, nil
+}
+
+func scanListTasksRow(rows pgx.Rows) (ListTasksRow, error) {
+	var i ListTasksRow
+	if err := rows.Scan(
+		&i.Task.ID,
+		&i.Task.WorkspaceID,
+		&i.Task.Source,
+		&i.Task.Title,
+		&i.Task.Body,
+		&i.Task.Class,
+		&i.Task.EscalationLevel,
+		&i.Task.RepoName,
+		&i.Task.BaseBranch,
+		&i.Task.Branch,
+		&i.Task.State,
+		&i.Task.ParentTaskID,
+		&i.Task.CreatedAt,
+		&i.Task.UpdatedAt,
+		&i.Task.NextStage,
+		&i.Task.RecoveryStage,
+		&i.Task.IntakeKey,
+		&i.Task.Mode,
+		&i.Task.SpecApproval,
+		&i.Task.MergeApproval,
+		&i.Task.PolicyVersion,
+		&i.Task.SetupName,
+		&i.Task.SetupContract,
+		&i.Task.Hold,
+		&i.Task.ReviewedHeadSha,
+		&i.Task.ApprovedHeadSha,
+		&i.Task.ApprovalStale,
+		&i.Task.RefreshBaselineSha,
+		&i.Task.RefreshHeadSha,
+		&i.Task.RefreshReviewScope,
+		&i.Task.OriginSpecVersion,
+		&i.Task.OriginSubID, &i.Task.Supersedes, &i.Task.SupersededBy, &i.Task.IntakeOperatorDirection,
+		&i.Task.GateKind,
+		&i.Task.CheckStatusDeadline,
+		&i.Task.CheckStatusDeadlineHead,
+		&i.Task.PlanState,
+		&i.Task.CrateID,
+		&i.Task.PolishPending,
+		&i.Task.PolishFastCloseActive,
+		&i.Task.PolishFallbackDelta,
+		&i.Task.PolishBaselineSha,
+		&i.Task.PolishHeadSha,
+		&i.Task.PolishRound,
+		&i.Task.PolishCitedPaths,
+		&i.HasDependencies,
+		&i.HasChildren,
+	); err != nil {
+		return ListTasksRow{}, err
+	}
+	return i, nil
+}
+
+// blueprintFilter selects the workspace tasks that have a child in the same
+// workspace.
+const blueprintFilter = `WHERE t.workspace_id = $1 AND EXISTS (
+    SELECT 1 FROM tasks anchored
+    WHERE anchored.workspace_id = t.workspace_id AND anchored.parent_task_id = t.id
+)
+`
+
+const countBlueprints = `-- name: CountBlueprints :one
+SELECT COUNT(*) FROM tasks t
+` + blueprintFilter
+
+func (q *Queries) CountBlueprints(ctx context.Context, workspaceID string) (int64, error) {
+	var count int64
+	err := q.db.QueryRow(ctx, countBlueprints, workspaceID).Scan(&count)
+	return count, err
+}
+
+const listBlueprintPage = `-- name: ListBlueprintPage :many
+` + listTasksSelect + blueprintFilter + `ORDER BY t.created_at DESC, t.id
+LIMIT $2 OFFSET $3
+`
+
+type ListBlueprintPageParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	PageLimit   int32  `json:"page_limit"`
+	PageOffset  int32  `json:"page_offset"`
+}
+
+// ListBlueprintPage returns ListTasks rows, one page of the blueprint anchors.
+func (q *Queries) ListBlueprintPage(ctx context.Context, arg ListBlueprintPageParams) ([]ListTasksRow, error) {
+	return q.listTasksRows(ctx, listBlueprintPage, arg.WorkspaceID, arg.PageLimit, arg.PageOffset)
 }
 
 const markTaskApprovalStale = `-- name: MarkTaskApprovalStale :one

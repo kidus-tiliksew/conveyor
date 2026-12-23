@@ -192,6 +192,22 @@ type TaskStore interface {
 	FirstCrateRetargetBase(ctx context.Context, taskID string) (string, error)
 	ListRepositoryInstallTasks(context.Context, string) ([]core.RepositoryInstallTask, error)
 	ListTasks(ctx context.Context) ([]core.Task, error)
+	// ListBlueprintPage returns one page of the workspace tasks that have at
+	// least one child, newest first and then by ID, with the count of all of
+	// them. Each task is the whole row ListTasks returns, with every child
+	// (DEC-197 rule 5; component-http-api invariant 19).
+	ListBlueprintPage(ctx context.Context, page PageQuery) ([]core.Task, int, error)
+	// ListBlueprintLinks returns ListRequirementServes for the named tasks
+	// only, in every state. The links of one task are in requirement ID order.
+	// No ID reads nothing.
+	ListBlueprintLinks(ctx context.Context, taskIDs []string) ([]core.RequirementServesLink, error)
+	// ListBlueprintRequirements returns the named requirements of the workspace
+	// that are not archived, in ID order. No ID reads nothing.
+	ListBlueprintRequirements(ctx context.Context, requirementIDs []string) ([]core.Requirement, error)
+	// ListBlueprintSessions returns ListPlanningSessions for the sessions that
+	// produced one of the named tasks. The sessions of one task are in
+	// ListPlanningSessions order. No ID reads nothing.
+	ListBlueprintSessions(ctx context.Context, taskIDs []string) ([]core.PlanningSession, error)
 	// ListTasksFiltered is ListTasks narrowed by the shared surface predicate,
 	// so the stage-grouped board filters through the same store code as the
 	// Tasks list instead of a second implementation (AC-2.4). An inactive
@@ -628,6 +644,13 @@ type PlanningStore interface {
 	GetArtifact(ctx context.Context, id string) (core.Artifact, []byte, error)
 	GetArtifactForPlanningSession(ctx context.Context, id, sessionID string) (core.Artifact, []byte, error)
 	ListArtifacts(ctx context.Context) ([]core.Artifact, error)
+	// ListArtifactPage returns one page of the ListArtifacts rows with the
+	// count of all of them. A row is one link, or the artifact alone when it
+	// has none, so an artifact with two owners is two rows. Equal creation
+	// time, ID, and role fall back to the task, requirement, and planning
+	// session, so a page boundary never moves (DEC-197 rule 5;
+	// component-http-api invariant 19).
+	ListArtifactPage(ctx context.Context, page PageQuery) ([]core.Artifact, int, error)
 	ListArtifactsForLineage(ctx context.Context, nodes []core.LineageNode) ([]core.Artifact, error)
 }
 

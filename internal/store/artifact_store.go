@@ -1,9 +1,11 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -261,6 +263,46 @@ func (m *memory) ListArtifacts(ctx context.Context) ([]core.Artifact, error) {
 	return out, nil
 }
 
+// ListArtifactPage pages the ListArtifacts rows. The owner columns break ties
+// between the links of one artifact that share a role.
+func (m *memory) ListArtifactPage(ctx context.Context, page PageQuery) ([]core.Artifact, int, error) {
+	if err := page.Validate(); err != nil {
+		return nil, 0, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	links := m.artifactLinksLocked(ctx, func(core.Artifact) bool { return true })
+	window, total := memoryWindow(page, links, func(a, b core.Artifact) int {
+		return cmp.Or(compareArtifactRows(a, b), cmp.Compare(a.TaskID, b.TaskID),
+			cmp.Compare(a.RequirementID, b.RequirementID), cmp.Compare(a.PlanningSessionID, b.PlanningSessionID))
+	})
+	return window, total, nil
+}
+
+// artifactLinksLocked collects the workspace's artifact links that keep
+// selects, unordered. The caller holds the read lock.
+func (m *memory) artifactLinksLocked(ctx context.Context, keep func(core.Artifact) bool) []core.Artifact {
+	links := []core.Artifact{}
+	workspace, scoped := WorkspaceFromContext(ctx)
+	for key, artifact := range m.artifacts {
+		if scoped && workspace != "" && key.workspace != workspace {
+			continue
+		}
+		for _, link := range artifact.links {
+			if keep(link) {
+				links = append(links, link)
+			}
+		}
+	}
+	return links
+}
+
+// compareArtifactRows is the SQL listings' ORDER BY
+// a.created_at,a.id,l.role (component-persistence).
+func compareArtifactRows(a, b core.Artifact) int {
+	return cmp.Or(a.CreatedAt.Compare(b.CreatedAt), cmp.Compare(a.ID, b.ID), cmp.Compare(a.Role, b.Role))
+}
+
 func (m *memory) ListArtifactsForOwners(ctx context.Context, owners ArtifactOwners) ([]core.Artifact, error) {
 	tasks := ownerIDSet(owners.TaskIDs)
 	requirements := ownerIDSet(owners.RequirementIDs)
@@ -268,16 +310,12 @@ func (m *memory) ListArtifactsForOwners(ctx context.Context, owners ArtifactOwne
 	if len(tasks)+len(requirements)+len(sessions) == 0 {
 		return []core.Artifact{}, nil
 	}
-	listed, err := m.ListArtifacts(ctx)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]core.Artifact, 0, len(listed))
-	for _, artifact := range listed {
-		if artifactOwnedBy(artifact, tasks, requirements, sessions) {
-			out = append(out, artifact)
-		}
-	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := m.artifactLinksLocked(ctx, func(link core.Artifact) bool {
+		return artifactOwnedBy(link, tasks, requirements, sessions)
+	})
+	slices.SortFunc(out, compareArtifactRows)
 	return out, nil
 }
 

@@ -626,3 +626,510 @@ func runCorpusWindowDrift(t *testing.T, x Fixture, away context.Context) {
 	count("no design", ctx, nil, map[string]int{})
 	count("second workspace", away, designs, map[string]int{"design-window-a": 1})
 }
+
+// runHistoryLinksWindow pins the paged artifact, crate, and blueprint reads and
+// the three reads that one page of blueprints joins. Each page keeps the
+// unpaged read's rows and order, counts the whole list, and stays in its
+// workspace (DEC-197 rule 5; component-persistence; component-http-api
+// invariants 13 and 19). Each expected order is stated here, apart from the
+// backends' own sorting.
+func runHistoryLinksWindow(t *testing.T, x Fixture) {
+	st, ctx := x.Backend, x.Context
+	suffix := core.NewTaskID()[:6] + core.NewTaskID()[7:]
+	awayWorkspace := x.Workspace + "-history-" + suffix
+	away := store.WithWorkspace(ctx, awayWorkspace)
+	_, err := st.BootstrapWorkspaceConfig(away, &config.Config{Workspace: awayWorkspace, Repos: x.Config.Repos})
+	requireOK(t, err)
+	at := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+
+	// Task IDs are unique across workspaces on PostgreSQL, so each workspace
+	// has its own tasks. Requirement, session, and artifact IDs repeat.
+	taskID := func(name string) string { return "history-" + suffix + "-" + name }
+	task := func(scope context.Context, name, parent, sub string, version int, state core.TaskState, created time.Time, dependencies ...string) string {
+		t.Helper()
+		workspace, _ := store.WorkspaceFromContext(scope)
+		id := taskID(name)
+		if parent != "" {
+			parent = taskID(parent)
+		}
+		requireOK(t, st.CreateTaskWithDependencies(scope, core.Task{
+			ID: id, Workspace: workspace, Repo: "conveyor", BaseBranch: "main", Branch: "conveyor/" + id, Title: name, Body: "Body of " + name,
+			State: state, NextStage: core.StageImplement, CreatedAt: created, ParentTaskID: parent, OriginSpecVersion: version, OriginSubID: sub,
+		}, dependencies))
+		return id
+	}
+	blocker := task(ctx, "blocker", "", "", 0, core.TaskQueued, at)
+	// Two anchors share a creation time, and the later ID is stored first.
+	task(ctx, "anchor-b", "", "", 0, core.TaskQueued, at.Add(time.Hour))
+	task(ctx, "anchor-a", "", "", 0, core.TaskQueued, at.Add(time.Hour), blocker)
+	task(ctx, "anchor-new", "", "", 0, core.TaskMerged, at.Add(2*time.Hour))
+	task(ctx, "leaf", "", "", 0, core.TaskQueued, at.Add(3*time.Hour))
+	// PostgreSQL keeps one live child per sub ID, so the children that share a
+	// version and a sub ID, which only their IDs order, are closed.
+	task(ctx, "child-z", "anchor-a", "SUB-1", 1, core.TaskClosed, at.Add(4*time.Hour))
+	task(ctx, "child-y", "anchor-a", "SUB-2", 1, core.TaskMerged, at.Add(4*time.Hour))
+	task(ctx, "child-x", "anchor-a", "SUB-1", 2, core.TaskQueued, at.Add(4*time.Hour))
+	task(ctx, "child-w", "anchor-a", "SUB-1", 1, core.TaskClosed, at.Add(4*time.Hour))
+	task(ctx, "child-b", "anchor-b", "SUB-1", 1, core.TaskQueued, at.Add(4*time.Hour))
+	task(ctx, "child-new", "anchor-new", "SUB-1", 1, core.TaskMerged, at.Add(4*time.Hour))
+	// A child can be an anchor itself.
+	task(ctx, "grandchild", "child-x", "SUB-1", 1, core.TaskQueued, at.Add(5*time.Hour))
+	task(away, "away-anchor", "", "", 0, core.TaskQueued, at.Add(time.Hour))
+	task(away, "away-child", "away-anchor", "SUB-1", 1, core.TaskQueued, at.Add(time.Hour))
+	requireOK(t, st.QueueGitHubLifecycle(ctx, core.GitHubLifecycle{TaskID: taskID("anchor-a"), Repository: "acme/conveyor", SpecVersion: 1}))
+
+	requirement := func(scope context.Context, id, title string) {
+		t.Helper()
+		_, version, err := st.CreateRequirement(scope, core.Requirement{ID: id, Slug: id, Title: title}, core.RequirementVersion{Content: "# " + title, Statements: []core.RequirementStatement{{ID: "REQ-1", Statement: "Page the list."}}, Origin: core.RequirementOriginOperator})
+		requireOK(t, err)
+		_, _, err = st.ConfirmRequirementVersion(scope, id, version.Version)
+		requireOK(t, err)
+	}
+	for _, id := range []string{"req-history-d", "req-history-c", "req-history-b", "req-history-a"} {
+		requirement(ctx, id, "Home "+id)
+	}
+	requirement(away, "req-history-a", "Away req-history-a")
+	requirement(away, "req-history-away", "Away only")
+	_, design, err := st.CreateSystemDesign(ctx, core.SystemDesign{ID: "design-history", Slug: "design-history", Title: "Design", Category: "component design"}, core.SystemDesignVersion{Content: "# Design\n\n```conveyor:governs\n- repo: conveyor\n  paths:\n    - internal/**\n```", Origin: core.SystemDesignOriginOperator})
+	requireOK(t, err)
+	_, _, err = st.ConfirmSystemDesignVersion(ctx, "design-history", design.Version)
+	requireOK(t, err)
+
+	t.Run("artifacts", func(t *testing.T) { runHistoryLinksArtifacts(t, st, ctx, away, at, taskID) })
+	t.Run("crates", func(t *testing.T) { runHistoryLinksCrates(t, x, away) })
+
+	taskKey := func(row core.Task) string { return row.ID }
+	anchors := []string{taskID("child-x"), taskID("anchor-new"), taskID("anchor-a"), taskID("anchor-b")}
+	corpusWindowRead[core.Task]{name: "blueprints", limit: 3, key: taskKey, want: anchors, away: []string{taskID("away-anchor")},
+		page: st.ListBlueprintPage,
+		whole: func(ctx context.Context) ([]core.Task, error) {
+			workspace, _ := store.WorkspaceFromContext(ctx)
+			tasks, err := st.ListTasks(ctx)
+			tasks = slices.DeleteFunc(tasks, func(task core.Task) bool {
+				return task.Workspace != workspace || !core.BlueprintAnchor(task)
+			})
+			// The memory store leaves the order of equal sub IDs open.
+			for i := range tasks {
+				slices.SortFunc(tasks[i].Children, func(a, b core.TaskRelation) int {
+					return cmp.Or(cmp.Compare(a.OriginSpecVersion, b.OriginSpecVersion), cmp.Compare(a.OriginSubID, b.OriginSubID), cmp.Compare(a.ID, b.ID))
+				})
+			}
+			return tasks, err
+		},
+	}.run(t, ctx, away)
+
+	t.Run("blueprint relations", func(t *testing.T) {
+		rows, _, err := st.ListBlueprintPage(ctx, store.PageQuery{Limit: 200})
+		requireOK(t, err)
+		children := map[string][]string{}
+		for _, row := range rows {
+			for _, child := range row.Children {
+				children[row.ID] = append(children[row.ID], child.ID)
+			}
+		}
+		if want := map[string][]string{
+			taskID("child-x"):    {taskID("grandchild")},
+			taskID("anchor-new"): {taskID("child-new")},
+			taskID("anchor-a"):   {taskID("child-w"), taskID("child-z"), taskID("child-y"), taskID("child-x")},
+			taskID("anchor-b"):   {taskID("child-b")},
+		}; !reflect.DeepEqual(children, want) {
+			t.Fatalf("children %v, want %v", children, want)
+		}
+		row := rows[2]
+		if row.Body != "Body of anchor-a" || row.GitHub == nil || !slices.Equal(row.BlockingTaskIDs, []string{blocker}) {
+			t.Fatalf("anchor %+v lacks its body, forge record, or blocker", row)
+		}
+		// A child in another workspace makes no anchor here. The databases
+		// refuse such a child, and the memory store keeps it.
+		foreign := core.Task{ID: taskID("foreign-child"), Workspace: awayWorkspace, Repo: "conveyor", BaseBranch: "main", Branch: "conveyor/" + taskID("foreign-child"),
+			Title: "foreign", State: core.TaskQueued, NextStage: core.StageImplement, CreatedAt: at, ParentTaskID: taskID("leaf")}
+		if refused := st.CreateTask(away, foreign); refused == nil {
+			kept, err := st.GetTask(away, foreign.ID)
+			requireOK(t, err)
+			if kept.ParentTaskID != taskID("leaf") {
+				t.Fatalf("foreign child = %+v, want it under the leaf", kept)
+			}
+		}
+		again, total, err := st.ListBlueprintPage(ctx, store.PageQuery{Limit: 200})
+		requireOK(t, err)
+		if total != len(anchors) || !reflect.DeepEqual(again, rows) {
+			t.Fatalf("a child in another workspace changed the page to %d rows of %d", len(again), total)
+		}
+	})
+
+	t.Run("links of one page", func(t *testing.T) {
+		propose := func(scope context.Context, task, requirement string, confirm bool) {
+			t.Helper()
+			_, err := st.ProposeRequirementServes(scope, taskID(task), requirement, core.RequirementServesPlanning, confirm)
+			requireOK(t, err)
+		}
+		propose(ctx, "anchor-a", "req-history-c", true)
+		propose(ctx, "anchor-a", "req-history-b", false)
+		propose(ctx, "anchor-a", "req-history-a", true)
+		propose(ctx, "anchor-a", "req-history-d", false)
+		_, err := st.DismissRequirementServes(ctx, taskID("anchor-a"), "req-history-d")
+		requireOK(t, err)
+		propose(ctx, "anchor-b", "req-history-a", true)
+		propose(ctx, "leaf", "req-history-b", true)
+		propose(away, "away-anchor", "req-history-a", true)
+		_, _, err = st.ProposeTaskContext(ctx, core.TaskContextProposalInput{TaskID: taskID("anchor-a"), TargetKind: core.TaskContextProposalSystemDesign, TargetID: "design-history", Source: core.TaskContextProposalPlanning, Justification: "Another target kind."})
+		requireOK(t, err)
+
+		read := func(scope context.Context, names ...string) map[string][]core.RequirementServesLink {
+			t.Helper()
+			ids := make([]string, len(names))
+			for i, name := range names {
+				ids[i] = taskID(name)
+			}
+			links, err := st.ListBlueprintLinks(scope, ids)
+			requireOK(t, err)
+			byTask := map[string][]core.RequirementServesLink{}
+			for _, link := range links {
+				byTask[link.BlueprintTaskID] = append(byTask[link.BlueprintTaskID], link)
+			}
+			return byTask
+		}
+		whole, err := st.ListRequirementServes(ctx)
+		requireOK(t, err)
+		want := map[string][]core.RequirementServesLink{}
+		for _, link := range whole {
+			if link.BlueprintTaskID != taskID("leaf") {
+				want[link.BlueprintTaskID] = append(want[link.BlueprintTaskID], link)
+			}
+		}
+		// The selection repeats an ID and names the other workspace's anchor.
+		got := read(ctx, "anchor-b", "anchor-a", "anchor-b", "away-anchor")
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("links %+v, want %+v", got, want)
+		}
+		states := []string{}
+		for _, link := range got[taskID("anchor-a")] {
+			states = append(states, link.RequirementID+" "+string(link.State))
+		}
+		if want := []string{"req-history-a confirmed", "req-history-b proposed", "req-history-c confirmed", "req-history-d dismissed"}; !slices.Equal(states, want) {
+			t.Fatalf("links of one anchor %v, want %v", states, want)
+		}
+		other := read(away, "anchor-a", "anchor-b", "away-anchor")
+		if len(other) != 1 || len(other[taskID("away-anchor")]) != 1 {
+			t.Fatalf("second workspace links = %+v, want its own link only", other)
+		}
+	})
+
+	t.Run("requirements of one page", func(t *testing.T) {
+		requireOK(t, st.ArchiveRequirement(ctx, "req-history-c", "operator", nil))
+		selection := []string{"req-history-d", "req-history-c", "req-history-away", "req-history-a", "req-history-absent", "req-history-a"}
+		for _, scope := range []struct {
+			ctx  context.Context
+			want []string
+		}{{ctx, []string{"req-history-a", "req-history-d"}}, {away, []string{"req-history-a", "req-history-away"}}} {
+			rows, err := st.ListBlueprintRequirements(scope.ctx, selection)
+			requireOK(t, err)
+			got := make([]string, len(rows))
+			for i, row := range rows {
+				got[i] = row.ID
+				single, err := st.GetRequirement(scope.ctx, row.ID)
+				requireOK(t, err)
+				if !reflect.DeepEqual(row, single) {
+					t.Fatalf("requirement %+v, single read %+v", row, single)
+				}
+			}
+			if !slices.Equal(got, scope.want) {
+				t.Fatalf("requirements %v, want %v", got, scope.want)
+			}
+		}
+	})
+
+	t.Run("sessions of one page", func(t *testing.T) {
+		session := func(scope context.Context, id, task string) {
+			t.Helper()
+			_, err := st.CreatePlanningSession(scope, core.PlanningSession{ID: id, Title: id, Goal: core.PlanningGoalBlueprint})
+			requireOK(t, err)
+			if task != "" {
+				_, err = st.FinalizePlanningSession(scope, store.PlanningFinalizeRequest{SessionID: id, TaskID: taskID(task)})
+				requireOK(t, err)
+			}
+		}
+		session(ctx, "session-history-b", "anchor-a")
+		session(ctx, "session-history-a", "anchor-a")
+		session(ctx, "session-history-c", "anchor-b")
+		session(ctx, "session-history-leaf", "leaf")
+		session(ctx, "session-history-open", "")
+		session(away, "session-history-a", "away-anchor")
+		selection := []string{taskID("anchor-b"), taskID("away-anchor"), taskID("anchor-a"), taskID("anchor-a")}
+		whole, err := st.ListPlanningSessions(ctx)
+		requireOK(t, err)
+		want := slices.DeleteFunc(whole, func(session core.PlanningSession) bool {
+			return !slices.Contains(selection, session.ProducedTaskID)
+		})
+		got, err := st.ListBlueprintSessions(ctx, selection)
+		requireOK(t, err)
+		if len(got) != 3 || !reflect.DeepEqual(got, want) {
+			t.Fatalf("sessions %+v, want %+v", got, want)
+		}
+		other, err := st.ListBlueprintSessions(away, selection)
+		requireOK(t, err)
+		if len(other) != 1 || other[0].ID != "session-history-a" || other[0].ProducedTaskID != taskID("away-anchor") {
+			t.Fatalf("second workspace sessions = %+v, want its own session only", other)
+		}
+	})
+
+	t.Run("empty selection", func(t *testing.T) {
+		for _, ids := range [][]string{nil, {""}} {
+			links, linksErr := st.ListBlueprintLinks(ctx, ids)
+			requirements, requirementsErr := st.ListBlueprintRequirements(ctx, ids)
+			sessions, sessionsErr := st.ListBlueprintSessions(ctx, ids)
+			if err := errors.Join(linksErr, requirementsErr, sessionsErr); err != nil || links == nil || requirements == nil || sessions == nil || len(links)+len(requirements)+len(sessions) != 0 {
+				t.Fatalf("no ID selects links %v, requirements %v, sessions %v, err %v", links, requirements, sessions, err)
+			}
+		}
+	})
+}
+
+// historyLinksArtifactKey is the reader key of one artifact row: its link.
+func historyLinksArtifactKey(row core.Artifact) string {
+	return strings.Join([]string{row.ID, string(row.Role), row.TaskID, row.RequirementID, row.PlanningSessionID}, "|")
+}
+
+// runHistoryLinksArtifacts lists linked, unlinked, and repeatedly linked files.
+func runHistoryLinksArtifacts(t *testing.T, st store.Backend, ctx, away context.Context, at time.Time, taskID func(string) string) {
+	for _, scope := range []context.Context{ctx, away} {
+		_, err := st.CreatePlanningSession(scope, core.PlanningSession{ID: "session-history-files", Title: "Files", Goal: core.PlanningGoalBlueprint})
+		requireOK(t, err)
+	}
+	type stored struct {
+		created time.Time
+		row     core.Artifact
+	}
+	save := func(scope context.Context, content string, created time.Time, links ...core.Artifact) []stored {
+		t.Helper()
+		out := []stored{}
+		for _, link := range links {
+			link.Name, link.ContentType, link.CreatedAt = "file.txt", "text/plain", created
+			row, err := st.CreateArtifact(scope, link, []byte(content))
+			requireOK(t, err)
+			out = append(out, stored{created, row})
+		}
+		return out
+	}
+	owners := func(a, b core.Artifact) int {
+		return cmp.Or(cmp.Compare(a.TaskID, b.TaskID), cmp.Compare(a.RequirementID, b.RequirementID), cmp.Compare(a.PlanningSessionID, b.PlanningSessionID))
+	}
+	keys := func(rows ...[]stored) []string {
+		all := slices.Concat(rows...)
+		// Creation time, ID, role, task, requirement, then session, bytewise.
+		slices.SortFunc(all, func(a, b stored) int {
+			return cmp.Or(a.created.Compare(b.created), cmp.Compare(a.row.ID, b.row.ID), cmp.Compare(a.row.Role, b.row.Role), owners(a.row, b.row))
+		})
+		out := make([]string, len(all))
+		for i, item := range all {
+			out[i] = historyLinksArtifactKey(item.row)
+		}
+		return out
+	}
+	const input, audit = core.ArtifactRoleTaskContext, core.ArtifactRoleGeneratedAudit
+	// One file has six links, stored in the reverse of the served order.
+	shared := []core.Artifact{
+		{Role: input, TaskID: taskID("anchor-b")}, {Role: input, TaskID: taskID("anchor-a")},
+		{Role: input, RequirementID: "req-history-b"}, {Role: input, RequirementID: "req-history-a"},
+		{Role: input, PlanningSessionID: "session-history-files"}, {Role: audit, TaskID: taskID("anchor-b")},
+	}
+	want := keys(
+		save(ctx, "shared", at.Add(time.Minute), shared...),
+		save(ctx, "unlinked", at.Add(time.Minute), core.Artifact{Role: input}),
+		save(ctx, "newest", at.Add(time.Hour), core.Artifact{Role: input, TaskID: taskID("leaf")}),
+		save(ctx, "oldest", at, core.Artifact{Role: input, TaskID: taskID("leaf")}),
+	)
+	awayKeys := keys(
+		save(away, "shared", at.Add(2*time.Minute), core.Artifact{Role: input, TaskID: taskID("away-anchor")}, core.Artifact{Role: input, RequirementID: "req-history-a"}),
+		save(away, "away", at.Add(24*time.Hour), core.Artifact{Role: input}),
+	)
+	corpusWindowRead[core.Artifact]{name: "links", limit: 4, key: historyLinksArtifactKey, want: want, away: awayKeys,
+		page: st.ListArtifactPage,
+		whole: func(ctx context.Context) ([]core.Artifact, error) {
+			rows, err := st.ListArtifacts(ctx)
+			// The unpaged read leaves the order of links that share a role open.
+			slices.SortStableFunc(rows, func(a, b core.Artifact) int {
+				if !a.CreatedAt.Equal(b.CreatedAt) || a.ID != b.ID || a.Role != b.Role {
+					return 0
+				}
+				return owners(a, b)
+			})
+			return rows, err
+		},
+	}.run(t, ctx, away)
+}
+
+// runHistoryLinksCrates lists crates whose dates and names only a bytewise
+// order separates, under each state filter.
+func runHistoryLinksCrates(t *testing.T, x Fixture, away context.Context) {
+	st, ctx := x.Backend, x.Context
+	type stored struct {
+		name, date, id string
+		closed         bool
+	}
+	crate := func(scope context.Context, name, date string, closed bool, requirements ...string) stored {
+		t.Helper()
+		input := store.CrateInput{Name: name, RequirementIDs: requirements}
+		if date != "" {
+			input.TargetDate = crateText(date)
+		}
+		created, err := st.CreateCrate(scope, input)
+		requireOK(t, err)
+		return stored{name, date, created.ID, closed}
+	}
+	// This is the served order, except that the twins are ordered by ID below.
+	home := []stored{
+		crate(ctx, "Shut early", "2026-01-01", true, "req-history-a"),
+		crate(ctx, "Zulu", "2027-01-01", false, "req-history-b", "req-history-a"),
+		crate(ctx, "able", "2027-01-01", false),
+		crate(ctx, "Alpha", "2027-06-01", false, "req-history-c"),
+		crate(ctx, "Bravo", "", false),
+		crate(ctx, "alpha", "", false),
+		crate(ctx, "twin", "", false),
+		crate(ctx, "twin", "", false),
+		crate(ctx, "\u00c9tude", "", true),
+	}
+	if home[6].id > home[7].id {
+		home[6], home[7] = home[7], home[6]
+	}
+	other := []stored{crate(away, "Zulu", "2025-01-01", false, "req-history-a"), crate(away, "alpha", "", true)}
+	for i, row := range slices.Concat(home, other) {
+		scope := x
+		if i >= len(home) {
+			scope.Context = away
+			scope.Workspace, _ = store.WorkspaceFromContext(away)
+		}
+		if i%2 == 0 {
+			crateTask(t, scope, core.TaskQueued, row.id)
+			crateTask(t, scope, core.TaskMerged, row.id)
+		}
+		if i%3 == 0 {
+			_, err := st.RecordCrateBriefing(scope.Context, store.CrateBriefing{CrateID: row.id, Fingerprint: "fp-" + row.id, Headline: "Headline " + row.id, Account: "Account.", Model: "m", GeneratedBy: "user:usr_history"})
+			requireOK(t, err)
+		}
+		if row.closed {
+			closed := store.CrateClosed
+			_, err := st.UpdateCrate(scope.Context, row.id, store.CratePatch{State: &closed})
+			requireOK(t, err)
+		}
+	}
+	for _, state := range []store.CrateState{store.CrateOpen, store.CrateClosed, ""} {
+		selected := func(rows []stored) []string {
+			ids := []string{}
+			for _, row := range rows {
+				if state == "" || row.closed == (state == store.CrateClosed) {
+					ids = append(ids, row.id)
+				}
+			}
+			return ids
+		}
+		query := store.CrateListQuery{State: state}
+		corpusWindowRead[store.CrateListRow]{name: "state=" + string(state), limit: 3, want: selected(home), away: selected(other),
+			key: func(row store.CrateListRow) string { return row.ID },
+			page: func(ctx context.Context, page store.PageQuery) ([]store.CrateListRow, int, error) {
+				return st.ListCrateWithBriefingsPage(ctx, query, page)
+			},
+			whole: func(ctx context.Context) ([]store.CrateListRow, error) {
+				return st.ListCratesWithBriefings(ctx, query)
+			},
+		}.run(t, ctx, away)
+	}
+	rows, _, err := st.ListCrateWithBriefingsPage(ctx, store.CrateListQuery{}, store.PageQuery{Limit: 2})
+	requireOK(t, err)
+	if len(rows) != 2 || rows[0].Briefing == nil || rows[0].Briefing.Headline != "Headline "+home[0].id || rows[1].Briefing != nil ||
+		rows[0].OpenTaskCount != 1 || rows[0].MergedTaskCount != 1 || rows[0].TotalTaskCount != 2 || rows[1].TotalTaskCount != 0 ||
+		!slices.Equal(rows[1].RequirementIDs, []string{"req-history-a", "req-history-b"}) {
+		t.Fatalf("first page %+v lacks its counts, declared list, or headline", rows)
+	}
+}
+
+// HistoryLinksScope is the operator context that SeedHistoryLinks writes with.
+func HistoryLinksScope(t *testing.T, workspace string) context.Context {
+	t.Helper()
+	return store.WithWorkspace(store.WithActor(t.Context(), store.Actor{ID: "operator", Role: core.ActorHuman}), workspace)
+}
+
+// SeedHistoryLinks stores anchors blueprints with one child and an approved
+// plan each, and returns the newest. The newest also has two links, of which
+// one is confirmed, one file, and one planning session. The oldest blueprint, a
+// task with no child, and a second workspace hold the same kinds of rows, which
+// no page of the first anchors reads.
+func SeedHistoryLinks(t *testing.T, st store.Backend, home string, anchors int) string {
+	t.Helper()
+	ctx, away := HistoryLinksScope(t, home), HistoryLinksScope(t, home+"-away")
+	at := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	for _, workspace := range []string{home, home + "-away"} {
+		_, err := st.BootstrapWorkspaceConfig(HistoryLinksScope(t, workspace), &config.Config{Workspace: workspace, Repos: []config.Repo{{Name: "conveyor", Base: "main"}}})
+		requireOK(t, err)
+	}
+	suffix := core.NewTaskID()
+	id := func(name string, n int) string { return fmt.Sprintf("history-%s-%s-%03d", suffix, name, n) }
+	task := func(scope context.Context, id, parent string, n int) error {
+		workspace, _ := store.WorkspaceFromContext(scope)
+		return st.CreateTask(scope, core.Task{ID: id, Workspace: workspace, Repo: "conveyor", BaseBranch: "main", Branch: "conveyor/" + id, Title: id,
+			State: core.TaskQueued, NextStage: core.StageImplement, CreatedAt: at.Add(time.Duration(n) * time.Second), ParentTaskID: parent})
+	}
+	blueprint := func(scope context.Context, name string, n int) error {
+		if err := task(scope, id(name, n), "", n); err != nil {
+			return err
+		}
+		if err := task(scope, id(name+"-child", n), id(name, n), n); err != nil {
+			return err
+		}
+		plan, err := st.CreateSpecVersion(scope, core.SpecVersion{TaskID: id(name, n), Content: "# Plan", Acceptance: json.RawMessage(`[]`), Decomposition: json.RawMessage(`[]`)})
+		if err != nil {
+			return err
+		}
+		return st.ApproveSpecVersion(scope, id(name, n), plan.Version)
+	}
+	// Four writers keep the seed short. Each writes its own tasks.
+	failures := make(chan error, 4)
+	for writer := range cap(failures) {
+		go func() {
+			var err error
+			for n := writer + 1; n <= anchors && err == nil; n += cap(failures) {
+				err = blueprint(ctx, "anchor", n)
+			}
+			failures <- err
+		}()
+	}
+	for range cap(failures) {
+		requireOK(t, <-failures)
+	}
+	requireOK(t, blueprint(away, "away", 1))
+	requireOK(t, task(ctx, id("leaf", 1), "", anchors+1))
+	for _, scope := range []context.Context{ctx, away} {
+		for _, requirement := range []string{"req-history-1", "req-history-2", "req-history-3"} {
+			_, version, err := st.CreateRequirement(scope, core.Requirement{ID: requirement, Slug: requirement, Title: requirement}, core.RequirementVersion{Content: "# " + requirement, Statements: []core.RequirementStatement{{ID: "REQ-1", Statement: "Bound the read."}}, Origin: core.RequirementOriginOperator})
+			requireOK(t, err)
+			_, _, err = st.ConfirmRequirementVersion(scope, requirement, version.Version)
+			requireOK(t, err)
+		}
+	}
+	for _, owner := range []struct {
+		scope context.Context
+		task  string
+	}{{ctx, id("anchor", anchors)}, {ctx, id("anchor", 1)}, {ctx, id("leaf", 1)}, {away, id("away", 1)}} {
+		for _, requirement := range []string{"req-history-1", "req-history-2"} {
+			_, err := st.ProposeRequirementServes(owner.scope, owner.task, requirement, core.RequirementServesPlanning, requirement == "req-history-1")
+			requireOK(t, err)
+		}
+		_, err := st.CreateArtifact(owner.scope, core.Artifact{Name: "file.txt", ContentType: "text/plain", TaskID: owner.task, CreatedAt: at}, []byte(owner.task))
+		requireOK(t, err)
+		session := "session-" + owner.task
+		_, err = st.CreatePlanningSession(owner.scope, core.PlanningSession{ID: session, Title: session, Goal: core.PlanningGoalBlueprint})
+		requireOK(t, err)
+		_, err = st.FinalizePlanningSession(owner.scope, store.PlanningFinalizeRequest{SessionID: session, TaskID: owner.task})
+		requireOK(t, err)
+	}
+	// A second link of one file makes four artifact rows.
+	_, err := st.CreateArtifact(ctx, core.Artifact{Name: "file.txt", ContentType: "text/plain", RequirementID: "req-history-1", CreatedAt: at}, []byte(id("leaf", 1)))
+	requireOK(t, err)
+	for n, scope := range []context.Context{ctx, ctx, ctx, away} {
+		crate, err := st.CreateCrate(scope, store.CrateInput{Name: fmt.Sprintf("Crate %d", n), RequirementIDs: []string{"req-history-1"}})
+		requireOK(t, err)
+		_, err = st.RecordCrateBriefing(scope, store.CrateBriefing{CrateID: crate.ID, Fingerprint: "fp", Headline: "Headline.", Account: "Account.", Model: "m", GeneratedBy: "user:usr_history"})
+		requireOK(t, err)
+	}
+	return id("anchor", anchors)
+}

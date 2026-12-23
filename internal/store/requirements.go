@@ -669,6 +669,54 @@ func (m *memory) ListRequirementServes(ctx context.Context) ([]core.RequirementS
 	return links, nil
 }
 
+// The three joined reads of a blueprint page. Each selects by the page's IDs
+// under one read lock and copies only what it selects.
+func (m *memory) ListBlueprintLinks(ctx context.Context, taskIDs []string) ([]core.RequirementServesLink, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	workspace, tasks := workspaceOrDefault(ctx, ""), HistoryLinksIDs(taskIDs)
+	links := []core.RequirementServesLink{}
+	for _, proposal := range m.taskContextProposals {
+		if _, named := slices.BinarySearch(tasks, proposal.TaskID); named && proposal.Workspace == workspace && proposal.TargetKind == core.TaskContextProposalRequirement {
+			links = append(links, requirementServesFromProposal(proposal))
+		}
+	}
+	slices.SortFunc(links, func(a, b core.RequirementServesLink) int {
+		return cmp.Or(cmp.Compare(a.BlueprintTaskID, b.BlueprintTaskID), cmp.Compare(a.RequirementID, b.RequirementID))
+	})
+	return links, nil
+}
+
+func (m *memory) ListBlueprintRequirements(ctx context.Context, requirementIDs []string) ([]core.Requirement, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	workspace := workspaceOrDefault(ctx, "")
+	out := []core.Requirement{}
+	for _, id := range HistoryLinksIDs(requirementIDs) {
+		if requirement, ok := m.requirements[memoryScopedKey{workspace: workspace, id: id}]; ok && !requirement.Archived {
+			requirement.SupersededBy = append([]string(nil), requirement.SupersededBy...)
+			out = append(out, requirement)
+		}
+	}
+	return out, nil
+}
+
+func (m *memory) ListBlueprintSessions(ctx context.Context, taskIDs []string) ([]core.PlanningSession, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	workspace, tasks := workspaceOrDefault(ctx, ""), HistoryLinksIDs(taskIDs)
+	out := []core.PlanningSession{}
+	for key, session := range m.planningSessions {
+		if _, named := slices.BinarySearch(tasks, session.ProducedTaskID); named && key.workspace == workspace {
+			out = append(out, clonePlanningSession(session))
+		}
+	}
+	slices.SortFunc(out, func(a, b core.PlanningSession) int {
+		return cmp.Or(b.UpdatedAt.Compare(a.UpdatedAt), cmp.Compare(a.ID, b.ID))
+	})
+	return out, nil
+}
+
 func requirementServesFromProposal(proposal core.TaskContextProposal) core.RequirementServesLink {
 	return core.RequirementServesLink{BlueprintTaskID: proposal.TaskID, RequirementID: proposal.TargetID,
 		State: core.RequirementServesState(proposal.State), Source: core.RequirementServesSource(proposal.Source),

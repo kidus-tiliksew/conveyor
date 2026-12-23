@@ -207,6 +207,32 @@ func (m *memory) ListCratesWithBriefings(ctx context.Context, query CrateListQue
 	return CrateListRows(crates, summaries), nil
 }
 
+// ListCrateWithBriefingsPage implements CrateStore. It orders the selected
+// crates first and counts the members of the page's crates only.
+func (m *memory) ListCrateWithBriefingsPage(ctx context.Context, query CrateListQuery, page PageQuery) ([]CrateListRow, int, error) {
+	if err := page.Validate(); err != nil {
+		return nil, 0, err
+	}
+	workspace := workspaceOrDefault(ctx, "")
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	selected := []Crate{}
+	for key, crate := range m.crates {
+		if key.workspace == workspace && CrateListMatches(query, crate.State) {
+			selected = append(selected, crate)
+		}
+	}
+	window, total := memoryWindow(page, selected, compareCrates)
+	summaries := map[string]CrateBriefingSummary{}
+	for i, crate := range window {
+		window[i] = m.crateWithCountsLocked(crate)
+		if briefing, ok := m.crateBriefings[memoryScopedKey{workspace: workspace, id: crate.ID}]; ok {
+			summaries[crate.ID] = CrateBriefingSummary{Headline: briefing.Headline, GeneratedAt: briefing.GeneratedAt}
+		}
+	}
+	return CrateListRows(window, summaries), total, nil
+}
+
 // CrateNames implements CrateStore.
 func (m *memory) CrateNames(ctx context.Context, ids []string) (map[string]string, error) {
 	workspace := workspaceOrDefault(ctx, "")
