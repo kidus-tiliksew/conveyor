@@ -11,6 +11,7 @@ import (
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/riskpolicy"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/store/storetest"
 	"github.com/kidus-tiliksew/conveyor/internal/taskops"
@@ -591,42 +592,162 @@ func TestReadMergeReadinessMergedPRAtOtherHeadRecordsDriftNoRefresh(t *testing.T
 	})
 }
 
+// A readiness read at the merge gate answers what GitHub reports at the
+// reviewed head, or UNKNOWN while a conflict fix is active, and changes
+// nothing (DEC-271; component-submission-merge rule 7).
 func TestReadMergeReadinessAwaitingGateIsReadOnlyWhenUnmerged(t *testing.T) {
-	for _, pr := range []githubtrigger.PullRequest{
-		{Number: 71, State: "open", Mergeable: "CONFLICTING", HeadSHA: "other-head"},
-		{Number: 72, State: "open", Mergeable: "MERGEABLE", HeadSHA: "other-head"},
+	for _, tc := range []struct {
+		name, label, want string
+		pr                githubtrigger.PullRequest
+		activeFix         bool
+	}{
+		// A head other than the reviewed head is STALE before any
+		// mergeability answer (DEC-271).
+		{name: "CONFLICTING", want: "STALE", pr: githubtrigger.PullRequest{Number: 71, State: "open", Mergeable: "CONFLICTING", HeadSHA: "other-head"}},
+		{name: "MERGEABLE", want: "STALE", pr: githubtrigger.PullRequest{Number: 72, State: "open", Mergeable: "MERGEABLE", HeadSHA: "other-head"}},
+		{name: "reviewed-MERGEABLE", want: "MERGEABLE", pr: githubtrigger.PullRequest{Number: 73, State: "open", Mergeable: "MERGEABLE", HeadSHA: "reviewed-head"}},
+		{name: "reviewed-CONFLICTING", want: "CONFLICTING", pr: githubtrigger.PullRequest{Number: 74, State: "open", Mergeable: "CONFLICTING", HeadSHA: "reviewed-head"}},
+		{name: "reviewed-empty", want: "UNKNOWN", pr: githubtrigger.PullRequest{Number: 75, State: "open", HeadSHA: "reviewed-head"}},
+		{name: "reviewed-MERGEABLE-active-fix", label: "active fix", want: "UNKNOWN", activeFix: true, pr: githubtrigger.PullRequest{Number: 76, State: "open", Mergeable: "MERGEABLE", HeadSHA: "reviewed-head"}},
 	} {
-		t.Run(pr.Mergeable, func(t *testing.T) {
+		label := tc.label
+		if label == "" {
+			label = tc.name
+		}
+		t.Run(tc.name, func(t *testing.T) {
 			ctx := forgeReconcileCtx()
 			st := store.NewMemory()
-			task := enterMergeGate(t, st, ctx, "readonly-"+pr.Mergeable, "reviewed-head", "", true)
+			task := enterMergeGate(t, st, ctx, "readonly-"+tc.name, "reviewed-head", "", true)
+			wantOrders := 0
+			if tc.activeFix {
+				wantOrders = 1
+				job := core.Job{ID: task.ID + "-fix", TaskID: task.ID, Stage: core.StageImplement, State: core.JobPending}
+				if err := st.CreateJob(ctx, job); err != nil {
+					t.Fatal(err)
+				}
+				if err := storetest.For(st).CreateWorkOrder(ctx, core.WorkOrder{ID: job.ID, JobID: job.ID, TaskID: task.ID, Stage: core.StageImplement, State: core.WorkOrderQueued, ReasonCode: "merge-conflict"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := gateProofRead(t, st, ctx, task.ID)
+			if len(before.Orders) != wantOrders {
+				t.Fatalf("orders before the read=%+v, want %d", before.Orders, wantOrders)
+			}
+			if tc.activeFix {
+				if fix := before.Orders[0]; fix.ID != task.ID+"-fix" || fix.Stage != core.StageImplement || fix.State != core.WorkOrderQueued || fix.ReasonCode != "merge-conflict" {
+					t.Fatalf("active fix order=%+v", fix)
+				}
+			}
 			d := newForgeDispatcher(st)
-			d.ViewPullRequest = func(context.Context, string, string) (githubtrigger.PullRequest, error) { return pr, nil }
+			type pullRead struct {
+				repo, branch string
+				pr           githubtrigger.PullRequest
+			}
+			var reads []pullRead
+			d.ViewPullRequest = func(_ context.Context, repo, branch string) (githubtrigger.PullRequest, error) {
+				reads = append(reads, pullRead{repo, branch, tc.pr})
+				return tc.pr, nil
+			}
 			forbidMergeCalls(t, d)
 			readiness, err := d.ReadMergeReadiness(ctx, task)
 			if err != nil {
 				t.Fatal(err)
 			}
-			// A head other than the reviewed head is STALE before any
-			// mergeability answer (DEC-64(3)).
-			if readiness.State != "STALE" {
-				t.Fatalf("readiness=%+v", readiness)
+			if len(reads) != 1 || reads[0].repo != "acme/app" || reads[0].branch != task.Branch || reads[0].pr.HeadSHA != tc.pr.HeadSHA || reads[0].pr.Mergeable != tc.pr.Mergeable || readiness.HeadSHA != tc.pr.HeadSHA {
+				t.Fatalf("%s: pull request reads=%+v readiness=%+v, want one read of %s at %s answering %q", label, reads, readiness, task.Branch, tc.pr.HeadSHA, tc.pr.Mergeable)
+			}
+			if readiness.State != tc.want {
+				t.Fatalf("%s: want %s, got readiness=%+v", label, tc.want, readiness)
 			}
 			current, err := st.GetTask(ctx, task.ID)
 			if err != nil || current.State != core.TaskAwaiting || current.GateKind != core.GateKindMergeApproval || current.ApprovalStale {
-				t.Fatalf("task=%+v err=%v", current, err)
+				t.Fatalf("read left merge gate: want awaiting at merge_approval and not stale, got task=%+v err=%v", current, err)
 			}
 			for _, kind := range []string{"approval.bound", "merge.blocked", "merge.failed", "merge.reconciled"} {
-				if count, _ := st.CountEvents(ctx, task.ID, kind); count != 0 {
-					t.Fatalf("%s events=%d", kind, count)
+				if count := gateProofCount(t, st, ctx, task.ID, kind); count != 0 {
+					t.Fatalf("%s events=%d, want 0", kind, count)
 				}
 			}
-			orders, err := st.ListTaskWorkOrders(ctx, task.ID)
-			if err != nil || len(orders) != 0 {
-				t.Fatalf("orders=%+v err=%v", orders, err)
+			after := gateProofRead(t, st, ctx, task.ID)
+			if len(after.Orders) != wantOrders {
+				t.Fatalf("orders=%+v, want %d", after.Orders, wantOrders)
+			}
+			if !gateProofSame(before.Orders, after.Orders, before.OrdersText, after.OrdersText) {
+				t.Fatalf("fix order list changed: got %s, want %s", after.OrdersText, before.OrdersText)
+			}
+			if !gateProofSame(before.Task, after.Task, before.TaskText, after.TaskText) {
+				t.Fatalf("stored task changed: got %s, want %s", after.TaskText, before.TaskText)
+			}
+			if len(after.Approvals) != 0 || !gateProofSame(before.Approvals, after.Approvals, before.ApprovalsText, after.ApprovalsText) {
+				t.Fatalf("approvals changed: got %s, want %s", after.ApprovalsText, before.ApprovalsText)
+			}
+			if stale := gateProofCount(t, st, ctx, task.ID, "approval.stale"); stale != 0 || after.commands(t, core.TaskRefreshReview) != 0 {
+				t.Fatalf("approval.stale events=%d refresh.review commands=%d, want 0 of each", stale, after.commands(t, core.TaskRefreshReview))
 			}
 		})
 	}
+
+	// Each control records what the rows above require to be absent, so the
+	// same readers are seen to report it.
+	t.Run("control moved-head act", func(t *testing.T) {
+		ctx, st, task, d, _ := gateRefreshFixture(t, "readonly-control-moved")
+		before := gateProofRead(t, st, ctx, task.ID)
+		var notReady *ErrGateMergeNotReady
+		if _, err := d.MergeAtGate(ctx, task, gateOperator); !errors.As(err, &notReady) || notReady.Refresh != GateRefreshStarted {
+			t.Fatalf("err=%v, want a started refresh", err)
+		}
+		after := gateProofRead(t, st, ctx, task.ID)
+		if stale := gateProofCount(t, st, ctx, task.ID, "approval.stale"); stale != 1 || after.commands(t, core.TaskRefreshReview) != 1 || !after.Task.ApprovalStale || after.Task.State != core.TaskQueued ||
+			gateProofSame(before.Task, after.Task, before.TaskText, after.TaskText) || gateProofSame(before.Orders, after.Orders, before.OrdersText, after.OrdersText) {
+			t.Fatalf("approval.stale=%d refresh.review=%d task=%s orders=%s, want one of each, a stale queued task, and a new order", stale, after.commands(t, core.TaskRefreshReview), after.TaskText, after.OrdersText)
+		}
+	})
+	t.Run("control successful act", func(t *testing.T) {
+		ctx, st, task, d, _ := gateMergeFixture(t, "readonly-control-merged")
+		if _, err := d.MergeAtGate(ctx, task, gateOperator); err != nil {
+			t.Fatal(err)
+		}
+		if bound := gateProofCount(t, st, ctx, task.ID, "approval.bound"); bound != 1 {
+			t.Fatalf("approval.bound events=%d, want 1", bound)
+		}
+	})
+	t.Run("control failed request", func(t *testing.T) {
+		ctx, st, task, d, forge := gateMergeFixture(t, "readonly-control-failed")
+		forge.answer = func(*githubtrigger.PullRequest) error { return errors.New("connection reset") }
+		if _, err := d.MergeAtGate(ctx, task, gateOperator); !errors.Is(err, ErrGateMergeUnconfirmed) {
+			t.Fatalf("err=%v", err)
+		}
+		if failed := gateProofCount(t, st, ctx, task.ID, "merge.failed"); failed != 1 {
+			t.Fatalf("merge.failed events=%d, want 1", failed)
+		}
+	})
+	t.Run("control merge outside Conveyor", func(t *testing.T) {
+		ctx, st, task, d, forge := gateMergeFixture(t, "readonly-control-outside")
+		observeOutside(t, ctx, d, forge, task.ID)
+		if reconciled := gateProofCount(t, st, ctx, task.ID, "merge.reconciled"); reconciled != 1 {
+			t.Fatalf("merge.reconciled events=%d, want 1", reconciled)
+		}
+	})
+	t.Run("control seeded block", func(t *testing.T) {
+		ctx, st, task, _, _ := gateMergeFixture(t, "readonly-control-blocked")
+		if err := st.AppendEvent(ctx, core.Event{TaskID: task.ID, Kind: "merge.blocked", Payload: core.JSONPayload(map[string]any{"reason_code": "merge-conflict"})}); err != nil {
+			t.Fatal(err)
+		}
+		if blocked := gateProofCount(t, st, ctx, task.ID, "merge.blocked"); blocked != 1 {
+			t.Fatalf("merge.blocked events=%d, want 1", blocked)
+		}
+	})
+	t.Run("control enforcing act", func(t *testing.T) {
+		ctx, st, task, d, _ := riskGateFixture(t, "readonly-control-approval", riskMergeCase{riskpolicy.ModeEnforce, riskpolicy.TierMedium, 0})
+		before := gateProofRead(t, st, ctx, task.ID)
+		if _, err := d.MergeAtGate(ctx, task, gateOperator); err != nil {
+			t.Fatal(err)
+		}
+		after := gateProofRead(t, st, ctx, task.ID)
+		if len(before.Approvals) != 0 || len(after.Approvals) != 1 || after.Approvals[0].UserID != "usr-approver" || gateProofSame(before.Approvals, after.Approvals, before.ApprovalsText, after.ApprovalsText) {
+			t.Fatalf("approvals=%s then %s, want none then one by usr-approver", before.ApprovalsText, after.ApprovalsText)
+		}
+	})
 }
 
 func TestReconcileMergeReadinessSkipsNonMergeAwaitingGates(t *testing.T) {

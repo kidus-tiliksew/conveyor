@@ -3,13 +3,16 @@ package storetest
 import (
 	"encoding/json"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/queue"
 	"github.com/kidus-tiliksew/conveyor/internal/queue/logqueue"
+	"github.com/kidus-tiliksew/conveyor/internal/riskpolicy"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/taskops"
 )
@@ -409,4 +412,146 @@ func runGateRefresh(t *testing.T, x Fixture) {
 			t.Fatalf("orders=%d err=%v, want only the first round", len(orders), err)
 		}
 	})
+}
+
+// gateProofState is what one task has recorded. Text is its JSON, taken at the
+// read, so a later change through a value that the read shares with the store
+// still shows.
+type gateProofState struct {
+	Task          core.Task
+	Interventions []core.Intervention
+	Events        []core.Event
+	Approvals     []core.TaskApproval
+	Text          string
+}
+
+func gateProofRead(t *testing.T, x Fixture, id string) gateProofState {
+	t.Helper()
+	var state gateProofState
+	var err error
+	state.Task, err = x.Backend.GetTask(x.Context, id)
+	requireOK(t, err)
+	state.Interventions, err = x.Backend.ListInterventions(x.Context, id)
+	requireOK(t, err)
+	state.Events, err = x.Backend.ListEvents(x.Context, id)
+	requireOK(t, err)
+	state.Approvals, err = x.Backend.ListTaskApprovals(x.Context, id)
+	requireOK(t, err)
+	raw, err := json.Marshal([]any{state.Task, state.Interventions, state.Events, state.Approvals})
+	requireOK(t, err)
+	state.Text = string(raw)
+	return state
+}
+
+// payloads returns the decoded payloads of the events of kind, in order.
+func (s gateProofState) payloads(t *testing.T, kind string) []map[string]any {
+	t.Helper()
+	var out []map[string]any
+	for _, event := range s.Events {
+		if event.Kind == kind {
+			payload := map[string]any{}
+			requireOK(t, json.Unmarshal(event.Payload, &payload))
+			out = append(out, payload)
+		}
+	}
+	return out
+}
+
+// runGateProofAtomic is the shared contract of the confirmed merge at the
+// merge_approval gate (DEC-271): the operator's intervention, the bound head
+// with its event, the confirmation event, and the merged state commit
+// together. When the confirmation event cannot be written, none of them
+// commit and the task stays at the gate.
+func runGateProofAtomic(t *testing.T, x Fixture) {
+	const head = "gate-proof-head"
+	actor := core.Actor{ID: store.UserActorID("usr-gate-proof"), Role: core.ActorUser}
+	x.Context = store.WithActor(x.Context, actor)
+	plane := taskops.New(x.Backend)
+	gate := func(t *testing.T, edit func(*core.Task)) gateProofState {
+		t.Helper()
+		task := lifecycleRulesTask(t, x, func(task *core.Task) {
+			task.ReviewedHeadSHA, task.MergeApproval, task.PolicyVersion = head, true, 1
+			if edit != nil {
+				edit(task)
+			}
+		})
+		lifecycleRulesPerform(t, x, task.ID, taskops.Command{Kind: core.TaskGateMerge, RecoveryStage: core.StageImplement, ProjectStages: true})
+		state := gateProofRead(t, x, task.ID)
+		if state.Task.State != core.TaskAwaiting || state.Task.GateKind != core.GateKindMergeApproval || state.Task.ReviewedHeadSHA != head || state.Task.ApprovedHeadSHA != "" ||
+			len(state.Interventions) != 0 || len(state.Approvals) != 0 {
+			t.Fatalf("gate state=%s, want a fresh merge gate at %s", state.Text, head)
+		}
+		return state
+	}
+	merge := func(id, confirmationActor string, final *core.TaskApproval) (core.Task, error) {
+		return plane.MergeAtGateWithApproval(x.Context, core.Intervention{TaskID: id, Action: core.InterventionApprove, ReasonCode: "merge-at-gate"}, head,
+			core.Event{TaskID: id, Kind: "merge.confirmed", ActorID: confirmationActor, ActorRole: actor.Role, Payload: core.JSONPayload(map[string]any{"head_sha": head})}, final)
+	}
+
+	merged := gate(t, nil)
+	out, err := merge(merged.Task.ID, actor.ID, nil)
+	requireOK(t, err)
+	after := gateProofRead(t, x, merged.Task.ID)
+	if len(after.Interventions) != 1 || after.Interventions[0].Action != core.InterventionApprove || after.Interventions[0].ActorID != actor.ID || after.Interventions[0].ReasonCode != "merge-at-gate" {
+		t.Fatalf("want merge-at-gate intervention by %s, got %+v", actor.ID, after.Interventions)
+	}
+	if after.Task.ApprovedHeadSHA != head {
+		t.Fatalf("approved head: want H %q, got %q", head, after.Task.ApprovedHeadSHA)
+	}
+	if bound := after.payloads(t, "approval.bound"); len(bound) != 1 || bound[0]["approved_head"] != head {
+		t.Fatalf("want one approval.bound at %s, got %v", head, bound)
+	}
+	if confirmed := after.payloads(t, "merge.confirmed"); len(confirmed) != 1 || confirmed[0]["head_sha"] != head {
+		t.Fatalf("want one merge.confirmed at %s, got %v", head, confirmed)
+	}
+	if after.Task.State != core.TaskMerged || out.State != core.TaskMerged {
+		t.Fatalf("want merged state, got stored %s and returned %s", after.Task.State, out.State)
+	}
+	var order []string
+	for _, event := range after.Events[len(merged.Events):] {
+		switch event.Kind {
+		case "intervention.approve", "approval.bound", "merge.confirmed", "task.state_changed":
+			order = append(order, event.Kind)
+		}
+	}
+	if want := []string{"intervention.approve", "approval.bound", "merge.confirmed", "task.state_changed"}; !reflect.DeepEqual(order, want) {
+		t.Fatalf("event order=%v, want %v", order, want)
+	}
+	if len(after.Approvals) != 0 {
+		t.Fatalf("approvals=%+v, want none without a final approval", after.Approvals)
+	}
+
+	// Only the confirmation's actor differs. SQL stores refuse it at the event
+	// write, after the intervention and the bound head are written.
+	before := gate(t, nil)
+	if _, err = merge(before.Task.ID, actor.ID+"\x00", nil); err == nil {
+		t.Fatal("a confirmation actor with a NUL byte was accepted")
+	}
+	refused := gateProofRead(t, x, before.Task.ID)
+	if refused.Task.State != core.TaskAwaiting || refused.Task.GateKind != core.GateKindMergeApproval {
+		t.Fatalf("refusal left state=%s gate=%s, want awaiting merge approval", refused.Task.State, refused.Task.GateKind)
+	}
+	if len(refused.Interventions) != 0 {
+		t.Fatalf("refusal left an intervention: got %+v, want none", refused.Interventions)
+	}
+	if bound, confirmed := refused.payloads(t, "approval.bound"), refused.payloads(t, "merge.confirmed"); len(bound) != 0 || len(confirmed) != 0 {
+		t.Fatalf("refusal left approval.bound=%v merge.confirmed=%v, want none", bound, confirmed)
+	}
+	if refused.Task.ReviewedHeadSHA != head || refused.Task.ApprovedHeadSHA != "" {
+		t.Fatalf("refusal left reviewed head %q and approved head %q, want %q and none", refused.Task.ReviewedHeadSHA, refused.Task.ApprovedHeadSHA, head)
+	}
+	if !reflect.DeepEqual(refused, before) {
+		t.Fatalf("refusal changed the task: got %s, want %s", refused.Text, before.Text)
+	}
+
+	// A merge that carries a final approval records one, so the approval reads
+	// above do report a recorded approval.
+	control := gate(t, func(task *core.Task) {
+		task.SetupContract = config.PolicyContract{Risk: &riskpolicy.Policy{Mode: riskpolicy.ModeEnforce, Tiers: riskpolicy.DefaultTable()}}
+	})
+	_, err = merge(control.Task.ID, actor.ID, &core.TaskApproval{TaskID: control.Task.ID, Kind: core.TaskApprovalPerson, HeadSHA: head, ReviewRound: 1, UserID: "usr-gate-proof", Source: "merge"})
+	requireOK(t, err)
+	if recorded := gateProofRead(t, x, control.Task.ID).Approvals; len(recorded) != 1 || recorded[0].UserID != "usr-gate-proof" || recorded[0].HeadSHA != head {
+		t.Fatalf("final approvals=%+v, want one by usr-gate-proof at %s", recorded, head)
+	}
 }
