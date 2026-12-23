@@ -1264,6 +1264,220 @@ test('a failed first read offers Retry, which loads the map', async ({ page }) =
   await expect(group(page, 'req-alpha')).toBeVisible()
 })
 
+// A map that leaves older finished tasks out: 101 finished tasks of 340 in all
+// repositories, and 100 of 120 in web. The finished task f3 depends on an old
+// merged task the read left out, which it serves as a hidden dependency.
+const omittingServer: MapServer = (read) => {
+  const map = serveTasks(openTasks, read)
+  if (!read.includeFinished) return map
+  const web = read.repositories.includes('web')
+  const recent = Array.from({ length: web ? 100 : 97 }, (_, index) =>
+    task(`r${index}`, `Recent finished task ${index}`, finished, { state: 'merged', repo: web ? 'web' : 'conveyor' }),
+  )
+  if (web) return { ...map, tasks: [...map.tasks, ...recent], finished_task_count: 120, finished_tasks_omitted: true }
+  const source = task('f3', 'Extend the first alpha slice', finished, { state: 'merged', depends: ['old1'] })
+  return {
+    ...map,
+    tasks: [...map.tasks, source, ...recent],
+    hidden_dependencies: [{ id: 'old1', title: 'Draft the alpha idea', state: 'merged', label: 'Merged' }],
+    finished_task_count: 340,
+    finished_tasks_omitted: true,
+  }
+}
+
+// Holds every map read while `hold` is set, and counts the ones that wait, so
+// a test looks at the page while a read is known to be on its way.
+async function holdMapReads(page: Page) {
+  const waiting: Array<() => void> = []
+  const control = {
+    hold: false,
+    waiting: () => waiting.length,
+    release: () => {
+      control.hold = false
+      for (const resume of waiting.splice(0)) resume()
+    },
+  }
+  await page.route('**/v1/task-map**', async (route) => {
+    if (control.hold) await new Promise<void>((resume) => waiting.push(resume))
+    // A read the page gave up while it waited has nobody to answer.
+    await route.fallback().catch(() => undefined)
+  })
+  return control
+}
+
+test('Finished reports omitted tasks and keeps their labels', async ({ page }) => {
+  test.setTimeout(60_000)
+  let server = omittingServer
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await mockMap(page, (read) => server(read))
+  await page.route('**/v1/workspaces', (route) =>
+    route.fulfill({
+      json: [
+        { id: 'demo', name: 'Demo' },
+        { id: 'other', name: 'Other' },
+      ],
+    }),
+  )
+  // The other workspace holds finished work alone, so its map is empty.
+  await page.route('**/v1/task-map?*workspace_id=other*', (route) => {
+    const includeFinished = new URL(route.request().url()).searchParams.get('include_finished') === 'true'
+    const tasks = Array.from({ length: 100 }, (_, index) =>
+      task(`x${index}`, `Other finished task ${index}`, finished, { state: 'closed' }),
+    )
+    const empty = { tasks: [], requirements: [], hidden_dependencies: [], ...servedWords }
+    return route.fulfill({
+      json: includeFinished ? { ...empty, tasks, finished_task_count: 150, finished_tasks_omitted: true } : empty,
+    })
+  })
+  const failures = await failMapReads(page)
+  const reads = await holdMapReads(page)
+  const note = page.getByTestId('board-toolbar').getByRole('status')
+  const omitted = (shown: number, total: number) =>
+    `Showing ${shown} of ${total} finished tasks. Some older finished tasks are not shown.`
+  const toggle = page.getByRole('button', { name: 'Finished', exact: true })
+  const repository = page.getByRole('combobox', { name: 'Repository' })
+  const find = async (id: string) => {
+    const box = page.getByRole('textbox', { name: 'Find a task' })
+    await box.fill(id)
+    await box.press('Enter')
+    await expect(page).toHaveURL(new RegExp(`focus=${id}`))
+  }
+  const pendingRead = () => expect.poll(reads.waiting).toBeGreaterThan(0)
+
+  await test.step('the note counts the tasks the read returned, and the left-out one is a stub', async () => {
+    await page.goto('/?view=map&arrangement=dependencies')
+    await expect(node(page, 'a1')).toHaveCount(1)
+    await expect(note).toBeEmpty()
+    // The first Finished read still shows the previous answer.
+    reads.hold = true
+    await toggle.click()
+    await pendingRead()
+    await expect(node(page, 'a1')).toHaveCount(1)
+    await expect(note).toBeEmpty()
+    reads.release()
+    await expect(note).toHaveText(omitted(101, 340))
+    await expect(edge(page, 'old1->f3')).toHaveCount(1)
+    await find('old1')
+    await zoomToCards(page)
+    await expect(node(page, 'old1')).toBeVisible()
+    await expect(node(page, 'old1')).toContainText('Draft the alpha idea')
+    await expect(node(page, 'old1')).toContainText('Merged')
+  })
+
+  await test.step('the note stays inside the toolbar at both widths, and the view switch stays on screen', async () => {
+    for (const width of [375, 1440]) {
+      await page.setViewportSize({ width, height: 900 })
+      await expect(note).toHaveText(omitted(101, 340))
+      const toolbar = await page.getByTestId('board-toolbar').boundingBox()
+      const text = await note.boundingBox()
+      const finishedButton = await toggle.boundingBox()
+      const mapSwitch = await page.getByRole('button', { name: 'Graph', exact: true }).boundingBox()
+      if (!toolbar || !text || !finishedButton || !mapSwitch) throw new Error(`no toolbar at ${width}`)
+      for (const [name, box] of Object.entries({ text, finishedButton, mapSwitch })) {
+        expect(box.x, `${name} left at ${width}`).toBeGreaterThanOrEqual(0)
+        expect(box.x + box.width, `${name} right at ${width}`).toBeLessThanOrEqual(width)
+        expect(box.y + box.height, `${name} bottom at ${width}`).toBeLessThanOrEqual(toolbar.y + toolbar.height + 1)
+      }
+      const overflow = await note.evaluate((element) => element.scrollWidth - element.clientWidth)
+      expect(overflow, `note overflow at ${width}`).toBeLessThanOrEqual(0)
+      // Beside the button on a desktop, and below it on a phone.
+      if (width === 1440) expect(text.x).toBeGreaterThanOrEqual(finishedButton.x + finishedButton.width)
+      else expect(text.y).toBeGreaterThanOrEqual(finishedButton.y + finishedButton.height)
+      if (process.env.CONVEYOR_SCREENSHOT_DIR) {
+        // Selecting the stub again brings it back into the resized canvas.
+        await find('f3')
+        await find('old1')
+        await waitForCamera(node(page, 'old1'))
+        await expect(node(page, 'old1')).toBeInViewport({ ratio: 1 })
+        await page.screenshot({ path: `${process.env.CONVEYOR_SCREENSHOT_DIR}/finished-note-${width}.png` })
+      }
+    }
+  })
+
+  await test.step('a refresh of the same map keeps the note while it runs and when it fails', async () => {
+    server = (read) => ({
+      ...omittingServer(read),
+      ...(read.repositories.length === 0 && { finished_task_count: 341 }),
+    })
+    reads.hold = true
+    await refreshMap(page)
+    await pendingRead()
+    await expect(note).toHaveText(omitted(101, 340))
+    reads.release()
+    await expect(note).toHaveText(omitted(101, 341))
+    failures.failing = true
+    await refreshMap(page)
+    const notice = page.getByRole('status').filter({ hasText: 'Could not refresh the map' })
+    await expect(notice).toBeVisible()
+    await expect(note).toHaveText(omitted(101, 341))
+    failures.failing = false
+    await notice.getByRole('button', { name: 'Retry' }).click()
+    await expect(notice).toHaveCount(0)
+    await expect(note).toHaveText(omitted(101, 341))
+  })
+
+  await test.step('another repository starts without the old numbers, and a loaded one has its own', async () => {
+    reads.hold = true
+    await repository.selectOption('web')
+    await pendingRead()
+    await expect(note).toBeEmpty()
+    reads.release()
+    await expect(note).toHaveText(omitted(100, 120))
+    // The first map is still cached, so its note shows with every read held.
+    reads.hold = true
+    await repository.selectOption('')
+    await expect(note).toHaveText(omitted(101, 341))
+    reads.release()
+  })
+
+  await test.step('a map that leaves nothing out, or does not say, has no note', async () => {
+    for (const flag of [false, undefined]) {
+      server = (read) => ({ ...defaultServer(read), finished_task_count: 3, finished_tasks_omitted: flag })
+      await refreshMap(page)
+      await expect(note).toBeEmpty()
+      await expect(node(page, 'f3')).toHaveCount(0)
+      await expect(node(page, 'f2')).toHaveCount(1)
+      server = omittingServer
+      await refreshMap(page)
+      await expect(note).toHaveText(omitted(101, 340))
+    }
+    await toggle.click()
+    await expect(toggle).toHaveAttribute('aria-pressed', 'false')
+    await expect(note).toBeEmpty()
+    await toggle.click()
+    await expect(note).toHaveText(omitted(101, 340))
+  })
+
+  await test.step('another workspace shows its own numbers, above an empty map too', async () => {
+    reads.hold = true
+    // The address changes in place, so the open map moves to the workspace.
+    await page.evaluate(() => window.history.pushState({}, '', '/w/other?view=map'))
+    await pendingRead()
+    await expect(page.getByRole('button', { name: 'Switch to Other' })).toHaveAttribute('aria-current', 'true')
+    await expect(page.getByText('finished tasks are not shown')).toHaveCount(0)
+    reads.release()
+    // The new workspace's map starts with Finished off.
+    await expect(toggle).toHaveAttribute('aria-pressed', 'false')
+    await expect(note).toBeEmpty()
+    await toggle.click()
+    await expect(note).toHaveText(omitted(100, 150))
+    await expect(taskNodes(page)).toHaveCount(0)
+  })
+
+  await test.step('a first Finished read that fails has no map and no note', async () => {
+    await page.goto('/w/demo?view=map')
+    await expect(group(page, 'req-alpha')).toBeVisible()
+    failures.failing = true
+    await toggle.click()
+    const alert = page.getByRole('alert').filter({ hasText: 'Could not load the map' })
+    await expect(alert).toBeVisible()
+    await expect(page.getByText('finished tasks are not shown')).toHaveCount(0)
+    failures.failing = false
+    await alert.getByRole('button', { name: 'Retry' }).click()
+    await expect(note).toHaveText(omitted(101, 340))
+  })
+})
+
 // Serves the ELK worker script with a wrapper that fails every real layout
 // while the worker's `failLayouts` flag is set; the warm-up layout passes. An
 // `elk-error` worker answers with an ELK error. A `worker-error` worker

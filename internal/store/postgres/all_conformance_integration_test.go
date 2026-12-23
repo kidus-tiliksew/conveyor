@@ -356,6 +356,8 @@ func TestPostgresConformanceIntegration(t *testing.T) {
 				}
 			}, SeedEvents: func(t *testing.T, ctx context.Context, base int64, events []core.Event) []core.Event {
 				return postgresSeedEvents(t, st, ctx, base, events)
+			}, SetMapFinishedTimes: func(t *testing.T, ctx context.Context, times map[string]time.Time) {
+				setMapFinishedTimes(t, st, ctx, workspace, times)
 			}, SeedWorkspaceConfigYAML: func(t *testing.T, ctx context.Context, raw string) {
 				// A row an earlier release wrote; the version is unchanged.
 				tag, err := st.pool.Exec(ctx, `UPDATE workspaces SET config_yaml=$1 WHERE id=$2`, raw, workspace)
@@ -1219,5 +1221,39 @@ func TestDecisionClockSerialization(t *testing.T) {
 			}
 			r.requireRecoveries(t, want)
 		})
+	}
+}
+
+// setMapFinishedTimes stores the last change time of the named finished tasks
+// of one workspace and reads every one back.
+func setMapFinishedTimes(t *testing.T, st *Store, ctx context.Context, workspace string, times map[string]time.Time) {
+	t.Helper()
+	ids, at := make([]string, 0, len(times)), make([]time.Time, 0, len(times))
+	for id, value := range times {
+		ids, at = append(ids, id), append(at, value)
+	}
+	if _, err := st.pool.Exec(ctx, `UPDATE tasks SET updated_at=ranked.at FROM unnest($2::text[], $3::timestamptz[]) AS ranked(id, at)
+WHERE tasks.workspace_id=$1 AND tasks.id=ranked.id AND tasks.state IN ('merged','closed')`, workspace, ids, at); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := st.pool.Query(ctx, `SELECT id, updated_at FROM tasks WHERE workspace_id=$1 AND id=ANY($2::text[]) AND state IN ('merged','closed')`, workspace, ids)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	stored := 0
+	for rows.Next() {
+		var id string
+		var got time.Time
+		if err = rows.Scan(&id, &got); err != nil {
+			t.Fatal(err)
+		}
+		if !got.Equal(times[id]) {
+			t.Fatalf("task %s stores time %s, want %s", id, got, times[id])
+		}
+		stored++
+	}
+	if err = rows.Err(); err != nil || stored != len(times) {
+		t.Fatalf("stored finish times=%d want %d: %v", stored, len(times), err)
 	}
 }

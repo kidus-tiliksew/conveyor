@@ -493,6 +493,8 @@ func TestSingleStoreConformanceIntegration(t *testing.T) {
 				}
 			}, SeedEvents: func(t *testing.T, ctx context.Context, base int64, events []core.Event) []core.Event {
 				return singlestoreSeedEvents(t, st, ctx, base, events)
+			}, SetMapFinishedTimes: func(t *testing.T, ctx context.Context, times map[string]time.Time) {
+				setMapFinishedTimes(t, st, ctx, ws, times)
 			}, SeedWorkspaceConfigYAML: func(t *testing.T, ctx context.Context, raw string) {
 				// A row an earlier release wrote; the version is unchanged.
 				if _, err := st.db.ExecContext(ctx, `UPDATE workspaces SET config_yaml=? WHERE id=?`, raw, ws); err != nil {
@@ -906,4 +908,47 @@ func oauthStoredRows(t *testing.T, ctx context.Context, st *Store) []storetest.O
 		}
 	}
 	return out
+}
+
+// setMapFinishedTimes stores the last change time of the named finished tasks
+// of one workspace and reads every one back.
+func setMapFinishedTimes(t *testing.T, st *Store, ctx context.Context, workspace string, times map[string]time.Time) {
+	t.Helper()
+	tx, err := st.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	for id, at := range times {
+		if _, err = tx.ExecContext(ctx, `UPDATE tasks SET updated_at=? WHERE workspace_id=? AND id=? AND state IN ('merged','closed')`, at, workspace, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := st.db.QueryContext(ctx, `SELECT id, updated_at FROM tasks WHERE workspace_id=? AND state IN ('merged','closed')`, workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	stored := 0
+	for rows.Next() {
+		var id string
+		var got time.Time
+		if err = rows.Scan(&id, &got); err != nil {
+			t.Fatal(err)
+		}
+		want, ranked := times[id]
+		if !ranked {
+			continue
+		}
+		if !got.Equal(want) {
+			t.Fatalf("task %s stores time %s, want %s", id, got, want)
+		}
+		stored++
+	}
+	if err = rows.Err(); err != nil || stored != len(times) {
+		t.Fatalf("stored finish times=%d want %d: %v", stored, len(times), err)
+	}
 }

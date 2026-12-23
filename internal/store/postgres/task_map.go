@@ -26,30 +26,63 @@ const taskMapColumns = `t.supersedes, t.superseded_by, t.intake_operator_directi
 	t.refresh_review_scope, t.origin_spec_version, t.origin_sub_id, t.assignee_user_id, t.gate_kind, t.check_status_deadline, t.check_status_deadline_head, t.plan_state, t.crate_id, t.assignee_companion_id,
 	t.polish_pending, t.polish_fast_close_active, t.polish_fallback_delta, t.polish_baseline_sha, t.polish_head_sha, t.polish_round, t.polish_cited_paths`
 
-// ListTaskMap reads the workspace task map in four set-based queries: task
-// rows, assignees, dependency edges with their targets' heads, and active
-// requirement attachments with their titles (component-persistence). Every
-// open workspace task is loaded, because the next-action dependency view
-// needs dependents outside the repository selection; finished rows load only
-// when the scope selects them.
+// taskMapSelectionSQL reads the map's task rows. The selected keys are a
+// distinct union: every open workspace task, because the next-action
+// dependency view needs dependents outside the repository selection; the
+// finished tasks of the selection that selected open tasks depend on; and, for
+// a read with finished tasks, taskMapNewestSQL. The union itself has no limit.
+const taskMapSelectionSQL = `SELECT ` + taskMapColumns + `
+FROM (
+	SELECT task.id FROM tasks task
+	WHERE task.workspace_id=$1 AND task.state NOT IN ('merged','closed')
+	UNION
+	SELECT target.id
+	FROM tasks source
+	JOIN task_dependencies edge ON edge.workspace_id=source.workspace_id AND edge.task_id=source.id
+	JOIN tasks target ON target.workspace_id=edge.workspace_id AND target.id=edge.depends_on_task_id
+	WHERE source.workspace_id=$1 AND source.state NOT IN ('merged','closed')
+	  AND (cardinality($2::text[])=0 OR source.repo_name=ANY($2::text[]))
+	  AND target.state IN ('merged','closed')
+	  AND (cardinality($2::text[])=0 OR target.repo_name=ANY($2::text[]))`
+
+// taskMapNewestSQL adds the newest finished tasks of the repository selection.
+// It filters before it ranks, so the limit counts tasks of the selection only.
+const taskMapNewestSQL = `
+	UNION
+	SELECT newest.id FROM (
+		SELECT task.id FROM tasks task
+		WHERE task.workspace_id=$1 AND task.state IN ('merged','closed')
+		  AND (cardinality($2::text[])=0 OR task.repo_name=ANY($2::text[]))
+		ORDER BY task.updated_at DESC, task.id COLLATE "C" ASC
+		LIMIT $3
+	) newest`
+
+const taskMapSelectedRowsSQL = `
+) selected
+JOIN tasks t ON t.workspace_id=$1 AND t.id=selected.id
+ORDER BY t.id`
+
+// taskMapFinishedCountSQL counts every finished task of the repository
+// selection.
+const taskMapFinishedCountSQL = `SELECT COUNT(*) FROM tasks
+WHERE workspace_id=$1 AND state IN ('merged','closed')
+  AND (cardinality($2::text[])=0 OR repo_name=ANY($2::text[]))`
+
+// ListTaskMap reads the workspace task map in five set-based queries: the
+// selected task rows, their assignees, their dependency edges with the
+// targets' heads, the workspace's requirement counts, and the returned nodes'
+// requirements. A read with finished tasks adds a sixth, the count of finished
+// tasks in the repository selection (component-persistence). No loaded task
+// skips the assignees and edges, and no node skips its requirements.
 func (s *Store) ListTaskMap(ctx context.Context, query store.TaskMapQuery) (store.TaskMap, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ListTaskMap")
 	workspaceID := workspace(ctx)
 	repositories := emptyIfNil(query.Repositories)
-	rows, err := s.boundary.Query(ctx, `SELECT `+taskMapColumns+`
-FROM tasks t
-WHERE t.workspace_id=$1 AND (
-	t.state NOT IN ('merged','closed')
-	OR ($2::boolean AND (cardinality($3::text[])=0 OR t.repo_name=ANY($3::text[])))
-	OR EXISTS (
-		SELECT 1 FROM task_dependencies edge
-		JOIN tasks dependent ON dependent.workspace_id=edge.workspace_id AND dependent.id=edge.task_id
-		WHERE edge.workspace_id=t.workspace_id AND edge.depends_on_task_id=t.id
-		  AND dependent.state NOT IN ('merged','closed')
-		  AND (cardinality($3::text[])=0 OR dependent.repo_name=ANY($3::text[]))
-	)
-)
-ORDER BY t.id`, workspaceID, query.IncludeFinished, repositories)
+	statement, args := taskMapSelectionSQL, []any{workspaceID, repositories}
+	if query.IncludeFinished {
+		statement, args = statement+taskMapNewestSQL, append(args, store.DefaultHistoryPageLimit)
+	}
+	rows, err := s.boundary.Query(ctx, statement+taskMapSelectedRowsSQL, args...)
 	if err != nil {
 		return store.TaskMap{}, err
 	}
@@ -63,24 +96,34 @@ ORDER BY t.id`, workspaceID, query.IncludeFinished, repositories)
 		loaded[i] = taskFromDB(persisted[i])
 		ids[i] = loaded[i].ID
 	}
-	if len(loaded) > 0 {
-		if err = s.hydrateTaskAssignees(ctx, loaded); err != nil {
-			return store.TaskMap{}, err
-		}
-	}
 	var edges map[string][]string
 	var targets map[string]store.TaskHead
 	if len(ids) > 0 {
+		if err = s.hydrateTaskAssignees(ctx, loaded); err != nil {
+			return store.TaskMap{}, err
+		}
 		edgeRows, queryErr := s.boundary.Query(ctx, taskMapEdgesSQL, workspaceID, ids)
 		if edges, targets, err = readTaskMapEdges(edgeRows, queryErr); err != nil {
 			return store.TaskMap{}, err
 		}
 	}
-	attachments, err := s.listTaskMapAttachments(ctx, workspaceID)
+	requirements, err := s.listTaskMapRequirements(ctx, workspaceID)
 	if err != nil {
 		return store.TaskMap{}, err
 	}
-	return store.AssembleTaskMap(query, loaded, edges, targets, attachments)
+	served, err := s.listTaskMapReferences(ctx, workspaceID, store.TaskMapNodeIDs(query, loaded))
+	if err != nil {
+		return store.TaskMap{}, err
+	}
+	result, err := store.AssembleTaskMap(query, loaded, edges, targets, served, requirements)
+	if err != nil || !query.IncludeFinished {
+		return result, err
+	}
+	var finished int
+	if err = s.boundary.QueryRow(ctx, taskMapFinishedCountSQL, workspaceID, repositories).Scan(&finished); err != nil {
+		return store.TaskMap{}, err
+	}
+	return store.CountTaskMapFinished(result, finished), nil
 }
 
 // taskMapEdgeRows is the part of a result set the edge read uses.
@@ -126,42 +169,81 @@ func readTaskMapEdges(rows taskMapEdgeRows, queryErr error) (map[string][]string
 	return edges, targets, nil
 }
 
-// listTaskMapAttachments selects, in one query, the latest requirement
-// add/remove event per task and requirement in (at, id) order, the order
-// store.ActiveTaskContextReferences folds, and keeps the adds whose
+// taskMapAttachmentsSQL selects the active task and requirement pairs: the
+// latest requirement add/remove event per pair in (at, id) order, the order
+// store.ActiveTaskContextReferences folds, kept when it is an add and the
 // requirement has a confirmed version, the documents
-// store.TaskContextFromEvents resolves. A task-context proposal writes no
-// add event until it is confirmed, so a pending proposal is not an
-// attachment.
-func (s *Store) listTaskMapAttachments(ctx context.Context, workspaceID string) ([]store.TaskMapAttachment, error) {
-	rows, err := s.boundary.Query(ctx, `SELECT latest.task_id, latest.state, r.id, r.title
+// store.TaskContextFromEvents resolves. A task-context proposal writes no add
+// event until it is confirmed, so a pending proposal is not an attachment.
+// tasks narrows the ranked events to some tasks, or is empty.
+func taskMapAttachmentsSQL(tasks string) string {
+	return `SELECT latest.task_id, latest.state, r.id AS requirement_id, r.title AS requirement_title
 FROM (
 	SELECT DISTINCT ON (e.task_id, e.payload_json->>'id')
 		e.task_id, t.state, e.payload_json->>'id' AS requirement_id, e.kind
 	FROM tasks t
-	JOIN events e ON e.task_id=t.id
-	WHERE t.workspace_id=$1
+	JOIN events e ON e.workspace_id=t.workspace_id AND e.task_id=t.id
+	WHERE t.workspace_id=$1` + tasks + `
 	  AND e.kind IN ('task.context_requirement_added','task.context_requirement_removed')
 	ORDER BY e.task_id, e.payload_json->>'id', e.at DESC, e.id DESC
 ) latest
 JOIN requirements r ON r.workspace_id=$1 AND r.id=latest.requirement_id AND COALESCE(r.current_version,0)>0
-WHERE latest.kind='task.context_requirement_added'
-ORDER BY latest.task_id, r.id`, workspaceID)
+WHERE latest.kind='task.context_requirement_added'`
+}
+
+// taskMapRequirementsSQL counts the active pairs of the whole workspace per
+// requirement. A closed task adds to neither count and keeps its requirement
+// listed.
+var taskMapRequirementsSQL = `SELECT active.requirement_id, active.requirement_title,
+	COUNT(*) FILTER (WHERE active.state NOT IN ('merged','closed')),
+	COUNT(*) FILTER (WHERE active.state='merged')
+FROM (` + taskMapAttachmentsSQL("") + `) active
+GROUP BY active.requirement_id, active.requirement_title`
+
+// taskMapReferencesSQL reads the active pairs of the named tasks.
+var taskMapReferencesSQL = `SELECT active.task_id, active.requirement_id, active.requirement_title
+FROM (` + taskMapAttachmentsSQL(" AND t.id=ANY($2::text[])") + `) active`
+
+// listTaskMapRequirements reads the workspace's served-requirement counts.
+func (s *Store) listTaskMapRequirements(ctx context.Context, workspaceID string) ([]store.TaskMapRequirement, error) {
+	rows, err := s.boundary.Query(ctx, taskMapRequirementsSQL, workspaceID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []store.TaskMapAttachment
+	var out []store.TaskMapRequirement
 	for rows.Next() {
-		var attachment store.TaskMapAttachment
-		var state string
-		if err = rows.Scan(&attachment.TaskID, &state, &attachment.RequirementID, &attachment.RequirementTitle); err != nil {
+		var requirement store.TaskMapRequirement
+		if err = rows.Scan(&requirement.ID, &requirement.Title, &requirement.OpenTaskCount, &requirement.MergedTaskCount); err != nil {
 			return nil, err
 		}
-		attachment.TaskState = core.TaskState(state)
-		out = append(out, attachment)
+		out = append(out, requirement)
 	}
 	return out, rows.Err()
+}
+
+// listTaskMapReferences reads the requirements the named tasks serve.
+func (s *Store) listTaskMapReferences(ctx context.Context, workspaceID string, taskIDs []string) (map[string][]store.TaskMapRequirementRef, error) {
+	if len(taskIDs) == 0 {
+		return nil, nil
+	}
+	rows, err := s.boundary.Query(ctx, taskMapReferencesSQL, workspaceID, taskIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var attachments []store.TaskMapAttachment
+	for rows.Next() {
+		var attachment store.TaskMapAttachment
+		if err = rows.Scan(&attachment.TaskID, &attachment.RequirementID, &attachment.RequirementTitle); err != nil {
+			return nil, err
+		}
+		attachments = append(attachments, attachment)
+	}
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return store.TaskMapReferences(attachments), nil
 }
 
 func (s *Store) ListClaimEventsForTasks(ctx context.Context, taskIDs []string) (map[string][]core.Event, error) {
