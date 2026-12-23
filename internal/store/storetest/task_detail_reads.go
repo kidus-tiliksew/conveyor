@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/nextaction"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
@@ -118,6 +119,51 @@ func runTaskDetailReads(t *testing.T, x Fixture) {
 				t.Fatalf("%s metadata = %+v, %v", label, got, readErr)
 			}
 		}
+	})
+}
+
+// runTriageIntakeRetryKey proves on every backend that one retry key makes one
+// task in each workspace, and that a retry finds only the task of its own
+// workspace (req-intake-and-triage REQ-2; DEC-261).
+func runTriageIntakeRetryKey(t *testing.T, factory Factory) {
+	t.Run("IntakeRetryKeyByWorkspace", func(t *testing.T) {
+		x := factory.fresh(t, nil)
+		st, ctx := x.Backend, x.Context
+		other := x.Workspace + "-intake-retry"
+		otherCtx := store.WithWorkspace(ctx, other)
+		_, err := st.CreateWorkspace(otherCtx, other, "Intake retry", &config.Config{Workspace: other, Repos: x.Config.Repos})
+		requireOK(t, err)
+		key := "Intake-Retry-" + core.NewTaskID()
+		file := func(ctx context.Context, workspace string) core.Task {
+			t.Helper()
+			id := core.NewTaskID()
+			requireOK(t, st.CreateTask(ctx, core.Task{ID: id, Workspace: workspace, Repo: "conveyor", Title: "Filed in " + workspace, Body: "Body of " + workspace, BaseBranch: "main", Branch: "conveyor/task-" + id,
+				State: core.TaskQueued, NextStage: core.StageTriage, IntakeKey: key, CreatedAt: time.Now().UTC().Truncate(time.Microsecond)}))
+			task, err := st.GetTask(ctx, id)
+			requireOK(t, err)
+			if task.ID != id || task.Workspace != workspace || task.Body != "Body of "+workspace || task.IntakeKey != key {
+				t.Fatalf("stored task = %+v, want %s in %s under the key", task, id, workspace)
+			}
+			return task
+		}
+		requireFound := func(ctx context.Context, want core.Task) {
+			t.Helper()
+			got, found, err := st.GetTaskByIntakeKey(ctx, key)
+			if err != nil || !found || !reflect.DeepEqual(got, want) {
+				t.Fatalf("retry in %s = %+v, %t, %v; want its own task %+v", want.Workspace, got, found, err, want)
+			}
+		}
+		first := file(ctx, x.Workspace)
+		if got, found, err := st.GetTaskByIntakeKey(otherCtx, key); err != nil || found {
+			t.Fatalf("retry in %s before it holds the key = %+v, %t, %v; want no task", other, got, found, err)
+		}
+		requireFound(ctx, first)
+		second := file(otherCtx, other)
+		if first.ID == second.ID {
+			t.Fatalf("both workspaces hold task %s", first.ID)
+		}
+		requireFound(ctx, first)
+		requireFound(otherCtx, second)
 	})
 }
 
