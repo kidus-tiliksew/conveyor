@@ -26,15 +26,26 @@ type confirmAfterRowReadStore struct {
 	requirementSummaries map[string][]core.RequirementVersion
 }
 
-func (s *confirmAfterRowReadStore) ListRequirements(ctx context.Context, includeArchived bool) ([]core.Requirement, error) {
-	rows, err := s.Store.ListRequirements(ctx, includeArchived)
+func (s *confirmAfterRowReadStore) ListRequirementPage(ctx context.Context, includeArchived bool, page store.PageQuery) ([]core.Requirement, int, error) {
+	rows, total, err := s.Store.ListRequirementPage(ctx, includeArchived, page)
 	if err == nil && s.requirementID != "" {
 		_, _, err = s.Store.ConfirmRequirementVersion(s.ctx, s.requirementID, s.requirementVersion)
 		s.requirementID = ""
 	}
-	return rows, err
+	return rows, total, err
 }
 
+func (s *confirmAfterRowReadStore) ListSystemDesignPage(ctx context.Context, includeArchived bool, page store.PageQuery) ([]core.SystemDesign, int, error) {
+	rows, total, err := s.Store.ListSystemDesignPage(ctx, includeArchived, page)
+	if err == nil && s.designID != "" {
+		_, _, err = s.Store.ConfirmSystemDesignVersion(s.ctx, s.designID, s.designVersion)
+		s.designID = ""
+	}
+	return rows, total, err
+}
+
+// ListSystemDesigns is the same hook on the unpaged read, which the
+// requirement insight documents read uses.
 func (s *confirmAfterRowReadStore) ListSystemDesigns(ctx context.Context, includeArchived bool) ([]core.SystemDesign, error) {
 	rows, err := s.Store.ListSystemDesigns(ctx, includeArchived)
 	if err == nil && s.designID != "" {

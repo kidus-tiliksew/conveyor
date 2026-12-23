@@ -3,10 +3,12 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -107,19 +109,35 @@ func TestSystemDesignArchiveRESTLifecycle(t *testing.T) {
 
 type countingSystemDesignStore struct {
 	store.Store
-	lists, versionBatches, driftCounts, singularVersions, singularEvents int
+	lists, wholeLists, versionBatches, driftCounts, wholeDriftCounts, singularVersions, singularEvents int
+	selections                                                                                         []store.DocumentVersionSelection
+	driftIDs                                                                                           []string
+	driftErr                                                                                           error
 }
 
-func (s *countingSystemDesignStore) ListSystemDesigns(ctx context.Context, includeArchived bool) ([]core.SystemDesign, error) {
+func (s *countingSystemDesignStore) ListSystemDesignPage(ctx context.Context, includeArchived bool, page store.PageQuery) ([]core.SystemDesign, int, error) {
 	s.lists++
+	return s.Store.ListSystemDesignPage(ctx, includeArchived, page)
+}
+func (s *countingSystemDesignStore) ListSystemDesigns(ctx context.Context, includeArchived bool) ([]core.SystemDesign, error) {
+	s.wholeLists++
 	return s.Store.ListSystemDesigns(ctx, includeArchived)
 }
 func (s *countingSystemDesignStore) ListSystemDesignVersionSummaries(ctx context.Context, selections []store.DocumentVersionSelection) (map[string][]core.SystemDesignVersion, error) {
 	s.versionBatches++
+	s.selections = append(s.selections, selections...)
 	return s.Store.ListSystemDesignVersionSummaries(ctx, selections)
 }
-func (s *countingSystemDesignStore) ListActiveSystemDesignDriftCounts(ctx context.Context) (map[string]int, error) {
+func (s *countingSystemDesignStore) ListPageDesignDriftCounts(ctx context.Context, designIDs []string) (map[string]int, error) {
 	s.driftCounts++
+	s.driftIDs = append(s.driftIDs, designIDs...)
+	if s.driftErr != nil {
+		return nil, s.driftErr
+	}
+	return s.Store.ListPageDesignDriftCounts(ctx, designIDs)
+}
+func (s *countingSystemDesignStore) ListActiveSystemDesignDriftCounts(ctx context.Context) (map[string]int, error) {
+	s.wholeDriftCounts++
 	return s.Store.ListActiveSystemDesignDriftCounts(ctx)
 }
 func (s *countingSystemDesignStore) ListSystemDesignVersions(ctx context.Context, id string) ([]core.SystemDesignVersion, error) {
@@ -145,18 +163,52 @@ func TestListSystemDesignsUsesBoundedStoreRounds(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	counting := &countingSystemDesignStore{Store: base}
-	server := NewServer(counting)
-	server.Workspace = "demo"
-	server.Monitor = &monitor.Service{Store: base.(monitor.Store), WorkspaceID: "demo", Enabled: true}
-	response := httptest.NewRecorder()
-	server.Handler().ServeHTTP(response, authenticatedMemoryRead(server, httptest.NewRequest(http.MethodGet, "/v1/system-designs", nil)))
-	if response.Code != http.StatusOK {
-		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	monitors := base.(monitor.Store)
+	for i, designID := range []string{"design-a", "design-b", "design-b", "design-c"} {
+		if _, _, err := monitors.RecordDrift(ctx, monitor.Drift{ID: fmt.Sprintf("bounded-%d", i), WorkspaceID: "demo", Repository: "conveyor", Kind: monitor.DirectPush, SystemDesignID: designID, SystemDesignVersion: 1, TaskID: "bounded", DetectedAt: time.Now().UTC()}); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if counting.lists != 1 || counting.versionBatches != 1 || counting.driftCounts != 1 || counting.singularVersions != 0 || counting.singularEvents != 0 {
-		t.Fatalf("store rounds lists=%d version_batches=%d drift_counts=%d singular_versions=%d singular_events=%d", counting.lists, counting.versionBatches, counting.driftCounts, counting.singularVersions, counting.singularEvents)
+	read := func(monitored bool, driftErr error) (*countingSystemDesignStore, *httptest.ResponseRecorder) {
+		counting := &countingSystemDesignStore{Store: base, driftErr: driftErr}
+		server := NewServer(counting)
+		server.Workspace = "demo"
+		if monitored {
+			server.Monitor = &monitor.Service{Store: monitors, WorkspaceID: "demo", Enabled: true}
+		}
+		response := httptest.NewRecorder()
+		server.Handler().ServeHTTP(response, authenticatedMemoryRead(server, httptest.NewRequest(http.MethodGet, "/v1/system-designs?limit=2&offset=1", nil)))
+		return counting, response
 	}
+	// The page holds the second and third designs. Each joined read runs once
+	// and names those two alone, and no read covers the whole workspace.
+	pageIDs := []string{"design-b", "design-c"}
+	pagePairs := []store.DocumentVersionSelection{{ID: "design-b", CurrentVersion: 1}, {ID: "design-c", CurrentVersion: 1}}
+	for _, monitored := range []bool{true, false} {
+		counting, response := read(monitored, nil)
+		var views []systemDesignSummary
+		if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &views) != nil || len(views) != 2 {
+			t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+		}
+		wantDrift, wantRounds, wantIDs := []int{2, 1}, 1, pageIDs
+		if !monitored {
+			wantDrift, wantRounds, wantIDs = []int{0, 0}, 0, nil
+		}
+		for i, view := range views {
+			if view.Document.ID != pageIDs[i] || view.CurrentVersion == nil || view.DriftCount != wantDrift[i] {
+				t.Fatalf("monitored=%t row %d = %+v, want %s with drift count %d", monitored, i, view, pageIDs[i], wantDrift[i])
+			}
+		}
+		if counting.lists != 1 || counting.versionBatches != 1 || counting.driftCounts != wantRounds || counting.wholeLists != 0 || counting.wholeDriftCounts != 0 || counting.singularVersions != 0 || counting.singularEvents != 0 {
+			t.Fatalf("store rounds lists=%d version_batches=%d drift_counts=%d whole_lists=%d whole_drift_counts=%d singular_versions=%d singular_events=%d", counting.lists, counting.versionBatches, counting.driftCounts, counting.wholeLists, counting.wholeDriftCounts, counting.singularVersions, counting.singularEvents)
+		}
+		if !slices.Equal(counting.selections, pagePairs) || !slices.Equal(counting.driftIDs, wantIDs) {
+			t.Fatalf("joined reads named versions %+v and drift of %v, want %+v and %v", counting.selections, counting.driftIDs, pagePairs, wantIDs)
+		}
+	}
+	captureStandardLog(t)
+	_, response := read(true, errors.New("private drift cause"))
+	requireCorpusPageAnswer(t, "failed drift count", response, nil, corpusArrayPageAnswer{status: http.StatusInternalServerError, body: "internal server error\n"})
 }
 
 func TestSystemDesignAndDecisionHTTPConfirmationContracts(t *testing.T) {
@@ -584,11 +636,12 @@ func TestDecisionDetailSizeWarnings(t *testing.T) {
 	}
 }
 
-// corpusDesignPageStore records the design version and decision list reads.
-// Another design ID reaches the memory store, so a missing design gets its
-// answer.
+// corpusDesignPageStore records the design, design version and decision list
+// reads. Another design ID reaches the memory store, so a missing design gets
+// its answer.
 type corpusDesignPageStore struct {
 	store.Store
+	designs   []core.SystemDesign
 	versions  []core.SystemDesignVersion
 	decisions []core.Decision
 	err       error
@@ -597,17 +650,22 @@ type corpusDesignPageStore struct {
 
 const corpusPageDesign = "component-array-pages"
 
-func (st *corpusDesignPageStore) ListSystemDesignVersions(ctx context.Context, id string) ([]core.SystemDesignVersion, error) {
-	st.calls = append(st.calls, "ListSystemDesignVersions "+id)
-	if id != corpusPageDesign {
-		return st.Store.ListSystemDesignVersions(ctx, id)
-	}
-	return st.versions, st.err
+func (st *corpusDesignPageStore) ListSystemDesignPage(_ context.Context, includeArchived bool, page store.PageQuery) ([]core.SystemDesign, int, error) {
+	st.calls = append(st.calls, corpusPageCall("ListSystemDesignPage", includeArchived, page))
+	return corpusFixturePage(st.designs, page, st.err)
 }
 
-func (st *corpusDesignPageStore) ListDecisions(context.Context) ([]core.Decision, error) {
-	st.calls = append(st.calls, "ListDecisions")
-	return st.decisions, st.err
+func (st *corpusDesignPageStore) ListSystemDesignVersionPage(ctx context.Context, id string, page store.PageQuery) ([]core.SystemDesignVersion, int, error) {
+	st.calls = append(st.calls, corpusPageCall("ListSystemDesignVersionPage", id, page))
+	if id != corpusPageDesign {
+		return st.Store.ListSystemDesignVersionPage(ctx, id, page)
+	}
+	return corpusFixturePage(st.versions, page, st.err)
+}
+
+func (st *corpusDesignPageStore) ListDecisionPage(_ context.Context, page store.PageQuery) ([]core.Decision, int, error) {
+	st.calls = append(st.calls, corpusPageCall("ListDecisionPage", "all", page))
+	return corpusFixturePage(st.decisions, page, st.err)
 }
 
 func TestDesignAndDecisionArrayPages(t *testing.T) {
@@ -621,10 +679,15 @@ func TestDesignAndDecisionArrayPages(t *testing.T) {
 		{ID: "DEC-3", Statement: "third"},
 		{ID: "DEC-1", Statement: "first"},
 	}
+	designs := []core.SystemDesign{{ID: "design-b", Title: "Second"}, {ID: "design-c", Title: "Third"}, {ID: "design-a", Title: "First"}}
+	summaries := make([]systemDesignSummary, len(designs))
+	for i, design := range designs {
+		summaries[i] = systemDesignSummary{Document: design, PendingVersions: []systemDesignVersionSummary{}}
+	}
 	serve := func(nilRows bool, failure error) (*Server, func() []string) {
-		st := &corpusDesignPageStore{Store: store.NewMemory(), versions: versions, decisions: decisions, err: failure}
+		st := &corpusDesignPageStore{Store: store.NewMemory(), designs: designs, versions: versions, decisions: decisions, err: failure}
 		if nilRows || failure != nil {
-			st.versions, st.decisions = nil, nil
+			st.designs, st.versions, st.decisions = nil, nil, nil
 		}
 		server := NewServer(st)
 		server.Workspace, server.BearerToken = "demo", "token"
@@ -632,17 +695,70 @@ func TestDesignAndDecisionArrayPages(t *testing.T) {
 	}
 	designVersions := corpusArrayPageRoute{
 		name: "design versions", path: "/v1/system-designs/" + corpusPageDesign + "/versions", rows: corpusPageRows(t, versions),
-		nilBody: "[]\n", readCalls: []string{"ListSystemDesignVersions " + corpusPageDesign}, serve: serve,
+		readCalls: []string{"ListSystemDesignVersionPage " + corpusPageDesign}, defaultPage: true, serve: serve,
 	}
 	for _, route := range []corpusArrayPageRoute{
 		designVersions,
-		{name: "decisions", path: "/v1/decisions", rows: corpusPageRows(t, decisions), nilBody: "[]\n", readCalls: []string{"ListDecisions"}, serve: serve},
+		{name: "designs", path: "/v1/system-designs", rows: corpusPageRows(t, summaries), readCalls: []string{"ListSystemDesignPage false"}, defaultPage: true, serve: serve},
+		{name: "decisions", path: "/v1/decisions", rows: corpusPageRows(t, decisions), readCalls: []string{"ListDecisionPage all"}, defaultPage: true, serve: serve},
 	} {
 		t.Run(route.name, func(t *testing.T) { requireCorpusArrayPages(t, route, "token") })
 	}
 	t.Run("missing design", func(t *testing.T) {
 		server, calls := serve(false, nil)
-		requireCorpusPageAnswer(t, "missing", corpusPageGet(server, "/v1/system-designs/component-absent/versions", "", "token"), calls(), corpusArrayPageAnswer{status: http.StatusOK, body: "[]\n", calls: []string{"ListSystemDesignVersions component-absent"}})
+		requireCorpusPageAnswer(t, "missing", corpusPageGet(server, "/v1/system-designs/component-absent/versions", "", "token"), calls(), corpusArrayPageAnswer{status: http.StatusOK, body: "[]\n", paging: []string{"0", "100", "0"}, calls: []string{"ListSystemDesignVersionPage component-absent 100 0"}})
 		requireCorpusSecondRow(t, designVersions, "token")
 	})
+}
+
+func TestCorpusWindowDesigns(t *testing.T) {
+	version := func(n int) core.SystemDesignVersion {
+		return core.SystemDesignVersion{DocumentID: "design-window", Origin: core.SystemDesignOriginOperator,
+			Content: fmt.Sprintf("# Window\n\nVersion %d.\n\n```conveyor:governs\n- repo: conveyor\n  paths:\n    - internal/**\n```", n)}
+	}
+	for _, route := range []corpusWindowRoute{
+		{
+			name: "designs", path: "/v1/system-designs", reads: []string{"ListSystemDesignPage"}, key: corpusWindowRowKey("document.id"),
+			seed: func(t *testing.T, ctx context.Context, st store.Store) []string {
+				keys := corpusWindowKeys("design-window-%03d")
+				for _, id := range slices.Backward(keys) {
+					if _, _, err := st.CreateSystemDesign(ctx, core.SystemDesign{ID: id, Title: id, Category: "Architecture"}, version(1)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return keys
+			},
+		},
+		{
+			name: "design versions", path: "/v1/system-designs/design-window/versions", reads: []string{"ListSystemDesignVersionPage"},
+			key: corpusWindowRowKey("document_id", "version"),
+			seed: func(t *testing.T, ctx context.Context, st store.Store) []string {
+				if _, _, err := st.CreateSystemDesign(ctx, core.SystemDesign{ID: "design-window", Title: "Window", Category: "Architecture"}, version(1)); err != nil {
+					t.Fatal(err)
+				}
+				for n := 2; n <= corpusWindowRowCount; n++ {
+					if _, err := st.ProposeSystemDesignVersion(ctx, version(n)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return corpusWindowKeys("design-window v%d")
+			},
+			missing:       "/v1/system-designs/design-absent/versions",
+			missingAnswer: corpusArrayPageAnswer{status: http.StatusOK, body: "[]\n", paging: []string{"0", "100", "0"}},
+		},
+		{
+			name: "decisions", path: "/v1/decisions", reads: []string{"ListDecisionPage"}, key: corpusWindowRowKey("id"),
+			seed: func(t *testing.T, ctx context.Context, st store.Store) []string {
+				keys := corpusWindowKeys("DEC-%d")
+				for _, id := range keys {
+					if _, err := st.ProposeDecision(ctx, core.Decision{ID: id, Statement: id, Context: "Window.", AlternativesRejected: "None.", Origin: core.DecisionOriginOperator}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return keys
+			},
+		},
+	} {
+		t.Run(route.name, func(t *testing.T) { requireCorpusWindow(t, route) })
+	}
 }

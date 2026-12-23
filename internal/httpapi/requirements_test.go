@@ -2203,17 +2203,43 @@ func TestRequirementDetailSizeWarnings(t *testing.T) {
 	}
 }
 
-// corpusArrayPageRoute is one plain-array list route with no default page.
-// serve builds a fresh server whose list read returns three rows in an order
-// that no sort gives, no rows when nilRows is set, or failure. calls states
-// the store reads so far, each with its argument.
+// corpusArrayPageRoute is one plain-array list route. serve builds a fresh
+// server whose list read returns three rows in an order that no sort gives, no
+// rows when nilRows is set, or failure. calls states the store reads so far,
+// each with its argument. defaultPage marks a document list, which has a
+// default page and reads it from the store, so its last read also states the
+// page. A token list has neither.
 type corpusArrayPageRoute struct {
-	name      string
-	path      string
-	rows      []string // each row's JSON, in store order
-	nilBody   string   // the unpaged answer to a nil list
-	readCalls []string // the store reads of one admitted request
-	serve     func(nilRows bool, failure error) (server *Server, calls func() []string)
+	name        string
+	path        string
+	rows        []string // each row's JSON, in store order
+	nilBody     string   // the unpaged answer to a nil list
+	readCalls   []string // the store reads of one admitted request
+	defaultPage bool
+	serve       func(nilRows bool, failure error) (server *Server, calls func() []string)
+}
+
+// reads states the store reads of one admitted request for a page.
+func (route corpusArrayPageRoute) reads(limit, offset string) []string {
+	if !route.defaultPage {
+		return route.readCalls
+	}
+	calls := slices.Clone(route.readCalls)
+	calls[len(calls)-1] += " " + limit + " " + offset
+	return calls
+}
+
+// corpusFixturePage serves a fixture's rows as a paged store read does.
+func corpusFixturePage[T any](rows []T, page store.PageQuery, failure error) ([]T, int, error) {
+	if failure != nil {
+		return nil, 0, failure
+	}
+	start := min(page.Offset, len(rows))
+	return rows[start:min(start+page.Limit, len(rows))], len(rows), nil
+}
+
+func corpusPageCall(name string, argument any, page store.PageQuery) string {
+	return fmt.Sprintf("%s %v %d %d", name, argument, page.Limit, page.Offset)
 }
 
 type corpusArrayPageAnswer struct {
@@ -2280,12 +2306,12 @@ func requireCorpusSecondRow(t *testing.T, route corpusArrayPageRoute, bearer str
 	server, calls := route.serve(false, nil)
 	response := corpusPageGet(server, route.path, "limit=1&offset=1", bearer)
 	requireCorpusPageAnswer(t, "control limit=1&offset=1", response, calls(), corpusArrayPageAnswer{
-		status: http.StatusOK, body: corpusPageBody(route.rows[1]), paging: []string{"3", "1", "1"}, calls: route.readCalls,
+		status: http.StatusOK, body: corpusPageBody(route.rows[1]), paging: []string{"3", "1", "1"}, calls: route.reads("1", "1"),
 	})
 }
 
-// requireCorpusArrayPages walks the shared page parameters over one route that
-// has no default page (DEC-197 rule 4).
+// requireCorpusArrayPages walks the shared page parameters over one route
+// (DEC-197 rules 4 and 5).
 func requireCorpusArrayPages(t *testing.T, route corpusArrayPageRoute, bearer string) {
 	t.Helper()
 	const limitRange, offsetRange = "limit must be between 1 and 200\n", "offset must be between 0 and 2147483647\n"
@@ -2293,7 +2319,14 @@ func requireCorpusArrayPages(t *testing.T, route corpusArrayPageRoute, bearer st
 		return corpusArrayPageAnswer{status: http.StatusBadRequest, body: body}
 	}
 	served := func(body string, paging ...string) corpusArrayPageAnswer {
-		return corpusArrayPageAnswer{status: http.StatusOK, body: body, paging: paging, calls: route.readCalls}
+		if paging == nil {
+			return corpusArrayPageAnswer{status: http.StatusOK, body: body, calls: route.readCalls}
+		}
+		return corpusArrayPageAnswer{status: http.StatusOK, body: body, paging: paging, calls: route.reads(paging[1], paging[2])}
+	}
+	noPage, nilList := served(corpusPageBody(route.rows...)), served(route.nilBody)
+	if route.defaultPage {
+		noPage, nilList = served(corpusPageBody(route.rows...), "3", "100", "0"), served(corpusPageBody(), "0", "100", "0")
 	}
 	for _, row := range []struct {
 		name    string
@@ -2301,11 +2334,11 @@ func requireCorpusArrayPages(t *testing.T, route corpusArrayPageRoute, bearer st
 		nilRows bool
 		want    corpusArrayPageAnswer
 	}{
-		{name: "no page", want: served(corpusPageBody(route.rows...))},
+		{name: "no page", want: noPage},
 		{name: "second row", query: "limit=1&offset=1", want: served(corpusPageBody(route.rows[1]), "3", "1", "1")},
 		{name: "short last page", query: "limit=200&offset=1", want: served(corpusPageBody(route.rows[1:]...), "3", "200", "1")},
 		{name: "past the end", query: "limit=1&offset=2147483647", want: served(corpusPageBody(), "3", "1", "2147483647")},
-		{name: "nil list", nilRows: true, want: served(route.nilBody)},
+		{name: "nil list", nilRows: true, want: nilList},
 		{name: "nil list paged", query: "limit=1", nilRows: true, want: served(corpusPageBody(), "0", "1", "0")},
 		{name: "limit=0", query: "limit=0", want: refused(limitRange)},
 		{name: "limit=201", query: "limit=201", want: refused(limitRange)},
@@ -2335,18 +2368,29 @@ func requireCorpusArrayPages(t *testing.T, route corpusArrayPageRoute, bearer st
 		if response.Code < http.StatusBadRequest || strings.Contains(response.Body.String(), route.rows[1]) {
 			t.Fatalf("failed list: status = %d, body %q, want an error with no row", response.Code, response.Body.String())
 		}
-		requireCorpusPageAnswer(t, "failed list", response, calls(), corpusArrayPageAnswer{status: response.Code, body: response.Body.String(), calls: route.readCalls})
+		failed := corpusArrayPageAnswer{status: response.Code, body: response.Body.String(), calls: route.reads("1", "1")}
+		if route.defaultPage {
+			failed.status, failed.body = http.StatusInternalServerError, "internal server error\n"
+		}
+		requireCorpusPageAnswer(t, "failed list", response, calls(), failed)
 		requireCorpusSecondRow(t, route, bearer)
 	})
 }
 
-// corpusRequirementPageStore records the two reads of the version list.
-// Another ID reaches the memory store, so a missing document gets its answer.
+// corpusRequirementPageStore records the requirement list read and the two
+// reads of the version list. Another ID reaches the memory store, so a missing
+// document gets its answer.
 type corpusRequirementPageStore struct {
 	store.Store
-	versions []core.RequirementVersion
-	err      error
-	calls    []string
+	requirements []core.Requirement
+	versions     []core.RequirementVersion
+	err          error
+	calls        []string
+}
+
+func (st *corpusRequirementPageStore) ListRequirementPage(_ context.Context, includeArchived bool, page store.PageQuery) ([]core.Requirement, int, error) {
+	st.calls = append(st.calls, corpusPageCall("ListRequirementPage", includeArchived, page))
+	return corpusFixturePage(st.requirements, page, st.err)
 }
 
 const corpusPageRequirement = "req-array-pages"
@@ -2359,12 +2403,12 @@ func (st *corpusRequirementPageStore) GetRequirement(ctx context.Context, id str
 	return core.Requirement{ID: id}, nil
 }
 
-func (st *corpusRequirementPageStore) ListRequirementVersions(ctx context.Context, id string) ([]core.RequirementVersion, error) {
-	st.calls = append(st.calls, "ListRequirementVersions "+id)
+func (st *corpusRequirementPageStore) ListRequirementVersionPage(ctx context.Context, id string, page store.PageQuery) ([]core.RequirementVersion, int, error) {
+	st.calls = append(st.calls, corpusPageCall("ListRequirementVersionPage", id, page))
 	if id != corpusPageRequirement {
-		return st.Store.ListRequirementVersions(ctx, id)
+		return st.Store.ListRequirementVersionPage(ctx, id, page)
 	}
-	return st.versions, st.err
+	return corpusFixturePage(st.versions, page, st.err)
 }
 
 func TestRequirementVersionArrayPages(t *testing.T) {
@@ -2373,22 +2417,34 @@ func TestRequirementVersionArrayPages(t *testing.T) {
 		{RequirementID: corpusPageRequirement, Version: 3, Content: "third"},
 		{RequirementID: corpusPageRequirement, Version: 1, Content: "first"},
 	}
+	requirements := []core.Requirement{{ID: "req-b", Title: "Second"}, {ID: "req-c", Title: "Third"}, {ID: "req-a", Title: "First"}}
+	summaries := make([]requirementSummary, len(requirements))
+	for i, requirement := range requirements {
+		summaries[i] = requirementSummary{Requirement: requirement, ServingTasks: []requirementTaskSummary{},
+			Staleness: requirementStaleness{Deliveries: []requirementDelivery{}, ActiveDrift: []monitor.Drift{}}}
+	}
 	serve := func(nilRows bool, failure error) (*Server, func() []string) {
-		st := &corpusRequirementPageStore{Store: store.NewMemory(), versions: versions, err: failure}
+		st := &corpusRequirementPageStore{Store: store.NewMemory(), requirements: requirements, versions: versions, err: failure}
 		if nilRows || failure != nil {
-			st.versions = nil
+			st.requirements, st.versions = nil, nil
 		}
 		server := NewServer(st)
 		server.Workspace, server.BearerToken = "demo", "token"
 		return server, func() []string { return st.calls }
 	}
+	t.Run("requirements", func(t *testing.T) {
+		requireCorpusArrayPages(t, corpusArrayPageRoute{
+			name: "requirements", path: "/v1/requirements", rows: corpusPageRows(t, summaries),
+			readCalls: []string{"ListRequirementPage false"}, defaultPage: true, serve: serve,
+		}, "token")
+	})
 	for _, route := range []corpusArrayPageRoute{{
-		name:      "requirement versions",
-		path:      "/v1/requirements/" + corpusPageRequirement + "/versions",
-		rows:      corpusPageRows(t, versions),
-		nilBody:   "[]\n",
-		readCalls: []string{"GetRequirement " + corpusPageRequirement, "ListRequirementVersions " + corpusPageRequirement},
-		serve:     serve,
+		name:        "requirement versions",
+		path:        "/v1/requirements/" + corpusPageRequirement + "/versions",
+		rows:        corpusPageRows(t, versions),
+		readCalls:   []string{"GetRequirement " + corpusPageRequirement, "ListRequirementVersionPage " + corpusPageRequirement},
+		defaultPage: true,
+		serve:       serve,
 	}} {
 		t.Run(route.name, func(t *testing.T) {
 			requireCorpusArrayPages(t, route, "token")
@@ -2402,4 +2458,363 @@ func TestRequirementVersionArrayPages(t *testing.T) {
 			})
 		})
 	}
+}
+
+// corpusWindowRoute is one document list with 101 rows, one more than the
+// default page, on the memory store.
+type corpusWindowRoute struct {
+	name string
+	path string
+	// reads names the handler's own store reads before any joined read.
+	reads []string
+	// seed writes the 101 rows and returns their keys in the served order.
+	seed func(t *testing.T, ctx context.Context, st store.Store) []string
+	key  func(t *testing.T, row json.RawMessage) string
+	// missing is the same route for an absent document, and missingAnswer is
+	// what it answers. A list with no parent has neither.
+	missing       string
+	missingAnswer corpusArrayPageAnswer
+}
+
+const corpusWindowRowCount = 101
+
+// corpusWindowRowKey reads one reader key out of a served row, such as
+// "requirement.id" or "requirement_id version".
+func corpusWindowRowKey(fields ...string) func(*testing.T, json.RawMessage) string {
+	return func(t *testing.T, row json.RawMessage) string {
+		t.Helper()
+		parts := make([]string, len(fields))
+		for i, field := range fields {
+			value := row
+			for _, name := range strings.Split(field, ".") {
+				var object map[string]json.RawMessage
+				if err := json.Unmarshal(value, &object); err != nil || object[name] == nil {
+					t.Fatalf("row %s has no %s: %v", row, field, err)
+				}
+				value = object[name]
+			}
+			parts[i] = strings.Trim(string(value), `"`)
+		}
+		return strings.Join(parts, " v")
+	}
+}
+
+// requireCorpusWindow proves the default page of one document list: the first
+// 100 rows with the count of all 101, the whole list at the page limit, the
+// second page, and an empty array past the end. A refused request reads
+// nothing (DEC-197 rules 4 and 5).
+func requireCorpusWindow(t *testing.T, route corpusWindowRoute) {
+	t.Helper()
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.Actor{ID: "corpus-window-operator", Role: core.ActorHuman}), "demo")
+	st := newTaskDetailCountingStore(store.NewMemory())
+	keys := route.seed(t, ctx, st)
+	if len(keys) != corpusWindowRowCount {
+		t.Fatalf("fixture holds %d rows, want %d", len(keys), corpusWindowRowCount)
+	}
+	server := NewServer(st)
+	server.Workspace, server.BearerToken = "demo", "token"
+	var whole []json.RawMessage
+	for _, page := range []struct {
+		name, query string
+		start, end  int
+		paging      []string
+	}{
+		{"whole list", "limit=200", 0, 101, []string{"101", "200", "0"}},
+		{"default page", "", 0, 100, []string{"101", "100", "0"}},
+		{"second page", "limit=100&offset=100", 100, 101, []string{"101", "100", "100"}},
+		{"past the end", "limit=100&offset=101", 101, 101, []string{"101", "100", "101"}},
+	} {
+		st.reset()
+		response := corpusPageGet(server, route.path, page.query, "token")
+		calls := st.reset()
+		var rows []json.RawMessage
+		if err := json.Unmarshal(response.Body.Bytes(), &rows); response.Code != http.StatusOK || err != nil || rows == nil {
+			t.Fatalf("%s: status %d, body %.200q, err %v", page.name, response.Code, response.Body.String(), err)
+		}
+		if whole == nil {
+			whole = rows
+		}
+		served := make([]string, len(rows))
+		for i, row := range rows {
+			served[i] = route.key(t, row)
+		}
+		if !slices.Equal(served, keys[page.start:page.end]) {
+			t.Fatalf("%s: %d rows %v, want %d rows %v", page.name, len(served), served, page.end-page.start, keys[page.start:page.end])
+		}
+		for i, row := range rows {
+			if !bytes.Equal(row, whole[page.start+i]) {
+				t.Fatalf("%s: row %s = %s, want %s", page.name, served[i], row, whole[page.start+i])
+			}
+		}
+		for i, name := range []string{"X-Conveyor-Total", "X-Conveyor-Limit", "X-Conveyor-Offset"} {
+			if got := response.Result().Header.Values(name); !slices.Equal(got, page.paging[i:i+1]) {
+				t.Fatalf("%s: %s = %q, want %q", page.name, name, got, page.paging[i])
+			}
+		}
+		for _, name := range route.reads {
+			if calls[name] != 1 {
+				t.Fatalf("%s: store reads %v, want %s once", page.name, calls, name)
+			}
+		}
+	}
+
+	// The same recorder saw the reads of each admitted page above.
+	refuse := func(name, path, query, bearer string, want corpusArrayPageAnswer) {
+		t.Helper()
+		st.reset()
+		response := corpusPageGet(server, path, query, bearer)
+		requireCorpusPageAnswer(t, name, response, nil, want)
+		if calls := st.reset(); want.status != http.StatusNotFound && len(calls) != 0 {
+			t.Fatalf("%s: store reads %v, want none", name, calls)
+		}
+	}
+	limitRange := corpusArrayPageAnswer{status: http.StatusBadRequest, body: "limit must be between 1 and 200\n"}
+	refuse("no credential", route.path, "limit=0", "", corpusArrayPageAnswer{status: http.StatusUnauthorized, body: "unauthorized\n"})
+	refuse("limit=0", route.path, "limit=0", "token", limitRange)
+	refuse("limit=201", route.path, "limit=201", "token", limitRange)
+	refuse("offset alone", route.path, "offset=1", "token", corpusArrayPageAnswer{status: http.StatusBadRequest, body: "offset requires limit\n"})
+	if route.missing != "" {
+		refuse("missing document, limit=0", route.missing, "limit=0", "token", limitRange)
+		response := corpusPageGet(server, route.missing, "", "token")
+		requireCorpusPageAnswer(t, "missing document", response, nil, route.missingAnswer)
+	}
+}
+
+// corpusWindowKeys numbers the 101 rows of a fixture as format does.
+func corpusWindowKeys(format string) []string {
+	keys := make([]string, corpusWindowRowCount)
+	for i := range keys {
+		keys[i] = fmt.Sprintf(format, i+1)
+	}
+	return keys
+}
+
+func TestCorpusWindowRequirements(t *testing.T) {
+	version := func(n int) core.RequirementVersion {
+		return core.RequirementVersion{RequirementID: "req-window", Content: fmt.Sprintf("# Window\n\nVersion %d.", n), Origin: core.RequirementOriginOperator,
+			Statements: []core.RequirementStatement{{ID: "REQ-1", Statement: "The list has a default page."}}}
+	}
+	for _, route := range []corpusWindowRoute{
+		{
+			name: "requirements", path: "/v1/requirements", reads: []string{"ListRequirementPage"}, key: corpusWindowRowKey("requirement.id"),
+			seed: func(t *testing.T, ctx context.Context, st store.Store) []string {
+				keys := corpusWindowKeys("req-window-%03d")
+				// The last row is written first, so the write order is not the
+				// served order.
+				for _, id := range slices.Backward(keys) {
+					if _, _, err := st.CreateRequirement(ctx, core.Requirement{ID: id, Title: id}, version(1)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return keys
+			},
+		},
+		{
+			name: "requirement versions", path: "/v1/requirements/req-window/versions", reads: []string{"GetRequirement", "ListRequirementVersionPage"},
+			key: corpusWindowRowKey("requirement_id", "version"),
+			seed: func(t *testing.T, ctx context.Context, st store.Store) []string {
+				if _, _, err := st.CreateRequirement(ctx, core.Requirement{ID: "req-window", Title: "Window"}, version(1)); err != nil {
+					t.Fatal(err)
+				}
+				for n := 2; n <= corpusWindowRowCount; n++ {
+					if _, err := st.ProposeRequirementVersion(ctx, version(n)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return corpusWindowKeys("req-window v%d")
+			},
+			missing:       "/v1/requirements/req-absent/versions",
+			missingAnswer: corpusArrayPageAnswer{status: http.StatusNotFound, body: "resource not found: requirement req-absent\n"},
+		},
+	} {
+		t.Run(route.name, func(t *testing.T) { requireCorpusWindow(t, route) })
+	}
+}
+
+// corpusWindowDriftSpy records, in one log, the delivery reads of the
+// requirement views and the drift read that must follow them.
+type corpusWindowDriftSpy struct {
+	monitor.Store
+	log *[]string
+}
+
+func (s corpusWindowDriftSpy) ListRequirementPageDrift(ctx context.Context, requirementIDs, taskIDs []string) ([]monitor.Drift, error) {
+	*s.log = append(*s.log, fmt.Sprintf("drift requirements=%v tasks=%v", requirementIDs, taskIDs))
+	return s.Store.ListRequirementPageDrift(ctx, requirementIDs, taskIDs)
+}
+
+func (s corpusWindowDriftSpy) ListUnresolvedDrift(ctx context.Context) ([]monitor.Drift, error) {
+	*s.log = append(*s.log, "whole workspace drift")
+	return s.Store.ListUnresolvedDrift(ctx)
+}
+
+type corpusWindowDeliverySpy struct {
+	store.Store
+	log *[]string
+}
+
+func (s corpusWindowDeliverySpy) ListRequirementDeliveryLineage(ctx context.Context, requirementID string, budget core.LineageTraversalBudget) ([]core.LineageLink, error) {
+	*s.log = append(*s.log, "delivery "+requirementID)
+	return s.Store.ListRequirementDeliveryLineage(ctx, requirementID, budget)
+}
+
+func (s corpusWindowDeliverySpy) ListRequirementDeliveryLineageByRequirement(ctx context.Context, requirementIDs []string, budget core.LineageTraversalBudget) (map[string][]core.LineageLink, error) {
+	*s.log = append(*s.log, "deliveries "+strings.Join(requirementIDs, " "))
+	return s.Store.ListRequirementDeliveryLineageByRequirement(ctx, requirementIDs, budget)
+}
+
+// TestCorpusWindowReachableDrift proves that the requirement list and every
+// single-requirement caller read the drift of their own requirements and of
+// the tasks reachable from them, after the reachable set is complete
+// (component-http-api; component-monitor-drift).
+func TestCorpusWindowReachableDrift(t *testing.T) {
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.Actor{ID: "corpus-window-operator", Role: core.ActorHuman}), "demo")
+	base := store.NewMemory()
+	mergeAt := time.Now().UTC().Add(time.Minute)
+	task := func(task core.Task, events ...core.Event) {
+		t.Helper()
+		task.Workspace, task.Title, task.Repo, task.CreatedAt = "demo", task.ID, "conveyor", mergeAt
+		if err := base.CreateTask(ctx, task); err != nil {
+			t.Fatal(err)
+		}
+		for _, event := range events {
+			event.TaskID = task.ID
+			if err := base.AppendEvent(ctx, event); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	// The titles order the list: linked, quiet, off, retired.
+	for i, id := range []string{"req-linked", "req-quiet", "req-off", "req-retired"} {
+		_, version, err := base.CreateRequirement(ctx, core.Requirement{ID: id, Title: fmt.Sprintf("%d %s", i, id)}, core.RequirementVersion{
+			Content: fmt.Sprintf("# %d %s", i, id), Origin: core.RequirementOriginOperator, Statements: []core.RequirementStatement{{ID: "REQ-1", Statement: "Drift stays on its page."}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err = base.ConfirmRequirementVersion(ctx, id, version.Version); err != nil {
+			t.Fatal(err)
+		}
+	}
+	serves := func(requirementID string) core.Event {
+		return core.Event{Kind: "requirement.serves_confirmed", Payload: core.JSONPayload(map[string]any{"requirement_id": requirementID})}
+	}
+	// A blueprint serves the first requirement and the archived one, and its
+	// two child tasks are reachable from both only through the walk.
+	task(core.Task{ID: "drift-blueprint", State: core.TaskRunning}, serves("req-linked"), serves("req-retired"),
+		core.Event{Kind: "spec.version_created", Payload: core.JSONPayload(map[string]any{"version": 1})})
+	for _, id := range []string{"drift-child", "drift-cousin"} {
+		task(core.Task{ID: id, ParentTaskID: "drift-blueprint", OriginSpecVersion: 1, State: core.TaskMerged},
+			core.Event{Kind: "merge.confirmed", At: mergeAt, Payload: core.JSONPayload(map[string]any{"repository": "kidus/conveyor", "base_sha": "base", "head_sha": "head", "task_title": id})})
+	}
+	if err := base.ArchiveRequirement(ctx, "req-retired", "corpus-window-operator", nil); err != nil {
+		t.Fatal(err)
+	}
+	monitors := base.(monitor.Store)
+	for _, drift := range []monitor.Drift{
+		{ID: "names-both", RequirementID: "req-linked", TaskID: "drift-child"},
+		{ID: "names-child", TaskID: "drift-child"},
+		{ID: "names-off-page", RequirementID: "req-off", TaskID: "elsewhere"},
+		{ID: "names-requirement", RequirementID: "req-linked", TaskID: "elsewhere"},
+		{ID: "names-resolved", RequirementID: "req-linked", TaskID: "drift-child"},
+		{ID: "names-retired", RequirementID: "req-retired", TaskID: "elsewhere"},
+	} {
+		// Every record has the same time, so the ID orders them.
+		drift.WorkspaceID, drift.Repository, drift.Kind, drift.DetectedAt = "demo", "conveyor", monitor.DirectPush, mergeAt
+		if _, _, err := monitors.RecordDrift(ctx, drift); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var log []string
+	server := NewServer(corpusWindowDeliverySpy{Store: base, log: &log})
+	server.Workspace, server.BearerToken = "demo", "token"
+	server.GenerateTaskTitle = func(context.Context, core.Task) (string, error) { return "Investigate stale delivery", nil }
+	server.Monitor = &monitor.Service{Store: corpusWindowDriftSpy{Store: monitors, log: &log}, WorkspaceID: "demo", Enabled: true}
+	send := func(method, path string) *httptest.ResponseRecorder {
+		t.Helper()
+		log = nil
+		request := httptest.NewRequest(method, path, nil)
+		request.Header.Set("Authorization", "Bearer token")
+		response := httptest.NewRecorder()
+		server.Handler().ServeHTTP(response, request)
+		return response
+	}
+	requireReads := func(name string, want ...string) {
+		t.Helper()
+		if !slices.Equal(log, want) {
+			t.Fatalf("%s: reads %q, want %q", name, log, want)
+		}
+	}
+	driftIDs := func(staleness requirementStaleness) []string {
+		ids := make([]string, len(staleness.ActiveDrift))
+		for i, drift := range staleness.ActiveDrift {
+			ids[i] = drift.ID
+		}
+		return ids
+	}
+	list := func(name, query string, want map[string][]string) {
+		t.Helper()
+		response := send(http.MethodGet, "/v1/requirements?"+query)
+		var rows []requirementSummary
+		if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &rows) != nil || len(rows) != len(want) {
+			t.Fatalf("%s: status %d body %s", name, response.Code, response.Body.String())
+		}
+		for _, row := range rows {
+			if got, wanted := driftIDs(row.Staleness), want[row.Requirement.ID]; wanted == nil || !slices.Equal(got, wanted) {
+				t.Fatalf("%s: %s drift %v, want %v", name, row.Requirement.ID, got, wanted)
+			}
+		}
+	}
+	const linkedDrift = "drift requirements=[req-linked] tasks=[drift-blueprint drift-child drift-cousin]"
+
+	list("before the resolution", "limit=1", map[string][]string{"req-linked": {"names-both", "names-child", "names-requirement", "names-resolved"}})
+	if _, err := monitors.ResolveDrift(ctx, "names-resolved", "change_reverted", ""); err != nil {
+		t.Fatal(err)
+	}
+	open := []string{"names-both", "names-child", "names-requirement"}
+	list("first page", "limit=1", map[string][]string{"req-linked": open})
+	requireReads("first page", "deliveries req-linked", linkedDrift)
+	// A requirement with no reachable task selects no drift by task.
+	list("no reachable task", "limit=1&offset=1", map[string][]string{"req-quiet": {}})
+	requireReads("no reachable task", "deliveries req-quiet", "drift requirements=[req-quiet] tasks=[]")
+	list("other page", "limit=1&offset=2", map[string][]string{"req-off": {"names-off-page"}})
+	requireReads("other page", "deliveries req-off", "drift requirements=[req-off] tasks=[]")
+	// The archived requirement shares the live task and shows no drift.
+	list("with the archived requirement", "include_archived=true", map[string][]string{"req-linked": open, "req-quiet": {}, "req-off": {"names-off-page"}, "req-retired": {}})
+	requireReads("with the archived requirement", "deliveries req-linked req-quiet req-off req-retired", "drift requirements=[req-linked req-off req-quiet] tasks=[drift-blueprint drift-child drift-cousin]")
+	list("archived requirement alone", "include_archived=true&limit=1&offset=3", map[string][]string{"req-retired": {}})
+	requireReads("archived requirement alone", "deliveries req-retired", "drift requirements=[] tasks=[]")
+
+	detail := send(http.MethodGet, "/v1/requirements/req-linked")
+	requireReads("detail", "delivery req-linked", linkedDrift)
+	var view requirementView
+	if err := json.Unmarshal(detail.Body.Bytes(), &view); detail.Code != http.StatusOK || err != nil || !slices.Equal(driftIDs(view.Staleness), open) || len(view.Staleness.Deliveries) != 2 {
+		t.Fatalf("detail status %d staleness %+v, err %v", detail.Code, view.Staleness, err)
+	}
+	// The older delivery is acknowledged first, which leaves the newer signal
+	// open for its follow-up task.
+	for _, step := range []struct {
+		act      string
+		delivery int
+	}{{"acknowledge", 1}, {"follow-up", 0}} {
+		response := send(http.MethodPost, "/v1/requirements/req-linked/staleness/"+view.Staleness.Deliveries[step.delivery].SignalID+"/"+step.act)
+		if response.Code != http.StatusCreated {
+			t.Fatalf("%s status %d body %s", step.act, response.Code, response.Body.String())
+		}
+		requireReads(step.act, "delivery req-linked", linkedDrift)
+	}
+
+	// The scope resolves before the drift read, and its failure ends the read.
+	captureStandardLog(t)
+	server.Monitor.ResolveScope = func(context.Context) (string, bool, map[string]struct{}, error) {
+		return "", false, nil, errors.New("private scope cause")
+	}
+	response := send(http.MethodGet, "/v1/requirements?limit=1&offset=2")
+	requireCorpusPageAnswer(t, "failed scope", response, nil, corpusArrayPageAnswer{status: http.StatusInternalServerError, body: "internal server error\n"})
+	requireReads("failed scope", "deliveries req-off")
+	server.Monitor.ResolveScope = func(context.Context) (string, bool, map[string]struct{}, error) {
+		return "demo", true, nil, nil
+	}
+	list("resolved scope", "limit=1&offset=2", map[string][]string{"req-off": {"names-off-page"}})
+	requireReads("resolved scope", "deliveries req-off", "drift requirements=[req-off] tasks=[]")
 }
