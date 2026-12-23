@@ -302,8 +302,9 @@ function crateInsight(detail: CrateDetail) {
 
 /**
  * `GET /v1/monitor` as the server serves it: one page of observations and
- * activity, newest first, with both workspace totals and every unresolved
- * drift record (component-monitor-drift). A spec overrides any field.
+ * activity, newest first, with both workspace totals, and one page of open
+ * drift, oldest first, whose count and oldest age cover every open record
+ * (component-monitor-drift). A spec overrides any field.
  */
 export function monitorStatus(overrides: Partial<MonitorStatus> = {}): MonitorStatus {
   return {

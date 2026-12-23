@@ -1,14 +1,17 @@
-import { useQuery } from '@tanstack/react-query'
+import { useQueries, useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { ExternalLink } from 'lucide-react'
+import { useState } from 'react'
 import { useWorkspaceCapability, useWorkspaceSelection } from '../components/app-shell'
 import { DriftResolutionForm } from '../components/documents/drift-resolution-form'
 import { MonitorReports } from '../components/reports/monitor-reports'
 import { Badge } from '../components/ui/badge'
+import { Button } from '../components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '../components/ui/card'
 import { readableError } from '../components/ui/error-state'
 import { PageHeader } from '../components/ui/page-header'
 import { fetchMonitorStatus, fetchRequirements } from '../lib/api'
+import type { MonitorStatus, RepositoryDrift } from '../lib/types'
 import { fullTime } from '../lib/utils'
 
 // The signal kinds in plain words (conveyor:internal/monitor/types.go); an
@@ -31,21 +34,18 @@ function signalKindLabel(kind: string) {
 const restingControls =
   'transition-opacity pointer-fine:opacity-80 group-hover/drift:opacity-100 group-focus-within/drift:opacity-100'
 
+// The server's default page. The first read asks for no page and gets this
+// one, and each later page asks for it at the next offset.
+const driftPageSize = 50
+
 export function MonitorPage() {
   const { workspace } = useWorkspaceSelection()
-  const canManageWorkspace = useWorkspaceCapability('manage_workspace')
   const { data: status, error } = useQuery({
     queryKey: ['monitor', workspace],
     queryFn: () => fetchMonitorStatus(workspace),
     enabled: Boolean(workspace),
     refetchInterval: 15_000,
   })
-  const { data: requirements = [], isPending: requirementsPending } = useQuery({
-    queryKey: ['requirements', workspace, 'monitor-resolution'],
-    queryFn: () => fetchRequirements(workspace),
-    enabled: Boolean(workspace && (status?.drift_count ?? 0) > 0),
-  })
-  const confirmedRequirements = requirements.filter((item) => item.current_version?.confirmed)
   // The server serves observations newest first. The card shows the first 20
   // and counts every observation of the workspace; an older server serves no
   // total, so the count falls back to the served rows.
@@ -113,75 +113,8 @@ export function MonitorPage() {
           {/* The workspace's reports with their filters in the address
               (component-feedback-reports invariant 26). */}
           <MonitorReports />
-          <Card className="mt-6">
-            <CardHeader>
-              <CardTitle>Unreconciled changes</CardTitle>
-              <Badge variant={(status?.drift_count ?? 0) > 0 ? 'attention' : 'positive'}>
-                {status?.drift_count ?? 0}
-              </Badge>
-            </CardHeader>
-            <CardContent className="divide-y divide-border py-0">
-              {(status?.drift ?? []).map((item) => (
-                <div
-                  key={item.id}
-                  data-drift-row
-                  className="group/drift flex flex-wrap items-center gap-x-4 gap-y-2 py-2.5"
-                >
-                  <div className="min-w-0 flex-1 max-md:basis-[60%] md:basis-80">
-                    <div className="flex min-w-0 flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
-                      <span className="text-sm font-medium">{item.repository}</span>
-                      <span className="text-xs text-muted" title={item.kind}>
-                        {signalKindLabel(item.kind)}
-                      </span>
-                      <span className="font-mono text-xs text-faint" title={item.commit_sha || item.id}>
-                        {item.commit_sha ? item.commit_sha.slice(0, 8) : item.id}
-                      </span>
-                      <span className="text-xs text-muted" title={fullTime(item.detected_at)}>
-                        Detected {age(item.detected_at)} ago
-                      </span>
-                      <Link
-                        to="/w/$workspaceId/tasks/$taskId"
-                        params={{ workspaceId: workspace, taskId: item.task_id }}
-                        className="text-xs text-primary hover:underline"
-                      >
-                        Task
-                      </Link>
-                      <a
-                        href={item.source_url}
-                        target="_blank"
-                        rel="noreferrer"
-                        aria-label="Open source signal"
-                        className="self-center text-muted hover:text-foreground"
-                      >
-                        <ExternalLink className="size-3.5" />
-                      </a>
-                    </div>
-                    {item.system_design_id && (
-                      <p data-drift-scope className="mt-0.5 truncate text-xs text-muted">
-                        Design <span className="font-mono">{item.system_design_id}</span>
-                        {item.system_design_version != null && ` v${item.system_design_version}`}
-                      </p>
-                    )}
-                  </div>
-                  {canManageWorkspace && (
-                    <div className={`min-w-0 max-md:order-last max-md:w-full ${restingControls}`}>
-                      <DriftResolutionForm
-                        drift={item}
-                        surface="monitor"
-                        compact
-                        requirements={confirmedRequirements}
-                        requirementsPending={requirementsPending}
-                        workspace={workspace}
-                      />
-                    </div>
-                  )}
-                </div>
-              ))}
-              {status && (status.drift_count ?? 0) === 0 && (
-                <p className="py-4 text-center text-sm text-muted">No unreconciled repository changes.</p>
-              )}
-            </CardContent>
-          </Card>
+          {/* The key drops the pages asked for on a workspace switch. */}
+          <DriftCard key={workspace} workspace={workspace} status={status} />
           <Card className="mt-4" data-monitor-observations>
             <CardHeader>
               <CardTitle>Recent observations</CardTitle>
@@ -230,6 +163,133 @@ export function MonitorPage() {
         </div>
       </div>
     </div>
+  )
+}
+
+// The open drift, oldest first. The first page comes with the page's own
+// status read, and its count covers every open record. Each later page is its
+// own query under the monitor key, so the same poll and the refresh after a
+// resolution reach it. The card keeps only the number of pages asked for: a
+// page past the count is not read, and a list that moves between two reads
+// repairs itself at the next poll (component-monitor-drift;
+// component-web-dashboard; DEC-197).
+function DriftCard({ workspace, status }: { workspace: string; status?: MonitorStatus }) {
+  const canManageWorkspace = useWorkspaceCapability('manage_workspace')
+  const [pages, setPages] = useState(1)
+  const count = status?.drift_count ?? 0
+  const offsets: number[] = []
+  for (let offset = driftPageSize; offset < pages * driftPageSize && offset < count; offset += driftPageSize)
+    offsets.push(offset)
+  const later = useQueries({
+    queries: offsets.map((offset) => ({
+      queryKey: ['monitor', workspace, 'drift', offset],
+      queryFn: () => fetchMonitorStatus(workspace, { limit: driftPageSize, offset }),
+      refetchInterval: 15_000,
+    })),
+  })
+  // One row for each id: a record can move from one page to another between
+  // two reads.
+  const byID = new Map<string, RepositoryDrift>()
+  for (const item of [status, ...later.map((page) => page.data)].flatMap((page) => page?.drift ?? []))
+    if (!byID.has(item.id)) byID.set(item.id, item)
+  const rows = [...byID.values()]
+  const failed = later.filter((page) => page.isError)
+  const loading = later.some((page) => page.isPending)
+  const hasNextPage = rows.length < count && pages * driftPageSize < count
+  const { data: requirements = [], isPending: requirementsPending } = useQuery({
+    queryKey: ['requirements', workspace, 'monitor-resolution'],
+    queryFn: () => fetchRequirements(workspace),
+    enabled: Boolean(workspace && count > 0),
+  })
+  const confirmedRequirements = requirements.filter((item) => item.current_version?.confirmed)
+  return (
+    <Card className="mt-6" data-monitor-drift>
+      <CardHeader>
+        <CardTitle>Unreconciled changes</CardTitle>
+        <Badge data-drift-total variant={count > 0 ? 'attention' : 'positive'}>
+          {count}
+        </Badge>
+      </CardHeader>
+      <CardContent className="divide-y divide-border py-0">
+        {rows.map((item) => (
+          <div key={item.id} data-drift-row className="group/drift flex flex-wrap items-center gap-x-4 gap-y-2 py-2.5">
+            <div className="min-w-0 flex-1 max-md:basis-[60%] md:basis-80">
+              <div className="flex min-w-0 flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
+                <span className="text-sm font-medium">{item.repository}</span>
+                <span className="text-xs text-muted" title={item.kind}>
+                  {signalKindLabel(item.kind)}
+                </span>
+                <span className="font-mono text-xs text-faint" title={item.commit_sha || item.id}>
+                  {item.commit_sha ? item.commit_sha.slice(0, 8) : item.id}
+                </span>
+                <span className="text-xs text-muted" title={fullTime(item.detected_at)}>
+                  Detected {age(item.detected_at)} ago
+                </span>
+                <Link
+                  to="/w/$workspaceId/tasks/$taskId"
+                  params={{ workspaceId: workspace, taskId: item.task_id }}
+                  className="text-xs text-primary hover:underline"
+                >
+                  Task
+                </Link>
+                <a
+                  href={item.source_url}
+                  target="_blank"
+                  rel="noreferrer"
+                  aria-label="Open source signal"
+                  className="self-center text-muted hover:text-foreground"
+                >
+                  <ExternalLink className="size-3.5" />
+                </a>
+              </div>
+              {item.system_design_id && (
+                <p data-drift-scope className="mt-0.5 truncate text-xs text-muted">
+                  Design <span className="font-mono">{item.system_design_id}</span>
+                  {item.system_design_version != null && ` v${item.system_design_version}`}
+                </p>
+              )}
+            </div>
+            {canManageWorkspace && (
+              <div className={`min-w-0 max-md:order-last max-md:w-full ${restingControls}`}>
+                <DriftResolutionForm
+                  drift={item}
+                  surface="monitor"
+                  compact
+                  requirements={confirmedRequirements}
+                  requirementsPending={requirementsPending}
+                  workspace={workspace}
+                />
+              </div>
+            )}
+          </div>
+        ))}
+        {status && count === 0 && (
+          <p className="py-4 text-center text-sm text-muted">No unreconciled repository changes.</p>
+        )}
+        {failed.length > 0 ? (
+          <div role="alert" className="flex flex-wrap items-center justify-center gap-2 py-3 text-sm">
+            <span className="text-failure">Some changes did not load.</span>
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => {
+                for (const page of failed) void page.refetch({ cancelRefetch: false })
+              }}
+            >
+              Try again
+            </Button>
+          </div>
+        ) : (
+          (loading || hasNextPage) && (
+            <div className="flex justify-center py-3">
+              <Button size="sm" variant="secondary" disabled={loading} onClick={() => setPages(pages + 1)}>
+                {loading ? 'Loading…' : 'Load more'}
+              </Button>
+            </div>
+          )
+        )}
+      </CardContent>
+    </Card>
   )
 }
 
