@@ -93,11 +93,17 @@ func buildSystemDesignView(document core.SystemDesign, versions []core.SystemDes
 	return view
 }
 
+// listSystemDesigns serves one page of the System Design list. It reads the
+// version summaries and the drift counts of the designs on that page only
+// (DEC-197 rule 5; component-http-api).
 func (s *Server) listSystemDesigns(w http.ResponseWriter, r *http.Request) {
-	items, err := s.Store.ListSystemDesigns(r.Context(), r.URL.Query().Get("include_archived") == "true")
+	page, ok := readListPage(w, r, defaultHistoryPageLimit)
+	if !ok {
+		return
+	}
+	items, total, err := s.Store.ListSystemDesignPage(r.Context(), r.URL.Query().Get("include_archived") == "true", page.query())
 	if err != nil {
-		log.Printf("handle system design request: %v", err)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+		writeStoreFailure(w, r, err)
 		return
 	}
 	views := make([]systemDesignSummary, 0, len(items))
@@ -105,8 +111,10 @@ func (s *Server) listSystemDesigns(w http.ResponseWriter, r *http.Request) {
 	// confirmation after the row read cannot drop current_version
 	// (component-document-corpus).
 	selections := make([]store.DocumentVersionSelection, 0, len(items))
+	designIDs := make([]string, 0, len(items))
 	for _, item := range items {
 		selections = append(selections, store.DocumentVersionSelection{ID: item.ID, CurrentVersion: item.CurrentVersion})
+		designIDs = append(designIDs, item.ID)
 	}
 	versions, err := s.Store.ListSystemDesignVersionSummaries(r.Context(), selections)
 	if err != nil {
@@ -116,9 +124,9 @@ func (s *Server) listSystemDesigns(w http.ResponseWriter, r *http.Request) {
 	}
 	driftCounts := map[string]int{}
 	if s.Monitor != nil {
-		driftCounts, err = s.Store.ListActiveSystemDesignDriftCounts(r.Context())
+		driftCounts, err = s.Store.ListPageDesignDriftCounts(r.Context(), designIDs)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			writeStoreFailure(w, r, err)
 			return
 		}
 	}
@@ -137,6 +145,7 @@ func (s *Server) listSystemDesigns(w http.ResponseWriter, r *http.Request) {
 		summary.DriftCount = driftCounts[item.ID]
 		views = append(views, summary)
 	}
+	page.writeHeaders(w, total)
 	writeJSON(w, http.StatusOK, views)
 }
 func (s *Server) getSystemDesign(w http.ResponseWriter, r *http.Request) {
@@ -189,20 +198,12 @@ func systemDesignDetailWithSizeWarnings(view systemDesignView) systemDesignDetai
 	return detail
 }
 func (s *Server) listSystemDesignVersions(w http.ResponseWriter, r *http.Request) {
-	page, ok := readListPage(w, r, 0)
+	page, ok := readListPage(w, r, defaultHistoryPageLimit)
 	if !ok {
 		return
 	}
-	items, err := s.Store.ListSystemDesignVersions(r.Context(), chi.URLParam(r, "id"))
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
-		return
-	}
-	if items == nil {
-		items = []core.SystemDesignVersion{}
-	}
-	items = sliceTokenAndCorpusPage(w, page, items)
-	writeJSON(w, http.StatusOK, items)
+	items, total, err := s.Store.ListSystemDesignVersionPage(r.Context(), chi.URLParam(r, "id"), page.query())
+	writeCorpusPage(w, r, page, items, total, err)
 }
 
 type systemDesignMutation struct {
@@ -410,21 +411,12 @@ func (s *Server) dismissSystemDesignVersion(w http.ResponseWriter, r *http.Reque
 }
 
 func (s *Server) listDecisions(w http.ResponseWriter, r *http.Request) {
-	page, ok := readListPage(w, r, 0)
+	page, ok := readListPage(w, r, defaultHistoryPageLimit)
 	if !ok {
 		return
 	}
-	items, err := s.Store.ListDecisions(r.Context())
-	if err != nil {
-		log.Printf("handle system design request: %v", err)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
-		return
-	}
-	if items == nil {
-		items = []core.Decision{}
-	}
-	items = sliceTokenAndCorpusPage(w, page, items)
-	writeJSON(w, http.StatusOK, items)
+	items, total, err := s.Store.ListDecisionPage(r.Context(), page.query())
+	writeCorpusPage(w, r, page, items, total, err)
 }
 
 // listDecisionCitations serves GET /v1/decision-citations: the live documents

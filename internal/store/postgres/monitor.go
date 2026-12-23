@@ -895,6 +895,65 @@ func (s *Store) ListUnresolvedDrift(ctx context.Context) ([]monitor.Drift, error
 	return result, rows.Err()
 }
 
+func (s *Store) ListRequirementPageDrift(ctx context.Context, requirementIDs, taskIDs []string) ([]monitor.Drift, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "ListRequirementPageDrift")
+	requirements, tasks := store.DriftSelectionIDs(requirementIDs), store.DriftSelectionIDs(taskIDs)
+	if len(requirements) == 0 && len(tasks) == 0 {
+		return nil, nil
+	}
+	rows, err := s.boundary.Query(ctx, "SELECT "+driftColumns+` FROM repository_drift
+		WHERE workspace_id=$1 AND resolved_at IS NULL
+		  AND (requirement_id=ANY($2::text[]) OR task_id=ANY($3::text[]))
+		ORDER BY detected_at,id`, workspace(ctx), requirements, tasks)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var result []monitor.Drift
+	for rows.Next() {
+		drift, scanErr := scanDrift(rows, workspace(ctx))
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		result = append(result, drift)
+	}
+	rows.Close()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func (s *Store) ListPageDesignDriftCounts(ctx context.Context, designIDs []string) (map[string]int, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "ListPageDesignDriftCounts")
+	counts := map[string]int{}
+	designs := store.DriftSelectionIDs(designIDs)
+	if len(designs) == 0 {
+		return counts, nil
+	}
+	rows, err := s.boundary.Query(ctx, `SELECT system_design_id,COUNT(*)
+		FROM repository_drift
+		WHERE workspace_id=$1 AND resolved_at IS NULL AND system_design_id=ANY($2::text[])
+		GROUP BY system_design_id`, workspace(ctx), designs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var documentID string
+		var count int
+		if err = rows.Scan(&documentID, &count); err != nil {
+			return nil, err
+		}
+		counts[documentID] = count
+	}
+	rows.Close()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return counts, nil
+}
+
 func (s *Store) ListActiveSystemDesignDriftCounts(ctx context.Context) (map[string]int, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ListActiveSystemDesignDriftCounts")
 	rows, err := s.boundary.Query(ctx, `SELECT system_design_id,count(*)

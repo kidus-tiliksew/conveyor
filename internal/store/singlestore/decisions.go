@@ -333,6 +333,67 @@ func (s *Store) ListDecisionCitations(ctx context.Context) ([]core.DecisionCitat
 	return citations, nil
 }
 
+// ListDecisionPage reads one page of ListDecisions, then the supersession
+// records of that page's decisions in one statement. The unpaged read loads no
+// supersession record.
+func (s *Store) ListDecisionPage(ctx context.Context, page store.PageQuery) ([]core.Decision, int, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "ListDecisionPage")
+	decisions, total, err := readDocumentWindow(ctx, s, page, documentWindow{
+		selection: decisionSelect, table: `decisions`,
+		where: ` WHERE workspace_id=?`, order: `CAST(SUBSTRING(id,5) AS SIGNED),id`,
+		args: []any{documentWorkspace(ctx)},
+	}, func(rows *documentResultSet) (core.Decision, error) { return scanDecision(rows, "") })
+	if err != nil {
+		return nil, 0, err
+	}
+	ids := make([]string, len(decisions))
+	for i := range decisions {
+		ids[i] = decisions[i].ID
+	}
+	entries, err := s.listPageDecisionSweeps(ctx, ids)
+	if err != nil {
+		return nil, 0, err
+	}
+	for i := range decisions {
+		decisions[i].Sweep = decisionSupersessionSweep(entries[decisions[i].ID])
+	}
+	return decisions, total, nil
+}
+
+// listPageDecisionSweeps reads the supersession records of the named
+// decisions, grouped by decision. No ID runs no statement. A page holds at
+// most store.MaxTaskOperationsLimit IDs, so one statement binds them all.
+func (s *Store) listPageDecisionSweeps(ctx context.Context, decisionIDs []string) (map[string][]core.DecisionSupersessionSweepEntry, error) {
+	entries := map[string][]core.DecisionSupersessionSweepEntry{}
+	if len(decisionIDs) == 0 {
+		return entries, nil
+	}
+	args := []any{documentWorkspace(ctx)}
+	for _, id := range padStrings(decisionIDs) {
+		args = append(args, id)
+	}
+	rows, err := documentRows(ctx, s.db, decisionSupersessionSweepSelect+
+		` WHERE workspace_id=? AND decision_id IN (`+paddedPlaceholders(len(decisionIDs))+`) ORDER BY decision_id,document_tier,document_id`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		entry, scanErr := scanDecisionSupersessionSweep(rows)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		entries[entry.DecisionID] = append(entries[entry.DecisionID], entry)
+	}
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	if err = rows.Close(); err != nil {
+		return nil, err
+	}
+	return entries, nil
+}
+
 const decisionSupersessionSweepSelect = `SELECT decision_id,superseded_decision_id,document_tier,document_id,status,detected_by,detected_at,resolved_by,resolved_at FROM decision_supersession_sweeps`
 
 type decisionSupersessionSweepScanner interface {

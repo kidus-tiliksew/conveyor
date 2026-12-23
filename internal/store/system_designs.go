@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -93,6 +94,28 @@ func (m *memory) ListSystemDesigns(ctx context.Context, includeArchived bool) ([
 		return out[i].ID < out[j].ID
 	})
 	return out, nil
+}
+
+func (m *memory) ListSystemDesignPage(ctx context.Context, includeArchived bool, page PageQuery) ([]core.SystemDesign, int, error) {
+	if err := page.Validate(); err != nil {
+		return nil, 0, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	workspace := workspaceOrDefault(ctx, "")
+	selected := []core.SystemDesign{}
+	for key, item := range m.systemDesigns {
+		if key.workspace == workspace && (includeArchived || !item.Archived) {
+			selected = append(selected, item)
+		}
+	}
+	window, total := memoryWindow(page, selected, func(a, b core.SystemDesign) int {
+		return cmp.Or(cmp.Compare(a.Category, b.Category), cmp.Compare(a.Title, b.Title), cmp.Compare(a.ID, b.ID))
+	})
+	for i := range window {
+		window[i].SupersededBy = append([]string(nil), window[i].SupersededBy...)
+	}
+	return window, total, nil
 }
 
 func (m *memory) ArchiveSystemDesign(ctx context.Context, id, actor string, supersededBy []string) error {
@@ -367,6 +390,17 @@ func (m *memory) ListSystemDesignVersions(ctx context.Context, documentID string
 	return append([]core.SystemDesignVersion(nil), versions...), nil
 }
 
+func (m *memory) ListSystemDesignVersionPage(ctx context.Context, documentID string, page PageQuery) ([]core.SystemDesignVersion, int, error) {
+	if err := page.Validate(); err != nil {
+		return nil, 0, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	stored := m.systemDesignVersions[memoryScopedKey{workspace: workspaceOrDefault(ctx, ""), id: documentID}]
+	window, total := memoryVersionWindow(page, stored)
+	return window, total, nil
+}
+
 func (m *memory) ListGovernanceDesigns(ctx context.Context, repository string) ([]core.GovernanceDesignContext, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -598,6 +632,28 @@ func (m *memory) ListDecisions(ctx context.Context) ([]core.Decision, error) {
 	}
 	sort.Slice(out, func(i, j int) bool { return decisionOrdinal(out[i].ID) < decisionOrdinal(out[j].ID) })
 	return out, nil
+}
+
+func (m *memory) ListDecisionPage(ctx context.Context, page PageQuery) ([]core.Decision, int, error) {
+	if err := page.Validate(); err != nil {
+		return nil, 0, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	workspace := workspaceOrDefault(ctx, "")
+	selected := []core.Decision{}
+	for key, item := range m.decisions {
+		if key.workspace == workspace {
+			selected = append(selected, item)
+		}
+	}
+	window, total := memoryWindow(page, selected, func(a, b core.Decision) int {
+		return cmp.Or(cmp.Compare(decisionOrdinal(a.ID), decisionOrdinal(b.ID)), cmp.Compare(a.ID, b.ID))
+	})
+	for i := range window {
+		window[i] = m.decisionWithSupersessionSweepLocked(window[i])
+	}
+	return window, total, nil
 }
 
 // ListDecisionCitations reads the workspace's decision IDs and every live

@@ -554,6 +554,11 @@ func (c *taskDetailCountingStore) ListCheckpointContextCandidates(a0 context.Con
 	return c.Store.ListCheckpointContextCandidates(a0, a1)
 }
 
+func (c *taskDetailCountingStore) ListDecisionPage(a0 context.Context, a1 store.PageQuery) ([]core.Decision, int, error) {
+	c.count("ListDecisionPage")
+	return c.Store.ListDecisionPage(a0, a1)
+}
+
 func (c *taskDetailCountingStore) ListDecisions(a0 context.Context) ([]core.Decision, error) {
 	c.count("ListDecisions")
 	return c.Store.ListDecisions(a0)
@@ -724,9 +729,24 @@ func (c *taskDetailCountingStore) ListPlanningSessions(a0 context.Context) ([]co
 	return c.Store.ListPlanningSessions(a0)
 }
 
+func (c *taskDetailCountingStore) ListReferenceDocumentPage(a0 context.Context, a1 bool, a2 store.PageQuery) ([]core.ReferenceDocument, int, error) {
+	c.count("ListReferenceDocumentPage")
+	return c.Store.ListReferenceDocumentPage(a0, a1, a2)
+}
+
+func (c *taskDetailCountingStore) ListPageDesignDriftCounts(a0 context.Context, a1 []string) (map[string]int, error) {
+	c.count("ListPageDesignDriftCounts")
+	return c.Store.ListPageDesignDriftCounts(a0, a1)
+}
+
 func (c *taskDetailCountingStore) ListReferenceDocumentEvents(a0 context.Context, a1 string) ([]core.Event, error) {
 	c.count("ListReferenceDocumentEvents")
 	return c.Store.ListReferenceDocumentEvents(a0, a1)
+}
+
+func (c *taskDetailCountingStore) ListReferenceDocumentVersionPage(a0 context.Context, a1 string, a2 store.PageQuery) ([]core.ReferenceDocumentVersion, int, error) {
+	c.count("ListReferenceDocumentVersionPage")
+	return c.Store.ListReferenceDocumentVersionPage(a0, a1, a2)
 }
 
 func (c *taskDetailCountingStore) ListReferenceDocumentVersions(a0 context.Context, a1 string) ([]core.ReferenceDocumentVersion, error) {
@@ -774,6 +794,16 @@ func (c *taskDetailCountingStore) ListRequirementServes(a0 context.Context) ([]c
 	return c.Store.ListRequirementServes(a0)
 }
 
+func (c *taskDetailCountingStore) ListRequirementPage(a0 context.Context, a1 bool, a2 store.PageQuery) ([]core.Requirement, int, error) {
+	c.count("ListRequirementPage")
+	return c.Store.ListRequirementPage(a0, a1, a2)
+}
+
+func (c *taskDetailCountingStore) ListRequirementVersionPage(a0 context.Context, a1 string, a2 store.PageQuery) ([]core.RequirementVersion, int, error) {
+	c.count("ListRequirementVersionPage")
+	return c.Store.ListRequirementVersionPage(a0, a1, a2)
+}
+
 func (c *taskDetailCountingStore) ListRequirementVersions(a0 context.Context, a1 string) ([]core.RequirementVersion, error) {
 	c.count("ListRequirementVersions")
 	return c.Store.ListRequirementVersions(a0, a1)
@@ -792,6 +822,16 @@ func (c *taskDetailCountingStore) ListReviewRoundSeats(a0 context.Context, a1 st
 func (c *taskDetailCountingStore) ListSystemDesignEvents(a0 context.Context, a1 string) ([]core.Event, error) {
 	c.count("ListSystemDesignEvents")
 	return c.Store.ListSystemDesignEvents(a0, a1)
+}
+
+func (c *taskDetailCountingStore) ListSystemDesignPage(a0 context.Context, a1 bool, a2 store.PageQuery) ([]core.SystemDesign, int, error) {
+	c.count("ListSystemDesignPage")
+	return c.Store.ListSystemDesignPage(a0, a1, a2)
+}
+
+func (c *taskDetailCountingStore) ListSystemDesignVersionPage(a0 context.Context, a1 string, a2 store.PageQuery) ([]core.SystemDesignVersion, int, error) {
+	c.count("ListSystemDesignVersionPage")
+	return c.Store.ListSystemDesignVersionPage(a0, a1, a2)
 }
 
 func (c *taskDetailCountingStore) ListSystemDesignVersions(a0 context.Context, a1 string) ([]core.SystemDesignVersion, error) {

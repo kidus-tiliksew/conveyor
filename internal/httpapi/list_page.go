@@ -10,13 +10,13 @@ import (
 )
 
 // Default pages for list routes whose rows grow with workspace history
-// (DEC-105(4)). A document or membership list passes no default.
+// (DEC-197 rule 5). A token or membership list passes no default.
 const (
 	// defaultInboxPageLimit is the default page of the operator inbox and its
 	// act log.
 	defaultInboxPageLimit = 50
-	// defaultHistoryPageLimit is the default page of a task's jobs and events
-	// and of the suggested environments.
+	// defaultHistoryPageLimit is the default page of a task's jobs and events,
+	// of the suggested environments, and of the seven document lists.
 	defaultHistoryPageLimit = 100
 )
 

@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"mime/multipart"
 	"net/http"
 	"net/url"
@@ -90,11 +91,18 @@ func (a *planAPI) send(ctx context.Context, method, path, contentType string, bo
 }
 
 func (a *planAPI) sendWithHeaders(ctx context.Context, method, path, contentType string, headers map[string]string, body []byte, out any) error {
+	_, err := a.exchange(ctx, method, path, contentType, headers, body, out)
+	return err
+}
+
+// exchange sends one request, decodes the answer into out, and returns the
+// answer's headers, which a paged read needs.
+func (a *planAPI) exchange(ctx context.Context, method, path, contentType string, headers map[string]string, body []byte, out any) (http.Header, error) {
 	if a.configErr != nil {
-		return a.configErr
+		return nil, a.configErr
 	}
 	if !a.allowConfirmDismiss && planForbiddenRoute(path) {
-		return fmt.Errorf("plan push refuses %s %s: push never calls a confirm or dismiss route", method, path)
+		return nil, fmt.Errorf("plan push refuses %s %s: push never calls a confirm or dismiss route", method, path)
 	}
 	var reader io.Reader
 	if body != nil {
@@ -102,7 +110,7 @@ func (a *planAPI) sendWithHeaders(ctx context.Context, method, path, contentType
 	}
 	request, err := http.NewRequestWithContext(ctx, method, a.base+path, reader)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if contentType != "" {
 		request.Header.Set("Content-Type", contentType)
@@ -118,31 +126,110 @@ func (a *planAPI) sendWithHeaders(ctx context.Context, method, path, contentType
 	}
 	response, err := a.httpClient.Do(request)
 	if err != nil {
-		return fmt.Errorf("%s %s: %w", method, path, err)
+		return nil, fmt.Errorf("%s %s: %w", method, path, err)
 	}
 	defer response.Body.Close()
 	data, err := io.ReadAll(response.Body)
 	if err != nil {
-		return fmt.Errorf("%s %s: read answer: %w", method, path, err)
+		return nil, fmt.Errorf("%s %s: read answer: %w", method, path, err)
 	}
 	if response.StatusCode < 200 || response.StatusCode > 299 {
 		message := strings.TrimSpace(string(data))
 		if response.StatusCode == http.StatusUnauthorized && a.credential != nil {
 			message = fmt.Sprintf("%s (%s)", message, a.credential())
 		}
-		return &planAPIError{Method: method, Path: path, Status: response.StatusCode, Message: message}
+		return nil, &planAPIError{Method: method, Path: path, Status: response.StatusCode, Message: message}
 	}
 	if out == nil {
-		return nil
+		return response.Header, nil
 	}
 	if err := json.Unmarshal(data, out); err != nil {
-		return fmt.Errorf("%s %s: decode answer: %w", method, path, err)
+		return nil, fmt.Errorf("%s %s: decode answer: %w", method, path, err)
 	}
-	return nil
+	return response.Header, nil
 }
 
 func (a *planAPI) get(ctx context.Context, path string, out any) error {
 	return a.send(ctx, http.MethodGet, path, "", nil, out)
+}
+
+const (
+	planCorpusPageLimit    = 200
+	planCorpusMaxOffset    = math.MaxInt32
+	planCorpusRequestLimit = 10000
+)
+
+// planVersionKey identifies one version of one document. A version number
+// alone repeats across documents.
+type planVersionKey struct {
+	document string
+	version  int
+}
+
+func (k planVersionKey) String() string { return fmt.Sprintf("version %d", k.version) }
+
+// readPlanCorpusPages reads every page of a document list, because the server
+// answers a request without a page with the first 100 records (DEC-197 rule 5).
+// key names each record.
+func readPlanCorpusPages[T any, K comparable](ctx context.Context, a *planAPI, path string, key func(T) K) ([]T, error) {
+	return readPlanCorpusPagesWithin(ctx, a, path, planCorpusRequestLimit, key)
+}
+
+// readPlanCorpusPagesWithin keeps the first copy of each record in answer
+// order. It stops when it holds as many records as the latest answer counts,
+// when an answer adds no new record, or when an answer carries no count, which
+// is the whole list of a server without pages. The next page starts after the
+// rows received, not the rows asked for. A failed request, an unreadable
+// count, or a list that needs more than requests requests fails the whole read.
+//
+// A record that two answers repeat moved between the requests. One answer that
+// repeats a record is no valid list: plan drop must not choose between two
+// rows of one version, so the read fails (DEC-252 rule 4).
+func readPlanCorpusPagesWithin[T any, K comparable](ctx context.Context, a *planAPI, path string, requests int, key func(T) K) ([]T, error) {
+	separator := "?"
+	if strings.Contains(path, "?") {
+		separator = "&"
+	}
+	var records []T
+	seen := map[K]bool{}
+	offset := 0
+	for range requests {
+		pagePath := fmt.Sprintf("%s%slimit=%d&offset=%d", path, separator, planCorpusPageLimit, offset)
+		var rows []T
+		header, err := a.exchange(ctx, http.MethodGet, pagePath, "", nil, nil, &rows)
+		if err != nil {
+			return nil, err
+		}
+		held := len(records)
+		answered := make(map[K]bool, len(rows))
+		for _, row := range rows {
+			id := key(row)
+			if answered[id] {
+				return nil, fmt.Errorf("the factory answered with %v more than once", id)
+			}
+			answered[id] = true
+			if !seen[id] {
+				seen[id] = true
+				records = append(records, row)
+			}
+		}
+		counts := header.Values("X-Conveyor-Total")
+		if len(counts) == 0 {
+			return records, nil
+		}
+		total, err := strconv.Atoi(counts[0])
+		if err != nil || total < 0 {
+			return nil, fmt.Errorf("GET %s: the answer's record count %q is not a whole number", pagePath, counts[0])
+		}
+		if len(records) == held || len(records) >= total {
+			return records, nil
+		}
+		offset += len(rows)
+		if offset > planCorpusMaxOffset {
+			return nil, fmt.Errorf("GET %s: the list is longer than %d records", path, planCorpusMaxOffset)
+		}
+	}
+	return nil, fmt.Errorf("GET %s: the list still grows after %d requests", path, requests)
 }
 
 func (a *planAPI) postJSON(ctx context.Context, path string, body map[string]any, out any) error {
@@ -234,16 +321,19 @@ func (a *planAPI) crate(ctx context.Context, id string) (planCrate, bool, error)
 }
 
 func (a *planAPI) requirementVersions(ctx context.Context, id string) ([]core.RequirementVersion, error) {
-	var versions []core.RequirementVersion
-	err := a.get(ctx, "/v1/requirements/"+planEscape(id)+"/versions", &versions)
-	return versions, err
+	return readPlanCorpusPages(ctx, a, "/v1/requirements/"+planEscape(id)+"/versions", func(version core.RequirementVersion) planVersionKey {
+		return planVersionKey{version.RequirementID, version.Version}
+	})
 }
 
 func (a *planAPI) requirements(ctx context.Context) ([]core.Requirement, error) {
-	var summaries []struct {
+	type requirementSummary struct {
 		Requirement core.Requirement `json:"requirement"`
 	}
-	if err := a.get(ctx, "/v1/requirements?include_archived=true", &summaries); err != nil {
+	summaries, err := readPlanCorpusPages(ctx, a, "/v1/requirements?include_archived=true", func(summary requirementSummary) string {
+		return summary.Requirement.ID
+	})
+	if err != nil {
 		return nil, err
 	}
 	result := make([]core.Requirement, 0, len(summaries))
@@ -262,16 +352,19 @@ func (a *planAPI) systemDesign(ctx context.Context, id string) (core.SystemDesig
 }
 
 func (a *planAPI) systemDesignVersions(ctx context.Context, id string) ([]core.SystemDesignVersion, error) {
-	var versions []core.SystemDesignVersion
-	err := a.get(ctx, "/v1/system-designs/"+planEscape(id)+"/versions", &versions)
-	return versions, err
+	return readPlanCorpusPages(ctx, a, "/v1/system-designs/"+planEscape(id)+"/versions", func(version core.SystemDesignVersion) planVersionKey {
+		return planVersionKey{version.DocumentID, version.Version}
+	})
 }
 
 func (a *planAPI) systemDesigns(ctx context.Context) ([]core.SystemDesign, error) {
-	var summaries []struct {
+	type systemDesignSummary struct {
 		Document core.SystemDesign `json:"document"`
 	}
-	if err := a.get(ctx, "/v1/system-designs?include_archived=true", &summaries); err != nil {
+	summaries, err := readPlanCorpusPages(ctx, a, "/v1/system-designs?include_archived=true", func(summary systemDesignSummary) string {
+		return summary.Document.ID
+	})
+	if err != nil {
 		return nil, err
 	}
 	result := make([]core.SystemDesign, 0, len(summaries))
@@ -288,9 +381,7 @@ func (a *planAPI) decision(ctx context.Context, id string) (core.Decision, bool,
 }
 
 func (a *planAPI) decisions(ctx context.Context) ([]core.Decision, error) {
-	var decisions []core.Decision
-	err := a.get(ctx, "/v1/decisions", &decisions)
-	return decisions, err
+	return readPlanCorpusPages(ctx, a, "/v1/decisions", func(decision core.Decision) string { return decision.ID })
 }
 
 func (a *planAPI) task(ctx context.Context, id string) (core.Task, bool, error) {

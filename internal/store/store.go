@@ -502,6 +502,12 @@ type DocumentStore interface {
 	CreateRequirement(ctx context.Context, requirement core.Requirement, first core.RequirementVersion) (core.Requirement, core.RequirementVersion, error)
 	GetRequirement(ctx context.Context, id string) (core.Requirement, error)
 	ListRequirements(ctx context.Context, includeArchived bool) ([]core.Requirement, error)
+	// The document window reads below each serve one page of the unpaged read
+	// of the same rows, in that read's order, with the count of every row the
+	// read selects. A separate statement counts, so a write between the two
+	// can make the page newer than its count. On an error they return no row
+	// and no count (DEC-197 rule 5; component-http-api).
+	ListRequirementPage(ctx context.Context, includeArchived bool, page PageQuery) ([]core.Requirement, int, error)
 	ArchiveRequirement(ctx context.Context, id, actor string, supersededBy []string) error
 	RestoreRequirement(ctx context.Context, id, actor string) error
 	ProposeRequirementVersion(ctx context.Context, version core.RequirementVersion) (core.RequirementVersion, error)
@@ -509,6 +515,7 @@ type DocumentStore interface {
 	DismissRequirementVersion(ctx context.Context, requirementID string, version int) (core.Requirement, core.RequirementVersion, error)
 	GetRequirementVersion(ctx context.Context, requirementID string, version int) (core.RequirementVersion, error)
 	ListRequirementVersions(ctx context.Context, requirementID string) ([]core.RequirementVersion, error)
+	ListRequirementVersionPage(ctx context.Context, requirementID string, page PageQuery) ([]core.RequirementVersion, int, error)
 	ProposeRequirementServes(ctx context.Context, blueprintTaskID, requirementID string, source core.RequirementServesSource, confirm bool) (core.RequirementServesLink, error)
 	ConfirmRequirementServes(ctx context.Context, blueprintTaskID, requirementID string) (core.RequirementServesLink, error)
 	DismissRequirementServes(ctx context.Context, blueprintTaskID, requirementID string) (core.RequirementServesLink, error)
@@ -517,7 +524,12 @@ type DocumentStore interface {
 	SupersedeReferenceDocument(ctx context.Context, documentID string, version core.ReferenceDocumentVersion) (core.ReferenceDocumentVersion, error)
 	GetReferenceDocument(ctx context.Context, documentID string) (core.ReferenceDocument, error)
 	ListReferenceDocuments(ctx context.Context, includeDeleted bool) ([]core.ReferenceDocument, error)
+	ListReferenceDocumentPage(ctx context.Context, includeDeleted bool, page PageQuery) ([]core.ReferenceDocument, int, error)
 	ListReferenceDocumentVersions(ctx context.Context, documentID string) ([]core.ReferenceDocumentVersion, error)
+	// ListReferenceDocumentVersionPage returns ErrNotFound when the document
+	// has no version, as ListReferenceDocumentVersions does. A page past the
+	// end of a document that has versions is empty and no error.
+	ListReferenceDocumentVersionPage(ctx context.Context, documentID string, page PageQuery) ([]core.ReferenceDocumentVersion, int, error)
 	GetReferenceDocumentVersion(ctx context.Context, documentID string, version int) (core.ReferenceDocumentVersion, error)
 	ListReferenceDocumentEvents(ctx context.Context, documentID string) ([]core.Event, error)
 	DeleteReferenceDocument(ctx context.Context, documentID string) error
@@ -525,6 +537,7 @@ type DocumentStore interface {
 	CreateSystemDesign(ctx context.Context, document core.SystemDesign, first core.SystemDesignVersion) (core.SystemDesign, core.SystemDesignVersion, error)
 	GetSystemDesign(ctx context.Context, id string) (core.SystemDesign, error)
 	ListSystemDesigns(ctx context.Context, includeArchived bool) ([]core.SystemDesign, error)
+	ListSystemDesignPage(ctx context.Context, includeArchived bool, page PageQuery) ([]core.SystemDesign, int, error)
 	ArchiveSystemDesign(ctx context.Context, id, actor string, supersededBy []string) error
 	RestoreSystemDesign(ctx context.Context, id, actor string) error
 	CloseArchivedSystemDesignDrift(ctx context.Context) error
@@ -534,17 +547,25 @@ type DocumentStore interface {
 	DismissSystemDesignVersion(ctx context.Context, documentID string, version int) (core.SystemDesign, core.SystemDesignVersion, error)
 	GetSystemDesignVersion(ctx context.Context, documentID string, version int) (core.SystemDesignVersion, error)
 	ListSystemDesignVersions(ctx context.Context, documentID string) ([]core.SystemDesignVersion, error)
+	ListSystemDesignVersionPage(ctx context.Context, documentID string, page PageQuery) ([]core.SystemDesignVersion, int, error)
 	ListSystemDesignEvents(ctx context.Context, documentID string) ([]core.Event, error)
 	ListGovernanceDesigns(ctx context.Context, repository string) ([]core.GovernanceDesignContext, error)
-	// ListActiveSystemDesignDriftCounts is the metadata-only projection used by
-	// the System Design collection; it must not materialize monitor history.
+	// ListActiveSystemDesignDriftCounts is the metadata-only projection of the
+	// whole workspace; it must not materialize monitor history.
 	ListActiveSystemDesignDriftCounts(ctx context.Context) (map[string]int, error)
+	// ListPageDesignDriftCounts is ListActiveSystemDesignDriftCounts for the
+	// named designs only, which the System Design collection reads for one
+	// page. No ID selects no design.
+	ListPageDesignDriftCounts(ctx context.Context, designIDs []string) (map[string]int, error)
 	RecordSystemDesignConsulted(ctx context.Context, documentID string, version int, sessionID, workOrderID string) error
 	ProposeDecision(ctx context.Context, decision core.Decision) (core.Decision, error)
 	ConfirmDecision(ctx context.Context, id string) (core.Decision, error)
 	DismissDecision(ctx context.Context, id string) (core.Decision, error)
 	GetDecision(ctx context.Context, id string) (core.Decision, error)
 	ListDecisions(ctx context.Context) ([]core.Decision, error)
+	// ListDecisionPage also loads the supersession records of the page's
+	// decisions, on every backend.
+	ListDecisionPage(ctx context.Context, page PageQuery) ([]core.Decision, int, error)
 	// ListDecisionCitations derives every pair of a workspace decision and a
 	// live requirement or System Design document whose current confirmed
 	// version names it as a whole token, in bounded batches and ordered as

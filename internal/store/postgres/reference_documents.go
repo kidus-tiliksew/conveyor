@@ -90,6 +90,23 @@ func (s *Store) ListReferenceDocuments(ctx context.Context, includeDeleted bool)
 	return out, rows.Err()
 }
 
+func (s *Store) ListReferenceDocumentPage(ctx context.Context, includeDeleted bool, page store.PageQuery) ([]core.ReferenceDocument, int, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "ListReferenceDocumentPage")
+	return readDocumentWindow(ctx, s, page, documentWindow{
+		selection: `SELECT id,name,current_version,deleted_at,created_at,updated_at FROM reference_documents`, table: `reference_documents`,
+		where: ` WHERE workspace_id=$1 AND ($2 OR deleted_at IS NULL)`, order: `name,id`,
+		args: []any{workspace(ctx), includeDeleted},
+	}, func(rows pgx.Rows) (core.ReferenceDocument, error) {
+		item := core.ReferenceDocument{Workspace: workspace(ctx)}
+		var deleted *time.Time
+		err := rows.Scan(&item.ID, &item.Name, &item.CurrentVersion, &deleted, &item.CreatedAt, &item.UpdatedAt)
+		if deleted != nil {
+			item.DeletedAt = *deleted
+		}
+		return item, err
+	})
+}
+
 func (s *Store) GetReferenceDocument(ctx context.Context, documentID string) (core.ReferenceDocument, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "GetReferenceDocument")
 	item := core.ReferenceDocument{Workspace: workspace(ctx), ID: documentID}
@@ -124,6 +141,26 @@ func (s *Store) ListReferenceDocumentVersions(ctx context.Context, documentID st
 		return nil, fmt.Errorf("%w: reference document %s", store.ErrNotFound, documentID)
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) ListReferenceDocumentVersionPage(ctx context.Context, documentID string, page store.PageQuery) ([]core.ReferenceDocumentVersion, int, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "ListReferenceDocumentVersionPage")
+	versions, total, err := readDocumentWindow(ctx, s, page, documentWindow{
+		selection: `SELECT version,filename,content_type,content,coalesce(supersedes_version,0),created_by,created_at FROM reference_document_versions`, table: `reference_document_versions`,
+		where: ` WHERE workspace_id=$1 AND document_id=$2`, order: `version`,
+		args: []any{workspace(ctx), documentID},
+	}, func(rows pgx.Rows) (core.ReferenceDocumentVersion, error) {
+		item := core.ReferenceDocumentVersion{Workspace: workspace(ctx), DocumentID: documentID}
+		err := rows.Scan(&item.Version, &item.Filename, &item.ContentType, &item.Content, &item.SupersedesVersion, &item.CreatedBy, &item.CreatedAt)
+		return item, err
+	})
+	if err != nil {
+		return nil, 0, err
+	}
+	if total == 0 {
+		return nil, 0, fmt.Errorf("%w: reference document %s", store.ErrNotFound, documentID)
+	}
+	return versions, total, nil
 }
 
 func (s *Store) GetReferenceDocumentVersion(ctx context.Context, documentID string, version int) (core.ReferenceDocumentVersion, error) {

@@ -37,6 +37,15 @@ func (s *legacyMonitorReads) ListUnresolvedDrift(ctx context.Context) ([]monitor
 	return status.Drift, err
 }
 
+// ListRequirementPageDrift keeps the old requirement read: the whole
+// workspace's unresolved drift, filtered outside the database.
+func (s *legacyMonitorReads) ListRequirementPageDrift(ctx context.Context, requirementIDs, taskIDs []string) ([]monitor.Drift, error) {
+	unresolved, err := s.ListUnresolvedDrift(ctx)
+	return slices.DeleteFunc(unresolved, func(drift monitor.Drift) bool {
+		return !slices.Contains(requirementIDs, drift.RequirementID) && !slices.Contains(taskIDs, drift.TaskID)
+	}), err
+}
+
 func TestMonitorReadsBoundedAndHTTPParityIntegration(t *testing.T) {
 	cfg, err := pgxpool.ParseConfig(integrationDatabaseURL(t))
 	if err != nil {

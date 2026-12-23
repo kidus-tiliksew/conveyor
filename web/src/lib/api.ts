@@ -69,6 +69,54 @@ async function getJSON<T>(url: string, signal?: AbortSignal): Promise<T> {
   return response.json() as Promise<T>
 }
 
+const corpusPageLimit = 200
+const corpusMaxOffset = 2147483647
+const corpusRequestLimit = 10000
+
+// readCorpusPages reads every page of a document list, because the server
+// answers a request without a page with the first 100 records (DEC-197 rule 5;
+// component-http-api). It keeps the first copy of each record in answer order
+// and stops when it holds as many records as the latest answer counts, when an
+// answer adds no new record, or when an answer carries no count, which is the
+// whole list of a server without pages. The next page starts after the rows
+// received, not the rows asked for. A failed or cancelled request, an
+// unreadable answer or count, or a list that needs more than requestLimit
+// requests fails the whole read.
+export async function readCorpusPages<T>(
+  url: string,
+  rowKey: (row: T) => string,
+  signal?: AbortSignal,
+  requestLimit = corpusRequestLimit,
+): Promise<T[]> {
+  const separator = url.includes('?') ? '&' : '?'
+  const records = new Map<string, T>()
+  let offset = 0
+  for (let request = 0; request < requestLimit; request++) {
+    const response = await fetch(`${url}${separator}limit=${corpusPageLimit}&offset=${offset}`, { signal })
+    if (!response.ok) throw new Error(apiErrorMessage(await response.text(), response.statusText))
+    const rows = ((await response.json()) as T[] | null) ?? []
+    const held = records.size
+    for (const row of rows) {
+      const key = rowKey(row)
+      if (!records.has(key)) records.set(key, row)
+    }
+    const count = response.headers.get('X-Conveyor-Total')
+    if (count === null) return [...records.values()]
+    const total = /^\d+$/.test(count) ? Number(count) : Number.NaN
+    if (!Number.isSafeInteger(total)) throw new Error('The server sent a record count that is not a whole number.')
+    if (records.size === held || records.size >= total) return [...records.values()]
+    offset += rows.length
+    if (offset > corpusMaxOffset) throw new Error('The list is too long to read.')
+  }
+  throw new Error('The list keeps growing. Try again.')
+}
+
+// A version number repeats across documents, so a version's key names its
+// document too.
+function corpusVersionKey(documentId: string, version: number) {
+  return JSON.stringify([documentId, version])
+}
+
 export function fetchVerificationSummary(workspace: string, taskId: string, cursor = '', signal?: AbortSignal) {
   return getJSON<import('./types').VerificationSummary>(
     workspaceURL(
@@ -1480,7 +1528,10 @@ export function fetchRequirements(
   options: { includeArchived?: boolean } = {},
 ): Promise<import('./types').RequirementSummary[]> {
   const path = options.includeArchived ? '/v1/requirements?include_archived=true' : '/v1/requirements'
-  return getJSON<import('./types').RequirementSummary[]>(workspaceURL(path, workspace))
+  return readCorpusPages<import('./types').RequirementSummary>(
+    workspaceURL(path, workspace),
+    (summary) => summary.requirement.id,
+  )
 }
 export function fetchRequirement(
   requirementId: string,
@@ -1493,8 +1544,9 @@ export function fetchRequirement(
   )
 }
 export function fetchRequirementVersions(requirementId: string, workspace: string, signal?: AbortSignal) {
-  return getJSON<RequirementVersion[]>(
+  return readCorpusPages<RequirementVersion>(
     workspaceURL(`/v1/requirements/${encodeURIComponent(requirementId)}/versions`, workspace),
+    (version) => corpusVersionKey(version.requirement_id, version.version),
     signal,
   )
 }
@@ -1963,14 +2015,20 @@ export async function uploadArtifact(
 }
 
 export function fetchReferenceDocuments(workspace: string) {
-  return getJSON<import('./types').ReferenceDocument[]>(workspaceURL('/v1/reference-documents', workspace))
+  return readCorpusPages<import('./types').ReferenceDocument>(
+    workspaceURL('/v1/reference-documents', workspace),
+    (document) => document.id,
+  )
 }
 export function fetchSystemDesigns(
   workspace: string,
   options: { includeArchived?: boolean } = {},
 ): Promise<import('./types').SystemDesignSummary[]> {
   const path = options.includeArchived ? '/v1/system-designs?include_archived=true' : '/v1/system-designs'
-  return getJSON<import('./types').SystemDesignSummary[]>(workspaceURL(path, workspace))
+  return readCorpusPages<import('./types').SystemDesignSummary>(
+    workspaceURL(path, workspace),
+    (summary) => summary.document.id,
+  )
 }
 export function fetchSystemDesign(
   id: string,
@@ -1983,8 +2041,9 @@ export function fetchSystemDesign(
   )
 }
 export function fetchSystemDesignVersions(workspace: string, id: string) {
-  return getJSON<import('./types').SystemDesignVersion[]>(
+  return readCorpusPages<import('./types').SystemDesignVersion>(
     workspaceURL(`/v1/system-designs/${encodeURIComponent(id)}/versions`, workspace),
+    (version) => corpusVersionKey(version.document_id, version.version),
   )
 }
 export async function confirmSystemDesignVersion(
@@ -2055,7 +2114,11 @@ export async function dismissSystemDesignVersion(workspace: string, id: string, 
 }
 export class SystemDesignConflictError extends Error {}
 export function fetchDecisions(workspace: string, signal?: AbortSignal) {
-  return getJSON<import('./types').Decision[]>(workspaceURL('/v1/decisions', workspace), signal)
+  return readCorpusPages<import('./types').Decision>(
+    workspaceURL('/v1/decisions', workspace),
+    (decision) => decision.id,
+    signal,
+  )
 }
 // One decision with its statement, context and rejected alternatives, for
 // the Inbox's decision-proposal detail (req-operator-next-action AC-2.9).
@@ -2098,8 +2161,9 @@ export async function dismissDecisionSupersessionSweep(
   return response.json() as Promise<import('./types').DecisionSupersessionSweepEntry>
 }
 export function fetchReferenceDocumentVersions(workspace: string, id: string) {
-  return getJSON<import('./types').ReferenceDocumentVersion[]>(
+  return readCorpusPages<import('./types').ReferenceDocumentVersion>(
     workspaceURL(`/v1/reference-documents/${encodeURIComponent(id)}/versions`, workspace),
+    (version) => corpusVersionKey(version.document_id, version.version),
   )
 }
 export async function uploadReferenceDocument(workspace: string, file: File, id?: string) {

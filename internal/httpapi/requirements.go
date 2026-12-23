@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"math"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -132,11 +134,17 @@ func requirementTaskSummaryOf(task store.RequirementDetailTask) requirementTaskS
 	return requirementTaskSummary{ID: task.ID, Title: task.Title, State: task.State}
 }
 
+// listRequirements serves one page of the requirement list. Every joined read
+// names only the requirements on that page (DEC-197 rule 5;
+// component-http-api).
 func (s *Server) listRequirements(w http.ResponseWriter, r *http.Request) {
-	requirements, err := s.Store.ListRequirements(r.Context(), r.URL.Query().Get("include_archived") == "true")
+	page, ok := readListPage(w, r, defaultHistoryPageLimit)
+	if !ok {
+		return
+	}
+	requirements, total, err := s.Store.ListRequirementPage(r.Context(), r.URL.Query().Get("include_archived") == "true", page.query())
 	if err != nil {
-		log.Printf("handle requirement request: %v", err)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+		writeStoreFailure(w, r, err)
 		return
 	}
 	views, err := s.requirementViews(r, requirements, false)
@@ -169,6 +177,7 @@ func (s *Server) listRequirements(w http.ResponseWriter, r *http.Request) {
 			ConfirmationEligible: view.ConfirmationEligible,
 		})
 	}
+	page.writeHeaders(w, total)
 	writeJSON(w, http.StatusOK, summaries)
 }
 
@@ -213,10 +222,26 @@ func requirementDetailWithSizeWarnings(view requirementView) requirementDetailVi
 	return detail
 }
 
-// sliceTokenAndCorpusPage cuts a list that has no default page to the page the
-// request names, and writes the paging headers with the full row count. Without
-// limit it returns the rows unchanged, nil included, and writes no header
-// (DEC-197 rule 4). Call it only after the store list succeeds.
+// writeCorpusPage answers one page of a document list that the store read: the
+// paging headers with the count of the whole list, then the rows as an array.
+// A failed read answers a generic 500 and no paging header (DEC-197).
+func writeCorpusPage[T any](w http.ResponseWriter, r *http.Request, page listPage, rows []T, total int, err error) {
+	if err != nil {
+		writeStoreFailure(w, r, err)
+		return
+	}
+	if rows == nil {
+		rows = []T{}
+	}
+	page.writeHeaders(w, total)
+	writeJSON(w, http.StatusOK, rows)
+}
+
+// sliceTokenAndCorpusPage cuts a token list, which has no default page, to the
+// page the request names, and writes the paging headers with the full row
+// count. Without limit it returns the rows unchanged, nil included, and writes
+// no header (DEC-197 rule 4). Call it only after the store list succeeds. The
+// document lists have a default page and read it from the store.
 func sliceTokenAndCorpusPage[T any](w http.ResponseWriter, page listPage, rows []T) []T {
 	if !page.Paged {
 		return rows
@@ -231,7 +256,7 @@ func sliceTokenAndCorpusPage[T any](w http.ResponseWriter, page listPage, rows [
 
 func (s *Server) listRequirementVersions(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
-	page, ok := readListPage(w, r, 0)
+	page, ok := readListPage(w, r, defaultHistoryPageLimit)
 	if !ok {
 		return
 	}
@@ -239,17 +264,8 @@ func (s *Server) listRequirementVersions(w http.ResponseWriter, r *http.Request)
 		http.Error(w, err.Error(), http.StatusNotFound)
 		return
 	}
-	versions, err := s.Store.ListRequirementVersions(r.Context(), id)
-	if err != nil {
-		log.Printf("handle requirement request: %v", err)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
-		return
-	}
-	if versions == nil {
-		versions = []core.RequirementVersion{}
-	}
-	versions = sliceTokenAndCorpusPage(w, page, versions)
-	writeJSON(w, http.StatusOK, versions)
+	versions, total, err := s.Store.ListRequirementVersionPage(r.Context(), id, page.query())
+	writeCorpusPage(w, r, page, versions, total, err)
 }
 
 func (s *Server) acknowledgeRequirementStaleness(w http.ResponseWriter, r *http.Request) {
@@ -680,21 +696,23 @@ func (s *Server) requirementViews(r *http.Request, requirements []core.Requireme
 	for _, link := range servesLinks {
 		linksByRequirement[link.RequirementID] = append(linksByRequirement[link.RequirementID], link)
 	}
-	activeDrift := []monitor.Drift{}
-	if s.Monitor != nil {
-		unresolved, statusErr := s.Monitor.ListUnresolvedDrift(r.Context())
-		if statusErr != nil {
-			return nil, fmt.Errorf("resolve requirement drift: %w", statusErr)
-		}
-		activeDrift = unresolved
-	}
 	eventsByTask := map[string][]core.Event{}
 	// Staleness needs delivery/context events, not full blueprint activity.
 	taskSet := map[string]bool{}
+	// Active drift names a live requirement or a task reachable from one. An
+	// archived requirement shows no drift, so it selects none.
+	driftRequirementIDs := []string{}
+	driftTaskSet := map[string]bool{}
 	for _, requirement := range requirements {
 		deliveryGraph := deliveryGraphs[requirement.ID]
+		if !requirement.Archived {
+			driftRequirementIDs = append(driftRequirementIDs, requirement.ID)
+		}
 		for taskID := range deliveryReachableTasks(deliveryGraph.Links, requirement.ID) {
 			taskSet[taskID] = true
+			if !requirement.Archived {
+				driftTaskSet[taskID] = true
+			}
 		}
 		for taskID := range directServingTaskIDs(deliveryGraph.Links, requirement.ID) {
 			taskSet[taskID] = true
@@ -705,6 +723,15 @@ func (s *Server) requirementViews(r *http.Request, requirements []core.Requireme
 		taskIDs = append(taskIDs, taskID)
 	}
 	sort.Strings(taskIDs)
+	activeDrift := []monitor.Drift{}
+	if s.Monitor != nil {
+		sort.Strings(driftRequirementIDs)
+		unresolved, driftErr := s.Monitor.ListRequirementPageDrift(r.Context(), driftRequirementIDs, slices.Sorted(maps.Keys(driftTaskSet)))
+		if driftErr != nil {
+			return nil, fmt.Errorf("resolve requirement drift: %w", driftErr)
+		}
+		activeDrift = unresolved
+	}
 	eventsByTask, err = s.Store.ListRequirementDeliveryEventsForTasks(r.Context(), taskIDs)
 	if err != nil {
 		return nil, err

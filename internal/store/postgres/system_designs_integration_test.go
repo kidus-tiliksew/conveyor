@@ -1,12 +1,25 @@
 package postgres
 
 import (
+	"context"
+	"errors"
+	"fmt"
+	"reflect"
 	"slices"
+	"strconv"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/monitor"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
+	"github.com/kidus-tiliksew/conveyor/internal/store/dbmetrics"
 )
 
 func TestSystemDesignOwnershipForeignKeysIntegration(t *testing.T) {
@@ -165,5 +178,493 @@ func TestListGovernanceDesignsOneStatementIntegration(t *testing.T) {
 	// govern, so a malformed row never silently widens or narrows governance.
 	if _, err = st.ListGovernanceDesigns(ctx, "other"); err == nil {
 		t.Fatal("other governance read decoded a malformed governs value")
+	}
+}
+
+// corpusWindowStatement is one statement a window read sent, with the read
+// label its metrics carry.
+type corpusWindowStatement struct {
+	label string
+	sql   string
+	args  []any
+}
+
+// corpusWindowQuerier answers the document window reads with no server. It
+// serves the count 2 and two rows for each table, and records every statement.
+// badScan makes the second row of the named table fail its scan, and failed
+// ends that table's iteration with an error after both rows.
+type corpusWindowQuerier struct {
+	badScan, failed string
+	statements      []corpusWindowStatement
+}
+
+var errCorpusWindow = &pgconn.PgError{Code: "XX000", Message: "corpus window fixture failure"}
+
+func (q *corpusWindowQuerier) record(ctx context.Context, sql string, args []any) {
+	q.statements = append(q.statements, corpusWindowStatement{dbmetrics.ReadLabel(ctx), strings.Join(strings.Fields(sql), " "), args})
+}
+
+func (q *corpusWindowQuerier) Exec(context.Context, string, ...any) (pgconn.CommandTag, error) {
+	return pgconn.CommandTag{}, errors.New("a window read executes nothing")
+}
+
+func (q *corpusWindowQuerier) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	q.record(ctx, sql, args)
+	return &corpusWindowRows{rows: [][]any{{2}}}
+}
+
+func (q *corpusWindowQuerier) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	q.record(ctx, sql, args)
+	at := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	text, none := "", (*time.Time)(nil)
+	table := strings.Fields(sql[strings.Index(sql, "FROM ")+5:])[0]
+	row := func(n int) []any {
+		id := fmt.Sprintf("row-%d", n)
+		switch table {
+		case "requirements":
+			return []any{"demo", id, id, id, int32(1), 0, none, text, text, text, []string(nil), at, at}
+		case "system_designs":
+			return []any{"demo", id, id, id, text, 1, none, text, text, text, []string(nil), at, at}
+		case "reference_documents":
+			return []any{id, id, 1, none, at, at}
+		case "requirement_versions":
+			return []any{"demo", "parent", n, id, []byte(`[]`), text, text, text, text, false, text, none, false, text, none, nil, at, []byte(nil), text}
+		case "system_design_versions":
+			return []any{"demo", "parent", n, id, []byte(`[]`), text, text, text, false, text, none, false, text, none, at, text}
+		case "reference_document_versions":
+			return []any{n, id, text, text, 0, text, at}
+		case "decisions":
+			return []any{"demo", id, text, text, text, text, text, text, text, text, text, none, text, none, text, at}
+		case "decision_supersession_sweeps":
+			return []any{"row-1", "row-0", "requirement", id, "open", text, at, text, none}
+		}
+		if strings.Contains(sql, "COUNT(*)") {
+			return []any{id, n}
+		}
+		return []any{id, text, text, text, text, text, text, 0, int64(0), []string(nil), text, at, none, text}
+	}
+	rows := &corpusWindowRows{rows: [][]any{row(1), row(2)}}
+	if q.badScan == table {
+		rows.badScan = 2
+	}
+	if q.failed == table {
+		rows.failure = errCorpusWindow
+	}
+	return rows, nil
+}
+
+// corpusWindowRows is a pgx.Rows that assigns fixture values to the store's
+// scan targets.
+type corpusWindowRows struct {
+	pgx.Rows
+	rows    [][]any
+	read    int
+	badScan int
+	failure error
+	ended   bool
+}
+
+func (r *corpusWindowRows) Next() bool {
+	if r.read == len(r.rows) {
+		r.ended = true
+		return false
+	}
+	r.read++
+	return true
+}
+func (r *corpusWindowRows) Close() {}
+func (r *corpusWindowRows) Err() error {
+	if r.ended {
+		return r.failure
+	}
+	return nil
+}
+func (r *corpusWindowRows) Scan(dest ...any) error {
+	if r.read == 0 {
+		r.read = 1
+	}
+	if r.read == r.badScan {
+		return errCorpusWindow
+	}
+	values := r.rows[r.read-1]
+	if len(values) != len(dest) {
+		return fmt.Errorf("fixture row has %d values for %d targets", len(values), len(dest))
+	}
+	for i, value := range values {
+		target := reflect.ValueOf(dest[i]).Elem()
+		source := reflect.ValueOf(value)
+		switch {
+		case !source.IsValid():
+			target.SetZero()
+		case source.CanConvert(target.Type()):
+			target.Set(source.Convert(target.Type()))
+		case target.Kind() == reflect.Pointer && source.CanConvert(target.Type().Elem()):
+			target.Set(reflect.New(target.Type().Elem()))
+			target.Elem().Set(source.Convert(target.Type().Elem()))
+		default:
+			return fmt.Errorf("fixture value %d is a %T for a %s", i, value, target.Type())
+		}
+	}
+	return nil
+}
+
+// corpusWindowReads calls each new read once and reports how many rows and
+// what count it returned.
+var corpusWindowReads = []struct {
+	label  string
+	tables []string
+	where  string
+	order  string
+	args   []any
+	read   func(context.Context, *Store) (rows, total int, err error)
+}{
+	{"ListRequirementPage", []string{"requirements"}, "workspace_id=$1 AND ($2 OR archived_at IS NULL)", "title,id", []any{true}, func(ctx context.Context, s *Store) (int, int, error) {
+		rows, total, err := s.ListRequirementPage(ctx, true, corpusWindowPage)
+		return corpusWindowLength(rows), total, err
+	}},
+	{"ListSystemDesignPage", []string{"system_designs"}, "workspace_id=$1 AND ($2 OR archived_at IS NULL)", "category,title,id", []any{false}, func(ctx context.Context, s *Store) (int, int, error) {
+		rows, total, err := s.ListSystemDesignPage(ctx, false, corpusWindowPage)
+		return corpusWindowLength(rows), total, err
+	}},
+	{"ListReferenceDocumentPage", []string{"reference_documents"}, "workspace_id=$1 AND ($2 OR deleted_at IS NULL)", "name,id", []any{true}, func(ctx context.Context, s *Store) (int, int, error) {
+		rows, total, err := s.ListReferenceDocumentPage(ctx, true, corpusWindowPage)
+		return corpusWindowLength(rows), total, err
+	}},
+	{"ListRequirementVersionPage", []string{"requirement_versions"}, "workspace_id=$1 AND requirement_id=$2", "version", []any{"parent"}, func(ctx context.Context, s *Store) (int, int, error) {
+		rows, total, err := s.ListRequirementVersionPage(ctx, "parent", corpusWindowPage)
+		return corpusWindowLength(rows), total, err
+	}},
+	{"ListSystemDesignVersionPage", []string{"system_design_versions"}, "workspace_id=$1 AND document_id=$2", "version", []any{"parent"}, func(ctx context.Context, s *Store) (int, int, error) {
+		rows, total, err := s.ListSystemDesignVersionPage(ctx, "parent", corpusWindowPage)
+		return corpusWindowLength(rows), total, err
+	}},
+	{"ListReferenceDocumentVersionPage", []string{"reference_document_versions"}, "workspace_id=$1 AND document_id=$2", "version", []any{"parent"}, func(ctx context.Context, s *Store) (int, int, error) {
+		rows, total, err := s.ListReferenceDocumentVersionPage(ctx, "parent", corpusWindowPage)
+		return corpusWindowLength(rows), total, err
+	}},
+	{"ListDecisionPage", []string{"decisions", "decision_supersession_sweeps"}, "workspace_id=$1", "substring(id from 5)::integer,id", nil, func(ctx context.Context, s *Store) (int, int, error) {
+		rows, total, err := s.ListDecisionPage(ctx, corpusWindowPage)
+		return corpusWindowLength(rows), total, err
+	}},
+	{"ListRequirementPageDrift", []string{"repository_drift"}, "", "", nil, func(ctx context.Context, s *Store) (int, int, error) {
+		rows, err := s.ListRequirementPageDrift(ctx, []string{"req-b", "req-a"}, []string{"task-a"})
+		return corpusWindowLength(rows), len(rows), err
+	}},
+	{"ListPageDesignDriftCounts", []string{"repository_drift"}, "", "", nil, func(ctx context.Context, s *Store) (int, int, error) {
+		counts, err := s.ListPageDesignDriftCounts(ctx, []string{"design-b", "design-a"})
+		if counts == nil {
+			return -1, 0, err
+		}
+		return len(counts), len(counts), err
+	}},
+}
+
+var corpusWindowPage = store.PageQuery{Limit: 2, Offset: 3}
+
+// corpusWindowLength tells a nil slice, which a failed read returns, from an
+// empty one.
+func corpusWindowLength[T any](rows []T) int {
+	if rows == nil {
+		return -1
+	}
+	return len(rows)
+}
+
+func corpusWindowContext(t *testing.T) context.Context {
+	t.Helper()
+	return store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
+}
+
+// TestPostgresCorpusWindowStatements pins each window read's whole statement
+// list: a count, then one bounded select with the same filter, then for
+// decisions the supersession records of that page alone. Every statement
+// filters on the caller's workspace and carries the read's own label
+// (DEC-197 rule 5; component-persistence).
+func TestPostgresCorpusWindowStatements(t *testing.T) {
+	for _, read := range corpusWindowReads {
+		t.Run(read.label, func(t *testing.T) {
+			querier := &corpusWindowQuerier{}
+			rows, total, err := read.read(corpusWindowContext(t), &Store{boundary: boundaryDB{q: querier}})
+			if err != nil || rows != 2 || total != 2 {
+				t.Fatalf("rows %d of %d, err %v, want 2 of 2", rows, total, err)
+			}
+			var want []corpusWindowStatement
+			switch read.label {
+			case "ListRequirementPageDrift":
+				want = []corpusWindowStatement{{sql: "SELECT " + driftColumns + " FROM repository_drift WHERE workspace_id=$1 AND resolved_at IS NULL AND (requirement_id=ANY($2::text[]) OR task_id=ANY($3::text[])) ORDER BY detected_at,id", args: []any{"demo", []string{"req-a", "req-b"}, []string{"task-a"}}}}
+			case "ListPageDesignDriftCounts":
+				want = []corpusWindowStatement{{sql: "SELECT system_design_id,COUNT(*) FROM repository_drift WHERE workspace_id=$1 AND resolved_at IS NULL AND system_design_id=ANY($2::text[]) GROUP BY system_design_id", args: []any{"demo", []string{"design-a", "design-b"}}}}
+			default:
+				args := append([]any{"demo"}, read.args...)
+				selection := querier.statements[1].sql
+				selection = selection[:strings.Index(selection, " WHERE ")]
+				want = []corpusWindowStatement{
+					{sql: "SELECT COUNT(*) FROM " + read.tables[0] + " WHERE " + read.where, args: args},
+					{sql: fmt.Sprintf("%s WHERE %s ORDER BY %s LIMIT $%d OFFSET $%d", selection, read.where, read.order, len(args)+1, len(args)+2), args: append(slices.Clone(args), 2, 3)},
+				}
+				if !strings.HasSuffix(selection, " FROM "+read.tables[0]) {
+					t.Fatalf("page selects %q, want table %s", selection, read.tables[0])
+				}
+			}
+			if read.label == "ListDecisionPage" {
+				want = append(want, corpusWindowStatement{sql: decisionSupersessionSweepSelect + " WHERE workspace_id=$1 AND decision_id=ANY($2::text[]) ORDER BY decision_id,document_tier,document_id", args: []any{"demo", []string{"row-1", "row-2"}}})
+			}
+			for i := range want {
+				want[i].label = read.label
+			}
+			if !reflect.DeepEqual(querier.statements, want) {
+				t.Fatalf("statements\n%+v\nwant\n%+v", querier.statements, want)
+			}
+		})
+	}
+	t.Run("empty selection", func(t *testing.T) {
+		querier := &corpusWindowQuerier{}
+		st, ctx := &Store{boundary: boundaryDB{q: querier}}, corpusWindowContext(t)
+		drift, err := st.ListRequirementPageDrift(ctx, nil, []string{""})
+		counts, countErr := st.ListPageDesignDriftCounts(ctx, nil)
+		sweeps, sweepErr := st.listPageDecisionSweeps(ctx, nil)
+		if err != nil || countErr != nil || sweepErr != nil || len(drift) != 0 || counts == nil || len(counts) != 0 || len(sweeps) != 0 || len(querier.statements) != 0 {
+			t.Fatalf("drift %v, counts %v, records %v, statements %v, errors %v %v %v", drift, counts, sweeps, querier.statements, err, countErr, sweepErr)
+		}
+		if _, err = st.ListRequirementPageDrift(ctx, nil, []string{"task-a"}); err != nil || len(querier.statements) != 1 {
+			t.Fatalf("one task: statements %v, err %v", querier.statements, err)
+		}
+	})
+}
+
+// TestPostgresCorpusWindowFailures proves that a row that fails its scan and
+// an iteration that ends in an error each return no row and no count, for
+// every statement a window read iterates.
+func TestPostgresCorpusWindowFailures(t *testing.T) {
+	captureDriverLog(t)
+	for _, read := range corpusWindowReads {
+		for _, table := range read.tables {
+			for name, querier := range map[string]*corpusWindowQuerier{
+				"second scan": {badScan: table},
+				"iteration":   {failed: table},
+			} {
+				t.Run(read.label+"/"+table+"/"+name, func(t *testing.T) {
+					// The same read of two good rows is the control.
+					if rows, total, err := read.read(corpusWindowContext(t), &Store{boundary: boundaryDB{q: &corpusWindowQuerier{}}}); err != nil || rows != 2 || total != 2 {
+						t.Fatalf("control: rows %d of %d, err %v", rows, total, err)
+					}
+					rows, total, err := read.read(corpusWindowContext(t), &Store{boundary: boundaryDB{q: querier}})
+					if !errors.Is(err, store.ErrBackendOperation) || rows != -1 || total != 0 {
+						t.Fatalf("rows %d of %d, err %v, want no row, no count and the backend error", rows, total, err)
+					}
+				})
+			}
+		}
+	}
+}
+
+// corpusWindowTracer records each statement the pool sends with its read label
+// and the rows its answer held.
+type corpusWindowTracer struct {
+	mu         sync.Mutex
+	statements []*corpusWindowTrace
+}
+
+type corpusWindowTrace struct {
+	label, sql string
+	rows       int64
+}
+
+type corpusWindowTraceKey struct{}
+
+func (r *corpusWindowTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	trace := &corpusWindowTrace{label: dbmetrics.ReadLabel(ctx), sql: strings.Join(strings.Fields(data.SQL), " ")}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.statements = append(r.statements, trace)
+	return context.WithValue(ctx, corpusWindowTraceKey{}, trace)
+}
+
+func (r *corpusWindowTracer) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryEndData) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if trace, ok := ctx.Value(corpusWindowTraceKey{}).(*corpusWindowTrace); ok {
+		trace.rows = data.CommandTag.RowsAffected()
+	}
+}
+
+// drain returns the statements since the last drain.
+func (r *corpusWindowTracer) drain() []corpusWindowTrace {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]corpusWindowTrace, len(r.statements))
+	for i, trace := range r.statements {
+		out[i] = *trace
+	}
+	r.statements = nil
+	return out
+}
+
+// TestPostgresCorpusWindowIntegration records the statements that PostgreSQL
+// runs for one list read of each document table. The count is the only
+// statement without a bound, no page statement returns a row outside its page,
+// and drift is matched by requirement or by task in the database.
+func TestPostgresCorpusWindowIntegration(t *testing.T) {
+	cfg, err := pgxpool.ParseConfig(integrationDatabaseURL(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tracer := &corpusWindowTracer{}
+	cfg.ConnConfig.Tracer = tracer
+	pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	if err = Migrate(store.WithActor(t.Context(), store.SystemActor()), pool); err != nil {
+		t.Fatal(err)
+	}
+	st := newStore(pool)
+	home := "corpus-window-" + core.NewTaskID()
+	bind := func(workspace string) context.Context {
+		ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), workspace)
+		if _, err := st.BootstrapWorkspaceConfig(ctx, &config.Config{Workspace: workspace, Repos: []config.Repo{{Name: "conveyor", Base: "main"}}}); err != nil {
+			t.Fatal(err)
+		}
+		return ctx
+	}
+	ctx, away := bind(home), bind(home+"-away")
+	requireSeed := func(_, _ any, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, scope := range []context.Context{ctx, away} {
+		for n := 1; n <= 3; n++ {
+			id := strconv.Itoa(n)
+			requireSeed(st.CreateRequirement(scope, core.Requirement{ID: "req-window-" + id, Title: "Window " + id}, core.RequirementVersion{Content: "# Window " + id, Statements: []core.RequirementStatement{{ID: "REQ-1", Statement: "Bound the read."}}, Origin: core.RequirementOriginOperator}))
+			requireSeed(st.CreateSystemDesign(scope, core.SystemDesign{ID: "design-window-" + id, Title: "Window " + id, Category: "Architecture"}, core.SystemDesignVersion{Content: "# Window " + id + "\n\n```conveyor:governs\n- repo: conveyor\n  paths:\n    - internal/**\n```", Origin: core.SystemDesignOriginOperator}))
+			requireSeed(st.CreateReferenceDocument(scope, core.ReferenceDocument{ID: "ref-window-" + id, Name: "Window " + id}, core.ReferenceDocumentVersion{Filename: "window.md", ContentType: "text/markdown", Content: "# Window"}))
+			if _, err = st.ProposeDecision(scope, core.Decision{ID: "DEC-" + id, Statement: "Window " + id, Context: "Window.", AlternativesRejected: "None.", Origin: core.DecisionOriginOperator}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for n := 2; n <= 3; n++ {
+			if _, err = st.ProposeRequirementVersion(scope, core.RequirementVersion{RequirementID: "req-window-1", Content: fmt.Sprintf("# Window %d", n), Statements: []core.RequirementStatement{{ID: "REQ-1", Statement: "Bound the read."}}, Origin: core.RequirementOriginOperator}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err = st.ProposeSystemDesignVersion(scope, core.SystemDesignVersion{DocumentID: "design-window-1", Content: fmt.Sprintf("# Window %d\n\n```conveyor:governs\n- repo: conveyor\n  paths:\n    - internal/**\n```", n), Origin: core.SystemDesignOriginOperator}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err = st.SupersedeReferenceDocument(scope, "ref-window-1", core.ReferenceDocumentVersion{Filename: "window.md", ContentType: "text/markdown", Content: fmt.Sprintf("# Window %d", n)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	page := store.PageQuery{Limit: 2, Offset: 1}
+	for _, read := range []struct {
+		label string
+		read  func(context.Context) (rows, total int, err error)
+	}{
+		{"ListRequirementPage", func(ctx context.Context) (int, int, error) {
+			rows, total, err := st.ListRequirementPage(ctx, false, page)
+			return len(rows), total, err
+		}},
+		{"ListSystemDesignPage", func(ctx context.Context) (int, int, error) {
+			rows, total, err := st.ListSystemDesignPage(ctx, false, page)
+			return len(rows), total, err
+		}},
+		{"ListReferenceDocumentPage", func(ctx context.Context) (int, int, error) {
+			rows, total, err := st.ListReferenceDocumentPage(ctx, false, page)
+			return len(rows), total, err
+		}},
+		{"ListRequirementVersionPage", func(ctx context.Context) (int, int, error) {
+			rows, total, err := st.ListRequirementVersionPage(ctx, "req-window-1", page)
+			return len(rows), total, err
+		}},
+		{"ListSystemDesignVersionPage", func(ctx context.Context) (int, int, error) {
+			rows, total, err := st.ListSystemDesignVersionPage(ctx, "design-window-1", page)
+			return len(rows), total, err
+		}},
+		{"ListReferenceDocumentVersionPage", func(ctx context.Context) (int, int, error) {
+			rows, total, err := st.ListReferenceDocumentVersionPage(ctx, "ref-window-1", page)
+			return len(rows), total, err
+		}},
+		{"ListDecisionPage", func(ctx context.Context) (int, int, error) {
+			rows, total, err := st.ListDecisionPage(ctx, page)
+			return len(rows), total, err
+		}},
+	} {
+		tracer.drain()
+		rows, total, err := read.read(ctx)
+		statements := tracer.drain()
+		if err != nil || rows != 2 || total != 3 {
+			t.Fatalf("%s: rows %d of %d, err %v, want 2 of 3", read.label, rows, total, err)
+		}
+		if len(statements) < 2 || !strings.HasPrefix(statements[0].sql, "SELECT COUNT(*) FROM ") || statements[0].rows != 1 {
+			t.Fatalf("%s: statements %+v, want the count first", read.label, statements)
+		}
+		for i, statement := range statements {
+			if statement.label != read.label || !strings.Contains(statement.sql, "WHERE workspace_id=$1") {
+				t.Fatalf("%s: statement %+v has another label or no workspace filter", read.label, statement)
+			}
+			if i == 0 {
+				continue
+			}
+			if statement.rows > int64(page.Limit) || !strings.Contains(statement.sql, "LIMIT $") && !strings.Contains(statement.sql, "decision_id=ANY($2") {
+				t.Fatalf("%s: statement %+v is not bounded by the page", read.label, statement)
+			}
+		}
+	}
+
+	task := func(scope context.Context, workspace string) string {
+		t.Helper()
+		created := phase61Task(workspace, "corpus-window-"+core.NewTaskID(), core.TaskRunning, "")
+		if err := st.CreateTask(scope, created); err != nil {
+			t.Fatal(err)
+		}
+		return created.ID
+	}
+	reachable, elsewhere, awayTask := task(ctx, home), task(ctx, home), task(away, home+"-away")
+	at := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	for _, drift := range []monitor.Drift{
+		{ID: "both", RequirementID: "req-window-1", SystemDesignID: "design-window-1", TaskID: reachable},
+		{ID: "by-requirement", RequirementID: "req-window-1", TaskID: elsewhere},
+		{ID: "by-task", TaskID: reachable},
+		{ID: "off-page", RequirementID: "req-window-2", SystemDesignID: "design-window-2", TaskID: elsewhere},
+		{ID: "resolved", RequirementID: "req-window-1", SystemDesignID: "design-window-1", TaskID: reachable},
+		{ID: "away", RequirementID: "req-window-1", SystemDesignID: "design-window-1", TaskID: awayTask},
+	} {
+		scope, workspace := ctx, home
+		if drift.ID == "away" {
+			scope, workspace = away, home+"-away"
+		}
+		if drift.SystemDesignID != "" {
+			drift.SystemDesignVersion = 1
+		}
+		drift.WorkspaceID, drift.Repository, drift.Kind, drift.DetectedAt = workspace, "conveyor", monitor.DirectPush, at
+		if _, _, err = st.RecordDrift(scope, drift); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err = st.ResolveDrift(ctx, "resolved", "change_reverted", ""); err != nil {
+		t.Fatal(err)
+	}
+	tracer.drain()
+	drift, err := st.ListRequirementPageDrift(ctx, []string{"req-window-1"}, []string{reachable, awayTask})
+	statements := tracer.drain()
+	ids := make([]string, len(drift))
+	for i := range drift {
+		ids[i] = drift[i].ID
+	}
+	if err != nil || !slices.Equal(ids, []string{"both", "by-requirement", "by-task"}) {
+		t.Fatalf("page drift %v, err %v", ids, err)
+	}
+	if len(statements) != 1 || statements[0].rows != 3 || statements[0].label != "ListRequirementPageDrift" {
+		t.Fatalf("page drift statements %+v, want one that returns 3 rows", statements)
+	}
+	counts, err := st.ListPageDesignDriftCounts(ctx, []string{"design-window-1", "design-window-3"})
+	statements = tracer.drain()
+	if err != nil || !reflect.DeepEqual(counts, map[string]int{"design-window-1": 1}) {
+		t.Fatalf("design drift counts %v, err %v", counts, err)
+	}
+	if len(statements) != 1 || statements[0].rows != 1 || statements[0].label != "ListPageDesignDriftCounts" {
+		t.Fatalf("design drift statements %+v, want one that returns 1 row", statements)
 	}
 }

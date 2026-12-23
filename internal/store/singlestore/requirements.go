@@ -139,6 +139,60 @@ func (s *Store) ListRequirements(ctx context.Context, includeArchived bool) ([]c
 	return out, rows.Err()
 }
 
+// documentWindow is one paged read of a document table. The count and the page
+// share where and args, and where filters on the workspace as its first
+// placeholder.
+type documentWindow struct {
+	selection string // SELECT columns FROM table
+	table     string
+	where     string
+	order     string
+	args      []any
+}
+
+// readDocumentWindow counts every row the window selects, then reads one page
+// of them. The count runs first, so a page past the end still states it. A
+// failure at any step returns no row and no count.
+func readDocumentWindow[T any](ctx context.Context, s *Store, page store.PageQuery, window documentWindow, scan func(*documentResultSet) (T, error)) ([]T, int, error) {
+	if err := page.Validate(); err != nil {
+		return nil, 0, err
+	}
+	var total int
+	if err := documentRow(ctx, s.db, `SELECT COUNT(*) FROM `+window.table+window.where, window.args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	rows, err := documentRows(ctx, s.db, window.selection+window.where+` ORDER BY `+window.order+` LIMIT ? OFFSET ?`,
+		append(append([]any{}, window.args...), page.Limit, page.Offset)...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	out := []T{}
+	for rows.Next() {
+		item, scanErr := scan(rows)
+		if scanErr != nil {
+			return nil, 0, scanErr
+		}
+		out = append(out, item)
+	}
+	if err = rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	if err = rows.Close(); err != nil {
+		return nil, 0, err
+	}
+	return out, total, nil
+}
+
+func (s *Store) ListRequirementPage(ctx context.Context, includeArchived bool, page store.PageQuery) ([]core.Requirement, int, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "ListRequirementPage")
+	return readDocumentWindow(ctx, s, page, documentWindow{
+		selection: requirementSelect, table: `requirements`,
+		where: ` WHERE workspace_id=? AND (? OR archived_at IS NULL)`, order: `title,id`,
+		args: []any{documentWorkspace(ctx), includeArchived},
+	}, func(rows *documentResultSet) (core.Requirement, error) { return scanRequirement(rows, "") })
+}
+
 func (s *Store) ArchiveRequirement(ctx context.Context, id, actor string, supersededBy []string) error {
 	ctx = dbmetrics.WithReadLabel(ctx, "ArchiveRequirement")
 	return s.setRequirementArchived(ctx, id, actor, true, supersededBy)
@@ -597,6 +651,15 @@ func (s *Store) ListRequirementVersions(ctx context.Context, requirementID strin
 		out = append(out, version)
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) ListRequirementVersionPage(ctx context.Context, requirementID string, page store.PageQuery) ([]core.RequirementVersion, int, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "ListRequirementVersionPage")
+	return readDocumentWindow(ctx, s, page, documentWindow{
+		selection: requirementVersionSelect, table: `requirement_versions`,
+		where: ` WHERE workspace_id=? AND requirement_id=?`, order: `version`,
+		args: []any{documentWorkspace(ctx), requirementID},
+	}, func(rows *documentResultSet) (core.RequirementVersion, error) { return scanRequirementVersionRow(rows) })
 }
 
 func (s *Store) ProposeRequirementServes(ctx context.Context, blueprintTaskID, requirementID string, source core.RequirementServesSource, confirm bool) (core.RequirementServesLink, error) {
