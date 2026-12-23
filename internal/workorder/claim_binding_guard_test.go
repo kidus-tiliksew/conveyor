@@ -12,12 +12,12 @@ import (
 	"testing"
 )
 
-// claimToolRoots are the Service methods the sixteen claim_work tools reach
+// claimToolRoots are the Service methods the seventeen claim_work tools reach
 // (component-mcp-protocol v48 invariants 8 and 43).
 var claimToolRoots = []string{
 	"Claim", "DeliverOrder", "RenewClaimWithLease", "ReleaseClaim", "RequestPlanRevisionClaim",
 	"Get", "RefreshContext", "DeliverFreshness", "ReadArtifact", "ReadReviewMaterial",
-	"Progress", "ReportUsage", "UploadTranscript", "SubmitPlan",
+	"Progress", "ReportUsage", "UploadTranscript", "UploadImplementerEvidence", "SubmitPlan",
 	"SubmitForReviewWithReviewSeats", "PreviewSubmissionGovernance", "AwaitReview",
 	"SubmitVerdict", "SubmitRiskRating",
 }
@@ -180,7 +180,7 @@ func parsePackageSources(t *testing.T, dir string) []*ast.File {
 }
 
 // TestClaimToolsReadTheCallersOrderThroughClaimBoundOrder holds every path
-// the sixteen claim_work tools take through this package to the single
+// the seventeen claim_work tools take through this package to the single
 // shared read of the caller's order (component-mcp-protocol v48 invariant
 // 8). A direct GetWorkOrder or GetWorkOrderWithoutSnapshots read on such a
 // path, a second read at a named exception, or a stale exception fails.
