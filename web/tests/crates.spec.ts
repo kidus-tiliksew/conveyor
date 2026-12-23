@@ -2085,6 +2085,6 @@ test('the line draws no link when the browser cannot draw the scene', async ({ p
   await expect(page.locator('[data-line-counts]').getByText('Forge', { exact: true })).toBeVisible()
   await memberRow(page, deps.total).hover()
   await expect(memberRow(page, deps.total)).toHaveAttribute('data-emphasized', 'true')
-  await expect(page.locator('[data-line-links], [data-line-link]')).toHaveCount(0)
   await expect(memberRow(page, deps.total).locator('[data-waits-on]')).toHaveCount(2)
+  await expect(page.locator('[data-line-links], [data-line-link], [data-line-legend]')).toHaveCount(0)
 })

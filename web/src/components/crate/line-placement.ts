@@ -161,7 +161,7 @@ export function fileSpots(files: string[][], length: number) {
   return { spots, gap, single: used[1] === 0 }
 }
 
-export interface LineSign {
+interface LineSign {
   id: LineStation
   label: string
   count: number
