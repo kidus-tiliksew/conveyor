@@ -627,6 +627,7 @@ func (a *linkingAsks) take() []string {
 // keeps waiting and they stay pending however often the job runs.
 func pendingReadFixture(h *reportRoutesHarness) (p2, p1, ended store.FeedbackReport) {
 	h.accept(feedbackMinimalSignal)
+	h.settle()
 	ended = h.storeReport("ended", nil)
 	h.endLinking(ended, nil, nil)
 	waiting := func(entry *store.FeedbackReportEntry) { entry.Service = "web" }
