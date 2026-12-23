@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"reflect"
 	"slices"
 	"strings"
@@ -131,6 +132,11 @@ type triageReadProofStore struct {
 
 	failBodies                               map[string]int
 	failRequirements, failDesigns, failEvent int
+
+	// beforeAttach runs after an attachment attempt is recorded and before the
+	// store gets it. attachErrors holds each error the store then gave.
+	beforeAttach func(context.Context)
+	attachErrors []error
 }
 
 func (s *triageReadProofStore) GetRequirement(ctx context.Context, id string) (core.Requirement, error) {
@@ -180,7 +186,14 @@ func (s *triageReadProofStore) AttachSourcedTaskContext(ctx context.Context, id 
 	for _, item := range items {
 		s.attached = append(s.attached, item.Kind+"/"+item.ID)
 	}
-	return s.Store.AttachSourcedTaskContext(ctx, id, items)
+	if s.beforeAttach != nil {
+		s.beforeAttach(ctx)
+	}
+	appended, err := s.Store.AttachSourcedTaskContext(ctx, id, items)
+	if err != nil {
+		s.attachErrors = append(s.attachErrors, err)
+	}
+	return appended, err
 }
 
 func (s *triageReadProofStore) AppendEvent(ctx context.Context, event core.Event) error {
@@ -649,4 +662,187 @@ func TestTriageReadProofKept(t *testing.T) {
 			ReadDocumentIDs: []string{"design-a"}, PromptRequirementIDs: []string{}, Dropped: []string{}, ToolCalls: 1,
 		}, "system_design/design-a")
 	})
+}
+
+// TestTriageIntakeStoreRefusal proves that a proposal the run read, which the
+// store then refuses, is attempted, logged and dropped, while the other
+// proposals attach and the task proceeds (req-intake-and-triage REQ-7;
+// component-triage rule 8). It replaces the standard logger, so it is serial.
+func TestTriageIntakeStoreRefusal(t *testing.T) {
+	const refused, kept, design = "req-refused", "req-kept", "design-kept"
+	verdict := pipeline.Triage{Class: "feature", Summary: "Attach what applies.", RequirementProposals: triageReadProofProposals(refused, kept), SystemDesignProposals: triageReadProofProposals(design)}
+	p := newTriageReadProof(t, nil, triageReadProofCalls(
+		triageReadProofCall("read-refused", "read_requirement", refused),
+		triageReadProofCall("read-kept", "read_requirement", kept),
+		triageReadProofCall("read-design", "read_system_design", design),
+	), triageReadProofVerdict(verdict))
+	p.requirement(t, refused)
+	p.requirement(t, kept)
+	p.design(t, design)
+	// The document is archived between its read and its attachment, so the
+	// refusal is the store's own.
+	archives := 0
+	p.st.beforeAttach = func(ctx context.Context) {
+		if archives++; archives > 1 {
+			return
+		}
+		if err := p.st.ArchiveRequirement(ctx, refused, "operator", nil); err != nil {
+			t.Errorf("archive %s: %v", refused, err)
+		}
+	}
+	logs := &logCapture{}
+	previous := log.Writer()
+	log.SetOutput(processLogWriter{logs})
+	t.Cleanup(func() { log.SetOutput(previous) })
+	p.dispatch(t)
+
+	outputs := triageReadProofOutputs(p.agent.inputs[1])
+	for callID, id := range map[string]string{"read-refused": refused, "read-kept": kept, "read-design": design} {
+		if !strings.Contains(outputs[callID], "Body of "+id+".") {
+			t.Errorf("read of %s=%s, want its body", id, outputs[callID])
+		}
+	}
+	attempts := []string{"requirement/" + refused, "requirement/" + kept, "system_design/" + design}
+	if !slices.Equal(p.st.attached, attempts) {
+		t.Errorf("attachment attempts=%v, want %v", p.st.attached, attempts)
+	}
+	if stored, err := p.st.GetRequirement(p.ctx, refused); err != nil || !stored.Archived {
+		t.Errorf("requirement %s archived=%t err=%v, want it archived before the write", refused, stored.Archived, err)
+	}
+	var archived *store.RequirementArchivedError
+	if len(p.st.attachErrors) != 1 || !errors.As(p.st.attachErrors[0], &archived) {
+		t.Errorf("store refusals=%v, want one for the archived requirement", p.st.attachErrors)
+	} else {
+		want := `[task read-proof] drop triage requirement context "` + refused + `": ` + p.st.attachErrors[0].Error()
+		if lines := logs.all(); !slices.ContainsFunc(lines, func(line string) bool { return strings.HasSuffix(line, want) }) {
+			t.Errorf("no log line ends with %q in %q", want, lines)
+		}
+	}
+	attached := []string{}
+	for _, kind := range []string{store.TaskContextRequirementAdded, store.TaskContextDesignAdded} {
+		for _, event := range p.events(t, kind) {
+			var payload struct{ ID, Source string }
+			if err := json.Unmarshal(event.Payload, &payload); err != nil {
+				t.Fatal(err)
+			}
+			attached = append(attached, payload.Source+" "+payload.ID)
+		}
+	}
+	if want := []string{"triage " + kept, "triage " + design}; !slices.Equal(attached, want) {
+		t.Errorf("attachment events=%v, want %v and none for %s", attached, want, refused)
+	}
+	if held := p.heldContext(t); slices.Contains(held, "requirement/"+refused) {
+		t.Errorf("task context=%v holds the refused %s", held, refused)
+	}
+	p.requireCompleted(t, triageReadProofRecord{
+		Class: "feature", RequirementProposals: verdict.RequirementProposals, SystemDesignProposals: verdict.SystemDesignProposals,
+		ReadDocumentIDs: []string{design, kept, refused}, PromptRequirementIDs: []string{}, Dropped: []string{}, ToolCalls: 3,
+	}, "requirement/"+kept, "system_design/"+design)
+	task, err := p.st.GetTask(p.ctx, p.task.ID)
+	if err != nil || task.State != core.TaskQueued || task.NextStage != core.StageImplement {
+		t.Fatalf("task state=%q next stage=%q err=%v, want it queued for implement", task.State, task.NextStage, err)
+	}
+}
+
+// triageIntakeEdges lists every lineage edge of a task, sorted, with the
+// task's own ID and the event metadata left out.
+func triageIntakeEdges(t *testing.T, p *triageReadProof, taskID string) []string {
+	t.Helper()
+	links, err := p.st.ListLineageLinks(p.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	end := func(kind core.LineageNodeType, id string) string {
+		if id == taskID {
+			return string(kind)
+		}
+		return string(kind) + " " + id
+	}
+	edges := []string{}
+	for _, link := range links {
+		if link.Workspace != "test" {
+			t.Fatalf("lineage link=%+v, want workspace test", link)
+		}
+		if link.SrcID == taskID || link.DstID == taskID {
+			edges = append(edges, end(link.SrcType, link.SrcID)+" "+link.Kind+" "+end(link.DstType, link.DstID))
+		}
+	}
+	slices.Sort(edges)
+	return edges
+}
+
+// TestTriageIntakeDocumentProjection proves that a triage attachment writes no
+// document version and projects the lineage links of an operator's attachment
+// of the same documents (req-intake-and-triage REQ-7; component-triage rule 8;
+// DEC-237).
+func TestTriageIntakeDocumentProjection(t *testing.T) {
+	const requirement, design = "req-projected", "design-projected"
+	verdict := pipeline.Triage{Class: "feature", Summary: "Attach both documents.", RequirementProposals: triageReadProofProposals(requirement), SystemDesignProposals: triageReadProofProposals(design)}
+	p := newTriageReadProof(t, nil, triageReadProofCalls(
+		triageReadProofCall("read-requirement", "read_requirement", requirement),
+		triageReadProofCall("read-design", "read_system_design", design),
+	), triageReadProofVerdict(verdict))
+	p.requirement(t, requirement)
+	p.design(t, design)
+	versions := func() ([]core.RequirementVersion, []core.SystemDesignVersion) {
+		t.Helper()
+		requirements, err := p.st.ListRequirementVersions(p.ctx, requirement)
+		if err != nil {
+			t.Fatal(err)
+		}
+		designs, err := p.st.ListSystemDesignVersions(p.ctx, design)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return requirements, designs
+	}
+	requirementsBefore, designsBefore := versions()
+	if len(requirementsBefore) != 1 || len(designsBefore) != 1 {
+		t.Fatalf("versions before triage: requirement=%d design=%d, want one each", len(requirementsBefore), len(designsBefore))
+	}
+	p.dispatch(t)
+	p.requireCompleted(t, triageReadProofRecord{
+		Class: "feature", RequirementProposals: verdict.RequirementProposals, SystemDesignProposals: verdict.SystemDesignProposals,
+		ReadDocumentIDs: []string{design, requirement}, PromptRequirementIDs: []string{}, Dropped: []string{}, ToolCalls: 2,
+	}, "requirement/"+requirement, "system_design/"+design)
+	requirementsAfter, designsAfter := versions()
+	if len(requirementsAfter) != len(requirementsBefore) || !reflect.DeepEqual(requirementsAfter, requirementsBefore) {
+		t.Errorf("requirement versions after triage=%d %+v, want the %d before it", len(requirementsAfter), requirementsAfter, len(requirementsBefore))
+	}
+	if len(designsAfter) != len(designsBefore) || !reflect.DeepEqual(designsAfter, designsBefore) {
+		t.Errorf("design versions after triage=%d %+v, want the %d before it", len(designsAfter), designsAfter, len(designsBefore))
+	}
+
+	operator := p.task
+	operator.ID, operator.Branch = "operator-attached", "conveyor/task-operator-attached"
+	if err := p.st.CreateTask(p.ctx, operator); err != nil {
+		t.Fatal(err)
+	}
+	human := store.WithActor(p.ctx, store.Actor{ID: "operator", Role: core.ActorHuman})
+	if _, err := p.st.UpdateTaskContext(human, operator.ID, store.TaskContextChange{Add: store.TaskContextInput{RequirementIDs: []string{requirement}, DesignIDs: []string{design}}}); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"blueprint plans task",
+		"requirement " + requirement + " serves task",
+		"requirement_version " + core.RequirementVersionLineageID(requirement, 1) + " serves task",
+		"system_design_version " + core.SystemDesignVersionLineageID(design, 1) + " governs task",
+	}
+	if edges := triageIntakeEdges(t, p, operator.ID); !slices.Equal(edges, want) {
+		t.Fatalf("operator attachment edges=%q, want %q", edges, want)
+	}
+	if edges := triageIntakeEdges(t, p, p.task.ID); !slices.Equal(edges, want) {
+		t.Errorf("triage attachment edges=%q, want the operator's %q", edges, want)
+	}
+
+	// Control: each version list grows with a real proposal.
+	if _, err := p.st.ProposeRequirementVersion(human, core.RequirementVersion{RequirementID: requirement, Content: "# Next\n\nNext body.", Origin: core.RequirementOriginOperator, Statements: requirementsBefore[0].Statements}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.st.ProposeSystemDesignVersion(human, core.SystemDesignVersion{DocumentID: design, Content: "Next body.\n\n" + designsBefore[0].Content, Origin: core.SystemDesignOriginOperator}); err != nil {
+		t.Fatal(err)
+	}
+	if requirements, designs := versions(); len(requirements) != len(requirementsAfter)+1 || len(designs) != len(designsAfter)+1 {
+		t.Fatalf("versions after a proposal: requirement=%d design=%d, want one more each than %d and %d", len(requirements), len(designs), len(requirementsAfter), len(designsAfter))
+	}
 }

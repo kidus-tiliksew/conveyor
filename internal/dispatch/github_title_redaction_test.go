@@ -9,6 +9,7 @@ import (
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/inprocess"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/trigger/github"
 )
@@ -130,6 +131,68 @@ func TestTakeInReadyIssueRedactsTitleAndRecordsCounts(t *testing.T) {
 		if event.Kind == "task.created" && strings.Contains(string(event.Payload), "redactions") {
 			t.Fatal("a clean title recorded a count")
 		}
+	}
+}
+
+// triageIntakeTitleAgent counts title model calls and answers each with title.
+type triageIntakeTitleAgent struct {
+	title string
+	calls int
+}
+
+func (a *triageIntakeTitleAgent) Run(context.Context, string, inprocess.Input) (inprocess.Result, error) {
+	a.calls++
+	return inprocess.Result{Output: a.title}, nil
+}
+
+// TestTakeInReadyIssueOutsideExplicitTitleLimits proves that issue intake
+// records a title that common intake refuses, with the issue's own source,
+// body and level, and asks no model for a title (req-intake-and-triage REQ-1,
+// REQ-4).
+func TestTakeInReadyIssueOutsideExplicitTitleLimits(t *testing.T) {
+	d, st, ctx, moved := issueTitleDispatcher(t, issueTitleSecrets{values: []string{issueTitleStoredKey}})
+	agent := &triageIntakeTitleAgent{title: "Generated title"}
+	d.Agent = agent
+	d.Cfg.Routing.Triage = config.TriageRoute{Model: "gpt"}
+	first, second := "Rotate "+issueTitleStoredKey+" "+strings.Repeat("a", 120), strings.Repeat("b", 120)+" end"
+	title, body := first+"\n"+second, "  \tKeep\r\nthis spacing.  \n\n"
+	// Common intake refuses the line break, and the length without it.
+	for _, refused := range []struct{ title, reason string }{{title, "one line"}, {first + " " + second, "at most 200 bytes"}} {
+		if _, err := core.NormalizeTaskTitle(refused.title); err == nil || !strings.Contains(err.Error(), refused.reason) {
+			t.Fatalf("explicit title error=%v, want a refusal that states %q", err, refused.reason)
+		}
+	}
+	if err := d.TakeInReadyIssue(ctx, ctx, "demo", issueTitleRepo, github.Issue{Number: 11, Title: title, Body: body}); err != nil {
+		t.Fatalf("intake of an issue outside the explicit title limits: %v", err)
+	}
+	tasks, err := st.ListTasks(ctx)
+	if err != nil || len(tasks) != 1 || *moved != 1 {
+		t.Fatalf("tasks=%d label moves=%d err=%v, want one of each", len(tasks), *moved, err)
+	}
+	task, err := st.GetTask(ctx, tasks[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "github:acme/api#11"; task.Source != want {
+		t.Errorf("source=%q, want %q", task.Source, want)
+	}
+	if task.Level != core.L2 {
+		t.Errorf("level=%q, want %q", task.Level, core.L2)
+	}
+	if task.Body != body {
+		t.Errorf("body=%q, want %q as the issue states it", task.Body, body)
+	}
+	if want := strings.Replace(title, issueTitleStoredKey, "[REDACTED:exact]", 1); task.Title != want {
+		t.Errorf("title=%q, want only the stored key replaced: %q", task.Title, want)
+	}
+	if agent.calls != 0 {
+		t.Errorf("title model calls during intake=%d, want 0", agent.calls)
+	}
+	// Control: the same dispatcher and counter see a title generation.
+	before := agent.calls
+	generated, err := d.GenerateTaskTitle(ctx, task)
+	if err != nil || generated != agent.title || agent.calls != before+1 {
+		t.Fatalf("generated title=%q model calls=%d err=%v, want %q from one more call", generated, agent.calls, err, agent.title)
 	}
 }
 
