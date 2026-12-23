@@ -832,10 +832,6 @@ func TestMCPSessionTaskCreationGrantsNoAdditionalCapabilities(t *testing.T) {
 	}
 }
 
-// TestCreateTaskRequestPolicyFieldsAreClassified pins every field of the shared
-// intake request. Adding a field fails here until it is classified; a pipeline
-// policy field must also be type-checked by createTaskPolicyArgError
-// (component-task-lifecycle invariant 16).
 // rawToolCall is the undecoded answer of one tools/call request.
 type rawToolCall struct {
 	rpcError json.RawMessage
@@ -1023,6 +1019,10 @@ func TestMCPRetiredMode(t *testing.T) {
 	}
 }
 
+// TestCreateTaskRequestPolicyFieldsAreClassified pins every field of the shared
+// intake request. Adding a field fails here until it is classified; a pipeline
+// policy field must also be type-checked by createTaskPolicyArgError
+// (component-task-lifecycle invariant 16).
 func TestCreateTaskRequestPolicyFieldsAreClassified(t *testing.T) {
 	classified := map[string]string{
 		"repositoryInstallAttempt": "server-only registration intake",
