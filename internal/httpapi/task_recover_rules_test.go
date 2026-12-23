@@ -62,7 +62,7 @@ type recover66414Fixture struct {
 	calls  *[]string
 }
 
-func newRecover66414(t *testing.T) *recover66414Fixture {
+func recover66414New(t *testing.T) *recover66414Fixture {
 	t.Helper()
 	server, st, ctx := newTaskRecoverTestServer(t)
 	return recover66414Over(t, server, st, ctx)
@@ -341,18 +341,22 @@ func (f *recover66414Fixture) marked(id string) recover66414Records {
 	return before
 }
 
-// requireSameTaskOrdersEvents compares the task, its orders and its events.
-func (f *recover66414Fixture) requireSameTaskOrdersEvents(name, id string, before recover66414Records) {
+// requireSameTaskOrders compares the task and its orders.
+func (f *recover66414Fixture) requireSameTaskOrders(name string, before, after recover66414Records) {
 	f.t.Helper()
-	after := f.records(id)
 	if after.task != before.task {
 		f.t.Fatalf("%s: task changed\nbefore %s\nafter  %s", name, before.task, after.task)
 	}
 	if !slices.Equal(after.orderIDs, before.orderIDs) || after.orders != before.orders {
 		f.t.Fatalf("%s: order changed\nbefore %s\nafter  %s", name, before.orders, after.orders)
 	}
+}
+
+// requireSameEvents compares the number of events and then what they hold.
+func (f *recover66414Fixture) requireSameEvents(name string, before, after recover66414Records) {
+	f.t.Helper()
 	if after.events != before.events {
-		f.t.Fatalf("%s healthy: event count changed from %d to %d\nafter %s", name, before.events, after.events, after.eventLog)
+		f.t.Fatalf("%s: event count changed from %d to %d\nafter %s", name, before.events, after.events, after.eventLog)
 	}
 	if after.eventLog != before.eventLog {
 		f.t.Fatalf("%s: events changed\nbefore %s\nafter  %s", name, before.eventLog, after.eventLog)
@@ -386,7 +390,7 @@ func (f *recover66414Fixture) requireReaders(id string) {
 // the one pair that a task can reach: a round recovery comes from a different
 // next action, which offers neither of the others.
 func TestTaskRecover66414OrderFirst(t *testing.T) {
-	f := newRecover66414(t)
+	f := recover66414New(t)
 	const id = "recover-first"
 	riskID := f.approvalGap(id)
 	claim := core.WorkOrderClaim{ClaimantID: "run:risk-agent", SessionID: "risk-session", ClientToken: "risk-token", Agent: "claude-code", Model: "risk-model", Lease: time.Hour, ExecutionTimeout: time.Hour}
@@ -529,7 +533,7 @@ func TestTaskRecover66414QueuedRedispatch(t *testing.T) {
 		t.Fatalf("choices = %+v, want task redispatch", action.Choices)
 	}
 	for _, choice := range action.Choices {
-		if strings.HasSuffix(choice.Path, "/recover") || choice.ID == "recover" || choice.ID == "record_dispositions" {
+		if strings.HasSuffix(choice.Path, "/recover") || strings.Contains(choice.Path, "/review-round/") || choice.ID == "recover" || choice.ID == "record_dispositions" {
 			t.Fatalf("choices = %+v, want no order or round recovery", action.Choices)
 		}
 	}
@@ -649,7 +653,7 @@ func TestTaskRecover66414Gates(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newRecover66414(t)
+			f := recover66414New(t)
 			id := "recover-gate-" + tc.name
 			tc.enter(f, id)
 			task, err := f.st.GetTask(f.ctx, id)
@@ -660,7 +664,11 @@ func TestTaskRecover66414Gates(t *testing.T) {
 			if tc.gate == core.GateKindMergeApproval && (!task.MergeApproval || task.ReviewedHeadSHA == "" || task.ApprovalStale) {
 				t.Fatalf("merge gate = %+v, want a reviewed head that is not stale", task)
 			}
-			for _, orderID := range f.records(id).orderIDs {
+			predecessors := f.records(id)
+			if predecessors.orderIDs == nil {
+				t.Fatalf("task %s has no predecessor order", id)
+			}
+			for _, orderID := range predecessors.orderIDs {
 				if order := f.order(orderID); order.State != core.WorkOrderCompleted {
 					t.Fatalf("predecessor order %s is %s, want completed", orderID, order.State)
 				}
@@ -709,7 +717,8 @@ func TestTaskRecover66414Gates(t *testing.T) {
 			if task, err = f.st.GetTask(f.ctx, id); err != nil || task.State != core.TaskAwaiting || task.GateKind != tc.gate {
 				t.Fatalf("%s: gate = %s/%s err=%v, want it still open", tc.name, task.State, task.GateKind, err)
 			}
-			f.requireSameTaskOrdersEvents(tc.name, id, before)
+			f.requireSameTaskOrders(tc.name, before, after)
+			f.requireSameEvents(tc.name, before, after)
 			if after.jobs != before.jobs || after.plan != before.plan {
 				t.Fatalf("%s: job or plan version changed\nbefore %s %s\nafter  %s %s", tc.name, before.jobs, before.plan, after.jobs, after.plan)
 			}

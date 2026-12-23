@@ -94,7 +94,7 @@ func TestTaskRecoverHealthyIdempotent(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newRecover66414(t)
+			f := recover66414New(t)
 			f.must(f.st.CreateTask(f.ctx, tc.task))
 			f.must(f.st.CreateJob(f.ctx, core.Job{ID: tc.order.JobID, TaskID: tc.task.ID, Stage: core.StageImplement, State: tc.job}))
 			createMemoryWorkOrderInState(t, f.st, f.ctx, tc.order)
@@ -115,7 +115,9 @@ func TestTaskRecoverHealthyIdempotent(t *testing.T) {
 				t.Fatalf("unexpected %s payload: %#v", tc.name, payload)
 			}
 
-			f.requireSameTaskOrdersEvents(tc.name, tc.task.ID, before)
+			after := f.records(tc.task.ID)
+			f.requireSameTaskOrders(tc.name, before, after)
+			f.requireSameEvents(tc.name+" healthy", before, after)
 			f.requireReaders(tc.task.ID)
 		})
 	}
