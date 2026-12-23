@@ -130,9 +130,10 @@ Hold every draft to these rules:
 - Rewrite confirmed documents in batches after the checks and guidance ship.
   Until its batch, keep the current shape. Add no detail that fails the content
   test. In a reference document, list each removed rule and its new home: code,
-  a test or nowhere. Check removed rules for sign-in and permissions, merge,
-  review and document confirmation. File a task to add a test for each one
-  without a test (DEC-190).
+  a test or nowhere. Find the sensitive areas in that repository's own
+  `AGENTS.md` or `docs/AGENTS.md`, and in the confirmed workspace decisions.
+  File a task to add a test for each removed rule in those areas that has no
+  test, even when its new home is nowhere (DEC-190).
 - A component design has the category `Component design` and an ID
   `component-<name>`. It describes one lasting capability or platform service:
   one that outlives any single feature, whose contract fits in one paragraph, and
