@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { type ReactNode, useEffect, useId, useRef, useState, useSyncExternalStore } from 'react'
+import { type ReactNode, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { createPortal } from 'react-dom'
 import { fetchTaskFindings, GateMutationError, postNextActionChoice } from '../../lib/api'
 import { errorMessage } from '../../lib/errors'
 import { type MutationWorkspace, taskDetailQueryKey, taskFindingsQueryKey } from '../../lib/query-keys'
@@ -10,15 +11,31 @@ import { useWorkspaceSelection } from '../app-shell'
 import { TaskRestartControl } from '../task/task-restart-dialog'
 import { useTaskDetail } from '../task/use-task-detail'
 import { Button } from '../ui/button'
-import { Textarea } from '../ui/input'
+import { Input, Textarea } from '../ui/input'
 import { AdjudicationList, canRetryClearedApproval, selectDisputedFindings } from './adjudication-list'
 import { type AdjudicationAnswer, type AdjudicationState, choiceBody } from './choice-bodies'
 import { DispositionList } from './disposition-list'
 import { Kbd, useShortcutChoice } from './inbox-keyboard'
-import { nextActionQueryKey, nextActionsQueryKey } from './use-next-actions'
+import { nextActionQueryKey, nextActionQueryOptions, nextActionsQueryKey } from './use-next-actions'
 
 // The choices whose effects a recovery decision prints under its row.
 const effectChoiceIds = new Set(['recover', 'start_over'])
+
+// The two stops whose choices use the short layout: a spent automatic
+// recovery and a repeated failure. The server's stall reason alone selects
+// them. Each effect is its button's tooltip and description, and an open form
+// takes the place of the button row.
+const recoveryStops = new Set(['identical_failure', 'automatic_recovery_exhausted'])
+
+export function isRecoveryStop(details?: NextActionDetails) {
+  return recoveryStops.has(details?.stall_reason ?? '')
+}
+
+// What each form of those stops says besides its fields.
+const stopForms: Record<string, { note?: string; confirm: string }> = {
+  wait_for_task: { note: 'Work resumes when that task merges.', confirm: 'Wait' },
+  close: { confirm: 'Close task' },
+}
 
 // The refusal codes of the routes behind a recovery decision's choices whose
 // message this card prints as the server sends it. Recover posts to the
@@ -53,7 +70,17 @@ export const recoveryRefusalCodes: ReadonlySet<string> = new Set([
   'verify_head_missing',
   'verify_head_changed',
   'invalid_transition',
+  'recovery_wait_stage',
+  'recovery_wait_self',
+  'recovery_wait_task_closed',
+  'recovery_wait_target_closed',
+  'recovery_wait_cycle',
+  'recovery_wait_request_conflict',
+  'recovery_wait_verification',
 ])
+
+const unknownRefusal = 'Conveyor refused this choice in the current state of the task.'
+const unknownRefusalShown = `${unknownRefusal} The card now shows that state.`
 
 // What a recovery decision's failed choice says, held for its task in the
 // dashboard session rather than in the choice row. A 409 refetch can change the
@@ -98,7 +125,7 @@ function recoveryFailure(error: unknown, label: string): ChoiceRefusal {
       return {
         label,
         refused: true,
-        text: known ?? 'Conveyor refused this choice in the current state of the task. The card now shows that state.',
+        text: known ?? unknownRefusalShown,
       }
     }
     const text =
@@ -211,6 +238,7 @@ export function NextActionChoices({
   const client = useQueryClient()
   const [composing, setComposing] = useState<NextActionChoice | null>(null)
   const [input, setInput] = useState('')
+  const [secondInput, setSecondInput] = useState('')
   // The operator's answer for each attempt of a disposition set, by run ID.
   const [answers, setAnswers] = useState<Record<string, DispositionAnswer>>({})
   const [adjudicationAnswers, setAdjudicationAnswers] = useState<Record<string, AdjudicationAnswer>>({})
@@ -236,6 +264,37 @@ export function NextActionChoices({
   useEffect(() => {
     if (composingId) composerRef.current?.scrollIntoView({ block: 'nearest' })
   }, [composingId])
+  // On a recovery stop an open form belongs to one workspace, task, order and
+  // choice. A refresh keeps its drafts while the server still offers that
+  // choice to this person, and drops them otherwise, so a form never sends an
+  // act that the card no longer offers.
+  const stop = isRecoveryStop(details)
+  const formScope = stop ? [workspace, taskId, details?.stall_reason, details?.order_ids?.join()].join('\u0000') : ''
+  const offered = composing && choices.find((choice) => choice.id === composing.id && choice.path === composing.path)
+  const formHeld = !stop || !composing || offered?.allowed === true
+  const openedScope = useRef(formScope)
+  useLayoutEffect(() => {
+    if (openedScope.current === formScope && formHeld) return
+    openedScope.current = formScope
+    setComposing(null)
+    setInput('')
+    setSecondInput('')
+  }, [formScope, formHeld])
+  // Cancel gives the focus back to the button that opened the form.
+  const rowRef = useRef<HTMLDivElement>(null)
+  const returnFocus = useRef<string | null>(null)
+  useEffect(() => {
+    if (composingId || !returnFocus.current) return
+    rowRef.current?.querySelector<HTMLElement>(`[data-choice="${returnFocus.current}"]`)?.focus()
+    returnFocus.current = null
+  }, [composingId])
+  // After an act on a recovery stop, a failed re-read leaves the card behind
+  // the server. It then sends nothing until a later read succeeds.
+  const { dataUpdatedAt } = useQuery({ ...nextActionQueryOptions(workspace, taskId), enabled: false })
+  const [failedRefresh, setFailedRefresh] = useState<{ scope: string; readAt: number } | null>(null)
+  const [refreshing, setRefreshing] = useState(false)
+  const readScope = `${workspace}\u0000${taskId}`
+  const refreshFailed = stop && failedRefresh?.scope === readScope && failedRefresh.readAt === dataUpdatedAt
   // isPending lands a render after the click, so a double click would send
   // twice; the ref closes that window.
   const inFlight = useRef(false)
@@ -249,16 +308,19 @@ export function NextActionChoices({
     mutationFn: async ({
       choice,
       text,
+      second,
       chosen,
       adjudication,
     }: {
       choice: NextActionChoice
       text: string
+      second: string
       chosen: Record<string, DispositionAnswer>
       adjudication?: AdjudicationState
       // Whether the choice was sent from a recovery decision, fixed when it
       // was sent so the refreshed card's kind never changes how it reads.
       recovery: boolean
+      stop: boolean
     }) => {
       const contract = choiceBody(choice.id)
       if (!contract) throw new Error('This choice cannot be sent from this page.')
@@ -266,7 +328,7 @@ export function NextActionChoices({
       await postNextActionChoice(
         workspace,
         choice,
-        contract.body(text, requestId, details, chosen, adjudication),
+        contract.body(text, requestId, details, chosen, adjudication, second),
         contract.idempotent ? requestId : undefined,
       )
     },
@@ -276,32 +338,42 @@ export function NextActionChoices({
     onSuccess: (_result, { choice }) => {
       setComposing(null)
       setInput('')
+      setSecondInput('')
       setAnswers({})
       setAdjudicationAnswers({})
       setApproveIfCleared(false)
       onActed?.(choice)
     },
     onSettled: async (_result, error, variables, context) => {
-      inFlight.current = false
-      // A conflict means the task moved under the operator: refetch so the
-      // current state renders beside the refusal. Any other failure leaves the
-      // state as it was, so nothing is refetched, except adjudicate_findings
-      // whose post-write approval step may fail after persisting adjudications.
-      const acted = context?.workspace ?? workspace
-      if (error != null && !(error instanceof GateMutationError && error.status === 409)) {
-        if (variables.choice.id === 'adjudicate_findings') {
-          await client.invalidateQueries({ queryKey: taskFindingsQueryKey(acted, taskId) })
+      try {
+        // A conflict means the task moved under the operator: refetch so the
+        // current state renders beside the refusal. Any other failure leaves the
+        // state as it was, so nothing is refetched, except adjudicate_findings
+        // whose post-write approval step may fail after persisting adjudications.
+        const acted = context?.workspace ?? workspace
+        if (error != null && !(error instanceof GateMutationError && error.status === 409)) {
+          if (variables.choice.id === 'adjudicate_findings') {
+            await client.invalidateQueries({ queryKey: taskFindingsQueryKey(acted, taskId) })
+          }
+          return
         }
-        return
+        await Promise.all([
+          client.invalidateQueries({ queryKey: nextActionsQueryKey(acted) }),
+          client.invalidateQueries({ queryKey: nextActionQueryKey(acted, taskId) }),
+          client.invalidateQueries({ queryKey: ['activity'] }),
+          client.invalidateQueries({ queryKey: ['pending-proposals', acted] }),
+          client.invalidateQueries({ queryKey: taskDetailQueryKey(acted, taskId) }),
+          client.invalidateQueries({ queryKey: taskFindingsQueryKey(acted, taskId) }),
+        ])
+        const read = client.getQueryState(nextActionQueryKey(acted, taskId))
+        if (!variables.stop || read?.status !== 'error') return
+        setFailedRefresh({ scope: `${acted}\u0000${taskId}`, readAt: read.dataUpdatedAt })
+        // The card shows no newer state, so the refusal does not say so.
+        const prior = choiceRefusals.get(choiceRefusalKey(acted, taskId))
+        if (prior?.text === unknownRefusalShown) setChoiceRefusal(acted, taskId, { ...prior, text: unknownRefusal })
+      } finally {
+        inFlight.current = false
       }
-      await Promise.all([
-        client.invalidateQueries({ queryKey: nextActionsQueryKey(acted) }),
-        client.invalidateQueries({ queryKey: nextActionQueryKey(acted, taskId) }),
-        client.invalidateQueries({ queryKey: ['activity'] }),
-        client.invalidateQueries({ queryKey: ['pending-proposals', acted] }),
-        client.invalidateQueries({ queryKey: taskDetailQueryKey(acted, taskId) }),
-        client.invalidateQueries({ queryKey: taskFindingsQueryKey(acted, taskId) }),
-      ])
     },
   })
 
@@ -316,19 +388,21 @@ export function NextActionChoices({
   const retryClearedApproval = disputedFindings.length === 0 && canRetryClearedApproval(findingsQuery.data ?? [])
 
   const send = (choice: NextActionChoice, text: string) => {
-    if (inFlight.current) return
+    if (inFlight.current || refreshFailed || (stop && !choices.some((item) => item === choice && item.allowed))) return
     inFlight.current = true
     // A new act on the task replaces the reason of its last refused one.
     setChoiceRefusal(workspace, taskId, undefined)
     mutation.mutate({
       choice,
       text,
+      second: secondInput,
       chosen: answers,
       adjudication:
         choiceBody(choice.id)?.composer === 'adjudications'
           ? { findings: disputedFindings, answers: adjudicationAnswers, approveIfCleared, retryClearedApproval }
           : undefined,
-      recovery: effects,
+      recovery: effects || stop,
+      stop,
     })
   }
 
@@ -349,6 +423,7 @@ export function NextActionChoices({
               !adjudicationAnswers[entry.finding_id]?.rationale.trim(),
           ))))
   const unanswered = unansweredDispositions || unansweredAdjudications
+  const stopFormReady = input.trim() !== '' && (!contract?.secondInput || secondInput.trim() !== '')
   const reasons = choices.map((choice) => {
     const body = choiceBody(choice.id)
     return !choice.allowed
@@ -362,7 +437,8 @@ export function NextActionChoices({
   const footer = layout === 'footer'
   const reasonId = (index: number) => `${reasonPrefix}-reason-${index}`
   const effectId = (index: number) => `${reasonPrefix}-effect-${index}`
-  const printsEffect = (choice: NextActionChoice) => effects && effectChoiceIds.has(choice.id) && choice.effect !== ''
+  const printsEffect = (choice: NextActionChoice) =>
+    effects && !stop && effectChoiceIds.has(choice.id) && choice.effect !== ''
   const effectLines = choices.flatMap((choice, index) =>
     printsEffect(choice) ? [{ id: effectId(index), choice }] : [],
   )
@@ -372,10 +448,64 @@ export function NextActionChoices({
       reasons[index] ? [{ id: reasonId(index), label: choice.label, text: reasons[index], choice: choice.id }] : [],
     ),
   ]
-  return (
-    <div data-next-action-choices className="min-w-0 space-y-2">
-      {status}
+  const stopForm = stop && offered && contract?.input ? stopForms[offered.id] : undefined
+  const openStopForm = stopForm && offered && (
+    <form
+      data-choice-form={offered.id}
+      className="space-y-3"
+      onSubmit={(event) => {
+        event.preventDefault()
+        if (!stopFormReady || mutation.isPending) return
+        send(offered, input)
+      }}
+    >
+      {contract?.secondInput && (
+        <StopField
+          label={contract.secondInput.label}
+          value={secondInput}
+          disabled={mutation.isPending}
+          autoFocus
+          onChange={setSecondInput}
+        />
+      )}
+      <StopField
+        label={contract?.input?.label ?? ''}
+        value={input}
+        disabled={mutation.isPending}
+        autoFocus={!contract?.secondInput}
+        onChange={setInput}
+      />
+      {stopForm.note && <p className="text-xs text-muted">{stopForm.note}</p>}
+      <div className="flex justify-end gap-2">
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          disabled={mutation.isPending}
+          onClick={() => {
+            returnFocus.current = offered.id
+            setComposing(null)
+            setInput('')
+            setSecondInput('')
+          }}
+        >
+          Cancel
+        </Button>
+        <Button
+          type="submit"
+          size="sm"
+          variant={offered.id === 'close' ? 'danger' : 'default'}
+          disabled={mutation.isPending || refreshFailed || !stopFormReady}
+        >
+          {mutation.isPending ? 'Recording…' : stopForm.confirm}
+        </Button>
+      </div>
+    </form>
+  )
+  const row = (
+    <>
       <div
+        ref={rowRef}
         data-choice-row={layout}
         className={
           grid
@@ -393,8 +523,10 @@ export function NextActionChoices({
             // wraps inside the button rather than overflowing a phone-width
             // card; the label and endpoint stay whole. The wrapper stretches
             // to the line's height, so every button on a line is equally tall.
-            <span
+            <ChoiceSlot
               key={choice.id}
+              tooltip={stop ? choice.effect : ''}
+              tooltipId={effectId(index)}
               className={`inline-flex max-w-full min-w-0 items-stretch gap-1.5${grid ? ' w-full sm:w-auto' : ''}${footer ? ' max-md:flex-1 max-md:basis-[calc(50%-0.25rem)]' : ''}`}
             >
               <Button
@@ -414,14 +546,16 @@ export function NextActionChoices({
                     : choice.id === cautionId
                       ? 'outline'
                       : choice.id === 'close'
-                        ? 'destructive'
-                        : choice.id === primary && reason === ''
+                        ? stop
+                          ? 'ghost'
+                          : 'destructive'
+                        : choice.id === (stop ? 'recover' : primary) && reason === ''
                           ? 'default'
                           : 'secondary'
                 }
                 title={
-                  effects
-                    ? printsEffect(choice)
+                  effects || stop
+                    ? stop || printsEffect(choice)
                       ? undefined
                       : choice.effect || undefined
                     : `${choice.effect} (${choice.method} ${choice.path})`
@@ -431,11 +565,14 @@ export function NextActionChoices({
                 data-endpoint={`${choice.method} ${choice.path}`}
                 aria-expanded={body?.input || body?.composer ? composing?.id === choice.id : undefined}
                 aria-describedby={
-                  [printsEffect(choice) ? effectId(index) : '', reason ? reasonId(index) : '']
+                  [
+                    (stop && choice.effect !== '') || printsEffect(choice) ? effectId(index) : '',
+                    reason ? reasonId(index) : '',
+                  ]
                     .filter(Boolean)
                     .join(' ') || undefined
                 }
-                disabled={mutation.isPending || reason !== ''}
+                disabled={mutation.isPending || refreshFailed || reason !== ''}
                 onClick={() => {
                   mutation.reset()
                   if (body?.dialog === 'restart') {
@@ -446,6 +583,7 @@ export function NextActionChoices({
                   if (body?.input || body?.composer) {
                     setComposing((current) => (current?.id === choice.id ? null : choice))
                     setInput('')
+                    setSecondInput('')
                     setAnswers({})
                     setAdjudicationAnswers({})
                     setApproveIfCleared(false)
@@ -457,7 +595,7 @@ export function NextActionChoices({
                 {mutation.isPending && mutation.variables?.choice.id === choice.id ? 'Recording…' : choice.label}
               </Button>
               {keyed && <Kbd className="self-center">c</Kbd>}
-            </span>
+            </ChoiceSlot>
           )
         })}
       </div>
@@ -480,7 +618,31 @@ export function NextActionChoices({
           ))}
         </ul>
       )}
-      {composing && (contract?.input || contract?.composer) && (
+    </>
+  )
+  return (
+    <div data-next-action-choices className="min-w-0 space-y-2">
+      {status}
+      {openStopForm || row}
+      {refreshFailed && (
+        <div data-refresh-failed role="status" className="flex flex-wrap items-center gap-2 text-xs">
+          <span className="text-failure">Could not refresh the task. Try again.</span>
+          <Button
+            size="sm"
+            variant="secondary"
+            disabled={refreshing}
+            onClick={() => {
+              setRefreshing(true)
+              void client
+                .refetchQueries({ queryKey: nextActionQueryKey(workspace, taskId), exact: true })
+                .finally(() => setRefreshing(false))
+            }}
+          >
+            Try again
+          </Button>
+        </div>
+      )}
+      {!stop && composing && (contract?.input || contract?.composer) && (
         <div ref={composerRef} className="space-y-2">
           <p className="text-xs text-muted">{composing.effect}</p>
           {contract.composer === 'dispositions' && (
@@ -571,6 +733,120 @@ export function NextActionChoices({
         />
       )}
     </div>
+  )
+}
+
+// One labelled single-line field of a recovery stop's form.
+function StopField({
+  label,
+  value,
+  disabled,
+  autoFocus,
+  onChange,
+}: {
+  label: string
+  value: string
+  disabled: boolean
+  autoFocus: boolean
+  onChange: (value: string) => void
+}) {
+  const id = useId()
+  return (
+    <div className="space-y-1">
+      <label htmlFor={id} className="block text-xs font-medium text-foreground">
+        {label}
+      </label>
+      <Input
+        id={id}
+        autoFocus={autoFocus}
+        autoComplete="off"
+        disabled={disabled}
+        value={value}
+        onChange={(event) => onChange(event.target.value)}
+      />
+    </div>
+  )
+}
+
+// The place of one choice button in its row. With a tooltip, hover and
+// keyboard focus show the effect beside the button in a body portal, so the
+// card that clips its corners never cuts it, and the hidden copy is the
+// description that assistive technology reads at any time. Escape hides it.
+function ChoiceSlot({
+  tooltip,
+  tooltipId,
+  className,
+  children,
+}: {
+  tooltip: string
+  tooltipId: string
+  className: string
+  children: ReactNode
+}) {
+  const slot = useRef<HTMLSpanElement>(null)
+  const bubble = useRef<HTMLSpanElement>(null)
+  const [open, setOpen] = useState(false)
+  const shown = open && tooltip !== ''
+  useLayoutEffect(() => {
+    if (!shown) return
+    const place = () => {
+      const anchor = slot.current?.getBoundingClientRect()
+      const element = bubble.current
+      if (!anchor || !element) return
+      const left = Math.max(8, Math.min(anchor.left, document.documentElement.clientWidth - element.offsetWidth - 8))
+      const below = anchor.bottom + 6
+      const fits = below + element.offsetHeight <= window.innerHeight - 8
+      element.style.left = `${left}px`
+      element.style.top = `${fits ? below : Math.max(8, anchor.top - element.offsetHeight - 6)}px`
+    }
+    const onEscape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return
+      event.preventDefault()
+      event.stopPropagation()
+      setOpen(false)
+    }
+    place()
+    window.addEventListener('resize', place)
+    document.addEventListener('scroll', place, true)
+    document.addEventListener('keydown', onEscape, true)
+    return () => {
+      window.removeEventListener('resize', place)
+      document.removeEventListener('scroll', place, true)
+      document.removeEventListener('keydown', onEscape, true)
+    }
+  }, [shown])
+  if (tooltip === '') return <span className={className}>{children}</span>
+  return (
+    // biome-ignore lint/a11y/noStaticElementInteractions: This wrapper tracks hover and focus of the native button inside it.
+    <span
+      ref={slot}
+      className={className}
+      onPointerEnter={(event) => {
+        if (event.pointerType !== 'touch') setOpen(true)
+      }}
+      onPointerLeave={() => setOpen(false)}
+      onFocus={(event) => {
+        if (event.target.matches(':focus-visible')) setOpen(true)
+      }}
+      onBlur={() => setOpen(false)}
+    >
+      {children}
+      <span id={tooltipId} hidden>
+        {tooltip}
+      </span>
+      {shown &&
+        createPortal(
+          <span
+            ref={bubble}
+            aria-hidden="true"
+            data-choice-tooltip
+            className="pointer-events-none fixed z-50 w-max max-w-[min(20rem,calc(100vw-1rem))] rounded-md border border-border bg-background px-3 py-2 text-xs text-foreground shadow-lg"
+          >
+            {tooltip}
+          </span>,
+          document.body,
+        )}
+    </span>
   )
 }
 

@@ -1864,6 +1864,10 @@ export interface NextActionDetails {
   // answer, in the server's order (component-next-action invariant 15).
   dispositions?: NextActionDisposition[]
   finding_dispute?: FindingDisputeDetails
+  // Present on the two recovery stops only, a zero count and an empty text
+  // included (component-next-action).
+  recovery_count?: number
+  last_failure?: string
 }
 
 export interface FindingDisputeDetails {
