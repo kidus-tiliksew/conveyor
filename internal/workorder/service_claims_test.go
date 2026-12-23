@@ -776,8 +776,7 @@ func TestRenewalRefusalIdentity(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			before := records()
 			reads := &renewalReadStore{Store: st, targetErr: test.targetErr, holderErr: test.holderErr}
-			renewing := *service
-			renewing.Store = reads
+			renewing := &Service{Store: reads, ConfigProvider: service.ConfigProvider}
 			order, err := renewing.RenewClaimWithLease(ctx, test.claim, test.order, time.Minute)
 			if !errors.Is(err, test.want) {
 				t.Fatalf("%s renewal = %v, want %v", test.name, err, test.want)
