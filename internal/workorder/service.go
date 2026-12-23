@@ -1983,6 +1983,42 @@ func (s *Service) UsageWithRateLimit(ctx context.Context, id, session string, to
 	return s.ReportUsage(ctx, id, session, UsageReport{TokensIn: tokensIn, TokensOut: tokensOut, RateLimit: rateLimit})
 }
 
+// usageRedactedReport returns the valid report r with secrets removed from its
+// model name and rate-limit status, and the count of removals in both. Each
+// string is redacted whole and cut afterwards, because a placeholder can be
+// longer than its secret and an earlier cut could leave a partial secret that
+// nothing recognizes. r and its rate-limit status stay as they are.
+func usageRedactedReport(r UsageReport, redactor *redact.Redactor) (UsageReport, redact.Stats) {
+	model, removed := redactor.Redact(r.Model)
+	runes := []rune(model)
+	r.Model = string(runes[:min(len(runes), maxResolvedModelChars)])
+	if r.RateLimit != nil {
+		status := *r.RateLimit
+		text, stats := redactor.Redact(status.Status)
+		removed.Add(stats)
+		status.Status = usageStatusPrefix(text)
+		r.RateLimit = &status
+	}
+	return r, removed
+}
+
+// maxRateLimitStatusBytes bounds a stored rate-limit status, as the input
+// check bounds a reported one.
+const maxRateLimitStatusBytes = 200
+
+// usageStatusPrefix returns the longest run of whole characters at the start
+// of text that fits the byte bound of a rate-limit status.
+func usageStatusPrefix(text string) string {
+	var prefix strings.Builder
+	for _, char := range text {
+		if prefix.Len()+utf8.RuneLen(char) > maxRateLimitStatusBytes {
+			break
+		}
+		prefix.WriteRune(char)
+	}
+	return prefix.String()
+}
+
 // ReportUsage records a cumulative usage report on the caller's own claimed,
 // submitted, or completed order and on that order's job
 // (req-usage-telemetry REQ-2, AC-2.4). Usage is observational telemetry only
@@ -1994,32 +2030,47 @@ func (s *Service) ReportUsage(ctx context.Context, id, session string, report Us
 	if err != nil {
 		return core.WorkOrder{}, err
 	}
-	if report, err = report.normalized(); err != nil {
+	valid, err := report.normalized()
+	if err != nil {
 		return core.WorkOrder{}, err
 	}
+	// The secrets are read once, so both strings are checked against the same
+	// list. A failed read refuses the report and stores nothing; the session
+	// can report again.
+	redactor, err := redact.WithSecrets(ctx, s.RedactionSecrets, nil)
+	if err != nil {
+		return core.WorkOrder{}, fmt.Errorf("resolve redaction credentials: %w", err)
+	}
+	// Everything below takes its text from clean. The reported strings can
+	// still hold a secret.
+	clean, removed := usageRedactedReport(valid, redactor)
 	event := map[string]any{
-		"work_order_id": order.ID, "tokens_in": report.TokensIn, "tokens_out": report.TokensOut,
-		"rate_limit": report.RateLimit, "self_reported": true,
+		"work_order_id": order.ID, "tokens_in": clean.TokensIn, "tokens_out": clean.TokensOut,
+		"rate_limit": clean.RateLimit, "self_reported": true,
 	}
-	if report.CacheReadTokens != nil {
-		event["cache_read_tokens"] = *report.CacheReadTokens
+	if clean.CacheReadTokens != nil {
+		event["cache_read_tokens"] = *clean.CacheReadTokens
 	}
-	if report.CacheWriteTokens != nil {
-		event["cache_write_tokens"] = *report.CacheWriteTokens
+	if clean.CacheWriteTokens != nil {
+		event["cache_write_tokens"] = *clean.CacheWriteTokens
 	}
-	if report.CostUSD != nil {
-		event["cost_usd"] = *report.CostUSD
+	if clean.CostUSD != nil {
+		event["cost_usd"] = *clean.CostUSD
 	}
-	if report.Model != "" {
-		event["resolved_model"] = report.Model
+	if clean.Model != "" {
+		event["resolved_model"] = clean.Model
+	}
+	// A removal is recorded by count and kind, never by value.
+	if removed.Total() > 0 {
+		event["redactions"] = removed
 	}
 	return s.report(bound, order, store.WorkOrderReport{
 		WorkOrderID: order.ID,
 		Usage: &store.WorkOrderUsage{
-			TokensIn: report.TokensIn, TokensOut: report.TokensOut,
-			CacheReadTokens: report.CacheReadTokens, CacheWriteTokens: report.CacheWriteTokens,
-			CostUSD: report.CostUSD, ResolvedModel: report.Model,
-			RateLimit: report.RateLimit, ObservedAt: time.Now().UTC(),
+			TokensIn: clean.TokensIn, TokensOut: clean.TokensOut,
+			CacheReadTokens: clean.CacheReadTokens, CacheWriteTokens: clean.CacheWriteTokens,
+			CostUSD: clean.CostUSD, ResolvedModel: clean.Model,
+			RateLimit: clean.RateLimit, ObservedAt: time.Now().UTC(),
 		},
 		Event: core.Event{Kind: "work_order.usage_reported", Payload: core.JSONPayload(event)},
 	})
