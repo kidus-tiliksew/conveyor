@@ -172,7 +172,11 @@ func mcpToolErrorResult(requestID, tool string, err error) map[string]any {
 	if errors.As(err, &causer) && causer.mcpLogCause() != nil {
 		logged = redactedErrorLogText(causer.mcpLogCause())
 	}
-	log.Printf("mcp: tool call failed: request_id=%q tool=%q error=%q", requestID, tool, logged)
+	prefix := "mcp: tool call failed:"
+	if errors.Is(err, store.ErrBackendOperation) {
+		prefix = "level=error mcp: tool call failed:"
+	}
+	log.Printf("%s request_id=%q tool=%q error=%q", prefix, requestID, tool, logged)
 	if requestID != "" && errors.Is(err, store.ErrBackendOperation) {
 		text += " (request_id " + requestID + ")"
 	}

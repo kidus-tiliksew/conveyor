@@ -365,6 +365,49 @@ func TestQueueStartedOverPRCopiesOpenedIdentity(t *testing.T) {
 	}
 }
 
+func TestReconcileGitHubLifecyclesSkipsStartedOverWithoutGitHubRepo(t *testing.T) {
+	st := store.NewVolatileBackend()
+	defer st.Close()
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
+	ctx = store.WithActor(ctx, store.Actor{ID: "user:restarting-operator", Role: core.ActorHuman})
+	cfg := &config.Config{
+		Workspace: "demo",
+		Repos: []config.Repo{
+			{Name: "local-only", Base: "main"},
+			{Name: "repo", GitHub: "org/repo", Base: "main"},
+		},
+	}
+	if _, err := st.BootstrapWorkspaceConfig(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	localOld := core.Task{ID: "task-0001-local", Workspace: "demo", Title: "Local start over", Repo: "local-only", BaseBranch: "main", Branch: "conveyor/task-local", State: core.TaskRunning, NextStage: core.StageImplement, CreatedAt: time.Now().UTC()}
+	remoteOld := core.Task{ID: "task-0002-remote", Workspace: "demo", Title: "Remote start over", Repo: "repo", BaseBranch: "main", Branch: "conveyor/task-remote", State: core.TaskRunning, NextStage: core.StageImplement, CreatedAt: time.Now().UTC()}
+	for _, task := range []core.Task{localOld, remoteOld} {
+		if err := st.CreateTask(ctx, task); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := taskops.New(st).StartOver(ctx, core.TaskStartOverRequest{TaskID: localOld.ID, RequestID: "restart-local", Reason: "local repo"}); err != nil {
+		t.Fatal(err)
+	}
+	remoteResult, err := taskops.New(st).StartOver(ctx, core.TaskStartOverRequest{TaskID: remoteOld.ID, RequestID: "restart-remote", Reason: "remote repo"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := New(st, cfg, nil)
+	d.DisableMemoryQueueForTest()
+	if _, err := d.ReconcileGitHubLifecycles(ctx); err != nil {
+		t.Fatalf("ReconcileGitHubLifecycles: %v", err)
+	}
+	if _, ok, err := st.GetPullRequestClose(ctx, localOld.ID); err != nil || ok {
+		t.Fatalf("local-only task queued pull request close: exists=%v err=%v", ok, err)
+	}
+	p, ok, err := st.GetPullRequestClose(ctx, remoteOld.ID)
+	if err != nil || !ok || p.SuccessorID != remoteResult.Successor.ID {
+		t.Fatalf("remote task close=%+v exists=%v err=%v", p, ok, err)
+	}
+}
+
 func closeOwnershipFixture(t *testing.T, recorded bool) (context.Context, store.Store, *Dispatcher, core.Task, core.Task) {
 	st := store.NewVolatileBackend()
 	t.Cleanup(st.Close)
