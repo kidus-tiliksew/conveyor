@@ -1110,13 +1110,14 @@ class FixtureProc:
         self.owners = {}
 
     def entry(self, pid, *, command="fixture", ppid=1, start=100, state="S", uid=None, raw=None,
-              stat=True, cwd=None, root=None, descriptor=None, environ=None, cgroup=None):
+              stat=True, cwd=None, root=None, descriptor=None, environ=None, cgroup=None, pgrp=None):
         entry = self.root / str(pid)
         entry.mkdir()
+        group = pid if pgrp is None else pgrp
         if raw is not None:
             (entry / "stat").write_text(raw)
         elif stat:
-            (entry / "stat").write_text(f"{pid} ({command}) {state} {ppid} {pid} {pid} 0 -1 0 0 0 0 0 0 0 0 0 "
+            (entry / "stat").write_text(f"{pid} ({command}) {state} {ppid} {group} {pid} 0 -1 0 0 0 0 0 0 0 0 0 "
                                         f"20 0 1 0 {start} 0 0\n")
         if uid is not None:
             self.owners[entry] = uid
@@ -1133,15 +1134,16 @@ class FixtureProc:
             (entry / "cgroup").write_text(cgroup)
         return entry
 
-    def restat(self, pid, **fields):
+    def restat(self, pid, *, pgrp=None, **fields):
         """Rewrite one entry's stat in place, as a later read would see it."""
         values = {"command": "fixture", "state": "S", "ppid": 1, "start": 100}
         info = resources._proc_stat(pid, self.root)
         if info is not None:
             values.update({name: info[name] for name in values})
         values.update(fields)
+        group = pid if pgrp is None else pgrp
         (self.root / str(pid) / "stat").write_text(
-            f"{pid} ({values['command']}) {values['state']} {values['ppid']} {pid} {pid} 0 -1 0 0 0 0 0 0 0 0 0 "
+            f"{pid} ({values['command']}) {values['state']} {values['ppid']} {group} {pid} 0 -1 0 0 0 0 0 0 0 0 0 "
             f"20 0 1 0 {values['start']} 0 0\n")
 
     def system_manager(self, *, command="systemd", uid=0, start=1, state="S"):
@@ -1177,6 +1179,132 @@ class FixtureProc:
             values[4] = uid  # st_uid
             return os.stat_result(values)
         return patch.object(Path, "stat", stat)
+
+
+class LinuxStopGroupTests(unittest.TestCase):
+    """stop_group against a fixture /proc whose group changes during the identity check.
+
+    os.killpg is always mocked, so no fixture group ID reaches a real process.
+    """
+
+    PGID = 900001
+    MEMBER = 900002
+    STRANGER = 900003
+    REFERENCE = "/fixture/invocation"
+    BOUND = f"{resources.BINDING}={REFERENCE}\0".encode()
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.proc = FixtureProc(Path(tmp.name).resolve() / "proc")
+        random = self.proc.root / "sys" / "kernel" / "random"
+        random.mkdir(parents=True)
+        (random / "boot_id").write_text("fixture-boot\n")
+        self.entry(self.PGID)
+        self.identity = {"pgid": self.PGID, "leader": self.PGID, "uid": os.getuid(),
+                         "birth": resources.process_birth(self.PGID, self.proc.root)}
+        killpg = patch.object(resources.os, "killpg")
+        self.killpg = killpg.start()
+        self.addCleanup(killpg.stop)
+
+    def entry(self, pid, **fields):
+        return self.proc.entry(pid, pgrp=self.PGID, **fields)
+
+    def exit_member(self, pid):
+        shutil.rmtree(self.proc.root / str(pid))
+
+    def during_first_check(self, target, change):
+        """Run change() just before the first identity check of target."""
+        real = resources._member_verified
+        checks = []
+
+        def verify(pid, *args):
+            checks.append(pid)
+            if pid == target and checks.count(pid) == 1:
+                change()
+            return real(pid, *args)
+
+        wrapper = patch.object(resources, "_member_verified", verify)
+        wrapper.start()
+        self.addCleanup(wrapper.stop)
+        return checks
+
+    def stop(self):
+        return resources.stop_group(self.identity, self.REFERENCE, grace=0.1, kill_wait=0.1,
+                                    proc=self.proc.root)
+
+    def assert_refused(self, *members):
+        self.assertEqual(self.stop(), (False, f"refused to signal process group {self.PGID}: members {list(members)} "
+                                              "do not match the sealed birth identity or invocation binding"))
+        self.killpg.assert_not_called()
+
+    def test_leader_that_exits_during_the_check_leaves_no_group_to_signal(self):
+        self.during_first_check(self.PGID, lambda: self.exit_member(self.PGID))
+        self.assertEqual(self.stop(), (True, f"process group {self.PGID} has no remaining members"))
+        self.killpg.assert_not_called()
+
+    def test_member_that_exits_during_the_check_does_not_stop_the_teardown(self):
+        self.entry(self.MEMBER, environ=self.BOUND)
+        self.during_first_check(self.MEMBER, lambda: self.exit_member(self.MEMBER))
+        self.killpg.side_effect = lambda pgid, sig: self.exit_member(self.PGID)
+        self.assertEqual(self.stop(), (True, f"process group {self.PGID} stopped by SIGTERM"))
+        self.killpg.assert_called_once_with(self.PGID, signal.SIGTERM)
+
+    def test_live_leader_with_another_start_time_is_refused(self):
+        self.proc.restat(self.PGID, pgrp=self.PGID, start=101)
+        self.assert_refused(self.PGID)
+
+    def test_live_member_of_another_owner_is_refused(self):
+        self.exit_member(self.PGID)
+        self.entry(self.MEMBER, environ=self.BOUND, uid=os.getuid() + 1)
+        with self.proc.owned():
+            self.assert_refused(self.MEMBER)
+
+    def test_live_member_without_this_run_binding_is_refused(self):
+        other = f"{resources.BINDING}=/fixture/another\0".encode()
+        for case, environ in (("no binding", b"PATH=/bin\0"), ("another run", other)):
+            with self.subTest(case):
+                self.entry(self.MEMBER, environ=environ)
+                self.assert_refused(self.MEMBER)
+                self.exit_member(self.MEMBER)
+
+    def test_leader_process_id_reused_during_the_check_is_refused(self):
+        self.during_first_check(self.PGID, lambda: self.proc.restat(self.PGID, pgrp=self.PGID, start=101))
+        self.assert_refused(self.PGID)
+
+    def test_member_process_id_reused_during_the_check_is_refused(self):
+        member = self.entry(self.MEMBER, environ=self.BOUND)
+
+        def reuse():
+            self.proc.restat(self.MEMBER, pgrp=self.PGID, start=101)
+            self.proc.owners[member] = os.getuid() + 1
+
+        self.during_first_check(self.MEMBER, reuse)
+        with self.proc.owned():
+            self.assert_refused(self.MEMBER)
+
+    def test_process_that_joins_between_the_listings_is_refused(self):
+        self.entry(self.MEMBER, environ=self.BOUND)
+        self.during_first_check(self.MEMBER, lambda: self.exit_member(self.MEMBER))
+        real = resources.group_members
+        listings = []
+
+        def list_members(*args):
+            listings.append(args)
+            if len(listings) == 2:
+                self.entry(self.STRANGER, environ=b"PATH=/bin\0")
+            return real(*args)
+
+        with patch.object(resources, "group_members", list_members):
+            self.assert_refused(self.STRANGER)
+
+    def test_member_that_passed_the_first_check_is_checked_again(self):
+        self.entry(self.MEMBER, environ=self.BOUND)
+        checks = self.during_first_check(self.MEMBER, lambda: self.exit_member(self.MEMBER))
+        self.killpg.side_effect = lambda pgid, sig: self.exit_member(self.PGID)
+        ok, detail = self.stop()
+        self.assertTrue(ok, detail)
+        self.assertEqual(checks.count(self.PGID), 2)
 
 
 class LinuxSSHSessionTests(unittest.TestCase):

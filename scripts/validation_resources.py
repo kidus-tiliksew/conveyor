@@ -1836,6 +1836,15 @@ def stop_group(identity: dict, reference: str, *, process=None, grace: float = 5
             return True, f"process group {pgid} has no remaining members"
         unverified = [pid for pid in members if not _member_verified(pid, identity, reference, proc)]
         if unverified:
+            # A member that exits after the listing has no identity left to
+            # read, so list again before refusing. Every process in the new
+            # listing is checked: one that joined or took over a process ID in
+            # between must pass before any signal.
+            members = group_members(pgid, proc)
+            if not members:
+                return True, f"process group {pgid} has no remaining members"
+            unverified = [pid for pid in members if not _member_verified(pid, identity, reference, proc)]
+        if unverified:
             return False, (f"refused to signal process group {pgid}: members {unverified} "
                            "do not match the sealed birth identity or invocation binding")
         try:
