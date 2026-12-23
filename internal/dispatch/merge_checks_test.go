@@ -479,37 +479,66 @@ func TestApprovingVerdictMergesThroughTheRetryJob(t *testing.T) {
 
 // The volatile store has no job, so the memory queue carries the retry.
 func TestFailedReadOnTheMemoryQueueRetries(t *testing.T) {
-	ctx, st, task, d := approvedMergeFixture(t, "acme/app")
-	if err := st.BindTaskApproval(ctx, task.ID, "head"); err != nil {
-		t.Fatal(err)
-	}
-	merged := make(chan struct{})
-	reads, merges := 0, 0
-	d.ViewPullRequest = func(context.Context, string, string) (github.PullRequest, error) {
-		if merges > 0 {
-			return github.PullRequest{Number: 41, State: "closed", Merged: true, HeadSHA: "head", BaseSHA: "base", MergeCommitSHA: "landed"}, nil
-		}
-		return github.PullRequest{Number: 41, State: "open", Mergeable: "MERGEABLE", HeadSHA: "head", BaseSHA: "base"}, nil
-	}
-	d.RequestMerge = func(context.Context, string, int) error { merges++; close(merged); return nil }
-	d.ReadCommitChecks = func(context.Context, string, string) (github.CheckStatus, error) {
-		reads++
-		if reads == 1 {
-			return github.CheckStatus{}, github.StatusError(502, errors.New("bad gateway"))
-		}
-		return github.CheckStatus{}, nil
-	}
-	if err := d.MergeApprovedTaskAutomatically(ctx, task); !errors.Is(err, ErrCheckStatusUnread) {
-		t.Fatalf("err = %v", err)
-	}
-	runCtx, stop := context.WithCancel(ctx)
-	done := make(chan struct{})
-	go func() { defer close(done); d.Run(runCtx) }()
-	defer func() { stop(); <-done }()
-	select {
-	case <-merged:
-	case <-time.After(30 * time.Second):
-		t.Fatal("the memory queue did not retry")
+	for name, readErr := range map[string]error{
+		"502":     github.StatusError(502, errors.New("bad gateway")),
+		"limited": &github.Error{Category: github.ForgeRateLimited, RetryAt: time.Now().Add(time.Hour), Err: errors.New("rate limited")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, st, task, d := approvedMergeFixture(t, "acme/app")
+			if err := st.BindTaskApproval(ctx, task.ID, "head"); err != nil {
+				t.Fatal(err)
+			}
+			merged := make(chan struct{})
+			reads, merges := 0, 0
+			d.ViewPullRequest = func(context.Context, string, string) (github.PullRequest, error) {
+				if merges > 0 {
+					return github.PullRequest{Number: 41, State: "closed", Merged: true, HeadSHA: "head", BaseSHA: "base", MergeCommitSHA: "landed"}, nil
+				}
+				return github.PullRequest{Number: 41, State: "open", Mergeable: "MERGEABLE", HeadSHA: "head", BaseSHA: "base"}, nil
+			}
+			d.RequestMerge = func(context.Context, string, int) error {
+				if merges++; merges == 1 {
+					close(merged)
+				}
+				return nil
+			}
+			d.ReadCommitChecks = func(context.Context, string, string) (github.CheckStatus, error) {
+				reads++
+				if reads == 1 {
+					return github.CheckStatus{}, readErr
+				}
+				return github.CheckStatus{}, nil
+			}
+			if err := d.MergeApprovedTaskAutomatically(ctx, task); !errors.Is(err, ErrCheckStatusUnread) {
+				t.Fatalf("err = %v", err)
+			}
+			if wakes := len(d.memoryQueue); reads != 1 || wakes != 1 {
+				t.Fatalf("reads=%d wakes=%d, want one read and one queued wake", reads, wakes)
+			}
+			runCtx, stop := context.WithCancel(ctx)
+			done := make(chan struct{})
+			go func() { defer close(done); d.Run(runCtx) }()
+			join := func() { stop(); <-done }
+			defer join()
+			select {
+			case <-merged:
+			case <-time.After(30 * time.Second):
+				t.Fatal("the memory queue did not retry")
+			}
+			// The merge holds the task's lock until it is recorded, so taking the
+			// lock waits for the record before the queue stops.
+			if err := st.WithTaskSideEffectLock(ctx, task.ID, func(context.Context) error { return nil }); err != nil {
+				t.Fatal(err)
+			}
+			join()
+			current, err := st.GetTask(ctx, task.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if reads != 2 || merges != 1 || current.State != core.TaskMerged {
+				t.Fatalf("reads=%d merges=%d state=%s, want two reads and one recorded merge", reads, merges, current.State)
+			}
+		})
 	}
 }
 
