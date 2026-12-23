@@ -2017,6 +2017,51 @@ func (s *Service) UploadTranscript(ctx context.Context, id, session, transcript 
 	return artifact, nil
 }
 
+// ImplementerEvidenceUpload is one decoded upload call. Exactly one of Chunk
+// and Finalize is set.
+type ImplementerEvidenceUpload struct {
+	UploadID string
+	Chunk    *store.ImplementerEvidenceChunk
+	Finalize *store.ImplementerEvidenceFinalize
+}
+
+// UploadImplementerEvidence stores one chunk, or finishes one optional
+// screenshot or recording, under the caller's live implement claim (DEC-268;
+// req-review-gates-evidence REQ-7). parse decodes the call only after the
+// claim is admitted. The store judges the same claim attempt again on the
+// order row it locks.
+func (s *Service) UploadImplementerEvidence(ctx context.Context, id, session string, parse func() (ImplementerEvidenceUpload, error)) (store.ImplementerEvidenceResult, error) {
+	order, bound, err := s.claimBoundOrder(ctx, id, session, claimImplementerEvidence)
+	if err != nil {
+		return store.ImplementerEvidenceResult{}, err
+	}
+	upload, err := parse()
+	if err != nil {
+		return store.ImplementerEvidenceResult{}, err
+	}
+	switch {
+	case upload.Chunk != nil && upload.Chunk.Index == 0:
+		if upload.Chunk.ContentType, err = store.ImplementerEvidenceType(upload.Chunk.ContentType, upload.Chunk.SizeBytes); err != nil {
+			return store.ImplementerEvidenceResult{}, err
+		}
+	case upload.Finalize != nil:
+		if upload.Finalize.ContentType, err = store.ImplementerEvidenceType(upload.Finalize.ContentType, upload.Finalize.SizeBytes); err != nil {
+			return store.ImplementerEvidenceResult{}, err
+		}
+		// The name is caller text that people see, so credential shapes in it
+		// are redacted. The file bytes stay as sent, as in the operator upload.
+		clean, _, redactErr := redact.Text(ctx, s.RedactionSecrets, upload.Finalize.Name)
+		if redactErr != nil {
+			return store.ImplementerEvidenceResult{}, fmt.Errorf("resolve redaction credentials: %w", redactErr)
+		}
+		upload.Finalize.Name = clean
+	}
+	return s.Store.WriteImplementerEvidence(bound, store.ImplementerEvidenceRequest{
+		TaskID: order.TaskID, JobID: order.JobID, WorkOrderID: order.ID, AttemptID: order.AttemptID,
+		UploadID: upload.UploadID, Chunk: upload.Chunk, Finalize: upload.Finalize,
+	})
+}
+
 // SubmitPlan completes a claimed plan-stage order through the unchanged spec
 // work-order lifecycle. Validation errors, a malformed base_commit included,
 // remain in-band, retain the claim, and record no plan version
@@ -2365,6 +2410,17 @@ var (
 			return authorizedSession(ctx, order, id, session, true)
 		}
 		return concludedSession(ctx, order, id, session)
+	}}
+	// claimImplementerEvidence admits only the live implement claim of the
+	// caller, inside its lease and its execution deadline. The transcript's
+	// claimOwnObserved also admits a submitted order, so this upload never
+	// uses it (DEC-268).
+	claimImplementerEvidence = claimMode{snapshotFree: true, ownClaim: true, check: func(ctx context.Context, order core.WorkOrder, id, session string) error {
+		claimant := order.ClaimantID
+		if expected, known := callerClaimant(ctx); known {
+			claimant = expected
+		}
+		return store.ImplementerEvidenceClaimRefusal(ctx, store.ClaimBinding{WorkOrderID: id, SessionID: session, ClaimantID: claimant}, order.AttemptID, order, store.ImplementerEvidenceNow(ctx))
 	}}
 	// claimObserved is get_work_order's observation rule: it compares the
 	// session on a claimed or submitted order, and the claim attribution,

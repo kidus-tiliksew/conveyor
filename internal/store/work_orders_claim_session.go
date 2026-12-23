@@ -76,6 +76,41 @@ func ResolveReleaseSession(ctx context.Context, st ClaimSessionReader, workOrder
 	return core.WorkOrder{}, ClaimLoss{Op: OpRelease, OrderID: workOrderID, Order: found, SessionID: sessionID, ClaimantID: claimantID, Now: time.Now().UTC(), Cause: err}.Refusal()
 }
 
+// ResolveEvidenceSession is ResolveClaimSession for the implementer evidence
+// upload. It makes the same reads in the same order and returns the same
+// order. Where the row it read belongs to no other claimant, it names the one
+// cause that row shows, as ResolveReleaseSession does. An unknown order and an
+// order another claimant holds keep the generic answers, so a refusal never
+// tells a caller about another person's claim (component-mcp-protocol).
+func ResolveEvidenceSession(ctx context.Context, st ClaimSessionReader, workOrderID, sessionID, claimantID string) (core.WorkOrder, error) {
+	if sessionID == "" {
+		return core.WorkOrder{}, ErrWorkOrderClaimLost
+	}
+	order, err := st.GetWorkOrderWithoutSnapshots(ctx, workOrderID)
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return core.WorkOrder{}, err
+	}
+	if err == nil && order.SessionID == sessionID {
+		return order, nil
+	}
+	found := err == nil
+	held, err := st.OtherWorkOrderHoldsSession(ctx, workOrderID, sessionID)
+	if err != nil {
+		return core.WorkOrder{}, err
+	}
+	generic := ErrWorkOrderClaimLost
+	if held {
+		generic = ErrWorkOrderClaimUnauthorized
+	}
+	if !found || claimantID == "" || order.WorkerID != "" || order.ClaimantID != "" && order.ClaimantID != claimantID {
+		return core.WorkOrder{}, generic
+	}
+	if held || order.SessionID != "" {
+		return core.WorkOrder{}, implementerEvidenceClaimLoss(EvidenceCodeSession, order.TaskID, generic)
+	}
+	return core.WorkOrder{}, implementerEvidenceEndedClaim(order, generic)
+}
+
 // RenewalClaimRefusal answers a renewal that found no claim of the caller,
 // after the store's own cancelled, preempted, and checkpoint refusals. A
 // session that another order holds, and another claimant on the order's own
