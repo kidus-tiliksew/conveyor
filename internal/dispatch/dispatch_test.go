@@ -3583,3 +3583,134 @@ func TestRefusalNextStepDispatchVerdictChecks(t *testing.T) {
 		t.Fatalf("seat minimum lost its typed error: %v", err)
 	}
 }
+
+// component-triage rule 10: the served requirements whose text the triage
+// prompt carries need no read call. The same ID elsewhere in the prompt is
+// untrusted text and counts for nothing.
+func TestTriageReadProofPrompt(t *testing.T) {
+	incidental := []string{"req-in-body", "req-in-error", "req-in-file-body", "req-in-file-name", "req-in-lineage", "req-in-title", "req-successor"}
+	setup := func(t *testing.T, verdict pipeline.Triage) *triageReadProof {
+		t.Helper()
+		p := newTriageReadProof(t, func(task *core.Task) {
+			task.Title = "Change what req-in-title says"
+			task.Body = "Read req-in-body first."
+		}, triageReadProofVerdict(verdict))
+		// The lineage section repeats the served body, with its reference.
+		p.addRequirement(t, "test", "req-served", "Body beside req-in-lineage.", false)
+		for _, id := range append([]string{"req-served-archived"}, incidental...) {
+			p.requirement(t, id)
+		}
+		for _, id := range []string{"req-served", "req-served-archived"} {
+			if _, err := p.st.ProposeRequirementServes(p.ctx, p.task.ID, id, core.RequirementServesPlanning, false); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := p.st.ConfirmRequirementServes(p.ctx, p.task.ID, id); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := p.st.ArchiveRequirement(p.ctx, "req-served-archived", "operator", []string{"req-successor"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := p.st.CreateArtifact(p.ctx, core.Artifact{Name: "req-in-file-name.md", ContentType: "text/markdown", TaskID: p.task.ID}, []byte("Text of req-in-file-body.")); err != nil {
+			t.Fatal(err)
+		}
+		if err := p.st.Store.AppendEvent(p.ctx, core.Event{TaskID: p.task.ID, Kind: "triage.output_invalid", Payload: core.JSONPayload(map[string]string{"error": "req-in-error was wrong"})}); err != nil {
+			t.Fatal(err)
+		}
+		// The serves links already hold both served requirements.
+		p.context = p.heldContext(t)
+		p.dispatch(t)
+		input := p.agent.inputs[0]
+		carried := input.Prompt
+		for _, attachment := range input.Attachments {
+			carried += string(attachment.Content)
+		}
+		for _, text := range append([]string{"req-served v1", "req-served-archived v1", "REQ-1: Statement one.", "AC-1.1: Criterion one."}, incidental...) {
+			if !strings.Contains(carried, text) {
+				t.Fatalf("the triage input lacks %q", text)
+			}
+		}
+		if len(p.agent.inputs) != 1 || len(input.ServedRequirementSnapshot) != 0 {
+			t.Fatalf("model calls=%d review snapshot=%v, want one call and no review authority", len(p.agent.inputs), input.ServedRequirementSnapshot)
+		}
+		return p
+	}
+
+	p := setup(t, pipeline.Triage{Class: "feature", Summary: "Follow req-served, and replace req-served-archived.", RequirementProposals: triageReadProofProposals(append([]string{"req-served"}, incidental...)...)})
+	p.requireCompleted(t, triageReadProofRecord{
+		Class: "feature", RequirementProposals: triageReadProofProposals("req-served"), SystemDesignProposals: triageReadProofProposals(),
+		ReadDocumentIDs: []string{}, PromptRequirementIDs: []string{"req-served", "req-served-archived"}, Dropped: incidental,
+	}, p.context...)
+	if !reflect.DeepEqual(p.st.attached, []string{"requirement/req-served"}) {
+		t.Fatalf("attached=%v, want only the kept proposal", p.st.attached)
+	}
+	spec, err := p.d.buildStageInput(p.ctx, p.d.Cfg, core.StageSpec, p.task)
+	if err != nil || !strings.Contains(spec.Prompt, "req-served v1") || len(spec.PromptRequirementIDs) != 0 {
+		t.Fatalf("plan stage prompt IDs=%v err=%v, want the field unset outside triage", spec.PromptRequirementIDs, err)
+	}
+
+	p = setup(t, pipeline.Triage{Class: "bug", Summary: "Follow req-served.", Brief: pipeline.TriageBrief{Risks: incidental}})
+	refusals := p.events(t, "triage.output_invalid")
+	if len(refusals) != 2 || refusals[1].JobID != "read-proof-triage-1" || !strings.Contains(string(refusals[1].Payload), `\"`+strings.Join(incidental, `\", \"`)+`\". Read each`) || strings.Contains(string(refusals[1].Payload), "req-served") {
+		t.Fatalf("refusals=%s, want one that names only %v", triageReadProofPayloads(refusals), incidental)
+	}
+	p.requireNothingRecorded(t)
+}
+
+// component-triage step 8 and rule 10: a verdict that cites an unread document
+// changes nothing but the bounce. The next attempt carries the error, and
+// completes when the model reads the document or leaves it out.
+func TestTriageReadProofRetry(t *testing.T) {
+	cited := pipeline.Triage{Class: "bug", Summary: "Follow req-late, as DEC-237 states.", Brief: pipeline.TriageBrief{Risks: []string{"design-late moves too."}}, RequirementProposals: triageReadProofProposals("req-late")}
+	accepted := cited
+	accepted.Class = "feature"
+	for _, tc := range []struct {
+		name    string
+		results []inprocess.Result
+		want    triageReadProofRecord
+		context []string
+	}{
+		{
+			name: "reads both",
+			results: []inprocess.Result{
+				triageReadProofCalls(triageReadProofCall("requirement", "read_requirement", "req-late"), triageReadProofCall("design", "read_system_design", "design-late")),
+				triageReadProofVerdict(accepted),
+			},
+			want: triageReadProofRecord{
+				Class: "feature", RequirementProposals: triageReadProofProposals("req-late"), SystemDesignProposals: triageReadProofProposals(),
+				ReadDocumentIDs: []string{"design-late", "req-late"}, PromptRequirementIDs: []string{}, Dropped: []string{}, ToolCalls: 2,
+			},
+			context: []string{"requirement/req-late"},
+		},
+		{
+			name:    "leaves both out",
+			results: []inprocess.Result{triageReadProofVerdict(pipeline.Triage{Class: "feature", Summary: "Proceed, as DEC-237 states."})},
+			want: triageReadProofRecord{
+				Class: "feature", RequirementProposals: triageReadProofProposals(), SystemDesignProposals: triageReadProofProposals(),
+				ReadDocumentIDs: []string{}, PromptRequirementIDs: []string{}, Dropped: []string{},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newTriageReadProof(t, nil, append([]inprocess.Result{triageReadProofVerdict(cited)}, tc.results...)...)
+			p.requirement(t, "req-late")
+			p.design(t, "design-late")
+			p.dispatch(t)
+			p.requireRefused(t, "design-late", "req-late")
+			if strings.Contains(p.agent.inputs[0].Prompt, "Previous output rejected") {
+				t.Fatal("the first prompt already names a refusal")
+			}
+			p.dispatch(t)
+			retry := p.agent.inputs[1].Prompt
+			for _, text := range []string{"Previous output rejected", `"design-late", "req-late"`, "Read each document with read_requirement or read_system_design, or leave it out"} {
+				if !strings.Contains(retry, text) {
+					t.Fatalf("the retry prompt lacks %q", text)
+				}
+			}
+			p.requireCompleted(t, tc.want, tc.context...)
+			if completed := p.events(t, "triage.completed"); completed[0].JobID != "read-proof-triage-2" {
+				t.Fatalf("completed job=%s, want the second attempt", completed[0].JobID)
+			}
+		})
+	}
+}

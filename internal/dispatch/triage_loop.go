@@ -6,7 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"regexp"
+	"slices"
+	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/corpus"
@@ -26,6 +31,9 @@ func (d *Dispatcher) runTriageLoop(ctx context.Context, model string, input inpr
 	transcripts := make([]json.RawMessage, 0, maxTriageIterations)
 	history := make([]json.RawMessage, 0)
 	pendingOutputs := make([]inprocess.FunctionCallOutput, 0)
+	// A read waits here until the request that carries its body succeeds
+	// (component-triage rule 10).
+	pendingReads := make([]inprocess.DocumentRead, 0)
 	for iteration := 0; iteration < maxTriageIterations; iteration++ {
 		if iteration == maxTriageIterations-1 {
 			input.Prompt += "\n\n# Tool loop closed\n\nThe bounded corpus-tool phase is over. Return a complete final conveyor:triage verdict now using available evidence; do not request another tool.\n"
@@ -72,6 +80,12 @@ func (d *Dispatcher) runTriageLoop(ctx context.Context, model string, input inpr
 			}
 			return aggregate, err
 		}
+		for _, read := range pendingReads {
+			if !slices.Contains(aggregate.DocumentReads, read) {
+				aggregate.DocumentReads = append(aggregate.DocumentReads, read)
+			}
+		}
+		pendingReads = pendingReads[:0]
 		for _, output := range pendingOutputs {
 			encoded, _ := json.Marshal(map[string]any{"type": "function_call_output", "call_id": output.CallID, "output": output.Output})
 			history = append(history, encoded)
@@ -98,6 +112,7 @@ func (d *Dispatcher) runTriageLoop(ctx context.Context, model string, input inpr
 			}
 			seen[callID] = true
 			entry := map[string]any{"id": callID, "name": call.Name}
+			var read *inprocess.DocumentRead
 			switch {
 			case index >= maxTriageRequestsPerTurn:
 				entry["error"] = fmt.Sprintf("tool request limit exceeded after %d calls in one response", maxTriageRequestsPerTurn)
@@ -113,19 +128,31 @@ func (d *Dispatcher) runTriageLoop(ctx context.Context, model string, input inpr
 				if executeErr != nil {
 					entry["error"] = executeErr.Error()
 				} else {
-					entry["output"] = boundedTriageToolOutput(output)
+					bounded, intact := boundTriageToolOutput(output)
+					entry["output"] = bounded
+					if intact {
+						read = triageDocumentRead(output)
+					}
 				}
 			}
-			encoded, _ := json.Marshal(map[string]any{"result": entry, "untrusted_data": true})
-			output := inprocess.FunctionCallOutput{CallID: callID, Output: boundedTriagePromptJSON(encoded)}
+			encoded, encodeErr := json.Marshal(map[string]any{"result": entry, "untrusted_data": true})
+			supplied, intact := boundTriagePromptJSON(encoded)
+			if encodeErr != nil || !intact {
+				read = nil
+			}
+			output := inprocess.FunctionCallOutput{CallID: callID, Output: supplied}
 			candidate := input
 			candidate.Continuation = &inprocess.Continuation{ResponseItems: history, FunctionCallOutputs: append(append([]inprocess.FunctionCallOutput(nil), pendingOutputs...), output)}
 			// Reserve room for bounded refusal results and the final instruction.
 			if overage := checkTriageInput(candidate, maxTriageInputBytes-(8<<10)-(preparedTextBytes-measureTriageInput(input).TextBytes)); overage != nil {
 				refusal, _ := json.Marshal(map[string]any{"untrusted_data": true, "result": map[string]any{"id": callID, "name": call.Name, "error": overage.Error() + "; body not supplied or read; finish with available evidence"}})
 				output.Output = string(refusal)
+				read = nil
 			}
 			pendingOutputs = append(pendingOutputs, output)
+			if read != nil {
+				pendingReads = append(pendingReads, *read)
+			}
 		}
 	}
 	return neutralTriageResult(aggregate, transcripts, history, toolCalls), nil
@@ -137,29 +164,226 @@ func neutralTriageResult(aggregate inprocess.Result, transcripts []json.RawMessa
 	aggregate.Output = "```conveyor:triage\n{\"class\":\"chore\",\"route\":\"proceed\",\"summary\":\"Triage completed with available task context after the bounded corpus-tool phase.\",\"brief\":{\"questions\":[],\"affected_areas\":[],\"risks\":[\"Corpus grounding was incomplete because the tool loop budget was exhausted.\"]},\"requirement_proposals\":[],\"system_design_proposals\":[]}\n```"
 	aggregate.ResponseItems = append([]json.RawMessage(nil), history...)
 	aggregate.ToolCallsExecuted = toolCalls
+	aggregate.NeutralVerdict = true
 	if len(transcripts) > 0 {
 		aggregate.Transcript, _ = json.Marshal(transcripts)
 	}
 	return aggregate
 }
 
+// triageDocumentRead names the document whose body a read tool returned. It
+// takes the ID from the result, never from the model's arguments, and a list
+// result names none.
+func triageDocumentRead(output any) *inprocess.DocumentRead {
+	result, ok := output.(map[string]any)
+	if !ok {
+		return nil
+	}
+	if requirement, ok := result["requirement"].(corpus.RequirementSummary); ok {
+		return &inprocess.DocumentRead{Kind: store.TaskContextKindRequirement, ID: requirement.ID}
+	}
+	if design, ok := result["document"].(corpus.SystemDesignSummary); ok {
+		return &inprocess.DocumentRead{Kind: store.TaskContextKindSystemDesign, ID: design.ID}
+	}
+	return nil
+}
+
 func boundedTriagePromptJSON(encoded []byte) string {
+	supplied, _ := boundTriagePromptJSON(encoded)
+	return supplied
+}
+
+// boundTriagePromptJSON also reports whether the result is intact rather than
+// replaced by a refusal.
+func boundTriagePromptJSON(encoded []byte) (string, bool) {
 	if len(encoded) <= maxTriageToolResultBytes {
-		return string(encoded)
+		return string(encoded), true
 	}
 	bounded, _ := json.Marshal(map[string]any{"error": "corpus result exceeds the byte budget; body not supplied or read; do not cite this result as authority", "original_bytes": len(encoded)})
-	return string(bounded)
+	return string(bounded), false
 }
 
 func boundedTriageToolOutput(output any) any {
+	bounded, _ := boundTriageToolOutput(output)
+	return bounded
+}
+
+// boundTriageToolOutput also reports whether the output is intact rather than
+// replaced by a refusal.
+func boundTriageToolOutput(output any) (any, bool) {
 	encoded, err := json.Marshal(output)
 	if err != nil {
-		return map[string]any{"error": "tool output could not be encoded"}
+		return map[string]any{"error": "tool output could not be encoded"}, false
 	}
 	if len(encoded) <= maxTriageToolResultBytes {
-		return output
+		return output, true
 	}
-	return map[string]any{"error": "corpus result exceeds the byte budget; body not supplied or read; do not cite this result as authority", "original_bytes": len(encoded)}
+	return map[string]any{"error": "corpus result exceeds the byte budget; body not supplied or read; do not cite this result as authority", "original_bytes": len(encoded)}, false
+}
+
+// triageEvidence is what one triage run put before the model: the served
+// requirements its prompt carried, and the documents its read calls returned
+// (component-triage rule 10).
+type triageEvidence struct {
+	promptRequirements []string
+	reads              []inprocess.DocumentRead
+	// neutral marks a verdict that Conveyor wrote, which names no document.
+	neutral bool
+}
+
+func newTriageEvidence(input inprocess.Input, result inprocess.Result) triageEvidence {
+	return triageEvidence{promptRequirements: input.PromptRequirementIDs, reads: result.DocumentReads, neutral: result.NeutralVerdict}
+}
+
+func (e triageEvidence) has(kind, id string) bool {
+	if kind == store.TaskContextKindRequirement && slices.Contains(e.promptRequirements, id) {
+		return true
+	}
+	return slices.Contains(e.reads, inprocess.DocumentRead{Kind: kind, ID: id})
+}
+
+func (e triageEvidence) readIDs() []string {
+	ids := make([]string, 0, len(e.reads))
+	for _, read := range e.reads {
+		ids = append(ids, read.ID)
+	}
+	return sortedTriageIDs(ids)
+}
+
+// sortedTriageIDs returns the distinct IDs in order. It never returns nil, so
+// the run record shows an empty list.
+func sortedTriageIDs(ids []string) []string {
+	sorted := append([]string{}, ids...)
+	slices.Sort(sorted)
+	return slices.Compact(sorted)
+}
+
+// keepReadProposals returns the verdict with only the proposals the run has
+// evidence for, and the IDs of the rest. A proposal states its kind, so the
+// other kind's evidence for the same ID does not count.
+func (e triageEvidence) keepReadProposals(result pipeline.Triage) (pipeline.Triage, []string) {
+	var dropped []string
+	keep := func(kind string, proposals []pipeline.ContextProposal) []pipeline.ContextProposal {
+		kept := make([]pipeline.ContextProposal, 0, len(proposals))
+		for _, proposal := range proposals {
+			id := strings.TrimSpace(proposal.ID)
+			if !e.has(kind, id) {
+				dropped = append(dropped, id)
+				continue
+			}
+			kept = append(kept, proposal)
+		}
+		return kept
+	}
+	result.RequirementProposals = keep(store.TaskContextKindRequirement, result.RequirementProposals)
+	result.SystemDesignProposals = keep(store.TaskContextKindSystemDesign, result.SystemDesignProposals)
+	return result, sortedTriageIDs(dropped)
+}
+
+// unreadTriageCitations returns the workspace documents that the verdict's
+// summary or brief names and that the model did not see. Archived and
+// unconfirmed documents count, since naming one still claims a source. Prose
+// states no kind, so evidence for either kind satisfies an ID both share
+// (req-intake-and-triage REQ-6; component-triage rule 10).
+func (d *Dispatcher) unreadTriageCitations(ctx context.Context, task core.Task, result pipeline.Triage, evidence triageEvidence) ([]string, error) {
+	if evidence.neutral {
+		return nil, nil
+	}
+	ctx = store.WithWorkspace(ctx, task.Workspace)
+	requirements, err := d.Store.ListRequirements(ctx, true)
+	if err != nil {
+		return nil, fmt.Errorf("list requirements to check triage citations: %w", err)
+	}
+	designs, err := d.Store.ListSystemDesigns(ctx, true)
+	if err != nil {
+		return nil, fmt.Errorf("list system designs to check triage citations: %w", err)
+	}
+	ids := make([]string, 0, len(requirements)+len(designs))
+	for _, requirement := range requirements {
+		ids = append(ids, requirement.ID)
+	}
+	for _, design := range designs {
+		ids = append(ids, design.ID)
+	}
+	fields := []string{result.Summary}
+	fields = append(fields, result.Brief.Questions...)
+	fields = append(fields, result.Brief.AffectedAreas...)
+	fields = append(fields, result.Brief.Risks...)
+	var unread []string
+	for _, field := range fields {
+		for _, id := range namedDocumentIDs(field, ids) {
+			if !evidence.has(store.TaskContextKindRequirement, id) && !evidence.has(store.TaskContextKindSystemDesign, id) {
+				unread = append(unread, id)
+			}
+		}
+	}
+	return sortedTriageIDs(unread), nil
+}
+
+func unreadCitationError(ids []string) error {
+	quoted := make([]string, 0, len(ids))
+	for _, id := range ids {
+		quoted = append(quoted, strconv.Quote(id))
+	}
+	return fmt.Errorf("the triage summary or brief names documents that this run did not read: %s. Read each document with %s or %s, or leave it out of the brief and proposals.", strings.Join(quoted, ", "), corpus.ReadRequirement, corpus.ReadSystemDesign)
+}
+
+var decisionIDPattern = regexp.MustCompile(`^DEC-[1-9][0-9]*$`)
+
+// namedDocumentIDs returns each of ids that text names as a whole, in text
+// order. IDs match literally and by case, and the longest ID at a position
+// wins, so an ID inside a longer one does not count. A letter, digit,
+// underscore or hyphen beside an ID continues it into another name, and so
+// does a dot that joins it to one. A canonical decision ID never counts, even
+// when a document has the same ID, because triage can't read a decision.
+func namedDocumentIDs(text string, ids []string) []string {
+	candidates := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if id != "" && !decisionIDPattern.MatchString(id) {
+			candidates = append(candidates, id)
+		}
+	}
+	slices.SortFunc(candidates, func(a, b string) int { return len(b) - len(a) })
+	var named []string
+	for start := 0; start < len(text); {
+		matched := ""
+		if !continuesBefore(text[:start]) {
+			for _, id := range candidates {
+				if strings.HasPrefix(text[start:], id) && !continuesAfter(text[start+len(id):]) {
+					matched = id
+					break
+				}
+			}
+		}
+		if matched != "" {
+			named = append(named, matched)
+			start += len(matched)
+			continue
+		}
+		_, size := utf8.DecodeRuneInString(text[start:])
+		start += size
+	}
+	return named
+}
+
+func isDocumentIDRune(r rune) bool {
+	return r == '_' || r == '-' || unicode.IsLetter(r) || unicode.IsDigit(r)
+}
+
+func continuesBefore(before string) bool {
+	last, size := utf8.DecodeLastRuneInString(before)
+	if last == '.' {
+		last, _ = utf8.DecodeLastRuneInString(before[:len(before)-size])
+	}
+	return isDocumentIDRune(last)
+}
+
+func continuesAfter(after string) bool {
+	next, size := utf8.DecodeRuneInString(after)
+	if next == '.' {
+		next, _ = utf8.DecodeRuneInString(after[size:])
+	}
+	return isDocumentIDRune(next)
 }
 
 // attachTriageContext appends ordinary context events for each justified
