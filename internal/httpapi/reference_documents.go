@@ -3,7 +3,6 @@ package httpapi
 import (
 	"errors"
 	"io"
-	"log"
 	"net/http"
 	"strings"
 
@@ -47,31 +46,24 @@ func referenceUpload(w http.ResponseWriter, r *http.Request) (string, string, st
 }
 
 func (s *Server) listReferenceDocuments(w http.ResponseWriter, r *http.Request) {
-	page, ok := readListPage(w, r, 0)
+	page, ok := readListPage(w, r, defaultHistoryPageLimit)
 	if !ok {
 		return
 	}
-	documents, err := s.Store.ListReferenceDocuments(r.Context(), false)
-	if err != nil {
-		log.Printf("handle reference document request: %v", err)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
-		return
-	}
-	documents = sliceTokenAndCorpusPage(w, page, documents)
-	writeJSON(w, 200, documents)
+	documents, total, err := s.Store.ListReferenceDocumentPage(r.Context(), false, page.query())
+	writeCorpusPage(w, r, page, documents, total, err)
 }
 func (s *Server) listReferenceDocumentVersions(w http.ResponseWriter, r *http.Request) {
-	page, ok := readListPage(w, r, 0)
+	page, ok := readListPage(w, r, defaultHistoryPageLimit)
 	if !ok {
 		return
 	}
-	versions, err := s.Store.ListReferenceDocumentVersions(r.Context(), chi.URLParam(r, "id"))
-	if err != nil {
+	versions, total, err := s.Store.ListReferenceDocumentVersionPage(r.Context(), chi.URLParam(r, "id"), page.query())
+	if errors.Is(err, store.ErrNotFound) {
 		writeStoreError(w, err)
 		return
 	}
-	versions = sliceTokenAndCorpusPage(w, page, versions)
-	writeJSON(w, 200, versions)
+	writeCorpusPage(w, r, page, versions, total, err)
 }
 func (s *Server) createReferenceDocument(w http.ResponseWriter, r *http.Request) {
 	name, filename, contentType, content, err := referenceUpload(w, r)
