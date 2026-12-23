@@ -2211,13 +2211,29 @@ func RunRequirementConformance(t *testing.T, factory RequirementFactory) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		proposals, err := st.ListTaskContextProposals(ctx, task.ID, "")
-		if err != nil || len(proposals) != 0 {
-			t.Fatalf("expected no proposals after finalize, got=%+v err=%v", proposals, err)
-		}
 		events, err := st.ListEvents(ctx, task.ID)
 		if err != nil {
 			t.Fatal(err)
+		}
+		// Finalization attaches the requirement with its own source and asks
+		// for no approval (DEC-253).
+		added := []map[string]any{}
+		for _, event := range events {
+			if event.Kind != store.TaskContextRequirementAdded {
+				continue
+			}
+			payload := map[string]any{}
+			if err = json.Unmarshal(event.Payload, &payload); err != nil {
+				t.Fatal(err)
+			}
+			added = append(added, payload)
+		}
+		if len(added) != 1 || added[0]["id"] != requirement.ID || added[0]["version"] != float64(version.Version) || added[0]["source"] != "planning" {
+			t.Fatalf("requirement attachments=%v, want %s v%d with source planning", added, requirement.ID, version.Version)
+		}
+		proposals, err := st.ListTaskContextProposals(ctx, task.ID, "")
+		if err != nil || len(proposals) != 0 {
+			t.Fatalf("expected no proposals after finalize, got=%+v err=%v", proposals, err)
 		}
 		for _, event := range events {
 			if event.Kind == "task.requirement_suggested" {
@@ -2227,6 +2243,32 @@ func RunRequirementConformance(t *testing.T, factory RequirementFactory) {
 		served, err := store.ServedRequirementsForTask(ctx, st, task.ID)
 		if err != nil || len(served.Requirements) != 1 || served.Requirements[0].ID != requirement.ID {
 			t.Fatalf("expected served requirement %s, got=%+v err=%v", requirement.ID, served.Requirements, err)
+		}
+
+		// Control: a real suggestion on another task shows in both reads.
+		suggestedTask := core.Task{
+			ID: core.NewTaskID(), Workspace: workspace, Repo: "conveyor",
+			BaseBranch: "main", Branch: "conveyor/task-" + core.NewTaskID(),
+			Title: "Suggested task", State: core.TaskAwaiting, CreatedAt: time.Now().UTC(),
+		}
+		if err = st.CreateTask(ctx, suggestedTask); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = st.ProposeRequirementServes(ctx, suggestedTask.ID, requirement.ID, core.RequirementServesPlanning, false); err != nil {
+			t.Fatal(err)
+		}
+		suggested, err := st.ListTaskContextProposals(ctx, suggestedTask.ID, "")
+		if err != nil || len(suggested) != 1 || suggested[0].TaskID != suggestedTask.ID || suggested[0].TargetKind != core.TaskContextProposalRequirement ||
+			suggested[0].TargetID != requirement.ID || suggested[0].State != core.TaskContextProposalProposed {
+			t.Fatalf("suggested proposals=%+v err=%v, want one for %s", suggested, err, requirement.ID)
+		}
+		if events, err = st.ListEvents(ctx, suggestedTask.ID); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.ContainsFunc(events, func(event core.Event) bool {
+			return event.Kind == "task.requirement_suggested" && event.ID == suggested[0].CreatedByEventID
+		}) {
+			t.Fatalf("events=%+v, want the task.requirement_suggested event of proposal %+v", events, suggested[0])
 		}
 
 		// Pre-existing manual proposal for the same requirement is preserved untouched.
@@ -2246,6 +2288,10 @@ func RunRequirementConformance(t *testing.T, factory RequirementFactory) {
 		if err != nil || suppressed {
 			t.Fatalf("manual propose=%+v suppressed=%v err=%v", manualProposal, suppressed, err)
 		}
+		stored, err := st.ListTaskContextProposals(ctx, manualTask.ID, "")
+		if err != nil || len(stored) != 1 {
+			t.Fatalf("stored manual proposals=%+v err=%v, want one", stored, err)
+		}
 		manualSession, err := st.CreatePlanningSession(ctx, core.PlanningSession{
 			ID: "session-manual-preserve-" + core.NewTaskID(), Title: "Plan manual preserve",
 			RequirementContextID: requirement.ID,
@@ -2264,6 +2310,9 @@ func RunRequirementConformance(t *testing.T, factory RequirementFactory) {
 		if err != nil || len(preserved) != 1 || preserved[0].Source != core.TaskContextProposalTriage ||
 			preserved[0].Justification != "Manual triage suggestion." {
 			t.Fatalf("expected manual proposal preserved, got=%+v err=%v", preserved, err)
+		}
+		if after, err := st.ListTaskContextProposals(ctx, manualTask.ID, ""); err != nil || !reflect.DeepEqual(after, stored) {
+			t.Fatalf("manual proposal after finalize=%+v err=%v, want the stored row %+v", after, err, stored)
 		}
 	})
 

@@ -401,7 +401,10 @@ func RunAll(t *testing.T, factory Factory) {
 		{"BoardConformance", true, runBoardConformance},
 		{"TaskOperationsPagination", true, runTaskPagination},
 		{"ReconcileReads", true, runReconcileReads},
-		{"TaskDetailReads", true, runTaskDetailReads},
+		{"TaskDetailReads", true, func(t *testing.T, x Fixture) {
+			runTaskDetailReads(t, x)
+			runTriageIntakeRetryKey(t, factory)
+		}},
 		{"ActivityMarkerReviewRounds", true, RunActivityMarkerReviewRoundsConformance},
 		{"RequirementDetailReads", true, runRequirementDetailReads},
 		{"ArtifactRepair", true, runArtifactRepair},
