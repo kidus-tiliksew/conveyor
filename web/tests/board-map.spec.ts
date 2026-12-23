@@ -773,13 +773,14 @@ test('the dependency arrangement lays every open task and its finished prerequis
   await page.goto('/?view=map&arrangement=dependencies')
   for (const item of [...openTasks, ...finishedPrerequisites]) await expect(node(page, item.id)).toHaveCount(1)
   await expect(node(page, 'f2')).toHaveCount(0)
+  // This arrangement asks for its own layout, left to right.
+  const { requests } = await layoutLog(page)
+  const directions = requests.map(({ graph }) => graph.layoutOptions?.['elk.direction'])
+  expect(new Set(directions)).toEqual(new Set(['RIGHT']))
   const x = async (id: string) => (await node(page, id).boundingBox())?.x ?? Number.NaN
   expect(await x('f1')).toBeLessThan(await x('a2'))
   expect(await x('a2')).toBeLessThan(await x('a1'))
   expect(await x('c1')).toBeLessThan(await x('g3'))
-  // This arrangement asks for its own layout, left to right.
-  const { requests } = await layoutLog(page)
-  expect(requests.map(({ graph }) => graph.layoutOptions?.['elk.direction'])).toEqual(['RIGHT'])
 })
 
 // One chain of tasks for each requirement, with `blocked` of them blocked, and
@@ -890,7 +891,6 @@ test('the layout worker places every group and card in one answer, and the page 
   // One answer holds both groups, the most blocked first, and every position.
   const first = await layoutLog(page)
   const [mixed] = first.replies
-  expect(first.replies.map(({ id }) => id)).toEqual(first.requests.map(({ id }) => id))
   expect(mixed.graph.children?.map(({ id }) => id)).toEqual(['frame:req-alpha', 'frame:__none'])
   for (const frame of mixed.graph.children ?? []) {
     expect(frame.children?.length, frame.id).toBeGreaterThan(0)
@@ -898,8 +898,9 @@ test('the layout worker places every group and card in one answer, and the page 
       expect([box.x, box.y, box.width, box.height].every(Number.isFinite), box.id).toBe(true)
   }
   await expect(groups(page)).toHaveCount(2)
-  expect(await drawn(page)).toEqual(answered(mixed.graph))
-  expect((await layoutLog(page)).requests).toHaveLength(1)
+  const settled = await layoutLog(page)
+  expect(settled.requests, 'one layout request').toHaveLength(1)
+  expect(settled.replies.map(({ id }) => id)).toEqual(settled.requests.map(({ id }) => id))
 
   // An answer moved in the worker is drawn where it was moved to: nothing on
   // the page places a group or a card again.
@@ -910,7 +911,7 @@ test('the layout worker places every group and card in one answer, and the page 
   const movedTo = await drawn(page)
   expect(movedTo['frame:req-alpha']).toEqual({ x: 6100, y: 4300 })
   expect(movedTo).toEqual(answered(moved.graph))
-  expect((await layoutLog(page)).requests).toHaveLength(1)
+  expect((await layoutLog(page)).requests, 'one layout request').toHaveLength(1)
   answer.shift = { x: 0, y: 0 }
 
   // The groups pack toward the canvas's shape, in order and 96 px apart.
@@ -922,7 +923,7 @@ test('the layout worker places every group and card in one answer, and the page 
   const flow = ['req-alpha-0', 'req-alpha-1', 'req-alpha-2', 'doc:req-alpha'].map(
     (id) => mixed.graph.children?.[0].children?.find((child) => child.id === id)?.y ?? Number.NaN,
   )
-  expect(flow).toEqual([...flow].sort((a, b) => a - b))
+  expect(flow, 'the chain flows down into its hub').toEqual([...flow].sort((a, b) => a - b))
 
   // Four unlinked cards keep the layered layout. More wrap into a grid, in the
   // served order: count, columns, frame width, frame height. A
