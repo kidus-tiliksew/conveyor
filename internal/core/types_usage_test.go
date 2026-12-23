@@ -2,6 +2,7 @@ package core
 
 import (
 	"encoding/json"
+	"math"
 	"reflect"
 	"slices"
 	"testing"
@@ -94,6 +95,52 @@ func TestTaskJobUsageByOrigin(t *testing.T) {
 				usageJob("implement-1", "external", 23, 7, 5, 2, usagePrice(1)),
 				usageJob("review-1", "external", 0, 0, 0, 0, nil),
 			}, []WorkOrder{usageOrder("implement-1", true)}
+		}, `{` + providerPaid + `,"self_reported":{"tokens_in":23,"tokens_out":7,"cache_read_tokens":5,"cache_write_tokens":2}}`},
+
+		{"counts past 64 bits in two jobs", func() ([]Job, []WorkOrder) {
+			const half = 1 << 62
+			return []Job{
+				providerControl(),
+				usageJob("implement-1", "external", half, half, half, half, nil),
+				usageJob("review-1", "external", half, half, half, half, nil),
+			}, []WorkOrder{usageOrder("implement-1", true), usageOrder("review-1", true)}
+		}, `{` + providerPaid + `,"self_reported":{"tokens_in":9223372036854775808,"tokens_out":9223372036854775808,"cache_read_tokens":9223372036854775808,"cache_write_tokens":9223372036854775808}}`},
+		{"costs past a float in two jobs", func() ([]Job, []WorkOrder) {
+			return []Job{
+				providerControl(),
+				usageJob("implement-1", "external", 1, 0, 0, 0, usagePrice(1e308)),
+				usageJob("review-1", "external", 2, 0, 0, 0, usagePrice(1e308)),
+			}, []WorkOrder{usageOrder("implement-1", true), usageOrder("review-1", true)}
+		}, `{` + providerPaid + `,"self_reported":{"tokens_in":3,"tokens_out":0,"cache_read_tokens":0,"cache_write_tokens":0,"cost_usd":2e+308}}`},
+		// Three wrapped 64-bit counts are positive again, so only the exact
+		// value shows a wrap here.
+		{"every total past its limit in three jobs of each source", func() ([]Job, []WorkOrder) {
+			const most = math.MaxInt64
+			var jobs []Job
+			var orders []WorkOrder
+			for _, id := range []string{"1", "2", "3"} {
+				jobs = append(jobs, usageJob("triage-"+id, "in-process", most, most, most, most, usagePrice(1e308)),
+					usageJob("implement-"+id, "external", most, most, most, most, usagePrice(1e308)))
+				orders = append(orders, usageOrder("implement-"+id, true))
+			}
+			return jobs, orders
+		}, `{"provider":{"tokens_in":27670116110564327421,"tokens_out":27670116110564327421,"cache_read_tokens":27670116110564327421,"cache_write_tokens":27670116110564327421,"cost_usd":3e+308},"self_reported":{"tokens_in":27670116110564327421,"tokens_out":27670116110564327421,"cache_read_tokens":27670116110564327421,"cache_write_tokens":27670116110564327421,"cost_usd":3e+308}}`},
+		{"finite costs keep the text of a float", func() ([]Job, []WorkOrder) {
+			return []Job{
+				usageJob("triage-1", "in-process", 6, 1, 0, 0, usagePrice(1e-7)),
+				usageJob("implement-1", "external", 20, 5, 4, 1, usagePrice(0.1)),
+				usageJob("review-1", "external", 3, 2, 1, 1, usagePrice(0.2)),
+			}, []WorkOrder{usageOrder("implement-1", true), usageOrder("review-1", true)}
+		}, `{"provider":{"tokens_in":6,"tokens_out":1,"cache_read_tokens":0,"cache_write_tokens":0,"cost_usd":1e-7},"self_reported":{"tokens_in":23,"tokens_out":7,"cache_read_tokens":5,"cache_write_tokens":2,"cost_usd":0.30000000000000004}}`},
+		{"the largest float stays a float", func() ([]Job, []WorkOrder) {
+			return []Job{
+				providerControl(),
+				usageJob("implement-1", "external", 23, 7, 5, 2, usagePrice(math.MaxFloat64)),
+				usageJob("review-1", "external", 0, 0, 0, 0, usagePrice(0)),
+			}, []WorkOrder{usageOrder("implement-1", true), usageOrder("review-1", true)}
+		}, `{` + providerPaid + `,"self_reported":{"tokens_in":23,"tokens_out":7,"cache_read_tokens":5,"cache_write_tokens":2,"cost_usd":1.7976931348623157e+308}}`},
+		{"a stored cost that is no number is not known", func() ([]Job, []WorkOrder) {
+			return []Job{providerControl(), usageJob("implement-1", "external", 23, 7, 5, 2, usagePrice(math.Inf(1)))}, []WorkOrder{usageOrder("implement-1", true)}
 		}, `{` + providerPaid + `,"self_reported":{"tokens_in":23,"tokens_out":7,"cache_read_tokens":5,"cache_write_tokens":2}}`},
 
 		{"figures come from the job", func() ([]Job, []WorkOrder) {

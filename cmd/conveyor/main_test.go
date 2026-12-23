@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"maps"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -2571,6 +2573,13 @@ func (s *recordedCLIServer) take() []string {
 	return taken
 }
 
+var errRefusedWrite = errors.New("write refused")
+
+// refusingWriter fails every write, as a closed pipe does.
+type refusingWriter struct{}
+
+func (refusingWriter) Write([]byte) (int, error) { return 0, errRefusedWrite }
+
 func runTaskSplit(args ...string) (stdout, stderr string, err error) {
 	root := taskRoot()
 	var out, errOut strings.Builder
@@ -2830,10 +2839,52 @@ func TestTaskShowUsageByOrigin(t *testing.T) {
 			map[string]core.WorkOrder{"implement-1": order("implement-1", true)}, nil, `{}`,
 		},
 		{
-			"cache alone and a stored zero cost", []core.Job{job("cache", "external", 0, 0, 5, 0, cost(1)), job("zero", "external", 0, 0, 0, 0, cost(0))},
+			"a paid cache job beside a stored zero cost", []core.Job{job("cache", "external", 0, 0, 5, 0, cost(1)), job("zero", "external", 0, 0, 0, 0, cost(0))},
 			map[string]core.WorkOrder{"cache": order("cache", true), "zero": order("zero", true)},
 			[]string{"GET /v1/work-orders/cache", "GET /v1/work-orders/zero"},
 			`{"self_reported":{"tokens_in":0,"tokens_out":0,"cache_read_tokens":5,"cache_write_tokens":0,"cost_usd":1}}`,
+		},
+		{
+			"cache reads alone with no cost", []core.Job{job("cache-read", "external", 0, 0, 5, 0, nil)},
+			map[string]core.WorkOrder{"cache-read": order("cache-read", true)},
+			[]string{"GET /v1/work-orders/cache-read"},
+			`{"self_reported":{"tokens_in":0,"tokens_out":0,"cache_read_tokens":5,"cache_write_tokens":0}}`,
+		},
+		{
+			"cache writes alone with no cost", []core.Job{job("cache-write", "external", 0, 0, 0, 2, nil)},
+			map[string]core.WorkOrder{"cache-write": order("cache-write", true)},
+			[]string{"GET /v1/work-orders/cache-write"},
+			`{"self_reported":{"tokens_in":0,"tokens_out":0,"cache_read_tokens":0,"cache_write_tokens":2}}`,
+		},
+		{
+			"a stored zero cost alone", []core.Job{job("zero-cost", "external", 0, 0, 0, 0, cost(0))},
+			map[string]core.WorkOrder{"zero-cost": order("zero-cost", true)},
+			[]string{"GET /v1/work-orders/zero-cost"},
+			`{"self_reported":{"tokens_in":0,"tokens_out":0,"cache_read_tokens":0,"cache_write_tokens":0,"cost_usd":0}}`,
+		},
+		{
+			"counts past 64 bits in two jobs", []core.Job{job("implement-1", "external", 1<<62, 1<<62, 1<<62, 1<<62, nil), job("review-1", "external", 1<<62, 1<<62, 1<<62, 1<<62, nil)},
+			map[string]core.WorkOrder{"implement-1": order("implement-1", true), "review-1": order("review-1", true)},
+			[]string{"GET /v1/work-orders/implement-1", "GET /v1/work-orders/review-1"},
+			`{"self_reported":{"tokens_in":9223372036854775808,"tokens_out":9223372036854775808,"cache_read_tokens":9223372036854775808,"cache_write_tokens":9223372036854775808}}`,
+		},
+		{
+			"costs past a float in two jobs", []core.Job{job("implement-1", "external", 1, 0, 0, 0, cost(1e308)), job("review-1", "external", 2, 0, 0, 0, cost(1e308))},
+			map[string]core.WorkOrder{"implement-1": order("implement-1", true), "review-1": order("review-1", true)},
+			[]string{"GET /v1/work-orders/implement-1", "GET /v1/work-orders/review-1"},
+			`{"self_reported":{"tokens_in":3,"tokens_out":0,"cache_read_tokens":0,"cache_write_tokens":0,"cost_usd":2e+308}}`,
+		},
+		{
+			"every total past its limit in three jobs", []core.Job{job("implement-1", "external", math.MaxInt64, math.MaxInt64, math.MaxInt64, math.MaxInt64, cost(1e308)), job("review-1", "external", math.MaxInt64, math.MaxInt64, math.MaxInt64, math.MaxInt64, cost(1e308)), job("review-2", "external", math.MaxInt64, math.MaxInt64, math.MaxInt64, math.MaxInt64, cost(1e308))},
+			map[string]core.WorkOrder{"implement-1": order("implement-1", true), "review-1": order("review-1", true), "review-2": order("review-2", true)},
+			[]string{"GET /v1/work-orders/implement-1", "GET /v1/work-orders/review-1", "GET /v1/work-orders/review-2"},
+			`{"self_reported":{"tokens_in":27670116110564327421,"tokens_out":27670116110564327421,"cache_read_tokens":27670116110564327421,"cache_write_tokens":27670116110564327421,"cost_usd":3e+308}}`,
+		},
+		{
+			"ordinary counts and costs keep their text", []core.Job{job("implement-1", "external", 20, 5, 4, 1, cost(0.1)), job("review-1", "external", 3, 2, 1, 1, cost(0.2))},
+			map[string]core.WorkOrder{"implement-1": order("implement-1", true), "review-1": order("review-1", true)},
+			[]string{"GET /v1/work-orders/implement-1", "GET /v1/work-orders/review-1"},
+			`{"self_reported":{"tokens_in":23,"tokens_out":7,"cache_read_tokens":5,"cache_write_tokens":2,"cost_usd":0.30000000000000004}}`,
 		},
 		{
 			"a paid job beside one that never ran", []core.Job{job("implement-1", "external", 23, 7, 5, 2, cost(1)), job("review-1", "external", 0, 0, 0, 0, nil)},
@@ -2863,6 +2914,33 @@ func TestTaskShowUsageByOrigin(t *testing.T) {
 			check(t, serve(t, &answers{jobs: tc.jobs, orders: tc.orders}), tc.jobs, tc.reads, tc.want)
 		})
 	}
+
+	t.Run("output that cannot be written", func(t *testing.T) {
+		server := serve(t, &answers{jobs: []core.Job{triage, counted}, orders: map[string]core.WorkOrder{counted.ID: order(counted.ID, true)}})
+		check(t, server, []core.Job{triage, counted}, []string{countedRead}, mixed)
+		root := taskRoot()
+		root.SetOut(refusingWriter{})
+		root.SetErr(io.Discard)
+		root.SetArgs([]string{"task", "show", "task-1"})
+		err := root.Execute()
+		if got := orderReads(server.take()); !slices.Equal(got, []string{countedRead}) {
+			t.Fatalf("order reads = %q", got)
+		}
+		if !errors.Is(err, errRefusedWrite) {
+			t.Fatalf("task show error = %v, want the write error", err)
+		}
+		// No server answer decodes to a value that JSON refuses, so the
+		// printer itself gets one, beside the same value in finite form.
+		var out strings.Builder
+		if err = printTaskJSON(&out, map[string]any{"jobs": []core.Job{job("implement-1", "external", 1, 0, 0, 0, cost(1))}}); err != nil || !strings.Contains(out.String(), `"cost_usd": 1`) {
+			t.Fatalf("finite cost: output = %q, error = %v", out.String(), err)
+		}
+		out.Reset()
+		err = printTaskJSON(&out, map[string]any{"jobs": []core.Job{job("implement-1", "external", 1, 0, 0, 0, cost(math.Inf(1)))}})
+		if err == nil || !strings.Contains(err.Error(), "encode task") || out.Len() != 0 {
+			t.Fatalf("infinite cost: output = %q, error = %v", out.String(), err)
+		}
+	})
 
 	for _, tc := range []struct {
 		name, message string

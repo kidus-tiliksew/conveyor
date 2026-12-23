@@ -435,8 +435,9 @@ func taskCmd() *cobra.Command {
 			if spec, specErr := c.getLatestSpec(args[0]); specErr == nil {
 				result["spec"] = spec
 			}
-			out, _ := json.MarshalIndent(result, "", "  ")
-			fmt.Fprintln(cmd.OutOrStdout(), string(out))
+			if err = printTaskJSON(cmd.OutOrStdout(), result); err != nil {
+				return err
+			}
 			// The task's plan state (component-runtime invariant 40;
 			// req-task-plan-state AC-1.4).
 			fmt.Fprintf(cmd.ErrOrStderr(), "Plan state: %s\n", t.PlanState)
@@ -982,6 +983,19 @@ func runTaskList(c *client, out, errOut io.Writer, states []string, limit, offse
 			first = offset
 		}
 		fmt.Fprintf(errOut, "showing tasks %d-%d of %d; use --limit and --offset for more\n", first, offset+len(page.Tasks), page.Total)
+	}
+	return nil
+}
+
+// printTaskJSON writes one indented JSON value and a newline. It returns the
+// error of either step, so a script never takes missing output for success.
+func printTaskJSON(out io.Writer, value any) error {
+	encoded, err := json.MarshalIndent(value, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encode task: %w", err)
+	}
+	if _, err = fmt.Fprintln(out, string(encoded)); err != nil {
+		return fmt.Errorf("print task: %w", err)
 	}
 	return nil
 }

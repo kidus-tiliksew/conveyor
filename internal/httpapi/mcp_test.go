@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"maps"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -3512,7 +3513,13 @@ func TestMCPTaskUsageByOrigin(t *testing.T) {
 		if toolErr != "" || page.Total != 1 || len(page.Items) != 1 {
 			t.Fatalf("get_task page = %+v, error = %q", page, toolErr)
 		}
-		item := readItem(t, page, 0)
+		// UseNumber, because a total can be past the range of a float64.
+		var item map[string]any
+		decoder := json.NewDecoder(bytes.NewReader(page.Items[0]))
+		decoder.UseNumber()
+		if err := decoder.Decode(&item); err != nil {
+			t.Fatal(err)
+		}
 		action, _ := item["next_action"].(map[string]any)
 		if item["id"] != "usage" || item["title"] != "Usage" || item["body"] != "Sum it" || item["state"] != "running" || action["label"] == nil {
 			t.Fatalf("existing fields = %v", item)
@@ -3550,9 +3557,44 @@ func TestMCPTaskUsageByOrigin(t *testing.T) {
 			[]core.WorkOrder{order("usage-implement-1", true)}, nil, []string{jobsRead}, `{}`,
 		},
 		{
-			"cache alone and a stored zero cost", []core.Job{job("usage-cache", "external", 0, 0, 5, 0, cost(1)), job("usage-zero", "external", 0, 0, 0, 0, cost(0))},
+			"a paid cache job beside a stored zero cost", []core.Job{job("usage-cache", "external", 0, 0, 5, 0, cost(1)), job("usage-zero", "external", 0, 0, 0, 0, cost(0))},
 			[]core.WorkOrder{order("usage-cache", true), order("usage-zero", true)}, nil, []string{jobsRead, ordRead},
 			`{"self_reported":{"tokens_in":0,"tokens_out":0,"cache_read_tokens":5,"cache_write_tokens":0,"cost_usd":1}}`,
+		},
+		{
+			"cache reads alone with no cost", []core.Job{job("usage-cache-read", "external", 0, 0, 5, 0, nil)},
+			[]core.WorkOrder{order("usage-cache-read", true)}, nil, []string{jobsRead, ordRead},
+			`{"self_reported":{"tokens_in":0,"tokens_out":0,"cache_read_tokens":5,"cache_write_tokens":0}}`,
+		},
+		{
+			"cache writes alone with no cost", []core.Job{job("usage-cache-write", "external", 0, 0, 0, 2, nil)},
+			[]core.WorkOrder{order("usage-cache-write", true)}, nil, []string{jobsRead, ordRead},
+			`{"self_reported":{"tokens_in":0,"tokens_out":0,"cache_read_tokens":0,"cache_write_tokens":2}}`,
+		},
+		{
+			"a stored zero cost alone", []core.Job{job("usage-zero-cost", "external", 0, 0, 0, 0, cost(0))},
+			[]core.WorkOrder{order("usage-zero-cost", true)}, nil, []string{jobsRead, ordRead},
+			`{"self_reported":{"tokens_in":0,"tokens_out":0,"cache_read_tokens":0,"cache_write_tokens":0,"cost_usd":0}}`,
+		},
+		{
+			"counts past 64 bits in two jobs", []core.Job{job("usage-implement-1", "external", 1<<62, 1<<62, 1<<62, 1<<62, nil), job("usage-review-1", "external", 1<<62, 1<<62, 1<<62, 1<<62, nil)},
+			[]core.WorkOrder{order("usage-implement-1", true), order("usage-review-1", true)}, nil, []string{jobsRead, ordRead},
+			`{"self_reported":{"tokens_in":9223372036854775808,"tokens_out":9223372036854775808,"cache_read_tokens":9223372036854775808,"cache_write_tokens":9223372036854775808}}`,
+		},
+		{
+			"costs past a float in two jobs", []core.Job{job("usage-implement-1", "external", 1, 0, 0, 0, cost(1e308)), job("usage-review-1", "external", 2, 0, 0, 0, cost(1e308))},
+			[]core.WorkOrder{order("usage-implement-1", true), order("usage-review-1", true)}, nil, []string{jobsRead, ordRead},
+			`{"self_reported":{"tokens_in":3,"tokens_out":0,"cache_read_tokens":0,"cache_write_tokens":0,"cost_usd":2e+308}}`,
+		},
+		{
+			"every total past its limit in three jobs", []core.Job{job("usage-implement-1", "external", math.MaxInt64, math.MaxInt64, math.MaxInt64, math.MaxInt64, cost(1e308)), job("usage-review-1", "external", math.MaxInt64, math.MaxInt64, math.MaxInt64, math.MaxInt64, cost(1e308)), job("usage-review-2", "external", math.MaxInt64, math.MaxInt64, math.MaxInt64, math.MaxInt64, cost(1e308))},
+			[]core.WorkOrder{order("usage-implement-1", true), order("usage-review-1", true), order("usage-review-2", true)}, nil, []string{jobsRead, ordRead},
+			`{"self_reported":{"tokens_in":27670116110564327421,"tokens_out":27670116110564327421,"cache_read_tokens":27670116110564327421,"cache_write_tokens":27670116110564327421,"cost_usd":3e+308}}`,
+		},
+		{
+			"ordinary counts and costs keep their text", []core.Job{job("usage-implement-1", "external", 20, 5, 4, 1, cost(0.1)), job("usage-review-1", "external", 3, 2, 1, 1, cost(0.2))},
+			[]core.WorkOrder{order("usage-implement-1", true), order("usage-review-1", true)}, nil, []string{jobsRead, ordRead},
+			`{"self_reported":{"tokens_in":23,"tokens_out":7,"cache_read_tokens":5,"cache_write_tokens":2,"cost_usd":0.30000000000000004}}`,
 		},
 		{
 			"a paid job beside one that never ran", []core.Job{job("usage-implement-1", "external", 23, 7, 5, 2, cost(1)), job("usage-review-1", "external", 0, 0, 0, 0, nil)},
