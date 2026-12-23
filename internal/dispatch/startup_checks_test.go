@@ -483,12 +483,14 @@ func (r *startupPRTrace) take() ([]string, map[string]int, int) {
 type startupPRLockKey struct{}
 
 // startupPRStore records each selection and each task lock taken before that
-// task's read. It can fail merge-ready lookups and refuse one task lock.
+// task's read. It can fail lookups of the merge-ready and of the open tasks,
+// and refuse one task lock.
 type startupPRStore struct {
 	mergeIdentityStore
 	trace       *startupPRTrace
 	mu          sync.Mutex
 	failLookups int
+	failOpen    int
 	refuseLock  string
 	onLookup    func()
 }
@@ -517,6 +519,16 @@ func (s *startupPRStore) inWorkspace(ctx context.Context, filter store.TaskFilte
 func (s *startupPRStore) ListTasksFiltered(ctx context.Context, filter store.TaskFilter) ([]core.Task, error) {
 	workspace, _ := store.WorkspaceFromContext(ctx)
 	if len(filter.States) == 0 {
+		s.mu.Lock()
+		failed := s.failOpen > 0
+		if failed {
+			s.failOpen--
+		}
+		s.mu.Unlock()
+		if failed {
+			s.trace.add("%s open failed", workspace)
+			return nil, errStartupPRLookup
+		}
 		tasks, err := s.inWorkspace(ctx, filter)
 		s.trace.add("%s open [%s]", workspace, startupPRIDs(tasks))
 		return tasks, err
@@ -936,6 +948,13 @@ func TestStartupPROneObservation(t *testing.T) {
 			logged: []string{fmt.Sprintf(limitLine, resetText, "API rate limit exceeded")},
 		},
 		{
+			name:   "reset",
+			tasks:  []startupPRTask{{id: "first", kind: "gate", view: startupPRAnswer{err: limited}}},
+			want:   []string{"test states [first]", "lock first", "readiness view first"},
+			views:  map[string]int{"first": 1},
+			logged: []string{fmt.Sprintf(limitLine, resetText, "API rate limit exceeded")},
+		},
+		{
 			name:   "reset unknown",
 			tasks:  []startupPRTask{{id: "first", kind: "gate", view: startupPRAnswer{err: githubtrigger.RateLimitedError(time.Time{}, errors.New("API rate limit exceeded"))}}},
 			want:   []string{"test states [first]", "lock first", "readiness view first"},
@@ -960,7 +979,7 @@ func TestStartupPROneObservation(t *testing.T) {
 				}
 				candidates, err := startupPullRequestCandidates(f.workspace(workspace), f.st)
 				if err != nil || startupPRIDs(candidates) != strings.Join(want, " ") {
-					t.Fatalf("workspace %s waits on [%s] err=%v, want %v", workspace, startupPRIDs(candidates), err, want)
+					t.Errorf("workspace %s waits on [%s] err=%v, want %v", workspace, startupPRIDs(candidates), err, want)
 				}
 			}
 
@@ -1041,11 +1060,10 @@ func bothSelectionsThen(ids string, reads ...string) []string {
 	return append(append([]string{"test states [" + ids + "]"}, startupPRSelection("test", ids, ids)...), reads...)
 }
 
-// startupPRRetry fails the first readiness lookup, holds the retry in its
-// sleep, and runs the rest of the start. release lets the retry go on.
+// startupPRRetry runs one start in which a pass fails its lookup, and holds that
+// pass's retry in its sleep. release lets the retry go on.
 func startupPRRetry(t *testing.T, f *startupPRFixture) (release func()) {
 	t.Helper()
-	f.st.failLookups = 1
 	sleeping, wake := make(chan struct{}), make(chan struct{})
 	f.checks.Sleep = func(ctx context.Context, d time.Duration) error {
 		if err := f.sleep(ctx, d); err != nil {
@@ -1060,57 +1078,81 @@ func startupPRRetry(t *testing.T, f *startupPRFixture) (release func()) {
 	return func() { close(wake) }
 }
 
-// TestStartupPRRetryAfterLookup: readiness's lookup fails, the pull_requests
-// pass reads the task, and the later successful readiness attempt finds the
-// task and does not read it again.
+// TestStartupPRRetryAfterLookup: one pass's lookup fails, the other pass reads
+// the task, and the later successful attempt finds the task and does not read
+// it again, whatever GitHub answered. After a rate limit it looks up nothing.
 func TestStartupPRRetryAfterLookup(t *testing.T) {
-	failure := `level=error msg="start-up check failed" workspace=test pass=merge_readiness attempt=1 retry_in=5s err=task lookup unavailable`
+	const (
+		retryLine  = `level=error msg="start-up check failed" workspace=test pass=%s attempt=1 retry_in=5s err=task lookup unavailable`
+		failedLine = `level=error msg="start-up GitHub read failed" workspace=test task=%s repository=acme/app err=read broke`
+		limitLine  = `level=error msg="start-up GitHub reads stopped: GitHub rate limit exhausted" workspace=test reset_at=2026-11-03T07:00:00Z err=API rate limit exceeded`
+	)
+	missing := &githubtrigger.Error{Category: githubtrigger.ForgeStatus, Err: githubtrigger.ErrPullRequestNotFound}
+	limited := githubtrigger.RateLimitedError(time.Date(2026, 11, 3, 7, 0, 0, 0, time.UTC), errors.New("API rate limit exceeded"))
 	for _, tc := range []struct {
-		name   string
-		view   startupPRAnswer
-		merged bool
+		id, kind string
+		view     startupPRAnswer
+		// pullFails fails the pull_requests pass's lookup, not readiness's.
+		pullFails bool
+		first     []string
+		retry     []string
+		state     core.TaskState
+		lines     []string
 	}{
-		{name: "gate", view: startupPROpen("gate", "MERGEABLE")},
-		{name: "automatic", view: startupPROpen("automatic", "MERGEABLE")},
-		{name: "merged", view: startupPRMerged("merged"), merged: true},
+		{id: "gate", kind: "gate", view: startupPROpen("gate", "MERGEABLE"), state: core.TaskAwaiting, retry: []string{"test states [gate]"}},
+		{id: "automatic", kind: "approved", view: startupPROpen("automatic", "MERGEABLE"), state: core.TaskApproved, retry: []string{"test states [automatic]"}},
+		{id: "merged", kind: "gate", view: startupPRMerged("merged"), state: core.TaskMerged, retry: []string{"test states []"}},
+		{id: "missing", kind: "gate", view: startupPRAnswer{err: missing}, state: core.TaskAwaiting, retry: []string{"test states [missing]"}},
+		{id: "failed", kind: "gate", view: startupPRAnswer{err: errors.New("read broke")}, state: core.TaskAwaiting, retry: []string{"test states [failed]"}, lines: []string{fmt.Sprintf(failedLine, "failed")}},
+		{id: "limited", kind: "gate", view: startupPRAnswer{err: limited}, state: core.TaskAwaiting, lines: []string{limitLine}},
+		{
+			id: "pull", kind: "gate", view: startupPROpen("pull", "MERGEABLE"), pullFails: true, state: core.TaskAwaiting,
+			first: []string{"test states [pull]", "lock pull", "readiness view pull", "test states [pull]", "test open failed"},
+			retry: startupPRSelection("test", "pull", "pull"),
+		},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			kind := "gate"
-			if tc.name == "automatic" {
-				kind = "approved"
+		t.Run(tc.id, func(t *testing.T) {
+			f := newStartupPRFixture(t, startupPRTask{id: tc.id, kind: tc.kind, view: tc.view, confirm: startupPRMerged(tc.id)})
+			// The pull_requests pass applies a merge only to a recorded pull request.
+			openPullRequest(t, f.raw, f.ctx, tc.id, 1, "head-"+tc.id)
+			failing := fmt.Sprintf(retryLine, StartupMergeReadinessPass)
+			lines := append([]string{failing}, tc.lines...)
+			if tc.first == nil {
+				tc.first = append(append([]string{"test states failed"}, startupPRSelection("test", tc.id, tc.id)...), "pull_requests view "+tc.id)
 			}
-			f := newStartupPRFixture(t, startupPRTask{id: tc.name, kind: kind, view: tc.view, confirm: startupPRMerged(tc.name)})
-			if tc.merged {
-				openPullRequest(t, f.raw, f.ctx, tc.name, 1, "head-"+tc.name)
+			if tc.pullFails {
+				f.st.failOpen = 1
+				lines = []string{fmt.Sprintf(retryLine, StartupPullRequestsPass)}
+			} else {
+				f.st.failLookups = 1
 			}
 			release := startupPRRetry(t, f)
 			trace, views, sleeps := f.trace.take()
-			requireStartupPRTrace(t, trace, append(append([]string{"test states failed"}, startupPRSelection("test", tc.name, tc.name)...), "pull_requests view "+tc.name)...)
-			if views[tc.name] != 1 || sleeps != 1 {
+			requireStartupPRTrace(t, trace, tc.first...)
+			if views[tc.id] != 1 || sleeps != 1 {
 				t.Fatalf("before the retry views=%v sleeps=%d, want one of each", views, sleeps)
 			}
-			wantState, wantStates := f.task(t, tc.name).State, "test states ["+tc.name+"]"
-			if tc.merged {
-				if wantState != core.TaskMerged {
-					t.Fatalf("state=%s, want the observed merge applied", wantState)
-				}
-				wantStates = "test states []"
+			if got := f.task(t, tc.id).State; got != tc.state {
+				t.Fatalf("state=%s before the retry, want %s", got, tc.state)
 			}
 
 			release()
 			f.checks.Wait()
 			trace, views, sleeps = f.trace.take()
-			if total := 1 + views[tc.name]; total != 1 || sleeps != 0 {
-				t.Errorf("task %s has %d views in total and the retry slept %d times, want one view and no sleep", tc.name, total, sleeps)
+			if total := 1 + views[tc.id]; total != 1 || sleeps != 0 {
+				t.Errorf("task %s has %d views in total and the retry slept %d times, want one view and no sleep", tc.id, total, sleeps)
 			}
-			requireStartupPRTrace(t, trace, wantStates)
-			if got := f.task(t, tc.name).State; got != wantState {
-				t.Fatalf("state=%s, want %s", got, wantState)
+			requireStartupPRTrace(t, trace, tc.retry...)
+			if got := f.task(t, tc.id).State; got != tc.state {
+				t.Fatalf("state=%s, want %s", got, tc.state)
 			}
-			if got := f.logged.matching(""); !slices.Equal(got, []string{failure}) {
-				t.Fatalf("lines=%v", got)
+			if got := f.logged.matching(""); !slices.Equal(got, lines) {
+				t.Fatalf("start-up lines:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(lines, "\n"))
 			}
-			if tc.name != "automatic" {
+			if got := f.standard.matching(""); len(got) != 0 {
+				t.Fatalf("process log lines=%v", got)
+			}
+			if tc.id != "automatic" {
 				return
 			}
 			// A later check delivery still merges the approved task, with its
