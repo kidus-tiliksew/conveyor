@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -44,6 +45,8 @@ type planFakeFactory struct {
 	seeded map[string]bool
 
 	posts []planFakePost
+	// requests logs the method and path of every request, whatever its answer.
+	requests []string
 	// refuse answers a POST path with the status and message.
 	refuse map[string]planFakeRefusal
 	// refusePost refuses one POST by its body.
@@ -141,6 +144,7 @@ func newPlanFakeFactory(t *testing.T) *planFakeFactory {
 		}
 		f.mu.Lock()
 		defer f.mu.Unlock()
+		f.requests = append(f.requests, r.Method+" "+r.URL.Path)
 		mux.ServeHTTP(w, r)
 	}))
 	t.Cleanup(f.server.Close)
@@ -1688,6 +1692,157 @@ func TestPlanPushLostAnswerAndIntentFailure(t *testing.T) {
 	}
 }
 
+// b275eeRequests runs one command and returns its output, its error, and the
+// requests that reached the factory while it ran, failed attempts included.
+func b275eeRequests(f *planFakeFactory, run func() (string, error)) (string, []string, error) {
+	logged := func() []string {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return slices.Clone(f.requests)
+	}
+	before := len(logged())
+	out, err := run()
+	return out, logged()[before:], err
+}
+
+func b275eePosts(requests []string) []string {
+	posts := []string{}
+	for _, request := range requests {
+		if strings.HasPrefix(request, http.MethodPost+" ") {
+			posts = append(posts, request)
+		}
+	}
+	return posts
+}
+
+// b275eeHasLine is expectPlanLine as a report, for checks that must not stop
+// the test.
+func b275eeHasLine(out, prefix string, fragments ...string) bool {
+	return slices.ContainsFunc(strings.Split(out, "\n"), func(line string) bool {
+		return strings.HasPrefix(line, prefix) && !slices.ContainsFunc(fragments, func(fragment string) bool {
+			return !strings.Contains(line, fragment)
+		})
+	})
+}
+
+// b275eeVersion is one document version the factory holds. full is a deep copy
+// of all its fields.
+type b275eeVersion struct {
+	number             int
+	pending, dismissed bool
+	full               string
+}
+
+func b275eeVersions(t *testing.T, f *planFakeFactory, kind PlanItemKind, id string) []b275eeVersion {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var held []b275eeVersion
+	add := func(number int, confirmed, dismissed bool, value any) {
+		full, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		held = append(held, b275eeVersion{number, !confirmed && !dismissed, dismissed, string(full)})
+	}
+	switch kind {
+	case PlanKindRequirement:
+		if requirement := f.requirements[id]; requirement != nil {
+			for _, version := range requirement.versions {
+				add(version.Version, version.Confirmed, version.Retired, version)
+			}
+		}
+	case PlanKindSystemDesign:
+		if design := f.designs[id]; design != nil {
+			for _, version := range design.versions {
+				add(version.Version, version.Confirmed, version.Dismissed, version)
+			}
+		}
+	}
+	return held
+}
+
+// AC-3.6, DEC-252: after a lost answer, a retry adopts the created design only
+// when the factory's version equals the item after content normalization. An
+// unequal version refuses the item. Neither retry posts.
+func TestPushDesignIntentContent(t *testing.T) {
+	const itemID = "feature-demo"
+	f := newPlanFakeFactory(t)
+	root := newPlanFixture(t)
+	pushPlanThrough(t, f, root, PlanLayerSystemDesigns)
+	digest := planDigests(t, root)[itemID]
+	f.mu.Lock()
+	f.dropAnswer["/v1/system-designs"] = true
+	f.mu.Unlock()
+	pushDesigns := func() (string, error) { return pushPlan(t, root, PlanLayerSystemDesigns) }
+
+	out, requests, err := b275eeRequests(f, pushDesigns)
+	if err == nil || !b275eeHasLine(out, itemID+": the post got no factory answer") {
+		t.Fatalf("push with a lost answer: %v\n%s", err, out)
+	}
+	if posts := b275eePosts(requests); !slices.Equal(posts, []string{"POST /v1/system-designs"}) {
+		t.Fatalf("POSTs of the lost create = %q, want one design create", posts)
+	}
+	if record := planPushRecord(t, root, itemID); record.Phase != PlanPushIntent || record.Digest != digest {
+		t.Fatalf("record after the lost answer = %+v, want an intent with digest %s", record, digest)
+	}
+	if held := b275eeVersions(t, f, PlanKindSystemDesign, itemID); len(held) != 1 || held[0].number != 1 || !held[0].pending {
+		t.Fatalf("factory versions after the lost answer = %+v, want pending v1", held)
+	}
+	intent := readPlanStateBytes(t, root)
+	created := f.postsTo("/v1/system-designs")
+	sent, _ := created[len(created)-1].Body["content"].(string)
+	hold := func(content string) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.designs[itemID].versions[0].Content = content
+	}
+
+	unequal := strings.Replace(sent, "Implements req-demo REQ-1", "Leaves out req-demo REQ-1", 1)
+	if core.NormalizeSystemDesignContent(unequal) == core.NormalizeSystemDesignContent(sent) {
+		t.Fatalf("unequal content normalizes to the sent content:\n%s", sent)
+	}
+	hold(unequal)
+	before := b275eeVersions(t, f, PlanKindSystemDesign, itemID)
+	out, requests, err = b275eeRequests(f, pushDesigns)
+	if err == nil || !b275eeHasLine(out, itemID+": AC-3.12:", "no version equals this item") {
+		t.Errorf("unequal design: want no version equals this item, got error %v\n%s", err, out)
+	}
+	if posts := b275eePosts(requests); len(posts) != 0 {
+		t.Errorf("unequal design posted: %q", posts)
+	}
+	if after := b275eeVersions(t, f, PlanKindSystemDesign, itemID); !slices.Equal(after, before) {
+		t.Errorf("unequal retry changed the factory versions:\n%+v\nwant\n%+v", after, before)
+	}
+	if state := readPlanStateBytes(t, root); !bytes.Equal(state, intent) {
+		t.Errorf("unequal retry changed state file:\n%s\nwant\n%s", state, intent)
+		// The equal retry below starts from the same intent in every case.
+		if err := os.WriteFile(planStatePath(root), intent, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	equal := " \r\n" + strings.ReplaceAll(sent, "\n", "\r\n") + "\r\n\t\r\n"
+	if equal == sent || core.NormalizeSystemDesignContent(equal) != core.NormalizeSystemDesignContent(sent) {
+		t.Fatalf("equal content %q must differ from %q only before normalization", equal, sent)
+	}
+	hold(equal)
+	before = b275eeVersions(t, f, PlanKindSystemDesign, itemID)
+	out, requests, err = b275eeRequests(f, pushDesigns)
+	if err != nil || !b275eeHasLine(out, "recovered "+itemID+":", itemID+" v1") {
+		t.Errorf("normalized match not recovered as v1: error %v\n%s", err, out)
+	}
+	if posts := b275eePosts(requests); len(posts) != 0 {
+		t.Errorf("equal design posted again: %q", posts)
+	}
+	if record := planPushRecord(t, root, itemID); record.Phase != PlanPushPosted || record.Digest != digest || record.ServerID != itemID || record.Version != 1 {
+		t.Errorf("record after the equal retry = %+v, want posted %s v1 with digest %s", record, itemID, digest)
+	}
+	if after := b275eeVersions(t, f, PlanKindSystemDesign, itemID); len(after) != 1 || !slices.Equal(after, before) {
+		t.Errorf("equal retry changed the factory versions:\n%+v\nwant\n%+v", after, before)
+	}
+}
+
 // LP-5 decision row: an intent whose chosen ID holds different fields, and a
 // 409 on post, choose a new ID and record a new intent.
 func TestPlanPushDecisionCollisions(t *testing.T) {
@@ -2044,6 +2199,76 @@ func TestPlanPushCitationBasedReadiness(t *testing.T) {
 	// draft:dec/extra-uncited is unpushed, yet feature-demo cites only req-demo and draft:dec/use-cli.
 	out := mustPushPlan(t, root, PlanLayerSystemDesigns)
 	expectPlanLine(t, out, "posted feature-demo:", "feature-demo v1")
+}
+
+// AC-3.8, DEC-252: a posted decision that is still pending blocks the design
+// layer only when a design of the layer cites it.
+func TestPushDesignPendingCitation(t *testing.T) {
+	const cited, uncited = "draft:dec/use-cli", "draft:dec/unrelated"
+	for _, tc := range []struct {
+		name, confirmed, pending string
+	}{
+		{"uncited decision pending", cited, uncited},
+		{"cited decision pending", uncited, cited},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPlanFakeFactory(t)
+			root := newPlanFixture(t)
+			writePlanFile(t, root, "decisions/unrelated.yaml", "statement: Keep unrelated choice separate.\ncontext: req-demo AC-1.1.\nalternatives_rejected: None.\n")
+			pushPlanThrough(t, f, root, PlanLayerDecisions)
+			mustPushPlan(t, root, PlanLayerDecisions)
+			serverIDs := map[string]string{}
+			for _, id := range []string{cited, uncited} {
+				record := planPushRecord(t, root, id)
+				if record.Phase != PlanPushPosted || record.ServerID == "" {
+					t.Fatalf("%s record = %+v, want posted", id, record)
+				}
+				serverIDs[id] = record.ServerID
+			}
+			if serverIDs[cited] == serverIDs[uncited] {
+				t.Fatalf("both decisions posted as %s", serverIDs[cited])
+			}
+			for _, item := range readPlanFixture(t, root).Items {
+				if item.Kind != PlanKindSystemDesign {
+					continue
+				}
+				if citations := planDraftLocalCitations(planCitationText(item)); !slices.Equal(citations, []string{cited}) {
+					t.Fatalf("%s cites %q, want only %s", item.ID, citations, cited)
+				}
+			}
+			status := func(id string) core.DecisionStatus {
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				return f.decisions[serverIDs[id]].Status
+			}
+
+			f.setDecisionStatus(serverIDs[tc.confirmed], core.DecisionConfirmed)
+			if got, other := status(tc.confirmed), status(tc.pending); got != core.DecisionConfirmed || other != core.DecisionProposed {
+				t.Fatalf("before the design push %s is %s and %s is %s, want confirmed and proposed", tc.confirmed, got, tc.pending, other)
+			}
+			out, requests, err := b275eeRequests(f, func() (string, error) { return pushPlan(t, root, PlanLayerSystemDesigns) })
+			posts := b275eePosts(requests)
+			if tc.pending == uncited {
+				if err != nil {
+					t.Errorf("uncited pending decision blocked design: %v\n%s", err, out)
+				}
+				if !slices.Equal(posts, []string{"POST /v1/system-designs"}) {
+					t.Errorf("design push POSTs = %q, want one design create", posts)
+				}
+				for _, post := range f.postsTo("/v1/system-designs") {
+					content, _ := post.Body["content"].(string)
+					if !strings.Contains(content, "under "+serverIDs[cited]+".") {
+						t.Errorf("posted design does not cite %s:\n%s", serverIDs[cited], content)
+					}
+				}
+			} else if err == nil || len(posts) != 0 || !b275eeHasLine(out, cited+": AC-3.8:", serverIDs[cited]+" is pending") {
+				t.Errorf("want cited pending refusal and no POST, got error %v, POSTs %q\n%s", err, posts, out)
+			}
+			if got := status(tc.pending); got != core.DecisionProposed {
+				t.Errorf("after the design push %s is %s, want proposed", tc.pending, got)
+			}
+		})
+	}
 }
 
 // AC-3.4, DEC-178: `plan push --confirm` confirms posted proposals in the layer,
