@@ -968,7 +968,8 @@ func TestPlanningHistoryReadOrder(t *testing.T) {
 			server := f.server(counting)
 			paths := []string{route.path}
 			if route.name == "messages" {
-				paths = append(paths, "/v1/planning-sessions/session-absent/messages", "/v1/planning-sessions/session-foreign/messages")
+				// A missing or foreign session answers a bad page as a bad page.
+				paths = []string{"/v1/planning-sessions/session-absent/messages", "/v1/planning-sessions/session-foreign/messages", route.path}
 			}
 			for _, path := range paths {
 				for _, bad := range []struct{ query, body string }{
