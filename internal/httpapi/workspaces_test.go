@@ -4,13 +4,20 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/dispatch"
+	"github.com/kidus-tiliksew/conveyor/internal/inprocess"
+	"github.com/kidus-tiliksew/conveyor/internal/pack"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
 
@@ -71,6 +78,20 @@ func TestWorkspaceContextFailsClosedAndIsolatesLists(t *testing.T) {
 	if ambiguous.Code != http.StatusConflict {
 		t.Fatalf("ambiguous status=%d body=%s", ambiguous.Code, ambiguous.Body.String())
 	}
+	// Each refusal states its own code (req-intake-and-triage REQ-5).
+	refusalCode := func(response *httptest.ResponseRecorder) string {
+		t.Helper()
+		var refusal struct {
+			Error string `json:"error"`
+		}
+		if err := json.Unmarshal(response.Body.Bytes(), &refusal); err != nil {
+			t.Fatalf("decode refusal: %v: %s", err, response.Body.String())
+		}
+		return refusal.Error
+	}
+	if code := refusalCode(ambiguous); code != "workspace_required" {
+		t.Fatalf("ambiguous workspace error=%q, want workspace_required", code)
+	}
 	selected := httptest.NewRecorder()
 	selectedReq := httptest.NewRequest(http.MethodGet, "/v1/tasks?workspace_id=beta", nil)
 	selectedReq.Header.Set("Authorization", "Bearer token")
@@ -90,6 +111,19 @@ func TestWorkspaceContextFailsClosedAndIsolatesLists(t *testing.T) {
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("conflicting context status=%d", w.Code)
 	}
+	if code := refusalCode(w); code != "workspace_conflict" {
+		t.Fatalf("conflicting context error=%q, want workspace_conflict", code)
+	}
+	// Control: a query and a header that agree select their workspace.
+	matching := httptest.NewRequest(http.MethodGet, "/v1/tasks?workspace_id=beta", nil)
+	matching.Header.Set("Authorization", "Bearer token")
+	matching.Header.Set("X-Workspace-ID", "beta")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, matching)
+	tasks = nil
+	if err := json.Unmarshal(w.Body.Bytes(), &tasks); w.Code != http.StatusOK || err != nil || len(tasks) != 1 || tasks[0].Workspace != "beta" {
+		t.Fatalf("matching context status=%d tasks=%+v err=%v, want the beta task", w.Code, tasks, err)
+	}
 	pathConflict := httptest.NewRequest(http.MethodGet, "/v1/workspaces/alpha?workspace_id=beta", nil)
 	pathConflict.Header.Set("Authorization", "Bearer token")
 	w = httptest.NewRecorder()
@@ -97,6 +131,197 @@ func TestWorkspaceContextFailsClosedAndIsolatesLists(t *testing.T) {
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("conflicting path context status=%d", w.Code)
 	}
+}
+
+// triageIntakeAgent answers each model call with the next scripted result.
+type triageIntakeAgent struct {
+	results []inprocess.Result
+	inputs  []inprocess.Input
+}
+
+func (a *triageIntakeAgent) Run(_ context.Context, _ string, input inprocess.Input) (inprocess.Result, error) {
+	a.inputs = append(a.inputs, input)
+	if len(a.inputs) > len(a.results) {
+		return inprocess.Result{}, fmt.Errorf("model call %d has no scripted result", len(a.inputs))
+	}
+	return a.results[len(a.inputs)-1], nil
+}
+
+// triageIntakeViews is what the owner reads for their Inbox and the workspace
+// attention count. The Inbox response names no task, so listed holds the task
+// IDs of the same page from the caller attention route.
+type triageIntakeViews struct {
+	inbox     map[string]any
+	attention attentionSummary
+	listed    []string
+}
+
+func readTriageIntakeViews(t *testing.T, server *Server) triageIntakeViews {
+	t.Helper()
+	read := func(path string, target any) {
+		t.Helper()
+		response := ownedRouteGet(t, server, withQuery(path, ""))
+		if response.Code != http.StatusOK {
+			t.Fatalf("%s status=%d body=%s", path, response.Code, response.Body.String())
+		}
+		if err := json.Unmarshal(response.Body.Bytes(), target); err != nil {
+			t.Fatalf("decode %s: %v: %s", path, err, response.Body.String())
+		}
+	}
+	views := triageIntakeViews{listed: []string{}}
+	read("/v1/inbox", &views.inbox)
+	var pending pendingProposalsResponse
+	read("/v1/pending-proposals", &pending)
+	views.attention = pending.Attention
+	var rows []struct {
+		Task core.Task `json:"task"`
+	}
+	read("/v1/attention/tasks", &rows)
+	for _, row := range rows {
+		views.listed = append(views.listed, row.Task.ID)
+	}
+	return views
+}
+
+// TestTriageIntakeOperatorViews proves that a triage attachment asks no person
+// for an approval: the Inbox and the workspace attention count stay as before
+// triage while it exists and after a person removes it on the ordinary route
+// (req-intake-and-triage REQ-7; DEC-237).
+func TestTriageIntakeOperatorViews(t *testing.T) {
+	const owner, subject, control, requirement = "usr_owner", "intake-subject", "intake-control", "req-intake-views"
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
+	st := store.NewMemory()
+	server := NewServer(st)
+	server.BearerToken, server.Workspace = "token", "demo"
+	server.Credentials = staticCredentialVerifier{"token": {ID: "pat_1", OwnerUserID: owner, Kind: core.CredentialUser, Scope: core.CredentialScopeOperator}}
+	// Each read counts again, so no cached count hides a change.
+	server.attention = nil
+
+	_, version, err := st.CreateRequirement(ctx, core.Requirement{ID: requirement, Title: "Intake views"}, core.RequirementVersion{
+		Content: "# Intake views\n\nBody of the requirement.", Origin: core.RequirementOriginOperator,
+		Statements: []core.RequirementStatement{{ID: "REQ-1", Statement: "Triage attaches this."}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = st.ConfirmRequirementVersion(ctx, requirement, version.Version); err != nil {
+		t.Fatal(err)
+	}
+	empty := readTriageIntakeViews(t, server)
+	if empty.inbox["total"] != float64(0) || len(empty.listed) != 0 || empty.attention.TaskCount != 0 {
+		t.Fatalf("views of an empty workspace=%+v", empty)
+	}
+	// Control: a real plan approval of the owner reaches both views and stays.
+	assignee := &core.TaskAssignee{UserID: owner}
+	if err = st.CreateTask(ctx, core.Task{ID: control, Workspace: "demo", Repo: "conveyor", Branch: control, State: core.TaskAwaiting, GateKind: core.GateKindPlanApproval, Assignee: assignee, CreatedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+	controlled := readTriageIntakeViews(t, server)
+	if items, _ := controlled.inbox["items"].([]any); len(items) != 1 || controlled.inbox["total"] != float64(1) || !slices.Equal(controlled.listed, []string{control}) || controlled.attention.TaskCount != empty.attention.TaskCount+1 {
+		t.Fatalf("views with one plan approval=%+v, want only %s and one more task than %d", controlled, control, empty.attention.TaskCount)
+	}
+	if err = st.CreateTask(ctx, core.Task{ID: subject, Workspace: "demo", Repo: "conveyor", Title: "Subject", Body: "Check it.", Class: "chore", BaseBranch: "main", Branch: "conveyor/task-" + subject, PolicyVersion: 1,
+		State: core.TaskQueued, NextStage: core.StageTriage, Assignee: assignee, CreatedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+	baseline := readTriageIntakeViews(t, server)
+	if !reflect.DeepEqual(baseline, controlled) {
+		t.Fatalf("views with the subject queued=%+v, want %+v", baseline, controlled)
+	}
+	requireUnchanged := func(when string) {
+		t.Helper()
+		views := readTriageIntakeViews(t, server)
+		if !reflect.DeepEqual(views.inbox, baseline.inbox) || !slices.Equal(views.listed, baseline.listed) {
+			t.Errorf("inbox %s=%v for tasks %v, want %v for %v", when, views.inbox, views.listed, baseline.inbox, baseline.listed)
+		}
+		if views.attention != baseline.attention {
+			t.Errorf("attention %s=%+v, want %+v", when, views.attention, baseline.attention)
+		}
+	}
+
+	bundle, err := pack.Load("../../pack")
+	if err != nil {
+		t.Fatal(err)
+	}
+	agent := &triageIntakeAgent{results: []inprocess.Result{
+		{FunctionCalls: []inprocess.FunctionCall{{CallID: "read", Name: "read_requirement", ArgumentsJSON: `{"requirement_id":"` + requirement + `"}`}}, ResponseItems: []json.RawMessage{json.RawMessage(`{"type":"reasoning"}`)}},
+		{Output: "```conveyor:triage\n" + `{"class":"feature","route":"proceed","summary":"Attach the requirement.","requirement_proposals":[{"id":"` + requirement + `","justification":"It governs the task."}]}` + "\n```"},
+	}}
+	dispatcher := dispatch.New(st, &config.Config{Workspace: "demo", MaxBounces: 2, Routing: config.Routing{
+		Triage: config.TriageRoute{Model: "gpt", Timeout: time.Minute},
+		Stages: map[string]config.StageRoute{"implement": {Execution: config.ExecutionMCP, Timeout: time.Hour, TimeoutText: "1h"}},
+	}}, agent)
+	dispatcher.Pack = bundle
+	dispatcher.DisableMemoryQueueForTest()
+	if err = dispatcher.DispatchNow(ctx, subject); err != nil {
+		t.Fatal(err)
+	}
+	if len(agent.inputs) != 2 || agent.inputs[1].Continuation == nil || len(agent.inputs[1].Continuation.FunctionCallOutputs) != 1 ||
+		!strings.Contains(agent.inputs[1].Continuation.FunctionCallOutputs[0].Output, "Body of the requirement.") {
+		t.Fatalf("model inputs=%+v, want a second call that carries the requirement body", agent.inputs)
+	}
+	contextEvents := func(kind string) []map[string]any {
+		t.Helper()
+		events, err := st.ListEvents(ctx, subject)
+		if err != nil {
+			t.Fatal(err)
+		}
+		payloads := []map[string]any{}
+		for _, event := range events {
+			if event.Kind != kind {
+				continue
+			}
+			payload := map[string]any{}
+			if err = json.Unmarshal(event.Payload, &payload); err != nil {
+				t.Fatal(err)
+			}
+			payloads = append(payloads, payload)
+		}
+		return payloads
+	}
+	attachedIDs := func(held core.TaskContext) []string {
+		ids := []string{}
+		for _, item := range held.Requirements {
+			ids = append(ids, item.ID)
+		}
+		return ids
+	}
+	stored := func() []string {
+		t.Helper()
+		held, err := store.TaskContextForTask(ctx, st, subject)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return attachedIDs(held)
+	}
+	if added := contextEvents(store.TaskContextRequirementAdded); len(added) != 1 || added[0]["id"] != requirement || added[0]["source"] != "triage" {
+		t.Fatalf("attachment events=%v, want %s with source triage", added, requirement)
+	}
+	if ids := stored(); !slices.Equal(ids, []string{requirement}) {
+		t.Fatalf("task context=%v, want %s", ids, requirement)
+	}
+	requireUnchanged("while triage's attachment exists")
+
+	response := httptest.NewRecorder()
+	detach := httptest.NewRequest(http.MethodPost, withQuery("/v1/tasks/"+subject+"/context", ""), strings.NewReader(`{"remove":{"requirement_ids":["`+requirement+`"]}}`))
+	server.Handler().ServeHTTP(response, authenticatedMemoryRead(server, detach))
+	if response.Code != http.StatusOK {
+		t.Fatalf("detach status=%d body=%s", response.Code, response.Body.String())
+	}
+	var answer core.TaskContext
+	if err = json.Unmarshal(response.Body.Bytes(), &answer); err != nil {
+		t.Fatal(err)
+	}
+	if ids := attachedIDs(answer); len(ids) != 0 {
+		t.Errorf("detach answer still holds %v", ids)
+	}
+	if ids := stored(); len(ids) != 0 {
+		t.Errorf("task context after the detach still holds %v", ids)
+	}
+	if removed := contextEvents(store.TaskContextRequirementRemoved); len(removed) != 1 || removed[0]["id"] != requirement {
+		t.Errorf("removal events=%v, want one for %s", removed, requirement)
+	}
+	requireUnchanged("after the detach")
 }
 
 func TestCreateWorkspaceValidatesAndUsesDefaults(t *testing.T) {
