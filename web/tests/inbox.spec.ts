@@ -343,8 +343,7 @@ function decisionsFixture(): Fixture {
   }
 }
 
-// The decision list's rows, in the server's order, and the selected item's
-// detail view (req-operator-next-action AC-2.8; DEC-82).
+// Decision rows follow server order; detail shows the selection.
 const decisionRows = (page: Page) => page.getByRole('region', { name: 'Decisions' }).locator('[data-inbox-row]')
 // The whole row item: the selection link plus the meta line beside it.
 const rowItems = (page: Page) => page.getByRole('region', { name: 'Decisions' }).locator('[data-inbox-row-item]')
@@ -367,7 +366,7 @@ test('bands render in server order with the decision detail the server states', 
     'Alpha agent question',
     'Mid item without a deadline',
   ])
-  // A row carries no choice control (DEC-82(1)); the first item is selected.
+  // Rows have no choice buttons. The first item starts selected.
   await expect(decisionRows(page).getByRole('button')).toHaveCount(0)
   await expect(decisionRows(page).first()).toHaveAttribute('aria-current', 'true')
   await expect(rowItems(page).nth(1)).not.toContainText('No PR yet')
@@ -389,8 +388,8 @@ test('bands render in server order with the decision detail the server states', 
 
   // The automatic band splits by the server's flag alone, each group in the
   // server's order: one-act items first, then the factory's own work with the
-  // one log (DEC-185(5); feature-stops-clear-themselves change 5). The chip
-  // keeps the combined count, and decision urgency is unchanged.
+  // one log. The chip keeps the combined count, and decision urgency is
+  // unchanged.
   const automatic = page.getByRole('region', { name: 'Automatic' })
   await expect(automatic.getByRole('heading')).toHaveText([
     'Each item waits for one act by a person',
@@ -438,8 +437,7 @@ test('bands render in server order with the decision detail the server states', 
     identifiers: ['wo-zeta-1'],
   })
 
-  // Every server choice renders (DEC-61): a disallowed choice and one this
-  // client cannot build are disabled with the reason beside them.
+  // Disabled choices explain the missing permission or request support.
   await expect(card.getByRole('button', { name: 'Approve plan' })).toBeEnabled()
   await expect(card.getByRole('button', { name: 'Reject plan' })).toBeDisabled()
   await expect(card.getByText('Needs the operate tasks capability.')).toBeVisible()
@@ -794,10 +792,9 @@ test('every proposal tier still confirms and dismisses from the inbox without ta
 })
 
 // With no decisions, the header and the automatic band follow what the band
-// holds (DEC-185(5); feature-stops-clear-themselves change 5): the header never
-// says that nothing needs you while a one-act item waits, a group shows only
-// when it has rows (or, for the factory group, acts), and the decisions panel
-// keeps its empty state. Each case reads on a fresh page; the attention count
+// holds: the header never says that nothing needs you while a one-act item
+// waits, a group shows only when it has rows (or, for the factory group,
+// acts), and the decisions panel keeps its empty state. Each case reads on a fresh page; the attention count
 // matches the zero decisions. With CONVEYOR_SCREENSHOT_DIR set, the mixed case
 // is captured at 375 px and at a desktop width.
 test('with no decisions the header and the automatic groups follow the band, and the decisions panel shows the empty state', async ({
@@ -876,7 +873,7 @@ test('with no decisions the header and the automatic groups follow the band, and
       await serve(page, fixture)
       await page.goto('/w/demo/inbox')
 
-      // The header is shown, not only present (DEC-185(5)).
+      // The header is visible, not merely mounted.
       const summary = page.locator('[data-inbox-summary]')
       await expect(summary).toHaveText(entry.header)
       await expect(summary).toBeVisible()
@@ -1320,6 +1317,74 @@ function backInInbox(fixture: Fixture) {
   )
 }
 
+// What one press of the action key did, seen from inside the page: the detail
+// buttons it clicked, the dialogs that mounted even for one frame, and the
+// mutations that started.
+interface KeyPress {
+  clicks: string[]
+  dialogs: string[]
+  sends: string[]
+}
+
+type KeyWatch = { press: KeyPress; settled: Promise<KeyPress>; arm: () => void }
+
+async function watchActionKey(page: Page) {
+  await page.evaluate(() => {
+    const watch = { press: { clicks: [], dialogs: [], sends: [] } } as unknown as KeyWatch
+    // The press is over when its keyup arrived and React rendered a frame.
+    watch.arm = () => {
+      watch.press = { clicks: [], dialogs: [], sends: [] }
+      watch.settled = new Promise((resolve) =>
+        window.addEventListener(
+          'keyup',
+          () => requestAnimationFrame(() => requestAnimationFrame(() => resolve(watch.press))),
+          { once: true },
+        ),
+      )
+    }
+    document.addEventListener(
+      'click',
+      (event) => {
+        const button = event.target instanceof Element ? event.target.closest('[data-inbox-detail] button') : null
+        if (button) watch.press.clicks.push(button.textContent?.trim() ?? '')
+      },
+      true,
+    )
+    new MutationObserver((records) => {
+      for (const node of records.flatMap((record) => [...record.addedNodes])) {
+        if (!(node instanceof Element)) continue
+        for (const dialog of [node, ...node.querySelectorAll('*')].filter((item) => item.matches('[role="dialog"]')))
+          watch.press.dialogs.push(dialog.getAttribute('aria-label') ?? '')
+      }
+    }).observe(document, { childList: true, subtree: true })
+    const send = window.fetch
+    window.fetch = (input, init) => {
+      const request = input instanceof Request ? input : undefined
+      const method = init?.method ?? request?.method ?? 'GET'
+      const path = new URL(request?.url ?? String(input), location.href).pathname
+      if (method !== 'GET') watch.press.sends.push(`${method} ${path}`)
+      return send(input, init)
+    }
+    Object.assign(window, { keyWatch: watch })
+  })
+}
+
+async function pressActionKey(page: Page) {
+  await page.evaluate(() => (window as unknown as { keyWatch: KeyWatch }).keyWatch.arm())
+  await page.keyboard.press('c')
+  return page.evaluate(() => (window as unknown as { keyWatch: KeyWatch }).keyWatch.settled)
+}
+
+// The buttons that carry the action key and the buttons that show its hint.
+const keyedButtons = (detail: Locator) =>
+  detail.evaluate((node) => ({
+    keyed: [...node.querySelectorAll('[data-shortcut="c"]')].map((button) => button.textContent?.trim()),
+    hinted: [...node.querySelectorAll('[data-kbd-hint]')]
+      .filter((hint) => hint.getClientRects().length > 0 && hint.textContent?.trim() === 'c')
+      .map((hint) => hint.previousElementSibling?.textContent?.trim()),
+    mergeFooter: node.querySelector('[data-shortcut-merge]') !== null,
+  }))
+
 const actsSent = (harness: Harness) =>
   harness.posts.filter((request) => new URL(request.url()).pathname.startsWith('/v1/feedback-reports/'))
 
@@ -1569,7 +1634,169 @@ test.describe('reports from production in the Inbox', () => {
         }),
       )
     }
-    const harness = await serve(page, fixture)
+    // Task decisions for the action key, after the reports so that the report
+    // keeps its neighbours. Choices stand in the order the server lists them.
+    const head = 'feedfacecafebeef00112233445566778899aabb'
+    const pull = { url: 'https://github.com/acme/conveyor/pull/88', number: 88, repository: 'acme/conveyor' }
+    const mergeable = { merge_readiness: { state: 'MERGEABLE', head_sha: head, number: pull.number, url: pull.url } }
+    const dialog = page.getByRole('dialog')
+    const cancelDialog = async () => {
+      await dialog.getByRole('button', { name: 'Cancel' }).click()
+      await expect(dialog).toHaveCount(0)
+    }
+    interface KeyRow {
+      id: string
+      title: string
+      kind: string
+      state: string
+      choices: [id: string, label: string, route: string][]
+      details?: Record<string, unknown>
+      activity: Record<string, unknown>
+      // Text that only the loaded context shows.
+      loaded: string
+      // The button the key takes, or null.
+      key: string | null
+      press: KeyPress
+      // The button act that follows the press, and all requests of the row.
+      finish: () => Promise<void>
+      requests: string[]
+    }
+    const rows: KeyRow[] = [
+      {
+        id: 'T-only-ends',
+        title: 'Parked with no way back',
+        kind: 'parked',
+        state: 'parked',
+        choices: [
+          ['close', 'Close', 'close'],
+          ['start_over', 'Start over', 'restart'],
+        ],
+        activity: {
+          events: [
+            {
+              id: 1,
+              task_id: 'T-only-ends',
+              kind: 'triage.completed',
+              actor_id: 'system',
+              actor_role: 'system',
+              payload: { route: 'parked', summary: 'The request names no repository to change.' },
+              at: proposedAt,
+            },
+          ],
+        },
+        loaded: 'The request names no repository to change.',
+        key: null,
+        press: { clicks: [], dialogs: [], sends: [] },
+        finish: async () => {
+          await decisionDetail(page).getByRole('button', { name: 'Start over', exact: true }).click()
+          await expect(page.getByRole('dialog', { name: 'Start over' })).toBeVisible()
+          await cancelDialog()
+        },
+        requests: [],
+      },
+      {
+        id: 'T-approve-first',
+        title: 'Approval listed before the merge',
+        kind: 'merge_approval',
+        state: 'awaiting_merge_approval',
+        choices: [
+          ['approve', 'Approve only', 'review'],
+          ['merge', 'Merge', 'merge'],
+        ],
+        activity: mergeable,
+        loaded: 'Ready to merge at reviewed head feedfac',
+        key: 'Approve only',
+        press: { clicks: ['Approve only'], dialogs: [], sends: ['POST /v1/tasks/T-approve-first/review'] },
+        finish: async () => {
+          await expect(decisionRows(page).filter({ hasText: 'Approval listed before the merge' })).toHaveCount(0)
+          expect(harness.posts.at(-1)?.postDataJSON()).toMatchObject({ action: 'approve' })
+        },
+        requests: ['POST /v1/tasks/T-approve-first/review'],
+      },
+      {
+        id: 'T-merge-first',
+        title: 'Merge listed first',
+        kind: 'merge_approval',
+        state: 'awaiting_merge_approval',
+        choices: [
+          ['merge', 'Merge', 'merge'],
+          ['approve', 'Approve only', 'review'],
+        ],
+        activity: mergeable,
+        loaded: 'Ready to merge at reviewed head feedfac',
+        key: 'Merge',
+        press: { clicks: ['Merge'], dialogs: ['Confirm merge'], sends: [] },
+        finish: async () => {
+          const confirm = page.getByRole('dialog', { name: 'Confirm merge' })
+          await expect(confirm.locator(`[data-confirm-head="${head}"]`)).toBeVisible()
+          await expect(confirm.locator('[data-confirm-merge]')).toBeEnabled()
+          expect(harness.posts.filter((request) => request.url().includes('/T-merge-first/'))).toHaveLength(0)
+          await confirm.locator('[data-confirm-merge]').click()
+          await expect(decisionRows(page).filter({ hasText: 'Merge listed first' })).toHaveCount(0)
+          await expect(dialog).toHaveCount(0)
+        },
+        requests: ['POST /v1/tasks/T-merge-first/merge'],
+      },
+      {
+        id: 'T-check-hold',
+        title: 'Merge held by a failed check',
+        kind: 'check_hold',
+        state: 'approved',
+        choices: [
+          ['merge', 'Merge', 'merge'],
+          ['request_changes', 'Request changes…', 'request-changes'],
+          ['close', 'Close…', 'close'],
+        ],
+        details: { checks: [{ name: 'integration-suite', state: 'failure', url: 'https://github.com/acme/run/1' }] },
+        activity: mergeable,
+        loaded: 'integration-suite',
+        key: null,
+        press: { clicks: [], dialogs: [], sends: [] },
+        finish: async () => {
+          await decisionDetail(page).getByRole('button', { name: 'Merge', exact: true }).click()
+          const confirm = page.getByRole('dialog', { name: 'Confirm merge' })
+          await expect(confirm.locator('[data-confirm-checks]')).toContainText('integration-suite')
+          await cancelDialog()
+        },
+        requests: [],
+      },
+    ]
+    fixture.activity = {}
+    for (const row of rows) {
+      const action = {
+        kind: row.kind,
+        label: row.title,
+        actor: 'operator',
+        judgment: true,
+        summary: row.title,
+        deadline: null,
+      }
+      const pullRequest = row.kind === 'parked' ? {} : { pull_request: pull }
+      const stated = task(row.id, row.title, row.state)
+      fixture.items.push({ band: 'decisions', task: stated, next_action: action, ...pullRequest })
+      fixture.actions[row.id] = {
+        ...action,
+        choices: row.choices.map(([id, label, route]) => ({
+          ...choice(id, label, `/v1/tasks/${row.id}/${route}`),
+          capability: 'operate_gates',
+        })),
+        details: row.details ?? {},
+      }
+      fixture.activity[row.id] = {
+        task: stated,
+        events: [],
+        jobs: [],
+        work_orders: [],
+        interventions: [],
+        ...row.activity,
+      }
+    }
+    // A recorded approval or merge takes the task out of the Inbox.
+    const harness = await serve(page, fixture, (_request, path) => {
+      const id = path.match(/^\/v1\/tasks\/([^/]+)\/(review|merge)$/)?.[1]
+      fixture.items = fixture.items.filter((item) => !id || item.task?.id !== id)
+      return undefined
+    })
     await page.goto(`/w/demo/inbox?selected=${REPORT_A}`)
     const detail = reportDetail(page)
     await expect(detail.getByRole('button', { name: /Confirm the link/ })).toBeVisible()
@@ -1583,6 +1810,35 @@ test.describe('reports from production in the Inbox', () => {
     await page.keyboard.press('k')
     await expect(reportDetail(page)).toBeVisible()
     expect(harness.posts).toHaveLength(0)
+
+    // The same key on task decisions. The rows where it acts prove that a
+    // press reaches the handler in the rows where it must do nothing.
+    await watchActionKey(page)
+    for (const row of rows) {
+      await test.step(row.title, async () => {
+        const decision = await select(page, row.title)
+        await expect(decision).toHaveAttribute('data-inbox-item', row.id)
+        await expect(decision).toBeVisible()
+        await expect(decision).toContainText(row.loaded)
+        for (const [, label] of row.choices) {
+          const button = decision.getByRole('button', { name: label, exact: true })
+          await expect(button).toBeVisible()
+          await expect(button).toBeEnabled()
+        }
+        const bound = await keyedButtons(decision)
+        const before = harness.posts.length
+        const press = await pressActionKey(page)
+        // A dialog the key must not open can need another read before it shows.
+        if (press.clicks.join() !== row.press.clicks.join()) await expect(dialog).toBeVisible()
+        expect(press, 'what the key did').toEqual(row.press)
+        await row.finish()
+        expect(
+          harness.posts.slice(before).map((request) => `${request.method()} ${new URL(request.url()).pathname}`),
+        ).toEqual(row.requests)
+        const buttons = row.key === null ? [] : [row.key]
+        expect(bound).toEqual({ keyed: buttons, hinted: buttons, mergeFooter: row.key === 'Merge' })
+      })
+    }
   })
 })
 
