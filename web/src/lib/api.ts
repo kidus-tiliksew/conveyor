@@ -73,7 +73,7 @@ const corpusPageLimit = 200
 const corpusMaxOffset = 2147483647
 const corpusRequestLimit = 10000
 
-// readCorpusPages reads every page of a document list, because the server
+// readCorpusPages reads every page of a list, because the server
 // answers a request without a page with the first 100 records (DEC-197 rule 5;
 // component-http-api). It keeps the first copy of each record in answer order
 // and stops when it holds as many records as the latest answer counts, when an
@@ -1521,7 +1521,7 @@ export async function disconnectWorkspaceGitHubApp(workspace: string) {
 }
 
 export function fetchBlueprints(workspace: string) {
-  return getJSON<BlueprintView[]>(workspaceURL('/v1/blueprints', workspace))
+  return readCorpusPages<BlueprintView>(workspaceURL('/v1/blueprints', workspace), (row) => row.task.id)
 }
 export function fetchRequirements(
   workspace: string,
@@ -1986,10 +1986,11 @@ export async function fetchRequirementInsightDocuments(workspace: string, requir
     await fetch(requirementInsightURL(workspace, requirementId, 'documents'), { signal }),
   )
 }
-export async function fetchArtifacts(workspace: string) {
-  const response = await fetch(workspaceURL('/v1/artifacts', workspace))
-  if (!response.ok) throw new Error(apiErrorMessage(await response.text(), response.statusText))
-  return response.json() as Promise<Artifact[]>
+// A file with several owners is one row per link, so a row's key is its link.
+export function fetchArtifacts(workspace: string) {
+  return readCorpusPages<Artifact>(workspaceURL('/v1/artifacts', workspace), (row) =>
+    JSON.stringify([row.id, row.role, row.task_id ?? '', row.requirement_id ?? '', row.planning_session_id ?? '']),
+  )
 }
 export async function uploadArtifact(
   workspace: string,
@@ -2714,7 +2715,10 @@ export async function restartTask(workspace: string, taskId: string, input: Task
 export type CrateListState = 'open' | 'closed' | 'all'
 
 export function fetchCrates(workspace: string, state: CrateListState = 'open') {
-  return getJSON<import('./types').CrateListRow[]>(workspaceURL(`/v1/crates?state=${state}`, workspace))
+  return readCorpusPages<import('./types').CrateListRow>(
+    workspaceURL(`/v1/crates?state=${state}`, workspace),
+    (row) => row.id,
+  )
 }
 
 // Uncrated tasks for the Independent crates view (req-crates AC-9.2). The
