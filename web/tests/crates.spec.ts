@@ -18,6 +18,7 @@ import type {
   CrateStation,
   CrateTask,
 } from '../src/lib/types'
+import { distinctWords, servedLine, withLine } from './crate-line-fixtures'
 import { test } from './helpers/bounded-detail'
 import { callerIdentity } from './helpers/caller-identity'
 
@@ -412,7 +413,7 @@ function emptyProgress(): CrateInsight['progress'] {
   }
 }
 
-const lineInsight: CrateInsight = {
+const lineInsight = withLine({
   tasks: [
     insightTask('261115-f07', 'needs_you', 'gate', '2026-11-13T10:00:00Z', { base_branch: 'develop' }),
     insightTask('261115-a03', 'needs_you', 'plan', '2026-11-14T09:00:00Z'),
@@ -443,7 +444,7 @@ const lineInsight: CrateInsight = {
   first_review: { approved: 1, reviewed: 1 },
   forecast_days_before_target: null,
   span: { start: '2026-11-10T09:00:00Z', end: lineNow },
-}
+})
 
 // A plain insight view for a crate whose test does not look at the line:
 // each member at the place its state suggests.
@@ -459,7 +460,7 @@ function plainInsight(crate: CrateDetail): CrateInsight {
             ? ['building', 'build']
             : ['queued', 'intake']
   const start = '2026-11-01T09:00:00Z'
-  return {
+  return withLine({
     tasks: crate.tasks.map((task) => insightTask(task.id, ...place(task), start)),
     branches: crate.tasks.length ? ['main'] : [],
     whereabouts: [],
@@ -467,7 +468,7 @@ function plainInsight(crate: CrateDetail): CrateInsight {
     first_review: { approved: 0, reviewed: 0 },
     forecast_days_before_target: null,
     span: { start: crate.tasks.length ? start : lineNow, end: lineNow },
-  }
+  })
 }
 
 // A crate whose members depend on each other, as internal/crateinsight
@@ -530,63 +531,66 @@ function dependency(
   return { id, title, state, member, waiting }
 }
 
-const depsInsight: CrateInsight = {
-  tasks: [
-    insightTask(deps.price, 'building', 'build', '2026-11-12T09:00:00Z', {
-      depends_on: [
-        dependency(deps.legacy, 'Retire the v1 API', 'closed', false, true),
-        dependency(deps.index, 'Add the price index', 'merged', true, false),
-      ],
-      waited_on_by: [deps.total, deps.coupon],
-    }),
-    insightTask(deps.total, 'review', 'review', '2026-11-13T09:00:00Z', {
-      pull_request_opened_at: ['2026-11-17T10:00:00Z'],
-      depends_on: [
-        dependency(deps.keys, 'Rotate the API keys', 'running', false, true),
-        dependency(deps.price, 'Price the basket', 'running', true, true),
-      ],
-      wait_depth: 1,
-    }),
-    insightTask(deps.history, 'review', 'review', '2026-11-11T09:00:00Z', {
-      pull_request_opened_at: ['2026-11-17T12:00:00Z'],
-      depends_on: [dependency(deps.exporter, 'Try the old exporter', 'closed', true, true)],
-      wait_depth: 1,
-    }),
-    // Created after the price index merged, so that merge is no mark on
-    // its line.
-    insightTask(deps.coupon, 'blocked', 'build', '2026-11-15T09:00:00Z', {
-      depends_on: [
-        dependency(deps.index, 'Add the price index', 'merged', true, false),
-        dependency(deps.price, 'Price the basket', 'running', true, true),
-      ],
-      wait_depth: 1,
-    }),
-    // Merged before the tax tables it names, so that later merge is no mark
-    // on its line.
-    insightTask(deps.index, 'merged', 'crate', '2026-11-10T09:00:00Z', {
-      merged_at: '2026-11-14T09:00:00Z',
-      review_rounds: 1,
-      depends_on: [dependency(deps.tax, 'Load the tax tables', 'merged', true, false)],
-    }),
-    insightTask(deps.tax, 'merged', 'crate', '2026-11-10T12:00:00Z', {
-      merged_at: '2026-11-16T09:00:00Z',
-      review_rounds: 1,
-    }),
-    insightTask(deps.exporter, 'closed', 'aside', '2026-11-11T12:00:00Z', {
-      closed_at: '2026-11-13T09:00:00Z',
-      waited_on_by: [deps.history],
-    }),
-  ],
-  branches: ['main'],
-  whereabouts: [
-    { key: 'task_branch', branch: null, task_ids: [deps.price, deps.total, deps.history, deps.coupon] },
-    { key: 'merged', branch: 'main', task_ids: [deps.index, deps.tax] },
-  ],
-  progress: { ...emptyProgress(), delivered: 2, total: 6, open: 4 },
-  first_review: { approved: 2, reviewed: 2 },
-  forecast_days_before_target: null,
-  span: { start: '2026-11-10T09:00:00Z', end: lineNow },
-}
+const depsInsight = withLine(
+  {
+    tasks: [
+      insightTask(deps.price, 'building', 'build', '2026-11-12T09:00:00Z', {
+        depends_on: [
+          dependency(deps.legacy, 'Retire the v1 API', 'closed', false, true),
+          dependency(deps.index, 'Add the price index', 'merged', true, false),
+        ],
+        waited_on_by: [deps.total, deps.coupon],
+      }),
+      insightTask(deps.total, 'review', 'review', '2026-11-13T09:00:00Z', {
+        pull_request_opened_at: ['2026-11-17T10:00:00Z'],
+        depends_on: [
+          dependency(deps.keys, 'Rotate the API keys', 'running', false, true),
+          dependency(deps.price, 'Price the basket', 'running', true, true),
+        ],
+        wait_depth: 1,
+      }),
+      insightTask(deps.history, 'review', 'review', '2026-11-11T09:00:00Z', {
+        pull_request_opened_at: ['2026-11-17T12:00:00Z'],
+        depends_on: [dependency(deps.exporter, 'Try the old exporter', 'closed', true, true)],
+        wait_depth: 1,
+      }),
+      // Created after the price index merged, so that merge is no mark on
+      // its line.
+      insightTask(deps.coupon, 'blocked', 'build', '2026-11-15T09:00:00Z', {
+        depends_on: [
+          dependency(deps.index, 'Add the price index', 'merged', true, false),
+          dependency(deps.price, 'Price the basket', 'running', true, true),
+        ],
+        wait_depth: 1,
+      }),
+      // Merged before the tax tables it names, so that later merge is no mark
+      // on its line.
+      insightTask(deps.index, 'merged', 'crate', '2026-11-10T09:00:00Z', {
+        merged_at: '2026-11-14T09:00:00Z',
+        review_rounds: 1,
+        depends_on: [dependency(deps.tax, 'Load the tax tables', 'merged', true, false)],
+      }),
+      insightTask(deps.tax, 'merged', 'crate', '2026-11-10T12:00:00Z', {
+        merged_at: '2026-11-16T09:00:00Z',
+        review_rounds: 1,
+      }),
+      insightTask(deps.exporter, 'closed', 'aside', '2026-11-11T12:00:00Z', {
+        closed_at: '2026-11-13T09:00:00Z',
+        waited_on_by: [deps.history],
+      }),
+    ],
+    branches: ['main'],
+    whereabouts: [
+      { key: 'task_branch', branch: null, task_ids: [deps.price, deps.total, deps.history, deps.coupon] },
+      { key: 'merged', branch: 'main', task_ids: [deps.index, deps.tax] },
+    ],
+    progress: { ...emptyProgress(), delivered: 2, total: 6, open: 4 },
+    first_review: { approved: 2, reviewed: 2 },
+    forecast_days_before_target: null,
+    span: { start: '2026-11-10T09:00:00Z', end: lineNow },
+  },
+  { build: [[deps.price, deps.coupon]] },
+)
 
 type Role = 'viewer' | 'maintainer' | 'operator'
 
@@ -1457,8 +1461,11 @@ test('a task created from a crate sends crate_id and only the selected requireme
 
 // The insight read fails apart from the crate read: the header facts and
 // every other part still render, with a way to try the line again.
+// So does an answer without the line's served values, as from a server that
+// does not serve them yet: the page neither counts nor names by itself.
 test('a failed insight read keeps the rest of the page', async ({ page }) => {
-  const { insightRequests } = await serveCrates(page, { insight: 'fail' })
+  const options: Parameters<typeof serveCrates>[1] = { insight: 'fail', insights: {} }
+  const { insightRequests } = await serveCrates(page, options)
   await page.goto('/w/demo/crates/crate-billing')
   const hero = page.getByRole('region', { name: 'Crate summary' })
   await expect(hero.locator('[data-line-error]')).toContainText('The line of stations did not load.')
@@ -1468,9 +1475,24 @@ test('a failed insight read keeps the rest of the page', async ({ page }) => {
   await expect(hero.locator('[data-stat="merged"]')).toHaveText('3')
   await expect(page.locator('[data-crate-task]')).toHaveCount(2)
   await expect(page.getByRole('region', { name: 'Activity' }).locator('[data-activity-kind]')).toHaveCount(4)
-  const before = insightRequests.length
-  await hero.getByRole('button', { name: 'Try again' }).click()
-  await expect.poll(() => insightRequests.length).toBeGreaterThan(before)
+  const retry = async (served: CrateInsight) => {
+    const before = insightRequests.length
+    options.insight = undefined
+    options.insights = { [billing.id]: served }
+    await hero.getByRole('button', { name: 'Try again' }).click()
+    await expect.poll(() => insightRequests.length).toBeGreaterThan(before)
+    await expect(hero.locator('[data-stat="merged"]')).toHaveText('3')
+  }
+  const { line: _line, ...old } = plainInsight(billing)
+  await retry(old as CrateInsight)
+  // The rest of the page reads the old answer, and the line asks again.
+  await expect(page.locator('[data-branch-map] [data-branch-task]')).toHaveCount(2)
+  await expect(hero.locator('[data-line-error]')).toHaveText(/^The line of stations did not load\.\s*Try again$/)
+  await expect(hero.locator('[data-line-counts], [data-station-sign], [data-line-legend]')).toHaveCount(0)
+
+  await retry(plainInsight(billing))
+  await expect(hero.locator('[data-line-counts] li')).toHaveCount(6)
+  await expect(hero.locator('[data-line-error]')).toHaveCount(0)
 })
 
 // component-crates v4, Verification: the crates list and a crate page render at
@@ -1726,6 +1748,14 @@ const manyWaitsInsight: CrateInsight = {
   ),
 }
 
+// The same answer with station and legend words that the page holds nowhere.
+const worded = (insight: CrateInsight): CrateInsight => ({
+  ...insight,
+  line: servedLine(insight.tasks, { build: [[deps.price, deps.coupon]] }, distinctWords),
+})
+const distinctNames = distinctWords.stations.map(([, label]) => label)
+const depsCounts = [0, 0, 2, 2, 0, 2]
+
 // Where a block stands on the page: the top of the block where a link ends,
 // read from the link that the row's emphasis draws, and then a few pixels
 // into the block. The emphasis clears again before the pointer moves.
@@ -1900,9 +1930,34 @@ for (const { width, height, place, share } of sweep) {
   }, testInfo) => {
     await page.setViewportSize({ width, height: 900 })
     await page.emulateMedia({ reducedMotion: 'reduce' })
-    await serveCrates(page, { insights: { [depsCrate.id]: manyWaitsInsight } })
+    await serveCrates(page, { insights: { [depsCrate.id]: worded(manyWaitsInsight) } })
     await page.goto('/w/demo/crates/crate-deps')
     await expect(page.locator('[data-station-sign="build"]')).toBeVisible()
+
+    // The signs, the list for assistive technology, and the legend show the
+    // served words and counts, the signs with the short names on a narrow
+    // screen (DEC-227(3)).
+    const names = width < 768 ? ['Dk', 'Sk', 'Fg', 'In', 'End', 'Ld'] : distinctNames
+    await expect(page.locator('[data-station-sign]')).toHaveText(names.map((name, at) => `${name}${depsCounts[at]}`))
+    await expect(page.locator('[data-line-counts] li')).toHaveText(
+      distinctNames.map((name, at) => `${name}: ${depsCounts[at]}`),
+    )
+    await expect(page.locator('[data-line-legend] [data-phase]')).toHaveText([
+      'Craft',
+      'Checking',
+      'Held back',
+      'Home',
+      'Dropped',
+    ])
+
+    // The emphasized task draws the link to the one member it waits on, and
+    // no other task's link (DEC-232(3)).
+    await memberRow(page, deps.total).dispatchEvent('mouseover')
+    await expect(lineLinks(page)).toHaveCount(1)
+    await expect(lineLinks(page)).toHaveAttribute('data-line-link', `${deps.price}>${deps.total}`)
+    await memberRow(page, deps.total).dispatchEvent('mouseout')
+    await expect(lineLinks(page)).toHaveCount(0)
+
     const block = await blockUnder(page, deps.total, `${deps.price}>${deps.total}`)
     const scrolled = await standAt(page, width, height, share, block.y)
     const pointer = { x: block.x, y: block.y - scrolled }
@@ -2019,9 +2074,15 @@ test('the line draws no link when the browser cannot draw the scene', async ({ p
       },
     })
   })
-  await serveCrates(page)
+  await serveCrates(page, { insights: { [depsCrate.id]: worded(depsInsight) } })
   await page.goto('/w/demo/crates/crate-deps')
   await expect(page.locator('[data-line-mode="text"]')).toBeVisible()
+  // The text names every station and states its count, both as served
+  // (req-crate-insights AC-1.5; DEC-227(3)).
+  await expect(page.locator('[data-line-counts] li')).toHaveText(
+    distinctNames.map((name, at) => `${name}: ${depsCounts[at]}`),
+  )
+  await expect(page.locator('[data-line-counts]').getByText('Forge', { exact: true })).toBeVisible()
   await memberRow(page, deps.total).hover()
   await expect(memberRow(page, deps.total)).toHaveAttribute('data-emphasized', 'true')
   await expect(page.locator('[data-line-links], [data-line-link]')).toHaveCount(0)
