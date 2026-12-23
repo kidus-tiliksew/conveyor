@@ -20,6 +20,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/dispatch"
+	"github.com/kidus-tiliksew/conveyor/internal/eventlog"
 	"github.com/kidus-tiliksew/conveyor/internal/monitor"
 	"github.com/kidus-tiliksew/conveyor/internal/nextaction"
 	"github.com/kidus-tiliksew/conveyor/internal/queue"
@@ -1666,6 +1667,7 @@ type retryRecord struct {
 	reason       string
 
 	job          logqueue.Job
+	jobLog       []eventlog.Event
 	events       []core.Event
 	deadlineHead string
 	head         string
@@ -1676,11 +1678,16 @@ type retryRecord struct {
 // retry delay callback calls it outside the test's goroutine.
 func (r *retryScenario) readRecord() (retryRecord, error) {
 	out := retryRecord{reads: r.reads, views: r.views, head: r.head}
-	job, err := logqueue.Load(r.ctx, r.backend().Log(), r.ws, logqueue.StreamFor(queue.DispatchTaskArgs{}.Kind(), r.task.ID))
+	stream := logqueue.StreamFor(queue.DispatchTaskArgs{}.Kind(), r.task.ID)
+	jobLog, err := r.backend().Log().Read(r.ctx, r.ws, stream, 0, 0)
 	if err != nil {
 		return out, err
 	}
-	out.job, out.generation, out.state, out.attempt = job, job.Generation, job.State, job.Attempt
+	job, err := logqueue.Fold(r.ws, stream, jobLog)
+	if err != nil {
+		return out, err
+	}
+	out.jobLog, out.job, out.generation, out.state, out.attempt = jobLog, job, job.Generation, job.State, job.Attempt
 	if out.events, err = r.st.ListEvents(r.ctx, r.task.ID); err != nil {
 		return out, err
 	}
@@ -1751,14 +1758,28 @@ func (got retryRecord) require(t *testing.T, want retryRecord) {
 	}
 }
 
+// requireSameJob requires that no step since before changed the job or its log.
+// The durable queues note a wakeup that finds the job queued as a rerun request,
+// which moves the log's head and nothing else in the job.
 func (got retryRecord) requireSameJob(t *testing.T, before retryRecord) {
 	t.Helper()
-	if !reflect.DeepEqual(got.job, before.job) {
+	known := len(before.jobLog)
+	if len(got.jobLog) < known || !reflect.DeepEqual(got.jobLog[:known], before.jobLog) {
+		t.Fatalf("job log = %+v, want it to keep %+v", got.jobLog, before.jobLog)
+	}
+	for _, added := range got.jobLog[known:] {
+		if added.Kind != logqueue.KindRerunRequested {
+			t.Fatalf("job log gained %s, want at most rerun requests", added.Kind)
+		}
+	}
+	job := got.job
+	job.Head = before.job.Head
+	if !reflect.DeepEqual(job, before.job) {
 		t.Fatalf("job = %+v, want it unchanged from %+v", got.job, before.job)
 	}
 }
 
-// requireSameRecords requires that no step since before wrote to the job or to
+// requireSameRecords requires that no step since before changed the job or added to
 // the task's events.
 func (got retryRecord) requireSameRecords(t *testing.T, before retryRecord) {
 	t.Helper()
