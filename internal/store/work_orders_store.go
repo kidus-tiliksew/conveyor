@@ -2489,6 +2489,18 @@ func (m *memory) reviewSeatAcceptedLocked(order core.WorkOrder) bool {
 	return false
 }
 
+// RecoveredAttemptOutcome is the outcome that a person's recovery leaves on
+// the order. A retry once after an identical failure keeps the failed
+// outcome, so the release that repeats the failure stops the order again at
+// once. The failure detail stays on every recovery. Any other recovery starts
+// a new comparison (req-bounded-automatic-recovery REQ-2; DEC-207).
+func RecoveredAttemptOutcome(order core.WorkOrder) string {
+	if order.RetrySuppressed && order.RetrySuppressionReason == core.IdenticalFailureSuppressionReason {
+		return order.LastAttemptOutcome
+	}
+	return ""
+}
+
 func (m *memory) RecoverWorkOrderCommand(ctx context.Context, lease taskops.TaskLease, id, requestID, direction string, queueTimeout time.Duration, refreeze ...*RecoveryRefreeze) (core.WorkOrder, error) {
 	if _, err := RequireActor(ctx); err != nil {
 		return core.WorkOrder{}, err

@@ -1986,7 +1986,7 @@ func (s *Store) RecoverWorkOrderCommand(ctx context.Context, lease taskops.TaskL
 	if len(refreeze) != 0 && refreeze[0] != nil {
 		order.ExecutionTimeoutText = refreeze[0].ExecutionTimeoutText
 	}
-	order, err = writeRecoveredWorkOrder(ctx, tx, id, now, queueTimeout, direction, order.ExecutionTimeoutText, 0, time.Time{})
+	order, err = writeRecoveredWorkOrder(ctx, tx, id, now, queueTimeout, direction, order.ExecutionTimeoutText, store.RecoveredAttemptOutcome(order), 0, time.Time{})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return core.WorkOrder{}, store.Refuse(core.OrderRecoveryChanged(fmt.Errorf("work order %s changed during recovery", id), order.TaskID))
 	}

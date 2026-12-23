@@ -2063,7 +2063,7 @@ func (s *Store) RecoverWorkOrderCommand(ctx context.Context, lease taskops.TaskL
 		o.State = core.WorkOrderQueued
 		o.ExecutionStartedAt = time.Time{}
 		o.ExecutionDeadline = time.Time{}
-		o.LastAttemptOutcome = ""
+		o.LastAttemptOutcome = store.RecoveredAttemptOutcome(prior)
 		o.RetrySuppressed = false
 		o.RetrySuppressionReason = ""
 		o.AutomaticRetryCount = 0

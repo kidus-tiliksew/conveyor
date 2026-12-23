@@ -9,6 +9,7 @@ import (
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/nextaction"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/taskops"
 )
@@ -955,4 +956,186 @@ func refusalUnchanged(err error) string {
 		return refusal.Unchanged
 	}
 	return ""
+}
+
+// failOnce claims order and releases it with one retry-consuming outcome. The
+// retry delay is one nanosecond, so the next claim never waits.
+func failOnce(t *testing.T, x Fixture, order core.WorkOrder, outcome, detail, category string) core.WorkOrder {
+	t.Helper()
+	session := "fail-" + core.NewTaskID()
+	claimed, err := ClaimWorkOrder(x.Context, x.Backend, order.ID, core.WorkOrderClaim{ClaimantID: "worker", SessionID: session, ClientToken: session, Lease: time.Hour, ExecutionTimeout: time.Hour})
+	requireOK(t, err)
+	_, err = ReleaseWorkerClaim(x.Context, x.Backend, order.ID, claimed.ClaimantID, core.WorkOrderRelease{SessionID: session, Reason: "The harness exited.", Outcome: outcome,
+		FailureDetail: detail, FailureCategory: category, AutomaticRetryLimit: 5, InitialRetryDelay: time.Nanosecond, MaximumRetryDelay: time.Nanosecond})
+	requireOK(t, err)
+	return storedOrder(t, x, order)
+}
+
+func requireIdenticalStop(t *testing.T, x Fixture, label string, order core.WorkOrder) {
+	t.Helper()
+	stored := storedOrder(t, x, order)
+	if stored.State != core.WorkOrderQueued || !stored.RetrySuppressed || stored.RetrySuppressionReason != core.IdenticalFailureSuppressionReason || !stored.NextRetryAt.IsZero() {
+		t.Fatalf("%s: suppressed=%v reason=%q next retry=%s, want the identical failure stop at once", label, stored.RetrySuppressed, stored.RetrySuppressionReason, stored.NextRetryAt)
+	}
+	action, err := store.ReadNextAction(x.Context, x.Backend, order.TaskID, store.NextActionOptions{Now: time.Now().UTC(), Capabilities: map[core.Capability]bool{core.CapabilityRecoverWork: true, core.CapabilityOperateGates: true}})
+	requireOK(t, err)
+	if action.Details.StallReason != nextaction.StallIdenticalFailure || action.Details.LastFailure == nil || *action.Details.LastFailure != stored.LastFailureMessage {
+		t.Fatalf("%s: next action %s/%q, want the identical_failure stop", label, action.Kind, action.Details.StallReason)
+	}
+	events, err := x.Backend.ListEvents(x.Context, order.TaskID)
+	requireOK(t, err)
+	if acted := tickTask(t, x, order.TaskID, time.Now().UTC().Add(48*time.Hour)); acted != 0 {
+		t.Fatalf("%s: the clock acted %d times on the stop", label, acted)
+	}
+	after, err := x.Backend.ListEvents(x.Context, order.TaskID)
+	requireOK(t, err)
+	if got := storedOrder(t, x, order); !reflect.DeepEqual(got, stored) || len(after) != len(events) {
+		t.Fatalf("%s: the clock changed the stopped order to %+v", label, got)
+	}
+}
+
+// runRetryOnce proves one retry of an identical failure: the recovery keeps
+// the failed outcome and detail, so the release that repeats them stops the
+// order again at once, and every other release gets an ordinary retry
+// (req-bounded-automatic-recovery REQ-2; DEC-207).
+func runRetryOnce(t *testing.T, x Fixture) {
+	st, ctx := x.Backend, x.Context
+	const detail = "exit status 1: provider rejected the model"
+	stopped := func(t *testing.T, outcome string) core.WorkOrder {
+		t.Helper()
+		order := newAggregateOrder(t, x)
+		first := failOnce(t, x, order, outcome, detail, "")
+		if first.RetrySuppressed || first.NextRetryAt.IsZero() || first.AutomaticRetryCount != 1 {
+			t.Fatalf("first failure = suppressed %v next retry %s count %d, want an ordinary retry", first.RetrySuppressed, first.NextRetryAt, first.AutomaticRetryCount)
+		}
+		failOnce(t, x, order, outcome, detail, "")
+		requireIdenticalStop(t, x, "second failure", order)
+		return order
+	}
+	retryOnce := func(t *testing.T, order core.WorkOrder) string {
+		t.Helper()
+		request := "retry-once-" + order.ID
+		_, err := RecoverWorkOrder(ctx, st, order.ID, request, time.Hour)
+		requireOK(t, err)
+		return request
+	}
+	for _, outcome := range []string{core.WorkOrderOutcomeChildFailure, core.WorkOrderOutcomeStalled} {
+		t.Run(outcome, func(t *testing.T) {
+			order := stopped(t, outcome)
+			before := storedOrder(t, x, order)
+			request := retryOnce(t, order)
+			retried := storedOrder(t, x, order)
+			if retried.LastAttemptOutcome != outcome || retried.LastFailureDetail != detail {
+				t.Fatalf("retried order kept outcome %q detail %q, want %q %q", retried.LastAttemptOutcome, retried.LastFailureDetail, outcome, detail)
+			}
+			if retried.State != core.WorkOrderQueued || retried.RetrySuppressed || retried.RetrySuppressionReason != "" || !retried.NextRetryAt.IsZero() || retried.AutomaticRetryCount != 0 ||
+				retried.AutomaticRecoveryCount != 0 || !retried.AutomaticRecoveryWindowStartedAt.IsZero() || !retried.QueueEnteredAt.After(before.QueueEnteredAt) {
+				t.Fatalf("retried order = %+v, want it queued again at the tail with no retry or recovery state", retried)
+			}
+			action, err := store.ReadNextAction(ctx, st, order.TaskID, store.NextActionOptions{Now: time.Now().UTC()})
+			requireOK(t, err)
+			if action.Kind != nextaction.KindQueued {
+				t.Fatalf("next action after the retry = %s/%q, want an order that waits for an agent", action.Kind, action.Details.StallReason)
+			}
+			// The order that waits for its one retry takes no second recovery,
+			// and a repeat of the first request changes nothing.
+			_, err = RecoverWorkOrder(ctx, st, order.ID, request+"-again", time.Hour)
+			if !errors.Is(err, store.ErrRefusal) || core.RefusalCodeOf(err) != core.OrderNotRecoverableCode {
+				t.Fatalf("second recovery = %v, want %s", err, core.OrderNotRecoverableCode)
+			}
+			_, err = RecoverWorkOrder(ctx, st, order.ID, request, time.Hour)
+			requireOK(t, err)
+			if got := storedOrder(t, x, order); !reflect.DeepEqual(got, retried) {
+				t.Fatalf("a refused or repeated recovery changed the order to %+v", got)
+			}
+			if acted := tickTask(t, x, order.TaskID, time.Now().UTC().Add(48*time.Hour)); acted != 0 {
+				t.Fatalf("the clock acted %d times on the retried order", acted)
+			}
+			again := failOnce(t, x, order, outcome, detail, "")
+			if again.AutomaticRetryCount != 1 {
+				t.Fatalf("the retry consumed %d attempts, want 1", again.AutomaticRetryCount)
+			}
+			requireIdenticalStop(t, x, "repeated failure after the retry", order)
+			// The stop takes the act again.
+			_, err = RecoverWorkOrder(ctx, st, order.ID, request+"-next", time.Hour)
+			requireOK(t, err)
+		})
+	}
+	t.Run("control", func(t *testing.T) {
+		requireRetry := func(t *testing.T, label string, order core.WorkOrder) {
+			t.Helper()
+			if order.RetrySuppressed || order.NextRetryAt.IsZero() || order.AutomaticRetryCount != 1 {
+				t.Fatalf("%s: suppressed=%v next retry=%s count=%d, want an ordinary retry", label, order.RetrySuppressed, order.NextRetryAt, order.AutomaticRetryCount)
+			}
+		}
+		t.Run("DifferentDetail", func(t *testing.T) {
+			order := stopped(t, core.WorkOrderOutcomeChildFailure)
+			retryOnce(t, order)
+			requireRetry(t, "another failure", failOnce(t, x, order, core.WorkOrderOutcomeChildFailure, "the disk is full", ""))
+		})
+		t.Run("DifferentOutcome", func(t *testing.T) {
+			order := stopped(t, core.WorkOrderOutcomeChildFailure)
+			retryOnce(t, order)
+			requireRetry(t, "another outcome", failOnce(t, x, order, core.WorkOrderOutcomeStalled, detail, ""))
+		})
+		t.Run("EmptyDetail", func(t *testing.T) {
+			order := stopped(t, core.WorkOrderOutcomeChildFailure)
+			retryOnce(t, order)
+			requireRetry(t, "a failure without detail", failOnce(t, x, order, core.WorkOrderOutcomeChildFailure, "", ""))
+		})
+		t.Run("TransientConnectivity", func(t *testing.T) {
+			order := stopped(t, core.WorkOrderOutcomeChildFailure)
+			retryOnce(t, order)
+			start := time.Now().UTC()
+			released := failOnce(t, x, order, core.WorkOrderOutcomeChildFailure, detail, core.WorkOrderFailureTransientConnectivity)
+			requireRetry(t, "a connectivity failure", released)
+			if wait := released.NextRetryAt.Sub(start); wait < core.TransientConnectivityRetryDelay(1)-time.Second || wait >= core.TransientConnectivityRetryDelay(2) {
+				t.Fatalf("connectivity retry waits %s, want the first step of its own pacing", wait)
+			}
+		})
+		t.Run("RecoveryOfAnotherStop", func(t *testing.T) {
+			order := newAggregateOrder(t, x)
+			failed := failOnce(t, x, order, core.WorkOrderOutcomeChildFailure, detail, "")
+			failed.RetrySuppressed, failed.RetrySuppressionReason, failed.NextRetryAt = true, core.AttemptRetriesExhaustedReason, time.Time{}
+			requireOK(t, UpdateWorkOrder(ctx, st, failed))
+			retryOnce(t, order)
+			if got := storedOrder(t, x, order); got.LastAttemptOutcome != "" || got.LastFailureDetail != detail {
+				t.Fatalf("recovery of spent retries kept outcome %q detail %q, want none and the detail", got.LastAttemptOutcome, got.LastFailureDetail)
+			}
+			requireRetry(t, "the same failure after another recovery", failOnce(t, x, order, core.WorkOrderOutcomeChildFailure, detail, ""))
+		})
+		t.Run("Success", func(t *testing.T) {
+			order := stopped(t, core.WorkOrderOutcomeChildFailure)
+			retryOnce(t, order)
+			session := "success-" + order.ID
+			claimed, err := ClaimWorkOrder(ctx, st, order.ID, core.WorkOrderClaim{ClaimantID: "worker", SessionID: session, ClientToken: session, Lease: time.Hour, ExecutionTimeout: time.Hour})
+			requireOK(t, err)
+			action, err := store.ReadNextAction(ctx, st, order.TaskID, store.NextActionOptions{Now: time.Now().UTC()})
+			requireOK(t, err)
+			if action.Kind != nextaction.KindWorking {
+				t.Fatalf("claimed retry reads %s, want working", action.Kind)
+			}
+			_, err = submitImplementation(x, core.WorkOrderCmdSubmitForReview, claimed, "submitted-head")
+			requireOK(t, err)
+			done := storedOrder(t, x, order)
+			if done.State != core.WorkOrderSubmitted || done.RetrySuppressed || !done.NextRetryAt.IsZero() || done.AutomaticRetryCount != 0 {
+				t.Fatalf("submitted order = %+v, want no retry state", done)
+			}
+			events, err := st.ListEvents(ctx, order.TaskID)
+			requireOK(t, err)
+			if acted := tickTask(t, x, order.TaskID, time.Now().UTC().Add(48*time.Hour)); acted != 0 {
+				t.Fatalf("the clock acted %d times on the submitted order", acted)
+			}
+			after, err := st.ListEvents(ctx, order.TaskID)
+			requireOK(t, err)
+			if got := storedOrder(t, x, order); !reflect.DeepEqual(got, done) || len(after) != len(events) {
+				t.Fatalf("the clock changed the submitted order to %+v", got)
+			}
+			action, err = store.ReadNextAction(ctx, st, order.TaskID, store.NextActionOptions{Now: time.Now().UTC()})
+			requireOK(t, err)
+			if action.Details.StallReason != "" {
+				t.Fatalf("a submitted order still reads as the stop %q", action.Details.StallReason)
+			}
+		})
+	})
 }

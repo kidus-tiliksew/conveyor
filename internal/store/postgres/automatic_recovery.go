@@ -105,13 +105,16 @@ func planRevisionAttemptsTx(ctx context.Context, tx pgx.Tx, taskID string, order
 	return requested, nil
 }
 
-func writeRecoveredWorkOrder(ctx context.Context, tx pgx.Tx, id string, now time.Time, queueTimeout time.Duration, direction, timeoutText string, count int, window time.Time) (core.WorkOrder, error) {
+// writeRecoveredWorkOrder requeues a stopped order. outcome is the attempt
+// outcome that stays on it: empty for every recovery but a person's one retry
+// after an identical failure (store.RecoveredAttemptOutcome).
+func writeRecoveredWorkOrder(ctx context.Context, tx pgx.Tx, id string, now time.Time, queueTimeout time.Duration, direction, timeoutText, outcome string, count int, window time.Time) (core.WorkOrder, error) {
 	var windowValue any
 	if !window.IsZero() {
 		windowValue = window
 	}
-	return scanWorkOrder(tx.QueryRow(ctx, `UPDATE work_orders SET state='queued',claimant_id='',session_id='',attempt_id='',client_token_hash='',agent='',model='',worker_id='',lease_expires_at=NULL,model_enforcement='',execution_started_at=NULL,execution_deadline=NULL,last_attempt_outcome='',retry_suppressed=false,retry_suppression_reason='',automatic_retry_count=0,next_retry_at=NULL,queue_entered_at=$1,queue_deadline=$2,redispatch_count=redispatch_count+1,operator_direction=$3,`+clearExecutionPinsSQL+`,execution_timeout=$4,automatic_recovery_count=$7,automatic_recovery_window_started_at=$8,next_automatic_recovery_at=NULL,updated_at=$1 WHERE workspace_id=$5 AND id=$6 AND state IN ('queued','stale','timed_out') RETURNING `+workOrderColumns,
-		now, now.Add(queueTimeout), direction, timeoutText, workspace(ctx), id, count, windowValue))
+	return scanWorkOrder(tx.QueryRow(ctx, `UPDATE work_orders SET state='queued',claimant_id='',session_id='',attempt_id='',client_token_hash='',agent='',model='',worker_id='',lease_expires_at=NULL,model_enforcement='',execution_started_at=NULL,execution_deadline=NULL,last_attempt_outcome=$9,retry_suppressed=false,retry_suppression_reason='',automatic_retry_count=0,next_retry_at=NULL,queue_entered_at=$1,queue_deadline=$2,redispatch_count=redispatch_count+1,operator_direction=$3,`+clearExecutionPinsSQL+`,execution_timeout=$4,automatic_recovery_count=$7,automatic_recovery_window_started_at=$8,next_automatic_recovery_at=NULL,updated_at=$1 WHERE workspace_id=$5 AND id=$6 AND state IN ('queued','stale','timed_out') RETURNING `+workOrderColumns,
+		now, now.Add(queueTimeout), direction, timeoutText, workspace(ctx), id, count, windowValue, outcome))
 }
 
 func writeRedispatchedWorkOrder(ctx context.Context, tx pgx.Tx, id string, now time.Time, queueTimeout time.Duration, count int, window time.Time, clearExhaustion bool) (core.WorkOrder, error) {
@@ -273,7 +276,7 @@ func (s *Store) actAutomaticRecoveryTx(ctx context.Context, tx pgx.Tx, q *db.Que
 			command = ""
 			kind = "work_order.redispatched"
 		}
-		updated, err = writeRecoveredWorkOrder(ctx, tx, order.ID, now, queueTimeout, "", order.ExecutionTimeoutText, count, window)
+		updated, err = writeRecoveredWorkOrder(ctx, tx, order.ID, now, queueTimeout, "", order.ExecutionTimeoutText, "", count, window)
 	}
 	if err != nil {
 		return core.WorkOrder{}, err
