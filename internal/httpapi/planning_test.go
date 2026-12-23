@@ -13,7 +13,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -654,4 +656,399 @@ func TestPlanningHTTPFallbackRejectsUncheckedPromotions(t *testing.T) {
 	if err != nil || len(sessions) != 1 {
 		t.Fatalf("persisted sessions=%+v err=%v", sessions, err)
 	}
+}
+
+// planningHistoryRoute is one paged planning list. reads is the handler's own
+// store reads in order, and rows counts the rows of its answer.
+type planningHistoryRoute struct {
+	name  string
+	path  string
+	reads []string
+	// empty is the complete answer of a page without rows. total is what the
+	// fixture holds.
+	empty func(total int) string
+}
+
+const planningHistorySession = "session-history"
+
+var planningHistoryRoutes = []planningHistoryRoute{
+	{"sessions", "/v1/planning-sessions", []string{"ListPlanningSessionPage"}, func(int) string { return "[]\n" }},
+	{"messages", "/v1/planning-sessions/" + planningHistorySession + "/messages", []string{"GetPlanningSession", "ListPlanningMessagePage"}, func(int) string { return "[]\n" }},
+	{"bundles", "/v1/planning-bundles", []string{"ListPlanningBundlePage"}, func(int) string { return "[]\n" }},
+	{"proposals", "/v1/pending-proposals", []string{"PendingProposalsProjectionPage", "CountOperatorAttention", "ListInboxFeedbackReports"}, func(total int) string {
+		return fmt.Sprintf(`{"items":[],"attention":{"task_count":0,"pending_proposal_count":%d,"operator_decisions":%d,"total":%d}}`, total, total, total) + "\n"
+	}},
+}
+
+// planningHistoryProbe records the reads of the planning lists in order. fail
+// names one read that returns an error, and nilRows makes each page read
+// return a nil slice and the count 0.
+type planningHistoryProbe struct {
+	store.Store
+	store.ReportStore
+	fail    string
+	nilRows bool
+	mu      sync.Mutex
+	calls   []string
+}
+
+func (p *planningHistoryProbe) record(name string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.calls = append(p.calls, name)
+	if p.fail == name {
+		return errors.New(failingStoreDriverText)
+	}
+	return nil
+}
+
+func planningHistoryProbePage[T any](p *planningHistoryProbe, name string, read func() ([]T, int, error)) ([]T, int, error) {
+	if err := p.record(name); err != nil || p.nilRows {
+		return nil, 0, err
+	}
+	return read()
+}
+
+func (p *planningHistoryProbe) GetPlanningSession(ctx context.Context, id string) (core.PlanningSession, error) {
+	if err := p.record("GetPlanningSession"); err != nil {
+		return core.PlanningSession{}, err
+	}
+	return p.Store.GetPlanningSession(ctx, id)
+}
+
+func (p *planningHistoryProbe) ListPlanningSessionPage(ctx context.Context, page store.PageQuery) ([]core.PlanningSession, int, error) {
+	return planningHistoryProbePage(p, "ListPlanningSessionPage", func() ([]core.PlanningSession, int, error) { return p.Store.ListPlanningSessionPage(ctx, page) })
+}
+
+func (p *planningHistoryProbe) ListPlanningMessagePage(ctx context.Context, id string, page store.PageQuery) ([]core.PlanningMessage, int, error) {
+	return planningHistoryProbePage(p, "ListPlanningMessagePage", func() ([]core.PlanningMessage, int, error) { return p.Store.ListPlanningMessagePage(ctx, id, page) })
+}
+
+func (p *planningHistoryProbe) ListPlanningBundlePage(ctx context.Context, page store.PageQuery) ([]core.PlanningBundle, int, error) {
+	return planningHistoryProbePage(p, "ListPlanningBundlePage", func() ([]core.PlanningBundle, int, error) { return p.Store.ListPlanningBundlePage(ctx, page) })
+}
+
+func (p *planningHistoryProbe) PendingProposalsProjectionPage(ctx context.Context, page store.PageQuery) ([]core.PendingProposal, int, error) {
+	return planningHistoryProbePage(p, "PendingProposalsProjectionPage", func() ([]core.PendingProposal, int, error) {
+		return p.Store.PendingProposalsProjectionPage(ctx, page)
+	})
+}
+
+func (p *planningHistoryProbe) CountOperatorAttention(ctx context.Context) (int, error) {
+	if err := p.record("CountOperatorAttention"); err != nil {
+		return 0, err
+	}
+	return p.Store.CountOperatorAttention(ctx)
+}
+
+func (p *planningHistoryProbe) ListInboxFeedbackReports(ctx context.Context, countOnly bool) (store.FeedbackReportPage, error) {
+	if err := p.record("ListInboxFeedbackReports"); err != nil {
+		return store.FeedbackReportPage{}, err
+	}
+	return p.ReportStore.ListInboxFeedbackReports(ctx, countOnly)
+}
+
+// planningHistoryFixture is a server over seeded lists. ctx is its workspace
+// and other is a second one.
+type planningHistoryFixture struct {
+	t          *testing.T
+	st         store.Store
+	reports    store.ReportStore
+	ctx, other context.Context
+}
+
+func newPlanningHistoryFixture(t *testing.T) planningHistoryFixture {
+	reports := store.NewVolatileBackend()
+	t.Cleanup(reports.Close)
+	ctx := store.WithActor(t.Context(), store.Actor{ID: "planning-history", Role: core.ActorHuman})
+	return planningHistoryFixture{t: t, st: store.NewMemory(), reports: reports, ctx: store.WithWorkspace(ctx, "demo"), other: store.WithWorkspace(ctx, "other")}
+}
+
+func (f planningHistoryFixture) probe() *planningHistoryProbe {
+	return &planningHistoryProbe{Store: f.st, ReportStore: f.reports}
+}
+
+func (f planningHistoryFixture) server(st store.Store) *Server {
+	server := NewServer(st)
+	server.Workspace, server.BearerToken = "demo", "token"
+	return server
+}
+
+func (f planningHistoryFixture) session(ctx context.Context, id string, messages int) {
+	f.t.Helper()
+	if _, err := f.st.CreatePlanningSession(ctx, core.PlanningSession{ID: id, Title: "History " + id, Goal: core.PlanningGoalBundle}); err != nil {
+		f.t.Fatal(err)
+	}
+	for seq := 1; seq <= messages; seq++ {
+		if _, err := f.st.AppendPlanningMessage(ctx, core.PlanningMessage{SessionID: id, Role: core.PlanningMessageUser, Content: fmt.Sprintf("%s says %d", id, seq)}); err != nil {
+			f.t.Fatal(err)
+		}
+	}
+}
+
+// proposal stores one pending requirement, which a bundle can name.
+func (f planningHistoryFixture) proposal(id string) {
+	f.t.Helper()
+	if _, _, err := f.st.CreateRequirement(f.ctx, core.Requirement{ID: id, Title: "History " + id}, core.RequirementVersion{Content: "# History", Origin: core.RequirementOriginOperator, Statements: []core.RequirementStatement{{ID: "REQ-1", Statement: "Page the list."}}}); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func (f planningHistoryFixture) bundle(id string, at time.Time) {
+	f.t.Helper()
+	if _, err := f.st.CreatePlanningBundle(f.ctx, core.PlanningBundle{ID: id, SessionID: planningHistorySession, Title: "History " + id, CreatedAt: at,
+		Documents: []core.PlanningBundleDocument{{Kind: core.PlanningBundleRequirement, ID: "req-history", Version: 1}},
+		Tasks:     []core.PlanningBundleTask{{MemberID: "one", Title: "Task", Body: "Body", Repo: "conveyor"}}}); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// seedEach stores two rows in each of the four lists.
+func (f planningHistoryFixture) seedEach() {
+	f.t.Helper()
+	f.session(f.ctx, planningHistorySession, 2)
+	f.session(f.ctx, "session-second", 0)
+	f.proposal("req-history")
+	f.proposal("req-second")
+	at := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	f.bundle("bundle-history", at)
+	f.bundle("bundle-second", at)
+}
+
+func requirePlanningHistoryPaging(t *testing.T, response *httptest.ResponseRecorder, want ...string) {
+	t.Helper()
+	for i, name := range []string{"X-Conveyor-Total", "X-Conveyor-Limit", "X-Conveyor-Offset"} {
+		var values []string
+		if want != nil {
+			values = want[i : i+1]
+		}
+		if got := response.Result().Header.Values(name); !slices.Equal(got, values) {
+			t.Fatalf("%s = %q, want %q", name, got, values)
+		}
+	}
+}
+
+// TestPlanningHistoryPages proves the default page of the three planning
+// arrays: 101 rows answer 100 with the count 101, and limit=200 answers all of
+// them, each in the order the fixture gives (DEC-197 rule 5;
+// component-http-api).
+func TestPlanningHistoryPages(t *testing.T) {
+	const count = 101
+	f := newPlanningHistoryFixture(t)
+	f.session(f.ctx, planningHistorySession, count)
+	f.session(f.ctx, "session-second", 3)
+	f.proposal("req-history")
+	keys := map[string][]string{}
+	for i := 1; i <= count; i++ {
+		keys["messages"] = append(keys["messages"], fmt.Sprintf("%s %d", planningHistorySession, i))
+	}
+	keys["sessions"] = []string{"session-second", planningHistorySession}
+	at := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	for i := range count {
+		// Two bundles share each time, and their IDs order them.
+		id := fmt.Sprintf("bundle-%03d", i)
+		f.bundle(id, at.Add(-time.Duration(i/2)*time.Hour))
+		keys["bundles"] = append(keys["bundles"], id)
+		if i < count-2 {
+			id = fmt.Sprintf("session-%03d", i)
+			f.session(f.ctx, id, 0)
+			// The latest changed session comes first.
+			keys["sessions"] = slices.Insert(keys["sessions"], 0, id)
+		}
+	}
+	server := f.server(f.st)
+	// records reads one answer as the key and the complete JSON of each row,
+	// and headers checks the paging headers of the same answer.
+	var headers func(t *testing.T, want ...string)
+	records := func(t *testing.T, path, query string) (ids, raw []string) {
+		t.Helper()
+		response := corpusPageGet(server, path, query, "token")
+		var rows []json.RawMessage
+		if err := json.Unmarshal(response.Body.Bytes(), &rows); response.Code != http.StatusOK || err != nil {
+			t.Fatalf("status %d, body %.200q, err %v", response.Code, response.Body.String(), err)
+		}
+		for _, row := range rows {
+			var key struct {
+				ID        string `json:"id"`
+				SessionID string `json:"session_id"`
+				Seq       int    `json:"seq"`
+			}
+			if err := json.Unmarshal(row, &key); err != nil {
+				t.Fatal(err)
+			}
+			if key.ID == "" {
+				key.ID = fmt.Sprintf("%s %d", key.SessionID, key.Seq)
+			}
+			ids, raw = append(ids, key.ID), append(raw, string(row))
+		}
+		headers = func(t *testing.T, want ...string) { requirePlanningHistoryPaging(t, response, want...) }
+		return ids, raw
+	}
+	sessions, sessionErr := f.st.ListPlanningSessions(f.ctx)
+	messages, messageErr := f.st.ListPlanningMessages(f.ctx, planningHistorySession)
+	bundles, bundleErr := f.st.ListPlanningBundles(f.ctx)
+	if err := errors.Join(sessionErr, messageErr, bundleErr); err != nil {
+		t.Fatal(err)
+	}
+	whole := map[string][]string{"sessions": corpusPageRows(t, sessions), "messages": corpusPageRows(t, messages), "bundles": corpusPageRows(t, bundles)}
+	for _, route := range planningHistoryRoutes[:3] {
+		t.Run(route.name, func(t *testing.T) {
+			for _, page := range []struct {
+				query  string
+				rows   int
+				paging []string
+			}{{"", 100, []string{"101", "100", "0"}}, {"limit=200", count, []string{"101", "200", "0"}}} {
+				ids, raw := records(t, route.path, page.query)
+				if !slices.Equal(ids, keys[route.name][:page.rows]) {
+					t.Fatalf("query %q answered %d rows %v, want %d rows %v", page.query, len(ids), ids, page.rows, keys[route.name][:page.rows])
+				}
+				if !slices.Equal(raw, whole[route.name][:page.rows]) {
+					t.Fatalf("query %q changed a record: %v, want %v", page.query, raw, whole[route.name][:page.rows])
+				}
+				headers(t, page.paging...)
+			}
+			if route.name != "messages" {
+				return
+			}
+			ids, _ := records(t, route.path, "limit=50&offset=50")
+			if !slices.Equal(ids, keys["messages"][50:100]) {
+				t.Fatalf("second window answered %v, want seq 51 to 100", ids)
+			}
+			headers(t, "101", "50", "50")
+			ids, _ = records(t, "/v1/planning-sessions/session-second/messages", "")
+			if !slices.Equal(ids, []string{"session-second 1", "session-second 2", "session-second 3"}) {
+				t.Fatalf("second session answered %v", ids)
+			}
+			headers(t, "3", "100", "0")
+		})
+	}
+}
+
+// TestPlanningHistoryReadOrder proves the order of each planning list's
+// request: the credential, the page, the session a message list belongs to,
+// the page read, and the paging headers after every read succeeded (DEC-197
+// rules 1, 4 and 5; component-http-api).
+func TestPlanningHistoryReadOrder(t *testing.T) {
+	f := newPlanningHistoryFixture(t)
+	f.seedEach()
+	f.session(f.other, "session-foreign", 2)
+	const limitRange, offsetRange = "limit must be between 1 and 200\n", "offset must be between 0 and 2147483647\n"
+	// admitted is the control: the second of the list's two rows.
+	admitted := func(t *testing.T, route planningHistoryRoute, probe *planningHistoryProbe) {
+		t.Helper()
+		probe.calls = nil
+		response := corpusPageGet(f.server(probe), route.path, "limit=1&offset=1", "token")
+		if response.Code != http.StatusOK || response.Body.Len() <= len(route.empty(2)) || !slices.Equal(probe.calls, route.reads) {
+			t.Fatalf("control: status %d, body %q, reads %v, want %v", response.Code, response.Body.String(), probe.calls, route.reads)
+		}
+		requirePlanningHistoryPaging(t, response, "2", "1", "1")
+	}
+	each := func(t *testing.T, run func(t *testing.T, route planningHistoryRoute)) {
+		for _, route := range planningHistoryRoutes {
+			t.Run(route.name, func(t *testing.T) { run(t, route) })
+		}
+	}
+	t.Run("admission", func(t *testing.T) {
+		each(t, func(t *testing.T, route planningHistoryRoute) {
+			probe := f.probe()
+			for _, query := range []string{"", "limit=0"} {
+				response := corpusPageGet(f.server(probe), route.path, query, "")
+				requireCorpusPageAnswer(t, "no credential "+query, response, probe.calls, corpusArrayPageAnswer{status: http.StatusUnauthorized, body: "unauthorized\n"})
+			}
+			response := corpusPageGet(f.server(probe), route.path, "limit=0", "token")
+			requireCorpusPageAnswer(t, "admitted limit=0", response, probe.calls, corpusArrayPageAnswer{status: http.StatusBadRequest, body: limitRange})
+			admitted(t, route, probe)
+		})
+	})
+	t.Run("invalid", func(t *testing.T) {
+		each(t, func(t *testing.T, route planningHistoryRoute) {
+			// The counting store sees every store call of the request, so it
+			// also shows that admission itself reads nothing here.
+			counting := newTaskDetailCountingStore(f.st)
+			server := f.server(counting)
+			paths := []string{route.path}
+			if route.name == "messages" {
+				// A missing or foreign session answers a bad page as a bad page.
+				paths = []string{"/v1/planning-sessions/session-absent/messages", "/v1/planning-sessions/session-foreign/messages", route.path}
+			}
+			for _, path := range paths {
+				for _, bad := range []struct{ query, body string }{
+					{"limit=0", limitRange}, {"limit=201", limitRange}, {"limit=-1", limitRange}, {"limit=ten", limitRange}, {"limit=", limitRange},
+					{"limit=1&limit=2", "limit must be supplied once\n"},
+					{"offset=0", "offset requires limit\n"}, {"offset=1", "offset requires limit\n"},
+					{"limit=1&offset=-1", offsetRange}, {"limit=1&offset=2147483648", offsetRange}, {"limit=1&offset=ten", offsetRange},
+					{"limit=1&offset=0&offset=1", "offset must be supplied once\n"},
+				} {
+					counting.reset()
+					response := corpusPageGet(server, path, bad.query, "token")
+					requireCorpusPageAnswer(t, path+"?"+bad.query, response, nil, corpusArrayPageAnswer{status: http.StatusBadRequest, body: bad.body})
+					if calls := counting.reset(); len(calls) != 0 {
+						t.Fatalf("%s?%s: store reads %v, want none", path, bad.query, calls)
+					}
+				}
+			}
+			// The same recorder sees the reads of an admitted page.
+			if response := corpusPageGet(server, route.path, "limit=1&offset=1", "token"); response.Code != http.StatusOK {
+				t.Fatalf("control: status %d, body %q", response.Code, response.Body.String())
+			}
+			calls := counting.reset()
+			for _, name := range route.reads {
+				if name != "ListInboxFeedbackReports" && calls[name] != 1 {
+					t.Fatalf("control: store reads %v, want %s once", calls, name)
+				}
+			}
+		})
+	})
+	t.Run("parent", func(t *testing.T) {
+		if rows, err := f.st.ListPlanningMessages(f.other, "session-foreign"); err != nil || len(rows) != 2 {
+			t.Fatalf("the other workspace's session holds %v, err %v", rows, err)
+		}
+		probe := f.probe()
+		for _, id := range []string{"session-absent", "session-foreign"} {
+			probe.calls = nil
+			response := corpusPageGet(f.server(probe), "/v1/planning-sessions/"+id+"/messages", "", "token")
+			requireCorpusPageAnswer(t, id, response, probe.calls, corpusArrayPageAnswer{status: http.StatusNotFound, body: "planning session " + id + " not found\n", calls: []string{"GetPlanningSession"}})
+		}
+		admitted(t, planningHistoryRoutes[1], probe)
+	})
+	t.Run("failure", func(t *testing.T) {
+		each(t, func(t *testing.T, route planningHistoryRoute) {
+			for i, name := range route.reads {
+				if name == "GetPlanningSession" {
+					continue
+				}
+				t.Run(name, func(t *testing.T) {
+					captured := captureStandardLog(t)
+					probe := f.probe()
+					probe.fail = name
+					request := httptest.NewRequest(http.MethodGet, route.path, nil)
+					request.Header.Set("Authorization", "Bearer token")
+					request.Header.Set("X-Request-Id", "planning-history-request")
+					response := httptest.NewRecorder()
+					f.server(probe).Handler().ServeHTTP(response, request)
+					requireCorpusPageAnswer(t, name, response, probe.calls, corpusArrayPageAnswer{status: http.StatusInternalServerError, body: "internal server error\n", calls: route.reads[:i+1]})
+					logged := captured.String()
+					if !strings.Contains(logged, `store failure: request_id="planning-history-request"`) || !strings.Contains(logged, `relation \"tasks\" does not exist`) || strings.Contains(logged, failingStoreCredential) {
+						t.Fatalf("log lacks the request ID or the cause, or carries the credential: %q", logged)
+					}
+					admitted(t, route, f.probe())
+				})
+			}
+		})
+	})
+	t.Run("empty", func(t *testing.T) {
+		each(t, func(t *testing.T, route planningHistoryRoute) {
+			probe := f.probe()
+			probe.nilRows = true
+			requireCorpusPageAnswer(t, "nil rows", corpusPageGet(f.server(probe), route.path, "", "token"), probe.calls,
+				corpusArrayPageAnswer{status: http.StatusOK, body: route.empty(0), paging: []string{"0", "100", "0"}, calls: route.reads})
+			probe = f.probe()
+			for _, offset := range []string{"2", "2147483647"} {
+				probe.calls = nil
+				requireCorpusPageAnswer(t, "past the end", corpusPageGet(f.server(probe), route.path, "limit=1&offset="+offset, "token"), probe.calls,
+					corpusArrayPageAnswer{status: http.StatusOK, body: route.empty(2), paging: []string{"2", "1", offset}, calls: route.reads})
+			}
+			admitted(t, route, probe)
+		})
+	})
 }

@@ -1,9 +1,11 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -327,15 +329,36 @@ func (m *memory) GetPlanningBundle(ctx context.Context, id string) (core.Plannin
 func (m *memory) ListPlanningBundles(ctx context.Context) ([]core.PlanningBundle, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	workspace := workspaceOrDefault(ctx, "")
-	out := []core.PlanningBundle{}
+	out := m.planningBundlesLocked(workspaceOrDefault(ctx, ""))
+	slices.SortFunc(out, comparePlanningBundles)
+	return out, nil
+}
+
+func (m *memory) ListPlanningBundlePage(ctx context.Context, page PageQuery) ([]core.PlanningBundle, int, error) {
+	if err := page.Validate(); err != nil {
+		return nil, 0, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	window, total := memoryWindow(page, m.planningBundlesLocked(workspaceOrDefault(ctx, "")), comparePlanningBundles)
+	return window, total, nil
+}
+
+// planningBundlesLocked selects the workspace's bundles in no order.
+func (m *memory) planningBundlesLocked(workspace string) []core.PlanningBundle {
+	selected := []core.PlanningBundle{}
 	for key, bundle := range m.planningBundles {
 		if key.workspace == workspace {
-			out = append(out, bundle)
+			selected = append(selected, bundle)
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
-	return out, nil
+	return selected
+}
+
+// comparePlanningBundles orders the newest bundle first and, as the SQL
+// backends do, bundles of one time by ID.
+func comparePlanningBundles(a, b core.PlanningBundle) int {
+	return cmp.Or(b.CreatedAt.Compare(a.CreatedAt), cmp.Compare(a.ID, b.ID))
 }
 
 func (m *memory) ApprovePlanningBundle(ctx context.Context, id string) (core.PlanningBundle, error) {

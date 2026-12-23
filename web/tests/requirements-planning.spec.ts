@@ -890,6 +890,87 @@ test('planning restores durable messages, tool markers, and streams a new turn',
     .toBe('Draft a requirement with stable statements.')
 })
 
+test('Planning reads every history page', async ({ page }) => {
+  await initShell(page)
+  const at = (minutes: number) => new Date(Date.UTC(2026, 11, 1, 9, 0) - minutes * 60_000).toISOString()
+  // The server answers at most 100 records here, although the page asks for
+  // 200. The session with a chat and a bundle is on the second page of 150.
+  const sessions = Array.from({ length: 150 }, (_, index) => ({
+    id: `session-${index + 1}`,
+    title: `History session ${index + 1}`,
+    status: 'active',
+    goal: 'bundle',
+    produced_bundle_id: index === 119 ? 'bundle-3' : undefined,
+    workspace: 'demo',
+    created_at: at(index),
+    updated_at: at(index),
+  }))
+  const messages = Array.from({ length: 5 }, (_, index) => ({
+    session_id: 'session-120',
+    seq: index + 1,
+    role: index % 2 ? 'assistant' : 'user',
+    content: `History message ${index + 1}`,
+    workspace: 'demo',
+    created_at: at(-index),
+  }))
+  const bundles = [1, 2, 3].map((number) => ({
+    id: `bundle-${number}`,
+    session_id: 'session-120',
+    title: `History bundle ${number}`,
+    status: 'pending',
+    documents: [{ kind: 'requirement', id: 'req-retries', version: 1, title: 'Retry behavior' }],
+    tasks: [{ member_id: 'one', title: 'History task', body: 'Fixture.', repo: 'conveyor' }],
+    workspace: 'demo',
+    created_at: at(number),
+  }))
+  const requests: Record<string, string[]> = {}
+  const answerPage = (route: Route, rows: unknown[], size: number) => {
+    const url = new URL(route.request().url())
+    const offset = Number(url.searchParams.get('offset') ?? 0)
+    const limit = Number(url.searchParams.get('limit') ?? 100)
+    requests[url.pathname] = [
+      ...(requests[url.pathname] ?? []),
+      `${url.searchParams.get('limit')},${url.searchParams.get('offset')}`,
+    ]
+    return route.fulfill({
+      json: rows.slice(offset, offset + Math.min(limit, size)),
+      headers: { 'X-Conveyor-Total': String(rows.length) },
+    })
+  }
+  await page.route('**/v1/**', async (route) => {
+    const shell = shellResponse(route)
+    if (shell) return await shell
+    const path = new URL(route.request().url()).pathname
+    if (path === '/v1/planning-sessions') return answerPage(route, sessions, 100)
+    if (path === '/v1/planning-bundles') return answerPage(route, bundles, 2)
+    if (path === '/v1/planning-sessions/session-120/messages') return answerPage(route, messages, 3)
+    if (path === '/v1/planning-sessions/session-120') return route.fulfill({ json: sessions[119] })
+    if (path === '/v1/pending-proposals')
+      return route.fulfill({
+        json: {
+          items: [],
+          attention: { task_count: 2, pending_proposal_count: 101, operator_decisions: 104, total: 104 },
+        },
+      })
+    return route.fulfill({ json: [] })
+  })
+
+  await page.goto('/w/demo/planning?session=session-120')
+  const titles = page.locator('aside button strong').filter({ hasText: 'History session' })
+  await expect(titles).toHaveText(sessions.map((session) => session.title))
+  expect(new Set(await titles.allTextContents()).size).toBe(150)
+  await expect(page.getByRole('region', { name: 'Planning bundle preview' })).toContainText('History bundle 3')
+  await expect(page.getByText(/^History message \d$/)).toHaveText(messages.map((message) => message.content))
+  // Each page starts after the rows received, not after the rows asked for.
+  expect(requests['/v1/planning-sessions'].slice(0, 2)).toEqual(['200,0', '200,100'])
+  expect(requests['/v1/planning-bundles'].slice(0, 2)).toEqual(['200,0', '200,2'])
+  expect(requests['/v1/planning-sessions/session-120/messages'].slice(0, 2)).toEqual(['200,0', '200,3'])
+  // The badge states the whole count of decisions, and no item list holds it.
+  await expect(page.getByRole('navigation', { name: 'Primary' }).getByRole('link', { name: /^Inbox/ })).toContainText(
+    '104',
+  )
+})
+
 test('requirements deep-link exact versions, render statements, diff pending intent, and guard confirmation', async ({
   page,
 }) => {

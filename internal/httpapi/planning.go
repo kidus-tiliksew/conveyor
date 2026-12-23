@@ -20,15 +20,19 @@ import (
 const maxPlanningRequestBytes = 1 << 20
 
 func (s *Server) listPlanningSessions(w http.ResponseWriter, r *http.Request) {
-	sessions, err := s.Store.ListPlanningSessions(r.Context())
+	page, ok := readListPage(w, r, defaultHistoryPageLimit)
+	if !ok {
+		return
+	}
+	sessions, total, err := s.Store.ListPlanningSessionPage(r.Context(), page.query())
 	if err != nil {
-		log.Printf("handle planning request: %v", err)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+		writeStoreFailure(w, r, err)
 		return
 	}
 	if sessions == nil {
 		sessions = []core.PlanningSession{}
 	}
+	page.writeHeaders(w, total)
 	writeJSON(w, http.StatusOK, sessions)
 }
 
@@ -107,15 +111,19 @@ func (s *Server) getPlanningSession(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) listPlanningBundles(w http.ResponseWriter, r *http.Request) {
-	bundles, err := s.Store.ListPlanningBundles(r.Context())
+	page, ok := readListPage(w, r, defaultHistoryPageLimit)
+	if !ok {
+		return
+	}
+	bundles, total, err := s.Store.ListPlanningBundlePage(r.Context(), page.query())
 	if err != nil {
-		log.Printf("handle planning request: %v", err)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+		writeStoreFailure(w, r, err)
 		return
 	}
 	if bundles == nil {
 		bundles = []core.PlanningBundle{}
 	}
+	page.writeHeaders(w, total)
 	writeJSON(w, http.StatusOK, bundles)
 }
 
@@ -205,19 +213,23 @@ func writePlanningBundleError(w http.ResponseWriter, err error) {
 }
 
 func (s *Server) listPlanningMessages(w http.ResponseWriter, r *http.Request) {
+	page, ok := readListPage(w, r, defaultHistoryPageLimit)
+	if !ok {
+		return
+	}
 	if _, err := s.Store.GetPlanningSession(r.Context(), chi.URLParam(r, "id")); err != nil {
 		http.Error(w, err.Error(), http.StatusNotFound)
 		return
 	}
-	messages, err := s.Store.ListPlanningMessages(r.Context(), chi.URLParam(r, "id"))
+	messages, total, err := s.Store.ListPlanningMessagePage(r.Context(), chi.URLParam(r, "id"), page.query())
 	if err != nil {
-		log.Printf("handle planning request: %v", err)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+		writeStoreFailure(w, r, err)
 		return
 	}
 	if messages == nil {
 		messages = []core.PlanningMessage{}
 	}
+	page.writeHeaders(w, total)
 	writeJSON(w, http.StatusOK, messages)
 }
 

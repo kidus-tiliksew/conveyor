@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -390,5 +391,83 @@ func TestFeedbackInboxCountIsNeverCached(t *testing.T) {
 	h.storeReport("second", nil)
 	if attention := h.attention(); attention.OperatorDecisions != 2 {
 		t.Fatalf("attention after two reports = %+v, want 2", attention)
+	}
+}
+
+// TestPlanningHistoryAttention proves that a page of pending proposals bounds
+// the items alone. The counts still hold every pending document proposal, the
+// task and the report, on the default page, the last page, and a page past the
+// end. The proposed task context is in no page and in no count (DEC-197 rule
+// 5; req-operator-next-action AC-2.7).
+func TestPlanningHistoryAttention(t *testing.T) {
+	h := newReportRoutesHarness(t)
+	const count = 101
+	h.storeReport("history", nil)
+	task := core.Task{ID: "history-attention", Workspace: "alpha", Repo: "app", Title: "Waits", Body: "Waits.", State: core.TaskAwaiting, GateKind: core.GateKindPlanApproval, CreatedAt: time.Now().UTC()}
+	if err := h.st.CreateTask(h.ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	statements := []core.RequirementStatement{{ID: "REQ-1", Statement: "Page the list."}}
+	version := func(at time.Time) core.RequirementVersion {
+		return core.RequirementVersion{RequirementID: "req-history", Content: "# History", Statements: statements, Origin: core.RequirementOriginOperator, CreatedAt: at}
+	}
+	if _, _, err := h.st.CreateRequirement(h.ctx, core.Requirement{ID: "req-context", Slug: "req-context", Title: "Context"}, core.RequirementVersion{Content: "# Context", Statements: statements, Origin: core.RequirementOriginOperator}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := h.st.ConfirmRequirementVersion(h.ctx, "req-context", 1); err != nil {
+		t.Fatal(err)
+	}
+	// The first proposal is 90 seconds old. The others are dated in the
+	// future, so the task context of now sorts second in the whole queue, and
+	// a page that let it in would lose a proposal.
+	now := time.Now().UTC()
+	if _, _, err := h.st.CreateRequirement(h.ctx, core.Requirement{ID: "req-history", Slug: "req-history", Title: "History"}, version(now.Add(-90*time.Second))); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"requirement req-history v1"}
+	for n := 2; n <= count; n++ {
+		if _, err := h.st.ProposeRequirementVersion(h.ctx, version(now.Add(time.Duration(n)*time.Hour))); err != nil {
+			t.Fatal(err)
+		}
+		want = append(want, fmt.Sprintf("requirement req-history v%d", n))
+	}
+	if _, suppressed, err := h.st.ProposeTaskContext(h.ctx, core.TaskContextProposalInput{TaskID: task.ID, TargetKind: core.TaskContextProposalRequirement, TargetID: "req-context", Source: core.TaskContextProposalTriage, Justification: "History context."}); err != nil || suppressed {
+		t.Fatalf("suppressed=%t err=%v", suppressed, err)
+	}
+	queue, err := h.st.ListPendingProposals(h.ctx)
+	if err != nil || len(queue) != count+1 || queue[1].Tier != "task_context" {
+		t.Fatalf("the whole queue holds %d proposals with %+v second, err %v, want %d with the task context second", len(queue), queue[min(1, len(queue)-1)], err, count+1)
+	}
+
+	for _, page := range []struct {
+		query  string
+		want   []string
+		paging []string
+	}{
+		{"", want[:100], []string{"101", "100", "0"}},
+		{"?limit=100&offset=100", want[100:], []string{"101", "100", "100"}},
+		{"?limit=100&offset=101", nil, []string{"101", "100", "101"}},
+	} {
+		response := h.want(http.StatusOK, http.MethodGet, "/v1/pending-proposals"+page.query, "")
+		var body pendingProposalsResponse
+		if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil || body.Items == nil {
+			t.Fatalf("query %q: body %.200q, err %v", page.query, response.Body.String(), err)
+		}
+		var got []string
+		for _, item := range body.Items {
+			got = append(got, fmt.Sprintf("%s %s v%d", item.Tier, item.ID, item.Version))
+			// The clock runs on while the test does, so the old proposal's
+			// age has a range. A future proposal has no age.
+			if old := item.Version == 1; old && (item.AgeSeconds < 90 || item.AgeSeconds > 600) || !old && item.AgeSeconds != 0 {
+				t.Fatalf("query %q: version %d is %d seconds old", page.query, item.Version, item.AgeSeconds)
+			}
+		}
+		if !slices.Equal(got, page.want) {
+			t.Fatalf("query %q answered %d items %v, want %d items %v", page.query, len(got), got, len(page.want), page.want)
+		}
+		if body.Attention != (attentionSummary{TaskCount: 1, PendingProposalCount: count, OperatorDecisions: count + 2, Total: count + 2}) {
+			t.Fatalf("query %q: attention %+v, want 1 task, %d proposals, 1 report and %d in all", page.query, body.Attention, count, count+2)
+		}
+		requirePlanningHistoryPaging(t, response, page.paging...)
 	}
 }

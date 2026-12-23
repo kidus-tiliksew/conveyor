@@ -1,8 +1,9 @@
 package store
 
 import (
+	"cmp"
 	"context"
-	"sort"
+	"slices"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 )
@@ -34,6 +35,26 @@ func (m *memory) ListPendingProposalsForDocuments(ctx context.Context, documentI
 // non-nil documents map keeps only requirement and System Design versions of
 // those documents.
 func (m *memory) listPendingProposalsLocked(workspace string, documents map[string]bool) []core.PendingProposal {
+	out := m.pendingDocumentProposalsLocked(workspace, documents)
+	for _, proposal := range m.taskContextProposals {
+		if documents != nil || proposal.Workspace != workspace || proposal.State != core.TaskContextProposalProposed {
+			continue
+		}
+		task, ok := m.tasks[proposal.TaskID]
+		if !ok || core.TaskTerminal(task.State) {
+			continue
+		}
+		out = append(out, core.PendingProposal{ID: proposal.TargetID, Title: proposal.TargetTitle, Tier: "task_context", OriginType: "task", OriginID: proposal.TaskID,
+			TargetKind: string(proposal.TargetKind), Justification: proposal.Justification, ProposedAt: proposal.CreatedAt})
+	}
+	sortPendingProposals(out)
+	return out
+}
+
+// pendingDocumentProposalsLocked selects the workspace's pending System Design,
+// requirement, and decision proposals in no order. A non-nil documents map
+// keeps only requirement and System Design versions of those documents.
+func (m *memory) pendingDocumentProposalsLocked(workspace string, documents map[string]bool) []core.PendingProposal {
 	out := make([]core.PendingProposal, 0)
 	for key, versions := range m.systemDesignVersions {
 		if key.workspace != workspace || (documents != nil && !documents[key.id]) {
@@ -94,18 +115,6 @@ func (m *memory) listPendingProposalsLocked(workspace string, documents map[stri
 		}
 		out = append(out, core.PendingProposal{ID: decision.ID, Title: decision.Statement, Tier: "decision", OriginType: originType, OriginID: originID, ProposedAt: decision.CreatedAt})
 	}
-	for _, proposal := range m.taskContextProposals {
-		if documents != nil || proposal.Workspace != workspace || proposal.State != core.TaskContextProposalProposed {
-			continue
-		}
-		task, ok := m.tasks[proposal.TaskID]
-		if !ok || core.TaskTerminal(task.State) {
-			continue
-		}
-		out = append(out, core.PendingProposal{ID: proposal.TargetID, Title: proposal.TargetTitle, Tier: "task_context", OriginType: "task", OriginID: proposal.TaskID,
-			TargetKind: string(proposal.TargetKind), Justification: proposal.Justification, ProposedAt: proposal.CreatedAt})
-	}
-	sortPendingProposals(out)
 	return out
 }
 
@@ -115,6 +124,16 @@ func (m *memory) PendingProposalsProjection(ctx context.Context) (PendingProposa
 		return PendingProposalsProjection{}, err
 	}
 	return PendingProposalsProjection{Items: proposals}, nil
+}
+
+func (m *memory) PendingProposalsProjectionPage(ctx context.Context, page PageQuery) ([]core.PendingProposal, int, error) {
+	if err := page.Validate(); err != nil {
+		return nil, 0, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	window, total := memoryWindow(page, m.pendingDocumentProposalsLocked(workspaceOrDefault(ctx, ""), nil), comparePendingProposals)
+	return window, total, nil
 }
 
 func (m *memory) CountOperatorAttention(ctx context.Context) (int, error) {
@@ -132,18 +151,12 @@ func pendingTaskContextIDs(proposals []core.PendingProposal) map[string]bool {
 }
 
 func sortPendingProposals(items []core.PendingProposal) {
-	sort.Slice(items, func(i, j int) bool {
-		if !items[i].ProposedAt.Equal(items[j].ProposedAt) {
-			return items[i].ProposedAt.Before(items[j].ProposedAt)
-		}
-		if items[i].Tier != items[j].Tier {
-			return items[i].Tier < items[j].Tier
-		}
-		if items[i].ID != items[j].ID {
-			return items[i].ID < items[j].ID
-		}
-		return items[i].Version < items[j].Version
-	})
+	slices.SortFunc(items, comparePendingProposals)
+}
+
+// comparePendingProposals orders the queue oldest first.
+func comparePendingProposals(a, b core.PendingProposal) int {
+	return cmp.Or(a.ProposedAt.Compare(b.ProposedAt), cmp.Compare(a.Tier, b.Tier), cmp.Compare(a.ID, b.ID), cmp.Compare(a.Version, b.Version))
 }
 
 // PendingProposalsProjection is the bounded store read used by the workspace

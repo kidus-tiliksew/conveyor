@@ -250,6 +250,15 @@ func (s *Store) ListPlanningBundles(ctx context.Context) ([]core.PlanningBundle,
 	return out, rows.Err()
 }
 
+func (s *Store) ListPlanningBundlePage(ctx context.Context, page store.PageQuery) ([]core.PlanningBundle, int, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "ListPlanningBundlePage")
+	return readDocumentWindow(ctx, s, page, documentWindow{
+		selection: planningBundleSelect, table: `planning_bundles`,
+		where: ` WHERE workspace_id=$1`, order: `created_at DESC,id`,
+		args: []any{workspace(ctx)},
+	}, func(rows pgx.Rows) (core.PlanningBundle, error) { return scanPlanningBundle(rows) })
+}
+
 func (s *Store) ApprovePlanningBundle(ctx context.Context, id string) (core.PlanningBundle, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ApprovePlanningBundle")
 	var result core.PlanningBundle
