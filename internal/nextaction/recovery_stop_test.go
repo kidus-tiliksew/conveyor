@@ -308,14 +308,16 @@ func requireStopCell(t *testing.T, got NextAction, stop string, stage core.Stage
 			id += "-"
 		}
 		offered = append(offered, id)
+	}
+	if !slices.Equal(offered, want) {
+		t.Fatalf("choices = %v, want %v (refusals %+v)", offered, want, got.Details.Refusals)
+	}
+	for _, choice := range got.Choices {
 		contract := stopChoiceContract(stop, choice.ID, orderID)
 		contract.Method, contract.Allowed = "POST", choice.Allowed
 		if choice != contract {
 			t.Fatalf("choice = %+v, want %+v", choice, contract)
 		}
-	}
-	if !slices.Equal(offered, want) {
-		t.Fatalf("choices = %v, want %v (refusals %+v)", offered, want, got.Details.Refusals)
 	}
 	if !reflect.DeepEqual(got.Details.Refusals, refusals) {
 		t.Fatalf("refusals = %+v, want %+v", got.Details.Refusals, refusals)
