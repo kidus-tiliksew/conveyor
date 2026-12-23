@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"slices"
 	"sort"
@@ -21,6 +23,17 @@ import (
 
 // taskMapBodySentinel must never appear in a map read.
 const taskMapBodySentinel = "TASK-MAP-BODY-SENTINEL"
+
+// taskMapRepos registers the common repositories and one pair for each hidden
+// dependency case, so a repository filter selects that case's tasks alone.
+func taskMapRepos() []config.Repo {
+	names := []string{"conveyor", "app", "map-web", "map-api", "map-isolated", "map-isolated-target", "map-hides-1", "map-hides-1-target", "map-hides-12", "map-hides-12-target"}
+	repos := make([]config.Repo, len(names))
+	for i, name := range names {
+		repos[i] = config.Repo{Name: name, URL: "https://example.test/" + name, Base: "main"}
+	}
+	return repos
+}
 
 // RunTaskMapConformance runs unchanged against memory, PostgreSQL, and
 // SingleStore (DEC-38, DEC-39). It covers the map's finished-task scopes,
@@ -280,6 +293,16 @@ func RunTaskMapConformance(t *testing.T, x Fixture) {
 	t.Run("recovery task read", func(t *testing.T) {
 		runTaskRecoveryReads(t, x, ctx)
 	})
+	t.Run("hidden route", func(t *testing.T) {
+		runTaskMapHiddenDependencies(t, x, ctx, newTask, perform)
+	})
+	t.Run("hidden dependencies stay in the workspace", func(t *testing.T) {
+		runTaskMapHiddenIsolation(t, x, ctx, newTask)
+	})
+	t.Run("one statement count for one or many hidden dependencies", func(t *testing.T) {
+		runTaskMapHiddenStatements(t, x, ctx, newTask)
+	})
+	t.Run("unresolved", runTaskMapUnresolved)
 	t.Run("empty workspace reads empty arrays", func(t *testing.T) {
 		other := x.Workspace + "-map-empty"
 		emptyCtx := store.WithWorkspace(ctx, other)
@@ -287,7 +310,7 @@ func RunTaskMapConformance(t *testing.T, x Fixture) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(got.Tasks) != 0 || len(got.OpenTasks) != 0 || len(got.Requirements) != 0 {
+		if len(got.Tasks) != 0 || len(got.HiddenDependencies) != 0 || len(got.OpenTasks) != 0 || len(got.Requirements) != 0 {
 			t.Fatalf("foreign workspace map=%+v", got)
 		}
 	})
@@ -956,4 +979,301 @@ func previousMergeConflict(events []core.Event, orders []core.WorkOrder) nextact
 // decode of an offset time builds its own fixed zone.
 func sameConflict(a, b nextaction.MergeConflict) bool {
 	return a.Open == b.Open && a.Exhausted == b.Exhausted && a.NextRetryAt.Equal(b.NextRetryAt)
+}
+
+// taskMapEventSentinel is stored in a hidden task's event payload and must
+// never appear in a map answer.
+const taskMapEventSentinel = "TASK-MAP-EVENT-SENTINEL"
+
+const taskMapFilterLabel = "Hidden by the repository filter"
+
+// taskMapEnvelope is the served map's part the hidden-dependency cases read.
+type taskMapEnvelope struct {
+	Tasks []struct {
+		ID string `json:"id"`
+	} `json:"tasks"`
+	HiddenDependencies []taskMapHiddenWire `json:"hidden_dependencies"`
+	StatusLabels       []struct {
+		ID    string `json:"id"`
+		Label string `json:"label"`
+	} `json:"status_labels"`
+	LegendGroups []struct {
+		ID     string `json:"id"`
+		Label  string `json:"label"`
+		Status string `json:"status"`
+	} `json:"legend_groups"`
+}
+
+type taskMapHiddenWire struct {
+	ID    string         `json:"id"`
+	Title string         `json:"title"`
+	State core.TaskState `json:"state"`
+	Label string         `json:"label"`
+}
+
+// readTaskMapRoute reads GET /v1/task-map through the real handler, checks
+// the parts every answer carries whatever it selects, and returns the decoded
+// answer with its raw body. Every array is present and sorted, each hidden
+// dependency carries exactly four fields, and the status and legend labels
+// are complete and in order.
+func readTaskMapRoute(t *testing.T, x Fixture, query string) (taskMapEnvelope, string) {
+	t.Helper()
+	if x.LineageHTTP == nil {
+		t.Fatal("conformance fixture must provide LineageHTTP for the task map route")
+	}
+	request := httptest.NewRequest(http.MethodGet, "/v1/task-map?"+query, nil)
+	request.Header.Set("Authorization", "Bearer "+LineageHTTPToken)
+	request.Header.Set("X-Workspace-ID", x.Workspace)
+	response := httptest.NewRecorder()
+	x.LineageHTTP(t).ServeHTTP(response, request)
+	raw := response.Body.String()
+	if response.Code != http.StatusOK {
+		t.Fatalf("%s status=%d body=%s", query, response.Code, raw)
+	}
+	var fields map[string][]map[string]json.RawMessage
+	requireOK(t, json.Unmarshal([]byte(raw), &fields))
+	for _, name := range []string{"tasks", "requirements", "hidden_dependencies", "status_labels", "legend_groups"} {
+		if fields[name] == nil {
+			t.Fatalf("%s answered no %s array: %s", query, name, raw)
+		}
+	}
+	for _, entry := range fields["hidden_dependencies"] {
+		keys := make([]string, 0, len(entry))
+		for key := range entry {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		if !slices.Equal(keys, []string{"id", "label", "state", "title"}) {
+			t.Fatalf("%s hidden dependency keys=%v", query, keys)
+		}
+	}
+	var got taskMapEnvelope
+	requireOK(t, json.Unmarshal([]byte(raw), &got))
+	if !slices.IsSortedFunc(got.HiddenDependencies, func(a, b taskMapHiddenWire) int { return strings.Compare(a.ID, b.ID) }) {
+		t.Fatalf("%s hidden dependencies are not in ID order: %+v", query, got.HiddenDependencies)
+	}
+	var statuses, legend []string
+	for _, entry := range got.StatusLabels {
+		statuses = append(statuses, entry.ID+"="+entry.Label)
+	}
+	for _, entry := range got.LegendGroups {
+		legend = append(legend, entry.ID+"="+entry.Label+"/"+entry.Status)
+	}
+	if want := []string{"blocked=Blocked", "plan_gate=Plan gate", "merge_gate=Merge gate", "needs_you=Needs you", "running=Running", "ready=Ready", "parked=Parked"}; !slices.Equal(statuses, want) {
+		t.Fatalf("%s status labels=%v want %v", query, statuses, want)
+	}
+	if want := []string{"needs_you=Needs you/needs_you", "working=Working/running", "queued=Queued/ready", "blocked=Blocked/blocked", "finished=Finished/merged"}; !slices.Equal(legend, want) {
+		t.Fatalf("%s legend groups=%v want %v", query, legend, want)
+	}
+	return got, raw
+}
+
+// runTaskMapHiddenDependencies reads the real route over one repository that
+// waits on another. Two open web tasks share one open api target, and one of
+// them also waits on a merged and a closed api task and on a closed web task
+// that waited on a merged web task. The web filter hides the three api
+// targets. With Finished off it also leaves out the merged web task, which
+// only a finished task names (req-board-map; DEC-276).
+func runTaskMapHiddenDependencies(t *testing.T, x Fixture, ctx context.Context, newTask func(string, string, core.TaskState, ...string) core.Task, perform func(string, core.TaskCommand)) {
+	const web, api = "map-web", "map-api"
+	openTarget := newTask("open api target", api, core.TaskRunning)
+	mergedTarget := newTask("merged api target", api, core.TaskQueued)
+	closedTarget := newTask("closed api target", api, core.TaskQueued)
+	chainMerged := newTask("merged web root", web, core.TaskQueued)
+	chainClosed := newTask("closed web link", web, core.TaskQueued, chainMerged.ID)
+	first := newTask("first web task", web, core.TaskQueued, openTarget.ID, mergedTarget.ID, closedTarget.ID, chainClosed.ID)
+	second := newTask("second web task", web, core.TaskQueued, openTarget.ID)
+	requireOK(t, x.Backend.AppendEvent(ctx, core.Event{TaskID: openTarget.ID, Kind: "pipeline.dispatched", ActorRole: core.ActorSystem, At: time.Now().UTC().Truncate(time.Second), Payload: core.JSONPayload(map[string]any{"note": taskMapEventSentinel})}))
+	perform(mergedTarget.ID, core.TaskMergeRecover)
+	perform(chainMerged.ID, core.TaskMergeRecover)
+	perform(closedTarget.ID, core.TaskCancel)
+	perform(chainClosed.ID, core.TaskCancel)
+
+	hidden := func(task core.Task, state core.TaskState, label string) taskMapHiddenWire {
+		return taskMapHiddenWire{ID: task.ID, Title: task.Title, State: state, Label: label}
+	}
+	api3 := []taskMapHiddenWire{
+		hidden(openTarget, core.TaskRunning, taskMapFilterLabel),
+		hidden(mergedTarget, core.TaskMerged, "Merged"),
+		hidden(closedTarget, core.TaskClosed, "Closed"),
+	}
+	root := hidden(chainMerged, core.TaskMerged, "Merged")
+	webOpen := []string{first.ID, second.ID, chainClosed.ID}
+	all := append([]string{openTarget.ID, mergedTarget.ID, closedTarget.ID}, webOpen...)
+	for _, c := range []struct {
+		query  string
+		tasks  []string
+		hidden []taskMapHiddenWire
+	}{
+		{"repository=" + web, webOpen, append(slices.Clone(api3), root)},
+		{"include_finished=true&repository=" + web, append(slices.Clone(webOpen), chainMerged.ID), api3},
+		{"repository=" + web + "&repository=" + api, all, []taskMapHiddenWire{root}},
+		{"include_finished=true&repository=" + web + "&repository=" + api, append(slices.Clone(all), chainMerged.ID), nil},
+		{"repository=" + api, []string{openTarget.ID}, nil},
+		{"repository=absent", nil, nil},
+	} {
+		got, raw := readTaskMapRoute(t, x, c.query)
+		ids := map[string]int{}
+		for _, item := range got.Tasks {
+			ids[item.ID]++
+		}
+		want := map[string]int{}
+		for _, id := range c.tasks {
+			want[id] = 1
+		}
+		if !reflect.DeepEqual(ids, want) {
+			t.Fatalf("%s tasks=%v want %v", c.query, ids, want)
+		}
+		sort.Slice(c.hidden, func(i, j int) bool { return c.hidden[i].ID < c.hidden[j].ID })
+		if !slices.Equal(got.HiddenDependencies, c.hidden) {
+			t.Fatalf("%s hidden=%+v want %+v", c.query, got.HiddenDependencies, c.hidden)
+		}
+		for _, sentinel := range []string{taskMapBodySentinel, taskMapEventSentinel} {
+			if strings.Contains(raw, sentinel) {
+				t.Fatalf("%s answer carried %s: %s", c.query, sentinel, raw)
+			}
+		}
+	}
+	// The unfiltered answer carries the three api targets as tasks, so only
+	// the finished root that a finished task names is outside it.
+	unfiltered, _ := readTaskMapRoute(t, x, "")
+	if !slices.Contains(unfiltered.HiddenDependencies, root) || slices.ContainsFunc(unfiltered.HiddenDependencies, func(entry taskMapHiddenWire) bool {
+		return entry.ID == openTarget.ID || entry.ID == mergedTarget.ID || entry.ID == closedTarget.ID
+	}) {
+		t.Fatalf("unfiltered hidden=%+v want %+v and no api target", unfiltered.HiddenDependencies, root)
+	}
+	finished, _ := readTaskMapRoute(t, x, "include_finished=true")
+	if len(finished.HiddenDependencies) != 0 {
+		t.Fatalf("an answer with every task still hides %+v", finished.HiddenDependencies)
+	}
+	// The body and the event the answers leave out are stored.
+	stored, err := x.Backend.GetTask(ctx, openTarget.ID)
+	requireOK(t, err)
+	events, err := x.Backend.ListEvents(ctx, openTarget.ID)
+	requireOK(t, err)
+	if !strings.Contains(stored.Body, taskMapBodySentinel) || !slices.ContainsFunc(events, func(event core.Event) bool {
+		return strings.Contains(string(event.Payload), taskMapEventSentinel)
+	}) {
+		t.Fatalf("the hidden target stores no sentinel: body=%q events=%d", stored.Body, len(events))
+	}
+}
+
+// runTaskMapHiddenIsolation shows that no title, ID, or state of another
+// workspace reaches a map answer, and that no public writer stores an edge to
+// another workspace's task (component-persistence rule 5).
+func runTaskMapHiddenIsolation(t *testing.T, x Fixture, ctx context.Context, newTask func(string, string, core.TaskState, ...string) core.Task) {
+	const title = "TASK-MAP-FOREIGN-TITLE"
+	st, foreign := x.Backend, x.Workspace+"-map-foreign"
+	foreignCtx := store.WithActor(store.WithWorkspace(context.Background(), foreign), store.SystemActor())
+	_, err := st.BootstrapWorkspaceConfig(foreignCtx, &config.Config{Workspace: foreign, Repos: x.Config.Repos})
+	requireOK(t, err)
+	build := func(workspace, name string) core.Task {
+		id := core.NewTaskID()
+		return core.Task{ID: id, Workspace: workspace, Repo: "map-isolated", BaseBranch: "main", Branch: "conveyor/task-" + id, Title: name, State: core.TaskQueued, NextStage: core.StageImplement, CreatedAt: time.Now().UTC().Truncate(time.Second)}
+	}
+	other := build(foreign, title)
+	requireOK(t, st.CreateTaskWithDependencies(foreignCtx, other, nil))
+	stored, err := st.GetTask(foreignCtx, other.ID)
+	requireOK(t, err)
+	if stored.Title != title {
+		t.Fatalf("the foreign task's title=%q want %q", stored.Title, title)
+	}
+	target := newTask("isolated target", "map-isolated-target", core.TaskQueued)
+	crossing := build(x.Workspace, "crossing task")
+	if err = st.CreateTaskWithDependencies(ctx, crossing, []string{other.ID}); err == nil {
+		t.Fatal("the backend stored a dependency on another workspace's task")
+	}
+	// The same task is accepted with a dependency of its own workspace.
+	requireOK(t, st.CreateTaskWithDependencies(ctx, crossing, []string{target.ID}))
+	got, raw := readTaskMapRoute(t, x, "repository=map-isolated")
+	want := taskMapHiddenWire{ID: target.ID, Title: target.Title, State: core.TaskQueued, Label: taskMapFilterLabel}
+	if !slices.Equal(got.HiddenDependencies, []taskMapHiddenWire{want}) {
+		t.Fatalf("hidden=%+v want %+v", got.HiddenDependencies, want)
+	}
+	_, everything := readTaskMapRoute(t, x, "include_finished=true")
+	for _, body := range []string{raw, everything} {
+		if !strings.Contains(body, crossing.ID) || strings.Contains(body, title) || strings.Contains(body, other.ID) {
+			t.Fatalf("the answer lost its own task or carried the foreign one: %s", body)
+		}
+	}
+}
+
+// runTaskMapHiddenStatements holds the read to one statement count whether a
+// task hides one dependency or many, so no target is read on its own.
+func runTaskMapHiddenStatements(t *testing.T, x Fixture, ctx context.Context, newTask func(string, string, core.TaskState, ...string) core.Task) {
+	if x.DrainReadQueries == nil {
+		if x.Backend.IsDurable() {
+			t.Fatal("a durable conformance fixture must provide DrainReadQueries")
+		}
+		t.Skip("the memory backend runs no SQL statements")
+	}
+	counts := map[int]uint64{}
+	for _, size := range []int{1, 12} {
+		repo := fmt.Sprintf("map-hides-%d", size)
+		targets := make([]string, size)
+		for i := range targets {
+			targets[i] = newTask(fmt.Sprintf("counted target %d", i), repo+"-target", core.TaskQueued).ID
+		}
+		newTask("counted task", repo, core.TaskQueued, targets...)
+		x.DrainReadQueries()
+		got, err := x.Backend.ListTaskMap(ctx, store.TaskMapQuery{Repositories: []string{repo}})
+		counts[size] = x.DrainReadQueries()["ListTaskMap"]
+		requireOK(t, err)
+		if len(got.Tasks) != 1 || len(got.HiddenDependencies) != size {
+			t.Fatalf("size %d: tasks=%d hidden=%d", size, len(got.Tasks), len(got.HiddenDependencies))
+		}
+	}
+	if counts[1] == 0 || counts[1] != counts[12] {
+		t.Fatalf("statements by hidden dependencies=%v, want one nonzero count", counts)
+	}
+}
+
+// runTaskMapUnresolved assembles maps whose edges name targets no backend
+// can store without an error in another part. A target absent from the
+// workspace fails the whole read. An open target is served with the filter
+// label whatever left it out, so a task filed between two queries of one read
+// never fails the map.
+func runTaskMapUnresolved(t *testing.T) {
+	const web, api = "web", "api"
+	waiting := core.Task{ID: "waiting", Repo: web, State: core.TaskQueued}
+	edges := map[string][]string{waiting.ID: {"target"}}
+	assemble := func(repositories []string, targets map[string]store.TaskHead) (store.TaskMap, error) {
+		return store.AssembleTaskMap(store.TaskMapQuery{Repositories: repositories}, []core.Task{waiting}, edges, targets, nil)
+	}
+	head := func(state core.TaskState) map[string]store.TaskHead {
+		return map[string]store.TaskHead{"target": {ID: "target", Title: "Target", State: state}}
+	}
+	for _, c := range []struct {
+		name         string
+		repositories []string
+		state        core.TaskState
+		label        string
+	}{
+		{"open behind the filter", []string{web}, core.TaskRunning, taskMapFilterLabel},
+		{"open inside the selection", []string{web, api}, core.TaskRunning, taskMapFilterLabel},
+		{"open with no selection", nil, core.TaskQueued, taskMapFilterLabel},
+		{"merged", nil, core.TaskMerged, "Merged"},
+		{"closed", nil, core.TaskClosed, "Closed"},
+	} {
+		got, err := assemble(c.repositories, head(c.state))
+		requireOK(t, err)
+		want := []store.TaskMapHiddenDependency{{ID: "target", Title: "Target", State: c.state, Label: c.label}}
+		if len(got.Tasks) != 1 || !slices.Equal(got.HiddenDependencies, want) {
+			t.Fatalf("%s: tasks=%d hidden=%+v want %+v", c.name, len(got.Tasks), got.HiddenDependencies, want)
+		}
+	}
+	// A task missing altogether and a task of another workspace look alike
+	// here: neither is among the bound workspace's targets.
+	for name, targets := range map[string]map[string]store.TaskHead{
+		"missing": nil,
+		"foreign": {"other": {ID: "other", Title: "Other", State: core.TaskRunning}},
+	} {
+		got, err := assemble([]string{web}, targets)
+		if err == nil || !strings.Contains(err.Error(), "target") {
+			t.Fatalf("%s target: error=%v", name, err)
+		}
+		if !reflect.DeepEqual(got, store.TaskMap{}) {
+			t.Fatalf("%s target returned a partial map: %+v", name, got)
+		}
+	}
 }
