@@ -227,6 +227,16 @@ type Fixture struct {
 	// The volatile backend, which keeps no read ledger, supplies it, so the
 	// ReadWorkBoundedByThePage case counts its work too.
 	DrainFeedbackReportReadCopies func() uint64
+	// ImplementerEvidenceRows returns every staging row, stored file, and link
+	// of the bound workspace, however it was written. No public read exposes
+	// staging, so each test binary supplies it. The ImplementerEvidence cases
+	// require it and never skip (component-artifacts).
+	ImplementerEvidenceRows func(t *testing.T, ctx context.Context) ImplementerEvidenceRows
+	// AwaitImplementerEvidenceWait returns once the database reports that an
+	// upload waits for the task-operation lock of taskID, and fails when done
+	// closes first. The in-memory backend reports the wait through its own
+	// step and leaves it nil.
+	AwaitImplementerEvidenceWait func(t *testing.T, ctx context.Context, taskID string, done <-chan struct{})
 }
 
 // requireStoredTaskHoldSeed returns the fixture's historical hold seed or
@@ -351,6 +361,8 @@ func RunAll(t *testing.T, factory Factory) {
 	})
 	run("QueueReentry", func(t *testing.T) { runQueueReentry(t, factory) })
 	run("TaskStartOver", func(t *testing.T) { runTaskStartOver(t, factory) })
+	run("ManualAssignmentPosition", func(t *testing.T) { runManualAssignmentPosition(t, factory) })
+	run("OperatorRecoveryTargets", func(t *testing.T) { runOperatorRecoveryTargets(t, factory) })
 	run("MutationOutcomes", func(t *testing.T) { runMutationOutcomes(t, factory) })
 	run("StartOverSubscriptions", func(t *testing.T) { runStartOverSubscriptions(t, factory) })
 	run("TaskMap", func(t *testing.T) { RunTaskMapConformance(t, factory.fresh(t, taskMapRepos())) })
@@ -427,6 +439,7 @@ func RunAll(t *testing.T, factory Factory) {
 		{"ActivityMarkerReviewRounds", true, RunActivityMarkerReviewRoundsConformance},
 		{"RequirementDetailReads", true, runRequirementDetailReads},
 		{"ArtifactRepair", true, runArtifactRepair},
+		{"ImplementerEvidence", true, runImplementerEvidence},
 		{"Verification", true, runVerification},
 		{"WorkOrders", true, runWorkOrders},
 		{"CheckStatusDeadline", true, runCheckStatusDeadline},

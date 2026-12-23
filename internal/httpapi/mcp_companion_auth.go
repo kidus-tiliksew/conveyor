@@ -95,6 +95,8 @@ var mcpCompanionToolPolicy = map[string]mcpCompanionAccess{
 	"await_review":               mcpCompanionClaim,
 	"submit_review_verdict":      mcpCompanionClaim,
 	"submit_risk_rating":         mcpCompanionClaim,
+	// A claim tool, as upload_transcript is.
+	uploadImplementerEvidenceTool: mcpCompanionClaim,
 
 	"submit_review_summary": mcpCompanionNever,
 	getStagePreferencesTool: mcpCompanionNever,

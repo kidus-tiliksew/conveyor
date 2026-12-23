@@ -473,7 +473,11 @@ func (s *Server) callMCPTool(r *http.Request, name string, args map[string]any) 
 		// DEC-97(1)).
 		return nil, invalidToolArgument(errors.New("worker_fallback usage reports are retired (DEC-97)"))
 	}
-	if claimantBoundMCPTools[name] {
+	if name == uploadImplementerEvidenceTool {
+		if err := s.authorizeEvidenceSession(ctx, stringArg("work_order_id"), session); err != nil {
+			return nil, err
+		}
+	} else if claimantBoundMCPTools[name] {
 		if _, err := s.authorizeClaimantSession(ctx, stringArg("work_order_id"), session); err != nil {
 			return nil, err
 		}
@@ -619,6 +623,8 @@ func (s *Server) callMCPTool(r *http.Request, name string, args map[string]any) 
 		return outboundWorkOrderResult(s.WorkOrders.ReportUsage(ctx, stringArg("work_order_id"), session, report))
 	case "upload_transcript":
 		return s.WorkOrders.UploadTranscript(ctx, stringArg("work_order_id"), session, stringArg("transcript"))
+	case uploadImplementerEvidenceTool:
+		return s.uploadImplementerEvidence(ctx, args, stringArg("work_order_id"), session)
 	case "submit_plan":
 		plan := map[string]any{"markdown": args["markdown"], "decomposition": args["decomposition"]}
 		// The planned review seat count is copied only when supplied, so
@@ -850,6 +856,8 @@ var mcpCapabilities = map[string]core.Capability{
 	"submit_review_verdict":      core.CapabilityClaimWork,
 	"submit_risk_rating":         core.CapabilityClaimWork,
 	"submit_review_summary":      core.CapabilityClaimWork,
+	// The optional review evidence of a live implement claim (DEC-268).
+	uploadImplementerEvidenceTool: core.CapabilityClaimWork,
 	// The caller's own stage preferences need only the ordinary workspace
 	// admission (component-stage-preferences).
 	getStagePreferencesTool: core.CapabilityViewWorkspace,
@@ -877,6 +885,8 @@ var claimantBoundMCPTools = map[string]bool{
 	"await_review":               true,
 	"submit_review_verdict":      true,
 	"submit_risk_rating":         true,
+	// authorizeEvidenceSession runs this tool's session gate.
+	uploadImplementerEvidenceTool: true,
 }
 
 // mcpTaskStatus returns the next action GET /v1/tasks/{id}/next-action
@@ -1533,6 +1543,7 @@ func mcpTools() []map[string]any {
 		{"name": "report_progress", "description": "Record self-reported progress for a claimed order.", "inputSchema": object(map[string]any{"workspace_id": str, "work_order_id": str, "session_id": str, "message": timelineTextSchema()}, "work_order_id", "session_id", "message")},
 		{"name": "report_usage", "description": "Record best-effort cumulative self-reported token usage, with optional prompt-cache counts, cost_usd, resolved model, and provider rate-limit status, as observational audit telemetry. Report at natural checkpoints and immediately before the stage's terminal lifecycle tool when figures are available; the same session can also report after its order is submitted or completed. An omitted optional field keeps its stored value, and missing usage never blocks lifecycle progress (DEC-1).", "inputSchema": object(map[string]any{"workspace_id": str, "work_order_id": str, "session_id": str, "tokens_in": num, "tokens_out": num, "cache_read_tokens": usageCount, "cache_write_tokens": usageCount, "cost_usd": map[string]any{"type": "number", "minimum": 0, "description": "Cumulative cost in US dollars. Omit it when the cost is unknown; 0 records a known zero."}, "model": map[string]any{"type": "string", "maxLength": 256, "description": "The model the harness resolved. Stored as resolved_model; it never changes the model the claim named."}, "rate_limit": rateLimit, "source": map[string]any{"type": "string", "enum": []string{"self_reported"}, "description": "Reserved worker provenance; agents omit this or use self_reported."}}, "work_order_id", "session_id", "tokens_in", "tokens_out")},
 		{"name": "upload_transcript", "description": "Upload an optional self-reported transcript through Conveyor redaction.", "inputSchema": object(map[string]any{"workspace_id": str, "work_order_id": str, "session_id": str, "transcript": str}, "work_order_id", "session_id", "transcript")},
+		implementerEvidenceMCPTool(),
 		{"name": "submit_plan", "description": "Validate and submit a Markdown execution plan for a claimed plan-stage order. Open it with a What changes section that tells the person who approves the plan what will be different when the task is done. Then include Approach, Files touched, Ordering, Risks, and Done criteria headings. A plan states no risk tier. Under a task risk mode of record or enforce, the result names the plan version's risk order as risk_work_order_id. Plans never create child tasks; decomposition must be empty. Optional review_seats states the planned review seat count; a count below the task's minimum is refused with review_seats_below_minimum. Optional base_commit is your checkout's HEAD, the commit the plan was read against. Validation errors leave the order claimed for correction and record no plan version. A submitted plan waits for a person's approval.", "inputSchema": object(map[string]any{"workspace_id": str, "work_order_id": str, "session_id": str, "base_commit": map[string]any{"type": "string", "pattern": "^[0-9a-f]{40}$", "description": "Optional full commit ID of the planner checkout's HEAD: 40 lowercase hexadecimal characters. Omit it to record none."}, "review_seats": map[string]any{"type": "integer", "minimum": 1, "description": "Optional planned review seat count, at least the task's minimum review seat count. Omit it to plan no count."}, "markdown": map[string]any{"type": "string", "description": "Example: ## What changes\\nAgents can submit a plan through one shared handler.\\n\\n## Approach\\nImplement the shared handler.\\n\\n## Files touched\\n- internal/httpapi/mcp.go\\n\\n## Ordering\\n1. Validate, then persist.\\n\\n## Risks\\n- Preserve gate events.\\n\\n## Done criteria\\n- submit_plan persists the task execution plan."}, "decomposition": map[string]any{"type": "array", "description": "Must be empty; plans cannot fan out tasks.", "items": map[string]any{"type": "object", "properties": map[string]any{"id": str, "repo": str, "summary": str, "depends_on": map[string]any{"type": "array", "items": str}}, "required": []string{"id", "repo", "summary", "depends_on"}, "additionalProperties": false}}}, "work_order_id", "session_id", "markdown", "decomposition")},
 		{"name": "submit_for_review", "description": "Validate the existing pull request at head_sha, record it, and dispatch independent review. Optional review_seats declares the next round's review seat count; a count below the task's seat floor is refused with review_seats_below_floor and the order stays claimed. Optional governance_preview lists unattached governs-matched designs without submitting. Optional governance_dispositions attach or skip those candidates; skip requires a reason. Optional finding_dispositions record dispositions (fixed, wont_fix, disputed, accepted_advisory) for open findings from prior rounds. Optional dispute_escalation with dispute_rationale escalates a rejected head to an operator finding-dispute gate instead of opening another review round.", "inputSchema": object(map[string]any{"workspace_id": str, "work_order_id": str, "session_id": str, "head_sha": str, "review_seats": reviewSeatsSchema, "governance_preview": map[string]any{"type": "boolean"}, "governance_dispositions": governanceDispositionsSchema, "finding_dispositions": findingDispositionsSchema(), "dispute_escalation": map[string]any{"type": "boolean"}, "dispute_rationale": str}, "work_order_id", "session_id", "head_sha")},
 		{"name": "await_review", "description": "Long-poll for the review verdict so changes requested returns to the warm implementer session.", "inputSchema": object(map[string]any{"workspace_id": str, "work_order_id": str, "session_id": str, "timeout_seconds": num}, "work_order_id", "session_id")},

@@ -3,9 +3,11 @@ package httpapi
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -31,12 +33,14 @@ const (
 	evidenceBase      = "evidence-base"
 	evidenceOwner     = "owner-token"
 	evidenceOutsider  = "outsider-token"
+	evidenceExecutor  = "executor-token"
 )
 
-// TestReviewEvidenceSource follows one screenshot from an authenticated
-// upload by the implement claim's owner to the review seat, the task activity
-// read, and the accepted verdict. Files from every other source are uploaded
-// in the same run, and none of them reaches any of the three reads
+// TestReviewEvidenceSource follows two screenshots to the review seat, the
+// task activity read, and the accepted verdict: one from the operator upload,
+// and one that the implementer uploads under its live claim. Files from every
+// other source are uploaded in the same run, and none of them reaches any of
+// the three reads
 // (req-review-gates-evidence REQ-7; component-artifacts; component-review).
 func TestReviewEvidenceSource(t *testing.T) {
 	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
@@ -65,6 +69,18 @@ func TestReviewEvidenceSource(t *testing.T) {
 	requireStoredUpload(t, ctx, st, upload(evidenceOwner, evidenceTask, core.ArtifactRoleVerificationEvidence, "image/png", proof),
 		evidenceTask, core.ArtifactRoleVerificationEvidence, proof)
 
+	claimProof := testimage.PNG("evidence source: claim proof")
+	claimProofID := contentHash(claimProof)
+	claimUpload := map[string]any{"workspace_id": "demo", "work_order_id": implementOrder, "session_id": "implement-session", "upload_id": "claim-proof"}
+	mcpToolText(t, handler, evidenceOwner, "upload_implementer_evidence", evidenceArgs(claimUpload, map[string]any{
+		"index": 0, "content": base64.StdEncoding.EncodeToString(claimProof), "content_type": "image/png",
+	}))
+	mcpToolText(t, handler, evidenceOwner, "upload_implementer_evidence", evidenceArgs(claimUpload, map[string]any{
+		"finalize": map[string]any{"name": "claim-proof.png", "content_type": "image/png", "size_bytes": len(claimProof), "sha256": claimProofID},
+	}))
+	proofIDs := []string{proofID, claimProofID}
+	slices.Sort(proofIDs)
+
 	// Every case has its own bytes, so its content hash names it alone.
 	cases := []struct {
 		name        string
@@ -91,11 +107,11 @@ func TestReviewEvidenceSource(t *testing.T) {
 			content: testimage.GIF("evidence source: unsupported content type"), status: http.StatusBadRequest, errorText: "unsupported"},
 	}
 	caseNames := map[string]string{}
-	storedIDs := []string{proofID}
+	storedIDs := slices.Clone(proofIDs)
 	contextID := ""
 	for _, tc := range cases {
 		id := contentHash(tc.content)
-		if prior, repeated := caseNames[id]; repeated || id == proofID {
+		if prior, repeated := caseNames[id]; repeated || slices.Contains(proofIDs, id) {
 			t.Fatalf("case %q repeats the bytes of %q", tc.name, prior)
 		}
 		caseNames[id] = tc.name
@@ -144,18 +160,21 @@ func TestReviewEvidenceSource(t *testing.T) {
 
 	requireOnlyProof := func(read string, got []string) {
 		t.Helper()
-		if slices.Equal(got, []string{proofID}) {
+		got = slices.Sorted(slices.Values(got))
+		if slices.Equal(got, proofIDs) {
 			return
 		}
-		if !slices.Contains(got, proofID) {
-			t.Errorf("%s: missing the uploaded evidence %s", read, proofID)
+		for source, id := range map[string]string{"operator upload": proofID, "claim upload": claimProofID} {
+			if !slices.Contains(got, id) {
+				t.Errorf("%s: missing the %s %s", read, source, id)
+			}
 		}
 		for _, id := range got {
 			if name, ok := caseNames[id]; ok {
 				t.Errorf("%s: extra evidence %s from case %q", read, id, name)
 			}
 		}
-		t.Errorf("%s: evidence=%v, want exactly [%s]", read, got, proofID)
+		t.Errorf("%s: evidence=%v, want exactly %v", read, got, proofIDs)
 	}
 
 	var contract struct {
@@ -194,7 +213,8 @@ func TestReviewEvidenceSource(t *testing.T) {
 }
 
 // newReviewEvidenceServer seeds two tasks and one pending implement order, and
-// serves them behind a workspace registry with one member and one outsider.
+// serves them behind a workspace registry with an operator, an executor, and
+// one outsider.
 func newReviewEvidenceServer(t *testing.T, ctx context.Context) (store.Store, *dispatch.Dispatcher, http.Handler) {
 	t.Helper()
 	st := store.NewMemory()
@@ -225,13 +245,14 @@ func newReviewEvidenceServer(t *testing.T, ctx context.Context) (store.Store, *d
 
 	members := &membershipFixture{
 		workspaces: []core.Workspace{{ID: "demo", Name: "Demo"}},
-		roles:      map[string]map[string]core.WorkspaceRole{"owner": {"demo": core.WorkspaceRoleOperator}},
+		roles:      map[string]map[string]core.WorkspaceRole{"owner": {"demo": core.WorkspaceRoleOperator}, "executor": {"demo": core.WorkspaceRoleExecutor}},
 	}
 	server := NewServer(st)
 	server.Workspace = "demo"
 	server.Workspaces, server.Memberships = members, members
 	server.Credentials = staticCredentialVerifier{
 		evidenceOwner:    {ID: "owner-pat", OwnerUserID: "owner", Kind: core.CredentialUser},
+		evidenceExecutor: {ID: "executor-pat", OwnerUserID: "executor", Kind: core.CredentialUser},
 		evidenceOutsider: {ID: "outsider-pat", OwnerUserID: "outsider", Kind: core.CredentialUser},
 	}
 	server.WorkOrders = &workorder.Service{
@@ -254,6 +275,13 @@ func newReviewEvidenceServer(t *testing.T, ctx context.Context) (store.Store, *d
 		ReviewPRDescription:   func(context.Context, string, string) (string, error) { return "description", nil },
 	}
 	return st, dispatcher, server.Handler()
+}
+
+// evidenceArgs returns base with every entry of extra added.
+func evidenceArgs(base, extra map[string]any) map[string]any {
+	args := maps.Clone(base)
+	maps.Copy(args, extra)
+	return args
 }
 
 func contentHash(content []byte) string {

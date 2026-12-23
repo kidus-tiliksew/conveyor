@@ -67,6 +67,20 @@ func TestEventDeadlineNotice(t *testing.T) {
 			o.Stage, o.State, o.LastAttemptID = core.StageVerify, core.WorkOrderQueued, "attempt-1"
 		}), want: at},
 		{name: "superseded verification cancel without a stage is due at once", kind: "work_order.cancelled", payload: core.JSONPayload(map[string]any{"work_order_id": "o", "reason": "superseded verification head"}), want: at},
+		// An implement order that loses its claim is due at once, so the next
+		// fire deletes its evidence staging.
+		{name: "released implement order is due at once", kind: "work_order.released", payload: order(func(o *core.WorkOrder) {
+			o.State, o.LastAttemptID = core.WorkOrderQueued, "attempt-1"
+		}), want: at},
+		{name: "submitted implement order is due at once", kind: "work_order.updated", payload: order(func(o *core.WorkOrder) {
+			o.State, o.AttemptID = core.WorkOrderSubmitted, "attempt-1"
+		}), want: at},
+		{name: "a released review order raises nothing", kind: "work_order.released", payload: order(func(o *core.WorkOrder) {
+			o.Stage, o.State, o.LastAttemptID = core.StageReview, core.WorkOrderQueued, "attempt-1"
+		}), none: true},
+		{name: "a claimed implement order keeps its lease", kind: "work_order.claimed", payload: order(func(o *core.WorkOrder) {
+			o.State, o.AttemptID, o.LastAttemptID, o.LeaseExpiresAt, o.ExecutionDeadline = core.WorkOrderClaimed, "attempt-2", "attempt-1", lease, execution
+		}), want: lease},
 		{name: "a new verify order without an attempt raises nothing", kind: "work_order.created", payload: order(func(o *core.WorkOrder) { o.Stage, o.State = core.StageVerify, core.WorkOrderQueued }), none: true},
 		{name: "released implement order raises nothing for its stored queue deadline", kind: "work_order.released", payload: order(func(o *core.WorkOrder) { o.State = core.WorkOrderQueued }), none: true},
 		{name: "a payload naming only a queue deadline raises nothing", kind: "work_order.updated", payload: core.JSONPayload(map[string]any{"queue_deadline": queue}), none: true},

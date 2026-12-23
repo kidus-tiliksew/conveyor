@@ -155,6 +155,9 @@ func TestMemoryConformance(t *testing.T) {
 				store.CloseFeedbackReportForTest(t, st, ctx, reportID, at)
 			}, SeedFeedbackReportLink: func(t *testing.T, ctx context.Context, link store.FeedbackReportLink) {
 				store.SeedFeedbackReportLinkForTest(t, st, ctx, link)
+			}, ImplementerEvidenceRows: func(t *testing.T, _ context.Context) storetest.ImplementerEvidenceRows {
+				staging, blobs, links := store.ImplementerEvidenceRowsForTest(t, st, workspace)
+				return storetest.ImplementerEvidenceRows{Staging: staging, Blobs: blobs, Links: links}
 			}, DrainFeedbackReportReadCopies: func() uint64 {
 				return store.DrainFeedbackReportReadCopiesForTest(st)
 			}, LineageHTTP: func(*testing.T) http.Handler {
