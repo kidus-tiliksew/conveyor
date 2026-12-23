@@ -107,6 +107,87 @@ func TestKeyLocksIntegration(t *testing.T) {
 	}
 }
 
+// An assignment and a plan-state move each wait on the task-operation lock row
+// that another session holds, and commit after it ends
+// (component-task-lifecycle).
+func TestLifecycleRulesSingleStoreWaitIntegration(t *testing.T) {
+	for _, writer := range []struct {
+		name, act string
+		run       func(context.Context, *Store, string, string) error
+		check     func(core.Task, string) bool
+	}{
+		{"Assign", "assignment", func(ctx context.Context, st *Store, taskID, userID string) error {
+			_, err := taskops.New(st).SetAssignee(ctx, taskID, userID)
+			return err
+		}, func(task core.Task, userID string) bool {
+			return task.Assignee != nil && task.Assignee.UserID == userID && task.PlanState == core.PlanNotRequired
+		}},
+		{"Plan", "plan", func(ctx context.Context, st *Store, taskID, _ string) error {
+			needed := core.PlanNeeded
+			_, err := taskops.ExecuteSetupChange(ctx, st, taskID, func(lease taskops.TaskLease) (store.SetupChangeResult, error) {
+				return st.ChangeTaskPolicyCommand(ctx, lease, store.SetupChangeRequest{TaskID: taskID, RequestID: "plan-" + taskID, Reason: "the task needs a plan", Policy: &store.TaskPolicyChange{PlanState: &needed}})
+			})
+			return err
+		}, func(task core.Task, _ string) bool {
+			return task.Assignee == nil && task.PlanState == core.PlanNeeded && task.NextStage == core.StageSpec
+		}},
+	} {
+		t.Run(writer.name, func(t *testing.T) {
+			st := integrationStore(t)
+			workspaceID, taskID := "lifecycle-rules-wait", core.NewTaskID()
+			ctx, cancel := context.WithTimeout(store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), workspaceID), 30*time.Second)
+			t.Cleanup(cancel)
+			c := &lockOrderCase{T: t, ctx: ctx, cancel: cancel, st: st}
+			_, err := st.CreateWorkspace(ctx, workspaceID, workspaceID, &config.Config{Workspace: workspaceID, Repos: []config.Repo{{Name: "repo", URL: "https://example.test/repo.git", Base: "main"}}})
+			c.must("create the workspace", err)
+			user, err := st.ProvisionIdentityUser(ctx, "wait-"+taskID+"@example.test", "Waiting assignee")
+			c.must("provision the assignee", err)
+			grantor := store.WithCredential(ctx, core.AuthenticatedCredential{ID: "wait-grant", OwnerUserID: user.ID, Kind: core.CredentialUser, Scope: core.CredentialScopeOperator})
+			_, err = st.GrantWorkspaceRole(grantor, user.Email, workspaceID, core.WorkspaceRoleExecutor)
+			c.must("grant the assignee a role", err)
+			c.must("create the task", st.CreateTask(ctx, core.Task{ID: taskID, Workspace: workspaceID, Repo: "repo", BaseBranch: "main", Branch: "conveyor/task-" + taskID,
+				State: core.TaskQueued, NextStage: core.StageImplement, PlanState: core.PlanNotRequired, CreatedAt: time.Now().UTC()}))
+			before, err := st.GetTask(ctx, taskID)
+			c.must("read the task", err)
+			if before.State != core.TaskQueued || before.Assignee != nil || before.PlanState != core.PlanNotRequired {
+				t.Fatalf("fixture task=%+v", before)
+			}
+
+			// The lock row is committed first, so the writer waits on that row and
+			// not on the insert of a missing one.
+			key := "task-operation:" + workspaceID + ":" + taskID
+			c.must("commit the lock row", st.withTx(ctx, func(tx *sql.Tx) error { return lockKey(ctx, tx, key) }))
+			c.requireRows(1, "conveyor_locks", "`key`=?", lockRowKey(key))
+			holder, holderID := c.session()
+			c.must("hold the task-operation lock", lockKey(ctx, holder, key))
+			step := lockOrderStep{name: "task-operation lock", statement: []string{"SELECT `key` FROM conveyor_locks WHERE", lockRowKey(key), "FOR UPDATE"}}
+
+			call := c.start(writer.act, func(ctx context.Context, st *Store) error { return writer.run(ctx, st, taskID, user.ID) })
+			for call.session == 0 {
+				for _, wait := range c.waits("BLOCKING_ID", holderID) {
+					if wait.session != holderID && step.matches(wait.statement) {
+						call.session = wait.session
+					}
+				}
+				select {
+				case <-call.done:
+					t.Fatalf("%s missed lock row: it finished while session %d held the row, err=%v", writer.act, holderID, call.err)
+				case <-ctx.Done():
+					t.Fatalf("%s missed lock row: no wait on session %d: %v", writer.act, holderID, ctx.Err())
+				default:
+				}
+			}
+			c.must("release the task-operation lock", holder.Rollback())
+			c.must(writer.act+" after the lock was released", c.awaitDone(call))
+			after, err := st.GetTask(ctx, taskID)
+			c.must("read the task", err)
+			if !writer.check(after, user.ID) {
+				t.Fatalf("%s did not persist: task=%+v", writer.act, after)
+			}
+		})
+	}
+}
+
 // TestTaskSideEffectLockHoldsItsOwnConnectionIntegration proves one open
 // transaction on one connection holds a task's side-effect lock for the whole
 // callback, while store work on another task completes, and that the lock is
