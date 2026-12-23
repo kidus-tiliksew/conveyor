@@ -1084,6 +1084,10 @@ export interface TaskMapResponse {
   status_labels: Array<{ id: TaskMapStatus; label: string }>
   // `status` names the status whose icon and colour the group shows.
   legend_groups: Array<{ id: TaskMapLegendGroupId; label: string; status: TaskMapStatus | 'merged' | 'closed' }>
+  // Present only when the read includes finished tasks: how many the
+  // repository selection holds, and whether `tasks` leaves some of them out.
+  finished_task_count?: number
+  finished_tasks_omitted?: boolean
 }
 
 export interface TaskMapHiddenDependency {

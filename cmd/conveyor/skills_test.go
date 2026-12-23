@@ -401,7 +401,7 @@ func TestPlainEnglishGuidanceShipsPersonTextRules(t *testing.T) {
 			"- Write a statement with more than one rule as a numbered list. Put one rule in each item.",
 			"- **Requirement.** After the title, say what people get and why.",
 			"- **Component and feature design.** Give both designs a title and one or two sentences about their purpose.",
-			"- Rewrite confirmed documents in batches after the checks and guidance ship. Until its batch, keep the current shape. Add no detail that fails the content test. In a reference document, list each removed rule and its new home: code, a test or nowhere. Check removed rules for sign-in and permissions, merge, review and document confirmation. File a task to add a test for each one without a test (DEC-190).",
+			"- Rewrite confirmed documents in batches after the checks and guidance ship. Until its batch, keep the current shape. Add no detail that fails the content test. In a reference document, list each removed rule and its new home: code, a test or nowhere. Find the sensitive areas in that repository's own `AGENTS.md` or `docs/AGENTS.md`, and in the confirmed workspace decisions. File a task to add a test for each removed rule in those areas that has no test, even when its new home is nowhere (DEC-190).",
 			"| The reader: operator, user, human | you |",
 			"| Send work back: request changes, bounce, changes requested | ask for changes |",
 			"| Put stopped work back: redispatch, requeue, resume | recover |",

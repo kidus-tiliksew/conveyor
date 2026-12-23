@@ -254,6 +254,9 @@ waiting for a later merge decision.
 
 ## Body house style
 
+Write short, human-readable task descriptions: lead with what changes for
+people, keep prose brief and plain, and keep citations in dedicated sections.
+
 Structure that has survived contact with the agents:
 
 1. Open directly with one paragraph: what was observed or decided, with

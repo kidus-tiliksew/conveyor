@@ -237,6 +237,12 @@ type Fixture struct {
 	// closes first. The in-memory backend reports the wait through its own
 	// step and leaves it nil.
 	AwaitImplementerEvidenceWait func(t *testing.T, ctx context.Context, taskID string, done <-chan struct{})
+	// SetMapFinishedTimes stores when each named finished task of the bound
+	// workspace last changed, reads the times back, and fails on a difference.
+	// No public writer sets a row's time, so each durable test binary supplies
+	// it. The volatile backend derives the time from its ledger and leaves it
+	// nil. The TaskMapFinishedBound cases require it on a durable backend.
+	SetMapFinishedTimes func(t *testing.T, ctx context.Context, times map[string]time.Time)
 }
 
 // requireStoredTaskHoldSeed returns the fixture's historical hold seed or
@@ -321,6 +327,7 @@ func RunAll(t *testing.T, factory Factory) {
 	}
 	run("ListPages", func(t *testing.T) { runListPages(t, factory.fresh(t, nil)) })
 	run("CorpusWindow", func(t *testing.T) { runCorpusWindow(t, factory.fresh(t, nil)) })
+	run("DecisionCitationWindow", func(t *testing.T) { runDecisionCitationWindow(t, factory.fresh(t, nil)) })
 	run("NextAction", func(t *testing.T) {
 		x := factory.fresh(t, nil)
 		RunNextActionConformance(t, x.Backend, x.Context)
@@ -367,6 +374,7 @@ func RunAll(t *testing.T, factory Factory) {
 	run("MutationOutcomes", func(t *testing.T) { runMutationOutcomes(t, factory) })
 	run("StartOverSubscriptions", func(t *testing.T) { runStartOverSubscriptions(t, factory) })
 	run("TaskMap", func(t *testing.T) { RunTaskMapConformance(t, factory.fresh(t, taskMapRepos())) })
+	run("TaskMapFinishedBound", func(t *testing.T) { RunTaskMapFinishedBound(t, factory) })
 	run("TaskUpdatedRange", func(t *testing.T) { RunTaskUpdatedRangeConformance(t, factory.fresh(t, nil)) })
 	run("ActivityValidation", func(t *testing.T) { RunActivityValidationConformance(t, factory.fresh(t, nil)) })
 	run("DocumentationGate", func(t *testing.T) { runDocumentationGate(t, factory.fresh(t, nil)) })

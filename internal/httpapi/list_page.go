@@ -17,7 +17,7 @@ const (
 	defaultInboxPageLimit = 50
 	// defaultHistoryPageLimit is the default page of a task's jobs and events,
 	// of the suggested environments, and of the seven document lists.
-	defaultHistoryPageLimit = 100
+	defaultHistoryPageLimit = store.DefaultHistoryPageLimit
 )
 
 // listPage is one list route's parsed page parameters. Paged is false only for

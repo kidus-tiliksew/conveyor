@@ -15,11 +15,17 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/nextaction"
 )
 
+// DefaultHistoryPageLimit is the default page of a list whose rows grow with
+// workspace history, and the number of newest finished tasks the task map adds
+// on request (DEC-197).
+const DefaultHistoryPageLimit = 100
+
 // TaskMapQuery selects the task nodes of the workspace task map
 // (req-board-map AC-1.7, AC-3.1, AC-3.4; component-http-api). Repositories
-// narrows the returned nodes only. IncludeFinished returns every matching
-// task; otherwise the map returns the open tasks and the merged or closed
-// tasks those open tasks depend on.
+// narrows the returned nodes only. The map returns the open tasks and the
+// merged or closed tasks those open tasks depend on. IncludeFinished adds the
+// DefaultHistoryPageLimit newest finished tasks of the selection
+// (component-web-task-surfaces, How it works 3).
 type TaskMapQuery struct {
 	Repositories    []string
 	IncludeFinished bool
@@ -122,7 +128,10 @@ func taskMapHiddenDependencyLabel(state core.TaskState) string {
 }
 
 // TaskMap is one bounded map read. Tasks are the selected nodes ordered by
-// ID. HiddenDependencies are the direct dependencies of those nodes that are
+// ID. FinishedTaskCount counts every finished task of the repository
+// selection, and FinishedTasksOmitted reports that Tasks leaves some of them
+// out; both are set only when the query includes finished tasks.
+// HiddenDependencies are the direct dependencies of those nodes that are
 // not nodes themselves, once each and ordered by ID. OpenTasks are every open
 // task in the workspace, whatever the repository selection, so the shared
 // next-action dependency view can name dependents outside the selection
@@ -133,13 +142,16 @@ type TaskMap struct {
 	HiddenDependencies []TaskMapHiddenDependency
 	OpenTasks          []core.Task
 	Requirements       []TaskMapRequirement
+
+	FinishedTaskCount    int
+	FinishedTasksOmitted bool
 }
 
 // TaskMapAttachment is one active task/requirement serves attachment: the
 // latest requirement add/remove event for the pair is an add, and the
-// requirement has a confirmed version in the workspace. Backends read the
-// workspace's attachments in one set-based query; FoldTaskMapAttachments
-// derives both the per-task references and the aggregates from them.
+// requirement has a confirmed version in the workspace. The SQL backends read
+// the attachments of the returned nodes alone and count the workspace's
+// attachments in the database; the volatile backend folds them all.
 type TaskMapAttachment struct {
 	TaskID           string
 	TaskState        core.TaskState
@@ -147,14 +159,12 @@ type TaskMapAttachment struct {
 	RequirementTitle string
 }
 
-// FoldTaskMapAttachments returns each task's served requirements, ordered by
-// requirement ID, and the workspace aggregates ordered by requirement ID.
-// Duplicate attachment rows for one pair count once.
-func FoldTaskMapAttachments(attachments []TaskMapAttachment) (map[string][]TaskMapRequirementRef, []TaskMapRequirement) {
+// TaskMapReferences returns each task's served requirements ordered by
+// requirement ID. Duplicate attachment rows for one pair count once.
+func TaskMapReferences(attachments []TaskMapAttachment) map[string][]TaskMapRequirementRef {
 	type pair struct{ task, requirement string }
 	seen := map[pair]bool{}
 	byTask := map[string][]TaskMapRequirementRef{}
-	byRequirement := map[string]*TaskMapRequirement{}
 	for _, attachment := range attachments {
 		key := pair{attachment.TaskID, attachment.RequirementID}
 		if seen[key] {
@@ -162,6 +172,27 @@ func FoldTaskMapAttachments(attachments []TaskMapAttachment) (map[string][]TaskM
 		}
 		seen[key] = true
 		byTask[attachment.TaskID] = append(byTask[attachment.TaskID], TaskMapRequirementRef{ID: attachment.RequirementID, Title: attachment.RequirementTitle})
+	}
+	for _, refs := range byTask {
+		sort.Slice(refs, func(i, j int) bool { return refs[i].ID < refs[j].ID })
+	}
+	return byTask
+}
+
+// FoldTaskMapAttachments returns the served requirements of the named nodes
+// and the workspace aggregates over every attachment, whether or not its task
+// is a node. A closed task adds to no count and keeps its requirement listed.
+func FoldTaskMapAttachments(attachments []TaskMapAttachment, nodes []string) (map[string][]TaskMapRequirementRef, []TaskMapRequirement) {
+	isNode := make(map[string]bool, len(nodes))
+	for _, id := range nodes {
+		isNode[id] = true
+	}
+	var shown []TaskMapAttachment
+	byRequirement := map[string]*TaskMapRequirement{}
+	for _, attachment := range attachments {
+		if isNode[attachment.TaskID] {
+			shown = append(shown, attachment)
+		}
 		aggregate := byRequirement[attachment.RequirementID]
 		if aggregate == nil {
 			aggregate = &TaskMapRequirement{ID: attachment.RequirementID, Title: attachment.RequirementTitle}
@@ -173,66 +204,60 @@ func FoldTaskMapAttachments(attachments []TaskMapAttachment) (map[string][]TaskM
 		case !core.TaskTerminal(attachment.TaskState):
 			aggregate.OpenTaskCount++
 		}
-		aggregate.TotalTaskCount = aggregate.OpenTaskCount + aggregate.MergedTaskCount
-	}
-	for id := range byTask {
-		refs := byTask[id]
-		sort.Slice(refs, func(i, j int) bool { return refs[i].ID < refs[j].ID })
 	}
 	requirements := make([]TaskMapRequirement, 0, len(byRequirement))
 	for _, aggregate := range byRequirement {
 		requirements = append(requirements, *aggregate)
 	}
-	sort.Slice(requirements, func(i, j int) bool { return requirements[i].ID < requirements[j].ID })
-	return byTask, requirements
+	return TaskMapReferences(shown), requirements
 }
 
-// TaskMapSelects reports whether a loaded task is a returned map node. A
-// finished task enters the default scope only when an open task inside the
-// repository selection depends on it.
-func TaskMapSelects(query TaskMapQuery, task core.Task, dependedOnByOpen bool) bool {
-	if len(query.Repositories) > 0 && !slices.Contains(query.Repositories, task.Repo) {
-		return false
-	}
-	return query.IncludeFinished || !core.TaskTerminal(task.State) || dependedOnByOpen
+// taskMapSelectsRepository reports whether the query's repository selection
+// holds repo. An empty selection holds every repository.
+func taskMapSelectsRepository(query TaskMapQuery, repo string) bool {
+	return len(query.Repositories) == 0 || slices.Contains(query.Repositories, repo)
 }
 
-// AssembleTaskMap partitions loaded rows into the map read. Loaded holds
-// every open workspace task plus any finished candidate; edges maps each
-// loaded task to its dependency IDs, and targets holds the head of each
-// dependency found in the bound workspace. A returned task's dependency that
-// is neither returned nor in targets fails the whole read, because the map
-// has no title or state to show for it (component-web-task-surfaces rule 3).
-func AssembleTaskMap(query TaskMapQuery, loaded []core.Task, edges map[string][]string, targets map[string]TaskHead, attachments []TaskMapAttachment) (TaskMap, error) {
-	served, requirements := FoldTaskMapAttachments(attachments)
-	finishedDependency := map[string]bool{}
-	result := TaskMap{Tasks: []TaskMapTask{}, HiddenDependencies: []TaskMapHiddenDependency{}, OpenTasks: []core.Task{}, Requirements: requirements}
+// TaskMapNodeIDs returns the IDs of the loaded tasks that are map nodes. A
+// backend loads every open workspace task and only the finished tasks it
+// selected, so the repository selection still narrows the open ones.
+func TaskMapNodeIDs(query TaskMapQuery, loaded []core.Task) []string {
+	ids := make([]string, 0, len(loaded))
 	for _, task := range loaded {
-		if core.TaskTerminal(task.State) {
-			continue
-		}
-		result.OpenTasks = append(result.OpenTasks, task)
-		if len(query.Repositories) > 0 && !slices.Contains(query.Repositories, task.Repo) {
-			continue
-		}
-		for _, dependency := range edges[task.ID] {
-			finishedDependency[dependency] = true
+		if core.TaskTerminal(task.State) || taskMapSelectsRepository(query, task.Repo) {
+			ids = append(ids, task.ID)
 		}
 	}
+	return ids
+}
+
+// AssembleTaskMap builds the map read from what a backend selected. Loaded
+// holds every open workspace task and exactly the finished tasks the map
+// returns; edges maps each loaded task to its dependency IDs, targets holds
+// the head of each dependency found in the bound workspace, served holds each
+// node's requirements, and requirements the workspace aggregates. A returned
+// task's dependency that is neither returned nor in targets fails the whole
+// read, because the map has no title or state to show for it
+// (component-web-task-surfaces rule 3).
+func AssembleTaskMap(query TaskMapQuery, loaded []core.Task, edges map[string][]string, targets map[string]TaskHead, served map[string][]TaskMapRequirementRef, requirements []TaskMapRequirement) (TaskMap, error) {
+	result := TaskMap{Tasks: []TaskMapTask{}, HiddenDependencies: []TaskMapHiddenDependency{}, OpenTasks: []core.Task{}, Requirements: append([]TaskMapRequirement{}, requirements...)}
+	// Each node or hidden dependency is carried once, however many edges
+	// name it.
+	carried := make(map[string]bool, len(loaded))
+	for _, id := range TaskMapNodeIDs(query, loaded) {
+		carried[id] = true
+	}
 	for _, task := range loaded {
-		if !TaskMapSelects(query, task, finishedDependency[task.ID]) {
+		if !core.TaskTerminal(task.State) {
+			result.OpenTasks = append(result.OpenTasks, task)
+		}
+		if !carried[task.ID] {
 			continue
 		}
 		dependsOn := append([]string{}, edges[task.ID]...)
 		sort.Strings(dependsOn)
 		refs := append([]TaskMapRequirementRef{}, served[task.ID]...)
 		result.Tasks = append(result.Tasks, TaskMapTask{Task: task, DependsOn: dependsOn, Requirements: refs})
-	}
-	// Each node or hidden dependency is carried once, however many edges
-	// name it.
-	carried := make(map[string]bool, len(result.Tasks))
-	for _, node := range result.Tasks {
-		carried[node.Task.ID] = true
 	}
 	for _, node := range result.Tasks {
 		for _, id := range node.DependsOn {
@@ -247,36 +272,64 @@ func AssembleTaskMap(query TaskMapQuery, loaded []core.Task, edges map[string][]
 			result.HiddenDependencies = append(result.HiddenDependencies, TaskMapHiddenDependency{ID: id, Title: target.Title, State: target.State, Label: taskMapHiddenDependencyLabel(target.State)})
 		}
 	}
+	for i := range result.Requirements {
+		result.Requirements[i].TotalTaskCount = result.Requirements[i].OpenTaskCount + result.Requirements[i].MergedTaskCount
+	}
 	sort.Slice(result.Tasks, func(i, j int) bool { return result.Tasks[i].Task.ID < result.Tasks[j].Task.ID })
 	sort.Slice(result.HiddenDependencies, func(i, j int) bool {
 		return result.HiddenDependencies[i].ID < result.HiddenDependencies[j].ID
 	})
 	sort.Slice(result.OpenTasks, func(i, j int) bool { return result.OpenTasks[i].ID < result.OpenTasks[j].ID })
+	sort.Slice(result.Requirements, func(i, j int) bool { return result.Requirements[i].ID < result.Requirements[j].ID })
 	return result, nil
 }
 
-// ListTaskMap reads the volatile store's map under one lock. It follows the
-// same fold as the SQL backends: the latest requirement add/remove event per
-// task and requirement, then a confirmed requirement in the workspace.
+// CountTaskMapFinished sets a map's finished count and its omitted flag from
+// the number of finished tasks a backend counted in the repository selection.
+// The count is a later statement than the task rows, so a task that left the
+// finished states in between can make it smaller than the nodes shown. The
+// map then states the shown number, and the read does not fail.
+func CountTaskMapFinished(result TaskMap, count int) TaskMap {
+	shown := 0
+	for _, node := range result.Tasks {
+		if core.TaskTerminal(node.Task.State) {
+			shown++
+		}
+	}
+	result.FinishedTaskCount = max(count, shown)
+	result.FinishedTasksOmitted = result.FinishedTaskCount > shown
+	return result
+}
+
+// ListTaskMap reads the volatile store's map under one lock. It selects the
+// tasks the SQL backends select: every open task, the finished tasks of the
+// repository selection that selected open tasks depend on, and on request the
+// newest finished tasks of the selection. It follows the same attachment fold:
+// the latest requirement add/remove event per task and requirement, then a
+// confirmed requirement in the workspace.
 func (m *memory) ListTaskMap(ctx context.Context, query TaskMapQuery) (TaskMap, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	workspace := workspaceOrDefault(ctx, "")
-	var loaded []core.Task
-	edges := map[string][]string{}
-	targets := map[string]TaskHead{}
+	needed := map[string]bool{}
+	var finished []core.Task
 	var attachments []TaskMapAttachment
+	selected := map[string]bool{}
 	for _, task := range m.tasks {
 		if task.Workspace != workspace {
 			continue
 		}
-		targets[task.ID] = TaskHead{ID: task.ID, Title: task.Title, State: task.State}
-		task.Body = ""
-		task.Dependencies, task.BlockingTaskIDs, task.Children = nil, nil, nil
-		task.Assignee = m.hydrateAssigneeLocked(task.Workspace, task.Assignee)
-		loaded = append(loaded, task)
-		for dependency := range m.dependencies[task.ID] {
-			edges[task.ID] = append(edges[task.ID], dependency)
+		inScope := taskMapSelectsRepository(query, task.Repo)
+		switch {
+		case !core.TaskTerminal(task.State):
+			selected[task.ID] = true
+			if inScope {
+				for dependency := range m.dependencies[task.ID] {
+					needed[dependency] = true
+				}
+			}
+		case inScope:
+			finished = append(finished, task)
 		}
 		requirements, _ := ActiveTaskContextReferences(m.sortedEventsLocked(task.ID))
 		for id := range requirements {
@@ -287,7 +340,71 @@ func (m *memory) ListTaskMap(ctx context.Context, query TaskMapQuery) (TaskMap, 
 			attachments = append(attachments, TaskMapAttachment{TaskID: task.ID, TaskState: task.State, RequirementID: id, RequirementTitle: requirement.Title})
 		}
 	}
-	return AssembleTaskMap(query, loaded, edges, targets, attachments)
+	for _, task := range finished {
+		if needed[task.ID] {
+			selected[task.ID] = true
+		}
+	}
+	if query.IncludeFinished {
+		at := make(map[string]time.Time, len(finished))
+		for _, task := range finished {
+			at[task.ID] = m.taskFinishedAtLocked(task)
+		}
+		sort.Slice(finished, func(i, j int) bool {
+			if a, b := at[finished[i].ID], at[finished[j].ID]; !a.Equal(b) {
+				return a.After(b)
+			}
+			return finished[i].ID < finished[j].ID
+		})
+		for _, task := range finished[:min(len(finished), DefaultHistoryPageLimit)] {
+			selected[task.ID] = true
+		}
+	}
+	loaded := make([]core.Task, 0, len(selected))
+	edges := map[string][]string{}
+	targets := map[string]TaskHead{}
+	for id := range selected {
+		task := m.tasks[id]
+		task.Body = ""
+		task.Dependencies, task.BlockingTaskIDs, task.Children = nil, nil, nil
+		task.Assignee = m.hydrateAssigneeLocked(task.Workspace, task.Assignee)
+		loaded = append(loaded, task)
+		for dependency := range m.dependencies[id] {
+			edges[id] = append(edges[id], dependency)
+			if target, ok := m.tasks[dependency]; ok && target.Workspace == workspace {
+				targets[dependency] = TaskHead{ID: target.ID, Title: target.Title, State: target.State}
+			}
+		}
+	}
+	served, requirements := FoldTaskMapAttachments(attachments, TaskMapNodeIDs(query, loaded))
+	result, err := AssembleTaskMap(query, loaded, edges, targets, served, requirements)
+	if err != nil || !query.IncludeFinished {
+		return result, err
+	}
+	return CountTaskMapFinished(result, len(finished)), nil
+}
+
+// taskFinishedAtLocked is the time of a finished task's latest move into its
+// current state, and its creation time when it was created finished. It is cut
+// to microseconds, the precision the SQL backends store.
+func (m *memory) taskFinishedAtLocked(task core.Task) time.Time {
+	var at time.Time
+	for _, event := range m.events[task.ID] {
+		if event.Kind != "task.state_changed" || !event.At.After(at) {
+			continue
+		}
+		var move struct {
+			From core.TaskState `json:"from"`
+			To   core.TaskState `json:"to"`
+		}
+		if json.Unmarshal(event.Payload, &move) == nil && move.To == task.State && move.From != move.To {
+			at = event.At
+		}
+	}
+	if at.IsZero() {
+		at = task.CreatedAt
+	}
+	return at.Truncate(time.Microsecond)
 }
 
 func (m *memory) sortedEventsLocked(taskID string) []core.Event {
