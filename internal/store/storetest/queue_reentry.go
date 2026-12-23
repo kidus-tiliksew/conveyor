@@ -34,6 +34,14 @@ type queueCase struct {
 	base   time.Time
 }
 
+type queuePlace int
+
+const (
+	queueOwnWorkspace queuePlace = iota
+	queueFixtureWorkspace
+	queueFreshFixture
+)
+
 // runQueueReentry proves on every backend that the live queue reads sort by
 // queue entry, then ID (DEC-247), that only a requeue after a claim moves an
 // order back, and that a preempted, rerouted, unblocked, or never-claimed
@@ -43,35 +51,37 @@ func runQueueReentry(t *testing.T, factory Factory) {
 	shared := factory.fresh(t, nil)
 	for i, row := range []struct {
 		name string
-		// fresh rows need a backend of their own: a fixture hook that seeds
-		// stored rows writes only to the fixture's workspace, and the memory
-		// ListWorkOrders returns every workspace's orders.
-		fresh bool
+		// place is where the row's orders live. A hook that seeds stored rows
+		// writes only to a fixture's own workspace, so the first such row uses
+		// the shared fixture's workspace and the second a fresh fixture. Every
+		// other row gets a workspace of its own on the shared backend.
+		place queuePlace
 		run   func(*testing.T, *queueCase)
 	}{
-		{"Live", false, queueLive},
-		{"Release", false, queueRelease},
-		{"Projected", false, queueProjected},
-		{"Persisted", false, queuePersisted},
-		{"Answered", false, queueAnswered},
-		{"Stale", true, queueStale},
-		{"Redispatch", true, queueRedispatch},
-		{"Reroute", false, queueReroute},
-		{"Merge", false, queueMerge},
-		{"Preempt", false, queuePreempt},
-		{"Recovered/TimedOut", false, queueRecoveredTimeout},
-		{"Recovered/SpentRetries", false, queueRecoveredRetries},
-		{"Pages", false, queuePages},
-		{"Candidates", false, queueCandidates},
-		{"Ties", false, queueTies},
-		{"Batches", false, func(t *testing.T, q *queueCase) { queueBatches(t, q, factory.ListPage) }},
-		{"History", true, queueHistory},
+		{"Live", queueOwnWorkspace, queueLive},
+		{"Release", queueOwnWorkspace, queueRelease},
+		{"Projected", queueOwnWorkspace, queueProjected},
+		{"Persisted", queueOwnWorkspace, queuePersisted},
+		{"Answered", queueOwnWorkspace, queueAnswered},
+		{"Stale", queueFixtureWorkspace, queueStale},
+		{"Redispatch", queueFreshFixture, queueRedispatch},
+		{"Reroute", queueOwnWorkspace, queueReroute},
+		{"Merge", queueOwnWorkspace, queueMerge},
+		{"Preempt", queueOwnWorkspace, queuePreempt},
+		{"Recovered/TimedOut", queueOwnWorkspace, queueRecoveredTimeout},
+		{"Recovered/SpentRetries", queueOwnWorkspace, queueRecoveredRetries},
+		{"Pages", queueOwnWorkspace, queuePages},
+		{"Candidates", queueOwnWorkspace, queueCandidates},
+		{"Ties", queueOwnWorkspace, queueTies},
+		{"Batches", queueOwnWorkspace, func(t *testing.T, q *queueCase) { queueBatches(t, q, factory.ListPage) }},
+		{"History", queueOwnWorkspace, queueHistory},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			x := shared
-			if row.fresh {
+			switch row.place {
+			case queueFreshFixture:
 				x = factory.fresh(t, nil)
-			} else {
+			case queueOwnWorkspace:
 				cfg := *shared.Config
 				cfg.Workspace = fmt.Sprintf("%s-queue-%d", shared.Workspace, i)
 				x.Workspace, x.Config = cfg.Workspace, &cfg
@@ -210,8 +220,8 @@ func (q *queueCase) claim(t *testing.T, order core.WorkOrder, claimant string, l
 	return claimed
 }
 
-// recover drives the scheduling tick at at and the due tick, and returns the
-// due time, which is the time the recovered order entered the queue.
+// recover drives the scheduling tick at at, which moves nothing, then the due
+// tick. It returns the due time.
 func (q *queueCase) recover(t *testing.T, order core.WorkOrder, at time.Time) time.Time {
 	t.Helper()
 	before := storedOrder(t, q.Fixture, order)
@@ -228,10 +238,16 @@ func (q *queueCase) recover(t *testing.T, order core.WorkOrder, at time.Time) ti
 	if recovered.State != core.WorkOrderQueued || recovered.RetrySuppressed || recovered.LastAttemptOutcome != "" || recovered.AutomaticRecoveryCount != 1 {
 		t.Fatalf("due tick stored %+v, want %s recovered once", recovered, q.labels[order.ID])
 	}
-	if !recovered.QueueEnteredAt.Equal(due) {
-		t.Fatalf("recovered entry of %s = %s, want the due tick %s", q.labels[order.ID], recovered.QueueEnteredAt, due)
-	}
 	return due
+}
+
+// requireRecoveredEntry requires the stored entry of a recovered order to be
+// the tick that recovered it.
+func (q *queueCase) requireRecoveredEntry(t *testing.T, order core.WorkOrder, due time.Time) {
+	t.Helper()
+	if stored := storedOrder(t, q.Fixture, order); !stored.QueueEnteredAt.Equal(due) {
+		t.Fatalf("recovered entry of %s = %s, want the due tick %s", q.labels[order.ID], stored.QueueEnteredAt, due)
+	}
 }
 
 func queueLive(t *testing.T, q *queueCase) {
@@ -258,6 +274,7 @@ func queueRelease(t *testing.T, q *queueCase) {
 	if !due.After(released.QueueEnteredAt) {
 		t.Fatalf("due tick %s is not after the release %s", due, released.QueueEnteredAt)
 	}
+	q.requireRecoveredEntry(t, a, due)
 	q.requireQueue(t, "after the recovery", "B C A")
 }
 
@@ -468,17 +485,10 @@ func queueRecoveredTimeout(t *testing.T, q *queueCase) {
 		t.Fatalf("timeout stored %+v, want attempt %s timed out", stored, claimed.AttemptID)
 	}
 	q.requireQueue(t, "a timed-out order waits for its recovery in place", "A B C")
-	due := storedOrder(t, q.Fixture, a).NextAutomaticRecoveryAt
-	if due.IsZero() {
-		due = q.recover(t, a, at.Add(time.Second))
-	} else if acted := tickTask(t, q.Fixture, a.TaskID, due); acted != 1 {
-		t.Fatalf("due tick acted %d times, want 1", acted)
-	}
+	due := q.recover(t, a, at.Add(time.Second))
 	q.requireEvent(t, "due tick", a, "work_order.recovered", 1)
 	q.requireQueue(t, "after the recovery", "B C A")
-	if stored := storedOrder(t, q.Fixture, a); stored.State != core.WorkOrderQueued || !stored.QueueEnteredAt.Equal(due) {
-		t.Fatalf("recovered order = %s entered %s, want queued at the due tick %s", stored.State, stored.QueueEnteredAt, due)
-	}
+	q.requireRecoveredEntry(t, a, due)
 }
 
 func queueRecoveredRetries(t *testing.T, q *queueCase) {
@@ -495,8 +505,9 @@ func queueRecoveredRetries(t *testing.T, q *queueCase) {
 	if stored := storedOrder(t, q.Fixture, a); stored.RetrySuppressionReason != core.AttemptRetriesExhaustedReason {
 		t.Fatalf("suppression reason = %q, want %q", stored.RetrySuppressionReason, core.AttemptRetriesExhaustedReason)
 	}
-	q.recover(t, a, time.Now().UTC().Add(time.Minute).Truncate(time.Second))
+	due := q.recover(t, a, time.Now().UTC().Add(time.Minute).Truncate(time.Second))
 	q.requireQueue(t, "after the recovery", "B C A")
+	q.requireRecoveredEntry(t, a, due)
 }
 
 // divergent seeds five orders whose creation order A B C D E is the reverse of
@@ -659,6 +670,8 @@ func queueHistory(t *testing.T, q *queueCase) {
 	q.requireQueue(t, "live reads", "B C A")
 	all, err := q.Backend.ListWorkOrders(q.Context)
 	requireOK(t, err)
+	// The memory read returns the orders of every workspace.
+	all = ordersOfTasks(all, a.TaskID, b.TaskID, c.TaskID)
 	if got := q.names(all); got != "A B C" {
 		t.Fatalf("ListWorkOrders = %q, want creation order %q", got, "A B C")
 	}
