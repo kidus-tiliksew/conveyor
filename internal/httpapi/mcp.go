@@ -306,6 +306,9 @@ func (s *Server) callMCPTool(r *http.Request, name string, args map[string]any) 
 		// policy inputs are therefore type-checked here, before any lookup
 		// (component-task-lifecycle invariant 16; req-intake-and-triage AC-4.2).
 		if err := createTaskPolicyArgError(args); err != nil {
+			if err.Code == "" {
+				return nil, err
+			}
 			return nil, fmt.Errorf("%s: %s", err.Code, err.Message)
 		}
 		for _, field := range []string{"setup", "setup_contract", "policy_contract", "execution_settings", "routing", "harness", "model", "effort", "argv"} {
@@ -734,6 +737,14 @@ func (s *Server) callMCPTool(r *http.Request, name string, args map[string]any) 
 // a refused request has no side effect even when its key names a task
 // (component-task-lifecycle invariant 16; req-intake-and-triage AC-4.2).
 func createTaskPolicyArgError(args map[string]any) *taskCreateError {
+	// The retired mode field is refused whatever its value or letter case, null
+	// included, with the message REST answers (req-intake-and-triage REQ-1;
+	// component-task-lifecycle).
+	for name := range args {
+		if strings.EqualFold(name, "mode") {
+			return &taskCreateError{Status: http.StatusBadRequest, Message: "mode is retired and must not be supplied"}
+		}
+	}
 	// MCP never records a plan approval: any plan_approved argument, null
 	// included, is refused for every caller (component-mcp-protocol
 	// invariant 38; req-task-plan-state AC-2.4; DEC-125(6)).
