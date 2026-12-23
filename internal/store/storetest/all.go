@@ -328,6 +328,7 @@ func RunAll(t *testing.T, factory Factory) {
 	run("ListPages", func(t *testing.T) { runListPages(t, factory.fresh(t, nil)) })
 	run("CorpusWindow", func(t *testing.T) { runCorpusWindow(t, factory.fresh(t, nil)) })
 	run("PlanningHistoryWindows", func(t *testing.T) { runPlanningHistoryWindows(t, factory.fresh(t, nil)) })
+	run("DecisionCitationWindow", func(t *testing.T) { runDecisionCitationWindow(t, factory.fresh(t, nil)) })
 	run("NextAction", func(t *testing.T) {
 		x := factory.fresh(t, nil)
 		RunNextActionConformance(t, x.Backend, x.Context)
