@@ -2647,7 +2647,7 @@ func TestTaskEventPageCLI(t *testing.T) {
 		t.Helper()
 		stdout, stderr, err := runTaskSplit(append([]string{"events", "task/1 a"}, flags...)...)
 		if got := server.take(); !slices.Equal(got, []string{wantRequest}) {
-			t.Fatalf("%q sent %q, want %q", flags, got, wantRequest)
+			t.Errorf("%q sent %q, want %q", flags, got, wantRequest)
 		}
 		if err != nil {
 			t.Fatalf("%q: %v", flags, err)
