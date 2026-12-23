@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/flate"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -776,8 +777,11 @@ func runOAuthTokenRevocation(t *testing.T, c *oauthCase) {
 // 36; component-persistence invariant 41).
 func runOAuthSecretFree(t *testing.T, c *oauthCase) {
 	client := c.client(t, "Secret Client")
-	pair := c.grant(t, c.owner.ID, client.ID, client.Name)
-	_, err := c.refresh(c.ctx, pair)
+	code, codeValue := c.code(t, c.owner.ID, client.ID, client.Name)
+	pair, err := c.st.ExchangeOAuthAuthorizationCode(c.ctx, oauthExchange(codeValue, client.ID))
+	requireOK(t, err)
+	c.remember(pair)
+	_, err = c.refresh(c.ctx, pair)
 	requireOK(t, err)
 	_, err = c.refresh(c.ctx, pair)
 	requireOAuthError(t, err, store.ErrOAuthRefreshTokenReused, "replay")
@@ -879,12 +883,28 @@ func runOAuthSecretFree(t *testing.T, c *oauthCase) {
 
 	// Each issued wire value is cv_<row id>_<secret>, and the row ID is
 	// <kind>_<16 characters>, so every stored row maps to the digest of the
-	// one value issued for it.
+	// one value issued for it. The test computes SHA-256 itself, so a changed
+	// production digest cannot agree with it (DEC-228(4)).
 	digests := map[string]string{}
 	for _, value := range c.issuedValues() {
 		if len(value) > len("cv_oat_")+16 {
-			digests[value[len("cv_"):len("cv_oat_")+16]] = string(core.OAuthCredentialDigest(value))
+			sum := sha256.Sum256([]byte(value))
+			digests[value[len("cv_"):len("cv_oat_")+16]] = string(sum[:])
 		}
+	}
+	kindNames := map[string]string{string(core.OAuthCredentialCode): "code", string(core.OAuthCredentialAccess): "access", string(core.OAuthCredentialRefresh): "refresh"}
+	// The first flow's code, access token, and refresh token each have
+	// exactly one stored row, found by table, ID, and digest.
+	targets := []struct {
+		kind    string
+		table   OAuthTable
+		id      string
+		value   string
+		matches int
+	}{
+		{kind: "code", table: OAuthAuthorizationCodesTable, id: code.ID, value: codeValue},
+		{kind: "access", table: OAuthTokensTable, id: pair.AccessTokenID, value: pair.AccessToken},
+		{kind: "refresh", table: OAuthTokensTable, id: pair.RefreshTokenID, value: pair.RefreshToken},
 	}
 	stored := map[OAuthTable]int{}
 	for _, row := range c.hooks.rows(t, c.ctx) {
@@ -892,7 +912,14 @@ func runOAuthSecretFree(t *testing.T, c *oauthCase) {
 		switch row.Table {
 		case OAuthAuthorizationCodesTable, OAuthTokensTable:
 			if want, ok := digests[row.ID]; len(row.Digest) != 32 || !ok || string(row.Digest) != want {
-				t.Fatalf("%s row %s stores %d bytes that are not the SHA-256 of the value issued for that row", row.Table, row.ID, len(row.Digest))
+				prefix, _, _ := strings.Cut(row.ID, "_")
+				t.Fatalf("%s row: not SHA-256 of issued value (%s row %s stores %d bytes)", kindNames[prefix], row.Table, row.ID, len(row.Digest))
+			}
+			for i := range targets {
+				sum := sha256.Sum256([]byte(targets[i].value))
+				if row.Table == targets[i].table && row.ID == targets[i].id && bytes.Equal(row.Digest, sum[:]) {
+					targets[i].matches++
+				}
 			}
 		default:
 			if len(row.Digest) != 0 {
@@ -902,6 +929,11 @@ func runOAuthSecretFree(t *testing.T, c *oauthCase) {
 		requireSecretFree(t, c, string(row.Table)+" row "+row.ID, row.Text)
 		if holdsLeak(row.Text) {
 			t.Fatalf("%s row %s stores secret-shaped client metadata", row.Table, row.ID)
+		}
+	}
+	for _, target := range targets {
+		if target.matches != 1 {
+			t.Fatalf("%s row: %d stored rows match the issued value, want exactly 1", target.kind, target.matches)
 		}
 	}
 	if stored[OAuthClientsTable] != 1 || stored[OAuthAuthorizationCodesTable] != 3 || stored[OAuthGrantsTable] != 2 || stored[OAuthTokensTable] != 6 {
