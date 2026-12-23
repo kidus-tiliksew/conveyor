@@ -35,6 +35,7 @@ Available tools and representative arguments:
 - `list_system_designs {}`
 - `read_system_design {"document_id":"design-runtime"}` exposes only the current confirmed body
 - `list_decisions {}` to inspect confirmed and superseded decision summaries before choosing a supersession target
+- `read_decision {"decision_id":"DEC-190"}` reads one confirmed or superseded decision in full: its statement, context and rejected alternatives
 - `draft_system_design {"document_id":"","title":"Runtime architecture","category":"Architecture","content":"# Runtime architecture\n\n```conveyor:governs\n- repo: conveyor\n  paths:\n    - internal/dispatch/**\n```"}`
 - `revise_system_design {"document_id":"design-runtime","title":"Runtime architecture","category":"Architecture","content":"# Runtime architecture\n\n```conveyor:governs\n- repo: conveyor\n  paths:\n    - internal/dispatch/**\n```"}`
 - `finalize_system_design {"document_id":"design-runtime","title":"Runtime architecture","category":"Architecture","content":"# Runtime architecture\n\n```conveyor:governs\n- repo: conveyor\n  paths:\n    - internal/dispatch/**\n```"}`
