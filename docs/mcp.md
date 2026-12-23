@@ -1086,7 +1086,8 @@ A refusal has a stable code:
 | `evidence_submitted`, `evidence_released`, `evidence_lease`, `evidence_deadline`, `evidence_session` | The claim ended, or another session holds it. |
 | `evidence_type`, `evidence_limit`, `evidence_total`, `evidence_media` | The file type, its size, or its bytes are not allowed. |
 | `evidence_base64`, `evidence_chunk`, `evidence_count`, `evidence_order`, `evidence_conflict`, `evidence_overrun` | The chunk is not valid, or it does not follow the last one. |
-| `evidence_missing`, `evidence_size`, `evidence_hash`, `evidence_target`, `evidence_replay` | The final request does not match the upload. |
+| `evidence_size`, `evidence_hash` | The final request does not match the upload. |
+| `evidence_missing`, `evidence_target`, `evidence_replay` | The chunk or the final request does not fit the unfinished upload: a chunk is missing, the `upload_id` is not the current one, or that upload already finished. |
 | `evidence_input` | The call is not one chunk or one final request. |
 
 ## Telemetry
