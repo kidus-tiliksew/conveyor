@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
@@ -4559,5 +4560,380 @@ func TestProgressRefusesWhenSecretsCannotBeRead(t *testing.T) {
 	retried, err := service.Progress(ctx, order, "implementer", "first report")
 	if err != nil || retried.Progress != "first report" {
 		t.Fatalf("retry progress=%q err=%v", retried.Progress, err)
+	}
+}
+
+// usageSecretProbe is a secret source that counts its reads. The redactor
+// caches only sources that are pointers, so this value-receiver source is read
+// again at every resolution, and a duplicate one shows in the count.
+type usageSecretProbe struct {
+	values []string
+	err    error
+	reads  *int
+}
+
+func (p usageSecretProbe) ListGitHubAppKeysForRedaction(context.Context) ([]string, error) {
+	*p.reads++
+	return p.values, p.err
+}
+
+// usageReportSnapshot is everything a usage report can write. text is the JSON
+// of the three records, so a later write through a shared pointer shows too.
+type usageReportSnapshot struct {
+	order  core.WorkOrder
+	job    core.Job
+	events []core.Event
+	text   string
+}
+
+func readUsageReportSnapshot(ctx context.Context, t *testing.T, st store.Store, claimed core.WorkOrder) usageReportSnapshot {
+	t.Helper()
+	order, err := st.GetWorkOrder(ctx, claimed.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job, ok, err := st.GetLatestJob(ctx, claimed.TaskID)
+	if err != nil || !ok || job.ID != claimed.JobID {
+		t.Fatalf("job=%q ok=%t err=%v, want the order's job %q", job.ID, ok, err, claimed.JobID)
+	}
+	events, err := st.ListEvents(ctx, claimed.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return usageReportSnapshot{order: order, job: job, events: events, text: usageRecordText(t, order, job, events)}
+}
+
+func (s usageReportSnapshot) usageEvents() []core.Event {
+	reported := []core.Event{}
+	for _, event := range s.events {
+		if event.Kind == "work_order.usage_reported" {
+			reported = append(reported, event)
+		}
+	}
+	return reported
+}
+
+func usageRecordText(t *testing.T, records ...any) string {
+	t.Helper()
+	text, err := json.Marshal(records)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(text)
+}
+
+// TestUsageReportRedactsBeforeStorage reports usage with secrets in the model
+// name and the rate-limit status, and reads every record the report reaches.
+func TestUsageReportRedactsBeforeStorage(t *testing.T) {
+	t.Parallel()
+	const (
+		known       = "kV7-usage-app-key-fixture"
+		short       = "Q7zx"
+		tail        = "Z9mqT4vLw8RbN2yK"
+		placeholder = "[REDACTED:exact]"
+	)
+	unregistered := "ghp_" + "abcdefghijklmnopqrstuvwx"
+	for _, tc := range []struct {
+		name                   string
+		secrets, fragments     []string
+		model, wantModel       string
+		status, wantStatus     string
+		inputRunes, inputBytes int
+		removed                core.RedactionStats
+	}{
+		{
+			name: "model", secrets: []string{known}, fragments: []string{known, "kV7-", "app-key-fixture"},
+			model: "before <" + known + "> after", wantModel: "before <" + placeholder + "> after",
+			removed: core.RedactionStats{Exact: 1},
+		},
+		{
+			name: "status", secrets: []string{known}, fragments: []string{known, "kV7-", "app-key-fixture"},
+			status: "before <" + known + "> after", wantStatus: "before <" + placeholder + "> after",
+			removed: core.RedactionStats{Exact: 1},
+		},
+		{
+			name: "both", secrets: []string{known}, fragments: []string{known, "kV7-", "app-key-fixture", unregistered, "ghp_", "abcdefgh"},
+			model: "model <" + known + "> end", wantModel: "model <" + placeholder + "> end",
+			status: "status <" + known + "> and " + unregistered + " end", wantStatus: "status <" + placeholder + "> and [REDACTED:pattern] end",
+			removed: core.RedactionStats{Exact: 2, Pattern: 1},
+		},
+		{
+			name: "model boundary", secrets: []string{short}, fragments: []string{short, "Q7z", "7zx"},
+			model: short + strings.Repeat("界", 252), wantModel: placeholder + strings.Repeat("界", 240),
+			inputRunes: 256, removed: core.RedactionStats{Exact: 1},
+		},
+		{
+			name: "status boundary", secrets: []string{short}, fragments: []string{short, "Q7z", "7zx"},
+			status: short + "abc" + strings.Repeat("界", 64) + "!", wantStatus: placeholder + "abc" + strings.Repeat("界", 60),
+			inputBytes: 200, removed: core.RedactionStats{Exact: 1},
+		},
+		{
+			// The first placeholder is longer than its secret, so it moves the
+			// second match across the cut.
+			name: "tail secret", secrets: []string{short, tail}, fragments: []string{short, "Q7z", "7zx", tail, tail[:4], tail[4:8]},
+			status: short + strings.Repeat(".", 180) + tail, wantStatus: placeholder + strings.Repeat(".", 180) + placeholder[:4],
+			inputBytes: 200, removed: core.RedactionStats{Exact: 2},
+		},
+		{
+			name: "clean", secrets: []string{known}, fragments: []string{known},
+			model: "clean-model 界", wantModel: "clean-model 界", status: "allowed 界", wantStatus: "allowed 界",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if tc.inputRunes != 0 && utf8.RuneCountInString(tc.model) != tc.inputRunes || tc.inputBytes != 0 && len(tc.status) != tc.inputBytes {
+				t.Fatalf("the input holds %d model characters and %d status bytes, want it at the bound", utf8.RuneCountInString(tc.model), len(tc.status))
+			}
+			ctx, st, service, claimed := claimedUsageOrder(t, "usage-redact-"+strings.ReplaceAll(tc.name, " ", "-"))
+			reads := 0
+			service.RedactionSecrets = usageSecretProbe{values: tc.secrets, reads: &reads}
+			reset := time.Date(2026, 12, 24, 1, 2, 3, 0, time.UTC)
+			report := UsageReport{
+				TokensIn: 120, TokensOut: 60, CacheReadTokens: usageRef(int64(700)), CacheWriteTokens: usageRef(int64(80)),
+				CostUSD: usageRef(3.5), Model: tc.model,
+			}
+			var input *core.RateLimitStatus
+			if tc.status != "" {
+				input = &core.RateLimitStatus{Status: tc.status, Limit: usageRef(100.0), Remaining: usageRef(3.0), ResetAt: &reset}
+				report.RateLimit = input
+			}
+
+			returned, err := service.ReportUsage(ctx, claimed.ID, "session", report)
+			if err != nil {
+				t.Fatalf("the report was refused: %v", err)
+			}
+			after := readUsageReportSnapshot(ctx, t, st, claimed)
+			events := after.usageEvents()
+			if len(events) != 1 {
+				t.Fatalf("got %d usage events, want 1", len(events))
+			}
+			event := events[0]
+			var payload map[string]any
+			if err = json.Unmarshal(event.Payload, &payload); err != nil {
+				t.Fatal(err)
+			}
+			if event.TaskID != claimed.TaskID || event.JobID != claimed.JobID || payload["work_order_id"] != claimed.ID {
+				t.Fatalf("usage event names task %q, job %q, and order %v", event.TaskID, event.JobID, payload["work_order_id"])
+			}
+			if !after.order.UsageReported {
+				t.Fatal("the stored order is not marked as having reported usage")
+			}
+
+			orders := []struct {
+				name  string
+				order core.WorkOrder
+			}{{"returned", returned}, {"stored", after.order}}
+			statusOf := func(order core.WorkOrder) string {
+				if order.RateLimit == nil {
+					return ""
+				}
+				return order.RateLimit.Status
+			}
+			// The messages name the place and the fragment's index, never a value.
+			for index, fragment := range tc.fragments {
+				for _, place := range []struct{ name, text string }{
+					{"returned order's model", returned.ResolvedModel},
+					{"returned order's status", statusOf(returned)},
+					{"stored order's model", after.order.ResolvedModel},
+					{"stored order's status", statusOf(after.order)},
+					{"returned order", usageRecordText(t, returned)},
+					{"stored order", usageRecordText(t, after.order)},
+					{"job", usageRecordText(t, after.job)},
+					{"usage event", usageRecordText(t, event)},
+				} {
+					if strings.Contains(place.text, fragment) {
+						t.Fatalf("the %s exposes secret fragment %d", place.name, index)
+					}
+				}
+			}
+
+			// The raw strings come first: the event's JSON encoding would
+			// repair a broken character and hide it.
+			for _, record := range orders {
+				model, status := record.order.ResolvedModel, statusOf(record.order)
+				if !utf8.ValidString(model) || !utf8.ValidString(status) {
+					t.Fatalf("the %s order holds invalid UTF-8", record.name)
+				}
+				if got := utf8.RuneCountInString(model); got > 256 {
+					t.Fatalf("the %s model has %d characters, want at most 256", record.name, got)
+				}
+				if len(status) > 200 {
+					t.Fatalf("the %s status has %d bytes, want at most 200", record.name, len(status))
+				}
+				if model != tc.wantModel {
+					t.Fatalf("the %s model is %q with %d characters, want %q with %d", record.name, model, utf8.RuneCountInString(model), tc.wantModel, utf8.RuneCountInString(tc.wantModel))
+				}
+				if status != tc.wantStatus {
+					t.Fatalf("the %s status is %q with %d bytes, want %q with %d", record.name, status, len(status), tc.wantStatus, len(tc.wantStatus))
+				}
+			}
+			wantPayload := map[string]any{
+				"work_order_id": claimed.ID, "tokens_in": 120.0, "tokens_out": 60.0, "cache_read_tokens": 700.0, "cache_write_tokens": 80.0,
+				"cost_usd": 3.5, "rate_limit": nil, "self_reported": true,
+			}
+			if tc.wantModel != "" {
+				wantPayload["resolved_model"] = tc.wantModel
+			}
+			if tc.wantStatus != "" {
+				wantPayload["rate_limit"] = map[string]any{"status": tc.wantStatus, "limit": 100.0, "remaining": 3.0, "reset_at": "2026-12-24T01:02:03Z"}
+			}
+			if tc.removed.Total() > 0 {
+				wantPayload["redactions"] = map[string]any{
+					"exact": float64(tc.removed.Exact), "encoded": float64(tc.removed.Encoded),
+					"pattern": float64(tc.removed.Pattern), "entropy": float64(tc.removed.Entropy),
+				}
+			}
+			if !reflect.DeepEqual(payload["redactions"], wantPayload["redactions"]) {
+				t.Fatalf("event redactions = %v, want %v", payload["redactions"], wantPayload["redactions"])
+			}
+			if !reflect.DeepEqual(payload, wantPayload) {
+				t.Fatalf("event payload = %v, want %v", payload, wantPayload)
+			}
+			// The clean row fails here only on a second read, so that it tests
+			// nothing but unchanged storage. TestUsageReportSecretReadRefusal
+			// requires the one read of a report without a secret.
+			if reads > 1 || (reads == 0 && tc.removed.Total() > 0) {
+				t.Fatalf("the report read the secrets %d times, want once", reads)
+			}
+
+			for _, record := range orders {
+				order := record.order
+				if order.TokensIn != 120 || order.TokensOut != 60 || order.CacheReadTokens != 700 || order.CacheWriteTokens != 80 || !reflect.DeepEqual(order.KnownCostUSD(), usageRef(3.5)) ||
+					!order.UsageReported || !order.SelfReported || order.Model != "claim-model" || order.JobID != claimed.JobID || order.State != core.WorkOrderClaimed {
+					t.Fatalf("the %s order misses reported usage or changed its claim: %+v", record.name, order)
+				}
+				if tc.status == "" {
+					if order.RateLimit != nil || !order.RateLimitObservedAt.IsZero() {
+						t.Fatalf("the %s order holds an unreported rate limit: %+v", record.name, order.RateLimit)
+					}
+					continue
+				}
+				if limit := order.RateLimit; !reflect.DeepEqual(limit.Limit, usageRef(100.0)) || !reflect.DeepEqual(limit.Remaining, usageRef(3.0)) || limit.ResetAt == nil || !limit.ResetAt.Equal(reset) || order.RateLimitObservedAt.IsZero() {
+					t.Fatalf("the %s order changed the rate-limit figures: %+v", record.name, limit)
+				}
+			}
+			if job := after.job; job.TokensIn != 120 || job.TokensOut != 60 || job.CacheReadTokens != 700 || job.CacheWriteTokens != 80 || !reflect.DeepEqual(job.CostUSD, usageRef(3.5)) {
+				t.Fatalf("the job misses reported usage: %+v", job)
+			}
+			if input != nil && !reflect.DeepEqual(*input, core.RateLimitStatus{Status: tc.status, Limit: usageRef(100.0), Remaining: usageRef(3.0), ResetAt: &reset}) {
+				t.Fatal("the report changed the caller's rate-limit status")
+			}
+		})
+	}
+}
+
+// TestUsageReportSecretReadRefusal proves that a refused report writes
+// nothing: a caller that does not hold the order and an invalid report are
+// refused before any secret read, and a failed secret read stops the report.
+func TestUsageReportSecretReadRefusal(t *testing.T) {
+	t.Parallel()
+	const known = "kV7-usage-app-key-fixture"
+	unreadable := errors.New("key decrypt failed")
+	clean := UsageReport{TokensIn: 120, TokensOut: 60, CostUSD: usageRef(3.5), Model: "retry-model", RateLimit: &core.RateLimitStatus{Status: "retry-status"}}
+	model := func(text string) UsageReport { return UsageReport{TokensIn: 120, TokensOut: 60, Model: text} }
+	status := func(text string) UsageReport {
+		return UsageReport{TokensIn: 120, TokensOut: 60, RateLimit: &core.RateLimitStatus{Status: text}}
+	}
+	for _, tc := range []struct {
+		name, session string
+		report        UsageReport
+		sourceErr     error
+		refused       func(error) bool
+		reads         int
+		retry         UsageReport
+	}{
+		{
+			name: "wrong session before an invalid model", session: "other", report: model("bad\n" + known),
+			refused: func(err error) bool { return strings.HasSuffix(err.Error(), " is claimed by another session") }, retry: clean,
+		},
+		{
+			// Redaction would shrink this model below its bound.
+			name: "oversized model", session: "session", report: model(known + strings.Repeat("m", 257-len(known))),
+			refused: func(err error) bool {
+				return err.Error() == "model must be at most 256 characters with no control characters"
+			}, retry: clean,
+		},
+		{
+			name: "oversized status", session: "session", report: status(strings.Repeat("界", 67)),
+			refused: func(err error) bool {
+				return err.Error() == "rate_limit.status is required and must be at most 200 characters"
+			}, retry: clean,
+		},
+		{
+			name: "blank status", session: "session", report: status("   "),
+			refused: func(err error) bool {
+				return err.Error() == "rate_limit.status is required and must be at most 200 characters"
+			}, retry: clean,
+		},
+		{
+			name: "unreadable secrets", session: "session", report: clean, sourceErr: unreadable, reads: 1,
+			refused: func(err error) bool {
+				return errors.Is(err, unreadable) && strings.HasPrefix(err.Error(), "resolve redaction credentials: ")
+			}, retry: clean,
+		},
+		{
+			name: "unreadable secrets for a report of counts", session: "session", report: UsageReport{TokensIn: 120, TokensOut: 60}, sourceErr: unreadable, reads: 1,
+			refused: func(err error) bool {
+				return errors.Is(err, unreadable) && strings.HasPrefix(err.Error(), "resolve redaction credentials: ")
+			}, retry: UsageReport{TokensIn: 120, TokensOut: 60},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, st, service, claimed := claimedUsageOrder(t, "usage-refusal-"+strings.ReplaceAll(tc.name, " ", "-"))
+			reads := 0
+			service.RedactionSecrets = usageSecretProbe{values: []string{known}, err: tc.sourceErr, reads: &reads}
+			before := readUsageReportSnapshot(ctx, t, st, claimed)
+
+			returned, err := service.ReportUsage(ctx, claimed.ID, tc.session, tc.report)
+			if err == nil || !tc.refused(err) {
+				t.Fatalf("refusal = %v after %d secret reads", err, reads)
+			}
+			for index, text := range []string{known, "retry-model", "retry-status"} {
+				if strings.Contains(err.Error(), text) {
+					t.Fatalf("the refusal echoes reported text %d", index)
+				}
+			}
+			if !reflect.DeepEqual(returned, core.WorkOrder{}) {
+				t.Fatalf("a refused report returned order %q", returned.ID)
+			}
+			after := readUsageReportSnapshot(ctx, t, st, claimed)
+			if !reflect.DeepEqual(after.order, before.order) {
+				t.Fatalf("a refused report changed the order: before %+v after %+v", before.order, after.order)
+			}
+			if !reflect.DeepEqual(after.job, before.job) {
+				t.Fatalf("a refused report changed the job: before %+v after %+v", before.job, after.job)
+			}
+			if !reflect.DeepEqual(after.events, before.events) || after.text != before.text {
+				t.Fatalf("a refused report changed the event list: %d events before, %d after", len(before.events), len(after.events))
+			}
+			if got := len(after.usageEvents()); got != 0 {
+				t.Fatalf("a refused report appended %d usage events", got)
+			}
+			if reads != tc.reads {
+				t.Fatalf("a refused report read the secrets %d times, want %d", reads, tc.reads)
+			}
+
+			// The same probe on the same order sees the read and the write once
+			// the cause of the refusal is gone.
+			reads = 0
+			service.RedactionSecrets = usageSecretProbe{values: []string{known}, reads: &reads}
+			if returned, err = service.ReportUsage(ctx, claimed.ID, "session", tc.retry); err != nil || reads != 1 {
+				t.Fatalf("retry err=%v after %d secret reads, want success after 1", err, reads)
+			}
+			retried := readUsageReportSnapshot(ctx, t, st, claimed)
+			for name, order := range map[string]core.WorkOrder{"returned": returned, "stored": retried.order} {
+				if !order.UsageReported || order.TokensIn != 120 || order.TokensOut != 60 || order.ResolvedModel != tc.retry.Model || !reflect.DeepEqual(order.KnownCostUSD(), tc.retry.CostUSD) {
+					t.Fatalf("the retry left the %s order at %+v", name, order)
+				}
+			}
+			if job := retried.job; job.TokensIn != 120 || job.TokensOut != 60 || !reflect.DeepEqual(job.CostUSD, tc.retry.CostUSD) {
+				t.Fatalf("the retry left the job at %+v", job)
+			}
+			events := retried.usageEvents()
+			if len(events) != 1 || strings.Contains(string(events[0].Payload), "redactions") {
+				t.Fatalf("the retry appended %d usage events, want one without redaction counts", len(events))
+			}
+		})
 	}
 }
