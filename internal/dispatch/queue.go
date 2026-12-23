@@ -121,7 +121,7 @@ type orderClockWorker struct {
 }
 
 // Work is the order clock handler the deadline alarm runs at each fire. It
-// runs seven passes for the workspace and logs each error and each non-zero
+// runs eight passes for the workspace and logs each error and each non-zero
 // count without skipping the later passes; every pass keeps its per-task lock
 // and its idempotent request IDs (component-durable-queue, The deadline
 // alarm; req-quiet-idle-runtime AC-2.4).
@@ -175,7 +175,36 @@ func (w *orderClockWorker) Work(ctx context.Context, job queue.Job) error {
 	if err := reconcileVerificationHousekeeping(ctx, st, job.WorkspaceID); err != nil {
 		errs = append(errs, err)
 	}
+	// The staging of an ended implement claim goes by itself, with or without
+	// the verification passes.
+	if err := expireImplementerUploads(ctx, st, job.WorkspaceID); err != nil {
+		errs = append(errs, err)
+	}
 	return errors.Join(errs...)
+}
+
+// expireImplementerUploads runs the order clock handler's cleanup of evidence
+// staging whose implement claim ended (component-artifacts). An error makes
+// the alarm retry. A full page publishes a deadline notice, so the next fire
+// drains the next page (component-durable-queue).
+func expireImplementerUploads(ctx context.Context, st store.Store, workspace string) error {
+	ctx = store.WithActor(ctx, store.SystemActor(store.ImplementerUploadCleanupActor))
+	expiryCtx, cancel := context.WithTimeout(ctx, store.ImplementerUploadExpiryBudget)
+	defer cancel()
+	handled, err := st.ExpireImplementerUploads(expiryCtx, store.ImplementerUploadExpiryLimit)
+	if handled != 0 {
+		log.Printf("handled evidence staging of %d implement claim(s) in workspace %s", handled, workspace)
+	}
+	if handled >= store.ImplementerUploadExpiryLimit {
+		if notifier, ok := st.(interface{ Changes() *changes.Hub }); ok {
+			notifier.Changes().Publish(changes.Notice{Workspace: workspace, Kind: changes.Deadline, At: time.Now().UTC()})
+		}
+	}
+	if err != nil {
+		log.Printf("expire implementer uploads in workspace %s: %v", workspace, err)
+		return fmt.Errorf("implementer upload expiry: %w", err)
+	}
+	return nil
 }
 
 // reconcileVerificationHousekeeping runs the order clock handler's verification

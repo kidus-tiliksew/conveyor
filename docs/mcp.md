@@ -833,7 +833,7 @@ holds the capability:
 | Capability | Tools |
 |---|---|
 | `forum_participate` | `list_subforums`, `list_forum_threads`, `get_forum_thread`, `create_forum_thread`, `create_forum_comment` |
-| `claim_work` | `claim_work_order`, `renew_work_order`, `release_work_order`, `get_work_order`, `refresh_work_order_context`, `read_review_material`, `read_artifact`, `report_progress`, `report_usage`, `upload_transcript`, `submit_plan`, `request_plan_revision`, `submit_for_review`, `await_review`, `submit_review_verdict`, `submit_risk_rating` |
+| `claim_work` | `claim_work_order`, `renew_work_order`, `release_work_order`, `get_work_order`, `refresh_work_order_context`, `read_review_material`, `read_artifact`, `report_progress`, `report_usage`, `upload_transcript`, `upload_implementer_evidence`, `submit_plan`, `request_plan_revision`, `submit_for_review`, `await_review`, `submit_review_verdict`, `submit_risk_rating` |
 
 Every other tool answers `not available to this Companion connection`. This
 check comes before the tool reads an argument. `request_changes` opens no
@@ -1025,6 +1025,7 @@ their embedded snapshots.
 | Tool | What it does |
 |---|---|
 | `submit_plan` | Submit a Markdown execution plan for a claimed plan-stage order. The plan opens with a What changes section that tells the person who approves it what will be different when the task is done, then has the Approach, Files touched, Ordering, Risks, and Done criteria headings; decomposition must be empty. A plan without What changes as its first heading, or with an empty What changes section, is refused with a message that names the section. A plan version recorded before this rule stays readable, and only a new submission must open with What changes. Optional `base_commit` is the planner checkout's `HEAD`, 40 lowercase hexadecimal characters, and the plan version records it with origin `plan_order`. Validation failures, a malformed `base_commit` included, leave the order claimed for correction and record no plan version. No submission approves a plan: the plan state moves to plan awaiting approval and the task waits at the plan approval gate for a person's decision, so the result's `approved` is always false. |
+| `upload_implementer_evidence` | Attach one optional screenshot or recording to the task as review evidence, under your own live implement claim. No submission needs one. See [Evidence from the implementer](#evidence-from-the-implementer). |
 | `submit_for_review` | End of implementation: opens or reuses the pushed branch's PR and dispatches the independent review round. A successful call ends the implementation claim, and the session continues the `conveyor-work` delivery loop. |
 | `submit_review_verdict` | Submit `approve` or `changes_requested` with a reason code, summary, feedback, requirement citations, done-criteria coverage, and a governance assessment, all validated against the pinned snapshot. A verdict states no risk tier. A risk agent rates the change. Conveyor refuses a verdict that sends `risk_tier` or `risk_reason`, whatever the value, names the field, and keeps the seat claimed. An accepted verdict records no rating and adds no seat (`req-risk-based-review` AC-5.7; `component-review` invariant 13; `component-mcp-protocol` invariant 42). |
 | `submit_risk_rating` | Complete a claimed risk order with a rating of the plan version or head the order names. Arguments: `workspace_id`, `work_order_id`, `session_id`, `tier`, and `reason`. `tier` is `low`, `medium`, or `high`. `reason` is one non-blank line of at most 1000 characters that states why. Requires `claim_work` and the caller's own live claim on a risk-stage order: the session must be the one that claimed it, and its lease and execution deadline must not have passed. A missing `tier` or `reason`, a value that is not a string, an unknown tier, and a blank, multi-line, or oversized reason are refused, record nothing, and leave the order claimed for a corrected call. A call on another stage's order is refused with `work order is not a risk order`, and a call from another person's credential, another session, an expired lease, a cancelled order, or another workspace is refused with the usual claim error. An accepted call completes the order and appends one rating with source `risk_agent`, the order, the model its claim reported, and, for a head, the base and the changed paths and matched path rules stored on the order. Nothing in the rating except `tier` and `reason` comes from the call. A replay by the session that completed the order returns the recorded rating and writes nothing. The answer, first or replayed, carries `work_order_id`, `task_id`, `state`, and `rating` in the served shape of `get_task`: `covered_path_count` in place of the covered paths, and `path_count` in place of each matched rule's `paths`. The stored rating keeps both lists (`req-risk-based-review` AC-12.2; `component-work-orders` invariant 65). |
@@ -1046,6 +1047,48 @@ document. The checkpoint needs no pending proposal.
 Document changes go through operator-side planning: `conveyor plan push`,
 in-product planning sessions, and the REST routes, which require
 `propose_documents`. Only an operator confirms them.
+
+## Evidence from the implementer
+
+`upload_implementer_evidence` sends one file in chunks and then finishes it.
+The review order, the task activity, and `read_artifact` show the file as they
+show an operator's upload. `POST /v1/artifacts` still needs `operate_gates`.
+
+Every call needs `workspace_id`, `work_order_id`, `session_id`, and an
+`upload_id` that you choose: 1 to 64 letters, digits, dots, underscores,
+colons, or hyphens. Send one of these two shapes:
+
+- **A chunk:** `index`, from 0, and `content`, standard base64 of 1 byte to
+  3 MiB. Index 0 also needs `content_type` and can name the whole file's
+  `size_bytes`. The reply holds `upload_id`, `next_index`, and
+  `received_bytes`.
+- **The final request:** `finalize` with `name`, `content_type`,
+  `size_bytes`, and the lowercase hex `sha256` of the whole file. The reply is
+  the stored artifact.
+
+These rules apply:
+
+- Images are PNG, JPEG, or WebP of at most 10 MiB. Recordings are MP4 or WebM
+  of at most 25 MiB. An upload has at most 32 chunks.
+- You can repeat a chunk or a final request whose reply was lost, while the
+  claim is live. The answer is the same and nothing is stored twice.
+- A claim has one unfinished upload. Index 0 with a new `upload_id` discards
+  it. Finished files stay.
+- A refused final request keeps the chunks, so you can correct the request.
+- Conveyor checks the claim, its lease, and its execution deadline again when
+  it writes. When the claim ends, Conveyor deletes its unfinished chunks.
+
+A refusal has a stable code:
+
+| Code | Cause |
+|---|---|
+| `evidence_review`, `evidence_verify`, `evidence_plan`, `evidence_risk` | The claim is not an implement claim. |
+| `evidence_submitted`, `evidence_released`, `evidence_lease`, `evidence_deadline`, `evidence_session` | The claim ended, or another session holds it. |
+| `evidence_type`, `evidence_limit`, `evidence_total`, `evidence_media` | The file type, its size, or its bytes are not allowed. |
+| `evidence_base64`, `evidence_chunk`, `evidence_count`, `evidence_order`, `evidence_conflict`, `evidence_overrun` | The chunk is not valid, or it does not follow the last one. |
+| `evidence_size`, `evidence_hash` | The final request does not match the upload. |
+| `evidence_missing`, `evidence_target`, `evidence_replay` | The chunk or the final request does not fit the unfinished upload: a chunk is missing, the `upload_id` is not the current one, or that upload already finished. |
+| `evidence_input` | The call is not one chunk or one final request. |
 
 ## Telemetry
 

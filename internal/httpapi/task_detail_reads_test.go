@@ -69,6 +69,16 @@ func (c *taskDetailCountingStore) ReadVerificationReview(ctx context.Context, ta
 	return c.Store.(store.VerificationReviewReader).ReadVerificationReview(ctx, taskID, orderID)
 }
 
+func (c *taskDetailCountingStore) WriteImplementerEvidence(a0 context.Context, a1 store.ImplementerEvidenceRequest) (store.ImplementerEvidenceResult, error) {
+	c.count("WriteImplementerEvidence")
+	return c.Store.WriteImplementerEvidence(a0, a1)
+}
+
+func (c *taskDetailCountingStore) ExpireImplementerUploads(a0 context.Context, a1 int) (int, error) {
+	c.count("ExpireImplementerUploads")
+	return c.Store.ExpireImplementerUploads(a0, a1)
+}
+
 func (c *taskDetailCountingStore) AbandonPlanningSession(a0 context.Context, a1 string, a2 ...string) (core.PlanningSession, error) {
 	c.count("AbandonPlanningSession")
 	return c.Store.AbandonPlanningSession(a0, a1, a2...)

@@ -442,3 +442,23 @@ func SeedVerificationAttemptAuthorizationForTest(t *testing.T, st Backend, ctx c
 	}
 	m.verificationRows[key] = row
 }
+
+// ImplementerEvidenceRowsForTest returns every evidence staging row, stored
+// file, and link of one workspace, repeats included.
+func ImplementerEvidenceRowsForTest(t *testing.T, st Backend, workspace string) (staging, blobs, links []string) {
+	t.Helper()
+	m := st.(*volatileMemory).memory
+	staging = ImplementerUploadStagingForTest(st, workspace)
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for key, artifact := range m.artifacts {
+		if key.workspace != workspace {
+			continue
+		}
+		blobs = append(blobs, key.id)
+		for _, link := range artifact.links {
+			links = append(links, link.ID+"|"+link.TaskID+"|"+string(link.Role))
+		}
+	}
+	return staging, blobs, links
+}
