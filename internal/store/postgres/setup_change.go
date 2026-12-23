@@ -163,12 +163,13 @@ func (s *Store) ChangeTaskPolicyCommand(ctx context.Context, lease taskops.TaskL
 		}
 	}
 	for _, desired := range request.WorkOrderUpdates {
+		// A rerouted order keeps its stored queue entry and deadline (DEC-207).
 		command, updateErr := tx.Exec(ctx, `UPDATE work_orders SET required_model=$1,required_harness=$2,required_effort=$3,required_harness_config=$4,execution_timeout=$5,
 			last_attempt_outcome='',last_failure_message='',last_failure_detail='',last_failure_exit_status=NULL,last_failure_at=NULL,
-			automatic_retry_count=0,next_retry_at=NULL,retry_suppressed=false,retry_suppression_reason='',queue_entered_at=$6,queue_deadline=$7,
-			redispatch_count=redispatch_count+1,updated_at=$8 WHERE workspace_id=$9 AND task_id=$10 AND id=$11 AND state='queued' AND session_id='' AND worker_id=''`,
+			automatic_retry_count=0,next_retry_at=NULL,retry_suppressed=false,retry_suppression_reason='',
+			redispatch_count=redispatch_count+1,updated_at=$6 WHERE workspace_id=$7 AND task_id=$8 AND id=$9 AND state='queued' AND session_id='' AND worker_id=''`,
 			desired.RequiredModel, desired.RequiredHarness, desired.RequiredEffort, harnessSnapshotJSON(desired.RequiredHarnessConfig), desired.ExecutionTimeoutText,
-			desired.QueueEnteredAt, desired.QueueDeadline, now, workspaceID, task.ID, desired.ID)
+			now, workspaceID, task.ID, desired.ID)
 		if updateErr != nil {
 			return store.SetupChangeResult{}, updateErr
 		}

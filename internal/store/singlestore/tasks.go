@@ -2481,8 +2481,7 @@ func (s *Store) ChangeTaskPolicyCommand(ctx context.Context, lease taskops.TaskL
 			o.NextRetryAt = time.Time{}
 			o.RetrySuppressed = false
 			o.RetrySuppressionReason = ""
-			o.QueueEnteredAt = d.QueueEnteredAt
-			o.QueueDeadline = d.QueueDeadline
+			// A rerouted order keeps its stored queue entry and deadline (DEC-207).
 			o.RedispatchCount++
 			o.UpdatedAt = now
 			if err = orderWrite(ctx, tx, o); err != nil {

@@ -358,14 +358,30 @@ func TestListBatchesBlockersOnlyForQueuedImplementationOrders(t *testing.T) {
 	}
 }
 
+// candidatePageStore pages its orders as the real stores do: by queue entry,
+// then ID, starting after the cursor. A cursor that stops moving would page
+// forever, so a call past maxCalls fails.
 type candidatePageStore struct {
 	*dependencyBatchObservationStore
+	maxCalls int
+	queries  []store.LiveWorkOrderQuery
 }
 
 func (s *candidatePageStore) ListLiveWorkOrderPage(_ context.Context, q store.LiveWorkOrderQuery) ([]core.WorkOrder, int, error) {
+	s.queries = append(s.queries, q)
+	if len(s.queries) > s.maxCalls {
+		return nil, 0, fmt.Errorf("candidate page %d after %+v, want at most %d", len(s.queries), q.After, s.maxCalls)
+	}
+	orders := slices.Clone(s.orders)
+	slices.SortFunc(orders, func(a, b core.WorkOrder) int {
+		if c := a.QueueEnteredAt.Compare(b.QueueEnteredAt); c != 0 {
+			return c
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
 	var out []core.WorkOrder
-	for _, order := range s.orders {
-		if q.After != nil && (order.CreatedAt.Before(q.After.CreatedAt) || order.CreatedAt.Equal(q.After.CreatedAt) && order.ID <= q.After.ID) {
+	for _, order := range orders {
+		if q.After != nil && (order.QueueEnteredAt.Before(q.After.QueueEnteredAt) || order.QueueEnteredAt.Equal(q.After.QueueEnteredAt) && order.ID <= q.After.ID) {
 			continue
 		}
 		out = append(out, order)
@@ -380,22 +396,36 @@ func (s *candidatePageStore) ListLiveWorkOrderPage(_ context.Context, q store.Li
 // case: WOL-002
 func TestClaimablePageAdvancesPastBlockedCandidateBatch(t *testing.T) {
 	base := &dependencyBatchObservationStore{blockers: map[string]store.DependencyBlockers{}}
-	created := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	for i := range 105 {
 		id := fmt.Sprintf("order-%03d", i)
 		task := fmt.Sprintf("task-%03d", i)
-		base.orders = append(base.orders, core.WorkOrder{ID: id, TaskID: task, Stage: core.StageImplement, State: core.WorkOrderQueued, Claimable: true, CreatedAt: created})
+		// The orders were created in the reverse of their queue order. The two
+		// orders on each side of the batch boundary entered at the same time.
+		entered := at.Add(time.Duration(i) * time.Second)
+		if i == 100 {
+			entered = at.Add(99 * time.Second)
+		}
+		base.orders = append(base.orders, core.WorkOrder{ID: id, TaskID: task, Stage: core.StageImplement, State: core.WorkOrderQueued, Claimable: true, QueueEnteredAt: entered, CreatedAt: at.Add(-time.Duration(i) * time.Second)})
 		if i < 100 {
 			base.blockers[task] = store.DependencyBlockers{BlockingTaskIDs: []string{"blocked"}}
 		}
 	}
-	service := &Service{Store: &candidatePageStore{base}}
+	slices.Reverse(base.orders)
+	pages := &candidatePageStore{dependencyBatchObservationStore: base, maxCalls: 3}
+	service := &Service{Store: pages}
 	page, err := service.ListPage(store.WithActor(t.Context(), store.SystemActor()), store.LiveWorkOrderQuery{State: "claimable", Stage: core.StageImplement, Offset: 1, Limit: 2}, func(_ context.Context, orders []core.WorkOrder) []core.WorkOrder { return orders })
 	if err != nil {
 		t.Fatal(err)
 	}
 	if page.Total != 5 || len(page.Items) != 2 || page.Items[0].ID != "order-101" || page.Items[1].ID != "order-102" || page.NextOffset == nil || *page.NextOffset != 3 {
 		t.Fatalf("page=%+v", page)
+	}
+	if len(pages.queries) != 3 {
+		t.Fatalf("candidate pages=%d, want 3", len(pages.queries))
+	}
+	if after := pages.queries[1].After; after == nil || !after.QueueEnteredAt.Equal(at.Add(99*time.Second)) || after.ID != "order-099" {
+		t.Fatalf("second page starts after %+v, want the queue entry and ID of order-099", after)
 	}
 }
 

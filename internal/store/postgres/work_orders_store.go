@@ -1150,7 +1150,9 @@ func (s *Store) listWorkspaceWorkOrders(ctx context.Context, columns string, now
 // (component-work-orders, Listing).
 func (s *Store) ListLiveWorkOrders(ctx context.Context) ([]core.WorkOrder, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ListLiveWorkOrders")
-	rows, err := s.boundary.Query(ctx, "SELECT "+activityWorkOrderColumns+" FROM work_orders WHERE workspace_id=$1 AND state = ANY($2::text[]) ORDER BY created_at,id", workspace(ctx), liveWorkOrderStates())
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	sortBy, args := store.LiveWorkOrderSort([]any{workspace(ctx), liveWorkOrderStates()}, now, true)
+	rows, err := s.boundary.Query(ctx, "SELECT "+activityWorkOrderColumns+" FROM work_orders WHERE workspace_id=$1 AND state = ANY($2::text[]) ORDER BY "+sortBy, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1161,7 +1163,7 @@ func (s *Store) ListLiveWorkOrders(ctx context.Context) ([]core.WorkOrder, error
 		if scanErr != nil {
 			return nil, scanErr
 		}
-		orders = append(orders, store.ProjectWorkOrderAt(order, time.Now().UTC()))
+		orders = append(orders, store.ProjectWorkOrderAt(order, now))
 	}
 	if err = rows.Err(); err != nil {
 		return nil, err
@@ -1182,6 +1184,7 @@ func liveWorkOrderStates() []string {
 
 func (s *Store) ListLiveWorkOrderPage(ctx context.Context, q store.LiveWorkOrderQuery) ([]core.WorkOrder, int, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ListLiveWorkOrderPage")
+	q.Now = q.Now.UTC().Truncate(time.Microsecond)
 	where, args := store.LiveWorkOrderPredicate(workspace(ctx), q, true)
 	total := 0
 	if !q.Candidates {
@@ -1189,8 +1192,9 @@ func (s *Store) ListLiveWorkOrderPage(ctx context.Context, q store.LiveWorkOrder
 			return nil, 0, err
 		}
 	}
+	sortBy, args := store.LiveWorkOrderSort(args, q.Now, true)
 	args = append(args, q.Limit, q.Offset)
-	query := fmt.Sprintf("SELECT %s FROM work_orders WHERE %s ORDER BY created_at,id LIMIT $%d OFFSET $%d", activityWorkOrderColumns, where, len(args)-1, len(args))
+	query := fmt.Sprintf("SELECT %s FROM work_orders WHERE %s ORDER BY %s LIMIT $%d OFFSET $%d", activityWorkOrderColumns, where, sortBy, len(args)-1, len(args))
 	rows, err := s.boundary.Query(ctx, query, args...)
 	if err != nil {
 		return nil, 0, err
@@ -2192,7 +2196,10 @@ func (s *Store) expireWorkOrderClaimTx(ctx context.Context, tx pgx.Tx, order cor
 	}
 	attemptID := order.AttemptID
 	taskRunClaim := core.IsTaskRunClaimantID(order.ClaimantID)
-	updated, err := scanWorkOrder(tx.QueryRow(ctx, `UPDATE work_orders SET state='queued',claimant_id='',session_id='',attempt_id='',last_attempt_id=$1,client_token_hash='',agent='',model='',worker_id='',lease_expires_at=NULL,model_enforcement='',execution_started_at=NULL,execution_deadline=NULL,`+clearExecutionPinsSQL+`,last_attempt_outcome=$2,next_retry_at=NULL,retry_suppressed=$3,updated_at=$4 WHERE workspace_id=$5 AND id=$6 AND state='claimed' RETURNING `+clockWorkOrderColumns, attemptID, core.WorkOrderOutcomeExpired, !taskRunClaim, now, workspace(ctx), order.ID))
+	// The order rejoins the queue at its lease expiry, the time the projection
+	// already shows (DEC-247).
+	enteredAt, queueDeadline := store.QueueEntryAtLeaseExpiry(order)
+	updated, err := scanWorkOrder(tx.QueryRow(ctx, `UPDATE work_orders SET state='queued',claimant_id='',session_id='',attempt_id='',last_attempt_id=$1,client_token_hash='',agent='',model='',worker_id='',lease_expires_at=NULL,model_enforcement='',execution_started_at=NULL,execution_deadline=NULL,`+clearExecutionPinsSQL+`,last_attempt_outcome=$2,next_retry_at=NULL,retry_suppressed=$3,updated_at=$4,queue_entered_at=$7,queue_deadline=$8 WHERE workspace_id=$5 AND id=$6 AND state='claimed' RETURNING `+clockWorkOrderColumns, attemptID, core.WorkOrderOutcomeExpired, !taskRunClaim, now, workspace(ctx), order.ID, enteredAt, queueDeadline))
 	if err != nil {
 		return core.WorkOrder{}, err
 	}

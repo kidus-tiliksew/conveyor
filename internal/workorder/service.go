@@ -244,8 +244,10 @@ func (s *Service) ListPage(ctx context.Context, q store.LiveWorkOrderQuery, call
 			if len(items) == 0 {
 				break
 			}
-			last := items[len(items)-1]
-			batch.After = &store.WorkOrderKey{CreatedAt: last.CreatedAt, ID: last.ID}
+			// The cursor is the last order the store returned, before any
+			// caller filter, at the queue entry the store sorted it by.
+			after := store.QueueKey(items[len(items)-1])
+			batch.After = &after
 			items, err = s.projectList(ctx, items, s.Store.ListWorkOrdersForTasks)
 			if err != nil {
 				return page, err
