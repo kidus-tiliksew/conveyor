@@ -255,37 +255,36 @@ func TestGetTaskReadBudgetCrossings(t *testing.T) {
 
 	// Rule descriptions: 10 heads, each rating with two matched rules, so
 	// the second rule's description appears in 20 ratings.
+	// The search keeps the page that each bound was read from. A second read
+	// can differ by a few bytes, because a recorded time drops its trailing
+	// zeros, and that is enough to cross the budget at the last fit.
 	low, high := len(sizeDescription), 0
-	if size, ok, text := fits(sizeDescription); !ok {
-		t.Fatalf("baseline description does not fit: %s", text)
-	} else {
-		t.Logf("description experiment baseline: %d-byte description, page %d bytes", low, size)
+	lastSize, ok, overText := fits(sizeDescription)
+	if !ok {
+		t.Fatalf("baseline description does not fit: %s", overText)
 	}
+	t.Logf("description experiment baseline: %d-byte description, page %d bytes", low, lastSize)
 	for step := 1024; ; step *= 2 {
-		if _, ok, _ := fits(strings.Repeat("d", step)); !ok {
-			high = step
+		size, ok, text := fits(strings.Repeat("d", step))
+		if !ok {
+			high, overText = step, text
 			break
 		}
-		low = step
+		low, lastSize = step, size
 		if step > mcpReadMaxBytes {
 			t.Fatal("description never crossed the budget")
 		}
 	}
 	for high-low > 1 {
 		mid := (low + high) / 2
-		if _, ok, _ := fits(strings.Repeat("d", mid)); ok {
-			low = mid
+		if size, ok, text := fits(strings.Repeat("d", mid)); ok {
+			low, lastSize = mid, size
 		} else {
-			high = mid
+			high, overText = mid, text
 		}
 	}
-	lastSize, ok, _ := fits(strings.Repeat("d", low))
-	if !ok {
-		t.Fatalf("description of %d bytes no longer fits", low)
-	}
-	_, ok, text := fits(strings.Repeat("d", high))
-	if ok || !budgetRefusal(text) {
-		t.Fatalf("description of %d bytes: ok=%t text=%s", high, ok, text)
+	if !budgetRefusal(overText) {
+		t.Fatalf("description of %d bytes: text=%s", high, overText)
 	}
 	t.Logf("description experiment: %d heads, 20 ratings, 40 matched rules (20 with the varied description); last fit %d-byte description, page %d bytes; first over %d-byte description",
 		sizeHeads, low, lastSize, high)
