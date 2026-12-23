@@ -3402,3 +3402,329 @@ func TestMCPRecoveryStops(t *testing.T) {
 		})
 	}
 }
+
+// usageReadStore records the job and order reads of a task usage total. It can
+// fail either read, and it can add order rows that a real store refuses to
+// create.
+type usageReadStore struct {
+	store.Store
+	reads              []string
+	jobsErr, ordersErr error
+	foreignOrders      []core.WorkOrder
+}
+
+func (s *usageReadStore) record(ctx context.Context, name, taskID string) {
+	workspace, _ := store.WorkspaceFromContext(ctx)
+	s.reads = append(s.reads, name+" "+workspace+"/"+taskID)
+}
+
+func (s *usageReadStore) ListJobs(ctx context.Context, taskID string) ([]core.Job, error) {
+	s.record(ctx, "ListJobs", taskID)
+	if s.jobsErr != nil {
+		return nil, s.jobsErr
+	}
+	return s.Store.ListJobs(ctx, taskID)
+}
+
+func (s *usageReadStore) ListTaskWorkOrdersStored(ctx context.Context, taskID string) ([]core.WorkOrder, error) {
+	s.record(ctx, "ListTaskWorkOrdersStored", taskID)
+	if s.ordersErr != nil {
+		return nil, s.ordersErr
+	}
+	orders, err := s.Store.ListTaskWorkOrdersStored(ctx, taskID)
+	return append(orders, s.foreignOrders...), err
+}
+
+func (s *usageReadStore) take() []string {
+	taken := s.reads
+	s.reads = nil
+	return taken
+}
+
+func TestMCPTaskUsageByOrigin(t *testing.T) {
+	const (
+		mixed    = `{"provider":{"tokens_in":11,"tokens_out":3,"cache_read_tokens":0,"cache_write_tokens":0},"self_reported":{"tokens_in":23,"tokens_out":7,"cache_read_tokens":5,"cache_write_tokens":2,"cost_usd":0}}`
+		single   = `{"self_reported":{"tokens_in":23,"tokens_out":7,"cache_read_tokens":5,"cache_write_tokens":2,"cost_usd":0}}`
+		jobsRead = "ListJobs demo/usage"
+		ordRead  = "ListTaskWorkOrdersStored demo/usage"
+	)
+	cost := func(value float64) *float64 { return &value }
+	job := func(id, runner string, in, out, cacheRead, cacheWrite int64, price *float64) core.Job {
+		return core.Job{ID: id, TaskID: "usage", Stage: core.StageImplement, State: core.JobDone, Runner: runner, TokensIn: in, TokensOut: out, CacheReadTokens: cacheRead, CacheWriteTokens: cacheWrite, CostUSD: price}
+	}
+	// Each order carries figures that differ from its job's, so a total that
+	// reads an order's figures shows.
+	order := func(id string, selfReported bool) core.WorkOrder {
+		return core.WorkOrder{ID: id, TaskID: "usage", JobID: id, Stage: core.StageImplement, State: core.WorkOrderQueued, SelfReported: selfReported, UsageReported: true, TokensIn: 800001, TokensOut: 800002, CostUSD: 800003}
+	}
+	triage := job("usage-triage", "in-process", 11, 3, 0, 0, nil)
+	counted := job("usage-implement-1", "external", 23, 7, 5, 2, cost(0))
+
+	type fixture struct {
+		server *Server
+		store  *usageReadStore
+		// records reads every stored record of the task.
+		records func() string
+	}
+	seed := func(t *testing.T, jobs []core.Job, orders []core.WorkOrder) fixture {
+		t.Helper()
+		s, ctx := newMCPReadFixture(t)
+		must := func(err error) {
+			t.Helper()
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		backend := s.Store
+		must(backend.CreateTask(ctx, core.Task{ID: "usage", Workspace: "demo", Repo: "conveyor", Title: "Usage", Body: "Sum it", State: core.TaskRunning, CreatedAt: time.Now().UTC()}))
+		for _, value := range jobs {
+			must(backend.CreateJob(ctx, value))
+		}
+		for _, value := range orders {
+			must(storetest.For(backend).CreateWorkOrder(ctx, value))
+		}
+		recording := &usageReadStore{Store: backend}
+		s.Store = recording
+		return fixture{server: s, store: recording, records: func() string {
+			task, err := backend.GetTask(ctx, "usage")
+			must(err)
+			storedJobs, err := backend.ListJobs(ctx, "usage")
+			must(err)
+			storedOrders, err := backend.ListTaskWorkOrdersStored(ctx, "usage")
+			must(err)
+			events, err := backend.ListEvents(ctx, "usage")
+			must(err)
+			data, err := json.Marshal([]any{task, storedJobs, storedOrders, events})
+			must(err)
+			return string(data)
+		}}
+	}
+	args := func(taskID string) map[string]any {
+		return map[string]any{"workspace_id": "demo", "task_id": taskID}
+	}
+	check := func(t *testing.T, f fixture, reads []string, want string) {
+		t.Helper()
+		before := f.records()
+		page, toolErr := mcpReadCall(t, f.server, "reader", "get_task", args("usage"))
+		if got := f.store.take(); !slices.Equal(got, reads) {
+			t.Fatalf("reads = %q, want %q", got, reads)
+		}
+		if toolErr != "" || page.Total != 1 || len(page.Items) != 1 {
+			t.Fatalf("get_task page = %+v, error = %q", page, toolErr)
+		}
+		item := readItem(t, page, 0)
+		action, _ := item["next_action"].(map[string]any)
+		if item["id"] != "usage" || item["title"] != "Usage" || item["body"] != "Sum it" || item["state"] != "running" || action["label"] == nil {
+			t.Fatalf("existing fields = %v", item)
+		}
+		var wire struct {
+			Usage json.RawMessage `json:"usage"`
+		}
+		if err := json.Unmarshal(page.Items[0], &wire); err != nil {
+			t.Fatal(err)
+		}
+		if got, wanted := canonicalJSON(t, wire.Usage), canonicalJSON(t, []byte(want)); got != wanted {
+			t.Fatalf("usage\n got %s\nwant %s", got, wanted)
+		}
+		if after := f.records(); after != before {
+			t.Fatalf("the read changed stored records\nbefore %s\nafter  %s", before, after)
+		}
+	}
+
+	otherTask, otherJob := order("usage-wrong-task", true), order("usage-wrong-job", true)
+	otherTask.TaskID, otherJob.JobID = "elsewhere", "usage-elsewhere"
+	for _, tc := range []struct {
+		name    string
+		jobs    []core.Job
+		orders  []core.WorkOrder
+		foreign []core.WorkOrder
+		reads   []string
+		want    string
+	}{
+		{"mixed", []core.Job{triage, counted}, []core.WorkOrder{order(counted.ID, true)}, nil, []string{jobsRead, ordRead}, mixed},
+		{"single", []core.Job{counted}, []core.WorkOrder{order(counted.ID, true)}, nil, []string{jobsRead, ordRead}, single},
+		{"provider only", []core.Job{triage}, nil, nil, []string{jobsRead}, `{"provider":{"tokens_in":11,"tokens_out":3,"cache_read_tokens":0,"cache_write_tokens":0}}`},
+		{"no jobs", nil, nil, nil, []string{jobsRead}, `{}`},
+		{
+			"external zeros with a zero report", []core.Job{job("usage-implement-1", "external", 0, 0, 0, 0, nil), job("usage-review-1", "external", 0, 0, 0, 0, nil)},
+			[]core.WorkOrder{order("usage-implement-1", true)}, nil, []string{jobsRead}, `{}`,
+		},
+		{
+			"cache alone and a stored zero cost", []core.Job{job("usage-cache", "external", 0, 0, 5, 0, cost(1)), job("usage-zero", "external", 0, 0, 0, 0, cost(0))},
+			[]core.WorkOrder{order("usage-cache", true), order("usage-zero", true)}, nil, []string{jobsRead, ordRead},
+			`{"self_reported":{"tokens_in":0,"tokens_out":0,"cache_read_tokens":5,"cache_write_tokens":0,"cost_usd":1}}`,
+		},
+		{
+			"a paid job beside one that never ran", []core.Job{job("usage-implement-1", "external", 23, 7, 5, 2, cost(1)), job("usage-review-1", "external", 0, 0, 0, 0, nil)},
+			[]core.WorkOrder{order("usage-implement-1", true)}, nil, []string{jobsRead, ordRead},
+			`{"self_reported":{"tokens_in":23,"tokens_out":7,"cache_read_tokens":5,"cache_write_tokens":2}}`,
+		},
+		{
+			"jobs with no known source beside a counted one",
+			[]core.Job{
+				job("usage-worker", "worker", 700001, 0, 0, 0, nil), job("usage-fallback", "external", 700002, 0, 0, 0, nil), job("usage-missing", "external", 700003, 0, 0, 0, nil),
+				job("usage-wrong-job", "external", 700004, 0, 0, 0, nil), job("usage-wrong-task", "external", 700005, 0, 0, 0, nil), counted,
+			},
+			[]core.WorkOrder{order("usage-worker", true), order("usage-fallback", false), order(counted.ID, true)},
+			[]core.WorkOrder{otherTask, otherJob}, []string{jobsRead, ordRead}, single,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := seed(t, tc.jobs, tc.orders)
+			f.store.foreignOrders = tc.foreign
+			check(t, f, tc.reads, tc.want)
+		})
+	}
+
+	t.Run("scope and failures", func(t *testing.T) {
+		f := seed(t, []core.Job{triage, counted}, []core.WorkOrder{order(counted.ID, true)})
+		check(t, f, []string{jobsRead, ordRead}, mixed)
+		private := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "private")
+		if err := f.store.Store.CreateTask(private, core.Task{ID: "foreign", Workspace: "private", State: core.TaskRunning}); err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range []string{"absent", "foreign"} {
+			page, toolErr := mcpReadCall(t, f.server, "reader", "get_task", args(id))
+			if got := f.store.take(); len(got) != 0 {
+				t.Fatalf("%s task: reads = %q before the scope check", id, got)
+			}
+			if !strings.Contains(toolErr, store.ErrNotFound.Error()) || len(page.Items) != 0 {
+				t.Fatalf("%s task: page = %+v, error = %q", id, page, toolErr)
+			}
+		}
+		for _, failure := range []struct {
+			name              string
+			jobsErr, orderErr error
+			reads             []string
+		}{
+			{"job read", errors.New("jobs unavailable"), nil, []string{jobsRead}},
+			{"order read", nil, errors.New("orders unavailable"), []string{jobsRead, ordRead}},
+		} {
+			f.store.jobsErr, f.store.ordersErr = failure.jobsErr, failure.orderErr
+			page, toolErr := mcpReadCall(t, f.server, "reader", "get_task", args("usage"))
+			if got := f.store.take(); !slices.Equal(got, failure.reads) {
+				t.Fatalf("%s: reads = %q, want %q", failure.name, got, failure.reads)
+			}
+			if toolErr == "" || len(page.Items) != 0 {
+				t.Fatalf("failed %s reported a total: page = %+v, error = %q", failure.name, page, toolErr)
+			}
+		}
+		f.store.jobsErr, f.store.ordersErr = nil, nil
+		check(t, f, []string{jobsRead, ordRead}, mixed)
+	})
+}
+
+// canonicalJSON sorts keys and keeps every number as written.
+func canonicalJSON(t *testing.T, data []byte) string {
+	t.Helper()
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	var value any
+	if err := decoder.Decode(&value); err != nil {
+		t.Fatalf("decode %q: %v", data, err)
+	}
+	out, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(out)
+}
+
+func TestMCPUsageEventProjection(t *testing.T) {
+	s, ctx := newMCPReadFixture(t)
+	if err := s.Store.CreateTask(ctx, core.Task{ID: "usage", Workspace: "demo", State: core.TaskRunning}); err != nil {
+		t.Fatal(err)
+	}
+	const (
+		usageKind = "work_order.usage_reported"
+		marker    = "hidden-marker"
+		// Every seeded payload holds fields that no usage event may show.
+		hidden = `"state":"submitted","cost_usd":1.5,"rate_limit":{"status":"` + marker + `"},"resolved_model":"` + marker + `","credentials":"` + marker + `","setup":"` + marker + `","transcript":"` + marker + `"`
+	)
+	type seeded struct{ name, kind, fields, want string }
+	cases := []seeded{
+		{"numbers and true", usageKind, `"tokens_in":9007199254740993,"tokens_out":0,"cache_read_tokens":5,"cache_write_tokens":0,"self_reported":true`, `{"state":"submitted","tokens_in":9007199254740993,"tokens_out":0,"cache_read_tokens":5,"cache_write_tokens":0,"self_reported":true}`},
+		{"zero counts and false", usageKind, `"tokens_in":0,"tokens_out":0,"self_reported":false`, `{"state":"submitted","tokens_in":0,"tokens_out":0,"self_reported":false}`},
+	}
+	counts := []string{"tokens_in", "tokens_out", "cache_read_tokens", "cache_write_tokens"}
+	for _, field := range append(slices.Clone(counts), "self_reported") {
+		rejected := []string{`"12"`, `"` + marker + `"`, `null`, `[1]`, `{"value":1}`, `true`}
+		if field == "self_reported" {
+			rejected = []string{`"true"`, `"` + marker + `"`, `null`, `[true]`, `{"value":true}`, `1`, `0`}
+		}
+		for _, value := range rejected {
+			// The other fields stay valid beside the rejected one.
+			fields, want := map[string]string{"self_reported": "true"}, map[string]string{"state": `"submitted"`, "self_reported": "true"}
+			for i, count := range counts {
+				fields[count], want[count] = fmt.Sprint(i+1), fmt.Sprint(i+1)
+			}
+			fields[field] = value
+			delete(want, field)
+			join := func(values map[string]string) string {
+				var parts []string
+				for _, key := range slices.Sorted(maps.Keys(values)) {
+					parts = append(parts, `"`+key+`":`+values[key])
+				}
+				return strings.Join(parts, ",")
+			}
+			cases = append(cases, seeded{field + " " + value, usageKind, join(fields), `{` + join(want) + `}`})
+		}
+	}
+	cases = append(cases, seeded{"another kind", "work_order.updated", `"tokens_in":1,"tokens_out":2,"cache_read_tokens":3,"cache_write_tokens":4,"self_reported":true`, `{"state":"submitted"}`})
+	for _, tc := range cases {
+		if err := s.Store.AppendEvent(ctx, core.Event{TaskID: "usage", Kind: tc.kind, Payload: json.RawMessage(`{` + tc.fields + `,` + hidden + `}`)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	listed, err := s.Store.ListEvents(ctx, "usage")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stored []core.Event
+	for _, event := range listed {
+		if strings.HasPrefix(event.Kind, "work_order.") {
+			stored = append(stored, event)
+		}
+	}
+	if len(stored) != len(cases) {
+		t.Fatalf("stored %d events, want %d", len(stored), len(cases))
+	}
+	for i, event := range stored {
+		if event.Kind != cases[i].kind || !strings.Contains(string(event.Payload), marker) || !strings.Contains(string(event.Payload), "cost_usd") {
+			t.Fatalf("seeded event %d = %s %s", i, event.Kind, event.Payload)
+		}
+	}
+	before, _ := json.Marshal(listed)
+
+	page := mustRead(t, s, "list_task_events", map[string]any{"workspace_id": "demo", "task_id": "usage", "limit": float64(100)})
+	if len(page.Items) != len(listed) {
+		t.Fatalf("list_task_events returned %d events, want %d", len(page.Items), len(listed))
+	}
+	items := page.Items[len(listed)-len(stored):]
+	for i, raw := range items {
+		var item struct {
+			ID      int64           `json:"id"`
+			Kind    string          `json:"kind"`
+			Payload json.RawMessage `json:"payload"`
+		}
+		if err = json.Unmarshal(raw, &item); err != nil {
+			t.Fatal(err)
+		}
+		if item.ID != stored[i].ID || item.Kind != cases[i].kind {
+			t.Fatalf("%s: event = %d %s, want %d %s", cases[i].name, item.ID, item.Kind, stored[i].ID, cases[i].kind)
+		}
+		if got, want := canonicalJSON(t, item.Payload), canonicalJSON(t, []byte(cases[i].want)); got != want {
+			t.Fatalf("%s: payload\n got %s\nwant %s", cases[i].name, got, want)
+		}
+		if strings.Contains(string(raw), marker) {
+			t.Fatalf("%s: the marker reached the reader: %s", cases[i].name, raw)
+		}
+	}
+	unchanged, err := s.Store.ListEvents(ctx, "usage")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after, _ := json.Marshal(unchanged); string(after) != string(before) {
+		t.Fatal("the read changed stored events")
+	}
+}
