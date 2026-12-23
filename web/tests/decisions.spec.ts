@@ -697,3 +697,104 @@ test('CorpusWindow keeps every document', async ({ page }) => {
   }
   expect(results.cancelled).toBe('failed: AbortError')
 })
+
+// The citation list counts one row for each decision and document, and its
+// answer wraps the rows in items (component-http-api).
+test('Decision citation window shows row 201', async ({ page }) => {
+  await serve(page)
+  // The first 200 rows are 50 document IDs, each on two decisions and in both
+  // tiers. A key without any one of the three fields loses rows. Only row 201
+  // cites DEC-40.
+  const citations = [
+    ...['DEC-4', 'DEC-7'].flatMap((decision_id) =>
+      ['requirement', 'system_design'].flatMap((tier) =>
+        Array.from({ length: 50 }, (_, index) => ({
+          decision_id,
+          tier,
+          document_id: `doc-${index + 1}`,
+          title: `Document ${index + 1}`,
+          version: 1,
+        })),
+      ),
+    ),
+    { decision_id: 'DEC-40', tier: 'requirement', document_id: 'req-last', title: 'Last document', version: 1 },
+  ]
+  const reads: string[] = []
+  await page.route('**/v1/decision-citations?*', (route) => {
+    const url = new URL(route.request().url())
+    reads.push(`${url.pathname}${url.search}`)
+    const limit = Number(url.searchParams.get('limit') ?? 100)
+    const offset = Number(url.searchParams.get('offset') ?? 0)
+    return route.fulfill({
+      headers: { 'X-Conveyor-Total': String(citations.length) },
+      json: { items: citations.slice(offset, offset + limit) },
+    })
+  })
+  await page.goto('/w/demo/decisions/DEC-40')
+  // The development build cancels its first read and starts again, so the first
+  // page can be asked for twice.
+  const pages = [0, 200].map((offset) => `/v1/decision-citations?workspace_id=demo&limit=200&offset=${offset}`)
+  await expect.poll(() => [...new Set(reads)]).toEqual(pages)
+  const cited = page.getByRole('region', { name: 'Cited by' })
+  await expect(cited.getByRole('link', { name: 'Last document' })).toHaveAttribute(
+    'href',
+    '/w/demo/requirements?requirement=req-last',
+  )
+
+  const modulePath = '/src/lib/api.ts'
+  const whole = await page.evaluate(async (path) => {
+    const api = await import(/* @vite-ignore */ path)
+    return api.fetchDecisionCitations('demo')
+  }, modulePath)
+  expect(whole).toEqual({ items: citations })
+
+  // An answer without its list fails the read, so the page never shows a false
+  // empty list. The same scripted fetch then serves the cancelled read: its
+  // first page works and its second one waits for the signal.
+  const results = await page.evaluate(async (path) => {
+    const api = await import(/* @vite-ignore */ path)
+    const row = { decision_id: 'DEC-1', tier: 'requirement', document_id: 'req-one', title: 'One', version: 1 }
+    const answer = (body: unknown, total: string) =>
+      new Response(JSON.stringify(body), { headers: { 'X-Conveyor-Total': total } })
+    const original = window.fetch
+    const outcome = (read: Promise<unknown>) =>
+      read.then(
+        (value) => JSON.stringify(value),
+        (error: Error) => `failed: ${error.name}`,
+      )
+    try {
+      const envelopes: string[] = []
+      for (const body of [{ items: [row] }, {}, { items: null }, { items: {} }, null, [row]]) {
+        window.fetch = async () => answer(body, '1')
+        envelopes.push(await outcome(api.fetchDecisionCitations('demo')))
+      }
+      const controller = new AbortController()
+      const signals: (AbortSignal | null | undefined)[] = []
+      let second = () => {}
+      const secondAsked = new Promise<void>((resolve) => {
+        second = resolve
+      })
+      window.fetch = (_, init) => {
+        const signal = init?.signal
+        signals.push(signal)
+        if (signals.length === 1) return Promise.resolve(answer({ items: [row] }, '2'))
+        second()
+        return new Promise((_, reject) => {
+          signal?.addEventListener('abort', () => reject(signal.reason))
+        })
+      }
+      const cancelled = outcome(api.fetchDecisionCitations('demo', controller.signal))
+      await secondAsked
+      const live = signals.map((signal) => signal === controller.signal && !signal.aborted)
+      controller.abort()
+      return { envelopes, live, cancelled: live.every(Boolean) ? await cancelled : 'the read has no signal' }
+    } finally {
+      window.fetch = original
+    }
+  }, modulePath)
+  const one = { decision_id: 'DEC-1', tier: 'requirement', document_id: 'req-one', title: 'One', version: 1 }
+  expect(results.envelopes[0]).toBe(JSON.stringify({ items: [one] }))
+  expect(results.envelopes.slice(1)).toEqual(Array(5).fill('failed: Error'))
+  expect(results.live).toEqual([true, true])
+  expect(results.cancelled).toBe('failed: AbortError')
+})

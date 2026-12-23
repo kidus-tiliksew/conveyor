@@ -81,12 +81,14 @@ const corpusRequestLimit = 10000
 // whole list of a server without pages. The next page starts after the rows
 // received, not the rows asked for. A failed or cancelled request, an
 // unreadable answer or count, or a list that needs more than requestLimit
-// requests fails the whole read.
+// requests fails the whole read. A route that wraps its rows in an object names
+// their field, and an answer without that list fails the read too.
 export async function readCorpusPages<T>(
   url: string,
   rowKey: (row: T) => string,
   signal?: AbortSignal,
   requestLimit = corpusRequestLimit,
+  field?: string,
 ): Promise<T[]> {
   const separator = url.includes('?') ? '&' : '?'
   const records = new Map<string, T>()
@@ -94,7 +96,8 @@ export async function readCorpusPages<T>(
   for (let request = 0; request < requestLimit; request++) {
     const response = await fetch(`${url}${separator}limit=${corpusPageLimit}&offset=${offset}`, { signal })
     if (!response.ok) throw new Error(apiErrorMessage(await response.text(), response.statusText))
-    const rows = ((await response.json()) as T[] | null) ?? []
+    const body: unknown = await response.json()
+    const rows = field === undefined ? ((body as T[] | null) ?? []) : namedRows<T>(body, field)
     const held = records.size
     for (const row of rows) {
       const key = rowKey(row)
@@ -109,6 +112,12 @@ export async function readCorpusPages<T>(
     if (offset > corpusMaxOffset) throw new Error('The list is too long to read.')
   }
   throw new Error('The list keeps growing. Try again.')
+}
+
+function namedRows<T>(body: unknown, field: string): T[] {
+  const rows = (body as Record<string, unknown> | null)?.[field]
+  if (!Array.isArray(rows)) throw new Error('The server sent an answer without its list.')
+  return rows
 }
 
 // A version number repeats across documents, so a version's key names its
@@ -2128,8 +2137,20 @@ export function fetchDecision(id: string, workspace: string, signal?: AbortSigna
 // Every live document whose current confirmed version cites each decision,
 // for the Decisions surface's counts and the decision page's citing documents
 // (req-document-operating-surfaces AC-7.1, AC-8.5). The workspace is explicit.
-export function fetchDecisionCitations(workspace: string, signal?: AbortSignal) {
-  return getJSON<import('./types').DecisionCitationList>(workspaceURL('/v1/decision-citations', workspace), signal)
+// A document cites many decisions, and a requirement and a System Design can
+// share an ID, so a citation's key names all three.
+export async function fetchDecisionCitations(
+  workspace: string,
+  signal?: AbortSignal,
+): Promise<import('./types').DecisionCitationList> {
+  const items = await readCorpusPages<import('./types').DecisionCitation>(
+    workspaceURL('/v1/decision-citations', workspace),
+    (row) => JSON.stringify([row.decision_id, row.tier, row.document_id]),
+    signal,
+    undefined,
+    'items',
+  )
+  return { items }
 }
 export async function resolveDecision(workspace: string, id: string, action: 'confirm' | 'dismiss') {
   const response = await fetch(workspaceURL(`/v1/decisions/${encodeURIComponent(id)}/${action}`, workspace), {

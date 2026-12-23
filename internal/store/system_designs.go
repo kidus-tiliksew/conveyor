@@ -685,6 +685,21 @@ func (m *memory) ListDecisionCitations(ctx context.Context) ([]core.DecisionCita
 	return core.DeriveDecisionCitations(decisionIDs, sources), nil
 }
 
+// ListDecisionCitationPage cuts one page from ListDecisionCitations, which
+// already holds the served order.
+func (m *memory) ListDecisionCitationPage(ctx context.Context, page PageQuery) ([]core.DecisionCitation, int, error) {
+	if err := page.Validate(); err != nil {
+		return nil, 0, err
+	}
+	citations, err := m.ListDecisionCitations(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
+	start, end := pageBounds(page, len(citations))
+	window := append(make([]core.DecisionCitation, 0, end-start), citations[start:end]...)
+	return window, len(citations), nil
+}
+
 func decisionOrdinal(id string) int { n, _ := strconv.Atoi(strings.TrimPrefix(id, "DEC-")); return n }
 
 func (m *memory) recomputeDecisionSupersessionSweepLocked(ctx context.Context, decision core.Decision) {
