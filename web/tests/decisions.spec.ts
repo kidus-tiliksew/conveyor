@@ -693,7 +693,7 @@ test('CorpusWindow keeps every document', async ({ page }) => {
   for (const [index, row] of table.entries()) {
     expect(offsets[index], row.name).toEqual(row.offsets)
     if (row.want) expect(results.rows[index], row.name).toEqual(row.want)
-    else expect(results.rows[index], row.name).toMatch(/^failed: /)
+    else expect(String(results.rows[index]), row.name).toMatch(/^failed: /)
   }
   expect(results.cancelled).toBe('failed: AbortError')
 })
