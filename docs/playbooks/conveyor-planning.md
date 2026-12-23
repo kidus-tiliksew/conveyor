@@ -47,9 +47,10 @@ design, and the proposal path is not a limitation to work around.
 - Rewrite confirmed documents in batches after the checks and guidance ship.
   Until its batch, keep the current shape. Add no detail that fails the content
   test. In a reference document, list each removed rule and its new home: code,
-  a test or nowhere. Before dropping any rule, check the sensitive domains
-  named in that repository's own `AGENTS.md` or `docs/AGENTS.md`. File a task
-  to add a test for each one without a test (DEC-190). When a rule or
+  a test or nowhere. Find the sensitive areas in that repository's own
+  `AGENTS.md` or `docs/AGENTS.md`, and in the confirmed workspace decisions.
+  File a task to add a test for each removed rule in those areas that has no
+  test, even when its new home is nowhere (DEC-190). When a rule or
   invariant moves out of a document, include matching behavior tests and
   plain-English "why" comments in handoffs.
 - Verify every mechanism claim against the code at the current head before
