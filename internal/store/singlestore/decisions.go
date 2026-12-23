@@ -361,10 +361,10 @@ const decisionCitationCountSQL = `SELECT COUNT(*)` + decisionCitationPageFromSQL
 // counts all of them. Both statements match in the database, so only the page's
 // metadata and one number leave it. Any failure discards both.
 func (s *Store) ListDecisionCitationPage(ctx context.Context, page store.PageQuery) ([]core.DecisionCitation, int, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "ListDecisionCitationPage")
 	if err := page.Validate(); err != nil {
 		return nil, 0, err
 	}
-	ctx = dbmetrics.WithReadLabel(ctx, "ListDecisionCitationPage")
 	scope := documentWorkspace(ctx)
 	rows, err := documentRows(ctx, s.db, decisionCitationPageSQL, scope, scope, scope, page.Limit, page.Offset)
 	if err != nil {

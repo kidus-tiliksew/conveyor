@@ -19,12 +19,14 @@ import (
 // citationReadRecorder records the page of each decision citation read, and
 // every unpaged, per-document or decision read the handler might make instead,
 // so the test proves one store call per request (component-document-corpus,
-// Decision citations). err fails the page read.
+// Decision citations). err fails the page read, and nilRows answers an empty
+// page with a nil slice.
 type citationReadRecorder struct {
 	store.Store
 	pages      []store.PageQuery
 	otherReads []string
 	err        error
+	nilRows    bool
 }
 
 func (r *citationReadRecorder) ListDecisionCitationPage(ctx context.Context, page store.PageQuery) ([]core.DecisionCitation, int, error) {
@@ -32,7 +34,11 @@ func (r *citationReadRecorder) ListDecisionCitationPage(ctx context.Context, pag
 	if r.err != nil {
 		return nil, 0, r.err
 	}
-	return r.Store.ListDecisionCitationPage(ctx, page)
+	rows, total, err := r.Store.ListDecisionCitationPage(ctx, page)
+	if r.nilRows && len(rows) == 0 {
+		rows = nil
+	}
+	return rows, total, err
 }
 
 func (r *citationReadRecorder) ListDecisionCitations(ctx context.Context) ([]core.DecisionCitation, error) {
@@ -259,10 +265,14 @@ func TestDecisionCitationDefaultWindow(t *testing.T) {
 		t.Fatal("the uncited decision is on a page")
 	}
 
-	past := get("?limit=200&offset=101")
-	if past.Code != http.StatusOK || past.Body.String() != "{\"items\":[]}\n" || past.Header().Get("X-Conveyor-Total") != "101" {
-		t.Fatalf("past the end: status=%d total=%q body=%q", past.Code, past.Header().Get("X-Conveyor-Total"), past.Body.String())
+	for _, nilRows := range []bool{false, true} {
+		recorder.nilRows = nilRows
+		past := get("?limit=200&offset=101")
+		if past.Code != http.StatusOK || past.Body.String() != "{\"items\":[]}\n" || past.Header().Get("X-Conveyor-Total") != "101" {
+			t.Fatalf("past the end, nil rows %t: status=%d total=%q body=%q", nilRows, past.Code, past.Header().Get("X-Conveyor-Total"), past.Body.String())
+		}
 	}
+	recorder.nilRows = false
 
 	// A valid request reads one page and nothing else.
 	recorder.requireFallbackReadsRecorded(t, insightWorkspaceContext(t.Context(), "demo"), "req-window-001")
@@ -391,16 +401,17 @@ func TestDecisionCitationsHTTP(t *testing.T) {
 	if refused := call("viewer", "demo", "&limit=0"); refused.Code != http.StatusBadRequest {
 		t.Fatalf("viewer bad page status=%d body=%s", refused.Code, refused.Body.String())
 	}
-	if !reflect.DeepEqual(members.capabilityCalls, []core.Capability{core.CapabilityViewWorkspace, core.CapabilityViewWorkspace}) {
-		t.Fatalf("bad page capability calls = %v, want view_workspace checked first", members.capabilityCalls)
-	}
-	for _, page := range []string{"", "&limit=0"} {
+	viewerCalls := slices.Clone(members.capabilityCalls)
+	for _, page := range []string{"&limit=0", ""} {
 		if refused := call("outsider", "demo", page); refused.Code != http.StatusNotFound || refused.Body.String() != canonicalWorkspaceNotFoundBody() {
 			t.Fatalf("outsider %q status=%d body=%s", page, refused.Code, refused.Body.String())
 		}
 		if refused := call("", "demo", page); refused.Code != http.StatusUnauthorized {
 			t.Fatalf("anonymous %q status=%d body=%s", page, refused.Code, refused.Body.String())
 		}
+	}
+	if !slices.Equal(viewerCalls, []core.Capability{core.CapabilityViewWorkspace, core.CapabilityViewWorkspace}) {
+		t.Fatalf("bad page capability calls = %v, want view_workspace checked first", viewerCalls)
 	}
 	if len(recorder.pages) != 0 || len(recorder.otherReads) != 0 {
 		t.Fatalf("refused requests read pages %+v and %v", recorder.pages, recorder.otherReads)

@@ -353,7 +353,6 @@ func TestPostgresCitationWindowIntegration(t *testing.T) {
 	requirement(away, "req-window", "Away", "# Away\n\nFollows"+body)
 
 	page := store.PageQuery{Limit: 3, Offset: 100}
-	st.ReadStats(1000)
 	tracer.drain()
 	rows, total, err := st.ListDecisionCitationPage(ctx, page)
 	statements := tracer.drain()
@@ -366,7 +365,17 @@ func TestPostgresCitationWindowIntegration(t *testing.T) {
 	}) {
 		t.Fatalf("statements %+v, want the page of 3 rows and then one count row", statements)
 	}
-	read := readAccountingTotals(st.ReadStats(1000))["ListDecisionCitationPage"]
+	// A store that Open returns accounts for the bytes of each read.
+	accounted, err := Open(store.WithActor(t.Context(), store.SystemActor()), integrationDatabaseURL(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer accounted.Close()
+	accounted.ReadStats(1000)
+	if rows, total, err = accounted.ListDecisionCitationPage(ctx, page); err != nil || !reflect.DeepEqual(rows, want[100:103]) || total != decisions {
+		t.Fatalf("accounted read: rows %+v of %d, err %v, want %+v of %d", rows, total, err, want[100:103], decisions)
+	}
+	read := readAccountingTotals(accounted.ReadStats(1000))["ListDecisionCitationPage"]
 	if read.Queries != 2 || read.Rows != 4 || read.Bytes == 0 || read.Bytes >= uint64(len(body)) {
 		t.Fatalf("read accounting %+v, want 2 statements, 4 rows and less than the %d body bytes", read, len(body))
 	}
