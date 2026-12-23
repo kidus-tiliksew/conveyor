@@ -1029,9 +1029,6 @@ func runRetryOnce(t *testing.T, x Fixture) {
 			before := storedOrder(t, x, order)
 			request := retryOnce(t, order)
 			retried := storedOrder(t, x, order)
-			if retried.LastAttemptOutcome != outcome || retried.LastFailureDetail != detail {
-				t.Fatalf("retried order kept outcome %q detail %q, want %q %q", retried.LastAttemptOutcome, retried.LastFailureDetail, outcome, detail)
-			}
 			if retried.State != core.WorkOrderQueued || retried.RetrySuppressed || retried.RetrySuppressionReason != "" || !retried.NextRetryAt.IsZero() || retried.AutomaticRetryCount != 0 ||
 				retried.AutomaticRecoveryCount != 0 || !retried.AutomaticRecoveryWindowStartedAt.IsZero() || !retried.QueueEnteredAt.After(before.QueueEnteredAt) {
 				t.Fatalf("retried order = %+v, want it queued again at the tail with no retry or recovery state", retried)
@@ -1060,6 +1057,10 @@ func runRetryOnce(t *testing.T, x Fixture) {
 				t.Fatalf("the retry consumed %d attempts, want 1", again.AutomaticRetryCount)
 			}
 			requireIdenticalStop(t, x, "repeated failure after the retry", order)
+			// The order's own row carried the comparison across the recovery.
+			if retried.LastAttemptOutcome != outcome || retried.LastFailureDetail != detail {
+				t.Fatalf("retried order kept outcome %q detail %q, want %q %q", retried.LastAttemptOutcome, retried.LastFailureDetail, outcome, detail)
+			}
 			// The stop takes the act again.
 			_, err = RecoverWorkOrder(ctx, st, order.ID, request+"-next", time.Hour)
 			requireOK(t, err)

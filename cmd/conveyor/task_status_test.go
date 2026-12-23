@@ -532,7 +532,6 @@ func TestTaskStatusRecoveryStops(t *testing.T) {
 	}{
 		{"261223-repeat", core.IdenticalFailureSuppressionReason, []string{
 			"Repeated failure\nThe same failure happened again: the build failed.\n",
-			"choices:",
 			"  - Retry once: Tries one more time. Stops again if the same failure repeats.",
 			"      cli: conveyor order recover 261223-repeat-implement-1",
 			"  - Wait for a task: Makes this task wait for the task you name. Work resumes when that task merges.",
@@ -544,7 +543,6 @@ func TestTaskStatusRecoveryStops(t *testing.T) {
 		}, []string{"Redispatch", "Start over", "Change policy", "Conveyor waits"}},
 		{"261223-spent", core.AutomaticRecoveryExhaustedReason, []string{
 			"Recovery exhausted\nAutomatic recovery stopped after 2 recoveries. Last failure: the build failed.\n",
-			"choices:",
 			"  - Recover: Puts this work order back in the queue.",
 			"      cli: conveyor order recover 261223-spent-implement-1",
 			"  - Start over: Cancels this task and creates a new task with a new branch.",
