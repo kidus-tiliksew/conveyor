@@ -19,6 +19,7 @@ import type {
   EnvironmentRow,
   TaskEnvironmentStatus,
 } from '../src/lib/types'
+import { withLine } from './crate-line-fixtures'
 import { test } from './helpers/bounded-detail'
 import { callerIdentity } from './helpers/caller-identity'
 import { mockSettingsPage, openSettingsRow, settingsGitHubApp } from './helpers/settings'
@@ -242,7 +243,7 @@ function singleCrate(): CrateDetail {
 
 function insight(detail: CrateDetail): CrateInsight {
   const start = '2026-11-10T09:00:00Z'
-  return {
+  return withLine({
     tasks: detail.tasks.map((task) => ({
       id: task.id,
       phase: task.state === 'merged' ? 'merged' : 'building',
@@ -274,7 +275,7 @@ function insight(detail: CrateDetail): CrateInsight {
     first_review: { approved: 0, reviewed: 0 },
     forecast_days_before_target: null,
     span: { start, end: '2026-11-26T10:00:00Z' },
-  } as unknown as CrateInsight
+  } as unknown as CrateInsight)
 }
 
 interface Options {

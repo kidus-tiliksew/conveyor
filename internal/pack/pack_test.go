@@ -1333,3 +1333,45 @@ func TestRefusalGuidanceInEveryRole(t *testing.T) {
 		t.Fatalf("checked %d roles, want 7", len(roles))
 	}
 }
+
+// TestTriageIntakeRoleInstructions proves that the role text a triage run gets
+// asks for a read before a citation or an attachment, and for the
+// testing-strategy documents (req-intake-and-triage REQ-6, REQ-7;
+// component-triage; DEC-268).
+func TestTriageIntakeRoleInstructions(t *testing.T) {
+	bundle, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	role, err := bundle.Role(core.StageTriage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	role = WithRequirementCitationContract(WithDeltaRound(role, false), core.StageTriage, nil)
+	sentences := strings.SplitAfter(strings.Join(strings.Fields(role), " "), ". ")
+	const read = "explicitly read a requirement or System Design body"
+	for _, row := range []struct {
+		name    string
+		clauses []string
+	}{
+		{"read before citing", []string{read, "before", "citing it"}},
+		{"read before attaching", []string{read, "before", "attaching it"}},
+		{"read before either", []string{read + " before citing it or attaching it"}},
+		{"look for testing strategy", []string{"specifically look for testing-strategy System Design documents relevant to the suspected affected areas"}},
+	} {
+		// The clauses stand in this order within one sentence.
+		stated := false
+		for _, sentence := range sentences {
+			rest, found := sentence, true
+			for _, clause := range row.clauses {
+				if _, rest, found = strings.Cut(rest, clause); !found {
+					break
+				}
+			}
+			stated = stated || found
+		}
+		if !stated {
+			t.Errorf("%s: no sentence of the triage role states %q in order", row.name, row.clauses)
+		}
+	}
+}

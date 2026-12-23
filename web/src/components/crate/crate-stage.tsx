@@ -3,8 +3,9 @@
 // (req-crate-insights REQ-1; component-crates invariants 33 and 34). The line
 // shows each member task where it is at the read and offers no control that
 // shows an earlier moment (DEC-161(1)). Every count, `shipped`, station, and
-// phase is the server's (component-crates invariants 9 and 21; DEC-143(3)).
-// The page formats them and derives none.
+// phase is the server's, and so are the line's labels and order
+// (component-crates rule 9; DEC-227(3); DEC-232(5)). The page formats them
+// and derives none.
 import { Archive, CalendarPlus, CircleCheck, RotateCw } from 'lucide-react'
 import { Component, lazy, type ReactNode, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { CrateDetail, CrateInsight, CrateInsightTask } from '../../lib/types'
@@ -14,7 +15,7 @@ import { Button } from '../ui/button'
 import type { CrateEmphasis } from './crate-emphasis'
 import { formatTargetDate, targetDateHint } from './crate-parts'
 import { linksKey, relatedMembers, type WaitLink, waitLinks } from './dependency-model'
-import { type LineBlock, lineStations, phaseMeta, phasesInUse, placesOf, stationCounts } from './line-model'
+import { completeLine, nextShown, nothingShown, phaseColors } from './line-model'
 
 // three.js and its React bindings load with this chunk only (DEC-143(2)).
 const LineScene = lazy(() => import('./line-scene'))
@@ -106,31 +107,28 @@ export function CrateStage({
     return () => observer.disconnect()
   }, [])
 
+  // The served line: each station's label, count, tone, and files, and the
+  // legend. An answer that misses one of them draws no line, and the page
+  // says that the line did not load.
+  const line = useMemo(() => completeLine(insight), [insight])
+  const lineInsight = line ? insight : undefined
+
   // The blocks of the served tasks, joined by task ID to the crate read's
-  // title and verbatim next-action label. The scene gets a new list only
-  // when a task changes place.
+  // title and verbatim next-action label, and the served files they stand
+  // in. The scene gets a new list only when a task changes place or a
+  // station's order changes (DEC-232(5)).
   const rows = useMemo(() => new Map(crate.tasks.map((task) => [task.id, task])), [crate.tasks])
-  const shown = useRef<{ key: string; blocks: LineBlock[] }>({ key: '', blocks: [] })
-  const blocks = useMemo(() => {
-    const next: LineBlock[] = (insight ? placesOf(insight.tasks) : []).map((place) => {
-      const row = rows.get(place.id)
-      return { ...place, title: row?.title, label: row?.next_action.label }
-    })
-    const key = next
-      .map((block) => `${block.id}:${block.station}:${block.phase}:${block.baseBranch}:${block.title}:${block.label}`)
-      .join('|')
-    if (key !== shown.current.key) shown.current = { key, blocks: next }
-    return shown.current.blocks
-  }, [insight, rows])
-  const counts = useMemo(() => stationCounts(blocks), [blocks])
-  const legend = useMemo(() => phasesInUse(blocks), [blocks])
+  const shown = useRef(nothingShown)
+  const { blocks, files } = useMemo(() => {
+    shown.current = nextShown(shown.current, lineInsight, rows)
+    return shown.current
+  }, [lineInsight, rows])
+  const legend = useMemo(() => (line?.legend ?? []).filter((entry) => entry.visible), [line])
 
   // The served dependencies, kept apart from the block cache above so a
-  // change to them alone reaches the scene. The scene stands a member behind
-  // the member it waits on at the same station, and draws a link only for
-  // each `waiting` member entry of the emphasized task (req-crate-insights
-  // AC-6.5; component-crates invariant 39; DEC-151(3), (4)). The dimming
-  // follows the emphasis (AC-6.6).
+  // change to them alone reaches the scene. The scene uses them only to draw
+  // a link for each `waiting` member entry of the emphasized task and to dim
+  // the rest (DEC-232(3), (5)).
   const servedLinks = useRef<{ key: string; links: WaitLink[] }>({ key: '', links: [] })
   const links = useMemo(() => {
     const next = insight ? waitLinks(insight.tasks) : []
@@ -142,7 +140,7 @@ export function CrateStage({
   const related = useMemo(() => relatedMembers(insight?.tasks ?? [], emphasizedId), [insight, emphasizedId])
 
   const textMode = sceneFailed
-  const sceneShown = Boolean(insight) && !textMode
+  const sceneShown = Boolean(line) && !textMode
 
   return (
     // The section does not clip: the line's card can reach past the foot of
@@ -182,12 +180,13 @@ export function CrateStage({
               }}
             />
             <div className="absolute inset-0">
-              {sceneShown && visible && (
+              {line && sceneShown && visible && (
                 <SceneBoundary onFail={() => setSceneFailed(true)}>
                   <Suspense fallback={null}>
                     <LineScene
                       blocks={blocks}
-                      counts={counts}
+                      files={files}
+                      stations={line.stations}
                       shipped={crate.shipped}
                       closed={!open}
                       compact={compact}
@@ -212,7 +211,7 @@ export function CrateStage({
 
         <HeaderFacts crate={crate} canAct={canAct} onSetDate={onSetDate} overlay={!textMode} />
 
-        {insightError != null && !insight && (
+        {(insight ? !line : insightError != null) && (
           <div
             data-line-error
             className={cn(
@@ -234,13 +233,13 @@ export function CrateStage({
         {/* The same picture in words. Assistive technology always reads this
             list in place of the canvas, and without WebGL every reader sees
             it (req-crate-insights AC-1.5; DEC-143(5)). */}
-        {insight && (
+        {line && (
           <ul
             aria-label="Tasks at each station"
             data-line-counts
             className={textMode ? 'grid grid-cols-3 gap-2 px-5 pb-4 sm:grid-cols-6 sm:px-6' : 'sr-only'}
           >
-            {lineStations.map((station) => (
+            {line.stations.map((station) => (
               <li
                 key={station.id}
                 data-station={station.id}
@@ -252,7 +251,7 @@ export function CrateStage({
                   data-count
                   className={textMode ? 'block text-lg font-semibold tabular-nums text-foreground' : undefined}
                 >
-                  {counts[station.id]}
+                  {station.count}
                 </span>
               </li>
             ))}
@@ -266,10 +265,10 @@ export function CrateStage({
           data-line-legend
           className="flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-border px-5 py-2 text-[11px] text-muted sm:px-6"
         >
-          {legend.map((phase) => (
+          {legend.map(({ phase, label }) => (
             <span key={phase} data-phase={phase} className="inline-flex items-center gap-1.5">
-              <span className="size-2 rounded-[3px]" style={{ background: phaseMeta[phase].color }} />
-              {phaseMeta[phase].label}
+              <span className="size-2 rounded-[3px]" style={{ background: phaseColors[phase] }} />
+              {label}
             </span>
           ))}
         </div>

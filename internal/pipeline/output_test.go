@@ -291,6 +291,62 @@ func TestParseTriageRejectsRetiredRoutes(t *testing.T) {
 	}
 }
 
+// TestParseTriageIntakeRules proves the verdict rules that triage routing
+// rests on: the allowed classes and outcomes, the required fields, no field
+// that names a stage, and the first block as the verdict (req-intake-and-triage
+// REQ-3; component-triage rule 7).
+func TestParseTriageIntakeRules(t *testing.T) {
+	t.Parallel()
+	const classError, routeError, summaryError = "triage class must be bug, feature, or chore", "triage route must be proceed or parked", "triage summary is required"
+	block := func(body string) string { return "```conveyor:triage\n" + body + "\n```\n" }
+	for _, row := range []struct {
+		name, body            string
+		class, route, summary string
+		refusal               string
+	}{
+		{name: "bug proceeds", body: `{"class":"bug","route":"proceed","summary":"Fix the read."}`, class: "bug", route: "proceed", summary: "Fix the read."},
+		{name: "chore parks", body: `{"class":"chore","route":"parked","summary":"Wrong repository."}`, class: "chore", route: "parked", summary: "Wrong repository."},
+		{name: "unknown class", body: `{"class":"misc","route":"proceed","summary":"Fix the read."}`, refusal: classError},
+		{name: "missing class", body: `{"route":"proceed","summary":"Fix the read."}`, refusal: classError},
+		{name: "empty class", body: `{"class":"","route":"proceed","summary":"Fix the read."}`, refusal: classError},
+		{name: "blank class", body: `{"class":"  ","route":"proceed","summary":"Fix the read."}`, refusal: classError},
+		{name: "unknown route", body: `{"class":"bug","route":"later","summary":"Fix the read."}`, refusal: routeError},
+		{name: "missing route", body: `{"class":"bug","summary":"Fix the read."}`, refusal: routeError},
+		{name: "empty route", body: `{"class":"bug","route":"","summary":"Fix the read."}`, refusal: routeError},
+		{name: "blank route", body: `{"class":"bug","route":"  ","summary":"Fix the read."}`, refusal: routeError},
+		{name: "missing summary", body: `{"class":"bug","route":"proceed"}`, refusal: summaryError},
+		{name: "empty summary", body: `{"class":"bug","route":"proceed","summary":""}`, refusal: summaryError},
+		{name: "blank summary", body: `{"class":"bug","route":"proceed","summary":"  "}`, refusal: summaryError},
+		{name: "stage field", body: `{"class":"bug","route":"proceed","summary":"Fix the read.","stage":"implement"}`, refusal: `unknown field "stage"`},
+		{name: "next stage field", body: `{"class":"bug","route":"proceed","summary":"Fix the read.","next_stage":"implement"}`, refusal: `unknown field "next_stage"`},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			verdict, err := ParseTriage(block(row.body))
+			if row.refusal != "" {
+				if err == nil || !strings.Contains(err.Error(), row.refusal) {
+					t.Fatalf("verdict=%+v err=%v, want the refusal %q", verdict, err, row.refusal)
+				}
+				return
+			}
+			if err != nil || verdict.Class != row.class || verdict.Route != row.route || verdict.Summary != row.summary {
+				t.Fatalf("verdict=%+v err=%v, want %s, %s and %q", verdict, err, row.class, row.route, row.summary)
+			}
+		})
+	}
+	t.Run("first of two blocks", func(t *testing.T) {
+		first, second := `{"class":"bug","route":"parked","summary":"First verdict."}`, `{"class":"chore","route":"proceed","summary":"Second verdict."}`
+		for _, order := range []struct{ output, class, route, summary string }{
+			{block(first) + "\n" + block(second), "bug", "parked", "First verdict."},
+			{block(second) + "\n" + block(first), "chore", "proceed", "Second verdict."},
+		} {
+			verdict, err := ParseTriage(order.output)
+			if err != nil || verdict.Class != order.class || verdict.Route != order.route || verdict.Summary != order.summary {
+				t.Fatalf("verdict=%+v err=%v, want the first block: %s, %s and %q", verdict, err, order.class, order.route, order.summary)
+			}
+		}
+	})
+}
+
 func TestParseSpecValidatesMachineBlocks(t *testing.T) {
 	valid := `# Change
 

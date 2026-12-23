@@ -1084,7 +1084,7 @@ func TestCrateInsightRoute(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("insight status=%d body=%s", status, raw)
 	}
-	if got, want := crateJSONKeys(t, raw), crateSortedStrings("tasks", "branches", "whereabouts", "progress", "first_review", "forecast_days_before_target", "span"); !slices.Equal(got, want) {
+	if got, want := crateJSONKeys(t, raw), crateSortedStrings("tasks", "line", "branches", "whereabouts", "progress", "first_review", "forecast_days_before_target", "span"); !slices.Equal(got, want) {
 		t.Fatalf("view keys %v, want %v", got, want)
 	}
 	var view crateinsight.View
@@ -1093,6 +1093,7 @@ func TestCrateInsightRoute(t *testing.T) {
 	}
 	var shape struct {
 		Tasks       []json.RawMessage `json:"tasks"`
+		Line        json.RawMessage   `json:"line"`
 		Whereabouts []json.RawMessage `json:"whereabouts"`
 		Span        json.RawMessage   `json:"span"`
 		FirstReview json.RawMessage   `json:"first_review"`
@@ -1101,11 +1102,21 @@ func TestCrateInsightRoute(t *testing.T) {
 	if err := json.Unmarshal(raw, &shape); err != nil {
 		t.Fatal(err)
 	}
+	var line struct {
+		Stations []json.RawMessage `json:"stations"`
+		Legend   []json.RawMessage `json:"legend"`
+	}
+	if err := json.Unmarshal(shape.Line, &line); err != nil || len(line.Stations) != 6 || len(line.Legend) != 8 {
+		t.Fatalf("line = %s (%v), want six stations and eight legend entries", shape.Line, err)
+	}
 	for _, check := range []struct {
 		name string
 		raw  json.RawMessage
 		want []string
 	}{
+		{"line", shape.Line, crateSortedStrings("stations", "legend")},
+		{"station", line.Stations[0], crateSortedStrings("id", "label", "short_label", "count", "files", "tone")},
+		{"legend", line.Legend[0], crateSortedStrings("phase", "label", "visible")},
 		{"task", shape.Tasks[0], crateSortedStrings("id", "phase", "station", "base_branch", "created_at", "pull_request_opened_at", "changes_requested_at", "review_rounds", "merged_at", "closed_at", "depends_on", "wait_depth", "waited_on_by")},
 		{"whereabouts", shape.Whereabouts[0], crateSortedStrings("key", "branch", "task_ids")},
 		{"span", shape.Span, crateSortedStrings("start", "end")},

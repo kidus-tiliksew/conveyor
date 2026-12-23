@@ -203,7 +203,7 @@ and a change needs `create_tasks`:
 | `GET /v1/crates/{id}` | The crate row with `requirements`, `undeclared_requirements`, and `tasks` |
 | `PATCH /v1/crates/{id}` | Any of `name`, `target_date`, `branch`, `requirement_ids`, and `state`. A `target_date` or `branch` of `null` removes that field. The crate row |
 | `GET /v1/crates/{id}/activity` | `limit` (1 to 200, default 50) and `cursor`. `events`, newest first, and `next_cursor` when more remain |
-| `GET /v1/crates/{id}/insight` | The insight view: where each member is, its branch history, the branch lanes, the delivery numbers, and `span`, with `start` at the first member's creation and `end` at the read |
+| `GET /v1/crates/{id}/insight` | The insight view: where each member is, the counts, labels, and order of the line of stations, its branch history, the branch lanes, the delivery numbers, and `span`, with `start` at the first member's creation and `end` at the read |
 | `GET /v1/crates/{id}/briefing` | The briefing view: `briefing` (null, or the stored `headline`, `account`, `look_first`, `model`, `generated_at`, `generated_by`, and `current`), the live `fingerprint`, and `can_generate`. This read never calls the model |
 | `POST /v1/crates/{id}/briefing` | Needs `create_tasks`. Generates a briefing and answers the briefing view. 409 `crate_empty` for a crate with no task, 409 `crate_briefing_current` when the stored briefing is current, 503 `crate_briefing_unconfigured` with no model, and 502 `crate_briefing_failed` with a redacted `detail` |
 | `PUT /v1/tasks/{id}/crate` | `crate_id`. The task with its crate |
@@ -241,8 +241,17 @@ a review round event carries its verdict.
 The server computes every value of the insight view, and the page only
 formats them. `tasks` holds each member's `phase`, `station`, `base_branch`,
 `created_at`, `pull_request_opened_at`, `changes_requested_at`,
-`review_rounds`, `merged_at`, and `closed_at`. `branches` lists each base
-branch once. `whereabouts` groups the members as not started, on task
+`review_rounds`, `merged_at`, and `closed_at`. `line` holds what the line of
+stations shows. `line.stations` lists the six stations from Queued to Merged.
+Each one has `id`, `label`, a `short_label` for narrow screens, `count`,
+`files`, and `tone`. `count` is the number of members at the station, and a
+closed member counts at none. `files` holds lists of task IDs. Each list is one
+file on the belt, and the member nearest the next station comes first. `files`
+is empty when no member at the station waits on another member there. Then the
+order of `tasks` places the members. `tone` is the phase whose colour the
+station takes. `line.legend` lists the eight phases with `phase`, `label`, and
+`visible`, which is true when a member has that phase. `branches` lists each
+base branch once. `whereabouts` groups the members as not started, on task
 branches, and merged into each branch. `progress` has the form of the
 requirement insight progress view, with a 14-day throughput window.
 `first_review` counts the reviewed members and the members whose first review

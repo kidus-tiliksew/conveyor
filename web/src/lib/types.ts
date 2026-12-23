@@ -356,12 +356,36 @@ export interface CrateWhereabouts {
   task_ids: string[]
 }
 
+// One station of the crate's line, as internal/crateinsight writes it
+// (component-crates rule 9; DEC-227(3); DEC-232(5)). `files` holds task IDs:
+// each file runs from the member nearest the next station to the last. It is
+// empty when the task order places the station's members.
+export interface CrateLineStation {
+  id: Exclude<CrateStation, 'aside'>
+  label: string
+  // The label on a narrow screen's sign.
+  short_label: string
+  count: number
+  files: string[][]
+  // The phase whose colour the station takes.
+  tone: CratePhase
+}
+
+// Every count, label, and order value of the line of stations: the six
+// stations in line order and the eight phases in legend order. `visible` is
+// true for a phase that a member has.
+export interface CrateLine {
+  stations: CrateLineStation[]
+  legend: Array<{ phase: CratePhase; label: string; visible: boolean }>
+}
+
 // The crate insight view (component-crates, Insight view). The server
 // computes every value; the page formats them and derives none (invariant 21;
 // DEC-61). `span` runs from the first member's creation to the read instant,
 // and with no member `span.start` equals `span.end` (invariant 25).
 export interface CrateInsight {
   tasks: CrateInsightTask[]
+  line: CrateLine
   branches: string[]
   whereabouts: CrateWhereabouts[]
   progress: RequirementInsightProgress

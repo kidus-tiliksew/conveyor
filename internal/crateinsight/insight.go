@@ -66,6 +66,7 @@ func Compute(inputs Inputs, actions map[string]nextaction.Compact, now time.Time
 		task.DependsOn, task.WaitDepth, task.WaitedOnBy = values.DependsOn, values.WaitDepth, values.WaitedOnBy
 		view.Tasks = append(view.Tasks, task)
 	}
+	view.Line = LineOf(view.Tasks)
 	view.Whereabouts = WhereaboutsOf(view.Tasks, view.Branches)
 	return view
 }
@@ -549,4 +550,134 @@ func DependenciesOf(members []Member) map[string]DependencyValues {
 		values[id] = entry
 	}
 	return values
+}
+
+// LineOf returns the line's stations and legend for the view's tasks, which
+// are in the view's task order (component-crates rule 9; DEC-227(3);
+// DEC-232(5); req-crate-insights REQ-1). Closed members stand aside: they
+// count at no station, and they still show their phase in the legend.
+func LineOf(tasks []Task) Line {
+	line := Line{
+		Stations: []LineStation{
+			{ID: StationIntake, Label: "Queued", ShortLabel: "Queued", Tone: PhaseQueued},
+			{ID: StationPlan, Label: "Plan", ShortLabel: "Plan", Tone: PhasePlanning},
+			{ID: StationBuild, Label: "Build", ShortLabel: "Build", Tone: PhaseBuilding},
+			{ID: StationReview, Label: "Review", ShortLabel: "Review", Tone: PhaseReview},
+			{ID: StationGate, Label: "Merge gate", ShortLabel: "Gate", Tone: PhaseNeedsYou},
+			{ID: StationCrate, Label: "Merged", ShortLabel: "Merged", Tone: PhaseMerged},
+		},
+		Legend: []LineLegend{
+			{Phase: PhaseQueued, Label: "Queued"},
+			{Phase: PhasePlanning, Label: "Planning"},
+			{Phase: PhaseBuilding, Label: "Building"},
+			{Phase: PhaseReview, Label: "In review"},
+			{Phase: PhaseNeedsYou, Label: "Waits on a person"},
+			{Phase: PhaseBlocked, Label: "Blocked by a task"},
+			{Phase: PhaseMerged, Label: "Merged"},
+			{Phase: PhaseClosed, Label: "Closed"},
+		},
+	}
+	for i := range line.Stations {
+		station := &line.Stations[i]
+		here := []Task{}
+		for _, task := range tasks {
+			if task.Station != station.ID {
+				continue
+			}
+			here = append(here, task)
+			station.Count++
+			// A member that waits on a person colours its belt station.
+			if task.Phase == PhaseNeedsYou && onBelt(station.ID) {
+				station.Tone = PhaseNeedsYou
+			}
+		}
+		station.Files = [][]string{}
+		if onBelt(station.ID) {
+			station.Files = stationFiles(here)
+		}
+	}
+	for i := range line.Legend {
+		entry := &line.Legend[i]
+		entry.Visible = slices.ContainsFunc(tasks, func(task Task) bool { return task.Phase == entry.Phase })
+	}
+	return line
+}
+
+// onBelt reports whether a station is one of the four on the belt, the
+// stations whose members stand in files.
+func onBelt(station Station) bool {
+	switch station {
+	case StationPlan, StationBuild, StationReview, StationGate:
+		return true
+	}
+	return false
+}
+
+// stationFiles returns the files the members at one station stand in, given
+// in the view's task order (DEC-232(5)). Members that waiting entries join,
+// in either direction, form one file, and a member joined to no other forms
+// a file of its own. Files follow the task order of their first member. In a
+// file every member stands ahead of the members that wait on it, and ties
+// keep the task order. The result is empty when no member here waits on
+// another member here, and when a loop of waiting entries leaves no order.
+func stationFiles(here []Task) [][]string {
+	index := make(map[string]int, len(here))
+	for i, task := range here {
+		index[task.ID] = i
+	}
+	// waiters holds, for each member, the members here that wait on it, and
+	// waits counts the members here that each member still waits on.
+	waiters := make([][]int, len(here))
+	joined := make([][]int, len(here))
+	waits := make([]int, len(here))
+	linked := false
+	for i, task := range here {
+		for _, entry := range task.DependsOn {
+			on, ok := index[entry.ID]
+			if !ok || !entry.Waiting || !entry.Member {
+				continue
+			}
+			linked = true
+			waiters[on] = append(waiters[on], i)
+			waits[i]++
+			joined[on] = append(joined[on], i)
+			joined[i] = append(joined[i], on)
+		}
+	}
+	if !linked {
+		return [][]string{}
+	}
+	files := [][]string{}
+	seen := make([]bool, len(here))
+	for first := range here {
+		if seen[first] {
+			continue
+		}
+		seen[first] = true
+		group := []int{first}
+		for next := 0; next < len(group); next++ {
+			for _, other := range joined[group[next]] {
+				if !seen[other] {
+					seen[other] = true
+					group = append(group, other)
+				}
+			}
+		}
+		slices.Sort(group)
+		file := make([]string, 0, len(group))
+		for len(group) > 0 {
+			ready := slices.IndexFunc(group, func(i int) bool { return waits[i] == 0 })
+			if ready < 0 {
+				return [][]string{}
+			}
+			member := group[ready]
+			group = slices.Delete(group, ready, ready+1)
+			file = append(file, here[member].ID)
+			for _, waiter := range waiters[member] {
+				waits[waiter]--
+			}
+		}
+		files = append(files, file)
+	}
+	return files
 }
