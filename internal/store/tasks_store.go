@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1267,6 +1268,53 @@ func (m *memory) ListTasks(_ context.Context) ([]core.Task, error) {
 		return out[i].CreatedAt.After(out[j].CreatedAt)
 	})
 	return out, nil
+}
+
+// ListBlueprintPage selects a parent only through a child of its own
+// workspace, as the SQL backends do, and hydrates the page's tasks only.
+func (m *memory) ListBlueprintPage(ctx context.Context, page PageQuery) ([]core.Task, int, error) {
+	if err := page.Validate(); err != nil {
+		return nil, 0, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	workspace := workspaceOrDefault(ctx, "")
+	type anchor struct {
+		id        string
+		createdAt time.Time
+	}
+	children := map[string][]core.TaskRelation{}
+	selected := []anchor{}
+	for _, child := range m.tasks {
+		parent, ok := m.tasks[child.ParentTaskID]
+		if !ok || child.Workspace != parent.Workspace || !memoryTaskInScope(parent, workspace) {
+			continue
+		}
+		if len(children[parent.ID]) == 0 {
+			selected = append(selected, anchor{id: parent.ID, createdAt: parent.CreatedAt})
+		}
+		children[parent.ID] = append(children[parent.ID], core.TaskRelation{
+			ID: child.ID, Title: child.Title, State: child.State,
+			OriginSpecVersion: child.OriginSpecVersion, OriginSubID: child.OriginSubID,
+		})
+	}
+	window, total := memoryWindow(page, selected, func(a, b anchor) int {
+		return cmp.Or(b.createdAt.Compare(a.createdAt), cmp.Compare(a.id, b.id))
+	})
+	out := make([]core.Task, len(window))
+	for i, key := range window {
+		task := m.tasks[key.id]
+		if lifecycle, exists := m.github[key.id]; exists {
+			task.GitHub = &lifecycle
+		}
+		task = m.hydrateTaskLocked(task)
+		task.Children = children[key.id]
+		slices.SortFunc(task.Children, func(a, b core.TaskRelation) int {
+			return cmp.Or(cmp.Compare(a.OriginSpecVersion, b.OriginSpecVersion), cmp.Compare(a.OriginSubID, b.OriginSubID), cmp.Compare(a.ID, b.ID))
+		})
+		out[i] = task
+	}
+	return out, total, nil
 }
 
 // ListTasksFiltered omits task bodies but retains frozen policy, matching the

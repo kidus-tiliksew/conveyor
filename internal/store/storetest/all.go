@@ -57,6 +57,14 @@ type Fixture struct {
 	SeedHistoricalLink   func(*testing.T, context.Context, core.LineageLink)
 	SeedArtifact         func(*testing.T, context.Context, core.Artifact, []byte)
 	ArtifactRepairEvents func(context.Context) ([]core.Event, error)
+	// ArtifactRowCounts counts the stored files and the stored links of one
+	// file ID in one workspace, each with its own read, so a link without its
+	// file still counts. The ArtifactPermissions cases require it and never
+	// skip.
+	ArtifactRowCounts func(t *testing.T, ctx context.Context, workspace, id string) (artifacts, links int)
+	// ArtifactOwnerReason is the text the backend gives for a file whose owner
+	// of kind, named id, is not in workspace. The stores word it differently.
+	ArtifactOwnerReason func(kind ArtifactOwnerKind, workspace, id string) string
 	// WorkspaceEvents returns the bound workspace's events without a task
 	// whose kind starts with kindPrefix, ascending by (at, id). Shared cases
 	// use it where no public read exposes a workspace event kind, such as
@@ -327,6 +335,7 @@ func RunAll(t *testing.T, factory Factory) {
 	}
 	run("ListPages", func(t *testing.T) { runListPages(t, factory.fresh(t, nil)) })
 	run("CorpusWindow", func(t *testing.T) { runCorpusWindow(t, factory.fresh(t, nil)) })
+	run("HistoryLinksWindow", func(t *testing.T) { runHistoryLinksWindow(t, factory.fresh(t, nil)) })
 	run("PlanningHistoryWindows", func(t *testing.T) { runPlanningHistoryWindows(t, factory.fresh(t, nil)) })
 	run("DecisionCitationWindow", func(t *testing.T) { runDecisionCitationWindow(t, factory.fresh(t, nil)) })
 	run("NextAction", func(t *testing.T) {
@@ -449,6 +458,7 @@ func RunAll(t *testing.T, factory Factory) {
 		{"ActivityMarkerReviewRounds", true, RunActivityMarkerReviewRoundsConformance},
 		{"RequirementDetailReads", true, runRequirementDetailReads},
 		{"ArtifactRepair", true, runArtifactRepair},
+		{"ArtifactPermissions", true, runArtifactPermissions},
 		{"ImplementerEvidence", true, runImplementerEvidence},
 		{"Verification", true, runVerification},
 		{"WorkOrders", true, runWorkOrders},

@@ -185,6 +185,69 @@ func readDocumentWindow[T any](ctx context.Context, s *Store, page store.PageQue
 	return out, total, nil
 }
 
+// eachHistoryLinksRow calls scan for each row that the statement selects for
+// the sorted IDs, one statement per hydrationChunk IDs. statement renders the
+// query around the placeholder marks of a chunk, whose arguments follow args.
+// It returns the first failure of a query, of a scan, or of an iteration.
+func eachHistoryLinksRow(ctx context.Context, s *Store, scan func(*documentResultSet) error, ids []string, statement func(marks string) string, args ...any) error {
+	return eachIDChunk(ids, func(marks string, idArgs []any) error {
+		rows, err := documentRows(ctx, s.db, statement(marks), append(append([]any{}, args...), idArgs...)...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			if err = scan(rows); err != nil {
+				return err
+			}
+		}
+		return closeRows(rows)
+	})
+}
+
+// readHistoryLinksRows reads every chunk whole, or no row on a failure.
+func readHistoryLinksRows[T any](ctx context.Context, s *Store, scan func(*documentResultSet) (T, error), ids []string, statement func(marks string) string, args ...any) ([]T, error) {
+	out := []T{}
+	if err := eachHistoryLinksRow(ctx, s, func(rows *documentResultSet) error {
+		item, err := scan(rows)
+		if err == nil {
+			out = append(out, item)
+		}
+		return err
+	}, ids, statement, args...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// The three joined reads of a blueprint page. Each selects by the page's IDs
+// in the bound workspace.
+func (s *Store) ListBlueprintLinks(ctx context.Context, taskIDs []string) ([]core.RequirementServesLink, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "ListBlueprintLinks")
+	return readHistoryLinksRows(ctx, s, func(rows *documentResultSet) (core.RequirementServesLink, error) {
+		proposal, err := scanTaskContextProposal(rows)
+		return requirementServesFromTaskContextProposal(proposal), err
+	}, store.HistoryLinksIDs(taskIDs), func(marks string) string {
+		return taskContextProposalSelect + ` WHERE workspace_id=? AND target_kind=? AND task_id IN (` + marks + `) ORDER BY target_id,task_id,target_kind`
+	}, documentWorkspace(ctx), string(core.TaskContextProposalRequirement))
+}
+
+func (s *Store) ListBlueprintRequirements(ctx context.Context, requirementIDs []string) ([]core.Requirement, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "ListBlueprintRequirements")
+	return readHistoryLinksRows(ctx, s, func(rows *documentResultSet) (core.Requirement, error) { return scanRequirement(rows, "") },
+		store.HistoryLinksIDs(requirementIDs), func(marks string) string {
+			return requirementSelect + ` WHERE workspace_id=? AND archived_at IS NULL AND id IN (` + marks + `) ORDER BY id`
+		}, documentWorkspace(ctx))
+}
+
+func (s *Store) ListBlueprintSessions(ctx context.Context, taskIDs []string) ([]core.PlanningSession, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "ListBlueprintSessions")
+	return readHistoryLinksRows(ctx, s, func(rows *documentResultSet) (core.PlanningSession, error) { return scanPlanningSessionRow(rows) },
+		store.HistoryLinksIDs(taskIDs), func(marks string) string {
+			return planningSessionSelect + ` WHERE workspace_id=? AND produced_task_id IN (` + marks + `) ORDER BY updated_at DESC,id`
+		}, documentWorkspace(ctx))
+}
+
 func (s *Store) ListRequirementPage(ctx context.Context, includeArchived bool, page store.PageQuery) ([]core.Requirement, int, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ListRequirementPage")
 	return readDocumentWindow(ctx, s, page, documentWindow{

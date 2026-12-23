@@ -802,6 +802,7 @@ func TestShortDocDesignProse(t *testing.T) {
 		constant  = "possible excluded detail: code-level constant or threshold"
 		implStep  = "possible excluded detail: implementation step"
 		citations = "inline citation(s) outside Links: "
+		schema    = "possible excluded detail: table or column schema"
 	)
 	for _, tc := range []struct {
 		name, prose, want string
@@ -820,6 +821,20 @@ func TestShortDocDesignProse(t *testing.T) {
 		{"prose after the real closing fence", "```text\n    ```\n```\n\nMAX_RETRY_COUNT = 9", constant},
 		{"function edit instruction", "Edit CheckPlanDraft() to add the check.", implStep},
 		{"function named without an edit", "The check runs in CheckPlanDraft() before each push.", ""},
+		{"prose after a block on a list item line", "- ~~~text\n  code\n  ~~~\n\nMAX_RETRY_COUNT = 9", constant},
+		{"block on a bullet item line", "- ~~~text\n  MAX_RETRY_COUNT = 9\n  ~~~\n\nKeeps drafts local.", ""},
+		{"block on a numbered item line", "1. ```go\n   MAX_RETRY_COUNT = 9\n   ```\n\nKeeps drafts local.", ""},
+		{"other marker does not close a list item block", "- ~~~text\n  ```\nMAX_RETRY_COUNT = 9\n  ~~~\n\nKeeps drafts local.", ""},
+		{"list item that only mentions a marker", "- Use ~~~ to open a block.\n\nMAX_RETRY_COUNT = 9", constant},
+		{"dash underlined heading ends the Links section", "## Links\n\n- req-demo REQ-1.\n\nRules\n-----\n\nKeeps DEC-42 local.", citations + "DEC-42\n"},
+		{"equals underlined heading starts a Links section", "Links\n=====\n\n- req-demo REQ-1, DEC-42.", ""},
+		{"thematic break stays inside the Links section", "## Links\n\n- req-demo REQ-1.\n\n---\n\nSee DEC-42.", ""},
+		{"table lines split by a code block", "| column | type |\n```text\nexample\n```\n| --- | --- |", ""},
+		{"table lines next to each other", "| column | type |\n| --- | --- |", schema},
+		{"negative limit assignment", "retry_limit = -1", constant},
+		{"negative threshold literal", "threshold: -0.5", constant},
+		{"negative constant assignment", "MAX_RETRY_COUNT = -1", constant},
+		{"signed number in ordinary prose", "The limit is -1 in tests, and the limit is 5 in production.", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, draft := newPlanRepo(t, true)
@@ -1012,5 +1027,29 @@ func TestShortDocTaskLength(t *testing.T) {
 	}
 	if !strings.Contains(out, "warning: draft:task/build: short-docs: task description has ") || !strings.Contains(out, "; the limit is 400") {
 		t.Fatalf("missing task length warning:\n%s", out)
+	}
+
+	head, _, _ := strings.Cut(body, "Short task detail")
+	words := strings.Repeat("Short task detail stays readable. ", 82)
+	for _, tc := range []struct {
+		name, detail string
+		warns        bool
+	}{
+		{"words after a block on a list item line", "\n\n- ~~~text\n  code\n  ~~~\n\n" + words, true},
+		// The nested backtick lines keep the words inside the block: a tilde
+		// block closes only on tildes.
+		{"words inside a block on a list item line", "\n\n- ~~~text\n  ```text\n  " + words + "\n  ```\n  ~~~\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writePlanFile(t, draft, "tasks/build.md", head+tc.detail+"\n")
+			out, err := runPlanCommand(t, "check", draft)
+			if err != nil {
+				t.Fatalf("warning failed the check: %v\n%s", err, out)
+			}
+			got := strings.Contains(out, "warning: draft:task/build: short-docs: task description has ") && strings.Contains(out, "; the limit is 400")
+			if got != tc.warns || (!tc.warns && strings.Contains(out, "task description has")) {
+				t.Errorf("length warning = %v, want %v:\n%s", got, tc.warns, out)
+			}
+		})
 	}
 }

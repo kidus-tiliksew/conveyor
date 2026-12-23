@@ -3,7 +3,9 @@ package dispatch
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
+	"reflect"
 	"slices"
 	"sync"
 	"time"
@@ -19,7 +21,7 @@ import (
 // passes on a timer (component-runtime, Start-up checks and background loops;
 // req-quiet-idle-runtime REQ-4, AC-4.1 to AC-4.3, AC-3.4; DEC-99(6)).
 
-// The start-up GitHub reads (req-quiet-idle-runtime AC-3.4).
+// The two passes of the start-up GitHub reads.
 const (
 	StartupMergeReadinessPass = "merge_readiness"
 	StartupPullRequestsPass   = "pull_requests"
@@ -92,15 +94,223 @@ func (c *StartupChecks) RunDrift(ctx context.Context, workspaces []string) {
 }
 
 // RunGitHub reads GitHub once for every task that waits on it in each
-// workspace (req-quiet-idle-runtime AC-3.4). ReconcileMergeReadiness runs
-// unchanged; the pull_requests pass then reads the pull request of every task
-// that waits on GitHub (waitsOnGitHub). The daemon calls it once the server is wired and before it
-// serves requests (component-runtime, Start-up checks and background loops).
+// workspace. Merge readiness runs first, because only it can request an
+// automatic merge; the pull_requests pass then reads the tasks readiness did
+// not read (waitsOnGitHub). Both passes and their retries share one
+// startupPRRun, so no task is read twice and a rate limit ends both. The
+// daemon calls it once the server is wired and before it serves requests.
 func (c *StartupChecks) RunGitHub(ctx context.Context, workspaces []string) {
 	for _, workspace := range workspaces {
-		c.run(ctx, workspace, startupPass{StartupMergeReadinessPass, c.Dispatcher.ReconcileMergeReadiness})
-		c.run(ctx, workspace, startupPass{StartupPullRequestsPass, c.readPullRequestsAtStart})
+		run := newStartupPRRun(workspace, c.logf)
+		c.run(ctx, workspace, startupPass{StartupMergeReadinessPass, run.pass(c.Dispatcher.ReconcileMergeReadiness)})
+		c.run(ctx, workspace, startupPass{StartupPullRequestsPass, run.pass(c.readPullRequestsAtStart)})
 	}
+}
+
+// startupPRRun is the record of one workspace's start-up GitHub reads. It
+// lives as long as both passes and their retries, and reaches the read sites
+// through the pass context alone, so every other caller of the same code keeps
+// its own reads. The holder of the permit owns the other fields.
+type startupPRRun struct {
+	workspace string
+	logf      func(string, ...any)
+	// permit admits one pass at a time. Without it a retried pass could read a
+	// task, or read after a rate limit, while the other pass still runs.
+	permit chan struct{}
+	// read holds the tasks GitHub was asked about, whatever it answered.
+	read map[string]bool
+	// failed is the latest readiness read that got no answer.
+	failed startupPRFailure
+	// limit is GitHub's own first rate-limited answer.
+	limit   *github.Error
+	stopped bool
+}
+
+type startupPRFailure struct {
+	taskID, repository string
+	err                error
+}
+
+type startupPRRunKey struct{}
+
+func newStartupPRRun(workspace string, logf func(string, ...any)) *startupPRRun {
+	return &startupPRRun{workspace: workspace, logf: logf, permit: make(chan struct{}, 1), read: map[string]bool{}}
+}
+
+// startupPRRunFrom returns the record of the start-up pass ctx belongs to, or
+// nil outside one. Every method below accepts nil and then does nothing.
+func startupPRRunFrom(ctx context.Context) *startupPRRun {
+	run, _ := ctx.Value(startupPRRunKey{}).(*startupPRRun)
+	return run
+}
+
+// pass wraps one attempt of a start-up pass. The attempt waits for the permit
+// before it takes any task lock and gives it back on every return, so a retry
+// never sleeps while it holds the permit.
+func (r *startupPRRun) pass(body func(context.Context) (int, error)) func(context.Context) (int, error) {
+	return func(ctx context.Context) (int, error) {
+		select {
+		case r.permit <- struct{}{}:
+		default:
+			select {
+			case r.permit <- struct{}{}:
+			case <-ctx.Done():
+				return 0, ctx.Err()
+			}
+		}
+		defer func() { <-r.permit }()
+		if r.stopped {
+			return 0, nil
+		}
+		return body(context.WithValue(ctx, startupPRRunKey{}, r))
+	}
+}
+
+// limited reports whether GitHub answered a call of this start rate limited.
+func (r *startupPRRun) limited() bool { return r != nil && r.limit != nil }
+
+// alreadyRead reports whether this start asked GitHub about the task.
+func (r *startupPRRun) alreadyRead(taskID string) bool { return r != nil && r.read[taskID] }
+
+// reading marks the task as read. The caller calls GitHub next, so a task whose
+// own work fails earlier stays unread for the other pass.
+func (r *startupPRRun) reading(taskID string) {
+	if r != nil {
+		r.read[taskID] = true
+	}
+}
+
+// observed keeps a readiness read's failure for settle. A missing pull request
+// is an answer, not a failure.
+func (r *startupPRRun) observed(taskID, repository string, err error) {
+	if r == nil || err == nil || errors.Is(err, github.ErrPullRequestNotFound) {
+		return
+	}
+	r.noteLimit(err)
+	r.failed = startupPRFailure{taskID: taskID, repository: repository, err: err}
+}
+
+// noteLimit keeps the first rate-limited answer that err carries. Each GitHub
+// call whose error a wrapper, a stored text, or a later store failure can hide
+// passes its raw error here directly after the call. The task in hand still
+// finishes its own work.
+func (r *startupPRRun) noteLimit(err error) {
+	if r != nil && r.limit == nil && rateLimited(err) {
+		errors.As(err, &r.limit)
+	}
+}
+
+// stop ends the workspace's start-up reads when a read, or err, was rate
+// limited, because every later read would fail until GitHub's reset. It writes
+// the one error line for it and reports whether the reads ended.
+func (r *startupPRRun) stop(err error) bool {
+	if r == nil {
+		return false
+	}
+	r.noteLimit(err)
+	if r.limit == nil {
+		return false
+	}
+	r.stopped = true
+	reset := "unknown"
+	if !r.limit.RetryAt.IsZero() {
+		reset = r.limit.RetryAt.UTC().Format(time.RFC3339)
+	}
+	r.logf(`level=error msg="start-up GitHub reads stopped: GitHub rate limit exhausted" workspace=%s reset_at=%s err=%v`, r.workspace, reset, r.limit)
+	return true
+}
+
+// settle takes one task's readiness result. It writes the one error line for a
+// read that got no answer or was rate limited, and reports whether the
+// start-up reads ended. The error it returns is what the sweep still has to
+// log: nothing when that line covers it, and every other failure in err.
+func (r *startupPRRun) settle(taskID string, err error) (bool, error) {
+	if r == nil {
+		return false, err
+	}
+	if r.stop(err) {
+		rest, _ := besidesRead(err, isRateLimit)
+		return true, rest
+	}
+	if r.failed.err == nil || r.failed.taskID != taskID {
+		return false, err
+	}
+	failed := r.failed
+	r.failed = startupPRFailure{}
+	logStartupReadFailure(r.logf, r.workspace, taskID, failed.repository, failed.err)
+	rest, _ := besidesRead(err, func(part error) bool {
+		return reflect.TypeOf(failed.err).Comparable() && part == failed.err
+	})
+	return false, rest
+}
+
+// besidesRead returns what err reports besides the read that isRead selects,
+// and whether err reports that read at all. It compares errors and never texts:
+// the merge path hides a read error behind its own text, and a different
+// failure can happen to have the same text. An error that does not report the
+// read comes back unchanged.
+func besidesRead(err error, isRead func(error) bool) (error, bool) {
+	if isRead(err) {
+		return nil, true
+	}
+	switch wrapper := err.(type) {
+	case *unreadConfirmationError:
+		// The task's merge.failed event keeps both failures.
+		_, requested := besidesRead(wrapper.request, isRead)
+		_, read := besidesRead(wrapper.read, isRead)
+		if requested || read {
+			return nil, true
+		}
+	case *unrecordedMergeFailureError:
+		rest, found := besidesRead(wrapper.failure, isRead)
+		if !found {
+			return err, false
+		}
+		var unread *unreadConfirmationError
+		if errors.As(wrapper.failure, &unread) {
+			// No event keeps these two failures, so the log has to.
+			request, _ := besidesRead(unread.request, isRead)
+			read, _ := besidesRead(unread.read, isRead)
+			rest = errors.Join(prefixed("merge request", request), prefixed("pull request read", read))
+		}
+		return errors.Join(rest, prefixed("record merge failure", wrapper.err)), true
+	case interface{ Unwrap() []error }:
+		var rest []error
+		found := false
+		for _, part := range wrapper.Unwrap() {
+			other, reported := besidesRead(part, isRead)
+			found = found || reported
+			if other != ErrCheckStatusUnread { // the marker of the same read
+				rest = append(rest, other)
+			}
+		}
+		if found {
+			return errors.Join(rest...), true
+		}
+	case interface{ Unwrap() error }:
+		if rest, found := besidesRead(wrapper.Unwrap(), isRead); found {
+			return rest, true
+		}
+	}
+	return err, false
+}
+
+func prefixed(what string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("%s: %w", what, err)
+}
+
+// isRateLimit reports whether err itself, not an error it wraps, is GitHub's
+// rate-limited answer.
+func isRateLimit(err error) bool {
+	_, forge := err.(*github.Error)
+	return forge && rateLimited(err)
+}
+
+func logStartupReadFailure(logf func(string, ...any), workspace, taskID, repository string, err error) {
+	logf(`level=error msg="start-up GitHub read failed" workspace=%s task=%s repository=%s err=%v`, workspace, taskID, repository, err)
 }
 
 // readPullRequests reads, under the workspace GitHub App identity
@@ -112,7 +322,8 @@ func (c *StartupChecks) RunGitHub(ctx context.Context, workspaces []string) {
 // error line and is not retried, so no GitHub call repeats on a timer; a
 // failed candidate read fails the pass, which retries it. A rate-limited read
 // ends the reads and is returned, because every later read would fail until
-// GitHub's reset. It returns the number of pull requests read.
+// GitHub's reset. At start it skips each task that either pass already read.
+// It returns the number of pull requests read.
 func (c *StartupChecks) readPullRequests(ctx context.Context) (int, error) {
 	d := c.Dispatcher
 	candidates, err := startupPullRequestCandidates(ctx, d.Store)
@@ -127,6 +338,7 @@ func (c *StartupChecks) readPullRequests(ctx context.Context) (int, error) {
 		return 0, err
 	}
 	workspace, _ := store.WorkspaceFromContext(ctx)
+	run := startupPRRunFrom(ctx)
 	read := 0
 	for _, task := range candidates {
 		if err := ctx.Err(); err != nil {
@@ -136,6 +348,10 @@ func (c *StartupChecks) readPullRequests(ctx context.Context) (int, error) {
 		if !ok || repo.GitHub == "" || task.Branch == "" || d.ViewPullRequest == nil {
 			continue
 		}
+		if run.alreadyRead(task.ID) {
+			continue
+		}
+		run.reading(task.ID)
 		pr, viewErr := d.ViewPullRequest(ctx, repo.GitHub, task.Branch)
 		switch {
 		case errors.Is(viewErr, github.ErrPullRequestNotFound):
@@ -147,30 +363,28 @@ func (c *StartupChecks) readPullRequests(ctx context.Context) (int, error) {
 				// caller writes the one line for it.
 				return read, viewErr
 			}
-			c.logf(`level=error msg="start-up GitHub read failed" workspace=%s task=%s repository=%s err=%v`, workspace, task.ID, repo.GitHub, viewErr)
+			logStartupReadFailure(c.logf, workspace, task.ID, repo.GitHub, viewErr)
 		default:
 			read++
 			if _, err := d.ReconcileObservedPullRequest(ctx, task.Repo, repo.GitHub, task.ID, pr); err != nil {
-				c.logf(`level=error msg="start-up GitHub read failed" workspace=%s task=%s repository=%s err=%v`, workspace, task.ID, repo.GitHub, err)
+				logStartupReadFailure(c.logf, workspace, task.ID, repo.GitHub, err)
 			}
+		}
+		if run.limited() {
+			// A call that applied the observed merge was rate limited. The
+			// caller writes the one line for it.
+			return read, nil
 		}
 	}
 	return read, nil
 }
 
-// readPullRequestsAtStart runs the start-up pull_requests pass. A
-// rate-limited read stops the pass with one error line naming the workspace
-// and GitHub's reset time and is not retried, as no failed read is; the next
-// start or the timed fallback reads the tasks again.
+// readPullRequestsAtStart runs the start-up pull_requests pass. A rate-limited
+// read ends the start-up reads and is not retried, as no failed read is; the
+// next start or the timed fallback reads the tasks again.
 func (c *StartupChecks) readPullRequestsAtStart(ctx context.Context) (int, error) {
 	read, err := c.readPullRequests(ctx)
-	if retryAt, limited := github.RateLimitRetryAt(err); limited {
-		workspace, _ := store.WorkspaceFromContext(ctx)
-		reset := "unknown"
-		if !retryAt.IsZero() {
-			reset = retryAt.UTC().Format(time.RFC3339)
-		}
-		c.logf(`level=error msg="start-up GitHub reads stopped: GitHub rate limit exhausted" workspace=%s reset_at=%s err=%v`, workspace, reset, err)
+	if startupPRRunFrom(ctx).stop(err) {
 		return read, nil
 	}
 	return read, err

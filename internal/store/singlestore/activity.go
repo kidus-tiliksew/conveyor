@@ -75,19 +75,19 @@ func prepareArtifact(ctx context.Context, a core.Artifact, content []byte) (core
 	}
 	a.ContentType, err = core.ValidateArtifactMedia(a.ContentType, content)
 	if err != nil {
-		return core.Artifact{}, err
+		return core.Artifact{}, store.RefuseArtifact(err)
 	}
 	a.Workspace = ws
 	if a.Role == "" {
 		a.Role = core.ArtifactRoleTaskContext
 	}
 	if !a.Role.Valid() {
-		return core.Artifact{}, fmt.Errorf("invalid artifact role %q", a.Role)
+		return core.Artifact{}, store.RefuseArtifact(fmt.Errorf("invalid artifact role %q", a.Role))
 	}
 	a.ID = fmt.Sprintf("%x", sha256.Sum256(content))
 	a.SizeBytes = int64(len(content))
 	if err = a.ValidateAttachmentTarget(); err != nil {
-		return core.Artifact{}, err
+		return core.Artifact{}, store.RefuseArtifact(err)
 	}
 	if a.Role == core.ArtifactRoleTypedVerificationEvidence {
 		if a.TaskID == "" {
@@ -99,11 +99,11 @@ func prepareArtifact(ctx context.Context, a core.Artifact, content []byte) (core
 	}
 	if a.Role == core.ArtifactRoleVerificationEvidence {
 		if a.TaskID == "" {
-			return core.Artifact{}, fmt.Errorf("verification evidence must be attached directly to one task")
+			return core.Artifact{}, store.RefuseArtifact(fmt.Errorf("verification evidence must be attached directly to one task"))
 		}
 		a.ContentType, err = core.ValidateVerificationEvidenceArtifact(a.ContentType, content)
 		if err != nil {
-			return core.Artifact{}, err
+			return core.Artifact{}, store.RefuseArtifact(err)
 		}
 	}
 	if a.CreatedAt.IsZero() {
@@ -138,7 +138,13 @@ func insertArtifactTx(ctx context.Context, tx *sql.Tx, a core.Artifact, content 
 			continue
 		}
 		var exists int
-		if err := tx.QueryRowContext(ctx, `SELECT 1 FROM `+p.table+` WHERE workspace_id=? AND id=?`, a.Workspace, p.id).Scan(&exists); err != nil {
+		err := tx.QueryRowContext(ctx, `SELECT 1 FROM `+p.table+` WHERE workspace_id=? AND id=?`, a.Workspace, p.id).Scan(&exists)
+		// Only the lookup's own empty result means that the caller named an
+		// owner the workspace does not have. Any other error is a failure.
+		if err == sql.ErrNoRows {
+			return store.RefuseArtifact(notFound(err, "artifact attachment %s", p.id))
+		}
+		if err != nil {
 			return notFound(err, "artifact attachment %s", p.id)
 		}
 	}

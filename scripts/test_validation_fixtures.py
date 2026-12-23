@@ -1,8 +1,11 @@
 """Deterministic tests for owned validation fixture lifecycle and diagnostics."""
 
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -62,6 +65,111 @@ class FixtureTests(unittest.TestCase):
                 "configuration": "127.0.0.1:5432", "instance": database,
             }), "")
         return subprocess.CompletedProcess(argv, 0, "", "")
+
+    @staticmethod
+    def option(argv, name):
+        return argv[argv.index(name) + 1]
+
+    def run_owned_fixture(self, name, backend, client, timeout=()):
+        """Run the real parser and lifecycle around a real gate command."""
+        self.calls = []
+        self.config.update(backend=backend)
+        dsn = {"postgres": self.env["ROOT_URL"],
+               "singlestore": "root:private@tcp(127.0.0.1:3306)/conveyor_test"}[backend]
+        state, marker = self.root / name, self.root / (name + "-gate-ran")
+        with patch.dict(os.environ, {"ROOT_URL": dsn}), patch.object(fixtures, "_run", side_effect=client):
+            status = fixtures.main([
+                "run", "--task", name, "--backend", backend, "--url-env", "ROOT_URL",
+                "--prepared-url-env", self.config["prepared_url_env"], "--state", str(state),
+                "--minimum-free-bytes", "1", *timeout, "--", "touch", str(marker),
+            ])
+        self.assertTrue(marker.exists(), "the gate command did not run")
+        phases = [json.loads(line) for line in (state / "phases.jsonl").read_text().splitlines()]
+        return status, state, phases
+
+    def fixture_database(self, name):
+        """Return the one database entry of the run's inventory, as stored now."""
+        root = self.root / "state" / "conveyor" / name / "invocations"
+        inventory = resources.load_inventory(next(root.iterdir()))
+        entry, = [entry for entry in inventory["resources"] if entry["kind"] == "database"]
+        return entry
+
+    def test_owned_drop_budget_matrix(self):
+        rows = (
+            ("postgres-default", "postgres", (), "20s", "60s"),
+            ("postgres-explicit-short", "postgres", ("--timeout", "1s"), "1s", "1s"),
+            ("postgres-explicit-default", "postgres", ("--timeout", "20s"), "20s", "20s"),
+            ("singlestore-default", "singlestore", (), "20s", "20s"),
+            ("singlestore-explicit-short", "singlestore", ("--timeout", "1s"), "1s", "1s"),
+        )
+        for name, backend, timeout, normal, drop in rows:
+            with self.subTest(row=name):
+                sealed = []
+
+                def client(argv, env, capture=True):
+                    if "drop" in argv:
+                        sealed.append(self.fixture_database(name))
+                    return self.completed(argv, env, capture)
+
+                with patch.object(resources, "drop_database") as fallback:
+                    status, state, phases = self.run_owned_fixture(name, backend, client, timeout)
+                # Only PostgreSQL has an incarnation to read.
+                incarnation = [("incarnation", normal)] if backend == "postgres" else []
+                self.assertEqual([(self.option(call, "--action"), self.option(call, "--timeout"))
+                                  for call, _ in self.calls],
+                                 [("create", normal), *incarnation, ("probe", normal), ("probe", normal), ("drop", drop)])
+                self.assertEqual(status, 0)
+                self.assertIn(("teardown", "success"), [(p["phase"], p["outcome"]) for p in phases])
+                owner = json.loads((state / "ownership.json").read_text())
+                self.assertEqual(owner["state"], "released")
+                self.assertEqual(self.option(self.calls[-1][0], "--database"), owner["database"])
+                self.assertEqual([(entry["state"], entry["identity"]["database"]) for entry in sealed],
+                                 [("sealed", owner["database"])])
+                self.assertEqual(self.fixture_database(name)["state"], "removed")
+                fallback.assert_not_called()
+
+    def test_owned_drop_deadline_failure(self):
+        name = "deadline"
+        owner = self.root / name / "ownership.json"
+        before, recovered = [], []
+
+        def client(argv, env, capture=True):
+            result = self.completed(argv, env, capture)
+            if "drop" not in argv:
+                return result
+            before.append(owner.read_bytes())
+            return subprocess.CompletedProcess(argv, 1, "", (
+                "validation fixture postgres drop failed (client=repository-go-driver timeout=1m0s): "
+                "owned database teardown: context deadline exceeded\nexit status 2\n"))
+
+        def recover(identity, checkout, env=None):
+            # Recovery succeeds here, so only the failed drop can fail the run.
+            recovered.append((identity["database"], self.fixture_database(name)["state"]))
+            return "removed", "dropped by recovery"
+
+        stderr = io.StringIO()
+        with patch.object(resources, "drop_database", side_effect=recover), contextlib.redirect_stderr(stderr):
+            status, _, phases = self.run_owned_fixture(name, "postgres", client)
+        self.assertEqual(status, 2)
+        drops = [call for call, _ in self.calls if "drop" in call]
+        self.assertEqual([self.option(call, "--timeout") for call in drops], ["60s"])
+        self.assertEqual([owner.read_bytes()], before)
+        record = json.loads(before[0])
+        self.assertEqual(record["state"], "owned")
+        self.assertEqual(self.option(drops[0], "--database"), record["database"])
+        self.assertEqual(recovered, [(record["database"], "sealed")])
+        outcomes = [(p["phase"], p["outcome"]) for p in phases]
+        self.assertEqual([p["detail"] for p in phases if (p["phase"], p["outcome"]) == ("gate", "success")],
+                         ["exit_status=0"])
+        self.assertNotIn(("gate", "failure"), outcomes)
+        self.assertNotIn(("teardown", "success"), outcomes)
+        self.assertIn(("resource-cleanup", "success"), outcomes)
+        # The outer teardown message and the inner drop message both name the
+        # limit of the drop. The Go helper then prints the same limit as 1m0s.
+        failure = [p["detail"] for p in phases if (p["phase"], p["outcome"]) == ("teardown", "failure")][-1]
+        for text in (failure, stderr.getvalue()):
+            self.assertIn("context deadline exceeded", text)
+            self.assertEqual(re.findall(r"timeout=([^\s)]+)", text), ["60s", "60s", "1m0s"])
 
     def test_two_preparations_are_unique_and_credentials_are_not_retained(self):
         with patch.object(fixtures, "_run", side_effect=self.completed):
@@ -125,15 +233,25 @@ class FixtureTests(unittest.TestCase):
     def test_teardown_refuses_changed_ownership_and_drops_only_owned_name(self):
         with patch.object(fixtures, "_run", side_effect=self.completed):
             ownership, _ = fixtures.prepare(self.config, self.env, self.root / "owned")
-            altered = dict(ownership, database="production")
-            with self.assertRaisesRegex(fixtures.FixtureError, "ownership identity changed"):
-                fixtures.teardown(self.config, self.env, altered, self.root / "owned")
+            owner = self.root / "owned" / "ownership.json"
+            recorded = owner.read_bytes()
+            # The first name passes the name check, so only the comparison with
+            # the ownership record can refuse it.
+            for name in ("conveyor_another_owner_test", "production"):
+                with self.subTest(database=name):
+                    altered = dict(ownership, database=name)
+                    with self.assertRaisesRegex(fixtures.FixtureError, "ownership identity changed"):
+                        fixtures.teardown(self.config, self.env, altered, self.root / "owned")
+                    self.assertEqual([call for call, _ in self.calls if "drop" in call], [])
+                    self.assertEqual(owner.read_bytes(), recorded)
             fixtures.teardown(self.config, self.env, ownership, self.root / "owned")
         drop = [call for call, _ in self.calls if "drop" in call]
         self.assertEqual(len(drop), 1)
-        self.assertIn(ownership["database"], drop[0])
-        released = json.loads((self.root / "owned" / "ownership.json").read_text())
-        self.assertEqual(released["state"], "released")
+        self.assertEqual(self.option(drop[0], "--database"), ownership["database"])
+        released = json.loads(owner.read_text())
+        self.assertEqual(released.pop("state"), "released")
+        self.assertGreater(released.pop("released_at"), 0)
+        self.assertEqual(released, {key: value for key, value in ownership.items() if key != "state"})
 
     def test_diagnostic_redacts_driver_credentials_but_keeps_operation(self):
         error = fixtures._diagnostic(

@@ -1203,6 +1203,25 @@ func (s *Store) listTaskRowsSelecting(ctx context.Context, columns string, q sto
 	}
 	return out, nil
 }
+
+// ListBlueprintPage reads the count of the workspace's tasks with a child, one
+// page of them, and the relations of the page's tasks only.
+func (s *Store) ListBlueprintPage(ctx context.Context, page store.PageQuery) ([]core.Task, int, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "ListBlueprintPage")
+	tasks, total, err := readDocumentWindow(ctx, s, page, documentWindow{
+		selection: `SELECT ` + taskColumns + ` FROM tasks t`, table: `tasks t`,
+		where: ` WHERE t.workspace_id=? AND EXISTS (SELECT 1 FROM tasks child WHERE child.workspace_id=t.workspace_id AND child.parent_task_id=t.id)`,
+		order: `t.created_at DESC,t.id`,
+		args:  []any{documentWorkspace(ctx)},
+	}, func(rows *documentResultSet) (core.Task, error) { return scanTask(rows) })
+	if err != nil {
+		return nil, 0, err
+	}
+	if err = s.hydrateTaskRelationsBatch(ctx, tasks); err != nil {
+		return nil, 0, err
+	}
+	return tasks, total, nil
+}
 func (s *Store) ListTaskPage(ctx context.Context, q store.TaskOperationsQuery) (store.TaskPage, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ListTaskPage")
 	if err := q.Validate(); err != nil {

@@ -1,8 +1,10 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -667,5 +669,357 @@ func TestBlueprintsProjectionIsEmptyWithoutAnchors(t *testing.T) {
 		server.Handler().ServeHTTP(w, authenticatedMemoryRead(server, r))
 	})); len(views) != 0 {
 		t.Fatalf("blueprint views=%+v, want none", views)
+	}
+}
+
+// blueprintHistoryStore records the reads of one blueprint page in call order
+// with the IDs each selects, and fails the read that failing names.
+type blueprintHistoryStore struct {
+	*taskDetailCountingStore
+	log          []string
+	requirements []string
+	owners       []store.ArtifactOwners
+	tasks        [][]string
+	failing      string
+	failure      error
+}
+
+func newBlueprintHistoryStore() *blueprintHistoryStore {
+	return &blueprintHistoryStore{taskDetailCountingStore: newTaskDetailCountingStore(store.NewMemory())}
+}
+
+func (s *blueprintHistoryStore) read(name string) error {
+	s.log = append(s.log, name)
+	if s.failing == name {
+		return s.failure
+	}
+	return nil
+}
+
+func (s *blueprintHistoryStore) restart() map[string]int {
+	s.log, s.requirements, s.owners, s.tasks = nil, nil, nil, nil
+	return s.reset()
+}
+
+func (s *blueprintHistoryStore) ListBlueprintPage(ctx context.Context, page store.PageQuery) ([]core.Task, int, error) {
+	if err := s.read("anchors"); err != nil {
+		return nil, 0, err
+	}
+	return s.taskDetailCountingStore.ListBlueprintPage(ctx, page)
+}
+
+func (s *blueprintHistoryStore) ListBlueprintLinks(ctx context.Context, ids []string) ([]core.RequirementServesLink, error) {
+	if err := s.read("links"); err != nil {
+		return nil, err
+	}
+	s.tasks = append(s.tasks, slices.Clone(ids))
+	return s.taskDetailCountingStore.ListBlueprintLinks(ctx, ids)
+}
+
+func (s *blueprintHistoryStore) ListBlueprintRequirements(ctx context.Context, ids []string) ([]core.Requirement, error) {
+	if err := s.read("requirements"); err != nil {
+		return nil, err
+	}
+	s.requirements = append(s.requirements, ids...)
+	return s.taskDetailCountingStore.ListBlueprintRequirements(ctx, ids)
+}
+
+func (s *blueprintHistoryStore) ListArtifactsForOwners(ctx context.Context, owners store.ArtifactOwners) ([]core.Artifact, error) {
+	if err := s.read("artifacts"); err != nil {
+		return nil, err
+	}
+	s.owners = append(s.owners, owners)
+	s.count("ListArtifactsForOwners")
+	return s.taskDetailCountingStore.ListArtifactsForOwners(ctx, owners)
+}
+
+func (s *blueprintHistoryStore) ListBlueprintSessions(ctx context.Context, ids []string) ([]core.PlanningSession, error) {
+	if err := s.read("sessions"); err != nil {
+		return nil, err
+	}
+	s.tasks = append(s.tasks, slices.Clone(ids))
+	return s.taskDetailCountingStore.ListBlueprintSessions(ctx, ids)
+}
+
+func (s *blueprintHistoryStore) ListEvents(ctx context.Context, id string) ([]core.Event, error) {
+	if s.failing == "events" {
+		return nil, s.failure
+	}
+	return s.taskDetailCountingStore.ListEvents(ctx, id)
+}
+
+func (s *blueprintHistoryStore) GetApprovedSpecVersion(ctx context.Context, id string) (core.SpecVersion, bool, error) {
+	if s.failing == "plan" {
+		return core.SpecVersion{}, false, s.failure
+	}
+	return s.taskDetailCountingStore.GetApprovedSpecVersion(ctx, id)
+}
+
+// blueprintHistoryAnchors stores count tasks with one child each and returns
+// their IDs newest first. The two oldest share a creation time.
+func blueprintHistoryAnchors(t *testing.T, ctx context.Context, st store.Store, count int) []string {
+	t.Helper()
+	ids := make([]string, count)
+	for i := range ids {
+		n := count - i
+		ids[i] = fmt.Sprintf("anchor-%03d", n)
+		if n <= 2 {
+			// Equal times are in ascending ID order.
+			ids[i] = fmt.Sprintf("anchor-%03d", 3-n)
+		}
+		for _, task := range []core.Task{{ID: ids[i]}, {ID: ids[i] + "-child", ParentTaskID: ids[i], OriginSpecVersion: 1, OriginSubID: "SUB-1"}} {
+			task.Workspace, task.Repo, task.BaseBranch, task.Branch, task.State = "demo", "conveyor", "main", "conveyor/"+task.ID, core.TaskQueued
+			task.CreatedAt = time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC).Add(time.Duration(max(n, 2)) * time.Minute)
+			if err := st.CreateTask(ctx, task); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	return ids
+}
+
+func blueprintHistoryContext(t *testing.T) context.Context {
+	t.Helper()
+	return store.WithWorkspace(store.WithActor(t.Context(), store.Actor{ID: "corpus-window-operator", Role: core.ActorHuman}), "demo")
+}
+
+func blueprintHistoryPage(t *testing.T, server *Server, query string) ([]blueprintView, http.Header) {
+	t.Helper()
+	response := corpusPageGet(server, "/v1/blueprints", query, "token")
+	var views []blueprintView
+	if err := json.Unmarshal(response.Body.Bytes(), &views); response.Code != http.StatusOK || err != nil {
+		t.Fatalf("%q: status %d, body %.200q, err %v", query, response.Code, response.Body, err)
+	}
+	return views, response.Header()
+}
+
+// blueprintCrateStore serves tasks that hold a crate whose name cannot be read.
+type blueprintCrateStore struct {
+	crateBackend
+	failure error
+	reads   int
+}
+
+func (s *blueprintCrateStore) CrateNames(ctx context.Context, ids []string) (map[string]string, error) {
+	s.reads++
+	if s.failure != nil {
+		return nil, s.failure
+	}
+	return s.crateBackend.CrateNames(ctx, ids)
+}
+
+// TestBlueprintHistoryPage: GET /v1/blueprints serves 101 anchors one page at a
+// time and leaves out a task with no child. Any failed read of a page answers
+// the generic 500 with no paging header (DEC-197 rule 5; component-http-api).
+func TestBlueprintHistoryPage(t *testing.T) {
+	requireCorpusWindow(t, corpusWindowRoute{
+		name: "blueprints", path: "/v1/blueprints", reads: []string{"ListBlueprintPage"}, key: corpusWindowRowKey("task.id"),
+		seed: func(t *testing.T, ctx context.Context, st store.Store) []string {
+			leaf := core.Task{ID: "leaf", Workspace: "demo", Repo: "conveyor", BaseBranch: "main", Branch: "conveyor/leaf", State: core.TaskQueued, CreatedAt: time.Now().UTC()}
+			if err := st.CreateTask(ctx, leaf); err != nil {
+				t.Fatal(err)
+			}
+			return blueprintHistoryAnchors(t, ctx, st, corpusWindowRowCount)
+		},
+	})
+
+	st := newBlueprintHistoryStore()
+	server := NewServer(st)
+	server.Workspace, server.BearerToken = "demo", "token"
+	requireCorpusPageAnswer(t, "no blueprint", corpusPageGet(server, "/v1/blueprints", "", "token"), nil,
+		corpusArrayPageAnswer{status: http.StatusOK, body: "[]\n", paging: []string{"0", "100", "0"}})
+	if !slices.Equal(st.log, []string{"anchors"}) {
+		t.Fatalf("an empty page reads %v, want the anchors only", st.log)
+	}
+	ctx := blueprintHistoryContext(t)
+	blueprintHistoryAnchors(t, ctx, st, 1)
+	for _, name := range []string{"anchors", "links", "requirements", "artifacts", "sessions", "events", "plan"} {
+		st.failing = ""
+		if views, header := blueprintHistoryPage(t, server, ""); len(views) != 1 || header.Get("X-Conveyor-Total") != "1" {
+			t.Fatalf("control of %s: %d blueprints of %s, want 1 of 1", name, len(views), header.Get("X-Conveyor-Total"))
+		}
+		requireHistoryPageFailure(t, "failed "+name, func(failure error) *httptest.ResponseRecorder {
+			st.failing, st.failure = name, failure
+			return corpusPageGet(server, "/v1/blueprints", "", "token")
+		})
+	}
+
+	// The crate names are read after the views and before the paging headers.
+	named := &blueprintCrateStore{crateBackend: store.NewMemory().(crateBackend)}
+	crate, err := named.CreateCrate(ctx, store.CrateInput{Name: "Named crate"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	anchor := blueprintHistoryAnchors(t, ctx, named, 1)[0]
+	if _, err = named.SetTaskCrate(ctx, anchor, crate.ID, nil); err != nil {
+		t.Fatal(err)
+	}
+	server = NewServer(named)
+	server.Workspace, server.BearerToken = "demo", "token"
+	views, header := blueprintHistoryPage(t, server, "")
+	if len(views) != 1 || views[0].Task.Crate == nil || views[0].Task.Crate.Name != "Named crate" || header.Get("X-Conveyor-Total") != "1" || named.reads != 1 {
+		t.Fatalf("blueprints %+v of %s after %d name reads, want the crate name after one read", views, header.Get("X-Conveyor-Total"), named.reads)
+	}
+	requireHistoryPageFailure(t, "failed crate names", func(failure error) *httptest.ResponseRecorder {
+		named.failure = failure
+		return corpusPageGet(server, "/v1/blueprints", "", "token")
+	})
+}
+
+// TestBlueprintHistoryScope: with 201 anchors, a page reads the links,
+// requirements, artifacts, and sessions of its own anchors, and never the whole
+// workspace. Every anchor is on exactly one of two pages, and the last one's
+// task read still answers.
+func TestBlueprintHistoryScope(t *testing.T) {
+	st, ctx := newBlueprintHistoryStore(), blueprintHistoryContext(t)
+	server := NewServer(st)
+	server.Workspace, server.BearerToken = "demo", "token"
+	anchors := blueprintHistoryAnchors(t, ctx, st, 201)
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, id := range []string{"req-history-a", "req-history-b", "req-history-c", "req-history-d", "req-history-last", "req-history-unserved"} {
+		_, version, err := st.CreateRequirement(ctx, core.Requirement{ID: id, Slug: id, Title: "Title of " + id}, core.RequirementVersion{Content: "# Title of " + id, Origin: core.RequirementOriginOperator, Statements: []core.RequirementStatement{{ID: "REQ-1", Statement: "Bound the read."}}})
+		must(err)
+		_, _, err = st.ConfirmRequirementVersion(ctx, id, version.Version)
+		must(err)
+	}
+	first, last := anchors[0], anchors[200]
+	for _, link := range []struct {
+		task, requirement string
+		confirm           bool
+	}{
+		{first, "req-history-c", true}, {first, "req-history-b", false}, {first, "req-history-a", true}, {first, "req-history-d", false},
+		{last, "req-history-last", true},
+	} {
+		_, err := st.ProposeRequirementServes(ctx, link.task, link.requirement, core.RequirementServesPlanning, link.confirm)
+		must(err)
+	}
+	_, err := st.DismissRequirementServes(ctx, first, "req-history-d")
+	must(err)
+	must(st.ArchiveRequirement(ctx, "req-history-c", "operator", nil))
+	for _, session := range []struct{ id, task string }{{"session-older", first}, {"session-newer", first}, {"session-last", last}} {
+		_, err = st.CreatePlanningSession(ctx, core.PlanningSession{ID: session.id, Title: session.id, Goal: core.PlanningGoalBlueprint})
+		must(err)
+		_, err = st.FinalizePlanningSession(ctx, store.PlanningFinalizeRequest{SessionID: session.id, TaskID: session.task})
+		must(err)
+	}
+	for _, owner := range []string{first, last} {
+		_, err = st.CreateArtifact(ctx, core.Artifact{Name: "file-" + owner, ContentType: "text/plain", TaskID: owner}, []byte(owner))
+		must(err)
+	}
+	// The second anchor has two more children, stored out of order.
+	for _, child := range []struct{ parent, id, sub string }{{anchors[1], "extra-b", "SUB-3"}, {anchors[1], "extra-a", "SUB-2"}} {
+		must(st.CreateTask(ctx, core.Task{ID: child.id, Workspace: "demo", Repo: "conveyor", BaseBranch: "main", Branch: "conveyor/" + child.id, State: core.TaskQueued,
+			CreatedAt: time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC), ParentTaskID: child.parent, OriginSpecVersion: 1, OriginSubID: child.sub}))
+	}
+
+	// The recorder sees each whole-workspace read when one happens.
+	st.restart()
+	wholeReads := []string{"ListTasks", "ListRequirementServes", "ListTaskContextProposals", "ListRequirements", "ListArtifacts", "ListPlanningSessions"}
+	_, err = st.ListTasks(ctx)
+	must(err)
+	_, err = st.ListRequirementServes(ctx)
+	must(err)
+	_, err = st.ListTaskContextProposals(ctx, "", "")
+	must(err)
+	_, err = st.ListRequirements(ctx, false)
+	must(err)
+	_, err = st.ListArtifacts(ctx)
+	must(err)
+	_, err = st.ListPlanningSessions(ctx)
+	must(err)
+	calls := st.restart()
+	for _, name := range wholeReads {
+		if calls[name] != 1 {
+			t.Fatalf("recorder saw %v, want %s once", calls, name)
+		}
+	}
+
+	served := []string{}
+	for _, page := range []struct {
+		query        string
+		anchors      []string
+		requirements []string
+	}{
+		{"limit=1", anchors[:1], []string{"req-history-a", "req-history-c"}},
+		{"limit=100", anchors[:100], []string{"req-history-a", "req-history-c"}},
+		{"limit=200", anchors[:200], []string{"req-history-a", "req-history-c"}},
+		{"limit=200&offset=200", anchors[200:], []string{"req-history-last"}},
+	} {
+		st.restart()
+		views, header := blueprintHistoryPage(t, server, page.query)
+		log, requirements, owners, tasks := st.log, st.requirements, st.owners, st.tasks
+		calls := st.restart()
+		ids := make([]string, len(views))
+		for i, view := range views {
+			ids[i] = view.Task.ID
+		}
+		if !slices.Equal(ids, page.anchors) || header.Get("X-Conveyor-Total") != "201" {
+			t.Fatalf("%s: %d blueprints %v of %s, want %d %v of 201", page.query, len(ids), ids, header.Get("X-Conveyor-Total"), len(page.anchors), page.anchors)
+		}
+		if strings.HasPrefix(page.query, "limit=200") {
+			served = append(served, ids...)
+		}
+		if !slices.Equal(log, []string{"anchors", "links", "requirements", "artifacts", "sessions"}) {
+			t.Fatalf("%s: reads %v, want the links before the requirements they name", page.query, log)
+		}
+		if !slices.Equal(requirements, page.requirements) {
+			t.Fatalf("%s: requirements read %v, want %v", page.query, requirements, page.requirements)
+		}
+		if len(owners) != 1 || !slices.Equal(owners[0].TaskIDs, page.anchors) || len(owners[0].RequirementIDs)+len(owners[0].SessionIDs) != 0 {
+			t.Fatalf("%s: artifact owners %+v, want the page's anchors", page.query, owners)
+		}
+		if len(tasks) != 2 || !slices.Equal(tasks[0], page.anchors) || !slices.Equal(tasks[1], page.anchors) {
+			t.Fatalf("%s: link and session reads name %v, want the page's anchors", page.query, tasks)
+		}
+		want := map[string]int{"ListBlueprintPage": 1, "ListBlueprintLinks": 1, "ListBlueprintRequirements": 1, "ListArtifactsForOwners": 1, "ListBlueprintSessions": 1,
+			"ListEvents": len(page.anchors), "GetApprovedSpecVersion": len(page.anchors)}
+		if !maps.Equal(calls, want) {
+			t.Fatalf("%s: store reads %v, want %v", page.query, calls, want)
+		}
+	}
+	slices.Sort(served)
+	if len(served) != 201 || len(slices.Compact(served)) != 201 {
+		t.Fatalf("two pages of 200 serve %d blueprints, want 201 distinct ones", len(served))
+	}
+
+	views, _ := blueprintHistoryPage(t, server, "limit=2")
+	view := views[0]
+	links := []string{}
+	for _, link := range view.RequirementLinks {
+		links = append(links, link.RequirementID+" "+string(link.State))
+	}
+	if want := []string{"req-history-a confirmed", "req-history-b proposed", "req-history-c confirmed", "req-history-d dismissed"}; !slices.Equal(links, want) {
+		t.Fatalf("links %v, want %v", links, want)
+	}
+	if want := []blueprintRequirementRef{{ID: "req-history-a", Slug: "req-history-a", Title: "Title of req-history-a"}}; !slices.Equal(view.Serves, want) {
+		t.Fatalf("serves %+v, want %+v without the archived requirement", view.Serves, want)
+	}
+	// The older session of a task wins, as it always did.
+	if view.PlanningSession == nil || view.PlanningSession.ID != "session-older" || len(view.Artifacts) != 1 || view.Artifacts[0].DownloadURL == "" {
+		t.Fatalf("session %+v and artifacts %+v, want the older session and one file", view.PlanningSession, view.Artifacts)
+	}
+	children := []string{}
+	for _, child := range views[1].Children {
+		children = append(children, child.ID)
+	}
+	if want := []string{anchors[1] + "-child", "extra-a", "extra-b"}; !slices.Equal(children, want) || len(view.Children) != 1 {
+		t.Fatalf("children %v and %+v, want %v and one", children, view.Children, want)
+	}
+
+	// The blueprint page of the dashboard reads the anchor from the last page
+	// and its task.
+	final, _ := blueprintHistoryPage(t, server, "limit=200&offset=200")
+	detail := ownedRouteGet(t, server, "/v1/tasks/"+last+"?workspace_id=demo")
+	var task core.Task
+	if err := json.Unmarshal(detail.Body.Bytes(), &task); detail.Code != http.StatusOK || err != nil || task.ID != last {
+		t.Fatalf("task read of the last anchor: status %d, task %q, err %v", detail.Code, task.ID, err)
+	}
+	if len(final) != 1 || final[0].Task.ID != last || final[0].PlanningSession == nil || final[0].PlanningSession.ID != "session-last" || len(final[0].Serves) != 1 {
+		t.Fatalf("last page %+v, want the last anchor with its session and requirement", final)
 	}
 }

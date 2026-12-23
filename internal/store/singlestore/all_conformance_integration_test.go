@@ -491,6 +491,17 @@ func TestSingleStoreConformanceIntegration(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+			}, ArtifactRowCounts: func(t *testing.T, ctx context.Context, workspace, id string) (artifacts, links int) {
+				t.Helper()
+				if err := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM artifacts WHERE workspace_id=? AND id=?`, workspace, id).Scan(&artifacts); err != nil {
+					t.Fatal(err)
+				}
+				if err := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM artifact_links WHERE workspace_id=? AND artifact_id=?`, workspace, id).Scan(&links); err != nil {
+					t.Fatal(err)
+				}
+				return artifacts, links
+			}, ArtifactOwnerReason: func(_ storetest.ArtifactOwnerKind, _, id string) string {
+				return "resource not found: artifact attachment " + id
 			}, SeedEvents: func(t *testing.T, ctx context.Context, base int64, events []core.Event) []core.Event {
 				return singlestoreSeedEvents(t, st, ctx, base, events)
 			}, SetMapFinishedTimes: func(t *testing.T, ctx context.Context, times map[string]time.Time) {

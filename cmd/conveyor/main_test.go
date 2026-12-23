@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"maps"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,6 +17,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -2524,5 +2528,448 @@ func TestCheckoutAttachWithSameNameTagAndBranch(t *testing.T) {
 	}
 	if reusedFromPrimary != canonicalReleasePath || lts.attachRequests != 1 || len(lts.events) != 1 {
 		t.Fatalf("plain reuse state: out=%q reqs=%d events=%+v", reusedFromPrimary, lts.attachRequests, lts.events)
+	}
+}
+
+// recordedCLIServer keeps every request line that a command sent, and fails a
+// request that lacks the workspace or the credential.
+type recordedCLIServer struct {
+	*httptest.Server
+	mu       sync.Mutex
+	requests []string
+}
+
+func newRecordedCLIServer(t *testing.T, serve http.HandlerFunc) *recordedCLIServer {
+	t.Helper()
+	recorded := &recordedCLIServer{}
+	recorded.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		line := r.Method + " " + r.URL.EscapedPath()
+		if r.URL.RawQuery != "" {
+			line += "?" + r.URL.RawQuery
+		}
+		if r.Header.Get("X-Workspace-ID") != "demo" || r.Header.Get("Authorization") != "Bearer token" {
+			line += " without the demo workspace or the credential"
+		}
+		recorded.mu.Lock()
+		recorded.requests = append(recorded.requests, line)
+		recorded.mu.Unlock()
+		serve(w, r)
+	}))
+	t.Cleanup(recorded.Close)
+	previous := workspaceFlag
+	workspaceFlag = "demo"
+	t.Cleanup(func() { workspaceFlag = previous })
+	t.Setenv("CONVEYOR_ADDR", recorded.URL)
+	t.Setenv("CONVEYOR_API_TOKEN", "token")
+	return recorded
+}
+
+// take returns the requests since the last call.
+func (s *recordedCLIServer) take() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	taken := s.requests
+	s.requests = nil
+	return taken
+}
+
+var errRefusedWrite = errors.New("write refused")
+
+// refusingWriter fails every write, as a closed pipe does.
+type refusingWriter struct{}
+
+func (refusingWriter) Write([]byte) (int, error) { return 0, errRefusedWrite }
+
+func runTaskSplit(args ...string) (stdout, stderr string, err error) {
+	root := taskRoot()
+	var out, errOut strings.Builder
+	root.SetOut(&out)
+	root.SetErr(&errOut)
+	root.SetArgs(append([]string{"task"}, args...))
+	err = root.Execute()
+	return out.String(), errOut.String(), err
+}
+
+func TestTaskEventPageCLI(t *testing.T) {
+	// The server's order: time first, then event ID. Rows two and three share
+	// one time across the first page boundary, and the IDs do not rise overall.
+	rows := []string{
+		`{"id":40,"task_id":"task/1 a","kind":"task.created","actor_id":"user:ada","actor_role":"user","payload":{"n": 1},"at":"2026-12-22T09:00:00.100Z"}`,
+		`{"id":7,"task_id":"task/1 a","kind":"job.created","actor_id":"dispatcher","actor_role":"system","payload":{},"at":"2026-12-22T09:00:01.500Z"}`,
+		`{"id":9,"task_id":"task/1 a","kind":"work_order.usage_reported","actor_id":"agent:one","actor_role":"agent","actor_owner_user_id":"usr_ada","payload":{ "tokens_in": 9007199254740993, "nested": {"deep": [9007199254740995, "a  b"]} },"at":"2026-12-22T09:00:01.500Z"}`,
+		`{"id":8,"task_id":"task/1 a","kind":"task.note","actor_id":"user:ada","actor_role":"user","payload":null,"at":"2026-12-22T09:00:02Z"}`,
+	}
+	header := []string{"AT", "KIND", "ACTOR_ID", "ACTOR_ROLE", "ACTOR_OWNER_USER_ID", "PAYLOAD"}
+	want := [][]string{
+		{"2026-12-22T09:00:00.100Z", "task.created", "user:ada", "user", "", `{"n":1}`},
+		{"2026-12-22T09:00:01.500Z", "job.created", "dispatcher", "system", "", `{}`},
+		{"2026-12-22T09:00:01.500Z", "work_order.usage_reported", "agent:one", "agent", "usr_ada", `{"tokens_in":9007199254740993,"nested":{"deep":[9007199254740995,"a  b"]}}`},
+		{"2026-12-22T09:00:02Z", "task.note", "user:ada", "user", "", `null`},
+	}
+	total := "4"
+	server := newRecordedCLIServer(t, func(w http.ResponseWriter, r *http.Request) {
+		limit, offset := 100, 0
+		if raw := r.URL.Query().Get("limit"); raw != "" {
+			limit, _ = strconv.Atoi(raw)
+			if limit < 1 || limit > 200 {
+				http.Error(w, "limit must be between 1 and 200", http.StatusBadRequest)
+				return
+			}
+		}
+		if raw := r.URL.Query().Get("offset"); raw != "" {
+			var err error
+			if offset, err = strconv.Atoi(raw); err != nil || offset < 0 || offset > 2147483647 {
+				http.Error(w, "offset must be between 0 and 2147483647", http.StatusBadRequest)
+				return
+			}
+		}
+		start := min(offset, len(rows))
+		if total != "" {
+			w.Header().Set("X-Conveyor-Total", total)
+		}
+		_, _ = io.WriteString(w, "["+strings.Join(rows[start:min(start+limit, len(rows))], ",")+"]")
+	})
+	const route = "GET /v1/tasks/task%2F1%20a/events"
+	// columns cuts each printed line at the positions of the header names, so
+	// a blank owner stays a blank column.
+	columns := func(output string) [][]string {
+		t.Helper()
+		lines := strings.Split(strings.TrimSuffix(output, "\n"), "\n")
+		if got := strings.Fields(lines[0]); !slices.Equal(got, header) {
+			t.Fatalf("header = %q, want %q", got, header)
+		}
+		parsed := [][]string{}
+		for _, line := range lines[1:] {
+			var row []string
+			for i, name := range header {
+				start, end := strings.Index(lines[0], name), len(line)
+				if i+1 < len(header) {
+					end = strings.Index(lines[0], header[i+1])
+				}
+				row = append(row, strings.TrimRight(line[start:end], " "))
+			}
+			parsed = append(parsed, row)
+		}
+		return parsed
+	}
+	page := func(wantRequest, wantRange string, wantRows [][]string, flags ...string) [][]string {
+		t.Helper()
+		stdout, stderr, err := runTaskSplit(append([]string{"events", "task/1 a"}, flags...)...)
+		if got := server.take(); !slices.Equal(got, []string{wantRequest}) {
+			t.Errorf("%q sent %q, want %q", flags, got, wantRequest)
+		}
+		if err != nil {
+			t.Fatalf("%q: %v", flags, err)
+		}
+		got := columns(stdout)
+		if !slices.EqualFunc(got, wantRows, slices.Equal[[]string]) {
+			t.Fatalf("%q rows\n got %q\nwant %q", flags, got, wantRows)
+		}
+		if stderr != wantRange {
+			t.Fatalf("%q range = %q, want %q", flags, stderr, wantRange)
+		}
+		return got
+	}
+
+	page(route, "", want)
+	first := page(route+"?limit=2", "showing events 1-2 of 4; use --limit and --offset for more\n", want[:2], "--limit", "2")
+	second := page(route+"?limit=2&offset=2", "showing events 3-4 of 4; use --limit and --offset for more\n", want[2:], "--limit", "2", "--offset", "2")
+	if joined := append(first, second...); !slices.EqualFunc(joined, want, slices.Equal[[]string]) {
+		t.Fatalf("the two pages join to %q, want %q", joined, want)
+	}
+	page(route+"?limit=2&offset=0", "showing events 1-2 of 4; use --limit and --offset for more\n", want[:2], "--limit", "2", "--offset", "0")
+	page(route+"?limit=2&offset=9", "showing events 9-9 of 4; use --limit and --offset for more\n", nil, "--limit", "2", "--offset", "9")
+
+	for _, refusal := range []struct {
+		args, requests []string
+		message        string
+	}{
+		{[]string{"task/1 a", "--offset", "0"}, nil, "--offset requires --limit"},
+		{[]string{"task/1 a", "--offset", "3"}, nil, "--offset requires --limit"},
+		{nil, nil, "accepts 1 arg(s), received 0"},
+		{[]string{"task/1 a", "other"}, nil, "accepts 1 arg(s), received 2"},
+		{[]string{"task/1 a", "--state", "queued"}, nil, "unknown flag: --state"},
+		{[]string{"task/1 a", "--limit", "0"}, []string{route + "?limit=0"}, "400 Bad Request: limit must be between 1 and 200"},
+		{[]string{"task/1 a", "--limit", "201"}, []string{route + "?limit=201"}, "400 Bad Request: limit must be between 1 and 200"},
+		{[]string{"task/1 a", "--limit", "2", "--offset=-1"}, []string{route + "?limit=2&offset=-1"}, "400 Bad Request: offset must be between 0 and 2147483647"},
+	} {
+		stdout, _, err := runTaskSplit(append([]string{"events"}, refusal.args...)...)
+		if got := server.take(); !slices.Equal(got, refusal.requests) {
+			t.Fatalf("%q sent %q, want %q", refusal.args, got, refusal.requests)
+		}
+		if err == nil || err.Error() != refusal.message {
+			t.Fatalf("%q error = %v, want %q", refusal.args, err, refusal.message)
+		}
+		if stdout != "" {
+			t.Fatalf("%q printed %q beside its error", refusal.args, stdout)
+		}
+	}
+
+	// The same server with no total prints the rows and no range.
+	total = ""
+	page(route+"?limit=2", "", want[:2], "--limit", "2")
+	total = "many"
+	stdout, _, err := runTaskSplit("events", "task/1 a")
+	if got := server.take(); !slices.Equal(got, []string{route}) {
+		t.Fatalf("bad total sent %q", got)
+	}
+	if err == nil || err.Error() != `invalid X-Conveyor-Total "many"` || stdout != "" {
+		t.Fatalf("bad total: error = %v, output = %q", err, stdout)
+	}
+}
+
+func TestTaskShowUsageByOrigin(t *testing.T) {
+	const (
+		mixed  = `{"provider":{"tokens_in":11,"tokens_out":3,"cache_read_tokens":0,"cache_write_tokens":0},"self_reported":{"tokens_in":23,"tokens_out":7,"cache_read_tokens":5,"cache_write_tokens":2,"cost_usd":0}}`
+		single = `{"self_reported":{"tokens_in":23,"tokens_out":7,"cache_read_tokens":5,"cache_write_tokens":2,"cost_usd":0}}`
+	)
+	cost := func(value float64) *float64 { return &value }
+	job := func(id, runner string, in, out, cacheRead, cacheWrite int64, price *float64) core.Job {
+		return core.Job{ID: id, TaskID: "task-1", Runner: runner, TokensIn: in, TokensOut: out, CacheReadTokens: cacheRead, CacheWriteTokens: cacheWrite, CostUSD: price}
+	}
+	// Each order carries figures that differ from its job's, so a total that
+	// reads an order's figures shows.
+	order := func(id string, selfReported bool) core.WorkOrder {
+		return core.WorkOrder{ID: id, TaskID: "task-1", JobID: id, SelfReported: selfReported, UsageReported: true, TokensIn: 800001, TokensOut: 800002, CostUSD: 800003}
+	}
+	triage := job("triage", "in-process", 11, 3, 0, 0, nil)
+	counted := job("implement/1 a", "external", 23, 7, 5, 2, cost(0))
+	const countedRead = "GET /v1/work-orders/implement%2F1%20a"
+
+	type answers struct {
+		jobs   []core.Job
+		orders map[string]core.WorkOrder
+		// fail replaces the answer of the order read.
+		fail http.HandlerFunc
+	}
+	// serve pages the jobs one at a time, so a total needs every page.
+	serve := func(t *testing.T, a *answers) *recordedCLIServer {
+		return newRecordedCLIServer(t, func(w http.ResponseWriter, r *http.Request) {
+			switch id, isOrder := strings.CutPrefix(r.URL.Path, "/v1/work-orders/"); {
+			case isOrder && a.fail != nil:
+				a.fail(w, r)
+			case isOrder:
+				stored, ok := a.orders[id]
+				if !ok {
+					http.Error(w, "work order not found", http.StatusNotFound)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(stored)
+			case r.URL.Path == "/v1/tasks/task-1":
+				_ = json.NewEncoder(w).Encode(core.Task{ID: "task-1", Title: "Usage", PlanState: core.PlanCompleted})
+			case r.URL.Path == "/v1/tasks/task-1/jobs":
+				offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+				w.Header().Set("X-Conveyor-Total", strconv.Itoa(len(a.jobs)))
+				_ = json.NewEncoder(w).Encode(a.jobs[min(offset, len(a.jobs)):min(offset+1, len(a.jobs))])
+			default:
+				http.NotFound(w, r)
+			}
+		})
+	}
+	orderReads := func(requests []string) []string {
+		var reads []string
+		for _, request := range requests {
+			if strings.Contains(request, "/v1/work-orders") {
+				reads = append(reads, request)
+			}
+		}
+		return reads
+	}
+	check := func(t *testing.T, server *recordedCLIServer, jobs []core.Job, reads []string, want string) {
+		t.Helper()
+		stdout, stderr, err := runTaskSplit("show", "task-1")
+		requests := server.take()
+		if len(requests) == 0 || requests[0] != "GET /v1/tasks/task-1" {
+			t.Fatalf("requests = %q, want the task read first", requests)
+		}
+		if got := orderReads(requests); !slices.Equal(got, reads) {
+			t.Errorf("order reads = %q, want %q", got, reads)
+		}
+		if err != nil {
+			t.Fatalf("task show: %v", err)
+		}
+		if stderr != "Plan state: completed\n" {
+			t.Fatalf("standard error = %q", stderr)
+		}
+		var shown struct {
+			Task  core.Task       `json:"task"`
+			Jobs  []core.Job      `json:"jobs"`
+			Usage json.RawMessage `json:"usage"`
+		}
+		if err = json.Unmarshal([]byte(stdout), &shown); err != nil {
+			t.Fatalf("output %q: %v", stdout, err)
+		}
+		if shown.Task.ID != "task-1" || shown.Task.Title != "Usage" || len(shown.Jobs) != len(jobs) {
+			t.Fatalf("task = %+v with %d jobs, want %d", shown.Task, len(shown.Jobs), len(jobs))
+		}
+		for i := range jobs {
+			if shown.Jobs[i].ID != jobs[i].ID || shown.Jobs[i].TokensIn != jobs[i].TokensIn {
+				t.Fatalf("job %d = %+v, want %+v", i, shown.Jobs[i], jobs[i])
+			}
+		}
+		var usage bytes.Buffer
+		if len(shown.Usage) > 0 {
+			if err = json.Compact(&usage, shown.Usage); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if usage.String() != want {
+			t.Fatalf("usage\n got %s\nwant %s", usage.String(), want)
+		}
+	}
+
+	wrong := func(id string, change func(*core.WorkOrder)) core.WorkOrder {
+		answer := order(id, true)
+		change(&answer)
+		return answer
+	}
+	for _, tc := range []struct {
+		name   string
+		jobs   []core.Job
+		orders map[string]core.WorkOrder
+		reads  []string
+		want   string
+	}{
+		{"mixed", []core.Job{triage, counted}, map[string]core.WorkOrder{counted.ID: order(counted.ID, true)}, []string{countedRead}, mixed},
+		{"single", []core.Job{counted}, map[string]core.WorkOrder{counted.ID: order(counted.ID, true)}, []string{countedRead}, single},
+		{"provider only", []core.Job{triage}, nil, nil, `{"provider":{"tokens_in":11,"tokens_out":3,"cache_read_tokens":0,"cache_write_tokens":0}}`},
+		{"no jobs", nil, nil, nil, `{}`},
+		{
+			"external zeros with a zero report", []core.Job{job("implement-1", "external", 0, 0, 0, 0, nil), job("review-1", "external", 0, 0, 0, 0, nil)},
+			map[string]core.WorkOrder{"implement-1": order("implement-1", true)}, nil, `{}`,
+		},
+		{
+			"a paid cache job beside a stored zero cost", []core.Job{job("cache", "external", 0, 0, 5, 0, cost(1)), job("zero", "external", 0, 0, 0, 0, cost(0))},
+			map[string]core.WorkOrder{"cache": order("cache", true), "zero": order("zero", true)},
+			[]string{"GET /v1/work-orders/cache", "GET /v1/work-orders/zero"},
+			`{"self_reported":{"tokens_in":0,"tokens_out":0,"cache_read_tokens":5,"cache_write_tokens":0,"cost_usd":1}}`,
+		},
+		{
+			"cache reads alone with no cost", []core.Job{job("cache-read", "external", 0, 0, 5, 0, nil)},
+			map[string]core.WorkOrder{"cache-read": order("cache-read", true)},
+			[]string{"GET /v1/work-orders/cache-read"},
+			`{"self_reported":{"tokens_in":0,"tokens_out":0,"cache_read_tokens":5,"cache_write_tokens":0}}`,
+		},
+		{
+			"cache writes alone with no cost", []core.Job{job("cache-write", "external", 0, 0, 0, 2, nil)},
+			map[string]core.WorkOrder{"cache-write": order("cache-write", true)},
+			[]string{"GET /v1/work-orders/cache-write"},
+			`{"self_reported":{"tokens_in":0,"tokens_out":0,"cache_read_tokens":0,"cache_write_tokens":2}}`,
+		},
+		{
+			"a stored zero cost alone", []core.Job{job("zero-cost", "external", 0, 0, 0, 0, cost(0))},
+			map[string]core.WorkOrder{"zero-cost": order("zero-cost", true)},
+			[]string{"GET /v1/work-orders/zero-cost"},
+			`{"self_reported":{"tokens_in":0,"tokens_out":0,"cache_read_tokens":0,"cache_write_tokens":0,"cost_usd":0}}`,
+		},
+		{
+			"counts past 64 bits in two jobs", []core.Job{job("implement-1", "external", 1<<62, 1<<62, 1<<62, 1<<62, nil), job("review-1", "external", 1<<62, 1<<62, 1<<62, 1<<62, nil)},
+			map[string]core.WorkOrder{"implement-1": order("implement-1", true), "review-1": order("review-1", true)},
+			[]string{"GET /v1/work-orders/implement-1", "GET /v1/work-orders/review-1"},
+			`{"self_reported":{"tokens_in":9223372036854775808,"tokens_out":9223372036854775808,"cache_read_tokens":9223372036854775808,"cache_write_tokens":9223372036854775808}}`,
+		},
+		{
+			"costs past a float in two jobs", []core.Job{job("implement-1", "external", 1, 0, 0, 0, cost(1e308)), job("review-1", "external", 2, 0, 0, 0, cost(1e308))},
+			map[string]core.WorkOrder{"implement-1": order("implement-1", true), "review-1": order("review-1", true)},
+			[]string{"GET /v1/work-orders/implement-1", "GET /v1/work-orders/review-1"},
+			`{"self_reported":{"tokens_in":3,"tokens_out":0,"cache_read_tokens":0,"cache_write_tokens":0,"cost_usd":2e+308}}`,
+		},
+		{
+			"every total past its limit in three jobs", []core.Job{job("implement-1", "external", math.MaxInt64, math.MaxInt64, math.MaxInt64, math.MaxInt64, cost(1e308)), job("review-1", "external", math.MaxInt64, math.MaxInt64, math.MaxInt64, math.MaxInt64, cost(1e308)), job("review-2", "external", math.MaxInt64, math.MaxInt64, math.MaxInt64, math.MaxInt64, cost(1e308))},
+			map[string]core.WorkOrder{"implement-1": order("implement-1", true), "review-1": order("review-1", true), "review-2": order("review-2", true)},
+			[]string{"GET /v1/work-orders/implement-1", "GET /v1/work-orders/review-1", "GET /v1/work-orders/review-2"},
+			`{"self_reported":{"tokens_in":27670116110564327421,"tokens_out":27670116110564327421,"cache_read_tokens":27670116110564327421,"cache_write_tokens":27670116110564327421,"cost_usd":3e+308}}`,
+		},
+		{
+			"ordinary counts and costs keep their text", []core.Job{job("implement-1", "external", 20, 5, 4, 1, cost(0.1)), job("review-1", "external", 3, 2, 1, 1, cost(0.2))},
+			map[string]core.WorkOrder{"implement-1": order("implement-1", true), "review-1": order("review-1", true)},
+			[]string{"GET /v1/work-orders/implement-1", "GET /v1/work-orders/review-1"},
+			`{"self_reported":{"tokens_in":23,"tokens_out":7,"cache_read_tokens":5,"cache_write_tokens":2,"cost_usd":0.30000000000000004}}`,
+		},
+		{
+			"a paid job beside one that never ran", []core.Job{job("implement-1", "external", 23, 7, 5, 2, cost(1)), job("review-1", "external", 0, 0, 0, 0, nil)},
+			map[string]core.WorkOrder{"implement-1": order("implement-1", true)}, []string{"GET /v1/work-orders/implement-1"},
+			`{"self_reported":{"tokens_in":23,"tokens_out":7,"cache_read_tokens":5,"cache_write_tokens":2}}`,
+		},
+		{
+			"jobs with no known source beside a counted one",
+			[]core.Job{
+				job("old-worker", "worker", 700001, 0, 0, 0, nil), job("fallback", "external", 700002, 0, 0, 0, nil), job("missing", "external", 700003, 0, 0, 0, nil),
+				job("wrong-job", "external", 700004, 0, 0, 0, nil), job("wrong-task", "external", 700005, 0, 0, 0, nil), job("wrong-order", "external", 700006, 0, 0, 0, nil), counted,
+			},
+			map[string]core.WorkOrder{
+				"old-worker": order("old-worker", true), "fallback": order("fallback", false), counted.ID: order(counted.ID, true),
+				"wrong-job":   wrong("wrong-job", func(o *core.WorkOrder) { o.JobID = "elsewhere" }),
+				"wrong-task":  wrong("wrong-task", func(o *core.WorkOrder) { o.TaskID = "task-2" }),
+				"wrong-order": wrong("missing", func(*core.WorkOrder) {}),
+			},
+			[]string{
+				"GET /v1/work-orders/fallback", "GET /v1/work-orders/missing", "GET /v1/work-orders/wrong-job",
+				"GET /v1/work-orders/wrong-task", "GET /v1/work-orders/wrong-order", countedRead,
+			},
+			single,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			check(t, serve(t, &answers{jobs: tc.jobs, orders: tc.orders}), tc.jobs, tc.reads, tc.want)
+		})
+	}
+
+	t.Run("output that cannot be written", func(t *testing.T) {
+		server := serve(t, &answers{jobs: []core.Job{triage, counted}, orders: map[string]core.WorkOrder{counted.ID: order(counted.ID, true)}})
+		check(t, server, []core.Job{triage, counted}, []string{countedRead}, mixed)
+		root := taskRoot()
+		root.SetOut(refusingWriter{})
+		root.SetErr(io.Discard)
+		root.SetArgs([]string{"task", "show", "task-1"})
+		err := root.Execute()
+		if got := orderReads(server.take()); !slices.Equal(got, []string{countedRead}) {
+			t.Fatalf("order reads = %q", got)
+		}
+		if !errors.Is(err, errRefusedWrite) {
+			t.Fatalf("task show error = %v, want the write error", err)
+		}
+		// No server answer decodes to a value that JSON refuses, so the
+		// printer itself gets one, beside the same value in finite form.
+		var out strings.Builder
+		if err = printTaskJSON(&out, map[string]any{"jobs": []core.Job{job("implement-1", "external", 1, 0, 0, 0, cost(1))}}); err != nil || !strings.Contains(out.String(), `"cost_usd": 1`) {
+			t.Fatalf("finite cost: output = %q, error = %v", out.String(), err)
+		}
+		out.Reset()
+		err = printTaskJSON(&out, map[string]any{"jobs": []core.Job{job("implement-1", "external", 1, 0, 0, 0, cost(math.Inf(1)))}})
+		if err == nil || !strings.Contains(err.Error(), "encode task") || out.Len() != 0 {
+			t.Fatalf("infinite cost: output = %q, error = %v", out.String(), err)
+		}
+	})
+
+	for _, tc := range []struct {
+		name, message string
+		fail          http.HandlerFunc
+	}{
+		{"server failure", "500 Internal Server Error: internal server error", func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "internal server error", http.StatusInternalServerError)
+		}},
+		{"transport failure", "is conveyord running?", func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }},
+		{"unreadable answer", "unexpected EOF", func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, `{"id":`) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The same task first shows its total, so the failed read is the
+			// only difference.
+			a := &answers{jobs: []core.Job{triage, counted}, orders: map[string]core.WorkOrder{counted.ID: order(counted.ID, true)}}
+			server := serve(t, a)
+			check(t, server, a.jobs, []string{countedRead}, mixed)
+			a.fail = tc.fail
+			stdout, _, err := runTaskSplit("show", "task-1")
+			reads := orderReads(server.take())
+			if len(reads) == 0 || reads[0] != countedRead {
+				t.Fatalf("order reads = %q, want the failed read of %q", reads, countedRead)
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.message) {
+				t.Fatalf("error = %v, want %q", err, tc.message)
+			}
+			if stdout != "" {
+				t.Fatalf("task show printed %q beside its error", stdout)
+			}
+		})
 	}
 }

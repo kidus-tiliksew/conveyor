@@ -92,6 +92,7 @@ type Context struct {
 	Task                      core.Task                       `json:"task"`
 	AuthoritySource           string                          `json:"authority_source"`
 	ApprovedSpec              *core.SpecVersion               `json:"approved_spec,omitempty"`
+	ApprovedSpecRiskTier      riskpolicy.Tier                 `json:"approved_spec_risk_tier,omitempty"`
 	PriorSpec                 *core.SpecVersion               `json:"prior_spec,omitempty"`
 	TriageBrief               *pipeline.TriageBrief           `json:"triage_brief,omitempty"`
 	RolePrompt                string                          `json:"role_prompt"`
@@ -1323,16 +1324,22 @@ func (s *Service) contextForOrder(ctx context.Context, order core.WorkOrder) (Co
 	} else if spec, ok, getErr := dispatch.DeliveredApprovedPlan(ctx, s.Store, task); getErr != nil {
 		return Context{}, getErr
 	} else if ok {
+		owner := task
 		if spec.TaskID == task.ParentTaskID && task.ParentTaskID != "" {
 			parent, parentErr := s.Store.GetTask(ctx, task.ParentTaskID)
 			if parentErr != nil {
 				return Context{}, parentErr
 			}
+			owner = parent
 			spec.MaterializedChildren = append([]core.TaskRelation(nil), parent.Children...)
 		} else {
 			spec.MaterializedChildren = append([]core.TaskRelation(nil), task.Children...)
 		}
-		result.ApprovedSpec = &spec
+		tier, tierErr := s.deliveredPlanRiskTier(ctx, owner, spec)
+		if tierErr != nil {
+			return Context{}, tierErr
+		}
+		result.ApprovedSpec, result.ApprovedSpecRiskTier = &spec, tier
 	}
 	result.RolePrompt += pack.DoneCriteriaReference(order.Stage, result.ApprovedSpec, task.Body, task.Source, len(servedRequirements) > 0)
 	for _, event := range events {
@@ -1402,6 +1409,45 @@ func (s *Service) contextForOrder(ctx context.Context, order core.WorkOrder) (Co
 		result.FindingLedger = ledger
 	}
 	return result, nil
+}
+
+// deliveredPlanRiskTier returns the highest tier recorded for exactly the
+// delivered plan version, or no tier when nobody rated that version. The plan
+// can come from a parent task, so owner is the task that holds the plan: its
+// ratings count and its frozen risk mode decides. A failed read is an error,
+// because an empty tier would show a rated plan as unrated.
+func (s *Service) deliveredPlanRiskTier(ctx context.Context, owner core.Task, spec core.SpecVersion) (riskpolicy.Tier, error) {
+	if !owner.SetupContract.Risk.Enabled() {
+		return "", nil
+	}
+	ratings, err := s.Store.ListTaskRiskRatings(ctx, spec.TaskID)
+	if err != nil {
+		return "", fmt.Errorf("list risk ratings of approved plan %s version %d: %w", spec.TaskID, spec.Version, err)
+	}
+	var highest riskpolicy.Tier
+	for _, rating := range ratings {
+		if ratesDeliveredPlan(rating, spec) && rating.Tier.Rank() > highest.Rank() {
+			highest = rating.Tier
+		}
+	}
+	return highest, nil
+}
+
+// ratesDeliveredPlan reports whether the rating judged this plan version. Only
+// a risk agent rates a plan, and before risk orders the plan stated its own
+// rating. A path rule, a person's raise, and an old reviewer rating judge the
+// change or the task, so they do not count even when they name a version.
+func ratesDeliveredPlan(rating core.RiskRating, spec core.SpecVersion) bool {
+	if rating.TaskID != spec.TaskID || rating.HeadSHA != "" || rating.PlanVersion <= 0 || rating.PlanVersion != spec.Version {
+		return false
+	}
+	switch rating.Source {
+	case core.RiskSourceRiskAgent:
+		return rating.RiskWorkOrderID != ""
+	case core.RiskSourcePlan:
+		return rating.Key == core.PlanRiskKey(spec.Version)
+	}
+	return false
 }
 
 // reviewMaterial is what a review order reads from the forge.
@@ -1937,6 +1983,42 @@ func (s *Service) UsageWithRateLimit(ctx context.Context, id, session string, to
 	return s.ReportUsage(ctx, id, session, UsageReport{TokensIn: tokensIn, TokensOut: tokensOut, RateLimit: rateLimit})
 }
 
+// usageRedactedReport returns the valid report r with secrets removed from its
+// model name and rate-limit status, and the count of removals in both. Each
+// string is redacted whole and cut afterwards, because a placeholder can be
+// longer than its secret and an earlier cut could leave a partial secret that
+// nothing recognizes. r and its rate-limit status stay as they are.
+func usageRedactedReport(r UsageReport, redactor *redact.Redactor) (UsageReport, redact.Stats) {
+	model, removed := redactor.Redact(r.Model)
+	runes := []rune(model)
+	r.Model = string(runes[:min(len(runes), maxResolvedModelChars)])
+	if r.RateLimit != nil {
+		status := *r.RateLimit
+		text, stats := redactor.Redact(status.Status)
+		removed.Add(stats)
+		status.Status = usageStatusPrefix(text)
+		r.RateLimit = &status
+	}
+	return r, removed
+}
+
+// maxRateLimitStatusBytes bounds a stored rate-limit status, as the input
+// check bounds a reported one.
+const maxRateLimitStatusBytes = 200
+
+// usageStatusPrefix returns the longest run of whole characters at the start
+// of text that fits the byte bound of a rate-limit status.
+func usageStatusPrefix(text string) string {
+	var prefix strings.Builder
+	for _, char := range text {
+		if prefix.Len()+utf8.RuneLen(char) > maxRateLimitStatusBytes {
+			break
+		}
+		prefix.WriteRune(char)
+	}
+	return prefix.String()
+}
+
 // ReportUsage records a cumulative usage report on the caller's own claimed,
 // submitted, or completed order and on that order's job
 // (req-usage-telemetry REQ-2, AC-2.4). Usage is observational telemetry only
@@ -1948,32 +2030,47 @@ func (s *Service) ReportUsage(ctx context.Context, id, session string, report Us
 	if err != nil {
 		return core.WorkOrder{}, err
 	}
-	if report, err = report.normalized(); err != nil {
+	valid, err := report.normalized()
+	if err != nil {
 		return core.WorkOrder{}, err
 	}
+	// The secrets are read once, so both strings are checked against the same
+	// list. A failed read refuses the report and stores nothing; the session
+	// can report again.
+	redactor, err := redact.WithSecrets(ctx, s.RedactionSecrets, nil)
+	if err != nil {
+		return core.WorkOrder{}, fmt.Errorf("resolve redaction credentials: %w", err)
+	}
+	// Everything below takes its text from clean. The reported strings can
+	// still hold a secret.
+	clean, removed := usageRedactedReport(valid, redactor)
 	event := map[string]any{
-		"work_order_id": order.ID, "tokens_in": report.TokensIn, "tokens_out": report.TokensOut,
-		"rate_limit": report.RateLimit, "self_reported": true,
+		"work_order_id": order.ID, "tokens_in": clean.TokensIn, "tokens_out": clean.TokensOut,
+		"rate_limit": clean.RateLimit, "self_reported": true,
 	}
-	if report.CacheReadTokens != nil {
-		event["cache_read_tokens"] = *report.CacheReadTokens
+	if clean.CacheReadTokens != nil {
+		event["cache_read_tokens"] = *clean.CacheReadTokens
 	}
-	if report.CacheWriteTokens != nil {
-		event["cache_write_tokens"] = *report.CacheWriteTokens
+	if clean.CacheWriteTokens != nil {
+		event["cache_write_tokens"] = *clean.CacheWriteTokens
 	}
-	if report.CostUSD != nil {
-		event["cost_usd"] = *report.CostUSD
+	if clean.CostUSD != nil {
+		event["cost_usd"] = *clean.CostUSD
 	}
-	if report.Model != "" {
-		event["resolved_model"] = report.Model
+	if clean.Model != "" {
+		event["resolved_model"] = clean.Model
+	}
+	// A removal is recorded by count and kind, never by value.
+	if removed.Total() > 0 {
+		event["redactions"] = removed
 	}
 	return s.report(bound, order, store.WorkOrderReport{
 		WorkOrderID: order.ID,
 		Usage: &store.WorkOrderUsage{
-			TokensIn: report.TokensIn, TokensOut: report.TokensOut,
-			CacheReadTokens: report.CacheReadTokens, CacheWriteTokens: report.CacheWriteTokens,
-			CostUSD: report.CostUSD, ResolvedModel: report.Model,
-			RateLimit: report.RateLimit, ObservedAt: time.Now().UTC(),
+			TokensIn: clean.TokensIn, TokensOut: clean.TokensOut,
+			CacheReadTokens: clean.CacheReadTokens, CacheWriteTokens: clean.CacheWriteTokens,
+			CostUSD: clean.CostUSD, ResolvedModel: clean.Model,
+			RateLimit: clean.RateLimit, ObservedAt: time.Now().UTC(),
 		},
 		Event: core.Event{Kind: "work_order.usage_reported", Payload: core.JSONPayload(event)},
 	})

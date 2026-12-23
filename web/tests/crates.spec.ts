@@ -647,6 +647,9 @@ async function serveCrates(
     // The insight read answers only once this settles.
     insightHold?: Promise<void>
     insights?: Record<string, CrateInsight>
+    // Set to serve GET /v1/crates one page at a time with its count header. Each
+    // request adds its state, limit, and offset.
+    listPages?: string[]
     openList?: Crate[]
     closedList?: Crate[]
     briefings?: Record<string, CrateBriefing | null>
@@ -724,10 +727,17 @@ async function serveCrates(
     if (path === '/v1/crates' && method === 'GET') {
       const state = url.searchParams.get('state') ?? 'open'
       listRequests.push(state)
-      const rows: Crate[] = state === 'closed' ? (options.closedList ?? closedCrates) : (options.openList ?? openCrates)
+      let rows: Crate[] = state === 'closed' ? (options.closedList ?? closedCrates) : (options.openList ?? openCrates)
+      const total = rows.length
+      if (options.listPages) {
+        const [limit, offset] = ['limit', 'offset'].map((name) => Number(url.searchParams.get(name)))
+        options.listPages.push(`${state} ${limit} ${offset}`)
+        rows = rows.slice(offset, offset + limit)
+      }
       // A row that states no briefing carries one generated as the list is
       // read, so the list asks for none (component-crates invariant 35).
       return route.fulfill({
+        headers: options.listPages ? { 'X-Conveyor-Total': String(total) } : {},
         json: rows.map(
           (row): CrateListRow => ({
             briefing: { headline: listHeadline, generated_at: new Date().toISOString() },
@@ -951,11 +961,23 @@ test('primary navigation opens the crates list directly after Tasks', async ({ p
 // AC-5.1: the order the server returns, each open crate's name, target date,
 // and completion pie with no count text; closed crates only on request.
 test('crates list keeps the served order and shows closed crates only on request', async ({ page }) => {
-  const { listRequests, independentReads, crateCreates } = await serveCrates(page, { independentTotal: 150 })
+  // 201 open crates fill one page of 200 and one more row (DEC-197 rule 5).
+  const more = Array.from({ length: 198 }, (_, n) => crateRow({ id: `crate-more-${n}`, name: `More ${n}` }))
+  const listPages: string[] = []
+  const { independentReads, crateCreates } = await serveCrates(page, {
+    independentTotal: 150,
+    openList: [...openCrates, ...more],
+    listPages,
+  })
   await page.goto('/w/demo/crates')
 
   const open = page.getByRole('list', { name: 'Open crates' })
-  await expect(open.locator('[data-crate-name]')).toHaveText(['Zeta rollout', 'Billing v2', 'Alpha cleanup'])
+  await expect(open.locator('[data-crate-name]')).toHaveText([
+    'Zeta rollout',
+    'Billing v2',
+    'Alpha cleanup',
+    ...more.map((crate) => crate.name),
+  ])
   const row = open.locator('[data-crate-row="crate-billing"]')
   await expect(row.getByRole('img', { name: '60% done · 3 of 5 merged', exact: true })).toBeVisible()
   await expect(row.locator('[data-count]')).toHaveCount(0)
@@ -964,7 +986,7 @@ test('crates list keeps the served order and shows closed crates only on request
   await expect(row.getByText('12 days left').first()).toBeAttached()
   await expect(open.locator('[data-crate-row="crate-alpha"]').getByText('No target date').first()).toBeAttached()
   await expect(page.getByText('Spring migration')).toHaveCount(0)
-  expect(listRequests).toEqual(['open'])
+  expect(listPages).toEqual(['open 200 0', 'open 200 200'])
 
   await page.getByRole('group', { name: 'Crate state' }).getByRole('button', { name: 'Independent' }).click()
   await expect(page).toHaveURL(/show=independent/)
@@ -983,13 +1005,13 @@ test('crates list keeps the served order and shows closed crates only on request
   await expect(independent).toContainText('conveyor/task-261201-indie1')
   await expect(page.getByText('Soonest target date first')).toHaveCount(0)
   await expect(page.getByText('Only the newest 100 show.')).toBeVisible()
-  expect(listRequests).toEqual(['open'])
+  expect(listPages).toEqual(['open 200 0', 'open 200 200'])
 
   await page.getByRole('group', { name: 'Crate state' }).getByRole('button', { name: 'Closed' }).click()
   await expect(page).toHaveURL(/show=closed/)
   const closedList = page.getByRole('list', { name: 'Closed crates' })
   await expect(closedList.locator('[data-crate-name]')).toHaveText(['Spring migration'])
-  expect(listRequests).toContain('closed')
+  expect(listPages).toEqual(['open 200 0', 'open 200 200', 'closed 200 0'])
 
   await closedList.getByRole('link').first().click()
   await expect(page).toHaveURL(/\/w\/demo\/crates\/crate-closed$/)
@@ -1002,6 +1024,44 @@ test('crates list keeps the served order and shows closed crates only on request
   await create.getByRole('button', { name: 'Create crate' }).click()
   await expect.poll(() => crateCreates.length).toBe(1)
   expect(crateCreates[0].branch).toBe('release')
+
+  // The file and blueprint readers, through the module the pages import. One
+  // file has two owners, which the first page separates, and the server without
+  // a count sends its whole list at once.
+  const files = Array.from({ length: 201 }, (_, n) => ({
+    id: `file-${Math.min(n, 199)}`,
+    role: 'task_context',
+    task_id: n === 200 ? 'task-b' : 'task-a',
+  }))
+  const blueprints = Array.from({ length: 201 }, (_, n) => ({ task: { id: `anchor-${n}` } }))
+  const reads: string[] = []
+  let counted = true
+  await page.route(/\/v1\/(artifacts|blueprints)\?/, (route) => {
+    const url = new URL(route.request().url())
+    reads.push(`${url.pathname}${url.search}`)
+    const rows: unknown[] = url.pathname === '/v1/artifacts' ? files : blueprints
+    if (!counted) return route.fulfill({ json: rows })
+    const [limit, offset] = ['limit', 'offset'].map((name) => Number(url.searchParams.get(name)))
+    return route.fulfill({
+      headers: { 'X-Conveyor-Total': String(rows.length) },
+      json: rows.slice(offset, offset + limit),
+    })
+  })
+  const readAll = () =>
+    page.evaluate(async (path) => {
+      const api = await import(/* @vite-ignore */ path)
+      return [await api.fetchArtifacts('demo'), await api.fetchBlueprints('demo')]
+    }, '/src/lib/api.ts')
+  expect(await readAll()).toEqual([files, blueprints])
+  expect(reads).toEqual(
+    ['artifacts', 'blueprints'].flatMap((list) =>
+      [0, 200].map((offset) => `/v1/${list}?workspace_id=demo&limit=200&offset=${offset}`),
+    ),
+  )
+  counted = false
+  reads.length = 0
+  expect(await readAll()).toEqual([files, blueprints])
+  expect(reads).toHaveLength(2)
 })
 
 test('Independent tab shows a failed read with retry and an empty list, and refreshes on a workspace change', async ({

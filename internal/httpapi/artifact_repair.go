@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"log"
 	"net/http"
 	"strings"
 
@@ -62,8 +61,7 @@ func (s *Server) repairArtifactMetadata(w http.ResponseWriter, r *http.Request) 
 		case errors.Is(err, store.ErrNotFound):
 			http.Error(w, "artifact not found", http.StatusNotFound)
 		default:
-			log.Printf("artifact metadata repair: %v", err)
-			http.Error(w, "internal server error", http.StatusInternalServerError)
+			writeStoreFailure(w, r, err)
 		}
 		return
 	}

@@ -320,6 +320,37 @@ func (s *Store) ListTasks(ctx context.Context) ([]core.Task, error) {
 	return result, nil
 }
 
+// ListBlueprintPage reads the count of the workspace's tasks with a child, one
+// page of them, and the relations of the page's tasks only.
+func (s *Store) ListBlueprintPage(ctx context.Context, page store.PageQuery) ([]core.Task, int, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "ListBlueprintPage")
+	if err := page.Validate(); err != nil {
+		return nil, 0, err
+	}
+	total, err := s.queries.CountBlueprints(ctx, workspace(ctx))
+	if err != nil {
+		return nil, 0, err
+	}
+	rows, err := s.queries.ListBlueprintPage(ctx, db.ListBlueprintPageParams{
+		WorkspaceID: workspace(ctx), PageLimit: int32(page.Limit), PageOffset: int32(page.Offset),
+	})
+	if err != nil {
+		return nil, 0, err
+	}
+	tasks, ids := make([]core.Task, len(rows)), make([]string, len(rows))
+	for i, row := range rows {
+		tasks[i] = taskFromDB(row.Task)
+		ids[i] = tasks[i].ID
+	}
+	if err = s.hydrateTaskRelationsBatch(ctx, tasks, ids, ids); err != nil {
+		return nil, 0, err
+	}
+	if err = s.hydrateGitHubLifecyclesBatch(ctx, tasks); err != nil {
+		return nil, 0, err
+	}
+	return tasks, int(total), nil
+}
+
 // ListTasksFiltered narrows the workspace with the shared Tasks/Board predicate
 // (AC-2.4) over the list column set, so a list read transfers no task body.
 // Frozen policy remains available to next-action projection; ListTasks is the

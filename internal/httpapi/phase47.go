@@ -375,17 +375,26 @@ func (s *Server) getLifecycleDiagram(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"mermaid": core.LifecycleStateDiagram()})
 }
 
+// listArtifacts serves GET /v1/artifacts, oldest first. A file with several
+// owners is one row per link (DEC-197 rule 5; component-http-api).
 func (s *Server) listArtifacts(w http.ResponseWriter, r *http.Request) {
-	artifacts, err := s.Store.ListArtifacts(r.Context())
-	if err != nil {
-		log.Printf("handle work order request: %v", err)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+	page, ok := readListPage(w, r, defaultHistoryPageLimit)
+	if !ok {
 		return
+	}
+	artifacts, total, err := s.Store.ListArtifactPage(r.Context(), page.query())
+	if err != nil {
+		writeStoreFailure(w, r, err)
+		return
+	}
+	if artifacts == nil {
+		artifacts = []core.Artifact{}
 	}
 	for i := range artifacts {
 		artifacts[i].DownloadURL = "/v1/artifacts/" + artifacts[i].ID
 	}
-	writeJSON(w, 200, artifacts)
+	page.writeHeaders(w, total)
+	writeJSON(w, http.StatusOK, artifacts)
 }
 
 func (s *Server) uploadArtifact(w http.ResponseWriter, r *http.Request) {
@@ -424,10 +433,28 @@ func (s *Server) uploadArtifact(w http.ResponseWriter, r *http.Request) {
 	}
 	artifact, err = s.Store.CreateArtifact(r.Context(), artifact, content)
 	if err != nil {
-		http.Error(w, err.Error(), 400)
+		writeClassifiedStoreError(w, r, err, refuseArtifactUpload)
 		return
 	}
 	writeJSON(w, 201, artifact)
+}
+
+// refuseArtifactUpload classifies a CreateArtifact error. Only a refusal the
+// store marked, or its verification access refusal, is the uploader's fault,
+// and the answer holds only that refusal's own text. A database failure wins
+// over a refusal in the same error chain.
+func refuseArtifactUpload(err error) (int, string, bool) {
+	if errors.Is(err, store.ErrBackendOperation) {
+		return 0, "", false
+	}
+	if errors.Is(err, store.ErrVerificationAccess) {
+		return http.StatusBadRequest, store.ErrVerificationAccess.Error(), true
+	}
+	var refusal *store.ArtifactRefusal
+	if errors.As(err, &refusal) {
+		return http.StatusBadRequest, refusal.Error(), true
+	}
+	return 0, "", false
 }
 
 type multipartArtifactUpload struct {
@@ -471,10 +498,15 @@ func safeFilename(header *multipart.FileHeader) string {
 	return parts[len(parts)-1]
 }
 
+// downloadArtifact serves GET /v1/artifacts/{id}. A file reserved for
+// verification answers exactly as a missing file does, so the answer never
+// shows that the file exists.
 func (s *Server) downloadArtifact(w http.ResponseWriter, r *http.Request) {
 	artifact, content, err := s.Store.GetArtifact(r.Context(), chi.URLParam(r, "id"))
 	if err != nil {
-		http.Error(w, err.Error(), 404)
+		writeClassifiedStoreError(w, r, err,
+			refuseSentinel(store.ErrNotFound, http.StatusNotFound, "artifact not found"),
+			refuseSentinel(store.ErrVerificationAccess, http.StatusNotFound, "artifact not found"))
 		return
 	}
 	w.Header().Set("Content-Type", artifact.ContentType)

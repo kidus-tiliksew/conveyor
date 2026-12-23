@@ -146,6 +146,7 @@ func (d *Dispatcher) foldCheckStatus(ctx context.Context, taskID, head string) (
 // the task side-effect lock.
 func (d *Dispatcher) applyCheckStatusLocked(ctx context.Context, task core.Task, githubRepo, head string) (string, error) {
 	read, readErr := d.ReadCommitChecks(ctx, githubRepo, head)
+	startupPRRunFrom(ctx).noteLimit(readErr)
 	if readErr != nil && ctx.Err() != nil {
 		return "", ctx.Err()
 	}
@@ -240,7 +241,9 @@ func (d *Dispatcher) applyFailedCheckRead(ctx context.Context, task core.Task, h
 }
 
 // recordUnansweredRead records merge.check_pending and the deadline for a read
-// with no answer, unless StuckStands: that state records no new deadline.
+// with no answer, unless StuckStands: that state records no new deadline. Such a
+// read opens ended retries again, also when GitHub's rate limit stopped it. A
+// refused read does not, because a person has to act first.
 func (d *Dispatcher) recordUnansweredRead(ctx context.Context, task core.Task, head string, standing nextaction.CheckStatus, reason, failure string, cause error) error {
 	if standing.StuckStands() {
 		return nil
@@ -250,7 +253,7 @@ func (d *Dispatcher) recordUnansweredRead(ctx context.Context, task core.Task, h
 	if category := github.ErrorCategory(cause); category != "" {
 		payload["forge_error_category"] = category
 	}
-	return d.recordCheckDeadline(ctx, task, head, standing, payload, reason != nextaction.CheckHoldPermission && !rateLimited(cause))
+	return d.recordCheckDeadline(ctx, task, head, standing, payload, reason != nextaction.CheckHoldPermission)
 }
 
 // checkReadFailure is the fixed text an event names a failed read by. The
@@ -510,13 +513,11 @@ func checkReadRowApplies(task core.Task) bool {
 	return task.State == core.TaskApproved && !task.MergeApproval
 }
 
-// arrangeCheckReadRetry answers a failed read outside a job. A rate-limited read
-// ends the retries at once. Any other enqueues the task's job, and an active job
-// holds the stream.
-func (d *Dispatcher) arrangeCheckReadRetry(ctx context.Context, taskID string, readErr error) error {
-	if rateLimited(readErr) {
-		return d.recordCheckReadRetriesEnded(ctx, taskID, 0)
-	}
+// arrangeCheckReadRetry answers a failed read outside a job. It enqueues the
+// task's job whatever made the read fail, a rate limit included, because the
+// recorded state already says whether a retry is due. An active job holds the
+// stream.
+func (d *Dispatcher) arrangeCheckReadRetry(ctx context.Context, taskID string, _ error) error {
 	task, err := d.Store.GetTask(ctx, taskID)
 	if err != nil {
 		return err
@@ -538,12 +539,13 @@ func (d *Dispatcher) arrangeCheckReadRetry(ctx context.Context, taskID string, r
 	return err
 }
 
-// readCheckStatusAttempt is one attempt of the job on an approved gate-off task
-// (component-durable-queue invariant 37). It returns an error only for the queue
-// to schedule the next attempt, and it records the end of the retries instead on
-// the final attempt or a rate-limited read. A task with nothing due completes
-// with no read, which it decides under the task lock, so an attempt that waited
-// on a firing deadline finds the deadline gone and adds no read to it.
+// readCheckStatusAttempt is one attempt of the job on an approved gate-off task.
+// It returns an error only for the queue to schedule the next attempt, and only
+// the final attempt records the end of the retries instead. A rate-limited read
+// is a failed attempt like any other, so it counts against the job's bound. A
+// task with nothing due completes with no read, which it decides under the task
+// lock, so an attempt that waited on a firing deadline finds the deadline gone
+// and adds no read to it.
 func (d *Dispatcher) readCheckStatusAttempt(ctx context.Context, task core.Task, attempt int, final bool) error {
 	mergeErr := d.readAndMergeIfRetryDue(ctx, task.ID)
 	if mergeErr == nil {
@@ -556,7 +558,7 @@ func (d *Dispatcher) readCheckStatusAttempt(ctx context.Context, task core.Task,
 		log.Printf("[task %s] check-status attempt %d ended: %v", task.ID, attempt, mergeErr)
 		return nil
 	}
-	if rateLimited(mergeErr) || final {
+	if final {
 		log.Printf("[task %s] check-status retries ended at attempt %d: %v", task.ID, attempt, mergeErr)
 		return d.recordCheckReadRetriesEnded(ctx, task.ID, attempt)
 	}

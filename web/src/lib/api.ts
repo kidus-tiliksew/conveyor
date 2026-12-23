@@ -63,9 +63,29 @@ function workspaceURL(path: string, workspace: string) {
   return `${path}${separator}workspace_id=${encodeURIComponent(workspace)}`
 }
 
+/**
+ * A failed JSON read. It keeps the HTTP status and the refusal code, so callers
+ * branch on them, never on message text. The header's code comes first, because
+ * it survives a body that cannot be read as JSON.
+ */
+export class JSONReadError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly code?: string,
+  ) {
+    super(message)
+  }
+}
+
 async function getJSON<T>(url: string, signal?: AbortSignal): Promise<T> {
   const response = await fetch(url, { signal })
-  if (!response.ok) throw new Error(apiErrorMessage(await response.text(), response.statusText))
+  if (!response.ok) {
+    const body = await response.text()
+    const sent: unknown = response.headers.get('X-Conveyor-Error-Code')?.trim() || membershipErrorCode(body)
+    const code = typeof sent === 'string' ? sent.trim() : ''
+    throw new JSONReadError(apiErrorMessage(body, response.statusText), response.status, code || undefined)
+  }
   return response.json() as Promise<T>
 }
 
@@ -1530,7 +1550,7 @@ export async function disconnectWorkspaceGitHubApp(workspace: string) {
 }
 
 export function fetchBlueprints(workspace: string) {
-  return getJSON<BlueprintView[]>(workspaceURL('/v1/blueprints', workspace))
+  return readCorpusPages<BlueprintView>(workspaceURL('/v1/blueprints', workspace), (row) => row.task.id)
 }
 export function fetchRequirements(
   workspace: string,
@@ -1996,10 +2016,11 @@ export async function fetchRequirementInsightDocuments(workspace: string, requir
     await fetch(requirementInsightURL(workspace, requirementId, 'documents'), { signal }),
   )
 }
-export async function fetchArtifacts(workspace: string) {
-  const response = await fetch(workspaceURL('/v1/artifacts', workspace))
-  if (!response.ok) throw new Error(apiErrorMessage(await response.text(), response.statusText))
-  return response.json() as Promise<Artifact[]>
+// A file with several owners is one row per link, so a row's key is its link.
+export function fetchArtifacts(workspace: string) {
+  return readCorpusPages<Artifact>(workspaceURL('/v1/artifacts', workspace), (row) =>
+    JSON.stringify([row.id, row.role, row.task_id ?? '', row.requirement_id ?? '', row.planning_session_id ?? '']),
+  )
 }
 export async function uploadArtifact(
   workspace: string,
@@ -2736,7 +2757,10 @@ export async function restartTask(workspace: string, taskId: string, input: Task
 export type CrateListState = 'open' | 'closed' | 'all'
 
 export function fetchCrates(workspace: string, state: CrateListState = 'open') {
-  return getJSON<import('./types').CrateListRow[]>(workspaceURL(`/v1/crates?state=${state}`, workspace))
+  return readCorpusPages<import('./types').CrateListRow>(
+    workspaceURL(`/v1/crates?state=${state}`, workspace),
+    (row) => row.id,
+  )
 }
 
 // Uncrated tasks for the Independent crates view (req-crates AC-9.2). The

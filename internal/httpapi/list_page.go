@@ -16,9 +16,9 @@ const (
 	// act log.
 	defaultInboxPageLimit = 50
 	// defaultHistoryPageLimit is the default page of a task's jobs and events,
-	// of the suggested environments, of the seven document lists, and of the
-	// planning session, planning message, planning bundle, and pending proposal
-	// lists.
+	// of the suggested environments, of the seven document lists, of the artifact,
+	// crate, and blueprint lists, and of the planning session, planning message,
+	// planning bundle, and pending proposal lists.
 	defaultHistoryPageLimit = store.DefaultHistoryPageLimit
 )
 

@@ -307,6 +307,79 @@ func (c *client) listJobs(taskID string) ([]core.Job, error) {
 	}
 }
 
+// listJobUsageOrders reads the work order of each job whose figures need one
+// to name their source. An order that is missing, or that belongs to another
+// job or task, is left out, so that job's figures join no total. Any other
+// failure ends the read, because a total that hides a failure would be wrong.
+func (c *client) listJobUsageOrders(jobs []core.Job) ([]core.WorkOrder, error) {
+	var orders []core.WorkOrder
+	for _, job := range jobs {
+		if !core.JobUsageNeedsOrder(job) {
+			continue
+		}
+		var order struct {
+			ID           string `json:"id"`
+			TaskID       string `json:"task_id"`
+			JobID        string `json:"job_id"`
+			SelfReported bool   `json:"self_reported"`
+		}
+		err := c.do(http.MethodGet, "/v1/work-orders/"+url.PathEscape(job.ID), nil, &order)
+		var refused *apiStatusError
+		if errors.As(err, &refused) && refused.Status == http.StatusNotFound {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if order.ID != job.ID || order.JobID != job.ID || order.TaskID != job.TaskID {
+			continue
+		}
+		orders = append(orders, core.WorkOrder{ID: order.ID, TaskID: order.TaskID, JobID: order.JobID, SelfReported: order.SelfReported})
+	}
+	return orders, nil
+}
+
+// taskEventRow is one event as the server sent it. The time and the payload
+// stay in wire form, so the command prints what the route returned.
+type taskEventRow struct {
+	At               string          `json:"at"`
+	Kind             string          `json:"kind"`
+	ActorID          string          `json:"actor_id"`
+	ActorRole        string          `json:"actor_role"`
+	ActorOwnerUserID string          `json:"actor_owner_user_id"`
+	Payload          json.RawMessage `json:"payload"`
+}
+
+// taskEventPage is one page of a task's events, oldest first. HasTotal is
+// false when the server sent no X-Conveyor-Total.
+type taskEventPage struct {
+	Events   []taskEventRow
+	Total    int
+	HasTotal bool
+}
+
+func (c *client) listTaskEventPage(taskID string, query url.Values) (taskEventPage, error) {
+	path := "/v1/tasks/" + url.PathEscape(taskID) + "/events"
+	if encoded := query.Encode(); encoded != "" {
+		path += "?" + encoded
+	}
+	body, header, err := c.getRawWithHeader(path)
+	if err != nil {
+		return taskEventPage{}, err
+	}
+	var page taskEventPage
+	if err = json.Unmarshal(body, &page.Events); err != nil {
+		return taskEventPage{}, err
+	}
+	if raw := header.Get("X-Conveyor-Total"); raw != "" {
+		if page.Total, err = strconv.Atoi(raw); err != nil {
+			return taskEventPage{}, fmt.Errorf("invalid X-Conveyor-Total %q", raw)
+		}
+		page.HasTotal = true
+	}
+	return page, nil
+}
+
 func (c *client) getLatestSpec(taskID string) (core.SpecVersion, error) {
 	var spec core.SpecVersion
 	err := c.do(http.MethodGet, "/v1/tasks/"+taskID+"/spec", nil, &spec)

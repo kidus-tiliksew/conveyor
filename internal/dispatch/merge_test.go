@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -324,26 +326,41 @@ func TestMergeApprovedTaskReconcilesAlreadyMergedPR(t *testing.T) {
 	if err := st.BindTaskApproval(ctx, task.ID, "reviewed-head"); err != nil {
 		t.Fatal(err)
 	}
+	mergedReads := 0
 	d.ViewPullRequest = func(context.Context, string, string) (githubtrigger.PullRequest, error) {
+		mergedReads++
 		return githubtrigger.PullRequest{Number: 12, State: "closed", Merged: true, HeadSHA: "reviewed-head"}, nil
 	}
-	mergeCalled := false
-	d.RequestMerge = func(context.Context, string, int) error { mergeCalled = true; return nil }
+	mergeCalled, calls := false, 0
+	recordMerge := func(context.Context, string, int) error {
+		mergeCalled = true
+		calls++
+		return nil
+	}
+	d.RequestMerge = recordMerge
 	if err := d.MergeApprovedTaskAutomatically(ctx, task); err != nil {
 		t.Fatal(err)
 	}
-	current, _ := st.GetTask(ctx, task.ID)
+	current, err := st.GetTask(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if current.State != core.TaskMerged || mergeCalled {
 		t.Fatalf("task=%+v mergeCalled=%t", current, mergeCalled)
 	}
-	events, _ := st.ListEvents(ctx, task.ID)
-	found := false
+	events, err := st.ListEvents(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found, requested := false, 0
 	for _, event := range events {
+		requested += boolInt(event.Kind == "merge.requested")
 		if event.Kind != "merge.reconciled" {
 			continue
 		}
 		found = true
 		var payload struct {
+			Result                 string                `json:"result"`
 			FactoryReviewValidated bool                  `json:"factory_review_validated"`
 			ReviewedHeadSHA        string                `json:"reviewed_head_sha"`
 			ApprovedHeadSHA        string                `json:"approved_head_sha"`
@@ -363,9 +380,56 @@ func TestMergeApprovedTaskReconcilesAlreadyMergedPR(t *testing.T) {
 		if _, exists := fields["forge_author_user_id"]; exists {
 			t.Fatalf("workspace reconciliation carries a user ID: %s", event.Payload)
 		}
+		if payload.Result != "already_merged" {
+			t.Fatalf("reconciliation result=%s, want already_merged", payload.Result)
+		}
+	}
+	if calls != 0 {
+		t.Fatalf("merge calls=%d, want 0", calls)
+	}
+	if requested != 0 {
+		t.Fatalf("merge.requested count=%d, want 0", requested)
+	}
+	if mergedReads == 0 {
+		t.Fatal("reads of the merged pull request=0, want at least 1")
 	}
 	if !found {
 		t.Fatalf("events=%+v", events)
+	}
+
+	// An open pull request on the same recorder shows that both zeros above
+	// come from the merged pull request and not from a recorder that sees
+	// nothing.
+	openCtx, openStore, openTask, openDispatcher := approvedMergeFixture(t, "acme/app")
+	if err := openStore.BindTaskApproval(openCtx, openTask.ID, "reviewed-head"); err != nil {
+		t.Fatal(err)
+	}
+	openReads := 0
+	openDispatcher.ViewPullRequest = func(context.Context, string, string) (githubtrigger.PullRequest, error) {
+		openReads++
+		if openReads == 1 {
+			return githubtrigger.PullRequest{Number: 12, State: "open", Mergeable: "MERGEABLE", HeadSHA: "reviewed-head"}, nil
+		}
+		return githubtrigger.PullRequest{Number: 12, State: "closed", Merged: true, HeadSHA: "reviewed-head"}, nil
+	}
+	openDispatcher.ReadCommitChecks = NoChecksReportedForTest
+	openDispatcher.RequestMerge = recordMerge
+	if err := openDispatcher.MergeApprovedTaskAutomatically(openCtx, openTask); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 {
+		t.Fatalf("open pull request: merge calls=%d, want 1", calls)
+	}
+	openEvents, err := openStore.ListEvents(openCtx, openTask.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	openRequested := 0
+	for _, event := range openEvents {
+		openRequested += boolInt(event.Kind == "merge.requested")
+	}
+	if openRequested != 1 {
+		t.Fatalf("open pull request: merge.requested count=%d, want 1", openRequested)
 	}
 }
 
@@ -1912,7 +1976,12 @@ func TestGateOnReadMergeReadinessNeverRequestsMerge(t *testing.T) {
 	})
 }
 
-func TestGateOnConflictFixRefreshReturnsToMergeGateWithoutMerging(t *testing.T) {
+// prepareGateOnRefreshedFixForMerge takes a gate-on approved task through a
+// conflict, its fix, and the delta review that approves fix-head. It returns
+// the task ready to merge at fix-head, with the approval of usr-approver
+// stored, and the count of merge requests, which is still zero.
+func prepareGateOnRefreshedFixForMerge(t *testing.T) (context.Context, store.Store, core.Task, *Dispatcher, *int) {
+	t.Helper()
 	ctx, st, task, d := approvedMergeFixtureWithScopeAndGate(t, "acme/app", config.RefreshReviewDelta, true)
 	if err := st.BindTaskApproval(ctx, task.ID, "approved-head"); err != nil {
 		t.Fatal(err)
@@ -2038,8 +2107,123 @@ func TestGateOnConflictFixRefreshReturnsToMergeGateWithoutMerging(t *testing.T) 
 		}
 		return githubtrigger.PullRequest{Number: 12, State: "closed", Merged: true, HeadSHA: "fix-head", MergeCommitSHA: "landed"}, nil
 	}
-	if err = d.MergeApprovedTaskAutomatically(ctx, current); err != nil || merges != 1 {
-		t.Fatalf("operator merge err=%v merges=%d", err, merges)
+	return ctx, st, current, d, &merges
+}
+
+func TestGateOnConflictFixRefreshReturnsToMergeGateWithoutMerging(t *testing.T) {
+	ctx, _, current, d, merges := prepareGateOnRefreshedFixForMerge(t)
+	if err := d.MergeApprovedTaskAutomatically(ctx, current); err != nil || *merges != 1 {
+		t.Fatalf("operator merge err=%v merges=%d", err, *merges)
+	}
+}
+
+// TestGateOnRefreshedFixOperatorMergeCreditsApprover: an operator who did not
+// approve the task merges the refreshed fix. GitHub gets one request for the
+// reviewed fix, and its commit message credits the stored approver.
+func TestGateOnRefreshedFixOperatorMergeCreditsApprover(t *testing.T) {
+	const approver = "usr-approver"
+	ctx, st, current, d, merges := prepareGateOnRefreshedFixForMerge(t)
+	// Each person has their own identity here, so a message that credits the
+	// wrong one is visible.
+	people := gateProofPeople()
+	people[approver] = core.CallerIdentity{ID: approver, DisplayName: "Approving Operator", Email: "approver@example.com"}
+	identities := gateProofIdentityStore{mergeIdentityStore{st}, people}
+	d.Store = identities
+	for userID, want := range map[string]core.GitAuthorIdentity{
+		approver:       {Name: "Approving Operator", Email: "approver@example.com"},
+		gateProofFirst: {Name: "Fay First", Email: "fay.first@example.com"},
+	} {
+		if got, err := store.GitAuthorForUser(ctx, identities, userID); err != nil || got != want {
+			t.Fatalf("git author of %s=%+v err=%v, want %+v", userID, got, err, want)
+		}
+		if allowed, err := identities.AuthorizeWorkspace(ctx, userID, "test", core.CapabilityOperateGates); err != nil || !allowed {
+			t.Fatalf("%s operates gates=%t err=%v, want true", userID, allowed, err)
+		}
+	}
+	if userID, ok, err := store.ApprovingOperatorUserID(ctx, d.Store, current.ID); err != nil || !ok || userID != approver {
+		t.Fatalf("stored approver=%q ok=%t err=%v, want %s", userID, ok, err, approver)
+	}
+
+	type sentMerge struct{ method, url, body string }
+	var sent []sentMerge
+	client := githubtrigger.NewAppClient(&http.Client{Transport: appTestTransport(func(r *http.Request) (*http.Response, error) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			return nil, err
+		}
+		sent = append(sent, sentMerge{r.Method, r.URL.String(), string(body)})
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"merged":true}`)), Request: r}, nil
+	})}, "https://github.invalid")
+	run := client.Runner("dummy-token", githubtrigger.AppIdentity("test"))
+	countMerge := d.RequestMerge
+	var requestedHeads []string
+	d.RequestMerge = func(ctx context.Context, repo string, number int) error {
+		head := githubtrigger.ExpectedHead(ctx)
+		requestedHeads = append(requestedHeads, head)
+		if _, err := run(ctx, "pr", "merge", strconv.Itoa(number), "--repo", repo, "--merge", "--match-head-commit", head); err != nil {
+			return err
+		}
+		return countMerge(ctx, repo, number)
+	}
+
+	operator := gateProofActor(gateProofFirst)
+	if err := d.MergeApprovedTask(store.WithActor(ctx, operator), current, operator); err != nil {
+		t.Fatal(err)
+	}
+	if len(sent) == 0 || len(requestedHeads) == 0 {
+		t.Fatalf("merge requests=%+v heads=%v, want one", sent, requestedHeads)
+	}
+	var body map[string]any
+	if err := json.Unmarshal([]byte(sent[0].body), &body); err != nil {
+		t.Fatal(err)
+	}
+	if want := "Approved-by: Approving Operator <approver@example.com>"; body["commit_message"] != want {
+		t.Fatalf("commit_message names %q, want %q", body["commit_message"], want)
+	}
+	if requestedHeads[0] != "fix-head" {
+		t.Fatalf("requested head=%s, want fix-head", requestedHeads[0])
+	}
+	if body["sha"] != "fix-head" {
+		t.Fatalf("merge sha=%v, want fix-head", body["sha"])
+	}
+	events, err := st.ListEvents(ctx, current.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var requests []map[string]any
+	for _, event := range events {
+		if event.Kind != "merge.requested" {
+			continue
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(event.Payload, &payload); err != nil {
+			t.Fatal(err)
+		}
+		requests = append(requests, payload)
+	}
+	if len(requests) != 1 {
+		t.Fatalf("merge.requested count=%d, want 1", len(requests))
+	}
+	if act, ok := requests[0]["operator_act"].(bool); !ok || !act {
+		t.Fatalf("operator_act=%v, want true", requests[0]["operator_act"])
+	}
+	if requests[0]["head_sha"] != "fix-head" {
+		t.Fatalf("event head=%v, want fix-head", requests[0]["head_sha"])
+	}
+	if requests[0]["forge_author_user_id"] != approver {
+		t.Fatalf("request author=%v, want %s", requests[0]["forge_author_user_id"], approver)
+	}
+	if *merges != 1 {
+		t.Fatalf("merge calls=%d, want 1", *merges)
+	}
+	if len(sent) != 1 || sent[0].method != http.MethodPut || sent[0].url != "https://github.invalid/repos/acme/app/pulls/12/merge" {
+		t.Fatalf("merge requests=%+v, want one PUT of pull request 12's merge", sent)
+	}
+	if current, err = st.GetTask(ctx, current.ID); err != nil {
+		t.Fatal(err)
+	}
+	if current.State != core.TaskMerged {
+		t.Fatalf("state=%s, want merged", current.State)
 	}
 }
 

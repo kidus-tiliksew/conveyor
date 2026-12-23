@@ -4,6 +4,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -399,8 +400,20 @@ func taskCmd() *cobra.Command {
 	listCmd.Flags().IntVar(&listLimit, "limit", 0, "rows per page, 1 to 200 (server default 100)")
 	listCmd.Flags().IntVar(&listOffset, "offset", 0, "rows to skip; requires --limit")
 
+	var eventsLimit, eventsOffset int
+	eventsCmd := &cobra.Command{
+		Use: "events <task-id>", Short: "List a task's recorded events, oldest first, one page at a time", Args: cobra.ExactArgs(1),
+		Long: "List a task's recorded events, oldest first, one page at a time. Each row shows the time, the kind, the actor, and the payload as the server sends them. When more events match, standard error names the shown range and the total.",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runTaskEvents(newClient(), cmd.OutOrStdout(), cmd.ErrOrStderr(), args[0], eventsLimit, eventsOffset, cmd.Flags().Changed("limit"), cmd.Flags().Changed("offset"))
+		},
+	}
+	eventsCmd.Flags().IntVar(&eventsLimit, "limit", 0, "rows per page, 1 to 200 (server default 100)")
+	eventsCmd.Flags().IntVar(&eventsOffset, "offset", 0, "rows to skip; requires --limit")
+
 	showCmd := &cobra.Command{
 		Use: "show <id>", Short: "Show a task and its jobs", Args: cobra.ExactArgs(1),
+		Long: "Show a task and its jobs as JSON. The usage object holds token totals by source. provider holds the counts from the model provider. self_reported holds the counts that agents report about themselves. The totals cover only counts whose source is known. A total shows cost_usd only when the cost of every job of that source is known.",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			c := newClient()
 			t, risk, err := c.getTaskWithRisk(args[0])
@@ -411,15 +424,20 @@ func taskCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			result := map[string]any{"task": t, "jobs": jobs}
+			orders, err := c.listJobUsageOrders(jobs)
+			if err != nil {
+				return err
+			}
+			result := map[string]any{"task": t, "jobs": jobs, "usage": core.SumTaskJobUsage(jobs, orders)}
 			if risk != nil {
 				result["risk"] = risk
 			}
 			if spec, specErr := c.getLatestSpec(args[0]); specErr == nil {
 				result["spec"] = spec
 			}
-			out, _ := json.MarshalIndent(result, "", "  ")
-			fmt.Fprintln(cmd.OutOrStdout(), string(out))
+			if err = printTaskJSON(cmd.OutOrStdout(), result); err != nil {
+				return err
+			}
 			// The task's plan state (component-runtime invariant 40;
 			// req-task-plan-state AC-1.4).
 			fmt.Fprintf(cmd.ErrOrStderr(), "Plan state: %s\n", t.PlanState)
@@ -442,7 +460,7 @@ func taskCmd() *cobra.Command {
 		},
 	}
 
-	cmd.AddCommand(newCmd, listCmd, showCmd,
+	cmd.AddCommand(newCmd, listCmd, eventsCmd, showCmd,
 		taskWaitCmd(),
 		taskStatusCmd(),
 		taskRecoverCmd(),
@@ -965,6 +983,61 @@ func runTaskList(c *client, out, errOut io.Writer, states []string, limit, offse
 			first = offset
 		}
 		fmt.Fprintf(errOut, "showing tasks %d-%d of %d; use --limit and --offset for more\n", first, offset+len(page.Tasks), page.Total)
+	}
+	return nil
+}
+
+// printTaskJSON writes one indented JSON value and a newline. It returns the
+// error of either step, so a script never takes missing output for success.
+func printTaskJSON(out io.Writer, value any) error {
+	encoded, err := json.MarshalIndent(value, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encode task: %w", err)
+	}
+	if _, err = fmt.Fprintln(out, string(encoded)); err != nil {
+		return fmt.Errorf("print task: %w", err)
+	}
+	return nil
+}
+
+// runTaskEvents prints one page of a task's events in the server's order. It
+// sends only the page the operator asked for, and it names the range it printed
+// when the server holds more events.
+func runTaskEvents(c *client, out, errOut io.Writer, taskID string, limit, offset int, limitSet, offsetSet bool) error {
+	if offsetSet && !limitSet {
+		return fmt.Errorf("--offset requires --limit")
+	}
+	query := url.Values{}
+	if limitSet {
+		query.Set("limit", strconv.Itoa(limit))
+	}
+	if offsetSet {
+		query.Set("offset", strconv.Itoa(offset))
+	}
+	page, err := c.listTaskEventPage(taskID, query)
+	if err != nil {
+		return err
+	}
+	tw := tabwriter.NewWriter(out, 2, 4, 2, ' ', 0)
+	fmt.Fprintln(tw, "AT\tKIND\tACTOR_ID\tACTOR_ROLE\tACTOR_OWNER_USER_ID\tPAYLOAD")
+	for _, event := range page.Events {
+		var payload bytes.Buffer
+		if len(event.Payload) > 0 {
+			if err = json.Compact(&payload, event.Payload); err != nil {
+				return err
+			}
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", event.At, event.Kind, event.ActorID, event.ActorRole, event.ActorOwnerUserID, payload.String())
+	}
+	if err = tw.Flush(); err != nil {
+		return err
+	}
+	if page.HasTotal && len(page.Events) < page.Total {
+		first := offset + 1
+		if len(page.Events) == 0 {
+			first = offset
+		}
+		fmt.Fprintf(errOut, "showing events %d-%d of %d; use --limit and --offset for more\n", first, offset+len(page.Events), page.Total)
 	}
 	return nil
 }

@@ -35,34 +35,46 @@ var (
 	shortDocRPCPattern         = regexp.MustCompile(`(?i)\brpc\s+[A-Za-z][A-Za-z0-9_]*\s*\(`)
 	shortDocSQLDDLPattern      = regexp.MustCompile(`(?i)\b(?:CREATE\s+TABLE|ALTER\s+TABLE|DROP\s+TABLE|PRIMARY\s+KEY|FOREIGN\s+KEY)\b`)
 	shortDocTableDelimPattern  = regexp.MustCompile(`^\s*\|?\s*:?-{2,}:?\s*\|`)
-	shortDocConstAssignPattern = regexp.MustCompile(`\b(?:[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\s*(?:=|:)\s*(?:"[^"]*"|'[^']*'|[0-9][0-9A-Za-z._-]*)|const\s+[A-Za-z_][A-Za-z0-9_]*\s*=\s*(?:"[^"]*"|[0-9]))`)
-	// A name that holds "limit" or "threshold" and is assigned a number is a code
-	// value. Prose such as "the limit is 5" has no assignment, so it passes.
-	shortDocLimitAssignPattern = regexp.MustCompile("(?i)\\b[a-z0-9_]*(?:limit|threshold)[a-z0-9_]*`?\\s*(?::=|=|:)\\s*`?[0-9]")
+	shortDocConstAssignPattern = regexp.MustCompile(`\b(?:[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\s*(?:=|:)\s*(?:"[^"]*"|'[^']*'|[-+]?[0-9][0-9A-Za-z._-]*)|const\s+[A-Za-z_][A-Za-z0-9_]*\s*=\s*(?:"[^"]*"|[-+]?[0-9]))`)
+	// A name that holds "limit" or "threshold" and is assigned a number, signed
+	// or not, is a code value. Prose such as "the limit is 5" has no assignment,
+	// so it passes.
+	shortDocLimitAssignPattern = regexp.MustCompile("(?i)\\b[a-z0-9_]*(?:limit|threshold)[a-z0-9_]*`?\\s*(?::=|=|:)\\s*`?[-+]?[0-9]")
 	shortDocImplStepPattern    = regexp.MustCompile(`(?i)\b(?:edit|modify|update|create|add|delete|remove|change|rename|refactor|wire)\b[^.\n]{0,60}(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+\.(?:go|ts|tsx|js|jsx|py|sql|ya?ml|json)\b|\b[A-Za-z0-9_-]+\.(?:go|ts|tsx|js|jsx|py|sql)\b|\bfunc\s+[A-Za-z_][A-Za-z0-9_]*\()`)
 	// The call must directly follow the edit verb, so prose that only names a
 	// function passes.
 	shortDocFuncEditPattern    = regexp.MustCompile("(?i)\\b(?:edit|modify|update|create|add|delete|remove|change|rename|refactor|wire)\\s+(?:the\\s+)?`?[a-z_][a-z0-9_.]*\\([^)]*\\)")
 	shortDocCitationPattern    = regexp.MustCompile(`\b(?:REQ-[1-9][0-9]*|AC-[1-9][0-9]*\.[1-9][0-9]*|DEC-[1-9][0-9]*)\b`)
 	shortDocLinksPrefixPattern = regexp.MustCompile(`(?i)^(?:[-*+]\s+)?(?:\*\*)?links:(?:\*\*)?(?:\s|$)`)
+
+	// A code block can open on a list item line, after the item's marker.
+	shortDocListItemPrefixPattern = regexp.MustCompile(`^ *(?:[-*+]|[0-9]{1,9}[.)]) {1,4}`)
+	// A line of "=" or "-" makes the line above it a heading.
+	shortDocSetextUnderlinePattern = regexp.MustCompile(`^ {0,3}(=+|-+)[ \t]*$`)
 )
 
 // shortDocNonFencedLines returns lines outside fenced code blocks, preserving
-// original order. A fence opens with 3+ backticks or tildes and closes with a
-// matching marker of at least the same length, indented at most three spaces.
+// original order, with one empty line in place of each block so that the lines
+// around it do not become neighbours. A fence opens with 3+ backticks or tildes,
+// on its own line or after a list item marker, and closes with a matching marker
+// of at least the same length, indented at most three spaces past the list
+// item's content.
 func shortDocNonFencedLines(text string) []string {
 	var out []string
 	var marker string
+	var contentIndent int
 	for _, line := range strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n") {
 		if marker != "" {
 			trimmed := strings.TrimLeft(line, " ")
-			if len(line)-len(trimmed) <= 3 && strings.HasPrefix(trimmed, marker) && strings.Trim(strings.TrimRight(trimmed, " \t"), marker[:1]) == "" {
+			if len(line)-len(trimmed) <= contentIndent+3 && strings.HasPrefix(trimmed, marker) && strings.Trim(strings.TrimRight(trimmed, " \t"), marker[:1]) == "" {
 				marker = ""
 			}
 			continue
 		}
-		if m := shortDocFenceOpenPattern.FindStringSubmatch(line); m != nil && !(m[1][0] == '`' && strings.Contains(m[2], "`")) {
-			marker = m[1]
+		prefix := shortDocListItemPrefixPattern.FindString(line)
+		if m := shortDocFenceOpenPattern.FindStringSubmatch(line[len(prefix):]); m != nil && !(m[1][0] == '`' && strings.Contains(m[2], "`")) {
+			marker, contentIndent = m[1], len(prefix)
+			out = append(out, "")
 			continue
 		}
 		out = append(out, line)
@@ -87,6 +99,16 @@ func shortDocWordCount(lines []string) int {
 
 func shortDocHeadingText(raw string) string {
 	return strings.TrimSpace(shortDocClosingHashPattern.ReplaceAllString(strings.TrimRight(raw, " \t"), ""))
+}
+
+// shortDocCanBeUnderlined reports whether an underline below line makes it a
+// heading: it holds text, is indented at most three spaces, and is not a list
+// item. A "---" under a blank line or a list item stays a thematic break.
+func shortDocCanBeUnderlined(line string) bool {
+	return strings.TrimSpace(line) != "" &&
+		len(line)-len(strings.TrimLeft(line, " ")) <= 3 &&
+		!shortDocBulletPattern.MatchString(line) &&
+		!shortDocNumberedPattern.MatchString(line)
 }
 
 // checkShortDocRequirement warns on uncovered bullet ceilings and excluded
@@ -197,10 +219,21 @@ func (c *planChecker) checkShortDocStrayCitations(itemID string, lines []string)
 	linksSectionLevel := 0
 	seen := map[string]bool{}
 	var stray []string
-	for _, line := range lines {
+	for i := 0; i < len(lines); i++ {
+		line := lines[i]
+		level, heading := 0, ""
 		if m := shortDocHeadingPattern.FindStringSubmatch(line); m != nil {
-			level := len(m[1])
-			heading := shortDocHeadingText(m[2])
+			level, heading = len(m[1]), shortDocHeadingText(m[2])
+		} else if i+1 < len(lines) && shortDocCanBeUnderlined(line) {
+			if u := shortDocSetextUnderlinePattern.FindStringSubmatch(lines[i+1]); u != nil {
+				level, heading = 2, strings.TrimSpace(line)
+				if u[1][0] == '=' {
+					level = 1
+				}
+				i++ // the underline holds no text of its own
+			}
+		}
+		if level > 0 {
 			if linksSectionLevel > 0 && level <= linksSectionLevel {
 				linksSectionLevel = 0
 			}
