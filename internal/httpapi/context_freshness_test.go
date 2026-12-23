@@ -116,4 +116,60 @@ func TestContextRefreshStrictWireArguments(t *testing.T) {
 	if !strings.Contains(w.Body.String(), `"code":-32602`) {
 		t.Fatal("oversized raw arguments admitted", w.Body.String())
 	}
+
+	// A caller cannot set what the server records for a refresh. Each field is
+	// refused on a live claim over both transports, and records nothing
+	// (component-work-orders). The same call without the field records one
+	// refresh.
+	const tool = "refresh_work_order_context"
+	for _, field := range []struct{ name, value string }{{"outcome", "available"}, {"authority", "live"}, {"fetch_state", "fetched"}, {"artifacts", "[]"}} {
+		refreshes := func(t *testing.T, f *wo49946cClaim) int {
+			t.Helper()
+			count, err := f.st.CountEvents(f.ctx, f.task, "context.refresh_observed")
+			requireOKHTTP(t, err)
+			return count
+		}
+		t.Run(field.name+"/MCP", func(t *testing.T) {
+			f := newWo49946cClaim(t, tool)
+			before := f.records(t)
+			result, err := f.call(t, tool, f.with(map[string]any{field.name: field.value}))
+			if result != nil || err == nil || err.Error() != "unknown context refresh field" {
+				t.Fatalf("refresh with %s: result=%v err=%v, want unknown context refresh field", field.name, result, err)
+			}
+			if count, changed := refreshes(t, f), before.changed(f.records(t)); count != 0 || len(changed) != 0 {
+				t.Fatalf("refused refresh recorded %d refreshes and changed %v", count, changed)
+			}
+			f.requireAllowed(t, tool)
+			if count := refreshes(t, f); count != 1 {
+				t.Fatalf("allowed refresh recorded %d refreshes, want 1", count)
+			}
+		})
+		t.Run(field.name+"/REST", func(t *testing.T) {
+			f := newWo49946cClaim(t, tool)
+			handler := f.server.Handler()
+			send := func(extra map[string]any) *httptest.ResponseRecorder {
+				t.Helper()
+				body := f.with(extra)
+				delete(body, "work_order_id")
+				request := httptest.NewRequest(http.MethodPost, "/v1/work-orders/"+f.order+"/context-refresh", strings.NewReader(f41292JSON(t, body)))
+				request.Header.Set("Authorization", "Bearer pat-"+f.person.OwnerUserID)
+				response := httptest.NewRecorder()
+				handler.ServeHTTP(response, request)
+				return response
+			}
+			before := f.records(t)
+			if response := send(map[string]any{field.name: field.value}); response.Code != http.StatusBadRequest {
+				t.Fatalf("refresh with %s: status=%d body=%s, want 400", field.name, response.Code, response.Body)
+			}
+			if count, changed := refreshes(t, f), before.changed(f.records(t)); count != 0 || len(changed) != 0 {
+				t.Fatalf("refused refresh recorded %d refreshes and changed %v", count, changed)
+			}
+			if response := send(nil); response.Code != http.StatusOK {
+				t.Fatalf("allowed refresh: status=%d body=%s, want 200", response.Code, response.Body)
+			}
+			if count := refreshes(t, f); count != 1 {
+				t.Fatalf("allowed refresh recorded %d refreshes, want 1", count)
+			}
+		})
+	}
 }

@@ -98,6 +98,20 @@ type Fixture struct {
 	// time. No command writes stale any more (component-work-orders
 	// invariant 5).
 	SeedStoredStaleWorkOrder func(t *testing.T, ctx context.Context, orderID string, exhausted bool, scheduledAt time.Time)
+	// ClaimIdentities returns every row that the claim-identity ledger holds
+	// for one task of the bound workspace, in no stated order. No public read
+	// exposes the ledger, because it holds client-token hashes, so each test
+	// binary supplies it. The WorkOrderClaimRules cases require it and never
+	// skip (component-work-orders).
+	ClaimIdentities func(ctx context.Context, taskID string) ([]store.ClaimIdentity, error)
+	// SeedClaimRulePins writes the four stored execution pins of one order
+	// and nothing else, and StoredClaimRulePins returns them as stored. A
+	// public read derives the effort pin from the harness configuration, so
+	// only a read of the stored values shows a pin that a requeue left. The
+	// WorkOrderClaimRules cases require both and never skip
+	// (component-work-orders).
+	SeedClaimRulePins   func(t *testing.T, ctx context.Context, orderID string, pins ClaimRulePins)
+	StoredClaimRulePins func(t *testing.T, ctx context.Context, orderID string) ClaimRulePins
 	// SeedRiskRating inserts one numbered risk rating row and its risk.rated
 	// event, modelling a rating with source reviewer that a review verdict
 	// recorded before verdicts stopped stating a tier. No public writer
@@ -330,7 +344,11 @@ func RunAll(t *testing.T, factory Factory) {
 		runNotifications(t, factory.fresh(t, nil))
 	})
 	run("OverlappingReports", func(t *testing.T) { runOverlappingReports(t, factory.fresh(t, nil), factory.UsageService) })
-	run("ClaimFailureStall", func(t *testing.T) { runClaimFailureStall(t, factory.fresh(t, nil), factory.ClaimService) })
+	run("ClaimFailureStall", func(t *testing.T) {
+		x := factory.fresh(t, nil)
+		runClaimFailureStall(t, x, factory.ClaimService)
+		t.Run("ClaimRulesHistory", func(t *testing.T) { runClaimRulesFailureHistory(t, x, factory.ClaimService) })
+	})
 	run("QueueReentry", func(t *testing.T) { runQueueReentry(t, factory) })
 	run("TaskStartOver", func(t *testing.T) { runTaskStartOver(t, factory) })
 	run("ManualAssignmentPosition", func(t *testing.T) { runManualAssignmentPosition(t, factory) })

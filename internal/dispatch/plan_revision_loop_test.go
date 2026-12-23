@@ -128,6 +128,7 @@ func TestPlanRevisionDeclineRecoversImplementationWithDirection(t *testing.T) {
 	if declined, _ := st.GetTask(ctx, task.ID); declined.PlanState != core.PlanCompleted {
 		t.Fatalf("declined plan state=%s, want completed", declined.PlanState)
 	}
+	requireDeclinedRecovery(t, ctx, st, contested)
 	claimed, err := storetest.For(st).ClaimWorkOrder(ctx, recovered.ID, core.WorkOrderClaim{SessionID: "retry-session", ClientToken: "retry-token", Agent: "codex", Model: "implementer", Lease: time.Minute, ExecutionTimeout: time.Hour})
 	if err != nil {
 		t.Fatal(err)
@@ -135,6 +136,49 @@ func TestPlanRevisionDeclineRecoversImplementationWithDirection(t *testing.T) {
 	context, err := service.Get(ctx, claimed.ID, claimed.SessionID)
 	if err != nil || !strings.Contains(context.RolePrompt, "# Operator direction\n\n"+direction) {
 		t.Fatalf("retry context prompt=%q err=%v", context.RolePrompt, err)
+	}
+}
+
+// requireDeclinedRecovery finds the one recovery event of the contested order
+// after a declined plan revision, and requires the request ID that names the
+// contested attempt, so a repeated decline recovers the order once
+// (component-work-orders).
+func requireDeclinedRecovery(t *testing.T, ctx context.Context, st store.Store, contested core.WorkOrder) {
+	t.Helper()
+	events, err := st.ListEvents(ctx, contested.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	attempt := ""
+	type recovery struct {
+		WorkOrderID string `json:"work_order_id"`
+		AttemptID   string `json:"attempt_id"`
+		RequestID   string `json:"request_id"`
+	}
+	var recoveries []recovery
+	for _, event := range events {
+		if event.JobID != contested.JobID {
+			continue
+		}
+		var payload recovery
+		switch event.Kind {
+		case store.PlanRevisionRequestedEventKind:
+			if err := json.Unmarshal(event.Payload, &payload); err != nil {
+				t.Fatal(err)
+			}
+			attempt = payload.AttemptID
+		case "work_order.redispatched", "work_order.recovered":
+			if err := json.Unmarshal(event.Payload, &payload); err != nil {
+				t.Fatal(err)
+			}
+			recoveries = append(recoveries, payload)
+		}
+	}
+	if attempt == "" || attempt != contested.LastAttemptID {
+		t.Fatalf("the plan revision request names attempt %q, want the contested attempt %q", attempt, contested.LastAttemptID)
+	}
+	if want := (recovery{contested.ID, attempt, "plan-revision-declined/" + attempt}); len(recoveries) != 1 || recoveries[0] != want {
+		t.Fatalf("recovery events of the contested order = %+v, want exactly %+v", recoveries, want)
 	}
 }
 
