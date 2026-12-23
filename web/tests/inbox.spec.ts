@@ -1698,7 +1698,7 @@ test.describe('reports from production in the Inbox', () => {
         id: 'T-approve-first',
         title: 'Approval listed before the merge',
         kind: 'merge_approval',
-        state: 'awaiting_merge_approval',
+        state: 'awaiting_human',
         choices: [
           ['approve', 'Approve only', 'review'],
           ['merge', 'Merge', 'merge'],
@@ -1717,7 +1717,7 @@ test.describe('reports from production in the Inbox', () => {
         id: 'T-merge-first',
         title: 'Merge listed first',
         kind: 'merge_approval',
-        state: 'awaiting_merge_approval',
+        state: 'awaiting_human',
         choices: [
           ['merge', 'Merge', 'merge'],
           ['approve', 'Approve only', 'review'],
@@ -1830,7 +1830,7 @@ test.describe('reports from production in the Inbox', () => {
         const press = await pressActionKey(page)
         // A dialog the key must not open can need another read before it shows.
         if (press.clicks.join() !== row.press.clicks.join()) await expect(dialog).toBeVisible()
-        expect(press, 'what the key did').toEqual(row.press)
+        expect(press, `${row.title}: what the key did`).toEqual(row.press)
         await row.finish()
         expect(
           harness.posts.slice(before).map((request) => `${request.method()} ${new URL(request.url()).pathname}`),
