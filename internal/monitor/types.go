@@ -370,6 +370,11 @@ type Store interface {
 	MonitorStatus(context.Context, bool, time.Time) (Status, error)
 	MonitorStatusPage(ctx context.Context, enabled bool, now time.Time, page StatusPageQuery) (Status, error)
 	ListUnresolvedDrift(context.Context) ([]Drift, error)
+	// ListRequirementPageDrift reads the unresolved drift that names one of
+	// the requirements or one of the tasks, each record once, in
+	// ListUnresolvedDrift order. An empty set selects nothing, so two empty
+	// sets read no row (component-monitor-drift).
+	ListRequirementPageDrift(ctx context.Context, requirementIDs, taskIDs []string) ([]Drift, error)
 	// RecordMonitorSuccess and RecordMonitorFailure write one repository's
 	// status row and leave every other repository's untouched
 	// (req-delivery-and-forge AC-4.5).
@@ -496,6 +501,18 @@ func (s *Service) ListUnresolvedDrift(ctx context.Context) ([]Drift, error) {
 		}
 	}
 	return s.Store.ListUnresolvedDrift(ctx)
+}
+
+// ListRequirementPageDrift reads the unresolved drift of the requirements on
+// one page and of the tasks reachable from them. It resolves the scope first,
+// as ListUnresolvedDrift does.
+func (s *Service) ListRequirementPageDrift(ctx context.Context, requirementIDs, taskIDs []string) ([]Drift, error) {
+	if s.ResolveScope != nil {
+		if _, _, _, err := s.ResolveScope(ctx); err != nil {
+			return nil, err
+		}
+	}
+	return s.Store.ListRequirementPageDrift(ctx, requirementIDs, taskIDs)
 }
 
 func (s *Service) Resolve(ctx context.Context, id, outcome, requirementID string) (Drift, error) {

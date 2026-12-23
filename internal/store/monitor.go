@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -830,6 +831,51 @@ func (m *memory) unresolvedDriftLocked(workspace string) []monitor.Drift {
 		return result[i].DetectedAt.Before(result[j].DetectedAt)
 	})
 	return result
+}
+
+// DriftSelectionIDs returns the distinct non-empty IDs of ids, sorted. Every
+// backend selects drift by it, so an absent reference, stored as NULL or as an
+// empty string, never matches a selection.
+func DriftSelectionIDs(ids []string) []string {
+	selected := slices.DeleteFunc(slices.Clone(ids), func(id string) bool { return id == "" })
+	slices.Sort(selected)
+	return slices.Compact(selected)
+}
+
+func (m *memory) ListRequirementPageDrift(ctx context.Context, requirementIDs, taskIDs []string) ([]monitor.Drift, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	workspace, ok := WorkspaceFromContext(ctx)
+	if !ok || workspace == "" {
+		return nil, ErrWorkspaceRequired
+	}
+	requirements, tasks := DriftSelectionIDs(requirementIDs), DriftSelectionIDs(taskIDs)
+	var result []monitor.Drift
+	for _, drift := range m.unresolvedDriftLocked(workspace) {
+		_, onPage := slices.BinarySearch(requirements, drift.RequirementID)
+		_, reachable := slices.BinarySearch(tasks, drift.TaskID)
+		if onPage || reachable {
+			result = append(result, drift)
+		}
+	}
+	return result, nil
+}
+
+func (m *memory) ListPageDesignDriftCounts(ctx context.Context, designIDs []string) (map[string]int, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	workspace, ok := WorkspaceFromContext(ctx)
+	if !ok || workspace == "" {
+		return nil, ErrWorkspaceRequired
+	}
+	counts := map[string]int{}
+	designs := DriftSelectionIDs(designIDs)
+	for _, drift := range m.unresolvedDriftLocked(workspace) {
+		if _, listed := slices.BinarySearch(designs, drift.SystemDesignID); listed {
+			counts[drift.SystemDesignID]++
+		}
+	}
+	return counts, nil
 }
 
 func (m *memory) ListActiveSystemDesignDriftCounts(ctx context.Context) (map[string]int, error) {

@@ -310,6 +310,7 @@ func RunAll(t *testing.T, factory Factory) {
 		return RequirementFixture{x.Backend, x.Context, x.Workspace}
 	}
 	run("ListPages", func(t *testing.T) { runListPages(t, factory.fresh(t, nil)) })
+	run("CorpusWindow", func(t *testing.T) { runCorpusWindow(t, factory.fresh(t, nil)) })
 	run("NextAction", func(t *testing.T) {
 		x := factory.fresh(t, nil)
 		RunNextActionConformance(t, x.Backend, x.Context)

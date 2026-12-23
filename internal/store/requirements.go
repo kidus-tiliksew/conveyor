@@ -1,10 +1,12 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -181,6 +183,37 @@ func (m *memory) ListRequirements(ctx context.Context, includeArchived bool) ([]
 		return out[i].ID < out[j].ID
 	})
 	return out, nil
+}
+
+// memoryWindow orders the rows a document window read selected and returns the
+// page's rows with the count of every selected row. The caller holds the read
+// lock and passes rows it owns.
+func memoryWindow[T any](page PageQuery, rows []T, compare func(a, b T) int) ([]T, int) {
+	slices.SortFunc(rows, compare)
+	start, end := pageBounds(page, len(rows))
+	return rows[start:end:end], len(rows)
+}
+
+func (m *memory) ListRequirementPage(ctx context.Context, includeArchived bool, page PageQuery) ([]core.Requirement, int, error) {
+	if err := page.Validate(); err != nil {
+		return nil, 0, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	workspace := workspaceOrDefault(ctx, "")
+	selected := []core.Requirement{}
+	for key, requirement := range m.requirements {
+		if key.workspace == workspace && (includeArchived || !requirement.Archived) {
+			selected = append(selected, requirement)
+		}
+	}
+	window, total := memoryWindow(page, selected, func(a, b core.Requirement) int {
+		return cmp.Or(cmp.Compare(a.Title, b.Title), cmp.Compare(a.ID, b.ID))
+	})
+	for i := range window {
+		window[i].SupersededBy = append([]string(nil), window[i].SupersededBy...)
+	}
+	return window, total, nil
 }
 
 func (m *memory) ArchiveRequirement(ctx context.Context, id, actor string, supersededBy []string) error {
@@ -529,6 +562,24 @@ func (m *memory) ListRequirementVersions(ctx context.Context, requirementID stri
 	out := make([]core.RequirementVersion, len(stored))
 	copy(out, stored)
 	return out, nil
+}
+
+func (m *memory) ListRequirementVersionPage(ctx context.Context, requirementID string, page PageQuery) ([]core.RequirementVersion, int, error) {
+	if err := page.Validate(); err != nil {
+		return nil, 0, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	stored := m.requirementVersions[memoryScopedKey{workspace: workspaceOrDefault(ctx, ""), id: requirementID}]
+	window, total := memoryVersionWindow(page, stored)
+	return window, total, nil
+}
+
+// memoryVersionWindow copies one page of a document's versions. Versions are
+// stored in version order, so the page needs no sort.
+func memoryVersionWindow[T any](page PageQuery, stored []T) ([]T, int) {
+	start, end := pageBounds(page, len(stored))
+	return append(make([]T, 0, end-start), stored[start:end]...), len(stored)
 }
 
 func (m *memory) AcknowledgeRequirementStaleness(ctx context.Context, acknowledgment core.RequirementStalenessAcknowledgment) (core.RequirementStalenessAcknowledgment, error) {
