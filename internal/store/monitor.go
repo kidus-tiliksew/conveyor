@@ -878,8 +878,10 @@ func (m *memory) ListPageDesignDriftCounts(ctx context.Context, designIDs []stri
 	}
 	counts := map[string]int{}
 	designs := DriftSelectionIDs(designIDs)
-	for _, drift := range m.unresolvedDriftLocked(workspace) {
-		if _, listed := slices.BinarySearch(designs, drift.SystemDesignID); listed {
+	prefix := workspace + "\x00"
+	for key, drift := range m.monitorDrift {
+		_, listed := slices.BinarySearch(designs, drift.SystemDesignID)
+		if listed && strings.HasPrefix(key, prefix) && drift.ResolvedAt.IsZero() {
 			counts[drift.SystemDesignID]++
 		}
 	}

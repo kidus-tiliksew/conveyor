@@ -307,7 +307,7 @@ func (r corpusWindowRead[T]) run(t *testing.T, ctx, away context.Context) {
 
 // runCorpusWindow pins the paged document reads and the two drift reads that
 // one page of them joins. Each page keeps the unpaged read's rows and order,
-// counts the whole list, and stays in its workspace (DEC-197 rule 5; DEC-38;
+// counts the whole list, and stays in its workspace (DEC-197 rule 5; DEC-261;
 // component-persistence; component-http-api). Titles and names here sort alike
 // on every backend.
 func runCorpusWindow(t *testing.T, x Fixture) {
