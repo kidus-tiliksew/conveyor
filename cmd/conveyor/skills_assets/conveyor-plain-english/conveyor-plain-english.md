@@ -235,9 +235,9 @@ decision. Write each one for that person first (DEC-186(8)).
 - Rewrite confirmed documents in batches after the checks and guidance ship.
   Until its batch, keep the current shape. Add no detail that fails the content
   test. In a reference document, list each removed rule and its new home: code,
-  a test or nowhere. Check removed rules for sign-in and permissions, merge,
-  review and document confirmation. File a task to add a test for each one
-  without a test (DEC-190).
+  a test or nowhere. Before dropping any rule, check the sensitive domains
+  named in that repository's own `AGENTS.md` or `docs/AGENTS.md`. File a task
+  to add a test for each one without a test (DEC-190).
 
 ## Exemptions
 

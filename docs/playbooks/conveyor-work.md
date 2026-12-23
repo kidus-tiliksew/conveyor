@@ -454,6 +454,13 @@ describes.
   `reopen_evidence` are optional (advisory fast-close and per-seat
   carry-forward require `location`). Implementation and review must use separate sessions; an
   implementer never claims or judges its own review order (DEC-11).
+- In implement and review handoffs, write source code comments as plain-English
+  "why" rules only. Do not put `DEC-n`, `REQ-n`, or `AC-n.m` identifiers in
+  source code comments; structured test-case links such as `// case: <ID>` stay
+  allowed. Whenever a rule or invariant moves out of documentation, require
+  matching behavior tests for that rule. External review skills
+  `conveyor-output-review` and `conveyor-review-seat` are owned outside this
+  repository; do not create placeholder skill files for them here.
 - A risk order ends with `submit_risk_rating`, as
   [Rate a plan or a change](#rate-a-plan-or-a-change) describes. A session
   that claimed a plan, implementation, or review order of the task cannot

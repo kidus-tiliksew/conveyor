@@ -47,9 +47,11 @@ design, and the proposal path is not a limitation to work around.
 - Rewrite confirmed documents in batches after the checks and guidance ship.
   Until its batch, keep the current shape. Add no detail that fails the content
   test. In a reference document, list each removed rule and its new home: code,
-  a test or nowhere. Check removed rules for sign-in and permissions, merge,
-  review and document confirmation. File a task to add a test for each one
-  without a test (DEC-190).
+  a test or nowhere. Before dropping any rule, check the sensitive domains
+  named in that repository's own `AGENTS.md` or `docs/AGENTS.md`. File a task
+  to add a test for each one without a test (DEC-190). When a rule or
+  invariant moves out of a document, include matching behavior tests and
+  plain-English "why" comments in handoffs.
 - Verify every mechanism claim against the code at the current head before
   writing it, and record each correction where a reviewer can see it.
 - Keep the workspace's orientation indexes (requirements by title, decisions
@@ -474,8 +476,10 @@ The example shows the form of a statement, not a product rule.
   confirmed revision or reference upload drops the token, and reopens if the
   token returns; a pending proposal clears nothing, and only the operator
   dismisses a flag (`component-document-corpus`).
-- Confirmed DEC-n are citable in code comments and task bodies alongside
-  REQ-n/AC-n.m and governing System Design document IDs.
+- Do not put `DEC-n`, `REQ-n`, or `AC-n.m` identifiers in source code
+  comments. Write plain-English "why" rules only. Structured test-case links
+  such as `// case: <ID>` stay allowed. Confirmed `DEC-n`, `REQ-n`/`AC-n.m`,
+  and governing System Design document IDs stay citable in task bodies.
 
 ## Product overviews (informative)
 
