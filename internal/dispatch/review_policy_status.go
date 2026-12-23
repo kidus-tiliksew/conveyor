@@ -486,7 +486,9 @@ func (d *Dispatcher) publishPolicyStatus(ctx context.Context, task core.Task, gi
 	if strings.TrimSpace(githubRepo) == "" {
 		return github.PolicyStatusResult{}, fmt.Errorf("repository %q does not configure GitHub", task.Repo)
 	}
-	return d.PublishPolicyStatus(ctx, github.PolicyStatusPublication{Repo: githubRepo, Branch: task.Branch, HeadSHA: head, State: state})
+	result, err := d.PublishPolicyStatus(ctx, github.PolicyStatusPublication{Repo: githubRepo, Branch: task.Branch, HeadSHA: head, State: state})
+	startupPRRunFrom(ctx).noteLimit(err)
+	return result, err
 }
 
 type reviewPolicyStatusWorker struct {

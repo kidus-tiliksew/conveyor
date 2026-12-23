@@ -62,6 +62,7 @@ func (d *Dispatcher) deleteMergedTaskBranch(ctx context.Context, task core.Task,
 	deleteErr := errors.New("branch deletion is unavailable")
 	if d.DeleteBranch != nil {
 		deleteErr = d.DeleteBranch(ctx, githubRepo, task.Branch)
+		startupPRRunFrom(ctx).noteLimit(deleteErr)
 	}
 	if deleteErr != nil {
 		payload["reason_code"] = "branch_delete_failed"

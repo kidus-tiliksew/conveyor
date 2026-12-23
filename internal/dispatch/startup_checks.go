@@ -3,9 +3,10 @@ package dispatch
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
+	"reflect"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
@@ -165,6 +166,9 @@ func (r *startupPRRun) pass(body func(context.Context) (int, error)) func(contex
 	}
 }
 
+// limited reports whether GitHub answered a call of this start rate limited.
+func (r *startupPRRun) limited() bool { return r != nil && r.limit != nil }
+
 // alreadyRead reports whether this start asked GitHub about the task.
 func (r *startupPRRun) alreadyRead(taskID string) bool { return r != nil && r.read[taskID] }
 
@@ -186,8 +190,10 @@ func (r *startupPRRun) observed(taskID, repository string, err error) {
 	r.failed = startupPRFailure{taskID: taskID, repository: repository, err: err}
 }
 
-// noteLimit keeps the first rate-limited answer that err carries. A read whose
-// error its caller records as text only passes the raw error here.
+// noteLimit keeps the first rate-limited answer that err carries. Each GitHub
+// call whose error a wrapper, a stored text, or a later store failure can hide
+// passes its raw error here directly after the call. The task in hand still
+// finishes its own work.
 func (r *startupPRRun) noteLimit(err error) {
 	if r != nil && r.limit == nil && rateLimited(err) {
 		errors.As(err, &r.limit)
@@ -217,13 +223,14 @@ func (r *startupPRRun) stop(err error) bool {
 // settle takes one task's readiness result. It writes the one error line for a
 // read that got no answer or was rate limited, and reports whether the
 // start-up reads ended. The error it returns is what the sweep still has to
-// log: nil when that line covers it, and err for any other failure.
+// log: nothing when that line covers it, and every other failure in err.
 func (r *startupPRRun) settle(taskID string, err error) (bool, error) {
 	if r == nil {
 		return false, err
 	}
 	if r.stop(err) {
-		return true, unlessNamed(err, r.limit)
+		rest, _ := besidesRead(err, isRateLimit)
+		return true, rest
 	}
 	if r.failed.err == nil || r.failed.taskID != taskID {
 		return false, err
@@ -231,19 +238,75 @@ func (r *startupPRRun) settle(taskID string, err error) (bool, error) {
 	failed := r.failed
 	r.failed = startupPRFailure{}
 	logStartupReadFailure(r.logf, r.workspace, taskID, failed.repository, failed.err)
-	return false, unlessNamed(err, failed.err)
+	rest, _ := besidesRead(err, func(part error) bool {
+		return reflect.TypeOf(failed.err).Comparable() && part == failed.err
+	})
+	return false, rest
 }
 
-// unlessNamed returns err, or nil when err only reports cause again. The merge
-// path can hide a read error behind its own text, or quote it without wrapping
-// it, so every error in the chain is compared by its text.
-func unlessNamed(err, cause error) error {
-	for wrapped := err; wrapped != nil; wrapped = errors.Unwrap(wrapped) {
-		if strings.Contains(wrapped.Error(), cause.Error()) {
-			return nil
+// besidesRead returns what err reports besides the read that isRead selects,
+// and whether err reports that read at all. It compares errors and never texts:
+// the merge path hides a read error behind its own text, and a different
+// failure can happen to have the same text. An error that does not report the
+// read comes back unchanged.
+func besidesRead(err error, isRead func(error) bool) (error, bool) {
+	if isRead(err) {
+		return nil, true
+	}
+	switch wrapper := err.(type) {
+	case *unreadConfirmationError:
+		// The task's merge.failed event keeps both failures.
+		_, requested := besidesRead(wrapper.request, isRead)
+		_, read := besidesRead(wrapper.read, isRead)
+		if requested || read {
+			return nil, true
+		}
+	case *unrecordedMergeFailureError:
+		rest, found := besidesRead(wrapper.failure, isRead)
+		if !found {
+			return err, false
+		}
+		var unread *unreadConfirmationError
+		if errors.As(wrapper.failure, &unread) {
+			// No event keeps these two failures, so the log has to.
+			request, _ := besidesRead(unread.request, isRead)
+			read, _ := besidesRead(unread.read, isRead)
+			rest = errors.Join(prefixed("merge request", request), prefixed("pull request read", read))
+		}
+		return errors.Join(rest, prefixed("record merge failure", wrapper.err)), true
+	case interface{ Unwrap() []error }:
+		var rest []error
+		found := false
+		for _, part := range wrapper.Unwrap() {
+			other, reported := besidesRead(part, isRead)
+			found = found || reported
+			if other != ErrCheckStatusUnread { // the marker of the same read
+				rest = append(rest, other)
+			}
+		}
+		if found {
+			return errors.Join(rest...), true
+		}
+	case interface{ Unwrap() error }:
+		if rest, found := besidesRead(wrapper.Unwrap(), isRead); found {
+			return rest, true
 		}
 	}
-	return err
+	return err, false
+}
+
+func prefixed(what string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("%s: %w", what, err)
+}
+
+// isRateLimit reports whether err itself, not an error it wraps, is GitHub's
+// rate-limited answer.
+func isRateLimit(err error) bool {
+	_, forge := err.(*github.Error)
+	return forge && rateLimited(err)
 }
 
 func logStartupReadFailure(logf func(string, ...any), workspace, taskID, repository string, err error) {
@@ -306,6 +369,11 @@ func (c *StartupChecks) readPullRequests(ctx context.Context) (int, error) {
 			if _, err := d.ReconcileObservedPullRequest(ctx, task.Repo, repo.GitHub, task.ID, pr); err != nil {
 				logStartupReadFailure(c.logf, workspace, task.ID, repo.GitHub, err)
 			}
+		}
+		if run.limited() {
+			// A call that applied the observed merge was rate limited. The
+			// caller writes the one line for it.
+			return read, nil
 		}
 	}
 	return read, nil

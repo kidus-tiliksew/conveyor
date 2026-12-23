@@ -16,6 +16,9 @@ import (
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/docsconfig"
+	"github.com/kidus-tiliksew/conveyor/internal/monitor"
+	"github.com/kidus-tiliksew/conveyor/internal/riskpolicy"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	githubtrigger "github.com/kidus-tiliksew/conveyor/internal/trigger/github"
 )
@@ -695,14 +698,19 @@ func newStartupPRFixture(t *testing.T, tasks ...startupPRTask) *startupPRFixture
 		return task.requestErr
 	}
 	f.checks = &StartupChecks{Dispatcher: f.d, Logf: f.logged.logf, Sleep: f.sleep}
+	startupPRProcessLog(t, f.standard)
+	return f
+}
+
+// startupPRProcessLog sends the process log to lines until the test ends.
+func startupPRProcessLog(t *testing.T, standard *lines) {
 	output, flags := log.Writer(), log.Flags()
-	log.SetOutput(startupPRLogWriter{f.standard})
+	log.SetOutput(startupPRLogWriter{standard})
 	log.SetFlags(0)
 	t.Cleanup(func() {
 		log.SetOutput(output)
 		log.SetFlags(flags)
 	})
-	return f
 }
 
 func startupPRWorkspace(task startupPRTask) string {
@@ -1362,6 +1370,378 @@ func TestStartupPRCallerIsolation(t *testing.T) {
 			if _, views, _ := f.trace.take(); views["gate"] != tc.want {
 				t.Fatalf("views=%v, want %d", views, tc.want)
 			}
+		})
+	}
+}
+
+// startupPRFaultStore fails one kind of store call after GitHub answered.
+type startupPRFaultStore struct {
+	crateIdentityStore
+	// failChecks fails the next read of the check-status events, failLock the
+	// next task lock, enqueueErr every retry job, and failEvent every append of
+	// that event kind.
+	failChecks, failLock bool
+	enqueueErr           error
+	failEvent            string
+}
+
+func (s *startupPRFaultStore) ListCheckStatusEvents(ctx context.Context, ids []string) (map[string][]core.Event, error) {
+	if s.failChecks {
+		s.failChecks = false
+		return nil, errors.New("events unavailable")
+	}
+	return s.crateIdentityStore.ListCheckStatusEvents(ctx, ids)
+}
+
+func (s *startupPRFaultStore) WithTaskSideEffectLock(ctx context.Context, taskID string, fn func(context.Context) error) error {
+	if s.failLock {
+		s.failLock = false
+		return errStartupPRLock
+	}
+	return s.crateIdentityStore.WithTaskSideEffectLock(ctx, taskID, fn)
+}
+
+func (s *startupPRFaultStore) EnqueueCheckStatusRetry(ctx context.Context, taskID string) (bool, error) {
+	if s.enqueueErr != nil {
+		return false, s.enqueueErr
+	}
+	return s.crateIdentityStore.EnqueueCheckStatusRetry(ctx, taskID)
+}
+
+func (s *startupPRFaultStore) AppendEvent(ctx context.Context, event core.Event) error {
+	if s.failEvent != "" && event.Kind == s.failEvent {
+		return errors.New("append unavailable")
+	}
+	return s.crateIdentityStore.AppendEvent(ctx, event)
+}
+
+// startupPRFaultFixture is an approved gate-off task on a crate branch, which a
+// start reads first, and an older task that only waits on its pull request.
+type startupPRFaultFixture struct {
+	*rebaseFixture
+	faults           *startupPRFaultStore
+	logged, standard *lines
+	// view, when set, answers the first task's pull request reads.
+	view   func(read int) (githubtrigger.PullRequest, error)
+	reads  map[string]int
+	sleeps int
+}
+
+const startupPRSecondBranch = "conveyor/second"
+
+func newStartupPRFaultFixture(t *testing.T, tc rebaseCase) *startupPRFaultFixture {
+	t.Helper()
+	f := &startupPRFaultFixture{rebaseFixture: newRebaseFixture(t, tc), logged: &lines{}, standard: &lines{}, reads: map[string]int{}}
+	second := core.Task{ID: "second", Workspace: "test", Repo: "app", BaseBranch: "main", Branch: startupPRSecondBranch,
+		State: core.TaskQueued, NextStage: core.StageImplement, CreatedAt: time.Now().UTC().Add(-time.Hour)}
+	if err := f.st.CreateTask(f.ctx, second); err != nil {
+		t.Fatal(err)
+	}
+	openPullRequest(t, f.st, f.ctx, second.ID, 8, "head-second")
+	f.faults = &startupPRFaultStore{crateIdentityStore: f.st}
+	f.d.Store = f.faults
+	f.d.ViewPullRequest = func(_ context.Context, _, branch string) (githubtrigger.PullRequest, error) {
+		f.reads[branch]++
+		if branch == startupPRSecondBranch {
+			return githubtrigger.PullRequest{Number: 8, State: "open", Mergeable: "MERGEABLE", HeadSHA: "head-second", HeadRef: branch}, nil
+		}
+		if f.view != nil {
+			return f.view(f.reads[branch])
+		}
+		return f.pr, nil
+	}
+	startupPRProcessLog(t, f.standard)
+	return f
+}
+
+func (f *startupPRFaultFixture) start() {
+	checks := &StartupChecks{Dispatcher: f.d, Logf: f.logged.logf, Sleep: func(ctx context.Context, _ time.Duration) error {
+		f.sleeps++
+		return ctx.Err()
+	}}
+	checks.RunGitHub(f.ctx, []string{"test"})
+	checks.Wait()
+}
+
+func requireStartupPRLines(t *testing.T, sink string, got *lines, want ...string) {
+	t.Helper()
+	if all := got.matching(""); !slices.Equal(all, want) {
+		t.Errorf("%s lines:\n%s\nwant:\n%s", sink, strings.Join(all, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+const (
+	startupPRLimitLine = `level=error msg="start-up GitHub reads stopped: GitHub rate limit exhausted" workspace=test reset_at=2026-11-03T07:00:00Z err=API rate limit exceeded`
+	startupPRSweepLine = "[task rebase-task] merge readiness: "
+)
+
+func startupPRLimit() error {
+	return githubtrigger.RateLimitedError(time.Date(2026, 11, 3, 7, 0, 0, 0, time.UTC), errors.New("API rate limit exceeded"))
+}
+
+// TestStartupPRKeepsEveryLimit rate-limits each GitHub call that a start can
+// make besides its pull request views. A wrapper, a stored text, or a store
+// failure after the call hides the limit, and it still ends the workspace's
+// reads after that task, with one line and no pass retry. The same call without
+// a limit, or with another failure whose text names one, ends nothing.
+func TestStartupPRKeepsEveryLimit(t *testing.T) {
+	refreshed := func(f *startupPRFaultFixture) { f.pr.HeadSHA, f.clean = rebasedHead, false }
+	documented := func(f *startupPRFaultFixture) {
+		refreshed(f)
+		f.d.DiscoverDocumentationPolicy = func(_ context.Context, _, revision string) githubtrigger.DocumentationPolicyDiscovery {
+			return githubtrigger.DocumentationPolicyDiscovery{Revision: revision, State: "present", Policy: &docsconfig.Config{}}
+		}
+	}
+	files := func(f *startupPRFaultFixture, answer func() error) {
+		f.d.ObserveDesignMerge = func(context.Context, monitor.Observation, string) error { return nil }
+		f.d.ListPullRequestFiles = func(context.Context, string, int) ([]string, error) { return nil, answer() }
+	}
+	paths := func(f *startupPRFaultFixture, answer func() error) {
+		f.d.ReviewChangedPaths = func(context.Context, *config.Config, core.Task) ([]string, error) {
+			return []string{"app/main.go"}, answer()
+		}
+	}
+	for _, tc := range []struct {
+		name  string
+		setup rebaseCase
+		// call wires the GitHub call that answers with answer's error.
+		call func(f *startupPRFaultFixture, answer func() error)
+		// fault breaks the store in the rate-limited start.
+		fault func(*startupPRFaultStore)
+		// standard is the process log of the rate-limited start, and answered
+		// that of a start whose call succeeds.
+		standard, answered []string
+		// event is what the first task records last, whatever the call answers.
+		event string
+	}{
+		{
+			name: "check status, then the event read fails",
+			call: func(f *startupPRFaultFixture, answer func() error) {
+				f.d.ReadCommitChecks = func(context.Context, string, string) (githubtrigger.CheckStatus, error) {
+					return githubtrigger.CheckStatus{}, answer()
+				}
+			},
+			fault:    func(st *startupPRFaultStore) { st.failChecks = true },
+			standard: []string{startupPRSweepLine + "events unavailable"},
+		},
+		{
+			name: "check status, then the retry job fails",
+			call: func(f *startupPRFaultFixture, answer func() error) {
+				f.d.ReadCommitChecks = func(context.Context, string, string) (githubtrigger.CheckStatus, error) {
+					return githubtrigger.CheckStatus{}, answer()
+				}
+			},
+			fault:    func(st *startupPRFaultStore) { st.enqueueErr = errors.New("queue unavailable") },
+			standard: []string{startupPRSweepLine + "arrange check-status retry: queue unavailable"},
+			event:    store.EventCheckPending,
+		},
+		{
+			name: "policy status", setup: rebaseCase{mode: riskpolicy.ModeEnforce},
+			call: func(f *startupPRFaultFixture, answer func() error) {
+				f.d.PublishPolicyStatus = func(context.Context, githubtrigger.PolicyStatusPublication) (githubtrigger.PolicyStatusResult, error) {
+					return githubtrigger.PolicyStatusResult{Written: true}, answer()
+				}
+			},
+			fault:    func(st *startupPRFaultStore) { st.failEvent = "merge.failed" },
+			standard: []string{startupPRSweepLine + "record merge failure: append unavailable"},
+		},
+		{
+			name: "merge request that landed",
+			call: func(f *startupPRFaultFixture, answer func() error) {
+				merge := f.d.RequestMerge
+				f.d.RequestMerge = func(ctx context.Context, repo string, number int) error {
+					return errors.Join(merge(ctx, repo, number), answer())
+				}
+			},
+			event: "merge.confirmed",
+		},
+		{
+			name: "merge request that did not land",
+			call: func(f *startupPRFaultFixture, answer func() error) {
+				merge := f.d.RequestMerge
+				f.d.RequestMerge = func(ctx context.Context, repo string, number int) error {
+					if err := answer(); err != nil {
+						return err
+					}
+					return merge(ctx, repo, number)
+				}
+			},
+			fault:    func(st *startupPRFaultStore) { st.failEvent = "merge.failed" },
+			standard: []string{startupPRSweepLine + "record merge failure: append unavailable"},
+			event:    "merge.requested",
+		},
+		{
+			name: "crate branch update", setup: rebaseCase{mergeableState: "behind"},
+			call: func(f *startupPRFaultFixture, answer func() error) {
+				f.d.UpdatePullRequestBranch = func(context.Context, string, int, string) error { return answer() }
+			},
+			fault:    func(st *startupPRFaultStore) { st.failEvent = "merge.failed" },
+			standard: []string{startupPRSweepLine + "record merge failure: append unavailable"},
+			answered: []string{startupPRSweepLine + "GitHub is updating the pull request from its crate branch."},
+		},
+		{name: "merged files in readiness", call: files, event: "merge.confirmed"},
+		{
+			name: "merged files in the pull request pass",
+			call: func(f *startupPRFaultFixture, answer func() error) {
+				// Readiness cannot lock the task, so the other pass applies the merge.
+				f.pr.Merged, f.pr.State, f.pr.MergeCommitSHA = true, "closed", "landed"
+				f.faults.failLock = true
+				files(f, answer)
+			},
+			standard: []string{startupPRSweepLine + "task lock unavailable"},
+			answered: []string{startupPRSweepLine + "task lock unavailable"},
+			event:    "merge.reconciled",
+		},
+		{
+			name: "branch deletion",
+			call: func(f *startupPRFaultFixture, answer func() error) {
+				f.d.Cfg.DeleteMergedTaskBranch = true
+				f.d.DeleteBranch = func(context.Context, string, string) error { return answer() }
+			},
+			event: "merge.branch_delete_failed",
+		},
+		{
+			name: "submission read of a refresh",
+			call: func(f *startupPRFaultFixture, answer func() error) {
+				documented(f)
+				f.d.SubmissionPR = func(context.Context, string, string) (githubtrigger.SubmissionPullRequest, error) {
+					return githubtrigger.SubmissionPullRequest{}, answer()
+				}
+			},
+		},
+		{
+			name: "documented paths of a refresh",
+			call: func(f *startupPRFaultFixture, answer func() error) {
+				documented(f)
+				f.d.SubmissionPR = func(context.Context, string, string) (githubtrigger.SubmissionPullRequest, error) {
+					pr := githubtrigger.SubmissionPullRequest{Number: f.pr.Number, URL: f.pr.URL}
+					pr.Head.SHA, pr.Head.Ref, pr.Base.SHA, pr.Base.Ref = f.pr.HeadSHA, f.pr.HeadRef, f.pr.BaseSHA, f.pr.BaseRef
+					return pr, nil
+				}
+				paths(f, answer)
+			},
+		},
+		{
+			name: "rated paths of a refresh", setup: rebaseCase{mode: riskpolicy.ModeRecord},
+			call: func(f *startupPRFaultFixture, answer func() error) {
+				refreshed(f)
+				paths(f, answer)
+			},
+		},
+		{
+			name: "rebase proof of a refresh",
+			call: func(f *startupPRFaultFixture, answer func() error) {
+				refreshed(f)
+				f.d.IsCleanBaseRebase = func(context.Context, string, string, string, string) (bool, error) { return false, answer() }
+			},
+			standard: []string{"[task rebase-task] clean-rebase check of head " + rebasedHead + ": compare heads: API rate limit exceeded"},
+		},
+	} {
+		for _, mode := range []struct {
+			name string
+			err  error
+		}{
+			{name: "limited", err: startupPRLimit()},
+			{name: "answered"},
+			{name: "failed with the same text", err: &githubtrigger.Error{Category: githubtrigger.ForgeStatus, Err: errors.New("API rate limit exceeded")}},
+		} {
+			t.Run(tc.name+"/"+mode.name, func(t *testing.T) {
+				f := newStartupPRFaultFixture(t, tc.setup)
+				limited, calls := mode.name == "limited", 0
+				tc.call(f, func() error {
+					calls++
+					if limited && tc.fault != nil {
+						tc.fault(f.faults)
+					}
+					return mode.err
+				})
+				f.start()
+				if calls == 0 || f.sleeps != 0 {
+					t.Fatalf("calls=%d sleeps=%d, want the call and no pass retry", calls, f.sleeps)
+				}
+				if !limited {
+					if f.reads[startupPRSecondBranch] != 1 {
+						t.Errorf("the second task was read %d times, want one", f.reads[startupPRSecondBranch])
+					}
+					requireStartupPRLines(t, "start-up", f.logged)
+					if mode.err == nil {
+						requireStartupPRLines(t, "process log", f.standard, tc.answered...)
+					}
+					return
+				}
+				if f.reads[startupPRSecondBranch] != 0 {
+					t.Errorf("the second task was read %d times after the limit", f.reads[startupPRSecondBranch])
+				}
+				requireStartupPRLines(t, "start-up", f.logged, startupPRLimitLine)
+				requireStartupPRLines(t, "process log", f.standard, tc.standard...)
+				if kinds := eventKinds(t, f.st, f.ctx, f.task.ID); tc.event != "" && !slices.Contains(kinds, tc.event) {
+					t.Errorf("events=%v, want %s", kinds, tc.event)
+				}
+			})
+		}
+	}
+}
+
+// TestStartupPRReportsOtherFailures: a store failure that follows a failed read
+// stays in the process log, and the read has only its start-up line.
+func TestStartupPRReportsOtherFailures(t *testing.T) {
+	const failedLine = `level=error msg="start-up GitHub read failed" workspace=test task=rebase-task repository=acme/app err=read broke`
+	for _, tc := range []struct {
+		name string
+		// lost fails the merge request, and the confirmation is rate limited.
+		// Otherwise the first view fails.
+		lost  bool
+		fault func(*startupPRFaultFixture)
+		// startup and standard are the two log sinks.
+		startup, standard string
+	}{
+		{
+			name: "retry job", startup: failedLine, standard: "arrange check-status retry: queue unavailable",
+			fault: func(f *startupPRFaultFixture) {
+				f.faults.enqueueErr = errors.New("queue unavailable")
+			},
+		},
+		{
+			name: "retry job with the text of the read", startup: failedLine, standard: "arrange check-status retry: read broke",
+			fault: func(f *startupPRFaultFixture) {
+				f.faults.enqueueErr = errors.New("read broke")
+			},
+		},
+		{
+			name: "merge.failed write", startup: failedLine, standard: "record merge failure: append unavailable",
+			fault: func(f *startupPRFaultFixture) { f.faults.failEvent = "merge.failed" },
+		},
+		{
+			name: "merge.failed write after a lost merge request", lost: true, startup: startupPRLimitLine,
+			standard: "merge request: connection reset\nrecord merge failure: append unavailable",
+			fault:    func(f *startupPRFaultFixture) { f.faults.failEvent = "merge.failed" },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newStartupPRFaultFixture(t, rebaseCase{})
+			reads := map[string]int{f.task.Branch: 1, startupPRSecondBranch: 1}
+			f.view = func(int) (githubtrigger.PullRequest, error) {
+				return githubtrigger.PullRequest{}, errors.New("read broke")
+			}
+			if tc.lost {
+				reads = map[string]int{f.task.Branch: 2}
+				f.view = func(read int) (githubtrigger.PullRequest, error) {
+					if read == 1 {
+						return f.pr, nil
+					}
+					return githubtrigger.PullRequest{}, startupPRLimit()
+				}
+				f.d.RequestMerge = func(context.Context, string, int) error {
+					return &githubtrigger.Error{Category: githubtrigger.ForgeRequest, Err: errors.New("connection reset")}
+				}
+			}
+			tc.fault(f)
+			f.start()
+			if !maps.Equal(f.reads, reads) || f.sleeps != 0 {
+				t.Errorf("reads=%v sleeps=%d, want %v and no pass retry", f.reads, f.sleeps, reads)
+			}
+			requireStartupPRLines(t, "start-up", f.logged, tc.startup)
+			requireStartupPRLines(t, "process log", f.standard, startupPRSweepLine+tc.standard)
 		})
 	}
 }
