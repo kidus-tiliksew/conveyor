@@ -1762,7 +1762,7 @@ func b275eeVersions(t *testing.T, f *planFakeFactory, kind PlanItemKind, id stri
 	return held
 }
 
-// AC-3.6, DEC-252: after a lost answer, a retry adopts the created design only
+// REQ-3, DEC-252(2): after a lost answer, a retry adopts the created design only
 // when the factory's version equals the item after content normalization. An
 // unequal version refuses the item. Neither retry posts.
 func TestPushDesignIntentContent(t *testing.T) {
@@ -1805,7 +1805,7 @@ func TestPushDesignIntentContent(t *testing.T) {
 	hold(unequal)
 	before := b275eeVersions(t, f, PlanKindSystemDesign, itemID)
 	out, requests, err = b275eeRequests(f, pushDesigns)
-	if err == nil || !b275eeHasLine(out, itemID+": AC-3.12:", "no version equals this item") {
+	if err == nil || !b275eeHasLine(out, itemID+":", "no version equals this item") {
 		t.Errorf("unequal design: want no version equals this item, got error %v\n%s", err, out)
 	}
 	if posts := b275eePosts(requests); len(posts) != 0 {
@@ -2201,8 +2201,8 @@ func TestPlanPushCitationBasedReadiness(t *testing.T) {
 	expectPlanLine(t, out, "posted feature-demo:", "feature-demo v1")
 }
 
-// AC-3.8, DEC-252: a posted decision that is still pending blocks the design
-// layer only when a design of the layer cites it.
+// REQ-3: a posted decision that is still pending blocks the design layer only
+// when a design of the layer cites it.
 func TestPushDesignPendingCitation(t *testing.T) {
 	const cited, uncited = "draft:dec/use-cli", "draft:dec/unrelated"
 	for _, tc := range []struct {
@@ -2261,7 +2261,7 @@ func TestPushDesignPendingCitation(t *testing.T) {
 						t.Errorf("posted design does not cite %s:\n%s", serverIDs[cited], content)
 					}
 				}
-			} else if err == nil || len(posts) != 0 || !b275eeHasLine(out, cited+": AC-3.8:", serverIDs[cited]+" is pending") {
+			} else if err == nil || len(posts) != 0 || !b275eeHasLine(out, cited+":", serverIDs[cited]+" is pending") {
 				t.Errorf("want cited pending refusal and no POST, got error %v, POSTs %q\n%s", err, posts, out)
 			}
 			if got := status(tc.pending); got != core.DecisionProposed {

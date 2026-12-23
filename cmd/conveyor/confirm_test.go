@@ -217,7 +217,7 @@ func TestConfirmDraftLayerOrderStrictBindingAndResume(t *testing.T) {
 	}
 }
 
-// AC-3.16: `dismiss --draft` checks every item's digest before its first
+// REQ-3 AC-3.16: `dismiss --draft` checks every item's digest before its first
 // request, and dismisses only the exact version each push record names.
 func TestDraftDismissRecordedBinding(t *testing.T) {
 	kinds := []struct {
