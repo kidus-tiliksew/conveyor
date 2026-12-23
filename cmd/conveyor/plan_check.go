@@ -114,6 +114,7 @@ func CheckPlanDraft(ctx context.Context, draft *PlanDraft) ([]PlanDiagnostic, er
 	}
 	c.checkTaskCycles()
 	c.checkDecisionCycles()
+	c.checkShortDocKitPins(git)
 	sort.SliceStable(c.diagnostics, func(i, j int) bool {
 		return c.order(c.diagnostics[i].ItemID) < c.order(c.diagnostics[j].ItemID)
 	})
@@ -235,6 +236,7 @@ func (c *planChecker) checkRequirement(item PlanItem, hasTasks bool, taskCitatio
 			}
 		}
 		c.warnSize(item.ID, core.SizeKindRequirement, core.SizeContent{Markdown: document.Markdown, Statements: document.Statements})
+		c.checkShortDocRequirement(item, document.Markdown)
 	}
 	base, baseOK := c.checkRevisionBase(item)
 	if err != nil || !hasTasks || (item.Mode == PlanModeRevise && !baseOK) {
@@ -311,6 +313,7 @@ func (c *planChecker) checkSystemDesign(item PlanItem, git planGitContext) {
 	c.checkRevisionBase(item)
 	content := core.NormalizeSystemDesignContent(item.Content)
 	c.warnSize(item.ID, core.SizeKindSystemDesign, core.SizeContent{Markdown: content})
+	c.checkShortDocSystemDesign(item, content)
 	scopes, err := core.ParseGovernedScopes(content)
 	if err != nil {
 		c.fail(item.ID, "AC-1.4", "%v", err)
@@ -367,6 +370,7 @@ func (c *planChecker) checkDecision(item PlanItem) {
 		c.fail(item.ID, "AC-1.12", "supersedes must name exactly one DEC-n, not %q", value)
 	}
 	c.warnSize(item.ID, core.SizeKindDecision, core.SizeContent{Decision: decision})
+	c.checkShortDocDecision(item)
 }
 
 // citesRequirement reports whether text names a requirement document ID (a
@@ -423,6 +427,7 @@ func (c *planChecker) checkTask(item PlanItem) {
 	}
 	c.checkTaskBranch(item)
 	c.checkTaskPlan(item)
+	c.checkShortDocTask(item)
 }
 
 // Stand-ins for the server IDs that push puts in place of draft-local IDs. A
