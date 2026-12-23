@@ -100,7 +100,7 @@ function BoardMapView() {
   // One read, filtered by the server (AC-3.4). The last answer stays on the
   // canvas while a changed filter loads, and when a refresh fails. A workspace
   // change shows the first-load state, never the previous workspace's map.
-  const { data, isLoading, error, errorUpdatedAt, isFetching, refetch } = useQuery({
+  const { data, isLoading, isPlaceholderData, error, errorUpdatedAt, isFetching, refetch } = useQuery({
     queryKey: ['task-map', workspace, repo, showDone],
     // An incomplete answer is a failed read, so it never replaces the last
     // complete map.
@@ -114,6 +114,16 @@ function BoardMapView() {
     placeholderData: sameWorkspacePlaceholder(workspace),
   })
   const model = useMemo(() => buildModel(data ?? EMPTY_TASK_MAP), [data])
+  // What the drawn map leaves out, counted from the read itself: a finished
+  // task drawn as a stub is not one of the shown ones. The previous filter's
+  // answer says nothing about this one, so a placeholder states no numbers; a
+  // refresh of the same map, running or failed, keeps them
+  // (component-web-task-surfaces, How it works 3).
+  const finishedNote = useMemo(() => {
+    if (!showDone || isPlaceholderData || !data?.finished_tasks_omitted) return ''
+    const shown = data.tasks.filter((task) => task.state === 'merged' || task.state === 'closed').length
+    return `Showing ${shown} of ${data.finished_task_count} finished tasks. Some older finished tasks are not shown.`
+  }, [data, showDone, isPlaceholderData])
   // The failure a dismissed refresh notice named; a later failure shows again.
   const [dismissedFailure, setDismissedFailure] = useState(0)
 
@@ -535,6 +545,15 @@ function BoardMapView() {
             {showDone ? <Eye /> : <EyeOff />}
             <span className="max-md:sr-only">Finished</span>
           </Button>
+          {/* The region stays mounted while empty, so a screen reader announces
+              the note when it appears and once for each new answer. */}
+          <p
+            role="status"
+            aria-atomic
+            className={cn(finishedNote ? 'min-w-0 text-xs max-md:basis-full md:max-w-58' : 'sr-only')}
+          >
+            {finishedNote}
+          </p>
         </div>
       </BoardToolbar>
       <div className="relative flex min-h-0 flex-1">
