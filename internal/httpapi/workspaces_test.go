@@ -763,32 +763,33 @@ func TestWorkspaceMembershipListPaging(t *testing.T) {
 	}
 	pagingHeaders := []string{"X-Conveyor-Total", "X-Conveyor-Limit", "X-Conveyor-Offset"}
 	// check compares the status, then the exact body, then the three paging
-	// headers. A nil headers value means that no paging header is present.
+	// headers. A nil headers value means that no paging header is present. It
+	// reports every difference, so one failure shows the body and the headers.
 	check := func(t *testing.T, response *httptest.ResponseRecorder, status int, body string, headers []string) {
 		t.Helper()
 		if response.Code != status {
-			t.Fatalf("status=%d, want %d, body=%q", response.Code, status, response.Body.String())
+			t.Errorf("status=%d, want %d, body=%q", response.Code, status, response.Body.String())
 		}
 		if got := response.Body.String(); got != body {
-			t.Fatalf("body=%q, want %q", got, body)
+			t.Errorf("body=%q, want %q", got, body)
 		}
 		for i, name := range pagingHeaders {
 			got, present := response.Header()[name]
 			if headers == nil {
 				if present {
-					t.Fatalf("%s=%q, want no header", name, got)
+					t.Errorf("%s=%q, want no header", name, got)
 				}
 				continue
 			}
 			if !slices.Equal(got, []string{headers[i]}) {
-				t.Fatalf("%s=%q, want %q", name, got, headers[i])
+				t.Errorf("%s=%q, want %q", name, got, headers[i])
 			}
 		}
 	}
 	checkCalls := func(t *testing.T, counter *workspacePagingCallCounter, want [3]int) {
 		t.Helper()
 		if got := counter.calls(); got != want {
-			t.Fatalf("workspace, member and invitation list calls=%v, want %v", got, want)
+			t.Errorf("workspace, member and invitation list calls=%v, want %v", got, want)
 		}
 	}
 	// checkBadPage checks a 400 that names the bad parameter and carries no
