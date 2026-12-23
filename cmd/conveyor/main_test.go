@@ -2774,7 +2774,7 @@ func TestTaskShowUsageByOrigin(t *testing.T) {
 			t.Fatalf("requests = %q, want the task read first", requests)
 		}
 		if got := orderReads(requests); !slices.Equal(got, reads) {
-			t.Fatalf("order reads = %q, want %q", got, reads)
+			t.Errorf("order reads = %q, want %q", got, reads)
 		}
 		if err != nil {
 			t.Fatalf("task show: %v", err)
