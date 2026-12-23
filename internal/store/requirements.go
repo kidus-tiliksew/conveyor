@@ -791,20 +791,42 @@ func (m *memory) GetPlanningSession(ctx context.Context, id string) (core.Planni
 func (m *memory) ListPlanningSessions(ctx context.Context) ([]core.PlanningSession, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	workspace := workspaceOrDefault(ctx, "")
-	out := []core.PlanningSession{}
+	out := m.planningSessionsLocked(workspaceOrDefault(ctx, ""))
+	slices.SortFunc(out, comparePlanningSessions)
+	for i := range out {
+		out[i] = clonePlanningSession(out[i])
+	}
+	return out, nil
+}
+
+func (m *memory) ListPlanningSessionPage(ctx context.Context, page PageQuery) ([]core.PlanningSession, int, error) {
+	if err := page.Validate(); err != nil {
+		return nil, 0, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	window, total := memoryWindow(page, m.planningSessionsLocked(workspaceOrDefault(ctx, "")), comparePlanningSessions)
+	for i := range window {
+		window[i] = clonePlanningSession(window[i])
+	}
+	return window, total, nil
+}
+
+// planningSessionsLocked selects the workspace's sessions in no order. The
+// caller clones each one it returns.
+func (m *memory) planningSessionsLocked(workspace string) []core.PlanningSession {
+	selected := []core.PlanningSession{}
 	for key, session := range m.planningSessions {
 		if key.workspace == workspace {
-			out = append(out, clonePlanningSession(session))
+			selected = append(selected, session)
 		}
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if !out[i].UpdatedAt.Equal(out[j].UpdatedAt) {
-			return out[i].UpdatedAt.After(out[j].UpdatedAt)
-		}
-		return out[i].ID < out[j].ID
-	})
-	return out, nil
+	return selected
+}
+
+// comparePlanningSessions orders the latest changed session first.
+func comparePlanningSessions(a, b core.PlanningSession) int {
+	return cmp.Or(b.UpdatedAt.Compare(a.UpdatedAt), cmp.Compare(a.ID, b.ID))
 }
 
 func (m *memory) PinPlanningSessionRepo(ctx context.Context, sessionID, repo, revision string) (core.PlanningSession, error) {
@@ -923,6 +945,18 @@ func (m *memory) ListPlanningMessages(ctx context.Context, sessionID string) ([]
 	out := make([]core.PlanningMessage, len(stored))
 	copy(out, stored)
 	return out, nil
+}
+
+// ListPlanningMessagePage copies one page of the session's messages, which are
+// stored in seq order.
+func (m *memory) ListPlanningMessagePage(ctx context.Context, sessionID string, page PageQuery) ([]core.PlanningMessage, int, error) {
+	if err := page.Validate(); err != nil {
+		return nil, 0, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	window, total := memoryVersionWindow(page, m.planningMessages[memoryScopedKey{workspace: workspaceOrDefault(ctx, ""), id: sessionID}])
+	return window, total, nil
 }
 
 func (m *memory) FinalizePlanningSession(ctx context.Context, request PlanningFinalizeRequest) (core.PlanningSession, error) {

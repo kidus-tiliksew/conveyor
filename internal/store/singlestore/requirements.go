@@ -141,7 +141,8 @@ func (s *Store) ListRequirements(ctx context.Context, includeArchived bool) ([]c
 
 // documentWindow is one paged read of a document table. The count and the page
 // share where and args, and where filters on the workspace as its first
-// placeholder.
+// placeholder. A union is a table whose arms each filter on it, and its window
+// has no where.
 type documentWindow struct {
 	selection string // SELECT columns FROM table
 	table     string
@@ -860,6 +861,15 @@ func (s *Store) ListPlanningSessions(ctx context.Context) ([]core.PlanningSessio
 	return out, rows.Err()
 }
 
+func (s *Store) ListPlanningSessionPage(ctx context.Context, page store.PageQuery) ([]core.PlanningSession, int, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "ListPlanningSessionPage")
+	return readDocumentWindow(ctx, s, page, documentWindow{
+		selection: planningSessionSelect, table: `planning_sessions`,
+		where: ` WHERE workspace_id=?`, order: `updated_at DESC,id`,
+		args: []any{documentWorkspace(ctx)},
+	}, func(rows *documentResultSet) (core.PlanningSession, error) { return scanPlanningSessionRow(rows) })
+}
+
 func (s *Store) PinPlanningSessionRepo(ctx context.Context, sessionID, repo, revision string) (core.PlanningSession, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "PinPlanningSessionRepo")
 	var session core.PlanningSession
@@ -970,46 +980,65 @@ func (s *Store) AppendPlanningMessage(ctx context.Context, message core.Planning
 
 func (s *Store) ListPlanningMessages(ctx context.Context, sessionID string) ([]core.PlanningMessage, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ListPlanningMessages")
-	rows, err := documentRows(ctx, s.db, `SELECT workspace_id,session_id,seq,role,content,parts_json,created_at
-		 FROM planning_messages WHERE workspace_id=? AND session_id=? ORDER BY seq`, documentWorkspace(ctx), sessionID)
+	rows, err := documentRows(ctx, s.db, planningMessageSelect+` WHERE workspace_id=? AND session_id=? ORDER BY seq`, documentWorkspace(ctx), sessionID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	out := []core.PlanningMessage{}
 	for rows.Next() {
-		var message core.PlanningMessage
-		var role string
-		var parts []byte
-		if err := rows.Scan(&message.Workspace, &message.SessionID, &message.Seq, &role,
-			&message.Content, &parts, &message.CreatedAt); err != nil {
-			return nil, err
+		message, scanErr := scanPlanningMessage(rows)
+		if scanErr != nil {
+			return nil, scanErr
 		}
-		message.Role = core.PlanningMessageRole(role)
-		// Match the stable JSON separator spelling used by the reference store.
-		// SingleStore compacts JSON columns when returning them.
-		var canonical strings.Builder
-		quoted, escaped := false, false
-		for _, ch := range string(parts) {
-			canonical.WriteRune(ch)
-			if quoted {
-				if escaped {
-					escaped = false
-				} else if ch == '\\' {
-					escaped = true
-				} else if ch == '"' {
-					quoted = false
-				}
-			} else if ch == '"' {
-				quoted = true
-			} else if ch == ':' || ch == ',' {
-				canonical.WriteByte(' ')
-			}
-		}
-		message.Parts = json.RawMessage(canonical.String())
 		out = append(out, message)
 	}
 	return out, rows.Err()
+}
+
+const planningMessageSelect = `SELECT workspace_id,session_id,seq,role,content,parts_json,created_at
+		 FROM planning_messages`
+
+func scanPlanningMessage(row documentScanner) (core.PlanningMessage, error) {
+	var message core.PlanningMessage
+	var role string
+	var parts []byte
+	if err := row.Scan(&message.Workspace, &message.SessionID, &message.Seq, &role,
+		&message.Content, &parts, &message.CreatedAt); err != nil {
+		return core.PlanningMessage{}, err
+	}
+	message.Role = core.PlanningMessageRole(role)
+	// Match the stable JSON separator spelling used by the reference store.
+	// SingleStore compacts JSON columns when returning them.
+	var canonical strings.Builder
+	quoted, escaped := false, false
+	for _, ch := range string(parts) {
+		canonical.WriteRune(ch)
+		if quoted {
+			if escaped {
+				escaped = false
+			} else if ch == '\\' {
+				escaped = true
+			} else if ch == '"' {
+				quoted = false
+			}
+		} else if ch == '"' {
+			quoted = true
+		} else if ch == ':' || ch == ',' {
+			canonical.WriteByte(' ')
+		}
+	}
+	message.Parts = json.RawMessage(canonical.String())
+	return message, nil
+}
+
+func (s *Store) ListPlanningMessagePage(ctx context.Context, sessionID string, page store.PageQuery) ([]core.PlanningMessage, int, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "ListPlanningMessagePage")
+	return readDocumentWindow(ctx, s, page, documentWindow{
+		selection: planningMessageSelect, table: `planning_messages`,
+		where: ` WHERE workspace_id=? AND session_id=?`, order: `seq`,
+		args: []any{documentWorkspace(ctx), sessionID},
+	}, func(rows *documentResultSet) (core.PlanningMessage, error) { return scanPlanningMessage(rows) })
 }
 
 func (s *Store) FinalizePlanningSession(ctx context.Context, request store.PlanningFinalizeRequest) (core.PlanningSession, error) {

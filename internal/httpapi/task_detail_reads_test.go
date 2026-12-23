@@ -740,14 +740,29 @@ func (c *taskDetailCountingStore) ListPendingProposalsForDocuments(ctx context.C
 	return c.Store.ListPendingProposalsForDocuments(ctx, ids)
 }
 
+func (c *taskDetailCountingStore) ListPlanningBundlePage(a0 context.Context, a1 store.PageQuery) ([]core.PlanningBundle, int, error) {
+	c.count("ListPlanningBundlePage")
+	return c.Store.ListPlanningBundlePage(a0, a1)
+}
+
 func (c *taskDetailCountingStore) ListPlanningBundles(a0 context.Context) ([]core.PlanningBundle, error) {
 	c.count("ListPlanningBundles")
 	return c.Store.ListPlanningBundles(a0)
 }
 
+func (c *taskDetailCountingStore) ListPlanningMessagePage(a0 context.Context, a1 string, a2 store.PageQuery) ([]core.PlanningMessage, int, error) {
+	c.count("ListPlanningMessagePage")
+	return c.Store.ListPlanningMessagePage(a0, a1, a2)
+}
+
 func (c *taskDetailCountingStore) ListPlanningMessages(a0 context.Context, a1 string) ([]core.PlanningMessage, error) {
 	c.count("ListPlanningMessages")
 	return c.Store.ListPlanningMessages(a0, a1)
+}
+
+func (c *taskDetailCountingStore) ListPlanningSessionPage(a0 context.Context, a1 store.PageQuery) ([]core.PlanningSession, int, error) {
+	c.count("ListPlanningSessionPage")
+	return c.Store.ListPlanningSessionPage(a0, a1)
 }
 
 func (c *taskDetailCountingStore) ListPlanningSessions(a0 context.Context) ([]core.PlanningSession, error) {
@@ -963,6 +978,11 @@ func (c *taskDetailCountingStore) MonitorOriginsForTasks(a0 context.Context, a1 
 func (c *taskDetailCountingStore) PendingProposalsProjection(a0 context.Context) (store.PendingProposalsProjection, error) {
 	c.count("PendingProposalsProjection")
 	return c.Store.PendingProposalsProjection(a0)
+}
+
+func (c *taskDetailCountingStore) PendingProposalsProjectionPage(a0 context.Context, a1 store.PageQuery) ([]core.PendingProposal, int, error) {
+	c.count("PendingProposalsProjectionPage")
+	return c.Store.PendingProposalsProjectionPage(a0, a1)
 }
 
 func (c *taskDetailCountingStore) PinPlanningSessionRepo(a0 context.Context, a1 string, a2 string, a3 string) (core.PlanningSession, error) {

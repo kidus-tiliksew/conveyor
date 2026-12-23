@@ -133,7 +133,8 @@ func (s *Store) ListRequirements(ctx context.Context, includeArchived bool) ([]c
 }
 
 // documentWindow is one paged read of a document table. The count and the page
-// share where and args, and where filters on the workspace as $1.
+// share where and args, and where filters on the workspace as $1. A union is a
+// table whose arms each filter on it, and its window has no where.
 type documentWindow struct {
 	selection string // SELECT columns FROM table
 	table     string
@@ -864,6 +865,15 @@ func (s *Store) ListPlanningSessions(ctx context.Context) ([]core.PlanningSessio
 	return out, rows.Err()
 }
 
+func (s *Store) ListPlanningSessionPage(ctx context.Context, page store.PageQuery) ([]core.PlanningSession, int, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "ListPlanningSessionPage")
+	return readDocumentWindow(ctx, s, page, documentWindow{
+		selection: planningSessionSelect, table: `planning_sessions`,
+		where: ` WHERE workspace_id=$1`, order: `updated_at DESC,id`,
+		args: []any{workspace(ctx)},
+	}, func(rows pgx.Rows) (core.PlanningSession, error) { return scanPlanningSessionRow(rows) })
+}
+
 func (s *Store) PinPlanningSessionRepo(ctx context.Context, sessionID, repo, revision string) (core.PlanningSession, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "PinPlanningSessionRepo")
 	var session core.PlanningSession
@@ -978,8 +988,7 @@ func (s *Store) AppendPlanningMessage(ctx context.Context, message core.Planning
 func (s *Store) ListPlanningMessages(ctx context.Context, sessionID string) ([]core.PlanningMessage, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ListPlanningMessages")
 	rows, err := s.boundary.Query(ctx,
-		`SELECT workspace_id,session_id,seq,role,content,parts_json,created_at
-		 FROM planning_messages WHERE workspace_id=$1 AND session_id=$2 ORDER BY seq`,
+		planningMessageSelect+` WHERE workspace_id=$1 AND session_id=$2 ORDER BY seq`,
 		workspace(ctx), sessionID)
 	if err != nil {
 		return nil, err
@@ -987,18 +996,38 @@ func (s *Store) ListPlanningMessages(ctx context.Context, sessionID string) ([]c
 	defer rows.Close()
 	out := []core.PlanningMessage{}
 	for rows.Next() {
-		var message core.PlanningMessage
-		var role string
-		var parts []byte
-		if err := rows.Scan(&message.Workspace, &message.SessionID, &message.Seq, &role,
-			&message.Content, &parts, &message.CreatedAt); err != nil {
-			return nil, err
+		message, scanErr := scanPlanningMessage(rows)
+		if scanErr != nil {
+			return nil, scanErr
 		}
-		message.Role = core.PlanningMessageRole(role)
-		message.Parts = json.RawMessage(parts)
 		out = append(out, message)
 	}
 	return out, rows.Err()
+}
+
+const planningMessageSelect = `SELECT workspace_id,session_id,seq,role,content,parts_json,created_at
+		 FROM planning_messages`
+
+func scanPlanningMessage(row pgx.Row) (core.PlanningMessage, error) {
+	var message core.PlanningMessage
+	var role string
+	var parts []byte
+	if err := row.Scan(&message.Workspace, &message.SessionID, &message.Seq, &role,
+		&message.Content, &parts, &message.CreatedAt); err != nil {
+		return core.PlanningMessage{}, err
+	}
+	message.Role = core.PlanningMessageRole(role)
+	message.Parts = json.RawMessage(parts)
+	return message, nil
+}
+
+func (s *Store) ListPlanningMessagePage(ctx context.Context, sessionID string, page store.PageQuery) ([]core.PlanningMessage, int, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "ListPlanningMessagePage")
+	return readDocumentWindow(ctx, s, page, documentWindow{
+		selection: planningMessageSelect, table: `planning_messages`,
+		where: ` WHERE workspace_id=$1 AND session_id=$2`, order: `seq`,
+		args: []any{workspace(ctx), sessionID},
+	}, func(rows pgx.Rows) (core.PlanningMessage, error) { return scanPlanningMessage(rows) })
 }
 
 func (s *Store) FinalizePlanningSession(ctx context.Context, request store.PlanningFinalizeRequest) (core.PlanningSession, error) {

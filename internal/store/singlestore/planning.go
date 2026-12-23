@@ -256,6 +256,15 @@ func (s *Store) ListPlanningBundles(ctx context.Context) ([]core.PlanningBundle,
 	return out, rows.Err()
 }
 
+func (s *Store) ListPlanningBundlePage(ctx context.Context, page store.PageQuery) ([]core.PlanningBundle, int, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "ListPlanningBundlePage")
+	return readDocumentWindow(ctx, s, page, documentWindow{
+		selection: planningBundleSelect, table: `planning_bundles`,
+		where: ` WHERE workspace_id=?`, order: `created_at DESC,id`,
+		args: []any{documentWorkspace(ctx)},
+	}, func(rows *documentResultSet) (core.PlanningBundle, error) { return scanPlanningBundle(rows) })
+}
+
 func (s *Store) ApprovePlanningBundle(ctx context.Context, id string) (core.PlanningBundle, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ApprovePlanningBundle")
 	var result core.PlanningBundle
@@ -717,11 +726,13 @@ func insertPlanningBundleTask(ctx context.Context, tx *sql.Tx, t core.Task) (sql
 	}})
 }
 
-// pendingProposalsSelect is the workspace queue's pending-proposal selection.
-// It keeps the queue's deterministic order in the outer query.
-const pendingProposalsSelect = `
-		SELECT proposal_id,title,tier,version,origin_type,origin_id,target_kind,justification,proposed_at
-		FROM (
+// pendingProposalColumns lists what each pending-proposal read selects.
+const pendingProposalColumns = `proposal_id,title,tier,version,origin_type,origin_id,target_kind,justification,proposed_at`
+
+// pendingDocumentProposals unites the pending System Design versions,
+// requirement versions, and decisions of one workspace. Each arm filters on the
+// workspace itself.
+const pendingDocumentProposals = `
 			SELECT v.document_id AS proposal_id,d.title,'system_design' AS tier,v.version,
 				CASE WHEN v.origin_task_id IS NOT NULL THEN 'task' WHEN v.origin_session_id IS NOT NULL THEN 'session' ELSE 'operator' END AS origin_type,
 				coalesce(v.origin_task_id,v.origin_session_id,'') AS origin_id,'' AS target_kind,'' AS justification,v.created_at AS proposed_at
@@ -742,7 +753,14 @@ const pendingProposalsSelect = `
 				coalesce(d.origin_task_id,d.origin_session_id,'') AS origin_id,'' AS target_kind,'' AS justification,d.created_at AS proposed_at
 			FROM decisions d
 			WHERE d.workspace_id=? AND d.status='proposed'
-			UNION ALL
+`
+
+// pendingProposalsSelect is the workspace queue's pending-proposal selection:
+// the document proposals and the proposed task context of open tasks. The outer
+// query keeps the deterministic order the queue serves.
+const pendingProposalsSelect = `
+		SELECT ` + pendingProposalColumns + `
+		FROM (` + pendingDocumentProposals + `			UNION ALL
 			SELECT p.target_id,p.target_title,'task_context',NULL,'task',p.task_id,p.target_kind,p.justification,p.created_at
 			FROM task_context_proposals p
 			JOIN tasks t ON t.workspace_id=p.workspace_id AND t.id=p.task_id
@@ -806,17 +824,25 @@ func (s *Store) ListPendingProposalsForDocuments(ctx context.Context, documentID
 func scanPendingProposals(rows *documentResultSet) ([]core.PendingProposal, error) {
 	out := make([]core.PendingProposal, 0)
 	for rows.Next() {
-		var item core.PendingProposal
-		var version *int
-		if err := rows.Scan(&item.ID, &item.Title, &item.Tier, &version, &item.OriginType, &item.OriginID, &item.TargetKind, &item.Justification, &item.ProposedAt); err != nil {
+		item, err := scanPendingProposal(rows)
+		if err != nil {
 			return nil, err
-		}
-		if version != nil {
-			item.Version = *version
 		}
 		out = append(out, item)
 	}
 	return out, rows.Err()
+}
+
+func scanPendingProposal(row documentScanner) (core.PendingProposal, error) {
+	var item core.PendingProposal
+	var version *int
+	if err := row.Scan(&item.ID, &item.Title, &item.Tier, &version, &item.OriginType, &item.OriginID, &item.TargetKind, &item.Justification, &item.ProposedAt); err != nil {
+		return core.PendingProposal{}, err
+	}
+	if version != nil {
+		item.Version = *version
+	}
+	return item, nil
 }
 
 func (s *Store) PendingProposalsProjection(ctx context.Context) (store.PendingProposalsProjection, error) {
@@ -826,6 +852,19 @@ func (s *Store) PendingProposalsProjection(ctx context.Context) (store.PendingPr
 		return store.PendingProposalsProjection{}, err
 	}
 	return store.PendingProposalsProjection{Items: items}, nil
+}
+
+// PendingProposalsProjectionPage reads one page of the pending document
+// proposals. The count and the page select from the same three arms, so
+// neither holds a task_context proposal.
+func (s *Store) PendingProposalsProjectionPage(ctx context.Context, page store.PageQuery) ([]core.PendingProposal, int, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "PendingProposalsProjectionPage")
+	const source = `(` + pendingDocumentProposals + `) pending`
+	return readDocumentWindow(ctx, s, page, documentWindow{
+		selection: `SELECT ` + pendingProposalColumns + ` FROM ` + source, table: source,
+		order: `proposed_at,tier,proposal_id,version`,
+		args:  []any{documentWorkspace(ctx), documentWorkspace(ctx), documentWorkspace(ctx)},
+	}, func(rows *documentResultSet) (core.PendingProposal, error) { return scanPendingProposal(rows) })
 }
 
 func (s *Store) CountOperatorAttention(ctx context.Context) (int, error) {
