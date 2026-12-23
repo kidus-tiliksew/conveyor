@@ -282,7 +282,7 @@ func (m *memory) recoverOrderLocked(ctx context.Context, order core.WorkOrder, r
 	order.State = next
 	order.LastAttemptOutcome = ""
 	if mode == recoveryOperator {
-		order.LastAttemptOutcome = RecoveredAttemptOutcome(retried)
+		order.LastAttemptOutcome = RecoveredAttemptOutcome(ctx, retried)
 	}
 	order.RetrySuppressed = false
 	order.RetrySuppressionReason = ""

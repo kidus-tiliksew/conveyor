@@ -12,6 +12,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-sql-driver/mysql"
+
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/eventlog/s2log"
@@ -1987,10 +1989,141 @@ func (s *Store) RecoverWorkOrderCommand(ctx context.Context, lease taskops.TaskL
 	if timeout <= 0 {
 		return core.WorkOrder{}, fmt.Errorf("work-order queue timeout must be positive")
 	}
+	wait, err := store.PrepareRecoveryWait(ctx, requestID, direction)
+	if err != nil {
+		return core.WorkOrder{}, err
+	}
+	if wait != nil {
+		return s.recoverWaiting(ctx, lease, id, *wait, timeout, refreeze...)
+	}
+	return s.recoverWorkOrder(ctx, lease, id, requestID, direction, timeout, nil, refreeze...)
+}
+
+// recoveryWaitAttempts bounds the transactions of one recovery that waits for
+// a task.
+const recoveryWaitAttempts = 3
+
+// errRecoveryWaitRace marks a transaction that met a receipt or an edge which
+// its own reads did not show, or only one of the request's two receipts. A
+// commit can release the locks before every row it wrote is visible, so a
+// fresh transaction reads both receipts again.
+var errRecoveryWaitRace = errors.New("the dependency and recovery receipts are not both visible")
+
+// recoverWaiting adds the dependency and recovers the order in one
+// transaction, with the locks that each act takes today.
+func (s *Store) recoverWaiting(ctx context.Context, lease taskops.TaskLease, id string, wait store.RecoveryWait, timeout time.Duration, refreeze ...*store.RecoveryRefreeze) (core.WorkOrder, error) {
+	if err := recoveryWaitAllowed(ctx, s.db, wait); err != nil {
+		return core.WorkOrder{}, err
+	}
 	var result core.WorkOrder
-	err = s.orderTx(ctx, id, func(tx *sql.Tx, o core.WorkOrder) error {
+	var err error
+	for range recoveryWaitAttempts {
+		result, err = s.recoverWorkOrder(ctx, lease, id, wait.RequestID, wait.Reason, timeout, &wait, refreeze...)
+		if !errors.Is(err, errRecoveryWaitRace) {
+			break
+		}
+	}
+	switch {
+	case errors.Is(err, errRecoveryWaitRace):
+		var refusal *core.Refusal
+		if errors.As(err, &refusal) {
+			return core.WorkOrder{}, store.Refuse(refusal)
+		}
+		return core.WorkOrder{}, fmt.Errorf("%w: the wait recovery of work order %s", store.ErrRetryable, id)
+	case errors.Is(err, store.ErrNotFound) && !isRefusal(err):
+		return core.WorkOrder{}, store.RecoveryWaitRefusal(store.RecoveryWaitOrderNotFoundCode, "", err)
+	case err != nil:
+		return core.WorkOrder{}, err
+	}
+	return result, nil
+}
+
+func isRefusal(err error) bool {
+	var refusal *core.Refusal
+	return errors.As(err, &refusal)
+}
+
+// recoveryWaitAllowed refuses a person without an active account whose
+// workspace role holds both rights.
+func recoveryWaitAllowed(ctx context.Context, db s2log.Executor, wait store.RecoveryWait) error {
+	var role core.WorkspaceRole
+	err := documentRow(ctx, db, `SELECT b.role FROM workspace_role_bindings b JOIN users u ON u.id=b.user_id
+		WHERE b.workspace_id=? AND b.user_id=? AND u.status='active'`, documentWorkspace(ctx), wait.UserID()).Scan(&role)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if !store.RecoveryWaitRoleAllows(ctx, role) {
+		return store.RecoveryWaitRefusal(store.RecoveryWaitForbiddenCode, "", nil)
+	}
+	return nil
+}
+
+// recoveryWaitTx runs after the task-operation lock. It locks the person's
+// account and role rows and reads the role under them, takes the workspace's
+// edge lock and the two task rows in ID order, and reads the order again. It
+// reports true when both receipts show that the request already happened.
+func recoveryWaitTx(ctx context.Context, tx *sql.Tx, id, taskID string, wait store.RecoveryWait) (core.WorkOrder, bool, error) {
+	if err := lockCompanionOwnerRowsTx(ctx, tx, documentWorkspace(ctx), wait.UserID()); err != nil {
+		return core.WorkOrder{}, false, err
+	}
+	if err := recoveryWaitAllowed(ctx, tx, wait); err != nil {
+		return core.WorkOrder{}, false, err
+	}
+	if err := lockDependencyEdgesTx(ctx, tx, documentWorkspace(ctx)); err != nil {
+		return core.WorkOrder{}, false, err
+	}
+	states, err := lockDependencyTasksTx(ctx, tx, taskID, wait.TargetID)
+	if err != nil {
+		return core.WorkOrder{}, false, err
+	}
+	o, err := getOrderRow(ctx, tx, id)
+	if err != nil {
+		return core.WorkOrder{}, false, err
+	}
+	var receipts store.RecoveryWaitReceipts
+	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM work_order_recoveries WHERE workspace_id=? AND work_order_id=? AND request_id=?)`,
+		documentWorkspace(ctx), id, wait.RequestID).Scan(&receipts.Recovered); err != nil {
+		return core.WorkOrder{}, false, err
+	}
+	if receipts.Addition, receipts.Actor, _, err = dependencyAdditionTx(ctx, tx, wait.RequestID); err != nil {
+		return core.WorkOrder{}, false, err
+	}
+	replay, err := wait.Replay(o.TaskID, receipts)
+	if err != nil && receipts.Half() {
+		return core.WorkOrder{}, false, errors.Join(errRecoveryWaitRace, err)
+	}
+	if err != nil || replay {
+		return o, replay, err
+	}
+	return o, false, wait.Refusal(ctx, o, states)
+}
+
+// recoveryWaitRace turns a duplicate row of a waiting recovery into the race
+// that a fresh transaction settles. Every other error keeps its class.
+func recoveryWaitRace(wait *store.RecoveryWait, err error) error {
+	var driverErr *mysql.MySQLError
+	if wait != nil && errors.As(err, &driverErr) && driverErr.Number == duplicateEntryError {
+		return errRecoveryWaitRace
+	}
+	return err
+}
+
+func (s *Store) recoverWorkOrder(ctx context.Context, lease taskops.TaskLease, id, requestID, direction string, timeout time.Duration, wait *store.RecoveryWait, refreeze ...*store.RecoveryRefreeze) (core.WorkOrder, error) {
+	var result core.WorkOrder
+	replayed := false
+	err := s.orderTx(ctx, id, func(tx *sql.Tx, o core.WorkOrder) error {
 		if !lease.ValidForCommand(o.TaskID, string(core.WorkOrderCmdRecover)) {
 			return fmt.Errorf("work-order recovery requires a valid taskops lease")
+		}
+		if wait != nil {
+			current, replay, err := recoveryWaitTx(ctx, tx, id, o.TaskID, *wait)
+			if err != nil {
+				return err
+			}
+			if o, replayed = current, replay; replay {
+				result = store.ProjectWorkOrderAt(o, time.Now().UTC())
+				return nil
+			}
 		}
 		if store.VerificationRecoveryFromContext(ctx) != nil {
 			if err := s.orderSupersessionGuardTx(ctx, tx, store.ProjectWorkOrderAt(o, time.Now().UTC()), core.RecoveryOpRecover); err != nil {
@@ -2039,6 +2172,19 @@ func (s *Store) RecoverWorkOrderCommand(ctx context.Context, lease taskops.TaskL
 		if refusal := core.WorkOrderRecoverStateRefusalError(projected); refusal != nil {
 			return store.Refuse(refusal)
 		}
+		if wait != nil {
+			if _, err = addTaskDependencyTx(ctx, tx, wait.Dependency(o.TaskID), wait.Actor, now); err != nil {
+				return recoveryWaitRace(wait, store.RecoveryWaitDependencyRefusal(o.TaskID, err))
+			}
+			if err = store.VerificationFault(ctx, "wait_recovery"); err != nil {
+				return err
+			}
+			// The order row is written whole below, so it carries the pause that
+			// the add gave the task's queued orders.
+			if o.QueueBlockedAt.IsZero() {
+				o.QueueBlockedAt = now
+			}
+		}
 		prior := o
 		transient := 0
 		if prior.LastFailureCategory == core.WorkOrderFailureTransientConnectivity {
@@ -2063,7 +2209,7 @@ func (s *Store) RecoverWorkOrderCommand(ctx context.Context, lease taskops.TaskL
 		o.State = core.WorkOrderQueued
 		o.ExecutionStartedAt = time.Time{}
 		o.ExecutionDeadline = time.Time{}
-		o.LastAttemptOutcome = store.RecoveredAttemptOutcome(prior)
+		o.LastAttemptOutcome = store.RecoveredAttemptOutcome(ctx, prior)
 		o.RetrySuppressed = false
 		o.RetrySuppressionReason = ""
 		o.AutomaticRetryCount = 0
@@ -2078,7 +2224,7 @@ func (s *Store) RecoverWorkOrderCommand(ctx context.Context, lease taskops.TaskL
 			return err
 		}
 		if _, err = tx.ExecContext(ctx, `INSERT INTO work_order_recoveries (workspace_id,work_order_id,request_id,created_at) VALUES (?,?,?,?)`, documentWorkspace(ctx), id, requestID, now); err != nil {
-			return err
+			return recoveryWaitRace(wait, err)
 		}
 		if o.Stage == core.StageImplement {
 			if err = repinTaskDesignContextTx(ctx, tx, documentWorkspace(ctx), o.TaskID, now); err != nil {
@@ -2091,9 +2237,14 @@ func (s *Store) RecoverWorkOrderCommand(ctx context.Context, lease taskops.TaskL
 		if err = taskEvent(ctx, tx, core.Event{TaskID: o.TaskID, JobID: o.JobID, Kind: kind, At: now, Payload: core.JSONPayload(map[string]any{"attempt_id": prior.LastAttemptID, "workspace_id": documentWorkspace(ctx), "work_order_id": id, "request_id": requestID, "prior_state": prior.State, "prior_outcome": prior.LastAttemptOutcome, "new_state": o.State, "command": command, "reason": "operator recovery", "direction": direction, "failure_category": prior.LastFailureCategory, "consecutive_transient_failures": transient, "next_retry_at": prior.NextRetryAt})}); err != nil {
 			return err
 		}
-		result, err = getOrderRow(ctx, tx, id)
+		if result, err = getOrderRow(ctx, tx, id); err == nil && wait != nil {
+			result.Claimable = false
+		}
 		return err
 	})
+	if err == nil && wait != nil && !replayed {
+		store.NoteMutationCommitted(ctx)
+	}
 	return result, err
 }
 

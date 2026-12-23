@@ -632,6 +632,51 @@ func (s *Service) RecoverVerification(ctx context.Context, id, requestID, direct
 	return s.Recover(ctx, id, requestID, direction)
 }
 
+// RecoverWaiting recovers an order and makes its task wait for waitForTaskID
+// in one act, with the direction as the reason. It needs operate_gates beyond
+// the route's recover_work, because it changes a dependency
+// (component-task-lifecycle rule 6). The backend checks both rights again
+// under its lock.
+func (s *Service) RecoverWaiting(ctx context.Context, id, requestID, direction, waitForTaskID string, verification *store.VerificationRecovery) (core.WorkOrder, error) {
+	if strings.TrimSpace(requestID) == "" {
+		return core.WorkOrder{}, store.RecoveryRequestIDMissing()
+	}
+	ctx = store.WithRecoveryWait(ctx, waitForTaskID)
+	wait, err := store.PrepareRecoveryWait(ctx, requestID, direction)
+	if err != nil {
+		return core.WorkOrder{}, err
+	}
+	membership, ok := s.Store.(store.MembershipStore)
+	if !ok {
+		return core.WorkOrder{}, store.RecoveryWaitRefusal(store.RecoveryWaitForbiddenCode, "", nil)
+	}
+	workspace, _ := store.WorkspaceFromContext(ctx)
+	rights, err := membership.AuthorizeWorkspaceCapabilities(ctx, wait.UserID(), workspace, []core.Capability{core.CapabilityRecoverWork, core.CapabilityOperateGates})
+	if err != nil {
+		return core.WorkOrder{}, err
+	}
+	if !rights[core.CapabilityRecoverWork] || !rights[core.CapabilityOperateGates] {
+		return core.WorkOrder{}, store.RecoveryWaitRefusal(store.RecoveryWaitForbiddenCode, "", nil)
+	}
+	if verification != nil {
+		// The backends record dispositions before they look for a replay, so
+		// the pair is refused before either act.
+		order, err := s.Store.GetWorkOrder(ctx, id)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return core.WorkOrder{}, err
+		}
+		if err == nil {
+			return core.WorkOrder{}, store.RecoveryWaitRefusal(store.RecoveryWaitVerificationCode, order.TaskID, nil)
+		}
+	}
+	order, err := s.Recover(ctx, id, requestID, direction)
+	var refusal *core.Refusal
+	if errors.Is(err, store.ErrNotFound) && !errors.As(err, &refusal) {
+		return core.WorkOrder{}, store.RecoveryWaitRefusal(store.RecoveryWaitOrderNotFoundCode, "", err)
+	}
+	return order, err
+}
+
 func (s *Service) Recover(ctx context.Context, id, requestID string, suppliedDirection ...string) (core.WorkOrder, error) {
 	if strings.TrimSpace(requestID) == "" {
 		return core.WorkOrder{}, store.RecoveryRequestIDMissing()
@@ -660,9 +705,14 @@ func (s *Service) Recover(ctx context.Context, id, requestID string, suppliedDir
 	if err != nil {
 		return core.WorkOrder{}, err
 	}
-	_, pendingPlanRevision, err := dispatch.PendingPlanRevisionGate(ctx, s.Store, order.TaskID)
-	if err != nil {
-		return core.WorkOrder{}, err
+	pendingPlanRevision := false
+	if !store.RecoveryWaitRequested(ctx) {
+		// A wait reads its receipts before any guard, so a replay answers the
+		// same after the task moved. The backend applies this guard to a fresh
+		// one under its lock.
+		if _, pendingPlanRevision, err = dispatch.PendingPlanRevisionGate(ctx, s.Store, order.TaskID); err != nil {
+			return core.WorkOrder{}, err
+		}
 	}
 	if pendingPlanRevision {
 		// The plan-revision decision is the exclusive route back to planning or
