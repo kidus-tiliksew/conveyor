@@ -58,6 +58,7 @@ func TestTaskRecoverRefusalSteps(t *testing.T) {
 // Each invalid recovery request keeps its 400 and names its own cause
 // (req-refusal-next-step AC-1.3).
 func TestRecoveryRequestRefusalCodes(t *testing.T) {
+	testRecoveryRequestStatusStep(t)
 	for _, tc := range []struct {
 		refusal *core.Refusal
 		code    string
@@ -88,7 +89,6 @@ func TestRecoveryRequestRefusalCodes(t *testing.T) {
 			t.Fatalf("%s status=%d body=%s", tc.path, response.Code, response.Body)
 		}
 	}
-	testRecoveryRequestStatusStep(t)
 }
 
 const (
