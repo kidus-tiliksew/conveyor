@@ -595,6 +595,15 @@ type requirementsScopedStore struct {
 	batchVersions, batchEvents, batchDelivery, batchDeliveryEvents, taskLists int
 	singleVersions, singleEvents, singleDelivery, eventPages                  int
 	versionIDs, eventIDs, deliveryIDs, deliveryTaskIDs                        [][]string
+	// readLog, when set, records each delivery read, in one order with the
+	// reads of a monitor spy that shares it.
+	readLog *[]string
+}
+
+func (st *requirementsScopedStore) logRead(read string) {
+	if st.readLog != nil {
+		*st.readLog = append(*st.readLog, read)
+	}
 }
 
 func (st *requirementsScopedStore) ListDocumentEventPage(ctx context.Context, kind core.LineageNodeType, id string, query store.DocumentEventQuery) (store.DocumentEventPage, error) {
@@ -630,6 +639,7 @@ func (st *requirementsScopedStore) ListRequirementEvents(ctx context.Context, re
 
 func (st *requirementsScopedStore) ListRequirementDeliveryLineageByRequirement(ctx context.Context, requirementIDs []string, budget core.LineageTraversalBudget) (map[string][]core.LineageLink, error) {
 	st.batchDelivery++
+	st.logRead("deliveries " + strings.Join(requirementIDs, " "))
 	st.deliveryIDs = append(st.deliveryIDs, slices.Clone(requirementIDs))
 	return st.Store.ListRequirementDeliveryLineageByRequirement(ctx, requirementIDs, budget)
 }
@@ -647,6 +657,7 @@ func (st *requirementsScopedStore) ListTasks(ctx context.Context) ([]core.Task, 
 
 func (st *requirementsScopedStore) ListRequirementDeliveryLineage(ctx context.Context, requirementID string, budget core.LineageTraversalBudget) ([]core.LineageLink, error) {
 	st.singleDelivery++
+	st.logRead("delivery " + requirementID)
 	return st.Store.ListRequirementDeliveryLineage(ctx, requirementID, budget)
 }
 
@@ -2513,14 +2524,15 @@ func requireCorpusWindow(t *testing.T, route corpusWindowRoute) {
 	}
 	server := NewServer(st)
 	server.Workspace, server.BearerToken = "demo", "token"
-	var whole []json.RawMessage
+	// known holds the complete row of each position that an earlier page served.
+	known := map[int]json.RawMessage{}
 	for _, page := range []struct {
 		name, query string
 		start, end  int
 		paging      []string
 	}{
-		{"whole list", "limit=200", 0, 101, []string{"101", "200", "0"}},
 		{"default page", "", 0, 100, []string{"101", "100", "0"}},
+		{"whole list", "limit=200", 0, 101, []string{"101", "200", "0"}},
 		{"second page", "limit=100&offset=100", 100, 101, []string{"101", "100", "100"}},
 		{"past the end", "limit=100&offset=101", 101, 101, []string{"101", "100", "101"}},
 	} {
@@ -2531,9 +2543,6 @@ func requireCorpusWindow(t *testing.T, route corpusWindowRoute) {
 		if err := json.Unmarshal(response.Body.Bytes(), &rows); response.Code != http.StatusOK || err != nil || rows == nil {
 			t.Fatalf("%s: status %d, body %.200q, err %v", page.name, response.Code, response.Body.String(), err)
 		}
-		if whole == nil {
-			whole = rows
-		}
 		served := make([]string, len(rows))
 		for i, row := range rows {
 			served[i] = route.key(t, row)
@@ -2542,9 +2551,10 @@ func requireCorpusWindow(t *testing.T, route corpusWindowRoute) {
 			t.Fatalf("%s: %d rows %v, want %d rows %v", page.name, len(served), served, page.end-page.start, keys[page.start:page.end])
 		}
 		for i, row := range rows {
-			if !bytes.Equal(row, whole[page.start+i]) {
-				t.Fatalf("%s: row %s = %s, want %s", page.name, served[i], row, whole[page.start+i])
+			if earlier, ok := known[page.start+i]; ok && !bytes.Equal(row, earlier) {
+				t.Fatalf("%s: row %s = %s, want %s", page.name, served[i], row, earlier)
 			}
+			known[page.start+i] = row
 		}
 		for i, name := range []string{"X-Conveyor-Total", "X-Conveyor-Limit", "X-Conveyor-Offset"} {
 			if got := response.Result().Header.Values(name); !slices.Equal(got, page.paging[i:i+1]) {
@@ -2631,8 +2641,9 @@ func TestCorpusWindowRequirements(t *testing.T) {
 	}
 }
 
-// corpusWindowDriftSpy records, in one log, the delivery reads of the
-// requirement views and the drift read that must follow them.
+// corpusWindowDriftSpy records the drift reads of the requirement views in the
+// log that requirementsScopedStore writes its delivery reads to, so a test sees
+// that the drift read follows them.
 type corpusWindowDriftSpy struct {
 	monitor.Store
 	log *[]string
@@ -2646,21 +2657,6 @@ func (s corpusWindowDriftSpy) ListRequirementPageDrift(ctx context.Context, requ
 func (s corpusWindowDriftSpy) ListUnresolvedDrift(ctx context.Context) ([]monitor.Drift, error) {
 	*s.log = append(*s.log, "whole workspace drift")
 	return s.Store.ListUnresolvedDrift(ctx)
-}
-
-type corpusWindowDeliverySpy struct {
-	store.Store
-	log *[]string
-}
-
-func (s corpusWindowDeliverySpy) ListRequirementDeliveryLineage(ctx context.Context, requirementID string, budget core.LineageTraversalBudget) ([]core.LineageLink, error) {
-	*s.log = append(*s.log, "delivery "+requirementID)
-	return s.Store.ListRequirementDeliveryLineage(ctx, requirementID, budget)
-}
-
-func (s corpusWindowDeliverySpy) ListRequirementDeliveryLineageByRequirement(ctx context.Context, requirementIDs []string, budget core.LineageTraversalBudget) (map[string][]core.LineageLink, error) {
-	*s.log = append(*s.log, "deliveries "+strings.Join(requirementIDs, " "))
-	return s.Store.ListRequirementDeliveryLineageByRequirement(ctx, requirementIDs, budget)
 }
 
 // TestCorpusWindowReachableDrift proves that the requirement list and every
@@ -2726,7 +2722,7 @@ func TestCorpusWindowReachableDrift(t *testing.T) {
 	}
 
 	var log []string
-	server := NewServer(corpusWindowDeliverySpy{Store: base, log: &log})
+	server := NewServer(&requirementsScopedStore{Store: base, readLog: &log})
 	server.Workspace, server.BearerToken = "demo", "token"
 	server.GenerateTaskTitle = func(context.Context, core.Task) (string, error) { return "Investigate stale delivery", nil }
 	server.Monitor = &monitor.Service{Store: corpusWindowDriftSpy{Store: monitors, log: &log}, WorkspaceID: "demo", Enabled: true}
