@@ -4,7 +4,7 @@ import type { TaskRouteVariant } from '../../lib/task-route'
 import type { ActivityItem, NextAction } from '../../lib/types'
 import { cn } from '../../lib/utils'
 import { useWorkspaceCapability, useWorkspaceSelection } from '../app-shell'
-import { ChoiceRefusalNotice, useChoiceRefusal } from '../inbox/choice-button'
+import { ChoiceRefusalNotice, isRecoveryStop, useChoiceRefusal } from '../inbox/choice-button'
 import { useNextAction } from '../inbox/use-next-actions'
 import { Badge } from '../ui/badge'
 import { Card, CardContent } from '../ui/card'
@@ -127,6 +127,32 @@ export function NextActionCard({
       </div>
     )
   }
+  if (action.kind === 'stalled' && isRecoveryStop(action.details)) {
+    return (
+      <section aria-label="Next action">
+        <Card className="overflow-hidden border-attention/40">
+          <CardContent className="space-y-3 py-3">
+            <div className="-mx-4 -mt-3 flex flex-wrap items-center gap-2 border-b border-attention/25 bg-attention-soft px-4 py-2">
+              {actionBadge}
+              <span data-stop-status className="text-xs font-medium text-muted">
+                {recoveryStopStatus(action)}
+              </span>
+            </div>
+            <h2
+              data-stop-failure
+              className="max-h-60 overflow-y-auto whitespace-pre-wrap break-words text-sm leading-6 [overflow-wrap:anywhere]"
+            >
+              {action.details.last_failure?.trim() || action.summary}
+            </h2>
+            {!gateOpen && (
+              <GateChoices taskId={item.task.id} action={action} routeVariant={routeVariant} refusalShownByParent />
+            )}
+            {refusalNotice}
+          </CardContent>
+        </Card>
+      </section>
+    )
+  }
   return (
     <section aria-label="Next action">
       <Card className={cn('overflow-hidden', (paused || (!execution && operator)) && 'border-attention/40')}>
@@ -166,6 +192,25 @@ export function NextActionCard({
       </Card>
     </section>
   )
+}
+
+const stopStages: Record<string, string> = {
+  spec: 'Plan',
+  implement: 'Implement',
+  verify: 'Verify',
+  review: 'Review',
+  risk: 'Risk rating',
+}
+
+// The status line of the two recovery stops after the server's label: the
+// stage, and the recovery count when automatic recovery is spent. The count
+// comes from the server's details, never from the summary.
+function recoveryStopStatus(action: NextAction) {
+  const stage = stopStages[action.current_order?.stage ?? ''] ?? ''
+  const count =
+    action.details.stall_reason === 'automatic_recovery_exhausted' ? action.details.recovery_count : undefined
+  const recoveries = count === undefined ? '' : `${count} ${count === 1 ? 'recovery' : 'recoveries'}`
+  return [stage, recoveries].filter(Boolean).join(' · ')
 }
 
 // A verify order released at its sealed verification checkpoint states its

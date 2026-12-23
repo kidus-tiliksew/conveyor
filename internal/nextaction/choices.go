@@ -529,6 +529,39 @@ func stalledChoices() []ChoiceSpec {
 	}
 }
 
+// identicalFailureChoices are the three acts at a repeated identical failure
+// (req-bounded-automatic-recovery REQ-2). Retry once keeps the choice ID
+// recover, which the task recover route and every client already read. Wait for
+// a task uses the same route with wait_for_task_id and changes dependencies,
+// so it needs operate_gates too (component-task-lifecycle rule 6).
+func identicalFailureChoices() []ChoiceSpec {
+	return []ChoiceSpec{
+		{ID: "recover", Label: "Retry once", Effect: "Tries one more time. Stops again if the same failure repeats.", Method: "POST", Path: "/v1/work-orders/{order_id}/recover", Capability: core.CapabilityRecoverWork},
+		{ID: "wait_for_task", Label: "Wait for a task", Effect: "Makes this task wait for the task you name. Work resumes when that task merges.", Method: "POST", Path: "/v1/work-orders/{order_id}/recover", Capability: core.CapabilityRecoverWork},
+		{ID: "close", Label: "Close", Effect: "Closes the task.", Method: "POST", Path: "/v1/tasks/{id}/close", Capability: core.CapabilityOperateGates},
+	}
+}
+
+// waitForTaskRefusal withholds the wait where its route would refuse it: on an
+// order whose stage waits for no dependency, and from a caller without both
+// capabilities. It asks the route's own stage predicate
+// (component-next-action rule 5).
+func waitForTaskRefusal(in Input, order core.WorkOrder) string {
+	if text := core.WaitForTaskStageRefusal(order.Stage); text != "" {
+		return text
+	}
+	recover, gates := in.Capabilities[core.CapabilityRecoverWork], in.Capabilities[core.CapabilityOperateGates]
+	switch {
+	case !recover && !gates:
+		return "You need recover_work and operate_gates."
+	case !recover:
+		return "You need recover_work."
+	case !gates:
+		return "You need operate_gates."
+	}
+	return ""
+}
+
 // claimFailingRedispatchRefusal withholds redispatch from a claim_failing stall
 // whose route would accept it: a queued order behind a return to an earlier
 // stage holds no stage. Repairing the database is not a route, so that stall
@@ -639,6 +672,14 @@ func refuseChoiceText(in Input, spec ChoiceSpec, order *core.WorkOrder) string {
 			return "no order to recover"
 		}
 		return core.NextActionRecoverRefusal(*order)
+	case "wait_for_task":
+		if order == nil {
+			return "no order to recover"
+		}
+		if text := core.NextActionRecoverRefusal(*order); text != "" {
+			return text
+		}
+		return waitForTaskRefusal(in, *order)
 	case "record_dispositions":
 		if order == nil {
 			return "no order to recover"

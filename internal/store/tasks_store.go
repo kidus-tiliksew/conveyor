@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"sort"
@@ -622,31 +623,45 @@ func (m *memory) AddTaskDependency(ctx context.Context, request DependencyAdditi
 		}
 		return DependencyAdditionResult{Task: m.hydrateTaskLocked(task), RequestID: request.RequestID, Added: prior.Added}, nil
 	}
+	added, err := m.addTaskDependencyLocked(ctx, request, actor, time.Now().UTC())
+	if err != nil {
+		return DependencyAdditionResult{}, err
+	}
+	// The fresh audit record is a committed operator dependency action on the
+	// task even when the edge already existed (component-operator-notifications
+	// invariant 17).
+	NoteMutationCommitted(ctx)
+	return DependencyAdditionResult{Task: m.hydrateTaskLocked(task), RequestID: request.RequestID, Added: added}, nil
+}
+
+// addTaskDependencyLocked checks a fresh dependency addition and writes its
+// edge, receipt, event and queue pause. It reports false for an edge that
+// already existed, which records only the receipt. The caller holds the store
+// mutex and has read the request's receipt.
+func (m *memory) addTaskDependencyLocked(ctx context.Context, request DependencyAdditionRequest, actor Actor, now time.Time) (bool, error) {
+	task := m.tasks[request.TaskID]
 	if core.TaskTerminal(task.State) {
-		return DependencyAdditionResult{}, fmt.Errorf("task %s is not open: %w", request.TaskID, ErrTaskTerminal)
+		return false, fmt.Errorf("task %s is not open: %w", request.TaskID, ErrTaskTerminal)
 	}
-	if core.TaskTerminal(dependency.State) {
-		return DependencyAdditionResult{}, fmt.Errorf("dependency task %s is not open: %w", request.DependsOnTaskID, ErrTaskTerminal)
+	if core.TaskTerminal(m.tasks[request.DependsOnTaskID].State) {
+		return false, fmt.Errorf("dependency task %s is not open: %w", request.DependsOnTaskID, ErrTaskTerminal)
 	}
-	if dependencies := m.dependencies[request.TaskID]; dependencies != nil {
-		if _, exists := dependencies[request.DependsOnTaskID]; exists {
-			m.dependencyAdditions[key] = memoryDependencyAddition{Request: request, Actor: actor}
-			// The fresh audit record is a committed operator dependency
-			// action on the task even though the edge already existed
-			// (component-operator-notifications invariant 17).
-			NoteMutationCommitted(ctx)
-			return DependencyAdditionResult{Task: m.hydrateTaskLocked(task), RequestID: request.RequestID}, nil
-		}
+	key := task.Workspace + "\x00" + request.RequestID
+	if _, exists := m.dependencies[request.TaskID][request.DependsOnTaskID]; exists {
+		m.dependencyAdditions[key] = memoryDependencyAddition{Request: request, Actor: actor}
+		return false, nil
 	}
 	if m.dependencyPathExistsLocked(request.DependsOnTaskID, request.TaskID) {
-		return DependencyAdditionResult{}, fmt.Errorf("%w: %s already reaches %s", ErrTaskDependencyCycle, request.DependsOnTaskID, request.TaskID)
+		return false, fmt.Errorf("%w: %s already reaches %s", ErrTaskDependencyCycle, request.DependsOnTaskID, request.TaskID)
 	}
-	if m.dependencies[request.TaskID] == nil {
-		m.dependencies[request.TaskID] = map[string]struct{}{}
+	// A staged copy shares the inner sets, so the edge goes into a new one.
+	edges := maps.Clone(m.dependencies[request.TaskID])
+	if edges == nil {
+		edges = map[string]struct{}{}
 	}
-	m.dependencies[request.TaskID][request.DependsOnTaskID] = struct{}{}
+	edges[request.DependsOnTaskID] = struct{}{}
+	m.dependencies[request.TaskID] = edges
 	m.dependencyAdditions[key] = memoryDependencyAddition{Request: request, Actor: actor, Added: true}
-	now := time.Now().UTC()
 	m.appendEventLocked(ctx, core.Event{
 		TaskID: request.TaskID, Kind: "task.dependency_added", ActorID: actor.ID, ActorRole: actor.Role, At: now,
 		Payload: core.JSONPayload(map[string]any{
@@ -664,8 +679,7 @@ func (m *memory) AddTaskDependency(ctx context.Context, request DependencyAdditi
 		order.UpdatedAt = now
 		m.workOrders[id] = order
 	}
-	NoteMutationCommitted(ctx)
-	return DependencyAdditionResult{Task: m.hydrateTaskLocked(task), RequestID: request.RequestID, Added: true}, nil
+	return true, nil
 }
 
 func (m *memory) dependencyPathExistsLocked(from, target string) bool {

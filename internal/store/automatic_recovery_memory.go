@@ -261,6 +261,7 @@ func (m *memory) recoverOrderLocked(ctx context.Context, order core.WorkOrder, r
 	priorFailureCategory := order.LastFailureCategory
 	priorTransientFailures := m.previousTransientFailuresLocked(order)
 	priorNextRetryAt := order.NextRetryAt
+	retried := order
 	clearActiveAttempt(&order)
 	lifecycleCommand := core.WorkOrderCmdRecover
 	eventKind := "work_order.recovered"
@@ -280,6 +281,9 @@ func (m *memory) recoverOrderLocked(ctx context.Context, order core.WorkOrder, r
 	}
 	order.State = next
 	order.LastAttemptOutcome = ""
+	if mode == recoveryOperator {
+		order.LastAttemptOutcome = RecoveredAttemptOutcome(ctx, retried)
+	}
 	order.RetrySuppressed = false
 	order.RetrySuppressionReason = ""
 	order.AutomaticRetryCount = 0

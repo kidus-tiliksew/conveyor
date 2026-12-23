@@ -49,6 +49,11 @@ const (
 	StallUnclaimable                = "unclaimable"
 	StallDispatchFailing            = "dispatch_failing"
 	StallAutomaticRecoveryExhausted = "automatic_recovery_exhausted"
+	// StallIdenticalFailure is an order whose retries stopped because the same
+	// failure came back. Conveyor never recovers it: a person retries it once,
+	// makes the task wait for another, or closes the task
+	// (req-bounded-automatic-recovery REQ-2; DEC-207).
+	StallIdenticalFailure = "identical_failure"
 	// StallClaimFailing is an observed reason: the order's consecutive claims
 	// failed in the backend at least ClaimFailureStallThreshold times
 	// (feature-operator-next-action NA-3, Claim-failure stall).
@@ -258,12 +263,16 @@ type MergeConflict struct {
 }
 
 // AutomaticRecovery is the AR-6 hook, keyed by work-order ID. An absent entry
-// means the order has no scheduled or exhausted automatic recovery. Attempt is
-// the window-local number of the scheduled recovery.
+// means the order has no scheduled or exhausted automatic recovery and did not
+// stop at an identical failure. Attempt is the window-local number of the
+// scheduled recovery. Count is the number of recoveries that the window has
+// had, which the two recovery stops state
+// (req-bounded-automatic-recovery REQ-5).
 type AutomaticRecovery struct {
 	NextAt    *time.Time
 	Exhausted bool
 	Attempt   int
+	Count     int
 }
 
 // CitedDocument is one cited document's authority as the assembler read it.
@@ -471,6 +480,13 @@ type Details struct {
 	// Dispositions is present only on verification_disposition, and only on a
 	// full read: a compact read skips it (component-next-action invariant 15).
 	Dispositions []Disposition `json:"dispositions,omitempty"`
+
+	// RecoveryCount and LastFailure are present only on the two recovery stops,
+	// automatic_recovery_exhausted and identical_failure, a zero count and an
+	// empty text included, so no surface reads them out of the summary
+	// (req-bounded-automatic-recovery REQ-5).
+	RecoveryCount *int    `json:"recovery_count,omitempty"`
+	LastFailure   *string `json:"last_failure,omitempty"`
 
 	// ClaimFailure is present only on the claim_failing stall. It carries
 	// the record's count, times, and class, never driver text.

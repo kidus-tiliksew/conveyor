@@ -397,6 +397,10 @@ func finish(in Input, row built, secondary []Secondary) NextAction {
 	na.Blocks = append([]BlockerRef{}, in.Blocks...)
 	na.Details.Dispositions = dispositionsFor(in, row)
 
+	if recoveryStop(row.stall) && row.order != nil {
+		count, failure := vars.Recoveries, vars.LastFailure
+		na.Details.RecoveryCount, na.Details.LastFailure = &count, &failure
+	}
 	if row.stall == StallClaimFailing && row.order != nil {
 		if failure, ok := in.ClaimFailures[row.order.ID]; ok {
 			na.Details.ClaimFailure = &failure
@@ -419,6 +423,12 @@ func finish(in Input, row built, secondary []Secondary) NextAction {
 	return na
 }
 
+// recoveryStop reports whether a stall reason is one of the two stops that
+// state the recovery count and the last failure.
+func recoveryStop(reason string) bool {
+	return reason == StallAutomaticRecoveryExhausted || reason == StallIdenticalFailure
+}
+
 func varsFor(in Input, row built) Vars {
 	vars := Vars{Title: in.Task.Title, PR: in.PullRequest, Stage: string(in.Task.NextStage), Branch: in.Task.Branch, Base: in.Task.BaseBranch, State: string(in.Task.State), Next: string(in.Task.NextStage)}
 	if in.LatestSpec != nil {
@@ -428,6 +438,9 @@ func varsFor(in Input, row built) Vars {
 		vars.OrderID = row.order.ID
 		vars.Stage = string(row.order.Stage)
 		vars.Attempts = row.order.AutomaticRetryCount
+		if recoveryStop(row.stall) {
+			vars.Recoveries, vars.LastFailure = in.Recovery[row.order.ID].Count, failureText(*row.order)
+		}
 		// Only the stated order's own stage names an agent's work; the
 		// task's next stage never does, and factory rows keep it empty.
 		if row.actor == ActorAgent {

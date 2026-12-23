@@ -5,9 +5,40 @@ import "fmt"
 // RecoverableQueuedWorkOrder is the recover route's queued-order eligibility:
 // a queued order is recoverable only after an attempt ended, retry was
 // suppressed, or a retry was scheduled. An order an operator already
-// recovered has none of these (component-work-orders, Recovery).
+// recovered has none of these, except one that waits for its one retry
+// (component-work-orders, Recovery).
 func RecoverableQueuedWorkOrder(order WorkOrder) bool {
+	if retriedOnceWorkOrder(order) {
+		return false
+	}
 	return order.State == WorkOrderQueued && (order.LastAttemptOutcome != "" || order.RetrySuppressed || !order.NextRetryAt.IsZero())
+}
+
+// retriedOnceWorkOrder reports a queued order that a person retried once after
+// an identical failure and that no agent has claimed since. That recovery
+// alone keeps the failed outcome for the next comparison and clears the retry
+// count with the suppression and the retry time. A release that records such
+// an outcome counts the retry before it schedules or suppresses one, so no
+// other queued order holds this combination
+// (req-bounded-automatic-recovery REQ-2).
+func retriedOnceWorkOrder(order WorkOrder) bool {
+	return order.State == WorkOrderQueued && WorkOrderOutcomeConsumesRetry(order.LastAttemptOutcome) &&
+		!order.RetrySuppressed && order.NextRetryAt.IsZero() && order.AutomaticRetryCount == 0
+}
+
+// WaitForTaskStageMessage refuses a wait on an order whose stage does not wait
+// for dependencies. The next action withholds the choice with it, and the
+// recover route answers it.
+const WaitForTaskStageMessage = "Only implementation and verification can wait for another task."
+
+// WaitForTaskStageRefusal is the one stage predicate of a recovery that waits
+// for a named task, or empty when the stage can wait (component-work-orders
+// rule 3).
+func WaitForTaskStageRefusal(stage Stage) string {
+	if stage == StageImplement || stage == StageVerify {
+		return ""
+	}
+	return WaitForTaskStageMessage
 }
 
 // WorkOrderRecoverStateRefusal is the recover route's state refusal on a

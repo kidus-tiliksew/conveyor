@@ -660,3 +660,152 @@ func TestTaskRecoverVerificationDispositionZeroOperationRejectsOmittedAndNull(t 
 		}
 	}
 }
+
+// Every recovery choice that the next action offers is one its route accepts,
+// and the wait is withheld exactly where the recover route refuses it. Each
+// act runs on its own fixture (component-next-action rule 5;
+// req-bounded-automatic-recovery REQ-2).
+func TestRecoveryRoutes(t *testing.T) {
+	stops := map[string]func(core.Stage) core.WorkOrder{
+		nextaction.StallAutomaticRecoveryExhausted: func(stage core.Stage) core.WorkOrder {
+			order := identicalStop(stage)
+			order.RetrySuppressionReason = core.AutomaticRecoveryExhaustedReason
+			return order
+		},
+		nextaction.StallIdenticalFailure: identicalStop,
+		nextaction.StallRetrySuppressed: func(stage core.Stage) core.WorkOrder {
+			order := identicalStop(stage)
+			order.RetrySuppressionReason = core.AttemptRetriesExhaustedReason
+			return order
+		},
+		nextaction.StallTimedOut: func(stage core.Stage) core.WorkOrder {
+			now := time.Now().UTC()
+			return core.WorkOrder{Stage: stage, State: core.WorkOrderQueued, ExecutionStartedAt: now.Add(-2 * time.Hour), ExecutionDeadline: now.Add(-time.Hour)}
+		},
+		nextaction.KindDispatchExhausted: func(stage core.Stage) core.WorkOrder { return core.WorkOrder{Stage: stage} },
+	}
+	for stop, order := range stops {
+		for _, stage := range []core.Stage{core.StageSpec, core.StageImplement, core.StageVerify, core.StageReview, core.StageRisk} {
+			for _, rights := range []struct {
+				name           string
+				recover, gates bool
+			}{{"both", true, true}, {"recovery rights only", true, false}, {"gate rights only", false, true}, {"neither", false, false}} {
+				t.Run(stop+"/"+string(stage)+"/"+rights.name, func(t *testing.T) {
+					harness := func() (*waitHarness, nextaction.NextAction) {
+						h := newWaitHarness(t, rights.recover, rights.gates, order(stage), func(task *core.Task) {
+							if stop == nextaction.KindDispatchExhausted {
+								task.State, task.NextStage = core.TaskParked, stage
+							}
+						})
+						if stop == nextaction.KindDispatchExhausted {
+							if err := h.st.AppendEvent(h.ctx, core.Event{TaskID: "stopped", Kind: "task.state_changed", Payload: core.JSONPayload(map[string]any{"from": "running", "to": "parked", "command": "dispatch.fail_final"})}); err != nil {
+								t.Fatal(err)
+							}
+						}
+						response := h.do(http.MethodGet, "/v1/tasks/stopped/next-action", "")
+						var action nextaction.NextAction
+						if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &action) != nil {
+							t.Fatalf("next action status=%d body=%s", response.Code, response.Body.String())
+						}
+						// A stopped review seat reads as its round's recovery, a row
+						// ahead of every stall, so no stall offers it anything.
+						want := stop
+						if stage == core.StageReview && stop != nextaction.KindDispatchExhausted {
+							want = nextaction.KindReviewRecovery
+						}
+						if action.Details.StallReason != want && action.Kind != want {
+							t.Fatalf("next action = %s/%q, want %s", action.Kind, action.Details.StallReason, want)
+						}
+						return h, action
+					}
+					_, action := harness()
+					offered := map[string]nextaction.Choice{}
+					for _, choice := range action.Choices {
+						offered[choice.ID] = choice
+					}
+					// post sends body to path on a fresh fixture and requires that
+					// a refusal wrote nothing.
+					post := func(path, body string, want int) {
+						t.Helper()
+						h, _ := harness()
+						before := h.written()
+						response := h.do(http.MethodPost, path, body)
+						if response.Code != want {
+							t.Fatalf("POST %s %s = %d %s, want %d", path, body, response.Code, response.Body.String(), want)
+						}
+						if refused := want >= 400; refused != (h.written() == before) {
+							t.Fatalf("POST %s %s = %d, and refused=%v disagrees with the write", path, body, response.Code, refused)
+						}
+					}
+					status := func(allowed bool, accepted int) int {
+						if allowed {
+							return accepted
+						}
+						return http.StatusNotFound
+					}
+
+					const waitBody = `{"request_id":"wait-1","direction":"Needs it.","wait_for_task_id":"blocker"}`
+					if action.Kind == nextaction.KindReviewRecovery {
+						if _, ok := offered["wait_for_task"]; ok {
+							t.Fatalf("a review round offers a wait: %+v", action.Choices)
+						}
+						want := http.StatusConflict
+						switch {
+						case !rights.recover:
+							want = http.StatusNotFound
+						case !rights.gates:
+							want = http.StatusForbidden
+						}
+						post("/v1/work-orders/stopped-order-1/recover", waitBody, want)
+						return
+					}
+					if stop != nextaction.KindDispatchExhausted {
+						recover, ok := offered["recover"]
+						if !ok || recover.Path != "/v1/work-orders/stopped-order-1/recover" || recover.Allowed != rights.recover {
+							t.Fatalf("recover = %+v (offered %v)", recover, ok)
+						}
+						post(recover.Path, `{"request_id":"recover-1"}`, status(rights.recover, http.StatusOK))
+						post("/v1/tasks/stopped/recover", `{"request_id":"recover-1"}`, status(rights.recover, http.StatusOK))
+					} else {
+						redispatch := offered["redispatch"]
+						if redispatch.Path != "/v1/tasks/stopped/redispatch" || redispatch.Allowed != rights.recover {
+							t.Fatalf("redispatch = %+v", redispatch)
+						}
+						post("/v1/tasks/stopped/recover", `{"request_id":"recover-1"}`, status(rights.recover, http.StatusAccepted))
+					}
+					// The task route recovers without a wait and takes no such field.
+					post("/v1/tasks/stopped/recover", waitBody, status(rights.recover, http.StatusBadRequest))
+
+					wait, waits := offered["wait_for_task"]
+					canWait := stage == core.StageImplement || stage == core.StageVerify
+					if waits != (stop == nextaction.StallIdenticalFailure && canWait && rights.recover && rights.gates) {
+						t.Fatalf("wait offered=%v: %+v refusals %+v", waits, action.Choices, action.Details.Refusals)
+					}
+					if stop == nextaction.StallIdenticalFailure {
+						want := http.StatusOK
+						switch {
+						case !rights.recover:
+							want = http.StatusNotFound
+						case !rights.gates:
+							want = http.StatusForbidden
+						case !canWait:
+							want = http.StatusConflict
+						}
+						if waits != (want == http.StatusOK) || waits && (!wait.Allowed || wait.Path != "/v1/work-orders/stopped-order-1/recover") {
+							t.Fatalf("wait = %+v offered=%v, and the route answers %d", wait, waits, want)
+						}
+						post("/v1/work-orders/stopped-order-1/recover", waitBody, want)
+						closing := offered["close"]
+						if closing.Path != "/v1/tasks/stopped/close" || closing.Allowed != rights.gates {
+							t.Fatalf("close = %+v", closing)
+						}
+						h, _ := harness()
+						if response := h.do(http.MethodPost, closing.Path, `{"reason":"Not needed."}`); (response.Code < 300) != rights.gates {
+							t.Fatalf("close = %d %s, want accepted=%v", response.Code, response.Body.String(), rights.gates)
+						}
+					}
+				})
+			}
+		}
+	}
+}

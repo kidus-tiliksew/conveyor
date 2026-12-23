@@ -1,6 +1,7 @@
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { expect, type Locator, type Page, type Request, type Route, type TestInfo } from '@playwright/test'
+import { choiceBody } from '../src/components/inbox/choice-bodies'
 import { buildTimeline, deriveCurrentExecutionState, historyNoteEntries, type TimelineEntry } from '../src/lib/activity'
 import type {
   ActivityItem,
@@ -2422,8 +2423,9 @@ test('recovery authorization refusal renders the API message instead of its JSON
 })
 
 test('checkpoint recovery requires and submits operator direction', async ({ page }, testInfo) => {
-  // The test walks a table of eight cards at two widths and twelve refused
-  // choices, so it takes the slow-test timeout under a loaded worker pool.
+  // The test walks a table of eight cards at two widths, twelve refused
+  // choices and the two recovery stops, so it takes the slow-test timeout
+  // under a loaded worker pool.
   test.slow()
   let recoveryRequest = ''
   await page.route('**/v1/work-orders/*/recover*', async (route) => {
@@ -2864,7 +2866,568 @@ test('checkpoint recovery requires and submits operator direction', async ({ pag
       })
     }
   }
+
+  await page.unroute(workOrderRoute)
+  await page.unroute('**/v1/tasks/released-diagnostic/activity*')
+  await checkRecoveryStops(page, testInfo, shots)
 })
+
+// The two recovery stops on the task card and in the Inbox: the status line,
+// the failure text, the hierarchy and descriptions of the choices, and the
+// forms with the exact request each one sends. It is a part of the recovery
+// card test, not a test of its own.
+async function checkRecoveryStops(page: Page, testInfo: TestInfo, shots?: string) {
+  // unit: the request body of each act.
+  const waitBody = choiceBody('wait_for_task')
+  expect(
+    waitBody?.body(' Needs the schema. ', 'req-1', undefined, undefined, undefined, ' 261223-abcdef '),
+  ).toStrictEqual({ request_id: 'req-1', direction: 'Needs the schema.', wait_for_task_id: '261223-abcdef' })
+  expect([waitBody?.idempotent, waitBody?.input, waitBody?.secondInput]).toEqual([
+    true,
+    { label: 'Reason', required: true },
+    { label: 'Task ID' },
+  ])
+  expect(choiceBody('recover')?.body('', 'req-1')).toStrictEqual({ request_id: 'req-1' })
+  expect(choiceBody('wait_for_everything')).toBeUndefined()
+
+  const task = 'released-diagnostic'
+  const order = 'attempt-recovery-implement-1'
+  const recoverPath = `/v1/work-orders/${order}/recover`
+  const closePath = `/v1/tasks/${task}/close`
+  const failure = 'The build failed: package web has no exported member "Card".'
+  const choice = (id: string, label: string, effect: string, path: string, capability: string, allowed = true) => ({
+    id,
+    label,
+    effect,
+    method: 'POST',
+    path,
+    capability,
+    allowed,
+  })
+  const retryEffect = 'Tries one more time. Stops again if the same failure repeats.'
+  const waitEffect = 'Makes this task wait for the task you name. Work resumes when that task merges.'
+  const stopAction = (over: Partial<NextAction>, details: NextAction['details']): NextAction =>
+    ({
+      kind: 'stalled',
+      actor: 'operator',
+      judgment: false,
+      if_ignored: 'The order stays stopped.',
+      deadline: null,
+      blocks: [],
+      current_order: { id: order, stage: 'implement', state: 'queued' },
+      ...over,
+      details: { order_ids: [order], ...details },
+    }) as unknown as NextAction
+  const identical = stopAction(
+    {
+      label: 'Repeated failure',
+      summary: `The same failure happened again: ${failure}`,
+      choices: [
+        choice('recover', 'Retry once', retryEffect, recoverPath, 'recover_work'),
+        choice('wait_for_task', 'Wait for a task', waitEffect, recoverPath, 'recover_work'),
+        choice('close', 'Close', 'Closes the task.', closePath, 'operate_gates'),
+      ],
+    },
+    { stall_reason: 'identical_failure', recovery_count: 1, last_failure: failure },
+  )
+  const exhausted = stopAction(
+    {
+      label: 'Recovery exhausted',
+      summary: `Automatic recovery stopped after 2 recoveries. Last failure: ${failure}`,
+      choices: [
+        choice('recover', 'Recover', stalledRecoverEffect, recoverPath, 'recover_work'),
+        choice('start_over', 'Start over', startOverEffect, `/v1/tasks/${task}/restart`, 'operate_gates'),
+      ],
+    },
+    {
+      stall_reason: 'automatic_recovery_exhausted',
+      recovery_count: 2,
+      last_failure: failure,
+      refusals: [
+        { choice: 'redispatch', text: 'A work order holds the current stage of the task.' },
+        { choice: 'change_policy', text: 'change policy is refused without a recovery refusal' },
+      ],
+    },
+  )
+  const queued = stopAction(
+    { kind: 'queued', actor: 'agent', label: 'Queued', summary: 'The order waits.', choices: [] },
+    {},
+  )
+
+  // The server's current answers. A test step replaces them.
+  let served = identical
+  let reads = 0
+  let failReads = false
+  let orderState: Partial<WorkOrder> = { retry_suppressed: true }
+  const base = activity(task, false)
+  // The shared stub projects a next action from the activity body and keeps
+  // later handlers off that read, so this one registers past its wrapper.
+  const route = (Object.getPrototypeOf(page) as Page).route.bind(page)
+  await route(`**/v1/tasks/${task}/next-action*`, (route) => {
+    reads++
+    return failReads ? route.fulfill({ status: 500, body: 'internal server error' }) : route.fulfill({ json: served })
+  })
+  await page.route(`**/v1/tasks/${task}/activity*`, (route) =>
+    route.fulfill({
+      json: {
+        ...base,
+        work_orders: (base.work_orders ?? []).map((item) => ({
+          ...item,
+          last_attempt_outcome: 'child_failure',
+          last_failure_message: failure,
+          ...orderState,
+        })),
+      },
+    }),
+  )
+  const box = nextActionBox(page)
+  const button = (id: string) => box.locator(`[data-choice="${id}"]`)
+  const form = box.locator('[data-choice-form]')
+  const row = box.locator('[data-choice-row]')
+  const tooltip = page.locator('[data-choice-tooltip]')
+  const open = async (action: NextAction) => {
+    served = action
+    await page.goto(`/w/demo/tasks/${task}/full`)
+    await expect(box.locator('[data-stop-status]')).toBeVisible()
+  }
+  // A read of the task that something else caused, such as a stream event.
+  const reread = (key: string[]) =>
+    page.evaluate(
+      (queryKey) =>
+        (
+          window as unknown as { __conveyorQueryClient: { invalidateQueries(filter: object): Promise<void> } }
+        ).__conveyorQueryClient.invalidateQueries({ queryKey }),
+      key,
+    )
+  const refresh = async (action: NextAction) => {
+    served = action
+    const before = reads
+    await reread(['next-action', 'demo', task])
+    expect(reads).toBeGreaterThan(before)
+  }
+  const capture = async (target: Locator, file: string) => {
+    if (!shots) return
+    await page.evaluate(() => document.fonts.ready)
+    await testInfo.attach(file, {
+      body: await target.screenshot({ path: `${shots}/${file}` }),
+      contentType: 'image/png',
+    })
+  }
+
+  const primary = /(^|\s)bg-primary-fill(\s|$)/
+  const secondary = /(^|\s)bg-card(\s|$)/
+  // Header, body and choices of each stop at both widths.
+  const stops = [
+    {
+      name: 'repeated-failure',
+      action: identical,
+      status: 'Implement',
+      looks: [
+        ['recover', 'Retry once', retryEffect, primary],
+        ['wait_for_task', 'Wait for a task', waitEffect, secondary],
+        ['close', 'Close', 'Closes the task.', /(^|\s)text-muted(\s|$)/],
+      ],
+    },
+    {
+      name: 'recovery-exhausted',
+      action: exhausted,
+      status: 'Implement · 2 recoveries',
+      looks: [
+        ['recover', 'Recover', stalledRecoverEffect, primary],
+        ['start_over', 'Start over', startOverEffect, secondary],
+      ],
+    },
+  ] as const
+  await open(identical)
+  for (const stop of stops) {
+    await refresh(stop.action)
+    for (const width of [375, 1280]) {
+      const name = `${stop.name} at ${width} px`
+      await page.setViewportSize({ width, height: 900 })
+      await expect(box.getByText(stop.action.label, { exact: true }), name).toHaveCount(1)
+      await expect(box.locator('[data-stop-status]'), name).toHaveText(stop.status)
+      // The failure alone, once, and never the summary that repeats it.
+      await expect(box.getByRole('heading', { level: 2 }), name).toHaveText(failure)
+      expect(await box.evaluate((root, text) => root.textContent?.split(text).length, failure), name).toBe(2)
+      await expect(box.locator('dt'), name).toHaveCount(0)
+      await expect(box.locator('.border-attention\\/40'), name).toHaveCount(1)
+      await expect(box.locator('.bg-attention-soft', { hasText: stop.action.label }).first(), name).toBeVisible()
+      await expect(row.locator('button'), name).toHaveText(stop.looks.map(([, label]) => label))
+      await expect(box.locator('[data-choice-effect]'), name).toHaveCount(0)
+      await expect(box.locator('[data-choice-reason]'), name).toHaveCount(0)
+      for (const [id, , effect, look] of stop.looks) {
+        await expect(button(id), name).toHaveAccessibleDescription(effect)
+        await expect(button(id), name).toHaveClass(look)
+        expect(await button(id).getAttribute('title'), name).toBeNull()
+        await expect(box.getByText(effect, { exact: true }).filter({ visible: true }), name).toHaveCount(0)
+        await button(id).hover()
+        await expect(tooltip, name).toHaveText(effect)
+        const bounds = await tooltip.boundingBox()
+        expect((bounds?.x ?? -1) >= 0 && (bounds?.x ?? 0) + (bounds?.width ?? 0) <= width, name).toBe(true)
+        await page.mouse.move(0, 0)
+        await expect(tooltip, name).toHaveCount(0)
+      }
+      expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), name).toBe(0)
+      await expectNoNextActionOmissions(box, {
+        identifiers: [order, stop.action.details.stall_reason, 'POST', '/v1/', 'change policy', 'Redispatch', 'More'],
+      })
+      await capture(box, `${stop.name}-closed-${width}.png`)
+      if (stop.action !== identical) continue
+      for (const [id, file] of [
+        ['wait_for_task', 'wait-open'],
+        ['close', 'close-open'],
+      ] as const) {
+        await button(id).click()
+        await expect(form, name).toBeVisible()
+        await expect(row, name).toHaveCount(0)
+        await capture(box, `${stop.name}-${file}-${width}.png`)
+        await form.getByRole('button', { name: 'Cancel' }).click()
+      }
+    }
+  }
+  // Without a failure text the card prints the server's summary, and a count
+  // of one reads in the singular.
+  const oneRecovery = 'Automatic recovery stopped after 1 recovery.'
+  await refresh({
+    ...exhausted,
+    summary: oneRecovery,
+    details: { ...exhausted.details, recovery_count: 1, last_failure: '' },
+  })
+  await expect(box.getByRole('heading', { level: 2 })).toHaveText(oneRecovery)
+  await expect(box.locator('[data-stop-status]')).toHaveText('Implement · 1 recovery')
+  // Redispatch is an ordinary button when the server offers it.
+  await refresh({
+    ...exhausted,
+    choices: [
+      ...exhausted.choices,
+      choice(
+        'redispatch',
+        'Redispatch',
+        'Puts the task back in the queue.',
+        `/v1/tasks/${task}/redispatch`,
+        'recover_work',
+      ),
+    ],
+  })
+  await expect(row.locator('button')).toHaveText(['Recover', 'Start over', 'Redispatch'])
+  await expect(button('redispatch')).toHaveClass(secondary)
+
+  // Keyboard focus shows the effect and Escape hides it.
+  await refresh(identical)
+  await button('recover').focus()
+  await page.keyboard.press('Tab')
+  await expect(button('wait_for_task')).toBeFocused()
+  await expect(tooltip).toHaveText(waitEffect)
+  await page.keyboard.press('Escape')
+  await expect(tooltip).toHaveCount(0)
+
+  // The wait form: two labelled single-line fields, one note, and a button
+  // that stays disabled until both are filled.
+  const taskField = form.getByLabel('Task ID', { exact: true })
+  const reasonField = form.getByLabel('Reason', { exact: true })
+  const waitButton = form.getByRole('button', { name: 'Wait', exact: true })
+  const cancel = form.getByRole('button', { name: 'Cancel' })
+  await page.keyboard.press('Enter')
+  await expect(taskField).toBeFocused()
+  await expect(form.locator('input')).toHaveCount(2)
+  await expect(form.locator('textarea')).toHaveCount(0)
+  await expect(form.locator('p')).toHaveText(['Work resumes when that task merges.'])
+  await expect(form.getByRole('button')).toHaveText(['Cancel', 'Wait'])
+  for (const [id, reason, ready] of [
+    ['', '', false],
+    ['261223-abcdef', '', false],
+    ['261223-abcdef', '  ', false],
+    ['  ', 'Needs the schema.', false],
+    ['', 'Needs the schema.', false],
+    ['261223-abcdef', 'Needs the schema.', true],
+  ] as const) {
+    await taskField.fill(id)
+    await reasonField.fill(reason)
+    await expect(waitButton, `${id}/${reason}`).toBeEnabled({ enabled: ready })
+  }
+  await cancel.click()
+  await expect(button('wait_for_task')).toBeFocused()
+  await button('wait_for_task').click()
+  await expect(taskField).toHaveValue('')
+  await expect(reasonField).toHaveValue('')
+
+  // Every request that the acts send, with the answer the test gives.
+  type Answer = { status: number; body: unknown; hold?: Promise<void> }
+  const posts: { path: string; key?: string; body: Record<string, unknown> }[] = []
+  let answer: Answer = { status: 200, body: { id: order, state: 'queued' } }
+  const record = async (route: Route) => {
+    const request = route.request()
+    posts.push({
+      path: new URL(request.url()).pathname,
+      key: request.headers()['x-idempotency-key'],
+      body: request.postDataJSON(),
+    })
+    const current = answer
+    await current.hold
+    await route.fulfill({
+      status: current.status,
+      contentType: 'application/json',
+      body: typeof current.body === 'string' ? current.body : JSON.stringify(current.body),
+    })
+  }
+  await page.route('**/v1/work-orders/*/recover*', record)
+  await page.route(`**/v1/tasks/${task}/close*`, record)
+  const refused = (code: string, message: string, status = 409): Answer => ({
+    status,
+    body: {
+      error: code,
+      message,
+      unchanged: 'Conveyor did not recover the work order or change its dependencies.',
+      next_step: { actor: 'operator', text: 'There is no action to take here. Check the task status.' },
+    },
+  })
+  const fillWait = async () => {
+    await taskField.fill(' 261223-abcdef ')
+    await reasonField.fill(' Needs the schema. ')
+  }
+  const keepsDrafts = async (name: string) => {
+    await expect(taskField, name).toHaveValue(' 261223-abcdef ')
+    await expect(reasonField, name).toHaveValue(' Needs the schema. ')
+  }
+
+  // A refresh keeps both drafts while the order still offers the choice, and
+  // a newer order drops them.
+  await fillWait()
+  await refresh({ ...identical, blocks: [] })
+  await keepsDrafts('after a refresh')
+  const nextOrder = 'attempt-recovery-implement-2'
+  await refresh({
+    ...identical,
+    current_order: { ...identical.current_order, id: nextOrder } as NextAction['current_order'],
+    choices: identical.choices.map((item) => ({ ...item, path: item.path.replace(order, nextOrder) })),
+    details: { ...identical.details, order_ids: [nextOrder] },
+  })
+  await expect(form).toHaveCount(0)
+  await button('wait_for_task').click()
+  await expect(taskField).toHaveValue('')
+  // Lost rights drop the form with its drafts, and the choices keep their
+  // reasons.
+  await refresh(identical)
+  await button('wait_for_task').click()
+  await fillWait()
+  await refresh({
+    ...identical,
+    choices: identical.choices
+      .filter((item) => item.id !== 'wait_for_task')
+      .map((item) => ({ ...item, allowed: item.id === 'recover' })),
+    details: { ...identical.details, refusals: [{ choice: 'wait_for_task', text: 'You need operate_gates.' }] },
+  })
+  await expect(form).toHaveCount(0)
+  await expect(row.locator('button')).toHaveText(['Retry once', 'Close'])
+  await expect(button('close')).toBeDisabled()
+  await expect(button('close')).toHaveAccessibleDescription(
+    'Closes the task. Close: Needs the operate gates capability.',
+  )
+  await expect(box.locator('[data-choice-reason]')).toHaveText(['Close: Needs the operate gates capability.'])
+  expect(posts).toEqual([])
+
+  // Refusals keep the form and its drafts. Only a conflict reads the task
+  // again, and nothing sends the choice again.
+  await refresh(identical)
+  await button('wait_for_task').click()
+  await fillWait()
+  const generic = 'Conveyor refused this choice in the current state of the task.'
+  const answers: [string, Answer, string, boolean][] = [
+    ...(
+      [
+        ['recovery_wait_stage', 'Only implementation and verification can wait for another task.'],
+        ['recovery_wait_self', 'A task cannot wait for itself.'],
+        ['recovery_wait_task_closed', 'This task is no longer open.'],
+        ['recovery_wait_target_closed', 'The task you named is no longer open.'],
+        ['recovery_wait_cycle', 'These tasks would wait for each other.'],
+        ['recovery_wait_request_conflict', 'This request ID was used for a different request.'],
+        ['recovery_wait_verification', 'Record verification results separately from waiting for a task.'],
+      ] as const
+    ).map(([code, message]): [string, Answer, string, boolean] => [code, refused(code, message), message, true]),
+    ['unknown 409', refused('wait_newly_refused', 'Never shown.'), `${generic} The card now shows that state.`, true],
+    [
+      '400',
+      refused('recovery_wait_task_invalid', 'Never shown.', 400),
+      'Conveyor did not accept the request that this page sent.',
+      false,
+    ],
+    [
+      '401',
+      { status: 401, body: 'unauthorized' },
+      'Your sign-in has ended. Sign in again, then look at the task.',
+      false,
+    ],
+    [
+      '403',
+      refused('recovery_wait_forbidden', 'Never shown.', 403),
+      'You do not have permission to take this choice in this workspace.',
+      false,
+    ],
+    [
+      '404',
+      refused('recovery_wait_task_not_found', 'Never shown.', 404),
+      'Conveyor cannot find this work order or task.',
+      false,
+    ],
+    ['418', { status: 418, body: 'teapot' }, 'Conveyor could not record this choice.', false],
+    [
+      '500',
+      { status: 500, body: 'internal server error' },
+      'Conveyor could not record this choice because of a server error.',
+      false,
+    ],
+  ]
+  for (const [name, reply, text, rereads] of answers) {
+    answer = reply
+    const before = [posts.length, reads]
+    await waitButton.click()
+    await expect(box.locator('[data-choice-refusal] p.text-failure'), name).toHaveText(text)
+    await expect(waitButton, name).toBeEnabled()
+    await keepsDrafts(name)
+    expect(posts.length - before[0], name).toBe(1)
+    expect(reads > before[1], name).toBe(rereads)
+  }
+
+  // A conflict whose re-read fails keeps the refusal, claims no newer state,
+  // and sends nothing until a read succeeds. Try again only reads.
+  answer = refused('wait_newly_refused', 'Never shown.')
+  failReads = true
+  await waitButton.click()
+  const stale = box.locator('[data-refresh-failed]')
+  await expect(stale.locator('span')).toHaveText('Could not refresh the task. Try again.')
+  await expect(box.locator('[data-choice-refusal] p.text-failure')).toHaveText(generic)
+  await expect(waitButton).toBeDisabled()
+  await keepsDrafts('after a failed refresh')
+  const sent = posts.length
+  await reasonField.press('Enter')
+  failReads = false
+  await stale.getByRole('button', { name: 'Try again' }).click()
+  await expect(stale).toHaveCount(0)
+  await expect(waitButton).toBeEnabled()
+  expect(posts.length).toBe(sent)
+
+  // One press sends one request, however often the person presses, and the
+  // form stays locked until the task was read again.
+  let release = () => {}
+  answer = { status: 200, body: { id: order, state: 'queued' }, hold: new Promise((resolve) => (release = resolve)) }
+  await waitButton.dblclick()
+  for (const control of [taskField, reasonField, cancel]) await expect(control).toBeDisabled()
+  await expect.poll(() => posts.length).toBe(sent + 1)
+  served = { ...queued, kind: 'blocked', actor: 'dependency', label: 'Blocked', summary: 'Waits.' }
+  release()
+  await expect(box).toHaveCount(0)
+  expect(posts.length).toBe(sent + 1)
+  const waited = posts.at(-1)
+  expect(waited?.path).toBe(recoverPath)
+  expect(waited?.body).toStrictEqual({
+    request_id: waited?.key,
+    direction: 'Needs the schema.',
+    wait_for_task_id: '261223-abcdef',
+  })
+  expect(waited?.key).toMatch(/^[0-9a-f-]{36}$/)
+
+  // Retry once sends only its request ID. The queued and the claimed order
+  // then keep the failed outcome, and no surface calls the attempt paused.
+  answer = { status: 200, body: { id: order, state: 'queued' } }
+  await open(identical)
+  served = queued
+  orderState = { retry_suppressed: false, claimable: true }
+  await button('recover').click()
+  await expect(button('recover')).toHaveCount(0)
+  const retried = posts.at(-1)
+  expect([retried?.path, retried?.body]).toStrictEqual([recoverPath, { request_id: retried?.key }])
+  for (const state of ['queued', 'claimed'] as const) {
+    orderState = { retry_suppressed: false, state, session_id: state === 'claimed' ? 'session-2' : '' }
+    served =
+      state === 'queued'
+        ? queued
+        : {
+            ...queued,
+            kind: 'working',
+            label: 'Working',
+            current_order: { ...queued.current_order, state } as NextAction['current_order'],
+          }
+    await page.goto(`/w/demo/tasks/${task}/full`)
+    await expect(box).toBeVisible()
+    await expect(
+      page.getByText(/Paused|recovery needed|The latest attempt failed before completion/),
+      state,
+    ).toHaveCount(0)
+  }
+  orderState = { retry_suppressed: true }
+
+  // Close asks for one reason and posts to the close route.
+  await open(identical)
+  await button('close').click()
+  await expect(form.locator('input')).toHaveCount(1)
+  await expect(form.locator('p')).toHaveCount(0)
+  await expect(form.getByRole('button')).toHaveText(['Cancel', 'Close task'])
+  const closeTask = form.getByRole('button', { name: 'Close task' })
+  await expect(closeTask).toBeDisabled()
+  await reasonField.fill(' Not needed. ')
+  served = { ...queued, kind: 'terminal', actor: 'none', label: 'Closed', summary: 'Closed.' }
+  await closeTask.click()
+  await expect(box).toHaveCount(0)
+  expect([posts.at(-1)?.path, posts.at(-1)?.body]).toStrictEqual([closePath, { reason: 'Not needed.' }])
+
+  // The Inbox shows the same buttons, tooltips and forms inside its own row,
+  // under the server's label and whole summary.
+  let listed = identical
+  await page.route('**/v1/next-actions*', (route) =>
+    route.fulfill({
+      json: {
+        items: [{ band: 'automatic', task: base.task, next_action: listed, no_judgment_needed: true }],
+        acts: [],
+      },
+      headers: { 'X-Conveyor-Total': '1' },
+    }),
+  )
+  await page.route('**/v1/pending-proposals*', (route) =>
+    route.fulfill({
+      json: { items: [], attention: { task_count: 0, pending_proposal_count: 0, operator_decisions: 0, total: 0 } },
+    }),
+  )
+  const item = page.locator(`[data-inbox-item="${task}"]`)
+  await page.goto('/w/demo/inbox')
+  await expect(item).toBeVisible()
+  for (const stop of [stops[1], stops[0]]) {
+    served = listed = stop.action
+    await reread(['next-actions', 'demo'])
+    await reread(['next-action', 'demo', task])
+    for (const width of [375, 1280]) {
+      const name = `Inbox ${stop.name} at ${width} px`
+      await page.setViewportSize({ width, height: 900 })
+      await expect(item.locator('[data-automatic-label]'), name).toHaveText(stop.action.label)
+      await expect(item.getByText(stop.action.summary, { exact: true }), name).toBeVisible()
+      await expect(item.locator('[data-choice-row] button'), name).toHaveText(stop.looks.map(([, label]) => label))
+      for (const [id, , effect, look] of stop.looks) {
+        const inboxChoice = item.locator(`[data-choice="${id}"]`)
+        await expect(inboxChoice, name).toHaveAccessibleDescription(effect)
+        await expect(inboxChoice, name).toHaveClass(look)
+        await inboxChoice.hover()
+        await expect(tooltip, name).toHaveText(effect)
+      }
+      await page.mouse.move(0, 0)
+      await expect(item.locator('[data-choice-effect]'), name).toHaveCount(0)
+      expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), name).toBe(0)
+      await capture(item, `inbox-${stop.name}-${width}.png`)
+    }
+  }
+  await item.locator('[data-choice="wait_for_task"]').click()
+  const inboxForm = item.locator('[data-choice-form]')
+  await expect(item.locator('[data-choice-row]')).toHaveCount(0)
+  await expect(inboxForm.locator('p')).toHaveText(['Work resumes when that task merges.'])
+  await inboxForm.getByLabel('Task ID', { exact: true }).fill('261223-abcdef')
+  await inboxForm.getByLabel('Reason', { exact: true }).fill('Needs the schema.')
+  const inboxSent = posts.length
+  await inboxForm.getByRole('button', { name: 'Wait', exact: true }).click()
+  await expect(inboxForm).toHaveCount(0)
+  expect(posts.length).toBe(inboxSent + 1)
+  expect([posts.at(-1)?.path, posts.at(-1)?.body]).toStrictEqual([
+    recoverPath,
+    { request_id: posts.at(-1)?.key, direction: 'Needs the schema.', wait_for_task_id: '261223-abcdef' },
+  ])
+}
 
 // With CONVEYOR_SCREENSHOT_DIR set, a refused Recover is captured in the task
 // summary sheet and in the Inbox detail at 375 px and at a desktop width: the
