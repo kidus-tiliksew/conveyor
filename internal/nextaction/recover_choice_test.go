@@ -194,7 +194,7 @@ func TestPlainReleaseProjectsWaitRetryAndExhaustion(t *testing.T) {
 	released := core.WorkOrder{ID: "o", TaskID: "t", Stage: core.StageImplement, State: core.WorkOrderQueued, RetrySuppressed: true,
 		LastAttemptOutcome: core.WorkOrderOutcomeReleased, LastFailureMessage: "model at capacity"}
 	exhausted := released
-	exhausted.RetrySuppressionReason = core.AutomaticRecoveryExhaustedReason
+	exhausted.RetrySuppressionReason, exhausted.AutomaticRetryCount = core.AutomaticRecoveryExhaustedReason, 5
 	for _, tc := range []struct {
 		name     string
 		order    core.WorkOrder
@@ -210,8 +210,8 @@ func TestPlainReleaseProjectsWaitRetryAndExhaustion(t *testing.T) {
 			"No one can claim this order yet. Conveyor waits before it recovers a plain release.", StallRetrySuppressed, nil},
 		{"recovery scheduled", released, map[string]AutomaticRecovery{"o": {NextAt: &next, Attempt: 1}}, KindRetrying, ActorFactory, "Retrying",
 			"Conveyor will retry this automatically. The next retry is attempt 1.", "", &next},
-		{"recovery exhausted", exhausted, map[string]AutomaticRecovery{"o": {Exhausted: true}}, KindStalled, ActorOperator, "Recovery exhausted",
-			"Automatic recovery is exhausted.", StallAutomaticRecoveryExhausted, nil},
+		{"recovery exhausted", exhausted, map[string]AutomaticRecovery{"o": {Exhausted: true, Count: 2}}, KindStalled, ActorOperator, "Recovery exhausted",
+			"Automatic recovery stopped after 2 recoveries. Last failure: model at capacity.", StallAutomaticRecoveryExhausted, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := Project(Input{Task: core.Task{ID: "t", State: core.TaskRunning}, Orders: []core.WorkOrder{tc.order}, Recovery: tc.recovery, Capabilities: allCaps(), Now: now})

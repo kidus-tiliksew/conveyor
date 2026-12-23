@@ -777,7 +777,10 @@ func assembleInput(ctx context.Context, task core.Task, orders []core.WorkOrder,
 // AutomaticRecoveryFor projects the durable AR-3 ledger on each order: a
 // scheduled next_automatic_recovery_at is the retry time of the order's next
 // window-local attempt, and the exhaustion suppression reason marks the order
-// the operator must recover. Orders with neither are absent.
+// the operator must recover. An order that stopped at an identical failure has
+// an entry for its recovery count alone. Every other order is absent. Count is
+// the ledger's own number, apart from the number of the scheduled attempt
+// (req-bounded-automatic-recovery REQ-5).
 //
 // A stored stale order is read as the queued order the clock returns it to,
 // so an age-only schedule or exhaustion it still holds projects nothing,
@@ -789,10 +792,11 @@ func AutomaticRecoveryFor(orders []core.WorkOrder) map[string]nextaction.Automat
 	for _, order := range orders {
 		order = core.NormalizeLegacyStaleWorkOrder(order, now)
 		exhausted := order.RetrySuppressed && order.RetrySuppressionReason == core.AutomaticRecoveryExhaustedReason
-		if order.NextAutomaticRecoveryAt.IsZero() && !exhausted {
+		identical := order.RetrySuppressed && order.RetrySuppressionReason == core.IdenticalFailureSuppressionReason
+		if order.NextAutomaticRecoveryAt.IsZero() && !exhausted && !identical {
 			continue
 		}
-		rec := nextaction.AutomaticRecovery{Exhausted: exhausted}
+		rec := nextaction.AutomaticRecovery{Exhausted: exhausted, Count: order.AutomaticRecoveryCount}
 		if !order.NextAutomaticRecoveryAt.IsZero() {
 			next := order.NextAutomaticRecoveryAt
 			rec.NextAt = &next

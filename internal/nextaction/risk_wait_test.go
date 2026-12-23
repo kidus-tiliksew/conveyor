@@ -312,9 +312,14 @@ func TestPlanRiskWaitStatesEveryOpenState(t *testing.T) {
 		}(), actor: ActorOperator, kind: KindStalled, reason: StallAutomaticRecoveryExhausted, stall: StallAutomaticRecoveryExhausted, state: core.WorkOrderTimedOut, choices: []string{"recover"}},
 		{name: "retry suppressed", in: func() Input {
 			order := riskOrder("t-risk-1", core.WorkOrderQueued)
-			order.RetrySuppressed, order.RetrySuppressionReason = true, core.IdenticalFailureSuppressionReason
+			order.RetrySuppressed = true
 			return withRiskOrder(base, order)
 		}(), actor: ActorOperator, kind: KindStalled, reason: StallRetrySuppressed, stall: StallRetrySuppressed, state: core.WorkOrderQueued, choices: []string{"recover"}},
+		{name: "identical failure", in: func() Input {
+			order := riskOrder("t-risk-1", core.WorkOrderQueued)
+			order.RetrySuppressed, order.RetrySuppressionReason = true, core.IdenticalFailureSuppressionReason
+			return withRiskOrder(base, order)
+		}(), actor: ActorOperator, kind: KindStalled, reason: StallIdenticalFailure, stall: StallIdenticalFailure, state: core.WorkOrderQueued, choices: []string{"recover", "wait_for_task", "close"}},
 		{name: "unclaimable", in: func() Input {
 			in := withRiskOrder(base, riskOrder("t-risk-1", core.WorkOrderQueued))
 			in.Task.Assignee = &core.TaskAssignee{UserID: "usr_away"}

@@ -24,6 +24,10 @@ type Vars struct {
 	AgentStage string
 	OrderID    string
 	Attempts   int
+	// Recoveries and LastFailure are the automatic recoveries and the last
+	// failure text of an order at one of the two recovery stops.
+	Recoveries  int
+	LastFailure string
 	// RetryScheduled reports a retry time still ahead. The time itself is the
 	// statement's deadline, never part of a sentence (component-next-action
 	// invariants 14, 18).
@@ -370,13 +374,27 @@ func init() {
 		{StallTimedOut, "Timed out", "The execution deadline passed."},
 		{StallUnclaimable, "Unclaimable", "No eligible claimant can take this order."},
 		{StallDispatchFailing, "Dispatch failing", "Dispatch is failing repeatedly."},
-		{StallAutomaticRecoveryExhausted, "Recovery exhausted", "Automatic recovery is exhausted."},
 	} {
 		base := catalogueTable[catalogueKey{KindStalled, "", "", "", ""}]
 		base.Label = reason.label
 		base.Summary = text(reason.summary)
 		put(KindStalled, reason.code, "", "", base)
 	}
+	// At the recovery limit the statement gives the count and the last failure
+	// (req-bounded-automatic-recovery REQ-5; DEC-207).
+	exhausted := catalogueTable[catalogueKey{KindStalled, "", "", "", ""}]
+	exhausted.Label = "Recovery exhausted"
+	exhausted.Summary = recoveryExhaustedSummary
+	put(KindStalled, StallAutomaticRecoveryExhausted, "", "", exhausted)
+	// A repeated identical failure never recovers by itself, so the statement
+	// promises no recovery and offers its own three acts
+	// (req-bounded-automatic-recovery REQ-2).
+	identical := catalogueTable[catalogueKey{KindStalled, "", "", "", ""}]
+	identical.Label = "Repeated failure"
+	identical.Summary = identicalFailureSummary
+	identical.IfIgnored = text("The order stays stopped.")
+	identical.Choices = identicalFailureChoices()
+	put(KindStalled, StallIdenticalFailure, "", "", identical)
 	// The observed claim-failure stall names the server fault and its
 	// effect; the count and times stay in details (feature-operator-next-action NA-4).
 	claimFailing := catalogueTable[catalogueKey{KindStalled, "", "", "", ""}]
@@ -446,7 +464,7 @@ func AgentQuestionVariants() []string {
 }
 
 func StallReasons() []string {
-	return []string{StallRetrySuppressed, StallTimedOut, StallUnclaimable, StallDispatchFailing, StallAutomaticRecoveryExhausted, StallClaimFailing}
+	return []string{StallRetrySuppressed, StallTimedOut, StallUnclaimable, StallDispatchFailing, StallAutomaticRecoveryExhausted, StallIdenticalFailure, StallClaimFailing}
 }
 
 func ReleaseOutcomes() []string {
@@ -481,6 +499,36 @@ func render(fn func(Vars) string, vars Vars) string {
 // summaryWithRetry adds the scheduled retry's attempt number to a summary. The
 // retry time is the statement's deadline, so no sentence repeats it
 // (component-next-action invariants 14, 17, 18).
+// recoveryExhaustedSummary states the recovery count and, when there is one,
+// the last failure text.
+func recoveryExhaustedSummary(vars Vars) string {
+	noun := "recoveries"
+	if vars.Recoveries == 1 {
+		noun = "recovery"
+	}
+	summary := fmt.Sprintf("Automatic recovery stopped after %d %s.", vars.Recoveries, noun)
+	if vars.LastFailure == "" {
+		return summary
+	}
+	return summary + " Last failure: " + endSentence(vars.LastFailure)
+}
+
+// identicalFailureSummary names the failure that came back.
+func identicalFailureSummary(vars Vars) string {
+	if vars.LastFailure == "" {
+		return "The same failure happened again."
+	}
+	return "The same failure happened again: " + endSentence(vars.LastFailure)
+}
+
+// endSentence ends recorded text with a period unless it already ends one.
+func endSentence(text string) string {
+	if strings.HasSuffix(text, ".") || strings.HasSuffix(text, "!") || strings.HasSuffix(text, "?") {
+		return text
+	}
+	return text + "."
+}
+
 func summaryWithRetry(base string, vars Vars) string {
 	if !vars.RetryScheduled {
 		return base

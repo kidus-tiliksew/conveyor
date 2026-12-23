@@ -322,13 +322,15 @@ func TestVerifyRefreshReportsLiveAuthorityDivergence(t *testing.T) {
 	if !ok {
 		t.Fatal("no next step for exhausted recovery")
 	}
-	waiting, exhausted := waitingEntry.Summary(nextaction.Vars{}), exhaustedEntry.Summary(nextaction.Vars{})
+	// The summary at the limit carries a count and the release reason, so the
+	// remedy describes it and quotes only the waiting sentence.
+	waiting, exhausted := waitingEntry.Summary(nextaction.Vars{}), exhaustedEntry.Summary(nextaction.Vars{Recoveries: 2, LastFailure: "authority moved"})
 	for _, sentence := range []string{
 		"If the change affects kit selection, use release_work_order before you seal the context.",
 		"Give the reason without a checkpoint or decision request, even if a context exists.",
 		"The factory recovers the order after a delay until it reaches the retry limit.",
 		"While it waits, the next step says \"" + waiting + "\"",
-		"At the limit, the next step says \"" + exhausted + "\" and the factory shows the release reason.",
+		"At the limit, the next step gives the number of recoveries and shows the release reason.",
 		"The next claim uses current versions unless a record binds the old versions.",
 		"A sealed context, including a checkpoint, binds them.",
 		"An unresolved operation or an unused recovery authorization also binds them.",
@@ -337,10 +339,10 @@ func TestVerifyRefreshReportsLiveAuthorityDivergence(t *testing.T) {
 			t.Fatalf("remedy %q lacks %q", diverged.AuthorityDivergenceRemedy, sentence)
 		}
 	}
-	if waiting != "No one can claim this order yet. Conveyor waits before it recovers a plain release." || exhausted != "Automatic recovery is exhausted." {
+	if waiting != "No one can claim this order yet. Conveyor waits before it recovers a plain release." || exhausted != "Automatic recovery stopped after 2 recoveries. Last failure: authority moved." {
 		t.Fatalf("recovery next steps changed: %q and %q; update the quoted remedy", waiting, exhausted)
 	}
-	for _, retired := range []string{"After an operator recovers the order", "operator checkpoint reached", "Wait for Conveyor to recover a plain release, or for an operator"} {
+	for _, retired := range []string{"Automatic recovery is exhausted", "After an operator recovers the order", "operator checkpoint reached", "Wait for Conveyor to recover a plain release, or for an operator"} {
 		if strings.Contains(diverged.AuthorityDivergenceRemedy, retired) {
 			t.Fatalf("remedy %q still holds %q", diverged.AuthorityDivergenceRemedy, retired)
 		}

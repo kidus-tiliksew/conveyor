@@ -508,3 +508,94 @@ func TestTaskStatusPrintsTriageInvalidOutputFailure(t *testing.T) {
 		}
 	}
 }
+
+// Both recovery stops print the server's summary, acts and commands, and
+// --json carries the server's count and failure unchanged. The wait has no
+// command, so the status names its route
+// (req-bounded-automatic-recovery REQ-2, REQ-5; req-operator-next-action
+// REQ-5).
+func TestTaskStatusRecoveryStops(t *testing.T) {
+	isolateLocalAuthTest(t)
+	st := store.NewMemory()
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
+	server := httpapi.NewServer(st)
+	server.Workspace, server.BearerToken = "demo", "operator-secret-token"
+	httpServer := httptest.NewServer(server.Handler())
+	t.Cleanup(httpServer.Close)
+	t.Setenv("CONVEYOR_ADDR", httpServer.URL)
+	t.Setenv("CONVEYOR_API_TOKEN", "operator-secret-token")
+	t.Setenv("CONVEYOR_WORKSPACE", "demo")
+	for _, tc := range []struct {
+		task, reason string
+		lines        []string
+		absent       []string
+	}{
+		{"261223-repeat", core.IdenticalFailureSuppressionReason, []string{
+			"Repeated failure\nThe same failure happened again: the build failed.\n",
+			"choices:",
+			"  - Retry once: Tries one more time. Stops again if the same failure repeats.",
+			"      cli: conveyor order recover 261223-repeat-implement-1",
+			"  - Wait for a task: Makes this task wait for the task you name. Work resumes when that task merges.",
+			"      no CLI command; use the dashboard: POST /v1/work-orders/261223-repeat-implement-1/recover",
+			"  - Close: Closes the task.",
+			"      cli: conveyor task close 261223-repeat",
+			"if ignored:    The order stays stopped.",
+			"stall reason:  identical_failure",
+		}, []string{"Redispatch", "Start over", "Change policy", "Conveyor waits"}},
+		{"261223-spent", core.AutomaticRecoveryExhaustedReason, []string{
+			"Recovery exhausted\nAutomatic recovery stopped after 2 recoveries. Last failure: the build failed.\n",
+			"choices:",
+			"  - Recover: Puts this work order back in the queue.",
+			"      cli: conveyor order recover 261223-spent-implement-1",
+			"  - Start over: Cancels this task and creates a new task with a new branch.",
+			"stall reason:  automatic_recovery_exhausted",
+		}, []string{"Retry once", "Wait for a task"}},
+	} {
+		if err := st.CreateTask(ctx, core.Task{ID: tc.task, Workspace: "demo", Repo: "conveyor", Branch: tc.task, State: core.TaskRunning, NextStage: core.StageImplement}); err != nil {
+			t.Fatal(err)
+		}
+		id := tc.task + "-implement-1"
+		if err := st.CreateJob(ctx, core.Job{ID: id, TaskID: tc.task, Stage: core.StageImplement, State: core.JobPending}); err != nil {
+			t.Fatal(err)
+		}
+		if err := storetest.For(st).CreateWorkOrder(ctx, core.WorkOrder{ID: id, TaskID: tc.task, JobID: id, Stage: core.StageImplement, State: core.WorkOrderQueued,
+			RetrySuppressed: true, RetrySuppressionReason: tc.reason, AutomaticRecoveryCount: 2, LastAttemptOutcome: core.WorkOrderOutcomeChildFailure, LastFailureMessage: "the build failed"}); err != nil {
+			t.Fatal(err)
+		}
+		var out, raw bytes.Buffer
+		if err := runTaskStatus(newClient(), &out, tc.task, false); err != nil {
+			t.Fatal(err)
+		}
+		text, at := out.String(), 0
+		for _, line := range tc.lines {
+			index := strings.Index(text[at:], line)
+			if index < 0 {
+				t.Fatalf("missing or out of order %q after offset %d in:\n%s", line, at, text)
+			}
+			at += index + len(line)
+		}
+		for _, phrase := range tc.absent {
+			if strings.Contains(text, "- "+phrase) || strings.Contains(strings.SplitN(text, "choices:", 2)[0], phrase) {
+				t.Fatalf("status of %s offers or promises %q:\n%s", tc.task, phrase, text)
+			}
+		}
+		if err := runTaskStatus(newClient(), &raw, tc.task, true); err != nil {
+			t.Fatal(err)
+		}
+		var body struct {
+			Choices []struct {
+				ID string `json:"id"`
+			} `json:"choices"`
+			Details struct {
+				RecoveryCount *int    `json:"recovery_count"`
+				LastFailure   *string `json:"last_failure"`
+			} `json:"details"`
+		}
+		if err := json.Unmarshal(raw.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		if len(body.Choices) != strings.Count(text, "\n  - ") || body.Details.RecoveryCount == nil || *body.Details.RecoveryCount != 2 || body.Details.LastFailure == nil || *body.Details.LastFailure != "the build failed" {
+			t.Fatalf("--json body = %s", raw.String())
+		}
+	}
+}
