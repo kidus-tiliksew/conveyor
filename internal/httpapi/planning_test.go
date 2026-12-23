@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -654,4 +655,89 @@ func TestPlanningHTTPFallbackRejectsUncheckedPromotions(t *testing.T) {
 	if err != nil || len(sessions) != 1 {
 		t.Fatalf("persisted sessions=%+v err=%v", sessions, err)
 	}
+}
+
+// requireHistoryPageFailure proves that a list whose store read fails answers
+// the generic 500 with no paging header and no row, and logs the redacted cause
+// with the request ID. get requests the list from the failing store.
+func requireHistoryPageFailure(t *testing.T, name string, get func(failure error) *httptest.ResponseRecorder) {
+	t.Helper()
+	const secret = "hunter2hunter2hunter2hunter2"
+	var captured bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&captured)
+	response := get(errors.New("driver refused the page password=" + secret))
+	log.SetOutput(previous)
+	requireCorpusPageAnswer(t, name, response, nil, corpusArrayPageAnswer{status: http.StatusInternalServerError, body: "internal server error\n"})
+	logged := captured.String()
+	if strings.Contains(logged, secret) || !strings.Contains(logged, "driver refused the page") || !strings.Contains(logged, "request_id=") || strings.Contains(logged, `request_id=""`) {
+		t.Fatalf("%s: log %q, want the redacted cause with its request ID", name, logged)
+	}
+}
+
+// historyArtifactStore fails the page read when failure is set.
+type historyArtifactStore struct {
+	store.Store
+	failure error
+}
+
+func (s *historyArtifactStore) ListArtifactPage(ctx context.Context, page store.PageQuery) ([]core.Artifact, int, error) {
+	if s.failure != nil {
+		return nil, 0, s.failure
+	}
+	return s.Store.ListArtifactPage(ctx, page)
+}
+
+// TestArtifactHistoryPage: GET /v1/artifacts serves 101 links one page at a
+// time. A file with two owners is two rows, which the default page separates,
+// and every row carries its download path (DEC-197 rule 5; component-http-api
+// invariant 19).
+func TestArtifactHistoryPage(t *testing.T) {
+	requireCorpusWindow(t, corpusWindowRoute{
+		name: "artifacts", path: "/v1/artifacts", reads: []string{"ListArtifactPage"},
+		key: func(t *testing.T, raw json.RawMessage) string {
+			t.Helper()
+			var row core.Artifact
+			if err := json.Unmarshal(raw, &row); err != nil {
+				t.Fatal(err)
+			}
+			if row.DownloadURL != "/v1/artifacts/"+row.ID {
+				t.Fatalf("row %s has the download path %q", row.ID, row.DownloadURL)
+			}
+			return row.Name + " " + row.TaskID
+		},
+		seed: func(t *testing.T, ctx context.Context, st store.Store) []string {
+			at := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+			for _, id := range []string{"task-a", "task-b"} {
+				if err := st.CreateTask(ctx, core.Task{ID: id, Workspace: "demo", Repo: "conveyor", BaseBranch: "main", Branch: "conveyor/" + id, State: core.TaskQueued, CreatedAt: at}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			save := func(n int, owner string) string {
+				name := fmt.Sprintf("file-%03d.txt", n)
+				if _, err := st.CreateArtifact(ctx, core.Artifact{Name: name, ContentType: "text/plain", TaskID: owner, CreatedAt: at.Add(time.Duration(n) * time.Minute)}, []byte(name)); err != nil {
+					t.Fatal(err)
+				}
+				return name + " " + owner
+			}
+			// The last file has two links, rows 100 and 101, and the later
+			// owner is stored first.
+			last, beforeLast := save(100, "task-b"), save(100, "task-a")
+			keys := []string{}
+			for n := 1; n < 100; n++ {
+				keys = append(keys, save(n, "task-a"))
+			}
+			return append(keys, beforeLast, last)
+		},
+	})
+
+	st := &historyArtifactStore{Store: store.NewMemory()}
+	server := NewServer(st)
+	server.Workspace, server.BearerToken = "demo", "token"
+	requireCorpusPageAnswer(t, "no file", corpusPageGet(server, "/v1/artifacts", "", "token"), nil,
+		corpusArrayPageAnswer{status: http.StatusOK, body: "[]\n", paging: []string{"0", "100", "0"}})
+	requireHistoryPageFailure(t, "failed page", func(failure error) *httptest.ResponseRecorder {
+		st.failure = failure
+		return corpusPageGet(server, "/v1/artifacts", "", "token")
+	})
 }

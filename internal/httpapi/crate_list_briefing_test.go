@@ -10,9 +10,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
-	"log"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
@@ -203,21 +202,19 @@ func TestCrateListRouteServesBriefingHeadline(t *testing.T) {
 // generic 500, logs the cause redacted with the request ID, and serves no
 // partial list. Nothing is written, so nothing is lost (DEC-105(1)).
 func TestCrateListRouteBriefingReadFailure(t *testing.T) {
-	const secret = "hunter2hunter2hunter2hunter2"
 	h := newCrateBriefingHarness(t)
 	before := h.recorded(t)
-	h.server.Store = &crateListSpyStore{crateBackend: h.store.(crateBackend), listErr: errors.New("driver refused the crate list password=" + secret)}
-	var captured bytes.Buffer
-	previous := log.Writer()
-	log.SetOutput(&captured)
-	t.Cleanup(func() { log.SetOutput(previous) })
-	status, raw := h.do(t, h.viewer, http.MethodGet, "/v1/crates", nil)
-	log.SetOutput(previous)
-	if status != http.StatusInternalServerError || string(raw) != "internal server error\n" {
-		t.Fatalf("status=%d body=%q, want the generic 500", status, raw)
+	spy := &crateListSpyStore{crateBackend: h.store.(crateBackend)}
+	h.server.Store = spy
+	if response := h.historyCrateGet(h.viewer, ""); response.Code != http.StatusOK || response.Header().Get("X-Conveyor-Total") != "1" || spy.listCalls != 1 {
+		t.Fatalf("control: status=%d total=%q reads=%d, want one row read once", response.Code, response.Header().Get("X-Conveyor-Total"), spy.listCalls)
 	}
-	if strings.Contains(captured.String(), secret) || !strings.Contains(captured.String(), "driver refused the crate list") {
-		t.Fatalf("log %q, want the cause redacted", captured.String())
+	requireHistoryPageFailure(t, "failed list", func(failure error) *httptest.ResponseRecorder {
+		spy.listErr = failure
+		return h.historyCrateGet(h.viewer, "")
+	})
+	if spy.listCalls != 2 {
+		t.Fatalf("list projection calls=%d, want one per list request", spy.listCalls)
 	}
 	h.server.Store = h.store
 	if after := h.recorded(t); after != before {
