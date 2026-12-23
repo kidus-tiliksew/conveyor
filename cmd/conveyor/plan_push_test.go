@@ -758,7 +758,7 @@ func TestPlanPushLayersInOrder(t *testing.T) {
 	if want := []string{"id", "title", "category", "content"}; !reflect.DeepEqual(planSortedKeys(design.Body), planSorted(want)) {
 		t.Fatalf("system design body keys = %v", planSortedKeys(design.Body))
 	}
-	if content := design.Body["content"].(string); !strings.Contains(content, "under DEC-81.") || strings.Contains(content, "draft:") {
+	if content := design.Body["content"].(string); !strings.Contains(content, "Links: req-demo REQ-1, DEC-81.") || strings.Contains(content, "draft:") {
 		t.Fatalf("system design content = %q", content)
 	}
 	expectPlanRefusal(t, f, root, PlanLayerTasks, "feature-demo: AC-3.8:", "feature-demo v1 is pending")
@@ -1831,7 +1831,7 @@ func TestPushDesignIntentContent(t *testing.T) {
 		f.designs[itemID].versions[0].Content = content
 	}
 
-	unequal := strings.Replace(sent, "Implements req-demo REQ-1", "Leaves out req-demo REQ-1", 1)
+	unequal := strings.Replace(sent, "Keeps drafts local.", "Sends drafts away.", 1)
 	if core.NormalizeSystemDesignContent(unequal) == core.NormalizeSystemDesignContent(sent) {
 		t.Fatalf("unequal content normalizes to the sent content:\n%s", sent)
 	}
@@ -2290,7 +2290,7 @@ func TestPushDesignPendingCitation(t *testing.T) {
 				}
 				for _, post := range f.postsTo("/v1/system-designs") {
 					content, _ := post.Body["content"].(string)
-					if !strings.Contains(content, "under "+serverIDs[cited]+".") {
+					if !strings.Contains(content, "Links: req-demo REQ-1, "+serverIDs[cited]+".") {
 						t.Errorf("posted design does not cite %s:\n%s", serverIDs[cited], content)
 					}
 				}
@@ -2390,6 +2390,27 @@ func TestPlanPushConfirmCrashRerunAdoption(t *testing.T) {
 	expectPlanLine(t, decOut, "confirmed draft:dec/use-cli:")
 	if len(f.confirmCalls) != 2 {
 		t.Fatalf("expected 2 confirm calls, got %v", f.confirmCalls)
+	}
+}
+
+func TestPlanPushShortDocWarningNonBlocking(t *testing.T) {
+	f := newPlanFakeFactory(t)
+	root := newPlanFixture(t)
+	design := "---\nmode: create\ntitle: Demo design\ncategory: Feature design\n---\n# Demo design\n\n" +
+		"Follows REQ-1 directly in prose.\n\n" +
+		"Links: req-demo REQ-1, draft:dec/use-cli.\n\n" +
+		"```conveyor:governs\n- repo: elsewhere\n  paths:\n    - src/**\n```\n"
+	writePlanFile(t, root, "system-designs/feature-demo.md", design)
+	approveAllPlanItems(t, root)
+
+	out := mustPushPlan(t, root, PlanLayerRequirements)
+	expectPlanLine(t, out, "warning: feature-demo: short-docs: inline citation(s) outside Links: REQ-1")
+	if record := planPushRecord(t, root, "req-demo"); record.Phase != PlanPushPosted {
+		t.Fatalf("expected requirement pushed despite short-docs warning, got %+v", record)
+	}
+	f.confirmAll()
+	if f.postCount() == 0 {
+		t.Fatal("expected push to post requirement despite short-docs warning")
 	}
 }
 

@@ -26,7 +26,7 @@ import (
 const (
 	planFixtureRequirement = "---\nmode: create\n---\n# Demo capability\n\nThe demo capability keeps drafts local.\n\n```conveyor:requirements\n- id: REQ-1\n  statement: The CLI shall check drafts.\n  acceptance_criteria:\n    - id: AC-1.1\n      statement: When a draft is checked, the CLI shall print failures.\n```\n"
 	planFixtureDecision    = "statement: Check drafts in the CLI, as req-demo REQ-1 requires.\ncontext: req-demo AC-1.1 needs an offline check.\nalternatives_rejected: A server-side check was rejected.\n"
-	planFixtureDesign      = "---\nmode: create\ntitle: Demo design\ncategory: Feature design\n---\n# Demo design\n\nImplements req-demo REQ-1 under draft:dec/use-cli.\n\n```conveyor:governs\n- repo: elsewhere\n  paths:\n    - src/**\n```\n"
+	planFixtureDesign      = "---\nmode: create\ntitle: Demo design\ncategory: Feature design\n---\n# Demo design\n\nKeeps drafts local.\n\nLinks: req-demo REQ-1, draft:dec/use-cli.\n\n```conveyor:governs\n- repo: elsewhere\n  paths:\n    - src/**\n```\n"
 	planFixtureBuildTask   = "---\nrepo: conveyor\nrequirement_ids: [req-demo]\nsystem_design_ids: [feature-demo]\n---\nImplement req-demo AC-1.1 as feature-demo describes, following draft:dec/use-cli.\n"
 	planFixtureDocsTask    = "---\nrepo: conveyor\ndepends_on: [draft:task/build]\n---\nDocument the check after draft:task/build.\n"
 )
@@ -747,5 +747,270 @@ func TestPlanCommandRegistration(t *testing.T) {
 	}
 	if strings.Join(names, ",") != "approve,check,drop,push,status" {
 		t.Fatalf("plan subcommands = %q", names)
+	}
+}
+
+func TestShortDocExcludedDetailWarnings(t *testing.T) {
+	t.Run("positive warnings for API list, schema, constant, and implementation step", func(t *testing.T) {
+		_, draft := newPlanRepo(t, true)
+		design := "---\nmode: create\ntitle: Demo design\ncategory: Feature design\n---\n# Demo design\n\n" +
+			"- GET /v1/tasks\n- POST /v1/tasks\n\n" +
+			"CREATE TABLE tasks (id TEXT PRIMARY KEY);\n\n" +
+			"MAX_RETRY_COUNT = 5\n\n" +
+			"Edit cmd/conveyor/plan_check.go to wire the helper.\n\n" +
+			"Links: req-demo REQ-1, draft:dec/use-cli.\n\n" +
+			"```conveyor:governs\n- repo: elsewhere\n  paths:\n    - src/**\n```\n"
+		writePlanFile(t, draft, "system-designs/feature-demo.md", design)
+		out, err := runPlanCommand(t, "check", draft)
+		if err != nil {
+			t.Fatalf("excluded-detail warnings failed check: %v\n%s", err, out)
+		}
+		for _, want := range []string{
+			"warning: feature-demo: short-docs: possible excluded detail: API endpoint or RPC list",
+			"warning: feature-demo: short-docs: possible excluded detail: table or column schema",
+			"warning: feature-demo: short-docs: possible excluded detail: code-level constant or threshold",
+			"warning: feature-demo: short-docs: possible excluded detail: implementation step citing source files",
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("missing warning %q in:\n%s", want, out)
+			}
+		}
+	})
+
+	t.Run("negative case ignores fenced code blocks and ordinary prose", func(t *testing.T) {
+		_, draft := newPlanRepo(t, true)
+		design := "---\nmode: create\ntitle: Demo design\ncategory: Feature design\n---\n# Demo design\n\n" +
+			"HTTP requests stay offline. Only one endpoint GET /v1/health is mentioned in prose.\n\n" +
+			"```sql\nCREATE TABLE ignored (id TEXT PRIMARY KEY);\nMAX_RETRY_COUNT = 9\n```\n\n" +
+			"```text\nGET /v1/a\nPOST /v1/b\nEdit cmd/conveyor/main.go to do work.\n```\n\n" +
+			"Links: req-demo REQ-1, draft:dec/use-cli.\n\n" +
+			"```conveyor:governs\n- repo: elsewhere\n  paths:\n    - src/**\n```\n"
+		writePlanFile(t, draft, "system-designs/feature-demo.md", design)
+		out, err := runPlanCommand(t, "check", draft)
+		if err != nil {
+			t.Fatalf("negative case failed: %v\n%s", err, out)
+		}
+		if strings.Contains(out, "short-docs") {
+			t.Fatalf("unexpected short-docs warning:\n%s", out)
+		}
+	})
+}
+
+func TestShortDocDesignProse(t *testing.T) {
+	const (
+		apiList   = "possible excluded detail: API endpoint or RPC list"
+		constant  = "possible excluded detail: code-level constant or threshold"
+		implStep  = "possible excluded detail: implementation step"
+		citations = "inline citation(s) outside Links: "
+	)
+	for _, tc := range []struct {
+		name, prose, want string
+	}{
+		{"heading after the Links section", "## Links\n\n- req-demo REQ-1, AC-1.1.\n\n## Rules under DEC-42\n\nKeeps drafts local.", citations + "DEC-42\n"},
+		{"headings inside the Links section", "## Links\n\n### Decisions such as DEC-42\n\n- req-demo REQ-1.", ""},
+		{"limit assignment", "The client uses retry_limit = 5.", constant},
+		{"camel case limit assignment", "The client uses `retryLimit := 5`.", constant},
+		{"threshold literal", "threshold: 250ms", constant},
+		{"number in ordinary prose", "The retry limit is 5 attempts, and 3 people can wait.", ""},
+		{"numbered routes", "1. GET /tasks\n2. POST /tasks", apiList},
+		{"numbered routes with parentheses", "1) GET /tasks\n2) POST /tasks", apiList},
+		{"single numbered route", "1. GET /tasks\n2. Show the answer.", ""},
+		{"fenced numbered routes", "```text\n1. GET /tasks\n2. POST /tasks\n```", ""},
+		{"indented marker does not close a fence", "```text\n    ```\nMAX_RETRY_COUNT = 9\n```\n\nKeeps drafts local.", ""},
+		{"prose after the real closing fence", "```text\n    ```\n```\n\nMAX_RETRY_COUNT = 9", constant},
+		{"function edit instruction", "Edit CheckPlanDraft() to add the check.", implStep},
+		{"function named without an edit", "The check runs in CheckPlanDraft() before each push.", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, draft := newPlanRepo(t, true)
+			writePlanFile(t, draft, "system-designs/feature-demo.md",
+				"---\nmode: create\ntitle: Demo design\ncategory: Feature design\n---\n# Demo design\n\n"+tc.prose+"\n\n"+
+					"Links: req-demo REQ-1, draft:dec/use-cli.\n\n"+
+					"```conveyor:governs\n- repo: elsewhere\n  paths:\n    - src/**\n```\n")
+			out, err := runPlanCommand(t, "check", draft)
+			if err != nil {
+				t.Fatalf("warning failed the check: %v\n%s", err, out)
+			}
+			got := strings.Count(out, "short-docs:")
+			if tc.want == "" && got != 0 {
+				t.Errorf("unexpected short-docs warning:\n%s", out)
+			}
+			if tc.want != "" && (got != 1 || !strings.Contains(out, "warning: feature-demo: short-docs: "+tc.want)) {
+				t.Errorf("want only the warning %q in:\n%s", tc.want, out)
+			}
+		})
+	}
+}
+
+func TestShortDocStructuralCeilings(t *testing.T) {
+	t.Run("requirement prose bullet ceiling", func(t *testing.T) {
+		_, draft := newPlanRepo(t, true)
+		var b strings.Builder
+		b.WriteString("---\nmode: create\n---\n# Demo capability\n\n")
+		for i := 1; i <= 11; i++ {
+			b.WriteString("- Bullet item.\n")
+		}
+		b.WriteString("\n```conveyor:requirements\n- id: REQ-1\n  statement: The CLI shall check drafts.\n  acceptance_criteria:\n    - id: AC-1.1\n      statement: When a draft is checked, the CLI shall print failures.\n```\n")
+		writePlanFile(t, draft, "requirements/req-demo.md", b.String())
+		out, err := runPlanCommand(t, "check", draft)
+		if err != nil {
+			t.Fatalf("bullet ceiling failed check: %v\n%s", err, out)
+		}
+		if !strings.Contains(out, "warning: req-demo: short-docs: requirement prose has 11 bullet items; the limit is 10") {
+			t.Fatalf("missing bullet warning:\n%s", out)
+		}
+	})
+
+	t.Run("decision bullet ceiling complements numbered rule check", func(t *testing.T) {
+		_, draft := newPlanRepo(t, true)
+		dec := "statement: |\n  Check drafts in the CLI, as req-demo REQ-1 requires.\n" +
+			"  - Rule one.\n  - Rule two.\n  - Rule three.\n  - Rule four.\n  - Rule five.\n  - Rule six.\n" +
+			"context: req-demo AC-1.1 needs an offline check.\n" +
+			"alternatives_rejected: A server-side check was rejected.\n"
+		writePlanFile(t, draft, "decisions/use-cli.yaml", dec)
+		out, err := runPlanCommand(t, "check", draft)
+		if err != nil {
+			t.Fatalf("decision bullet ceiling failed check: %v\n%s", err, out)
+		}
+		if !strings.Contains(out, "warning: draft:dec/use-cli: short-docs: decision statement has 6 list items") {
+			t.Fatalf("missing decision bullet warning:\n%s", out)
+		}
+	})
+
+	t.Run("preserves sentence-length warning verbatim", func(t *testing.T) {
+		_, draft := newPlanRepo(t, true)
+		longSentence := strings.Repeat("word ", 27) + "end."
+		dec := "statement: Check drafts in the CLI, as req-demo REQ-1 requires.\n" +
+			"context: req-demo AC-1.1 needs an offline check. " + longSentence + "\n" +
+			"alternatives_rejected: A server-side check was rejected.\n"
+		writePlanFile(t, draft, "decisions/use-cli.yaml", dec)
+		out, err := runPlanCommand(t, "check", draft)
+		if err != nil {
+			t.Fatalf("sentence warning failed check: %v\n%s", err, out)
+		}
+		if !strings.Contains(out, "warning: draft:dec/use-cli: size: 1 sentence is longer than 25 words. The longest has 28.") {
+			t.Fatalf("missing preserved sentence warning:\n%s", out)
+		}
+	})
+}
+
+func TestShortDocStrayCitations(t *testing.T) {
+	t.Run("warns on inline REQ, AC, and DEC outside Links", func(t *testing.T) {
+		_, draft := newPlanRepo(t, true)
+		design := "---\nmode: create\ntitle: Demo design\ncategory: Feature design\n---\n# Demo design\n\n" +
+			"Follows REQ-1 and AC-1.1 under DEC-42.\n\n" +
+			"Links: req-demo REQ-1, draft:dec/use-cli.\n\n" +
+			"```conveyor:governs\n- repo: elsewhere\n  paths:\n    - src/**\n```\n"
+		writePlanFile(t, draft, "system-designs/feature-demo.md", design)
+		out, err := runPlanCommand(t, "check", draft)
+		if err != nil {
+			t.Fatalf("stray citation failed check: %v\n%s", err, out)
+		}
+		if !strings.Contains(out, "warning: feature-demo: short-docs: inline citation(s) outside Links: AC-1.1, DEC-42, REQ-1") {
+			t.Fatalf("missing stray citation warning:\n%s", out)
+		}
+	})
+
+	t.Run("allows citations inside Links section and fenced blocks", func(t *testing.T) {
+		_, draft := newPlanRepo(t, true)
+		design := "---\nmode: create\ntitle: Demo design\ncategory: Feature design\n---\n# Demo design\n\n" +
+			"Keeps drafts local.\n\n" +
+			"```text\nExample: REQ-9 AC-9.1 DEC-99\n```\n\n" +
+			"## Links\n\n- req-demo REQ-1, AC-1.1, DEC-42, draft:dec/use-cli.\n\n" +
+			"```conveyor:governs\n- repo: elsewhere\n  paths:\n    - src/**\n```\n"
+		writePlanFile(t, draft, "system-designs/feature-demo.md", design)
+		out, err := runPlanCommand(t, "check", draft)
+		if err != nil {
+			t.Fatalf("Links section failed check: %v\n%s", err, out)
+		}
+		if strings.Contains(out, "inline citation(s) outside Links") {
+			t.Fatalf("unexpected stray citation warning:\n%s", out)
+		}
+	})
+}
+
+func TestShortDocKitPins(t *testing.T) {
+	const validManifest = `schema_version: 1
+kits:
+  - id: demo-kit
+    name: Demo kit
+    version: "1.0.0"
+    path: kits/demo
+    governing_pins:
+      requirements:
+        - document_id: req-demo
+          version: 1
+      system_designs: []
+    exercises:
+      - id: ex-check
+        stages: [verify]
+        kind: script
+        argv: ["echo", "ok"]
+        cwd: .
+        timeout_seconds: 10
+        prerequisites: []
+        permissions: []
+        inputs: []
+        required_assertions: [ok]
+        retry_policy: safe_to_replay
+        safety_basis: read-only check
+        operations: []
+        evidence_outputs: []
+        supports:
+          - document_id: req-demo
+            version: 1
+            acceptance_criterion_id: AC-1.1
+          - document_id: req-demo
+            version: 1
+            acceptance_criterion_id: AC-1.2
+`
+	t.Run("warns when draft requirement drops kit-pinned AC", func(t *testing.T) {
+		repo, draft := newPlanRepo(t, true)
+		writePlanFile(t, repo, ".conveyor/kits/manifest.yaml", validManifest)
+		out, err := runPlanCommand(t, "check", draft)
+		if err != nil {
+			t.Fatalf("dropped kit-pinned AC failed check: %v\n%s", err, out)
+		}
+		if !strings.Contains(out, "warning: req-demo: short-docs: drops kit-pinned acceptance criterion AC-1.2 (pinned by kit: demo-kit)") {
+			t.Fatalf("missing dropped AC warning:\n%s", out)
+		}
+		if strings.Contains(out, "drops kit-pinned acceptance criterion AC-1.1") {
+			t.Fatalf("present AC-1.1 should not warn:\n%s", out)
+		}
+	})
+
+	t.Run("skips silently when manifest is missing", func(t *testing.T) {
+		_, draft := newPlanRepo(t, true)
+		out, err := runPlanCommand(t, "check", draft)
+		if err != nil || strings.Contains(out, "short-docs") {
+			t.Fatalf("missing manifest: err=%v out=%q", err, out)
+		}
+	})
+
+	t.Run("warns once without failing when manifest is malformed", func(t *testing.T) {
+		repo, draft := newPlanRepo(t, true)
+		writePlanFile(t, repo, ".conveyor/kits/manifest.yaml", "schema_version: [not-valid\n")
+		out, err := runPlanCommand(t, "check", draft)
+		if err != nil {
+			t.Fatalf("malformed manifest failed check: %v\n%s", err, out)
+		}
+		if !strings.Contains(out, "warning: draft: short-docs: cannot parse .conveyor/kits/manifest.yaml") {
+			t.Fatalf("missing malformed manifest warning:\n%s", out)
+		}
+	})
+}
+
+func TestShortDocTaskLength(t *testing.T) {
+	_, draft := newPlanRepo(t, true)
+	body := "---\nrepo: conveyor\nrequirement_ids: [req-demo]\nsystem_design_ids: [feature-demo]\n---\n" +
+		"Implement req-demo AC-1.1 as feature-demo describes, following draft:dec/use-cli. " +
+		strings.Repeat("Short task detail stays readable. ", 82) + "\n"
+	writePlanFile(t, draft, "tasks/build.md", body)
+	out, err := runPlanCommand(t, "check", draft)
+	if err != nil {
+		t.Fatalf("overlong task failed check: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "warning: draft:task/build: short-docs: task description has ") || !strings.Contains(out, "; the limit is 400") {
+		t.Fatalf("missing task length warning:\n%s", out)
 	}
 }
