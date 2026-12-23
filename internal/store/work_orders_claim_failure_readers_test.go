@@ -46,8 +46,8 @@ func claimFailureReads(fset *token.FileSet, file *ast.File, backend bool) []toke
 
 // TestClaimRulesFailureReaders keeps the claim-failure record a display
 // value: production code reads it only for the next-action statement, so no
-// claim, retry, or recovery decision can depend on it (component-work-orders,
-// Claim admission). It reads files behind build tags too.
+// claim, retry, or recovery decision can depend on it (component-work-orders).
+// It reads files behind build tags too.
 func TestClaimRulesFailureReaders(t *testing.T) {
 	root := filepath.Clean("..")
 	backends := []string{"store", "store/postgres", "store/singlestore"}

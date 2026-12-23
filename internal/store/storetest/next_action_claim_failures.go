@@ -142,7 +142,7 @@ func runClaimFailureStall(t *testing.T, x Fixture, claimService ClaimServiceFunc
 // runClaimRulesFailureHistory records two failed claims of one order and
 // proves that the record decides nothing: the order keeps its claimable flag,
 // retry time, suppression, and retry count, and the next claim is admitted
-// with the lease it asks for (component-work-orders, Claim admission).
+// with the lease it asks for (component-work-orders).
 func runClaimRulesFailureHistory(t *testing.T, x Fixture, claimService ClaimServiceFunc) {
 	st, ctx := x.Backend, x.Context
 	order := newAggregateOrder(t, x)

@@ -138,8 +138,7 @@ func TestClaimRulesRefreshAttempt(t *testing.T) {
 }
 
 // TestClaimRulesAwaitStages refuses await_review to a session that holds an
-// order of any other stage, and changes nothing (component-work-orders,
-// await_review).
+// order of any other stage, and changes nothing (component-work-orders).
 func TestClaimRulesAwaitStages(t *testing.T) {
 	f := newAwaitFixture(t, "claim-rules-await")
 	for _, stage := range []core.Stage{core.StageSpec, core.StageVerify, core.StageReview, core.StageRisk} {

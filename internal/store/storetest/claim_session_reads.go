@@ -629,8 +629,13 @@ func RunRenewalReads(t *testing.T, x Fixture, scale ClaimSessionScale, renew Ren
 	checkpoint := claimSessionOrder(t, x, "checkpoint-"+suffix, time.Hour)
 	_, err = ReleaseWorkerClaim(ctx, st, checkpoint.ID, "", core.WorkOrderRelease{SessionID: checkpoint.SessionID, Reason: core.WorkOrderReleaseReasonOperatorCheckpointReached, Cause: core.WorkOrderReleaseCauseOperatorAction, Outcome: core.WorkOrderOutcomeReleased})
 	requireOK(t, err)
-	revisionFixture := newPlanRevisionFixture(t, st, ctx, core.StageImplement, true, false)
-	revision, err := ClaimWorkOrder(ctx, st, revisionFixture.order.ID, core.WorkOrderClaim{ClaimantID: claimant, SessionID: "plan-revision-" + suffix, ClientToken: "plan-revision-" + suffix, Lease: time.Hour, ExecutionTimeout: 2 * time.Hour})
+	// newPlanRevisionFixture files its task in a repository that this
+	// workspace does not hold, so the approved plan is built here.
+	planned := lifecycleRulesTask(t, x, func(task *core.Task) { task.PlanState = core.PlanAwaitingApproval })
+	plan, err := st.CreateSpecVersion(ctx, core.SpecVersion{TaskID: planned.ID, Content: "approved plan", Acceptance: core.JSONPayload([]any{}), Decomposition: core.JSONPayload([]any{}), CreatedAt: planned.CreatedAt})
+	requireOK(t, err)
+	requireOK(t, st.ApproveSpecVersion(ctx, planned.ID, plan.Version))
+	revision, err := ClaimWorkOrder(ctx, st, seedQueuedTaskOrder(t, x, planned, planned.CreatedAt, planned.CreatedAt).ID, core.WorkOrderClaim{ClaimantID: claimant, SessionID: "plan-revision-" + suffix, ClientToken: "plan-revision-" + suffix, Lease: time.Hour, ExecutionTimeout: 2 * time.Hour})
 	requireOK(t, err)
 	_, err = requestPlanRevision(ctx, st, revision.TaskID, revision.ID, "", revision.SessionID, "the approved plan contradicts the code")
 	requireOK(t, err)

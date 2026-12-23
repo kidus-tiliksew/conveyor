@@ -36,7 +36,7 @@ func DecodeClaimRuleHarness(t *testing.T, raw []byte) *core.HarnessSnapshot {
 
 // runWorkOrderClaimRules proves on every backend who may claim a work order,
 // what a claim and a release write, and which execution pins each act keeps
-// (component-work-orders rules 1 to 4 and 9). Every refusal is compared with
+// (component-work-orders rules 1 to 4). Every refusal is compared with
 // the whole stored task before it, and every case also shows an admitted act.
 func runWorkOrderClaimRules(t *testing.T, x Fixture) {
 	if x.ClaimIdentities == nil || x.SeedClaimRulePins == nil || x.StoredClaimRulePins == nil {
@@ -305,8 +305,7 @@ func claimRulesPreemptLive(t *testing.T, x Fixture, claimed core.WorkOrder) {
 }
 
 // claimRulesStart claims a queued task's first implement order: the claim
-// starts the job, then the task, with one event (component-work-orders, Claim
-// admission). The release and the derived claimable flag reuse the order.
+// starts the job, then the task, with one event (component-work-orders). The release and the derived claimable flag reuse the order.
 func claimRulesStart(t *testing.T, x Fixture) {
 	st, ctx := x.Backend, x.Context
 	task := lifecycleRulesTask(t, x, func(task *core.Task) { task.State = core.TaskQueued })
@@ -781,7 +780,7 @@ func claimRulesRequirePins(t *testing.T, x Fixture, what string, order core.Work
 
 // claimRulesPins proves which acts keep the four execution pins of an order
 // and which clear them. It judges every act by the stored pins, never by an
-// event name (component-work-orders rule 9).
+// event name (component-work-orders).
 func claimRulesPins(t *testing.T, x Fixture, revision claimRulesRevision) {
 	st, ctx := x.Backend, x.Context
 	pinned, cleared := claimRulesPinned(), ClaimRulePins{}
