@@ -478,11 +478,14 @@ func TestTriageReadProofNames(t *testing.T) {
 	designRead := func(id string) triageEvidence {
 		return triageEvidence{reads: []inprocess.DocumentRead{{Kind: store.TaskContextKindSystemDesign, ID: id}}}
 	}
-	for _, row := range []struct {
+	type nameRow struct {
 		name, text string
 		evidence   triageEvidence
 		want       []string
-	}{
+		// refusal is how the error names the document, checked when set.
+		refusal string
+	}
+	rows := []nameRow{
 		{name: "plain", text: "Follow req-a here", want: []string{"req-a"}},
 		{name: "read", text: "Follow req-a here", evidence: requirementRead("req-a")},
 		{name: "rendered", text: "Follow req-a here", evidence: triageEvidence{promptRequirements: []string{"req-a"}}},
@@ -508,18 +511,38 @@ func TestTriageReadProofNames(t *testing.T) {
 		{name: "superseded", text: "req-superseded", evidence: requirementRead("req-a"), want: []string{"req-superseded"}},
 		{name: "pending", text: "req-pending, design-pending", want: []string{"design-pending", "req-pending"}},
 		{name: "foreign or unknown", text: "req-foreign, req-nowhere"},
-		{name: "shared ID unread", text: "shared-id", want: []string{"shared-id"}},
-		{name: "shared ID, requirement read", text: "shared-id", evidence: requirementRead("shared-id")},
-		{name: "shared ID, requirement rendered", text: "shared-id", evidence: triageEvidence{promptRequirements: []string{"shared-id"}}},
-		{name: "shared ID, design read", text: "shared-id", evidence: designRead("shared-id")},
-	} {
+	}
+	// The wording never picks one of two documents that share an ID.
+	shared := []string{"shared-id"}
+	rendered, both := triageEvidence{promptRequirements: shared}, requirementRead("shared-id")
+	both.reads = append(both.reads, designRead("shared-id").reads...)
+	renderedAndRead := designRead("shared-id")
+	renderedAndRead.promptRequirements = shared
+	for _, text := range []string{"Follow shared-id", "Follow the system design shared-id", "Follow the requirement shared-id"} {
+		rows = append(rows,
+			nameRow{name: text + ", unread", text: text, want: shared, refusal: `"shared-id" (the requirement and the system design). Read each`},
+			nameRow{name: text + ", requirement read", text: text, evidence: requirementRead("shared-id"), want: shared, refusal: `"shared-id" (the system design). Read each`},
+			nameRow{name: text + ", requirement rendered", text: text, evidence: rendered, want: shared, refusal: `"shared-id" (the system design). Read each`},
+			nameRow{name: text + ", design read", text: text, evidence: designRead("shared-id"), want: shared, refusal: `"shared-id" (the requirement). Read each`},
+			nameRow{name: text + ", both read", text: text, evidence: both},
+			nameRow{name: text + ", requirement rendered and design read", text: text, evidence: renderedAndRead},
+		)
+	}
+	for _, row := range rows {
 		for field, verdict := range fields {
 			unread, err := p.d.unreadTriageCitations(p.ctx, p.task, verdict(row.text), row.evidence)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !slices.Equal(unread, row.want) {
-				t.Errorf("%s in %s: unread=%q, want %q", row.name, field, unread, row.want)
+			var ids []string
+			for _, citation := range unread {
+				ids = append(ids, citation.id)
+			}
+			if !slices.Equal(ids, row.want) {
+				t.Errorf("%s in %s: unread=%q, want %q", row.name, field, ids, row.want)
+			}
+			if refusal := unreadCitationError(unread).Error(); !strings.Contains(refusal, row.refusal) {
+				t.Errorf("%s in %s: refusal=%q, want it to name %s", row.name, field, refusal, row.refusal)
 			}
 		}
 	}
@@ -595,7 +618,7 @@ func TestTriageReadProofKept(t *testing.T) {
 	})
 	t.Run("same ID, other kind", func(t *testing.T) {
 		p := newTriageReadProof(t, nil, readA, triageReadProofVerdict(pipeline.Triage{
-			Class: "feature", Summary: "Follow design-a.", RequirementProposals: triageReadProofProposals("design-a"), SystemDesignProposals: triageReadProofProposals("design-a"),
+			Class: "feature", Summary: "Follow the design.", RequirementProposals: triageReadProofProposals("design-a"), SystemDesignProposals: triageReadProofProposals("design-a"),
 		}))
 		p.requirement(t, "design-a")
 		p.design(t, "design-a")

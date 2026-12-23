@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"regexp"
 	"slices"
 	"strconv"
@@ -280,12 +281,21 @@ func (e triageEvidence) keepReadProposals(result pipeline.Triage) (pipeline.Tria
 	return result, sortedTriageIDs(dropped)
 }
 
+// unreadCitation is a document ID that the verdict names without evidence.
+// kinds is set only for an ID that a requirement and a design share, and holds
+// the kinds that lack evidence.
+type unreadCitation struct {
+	id    string
+	kinds []string
+}
+
 // unreadTriageCitations returns the workspace documents that the verdict's
-// summary or brief names and that the model did not see. Archived and
-// unconfirmed documents count, since naming one still claims a source. Prose
-// states no kind, so evidence for either kind satisfies an ID both share
-// (req-intake-and-triage REQ-6; component-triage rule 10).
-func (d *Dispatcher) unreadTriageCitations(ctx context.Context, task core.Task, result pipeline.Triage, evidence triageEvidence) ([]string, error) {
+// summary or brief names and that the model did not see, in ID order. Archived
+// and unconfirmed documents count, since naming one still claims a source.
+// Prose does not reliably state a kind, so an ID that a requirement and a
+// design share needs evidence for both (req-intake-and-triage REQ-6;
+// component-triage rule 10).
+func (d *Dispatcher) unreadTriageCitations(ctx context.Context, task core.Task, result pipeline.Triage, evidence triageEvidence) ([]unreadCitation, error) {
 	if evidence.neutral {
 		return nil, nil
 	}
@@ -298,34 +308,51 @@ func (d *Dispatcher) unreadTriageCitations(ctx context.Context, task core.Task, 
 	if err != nil {
 		return nil, fmt.Errorf("list system designs to check triage citations: %w", err)
 	}
-	ids := make([]string, 0, len(requirements)+len(designs))
+	kinds := make(map[string][]string, len(requirements)+len(designs))
 	for _, requirement := range requirements {
-		ids = append(ids, requirement.ID)
+		kinds[requirement.ID] = append(kinds[requirement.ID], store.TaskContextKindRequirement)
 	}
 	for _, design := range designs {
-		ids = append(ids, design.ID)
+		kinds[design.ID] = append(kinds[design.ID], store.TaskContextKindSystemDesign)
 	}
+	ids := slices.Collect(maps.Keys(kinds))
 	fields := []string{result.Summary}
 	fields = append(fields, result.Brief.Questions...)
 	fields = append(fields, result.Brief.AffectedAreas...)
 	fields = append(fields, result.Brief.Risks...)
-	var unread []string
+	var named []string
 	for _, field := range fields {
-		for _, id := range namedDocumentIDs(field, ids) {
-			if !evidence.has(store.TaskContextKindRequirement, id) && !evidence.has(store.TaskContextKindSystemDesign, id) {
-				unread = append(unread, id)
+		named = append(named, namedDocumentIDs(field, ids)...)
+	}
+	var unread []unreadCitation
+	for _, id := range sortedTriageIDs(named) {
+		var missing []string
+		for _, kind := range kinds[id] {
+			if !evidence.has(kind, id) {
+				missing = append(missing, kind)
 			}
 		}
+		if len(missing) == 0 {
+			continue
+		}
+		if len(kinds[id]) == 1 {
+			missing = nil
+		}
+		unread = append(unread, unreadCitation{id: id, kinds: missing})
 	}
-	return sortedTriageIDs(unread), nil
+	return unread, nil
 }
 
-func unreadCitationError(ids []string) error {
-	quoted := make([]string, 0, len(ids))
-	for _, id := range ids {
-		quoted = append(quoted, strconv.Quote(id))
+func unreadCitationError(citations []unreadCitation) error {
+	names := make([]string, 0, len(citations))
+	for _, citation := range citations {
+		name := strconv.Quote(citation.id)
+		if len(citation.kinds) > 0 {
+			name += " (the " + strings.ReplaceAll(strings.Join(citation.kinds, " and the "), "_", " ") + ")"
+		}
+		names = append(names, name)
 	}
-	return fmt.Errorf("the triage summary or brief names documents that this run did not read: %s. Read each document with %s or %s, or leave it out of the brief and proposals.", strings.Join(quoted, ", "), corpus.ReadRequirement, corpus.ReadSystemDesign)
+	return fmt.Errorf("the triage summary or brief names documents that this run did not read: %s. Read each document with %s or %s, or leave it out of the brief and proposals.", strings.Join(names, ", "), corpus.ReadRequirement, corpus.ReadSystemDesign)
 }
 
 var decisionIDPattern = regexp.MustCompile(`^DEC-[1-9][0-9]*$`)
