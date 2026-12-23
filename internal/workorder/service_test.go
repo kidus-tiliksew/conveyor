@@ -4789,10 +4789,9 @@ func TestUsageReportRedactsBeforeStorage(t *testing.T) {
 			if !reflect.DeepEqual(payload, wantPayload) {
 				t.Fatalf("event payload = %v, want %v", payload, wantPayload)
 			}
-			// A report without a secret reads the source once as well, which
-			// TestUsageReportSecretReadRefusal requires of its clean retry. Here
-			// only a duplicate read fails the clean row, so the row holds for any
-			// report path that stores clean text unchanged.
+			// The clean row fails here only on a second read, so that it tests
+			// nothing but unchanged storage. TestUsageReportSecretReadRefusal
+			// requires the one read of a report without a secret.
 			if reads > 1 || (reads == 0 && tc.removed.Total() > 0) {
 				t.Fatalf("the report read the secrets %d times, want once", reads)
 			}
