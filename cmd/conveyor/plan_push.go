@@ -259,6 +259,10 @@ func (p *planPusher) classify(ctx context.Context, entry *planPushEntry) error {
 		}
 		switch state.State {
 		case planProposalPending:
+			if planCategoryChanged(item, record) {
+				p.refuseCategoryChange(entry)
+				return nil
+			}
 			if item.Kind == PlanKindRequirement || item.Kind == PlanKindSystemDesign {
 				entry.PendingVersions = appendPendingVersions(record.PendingVersions, record.Version)
 				entry.Action = planActionPost
@@ -292,6 +296,18 @@ func (p *planPusher) classify(ctx context.Context, entry *planPushEntry) error {
 			// draft-local IDs they cite are resolved.
 			return nil
 		}
+		// An item that reached the server keeps the category it was created
+		// with; adopting or amending it would drop the edit.
+		if planCategoryChanged(item, record) {
+			_, found, err := p.api.requirement(ctx, item.ID)
+			if err != nil {
+				return err
+			}
+			if found {
+				p.refuseCategoryChange(entry)
+				return nil
+			}
+		}
 		// Compare with the content push would send: draft-local IDs
 		// resolved from earlier layers' records.
 		body, _ := p.sendBody(entry.Request)
@@ -311,6 +327,19 @@ func (p *planPusher) classify(ctx context.Context, entry *planPushEntry) error {
 		p.refuse(item.ID, planRuleLayout, "push record phase %q is neither %s nor %s", record.Phase, PlanPushIntent, PlanPushPosted)
 	}
 	return nil
+}
+
+// planCategoryChanged reports a created requirement whose draft category
+// differs from the one its recorded create carried.
+func planCategoryChanged(item PlanItem, record PlanPushRecord) bool {
+	return item.Kind == PlanKindRequirement && item.Mode == PlanModeCreate && item.Category != record.Category
+}
+
+// refuseCategoryChange stops the whole push: a version post carries content
+// only, so the new category would be lost.
+func (p *planPusher) refuseCategoryChange(entry *planPushEntry) {
+	entry.Action = planActionRefused
+	p.refuse(entry.Item.ID, "AC-3.13", "the category changed after push, and a new version cannot carry it; restore category %q in the draft, then change it with `conveyor category apply`", entry.Record.Category)
 }
 
 // taskIntakeKey reuses a recorded intent's key so the factory returns the
@@ -587,12 +616,16 @@ func (p *planPusher) saveRecord(itemID string, record PlanPushRecord) error {
 
 func (p *planPusher) intentRecord(entry *planPushEntry) PlanPushRecord {
 	now := p.opts.Now().UTC()
-	return PlanPushRecord{
+	record := PlanPushRecord{
 		Digest:          entry.Digest,
 		Phase:           PlanPushIntent,
 		IntentAt:        &now,
 		PendingVersions: append([]int(nil), entry.PendingVersions...),
 	}
+	if entry.Item.Kind == PlanKindRequirement {
+		record.Category = entry.Item.Category
+	}
+	return record
 }
 
 // adopt records a server ID found by read-back without posting (AC-3.6).

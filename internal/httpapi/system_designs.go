@@ -172,6 +172,36 @@ func (s *Server) getSystemDesign(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, systemDesignDetailWithSizeWarnings(view))
 }
 
+// setSystemDesignCategory changes only the category label. It answers with the
+// detail that GET returns, so the caller needs no second read.
+func (s *Server) setSystemDesignCategory(w http.ResponseWriter, r *http.Request) {
+	category, ok := readDocumentCategory(w, r)
+	if !ok {
+		return
+	}
+	item, changed, err := s.Store.SetSystemDesignCategory(r.Context(), chi.URLParam(r, "id"), category, store.ActorFromContext(r.Context()).ID)
+	if err != nil {
+		writeDocumentCategoryError(w, r, err)
+		return
+	}
+	var drift []monitor.Drift
+	if s.Monitor != nil {
+		if drift, err = s.Monitor.ListUnresolvedDrift(r.Context()); err != nil {
+			writeStoreFailure(w, r, err)
+			return
+		}
+	}
+	view, err := s.systemDesignView(r, item, drift)
+	if err != nil {
+		writeStoreFailure(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, struct {
+		systemDesignDetailView
+		Changed bool `json:"changed"`
+	}{systemDesignDetailWithSizeWarnings(view), changed})
+}
+
 // systemDesignDetailView is the GET /v1/system-designs/{id} response. Each
 // pending version carries the shared size measure's sentences, computed when
 // the request is served and never stored (req-short-documents REQ-3; DEC-188).

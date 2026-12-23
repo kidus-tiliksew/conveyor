@@ -37,6 +37,11 @@ func (s *Store) CreateRequirement(ctx context.Context, requirement core.Requirem
 	if err := store.NormalizeRequirementVersionDocument(&first); err != nil {
 		return core.Requirement{}, core.RequirementVersion{}, err
 	}
+	category, err := core.NormalizeDocumentCategory(requirement.Category, false)
+	if err != nil {
+		return core.Requirement{}, core.RequirementVersion{}, err
+	}
+	requirement.Category = category
 	now := time.Now().UTC()
 	requirement.Workspace = documentWorkspace(ctx)
 	// A new document is visibly pending: current_version stays NULL until an
@@ -79,8 +84,8 @@ func (s *Store) CreateRequirement(ctx context.Context, requirement core.Requirem
 		}
 
 		if _, err := documentExec(ctx, tx, `INSERT INTO requirements
-			(workspace_id,id,slug,title,current_version,statement_high_water_mark,created_at,updated_at)
-			VALUES (?,?,?,?,NULL,?,?,?)`, requirement.Workspace, requirement.ID, requirement.Slug, requirement.Title, requirement.StatementHighWaterMark, requirement.CreatedAt, requirement.UpdatedAt); err != nil {
+			(workspace_id,id,slug,title,category,current_version,statement_high_water_mark,created_at,updated_at)
+			VALUES (?,?,?,?,?,NULL,?,?,?)`, requirement.Workspace, requirement.ID, requirement.Slug, requirement.Title, requirement.Category, requirement.StatementHighWaterMark, requirement.CreatedAt, requirement.UpdatedAt); err != nil {
 			return err
 		}
 		if _, err := documentExec(ctx, tx, `INSERT INTO requirement_versions
@@ -1216,7 +1221,7 @@ func (s *Store) ListPlanningSessionEvents(ctx context.Context, sessionID string)
 	return out, rows.Err()
 }
 
-const requirementSelect = `SELECT workspace_id,id,slug,title,current_version,statement_high_water_mark,archived_at,archived_by,archive_reason,archive_note,superseded_by,created_at,updated_at FROM requirements`
+const requirementSelect = `SELECT workspace_id,id,slug,title,category,current_version,statement_high_water_mark,archived_at,archived_by,archive_reason,archive_note,superseded_by,created_at,updated_at FROM requirements`
 
 const requirementVersionSelect = `SELECT workspace_id,requirement_id,version,content,statements_json,origin,origin_session_id,origin_task_id,origin_drift_id,confirmed,confirmed_by,confirmed_at,retired,retired_by,retired_at,retired_by_version,created_at,derived_from,COALESCE(dismissal_note,'') FROM requirement_versions`
 
@@ -1230,7 +1235,7 @@ func scanRequirement(row documentScanner, id string) (core.Requirement, error) {
 	var requirement core.Requirement
 	var currentVersion *int32
 	var archivedAt *time.Time
-	if err := row.Scan(&requirement.Workspace, &requirement.ID, &requirement.Slug, &requirement.Title,
+	if err := row.Scan(&requirement.Workspace, &requirement.ID, &requirement.Slug, &requirement.Title, &requirement.Category,
 		&currentVersion, &requirement.StatementHighWaterMark, &archivedAt, &requirement.ArchivedBy, &requirement.ArchiveReason, &requirement.ArchiveNote, &requirement.SupersededBy, &requirement.CreatedAt, &requirement.UpdatedAt); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return core.Requirement{}, fmt.Errorf("%w: requirement %s", store.ErrNotFound, id)

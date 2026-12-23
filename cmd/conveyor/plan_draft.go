@@ -437,13 +437,18 @@ func parsePlanDocumentItem(item *PlanItem, data []byte) error {
 		}
 	case PlanModeRevise:
 		if item.Title != "" || item.Category != "" {
-			return fmt.Errorf("title and category apply only to a created System Design document")
+			return fmt.Errorf("title and category apply only to a created document")
 		}
 	default:
 		return fmt.Errorf("front matter mode must be create or revise, not %q", fields.Mode)
 	}
-	if item.Kind == PlanKindRequirement && (item.Title != "" || item.Category != "") {
-		return fmt.Errorf("a requirement takes its title from its H1 heading; remove title and category")
+	if item.Kind == PlanKindRequirement {
+		if item.Title != "" {
+			return fmt.Errorf("a requirement takes its title from its H1 heading; remove title")
+		}
+		if _, err := core.NormalizeDocumentCategory(item.Category, false); err != nil {
+			return fmt.Errorf("front matter: %w", err)
+		}
 	}
 	return nil
 }
@@ -620,9 +625,13 @@ func BuildPlanItemRequest(item PlanItem) (PlanItemRequest, error) {
 			return PlanItemRequest{Method: "POST", Path: "/v1/requirements/" + item.ID + "/versions", Body: map[string]any{"content": document.Markdown}}, nil
 		}
 		title, _ := core.DocumentHeadingTitle(document.Markdown)
-		return PlanItemRequest{Method: "POST", Path: "/v1/requirements", Body: map[string]any{
-			"id": item.ID, "title": title, "content": document.Markdown, "origin": string(core.RequirementOriginOperator),
-		}}, nil
+		body := map[string]any{"id": item.ID, "title": title, "content": document.Markdown, "origin": string(core.RequirementOriginOperator)}
+		// A draft without a category keeps the request, and so the approval
+		// digest, that it had before requirements could carry one.
+		if item.Category != "" {
+			body["category"] = item.Category
+		}
+		return PlanItemRequest{Method: "POST", Path: "/v1/requirements", Body: body}, nil
 	case PlanKindSystemDesign:
 		content := core.NormalizeSystemDesignContent(item.Content)
 		if item.Mode == PlanModeRevise {

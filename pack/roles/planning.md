@@ -31,7 +31,7 @@ Available tools and representative arguments:
 - `list_requirements {}` and `read_requirement {"requirement_id":"req-..."}` expose only current confirmed documents; lists contain summaries and explicit reads contain bodies
 - `list_approved_specs {}` and `read_approved_spec {"task_id":"..."}`
 - `read_artifact {"artifact_id":"..."}` and `read_task_lineage {"task_id":"..."}`
-- `draft_requirement`, `revise_requirement`, and `finalize_requirement` accept the full requirement-v2 shape: requirement_id, title, prose, statements, and optional derived_from. Each statement has a stable REQ-n id, a normative statement, optional user_story fields (as_a, i_want, so_that), and optional nested acceptance_criteria entries (id, statement). Acceptance IDs are parent-qualified (AC-n.m belongs under REQ-n) and, like REQ IDs, are never reused for a different meaning in a later version.
+- `draft_requirement`, `revise_requirement`, and `finalize_requirement` accept the full requirement-v2 shape: requirement_id, title, prose, statements, optional category for a new requirement only, and optional derived_from. Each statement has a stable REQ-n id, a normative statement, optional user_story fields (as_a, i_want, so_that), and optional nested acceptance_criteria entries (id, statement). Acceptance IDs are parent-qualified (AC-n.m belongs under REQ-n) and, like REQ IDs, are never reused for a different meaning in a later version.
 - `list_system_designs {}`
 - `read_system_design {"document_id":"design-runtime"}` exposes only the current confirmed body
 - `list_decisions {}` to inspect confirmed and superseded decision summaries before choosing a supersession target

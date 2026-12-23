@@ -132,6 +132,34 @@ func (m *memory) RestoreSystemDesign(ctx context.Context, id, actor string) erro
 	return m.setSystemDesignArchived(ctx, id, actor, false, nil)
 }
 
+func (m *memory) SetSystemDesignCategory(ctx context.Context, id, category, actor string) (core.SystemDesign, bool, error) {
+	if _, err := RequireActor(ctx); err != nil {
+		return core.SystemDesign{}, false, err
+	}
+	category, err := core.NormalizeDocumentCategory(category, true)
+	if err != nil {
+		return core.SystemDesign{}, false, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	workspace := workspaceOrDefault(ctx, "")
+	key := memoryScopedKey{workspace: workspace, id: id}
+	document, ok := m.systemDesigns[key]
+	if !ok {
+		return core.SystemDesign{}, false, fmt.Errorf("%w: system design %s", ErrNotFound, id)
+	}
+	if document.Category == category {
+		document.SupersededBy = append([]string(nil), document.SupersededBy...)
+		return document, false, nil
+	}
+	previous := document.Category
+	document.Category = category
+	m.systemDesigns[key] = document
+	m.appendEventLocked(ctx, core.Event{Kind: SystemDesignCategoryChangedEvent, Payload: core.JSONPayload(SystemDesignCategoryChangedPayload(workspace, id, previous, category, actor))})
+	document.SupersededBy = append([]string(nil), document.SupersededBy...)
+	return document, true, nil
+}
+
 func (m *memory) setSystemDesignArchived(ctx context.Context, id, actor string, archived bool, supersededBy []string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()

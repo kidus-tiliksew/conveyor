@@ -6,6 +6,7 @@ const requirement = {
     id: 'req-retries',
     slug: 'retry-behavior',
     title: 'Retry behavior',
+    category: '',
     statement_high_water_mark: 1,
     workspace: 'demo',
     created_at: '2026-07-30T10:00:00Z',
@@ -322,6 +323,94 @@ test('requirements renders a document tree, one attention surface, and confirms 
   await attention.getByRole('button', { name: 'Confirm version 1' }).click()
   await expect.poll(() => confirmed).toBe(true)
   await expect(page).toHaveURL(/\/requirements/)
+})
+
+test('requirements group by category and a category change updates the tree and canvas', async ({ page }) => {
+  await initShell(page)
+  let category = 'billing'
+  const writes: Array<{ category: string; workspace: string | null }> = []
+  const view = () => ({ ...requirement, requirement: { ...requirement.requirement, category } })
+  const listed = (id: string, title: string, group: string) =>
+    summarizeRequirement({ requirement: { ...requirement.requirement, id, slug: id, title, category: group } })
+  await page.route('**/v1/**', async (route) => {
+    const handled = shellResponse(route)
+    if (handled) return await handled
+    const request = route.request()
+    const url = new URL(request.url())
+    if (url.pathname === '/v1/requirements')
+      return route.fulfill({
+        json: [
+          listed('req-queue', 'Queue limits', ''),
+          listed('req-delivery', 'Delivery notes', 'Delivery'),
+          summarizeRequirement(view()),
+          listed('req-audit', 'audit trail', 'billing'),
+          listed('req-export', 'Zeta exports', 'Access'),
+        ],
+      })
+    if (url.pathname === '/v1/requirements/req-retries') return route.fulfill({ json: view() })
+    if (url.pathname === '/v1/requirements/req-retries/versions')
+      return route.fulfill({ json: requirement.pending_versions })
+    if (url.pathname === '/v1/requirements/req-retries/category' && request.method() === 'PUT') {
+      const body = request.postDataJSON() as { category: string }
+      writes.push({ category: body.category, workspace: url.searchParams.get('workspace_id') })
+      category = body.category
+      return route.fulfill({ json: { ...view(), changed: true } })
+    }
+    if (url.pathname === '/v1/requirements/req-retries/events')
+      return route.fulfill({
+        json: documentEventPage(
+          writes.map((write, index) => ({
+            ...requirementEvents[0],
+            id: index + 2,
+            kind: 'requirement.category_changed',
+            payload: {
+              workspace_id: 'demo',
+              requirement_id: 'req-retries',
+              old_category: index === 0 ? 'billing' : writes[index - 1].category,
+              new_category: write.category,
+              changed_by: 'user:usr_operator',
+            },
+          })),
+        ),
+      })
+    return route.fulfill({ json: [] })
+  })
+
+  await page.goto('/w/demo/requirements?requirement=req-retries')
+  const tree = page.getByRole('navigation', { name: 'Document tree' })
+  const headings = tree.getByRole('heading', { level: 2 })
+  const rows = (name: string) => tree.getByRole('heading', { name, exact: true }).locator('..').getByRole('button')
+  const fixed = ['Product overviews', 'Requirements']
+  // Groups run A to Z ignoring letter case with no category last, and each
+  // group starts in name order.
+  await expect(headings).toHaveText([...fixed, 'Access', 'billing', 'Delivery', 'Uncategorized'])
+  await expect(rows('billing')).toHaveText([/audit trail/, /Retry behavior/])
+
+  const search = tree.getByRole('searchbox', { name: 'Search requirements' })
+  await search.fill('zeta')
+  await expect(headings).toHaveText([...fixed, 'Access'])
+  await search.fill('')
+
+  const field = page.getByRole('combobox', { name: 'Category' })
+  await expect(field).toHaveValue('billing')
+  await field.fill(' Delivery ')
+  await page.getByRole('button', { name: 'Save' }).click()
+  await expect(rows('Delivery')).toHaveText([/Delivery notes/, /Retry behavior/])
+  await expect(field).toHaveValue('Delivery')
+
+  await page.getByRole('button', { name: 'Clear' }).click()
+  await expect(rows('Uncategorized')).toHaveText([/Queue limits/, /Retry behavior/])
+  await expect(field).toHaveValue('')
+  await expect(page.getByRole('button', { name: 'Clear' })).toHaveCount(0)
+  expect(writes).toEqual([
+    { category: 'Delivery', workspace: 'demo' },
+    { category: '', workspace: 'demo' },
+  ])
+
+  await page.getByRole('tab', { name: 'history', exact: true }).click()
+  await page.getByText('Technical activity').click()
+  await expect(page.getByText('billing → Delivery · by an operator')).toBeVisible()
+  await expect(page.getByText('Delivery → Uncategorized · by an operator')).toBeVisible()
 })
 
 test('requirements archive and restore from the canvas while preserving archived deep links', async ({ page }) => {

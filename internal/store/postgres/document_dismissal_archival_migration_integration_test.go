@@ -35,11 +35,8 @@ func TestDocumentDismissalArchivalMigrationIntegration(t *testing.T) {
 				dv := core.SystemDesignVersion{DocumentID: id, Content: "# Historical proposal\n\n```conveyor:governs\n- repo: conveyor\n  paths: [internal/**]\n```", Origin: core.SystemDesignOriginOperator}
 				var err error
 				if tier == "requirement" {
-					_, _, err = st.CreateRequirement(scoped, core.Requirement{ID: id, Title: id}, rv)
-				} else {
-					_, _, err = st.CreateSystemDesign(scoped, core.SystemDesign{ID: id, Title: id, Category: "Architecture"}, dv)
-				}
-				if err != nil {
+					seedHistoricalRequirement(t, st.pool, ws, id, id, rv.Content, rv.Statements)
+				} else if _, _, err = st.CreateSystemDesign(scoped, core.SystemDesign{ID: id, Title: id, Category: "Architecture"}, dv); err != nil {
 					t.Fatal(err)
 				}
 				if state == "empty" {

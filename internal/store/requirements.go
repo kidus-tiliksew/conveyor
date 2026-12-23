@@ -114,6 +114,11 @@ func (m *memory) CreateRequirement(ctx context.Context, requirement core.Require
 	if err := NormalizeRequirementVersionDocument(&first); err != nil {
 		return core.Requirement{}, core.RequirementVersion{}, err
 	}
+	category, err := core.NormalizeDocumentCategory(requirement.Category, false)
+	if err != nil {
+		return core.Requirement{}, core.RequirementVersion{}, err
+	}
+	requirement.Category = category
 	now := time.Now().UTC()
 	requirement.Workspace = workspace
 	// current_version stays zero: a new document is visibly pending, never
@@ -228,6 +233,34 @@ func (m *memory) RestoreRequirement(ctx context.Context, id, actor string) error
 		return err
 	}
 	return m.setRequirementArchived(ctx, id, actor, false, nil)
+}
+
+func (m *memory) SetRequirementCategory(ctx context.Context, id, category, actor string) (core.Requirement, bool, error) {
+	if _, err := RequireActor(ctx); err != nil {
+		return core.Requirement{}, false, err
+	}
+	category, err := core.NormalizeDocumentCategory(category, false)
+	if err != nil {
+		return core.Requirement{}, false, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	workspace := workspaceOrDefault(ctx, "")
+	key := memoryScopedKey{workspace: workspace, id: id}
+	document, ok := m.requirements[key]
+	if !ok {
+		return core.Requirement{}, false, fmt.Errorf("%w: requirement %s", ErrNotFound, id)
+	}
+	if document.Category == category {
+		document.SupersededBy = append([]string(nil), document.SupersededBy...)
+		return document, false, nil
+	}
+	previous := document.Category
+	document.Category = category
+	m.requirements[key] = document
+	m.appendEventLocked(ctx, core.Event{Kind: RequirementCategoryChangedEvent, Payload: core.JSONPayload(RequirementCategoryChangedPayload(workspace, id, previous, category, actor))})
+	document.SupersededBy = append([]string(nil), document.SupersededBy...)
+	return document, true, nil
 }
 
 func (m *memory) setRequirementArchived(ctx context.Context, id, actor string, archived bool, supersededBy []string) error {

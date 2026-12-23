@@ -111,7 +111,7 @@ func (s *Server) mcpSearchCandidates(ctx context.Context, args map[string]any, e
 				return nil, nil, err
 			}
 			for _, v := range values {
-				identity := documentReadIdentity(kind, v.ID, v.Title, v.CurrentVersion, v.Archived, v.SupersededBy)
+				identity := documentReadIdentity(kind, v.ID, v.Title, v.Category, v.CurrentVersion, v.Archived, v.SupersededBy)
 				admit(kind, v.ID, identity)
 			}
 		case "system_design":
@@ -120,7 +120,7 @@ func (s *Server) mcpSearchCandidates(ctx context.Context, args map[string]any, e
 				return nil, nil, err
 			}
 			for _, v := range values {
-				identity := documentReadIdentity(kind, v.ID, v.Title, v.CurrentVersion, v.Archived, v.SupersededBy)
+				identity := documentReadIdentity(kind, v.ID, v.Title, v.Category, v.CurrentVersion, v.Archived, v.SupersededBy)
 				admit(kind, v.ID, identity)
 			}
 		case "reference":
@@ -129,7 +129,7 @@ func (s *Server) mcpSearchCandidates(ctx context.Context, args map[string]any, e
 				return nil, nil, err
 			}
 			for _, v := range values {
-				identity := documentReadIdentity(kind, v.ID, v.Name, v.CurrentVersion, !v.DeletedAt.IsZero(), nil)
+				identity := documentReadIdentity(kind, v.ID, v.Name, "", v.CurrentVersion, !v.DeletedAt.IsZero(), nil)
 				admit(kind, v.ID, identity)
 			}
 		}

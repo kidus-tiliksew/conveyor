@@ -18,9 +18,15 @@ import {
   X,
 } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
-import { useWorkspaceCapability, useWorkspaceSelection } from '../components/app-shell'
+import { useWorkspaceCapability, useWorkspaceMembers, useWorkspaceSelection } from '../components/app-shell'
 import { ArchiveDocumentDialog, type SuccessorCandidate } from '../components/documents/archive-document-dialog'
 import { type AttentionItem, AttentionSurface } from '../components/documents/attention-surface'
+import {
+  categoryChangeSummary,
+  documentCategories,
+  groupDocumentsByCategory,
+} from '../components/documents/document-category'
+import { DocumentCategoryControl } from '../components/documents/document-category-control'
 import { DocumentEventsStatus, MoreDocumentEvents, useDocumentEvents } from '../components/documents/document-events'
 import {
   archivedByDismissal,
@@ -174,8 +180,8 @@ export function RequirementsPage() {
     enabled: Boolean(workspace),
   })
   const [query, setQuery] = useState('')
-  const [sort, setSort] = useState<DocumentSort>('updated')
-  const [direction, setDirection] = useState<DocumentSortDirection>('descending')
+  const [sort, setSort] = useState<DocumentSort>('name')
+  const [direction, setDirection] = useState<DocumentSortDirection>('ascending')
   const liveRequirements = useMemo(
     () => (requirements ?? []).filter((item) => !item.requirement.archived),
     [requirements],
@@ -184,8 +190,8 @@ export function RequirementsPage() {
     () => (requirements ?? []).filter((item) => item.requirement.archived),
     [requirements],
   )
-  const visible = useMemo(
-    () => visibleRequirements(liveRequirements, query, sort, direction),
+  const groups = useMemo(
+    () => groupDocumentsByCategory(liveRequirements, (item) => item.requirement, query, sort, direction),
     [direction, liveRequirements, query, sort],
   )
   const visibleArchived = useMemo(
@@ -308,24 +314,28 @@ export function RequirementsPage() {
                 setDirection(nextDirection)
               }}
             />
-            {visible.map((item) => (
-              <DocumentTreeItem
-                key={item.requirement.id}
-                label={item.requirement.title}
-                meta={!item.current_version ? 'not yet confirmed' : undefined}
-                attentionCount={requirementAttentionCount(item)}
-                selected={!openOverview && selectedId === item.requirement.id}
-                onClick={() => selectRequirement(item.requirement.id)}
-              />
-            ))}
             {isLoading && <DocumentTreeNote>Loading requirements…</DocumentTreeNote>}
             {!isLoading && !error && liveRequirements.length === 0 && !query && (
               <DocumentTreeNote>No active requirements.</DocumentTreeNote>
             )}
-            {Boolean(liveRequirements.length) && visible.length === 0 && (
+            {Boolean(liveRequirements.length) && groups.length === 0 && (
               <DocumentTreeNote>No requirements match your search.</DocumentTreeNote>
             )}
           </DocumentTreeGroup>
+          {groups.map((group) => (
+            <DocumentTreeGroup key={group.category} label={group.label}>
+              {group.items.map((item) => (
+                <DocumentTreeItem
+                  key={item.requirement.id}
+                  label={item.requirement.title}
+                  meta={!item.current_version ? 'not yet confirmed' : undefined}
+                  attentionCount={requirementAttentionCount(item)}
+                  selected={!openOverview && selectedId === item.requirement.id}
+                  onClick={() => selectRequirement(item.requirement.id)}
+                />
+              ))}
+            </DocumentTreeGroup>
+          ))}
           {archivedRequirements.length > 0 && (
             <DocumentTreeGroup label="Archived" collapsible defaultOpen={false}>
               {visibleArchived.map((item) => (
@@ -598,6 +608,7 @@ function RequirementDetailCanvas({
   const canOperate = useWorkspaceCapability('operate_gates')
   const canManageWorkspace = useWorkspaceCapability('manage_workspace')
   const canConfirm = useWorkspaceCapability('confirm_documents')
+  const { data: members = [] } = useWorkspaceMembers()
   const client = useQueryClient()
   const servingTasks = item.serving_tasks ?? []
   const {
@@ -1057,6 +1068,14 @@ function RequirementDetailCanvas({
               {displayed.origin_task_id && <Badge variant="outline">Task {displayed.origin_task_id}</Badge>}
             </div>
           )}
+          {canConfirm && (
+            <DocumentCategoryControl
+              kind="requirement"
+              id={item.requirement.id}
+              category={item.requirement.category}
+              suggestions={documentCategories(requirements.map((candidate) => candidate.requirement))}
+            />
+          )}
         </div>
         {/* The document's corner affordance (REQ-3): what this intent reaches
             in work, delivery, and evidence, on demand. */}
@@ -1365,6 +1384,11 @@ function RequirementDetailCanvas({
                               <span className="mt-1.5 size-1.5 shrink-0 rounded-full bg-edge" />
                               <span className="min-w-0 flex-1">
                                 <strong className="font-medium">{eventLabel(event)}</strong>
+                                {event.kind === 'requirement.category_changed' && (
+                                  <span className="mt-0.5 block break-words text-muted">
+                                    {categoryChangeSummary(event.payload, members)}
+                                  </span>
+                                )}
                                 <span className="mt-0.5 flex items-center gap-2">
                                   <time className="text-[11px] text-faint">{formatDate(event.at)}</time>
                                   {event.payload?.backfilled === true && <Badge variant="mono">Backfilled</Badge>}
@@ -1598,6 +1622,7 @@ function eventLabel(event: TaskEvent) {
     'requirement.version_dismissed': 'Revision dismissed',
     'requirement.archived': 'Requirement archived',
     'requirement.restored': 'Requirement restored',
+    'requirement.category_changed': 'Requirement category changed',
     'merge.confirmed': 'Delivery merged',
     'merge.reconciled': 'Merged delivery reconciled',
   }

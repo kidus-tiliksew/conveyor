@@ -10,9 +10,15 @@ import (
 )
 
 // Document identities use explicit maps to exclude unrelated machinery fields.
+// Only requirements and System Designs have a category, so a reference
+// document passes "" and gets no category key.
 // req-document-archive AC-1.2/1.4/1.8.
-func documentReadIdentity(kind, id, title string, current int, archived bool, superseded []string) map[string]any {
-	return map[string]any{"kind": kind, "id": id, "title": title, "current_version": current, "archived": archived, "superseded_by": superseded, "active_authority": kind != "reference" && !archived && current > 0, "informative": kind == "reference"}
+func documentReadIdentity(kind, id, title, category string, current int, archived bool, superseded []string) map[string]any {
+	identity := map[string]any{"kind": kind, "id": id, "title": title, "current_version": current, "archived": archived, "superseded_by": superseded, "active_authority": kind != "reference" && !archived && current > 0, "informative": kind == "reference"}
+	if kind == "requirement" || kind == "system_design" {
+		identity["category"] = category
+	}
+	return identity
 }
 func (s *Server) mcpDocumentList(ctx context.Context, a map[string]any) ([]any, error) {
 	result := []any{}
@@ -26,7 +32,7 @@ func (s *Server) mcpDocumentList(ctx context.Context, a map[string]any) ([]any, 
 		}
 		for _, v := range values {
 			if (v.CurrentVersion > 0 || (archived && v.Archived)) && readMatches(a, v.ID+" "+v.Title) {
-				identity := documentReadIdentity(kind, v.ID, v.Title, v.CurrentVersion, v.Archived, v.SupersededBy)
+				identity := documentReadIdentity(kind, v.ID, v.Title, v.Category, v.CurrentVersion, v.Archived, v.SupersededBy)
 				addDocumentArchiveReason(identity, v.ArchiveReason, v.ArchiveNote)
 				result = append(result, identity)
 			}
@@ -38,7 +44,7 @@ func (s *Server) mcpDocumentList(ctx context.Context, a map[string]any) ([]any, 
 		}
 		for _, v := range values {
 			if (v.CurrentVersion > 0 || (archived && v.Archived)) && readMatches(a, v.ID+" "+v.Title) {
-				identity := documentReadIdentity(kind, v.ID, v.Title, v.CurrentVersion, v.Archived, v.SupersededBy)
+				identity := documentReadIdentity(kind, v.ID, v.Title, v.Category, v.CurrentVersion, v.Archived, v.SupersededBy)
 				addDocumentArchiveReason(identity, v.ArchiveReason, v.ArchiveNote)
 				result = append(result, identity)
 			}
@@ -50,7 +56,7 @@ func (s *Server) mcpDocumentList(ctx context.Context, a map[string]any) ([]any, 
 		}
 		for _, v := range values {
 			if readMatches(a, v.ID+" "+v.Name) {
-				result = append(result, documentReadIdentity(kind, v.ID, v.Name, v.CurrentVersion, !v.DeletedAt.IsZero(), nil))
+				result = append(result, documentReadIdentity(kind, v.ID, v.Name, "", v.CurrentVersion, !v.DeletedAt.IsZero(), nil))
 			}
 		}
 	}
@@ -68,21 +74,21 @@ func (s *Server) mcpDocumentIdentity(ctx context.Context, a map[string]any) (map
 		if e != nil {
 			return nil, store.ErrNotFound
 		}
-		p = documentReadIdentity(kind, v.ID, v.Title, v.CurrentVersion, v.Archived, v.SupersededBy)
+		p = documentReadIdentity(kind, v.ID, v.Title, v.Category, v.CurrentVersion, v.Archived, v.SupersededBy)
 		addDocumentArchiveReason(p, v.ArchiveReason, v.ArchiveNote)
 	case "system_design":
 		v, e := s.Store.GetSystemDesign(ctx, id)
 		if e != nil {
 			return nil, store.ErrNotFound
 		}
-		p = documentReadIdentity(kind, v.ID, v.Title, v.CurrentVersion, v.Archived, v.SupersededBy)
+		p = documentReadIdentity(kind, v.ID, v.Title, v.Category, v.CurrentVersion, v.Archived, v.SupersededBy)
 		addDocumentArchiveReason(p, v.ArchiveReason, v.ArchiveNote)
 	case "reference":
 		v, e := s.Store.GetReferenceDocument(ctx, id)
 		if e != nil {
 			return nil, store.ErrNotFound
 		}
-		p = documentReadIdentity(kind, v.ID, v.Name, v.CurrentVersion, !v.DeletedAt.IsZero(), nil)
+		p = documentReadIdentity(kind, v.ID, v.Name, "", v.CurrentVersion, !v.DeletedAt.IsZero(), nil)
 	default:
 		return nil, fmt.Errorf("invalid document kind")
 	}

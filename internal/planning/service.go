@@ -1699,6 +1699,9 @@ func validatePlanningToolArguments(call toolCall, maxBytes int) error {
 		if _, err := pipeline.RenderRequirementDocument(args.Prose, args.Statements); err != nil {
 			return err
 		}
+		if _, err := core.NormalizeDocumentCategory(args.Category, false); err != nil {
+			return err
+		}
 		if call.Name == "draft_requirement" && strings.TrimSpace(args.Title) == "" {
 			return fmt.Errorf("title is required")
 		}
@@ -2289,6 +2292,7 @@ func containsUpper(value string) bool {
 type requirementArgs struct {
 	RequirementID string                      `json:"requirement_id"`
 	Title         string                      `json:"title"`
+	Category      string                      `json:"category,omitempty"`
 	Prose         string                      `json:"prose"`
 	Statements    []core.RequirementStatement `json:"statements"`
 	DerivedFrom   *core.RequirementDerivation `json:"derived_from,omitempty"`
@@ -2377,7 +2381,7 @@ func (s *Service) systemDesignTool(ctx context.Context, session core.PlanningSes
 			return toolExecution{}, fmt.Errorf("system design title is immutable; got %q, want %q", title, document.Title)
 		}
 		if category := strings.TrimSpace(args.Category); category != "" && category != document.Category {
-			return toolExecution{}, fmt.Errorf("system design category is immutable; got %q, want %q", category, document.Category)
+			return toolExecution{}, fmt.Errorf("system design category does not change through a proposal; got %q, want %q: change it from the document page or with `conveyor category apply`", category, document.Category)
 		}
 		version, err = s.Store.ProposeSystemDesignVersion(ctx, version)
 	}
@@ -2417,6 +2421,10 @@ func (s *Service) requirementTool(ctx context.Context, session core.PlanningSess
 	if err != nil {
 		return toolExecution{}, err
 	}
+	category, err := core.NormalizeDocumentCategory(args.Category, false)
+	if err != nil {
+		return toolExecution{}, err
+	}
 	if args.DerivedFrom != nil {
 		if err = s.validateRequirementDerivation(ctx, args.DerivedFrom, document.Statements); err != nil {
 			return toolExecution{}, err
@@ -2434,7 +2442,11 @@ func (s *Service) requirementTool(ctx context.Context, session core.PlanningSess
 		if strings.TrimSpace(args.Title) == "" {
 			return toolExecution{}, fmt.Errorf("title is required")
 		}
-		return toolExecution{Output: withSizeWarnings(map[string]any{"title": strings.TrimSpace(args.Title), "content": document.Markdown, "statements": document.Statements}, core.SizeKindRequirement, requirementSize(document))}, nil
+		output := map[string]any{"title": strings.TrimSpace(args.Title), "content": document.Markdown, "statements": document.Statements}
+		if category != "" {
+			output["category"] = category
+		}
+		return toolExecution{Output: withSizeWarnings(output, core.SizeKindRequirement, requirementSize(document))}, nil
 	}
 	if call.Name == "revise_requirement" {
 		if targetRequirementID == "" {
@@ -2443,6 +2455,9 @@ func (s *Service) requirementTool(ctx context.Context, session core.PlanningSess
 		requirement, err := s.Store.GetRequirement(ctx, targetRequirementID)
 		if err != nil {
 			return toolExecution{}, planningStoreError(err)
+		}
+		if err = refuseRequirementCategoryChange(category, requirement); err != nil {
+			return toolExecution{}, err
 		}
 		versions, err := s.Store.ListRequirementVersions(ctx, targetRequirementID)
 		if err != nil {
@@ -2486,6 +2501,9 @@ func (s *Service) requirementTool(ctx context.Context, session core.PlanningSess
 			if existing.Title != title || latest.OriginSessionID != session.ID {
 				return toolExecution{}, fmt.Errorf("planning requirement %s already exists with different input", requirementID)
 			}
+			if err = refuseRequirementCategoryChange(category, existing); err != nil {
+				return toolExecution{}, err
+			}
 			requirement = existing
 			if latest.Content == document.Markdown && sameRequirementDerivation(latest.DerivedFrom, args.DerivedFrom) {
 				version, reused = latest, true
@@ -2501,7 +2519,7 @@ func (s *Service) requirementTool(ctx context.Context, session core.PlanningSess
 			}
 		} else if errors.Is(getErr, store.ErrNotFound) {
 			requirement, version, err = s.createRequirementWithAvailableSlug(ctx,
-				requirementID, title, core.RequirementVersion{
+				requirementID, title, category, core.RequirementVersion{
 					Content: document.Markdown, Statements: document.Statements,
 					Origin: core.RequirementOriginChat, OriginSessionID: session.ID, DerivedFrom: args.DerivedFrom,
 				})
@@ -2518,6 +2536,9 @@ func (s *Service) requirementTool(ctx context.Context, session core.PlanningSess
 		}
 		if title := strings.TrimSpace(args.Title); title != "" && title != requirement.Title {
 			return toolExecution{}, fmt.Errorf("requirement title is immutable; got %q, want %q", title, requirement.Title)
+		}
+		if err = refuseRequirementCategoryChange(category, requirement); err != nil {
+			return toolExecution{}, err
 		}
 		versions, listErr := s.Store.ListRequirementVersions(ctx, requirementID)
 		if listErr != nil {
@@ -2553,6 +2574,16 @@ func (s *Service) requirementTool(ctx context.Context, session core.PlanningSess
 		Output:   withSizeWarnings(map[string]any{"requirement": requirement, "version": version, "confirmation_required": true}, core.SizeKindRequirement, core.SizeContent{Markdown: version.Content, Statements: version.Statements}),
 		Produced: &produced{RequirementID: requirementID, Title: requirement.Title},
 	}, nil
+}
+
+// refuseRequirementCategoryChange stops a proposal that states another
+// category for an existing requirement. A version carries no category, so
+// accepting the value would drop it without telling the model.
+func refuseRequirementCategoryChange(category string, requirement core.Requirement) error {
+	if category == "" || category == requirement.Category {
+		return nil
+	}
+	return fmt.Errorf("requirement category does not change through a proposal; got %q, want %q: change it from the document page or with `conveyor category apply`", category, requirement.Category)
 }
 
 func requirementSize(document pipeline.RequirementDocument) core.SizeContent {
@@ -2704,7 +2735,7 @@ func markdownSectionAnchor(heading string) string {
 
 func (s *Service) createRequirementWithAvailableSlug(
 	ctx context.Context,
-	id, title string,
+	id, title, category string,
 	first core.RequirementVersion,
 ) (core.Requirement, core.RequirementVersion, error) {
 	base := core.RequirementSlug(title)
@@ -2718,7 +2749,7 @@ func (s *Service) createRequirementWithAvailableSlug(
 				"allocate requirement slug for %q: suffix space exhausted", title)
 		}
 		requirement, version, err := s.Store.CreateRequirement(ctx,
-			core.Requirement{ID: id, Slug: slug, Title: title}, first)
+			core.Requirement{ID: id, Slug: slug, Title: title, Category: category}, first)
 		if !errors.Is(err, store.ErrRequirementSlugConflict) {
 			return requirement, version, planningStoreError(err)
 		}

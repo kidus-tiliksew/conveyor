@@ -162,7 +162,8 @@ func TestFeatureRetirementHistoricalUpgradeIntegration(t *testing.T) {
 	f.upgradeTo(t, featureDropVersion-1)
 	snapshot := func() map[string][]string {
 		return map[string][]string{
-			"requirements":         rowsAsJSON(t, f.ctx, f.pool, `SELECT * FROM requirements WHERE workspace_id=$1`, f.workspace),
+			// Named columns, because a later migration adds requirement columns.
+			"requirements":         rowsAsJSON(t, f.ctx, f.pool, `SELECT workspace_id,id,slug,title,current_version,statement_high_water_mark,created_at,updated_at,archived_at,archived_by,superseded_by,archive_reason,archive_note FROM requirements WHERE workspace_id=$1`, f.workspace),
 			"requirement_versions": rowsAsJSON(t, f.ctx, f.pool, `SELECT * FROM requirement_versions WHERE workspace_id=$1`, f.workspace),
 			"artifacts":            rowsAsJSON(t, f.ctx, f.pool, `SELECT id,name,content_type,size_bytes,md5(content) AS digest,created_at FROM artifacts WHERE workspace_id=$1`, f.workspace),
 			"links":                rowsAsJSON(t, f.ctx, f.pool, `SELECT * FROM links WHERE workspace_id=$1`, f.workspace),
@@ -227,6 +228,11 @@ func TestFeatureRetirementUpgradeFromPreviousHeadIntegration(t *testing.T) {
 	}
 	session, err := st.CreatePlanningSession(ctx, core.PlanningSession{ID: "session-" + core.NewTaskID(), Title: "Head"})
 	if err != nil {
+		t.Fatal(err)
+	}
+	// CreateRequirement writes the category migration 206 adds, which replays
+	// over the column.
+	if _, err := st.pool.Exec(ctx, `ALTER TABLE requirements ADD COLUMN IF NOT EXISTS category text NOT NULL DEFAULT ''`); err != nil {
 		t.Fatal(err)
 	}
 	requirement, _, err := st.CreateRequirement(ctx, core.Requirement{ID: "req-" + core.NewTaskID(), Title: "Head"}, core.RequirementVersion{

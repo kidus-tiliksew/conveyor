@@ -893,6 +893,15 @@ func runEventListPositionOrder(t *testing.T, x Fixture) {
 	byRequirement, err := st.ListRequirementEventsForRequirements(ctx, []string{requirement})
 	requireOrder("ListRequirementEventsForRequirements", byRequirement[requirement], err, want)
 
+	categorized := "design-" + core.NewTaskID()
+	want = seedPair("", store.SystemDesignCategoryChangedEvent, map[string]any{"workspace_id": x.Workspace, "document_id": categorized})
+	events, err = st.ListSystemDesignEvents(ctx, categorized)
+	requireOrder("ListSystemDesignEvents category", events, err, want)
+	categorized = "requirement-" + core.NewTaskID()
+	want = seedPair("", store.RequirementCategoryChangedEvent, map[string]any{"workspace_id": x.Workspace, "requirement_id": categorized})
+	events, err = st.ListRequirementEvents(ctx, categorized)
+	requireOrder("ListRequirementEvents category", events, err, want)
+
 	reference := "ref-" + core.NewTaskID()
 	want = seedPair("", "reference_document.deleted", map[string]any{"workspace_id": x.Workspace, "document_id": reference})
 	events, err = st.ListReferenceDocumentEvents(ctx, reference)

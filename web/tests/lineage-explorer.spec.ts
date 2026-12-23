@@ -383,6 +383,7 @@ const requirementRecord = (record: LineageNode) => ({
     id: record.id,
     slug: record.id,
     title: record.label,
+    category: '',
     current_version: record.status?.current_version,
     workspace: 'demo',
     created_at: at,

@@ -312,20 +312,15 @@ func TestTaskContextTerminalCleanupMigrationIntegration(t *testing.T) {
 	}
 	targets := make([]core.Requirement, 3)
 	for index := range targets {
-		var version core.RequirementVersion
-		targets[index], version, err = st.CreateRequirement(ctx, core.Requirement{ID: "req-migration-" + core.NewTaskID(), Title: fmt.Sprintf("Migration context %d", index+1)}, core.RequirementVersion{
-			Content: "# Migration context", Origin: core.RequirementOriginOperator,
-			Statements: []core.RequirementStatement{{ID: "REQ-1", Statement: "Preserve decided context."}},
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
+		targets[index] = core.Requirement{ID: "req-migration-" + core.NewTaskID(), Title: fmt.Sprintf("Migration context %d", index+1)}
+		seedHistoricalRequirement(t, pool, workspace, targets[index].ID, targets[index].Title, "# Migration context",
+			[]core.RequirementStatement{{ID: "REQ-1", Statement: "Preserve decided context."}})
 		// Seed confirmed v107 history directly. Current confirmation also
 		// writes dismissal notes, whose column does not exist until v124.
-		if _, err = pool.Exec(ctx, `UPDATE requirement_versions SET confirmed=true,confirmed_by='operator',confirmed_at=now() WHERE workspace_id=$1 AND requirement_id=$2 AND version=$3`, workspace, targets[index].ID, version.Version); err != nil {
+		if _, err = pool.Exec(ctx, `UPDATE requirement_versions SET confirmed=true,confirmed_by='operator',confirmed_at=now() WHERE workspace_id=$1 AND requirement_id=$2 AND version=1`, workspace, targets[index].ID); err != nil {
 			t.Fatal(err)
 		}
-		if _, err = pool.Exec(ctx, `UPDATE requirements SET current_version=$3 WHERE workspace_id=$1 AND id=$2`, workspace, targets[index].ID, version.Version); err != nil {
+		if _, err = pool.Exec(ctx, `UPDATE requirements SET current_version=1 WHERE workspace_id=$1 AND id=$2`, workspace, targets[index].ID); err != nil {
 			t.Fatal(err)
 		}
 	}
