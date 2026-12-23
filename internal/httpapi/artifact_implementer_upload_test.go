@@ -164,16 +164,71 @@ func (h *implementerEvidenceHarness) snapshot(t *testing.T, workspace string) []
 	return append(rows, store.ImplementerUploadStagingForTest(h.st, workspace)...)
 }
 
-// requireRefused publishes a control file, sends args, and requires the exact
-// refusal and then an unchanged store in both workspaces.
-func (h *implementerEvidenceHarness) requireRefused(t *testing.T, token string, args map[string]any, code, message string, candidate []byte) {
+// evidenceBytes states what one refused call could wrongly store. sent holds
+// the bytes that the call sends, and the bytes that it would publish together
+// with the chunks before it: no workspace may hold a file of them, before or
+// after the call. kept holds the files that exist before the call: their bytes
+// and links must stay the same. A call with nothing in sent says why in none.
+type evidenceBytes struct {
+	sent, kept [][]byte
+	none       string
+}
+
+// file reads the file of content by its own digest, linked or not, and the
+// links that name it. It returns "" when workspace holds no such file.
+func (h *implementerEvidenceHarness) file(t *testing.T, workspace string, content []byte) string {
 	t.Helper()
+	ctx, id := store.WithWorkspace(h.ctx, workspace), contentHash(content)
+	artifact, stored, err := h.st.GetArtifact(ctx, id)
+	if errors.Is(err, store.ErrNotFound) && len(stored) == 0 {
+		return ""
+	}
+	requireOKHTTP(t, err)
+	artifacts, err := h.st.ListArtifacts(ctx)
+	requireOKHTTP(t, err)
+	links := []string{}
+	for _, link := range artifacts {
+		if link.ID == id {
+			links = append(links, link.TaskID+"|"+string(link.Role))
+		}
+	}
+	slices.Sort(links)
+	return fmt.Sprintf("file %s of %d bytes with hash %s, %s, %s, links %q", id, len(stored), contentHash(stored), artifact.Name, artifact.ContentType, links)
+}
+
+var evidenceWorkspaces = []string{"demo", "other"}
+
+// requireRefused publishes a control file, sends args, and requires the exact
+// refusal. It then looks up the bytes of the call by their own digest in both
+// workspaces, and requires unchanged links and staging there.
+func (h *implementerEvidenceHarness) requireRefused(t *testing.T, token string, args map[string]any, code, message string, about evidenceBytes) {
+	t.Helper()
+	if (len(about.sent) == 0) != (about.none != "") {
+		t.Fatalf("the case must name the bytes of its call or say why there are none: %d byte strings, reason %q", len(about.sent), about.none)
+	}
 	control := testimage.PNG("control of " + t.Name() + fmt.Sprint(h.orders))
 	h.implement(t).upload(t, "control", "control.png", "image/png", control)
 	if _, stored, err := h.st.GetArtifact(h.ctx, contentHash(control)); err != nil || !bytes.Equal(stored, control) {
 		t.Fatalf("control file: %d bytes err=%v", len(stored), err)
 	}
-	demo, other := h.snapshot(t, "demo"), h.snapshot(t, "other")
+	about.kept = append([][]byte{control}, about.kept...)
+	before, files := map[string][]string{}, map[string]string{}
+	for _, workspace := range evidenceWorkspaces {
+		before[workspace] = h.snapshot(t, workspace)
+		for _, content := range about.sent {
+			if found := h.file(t, workspace, content); found != "" {
+				t.Fatalf("workspace %s holds the bytes of the call before the call: %s", workspace, found)
+			}
+		}
+		for _, content := range about.kept {
+			files[workspace+contentHash(content)] = h.file(t, workspace, content)
+		}
+	}
+	for _, content := range about.kept {
+		if files["demo"+contentHash(content)] == "" {
+			t.Fatalf("file %s does not exist before the call", contentHash(content))
+		}
+	}
 
 	answer := h.call(t, token, args)
 	if !answer.isError || answer.structured.Error != code || answer.structured.Message != message {
@@ -185,16 +240,66 @@ func (h *implementerEvidenceHarness) requireRefused(t *testing.T, token string, 
 	if !strings.Contains(answer.text, code) || !strings.Contains(answer.text, message) || strings.Contains(answer.text, "unknown tool") {
 		t.Fatalf("refusal text=%q", answer.text)
 	}
-	if candidate != nil {
-		if _, stored, err := h.st.GetArtifact(h.ctx, contentHash(candidate)); !errors.Is(err, store.ErrNotFound) || len(stored) != 0 {
-			t.Fatalf("the refused file stored %d bytes, err=%v", len(stored), err)
+	for _, workspace := range evidenceWorkspaces {
+		for _, content := range about.sent {
+			if found := h.file(t, workspace, content); found != "" {
+				t.Fatalf("the refused call left its bytes in workspace %s: %s", workspace, found)
+			}
+		}
+		for _, content := range about.kept {
+			if found := h.file(t, workspace, content); found != files[workspace+contentHash(content)] {
+				t.Fatalf("the refused call changed a stored file in workspace %s:\nbefore=%s\nafter=%s", workspace, files[workspace+contentHash(content)], found)
+			}
 		}
 	}
-	if after := h.snapshot(t, "demo"); !slices.Equal(after, demo) {
-		t.Fatalf("the refused call changed the store:\nbefore=%v\nafter=%v", demo, after)
+	for _, workspace := range evidenceWorkspaces {
+		if after := h.snapshot(t, workspace); !slices.Equal(after, before[workspace]) {
+			t.Fatalf("the refused call changed the links or the staging of workspace %s:\nbefore=%v\nafter=%v", workspace, before[workspace], after)
+		}
 	}
-	if after := h.snapshot(t, "other"); !slices.Equal(after, other) {
-		t.Fatalf("the refused call changed another workspace:\nbefore=%v\nafter=%v", other, after)
+}
+
+// requireStatedBytes compares what a case states with the calls it makes, so a
+// row cannot name other bytes than it sends. The bytes of a call are its own
+// chunk, and the accepted chunks of its upload with that chunk behind them.
+func requireStatedBytes(t *testing.T, setup []map[string]any, refused map[string]any, about evidenceBytes) {
+	t.Helper()
+	content := func(args map[string]any) []byte {
+		encoded, _ := args["content"].(string)
+		decoded, err := base64.StdEncoding.DecodeString(encoded)
+		if err != nil {
+			return nil
+		}
+		return decoded
+	}
+	var chunks [][]byte
+	for _, args := range setup {
+		if args["upload_id"] != refused["upload_id"] {
+			continue
+		}
+		if _, final := args["finalize"]; final {
+			chunks = nil
+		} else if args["index"] == len(chunks) {
+			chunks = append(chunks, content(args))
+		}
+	}
+	joined := bytes.Join(chunks, nil)
+	var want [][]byte
+	if own := content(refused); len(own) > 0 {
+		want = append(want, own)
+		if index, ok := refused["index"].(int); ok && index >= len(chunks) && len(joined) > 0 {
+			want = append(want, append(slices.Clone(joined), own...))
+		}
+	} else if len(joined) > 0 {
+		want = append(want, joined)
+	}
+	if len(want) == 0 && about.none == "" {
+		t.Fatal("the call has no bytes, and the case does not say so")
+	}
+	for _, content := range want {
+		if !slices.ContainsFunc(about.sent, func(stated []byte) bool { return bytes.Equal(stated, content) }) {
+			t.Fatalf("the call can store %d bytes with hash %s that the case does not name", len(content), contentHash(content))
+		}
 	}
 }
 
@@ -277,66 +382,78 @@ func TestImplementerEvidenceDelivery(t *testing.T) {
 func TestImplementerEvidenceRefusals(t *testing.T) {
 	t.Run("claims", func(t *testing.T) {
 		h := newImplementerEvidenceHarness(t)
-		release := func(t *testing.T, o evidenceOrder) {
-			_, err := storetest.For(h.st).ReleaseWorkerClaim(h.ctx, o.id, "", core.WorkOrderRelease{SessionID: o.session, Reason: "stopped", Cause: core.WorkOrderReleaseCauseOperatorAction, Outcome: core.WorkOrderOutcomeReleased})
+		stored := func(t *testing.T, o evidenceOrder) core.WorkOrder {
+			order, err := h.st.GetWorkOrder(h.ctx, o.id)
 			requireOKHTTP(t, err)
+			return order
+		}
+		// other claims an order of a stage that cannot stage a chunk.
+		other := func(stage core.Stage) func(*testing.T) evidenceOrder {
+			return func(t *testing.T) evidenceOrder { return h.claim(t, stage, "owner", time.Hour, time.Hour) }
 		}
 		for _, tc := range []struct {
 			name, code, message string
-			order               func(t *testing.T) evidenceOrder
-			args                func(args map[string]any)
+			// order claims the order. end then ends the claim of an implement
+			// order, after the case staged the chunk of its final request.
+			order  func(t *testing.T) evidenceOrder
+			end    func(t *testing.T, o evidenceOrder)
+			args   func(args map[string]any)
+			staged bool
 		}{
-			{name: "review claim", code: "evidence_review", message: "Review claims cannot upload this evidence.", order: func(t *testing.T) evidenceOrder {
-				return h.claim(t, core.StageReview, "owner", time.Hour, time.Hour)
+			{name: "review claim", code: "evidence_review", message: "Review claims cannot upload this evidence.", order: other(core.StageReview)},
+			{name: "verify claim", code: "evidence_verify", message: "Verification claims cannot upload this evidence.", order: other(core.StageVerify)},
+			{name: "plan claim", code: "evidence_plan", message: "Plan claims cannot upload this evidence.", order: other(core.StageSpec)},
+			{name: "risk claim", code: "evidence_risk", message: "Risk claims cannot upload this evidence.", order: other(core.StageRisk)},
+			{name: "submitted order", code: "evidence_submitted", message: "The implementer already submitted this order.", order: h.implement, staged: true, end: func(t *testing.T, o evidenceOrder) {
+				order := stored(t, o)
+				order.State = core.WorkOrderSubmitted
+				requireOKHTTP(t, storetest.For(h.st).UpdateWorkOrder(h.ctx, order, core.WorkOrderCmdSubmitForReview))
 			}},
-			{name: "verify claim", code: "evidence_verify", message: "Verification claims cannot upload this evidence.", order: func(t *testing.T) evidenceOrder {
-				return h.claim(t, core.StageVerify, "owner", time.Hour, time.Hour)
+			{name: "expired lease", code: "evidence_lease", message: "The claim lease expired.", order: h.implement, staged: true, end: func(t *testing.T, o evidenceOrder) {
+				order := stored(t, o)
+				order.LeaseExpiresAt = time.Now().UTC().Add(-time.Second)
+				requireOKHTTP(t, storetest.For(h.st).UpdateWorkOrder(h.ctx, order))
 			}},
-			{name: "plan claim", code: "evidence_plan", message: "Plan claims cannot upload this evidence.", order: func(t *testing.T) evidenceOrder {
-				return h.claim(t, core.StageSpec, "owner", time.Hour, time.Hour)
+			{name: "passed execution deadline", code: "evidence_deadline", message: "The execution deadline passed.", order: h.implement, staged: true, end: func(t *testing.T, o evidenceOrder) {
+				order := stored(t, o)
+				order.ExecutionDeadline = time.Now().UTC().Add(-time.Second)
+				requireOKHTTP(t, storetest.For(h.st).UpdateWorkOrder(h.ctx, order))
 			}},
-			{name: "risk claim", code: "evidence_risk", message: "Risk claims cannot upload this evidence.", order: func(t *testing.T) evidenceOrder {
-				return h.claim(t, core.StageRisk, "owner", time.Hour, time.Hour)
-			}},
-			{name: "submitted order", code: "evidence_submitted", message: "The implementer already submitted this order.", order: func(t *testing.T) evidenceOrder {
-				o := h.implement(t)
-				o.upload(t, "before", "before.png", "image/png", testimage.PNG("before the submission"))
-				stored, err := h.st.GetWorkOrder(h.ctx, o.id)
+			{name: "released claim", code: "evidence_released", message: "The implementer released this claim.", order: h.implement, staged: true, end: func(t *testing.T, o evidenceOrder) {
+				_, err := storetest.For(h.st).ReleaseWorkerClaim(h.ctx, o.id, "", core.WorkOrderRelease{SessionID: o.session, Reason: "stopped", Cause: core.WorkOrderReleaseCauseOperatorAction, Outcome: core.WorkOrderOutcomeReleased})
 				requireOKHTTP(t, err)
-				stored.State = core.WorkOrderSubmitted
-				requireOKHTTP(t, storetest.For(h.st).UpdateWorkOrder(h.ctx, stored, core.WorkOrderCmdSubmitForReview))
-				return o
 			}},
-			{name: "expired lease", code: "evidence_lease", message: "The claim lease expired.", order: func(t *testing.T) evidenceOrder {
-				return h.claim(t, core.StageImplement, "owner", time.Nanosecond, time.Hour)
-			}},
-			{name: "passed execution deadline", code: "evidence_deadline", message: "The execution deadline passed.", order: func(t *testing.T) evidenceOrder {
-				return h.claim(t, core.StageImplement, "owner", time.Hour, time.Nanosecond)
-			}},
-			{name: "released claim", code: "evidence_released", message: "The implementer released this claim.", order: func(t *testing.T) evidenceOrder {
-				o := h.implement(t)
-				release(t, o)
-				return o
-			}},
-			{name: "foreign session", code: "evidence_session", message: "This session does not hold the claim.", order: h.implement,
+			{name: "foreign session", code: "evidence_session", message: "This session does not hold the claim.", order: h.implement, staged: true,
 				args: func(args map[string]any) { args["session_id"] = "foreign-session" }},
-			{name: "session of another order", code: "evidence_session", message: "This session does not hold the claim.", order: h.implement,
+			{name: "session of another order", code: "evidence_session", message: "This session does not hold the claim.", order: h.implement, staged: true,
 				args: func(args map[string]any) { args["session_id"] = h.implement(t).session }},
-			{name: "foreign workspace", code: "workspace_not_found", message: "Conveyor cannot open this workspace.", order: h.implement,
+			{name: "foreign workspace", code: "workspace_not_found", message: "Conveyor cannot open this workspace.", order: h.implement, staged: true,
 				args: func(args map[string]any) { args["workspace_id"] = "other" }},
 		} {
 			for _, shape := range []string{"chunk", "finalize"} {
 				t.Run(tc.name+"/"+shape, func(t *testing.T) {
 					o := tc.order(t)
 					candidate := testimage.PNG("refused " + tc.name + shape)
-					args := o.chunk("refused", 0, candidate, map[string]any{"content_type": "image/png"})
+					first := o.chunk("refused", 0, candidate, map[string]any{"content_type": "image/png"})
+					args, about, setup := first, evidenceBytes{sent: [][]byte{candidate}}, []map[string]any{}
 					if shape == "finalize" {
 						args = o.finalize("refused", evidenceFinal("refused.png", "image/png", candidate))
+						if tc.staged {
+							// The final request must have bytes to publish.
+							mcpToolText(t, h.handler, evidenceOwner, evidenceTool, first)
+							setup = append(setup, first)
+						} else {
+							about = evidenceBytes{none: "a claim of this stage cannot stage a chunk, so there are no bytes to publish"}
+						}
+					}
+					if tc.end != nil {
+						tc.end(t, o)
 					}
 					if tc.args != nil {
 						tc.args(args)
 					}
-					h.requireRefused(t, evidenceOwner, args, tc.code, tc.message, candidate)
+					requireStatedBytes(t, setup, args, about)
+					h.requireRefused(t, evidenceOwner, args, tc.code, tc.message, about)
 				})
 			}
 		}
@@ -358,114 +475,126 @@ func TestImplementerEvidenceRefusals(t *testing.T) {
 					t.Errorf("%s: answer=%+v, want the generic answer %q", name, got, want)
 				}
 			}
+			for _, workspace := range evidenceWorkspaces {
+				if found := h.file(t, workspace, candidate); found != "" {
+					t.Fatalf("a refused call left its bytes in workspace %s: %s", workspace, found)
+				}
+			}
 			if after := h.snapshot(t, "demo"); !slices.Equal(after, before) {
 				t.Fatalf("a refused call changed the store: %v→%v", before, after)
 			}
 			mine.upload(t, "private", "private.png", "image/png", candidate)
+			if h.file(t, "demo", candidate) == "" {
+				t.Fatal("the accepted upload of the same bytes stored no file")
+			}
 		})
 	})
 
-	// Each upload case sends valid setup calls and then the refused one.
+	// Each upload case sends valid setup calls and then the refused one, and
+	// names the bytes that the refused call could store.
 	type step = map[string]any
 	png := map[string]any{"content_type": "image/png"}
 	big := make([]byte, 3<<20)
+	sends := func(contents ...[]byte) evidenceBytes { return evidenceBytes{sent: contents} }
 	for _, group := range []struct {
 		name  string
 		cases []evidenceUploadCase
 	}{
 		{"chunks", []evidenceUploadCase{
-			{"unsupported type", "evidence_type", "This file type is not supported.", func(o evidenceOrder, file []byte) ([]step, step) {
-				return nil, o.chunk("u", 0, testimage.GIF("chunk type"), step{"content_type": "image/gif"})
+			{"unsupported type", "evidence_type", "This file type is not supported.", func(o evidenceOrder, file []byte) ([]step, step, evidenceBytes) {
+				gif := testimage.GIF("chunk type")
+				return nil, o.chunk("u", 0, gif, step{"content_type": "image/gif"}), sends(gif)
 			}},
-			{"declared size over the limit", "evidence_limit", "The declared size exceeds the media limit.", func(o evidenceOrder, file []byte) ([]step, step) {
-				return nil, o.chunk("u", 0, file, step{"content_type": "image/png", "size_bytes": 10<<20 + 1})
+			{"declared size over the limit", "evidence_limit", "The declared size exceeds the media limit.", func(o evidenceOrder, file []byte) ([]step, step, evidenceBytes) {
+				return nil, o.chunk("u", 0, file, step{"content_type": "image/png", "size_bytes": 10<<20 + 1}), sends(file)
 			}},
-			{"running total over the limit", "evidence_total", "The chunks exceed the media limit.", func(o evidenceOrder, file []byte) ([]step, step) {
-				return []step{o.chunk("u", 0, big, png), o.chunk("u", 1, big, nil), o.chunk("u", 2, big, nil)}, o.chunk("u", 3, big, nil)
+			{"running total over the limit", "evidence_total", "The chunks exceed the media limit.", func(o evidenceOrder, file []byte) ([]step, step, evidenceBytes) {
+				return []step{o.chunk("u", 0, big, png), o.chunk("u", 1, big, nil), o.chunk("u", 2, big, nil)}, o.chunk("u", 3, big, nil), sends(big, bytes.Repeat(big, 4))
 			}},
-			{"no first chunk", "evidence_missing", "The upload lacks a chunk.", func(o evidenceOrder, file []byte) ([]step, step) {
-				return nil, o.chunk("u", 1, file, nil)
+			{"no first chunk", "evidence_missing", "The upload lacks a chunk.", func(o evidenceOrder, file []byte) ([]step, step, evidenceBytes) {
+				return nil, o.chunk("u", 1, file, nil), sends(file)
 			}},
-			{"skipped index", "evidence_order", "Send the next chunk in order.", func(o evidenceOrder, file []byte) ([]step, step) {
-				return []step{o.chunk("u", 0, file[:10], png)}, o.chunk("u", 2, file[10:], nil)
+			{"skipped index", "evidence_order", "Send the next chunk in order.", func(o evidenceOrder, file []byte) ([]step, step, evidenceBytes) {
+				return []step{o.chunk("u", 0, file[:10], png)}, o.chunk("u", 2, file[10:], nil), sends(file[10:], file)
 			}},
-			{"changed retry bytes", "evidence_conflict", "This chunk already has different bytes.", func(o evidenceOrder, file []byte) ([]step, step) {
-				return []step{o.chunk("u", 0, file[:10], png), o.chunk("u", 0, file[:10], png)}, o.chunk("u", 0, file[:11], png)
+			{"changed retry bytes", "evidence_conflict", "This chunk already has different bytes.", func(o evidenceOrder, file []byte) ([]step, step, evidenceBytes) {
+				return []step{o.chunk("u", 0, file[:10], png), o.chunk("u", 0, file[:10], png)}, o.chunk("u", 0, file[:11], png), sends(file[:11])
 			}},
-			{"changed retry declaration", "evidence_conflict", "This chunk already has different bytes.", func(o evidenceOrder, file []byte) ([]step, step) {
-				return []step{o.chunk("u", 0, file, png)}, o.chunk("u", 0, file, step{"content_type": "image/jpeg"})
+			{"changed retry declaration", "evidence_conflict", "This chunk already has different bytes.", func(o evidenceOrder, file []byte) ([]step, step, evidenceBytes) {
+				return []step{o.chunk("u", 0, file, png)}, o.chunk("u", 0, file, step{"content_type": "image/jpeg"}), sends(file)
 			}},
-			{"past the declared size", "evidence_overrun", "The chunk exceeds the declared file size.", func(o evidenceOrder, file []byte) ([]step, step) {
-				return []step{o.chunk("u", 0, file[:10], step{"content_type": "image/png", "size_bytes": 11})}, o.chunk("u", 1, file[10:12], nil)
+			{"past the declared size", "evidence_overrun", "The chunk exceeds the declared file size.", func(o evidenceOrder, file []byte) ([]step, step, evidenceBytes) {
+				return []step{o.chunk("u", 0, file[:10], step{"content_type": "image/png", "size_bytes": 11})}, o.chunk("u", 1, file[10:12], nil), sends(file[10:12], file[:12])
 			}},
-			{"later chunk of a discarded upload", "evidence_target", "The upload ID does not match.", func(o evidenceOrder, file []byte) ([]step, step) {
-				return []step{o.chunk("u", 0, file[:10], png), o.chunk("next", 0, file[:5], png)}, o.chunk("u", 1, file[10:], nil)
+			{"later chunk of a discarded upload", "evidence_target", "The upload ID does not match.", func(o evidenceOrder, file []byte) ([]step, step, evidenceBytes) {
+				return []step{o.chunk("u", 0, file[:10], png), o.chunk("next", 0, file[:5], png)}, o.chunk("u", 1, file[10:], nil), sends(file[10:], file)
 			}},
-			{"invalid base64", "evidence_base64", "The chunk is not valid base64.", func(o evidenceOrder, file []byte) ([]step, step) {
-				return nil, o.args("u", step{"index": 0, "content": "not base64!", "content_type": "image/png"})
+			{"invalid base64", "evidence_base64", "The chunk is not valid base64.", func(o evidenceOrder, file []byte) ([]step, step, evidenceBytes) {
+				return nil, o.args("u", step{"index": 0, "content": "not base64!", "content_type": "image/png"}), evidenceBytes{none: "the content does not decode to any bytes"}
 			}},
-			{"base64 with a line break", "evidence_base64", "The chunk is not valid base64.", func(o evidenceOrder, file []byte) ([]step, step) {
+			{"base64 with a line break", "evidence_base64", "The chunk is not valid base64.", func(o evidenceOrder, file []byte) ([]step, step, evidenceBytes) {
 				encoded := base64.StdEncoding.EncodeToString(file)
-				return nil, o.args("u", step{"index": 0, "content": encoded[:8] + "\n" + encoded[8:], "content_type": "image/png"})
+				return nil, o.args("u", step{"index": 0, "content": encoded[:8] + "\n" + encoded[8:], "content_type": "image/png"}), sends(file)
 			}},
-			{"one byte over 3 MiB", "evidence_chunk", "The chunk exceeds 3 MiB.", func(o evidenceOrder, file []byte) ([]step, step) {
-				return nil, o.chunk("u", 0, paddedPNG("oversized chunk", 3<<20+1), png)
+			{"one byte over 3 MiB", "evidence_chunk", "The chunk exceeds 3 MiB.", func(o evidenceOrder, file []byte) ([]step, step, evidenceBytes) {
+				oversized := paddedPNG("oversized chunk", 3<<20+1)
+				return nil, o.chunk("u", 0, oversized, png), sends(oversized)
 			}},
-			{"33rd chunk", "evidence_count", "The upload exceeds 32 chunks.", func(o evidenceOrder, file []byte) ([]step, step) {
+			{"33rd chunk", "evidence_count", "The upload exceeds 32 chunks.", func(o evidenceOrder, file []byte) ([]step, step, evidenceBytes) {
 				setup := []step{o.chunk("u", 0, file[:1], png)}
 				for index := 1; index < 32; index++ {
 					setup = append(setup, o.chunk("u", index, file[index:index+1], nil))
 				}
-				return setup, o.chunk("u", 32, file[32:], nil)
+				return setup, o.chunk("u", 32, file[32:], nil), sends(file[32:], file)
 			}},
-			{"chunk of a finished upload", "evidence_replay", "This upload already finished with different details.", func(o evidenceOrder, file []byte) ([]step, step) {
+			{"chunk of a finished upload", "evidence_replay", "This upload already finished with different details.", func(o evidenceOrder, file []byte) ([]step, step, evidenceBytes) {
 				done := testimage.PNG("finished before a chunk")
-				return []step{o.chunk("u", 0, done, png), o.finalize("u", evidenceFinal("done.png", "image/png", done))}, o.chunk("u", 0, file, png)
+				return []step{o.chunk("u", 0, done, png), o.finalize("u", evidenceFinal("done.png", "image/png", done))}, o.chunk("u", 0, file, png), evidenceBytes{sent: [][]byte{file}, kept: [][]byte{done}}
 			}},
 		}},
 		{"finalize", []evidenceUploadCase{
-			{"unsupported type", "evidence_type", "This file type is not supported.", func(o evidenceOrder, file []byte) ([]step, step) {
-				return []step{o.chunk("u", 0, file, png)}, o.finalize("u", evidenceFinal("a.txt", "text/plain", file))
+			{"unsupported type", "evidence_type", "This file type is not supported.", func(o evidenceOrder, file []byte) ([]step, step, evidenceBytes) {
+				return []step{o.chunk("u", 0, file, png)}, o.finalize("u", evidenceFinal("a.txt", "text/plain", file)), sends(file)
 			}},
-			{"size over the limit", "evidence_limit", "The declared size exceeds the media limit.", func(o evidenceOrder, file []byte) ([]step, step) {
-				return []step{o.chunk("u", 0, file, png)}, o.finalize("u", evidenceArgs(evidenceFinal("a.png", "image/png", file), step{"size_bytes": 10<<20 + 1}))
+			{"size over the limit", "evidence_limit", "The declared size exceeds the media limit.", func(o evidenceOrder, file []byte) ([]step, step, evidenceBytes) {
+				return []step{o.chunk("u", 0, file, png)}, o.finalize("u", evidenceArgs(evidenceFinal("a.png", "image/png", file), step{"size_bytes": 10<<20 + 1})), sends(file)
 			}},
-			{"nothing sent", "evidence_missing", "The upload lacks a chunk.", func(o evidenceOrder, file []byte) ([]step, step) {
-				return nil, o.finalize("u", evidenceFinal("a.png", "image/png", file))
+			{"nothing sent", "evidence_missing", "The upload lacks a chunk.", func(o evidenceOrder, file []byte) ([]step, step, evidenceBytes) {
+				return nil, o.finalize("u", evidenceFinal("a.png", "image/png", file)), evidenceBytes{none: "the upload has no chunk, so there are no bytes to publish"}
 			}},
-			{"incomplete declared file", "evidence_missing", "The upload lacks a chunk.", func(o evidenceOrder, file []byte) ([]step, step) {
-				return []step{o.chunk("u", 0, file[:20], step{"content_type": "image/png", "size_bytes": len(file)})}, o.finalize("u", evidenceFinal("a.png", "image/png", file))
+			{"incomplete declared file", "evidence_missing", "The upload lacks a chunk.", func(o evidenceOrder, file []byte) ([]step, step, evidenceBytes) {
+				return []step{o.chunk("u", 0, file[:20], step{"content_type": "image/png", "size_bytes": len(file)})}, o.finalize("u", evidenceFinal("a.png", "image/png", file)), sends(file[:20], file)
 			}},
-			{"wrong size", "evidence_size", "The final size differs from the upload.", func(o evidenceOrder, file []byte) ([]step, step) {
-				return []step{o.chunk("u", 0, file, png)}, o.finalize("u", evidenceArgs(evidenceFinal("a.png", "image/png", file), step{"size_bytes": len(file) + 1}))
+			{"wrong size", "evidence_size", "The final size differs from the upload.", func(o evidenceOrder, file []byte) ([]step, step, evidenceBytes) {
+				return []step{o.chunk("u", 0, file, png)}, o.finalize("u", evidenceArgs(evidenceFinal("a.png", "image/png", file), step{"size_bytes": len(file) + 1})), sends(file)
 			}},
-			{"another size than declared", "evidence_size", "The final size differs from the upload.", func(o evidenceOrder, file []byte) ([]step, step) {
-				return []step{o.chunk("u", 0, file, step{"content_type": "image/png", "size_bytes": len(file) + 1})}, o.finalize("u", evidenceFinal("a.png", "image/png", file))
+			{"another size than declared", "evidence_size", "The final size differs from the upload.", func(o evidenceOrder, file []byte) ([]step, step, evidenceBytes) {
+				return []step{o.chunk("u", 0, file, step{"content_type": "image/png", "size_bytes": len(file) + 1})}, o.finalize("u", evidenceFinal("a.png", "image/png", file)), sends(file)
 			}},
-			{"wrong hash", "evidence_hash", "The file hash differs from the upload.", func(o evidenceOrder, file []byte) ([]step, step) {
-				return []step{o.chunk("u", 0, file, png)}, o.finalize("u", evidenceArgs(evidenceFinal("a.png", "image/png", file), step{"sha256": contentHash([]byte("another file"))}))
+			{"wrong hash", "evidence_hash", "The file hash differs from the upload.", func(o evidenceOrder, file []byte) ([]step, step, evidenceBytes) {
+				return []step{o.chunk("u", 0, file, png)}, o.finalize("u", evidenceArgs(evidenceFinal("a.png", "image/png", file), step{"sha256": contentHash([]byte("another file"))})), sends(file, []byte("another file"))
 			}},
-			{"another upload finished", "evidence_target", "The upload ID does not match.", func(o evidenceOrder, file []byte) ([]step, step) {
+			{"another upload finished", "evidence_target", "The upload ID does not match.", func(o evidenceOrder, file []byte) ([]step, step, evidenceBytes) {
 				done := testimage.PNG("finished before another ID")
-				return []step{o.chunk("u", 0, done, png), o.finalize("u", evidenceFinal("done.png", "image/png", done))}, o.finalize("v", evidenceFinal("a.png", "image/png", file))
+				return []step{o.chunk("u", 0, done, png), o.finalize("u", evidenceFinal("done.png", "image/png", done))}, o.finalize("v", evidenceFinal("a.png", "image/png", file)), evidenceBytes{kept: [][]byte{done}, none: "the named upload has no chunk, so there are no bytes to publish"}
 			}},
-			{"changed repeat", "evidence_replay", "This upload already finished with different details.", func(o evidenceOrder, file []byte) ([]step, step) {
+			{"changed repeat", "evidence_replay", "This upload already finished with different details.", func(o evidenceOrder, file []byte) ([]step, step, evidenceBytes) {
 				done := testimage.PNG("finished before a change")
 				final := evidenceFinal("done.png", "image/png", done)
-				return []step{o.chunk("u", 0, done, png), o.finalize("u", final), o.finalize("u", final)}, o.finalize("u", evidenceArgs(final, step{"name": "renamed.png"}))
+				return []step{o.chunk("u", 0, done, png), o.finalize("u", final), o.finalize("u", final)}, o.finalize("u", evidenceArgs(final, step{"name": "renamed.png"})), evidenceBytes{kept: [][]byte{done}, none: "the upload already finished, so its bytes are the kept file"}
 			}},
-			{"corrupt image", "evidence_media", "The bytes do not match the file type.", func(o evidenceOrder, file []byte) ([]step, step) {
+			{"corrupt image", "evidence_media", "The bytes do not match the file type.", func(o evidenceOrder, file []byte) ([]step, step, evidenceBytes) {
 				corrupt := file[:len(file)-14]
-				return []step{o.chunk("u", 0, corrupt, png)}, o.finalize("u", evidenceFinal("a.png", "image/png", corrupt))
+				return []step{o.chunk("u", 0, corrupt, png)}, o.finalize("u", evidenceFinal("a.png", "image/png", corrupt)), sends(corrupt)
 			}},
-			{"another image type", "evidence_media", "The bytes do not match the file type.", func(o evidenceOrder, file []byte) ([]step, step) {
-				return []step{o.chunk("u", 0, file, step{"content_type": "image/jpeg"})}, o.finalize("u", evidenceFinal("a.jpg", "image/jpeg", file))
+			{"another image type", "evidence_media", "The bytes do not match the file type.", func(o evidenceOrder, file []byte) ([]step, step, evidenceBytes) {
+				return []step{o.chunk("u", 0, file, step{"content_type": "image/jpeg"})}, o.finalize("u", evidenceFinal("a.jpg", "image/jpeg", file)), sends(file)
 			}},
-			{"false recording", "evidence_media", "The bytes do not match the file type.", func(o evidenceOrder, file []byte) ([]step, step) {
-				return []step{o.chunk("u", 0, file, step{"content_type": "video/mp4"})}, o.finalize("u", evidenceFinal("a.mp4", "video/mp4", file))
+			{"false recording", "evidence_media", "The bytes do not match the file type.", func(o evidenceOrder, file []byte) ([]step, step, evidenceBytes) {
+				return []step{o.chunk("u", 0, file, step{"content_type": "video/mp4"})}, o.finalize("u", evidenceFinal("a.mp4", "video/mp4", file)), sends(file)
 			}},
-			{"another type than the first chunk", "evidence_media", "The bytes do not match the file type.", func(o evidenceOrder, file []byte) ([]step, step) {
-				return []step{o.chunk("u", 0, file, step{"content_type": "image/webp"})}, o.finalize("u", evidenceFinal("a.png", "image/png", file))
+			{"another type than the first chunk", "evidence_media", "The bytes do not match the file type.", func(o evidenceOrder, file []byte) ([]step, step, evidenceBytes) {
+				return []step{o.chunk("u", 0, file, step{"content_type": "image/webp"})}, o.finalize("u", evidenceFinal("a.png", "image/png", file)), sends(file)
 			}},
 		}},
 		{"shape", evidenceShapeCases()},
@@ -476,11 +605,12 @@ func TestImplementerEvidenceRefusals(t *testing.T) {
 				t.Run(tc.name, func(t *testing.T) {
 					o := h.implement(t)
 					file := testimage.PNG("candidate " + group.name + tc.name)
-					setup, refused := tc.build(o, file)
+					setup, refused, about := tc.build(o, file)
+					requireStatedBytes(t, setup, refused, about)
 					for _, args := range setup {
 						mcpToolText(t, h.handler, evidenceOwner, evidenceTool, args)
 					}
-					h.requireRefused(t, evidenceOwner, refused, tc.code, tc.message, file)
+					h.requireRefused(t, evidenceOwner, refused, tc.code, tc.message, about)
 				})
 			}
 		})
@@ -494,10 +624,10 @@ func TestImplementerEvidenceRefusals(t *testing.T) {
 		corrupt := testimage.PNG("corrupt before good")
 		corrupt = corrupt[:len(corrupt)-14]
 		mcpToolText(t, h.handler, evidenceOwner, evidenceTool, o.chunk("bad", 0, corrupt, png))
-		h.requireRefused(t, evidenceOwner, o.finalize("bad", evidenceFinal("bad.png", "image/png", corrupt)), "evidence_media", "The bytes do not match the file type.", corrupt)
+		h.requireRefused(t, evidenceOwner, o.finalize("bad", evidenceFinal("bad.png", "image/png", corrupt)), "evidence_media", "The bytes do not match the file type.", evidenceBytes{sent: [][]byte{corrupt}})
 		good := testimage.PNG("good after corrupt")
 		o.upload(t, "good", "good.png", "image/png", good)
-		h.requireRefused(t, evidenceOwner, o.finalize("bad", evidenceFinal("bad.png", "image/png", corrupt)), "evidence_target", "The upload ID does not match.", corrupt)
+		h.requireRefused(t, evidenceOwner, o.finalize("bad", evidenceFinal("bad.png", "image/png", corrupt)), "evidence_target", "The upload ID does not match.", evidenceBytes{sent: [][]byte{corrupt}, kept: [][]byte{good}})
 		artifacts, err := h.st.ListArtifactsForOwners(h.ctx, store.ArtifactOwners{TaskIDs: []string{o.task}})
 		requireOKHTTP(t, err)
 		if got := artifactIDs(artifacts); !slices.Equal(got, []string{contentHash(good)}) {
@@ -510,7 +640,7 @@ func TestImplementerEvidenceRefusals(t *testing.T) {
 		file := testimage.PNG("corrected finalize")
 		mcpToolText(t, h.handler, evidenceOwner, evidenceTool, o.chunk("u", 0, file, png))
 		wrong := evidenceArgs(evidenceFinal("a.png", "image/png", file), map[string]any{"sha256": contentHash([]byte("wrong"))})
-		h.requireRefused(t, evidenceOwner, o.finalize("u", wrong), "evidence_hash", "The file hash differs from the upload.", file)
+		h.requireRefused(t, evidenceOwner, o.finalize("u", wrong), "evidence_hash", "The file hash differs from the upload.", evidenceBytes{sent: [][]byte{file, []byte("wrong")}})
 		first := mcpToolText(t, h.handler, evidenceOwner, evidenceTool, o.finalize("u", evidenceFinal("a.png", "image/png", file)))
 		if again := mcpToolText(t, h.handler, evidenceOwner, evidenceTool, o.finalize("u", evidenceFinal("a.png", "image/png", file))); again != first {
 			t.Fatalf("repeated finalize=%s, want %s", again, first)
@@ -520,53 +650,63 @@ func TestImplementerEvidenceRefusals(t *testing.T) {
 
 type evidenceUploadCase struct {
 	name, code, message string
-	build               func(o evidenceOrder, file []byte) (setup []map[string]any, refused map[string]any)
+	build               func(o evidenceOrder, file []byte) (setup []map[string]any, refused map[string]any, about evidenceBytes)
 }
 
 // evidenceShapeCases are the requests that are neither one chunk nor one
-// finalize.
+// finalize. A malformed final request follows an accepted chunk, so its upload
+// has bytes that a wrong acceptance would publish.
 func evidenceShapeCases() []evidenceUploadCase {
 	var cases []evidenceUploadCase
-	add := func(name string, build func(o evidenceOrder, chunk, final map[string]any) map[string]any) {
-		cases = append(cases, evidenceUploadCase{name, "evidence_input", "Send one chunk or one final request.", func(o evidenceOrder, file []byte) ([]map[string]any, map[string]any) {
-			return nil, build(o, o.chunk("u", 0, file, map[string]any{"content_type": "image/png"}), evidenceFinal("a.png", "image/png", file))
+	add := func(name, none string, build func(o evidenceOrder, chunk map[string]any) map[string]any) {
+		cases = append(cases, evidenceUploadCase{name, "evidence_input", "Send one chunk or one final request.", func(o evidenceOrder, file []byte) ([]map[string]any, map[string]any, evidenceBytes) {
+			about := evidenceBytes{none: none}
+			if none == "" {
+				about.sent = [][]byte{file}
+			}
+			return nil, build(o, o.chunk("u", 0, file, map[string]any{"content_type": "image/png"})), about
+		}})
+	}
+	addFinal := func(name string, change func(final map[string]any)) {
+		cases = append(cases, evidenceUploadCase{name, "evidence_input", "Send one chunk or one final request.", func(o evidenceOrder, file []byte) ([]map[string]any, map[string]any, evidenceBytes) {
+			final := evidenceFinal("a.png", "image/png", file)
+			change(final)
+			return []map[string]any{o.chunk("u", 0, file, map[string]any{"content_type": "image/png"})}, o.finalize("u", final), evidenceBytes{sent: [][]byte{file}}
 		}})
 	}
 	set := func(name string, key string, value any) {
-		add(name, func(_ evidenceOrder, chunk, _ map[string]any) map[string]any {
+		add(name, "", func(_ evidenceOrder, chunk map[string]any) map[string]any {
 			return evidenceArgs(chunk, map[string]any{key: value})
 		})
 	}
 	setFinal := func(name string, key string, value any) {
-		add(name, func(o evidenceOrder, _, final map[string]any) map[string]any {
-			return o.finalize("u", evidenceArgs(final, map[string]any{key: value}))
-		})
+		addFinal(name, func(final map[string]any) { final[key] = value })
 	}
 	drop := func(name string, key string) {
-		add(name, func(_ evidenceOrder, chunk, _ map[string]any) map[string]any {
+		add(name, "", func(_ evidenceOrder, chunk map[string]any) map[string]any {
 			delete(chunk, key)
 			return chunk
 		})
 	}
-	add("both shapes", func(_ evidenceOrder, chunk, final map[string]any) map[string]any {
-		return evidenceArgs(chunk, map[string]any{"finalize": final})
+	cases = append(cases, evidenceUploadCase{"both shapes", "evidence_input", "Send one chunk or one final request.", func(o evidenceOrder, file []byte) ([]map[string]any, map[string]any, evidenceBytes) {
+		return nil, o.chunk("u", 0, file, map[string]any{"content_type": "image/png", "finalize": evidenceFinal("a.png", "image/png", file)}), evidenceBytes{sent: [][]byte{file}}
+	}})
+	add("neither shape", "the call has no content", func(o evidenceOrder, _ map[string]any) map[string]any { return o.args("u", nil) })
+	add("no content", "the call has no content", func(_ evidenceOrder, chunk map[string]any) map[string]any {
+		delete(chunk, "content")
+		return chunk
 	})
-	add("neither shape", func(o evidenceOrder, _, _ map[string]any) map[string]any { return o.args("u", nil) })
-	add("content type at a later index", func(o evidenceOrder, chunk, _ map[string]any) map[string]any {
-		return evidenceArgs(chunk, map[string]any{"index": 1})
+	add("empty content", "the content is empty", func(_ evidenceOrder, chunk map[string]any) map[string]any {
+		return evidenceArgs(chunk, map[string]any{"content": ""})
 	})
-	add("finalize without a hash", func(o evidenceOrder, _, final map[string]any) map[string]any {
-		delete(final, "sha256")
-		return o.finalize("u", final)
-	})
+	set("content type at a later index", "index", 1)
+	addFinal("finalize without a hash", func(final map[string]any) { delete(final, "sha256") })
 	drop("no content type at index 0", "content_type")
-	drop("no content", "content")
 	drop("no index", "index")
 	drop("no upload ID", "upload_id")
 	drop("no workspace", "workspace_id")
 	set("caller target", "task_id", evidenceOtherTask)
 	set("caller role", "role", "task_context")
-	set("empty content", "content", "")
 	set("null index", "index", nil)
 	set("fractional index", "index", 0.5)
 	set("negative index", "index", -1)
@@ -621,7 +761,7 @@ func TestImplementerEvidenceMedia(t *testing.T) {
 	t.Run("one byte over the limit", func(t *testing.T) {
 		for contentType, limit := range map[string]int{"image/png": 10 << 20, "image/webp": 10 << 20, "video/mp4": 25 << 20} {
 			o := h.implement(t)
-			h.requireRefused(t, evidenceOwner, o.chunk("over", 0, []byte("x"), map[string]any{"content_type": contentType, "size_bytes": limit + 1}), "evidence_limit", "The declared size exceeds the media limit.", nil)
+			h.requireRefused(t, evidenceOwner, o.chunk("over", 0, []byte("x"), map[string]any{"content_type": contentType, "size_bytes": limit + 1}), "evidence_limit", "The declared size exceeds the media limit.", evidenceBytes{sent: [][]byte{[]byte("x")}})
 			// The limit itself is accepted.
 			mcpToolText(t, h.handler, evidenceOwner, evidenceTool, o.chunk("over", 0, []byte("x"), map[string]any{"content_type": contentType, "size_bytes": limit}))
 		}

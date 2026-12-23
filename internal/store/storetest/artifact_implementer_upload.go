@@ -22,7 +22,8 @@ import (
 
 // ImplementerEvidenceRows is everything an evidence upload can leave behind,
 // each list sorted and with its repeats. Staging holds one entry per manifest
-// or chunk row, Blobs one per stored file, and Links one per link row.
+// or chunk row with the hash of its contents, Blobs one per stored file, and
+// Links one per link row.
 type ImplementerEvidenceRows struct {
 	Staging []string
 	Blobs   []string

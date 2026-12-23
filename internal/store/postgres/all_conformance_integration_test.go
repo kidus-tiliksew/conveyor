@@ -276,7 +276,7 @@ func TestPostgresConformanceIntegration(t *testing.T) {
 					return values
 				}
 				return storetest.ImplementerEvidenceRows{
-					Staging: column(`SELECT attempt_id||'|'||upload_id||'|'||chunk_index||CASE WHEN chunk_index<0 THEN '' ELSE '|'||encode(sha256(content),'hex') END FROM implementer_uploads WHERE workspace_id=$1`),
+					Staging: column(`SELECT attempt_id||'|'||upload_id||'|'||chunk_index||'|'||encode(sha256(CASE WHEN chunk_index<0 THEN convert_to(header::text,'UTF8') ELSE content END),'hex') FROM implementer_uploads WHERE workspace_id=$1`),
 					Blobs:   column(`SELECT id FROM artifacts WHERE workspace_id=$1`),
 					Links:   column(`SELECT artifact_id||'|'||COALESCE(task_id,'')||'|'||role FROM artifact_links WHERE workspace_id=$1`),
 				}

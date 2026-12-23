@@ -412,7 +412,7 @@ func TestSingleStoreConformanceIntegration(t *testing.T) {
 					return values
 				}
 				return storetest.ImplementerEvidenceRows{
-					Staging: column(`SELECT CONCAT(attempt_id,'|',upload_id,'|',chunk_index,IF(chunk_index<0,'',CONCAT('|',SHA2(content,256)))) FROM implementer_uploads WHERE workspace_id=?`),
+					Staging: column(`SELECT CONCAT(attempt_id,'|',upload_id,'|',chunk_index,'|',IF(chunk_index<0,SHA2(header,256),SHA2(content,256))) FROM implementer_uploads WHERE workspace_id=?`),
 					Blobs:   column(`SELECT id FROM artifacts WHERE workspace_id=?`),
 					Links:   column(`SELECT CONCAT(artifact_id,'|',COALESCE(task_id,''),'|',role) FROM artifact_links WHERE workspace_id=?`),
 				}

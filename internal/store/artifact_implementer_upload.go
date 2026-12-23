@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -824,8 +825,8 @@ func (m *memory) ExpireImplementerUploads(ctx context.Context, limit int) (int, 
 }
 
 // ImplementerUploadStagingForTest lists the staging rows that the in-memory
-// backend st holds for workspace: one entry per manifest and one per chunk
-// with the hash of its bytes.
+// backend st holds for workspace: one entry per manifest with the hash of its
+// contents, and one per chunk with the hash of its bytes.
 func ImplementerUploadStagingForTest(st Store, workspace string) []string {
 	var m *memory
 	switch backend := st.(type) {
@@ -841,7 +842,11 @@ func ImplementerUploadStagingForTest(st Store, workspace string) []string {
 		if key.workspace != workspace {
 			continue
 		}
-		rows = append(rows, key.attemptID+"||-1")
+		manifest, err := json.Marshal(upload.manifest)
+		if err != nil {
+			panic(err)
+		}
+		rows = append(rows, key.attemptID+"||-1|"+implementerEvidenceDigest(manifest))
 		for chunk, content := range upload.chunks {
 			rows = append(rows, fmt.Sprintf("%s|%s|%d|%s", key.attemptID, chunk.uploadID, chunk.index, implementerEvidenceDigest(content)))
 		}
