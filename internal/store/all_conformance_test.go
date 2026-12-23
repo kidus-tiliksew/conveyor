@@ -23,6 +23,13 @@ func TestMemoryConformance(t *testing.T) {
 			service := &workorder.Service{Store: st, ConfigProvider: func(context.Context) (*config.Config, error) { return cfg, nil }}
 			return service.Claim
 		},
+		ListPage: func(st store.Store) func(context.Context, store.LiveWorkOrderQuery, func(context.Context, []core.WorkOrder) []core.WorkOrder) ([]core.WorkOrder, int, error) {
+			service := &workorder.Service{Store: st}
+			return func(ctx context.Context, q store.LiveWorkOrderQuery, project func(context.Context, []core.WorkOrder) []core.WorkOrder) ([]core.WorkOrder, int, error) {
+				page, err := service.ListPage(ctx, q, project)
+				return page.Items, page.Total, err
+			}
+		},
 		UsageService: func(st store.Store) storetest.UsageServiceFuncs {
 			service := &workorder.Service{Store: st}
 			return storetest.UsageServiceFuncs{

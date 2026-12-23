@@ -241,6 +241,9 @@ type Factory struct {
 	// store, for the same reason. The overlapping-report cases require it and
 	// never skip.
 	UsageService func(store.Store) UsageServiceFuncs
+	// ListPage is workorder.Service.ListPage over a store, for the same
+	// reason. The queue re-entry case requires it and never skips.
+	ListPage ListPageFunc
 }
 
 func (f Factory) fresh(t *testing.T, repos []config.Repo) Fixture {
@@ -327,6 +330,7 @@ func RunAll(t *testing.T, factory Factory) {
 	})
 	run("OverlappingReports", func(t *testing.T) { runOverlappingReports(t, factory.fresh(t, nil), factory.UsageService) })
 	run("ClaimFailureStall", func(t *testing.T) { runClaimFailureStall(t, factory.fresh(t, nil), factory.ClaimService) })
+	run("QueueReentry", func(t *testing.T) { runQueueReentry(t, factory) })
 	run("TaskStartOver", func(t *testing.T) { runTaskStartOver(t, factory) })
 	run("MutationOutcomes", func(t *testing.T) { runMutationOutcomes(t, factory) })
 	run("StartOverSubscriptions", func(t *testing.T) { runStartOverSubscriptions(t, factory) })

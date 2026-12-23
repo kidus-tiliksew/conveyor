@@ -1791,12 +1791,7 @@ func (m *memory) ListLiveWorkOrders(ctx context.Context) ([]core.WorkOrder, erro
 		order.Assignee = m.taskAssigneeLocked(order.TaskID)
 		orders = append(orders, withoutAuthoritySnapshots(ProjectWorkOrderAt(order, now)))
 	}
-	sort.Slice(orders, func(i, j int) bool {
-		if orders[i].CreatedAt.Equal(orders[j].CreatedAt) {
-			return orders[i].ID < orders[j].ID
-		}
-		return orders[i].CreatedAt.Before(orders[j].CreatedAt)
-	})
+	sortLiveQueue(orders)
 	return orders, nil
 }
 
@@ -1809,10 +1804,11 @@ func (m *memory) ListLiveWorkOrderPage(ctx context.Context, q LiveWorkOrderQuery
 		if !slices.Contains(LiveWorkOrderStates, order.State) || scoped && selected != "" && m.tasks[order.TaskID].Workspace != selected || q.Stage != "" && order.Stage != q.Stage {
 			continue
 		}
-		if q.After != nil && (order.CreatedAt.Before(q.After.CreatedAt) || order.CreatedAt.Equal(q.After.CreatedAt) && order.ID <= q.After.ID) {
+		// The seek reads the projected queue entry, as the SQL predicate does.
+		order = ProjectWorkOrderAt(order, q.Now)
+		if q.After != nil && QueueKey(order).Compare(*q.After) <= 0 {
 			continue
 		}
-		order = ProjectWorkOrderAt(order, q.Now)
 		state := q.State
 		if state == "claimable" {
 			state = "queued"
@@ -1823,7 +1819,7 @@ func (m *memory) ListLiveWorkOrderPage(ctx context.Context, q LiveWorkOrderQuery
 		order.Assignee = m.taskAssigneeLocked(order.TaskID)
 		orders = append(orders, withoutAuthoritySnapshots(order))
 	}
-	sortWorkOrders(orders)
+	sortLiveQueue(orders)
 	total := len(orders)
 	start := min(q.Offset, total)
 	end := min(start+q.Limit, total)
@@ -1927,7 +1923,7 @@ func ProjectWorkOrderAt(order core.WorkOrder, now time.Time) core.WorkOrder {
 	order.DeclaredReviewSeats = copySeatCount(order.DeclaredReviewSeats)
 	order = NormalizeLegacyStaleWorkOrder(order, now)
 	if (order.State == core.WorkOrderQueued || order.State == core.WorkOrderClaimed) &&
-		!order.ExecutionDeadline.IsZero() && !order.ExecutionDeadline.After(now) {
+		clockElapsed(order.ExecutionDeadline, now) {
 		if order.State == core.WorkOrderClaimed {
 			order.LastAttemptID = order.AttemptID
 			clearClaimOwnership(&order)
@@ -1938,8 +1934,9 @@ func ProjectWorkOrderAt(order core.WorkOrder, now time.Time) core.WorkOrder {
 		order.LeaseExpiresAt = time.Time{}
 		return order
 	}
-	if order.State == core.WorkOrderClaimed && !order.LeaseExpiresAt.IsZero() && !order.LeaseExpiresAt.After(now) {
+	if order.State == core.WorkOrderClaimed && clockElapsed(order.LeaseExpiresAt, now) {
 		taskRunClaim := core.IsTaskRunClaimantID(order.ClaimantID)
+		reenterQueueAtLeaseExpiry(&order)
 		order.LastAttemptID = order.AttemptID
 		clearActiveAttempt(&order)
 		order.ClearExecutionPins()
@@ -2638,6 +2635,7 @@ func (m *memory) refreshWorkOrderLocked(ctx context.Context, order core.WorkOrde
 		}
 		attemptID := order.AttemptID
 		taskRunClaim := core.IsTaskRunClaimantID(order.ClaimantID)
+		reenterQueueAtLeaseExpiry(&order)
 		order.LastAttemptID = attemptID
 		clearActiveAttempt(&order)
 		order.ClearExecutionPins()
