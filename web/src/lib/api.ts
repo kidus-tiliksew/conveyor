@@ -63,9 +63,29 @@ function workspaceURL(path: string, workspace: string) {
   return `${path}${separator}workspace_id=${encodeURIComponent(workspace)}`
 }
 
+/**
+ * A failed JSON read. It keeps the HTTP status and the refusal code, so callers
+ * branch on them, never on message text. The header's code comes first, because
+ * it survives a body that cannot be read as JSON.
+ */
+export class JSONReadError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly code?: string,
+  ) {
+    super(message)
+  }
+}
+
 async function getJSON<T>(url: string, signal?: AbortSignal): Promise<T> {
   const response = await fetch(url, { signal })
-  if (!response.ok) throw new Error(apiErrorMessage(await response.text(), response.statusText))
+  if (!response.ok) {
+    const body = await response.text()
+    const sent: unknown = response.headers.get('X-Conveyor-Error-Code')?.trim() || membershipErrorCode(body)
+    const code = typeof sent === 'string' ? sent.trim() : ''
+    throw new JSONReadError(apiErrorMessage(body, response.statusText), response.status, code || undefined)
+  }
   return response.json() as Promise<T>
 }
 
