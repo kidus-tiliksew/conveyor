@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -212,6 +213,24 @@ func (s *Server) recoveryOrderTaskID(r *http.Request) string {
 	return order.TaskID
 }
 
+// recoveryRefusalStatus is the status of a refused recovery. A recovery that
+// names a task to wait for answers its own input, permission and lookup
+// refusals apart; every other refusal is a conflict, as before.
+func recoveryRefusalStatus(err error) int {
+	var refusal *core.Refusal
+	if errors.As(err, &refusal) {
+		switch refusal.Code {
+		case store.RecoveryWaitTaskInvalidCode, store.RecoveryWaitReasonMissingCode:
+			return http.StatusBadRequest
+		case store.RecoveryWaitForbiddenCode:
+			return http.StatusForbidden
+		case store.RecoveryWaitOrderNotFoundCode, store.RecoveryWaitTaskNotFoundCode:
+			return http.StatusNotFound
+		}
+	}
+	return http.StatusConflict
+}
+
 func (s *Server) recoverWorkOrder(w http.ResponseWriter, r *http.Request) {
 	if s.WorkOrders == nil {
 		http.Error(w, "work-order service unavailable", http.StatusServiceUnavailable)
@@ -224,6 +243,11 @@ func (s *Server) recoverWorkOrder(w http.ResponseWriter, r *http.Request) {
 		Verification *store.VerificationRecovery `json:"verification,omitempty"`
 		RequestID    string                      `json:"request_id"`
 		Direction    string                      `json:"direction"`
+		// WaitForTaskID names a task that the order's task must wait for. The
+		// raw value keeps an explicit null apart from an absent field, so a
+		// null is refused and never recovers the order without its wait
+		// (component-task-lifecycle rule 6).
+		WaitForTaskID json.RawMessage `json:"wait_for_task_id,omitempty"`
 	}
 	raw, err := readBoundedBody(w, r, 1<<20)
 	if errors.Is(err, errBodyTooLarge) {
@@ -247,11 +271,32 @@ func (s *Server) recoverWorkOrder(w http.ResponseWriter, r *http.Request) {
 		writeActionRefusal(w, http.StatusBadRequest, recoveryInvalidDirection(err, s.recoveryOrderTaskID(r)))
 		return
 	}
+	waiting, waitForTaskID := len(request.WaitForTaskID) > 0, ""
+	if waiting {
+		var named *string
+		if err := json.Unmarshal(request.WaitForTaskID, &named); err != nil || named == nil {
+			writeOperationError(w, r, store.RecoveryWaitRefusal(store.RecoveryWaitTaskInvalidCode, s.recoveryOrderTaskID(r), err), http.StatusBadRequest)
+			return
+		}
+		waitForTaskID = *named
+	}
 	r, releaseRouting := s.holdRouting(r)
 	defer releaseRouting()
-	order, err := s.WorkOrders.RecoverVerification(r.Context(), chi.URLParam(r, "id"), request.RequestID, request.Direction, request.Verification)
+	var order core.WorkOrder
+	if waiting {
+		order, err = s.WorkOrders.RecoverWaiting(r.Context(), chi.URLParam(r, "id"), request.RequestID, request.Direction, waitForTaskID, request.Verification)
+	} else {
+		order, err = s.WorkOrders.RecoverVerification(r.Context(), chi.URLParam(r, "id"), request.RequestID, request.Direction, request.Verification)
+	}
 	if err != nil {
-		writeOperationError(w, r, err, http.StatusConflict)
+		status := recoveryRefusalStatus(err)
+		var refusal *core.Refusal
+		if errors.As(err, &refusal) && (status == http.StatusBadRequest || status == http.StatusForbidden) {
+			// These two were refused before the recovery read the order, so
+			// the route names its task for the status step.
+			err = store.RecoveryWaitRefusal(refusal.Code, s.recoveryOrderTaskID(r), err)
+		}
+		writeOperationError(w, r, err, status)
 		return
 	}
 	// Recovering a stalled order is the person's participation in the

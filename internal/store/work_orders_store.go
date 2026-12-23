@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -2491,6 +2492,297 @@ func (m *memory) reviewSeatAcceptedLocked(order core.WorkOrder) bool {
 	return false
 }
 
+type recoveryWaitKey struct{}
+
+// WithRecoveryWait makes a work-order recovery add waitForTaskID as a
+// dependency of the order's task in the same transaction, with the recovery's
+// direction as the reason (req-bounded-automatic-recovery REQ-2;
+// component-task-lifecycle rule 6).
+func WithRecoveryWait(ctx context.Context, waitForTaskID string) context.Context {
+	return context.WithValue(ctx, recoveryWaitKey{}, waitForTaskID)
+}
+
+// RecoveryWaitRequested reports whether the recovery names a task to wait for.
+func RecoveryWaitRequested(ctx context.Context) bool {
+	_, ok := ctx.Value(recoveryWaitKey{}).(string)
+	return ok
+}
+
+// Stable codes of a recovery that names a task to wait for (DEC-255). The
+// recover route maps each one to its status.
+const (
+	RecoveryWaitTaskInvalidCode     = "recovery_wait_task_invalid"
+	RecoveryWaitReasonMissingCode   = "recovery_wait_reason_missing"
+	RecoveryWaitForbiddenCode       = "recovery_wait_forbidden"
+	RecoveryWaitOrderNotFoundCode   = "recovery_wait_order_not_found"
+	RecoveryWaitTaskNotFoundCode    = "recovery_wait_task_not_found"
+	RecoveryWaitStageCode           = "recovery_wait_stage"
+	RecoveryWaitSelfCode            = "recovery_wait_self"
+	RecoveryWaitTaskClosedCode      = "recovery_wait_task_closed"
+	RecoveryWaitTargetClosedCode    = "recovery_wait_target_closed"
+	RecoveryWaitCycleCode           = "recovery_wait_cycle"
+	RecoveryWaitRequestConflictCode = "recovery_wait_request_conflict"
+	RecoveryWaitVerificationCode    = "recovery_wait_verification"
+)
+
+// recoveryWaitMessages state what happened for each code.
+var recoveryWaitMessages = map[string]string{
+	RecoveryWaitTaskInvalidCode:     "The recovery request does not name a task to wait for.",
+	RecoveryWaitReasonMissingCode:   "A wait for another task needs a reason.",
+	RecoveryWaitForbiddenCode:       "You need recover_work and operate_gates to make a task wait for another task.",
+	RecoveryWaitOrderNotFoundCode:   "Conveyor cannot find this work order.",
+	RecoveryWaitTaskNotFoundCode:    "Conveyor cannot find the task that you named.",
+	RecoveryWaitStageCode:           core.WaitForTaskStageMessage,
+	RecoveryWaitSelfCode:            "A task cannot wait for itself.",
+	RecoveryWaitTaskClosedCode:      "This task is no longer open.",
+	RecoveryWaitTargetClosedCode:    "The task you named is no longer open.",
+	RecoveryWaitCycleCode:           "These tasks would wait for each other.",
+	RecoveryWaitRequestConflictCode: "This request ID was used for a different request.",
+	RecoveryWaitVerificationCode:    "Record verification results separately from waiting for a task.",
+}
+
+// RecoveryWaitRefusal refuses a recovery that names a task to wait for. taskID
+// is the order's task, or empty when the request resolved none. Neither act
+// happened (req-refusal-next-step REQ-1; DEC-255).
+func RecoveryWaitRefusal(code, taskID string, cause error) error {
+	message := recoveryWaitMessages[code]
+	if cause == nil {
+		cause = errors.New(code)
+	}
+	return Refuse(core.NewRefusal(cause, code, message,
+		"Conveyor did not recover the work order or change its dependencies.", core.StatusStep(taskID, core.RefusalOperator)))
+}
+
+// RecoveryWait is a validated request to wait for a task.
+type RecoveryWait struct {
+	TargetID  string
+	RequestID string
+	// Reason is the recovery's normalized direction.
+	Reason string
+	Actor  Actor
+}
+
+// PrepareRecoveryWait reads the wait a recovery carries, or nil when it
+// carries none. It refuses invalid input and a caller that is not a person
+// before any read. Each backend checks the person's rights again under its
+// lock with RecoveryWaitRoleAllows.
+func PrepareRecoveryWait(ctx context.Context, requestID, direction string) (*RecoveryWait, error) {
+	target, ok := ctx.Value(recoveryWaitKey{}).(string)
+	if !ok {
+		return nil, nil
+	}
+	wait := &RecoveryWait{TargetID: strings.TrimSpace(target), RequestID: strings.TrimSpace(requestID), Reason: strings.TrimSpace(direction), Actor: ActorFromContext(ctx)}
+	if wait.TargetID == "" {
+		return nil, RecoveryWaitRefusal(RecoveryWaitTaskInvalidCode, "", nil)
+	}
+	if wait.Reason == "" {
+		return nil, RecoveryWaitRefusal(RecoveryWaitReasonMissingCode, "", nil)
+	}
+	workspace, scoped := WorkspaceFromContext(ctx)
+	if !scoped || workspace == "" || wait.Actor.Role != core.ActorUser || wait.UserID() == "" {
+		return nil, RecoveryWaitRefusal(RecoveryWaitForbiddenCode, "", nil)
+	}
+	return wait, nil
+}
+
+// UserID is the account of the person who asked, or empty for any other actor.
+func (w RecoveryWait) UserID() string {
+	id, person := strings.CutPrefix(w.Actor.ID, "user:")
+	if !person {
+		return ""
+	}
+	return id
+}
+
+type recoveryWaitWithheldKey struct{}
+
+// WithRecoveryWaitRightWithheld takes one right away from the locked role
+// check of a wait. No role holds only one of the two rights, so backend
+// conformance fixtures prove each half of the check with it. It is an
+// in-process test hook, never a request field, and it can only refuse.
+func WithRecoveryWaitRightWithheld(ctx context.Context, right core.Capability) context.Context {
+	return context.WithValue(ctx, recoveryWaitWithheldKey{}, right)
+}
+
+// RecoveryWaitRoleAllows reports whether role may recover an order and change
+// a task's dependencies. A wait needs both rights (component-task-lifecycle
+// rule 6).
+func RecoveryWaitRoleAllows(ctx context.Context, role core.WorkspaceRole) bool {
+	withheld, _ := ctx.Value(recoveryWaitWithheldKey{}).(core.Capability)
+	for _, right := range []core.Capability{core.CapabilityRecoverWork, core.CapabilityOperateGates} {
+		if right == withheld || !core.RoleAllows(role, right) {
+			return false
+		}
+	}
+	return true
+}
+
+// Dependency is the dependency addition that the wait performs on taskID.
+func (w RecoveryWait) Dependency(taskID string) DependencyAdditionRequest {
+	return DependencyAdditionRequest{TaskID: taskID, DependsOnTaskID: w.TargetID, Reason: w.Reason, RequestID: w.RequestID}
+}
+
+// RecoveryWaitReceipts are the two durable receipts of one request ID: the
+// order's recovery and the workspace's dependency addition.
+type RecoveryWaitReceipts struct {
+	Recovered bool
+	Addition  *DependencyAdditionRequest
+	Actor     Actor
+}
+
+// Half reports that only one of the two receipts exists.
+func (r RecoveryWaitReceipts) Half() bool { return r.Recovered != (r.Addition != nil) }
+
+// Replay reports whether the request already happened as it is asked now. Both
+// receipts must exist and match the task, target, reason and actor. One
+// receipt alone, or a different input, is a conflict, because the request ID
+// then belongs to another act (component-task-lifecycle rule 9).
+func (w RecoveryWait) Replay(taskID string, receipts RecoveryWaitReceipts) (bool, error) {
+	if !receipts.Recovered && receipts.Addition == nil {
+		return false, nil
+	}
+	if receipts.Half() || *receipts.Addition != w.Dependency(taskID) || receipts.Actor.ID != w.Actor.ID || receipts.Actor.Role != w.Actor.Role {
+		return false, RecoveryWaitRefusal(RecoveryWaitRequestConflictCode, taskID, ErrTaskDependencyConflict)
+	}
+	return true, nil
+}
+
+// Refusal checks a fresh wait against the order and the locked states of its
+// task and of the named task. An absent state is a task that this workspace
+// does not have.
+func (w RecoveryWait) Refusal(ctx context.Context, order core.WorkOrder, states map[string]core.TaskState) error {
+	target, found := states[w.TargetID]
+	switch {
+	case VerificationRecoveryFromContext(ctx) != nil:
+		return RecoveryWaitRefusal(RecoveryWaitVerificationCode, order.TaskID, nil)
+	case core.WaitForTaskStageRefusal(order.Stage) != "":
+		return RecoveryWaitRefusal(RecoveryWaitStageCode, order.TaskID, nil)
+	case w.TargetID == order.TaskID:
+		return RecoveryWaitRefusal(RecoveryWaitSelfCode, order.TaskID, ErrTaskDependencyConflict)
+	case !found:
+		return RecoveryWaitRefusal(RecoveryWaitTaskNotFoundCode, order.TaskID, ErrNotFound)
+	case core.TaskTerminal(states[order.TaskID]):
+		return RecoveryWaitRefusal(RecoveryWaitTaskClosedCode, order.TaskID, ErrTaskTerminal)
+	case core.TaskTerminal(target):
+		return RecoveryWaitRefusal(RecoveryWaitTargetClosedCode, order.TaskID, ErrTaskTerminal)
+	}
+	return nil
+}
+
+// RecoveryWaitDependencyRefusal states a cycle that the shared dependency add
+// refused in this request's words and keeps every other error.
+func RecoveryWaitDependencyRefusal(taskID string, err error) error {
+	if errors.Is(err, ErrTaskDependencyCycle) {
+		return RecoveryWaitRefusal(RecoveryWaitCycleCode, taskID, err)
+	}
+	return err
+}
+
+// RecoveredAttemptOutcome is the outcome that a person's recovery leaves on
+// the order. A retry once after an identical failure keeps the failed
+// outcome, so the release that repeats the failure stops the order again at
+// once. The failure detail stays on every recovery. A recovery that waits for
+// a task, and any other recovery, starts a new comparison
+// (req-bounded-automatic-recovery REQ-2; DEC-207).
+func RecoveredAttemptOutcome(ctx context.Context, order core.WorkOrder) string {
+	if order.RetrySuppressed && order.RetrySuppressionReason == core.IdenticalFailureSuppressionReason && !RecoveryWaitRequested(ctx) {
+		return order.LastAttemptOutcome
+	}
+	return ""
+}
+
+// recoverWaitingLocked adds the dependency and recovers the order as one act.
+// Both run on a staged copy, so a refusal or a failure of either publishes no
+// edge, receipt, event, clock change or notice. The caller holds the store
+// mutex.
+func (m *memory) recoverWaitingLocked(ctx context.Context, lease taskops.TaskLease, id string, wait RecoveryWait, queueTimeout time.Duration, refreeze *RecoveryRefreeze) (core.WorkOrder, error) {
+	workspace, _ := WorkspaceFromContext(ctx)
+	member := memoryScopedKey{workspace: workspace, id: wait.UserID()}
+	if !m.workspaceMembers[member] || !RecoveryWaitRoleAllows(ctx, m.workspaceMemberRoles[member]) {
+		return core.WorkOrder{}, RecoveryWaitRefusal(RecoveryWaitForbiddenCode, "", nil)
+	}
+	order, ok := m.workOrders[id]
+	if !ok || m.tasks[order.TaskID].Workspace != workspace {
+		return core.WorkOrder{}, RecoveryWaitRefusal(RecoveryWaitOrderNotFoundCode, "", ErrNotFound)
+	}
+	if !lease.ValidForCommand(order.TaskID, string(core.WorkOrderCmdRecover)) {
+		return core.WorkOrder{}, fmt.Errorf("work-order recovery requires a valid taskops lease")
+	}
+	now := time.Now().UTC()
+	var receipts RecoveryWaitReceipts
+	_, receipts.Recovered = m.recoveries[workspace+"/"+id+"/"+wait.RequestID]
+	if prior, exists := m.dependencyAdditions[workspace+"\x00"+wait.RequestID]; exists {
+		receipts.Addition, receipts.Actor = &prior.Request, prior.Actor
+	}
+	if replay, err := wait.Replay(order.TaskID, receipts); err != nil || replay {
+		return ProjectWorkOrderAt(order, now), err
+	}
+	states := map[string]core.TaskState{}
+	for _, taskID := range []string{order.TaskID, wait.TargetID} {
+		if task, exists := m.tasks[taskID]; exists && task.Workspace == workspace {
+			states[taskID] = task.State
+		}
+	}
+	if err := wait.Refusal(ctx, order, states); err != nil {
+		return core.WorkOrder{}, err
+	}
+	projected := ProjectWorkOrderAt(order, now)
+	if err := m.recoveryRefusalLocked(projected); err != nil {
+		return core.WorkOrder{}, err
+	}
+	staged := m.stageTaskCreationLocked()
+	staged.recoveries, staged.dependencyAdditions = maps.Clone(m.recoveries), maps.Clone(m.dependencyAdditions)
+	// The staged events reach the caller's collector only once they commit.
+	stagedCtx := context.WithValue(ctx, occurrenceCollectorKey{}, (*OccurrenceCollector)(nil))
+	if _, err := staged.addTaskDependencyLocked(stagedCtx, wait.Dependency(order.TaskID), wait.Actor, now); err != nil {
+		return core.WorkOrder{}, RecoveryWaitDependencyRefusal(order.TaskID, err)
+	}
+	if err := VerificationFault(ctx, "wait_recovery"); err != nil {
+		return core.WorkOrder{}, err
+	}
+	order = staged.refreshWorkOrderLocked(stagedCtx, staged.workOrders[id], now)
+	if order.QueueBlockedAt.IsZero() {
+		order.QueueBlockedAt = now
+	}
+	recovered, err := staged.recoverOrderLocked(stagedCtx, order, wait.RequestID, wait.Reason, queueTimeout, now, refreeze, recoveryOperator, config.RecoveryPolicy{}, nil)
+	if err != nil {
+		return core.WorkOrder{}, err
+	}
+	recovered.Claimable = false
+	staged.workOrders[id] = recovered
+	committed := m.nextEventID
+	m.publishTaskCreationLocked(staged)
+	m.recoveries, m.dependencyAdditions = staged.recoveries, staged.dependencyAdditions
+	for _, event := range m.events[recovered.TaskID] {
+		if event.ID > committed {
+			NoteCommittedTaskEvent(ctx, event)
+		}
+	}
+	NoteMutationCommitted(ctx)
+	return recovered, nil
+}
+
+// recoveryRefusalLocked is the recover command's refusal of a projected order:
+// the stage guard, the plan revision guard and the state check.
+func (m *memory) recoveryRefusalLocked(projected core.WorkOrder) error {
+	var taskOrders []core.WorkOrder
+	for _, candidate := range m.workOrders {
+		if candidate.TaskID == projected.TaskID {
+			taskOrders = append(taskOrders, candidate)
+		}
+	}
+	if err := WorkOrderRecoveryRefusal(m.tasks[projected.TaskID], projected, taskOrders); err != nil {
+		return err
+	}
+	if err := WorkOrderPlanRevisionRefusalFor(core.RecoveryOpRecover, m.tasks[projected.TaskID], m.events[projected.TaskID], projected.ID); err != nil {
+		return err
+	}
+	if refusal := core.WorkOrderRecoverStateRefusalError(projected); refusal != nil {
+		return Refuse(refusal)
+	}
+	return nil
+}
+
 func (m *memory) RecoverWorkOrderCommand(ctx context.Context, lease taskops.TaskLease, id, requestID, direction string, queueTimeout time.Duration, refreeze ...*RecoveryRefreeze) (core.WorkOrder, error) {
 	if _, err := RequireActor(ctx); err != nil {
 		return core.WorkOrder{}, err
@@ -2512,6 +2804,15 @@ func (m *memory) RecoverWorkOrderCommand(ctx context.Context, lease taskops.Task
 	}
 	if queueTimeout <= 0 {
 		return core.WorkOrder{}, fmt.Errorf("work-order queue timeout must be positive")
+	}
+	var freeze *RecoveryRefreeze
+	if len(refreeze) != 0 {
+		freeze = refreeze[0]
+	}
+	if wait, waitErr := PrepareRecoveryWait(ctx, requestID, direction); waitErr != nil {
+		return core.WorkOrder{}, waitErr
+	} else if wait != nil {
+		return m.recoverWaitingLocked(ctx, lease, id, *wait, queueTimeout, freeze)
 	}
 	workspace, _ := WorkspaceFromContext(ctx)
 	var verificationRows []VerificationRow
@@ -2560,20 +2861,8 @@ func (m *memory) RecoverWorkOrderCommand(ctx context.Context, lease taskops.Task
 	if _, exists := m.recoveries[key]; exists {
 		return order, nil
 	}
-	var taskOrders []core.WorkOrder
-	for _, candidate := range m.workOrders {
-		if candidate.TaskID == order.TaskID {
-			taskOrders = append(taskOrders, candidate)
-		}
-	}
-	if err = WorkOrderRecoveryRefusal(m.tasks[order.TaskID], projected, taskOrders); err != nil {
+	if err = m.recoveryRefusalLocked(projected); err != nil {
 		return core.WorkOrder{}, err
-	}
-	if err = WorkOrderPlanRevisionRefusalFor(core.RecoveryOpRecover, m.tasks[order.TaskID], m.events[order.TaskID], projected.ID); err != nil {
-		return core.WorkOrder{}, err
-	}
-	if refusal := core.WorkOrderRecoverStateRefusalError(projected); refusal != nil {
-		return core.WorkOrder{}, Refuse(refusal)
 	}
 
 	if VerificationRecoveryFromContext(ctx) == nil {
@@ -2584,10 +2873,6 @@ func (m *memory) RecoverWorkOrderCommand(ctx context.Context, lease taskops.Task
 	}
 	for _, event := range verificationEvents {
 		m.appendEventLocked(ctx, event)
-	}
-	var freeze *RecoveryRefreeze
-	if len(refreeze) != 0 {
-		freeze = refreeze[0]
 	}
 	return m.recoverOrderLocked(ctx, order, requestID, direction, queueTimeout, now, freeze, recoveryOperator, config.RecoveryPolicy{}, nil)
 }

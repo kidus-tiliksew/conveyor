@@ -46,7 +46,9 @@ function AutomaticRow({ item, task }: { item: InboxItem; task: Task }) {
         )}
       </div>
       {item.next_action?.summary && <p className="text-xs text-muted">{item.next_action.summary}</p>}
-      {item.no_judgment_needed && action && <NextActionChoices taskId={task.id} choices={action.choices} />}
+      {item.no_judgment_needed && action && (
+        <NextActionChoices taskId={task.id} choices={action.choices} details={action.details} />
+      )}
     </li>
   )
 }

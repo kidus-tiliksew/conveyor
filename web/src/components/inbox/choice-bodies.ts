@@ -27,6 +27,9 @@ export interface AdjudicationState {
 export interface ChoiceBody {
   // Typed input the act carries. `required` input blocks sending while empty.
   input?: { label: string; required: boolean }
+  // A second required line that the act carries before its input. Sending
+  // stays blocked while either one is blank.
+  secondInput?: { label: string }
   // Acts the server deduplicates by request id carry one per send.
   idempotent?: boolean
   // `details` is the next action's own; a body built from server state reads it there.
@@ -37,6 +40,7 @@ export interface ChoiceBody {
     details?: NextActionDetails,
     answers?: Record<string, DispositionAnswer>,
     adjudication?: AdjudicationState,
+    secondInput?: string,
   ) => Record<string, unknown> | undefined
   // Why the act cannot be sent from the state the server stated, or undefined when it can.
   unavailable?: (details?: NextActionDetails) => string | undefined
@@ -157,6 +161,18 @@ export const choiceBodies: Record<string, ChoiceBody> = {
   // `recover` is stated against a work order (recover) or the task (redispatch);
   // both accept a request id, and the redispatch route ignores it.
   recover: { idempotent: true, body: (_input, requestId) => ({ request_id: requestId }) },
+  // The recover route adds the named task as a dependency with the reason as
+  // its direction, and recovers the order in the same act.
+  wait_for_task: {
+    input: { label: 'Reason', required: true },
+    secondInput: { label: 'Task ID' },
+    idempotent: true,
+    body: (input, requestId, _details, _answers, _adjudication, taskId = '') => ({
+      request_id: requestId,
+      direction: input.trim(),
+      wait_for_task_id: taskId.trim(),
+    }),
+  },
   recover_round: { idempotent: true, body: (_input, requestId) => ({ request_id: requestId }) },
   retry_round: {
     input: { label: 'Reason', required: true },

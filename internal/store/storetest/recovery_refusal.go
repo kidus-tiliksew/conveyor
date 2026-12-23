@@ -1,14 +1,19 @@
 package storetest
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
+	"maps"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/nextaction"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/taskops"
 )
@@ -955,4 +960,683 @@ func refusalUnchanged(err error) string {
 		return refusal.Unchanged
 	}
 	return ""
+}
+
+// failOnce claims order and releases it with one retry-consuming outcome. The
+// retry delay is one nanosecond, so the next claim never waits.
+func failOnce(t *testing.T, x Fixture, order core.WorkOrder, outcome, detail, category string) core.WorkOrder {
+	t.Helper()
+	session := "fail-" + core.NewTaskID()
+	claimed, err := ClaimWorkOrder(x.Context, x.Backend, order.ID, core.WorkOrderClaim{ClaimantID: "worker", SessionID: session, ClientToken: session, Lease: time.Hour, ExecutionTimeout: time.Hour})
+	requireOK(t, err)
+	_, err = ReleaseWorkerClaim(x.Context, x.Backend, order.ID, claimed.ClaimantID, core.WorkOrderRelease{SessionID: session, Reason: "The harness exited.", Outcome: outcome,
+		FailureDetail: detail, FailureCategory: category, AutomaticRetryLimit: 5, InitialRetryDelay: time.Nanosecond, MaximumRetryDelay: time.Nanosecond})
+	requireOK(t, err)
+	return storedOrder(t, x, order)
+}
+
+func requireIdenticalStop(t *testing.T, x Fixture, label string, order core.WorkOrder) {
+	t.Helper()
+	stored := storedOrder(t, x, order)
+	if stored.State != core.WorkOrderQueued || !stored.RetrySuppressed || stored.RetrySuppressionReason != core.IdenticalFailureSuppressionReason || !stored.NextRetryAt.IsZero() {
+		t.Fatalf("%s: suppressed=%v reason=%q next retry=%s, want the identical failure stop at once", label, stored.RetrySuppressed, stored.RetrySuppressionReason, stored.NextRetryAt)
+	}
+	action, err := store.ReadNextAction(x.Context, x.Backend, order.TaskID, store.NextActionOptions{Now: time.Now().UTC(), Capabilities: map[core.Capability]bool{core.CapabilityRecoverWork: true, core.CapabilityOperateGates: true}})
+	requireOK(t, err)
+	if action.Details.StallReason != nextaction.StallIdenticalFailure || action.Details.LastFailure == nil || *action.Details.LastFailure != stored.LastFailureMessage {
+		t.Fatalf("%s: next action %s/%q, want the identical_failure stop", label, action.Kind, action.Details.StallReason)
+	}
+	events, err := x.Backend.ListEvents(x.Context, order.TaskID)
+	requireOK(t, err)
+	if acted := tickTask(t, x, order.TaskID, time.Now().UTC().Add(48*time.Hour)); acted != 0 {
+		t.Fatalf("%s: the clock acted %d times on the stop", label, acted)
+	}
+	after, err := x.Backend.ListEvents(x.Context, order.TaskID)
+	requireOK(t, err)
+	if got := storedOrder(t, x, order); !reflect.DeepEqual(got, stored) || len(after) != len(events) {
+		t.Fatalf("%s: the clock changed the stopped order to %+v", label, got)
+	}
+}
+
+// runRetryOnce proves one retry of an identical failure: the recovery keeps
+// the failed outcome and detail, so the release that repeats them stops the
+// order again at once, and every other release gets an ordinary retry
+// (req-bounded-automatic-recovery REQ-2; DEC-207).
+func runRetryOnce(t *testing.T, x Fixture) {
+	st, ctx := x.Backend, x.Context
+	const detail = "exit status 1: provider rejected the model"
+	stopped := func(t *testing.T, outcome string) core.WorkOrder {
+		t.Helper()
+		order := newAggregateOrder(t, x)
+		first := failOnce(t, x, order, outcome, detail, "")
+		if first.RetrySuppressed || first.NextRetryAt.IsZero() || first.AutomaticRetryCount != 1 {
+			t.Fatalf("first failure = suppressed %v next retry %s count %d, want an ordinary retry", first.RetrySuppressed, first.NextRetryAt, first.AutomaticRetryCount)
+		}
+		failOnce(t, x, order, outcome, detail, "")
+		requireIdenticalStop(t, x, "second failure", order)
+		return order
+	}
+	retryOnce := func(t *testing.T, order core.WorkOrder) string {
+		t.Helper()
+		request := "retry-once-" + order.ID
+		_, err := RecoverWorkOrder(ctx, st, order.ID, request, time.Hour)
+		requireOK(t, err)
+		return request
+	}
+	for _, outcome := range []string{core.WorkOrderOutcomeChildFailure, core.WorkOrderOutcomeStalled} {
+		t.Run(outcome, func(t *testing.T) {
+			order := stopped(t, outcome)
+			before := storedOrder(t, x, order)
+			request := retryOnce(t, order)
+			retried := storedOrder(t, x, order)
+			if retried.State != core.WorkOrderQueued || retried.RetrySuppressed || retried.RetrySuppressionReason != "" || !retried.NextRetryAt.IsZero() || retried.AutomaticRetryCount != 0 ||
+				retried.AutomaticRecoveryCount != 0 || !retried.AutomaticRecoveryWindowStartedAt.IsZero() || !retried.QueueEnteredAt.After(before.QueueEnteredAt) {
+				t.Fatalf("retried order = %+v, want it queued again at the tail with no retry or recovery state", retried)
+			}
+			action, err := store.ReadNextAction(ctx, st, order.TaskID, store.NextActionOptions{Now: time.Now().UTC()})
+			requireOK(t, err)
+			if action.Kind != nextaction.KindQueued {
+				t.Fatalf("next action after the retry = %s/%q, want an order that waits for an agent", action.Kind, action.Details.StallReason)
+			}
+			// The order that waits for its one retry takes no second recovery,
+			// and a repeat of the first request changes nothing.
+			_, err = RecoverWorkOrder(ctx, st, order.ID, request+"-again", time.Hour)
+			if !errors.Is(err, store.ErrRefusal) || core.RefusalCodeOf(err) != core.OrderNotRecoverableCode {
+				t.Fatalf("second recovery = %v, want %s", err, core.OrderNotRecoverableCode)
+			}
+			_, err = RecoverWorkOrder(ctx, st, order.ID, request, time.Hour)
+			requireOK(t, err)
+			if got := storedOrder(t, x, order); !reflect.DeepEqual(got, retried) {
+				t.Fatalf("a refused or repeated recovery changed the order to %+v", got)
+			}
+			if acted := tickTask(t, x, order.TaskID, time.Now().UTC().Add(48*time.Hour)); acted != 0 {
+				t.Fatalf("the clock acted %d times on the retried order", acted)
+			}
+			again := failOnce(t, x, order, outcome, detail, "")
+			if again.AutomaticRetryCount != 1 {
+				t.Fatalf("the retry consumed %d attempts, want 1", again.AutomaticRetryCount)
+			}
+			requireIdenticalStop(t, x, "repeated failure after the retry", order)
+			// The order's own row carried the comparison across the recovery.
+			if retried.LastAttemptOutcome != outcome || retried.LastFailureDetail != detail {
+				t.Fatalf("retried order kept outcome %q detail %q, want %q %q", retried.LastAttemptOutcome, retried.LastFailureDetail, outcome, detail)
+			}
+			// The stop takes the act again.
+			_, err = RecoverWorkOrder(ctx, st, order.ID, request+"-next", time.Hour)
+			requireOK(t, err)
+		})
+	}
+	t.Run("control", func(t *testing.T) {
+		requireRetry := func(t *testing.T, label string, order core.WorkOrder) {
+			t.Helper()
+			if order.RetrySuppressed || order.NextRetryAt.IsZero() || order.AutomaticRetryCount != 1 {
+				t.Fatalf("%s: suppressed=%v next retry=%s count=%d, want an ordinary retry", label, order.RetrySuppressed, order.NextRetryAt, order.AutomaticRetryCount)
+			}
+		}
+		t.Run("DifferentDetail", func(t *testing.T) {
+			order := stopped(t, core.WorkOrderOutcomeChildFailure)
+			retryOnce(t, order)
+			requireRetry(t, "another failure", failOnce(t, x, order, core.WorkOrderOutcomeChildFailure, "the disk is full", ""))
+		})
+		t.Run("DifferentOutcome", func(t *testing.T) {
+			order := stopped(t, core.WorkOrderOutcomeChildFailure)
+			retryOnce(t, order)
+			requireRetry(t, "another outcome", failOnce(t, x, order, core.WorkOrderOutcomeStalled, detail, ""))
+		})
+		t.Run("EmptyDetail", func(t *testing.T) {
+			order := stopped(t, core.WorkOrderOutcomeChildFailure)
+			retryOnce(t, order)
+			requireRetry(t, "a failure without detail", failOnce(t, x, order, core.WorkOrderOutcomeChildFailure, "", ""))
+		})
+		t.Run("TransientConnectivity", func(t *testing.T) {
+			order := stopped(t, core.WorkOrderOutcomeChildFailure)
+			retryOnce(t, order)
+			start := time.Now().UTC()
+			released := failOnce(t, x, order, core.WorkOrderOutcomeChildFailure, detail, core.WorkOrderFailureTransientConnectivity)
+			requireRetry(t, "a connectivity failure", released)
+			if wait := released.NextRetryAt.Sub(start); wait < core.TransientConnectivityRetryDelay(1)-time.Second || wait >= core.TransientConnectivityRetryDelay(2) {
+				t.Fatalf("connectivity retry waits %s, want the first step of its own pacing", wait)
+			}
+		})
+		t.Run("RecoveryOfAnotherStop", func(t *testing.T) {
+			order := newAggregateOrder(t, x)
+			failed := failOnce(t, x, order, core.WorkOrderOutcomeChildFailure, detail, "")
+			failed.RetrySuppressed, failed.RetrySuppressionReason, failed.NextRetryAt = true, core.AttemptRetriesExhaustedReason, time.Time{}
+			requireOK(t, UpdateWorkOrder(ctx, st, failed))
+			retryOnce(t, order)
+			if got := storedOrder(t, x, order); got.LastAttemptOutcome != "" || got.LastFailureDetail != detail {
+				t.Fatalf("recovery of spent retries kept outcome %q detail %q, want none and the detail", got.LastAttemptOutcome, got.LastFailureDetail)
+			}
+			requireRetry(t, "the same failure after another recovery", failOnce(t, x, order, core.WorkOrderOutcomeChildFailure, detail, ""))
+		})
+		t.Run("Success", func(t *testing.T) {
+			order := stopped(t, core.WorkOrderOutcomeChildFailure)
+			retryOnce(t, order)
+			session := "success-" + order.ID
+			claimed, err := ClaimWorkOrder(ctx, st, order.ID, core.WorkOrderClaim{ClaimantID: "worker", SessionID: session, ClientToken: session, Lease: time.Hour, ExecutionTimeout: time.Hour})
+			requireOK(t, err)
+			action, err := store.ReadNextAction(ctx, st, order.TaskID, store.NextActionOptions{Now: time.Now().UTC()})
+			requireOK(t, err)
+			if action.Kind != nextaction.KindWorking {
+				t.Fatalf("claimed retry reads %s, want working", action.Kind)
+			}
+			_, err = submitImplementation(x, core.WorkOrderCmdSubmitForReview, claimed, "submitted-head")
+			requireOK(t, err)
+			done := storedOrder(t, x, order)
+			if done.State != core.WorkOrderSubmitted || done.RetrySuppressed || !done.NextRetryAt.IsZero() || done.AutomaticRetryCount != 0 {
+				t.Fatalf("submitted order = %+v, want no retry state", done)
+			}
+			events, err := st.ListEvents(ctx, order.TaskID)
+			requireOK(t, err)
+			if acted := tickTask(t, x, order.TaskID, time.Now().UTC().Add(48*time.Hour)); acted != 0 {
+				t.Fatalf("the clock acted %d times on the submitted order", acted)
+			}
+			after, err := st.ListEvents(ctx, order.TaskID)
+			requireOK(t, err)
+			if got := storedOrder(t, x, order); !reflect.DeepEqual(got, done) || len(after) != len(events) {
+				t.Fatalf("the clock changed the submitted order to %+v", got)
+			}
+			action, err = store.ReadNextAction(ctx, st, order.TaskID, store.NextActionOptions{Now: time.Now().UTC()})
+			requireOK(t, err)
+			if action.Details.StallReason != "" {
+				t.Fatalf("a submitted order still reads as the stop %q", action.Details.StallReason)
+			}
+		})
+	})
+}
+
+// waitFixture is one caller and the acts of the wait cases.
+type waitFixture struct {
+	Fixture
+	person context.Context
+	owner  core.IdentityUser
+}
+
+// stoppedAt creates a task with one order that stopped at an identical
+// failure, beside a second queued order of the same stage.
+func (w waitFixture) stoppedAt(t *testing.T, stage core.Stage) core.WorkOrder {
+	t.Helper()
+	task := newAggregateTask(t, w.Fixture, stage)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	order := core.WorkOrder{ID: task.ID + "-" + string(stage) + "-1", TaskID: task.ID, Stage: stage, State: core.WorkOrderQueued, HeadSHA: task.ReviewedHeadSHA,
+		QueueEnteredAt: now, QueueDeadline: now.Add(time.Hour), CreatedAt: now, RetrySuppressed: true, RetrySuppressionReason: core.IdenticalFailureSuppressionReason,
+		LastAttemptOutcome: core.WorkOrderOutcomeChildFailure, LastFailureMessage: "the build failed", LastFailureDetail: "exit status 1", AutomaticRetryCount: 2}
+	if stage == core.StageReview {
+		order.ReviewRound, order.ReviewSeat = 1, 1
+	}
+	order.JobID = order.ID
+	requireOK(t, w.Backend.CreateJob(w.Context, core.Job{ID: order.JobID, TaskID: task.ID, Stage: stage, State: core.JobPending}))
+	requireOK(t, CreateWorkOrder(w.Context, w.Backend, order))
+	return order
+}
+
+func (w waitFixture) wait(ctx context.Context, order core.WorkOrder, target, request, reason string) (core.WorkOrder, error) {
+	return taskops.ExecuteWorkOrder(ctx, w.Backend, order.TaskID, core.WorkOrderCmdRecover, func(lease taskops.TaskLease) (core.WorkOrder, error) {
+		return w.Backend.RecoverWorkOrderCommand(store.WithRecoveryWait(ctx, target), lease, order.ID, request, reason, time.Hour)
+	})
+}
+
+// waitState is everything that a wait can change, on both tasks.
+type waitState struct {
+	Orders   [2][]core.WorkOrder
+	Jobs     [2][]core.Job
+	Events   [2][]core.Event
+	Blocking [2][]string
+	Tasks    [2]core.Task
+}
+
+func (w waitFixture) state(t *testing.T, taskID, targetID string) waitState {
+	t.Helper()
+	var state waitState
+	for i, id := range []string{taskID, targetID} {
+		if _, err := w.Backend.GetTask(w.Context, id); errors.Is(err, store.ErrNotFound) {
+			continue
+		}
+		var err error
+		state.Tasks[i], err = w.Backend.GetTask(w.Context, id)
+		requireOK(t, err)
+		state.Orders[i], err = w.Backend.ListTaskWorkOrdersStored(w.Context, id)
+		requireOK(t, err)
+		state.Jobs[i], err = w.Backend.ListJobs(w.Context, id)
+		requireOK(t, err)
+		state.Events[i], err = w.Backend.ListEvents(w.Context, id)
+		requireOK(t, err)
+		state.Blocking[i], err = w.Backend.ListBlockingTaskIDs(w.Context, id)
+		requireOK(t, err)
+	}
+	return state
+}
+
+func requireWaitRefusal(t *testing.T, label string, err error, code, message string) {
+	t.Helper()
+	var refusal *core.Refusal
+	if !errors.As(err, &refusal) || !errors.Is(err, store.ErrRefusal) {
+		t.Fatalf("%s: %v, want the refusal %s", label, err, code)
+	}
+	if refusal.Code != code || refusal.Message != message || refusal.Unchanged != "Conveyor did not recover the work order or change its dependencies." ||
+		refusal.NextStep == nil || refusal.NextStep.Actor != core.RefusalOperator {
+		t.Fatalf("%s: refusal %+v, want %s %q", label, refusal, code, message)
+	}
+}
+
+// requireRefusedThenAccepted sends a refused wait, requires that neither task
+// changed, and sends the corrected wait with the same request ID. The success
+// proves that the refused request left no receipt and that the fixture
+// reaches the write. named are the tasks that the refused request names
+// besides target.
+func (w waitFixture) requireRefusedThenAccepted(t *testing.T, order core.WorkOrder, target string, refused func(request string) error, code, message string, named ...string) {
+	t.Helper()
+	request := "wait-" + core.NewTaskID()
+	states := func() []waitState {
+		var out []waitState
+		for _, id := range append([]string{target}, named...) {
+			out = append(out, w.state(t, order.TaskID, id))
+		}
+		return out
+	}
+	before := states()
+	requireWaitRefusal(t, code, refused(request), code, message)
+	if after := states(); !reflect.DeepEqual(before, after) {
+		t.Fatalf("%s changed the tasks:\nbefore %+v\nafter  %+v", code, before, after)
+	}
+	_, err := w.wait(w.person, order, target, request, "Needs the fix.")
+	requireOK(t, err)
+	if got, err := w.Backend.ListBlockingTaskIDs(w.Context, order.TaskID); err != nil || !slices.Equal(got, []string{target}) {
+		t.Fatalf("the accepted control blocks on %v (%v), want %s", got, err, target)
+	}
+}
+
+// runWaitForTask proves a recovery that waits for a named task: one
+// transaction adds the dependency with its audit and recovers the order,
+// which no agent can claim until that task merges. A refused or failed wait
+// changes nothing (req-bounded-automatic-recovery REQ-2;
+// component-task-lifecycle rules 6 and 9; component-work-orders rule 3).
+func runWaitForTask(t *testing.T, x Fixture) {
+	person, owner := bootstrapOwner(t, x)
+	w := waitFixture{Fixture: x, person: person, owner: owner}
+	st, ctx := x.Backend, x.Context
+	claim := func(order core.WorkOrder) error {
+		session := "wait-claim-" + core.NewTaskID()
+		_, err := ClaimWorkOrder(ctx, st, order.ID, core.WorkOrderClaim{ClaimantID: "worker", SessionID: session, ClientToken: session, Lease: time.Hour, ExecutionTimeout: time.Hour})
+		return err
+	}
+	merge := func(t *testing.T, taskID string) {
+		t.Helper()
+		_, err := taskops.New(st).Perform(ctx, taskID, taskops.Command{Kind: core.TaskMergeRecover})
+		requireOK(t, err)
+	}
+	kinds := func(events []core.Event, kind string) []core.Event {
+		var out []core.Event
+		for _, event := range events {
+			if event.Kind == kind {
+				out = append(out, event)
+			}
+		}
+		return out
+	}
+
+	for _, stage := range []core.Stage{core.StageImplement, core.StageVerify} {
+		t.Run(string(stage), func(t *testing.T) {
+			order, target := w.stoppedAt(t, stage), newAggregateTask(t, x)
+			request := "wait-" + order.ID
+			before := w.state(t, order.TaskID, target.ID)
+			collected, collector := store.WithOccurrenceCollector(w.person)
+			collected, outcome := store.WithMutationOutcome(collected)
+			recovered, err := w.wait(collected, order, target.ID, " "+request+" ", "  Needs the schema first.  ")
+			requireOK(t, err)
+			if recovered.State != core.WorkOrderQueued || recovered.Claimable || recovered.QueueBlockedAt.IsZero() || recovered.OperatorDirection != "Needs the schema first." {
+				t.Fatalf("answer = %+v, want a queued order that nobody can claim, with the direction", recovered)
+			}
+			after := w.state(t, order.TaskID, target.ID)
+			if !slices.Equal(after.Blocking[0], []string{target.ID}) || !slices.ContainsFunc(after.Tasks[0].Dependencies, func(d core.TaskRelation) bool { return d.ID == target.ID }) {
+				t.Fatalf("dependencies = %v / %+v, want %s", after.Blocking[0], after.Tasks[0].Dependencies, target.ID)
+			}
+			stored := storedOrder(t, x, order)
+			if stored.LastAttemptOutcome != "" || stored.RetrySuppressed || stored.AutomaticRetryCount != 0 || stored.QueueBlockedAt.IsZero() || !stored.QueueEnteredAt.After(order.QueueEnteredAt) {
+				t.Fatalf("stored order = %+v, want a recovered order with a new comparison, blocked at the tail", stored)
+			}
+			fresh := after.Events[0][len(before.Events[0]):]
+			added, redispatched := kinds(fresh, "task.dependency_added"), kinds(fresh, "work_order.redispatched")
+			if len(added) != 1 || len(redispatched) != 1 {
+				t.Fatalf("events = %+v, want one dependency add and one recovery", fresh)
+			}
+			var dependency map[string]string
+			requireOK(t, json.Unmarshal(added[0].Payload, &dependency))
+			if !maps.Equal(dependency, map[string]string{"task_id": order.TaskID, "depends_on_task_id": target.ID, "reason": "Needs the schema first.", "request_id": request}) ||
+				added[0].ActorID != store.UserActorID(w.owner.ID) || added[0].ActorRole != core.ActorUser || redispatched[0].ActorID != added[0].ActorID {
+				t.Fatalf("dependency event = %+v by %s, want the task, target, reason, request and person", dependency, added[0].ActorID)
+			}
+			if got := len(collector.Events()); got != len(fresh) || !outcome.Committed() {
+				t.Fatalf("collected %d events committed=%v, want the %d committed events", got, outcome.Committed(), len(fresh))
+			}
+			if !reflect.DeepEqual(before.Events[1], after.Events[1]) || !reflect.DeepEqual(before.Orders[1], after.Orders[1]) {
+				t.Fatal("the wait changed the named task")
+			}
+			if err = claim(order); err == nil {
+				t.Fatal("an agent claimed the order before the named task merged")
+			}
+			merge(t, target.ID)
+			if err = claim(order); err != nil {
+				t.Fatalf("claim after the merge: %v", err)
+			}
+		})
+	}
+
+	t.Run("TimedOutOrderOnAnExistingEdge", func(t *testing.T) {
+		order, target := w.stoppedAt(t, core.StageImplement), newAggregateTask(t, x)
+		stopped := storedOrder(t, x, order)
+		stopped.RetrySuppressed, stopped.RetrySuppressionReason, stopped.LastAttemptOutcome = false, "", ""
+		requireOK(t, UpdateWorkOrder(ctx, st, stopped))
+		timeoutQueuedOrder(t, x, stopped)
+		_, err := st.AddTaskDependency(w.person, store.DependencyAdditionRequest{TaskID: order.TaskID, DependsOnTaskID: target.ID, Reason: "first", RequestID: "edge-" + order.ID})
+		requireOK(t, err)
+		before := w.state(t, order.TaskID, target.ID)
+		request := "existing-" + order.ID
+		_, err = w.wait(w.person, order, target.ID, request, "Still needs it.")
+		requireOK(t, err)
+		after := w.state(t, order.TaskID, target.ID)
+		fresh := after.Events[0][len(before.Events[0]):]
+		if len(kinds(fresh, "task.dependency_added")) != 0 || len(kinds(fresh, "work_order.recovered")) != 1 || !slices.Equal(after.Blocking[0], []string{target.ID}) {
+			t.Fatalf("events %+v blocking %v, want one recovery and no second dependency", fresh, after.Blocking[0])
+		}
+		// The receipt of the request exists although the edge did, so the
+		// same request ID with another reason conflicts.
+		_, err = st.AddTaskDependency(w.person, store.DependencyAdditionRequest{TaskID: order.TaskID, DependsOnTaskID: target.ID, Reason: "another reason", RequestID: request})
+		if !errors.Is(err, store.ErrTaskDependencyConflict) {
+			t.Fatalf("reuse of the receipt = %v, want a conflict", err)
+		}
+		if stored := storedOrder(t, x, order); stored.State != core.WorkOrderQueued || stored.QueueBlockedAt.IsZero() {
+			t.Fatalf("recovered order = %+v, want it queued and blocked", stored)
+		}
+		if err = claim(order); err == nil {
+			t.Fatal("an agent claimed the order before the named task merged")
+		}
+		merge(t, target.ID)
+		requireOK(t, claim(order))
+	})
+
+	t.Run("stage", func(t *testing.T) {
+		for _, stage := range []core.Stage{core.StageSpec, core.StageReview, core.StageRisk} {
+			order, target := w.stoppedAt(t, stage), newAggregateTask(t, x)
+			before := w.state(t, order.TaskID, target.ID)
+			_, err := w.wait(w.person, order, target.ID, "stage-"+order.ID, "Needs the fix.")
+			requireWaitRefusal(t, string(stage), err, store.RecoveryWaitStageCode, "Only implementation and verification can wait for another task.")
+			if after := w.state(t, order.TaskID, target.ID); !reflect.DeepEqual(before, after) {
+				t.Fatalf("the refused %s wait changed the tasks", stage)
+			}
+			// The same order takes the same recovery without a task to wait for.
+			_, err = RecoverWorkOrder(w.person, st, order.ID, "stage-"+order.ID, time.Hour)
+			requireOK(t, err)
+		}
+	})
+
+	t.Run("access", func(t *testing.T) {
+		member := func(t *testing.T, role core.WorkspaceRole) (context.Context, core.IdentityUser) {
+			t.Helper()
+			user, err := st.ProvisionIdentityUser(w.person, "wait-"+core.NewTaskID()+"@example.test", "Wait")
+			requireOK(t, err)
+			_, err = st.GrantWorkspaceRole(w.person, user.Email, x.Workspace, role)
+			requireOK(t, err)
+			return store.WithActor(x.Context, store.Actor{ID: store.UserActorID(user.ID), Role: core.ActorUser}), user
+		}
+		for _, tc := range []struct {
+			name   string
+			caller func(t *testing.T) context.Context
+		}{
+			{"RecoveryRightsOnly", func(*testing.T) context.Context {
+				return store.WithRecoveryWaitRightWithheld(w.person, core.CapabilityOperateGates)
+			}},
+			{"GateRightsOnly", func(*testing.T) context.Context {
+				return store.WithRecoveryWaitRightWithheld(w.person, core.CapabilityRecoverWork)
+			}},
+			{"MembershipEnded", func(t *testing.T) context.Context {
+				caller, user := member(t, core.WorkspaceRoleOperator)
+				// The caller could wait until the membership ended.
+				order, target := w.stoppedAt(t, core.StageImplement), newAggregateTask(t, x)
+				_, err := w.wait(caller, order, target.ID, "member-"+order.ID, "Needs the fix.")
+				requireOK(t, err)
+				requireOK(t, st.RevokeWorkspaceRole(w.person, user.ID, x.Workspace))
+				return caller
+			}},
+			{"ExecutorRole", func(t *testing.T) context.Context {
+				caller, _ := member(t, core.WorkspaceRoleExecutor)
+				return caller
+			}},
+			{"NotAPerson", func(*testing.T) context.Context {
+				return store.WithActor(x.Context, store.SystemActor("queue:wait"))
+			}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				caller := tc.caller(t)
+				order, target := w.stoppedAt(t, core.StageImplement), newAggregateTask(t, x)
+				w.requireRefusedThenAccepted(t, order, target.ID, func(request string) error {
+					_, err := w.wait(caller, order, target.ID, request, "Needs the fix.")
+					return err
+				}, store.RecoveryWaitForbiddenCode, "You need recover_work and operate_gates to make a task wait for another task.")
+			})
+		}
+	})
+
+	t.Run("reason", func(t *testing.T) {
+		for _, reason := range []string{"", " \n\t "} {
+			order, target := w.stoppedAt(t, core.StageImplement), newAggregateTask(t, x)
+			w.requireRefusedThenAccepted(t, order, target.ID, func(request string) error {
+				_, err := w.wait(w.person, order, target.ID, request, reason)
+				return err
+			}, store.RecoveryWaitReasonMissingCode, "A wait for another task needs a reason.")
+		}
+	})
+
+	t.Run("invalid", func(t *testing.T) {
+		closed := func(t *testing.T, state core.TaskState) string {
+			t.Helper()
+			id := fixtureTaskID()
+			requireOK(t, st.CreateTask(ctx, core.Task{ID: id, Workspace: x.Workspace, Repo: "conveyor", Title: id, BaseBranch: "main", Branch: "conveyor/task-" + id, State: state, CreatedAt: time.Now().UTC()}))
+			return id
+		}
+		for _, tc := range []struct {
+			name, code, message string
+			target              func(t *testing.T, order core.WorkOrder) string
+		}{
+			{"BlankTarget", store.RecoveryWaitTaskInvalidCode, "The recovery request does not name a task to wait for.", func(*testing.T, core.WorkOrder) string { return " \t" }},
+			{"MissingTarget", store.RecoveryWaitTaskNotFoundCode, "Conveyor cannot find the task that you named.", func(*testing.T, core.WorkOrder) string { return "no-such-task" }},
+			{"Itself", store.RecoveryWaitSelfCode, "A task cannot wait for itself.", func(_ *testing.T, order core.WorkOrder) string { return " " + order.TaskID }},
+			{"MergedTarget", store.RecoveryWaitTargetClosedCode, "The task you named is no longer open.", func(t *testing.T, _ core.WorkOrder) string { return closed(t, core.TaskMerged) }},
+			{"ClosedTarget", store.RecoveryWaitTargetClosedCode, "The task you named is no longer open.", func(t *testing.T, _ core.WorkOrder) string { return closed(t, core.TaskClosed) }},
+			{"DirectCycle", store.RecoveryWaitCycleCode, "These tasks would wait for each other.", func(t *testing.T, order core.WorkOrder) string {
+				target := newAggregateTask(t, x)
+				_, err := st.AddTaskDependency(w.person, store.DependencyAdditionRequest{TaskID: target.ID, DependsOnTaskID: order.TaskID, Reason: "reverse", RequestID: "cycle-" + target.ID})
+				requireOK(t, err)
+				return target.ID
+			}},
+			{"LongCycle", store.RecoveryWaitCycleCode, "These tasks would wait for each other.", func(t *testing.T, order core.WorkOrder) string {
+				middle, target := newAggregateTask(t, x), newAggregateTask(t, x)
+				for _, edge := range [][2]string{{middle.ID, order.TaskID}, {target.ID, middle.ID}} {
+					_, err := st.AddTaskDependency(w.person, store.DependencyAdditionRequest{TaskID: edge[0], DependsOnTaskID: edge[1], Reason: "chain", RequestID: "cycle-" + edge[0]})
+					requireOK(t, err)
+				}
+				return target.ID
+			}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				order, control := w.stoppedAt(t, core.StageImplement), newAggregateTask(t, x)
+				target := tc.target(t, order)
+				w.requireRefusedThenAccepted(t, order, control.ID, func(request string) error {
+					_, err := w.wait(w.person, order, target, request, "Needs the fix.")
+					return err
+				}, tc.code, tc.message, strings.TrimSpace(target))
+			})
+		}
+		t.Run("TargetInAnotherWorkspace", func(t *testing.T) {
+			foreign := x.Workspace + "-wait"
+			foreignCtx := store.WithWorkspace(x.Context, foreign)
+			_, err := st.BootstrapWorkspaceConfig(foreignCtx, &config.Config{Workspace: foreign, Repos: x.Config.Repos})
+			requireOK(t, err)
+			id := fixtureTaskID()
+			requireOK(t, st.CreateTask(foreignCtx, core.Task{ID: id, Workspace: foreign, Repo: "conveyor", Title: id, BaseBranch: "main", Branch: "conveyor/task-" + id, State: core.TaskRunning, NextStage: core.StageImplement, CreatedAt: time.Now().UTC()}))
+			order, control := w.stoppedAt(t, core.StageImplement), newAggregateTask(t, x)
+			w.requireRefusedThenAccepted(t, order, control.ID, func(request string) error {
+				_, err := w.wait(w.person, order, id, request, "Needs the fix.")
+				return err
+			}, store.RecoveryWaitTaskNotFoundCode, "Conveyor cannot find the task that you named.")
+		})
+		t.Run("CallerInAnotherWorkspace", func(t *testing.T) {
+			order, control := w.stoppedAt(t, core.StageImplement), newAggregateTask(t, x)
+			// The person has no role there, so the workspace of the request
+			// answers before anything reads the order.
+			w.requireRefusedThenAccepted(t, order, control.ID, func(request string) error {
+				_, err := w.wait(store.WithWorkspace(w.person, x.Workspace+"-foreign"), order, control.ID, request, "Needs the fix.")
+				return err
+			}, store.RecoveryWaitForbiddenCode, "You need recover_work and operate_gates to make a task wait for another task.")
+		})
+		t.Run("MissingOrder", func(t *testing.T) {
+			target := newAggregateTask(t, x)
+			_, err := w.wait(w.person, core.WorkOrder{ID: "no-such-order", TaskID: target.ID}, target.ID, "missing-"+target.ID, "Needs the fix.")
+			requireWaitRefusal(t, "missing order", err, store.RecoveryWaitOrderNotFoundCode, "Conveyor cannot find this work order.")
+		})
+		t.Run("ClosedTask", func(t *testing.T) {
+			order, target := w.stoppedAt(t, core.StageImplement), newAggregateTask(t, x)
+			merge(t, order.TaskID)
+			before := w.state(t, order.TaskID, target.ID)
+			_, err := w.wait(w.person, order, target.ID, "closed-"+order.ID, "Needs the fix.")
+			requireWaitRefusal(t, "closed task", err, store.RecoveryWaitTaskClosedCode, "This task is no longer open.")
+			if after := w.state(t, order.TaskID, target.ID); !reflect.DeepEqual(before, after) {
+				t.Fatal("the refused wait changed the tasks")
+			}
+		})
+		t.Run("Verification", func(t *testing.T) {
+			order, target := w.stoppedAt(t, core.StageVerify), newAggregateTask(t, x)
+			w.requireRefusedThenAccepted(t, order, target.ID, func(request string) error {
+				_, err := w.wait(store.WithVerificationRecovery(w.person, &store.VerificationRecovery{Reason: "Checked.", Dispositions: []store.VerificationRecoveryDisposition{{RunID: "run", OperationIDs: []string{}, Disposition: "not_applied"}}}), order, target.ID, request, "Needs the fix.")
+				return err
+			}, store.RecoveryWaitVerificationCode, "Record verification results separately from waiting for a task.")
+		})
+		t.Run("OrderThatNeedsNoRecovery", func(t *testing.T) {
+			// A refusal of the recovery itself keeps its own code, and the
+			// dependency is not added either.
+			order, target := newAggregateOrder(t, x), newAggregateTask(t, x)
+			before := w.state(t, order.TaskID, target.ID)
+			_, err := w.wait(w.person, order, target.ID, "healthy-"+order.ID, "Needs the fix.")
+			if core.RefusalCodeOf(err) != core.OrderNotRecoverableCode {
+				t.Fatalf("wait on a healthy order = %v, want %s", err, core.OrderNotRecoverableCode)
+			}
+			if after := w.state(t, order.TaskID, target.ID); !reflect.DeepEqual(before, after) {
+				t.Fatal("the refused wait changed the tasks")
+			}
+		})
+	})
+
+	t.Run("replay", func(t *testing.T) {
+		const conflict = "This request ID was used for a different request."
+		order, target, other := w.stoppedAt(t, core.StageImplement), newAggregateTask(t, x), newAggregateTask(t, x)
+		request := "replay-" + order.ID
+		_, err := w.wait(w.person, order, target.ID, request, "Needs the fix.")
+		requireOK(t, err)
+		unchanged := func(t *testing.T, label string, act func() (core.WorkOrder, error)) (core.WorkOrder, error) {
+			t.Helper()
+			before := w.state(t, order.TaskID, target.ID)
+			answer, err := act()
+			if after := w.state(t, order.TaskID, target.ID); !reflect.DeepEqual(before, after) {
+				t.Fatalf("%s changed the tasks", label)
+			}
+			return answer, err
+		}
+		requireReplay := func(t *testing.T, label string, claimable bool) {
+			t.Helper()
+			collected, outcome := store.WithMutationOutcome(w.person)
+			answer, err := unchanged(t, label, func() (core.WorkOrder, error) {
+				return w.wait(collected, order, target.ID, request, " Needs the fix. ")
+			})
+			requireOK(t, err)
+			if answer.ID != order.ID || answer.State != core.WorkOrderQueued || answer.Claimable != claimable || outcome.Committed() {
+				t.Fatalf("%s = %+v committed=%v, want the current order and no write", label, answer, outcome.Committed())
+			}
+		}
+		requireReplay(t, "replay", false)
+		second, err := st.ProvisionIdentityUser(w.person, "replay-"+core.NewTaskID()+"@example.test", "Second")
+		requireOK(t, err)
+		_, err = st.GrantWorkspaceRole(w.person, second.Email, x.Workspace, core.WorkspaceRoleOperator)
+		requireOK(t, err)
+		for _, tc := range []struct {
+			name   string
+			ctx    context.Context
+			target string
+			reason string
+		}{
+			{"changed target", w.person, other.ID, "Needs the fix."},
+			{"changed reason", w.person, target.ID, "Needs another fix."},
+			{"changed person", store.WithActor(x.Context, store.Actor{ID: store.UserActorID(second.ID), Role: core.ActorUser}), target.ID, "Needs the fix."},
+		} {
+			_, err := unchanged(t, tc.name, func() (core.WorkOrder, error) { return w.wait(tc.ctx, order, tc.target, request, tc.reason) })
+			requireWaitRefusal(t, tc.name, err, store.RecoveryWaitRequestConflictCode, conflict)
+		}
+		_, err = st.RemoveTaskDependency(w.person, store.DependencyRemovalRequest{TaskID: order.TaskID, DependsOnTaskID: target.ID, Reason: "not needed", RequestID: "unlink-" + order.ID})
+		requireOK(t, err)
+		requireReplay(t, "replay after the removal", true)
+		if blocking, err := st.ListBlockingTaskIDs(ctx, order.TaskID); err != nil || len(blocking) != 0 {
+			t.Fatalf("blocking = %v (%v), want none after the removal", blocking, err)
+		}
+		// The same request ID without a task to wait for keeps today's answer.
+		_, err = unchanged(t, "recovery without the field", func() (core.WorkOrder, error) { return RecoverWorkOrder(w.person, st, order.ID, request, time.Hour) })
+		requireOK(t, err)
+
+		t.Run("RecoveryReceiptAlone", func(t *testing.T) {
+			order, target := w.stoppedAt(t, core.StageImplement), newAggregateTask(t, x)
+			_, err := RecoverWorkOrderWithDirection(w.person, st, order.ID, "half-"+order.ID, "Needs the fix.", time.Hour)
+			requireOK(t, err)
+			before := w.state(t, order.TaskID, target.ID)
+			_, err = w.wait(w.person, order, target.ID, "half-"+order.ID, "Needs the fix.")
+			requireWaitRefusal(t, "recovery receipt alone", err, store.RecoveryWaitRequestConflictCode, conflict)
+			if after := w.state(t, order.TaskID, target.ID); !reflect.DeepEqual(before, after) {
+				t.Fatal("the refused wait changed the tasks")
+			}
+		})
+		t.Run("DependencyReceiptAlone", func(t *testing.T) {
+			order, target := w.stoppedAt(t, core.StageImplement), newAggregateTask(t, x)
+			_, err := st.AddTaskDependency(w.person, store.DependencyAdditionRequest{TaskID: order.TaskID, DependsOnTaskID: target.ID, Reason: "Needs the fix.", RequestID: "half-" + order.ID})
+			requireOK(t, err)
+			before := w.state(t, order.TaskID, target.ID)
+			_, err = w.wait(w.person, order, target.ID, "half-"+order.ID, "Needs the fix.")
+			requireWaitRefusal(t, "dependency receipt alone", err, store.RecoveryWaitRequestConflictCode, conflict)
+			if after := w.state(t, order.TaskID, target.ID); !reflect.DeepEqual(before, after) {
+				t.Fatal("the refused wait changed the tasks")
+			}
+			_, err = w.wait(w.person, order, target.ID, "whole-"+order.ID, "Needs the fix.")
+			requireOK(t, err)
+		})
+	})
+
+	t.Run("fault", func(t *testing.T) {
+		injected := errors.New("the recovery failed after the dependency")
+		for _, stage := range []core.Stage{core.StageImplement, core.StageVerify} {
+			order, target := w.stoppedAt(t, stage), newAggregateTask(t, x)
+			request := "fault-" + order.ID
+			before := w.state(t, order.TaskID, target.ID)
+			collected, outcome := store.WithMutationOutcome(w.person)
+			reached := 0
+			failing := store.WithVerificationFault(collected, func(step string) error {
+				if step != "wait_recovery" {
+					return nil
+				}
+				reached++
+				return injected
+			})
+			if _, err := w.wait(failing, order, target.ID, request, "Needs the fix."); !errors.Is(err, injected) || reached != 1 {
+				t.Fatalf("faulted wait = %v after %d hits, want the injected failure once", err, reached)
+			}
+			if after := w.state(t, order.TaskID, target.ID); !reflect.DeepEqual(before, after) {
+				t.Fatalf("the failed wait left a change:\nbefore %+v\nafter  %+v", before, after)
+			}
+			if outcome.Committed() {
+				t.Fatal("the failed wait reported a commit")
+			}
+			_, err := w.wait(w.person, order, target.ID, request, "Needs the fix.")
+			requireOK(t, err)
+			after := w.state(t, order.TaskID, target.ID)
+			fresh := after.Events[0][len(before.Events[0]):]
+			if len(kinds(fresh, "task.dependency_added")) != 1 || len(kinds(fresh, "work_order.redispatched")) != 1 || !slices.Equal(after.Blocking[0], []string{target.ID}) {
+				t.Fatalf("retry of the same request recorded %+v on %v, want both acts once", fresh, after.Blocking[0])
+			}
+		}
+	})
 }

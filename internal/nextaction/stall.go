@@ -61,6 +61,8 @@ func stallReason(task core.Task, order core.WorkOrder, claimants *ClaimantView, 
 	switch {
 	case rec.Exhausted:
 		return StallAutomaticRecoveryExhausted
+	case order.RetrySuppressed && order.RetrySuppressionReason == core.IdenticalFailureSuppressionReason:
+		return StallIdenticalFailure
 	case order.RetrySuppressed:
 		return StallRetrySuppressed
 	case order.State == core.WorkOrderTimedOut:

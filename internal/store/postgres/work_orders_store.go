@@ -1894,17 +1894,35 @@ func (s *Store) RecoverWorkOrderCommand(ctx context.Context, lease taskops.TaskL
 	if queueTimeout <= 0 {
 		return core.WorkOrder{}, fmt.Errorf("work-order queue timeout must be positive")
 	}
+	wait, err := store.PrepareRecoveryWait(ctx, requestID, direction)
+	if err != nil {
+		return core.WorkOrder{}, err
+	}
 	tx, err := s.begin(ctx)
 	if err != nil {
 		return core.WorkOrder{}, err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
+	if wait != nil {
+		if err = lockRecoveryWaitTx(ctx, tx, *wait); err != nil {
+			return core.WorkOrder{}, err
+		}
+	}
 	taskID, err := workOrderTaskIDTx(ctx, tx, workspace(ctx), id)
+	if wait != nil && errors.Is(err, store.ErrNotFound) {
+		return core.WorkOrder{}, store.RecoveryWaitRefusal(store.RecoveryWaitOrderNotFoundCode, "", err)
+	}
 	if err != nil {
 		return core.WorkOrder{}, err
 	}
 	if err = lockWorkOrderTaskTx(ctx, tx, workspace(ctx), taskID); err != nil {
 		return core.WorkOrder{}, err
+	}
+	var waitStates map[string]core.TaskState
+	if wait != nil {
+		if waitStates, err = lockDependencyTasksTx(ctx, tx, taskID, wait.TargetID); err != nil {
+			return core.WorkOrder{}, err
+		}
 	}
 	order, err := scanWorkOrder(tx.QueryRow(ctx, "SELECT "+workOrderColumns+" FROM work_orders WHERE workspace_id=$1 AND id=$2 FOR UPDATE", workspace(ctx), id))
 	if err != nil {
@@ -1912,6 +1930,18 @@ func (s *Store) RecoverWorkOrderCommand(ctx context.Context, lease taskops.TaskL
 	}
 	if !lease.ValidForCommand(order.TaskID, string(core.WorkOrderCmdRecover)) {
 		return core.WorkOrder{}, fmt.Errorf("work-order recovery requires a valid taskops lease")
+	}
+	if wait != nil {
+		replay, replayErr := recoveryWaitReplayTx(ctx, tx, order, *wait)
+		if replayErr != nil {
+			return core.WorkOrder{}, replayErr
+		}
+		if replay {
+			return store.ProjectWorkOrderAt(order, time.Now().UTC()), nil
+		}
+		if err = wait.Refusal(ctx, order, waitStates); err != nil {
+			return core.WorkOrder{}, err
+		}
 	}
 	if store.VerificationRecoveryFromContext(ctx) != nil {
 		if err = workOrderSupersessionGuardTx(ctx, tx, workspace(ctx), store.ProjectWorkOrderAt(order, time.Now().UTC()), core.RecoveryOpRecover); err != nil {
@@ -1962,6 +1992,14 @@ func (s *Store) RecoverWorkOrderCommand(ctx context.Context, lease taskops.TaskL
 	if refusal := core.WorkOrderRecoverStateRefusalError(projected); refusal != nil {
 		return core.WorkOrder{}, store.Refuse(refusal)
 	}
+	if wait != nil {
+		if _, err = addTaskDependencyTx(ctx, tx, s.queries.WithTx(tx), wait.Dependency(order.TaskID), wait.Actor, now); err != nil {
+			return core.WorkOrder{}, store.RecoveryWaitDependencyRefusal(order.TaskID, err)
+		}
+		if err = store.VerificationFault(ctx, "wait_recovery"); err != nil {
+			return core.WorkOrder{}, err
+		}
+	}
 	prior := order.LastAttemptOutcome
 	priorAttemptID := order.LastAttemptID
 	priorState := order.State
@@ -1992,7 +2030,7 @@ func (s *Store) RecoverWorkOrderCommand(ctx context.Context, lease taskops.TaskL
 	if len(refreeze) != 0 && refreeze[0] != nil {
 		order.ExecutionTimeoutText = refreeze[0].ExecutionTimeoutText
 	}
-	order, err = writeRecoveredWorkOrder(ctx, tx, id, now, queueTimeout, direction, order.ExecutionTimeoutText, 0, time.Time{})
+	order, err = writeRecoveredWorkOrder(ctx, tx, id, now, queueTimeout, direction, order.ExecutionTimeoutText, store.RecoveredAttemptOutcome(ctx, order), 0, time.Time{})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return core.WorkOrder{}, store.Refuse(core.OrderRecoveryChanged(fmt.Errorf("work order %s changed during recovery", id), order.TaskID))
 	}
@@ -2017,10 +2055,56 @@ func (s *Store) RecoverWorkOrderCommand(ctx context.Context, lease taskops.TaskL
 	if err = insertEvent(ctx, q, core.Event{TaskID: order.TaskID, JobID: order.JobID, Kind: eventKind, Payload: core.JSONPayload(map[string]any{"attempt_id": priorAttemptID, "workspace_id": workspace(ctx), "work_order_id": id, "request_id": requestID, "prior_state": priorState, "prior_outcome": prior, "new_state": order.State, "command": lifecycleCommand, "reason": "operator recovery", "direction": direction, "failure_category": priorFailureCategory, "consecutive_transient_failures": priorTransientFailures, "next_retry_at": priorNextRetryAt}), At: now}); err != nil {
 		return core.WorkOrder{}, err
 	}
+	if wait != nil {
+		// The add paused the task's queued orders. An order that was not queued
+		// then is queued now and waits too.
+		if err = tx.QueryRow(ctx, `UPDATE work_orders SET queue_blocked_at=COALESCE(queue_blocked_at,$1) WHERE workspace_id=$2 AND id=$3 RETURNING queue_blocked_at`, now, workspace(ctx), id).Scan(&order.QueueBlockedAt); err != nil {
+			return core.WorkOrder{}, err
+		}
+		order.Claimable = false
+	}
 	if err = tx.Commit(ctx); err != nil {
 		return core.WorkOrder{}, err
 	}
+	if wait != nil {
+		store.NoteMutationCommitted(ctx)
+	}
 	return order, nil
+}
+
+// lockRecoveryWaitTx locks the person's account and role rows, reads the role
+// under those locks, and takes the workspace's edge lock. A role change or a
+// removal commits before the read or waits for this recovery. The edge lock
+// comes before the task locks, as a start over takes them.
+func lockRecoveryWaitTx(ctx context.Context, tx pgx.Tx, wait store.RecoveryWait) error {
+	if err := lockCompanionOwnerRowsTx(ctx, tx, workspace(ctx), wait.UserID()); err != nil {
+		return err
+	}
+	var role core.WorkspaceRole
+	err := tx.QueryRow(ctx, `SELECT b.role FROM workspace_role_bindings b JOIN users u ON u.id=b.user_id
+		WHERE b.workspace_id=$1 AND b.user_id=$2 AND u.status='active'`, workspace(ctx), wait.UserID()).Scan(&role)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
+	if !store.RecoveryWaitRoleAllows(ctx, role) {
+		return store.RecoveryWaitRefusal(store.RecoveryWaitForbiddenCode, "", nil)
+	}
+	return lockDependencyEdgesTx(ctx, tx, workspace(ctx))
+}
+
+// recoveryWaitReplayTx reads both receipts of the request ID and reports
+// whether the request already happened.
+func recoveryWaitReplayTx(ctx context.Context, tx pgx.Tx, order core.WorkOrder, wait store.RecoveryWait) (bool, error) {
+	var receipts store.RecoveryWaitReceipts
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM work_order_recoveries WHERE workspace_id=$1 AND work_order_id=$2 AND request_id=$3)`,
+		workspace(ctx), order.ID, wait.RequestID).Scan(&receipts.Recovered); err != nil {
+		return false, err
+	}
+	var err error
+	if receipts.Addition, receipts.Actor, _, err = dependencyAdditionTx(ctx, tx, wait.RequestID); err != nil {
+		return false, err
+	}
+	return wait.Replay(order.TaskID, receipts)
 }
 
 // terminalOrphanTasksSQL selects, in task-ID order and bounded by $3, merged or

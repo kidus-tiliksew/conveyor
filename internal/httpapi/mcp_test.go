@@ -23,6 +23,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/dispatch"
+	"github.com/kidus-tiliksew/conveyor/internal/nextaction"
 	"github.com/kidus-tiliksew/conveyor/internal/pipeline"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/store/storetest"
@@ -3333,5 +3334,66 @@ func TestMCPRefusalGuidanceInLifecycleToolDescriptions(t *testing.T) {
 	}
 	if seen != len(kept) {
 		t.Fatalf("found %d lifecycle tools, want %d", seen, len(kept))
+	}
+}
+
+// The MCP status read states both recovery stops as the REST read does: the
+// reason, the count, the last failure, and exactly the acts that the server
+// offers. No MCP tool recovers an order
+// (req-bounded-automatic-recovery REQ-2, REQ-5; req-operator-next-action
+// REQ-5).
+func TestMCPRecoveryStops(t *testing.T) {
+	for _, tc := range []struct {
+		reason, stall, label, summary string
+		choices                       []string
+	}{
+		{core.IdenticalFailureSuppressionReason, nextaction.StallIdenticalFailure, "Repeated failure", "The same failure happened again: the build failed.",
+			[]string{"recover Retry once", "wait_for_task Wait for a task", "close Close"}},
+		{core.AutomaticRecoveryExhaustedReason, nextaction.StallAutomaticRecoveryExhausted, "Recovery exhausted", "Automatic recovery stopped after 2 recoveries. Last failure: the build failed.",
+			[]string{"recover Recover", "start_over Start over"}},
+	} {
+		t.Run(tc.stall, func(t *testing.T) {
+			f := newGovernanceAuthFixture(t)
+			token := f.user("usr_stops", core.WorkspaceRoleOperator)
+			order, err := f.store.GetWorkOrder(f.ctx, f.order(tc.stall, core.StageImplement))
+			if err != nil {
+				t.Fatal(err)
+			}
+			order.RetrySuppressed, order.RetrySuppressionReason, order.AutomaticRecoveryCount = true, tc.reason, 2
+			order.LastAttemptOutcome, order.LastFailureMessage = core.WorkOrderOutcomeChildFailure, "the build failed"
+			if err = storetest.For(f.store).UpdateWorkOrder(f.ctx, order); err != nil {
+				t.Fatal(err)
+			}
+			text, isErr := f.call(token, "get_task_status", map[string]any{"workspace_id": governanceWorkspace, "task_id": order.TaskID})
+			if isErr {
+				t.Fatalf("status read refused: %s", text)
+			}
+			rest := f.rest(token, "/v1/tasks/"+order.TaskID+"/next-action?workspace_id="+governanceWorkspace)
+			if got, want := decodeJSON(t, []byte(text)), decodeJSON(t, rest); !reflect.DeepEqual(got, want) {
+				t.Fatalf("MCP and REST differ:\nmcp=%s\nrest=%s", text, rest)
+			}
+			var action nextaction.NextAction
+			if err = json.Unmarshal([]byte(text), &action); err != nil {
+				t.Fatal(err)
+			}
+			if action.Details.StallReason != tc.stall || action.Label != tc.label || action.Summary != tc.summary {
+				t.Fatalf("status = %q %q %q, want %q %q %q", action.Details.StallReason, action.Label, action.Summary, tc.stall, tc.label, tc.summary)
+			}
+			if action.Details.RecoveryCount == nil || *action.Details.RecoveryCount != 2 || action.Details.LastFailure == nil || *action.Details.LastFailure != "the build failed" {
+				t.Fatalf("details = %v / %v, want the count and the failure", action.Details.RecoveryCount, action.Details.LastFailure)
+			}
+			var choices []string
+			for _, choice := range action.Choices {
+				choices = append(choices, choice.ID+" "+choice.Label)
+			}
+			if !slices.Equal(choices, tc.choices) {
+				t.Fatalf("choices = %q, want %q", choices, tc.choices)
+			}
+			for _, tool := range []string{"recover_work_order", "wait_for_task"} {
+				if message, isErr := f.call(token, tool, map[string]any{"workspace_id": governanceWorkspace, "work_order_id": order.ID}); !isErr || !strings.Contains(message, "unknown tool") {
+					t.Fatalf("%s = %q, want no such tool", tool, message)
+				}
+			}
+		})
 	}
 }
