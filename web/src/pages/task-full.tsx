@@ -196,8 +196,10 @@ function useRailGroups() {
   return { contentRef, gridRef, upperRef, lowerRef }
 }
 
+// A wide tooltip must not widen the page, so each group cuts its overflow at the
+// sides.
 const railGroup =
-  'lg:sticky lg:col-start-2 lg:row-span-3 lg:row-start-1 lg:-mx-6 lg:-mb-6 lg:min-w-0 lg:self-start lg:data-capped:scroll-py-2 lg:data-capped:overflow-y-auto lg:data-capped:[scrollbar-width:thin]'
+  'lg:sticky lg:overflow-x-clip lg:col-start-2 lg:row-span-3 lg:row-start-1 lg:-mx-6 lg:-mb-6 lg:min-w-0 lg:self-start lg:data-capped:scroll-py-2 lg:data-capped:overflow-y-auto lg:data-capped:[scrollbar-width:thin]'
 
 // Mount each section once. The plan follows dependencies and precedes context
 // at every width.
