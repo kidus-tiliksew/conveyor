@@ -1817,6 +1817,21 @@ def _stop_darwin_group(identity: dict, reference: str, pgid: int, process, grace
     return True, f"process group {pgid} stopped by SIGKILL"
 
 
+def _left_group(pid: int, pgid: int, proc: Path) -> bool:
+    """True only with evidence that pid exited, is a zombie, or moved to another group."""
+    info = _proc_stat(pid, proc)
+    if info is not None:
+        return info["state"] in ("Z", "X") or info["pgrp"] != pgid
+    # An unreadable stat proves an exit only when the whole entry is gone.
+    try:
+        os.stat(Path(proc) / str(pid))
+    except FileNotFoundError:
+        return True
+    except OSError:
+        pass
+    return False
+
+
 def stop_group(identity: dict, reference: str, *, process=None, grace: float = 5.0,
                kill_wait: float = 5.0, proc: Path = PROC, backend: str | None = None) -> tuple[bool, str]:
     """TERM, then KILL, a verified sealed process group with bounded waits."""
@@ -1835,6 +1850,19 @@ def stop_group(identity: dict, reference: str, *, process=None, grace: float = 5
         if not members:
             return True, f"process group {pgid} has no remaining members"
         unverified = [pid for pid in members if not _member_verified(pid, identity, reference, proc)]
+        if unverified:
+            # A member that exits after the listing has no identity left to
+            # read, so list again before refusing. Every process in the new
+            # listing is checked: one that joined or took over a process ID in
+            # between must pass before any signal. The new listing skips an
+            # entry whose stat cannot be read, so a member that failed before
+            # and is missing now still blocks unless it visibly left the group.
+            members = group_members(pgid, proc)
+            unreadable = [pid for pid in unverified if pid not in members and not _left_group(pid, pgid, proc)]
+            if not members and not unreadable:
+                return True, f"process group {pgid} has no remaining members"
+            unverified = sorted(unreadable + [pid for pid in members
+                                              if not _member_verified(pid, identity, reference, proc)])
         if unverified:
             return False, (f"refused to signal process group {pgid}: members {unverified} "
                            "do not match the sealed birth identity or invocation binding")
