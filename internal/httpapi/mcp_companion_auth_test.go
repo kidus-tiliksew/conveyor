@@ -188,8 +188,8 @@ func TestMCPCompanionToolPolicyCoversInventory(t *testing.T) {
 		}
 		listed[name] = true
 	}
-	if len(listed) != 62 {
-		t.Fatalf("tools/list holds %d tools, want 62", len(listed))
+	if len(listed) != 63 {
+		t.Fatalf("tools/list holds %d tools, want 63", len(listed))
 	}
 	for name := range listed {
 		if _, ok := mcpCapabilities[name]; !ok {
@@ -222,7 +222,7 @@ func TestMCPCompanionToolPolicyCoversInventory(t *testing.T) {
 	for _, name := range []string{"list_subforums", "list_forum_threads", "get_forum_thread", "create_forum_thread", "create_forum_comment"} {
 		want[name] = core.CapabilityForumParticipate
 	}
-	for _, name := range []string{"claim_work_order", "renew_work_order", "release_work_order", "get_work_order", "refresh_work_order_context", "read_review_material", "read_artifact", "report_progress", "report_usage", "upload_transcript", "submit_plan", "request_plan_revision", "submit_for_review", "await_review", "submit_review_verdict", "submit_risk_rating"} {
+	for _, name := range []string{"claim_work_order", "renew_work_order", "release_work_order", "get_work_order", "refresh_work_order_context", "read_review_material", "read_artifact", "report_progress", "report_usage", "upload_transcript", "upload_implementer_evidence", "submit_plan", "request_plan_revision", "submit_for_review", "await_review", "submit_review_verdict", "submit_risk_rating"} {
 		want[name] = core.CapabilityClaimWork
 	}
 	if fmt.Sprint(allowed) != fmt.Sprint(want) {
@@ -471,7 +471,10 @@ func TestMCPCompanionClaimBinding(t *testing.T) {
 			"get_work_order":        base(nil),
 			"request_plan_revision": base(map[string]any{"rationale": "the plan is wrong"}),
 			"upload_transcript":     base(map[string]any{"transcript": "transcript"}),
-			"release_work_order":    base(map[string]any{"reason": "release"}),
+
+			"upload_implementer_evidence": base(map[string]any{"upload_id": "binding", "index": 0, "content": "eA==", "content_type": "image/png"}),
+
+			"release_work_order": base(map[string]any{"reason": "release"}),
 		}
 	}
 	unchanged := func(label string, before core.WorkOrder) {
@@ -857,10 +860,13 @@ func TestMCPOwnClaimToolsCompareThePersonalClaimant(t *testing.T) {
 		return out
 	}
 	for name, extra := range map[string]map[string]any{
-		"renew_work_order":           {"lease_seconds": 900},
-		"report_progress":            {"message": "Other progress."},
-		"report_usage":               {"tokens_in": 1, "tokens_out": 1},
-		"upload_transcript":          {"transcript": "other transcript"},
+		"renew_work_order":  {"lease_seconds": 900},
+		"report_progress":   {"message": "Other progress."},
+		"report_usage":      {"tokens_in": 1, "tokens_out": 1},
+		"upload_transcript": {"transcript": "other transcript"},
+
+		"upload_implementer_evidence": {"upload_id": "other", "index": 0, "content": "eA==", "content_type": "image/png"},
+
 		"refresh_work_order_context": nil,
 		"read_artifact":              {"artifact_id": "missing"},
 		"await_review":               {"timeout_seconds": 1},

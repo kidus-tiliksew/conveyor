@@ -255,6 +255,54 @@ func TestPostgresConformanceIntegration(t *testing.T) {
 				if err != nil || tag.RowsAffected() != 1 {
 					t.Fatalf("seed malformed operation: %v, rows %d", err, tag.RowsAffected())
 				}
+			}, ImplementerEvidenceRows: func(t *testing.T, ctx context.Context) storetest.ImplementerEvidenceRows {
+				t.Helper()
+				column := func(query string) (values []string) {
+					rows, err := st.pool.Query(ctx, query, workspace)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer rows.Close()
+					for rows.Next() {
+						var value string
+						if err = rows.Scan(&value); err != nil {
+							t.Fatal(err)
+						}
+						values = append(values, value)
+					}
+					if err = rows.Err(); err != nil {
+						t.Fatal(err)
+					}
+					return values
+				}
+				return storetest.ImplementerEvidenceRows{
+					Staging: column(`SELECT attempt_id||'|'||upload_id||'|'||chunk_index||CASE WHEN chunk_index<0 THEN '' ELSE '|'||encode(sha256(content),'hex') END FROM implementer_uploads WHERE workspace_id=$1`),
+					Blobs:   column(`SELECT id FROM artifacts WHERE workspace_id=$1`),
+					Links:   column(`SELECT artifact_id||'|'||COALESCE(task_id,'')||'|'||role FROM artifact_links WHERE workspace_id=$1`),
+				}
+			}, AwaitImplementerEvidenceWait: func(t *testing.T, ctx context.Context, taskID string, done <-chan struct{}) {
+				t.Helper()
+				// The upload's first statement is the task-operation lock, so
+				// a session that waits in it for another session is the
+				// second upload.
+				for {
+					select {
+					case <-done:
+						t.Fatal("the second upload finished without waiting for the task-operation lock")
+					case <-ctx.Done():
+						t.Fatalf("the second upload never waited: %v", ctx.Err())
+					default:
+					}
+					var waiting int
+					if err := st.pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity a JOIN pg_locks l ON l.pid=a.pid AND NOT l.granted AND l.locktype='advisory'
+						WHERE a.datname=current_database() AND a.query LIKE 'SELECT pg_advisory_xact_lock%' AND cardinality(pg_blocking_pids(a.pid))>0
+						AND l.objid::bigint=(hashtext($1)::bigint & 4294967295)`, "conveyor:task-operation:"+workspace+":"+taskID).Scan(&waiting); err != nil {
+						t.Fatalf("read the waiting upload: %v", err)
+					}
+					if waiting > 0 {
+						return
+					}
+				}
 			}, ReopenVerification: func(t *testing.T) store.Backend {
 				pool, err := pgxpool.NewWithConfig(t.Context(), st.pool.Config())
 				if err != nil {
