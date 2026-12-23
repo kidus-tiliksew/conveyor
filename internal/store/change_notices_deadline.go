@@ -130,9 +130,10 @@ func EventDeadlineNotice(workspace, kind string, payload json.RawMessage, at tim
 		}
 		return notice(recorded.Deadline)
 	}
-	if strings.HasPrefix(kind, "work_order.") && verificationClaimMayHaveEnded(kind, payload) {
+	if strings.HasPrefix(kind, "work_order.") && claimMayHaveEnded(kind, payload) {
 		// A verify order that lost its claim may leave a running or pending
-		// verification attempt; the next fire reconciles the claim loss
+		// verification attempt, and an implement order that lost its claim may
+		// leave evidence staging; the next fire reconciles the claim loss
 		// (component-durable-queue, The deadline alarm).
 		return notice(at)
 	}
@@ -177,15 +178,17 @@ var claimEndingWorkOrderKinds = map[string]bool{
 	"work_order.redispatched": true,
 }
 
-// verificationClaimMayHaveEnded reports whether a work-order event may leave
-// a verification attempt running or pending without its claim: its payload
-// is a verify order that has had an attempt and is no longer claimed,
-// whatever the event kind, or it is a claim-ending event whose payload names
-// no stage, as the verification supersession cancel does.
-func verificationClaimMayHaveEnded(kind string, payload json.RawMessage) bool {
+// claimMayHaveEnded reports whether a work-order event may leave a
+// verification attempt or evidence staging without its claim: its payload is
+// a verify or implement order that has had an attempt and is no longer
+// claimed, whatever the event kind, or it is a claim-ending event whose
+// payload names no stage, as the verification supersession cancel does. A
+// submitted implement order keeps its attempt ID and has no last one.
+func claimMayHaveEnded(kind string, payload json.RawMessage) bool {
 	var order struct {
 		Stage         core.Stage          `json:"stage"`
 		State         core.WorkOrderState `json:"state"`
+		AttemptID     string              `json:"attempt_id"`
 		LastAttemptID string              `json:"last_attempt_id"`
 	}
 	if len(payload) != 0 && json.Unmarshal(payload, &order) != nil {
@@ -194,7 +197,16 @@ func verificationClaimMayHaveEnded(kind string, payload json.RawMessage) bool {
 	if order.Stage == "" {
 		return claimEndingWorkOrderKinds[kind]
 	}
-	return order.Stage == core.StageVerify && order.State != "" && order.State != core.WorkOrderClaimed && order.LastAttemptID != ""
+	if order.State == "" || order.State == core.WorkOrderClaimed {
+		return false
+	}
+	switch order.Stage {
+	case core.StageVerify:
+		return order.LastAttemptID != ""
+	case core.StageImplement:
+		return order.LastAttemptID != "" || order.AttemptID != ""
+	}
+	return false
 }
 
 // DependencyResumeDeadlineNotice is raised when a dependency unblock makes
@@ -265,6 +277,11 @@ func (m *memory) NextDeadline(ctx context.Context, after time.Time) (time.Time, 
 		}
 		if _, ok := inWorkspace(row.TaskID); ok {
 			consider(*row.ExpiresAt, true)
+		}
+	}
+	for key, upload := range m.implementerUploads {
+		if selected == "" || key.workspace == selected {
+			consider(upload.expiresAt, true)
 		}
 	}
 	return earliest, !earliest.IsZero(), nil

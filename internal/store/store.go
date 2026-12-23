@@ -139,6 +139,7 @@ type Store interface {
 	RequirementFollowUpReader
 	ReviewPolicyReconciliationReader
 	ArtifactOwnerReader
+	ImplementerEvidenceStore
 	// DeadlineReader serves the deadline alarm (component-persistence,
 	// Deadlines).
 	DeadlineReader
@@ -842,6 +843,7 @@ type memory struct {
 	reviewPolicyStatuses   map[memoryScopedKey]map[string]core.ReviewPolicyStatus
 	verificationDeliveries map[string]core.VerificationDelivery
 	verificationRows       map[string]VerificationRow
+	implementerUploads     map[memoryUploadKey]memoryImplementerUpload
 	repositoryInstalls     map[memoryScopedKey][]core.RepositoryInstallTask
 	readClockPolicy        func(workspace string) (config.RecoveryPolicy, time.Duration, error)
 	// readTrustedAuthors and operateGatesLocked answer the review acceptance

@@ -82,6 +82,8 @@ var f41292Capabilities = map[string]core.Capability{
 	"submit_risk_rating":         core.CapabilityClaimWork,
 	"upload_transcript":          core.CapabilityClaimWork,
 
+	"upload_implementer_evidence": core.CapabilityClaimWork,
+
 	"get_evidence_schemas":             core.CapabilityViewWorkspace,
 	"get_verification_context":         core.CapabilityViewWorkspace,
 	"get_verification_publication":     core.CapabilityViewWorkspace,

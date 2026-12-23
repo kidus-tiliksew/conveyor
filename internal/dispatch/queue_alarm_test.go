@@ -1,7 +1,10 @@
 package dispatch
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"strings"
 	"testing"
@@ -14,6 +17,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/queue/logqueue"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/store/storetest"
+	"github.com/kidus-tiliksew/conveyor/internal/testimage"
 )
 
 // The dispatcher's registrations on the memory backend, with the store as
@@ -225,6 +229,11 @@ type housekeepingStore struct {
 	expiryActor         store.Actor
 	expiryLimit         int
 	expiryBudget        time.Duration
+	uploads             func(context.Context, int) (int, error)
+	uploadErr           error
+	uploadActor         store.Actor
+	uploadLimit         int
+	uploadBudget        time.Duration
 	calls               []string
 }
 
@@ -243,6 +252,118 @@ func (s *housekeepingStore) ExpireVerificationChunks(ctx context.Context, limit 
 	return s.expired, s.expiryErr
 }
 
+func (s *housekeepingStore) ExpireImplementerUploads(ctx context.Context, limit int) (int, error) {
+	s.calls = append(s.calls, "uploads")
+	s.uploadActor, s.uploadLimit = store.ActorFromContext(ctx), limit
+	if deadline, ok := ctx.Deadline(); ok {
+		s.uploadBudget = time.Until(deadline)
+	}
+	if s.uploads == nil {
+		return 0, s.uploadErr
+	}
+	return s.uploads(ctx, limit)
+}
+
+// TestOrderClockExpiresImplementerUploads: the order clock handler deletes the
+// evidence staging of a released implement claim and keeps the finished file.
+// It runs under its own actor and bounds, also when the verification passes
+// fail. An error reaches the alarm, which retries, and a full page publishes a
+// deadline notice so the next fire drains the next page (component-artifacts;
+// component-durable-queue).
+func TestOrderClockExpiresImplementerUploads(t *testing.T) {
+	backend := store.NewVolatileBackend()
+	st := &housekeepingStore{Backend: backend, claimErr: errors.New("claims unavailable"), uploads: backend.ExpireImplementerUploads}
+	clock := &orderClockWorker{dispatcher: New(st, &config.Config{Workspace: "test"}, nil)}
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "test")
+	taskID := core.NewTaskID()
+	jobID := taskID + "-implement-1"
+	for _, err := range []error{
+		st.CreateTask(ctx, core.Task{ID: taskID, Workspace: "test", Repo: "app", BaseBranch: "main", Branch: "conveyor/task-" + taskID, State: core.TaskRunning, NextStage: core.StageImplement, PolicyVersion: 1, CreatedAt: time.Now().UTC()}),
+		st.CreateJob(ctx, core.Job{ID: jobID, TaskID: taskID, Stage: core.StageImplement, State: core.JobPending}),
+		storetest.CreateWorkOrder(ctx, st, core.WorkOrder{ID: jobID, TaskID: taskID, JobID: jobID, Stage: core.StageImplement}),
+	} {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	claimed, err := storetest.ClaimWorkOrder(ctx, st, jobID, core.WorkOrderClaim{SessionID: "uploads", ClientToken: "uploads-token", ClaimantID: core.TaskRunClaimantID("usr-run"), OwnerUserID: "usr-run", Lease: time.Hour, ExecutionTimeout: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bound := store.WithClaimBinding(ctx, store.ClaimBinding{WorkOrderID: jobID, SessionID: "uploads", ClaimantID: claimed.ClaimantID})
+	final := testimage.PNG("order clock final")
+	sum := sha256.Sum256(final)
+	call := func(uploadID string, chunk *store.ImplementerEvidenceChunk, finalize *store.ImplementerEvidenceFinalize) {
+		t.Helper()
+		if _, err := st.WriteImplementerEvidence(bound, store.ImplementerEvidenceRequest{TaskID: taskID, JobID: jobID, WorkOrderID: jobID, AttemptID: claimed.AttemptID, UploadID: uploadID, Chunk: chunk, Finalize: finalize}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	call("final", &store.ImplementerEvidenceChunk{Content: final, ContentType: "image/png"}, nil)
+	call("final", nil, &store.ImplementerEvidenceFinalize{Name: "final.png", ContentType: "image/png", SizeBytes: int64(len(final)), SHA256: hex.EncodeToString(sum[:])})
+	call("unfinished", &store.ImplementerEvidenceChunk{Content: []byte("partial"), ContentType: "image/png"}, nil)
+	staged := func() bool {
+		t.Helper()
+		// An ended claim records no lease, so only staging has a deadline.
+		_, ok, err := st.NextDeadline(ctx, time.Now().UTC())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ok
+	}
+	if _, err = storetest.ReleaseWorkerClaim(ctx, st, jobID, "", core.WorkOrderRelease{SessionID: "uploads", Reason: "stopped", Cause: core.WorkOrderReleaseCauseOperatorAction, Outcome: core.WorkOrderOutcomeReleased}); err != nil {
+		t.Fatal(err)
+	}
+	if !staged() {
+		t.Fatal("the released claim has no staging to delete")
+	}
+	attempt := int64(0)
+	fire := func() error {
+		attempt++
+		return clock.Work(t.Context(), testJob(queue.OrderClockArgs{WorkspaceID: "test"}, attempt, 1, 1))
+	}
+	if err = fire(); err == nil || !strings.Contains(err.Error(), "claims unavailable") {
+		t.Fatalf("handler err=%v, want the verification error beside the cleanup", err)
+	}
+	if left, err := backend.ExpireImplementerUploads(store.WithActor(ctx, store.SystemActor(store.ImplementerUploadCleanupActor)), 0); err != nil || left != 0 {
+		t.Fatalf("staging of %d claim(s) stayed after the order clock, err=%v", left, err)
+	}
+	if _, content, err := st.GetArtifact(ctx, hex.EncodeToString(sum[:])); err != nil || !bytes.Equal(content, final) {
+		t.Fatalf("finished file after the cleanup: %d bytes err=%v", len(content), err)
+	}
+	if st.uploadActor != store.SystemActor(store.ImplementerUploadCleanupActor) || st.uploadLimit != store.ImplementerUploadExpiryLimit || st.uploadBudget <= 0 || st.uploadBudget > store.ImplementerUploadExpiryBudget {
+		t.Fatalf("cleanup actor=%+v limit=%d budget=%s", st.uploadActor, st.uploadLimit, st.uploadBudget)
+	}
+
+	// A failed cleanup fails the fire.
+	st.claimErr, st.uploads, st.uploadErr = nil, nil, errors.New("uploads unavailable")
+	if err = fire(); err == nil || !strings.Contains(err.Error(), "uploads unavailable") {
+		t.Fatalf("handler err=%v, want the cleanup error", err)
+	}
+	// Only a full page asks for another fire.
+	notices := backend.Changes().Subscribe("test", changes.Deadline)
+	defer notices.Close()
+	for _, page := range []struct {
+		handled int
+		notice  bool
+	}{{store.ImplementerUploadExpiryLimit, true}, {store.ImplementerUploadExpiryLimit - 1, false}} {
+		st.uploads = func(context.Context, int) (int, error) { return page.handled, nil }
+		if err = fire(); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case n := <-notices.C():
+			if !page.notice || n.Workspace != "test" || n.At.IsZero() {
+				t.Fatalf("%d handled claims published %+v", page.handled, n)
+			}
+		default:
+			if page.notice {
+				t.Fatalf("a full page of %d claims published no deadline notice", page.handled)
+			}
+		}
+	}
+}
+
 // TestOrderClockReconcilesVerificationClaimsAndExpiresChunks: the order clock
 // handler runs claim-loss reconciliation, then chunk expiry, under the
 // verification-reconciler actor with the 100-row limit and a five-second
@@ -259,7 +380,7 @@ func TestOrderClockReconcilesVerificationClaimsAndExpiresChunks(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "claims unavailable") {
 		t.Fatalf("handler err=%v, want the claim error", err)
 	}
-	if strings.Join(st.calls, ",") != "claims,chunks" {
+	if strings.Join(st.calls, ",") != "claims,chunks,uploads" {
 		t.Fatalf("calls=%v", st.calls)
 	}
 	reconciler := store.SystemActor("verification-reconciler")

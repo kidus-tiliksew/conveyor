@@ -32,7 +32,7 @@ func (d *Dispatcher) queueStartedOverPR(ctx context.Context, retired core.Task) 
 	}
 	repo, ok := cfg.Repo(retired.Repo)
 	if !ok || repo.GitHub == "" {
-		return fmt.Errorf("GitHub repository is not configured for %s", retired.Repo)
+		return nil
 	}
 	events, err := d.Store.ListCompactEvents(ctx, retired.ID)
 	if err != nil {

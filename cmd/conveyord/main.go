@@ -108,6 +108,7 @@ func main() {
 		}
 		return
 	}
+	log.SetOutput(newDaemonLogRouter(os.Stdout, os.Stderr))
 	if err := envfile.LoadDefault(); err != nil {
 		log.Fatalf("load local environment: %v", err)
 	}

@@ -175,6 +175,9 @@ func insertArtifactTx(ctx context.Context, tx *sql.Tx, a core.Artifact, content 
 	if a.TaskID == "" && a.RequirementID == "" && a.PlanningSessionID == "" {
 		return nil
 	}
+	if a.Role == core.ArtifactRoleVerificationEvidence {
+		return insertEvidenceLinkTx(ctx, tx, a)
+	}
 	var exists bool
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM artifact_links WHERE workspace_id=? AND artifact_id=? AND COALESCE(task_id,'')=? AND COALESCE(requirement_id,'')=? AND COALESCE(planning_session_id,'')=? AND role=?)`, a.Workspace, a.ID, a.TaskID, a.RequirementID, a.PlanningSessionID, a.Role).Scan(&exists); err != nil {
 		return err
@@ -184,6 +187,61 @@ func insertArtifactTx(ctx context.Context, tx *sql.Tx, a core.Artifact, content 
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO artifact_links(workspace_id,artifact_id,task_id,requirement_id,planning_session_id,role) VALUES(?,?,?,?,?,?)`, a.Workspace, a.ID, nullString(a.TaskID), nullString(a.RequirementID), nullString(a.PlanningSessionID), a.Role)
 	return err
+}
+
+// evidenceLinkedHolder marks the lock of one evidence link whose holder
+// committed the link row. artifact_links has no unique key, so the next writer
+// trusts the mark and never infers absence from a row it cannot see yet
+// (component-persistence).
+const evidenceLinkedHolder = "linked"
+
+func evidenceLinkKey(a core.Artifact) string {
+	return "artifact-link:" + a.Workspace + ":" + a.ID + ":" + a.TaskID + ":" + string(a.Role)
+}
+
+func evidenceLinkVisible(ctx context.Context, tx *sql.Tx, a core.Artifact) (bool, error) {
+	var linked int
+	err := tx.QueryRowContext(ctx, `SELECT 1 FROM artifact_links WHERE workspace_id=? AND artifact_id=? AND task_id=? AND role=? LIMIT 1`, a.Workspace, a.ID, a.TaskID, a.Role).Scan(&linked)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// awaitEvidenceLink returns once the evidence link of a is visible, or
+// store.ErrRetryable after claimedRecordWaitLimit.
+func awaitEvidenceLink(ctx context.Context, tx *sql.Tx, a core.Artifact) error {
+	visible, err := awaitClaimedVisibility(ctx, func() (bool, error) { return evidenceLinkVisible(ctx, tx, a) })
+	if err != nil {
+		return err
+	}
+	if !visible {
+		return fmt.Errorf("%w: evidence link of artifact %s is not visible", store.ErrRetryable, a.ID)
+	}
+	return nil
+}
+
+// insertEvidenceLinkTx links evidence to its task once. The operator upload
+// and the implementer upload both run it, so they never add a second link.
+func insertEvidenceLinkTx(ctx context.Context, tx *sql.Tx, a core.Artifact) error {
+	key := evidenceLinkKey(a)
+	holder, err := claimKey(ctx, tx, key)
+	if err != nil {
+		return err
+	}
+	if holder == evidenceLinkedHolder {
+		return awaitEvidenceLink(ctx, tx, a)
+	}
+	linked, err := evidenceLinkVisible(ctx, tx, a)
+	if err != nil {
+		return err
+	}
+	if !linked {
+		if _, err = tx.ExecContext(ctx, `INSERT INTO artifact_links(workspace_id,artifact_id,task_id,requirement_id,planning_session_id,role) VALUES(?,?,?,?,?,?)`, a.Workspace, a.ID, a.TaskID, nil, nil, a.Role); err != nil {
+			return err
+		}
+	}
+	return setClaim(ctx, tx, key, evidenceLinkedHolder)
 }
 func (s *Store) CreateArtifact(ctx context.Context, a core.Artifact, content []byte) (core.Artifact, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "CreateArtifact")

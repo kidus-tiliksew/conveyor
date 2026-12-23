@@ -558,7 +558,7 @@ func TestMCPToolsListRequiresAuthAndPublishesLifecycle(t *testing.T) {
 	if err := json.Unmarshal(response.Body.Bytes(), &envelope); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"list_workspaces", "list_repositories", "list_tasks", "get_board", "get_task", "list_operator_inbox", "list_task_events", "get_task_context", "list_documents", "get_document", "search_documents", "list_document_events", "list_decisions", "get_decision", "list_crates", "get_crate", "list_environments", "list_feedback_reports", "get_lineage", "create_task", "add_task_dependency", "set_assignee", "attach_task_branch", "get_task_status", "list_work_orders", "claim_work_order", "renew_work_order", "release_work_order", "request_plan_revision", "get_work_order", "refresh_work_order_context", "read_artifact", "read_review_material", "report_progress", "report_usage", "upload_transcript", "submit_plan", "submit_for_review", "await_review", "submit_review_verdict", "submit_risk_rating", "submit_review_summary", "get_stage_preferences", "set_stage_preference", "list_subforums", "list_forum_threads", "get_forum_thread", "create_forum_thread", "create_forum_comment"}
+	want := []string{"list_workspaces", "list_repositories", "list_tasks", "get_board", "get_task", "list_operator_inbox", "list_task_events", "get_task_context", "list_documents", "get_document", "search_documents", "list_document_events", "list_decisions", "get_decision", "list_crates", "get_crate", "list_environments", "list_feedback_reports", "get_lineage", "create_task", "add_task_dependency", "set_assignee", "attach_task_branch", "get_task_status", "list_work_orders", "claim_work_order", "renew_work_order", "release_work_order", "request_plan_revision", "get_work_order", "refresh_work_order_context", "read_artifact", "read_review_material", "report_progress", "report_usage", "upload_transcript", "upload_implementer_evidence", "submit_plan", "submit_for_review", "await_review", "submit_review_verdict", "submit_risk_rating", "submit_review_summary", "get_stage_preferences", "set_stage_preference", "list_subforums", "list_forum_threads", "get_forum_thread", "create_forum_thread", "create_forum_comment"}
 	want = append(append(append([]string{}, want[:19]...), verificationTools...), want[19:]...)
 	if len(envelope.Result.Tools) != len(want) {
 		t.Fatalf("tools = %d, want %d", len(envelope.Result.Tools), len(want))
@@ -1079,7 +1079,7 @@ func TestMCPRedispatchWorkOrderIsNotOffered(t *testing.T) {
 }
 
 func TestMCPClaimantBoundToolsRejectForeignUsers(t *testing.T) {
-	tools := []string{"report_progress", "report_usage", "upload_transcript", "submit_plan", "submit_for_review", "await_review", "submit_review_verdict"}
+	tools := []string{"report_progress", "report_usage", "upload_transcript", "upload_implementer_evidence", "submit_plan", "submit_for_review", "await_review", "submit_review_verdict"}
 	for _, tool := range tools {
 		tool := tool
 		t.Run(tool, func(t *testing.T) {
@@ -1111,7 +1111,7 @@ func TestMCPClaimantBoundToolsRejectForeignUsers(t *testing.T) {
 				if err := storetest.For(st).CreateWorkOrder(ctx, order); err != nil {
 					t.Fatal(err)
 				}
-				claim := core.WorkOrderClaim{SessionID: "victim-session", ClientToken: "secret", ClaimantID: core.TaskRunClaimantID("owner"), Lease: time.Minute}
+				claim := core.WorkOrderClaim{SessionID: "victim-session", ClientToken: "secret", ClaimantID: core.TaskRunClaimantID("owner"), Lease: time.Minute, ExecutionTimeout: time.Hour}
 				if _, err := storetest.For(st).ClaimWorkOrder(ctx, jobID, claim); err != nil {
 					t.Fatal(err)
 				}
@@ -1136,6 +1136,11 @@ func TestMCPClaimantBoundToolsRejectForeignUsers(t *testing.T) {
 				return server, jobID
 			}
 			args := func(orderID string) map[string]any {
+				if tool == "upload_implementer_evidence" {
+					// This tool refuses every field it does not declare.
+					return map[string]any{"workspace_id": "demo", "work_order_id": orderID, "session_id": "victim-session",
+						"upload_id": "shot", "index": 0.0, "content": "eA==", "content_type": "image/png"}
+				}
 				return map[string]any{
 					"workspace_id": "demo", "work_order_id": orderID, "session_id": "victim-session", "head_sha": "named-head",
 					"message": "progress", "tokens_in": 1.0, "tokens_out": 1.0, "cost_usd": 0.0,

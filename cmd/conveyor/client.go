@@ -493,10 +493,46 @@ func (c *client) updateWorkspaceConfig(document config.WorkspaceDocument, versio
 	return receipt, err
 }
 
+// monitorStatus reads the monitor status with every open drift record. The
+// server pages the drift, so the client reads the default first page and then
+// further pages by fixed offsets, and adds each record whose id it has not
+// seen. The first page's drift_count is the target, and every field but the
+// drift stays the first page's. The walk stops at the target, or when a page
+// adds no record, which ends it on a list that shrinks between pages and on an
+// older server that ignores the page. A failed page fails the whole read
+// (component-monitor-drift; DEC-197).
 func (c *client) monitorStatus() (monitor.Status, error) {
+	const pageSize = 50
 	var status monitor.Status
-	err := c.do(http.MethodGet, "/v1/monitor", nil, &status)
-	return status, err
+	if err := c.do(http.MethodGet, "/v1/monitor", nil, &status); err != nil {
+		return monitor.Status{}, err
+	}
+	seen := map[string]bool{}
+	drift := status.Drift[:0:0]
+	add := func(records []monitor.Drift) bool {
+		before := len(drift)
+		for _, record := range records {
+			if !seen[record.ID] {
+				seen[record.ID] = true
+				drift = append(drift, record)
+			}
+		}
+		return len(drift) > before
+	}
+	added := add(status.Drift)
+	for offset := 0; added && len(drift) < status.DriftCount; {
+		if offset > monitor.MaxStatusPageOffset-pageSize {
+			return monitor.Status{}, fmt.Errorf("the open drift list is too long to read: the next page is past offset %d", monitor.MaxStatusPageOffset)
+		}
+		offset += pageSize
+		var page monitor.Status
+		if err := c.do(http.MethodGet, fmt.Sprintf("/v1/monitor?limit=%d&offset=%d", pageSize, offset), nil, &page); err != nil {
+			return monitor.Status{}, err
+		}
+		added = add(page.Drift)
+	}
+	status.Drift = drift
+	return status, nil
 }
 
 func (c *client) rebuildLineage(reason, requestID string) (core.LineageRebuildResult, error) {

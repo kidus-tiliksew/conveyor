@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -19,6 +22,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/httpapi"
 	"github.com/kidus-tiliksew/conveyor/internal/monitor"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
+	"github.com/kidus-tiliksew/conveyor/internal/store/dbmetrics"
 )
 
 // The adapter retains the pre-optimization read path for serialized HTTP parity.
@@ -141,13 +145,14 @@ func TestMonitorReadsBoundedAndHTTPParityIntegration(t *testing.T) {
 		t.Logf("500 observations, 20 unresolved drift: %s monitor queries=%v; serialized response byte-identical", path, counts)
 	}
 
-	// GET /v1/monitor reads one count and one bounded page per history, and
-	// still every unresolved drift record (component-monitor-drift; DEC-105(4)).
+	// GET /v1/monitor reads one count and one bounded page per history, and for
+	// the open drift one whole count with the oldest time and then one bounded
+	// page (component-monitor-drift; DEC-197).
 	recorder.reset()
 	body := read("/v1/monitor?limit=50&offset=7", st)
 	queries := recorder.snapshot()
 	counts := monitorTableQueries(queries)
-	if counts["monitor_observations"] != 2 || counts["monitor_activity"] != 2 || counts["repository_drift"] != 1 || counts["monitor_status"] != 1 {
+	if counts["monitor_observations"] != 2 || counts["monitor_activity"] != 2 || counts["monitor_status"] != 1 {
 		t.Fatalf("status query counts=%v", counts)
 	}
 	for _, table := range []string{"monitor_observations", "monitor_activity"} {
@@ -169,6 +174,15 @@ func TestMonitorReadsBoundedAndHTTPParityIntegration(t *testing.T) {
 			t.Fatalf("%s counts=%d pages=%d, want one of each", table, counted, paged)
 		}
 	}
+	var driftReads []string
+	for _, query := range queries {
+		if strings.Contains(query, "repository_drift") {
+			driftReads = append(driftReads, query)
+		}
+	}
+	if want := []string{driftCountSQL, driftPageSQL}; !slices.Equal(driftReads, want) {
+		t.Fatalf("drift reads=%q, want %q", driftReads, want)
+	}
 	var status monitor.Status
 	if err = json.Unmarshal(body, &status); err != nil {
 		t.Fatal(err)
@@ -180,8 +194,17 @@ func TestMonitorReadsBoundedAndHTTPParityIntegration(t *testing.T) {
 	if status.Observations[0].OccurrenceID != "commit-492" || status.Observations[49].OccurrenceID != "commit-443" {
 		t.Fatalf("status page runs %s..%s, want commit-492..commit-443", status.Observations[0].OccurrenceID, status.Observations[49].OccurrenceID)
 	}
-	if len(status.Drift) != 20 || status.DriftCount != 20 || status.OldestDriftAge != 20*time.Minute || status.CurrentError != "fixture error" {
-		t.Fatalf("status fixture drift or health changed: drift=%d count=%d age=%s error=%q", len(status.Drift), status.DriftCount, status.OldestDriftAge, status.CurrentError)
+	// drift-019 is the oldest record, so offset 7 of the oldest-first list
+	// starts at drift-012 and the page ends with the newest, drift-000.
+	var driftIDs, wantDriftIDs []string
+	for _, record := range status.Drift {
+		driftIDs = append(driftIDs, record.ID)
+	}
+	for i := 12; i >= 0; i-- {
+		wantDriftIDs = append(wantDriftIDs, fmt.Sprintf("drift-%03d", i))
+	}
+	if !slices.Equal(driftIDs, wantDriftIDs) || status.DriftCount != 20 || status.OldestDriftAge != 20*time.Minute || status.CurrentError != "fixture error" {
+		t.Fatalf("status drift page or health: drift=%v count=%d age=%s error=%q, want %v", driftIDs, status.DriftCount, status.OldestDriftAge, status.CurrentError, wantDriftIDs)
 	}
 	t.Logf("500 observations, 20 unresolved drift: /v1/monitor monitor queries=%v", counts)
 
@@ -230,6 +253,140 @@ func TestMonitorReadsBoundedAndHTTPParityIntegration(t *testing.T) {
 	if _, err = failingStore.MonitorStatusPage(ctx, true, now, monitor.StatusPageQuery{Limit: 50}); err != nil {
 		t.Fatalf("read after the failures: %v", err)
 	}
+
+	// The drift statements carry exact arguments and one label each, and a
+	// failed statement, scan, or iteration after a valid row fails the page
+	// with no status. The same querier then serves the whole page again.
+	querier := &driftPagePGQuerier{boundaryQuerier: pool}
+	drifting := newStore(pool)
+	drifting.boundary = boundaryDB{q: querier}
+	page := monitor.StatusPageQuery{Limit: 50, Offset: 7}
+	requireDriftPage := func(name string, readCtx context.Context, label string) {
+		t.Helper()
+		querier.reset("")
+		got, err := drifting.MonitorStatusPage(readCtx, true, now, page)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if len(got.Drift) != 13 || got.DriftCount != 20 || got.OldestDriftAge != 20*time.Minute {
+			t.Fatalf("%s: drift=%d count=%d oldest=%s", name, len(got.Drift), got.DriftCount, got.OldestDriftAge)
+		}
+		want := []driftPagePGStatement{{driftCountSQL, []any{ws}, label}, {driftPageSQL, []any{ws, 50, 7}, label}}
+		if fmt.Sprintf("%#v", querier.statements) != fmt.Sprintf("%#v", want) {
+			t.Fatalf("%s: drift statements\n got %#v\nwant %#v", name, querier.statements, want)
+		}
+	}
+	requireDriftPage("page read", ctx, "MonitorStatusPage")
+	requireDriftPage("labelled read", dbmetrics.WithReadLabel(ctx, "OuterRead"), "OuterRead")
+	for _, failure := range []struct {
+		name        string
+		hits, valid int
+	}{{"count", 1, 0}, {"page", 1, 0}, {"scan", 1, 1}, {"iteration", 1, 1}} {
+		querier.reset(failure.name)
+		got, err := drifting.MonitorStatusPage(ctx, true, now, page)
+		if err == nil || !reflect.DeepEqual(got, monitor.Status{}) {
+			t.Fatalf("failed drift %s returned status=%+v err=%v", failure.name, got, err)
+		}
+		if querier.hits != failure.hits || querier.valid != failure.valid {
+			t.Fatalf("failed drift %s hits=%d after %d valid rows, want %d after %d", failure.name, querier.hits, querier.valid, failure.hits, failure.valid)
+		}
+		requireDriftPage("read after a failed drift "+failure.name, ctx, "MonitorStatusPage")
+	}
+}
+
+const (
+	driftCountSQL = "SELECT COUNT(*),MIN(detected_at) FROM repository_drift WHERE workspace_id=$1 AND resolved_at IS NULL"
+	driftPageSQL  = "SELECT " + driftColumns + " FROM repository_drift WHERE workspace_id=$1 AND resolved_at IS NULL ORDER BY detected_at,id LIMIT $2 OFFSET $3"
+)
+
+// driftPagePGQuerier records the drift statements of a status page in order,
+// with their arguments and read labels, and injects one named failure: the
+// count or page statement, or the scan or iteration after one valid row.
+type driftPagePGQuerier struct {
+	boundaryQuerier
+	failure     string
+	hits, valid int
+	statements  []driftPagePGStatement
+}
+
+type driftPagePGStatement struct {
+	query string
+	args  []any
+	label string
+}
+
+var errDriftPagePG = errors.New("injected drift page failure")
+
+func (q *driftPagePGQuerier) reset(failure string) {
+	q.failure, q.hits, q.valid, q.statements = failure, 0, 0, nil
+}
+
+func (q *driftPagePGQuerier) record(ctx context.Context, query string, args []any) bool {
+	if !strings.Contains(query, "repository_drift") {
+		return false
+	}
+	q.statements = append(q.statements, driftPagePGStatement{query, args, dbmetrics.ReadLabel(ctx)})
+	return true
+}
+
+func (q *driftPagePGQuerier) QueryRow(ctx context.Context, query string, args ...any) pgx.Row {
+	if q.record(ctx, query, args) && q.failure == "count" {
+		q.hits++
+		return driftPagePGFailedRow{}
+	}
+	return q.boundaryQuerier.QueryRow(ctx, query, args...)
+}
+
+func (q *driftPagePGQuerier) Query(ctx context.Context, query string, args ...any) (pgx.Rows, error) {
+	drift := q.record(ctx, query, args)
+	if drift && q.failure == "page" {
+		q.hits++
+		return nil, errDriftPagePG
+	}
+	rows, err := q.boundaryQuerier.Query(ctx, query, args...)
+	if err != nil || !drift {
+		return rows, err
+	}
+	return &driftPagePGRows{Rows: rows, querier: q}, nil
+}
+
+type driftPagePGFailedRow struct{}
+
+func (driftPagePGFailedRow) Scan(...any) error { return errDriftPagePG }
+
+type driftPagePGRows struct {
+	pgx.Rows
+	querier *driftPagePGQuerier
+	failed  bool
+}
+
+func (r *driftPagePGRows) Next() bool {
+	if r.querier.failure == "iteration" && r.querier.valid == 1 {
+		r.querier.hits++
+		r.failed = true
+		r.Rows.Close()
+		return false
+	}
+	return r.Rows.Next()
+}
+
+func (r *driftPagePGRows) Scan(dest ...any) error {
+	if r.querier.failure == "scan" && r.querier.valid == 1 && r.querier.hits == 0 {
+		r.querier.hits++
+		return errDriftPagePG
+	}
+	err := r.Rows.Scan(dest...)
+	if err == nil {
+		r.querier.valid++
+	}
+	return err
+}
+
+func (r *driftPagePGRows) Err() error {
+	if r.failed {
+		return errDriftPagePG
+	}
+	return r.Rows.Err()
 }
 
 // failingQueryTracer cancels the context of each query whose SQL holds the
