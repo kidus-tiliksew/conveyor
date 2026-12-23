@@ -53,71 +53,73 @@ func doTaskRecoverRequest(server *Server, taskID, body string) *httptest.Respons
 	return rec
 }
 
+// A queued or working task answers a recovery with its state and changes
+// nothing (feature-workflow-simplification rule 4).
 func TestTaskRecoverHealthyIdempotent(t *testing.T) {
-	server, st, ctx := newTaskRecoverTestServer(t)
 	now := time.Now().UTC()
+	for _, tc := range []struct {
+		name, kind string
+		task       core.Task
+		job        core.JobState
+		order      core.WorkOrder
+	}{
+		{
+			name: "queued", kind: nextaction.KindQueued,
+			task: core.Task{
+				ID: "task-queued", Workspace: "demo", State: core.TaskQueued,
+				NextStage: core.StageImplement, CreatedAt: now,
+			},
+			job: core.JobPending,
+			order: core.WorkOrder{
+				ID: "task-queued-implement-1", JobID: "task-queued-implement-1", TaskID: "task-queued",
+				Stage: core.StageImplement, State: core.WorkOrderQueued, CreatedAt: now,
+				QueueEnteredAt: now, QueueDeadline: now.Add(time.Hour),
+			},
+		},
+		{
+			// Claimed/working task also returns idempotent 200.
+			name: "working", kind: nextaction.KindWorking,
+			task: core.Task{
+				ID: "task-working", Workspace: "demo", State: core.TaskRunning,
+				NextStage: core.StageImplement, CreatedAt: now,
+			},
+			job: core.JobRunning,
+			order: core.WorkOrder{
+				ID: "task-working-implement-1", JobID: "task-working-implement-1", TaskID: "task-working",
+				Stage: core.StageImplement, State: core.WorkOrderClaimed, CreatedAt: now,
+				QueueEnteredAt: now, QueueDeadline: now.Add(time.Hour),
+				LeaseExpiresAt: now.Add(time.Hour), ExecutionDeadline: now.Add(time.Hour),
+				SessionID: "sess-1", AttemptID: "att-1",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := recover66414New(t)
+			f.must(f.st.CreateTask(f.ctx, tc.task))
+			f.must(f.st.CreateJob(f.ctx, core.Job{ID: tc.order.JobID, TaskID: tc.task.ID, Stage: core.StageImplement, State: tc.job}))
+			createMemoryWorkOrderInState(t, f.st, f.ctx, tc.order)
+			if action := f.action(tc.task.ID); action.Kind != tc.kind {
+				t.Fatalf("%s: next action = %s, want %s", tc.name, action.Kind, tc.kind)
+			}
+			before := f.marked(tc.task.ID)
 
-	queuedTask := core.Task{
-		ID: "task-queued", Workspace: "demo", State: core.TaskQueued,
-		NextStage: core.StageImplement, CreatedAt: now,
-	}
-	if err := st.CreateTask(ctx, queuedTask); err != nil {
-		t.Fatal(err)
-	}
-	queuedOrder := core.WorkOrder{
-		ID: "task-queued-implement-1", JobID: "task-queued-implement-1", TaskID: queuedTask.ID,
-		Stage: core.StageImplement, State: core.WorkOrderQueued, CreatedAt: now,
-		QueueEnteredAt: now, QueueDeadline: now.Add(time.Hour),
-	}
-	if err := st.CreateJob(ctx, core.Job{ID: queuedOrder.JobID, TaskID: queuedTask.ID, Stage: core.StageImplement, State: core.JobPending}); err != nil {
-		t.Fatal(err)
-	}
-	if err := storetest.For(st).CreateWorkOrder(ctx, queuedOrder); err != nil {
-		t.Fatal(err)
-	}
+			rec := doTaskRecoverRequest(f.server, tc.task.ID, `{}`)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("%s recover status=%d body=%s", tc.name, rec.Code, rec.Body.String())
+			}
+			var payload map[string]any
+			if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+				t.Fatal(err)
+			}
+			if payload["status"] != "healthy" || payload["kind"] != tc.kind {
+				t.Fatalf("unexpected %s payload: %#v", tc.name, payload)
+			}
 
-	rec := doTaskRecoverRequest(server, queuedTask.ID, `{}`)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("queued recover status=%d body=%s", rec.Code, rec.Body.String())
-	}
-	var payload map[string]any
-	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
-		t.Fatal(err)
-	}
-	if payload["status"] != "healthy" || payload["kind"] != nextaction.KindQueued {
-		t.Fatalf("unexpected healthy payload: %#v", payload)
-	}
-
-	// Claimed/working task also returns idempotent 200.
-	workingTask := core.Task{
-		ID: "task-working", Workspace: "demo", State: core.TaskRunning,
-		NextStage: core.StageImplement, CreatedAt: now,
-	}
-	if err := st.CreateTask(ctx, workingTask); err != nil {
-		t.Fatal(err)
-	}
-	workingOrder := core.WorkOrder{
-		ID: "task-working-implement-1", JobID: "task-working-implement-1", TaskID: workingTask.ID,
-		Stage: core.StageImplement, State: core.WorkOrderClaimed, CreatedAt: now,
-		QueueEnteredAt: now, QueueDeadline: now.Add(time.Hour),
-		LeaseExpiresAt: now.Add(time.Hour), ExecutionDeadline: now.Add(time.Hour),
-		SessionID: "sess-1", AttemptID: "att-1",
-	}
-	if err := st.CreateJob(ctx, core.Job{ID: workingOrder.JobID, TaskID: workingTask.ID, Stage: core.StageImplement, State: core.JobRunning}); err != nil {
-		t.Fatal(err)
-	}
-	createMemoryWorkOrderInState(t, st, ctx, workingOrder)
-
-	recWorking := doTaskRecoverRequest(server, workingTask.ID, `{}`)
-	if recWorking.Code != http.StatusOK {
-		t.Fatalf("working recover status=%d body=%s", recWorking.Code, recWorking.Body.String())
-	}
-	var workingPayload map[string]any
-	if err := json.Unmarshal(recWorking.Body.Bytes(), &workingPayload); err != nil {
-		t.Fatal(err)
-	}
-	if workingPayload["status"] != "healthy" || workingPayload["kind"] != nextaction.KindWorking {
-		t.Fatalf("unexpected working payload: %#v", workingPayload)
+			after := f.records(tc.task.ID)
+			f.requireSameTaskOrders(tc.name, before, after)
+			f.requireSameEvents(tc.name+" healthy", before, after)
+			f.requireReaders(tc.task.ID)
+		})
 	}
 }
 
