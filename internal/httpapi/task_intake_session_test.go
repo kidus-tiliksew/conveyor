@@ -29,6 +29,34 @@ import (
 type lockedMemberships struct {
 	mu    sync.Mutex
 	inner *membershipFixture
+	// boundary is nil unless a test needs grants to its own accounts to
+	// take effect.
+	boundary *filerBoundaryGrant
+}
+
+// filerBoundaryGrant records role grants to registered accounts and makes them
+// take effect. The shared fixture ignores every grant, so without it a grant
+// that got through would look the same as one that was refused.
+type filerBoundaryGrant struct {
+	accounts []core.IdentityUser
+	calls    []filerBoundaryGrantCall
+}
+
+type filerBoundaryGrantCall struct {
+	email       string
+	workspaceID string
+	role        core.WorkspaceRole
+}
+
+// activeAccount finds a registered account by its email address, as a real
+// membership store does.
+func (g *filerBoundaryGrant) activeAccount(email string) (core.IdentityUser, bool) {
+	for _, account := range g.accounts {
+		if account.Email == email && account.Status == "active" {
+			return account, true
+		}
+	}
+	return core.IdentityUser{}, false
 }
 
 func (l *lockedMemberships) ListWorkspaces(ctx context.Context) ([]core.Workspace, error) {
@@ -84,8 +112,47 @@ func (l *lockedMemberships) ListWorkspaceInvitations(ctx context.Context, worksp
 	defer l.mu.Unlock()
 	return l.inner.ListWorkspaceInvitations(ctx, workspaceID)
 }
-func (l *lockedMemberships) GrantWorkspaceRole(ctx context.Context, workspaceID, email string, role core.WorkspaceRole) (core.MembershipGrant, error) {
-	return l.inner.GrantWorkspaceRole(ctx, workspaceID, email, role)
+func (l *lockedMemberships) GrantWorkspaceRole(ctx context.Context, email, workspaceID string, role core.WorkspaceRole) (core.MembershipGrant, error) {
+	if grant, recorded := l.recordBoundaryGrant(email, workspaceID, role); recorded {
+		return grant, nil
+	}
+	return l.inner.GrantWorkspaceRole(ctx, email, workspaceID, role)
+}
+
+// recordBoundaryGrant records and stores a grant to a registered account. It
+// reports false for every other address, whose grant stays with the shared
+// fixture.
+func (l *lockedMemberships) recordBoundaryGrant(email, workspaceID string, role core.WorkspaceRole) (core.MembershipGrant, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.boundary == nil {
+		return core.MembershipGrant{}, false
+	}
+	account, found := l.boundary.activeAccount(email)
+	if !found {
+		return core.MembershipGrant{}, false
+	}
+	l.boundary.calls = append(l.boundary.calls, filerBoundaryGrantCall{email: email, workspaceID: workspaceID, role: role})
+	if l.inner.roles[account.ID] == nil {
+		l.inner.roles[account.ID] = map[string]core.WorkspaceRole{}
+	}
+	l.inner.roles[account.ID][workspaceID] = role
+	return core.MembershipGrant{Email: account.Email, Role: role}, true
+}
+
+// boundaryState copies the recorded grant calls and every role the user holds.
+func (l *lockedMemberships) boundaryState(userID string) ([]filerBoundaryGrantCall, map[string]core.WorkspaceRole) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.boundary.calls), maps.Clone(l.inner.roles[userID])
+}
+
+// capabilityChecksFrom copies the capability checks made after the first start
+// ones.
+func (l *lockedMemberships) capabilityChecksFrom(start int) []core.Capability {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.inner.capabilityCalls[start:])
 }
 func (l *lockedMemberships) RevokeWorkspaceInvitation(ctx context.Context, email, workspaceID string) error {
 	l.mu.Lock()
@@ -829,6 +896,215 @@ func TestMCPSessionTaskCreationGrantsNoAdditionalCapabilities(t *testing.T) {
 	persisted, err := f.store.GetTask(store.WithWorkspace(t.Context(), "alpha"), taskID)
 	if err != nil || persisted.Assignee != nil || persisted.SpecApproval || persisted.MergeApproval || persisted.State != core.TaskQueued || persisted.NextStage != core.StageTriage {
 		t.Fatalf("persisted=%+v err=%v", persisted, err)
+	}
+}
+
+// TestMCPMaintainerFilingPreservesOperatorBoundaries proves that filing a task
+// through MCP gives the filer no new permission. One maintainer token is refused
+// a role grant and a document confirmation, files a task, and is refused both
+// again. The operator then sends the same two requests and both succeed, so the
+// refusals came from permission and not from bad input.
+func TestMCPMaintainerFilingPreservesOperatorBoundaries(t *testing.T) {
+	const boundaryEmail = "boundary@example.test"
+	f := newSessionIntakeFixture(t)
+	f.members.boundary = &filerBoundaryGrant{accounts: []core.IdentityUser{{ID: "usr_boundary", Email: boundaryEmail, DisplayName: "Boundary", Status: "active"}}}
+	account, found := f.members.boundary.activeAccount(boundaryEmail)
+	if !found || account.ID != "usr_boundary" {
+		t.Fatalf("seed: account found=%t id=%q", found, account.ID)
+	}
+
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "alpha")
+	created, first, err := f.store.CreateRequirement(ctx, core.Requirement{ID: "req-boundary", Title: "Filing boundary"}, core.RequirementVersion{
+		Content: "# Filing boundary", Origin: core.RequirementOriginOperator,
+		Statements: []core.RequirementStatement{{ID: "REQ-1", Statement: "Filing grants nothing."}},
+	})
+	if err != nil {
+		t.Fatalf("seed: create requirement: %v", err)
+	}
+	readRequirement := func(phase string) (core.Requirement, core.RequirementVersion) {
+		t.Helper()
+		requirement, err := f.store.GetRequirement(ctx, created.ID)
+		if err != nil {
+			t.Fatalf("%s: read requirement %s: %v", phase, created.ID, err)
+		}
+		version, err := f.store.GetRequirementVersion(ctx, created.ID, first.Version)
+		if err != nil {
+			t.Fatalf("%s: read requirement %s version %d: %v", phase, created.ID, first.Version, err)
+		}
+		return requirement, version
+	}
+	// JSON bytes share no memory with the store, so a later change cannot
+	// reach the saved copy.
+	recordBytes := func(phase string) (string, string) {
+		t.Helper()
+		requirement, version := readRequirement(phase)
+		requirementJSON, err := json.Marshal(requirement)
+		if err != nil {
+			t.Fatalf("%s: encode requirement: %v", phase, err)
+		}
+		versionJSON, err := json.Marshal(version)
+		if err != nil {
+			t.Fatalf("%s: encode requirement version: %v", phase, err)
+		}
+		return string(requirementJSON), string(versionJSON)
+	}
+	requirement, version := readRequirement("seed")
+	if requirement.ID != "req-boundary" || requirement.Workspace != "alpha" || requirement.CurrentVersion != 0 {
+		t.Fatalf("seed: requirement=%+v", requirement)
+	}
+	if version.RequirementID != "req-boundary" || version.Workspace != "alpha" || version.Version != 1 {
+		t.Fatalf("seed: version=%+v", version)
+	}
+	if version.Confirmed || version.Retired {
+		t.Fatalf("seed: version 1 not pending: confirmed=%t retired=%t", version.Confirmed, version.Retired)
+	}
+	pendingRequirement, pendingVersion := recordBytes("seed")
+	requireStillPending := func(phase string) {
+		t.Helper()
+		gotRequirement, gotVersion := recordBytes(phase)
+		if gotRequirement != pendingRequirement {
+			t.Errorf("%s: requirement changed: got %s want %s", phase, gotRequirement, pendingRequirement)
+		}
+		if gotVersion != pendingVersion {
+			t.Errorf("%s: version changed: got %s want %s", phase, gotVersion, pendingVersion)
+		}
+	}
+	requireNoGrant := func(phase string) {
+		t.Helper()
+		calls, roles := f.members.boundaryState(account.ID)
+		if len(calls) != 0 {
+			t.Errorf("%s: grant calls %d want 0: %+v", phase, len(calls), calls)
+		}
+		if role, bound := roles["alpha"]; bound {
+			t.Errorf("%s: unexpected alpha binding: %s", phase, role)
+		}
+		if len(roles) != 0 {
+			t.Errorf("%s: roles=%v want none", phase, roles)
+		}
+	}
+	stopIfFailed := func() {
+		t.Helper()
+		if t.Failed() {
+			t.FailNow()
+		}
+	}
+	requireNoGrant("seed")
+	stopIfFailed()
+
+	// The two operator-only acts. Every sender replays these exact requests and
+	// changes only the bearer token.
+	acts := []struct {
+		name, path, body string
+		capability       core.Capability
+	}{
+		{"grant", "/v1/workspaces/alpha/members", `{"email":"` + boundaryEmail + `","role":"viewer"}`, core.CapabilityManageMembership},
+		{"confirm", fmt.Sprintf("/v1/requirements/%s/versions/%d/confirm?workspace_id=alpha", created.ID, first.Version), "", core.CapabilityConfirmDocuments},
+	}
+	type boundaryAnswer struct {
+		code   int
+		header http.Header
+		body   string
+		checks []core.Capability
+	}
+	sendBoundaryPair := func(phase, token string) []boundaryAnswer {
+		t.Helper()
+		answers := make([]boundaryAnswer, 0, len(acts))
+		for _, act := range acts {
+			if act.name == "confirm" {
+				// The grant before this request must leave the version pending.
+				requireStillPending(phase + " before confirm")
+			}
+			start := len(f.members.capabilityChecksFrom(0))
+			request := httptest.NewRequest(http.MethodPost, act.path, strings.NewReader(act.body))
+			request.Header.Set("Authorization", "Bearer "+token)
+			response := httptest.NewRecorder()
+			f.handler.ServeHTTP(response, request)
+			answers = append(answers, boundaryAnswer{code: response.Code, header: response.Header(), body: response.Body.String(), checks: f.members.capabilityChecksFrom(start)})
+		}
+		return answers
+	}
+	// Both answers are reported before the test stops, so a new permission shows
+	// every act that it opened.
+	requireRefused := func(phase string, answers []boundaryAnswer) {
+		t.Helper()
+		for i, act := range acts {
+			answer := answers[i]
+			if answer.code != http.StatusNotFound {
+				t.Errorf("%s %s: POST %s status %d want 404: %s", phase, act.name, act.path, answer.code, answer.body)
+			}
+			if got := answer.header.Get(refusalErrorCodeHeader); got != "workspace_not_found" {
+				t.Errorf("%s %s: POST %s %s=%q want workspace_not_found", phase, act.name, act.path, refusalErrorCodeHeader, got)
+			}
+			if want := canonicalWorkspaceNotFoundBody(); answer.body != want {
+				t.Errorf("%s %s: POST %s body differs: got %q want %q", phase, act.name, act.path, answer.body, want)
+			}
+			// A missing route answers 404 too, but it checks no capability.
+			if !slices.Contains(answer.checks, act.capability) {
+				t.Errorf("%s %s: POST %s checked %v, not %s", phase, act.name, act.path, answer.checks, act.capability)
+			}
+		}
+	}
+
+	token := humanIntakeToken(core.WorkspaceRoleMaintainer)
+	requireRefused("before", sendBoundaryPair("before", token))
+	requireNoGrant("before")
+	requireStillPending("before")
+	stopIfFailed()
+
+	filed := f.callMCP(t, token, "create_task", intakeArgs("boundary-filing", nil))
+	if filed.errText != "" {
+		t.Fatalf("filing: create_task error=%q", filed.errText)
+	}
+	if !filed.created {
+		t.Fatalf("filing: created=false task=%q", filed.task.ID)
+	}
+	if filed.task.ID == "" {
+		t.Fatal("filing: empty task ID")
+	}
+	persisted, err := f.store.GetTask(store.WithWorkspace(t.Context(), "alpha"), filed.task.ID)
+	if err != nil {
+		t.Fatalf("filing: returned task not found: %q: %v", filed.task.ID, err)
+	}
+	if persisted.ID != filed.task.ID || persisted.Workspace != "alpha" {
+		t.Fatalf("filing: stored task id=%q workspace=%q want %q in alpha", persisted.ID, persisted.Workspace, filed.task.ID)
+	}
+	requireStillPending("after filing")
+	stopIfFailed()
+
+	requireRefused("after", sendBoundaryPair("after", token))
+	requireNoGrant("after")
+	requireStillPending("after")
+	stopIfFailed()
+
+	accepted := sendBoundaryPair("operator", humanIntakeToken(core.WorkspaceRoleOperator))
+	for i, want := range []int{http.StatusCreated, http.StatusOK} {
+		if accepted[i].code != want {
+			t.Errorf("operator %s: POST %s status %d want %d: %s", acts[i].name, acts[i].path, accepted[i].code, want, accepted[i].body)
+		}
+	}
+	stopIfFailed()
+	calls, roles := f.members.boundaryState(account.ID)
+	if len(calls) == 0 {
+		t.Fatal("operator: expected one seeded grant, got 0")
+	}
+	if len(calls) != 1 {
+		t.Fatalf("operator: grant calls %d want 1: %+v", len(calls), calls)
+	}
+	if roles["alpha"] != core.WorkspaceRoleViewer {
+		t.Fatalf("operator: expected viewer, got %s", roles["alpha"])
+	}
+	if want := map[string]core.WorkspaceRole{"alpha": core.WorkspaceRoleViewer}; !maps.Equal(roles, want) {
+		t.Fatalf("operator: roles=%v want %v", roles, want)
+	}
+	if want := (filerBoundaryGrantCall{email: "boundary@example.test", workspaceID: "alpha", role: core.WorkspaceRoleViewer}); calls[0] != want {
+		t.Fatalf("operator: grant call=%+v want %+v", calls[0], want)
+	}
+	requirement, version = readRequirement("operator")
+	if !version.Confirmed || version.Retired {
+		t.Fatalf("operator: version %d not confirmed: confirmed=%t retired=%t", version.Version, version.Confirmed, version.Retired)
+	}
+	if version.Version != first.Version || requirement.CurrentVersion != version.Version {
+		t.Fatalf("operator: current version=%d stored version=%d want %d", requirement.CurrentVersion, version.Version, first.Version)
 	}
 }
 
