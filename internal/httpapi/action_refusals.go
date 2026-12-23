@@ -41,7 +41,7 @@ func taskActRefusal(err error, op core.RecoveryOperation, taskID string) *core.R
 // Refusals of a recovery request that the route reads as invalid. Each keeps
 // its 400 status and states its cause under its own code
 // (req-refusal-next-step AC-1.3). A request that failed before it resolved a
-// task names the status read in words only, with no task ID.
+// task carries text only, with no task ID.
 
 const (
 	recoveryInvalidRequestCode          = "recovery_invalid_request"
@@ -51,17 +51,27 @@ const (
 	recoveryVerificationUnexpectedCode  = "recovery_verification_unexpected"
 	recoveryRequestUnchanged            = "Conveyor did not recover anything."
 	recoveryRequestFixText              = "Send the recovery request again in the documented form."
+	recoveryDirectionFixText            = "Send the recovery again with a shorter direction, or with none."
 	recoveryVerificationDispositionText = "Send the recovery again with one disposition for each verification attempt."
 )
 
-func recoveryInvalidRequest(cause error) *core.Refusal {
+func recoveryInvalidRequest(cause error, taskID string) *core.Refusal {
 	return core.NewRefusal(cause, recoveryInvalidRequestCode, "Conveyor cannot read the recovery request.",
-		recoveryRequestUnchanged, &core.RefusalStep{Actor: core.RefusalOperator, Text: recoveryRequestFixText})
+		recoveryRequestUnchanged, recoveryCorrectionStep(taskID, recoveryRequestFixText))
 }
 
-func recoveryInvalidDirection(cause error) *core.Refusal {
+func recoveryInvalidDirection(cause error, taskID string) *core.Refusal {
 	return core.NewRefusal(cause, recoveryInvalidDirectionCode, "The direction of the recovery request is not valid.",
-		recoveryRequestUnchanged, &core.RefusalStep{Actor: core.RefusalOperator, Text: "Send the recovery again with a shorter direction, or with none."})
+		recoveryRequestUnchanged, recoveryCorrectionStep(taskID, recoveryDirectionFixText))
+}
+
+// recoveryCorrectionStep asks the operator for a corrected request in text and
+// names the status read of taskID. An empty taskID leaves the text alone
+// (component-next-action rule 6; DEC-255).
+func recoveryCorrectionStep(taskID, text string) *core.RefusalStep {
+	step := core.StatusStep(taskID, core.RefusalOperator)
+	step.Text = text
+	return step
 }
 
 func reviewRecoveryRequestIDMissing(taskID string) *core.Refusal {
