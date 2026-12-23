@@ -554,7 +554,7 @@ func TestRESTIssueSource(t *testing.T) {
 		refuse := func(t *testing.T, repo, source string) {
 			t.Helper()
 			f := newSessionIntakeFixture(t)
-			accept(t, f, repo, "cli", "cli")
+			accept(t, f, repo, nil, "api")
 			before := f.record(t)
 			result := file(t, f, repo, source)
 			var payload struct{ Error, Message string }

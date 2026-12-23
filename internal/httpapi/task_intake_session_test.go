@@ -917,7 +917,7 @@ func TestMCPIssueSource(t *testing.T) {
 	refuse := func(t *testing.T, repo, source string) {
 		t.Helper()
 		f := newSessionIntakeFixture(t)
-		f.acceptMCP(t, intakeArgs("first", map[string]any{"repo": repo, "source": "cli"}), "cli")
+		f.acceptMCP(t, intakeArgs("first", map[string]any{"repo": repo}), "mcp")
 		before := f.record(t)
 		requireToolRefusal(t, f.callMCPRaw(t, intakeArgs("key", map[string]any{"repo": repo, "source": source})), "invalid_source: "+issueSourceRefusal)
 		f.requireNothingRecorded(t, before)
