@@ -99,7 +99,8 @@ type crateActivityResponse struct {
 }
 
 // listCrates serves GET /v1/crates. state is open (the default), closed, or
-// all (component-crates, Public surfaces; req-crates AC-5.1).
+// all, and one request answers one page of that state (component-crates, Public
+// surfaces; req-crates AC-5.1; DEC-197 rule 5).
 func (s *Server) listCrates(w http.ResponseWriter, r *http.Request) {
 	backend, ok := s.crateStore(w)
 	if !ok {
@@ -116,14 +117,22 @@ func (s *Server) listCrates(w http.ResponseWriter, r *http.Request) {
 		writeCrateError(w, r, &store.CrateFieldError{Field: "state", Message: "state must be open, closed, or all"})
 		return
 	}
+	page, ok := readListPage(w, r, defaultHistoryPageLimit)
+	if !ok {
+		return
+	}
 	// Each row carries briefing: null, or the stored headline and its
 	// generation time. The read computes no fingerprint and calls no model
 	// (component-crates invariants 17 and 29, Public surfaces; DEC-144(2)).
-	crates, err := backend.ListCratesWithBriefings(r.Context(), query)
+	crates, total, err := backend.ListCrateWithBriefingsPage(r.Context(), query, page.query())
 	if err != nil {
 		writeCrateError(w, r, err)
 		return
 	}
+	if crates == nil {
+		crates = []store.CrateListRow{}
+	}
+	page.writeHeaders(w, total)
 	writeJSON(w, http.StatusOK, crates)
 }
 

@@ -16,7 +16,8 @@ const (
 	// act log.
 	defaultInboxPageLimit = 50
 	// defaultHistoryPageLimit is the default page of a task's jobs and events,
-	// of the suggested environments, and of the seven document lists.
+	// of the suggested environments, of the seven document lists, and of the
+	// artifact, crate, and blueprint lists.
 	defaultHistoryPageLimit = 100
 )
 

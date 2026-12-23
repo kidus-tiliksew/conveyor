@@ -375,17 +375,26 @@ func (s *Server) getLifecycleDiagram(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"mermaid": core.LifecycleStateDiagram()})
 }
 
+// listArtifacts serves GET /v1/artifacts, oldest first. A file with several
+// owners is one row per link (DEC-197 rule 5; component-http-api invariant 19).
 func (s *Server) listArtifacts(w http.ResponseWriter, r *http.Request) {
-	artifacts, err := s.Store.ListArtifacts(r.Context())
-	if err != nil {
-		log.Printf("handle work order request: %v", err)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+	page, ok := readListPage(w, r, defaultHistoryPageLimit)
+	if !ok {
 		return
+	}
+	artifacts, total, err := s.Store.ListArtifactPage(r.Context(), page.query())
+	if err != nil {
+		writeStoreFailure(w, r, err)
+		return
+	}
+	if artifacts == nil {
+		artifacts = []core.Artifact{}
 	}
 	for i := range artifacts {
 		artifacts[i].DownloadURL = "/v1/artifacts/" + artifacts[i].ID
 	}
-	writeJSON(w, 200, artifacts)
+	page.writeHeaders(w, total)
+	writeJSON(w, http.StatusOK, artifacts)
 }
 
 func (s *Server) uploadArtifact(w http.ResponseWriter, r *http.Request) {

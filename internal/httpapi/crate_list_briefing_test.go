@@ -32,6 +32,7 @@ type crateListSpyStore struct {
 	listCalls          int
 	listErr            error
 	listedWithBriefing []store.CrateListQuery
+	listedPages        []store.PageQuery
 }
 
 func (s *crateListSpyStore) ReadCrateInsightInputs(ctx context.Context, id string) (store.CrateInsightInputs, error) {
@@ -48,16 +49,17 @@ func (s *crateListSpyStore) GetCrateBriefing(ctx context.Context, id string) (st
 	return s.crateBackend.GetCrateBriefing(ctx, id)
 }
 
-func (s *crateListSpyStore) ListCratesWithBriefings(ctx context.Context, query store.CrateListQuery) ([]store.CrateListRow, error) {
+func (s *crateListSpyStore) ListCrateWithBriefingsPage(ctx context.Context, query store.CrateListQuery, page store.PageQuery) ([]store.CrateListRow, int, error) {
 	s.mu.Lock()
 	s.listCalls++
 	s.listedWithBriefing = append(s.listedWithBriefing, query)
+	s.listedPages = append(s.listedPages, page)
 	failure := s.listErr
 	s.mu.Unlock()
 	if failure != nil {
-		return nil, failure
+		return nil, 0, failure
 	}
-	return s.crateBackend.ListCratesWithBriefings(ctx, query)
+	return s.crateBackend.ListCrateWithBriefingsPage(ctx, query, page)
 }
 
 // crateListBriefings decodes a GET /v1/crates body into each row's raw
@@ -189,6 +191,11 @@ func TestCrateListRouteServesBriefingHeadline(t *testing.T) {
 	}
 	if spy.listCalls != 4 {
 		t.Fatalf("list projection calls=%d, want one per list request", spy.listCalls)
+	}
+	wantQueries := []store.CrateListQuery{{State: store.CrateOpen}, {State: store.CrateClosed}, {}, {}}
+	wantPages := slices.Repeat([]store.PageQuery{{Limit: defaultHistoryPageLimit}}, 4)
+	if !slices.Equal(spy.listedWithBriefing, wantQueries) || !slices.Equal(spy.listedPages, wantPages) {
+		t.Fatalf("list projection reads %+v of %+v, want %+v of %+v", spy.listedPages, spy.listedWithBriefing, wantPages, wantQueries)
 	}
 }
 

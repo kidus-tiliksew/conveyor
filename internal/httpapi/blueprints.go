@@ -2,9 +2,7 @@ package httpapi
 
 import (
 	"encoding/json"
-	"log"
 	"net/http"
-	"sort"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
@@ -73,64 +71,68 @@ type blueprintRequirementRef struct {
 	Title string `json:"title"`
 }
 
+// listBlueprints serves GET /v1/blueprints: one page of the tasks that have
+// children, newest first. Every joined read selects by the page's tasks
+// (DEC-197 rule 5; component-http-api invariant 19).
 func (s *Server) listBlueprints(w http.ResponseWriter, r *http.Request) {
-	tasks, err := s.Store.ListTasks(r.Context())
-	if err != nil {
-		log.Printf("handle blueprint request: %v", err)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+	page, ok := readListPage(w, r, defaultHistoryPageLimit)
+	if !ok {
 		return
 	}
-	anchors := make([]core.Task, 0)
-	for _, task := range tasks {
-		if core.BlueprintAnchor(task) {
-			anchors = append(anchors, task)
-		}
+	anchors, total, err := s.Store.ListBlueprintPage(r.Context(), page.query())
+	if err != nil {
+		writeStoreFailure(w, r, err)
+		return
 	}
-	sort.SliceStable(anchors, func(i, j int) bool {
-		return anchors[i].CreatedAt.After(anchors[j].CreatedAt)
-	})
 	views, err := s.blueprintViews(r, anchors)
+	if err == nil {
+		// Naming can fail, so it runs before the paging headers are set.
+		err = s.nameTaskCrates(r.Context(), &views)
+	}
 	if err != nil {
-		log.Printf("handle blueprint request: %v", err)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+		writeStoreFailure(w, r, err)
 		return
 	}
-	s.writeTaskJSON(w, r, http.StatusOK, views)
+	page.writeHeaders(w, total)
+	writeJSON(w, http.StatusOK, views)
 }
 
 func (s *Server) blueprintViews(r *http.Request, anchors []core.Task) ([]blueprintView, error) {
 	if len(anchors) == 0 {
 		return []blueprintView{}, nil
 	}
-	served, err := s.servedRequirements(r)
-	if err != nil {
-		return nil, err
-	}
 	taskIDs := make([]string, len(anchors))
 	for i, task := range anchors {
 		taskIDs[i] = task.ID
 	}
-	artifacts, err := s.Store.ListArtifactsForOwners(r.Context(), store.ArtifactOwners{TaskIDs: taskIDs})
-	if err != nil {
-		return nil, err
-	}
-	sessions, err := s.Store.ListPlanningSessions(r.Context())
-	if err != nil {
-		return nil, err
-	}
-	links, err := s.Store.ListRequirementServes(r.Context())
+	links, err := s.Store.ListBlueprintLinks(r.Context(), taskIDs)
 	if err != nil {
 		return nil, err
 	}
 	linksByTask := make(map[string][]core.RequirementServesLink)
+	confirmed := []string{}
 	for _, link := range links {
 		linksByTask[link.BlueprintTaskID] = append(linksByTask[link.BlueprintTaskID], link)
+		if link.State == core.RequirementServesConfirmed {
+			confirmed = append(confirmed, link.RequirementID)
+		}
+	}
+	requirements, err := s.Store.ListBlueprintRequirements(r.Context(), confirmed)
+	if err != nil {
+		return nil, err
+	}
+	served := servedRequirements(links, requirements)
+	artifacts, err := s.Store.ListArtifactsForOwners(r.Context(), store.ArtifactOwners{TaskIDs: taskIDs})
+	if err != nil {
+		return nil, err
+	}
+	sessions, err := s.Store.ListBlueprintSessions(r.Context(), taskIDs)
+	if err != nil {
+		return nil, err
 	}
 	sessionByTask := make(map[string]core.PlanningSession, len(sessions))
 	for _, session := range sessions {
-		if session.ProducedTaskID != "" {
-			sessionByTask[session.ProducedTaskID] = session
-		}
+		sessionByTask[session.ProducedTaskID] = session
 	}
 	views := make([]blueprintView, 0, len(anchors))
 	for _, task := range anchors {
@@ -282,15 +284,9 @@ func blueprintDeliveryOf(task core.Task, events []core.Event) blueprintDelivery 
 
 // servedRequirements renders only operator-confirmed links as authoritative.
 // Proposed and dismissed links remain available through RequirementLinks.
-func (s *Server) servedRequirements(r *http.Request) (map[string][]blueprintRequirementRef, error) {
-	links, err := s.Store.ListRequirementServes(r.Context())
-	if err != nil {
-		return nil, err
-	}
-	requirements, err := s.Store.ListRequirements(r.Context(), false)
-	if err != nil {
-		return nil, err
-	}
+// requirements holds the live requirements that the links name, so a link to an
+// archived or missing requirement serves nothing.
+func servedRequirements(links []core.RequirementServesLink, requirements []core.Requirement) map[string][]blueprintRequirementRef {
 	byID := make(map[string]core.Requirement, len(requirements))
 	for _, requirement := range requirements {
 		byID[requirement.ID] = requirement
@@ -308,5 +304,5 @@ func (s *Server) servedRequirements(r *http.Request) (map[string][]blueprintRequ
 			ID: requirement.ID, Slug: requirement.Slug, Title: requirement.Title,
 		})
 	}
-	return served, nil
+	return served
 }
