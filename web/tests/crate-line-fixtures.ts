@@ -81,10 +81,11 @@ export function servedLine(
   }
 }
 
-// An insight view with the line of its own tasks.
-export function withLine(
-  insight: Omit<CrateInsight, 'line'>,
-  files: Partial<Record<StationId, string[][]>> = {},
-): CrateInsight {
+// An insight view with the line of its own tasks. `files` states each
+// station's files, for a crate whose tasks wait on each other there.
+export function withLine({
+  files,
+  ...insight
+}: Omit<CrateInsight, 'line'> & { files?: Partial<Record<StationId, string[][]>> }): CrateInsight {
   return { ...insight, line: servedLine(insight.tasks, files) }
 }

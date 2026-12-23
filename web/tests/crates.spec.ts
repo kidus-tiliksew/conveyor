@@ -531,66 +531,64 @@ function dependency(
   return { id, title, state, member, waiting }
 }
 
-const depsInsight = withLine(
-  {
-    tasks: [
-      insightTask(deps.price, 'building', 'build', '2026-11-12T09:00:00Z', {
-        depends_on: [
-          dependency(deps.legacy, 'Retire the v1 API', 'closed', false, true),
-          dependency(deps.index, 'Add the price index', 'merged', true, false),
-        ],
-        waited_on_by: [deps.total, deps.coupon],
-      }),
-      insightTask(deps.total, 'review', 'review', '2026-11-13T09:00:00Z', {
-        pull_request_opened_at: ['2026-11-17T10:00:00Z'],
-        depends_on: [
-          dependency(deps.keys, 'Rotate the API keys', 'running', false, true),
-          dependency(deps.price, 'Price the basket', 'running', true, true),
-        ],
-        wait_depth: 1,
-      }),
-      insightTask(deps.history, 'review', 'review', '2026-11-11T09:00:00Z', {
-        pull_request_opened_at: ['2026-11-17T12:00:00Z'],
-        depends_on: [dependency(deps.exporter, 'Try the old exporter', 'closed', true, true)],
-        wait_depth: 1,
-      }),
-      // Created after the price index merged, so that merge is no mark on
-      // its line.
-      insightTask(deps.coupon, 'blocked', 'build', '2026-11-15T09:00:00Z', {
-        depends_on: [
-          dependency(deps.index, 'Add the price index', 'merged', true, false),
-          dependency(deps.price, 'Price the basket', 'running', true, true),
-        ],
-        wait_depth: 1,
-      }),
-      // Merged before the tax tables it names, so that later merge is no mark
-      // on its line.
-      insightTask(deps.index, 'merged', 'crate', '2026-11-10T09:00:00Z', {
-        merged_at: '2026-11-14T09:00:00Z',
-        review_rounds: 1,
-        depends_on: [dependency(deps.tax, 'Load the tax tables', 'merged', true, false)],
-      }),
-      insightTask(deps.tax, 'merged', 'crate', '2026-11-10T12:00:00Z', {
-        merged_at: '2026-11-16T09:00:00Z',
-        review_rounds: 1,
-      }),
-      insightTask(deps.exporter, 'closed', 'aside', '2026-11-11T12:00:00Z', {
-        closed_at: '2026-11-13T09:00:00Z',
-        waited_on_by: [deps.history],
-      }),
-    ],
-    branches: ['main'],
-    whereabouts: [
-      { key: 'task_branch', branch: null, task_ids: [deps.price, deps.total, deps.history, deps.coupon] },
-      { key: 'merged', branch: 'main', task_ids: [deps.index, deps.tax] },
-    ],
-    progress: { ...emptyProgress(), delivered: 2, total: 6, open: 4 },
-    first_review: { approved: 2, reviewed: 2 },
-    forecast_days_before_target: null,
-    span: { start: '2026-11-10T09:00:00Z', end: lineNow },
-  },
-  { build: [[deps.price, deps.coupon]] },
-)
+const depsInsight = withLine({
+  tasks: [
+    insightTask(deps.price, 'building', 'build', '2026-11-12T09:00:00Z', {
+      depends_on: [
+        dependency(deps.legacy, 'Retire the v1 API', 'closed', false, true),
+        dependency(deps.index, 'Add the price index', 'merged', true, false),
+      ],
+      waited_on_by: [deps.total, deps.coupon],
+    }),
+    insightTask(deps.total, 'review', 'review', '2026-11-13T09:00:00Z', {
+      pull_request_opened_at: ['2026-11-17T10:00:00Z'],
+      depends_on: [
+        dependency(deps.keys, 'Rotate the API keys', 'running', false, true),
+        dependency(deps.price, 'Price the basket', 'running', true, true),
+      ],
+      wait_depth: 1,
+    }),
+    insightTask(deps.history, 'review', 'review', '2026-11-11T09:00:00Z', {
+      pull_request_opened_at: ['2026-11-17T12:00:00Z'],
+      depends_on: [dependency(deps.exporter, 'Try the old exporter', 'closed', true, true)],
+      wait_depth: 1,
+    }),
+    // Created after the price index merged, so that merge is no mark on
+    // its line.
+    insightTask(deps.coupon, 'blocked', 'build', '2026-11-15T09:00:00Z', {
+      depends_on: [
+        dependency(deps.index, 'Add the price index', 'merged', true, false),
+        dependency(deps.price, 'Price the basket', 'running', true, true),
+      ],
+      wait_depth: 1,
+    }),
+    // Merged before the tax tables it names, so that later merge is no mark
+    // on its line.
+    insightTask(deps.index, 'merged', 'crate', '2026-11-10T09:00:00Z', {
+      merged_at: '2026-11-14T09:00:00Z',
+      review_rounds: 1,
+      depends_on: [dependency(deps.tax, 'Load the tax tables', 'merged', true, false)],
+    }),
+    insightTask(deps.tax, 'merged', 'crate', '2026-11-10T12:00:00Z', {
+      merged_at: '2026-11-16T09:00:00Z',
+      review_rounds: 1,
+    }),
+    insightTask(deps.exporter, 'closed', 'aside', '2026-11-11T12:00:00Z', {
+      closed_at: '2026-11-13T09:00:00Z',
+      waited_on_by: [deps.history],
+    }),
+  ],
+  branches: ['main'],
+  whereabouts: [
+    { key: 'task_branch', branch: null, task_ids: [deps.price, deps.total, deps.history, deps.coupon] },
+    { key: 'merged', branch: 'main', task_ids: [deps.index, deps.tax] },
+  ],
+  progress: { ...emptyProgress(), delivered: 2, total: 6, open: 4 },
+  first_review: { approved: 2, reviewed: 2 },
+  forecast_days_before_target: null,
+  span: { start: '2026-11-10T09:00:00Z', end: lineNow },
+  files: { build: [[deps.price, deps.coupon]] },
+})
 
 type Role = 'viewer' | 'maintainer' | 'operator'
 
