@@ -101,7 +101,9 @@ func TestServiceElidesOldExplorationOnlyFromLivePromptAndStillFinalizes(t *testi
 	agent := &scriptedAgent{outputs: []string{decisionJSON(t, "", []toolCall{{
 		ID: "call-final", Name: "finalize_requirement", ArgumentsJSON: jsonString(t, args),
 	}})}}
-	service := &Service{Store: st, Agent: agent, Model: "planner", Prompt: testPlanningPrompt, MaxContextBytes: 6 << 10}
+	// The budget holds the fixed prompt and its tool schemas but not the old
+	// payload, so only that payload's elision lets the step run.
+	service := &Service{Store: st, Agent: agent, Model: "planner", Prompt: testPlanningPrompt, MaxContextBytes: 8 << 10}
 	if err := service.Run(ctx, session.ID, UserMessage{Content: "Finalize despite the old large result."}, func(map[string]any) error {
 		return nil
 	}); err != nil {
