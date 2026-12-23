@@ -354,6 +354,17 @@ func TestPostgresConformanceIntegration(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+			}, ArtifactRowCounts: func(t *testing.T, ctx context.Context, workspace, id string) (artifacts, links int) {
+				t.Helper()
+				if err := st.pool.QueryRow(ctx, `SELECT COUNT(*) FROM artifacts WHERE workspace_id=$1 AND id=$2`, workspace, id).Scan(&artifacts); err != nil {
+					t.Fatal(err)
+				}
+				if err := st.pool.QueryRow(ctx, `SELECT COUNT(*) FROM artifact_links WHERE workspace_id=$1 AND artifact_id=$2`, workspace, id).Scan(&links); err != nil {
+					t.Fatal(err)
+				}
+				return artifacts, links
+			}, ArtifactOwnerReason: func(_ storetest.ArtifactOwnerKind, workspace, _ string) string {
+				return "artifact attachment does not belong to workspace " + workspace
 			}, SeedEvents: func(t *testing.T, ctx context.Context, base int64, events []core.Event) []core.Event {
 				return postgresSeedEvents(t, st, ctx, base, events)
 			}, SetMapFinishedTimes: func(t *testing.T, ctx context.Context, times map[string]time.Time) {

@@ -69,6 +69,20 @@ func SeedArtifactMetadataForTest(t *testing.T, st Backend, ctx context.Context, 
 	m.artifacts[key] = existing
 }
 
+// ArtifactRowCountsForTest counts the stored files and the stored links of one
+// file ID in one workspace.
+func ArtifactRowCountsForTest(t *testing.T, st Backend, workspace, id string) (artifacts, links int) {
+	t.Helper()
+	m := st.(*volatileMemory).memory
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	stored, ok := m.artifacts[memoryArtifactKey{workspace: workspace, id: id}]
+	if ok {
+		artifacts = 1
+	}
+	return artifacts, len(stored.links)
+}
+
 // SeedLineageLinkForTest inserts one retained link row as historical
 // migrations left it; no public writer accepts a link (component-lineage).
 func SeedLineageLinkForTest(t *testing.T, st Backend, link core.LineageLink) {
