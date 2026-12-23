@@ -1953,8 +1953,9 @@ for (const { width, height, place, share } of sweep) {
     // The emphasized task draws the link to the one member it waits on, and
     // no other task's link (DEC-232(3)).
     await memberRow(page, deps.total).dispatchEvent('mouseover')
-    await expect(lineLinks(page)).toHaveCount(1)
-    await expect(lineLinks(page)).toHaveAttribute('data-line-link', `${deps.price}>${deps.total}`)
+    const drawn = () =>
+      lineLinks(page).evaluateAll((links) => links.map((link) => link.getAttribute('data-line-link')))
+    await expect.poll(drawn).toEqual([`${deps.price}>${deps.total}`])
     await memberRow(page, deps.total).dispatchEvent('mouseout')
     await expect(lineLinks(page)).toHaveCount(0)
 
