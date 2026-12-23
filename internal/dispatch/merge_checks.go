@@ -146,6 +146,7 @@ func (d *Dispatcher) foldCheckStatus(ctx context.Context, taskID, head string) (
 // the task side-effect lock.
 func (d *Dispatcher) applyCheckStatusLocked(ctx context.Context, task core.Task, githubRepo, head string) (string, error) {
 	read, readErr := d.ReadCommitChecks(ctx, githubRepo, head)
+	startupPRRunFrom(ctx).noteLimit(readErr)
 	if readErr != nil && ctx.Err() != nil {
 		return "", ctx.Err()
 	}

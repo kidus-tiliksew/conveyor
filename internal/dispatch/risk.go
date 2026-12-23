@@ -165,5 +165,7 @@ func (d *Dispatcher) refreshChangedPaths(ctx context.Context, cfg *config.Config
 	if observed.BaseSHA == "" {
 		return nil, fmt.Errorf("the pull request base commit is unknown")
 	}
-	return changedPaths(ctx, cfg, comparison)
+	paths, err := changedPaths(ctx, cfg, comparison)
+	startupPRRunFrom(ctx).noteLimit(err)
+	return paths, err
 }
