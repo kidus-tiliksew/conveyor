@@ -646,3 +646,276 @@ func TestCreateWorkspaceIgnoresInstallOptIn(t *testing.T) {
 		})
 	}
 }
+
+// workspacePagingCallCounter counts each membership list call on its own and
+// delegates the answer to the fixture.
+type workspacePagingCallCounter struct {
+	*membershipFixture
+	workspaceCalls, memberCalls, invitationCalls int
+}
+
+func (c *workspacePagingCallCounter) ListWorkspacesForUser(ctx context.Context, userID string) ([]core.Workspace, error) {
+	c.workspaceCalls++
+	return c.membershipFixture.ListWorkspacesForUser(ctx, userID)
+}
+
+func (c *workspacePagingCallCounter) ListWorkspaceMembers(ctx context.Context, userID, workspaceID string) ([]core.WorkspaceMembership, error) {
+	c.memberCalls++
+	return c.membershipFixture.ListWorkspaceMembers(ctx, userID, workspaceID)
+}
+
+func (c *workspacePagingCallCounter) ListWorkspaceInvitations(ctx context.Context, workspaceID string) ([]core.WorkspaceInvitation, error) {
+	c.invitationCalls++
+	return c.membershipFixture.ListWorkspaceInvitations(ctx, workspaceID)
+}
+
+// calls returns the workspace, member and invitation list calls, in the order
+// of the route table.
+func (c *workspacePagingCallCounter) calls() [3]int {
+	return [3]int{c.workspaceCalls, c.memberCalls, c.invitationCalls}
+}
+
+// TestWorkspaceMembershipListPaging covers the shared page parameters on the
+// workspace, member and invitation lists: the full list without limit, one
+// page with its three headers, the refusal of a bad page before any list call,
+// the answers without a membership store, and the access checks that come
+// before the page is read (DEC-197(4), DEC-197(5); component-http-api).
+func TestWorkspaceMembershipListPaging(t *testing.T) {
+	created := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	// Three rows for each route, in an order that is not alphabetical. Each
+	// call builds new values, so the expected rows share nothing with the
+	// fixture.
+	workspaceRows := func() []core.Workspace {
+		return []core.Workspace{
+			{ID: "charlie", Name: "Charlie", ConfigVersion: 3, CreatedAt: created},
+			{ID: "alpha", Name: "Alpha", ConfigVersion: 1, CreatedAt: created.Add(time.Hour)},
+			{ID: "bravo", Name: "Bravo", ConfigVersion: 2, CreatedAt: created.Add(2 * time.Hour)},
+		}
+	}
+	memberRows := func() []core.WorkspaceMembership {
+		return []core.WorkspaceMembership{
+			{WorkspaceID: "alpha", UserID: "usr_zoe", Email: "zoe@example.test", Role: core.WorkspaceRoleViewer, CreatedAt: created},
+			{WorkspaceID: "alpha", UserID: "operator", Email: "operator@example.test", Role: core.WorkspaceRoleOperator, CreatedAt: created.Add(time.Hour)},
+			{WorkspaceID: "alpha", UserID: "usr_mia", Email: "mia@example.test", Role: core.WorkspaceRoleExecutor, CreatedAt: created.Add(2 * time.Hour)},
+		}
+	}
+	invitationRows := func() []core.WorkspaceInvitation {
+		return []core.WorkspaceInvitation{
+			{WorkspaceID: "alpha", Email: "yan@example.test", Role: core.WorkspaceRoleViewer, InvitedBy: "operator", CreatedAt: created},
+			{WorkspaceID: "alpha", Email: "ada@example.test", Role: core.WorkspaceRoleOperator, InvitedBy: "operator", CreatedAt: created.Add(time.Hour)},
+			{WorkspaceID: "alpha", Email: "lee@example.test", Role: core.WorkspaceRoleExecutor, InvitedBy: "operator", CreatedAt: created.Add(2 * time.Hour)},
+		}
+	}
+	encode := func(t *testing.T, rows any) string {
+		t.Helper()
+		body, err := json.Marshal(rows)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(body) + "\n"
+	}
+	routes := []struct {
+		name, path   string
+		full, second any
+		// matching is the call count of one read of this route's list.
+		matching [3]int
+		// unpagedNil is today's body for a store that returns no slice.
+		unpagedNil string
+		// fallback is today's body when neither store is set, with its total.
+		fallback      string
+		fallbackTotal string
+	}{
+		{"workspaces", "/v1/workspaces", workspaceRows(), workspaceRows()[1:2], [3]int{1, 0, 0}, "null\n",
+			encode(t, []core.Workspace{{ID: "alpha", Name: "alpha", ConfigVersion: 1}}), "1"},
+		{"members", "/v1/workspaces/alpha/members", memberRows(), memberRows()[1:2], [3]int{0, 1, 0}, "null\n", "[]\n", "0"},
+		{"invitations", "/v1/workspaces/alpha/invitations", invitationRows(), invitationRows()[1:2], [3]int{0, 0, 1}, "[]\n", "[]\n", "0"},
+	}
+
+	// newServer returns a server and its own call counter. The operator holds
+	// the operator role on every workspace, the viewer reads alpha without the
+	// right to manage membership, and the outsider holds no role.
+	newServer := func(rows bool) (*Server, *workspacePagingCallCounter) {
+		fixture := &membershipFixture{roles: map[string]map[string]core.WorkspaceRole{
+			"operator": {"alpha": core.WorkspaceRoleOperator, "bravo": core.WorkspaceRoleOperator, "charlie": core.WorkspaceRoleOperator},
+			"viewer":   {"alpha": core.WorkspaceRoleViewer},
+		}}
+		if rows {
+			fixture.workspaces, fixture.members, fixture.invitations = workspaceRows(), memberRows(), invitationRows()
+		}
+		counter := &workspacePagingCallCounter{membershipFixture: fixture}
+		server := NewServer(store.NewMemory())
+		server.Workspaces, server.Memberships = counter, counter
+		server.Credentials = staticCredentialVerifier{
+			"operator-token": {ID: "pat_operator", OwnerUserID: "operator", Kind: core.CredentialUser, Scope: core.CredentialScopeOperator},
+			"viewer-token":   {ID: "pat_viewer", OwnerUserID: "viewer", Kind: core.CredentialUser, Scope: core.CredentialScopeUser},
+			"outsider-token": {ID: "pat_outsider", OwnerUserID: "outsider", Kind: core.CredentialUser, Scope: core.CredentialScopeUser},
+		}
+		return server, counter
+	}
+	get := func(server *Server, token, path string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(http.MethodGet, path, nil)
+		if token != "" {
+			request.Header.Set("Authorization", "Bearer "+token)
+		}
+		response := httptest.NewRecorder()
+		server.Handler().ServeHTTP(response, request)
+		return response
+	}
+	pagingHeaders := []string{"X-Conveyor-Total", "X-Conveyor-Limit", "X-Conveyor-Offset"}
+	// check compares the status, then the exact body, then the three paging
+	// headers. A nil headers value means that no paging header is present.
+	check := func(t *testing.T, response *httptest.ResponseRecorder, status int, body string, headers []string) {
+		t.Helper()
+		if response.Code != status {
+			t.Fatalf("status=%d, want %d, body=%q", response.Code, status, response.Body.String())
+		}
+		if got := response.Body.String(); got != body {
+			t.Fatalf("body=%q, want %q", got, body)
+		}
+		for i, name := range pagingHeaders {
+			got, present := response.Header()[name]
+			if headers == nil {
+				if present {
+					t.Fatalf("%s=%q, want no header", name, got)
+				}
+				continue
+			}
+			if !slices.Equal(got, []string{headers[i]}) {
+				t.Fatalf("%s=%q, want %q", name, got, headers[i])
+			}
+		}
+	}
+	checkCalls := func(t *testing.T, counter *workspacePagingCallCounter, want [3]int) {
+		t.Helper()
+		if got := counter.calls(); got != want {
+			t.Fatalf("workspace, member and invitation list calls=%v, want %v", got, want)
+		}
+	}
+	// checkBadPage checks a 400 that names the bad parameter and carries no
+	// paging header.
+	checkBadPage := func(t *testing.T, response *httptest.ResponseRecorder, message string) {
+		t.Helper()
+		check(t, response, http.StatusBadRequest, message+"\n", nil)
+	}
+	const limitMessage = "limit must be between 1 and 200"
+
+	for _, route := range routes {
+		t.Run("full/"+route.name, func(t *testing.T) {
+			server, counter := newServer(true)
+			check(t, get(server, "operator-token", route.path), http.StatusOK, encode(t, route.full), nil)
+			checkCalls(t, counter, route.matching)
+		})
+
+		t.Run("invalid/"+route.name, func(t *testing.T) {
+			for _, bad := range []struct{ query, message string }{
+				{"limit=0", limitMessage},
+				{"limit=201", limitMessage},
+				{"limit=1&offset=-1", "offset must be between 0 and 2147483647"},
+				{"offset=1", "offset requires limit"},
+				{"limit=1&limit=2", "limit must be supplied once"},
+			} {
+				t.Run(bad.query, func(t *testing.T) {
+					server, counter := newServer(true)
+					checkBadPage(t, get(server, "operator-token", route.path+"?"+bad.query), bad.message)
+					checkCalls(t, counter, [3]int{})
+				})
+			}
+			// The largest accepted limit reaches the list once.
+			server, counter := newServer(true)
+			check(t, get(server, "operator-token", route.path+"?limit=200"), http.StatusOK, encode(t, route.full), []string{"3", "200", "0"})
+			checkCalls(t, counter, route.matching)
+		})
+
+		t.Run("admission/"+route.name, func(t *testing.T) {
+			type refusal struct {
+				name, token, path string
+				status            int
+				noMemberships     bool
+			}
+			refusals := []refusal{
+				{name: "missing auth", path: route.path, status: http.StatusUnauthorized},
+				{name: "registry without memberships", token: "operator-token", path: route.path, status: http.StatusNotFound, noMemberships: true},
+			}
+			if route.name != "workspaces" {
+				refusals = append(refusals,
+					refusal{name: "hidden workspace", token: "outsider-token", path: route.path, status: http.StatusNotFound},
+					refusal{name: "unknown workspace", token: "operator-token", path: strings.Replace(route.path, "alpha", "missing", 1), status: http.StatusNotFound},
+				)
+			}
+			if route.name == "invitations" {
+				refusals = append(refusals, refusal{name: "denied capability", token: "viewer-token", path: route.path, status: http.StatusNotFound})
+			}
+			for _, refusal := range refusals {
+				t.Run(refusal.name, func(t *testing.T) {
+					server, counter := newServer(true)
+					if refusal.noMemberships {
+						server.Memberships = nil
+					}
+					// headers drops only the request ID, which differs on every
+					// request.
+					headers := func(response *httptest.ResponseRecorder) http.Header {
+						out := response.Header().Clone()
+						out.Del("X-Request-Id")
+						return out
+					}
+					plain := get(server, refusal.token, refusal.path)
+					if plain.Code != refusal.status {
+						t.Fatalf("status without a page=%d, want %d, body=%q", plain.Code, refusal.status, plain.Body.String())
+					}
+					if refusal.status == http.StatusNotFound && (plain.Body.String() != canonicalWorkspaceNotFoundBody() || plain.Header().Get(refusalErrorCodeHeader) != workspaceNotFoundCode) {
+						t.Fatalf("refusal without a page: body=%q headers=%v", plain.Body.String(), plain.Header())
+					}
+					for _, query := range []string{"limit=0", "limit=201", "limit=1&offset=-1", "offset=1", "limit=1&limit=2"} {
+						paged := get(server, refusal.token, refusal.path+"?"+query)
+						if paged.Code != plain.Code {
+							t.Fatalf("%s: status=%d, want the hidden answer %d, body=%q", query, paged.Code, plain.Code, paged.Body.String())
+						}
+						if paged.Body.String() != plain.Body.String() {
+							t.Fatalf("%s: body=%q, want %q", query, paged.Body.String(), plain.Body.String())
+						}
+						if got, want := headers(paged), headers(plain); !reflect.DeepEqual(got, want) {
+							t.Fatalf("%s: headers=%v, want %v", query, got, want)
+						}
+					}
+					checkCalls(t, counter, [3]int{})
+				})
+			}
+			// The same bad page from an admitted caller is a request error, and
+			// the same caller without it reads every row.
+			server, counter := newServer(true)
+			checkBadPage(t, get(server, "operator-token", route.path+"?limit=0"), limitMessage)
+			check(t, get(server, "operator-token", route.path), http.StatusOK, encode(t, route.full), nil)
+			checkCalls(t, counter, route.matching)
+		})
+
+		t.Run("second/"+route.name, func(t *testing.T) {
+			server, counter := newServer(true)
+			check(t, get(server, "operator-token", route.path+"?limit=1&offset=1"), http.StatusOK, encode(t, route.second), []string{"3", "1", "1"})
+			checkCalls(t, counter, route.matching)
+		})
+
+		t.Run("past/"+route.name, func(t *testing.T) {
+			server, counter := newServer(true)
+			check(t, get(server, "operator-token", route.path+"?limit=1&offset=4"), http.StatusOK, "[]\n", []string{"3", "1", "4"})
+			checkCalls(t, counter, route.matching)
+		})
+
+		t.Run("nil/"+route.name, func(t *testing.T) {
+			server, counter := newServer(false)
+			check(t, get(server, "operator-token", route.path+"?limit=1"), http.StatusOK, "[]\n", []string{"0", "1", "0"})
+			checkCalls(t, counter, route.matching)
+			server, counter = newServer(false)
+			check(t, get(server, "operator-token", route.path), http.StatusOK, route.unpagedNil, nil)
+			checkCalls(t, counter, route.matching)
+		})
+
+		t.Run("fallback/"+route.name, func(t *testing.T) {
+			server, _ := newServer(false)
+			server.Workspaces, server.Memberships, server.Workspace = nil, nil, "alpha"
+			check(t, get(server, "operator-token", route.path+"?limit=1&offset=1"), http.StatusOK, "[]\n", []string{route.fallbackTotal, "1", "1"})
+			check(t, get(server, "operator-token", route.path), http.StatusOK, route.fallback, nil)
+			check(t, get(server, "operator-token", route.path+"?limit=1"), http.StatusOK, route.fallback, []string{route.fallbackTotal, "1", "0"})
+			checkBadPage(t, get(server, "operator-token", route.path+"?limit=0"), limitMessage)
+		})
+	}
+}
