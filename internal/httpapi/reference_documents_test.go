@@ -328,3 +328,67 @@ func TestReferenceDocumentLifecycleForManagingRoles(t *testing.T) {
 		})
 	}
 }
+
+// corpusReferencePageStore records the two reference list reads. Another
+// document ID reaches the memory store, so a missing document gets its answer.
+type corpusReferencePageStore struct {
+	store.Store
+	documents []core.ReferenceDocument
+	versions  []core.ReferenceDocumentVersion
+	err       error
+	calls     []string
+}
+
+const corpusPageReference = "ref-array-pages"
+
+func (st *corpusReferencePageStore) ListReferenceDocuments(_ context.Context, includeDeleted bool) ([]core.ReferenceDocument, error) {
+	st.calls = append(st.calls, fmt.Sprintf("ListReferenceDocuments %t", includeDeleted))
+	return st.documents, st.err
+}
+
+func (st *corpusReferencePageStore) ListReferenceDocumentVersions(ctx context.Context, id string) ([]core.ReferenceDocumentVersion, error) {
+	st.calls = append(st.calls, "ListReferenceDocumentVersions "+id)
+	if id != corpusPageReference {
+		return st.Store.ListReferenceDocumentVersions(ctx, id)
+	}
+	return st.versions, st.err
+}
+
+// TestReferenceArrayPages also keeps the null that these two routes answer to
+// a nil list without a page.
+func TestReferenceArrayPages(t *testing.T) {
+	documents := []core.ReferenceDocument{
+		{ID: "ref-b", Name: "Second", CurrentVersion: 1},
+		{ID: "ref-c", Name: "Third", CurrentVersion: 1},
+		{ID: "ref-a", Name: "First", CurrentVersion: 1},
+	}
+	versions := []core.ReferenceDocumentVersion{
+		{DocumentID: corpusPageReference, Version: 2, Content: "second"},
+		{DocumentID: corpusPageReference, Version: 3, Content: "third"},
+		{DocumentID: corpusPageReference, Version: 1, Content: "first"},
+	}
+	serve := func(nilRows bool, failure error) (*Server, func() []string) {
+		st := &corpusReferencePageStore{Store: store.NewMemory(), documents: documents, versions: versions, err: failure}
+		if nilRows || failure != nil {
+			st.documents, st.versions = nil, nil
+		}
+		server := NewServer(st)
+		server.Workspace, server.BearerToken = "demo", "token"
+		return server, func() []string { return st.calls }
+	}
+	documentVersions := corpusArrayPageRoute{
+		name: "reference versions", path: "/v1/reference-documents/" + corpusPageReference + "/versions", rows: corpusPageRows(t, versions),
+		nilBody: "null\n", readCalls: []string{"ListReferenceDocumentVersions " + corpusPageReference}, serve: serve,
+	}
+	for _, route := range []corpusArrayPageRoute{
+		{name: "reference documents", path: "/v1/reference-documents", rows: corpusPageRows(t, documents), nilBody: "null\n", readCalls: []string{"ListReferenceDocuments false"}, serve: serve},
+		documentVersions,
+	} {
+		t.Run(route.name, func(t *testing.T) { requireCorpusArrayPages(t, route, "token") })
+	}
+	t.Run("missing document", func(t *testing.T) {
+		server, calls := serve(false, nil)
+		requireCorpusPageAnswer(t, "missing", corpusPageGet(server, "/v1/reference-documents/ref-absent/versions", "", "token"), calls(), corpusArrayPageAnswer{status: http.StatusNotFound, body: "resource not found: reference document ref-absent\n", calls: []string{"ListReferenceDocumentVersions ref-absent"}})
+		requireCorpusSecondRow(t, documentVersions, "token")
+	})
+}

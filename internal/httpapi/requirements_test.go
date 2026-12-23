@@ -2202,3 +2202,204 @@ func TestRequirementDetailSizeWarnings(t *testing.T) {
 		t.Fatalf("after confirmation pending=%q body=%s", got, detail)
 	}
 }
+
+// corpusArrayPageRoute is one plain-array list route with no default page.
+// serve builds a fresh server whose list read returns three rows in an order
+// that no sort gives, no rows when nilRows is set, or failure. calls states
+// the store reads so far, each with its argument.
+type corpusArrayPageRoute struct {
+	name      string
+	path      string
+	rows      []string // each row's JSON, in store order
+	nilBody   string   // the unpaged answer to a nil list
+	readCalls []string // the store reads of one admitted request
+	serve     func(nilRows bool, failure error) (server *Server, calls func() []string)
+}
+
+type corpusArrayPageAnswer struct {
+	status int
+	body   string
+	paging []string // X-Conveyor-Total, -Limit and -Offset, or nil for none
+	calls  []string
+}
+
+func corpusPageRows[T any](t *testing.T, rows []T) []string {
+	t.Helper()
+	encoded := make([]string, len(rows))
+	for i, row := range rows {
+		raw, err := json.Marshal(row)
+		if err != nil {
+			t.Fatal(err)
+		}
+		encoded[i] = string(raw)
+	}
+	return encoded
+}
+
+func corpusPageBody(rows ...string) string { return "[" + strings.Join(rows, ",") + "]\n" }
+
+func corpusPageGet(server *Server, path, query, bearer string) *httptest.ResponseRecorder {
+	request := httptest.NewRequest(http.MethodGet, withQuery(path, query), nil)
+	if bearer != "" {
+		request.Header.Set("Authorization", "Bearer "+bearer)
+	}
+	response := httptest.NewRecorder()
+	server.Handler().ServeHTTP(response, request)
+	return response
+}
+
+// requireCorpusPageAnswer compares the status, the complete body, the paging
+// headers or their absence, and then the store reads.
+func requireCorpusPageAnswer(t *testing.T, label string, response *httptest.ResponseRecorder, calls []string, want corpusArrayPageAnswer) {
+	t.Helper()
+	if response.Code != want.status {
+		t.Fatalf("%s: status = %d, want %d: body %q", label, response.Code, want.status, response.Body.String())
+	}
+	if got := response.Body.String(); got != want.body {
+		t.Fatalf("%s: body = %q, want %q", label, got, want.body)
+	}
+	header := response.Result().Header
+	for i, name := range []string{"X-Conveyor-Total", "X-Conveyor-Limit", "X-Conveyor-Offset"} {
+		var wantValues []string
+		if want.paging != nil {
+			wantValues = []string{want.paging[i]}
+		}
+		if got := header.Values(name); !slices.Equal(got, wantValues) {
+			t.Fatalf("%s: %s = %q, want %q", label, name, got, wantValues)
+		}
+	}
+	if !slices.Equal(calls, want.calls) {
+		t.Fatalf("%s: store reads = %q, want %q", label, calls, want.calls)
+	}
+}
+
+// requireCorpusSecondRow is the admitted control beside each refused or empty
+// answer: the same route on a fresh fixture serves its second row.
+func requireCorpusSecondRow(t *testing.T, route corpusArrayPageRoute, bearer string) {
+	t.Helper()
+	server, calls := route.serve(false, nil)
+	response := corpusPageGet(server, route.path, "limit=1&offset=1", bearer)
+	requireCorpusPageAnswer(t, "control limit=1&offset=1", response, calls(), corpusArrayPageAnswer{
+		status: http.StatusOK, body: corpusPageBody(route.rows[1]), paging: []string{"3", "1", "1"}, calls: route.readCalls,
+	})
+}
+
+// requireCorpusArrayPages walks the shared page parameters over one route that
+// has no default page (DEC-197 rule 4).
+func requireCorpusArrayPages(t *testing.T, route corpusArrayPageRoute, bearer string) {
+	t.Helper()
+	const limitRange, offsetRange = "limit must be between 1 and 200\n", "offset must be between 0 and 2147483647\n"
+	refused := func(body string) corpusArrayPageAnswer {
+		return corpusArrayPageAnswer{status: http.StatusBadRequest, body: body}
+	}
+	served := func(body string, paging ...string) corpusArrayPageAnswer {
+		return corpusArrayPageAnswer{status: http.StatusOK, body: body, paging: paging, calls: route.readCalls}
+	}
+	for _, row := range []struct {
+		name    string
+		query   string
+		nilRows bool
+		want    corpusArrayPageAnswer
+	}{
+		{name: "no page", want: served(corpusPageBody(route.rows...))},
+		{name: "second row", query: "limit=1&offset=1", want: served(corpusPageBody(route.rows[1]), "3", "1", "1")},
+		{name: "short last page", query: "limit=200&offset=1", want: served(corpusPageBody(route.rows[1:]...), "3", "200", "1")},
+		{name: "past the end", query: "limit=1&offset=2147483647", want: served(corpusPageBody(), "3", "1", "2147483647")},
+		{name: "nil list", nilRows: true, want: served(route.nilBody)},
+		{name: "nil list paged", query: "limit=1", nilRows: true, want: served(corpusPageBody(), "0", "1", "0")},
+		{name: "limit=0", query: "limit=0", want: refused(limitRange)},
+		{name: "limit=201", query: "limit=201", want: refused(limitRange)},
+		{name: "offset=-1 alone", query: "offset=-1", want: refused("offset requires limit\n")},
+		{name: "offset=-1 with limit", query: "limit=1&offset=-1", want: refused(offsetRange)},
+		{name: "offset without limit", query: "offset=1", want: refused("offset requires limit\n")},
+		{name: "repeated limit", query: "limit=1&limit=2", want: refused("limit must be supplied once\n")},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			server, calls := route.serve(row.nilRows, nil)
+			response := corpusPageGet(server, route.path, row.query, bearer)
+			requireCorpusPageAnswer(t, row.name, response, calls(), row.want)
+			requireCorpusSecondRow(t, route, bearer)
+		})
+	}
+	t.Run("credential before page", func(t *testing.T) {
+		server, calls := route.serve(false, nil)
+		requireCorpusPageAnswer(t, "admitted limit=0", corpusPageGet(server, route.path, "limit=0", bearer), calls(), refused(limitRange))
+		server, calls = route.serve(false, nil)
+		requireCorpusPageAnswer(t, "no credential limit=0", corpusPageGet(server, route.path, "limit=0", ""), calls(), corpusArrayPageAnswer{status: http.StatusUnauthorized, body: "unauthorized\n"})
+		requireCorpusSecondRow(t, route, bearer)
+	})
+	t.Run("failed list", func(t *testing.T) {
+		captureStandardLog(t)
+		server, calls := route.serve(false, errors.New("list read failed"))
+		response := corpusPageGet(server, route.path, "limit=1&offset=1", bearer)
+		if response.Code < http.StatusBadRequest || strings.Contains(response.Body.String(), route.rows[1]) {
+			t.Fatalf("failed list: status = %d, body %q, want an error with no row", response.Code, response.Body.String())
+		}
+		requireCorpusPageAnswer(t, "failed list", response, calls(), corpusArrayPageAnswer{status: response.Code, body: response.Body.String(), calls: route.readCalls})
+		requireCorpusSecondRow(t, route, bearer)
+	})
+}
+
+// corpusRequirementPageStore records the two reads of the version list.
+// Another ID reaches the memory store, so a missing document gets its answer.
+type corpusRequirementPageStore struct {
+	store.Store
+	versions []core.RequirementVersion
+	err      error
+	calls    []string
+}
+
+const corpusPageRequirement = "req-array-pages"
+
+func (st *corpusRequirementPageStore) GetRequirement(ctx context.Context, id string) (core.Requirement, error) {
+	st.calls = append(st.calls, "GetRequirement "+id)
+	if id != corpusPageRequirement {
+		return st.Store.GetRequirement(ctx, id)
+	}
+	return core.Requirement{ID: id}, nil
+}
+
+func (st *corpusRequirementPageStore) ListRequirementVersions(ctx context.Context, id string) ([]core.RequirementVersion, error) {
+	st.calls = append(st.calls, "ListRequirementVersions "+id)
+	if id != corpusPageRequirement {
+		return st.Store.ListRequirementVersions(ctx, id)
+	}
+	return st.versions, st.err
+}
+
+func TestRequirementVersionArrayPages(t *testing.T) {
+	versions := []core.RequirementVersion{
+		{RequirementID: corpusPageRequirement, Version: 2, Content: "second"},
+		{RequirementID: corpusPageRequirement, Version: 3, Content: "third"},
+		{RequirementID: corpusPageRequirement, Version: 1, Content: "first"},
+	}
+	serve := func(nilRows bool, failure error) (*Server, func() []string) {
+		st := &corpusRequirementPageStore{Store: store.NewMemory(), versions: versions, err: failure}
+		if nilRows || failure != nil {
+			st.versions = nil
+		}
+		server := NewServer(st)
+		server.Workspace, server.BearerToken = "demo", "token"
+		return server, func() []string { return st.calls }
+	}
+	for _, route := range []corpusArrayPageRoute{{
+		name:      "requirement versions",
+		path:      "/v1/requirements/" + corpusPageRequirement + "/versions",
+		rows:      corpusPageRows(t, versions),
+		nilBody:   "[]\n",
+		readCalls: []string{"GetRequirement " + corpusPageRequirement, "ListRequirementVersions " + corpusPageRequirement},
+		serve:     serve,
+	}} {
+		t.Run(route.name, func(t *testing.T) {
+			requireCorpusArrayPages(t, route, "token")
+			t.Run("missing document", func(t *testing.T) {
+				const missing = "/v1/requirements/req-absent/versions"
+				server, calls := serve(false, nil)
+				requireCorpusPageAnswer(t, "missing limit=0", corpusPageGet(server, missing, "limit=0", "token"), calls(), corpusArrayPageAnswer{status: http.StatusBadRequest, body: "limit must be between 1 and 200\n"})
+				server, calls = serve(false, nil)
+				requireCorpusPageAnswer(t, "missing", corpusPageGet(server, missing, "", "token"), calls(), corpusArrayPageAnswer{status: http.StatusNotFound, body: "resource not found: requirement req-absent\n", calls: []string{"GetRequirement req-absent"}})
+				requireCorpusSecondRow(t, route, "token")
+			})
+		})
+	}
+}
