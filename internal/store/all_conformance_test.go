@@ -106,6 +106,14 @@ func TestMemoryConformance(t *testing.T) {
 				store.SeedLegacySpecGateForTest(t, st, taskID, version)
 			}, SeedStoredStaleWorkOrder: func(t *testing.T, _ context.Context, orderID string, exhausted bool, scheduledAt time.Time) {
 				store.SeedStoredStaleWorkOrderForTest(t, st, orderID, exhausted, scheduledAt)
+			}, ClaimIdentities: func(ctx context.Context, taskID string) ([]store.ClaimIdentity, error) {
+				return store.ClaimIdentitiesForTest(st, ctx, taskID), nil
+			}, SeedClaimRulePins: func(t *testing.T, _ context.Context, orderID string, pins storetest.ClaimRulePins) {
+				store.SeedClaimRulePinsForTest(t, st, orderID, pins.Model, pins.Harness, pins.Effort, pins.HarnessConfig)
+			}, StoredClaimRulePins: func(t *testing.T, _ context.Context, orderID string) storetest.ClaimRulePins {
+				var pins storetest.ClaimRulePins
+				pins.Model, pins.Harness, pins.Effort, pins.HarnessConfig = store.StoredClaimRulePinsForTest(t, st, orderID)
+				return pins
 			}, SeedRiskRating: func(t *testing.T, ctx context.Context, rating core.RiskRating) {
 				store.SeedRiskRatingForTest(t, st, ctx, rating)
 			}, SeedVerificationAttemptAuthorization: func(t *testing.T, ctx context.Context, attemptID, authorizationID string) {

@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"testing"
 	"time"
 
@@ -187,6 +188,62 @@ func SeedStoredStaleWorkOrderForTest(t *testing.T, st Backend, orderID string, e
 		order.NextAutomaticRecoveryAt = scheduledAt
 	}
 	m.workOrders[orderID] = order
+}
+
+// ClaimIdentitiesForTest returns a copy of one task's rows in the
+// claim-identity ledger of the context's workspace.
+func ClaimIdentitiesForTest(st Backend, ctx context.Context, taskID string) []ClaimIdentity {
+	m := st.(*volatileMemory).memory
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	workspace, _ := WorkspaceFromContext(ctx)
+	return slices.Clone(m.claimIdentities[memoryScopedKey{workspace: workspace, id: taskID}])
+}
+
+// SeedClaimRulePinsForTest writes the four stored execution pins of one order
+// and changes nothing else.
+func SeedClaimRulePinsForTest(t *testing.T, st Backend, orderID, model, harness, effort string, harnessConfig *core.HarnessSnapshot) {
+	t.Helper()
+	m := st.(*volatileMemory).memory
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	order, ok := m.workOrders[orderID]
+	if !ok {
+		t.Fatal("seed requires an existing work order")
+	}
+	order.RequiredModel, order.RequiredHarness, order.RequiredEffort = model, harness, effort
+	order.RequiredHarnessConfig = detachedHarnessForTest(t, harnessConfig)
+	m.workOrders[orderID] = order
+}
+
+// StoredClaimRulePinsForTest returns the four stored execution pins of one
+// order, with a copy of the harness configuration.
+func StoredClaimRulePinsForTest(t *testing.T, st Backend, orderID string) (model, harness, effort string, harnessConfig *core.HarnessSnapshot) {
+	t.Helper()
+	m := st.(*volatileMemory).memory
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	order, ok := m.workOrders[orderID]
+	if !ok {
+		t.Fatal("read requires an existing work order")
+	}
+	return order.RequiredModel, order.RequiredHarness, order.RequiredEffort, detachedHarnessForTest(t, order.RequiredHarnessConfig)
+}
+
+func detachedHarnessForTest(t *testing.T, harness *core.HarnessSnapshot) *core.HarnessSnapshot {
+	t.Helper()
+	if harness == nil {
+		return nil
+	}
+	raw, err := json.Marshal(harness)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var detached core.HarnessSnapshot
+	if err = json.Unmarshal(raw, &detached); err != nil {
+		t.Fatal(err)
+	}
+	return &detached
 }
 
 // SeedRiskRatingForTest stores one numbered risk rating and its risk.rated

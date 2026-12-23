@@ -358,6 +358,40 @@ func TestPostgresConformanceIntegration(t *testing.T) {
 				if err != nil || tag.RowsAffected() != 1 {
 					t.Fatalf("seed stored stale rows=%d err=%v", tag.RowsAffected(), err)
 				}
+			}, ClaimIdentities: func(ctx context.Context, taskID string) ([]store.ClaimIdentity, error) {
+				rows, err := st.pool.Query(ctx, `SELECT task_id,work_order_id,attempt_id,stage,session_id,client_token_hash,claimed_at
+					FROM work_order_claim_identities WHERE workspace_id=$1 AND task_id=$2`, workspace, taskID)
+				if err != nil {
+					return nil, err
+				}
+				defer rows.Close()
+				var identities []store.ClaimIdentity
+				for rows.Next() {
+					var identity store.ClaimIdentity
+					if err = rows.Scan(&identity.TaskID, &identity.WorkOrderID, &identity.AttemptID, &identity.Stage, &identity.SessionID, &identity.ClientTokenHash, &identity.ClaimedAt); err != nil {
+						return nil, err
+					}
+					identities = append(identities, identity)
+				}
+				if err = rows.Err(); err != nil {
+					return nil, err
+				}
+				return identities, nil
+			}, SeedClaimRulePins: func(t *testing.T, ctx context.Context, orderID string, pins storetest.ClaimRulePins) {
+				tag, err := st.pool.Exec(ctx, `UPDATE work_orders SET required_model=$1,required_harness=$2,required_effort=$3,required_harness_config=$4::jsonb
+					WHERE workspace_id=$5 AND id=$6`, pins.Model, pins.Harness, pins.Effort, string(harnessSnapshotJSON(pins.HarnessConfig)), workspace, orderID)
+				if err != nil || tag.RowsAffected() != 1 {
+					t.Fatalf("seed execution pins rows=%d err=%v", tag.RowsAffected(), err)
+				}
+			}, StoredClaimRulePins: func(t *testing.T, ctx context.Context, orderID string) storetest.ClaimRulePins {
+				var pins storetest.ClaimRulePins
+				var raw []byte
+				if err := st.pool.QueryRow(ctx, `SELECT required_model,required_harness,required_effort,required_harness_config FROM work_orders
+					WHERE workspace_id=$1 AND id=$2`, workspace, orderID).Scan(&pins.Model, &pins.Harness, &pins.Effort, &raw); err != nil {
+					t.Fatal(err)
+				}
+				pins.HarnessConfig = storetest.DecodeClaimRuleHarness(t, raw)
+				return pins
 			}, SeedLegacySpecGate: func(t *testing.T, ctx context.Context, taskID string, version int) {
 				if _, err := st.pool.Exec(ctx, `INSERT INTO legacy_spec_gate_versions (workspace_id,task_id,spec_version) VALUES ($1,$2,$3)`, workspace, taskID, version); err != nil {
 					t.Fatal(err)

@@ -139,6 +139,54 @@ func runClaimFailureStall(t *testing.T, x Fixture, claimService ClaimServiceFunc
 	}
 }
 
+// runClaimRulesFailureHistory records two failed claims of one order and
+// proves that the record decides nothing: the order keeps its claimable flag,
+// retry time, suppression, and retry count, and the next claim is admitted
+// with the lease it asks for (component-work-orders).
+func runClaimRulesFailureHistory(t *testing.T, x Fixture, claimService ClaimServiceFunc) {
+	st, ctx := x.Backend, x.Context
+	order := newAggregateOrder(t, x)
+	before := storedOrder(t, x, order)
+	if !before.Claimable || before.RetrySuppressed || !before.NextRetryAt.IsZero() || before.AutomaticRetryCount != 0 {
+		t.Fatalf("fixture order claimable=%t suppressed=%t retry at %s count %d, want an unhindered queued order", before.Claimable, before.RetrySuppressed, before.NextRetryAt, before.AutomaticRetryCount)
+	}
+	failures := 2
+	claim := claimService(claimFailingStore{Store: st, failures: &failures}, x.Config)
+	attempt := func(n int) (core.WorkOrder, error) {
+		session := fmt.Sprintf("claim-rules-history-%s-%d", order.ID, n)
+		return claim(ctx, order.ID, core.WorkOrderClaim{SessionID: session, ClientToken: session + "-token", ClaimantID: "run:storetest", Agent: "codex", Model: "model", Lease: time.Minute})
+	}
+	records := func() []core.WorkOrderClaimFailure {
+		t.Helper()
+		records, err := st.ListWorkOrderClaimFailures(ctx, []string{order.ID})
+		requireOK(t, err)
+		return records
+	}
+	for n := 1; n <= 2; n++ {
+		if _, err := attempt(n); !errors.Is(err, store.ErrBackendOperation) {
+			t.Fatalf("claim %d error = %v, want the backend sentinel", n, err)
+		}
+		if got := records(); len(got) != 1 || got[0].WorkOrderID != order.ID || got[0].ConsecutiveFailures != n {
+			t.Fatalf("after claim %d records = %+v, want one record counting %d", n, got, n)
+		}
+		after := storedOrder(t, x, order)
+		if after.Claimable != before.Claimable || !after.NextRetryAt.Equal(before.NextRetryAt) || after.RetrySuppressed != before.RetrySuppressed || after.AutomaticRetryCount != before.AutomaticRetryCount {
+			t.Fatalf("after %d failed claims the order is claimable=%t suppressed=%t retry at %s count %d, want claimable=%t suppressed=%t retry at %s count %d", n,
+				after.Claimable, after.RetrySuppressed, after.NextRetryAt, after.AutomaticRetryCount, before.Claimable, before.RetrySuppressed, before.NextRetryAt, before.AutomaticRetryCount)
+		}
+	}
+	if _, err := attempt(3); err != nil {
+		t.Fatalf("the claim after two failures: %v", err)
+	}
+	claimed := storedOrder(t, x, order)
+	if lease := claimed.LeaseExpiresAt.Sub(claimed.ExecutionStartedAt); claimed.State != core.WorkOrderClaimed || lease != time.Minute {
+		t.Fatalf("the claim after two failures stored a %s order with a lease of %s, want claimed with the asked minute", claimed.State, lease)
+	}
+	if got := records(); len(got) != 0 {
+		t.Fatalf("after the admitted claim records = %+v, want none", got)
+	}
+}
+
 type claimFailureInbox struct {
 	Items []struct {
 		Band             string              `json:"band"`
