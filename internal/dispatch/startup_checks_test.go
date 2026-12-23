@@ -787,6 +787,7 @@ func startupPRSelection(workspace, states, open string) []string {
 // TestStartupPROneObservation counts the pull request views of one start. Each
 // waiting task gets one view whatever GitHub answers, readiness reads first,
 // and a rate limit ends the workspace's reads with one line and no pass retry.
+// Only a merge that readiness requests adds a view, to confirm it.
 func TestStartupPROneObservation(t *testing.T) {
 	const (
 		failedLine = `level=error msg="start-up GitHub read failed" workspace=test task=%s repository=acme/app err=%s`
@@ -835,6 +836,14 @@ func TestStartupPROneObservation(t *testing.T) {
 			want:     bothSelections("approved", "lock approved", "readiness view approved", "checks approved"),
 			views:    map[string]int{"approved": 1},
 			recorded: map[string]string{"approved": store.EventCheckPending},
+		},
+		{
+			// The one row that merges, so the same spies do see a request.
+			name:   "automatic merge",
+			tasks:  []startupPRTask{{id: "approved", kind: "approved", view: startupPROpen("approved", "MERGEABLE"), confirm: startupPRMerged("approved")}},
+			want:   append([]string{"test states [approved]", "lock approved", "readiness view approved", "checks approved", "request approved at head-approved", "readiness confirm approved"}, startupPRSelection("test", "", "")...),
+			views:  map[string]int{"approved": 2},
+			merged: []string{"approved"},
 		},
 		{
 			name:     "accepted review",
