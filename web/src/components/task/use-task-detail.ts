@@ -1,7 +1,13 @@
 import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useMemo } from 'react'
 import { boardColumnFor } from '../../lib/activity'
-import { fetchTaskActivity, fetchTaskAudit, fetchVerificationPage, fetchVerificationSummary } from '../../lib/api'
+import {
+  fetchTaskActivity,
+  fetchTaskAudit,
+  fetchVerificationPage,
+  fetchVerificationSummary,
+  JSONReadError,
+} from '../../lib/api'
 import { isBlueprintAnchor } from '../../lib/blueprint'
 import { stageGroups } from '../../lib/contracts'
 import { taskDetailQueryKey } from '../../lib/query-keys'
@@ -23,9 +29,9 @@ export async function withQuerySignal<T>(
   return read(context.signal)
 }
 
-// A task the server says does not exist: asking again cannot change the answer.
+// A task activity 404 means missing unless the code names a hidden workspace.
 export function isTaskNotFound(error: unknown) {
-  return error instanceof Error && /\btask not found\b/i.test(error.message)
+  return error instanceof JSONReadError && error.status === 404 && error.code !== 'workspace_not_found'
 }
 
 // Shared by the sheet and the full page: the task-detail query plus the SSE

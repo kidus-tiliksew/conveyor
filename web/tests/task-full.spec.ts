@@ -2195,6 +2195,9 @@ test.beforeEach(async ({ page }) => {
   await mockTaskAPIs(page)
 })
 test('task detail headers show the task name while routes and API lookup keep using the task ID', async ({ page }) => {
+  // The test loads both task views and walks two tables on fresh pages, so it
+  // takes the slow-test timeout under a loaded worker pool.
+  test.slow()
   const fullTaskID = 'full-header-id'
   const fullActivity = page.waitForRequest(
     (request) => new URL(request.url()).pathname === `/v1/tasks/${fullTaskID}/activity`,
@@ -2406,6 +2409,122 @@ test('task detail headers show the task name while routes and API lookup keep us
   ]
   for (const row of rows) await test.step(row.name, row.run)
   expect(preferenceReads).toBe(0)
+
+  // A first task read that fails. The page tells a missing task from every
+  // other failure by the answer's status and code, never by its words. The
+  // workspace stays listed in each row, so the address opens the task read.
+  const failure = page.getByRole('alert').filter({ has: page.getByRole('heading', { level: 2 }) })
+  const missingNote = 'It may have moved to another workspace, or the link may be wrong.'
+  const cachedFailure = (taskId: string) =>
+    withQueryClient(
+      page,
+      (client, key) => {
+        const state = client.getQueryState(key) as unknown as {
+          status: string
+          fetchStatus: string
+          error: { status?: number; code?: string; message: string } | null
+        }
+        return {
+          read: `${state.status}, ${state.fetchStatus}`,
+          status: state.error?.status,
+          code: state.error?.code,
+          message: state.error?.message,
+        }
+      },
+      ['task', 'demo', taskId],
+    )
+  const text = 'text/plain; charset=utf-8'
+  const json = 'application/json'
+  const failedReads = [
+    {
+      name: 'a plain 404 is a missing task, read once and offered no retry',
+      taskId: 'missing-plain',
+      answer: { status: 404, contentType: text, body: 'task not found\n' },
+      cached: { status: 404, code: undefined, message: 'task not found' },
+      missing: true,
+    },
+    {
+      name: 'a plain 404 with other text is a missing task',
+      taskId: 'missing-reworded',
+      answer: { status: 404, contentType: text, body: 'gone elsewhere\n' },
+      cached: { status: 404, code: undefined, message: 'gone elsewhere' },
+      missing: true,
+    },
+    {
+      name: 'a 404 that names a hidden workspace in its body can be read again',
+      taskId: 'hidden-body',
+      answer: {
+        status: 404,
+        contentType: json,
+        body: JSON.stringify({ error: 'workspace_not_found', detail: 'Not visible.' }),
+      },
+      cached: { status: 404, code: 'workspace_not_found', message: 'Not visible.' },
+      missing: false,
+    },
+    {
+      name: 'a 404 that names a hidden workspace in its header can be read again',
+      taskId: 'hidden-header',
+      answer: { status: 404, headers: { 'X-Conveyor-Error-Code': 'workspace_not_found' }, body: '' },
+      cached: { status: 404, code: 'workspace_not_found', message: 'Not Found' },
+      missing: false,
+    },
+    {
+      name: 'a 500 that says "task not found" can be read again, and one press loads the task',
+      taskId: 'failed-server',
+      answer: { status: 500, contentType: text, body: 'task not found\n' },
+      cached: { status: 500, code: undefined, message: 'task not found' },
+      missing: false,
+      recovers: true,
+    },
+    {
+      name: 'a 404 with another code is a missing task, and the header code wins over the body',
+      taskId: 'missing-other-code',
+      answer: {
+        status: 404,
+        contentType: json,
+        headers: { 'X-Conveyor-Error-Code': 'future_code' },
+        body: JSON.stringify({ error: 'workspace_not_found', detail: 'Not visible.' }),
+      },
+      cached: { status: 404, code: 'future_code', message: 'Not visible.' },
+      missing: true,
+    },
+  ]
+  for (const row of failedReads) {
+    await test.step(row.name, async () => {
+      let reads = 0
+      const isTaskRead = (url: URL) =>
+        url.pathname === `/v1/tasks/${row.taskId}/activity` &&
+        url.searchParams.get('view') === 'bounded' &&
+        url.searchParams.get('workspace_id') === 'demo'
+      await page.route(isTaskRead, (route) => {
+        reads++
+        return route.fulfill(row.recovers && reads > 2 ? { json: activity(row.taskId, false) } : row.answer)
+      })
+      await page.goto(`/w/demo/tasks/${row.taskId}/full`)
+      await expect(failure.getByRole('heading', { level: 2 })).toBeVisible()
+      // An idle query in error has no automatic retry left, so the count is final.
+      await expect.poll(async () => (await cachedFailure(row.taskId)).read).toBe('error, idle')
+      const title = row.missing ? 'Task not found' : 'Could not load this task'
+      await expect(failure.getByRole('heading', { level: 2, name: title, exact: true })).toBeVisible()
+      const retry = failure.getByRole('button', { name: 'Try again', exact: true })
+      if (row.missing) {
+        await expect(failure).toContainText(missingNote)
+        await expect(failure.getByRole('button')).toHaveCount(0)
+      } else {
+        await expect(retry).toBeEnabled()
+      }
+      expect(reads).toBe(row.missing ? 1 : 2)
+      expect(await cachedFailure(row.taskId)).toEqual({ read: 'error, idle', ...row.cached })
+      await expect(breadcrumb).toHaveText('Tasks')
+      if (!row.recovers) return
+      const third = page.waitForResponse((response) => isTaskRead(new URL(response.url())) && response.ok())
+      await retry.click()
+      await third
+      await expect(fullHeading).toBeVisible()
+      await expect(failure).toHaveCount(0)
+      expect(reads).toBe(3)
+    })
+  }
 })
 
 test('recovery authorization refusal renders the API message instead of its JSON envelope', async ({ page }) => {
