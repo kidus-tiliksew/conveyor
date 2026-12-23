@@ -1799,6 +1799,12 @@ func (m *memory) ListLiveWorkOrderPage(ctx context.Context, q LiveWorkOrderQuery
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	selected, scoped := WorkspaceFromContext(ctx)
+	// A caller can build the cursor from a returned order, whose entry holds
+	// nanoseconds here. The cut is the one the SQL predicate makes.
+	var after WorkOrderKey
+	if q.After != nil {
+		after = WorkOrderKey{QueueEnteredAt: queueInstant(q.After.QueueEnteredAt), ID: q.After.ID}
+	}
 	orders := []core.WorkOrder{}
 	for _, order := range m.workOrders {
 		if !slices.Contains(LiveWorkOrderStates, order.State) || scoped && selected != "" && m.tasks[order.TaskID].Workspace != selected || q.Stage != "" && order.Stage != q.Stage {
@@ -1806,7 +1812,7 @@ func (m *memory) ListLiveWorkOrderPage(ctx context.Context, q LiveWorkOrderQuery
 		}
 		// The seek reads the projected queue entry, as the SQL predicate does.
 		order = ProjectWorkOrderAt(order, q.Now)
-		if q.After != nil && QueueKey(order).Compare(*q.After) <= 0 {
+		if q.After != nil && QueueKey(order).Compare(after) <= 0 {
 			continue
 		}
 		state := q.State

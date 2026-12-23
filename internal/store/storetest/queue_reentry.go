@@ -286,7 +286,11 @@ func queueProjected(t *testing.T, q *queueCase) {
 	// one minute later, and only a page read at that instant sees them end.
 	bLease := q.claim(t, b, run, time.Nanosecond, time.Hour).LeaseExpiresAt.Truncate(time.Microsecond)
 	dLease := q.claim(t, d, "worker", time.Minute, time.Hour).LeaseExpiresAt.Truncate(time.Microsecond)
-	eDeadline := q.claim(t, e, run, time.Minute, time.Minute).ExecutionDeadline
+	eClaim := q.claim(t, e, run, time.Minute, time.Minute)
+	eDeadline := eClaim.ExecutionDeadline
+	if !eDeadline.Equal(eClaim.LeaseExpiresAt) {
+		t.Fatalf("lease ends at %s and execution at %s, want one instant", eClaim.LeaseExpiresAt, eDeadline)
+	}
 	q.requirePage(t, "one microsecond before the lease ends", bLease.Add(-time.Microsecond), "", "A B C D E")
 	page := q.requirePage(t, "at the lease expiry", bLease, "", "A C D E B")
 	expired := page[4]
@@ -528,13 +532,14 @@ func (q *queueCase) divergent(t *testing.T) (want string) {
 
 func queuePages(t *testing.T, q *queueCase) {
 	want := q.divergent(t)
+	reads := NewWorkOrderReadRecorder(q.Backend)
 	now := time.Now().UTC()
 	var got []core.WorkOrder
 	for offset := 0; ; offset++ {
 		if offset > 5 {
 			t.Fatalf("pages did not end: %q", q.names(got))
 		}
-		page, total, err := q.Backend.ListLiveWorkOrderPage(q.Context, store.LiveWorkOrderQuery{State: "queued", Now: now, Limit: 1, Offset: offset})
+		page, total, err := reads.ListLiveWorkOrderPage(q.Context, store.LiveWorkOrderQuery{State: "queued", Now: now, Limit: 1, Offset: offset})
 		requireOK(t, err)
 		if total != 5 || len(page) > 1 {
 			t.Fatalf("page at offset %d has %d orders of %d, want at most 1 of 5", offset, len(page), total)
@@ -559,14 +564,26 @@ func queueCandidates(t *testing.T, q *queueCase) {
 	lease := q.claim(t, x, run, time.Nanosecond, time.Hour).LeaseExpiresAt
 	q.claim(t, y, run, time.Hour, time.Hour)
 	want += " X"
+	got := q.requireCandidateWalk(t, want)
+	if last := got[len(got)-1]; !last.QueueEnteredAt.Equal(lease.Truncate(time.Microsecond)) {
+		t.Fatalf("last cursor = %s, want the lease expiry %s", last.QueueEnteredAt, lease)
+	}
+}
+
+// requireCandidateWalk reads the claim candidates one order at a time until a
+// page is empty. Each cursor is the entry and ID of the returned order,
+// unchanged. The calls are bounded, so a cursor that repeats an order fails.
+func (q *queueCase) requireCandidateWalk(t *testing.T, want string) []core.WorkOrder {
+	t.Helper()
+	reads := NewWorkOrderReadRecorder(q.Backend)
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	var got []core.WorkOrder
 	var after *store.WorkOrderKey
-	for calls := 0; ; calls++ {
-		if calls > 6 {
-			t.Fatalf("candidate pages did not end: %q", q.names(got))
+	for calls, limit := 0, len(strings.Fields(want)); ; calls++ {
+		if calls > limit {
+			t.Fatalf("one-candidate pages did not end: %q, want %q", q.names(got), want)
 		}
-		page, _, err := q.Backend.ListLiveWorkOrderPage(q.Context, store.LiveWorkOrderQuery{State: "claimable", Candidates: true, Now: now, Limit: 1, After: after})
+		page, _, err := reads.ListLiveWorkOrderPage(q.Context, store.LiveWorkOrderQuery{State: "claimable", Candidates: true, Now: now, Limit: 1, After: after})
 		requireOK(t, err)
 		if len(page) == 0 {
 			break
@@ -580,9 +597,7 @@ func queueCandidates(t *testing.T, q *queueCase) {
 	if names := q.names(got); names != want {
 		t.Fatalf("one-candidate pages = %q, want %q", names, want)
 	}
-	if !after.QueueEnteredAt.Equal(lease.Truncate(time.Microsecond)) {
-		t.Fatalf("last cursor = %s, want the lease expiry %s", after.QueueEnteredAt, lease)
-	}
+	return got
 }
 
 // queueTies stores entries that differ by less than the microsecond the
@@ -598,6 +613,9 @@ func queueTies(t *testing.T, q *queueCase) {
 	}
 	q.add(t, "last", q.base.Add(-time.Hour), entered.Add(time.Microsecond))
 	q.requireQueue(t, "equal microseconds", "1 2 3 last")
+	// The memory store returns entries with their nanoseconds, so a cursor
+	// from order 1 is later than the entries of 2 and 3 until it is cut.
+	q.requireCandidateWalk(t, "1 2 3 last")
 }
 
 // queueBatchStore records each candidate query and checks the second one
