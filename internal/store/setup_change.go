@@ -369,6 +369,8 @@ func (m *memory) ChangeTaskPolicyCommand(ctx context.Context, lease taskops.Task
 	return result, nil
 }
 
+// applyFutureRouting reroutes a queued order. The order keeps its stored queue
+// entry and deadline, because a reroute is not a requeue (DEC-207).
 func applyFutureRouting(current *core.WorkOrder, desired core.WorkOrder, now time.Time) {
 	current.RequiredModel, current.RequiredHarness, current.RequiredEffort = desired.RequiredModel, desired.RequiredHarness, desired.RequiredEffort
 	current.RequiredHarnessConfig, current.ExecutionTimeoutText = desired.RequiredHarnessConfig, desired.ExecutionTimeoutText
@@ -376,13 +378,6 @@ func applyFutureRouting(current *core.WorkOrder, desired core.WorkOrder, now tim
 	current.LastFailureExitStatus, current.LastFailureAt = nil, time.Time{}
 	current.AutomaticRetryCount, current.NextRetryAt = 0, time.Time{}
 	current.RetrySuppressed, current.RetrySuppressionReason = false, ""
-	current.QueueEnteredAt, current.QueueDeadline = desired.QueueEnteredAt, desired.QueueDeadline
-	if current.QueueEnteredAt.IsZero() {
-		current.QueueEnteredAt = now
-	}
-	if current.QueueDeadline.IsZero() {
-		current.QueueDeadline = now.Add(config.DefaultWorkOrderQueueTimeout)
-	}
 	current.RedispatchCount++
 	current.Claimable, current.UpdatedAt = true, now
 }

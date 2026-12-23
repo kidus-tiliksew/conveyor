@@ -424,10 +424,37 @@ func runImplementationSubmissionReviewSeats(t *testing.T, x Fixture) {
 	requireDeclaredReviewSeats(t, x, refused, nil)
 }
 
+// liveQueueOrder returns the live orders among orders in queue order: oldest
+// queue entry first, then by ID. It sorts apart from the store under test.
+func liveQueueOrder(orders []core.WorkOrder) []core.WorkOrder {
+	var live []core.WorkOrder
+	for _, order := range orders {
+		if order.State == core.WorkOrderQueued || order.State == core.WorkOrderClaimed || order.State == core.WorkOrderStale || order.State == core.WorkOrderTimedOut {
+			live = append(live, order)
+		}
+	}
+	sort.SliceStable(live, func(i, j int) bool {
+		if !live[i].QueueEnteredAt.Equal(live[j].QueueEnteredAt) {
+			return live[i].QueueEnteredAt.Before(live[j].QueueEnteredAt)
+		}
+		return live[i].ID < live[j].ID
+	})
+	return live
+}
+
+func orderIDs(orders []core.WorkOrder) []string {
+	ids := make([]string, 0, len(orders))
+	for _, order := range orders {
+		ids = append(ids, order.ID)
+	}
+	return ids
+}
+
 // runLiveWorkOrderListing stores one order in each of the six states a
-// command reaches, plus one order waiting past its stored queue deadline, and
-// proves ListLiveWorkOrders returns exactly the queued, claimed, and
-// timed-out ones, in ListWorkOrders order and isolated to the workspace
+// command reaches, one order waiting past its stored queue deadline, and one
+// that entered the queue before every order created ahead of it. It proves ListLiveWorkOrders returns exactly the queued, claimed, and
+// timed-out ones, oldest queue entry first and then by ID, isolated to the
+// workspace
 // (component-work-orders, Listing). The waiting order stays queued and
 // listed: the retired queue clock no longer marks it stale
 // (component-work-orders invariant 5).
@@ -440,6 +467,10 @@ func runLiveWorkOrderListing(t *testing.T, x Fixture) {
 		return claimed
 	}
 	queued := newAggregateOrder(t, x)
+	// The last order created entered the queue first, so creation order and
+	// queue order differ.
+	early := time.Now().UTC().Truncate(time.Microsecond).Add(-24 * time.Hour)
+	first := seedQueuedOrder(t, x, core.StageImplement, early.Add(48*time.Hour), early)
 	claimed := claim(newAggregateOrder(t, x), "live-claimed")
 	waiting := newAggregateOrder(t, x)
 	_, err := taskops.ExecuteWorkOrder(ctx, st, waiting.TaskID, core.WorkOrderCmdTimeout, func(lease taskops.TaskLease) (int, error) {
@@ -462,7 +493,7 @@ func runLiveWorkOrderListing(t *testing.T, x Fixture) {
 	requireOK(t, UpdateWorkOrder(ctx, st, cancelled, core.WorkOrderCmdCancel))
 
 	seeded := map[string]core.WorkOrderState{
-		queued.ID: core.WorkOrderQueued, claimed.ID: core.WorkOrderClaimed, waiting.ID: core.WorkOrderQueued, timedOut.ID: core.WorkOrderTimedOut,
+		first.ID: core.WorkOrderQueued, queued.ID: core.WorkOrderQueued, claimed.ID: core.WorkOrderClaimed, waiting.ID: core.WorkOrderQueued, timedOut.ID: core.WorkOrderTimedOut,
 		submitted.ID: core.WorkOrderSubmitted, completed.ID: core.WorkOrderCompleted, cancelled.ID: core.WorkOrderCancelled,
 	}
 	for id, want := range seeded {
@@ -474,11 +505,9 @@ func runLiveWorkOrderListing(t *testing.T, x Fixture) {
 	}
 	all, err := st.ListWorkOrders(ctx)
 	requireOK(t, err)
-	var want []string
-	for _, order := range all {
-		if order.State == core.WorkOrderQueued || order.State == core.WorkOrderClaimed || order.State == core.WorkOrderStale || order.State == core.WorkOrderTimedOut {
-			want = append(want, order.ID)
-		}
+	want := orderIDs(liveQueueOrder(all))
+	if len(want) == 0 || want[0] != first.ID {
+		t.Fatalf("live orders by queue entry=%v, want %s first", want, first.ID)
 	}
 	live, err := st.ListLiveWorkOrders(ctx)
 	requireOK(t, err)
@@ -489,7 +518,7 @@ func runLiveWorkOrderListing(t *testing.T, x Fixture) {
 		listed[order.ID] = true
 	}
 	if !equalStrings(got, want) {
-		t.Fatalf("ListLiveWorkOrders=%v, want the live ListWorkOrders sequence %v", got, want)
+		t.Fatalf("ListLiveWorkOrders=%v, want the live orders of ListWorkOrders by queue entry %v", got, want)
 	}
 	for id, state := range seeded {
 		live := state == core.WorkOrderQueued || state == core.WorkOrderClaimed || state == core.WorkOrderStale || state == core.WorkOrderTimedOut
@@ -514,8 +543,16 @@ func runLiveWorkOrderPages(t *testing.T, x Fixture) {
 		newAggregateOrder(t, x, core.StageVerify)
 	}
 	newAggregateOrder(t, x, core.StageImplement)
-	all, err := st.ListLiveWorkOrders(ctx)
+	// One order entered the queue before every order created ahead of it, so
+	// creation order and queue order differ.
+	early := time.Now().UTC().Truncate(time.Microsecond).Add(-72 * time.Hour)
+	requeued := seedQueuedOrder(t, x, core.StageVerify, early.Add(96*time.Hour), early)
+	stored, err := st.ListWorkOrders(ctx)
 	requireOK(t, err)
+	all := liveQueueOrder(stored)
+	if len(all) == 0 || all[0].ID != requeued.ID {
+		t.Fatalf("live queue=%v, want %s first", orderIDs(all), requeued.ID)
+	}
 	for _, filter := range []struct {
 		stage core.Stage
 		state string
@@ -579,14 +616,14 @@ func runLiveWorkOrderPages(t *testing.T, x Fixture) {
 				break
 			}
 			for _, item := range items {
-				if seen[item.ID] || after != nil && (item.CreatedAt.Before(after.CreatedAt) || item.CreatedAt.Equal(after.CreatedAt) && item.ID <= after.ID) {
+				if seen[item.ID] || after != nil && (item.QueueEnteredAt.Before(after.QueueEnteredAt) || item.QueueEnteredAt.Equal(after.QueueEnteredAt) && item.ID <= after.ID) {
 					t.Fatalf("repeated or unordered candidate: %+v after %+v", item, after)
 				}
 				seen[item.ID] = true
-				if item.CreatedAt.Equal(at) {
+				if item.QueueEnteredAt.Equal(at) {
 					got = append(got, item.ID)
 				}
-				after = &store.WorkOrderKey{CreatedAt: item.CreatedAt, ID: item.ID}
+				after = &store.WorkOrderKey{QueueEnteredAt: item.QueueEnteredAt, ID: item.ID}
 			}
 		}
 		if !equalStrings(got, want) {
@@ -833,12 +870,7 @@ func runSnapshotFreeFoldReads(t *testing.T, x Fixture) {
 	if n := snapshotBytes(t, listed); n != 0 {
 		t.Fatalf("ListLiveWorkOrders decoded %d snapshot bytes, want 0", n)
 	}
-	var wantLive []core.WorkOrder
-	for _, order := range ordersOfTasks(full, taskIDs...) {
-		if order.State == core.WorkOrderQueued || order.State == core.WorkOrderClaimed || order.State == core.WorkOrderStale || order.State == core.WorkOrderTimedOut {
-			wantLive = append(wantLive, order)
-		}
-	}
+	wantLive := liveQueueOrder(ordersOfTasks(full, taskIDs...))
 	requireSameOrders(t, "ListLiveWorkOrders", ordersOfTasks(listed, taskIDs...), withoutSnapshots(wantLive))
 
 	for _, id := range taskIDs {

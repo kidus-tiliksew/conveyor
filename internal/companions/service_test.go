@@ -199,31 +199,61 @@ func TestServiceValidationTable(t *testing.T) {
 		if _, err := service.Create(f.opCtx, f.operator, "alpha", c.input); !errors.As(err, &field) || field.Field != c.field || strings.Contains(field.Message, "pass") {
 			t.Fatalf("%s: err=%v, want field %s", c.name, err, c.field)
 		}
+		if field.Code != "" {
+			t.Errorf("%s: code=%q, want an empty code", c.name, field.Code)
+		}
 	}
-	if issued, err := service.Create(f.opCtx, f.operator, "alpha", CreateInput{Name: strings.Repeat("界", 120)}); err != nil || issued.Connection.Name != strings.Repeat("界", 120) {
+	kept, err := service.Create(f.opCtx, f.operator, "alpha", CreateInput{Name: strings.Repeat("界", 120)})
+	if err != nil || kept.Connection.Name != strings.Repeat("界", 120) {
 		t.Fatalf("120 code points err=%v", err)
 	}
-	// Without the process key a URL is refused and nothing is stored.
+	// Without the process key a URL is refused with the code a client
+	// branches on (DEC-255), and nothing is stored.
+	wantKeyRefusal := func(act string, err error, name string) {
+		t.Helper()
+		var refused *FieldError
+		if !errors.As(err, &refused) || refused.Field != name || refused.Message != "webhook signing encryption is not configured" {
+			t.Fatalf("%s without the key: err=%v, want field %s", act, err, name)
+		}
+		if refused.Code != "signing_key_unavailable" {
+			t.Fatalf("%s without the key: code=%q, want signing_key_unavailable", act, refused.Code)
+		}
+	}
 	f.st.ConfigureGitHubAppKeyEncryptionKey(nil)
-	var field *FieldError
-	if _, err := service.Create(f.opCtx, f.operator, "alpha", CreateInput{Name: "Keyless", WebhookURL: "https://hooks.example.test"}); !errors.As(err, &field) || field.Field != "webhook_url" || field.Message != SigningKeyMessage {
-		t.Fatalf("a missing key err=%v", err)
-	}
+	hook := "https://hooks.example.test"
+	_, err = service.Create(f.opCtx, f.operator, "alpha", CreateInput{Name: "Keyless", WebhookURL: hook})
+	wantKeyRefusal("create", err, "webhook_url")
 	listed, err := f.st.ListCompanionConnections(f.opCtx, "alpha")
-	if err != nil || len(listed) != 1 {
-		t.Fatalf("a refused create stored a connection: %d err=%v", len(listed), err)
+	if err != nil || len(listed) != 1 || listed[0].ID != kept.Connection.ID {
+		t.Fatalf("a refused create stored a connection: %+v err=%v", listed, err)
 	}
+	_, err = service.Update(f.opCtx, f.operator, "alpha", listed[0].ID, UpdateInput{WebhookURL: &hook})
+	wantKeyRefusal("first URL", err, "webhook_url")
+	if current, err := f.st.GetCompanionConnection(f.opCtx, "alpha", listed[0].ID); err != nil || current.WebhookURL != "" {
+		t.Fatalf("a refused first URL was stored: %+v err=%v", current, err)
+	}
+	// Rotation needs a connection that got its secret while the key was set.
+	rotation := newFixture(t)
+	rotating := &Service{Store: rotation.st, Members: rotation.st}
+	hooked, err := rotating.Create(rotation.opCtx, rotation.operator, "alpha", CreateInput{Name: "Hooked", WebhookURL: hook})
+	if err != nil || hooked.WebhookSecret == "" {
+		t.Fatalf("a create with the key issued no secret: err=%v", err)
+	}
+	rotation.st.ConfigureGitHubAppKeyEncryptionKey(nil)
+	_, err = rotating.RotateWebhookSecret(rotation.opCtx, rotation.operator, "alpha", hooked.Connection.ID)
+	wantKeyRefusal("rotation", err, "webhook_secret")
+	var field *FieldError
 	// An empty update and an ineligible owner are refused on their fields.
-	if _, err := service.Update(f.opCtx, f.operator, "alpha", listed[0].ID, UpdateInput{}); !errors.As(err, &field) || field.Field != "request" {
+	if _, err := service.Update(f.opCtx, f.operator, "alpha", listed[0].ID, UpdateInput{}); !errors.As(err, &field) || field.Field != "request" || field.Code != "" {
 		t.Fatalf("an empty update err=%v", err)
 	}
 	maintainer := f.member(t, "maintainer@example.test", core.WorkspaceRoleMaintainer)
-	if _, err := service.Update(f.opCtx, f.operator, "alpha", listed[0].ID, UpdateInput{OwnerUserID: &maintainer}); !errors.As(err, &field) || field.Field != "owner_user_id" {
+	if _, err := service.Update(f.opCtx, f.operator, "alpha", listed[0].ID, UpdateInput{OwnerUserID: &maintainer}); !errors.As(err, &field) || field.Field != "owner_user_id" || field.Code != "" {
 		t.Fatalf("an ineligible owner err=%v", err)
 	}
 	// A roster entry over a limit is refused on agents; a repeated handle
 	// is a handle conflict.
-	if _, err := service.ReplaceRoster(f.opCtx, "alpha", listed[0].ID, []store.CompanionAgentInput{{Handle: "Bad Handle", DisplayName: "A"}}); !errors.As(err, &field) || field.Field != "agents" {
+	if _, err := service.ReplaceRoster(f.opCtx, "alpha", listed[0].ID, []store.CompanionAgentInput{{Handle: "Bad Handle", DisplayName: "A"}}); !errors.As(err, &field) || field.Field != "agents" || field.Code != "" {
 		t.Fatalf("an invalid handle err=%v", err)
 	}
 	if _, err := service.ReplaceRoster(f.opCtx, "alpha", listed[0].ID, []store.CompanionAgentInput{{Handle: "a", DisplayName: "A"}, {Handle: "a", DisplayName: "B"}}); !errors.Is(err, store.ErrCompanionHandleConflict) {
