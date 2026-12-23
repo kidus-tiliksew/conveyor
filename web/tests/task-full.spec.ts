@@ -4833,6 +4833,7 @@ test('an authority-conflict checkpoint states the decision request and groups se
   // The decision states below open the page once each.
   test.setTimeout(120_000)
   await installQueryClientProbe(page)
+  await expectDocumentStopCards(page)
   const confirmed = new Set<string>()
   const { confirms, recoveries } = await routeSevenCitationCheckpoint(page, confirmed)
   await page.goto('/w/demo/tasks/operator-checkpoint/full')
@@ -4961,7 +4962,6 @@ test('an authority-conflict checkpoint states the decision request and groups se
     await expect.poll(() => documents.recoveries.at(-1)?.direction).toBe('Continue under the older version.')
   }
 
-  await expectDocumentStopCards(page)
   await expectDecisionStopCards(page)
 })
 
