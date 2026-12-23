@@ -22,6 +22,7 @@ type taskRecoverRequest struct {
 }
 
 func (s *Server) recoverTask(w http.ResponseWriter, r *http.Request) {
+	taskID := chi.URLParam(r, "id")
 	var request taskRecoverRequest
 	raw, err := readBoundedBody(w, r, 1<<20)
 	if errors.Is(err, errBodyTooLarge) {
@@ -29,12 +30,12 @@ func (s *Server) recoverTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		writeActionRefusal(w, http.StatusBadRequest, recoveryInvalidRequest(err))
+		writeActionRefusal(w, http.StatusBadRequest, recoveryInvalidRequest(err, taskID))
 		return
 	}
 	if len(strings.TrimSpace(string(raw))) > 0 {
 		if err := core.DecodeVerificationRequest(raw, &request); err != nil {
-			writeActionRefusal(w, http.StatusBadRequest, recoveryInvalidRequest(err))
+			writeActionRefusal(w, http.StatusBadRequest, recoveryInvalidRequest(err, taskID))
 			return
 		}
 	}
@@ -42,14 +43,13 @@ func (s *Server) recoverTask(w http.ResponseWriter, r *http.Request) {
 		request.RequestID = r.Header.Get("X-Idempotency-Key")
 	}
 	if _, err := core.NormalizeWorkOrderOperatorDirection(request.Direction); err != nil {
-		writeActionRefusal(w, http.StatusBadRequest, recoveryInvalidDirection(err))
+		writeActionRefusal(w, http.StatusBadRequest, recoveryInvalidDirection(err, taskID))
 		return
 	}
 
 	r, releaseRouting := s.holdRouting(r)
 	defer releaseRouting()
 
-	taskID := chi.URLParam(r, "id")
 	task, err := s.Store.GetTask(r.Context(), taskID)
 	if err != nil {
 		writeTaskReadFailure(w, r, err)
