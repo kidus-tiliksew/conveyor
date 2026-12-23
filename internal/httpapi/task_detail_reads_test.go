@@ -79,6 +79,32 @@ func (c *taskDetailCountingStore) ExpireImplementerUploads(a0 context.Context, a
 	return c.Store.ExpireImplementerUploads(a0, a1)
 }
 
+// The paged artifact and blueprint reads, and the reads a blueprint page joins.
+func (c *taskDetailCountingStore) ListArtifactPage(a0 context.Context, a1 store.PageQuery) ([]core.Artifact, int, error) {
+	c.count("ListArtifactPage")
+	return c.Store.ListArtifactPage(a0, a1)
+}
+
+func (c *taskDetailCountingStore) ListBlueprintPage(a0 context.Context, a1 store.PageQuery) ([]core.Task, int, error) {
+	c.count("ListBlueprintPage")
+	return c.Store.ListBlueprintPage(a0, a1)
+}
+
+func (c *taskDetailCountingStore) ListBlueprintLinks(a0 context.Context, a1 []string) ([]core.RequirementServesLink, error) {
+	c.count("ListBlueprintLinks")
+	return c.Store.ListBlueprintLinks(a0, a1)
+}
+
+func (c *taskDetailCountingStore) ListBlueprintRequirements(a0 context.Context, a1 []string) ([]core.Requirement, error) {
+	c.count("ListBlueprintRequirements")
+	return c.Store.ListBlueprintRequirements(a0, a1)
+}
+
+func (c *taskDetailCountingStore) ListBlueprintSessions(a0 context.Context, a1 []string) ([]core.PlanningSession, error) {
+	c.count("ListBlueprintSessions")
+	return c.Store.ListBlueprintSessions(a0, a1)
+}
+
 func (c *taskDetailCountingStore) AbandonPlanningSession(a0 context.Context, a1 string, a2 ...string) (core.PlanningSession, error) {
 	c.count("AbandonPlanningSession")
 	return c.Store.AbandonPlanningSession(a0, a1, a2...)

@@ -7,6 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"slices"
 	"strconv"
@@ -19,8 +22,10 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/eventlog/s2log"
+	"github.com/kidus-tiliksew/conveyor/internal/httpapi"
 	"github.com/kidus-tiliksew/conveyor/internal/monitor"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
+	"github.com/kidus-tiliksew/conveyor/internal/store/storetest"
 )
 
 func TestSingleStoreDocumentsIntegration(t *testing.T) {
@@ -1032,5 +1037,424 @@ func TestSingleStorePlanningHistoryIntegration(t *testing.T) {
 		if _, hits = recorder.stop(); err != nil || len(hits) != 1 {
 			t.Fatalf("%s: first row carries no marker: hits %v, err %v", read.label, hits, err)
 		}
+	}
+}
+
+// historyLinksStatement names one statement of the artifact, crate, and
+// blueprint page reads by a part of its text.
+type historyLinksStatement struct {
+	name, part string
+	// row is the nth fixture row.
+	row func(id string) []driver.Value
+}
+
+var historyLinksAt = time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+
+// historyLinksRow is a fixture row of width columns that holds empty text
+// except for values.
+func historyLinksRow(width int, values map[int]driver.Value) []driver.Value {
+	row := make([]driver.Value, width)
+	for column := range row {
+		row[column] = ""
+	}
+	for column, value := range values {
+		row[column] = value
+	}
+	return row
+}
+
+// The first statement whose part the SQL holds names it.
+var historyLinksStatements = []historyLinksStatement{
+	{"count", "SELECT COUNT(*) ", nil},
+	{"artifact key", "SELECT created_at,id FROM artifacts ", func(string) []driver.Value { return []driver.Value{historyLinksAt, "newest"} }},
+	{"artifacts", " FROM artifacts a LEFT JOIN artifact_links l ", func(id string) []driver.Value {
+		return historyLinksRow(10, map[int]driver.Value{0: id, 4: int64(0), 5: historyLinksAt})
+	}},
+	{"owned artifacts", " FROM artifact_links l JOIN artifacts a ", func(id string) []driver.Value {
+		return historyLinksRow(10, map[int]driver.Value{0: "file-" + id, 4: int64(0), 5: historyLinksAt, 7: id})
+	}},
+	{"crates", " FROM crates WHERE", func(id string) []driver.Value {
+		return historyLinksRow(9, map[int]driver.Value{0: id, 1: id, 2: nil, 3: nil, 4: "open", 6: historyLinksAt, 7: nil, 8: nil})
+	}},
+	{"declared lists", " FROM crate_requirements ", func(id string) []driver.Value { return []driver.Value{id, "req"} }},
+	{"members", "SELECT crate_id,id,state FROM tasks ", func(id string) []driver.Value { return []driver.Value{id, "member-" + id, "merged"} }},
+	{"briefings", " FROM crate_briefings ", func(id string) []driver.Value { return []driver.Value{id, "Headline", historyLinksAt} }},
+	{"anchors", " FROM tasks t WHERE t.workspace_id=? AND EXISTS ", func(id string) []driver.Value {
+		zero := int64(0)
+		return historyLinksRow(48, map[int]driver.Value{0: id, 1: "demo", 9: zero, 10: zero, 11: zero, 12: zero, 17: zero, 24: "queued", 28: zero, 30: historyLinksAt, 36: nil, 41: zero, 42: zero, 43: zero, 46: zero})
+	}},
+	{"closes", " FROM pull_request_closes ", func(id string) []driver.Value { return []driver.Value{id, []byte(`{}`)} }},
+	{"dependencies", " FROM task_dependencies e JOIN tasks d ", func(id string) []driver.Value {
+		return []driver.Value{id, "blocker", "", "queued", int64(0), ""}
+	}},
+	{"children", "SELECT parent_task_id,id,title,state,", func(id string) []driver.Value {
+		return []driver.Value{id, "child-" + id, "", "queued", int64(1), "SUB-1"}
+	}},
+	{"lifecycles", " FROM github_lifecycles ", func(id string) []driver.Value {
+		zero := int64(0)
+		return historyLinksRow(19, map[int]driver.Value{0: id, 2: zero, 4: zero, 5: zero, 10: zero, 11: zero, 12: zero, 17: historyLinksAt, 18: historyLinksAt})
+	}},
+	{"links", " FROM task_context_proposals ", func(id string) []driver.Value {
+		return historyLinksRow(14, map[int]driver.Value{0: "demo", 1: id, 2: "requirement", 3: "req-" + id, 5: "confirmed", 8: int64(1), 9: int64(0), 12: historyLinksAt, 13: historyLinksAt})
+	}},
+	{"requirements", " FROM requirements ", func(id string) []driver.Value {
+		return historyLinksRow(13, map[int]driver.Value{0: "demo", 1: "req-" + id, 4: int64(1), 5: int64(0), 6: nil, 10: []byte(`[]`), 11: historyLinksAt, 12: historyLinksAt})
+	}},
+	{"sessions", "FROM planning_sessions ", func(id string) []driver.Value {
+		return historyLinksRow(22, map[int]driver.Value{0: "demo", 1: "session-" + id, 3: "finalized", 8: id, 14: int64(0), 15: int64(0), 17: []byte(`{}`), 18: nil, 19: historyLinksAt, 20: historyLinksAt, 21: nil})
+	}},
+	{"events", " FROM events_columnstore ", func(string) []driver.Value {
+		return historyLinksRow(8, map[int]driver.Value{0: int64(1), 3: "task.created", 6: []byte(`{}`), 7: historyLinksAt})
+	}},
+	{"approved plan", " FROM task_specs ", func(id string) []driver.Value {
+		return historyLinksRow(14, map[int]driver.Value{0: id, 1: int64(1), 3: int64(0), 4: []byte(`[]`), 5: []byte(`[]`), 6: int64(1), 7: historyLinksAt, 8: historyLinksAt, 11: nil, 13: nil})
+	}},
+	{"legacy gate", " FROM legacy_spec_gate_versions ", func(string) []driver.Value { return []driver.Value{int64(0)} }},
+}
+
+func historyLinksName(query string) historyLinksStatement {
+	for _, statement := range historyLinksStatements {
+		if strings.Contains(query, statement.part) {
+			return statement
+		}
+	}
+	return historyLinksStatement{name: "unknown"}
+}
+
+// historyLinksConnector answers those statements with no server: the count, and
+// that many rows for each statement of a page. badScan makes the last row of
+// the named statement fail its scan, and failed ends its iteration with an
+// error after every row.
+func historyLinksConnector(count int, badScan, failed string) *monitorPageConnector {
+	return &monitorPageConnector{
+		answer: func(query string) ([]string, [][]driver.Value, error) {
+			statement := historyLinksName(query)
+			var rows [][]driver.Value
+			switch {
+			case statement.name == "count":
+				rows = [][]driver.Value{{int64(count)}}
+			case statement.name == "artifact key" || strings.Contains(query, "LIMIT 1") || statement.name == "legacy gate":
+				rows = [][]driver.Value{statement.row("row-001")}
+			case statement.row != nil:
+				for n := 1; n <= count; n++ {
+					rows = append(rows, statement.row(fmt.Sprintf("row-%03d", n)))
+				}
+			}
+			if len(rows) == 0 {
+				return []string{"none"}, nil, nil
+			}
+			if statement.name == badScan {
+				// No scan target accepts this value.
+				for column := range rows[len(rows)-1] {
+					rows[len(rows)-1][column] = struct{}{}
+				}
+			}
+			return make([]string, len(rows[0])), rows, nil
+		},
+		iteration: func(query string) error {
+			if historyLinksName(query).name == failed {
+				return injectedDriverError
+			}
+			return nil
+		},
+	}
+}
+
+// historyLinksReads calls each page read and each read that a page joins, and
+// states the tail of every statement it sends, from its FROM clause on. An
+// empty tail is a relation statement that the unpaged task reads share. label
+// names the statement here.
+var historyLinksReads = []struct {
+	label string
+	want  []monitorPageStatement
+	read  func(context.Context, *Store) (rows, total int, err error)
+}{
+	{"ListArtifactPage", []monitorPageStatement{
+		{label: "artifact key", query: "FROM artifacts WHERE workspace_id=? ORDER BY created_at DESC,id DESC LIMIT 1", args: []any{"demo"}},
+		{label: "count", query: "FROM artifacts a LEFT JOIN artifact_links l ON l.workspace_id=a.workspace_id AND l.artifact_id=a.id AND l.artifact_id=BINARY a.id WHERE a.workspace_id=? AND (a.created_at<? OR (a.created_at=? AND a.id<=?))", args: []any{"demo", historyLinksAt, historyLinksAt, "newest"}},
+		{label: "artifacts", query: "FROM artifacts a LEFT JOIN artifact_links l ON l.workspace_id=a.workspace_id AND l.artifact_id=a.id AND l.artifact_id=BINARY a.id WHERE a.workspace_id=? AND (a.created_at<? OR (a.created_at=? AND a.id<=?)) ORDER BY a.created_at,a.id,l.role,COALESCE(l.task_id,''),COALESCE(l.requirement_id,''),COALESCE(l.planning_session_id,'') LIMIT ? OFFSET ?", args: []any{"demo", historyLinksAt, historyLinksAt, "newest", 2, 3}},
+	}, func(ctx context.Context, s *Store) (int, int, error) {
+		rows, total, err := s.ListArtifactPage(ctx, corpusWindowPage)
+		return corpusWindowLength(rows), total, err
+	}},
+	{"ListCrateWithBriefingsPage", []monitorPageStatement{
+		{label: "count", query: "FROM crates WHERE workspace_id=? AND (?='' OR state=?)", args: []any{"demo", "open", "open"}},
+		{label: "crates", query: "FROM crates WHERE workspace_id=? AND (?='' OR state=?) ORDER BY target_date IS NULL,target_date,BINARY name,BINARY id LIMIT ? OFFSET ?", args: []any{"demo", "open", "open", 2, 3}},
+		{label: "declared lists", query: "FROM crate_requirements WHERE workspace_id=? AND crate_id IN (?,?,?,?) ORDER BY crate_id,requirement_id", args: []any{"demo", "row-001", "row-002", "row-001", "row-001"}},
+		{label: "members", query: "FROM tasks WHERE workspace_id=? AND crate_id IN (?,?,?,?)", args: []any{"demo", "row-001", "row-002", "row-001", "row-001"}},
+		{label: "briefings", query: "FROM crate_briefings WHERE workspace_id=? AND crate_id IN (?,?,?,?)", args: []any{"demo", "row-001", "row-002", "row-001", "row-001"}},
+	}, func(ctx context.Context, s *Store) (int, int, error) {
+		rows, total, err := s.ListCrateWithBriefingsPage(ctx, store.CrateListQuery{State: store.CrateOpen}, corpusWindowPage)
+		return corpusWindowLength(rows), total, err
+	}},
+	{"ListBlueprintPage", []monitorPageStatement{
+		{label: "count", query: "FROM tasks t WHERE t.workspace_id=? AND EXISTS (SELECT 1 FROM tasks child WHERE child.workspace_id=t.workspace_id AND child.parent_task_id=t.id)", args: []any{"demo"}},
+		{label: "anchors", query: "FROM tasks t WHERE t.workspace_id=? AND EXISTS (SELECT 1 FROM tasks child WHERE child.workspace_id=t.workspace_id AND child.parent_task_id=t.id) ORDER BY t.created_at DESC,t.id LIMIT ? OFFSET ?", args: []any{"demo", 2, 3}},
+		{label: "closes", args: []any{"demo", "row-001", "row-002", "row-001", "row-001"}},
+		{label: "dependencies", args: []any{"demo", "row-001", "row-002", "row-001", "row-001"}},
+		{label: "children", query: "FROM tasks WHERE workspace_id=? AND parent_task_id IN (?,?,?,?) ORDER BY parent_task_id,origin_spec_version,origin_sub_id,id", args: []any{"demo", "row-001", "row-002", "row-001", "row-001"}},
+		{label: "lifecycles", args: []any{"demo", "row-001", "row-002", "row-001", "row-001"}},
+	}, func(ctx context.Context, s *Store) (int, int, error) {
+		rows, total, err := s.ListBlueprintPage(ctx, corpusWindowPage)
+		return corpusWindowLength(rows), total, err
+	}},
+	{"ListBlueprintLinks", []monitorPageStatement{
+		{label: "links", query: "FROM task_context_proposals WHERE workspace_id=? AND target_kind=? AND task_id IN (?,?,?,?) ORDER BY target_id,task_id,target_kind", args: []any{"demo", "requirement", "row-001", "row-002", "row-001", "row-001"}},
+	}, func(ctx context.Context, s *Store) (int, int, error) {
+		rows, err := s.ListBlueprintLinks(ctx, []string{"row-002", "", "row-001", "row-002"})
+		return corpusWindowLength(rows), len(rows), err
+	}},
+	{"ListBlueprintRequirements", []monitorPageStatement{
+		{label: "requirements", query: "FROM requirements WHERE workspace_id=? AND archived_at IS NULL AND id IN (?,?,?,?) ORDER BY id", args: []any{"demo", "req-row-001", "req-row-002", "req-row-001", "req-row-001"}},
+	}, func(ctx context.Context, s *Store) (int, int, error) {
+		rows, err := s.ListBlueprintRequirements(ctx, []string{"req-row-002", "req-row-001", "req-row-002"})
+		return corpusWindowLength(rows), len(rows), err
+	}},
+	{"ListBlueprintSessions", []monitorPageStatement{
+		{label: "sessions", query: "FROM planning_sessions WHERE workspace_id=? AND produced_task_id IN (?,?,?,?) ORDER BY updated_at DESC,id", args: []any{"demo", "row-001", "row-002", "row-001", "row-001"}},
+	}, func(ctx context.Context, s *Store) (int, int, error) {
+		rows, err := s.ListBlueprintSessions(ctx, []string{"row-002", "row-001", "row-002"})
+		return corpusWindowLength(rows), len(rows), err
+	}},
+}
+
+// historyLinksBlueprints serves GET /v1/blueprints from st through the real
+// route and returns the task IDs of the page and its total. The shared operator
+// token stands in for a signed-in operator, so the request reads the database
+// only for the list.
+func historyLinksBlueprints(t *testing.T, st store.Store, workspace, page string) ([]string, string) {
+	t.Helper()
+	server := httpapi.NewServer(st)
+	server.Credentials, server.Memberships = nil, nil
+	server.BearerToken, server.Workspace = "operator-token", workspace
+	request := httptest.NewRequest(http.MethodGet, "/v1/blueprints?workspace_id="+workspace+"&"+page, nil)
+	request.Header.Set("Authorization", "Bearer operator-token")
+	response := httptest.NewRecorder()
+	server.Handler().ServeHTTP(response, request)
+	var views []struct {
+		Task struct {
+			ID string `json:"id"`
+		} `json:"task"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &views); response.Code != http.StatusOK || err != nil {
+		t.Fatalf("%s: status %d, body %.300q, err %v", page, response.Code, response.Body, err)
+	}
+	ids := make([]string, len(views))
+	for i, view := range views {
+		ids[i] = view.Task.ID
+	}
+	return ids, response.Header().Get("X-Conveyor-Total")
+}
+
+// requireHistoryLinksBudget checks the statements of one page of count
+// blueprints: a page never reads every task, link, requirement, artifact, or
+// session. Every blueprint has an approved plan, and at least one has a
+// confirmed link. The owned artifacts take one statement per 100 blueprints.
+func requireHistoryLinksBudget(t *testing.T, queries []string, count int) {
+	t.Helper()
+	want := map[string]int{
+		"count": 1, "anchors": 1, "closes": 1, "dependencies": 1, "children": 1, "lifecycles": 1,
+		"links": 1, "requirements": 1, "sessions": 1, "owned artifacts": (count + 99) / 100,
+		"events": count, "approved plan": count, "legacy gate": count,
+	}
+	got := map[string]int{}
+	for _, query := range queries {
+		got[historyLinksName(query).name]++
+		if !strings.Contains(query, "workspace_id=?") {
+			t.Fatalf("page of %d: statement %q has no workspace filter", count, query)
+		}
+	}
+	if total := map[int]int{1: 13, 100: 310, 200: 611}[count]; len(queries) != total || !maps.Equal(got, want) {
+		t.Fatalf("page of %d: %d statements %v, want %d %v", count, len(queries), got, total, want)
+	}
+}
+
+// TestSingleStoreHistoryLinksStatements pins the statements of the artifact,
+// crate, and blueprint pages and of the reads that a page joins. A count or a
+// bounded select filters on the caller's workspace, and every joined read
+// selects by the page's IDs (DEC-197 rule 5; component-persistence).
+func TestSingleStoreHistoryLinksStatements(t *testing.T) {
+	for _, read := range historyLinksReads {
+		t.Run(read.label, func(t *testing.T) {
+			connector := historyLinksConnector(2, "", "")
+			st, ctx := monitorPageStore(t, connector)
+			rows, total, err := read.read(ctx, st)
+			if err != nil || rows != 2 || total != 2 {
+				t.Fatalf("rows %d of %d, err %v, want 2 of 2", rows, total, err)
+			}
+			statements := connector.recorded()
+			if len(statements) != len(read.want) {
+				t.Fatalf("statements %+v, want %d", statements, len(read.want))
+			}
+			for i, want := range read.want {
+				got := statements[i]
+				if got.label != read.label || historyLinksName(got.query).name != want.label || !strings.HasSuffix(got.query, want.query) || !reflect.DeepEqual(got.args, want.args) {
+					t.Fatalf("statement %d\n%+v\nwant\n%+v", i, got, want)
+				}
+			}
+		})
+	}
+	t.Run("nothing selected", func(t *testing.T) {
+		connector := historyLinksConnector(0, "", "")
+		st, ctx := monitorPageStore(t, connector)
+		links, linksErr := st.ListBlueprintLinks(ctx, []string{""})
+		requirements, requirementsErr := st.ListBlueprintRequirements(ctx, nil)
+		sessions, sessionsErr := st.ListBlueprintSessions(ctx, nil)
+		if err := errors.Join(linksErr, requirementsErr, sessionsErr); err != nil || links == nil || requirements == nil || sessions == nil || len(connector.recorded()) != 0 {
+			t.Fatalf("links %v, requirements %v, sessions %v, statements %v, err %v", links, requirements, sessions, connector.recorded(), err)
+		}
+		// A page past the end sends its count and its select, and joins nothing.
+		crates, _, cratesErr := st.ListCrateWithBriefingsPage(ctx, store.CrateListQuery{}, corpusWindowPage)
+		blueprints, _, blueprintsErr := st.ListBlueprintPage(ctx, corpusWindowPage)
+		if err := errors.Join(cratesErr, blueprintsErr); err != nil || crates == nil || blueprints == nil || len(crates)+len(blueprints) != 0 || len(connector.recorded()) != 4 {
+			t.Fatalf("crates %v, blueprints %v, statements %+v, err %v", crates, blueprints, connector.recorded(), err)
+		}
+	})
+	t.Run("artifacts of an empty workspace", func(t *testing.T) {
+		st, ctx := monitorPageStore(t, &monitorPageConnector{answer: func(string) ([]string, [][]driver.Value, error) { return []string{"created_at", "id"}, nil, nil }})
+		rows, total, err := st.ListArtifactPage(ctx, corpusWindowPage)
+		if err != nil || rows == nil || len(rows) != 0 || total != 0 {
+			t.Fatalf("rows %v of %d, err %v, want an empty page", rows, total, err)
+		}
+	})
+	t.Run("more IDs than one statement binds", func(t *testing.T) {
+		previous := hydrationChunk
+		hydrationChunk = 1
+		t.Cleanup(func() { hydrationChunk = previous })
+		connector := historyLinksConnector(1, "", "")
+		st, ctx := monitorPageStore(t, connector)
+		rows, err := st.ListBlueprintRequirements(ctx, []string{"req-b", "req-a"})
+		statements := connector.recorded()
+		if err != nil || len(rows) != 2 || len(statements) != 2 || !reflect.DeepEqual(statements[0].args, []any{"demo", "req-a"}) || !reflect.DeepEqual(statements[1].args, []any{"demo", "req-b"}) {
+			t.Fatalf("rows %+v, statements %+v, err %v", rows, statements, err)
+		}
+	})
+	for _, count := range []int{1, 100, 200} {
+		t.Run(fmt.Sprintf("budget of %d blueprints", count), func(t *testing.T) {
+			connector := historyLinksConnector(count, "", "")
+			st, _ := monitorPageStore(t, connector)
+			ids, total := historyLinksBlueprints(t, st, "demo", "limit=200")
+			if len(ids) != count || total != strconv.Itoa(count) {
+				t.Fatalf("%d blueprints of %s, want %d", len(ids), total, count)
+			}
+			queries := []string{}
+			for _, statement := range connector.recorded() {
+				queries = append(queries, statement.query)
+				if !slices.Contains(statement.args, any("demo")) {
+					t.Fatalf("statement %+v binds no workspace", statement)
+				}
+			}
+			requireHistoryLinksBudget(t, queries, count)
+		})
+	}
+}
+
+// TestSingleStoreHistoryLinksFailures proves that a row that fails its scan
+// after a good one, and an iteration that ends in an error after every row,
+// each return no row and no count, for every statement of a page read.
+func TestSingleStoreHistoryLinksFailures(t *testing.T) {
+	captureLog(t)
+	for _, read := range historyLinksReads {
+		for _, statement := range read.want {
+			connectors := map[string]*monitorPageConnector{"scan": historyLinksConnector(2, statement.label, "")}
+			if statement.label != "count" && statement.label != "artifact key" {
+				connectors["iteration"] = historyLinksConnector(2, "", statement.label)
+			}
+			for name, connector := range connectors {
+				t.Run(read.label+"/"+statement.label+"/"+name, func(t *testing.T) {
+					// The same read of two good rows is the control.
+					st, ctx := monitorPageStore(t, historyLinksConnector(2, "", ""))
+					if rows, total, err := read.read(ctx, st); err != nil || rows != 2 || total != 2 {
+						t.Fatalf("control: rows %d of %d, err %v", rows, total, err)
+					}
+					st, ctx = monitorPageStore(t, connector)
+					rows, total, err := read.read(ctx, st)
+					if err == nil || rows != -1 || total != 0 {
+						t.Fatalf("rows %d of %d, err %v, want an error with no row and no count", rows, total, err)
+					}
+				})
+			}
+		}
+	}
+}
+
+// TestSingleStoreHistoryLinksIntegration records the statements that
+// SingleStore runs for one page of artifacts, of crates, and of blueprints. No
+// statement but a count reads past the page, and the blueprint route reads the
+// tasks, links, requirements, artifacts, and sessions of its page only.
+func TestSingleStoreHistoryLinksIntegration(t *testing.T) {
+	st := integrationStore(t)
+	connector, err := mysql.NewConnector(sharedDatabase.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const home, anchors = "history-links", 201
+	newest := storetest.SeedHistoryLinks(t, st, home, anchors)
+	oldest := strings.TrimSuffix(newest, "201") + "001"
+	recorder := &selectedBytesRecorder{needles: [][]byte{[]byte(oldest), []byte(strings.Replace(newest, "-anchor-201", "-leaf-001", 1)), []byte(strings.Replace(newest, "-anchor-201", "-away-", 1))}}
+	db := sql.OpenDB(recordingConnector{Connector: connector, recorder: recorder})
+	t.Cleanup(func() { _ = db.Close() })
+	recorded := &Store{db: db, log: s2log.New(db)}
+	ctx := storetest.HistoryLinksScope(t, home)
+
+	page := store.PageQuery{Limit: 2, Offset: 1}
+	for _, read := range []struct {
+		label      string
+		total      int
+		statements []string
+		returned   int // the rows of the count, the page, and its joined reads
+		read       func() (rows, total int, err error)
+	}{
+		{"artifacts", 4, []string{"artifact key", "count", "artifacts"}, 1 + 1 + 2, func() (int, int, error) {
+			rows, total, err := recorded.ListArtifactPage(ctx, page)
+			return len(rows), total, err
+		}},
+		{"crates", 3, []string{"count", "crates", "declared lists", "members", "briefings"}, 1 + 2 + 2 + 0 + 2, func() (int, int, error) {
+			rows, total, err := recorded.ListCrateWithBriefingsPage(ctx, store.CrateListQuery{State: store.CrateOpen}, page)
+			return len(rows), total, err
+		}},
+		{"blueprints", anchors, []string{"count", "anchors", "closes", "dependencies", "children", "lifecycles"}, 1 + 2 + 0 + 0 + 2 + 0, func() (int, int, error) {
+			rows, total, err := recorded.ListBlueprintPage(ctx, page)
+			return len(rows), total, err
+		}},
+	} {
+		recorder.start()
+		rows, total, err := read.read()
+		returned, _ := recorder.totals()
+		queries, _ := recorder.stop()
+		if err != nil || rows != page.Limit || total != read.total || returned != read.returned {
+			t.Fatalf("%s: rows %d of %d with %d returned, err %v, want %d of %d with %d", read.label, rows, total, returned, err, page.Limit, read.total, read.returned)
+		}
+		names := []string{}
+		for _, query := range queries {
+			names = append(names, historyLinksName(query).name)
+			if !strings.Contains(query, "workspace_id=?") {
+				t.Fatalf("%s: statement %q has no workspace filter", read.label, query)
+			}
+		}
+		if !slices.Equal(names, read.statements) {
+			t.Fatalf("%s: statements %v, want %v", read.label, names, read.statements)
+		}
+	}
+
+	for _, count := range []int{1, 100, 200} {
+		recorder.start()
+		ids, total := historyLinksBlueprints(t, recorded, home, fmt.Sprintf("limit=%d", count))
+		queries, hits := recorder.stop()
+		if len(ids) != count || ids[0] != newest || total != strconv.Itoa(anchors) {
+			t.Fatalf("%d blueprints of %s, want %d of %d from %s", len(ids), total, count, anchors, newest)
+		}
+		// The oldest blueprint, a task with no child, and the second workspace
+		// hold a link, a file, and a session each.
+		if len(hits) != 0 {
+			t.Fatalf("page of %d returned rows outside it from %v", count, hits)
+		}
+		requireHistoryLinksBudget(t, queries, count)
+	}
+	// The recorder sees the oldest blueprint on the last page.
+	recorder.start()
+	ids, _ := historyLinksBlueprints(t, recorded, home, "limit=200&offset=200")
+	if _, hits := recorder.stop(); !slices.Equal(ids, []string{oldest}) || len(hits) != 1 {
+		t.Fatalf("last page %v with marked rows from %v, want %s", ids, hits, oldest)
 	}
 }

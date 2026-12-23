@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"maps"
 	"net/http"
@@ -1637,4 +1638,112 @@ func TestCrateRoutesRetryable(t *testing.T) {
 			}
 		})
 	}
+}
+
+// historyCrateGet reads GET /v1/crates as the token's owner.
+func (f *crateFixture) historyCrateGet(token, query string) *httptest.ResponseRecorder {
+	request := httptest.NewRequest(http.MethodGet, "/v1/crates?workspace_id=alpha&"+query, nil)
+	if token != "" {
+		request.Header.Set("Authorization", "Bearer "+token)
+	}
+	response := httptest.NewRecorder()
+	f.handler.ServeHTTP(response, request)
+	return response
+}
+
+// TestCrateHistoryPage: GET /v1/crates serves the crates of one state a page at
+// a time, and its total counts that state only. The crate service answers first,
+// then the state, then the page, and a refused request reads no crate (DEC-197
+// rule 5; component-http-api).
+func TestCrateHistoryPage(t *testing.T) {
+	f := newCrateFixture(t)
+	backend := f.store.(crateBackend)
+	spy := &crateListSpyStore{crateBackend: backend}
+	f.server.Store = spy
+	open, closed, all := []string{}, []string{}, []string{}
+	for n := 1; n <= 104; n++ {
+		date := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC).AddDate(0, 0, n).Format(time.DateOnly)
+		crate, err := backend.CreateCrate(f.ctx, store.CrateInput{Name: fmt.Sprintf("Crate %03d", n), TargetDate: &date})
+		if err != nil {
+			t.Fatal(err)
+		}
+		all = append(all, crate.ID)
+		if n%50 != 1 {
+			open = append(open, crate.ID)
+			continue
+		}
+		state := store.CrateClosed
+		if _, err = backend.UpdateCrate(f.ctx, crate.ID, store.CratePatch{State: &state}); err != nil {
+			t.Fatal(err)
+		}
+		closed = append(closed, crate.ID)
+	}
+	if len(open) != 101 || len(closed) != 3 {
+		t.Fatalf("fixture holds %d open and %d closed crates, want 101 and 3", len(open), len(closed))
+	}
+	for _, page := range []struct {
+		query  string
+		want   []string
+		paging []string
+		state  store.CrateState
+	}{
+		{"", open[:100], []string{"101", "100", "0"}, store.CrateOpen},
+		{"state=open&limit=200", open, []string{"101", "200", "0"}, store.CrateOpen},
+		{"limit=100&offset=100", open[100:], []string{"101", "100", "100"}, store.CrateOpen},
+		{"limit=100&offset=101", nil, []string{"101", "100", "101"}, store.CrateOpen},
+		{"state=closed", closed, []string{"3", "100", "0"}, store.CrateClosed},
+		{"state=all", all[:100], []string{"104", "100", "0"}, ""},
+		{"state=all&limit=200", all, []string{"104", "200", "0"}, ""},
+	} {
+		spy.listCalls, spy.listedWithBriefing = 0, nil
+		response := f.historyCrateGet(f.viewer, page.query)
+		var rows []store.CrateListRow
+		if err := json.Unmarshal(response.Body.Bytes(), &rows); response.Code != http.StatusOK || err != nil || rows == nil {
+			t.Fatalf("%q: status %d, body %.200q, err %v", page.query, response.Code, response.Body, err)
+		}
+		ids := make([]string, len(rows))
+		for i, row := range rows {
+			ids[i] = row.ID
+		}
+		if len(ids) != len(page.want) || !slices.Equal(ids, append([]string{}, page.want...)) {
+			t.Fatalf("%q: %d rows %v, want %d rows %v", page.query, len(ids), ids, len(page.want), page.want)
+		}
+		header := response.Result().Header
+		if got := []string{header.Get("X-Conveyor-Total"), header.Get("X-Conveyor-Limit"), header.Get("X-Conveyor-Offset")}; !slices.Equal(got, page.paging) {
+			t.Fatalf("%q: paging %v, want %v", page.query, got, page.paging)
+		}
+		if spy.listCalls != 1 || spy.listedWithBriefing[0].State != page.state {
+			t.Fatalf("%q: %d list reads of %+v, want one of state %q", page.query, spy.listCalls, spy.listedWithBriefing, page.state)
+		}
+	}
+
+	// The same spy saw one read for each admitted request above.
+	spy.listCalls = 0
+	const badState = `{"error":"invalid_crate","field":"state","message":"state must be open, closed, or all"}` + "\n"
+	refused := func(body string) corpusArrayPageAnswer {
+		return corpusArrayPageAnswer{status: http.StatusBadRequest, body: body}
+	}
+	for _, refusal := range []struct {
+		name, token, query string
+		want               corpusArrayPageAnswer
+	}{
+		{"no credential before the page", "", "limit=0", corpusArrayPageAnswer{status: http.StatusUnauthorized, body: "unauthorized\n"}},
+		{"state before the page", f.viewer, "state=gone&limit=0", refused(badState)},
+		{"limit=0", f.viewer, "limit=0", refused("limit must be between 1 and 200\n")},
+		{"limit=201", f.viewer, "state=closed&limit=201", refused("limit must be between 1 and 200\n")},
+		{"limit twice", f.viewer, "limit=1&limit=1", refused("limit must be supplied once\n")},
+		{"offset alone", f.viewer, "offset=1", refused("offset requires limit\n")},
+		{"offset=-1", f.viewer, "limit=1&offset=-1", refused("offset must be between 0 and 2147483647\n")},
+	} {
+		requireCorpusPageAnswer(t, refusal.name, f.historyCrateGet(refusal.token, refusal.query), nil, refusal.want)
+	}
+	if spy.listCalls != 0 {
+		t.Fatalf("refused requests read the list %d times", spy.listCalls)
+	}
+	// A store with no crate service answers before the state and the page.
+	f.server.Store = struct{ store.Store }{f.store}
+	requireCorpusPageAnswer(t, "no crate service", f.historyCrateGet(f.viewer, "state=gone&limit=0"), nil,
+		corpusArrayPageAnswer{status: http.StatusNotImplemented, body: "crates are not available on this store\n"})
+	requireCorpusPageAnswer(t, "no crate", newCrateFixture(t).historyCrateGet(f.viewer, ""), nil,
+		corpusArrayPageAnswer{status: http.StatusOK, body: "[]\n", paging: []string{"0", "100", "0"}})
 }
