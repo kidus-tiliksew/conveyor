@@ -24,7 +24,7 @@ import { type ReactNode, useCallback, useEffect, useId, useMemo, useRef, useStat
 import { fetchTaskMap } from '../../../lib/api'
 import { errorMessage } from '../../../lib/errors'
 import { sameWorkspacePlaceholder } from '../../../lib/query-keys'
-import type { RequirementInsightTab } from '../../../lib/types'
+import type { RequirementInsightTab, TaskMapLegendGroupId } from '../../../lib/types'
 import { cn, relativeTime } from '../../../lib/utils'
 import { useWorkspace, useWorkspaceSelection } from '../../app-shell'
 import { InsightPanel } from '../../insights/insight-panel'
@@ -37,13 +37,13 @@ import { docCards } from './doc-map'
 import { buildDocIndex, type DocIndex, type Grouping } from './docs'
 import {
   buildModel,
+  completeTaskMap,
   DONE,
+  EMPTY_TASK_MAP,
   type GraphStatus,
   type GraphTask,
   labelOf,
-  type StatusGroup,
   statusGroupOf,
-  statusGroups,
   statusIcon,
   statusMeta,
   statusOrder,
@@ -102,14 +102,18 @@ function BoardMapView() {
   // change shows the first-load state, never the previous workspace's map.
   const { data, isLoading, error, errorUpdatedAt, isFetching, refetch } = useQuery({
     queryKey: ['task-map', workspace, repo, showDone],
-    queryFn: ({ signal }) =>
-      fetchTaskMap(workspace, { repositories: repo ? [repo] : [], includeFinished: showDone }, signal),
+    // An incomplete answer is a failed read, so it never replaces the last
+    // complete map.
+    queryFn: async ({ signal }) =>
+      completeTaskMap(
+        await fetchTaskMap(workspace, { repositories: repo ? [repo] : [], includeFinished: showDone }, signal),
+      ),
     enabled: Boolean(workspace),
     // No interval: the workspace change stream refreshes the map after each
     // task change (component-web-dashboard, Workspace change stream).
     placeholderData: sameWorkspacePlaceholder(workspace),
   })
-  const model = useMemo(() => buildModel(data?.tasks ?? []), [data])
+  const model = useMemo(() => buildModel(data ?? EMPTY_TASK_MAP), [data])
   // The failure a dismissed refresh notice named; a later failure shows again.
   const [dismissedFailure, setDismissedFailure] = useState(0)
 
@@ -268,6 +272,7 @@ function BoardMapView() {
           data: {
             doc: { ...doc, kind: docIndex.kind },
             stats: docIndex.stats.get(scope) ?? { total: 0, merged: 0, open: 0, byStatus: {} },
+            statusLabels: model.statusLabels,
             emphasis: active === scene.hub ? 'focus' : chain && !chain.has(scene.hub) ? 'dim' : 'normal',
             vertical: true,
           },
@@ -398,7 +403,7 @@ function BoardMapView() {
 
   // The legend's five states, each with the stated labels it gathers.
   const groups = useMemo(() => {
-    const result = new Map<StatusGroup, { count: number; labels: Set<string> }>()
+    const result = new Map<TaskMapLegendGroupId, { count: number; labels: Set<string> }>()
     for (const id of counted) {
       const task = model.tasks.get(id)
       if (!task) continue
@@ -563,7 +568,7 @@ function BoardMapView() {
               </div>
               {counts.length > 0 && (
                 <div className="flex shrink-0 items-center gap-0.5 md:gap-1">
-                  {statusGroups.map((group) => {
+                  {model.legendGroups.map((group) => {
                     const entry = groups.get(group.id)
                     if (!entry) return null
                     const Icon = group.id === 'needs_you' ? statusIcon.needs_you : statusIcon[group.status]

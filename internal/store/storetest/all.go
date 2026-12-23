@@ -149,7 +149,8 @@ type Fixture struct {
 	// import internal/httpapi, because httpapi tests import storetest, so
 	// each conformance entry point constructs it
 	// (component-verification-strategy; component-lineage). The
-	// dependency-removal case requires it and never skips.
+	// dependency-removal case requires it and never skips. The TaskMap suite
+	// reads GET /v1/task-map through the same handler and requires it too.
 	LineageHTTP func(t *testing.T) http.Handler
 	// VerificationClaimReads observes the tasks whose verification rows
 	// ReconcileVerificationClaims reads in Workspace and returns a reader of
@@ -352,7 +353,7 @@ func RunAll(t *testing.T, factory Factory) {
 	run("TaskStartOver", func(t *testing.T) { runTaskStartOver(t, factory) })
 	run("MutationOutcomes", func(t *testing.T) { runMutationOutcomes(t, factory) })
 	run("StartOverSubscriptions", func(t *testing.T) { runStartOverSubscriptions(t, factory) })
-	run("TaskMap", func(t *testing.T) { RunTaskMapConformance(t, factory.fresh(t, nil)) })
+	run("TaskMap", func(t *testing.T) { RunTaskMapConformance(t, factory.fresh(t, taskMapRepos())) })
 	run("TaskUpdatedRange", func(t *testing.T) { RunTaskUpdatedRangeConformance(t, factory.fresh(t, nil)) })
 	run("ActivityValidation", func(t *testing.T) { RunActivityValidationConformance(t, factory.fresh(t, nil)) })
 	run("DocumentationGate", func(t *testing.T) { runDocumentationGate(t, factory.fresh(t, nil)) })

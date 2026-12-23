@@ -27,10 +27,11 @@ const taskMapColumns = `t.supersedes, t.superseded_by, t.intake_operator_directi
 	t.polish_pending, t.polish_fast_close_active, t.polish_fallback_delta, t.polish_baseline_sha, t.polish_head_sha, t.polish_round, t.polish_cited_paths`
 
 // ListTaskMap reads the workspace task map in four set-based queries: task
-// rows, assignees, dependency edges, and active requirement attachments with
-// their titles (component-persistence). Every open workspace task is loaded,
-// because the next-action dependency view needs dependents outside the
-// repository selection; finished rows load only when the scope selects them.
+// rows, assignees, dependency edges with their targets' heads, and active
+// requirement attachments with their titles (component-persistence). Every
+// open workspace task is loaded, because the next-action dependency view
+// needs dependents outside the repository selection; finished rows load only
+// when the scope selects them.
 func (s *Store) ListTaskMap(ctx context.Context, query store.TaskMapQuery) (store.TaskMap, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ListTaskMap")
 	workspaceID := workspace(ctx)
@@ -67,24 +68,11 @@ ORDER BY t.id`, workspaceID, query.IncludeFinished, repositories)
 			return store.TaskMap{}, err
 		}
 	}
-	edges := map[string][]string{}
+	var edges map[string][]string
+	var targets map[string]store.TaskHead
 	if len(ids) > 0 {
-		edgeRows, err := s.boundary.Query(ctx, `SELECT task_id, depends_on_task_id FROM task_dependencies
-WHERE workspace_id=$1 AND task_id=ANY($2::text[])
-ORDER BY task_id, depends_on_task_id`, workspaceID, ids)
-		if err != nil {
-			return store.TaskMap{}, err
-		}
-		for edgeRows.Next() {
-			var taskID, dependencyID string
-			if err = edgeRows.Scan(&taskID, &dependencyID); err != nil {
-				edgeRows.Close()
-				return store.TaskMap{}, err
-			}
-			edges[taskID] = append(edges[taskID], dependencyID)
-		}
-		edgeRows.Close()
-		if err = edgeRows.Err(); err != nil {
+		edgeRows, queryErr := s.boundary.Query(ctx, taskMapEdgesSQL, workspaceID, ids)
+		if edges, targets, err = readTaskMapEdges(edgeRows, queryErr); err != nil {
 			return store.TaskMap{}, err
 		}
 	}
@@ -92,7 +80,50 @@ ORDER BY task_id, depends_on_task_id`, workspaceID, ids)
 	if err != nil {
 		return store.TaskMap{}, err
 	}
-	return store.AssembleTaskMap(query, loaded, edges, attachments), nil
+	return store.AssembleTaskMap(query, loaded, edges, targets, attachments)
+}
+
+// taskMapEdgeRows is the part of a result set the edge read uses.
+type taskMapEdgeRows interface {
+	Next() bool
+	Scan(dest ...any) error
+	Err() error
+	Close()
+}
+
+// taskMapEdgesSQL reads each edge with its target's head. The join matches
+// the workspace and the task ID together, so a task of another workspace is
+// never a target. An edge without a target keeps its row with an empty head,
+// and store.AssembleTaskMap decides whether the read can stand without it.
+const taskMapEdgesSQL = `SELECT edge.task_id, edge.depends_on_task_id, target.id, target.title, target.state
+FROM task_dependencies edge
+LEFT JOIN tasks target ON target.workspace_id=edge.workspace_id AND target.id=edge.depends_on_task_id
+WHERE edge.workspace_id=$1 AND edge.task_id=ANY($2::text[])
+ORDER BY edge.task_id, edge.depends_on_task_id`
+
+// readTaskMapEdges folds the edge query's result into each task's dependency
+// IDs and the heads of the dependencies found. Any error returns neither.
+func readTaskMapEdges(rows taskMapEdgeRows, queryErr error) (map[string][]string, map[string]store.TaskHead, error) {
+	if queryErr != nil {
+		return nil, nil, queryErr
+	}
+	defer rows.Close()
+	edges, targets := map[string][]string{}, map[string]store.TaskHead{}
+	for rows.Next() {
+		var taskID, dependencyID string
+		var targetID, title, state *string
+		if err := rows.Scan(&taskID, &dependencyID, &targetID, &title, &state); err != nil {
+			return nil, nil, fmt.Errorf("scan task map edge: %w", err)
+		}
+		edges[taskID] = append(edges[taskID], dependencyID)
+		if targetID != nil && title != nil && state != nil {
+			targets[*targetID] = store.TaskHead{ID: *targetID, Title: *title, State: core.TaskState(*state)}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+	return edges, targets, nil
 }
 
 // listTaskMapAttachments selects, in one query, the latest requirement

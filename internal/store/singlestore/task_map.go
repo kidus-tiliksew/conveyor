@@ -76,9 +76,10 @@ func (s *Store) scanTaskMapRows(ctx context.Context, query string, args ...any) 
 
 // ListTaskMap reads the workspace task map in at most five set-based
 // queries without correlated subqueries: open and scope-selected task rows,
-// the workspace's dependency edges, any finished dependency rows of selected
-// open tasks, the requirement add/remove events with their task states, and
-// the workspace's requirement titles (component-persistence).
+// the workspace's dependency edges with their targets' heads, any finished
+// dependency rows of selected open tasks, the requirement add/remove events
+// with their task states, and the workspace's requirement titles
+// (component-persistence).
 func (s *Store) ListTaskMap(ctx context.Context, query store.TaskMapQuery) (store.TaskMap, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ListTaskMap")
 	ws, err := workspace(ctx)
@@ -104,22 +105,8 @@ ORDER BY t.id`, args...)
 	for _, task := range loaded {
 		loadedByID[task.ID] = true
 	}
-	edgeRows, err := documentRows(ctx, s.db, `SELECT task_id, depends_on_task_id FROM task_dependencies
-WHERE workspace_id=? ORDER BY task_id, depends_on_task_id`, ws)
-	if err != nil {
-		return store.TaskMap{}, err
-	}
-	allEdges := map[string][]string{}
-	for edgeRows.Next() {
-		var taskID, dependencyID string
-		if err = edgeRows.Scan(&taskID, &dependencyID); err != nil {
-			edgeRows.Close()
-			return store.TaskMap{}, err
-		}
-		allEdges[taskID] = append(allEdges[taskID], dependencyID)
-	}
-	err = edgeRows.Err()
-	edgeRows.Close()
+	edgeRows, queryErr := documentRows(ctx, s.db, taskMapEdgesSQL, ws)
+	allEdges, targets, err := readTaskMapEdges(edgeRows, queryErr)
 	if err != nil {
 		return store.TaskMap{}, err
 	}
@@ -154,7 +141,56 @@ WHERE t.workspace_id=? AND t.id IN (`+taskMapMarks(len(missing))+`) ORDER BY t.i
 	if err != nil {
 		return store.TaskMap{}, err
 	}
-	return store.AssembleTaskMap(query, loaded, edges, attachments), nil
+	return store.AssembleTaskMap(query, loaded, edges, targets, attachments)
+}
+
+// taskMapEdgeRows is the part of a result set the edge read uses.
+type taskMapEdgeRows interface {
+	Next() bool
+	Scan(dest ...any) error
+	Err() error
+	Close() error
+}
+
+// taskMapEdgesSQL reads each edge with its target's head. The join matches
+// the workspace and the task ID together, so a task of another workspace is
+// never a target. An edge without a target keeps its row with an empty head,
+// and store.AssembleTaskMap decides whether the read can stand without it.
+const taskMapEdgesSQL = `SELECT edge.task_id, edge.depends_on_task_id, target.id, target.title, target.state
+FROM task_dependencies edge
+LEFT JOIN tasks target ON target.workspace_id=edge.workspace_id AND target.id=edge.depends_on_task_id
+WHERE edge.workspace_id=? ORDER BY edge.task_id, edge.depends_on_task_id`
+
+// readTaskMapEdges folds the edge query's result into each task's dependency
+// IDs and the heads of the dependencies found. Any error returns neither.
+func readTaskMapEdges(rows taskMapEdgeRows, queryErr error) (edges map[string][]string, targets map[string]store.TaskHead, err error) {
+	if queryErr != nil {
+		return nil, nil, queryErr
+	}
+	defer func() {
+		if closeErr := rows.Close(); err == nil && closeErr != nil {
+			err = closeErr
+		}
+		if err != nil {
+			edges, targets = nil, nil
+		}
+	}()
+	edges, targets = map[string][]string{}, map[string]store.TaskHead{}
+	for rows.Next() {
+		var taskID, dependencyID string
+		var targetID, title, state sql.NullString
+		if err = rows.Scan(&taskID, &dependencyID, &targetID, &title, &state); err != nil {
+			return nil, nil, fmt.Errorf("scan task map edge: %w", err)
+		}
+		edges[taskID] = append(edges[taskID], dependencyID)
+		if targetID.Valid && title.Valid && state.Valid {
+			targets[targetID.String] = store.TaskHead{ID: targetID.String, Title: title.String, State: core.TaskState(state.String)}
+		}
+	}
+	if err = rows.Err(); err != nil {
+		return nil, nil, err
+	}
+	return edges, targets, nil
 }
 
 // listTaskMapAttachments reads every requirement add/remove event of the
