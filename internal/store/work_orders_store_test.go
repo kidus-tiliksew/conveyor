@@ -952,7 +952,7 @@ func (f queueEntryFixture) requireNow(before time.Time) {
 	f.t.Helper()
 	entered := f.stored().QueueEnteredAt
 	if entered.Before(before) || entered.After(time.Now()) {
-		f.t.Fatalf("stored queue entry = %s, want the release time after %s", entered, before)
+		f.t.Fatalf("stored queue entry = %s, want the time of the act after %s", entered, before)
 	}
 	f.requirePair(entered, entered.Add(queueEntryWindow))
 }
@@ -1137,6 +1137,21 @@ func TestQueueEntryWrites(t *testing.T) {
 			f.requirePair(at, recovered)
 		})
 	}
+
+	// A review seat goes through its round's own recovery.
+	t.Run("Recovery/ReviewSeat", func(t *testing.T) {
+		f := newQueueEntryFixture(t, core.StageReview)
+		f.set(func(order *core.WorkOrder) { order.ReviewRound, order.ReviewSeat = 1, 1 })
+		released := f.release(f.claim(time.Hour, time.Hour), plain)
+		before := time.Now()
+		result, err := storetestFor(f.st).RecoverInterruptedReviewRound(f.ctx, InterruptedReviewRecoveryRequest{TaskID: f.task.ID, RequestID: "queue-entry-seat", Round: 1}, queueEntryWindow)
+		f.ok(err)
+		if len(result.RecoveredOrders) != 1 || result.RecoveredOrders[0].ID != f.id || !released.QueueEnteredAt.Before(f.stored().QueueEnteredAt) {
+			t.Fatalf("seat recovery = %+v, want %s behind its release", result, f.id)
+		}
+		f.requireEvent("review.seat_recovered", 1)
+		f.requireNow(before)
+	})
 
 	// Every release of a claim stores the release time, also while the order
 	// must wait for a retry or an answer.
