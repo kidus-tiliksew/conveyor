@@ -1222,13 +1222,21 @@ func requireWaitRefusal(t *testing.T, label string, err error, code, message str
 // requireRefusedThenAccepted sends a refused wait, requires that neither task
 // changed, and sends the corrected wait with the same request ID. The success
 // proves that the refused request left no receipt and that the fixture
-// reaches the write.
-func (w waitFixture) requireRefusedThenAccepted(t *testing.T, order core.WorkOrder, target string, refused func(request string) error, code, message string) {
+// reaches the write. named are the tasks that the refused request names
+// besides target.
+func (w waitFixture) requireRefusedThenAccepted(t *testing.T, order core.WorkOrder, target string, refused func(request string) error, code, message string, named ...string) {
 	t.Helper()
 	request := "wait-" + core.NewTaskID()
-	before := w.state(t, order.TaskID, target)
+	states := func() []waitState {
+		var out []waitState
+		for _, id := range append([]string{target}, named...) {
+			out = append(out, w.state(t, order.TaskID, id))
+		}
+		return out
+	}
+	before := states()
 	requireWaitRefusal(t, code, refused(request), code, message)
-	if after := w.state(t, order.TaskID, target); !reflect.DeepEqual(before, after) {
+	if after := states(); !reflect.DeepEqual(before, after) {
 		t.Fatalf("%s changed the tasks:\nbefore %+v\nafter  %+v", code, before, after)
 	}
 	_, err := w.wait(w.person, order, target, request, "Needs the fix.")
@@ -1453,14 +1461,10 @@ func runWaitForTask(t *testing.T, x Fixture) {
 			t.Run(tc.name, func(t *testing.T) {
 				order, control := w.stoppedAt(t, core.StageImplement), newAggregateTask(t, x)
 				target := tc.target(t, order)
-				before := w.state(t, order.TaskID, strings.TrimSpace(target))
 				w.requireRefusedThenAccepted(t, order, control.ID, func(request string) error {
 					_, err := w.wait(w.person, order, target, request, "Needs the fix.")
-					if after := w.state(t, order.TaskID, strings.TrimSpace(target)); !reflect.DeepEqual(before, after) {
-						t.Fatal("the refused wait changed the tasks")
-					}
 					return err
-				}, tc.code, tc.message)
+				}, tc.code, tc.message, strings.TrimSpace(target))
 			})
 		}
 		t.Run("TargetInAnotherWorkspace", func(t *testing.T) {
