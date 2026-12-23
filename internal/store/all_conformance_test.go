@@ -86,6 +86,13 @@ func TestMemoryConformance(t *testing.T) {
 				store.SeedLineageLinkForTest(t, st, link)
 			}, SeedArtifact: func(t *testing.T, ctx context.Context, a core.Artifact, b []byte) {
 				store.SeedArtifactMetadataForTest(t, st, ctx, a, b)
+			}, ArtifactRowCounts: func(t *testing.T, _ context.Context, workspace, id string) (int, int) {
+				return store.ArtifactRowCountsForTest(t, st, workspace, id)
+			}, ArtifactOwnerReason: func(kind storetest.ArtifactOwnerKind, workspace, _ string) string {
+				if kind == storetest.ArtifactOwnerTask {
+					return "verification evidence task does not belong to workspace " + workspace
+				}
+				return "artifact attachment does not belong to workspace " + workspace
 			}, SeedEvents: func(t *testing.T, ctx context.Context, base int64, events []core.Event) []core.Event {
 				return store.SeedEventsForTest(t, st, ctx, base, events)
 			}, SeedWorkspaceConfigYAML: func(t *testing.T, _ context.Context, raw string) {
