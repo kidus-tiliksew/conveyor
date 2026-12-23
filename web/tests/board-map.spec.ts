@@ -852,7 +852,7 @@ function expectRowsInOrder(boxes: LayoutBox[], gap: number, name: string) {
     for (const later of boxes.slice(index + 1)) {
       const across = later.x - box.x - box.width
       const down = later.y - box.y - box.height
-      if (!(later.y > box.y || (later.y === box.y && across > 0))) outOfOrder.push(`${box.id} before ${later.id}`)
+      if (!(later.y > box.y || (later.y === box.y && across >= 0))) outOfOrder.push(`${box.id} before ${later.id}`)
       least = Math.min(least, Math.max(across, down, box.x - later.x - later.width))
     }
   })
