@@ -27,10 +27,11 @@ const taskMapColumns = `t.supersedes, t.superseded_by, t.intake_operator_directi
 	t.polish_pending, t.polish_fast_close_active, t.polish_fallback_delta, t.polish_baseline_sha, t.polish_head_sha, t.polish_round, t.polish_cited_paths`
 
 // ListTaskMap reads the workspace task map in four set-based queries: task
-// rows, assignees, dependency edges with their targets' heads, and active requirement attachments with
-// their titles (component-persistence). Every open workspace task is loaded,
-// because the next-action dependency view needs dependents outside the
-// repository selection; finished rows load only when the scope selects them.
+// rows, assignees, dependency edges with their targets' heads, and active
+// requirement attachments with their titles (component-persistence). Every
+// open workspace task is loaded, because the next-action dependency view
+// needs dependents outside the repository selection; finished rows load only
+// when the scope selects them.
 func (s *Store) ListTaskMap(ctx context.Context, query store.TaskMapQuery) (store.TaskMap, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ListTaskMap")
 	workspaceID := workspace(ctx)

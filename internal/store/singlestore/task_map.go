@@ -76,9 +76,10 @@ func (s *Store) scanTaskMapRows(ctx context.Context, query string, args ...any) 
 
 // ListTaskMap reads the workspace task map in at most five set-based
 // queries without correlated subqueries: open and scope-selected task rows,
-// the workspace's dependency edges with their targets' heads, any finished dependency rows of selected
-// open tasks, the requirement add/remove events with their task states, and
-// the workspace's requirement titles (component-persistence).
+// the workspace's dependency edges with their targets' heads, any finished
+// dependency rows of selected open tasks, the requirement add/remove events
+// with their task states, and the workspace's requirement titles
+// (component-persistence).
 func (s *Store) ListTaskMap(ctx context.Context, query store.TaskMapQuery) (store.TaskMap, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ListTaskMap")
 	ws, err := workspace(ctx)

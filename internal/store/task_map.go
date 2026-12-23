@@ -123,10 +123,11 @@ func taskMapHiddenDependencyLabel(state core.TaskState) string {
 
 // TaskMap is one bounded map read. Tasks are the selected nodes ordered by
 // ID. HiddenDependencies are the direct dependencies of those nodes that are
-// not nodes themselves, once each and ordered by ID. OpenTasks are every open task in the workspace, whatever the
-// repository selection, so the shared next-action dependency view can name
-// dependents outside the selection without a second task read.
-// Requirements are ordered by ID and never change with the query.
+// not nodes themselves, once each and ordered by ID. OpenTasks are every open
+// task in the workspace, whatever the repository selection, so the shared
+// next-action dependency view can name dependents outside the selection
+// without a second task read. Requirements are ordered by ID and never change
+// with the query.
 type TaskMap struct {
 	Tasks              []TaskMapTask
 	HiddenDependencies []TaskMapHiddenDependency
