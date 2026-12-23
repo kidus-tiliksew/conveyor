@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -19,6 +20,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/dispatch"
+	"github.com/kidus-tiliksew/conveyor/internal/eventlog"
 	"github.com/kidus-tiliksew/conveyor/internal/monitor"
 	"github.com/kidus-tiliksew/conveyor/internal/nextaction"
 	"github.com/kidus-tiliksew/conveyor/internal/queue"
@@ -835,6 +837,10 @@ func RunCheckStatusRetry(t *testing.T, open func(*testing.T) store.Backend) {
 	refused := githubtrigger.PermissionError(fmt.Errorf("resource not accessible by integration"))
 	transient := githubtrigger.StatusError(502, fmt.Errorf("bad gateway"))
 	limited := &githubtrigger.Error{Category: githubtrigger.ForgeRateLimited, RetryAt: time.Now().Add(time.Hour), Err: fmt.Errorf("rate limited")}
+	brokenCheck := fmt.Sprintf("The check-status read failed (%s).", githubtrigger.ErrorCategory(transient))
+	limitedCheck := fmt.Sprintf("The check-status read failed (%s).", githubtrigger.ForgeRateLimited)
+	brokenPullRequest := fmt.Sprintf("The pull-request read failed (%s).", githubtrigger.ErrorCategory(transient))
+	limitedPullRequest := fmt.Sprintf("The pull-request read failed (%s).", githubtrigger.ForgeRateLimited)
 
 	t.Run("the next read succeeds and the job merges on its first attempt", func(t *testing.T) {
 		r := newRetryScenario(t, st)
@@ -1145,34 +1151,52 @@ func RunCheckStatusRetry(t *testing.T, open func(*testing.T) store.Backend) {
 			}
 		})
 	}
-	t.Run("a rate-limited pull-request read ends the retries at once", func(t *testing.T) {
+	t.Run("LimitPRQueues", func(t *testing.T) {
 		r := newRetryScenario(t, st)
+		deadline := r.start.Add(dispatch.CheckStatusDeadlineWindow)
+		waits := []retryWait{r.unreadWait(limitedPullRequest, deadline)}
 		r.viewErr = limited
+		r.answer(nil, passed)
 		r.automatic(t, dispatch.ErrCheckStatusUnread)
-		if job := r.job(t); job.State != logqueue.StateNone {
-			t.Fatalf("job = %+v, want none", job)
-		}
-		r.deadline(t)
-		r.requireCount(t, store.EventCheckPending, 2)
+		r.record(t).require(t, retryRecord{views: 1, generation: 1, state: logqueue.StateAvailable, waits: waits, deadline: deadline, reason: nextaction.CheckReadFailed})
 		r.requireLookupFailures(t, 1)
-		if action := r.requireAction(t, "factory", "merging", false); action.Details.ReasonCode != nextaction.CheckReadRetriesExhausted {
-			t.Fatalf("next action = %+v", action)
+		// The job's first attempt gets the answer.
+		r.onView = func(views int) {
+			if views == 2 {
+				r.viewErr = nil
+			}
 		}
+		r.advance(time.Minute)
+		r.finishJob(t, 1)
+		// The merge views the pull request again to confirm it.
+		r.requireAnswered(t, retryRecord{reads: 1, views: 3, generation: 1, state: logqueue.StateCompleted, attempt: 1, waits: waits})
+		r.requireLookupFailures(t, 1)
+		r.requireDelays(t)
 	})
-	t.Run("a rate-limited pull-request read in the job ends the retries at once", func(t *testing.T) {
+	t.Run("LimitPRRetries", func(t *testing.T) {
 		r := newRetryScenario(t, st)
+		deadline := r.start.Add(dispatch.CheckStatusDeadlineWindow)
+		waits := []retryWait{r.unreadWait(brokenPullRequest, deadline)}
 		r.viewErr = transient
+		r.answer(nil, passed)
 		r.automatic(t, dispatch.ErrCheckStatusUnread)
+		r.record(t).require(t, retryRecord{views: 1, generation: 1, state: logqueue.StateAvailable, waits: waits, deadline: deadline, reason: nextaction.CheckReadFailed})
+		r.requireLookupFailures(t, 1)
+		// The job's first attempt is limited, and its second gets the answer.
 		r.viewErr = limited
-		r.startRuntime(t)
-		r.requireJobFinished(t, 1)
-		r.requireFinishedWith(t, logqueue.StateCompleted, 1)
-		if len(r.delays) != 0 {
-			t.Fatalf("delays = %v, want no further attempt", r.delays)
+		r.onView = func(views int) {
+			if views == 3 {
+				r.viewErr = nil
+			}
 		}
-		if action := r.requireAction(t, "factory", "merging", false); action.Details.ReasonCode != nextaction.CheckReadRetriesExhausted {
-			t.Fatalf("next action = %+v", action)
-		}
+		waits = append(waits, r.unreadWait(limitedPullRequest, deadline))
+		r.advance(time.Minute)
+		backoffs := r.recordBackoffs(t)
+		r.finishJob(t, 1)
+		r.requireDelays(t, 10*time.Second)
+		r.requireBackoffs(t, *backoffs, retryRecord{views: 2, generation: 1, state: logqueue.StateRunning, attempt: 1, waits: waits, deadline: deadline, reason: nextaction.CheckReadFailed})
+		r.requireAnswered(t, retryRecord{reads: 1, views: 4, generation: 1, state: logqueue.StateCompleted, attempt: 2, waits: waits})
+		r.requireLookupFailures(t, 2)
 	})
 	t.Run("a missing pull request is an answer and records no deadline", func(t *testing.T) {
 		r := newRetryScenario(t, st)
@@ -1195,52 +1219,103 @@ func RunCheckStatusRetry(t *testing.T, open func(*testing.T) store.Backend) {
 			t.Fatalf("reads = %d, want none", r.reads)
 		}
 	})
-	t.Run("a rate-limited first read ends the retries at once", func(t *testing.T) {
+	t.Run("LimitCheckBoundReopens", func(t *testing.T) {
 		r := newRetryScenario(t, st)
+		transitions := len(r.events(t, "task.state_changed"))
+		deadline := r.start.Add(dispatch.CheckStatusDeadlineWindow)
+		waits := []retryWait{r.unreadWait(limitedCheck, deadline)}
 		r.answer(limited)
 		r.automatic(t, dispatch.ErrCheckStatusUnread)
-		if job := r.job(t); job.State != logqueue.StateNone {
-			t.Fatalf("job = %+v, want none", job)
+		r.record(t).require(t, retryRecord{reads: 1, views: 1, generation: 1, state: logqueue.StateAvailable, waits: waits, deadline: deadline, reason: nextaction.CheckReadFailed})
+
+		// Every attempt is limited. Only the final one ends the retries.
+		r.advance(time.Minute)
+		backoffs := r.recordBackoffs(t)
+		r.finishJob(t, 1)
+		var retrying []retryRecord
+		for attempt := 1; attempt < queue.DispatchTaskMaxAttempts; attempt++ {
+			retrying = append(retrying, retryRecord{reads: 1 + attempt, views: 1 + attempt, generation: 1, state: logqueue.StateRunning, attempt: attempt, waits: waits, deadline: deadline, reason: nextaction.CheckReadFailed})
 		}
-		r.requireCount(t, store.EventCheckPending, 2)
-		action := r.requireAction(t, "factory", "merging", false)
-		if action.Details.ReasonCode != nextaction.CheckReadRetriesExhausted {
-			t.Fatalf("next action = %+v", action)
-		}
-		// Another rate-limited read neither reopens them nor enqueues.
-		r.automatic(t, dispatch.ErrCheckStatusUnread)
-		r.requireCount(t, store.EventCheckPending, 2)
-		if job := r.job(t); job.State != logqueue.StateNone {
-			t.Fatalf("job = %+v, want none", job)
-		}
-	})
-	t.Run("a rate-limited attempt ends the retries at once", func(t *testing.T) {
-		r := newRetryScenario(t, st)
-		r.answer(transient)
-		r.automatic(t, dispatch.ErrCheckStatusUnread)
-		r.answer(limited)
-		r.startRuntime(t)
-		r.requireJobFinished(t, 1)
-		r.requireFinishedWith(t, logqueue.StateCompleted, 1)
-		if r.reads != 2 || len(r.delays) != 0 {
-			t.Fatalf("reads=%d delays=%v", r.reads, r.delays)
-		}
-		if action := r.requireAction(t, "factory", "merging", false); action.Details.ReasonCode != nextaction.CheckReadRetriesExhausted {
-			t.Fatalf("next action = %+v", action)
-		}
-	})
-	t.Run("a rate-limited read elsewhere ends an active job's retries", func(t *testing.T) {
-		r := newRetryScenario(t, st)
-		r.answer(transient)
-		r.automatic(t, dispatch.ErrCheckStatusUnread)
-		r.answer(limited)
-		r.automatic(t, dispatch.ErrCheckStatusUnread)
-		reads := r.reads
-		r.startRuntime(t)
-		r.requireJobFinished(t, 1)
+		reads := 1 + queue.DispatchTaskMaxAttempts
 		if r.reads != reads {
-			t.Fatalf("reads = %d, want none", r.reads-reads)
+			t.Fatalf("reads = %d, want %d", r.reads, reads)
 		}
+		r.requireDelays(t, 10*time.Second, 20*time.Second, 40*time.Second, 80*time.Second, 160*time.Second)
+		r.requireBackoffs(t, *backoffs, retrying...)
+		ended := r.unreadWait(limitedCheck, deadline)
+		ended.Exhausted, ended.Attempts = true, queue.DispatchTaskMaxAttempts
+		waits = append(waits, ended)
+		r.record(t).require(t, retryRecord{reads: reads, views: reads, generation: 1, state: logqueue.StateCompleted, attempt: queue.DispatchTaskMaxAttempts, waits: waits, exhausted: true, deadline: deadline, reason: nextaction.CheckReadRetriesExhausted})
+		r.requireApprovedUnmerged(t)
+		r.requireCount(t, "dispatch.failed", 0)
+		r.requireCount(t, "merge.failed", 0)
+		r.requireCount(t, "task.state_changed", transitions)
+
+		// The same limit later opens the retries again with a second job.
+		r.advance(time.Minute)
+		r.automatic(t, dispatch.ErrCheckStatusUnread)
+		waits = append(waits, r.unreadWait(limitedCheck, deadline))
+		reopened := r.record(t)
+		reopened.require(t, retryRecord{reads: reads + 1, views: reads + 1, generation: 2, state: logqueue.StateAvailable, waits: waits, deadline: deadline, reason: nextaction.CheckReadFailed})
+		// The same limit again changes nothing while that job is queued.
+		r.advance(time.Minute)
+		r.automatic(t, dispatch.ErrCheckStatusUnread)
+		repeated := r.record(t)
+		repeated.require(t, retryRecord{reads: reads + 2, views: reads + 2, generation: 2, state: logqueue.StateAvailable, waits: waits, deadline: deadline, reason: nextaction.CheckReadFailed})
+		repeated.requireSameRecords(t, reopened)
+
+		r.answer(nil, passed)
+		r.advance(time.Minute)
+		r.finishJob(t, 2)
+		r.requireAnswered(t, retryRecord{reads: reads + 3, views: reads + 4, generation: 2, state: logqueue.StateCompleted, attempt: 1, waits: waits})
+	})
+	t.Run("LimitCheckRetries", func(t *testing.T) {
+		r := newRetryScenario(t, st)
+		deadline := r.start.Add(dispatch.CheckStatusDeadlineWindow)
+		waits := []retryWait{r.unreadWait(brokenCheck, deadline)}
+		r.answer(transient)
+		r.automatic(t, dispatch.ErrCheckStatusUnread)
+		r.record(t).require(t, retryRecord{reads: 1, views: 1, generation: 1, state: logqueue.StateAvailable, waits: waits, deadline: deadline, reason: nextaction.CheckReadFailed})
+		// The job's first attempt is limited, and its second gets the answer.
+		r.answer(limited)
+		r.answerAfter(2, nil, passed)
+		waits = append(waits, r.unreadWait(limitedCheck, deadline))
+		r.advance(time.Minute)
+		backoffs := r.recordBackoffs(t)
+		r.finishJob(t, 1)
+		r.requireDelays(t, 10*time.Second)
+		r.requireBackoffs(t, *backoffs, retryRecord{reads: 2, views: 2, generation: 1, state: logqueue.StateRunning, attempt: 1, waits: waits, deadline: deadline, reason: nextaction.CheckReadFailed})
+		r.requireAnswered(t, retryRecord{reads: 3, views: 4, generation: 1, state: logqueue.StateCompleted, attempt: 2, waits: waits})
+	})
+	t.Run("LimitElsewhereKeepsJob", func(t *testing.T) {
+		r := newRetryScenario(t, st)
+		deadline := r.start.Add(dispatch.CheckStatusDeadlineWindow)
+		waits := []retryWait{r.unreadWait(brokenCheck, deadline)}
+		r.answer(transient)
+		r.automatic(t, dispatch.ErrCheckStatusUnread)
+		first := r.record(t)
+		first.require(t, retryRecord{reads: 1, views: 1, generation: 1, state: logqueue.StateAvailable, waits: waits, deadline: deadline, reason: nextaction.CheckReadFailed})
+		// A limit elsewhere changes the failure the wait names, and the queued
+		// job stays as it is.
+		r.answer(limited)
+		r.advance(time.Minute)
+		r.automatic(t, dispatch.ErrCheckStatusUnread)
+		waits = append(waits, r.unreadWait(limitedCheck, deadline))
+		changed := r.record(t)
+		changed.require(t, retryRecord{reads: 2, views: 2, generation: 1, state: logqueue.StateAvailable, waits: waits, deadline: deadline, reason: nextaction.CheckReadFailed})
+		changed.requireSameJob(t, first)
+		// The same limit again adds nothing.
+		r.advance(time.Minute)
+		r.automatic(t, dispatch.ErrCheckStatusUnread)
+		repeated := r.record(t)
+		repeated.require(t, retryRecord{reads: 3, views: 3, generation: 1, state: logqueue.StateAvailable, waits: waits, deadline: deadline, reason: nextaction.CheckReadFailed})
+		repeated.requireSameRecords(t, changed)
+
+		r.answer(nil, passed)
+		r.advance(time.Minute)
+		r.finishJob(t, 1)
+		r.requireDelays(t)
+		r.requireAnswered(t, retryRecord{reads: 4, views: 5, generation: 1, state: logqueue.StateCompleted, attempt: 1, waits: waits})
 	})
 	t.Run("a failed check found by the job holds", func(t *testing.T) {
 		r := newRetryScenario(t, st)
@@ -1559,6 +1634,213 @@ func (r *retryScenario) requireFinishedWith(t *testing.T, state logqueue.State, 
 	t.Helper()
 	if job := r.job(t); job.State != state || job.Attempt != attempt {
 		t.Fatalf("job = %+v, want state %v at attempt %d", job, state, attempt)
+	}
+}
+
+// retryWait is the part of one merge.check_pending event that a retry reads.
+type retryWait struct {
+	Reason     string    `json:"reason"`
+	Head       string    `json:"head_sha"`
+	ReadFailed bool      `json:"read_failed"`
+	Failure    string    `json:"read_failure"`
+	Exhausted  bool      `json:"retries_exhausted"`
+	Attempts   int       `json:"attempts"`
+	Deadline   time.Time `json:"deadline"`
+}
+
+// unreadWait is the event of a read with no answer while the retries are open.
+func (r *retryScenario) unreadWait(failure string, deadline time.Time) retryWait {
+	return retryWait{Reason: "read_failed", Head: r.head, ReadFailed: true, Failure: failure, Deadline: deadline}
+}
+
+// retryRecord is the state of a task's retry at one step. The fields up to
+// reason are what a test expects. The rest are the whole stored records, so a
+// test can prove that a step wrote nothing.
+type retryRecord struct {
+	reads, views int
+	generation   int
+	state        logqueue.State
+	attempt      int
+	waits        []retryWait
+	exhausted    bool
+	deadline     time.Time
+	reason       string
+
+	job          logqueue.Job
+	jobLog       []eventlog.Event
+	events       []core.Event
+	deadlineHead string
+	head         string
+	action       nextaction.NextAction
+}
+
+// readRecord reads the state from the store. It returns the error, because a
+// retry delay callback calls it outside the test's goroutine.
+func (r *retryScenario) readRecord() (retryRecord, error) {
+	out := retryRecord{reads: r.reads, views: r.views, head: r.head}
+	stream := logqueue.StreamFor(queue.DispatchTaskArgs{}.Kind(), r.task.ID)
+	jobLog, err := r.backend().Log().Read(r.ctx, r.ws, stream, 0, 0)
+	if err != nil {
+		return out, err
+	}
+	job, err := logqueue.Fold(r.ws, stream, jobLog)
+	if err != nil {
+		return out, err
+	}
+	out.jobLog, out.job, out.generation, out.state, out.attempt = jobLog, job, job.Generation, job.State, job.Attempt
+	if out.events, err = r.st.ListEvents(r.ctx, r.task.ID); err != nil {
+		return out, err
+	}
+	for _, event := range out.events {
+		if event.Kind != store.EventCheckPending {
+			continue
+		}
+		var wait retryWait
+		if err := json.Unmarshal(event.Payload, &wait); err != nil {
+			return out, err
+		}
+		out.waits = append(out.waits, wait)
+	}
+	out.exhausted = store.FoldCheckStatus(out.events, r.head).RetriesExhausted
+	task, err := r.st.GetTask(r.ctx, r.task.ID)
+	if err != nil {
+		return out, err
+	}
+	if task.CheckStatusDeadline != nil {
+		out.deadline = task.CheckStatusDeadline.UTC()
+	}
+	out.deadlineHead = task.CheckStatusDeadlineHead
+	out.action, err = store.ReadNextAction(r.ctx, r.st, r.task.ID, store.NextActionOptions{})
+	out.reason = out.action.Details.ReasonCode
+	return out, err
+}
+
+func (r *retryScenario) record(t *testing.T) retryRecord {
+	t.Helper()
+	record, err := r.readRecord()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return record
+}
+
+// requireProgress compares the reads, the job, and the recorded waits.
+func (got retryRecord) requireProgress(t *testing.T, want retryRecord) {
+	t.Helper()
+	if got.reads != want.reads || got.views != want.views {
+		t.Fatalf("reads=%d views=%d, want reads=%d views=%d", got.reads, got.views, want.reads, want.views)
+	}
+	if got.generation != want.generation || got.state != want.state || got.attempt != want.attempt {
+		t.Fatalf("job = generation %d in state %q at attempt %d, want generation %d in state %q at attempt %d", got.generation, got.state, got.attempt, want.generation, want.state, want.attempt)
+	}
+	if !slices.EqualFunc(got.waits, want.waits, func(a, b retryWait) bool {
+		sameDeadline := a.Deadline.Equal(b.Deadline)
+		a.Deadline, b.Deadline = time.Time{}, time.Time{}
+		return sameDeadline && a == b
+	}) {
+		t.Fatalf("merge.check_pending = %+v, want %+v", got.waits, want.waits)
+	}
+}
+
+// require compares an unmerged step with what the test expects.
+func (got retryRecord) require(t *testing.T, want retryRecord) {
+	t.Helper()
+	got.requireProgress(t, want)
+	if got.exhausted != want.exhausted {
+		t.Fatalf("retries exhausted = %t, want %t", got.exhausted, want.exhausted)
+	}
+	if !got.deadline.Equal(want.deadline) || got.deadlineHead != got.head {
+		t.Fatalf("deadline = %s at %q, want %s at %q", got.deadline, got.deadlineHead, want.deadline, got.head)
+	}
+	action := got.action
+	if action.Actor != "factory" || action.Kind != "merging" || action.Judgment || got.reason != want.reason || action.Details.CheckReadFailure != want.waits[len(want.waits)-1].Failure {
+		t.Fatalf("next action = %+v, want factory/merging with reason %s", action, want.reason)
+	}
+}
+
+// requireSameJob requires that no step since before changed the job or its log.
+// The durable queues note a wakeup that finds the job queued as a rerun request,
+// which moves the log's head and nothing else in the job.
+func (got retryRecord) requireSameJob(t *testing.T, before retryRecord) {
+	t.Helper()
+	known := len(before.jobLog)
+	if len(got.jobLog) < known || !reflect.DeepEqual(got.jobLog[:known], before.jobLog) {
+		t.Fatalf("job log = %+v, want it to keep %+v", got.jobLog, before.jobLog)
+	}
+	for _, added := range got.jobLog[known:] {
+		if added.Kind != logqueue.KindRerunRequested {
+			t.Fatalf("job log gained %s, want at most rerun requests", added.Kind)
+		}
+	}
+	job := got.job
+	job.Head = before.job.Head
+	if !reflect.DeepEqual(job, before.job) {
+		t.Fatalf("job = %+v, want it unchanged from %+v", got.job, before.job)
+	}
+}
+
+// requireSameRecords requires that no step since before changed the job or added to
+// the task's events.
+func (got retryRecord) requireSameRecords(t *testing.T, before retryRecord) {
+	t.Helper()
+	got.requireSameJob(t, before)
+	if !reflect.DeepEqual(got.events, before.events) {
+		t.Fatalf("events = %+v, want them unchanged from %+v", got.events, before.events)
+	}
+}
+
+// recordBackoffs reads the state after each failed attempt, before the queue
+// schedules the next one.
+func (r *retryScenario) recordBackoffs(t *testing.T) *[]retryRecord {
+	t.Helper()
+	records := &[]retryRecord{}
+	r.onDelay = func() {
+		record, err := r.readRecord()
+		if err != nil {
+			t.Errorf("read the state after a failed attempt: %v", err)
+		}
+		*records = append(*records, record)
+	}
+	return records
+}
+
+func (r *retryScenario) requireBackoffs(t *testing.T, got []retryRecord, want ...retryRecord) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("failed attempts = %d, want %d", len(got), len(want))
+	}
+	for i := range want {
+		got[i].require(t, want[i])
+	}
+}
+
+// finishJob runs the generation's job to its end and joins the runtime.
+func (r *retryScenario) finishJob(t *testing.T, generation int) {
+	t.Helper()
+	runtime := r.startRuntime(t)
+	r.requireJobFinished(t, generation)
+	r.stopRuntime(t, runtime)
+}
+
+// requireAnswered requires that the job got its answer and merged, with no
+// check-status deadline left.
+func (r *retryScenario) requireAnswered(t *testing.T, want retryRecord) {
+	t.Helper()
+	got := r.record(t)
+	got.requireProgress(t, want)
+	if !got.deadline.IsZero() {
+		t.Fatalf("deadline = %s, want none after an answer", got.deadline)
+	}
+	r.requireMerged(t)
+	r.requireRequestedStatus(t, "passed")
+	r.requireCount(t, "merge.confirmed", 1)
+	r.requireCount(t, "dispatch.failed", 0)
+}
+
+func (r *retryScenario) requireDelays(t *testing.T, want ...time.Duration) {
+	t.Helper()
+	if !slices.Equal(r.delays, want) {
+		t.Fatalf("delays = %v, want %v", r.delays, want)
 	}
 }
 
