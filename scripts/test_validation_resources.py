@@ -1286,16 +1286,7 @@ class LinuxStopGroupTests(unittest.TestCase):
     def test_process_that_joins_between_the_listings_is_refused(self):
         self.entry(self.MEMBER, environ=self.BOUND)
         self.during_first_check(self.MEMBER, lambda: self.exit_member(self.MEMBER))
-        real = resources.group_members
-        listings = []
-
-        def list_members(*args):
-            listings.append(args)
-            if len(listings) == 2:
-                self.entry(self.STRANGER, environ=b"PATH=/bin\0")
-            return real(*args)
-
-        with patch.object(resources, "group_members", list_members):
+        with self.before_second_listing(lambda: self.entry(self.STRANGER, environ=b"PATH=/bin\0")):
             self.assert_refused(self.STRANGER)
 
     def test_member_that_passed_the_first_check_is_checked_again(self):
@@ -1305,6 +1296,57 @@ class LinuxStopGroupTests(unittest.TestCase):
         ok, detail = self.stop()
         self.assertTrue(ok, detail)
         self.assertEqual(checks.count(self.PGID), 2)
+
+    def before_second_listing(self, change):
+        """Run change() just before stop_group lists the group the second time."""
+        real = resources.group_members
+        listings = []
+
+        def list_members(*args):
+            listings.append(args)
+            if len(listings) == 2:
+                change()
+            return real(*args)
+
+        return patch.object(resources, "group_members", list_members)
+
+    UNREADABLE_STATS = (
+        ("undecodable", lambda path: path.write_bytes(b"\xff\xfe (\n")),
+        ("malformed", lambda path: path.write_text("not a stat line\n")),
+        ("missing", lambda path: path.unlink()),
+    )
+
+    def unbound_member(self, *, leader):
+        """Reset the group to an optional verified leader and one live member without the binding."""
+        for pid in (self.PGID, self.MEMBER):
+            shutil.rmtree(self.proc.root / str(pid), ignore_errors=True)
+        if leader:
+            self.entry(self.PGID)
+        self.killpg.reset_mock()
+        return self.entry(self.MEMBER, environ=b"PATH=/bin\0")
+
+    def test_failed_member_whose_stat_turns_unreadable_is_refused(self):
+        for case, spoil in self.UNREADABLE_STATS:
+            with self.subTest(case):
+                member = self.unbound_member(leader=True)
+                with self.before_second_listing(lambda: spoil(member / "stat")):
+                    self.assert_refused(self.MEMBER)
+
+    def test_unreadable_failed_member_is_not_reported_as_stopped(self):
+        for case, spoil in self.UNREADABLE_STATS:
+            with self.subTest(case):
+                member = self.unbound_member(leader=False)
+                with self.before_second_listing(lambda: spoil(member / "stat")):
+                    self.assert_refused(self.MEMBER)
+
+    def test_failed_member_that_visibly_left_the_group_is_discarded(self):
+        self.killpg.side_effect = lambda pgid, sig: self.exit_member(self.PGID)
+        for case, fields in (("zombie", {"pgrp": self.PGID, "state": "Z"}), ("another group", {"pgrp": 1})):
+            with self.subTest(case):
+                self.unbound_member(leader=True)
+                with self.before_second_listing(lambda: self.proc.restat(self.MEMBER, **fields)):
+                    self.assertEqual(self.stop(), (True, f"process group {self.PGID} stopped by SIGTERM"))
+                self.killpg.assert_called_once_with(self.PGID, signal.SIGTERM)
 
 
 class LinuxSSHSessionTests(unittest.TestCase):
