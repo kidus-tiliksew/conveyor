@@ -496,9 +496,6 @@ func render(fn func(Vars) string, vars Vars) string {
 	return fn(vars)
 }
 
-// summaryWithRetry adds the scheduled retry's attempt number to a summary. The
-// retry time is the statement's deadline, so no sentence repeats it
-// (component-next-action invariants 14, 17, 18).
 // recoveryExhaustedSummary states the recovery count and, when there is one,
 // the last failure text.
 func recoveryExhaustedSummary(vars Vars) string {
@@ -529,6 +526,9 @@ func endSentence(text string) string {
 	return text + "."
 }
 
+// summaryWithRetry adds the scheduled retry's attempt number to a summary. The
+// retry time is the statement's deadline, so no sentence repeats it
+// (component-next-action invariants 14, 17, 18).
 func summaryWithRetry(base string, vars Vars) string {
 	if !vars.RetryScheduled {
 		return base
