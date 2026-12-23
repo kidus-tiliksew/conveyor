@@ -1,6 +1,7 @@
 import { Check, X } from 'lucide-react'
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { Input } from '../ui/input'
+import { usePickerMovement } from '../ui/use-picker-movement'
 
 export interface ContextOption {
   id: string
@@ -41,6 +42,7 @@ export function TaskContextPicker({
   // option rather than skipping it.
   const [active, setActive] = useState(-1)
   const root = useRef<HTMLDivElement>(null)
+  const isMovement = usePickerMovement()
   const listId = useId()
   const hintId = useId()
 
@@ -204,7 +206,9 @@ export function TaskContextPicker({
                         tabIndex={-1}
                         aria-selected={isSelected}
                         onMouseDown={(event) => event.preventDefault()}
-                        onMouseEnter={() => setActive(position)}
+                        onPointerMove={(event) => {
+                          if (isMovement(event)) setActive(position)
+                        }}
                         onClick={() => toggle(section.group, option)}
                         className={`flex cursor-pointer items-start gap-2 rounded px-1.5 py-1.5 text-xs ${
                           position === activeIndex ? 'bg-raised' : ''
