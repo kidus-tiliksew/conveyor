@@ -1660,9 +1660,6 @@ func TestCrateHistoryPage(t *testing.T) {
 	backend := f.store.(crateBackend)
 	spy := &crateListSpyStore{crateBackend: backend}
 	f.server.Store = spy
-	empty := f.historyCrateGet(f.viewer, "")
-	requireCorpusPageAnswer(t, "no crate", empty, nil, corpusArrayPageAnswer{status: http.StatusOK, body: "[]\n", paging: []string{"0", "100", "0"}})
-
 	open, closed, all := []string{}, []string{}, []string{}
 	for n := 1; n <= 104; n++ {
 		date := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC).AddDate(0, 0, n).Format(time.DateOnly)
@@ -1747,4 +1744,6 @@ func TestCrateHistoryPage(t *testing.T) {
 	f.server.Store = struct{ store.Store }{f.store}
 	requireCorpusPageAnswer(t, "no crate service", f.historyCrateGet(f.viewer, "state=gone&limit=0"), nil,
 		corpusArrayPageAnswer{status: http.StatusNotImplemented, body: "crates are not available on this store\n"})
+	requireCorpusPageAnswer(t, "no crate", newCrateFixture(t).historyCrateGet(f.viewer, ""), nil,
+		corpusArrayPageAnswer{status: http.StatusOK, body: "[]\n", paging: []string{"0", "100", "0"}})
 }
