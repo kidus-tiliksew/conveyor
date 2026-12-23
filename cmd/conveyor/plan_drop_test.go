@@ -708,7 +708,7 @@ type planDropProofRow struct {
 	want     string
 }
 
-// Rules 1 to 4: drop clears an item only after a read shows each of its
+// Drop clears an item only after a read shows each of its
 // proposals dismissed or retired (DEC-252(4)), and only by exact version
 // (req-local-planning AC-3.16). Until then the files, the push record, and the
 // approval of every selected item stay.
@@ -940,7 +940,7 @@ func TestPlanDropProofOutcomes(t *testing.T) {
 	})
 }
 
-// Rule 5: every dismissal and its read back come before any cleanup, and an
+// Every dismissal and its read back come before any cleanup, and an
 // interrupted drop resumes without a second dismissal of a closed proposal.
 func TestPlanDropProofBatchRetry(t *testing.T) {
 	first, second := planDropSubjects[PlanKindRequirement], planDropSubjects[PlanKindSystemDesign]
@@ -999,7 +999,7 @@ func TestPlanDropProofBatchRetry(t *testing.T) {
 	}
 }
 
-// Rule 5, restart: the push record outlives the files, so a drop that stops
+// The push record outlives the files, so a drop that stops
 // between the two resumes from the record alone.
 func TestPlanDropProofFilelessRetry(t *testing.T) {
 	first, second := planDropSubjects[PlanKindRequirement], planDropSubjects[PlanKindSystemDesign]
@@ -1053,7 +1053,7 @@ func TestPlanDropProofFilelessRetry(t *testing.T) {
 	}
 }
 
-// Rule 6: the intent of every item is on disk when the first dismissal
+// The intent of every item is on disk when the first dismissal
 // arrives.
 func TestPlanDropProofIntentAtPost(t *testing.T) {
 	p := newPlanDropProof(t)
@@ -1079,7 +1079,7 @@ func TestPlanDropProofIntentAtPost(t *testing.T) {
 	p.expectDraft(before.dropped(t, first, second))
 }
 
-// Rule 6: a failed intent save sends no dismissal and changes nothing.
+// A failed intent save sends no dismissal and changes nothing.
 func TestPlanDropProofIntentSaveFailure(t *testing.T) {
 	p := newPlanDropProof(t)
 	first, second := planDropSubjects[PlanKindRequirement], planDropSubjects[PlanKindSystemDesign]
