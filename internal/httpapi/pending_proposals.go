@@ -1,7 +1,6 @@
 package httpapi
 
 import (
-	"log"
 	"net/http"
 	"time"
 
@@ -26,18 +25,20 @@ type pendingProposalsResponse struct {
 }
 
 func (s *Server) listPendingProposals(w http.ResponseWriter, r *http.Request) {
-	projection, err := s.Store.PendingProposalsProjection(r.Context())
+	page, ok := readListPage(w, r, defaultHistoryPageLimit)
+	if !ok {
+		return
+	}
+	// total counts every pending document proposal of the workspace, whatever
+	// the page holds, so the attention counts below use it and never the page.
+	proposals, total, err := s.Store.PendingProposalsProjectionPage(r.Context(), page.query())
 	if err != nil {
-		log.Printf("list pending proposals: %v", err)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+		writeStoreFailure(w, r, err)
 		return
 	}
 	now := time.Now().UTC()
-	items := make([]pendingProposalItem, 0, len(projection.Items))
-	for _, proposal := range projection.Items {
-		if proposal.Tier == "task_context" {
-			continue
-		}
+	items := make([]pendingProposalItem, 0, len(proposals))
+	for _, proposal := range proposals {
 		age := now.Sub(proposal.ProposedAt)
 		if age < 0 {
 			age = 0
@@ -46,8 +47,7 @@ func (s *Server) listPendingProposals(w http.ResponseWriter, r *http.Request) {
 	}
 	tasks, err := s.attentionCount(r.Context())
 	if err != nil {
-		log.Printf("list pending proposals: %v", err)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+		writeStoreFailure(w, r, err)
 		return
 	}
 	// Each report in the Inbox is one operator decision too. Its number is
@@ -56,8 +56,7 @@ func (s *Server) listPendingProposals(w http.ResponseWriter, r *http.Request) {
 	// req-operator-next-action AC-2.7; req-production-feedback AC-6.5).
 	reports, err := s.inboxFeedbackReportCount(r.Context())
 	if err != nil {
-		log.Printf("list pending proposals: %v", err)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+		writeStoreFailure(w, r, err)
 		return
 	}
 	// Each pending document proposal is one operator decision alongside the
@@ -65,6 +64,7 @@ func (s *Server) listPendingProposals(w http.ResponseWriter, r *http.Request) {
 	// no task row counts it. The sum equals the inbox's decisions total
 	// (req-260810-23b69f AC-1.1, AC-4.2; req-operator-next-action AC-2.7;
 	// component-next-action, One attention definition).
-	decisions := tasks + len(items) + reports
-	writeJSON(w, http.StatusOK, pendingProposalsResponse{Items: items, Attention: attentionSummary{TaskCount: tasks, PendingProposalCount: len(items), OperatorDecisions: decisions, Total: decisions}})
+	decisions := tasks + total + reports
+	page.writeHeaders(w, total)
+	writeJSON(w, http.StatusOK, pendingProposalsResponse{Items: items, Attention: attentionSummary{TaskCount: tasks, PendingProposalCount: total, OperatorDecisions: decisions, Total: decisions}})
 }

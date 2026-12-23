@@ -586,6 +586,12 @@ type DocumentStore interface {
 	// with the exact task-attention count without materializing the general task,
 	// activity, or work-order list projections (REQ-1, REQ-3).
 	PendingProposalsProjection(ctx context.Context) (PendingProposalsProjection, error)
+	// PendingProposalsProjectionPage serves one page of the pending document
+	// proposals in ListPendingProposals order, with the count of every one of
+	// them. A task_context proposal is in neither: it is work on its task, so
+	// its task states it. It fails as the document window reads above do
+	// (DEC-197 rule 5; component-http-api).
+	PendingProposalsProjectionPage(ctx context.Context, page PageQuery) ([]core.PendingProposal, int, error)
 	// CountOperatorAttention counts the tasks in the inbox's decisions band,
 	// not every task satisfying TaskNeedsAttention (req-operator-next-action
 	// AC-2.7).
@@ -597,6 +603,12 @@ type PlanningStore interface {
 	CreatePlanningBundle(ctx context.Context, bundle core.PlanningBundle) (core.PlanningBundle, error)
 	GetPlanningBundle(ctx context.Context, id string) (core.PlanningBundle, error)
 	ListPlanningBundles(ctx context.Context) ([]core.PlanningBundle, error)
+	// The planning window reads each serve one page of the unpaged read of the
+	// same rows, in that read's order, with the count of every row the read
+	// selects. A separate statement counts, so a write between the two can
+	// make the page newer than its count. On an error they return no row and
+	// no count (DEC-197 rule 5; component-http-api).
+	ListPlanningBundlePage(ctx context.Context, page PageQuery) ([]core.PlanningBundle, int, error)
 	ApprovePlanningBundle(ctx context.Context, id string) (core.PlanningBundle, error)
 	RejectPlanningBundle(ctx context.Context, id string) (core.PlanningBundle, error)
 	// Planning sessions are durable chats that produce at most one artifact and
@@ -604,10 +616,14 @@ type PlanningStore interface {
 	CreatePlanningSession(ctx context.Context, session core.PlanningSession) (core.PlanningSession, error)
 	GetPlanningSession(ctx context.Context, id string) (core.PlanningSession, error)
 	ListPlanningSessions(ctx context.Context) ([]core.PlanningSession, error)
+	ListPlanningSessionPage(ctx context.Context, page PageQuery) ([]core.PlanningSession, int, error)
 	PinPlanningSessionRepo(ctx context.Context, sessionID, repo, revision string) (core.PlanningSession, error)
 	RecordPlanningExplorationTokens(ctx context.Context, sessionID string, tokens int) (core.PlanningSession, error)
 	AppendPlanningMessage(ctx context.Context, message core.PlanningMessage) (core.PlanningMessage, error)
 	ListPlanningMessages(ctx context.Context, sessionID string) ([]core.PlanningMessage, error)
+	// ListPlanningMessagePage reads a session that does not exist as one
+	// without messages, as ListPlanningMessages does.
+	ListPlanningMessagePage(ctx context.Context, sessionID string, page PageQuery) ([]core.PlanningMessage, int, error)
 	// WithPlanningSessionRun claims a dedicated per-session run lock without
 	// waiting. A competing live run returns ErrPlanningSessionRunConflict before
 	// either run can append a user message. Finalize and abandon retain their

@@ -2737,9 +2737,9 @@ func (s *observedStore) ListPendingProposals(ctx context.Context) ([]core.Pendin
 	return s.Store.ListPendingProposals(ctx)
 }
 
-func (s *observedStore) PendingProposalsProjection(ctx context.Context) (store.PendingProposalsProjection, error) {
+func (s *observedStore) PendingProposalsProjectionPage(ctx context.Context, page store.PageQuery) ([]core.PendingProposal, int, error) {
 	s.pendingProjectionCalls++
-	return s.Store.PendingProposalsProjection(ctx)
+	return s.Store.PendingProposalsProjectionPage(ctx, page)
 }
 
 func (s *observedStore) ListJobs(ctx context.Context, taskID string) ([]core.Job, error) {

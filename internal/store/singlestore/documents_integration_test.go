@@ -761,3 +761,276 @@ func TestSingleStoreCorpusWindowIntegration(t *testing.T) {
 		t.Fatalf("page drift over several statements = %v", ids)
 	}
 }
+
+// planningHistoryArms spells the pending document proposals' three arms out,
+// so an arm that loses its workspace filter differs from it, and so does a
+// source that gains the task_context arm.
+const planningHistoryArms = `SELECT v.document_id AS proposal_id,d.title,'system_design' AS tier,v.version, CASE WHEN v.origin_task_id IS NOT NULL THEN 'task' WHEN v.origin_session_id IS NOT NULL THEN 'session' ELSE 'operator' END AS origin_type, coalesce(v.origin_task_id,v.origin_session_id,'') AS origin_id,'' AS target_kind,'' AS justification,v.created_at AS proposed_at ` +
+	`FROM system_design_versions v JOIN system_designs d ON d.workspace_id=v.workspace_id AND d.id=v.document_id WHERE v.workspace_id=? AND d.archived_at IS NULL AND NOT v.confirmed AND NOT v.dismissed ` +
+	`UNION ALL SELECT v.requirement_id,r.title,'requirement' AS tier,v.version, CASE WHEN v.origin_task_id <> '' THEN 'task' WHEN v.origin_session_id <> '' THEN 'session' WHEN v.origin_drift_id <> '' THEN 'drift' ELSE v.origin END AS origin_type, coalesce(nullif(v.origin_task_id,''),nullif(v.origin_session_id,''),nullif(v.origin_drift_id,''),'') AS origin_id,'' AS target_kind,'' AS justification,v.created_at AS proposed_at ` +
+	`FROM requirement_versions v JOIN requirements r ON r.workspace_id=v.workspace_id AND r.id=v.requirement_id WHERE v.workspace_id=? AND r.archived_at IS NULL AND NOT v.confirmed AND NOT v.retired AND v.version > coalesce(r.current_version,0) ` +
+	`UNION ALL SELECT d.id,d.statement,'decision' AS tier,NULL AS version, CASE WHEN d.origin_task_id IS NOT NULL THEN 'task' WHEN d.origin_session_id IS NOT NULL THEN 'session' ELSE 'operator' END AS origin_type, coalesce(d.origin_task_id,d.origin_session_id,'') AS origin_id,'' AS target_kind,'' AS justification,d.created_at AS proposed_at ` +
+	`FROM decisions d WHERE d.workspace_id=? AND d.status='proposed'`
+
+var planningHistoryPage = store.PageQuery{Limit: 2, Offset: 1}
+
+// planningHistoryKeys names each row a read returned. A failed read returns a
+// nil slice, which stays nil.
+func planningHistoryKeys[T any](rows []T, key func(T) string) []string {
+	if rows == nil {
+		return nil
+	}
+	keys := make([]string, len(rows))
+	for i, row := range rows {
+		keys[i] = key(row)
+	}
+	return keys
+}
+
+// planningHistoryReads calls each paged planning read once. selection is the
+// page statement before its filter, source is what the count reads, and window
+// is what the integration fixture serves for planningHistoryPage.
+var planningHistoryReads = []struct {
+	label     string
+	selection string
+	source    string
+	where     string
+	order     string
+	args      []any
+	window    []string
+	read      func(context.Context, *Store, store.PageQuery) (keys []string, total int, err error)
+}{
+	{"ListPlanningSessionPage", planningSessionSelect, "planning_sessions", " WHERE workspace_id=?", "updated_at DESC,id", []any{"demo"}, []string{"session-history-3", "session-history-2"}, func(ctx context.Context, s *Store, page store.PageQuery) ([]string, int, error) {
+		rows, total, err := s.ListPlanningSessionPage(ctx, page)
+		return planningHistoryKeys(rows, func(row core.PlanningSession) string { return row.ID }), total, err
+	}},
+	{"ListPlanningMessagePage", planningMessageSelect, "planning_messages", " WHERE workspace_id=? AND session_id=?", "seq", []any{"demo", "session-history-1"}, []string{"session-history-1 2", "session-history-1 3"}, func(ctx context.Context, s *Store, page store.PageQuery) ([]string, int, error) {
+		rows, total, err := s.ListPlanningMessagePage(ctx, "session-history-1", page)
+		return planningHistoryKeys(rows, func(row core.PlanningMessage) string { return fmt.Sprintf("%s %d", row.SessionID, row.Seq) }), total, err
+	}},
+	{"ListPlanningBundlePage", planningBundleSelect, "planning_bundles", " WHERE workspace_id=?", "created_at DESC,id", []any{"demo"}, []string{"bundle-history-2", "bundle-history-3"}, func(ctx context.Context, s *Store, page store.PageQuery) ([]string, int, error) {
+		rows, total, err := s.ListPlanningBundlePage(ctx, page)
+		return planningHistoryKeys(rows, func(row core.PlanningBundle) string { return row.ID }), total, err
+	}},
+	{"PendingProposalsProjectionPage", "SELECT proposal_id,title,tier,version,origin_type,origin_id,target_kind,justification,proposed_at FROM ( " + planningHistoryArms + " ) pending", "( " + planningHistoryArms + " ) pending", "", "proposed_at,tier,proposal_id,version", []any{"demo", "demo", "demo"}, []string{"system_design design-history v1", "decision DEC-1 v0"}, func(ctx context.Context, s *Store, page store.PageQuery) ([]string, int, error) {
+		rows, total, err := s.PendingProposalsProjectionPage(ctx, page)
+		return planningHistoryKeys(rows, func(row core.PendingProposal) string { return fmt.Sprintf("%s %s v%d", row.Tier, row.ID, row.Version) }), total, err
+	}},
+}
+
+// planningHistoryFixtureKeys are the two rows the scripted answers hold for
+// each read. The second proposal has no version.
+var planningHistoryFixtureKeys = map[string][]string{
+	"ListPlanningSessionPage":        {"row-1", "row-2"},
+	"ListPlanningMessagePage":        {"session-history-1 1", "session-history-1 2"},
+	"ListPlanningBundlePage":         {"row-1", "row-2"},
+	"PendingProposalsProjectionPage": {"requirement row-1 v1", "decision row-2 v0"},
+}
+
+// planningHistoryConnector answers the planning window reads with no server:
+// the count 5 and two rows. failure names the one step that fails: count,
+// page, scan of the second row, or iteration.
+func planningHistoryConnector(failure string) *monitorPageConnector {
+	at, list := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC), []byte(`[]`)
+	counts := func(query string) bool { return strings.HasPrefix(query, "SELECT COUNT(*)") }
+	answer := func(query string) ([]string, [][]driver.Value, error) {
+		if counts(query) {
+			if failure == "count" {
+				return nil, nil, injectedDriverError
+			}
+			return []string{"count"}, [][]driver.Value{{int64(5)}}, nil
+		}
+		if failure == "page" {
+			return nil, nil, injectedDriverError
+		}
+		rows := make([][]driver.Value, 2)
+		for i := range rows {
+			n, id := int64(i+1), fmt.Sprintf("row-%d", i+1)
+			switch {
+			case strings.Contains(query, "FROM planning_sessions"):
+				rows[i] = []driver.Value{"demo", id, id, "active", "bundle", "", "", "", "", "", "", "", "", "", int64(0), int64(0), "", []byte(`{}`), nil, at, at, nil}
+			case strings.Contains(query, "FROM planning_messages"):
+				rows[i] = []driver.Value{"demo", "session-history-1", n, "user", id, list, at}
+			case strings.Contains(query, "FROM planning_bundles"):
+				rows[i] = []driver.Value{id, "session-history-1", id, list, list, "pending", "", "", at, nil, "demo"}
+			case n == 1:
+				rows[i] = []driver.Value{id, id, "requirement", n, "operator", "", "", "", at}
+			default:
+				rows[i] = []driver.Value{id, id, "decision", nil, "operator", "", "", "", at}
+			}
+		}
+		if failure == "scan" {
+			// No scan target accepts this value.
+			for column := range rows[1] {
+				rows[1][column] = struct{}{}
+			}
+		}
+		return make([]string, len(rows[0])), rows, nil
+	}
+	return &monitorPageConnector{answer: answer, iteration: func(query string) error {
+		if failure == "iteration" && !counts(query) {
+			return injectedDriverError
+		}
+		return nil
+	}}
+}
+
+// TestSingleStorePlanningHistoryStatements pins the two statements of each
+// paged planning read: the count of the whole list, then one bounded select
+// with the same filter. Every statement, and each arm of the proposal union,
+// filters on the caller's workspace (DEC-197 rule 5; component-persistence).
+func TestSingleStorePlanningHistoryStatements(t *testing.T) {
+	for _, read := range planningHistoryReads {
+		t.Run(read.label, func(t *testing.T) {
+			connector := planningHistoryConnector("")
+			st, ctx := monitorPageStore(t, connector)
+			keys, total, err := read.read(ctx, st, planningHistoryPage)
+			if err != nil || total != 5 || !slices.Equal(keys, planningHistoryFixtureKeys[read.label]) {
+				t.Fatalf("rows %v of %d, err %v, want %v of 5", keys, total, err, planningHistoryFixtureKeys[read.label])
+			}
+			got := connector.recorded()
+			for i := range got {
+				got[i].query = strings.Join(strings.Fields(got[i].query), " ")
+			}
+			want := []monitorPageStatement{
+				{label: read.label, query: "SELECT COUNT(*) FROM " + read.source + read.where, args: read.args},
+				{label: read.label, query: strings.Join(strings.Fields(read.selection), " ") + read.where + " ORDER BY " + read.order + " LIMIT ? OFFSET ?", args: append(slices.Clone(read.args), 2, 1)},
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("statements\n%+v\nwant\n%+v", got, want)
+			}
+		})
+	}
+}
+
+// TestSingleStorePlanningHistoryFailures proves that a failure at any step of
+// a paged planning read returns no row and no count.
+func TestSingleStorePlanningHistoryFailures(t *testing.T) {
+	captureLog(t)
+	for _, read := range planningHistoryReads {
+		for _, failure := range []string{"count", "page", "scan", "iteration"} {
+			t.Run(read.label+"/"+failure, func(t *testing.T) {
+				// The same read of two good rows is the control.
+				st, ctx := monitorPageStore(t, planningHistoryConnector(""))
+				if keys, total, err := read.read(ctx, st, planningHistoryPage); err != nil || len(keys) != 2 || total != 5 {
+					t.Fatalf("control: rows %v of %d, err %v", keys, total, err)
+				}
+				st, ctx = monitorPageStore(t, planningHistoryConnector(failure))
+				keys, total, err := read.read(ctx, st, planningHistoryPage)
+				if err == nil || keys != nil || total != 0 {
+					t.Fatalf("rows %v of %d, err %v, want an error with no row and no count", keys, total, err)
+				}
+			})
+		}
+	}
+}
+
+// seedPlanningHistory stores three sessions, three messages, three bundles, and
+// three pending document proposals in one workspace, and one proposed task
+// context, which no page holds. first marks the first row of each list, and
+// rest marks every other row.
+func seedPlanningHistory(t *testing.T, st *Store, ctx context.Context, task core.Task, first, rest string) {
+	t.Helper()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	past := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	statements := []core.RequirementStatement{{ID: "REQ-1", Statement: "Bound the read."}}
+	for _, id := range []string{"req-history", "req-history-confirmed"} {
+		_, _, err := st.CreateRequirement(ctx, core.Requirement{ID: id, Slug: id, Title: "History" + first}, core.RequirementVersion{Content: "# History" + first, Statements: statements, Origin: core.RequirementOriginOperator, CreatedAt: past})
+		must(err)
+	}
+	_, _, err := st.ConfirmRequirementVersion(ctx, "req-history-confirmed", 1)
+	must(err)
+	_, _, err = st.CreateSystemDesign(ctx, core.SystemDesign{ID: "design-history", Slug: "design-history", Title: "History" + rest, Category: "Architecture"}, core.SystemDesignVersion{Content: "# History" + rest + "\n\n```conveyor:governs\n- repo: conveyor\n  paths:\n    - internal/**\n```", Origin: core.SystemDesignOriginOperator})
+	must(err)
+	_, err = st.ProposeDecision(ctx, core.Decision{ID: "DEC-1", Statement: "History" + rest, Context: "History.", AlternativesRejected: "None.", Origin: core.DecisionOriginOperator})
+	must(err)
+	must(st.CreateTask(ctx, task))
+	_, suppressed, err := st.ProposeTaskContext(ctx, core.TaskContextProposalInput{TaskID: task.ID, TargetKind: core.TaskContextProposalRequirement, TargetID: "req-history-confirmed", Source: core.TaskContextProposalTriage, Justification: "History context."})
+	must(err)
+	if suppressed {
+		t.Fatal("the context proposal was suppressed")
+	}
+	for n := 1; n <= 3; n++ {
+		marker := rest
+		if n == 1 {
+			marker = first
+		}
+		id := strconv.Itoa(n)
+		_, err = st.CreatePlanningSession(ctx, core.PlanningSession{ID: "session-history-" + id, Title: "History " + id + marker, Goal: core.PlanningGoalBundle})
+		must(err)
+		_, err = st.CreatePlanningBundle(ctx, core.PlanningBundle{ID: "bundle-history-" + id, SessionID: "session-history-1", Title: "History " + id + marker, CreatedAt: past.Add(-time.Duration(n) * time.Hour),
+			Documents: []core.PlanningBundleDocument{{Kind: core.PlanningBundleSystemDesign, ID: "design-history", Version: 1}},
+			Tasks:     []core.PlanningBundleTask{{MemberID: "one", Title: "History task", Body: "Fixture.", Repo: "conveyor"}}})
+		must(err)
+	}
+	// The messages move the first session to the front.
+	for n := 1; n <= 3; n++ {
+		marker := rest
+		if n == 1 {
+			marker = first
+		}
+		_, err = st.AppendPlanningMessage(ctx, core.PlanningMessage{SessionID: "session-history-1", Role: core.PlanningMessageUser, Content: fmt.Sprintf("History %d%s", n, marker)})
+		must(err)
+	}
+}
+
+// TestSingleStorePlanningHistoryIntegration records the statements that
+// SingleStore runs for one read of each planning list. The count is the only
+// statement without a bound, and no row outside the page reaches the store.
+func TestSingleStorePlanningHistoryIntegration(t *testing.T) {
+	st := integrationStore(t)
+	connector, err := mysql.NewConnector(sharedDatabase.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const offPage = "PLANNING-HISTORY-OFF-PAGE"
+	recorder := &selectedBytesRecorder{needles: [][]byte{[]byte(offPage)}}
+	db := sql.OpenDB(recordingConnector{Connector: connector, recorder: recorder})
+	t.Cleanup(func() { _ = db.Close() })
+	recorded := &Store{db: db, log: s2log.New(db)}
+	bind := func(workspace, rest string) context.Context {
+		ctx := store.WithActor(store.WithWorkspace(t.Context(), workspace), store.Actor{ID: "operator", Role: core.ActorHuman})
+		if _, err := st.CreateWorkspace(ctx, workspace, workspace, &config.Config{Workspace: workspace}); err != nil {
+			t.Fatal(err)
+		}
+		// The page starts at the second row, so the first row of each list
+		// carries the marker. So does every row of the other workspace.
+		id := workspace + "-task"
+		seedPlanningHistory(t, st, ctx, core.Task{ID: id, Workspace: workspace, Branch: "conveyor/" + id, Title: id, State: core.TaskQueued, NextStage: core.StageTriage}, " "+offPage, rest)
+		return ctx
+	}
+	ctx := bind("planning-history", "")
+	bind("planning-history-away", " "+offPage)
+	for _, read := range planningHistoryReads {
+		recorder.start()
+		keys, total, err := read.read(ctx, recorded, planningHistoryPage)
+		returned, _ := recorder.totals()
+		queries, hits := recorder.stop()
+		if err != nil || total != 3 || !slices.Equal(keys, read.window) {
+			t.Fatalf("%s: rows %v of %d, err %v, want %v of 3", read.label, keys, total, err, read.window)
+		}
+		// One count row and the two rows of the page reach the store.
+		if returned != 3 || len(hits) != 0 {
+			t.Fatalf("%s: %d rows reached the store, off-page rows from %v", read.label, returned, hits)
+		}
+		if len(queries) != 2 || !strings.HasPrefix(queries[0], "SELECT COUNT(*) FROM ") || !strings.HasSuffix(queries[1], " LIMIT ? OFFSET ?") {
+			t.Fatalf("%s: statements %q, want the count and then one bounded page", read.label, queries)
+		}
+		for _, query := range queries {
+			if !strings.Contains(query, "workspace_id=?") {
+				t.Fatalf("%s: statement %q has no workspace filter", read.label, query)
+			}
+		}
+		// The recorder sees the marker when the page holds the first row.
+		recorder.start()
+		_, _, err = read.read(ctx, recorded, store.PageQuery{Limit: 1})
+		if _, hits = recorder.stop(); err != nil || len(hits) != 1 {
+			t.Fatalf("%s: first row carries no marker: hits %v, err %v", read.label, hits, err)
+		}
+	}
+}
