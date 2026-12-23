@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -59,6 +60,9 @@ type e03TargetCase struct {
 	target map[string]any
 	// companions counts the events the act writes beside its audit.
 	companions map[string]int
+	// allow removes the row's one known storage difference between the first
+	// answer and its replay. Every other field still compares exactly.
+	allow func(first, replay map[string]string)
 }
 
 func runE03TargetAct(t *testing.T, x Fixture, a, b e03TargetCase) {
@@ -77,7 +81,11 @@ func runE03TargetAct(t *testing.T, x Fixture, a, b e03TargetCase) {
 
 	replay, err := a.act(ctx)
 	requireOK(t, err)
-	requireE03TargetSame(t, "the replay answer", first, freezeE03Target(replay))
+	repeated := freezeE03Target(replay)
+	if a.allow != nil {
+		a.allow(first, repeated)
+	}
+	requireE03TargetSame(t, "the replay answer", first, repeated)
 	requireE03TargetSame(t, "A after the replay", afterA.fields, snapE03Target(t, x, "A", a).fields)
 	requireE03TargetSame(t, "B after the replay", beforeB.fields, snapE03Target(t, x, "B", b).fields)
 
@@ -135,6 +143,38 @@ func requireE03TargetAudit(t *testing.T, c e03TargetCase, before, after []core.E
 	for kind, want := range c.companions {
 		if kinds[kind] != want {
 			t.Fatalf("the act wrote %d %s events, want %d: %v", kinds[kind], kind, want, kinds)
+		}
+	}
+}
+
+var (
+	e03TargetOrderTime    = regexp.MustCompile(`^\.WorkOrders\[\d+\]\.(CreatedAt|UpdatedAt|QueueEnteredAt|QueueDeadline)$`)
+	e03TargetRetainedHash = regexp.MustCompile(`^\.RetainedOrders\[\d+\]\.ClientTokenHash$`)
+)
+
+// allowE03TargetStoredTimes cuts four times of each retried order to the
+// microsecond that the databases keep. PostgreSQL returns the first answer
+// from process memory and the replay from the stored rows.
+func allowE03TargetStoredTimes(first, replay map[string]string) {
+	for _, fields := range []map[string]string{first, replay} {
+		for path, value := range fields {
+			if !e03TargetOrderTime.MatchString(path) {
+				continue
+			}
+			if at, err := time.Parse(time.RFC3339Nano, value); err == nil {
+				fields[path] = at.Truncate(time.Microsecond).Format(time.RFC3339Nano)
+			}
+		}
+	}
+}
+
+// allowE03TargetOmittedHash accepts an empty token hash on a retained order of
+// the replay. Both databases replay stored JSON, which leaves the hash out. A
+// hash that is neither empty nor the first answer's still differs.
+func allowE03TargetOmittedHash(first, replay map[string]string) {
+	for path, value := range replay {
+		if hash, ok := first[path]; ok && value == "" && e03TargetRetainedHash.MatchString(path) {
+			replay[path] = hash
 		}
 	}
 }
@@ -237,6 +277,7 @@ func seedE03TargetRetry(t *testing.T, x Fixture) e03TargetCase {
 		taskID: task.ID, orders: orderIDs(seats), rounds: []int{1}, audit: "review.round_retried",
 		target:     map[string]any{"request_id": request.RequestID, "task_id": task.ID, "prior_round": 1, "new_round": 2},
 		companions: map[string]int{"job.created": 2, "work_order.created": 2, "review.round_created": 1},
+		allow:      allowE03TargetStoredTimes,
 		act: func(ctx context.Context) (any, error) {
 			return RetryReviewRound(ctx, x.Backend, request, slices.Clone(jobs), slices.Clone(orders))
 		},
@@ -266,6 +307,7 @@ func seedE03TargetInterrupted(t *testing.T, x Fixture) e03TargetCase {
 		taskID: task.ID, orders: orderIDs(seats), rounds: []int{1}, audit: "review.round_recovered",
 		target:     map[string]any{"request_id": request.RequestID, "review_round": 1, "recovered_seats": 1, "retained_completed_seats": 1},
 		companions: map[string]int{"review.seat_recovered": 1, "review.seat_recovery_skipped": 1},
+		allow:      allowE03TargetOmittedHash,
 		act: func(ctx context.Context) (any, error) {
 			return RecoverInterruptedReviewRound(ctx, x.Backend, request, queueWindow)
 		},
