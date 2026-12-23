@@ -1507,12 +1507,14 @@ test('crate page shows the header, requirements with the uncovered mark, verbati
         }, `/v1/crates/${billing.id}/activity`)
       }
       expect(server.briefingPosts, name).toEqual(posts)
-      // The outcome: the request has ended with no notice, and the page made
-      // no second one after it read the briefing again.
+      // The outcome: the request ends with no notice, and the page makes no
+      // second one after it reads the briefing again. A notice shows once the
+      // busy status is gone, so that check comes first.
       await expect(shownHeadline, name).toHaveText(headline)
       if (headline === oldHeadline)
         await expect(section.locator('[data-briefing-account]'), name).toHaveText(oldAccount)
-      await expect(section.getByRole('alert').or(section.getByRole('status')), name).toHaveCount(0)
+      await expect(section.getByRole('status'), name).toHaveCount(0)
+      await expect(section.getByRole('alert'), `${name}: no briefing alert`).toHaveCount(0)
       expect(server.briefingPosts, name).toEqual(posts)
     } finally {
       await opened.close()
