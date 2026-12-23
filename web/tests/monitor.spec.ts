@@ -253,14 +253,14 @@ test.describe('the Monitor drift card', () => {
       await expect(card.getByText('Some changes did not load.'), name).toHaveCount(control === 'Try again' ? 1 : 0)
     }
     // Opens the page anew with this many records, and asks for the pages.
-    const open = async (count: number, pages: number) => {
+    const open = async (count: number, pages: number, whole = false) => {
       server.drift.demo = driftList(0, count)
       server.fail.clear()
       server.hold.clear()
-      server.whole = false
+      server.whole = whole
       server.reads = []
       await page.goto('/w/demo/monitor')
-      await soon(async () => (await shown()).length).toBe(Math.min(50, count))
+      await soon(async () => (await shown()).length).toBe(whole ? count : Math.min(50, count))
       for (let asked = 1; asked < pages; asked++) {
         await button('Load more').click()
         await soon(async () => (await shown()).length).toBe(Math.min(50 * (asked + 1), count))
@@ -496,12 +496,10 @@ test.describe('the Monitor drift card', () => {
     })
 
     await test.step('an older server that returns every record shows no control', async () => {
-      await open(0, 1)
-      server.whole = true
-      server.drift.demo = driftList(0, 120)
-      await poll([0])
+      await open(120, 1, true)
       await expectCard('older server', ids(server.drift.demo), 120, 'none')
-      expect(server.reads).toEqual(['demo 0'])
+      await poll([0])
+      await expectCard('older server after a poll', ids(server.drift.demo), 120, 'none')
     })
   })
 })

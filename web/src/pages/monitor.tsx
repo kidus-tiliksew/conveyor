@@ -113,7 +113,7 @@ export function MonitorPage() {
           {/* The workspace's reports with their filters in the address
               (component-feedback-reports invariant 26). */}
           <MonitorReports />
-          {/* The key drops the pages asked for on a workspace switch. */}
+          {/* A workspace switch starts the card again at the first page. */}
           <DriftCard key={workspace} workspace={workspace} status={status} />
           <Card className="mt-4" data-monitor-observations>
             <CardHeader>

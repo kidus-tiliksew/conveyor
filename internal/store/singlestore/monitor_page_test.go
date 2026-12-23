@@ -302,7 +302,7 @@ func TestMonitorStatusPageFailures(t *testing.T) {
 			st, ctx := monitorPageStore(t, connector)
 			status, err := st.MonitorStatusPage(ctx, true, monitorPageNow, monitor.StatusPageQuery{Limit: 2, Offset: 3})
 			if err == nil || !reflect.DeepEqual(status, monitor.Status{}) {
-				t.Fatalf("status=%+v err=%v, want an error and no status", status, err)
+				t.Fatalf("err=%v, want an error and no status; status=%+v", err, status)
 			}
 			if failure.statement != "" && hits != 1 {
 				t.Fatalf("the failure at %q was hit %d times, want once", failure.statement, hits)
