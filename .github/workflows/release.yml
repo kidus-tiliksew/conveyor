@@ -66,3 +66,15 @@ jobs:
             *-*) gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/checksums.txt --verify-tag --generate-notes --prerelease ;;
             *) gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/checksums.txt --verify-tag --generate-notes ;;
           esac
+      - name: Notify Conveyor Helm deployment
+        if: ${{ !contains(github.ref_name, '-') }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.CONVEYOR_HELM_DISPATCH_TOKEN }}
+        run: |
+          set -eu
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::notice::CONVEYOR_HELM_DISPATCH_TOKEN is not set; skipping funnelflux/conveyor-helm workflow_dispatch"
+            exit 0
+          fi
+          gh workflow run release.yaml --repo funnelflux/conveyor-helm --ref master
