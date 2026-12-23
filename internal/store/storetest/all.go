@@ -135,7 +135,8 @@ type Fixture struct {
 	// import internal/httpapi, because httpapi tests import storetest, so
 	// each conformance entry point constructs it
 	// (component-verification-strategy; component-lineage). The
-	// dependency-removal case requires it and never skips.
+	// dependency-removal case requires it and never skips. The TaskMap suite
+	// reads GET /v1/task-map through the same handler and requires it too.
 	LineageHTTP func(t *testing.T) http.Handler
 	// VerificationClaimReads observes the tasks whose verification rows
 	// ReconcileVerificationClaims reads in Workspace and returns a reader of

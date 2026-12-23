@@ -1048,11 +1048,30 @@ export interface ActivityPage {
 }
 
 // GET /v1/task-map: the Board map's one workspace-wide read (req-board-map
-// AC-3.1; component-http-api, Task map read). It carries no task body.
+// AC-3.1; component-http-api, Task map read). It carries no task body. It
+// states every word the map prints for a hidden dependency, a requirement's
+// status summary, and the legend, in display order (DEC-276).
 export interface TaskMapResponse {
   tasks: TaskMapItem[]
   requirements: TaskMapRequirement[]
+  // Each direct dependency of a returned task that is not itself in `tasks`,
+  // once.
+  hidden_dependencies: TaskMapHiddenDependency[]
+  status_labels: Array<{ id: TaskMapStatus; label: string }>
+  // `status` names the status whose icon and colour the group shows.
+  legend_groups: Array<{ id: TaskMapLegendGroupId; label: string; status: TaskMapStatus | 'merged' | 'closed' }>
 }
+
+export interface TaskMapHiddenDependency {
+  id: string
+  title: string
+  state: TaskState
+  label: string
+}
+
+export type TaskMapStatus = 'blocked' | 'plan_gate' | 'merge_gate' | 'needs_you' | 'running' | 'ready' | 'parked'
+
+export type TaskMapLegendGroupId = 'needs_you' | 'working' | 'queued' | 'blocked' | 'finished'
 
 export interface TaskMapItem {
   id: string

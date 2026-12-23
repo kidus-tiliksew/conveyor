@@ -1,6 +1,20 @@
 import { expect, type Locator, type Page } from '@playwright/test'
-import { buildModel, DONE, type GraphTask, type TaskGraphModel, walk } from '../src/components/board/map/graph-model'
-import type { NextActionCompact, TaskMapItem, TaskMapRequirement, TaskMapResponse } from '../src/lib/types'
+import {
+  buildModel,
+  completeTaskMap,
+  DONE,
+  type GraphTask,
+  labelOf,
+  type TaskGraphModel,
+  walk,
+} from '../src/components/board/map/graph-model'
+import type {
+  NextActionCompact,
+  TaskMapHiddenDependency,
+  TaskMapItem,
+  TaskMapRequirement,
+  TaskMapResponse,
+} from '../src/lib/types'
 import { test } from './helpers/bounded-detail'
 import { callerIdentity } from './helpers/caller-identity'
 import { waitForSheetSettled } from './helpers/sheet'
@@ -8,8 +22,9 @@ import { waitForSheetSettled } from './helpers/sheet'
 // The Board map (req-board-map v3; req-operator-next-action AC-1.7, AC-3.4,
 // AC-6.1; component-web-task-surfaces, Board map). GET /v1/task-map is mocked
 // in the shape internal/httpapi/task_map.go serves, so every assertion reads
-// the rendering of the server's stated next actions and relations; the map
-// derives no actor, kind, or reason of its own (DEC-61).
+// the rendering of the server's stated next actions, relations, and labels; the
+// map derives no actor, kind, or reason and prints no label of its own
+// (DEC-276).
 
 const at = '2026-10-18T09:00:00Z'
 
@@ -135,11 +150,77 @@ interface MapRead {
 
 type MapServer = (read: MapRead) => TaskMapResponse
 
-const defaultServer: MapServer = ({ repositories, includeFinished }) => {
-  const tasks = [...openTasks, ...finishedPrerequisites, ...(includeFinished ? [finishedOnly] : [])]
+// The words internal/store/task_map.go serves, in its order.
+const servedWords: Pick<TaskMapResponse, 'status_labels' | 'legend_groups'> = {
+  status_labels: [
+    { id: 'blocked', label: 'Blocked' },
+    { id: 'plan_gate', label: 'Plan gate' },
+    { id: 'merge_gate', label: 'Merge gate' },
+    { id: 'needs_you', label: 'Needs you' },
+    { id: 'running', label: 'Running' },
+    { id: 'ready', label: 'Ready' },
+    { id: 'parked', label: 'Parked' },
+  ],
+  legend_groups: [
+    { id: 'needs_you', label: 'Needs you', status: 'needs_you' },
+    { id: 'working', label: 'Working', status: 'running' },
+    { id: 'queued', label: 'Queued', status: 'ready' },
+    { id: 'blocked', label: 'Blocked', status: 'blocked' },
+    { id: 'finished', label: 'Finished', status: 'merged' },
+  ],
+}
+
+// The server's entry for each dependency an answer names and does not carry.
+function hiddenDependencies(tasks: TaskMapItem[], all: TaskMapItem[]): TaskMapHiddenDependency[] {
+  const carried = new Set(tasks.map((item) => item.id))
+  const named = new Set(tasks.flatMap((item) => item.depends_on))
+  return all
+    .filter((item) => named.has(item.id) && !carried.has(item.id))
+    .sort((a, b) => (a.id < b.id ? -1 : 1))
+    .map(({ id, title, state }) => ({
+      id,
+      title,
+      state,
+      label: state === 'merged' ? 'Merged' : state === 'closed' ? 'Closed' : 'Hidden by the repository filter',
+    }))
+}
+
+function serveTasks(open: TaskMapItem[], { repositories, includeFinished }: MapRead): TaskMapResponse {
+  const all = [...open, ...finishedPrerequisites, finishedOnly]
+  const tasks = all.filter(
+    (item) =>
+      (includeFinished || item !== finishedOnly) && (repositories.length === 0 || repositories.includes(item.repo)),
+  )
+  return { tasks, requirements, hidden_dependencies: hiddenDependencies(tasks, all), ...servedWords }
+}
+
+const defaultServer: MapServer = (read) => serveTasks(openTasks, read)
+
+// A server whose web task n1 waits on a2 in the other repository, and whose
+// words the page does not hold: only a page that prints the served ones shows
+// them.
+const distinctServer: MapServer = (read) => {
+  const waiting = task('n1', 'Tidy the web build', queued, {
+    repo: 'web',
+    state: 'queued',
+    depends: ['a2'],
+    blocking: ['a2'],
+  })
+  const map = serveTasks(
+    openTasks.map((item) => (item.id === 'n1' ? waiting : item)),
+    read,
+  )
   return {
-    tasks: tasks.filter((item) => repositories.length === 0 || repositories.includes(item.repo)),
-    requirements,
+    ...map,
+    hidden_dependencies: map.hidden_dependencies.map((entry) =>
+      entry.id === 'a2' ? { ...entry, label: 'Outside slice' } : entry,
+    ),
+    status_labels: map.status_labels.map((entry) =>
+      entry.id === 'blocked' ? { ...entry, label: 'Awaiting input' } : entry,
+    ),
+    legend_groups: map.legend_groups.map((entry) =>
+      entry.id === 'working' ? { ...entry, label: 'In motion' } : entry,
+    ),
   }
 }
 
@@ -446,7 +527,8 @@ test('selecting a requirement flies to its single-home group, flowing into the r
 test('task nodes print the stated label with a mark from the stated actor, and waiting is a separate mark', async ({
   page,
 }) => {
-  await mockMap(page)
+  let server = defaultServer
+  await mockMap(page, (read) => server(read))
   await page.goto('/?view=map&scope=req-alpha')
   await expect(node(page, 'a1')).toBeVisible()
   await page.goto('/?view=map&arrangement=dependencies')
@@ -485,6 +567,30 @@ test('task nodes print the stated label with a mark from the stated actor, and w
   await page.getByRole('button', { name: 'Status details' }).click()
   await expect(page.getByRole('button', { name: '3 Blocked by a dependency' })).toBeVisible()
   await expect(page.getByRole('button', { name: '1 Job failed' })).toBeVisible()
+
+  // The map prints the server's words, not its own: a hidden dependency's
+  // label, then a requirement's status summary, then a legend group.
+  server = distinctServer
+  await page.goto('/?view=map&arrangement=dependencies&focus=n1')
+  await page.getByRole('combobox', { name: 'Repository' }).selectOption('web')
+  await expect(panel(page).getByRole('button', { name: /Build the alpha store/ })).toContainText('a2 · Outside slice')
+  await page.getByRole('combobox', { name: 'Repository' }).selectOption('')
+  await expect(node(page, 'a1')).toBeVisible()
+  await page.goto('/?view=map&scope=req-alpha')
+  await zoomToCards(page)
+  const summary = page.getByTestId('rf__node-doc:req-alpha')
+  await expect(summary.getByTitle('Awaiting input', { exact: true })).toHaveText('2')
+  await expect(summary.getByTitle('Running', { exact: true })).toHaveText('1')
+  await expect(summary.getByTitle('Blocked', { exact: true })).toHaveCount(0)
+  for (const arrangement of ['Requirements', 'Dependencies']) {
+    await page.getByRole('button', { name: arrangement }).click()
+    await expect(taskNodes(page).first()).toBeVisible()
+    const legend = page.getByRole('button', { name: /^\d+\s*In motion$/ })
+    await expect(legend).toContainText('In motion')
+    await expect(legend).toHaveAttribute('title', 'Highlight In motion')
+    await expect(page.getByTitle('Highlight Queued', { exact: true })).toBeVisible()
+    await expect(page.getByTitle('Highlight Working', { exact: true })).toHaveCount(0)
+  }
 })
 
 test('selecting a task traces both directions, dims the rest, draws its cross-cluster edges, and opens the panel', async ({
@@ -566,7 +672,8 @@ test('the dependency arrangement lays every open task and its finished prerequis
 })
 
 test('repository and Finished filters travel to the one map read in both arrangements', async ({ page }) => {
-  const seen = await mockMap(page)
+  let server = defaultServer
+  const seen = await mockMap(page, (read) => server(read))
   await page.goto('/?view=map')
   await expect(group(page, 'req-alpha')).toBeVisible()
   expect(seen.reads.at(-1)).toEqual({ repositories: [], includeFinished: false })
@@ -593,6 +700,19 @@ test('repository and Finished filters travel to the one map read in both arrange
   await expect(group(page, '__none')).toBeVisible()
   await expect(group(page, 'req-alpha')).toHaveCount(0)
   expect(seen.taskOperations).toBe(0)
+
+  // A dependency the filter hides keeps its place in the panel, with the
+  // title and label the server states for it, in both arrangements.
+  server = distinctServer
+  for (const arrangement of ['requirements', 'dependencies']) {
+    await page.goto(`/?view=map&arrangement=${arrangement}&focus=n1`)
+    const upstream = panel(page).getByRole('button', { name: /Build the alpha store/ })
+    await expect(upstream).toContainText('a2 · Agent working')
+    await page.getByRole('combobox', { name: 'Repository' }).selectOption('web')
+    await expect(upstream).toContainText('a2 · Outside slice')
+    await expect(node(page, 'n1')).toBeVisible()
+    await expect(node(page, 'a2')).toHaveCount(0)
+  }
 })
 
 test('opening a task shows the Board sheet over the map, and closing it returns to the same position', async ({
@@ -656,7 +776,12 @@ test('500 open and 2,000 finished tasks show their groups, tasks, and edges with
     merged_task_count: 80,
     total_task_count: 100,
   }))
-  await mockMap(page, () => ({ tasks: [...open, ...done], requirements: entries }))
+  await mockMap(page, () => ({
+    tasks: [...open, ...done],
+    requirements: entries,
+    hidden_dependencies: [],
+    ...servedWords,
+  }))
   // AC-3.2 bounds the time from the completed data read to the rendered map,
   // so the window holds only the dashboard's own work. The fetch wrapper
   // passes the original response through and stamps the read when the
@@ -737,7 +862,10 @@ async function failMapReads(page: Page) {
 }
 
 test('a failed first read offers Retry, which loads the map', async ({ page }) => {
-  const seen = await mockMap(page)
+  // The incomplete answers retry once each before the alert shows.
+  test.setTimeout(60_000)
+  let server = defaultServer
+  const seen = await mockMap(page, (read) => server(read))
   const control = await failMapReads(page)
   control.failing = true
   await page.goto('/?view=map')
@@ -750,6 +878,55 @@ test('a failed first read offers Retry, which loads the map', async ({ page }) =
   await expect(group(page, 'req-alpha')).toBeVisible()
   await expect(alert).toHaveCount(0)
   expect(seen.reads.length).toBeGreaterThan(0)
+
+  // An answer that lacks something the map prints is a failed read too: an
+  // older server's, one with a blank label, and one that names a dependency it
+  // does not describe. The map guesses nothing and draws no part of it.
+  const without = (field: keyof TaskMapResponse): MapServer => {
+    return (read) => ({ ...defaultServer(read), [field]: undefined }) as unknown as TaskMapResponse
+  }
+  const incomplete: Array<[string, MapServer]> = [
+    ['no hidden dependencies', without('hidden_dependencies')],
+    ['no status labels', without('status_labels')],
+    ['no legend groups', without('legend_groups')],
+    [
+      'a blank label',
+      (read) => ({
+        ...defaultServer(read),
+        status_labels: servedWords.status_labels.map((entry) => ({ ...entry, label: ' ' })),
+      }),
+    ],
+    [
+      'an undescribed dependency',
+      (read) => ({ ...defaultServer(read), tasks: openTasks.filter((item) => item.id !== 'a2') }),
+    ],
+  ]
+  for (const [name, answer] of incomplete) {
+    server = answer
+    await page.goto('/?view=map')
+    await expect(alert, name).toContainText('The server sent an incomplete map.')
+    await expect(groups(page), name).toHaveCount(0)
+    server = defaultServer
+    await alert.getByRole('button', { name: 'Retry' }).click()
+    await expect(group(page, 'req-alpha'), name).toBeVisible()
+    await expect(alert, name).toHaveCount(0)
+  }
+
+  // An incomplete refresh keeps the last complete map and says so.
+  await page.route(
+    '**/v1/workspaces/demo/changes',
+    (route) => route.fulfill({ contentType: 'text/event-stream', body: 'event: activity\ndata: {}\n\n' }),
+    { times: 1 },
+  )
+  server = without('status_labels')
+  await page.evaluate(() => window.dispatchEvent(new Event('online')))
+  const notice = page.getByRole('status').filter({ hasText: 'Could not refresh the map' })
+  await expect(notice).toBeVisible()
+  await expect(group(page, 'req-alpha')).toBeVisible()
+  server = defaultServer
+  await notice.getByRole('button', { name: 'Retry' }).click()
+  await expect(notice).toHaveCount(0)
+  await expect(group(page, 'req-alpha')).toBeVisible()
 })
 
 // Serves the ELK worker script with a wrapper that fails every real layout
@@ -859,8 +1036,31 @@ test('buildModel keeps its output on a fixture with a diamond, cycles, stubs, an
     // Dependencies the repository filter hid: one still blocking, one merged.
     task('h1', 'Waits on a hidden task', blocked, { depends: ['hidden', 'gone'], blocking: ['hidden'] }),
     task('h2', 'After the hidden wait', queued, { depends: ['h1'] }),
+    // Hidden dependencies whose served state the two arrays and the next
+    // action contradict: running but not listed as blocking, merged but listed
+    // as closed, and closed but listed as only blocking.
+    task(
+      'h3',
+      'Waits on contradicted tasks',
+      { ...blocked, blocked_by: [{ task_id: 'late', title: 'Stale title', state: 'queued' }] },
+      { depends: ['live', 'late', 'shut', 'blank'], blocking: ['late', 'shut'], closedBlockers: ['late'] },
+    ),
   ]
-  const model = buildModel(items)
+  const hiddenEntries: TaskMapHiddenDependency[] = [
+    { id: 'blank', title: '', state: 'queued', label: 'Outside slice' },
+    { id: 'gone', title: 'Gone root', state: 'merged', label: 'Landed' },
+    { id: 'hidden', title: 'hidden', state: 'queued', label: 'Outside slice' },
+    { id: 'late', title: 'Late blocker', state: 'merged', label: 'Landed' },
+    { id: 'live', title: 'Live blocker', state: 'running', label: 'Outside slice' },
+    { id: 'shut', title: 'Shut blocker', state: 'closed', label: 'Dropped' },
+  ]
+  const map: TaskMapResponse = {
+    tasks: items,
+    requirements: [],
+    hidden_dependencies: hiddenEntries,
+    ...servedWords,
+  }
+  const model = buildModel(completeTaskMap(map))
   // The walk-based counts, unchanged.
   expect(model.unblocks).toEqual(walkedCounts(model))
   // And spelled out.
@@ -878,16 +1078,36 @@ test('buildModel keeps its output on a fixture with a diamond, cycles, stubs, an
     s2: 0,
     h1: 1,
     h2: 0,
+    h3: 0,
     hidden: 2,
     gone: 2,
+    live: 1,
+    late: 1,
+    shut: 1,
+    blank: 1,
   }
   expect(Object.fromEntries(model.unblocks)).toEqual(expected)
   // Dependents keep their order, a repeated dependency included.
   expect(model.dependents.get('d1')).toEqual(['d2', 'd3', 'd3'])
   expect(model.dependents.get('s1')).toEqual(['s1', 's2'])
-  // Hidden dependencies stay stubs, typed from the dependent's edge.
+  // Hidden dependencies stay stubs, with the served title, state, and label.
   const stub = (id: string) => model.tasks.get(id) as GraphTask
   expect([stub('hidden').stub, stub('hidden').status]).toEqual([true, 'parked'])
   expect([stub('gone').stub, stub('gone').status]).toEqual([true, 'merged'])
   expect(model.tasks.get('h1')?.blocking).toEqual([{ id: 'hidden', title: 'hidden', unsatisfiable: false }])
+  const stubs = [...model.tasks.values()].filter((entry) => entry.stub)
+  expect(stubs.map((entry) => [entry.id, entry.title, entry.state, entry.status, labelOf(entry)])).toEqual([
+    ['hidden', 'hidden', 'queued', 'parked', 'Outside slice'],
+    ['gone', 'Gone root', 'merged', 'merged', 'Landed'],
+    ['live', 'Live blocker', 'running', 'parked', 'Outside slice'],
+    ['late', 'Late blocker', 'merged', 'merged', 'Landed'],
+    ['shut', 'Shut blocker', 'closed', 'closed', 'Dropped'],
+    // Only a blank stored title falls back to the ID.
+    ['blank', 'blank', 'queued', 'parked', 'Outside slice'],
+  ])
+  // The dependency marks still follow the two arrays.
+  expect(model.tasks.get('h3')?.blocking).toEqual([
+    { id: 'late', title: 'Late blocker', unsatisfiable: true },
+    { id: 'shut', title: 'Shut blocker', unsatisfiable: false },
+  ])
 })

@@ -5,7 +5,7 @@ import { memo } from 'react'
 import type { RequirementInsightTab } from '../../../lib/types'
 import { cn } from '../../../lib/utils'
 import type { GraphStatus } from './graph-model'
-import { statusIcon, statusMeta } from './graph-model'
+import { statusIcon, statusMeta, summaryOrder } from './graph-model'
 import { HUB_HEIGHT, HUB_WIDTH } from './layout'
 import { TITLE_ZOOM } from './task-node'
 
@@ -19,6 +19,8 @@ export interface DocStats {
 export type HubNodeData = {
   doc: { id: string; title: string; kind: 'requirement' | 'design' }
   stats: DocStats
+  // The served label of each status the summary counts.
+  statusLabels: Map<GraphStatus, string>
   emphasis: 'focus' | 'chain' | 'dim' | 'normal'
   vertical?: boolean
   // Present for a requirement's node on the map: the insight tab its panel
@@ -75,8 +77,6 @@ function InsightToolbar({ tab, onOpen }: NonNullable<HubNodeData['insight']>) {
     </div>
   )
 }
-// Every open treatment statusOf yields, the neutral one included.
-const summaryOrder: GraphStatus[] = ['blocked', 'plan_gate', 'merge_gate', 'needs_you', 'running', 'ready', 'parked']
 
 export const HubNode = memo(function HubNode({ data }: NodeProps<HubFlowNode>) {
   const { doc, stats, emphasis } = data
@@ -145,7 +145,7 @@ export const HubNode = memo(function HubNode({ data }: NodeProps<HubFlowNode>) {
                     <span
                       key={status}
                       className="inline-flex items-center gap-1 text-[11px] text-muted"
-                      title={statusMeta[status].label}
+                      title={data.statusLabels.get(status)}
                     >
                       <StatusIcon aria-hidden className={cn('size-3', statusMeta[status].tone)} />
                       {stats.byStatus[status]}
