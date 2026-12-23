@@ -68,6 +68,7 @@ func runWorkOrders(t *testing.T, x Fixture) {
 	t.Run("PlainReleaseRecovery", func(t *testing.T) { runPlainReleaseRecovery(t, x) })
 	t.Run("ImplementClaimDesignPins", func(t *testing.T) { runImplementClaimDesignPins(t, x) })
 	t.Run("WorkOrderRefusals", func(t *testing.T) { runWorkOrderRefusals(t, x) })
+	t.Run("WorkOrderClaimRules", func(t *testing.T) { runWorkOrderClaimRules(t, x) })
 	st, ctx := x.Backend, x.Context
 	order := newAggregateOrder(t, x)
 	claim := core.WorkOrderClaim{ClaimantID: "worker", SessionID: "session", ClientToken: "fixture", Lease: time.Minute, ExecutionTimeout: time.Hour}
