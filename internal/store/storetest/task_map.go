@@ -1002,6 +1002,8 @@ type taskMapEnvelope struct {
 		Label  string `json:"label"`
 		Status string `json:"status"`
 	} `json:"legend_groups"`
+	FinishedTaskCount    *int  `json:"finished_task_count"`
+	FinishedTasksOmitted *bool `json:"finished_tasks_omitted"`
 }
 
 type taskMapHiddenWire struct {
@@ -1013,9 +1015,10 @@ type taskMapHiddenWire struct {
 
 // readTaskMapRoute reads GET /v1/task-map through the real handler, checks
 // the parts every answer carries whatever it selects, and returns the decoded
-// answer with its raw body. Every array is present and sorted, each hidden
-// dependency carries exactly four fields, and the status and legend labels
-// are complete and in order.
+// answer with its raw body. The answer holds exactly its five arrays, and
+// both finished fields when the query includes finished tasks. Every array is
+// present and sorted, each hidden dependency carries exactly four fields, and
+// the status and legend labels are complete and in order.
 func readTaskMapRoute(t *testing.T, x Fixture, query string) (taskMapEnvelope, string) {
 	t.Helper()
 	if x.LineageHTTP == nil {
@@ -1030,14 +1033,29 @@ func readTaskMapRoute(t *testing.T, x Fixture, query string) (taskMapEnvelope, s
 	if response.Code != http.StatusOK {
 		t.Fatalf("%s status=%d body=%s", query, response.Code, raw)
 	}
-	var fields map[string][]map[string]json.RawMessage
+	var fields map[string]json.RawMessage
 	requireOK(t, json.Unmarshal([]byte(raw), &fields))
-	for _, name := range []string{"tasks", "requirements", "hidden_dependencies", "status_labels", "legend_groups"} {
+	wantFields := []string{"tasks", "requirements", "hidden_dependencies", "status_labels", "legend_groups"}
+	arrays := map[string][]map[string]json.RawMessage{}
+	for _, name := range wantFields {
+		var array []map[string]json.RawMessage
+		if err := json.Unmarshal(fields[name], &array); err != nil || array == nil {
+			t.Fatalf("%s answered no %s array (%v): %s", query, name, err, raw)
+		}
+		arrays[name] = array
+	}
+	if strings.Contains(query, "include_finished=true") {
+		wantFields = append(wantFields, "finished_task_count", "finished_tasks_omitted")
+	}
+	for _, name := range wantFields {
 		if fields[name] == nil {
-			t.Fatalf("%s answered no %s array: %s", query, name, raw)
+			t.Fatalf("%s answered no %s: %s", query, name, raw)
 		}
 	}
-	for _, entry := range fields["hidden_dependencies"] {
+	if len(fields) != len(wantFields) {
+		t.Fatalf("%s answered %d fields, want %v: %s", query, len(fields), wantFields, raw)
+	}
+	for _, entry := range arrays["hidden_dependencies"] {
 		keys := make([]string, 0, len(entry))
 		for key := range entry {
 			keys = append(keys, key)
@@ -1238,7 +1256,7 @@ func runTaskMapUnresolved(t *testing.T) {
 	waiting := core.Task{ID: "waiting", Repo: web, State: core.TaskQueued}
 	edges := map[string][]string{waiting.ID: {"target"}}
 	assemble := func(repositories []string, targets map[string]store.TaskHead) (store.TaskMap, error) {
-		return store.AssembleTaskMap(store.TaskMapQuery{Repositories: repositories}, []core.Task{waiting}, edges, targets, nil)
+		return store.AssembleTaskMap(store.TaskMapQuery{Repositories: repositories}, []core.Task{waiting}, edges, targets, nil, nil)
 	}
 	head := func(state core.TaskState) map[string]store.TaskHead {
 		return map[string]store.TaskHead{"target": {ID: "target", Title: "Target", State: state}}
@@ -1276,4 +1294,769 @@ func runTaskMapUnresolved(t *testing.T) {
 			t.Fatalf("%s target returned a partial map: %+v", name, got)
 		}
 	}
+}
+
+// taskMapBound is one fresh workspace of the Finished bound cases: three open
+// tasks and 103 finished ones, three more than the map adds on request.
+type taskMapBound struct {
+	Fixture
+	ctx    context.Context
+	prefix string
+	base   time.Time
+	// created counts down, so a task created later is older than the tasks
+	// before it and creation order never matches finish order.
+	created time.Time
+	times   map[string]time.Time
+}
+
+func newTaskMapBound(t *testing.T, factory Factory) *taskMapBound {
+	t.Helper()
+	x := factory.fresh(t, taskMapRepos())
+	now := time.Now().UTC().Truncate(time.Second)
+	return &taskMapBound{
+		Fixture: x, ctx: store.WithActor(x.Context, store.Actor{ID: requirementConformanceActor, Role: core.ActorHuman}),
+		prefix: "bound-" + core.NewTaskID(), base: now.Add(time.Hour), created: now.Add(-time.Hour), times: map[string]time.Time{},
+	}
+}
+
+func (b *taskMapBound) id(name string) string { return b.prefix + "-" + name }
+
+func (b *taskMapBound) task(t *testing.T, name, repo string, state core.TaskState, dependencies ...string) string {
+	t.Helper()
+	id := b.id(name)
+	b.created = b.created.Add(-time.Second)
+	requireOK(t, b.Backend.CreateTaskWithDependencies(b.ctx, core.Task{ID: id, Workspace: b.Workspace, Repo: repo, BaseBranch: "main", Branch: "conveyor/task-" + id, Title: "Bound " + name, Body: taskMapBodySentinel, State: state, NextStage: core.StageImplement, CreatedAt: b.created}, dependencies))
+	return id
+}
+
+// finish moves an open task to merged or closed through its command.
+func (b *taskMapBound) finish(t *testing.T, id string, state core.TaskState) {
+	t.Helper()
+	command := core.TaskMergeRecover
+	if state == core.TaskClosed {
+		command = core.TaskCancel
+	}
+	if _, err := taskops.New(b.Backend).Perform(b.ctx, id, taskops.Command{Kind: command}); err != nil {
+		t.Fatalf("%s %s: %v", id, command, err)
+	}
+}
+
+// rank records when a finished task moved to its finished state, as an offset
+// from the fixture's base time. applyRanks stores the recorded times.
+func (b *taskMapBound) rank(id string, offset time.Duration) { b.times[id] = b.base.Add(offset) }
+
+// filler creates finished tasks in repo, the first one the newest: task i
+// ranks n-i seconds after the base.
+func (b *taskMapBound) filler(t *testing.T, repo string, n int) []string {
+	t.Helper()
+	ids := make([]string, n)
+	for i := range ids {
+		ids[i] = b.task(t, fmt.Sprintf("recent-%03d", i), repo, core.TaskMerged)
+		b.rank(ids[i], time.Duration(n-i)*time.Second)
+	}
+	return ids
+}
+
+// applyRanks gives each ranked task its finish time. A durable backend stores
+// it in the row. The volatile backend reads the latest move to the current
+// finished state, so a later move is appended to its ledger.
+func (b *taskMapBound) applyRanks(t *testing.T) {
+	t.Helper()
+	if b.SetMapFinishedTimes != nil {
+		times := make(map[string]time.Time, len(b.times))
+		for id, at := range b.times {
+			times[id] = at.Truncate(time.Microsecond)
+		}
+		b.SetMapFinishedTimes(t, b.ctx, times)
+		return
+	}
+	if b.Backend.IsDurable() {
+		t.Fatal("a durable conformance fixture must provide SetMapFinishedTimes")
+	}
+	for id, at := range b.times {
+		task, err := b.Backend.GetTask(b.ctx, id)
+		requireOK(t, err)
+		if !core.TaskTerminal(task.State) {
+			t.Fatalf("ranked task %s is %s", id, task.State)
+		}
+		requireOK(t, b.Backend.AppendEvent(b.ctx, core.Event{TaskID: id, Kind: "task.state_changed", ActorRole: core.ActorSystem, At: at, Payload: core.JSONPayload(map[string]any{"from": core.TaskQueued, "to": task.State})}))
+	}
+}
+
+// read returns the map and its finished node IDs.
+func (b *taskMapBound) read(t *testing.T, finished bool, repositories ...string) (store.TaskMap, []string) {
+	t.Helper()
+	got, err := b.Backend.ListTaskMap(b.ctx, store.TaskMapQuery{Repositories: repositories, IncludeFinished: finished})
+	requireOK(t, err)
+	ids := []string{}
+	for _, node := range got.Tasks {
+		if core.TaskTerminal(node.Task.State) {
+			ids = append(ids, node.Task.ID)
+		}
+	}
+	return got, ids
+}
+
+// requirement creates one requirement and confirms its version on request.
+func (b *taskMapBound) requirement(t *testing.T, name string, confirm bool) string {
+	t.Helper()
+	id := "req-" + b.id(name)
+	_, version, err := b.Backend.CreateRequirement(b.ctx, core.Requirement{ID: id, Title: "Bound " + name}, core.RequirementVersion{Content: "# Bound " + name, Origin: core.RequirementOriginOperator, Statements: []core.RequirementStatement{{ID: "REQ-1", Statement: "The map counts " + name + "."}}})
+	requireOK(t, err)
+	if confirm {
+		_, _, err = b.Backend.ConfirmRequirementVersion(b.ctx, id, version.Version)
+		requireOK(t, err)
+	}
+	return id
+}
+
+func (b *taskMapBound) attach(t *testing.T, taskID string, requirements ...string) {
+	t.Helper()
+	_, err := b.Backend.UpdateTaskContext(b.ctx, taskID, store.TaskContextChange{Add: store.TaskContextInput{RequirementIDs: requirements}})
+	requireOK(t, err)
+}
+
+// opens creates n more open tasks in repo, so a case holds three.
+func (b *taskMapBound) opens(t *testing.T, repo string, n int) {
+	t.Helper()
+	for i := range n {
+		b.task(t, fmt.Sprintf("open-%d", i), repo, core.TaskQueued)
+	}
+}
+
+// RunTaskMapFinishedBound holds the map's Finished read to its fixed limit on
+// every backend: the newest finished tasks of the repository selection and
+// every finished task that selected open work needs
+// (component-web-task-surfaces, How it works 1 and 3; DEC-197).
+func RunTaskMapFinishedBound(t *testing.T, factory Factory) {
+	for _, c := range []struct {
+		name string
+		run  func(*testing.T, *taskMapBound)
+	}{
+		{"open", runTaskMapBoundOpen},
+		{"overlap", runTaskMapBoundOverlap},
+		{"older", runTaskMapBoundOlder},
+		{"repositories", runTaskMapBoundRepositories},
+		{"tie", runTaskMapBoundTie},
+		{"scope", runTaskMapBoundScope},
+		{"whole", runTaskMapBoundWhole},
+		{"pairs", runTaskMapBoundPairs},
+	} {
+		t.Run(c.name, func(t *testing.T) { c.run(t, newTaskMapBound(t, factory)) })
+	}
+	t.Run("countBoundary", runTaskMapBoundCount)
+}
+
+// wantFinished checks a read's finished nodes as one set without duplicates,
+// and then what the read says it left out.
+func (b *taskMapBound) wantFinished(t *testing.T, got store.TaskMap, ids, want []string, count int) {
+	t.Helper()
+	want = slices.Sorted(slices.Values(want))
+	if len(ids) != len(want) {
+		t.Fatalf("finished nodes=%d want %d", len(ids), len(want))
+	}
+	if !slices.Equal(ids, want) {
+		t.Fatalf("finished nodes=%v want %v", ids, want)
+	}
+	if got.FinishedTaskCount != count || got.FinishedTasksOmitted != (count > len(want)) {
+		t.Fatalf("finished count=%d omitted=%t, want %d and %t", got.FinishedTaskCount, got.FinishedTasksOmitted, count, count > len(want))
+	}
+}
+
+// wantDefault checks the default read's finished nodes and that it states no
+// finished count.
+func (b *taskMapBound) wantDefault(t *testing.T, want []string, repositories ...string) store.TaskMap {
+	t.Helper()
+	got, ids := b.read(t, false, repositories...)
+	if !slices.Equal(ids, slices.Sorted(slices.Values(want))) {
+		t.Fatalf("default finished nodes=%v want %v", ids, want)
+	}
+	if got.FinishedTaskCount != 0 || got.FinishedTasksOmitted {
+		t.Fatalf("default read states finished count=%d omitted=%t", got.FinishedTaskCount, got.FinishedTasksOmitted)
+	}
+	return got
+}
+
+// runTaskMapBoundOverlap: the needed task is among the newest 100, so it takes
+// one of their places and is returned once.
+func runTaskMapBoundOverlap(t *testing.T, b *taskMapBound) {
+	needed := b.task(t, "needed", "conveyor", core.TaskQueued)
+	b.task(t, "open", "conveyor", core.TaskQueued, needed)
+	b.opens(t, "conveyor", 2)
+	b.finish(t, needed, core.TaskMerged)
+	recent := b.filler(t, "conveyor", 99)
+	b.rank(needed, 50*time.Second+time.Millisecond)
+	for i := range 3 {
+		b.rank(b.task(t, fmt.Sprintf("old-%d", i), "conveyor", core.TaskMerged), -time.Duration(i+1)*time.Second)
+	}
+	b.applyRanks(t)
+	got, finished := b.read(t, true)
+	if len(finished) != store.DefaultHistoryPageLimit {
+		t.Fatalf("finished nodes=%d want %d", len(finished), store.DefaultHistoryPageLimit)
+	}
+	want := append(slices.Clone(recent), needed)
+	b.wantFinished(t, got, finished, want, 103)
+	b.wantDefault(t, []string{needed})
+	// The same answers with every task inside a selection.
+	got, finished = b.read(t, true, "conveyor")
+	b.wantFinished(t, got, finished, want, 103)
+	b.wantDefault(t, []string{needed}, "conveyor")
+}
+
+// runTaskMapBoundOlder: the needed task is the oldest, so it is added to the
+// newest 100.
+func runTaskMapBoundOlder(t *testing.T, b *taskMapBound) {
+	needed := b.task(t, "needed", "conveyor", core.TaskQueued)
+	b.task(t, "open", "conveyor", core.TaskQueued, needed)
+	b.opens(t, "conveyor", 2)
+	b.finish(t, needed, core.TaskClosed)
+	recent := b.filler(t, "conveyor", 100)
+	for i := range 2 {
+		b.rank(b.task(t, fmt.Sprintf("old-%d", i), "conveyor", core.TaskMerged), -time.Duration(i+1)*time.Second)
+	}
+	b.rank(needed, -time.Minute)
+	b.applyRanks(t)
+	got, finished := b.read(t, true)
+	b.wantFinished(t, got, finished, append(slices.Clone(recent), needed), 103)
+	b.wantDefault(t, []string{needed})
+}
+
+// runTaskMapBoundRepositories reads one graph with and without a repository
+// selection, with Finished off and on. The selection holds 103 finished tasks,
+// and one more is outside it.
+func runTaskMapBoundRepositories(t *testing.T, b *taskMapBound) {
+	const inside, outside = "map-web", "map-api"
+	oldInside := b.task(t, "old-inside", inside, core.TaskQueued)
+	oldOutside := b.task(t, "old-outside", inside, core.TaskQueued)
+	recentOutside := b.task(t, "recent-outside", inside, core.TaskQueued)
+	oldFinished := b.task(t, "old-finished", inside, core.TaskQueued)
+	recentFinished := b.task(t, "recent-finished", inside, core.TaskQueued, oldFinished)
+	foreign := b.task(t, "foreign", outside, core.TaskQueued)
+	wanted := b.task(t, "wanted", outside, core.TaskRunning)
+	insideOpen := b.task(t, "inside-open", inside, core.TaskQueued, oldInside, foreign, wanted)
+	outsideOpen := b.task(t, "outside-open", outside, core.TaskQueued, oldOutside, recentOutside)
+	for _, id := range []string{oldInside, oldOutside, recentOutside, oldFinished, recentFinished} {
+		b.finish(t, id, core.TaskMerged)
+	}
+	b.finish(t, foreign, core.TaskClosed)
+	recent := append(b.filler(t, inside, 98), recentOutside, recentFinished)
+	b.rank(recentOutside, 40*time.Second+time.Millisecond)
+	b.rank(recentFinished, 60*time.Second+time.Millisecond)
+	for i, id := range []string{oldInside, oldOutside, oldFinished, foreign} {
+		b.rank(id, -time.Duration(i+1)*time.Second)
+	}
+	b.applyRanks(t)
+
+	stub := func(id, title string, state core.TaskState, label string) store.TaskMapHiddenDependency {
+		return store.TaskMapHiddenDependency{ID: id, Title: "Bound " + title, State: state, Label: label}
+	}
+	oldStub := stub(oldFinished, "old-finished", core.TaskMerged, "Merged")
+	foreignStub := stub(foreign, "foreign", core.TaskClosed, "Closed")
+	wantedStub := stub(wanted, "wanted", core.TaskRunning, taskMapFilterLabel)
+	everyOpen := []string{insideOpen, outsideOpen, wanted}
+	for _, c := range []struct {
+		name         string
+		repositories []string
+		finished     bool
+		open, done   []string
+		hidden       []store.TaskMapHiddenDependency
+		count        int
+	}{
+		{"all off", nil, false, everyOpen, []string{oldInside, oldOutside, recentOutside, foreign}, nil, 0},
+		{"all on", nil, true, everyOpen, append(slices.Clone(recent), oldInside, oldOutside, foreign), []store.TaskMapHiddenDependency{oldStub}, 104},
+		{"filtered off", []string{inside}, false, []string{insideOpen}, []string{oldInside}, []store.TaskMapHiddenDependency{foreignStub, wantedStub}, 0},
+		{"filtered on", []string{inside}, true, []string{insideOpen}, append(slices.Clone(recent), oldInside), []store.TaskMapHiddenDependency{foreignStub, oldStub, wantedStub}, 103},
+	} {
+		got, ids := b.read(t, c.finished, c.repositories...)
+		slices.Sort(c.done)
+		if !slices.Equal(ids, c.done) {
+			t.Fatalf("%s: finished nodes=%v want %v", c.name, ids, c.done)
+		}
+		var open []string
+		for _, node := range got.Tasks {
+			if !core.TaskTerminal(node.Task.State) {
+				open = append(open, node.Task.ID)
+			}
+		}
+		slices.Sort(c.open)
+		if !slices.Equal(open, c.open) {
+			t.Fatalf("%s: open nodes=%v want %v", c.name, open, c.open)
+		}
+		slices.SortFunc(c.hidden, func(a, b store.TaskMapHiddenDependency) int { return strings.Compare(a.ID, b.ID) })
+		if !slices.Equal(got.HiddenDependencies, c.hidden) {
+			t.Fatalf("%s: hidden=%+v want %+v", c.name, got.HiddenDependencies, c.hidden)
+		}
+		if got.FinishedTaskCount != c.count || got.FinishedTasksOmitted != (c.count > len(c.done)) {
+			t.Fatalf("%s: finished count=%d omitted=%t want %d", c.name, got.FinishedTaskCount, got.FinishedTasksOmitted, c.count)
+		}
+	}
+}
+
+// runTaskMapBoundTie: the last of the newest 100 places goes to the smaller of
+// two IDs whose tasks finished in one microsecond, although the larger one
+// finished 300 nanoseconds later. A task that finished one microsecond later
+// keeps its place with the largest ID. Creation order and a later note change
+// nothing.
+func runTaskMapBoundTie(t *testing.T, b *taskMapBound) {
+	b.opens(t, "conveyor", 3)
+	recent := b.filler(t, "conveyor", 98)
+	// Uppercase sorts first in byte order and last in most languages' order.
+	smaller := b.task(t, "tie-B", "conveyor", core.TaskMerged)
+	larger := b.task(t, "tie-a", "conveyor", core.TaskClosed)
+	next := b.task(t, "tie-z", "conveyor", core.TaskMerged)
+	b.rank(smaller, 100*time.Nanosecond)
+	b.rank(larger, 400*time.Nanosecond)
+	b.rank(next, time.Microsecond+100*time.Nanosecond)
+	oldest := b.task(t, "old-0", "conveyor", core.TaskMerged)
+	b.rank(oldest, -time.Second)
+	b.rank(b.task(t, "old-1", "conveyor", core.TaskMerged), -2*time.Second)
+	b.applyRanks(t)
+	requireOK(t, b.Backend.AppendEvent(b.ctx, core.Event{TaskID: oldest, Kind: "agent.note_recorded", ActorRole: core.ActorSystem, At: b.base.Add(time.Hour), Payload: core.JSONPayload(map[string]any{"text": "later note"})}))
+	got, finished := b.read(t, true)
+	b.wantFinished(t, got, finished, append(slices.Clone(recent), next, smaller), 103)
+	b.wantDefault(t, nil)
+}
+
+// runTaskMapBoundScope: a newer finished task outside the selection takes no
+// place from the 100 newest inside it. Without the selection it takes one.
+func runTaskMapBoundScope(t *testing.T, b *taskMapBound) {
+	b.opens(t, "map-web", 3)
+	recent := b.filler(t, "map-web", 100)
+	for i := range 2 {
+		b.rank(b.task(t, fmt.Sprintf("old-%d", i), "map-web", core.TaskMerged), -time.Duration(i+1)*time.Second)
+	}
+	newer := b.task(t, "newer", "map-api", core.TaskMerged)
+	b.rank(newer, time.Minute*10)
+	b.applyRanks(t)
+	got, finished := b.read(t, true, "map-web")
+	b.wantFinished(t, got, finished, recent, 102)
+	got, finished = b.read(t, true)
+	b.wantFinished(t, got, finished, append(slices.Clone(recent[:99]), newer), 103)
+	b.wantDefault(t, nil, "map-web")
+}
+
+// runTaskMapBoundOpen compares the open part of the default read with the
+// expected records, and then with the read that includes finished tasks. An
+// open task outside the selection waits for one inside it.
+func runTaskMapBoundOpen(t *testing.T, b *taskMapBound) {
+	const inside, outside = "map-web", "map-api"
+	served := b.requirement(t, "served", true)
+	needed := b.task(t, "needed", inside, core.TaskQueued)
+	blocker := b.task(t, "blocker", inside, core.TaskQueued, needed)
+	dependent := b.task(t, "dependent", outside, core.TaskQueued, blocker)
+	other := b.task(t, "other", inside, core.TaskRunning, blocker)
+	b.attach(t, blocker, served)
+	b.attach(t, dependent, served)
+	b.finish(t, needed, core.TaskMerged)
+	b.filler(t, inside, 102)
+	b.rank(needed, -time.Second)
+	b.applyRanks(t)
+
+	refs := []store.TaskMapRequirementRef{{ID: served, Title: "Bound served"}}
+	type record struct {
+		id, title, repo string
+		state           core.TaskState
+		dependsOn       []string
+		requirements    []store.TaskMapRequirementRef
+	}
+	want := map[string]record{
+		blocker: {blocker, "Bound blocker", inside, core.TaskQueued, []string{needed}, refs},
+		other:   {other, "Bound other", inside, core.TaskRunning, []string{blocker}, []store.TaskMapRequirementRef{}},
+		needed:  {needed, "Bound needed", inside, core.TaskMerged, []string{}, []store.TaskMapRequirementRef{}},
+	}
+	off := b.wantDefault(t, []string{needed}, inside)
+	if len(off.Tasks) != len(want) {
+		t.Fatalf("default nodes=%d want %d", len(off.Tasks), len(want))
+	}
+	for _, node := range off.Tasks {
+		if got := (record{node.Task.ID, node.Task.Title, node.Task.Repo, node.Task.State, node.DependsOn, node.Requirements}); !reflect.DeepEqual(got, want[node.Task.ID]) {
+			t.Fatalf("default node=%+v want %+v", got, want[node.Task.ID])
+		}
+	}
+	wantRequirements := []store.TaskMapRequirement{{ID: served, Title: "Bound served", OpenTaskCount: 2, TotalTaskCount: 2}}
+	if len(off.HiddenDependencies) != 0 || !reflect.DeepEqual(off.Requirements, wantRequirements) {
+		t.Fatalf("default hidden=%+v requirements=%+v", off.HiddenDependencies, off.Requirements)
+	}
+
+	on, finished := b.read(t, true, inside)
+	if len(finished) != 101 || !on.FinishedTasksOmitted {
+		t.Fatalf("finished nodes=%d omitted=%t, want 101 and true", len(finished), on.FinishedTasksOmitted)
+	}
+	openNodes := func(read store.TaskMap) (nodes []store.TaskMapTask, tasks []core.Task, ids []string) {
+		for _, node := range read.Tasks {
+			if !core.TaskTerminal(node.Task.State) {
+				nodes, tasks, ids = append(nodes, node), append(tasks, node.Task), append(ids, node.Task.ID)
+			}
+		}
+		return nodes, tasks, ids
+	}
+	everyOpen := slices.Sorted(slices.Values([]string{blocker, dependent, other}))
+	at := time.Now().UTC().Truncate(time.Second)
+	describe := func(name string, read store.TaskMap) ([]store.TaskMapTask, map[string]nextaction.NextAction, map[string]store.DependencyBlockers) {
+		t.Helper()
+		var loaded []string
+		for _, task := range read.OpenTasks {
+			loaded = append(loaded, task.ID)
+		}
+		if !slices.Equal(loaded, everyOpen) {
+			t.Fatalf("%s read loaded open tasks %v want %v", name, loaded, everyOpen)
+		}
+		nodes, tasks, ids := openNodes(read)
+		actions, err := store.ReadNextActions(b.ctx, b.Backend, tasks, store.NextActionOptions{Now: at, OpenTasksLoaded: true, OpenTasks: read.OpenTasks})
+		requireOK(t, err)
+		blockers, err := b.Backend.ListDependencyBlockers(b.ctx, ids)
+		requireOK(t, err)
+		return nodes, actions, blockers
+	}
+	offNodes, offActions, offBlockers := describe("default", off)
+	onNodes, onActions, onBlockers := describe("finished", on)
+	if !reflect.DeepEqual(onNodes, offNodes) || !reflect.DeepEqual(on.OpenTasks, off.OpenTasks) || !reflect.DeepEqual(on.Requirements, off.Requirements) {
+		t.Fatalf("Finished changed the open part:\non  %+v\noff %+v", onNodes, offNodes)
+	}
+	if !reflect.DeepEqual(onActions, offActions) || !reflect.DeepEqual(onBlockers, offBlockers) {
+		t.Fatalf("Finished changed the open tasks' actions or blockers:\non  %+v %+v\noff %+v %+v", onActions, onBlockers, offActions, offBlockers)
+	}
+	if got := offBlockers[other].BlockingTaskIDs; !slices.Equal(got, []string{blocker}) {
+		t.Fatalf("blockers of %s=%v want %s", other, got, blocker)
+	}
+
+	// The served records of the open tasks are the same bytes in both answers.
+	records := func(query string) map[string]string {
+		t.Helper()
+		_, raw := readTaskMapRoute(t, b.Fixture, query)
+		var answer struct {
+			Tasks []json.RawMessage `json:"tasks"`
+		}
+		requireOK(t, json.Unmarshal([]byte(raw), &answer))
+		out := map[string]string{}
+		for _, item := range answer.Tasks {
+			var task struct {
+				ID    string         `json:"id"`
+				State core.TaskState `json:"state"`
+			}
+			requireOK(t, json.Unmarshal(item, &task))
+			if !core.TaskTerminal(task.State) {
+				out[task.ID] = string(item)
+			}
+		}
+		return out
+	}
+	offRecords, onRecords := records("repository="+inside), records("include_finished=true&repository="+inside)
+	if len(offRecords) != 2 || !reflect.DeepEqual(onRecords, offRecords) {
+		t.Fatalf("Finished changed the served open records:\non  %v\noff %v", onRecords, offRecords)
+	}
+}
+
+// runTaskMapBoundWhole: requirement counts cover tasks the map leaves out and
+// open tasks outside the selection, and each node carries only its own
+// requirements.
+func runTaskMapBoundWhole(t *testing.T, b *taskMapBound) {
+	const inside, outside = "map-web", "map-api"
+	served, closedOnly := b.requirement(t, "served", true), b.requirement(t, "closed-only", true)
+	oldMerged := b.task(t, "old-merged", inside, core.TaskQueued)
+	oldClosed := b.task(t, "old-closed", inside, core.TaskQueued)
+	shown := b.task(t, "shown", inside, core.TaskQueued)
+	outsideOpen := b.task(t, "outside-open", outside, core.TaskQueued)
+	b.opens(t, inside, 2)
+	b.attach(t, oldMerged, served)
+	b.attach(t, oldClosed, served, closedOnly)
+	b.attach(t, shown, served)
+	b.attach(t, outsideOpen, served)
+	b.finish(t, oldMerged, core.TaskMerged)
+	b.finish(t, oldClosed, core.TaskClosed)
+	b.finish(t, shown, core.TaskMerged)
+	recent := b.filler(t, inside, 100)
+	b.rank(shown, 50*time.Second+time.Millisecond)
+	b.rank(oldMerged, -time.Second)
+	b.rank(oldClosed, -2*time.Second)
+	b.applyRanks(t)
+
+	want := []store.TaskMapRequirement{
+		{ID: closedOnly, Title: "Bound closed-only"},
+		{ID: served, Title: "Bound served", OpenTaskCount: 1, MergedTaskCount: 2, TotalTaskCount: 3},
+	}
+	slices.SortFunc(want, func(a, b store.TaskMapRequirement) int { return strings.Compare(a.ID, b.ID) })
+	got, finished := b.read(t, true, inside)
+	b.wantFinished(t, got, finished, append(slices.Clone(recent[:99]), shown), 103)
+	if !reflect.DeepEqual(got.Requirements, want) {
+		t.Fatalf("requirements=%+v want %+v", got.Requirements, want)
+	}
+	refs := map[string][]store.TaskMapRequirementRef{}
+	for _, node := range got.Tasks {
+		if node.Requirements == nil {
+			t.Fatalf("node %s has no requirement array", node.Task.ID)
+		}
+		if len(node.Requirements) > 0 {
+			refs[node.Task.ID] = node.Requirements
+		}
+	}
+	if wantRefs := map[string][]store.TaskMapRequirementRef{shown: {{ID: served, Title: "Bound served"}}}; !reflect.DeepEqual(refs, wantRefs) {
+		t.Fatalf("references=%+v want %+v", refs, wantRefs)
+	}
+	if off := b.wantDefault(t, nil, inside); !reflect.DeepEqual(off.Requirements, want) {
+		t.Fatalf("default requirements=%+v want %+v", off.Requirements, want)
+	}
+}
+
+// runTaskMapBoundPairs: one task and requirement pair counts once and by its
+// latest event alone, with the event ID deciding between equal times.
+func runTaskMapBoundPairs(t *testing.T, b *taskMapBound) {
+	repeated, removed, readded := b.requirement(t, "repeated", true), b.requirement(t, "removed", true), b.requirement(t, "readded", true)
+	tieAdded, tieRemoved := b.requirement(t, "tie-added", true), b.requirement(t, "tie-removed", true)
+	archived, unconfirmed := b.requirement(t, "archived", true), b.requirement(t, "unconfirmed", false)
+	open := b.task(t, "open", "conveyor", core.TaskQueued)
+	b.opens(t, "conveyor", 2)
+	merged := b.filler(t, "conveyor", 103)[102]
+	b.applyRanks(t)
+	var events []core.Event
+	at := b.base.Add(-2 * time.Hour)
+	event := func(taskID, requirement string, add bool, after time.Duration) {
+		kind := store.TaskContextRequirementAdded
+		if !add {
+			kind = store.TaskContextRequirementRemoved
+		}
+		events = append(events, core.Event{ID: int64(len(events) + 1), TaskID: taskID, Kind: kind, ActorID: "operator", ActorRole: core.ActorHuman, At: at.Add(after), Payload: core.JSONPayload(store.RequirementAttachmentPayload(requirement, 1))})
+	}
+	for _, id := range []string{open, merged} {
+		event(id, repeated, true, 0)
+		event(id, repeated, true, time.Second)
+		event(id, removed, true, 0)
+		event(id, removed, false, time.Second)
+		event(id, readded, true, 0)
+		event(id, readded, false, time.Second)
+		event(id, readded, true, 2*time.Second)
+		event(id, tieRemoved, true, 0)
+		event(id, tieRemoved, false, 0)
+		event(id, tieAdded, false, 0)
+		event(id, tieAdded, true, 0)
+		event(id, archived, true, 0)
+		event(id, unconfirmed, true, 0)
+	}
+	b.SeedEvents(t, b.ctx, 0, events)
+	requireOK(t, b.Backend.ArchiveRequirement(b.ctx, archived, requirementConformanceActor, nil))
+
+	var want []store.TaskMapRequirement
+	var wantRefs []store.TaskMapRequirementRef
+	for _, name := range []string{"archived", "readded", "repeated", "tie-added"} {
+		id := "req-" + b.id(name)
+		want = append(want, store.TaskMapRequirement{ID: id, Title: "Bound " + name, OpenTaskCount: 1, MergedTaskCount: 1, TotalTaskCount: 2})
+		wantRefs = append(wantRefs, store.TaskMapRequirementRef{ID: id, Title: "Bound " + name})
+	}
+	for _, finished := range []bool{false, true} {
+		got, _ := b.read(t, finished)
+		if !reflect.DeepEqual(got.Requirements, want) {
+			t.Fatalf("finished=%t requirements=%+v want %+v", finished, got.Requirements, want)
+		}
+		if i := slices.IndexFunc(got.Tasks, func(node store.TaskMapTask) bool { return node.Task.ID == open }); i < 0 || !reflect.DeepEqual(got.Tasks[i].Requirements, wantRefs) {
+			t.Fatalf("finished=%t open task's references are not %+v", finished, wantRefs)
+		}
+	}
+}
+
+// runTaskMapBoundCount feeds the shared count step 100 shown finished tasks
+// and a count of the same, a larger, and a smaller number. The smaller one is
+// a task that left the finished states after the rows were read.
+func runTaskMapBoundCount(t *testing.T) {
+	read := store.TaskMap{Tasks: []store.TaskMapTask{{Task: core.Task{ID: "open", State: core.TaskQueued}}}}
+	for i := range 100 {
+		read.Tasks = append(read.Tasks, store.TaskMapTask{Task: core.Task{ID: fmt.Sprintf("finished-%d", i), State: core.TaskMerged}})
+	}
+	for _, c := range []struct {
+		count, want int
+		omitted     bool
+	}{{100, 100, false}, {101, 101, true}, {99, 100, false}} {
+		got := store.CountTaskMapFinished(read, c.count)
+		if got.FinishedTaskCount != c.want || got.FinishedTasksOmitted != c.omitted {
+			t.Fatalf("100 shown of %d: count=%d omitted=%t want %d and %t", c.count, got.FinishedTaskCount, got.FinishedTasksOmitted, c.want, c.omitted)
+		}
+	}
+}
+
+// TaskMapReadSeed is one workspace whose map read selects known rows and
+// leaves known rows out, for the durable backends' statement tests. Its three
+// open tasks and 103 finished ones are in or around the repository
+// TaskMapReadRepo; one more finished task is outside it.
+type TaskMapReadSeed struct {
+	Requirement string
+	// Recent are the 100 newest finished tasks; Shown is one of them.
+	Recent []string
+	Shown  string
+	// Needed is the oldest finished task, which the selected open task Inside
+	// depends on. Outside is an open task of the other repository.
+	Needed, Inside, Extra, Outside string
+	// Linked and Omitted are old finished tasks the read leaves out: Shown
+	// depends on Linked, and Linked and Outside depend on Omitted. Foreign is a
+	// finished task of the other repository.
+	Linked, Omitted, Foreign string
+}
+
+// The repositories of a TaskMapReadSeed.
+const (
+	TaskMapReadRepo      = "map-web"
+	TaskMapReadOtherRepo = "map-api"
+)
+
+// TaskMapStatement is one recorded statement: its SQL, its binds, and every
+// returned row as text.
+type TaskMapStatement struct {
+	SQL  string
+	Args []any
+	Rows [][]string
+}
+
+// SeedTaskMapReads fills the bound workspace of x, whose configuration names
+// both seed repositories.
+func SeedTaskMapReads(t *testing.T, x Fixture) TaskMapReadSeed {
+	t.Helper()
+	now := time.Now().UTC().Truncate(time.Second)
+	b := &taskMapBound{
+		Fixture: x, ctx: store.WithActor(x.Context, store.Actor{ID: requirementConformanceActor, Role: core.ActorHuman}),
+		prefix: "reads-" + core.NewTaskID(), base: now.Add(time.Hour), created: now.Add(-time.Hour), times: map[string]time.Time{},
+	}
+	s := TaskMapReadSeed{Requirement: b.requirement(t, "served", true)}
+	s.Needed = b.task(t, "needed", TaskMapReadRepo, core.TaskQueued)
+	s.Omitted = b.task(t, "omitted", TaskMapReadRepo, core.TaskQueued)
+	s.Linked = b.task(t, "linked", TaskMapReadRepo, core.TaskQueued, s.Omitted)
+	s.Shown = b.task(t, "shown", TaskMapReadRepo, core.TaskQueued, s.Linked)
+	s.Foreign = b.task(t, "foreign", TaskMapReadOtherRepo, core.TaskQueued)
+	s.Inside = b.task(t, "inside", TaskMapReadRepo, core.TaskQueued, s.Needed)
+	s.Extra = b.task(t, "extra", TaskMapReadRepo, core.TaskQueued)
+	s.Outside = b.task(t, "outside", TaskMapReadOtherRepo, core.TaskQueued, s.Omitted)
+	for _, id := range []string{s.Needed, s.Omitted, s.Linked, s.Shown, s.Foreign, s.Outside} {
+		b.attach(t, id, s.Requirement)
+	}
+	b.finish(t, s.Omitted, core.TaskClosed)
+	for _, id := range []string{s.Needed, s.Linked, s.Shown, s.Foreign} {
+		b.finish(t, id, core.TaskMerged)
+	}
+	s.Recent = append(b.filler(t, TaskMapReadRepo, 99), s.Shown)
+	b.rank(s.Shown, 50*time.Second+time.Millisecond)
+	b.rank(s.Linked, -time.Second)
+	b.rank(s.Omitted, -2*time.Second)
+	b.rank(s.Needed, -3*time.Second)
+	b.rank(s.Foreign, 10*time.Minute)
+	b.applyRanks(t)
+	return s
+}
+
+// CheckTaskMapStatements checks the statements of one default and one Finished
+// read of the seed's repository. Each read's statements are, in order, the
+// task rows, the edges, the requirement counts, the references, and with
+// Finished the count. limit returns the value the task statement binds as its
+// limit, and false when it has none.
+func CheckTaskMapStatements(t *testing.T, s TaskMapReadSeed, off, on []TaskMapStatement, limit func(TaskMapStatement) (any, bool)) {
+	t.Helper()
+	if len(off) != 4 || len(on) != 5 {
+		t.Fatalf("statements off=%d on=%d, want 4 and 5", len(off), len(on))
+	}
+	// column returns one column of every row, sorted.
+	column := func(statement TaskMapStatement, index int) []string {
+		values := make([]string, len(statement.Rows))
+		for i, row := range statement.Rows {
+			values[i] = row[index]
+		}
+		slices.Sort(values)
+		return values
+	}
+	sorted := func(values ...string) []string { return slices.Sorted(slices.Values(values)) }
+	open := []string{s.Inside, s.Extra, s.Outside}
+	t.Run("page", func(t *testing.T) {
+		bound, limited := limit(on[0])
+		if !limited || fmt.Sprint(bound) != "100" {
+			t.Fatalf("task statement binds limit %v (%t), want 100: %s", bound, limited, on[0].SQL)
+		}
+		if _, limited = limit(off[0]); limited {
+			t.Fatalf("default task statement has a limit: %s", off[0].SQL)
+		}
+		for _, c := range []struct {
+			name      string
+			statement TaskMapStatement
+			want      []string
+		}{
+			{"default", off[0], append(slices.Clone(open), s.Needed)},
+			{"finished", on[0], append(append(slices.Clone(open), s.Needed), s.Recent...)},
+		} {
+			want := sorted(c.want...)
+			var ids []string
+			for _, row := range c.statement.Rows {
+				if i := slices.IndexFunc(row, func(value string) bool { return strings.HasPrefix(value, "reads-") }); i >= 0 {
+					ids = append(ids, row[i])
+				}
+				if slices.ContainsFunc(row, func(value string) bool { return strings.Contains(value, taskMapBodySentinel) }) {
+					t.Fatalf("%s task statement returned a body", c.name)
+				}
+			}
+			slices.Sort(ids)
+			if len(c.statement.Rows) != len(want) || !slices.Equal(ids, want) {
+				t.Fatalf("%s task statement returned %d rows %v, want %d rows %v", c.name, len(c.statement.Rows), ids, len(want), want)
+			}
+		}
+	})
+	t.Run("count", func(t *testing.T) {
+		if rows := on[4].Rows; len(rows) != 1 || len(rows[0]) != 1 || rows[0][0] != "103" {
+			t.Fatalf("count statement returned %v, want one row of 103: %s", rows, on[4].SQL)
+		}
+		for i, statement := range append(slices.Clone(off), on[:4]...) {
+			if strings.HasPrefix(statement.SQL, "SELECT COUNT(*) FROM tasks") {
+				t.Fatalf("statement %d counts finished tasks: %s", i, statement.SQL)
+			}
+		}
+		if !strings.HasPrefix(on[4].SQL, "SELECT COUNT(*) FROM tasks") {
+			t.Fatalf("the last Finished statement is not the count: %s", on[4].SQL)
+		}
+	})
+	t.Run("edges", func(t *testing.T) {
+		for _, c := range []struct {
+			name            string
+			statement       TaskMapStatement
+			sources, target []string
+		}{
+			{"default", off[1], []string{s.Inside, s.Outside}, []string{s.Needed, s.Omitted}},
+			{"finished", on[1], []string{s.Inside, s.Outside, s.Shown}, []string{s.Needed, s.Omitted, s.Linked}},
+		} {
+			if got, want := column(c.statement, 0), sorted(c.sources...); !slices.Equal(got, want) {
+				t.Fatalf("%s edges start at %v, want %v", c.name, got, want)
+			}
+			if got, want := column(c.statement, 1), sorted(c.target...); !slices.Equal(got, want) {
+				t.Fatalf("%s edges end at %v, want %v", c.name, got, want)
+			}
+		}
+	})
+	t.Run("groups", func(t *testing.T) {
+		for name, statement := range map[string]TaskMapStatement{"default": off[2], "finished": on[2]} {
+			if len(statement.Rows) != 1 {
+				t.Fatalf("%s requirement counts returned %d groups, want one: %v", name, len(statement.Rows), statement.Rows)
+			}
+			if got, want := statement.Rows[0], []string{s.Requirement, "Bound served", "1", "4"}; !slices.Equal(got, want) {
+				t.Fatalf("%s requirement counts=%v want %v", name, got, want)
+			}
+		}
+	})
+	t.Run("refs", func(t *testing.T) {
+		if got, want := column(off[3], 0), []string{s.Needed}; !slices.Equal(got, want) {
+			t.Fatalf("default references name %v, want %v", got, want)
+		}
+		if got, want := column(on[3], 0), sorted(s.Needed, s.Shown); !slices.Equal(got, want) {
+			t.Fatalf("finished references name %v, want %v", got, want)
+		}
+	})
+}
+
+// CheckControl proves that a recorder sees the rows a map read
+// leaves out: statements are what it kept of a ListTaskHeads read of ControlIDs.
+func (s TaskMapReadSeed) CheckControl(t *testing.T, statements []TaskMapStatement) {
+	t.Helper()
+	if len(statements) != 1 || len(statements[0].Rows) != len(s.ControlIDs()) || len(statements[0].Args) == 0 {
+		t.Fatalf("control read recorded %+v, want one statement with its binds and %d rows", statements, len(s.ControlIDs()))
+	}
+	for _, id := range s.ControlIDs() {
+		if !slices.ContainsFunc(statements[0].Rows, func(row []string) bool { return slices.Contains(row, id) }) {
+			t.Fatalf("control read did not record %s: %v", id, statements[0].Rows)
+		}
+	}
+}
+
+// ControlIDs are a selected, two omitted, and an outside task.
+func (s TaskMapReadSeed) ControlIDs() []string {
+	return []string{s.Shown, s.Linked, s.Omitted, s.Foreign}
 }

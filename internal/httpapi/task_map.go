@@ -18,13 +18,20 @@ import (
 // component-http-api). It carries no task body, policy contract, child
 // rollup, plan, governance document, or event list. Every array is present
 // in every answer, and the status and legend labels keep the store's display
-// order, so the page prints no label of its own (DEC-276).
+// order, so the page prints no label of its own (DEC-276). Both finished
+// fields are present only when the request includes finished tasks, a zero
+// count and a false flag too (component-web-task-surfaces, How it works 3).
 type taskMapResponse struct {
 	Tasks              []taskMapItem             `json:"tasks"`
 	Requirements       []taskMapRequirement      `json:"requirements"`
 	HiddenDependencies []taskMapHiddenDependency `json:"hidden_dependencies"`
 	StatusLabels       []taskMapStatusLabel      `json:"status_labels"`
 	LegendGroups       []taskMapLegendGroup      `json:"legend_groups"`
+
+	// FinishedTaskCount counts every finished task of the repository
+	// selection, and FinishedTasksOmitted reports that Tasks leaves some out.
+	FinishedTaskCount    *int  `json:"finished_task_count,omitempty"`
+	FinishedTasksOmitted *bool `json:"finished_tasks_omitted,omitempty"`
 }
 
 // taskMapHiddenDependency is one dependency of a returned task that the read
@@ -105,10 +112,11 @@ func parseTaskMapQuery(values url.Values) (store.TaskMapQuery, error) {
 // (req-board-map AC-1.2, AC-1.3, AC-1.7, AC-2.1-AC-2.4, AC-3.1, AC-3.4;
 // component-http-api). The store answers the nodes, edges, served
 // requirements, open set, and aggregates in a fixed number of set-based
-// queries; markers, blockers, and the shared next-action projection add a
+// queries, one more when finished tasks are included; markers, blockers, and the shared next-action projection add a
 // fixed number more, independent of task count. The next action is
 // nextaction.CompactFrom over store.ReadNextActions, the projection every
-// other surface states (DEC-61). The response is never paginated.
+// other surface states (DEC-61). The response is never paginated: open tasks
+// are all returned, and the store bounds the finished ones it adds.
 func (s *Server) getTaskMap(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	query, err := parseTaskMapQuery(r.URL.Query())
@@ -128,6 +136,9 @@ func (s *Server) getTaskMap(w http.ResponseWriter, r *http.Request) {
 		HiddenDependencies: make([]taskMapHiddenDependency, 0, len(taskMap.HiddenDependencies)),
 		StatusLabels:       []taskMapStatusLabel{},
 		LegendGroups:       []taskMapLegendGroup{},
+	}
+	if query.IncludeFinished {
+		response.FinishedTaskCount, response.FinishedTasksOmitted = &taskMap.FinishedTaskCount, &taskMap.FinishedTasksOmitted
 	}
 	for _, hidden := range taskMap.HiddenDependencies {
 		response.HiddenDependencies = append(response.HiddenDependencies, taskMapHiddenDependency(hidden))

@@ -42,12 +42,23 @@ type selectedBytesRecorder struct {
 	hits      map[string]string
 	rows      int
 	bytes     int
+	// keep also records each statement with its binds and returned rows.
+	keep       bool
+	statements []*recordedStatement
+}
+
+// recordedStatement is one query as the driver received it, with its binds
+// and every returned row as text.
+type recordedStatement struct {
+	sql  string
+	args []any
+	rows [][]string
 }
 
 func (r *selectedBytesRecorder) start() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.recording, r.queries, r.hits, r.rows, r.bytes = true, nil, map[string]string{}, 0, 0
+	r.recording, r.queries, r.hits, r.rows, r.bytes, r.statements = true, nil, map[string]string{}, 0, 0, nil
 }
 
 // totals reports the rows and value bytes returned while recording.
@@ -64,21 +75,44 @@ func (r *selectedBytesRecorder) stop() (queries []string, hits map[string]string
 	return append([]string(nil), r.queries...), r.hits
 }
 
-func (r *selectedBytesRecorder) query(sql string) {
+// query notes one statement and returns its record, nil unless the recorder
+// keeps statements.
+func (r *selectedBytesRecorder) query(sql string, args []driver.NamedValue) *recordedStatement {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.recording {
-		r.queries = append(r.queries, sql)
+	if !r.recording {
+		return nil
 	}
+	r.queries = append(r.queries, sql)
+	if !r.keep {
+		return nil
+	}
+	statement := &recordedStatement{sql: sql}
+	for _, arg := range args {
+		statement.args = append(statement.args, arg.Value)
+	}
+	r.statements = append(r.statements, statement)
+	return statement
 }
 
-func (r *selectedBytesRecorder) inspect(sql string, values []driver.Value) {
+func (r *selectedBytesRecorder) inspect(sql string, statement *recordedStatement, values []driver.Value) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if !r.recording {
 		return
 	}
 	r.rows++
+	if statement != nil {
+		row := make([]string, len(values))
+		for i, value := range values {
+			if raw, ok := value.([]byte); ok {
+				row[i] = string(raw)
+			} else {
+				row[i] = fmt.Sprint(value)
+			}
+		}
+		statement.rows = append(statement.rows, row)
+	}
 	for _, value := range values {
 		var raw []byte
 		switch typed := value.(type) {
@@ -125,8 +159,7 @@ func (c *recordingConn) QueryContext(ctx context.Context, query string, args []d
 	if err != nil {
 		return nil, err
 	}
-	c.recorder.query(query)
-	return &recordingRows{Rows: rows, recorder: c.recorder, query: query}, nil
+	return &recordingRows{Rows: rows, recorder: c.recorder, query: query, statement: c.recorder.query(query, args)}, nil
 }
 
 func (c *recordingConn) PrepareContext(ctx context.Context, query string) (driver.Stmt, error) {
@@ -188,8 +221,7 @@ func (s *recordingStmt) QueryContext(ctx context.Context, args []driver.NamedVal
 	if err != nil {
 		return nil, err
 	}
-	s.recorder.query(s.query)
-	return &recordingRows{Rows: rows, recorder: s.recorder, query: s.query}, nil
+	return &recordingRows{Rows: rows, recorder: s.recorder, query: s.query, statement: s.recorder.query(s.query, args)}, nil
 }
 
 func (s *recordingStmt) ExecContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
@@ -205,14 +237,15 @@ func (s *recordingStmt) CheckNamedValue(value *driver.NamedValue) error {
 
 type recordingRows struct {
 	driver.Rows
-	recorder *selectedBytesRecorder
-	query    string
+	recorder  *selectedBytesRecorder
+	query     string
+	statement *recordedStatement
 }
 
 func (r *recordingRows) Next(dest []driver.Value) error {
 	err := r.Rows.Next(dest)
 	if err == nil {
-		r.recorder.inspect(r.query, dest)
+		r.recorder.inspect(r.query, r.statement, dest)
 	}
 	return err
 }
@@ -541,4 +574,70 @@ func TestNextActionHistorySelectsBoundedRowsIntegration(t *testing.T) {
 // decode of an offset time builds its own fixed zone.
 func sameConflict(a, b nextaction.MergeConflict) bool {
 	return a.Open == b.Open && a.Exhausted == b.Exhausted && a.NextRetryAt.Equal(b.NextRetryAt)
+}
+
+// The Finished map read on SingleStore returns the bound number of finished
+// rows, counts the rest in one scalar, groups requirement counts in the
+// database, and reads edges and references of the selected tasks alone. The
+// recorder sees each statement's SQL, binds, and rows
+// (component-persistence).
+func TestSingleStoreMapFinishedReadsIntegration(t *testing.T) {
+	st := integrationStore(t)
+	workspace := "map-reads-" + core.NewTaskID()
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), workspace)
+	cfg := &config.Config{Workspace: workspace}
+	for _, name := range []string{storetest.TaskMapReadRepo, storetest.TaskMapReadOtherRepo} {
+		cfg.Repos = append(cfg.Repos, config.Repo{Name: name, URL: "https://example.test/" + name, Base: "main"})
+	}
+	if _, err := st.BootstrapWorkspaceConfig(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	seed := storetest.SeedTaskMapReads(t, storetest.Fixture{Backend: st, Context: ctx, Workspace: workspace, Config: cfg,
+		SetMapFinishedTimes: func(t *testing.T, ctx context.Context, times map[string]time.Time) {
+			setMapFinishedTimes(t, st, ctx, workspace, times)
+		}})
+
+	recorder := &selectedBytesRecorder{keep: true}
+	connector, err := mysql.NewConnector(sharedDatabase.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := sql.OpenDB(recordingConnector{Connector: connector, recorder: recorder})
+	t.Cleanup(func() { _ = db.Close() })
+	recorded := &Store{db: db, log: s2log.New(db)}
+	observe := func(read func() error) []storetest.TaskMapStatement {
+		t.Helper()
+		recorder.start()
+		err := read()
+		recorder.stop()
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := make([]storetest.TaskMapStatement, len(recorder.statements))
+		for i, statement := range recorder.statements {
+			out[i] = storetest.TaskMapStatement{SQL: statement.sql, Args: statement.args, Rows: statement.rows}
+		}
+		return out
+	}
+	seed.CheckControl(t, observe(func() error {
+		_, err := recorded.ListTaskHeads(ctx, seed.ControlIDs())
+		return err
+	}))
+	list := func(finished bool) []storetest.TaskMapStatement {
+		t.Helper()
+		return observe(func() error {
+			got, err := recorded.ListTaskMap(ctx, store.TaskMapQuery{Repositories: []string{storetest.TaskMapReadRepo}, IncludeFinished: finished})
+			if err == nil && finished && (got.FinishedTaskCount != 103 || !got.FinishedTasksOmitted) {
+				err = fmt.Errorf("finished count=%d omitted=%t", got.FinishedTaskCount, got.FinishedTasksOmitted)
+			}
+			return err
+		})
+	}
+	storetest.CheckTaskMapStatements(t, seed, list(false), list(true), func(statement storetest.TaskMapStatement) (any, bool) {
+		before, _, limited := strings.Cut(statement.SQL, "LIMIT ?")
+		if !limited {
+			return nil, strings.Contains(statement.SQL, "LIMIT")
+		}
+		return statement.Args[strings.Count(before, "?")], true
+	})
 }

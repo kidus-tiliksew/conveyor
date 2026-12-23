@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -96,6 +97,38 @@ type taskMapWire struct {
 	HiddenDependencies []taskMapHiddenDependency `json:"hidden_dependencies"`
 	StatusLabels       []taskMapStatusLabel      `json:"status_labels"`
 	LegendGroups       []taskMapLegendGroup      `json:"legend_groups"`
+
+	FinishedTaskCount    *int  `json:"finished_task_count"`
+	FinishedTasksOmitted *bool `json:"finished_tasks_omitted"`
+}
+
+// taskMapTestArrays decodes an answer's arrays, after checking that it holds
+// exactly the envelope's fields: the five arrays, and both finished fields
+// when the query includes finished tasks.
+func taskMapTestArrays(t *testing.T, query string, body []byte) map[string][]map[string]json.RawMessage {
+	t.Helper()
+	var envelope map[string]json.RawMessage
+	if err := json.Unmarshal(body, &envelope); err != nil {
+		t.Fatalf("%s decode envelope: %v body=%s", query, err, body)
+	}
+	arrays := []string{"hidden_dependencies", "legend_groups", "requirements", "status_labels", "tasks"}
+	want := slices.Clone(arrays)
+	if strings.Contains(query, "include_finished=true") {
+		want = append(want, "finished_task_count", "finished_tasks_omitted")
+		slices.Sort(want)
+	}
+	if keys := mapKeys(envelope); !slices.Equal(keys, want) {
+		t.Fatalf("%s envelope keys=%v want %v", query, keys, want)
+	}
+	out := make(map[string][]map[string]json.RawMessage, len(arrays))
+	for _, name := range arrays {
+		var items []map[string]json.RawMessage
+		if err := json.Unmarshal(envelope[name], &items); err != nil || items == nil {
+			t.Fatalf("%s decode %s array: %v body=%s", query, name, err, body)
+		}
+		out[name] = items
+	}
+	return out
 }
 
 // The words the map prints, in served order.
@@ -140,13 +173,7 @@ func TestTaskMapEnvelopeScopesAndFilters(t *testing.T) {
 		if strings.Contains(raw, taskMapTestBody) {
 			t.Fatalf("%s response carried a task body: %s", query, raw)
 		}
-		var envelope map[string][]map[string]json.RawMessage
-		if err := json.Unmarshal(response.Body.Bytes(), &envelope); err != nil {
-			t.Fatalf("%s decode envelope: %v body=%s", query, err, raw)
-		}
-		if keys := mapKeys(envelope); !slices.Equal(keys, []string{"hidden_dependencies", "legend_groups", "requirements", "status_labels", "tasks"}) {
-			t.Fatalf("%s envelope keys=%v", query, keys)
-		}
+		envelope := taskMapTestArrays(t, query, response.Body.Bytes())
 		allowed := []string{"blocking_task_ids", "depends_on", "id", "last_event_at", "next_action", "repo", "requirements", "state", "title", "unsatisfiable_task_ids"}
 		for _, item := range envelope["tasks"] {
 			if keys := mapKeys(item); !slices.Equal(keys, allowed) {
@@ -284,9 +311,140 @@ func TestTaskMapEnvelopeScopesAndFilters(t *testing.T) {
 		t.Fatalf("the hidden task stores no sentinel: body=%q events=%d", stored.Body, len(events))
 	}
 
+	t.Run("history", testTaskMapHistory)
+
 	for _, query := range []string{"&include_finished=maybe", "&include_finished=", "&state=unknown"} {
 		if response := call(query); response.Code != http.StatusBadRequest {
 			t.Fatalf("%s status=%d body=%s", query, response.Code, response.Body.String())
+		}
+	}
+}
+
+// taskMapHistoryStore holds two open tasks and total finished ones. The first
+// finished task is the newest. With more than 100, the last two finished before
+// all others: the two newest tasks depend on the merged one, and the third
+// newest on the closed one.
+func taskMapHistoryStore(t *testing.T, total int) store.Store {
+	t.Helper()
+	st := store.NewMemory()
+	ctx := store.WithActor(store.WithWorkspace(t.Context(), "demo"), store.Actor{ID: "operator", Role: core.ActorHuman})
+	now := time.Now().UTC().Truncate(time.Second)
+	create := func(id string, state core.TaskState, at time.Time, dependencies ...string) {
+		t.Helper()
+		if err := st.CreateTaskWithDependencies(ctx, core.Task{ID: id, Workspace: "demo", Repo: "conveyor", BaseBranch: "main", Branch: "conveyor/task-" + id, Title: "Title " + id, Body: taskMapTestBody, State: state, NextStage: core.StageImplement, CreatedAt: at}, dependencies); err != nil {
+			t.Fatal(err)
+		}
+	}
+	finishedID := func(i int) string { return fmt.Sprintf("finished-%03d", i) }
+	create("open-0", core.TaskQueued, now)
+	create("open-1", core.TaskRunning, now)
+	var dependsOn [][]string
+	old := map[string]core.TaskCommand{}
+	if total > 100 {
+		merged, closed := finishedID(total-2), finishedID(total-1)
+		old[merged], old[closed] = core.TaskMergeRecover, core.TaskCancel
+		dependsOn = [][]string{{merged}, {merged}, {closed}}
+		create(merged, core.TaskQueued, now)
+		create(closed, core.TaskQueued, now)
+	}
+	for i := range total - len(old) {
+		var dependencies []string
+		if i < len(dependsOn) {
+			dependencies = dependsOn[i]
+		}
+		create(finishedID(i), core.TaskMerged, now.Add(24*time.Hour-time.Duration(i)*time.Minute), dependencies...)
+	}
+	plane := taskops.New(st)
+	for id, command := range old {
+		if _, err := plane.Perform(ctx, id, taskops.Command{Kind: command}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return st
+}
+
+// A map with finished tasks states how many the repository selection holds and
+// whether it left some out, zero and false included, and a map without them
+// states neither. A shown finished task's left-out dependency is one hidden
+// dependency with its finished label. The map has no page: a limit and an
+// offset change nothing (component-web-task-surfaces, How it works 3).
+func testTaskMapHistory(t *testing.T) {
+	read := func(st store.Store, query string) (taskMapWire, string) {
+		t.Helper()
+		server := NewServer(st)
+		server.BearerToken, server.Workspace = "token", "demo"
+		server.Credentials = staticCredentialVerifier{"token": {ID: "pat_1", OwnerUserID: "usr_1", Kind: core.CredentialUser, Scope: core.CredentialScopeOperator}}
+		response := httptest.NewRecorder()
+		server.Handler().ServeHTTP(response, authenticatedMemoryRead(server, httptest.NewRequest(http.MethodGet, "/v1/task-map?workspace_id=demo"+query, nil)))
+		if response.Code != http.StatusOK {
+			t.Fatalf("%s status=%d body=%s", query, response.Code, response.Body.String())
+		}
+		taskMapTestArrays(t, query, response.Body.Bytes())
+		var decoded taskMapWire
+		if err := json.Unmarshal(response.Body.Bytes(), &decoded); err != nil {
+			t.Fatal(err)
+		}
+		return decoded, response.Body.String()
+	}
+	finishedIDs := func(got taskMapWire) []string {
+		ids := []string{}
+		for _, item := range got.Tasks {
+			if core.TaskTerminal(item.State) {
+				ids = append(ids, item.ID)
+			}
+		}
+		slices.Sort(ids)
+		return ids
+	}
+	numbered := func(n int) []string {
+		ids := make([]string, n)
+		for i := range ids {
+			ids[i] = fmt.Sprintf("finished-%03d", i)
+		}
+		return ids
+	}
+	check := func(name string, got taskMapWire, shown, count int, omitted bool) {
+		t.Helper()
+		if ids := finishedIDs(got); !slices.Equal(ids, numbered(shown)) {
+			t.Fatalf("%s: finished tasks=%v want the %d newest", name, ids, shown)
+		}
+		if got.FinishedTaskCount == nil || got.FinishedTasksOmitted == nil || *got.FinishedTaskCount != count || *got.FinishedTasksOmitted != omitted {
+			t.Fatalf("%s: finished_task_count=%v finished_tasks_omitted=%v want %d and %t", name, got.FinishedTaskCount, got.FinishedTasksOmitted, count, omitted)
+		}
+	}
+
+	many := taskMapHistoryStore(t, 103)
+	got, body := read(many, "&include_finished=true")
+	check("103 finished tasks", got, 100, 103, true)
+	want := []taskMapHiddenDependency{
+		{"finished-101", "Title finished-101", core.TaskMerged, "Merged"},
+		{"finished-102", "Title finished-102", core.TaskClosed, "Closed"},
+	}
+	if !slices.Equal(got.HiddenDependencies, want) {
+		t.Fatalf("left-out dependencies=%+v want %+v", got.HiddenDependencies, want)
+	}
+	for _, item := range got.Tasks {
+		dependsOn := map[string][]string{"finished-000": {"finished-101"}, "finished-001": {"finished-101"}, "finished-002": {"finished-102"}}[item.ID]
+		if !slices.Equal(item.DependsOn, dependsOn) {
+			t.Fatalf("%s depends_on=%v want %v", item.ID, item.DependsOn, dependsOn)
+		}
+	}
+	if _, paged := read(many, "&include_finished=true&limit=1&offset=1"); paged != body {
+		t.Fatalf("a limit and an offset changed the map:\n%s\n%s", paged, body)
+	}
+
+	got, _ = read(taskMapHistoryStore(t, 5), "&include_finished=true")
+	check("5 finished tasks", got, 5, 5, false)
+	got, _ = read(taskMapHistoryStore(t, 0), "&include_finished=true")
+	check("no finished task", got, 0, 0, false)
+	// An answer without any task states the same two fields.
+	got, _ = read(many, "&include_finished=true&repository=absent")
+	check("no task", got, 0, 0, false)
+
+	for _, query := range []string{"", "&include_finished=false"} {
+		off, _ := read(many, query)
+		if len(off.Tasks) != 2 || off.FinishedTaskCount != nil || off.FinishedTasksOmitted != nil {
+			t.Fatalf("%q: tasks=%d finished_task_count=%v finished_tasks_omitted=%v", query, len(off.Tasks), off.FinishedTaskCount, off.FinishedTasksOmitted)
 		}
 	}
 }
