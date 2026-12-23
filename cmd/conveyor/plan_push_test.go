@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -59,6 +60,12 @@ type planFakeFactory struct {
 	crates       map[string]string
 	crateReads   int
 	crateFailure int
+
+	// paged makes the document lists answer one page with the paging headers,
+	// as a server with a default page does, and pageReads records each list
+	// request. Unset, a list answers whole and without headers.
+	paged     bool
+	pageReads []string
 
 	allowConfirmDismiss bool
 	confirmCalls        []string
@@ -159,6 +166,27 @@ func planFakeJSON(w http.ResponseWriter, status int, value any) {
 	_ = json.NewEncoder(w).Encode(value)
 }
 
+// planFakeList answers a document list, one page at a time when f.paged is set.
+func planFakeList[T any](f *planFakeFactory, w http.ResponseWriter, r *http.Request, rows []T) {
+	if !f.paged {
+		planFakeJSON(w, http.StatusOK, rows)
+		return
+	}
+	f.pageReads = append(f.pageReads, r.URL.RequestURI())
+	limit, offset := 100, 0
+	if query := r.URL.Query(); query.Has("limit") {
+		var limitErr, offsetErr error
+		limit, limitErr = strconv.Atoi(query.Get("limit"))
+		offset, offsetErr = strconv.Atoi(query.Get("offset"))
+		if limitErr != nil || offsetErr != nil {
+			f.t.Errorf("list page %s: %v %v", r.URL, limitErr, offsetErr)
+		}
+	}
+	start := min(offset, len(rows))
+	w.Header().Set("X-Conveyor-Total", strconv.Itoa(len(rows)))
+	planFakeJSON(w, http.StatusOK, rows[start:min(start+limit, len(rows))])
+}
+
 // recordPost decodes a JSON POST body and records it. It reports false when
 // the request was refused or its answer dropped by test configuration.
 func (f *planFakeFactory) recordPost(w http.ResponseWriter, r *http.Request) (map[string]any, bool) {
@@ -209,7 +237,7 @@ func (f *planFakeFactory) listRequirements(w http.ResponseWriter, r *http.Reques
 	for _, id := range planSortedKeys(f.requirements) {
 		result = append(result, summary{f.requirements[id].doc})
 	}
-	planFakeJSON(w, http.StatusOK, result)
+	planFakeList(f, w, r, result)
 }
 
 func (f *planFakeFactory) getRequirement(w http.ResponseWriter, r *http.Request) {
@@ -227,7 +255,7 @@ func (f *planFakeFactory) listRequirementVersions(w http.ResponseWriter, r *http
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
-	planFakeJSON(w, http.StatusOK, requirement.versions)
+	planFakeList(f, w, r, requirement.versions)
 }
 
 func (f *planFakeFactory) newRequirementVersion(id string, number int, content string) (core.RequirementVersion, error) {
@@ -296,7 +324,7 @@ func (f *planFakeFactory) listDesigns(w http.ResponseWriter, r *http.Request) {
 	for _, id := range planSortedKeys(f.designs) {
 		result = append(result, summary{f.designs[id].doc})
 	}
-	planFakeJSON(w, http.StatusOK, result)
+	planFakeList(f, w, r, result)
 }
 
 func (f *planFakeFactory) getDesign(w http.ResponseWriter, r *http.Request) {
@@ -314,7 +342,7 @@ func (f *planFakeFactory) listDesignVersions(w http.ResponseWriter, r *http.Requ
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
-	planFakeJSON(w, http.StatusOK, design.versions)
+	planFakeList(f, w, r, design.versions)
 }
 
 func (f *planFakeFactory) createDesign(w http.ResponseWriter, r *http.Request) {
@@ -354,10 +382,15 @@ func (f *planFakeFactory) proposeDesignVersion(w http.ResponseWriter, r *http.Re
 
 func (f *planFakeFactory) listDecisions(w http.ResponseWriter, r *http.Request) {
 	result := []core.Decision{}
-	for _, id := range planSortedKeys(f.decisions) {
-		result = append(result, f.decisions[id])
+	for _, decision := range f.decisions {
+		result = append(result, decision)
 	}
-	planFakeJSON(w, http.StatusOK, result)
+	number := func(decision core.Decision) int {
+		n, _ := strconv.Atoi(strings.TrimPrefix(decision.ID, "DEC-"))
+		return n
+	}
+	sort.Slice(result, func(i, j int) bool { return number(result[i]) < number(result[j]) })
+	planFakeList(f, w, r, result)
 }
 
 func (f *planFakeFactory) getDecision(w http.ResponseWriter, r *http.Request) {
@@ -2133,4 +2166,230 @@ func TestPlanPushConfirmCrashRerunAdoption(t *testing.T) {
 	if len(f.confirmCalls) != 2 {
 		t.Fatalf("expected 2 confirm calls, got %v", f.confirmCalls)
 	}
+}
+
+// planCorpusRow stands for one record of a list. State tells two copies of one
+// record apart.
+type planCorpusRow struct {
+	Document string `json:"document"`
+	Version  int    `json:"version"`
+	State    string `json:"state"`
+}
+
+// planCorpusAnswer is one scripted list answer. total is the X-Conveyor-Total
+// header, or empty for none.
+type planCorpusAnswer struct {
+	rows  []planCorpusRow
+	total string
+	fail  int
+	body  string
+}
+
+// TestPlanCorpusWindow proves that the plan reads fetch every page of a
+// document list, keep each record once, and stop
+// (req-local-planning REQ-3; DEC-197 rule 5).
+func TestPlanCorpusWindow(t *testing.T) {
+	letters := func(names string) []planCorpusRow {
+		rows := []planCorpusRow{}
+		for _, name := range names {
+			rows = append(rows, planCorpusRow{Document: string(name), Version: 1})
+		}
+		return rows
+	}
+	versions := func(from, to int) []planCorpusRow {
+		rows := []planCorpusRow{}
+		for n := from; n <= to; n++ {
+			rows = append(rows, planCorpusRow{Document: "req-window", Version: n})
+		}
+		return rows
+	}
+	const wide = planCorpusRequestLimit
+	for _, row := range []struct {
+		name     string
+		answers  []planCorpusAnswer
+		requests int // the request budget
+		offsets  []int
+		want     []planCorpusRow
+		refusal  string
+	}{
+		{"two full pages", []planCorpusAnswer{{rows: versions(1, 200), total: "201"}, {rows: versions(201, 201), total: "201"}}, wide, []int{0, 200}, versions(1, 201), ""},
+		{"no count, short", []planCorpusAnswer{{rows: letters("ab")}}, wide, []int{0}, letters("ab"), ""},
+		{"no count, above the page limit", []planCorpusAnswer{{rows: versions(1, 201)}}, wide, []int{0}, versions(1, 201), ""},
+		{"no count, exactly one page", []planCorpusAnswer{{rows: versions(1, 200)}}, wide, []int{0}, versions(1, 200), ""},
+		{"no count on a later page", []planCorpusAnswer{{rows: letters("ab"), total: "9"}, {rows: letters("bc")}}, wide, []int{0, 2}, letters("abc"), ""},
+		{"server ignores the page", []planCorpusAnswer{{rows: versions(1, 201), total: "201"}}, wide, []int{0}, versions(1, 201), ""},
+		{"smaller pages with a repeat", []planCorpusAnswer{{rows: letters("ab"), total: "4"}, {rows: letters("bc"), total: "4"}, {rows: letters("d"), total: "4"}}, wide, []int{0, 2, 4}, letters("abcd"), ""},
+		{"only repeats", []planCorpusAnswer{{rows: letters("ab"), total: "4"}, {rows: letters("ab"), total: "4"}}, wide, []int{0, 2}, letters("ab"), ""},
+		{"empty page before the count", []planCorpusAnswer{{rows: letters("ab"), total: "4"}, {rows: letters(""), total: "4"}}, wide, []int{0, 2}, letters("ab"), ""},
+		{"empty list", []planCorpusAnswer{{rows: letters(""), total: "0"}}, wide, []int{0}, nil, ""},
+		{"list shrinks to an empty page", []planCorpusAnswer{{rows: versions(1, 200), total: "201"}, {rows: letters(""), total: "150"}}, wide, []int{0, 200}, versions(1, 200), ""},
+		{"list shrinks below the records held", []planCorpusAnswer{{rows: letters("a"), total: "4"}, {rows: letters("b"), total: "2"}}, wide, []int{0, 1}, letters("ab"), ""},
+		{"list grows", []planCorpusAnswer{{rows: letters("a"), total: "2"}, {rows: letters("b"), total: "3"}, {rows: letters("c"), total: "3"}}, wide, []int{0, 1, 2}, letters("abc"), ""},
+		{"later page fails", []planCorpusAnswer{{rows: letters("a"), total: "2"}, {fail: http.StatusInternalServerError}}, wide, []int{0, 1}, nil, "answered 500"},
+		{"later page is no JSON", []planCorpusAnswer{{rows: letters("a"), total: "2"}, {body: "[{", total: "2"}}, wide, []int{0, 1}, nil, "decode answer"},
+		{"later page succeeds", []planCorpusAnswer{{rows: letters("a"), total: "2"}, {rows: letters("b"), total: "2"}}, wide, []int{0, 1}, letters("ab"), ""},
+		{"count is no number", []planCorpusAnswer{{rows: letters("a"), total: "many"}}, wide, []int{0}, nil, "is not a whole number"},
+		{"count is negative", []planCorpusAnswer{{rows: letters("a"), total: "-1"}}, wide, []int{0}, nil, "is not a whole number"},
+		{"growth at the request limit", []planCorpusAnswer{{rows: letters("a"), total: "2"}, {rows: letters("b"), total: "3"}, {rows: letters("c"), total: "4"}}, 3, []int{0, 1, 2}, nil, "still grows after 3 requests"},
+		{"end at the request limit", []planCorpusAnswer{{rows: letters("a"), total: "2"}, {rows: letters("b"), total: "3"}, {rows: letters("c"), total: "3"}}, 3, []int{0, 1, 2}, letters("abc"), ""},
+		// One version number under two documents is two records.
+		{"equal version numbers", []planCorpusAnswer{{rows: []planCorpusRow{{"req-a", 1, ""}, {"req-b", 1, ""}}, total: "3"}, {rows: []planCorpusRow{{"req-a", 2, ""}}, total: "3"}}, wide, []int{0, 2}, []planCorpusRow{{"req-a", 1, ""}, {"req-b", 1, ""}, {"req-a", 2, ""}}, ""},
+		// Two answers can hold one record in two states. The first copy stays.
+		{"record changes between pages", []planCorpusAnswer{{rows: []planCorpusRow{{"req-a", 1, "pending"}}, total: "2"}, {rows: []planCorpusRow{{"req-a", 1, "closed"}, {"req-a", 2, ""}}, total: "2"}}, wide, []int{0, 1}, []planCorpusRow{{"req-a", 1, "pending"}, {"req-a", 2, ""}}, ""},
+		// One answer that holds a record twice is no valid list.
+		{"record twice in one page", []planCorpusAnswer{{rows: []planCorpusRow{{"req-a", 2, "pending"}, {"req-a", 2, "closed"}}, total: "2"}}, wide, []int{0}, nil, "answered with version 2 more than once"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			var offsets []int
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/v1/rows" || r.URL.Query().Get("include_archived") != "true" || r.URL.Query().Get("limit") != "200" || r.Header.Get("X-Workspace-ID") != "demo" || r.Header.Get("Authorization") != "Bearer plan-token" {
+					t.Errorf("unexpected request %s with headers %v", r.URL, r.Header)
+				}
+				offset, err := strconv.Atoi(r.URL.Query().Get("offset"))
+				if err != nil {
+					t.Error(err)
+				}
+				offsets = append(offsets, offset)
+				if len(offsets) > len(row.answers) {
+					t.Errorf("request %d has no scripted answer", len(offsets))
+					http.Error(w, "unexpected request", http.StatusTeapot)
+					return
+				}
+				answer := row.answers[len(offsets)-1]
+				if answer.total != "" {
+					w.Header().Set("X-Conveyor-Total", answer.total)
+				}
+				switch {
+				case answer.fail != 0:
+					http.Error(w, "internal server error", answer.fail)
+				case answer.body != "":
+					fmt.Fprint(w, answer.body)
+				default:
+					planFakeJSON(w, http.StatusOK, answer.rows)
+				}
+			}))
+			defer server.Close()
+			api := &planAPI{base: server.URL, token: "plan-token", workspace: "demo", httpClient: server.Client()}
+			got, err := readPlanCorpusPagesWithin(t.Context(), api, "/v1/rows?include_archived=true", row.requests, func(row planCorpusRow) planVersionKey {
+				return planVersionKey{row.Document, row.Version}
+			})
+			if !reflect.DeepEqual(offsets, row.offsets) {
+				t.Fatalf("offsets %v, want %v", offsets, row.offsets)
+			}
+			if row.refusal != "" {
+				if err == nil || !strings.Contains(err.Error(), row.refusal) || got != nil {
+					t.Fatalf("records %v, err %v, want only an error with %q", got, err, row.refusal)
+				}
+				return
+			}
+			if err != nil || !reflect.DeepEqual(got, row.want) {
+				t.Fatalf("%d records, err %v, want %d: %v", len(got), err, len(row.want), got)
+			}
+		})
+	}
+
+	t.Run("cancelled read", func(t *testing.T) {
+		f := newPlanFakeFactory(t)
+		f.setDecisionStatus("DEC-1", core.DecisionConfirmed)
+		ctx, cancel := context.WithCancel(t.Context())
+		if decisions, err := newPlanAPI().decisions(ctx); err != nil || len(decisions) != 1 {
+			t.Fatalf("decisions %v, err %v", decisions, err)
+		}
+		cancel()
+		if decisions, err := newPlanAPI().decisions(ctx); !errors.Is(err, context.Canceled) || decisions != nil {
+			t.Fatalf("cancelled read returned %v, err %v", decisions, err)
+		}
+	})
+
+	// Each plan read of a factory that holds 201 records of its kind.
+	t.Run("every plan read", func(t *testing.T) {
+		const count = 201
+		f := newPlanFakeFactory(t)
+		f.paged = true
+		contents, designs := make([]string, count), make([]string, count)
+		var wantRequirements, wantDesigns, wantDecisions, wantRequirementVersions, wantDesignVersions []string
+		for i := range contents {
+			n := i + 1
+			contents[i], designs[i] = planRequirementText("Window", "AC-1.1"), planDesignText
+			id := fmt.Sprintf("%03d", n)
+			if n < count {
+				f.seedRequirement(t, "req-"+id, "Requirement "+id, 0, 0, planRequirementText("Requirement "+id, "AC-1.1"))
+				f.seedDesign("component-"+id, "Component "+id, 0, planDesignText)
+				wantRequirements, wantDesigns = append(wantRequirements, "req-"+id), append(wantDesigns, "component-"+id)
+			}
+			f.setDecisionStatus("DEC-"+strconv.Itoa(n), core.DecisionConfirmed)
+			wantDecisions = append(wantDecisions, "DEC-"+strconv.Itoa(n))
+			wantRequirementVersions = append(wantRequirementVersions, "req-window v"+strconv.Itoa(n))
+			wantDesignVersions = append(wantDesignVersions, "component-window v"+strconv.Itoa(n))
+		}
+		f.seedRequirement(t, "req-window", "Window", 0, 0, contents...)
+		f.seedDesign("component-window", "Window component", 0, designs...)
+		wantRequirements, wantDesigns = append(wantRequirements, "req-window"), append(wantDesigns, "component-window")
+		api, ctx := newPlanAPI(), t.Context()
+		for _, read := range []struct {
+			name, path string
+			read       func() ([]string, error)
+			want       []string
+		}{
+			{"decisions", "/v1/decisions?", func() ([]string, error) {
+				rows, err := api.decisions(ctx)
+				return planCorpusKeys(rows, func(row core.Decision) string { return row.ID }), err
+			}, wantDecisions},
+			{"requirements", "/v1/requirements?include_archived=true&", func() ([]string, error) {
+				rows, err := api.requirements(ctx)
+				return planCorpusKeys(rows, func(row core.Requirement) string { return row.ID }), err
+			}, wantRequirements},
+			{"system designs", "/v1/system-designs?include_archived=true&", func() ([]string, error) {
+				rows, err := api.systemDesigns(ctx)
+				return planCorpusKeys(rows, func(row core.SystemDesign) string { return row.ID }), err
+			}, wantDesigns},
+			{"requirement versions", "/v1/requirements/req-window/versions?", func() ([]string, error) {
+				rows, err := api.requirementVersions(ctx, "req-window")
+				return planCorpusKeys(rows, func(row core.RequirementVersion) string {
+					return fmt.Sprintf("%s v%d", row.RequirementID, row.Version)
+				}), err
+			}, wantRequirementVersions},
+			{"system design versions", "/v1/system-designs/component-window/versions?", func() ([]string, error) {
+				rows, err := api.systemDesignVersions(ctx, "component-window")
+				return planCorpusKeys(rows, func(row core.SystemDesignVersion) string {
+					return fmt.Sprintf("%s v%d", row.DocumentID, row.Version)
+				}), err
+			}, wantDesignVersions},
+		} {
+			f.pageReads = nil
+			got, err := read.read()
+			if err != nil || !reflect.DeepEqual(got, read.want) {
+				t.Fatalf("%s: %d records, err %v, want %d: %v", read.name, len(got), err, len(read.want), got)
+			}
+			if want := []string{read.path + "limit=200&offset=0", read.path + "limit=200&offset=200"}; !reflect.DeepEqual(f.pageReads, want) {
+				t.Fatalf("%s: requests %v, want %v", read.name, f.pageReads, want)
+			}
+		}
+	})
+
+	// A push that supersedes the decision on the second page finds it, and the
+	// next free number follows it.
+	t.Run("push against a second page", func(t *testing.T) {
+		f := newPlanFakeFactory(t)
+		f.paged = true
+		for n := 1; n <= 201; n++ {
+			f.setDecisionStatus("DEC-"+strconv.Itoa(n), core.DecisionConfirmed)
+		}
+		root := newPlanFixture(t)
+		writePlanFile(t, root, "decisions/use-cli.yaml", planFixtureDecision+"supersedes: DEC-201\n")
+		approveAllPlanItems(t, root)
+		pushPlanThrough(t, f, root, PlanLayerDecisions)
+		mustPushPlan(t, root, PlanLayerDecisions)
+		if posted := f.postsTo("/v1/decisions"); len(posted) != 1 || posted[0].Body["supersedes"] != "DEC-201" || posted[0].Body["id"] != "DEC-202" {
+			t.Fatalf("superseding decision posts = %+v", posted)
+		}
+	})
+}
+
+func planCorpusKeys[T any](rows []T, key func(T) string) []string {
+	keys := make([]string, len(rows))
+	for i, row := range rows {
+		keys[i] = key(row)
+	}
+	return keys
 }
