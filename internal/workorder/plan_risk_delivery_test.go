@@ -640,22 +640,26 @@ func TestPlanRiskDeliveryByStage(t *testing.T) {
 }
 
 // planRiskDeliveryDistractor adds a high rating of a source that rates no
-// plan. The row names the delivered version by mistake, and it still gives no
-// tier, alone or above the plan's own rating.
+// plan. The row names the delivered version by mistake. It still never beats
+// the plan's own rating, and alone it gives no tier.
 func planRiskDeliveryDistractor(t *testing.T, stage core.Stage, stray core.RiskRating) {
 	t.Helper()
-	f := newPlanRiskDeliveryFixture(t, stage)
-	planOrder, _ := f.owner(riskpolicy.ModeRecord, planRiskDeliveryOwnerV1, "")
 	stray.Seq, stray.TaskID, stray.Tier, stray.PlanVersion, stray.Reason, stray.CreatedAt = 99, "owner", riskpolicy.TierHigh, 1, "Rates no plan.", time.Now().UTC()
 	planRiskDeliveryOK(t, stray.Validate())
-	f.view.planted["owner"] = []core.RiskRating{stray}
-	f.ratings("owner", stray.Source, riskpolicy.TierHigh)
-	orderID := f.order("owner", stage)
-	f.expect(orderID, stage, "owner", 1, planRiskDeliveryOwnerV1, "")
-	f.rate(planOrder, riskpolicy.TierMedium)
-	f.ratings("owner", core.RiskSourceRiskAgent, riskpolicy.TierMedium)
-	f.ratings("owner", stray.Source, riskpolicy.TierHigh)
-	f.expect(orderID, stage, "owner", 1, planRiskDeliveryOwnerV1, riskpolicy.TierMedium)
+	for _, rated := range []riskpolicy.Tier{riskpolicy.TierMedium, ""} {
+		f := newPlanRiskDeliveryFixture(t, stage)
+		f.owner(riskpolicy.ModeRecord, planRiskDeliveryOwnerV1, rated)
+		f.view.planted["owner"] = []core.RiskRating{stray}
+		want := 1
+		if rated != "" {
+			f.ratings("owner", core.RiskSourceRiskAgent, rated)
+			want = 2
+		}
+		if listed := f.ratings("owner", stray.Source, riskpolicy.TierHigh); len(listed) != want {
+			t.Fatalf("listed ratings = %+v, want %d", listed, want)
+		}
+		f.expect(f.order("owner", stage), stage, "owner", 1, planRiskDeliveryOwnerV1, rated)
+	}
 }
 
 // TestPlanRiskDeliveryReadError makes only the ratings read fail. The order
@@ -671,11 +675,11 @@ func TestPlanRiskDeliveryReadError(t *testing.T) {
 
 			f.view.fail, f.view.lists = errors.New("ratings-read-sentinel"), nil
 			text, isError := f.get(orderID)
-			if !isError || !strings.Contains(text, "ratings-read-sentinel") {
-				t.Fatalf("get_work_order with a failed ratings read: error=%t text=%.200s", isError, text)
-			}
 			if !slices.Equal(f.view.lists, []string{"owner"}) {
 				t.Fatalf("ratings reads = %v, want one of the plan owner", f.view.lists)
+			}
+			if !isError || !strings.Contains(text, "ratings-read-sentinel") {
+				t.Fatalf("get_work_order with a failed ratings read: error=%t text=%.200s", isError, text)
 			}
 
 			f.view.fail = nil
