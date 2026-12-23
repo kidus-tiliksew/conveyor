@@ -2,10 +2,12 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -212,6 +214,163 @@ func TestConfirmDraftLayerOrderStrictBindingAndResume(t *testing.T) {
 		t.Fatalf("rerun confirm --draft: %v\n%s", err, out2)
 	} else {
 		expectPlanLine(t, out2, "req-demo: req-demo v1 already confirmed")
+	}
+}
+
+// REQ-3 AC-3.16: `dismiss --draft` checks every item's digest before its first
+// request, and dismisses only the exact version each push record names.
+func TestDraftDismissRecordedBinding(t *testing.T) {
+	kinds := []struct {
+		name, layer, prefix string
+		kind                PlanItemKind
+		// text returns a document whose prose holds sentence.
+		text func(title, sentence string) string
+		// create is the front matter of a created document.
+		create func(title string) string
+		seed   func(t *testing.T, f *planFakeFactory, id, title string, contents ...string)
+	}{
+		{
+			"requirement", PlanLayerRequirements, "req-", PlanKindRequirement,
+			func(title, sentence string) string {
+				return strings.Replace(planRequirementText(title, "AC-1.1"), "\n\n```", "\n\n"+sentence+"\n\n```", 1)
+			},
+			func(string) string { return "---\nmode: create\n---\n" },
+			func(t *testing.T, f *planFakeFactory, id, title string, contents ...string) {
+				f.seedRequirement(t, id, title, 1, 1, contents...)
+			},
+		},
+		{
+			"system design", PlanLayerSystemDesigns, "feature-", PlanKindSystemDesign,
+			func(title, sentence string) string {
+				return strings.NewReplacer("Revised design", title, "The design text.", sentence).Replace(planDesignText)
+			},
+			func(title string) string {
+				return "---\nmode: create\ntitle: " + title + "\ncategory: Feature design\n---\n"
+			},
+			func(_ *testing.T, f *planFakeFactory, id, title string, contents ...string) {
+				f.seedDesign(id, title, 1, contents...)
+			},
+		},
+	}
+	for _, tc := range kinds {
+		dismiss := func(f *planFakeFactory, root string) (string, []string, error) {
+			return b275eeRequests(f, func() (string, error) { return runConfirmCommand(t, "dismiss", "--draft", root) })
+		}
+		dismissPost := func(id string, version int) string {
+			return fmt.Sprintf("POST /v1/%s/%s/versions/%d/dismiss", tc.layer, id, version)
+		}
+
+		t.Run(tc.name+"/changed item", func(t *testing.T) {
+			f := newPlanFakeFactory(t)
+			f.allowConfirmDismiss = true
+			root := newPlanDraftDir(t)
+			alpha, zulu := tc.prefix+"alpha", tc.prefix+"zulu"
+			zuluFile := tc.layer + "/" + zulu + ".md"
+			writePlanFile(t, root, tc.layer+"/"+alpha+".md", tc.create("Alpha document")+tc.text("Alpha document", "Alpha prose."))
+			writePlanFile(t, root, zuluFile, tc.create("Zulu document")+tc.text("Zulu document", "Zulu prose."))
+			mustPushPlan(t, root, tc.layer)
+			for _, id := range []string{alpha, zulu} {
+				if record := planPushRecord(t, root, id); record.Phase != PlanPushPosted || record.ServerID != id || record.Version != 1 {
+					t.Fatalf("%s record = %+v, want posted v1", id, record)
+				}
+				if held := b275eeVersions(t, f, tc.kind, id); len(held) != 1 || !held[0].pending {
+					t.Fatalf("%s factory versions = %+v, want pending v1", id, held)
+				}
+			}
+
+			original := readTestDraftFile(t, root, zuluFile)
+			writePlanFile(t, root, zuluFile, strings.Replace(original, "Zulu prose.", "Zulu prose, edited.", 1))
+			items := readPlanFixture(t, root).Items
+			if len(items) != 2 || items[0].ID != alpha || items[1].ID != zulu || items[0].Layer != items[1].Layer || alpha >= zulu {
+				t.Fatalf("draft items = %+v, want %s before %s in one layer", items, alpha, zulu)
+			}
+			digests := planDigests(t, root)
+			pushedAlpha, pushedZulu := planPushRecord(t, root, alpha).Digest, planPushRecord(t, root, zulu).Digest
+			if digests[alpha] != pushedAlpha || digests[zulu] == pushedZulu {
+				t.Fatalf("draft digests %v against pushed %s and %s, want only %s changed", digests, pushedAlpha, pushedZulu, zulu)
+			}
+			out, requests, err := dismiss(f, root)
+			if err == nil || !b275eeHasLine(err.Error(), "dismiss --draft: "+zulu+" changed since push", digests[zulu], pushedZulu) {
+				t.Errorf("changed zulu: want digest refusal with %s and %s, got error %v\n%s", digests[zulu], pushedZulu, err, out)
+			}
+			if len(requests) != 0 {
+				t.Errorf("changed draft sent requests: %q", requests)
+			}
+
+			// The restored draft dismisses both, so the refusal above withheld
+			// acts that were possible, and the log records reads and posts.
+			writePlanFile(t, root, zuluFile, original)
+			out, requests, err = dismiss(f, root)
+			if err != nil {
+				t.Errorf("dismiss the restored draft: %v\n%s", err, out)
+			}
+			if posts, want := b275eePosts(requests), []string{dismissPost(alpha, 1), dismissPost(zulu, 1)}; !slices.Equal(posts, want) {
+				t.Errorf("restored draft POSTs = %q, want %q", posts, want)
+			}
+			firstRead := func(id string) int {
+				return slices.IndexFunc(requests, func(request string) bool {
+					return strings.HasPrefix(request+"/", "GET /v1/"+tc.layer+"/"+id+"/")
+				})
+			}
+			alphaRead, zuluRead := firstRead(alpha), firstRead(zulu)
+			if alphaRead < 0 || zuluRead < alphaRead || slices.Index(requests, dismissPost(alpha, 1)) < alphaRead || slices.Index(requests, dismissPost(zulu, 1)) < zuluRead {
+				t.Errorf("restored draft requests = %q, want each state read before its dismissal, %s first", requests, alpha)
+			}
+		})
+
+		for _, recorded := range []int{2, 3} {
+			t.Run(fmt.Sprintf("%s/records v%d", tc.name, recorded), func(t *testing.T) {
+				f := newPlanFakeFactory(t)
+				f.allowConfirmDismiss = true
+				// The factory's ID differs from the draft's, so a request
+				// built from the item ID shows.
+				itemID, serverID := tc.prefix+"local", tc.prefix+"server"
+				contents := []string{
+					tc.text("Server document", "First prose."),
+					tc.text("Server document", "Second prose."),
+					tc.text("Server document", "Third prose."),
+				}
+				tc.seed(t, f, serverID, "Server document", contents...)
+				root := newPlanDraftDir(t)
+				writePlanFile(t, root, tc.layer+"/"+itemID+".md", "---\nmode: revise\nbase_version: 1\n---\n"+contents[recorded-1])
+				writePlanFile(t, root, tc.layer+"/"+itemID+".base.md", contents[0])
+				record := PlanPushRecord{Digest: planDigests(t, root)[itemID], Phase: PlanPushPosted, ServerID: serverID, Version: recorded}
+				if err := SavePlanState(root, PlanState{Pushes: map[string]PlanPushRecord{itemID: record}}); err != nil {
+					t.Fatal(err)
+				}
+				before := b275eeVersions(t, f, tc.kind, serverID)
+				if len(before) != 3 || before[0].pending || !before[1].pending || !before[2].pending || before[1].full == before[2].full {
+					t.Fatalf("factory versions = %+v, want confirmed v1 and distinct pending v2 and v3", before)
+				}
+
+				out, requests, err := dismiss(f, root)
+				if err != nil {
+					t.Errorf("dismiss v%d: %v\n%s", recorded, err, out)
+				}
+				want := dismissPost(record.ServerID, record.Version)
+				switch posts := b275eePosts(requests); {
+				case len(posts) != 1:
+					t.Errorf("want exactly one dismissal POST %q, got %q", want, posts)
+				case posts[0] == want:
+				case !strings.HasPrefix(posts[0], "POST /v1/"+tc.layer+"/"+serverID+"/"):
+					t.Errorf("dismissal POST used wrong server ID: %q, want %q", posts[0], want)
+				default:
+					t.Errorf("dismissal POST used wrong version: %q, want %q", posts[0], want)
+				}
+				after := b275eeVersions(t, f, tc.kind, serverID)
+				if len(after) != 3 {
+					t.Fatalf("factory versions after the dismissal = %+v, want 3", after)
+				}
+				if target := after[recorded-1]; !target.dismissed {
+					t.Errorf("recorded v%d was not dismissed: %+v", recorded, target)
+				}
+				for _, index := range []int{0, 4 - recorded} {
+					if after[index] != before[index] {
+						t.Errorf("dismissing v%d changed v%d: %+v, want %+v", recorded, index+1, after[index], before[index])
+					}
+				}
+			})
+		}
 	}
 }
 
