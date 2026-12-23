@@ -116,6 +116,10 @@ End your answer with exactly one machine-owned block and nothing after it:
 ` + "```"
 }
 
+// implementCommentRule is shared by the linked and unlinked implement
+// contracts so the two cannot drift.
+const implementCommentRule = "Write each code comment as a plain-English reason for the code. A code comment holds no requirement, acceptance-criterion, or decision ID such as REQ-n, AC-n.m, or DEC-n. Structured test-case links such as `// case: <ID>` stay allowed."
+
 // WithRequirementCitationContract binds implementation and review guidance to
 // the confirmed served requirements reached through canonical lineage. Review
 // findings are structured evidence, not a source-code parser (REQ-3).
@@ -127,7 +131,7 @@ func WithRequirementCitationContract(role string, stage core.Stage, requirements
 			contract.WriteString("\n\n# Requirement citation contract\n\nNo confirmed served requirement is linked to this task. Record requirement_citations with applicable=false and all four finding lists empty; an unlinked task remains legal.\n")
 		}
 		if stage == core.StageImplement {
-			contract.WriteString("\n\nWhen an implementation decision follows a confirmed DEC-n authority, cite that stable DEC-n ID in the relevant code comment; cite the governing System Design document ID (for example, (component-task-lifecycle)) when describing a mechanism. Do not add ornamental citations.\n")
+			contract.WriteString("\n\n" + implementCommentRule + "\n")
 		}
 		return contract.String()
 	}
@@ -149,7 +153,7 @@ func WithRequirementCitationContract(role string, stage core.Stage, requirements
 		}
 	}
 	if stage == core.StageImplement {
-		contract.WriteString("\nFor implementation decisions governed by these statements, cite the applicable stable REQ-n IDs or AC-n.m IDs in code comments; cite applicable confirmed DEC-n decisions the same way, and cite the governing System Design document ID (for example, (component-task-lifecycle)) when describing a mechanism. AC citations are valid only beneath their served parent in the confirmed version above. Do not add ornamental citations where no implementation decision needs explanation.\n")
+		contract.WriteString("\nName the statements above that this change serves, by their REQ-n or AC-n.m IDs, in the pull request description. An AC ID is valid only beneath its served parent in the confirmed version above. " + implementCommentRule + "\n")
 	}
 	if stage == core.StageReview {
 		contract.WriteString("\nValidate requirement statement REQ-n and requirement acceptance-criterion AC-n.m citations against the pinned versions above and the approved governing execution plan. Do not put blueprint acceptance-criterion IDs such as AC-1 in cited_ids. A requirement AC citation is served only when its parent REQ and exact AC exist in its pinned version. Record requirement_citations with applicable=true and four disjoint finding lists: cited_ids — citation IDs present in the pinned versions above; unknown_ids — cited IDs that resolve to no requirement statement at all; unserved_ids — cited IDs that name a real requirement statement outside the pinned served versions above; conflicts — citations contradicting the governing execution plan or pinned authority. An ID present in the pinned versions always belongs in cited_ids and never in unknown_ids or unserved_ids; leave served statements the change does not cite unlisted rather than recording them as unserved. This is a reasoned review assessment, not a claim of exhaustive source parsing.\n")

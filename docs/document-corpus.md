@@ -295,15 +295,15 @@ revisions, decisions, and promotions from reference material.
 
 ## Traceability
 
-Code written by the factory cites the authority behind it: confirmed REQ-n
-and AC-n.m IDs, DEC-n decisions, and governing System Design document IDs in
-code comments where an implementation decision needs explanation. Reviewers
-classify those citations into disjoint lists (cited, unknown, unserved or
-ungoverned, superseded) in every verdict, and the server checks the lists
-against the pinned authority. The result is that `git blame` on a governed file leads to
-a task, the task leads to the requirement version it served, and the
-requirement leads back to every delivery that served it. That chain is the
-[knowledge graph](concepts.md#the-knowledge-graph).
+The implementer names the served REQ-n and AC-n.m IDs in the pull request
+description. Code comments give the reason for the code and hold no REQ-n,
+AC-n.m, or DEC-n ID. Reviewers classify citations into disjoint lists (cited,
+unknown, unserved or ungoverned, superseded) in every verdict, and the server
+checks the lists against the pinned authority. The result is that `git blame`
+on a governed file leads to a commit and its pull request, the pull request
+carries the task link, the task leads to the requirement version it served,
+and the requirement leads back to every delivery that served it. That chain is
+the [knowledge graph](concepts.md#the-knowledge-graph).
 
 ### Operator dismissal notes
 

@@ -398,6 +398,70 @@ func (s *Store) ListCratesWithBriefings(ctx context.Context, query store.CrateLi
 	return store.CrateListRows(crates, summaries), nil
 }
 
+// ListCrateWithBriefingsPage implements store.CrateStore in five set-based
+// statements for a nonempty page: the count, the page, and the declared lists,
+// member states, and briefing summaries of the page's crates.
+func (s *Store) ListCrateWithBriefingsPage(ctx context.Context, query store.CrateListQuery, page store.PageQuery) ([]store.CrateListRow, int, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "ListCrateWithBriefingsPage")
+	workspaceID := workspace(ctx)
+	crates, total, err := readDocumentWindow(ctx, s, page, documentWindow{
+		selection: `SELECT ` + crateColumns + ` FROM crates`, table: `crates`,
+		where: ` WHERE workspace_id=$1 AND ($2::text = '' OR state = $2::text)`,
+		// store.SortCrates orders text bytewise.
+		order: `target_date IS NULL,target_date,name COLLATE "C",id COLLATE "C"`,
+		args:  []any{workspaceID, string(query.State)},
+	}, func(rows pgx.Rows) (store.Crate, error) { return scanCrate(rows, workspaceID) })
+	if err != nil {
+		return nil, 0, err
+	}
+	if len(crates) == 0 {
+		return []store.CrateListRow{}, total, nil
+	}
+	ids := make([]string, len(crates))
+	for i := range crates {
+		ids[i] = crates[i].ID
+	}
+	declared := map[string][]string{}
+	if err = eachHistoryLinksRow(ctx, s, func(rows pgx.Rows) error {
+		var crateID, requirementID string
+		if scanErr := rows.Scan(&crateID, &requirementID); scanErr != nil {
+			return scanErr
+		}
+		declared[crateID] = append(declared[crateID], requirementID)
+		return nil
+	}, `SELECT crate_id, requirement_id FROM crate_requirements WHERE workspace_id=$1 AND crate_id=ANY($2::text[]) ORDER BY crate_id, requirement_id`, workspaceID, ids); err != nil {
+		return nil, 0, err
+	}
+	var members []store.CrateMember
+	if err = eachHistoryLinksRow(ctx, s, func(rows pgx.Rows) error {
+		var member store.CrateMember
+		if scanErr := rows.Scan(&member.CrateID, &member.TaskID, &member.State); scanErr != nil {
+			return scanErr
+		}
+		members = append(members, member)
+		return nil
+	}, `SELECT crate_id, id, state FROM tasks WHERE workspace_id=$1 AND crate_id=ANY($2::text[])`, workspaceID, ids); err != nil {
+		return nil, 0, err
+	}
+	summaries := make(map[string]store.CrateBriefingSummary, len(crates))
+	if err = eachHistoryLinksRow(ctx, s, func(rows pgx.Rows) error {
+		var crateID string
+		var summary store.CrateBriefingSummary
+		if scanErr := rows.Scan(&crateID, &summary.Headline, &summary.GeneratedAt); scanErr != nil {
+			return scanErr
+		}
+		summaries[crateID] = summary
+		return nil
+	}, `SELECT crate_id, headline, generated_at FROM crate_briefings WHERE workspace_id=$1 AND crate_id=ANY($2::text[])`, workspaceID, ids); err != nil {
+		return nil, 0, err
+	}
+	for i := range crates {
+		crates[i].RequirementIDs = append([]string{}, declared[crates[i].ID]...)
+	}
+	store.ApplyCrateMemberCounts(crates, members)
+	return store.CrateListRows(crates, summaries), total, nil
+}
+
 // CrateNames implements store.CrateStore.
 func (s *Store) CrateNames(ctx context.Context, ids []string) (map[string]string, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "CrateNames")

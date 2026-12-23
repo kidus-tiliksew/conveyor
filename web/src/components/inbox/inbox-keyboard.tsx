@@ -3,13 +3,9 @@ import type { NextAction } from '../../lib/types'
 import { cn } from '../../lib/utils'
 import { choiceBody } from './choice-bodies'
 
-// The Inbox keyboard map (req-operator-next-action AC-2.11; DEC-119):
-// j / ArrowDown and k / ArrowUp move the selection; c activates the selected
-// item's first allowed choice that neither rejects, closes, nor cancels the
-// task, and no choice at all while a check hold awaits the operator; r and d
-// activate Revise and Dismiss where the detail offers them. A key clicks the rendered button that carries its
-// `data-shortcut`, so it runs that button's own handler, dialog, composer and
-// duplicate-send guard and never a second posting path.
+// Inbox keys (DEC-209): j/Down and k/Up move selection. c clicks the first
+// eligible button in server order. r and d click Revise and Dismiss. Each
+// button keeps its own handler.
 
 // The choice ID the selected decision binds to `c`, provided by its detail
 // view. Outside the Inbox it is null, so shared choice rows render no hint.
@@ -23,28 +19,15 @@ export function useShortcutChoice() {
   return useContext(ShortcutChoice)
 }
 
-// The first choice whose button renders enabled, matching the rules each
-// choice row applies: the gate's one-act merge needs only the capability (its
-// button opens the merge confirmation), and every other choice also needs a
-// request body this client can build and no server refusal. A context
-// proposal binds c to its checklist's Apply instead of any one choice.
-// c skips the reject, close, close_task, and cancel choices, which stay on
-// their own buttons with their own dialogs (req-operator-next-action AC-2.11;
-// DEC-119(2), (3)).
-const destructiveChoices = new Set(['reject', 'close', 'close_task', 'cancel'])
+// Skip reject, close, close_task, cancel and start_over. Other task choices need
+// permission and an available request contract (DEC-209).
+const destructiveChoices = new Set(['reject', 'close', 'close_task', 'cancel', 'start_over'])
 
 export function shortcutChoiceId(action: NextAction) {
-  // While a check hold awaits the operator, c activates no choice: a merge past
-  // a failed or stuck check is taken only from its own button
-  // (req-operator-next-action AC-2.11; DEC-119(1)).
+  // At a check hold only the Merge button can open merge confirmation (DEC-209).
   if (action.kind === 'check_hold') return null
 
-  // At merge_approval an allowed merge is the primary wherever the server
-  // lists it, and c opens its merge confirmation as a click does
-  // (req-operator-next-action AC-2.11; component-next-action invariant 38).
-  if (action.kind === 'merge_approval' && action.choices.some((choice) => choice.id === 'merge' && choice.allowed)) {
-    return 'merge'
-  }
+  // Follow server order even at merge approval (DEC-209).
   for (const choice of action.choices) {
     if (!choice.allowed || destructiveChoices.has(choice.id)) continue
     const body = choiceBody(choice.id)
@@ -85,8 +68,7 @@ function shown(element: Element) {
 // nothing while a modifier is held, during IME composition, while focus is in
 // a text field or outside the Inbox page, while any dialog or sheet is open,
 // or while the selected detail has a composer open. An action key ignores
-// auto-repeat, so holding c never sends twice (component-next-action
-// invariant 38).
+// auto-repeat.
 export function useInboxKeyboard({
   root,
   move,

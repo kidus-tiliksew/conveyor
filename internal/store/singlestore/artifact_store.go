@@ -31,16 +31,10 @@ const artifactHighWaterSQL = `SELECT created_at,id FROM artifacts WHERE workspac
 func (s *Store) ListArtifacts(ctx context.Context) ([]core.Artifact, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ListArtifacts")
 	ws := documentWorkspace(ctx)
-	var snapAt time.Time
-	var snapID string
-	err := documentRow(ctx, s.db, artifactHighWaterSQL, ws).Scan(&snapAt, &snapID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
-	if err != nil {
+	snapAt, snapID, found, err := s.artifactHighWater(ctx, ws)
+	if err != nil || !found {
 		return nil, err
 	}
-	store.RunArtifactListPageHook()
 	query, args := s.artifactFullListQuery(ws, snapAt, snapID)
 	rows, err := documentRows(ctx, s.db, query, args...)
 	if err != nil {
@@ -48,6 +42,53 @@ func (s *Store) ListArtifacts(ctx context.Context) ([]core.Artifact, error) {
 	}
 	return scanArtifactListRows(rows)
 }
+
+// artifactHighWater reads the newest artifact key of the workspace. found is
+// false for a workspace with no artifact.
+func (s *Store) artifactHighWater(ctx context.Context, ws string) (snapAt time.Time, snapID string, found bool, err error) {
+	err = documentRow(ctx, s.db, artifactHighWaterSQL, ws).Scan(&snapAt, &snapID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, "", false, nil
+	}
+	if err != nil {
+		return time.Time{}, "", false, err
+	}
+	store.RunArtifactListPageHook()
+	return snapAt, snapID, true, nil
+}
+
+// ListArtifactPage reads the ListArtifacts high-water key once and bounds the
+// count and the page by it, so both leave out an artifact created after the
+// read began. The owner columns extend the ListArtifacts order. The table has
+// no unique key, so the count is of stored link rows.
+func (s *Store) ListArtifactPage(ctx context.Context, page store.PageQuery) ([]core.Artifact, int, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "ListArtifactPage")
+	if err := page.Validate(); err != nil {
+		return nil, 0, err
+	}
+	ws := documentWorkspace(ctx)
+	snapAt, snapID, found, err := s.artifactHighWater(ctx, ws)
+	if err != nil {
+		return nil, 0, err
+	}
+	if !found {
+		return []core.Artifact{}, 0, nil
+	}
+	return readDocumentWindow(ctx, s, page, documentWindow{
+		selection: artifactListColumns + ` FROM ` + artifactListTables, table: artifactListTables,
+		where: artifactListFence,
+		order: artifactListOrder + `,COALESCE(l.task_id,''),COALESCE(l.requirement_id,''),COALESCE(l.planning_session_id,'')`,
+		args:  []any{ws, snapAt, snapAt, snapID},
+	}, scanArtifactListRow)
+}
+
+// The parts of the complete listing, which the paged read shares.
+const (
+	artifactListColumns = `SELECT a.id,a.workspace_id,a.name,a.content_type,a.size_bytes,a.created_at,COALESCE(l.role,'task_context'),COALESCE(l.task_id,''),COALESCE(l.requirement_id,''),COALESCE(l.planning_session_id,'')`
+	artifactListTables  = `artifacts a LEFT JOIN artifact_links l ON l.workspace_id=a.workspace_id AND l.artifact_id=a.id AND l.artifact_id=BINARY a.id`
+	artifactListFence   = ` WHERE a.workspace_id=? AND (a.created_at<? OR (a.created_at=? AND a.id<=?))`
+	artifactListOrder   = `a.created_at,a.id,l.role`
+)
 
 // artifactFullListQuery builds the single complete listing: ten metadata and
 // association columns, every physical link as a row, artifacts bounded by the
@@ -69,7 +110,7 @@ func (s *Store) ListArtifacts(ctx context.Context) ([]core.Artifact, error) {
 // valid there, so it is omitted in every layout. The result is therefore
 // identical to P alone and no SHA256 collision fixture is needed.
 func (s *Store) artifactFullListQuery(workspace string, snapAt time.Time, snapID string) (string, []any) {
-	return `SELECT a.id,a.workspace_id,a.name,a.content_type,a.size_bytes,a.created_at,COALESCE(l.role,'task_context'),COALESCE(l.task_id,''),COALESCE(l.requirement_id,''),COALESCE(l.planning_session_id,'') FROM artifacts a LEFT JOIN artifact_links l ON l.workspace_id=a.workspace_id AND l.artifact_id=a.id AND l.artifact_id=BINARY a.id WHERE a.workspace_id=? AND (a.created_at<? OR (a.created_at=? AND a.id<=?)) ORDER BY a.created_at,a.id,l.role`, []any{workspace, snapAt, snapAt, snapID}
+	return artifactListColumns + ` FROM ` + artifactListTables + artifactListFence + ` ORDER BY ` + artifactListOrder, []any{workspace, snapAt, snapAt, snapID}
 }
 
 func (s *Store) hydrateArtifactAssociations(ctx context.Context, ids []string) ([]core.Artifact, error) {
@@ -225,12 +266,18 @@ type ownerPredicate struct {
 	column, id string
 }
 
+func scanArtifactListRow(rows *documentResultSet) (core.Artifact, error) {
+	var artifact core.Artifact
+	err := rows.Scan(&artifact.ID, &artifact.Workspace, &artifact.Name, &artifact.ContentType, &artifact.SizeBytes, &artifact.CreatedAt, &artifact.Role, &artifact.TaskID, &artifact.RequirementID, &artifact.PlanningSessionID)
+	return artifact, err
+}
+
 func scanArtifactListRows(rows *documentResultSet) ([]core.Artifact, error) {
 	defer rows.Close()
 	var result []core.Artifact
 	for rows.Next() {
-		var artifact core.Artifact
-		if err := rows.Scan(&artifact.ID, &artifact.Workspace, &artifact.Name, &artifact.ContentType, &artifact.SizeBytes, &artifact.CreatedAt, &artifact.Role, &artifact.TaskID, &artifact.RequirementID, &artifact.PlanningSessionID); err != nil {
+		artifact, err := scanArtifactListRow(rows)
+		if err != nil {
 			return nil, err
 		}
 		result = append(result, artifact)

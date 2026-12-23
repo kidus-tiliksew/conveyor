@@ -152,22 +152,59 @@ func (s *Store) GetArtifactForPlanningSession(ctx context.Context, id, sessionID
 // Production writers stamp created_at from the server clock.
 func (s *Store) ListArtifacts(ctx context.Context) ([]core.Artifact, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ListArtifacts")
-	ws := workspace(ctx)
-	var snapAt time.Time
-	var snapID string
-	err := s.boundary.QueryRow(ctx, `SELECT created_at,id FROM artifacts WHERE workspace_id=$1 ORDER BY created_at DESC,id DESC LIMIT 1`, ws).Scan(&snapAt, &snapID)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, nil
-	}
-	if err != nil {
+	window, found, err := s.fencedArtifactWindow(ctx)
+	if err != nil || !found {
 		return nil, err
 	}
-	store.RunArtifactListPageHook()
-	rows, err := s.boundary.Query(ctx, `SELECT a.id,a.workspace_id,a.name,a.content_type,a.size_bytes,a.created_at,COALESCE(l.role,'task_context'),COALESCE(l.task_id,''),COALESCE(l.requirement_id,''),COALESCE(l.planning_session_id,'') FROM artifacts a LEFT JOIN artifact_links l ON l.workspace_id=a.workspace_id AND l.artifact_id=a.id WHERE a.workspace_id=$1 AND (a.created_at<$2 OR (a.created_at=$2 AND a.id<=$3)) ORDER BY a.created_at,a.id,l.role`, ws, snapAt, snapID)
+	rows, err := s.boundary.Query(ctx, window.selection+window.where+` ORDER BY `+window.order, window.args...)
 	if err != nil {
 		return nil, err
 	}
 	return scanArtifactListRows(rows)
+}
+
+// ListArtifactPage reads the ListArtifacts high-water key once and bounds the
+// count and the page by it, so both leave out an artifact created after the
+// read began. The owner columns extend the ListArtifacts order.
+func (s *Store) ListArtifactPage(ctx context.Context, page store.PageQuery) ([]core.Artifact, int, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "ListArtifactPage")
+	if err := page.Validate(); err != nil {
+		return nil, 0, err
+	}
+	window, found, err := s.fencedArtifactWindow(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
+	if !found {
+		return []core.Artifact{}, 0, nil
+	}
+	window.order += `,COALESCE(l.task_id,''),COALESCE(l.requirement_id,''),COALESCE(l.planning_session_id,'')`
+	return readDocumentWindow(ctx, s, page, window, scanArtifactListRow)
+}
+
+// fencedArtifactWindow reads the workspace's newest artifact key and returns
+// the metadata and association listing bounded by that inclusive key. found is
+// false for a workspace with no artifact.
+func (s *Store) fencedArtifactWindow(ctx context.Context) (window documentWindow, found bool, err error) {
+	ws := workspace(ctx)
+	var snapAt time.Time
+	var snapID string
+	err = s.boundary.QueryRow(ctx, `SELECT created_at,id FROM artifacts WHERE workspace_id=$1 ORDER BY created_at DESC,id DESC LIMIT 1`, ws).Scan(&snapAt, &snapID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return documentWindow{}, false, nil
+	}
+	if err != nil {
+		return documentWindow{}, false, err
+	}
+	store.RunArtifactListPageHook()
+	const table = `artifacts a LEFT JOIN artifact_links l ON l.workspace_id=a.workspace_id AND l.artifact_id=a.id`
+	return documentWindow{
+		selection: `SELECT a.id,a.workspace_id,a.name,a.content_type,a.size_bytes,a.created_at,COALESCE(l.role,'task_context'),COALESCE(l.task_id,''),COALESCE(l.requirement_id,''),COALESCE(l.planning_session_id,'') FROM ` + table,
+		table:     table,
+		where:     ` WHERE a.workspace_id=$1 AND (a.created_at<$2 OR (a.created_at=$2 AND a.id<=$3))`,
+		order:     `a.created_at,a.id,l.role`,
+		args:      []any{ws, snapAt, snapID},
+	}, true, nil
 }
 
 func (s *Store) ListArtifactsForOwners(ctx context.Context, owners store.ArtifactOwners) ([]core.Artifact, error) {
@@ -192,12 +229,18 @@ func (s *Store) ListArtifactsForOwners(ctx context.Context, owners store.Artifac
 	return result, nil
 }
 
+func scanArtifactListRow(rows pgx.Rows) (core.Artifact, error) {
+	var artifact core.Artifact
+	err := rows.Scan(&artifact.ID, &artifact.Workspace, &artifact.Name, &artifact.ContentType, &artifact.SizeBytes, &artifact.CreatedAt, &artifact.Role, &artifact.TaskID, &artifact.RequirementID, &artifact.PlanningSessionID)
+	return artifact, err
+}
+
 func scanArtifactListRows(rows pgx.Rows) ([]core.Artifact, error) {
 	defer rows.Close()
 	var result []core.Artifact
 	for rows.Next() {
-		var artifact core.Artifact
-		if err := rows.Scan(&artifact.ID, &artifact.Workspace, &artifact.Name, &artifact.ContentType, &artifact.SizeBytes, &artifact.CreatedAt, &artifact.Role, &artifact.TaskID, &artifact.RequirementID, &artifact.PlanningSessionID); err != nil {
+		artifact, err := scanArtifactListRow(rows)
+		if err != nil {
 			return nil, err
 		}
 		result = append(result, artifact)

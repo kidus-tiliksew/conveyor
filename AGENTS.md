@@ -20,9 +20,11 @@ and historical phase status lives in the "Roadmap" reference document.
   are the validation boundary for column and query changes.
 - `cmd/conveyor-shim` and the sandbox execution plane are retired and deleted.
   Do not reintroduce them without confirmed corpus authority.
-- Traceability comments cite confirmed REQ-n/AC-n.m, DEC-n, and governing
-  System Design document IDs. The former specification-section citation
-  convention is retired.
+- Code comments give the reason for the code in plain English and hold no
+  REQ-n, AC-n.m, or DEC-n ID. `// case: <ID>` test-case links stay allowed.
+  The implementer names the served statements in the pull request
+  description. The former specification-section citation convention is
+  retired.
 - `TODO(phase1)` was the blocking-gap marker; none may remain on the closed
   Phase 1 baseline. `TODO(phase1-followup)` marks accepted deferred work.
 - Build/test: `make build`, `make vet`, `make fmt-check`, `make test`,

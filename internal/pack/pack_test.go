@@ -611,7 +611,8 @@ func TestRequirementCitationContractsAreAuthorityAware(t *testing.T) {
 	review := WithRequirementCitationContract("review", core.StageReview, requirements)
 	unlinked := WithRequirementCitationContract("review", core.StageReview, nil)
 	unlinkedImplement := WithRequirementCitationContract("implement", core.StageImplement, nil)
-	for _, required := range []string{"REQ-3: Retries stop.", "AC-3.1: Retry state is durable.", "cite the applicable stable REQ-n IDs or AC-n.m IDs", "confirmed DEC-n decisions", "governing System Design document ID", "(component-task-lifecycle)", "Do not add ornamental citations"} {
+	commentRule := []string{"plain-English reason", "holds no requirement, acceptance-criterion, or decision ID", "`// case: <ID>`"}
+	for _, required := range append([]string{"REQ-3: Retries stop.", "AC-3.1: Retry state is durable.", "in the pull request description"}, commentRule...) {
 		if !strings.Contains(implement, required) {
 			t.Fatalf("implement contract missing %q: %s", required, implement)
 		}
@@ -624,9 +625,14 @@ func TestRequirementCitationContractsAreAuthorityAware(t *testing.T) {
 	if !strings.Contains(unlinked, "applicable=false") || !strings.Contains(unlinked, "unlinked task remains legal") {
 		t.Fatalf("unlinked contract=%s", unlinked)
 	}
-	for _, required := range []string{"confirmed DEC-n authority", "governing System Design document ID", "(component-task-lifecycle)", "Do not add ornamental citations"} {
+	for _, required := range commentRule {
 		if !strings.Contains(unlinkedImplement, required) {
 			t.Fatalf("unlinked implement contract missing %q: %s", required, unlinkedImplement)
+		}
+	}
+	for _, retired := range []string{"in code comments", "in the relevant code comment", "cite that stable DEC-n ID", "cite the applicable stable REQ-n IDs", "cite applicable confirmed DEC-n decisions the same way"} {
+		if strings.Contains(implement, retired) || strings.Contains(unlinkedImplement, retired) || strings.Contains(review, retired) {
+			t.Fatalf("citation contract restores the retired comment citation instruction %q", retired)
 		}
 	}
 	for _, obsolete := range []string{"spec " + "§", "alongside existing", "governing " + "spec"} {
@@ -696,10 +702,6 @@ func TestGovernanceContractHeadsPinsAndOmitsRetiredReviewEvidence(t *testing.T) 
 	decisionsOnly := RenderGovernanceContract(core.StageReview, core.ProjectGovernanceReferences(core.GovernanceSnapshot{Designs: []core.GovernanceDesignContext{}, Decisions: snapshot.Decisions}, "conveyor", core.GovernanceDesignProvenance{}, nil), GovernanceDeliveryMCP)
 	if !strings.Contains(decisionsOnly, "No confirmed System Design governed") || !strings.Contains(decisionsOnly, "# Pinned decision authority") {
 		t.Fatalf("decisions-only contract=%s", decisionsOnly)
-	}
-	implement := WithRequirementCitationContract("implement", core.StageImplement, nil)
-	if !strings.Contains(implement, "DEC-n") {
-		t.Fatalf("implement guidance=%s", implement)
 	}
 }
 
