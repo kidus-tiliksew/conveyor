@@ -22,10 +22,13 @@ var (
 )
 
 // FieldError is a 422 validation_failed refusal naming one request field
-// with a plain explanation. It never holds a submitted value.
+// with a plain explanation. It never holds a submitted value. Code names a
+// cause that a client can branch on, and is empty for every other refusal
+// (DEC-255).
 type FieldError struct {
 	Field   string
 	Message string
+	Code    string
 }
 
 func (e *FieldError) Error() string {
@@ -304,7 +307,7 @@ func storeError(err error, signingField string) error {
 	case errors.As(err, &field):
 		return err
 	case errors.Is(err, store.ErrCompanionSigningKeyUnavailable):
-		return &FieldError{Field: signingField, Message: SigningKeyMessage}
+		return &FieldError{Field: signingField, Message: SigningKeyMessage, Code: "signing_key_unavailable"}
 	case errors.Is(err, store.ErrNotFound):
 		return ErrNotFound
 	case errors.Is(err, store.ErrCompanionValidation):
