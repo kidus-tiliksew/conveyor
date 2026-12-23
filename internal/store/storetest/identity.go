@@ -1518,6 +1518,50 @@ func RunFreshDeploymentBootstrap(t *testing.T, fresh FreshDeployment) {
 			t.Fatalf("populated registry bound the owner as %s", role)
 		}
 	})
+	t.Run("ConfiguredBeatsActiveOperator", func(t *testing.T) {
+		// Without a marker the configured account owns the deployment token,
+		// even when another active account already operates a workspace
+		// (DEC-275; component-identity-membership).
+		st := fresh.Open(t)
+		ctx := systemContext(t.Context())
+		operator, err := st.ProvisionIdentityUser(ctx, "existing-operator@example.test", "Existing Operator")
+		requireOK(t, err)
+		const workspace = "fresh-operated"
+		_, err = st.CreateWorkspace(store.WithWorkspace(userContext(ctx, operator.ID), workspace), workspace, "Fresh Operated", &config.Config{Workspace: workspace})
+		requireOK(t, err)
+		if operator.Status != "active" {
+			t.Fatalf("existing operator status=%q, want active", operator.Status)
+		}
+		if caller, err := st.GetCallerIdentity(ctx, operator.ID, ""); err != nil || caller.ID != operator.ID {
+			t.Fatalf("existing operator identity=%+v err=%v", caller, err)
+		}
+		if role := roleIn(t, st, ctx, operator.ID, workspace); role != core.WorkspaceRoleOperator {
+			t.Fatalf("existing operator role=%q, want operator", role)
+		}
+		if allowed, err := st.AuthorizeInstanceAdministration(ctx, operator.ID); err != nil || allowed {
+			t.Fatalf("existing operator admitted before bootstrap=%t err=%v", allowed, err)
+		}
+
+		changed, err := st.BootstrapIdentity(ctx, config.FirstOperatorIdentity{OrganizationName: "Fresh", Email: "configured-owner@example.test", DisplayName: "Configured Owner"}, "fresh-configured")
+		requireOK(t, err)
+		if !changed {
+			t.Fatal("first bootstrap reported no change")
+		}
+		owner, err := st.VerifyPersonalAccessToken(ctx, "fresh-configured")
+		requireOK(t, err)
+		if owner.ID == operator.ID {
+			t.Fatalf("deployment token selected existing operator %s (%s)", owner.ID, owner.Email)
+		}
+		if owner.Email != "configured-owner@example.test" {
+			t.Fatalf("deployment token owner email=%q, want configured-owner@example.test", owner.Email)
+		}
+		if allowed, err := st.AuthorizeInstanceAdministration(ctx, owner.ID); err != nil || !allowed {
+			t.Fatalf("configured owner admitted=%t err=%v, want admitted", allowed, err)
+		}
+		if allowed, err := st.AuthorizeInstanceAdministration(ctx, operator.ID); err != nil || allowed {
+			t.Fatalf("existing operator admitted as administrator: admitted=%t err=%v", allowed, err)
+		}
+	})
 	t.Run("RevokedAndDeactivatedOwner", func(t *testing.T) {
 		st := fresh.Open(t)
 		ctx := systemContext(t.Context())
