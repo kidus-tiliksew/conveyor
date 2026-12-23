@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -81,6 +82,25 @@ func (m *memory) ListReferenceDocuments(ctx context.Context, includeDeleted bool
 	return out, nil
 }
 
+func (m *memory) ListReferenceDocumentPage(ctx context.Context, includeDeleted bool, page PageQuery) ([]core.ReferenceDocument, int, error) {
+	if err := page.Validate(); err != nil {
+		return nil, 0, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	workspace := workspaceOrDefault(ctx, "")
+	selected := []core.ReferenceDocument{}
+	for key, document := range m.referenceDocuments {
+		if key.workspace == workspace && (includeDeleted || document.DeletedAt.IsZero()) {
+			selected = append(selected, document)
+		}
+	}
+	window, total := memoryWindow(page, selected, func(a, b core.ReferenceDocument) int {
+		return cmp.Or(cmp.Compare(a.Name, b.Name), cmp.Compare(a.ID, b.ID))
+	})
+	return window, total, nil
+}
+
 func (m *memory) GetReferenceDocument(ctx context.Context, documentID string) (core.ReferenceDocument, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -99,6 +119,20 @@ func (m *memory) ListReferenceDocumentVersions(ctx context.Context, documentID s
 		return nil, fmt.Errorf("%w: reference document %s", ErrNotFound, documentID)
 	}
 	return append([]core.ReferenceDocumentVersion(nil), versions...), nil
+}
+
+func (m *memory) ListReferenceDocumentVersionPage(ctx context.Context, documentID string, page PageQuery) ([]core.ReferenceDocumentVersion, int, error) {
+	if err := page.Validate(); err != nil {
+		return nil, 0, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	stored := m.referenceDocumentVersions[memoryScopedKey{workspace: workspaceOrDefault(ctx, ""), id: documentID}]
+	window, total := memoryVersionWindow(page, stored)
+	if total == 0 {
+		return nil, 0, fmt.Errorf("%w: reference document %s", ErrNotFound, documentID)
+	}
+	return window, total, nil
 }
 
 func (m *memory) GetReferenceDocumentVersion(ctx context.Context, documentID string, version int) (core.ReferenceDocumentVersion, error) {

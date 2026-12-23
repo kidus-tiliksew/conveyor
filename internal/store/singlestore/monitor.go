@@ -3,11 +3,13 @@ package singlestore
 // DEC-38: this aggregate follows component-monitor-drift and component-persistence.
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -478,8 +480,14 @@ func (s *Store) MonitorStatus(ctx context.Context, enabled bool, now time.Time) 
 	if r.Observations, err = s.monitorObservationRows(ctx, r.WorkspaceID, "SELECT "+observationColumns+" FROM monitor_observations WHERE workspace_id=? ORDER BY created_at,identity", r.WorkspaceID); err != nil {
 		return monitor.Status{}, err
 	}
-	if err = s.monitorStatusDrift(ctx, &r, now); err != nil {
+	if r.Drift, err = s.ListUnresolvedDrift(ctx); err != nil {
 		return monitor.Status{}, err
+	}
+	r.DriftCount = len(r.Drift)
+	for _, d := range r.Drift {
+		if age := now.Sub(d.DetectedAt); age > r.OldestDriftAge {
+			r.OldestDriftAge = age
+		}
 	}
 	return r, nil
 }
@@ -487,9 +495,10 @@ func (s *Store) MonitorStatus(ctx context.Context, enabled bool, now time.Time) 
 // MonitorStatusPage counts each history of the workspace and selects one
 // parameterized LIMIT/OFFSET page of it, newest first, so it decodes only the
 // page's rows. Observations sort by created_at and then identity bytes
-// (BINARY), and activity by at and then id. The counts come from their own
-// statements, so a concurrent write can shift them and the page boundaries
-// (component-monitor-drift; DEC-105(4)).
+// (BINARY), and activity by at and then id. Open drift pages the same way,
+// oldest first. The counts come from their own statements, so a concurrent
+// write can shift them and the page boundaries (component-monitor-drift;
+// DEC-197).
 func (s *Store) MonitorStatusPage(ctx context.Context, enabled bool, now time.Time, page monitor.StatusPageQuery) (monitor.Status, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "MonitorStatusPage")
 	if err := page.Validate(); err != nil {
@@ -520,7 +529,7 @@ func (s *Store) MonitorStatusPage(ctx context.Context, enabled bool, now time.Ti
 		r.Observations = []monitor.ObservationRecord{}
 	}
 	r.SetHistoryTotals(observationsTotal, activityTotal)
-	if err = s.monitorStatusDrift(ctx, &r, now); err != nil {
+	if err = s.monitorStatusDrift(ctx, &r, now, page); err != nil {
 		return monitor.Status{}, err
 	}
 	return r, nil
@@ -607,21 +616,32 @@ func (s *Store) monitorObservationRows(ctx context.Context, ws, query string, ar
 	return result, nil
 }
 
-// monitorStatusDrift sets every unresolved drift record, its count, and the
-// oldest drift's age. No history page bounds it (component-monitor-drift
-// invariant 22).
-func (s *Store) monitorStatusDrift(ctx context.Context, r *monitor.Status, now time.Time) error {
-	drift, err := s.ListUnresolvedDrift(ctx)
+// monitorStatusDrift sets one page of the workspace's open drift, oldest
+// first by detected_at and then id, and an empty page as an empty list. The
+// count and the oldest age come from their own statement over every open
+// record, whatever the page (component-monitor-drift; DEC-197).
+func (s *Store) monitorStatusDrift(ctx context.Context, r *monitor.Status, now time.Time, page monitor.StatusPageQuery) error {
+	var oldest sql.NullTime
+	if err := backendRow(ctx, s.db, "SELECT COUNT(*),MIN(detected_at) FROM repository_drift WHERE workspace_id=? AND resolved_at IS NULL", r.WorkspaceID).Scan(&r.DriftCount, &oldest); err != nil {
+		return translateBackendConflict(err)
+	}
+	if oldest.Valid {
+		r.OldestDriftAge = max(0, now.Sub(oldest.Time))
+	}
+	rows, err := backendRows(ctx, s.db, "SELECT "+driftColumns+" FROM repository_drift WHERE workspace_id=? AND resolved_at IS NULL ORDER BY detected_at,id LIMIT ? OFFSET ?", r.WorkspaceID, page.Limit, page.Offset)
 	if err != nil {
-		return err
+		return translateBackendConflict(err)
 	}
-	r.Drift, r.DriftCount = drift, len(drift)
-	for _, d := range drift {
-		if age := now.Sub(d.DetectedAt); age > r.OldestDriftAge {
-			r.OldestDriftAge = age
+	defer rows.Close()
+	r.Drift = []monitor.Drift{}
+	for rows.Next() {
+		d, err := scanDrift(rows, r.WorkspaceID)
+		if err != nil {
+			return translateBackendConflict(err)
 		}
+		r.Drift = append(r.Drift, d)
 	}
-	return nil
+	return translateBackendConflict(rows.Err())
 }
 
 func (s *Store) ListUnresolvedDrift(ctx context.Context) ([]monitor.Drift, error) {
@@ -644,6 +664,121 @@ func (s *Store) ListUnresolvedDrift(ctx context.Context) ([]monitor.Drift, error
 		result = append(result, d)
 	}
 	return result, translateBackendConflict(rows.Err())
+}
+
+// ListRequirementPageDrift binds each chunk of requirement IDs with a chunk of
+// task IDs in one statement. One page rarely needs more than one statement.
+// When it does, a record that two statements select is kept once, and the
+// result is sorted again into the order one statement returns.
+func (s *Store) ListRequirementPageDrift(ctx context.Context, requirementIDs, taskIDs []string) ([]monitor.Drift, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "ListRequirementPageDrift")
+	ws, err := workspace(ctx)
+	if err != nil {
+		return nil, translateBackendConflict(err)
+	}
+	requirements, tasks := store.DriftSelectionIDs(requirementIDs), store.DriftSelectionIDs(taskIDs)
+	var result []monitor.Drift
+	seen := map[string]bool{}
+	for start := 0; start < max(len(requirements), len(tasks)); start += hydrationChunk {
+		selected, selectErr := s.requirementPageDriftChunk(ctx, ws, idChunk(requirements, start), idChunk(tasks, start))
+		if selectErr != nil {
+			return nil, selectErr
+		}
+		for _, drift := range selected {
+			if !seen[drift.ID] {
+				seen[drift.ID] = true
+				result = append(result, drift)
+			}
+		}
+	}
+	slices.SortStableFunc(result, func(a, b monitor.Drift) int {
+		return cmp.Or(a.DetectedAt.Compare(b.DetectedAt), strings.Compare(a.ID, b.ID))
+	})
+	return result, nil
+}
+
+// idChunk returns the hydrationChunk IDs from start, none past the end.
+func idChunk(ids []string, start int) []string {
+	return ids[min(start, len(ids)):min(start+hydrationChunk, len(ids))]
+}
+
+// requirementPageDriftChunk selects the unresolved drift of the workspace that
+// names one of the requirements or one of the tasks. The caller passes at
+// least one ID.
+func (s *Store) requirementPageDriftChunk(ctx context.Context, ws string, requirements, tasks []string) ([]monitor.Drift, error) {
+	args, matches := []any{ws}, []string{}
+	for _, set := range []struct {
+		column string
+		ids    []string
+	}{{"requirement_id", requirements}, {"task_id", tasks}} {
+		if len(set.ids) == 0 {
+			continue
+		}
+		matches = append(matches, set.column+" IN ("+paddedPlaceholders(len(set.ids))+")")
+		for _, id := range padStrings(set.ids) {
+			args = append(args, id)
+		}
+	}
+	rows, err := backendRows(ctx, s.db, "SELECT "+driftColumns+" FROM repository_drift WHERE workspace_id=? AND resolved_at IS NULL AND ("+strings.Join(matches, " OR ")+") ORDER BY detected_at,id", args...)
+	if err != nil {
+		return nil, translateBackendConflict(err)
+	}
+	defer rows.Close()
+	var result []monitor.Drift
+	for rows.Next() {
+		drift, scanErr := scanDrift(rows, ws)
+		if scanErr != nil {
+			return nil, translateBackendConflict(scanErr)
+		}
+		result = append(result, drift)
+	}
+	if err = rows.Err(); err != nil {
+		return nil, translateBackendConflict(err)
+	}
+	if err = rows.Close(); err != nil {
+		return nil, translateBackendConflict(err)
+	}
+	return result, nil
+}
+
+// ListPageDesignDriftCounts counts the unresolved drift of the named designs.
+// A page holds at most store.MaxTaskOperationsLimit IDs, so one statement
+// binds them all.
+func (s *Store) ListPageDesignDriftCounts(ctx context.Context, designIDs []string) (map[string]int, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "ListPageDesignDriftCounts")
+	ws, err := workspace(ctx)
+	if err != nil {
+		return nil, translateBackendConflict(err)
+	}
+	counts := map[string]int{}
+	designs := store.DriftSelectionIDs(designIDs)
+	if len(designs) == 0 {
+		return counts, nil
+	}
+	args := []any{ws}
+	for _, id := range padStrings(designs) {
+		args = append(args, id)
+	}
+	rows, err := backendRows(ctx, s.db, "SELECT system_design_id,COUNT(*) FROM repository_drift WHERE workspace_id=? AND resolved_at IS NULL AND system_design_id IN ("+paddedPlaceholders(len(designs))+") GROUP BY system_design_id", args...)
+	if err != nil {
+		return nil, translateBackendConflict(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var count int
+		if err = rows.Scan(&id, &count); err != nil {
+			return nil, translateBackendConflict(err)
+		}
+		counts[id] = count
+	}
+	if err = rows.Err(); err != nil {
+		return nil, translateBackendConflict(err)
+	}
+	if err = rows.Close(); err != nil {
+		return nil, translateBackendConflict(err)
+	}
+	return counts, nil
 }
 
 func (s *Store) ResolveDrift(ctx context.Context, id, outcome, requirementID string) (monitor.Drift, error) {

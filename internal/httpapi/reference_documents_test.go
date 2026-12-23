@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/textproto"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -341,21 +342,21 @@ type corpusReferencePageStore struct {
 
 const corpusPageReference = "ref-array-pages"
 
-func (st *corpusReferencePageStore) ListReferenceDocuments(_ context.Context, includeDeleted bool) ([]core.ReferenceDocument, error) {
-	st.calls = append(st.calls, fmt.Sprintf("ListReferenceDocuments %t", includeDeleted))
-	return st.documents, st.err
+func (st *corpusReferencePageStore) ListReferenceDocumentPage(_ context.Context, includeDeleted bool, page store.PageQuery) ([]core.ReferenceDocument, int, error) {
+	st.calls = append(st.calls, corpusPageCall("ListReferenceDocumentPage", includeDeleted, page))
+	return corpusFixturePage(st.documents, page, st.err)
 }
 
-func (st *corpusReferencePageStore) ListReferenceDocumentVersions(ctx context.Context, id string) ([]core.ReferenceDocumentVersion, error) {
-	st.calls = append(st.calls, "ListReferenceDocumentVersions "+id)
+func (st *corpusReferencePageStore) ListReferenceDocumentVersionPage(ctx context.Context, id string, page store.PageQuery) ([]core.ReferenceDocumentVersion, int, error) {
+	st.calls = append(st.calls, corpusPageCall("ListReferenceDocumentVersionPage", id, page))
 	if id != corpusPageReference {
-		return st.Store.ListReferenceDocumentVersions(ctx, id)
+		return st.Store.ListReferenceDocumentVersionPage(ctx, id, page)
 	}
-	return st.versions, st.err
+	return corpusFixturePage(st.versions, page, st.err)
 }
 
-// TestReferenceArrayPages also keeps the null that these two routes answer to
-// a nil list without a page.
+// TestReferenceArrayPages also pins that these two routes answer a nil list
+// with an empty array, as the other document lists do.
 func TestReferenceArrayPages(t *testing.T) {
 	documents := []core.ReferenceDocument{
 		{ID: "ref-b", Name: "Second", CurrentVersion: 1},
@@ -378,17 +379,56 @@ func TestReferenceArrayPages(t *testing.T) {
 	}
 	documentVersions := corpusArrayPageRoute{
 		name: "reference versions", path: "/v1/reference-documents/" + corpusPageReference + "/versions", rows: corpusPageRows(t, versions),
-		nilBody: "null\n", readCalls: []string{"ListReferenceDocumentVersions " + corpusPageReference}, serve: serve,
+		readCalls: []string{"ListReferenceDocumentVersionPage " + corpusPageReference}, defaultPage: true, serve: serve,
 	}
 	for _, route := range []corpusArrayPageRoute{
-		{name: "reference documents", path: "/v1/reference-documents", rows: corpusPageRows(t, documents), nilBody: "null\n", readCalls: []string{"ListReferenceDocuments false"}, serve: serve},
+		{name: "reference documents", path: "/v1/reference-documents", rows: corpusPageRows(t, documents), readCalls: []string{"ListReferenceDocumentPage false"}, defaultPage: true, serve: serve},
 		documentVersions,
 	} {
 		t.Run(route.name, func(t *testing.T) { requireCorpusArrayPages(t, route, "token") })
 	}
 	t.Run("missing document", func(t *testing.T) {
 		server, calls := serve(false, nil)
-		requireCorpusPageAnswer(t, "missing", corpusPageGet(server, "/v1/reference-documents/ref-absent/versions", "", "token"), calls(), corpusArrayPageAnswer{status: http.StatusNotFound, body: "resource not found: reference document ref-absent\n", calls: []string{"ListReferenceDocumentVersions ref-absent"}})
+		requireCorpusPageAnswer(t, "missing", corpusPageGet(server, "/v1/reference-documents/ref-absent/versions", "", "token"), calls(), corpusArrayPageAnswer{status: http.StatusNotFound, body: "resource not found: reference document ref-absent\n", calls: []string{"ListReferenceDocumentVersionPage ref-absent 100 0"}})
 		requireCorpusSecondRow(t, documentVersions, "token")
 	})
+}
+
+func TestCorpusWindowReferences(t *testing.T) {
+	version := func(n int) core.ReferenceDocumentVersion {
+		return core.ReferenceDocumentVersion{Filename: "window.md", ContentType: "text/markdown", Content: fmt.Sprintf("# Window %d", n)}
+	}
+	for _, route := range []corpusWindowRoute{
+		{
+			name: "reference documents", path: "/v1/reference-documents", reads: []string{"ListReferenceDocumentPage"}, key: corpusWindowRowKey("id"),
+			seed: func(t *testing.T, ctx context.Context, st store.Store) []string {
+				keys := corpusWindowKeys("ref-window-%03d")
+				for _, id := range slices.Backward(keys) {
+					if _, _, err := st.CreateReferenceDocument(ctx, core.ReferenceDocument{ID: id, Name: id}, version(1)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return keys
+			},
+		},
+		{
+			name: "reference versions", path: "/v1/reference-documents/ref-window/versions", reads: []string{"ListReferenceDocumentVersionPage"},
+			key: corpusWindowRowKey("document_id", "version"),
+			seed: func(t *testing.T, ctx context.Context, st store.Store) []string {
+				if _, _, err := st.CreateReferenceDocument(ctx, core.ReferenceDocument{ID: "ref-window", Name: "Window"}, version(1)); err != nil {
+					t.Fatal(err)
+				}
+				for n := 2; n <= corpusWindowRowCount; n++ {
+					if _, err := st.SupersedeReferenceDocument(ctx, "ref-window", version(n)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return corpusWindowKeys("ref-window v%d")
+			},
+			missing:       "/v1/reference-documents/ref-absent/versions",
+			missingAnswer: corpusArrayPageAnswer{status: http.StatusNotFound, body: "resource not found: reference document ref-absent\n"},
+		},
+	} {
+		t.Run(route.name, func(t *testing.T) { requireCorpusWindow(t, route) })
+	}
 }

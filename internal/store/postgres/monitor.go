@@ -709,8 +709,14 @@ WHERE workspace_id=$1 ORDER BY at,id`, workspace(ctx)); err != nil {
 	if status.Observations, err = s.monitorObservationRows(ctx, "SELECT "+observationColumns+" FROM monitor_observations WHERE workspace_id=$1 ORDER BY created_at,identity", workspace(ctx)); err != nil {
 		return monitor.Status{}, err
 	}
-	if err = s.monitorStatusDrift(ctx, &status, now); err != nil {
+	if status.Drift, err = s.ListUnresolvedDrift(ctx); err != nil {
 		return monitor.Status{}, err
+	}
+	status.DriftCount = len(status.Drift)
+	for _, item := range status.Drift {
+		if age := now.Sub(item.DetectedAt); age > status.OldestDriftAge {
+			status.OldestDriftAge = age
+		}
 	}
 	return status, nil
 }
@@ -718,9 +724,9 @@ WHERE workspace_id=$1 ORDER BY at,id`, workspace(ctx)); err != nil {
 // MonitorStatusPage counts each history of the workspace and selects one
 // parameterized LIMIT/OFFSET page of it, newest first, so it decodes only the
 // page's rows. Observations sort by created_at and then identity bytes, and
-// activity by at and then id. The counts come from their own statements, so a
-// concurrent write can shift them and the page boundaries
-// (component-monitor-drift; DEC-105(4)).
+// activity by at and then id. Open drift pages the same way, oldest first. The
+// counts come from their own statements, so a concurrent write can shift them
+// and the page boundaries (component-monitor-drift; DEC-197).
 func (s *Store) MonitorStatusPage(ctx context.Context, enabled bool, now time.Time, page monitor.StatusPageQuery) (monitor.Status, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "MonitorStatusPage")
 	if err := page.Validate(); err != nil {
@@ -758,7 +764,7 @@ WHERE workspace_id=$1 ORDER BY created_at DESC,identity COLLATE "C" DESC LIMIT $
 		status.Observations = []monitor.ObservationRecord{}
 	}
 	status.SetHistoryTotals(observationsTotal, activityTotal)
-	if err = s.monitorStatusDrift(ctx, &status, now); err != nil {
+	if err = s.monitorStatusDrift(ctx, &status, now, page); err != nil {
 		return monitor.Status{}, err
 	}
 	return status, nil
@@ -843,21 +849,32 @@ func (s *Store) monitorObservationRows(ctx context.Context, query string, args .
 	return result, nil
 }
 
-// monitorStatusDrift sets every unresolved drift record, its count, and the
-// oldest drift's age. No history page bounds it (component-monitor-drift
-// invariant 22).
-func (s *Store) monitorStatusDrift(ctx context.Context, status *monitor.Status, now time.Time) error {
-	drift, err := s.ListUnresolvedDrift(ctx)
+// monitorStatusDrift sets one page of the workspace's open drift, oldest
+// first by detected_at and then id, and an empty page as an empty list. The
+// count and the oldest age come from their own statement over every open
+// record, whatever the page (component-monitor-drift; DEC-197).
+func (s *Store) monitorStatusDrift(ctx context.Context, status *monitor.Status, now time.Time, page monitor.StatusPageQuery) error {
+	var oldest *time.Time
+	if err := s.boundary.QueryRow(ctx, `SELECT COUNT(*),MIN(detected_at) FROM repository_drift WHERE workspace_id=$1 AND resolved_at IS NULL`, workspace(ctx)).Scan(&status.DriftCount, &oldest); err != nil {
+		return err
+	}
+	if oldest != nil {
+		status.OldestDriftAge = max(0, now.Sub(*oldest))
+	}
+	rows, err := s.boundary.Query(ctx, "SELECT "+driftColumns+" FROM repository_drift WHERE workspace_id=$1 AND resolved_at IS NULL ORDER BY detected_at,id LIMIT $2 OFFSET $3", workspace(ctx), page.Limit, page.Offset)
 	if err != nil {
 		return err
 	}
-	status.Drift, status.DriftCount = drift, len(drift)
-	for _, item := range drift {
-		if age := now.Sub(item.DetectedAt); age > status.OldestDriftAge {
-			status.OldestDriftAge = age
+	defer rows.Close()
+	status.Drift = []monitor.Drift{}
+	for rows.Next() {
+		drift, err := scanDrift(rows, workspace(ctx))
+		if err != nil {
+			return err
 		}
+		status.Drift = append(status.Drift, drift)
 	}
-	return nil
+	return rows.Err()
 }
 
 func (s *Store) ListUnresolvedDrift(ctx context.Context) ([]monitor.Drift, error) {
@@ -876,6 +893,65 @@ func (s *Store) ListUnresolvedDrift(ctx context.Context) ([]monitor.Drift, error
 		result = append(result, drift)
 	}
 	return result, rows.Err()
+}
+
+func (s *Store) ListRequirementPageDrift(ctx context.Context, requirementIDs, taskIDs []string) ([]monitor.Drift, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "ListRequirementPageDrift")
+	requirements, tasks := store.DriftSelectionIDs(requirementIDs), store.DriftSelectionIDs(taskIDs)
+	if len(requirements) == 0 && len(tasks) == 0 {
+		return nil, nil
+	}
+	rows, err := s.boundary.Query(ctx, "SELECT "+driftColumns+` FROM repository_drift
+		WHERE workspace_id=$1 AND resolved_at IS NULL
+		  AND (requirement_id=ANY($2::text[]) OR task_id=ANY($3::text[]))
+		ORDER BY detected_at,id`, workspace(ctx), requirements, tasks)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var result []monitor.Drift
+	for rows.Next() {
+		drift, scanErr := scanDrift(rows, workspace(ctx))
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		result = append(result, drift)
+	}
+	rows.Close()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func (s *Store) ListPageDesignDriftCounts(ctx context.Context, designIDs []string) (map[string]int, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "ListPageDesignDriftCounts")
+	counts := map[string]int{}
+	designs := store.DriftSelectionIDs(designIDs)
+	if len(designs) == 0 {
+		return counts, nil
+	}
+	rows, err := s.boundary.Query(ctx, `SELECT system_design_id,COUNT(*)
+		FROM repository_drift
+		WHERE workspace_id=$1 AND resolved_at IS NULL AND system_design_id=ANY($2::text[])
+		GROUP BY system_design_id`, workspace(ctx), designs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var documentID string
+		var count int
+		if err = rows.Scan(&documentID, &count); err != nil {
+			return nil, err
+		}
+		counts[documentID] = count
+	}
+	rows.Close()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return counts, nil
 }
 
 func (s *Store) ListActiveSystemDesignDriftCounts(ctx context.Context) (map[string]int, error) {

@@ -237,3 +237,186 @@ func TestCreateArtifactWaitsForMarkedArtifact(t *testing.T) {
 		})
 	}
 }
+
+// evidenceLinkConnector answers like a server whose evidence link row becomes
+// visible only after hiddenReads reads, although its lock row already carries
+// the committed mark. It keeps one holder for each lock key.
+type evidenceLinkConnector struct {
+	linked      bool
+	linkMarked  bool
+	hiddenReads int
+	linkReads   int
+	writes      []string
+	marks       []string
+}
+
+func (c *evidenceLinkConnector) Connect(context.Context) (driver.Conn, error) {
+	return &evidenceLinkConn{c: c}, nil
+}
+func (c *evidenceLinkConnector) Driver() driver.Driver { return scriptedDriver{} }
+
+type evidenceLinkConn struct {
+	rowWriteConn
+	c *evidenceLinkConnector
+}
+
+func (w *evidenceLinkConn) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	switch {
+	case strings.Contains(query, "SELECT holder FROM conveyor_locks"):
+		holder := artifactStoredHolder
+		if args[0].Value == lockRowKey(evidenceLinkKey(evidenceLinkArtifact)) {
+			if holder = ""; w.c.linkMarked {
+				holder = evidenceLinkedHolder
+			}
+		}
+		return &rowWriteRows{values: []driver.Value{holder}}, nil
+	case strings.Contains(query, "FROM artifact_links"):
+		w.c.linkReads++
+		if !w.c.linked || w.c.linkReads <= w.c.hiddenReads {
+			return &rowWriteRows{}, nil
+		}
+	}
+	return &rowWriteRows{values: []driver.Value{int64(1)}}, nil
+}
+
+func (w *evidenceLinkConn) ExecContext(_ context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	if strings.HasPrefix(query, "UPDATE conveyor_locks SET holder") {
+		w.c.marks = append(w.c.marks, args[0].Value.(string))
+	} else {
+		w.c.writes = append(w.c.writes, query)
+	}
+	return driver.RowsAffected(1), nil
+}
+
+var evidenceLinkArtifact = core.Artifact{ID: "a1", Workspace: "ws", Name: "n.png", ContentType: "image/png", SizeBytes: 1, TaskID: "t1", Role: core.ArtifactRoleVerificationEvidence, CreatedAt: time.Unix(0, 0).UTC()}
+
+// TestEvidenceLinkWait: an evidence link whose lock carries the committed mark
+// is waited for and never inserted again, and one that stays invisible gives
+// store.ErrRetryable with nothing written. A repeated finalize waits for the
+// same row. A new link is inserted once and marked, and an unmarked stored one
+// is only marked (component-persistence).
+func TestEvidenceLinkWait(t *testing.T) {
+	previous := claimedRecordWaitLimit
+	claimedRecordWaitLimit = 20 * time.Millisecond
+	t.Cleanup(func() { claimedRecordWaitLimit = previous })
+	link := func(ctx context.Context, tx *sql.Tx) error {
+		return insertArtifactTx(ctx, tx, evidenceLinkArtifact, []byte("x"))
+	}
+	replay := func(ctx context.Context, tx *sql.Tx) error {
+		return (&implementerUploadRows{ctx: ctx, tx: tx, workspace: "ws"}).ConfirmArtifact(evidenceLinkArtifact)
+	}
+	for _, tc := range []struct {
+		name           string
+		linked, marked bool
+		hiddenReads    int
+		run            func(context.Context, *sql.Tx) error
+		inserts, marks int
+		reads          int
+		wantErr        error
+	}{
+		{"a new link is inserted and marked", false, false, 0, link, 1, 1, 1, nil},
+		{"a stored link without a mark is marked only", true, false, 0, link, 0, 1, 1, nil},
+		{"a marked link becomes visible after two misses", true, true, 2, link, 0, 0, 3, nil},
+		{"a marked link stays invisible", true, true, 1 << 30, link, 0, 0, 0, store.ErrRetryable},
+		{"a repeated finalize waits for its link", true, true, 2, replay, 0, 0, 3, nil},
+		{"a repeated finalize whose link stays invisible", true, true, 1 << 30, replay, 0, 0, 0, store.ErrRetryable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &evidenceLinkConnector{linked: tc.linked, linkMarked: tc.marked, hiddenReads: tc.hiddenReads}
+			err := runInScriptedTx(t, c, tc.run)
+			if !errors.Is(err, tc.wantErr) || tc.wantErr == nil && err != nil {
+				t.Fatalf("err = %v, want %v; link inserts=%d", err, tc.wantErr, len(writesTo(c.writes, "artifact_links")))
+			}
+			if inserts := len(writesTo(c.writes, "artifact_links")); inserts != tc.inserts || len(c.writes) != tc.inserts || len(c.marks) != tc.marks {
+				t.Fatalf("link inserts=%d marks=%q writes=%q, want %d inserts and %d marks", inserts, c.marks, c.writes, tc.inserts, tc.marks)
+			}
+			if tc.wantErr == nil && c.linkReads != tc.reads {
+				t.Fatalf("link reads=%d, want %d", c.linkReads, tc.reads)
+			}
+			if tc.wantErr != nil && c.linkReads < 2 {
+				t.Fatalf("link reads=%d, want a wait of several reads", c.linkReads)
+			}
+		})
+	}
+}
+
+// runInScriptedTx runs fn in one transaction of a scripted server.
+func runInScriptedTx(t *testing.T, connector driver.Connector, fn func(context.Context, *sql.Tx) error) error {
+	t.Helper()
+	db := sql.OpenDB(connector)
+	t.Cleanup(func() { db.Close() })
+	ctx := store.WithWorkspace(context.Background(), "ws")
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	return fn(ctx, tx)
+}
+
+// uploadManifestConnector answers like a server that shows the revisions of
+// one upload manifest in turn, the last one for every later read.
+type uploadManifestConnector struct {
+	holder  string
+	headers []string // "" is a row that is not visible
+	reads   int
+}
+
+func (c *uploadManifestConnector) Connect(context.Context) (driver.Conn, error) {
+	return &uploadManifestConn{c: c}, nil
+}
+func (c *uploadManifestConnector) Driver() driver.Driver { return scriptedDriver{} }
+
+type uploadManifestConn struct {
+	rowWriteConn
+	c *uploadManifestConnector
+}
+
+func (w *uploadManifestConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	if strings.Contains(query, "FROM conveyor_locks") {
+		return &rowWriteRows{values: []driver.Value{w.c.holder}}, nil
+	}
+	header := w.c.headers[min(w.c.reads, len(w.c.headers)-1)]
+	w.c.reads++
+	if header == "" {
+		return &rowWriteRows{}, nil
+	}
+	return &rowWriteRows{values: []driver.Value{[]byte(header)}}, nil
+}
+
+// TestEvidenceUploadManifestWait: an upload reads its manifest only at the
+// revision that the attempt's claim row names, so an older or an unseen row
+// never decides that a chunk is new (component-persistence).
+func TestEvidenceUploadManifestWait(t *testing.T) {
+	previous := claimedRecordWaitLimit
+	claimedRecordWaitLimit = 20 * time.Millisecond
+	t.Cleanup(func() { claimedRecordWaitLimit = previous })
+	for _, tc := range []struct {
+		name     string
+		holder   string
+		headers  []string
+		revision int64
+		reads    int
+		wantErr  error
+	}{
+		{"no upload yet", "", []string{""}, 0, 1, nil},
+		{"the marked revision is visible", "3", []string{`{"revision":3}`}, 3, 1, nil},
+		{"an unseen and an older row come first", "3", []string{"", `{"revision":2}`, `{"revision":3}`}, 3, 3, nil},
+		{"the marked revision stays invisible", "3", []string{`{"revision":2}`}, 0, 0, store.ErrRetryable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &uploadManifestConnector{holder: tc.holder, headers: tc.headers}
+			var manifest store.ImplementerUploadManifest
+			err := runInScriptedTx(t, c, func(ctx context.Context, tx *sql.Tx) (err error) {
+				manifest, err = (&implementerUploadRows{ctx: ctx, tx: tx, workspace: "ws", workOrderID: "o", attemptID: "a"}).LoadManifest()
+				return err
+			})
+			if !errors.Is(err, tc.wantErr) || tc.wantErr == nil && err != nil {
+				t.Fatalf("err = %v, want %v", err, tc.wantErr)
+			}
+			if manifest.Revision != tc.revision || tc.wantErr == nil && c.reads != tc.reads || tc.wantErr != nil && c.reads < 2 {
+				t.Fatalf("revision=%d after %d reads, want %d after %d", manifest.Revision, c.reads, tc.revision, tc.reads)
+			}
+		})
+	}
+}

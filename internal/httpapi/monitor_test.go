@@ -576,19 +576,20 @@ type pagedMonitorStore struct {
 func (s *pagedMonitorStore) MonitorStatusPage(ctx context.Context, enabled bool, now time.Time, page monitor.StatusPageQuery) (monitor.Status, error) {
 	s.pages++
 	if s.fail != nil {
-		partial := monitor.Status{WorkspaceID: "demo", Observations: []monitor.ObservationRecord{{State: "partial"}}}
+		partial := monitor.Status{WorkspaceID: "demo", Observations: []monitor.ObservationRecord{{State: "partial"}}, Drift: []monitor.Drift{{ID: "partial"}}, DriftCount: 1}
 		partial.SetHistoryTotals(1, 1)
 		return partial, s.fail
 	}
 	return s.Store.MonitorStatusPage(ctx, enabled, now, page)
 }
 
-// TestMonitorStatusPaging proves GET /v1/monitor pages observations and
-// activity on their own, newest first, with a default page of 50, both totals,
-// and the three paging headers, while drift, health, and errors stay whole.
-// An invalid page answers 400 before any store read, and a valid offset past
-// a history's end answers an empty page (component-monitor-drift;
-// component-http-api invariant 19; DEC-105(4)).
+// TestMonitorStatusPaging proves GET /v1/monitor pages observations, activity,
+// and open drift on their own, the histories newest first and drift oldest
+// first, with a default page of 50, both history totals, and the three paging
+// headers. The drift count, the oldest age, health, and errors stay whole on
+// every page. An invalid page answers 400 before any store read, and a valid
+// offset past a list's end answers an empty page (component-monitor-drift;
+// component-http-api; DEC-197).
 func TestMonitorStatusPaging(t *testing.T) {
 	st := store.NewMemory()
 	paged := &pagedMonitorStore{Store: st.(monitor.Store)}
@@ -652,8 +653,21 @@ func TestMonitorStatusPaging(t *testing.T) {
 		if status.ObservationsTotal == nil || *status.ObservationsTotal != observations || status.ActivityTotal == nil || *status.ActivityTotal != activity {
 			t.Fatalf("%s totals=%v/%v", query, status.ObservationsTotal, status.ActivityTotal)
 		}
-		if status.DriftCount != drift || len(status.Drift) != drift || status.OldestDriftAge != time.Duration(drift)*time.Minute {
-			t.Fatalf("%s drift count=%d records=%d oldest=%s", query, status.DriftCount, len(status.Drift), status.OldestDriftAge)
+		// The count and the oldest age cover every open record, whatever the
+		// page. drift-051 is the oldest record and drift-000 the newest.
+		if status.DriftCount != drift || status.OldestDriftAge != time.Duration(drift)*time.Minute {
+			t.Fatalf("%s drift count=%d oldest=%s, want %d and %dm", query, status.DriftCount, status.OldestDriftAge, drift, drift)
+		}
+		wantDrift := make([]string, 0, limit)
+		for i := drift - 1 - offset; i >= 0 && len(wantDrift) < limit; i-- {
+			wantDrift = append(wantDrift, fmt.Sprintf("drift-%03d", i))
+		}
+		gotDrift := make([]string, 0, len(status.Drift))
+		for _, record := range status.Drift {
+			gotDrift = append(gotDrift, record.ID)
+		}
+		if status.Drift == nil || !slices.Equal(gotDrift, wantDrift) {
+			t.Fatalf("%s drift records=%d %v, want %d %v", query, len(gotDrift), gotDrift, len(wantDrift), wantDrift)
 		}
 		if status.CurrentError != "fixture failure" || len(status.Repositories) != 1 || status.Observations == nil || status.Activity == nil {
 			t.Fatalf("%s status=%+v", query, status)
@@ -666,6 +680,14 @@ func TestMonitorStatusPaging(t *testing.T) {
 	if len(first.Observations) != 50 || len(first.Activity) != 50 ||
 		first.Observations[0].OccurrenceID != "commit-056" || first.Activity[0].ID != full.Activity[activity-1].ID {
 		t.Fatalf("default page observations=%d activity=%d first=%s/%d", len(first.Observations), len(first.Activity), first.Observations[0].OccurrenceID, first.Activity[0].ID)
+	}
+	// The default page holds the 50 oldest open drift records, and the next
+	// page holds the last two.
+	if len(first.Drift) != 50 || first.Drift[0].ID != "drift-051" || first.Drift[49].ID != "drift-002" {
+		t.Fatalf("default page drift=%d", len(first.Drift))
+	}
+	if rest := read("?limit=10&offset=50", 10, 50); len(rest.Drift) != 2 || rest.Drift[0].ID != "drift-001" || rest.Drift[1].ID != "drift-000" {
+		t.Fatalf("limit 10 offset 50 drift=%+v", rest.Drift)
 	}
 	// A REST walk with unequal totals ends when both are exhausted, and
 	// returns each row once, as the full read holds it.
@@ -705,7 +727,7 @@ func TestMonitorStatusPaging(t *testing.T) {
 			t.Fatalf("%s observations=%d, want %d", valid.query, len(page.Observations), valid.rows)
 		}
 	}
-	if body := get("?limit=200&offset=2147483647").Body.String(); !strings.Contains(body, `"observations":[]`) || !strings.Contains(body, `"activity":[]`) {
+	if body := get("?limit=200&offset=2147483647").Body.String(); !strings.Contains(body, `"observations":[]`) || !strings.Contains(body, `"activity":[]`) || !strings.Contains(body, `"drift":[]`) {
 		t.Fatalf("an empty page is not an array: %s", body)
 	}
 
@@ -733,8 +755,7 @@ func TestMonitorStatusPaging(t *testing.T) {
 
 // TestMonitorStatusPagingStoreFailure proves a failed count or page read
 // answers a generic 500 with no partial body, no paging headers, and no error
-// text, and logs the redacted cause (DEC-105(1); component-http-api
-// invariant 16).
+// text, and logs the redacted cause (DEC-197; component-http-api).
 func TestMonitorStatusPagingStoreFailure(t *testing.T) {
 	const private = "monitor-private-driver-text"
 	for _, failure := range []string{"count", "page"} {

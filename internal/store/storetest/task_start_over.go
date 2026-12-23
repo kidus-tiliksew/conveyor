@@ -559,6 +559,8 @@ func runTaskStartOver(t *testing.T, factory Factory) {
 		}
 	})
 
+	t.Run("RestartCopyFields", func(t *testing.T) { runRestartCopyFields(t, factory.fresh(t, nil)) })
+	t.Run("RestartDesignPinTwo", func(t *testing.T) { runRestartDesignPinTwo(t, factory.fresh(t, nil)) })
 }
 
 // runOpenBranchUnique keeps the open-branch refusal of the retired
@@ -589,4 +591,81 @@ func runOpenBranchUnique(t *testing.T, x Fixture) {
 		t.Fatal(err)
 	}
 	requireOK(t, st.CreateTask(ctx, duplicate))
+}
+
+// runRestartCopyFields proves that a successor keeps the title, the merge gate,
+// and the workspace of the task that it replaces (component-task-lifecycle
+// rule 8; req-task-lifecycle-and-queue REQ-5 and REQ-7).
+func runRestartCopyFields(t *testing.T, x Fixture) {
+	old := core.Task{ID: fixtureTaskID(), Workspace: x.Workspace, Repo: "conveyor", BaseBranch: "main", Body: "Restart with a merge gate.", State: core.TaskRunning, NextStage: core.StageImplement, MergeApproval: true, CreatedAt: time.Now().UTC()}
+	old.Title = "Restart title " + old.ID
+	old.Branch = "conveyor/task-" + old.ID
+	requireOK(t, x.Backend.CreateTask(x.Context, old))
+	source, err := x.Backend.GetTask(x.Context, old.ID)
+	requireOK(t, err)
+	if source.Title != old.Title || !source.MergeApproval || source.Workspace != x.Workspace {
+		t.Fatalf("source title=%q merge gate=%v workspace=%q, want %q, true, %q", source.Title, source.MergeApproval, source.Workspace, old.Title, x.Workspace)
+	}
+	got, err := taskops.New(x.Backend).StartOver(x.Context, core.TaskStartOverRequest{TaskID: old.ID, RequestID: "restart-copy", Reason: "Try again"})
+	requireOK(t, err)
+	stored, err := x.Backend.GetTask(x.Context, got.Successor.ID)
+	if err != nil {
+		t.Fatalf("read successor %s in workspace %s: %v", got.Successor.ID, x.Workspace, err)
+	}
+	for _, c := range []struct {
+		name string
+		task core.Task
+	}{{"returned", got.Successor}, {"stored", stored}} {
+		if c.task.ID == old.ID || c.task.ID != got.Successor.ID {
+			t.Fatalf("%s successor ID = %q, want a new ID", c.name, c.task.ID)
+		}
+		if c.task.Title != old.Title {
+			t.Fatalf("%s successor title = %q, want %q", c.name, c.task.Title, old.Title)
+		}
+		if !c.task.MergeApproval {
+			t.Fatalf("%s successor has its merge gate off, want it on", c.name)
+		}
+		if c.task.Workspace != x.Workspace {
+			t.Fatalf("%s successor workspace = %q, want %q", c.name, c.task.Workspace, x.Workspace)
+		}
+	}
+}
+
+// runRestartDesignPinTwo proves that a successor keeps the design version that
+// the replaced task pinned, not the version that is current at the restart.
+func runRestartDesignPinTwo(t *testing.T, x Fixture) {
+	st, ctx := x.Backend, x.Context
+	design, version, err := st.CreateSystemDesign(ctx, core.SystemDesign{ID: "design-" + fixtureTaskID(), Title: "Restart pin", Category: "Architecture"}, core.SystemDesignVersion{Content: designContent("one"), Origin: core.SystemDesignOriginOperator})
+	requireOK(t, err)
+	_, _, err = st.ConfirmSystemDesignVersion(ctx, design.ID, version.Version)
+	requireOK(t, err)
+	advance := func(label string, want int) {
+		t.Helper()
+		next, err := st.ProposeSystemDesignVersion(ctx, core.SystemDesignVersion{DocumentID: design.ID, Content: designContent(label), Origin: core.SystemDesignOriginOperator})
+		requireOK(t, err)
+		_, _, err = st.ConfirmSystemDesignVersion(ctx, design.ID, next.Version)
+		requireOK(t, err)
+		current, err := st.GetSystemDesign(ctx, design.ID)
+		requireOK(t, err)
+		if current.CurrentVersion != want {
+			t.Fatalf("current version of %s = %d, want %d", design.ID, current.CurrentVersion, want)
+		}
+	}
+	requirePin := func(what, taskID string) {
+		t.Helper()
+		pinned, err := store.TaskContextForTask(ctx, st, taskID)
+		requireOK(t, err)
+		if len(pinned.Designs) != 1 || pinned.Designs[0].ID != design.ID || pinned.Designs[0].Version != 2 {
+			t.Fatalf("%s designs = %+v, want only %s at version 2", what, pinned.Designs, design.ID)
+		}
+	}
+	advance("two", 2)
+	old := core.Task{ID: fixtureTaskID(), Workspace: x.Workspace, Repo: "conveyor", BaseBranch: "main", Title: "Restart pin", Body: "Keep the pinned design.", State: core.TaskRunning, NextStage: core.StageImplement, CreatedAt: time.Now().UTC()}
+	old.Branch = "conveyor/task-" + old.ID
+	requireOK(t, st.CreateTaskWithDependenciesAndContext(ctx, old, nil, store.TaskContextInput{DesignIDs: []string{design.ID}}))
+	advance("three", 3)
+	requirePin("replaced task", old.ID)
+	got, err := taskops.New(st).StartOver(ctx, core.TaskStartOverRequest{TaskID: old.ID, RequestID: "restart-pin", Reason: "Try again"})
+	requireOK(t, err)
+	requirePin("successor", got.Successor.ID)
 }

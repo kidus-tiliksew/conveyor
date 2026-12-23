@@ -428,6 +428,193 @@ func TestMembershipScopesWorkspaceListAndNotFoundSurfaces(t *testing.T) {
 	}
 }
 
+// TestMembershipPathHeaderRefusals proves that a workspace the caller holds no
+// role in answers exactly like a missing one when the path or the
+// X-Workspace-ID header names it (req-accounts-and-membership REQ-4; DEC-258).
+// TestMembershipScopesWorkspaceListAndNotFoundSurfaces covers the query.
+func TestMembershipPathHeaderRefusals(t *testing.T) {
+	credentials := store.NewVolatileBackend()
+	t.Cleanup(credentials.Close)
+	// issue provisions one person and returns the user ID and a live personal
+	// access token of that person.
+	issue := func(email string) (string, string) {
+		t.Helper()
+		user, err := credentials.ProvisionIdentityUser(store.WithActor(t.Context(), store.SystemActor()), email, email)
+		if err != nil {
+			t.Fatal(err)
+		}
+		token, err := credentials.IssueOwnPersonalAccessToken(store.WithActor(t.Context(), store.Actor{ID: store.UserActorID(user.ID), Role: core.ActorUser}), user.ID, "path and header refusals")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return user.ID, token.Value
+	}
+	alphaUser, alphaToken := issue("alpha-reader@example.test")
+	betaUser, betaToken := issue("beta-reader@example.test")
+	if alphaUser == betaUser {
+		t.Fatalf("both readers have user ID %q, want two people", alphaUser)
+	}
+	fixture := &membershipFixture{
+		workspaces: []core.Workspace{{ID: "alpha", Name: "Alpha"}, {ID: "beta", Name: "Beta"}},
+		roles: map[string]map[string]core.WorkspaceRole{
+			alphaUser: {"alpha": core.WorkspaceRoleViewer},
+			betaUser:  {"beta": core.WorkspaceRoleViewer},
+		},
+		members: []core.WorkspaceMembership{{UserID: alphaUser, WorkspaceID: "alpha", Role: core.WorkspaceRoleViewer}},
+	}
+	document := contextualWorkspaceDocument()
+	document.Workspace = "alpha"
+	server := NewServer(workspaceAwareStore{Store: store.NewMemory(), tasks: map[string][]core.Task{
+		"alpha": {{ID: "alpha-task", Workspace: "alpha"}},
+		"beta":  {{ID: "beta-task", Workspace: "beta"}},
+	}})
+	server.Workspaces, server.Memberships, server.Credentials = fixture, fixture, credentials
+	server.ConfigStore = &fakeWorkspaceConfigStore{record: config.VersionedDocument{Document: document, Version: 1}}
+	handler := server.Handler()
+
+	get := func(token, path, headerWorkspace string) *httptest.ResponseRecorder {
+		t.Helper()
+		request := httptest.NewRequest(http.MethodGet, path, nil)
+		request.Header.Set("Authorization", "Bearer "+token)
+		if headerWorkspace != "" {
+			request.Header.Set("X-Workspace-ID", headerWorkspace)
+		}
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		return response
+	}
+	// read requires 200 and decodes the answer into out.
+	read := func(phase, token, path, headerWorkspace string, out any) {
+		t.Helper()
+		response := get(token, path, headerWorkspace)
+		if response.Code != http.StatusOK {
+			t.Fatalf("%s: status=%d want 200, body=%q", phase, response.Code, response.Body.String())
+		}
+		if err := json.Unmarshal(response.Body.Bytes(), out); err != nil {
+			t.Fatalf("%s: decode body=%q: %v", phase, response.Body.String(), err)
+		}
+	}
+	workspaceIDs := func(items []core.Workspace) []string {
+		ids := make([]string, 0, len(items))
+		for _, item := range items {
+			ids = append(ids, item.ID)
+		}
+		return ids
+	}
+
+	// beta exists: its own reader lists it. does-not-exist is in no registry.
+	var listed []core.Workspace
+	read("setup/list-beta", betaToken, "/v1/workspaces", "", &listed)
+	if got := workspaceIDs(listed); !slices.Equal(got, []string{"beta"}) {
+		t.Fatalf("setup/list-beta: beta reader: want [beta], got %v", got)
+	}
+	listed = nil
+	read("setup/list-alpha", alphaToken, "/v1/workspaces", "", &listed)
+	if got := workspaceIDs(listed); !slices.Equal(got, []string{"alpha"}) {
+		t.Fatalf("setup/list-alpha: alpha reader: want [alpha], got %v", got)
+	}
+	registry, err := fixture.ListWorkspaces(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := workspaceIDs(registry); !slices.Equal(got, []string{"alpha", "beta"}) {
+		t.Fatalf("setup/registry: want [alpha beta], got %v", got)
+	}
+
+	// The token works: it reads alpha's own data through both selectors, so no
+	// refusal below can come from the credential.
+	var record core.Workspace
+	read("setup/alpha", alphaToken, "/v1/workspaces/alpha", "", &record)
+	if record.ID != "alpha" || record.Name != "Alpha" {
+		t.Fatalf("setup/alpha: want alpha/Alpha, got %s/%s", record.ID, record.Name)
+	}
+	var tasks []core.Task
+	read("setup/tasks", alphaToken, "/v1/tasks", "alpha", &tasks)
+	if len(tasks) == 0 {
+		t.Fatal("setup/tasks: want alpha task, got none")
+	}
+	if len(tasks) != 1 || tasks[0].ID != "alpha-task" || tasks[0].Workspace != "alpha" {
+		t.Fatalf("setup/tasks: want only alpha-task of alpha, got %+v", tasks)
+	}
+
+	// Each row names the workspace in the path or in the header, never both.
+	rows := []struct {
+		name string
+		// selector returns the path and the X-Workspace-ID value that name id.
+		selector func(id string) (string, string)
+	}{
+		{"path/record", func(id string) (string, string) { return "/v1/workspaces/" + id, "" }},
+		{"path/config", func(id string) (string, string) { return "/v1/workspaces/" + id + "/config", "" }},
+		{"path/members", func(id string) (string, string) { return "/v1/workspaces/" + id + "/members", "" }},
+		{"header/tasks", func(id string) (string, string) { return "/v1/tasks", id }},
+		{"header/activity", func(id string) (string, string) { return "/v1/activity", id }},
+		{"header/work-orders", func(id string) (string, string) { return "/v1/work-orders", id }},
+	}
+	// Every other route serves alpha in the same position, so no refusal below
+	// can come from the route. The setup reads cover path/record and
+	// header/tasks.
+	for _, row := range rows {
+		if row.name == "path/record" || row.name == "header/tasks" {
+			continue
+		}
+		path, header := row.selector("alpha")
+		if response := get(alphaToken, path, header); response.Code != http.StatusOK {
+			t.Fatalf("setup/%s: path=%q X-Workspace-ID=%q: alpha status=%d want 200, body=%q", row.name, path, header, response.Code, response.Body.String())
+		}
+	}
+
+	const hidden, missing = "beta", "does-not-exist"
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			// refuse requires the canonical refusal for id and returns the
+			// answer with its headers, less the ID that differs per request.
+			refuse := func(id string) (*httptest.ResponseRecorder, http.Header) {
+				t.Helper()
+				path, header := row.selector(id)
+				response := get(alphaToken, path, header)
+				at := "path=" + path + " X-Workspace-ID=" + header + ": " + id
+				if response.Code != http.StatusNotFound {
+					t.Fatalf("%s status=%d want 404, body=%q", at, response.Code, response.Body.String())
+				}
+				headers := response.Result().Header.Clone()
+				codes := headers.Values("X-Conveyor-Error-Code")
+				if len(codes) == 0 {
+					t.Fatalf("%s error code absent, want workspace_not_found", at)
+				}
+				if !slices.Equal(codes, []string{"workspace_not_found"}) {
+					t.Fatalf("%s error code=%q, want exactly one workspace_not_found", at, codes)
+				}
+				if got, want := response.Body.String(), canonicalWorkspaceNotFoundBody(); got != want {
+					t.Fatalf("%s body differs from canonical 404: got %q want %q", at, got, want)
+				}
+				headers.Del("X-Request-Id")
+				return response, headers
+			}
+			hiddenAnswer, hiddenHeaders := refuse(hidden)
+			missingAnswer, missingHeaders := refuse(missing)
+			if hiddenAnswer.Code != missingAnswer.Code {
+				t.Fatalf("status differs: %s=%d %s=%d", hidden, hiddenAnswer.Code, missing, missingAnswer.Code)
+			}
+			if got, want := hiddenAnswer.Body.String(), missingAnswer.Body.String(); got != want {
+				t.Fatalf("body differs: %s=%q %s=%q", hidden, got, missing, want)
+			}
+			for name, values := range missingHeaders {
+				if _, ok := hiddenHeaders[name]; !ok {
+					t.Fatalf("headers differ: %s only on missing: %s=%v %s=%v", name, hidden, hiddenHeaders, missing, missingHeaders)
+				}
+				if !slices.Equal(hiddenHeaders[name], values) {
+					t.Fatalf("headers differ: %s: %s=%q %s=%q", name, hidden, hiddenHeaders[name], missing, values)
+				}
+			}
+			for name := range hiddenHeaders {
+				if _, ok := missingHeaders[name]; !ok {
+					t.Fatalf("headers differ: %s only on hidden: %s=%v %s=%v", name, hidden, hiddenHeaders, missing, missingHeaders)
+				}
+			}
+		})
+	}
+}
+
 func TestMemoryWorkspaceReadsRequireHumanCredential(t *testing.T) {
 	server := NewServer(store.NewMemory())
 	server.Workspace = "demo"

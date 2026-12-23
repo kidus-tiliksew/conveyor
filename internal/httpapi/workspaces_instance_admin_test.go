@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -525,6 +526,111 @@ func TestInstanceAdministrationRouteAdmission(t *testing.T) {
 	})
 }
 
+// adminRuleKindVerifier authenticates through the real store, records the owner
+// of each credential it verified, and reports that credential under kind.
+// Nothing else about the credential changes.
+type adminRuleKindVerifier struct {
+	CredentialVerifier
+	kind     core.CredentialKind
+	verified []string
+}
+
+func (v *adminRuleKindVerifier) VerifyCredential(ctx context.Context, value string) (core.AuthenticatedCredential, error) {
+	credential, err := v.CredentialVerifier.VerifyCredential(ctx, value)
+	if err == nil {
+		v.verified = append(v.verified, credential.OwnerUserID)
+		credential.Kind = v.kind
+	}
+	return credential, err
+}
+
+// adminRuleAccountCount counts the accounts the volatile backend stores. No
+// public read lists every account, so it reads the backend's own map, only
+// while no request runs.
+func adminRuleAccountCount(t *testing.T, st store.Backend) int {
+	t.Helper()
+	users := reflect.ValueOf(st).Elem().FieldByName("users")
+	if !users.IsValid() || users.Kind() != reflect.Map || users.Type().Key().Kind() != reflect.String {
+		t.Fatal("volatile backend no longer keeps its accounts in a users map keyed by ID")
+	}
+	return users.Len()
+}
+
+func adminRuleWorkspaceCount(t *testing.T, st store.Backend) int {
+	t.Helper()
+	workspaces, err := st.ListWorkspaces(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(workspaces)
+}
+
+// TestAdminRuleVerifiedOwnerKind proves that a verified credential of a kind
+// other than user admits nothing, even when the instance administrator owns
+// it: both administration routes answer 401 with the bearer challenge and
+// write nothing. The same request under kind user then succeeds and writes one
+// row, so only the kind causes the refusal (DEC-275; component-http-api,
+// component-identity-membership).
+func TestAdminRuleVerifiedOwnerKind(t *testing.T) {
+	for _, route := range []struct {
+		name, path, body              string
+		status, accounts, workspaces  int
+		provisions, creations, queued int
+	}{
+		{name: "users", path: "/v1/users", body: `{"email":"new-person@example.test","display_name":"New Person"}`,
+			status: http.StatusOK, accounts: 1, provisions: 1},
+		{name: "workspaces", path: "/v1/workspaces", body: `{"id":"gamma","name":"Gamma"}`,
+			status: http.StatusCreated, workspaces: 1, creations: 1, queued: 1},
+	} {
+		t.Run(route.name, func(t *testing.T) {
+			h := newInstanceAdminHarness(t)
+			verifier := &adminRuleKindVerifier{CredentialVerifier: h.server.Credentials, kind: "agent"}
+			h.server.Credentials = verifier
+			accounts, workspaces := adminRuleAccountCount(t, h.st), adminRuleWorkspaceCount(t, h.st)
+			request := instanceRequest{method: http.MethodPost, path: route.path, body: route.body, bearer: h.ownerPAT}
+
+			response := h.do(request)
+			if len(verifier.verified) != 1 || verifier.verified[0] != h.owner.ID {
+				t.Fatalf("%s: verified owners=%v, want only %s", route.name, verifier.verified, h.owner.ID)
+			}
+			if response.Code != http.StatusUnauthorized {
+				t.Fatalf("%s: verified agent admitted: status=%d body=%q, want 401", route.name, response.Code, response.Body.String())
+			}
+			if challenge := response.Header().Values("WWW-Authenticate"); len(challenge) != 1 || challenge[0] != "Bearer" {
+				t.Fatalf("%s: missing Bearer challenge: WWW-Authenticate=%q", route.name, challenge)
+			}
+			if after := adminRuleAccountCount(t, h.st); after != accounts {
+				t.Fatalf("%s: refusal changed account count from %d to %d", route.name, accounts, after)
+			}
+			if after := adminRuleWorkspaceCount(t, h.st); after != workspaces {
+				t.Fatalf("%s: refusal changed workspace count from %d to %d", route.name, workspaces, after)
+			}
+			if effects := h.sideEffects(); effects != 0 {
+				t.Fatalf("%s: refusal caused %d store or queue calls", route.name, effects)
+			}
+
+			verifier.kind = core.CredentialUser
+			response = h.do(request)
+			if len(verifier.verified) != 2 || verifier.verified[1] != h.owner.ID {
+				t.Fatalf("%s: verified owners=%v, want %s twice", route.name, verifier.verified, h.owner.ID)
+			}
+			if response.Code != route.status {
+				t.Fatalf("%s: owner user refused: status=%d body=%q, want %d", route.name, response.Code, response.Body.String(), route.status)
+			}
+			if added := adminRuleAccountCount(t, h.st) - accounts; added != route.accounts {
+				t.Fatalf("%s: owner user added %d accounts, want %d", route.name, added, route.accounts)
+			}
+			if added := adminRuleWorkspaceCount(t, h.st) - workspaces; added != route.workspaces {
+				t.Fatalf("%s: owner user added %d workspaces, want %d", route.name, added, route.workspaces)
+			}
+			if h.provisioner.calls != route.provisions || h.control.creates != route.creations || h.queued != route.queued {
+				t.Fatalf("%s: owner user calls provisions=%d creations=%d queued=%d, want %d, %d and %d", route.name,
+					h.provisioner.calls, h.control.creates, h.queued, route.provisions, route.creations, route.queued)
+			}
+		})
+	}
+}
+
 func TestInstanceAdministrationProvisioningAcknowledgement(t *testing.T) {
 	h := newInstanceAdminHarness(t)
 	// Fixture setup writes events, so it binds the explicit system actor
@@ -589,10 +695,28 @@ func TestInstanceAdministrationProvisioningAcknowledgement(t *testing.T) {
 	if err != nil || len(invitations) != 1 || invitations[0].Email != deactivated.Email {
 		t.Fatalf("pending invitation after no-op=%+v err=%v", invitations, err)
 	}
+	// The three accepted requests above reached the provisioner, so an
+	// unchanged count below shows that no refusal did. Each refusal names its
+	// field and message in fixed bytes (DEC-275; component-http-api).
 	calls := h.provisioner.calls
-	for _, body := range []string{`{`, `{"email":"not-an-email","display_name":"X"}`, `{"email":"x@example.test","display_name":" "}`, `{"email":"x@example.test","display_name":"X","role":"operator"}`} {
-		if response := h.do(instanceRequest{method: http.MethodPost, path: "/v1/users", body: body, bearer: h.ownerPAT}); response.Code != http.StatusUnprocessableEntity {
-			t.Fatalf("validation body=%q status=%d", body, response.Code)
+	if calls != 3 {
+		t.Fatalf("accepted requests reached the provisioner %d times, want 3", calls)
+	}
+	for _, refusal := range []struct{ name, field, body, want string }{
+		{"malformed body", "user", `{`, `{"error":"validation_failed","fields":[{"field":"user","message":"must be valid JSON with only email and display_name fields"}]}` + "\n"},
+		{"bad email", "email", `{"email":"not-an-email","display_name":"X"}`, `{"error":"validation_failed","fields":[{"field":"email","message":"must be a valid email address"}]}` + "\n"},
+		{"blank name", "display_name", `{"email":"x@example.test","display_name":" "}`, `{"error":"validation_failed","fields":[{"field":"display_name","message":"is required"}]}` + "\n"},
+		{"unknown field", "user", `{"email":"x@example.test","display_name":"X","role":"operator"}`, `{"error":"validation_failed","fields":[{"field":"user","message":"must be valid JSON with only email and display_name fields"}]}` + "\n"},
+	} {
+		response := h.do(instanceRequest{method: http.MethodPost, path: "/v1/users", body: refusal.body, bearer: h.ownerPAT})
+		if response.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("%s validation (%s) body=%q status=%d", refusal.field, refusal.name, refusal.body, response.Code)
+		}
+		if want := (http.Header{"Content-Type": {"application/json"}, "Vary": {"Accept-Encoding"}}); !reflect.DeepEqual(response.Header(), want) {
+			t.Fatalf("%s validation headers differ (%s): got %v, want %v", refusal.field, refusal.name, response.Header(), want)
+		}
+		if response.Body.String() != refusal.want {
+			t.Fatalf("%s validation bytes differ (%s): got %q, want %q", refusal.field, refusal.name, response.Body.String(), refusal.want)
 		}
 	}
 	if h.provisioner.calls != calls {

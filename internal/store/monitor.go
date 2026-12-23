@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -665,7 +666,9 @@ func (m *memory) MonitorStatus(ctx context.Context, enabled bool, now time.Time)
 // lock it counts each history first and allocates no history data when the
 // offset reaches the count. Otherwise a bounded top-k pass keeps at most the
 // requested end, capped by the count, and the backing activity slice is never
-// sorted (component-monitor-drift; DEC-105(4)).
+// sorted. It copies the same page of the open drift, oldest first, while the
+// drift count and the oldest age cover every open record
+// (component-monitor-drift; DEC-197).
 func (m *memory) MonitorStatusPage(ctx context.Context, enabled bool, now time.Time, page monitor.StatusPageQuery) (monitor.Status, error) {
 	if err := page.Validate(); err != nil {
 		return monitor.Status{}, err
@@ -719,6 +722,12 @@ func (m *memory) MonitorStatusPage(ctx context.Context, enabled bool, now time.T
 		status.Activity = append(status.Activity, activity[i])
 	}
 	status.SetHistoryTotals(observationTotal, len(activity))
+	// Drift: the count and the oldest age are already set from the whole list.
+	// The copy lets the page drop the rest of the list, and taking the smaller
+	// of the limit and the remaining rows keeps the end from overflowing.
+	start := min(page.Offset, len(status.Drift))
+	rows := min(page.Limit, len(status.Drift)-start)
+	status.Drift = append(make([]monitor.Drift, 0, rows), status.Drift[start:start+rows]...)
 	return status, nil
 }
 
@@ -830,6 +839,53 @@ func (m *memory) unresolvedDriftLocked(workspace string) []monitor.Drift {
 		return result[i].DetectedAt.Before(result[j].DetectedAt)
 	})
 	return result
+}
+
+// DriftSelectionIDs returns the distinct non-empty IDs of ids, sorted. Every
+// backend selects drift by it, so an absent reference, stored as NULL or as an
+// empty string, never matches a selection.
+func DriftSelectionIDs(ids []string) []string {
+	selected := slices.DeleteFunc(slices.Clone(ids), func(id string) bool { return id == "" })
+	slices.Sort(selected)
+	return slices.Compact(selected)
+}
+
+func (m *memory) ListRequirementPageDrift(ctx context.Context, requirementIDs, taskIDs []string) ([]monitor.Drift, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	workspace, ok := WorkspaceFromContext(ctx)
+	if !ok || workspace == "" {
+		return nil, ErrWorkspaceRequired
+	}
+	requirements, tasks := DriftSelectionIDs(requirementIDs), DriftSelectionIDs(taskIDs)
+	var result []monitor.Drift
+	for _, drift := range m.unresolvedDriftLocked(workspace) {
+		_, onPage := slices.BinarySearch(requirements, drift.RequirementID)
+		_, reachable := slices.BinarySearch(tasks, drift.TaskID)
+		if onPage || reachable {
+			result = append(result, drift)
+		}
+	}
+	return result, nil
+}
+
+func (m *memory) ListPageDesignDriftCounts(ctx context.Context, designIDs []string) (map[string]int, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	workspace, ok := WorkspaceFromContext(ctx)
+	if !ok || workspace == "" {
+		return nil, ErrWorkspaceRequired
+	}
+	counts := map[string]int{}
+	designs := DriftSelectionIDs(designIDs)
+	prefix := workspace + "\x00"
+	for key, drift := range m.monitorDrift {
+		_, listed := slices.BinarySearch(designs, drift.SystemDesignID)
+		if listed && strings.HasPrefix(key, prefix) && drift.ResolvedAt.IsZero() {
+			counts[drift.SystemDesignID]++
+		}
+	}
+	return counts, nil
 }
 
 func (m *memory) ListActiveSystemDesignDriftCounts(ctx context.Context) (map[string]int, error) {

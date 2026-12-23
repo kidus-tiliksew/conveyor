@@ -459,3 +459,241 @@ test('both reads name the address workspace and show no data from another worksp
   await page.goto('/w/other/decisions/DEC-7')
   await expect(page.getByRole('region', { name: 'Decision not found' })).toBeVisible()
 })
+
+// The server answers a list request without a page with its first 100 records,
+// so the dashboard reads every page (component-http-api).
+test('CorpusWindow keeps every document', async ({ page }) => {
+  await serve(page)
+  const count = 201
+  const numbers = Array.from({ length: count }, (_, index) => index + 1)
+  // The last row belongs to another document and repeats a version number, so a
+  // reader that keys on the number alone loses it.
+  const version = (parent: string, id: string) => [
+    ...numbers.map((n) => ({ [parent]: id, version: n, content: `${n}` })),
+    { [parent]: `${id}-other`, version: 1, content: 'other' },
+  ]
+  const lists: Record<string, unknown[]> = {
+    '/v1/decisions': numbers.map((n) => ({
+      id: `DEC-${n}`,
+      statement: `Choice ${n}.`,
+      context: 'Window.',
+      alternatives_rejected: '',
+      status: 'confirmed',
+      origin: 'operator',
+      confirmed_at: '2026-10-24T09:00:00Z',
+      sweep: { clean: true, entries: [] },
+      workspace: 'demo',
+      created_at: '2026-10-24T08:00:00Z',
+    })),
+    '/v1/requirements': numbers.map((n) => ({ requirement: { id: `req-${n}` } })),
+    '/v1/system-designs': numbers.map((n) => ({ document: { id: `design-${n}` } })),
+    '/v1/reference-documents': numbers.map((n) => ({ id: `ref-${n}` })),
+    '/v1/requirements/req-window/versions': version('requirement_id', 'req-window'),
+    '/v1/system-designs/design-window/versions': version('document_id', 'design-window'),
+    '/v1/reference-documents/ref-window/versions': version('document_id', 'ref-window'),
+  }
+  const reads: string[] = []
+  await page.route(
+    (url) => url.pathname in lists,
+    (route) => {
+      const url = new URL(route.request().url())
+      reads.push(`${url.pathname}${url.search}`)
+      const rows = lists[url.pathname]
+      const limit = Number(url.searchParams.get('limit') ?? 100)
+      const offset = Number(url.searchParams.get('offset') ?? 0)
+      return route.fulfill({
+        headers: { 'X-Conveyor-Total': String(rows.length) },
+        json: rows.slice(offset, offset + limit),
+      })
+    },
+  )
+  await page.goto('/w/demo/decisions')
+  await expect.poll(() => rowIds(page)).toEqual(numbers.map((n) => `DEC-${n}`).reverse())
+  // The development build cancels its first read and starts again, so the first
+  // page can be asked for twice.
+  expect([...new Set(reads)]).toEqual([
+    '/v1/decisions?workspace_id=demo&limit=200&offset=0',
+    '/v1/decisions?workspace_id=demo&limit=200&offset=200',
+  ])
+
+  // Each reader of the dashboard, through the module the pages import.
+  reads.length = 0
+  const modulePath = '/src/lib/api.ts'
+  const served = await page.evaluate(async (path) => {
+    const api = await import(/* @vite-ignore */ path)
+    return [
+      await api.fetchDecisions('demo'),
+      await api.fetchRequirements('demo', { includeArchived: true }),
+      await api.fetchSystemDesigns('demo', { includeArchived: true }),
+      await api.fetchReferenceDocuments('demo'),
+      await api.fetchRequirementVersions('req-window', 'demo'),
+      await api.fetchSystemDesignVersions('demo', 'design-window'),
+      await api.fetchReferenceDocumentVersions('demo', 'ref-window'),
+    ]
+  }, modulePath)
+  const paths = [
+    '/v1/decisions?',
+    '/v1/requirements?include_archived=true&',
+    '/v1/system-designs?include_archived=true&',
+    '/v1/reference-documents?',
+    '/v1/requirements/req-window/versions?',
+    '/v1/system-designs/design-window/versions?',
+    '/v1/reference-documents/ref-window/versions?',
+  ]
+  expect(served).toEqual(paths.map((path) => lists[path.slice(0, path.indexOf('?'))]))
+  expect(reads).toEqual(
+    paths.flatMap((path) => [0, 200].map((offset) => `${path}workspace_id=demo&limit=200&offset=${offset}`)),
+  )
+
+  // The stop rule, one scripted list per row. A row is a document letter with
+  // a version number, and total is the count header.
+  type Answer = { rows?: string[]; total?: string; status?: number; body?: string }
+  const range = (from: number, to: number) => numbers.slice(from - 1, to).map((n) => `a${n}`)
+  const table: { name: string; answers: Answer[]; offsets: number[]; want?: string[]; limit?: number }[] = [
+    {
+      name: 'two full pages',
+      answers: [
+        { rows: range(1, 200), total: '201' },
+        { rows: range(201, 201), total: '201' },
+      ],
+      offsets: [0, 200],
+      want: range(1, 201),
+    },
+    { name: 'no count, short', answers: [{ rows: ['a1', 'b1'] }], offsets: [0], want: ['a1', 'b1'] },
+    { name: 'no count, whole list', answers: [{ rows: range(1, 201) }], offsets: [0], want: range(1, 201) },
+    { name: 'no count, one full page', answers: [{ rows: range(1, 200) }], offsets: [0], want: range(1, 200) },
+    {
+      name: 'server ignores the page',
+      answers: [{ rows: range(1, 201), total: '201' }],
+      offsets: [0],
+      want: range(1, 201),
+    },
+    {
+      name: 'smaller pages with a repeat',
+      answers: [
+        { rows: ['a1', 'b1'], total: '4' },
+        { rows: ['b1', 'c1'], total: '4' },
+        { rows: ['d1'], total: '4' },
+      ],
+      offsets: [0, 2, 4],
+      want: ['a1', 'b1', 'c1', 'd1'],
+    },
+    {
+      name: 'only repeats',
+      answers: [
+        { rows: ['a1', 'b1'], total: '4' },
+        { rows: ['a1', 'b1'], total: '4' },
+      ],
+      offsets: [0, 2],
+      want: ['a1', 'b1'],
+    },
+    {
+      name: 'empty page before the count',
+      answers: [
+        { rows: ['a1', 'b1'], total: '4' },
+        { rows: [], total: '4' },
+      ],
+      offsets: [0, 2],
+      want: ['a1', 'b1'],
+    },
+    {
+      name: 'list shrinks to an empty page',
+      answers: [
+        { rows: range(1, 200), total: '201' },
+        { rows: [], total: '150' },
+      ],
+      offsets: [0, 200],
+      want: range(1, 200),
+    },
+    {
+      name: 'list shrinks below the records held',
+      answers: [
+        { rows: ['a1'], total: '4' },
+        { rows: ['b1'], total: '2' },
+      ],
+      offsets: [0, 1],
+      want: ['a1', 'b1'],
+    },
+    {
+      name: 'list grows',
+      answers: [
+        { rows: ['a1'], total: '2' },
+        { rows: ['b1'], total: '3' },
+        { rows: ['c1'], total: '3' },
+      ],
+      offsets: [0, 1, 2],
+      want: ['a1', 'b1', 'c1'],
+    },
+    {
+      name: 'equal version numbers',
+      answers: [
+        { rows: ['a1', 'b1'], total: '3' },
+        { rows: ['a2'], total: '3' },
+      ],
+      offsets: [0, 2],
+      want: ['a1', 'b1', 'a2'],
+    },
+    { name: 'later page fails', answers: [{ rows: ['a1'], total: '2' }, { status: 500 }], offsets: [0, 1] },
+    { name: 'later page is no JSON', answers: [{ rows: ['a1'], total: '2' }, { body: '[{' }], offsets: [0, 1] },
+    { name: 'count is no number', answers: [{ rows: ['a1'], total: 'many' }], offsets: [0] },
+    { name: 'count is negative', answers: [{ rows: ['a1'], total: '-1' }], offsets: [0] },
+    {
+      name: 'growth at the request limit',
+      answers: [
+        { rows: ['a1'], total: '2' },
+        { rows: ['b1'], total: '3' },
+      ],
+      offsets: [0, 1],
+      limit: 2,
+    },
+    {
+      name: 'end at the request limit',
+      answers: [
+        { rows: ['a1'], total: '2' },
+        { rows: ['b1'], total: '2' },
+      ],
+      offsets: [0, 1],
+      want: ['a1', 'b1'],
+      limit: 2,
+    },
+  ]
+  const offsets: number[][] = table.map(() => [])
+  await page.route('**/v1/corpus-window/**', (route) => {
+    const url = new URL(route.request().url())
+    const index = Number(url.pathname.split('/').pop())
+    expect(url.searchParams.get('limit')).toBe('200')
+    offsets[index].push(Number(url.searchParams.get('offset')))
+    const answer = table[index].answers[offsets[index].length - 1]
+    if (!answer) return route.fulfill({ status: 418, body: 'no scripted answer' })
+    return route.fulfill({
+      status: answer.status ?? 200,
+      headers: answer.total === undefined ? {} : { 'X-Conveyor-Total': answer.total },
+      body: answer.body ?? JSON.stringify((answer.rows ?? []).map((id) => ({ document: id[0], version: id.slice(1) }))),
+    })
+  })
+  const results = await page.evaluate(
+    async ({ path, limits }) => {
+      const api = await import(/* @vite-ignore */ path)
+      type Row = { document: string; version: string }
+      const key = (row: Row) => row.document + row.version
+      const read = (index: number, limit: number | null, signal?: AbortSignal) =>
+        api
+          .readCorpusPages(`/v1/corpus-window/${index}`, key, signal, limit ?? undefined)
+          .then((rows: Row[]) => rows.map(key))
+          .catch((error: Error) => `failed: ${error.name}`)
+      const cancelled = new AbortController()
+      cancelled.abort()
+      return {
+        rows: await Promise.all(limits.map((limit, index) => read(index, limit))),
+        cancelled: await read(0, null, cancelled.signal),
+      }
+    },
+    { path: modulePath, limits: table.map((row) => row.limit ?? null) },
+  )
+  for (const [index, row] of table.entries()) {
+    expect(offsets[index], row.name).toEqual(row.offsets)
+    if (row.want) expect(results.rows[index], row.name).toEqual(row.want)
+    else expect(String(results.rows[index]), row.name).toMatch(/^failed: /)
+  }
+  expect(results.cancelled).toBe('failed: AbortError')
+})

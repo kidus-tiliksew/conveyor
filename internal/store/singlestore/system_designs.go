@@ -118,6 +118,15 @@ func (s *Store) ListSystemDesigns(ctx context.Context, includeArchived bool) ([]
 	return out, rows.Err()
 }
 
+func (s *Store) ListSystemDesignPage(ctx context.Context, includeArchived bool, page store.PageQuery) ([]core.SystemDesign, int, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "ListSystemDesignPage")
+	return readDocumentWindow(ctx, s, page, documentWindow{
+		selection: systemDesignSelect, table: `system_designs`,
+		where: ` WHERE workspace_id=? AND (? OR archived_at IS NULL)`, order: `category,title,id`,
+		args: []any{documentWorkspace(ctx), includeArchived},
+	}, func(rows *documentResultSet) (core.SystemDesign, error) { return scanSystemDesign(rows, "") })
+}
+
 func (s *Store) ArchiveSystemDesign(ctx context.Context, id, actor string, supersededBy []string) error {
 	ctx = dbmetrics.WithReadLabel(ctx, "ArchiveSystemDesign")
 	return s.setSystemDesignArchived(ctx, id, actor, true, supersededBy)
@@ -664,6 +673,17 @@ func (s *Store) ListSystemDesignVersions(ctx context.Context, id string) ([]core
 		out = append(out, item)
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) ListSystemDesignVersionPage(ctx context.Context, documentID string, page store.PageQuery) ([]core.SystemDesignVersion, int, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "ListSystemDesignVersionPage")
+	return readDocumentWindow(ctx, s, page, documentWindow{
+		selection: systemDesignVersionSelect, table: `system_design_versions`,
+		where: ` WHERE workspace_id=? AND document_id=?`, order: `version`,
+		args: []any{documentWorkspace(ctx), documentID},
+	}, func(rows *documentResultSet) (core.SystemDesignVersion, error) {
+		return scanSystemDesignVersion(rows, documentID, 0)
+	})
 }
 
 func (s *Store) ListGovernanceDesigns(ctx context.Context, repository string) ([]core.GovernanceDesignContext, error) {

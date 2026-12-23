@@ -100,6 +100,15 @@ func (s *Store) ListSystemDesigns(ctx context.Context, includeArchived bool) ([]
 	return out, rows.Err()
 }
 
+func (s *Store) ListSystemDesignPage(ctx context.Context, includeArchived bool, page store.PageQuery) ([]core.SystemDesign, int, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "ListSystemDesignPage")
+	return readDocumentWindow(ctx, s, page, documentWindow{
+		selection: systemDesignSelect, table: `system_designs`,
+		where: ` WHERE workspace_id=$1 AND ($2 OR archived_at IS NULL)`, order: `category,title,id`,
+		args: []any{workspace(ctx), includeArchived},
+	}, func(rows pgx.Rows) (core.SystemDesign, error) { return scanSystemDesign(rows, "") })
+}
+
 func (s *Store) ArchiveSystemDesign(ctx context.Context, id, actor string, supersededBy []string) error {
 	ctx = dbmetrics.WithReadLabel(ctx, "ArchiveSystemDesign")
 	return s.setSystemDesignArchived(ctx, id, actor, true, supersededBy)
@@ -652,6 +661,17 @@ func (s *Store) ListSystemDesignVersions(ctx context.Context, id string) ([]core
 	return out, rows.Err()
 }
 
+func (s *Store) ListSystemDesignVersionPage(ctx context.Context, documentID string, page store.PageQuery) ([]core.SystemDesignVersion, int, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "ListSystemDesignVersionPage")
+	return readDocumentWindow(ctx, s, page, documentWindow{
+		selection: systemDesignVersionSelect, table: `system_design_versions`,
+		where: ` WHERE workspace_id=$1 AND document_id=$2`, order: `version`,
+		args: []any{workspace(ctx), documentID},
+	}, func(rows pgx.Rows) (core.SystemDesignVersion, error) {
+		return scanSystemDesignVersion(rows, documentID, 0)
+	})
+}
+
 func (s *Store) ListGovernanceDesigns(ctx context.Context, repository string) ([]core.GovernanceDesignContext, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ListGovernanceDesigns")
 	// One statement selects the governing designs with their content.
@@ -975,6 +995,59 @@ func (s *Store) ListDecisions(ctx context.Context) ([]core.Decision, error) {
 		out[i].Sweep = decisionSupersessionSweep(byDecision[out[i].ID])
 	}
 	return out, nil
+}
+
+// ListDecisionPage reads one page of ListDecisions, then the supersession
+// records of that page's decisions in one statement.
+func (s *Store) ListDecisionPage(ctx context.Context, page store.PageQuery) ([]core.Decision, int, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "ListDecisionPage")
+	decisions, total, err := readDocumentWindow(ctx, s, page, documentWindow{
+		selection: decisionSelect, table: `decisions`,
+		where: ` WHERE workspace_id=$1`, order: `substring(id from 5)::integer,id`,
+		args: []any{workspace(ctx)},
+	}, func(rows pgx.Rows) (core.Decision, error) { return scanDecision(rows, "") })
+	if err != nil {
+		return nil, 0, err
+	}
+	ids := make([]string, len(decisions))
+	for i := range decisions {
+		ids[i] = decisions[i].ID
+	}
+	entries, err := s.listPageDecisionSweeps(ctx, ids)
+	if err != nil {
+		return nil, 0, err
+	}
+	for i := range decisions {
+		decisions[i].Sweep = decisionSupersessionSweep(entries[decisions[i].ID])
+	}
+	return decisions, total, nil
+}
+
+// listPageDecisionSweeps reads the supersession records of the named
+// decisions, grouped by decision. No ID runs no statement.
+func (s *Store) listPageDecisionSweeps(ctx context.Context, decisionIDs []string) (map[string][]core.DecisionSupersessionSweepEntry, error) {
+	entries := map[string][]core.DecisionSupersessionSweepEntry{}
+	if len(decisionIDs) == 0 {
+		return entries, nil
+	}
+	rows, err := s.boundary.Query(ctx, decisionSupersessionSweepSelect+
+		` WHERE workspace_id=$1 AND decision_id=ANY($2::text[]) ORDER BY decision_id,document_tier,document_id`, workspace(ctx), decisionIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		entry, scanErr := scanDecisionSupersessionSweep(rows)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		entries[entry.DecisionID] = append(entries[entry.DecisionID], entry)
+	}
+	rows.Close()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return entries, nil
 }
 
 const decisionSupersessionSweepSelect = `SELECT decision_id,superseded_decision_id,document_tier,document_id,status,detected_by,detected_at,resolved_by,resolved_at FROM decision_supersession_sweeps`

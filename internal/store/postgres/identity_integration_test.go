@@ -5,8 +5,10 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -285,6 +287,285 @@ func TestIdentityBootstrapRevocationAndDeploymentAuditIntegration(t *testing.T) 
 	}
 	if err := st.pool.QueryRow(t.Context(), `SELECT count(*) FROM workspace_role_bindings WHERE workspace_id=$1 AND user_id=$2`, workspace, principal.ID).Scan(&restored); err != nil || restored != 0 {
 		t.Fatalf("reissue restored the removed binding count=%d err=%v", restored, err)
+	}
+}
+
+// adminRuleMarker is the stored deployment marker.
+type adminRuleMarker struct {
+	id, userID, kind, scope string
+	tokenHash               []byte
+}
+
+// adminRuleBinding is one stored workspace role binding.
+type adminRuleBinding struct {
+	workspaceID, userID, role string
+	createdAt, updatedAt      time.Time
+}
+
+// adminRuleInvitation is one stored workspace invitation.
+type adminRuleInvitation struct {
+	workspaceID, email, role, invitedBy string
+	createdAt                           time.Time
+}
+
+func adminRuleReadMarker(t *testing.T, st *Store) adminRuleMarker {
+	t.Helper()
+	rows, err := st.pool.Query(t.Context(), `SELECT id,user_id,kind,scope,token_hash FROM user_tokens WHERE deployment_credential`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	markers, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (marker adminRuleMarker, err error) {
+		err = row.Scan(&marker.id, &marker.userID, &marker.kind, &marker.scope, &marker.tokenHash)
+		return marker, err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(markers) != 1 {
+		t.Fatalf("deployment markers=%d, want 1", len(markers))
+	}
+	return markers[0]
+}
+
+// adminRuleReadBindings returns every stored workspace role binding.
+func adminRuleReadBindings(t *testing.T, st *Store) []adminRuleBinding {
+	t.Helper()
+	rows, err := st.pool.Query(t.Context(), `SELECT workspace_id,user_id,role,created_at,updated_at FROM workspace_role_bindings ORDER BY workspace_id,user_id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bindings, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (binding adminRuleBinding, err error) {
+		err = row.Scan(&binding.workspaceID, &binding.userID, &binding.role, &binding.createdAt, &binding.updatedAt)
+		binding.createdAt, binding.updatedAt = binding.createdAt.UTC(), binding.updatedAt.UTC()
+		return binding, err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return bindings
+}
+
+func adminRuleReadInvitations(t *testing.T, st *Store, email string) []adminRuleInvitation {
+	t.Helper()
+	rows, err := st.pool.Query(t.Context(), `SELECT workspace_id,email,role,invited_by,created_at FROM workspace_membership_invitations WHERE email=$1 ORDER BY workspace_id`, email)
+	if err != nil {
+		t.Fatal(err)
+	}
+	invitations, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (invitation adminRuleInvitation, err error) {
+		err = row.Scan(&invitation.workspaceID, &invitation.email, &invitation.role, &invitation.invitedBy, &invitation.createdAt)
+		invitation.createdAt = invitation.createdAt.UTC()
+		return invitation, err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return invitations
+}
+
+// adminRuleRoles maps workspace ID to the role that userID holds there.
+func adminRuleRoles(t *testing.T, st *Store, userID string) map[string]string {
+	t.Helper()
+	roles := map[string]string{}
+	for _, binding := range adminRuleReadBindings(t, st) {
+		if binding.userID == userID {
+			roles[binding.workspaceID] = binding.role
+		}
+	}
+	return roles
+}
+
+func adminRuleUserContext(base context.Context, userID string) context.Context {
+	ctx := store.WithCredential(base, core.AuthenticatedCredential{ID: "admin-rule", OwnerUserID: userID, Kind: core.CredentialUser, Scope: core.CredentialScopeOperator})
+	return store.WithActor(ctx, store.Actor{ID: store.UserActorID(userID), Role: core.ActorUser})
+}
+
+// TestAdminRuleMarkerRepairPostgresIntegration proves that bootstrap repairs a
+// deployment marker with a wrong kind or a wrong scope for the same owner and
+// changes no workspace role binding (DEC-275; component-identity-membership).
+// The schema admits kind agent only with scope user, so the first row changes
+// both fields and the second isolates the scope.
+func TestAdminRuleMarkerRepairPostgresIntegration(t *testing.T) {
+	st := newIdentityIntegrationStore(t, 0)
+	const token, workspace = "admin-rule-repair-token", "admin-rule-repair"
+	hash := sha256.Sum256([]byte(token))
+	ctx := store.WithActor(t.Context(), store.SystemActor())
+	if _, err := st.BootstrapIdentity(ctx, config.FirstOperatorIdentity{OrganizationName: "Repair", Email: "repair-owner@example.test", DisplayName: "Repair Owner"}, token); err != nil {
+		t.Fatal(err)
+	}
+	owner, err := st.VerifyPersonalAccessToken(ctx, token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownerCtx := adminRuleUserContext(ctx, owner.ID)
+	if _, err := st.CreateWorkspace(store.WithWorkspace(ownerCtx, workspace), workspace, "Admin Rule Repair", isolationConfig(workspace)); err != nil {
+		t.Fatal(err)
+	}
+	maintainer, err := st.ProvisionIdentityUser(ownerCtx, "repair-maintainer@example.test", "Repair Maintainer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.GrantWorkspaceRole(ownerCtx, maintainer.Email, workspace, core.WorkspaceRoleMaintainer); err != nil {
+		t.Fatal(err)
+	}
+	for userID, want := range map[string]string{owner.ID: "operator", maintainer.ID: "maintainer"} {
+		if roles := adminRuleRoles(t, st, userID); len(roles) != 1 || roles[workspace] != want {
+			t.Fatalf("seeded roles of %s=%v, want %s in %s", userID, roles, want, workspace)
+		}
+	}
+
+	for _, row := range []struct{ name, kind, scope string }{
+		{"wrong kind", "agent", "user"},
+		{"wrong scope", "user", "user"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			healthy := adminRuleReadMarker(t, st)
+			if healthy.kind != "user" || healthy.scope != "operator" || healthy.userID != owner.ID {
+				t.Fatalf("marker before corruption kind=%s scope=%s owner=%s", healthy.kind, healthy.scope, healthy.userID)
+			}
+			if _, err := st.pool.Exec(ctx, `UPDATE user_tokens SET kind=$2,scope=$3 WHERE id=$1`, healthy.id, row.kind, row.scope); err != nil {
+				t.Fatal(err)
+			}
+			if seeded := adminRuleReadMarker(t, st); seeded.id != healthy.id || seeded.kind != row.kind || seeded.scope != row.scope || seeded.userID != owner.ID || !slices.Equal(seeded.tokenHash, hash[:]) {
+				t.Fatalf("corrupted marker id=%s kind=%s scope=%s owner=%s, want %s, %s, %s and %s with the same hash", seeded.id, seeded.kind, seeded.scope, seeded.userID, healthy.id, row.kind, row.scope, owner.ID)
+			}
+			before := adminRuleReadBindings(t, st)
+
+			changed, err := st.BootstrapIdentity(ctx, config.FirstOperatorIdentity{OrganizationName: "Other", Email: "repair-other@example.test", DisplayName: "Repair Other"}, token)
+			if err != nil || !changed {
+				t.Fatalf("repair changed=%t err=%v, want a change", changed, err)
+			}
+			repaired := adminRuleReadMarker(t, st)
+			if repaired.kind != "user" {
+				t.Fatalf("marker kind not user: %q", repaired.kind)
+			}
+			if repaired.scope != "operator" {
+				t.Fatalf("marker scope not operator: %q", repaired.scope)
+			}
+			if repaired.userID != owner.ID {
+				t.Fatalf("marker owner changed from %s to %s", owner.ID, repaired.userID)
+			}
+			after := adminRuleReadBindings(t, st)
+			if len(before) < 2 {
+				t.Fatalf("binding snapshot holds %d bindings, want at least 2", len(before))
+			}
+			if !slices.Equal(before, after) {
+				t.Fatalf("repair changed binding snapshot: before=%+v after=%+v", before, after)
+			}
+		})
+	}
+}
+
+// TestAdminRuleInvitationRollbackPostgresIntegration proves that provisioning
+// an existing active account consumes all of its pending invitations or none
+// (DEC-275; component-identity-membership). A trigger fails the second role
+// insert only. Two sequences, which a rollback does not undo, record that the
+// first insert completed and that the second one started. The second trigger
+// also requires the first row to be a write of its own open transaction.
+func TestAdminRuleInvitationRollbackPostgresIntegration(t *testing.T) {
+	st := newIdentityIntegrationStore(t, 0)
+	ctx := store.WithActor(t.Context(), store.SystemActor())
+	inviter, err := st.ProvisionIdentityUser(ctx, "admin-rule-inviter@example.test", "Inviter")
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, err := st.ProvisionIdentityUser(ctx, "admin-rule-target@example.test", "Target")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, workspace := range []string{"a", "b"} {
+		if _, err := st.CreateWorkspace(store.WithWorkspace(adminRuleUserContext(ctx, inviter.ID), workspace), workspace, "Admin Rule "+workspace, isolationConfig(workspace)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A grant would bind an active account at once, so the pending rows are
+	// written directly, and b before a.
+	seededAt := time.Date(2026, time.January, 2, 3, 4, 5, 6000, time.UTC)
+	want := []adminRuleInvitation{
+		{workspaceID: "a", email: target.Email, role: "contributor", invitedBy: inviter.ID, createdAt: seededAt.Add(time.Hour)},
+		{workspaceID: "b", email: target.Email, role: "maintainer", invitedBy: inviter.ID, createdAt: seededAt},
+	}
+	for _, invitation := range []adminRuleInvitation{want[1], want[0]} {
+		if _, err := st.pool.Exec(ctx, `INSERT INTO workspace_membership_invitations(workspace_id,email,role,invited_by,created_at) VALUES($1,$2,$3,$4,$5)`,
+			invitation.workspaceID, invitation.email, invitation.role, invitation.invitedBy, invitation.createdAt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if caller, err := st.GetCallerIdentity(ctx, target.ID, ""); err != nil || caller.ID != target.ID || target.Status != "active" {
+		t.Fatalf("target identity=%+v status=%q err=%v, want active %s", caller, target.Status, err, target.ID)
+	}
+	if roles := adminRuleRoles(t, st, target.ID); len(roles) != 0 {
+		t.Fatalf("target starts with roles %v", roles)
+	}
+	if pending := adminRuleReadInvitations(t, st, target.Email); !slices.Equal(pending, want) {
+		t.Fatalf("seeded invitations=%+v, want %+v", pending, want)
+	}
+
+	if _, err := st.pool.Exec(ctx, `CREATE SEQUENCE admin_rule_first_insert;
+		CREATE SEQUENCE admin_rule_second_insert;
+		CREATE FUNCTION admin_rule_first_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN PERFORM nextval('admin_rule_first_insert'); RETURN NULL; END $$;
+		CREATE FUNCTION admin_rule_second_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			PERFORM nextval('admin_rule_second_insert');
+			IF NOT EXISTS (SELECT 1 FROM workspace_role_bindings WHERE workspace_id='a' AND user_id=NEW.user_id AND xmin=pg_current_xact_id()::xid) THEN
+				RAISE EXCEPTION 'first role insert is not visible in this transaction' USING ERRCODE='P4272';
+			END IF;
+			RAISE EXCEPTION 'injected second role insert failure' USING ERRCODE='P4271';
+		END $$;
+		CREATE TRIGGER admin_rule_first_insert AFTER INSERT ON workspace_role_bindings
+		FOR EACH ROW WHEN (NEW.workspace_id='a' AND NEW.user_id='`+target.ID+`') EXECUTE FUNCTION admin_rule_first_insert();
+		CREATE TRIGGER admin_rule_second_insert BEFORE INSERT ON workspace_role_bindings
+		FOR EACH ROW WHEN (NEW.workspace_id='b' AND NEW.user_id='`+target.ID+`') EXECUTE FUNCTION admin_rule_second_insert()`); err != nil {
+		t.Fatal(err)
+	}
+	provision := func() (user IdentityUser, logged string, err error) {
+		serverLog, previousLog := &lockedBuffer{}, log.Writer()
+		log.SetOutput(serverLog)
+		defer log.SetOutput(previousLog)
+		user, err = st.ProvisionIdentityUser(ctx, target.Email, "Ignored Name")
+		return user, serverLog.String(), err
+	}
+	inserts := func(sequence string) (count int64) {
+		t.Helper()
+		if err := st.pool.QueryRow(ctx, `SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM `+sequence).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		return count
+	}
+
+	_, logged, err := provision()
+	first, second := inserts("admin_rule_first_insert"), inserts("admin_rule_second_insert")
+	t.Logf("role inserts completed in a=%d, started in b=%d", first, second)
+	if first != 1 {
+		t.Fatalf("first insert did not complete once: completed=%d err=%v", first, err)
+	}
+	if second != 1 {
+		t.Fatalf("second insert not reached once: started=%d err=%v", second, err)
+	}
+	if !errors.Is(err, store.ErrBackendOperation) || !strings.Contains(logged, `operation=ProvisionIdentityUser sqlstate=P4271 message="server message omitted"`) {
+		t.Fatalf("injected failure not returned: err=%v log=%q", err, logged)
+	}
+	if roles := adminRuleRoles(t, st, target.ID); len(roles) != 0 {
+		t.Fatalf("first role survived rollback: roles=%v", roles)
+	}
+	if pending := adminRuleReadInvitations(t, st, target.Email); !slices.Equal(pending, want) {
+		t.Fatalf("pending invitations changed: got %+v, want %+v", pending, want)
+	}
+
+	// Without the fault the same call consumes both invitations.
+	if _, err := st.pool.Exec(ctx, `DROP TRIGGER admin_rule_first_insert ON workspace_role_bindings;
+		DROP TRIGGER admin_rule_second_insert ON workspace_role_bindings`); err != nil {
+		t.Fatal(err)
+	}
+	retried, _, err := provision()
+	if err != nil || retried.ID != target.ID {
+		t.Fatalf("retry user=%+v err=%v, want %s", retried, err, target.ID)
+	}
+	if roles := adminRuleRoles(t, st, target.ID); len(roles) != 2 || roles["a"] != "contributor" || roles["b"] != "maintainer" {
+		t.Fatalf("retry roles=%v, want contributor in a and maintainer in b", roles)
+	}
+	if pending := adminRuleReadInvitations(t, st, target.Email); len(pending) != 0 {
+		t.Fatalf("retry left pending invitations %+v", pending)
 	}
 }
 

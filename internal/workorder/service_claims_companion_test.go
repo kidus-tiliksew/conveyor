@@ -854,6 +854,12 @@ func TestOwnClaimReadsCompareTheCallersClaimant(t *testing.T) {
 			_, err := service.UploadTranscript(ctx, f.jobID, f.session, "own transcript")
 			return err
 		},
+		"upload_implementer_evidence": func(ctx context.Context) error {
+			_, err := service.UploadImplementerEvidence(ctx, f.jobID, f.session, func() (ImplementerEvidenceUpload, error) {
+				return ImplementerEvidenceUpload{UploadID: "own", Chunk: &store.ImplementerEvidenceChunk{Content: []byte("x"), ContentType: "image/png"}}, nil
+			})
+			return err
+		},
 		"read_artifact": func(ctx context.Context) error {
 			_, err := service.ReadArtifact(ctx, f.jobID, f.session, "missing")
 			return err
