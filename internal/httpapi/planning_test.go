@@ -690,8 +690,7 @@ func (s *historyArtifactStore) ListArtifactPage(ctx context.Context, page store.
 
 // TestArtifactHistoryPage: GET /v1/artifacts serves 101 links one page at a
 // time. A file with two owners is two rows, which the default page separates,
-// and every row carries its download path (DEC-197 rule 5; component-http-api
-// invariant 19).
+// and every row carries its download path (DEC-197 rule 5; component-http-api).
 func TestArtifactHistoryPage(t *testing.T) {
 	requireCorpusWindow(t, corpusWindowRoute{
 		name: "artifacts", path: "/v1/artifacts", reads: []string{"ListArtifactPage"},

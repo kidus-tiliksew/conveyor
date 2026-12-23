@@ -311,7 +311,7 @@ type crateHistoryAnswer struct {
 // for and prints each crate once, in text and as one JSON array that keeps
 // every field and number as the server sent it. It stops at the count, at an
 // answer that adds no crate, and at an answer with no count. A failed read
-// prints nothing (DEC-197 rule 5; req-crates AC-6.3).
+// prints nothing (DEC-197 rule 5; req-crates REQ-6).
 func TestCrateHistoryPages(t *testing.T) {
 	crates := func(from, to int) []string {
 		rows := []string{}

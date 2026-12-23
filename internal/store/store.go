@@ -195,7 +195,7 @@ type TaskStore interface {
 	// ListBlueprintPage returns one page of the workspace tasks that have at
 	// least one child, newest first and then by ID, with the count of all of
 	// them. Each task is the whole row ListTasks returns, with every child
-	// (DEC-197 rule 5; component-http-api invariant 19).
+	// (DEC-197 rule 5; component-http-api).
 	ListBlueprintPage(ctx context.Context, page PageQuery) ([]core.Task, int, error)
 	// ListBlueprintLinks returns ListRequirementServes for the named tasks
 	// only, in every state. The links of one task are in requirement ID order.
@@ -649,7 +649,7 @@ type PlanningStore interface {
 	// has none, so an artifact with two owners is two rows. Equal creation
 	// time, ID, and role fall back to the task, requirement, and planning
 	// session, so a page boundary never moves (DEC-197 rule 5;
-	// component-http-api invariant 19).
+	// component-http-api).
 	ListArtifactPage(ctx context.Context, page PageQuery) ([]core.Artifact, int, error)
 	ListArtifactsForLineage(ctx context.Context, nodes []core.LineageNode) ([]core.Artifact, error)
 }

@@ -376,7 +376,7 @@ func (s *Server) getLifecycleDiagram(w http.ResponseWriter, _ *http.Request) {
 }
 
 // listArtifacts serves GET /v1/artifacts, oldest first. A file with several
-// owners is one row per link (DEC-197 rule 5; component-http-api invariant 19).
+// owners is one row per link (DEC-197 rule 5; component-http-api).
 func (s *Server) listArtifacts(w http.ResponseWriter, r *http.Request) {
 	page, ok := readListPage(w, r, defaultHistoryPageLimit)
 	if !ok {

@@ -1654,7 +1654,7 @@ func (f *crateFixture) historyCrateGet(token, query string) *httptest.ResponseRe
 // TestCrateHistoryPage: GET /v1/crates serves the crates of one state a page at
 // a time, and its total counts that state only. The crate service answers first,
 // then the state, then the page, and a refused request reads no crate (DEC-197
-// rule 5; component-http-api invariant 19).
+// rule 5; component-http-api).
 func TestCrateHistoryPage(t *testing.T) {
 	f := newCrateFixture(t)
 	backend := f.store.(crateBackend)

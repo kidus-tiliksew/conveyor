@@ -630,9 +630,8 @@ func runCorpusWindowDrift(t *testing.T, x Fixture, away context.Context) {
 // runHistoryLinksWindow pins the paged artifact, crate, and blueprint reads and
 // the three reads that one page of blueprints joins. Each page keeps the
 // unpaged read's rows and order, counts the whole list, and stays in its
-// workspace (DEC-197 rule 5; component-persistence; component-http-api
-// invariants 13 and 19). Each expected order is stated here, apart from the
-// backends' own sorting.
+// workspace (DEC-197 rule 5; component-persistence; component-http-api).
+// Each expected order is stated here, apart from the backends' own sorting.
 func runHistoryLinksWindow(t *testing.T, x Fixture) {
 	st, ctx := x.Backend, x.Context
 	suffix := core.NewTaskID()[:6] + core.NewTaskID()[7:]

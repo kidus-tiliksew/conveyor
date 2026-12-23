@@ -100,7 +100,7 @@ type crateActivityResponse struct {
 
 // listCrates serves GET /v1/crates. state is open (the default), closed, or
 // all, and one request answers one page of that state (component-crates, Public
-// surfaces; req-crates AC-5.1; DEC-197 rule 5).
+// surfaces; req-crates REQ-5; DEC-197 rule 5).
 func (s *Server) listCrates(w http.ResponseWriter, r *http.Request) {
 	backend, ok := s.crateStore(w)
 	if !ok {

@@ -73,7 +73,7 @@ type blueprintRequirementRef struct {
 
 // listBlueprints serves GET /v1/blueprints: one page of the tasks that have
 // children, newest first. Every joined read selects by the page's tasks
-// (DEC-197 rule 5; component-http-api invariant 19).
+// (DEC-197 rule 5; component-http-api).
 func (s *Server) listBlueprints(w http.ResponseWriter, r *http.Request) {
 	page, ok := readListPage(w, r, defaultHistoryPageLimit)
 	if !ok {

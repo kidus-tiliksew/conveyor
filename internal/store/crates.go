@@ -228,7 +228,7 @@ type CrateStore interface {
 	// ListCratesWithBriefings rows for the query, with the count of every
 	// crate the query selects. Declared requirements, member counts, and
 	// briefing summaries are read for the page's crates only (DEC-197 rule 5;
-	// component-http-api invariant 19; component-crates invariant 10).
+	// component-http-api; component-crates).
 	ListCrateWithBriefingsPage(ctx context.Context, query CrateListQuery, page PageQuery) ([]CrateListRow, int, error)
 	// SetTaskCrate makes the task a member of the open crate crateID only.
 	// repoBases maps repository name to the configured base branch at the

@@ -810,8 +810,7 @@ func (s *blueprintCrateStore) CrateNames(ctx context.Context, ids []string) (map
 
 // TestBlueprintHistoryPage: GET /v1/blueprints serves 101 anchors one page at a
 // time and leaves out a task with no child. Any failed read of a page answers
-// the generic 500 with no paging header (DEC-197 rule 5; component-http-api
-// invariant 19).
+// the generic 500 with no paging header (DEC-197 rule 5; component-http-api).
 func TestBlueprintHistoryPage(t *testing.T) {
 	requireCorpusWindow(t, corpusWindowRoute{
 		name: "blueprints", path: "/v1/blueprints", reads: []string{"ListBlueprintPage"}, key: corpusWindowRowKey("task.id"),
