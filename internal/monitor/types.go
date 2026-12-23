@@ -228,11 +228,13 @@ const (
 	MaxStatusPageOffset = 2147483647
 )
 
-// StatusPageQuery is one page of the observation and activity histories of a
-// status read. The same limit and offset apply to each history on its own.
-// Observations are newest first by created_at and then identity bytes, and
-// activity by at and then id, both descending. Repository rows and drift are
-// outside the page (component-monitor-drift; DEC-105(4)).
+// StatusPageQuery is one page of the observation and activity histories and of
+// the open drift of a status read. The same limit and offset apply to each
+// list on its own. Observations are newest first by created_at and then
+// identity bytes, and activity by at and then id, both descending. Drift is
+// oldest first by detected_at and then id. The drift count, the oldest age,
+// and the repository rows are outside the page (component-monitor-drift;
+// DEC-197).
 type StatusPageQuery struct {
 	Limit  int
 	Offset int
@@ -446,8 +448,9 @@ func (s *Service) Status(ctx context.Context) (Status, error) {
 }
 
 // StatusPage is the bounded status read that GET /v1/monitor serves: one page
-// of each history, newest first, with their totals, and all unresolved drift
-// (component-monitor-drift; DEC-105(4)).
+// of each history, newest first, with their totals, and one page of the open
+// drift, oldest first, with its whole count and oldest age
+// (component-monitor-drift; DEC-197).
 func (s *Service) StatusPage(ctx context.Context, page StatusPageQuery) (Status, error) {
 	if err := page.Validate(); err != nil {
 		return Status{}, err

@@ -91,12 +91,13 @@ func TestMonitorIndependentIntegration(t *testing.T) {
 
 // TestMonitorStatusPageBoundedReadsIntegration proves on a real SingleStore
 // that a status page with a nonzero offset reads one COUNT(*) and one
-// LIMIT/OFFSET page per history, one repository status read, and one drift
-// read. Every observation and activity row outside the page carries a
+// LIMIT/OFFSET page per history, one repository status read, and for the open
+// drift one whole count with the oldest time and then one LIMIT/OFFSET page.
+// Every observation and activity row outside the page carries a
 // sentinel, and the recorder sees every value the driver returns, so an
 // unbounded read fails even when the response is short. Activity rows share
 // one time, so the page order is the numeric id tie-break
-// (component-monitor-drift; DEC-105(4)).
+// (component-monitor-drift; DEC-197).
 func TestMonitorStatusPageBoundedReadsIntegration(t *testing.T) {
 	const sentinel = "SINGLESTORE-MONITOR-OFF-PAGE-SENTINEL"
 	st := integrationStore(t)
@@ -174,7 +175,11 @@ func TestMonitorStatusPageBoundedReadsIntegration(t *testing.T) {
 		t.Fatalf("the page read returned off-page rows: %v", hits)
 	}
 	reads := map[string]int{}
+	var driftReads []string
 	for _, query := range queries {
+		if strings.Contains(query, "repository_drift") {
+			driftReads = append(driftReads, query)
+		}
 		for _, table := range []string{"monitor_status", "monitor_activity", "monitor_observations", "repository_drift"} {
 			if !strings.Contains(query, "FROM "+table) {
 				continue
@@ -185,11 +190,27 @@ func TestMonitorStatusPageBoundedReadsIntegration(t *testing.T) {
 			}
 		}
 	}
-	if reads["monitor_observations"] != 2 || reads["monitor_activity"] != 2 || reads["monitor_status"] != 1 || reads["repository_drift"] != 1 {
+	if reads["monitor_observations"] != 2 || reads["monitor_activity"] != 2 || reads["monitor_status"] != 1 {
 		t.Fatalf("status page reads=%v", reads)
 	}
-	if *page.ObservationsTotal != observations || *page.ActivityTotal != activity || len(page.Observations) != limit || len(page.Activity) != limit || page.DriftCount != 2 || len(page.Drift) != 2 {
-		t.Fatalf("page totals=%d/%d rows=%d/%d drift=%d", *page.ObservationsTotal, *page.ActivityTotal, len(page.Observations), len(page.Activity), page.DriftCount)
+	if want := []string{monitorDriftCountSQL, monitorDriftPageSQL}; !slices.Equal(driftReads, want) {
+		t.Fatalf("drift reads=%q, want %q", driftReads, want)
+	}
+	// Offset 3 is past both open records: no row, the whole count, and the age
+	// of the older one.
+	if page.DriftCount != 2 || page.Drift == nil || len(page.Drift) != 0 || page.OldestDriftAge != 2*time.Hour {
+		t.Fatalf("drift past the end count=%d rows=%+v oldest=%s", page.DriftCount, page.Drift, page.OldestDriftAge)
+	}
+	// The same reader sees the second record on a page that holds it.
+	held, err := recorded.MonitorStatusPage(ctx, true, base, monitor.StatusPageQuery{Limit: limit, Offset: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if held.DriftCount != 2 || len(held.Drift) != 1 || held.Drift[0].ID != "page-drift-0" || held.OldestDriftAge != 2*time.Hour {
+		t.Fatalf("drift at offset 1 count=%d rows=%+v oldest=%s", held.DriftCount, held.Drift, held.OldestDriftAge)
+	}
+	if *page.ObservationsTotal != observations || *page.ActivityTotal != activity || len(page.Observations) != limit || len(page.Activity) != limit {
+		t.Fatalf("page totals=%d/%d rows=%d/%d", *page.ObservationsTotal, *page.ActivityTotal, len(page.Observations), len(page.Activity))
 	}
 	for i, record := range page.Observations {
 		if want := fmt.Sprintf("commit-%03d", observations-1-offset-i); record.OccurrenceID != want || record.Context["marker"] != "on-page" {

@@ -665,7 +665,9 @@ func (m *memory) MonitorStatus(ctx context.Context, enabled bool, now time.Time)
 // lock it counts each history first and allocates no history data when the
 // offset reaches the count. Otherwise a bounded top-k pass keeps at most the
 // requested end, capped by the count, and the backing activity slice is never
-// sorted (component-monitor-drift; DEC-105(4)).
+// sorted. It copies the same page of the open drift, oldest first, while the
+// drift count and the oldest age cover every open record
+// (component-monitor-drift; DEC-197).
 func (m *memory) MonitorStatusPage(ctx context.Context, enabled bool, now time.Time, page monitor.StatusPageQuery) (monitor.Status, error) {
 	if err := page.Validate(); err != nil {
 		return monitor.Status{}, err
@@ -719,6 +721,12 @@ func (m *memory) MonitorStatusPage(ctx context.Context, enabled bool, now time.T
 		status.Activity = append(status.Activity, activity[i])
 	}
 	status.SetHistoryTotals(observationTotal, len(activity))
+	// Drift: the count and the oldest age are already set from the whole list.
+	// The copy lets the page drop the rest of the list, and taking the smaller
+	// of the limit and the remaining rows keeps the end from overflowing.
+	start := min(page.Offset, len(status.Drift))
+	rows := min(page.Limit, len(status.Drift)-start)
+	status.Drift = append(make([]monitor.Drift, 0, rows), status.Drift[start:start+rows]...)
 	return status, nil
 }
 
