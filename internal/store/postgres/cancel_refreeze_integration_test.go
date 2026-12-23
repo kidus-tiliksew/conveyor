@@ -490,3 +490,84 @@ func TestConflictFixTakesTheTaskOperationLockIntegration(t *testing.T) {
 	// only asserts that it waited, so it drains the result.
 	<-done
 }
+
+// An assignment and a plan-state move each wait for the task-operation lock
+// that another transaction holds, and commit after it ends
+// (component-task-lifecycle).
+func TestLifecycleRulesPostgresWaitIntegration(t *testing.T) {
+	for _, writer := range []struct {
+		name, act string
+		run       func(context.Context, *Store, string, string) error
+		check     func(core.Task, string) bool
+	}{
+		{"Assign", "assignment", func(ctx context.Context, st *Store, taskID, userID string) error {
+			_, err := taskops.New(st).SetAssignee(ctx, taskID, userID)
+			return err
+		}, func(task core.Task, userID string) bool {
+			return task.Assignee != nil && task.Assignee.UserID == userID && task.PlanState == core.PlanNotRequired
+		}},
+		{"Plan", "plan", func(ctx context.Context, st *Store, taskID, _ string) error {
+			needed := core.PlanNeeded
+			_, err := taskops.ExecuteSetupChange(ctx, st, taskID, func(lease taskops.TaskLease) (store.SetupChangeResult, error) {
+				return st.ChangeTaskPolicyCommand(ctx, lease, store.SetupChangeRequest{TaskID: taskID, RequestID: "plan-" + taskID, Reason: "the task needs a plan", Policy: &store.TaskPolicyChange{PlanState: &needed}})
+			})
+			return err
+		}, func(task core.Task, _ string) bool {
+			return task.Assignee == nil && task.PlanState == core.PlanNeeded && task.NextStage == core.StageSpec
+		}},
+	} {
+		t.Run(writer.name, func(t *testing.T) {
+			ctx, st, _ := taskOperationLockFixture(t)
+			workspaceID, _ := store.WorkspaceFromContext(ctx)
+			system := store.WithActor(ctx, store.SystemActor())
+			taskID := core.NewTaskID()
+			user, err := st.ProvisionIdentityUser(system, "wait-"+taskID+"@example.test", "Waiting assignee")
+			if err != nil {
+				t.Fatal(err)
+			}
+			grantor := store.WithCredential(system, core.AuthenticatedCredential{ID: "wait-grant", OwnerUserID: user.ID, Kind: core.CredentialUser, Scope: core.CredentialScopeOperator})
+			if _, err = st.GrantWorkspaceRole(grantor, user.Email, workspaceID, core.WorkspaceRoleExecutor); err != nil {
+				t.Fatal(err)
+			}
+			if err = st.CreateTask(ctx, core.Task{ID: taskID, Workspace: workspaceID, Repo: "repo", BaseBranch: "main", Branch: "conveyor/task-" + taskID,
+				State: core.TaskQueued, NextStage: core.StageImplement, PlanState: core.PlanNotRequired, CreatedAt: time.Now().UTC()}); err != nil {
+				t.Fatal(err)
+			}
+			if before, readErr := st.GetTask(ctx, taskID); readErr != nil || before.State != core.TaskQueued || before.Assignee != nil || before.PlanState != core.PlanNotRequired {
+				t.Fatalf("fixture task=%+v err=%v", before, readErr)
+			}
+
+			holder, err := st.pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = lockTaskOperationTx(ctx, holder, workspaceID, taskID); err != nil {
+				_ = holder.Rollback(ctx)
+				t.Fatal(err)
+			}
+			// awaitTaskOperationWaiter prints finished when the writer ends first.
+			finished, joined := make(chan string, 1), make(chan struct{})
+			var writeErr error
+			go func() {
+				defer close(joined)
+				writeErr = writer.run(ctx, st, taskID, user.ID)
+				finished <- writer.act + " finished without task wait"
+			}()
+			t.Cleanup(func() {
+				_ = holder.Rollback(ctx)
+				<-joined
+			})
+			awaitTaskOperationWaiter(t, ctx, st, workspaceID, taskID, finished)
+			if err = holder.Rollback(ctx); err != nil {
+				t.Fatal(err)
+			}
+			<-joined
+			if writeErr != nil {
+				t.Fatalf("%s after the lock was released: %v", writer.act, writeErr)
+			}
+			if after, readErr := st.GetTask(ctx, taskID); readErr != nil || !writer.check(after, user.ID) {
+				t.Fatalf("%s did not persist: task=%+v err=%v", writer.act, after, readErr)
+			}
+		})
+	}
+}

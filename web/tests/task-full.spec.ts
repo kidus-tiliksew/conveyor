@@ -5396,6 +5396,7 @@ test('an authority-conflict checkpoint states the decision request and groups se
   // The decision states below open the page once each.
   test.setTimeout(120_000)
   await installQueryClientProbe(page)
+  await expectDocumentStopCards(page)
   const confirmed = new Set<string>()
   const { confirms, recoveries } = await routeSevenCitationCheckpoint(page, confirmed)
   await page.goto('/w/demo/tasks/operator-checkpoint/full')
@@ -5526,6 +5527,74 @@ test('an authority-conflict checkpoint states the decision request and groups se
 
   await expectDecisionStopCards(page)
 })
+
+// The card separates a cited document with a pending revision from one without:
+// it asks for a decision on the first and for a new revision of the second
+// (req-260820-394cac REQ-2; component-web-task-surfaces, Implementation
+// checkpoints). Each row opens the page once at each width.
+async function expectDocumentStopCards(page: Page) {
+  const decisionRequest = 'Decide how the cited sections change.'
+  const rows = [
+    {
+      name: 'mixed',
+      pending: ['component-http-api'],
+      label: 'Cited revisions need a decision',
+      guidance: [
+        'Confirm or dismiss the pending revision of HTTP API. That decision settles the conflict; recover the order with direction after it.',
+        'No revision is waiting for Web task surfaces. Author one if the conflict remains.',
+      ],
+    },
+    {
+      name: 'empty',
+      pending: [],
+      label: 'Cited documents need a revision',
+      guidance: [
+        'No cited document has a pending revision. Author a revision of HTTP API and Web task surfaces, then recover the order with direction.',
+      ],
+    },
+  ]
+  // One named section of each document, cited at its confirmed version.
+  const cited = sevenCitationCheckpoint(new Set()).citations.filter((citation) =>
+    ['Task operations', 'Task detail'].includes(citation.statement_or_section_id ?? ''),
+  )
+  expect(cited.map((citation) => citation.document_title)).toEqual(['HTTP API', 'Web task surfaces'])
+  const size = page.viewportSize()
+  for (const row of rows) {
+    await page.route('**/v1/tasks/operator-checkpoint/activity*', async (route) => {
+      const item = activity('operator-checkpoint', false)
+      const order = item.work_orders?.[0]
+      if (!order) throw new Error('Expected the checkpoint fixture to include a work order.')
+      order.checkpoint = {
+        decision_request: decisionRequest,
+        class: 'authority_conflict',
+        citations: cited.map((citation) => ({
+          ...citation,
+          pending_proposals: row.pending.includes(citation.document_id) ? citation.pending_proposals : [],
+        })),
+      }
+      item.next_action = projectNextAction(item)
+      await route.fulfill({ json: item })
+    })
+    for (const width of [375, 1280]) {
+      const name = `${row.name} documents at ${width} px`
+      await page.setViewportSize({ width, height: 900 })
+      await page.goto('/w/demo/tasks/operator-checkpoint/full')
+      const card = page.getByRole('region', { name: 'Checkpoint decision and recovery' })
+      await expect(card.getByText(row.label, { exact: true }), name).toBeVisible()
+      await expect(card.getByText(decisionRequest, { exact: true }), name).toBeVisible()
+      await card.getByRole('button', { name: 'Review', exact: true }).click()
+      // The card's own guidance, without the hint that each document repeats.
+      const guidance = card
+        .getByRole('paragraph')
+        .filter({ hasText: /^(Confirm or dismiss the pending |No cited document |No revision is waiting for (?!a ))/ })
+      await expect(guidance, name).toHaveText(row.guidance)
+      for (const text of row.guidance) await expect(card.getByText(text, { exact: true }), name).toBeVisible()
+      const shots = process.env.CONVEYOR_SCREENSHOT_DIR
+      if (shots) await card.screenshot({ path: join(shots, `document-stop-${row.name}-${width}.png`) })
+    }
+  }
+  if (size) await page.setViewportSize(size)
+}
 
 // The card for each state of a cited decision: which proposal it lets the
 // person confirm or dismiss, the reason it withholds a confirm, and the
