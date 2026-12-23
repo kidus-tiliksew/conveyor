@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -472,13 +473,13 @@ func (p *planDropProof) setVersions(item planDropItem, current int, versions ...
 	case PlanKindRequirement:
 		requirement := &planFakeRequirement{doc: core.Requirement{ID: item.serverID, CurrentVersion: current, Workspace: "demo"}}
 		for _, v := range versions {
-			requirement.versions = append(requirement.versions, core.RequirementVersion{RequirementID: item.serverID, Version: v.number, Confirmed: v.confirmed, Retired: v.closed, RetiredByVersion: v.retiredBy, Workspace: "demo"})
+			requirement.versions = append(requirement.versions, core.RequirementVersion{RequirementID: cmp.Or(v.owner, item.serverID), Version: v.number, Confirmed: v.confirmed, Retired: v.closed, RetiredByVersion: v.retiredBy, Workspace: "demo"})
 		}
 		p.f.requirements[item.serverID] = requirement
 	case PlanKindSystemDesign:
 		design := &planFakeDesign{doc: core.SystemDesign{ID: item.serverID, CurrentVersion: current, Workspace: "demo"}}
 		for _, v := range versions {
-			design.versions = append(design.versions, core.SystemDesignVersion{DocumentID: item.serverID, Version: v.number, Confirmed: v.confirmed, Dismissed: v.closed, Workspace: "demo"})
+			design.versions = append(design.versions, core.SystemDesignVersion{DocumentID: cmp.Or(v.owner, item.serverID), Version: v.number, Confirmed: v.confirmed, Dismissed: v.closed, Workspace: "demo"})
 		}
 		p.f.designs[item.serverID] = design
 	default:
@@ -486,7 +487,10 @@ func (p *planDropProof) setVersions(item planDropItem, current int, versions ...
 	}
 }
 
+// planDropVersionRow is one row of a version list. owner is the document that
+// the row names when that is not the item itself.
 type planDropVersionRow struct {
+	owner     string
 	number    int
 	confirmed bool
 	closed    bool
@@ -675,6 +679,23 @@ func planDropRefusals() []planDropObservation {
 			planDropObservation{name: "confirmed and marked closed", kind: kind, set: versions(2, planDropBase, planDropVersionRow{number: 2, confirmed: true, closed: true}), want: label + " is already confirmed"},
 			planDropObservation{name: "oldUnmarked", kind: kind, set: versions(3, planDropBase, planDropVersionRow{number: 2}, three), want: label + " is neither pending nor dismissed"},
 			planDropObservation{name: "current without a mark", kind: kind, set: versions(2, planDropBase, planDropVersionRow{number: 2}), want: label + " is neither pending nor dismissed"},
+		)
+	}
+	// A list with a foreign row or a repeated version is no valid read, in
+	// either order of the rows.
+	for _, kind := range []PlanItemKind{PlanKindRequirement, PlanKindSystemDesign} {
+		pending, closed := planDropVersionRow{number: 2}, planDropVersionRow{number: 2, closed: true}
+		confirmed, replaced := planDropVersionRow{number: 2, confirmed: true}, closed
+		if kind == PlanKindRequirement {
+			replaced.retiredBy = 3
+		}
+		const repeated = "answered with version 2 more than once"
+		rows = append(rows,
+			planDropObservation{name: "successor of another document", kind: kind, set: versions(3, planDropBase, replaced, planDropVersionRow{owner: "else", number: 3, confirmed: true}), want: `answered with a version of "else"`},
+			planDropObservation{name: "repeated pending then closed", kind: kind, set: versions(1, planDropBase, pending, closed), want: repeated},
+			planDropObservation{name: "repeated closed then pending", kind: kind, set: versions(1, planDropBase, closed, pending), want: repeated},
+			planDropObservation{name: "repeated confirmed then closed", kind: kind, set: versions(2, planDropBase, confirmed, closed), want: repeated},
+			planDropObservation{name: "repeated closed then confirmed", kind: kind, set: versions(2, planDropBase, closed, confirmed), want: repeated},
 		)
 	}
 	retired := func(by int) planDropVersionRow { return planDropVersionRow{number: 2, closed: true, retiredBy: by} }

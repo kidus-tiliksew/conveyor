@@ -362,6 +362,7 @@ type planDropRecord struct {
 // version, and is 0 for a dismissal and for every design version.
 type planDropVersion struct {
 	documentID string
+	number     int
 	confirmed  bool
 	closed     bool
 	retiredBy  int
@@ -397,9 +398,6 @@ func readPlanDropOutcome(ctx context.Context, api *planAPI, target planDropTarge
 	if !ok {
 		return 0, fmt.Errorf("%s is missing from the factory", label)
 	}
-	if row.documentID != serverID {
-		return 0, fmt.Errorf("read %s: the factory answered with a version of %q", label, row.documentID)
-	}
 	if row.confirmed {
 		return 0, fmt.Errorf("%s is already confirmed and cannot be dropped", label)
 	}
@@ -420,7 +418,8 @@ func readPlanDropOutcome(ctx context.Context, api *planAPI, target planDropTarge
 // readPlanDropRecord reads a decision, or a document and its version list.
 func readPlanDropRecord(ctx context.Context, api *planAPI, target planDropTarget) (planDropRecord, bool, error) {
 	serverID := target.record.ServerID
-	record := planDropRecord{versions: map[int]planDropVersion{}}
+	var record planDropRecord
+	var rows []planDropVersion
 	switch target.item.Kind {
 	case PlanKindDecision:
 		decision, found, err := api.decision(ctx, serverID)
@@ -433,10 +432,12 @@ func readPlanDropRecord(ctx context.Context, api *planAPI, target planDropTarget
 		}
 		record.id, record.current = requirement.ID, requirement.CurrentVersion
 		versions, err := api.requirementVersions(ctx, serverID)
-		for _, v := range versions {
-			record.versions[v.Version] = planDropVersion{documentID: v.RequirementID, confirmed: v.Confirmed, closed: v.Retired, retiredBy: v.RetiredByVersion}
+		if err != nil {
+			return record, true, err
 		}
-		return record, true, err
+		for _, v := range versions {
+			rows = append(rows, planDropVersion{documentID: v.RequirementID, number: v.Version, confirmed: v.Confirmed, closed: v.Retired, retiredBy: v.RetiredByVersion})
+		}
 	case PlanKindSystemDesign:
 		design, found, err := api.systemDesign(ctx, serverID)
 		if err != nil || !found {
@@ -444,12 +445,36 @@ func readPlanDropRecord(ctx context.Context, api *planAPI, target planDropTarget
 		}
 		record.id, record.current = design.ID, design.CurrentVersion
 		versions, err := api.systemDesignVersions(ctx, serverID)
-		for _, v := range versions {
-			record.versions[v.Version] = planDropVersion{documentID: v.DocumentID, confirmed: v.Confirmed, closed: v.Dismissed}
+		if err != nil {
+			return record, true, err
 		}
-		return record, true, err
+		for _, v := range versions {
+			rows = append(rows, planDropVersion{documentID: v.DocumentID, number: v.Version, confirmed: v.Confirmed, closed: v.Dismissed})
+		}
+	default:
+		return record, false, fmt.Errorf("a %q item has no proposal", target.item.Kind)
 	}
-	return record, false, fmt.Errorf("a %q item has no proposal", target.item.Kind)
+	versions, err := indexPlanDropVersions(serverID, rows)
+	record.versions = versions
+	return record, true, err
+}
+
+// indexPlanDropVersions refuses a version list that holds a row of another
+// document or one version twice. Such a list proves no outcome: a foreign row
+// can pose as a confirmed successor, and the order of repeated rows would
+// choose between them.
+func indexPlanDropVersions(documentID string, rows []planDropVersion) (map[int]planDropVersion, error) {
+	versions := map[int]planDropVersion{}
+	for _, row := range rows {
+		if row.documentID != documentID {
+			return nil, fmt.Errorf("the factory answered with a version of %q", row.documentID)
+		}
+		if _, repeated := versions[row.number]; repeated {
+			return nil, fmt.Errorf("the factory answered with version %d more than once", row.number)
+		}
+		versions[row.number] = row
+	}
+	return versions, nil
 }
 
 func removePlanDropFiles(root string, target planDropTarget) error {
