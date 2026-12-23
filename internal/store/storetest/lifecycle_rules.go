@@ -194,12 +194,21 @@ func runLifecycleRulesMergeSweep(t *testing.T, x Fixture) {
 		{core.TaskApproved, core.TaskMergeConfirm},
 		{core.TaskAwaiting, core.TaskInterventionMerge},
 	}
+	var found []edge
 	for _, from := range core.TaskStates() {
 		for _, alternative := range core.TaskTransitionAlternatives(from) {
-			if found := (edge{from, core.TaskCommand(alternative.Command)}); alternative.To == string(core.TaskMerged) && !slices.Contains(edges, found) {
-				t.Errorf("missing merge case: got edge %+v into merged, want only %v", found, edges)
+			if alternative.To == string(core.TaskMerged) {
+				found = append(found, edge{from, core.TaskCommand(alternative.Command)})
 			}
 		}
+	}
+	for _, into := range found {
+		if !slices.Contains(edges, into) {
+			t.Errorf("missing merge case: got edge %+v into merged, want only %v", into, edges)
+		}
+	}
+	if len(found) != len(edges) {
+		t.Errorf("edges into merged: got %v, want %v", found, edges)
 	}
 
 	requirement := outcomeRequirement(t, st, ctx)
