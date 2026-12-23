@@ -2202,7 +2202,7 @@ test('task detail headers show the task name while routes and API lookup keep us
   await page.goto(`/w/demo/tasks/${fullTaskID}/full`)
   await fullActivity
   // The breadcrumb adds the title only after the heading leaves view.
-  // Properties carries the ID (DEC-259).
+  // Properties carries the ID.
   const fullHeading = page.getByRole('heading', { name: 'Short task', level: 1 })
   await expect(fullHeading).toHaveCount(1)
   await expect(fullHeading).toBeVisible()
@@ -6008,7 +6008,7 @@ async function tabWalk(page: Page) {
 }
 
 // Both routes follow the same reading order. Dependencies explain the wait
-// without a next-action card (DEC-259).
+// without a next-action card.
 test('task detail reads in one order on both routes, and a blocked task shows its dependency list instead of a card', async ({
   page,
 }) => {

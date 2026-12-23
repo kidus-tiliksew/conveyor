@@ -20,7 +20,7 @@ import type { ActivityItem } from '../lib/types'
 import { cn } from '../lib/utils'
 
 // The header stays fixed. Task content scrolls below it in the sheet's reading
-// order (DEC-259).
+// order.
 export function TaskFullPage() {
   const { workspace } = useWorkspaceSelection()
   const { taskId } = useParams({ from: '/w/$workspaceId/tasks/$taskId/full' })
@@ -200,7 +200,7 @@ const railGroup =
   'lg:sticky lg:col-start-2 lg:row-span-3 lg:row-start-1 lg:-mx-6 lg:-mb-6 lg:min-w-0 lg:self-start lg:data-capped:scroll-py-2 lg:data-capped:overflow-y-auto lg:data-capped:[scrollbar-width:thin]'
 
 // Mount each section once. The plan follows dependencies and precedes context
-// at every width (DEC-259).
+// at every width.
 function FullBody({
   item,
   headingRef,
