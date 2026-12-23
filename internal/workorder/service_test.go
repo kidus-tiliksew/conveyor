@@ -1177,7 +1177,8 @@ func TestWorkOrderArtifactContextTraversesLineageAndKeepsAuthorizationOrderScope
 	}
 	if len(workOrderContext.ServedRequirements) != 1 || workOrderContext.ServedRequirements[0].ID != requirement.ID ||
 		!strings.Contains(workOrderContext.RolePrompt, "REQ-1: Sibling outcomes inform later work") ||
-		!strings.Contains(workOrderContext.RolePrompt, "cite the applicable stable REQ-n IDs") {
+		!strings.Contains(workOrderContext.RolePrompt, "in the pull request description") ||
+		strings.Contains(workOrderContext.RolePrompt, "in code comments") {
 		t.Fatalf("served requirement contract=%+v role=%s", workOrderContext.ServedRequirements, workOrderContext.RolePrompt)
 	}
 	reasons := map[string]bool{}

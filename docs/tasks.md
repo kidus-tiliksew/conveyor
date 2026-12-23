@@ -405,8 +405,9 @@ layers:
   supplied at recovery.
 - Served requirements: the REQ and AC statements of every confirmed
   requirement attached to the task, with the citation contract that tells
-  implementation to cite IDs in code comments and tells review to classify
-  its citations.
+  implementation to name the served statements in the pull request
+  description and to keep IDs out of code comments, and tells review to
+  classify its citations.
 - The governance lists: every governing System Design by ID, title, and
   version (pinned versions where an attachment holds one and, for a review or
   verify order, the versions pinned at its claim), attached documents first,
