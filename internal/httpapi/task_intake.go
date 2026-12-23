@@ -83,6 +83,13 @@ func (s *Server) createTaskRecordWithOptions(ctx context.Context, req createTask
 	req.Repo = strings.TrimSpace(req.Repo)
 	req.BaseBranch = strings.TrimSpace(req.BaseBranch)
 	req.Source = strings.TrimSpace(req.Source)
+	// Only issue intake records a GitHub issue source, and it does not use this
+	// path. The refusal precedes the idempotency lookup, so a retry of a task
+	// stored with such a source is refused too and the task stays as it is
+	// (req-intake-and-triage REQ-4; component-task-lifecycle).
+	if core.TaskSourceNamesIssue(req.Source) {
+		return taskCreateResult{}, &taskCreateError{Status: http.StatusBadRequest, Code: "invalid_source", Message: "Only GitHub issue intake can set source to a GitHub issue."}
+	}
 	req.CrateID = strings.TrimSpace(req.CrateID)
 	for index := range req.DependsOn {
 		req.DependsOn[index] = strings.TrimSpace(req.DependsOn[index])

@@ -821,9 +821,18 @@ test('distinguishes refusals, unanswered requests and unreadable success', async
     status,
     json: { error, message: `server sentence for ${error}`, ...extra },
   })
-  const validation = (field: string, message = 'server field text'): Reply =>
-    refusal(422, 'validation_failed', { fields: [{ field, message }] })
-  const rows: Array<{ name: string; act: Act; reply: Reply; field?: RegExp; message?: RegExp; refetch?: boolean }> = [
+  const validation = (field: string, entry: { message?: string; code?: string } = {}): Reply =>
+    refusal(422, 'validation_failed', { fields: [{ field, message: 'server field text', ...entry }] })
+  const signingKeyMessage = 'webhook signing encryption is not configured'
+  const rows: Array<{
+    name: string
+    act: Act
+    reply: Reply
+    field?: RegExp
+    message?: RegExp
+    absent?: string
+    refetch?: boolean
+  }> = [
     {
       name: '409 name_conflict',
       act: 'create',
@@ -847,14 +856,30 @@ test('distinguishes refusals, unanswered requests and unreadable success', async
     {
       name: '422 missing signing key on create',
       act: 'create',
-      reply: validation('webhook_url', 'webhook signing encryption is not configured'),
+      reply: validation('webhook_url', { code: 'signing_key_unavailable' }),
       field: /webhook signing is not set up/,
+      absent: 'Use an HTTPS address of at most',
     },
     {
       name: '422 missing signing key on rotation',
       act: 'rotate-webhook',
-      reply: validation('webhook_secret', 'webhook signing encryption is not configured'),
+      reply: validation('webhook_secret', { code: 'signing_key_unavailable' }),
       message: /webhook signing is not set up\. Nothing changed\./,
+      absent: 'Conveyor refused the request',
+    },
+    {
+      name: '422 signing key sentence with no code on create',
+      act: 'create',
+      reply: validation('webhook_url', { message: signingKeyMessage }),
+      field: /Use an HTTPS address of at most/,
+      absent: 'webhook signing is not set up',
+    },
+    {
+      name: '422 signing key sentence with no code on rotation',
+      act: 'rotate-webhook',
+      reply: validation('webhook_secret', { message: signingKeyMessage }),
+      message: /Conveyor refused the request/,
+      absent: 'webhook signing is not set up',
     },
     {
       name: '422 rotation with no address',
@@ -947,6 +972,15 @@ test('distinguishes refusals, unanswered requests and unreadable success', async
     await send(entry.act, dialog)
     if (entry.field) await expect(dialog.locator('[data-field-error]'), entry.name).toHaveText(entry.field)
     if (entry.message) await expect(dialog.locator('[data-dialog-failure]'), entry.name).toHaveText(entry.message)
+    if (entry.absent) {
+      // toHaveText also matches hidden text, so the explanation must be
+      // visible before the other one counts as absent.
+      await expect(
+        dialog.locator(entry.field ? '[data-field-error]' : '[data-dialog-failure]'),
+        entry.name,
+      ).toBeVisible()
+      await expect(dialog, entry.name).not.toContainText(entry.absent)
+    }
     await expect(dialog, entry.name).not.toContainText('server sentence')
     await expect(dialog, entry.name).not.toContainText('server field text')
     if (entry.act === 'create' || entry.act === 'edit')
@@ -1612,8 +1646,14 @@ test.describe('visual check', () => {
               status: 422,
               json: {
                 error: 'validation_failed',
-                message: 'x',
-                fields: [{ field: 'webhook_url', message: 'webhook signing encryption is not configured' }],
+                message: 'A request field is not valid.',
+                fields: [
+                  {
+                    field: 'webhook_url',
+                    message: 'webhook signing encryption is not configured',
+                    code: 'signing_key_unavailable',
+                  },
+                ],
               },
             }
           : undefined
@@ -1621,6 +1661,7 @@ test.describe('visual check', () => {
       await page.getByLabel('Webhook address').fill('https://hooks.example.test/new')
       await page.getByRole('form').getByRole('button', { name: 'Add connection' }).click()
       await expect(page.locator('[data-field-error]')).toBeVisible()
+      await expect(page.locator('[data-field-error]')).toHaveText(/webhook signing is not set up/)
       await page.locator('[data-field-error]').scrollIntoViewIfNeeded()
       await capture(page, 'create-refusal', width, height)
       server.reply = undefined

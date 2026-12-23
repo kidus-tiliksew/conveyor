@@ -2,9 +2,11 @@ package httpapi
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -417,5 +419,173 @@ func TestTaskIntakeExactKeyAndKeyConflictMarker(t *testing.T) {
 	}
 	if task, found, err := st.GetTaskByIntakeKey(ctx, "key"); err != nil || !found || task.ID != trimmed.Task.ID {
 		t.Fatalf("own lookup = %+v found=%v err=%v", task, found, err)
+	}
+}
+
+// issueSourceCase is one caller source: stored is what a filed task records,
+// and is empty when intake refuses the source.
+type issueSourceCase struct {
+	source string
+	stored string
+}
+
+var issueSourceCases = []issueSourceCase{
+	{"github:org/api#7", ""},
+	{"GitHub:Org/Api#7", ""},
+	{" github:org/api#7 ", ""},
+	{"https://github.com/org/api/issues/7", ""},
+	{"https://github.com/org/api/ISSUES/7", ""},
+	{"//github.com/org/api/issues/7", ""},
+	{"http://GITHUB.com/org/api/issues/7", ""},
+	{"github:release", "github:release"},
+	{"github:org/api#0", "github:org/api#0"},
+	{"github:org/api#x", "github:org/api#x"},
+	{"https://github.com/org/api/pull/7", "https://github.com/org/api/pull/7"},
+	{"https://example.com/org/api/issues/7", "https://example.com/org/api/issues/7"},
+	{"mcp:issue-7", "mcp:issue-7"},
+	{"cli", "cli"},
+	{"github:org/api#+7", ""},
+	{"github:org/api#007", ""},
+	{"github:release#7", "github:release#7"},
+	{"github:/api#7", "github:/api#7"},
+	{"github:org/#7", "github:org/#7"},
+	{"github:org/api/extra#7", "github:org/api/extra#7"},
+	{"custom://github.com/org/api/issues/7", ""},
+	{"github:other/api#7", ""},
+	{"https://github.com/other/api/issues/7", ""},
+	// Surrounding space goes, and the letter case of a label stays.
+	{"  GitHub:Release ", "GitHub:Release"},
+}
+
+const issueSourceRefusal = "Only GitHub issue intake can set source to a GitHub issue."
+
+// intakeRecord is every task of the workspace with its complete event list.
+type intakeRecord struct {
+	tasks  []core.Task
+	events map[string][]core.Event
+}
+
+func (f *sessionIntakeFixture) record(t *testing.T) intakeRecord {
+	t.Helper()
+	ctx := store.WithWorkspace(t.Context(), "alpha")
+	tasks, err := f.store.ListTasks(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := intakeRecord{tasks: tasks, events: map[string][]core.Event{}}
+	for _, task := range tasks {
+		if record.events[task.ID], err = f.store.ListEvents(ctx, task.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return record
+}
+
+// requireNothingRecorded asserts a refused request left every task and every
+// event as they were.
+func (f *sessionIntakeFixture) requireNothingRecorded(t *testing.T, before intakeRecord) {
+	t.Helper()
+	if after := f.record(t); !reflect.DeepEqual(after, before) {
+		t.Fatalf("a refused request changed the record:\n got %+v\nwant %+v", after, before)
+	}
+}
+
+// requireOneNewTask asserts exactly one new task with the stored source and one
+// task.created event, and no change to the tasks before it.
+func (f *sessionIntakeFixture) requireOneNewTask(t *testing.T, before intakeRecord, taskID, source string) {
+	t.Helper()
+	after := f.record(t)
+	if len(after.tasks) != len(before.tasks)+1 {
+		t.Fatalf("tasks=%d, want %d", len(after.tasks), len(before.tasks)+1)
+	}
+	if _, existed := before.events[taskID]; existed || taskID == "" {
+		t.Fatalf("task %q is not new", taskID)
+	}
+	for id, events := range before.events {
+		if !reflect.DeepEqual(after.events[id], events) {
+			t.Fatalf("filing changed the events of task %s", id)
+		}
+	}
+	stored, err := f.store.GetTask(store.WithWorkspace(t.Context(), "alpha"), taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Source != source {
+		t.Fatalf("stored source=%q, want %q", stored.Source, source)
+	}
+	if created := f.createdEvents(t, taskID); len(created) != 1 {
+		t.Fatalf("task.created events=%d, want 1", len(created))
+	}
+}
+
+// TestRESTIssueSource files each source through both REST routes. Only issue
+// intake records a GitHub issue source, and the refusal names the field
+// (req-intake-and-triage REQ-4; component-task-lifecycle).
+func TestRESTIssueSource(t *testing.T) {
+	token := humanIntakeToken(core.WorkspaceRoleMaintainer)
+	for _, route := range []struct {
+		name string
+		post func(*sessionIntakeFixture, *testing.T, map[string]any) restIntakeResult
+	}{
+		{"json", func(f *sessionIntakeFixture, t *testing.T, fields map[string]any) restIntakeResult {
+			return f.postTaskJSON(t, token, fields)
+		}},
+		{"multipart", func(f *sessionIntakeFixture, t *testing.T, fields map[string]any) restIntakeResult {
+			return f.postTaskMultipart(t, token, fields, "")
+		}},
+	} {
+		file := func(t *testing.T, f *sessionIntakeFixture, repo string, source any) restIntakeResult {
+			t.Helper()
+			fields := map[string]any{"body": "Filed work", "repo": repo}
+			if source != nil {
+				fields["source"] = source
+			}
+			return route.post(f, t, fields)
+		}
+		accept := func(t *testing.T, f *sessionIntakeFixture, repo string, source any, stored string) {
+			t.Helper()
+			before := f.record(t)
+			result := file(t, f, repo, source)
+			if result.status != http.StatusCreated || result.task.Source != stored {
+				t.Fatalf("status=%d body=%s, want 201 with source %q", result.status, result.body, stored)
+			}
+			f.requireOneNewTask(t, before, result.task.ID, stored)
+		}
+		refuse := func(t *testing.T, repo, source string) {
+			t.Helper()
+			f := newSessionIntakeFixture(t)
+			accept(t, f, repo, nil, "api")
+			before := f.record(t)
+			result := file(t, f, repo, source)
+			var payload struct{ Error, Message string }
+			if result.status != http.StatusBadRequest {
+				t.Fatalf("status=%d body=%s, want 400 invalid_source", result.status, result.body)
+			}
+			if err := json.Unmarshal([]byte(result.body), &payload); err != nil {
+				t.Fatal(err)
+			}
+			if payload.Error != "invalid_source" || payload.Message != issueSourceRefusal {
+				t.Fatalf("body=%s, want invalid_source with %q", result.body, issueSourceRefusal)
+			}
+			f.requireNothingRecorded(t, before)
+			accept(t, f, repo, " mcp:issue-7 ", "mcp:issue-7")
+		}
+		for _, tc := range issueSourceCases {
+			t.Run(route.name+" "+tc.source, func(t *testing.T) {
+				if tc.stored == "" {
+					refuse(t, "api", tc.source)
+					return
+				}
+				accept(t, newSessionIntakeFixture(t), "api", tc.source, tc.stored)
+			})
+		}
+		t.Run(route.name+" another task repository", func(t *testing.T) {
+			refuse(t, "ui", "github:org/api#7")
+		})
+		t.Run(route.name+" default source", func(t *testing.T) {
+			for _, blank := range []any{nil, "", "  "} {
+				accept(t, newSessionIntakeFixture(t), "api", blank, "api")
+			}
+		})
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/chi/v5/middleware"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/workorder"
@@ -194,6 +195,23 @@ func assigneeClaimCaller(ctx context.Context) claimCaller {
 	return claimCaller{}
 }
 
+// recoveryOrderTaskID is the task of the order that a refused recovery request
+// addresses. It reads the order in the request's workspace, as the recovery
+// itself does. A missing order, an order of another workspace, and a failed
+// read all give an empty ID, so the refusal is the same for each
+// (req-refusal-next-step AC-1.6; component-http-api rule 7). Only the server
+// log states a failed read, redacted (component-http-api rule 9).
+func (s *Server) recoveryOrderTaskID(r *http.Request) string {
+	order, err := s.WorkOrders.Store.GetWorkOrder(r.Context(), chi.URLParam(r, "id"))
+	if err != nil {
+		if !errors.Is(err, store.ErrNotFound) {
+			log.Printf("httpapi: store failure: request_id=%q method=%s path=%q error=%q", middleware.GetReqID(r.Context()), r.Method, r.URL.Path, redactedErrorLogText(err))
+		}
+		return ""
+	}
+	return order.TaskID
+}
+
 func (s *Server) recoverWorkOrder(w http.ResponseWriter, r *http.Request) {
 	if s.WorkOrders == nil {
 		http.Error(w, "work-order service unavailable", http.StatusServiceUnavailable)
@@ -213,12 +231,12 @@ func (s *Server) recoverWorkOrder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		writeActionRefusal(w, http.StatusBadRequest, recoveryInvalidRequest(err))
+		writeActionRefusal(w, http.StatusBadRequest, recoveryInvalidRequest(err, s.recoveryOrderTaskID(r)))
 		return
 	}
 	if len(strings.TrimSpace(string(raw))) > 0 {
 		if err := core.DecodeVerificationRequest(raw, &request); err != nil {
-			writeActionRefusal(w, http.StatusBadRequest, recoveryInvalidRequest(err))
+			writeActionRefusal(w, http.StatusBadRequest, recoveryInvalidRequest(err, s.recoveryOrderTaskID(r)))
 			return
 		}
 	}
@@ -226,7 +244,7 @@ func (s *Server) recoverWorkOrder(w http.ResponseWriter, r *http.Request) {
 		request.RequestID = r.Header.Get("X-Idempotency-Key")
 	}
 	if _, err := core.NormalizeWorkOrderOperatorDirection(request.Direction); err != nil {
-		writeActionRefusal(w, http.StatusBadRequest, recoveryInvalidDirection(err))
+		writeActionRefusal(w, http.StatusBadRequest, recoveryInvalidDirection(err, s.recoveryOrderTaskID(r)))
 		return
 	}
 	r, releaseRouting := s.holdRouting(r)

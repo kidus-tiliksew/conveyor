@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
@@ -828,6 +829,193 @@ func TestMCPSessionTaskCreationGrantsNoAdditionalCapabilities(t *testing.T) {
 	persisted, err := f.store.GetTask(store.WithWorkspace(t.Context(), "alpha"), taskID)
 	if err != nil || persisted.Assignee != nil || persisted.SpecApproval || persisted.MergeApproval || persisted.State != core.TaskQueued || persisted.NextStage != core.StageTriage {
 		t.Fatalf("persisted=%+v err=%v", persisted, err)
+	}
+}
+
+// rawToolCall is the undecoded answer of one tools/call request.
+type rawToolCall struct {
+	rpcError json.RawMessage
+	isError  bool
+	text     string
+	created  bool
+	task     core.Task
+}
+
+// callMCPRaw posts one create_task call through the full /mcp handler and keeps
+// a protocol error apart from an in-band tool error.
+func (f *sessionIntakeFixture) callMCPRaw(t *testing.T, args map[string]any) rawToolCall {
+	t.Helper()
+	payload, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": "create_task", "arguments": args}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(payload))
+	request.Header.Set("Authorization", "Bearer "+humanIntakeToken(core.WorkspaceRoleMaintainer))
+	response := httptest.NewRecorder()
+	f.handler.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+	var envelope struct {
+		Error  json.RawMessage `json:"error"`
+		Result struct {
+			IsError bool `json:"isError"`
+			Content []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &envelope); err != nil {
+		t.Fatal(err)
+	}
+	call := rawToolCall{rpcError: envelope.Error, isError: envelope.Result.IsError}
+	if len(envelope.Result.Content) == 1 && envelope.Result.Content[0].Type == "text" {
+		call.text = envelope.Result.Content[0].Text
+	}
+	if !call.isError && len(call.rpcError) == 0 {
+		var result struct {
+			Task    core.Task `json:"task"`
+			Created bool      `json:"created"`
+		}
+		if err := json.Unmarshal([]byte(call.text), &result); err != nil {
+			t.Fatal(err)
+		}
+		call.task, call.created = result.Task, result.Created
+	}
+	return call
+}
+
+// requireToolRefusal asserts an in-band tool error with exactly this text.
+func requireToolRefusal(t *testing.T, call rawToolCall, text string) {
+	t.Helper()
+	if len(call.rpcError) != 0 || !call.isError || call.text != text {
+		t.Fatalf("rpc error=%s isError=%t text=%q, want a tool error with %q", call.rpcError, call.isError, call.text, text)
+	}
+}
+
+// acceptMCP files one task through the agent connection and asserts it is the
+// one new task with the stored source.
+func (f *sessionIntakeFixture) acceptMCP(t *testing.T, args map[string]any, stored string) {
+	t.Helper()
+	before := f.record(t)
+	call := f.callMCPRaw(t, args)
+	if len(call.rpcError) != 0 || call.isError || !call.created || call.task.Source != stored {
+		t.Fatalf("rpc error=%s isError=%t text=%q, want a new task with source %q", call.rpcError, call.isError, call.text, stored)
+	}
+	f.requireOneNewTask(t, before, call.task.ID, stored)
+}
+
+// TestMCPIssueSource files each source through create_task. The refusal is the
+// in-band tool error of every intake refusal and names the field
+// (req-intake-and-triage REQ-1, REQ-4; component-task-lifecycle).
+func TestMCPIssueSource(t *testing.T) {
+	refuse := func(t *testing.T, repo, source string) {
+		t.Helper()
+		f := newSessionIntakeFixture(t)
+		f.acceptMCP(t, intakeArgs("first", map[string]any{"repo": repo}), "mcp")
+		before := f.record(t)
+		requireToolRefusal(t, f.callMCPRaw(t, intakeArgs("key", map[string]any{"repo": repo, "source": source})), "invalid_source: "+issueSourceRefusal)
+		f.requireNothingRecorded(t, before)
+		f.acceptMCP(t, intakeArgs("key", map[string]any{"repo": repo, "source": " mcp:issue-7 "}), "mcp:issue-7")
+	}
+	for _, tc := range issueSourceCases {
+		t.Run(tc.source, func(t *testing.T) {
+			if tc.stored == "" {
+				refuse(t, "api", tc.source)
+				return
+			}
+			newSessionIntakeFixture(t).acceptMCP(t, intakeArgs("key", map[string]any{"source": tc.source}), tc.stored)
+		})
+	}
+	t.Run("another task repository", func(t *testing.T) { refuse(t, "ui", "github:org/api#7") })
+	t.Run("default source", func(t *testing.T) {
+		newSessionIntakeFixture(t).acceptMCP(t, intakeArgs("omitted", nil), "mcp")
+		newSessionIntakeFixture(t).acceptMCP(t, intakeArgs("empty", map[string]any{"source": ""}), "mcp")
+		newSessionIntakeFixture(t).acceptMCP(t, intakeArgs("blank", map[string]any{"source": "  "}), "mcp")
+	})
+}
+
+// intakeKeyReads counts the idempotency lookups of a store.
+type intakeKeyReads struct {
+	store.Store
+	reads atomic.Int32
+}
+
+func (s *intakeKeyReads) GetTaskByIntakeKey(ctx context.Context, key string) (core.Task, bool, error) {
+	s.reads.Add(1)
+	return s.Store.GetTaskByIntakeKey(ctx, key)
+}
+
+// TestMCPOldIssueSourceRetry repeats the request of a task that was stored with
+// an issue source before callers were refused one. The refusal reads no
+// idempotency key, and the stored task stays as it is (req-intake-and-triage
+// REQ-4; component-task-lifecycle). An equal task with an accepted source
+// replays, so the seed and the counter both work.
+func TestMCPOldIssueSourceRetry(t *testing.T) {
+	f := newSessionIntakeFixture(t)
+	counting := &intakeKeyReads{Store: f.store}
+	f.server.Store = counting
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.Actor{ID: store.UserActorID(intakeOwner(core.WorkspaceRoleMaintainer)), Role: core.ActorUser}), "alpha")
+	seed := func(id, key, source string) map[string]any {
+		args := intakeArgs(key, map[string]any{"source": source})
+		if err := f.store.CreateTask(ctx, core.Task{
+			ID: id, Workspace: "alpha", Source: source, Title: "Stored task", Body: args["body"].(string), Repo: "api", BaseBranch: "main",
+			Branch: "conveyor/" + id, State: core.TaskQueued, NextStage: core.StageTriage, IntakeKey: key, CreatedAt: time.Now().UTC(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return args
+	}
+	oldArgs := seed("old-issue", "old-key", "github:org/api#7")
+	validArgs := seed("old-label", "valid-key", "cli")
+	before := f.record(t)
+
+	replay := f.callMCPRaw(t, validArgs)
+	if len(replay.rpcError) != 0 || replay.isError || replay.created || replay.task.ID != "old-label" {
+		t.Fatalf("valid replay: rpc error=%s isError=%t text=%q, want the stored task", replay.rpcError, replay.isError, replay.text)
+	}
+	if reads := counting.reads.Load(); reads != 1 {
+		t.Fatalf("valid replay made %d key reads, want 1", reads)
+	}
+
+	counting.reads.Store(0)
+	refused := f.callMCPRaw(t, oldArgs)
+	reads := counting.reads.Load()
+	requireToolRefusal(t, refused, "invalid_source: "+issueSourceRefusal)
+	if reads != 0 {
+		t.Fatalf("the refusal made %d key reads, want 0", reads)
+	}
+	f.requireNothingRecorded(t, before)
+	stored, found, err := f.store.GetTaskByIntakeKey(ctx, "old-key")
+	if err != nil || !found || stored.ID != "old-issue" || stored.Source != "github:org/api#7" {
+		t.Fatalf("stored task=%+v found=%t err=%v", stored, found, err)
+	}
+}
+
+// TestMCPRetiredMode refuses mode with the message REST answers, whatever its
+// value or letter case (req-intake-and-triage REQ-1; component-task-lifecycle).
+func TestMCPRetiredMode(t *testing.T) {
+	const message = "mode is retired and must not be supplied"
+	for _, name := range []string{"mode", "Mode", "MODE"} {
+		for _, value := range []any{"auto", "manual", nil} {
+			t.Run(fmt.Sprintf("%s %v", name, value), func(t *testing.T) {
+				args := intakeArgs("key", map[string]any{name: value})
+				if err := createTaskPolicyArgError(args); err == nil || err.Status != http.StatusBadRequest || err.Code != "" || err.Message != message {
+					t.Fatalf("policy error=%+v, want status 400 with %q", err, message)
+				}
+				f := newSessionIntakeFixture(t)
+				f.acceptMCP(t, intakeArgs("first", nil), "mcp")
+				before := f.record(t)
+				requireToolRefusal(t, f.callMCPRaw(t, args), message)
+				f.requireNothingRecorded(t, before)
+				delete(args, name)
+				if err := createTaskPolicyArgError(args); err != nil {
+					t.Fatalf("policy error without mode=%+v", err)
+				}
+				f.acceptMCP(t, args, "mcp")
+			})
+		}
 	}
 }
 
