@@ -151,6 +151,7 @@ const taskMapTestEvent = "TASK-MAP-HANDLER-EVENT-SENTINEL"
 // action, and the map's own words: each hidden dependency's label and the
 // status and legend labels (DEC-276).
 func TestTaskMapEnvelopeScopesAndFilters(t *testing.T) {
+	t.Run("history", testTaskMapHistory)
 	ctx := store.WithActor(t.Context(), store.SystemActor())
 	st := store.NewMemory()
 	f := seedTaskMap(t, ctx, st, "demo")
@@ -311,8 +312,6 @@ func TestTaskMapEnvelopeScopesAndFilters(t *testing.T) {
 		t.Fatalf("the hidden task stores no sentinel: body=%q events=%d", stored.Body, len(events))
 	}
 
-	t.Run("history", testTaskMapHistory)
-
 	for _, query := range []string{"&include_finished=maybe", "&include_finished=", "&state=unknown"} {
 		if response := call(query); response.Code != http.StatusBadRequest {
 			t.Fatalf("%s status=%d body=%s", query, response.Code, response.Body.String())
@@ -384,6 +383,12 @@ func testTaskMapHistory(t *testing.T) {
 		if err := json.Unmarshal(response.Body.Bytes(), &decoded); err != nil {
 			t.Fatal(err)
 		}
+		for i := 1; i < len(decoded.Tasks); i++ {
+			previous, current := decoded.Tasks[i-1], decoded.Tasks[i]
+			if previous.LastEventAt.Before(current.LastEventAt) || (previous.LastEventAt.Equal(current.LastEventAt) && previous.ID > current.ID) {
+				t.Fatalf("%s order %s@%s before %s@%s", query, previous.ID, previous.LastEventAt, current.ID, current.LastEventAt)
+			}
+		}
 		return decoded, response.Body.String()
 	}
 	finishedIDs := func(got taskMapWire) []string {
@@ -408,8 +413,11 @@ func testTaskMapHistory(t *testing.T) {
 		if ids := finishedIDs(got); !slices.Equal(ids, numbered(shown)) {
 			t.Fatalf("%s: finished tasks=%v want the %d newest", name, ids, shown)
 		}
-		if got.FinishedTaskCount == nil || got.FinishedTasksOmitted == nil || *got.FinishedTaskCount != count || *got.FinishedTasksOmitted != omitted {
-			t.Fatalf("%s: finished_task_count=%v finished_tasks_omitted=%v want %d and %t", name, got.FinishedTaskCount, got.FinishedTasksOmitted, count, omitted)
+		if got.FinishedTaskCount == nil || got.FinishedTasksOmitted == nil {
+			t.Fatalf("%s: the answer lacks a finished field", name)
+		}
+		if *got.FinishedTaskCount != count || *got.FinishedTasksOmitted != omitted {
+			t.Fatalf("%s: finished_task_count=%d finished_tasks_omitted=%t want %d and %t", name, *got.FinishedTaskCount, *got.FinishedTasksOmitted, count, omitted)
 		}
 	}
 
@@ -444,7 +452,7 @@ func testTaskMapHistory(t *testing.T) {
 	for _, query := range []string{"", "&include_finished=false"} {
 		off, _ := read(many, query)
 		if len(off.Tasks) != 2 || off.FinishedTaskCount != nil || off.FinishedTasksOmitted != nil {
-			t.Fatalf("%q: tasks=%d finished_task_count=%v finished_tasks_omitted=%v", query, len(off.Tasks), off.FinishedTaskCount, off.FinishedTasksOmitted)
+			t.Fatalf("%q: tasks=%d want the 2 open ones and no finished field", query, len(off.Tasks))
 		}
 	}
 }

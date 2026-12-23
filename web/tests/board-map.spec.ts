@@ -1365,7 +1365,7 @@ test('Finished reports omitted tasks and keeps their labels', async ({ page }) =
   })
 
   await test.step('the note stays inside the toolbar at both widths, and the view switch stays on screen', async () => {
-    for (const width of [1440, 375]) {
+    for (const width of [375, 1440]) {
       await page.setViewportSize({ width, height: 900 })
       await expect(note).toHaveText(omitted(101, 340))
       const toolbar = await page.getByTestId('board-toolbar').boundingBox()
@@ -1392,7 +1392,6 @@ test('Finished reports omitted tasks and keeps their labels', async ({ page }) =
         await page.screenshot({ path: `${process.env.CONVEYOR_SCREENSHOT_DIR}/finished-note-${width}.png` })
       }
     }
-    await page.setViewportSize({ width: 1440, height: 900 })
   })
 
   await test.step('a refresh of the same map keeps the note while it runs and when it fails', async () => {

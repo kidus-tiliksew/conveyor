@@ -626,10 +626,7 @@ func TestSingleStoreMapFinishedReadsIntegration(t *testing.T) {
 	list := func(finished bool) []storetest.TaskMapStatement {
 		t.Helper()
 		return observe(func() error {
-			got, err := recorded.ListTaskMap(ctx, store.TaskMapQuery{Repositories: []string{storetest.TaskMapReadRepo}, IncludeFinished: finished})
-			if err == nil && finished && (got.FinishedTaskCount != 103 || !got.FinishedTasksOmitted) {
-				err = fmt.Errorf("finished count=%d omitted=%t", got.FinishedTaskCount, got.FinishedTasksOmitted)
-			}
+			_, err := recorded.ListTaskMap(ctx, store.TaskMapQuery{Repositories: []string{storetest.TaskMapReadRepo}, IncludeFinished: finished})
 			return err
 		})
 	}

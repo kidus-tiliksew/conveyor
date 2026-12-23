@@ -112,11 +112,12 @@ func parseTaskMapQuery(values url.Values) (store.TaskMapQuery, error) {
 // (req-board-map AC-1.2, AC-1.3, AC-1.7, AC-2.1-AC-2.4, AC-3.1, AC-3.4;
 // component-http-api). The store answers the nodes, edges, served
 // requirements, open set, and aggregates in a fixed number of set-based
-// queries, one more when finished tasks are included; markers, blockers, and the shared next-action projection add a
-// fixed number more, independent of task count. The next action is
-// nextaction.CompactFrom over store.ReadNextActions, the projection every
-// other surface states (DEC-61). The response is never paginated: open tasks
-// are all returned, and the store bounds the finished ones it adds.
+// queries, one more when finished tasks are included; markers, blockers, and
+// the shared next-action projection add a fixed number more, independent of
+// task count. The next action is nextaction.CompactFrom over
+// store.ReadNextActions, the projection every other surface states (DEC-270).
+// The response is never paginated: it returns every open task, and the store
+// bounds the finished ones it adds.
 func (s *Server) getTaskMap(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	query, err := parseTaskMapQuery(r.URL.Query())

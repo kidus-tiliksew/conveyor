@@ -1491,8 +1491,8 @@ func runTaskMapBoundOverlap(t *testing.T, b *taskMapBound) {
 	}
 	b.applyRanks(t)
 	got, finished := b.read(t, true)
-	if len(finished) != store.DefaultHistoryPageLimit {
-		t.Fatalf("finished nodes=%d want %d", len(finished), store.DefaultHistoryPageLimit)
+	if len(finished) != 100 {
+		t.Fatalf("finished nodes=%d want 100", len(finished))
 	}
 	want := append(slices.Clone(recent), needed)
 	b.wantFinished(t, got, finished, want, 103)
