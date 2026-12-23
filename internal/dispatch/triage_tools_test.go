@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/corpus"
 	"github.com/kidus-tiliksew/conveyor/internal/inprocess"
 	"github.com/kidus-tiliksew/conveyor/internal/pipeline"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
@@ -165,3 +167,210 @@ func nativeMessageResult(output string) inprocess.Result {
 }
 
 func inprocessInput(prompt string) inprocess.Input { return inprocess.Input{Prompt: prompt} }
+
+func triageReadProofRequirementRead(id string) inprocess.DocumentRead {
+	return inprocess.DocumentRead{Kind: store.TaskContextKindRequirement, ID: id}
+}
+
+// component-triage rule 10: a body the model received counts once, and a list
+// result counts for none of the documents it names.
+func TestTriageReadProofDelivery(t *testing.T) {
+	p := newTriageReadProof(t, nil,
+		triageReadProofCalls(inprocess.FunctionCall{CallID: "list", Name: "list_requirements", ArgumentsJSON: "{}"}),
+		triageReadProofCalls(triageReadProofCall("first", "read_requirement", "req-b"), triageReadProofCall("again", "read_requirement", " req-b "), triageReadProofCall("design", "read_system_design", "req-b")),
+		nativeMessageResult("final"),
+	)
+	p.requirement(t, "req-a")
+	p.requirement(t, "req-b")
+	p.design(t, "req-b")
+	result, err := p.d.runTriageLoop(p.ctx, "model", inprocessInput("triage"))
+	if err != nil || len(p.agent.inputs) != 3 {
+		t.Fatalf("model calls=%d err=%v", len(p.agent.inputs), err)
+	}
+	if list := triageReadProofOutputs(p.agent.inputs[1])["list"]; !strings.Contains(list, `"id":"req-a"`) || !strings.Contains(list, `"id":"req-b"`) {
+		t.Fatalf("list result=%s, want both requirements", list)
+	}
+	outputs := triageReadProofOutputs(p.agent.inputs[2])
+	for _, call := range []string{"first", "again", "design"} {
+		if !strings.Contains(outputs[call], "Body of req-b.") {
+			t.Fatalf("%s result=%s, want the body", call, outputs[call])
+		}
+	}
+	want := []inprocess.DocumentRead{triageReadProofRequirementRead("req-b"), {Kind: store.TaskContextKindSystemDesign, ID: "req-b"}}
+	if !reflect.DeepEqual(result.DocumentReads, want) || result.ToolCallsExecuted != 4 || result.NeutralVerdict {
+		t.Fatalf("reads=%v calls=%d neutral=%t, want %v from 4 calls", result.DocumentReads, result.ToolCallsExecuted, result.NeutralVerdict, want)
+	}
+}
+
+// sizedTriageReadProofContent returns a body whose read result encodes to size
+// bytes, for a requirement that addRequirement stores under id.
+func sizedTriageReadProofContent(t *testing.T, id string, size int) string {
+	t.Helper()
+	const content = "Oversized body. x"
+	probe := newTriageReadProof(t, nil)
+	probe.addRequirement(t, "test", id, content, false)
+	output, err := corpus.Executor{Store: probe.st}.Execute(probe.ctx, corpus.ReadRequirement, string(core.JSONPayload(map[string]string{"requirement_id": id})))
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return content + strings.Repeat("x", size-len(encoded))
+}
+
+// component-triage rule 10: a read that fails, or whose body a byte limit
+// replaced, is no evidence. Each case reads a sibling beside the target, so
+// the same turn also shows a read that does count.
+func TestTriageReadProofRejected(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		size       int
+		taskBody   int
+		fail       bool
+		delivered  string
+		wrapperCut bool
+	}{
+		{name: "failed read", size: 2 << 10, fail: true, delivered: errTriageReadProof.Error()},
+		{name: "body over the result limit", size: maxTriageToolResultBytes + 1, delivered: "corpus result exceeds the byte budget"},
+		{name: "wrapper alone over the result limit", size: maxTriageToolResultBytes, delivered: "corpus result exceeds the byte budget", wrapperCut: true},
+		{name: "continuation allowance", size: 60 << 10, taskBody: 440 << 10, delivered: "body not supplied or read; finish with available evidence"},
+	} {
+		content := sizedTriageReadProofContent(t, "req-target", tc.size)
+		setup := func(t *testing.T, results ...inprocess.Result) *triageReadProof {
+			reads := triageReadProofCalls(triageReadProofCall("sibling", "read_system_design", "design-sibling"), triageReadProofCall("target", "read_requirement", "req-target"))
+			p := newTriageReadProof(t, func(task *core.Task) { task.Body += strings.Repeat(" b", tc.taskBody/2) }, append([]inprocess.Result{reads}, results...)...)
+			p.design(t, "design-sibling")
+			p.addRequirement(t, "test", "req-target", content, false)
+			if tc.fail {
+				p.st.failBodies["req-target"] = 1
+			}
+			p.dispatch(t)
+			outputs := triageReadProofOutputs(p.agent.inputs[1])
+			if !strings.Contains(outputs["sibling"], "Body of design-sibling.") {
+				t.Fatalf("sibling result=%s, want its body", outputs["sibling"])
+			}
+			target := outputs["target"]
+			if p.st.bodyReads["req-target"] == 0 || !strings.Contains(target, tc.delivered) || strings.Contains(target, "Oversized body.") || strings.Contains(target, `"id":"target"`) == tc.wrapperCut {
+				t.Fatalf("target reads=%d result=%.300s, want the refusal %q", p.st.bodyReads["req-target"], target, tc.delivered)
+			}
+			return p
+		}
+		record := triageReadProofRecord{
+			Class: "feature", RequirementProposals: triageReadProofProposals(), SystemDesignProposals: triageReadProofProposals("design-sibling"),
+			ReadDocumentIDs: []string{"design-sibling"}, PromptRequirementIDs: []string{}, Dropped: []string{"req-target"}, ToolCalls: 2,
+		}
+		t.Run(tc.name+", proposed", func(t *testing.T) {
+			p := setup(t, triageReadProofVerdict(pipeline.Triage{Class: "feature", Summary: "Follow design-sibling.", RequirementProposals: triageReadProofProposals("req-target"), SystemDesignProposals: triageReadProofProposals("design-sibling")}))
+			p.requireCompleted(t, record, "system_design/design-sibling")
+		})
+		t.Run(tc.name+", cited", func(t *testing.T) {
+			p := setup(t,
+				triageReadProofVerdict(pipeline.Triage{Class: "bug", Summary: "Follow design-sibling and req-target.", SystemDesignProposals: triageReadProofProposals("design-sibling")}),
+				triageReadProofCalls(triageReadProofCall("sibling", "read_system_design", "design-sibling")),
+				triageReadProofVerdict(pipeline.Triage{Class: "feature", Summary: "Follow design-sibling.", SystemDesignProposals: triageReadProofProposals("design-sibling")}),
+			)
+			p.requireRefused(t, "req-target")
+			p.dispatch(t)
+			retried := record
+			retried.Dropped, retried.ToolCalls = []string{}, 1
+			p.requireCompleted(t, retried, "system_design/design-sibling")
+		})
+	}
+}
+
+// triageReadProofAgent is a sequenceAgent that can fail one request after it
+// arrives.
+type triageReadProofAgent struct {
+	*sequenceAgent
+	failAt int
+	fail   func(inprocess.Input) error
+}
+
+func (a *triageReadProofAgent) Run(ctx context.Context, model string, input inprocess.Input) (inprocess.Result, error) {
+	if a.fail != nil && len(a.inputs) == a.failAt {
+		a.inputs = append(a.inputs, input)
+		return inprocess.Result{}, a.fail(input)
+	}
+	return a.sequenceAgent.Run(ctx, model, input)
+}
+
+// component-triage rule 10: a read counts when the request that carries its
+// body succeeds. Every way out of the loop keeps the earlier deliveries and
+// drops a body that no successful request carried.
+func TestTriageReadProofPending(t *testing.T) {
+	seed := triageReadProofCalls(triageReadProofCall("seed", "read_requirement", "req-seed"))
+	target := triageReadProofCall("target", "read_requirement", "req-target")
+	list := func(id string) inprocess.Result { return nativeCallResult(id, "list_requirements", "{}", "") }
+	errProvider := errors.New("provider refused the request")
+	overPrepared := func(input inprocess.Input) error {
+		return input.CheckPreparedText(inprocess.Attachment{ID: "prepared"}, maxTriageInputBytes)
+	}
+	for _, tc := range []struct {
+		name        string
+		prompt      int
+		results     []inprocess.Result
+		failAt      int
+		fail        func(inprocess.Input) error
+		calls       int
+		targetReads int
+		wantErr     string
+		neutral     bool
+		want        []string
+	}{
+		{name: "first request too large", prompt: maxTriageInitialBytes + 1, results: []inprocess.Result{seed}, wantErr: "text/history budget exhausted"},
+		{name: "first request fails", results: []inprocess.Result{seed}, fail: func(inprocess.Input) error { return errProvider }, calls: 1, wantErr: errProvider.Error()},
+		{name: "final response", results: []inprocess.Result{seed, triageReadProofCalls(target), nativeMessageResult("final")}, calls: 3, targetReads: 1, want: []string{"req-seed", "req-target"}},
+		{name: "next request too large", results: []inprocess.Result{seed, triageReadProofCalls(target, inprocess.FunctionCall{CallID: strings.Repeat("h", maxTriageInputBytes), Name: "list_requirements", ArgumentsJSON: "{}"})}, calls: 2, targetReads: 1, neutral: true, want: []string{"req-seed"}},
+		{name: "prepared text too large", results: []inprocess.Result{seed, triageReadProofCalls(target)}, failAt: 2, fail: overPrepared, calls: 3, targetReads: 1, neutral: true, want: []string{"req-seed"}},
+		{name: "later request fails", results: []inprocess.Result{seed, triageReadProofCalls(target)}, failAt: 2, fail: func(inprocess.Input) error { return errProvider }, calls: 3, targetReads: 1, wantErr: errProvider.Error(), want: []string{"req-seed"}},
+		{name: "blank call ID", results: []inprocess.Result{seed, triageReadProofCalls(target, triageReadProofCall(" ", "read_requirement", "req-seed"))}, calls: 2, targetReads: 1, neutral: true, want: []string{"req-seed"}},
+		{name: "repeated call ID", results: []inprocess.Result{seed, triageReadProofCalls(target, target)}, calls: 2, targetReads: 1, neutral: true, want: []string{"req-seed"}},
+		{name: "last turn asks for a tool", results: []inprocess.Result{seed, list("1"), list("2"), triageReadProofCalls(triageReadProofCall("late", "read_requirement", "req-late")), triageReadProofCalls(target)}, calls: maxTriageIterations, neutral: true, want: []string{"req-seed", "req-late"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newTriageReadProof(t, nil, tc.results...)
+			for _, id := range []string{"req-seed", "req-target", "req-late"} {
+				p.requirement(t, id)
+			}
+			agent := &triageReadProofAgent{sequenceAgent: p.agent, failAt: tc.failAt, fail: tc.fail}
+			p.d.Agent = agent
+			result, err := p.d.runTriageLoop(p.ctx, "model", inprocessInput(strings.Repeat("p", max(tc.prompt, 6))))
+			if (err != nil) != (tc.wantErr != "") || err != nil && !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("err=%v, want %q", err, tc.wantErr)
+			}
+			if len(agent.inputs) != tc.calls || p.st.bodyReads["req-target"] != tc.targetReads || result.NeutralVerdict != tc.neutral {
+				t.Fatalf("model calls=%d target reads=%d neutral=%t, want %d, %d, %t", len(agent.inputs), p.st.bodyReads["req-target"], result.NeutralVerdict, tc.calls, tc.targetReads, tc.neutral)
+			}
+			if tc.calls > 1 && !strings.Contains(triageReadProofOutputs(agent.inputs[1])["seed"], "Body of req-seed.") {
+				t.Fatal("the seed body did not reach the model")
+			}
+			var want []inprocess.DocumentRead
+			for _, id := range tc.want {
+				want = append(want, triageReadProofRequirementRead(id))
+			}
+			if !reflect.DeepEqual(result.DocumentReads, want) {
+				t.Fatalf("reads=%v, want %v", result.DocumentReads, want)
+			}
+		})
+	}
+
+	// The neutral verdict is Conveyor's own text. A document whose ID is a word
+	// in it changes nothing, while the same text from a model is checked.
+	t.Run("neutral verdict and its imitation", func(t *testing.T) {
+		p := newTriageReadProof(t, nil, seed, list("1"), list("2"), list("3"), list("4"))
+		p.requirement(t, "req-seed")
+		p.requirement(t, "Triage")
+		p.dispatch(t)
+		p.requireCompleted(t, triageReadProofRecord{
+			Class: "chore", RequirementProposals: triageReadProofProposals(), SystemDesignProposals: triageReadProofProposals(),
+			ReadDocumentIDs: []string{"req-seed"}, PromptRequirementIDs: []string{}, Dropped: []string{}, ToolCalls: 4,
+		})
+
+		p = newTriageReadProof(t, nil, nativeMessageResult(neutralTriageResult(inprocess.Result{}, nil, nil, 0).Output))
+		p.requirement(t, "Triage")
+		p.dispatch(t)
+		p.requireRefused(t, "Triage")
+	})
+}
