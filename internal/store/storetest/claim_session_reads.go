@@ -579,28 +579,52 @@ func (r *WorkOrderReadRecorder) RenewWorkerClaimCommand(ctx context.Context, lea
 	return order, err
 }
 
+// renewalAnswer is one refused renewal of RunRenewalReads. With an empty
+// code the answer must be want itself: no refusal, code, or detail.
+type renewalAnswer struct {
+	name      string
+	workOrder string
+	claim     core.WorkOrderClaimIdentity
+	want      error
+	code      string
+	// reads counts the service's target reads, holder reads, and renewal
+	// commands. Nil means one target read and one command.
+	reads *[3]int
+}
+
 // RunRenewalReads renews through renew, workorder.Service.RenewClaimWithLease,
 // over a WorkOrderReadRecorder in a workspace that holds
-// ClaimSessionScaleOrders snapshot-bearing orders. Every refusal must return
-// the error the renewal returned before (claim lost, not found, released at a
-// checkpoint, preempted, or cancelled), decode zero snapshot bytes, and make
-// no ListWorkOrders call. With DrainReadBytes each refusal must also receive
-// fewer bytes than one snapshot from the database, which bounds the command's
-// own reads. A renewal of the own live claim must extend the lease without
-// passing the fixed execution deadline, keep the attempt, persist the lease,
-// and keep both snapshots in the stored row while answering with the
-// snapshot-free order; a renewal of the same claim's completed order returns
-// that order with its snapshots (component-work-orders invariant 23;
-// req-delegated-execution AC-1.1).
+// ClaimSessionScaleOrders snapshot-bearing orders. A session that another
+// order holds, and another claimant on the order's own session, must get the
+// bare ErrWorkOrderClaimUnauthorized, for a missing order too, and a missing
+// order with an unheld session the bare ErrWorkOrderClaimLost
+// (component-work-orders rule 2; req-refusal-next-step AC-1.6). Every other
+// refusal keeps its cause and code, and a cancelled, preempted, or
+// checkpoint-released order answers so even while another order holds the
+// session. Every refusal must decode zero snapshot bytes, make no
+// ListWorkOrders call, and change no stable order or event. With
+// DrainReadBytes each refusal must also receive fewer bytes than one snapshot
+// from the database, which bounds the command's own reads. A renewal of the
+// own live claim must extend the lease without passing the fixed execution
+// deadline, keep the attempt, persist the lease, and keep both snapshots in
+// the stored row while answering with the snapshot-free order; a renewal of
+// the same claim's submitted or completed order returns that order with its
+// snapshots (req-delegated-execution AC-1.1).
 func RunRenewalReads(t *testing.T, x Fixture, scale ClaimSessionScale, renew RenewFunc) {
 	st, ctx := x.Backend, x.Context
 	suffix := core.NewTaskID()
 	claimant := core.TaskRunClaimantID("claim-session")
 	live := claimSessionOrder(t, x, "live-"+suffix, time.Hour)
 	holder := claimSessionOrder(t, x, "holder-"+suffix, time.Hour)
+	recorder := NewWorkOrderReadRecorder(st)
+	known, err := recorder.ListWorkOrders(ctx)
+	requireOK(t, err)
+	if recorder.Calls("ListWorkOrders") != 1 || recorder.Rows() != len(known) || len(known) < 2 || recorder.SnapshotBytes() < 2*ClaimSessionSnapshotBytes {
+		t.Fatalf("the recorder counted %d list calls, %d rows, and %d snapshot bytes for %d known orders", recorder.Calls("ListWorkOrders"), recorder.Rows(), recorder.SnapshotBytes(), len(known))
+	}
 	expired := claimSessionOrder(t, x, "expired-"+suffix, time.Millisecond)
 	released := claimSessionOrder(t, x, "released-"+suffix, time.Hour)
-	_, err := ReleaseWorkerClaim(ctx, st, released.ID, "", core.WorkOrderRelease{SessionID: released.SessionID, Reason: "fixture released", Cause: core.WorkOrderReleaseCauseOperatorAction, Outcome: core.WorkOrderOutcomeReleased})
+	_, err = ReleaseWorkerClaim(ctx, st, released.ID, "", core.WorkOrderRelease{SessionID: released.SessionID, Reason: "fixture released", Cause: core.WorkOrderReleaseCauseOperatorAction, Outcome: core.WorkOrderOutcomeReleased})
 	requireOK(t, err)
 	checkpoint := claimSessionOrder(t, x, "checkpoint-"+suffix, time.Hour)
 	_, err = ReleaseWorkerClaim(ctx, st, checkpoint.ID, "", core.WorkOrderRelease{SessionID: checkpoint.SessionID, Reason: core.WorkOrderReleaseReasonOperatorCheckpointReached, Cause: core.WorkOrderReleaseCauseOperatorAction, Outcome: core.WorkOrderOutcomeReleased})
@@ -613,9 +637,18 @@ func RunRenewalReads(t *testing.T, x Fixture, scale ClaimSessionScale, renew Ren
 	cancelled := claimSessionOrder(t, x, "cancelled-"+suffix, time.Hour)
 	_, err = taskops.New(st).Cancel(ctx, core.Intervention{TaskID: cancelled.TaskID, Action: core.InterventionCancel, ReasonCode: "obsolete"})
 	requireOK(t, err)
+	submitted := claimSessionOrder(t, x, "submitted-"+suffix, time.Hour)
+	submitted.State = core.WorkOrderSubmitted
+	requireOK(t, UpdateWorkOrder(ctx, st, submitted))
 	completed := claimSessionOrder(t, x, "completed-"+suffix, time.Hour)
 	completed.State = core.WorkOrderCompleted
 	requireOK(t, UpdateWorkOrder(ctx, st, completed, core.WorkOrderCmdSubmitVerification))
+	// Another workspace's order holds its own session.
+	outsideWorkspace := x.Workspace + "-renewal-outside"
+	outsideCtx := store.WithWorkspace(ctx, outsideWorkspace)
+	_, err = st.BootstrapWorkspaceConfig(outsideCtx, &config.Config{Workspace: outsideWorkspace, Repos: x.Config.Repos})
+	requireOK(t, err)
+	outside := claimSessionOrder(t, Fixture{Backend: st, Context: outsideCtx, Workspace: outsideWorkspace, Config: x.Config}, "outside-"+suffix, time.Hour)
 	seedClaimSessionScale(t, x, scale, claimSessionOrder(t, x, "", 0), suffix)
 	time.Sleep(20 * time.Millisecond) // the expired order's lease passes
 
@@ -625,61 +658,146 @@ func RunRenewalReads(t *testing.T, x Fixture, scale ClaimSessionScale, renew Ren
 		}
 		return scale.DrainReadBytes()
 	}
-	recorder := NewWorkOrderReadRecorder(st)
 	renewThrough := renew(recorder)
 	identity := func(session string) core.WorkOrderClaimIdentity {
 		return core.WorkOrderClaimIdentity{ClaimantID: claimant, SessionID: session}
 	}
-	for _, test := range []struct {
-		name      string
-		workOrder string
-		claim     core.WorkOrderClaimIdentity
-		want      error
-		message   string
-	}{
-		{name: "mismatched", workOrder: live.ID, claim: identity("nobody-" + suffix), want: store.ErrWorkOrderClaimLost},
-		{name: "missing", workOrder: "missing-" + suffix, claim: identity(live.SessionID), want: store.ErrNotFound},
-		{name: "foreign", workOrder: live.ID, claim: identity(holder.SessionID), want: store.ErrWorkOrderClaimLost},
-		{name: "other-claimant", workOrder: live.ID, claim: core.WorkOrderClaimIdentity{ClaimantID: core.TaskRunClaimantID("other"), SessionID: live.SessionID}, want: store.ErrWorkOrderClaimLost},
-		{name: "empty", workOrder: live.ID, claim: identity(""), message: "session_id is required"},
-		{name: "expired", workOrder: expired.ID, claim: identity(expired.SessionID), want: store.ErrWorkOrderClaimLost},
-		{name: "released", workOrder: released.ID, claim: identity(released.SessionID), want: store.ErrWorkOrderClaimLost},
-		{name: "checkpoint", workOrder: checkpoint.ID, claim: identity(checkpoint.SessionID), want: store.ErrWorkOrderReleasedAtCheckpoint},
-		{name: "preempted", workOrder: preempted.ID, claim: identity(preempted.SessionID), want: store.ErrWorkOrderPreempted},
-		{name: "cancelled", workOrder: cancelled.ID, claim: identity(cancelled.SessionID), want: store.ErrWorkOrderCancelled},
+	type orderRecord struct {
+		Order  core.WorkOrder
+		Events []core.Event
+	}
+	record := func(t *testing.T, order core.WorkOrder) orderRecord {
+		t.Helper()
+		stored, err := st.GetWorkOrder(ctx, order.ID)
+		requireOK(t, err)
+		events, err := st.ListEvents(ctx, order.TaskID)
+		requireOK(t, err)
+		return orderRecord{stored, events}
+	}
+	// unchanged holds the orders and events that no refused renewal may
+	// change. The expired order is not among them, because its clock can
+	// persist.
+	unchanged := map[string]orderRecord{}
+	for _, order := range []core.WorkOrder{live, holder, released, checkpoint, preempted, cancelled} {
+		unchanged[order.ID] = record(t, order)
+	}
+	answers := map[string]error{}
+	refuse := func(test renewalAnswer) {
+		t.Run(test.name, func(t *testing.T) {
+			recorder.Reset()
+			drain()
+			label := "renewal-refusal-" + test.name
+			order, err := renewThrough(dbmetrics.WithReadLabel(ctx, label), test.claim, test.workOrder, time.Hour)
+			received := drain()
+			answers[test.name] = err
+			if !errors.Is(err, test.want) {
+				t.Fatalf("%s renewal = %v, want %v", test.name, err, test.want)
+			}
+			var typed *core.Refusal
+			if test.code == "" && (err != test.want || err.Error() != test.want.Error() || errors.As(err, &typed)) {
+				t.Fatalf("%s renewal = %#v, want the bare %q", test.name, err, test.want)
+			}
+			if code := store.RefusalCode(err); code != test.code {
+				t.Fatalf("%s renewal code = %q, want %q", test.name, code, test.code)
+			}
+			for _, hidden := range []string{holder.ID, holder.TaskID, holder.SessionID, outside.ID, outside.TaskID, outside.SessionID, live.SessionID, claimant} {
+				if strings.Contains(err.Error(), hidden) {
+					t.Fatalf("%s renewal text %q names %s", test.name, err, hidden)
+				}
+			}
+			if !reflect.DeepEqual(order, core.WorkOrder{}) {
+				t.Fatalf("%s renewal returned %+v with its refusal", test.name, order)
+			}
+			want := [3]int{1, 0, 1}
+			if test.reads != nil {
+				want = *test.reads
+			}
+			if got := [3]int{recorder.Calls("GetWorkOrderWithoutSnapshots"), recorder.Calls("OtherWorkOrderHoldsSession"), recorder.Calls("RenewWorkerClaimCommand")}; got != want || recorder.Calls("GetWorkOrder") != 0 {
+				t.Fatalf("%s renewal made %v target reads, holder reads, and commands and %d full reads, want %v and 0", test.name, got, recorder.Calls("GetWorkOrder"), want)
+			}
+			if recorder.Calls("ListWorkOrders") != 0 || recorder.SnapshotBytes() != 0 {
+				t.Fatalf("%s renewal made %d ListWorkOrders calls and decoded %d snapshot bytes, want 0 and 0", test.name, recorder.Calls("ListWorkOrders"), recorder.SnapshotBytes())
+			}
+			if received != nil {
+				if got := received[label]; got >= ClaimSessionSnapshotBytes {
+					t.Fatalf("%s renewal received %d bytes from the database, want fewer than one %d-byte snapshot", test.name, got, ClaimSessionSnapshotBytes)
+				}
+				t.Logf("%s renewal refusal received %d bytes", test.name, received[label])
+			}
+			for _, id := range []string{live.ID, holder.ID, test.workOrder} {
+				if before, ok := unchanged[id]; ok {
+					if after := record(t, before.Order); !reflect.DeepEqual(after, before) {
+						t.Fatalf("%s renewal changed order %s or its events: lease %s and %d events, want lease %s and %d events", test.name, id, after.Order.LeaseExpiresAt, len(after.Events), before.Order.LeaseExpiresAt, len(before.Events))
+					}
+				}
+			}
+		})
+	}
+	lost, unauthorized := store.ErrWorkOrderClaimLost, store.ErrWorkOrderClaimUnauthorized
+	missing, otherClaimant := "missing-"+suffix, core.TaskRunClaimantID("other")
+	noReads, missReads := &[3]int{}, &[3]int{1, 1, 0}
+	for _, test := range []renewalAnswer{
+		{name: "mismatched", workOrder: live.ID, claim: identity("nobody-" + suffix), want: lost, code: store.RefusalClaimReassigned},
+		{name: "foreign", workOrder: live.ID, claim: identity(holder.SessionID), want: unauthorized},
+		{name: "other-claimant", workOrder: live.ID, claim: core.WorkOrderClaimIdentity{ClaimantID: otherClaimant, SessionID: live.SessionID}, want: unauthorized},
+		{name: "other-unheld", workOrder: live.ID, claim: core.WorkOrderClaimIdentity{ClaimantID: otherClaimant, SessionID: "nobody-" + suffix}, want: lost},
+		{name: "worker", workOrder: live.ID, claim: core.WorkOrderClaimIdentity{WorkerID: "worker-" + suffix, ClaimantID: claimant, SessionID: live.SessionID}, want: lost},
+		{name: "stale-holder", workOrder: live.ID, claim: identity(expired.SessionID), want: lost, code: store.RefusalClaimReassigned},
+		{name: "outside", workOrder: live.ID, claim: identity(outside.SessionID), want: lost, code: store.RefusalClaimReassigned},
+		{name: "missing", workOrder: missing, claim: identity(live.SessionID), want: unauthorized, reads: missReads},
+		{name: "missing-free", workOrder: missing, claim: identity("nobody-" + suffix), want: lost, reads: missReads},
+		{name: "blank-id", workOrder: "  ", claim: identity(holder.SessionID), want: store.ErrNotFound, code: store.RefusalOrderIDRequired, reads: &[3]int{1, 0, 0}},
+		{name: "empty", workOrder: live.ID, claim: identity(""), want: lost, code: store.RefusalSessionRequired, reads: noReads},
+		{name: "blank", workOrder: live.ID, claim: identity("  "), want: lost, code: store.RefusalSessionRequired, reads: noReads},
+		{name: "expired", workOrder: expired.ID, claim: identity(expired.SessionID), want: lost, code: store.RefusalLeaseExpired},
+		{name: "released", workOrder: released.ID, claim: identity(released.SessionID), want: lost, code: store.RefusalClaimNotHeld},
+		{name: "checkpoint", workOrder: checkpoint.ID, claim: identity(checkpoint.SessionID), want: store.ErrWorkOrderReleasedAtCheckpoint, code: store.RefusalReleasedAtCheckpoint},
+		{name: "preempted", workOrder: preempted.ID, claim: identity(preempted.SessionID), want: store.ErrWorkOrderPreempted, code: store.RefusalClaimPreempted},
+		{name: "cancelled", workOrder: cancelled.ID, claim: identity(cancelled.SessionID), want: store.ErrWorkOrderCancelled, code: store.RefusalOrderCancelled},
 	} {
-		recorder.Reset()
-		drain()
-		label := "renewal-refusal-" + test.name
-		order, err := renewThrough(dbmetrics.WithReadLabel(ctx, label), test.claim, test.workOrder, time.Hour)
-		switch {
-		case test.message != "":
-			if err == nil || store.RefusalCauseText(err) != test.message {
-				t.Fatalf("%s renewal = %v, want %q", test.name, err, test.message)
-			}
-		case !errors.Is(err, test.want):
-			t.Fatalf("%s renewal = %v, want %v", test.name, err, test.want)
-		}
-		if order.ID != "" {
-			t.Errorf("%s renewal returned order %s with its refusal", test.name, order.ID)
-		}
-		if recorder.Calls("ListWorkOrders") != 0 || recorder.SnapshotBytes() != 0 {
-			t.Errorf("%s renewal made %d ListWorkOrders calls and decoded %d snapshot bytes, want 0 and 0", test.name, recorder.Calls("ListWorkOrders"), recorder.SnapshotBytes())
-		}
-		if bytes := drain(); bytes != nil {
-			got := bytes[label]
-			if got >= ClaimSessionSnapshotBytes {
-				t.Errorf("%s renewal received %d bytes from the database, want fewer than one %d-byte snapshot", test.name, got, ClaimSessionSnapshotBytes)
-			}
-			t.Logf("%s renewal refusal received %d bytes", test.name, got)
+		refuse(test)
+	}
+	// A holder in another workspace reads exactly as a session nobody holds.
+	if !reflect.DeepEqual(answers["outside"], answers["mismatched"]) {
+		t.Fatalf("outside renewal = %#v, want the mismatched answer %#v", answers["outside"], answers["mismatched"])
+	}
+	for _, name := range []string{"empty", "blank"} {
+		var refusal *core.Refusal
+		if !errors.As(answers[name], &refusal) || refusal.Message != "The call has no session_id." || refusal.Unchanged != "This call did not extend a lease." ||
+			refusal.NextStep == nil || refusal.NextStep.Actor != core.RefusalThisAgent || refusal.NextStep.Text != "Send the session_id that claimed work order "+live.ID+"." ||
+			refusal.NextStep.Tool != `renew_work_order({"work_order_id":"`+live.ID+`"})` {
+			t.Fatalf("%s renewal refusal = %+v", name, refusal)
 		}
 	}
+	// Each stopped session now also holds another order: a renewal of the
+	// live order shows that it does, and the stopped order keeps its stop.
+	for _, stop := range []struct {
+		name  string
+		order core.WorkOrder
+		want  error
+		code  string
+	}{
+		{"checkpoint-held", checkpoint, store.ErrWorkOrderReleasedAtCheckpoint, store.RefusalReleasedAtCheckpoint},
+		{"preempted-held", preempted, store.ErrWorkOrderPreempted, store.RefusalClaimPreempted},
+		{"cancelled-held", cancelled, store.ErrWorkOrderCancelled, store.RefusalOrderCancelled},
+	} {
+		claimSessionOrder(t, x, stop.order.SessionID, time.Hour)
+		refuse(renewalAnswer{name: stop.name + "-elsewhere", workOrder: live.ID, claim: identity(stop.order.SessionID), want: unauthorized})
+		refuse(renewalAnswer{name: stop.name, workOrder: stop.order.ID, claim: identity(stop.order.SessionID), want: stop.want, code: stop.code})
+	}
 
-	// The same claim's completed order is acknowledged with the stored order.
-	acknowledged, err := renewThrough(ctx, identity(completed.SessionID), completed.ID, time.Hour)
-	requireOK(t, err)
-	if acknowledged.ID != completed.ID || acknowledged.State != core.WorkOrderCompleted || acknowledged.GovernanceSnapshot == nil || len(acknowledged.GovernanceSnapshot.Designs[0].Content) != ClaimSessionSnapshotBytes {
-		t.Fatalf("completed-order renewal returned %s in state %s, want the completed order with its snapshots", acknowledged.ID, acknowledged.State)
+	// The same claim's submitted or completed order is acknowledged with the
+	// stored order.
+	for _, concluded := range []core.WorkOrder{submitted, completed} {
+		t.Run(string(concluded.State), func(t *testing.T) {
+			acknowledged, err := renewThrough(ctx, identity(concluded.SessionID), concluded.ID, time.Hour)
+			if err != nil {
+				t.Fatalf("%s-order renewal: %v", concluded.State, err)
+			}
+			if acknowledged.ID != concluded.ID || acknowledged.State != concluded.State || acknowledged.GovernanceSnapshot == nil || len(acknowledged.GovernanceSnapshot.Designs[0].Content) != ClaimSessionSnapshotBytes {
+				t.Fatalf("%s-order renewal returned %s in state %s, want the stored order with its snapshots", concluded.State, acknowledged.ID, acknowledged.State)
+			}
+		})
 	}
 
 	// The own live claim renews: the lease grows up to the fixed execution
@@ -723,6 +841,7 @@ func RunRenewalReads(t *testing.T, x Fixture, scale ClaimSessionScale, renew Ren
 	if liveClaims == 0 {
 		t.Fatal("the live order's claim recorded no claim event")
 	}
+	unrenewed := record(t, live)
 	_ = drain()
 	recorder.Reset()
 	short, err := renewThrough(dbmetrics.WithReadLabel(ctx, "renewal-success"), identity(live.SessionID), live.ID, time.Minute)
@@ -732,6 +851,13 @@ func RunRenewalReads(t *testing.T, x Fixture, scale ClaimSessionScale, renew Ren
 	}
 	if bytes := drain(); bytes != nil && bytes["renewal-success"] >= ClaimSessionSnapshotBytes {
 		t.Fatalf("successful renewal received %d bytes", bytes["renewal-success"])
+	}
+	// The readers that saw no change for a refusal see this renewal.
+	if after := record(t, live); !after.Order.LeaseExpiresAt.Equal(short.LeaseExpiresAt) || after.Order.LeaseExpiresAt.Equal(unrenewed.Order.LeaseExpiresAt) || len(after.Events) != len(unrenewed.Events)+1 {
+		t.Fatalf("the renewal left lease %s and %d events, want lease %s and one event more than %d", after.Order.LeaseExpiresAt, len(after.Events), short.LeaseExpiresAt, len(unrenewed.Events))
+	}
+	if after := record(t, holder); !reflect.DeepEqual(after, unchanged[holder.ID]) {
+		t.Fatalf("the live order's renewal changed the holder's order or events: lease %s and %d events", after.Order.LeaseExpiresAt, len(after.Events))
 	}
 	if !short.LeaseExpiresAt.Before(before.ExecutionDeadline) || !short.ExecutionDeadline.Equal(before.ExecutionDeadline) {
 		t.Fatalf("one-minute renewal = lease %s deadline %s, want a lease before the fixed deadline %s", short.LeaseExpiresAt, short.ExecutionDeadline, before.ExecutionDeadline)

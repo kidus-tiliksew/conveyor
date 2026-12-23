@@ -442,7 +442,9 @@ func (m *memory) renewWorkerClaimLocked(ctx context.Context, taskLease taskops.T
 		loss.Order = &order
 	}
 	if !ok || order.WorkerID != claim.WorkerID || order.ClaimantID != claim.ClaimantID || order.SessionID == "" || order.SessionID != claim.SessionID {
-		return core.WorkOrder{}, loss.Refusal()
+		return core.WorkOrder{}, RenewalClaimRefusal(loss, func() (bool, error) {
+			return m.otherWorkOrderHoldsSessionLocked(ctx, workOrderID, claim.SessionID, now), nil
+		})
 	}
 	// The caller is judged against the order read under m.mu, so a claim
 	// that another caller holds with the same session is never renewed

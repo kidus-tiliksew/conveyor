@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
@@ -75,6 +76,38 @@ func ResolveReleaseSession(ctx context.Context, st ClaimSessionReader, workOrder
 	return core.WorkOrder{}, ClaimLoss{Op: OpRelease, OrderID: workOrderID, Order: found, SessionID: sessionID, ClaimantID: claimantID, Now: time.Now().UTC(), Cause: err}.Refusal()
 }
 
+// RenewalClaimRefusal answers a renewal that found no claim of the caller,
+// after the store's own cancelled, preempted, and checkpoint refusals. A
+// session that another order holds, and another claimant on the order's own
+// session, get the bare ErrWorkOrderClaimUnauthorized that every other claim
+// act gives, so the answer names no holder (component-work-orders rule 2;
+// req-refusal-next-step AC-1.6). Every other loss keeps ClaimLoss.Refusal.
+// heldElsewhere runs only when the projected order holds another session or
+// none, and its failure is the answer.
+func RenewalClaimRefusal(loss ClaimLoss, heldElsewhere func() (bool, error)) error {
+	if loss.Order == nil || strings.TrimSpace(loss.SessionID) == "" {
+		return loss.Refusal()
+	}
+	if loss.Now.IsZero() {
+		loss.Now = time.Now().UTC()
+	}
+	order := ProjectWorkOrderAt(*loss.Order, loss.Now)
+	if order.SessionID == loss.SessionID {
+		if order.ClaimantID != loss.ClaimantID {
+			return ErrWorkOrderClaimUnauthorized
+		}
+		return loss.Refusal()
+	}
+	held, err := heldElsewhere()
+	if err != nil {
+		return err
+	}
+	if held {
+		return ErrWorkOrderClaimUnauthorized
+	}
+	return loss.Refusal()
+}
+
 // GetWorkOrderWithoutSnapshots reads one order of the selected workspace as
 // GetWorkOrder does, with both authority snapshots and the assignee cleared,
 // as the durable backends' activityWorkOrderColumns read returns it.
@@ -95,9 +128,14 @@ func (m *memory) OtherWorkOrderHoldsSession(ctx context.Context, workOrderID, se
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	return m.otherWorkOrderHoldsSessionLocked(ctx, workOrderID, sessionID, time.Now().UTC()), nil
+}
+
+// otherWorkOrderHoldsSessionLocked is the scan of OtherWorkOrderHoldsSession
+// at now. The caller holds m.mu, for reading or for writing.
+func (m *memory) otherWorkOrderHoldsSessionLocked(ctx context.Context, workOrderID, sessionID string, now time.Time) bool {
 	selected, scoped := WorkspaceFromContext(ctx)
 	scoped = scoped && selected != ""
-	now := time.Now().UTC()
 	for id, order := range m.workOrders {
 		if id == workOrderID || order.SessionID != sessionID {
 			continue
@@ -106,10 +144,10 @@ func (m *memory) OtherWorkOrderHoldsSession(ctx context.Context, workOrderID, se
 			continue
 		}
 		if ProjectWorkOrderAt(order, now).SessionID == sessionID {
-			return true, nil
+			return true
 		}
 	}
-	return false, nil
+	return false
 }
 
 // GetWorkOrderGovernancePin projects the order's stored pin through

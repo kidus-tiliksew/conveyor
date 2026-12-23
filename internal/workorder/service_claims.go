@@ -33,21 +33,32 @@ const (
 func (s *Service) RenewClaimWithLease(ctx context.Context, claim core.WorkOrderClaimIdentity, id string, lease time.Duration) (core.WorkOrder, error) {
 	sessionID := claim.SessionID
 	if strings.TrimSpace(sessionID) == "" {
-		return core.WorkOrder{}, store.SessionRequiredRefusal(store.OpRenew, id, fmt.Errorf("session_id is required"))
+		return core.WorkOrder{}, store.SessionRequiredRefusal(store.OpRenew, id, store.ErrWorkOrderClaimLost)
 	}
 	// The task lookup reads no authority snapshot, so a refused renewal
-	// decodes none; a missing order answers not found as GetWorkOrder did
-	// (component-work-orders invariant 23).
-	// The renewal reads through the shared claim read, snapshot-free, and
+	// decodes none. The renewal reads through the shared claim read, snapshot-free, and
 	// renews with the bound context, so the store judges the caller on the
 	// row it renews or acknowledges and on its lease event
 	// (component-mcp-protocol v48 invariant 8).
 	order, bound, err := s.claimBoundOrder(ctx, id, sessionID, claimRenewal(claim))
 	if err != nil {
-		if strings.TrimSpace(id) == "" && errors.Is(err, store.ErrNotFound) {
+		if !errors.Is(err, store.ErrNotFound) {
+			return core.WorkOrder{}, err
+		}
+		if strings.TrimSpace(id) == "" {
 			return core.WorkOrder{}, store.OrderIDRequiredRefusal(store.OpRenew, err)
 		}
-		return core.WorkOrder{}, err
+		// A missing order answers as every other claim act does, without a
+		// code or detail (component-work-orders rule 2;
+		// req-refusal-next-step AC-1.6).
+		held, heldErr := s.Store.OtherWorkOrderHoldsSession(ctx, id, sessionID)
+		switch {
+		case heldErr != nil:
+			return core.WorkOrder{}, heldErr
+		case held:
+			return core.WorkOrder{}, store.ErrWorkOrderClaimUnauthorized
+		}
+		return core.WorkOrder{}, store.ErrWorkOrderClaimLost
 	}
 	renewed, err := taskops.ExecuteWorkOrder(bound, s.Store, order.TaskID, core.WorkOrderCmdRenew, func(taskLease taskops.TaskLease) (core.WorkOrder, error) {
 		return s.Store.RenewWorkerClaimCommand(bound, taskLease, id, claim, lease)
