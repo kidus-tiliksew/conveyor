@@ -58,6 +58,15 @@ The push starts `.github/workflows/release.yml`. That workflow:
 3. Pushes `ghcr.io/kidus-tiliksew/conveyor:<tag>` for linux amd64 and arm64.
    A stable tag also moves `ghcr.io/kidus-tiliksew/conveyor:latest`.
 4. Creates the GitHub release with generated notes.
+5. For a stable tag, starts the `[Staging] Conveyor release` workflow
+   (`release.yaml`) in `funnelflux/conveyor-helm` through
+   `workflow_dispatch`. A prerelease tag skips this step.
+
+Step 5 needs the `CONVEYOR_HELM_DISPATCH_TOKEN` repository secret. The secret
+holds a fine-grained personal access token with `Actions: Read and write` on
+`funnelflux/conveyor-helm`. If the secret is not set, the step logs a notice
+and starts nothing. A missing secret or a failed dispatch does not fail the
+release. In both cases, run the `[Staging] Conveyor release` workflow by hand.
 
 To follow the workflow until it ends:
 
@@ -79,7 +88,7 @@ curl -s https://conveyor.kidus.sh/v1/version
 
 | Server | Hosting | How it picks up a release |
 |---|---|---|
-| `conveyor.funnelflux.com` | GKE `main-staging`, through Argo CD | The `[Staging] Conveyor release` workflow in `funnelflux/conveyor-helm` checks for a new stable release every 15 minutes. It pins the image tag and digest in `values/main-staging.yaml` and commits to `master`. Argo CD applies the commit. |
+| `conveyor.funnelflux.com` | GKE `main-staging`, through Argo CD | On a stable tag, `.github/workflows/release.yml` starts the `[Staging] Conveyor release` workflow (`release.yaml`) in `funnelflux/conveyor-helm` through `workflow_dispatch`, if `CONVEYOR_HELM_DISPATCH_TOKEN` is set. That workflow finds the latest stable release. It pins the image tag and digest in `values/main-staging.yaml` and commits to `master`. Argo CD applies the commit. |
 | `conveyor.kidus.sh` | Railway | No workflow here or in `funnelflux/conveyor-helm` deploys it. On 2026-12-12, v0.94.0 reached `conveyor.funnelflux.com` 7 minutes after the release, and `conveyor.kidus.sh` still reported v0.93.0 40 minutes later. Redeploy its Railway service so it pulls the new image, then check `/v1/version`. |
 
 A server reports the new version once its restart and migrations finish.
@@ -90,8 +99,9 @@ server's deploy logs before you tag again.
 
 To roll `conveyor.funnelflux.com` back, revert the release commit in
 `funnelflux/conveyor-helm`. You can also run its `[Staging] Conveyor release`
-workflow by hand with an older version. The schedule never moves to an older
-release on its own.
+workflow by hand with an older version in its `version` input. An automatic
+dispatch leaves `version` empty, so it never moves to an older release on its
+own.
 
 A rollback does not undo migrations that the newer release applied. Check
 that the older release runs against the newer schema before you roll back.
