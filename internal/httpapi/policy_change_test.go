@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -101,214 +102,437 @@ func policyHTTPFixture(t *testing.T) (*Server, store.Store, http.Handler) {
 	return server, st, server.Handler()
 }
 
-// feature-delta-review-rounds DR-6; req-review-gates-evidence AC-12.8: the
-// route admits later_round_review of full or delta under a user credential,
-// a nonblank reason, and a request ID. It accepts the change while an order
-// is claimed and on an approved task, refuses any other value and any
-// refresh_review field, and keeps strict decoding. The named rows state the
-// answer of every refusal that a review-only change skips or keeps
-// (component-task-lifecycle rule 9).
-func TestTaskPolicyLaterRoundReviewHTTP(t *testing.T) {
+// laterRoundSetup names the one task that a case of
+// TestTaskPolicyLaterRoundReviewHTTP starts from.
+type laterRoundSetup string
+
+const (
+	// laterClaimed is a running task whose implement order is claimed.
+	laterClaimed laterRoundSetup = "claimed"
+	// laterApproved is an approved task.
+	laterApproved laterRoundSetup = "approved"
+	// laterWaiting is a task that waits for a person.
+	laterWaiting laterRoundSetup = "waiting"
+	// laterVerdict is a task in review with one submitted verdict and one
+	// queued seat.
+	laterVerdict laterRoundSetup = "verdict"
+	// laterUnfrozen is a running task without a frozen policy.
+	laterUnfrozen laterRoundSetup = "unfrozen"
+	// laterMerged is a merged task.
+	laterMerged laterRoundSetup = "merged"
+	// laterClosing is a running task that the case itself cancels.
+	laterClosing laterRoundSetup = "closing"
+	// laterClosed is the laterClosing task, cancelled after the earlier write.
+	laterClosed laterRoundSetup = "closed"
+)
+
+// Two requests appear in more than one case: as the first write of one case,
+// and as the earlier write that a repeat or a reused request ID needs.
+const (
+	laterWrite   = `{"later_round_review":"delta","reason":"review only new changes","request_id":"later-1"}`
+	closingWrite = `{"later_round_review":"delta","max_bounces":6,"refresh_review":"delta","review_min_seats":3,"advisory_polish_max_lines":80,"reason":"lifecycle rule","request_id":"rule-closing"}`
+)
+
+// laterRoundHTTPCase is the store and router of one case. No two cases share
+// one, so each case runs alone.
+type laterRoundHTTPCase struct {
+	st       store.Store
+	handler  http.Handler
+	ctx      context.Context
+	contract config.PolicyContract
+	// state and orders are what the target task holds before the request
+	// under test. Each order reads as its ID and state.
+	state  core.TaskState
+	orders []string
+}
+
+func newLaterRoundHTTPCase(t *testing.T, setup laterRoundSetup) *laterRoundHTTPCase {
+	t.Helper()
 	_, st, handler := policyHTTPFixture(t)
-	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
-	contract := config.PolicyContract{MaxBounces: 3, Review: config.ReviewPanel{Seats: []config.ReviewSeat{{}}}, StageTimeouts: config.PolicyStageTimeouts{Implement: "1h"}, RefreshReview: config.RefreshReviewFull}
-	if err := st.CreateTask(ctx, core.Task{ID: "later-task", Workspace: "demo", Repo: "conveyor", State: core.TaskRunning, NextStage: core.StageImplement, SetupContract: contract, CreatedAt: time.Now().UTC()}); err != nil {
+	c := &laterRoundHTTPCase{
+		st: st, handler: handler,
+		ctx:      store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo"),
+		contract: config.PolicyContract{MaxBounces: 3, Review: config.ReviewPanel{Seats: []config.ReviewSeat{{}}}, StageTimeouts: config.PolicyStageTimeouts{Implement: "1h"}, RefreshReview: config.RefreshReviewFull},
+		state:    core.TaskRunning,
+	}
+	switch setup {
+	case laterClaimed:
+		c.createClaimedTask(t, "later-task", core.WorkOrderClaim{ClaimantID: "worker", SessionID: "session", ClientToken: "session-token"})
+		c.orders = []string{"later-task-implement-1 claimed"}
+	case laterApproved:
+		c.state = core.TaskApproved
+		c.createTask(t, core.Task{ID: "approved-task", State: core.TaskApproved, SetupContract: c.contract})
+	case laterWaiting:
+		c.state = core.TaskAwaiting
+		c.createTask(t, core.Task{ID: "waiting-task", Branch: "conveyor/waiting-task", State: core.TaskAwaiting, SetupContract: c.contract})
+	case laterVerdict:
+		c.createTask(t, core.Task{ID: "verdict-task", Branch: "conveyor/verdict-task", State: core.TaskRunning, NextStage: core.StageReview, SetupContract: c.contract})
+		c.submitFirstVerdict(t, "verdict-task")
+		c.orders = []string{"verdict-task-review-1-seat-1 submitted", "verdict-task-review-1-seat-2 queued"}
+	case laterUnfrozen:
+		c.createTask(t, core.Task{ID: "unfrozen-task", Branch: "conveyor/unfrozen-task", State: core.TaskRunning, NextStage: core.StageImplement})
+	case laterMerged:
+		c.state = core.TaskMerged
+		c.createTask(t, core.Task{ID: "merged-task", Branch: "conveyor/merged-task", State: core.TaskMerged, SetupContract: c.contract})
+	case laterClosing, laterClosed:
+		c.createTask(t, core.Task{ID: "closing-task", Branch: "conveyor/closing-task", State: core.TaskRunning, NextStage: core.StageImplement, SetupContract: c.contract})
+	default:
+		t.Fatalf("unknown setup %q", setup)
+	}
+	return c
+}
+
+func (c *laterRoundHTTPCase) createTask(t *testing.T, task core.Task) {
+	t.Helper()
+	task.Workspace, task.Repo, task.CreatedAt = "demo", "conveyor", time.Now().UTC()
+	if err := c.st.CreateTask(c.ctx, task); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.CreateTask(ctx, core.Task{ID: "approved-task", Workspace: "demo", Repo: "conveyor", State: core.TaskApproved, SetupContract: contract, CreatedAt: time.Now().UTC()}); err != nil {
+}
+
+// createClaimedTask creates a running task and claims its one implement order.
+func (c *laterRoundHTTPCase) createClaimedTask(t *testing.T, id string, claim core.WorkOrderClaim) {
+	t.Helper()
+	c.createTask(t, core.Task{ID: id, State: core.TaskRunning, NextStage: core.StageImplement, SetupContract: c.contract})
+	orderID, now := id+"-implement-1", time.Now().UTC()
+	if err := c.st.CreateJob(c.ctx, core.Job{ID: orderID, TaskID: id, Stage: core.StageImplement, State: core.JobPending}); err != nil {
 		t.Fatal(err)
 	}
-	for _, task := range []core.Task{
-		{ID: "waiting-task", State: core.TaskAwaiting, SetupContract: contract},
-		{ID: "verdict-task", State: core.TaskRunning, NextStage: core.StageReview, SetupContract: contract},
-		{ID: "unfrozen-task", State: core.TaskRunning, NextStage: core.StageImplement},
-		{ID: "closing-task", State: core.TaskRunning, NextStage: core.StageImplement, SetupContract: contract},
-		{ID: "merged-task", State: core.TaskMerged, SetupContract: contract},
-	} {
-		task.Workspace, task.Repo, task.Branch, task.CreatedAt = "demo", "conveyor", "conveyor/"+task.ID, time.Now().UTC()
-		if err := st.CreateTask(ctx, task); err != nil {
-			t.Fatal(err)
-		}
-	}
-	now := time.Now().UTC()
-	if err := st.CreateJob(ctx, core.Job{ID: "later-task-implement-1", TaskID: "later-task", Stage: core.StageImplement, State: core.JobPending}); err != nil {
-		t.Fatal(err)
-	}
-	order := core.WorkOrder{ID: "later-task-implement-1", TaskID: "later-task", JobID: "later-task-implement-1", Stage: core.StageImplement, State: core.WorkOrderQueued, Claimable: true, CreatedAt: now, QueueEnteredAt: now, QueueDeadline: now.Add(time.Hour)}
-	if _, err := taskops.ExecuteWorkOrder(ctx, st, order.TaskID, core.WorkOrderCmdCreate, func(lease taskops.TaskLease) (struct{}, error) {
-		return struct{}{}, st.CreateWorkOrderCommand(ctx, lease, order)
+	order := core.WorkOrder{ID: orderID, TaskID: id, JobID: orderID, Stage: core.StageImplement, State: core.WorkOrderQueued, Claimable: true, CreatedAt: now, QueueEnteredAt: now, QueueDeadline: now.Add(time.Hour)}
+	if _, err := taskops.ExecuteWorkOrder(c.ctx, c.st, id, core.WorkOrderCmdCreate, func(lease taskops.TaskLease) (struct{}, error) {
+		return struct{}{}, c.st.CreateWorkOrderCommand(c.ctx, lease, order)
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := taskops.New(st).ClaimWorkOrder(ctx, order.TaskID, order.ID, core.WorkOrderClaim{ClaimantID: "worker", SessionID: "session", ClientToken: "session-token", Agent: "test", Model: "m", Lease: time.Hour, ExecutionTimeout: time.Hour}); err != nil {
+	claim.Agent, claim.Model, claim.Lease, claim.ExecutionTimeout = "test", "m", time.Hour, time.Hour
+	if _, err := taskops.New(c.st).ClaimWorkOrder(c.ctx, id, orderID, claim); err != nil {
 		t.Fatal(err)
 	}
-	// verdict-task has one seat with a submitted verdict and one queued seat.
+}
+
+// submitFirstVerdict opens a review round of two seats and submits the verdict
+// of the first one.
+func (c *laterRoundHTTPCase) submitFirstVerdict(t *testing.T, task string) {
+	t.Helper()
 	var jobs []core.Job
 	var seats []core.WorkOrder
+	now := time.Now().UTC()
 	for seat := 1; seat <= 2; seat++ {
-		id := fmt.Sprintf("verdict-task-review-1-seat-%d", seat)
-		jobs = append(jobs, core.Job{ID: id, TaskID: "verdict-task", Stage: core.StageReview, State: core.JobPending})
-		seats = append(seats, core.WorkOrder{ID: id, JobID: id, TaskID: "verdict-task", Stage: core.StageReview, ReviewRound: 1, ReviewSeat: seat, QueueEnteredAt: now, QueueDeadline: now.Add(time.Hour)})
+		id := fmt.Sprintf("%s-review-1-seat-%d", task, seat)
+		jobs = append(jobs, core.Job{ID: id, TaskID: task, Stage: core.StageReview, State: core.JobPending})
+		seats = append(seats, core.WorkOrder{ID: id, JobID: id, TaskID: task, Stage: core.StageReview, ReviewRound: 1, ReviewSeat: seat, QueueEnteredAt: now, QueueDeadline: now.Add(time.Hour)})
 	}
-	if err := storetest.CreateReviewRound(ctx, st, "verdict-task", jobs, seats); err != nil {
+	if err := storetest.CreateReviewRound(c.ctx, c.st, task, jobs, seats); err != nil {
 		t.Fatal(err)
 	}
-	verdict, err := storetest.ClaimWorkOrder(ctx, st, seats[0].ID, core.WorkOrderClaim{ClaimantID: "reviewer", SessionID: "review-session", ClientToken: "review-token", Agent: "test", Model: "m", Lease: time.Hour, ExecutionTimeout: time.Hour})
+	verdict, err := storetest.ClaimWorkOrder(c.ctx, c.st, seats[0].ID, core.WorkOrderClaim{ClaimantID: "reviewer", SessionID: "review-session", ClientToken: "review-token", Agent: "test", Model: "m", Lease: time.Hour, ExecutionTimeout: time.Hour})
 	if err != nil {
 		t.Fatal(err)
 	}
 	verdict.State = core.WorkOrderSubmitted
-	if err := storetest.UpdateWorkOrder(ctx, st, verdict, core.WorkOrderCmdSubmitForReview); err != nil {
+	if err := storetest.UpdateWorkOrder(c.ctx, c.st, verdict, core.WorkOrderCmdSubmitForReview); err != nil {
 		t.Fatal(err)
 	}
-	post := func(task, body, token string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(http.MethodPost, "/v1/tasks/"+task+"/policy", strings.NewReader(body))
-		if token != "" {
-			req.Header.Set("Authorization", "Bearer "+token)
-		}
-		response := httptest.NewRecorder()
-		handler.ServeHTTP(response, req)
-		return response
+}
+
+func (c *laterRoundHTTPCase) post(task, body, token string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, "/v1/tasks/"+task+"/policy", strings.NewReader(body))
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
 	}
-	type policyRow struct {
-		name, task, body, token string
-		status                  int
-		cause                   string
-	}
-	type policySnapshot struct {
-		Task   core.Task
-		Orders []core.WorkOrder
-		Setup  []core.Event
-	}
-	snapshot := func(t *testing.T, id string) policySnapshot {
-		t.Helper()
-		task, err := st.GetTask(ctx, id)
-		if err != nil {
-			t.Fatal(err)
-		}
-		orders, err := st.ListTaskWorkOrders(ctx, id)
-		if err != nil {
-			t.Fatal(err)
-		}
-		events, err := st.ListEvents(ctx, id)
-		if err != nil {
-			t.Fatal(err)
-		}
-		current := policySnapshot{Task: task, Orders: orders}
-		for _, event := range events {
-			if event.Kind == "task.setup.changed" {
-				current.Setup = append(current.Setup, event)
-			}
-		}
-		return current
-	}
-	// A row with a cause is a refusal: its whole error text is the cause, and
-	// it leaves the task, its orders, and its setup events as they were.
-	check := func(tc policyRow) {
-		t.Run(tc.name, func(t *testing.T) {
-			before := snapshot(t, tc.task)
-			response := post(tc.task, tc.body, tc.token)
-			if response.Code != tc.status {
-				t.Errorf("%s: want %d, got %d %s", tc.name, tc.status, response.Code, response.Body)
-			}
-			if tc.cause == "" {
-				return
-			}
-			var refusal struct {
-				Error string `json:"error"`
-			}
-			if err := json.Unmarshal(response.Body.Bytes(), &refusal); err != nil || refusal.Error != tc.cause {
-				t.Errorf("%s: missing refusal cause: want %q, got %q err=%v", tc.name, tc.cause, refusal.Error, err)
-			}
-			if after := snapshot(t, tc.task); !reflect.DeepEqual(after, before) {
-				t.Errorf("%s: the refusal wrote: want %+v, got %+v", tc.name, before, after)
-			}
-		})
-	}
-	for _, tc := range []policyRow{
-		{"write", "later-task", `{"later_round_review":"delta","reason":"review only new changes","request_id":"later-1"}`, "user-token", http.StatusOK, ""},
-		{"replay", "later-task", `{"later_round_review":"delta","reason":"review only new changes","request_id":"later-1"}`, "user-token", http.StatusOK, ""},
-		{"reused", "later-task", `{"later_round_review":"full","reason":"review only new changes","request_id":"later-1"}`, "user-token", http.StatusConflict, "setup change conflict: request_id later-1 was already used for different inputs"},
-		{"invalid/later_round_review", "later-task", `{"later_round_review":"none","reason":"x","request_id":"later-2"}`, "user-token", http.StatusBadRequest, "later_round_review must be full or delta"},
-		{"empty later_round_review", "later-task", `{"later_round_review":"","reason":"x","request_id":"later-3"}`, "user-token", http.StatusBadRequest, ""},
-		{"later_round_review type", "later-task", `{"later_round_review":true,"reason":"x","request_id":"later-4"}`, "user-token", http.StatusBadRequest, ""},
-		{"blank reason", "later-task", `{"later_round_review":"full","reason":" ","request_id":"later-5"}`, "user-token", http.StatusBadRequest, ""},
-		{"missing request_id", "later-task", `{"later_round_review":"full","reason":"x"}`, "user-token", http.StatusBadRequest, ""},
-		{"two review fields", "later-task", `{"later_round_review":"delta","refresh_review":"full","reason":"x","request_id":"later-6"}`, "user-token", http.StatusOK, ""},
-		{"unknown field", "later-task", `{"unknown_policy_field":true,"reason":"x","request_id":"later-7"}`, "user-token", http.StatusBadRequest, ""},
-		{"two objects", "later-task", `{"later_round_review":"full","reason":"x","request_id":"later-8"} {}`, "user-token", http.StatusBadRequest, ""},
-		{"plan_state beside a review field", "later-task", `{"later_round_review":"full","plan_state":"needed","reason":"x","request_id":"later-9"}`, "user-token", http.StatusBadRequest, ""},
-		{"mixed/claimed", "later-task", `{"later_round_review":"full","review_distinct_models":true,"reason":"x","request_id":"later-10"}`, "user-token", http.StatusConflict, "setup change conflict: task later-task has a claimed attempt"},
-		{"no token", "later-task", `{"later_round_review":"full","reason":"x","request_id":"later-11"}`, "", http.StatusUnauthorized, ""},
-		{"other token", "later-task", `{"later_round_review":"full","reason":"x","request_id":"later-12"}`, "other-token", http.StatusUnauthorized, ""},
-		{"approved write", "approved-task", `{"later_round_review":"delta","reason":"approved task","request_id":"later-13"}`, "user-token", http.StatusOK, ""},
-		{"invalid/max_bounces", "later-task", `{"max_bounces":0,"reason":"lifecycle rule","request_id":"rule-invalid-max_bounces"}`, "user-token", http.StatusBadRequest, "max_bounces must be at least 1"},
-		{"invalid/refresh_review", "later-task", `{"refresh_review":"none","reason":"lifecycle rule","request_id":"rule-invalid-refresh_review"}`, "user-token", http.StatusBadRequest, "refresh_review must be delta or full"},
-		{"invalid/review_min_seats", "later-task", `{"review_min_seats":0,"reason":"lifecycle rule","request_id":"rule-invalid-review_min_seats"}`, "user-token", http.StatusBadRequest, "review_min_seats must be an integer from 1 to 100"},
-		{"invalid/advisory_polish_max_lines", "later-task", `{"advisory_polish_max_lines":0,"reason":"lifecycle rule","request_id":"rule-invalid-advisory_polish_max_lines"}`, "user-token", http.StatusBadRequest, "advisory_polish_max_lines must be at least 1"},
-		{"unfrozen/max_bounces", "unfrozen-task", `{"max_bounces":6,"reason":"lifecycle rule","request_id":"rule-unfrozen-max_bounces"}`, "user-token", http.StatusConflict, "setup change conflict: cannot override max_bounces, refresh_review, or review_min_seats on a task without a frozen policy"},
-		{"unfrozen/refresh_review", "unfrozen-task", `{"refresh_review":"delta","reason":"lifecycle rule","request_id":"rule-unfrozen-refresh_review"}`, "user-token", http.StatusConflict, "setup change conflict: cannot override max_bounces, refresh_review, or review_min_seats on a task without a frozen policy"},
-		{"unfrozen/review_min_seats", "unfrozen-task", `{"review_min_seats":3,"reason":"lifecycle rule","request_id":"rule-unfrozen-review_min_seats"}`, "user-token", http.StatusConflict, "setup change conflict: cannot override max_bounces, refresh_review, or review_min_seats on a task without a frozen policy"},
-		{"verify_stage/approved", "approved-task", `{"verify_stage":true,"reason":"lifecycle rule","request_id":"rule-verify-approved"}`, "user-token", http.StatusConflict, "setup change conflict: policy changes require a queued or submitted handoff"},
-		{"distinct/approved", "approved-task", `{"review_distinct_models":true,"reason":"lifecycle rule","request_id":"rule-distinct-approved"}`, "user-token", http.StatusConflict, "setup change conflict: policy changes require a queued or submitted handoff"},
-		{"mixed/approved", "approved-task", `{"later_round_review":"full","review_distinct_models":true,"reason":"lifecycle rule","request_id":"rule-mixed-approved"}`, "user-token", http.StatusConflict, "setup change conflict: policy changes require a queued or submitted handoff"},
-		{"waiting write", "waiting-task", `{"later_round_review":"delta","reason":"lifecycle rule","request_id":"rule-write-waiting"}`, "user-token", http.StatusOK, ""},
-		{"verify_stage/waiting", "waiting-task", `{"verify_stage":true,"reason":"lifecycle rule","request_id":"rule-verify-waiting"}`, "user-token", http.StatusConflict, "setup change conflict: policy changes require a queued or submitted handoff"},
-		{"distinct/waiting", "waiting-task", `{"review_distinct_models":true,"reason":"lifecycle rule","request_id":"rule-distinct-waiting"}`, "user-token", http.StatusConflict, "setup change conflict: policy changes require a queued or submitted handoff"},
-		{"mixed/waiting", "waiting-task", `{"later_round_review":"full","review_distinct_models":true,"reason":"lifecycle rule","request_id":"rule-mixed-waiting"}`, "user-token", http.StatusConflict, "setup change conflict: policy changes require a queued or submitted handoff"},
-		{"verify_stage/claimed", "later-task", `{"verify_stage":true,"reason":"lifecycle rule","request_id":"rule-verify-claimed"}`, "user-token", http.StatusConflict, "setup change conflict: task later-task has a claimed attempt"},
-		{"distinct/claimed", "later-task", `{"review_distinct_models":true,"reason":"lifecycle rule","request_id":"rule-distinct-claimed"}`, "user-token", http.StatusConflict, "setup change conflict: task later-task has a claimed attempt"},
-		{"verdict write", "verdict-task", `{"later_round_review":"delta","reason":"lifecycle rule","request_id":"rule-write-verdict"}`, "user-token", http.StatusOK, ""},
-		{"verify_stage/verdict", "verdict-task", `{"verify_stage":true,"reason":"lifecycle rule","request_id":"rule-verify-verdict"}`, "user-token", http.StatusConflict, "setup change conflict: task verdict-task has an in-flight review verdict"},
-		{"distinct/verdict", "verdict-task", `{"review_distinct_models":true,"reason":"lifecycle rule","request_id":"rule-distinct-verdict"}`, "user-token", http.StatusConflict, "setup change conflict: task verdict-task has an in-flight review verdict"},
-		{"mixed/verdict", "verdict-task", `{"later_round_review":"full","review_distinct_models":true,"reason":"lifecycle rule","request_id":"rule-mixed-verdict"}`, "user-token", http.StatusConflict, "setup change conflict: task verdict-task has an in-flight review verdict"},
-		{"five fields", "closing-task", `{"later_round_review":"delta","max_bounces":6,"refresh_review":"delta","review_min_seats":3,"advisory_polish_max_lines":80,"reason":"lifecycle rule","request_id":"rule-closing"}`, "user-token", http.StatusOK, ""},
-	} {
-		check(tc)
-	}
-	for _, id := range []string{"later-task", "approved-task", "waiting-task", "verdict-task"} {
-		stored, err := st.GetTask(ctx, id)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if stored.SetupContract.LaterRoundReview != config.LaterRoundReviewDelta || stored.SetupContract.RefreshReview != config.RefreshReviewFull || stored.SetupContract.Review.DistinctModels {
-			t.Fatalf("%s frozen policy after the change: %+v", id, stored.SetupContract)
-		}
-	}
-	claimed, err := st.GetWorkOrder(ctx, order.ID)
+	response := httptest.NewRecorder()
+	c.handler.ServeHTTP(response, req)
+	return response
+}
+
+type laterRoundSnapshot struct {
+	Task   core.Task
+	Orders []core.WorkOrder
+	Setup  []core.Event
+}
+
+// snapshot reads one task, its orders with their authority bodies, and its
+// policy-change events. The memory store returns the slices it holds, so the
+// snapshot copies those that this fixture fills. A later write then cannot
+// change an earlier snapshot.
+func (c *laterRoundHTTPCase) snapshot(t *testing.T, id string) laterRoundSnapshot {
+	t.Helper()
+	task, err := c.st.GetTask(c.ctx, id)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if claimed.State != core.WorkOrderClaimed || claimed.SessionID != "session" {
-		t.Fatalf("claimed order after the change: state=%s session=%s", claimed.State, claimed.SessionID)
-	}
-
-	// The closed task answers a replay with its first result before the
-	// terminal refusal, and refuses every other request.
-	accepted := snapshot(t, "closing-task")
-	if want := (config.PolicyContract{MaxBounces: 6, RefreshReview: config.RefreshReviewDelta, LaterRoundReview: config.LaterRoundReviewDelta, AdvisoryPolishMaxLines: 80,
-		Review: config.ReviewPanel{Seats: make([]config.ReviewSeat, 3)}, StageTimeouts: contract.StageTimeouts}); !reflect.DeepEqual(accepted.Task.SetupContract, want) || len(accepted.Setup) != 1 {
-		t.Fatalf("closing-task frozen policy: want %+v from one change, got %+v from %d", want, accepted.Task.SetupContract, len(accepted.Setup))
-	}
-	const closing = `{"later_round_review":"delta","max_bounces":6,"refresh_review":"delta","review_min_seats":3,"advisory_polish_max_lines":80,"reason":"lifecycle rule","request_id":"rule-closing"}`
-	first := post("closing-task", closing, "user-token")
-	if _, err := taskops.New(st).Cancel(ctx, core.Intervention{TaskID: "closing-task", Action: core.InterventionCancel, ReasonCode: "obsolete"}); err != nil {
+	orders, err := c.st.ListTaskWorkOrdersSnapshot(c.ctx, id)
+	if err != nil {
 		t.Fatal(err)
 	}
-	closed := snapshot(t, "closing-task")
-	if replay := post("closing-task", closing, "user-token"); closed.Task.State != core.TaskClosed || replay.Code != http.StatusOK || replay.Body.String() != first.Body.String() {
-		t.Fatalf("closed replay: want 200 %s on a closed task, got %d %s on a %s task", first.Body, replay.Code, replay.Body, closed.Task.State)
+	events, err := c.st.ListEvents(c.ctx, id)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if after := snapshot(t, "closing-task"); !reflect.DeepEqual(after, closed) {
-		t.Fatalf("the closed replay wrote: want %+v, got %+v", closed, after)
+	if task.ID != id {
+		t.Fatalf("read task %s: got task %s", id, task.ID)
 	}
-	for _, tc := range []policyRow{
-		{"terminal/closed", "closing-task", `{"max_bounces":6,"reason":"lifecycle rule","request_id":"rule-closed"}`, "user-token", http.StatusConflict, "setup change conflict: terminal task closing-task cannot change policy"},
-		{"terminal/merged", "merged-task", `{"max_bounces":6,"reason":"lifecycle rule","request_id":"rule-merged"}`, "user-token", http.StatusConflict, "setup change conflict: terminal task merged-task cannot change policy"},
-		{"reused/closed", "closing-task", `{"max_bounces":7,"reason":"lifecycle rule","request_id":"rule-closing"}`, "user-token", http.StatusConflict, "setup change conflict: request_id rule-closing was already used for different inputs"},
+	task.SetupContract.Review.Seats = slices.Clone(task.SetupContract.Review.Seats)
+	current := laterRoundSnapshot{Task: task, Orders: orders}
+	for _, event := range events {
+		if event.Kind == "task.setup.changed" {
+			event.Payload = slices.Clone(event.Payload)
+			current.Setup = append(current.Setup, event)
+		}
+	}
+	return current
+}
+
+// requireStart checks that the case starts from the task its row names, so an
+// unchanged snapshot cannot come from a missing or wrong task.
+func (c *laterRoundHTTPCase) requireStart(t *testing.T, before laterRoundSnapshot, setupEvents int) {
+	t.Helper()
+	var orders []string
+	for _, order := range before.Orders {
+		orders = append(orders, order.ID+" "+string(order.State))
+	}
+	if before.Task.State != c.state || !slices.Equal(orders, c.orders) || len(before.Setup) != setupEvents {
+		t.Errorf("start of the case: want a %s task with orders %q and %d policy events, got a %s task with orders %q and %d",
+			c.state, c.orders, setupEvents, before.Task.State, orders, len(before.Setup))
+	}
+}
+
+func (c *laterRoundHTTPCase) requireUnchanged(t *testing.T, act string, before, after laterRoundSnapshot) {
+	t.Helper()
+	if reflect.DeepEqual(after, before) {
+		return
+	}
+	t.Errorf("%s wrote: the snapshot differs", act)
+	if !reflect.DeepEqual(after.Task, before.Task) {
+		t.Errorf("task differs: want %+v, got %+v", before.Task, after.Task)
+	}
+	if !reflect.DeepEqual(after.Orders, before.Orders) {
+		t.Errorf("order differs: want %+v, got %+v", before.Orders, after.Orders)
+	}
+	if !reflect.DeepEqual(after.Setup, before.Setup) {
+		t.Errorf("event list differs: want %d %+v, got %d %+v", len(before.Setup), before.Setup, len(after.Setup), after.Setup)
+	}
+}
+
+// accept posts the first write of a task and proves that it was stored: the
+// answer names the task and the request, the frozen policy becomes want, and
+// the one new event carries the request ID.
+func (c *laterRoundHTTPCase) accept(t *testing.T, task, body, token string, want config.PolicyContract) *httptest.ResponseRecorder {
+	t.Helper()
+	before := c.snapshot(t, task)
+	response := c.post(task, body, token)
+	stored := c.snapshot(t, task)
+	if response.Code != http.StatusOK {
+		t.Fatalf("write %s: want %d, got %d %s", body, http.StatusOK, response.Code, response.Body)
+	}
+	var request, payload struct {
+		RequestID string `json:"request_id"`
+	}
+	var result struct {
+		RequestID string `json:"request_id"`
+		Task      struct {
+			ID string `json:"id"`
+		} `json:"task"`
+	}
+	if err := json.Unmarshal([]byte(body), &request); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil || request.RequestID == "" || result.RequestID != request.RequestID || result.Task.ID != task {
+		t.Fatalf("answer to %s: want request %q and task %s, got %s err=%v", body, request.RequestID, task, response.Body, err)
+	}
+	if !reflect.DeepEqual(before.Task.SetupContract, c.contract) || !reflect.DeepEqual(stored.Task.SetupContract, want) {
+		t.Errorf("%s frozen policy after the change: want %+v to become %+v, got %+v to %+v", task, c.contract, want, before.Task.SetupContract, stored.Task.SetupContract)
+	}
+	if len(before.Setup) != 0 || len(stored.Setup) != 1 {
+		t.Fatalf("%s policy events: want 0 before the write and 1 after it, got %d and %d", task, len(before.Setup), len(stored.Setup))
+	}
+	if err := json.Unmarshal(stored.Setup[0].Payload, &payload); err != nil || payload.RequestID != request.RequestID {
+		t.Errorf("%s policy event: want request %q, got %s err=%v", task, request.RequestID, stored.Setup[0].Payload, err)
+	}
+	return response
+}
+
+// repeat posts a request that the store already answered. The answer is the
+// first one, byte for byte, and the repeat writes nothing.
+func (c *laterRoundHTTPCase) repeat(t *testing.T, act string, first *httptest.ResponseRecorder, task, body, token string) {
+	t.Helper()
+	before := c.snapshot(t, task)
+	again := c.post(task, body, token)
+	after := c.snapshot(t, task)
+	if again.Code != http.StatusOK {
+		t.Errorf("%s: want %d, got %d %s", act, http.StatusOK, again.Code, again.Body)
+	}
+	if again.Body.String() != first.Body.String() {
+		t.Errorf("%s: body mismatch: want the first answer %q, got %q", act, first.Body, again.Body)
+	}
+	c.requireUnchanged(t, act, before, after)
+}
+
+// requireClaim checks that a policy write left the claimed order with its
+// session.
+func (c *laterRoundHTTPCase) requireClaim(t *testing.T, orderID, session string) {
+	t.Helper()
+	claimed, err := c.st.GetWorkOrder(c.ctx, orderID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if claimed.State != core.WorkOrderClaimed || claimed.SessionID != session {
+		t.Errorf("lost session: claimed order %s after the change: want state=%s session=%s, got state=%s session=%s", orderID, core.WorkOrderClaimed, session, claimed.State, claimed.SessionID)
+	}
+}
+
+// requireControlWrite makes a valid write to a second task of the same store.
+// A refusal case expects no change, and a broken route or snapshot would show
+// no change too. This write proves that both can show one.
+func (c *laterRoundHTTPCase) requireControlWrite(t *testing.T) {
+	t.Helper()
+	c.createClaimedTask(t, "control-task", core.WorkOrderClaim{ClaimantID: "control-worker", SessionID: "control-session", ClientToken: "control-token"})
+	c.accept(t, "control-task", `{"later_round_review":"delta","reason":"control write","request_id":"control-1"}`, "user-token", c.deltaContract())
+	c.requireClaim(t, "control-task-implement-1", "control-session")
+}
+
+func (c *laterRoundHTTPCase) cancel(t *testing.T, task string) {
+	t.Helper()
+	if _, err := taskops.New(c.st).Cancel(c.ctx, core.Intervention{TaskID: task, Action: core.InterventionCancel, ReasonCode: "obsolete"}); err != nil {
+		t.Fatal(err)
+	}
+	c.state = core.TaskClosed
+	if closed := c.snapshot(t, task); closed.Task.State != core.TaskClosed {
+		t.Fatalf("task %s after the cancel: want %s, got %s", task, core.TaskClosed, closed.Task.State)
+	}
+}
+
+// deltaContract is the frozen policy after a write of later_round_review
+// alone: every other setting keeps its value.
+func (c *laterRoundHTTPCase) deltaContract() config.PolicyContract {
+	want := c.contract
+	want.LaterRoundReview = config.LaterRoundReviewDelta
+	return want
+}
+
+// closingContract is the frozen policy after closingWrite.
+func (c *laterRoundHTTPCase) closingContract() config.PolicyContract {
+	return config.PolicyContract{MaxBounces: 6, RefreshReview: config.RefreshReviewDelta, LaterRoundReview: config.LaterRoundReviewDelta, AdvisoryPolishMaxLines: 80,
+		Review: config.ReviewPanel{Seats: make([]config.ReviewSeat, 3)}, StageTimeouts: c.contract.StageTimeouts}
+}
+
+// The route admits later_round_review of full or delta under a user
+// credential, a nonblank reason, and a request ID, alone or with other review
+// settings such as refresh_review. It accepts a change of later_round_review
+// alone while an order is claimed, while a verdict is submitted, and on an
+// approved or waiting task. It refuses any other value and any unknown field.
+// Each case has its own store, and its row names the earlier write it needs,
+// so any case runs alone.
+func TestTaskPolicyLaterRoundReviewHTTP(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup laterRoundSetup
+		// earlier is the write that the case makes before the request under
+		// test, or empty.
+		earlier           string
+		task, body, token string
+		status            int
+		// cause is the whole error text of a refusal, or empty when the row
+		// states the status alone.
+		cause string
+	}{
+		{"write", laterClaimed, "", "later-task", laterWrite, "user-token", http.StatusOK, ""},
+		{"replay", laterClaimed, laterWrite, "later-task", laterWrite, "user-token", http.StatusOK, ""},
+		{"reused", laterClaimed, laterWrite, "later-task", `{"later_round_review":"full","reason":"review only new changes","request_id":"later-1"}`, "user-token", http.StatusConflict, "setup change conflict: request_id later-1 was already used for different inputs"},
+		{"invalid_later_round_review", laterClaimed, "", "later-task", `{"later_round_review":"none","reason":"x","request_id":"later-2"}`, "user-token", http.StatusBadRequest, "later_round_review must be full or delta"},
+		{"empty_later_round_review", laterClaimed, "", "later-task", `{"later_round_review":"","reason":"x","request_id":"later-3"}`, "user-token", http.StatusBadRequest, ""},
+		{"later_round_review_type", laterClaimed, "", "later-task", `{"later_round_review":true,"reason":"x","request_id":"later-4"}`, "user-token", http.StatusBadRequest, ""},
+		{"blank_reason", laterClaimed, "", "later-task", `{"later_round_review":"full","reason":" ","request_id":"later-5"}`, "user-token", http.StatusBadRequest, ""},
+		{"missing_request_id", laterClaimed, "", "later-task", `{"later_round_review":"full","reason":"x"}`, "user-token", http.StatusBadRequest, ""},
+		{"two_review_fields", laterClaimed, "", "later-task", `{"later_round_review":"delta","refresh_review":"full","reason":"x","request_id":"later-6"}`, "user-token", http.StatusOK, ""},
+		{"unknown_field", laterClaimed, "", "later-task", `{"unknown_policy_field":true,"reason":"x","request_id":"later-7"}`, "user-token", http.StatusBadRequest, ""},
+		{"two_objects", laterClaimed, "", "later-task", `{"later_round_review":"full","reason":"x","request_id":"later-8"} {}`, "user-token", http.StatusBadRequest, ""},
+		{"plan_state_beside_a_review_field", laterClaimed, "", "later-task", `{"later_round_review":"full","plan_state":"needed","reason":"x","request_id":"later-9"}`, "user-token", http.StatusBadRequest, ""},
+		{"mixed_claimed", laterClaimed, "", "later-task", `{"later_round_review":"full","review_distinct_models":true,"reason":"x","request_id":"later-10"}`, "user-token", http.StatusConflict, "setup change conflict: task later-task has a claimed attempt"},
+		{"no_token", laterClaimed, "", "later-task", `{"later_round_review":"full","reason":"x","request_id":"later-11"}`, "", http.StatusUnauthorized, ""},
+		{"other_token", laterClaimed, "", "later-task", `{"later_round_review":"full","reason":"x","request_id":"later-12"}`, "other-token", http.StatusUnauthorized, ""},
+		{"approved_write", laterApproved, "", "approved-task", `{"later_round_review":"delta","reason":"approved task","request_id":"later-13"}`, "user-token", http.StatusOK, ""},
+		{"invalid_max_bounces", laterClaimed, "", "later-task", `{"max_bounces":0,"reason":"lifecycle rule","request_id":"rule-invalid-max_bounces"}`, "user-token", http.StatusBadRequest, "max_bounces must be at least 1"},
+		{"invalid_refresh_review", laterClaimed, "", "later-task", `{"refresh_review":"none","reason":"lifecycle rule","request_id":"rule-invalid-refresh_review"}`, "user-token", http.StatusBadRequest, "refresh_review must be delta or full"},
+		{"invalid_review_min_seats", laterClaimed, "", "later-task", `{"review_min_seats":0,"reason":"lifecycle rule","request_id":"rule-invalid-review_min_seats"}`, "user-token", http.StatusBadRequest, "review_min_seats must be an integer from 1 to 100"},
+		{"invalid_advisory_polish_max_lines", laterClaimed, "", "later-task", `{"advisory_polish_max_lines":0,"reason":"lifecycle rule","request_id":"rule-invalid-advisory_polish_max_lines"}`, "user-token", http.StatusBadRequest, "advisory_polish_max_lines must be at least 1"},
+		{"unfrozen_max_bounces", laterUnfrozen, "", "unfrozen-task", `{"max_bounces":6,"reason":"lifecycle rule","request_id":"rule-unfrozen-max_bounces"}`, "user-token", http.StatusConflict, "setup change conflict: cannot override max_bounces, refresh_review, or review_min_seats on a task without a frozen policy"},
+		{"unfrozen_refresh_review", laterUnfrozen, "", "unfrozen-task", `{"refresh_review":"delta","reason":"lifecycle rule","request_id":"rule-unfrozen-refresh_review"}`, "user-token", http.StatusConflict, "setup change conflict: cannot override max_bounces, refresh_review, or review_min_seats on a task without a frozen policy"},
+		{"unfrozen_review_min_seats", laterUnfrozen, "", "unfrozen-task", `{"review_min_seats":3,"reason":"lifecycle rule","request_id":"rule-unfrozen-review_min_seats"}`, "user-token", http.StatusConflict, "setup change conflict: cannot override max_bounces, refresh_review, or review_min_seats on a task without a frozen policy"},
+		{"verify_stage_approved", laterApproved, "", "approved-task", `{"verify_stage":true,"reason":"lifecycle rule","request_id":"rule-verify-approved"}`, "user-token", http.StatusConflict, "setup change conflict: policy changes require a queued or submitted handoff"},
+		{"distinct_approved", laterApproved, "", "approved-task", `{"review_distinct_models":true,"reason":"lifecycle rule","request_id":"rule-distinct-approved"}`, "user-token", http.StatusConflict, "setup change conflict: policy changes require a queued or submitted handoff"},
+		{"mixed_approved", laterApproved, "", "approved-task", `{"later_round_review":"full","review_distinct_models":true,"reason":"lifecycle rule","request_id":"rule-mixed-approved"}`, "user-token", http.StatusConflict, "setup change conflict: policy changes require a queued or submitted handoff"},
+		{"waiting_write", laterWaiting, "", "waiting-task", `{"later_round_review":"delta","reason":"lifecycle rule","request_id":"rule-write-waiting"}`, "user-token", http.StatusOK, ""},
+		{"verify_stage_waiting", laterWaiting, "", "waiting-task", `{"verify_stage":true,"reason":"lifecycle rule","request_id":"rule-verify-waiting"}`, "user-token", http.StatusConflict, "setup change conflict: policy changes require a queued or submitted handoff"},
+		{"distinct_waiting", laterWaiting, "", "waiting-task", `{"review_distinct_models":true,"reason":"lifecycle rule","request_id":"rule-distinct-waiting"}`, "user-token", http.StatusConflict, "setup change conflict: policy changes require a queued or submitted handoff"},
+		{"mixed_waiting", laterWaiting, "", "waiting-task", `{"later_round_review":"full","review_distinct_models":true,"reason":"lifecycle rule","request_id":"rule-mixed-waiting"}`, "user-token", http.StatusConflict, "setup change conflict: policy changes require a queued or submitted handoff"},
+		{"verify_stage_claimed", laterClaimed, "", "later-task", `{"verify_stage":true,"reason":"lifecycle rule","request_id":"rule-verify-claimed"}`, "user-token", http.StatusConflict, "setup change conflict: task later-task has a claimed attempt"},
+		{"distinct_claimed", laterClaimed, "", "later-task", `{"review_distinct_models":true,"reason":"lifecycle rule","request_id":"rule-distinct-claimed"}`, "user-token", http.StatusConflict, "setup change conflict: task later-task has a claimed attempt"},
+		{"verdict_write", laterVerdict, "", "verdict-task", `{"later_round_review":"delta","reason":"lifecycle rule","request_id":"rule-write-verdict"}`, "user-token", http.StatusOK, ""},
+		{"verify_stage_verdict", laterVerdict, "", "verdict-task", `{"verify_stage":true,"reason":"lifecycle rule","request_id":"rule-verify-verdict"}`, "user-token", http.StatusConflict, "setup change conflict: task verdict-task has an in-flight review verdict"},
+		{"distinct_verdict", laterVerdict, "", "verdict-task", `{"review_distinct_models":true,"reason":"lifecycle rule","request_id":"rule-distinct-verdict"}`, "user-token", http.StatusConflict, "setup change conflict: task verdict-task has an in-flight review verdict"},
+		{"mixed_verdict", laterVerdict, "", "verdict-task", `{"later_round_review":"full","review_distinct_models":true,"reason":"lifecycle rule","request_id":"rule-mixed-verdict"}`, "user-token", http.StatusConflict, "setup change conflict: task verdict-task has an in-flight review verdict"},
+		{"five_fields", laterClosing, "", "closing-task", closingWrite, "user-token", http.StatusOK, ""},
+		{"terminal_closed", laterClosed, closingWrite, "closing-task", `{"max_bounces":6,"reason":"lifecycle rule","request_id":"rule-closed"}`, "user-token", http.StatusConflict, "setup change conflict: terminal task closing-task cannot change policy"},
+		{"terminal_merged", laterMerged, "", "merged-task", `{"max_bounces":6,"reason":"lifecycle rule","request_id":"rule-merged"}`, "user-token", http.StatusConflict, "setup change conflict: terminal task merged-task cannot change policy"},
+		{"reused_closed", laterClosed, closingWrite, "closing-task", `{"max_bounces":7,"reason":"lifecycle rule","request_id":"rule-closing"}`, "user-token", http.StatusConflict, "setup change conflict: request_id rule-closing was already used for different inputs"},
 	} {
-		check(tc)
+		t.Run(tc.name, func(t *testing.T) {
+			c := newLaterRoundHTTPCase(t, tc.setup)
+			want := c.deltaContract()
+			if tc.setup == laterClosing || tc.setup == laterClosed {
+				want = c.closingContract()
+			}
+			var first *httptest.ResponseRecorder
+			setupEvents := 0
+			if tc.earlier != "" {
+				setupEvents = 1
+				first = c.accept(t, tc.task, tc.earlier, "user-token", want)
+			}
+			if tc.setup == laterClosed {
+				c.cancel(t, tc.task)
+			}
+			before := c.snapshot(t, tc.task)
+			c.requireStart(t, before, setupEvents)
+
+			switch {
+			case tc.status != http.StatusOK:
+				response := c.post(tc.task, tc.body, tc.token)
+				if response.Code != tc.status || response.Body.Len() == 0 {
+					t.Errorf("want %d with a body, got %d %q", tc.status, response.Code, response.Body)
+				}
+				if tc.cause != "" {
+					var refusal struct {
+						Error string `json:"error"`
+					}
+					err := json.Unmarshal(response.Body.Bytes(), &refusal)
+					if err != nil || refusal.Error != tc.cause {
+						t.Errorf("cause mismatch: want %q, got %q err=%v", tc.cause, refusal.Error, err)
+					}
+				}
+				after := c.snapshot(t, tc.task)
+				c.requireUnchanged(t, "the refusal", before, after)
+				// An earlier write already showed that the route and the
+				// snapshot see a change.
+				if tc.earlier == "" {
+					c.requireControlWrite(t)
+				}
+			case tc.earlier != "":
+				c.repeat(t, "the repeat", first, tc.task, tc.body, tc.token)
+			case tc.setup == laterClosing:
+				// A closed task answers a repeat with its first result before
+				// the terminal refusal.
+				first = c.accept(t, tc.task, tc.body, tc.token, want)
+				c.repeat(t, "the repeat before the cancel", first, tc.task, tc.body, tc.token)
+				c.cancel(t, tc.task)
+				c.repeat(t, "the repeat after the cancel", first, tc.task, tc.body, tc.token)
+			default:
+				c.accept(t, tc.task, tc.body, tc.token, want)
+				if tc.setup == laterClaimed {
+					c.requireClaim(t, "later-task-implement-1", "session")
+				}
+			}
+		})
 	}
 }
 
