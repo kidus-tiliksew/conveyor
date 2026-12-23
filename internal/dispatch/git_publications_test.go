@@ -29,6 +29,111 @@ func TestSourceIssueNumberEnforcesConfiguredRepository(t *testing.T) {
 	}
 }
 
+// TestTaskIssueSource states which sources name a GitHub issue, so intake and
+// publication read a source the same way (req-intake-and-triage REQ-4;
+// component-task-lifecycle).
+func TestTaskIssueSource(t *testing.T) {
+	for _, tc := range []struct {
+		source string
+		want   bool
+	}{
+		{"github:org/api#7", true},
+		{"GitHub:Org/Api#7", true},
+		{" github:org/api#7 ", true},
+		{"https://github.com/org/api/issues/7", true},
+		{"https://github.com/org/api/ISSUES/7", true},
+		{"//github.com/org/api/issues/7", true},
+		{"http://GITHUB.com/org/api/issues/7", true},
+		{"github:release", false},
+		{"github:org/api#0", false},
+		{"github:org/api#x", false},
+		{"https://github.com/org/api/pull/7", false},
+		{"https://example.com/org/api/issues/7", false},
+		{"mcp:issue-7", false},
+		{"cli", false},
+		// The number reads as strconv.Atoi reads it.
+		{"github:org/api#+7", true},
+		{"github:org/api#007", true},
+		{"github:org/api#-7", false},
+		{"github:org/api#99999999999999999999", false},
+		// A slug is one nonempty owner and one nonempty repository.
+		{"github:release#7", false},
+		{"github:/api#7", false},
+		{"github:org/#7", false},
+		{"github:org/api/extra#7", false},
+		{"https://github.com/org//issues/7", false},
+		{"custom://github.com/org/api/issues/7", true},
+		{"github:other/api#7", true},
+		{"https://github.com/other/api/issues/7", true},
+	} {
+		if got := core.TaskSourceNamesIssue(tc.source); got != tc.want {
+			t.Errorf("source=%q names an issue=%t, want %t", tc.source, got, tc.want)
+		}
+	}
+}
+
+// TestStoredIssuePublication pins what publication reads from a stored source.
+// Every number and error is the output of the two functions at commit
+// 75b9a60591bd, before their parser moved, so a stored task publishes as before.
+func TestStoredIssuePublication(t *testing.T) {
+	const (
+		otherSlug = `GitHub source repository "other/api" does not match configured repository "org/api"`
+		invalid   = `invalid GitHub source issue `
+	)
+	for _, tc := range []struct {
+		source string
+		// pullRequest is the number the pull request closes, in any letter case.
+		pullRequest int
+		// approved and approvedErr are the case-sensitive read of an approved plan.
+		approved    int
+		approvedErr string
+	}{
+		{"github:org/api#7", 7, 7, ""},
+		{"GitHub:Org/Api#7", 7, 0, ""},
+		{" github:org/api#7 ", 7, 7, ""},
+		{"https://github.com/org/api/issues/7", 7, 7, ""},
+		{"https://github.com/org/api/ISSUES/7", 7, 0, ""},
+		{"//github.com/org/api/issues/7", 7, 7, ""},
+		{"http://GITHUB.com/org/api/issues/7", 7, 7, ""},
+		{"github:release", 0, 0, ""},
+		{"github:org/api#0", 0, 0, invalid + `"github:org/api#0"`},
+		{"github:org/api#x", 0, 0, invalid + `"github:org/api#x"`},
+		{"https://github.com/org/api/pull/7", 0, 0, ""},
+		{"https://example.com/org/api/issues/7", 0, 0, ""},
+		{"mcp:issue-7", 0, 0, ""},
+		{"cli", 0, 0, ""},
+		{"github:org/api#+7", 7, 7, ""},
+		{"github:org/api#007", 7, 7, ""},
+		{"github:org/api#-7", 0, 0, invalid + `"github:org/api#-7"`},
+		{"github:org/api#99999999999999999999", 0, 0, invalid + `"github:org/api#99999999999999999999"`},
+		{"github:release#7", 0, 0, `GitHub source repository "release" does not match configured repository "org/api"`},
+		{"github:/api#7", 0, 0, `GitHub source repository "/api" does not match configured repository "org/api"`},
+		{"github:org/#7", 0, 0, `GitHub source repository "org/" does not match configured repository "org/api"`},
+		{"github:org/api/extra#7", 0, 0, `GitHub source repository "org/api/extra" does not match configured repository "org/api"`},
+		{"https://github.com/org//issues/7", 0, 0, `GitHub source repository "org/" does not match configured repository "org/api"`},
+		{"custom://github.com/org/api/issues/7", 7, 7, ""},
+		{"github:other/api#7", 0, 0, otherSlug},
+		{"https://github.com/other/api/issues/7", 0, 0, otherSlug},
+		{"github:other/api#x", 0, 0, otherSlug},
+	} {
+		if got := sameRepositorySourceIssue("org/api", tc.source); got != tc.pullRequest {
+			t.Errorf("source=%q pull request closes %d, want %d", tc.source, got, tc.pullRequest)
+		}
+		got, err := sourceIssueNumber("org/api", tc.source)
+		message := ""
+		if err != nil {
+			message = err.Error()
+		}
+		if got != tc.approved || message != tc.approvedErr {
+			t.Errorf("source=%q approved plan reads %d err=%q, want %d err=%q", tc.source, got, message, tc.approved, tc.approvedErr)
+		}
+	}
+	// A malformed slug that equals the configured one still reads as before.
+	if got, err := sourceIssueNumber("release", "github:release#7"); got != 7 || err != nil {
+		t.Errorf("malformed slug reads %d err=%v, want 7", got, err)
+	}
+}
+
 func TestPRBodyClosesDurablyAssociatedIssue(t *testing.T) {
 	task := core.Task{ID: "task-1", Source: "cli", GitHub: &core.GitHubLifecycle{IssueNumber: 42}}
 	body := PRBody(task, PRBodyContext{}, core.Artifact{
