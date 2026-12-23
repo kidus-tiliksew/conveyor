@@ -288,6 +288,21 @@ func seedE03TargetRetry(t *testing.T, x Fixture) e03TargetCase {
 					t.Fatalf("retry stored %+v, want seat %d of round 2 queued", stored, order.ReviewSeat)
 				}
 			}
+			// These two checks report and go on, so that a record which the
+			// other task lost shows as well.
+			rounds, err := x.Backend.ListReviewRoundSeats(x.Context, task.ID)
+			requireOK(t, err)
+			if i := slices.IndexFunc(rounds, func(round store.ReviewRoundSeats) bool { return round.ReviewRound == 2 }); i < 0 || rounds[i].SeatCount != 2 {
+				t.Errorf("retry left the round records %+v, want round 2 with two seats", rounds)
+			}
+			stored, err := x.Backend.ListJobs(x.Context, task.ID)
+			requireOK(t, err)
+			for _, order := range orders {
+				jobID := storedOrder(t, x, order).JobID
+				if i := slices.IndexFunc(stored, func(job core.Job) bool { return job.ID == jobID }); jobID != order.JobID || i < 0 || stored[i].State != core.JobPending || stored[i].Stage != core.StageReview {
+					t.Errorf("round 2 order %s links job %q in the jobs %+v, want %s pending", order.ID, jobID, stored, order.JobID)
+				}
+			}
 		},
 	}
 }
@@ -393,6 +408,14 @@ func snapE03Target(t *testing.T, x Fixture, label string, c e03TargetCase) e03Ta
 		Events []core.Event
 	}{task, map[string]core.WorkOrder{}, map[int]store.ReviewRoundSeats{}, map[string]core.Job{}, events}
 	for _, order := range orders {
+		// The stored read leaves these three fields out, and the projected read
+		// has them. The projected read also shows a stored stale order as
+		// queued, so every other field stays as stored.
+		projected, err := x.Backend.GetWorkOrder(x.Context, order.ID)
+		requireOK(t, err)
+		order.ServedRequirementSnapshot = projected.ServedRequirementSnapshot
+		order.GovernanceSnapshot = projected.GovernanceSnapshot
+		order.GovernanceSnapshotDigest = projected.GovernanceSnapshotDigest
 		record.Orders[order.ID] = order
 	}
 	for _, round := range rounds {
@@ -423,7 +446,8 @@ func snapE03Target(t *testing.T, x Fixture, label string, c e03TargetCase) e03Ta
 
 // freezeE03Target copies every field of value, also the fields that JSON
 // leaves out, into text keyed by path. A time becomes its instant, so a
-// location or a monotonic reading makes no difference.
+// location or a monotonic reading makes no difference. A nil map or slice
+// differs from an empty one.
 func freezeE03Target(value any) map[string]string {
 	fields := map[string]string{}
 	var walk func(path string, v reflect.Value)
@@ -435,6 +459,8 @@ func freezeE03Target(value any) map[string]string {
 				return
 			}
 			walk(path, v.Elem())
+		case (v.Kind() == reflect.Map || v.Kind() == reflect.Slice) && v.IsNil():
+			fields[path] = "nil"
 		case v.Type() == reflect.TypeFor[time.Time]():
 			fields[path] = v.Interface().(time.Time).UTC().Format(time.RFC3339Nano)
 		case v.Kind() == reflect.Struct:
@@ -447,7 +473,7 @@ func freezeE03Target(value any) map[string]string {
 				walk(fmt.Sprintf("%s[%v]", path, key), v.MapIndex(key))
 			}
 		case v.Kind() == reflect.Slice && v.Type().Elem().Kind() == reflect.Uint8:
-			fields[path] = string(v.Bytes())
+			fields[path] = "bytes " + string(v.Bytes())
 		case v.Kind() == reflect.Slice:
 			fields[path] = fmt.Sprintf("%d entries", v.Len())
 			for i := range v.Len() {
