@@ -188,7 +188,8 @@ func (h *fixHarness) fixReport(key string, task core.Task, edit func(*store.Feed
 // check runs one fix check of the report and waits for it.
 func (h *fixHarness) check(report store.FeedbackReport) store.FeedbackReport {
 	h.t.Helper()
-	h.server.feedbackJobEnv().checkFix("alpha", report.ID, report.FixTaskID)
+	jobs, _ := h.server.acceptFeedbackJobs("alpha")
+	jobs.checkFix("alpha", report.ID, report.FixTaskID)
 	h.settle()
 	return h.reportByKey(report.Key)
 }

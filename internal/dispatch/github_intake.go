@@ -23,6 +23,13 @@ import (
 // the same issue file one task.
 var intakeLock sync.Mutex
 
+// The two parts of an intake that an archive's notice does not cancel have
+// their own time limits: the label move, and the local finish after it.
+const (
+	issueLabelsTimeout = 30 * time.Second
+	issueFinishTimeout = 15 * time.Second
+)
+
 // IntakeReadyIssue files one task for a conveyor:ready issue of a configured
 // repository, as the issue poll does for each listed issue. An issue already
 // taken in, or a repository the workspace does not configure, is skipped.
@@ -72,6 +79,11 @@ func (d *Dispatcher) TakeInReadyIssue(ctx, forgeCtx context.Context, workspace s
 		}
 		id = core.NewTaskID()
 		task := core.Task{ID: id, Workspace: workspace, Source: source, Title: title, Body: issue.Body, Level: core.L2, Repo: repo.Name, BaseBranch: repo.Base, Branch: gitx.BranchName(id), State: core.TaskClaiming, NextStage: core.StageTriage, CreatedAt: time.Now().UTC()}
+		// The wait for the lock and the reads above can outlast the run that
+		// accepted the issue.
+		if err := store.CheckWorkspaceRun(ctx); err != nil {
+			return err
+		}
 		if err := d.Store.CreateTask(store.WithTaskTitleRedactions(ctx, titleStats), task); err != nil {
 			return err
 		}
@@ -79,10 +91,14 @@ func (d *Dispatcher) TakeInReadyIssue(ctx, forgeCtx context.Context, workspace s
 	if err := d.MarkIssueDispatched(forgeCtx, repo.GitHub, issue.Number, id); err != nil {
 		return fmt.Errorf("move labels of %s: %w", source, err)
 	}
-	if _, err := taskops.New(d.Store).Perform(ctx, id, taskops.Command{Kind: core.TaskIntakeFinalize}); err != nil {
+	// The labels moved, so nothing lists the issue again. The finish sends no
+	// request and completes also when an archive cancelled the caller.
+	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), issueFinishTimeout)
+	defer cancel()
+	if _, err := taskops.New(d.Store).Perform(finish, id, taskops.Command{Kind: core.TaskIntakeFinalize}); err != nil {
 		return fmt.Errorf("finalize intake of %s: %w", source, err)
 	}
-	d.Enqueue(ctx, id)
+	d.Enqueue(finish, id)
 	return nil
 }
 

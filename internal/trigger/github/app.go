@@ -118,8 +118,9 @@ func (c *AppClient) runner(token, workspace string) AppRunner {
 	return RESTRunner(token, AppIdentity(workspace))
 }
 func appOperationError(workspace string, err error) error {
-	if err == nil {
-		return nil
+	if err == nil || RequestRefused(err) != nil {
+		// A refused request never reached GitHub, so it is no App failure.
+		return err
 	}
 	// RESTRunner has no status field on errors; its stable HTTP 404 text is the
 	// existing seam for an installation GitHub deliberately hides from the app.

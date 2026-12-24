@@ -54,6 +54,70 @@ func RESTRunner(token, identity string) func(context.Context, ...string) ([]byte
 	return ghWithTokenAndIdentity(token, identity)
 }
 
+type requestGateKey struct{}
+
+// WithRequestGate makes gate decide right before each GitHub request under ctx
+// whether it may go out. Background work of a workspace sets one, and a person's
+// own request and a queue job set none.
+func WithRequestGate(ctx context.Context, gate func(context.Context) error) context.Context {
+	return context.WithValue(ctx, requestGateKey{}, gate)
+}
+
+// CheckRequestGate asks the gate of ctx. Work that does something else than a
+// GitHub request asks it here, too. Without a gate nothing is read.
+func CheckRequestGate(ctx context.Context) error {
+	if gate, ok := ctx.Value(requestGateKey{}).(func(context.Context) error); ok {
+		return gate(ctx)
+	}
+	return nil
+}
+
+// RequestRefusedError is a gate's refusal. No request went out, so it is no
+// answer of GitHub, has no forge category, and is never recorded as a result.
+type RequestRefusedError struct {
+	// Unread is set when the workspace state could not be read. The work can be
+	// tried again. Otherwise the workspace was archived and the work is over.
+	Unread bool
+}
+
+func (e *RequestRefusedError) Error() string {
+	if e.Unread {
+		return "the state of the workspace could not be read, so its background work stopped"
+	}
+	return "the workspace was archived, so its background work stopped"
+}
+
+// RequestRefused returns the gate's refusal that err carries, or nil.
+func RequestRefused(err error) *RequestRefusedError {
+	var refused *RequestRefusedError
+	errors.As(err, &refused)
+	return refused
+}
+
+// GatedClient returns the client for one request under ctx. A redirect is a
+// request of its own, so it asks the gate, too. Without a gate the client is
+// returned as it is.
+func GatedClient(ctx context.Context, client *http.Client) *http.Client {
+	if ctx.Value(requestGateKey{}) == nil {
+		return client
+	}
+	gated, follow := *client, client.CheckRedirect
+	gated.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if err := CheckRequestGate(ctx); err != nil {
+			return err
+		}
+		if follow != nil {
+			return follow(req, via)
+		}
+		// The rule of a client that has none.
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	}
+	return &gated
+}
+
 type restClient struct {
 	http     *http.Client
 	baseURL  string
@@ -155,6 +219,10 @@ func statusCategory(status int, header http.Header) ForgeErrorCategory {
 // body that cannot be read is a forge_response failure whatever the status,
 // and a refused status with a readable body is a failure of the category the
 // status decides.
+//
+// Every request to the REST API passes here: first requests, later pages,
+// retries, writes, and the App's own token and repository requests. The gate of
+// ctx is therefore asked here, right before the request, and nowhere else.
 func (c *restClient) exchange(ctx context.Context, method, endpoint, accept string, body any) ([]byte, responseSignals, error) {
 	var payload io.Reader
 	if body != nil {
@@ -178,7 +246,16 @@ func (c *restClient) exchange(ctx context.Context, method, endpoint, accept stri
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	response, err := c.http.Do(req)
+	if err := CheckRequestGate(ctx); err != nil {
+		return nil, responseSignals{}, err
+	}
+	response, err := GatedClient(ctx, c.http).Do(req)
+	if refused := RequestRefused(err); refused != nil {
+		if response != nil {
+			response.Body.Close()
+		}
+		return nil, responseSignals{}, refused
+	}
 	if err != nil {
 		return nil, responseSignals{}, &Error{Category: ForgeRequest, Err: fmt.Errorf("GitHub REST transport: %w", c.safeError(err))}
 	}

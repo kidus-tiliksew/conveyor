@@ -41,7 +41,7 @@ var alarmRetryMin = 5 * time.Second
 
 // alarmLoop runs one workspace's deadline alarm.
 func (rt *Runtime) alarmLoop(ws *workspace) {
-	defer rt.wg.Done()
+	defer rt.setAlarmTarget(ws, time.Time{})
 	// Subscribe before the first read, so a deadline recorded while the
 	// first fire runs waits in the subscription.
 	notices := rt.hub.Subscribe(ws.id, changes.Deadline)
@@ -64,13 +64,24 @@ func (rt *Runtime) alarmLoop(ws *workspace) {
 		ticks++
 		start := rt.opts.Now().UTC()
 		lastFire = start
+		// A workspace that may not work arms no timer, so it sends no further
+		// statement until a notice arrives. A failed check is retried.
+		pass, open, err := rt.admitClock(ws)
+		if err != nil || !open {
+			stored, pending, retryAt = time.Time{}, time.Time{}, time.Time{}
+			if err != nil && !errors.Is(err, context.Canceled) {
+				rt.opts.Logf("logqueue: workspace %s: order clock: %v", ws.id, err)
+				scheduleRetry()
+			}
+			return
+		}
 		failed := false
-		if err := rt.runClock(ws, ticks); err != nil {
+		if err := rt.runClock(pass, ws, ticks); err != nil {
 			failed = true
 		}
 		// A failed rescue keeps a retry target: lastFire moves past the stuck
 		// claim's rescue time, so nothing else would bring the alarm back.
-		if err := rt.rescue(rt.loopCtx, ws); err != nil && !errors.Is(err, context.Canceled) {
+		if err := rt.rescue(ws.ctx, ws); err != nil && !errors.Is(err, context.Canceled) {
 			rt.opts.Logf("logqueue: workspace %s: rescue: %v", ws.id, err)
 			failed = true
 		}
@@ -105,7 +116,7 @@ func (rt *Runtime) alarmLoop(ws *workspace) {
 		}
 		rt.setAlarmTarget(ws, target)
 		select {
-		case <-rt.loopCtx.Done():
+		case <-ws.ctx.Done():
 			if timer != nil {
 				timer.Stop()
 			}
@@ -138,9 +149,23 @@ func (rt *Runtime) alarmLoop(ws *workspace) {
 	}
 }
 
+// admitClock admits one pass of the order clock and returns its context. A drop
+// does not cancel that context, because a pass that runs may finish.
+func (rt *Runtime) admitClock(ws *workspace) (context.Context, bool, error) {
+	if rt.opts.AdmitClock == nil {
+		open, err := rt.admit(ws.ctx, ws)
+		return ws.work, open, err
+	}
+	pass, open, err := rt.opts.AdmitClock(ws.work, ws.id)
+	if err != nil {
+		err = fmt.Errorf("workspace check: %w", err)
+	}
+	return pass, open, err
+}
+
 // runClock runs the order_clock registration's handler, when one is
 // registered.
-func (rt *Runtime) runClock(ws *workspace, tick int) error {
+func (rt *Runtime) runClock(ctx context.Context, ws *workspace, tick int) error {
 	reg, ok := rt.registration(rt.clockKind)
 	if !ok {
 		return nil
@@ -150,7 +175,7 @@ func (rt *Runtime) runClock(ws *workspace, tick int) error {
 		return err
 	}
 	job := queue.Job{WorkspaceID: ws.id, ID: fmt.Sprintf("clock/%s@%d", ws.id, tick), Kind: rt.clockKind, Attempt: 1, MaxAttempts: 1, Args: args}
-	if err := reg.Handle(rt.runCtx, job); err != nil {
+	if err := reg.Handle(ctx, job); err != nil {
 		if errors.Is(err, context.Canceled) {
 			return nil
 		}
@@ -166,7 +191,7 @@ func (rt *Runtime) readDeadline(ws *workspace, after time.Time) (time.Time, erro
 	if rt.opts.Deadlines == nil {
 		return time.Time{}, nil
 	}
-	next, ok, err := rt.opts.Deadlines(rt.loopCtx, ws.id, after)
+	next, ok, err := rt.opts.Deadlines(ws.ctx, ws.id, after)
 	if err != nil {
 		if !errors.Is(err, context.Canceled) {
 			rt.opts.Logf("logqueue: workspace %s: next deadline: %v", ws.id, err)

@@ -2,11 +2,15 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/trigger/github"
 )
 
 // The workspace events that record an archive and a restore. Each one is
@@ -106,6 +110,197 @@ type WorkspaceArchiveStore interface {
 	// WorkspaceArchivePreview counts one live workspace at one time. An
 	// archived or missing workspace is ErrNotFound.
 	WorkspaceArchivePreview(ctx context.Context, id string) (WorkspaceArchivePreview, error)
+	// WorkspaceRunStates reads the run state of the named workspaces in one
+	// snapshot, keyed by workspace ID, and of every workspace when none is
+	// named. An unknown workspace is left out. A failed read returns no
+	// states, so a caller never mistakes a partial answer for a removed
+	// workspace.
+	WorkspaceRunStates(ctx context.Context, ids ...string) (map[string]WorkspaceRunState, error)
+}
+
+// WorkspaceRunState is what a server needs to know to run or stop the
+// background work of one workspace. Restores counts the committed restores.
+// Change notices can merge, so a server that finds a live workspace with a
+// higher count than before has missed a whole archive.
+type WorkspaceRunState struct {
+	Archived bool
+	Restores int64
+}
+
+// WorkspaceStateReader is the part of WorkspaceArchiveStore that background
+// work reads before it acts.
+type WorkspaceStateReader interface {
+	WorkspaceArchived(ctx context.Context, id string) (bool, error)
+	WorkspaceRunStates(ctx context.Context, ids ...string) (map[string]WorkspaceRunState, error)
+}
+
+// WorkspaceRun names the uninterrupted period in which a workspace runs: the
+// time since its latest restore. The first step that accepts background work
+// reads it once, and the work carries it in its context. An archive therefore
+// ends the work, also when a restore follows.
+type WorkspaceRun struct {
+	ID       string
+	Restores int64
+	// State is where the work reads later whether its run still lasts.
+	State WorkspaceStateReader
+}
+
+type workspaceRunKey struct{}
+
+// WithWorkspaceRun makes ctx carry the run. Every GitHub request under ctx then
+// checks it right before it goes out, and CheckWorkspaceRun does so for any
+// other act. A zero run carries nothing.
+func WithWorkspaceRun(ctx context.Context, run WorkspaceRun) context.Context {
+	if run.State == nil {
+		return ctx
+	}
+	return github.WithRequestGate(context.WithValue(ctx, workspaceRunKey{}, run), checkWorkspaceRun)
+}
+
+// WorkspaceRunFrom returns the run that ctx carries for the workspace.
+func WorkspaceRunFrom(ctx context.Context, id string) (WorkspaceRun, bool) {
+	run, ok := ctx.Value(workspaceRunKey{}).(WorkspaceRun)
+	return run, ok && run.ID == id
+}
+
+// AcceptWorkspaceRun reads the run that accepts new work now. open is false for
+// an archived workspace.
+func AcceptWorkspaceRun(ctx context.Context, reader WorkspaceStateReader, id string) (run WorkspaceRun, open bool, err error) {
+	states, err := reader.WorkspaceRunStates(ctx, id)
+	if err != nil {
+		return WorkspaceRun{}, false, err
+	}
+	state, ok := states[id]
+	if !ok {
+		return WorkspaceRun{}, false, WorkspaceArchiveNotFound(id)
+	}
+	return WorkspaceRun{ID: id, Restores: state.Restores, State: reader}, !state.Archived, nil
+}
+
+// WorkspaceOpen reports from the stored state whether the workspace may do
+// background work now. Work that carries a run may act only in that run. An
+// unreadable state is an error, and no caller takes it as live or as archived.
+func WorkspaceOpen(ctx context.Context, reader WorkspaceStateReader, id string) (bool, error) {
+	run, carried := WorkspaceRunFrom(ctx, id)
+	if !carried {
+		archived, err := reader.WorkspaceArchived(ctx, id)
+		return err == nil && !archived, err
+	}
+	current, open, err := AcceptWorkspaceRun(ctx, reader, id)
+	return err == nil && open && current.Restores == run.Restores, err
+}
+
+type workspaceWorkKey struct{}
+
+// workspaceWork is one piece of background work. refusal is the first refusal
+// inside it, and end cancels its context.
+type workspaceWork struct {
+	refusal atomic.Pointer[github.RequestRefusedError]
+	end     context.CancelFunc
+}
+
+// RunWorkspaceWork runs one piece of background work whose context carries a
+// run. The first refused request or check inside it ends that context, so the
+// work starts nothing more and records nothing for the refusal. It then returns
+// the refusal, a *github.RequestRefusedError, and otherwise the work's error.
+func RunWorkspaceWork(ctx context.Context, work func(context.Context) error) error {
+	scoped, end := context.WithCancel(ctx)
+	defer end()
+	piece := &workspaceWork{end: end}
+	err := work(context.WithValue(scoped, workspaceWorkKey{}, piece))
+	if refusal := piece.refusal.Load(); refusal != nil {
+		return refusal
+	}
+	return err
+}
+
+// WorkspaceWorkRefusal returns the refusal that ended the piece of work of ctx,
+// or nil. It also answers under a context that outlives the work's end.
+func WorkspaceWorkRefusal(ctx context.Context) error {
+	if piece, ok := ctx.Value(workspaceWorkKey{}).(*workspaceWork); ok {
+		if refusal := piece.refusal.Load(); refusal != nil {
+			return refusal
+		}
+	}
+	return nil
+}
+
+// WorkspaceWorkOver reports whether err says that the workspace of the work was
+// archived. Nothing tries such work again.
+func WorkspaceWorkOver(err error) bool {
+	refused := github.RequestRefused(err)
+	return refused != nil && !refused.Unread
+}
+
+// CheckWorkspaceRun returns a refusal when the run that ctx carries has ended,
+// or when that cannot be read. Without a carried run it reads nothing and
+// allows the act.
+func CheckWorkspaceRun(ctx context.Context) error { return github.CheckRequestGate(ctx) }
+
+func checkWorkspaceRun(ctx context.Context) error {
+	if err := WorkspaceWorkRefusal(ctx); err != nil {
+		return err
+	}
+	run := ctx.Value(workspaceRunKey{}).(WorkspaceRun)
+	open, err := WorkspaceOpen(ctx, run.State, run.ID)
+	if open {
+		return nil
+	}
+	if err != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	refusal := &github.RequestRefusedError{Unread: err != nil}
+	if piece, ok := ctx.Value(workspaceWorkKey{}).(*workspaceWork); ok {
+		piece.refusal.CompareAndSwap(nil, refusal)
+		piece.end()
+	}
+	return refusal
+}
+
+// ArchivedWorkspaceOf names the first archived workspace among ids, or nothing
+// when all of them are live. One read answers for all, so an archive cannot
+// slip between two of them.
+func ArchivedWorkspaceOf(ctx context.Context, reader WorkspaceStateReader, ids ...string) (string, error) {
+	states, err := reader.WorkspaceRunStates(ctx, ids...)
+	if err != nil {
+		return "", err
+	}
+	for _, id := range ids {
+		state, ok := states[id]
+		if !ok {
+			return "", WorkspaceArchiveNotFound(id)
+		}
+		if state.Archived {
+			return id, nil
+		}
+	}
+	return "", nil
+}
+
+// ErrWorkspaceSettingsNotLoaded refuses a restore because this server cannot
+// run the workspace with its stored settings.
+var ErrWorkspaceSettingsNotLoaded = errors.New("the workspace settings do not load on this server")
+
+type workspaceRestoreCheckKey struct{}
+
+// WithWorkspaceRestoreCheck makes a restore under ctx test the stored settings
+// document before it writes anything. The command calls check while it holds
+// the workspace lock, so check must not read or write the store.
+func WithWorkspaceRestoreCheck(ctx context.Context, check func(id string, configYAML []byte) error) context.Context {
+	return context.WithValue(ctx, workspaceRestoreCheckKey{}, check)
+}
+
+// CheckWorkspaceRestore runs the check of ctx, if it has one, on the settings
+// that the caller read under the workspace lock.
+func CheckWorkspaceRestore(ctx context.Context, id string, configYAML []byte) error {
+	check, _ := ctx.Value(workspaceRestoreCheckKey{}).(func(string, []byte) error)
+	if check == nil {
+		return nil
+	}
+	if err := check(id, configYAML); err != nil {
+		return fmt.Errorf("%w: %w", ErrWorkspaceSettingsNotLoaded, err)
+	}
+	return nil
 }
 
 // WorkspaceArchiveActor returns the ID of the person who acts in ctx. An
@@ -265,6 +460,9 @@ func (m *volatileMemory) RestoreWorkspace(ctx context.Context, id string) (Works
 	if len(m.archivedOperatorRowsLocked(userID, id)) == 0 {
 		return WorkspaceArchiveState{}, WorkspaceArchiveNotFound(id)
 	}
+	if err := CheckWorkspaceRestore(ctx, id, []byte(record.ConfigYAML)); err != nil {
+		return WorkspaceArchiveState{}, err
+	}
 	record.Archived, record.ArchivedAt, record.ArchivedBy = false, nil, ""
 	if err := RunIdentityTestHook(ctx, IdentityHookWorkspaceArchiveBeforeCommit); err != nil {
 		return WorkspaceArchiveState{}, err
@@ -294,6 +492,34 @@ func (m *volatileMemory) WorkspaceArchived(_ context.Context, id string) (bool, 
 		return false, WorkspaceArchiveNotFound(id)
 	}
 	return record.Archived, nil
+}
+
+// WorkspaceRunStates implements WorkspaceArchiveStore.
+func (m *volatileMemory) WorkspaceRunStates(_ context.Context, ids ...string) (map[string]WorkspaceRunState, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	// Events without a task share one list for every workspace, so the payload
+	// says which workspace a restore belongs to.
+	restores := map[string]int64{}
+	for _, event := range m.events[""] {
+		if event.Kind != WorkspaceRestoredEvent {
+			continue
+		}
+		var restored struct {
+			WorkspaceID string `json:"workspace_id"`
+		}
+		if err := json.Unmarshal(event.Payload, &restored); err != nil {
+			return nil, fmt.Errorf("read a restore event: %w", err)
+		}
+		restores[restored.WorkspaceID]++
+	}
+	states := make(map[string]WorkspaceRunState, len(m.workspaces))
+	for id, record := range m.workspaces {
+		if len(ids) == 0 || slices.Contains(ids, id) {
+			states[id] = WorkspaceRunState{Archived: record.Archived, Restores: restores[id]}
+		}
+	}
+	return states, nil
 }
 
 // WorkspaceArchivePreview implements WorkspaceArchiveStore. Both counts come

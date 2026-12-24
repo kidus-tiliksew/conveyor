@@ -459,13 +459,17 @@ func (s *Server) requestPendingFeedbackLinking(ctx context.Context, reports []st
 // requestFeedbackLinking asks the linking job for each report ID.
 func (s *Server) requestFeedbackLinking(ctx context.Context, reportIDs []string) {
 	workspace, ok := store.WorkspaceFromContext(ctx)
-	if !ok || workspace == "" {
+	if !ok || workspace == "" || len(reportIDs) == 0 {
+		return
+	}
+	env, accepted := s.acceptFeedbackJobs(workspace)
+	if !accepted {
 		return
 	}
 	for _, id := range reportIDs {
 		if s.feedbackLinkingAsked != nil {
 			s.feedbackLinkingAsked(workspace, id)
 		}
-		s.enqueueFeedbackReportLinking(workspace, id)
+		env.linkReport(workspace, id)
 	}
 }

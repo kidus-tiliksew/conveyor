@@ -1,23 +1,32 @@
 package httpapi
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/kidus-tiliksew/conveyor/internal/changes"
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/dispatch"
+	"github.com/kidus-tiliksew/conveyor/internal/feedback"
 	"github.com/kidus-tiliksew/conveyor/internal/inprocess"
 	"github.com/kidus-tiliksew/conveyor/internal/planning"
 	"github.com/kidus-tiliksew/conveyor/internal/redact"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
+	"github.com/kidus-tiliksew/conveyor/internal/trigger/github"
 )
 
 // The route reach table names every mounted route. The two archive routes sit
@@ -42,6 +51,7 @@ func TestWorkspaceArchive(t *testing.T) {
 	t.Run("Routes", testArchiveRoutes)
 	t.Run("Confirm", testArchiveConfirm)
 	t.Run("Restore", testArchiveRestore)
+	t.Run("RestoreConfig", testArchiveRestoreConfig)
 	t.Run("Claim", testArchiveClaim)
 	t.Run("Cache", testArchiveCache)
 	t.Run("Open", testArchiveOpen)
@@ -1177,4 +1187,704 @@ func testArchiveCredentials(t *testing.T) {
 			t.Fatalf("a token revoked during the archive: status=%d body=%s, want 401", got.Code, got.Body)
 		}
 	})
+}
+
+// testArchiveRestoreConfig restores a workspace whose stored settings this
+// server cannot run. The restore is refused with one stable answer, changes
+// nothing, and succeeds once the settings load.
+func testArchiveRestoreConfig(t *testing.T) {
+	h := newArchiveHarness(t)
+	secret := "ghp_" + strings.Repeat("aB3", 12)
+	// limit is the longest stage this server allows, and replaced stands in for
+	// settings that an older release or a hand-made change left in the row.
+	limit, replaced, checks := 24*time.Hour, "", 0
+	h.server.CheckWorkspaceRestore = func(workspace string, configYAML []byte) error {
+		checks++
+		if workspace != "alpha" || !bytes.Contains(configYAML, []byte("workspace: alpha\n")) {
+			t.Errorf("the check got %q for %q, want the stored settings of alpha", configYAML, workspace)
+		}
+		if replaced != "" {
+			configYAML = []byte(replaced)
+		}
+		base := *h.server.Deployment
+		base.Workspace = workspace
+		cfg, err := config.ParseRuntimeWorkspaceDocument(configYAML, &base, "stored workspace config")
+		if err != nil {
+			return err
+		}
+		return dispatch.ValidateQueueRescueThreshold(workspace, cfg, limit)
+	}
+	h.archive()
+	requireWorkspaceMissing(t, "a maintainer's restore", h.do(h.tokens[core.WorkspaceRoleMaintainer], http.MethodPost, archiveRestorePath, ""))
+	if checks != 0 {
+		t.Fatalf("the settings were checked %d times for a person who may not restore", checks)
+	}
+	list := func() string {
+		t.Helper()
+		return h.do(h.operator(), http.MethodGet, archivedListPath, "").Body.String()
+	}
+	archived, events := list(), h.events()
+	notices := h.st.Changes().Subscribe("alpha", changes.Workspace)
+	defer notices.Close()
+	logged, _ := captureCrateLog(t)
+	for _, c := range []struct {
+		name, reason string
+		arrange      func()
+	}{
+		{"malformed", "stored workspace config", func() { replaced = "schema_version: [" + secret }},
+		{"excessive timeout", "must be strictly below rescue threshold", func() { replaced, limit = "", time.Second }},
+	} {
+		c.arrange()
+		logged.Reset()
+		got := h.do(h.operator(), http.MethodPost, archiveRestorePath, "")
+		if got.Code != http.StatusConflict || got.Header().Get(refusalErrorCodeHeader) != "workspace_settings_not_loaded" {
+			t.Fatalf("%s settings: status=%d code=%q body=%s, want 409 workspace_settings_not_loaded", c.name, got.Code, got.Header().Get(refusalErrorCodeHeader), got.Body)
+		}
+		var answer map[string]string
+		requireOKHTTP(t, json.Unmarshal(got.Body.Bytes(), &answer))
+		if want := map[string]string{"error": "workspace_settings_not_loaded", "message": "The workspace was not restored and stays archived. Its settings do not load on this server. The person who runs the server has to look at the server log."}; !reflect.DeepEqual(answer, want) {
+			t.Fatalf("%s settings: answer=%v, want %v", c.name, answer, want)
+		}
+		if line := logged.String(); strings.Count(line, "\n") != 1 || !strings.Contains(line, "workspace=alpha") || !strings.Contains(line, c.reason) || strings.Contains(line, secret) {
+			t.Fatalf("%s settings: log=%q, want one line with the workspace and the reason and no secret", c.name, line)
+		}
+		if !h.archived() || h.events() != events || list() != archived {
+			t.Fatalf("%s settings: 409 leaves active row or event: archived=%t events=%d list=%s", c.name, h.archived(), h.events(), list())
+		}
+		select {
+		case notice := <-notices.C():
+			t.Fatalf("%s settings: the refusal raised %+v", c.name, notice)
+		default:
+		}
+	}
+	limit = 24 * time.Hour
+	h.restore()
+	if h.archived() || h.events() != events+1 || checks != 3 {
+		t.Fatalf("after the correction: archived=%t events=%d checks=%d, want live, %d, and 3", h.archived(), h.events(), checks, events+1)
+	}
+	select {
+	case <-notices.C():
+	default:
+		t.Fatal("the restore raised no notice")
+	}
+	// A failure of the store itself is no refusal of the settings.
+	h.archive()
+	h.server.Workspaces = failingArchive{h.st}
+	if got := h.do(h.operator(), http.MethodPost, archiveRestorePath, ""); got.Code != http.StatusInternalServerError || strings.Contains(got.Body.String(), "workspace_settings_not_loaded") {
+		t.Fatalf("a failed store: status=%d body=%s, want the usual 500", got.Code, got.Body)
+	}
+}
+
+// archiveAtCheck is a live workspace until its state is read for the nth time.
+// That read waits for the archive, which commits before it answers.
+type archiveAtCheck struct {
+	store.Backend
+	mu     sync.Mutex
+	left   int
+	state  store.WorkspaceRunState
+	asked  chan struct{}
+	commit chan struct{}
+}
+
+func newArchiveAtCheck(backend store.Backend) *archiveAtCheck {
+	return &archiveAtCheck{Backend: backend, asked: make(chan struct{}, 1), commit: make(chan struct{})}
+}
+
+// at makes the nth next state read the one that the archive overtakes.
+func (a *archiveAtCheck) at(n int) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.left = n
+}
+
+// set archives or restores the workspace. A restore raises its count.
+func (a *archiveAtCheck) set(archived bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.state.Archived && !archived {
+		a.state.Restores++
+	}
+	a.state.Archived = archived
+}
+
+func (a *archiveAtCheck) cycle() {
+	a.set(true)
+	a.set(false)
+}
+
+func (a *archiveAtCheck) WorkspaceArchived(ctx context.Context, id string) (bool, error) {
+	states, err := a.WorkspaceRunStates(ctx, id)
+	return states[id].Archived, err
+}
+
+func (a *archiveAtCheck) WorkspaceRunStates(_ context.Context, ids ...string) (map[string]store.WorkspaceRunState, error) {
+	states := map[string]store.WorkspaceRunState{}
+	for _, id := range ids {
+		if states[id] = (store.WorkspaceRunState{}); id == "alpha" {
+			states[id] = a.read()
+		}
+	}
+	return states, nil
+}
+
+func (a *archiveAtCheck) read() store.WorkspaceRunState {
+	a.mu.Lock()
+	a.left--
+	overtaken := a.left == 0
+	a.mu.Unlock()
+	if overtaken {
+		a.asked <- struct{}{}
+		<-a.commit
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.state
+}
+
+// overtake changes the workspace while the background work reads its state.
+func (a *archiveAtCheck) overtake(t *testing.T, change func()) {
+	t.Helper()
+	select {
+	case <-a.asked:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the background work did not check the workspace")
+	}
+	change()
+	a.commit <- struct{}{}
+}
+
+// enqueueFeedbackSignal hands over a signal as the signal route does once it has
+// answered.
+func (s *Server) enqueueFeedbackSignal(workspace string, signal store.FeedbackSignal) {
+	if jobs, accepted := s.acceptFeedbackJobs(workspace); accepted {
+		jobs.processSignal(workspace, signal)
+	}
+}
+
+// detachedReader counts the reads that a background notification starts with.
+type detachedReader struct {
+	store.Backend
+	reads atomic.Int32
+}
+
+func (r *detachedReader) ReadFeedbackReports(ctx context.Context, ids []string) ([]store.FeedbackReport, store.FeedbackReportDetails, error) {
+	r.reads.Add(1)
+	return r.Backend.ReadFeedbackReports(ctx, ids)
+}
+
+func (r *detachedReader) CrateNames(context.Context, []string) (map[string]string, error) {
+	r.reads.Add(1)
+	return map[string]string{"crate": "Crate"}, nil
+}
+
+// Work that a request left in the background starts nothing once an archive
+// committed, even when it was already queued. Each kind first runs in the live
+// workspace, and runs again after the restore.
+func TestArchiveDetachedWork(t *testing.T) {
+	t.Run("feedback", func(t *testing.T) {
+		commits := []string{readsCommit("a1a1a1a1a1a1"), readsCommit("b2b2b2b2b2b2"), readsCommit("c3c3c3c3c3c3")}
+		h := newReadsHarness(t, commits...)
+		state := newArchiveAtCheck(h.st)
+		h.server.Workspaces = state
+		signal := func(i int) {
+			h.server.enqueueFeedbackSignal("alpha", store.FeedbackSignal{EnvironmentID: h.environment.ID, ArrivedAt: h.clock().Add(time.Duration(i) * time.Minute),
+				Services: []store.FeedbackSignalService{{Name: "app", Repository: "app", Versions: []store.FeedbackSignalVersion{{Commit: commits[i]}}}}})
+		}
+		signal(0)
+		h.settle()
+		live := h.forge.count()
+		if live == 0 {
+			t.Fatal("the live signal made no GitHub call")
+		}
+		// The first read admits the job to the queue. The second comes when a
+		// worker takes it, and a whole archive and restore can precede it.
+		for _, change := range []func(){state.cycle, func() { state.set(true) }} {
+			state.at(2)
+			signal(1)
+			state.overtake(t, change)
+			h.settle()
+		}
+		// A dropped job claims nothing, so the version is due after the restore.
+		inputs, err := h.st.ReadFeedbackInputs(h.ctx, []string{h.environment.ID})
+		requireOKHTTP(t, err)
+		if slices.ContainsFunc(inputs.Resolutions, func(r store.FeedbackResolution) bool { return strings.HasPrefix(commits[1], r.Commit) }) {
+			t.Fatalf("queued feedback of the archived workspace claimed a version: %+v", inputs.Resolutions)
+		}
+		signal(2)
+		h.settle()
+		if got := h.forge.count(); got != live {
+			t.Fatalf("queued feedback of the archived workspace called GitHub: %d calls, want %d", got, live)
+		}
+		worker := h.server.feedbackWorker()
+		worker.mu.Lock()
+		pending := len(worker.pending)
+		worker.mu.Unlock()
+		if pending != 0 {
+			t.Fatalf("%d keys stay pending, so the same signal could not run after the restore", pending)
+		}
+		// The same signal can come again while the old job still waits for its
+		// worker. The old job's key belongs to the ended run, so it does not
+		// keep out the new job, and its end does not free the new job's key.
+		state.set(false)
+		state.at(2)
+		signal(1)
+		calls := 0
+		state.overtake(t, func() {
+			state.cycle()
+			signal(1)
+			reachedHTTP(t, "the signal of the restored workspace makes no GitHub call", func() bool { calls = h.forge.count(); return calls > live })
+		})
+		h.settle()
+		if got := h.forge.count(); got != calls {
+			t.Fatalf("the job of the ended run called GitHub: %d calls, want %d", got, calls)
+		}
+		inputs, err = h.st.ReadFeedbackInputs(h.ctx, []string{h.environment.ID})
+		requireOKHTTP(t, err)
+		if resolved := slices.DeleteFunc(inputs.Resolutions, func(r store.FeedbackResolution) bool { return !strings.HasPrefix(commits[1], r.Commit) }); len(resolved) != 1 || !resolved[0].Resolved() {
+			t.Fatalf("the version after the restore = %+v, want it resolved once", resolved)
+		}
+	})
+	t.Run("feedback requests", testArchiveFeedbackRequests)
+	t.Run("answers", testArchiveAnswers)
+	t.Run("model requests", testArchiveModelRequests)
+	t.Run("notifications", func(t *testing.T) {
+		h := newReadsHarness(t)
+		notifier, _ := hookNotifier(h.st)
+		h.server.Notifier = notifier
+		reader := &detachedReader{Backend: h.st}
+		reply := store.FeedbackReport{ID: "rpt-reply", Origin: store.FeedbackReportOrigin{Source: store.FeedbackSourceReplyLink}, Summary: "text"}
+		if !reply.IsReplyMessage() {
+			t.Fatal("the fixture is no reply message")
+		}
+		for name, start := range map[string]func(store.WorkspaceRun) bool{
+			"report": func(run store.WorkspaceRun) bool {
+				return h.server.dispatchFeedbackReportNotifications(run, reader, "alpha", h.environment.ID, []string{"rpt-1"})
+			},
+			"reply": func(run store.WorkspaceRun) bool {
+				return h.server.dispatchReplyMessageNotification(run, reader, "alpha", reply, "crate")
+			},
+		} {
+			state := newArchiveAtCheck(h.st)
+			h.server.Workspaces = state
+			run := func(phase string, want bool) {
+				t.Helper()
+				accepted, live := h.server.acceptBackgroundWork("alpha")
+				if started := live && start(accepted); started != want {
+					t.Fatalf("%s %s: a notification job started=%t, want %t", name, phase, started, want)
+				}
+				h.server.feedbackNotifier().wait()
+				if got := reader.reads.Swap(0); got != 0 != want {
+					t.Fatalf("%s %s: %d reads for a notification, want any=%t", name, phase, got, want)
+				}
+			}
+			run("while live", true)
+			state.set(true)
+			run("during the archive", false)
+			state.set(false)
+			run("after the restore", true)
+		}
+		// The router checks again before it routes, in the run that accepted
+		// the notification.
+		for name, change := range map[string]func(*archiveAtCheck){
+			"live":                func(*archiveAtCheck) {},
+			"archive":             func(state *archiveAtCheck) { state.set(true) },
+			"archive and restore": (*archiveAtCheck).cycle,
+		} {
+			state := newArchiveAtCheck(h.st)
+			h.server.Workspaces = state
+			routed := make(chan bool, 1)
+			notifier.Open = func(ctx context.Context, id string) (bool, error) {
+				change(state)
+				open, err := store.WorkspaceOpen(ctx, state, id)
+				routed <- open
+				return open, err
+			}
+			run, _ := h.server.acceptBackgroundWork("alpha")
+			if !h.server.dispatchReplyMessageNotification(run, reader, "alpha", reply, "crate") {
+				t.Fatal("the job did not start")
+			}
+			h.server.feedbackNotifier().wait()
+			if len(routed) != 1 {
+				t.Fatalf("%s: the router checked %d times, want once", name, len(routed))
+			}
+			if got := <-routed; got != (name == "live") {
+				t.Fatalf("%s after the acceptance: the notification is routed=%t", name, got)
+			}
+		}
+	})
+}
+
+func reachedHTTP(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); !cond(); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal(what)
+		}
+	}
+}
+
+// archiveForge is GitHub behind the default HTTP transport, so every request of
+// the feedback work reaches it, the token request included. It holds the answer
+// of one request until release.
+type archiveForge struct {
+	mu       sync.Mutex
+	requests []string
+	at       int
+	held     chan struct{}
+	release  chan struct{}
+	clock    func() time.Time
+	heads    map[string]string
+}
+
+type archiveTransport func(*http.Request) (*http.Response, error)
+
+func (f archiveTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func (f *archiveForge) seen() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.requests)
+}
+
+func (f *archiveForge) serve(r *http.Request) *http.Response {
+	request := r.Method + " " + r.URL.Path
+	f.mu.Lock()
+	f.requests = append(f.requests, request)
+	waits := len(f.requests) == f.at
+	f.mu.Unlock()
+	if waits {
+		f.held <- struct{}{}
+		<-f.release
+	}
+	var body any = map[string]any{}
+	switch rest := strings.TrimPrefix(r.URL.Path, "/repos/acme/app/"); {
+	case strings.HasSuffix(rest, "/access_tokens"):
+		body = map[string]any{"token": "feedback-installation-token", "expires_at": f.clock().Add(time.Hour - time.Second)}
+	case strings.HasPrefix(rest, "commits/heads/"):
+		body = map[string]any{"sha": f.heads[strings.TrimPrefix(rest, "commits/heads/")]}
+	case strings.HasPrefix(rest, "commits/"):
+		body = map[string]any{"sha": readsCommit(strings.TrimPrefix(rest, "commits/"))}
+	case strings.HasPrefix(rest, "compare/"):
+		body = map[string]any{"status": "ahead", "ahead_by": 0, "behind_by": 0, "total_commits": 0, "commits": []any{}, "merge_base_commit": map[string]any{"sha": readsCommit("a1a1a1a1a1a1")}}
+	}
+	w := httptest.NewRecorder()
+	_ = json.NewEncoder(w).Encode(body)
+	response := w.Result()
+	response.Request = r
+	return response
+}
+
+// newArchiveForge makes the harness ask GitHub as a server does, with the
+// installation token of its App.
+func newArchiveForge(t *testing.T, h *feedbackHarness, head string) (*archiveForge, *archiveAtCheck) {
+	t.Helper()
+	tokens := newTokenHarness(t)
+	h.server.WorkspaceGitHubApps = tokens.server.WorkspaceGitHubApps
+	h.server.GitHubApps = &github.AppClient{Now: h.clock}
+	h.server.feedbackForge, h.server.feedbackForgeFor = nil, nil
+	state := newArchiveAtCheck(h.st)
+	h.server.Workspaces = state
+	f := &archiveForge{held: make(chan struct{}, 1), release: make(chan struct{}), clock: h.clock, heads: map[string]string{"main": head, "next": head}}
+	original := http.DefaultTransport
+	http.DefaultTransport = archiveTransport(func(r *http.Request) (*http.Response, error) { return f.serve(r), nil })
+	t.Cleanup(func() { http.DefaultTransport = original })
+	return f, state
+}
+
+// Every GitHub request of a feedback job asks the stored state right before it
+// goes out, also with a token that the job already holds. As for the other
+// background work, each request of the live job is held in turn, the workspace
+// is archived, and no other request follows. A refusal is no answer of GitHub,
+// so no version and no report keeps a reason for it.
+func testArchiveFeedbackRequests(t *testing.T) {
+	commits := []string{readsCommit("a1a1a1a1a1a1"), readsCommit("b2b2b2b2b2b2"), readsCommit("c3c3c3c3c3c3")}
+	for _, c := range []struct {
+		name  string
+		start func(*linkingHarness)
+		least int
+	}{
+		{"signal", func(h *linkingHarness) { h.accept(feedbackSignalBody("app", commits[0], commits[1])) }, 3},
+		{"answers that a read misses", func(h *linkingHarness) {
+			h.server.requestFeedbackAnswers("alpha", feedback.Missing{
+				Branches:    []feedback.BranchRef{{Slug: "acme/app", Branch: "main"}, {Slug: "acme/app", Branch: "next"}},
+				Comparisons: []store.FeedbackComparisonKey{{Repository: "acme/app", Base: commits[0], Head: commits[1]}},
+			})
+		}, 4},
+		{"report", func(h *linkingHarness) { h.acceptReport(reportBody(lineEntry("crash"))) }, 3},
+		// The delivery reads the branch and compares, and the job that it asks
+		// for goes on with the run that the delivery carries.
+		{"deployment delivery and its job", func(h *linkingHarness) {
+			run, _ := h.server.acceptBackgroundWork("alpha")
+			h.server.feedbackWorker().running.Add(1)
+			go func() {
+				defer h.server.feedbackWorker().running.Done()
+				_ = store.RunWorkspaceWork(store.WithWorkspaceRun(h.ctx, run), func(ctx context.Context) error {
+					return h.server.FeedbackDeploymentReports()(ctx, "acme/app", github.DeploymentStatus{State: "success", Environment: "staging", Commit: commits[0], ReportedAt: h.clock()})
+				})
+			}()
+		}, 4},
+	} {
+		run := func(t *testing.T, at int, change func(*archiveAtCheck)) []string {
+			t.Helper()
+			h := newLinkingHarness(t)
+			forge, state := newArchiveForge(t, h.feedbackHarness, commits[2])
+			forge.at = at
+			if _, err := h.st.CreateEnvironment(h.ctx, store.EnvironmentInput{Name: "Staging", GitHubEnvironments: []string{"staging"}, TrackedBranches: map[string]string{"app": "main"}}); err != nil {
+				t.Fatal(err)
+			}
+			c.start(h)
+			if at > 0 {
+				select {
+				case <-forge.held:
+				case <-time.After(10 * time.Second):
+					t.Fatalf("the job sends no request %d", at)
+				}
+				change(state)
+				close(forge.release)
+			}
+			h.settle()
+			inputs, err := h.st.ReadFeedbackInputs(h.ctx, []string{h.environment.ID})
+			requireOKHTTP(t, err)
+			for _, resolution := range inputs.Resolutions {
+				if !resolution.Resolved() && resolution.Reason != store.FeedbackReasonPending {
+					t.Fatalf("a version keeps the reason %q of a request that never went out", resolution.Reason)
+				}
+			}
+			return forge.seen()
+		}
+		live := run(t, 0, nil)
+		if len(live) < c.least {
+			t.Fatalf("%s: the live job made %v, want at least %d requests", c.name, live, c.least)
+		}
+		for at := 1; at < len(live); at++ {
+			for name, change := range map[string]func(*archiveAtCheck){"archive": func(state *archiveAtCheck) { state.set(true) }, "archive and restore": (*archiveAtCheck).cycle} {
+				if got := run(t, at, change); !slices.Equal(got, live[:at]) {
+					t.Fatalf("%s, %s during %s: another request started after the archive: %v", c.name, name, live[at-1], got[min(at, len(got)):])
+				}
+			}
+		}
+	}
+
+	// What GitHub answered before the refusal stays the version's outcome.
+	answered := refusedFeedbackOutcomes{newFeedbackHarness(t).st.(store.FeedbackStore)}
+	carried := store.WithWorkspaceRun(store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "alpha"), store.WorkspaceRun{ID: "alpha", Restores: 7, State: newArchiveAtCheck(nil)})
+	_ = store.RunWorkspaceWork(carried, func(ctx context.Context) error {
+		if err := store.CheckWorkspaceRun(ctx); !store.WorkspaceWorkOver(err) {
+			t.Fatalf("the check of an ended run = %v", err)
+		}
+		writes := context.WithoutCancel(ctx)
+		if err := answered.RecordFeedbackResolution(writes, store.FeedbackResolution{Reason: string(github.ForgeRequest)}); !store.WorkspaceWorkOver(err) {
+			t.Fatalf("the outcome of the refused request = %v, want it refused", err)
+		}
+		limited := store.FeedbackResolution{Reason: string(github.ForgeRateLimited), NextAttemptAt: time.Now().Add(time.Hour)}
+		if err := answered.RecordFeedbackResolution(writes, limited); store.WorkspaceWorkOver(err) {
+			t.Fatal("an answer of GitHub from before the refusal is refused")
+		}
+		return nil
+	})
+
+	// An unreadable state sends nothing. The work stays eligible, and no later
+	// job waits for a token that nobody asked for.
+	h := newLinkingHarness(t)
+	forge, state := newArchiveForge(t, h.feedbackHarness, commits[2])
+	failing := &unreadableArchive{archiveAtCheck: state}
+	h.server.Workspaces = failing
+	for _, readable := range []int64{0, 1, 2} {
+		// The state is readable for the acceptance, and for the start of the job.
+		failing.after.Store(readable)
+		h.accept(feedbackSignalBody("app", commits[0]))
+		h.settle()
+		if got := forge.seen(); len(got) != 0 {
+			t.Fatalf("unreadable after %d reads: requests=%v, want none", readable, got)
+		}
+	}
+	failing.after.Store(1 << 30)
+	h.accept(feedbackSignalBody("app", commits[1]))
+	h.settle()
+	if len(forge.seen()) < 2 {
+		t.Fatalf("once the state is readable the next signal sends %v", forge.seen())
+	}
+}
+
+// answeredRequest is a request whose answer runs a hook when it is complete:
+// at its flush, or at its status for a route that does not flush.
+type answeredRequest struct {
+	*httptest.ResponseRecorder
+	flushes bool
+	then    func()
+}
+
+func (a *answeredRequest) Flush() {
+	if a.flushes {
+		a.then()
+	}
+}
+
+func (a *answeredRequest) WriteHeader(status int) {
+	a.ResponseRecorder.WriteHeader(status)
+	if !a.flushes {
+		a.then()
+	}
+}
+
+// The background work of a request belongs to the run in which the request was
+// answered. A whole archive and restore right after the answer ends all of it,
+// and the next request starts work again.
+func testArchiveAnswers(t *testing.T) {
+	commit := readsCommit("a1a1a1a1a1a1")
+	send := func(handler http.Handler, path, token, body string, flushes bool, then func()) int {
+		request := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		request.Header.Set("Content-Type", "application/json")
+		if token != "" {
+			request.Header.Set("Authorization", "Bearer "+token)
+		}
+		answer := &answeredRequest{httptest.NewRecorder(), flushes, then}
+		handler.ServeHTTP(answer, request)
+		return answer.Code
+	}
+	none := func() {}
+
+	h := newLinkingHarness(t)
+	forge, state := newArchiveForge(t, h.feedbackHarness, commit)
+	notifier, emails := hookNotifier(h.st)
+	notifier.Open = func(ctx context.Context, id string) (bool, error) { return store.WorkspaceOpen(ctx, state, id) }
+	feedbackImmediate(t, h.environmentHarness, hookOperator(t, h.environmentHarness))
+	h.server.Notifier = notifier
+	for path, body := range map[string]func(int) string{
+		environmentSignalPath: func(i int) string { return feedbackSignalBody("app", readsCommit(fmt.Sprintf("a%da1a1a1a1a1", i))) },
+		environmentReportPath: func(i int) string { return reportBody(lineEntry(fmt.Sprintf("crash-%d", i))) },
+	} {
+		for i, step := range []struct {
+			then  func()
+			works bool
+		}{{state.cycle, false}, {none, true}} {
+			h.advance(feedbackSignalWindow)
+			before, mails := len(forge.seen()), len(emails.emails())
+			if code := send(h.handler, path, h.key.Value, body(i), true, step.then); code != http.StatusAccepted {
+				t.Fatalf("%s: status=%d, want 202", path, code)
+			}
+			h.settle()
+			waitFeedbackNotifications(t, h.server)
+			if requests := forge.seen()[before:]; len(requests) != 0 != step.works {
+				t.Fatalf("%s, request %d: the background work sent %v, want any=%t", path, i, requests, step.works)
+			}
+			if sent := len(emails.emails()) - mails; sent != 0 != (step.works && path == environmentReportPath) {
+				t.Fatalf("%s, request %d: %d emails", path, i, sent)
+			}
+		}
+	}
+
+	replies := newReplyPublicHarness(t, 0, nil)
+	state = newArchiveAtCheck(replies.st)
+	replies.server.Workspaces = state
+	notifier, emails = hookNotifier(replies.st)
+	notifier.Open = func(ctx context.Context, id string) (bool, error) { return store.WorkspaceOpen(ctx, state, id) }
+	feedbackImmediate(t, replies.environmentHarness, hookOperator(t, replies.environmentHarness))
+	replies.server.Notifier = notifier
+	for i, then := range []func(){state.cycle, none} {
+		if code := send(replies.handler, "/v1/reply/messages", "", replyMessageBody(replies.link.Value, store.ReplyMessageProblem, fmt.Sprintf("Reply %d", i)), false, then); code != http.StatusAccepted {
+			t.Fatalf("reply: status=%d, want 202", code)
+		}
+		waitFeedbackNotifications(t, replies.server)
+		if got := len(emails.emails()); got != i {
+			t.Fatalf("after reply %d there are %d emails, want %d", i, got, i)
+		}
+	}
+	// With mail disabled a reply starts nothing, so it reads no state.
+	notifier.MailEnabled = false
+	state.at(1)
+	if code := send(replies.handler, "/v1/reply/messages", "", replyMessageBody(replies.link.Value, store.ReplyMessageProblem, "No work"), false, none); code != http.StatusAccepted {
+		t.Fatalf("reply without mail: status=%d, want 202", code)
+	}
+	if len(state.asked) != 0 {
+		t.Fatal("a request that starts no background work reads the workspace state")
+	}
+}
+
+// The briefing after a join asks the stored state right before each request to
+// the model: after the read of its settings, and again before it tries a failed
+// request again. A person's own request for a briefing is never asked.
+func testArchiveModelRequests(t *testing.T) {
+	for name, c := range map[string]struct {
+		// atSettings and atAnswer change the workspace during the settings read
+		// of the job, and during the first answer, which fails.
+		atSettings, atAnswer func(*archiveAtCheck)
+		requests             int
+		stored               bool
+		// status is the first answer, which is an error without it.
+		status int
+	}{
+		"live":                                    {nil, nil, 2, true, 0},
+		"live redirect":                           {nil, nil, 2, true, http.StatusTemporaryRedirect},
+		"cycle during a redirect":                 {nil, (*archiveAtCheck).cycle, 1, false, http.StatusTemporaryRedirect},
+		"archive during the settings read":        {func(state *archiveAtCheck) { state.set(true) }, nil, 0, false, 0},
+		"cycle during the settings read":          {(*archiveAtCheck).cycle, nil, 0, false, 0},
+		"archive during an answer that is failed": {nil, func(state *archiveAtCheck) { state.set(true) }, 1, false, 0},
+		"cycle during an answer that is failed":   {nil, (*archiveAtCheck).cycle, 1, false, 0},
+	} {
+		h := newCrateBriefingHarness(t)
+		state := newArchiveAtCheck(store.NewVolatileBackend())
+		h.server.Workspaces = state
+		var requests atomic.Int32
+		provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if requests.Add(1) == 1 {
+				if c.atAnswer != nil {
+					c.atAnswer(state)
+				}
+				if c.status == http.StatusTemporaryRedirect {
+					w.Header().Set("Location", "/again")
+				}
+				w.WriteHeader(cmp.Or(c.status, http.StatusInternalServerError))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"model": "served-model", "output": []any{map[string]any{"type": "message", "content": []any{map[string]any{"type": "output_text", "text": h.reply(t)}}}}, "usage": map[string]any{"input_tokens": 1, "output_tokens": 1}})
+		}))
+		h.install(&inprocess.OpenAI{APIKey: "sk-test", BaseURL: provider.URL, Client: provider.Client(), RetryDelay: time.Nanosecond}, config.TriageRoute{Model: "triage-model"})
+		dispatcher := h.server.WorkOrders.Dispatcher
+		settings := dispatcher.Cfg
+		var reads atomic.Int32
+		dispatcher.ConfigProvider = func(context.Context) (*config.Config, error) {
+			// The join itself reads the settings first.
+			if reads.Add(1) == 2 && c.atSettings != nil {
+				c.atSettings(state)
+			}
+			return settings, nil
+		}
+		crate := h.createCrate(t, h.editor, map[string]any{"name": "Joined"})
+		task := h.task(t, "")
+		if status, raw := h.do(t, h.editor, http.MethodPut, "/v1/tasks/"+task.ID+"/crate", map[string]any{"crate_id": crate.ID}); status != http.StatusOK {
+			t.Fatalf("%s: join status=%d body=%s", name, status, raw)
+		}
+		waitCrateBriefingJobs(t, h.server)
+		_, stored := h.storedBriefingFor(t, crate.ID)
+		if got := int(requests.Load()); got != c.requests || stored != c.stored || reads.Load() < 2 {
+			t.Fatalf("%s: %d requests to the model, stored=%t, %d settings reads, want %d and %t", name, got, stored, reads.Load(), c.requests, c.stored)
+		}
+		if !c.stored {
+			// The person's own request in the same workspace is not refused.
+			requests.Store(1)
+			if status, raw := h.do(t, h.editor, http.MethodPost, crateBriefingPath(crate.ID), nil); status != http.StatusOK {
+				t.Fatalf("%s: a person's request: status=%d body=%s", name, status, raw)
+			}
+		}
+		provider.Close()
+	}
+}
+
+// unreadableArchive fails each state read after the given number of them.
+type unreadableArchive struct {
+	*archiveAtCheck
+	after atomic.Int64
+}
+
+func (u *unreadableArchive) WorkspaceArchived(ctx context.Context, id string) (bool, error) {
+	states, err := u.WorkspaceRunStates(ctx, id)
+	return states[id].Archived, err
+}
+
+func (u *unreadableArchive) WorkspaceRunStates(ctx context.Context, ids ...string) (map[string]store.WorkspaceRunState, error) {
+	if u.after.Add(-1) < 0 {
+		return nil, errors.New("state unavailable")
+	}
+	return u.archiveAtCheck.WorkspaceRunStates(ctx, ids...)
 }

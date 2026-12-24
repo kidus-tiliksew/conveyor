@@ -56,6 +56,7 @@ func newGitHubWebhookApplier(webhooks store.GitHubWebhookStore, d gitHubWebhookD
 		Bind: func(ctx context.Context, workspace string) context.Context {
 			return store.WithWorkspace(store.WithActor(ctx, store.SystemActor(httpapi.GitHubWebhookActor)), workspace)
 		},
+		Run:       store.RunWorkspaceWork,
 		Forget:    webhooks.ForgetGitHubWebhookDelivery,
 		Delivered: delivered,
 		Logf:      logf,

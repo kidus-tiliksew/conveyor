@@ -2934,6 +2934,15 @@ func (s *Service) CleanupSnapshots(ctx context.Context, cfg *config.Config) erro
 	return s.snapshotManager(cfg).CleanupClosed(ctx, func(ctx context.Context, workspace, session string) (bool, error) {
 		open, loaded := openByWorkspace[workspace]
 		if !loaded {
+			archived, err := s.workspaceArchived(ctx, workspace)
+			if err != nil {
+				return false, err
+			}
+			if archived {
+				// The restored workspace still needs the files, so they stay
+				// until a later start can read its sessions.
+				return true, nil
+			}
 			sessions, err := s.Store.ListPlanningSessions(store.WithWorkspace(ctx, workspace))
 			if err != nil {
 				return false, err
@@ -2946,6 +2955,23 @@ func (s *Service) CleanupSnapshots(ctx context.Context, cfg *config.Config) erro
 		}
 		return open[session], nil
 	})
+}
+
+// workspaceArchived reads the archive state of a workspace that a snapshot on
+// disk names. A store without that state, and a workspace that is gone, count
+// as not archived.
+func (s *Service) workspaceArchived(ctx context.Context, workspace string) (bool, error) {
+	archives, ok := s.Store.(interface {
+		WorkspaceArchived(context.Context, string) (bool, error)
+	})
+	if !ok {
+		return false, nil
+	}
+	archived, err := archives.WorkspaceArchived(ctx, workspace)
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil
+	}
+	return archived, err
 }
 
 // workspaceDefaultPlanState is the plan state a bundle member takes: the

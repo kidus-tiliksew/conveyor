@@ -200,19 +200,10 @@ func main() {
 		log.Fatalf("bootstrap deployment identity: %v", bootstrapErr)
 	}
 	if deployment.Workspace != "" {
-		bootstrapCtx := store.WithWorkspace(ctx, deployment.Workspace)
-		seeded, bootstrapErr := st.BootstrapWorkspaceConfig(bootstrapCtx, deployment)
-		if bootstrapErr != nil {
-			st.Close()
-			log.Fatalf("bootstrap workspace: %v", bootstrapErr)
-		}
-		if !seeded {
-			log.Printf("workspace %q already exists; ignoring workspace sections from %s", deployment.Workspace, *configPath)
-		}
-		cfg, err = st.RuntimeConfig(bootstrapCtx, deployment)
+		cfg, err = loadDefaultWorkspace(ctx, st, deployment, *configPath, log.Printf)
 		if err != nil {
 			st.Close()
-			log.Fatalf("load database workspace config: %v", err)
+			log.Fatal(err)
 		}
 	} else {
 		log.Printf("no bootstrap workspace configured; first-run workspace creation is available")
@@ -248,32 +239,40 @@ func main() {
 	d.Companions, d.CompanionWebhooks = companionHooks, companionDeliverer
 	taskops.InstallCompanionWatch(companionHooks.Watch)
 	var queueRuntime shutdownQueue
-	var addWorkspaceQueue func(string, *config.Config) error
-	var workspaceQueues *dispatch.WorkspaceQueueRegistrar
-	startupChecks := &dispatch.StartupChecks{Dispatcher: d, Store: st, Logf: log.Printf}
-	// startupWorkspaceIDs are the workspaces the start-up checks cover; a
-	// workspace created after this read has no task to check.
-	var startupWorkspaceIDs []string
+	var validateWorkspaceQueue func(string, *config.Config) error
+	var checkWorkspaceRestore func(string, []byte) error
+	// workspaces starts and stops the background work of each workspace.
+	workspaces := (&workspaceLifecycle{
+		ctx: ctx, state: st, logf: log.Printf,
+		repair: func(ctx context.Context, workspaceID string) {
+			repairWorkspaceHistories(ctx, st, []string{workspaceID}, historyCorrectionTimeout, log.Printf)
+		},
+	}).prepare()
+	workspaces.newChecks = func() *dispatch.StartupChecks {
+		return &dispatch.StartupChecks{Dispatcher: d, Store: st, Logf: log.Printf}
+	}
+	d.ArchivedWorkspaceOf, notifier.Open = workspaces.archivedOf, workspaces.open
+	// The subscription precedes the first read of the workspaces, so a change
+	// in between raises a notice that the watcher reads later.
+	workspaceNotices := st.Changes().SubscribeAll(changes.Workspace)
 	var reviewRecovery atomic.Pointer[workorder.Service]
 	if st.IsDurable() {
 		d.ConfigProvider = func(ctx context.Context) (*config.Config, error) {
 			return st.RuntimeConfig(ctx, deployment)
 		}
-		workspaceRecords, listErr := st.ListWorkspaces(ctx)
+		// One peer check serves the whole daemon on a backend without change
+		// notification; the runtime, streams, and await_review keep no peer
+		// timer and wake on the notices it republishes (component-runtime,
+		// Peers; feature-quiet-idle-runtime, Peers). It is selected before the
+		// workspaces are read, so a peer's change after that read is noticed.
+		peerCheck := changes.SelectPeerCheck(ctx, deployment.Runtime.Peers, st, st.Changes(), logqueue.PeerTailInterval, log.Printf)
+		live, workspaceConfigs, listErr := workspaces.startupWorkspaces(ctx, d.ConfigProvider)
 		if listErr != nil {
-			log.Fatalf("list workspaces: %v", listErr)
+			log.Fatal(listErr)
 		}
-		workspaceIDs := make([]string, 0, len(workspaceRecords))
-		for _, item := range workspaceRecords {
+		workspaceIDs := make([]string, 0, len(live))
+		for _, item := range live {
 			workspaceIDs = append(workspaceIDs, item.ID)
-		}
-		workspaceConfigs := make(map[string]*config.Config, len(workspaceIDs))
-		for _, workspaceID := range workspaceIDs {
-			workspaceConfig, configErr := st.RuntimeConfig(store.WithWorkspace(ctx, workspaceID), deployment)
-			if configErr != nil {
-				log.Fatalf("load route config for workspace %s: %v", workspaceID, configErr)
-			}
-			workspaceConfigs[workspaceID] = workspaceConfig
 		}
 		rescueAfter, rescueErr := dispatch.QueueRescueThreshold(workspaceConfigs)
 		if rescueErr != nil {
@@ -282,11 +281,6 @@ func main() {
 		log.Printf("queue stuck-job rescue threshold %s", rescueAfter)
 		queueShutdown := &dispatch.ShutdownMarker{}
 		hostname, _ := os.Hostname()
-		// One peer check serves the whole daemon on a backend without change
-		// notification; the runtime, streams, and await_review keep no peer
-		// timer and wake on the notices it republishes (component-runtime,
-		// Peers; feature-quiet-idle-runtime, Peers).
-		peerCheck := changes.SelectPeerCheck(ctx, deployment.Runtime.Peers, st, st.Changes(), logqueue.PeerTailInterval, log.Printf)
 		// The order clock handler's review-round recovery pass reads the
 		// work-order service once step 9 installs it (component-runtime,
 		// Daemon startup order).
@@ -299,17 +293,24 @@ func main() {
 		}
 		runtime := logqueue.NewRuntime(st.Log(), logqueue.Options{
 			Workspaces: workspaceIDs, RescueStuckAfter: rescueAfter, WorkerID: hostname, Logf: log.Printf,
-			Changes: st.Changes(), Deadlines: dispatch.StoreDeadlines(st),
+			Changes: st.Changes(), Deadlines: dispatch.StoreDeadlines(st), Admit: workspaces.open, AdmitClock: workspaces.accept,
 		})
+		workspaces.runtime = runtime
+		workspaces.settings = func(ctx context.Context, workspace string) error {
+			workspaceConfig, configErr := st.RuntimeConfig(store.WithWorkspace(ctx, workspace), deployment)
+			if configErr != nil {
+				return configErr
+			}
+			return dispatch.ValidateQueueRescueThreshold(workspace, workspaceConfig, rescueAfter)
+		}
 		for _, registration := range d.Registrations(queueShutdown) {
 			runtime.Register(registration)
 		}
 		// The drift-repair start-up checks run before the runtime starts, so
 		// no alarm fire or worker here repairs drift a check must report
 		// (component-runtime, Start-up checks and background loops).
-		startupWorkspaceIDs = workspaceIDs
-		startupChecks.RunDrift(ctx, startupWorkspaceIDs)
-		repairWorkspaceHistories(ctx, st, workspaceIDs, historyCorrectionTimeout, log.Printf)
+		workspaces.adopt(live)
+		workspaces.startupRepairs()
 
 		// The peer check's first statement runs before the runtime's first
 		// catch-up and before the server serves, so every first read follows
@@ -323,24 +324,13 @@ func main() {
 		if peerCheck != nil {
 			go peerCheck.Run(ctx)
 		}
-		workspaceQueues = dispatch.NewWorkspaceQueueRegistrar(workspaceIDs, func(workspace string) error {
-			workspaceConfig, configErr := st.RuntimeConfig(store.WithWorkspace(ctx, workspace), deployment)
-			if configErr != nil {
-				return configErr
-			}
-			if configErr = dispatch.ValidateQueueRescueThreshold(workspace, workspaceConfig, rescueAfter); configErr != nil {
-				return configErr
-			}
-			return runtime.EnsureWorkspace(workspace)
-		}, log.Printf)
-		addWorkspaceQueue = func(workspace string, candidate *config.Config) error {
-			// req-deployment-and-releases REQ-2: creation preflight runs before
-			// persistence, so validate the candidate rather than reading its row.
-			if err := dispatch.ValidateQueueRescueThreshold(workspace, candidate, rescueAfter); err != nil {
-				return err
-			}
-			return runtime.EnsureWorkspace(workspace)
+		validateWorkspaceQueue = func(workspace string, candidate *config.Config) error {
+			// Creation asks before it stores the workspace, so it validates the
+			// candidate and starts nothing. The watcher starts the workspace
+			// from its stored state.
+			return dispatch.ValidateQueueRescueThreshold(workspace, candidate, rescueAfter)
 		}
+		checkWorkspaceRestore = restoredSettingsCheck(deployment, rescueAfter)
 		queueRuntime = dispatch.NewMarkedRuntime(runtime, queueShutdown)
 		log.Printf("durable pipeline worker active; implementation/review available over MCP")
 	} else {
@@ -432,20 +422,11 @@ func main() {
 	st.Changes().Publish(changes.Notice{Kind: changes.Deadline, At: time.Now().UTC()})
 	if st.IsDurable() {
 		srv.Workspaces = st
-		srv.EnsureWorkspaceQueues = addWorkspaceQueue
+		srv.EnsureWorkspaceQueues, srv.CheckWorkspaceRestore = validateWorkspaceQueue, checkWorkspaceRestore
 		srv.ConfigStore = st
 		srv.ConfigProvider = func(ctx context.Context) (*config.Config, error) {
 			return st.RuntimeConfig(ctx, deployment)
 		}
-		// Workspace queue registration converges at start, on creation, and
-		// on each workspace notice, including a peer's; the start-up GitHub
-		// reads run once. No repair pass runs on a timer (component-runtime,
-		// Start-up checks and background loops; req-quiet-idle-runtime AC-4.3).
-		startWorkspaceRegistrationWatcher(ctx, workspaceRegistrationWatcher{
-			notices: st.Changes().SubscribeAll(changes.Workspace), list: st.ListWorkspaces,
-			converge: workspaceQueues.Converge, logf: log.Printf,
-		})
-		startupChecks.RunGitHub(ctx, startupWorkspaceIDs)
 	}
 
 	// GitHub observation while running: webhook deliveries for every
@@ -453,36 +434,39 @@ func main() {
 	// delivery, and timed issue intake only with -poll-github. No monitor
 	// loop runs (component-runtime, Start-up checks and background loops;
 	// req-quiet-idle-runtime AC-3.1, AC-3.5, AC-3.7).
-	listWorkspaceIDs := func(ctx context.Context) ([]string, error) {
-		if !st.IsDurable() {
-			if cfg.Workspace == "" {
-				return nil, nil
-			}
-			return []string{cfg.Workspace}, nil
+	listWorkspaceIDs := func(context.Context) ([]string, error) {
+		if cfg.Workspace == "" {
+			return nil, nil
 		}
-		items, listErr := st.ListWorkspaces(ctx)
-		if listErr != nil {
-			return nil, listErr
-		}
-		ids := make([]string, 0, len(items))
-		for _, item := range items {
-			ids = append(ids, item.ID)
-		}
-		return ids, nil
+		return []string{cfg.Workspace}, nil
 	}
 	monitorPolls := &monitorPoller{Store: st, Dispatcher: d, Service: srv.Monitor, Config: workOrders.ConfigProvider}
 	gitHubFallback := newGitHubFallback(st, d, listWorkspaceIDs, monitorPolls, log.Printf)
 	webhookApplier := newGitHubWebhookApplier(st, d, monitorPolls.PushedRef, monitorPolls.ChecksCompleted, srv.FeedbackDeploymentReports(), gitHubFallback.WebhookDelivered, log.Printf)
+	gitHubFallback.Accept = workspaces.accept
 	webhookApplier.Start(ctx)
 	srv.GitHubWebhooks = st
 	srv.GitHubWebhookApplier = webhookApplier
 	srv.GitHubSilenceFallback = gitHubFallback.SilenceActive
-	fallbackWorkspaces := startupWorkspaceIDs
-	if !st.IsDurable() {
-		fallbackWorkspaces, _ = listWorkspaceIDs(ctx)
+	if st.IsDurable() {
+		gitHubFallback.Manage(ctx)
+		workspaces.fallback = gitHubFallback
+		// The workspaces converge at start and on each workspace notice, which
+		// a creation, an archive, and a restore raise, including a peer's. The
+		// start-up GitHub reads run once. No repair pass runs on a timer
+		// (component-runtime, Start-up checks and background loops).
+		startWorkspaceRegistrationWatcher(ctx, workspaceRegistrationWatcher{
+			notices: workspaceNotices, list: workspaces.list, converge: workspaces.converge,
+			recheck: workspaces.recheck, logf: log.Printf,
+		})
+		workspaces.startupReads()
+		startIssueIntakePoll(ctx, *pollGitHub, workspaces.polled, workspaces.pollIssues(d.PollOnce), nil, log.Printf)
+	} else {
+		workspaceNotices.Close()
+		fallbackWorkspaces, _ := listWorkspaceIDs(ctx)
+		gitHubFallback.Start(ctx, fallbackWorkspaces)
+		startIssueIntakePoll(ctx, *pollGitHub, listWorkspaceIDs, d.PollOnce, nil, log.Printf)
 	}
-	gitHubFallback.Start(ctx, fallbackWorkspaces)
-	startIssueIntakePoll(ctx, *pollGitHub, listWorkspaceIDs, d.PollOnce, nil, log.Printf)
 
 	if dbStats.Pool != nil || dbStats.Reads != nil {
 		// The wrapped close stops and joins the worker, then logs the final

@@ -225,6 +225,10 @@ type Server struct {
 	InvitationSessions    store.InvitationSessionStore
 	InvitationDelivery    config.InvitationDelivery
 	EnsureWorkspaceQueues func(string, *config.Config) error
+	// CheckWorkspaceRestore reports why this server cannot run a workspace
+	// with the given stored settings. A restore calls it under the workspace
+	// lock, so it must not use the store. Nil checks nothing.
+	CheckWorkspaceRestore func(workspaceID string, configYAML []byte) error
 	Deployment            *config.Config
 	WorkOrders            *workorder.Service
 	Monitor               *monitor.Service

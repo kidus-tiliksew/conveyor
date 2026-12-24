@@ -29,6 +29,9 @@ type WorkspaceQueueRegistrar struct {
 	known map[string]struct{}
 	add   func(string) error
 	logf  func(string, ...any)
+	// Drop stops the scheduling of a registered workspace that a convergence
+	// no longer lists. Nil keeps it. It must not wait for running work.
+	Drop func(string)
 }
 
 func NewWorkspaceQueueRegistrar(known []string, add func(string) error, logf func(string, ...any)) *WorkspaceQueueRegistrar {
@@ -53,13 +56,41 @@ func (r *WorkspaceQueueRegistrar) Ensure(workspace string) (bool, error) {
 	return true, nil
 }
 
+// Converge drops each registered workspace that is not listed and then adds
+// each listed one that is missing. One workspace's failure does not stop the
+// others.
 func (r *WorkspaceQueueRegistrar) Converge(workspaces []core.Workspace) error {
+	listed := make(map[string]struct{}, len(workspaces))
+	for _, workspace := range workspaces {
+		listed[workspace.ID] = struct{}{}
+	}
+	r.dropUnlisted(listed)
+	var errs []error
 	for _, workspace := range workspaces {
 		if _, err := r.Ensure(workspace.ID); err != nil {
-			return fmt.Errorf("register queue scheduling for workspace %s: %w", workspace.ID, err)
+			errs = append(errs, fmt.Errorf("register queue scheduling for workspace %s: %w", workspace.ID, err))
 		}
 	}
-	return nil
+	return errors.Join(errs...)
+}
+
+func (r *WorkspaceQueueRegistrar) dropLocked(workspace string) {
+	if _, ok := r.known[workspace]; !ok || r.Drop == nil {
+		return
+	}
+	r.Drop(workspace)
+	delete(r.known, workspace)
+	r.logf("stopped queue scheduling for workspace %s", workspace)
+}
+
+func (r *WorkspaceQueueRegistrar) dropUnlisted(listed map[string]struct{}) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for workspace := range r.known {
+		if _, ok := listed[workspace]; !ok {
+			r.dropLocked(workspace)
+		}
+	}
 }
 
 type dispatchTaskWorker struct {
@@ -136,10 +167,18 @@ func (w *orderClockWorker) Work(ctx context.Context, job queue.Job) error {
 	}
 	ctx = store.WithActor(ctx, store.SystemActor(fmt.Sprintf("queue:%s", job.ID)))
 	ctx = store.WithWorkspace(ctx, job.WorkspaceID)
+	return store.RunWorkspaceWork(ctx, func(ctx context.Context) error { return w.pass(ctx, job) })
+}
+
+// pass runs the passes of one fire. The runtime admitted it, and its context
+// carries the run that it was admitted in. A refused GitHub request ends the
+// pass, and no later pass runs after it. The refusal is returned, so the alarm
+// fires again and what is still due is read in the workspace's next run.
+func (w *orderClockWorker) pass(ctx context.Context, job queue.Job) error {
 	st := w.dispatcher.Store
 	var errs []error
 	now := time.Now().UTC()
-	if _, err = taskops.New(st).TickOrderClock(ctx, now); err != nil {
+	if _, err := taskops.New(st).TickOrderClock(ctx, now); err != nil {
 		errs = append(errs, fmt.Errorf("order clock: %w", err))
 	}
 	// Bounded automatic recovery AR-5 (feature-bounded-automatic-recovery).
@@ -158,8 +197,16 @@ func (w *orderClockWorker) Work(ctx context.Context, job queue.Job) error {
 		}
 	}
 	// A due check-status deadline reads that head once
-	// (component-submission-merge invariant 61).
-	if deadlineErr := w.dispatcher.ApplyDueCheckStatusDeadlines(ctx); deadlineErr != nil {
+	// (component-submission-merge invariant 61). The workspace can stop during
+	// the passes before it, and the passes after it ask nobody.
+	if refused := store.CheckWorkspaceRun(ctx); refused != nil {
+		return refused
+	}
+	deadlineErr := w.dispatcher.ApplyDueCheckStatusDeadlines(ctx)
+	if refused := store.WorkspaceWorkRefusal(ctx); refused != nil {
+		return refused
+	}
+	if deadlineErr != nil {
 		log.Printf("check-status deadlines in workspace %s: %v", job.WorkspaceID, deadlineErr)
 		errs = append(errs, fmt.Errorf("check-status deadlines: %w", deadlineErr))
 	}

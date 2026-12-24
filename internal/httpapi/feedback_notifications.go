@@ -110,8 +110,9 @@ func feedbackNotificationLogf(router *notifications.Router) func(string, ...any)
 // created report IDs to the server's bounded notification runner. It checks
 // Enabled and the created-ID guard before taking a slot, clones the IDs, and
 // captures only immutable values and interfaces so no request, writer, key, or
-// raw input survives the handler.
-func (s *Server) dispatchFeedbackReportNotifications(reader notifications.FeedbackReportsReader, workspaceID, environmentID string, created []string) bool {
+// raw input survives the handler. run is the workspace's run that accepted the
+// request. The router checks it before it routes.
+func (s *Server) dispatchFeedbackReportNotifications(run store.WorkspaceRun, reader notifications.FeedbackReportsReader, workspaceID, environmentID string, created []string) bool {
 	router := s.Notifier
 	if !router.Enabled() || len(created) == 0 {
 		return false
@@ -126,7 +127,7 @@ func (s *Server) dispatchFeedbackReportNotifications(reader notifications.Feedba
 		"Conveyor stopped feedback report notifications after an internal fault. workspace=%s environment_id=%s report_id=%s",
 		[]any{workspaceID, environmentID, joinedIDs},
 		func(ctx context.Context) {
-			scoped := store.WithWorkspace(store.WithActor(ctx, store.SystemActor("notifications")), workspaceID)
+			scoped := store.WithWorkspaceRun(store.WithWorkspace(store.WithActor(ctx, store.SystemActor("notifications")), workspaceID), run)
 			router.NotifyFeedbackReports(scoped, reader, workspaceID, environmentID, reportIDs)
 		},
 	)
@@ -136,8 +137,9 @@ func (s *Server) dispatchFeedbackReportNotifications(reader notifications.Feedba
 // redacted report to the server's bounded notification runner. It checks
 // Enabled and the report guard before taking a slot and captures only values
 // and readers so no request, writer, link secret, or raw input survives the
-// handler.
-func (s *Server) dispatchReplyMessageNotification(crates notifications.CrateNameReader, workspaceID string, report store.FeedbackReport, crateID string) bool {
+// handler. run is the workspace's run that accepted the message. The router
+// checks it before it routes.
+func (s *Server) dispatchReplyMessageNotification(run store.WorkspaceRun, crates notifications.CrateNameReader, workspaceID string, report store.FeedbackReport, crateID string) bool {
 	router := s.Notifier
 	if workspaceID == "" || !router.Enabled() || report.ID == "" {
 		return false
@@ -151,7 +153,7 @@ func (s *Server) dispatchReplyMessageNotification(crates notifications.CrateName
 		"Conveyor stopped reply message notifications after an internal fault. workspace=%s crate_id=%s report_id=%s",
 		[]any{workspaceID, crateID, reportID},
 		func(ctx context.Context) {
-			scoped := store.WithWorkspace(store.WithActor(ctx, store.SystemActor("notifications")), workspaceID)
+			scoped := store.WithWorkspaceRun(store.WithWorkspace(store.WithActor(ctx, store.SystemActor("notifications")), workspaceID), run)
 			router.NotifyReplyMessage(scoped, crates, workspaceID, report, crateID)
 		},
 	)

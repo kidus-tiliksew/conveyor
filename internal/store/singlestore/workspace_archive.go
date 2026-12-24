@@ -261,6 +261,13 @@ func (s *Store) RestoreWorkspace(ctx context.Context, id string) (store.Workspac
 		if len(operated) == 0 {
 			return store.WorkspaceArchiveNotFound(id)
 		}
+		var configYAML string
+		if err := tx.QueryRowContext(ctx, `SELECT config_yaml FROM workspaces WHERE id=?`, id).Scan(&configYAML); err != nil {
+			return err
+		}
+		if err := store.CheckWorkspaceRestore(ctx, id, []byte(configYAML)); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `UPDATE workspaces SET archived=FALSE,archived_at=NULL,archived_by=NULL WHERE id=?`, id); err != nil {
 			return err
 		}
@@ -351,4 +358,42 @@ func (s *Store) WorkspaceArchivePreview(ctx context.Context, id string) (store.W
 		return store.WorkspaceArchivePreview{}, translateBackendConflict(err)
 	}
 	return preview, nil
+}
+
+// WorkspaceRunStates implements store.WorkspaceArchiveStore. One statement
+// reads the states and the counts, so they come from one snapshot.
+func (s *Store) WorkspaceRunStates(ctx context.Context, ids ...string) (map[string]store.WorkspaceRunState, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "WorkspaceRunStates")
+	workspaces, events, args := "", "", []any{store.WorkspaceRestoredEvent}
+	if len(ids) > 0 {
+		marks := "(?" + strings.Repeat(",?", len(ids)-1) + ")"
+		workspaces, events = " WHERE w.id IN "+marks, " AND workspace_id IN "+marks
+		// The names are bound twice, for the events and for the workspaces.
+		for range 2 {
+			for _, id := range ids {
+				args = append(args, id)
+			}
+		}
+	}
+	rows, err := backendRows(ctx, s.db, `SELECT w.id,w.archived,COALESCE(r.restores,0)
+		FROM workspaces w
+		LEFT JOIN (SELECT workspace_id,COUNT(*) AS restores FROM events_columnstore
+			WHERE task_id IS NULL AND kind=?`+events+` GROUP BY workspace_id) r ON r.workspace_id=w.id`+workspaces, args...)
+	if err != nil {
+		return nil, translateBackendConflict(err)
+	}
+	defer rows.Close()
+	states := map[string]store.WorkspaceRunState{}
+	for rows.Next() {
+		var id string
+		var state store.WorkspaceRunState
+		if err := rows.Scan(&id, &state.Archived, &state.Restores); err != nil {
+			return nil, translateBackendConflict(err)
+		}
+		states[id] = state
+	}
+	if err := rows.Err(); err != nil {
+		return nil, translateBackendConflict(err)
+	}
+	return states, nil
 }

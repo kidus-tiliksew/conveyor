@@ -539,7 +539,7 @@ func TestFeedbackReportLineReadUsesTheResolvedSlug(t *testing.T) {
 func TestFeedbackReportQueuedComparisonsHonorTheHold(t *testing.T) {
 	h := newLinkingHarness(t)
 	keys := []store.FeedbackComparisonKey{{Repository: "acme/app", Base: readsCommit("c3"), Head: readsCommit("a2")}}
-	env := h.server.feedbackJobEnv()
+	env, _ := h.server.acceptFeedbackJobs("alpha")
 	// The job is built as it is queued, before any hold exists. The hold is
 	// recorded after that and before the job runs.
 	job, ok := env.linkingReadJob("alpha", keys)

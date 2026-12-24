@@ -117,8 +117,10 @@ type startupPRRun struct {
 	// permit admits one pass at a time. Without it a retried pass could read a
 	// task, or read after a rate limit, while the other pass still runs.
 	permit chan struct{}
-	// read holds the tasks GitHub was asked about, whatever it answered.
+	// read holds the tasks GitHub was asked about, whatever it answered. last is
+	// the newest of them.
 	read map[string]bool
+	last string
 	// failed is the latest readiness read that got no answer.
 	failed startupPRFailure
 	// limit is GitHub's own first rate-limited answer.
@@ -162,7 +164,14 @@ func (r *startupPRRun) pass(body func(context.Context) (int, error)) func(contex
 		if r.stopped {
 			return 0, nil
 		}
-		return body(context.WithValue(ctx, startupPRRunKey{}, r))
+		read, err := body(context.WithValue(ctx, startupPRRunKey{}, r))
+		if store.WorkspaceWorkRefusal(ctx) != nil {
+			// The refusal ended the pass inside the work of its last task. The
+			// retry must read that task again.
+			delete(r.read, r.last)
+			r.failed = startupPRFailure{}
+		}
+		return read, err
 	}
 }
 
@@ -176,7 +185,7 @@ func (r *startupPRRun) alreadyRead(taskID string) bool { return r != nil && r.re
 // own work fails earlier stays unread for the other pass.
 func (r *startupPRRun) reading(taskID string) {
 	if r != nil {
-		r.read[taskID] = true
+		r.read[taskID], r.last = true, taskID
 	}
 }
 
@@ -499,7 +508,17 @@ func (c *StartupChecks) attempt(ctx context.Context, workspace string, pass star
 		repairs = append(repairs, repair)
 		mu.Unlock()
 	})
-	_, err := pass.run(passCtx)
+	err := store.RunWorkspaceWork(passCtx, func(ctx context.Context) error {
+		// A pass also repairs what no GitHub request leads to.
+		if err := store.CheckWorkspaceRun(ctx); err != nil {
+			return err
+		}
+		_, err := pass.run(ctx)
+		return err
+	})
+	if store.WorkspaceWorkOver(err) {
+		err = nil
+	}
 	mu.Lock()
 	reported := repairs
 	mu.Unlock()

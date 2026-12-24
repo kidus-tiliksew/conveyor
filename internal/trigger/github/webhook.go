@@ -31,6 +31,9 @@ type WebhookDelivery struct {
 	Event      string
 	Body       []byte
 	ReceivedAt time.Time
+	// Carry adds to the delivery's context what it was accepted under, such as
+	// a request gate. Nil adds nothing.
+	Carry func(context.Context) context.Context
 }
 
 // WebhookHandlers apply the mapped events. A nil handler skips its events.
@@ -365,6 +368,13 @@ type WebhookApplier struct {
 	// Delivered tells the timed GitHub fallback that the workspace has
 	// webhook delivery (component-runtime, Timed GitHub fallback).
 	Delivered func(workspace string)
+	// Run runs one attempt as one piece of background work. A refusal of the
+	// request gate ends the attempt, and Run returns it. Nil runs the attempt
+	// directly.
+	//
+	// A delivery that waited into an archive is dropped, also after the
+	// restore, and stays recorded, because the restore reads GitHub instead.
+	Run func(ctx context.Context, attempt func(context.Context) error) error
 	// Logf writes error-level lines; nil uses log.Printf.
 	Logf func(string, ...any)
 	// RetryDelays are the waits before the second and later attempts; nil
@@ -404,13 +414,16 @@ func (a *WebhookApplier) init() {
 // Submit applies one delivery on its own goroutine.
 func (a *WebhookApplier) Submit(delivery WebhookDelivery) {
 	a.init()
+	ctx := a.ctx
+	if delivery.Carry != nil {
+		ctx = delivery.Carry(ctx)
+	}
 	if a.Delivered != nil {
 		a.Delivered(delivery.Workspace)
 	}
 	a.pending.Add(1)
 	go func() {
 		defer a.pending.Done()
-		ctx := a.ctx
 		select {
 		case a.slots <- struct{}{}:
 		case <-ctx.Done():
@@ -443,8 +456,8 @@ func (a *WebhookApplier) apply(ctx context.Context, delivery WebhookDelivery) {
 		delays = []time.Duration{time.Second, 2 * time.Second}
 	}
 	for attempt := 0; ; attempt++ {
-		err = action(ctx, a.Handlers)
-		if err == nil || ctx.Err() != nil {
+		err = a.attempt(ctx, action)
+		if refused := RequestRefused(err); err == nil || ctx.Err() != nil || refused != nil && !refused.Unread {
 			return
 		}
 		if attempt >= len(delays) {
@@ -461,6 +474,21 @@ func (a *WebhookApplier) apply(ctx context.Context, delivery WebhookDelivery) {
 	if forgetErr := a.Forget(ctx, delivery.Workspace, delivery.ID); forgetErr != nil {
 		a.logf(`level=error msg="GitHub webhook delivery could not be forgotten" workspace=%s delivery=%s event=%s err=%v`, delivery.Workspace, delivery.ID, delivery.Event, forgetErr)
 	}
+}
+
+// attempt applies the delivery once. A handler can write before its first
+// GitHub request, so the gate is asked first.
+func (a *WebhookApplier) attempt(ctx context.Context, action webhookAction) error {
+	apply := func(ctx context.Context) error {
+		if err := CheckRequestGate(ctx); err != nil {
+			return err
+		}
+		return action(ctx, a.Handlers)
+	}
+	if a.Run != nil {
+		return a.Run(ctx, apply)
+	}
+	return apply(ctx)
 }
 
 func (a *WebhookApplier) sleep(ctx context.Context, delay time.Duration) error {

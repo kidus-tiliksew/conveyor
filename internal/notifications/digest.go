@@ -177,7 +177,16 @@ func (s *Router) qualifying(ctx context.Context, userID string, entries []store.
 	for i, entry := range entries {
 		allowed, seen := visible[entry.WorkspaceID]
 		if !seen {
-			var err error
+			// The person's role stays stored during an archive, so the
+			// workspace state decides first and no subject is read.
+			open, err := s.open(ctx, entry.WorkspaceID)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			if !open {
+				visible[entry.WorkspaceID] = false
+				continue
+			}
 			allowed, err = s.canView(store.WithWorkspace(ctx, entry.WorkspaceID), userID, entry.WorkspaceID)
 			if err != nil {
 				return nil, nil, nil, err

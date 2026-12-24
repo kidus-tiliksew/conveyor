@@ -34,13 +34,20 @@ const PeerTailInterval = 30 * time.Second
 // to the log: a tick is not a fact, and the tick handler is idempotent under
 // concurrent replicas.
 type Runtime struct {
-	log     eventlog.Store
-	opts    Options
-	hub     *changes.Hub
-	mu      sync.Mutex
-	regs    map[string]queue.Registration
-	spaces  map[string]*workspace
-	started bool
+	log    eventlog.Store
+	opts   Options
+	hub    *changes.Hub
+	mu     sync.Mutex
+	regs   map[string]queue.Registration
+	spaces map[string]*workspace
+	// retiring holds the newest dropped entry of a workspace until its loops
+	// and its last handler have ended. carried holds the discards that a
+	// dropped entry left unfinished, for the entry that follows it.
+	retiring map[string]*workspace
+	carried  map[string]map[eventlog.StreamID]pendingDiscard
+	started  bool
+	// stopping refuses new workspaces once Stop waits for the loops.
+	stopping bool
 	// runCtx is cancelled by StopAndCancel; loopCtx by Stop.
 	loopCtx    context.Context
 	cancelLoop context.CancelFunc
@@ -66,6 +73,15 @@ type Options struct {
 	// Deadlines is the deadline alarm's source of stored deadlines; nil
 	// means the alarm serves only the index and notices.
 	Deadlines DeadlineSource
+	// Admit reports whether the workspace may start work now. The runtime
+	// asks it right before each claim, clock pass, and rescue, because a
+	// workspace can stop while its work already waits here. Work that is
+	// refused stays queued. An error refuses the work too. Nil admits all.
+	Admit func(ctx context.Context, workspace string) (bool, error)
+	// AdmitClock is Admit for a pass of the order clock. The context that it
+	// returns carries what the pass was admitted under, and the pass runs in
+	// it. Nil uses Admit.
+	AdmitClock func(ctx context.Context, workspace string) (context.Context, bool, error)
 	// WorkerID names this process in claims.
 	WorkerID string
 	// Now is the clock; tests replace it.
@@ -98,7 +114,24 @@ type workspace struct {
 	alarmIndex  chan struct{}
 	alarmReread chan struct{}
 	alarmTarget time.Time
-	stopped     bool
+	// ctx ends the loops of this entry, and work ends its clock pass. Neither
+	// reaches a job handler, which finishes on the process's own context.
+	ctx, work          context.Context
+	cancel, cancelWork context.CancelFunc
+	// previous is the done channel of the entry this one follows. The loops
+	// wait for it and then for start, so two entries of one workspace never
+	// work at the same time.
+	previous <-chan struct{}
+	start    chan struct{}
+	release  func()
+	loops    sync.WaitGroup
+	// done closes when every loop and the last handler, with its recorded
+	// outcome, have ended.
+	done chan struct{}
+	// dropped refuses every claim that is not admitted yet.
+	dropped bool
+	// denied marks the kinds whose worker had a claim refused by Admit.
+	denied map[string]bool
 	// loaded is set once the unfinished jobs are loaded from the job index
 	// and position is the head read before them; until then the poll loop
 	// does not tail.
@@ -137,17 +170,21 @@ func NewRuntime(log eventlog.Store, opts Options) *Runtime {
 	if hub == nil {
 		hub = changes.NewHub()
 	}
-	rt := &Runtime{log: log, opts: opts, hub: hub, regs: map[string]queue.Registration{}, spaces: map[string]*workspace{}, diagnostics: processDiagnosticSecrets}
+	rt := &Runtime{log: log, opts: opts, hub: hub, regs: map[string]queue.Registration{}, spaces: map[string]*workspace{}, retiring: map[string]*workspace{}, carried: map[string]map[eventlog.StreamID]pendingDiscard{}, diagnostics: processDiagnosticSecrets}
 	rt.clockKind = queue.OrderClockArgs{}.Kind()
 	for _, id := range opts.Workspaces {
-		rt.spaces[id] = newWorkspace(id)
+		ws := newWorkspace(id)
+		ws.release()
+		rt.spaces[id] = ws
 	}
 	return rt
 }
 
 func newWorkspace(id string) *workspace {
-	return &workspace{id: id, jobs: map[eventlog.StreamID]*Job{}, running: map[string]bool{}, discards: map[eventlog.StreamID]pendingDiscard{}, wakes: map[string]chan struct{}{}, fold: make(chan struct{}, 1),
-		alarmIndex: make(chan struct{}, 1), alarmReread: make(chan struct{}, 1)}
+	ws := &workspace{id: id, jobs: map[eventlog.StreamID]*Job{}, running: map[string]bool{}, discards: map[eventlog.StreamID]pendingDiscard{}, wakes: map[string]chan struct{}{}, fold: make(chan struct{}, 1),
+		alarmIndex: make(chan struct{}, 1), alarmReread: make(chan struct{}, 1), start: make(chan struct{}), done: make(chan struct{}), denied: map[string]bool{}}
+	ws.release = sync.OnceFunc(func() { close(ws.start) })
+	return ws
 }
 
 func (rt *Runtime) Register(registration queue.Registration) {
@@ -166,19 +203,79 @@ func (rt *Runtime) registration(kind string) (queue.Registration, bool) {
 // EnsureWorkspace adds a workspace; if the runtime is running, its loops
 // start immediately.
 func (rt *Runtime) EnsureWorkspace(id string) error {
+	release, err := rt.HoldWorkspace(id)
+	if err != nil {
+		return err
+	}
+	release()
+	return nil
+}
+
+// HoldWorkspace adds a workspace whose loops wait until release is called, so
+// the caller can repair stored state before a worker can hide the difference.
+// The loops of an entry that was dropped before finish first. A runtime that
+// is stopping adds nothing.
+func (rt *Runtime) HoldWorkspace(id string) (release func(), err error) {
 	rt.mu.Lock()
-	if _, ok := rt.spaces[id]; ok {
-		rt.mu.Unlock()
-		return nil
+	defer rt.mu.Unlock()
+	if rt.stopping {
+		return nil, errors.New("logqueue: the runtime is stopping")
+	}
+	if ws, ok := rt.spaces[id]; ok {
+		return ws.release, nil
 	}
 	ws := newWorkspace(id)
-	rt.spaces[id] = ws
-	started := rt.started
-	rt.mu.Unlock()
-	if started {
-		rt.startWorkspace(ws)
+	if retiring, ok := rt.retiring[id]; ok {
+		ws.previous = retiring.done
 	}
-	return nil
+	if rt.started {
+		rt.startWorkspaceLocked(ws)
+	}
+	rt.spaces[id] = ws
+	return ws.release, nil
+}
+
+// DropWorkspace stops the workspace's loops and claims no further job. A job
+// whose claim is already admitted runs to its end and records its outcome, and
+// every other job stays queued. It does not wait: the returned channel closes
+// once nothing of the workspace runs here any more.
+func (rt *Runtime) DropWorkspace(id string) <-chan struct{} {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	ws, ok := rt.spaces[id]
+	if !ok {
+		if retiring, ok := rt.retiring[id]; ok {
+			return retiring.done
+		}
+		done := make(chan struct{})
+		close(done)
+		return done
+	}
+	delete(rt.spaces, id)
+	ws.dropped = true
+	if ws.cancel == nil {
+		close(ws.done) // The runtime has not started, so nothing runs.
+		return ws.done
+	}
+	rt.retiring[id] = ws
+	ws.cancel()
+	ws.cancelWork()
+	return ws.done
+}
+
+// RetryDenied wakes each worker whose claim Admit refused, so its waiting job
+// is tried again without a new notice.
+func (rt *Runtime) RetryDenied() {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	for _, ws := range rt.spaces {
+		for kind := range ws.denied {
+			delete(ws.denied, kind)
+			if wake, ok := ws.wakes[kind]; ok {
+				signal(wake)
+			}
+		}
+	}
 }
 
 func (rt *Runtime) Start(ctx context.Context) error {
@@ -190,32 +287,88 @@ func (rt *Runtime) Start(ctx context.Context) error {
 	rt.started = true
 	rt.loopCtx, rt.cancelLoop = context.WithCancel(context.Background())
 	rt.runCtx, rt.cancelRun = context.WithCancel(context.Background())
-	spaces := make([]*workspace, 0, len(rt.spaces))
 	for _, ws := range rt.spaces {
-		spaces = append(spaces, ws)
+		rt.startWorkspaceLocked(ws)
 	}
 	rt.mu.Unlock()
-	for _, ws := range spaces {
-		rt.startWorkspace(ws)
-	}
 	return nil
 }
 
-func (rt *Runtime) startWorkspace(ws *workspace) {
-	kinds := rt.workerKinds()
-	rt.wg.Add(2 + len(kinds))
-	go rt.pollLoop(ws)
-	go rt.alarmLoop(ws)
-	for _, kind := range kinds {
-		go rt.workerLoop(ws, kind)
+// startWorkspaceLocked starts the loops of an entry. The caller holds rt.mu,
+// so the loops are counted before Stop can wait for them.
+func (rt *Runtime) startWorkspaceLocked(ws *workspace) {
+	ws.ctx, ws.cancel = context.WithCancel(rt.loopCtx)
+	ws.work, ws.cancelWork = context.WithCancel(rt.runCtx)
+	loops := []func(){func() { rt.pollLoop(ws) }, func() { rt.alarmLoop(ws) }}
+	for _, kind := range rt.workerKindsLocked() {
+		loops = append(loops, func() { rt.workerLoop(ws, kind) })
 	}
+	ws.loops.Add(len(loops))
+	for _, loop := range loops {
+		go func() {
+			defer ws.loops.Done()
+			if ws.awaitStart() {
+				loop()
+			}
+		}()
+	}
+	rt.wg.Add(1)
+	go rt.retire(ws)
 }
 
-// workerKinds are the registered kinds that run as queued jobs; the order
-// clock runs on the deadline alarm.
-func (rt *Runtime) workerKinds() []string {
+// awaitStart waits until the previous entry has ended and this one is
+// released. It is false when this entry ends first.
+func (ws *workspace) awaitStart() bool {
+	if ws.previous != nil {
+		select {
+		case <-ws.ctx.Done():
+			return false
+		case <-ws.previous:
+		}
+	}
+	select {
+	case <-ws.ctx.Done():
+		return false
+	case <-ws.start:
+	}
+	return ws.ctx.Err() == nil
+}
+
+// retire waits for the end of an entry's loops, which is also the end of its
+// last handler, and keeps the discards that the entry could not finish.
+func (rt *Runtime) retire(ws *workspace) {
+	defer rt.wg.Done()
+	ws.loops.Wait()
+	if ws.previous != nil {
+		<-ws.previous
+	}
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
+	ws.cancel()
+	ws.cancelWork()
+	if ws.dropped && len(ws.discards) > 0 {
+		rt.carried[ws.id] = ws.discards
+	}
+	if rt.retiring[ws.id] == ws {
+		delete(rt.retiring, ws.id)
+	}
+	close(ws.done)
+}
+
+// adoptDiscards takes over the discards of the entry before this one. The next
+// rescue tests each one against the stream before it acts on it.
+func (rt *Runtime) adoptDiscards(ws *workspace) {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	for stream, pending := range rt.carried[ws.id] {
+		ws.discards[stream] = pending
+	}
+	delete(rt.carried, ws.id)
+}
+
+// workerKindsLocked are the registered kinds that run as queued jobs; the
+// order clock runs on the deadline alarm. The caller holds rt.mu.
+func (rt *Runtime) workerKindsLocked() []string {
 	kinds := make([]string, 0, len(rt.regs))
 	for kind := range rt.regs {
 		if kind != rt.clockKind {
@@ -233,6 +386,7 @@ func (rt *Runtime) Stop(ctx context.Context) error {
 		rt.mu.Unlock()
 		return nil
 	}
+	rt.stopping = true
 	cancel := rt.cancelLoop
 	rt.mu.Unlock()
 	cancel()
@@ -246,6 +400,7 @@ func (rt *Runtime) StopAndCancel(ctx context.Context) error {
 		rt.mu.Unlock()
 		return nil
 	}
+	rt.stopping = true
 	cancelLoop, cancelRun := rt.cancelLoop, rt.cancelRun
 	rt.mu.Unlock()
 	cancelLoop()
@@ -274,7 +429,7 @@ func (rt *Runtime) wait(ctx context.Context) error {
 // statement (req-quiet-idle-runtime AC-1.1, AC-1.3, AC-2.1). Rescue runs
 // after every catch-up once the job index is loaded.
 func (rt *Runtime) pollLoop(ws *workspace) {
-	defer rt.wg.Done()
+	rt.adoptDiscards(ws)
 	notices := rt.hub.Subscribe(ws.id, changes.Job)
 	defer notices.Close()
 	// A failed catch-up, whether its index load or a later tail failed, and a
@@ -292,14 +447,14 @@ func (rt *Runtime) pollLoop(ws *workspace) {
 		}
 	}()
 	for {
-		err := rt.catchUp(rt.loopCtx, ws)
+		err := rt.catchUp(ws.ctx, ws)
 		failed := err != nil && !errors.Is(err, context.Canceled)
 		if failed {
 			rt.opts.Logf("logqueue: workspace %s: tail: %v", ws.id, err)
 		}
 		loaded := rt.loaded(ws)
 		if loaded {
-			if err := rt.rescue(rt.loopCtx, ws); err != nil && !errors.Is(err, context.Canceled) {
+			if err := rt.rescue(ws.ctx, ws); err != nil && !errors.Is(err, context.Canceled) {
 				rt.opts.Logf("logqueue: workspace %s: rescue: %v", ws.id, err)
 				failed = true
 			}
@@ -320,7 +475,7 @@ func (rt *Runtime) pollLoop(ws *workspace) {
 			}
 		}
 		select {
-		case <-rt.loopCtx.Done():
+		case <-ws.ctx.Done():
 			return
 		case <-notices.C():
 		case <-ws.fold:
@@ -458,25 +613,51 @@ func (rt *Runtime) appendOutcome(ctx context.Context, job Job, kind string, payl
 // nothing claimable it waits for a wake: a catch-up's, or the deadline
 // alarm's when a scheduled job falls due. It sets no timer of its own.
 func (rt *Runtime) workerLoop(ws *workspace, kind string) {
-	defer rt.wg.Done()
 	wake := rt.wakeChannel(ws, kind)
 	for {
+		// A refused claim waits like an empty queue. The job is still
+		// claimable, so trying it again at once would never stop.
 		job, ok := rt.next(ws, kind)
-		if !ok {
-			select {
-			case <-rt.loopCtx.Done():
+		if ok {
+			ok = rt.run(ws, kind, job)
+		}
+		if ok {
+			if ws.ctx.Err() != nil {
 				return
-			case <-wake:
 			}
 			continue
 		}
-		rt.run(ws, kind, job)
 		select {
-		case <-rt.loopCtx.Done():
+		case <-ws.ctx.Done():
 			return
-		default:
+		case <-wake:
+		}
+		if ws.ctx.Err() != nil {
+			return
 		}
 	}
+}
+
+// admitClaim reports whether the workspace may claim a job now. The kind is
+// marked before the stored state is read, so a RetryDenied during the read
+// still wakes this worker.
+func (rt *Runtime) admitClaim(ws *workspace, kind string) bool {
+	if rt.opts.Admit != nil {
+		rt.mu.Lock()
+		ws.denied[kind] = true
+		rt.mu.Unlock()
+		open, err := rt.opts.Admit(ws.ctx, ws.id)
+		if err != nil && !errors.Is(err, context.Canceled) {
+			rt.opts.Logf("logqueue: workspace %s: claim check: %v", ws.id, err)
+		}
+		if err != nil || !open {
+			return false
+		}
+	}
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	delete(ws.denied, kind)
+	return !ws.dropped
 }
 
 // next picks the earliest claimable job of kind, marking the kind busy.
@@ -512,8 +693,9 @@ func (rt *Runtime) release(ws *workspace, kind string, stream eventlog.StreamID)
 }
 
 // run claims a job, works it, and records the outcome. A lost claim race
-// is silent: the other replica owns the job now.
-func (rt *Runtime) run(ws *workspace, kind string, job Job) {
+// is silent: the other replica owns the job now. It is false when the
+// workspace may not claim, and the job then stays as it was.
+func (rt *Runtime) run(ws *workspace, kind string, job Job) bool {
 	// A discard handler that failed is retried once this worker has released
 	// the job, so the rescue the signal starts can see it.
 	retryDiscard := false
@@ -525,15 +707,20 @@ func (rt *Runtime) run(ws *workspace, kind string, job Job) {
 	}()
 	reg, ok := rt.registration(kind)
 	if !ok {
-		return
+		return true
+	}
+	if !rt.admitClaim(ws, kind) {
+		return false
 	}
 	now := rt.opts.Now().UTC()
 	attempt := job.Attempt + 1
 	claim, err := json.Marshal(claimedPayload{Attempt: attempt, Worker: rt.opts.WorkerID, ClaimedAt: now})
 	if err != nil {
 		rt.opts.Logf("logqueue: encode claim: %v", err)
-		return
+		return true
 	}
+	// A drop does not interrupt this append. Its answer decides whether the
+	// job runs, and an interrupted append could have claimed it unseen.
 	head, err := rt.log.Append(rt.loopCtx, job.Workspace, job.Stream, job.Head, []eventlog.NewEvent{{
 		Kind: KindClaimed, ActorID: rt.opts.WorkerID, ActorRole: "system", Payload: claim, At: now,
 	}})
@@ -546,7 +733,7 @@ func (rt *Runtime) run(ws *workspace, kind string, job Job) {
 			}
 		}
 		rt.refresh(ws, job.Stream)
-		return
+		return true
 	}
 	rt.mu.Lock()
 	if current, ok := ws.jobs[job.Stream]; ok {
@@ -578,7 +765,7 @@ func (rt *Runtime) run(ws *workspace, kind string, job Job) {
 				rt.opts.Logf("logqueue: workspace %s: %v", ws.id, err)
 				retryDiscard = true
 			}
-			return
+			return true
 		}
 		outcomeKind = KindDiscarded
 		outcome.Error = handlerErr.Error()
@@ -601,6 +788,7 @@ func (rt *Runtime) run(ws *workspace, kind string, job Job) {
 	}
 	signal(ws.fold)
 	signal(ws.alarmReread)
+	return true
 }
 
 // refresh replaces a job's index entry with a full fold of its stream,

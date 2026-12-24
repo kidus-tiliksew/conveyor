@@ -105,6 +105,10 @@ type Dispatcher struct {
 	// transient error (component-email-delivery invariant 8;
 	// component-operator-notifications invariants 7 and 9).
 	CheckEmailRecipient func(ctx context.Context, recipientUserID string, workspaceIDs []string) (allowed bool, err error)
+	// ArchivedWorkspaceOf names the first archived workspace among ids from one
+	// read of all of them, or nothing. An email that shows several workspaces
+	// asks it right before the send. Nil means that none is archived.
+	ArchivedWorkspaceOf func(ctx context.Context, ids ...string) (string, error)
 	// Notifications routes committed workspace events to people and flushes
 	// scheduled digests (component-operator-notifications). Nil routes
 	// nothing, and every hook call is then a no-op.
@@ -131,7 +135,6 @@ func New(st store.Store, cfg *config.Config, agent inprocess.Agent) *Dispatcher 
 		Store: st, Cfg: cfg, Agent: agent, memoryQueue: make(chan queuedTask, 64), durableQueue: st.IsDurable(),
 		WorkspaceGitHubApps:        workspaceGitHubAppStore(st),
 		RequestMergeWithCredential: github.MergePullRequestWithCredential,
-		MarkIssueDispatched:        github.MarkIssueDispatched,
 
 		Now: func() time.Time { return time.Now().UTC() },
 	}
@@ -234,6 +237,28 @@ func New(st store.Store, cfg *config.Config, agent inprocess.Agent) *Dispatcher 
 		}
 		return github.UpdatePullRequestBranch(forgeCtx, repo, number, expectedHeadSHA)
 	}
+	// Once the labels moved, no later pass lists the issue, so its task must
+	// finish its intake. A refusal of the comment after them, which is only a
+	// note, therefore stays inside this act. The notice of an archive can also
+	// cancel the caller while GitHub moves the labels, and the act would then
+	// not learn that they moved. So it ends only at its own time limit. Each of
+	// its requests still asks the gate.
+	d.MarkIssueDispatched = func(ctx context.Context, repo string, number int, taskID string) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), issueLabelsTimeout)
+		defer cancel()
+		var moved error
+		refused := store.RunWorkspaceWork(ctx, func(ctx context.Context) error {
+			moved = github.MarkIssueDispatched(ctx, repo, number, taskID)
+			return moved
+		})
+		if moved == nil {
+			return nil
+		}
+		return refused
+	}
 	d.ReadCommitChecks = newCommitChecksReader(d)
 	d.RequestMerge = func(ctx context.Context, repo string, number int) error {
 		token, err := d.workspaceCredential(ctx, repo)
@@ -271,6 +296,8 @@ func (d *Dispatcher) workspaceForgeContext(ctx context.Context, repositories ...
 	return github.WithCredential(ctx, token, github.AppIdentity(workspaceID)), nil
 }
 
+// workspaceCredential returns the token that every GitHub call of the
+// dispatcher needs first.
 func (d *Dispatcher) workspaceCredential(ctx context.Context, repositories ...string) (string, error) {
 	workspaceID, _ := store.WorkspaceFromContext(ctx)
 	return d.appClient().RepositoryToken(ctx, d.WorkspaceGitHubApps, workspaceID, repositories...)
@@ -2703,6 +2730,9 @@ func (d *Dispatcher) pollReadyIssues(ctx context.Context, denied func(error)) {
 	}
 	workspaceID, _ := store.WorkspaceFromContext(ctx)
 	failed := func(err error) {
+		if github.RequestRefused(err) != nil {
+			return
+		}
 		if github.ErrorCategory(err) != github.ForgePermission {
 			denied(err)
 			return
@@ -2728,6 +2758,11 @@ func (d *Dispatcher) pollReadyIssues(ctx context.Context, denied func(error)) {
 			continue
 		}
 		issues, err := github.ListReadyIssues(forgeCtx, repo.GitHub)
+		if github.RequestRefused(err) != nil {
+			// The issues of a pass that an archive ends stay ready on GitHub,
+			// and the first pass after a restore lists them.
+			return
+		}
 		if err != nil {
 			log.Printf("poll %s: %v", repo.GitHub, err)
 			continue
@@ -2735,7 +2770,11 @@ func (d *Dispatcher) pollReadyIssues(ctx context.Context, denied func(error)) {
 		for _, issue := range issues {
 			// The intake body is shared with the issues webhook delivery
 			// (component-runtime, Timed issue intake).
-			if err := d.TakeInReadyIssue(ctx, forgeCtx, cfg.Workspace, repo, issue); err != nil {
+			err := d.TakeInReadyIssue(ctx, forgeCtx, cfg.Workspace, repo, issue)
+			if github.RequestRefused(err) != nil {
+				return
+			}
+			if err != nil {
 				log.Printf("GitHub intake %s#%d: %v", repo.GitHub, issue.Number, err)
 			}
 		}

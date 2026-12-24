@@ -50,6 +50,10 @@ func runWorkspaceArchive(t *testing.T, factory Factory) {
 		{"Invite", runArchiveInvite},
 		{"Preview", runArchivePreview},
 		{"Names", runArchiveNames},
+		{"RunStates", runArchiveRunStates},
+		{"Runs", runArchiveRuns},
+		{"Validate", runArchiveValidate},
+		{"Bootstrap", runArchiveBootstrap},
 	} {
 		t.Run(c.name, func(t *testing.T) { c.run(t, newArchiveFixture(t, factory)) })
 	}
@@ -1287,6 +1291,17 @@ func runArchiveCompanion(t *testing.T, factory Factory) {
 	_, err = st.RevokeCompanionConnection(c.ctx, c.Workspace, early.ID)
 	requireOK(t, err)
 	requireToken("a live token", kept.BearerToken, &kept)
+	hooked, err := st.CreateCompanionConnection(c.ctx, c.Workspace, store.CompanionConnectionInput{Name: "Hooked", OwnerUserID: c.operator, WebhookURL: "https://hooks.example.test/archive", SubscribedEventTypes: []string{store.CompanionEventGateResolved}})
+	requireOK(t, err)
+	// A webhook delivery reads its target right before each request.
+	requireTarget := func(phase string, want bool) {
+		t.Helper()
+		targets, err := st.ListCompanionWebhookTargets(c.Context, c.Workspace, store.CompanionEventGateResolved)
+		if err != nil || len(targets) != 0 != want || want && targets[0].ID != hooked.ID {
+			t.Fatalf("%s: webhook targets = %+v err=%v, want the connection: %t", phase, targets, err, want)
+		}
+	}
+	requireTarget("before the archive", true)
 
 	state, err := st.ArchiveWorkspace(owner, c.Workspace, c.Workspace)
 	if err != nil || !state.Changed {
@@ -1296,6 +1311,7 @@ func runArchiveCompanion(t *testing.T, factory Factory) {
 		requireToken("a token of an archived workspace", token, nil)
 	}
 	requireToken("a token of another workspace", foreign.BearerToken, &foreign)
+	requireTarget("during the archive", false)
 	_, err = ClaimWorkOrder(c.Context, st, waiting.ID, c.companionClaim(kept, ""))
 	c.requireClaimRefused(t, "a claim during the archive", err)
 	if _, err := st.GetCompanionConnection(c.Context, c.Workspace, kept.ID); err != nil {
@@ -1311,6 +1327,7 @@ func runArchiveCompanion(t *testing.T, factory Factory) {
 		t.Fatalf("restore = %+v err=%v", state, err)
 	}
 	requireToken("the untouched token after the restore", kept.BearerToken, &kept)
+	requireTarget("after the restore", true)
 	requireToken("the new token after the restore", next.BearerToken, &rotated)
 	requireToken("a token revoked before the archive", early.BearerToken, nil)
 	requireToken("a token revoked during the archive", late.BearerToken, nil)
@@ -1320,5 +1337,241 @@ func runArchiveCompanion(t *testing.T, factory Factory) {
 	}
 	if _, err := ClaimWorkOrder(c.Context, st, waiting.ID, c.companionClaim(kept, "")); err != nil {
 		t.Fatalf("a claim after the restore: %v", err)
+	}
+}
+
+// runArchiveRunStates proves the read a server starts and stops work on: every
+// workspace is in it, the state follows each command, and only a committed
+// restore of the same workspace raises that workspace's count.
+func runArchiveRunStates(t *testing.T, f archiveFixture) {
+	require := func(phase string, want store.WorkspaceRunState) {
+		t.Helper()
+		states, err := f.Backend.WorkspaceRunStates(f.ctx)
+		requireOK(t, err)
+		if got, ok := states[f.Workspace]; !ok || got != want {
+			t.Fatalf("%s: run state = %+v (present=%t), want %+v", phase, got, ok, want)
+		}
+		if got, ok := states[f.live]; !ok || got != (store.WorkspaceRunState{}) {
+			t.Fatalf("%s: run state of the other workspace = %+v (present=%t), want live with no restore", phase, got, ok)
+		}
+	}
+	require("before the archive", store.WorkspaceRunState{})
+	f.archive(t)
+	require("during the archive", store.WorkspaceRunState{Archived: true})
+	f.restore(t)
+	require("after the restore", store.WorkspaceRunState{Restores: 1})
+	if state, err := f.Backend.RestoreWorkspace(f.ctx, f.Workspace); err != nil || state.Changed {
+		t.Fatalf("restore of a live workspace = %+v err=%v, want no change", state, err)
+	}
+	require("after a repeated restore", store.WorkspaceRunState{Restores: 1})
+	f.archive(t)
+	stop := errors.New("stop before the commit")
+	if _, err := f.Backend.RestoreWorkspace(store.WithIdentityTestHook(f.ctx, func(stage string) error {
+		if stage == store.IdentityHookWorkspaceArchiveBeforeCommit {
+			return stop
+		}
+		return nil
+	}), f.Workspace); !errors.Is(err, stop) {
+		t.Fatalf("restore that stops before the commit: err=%v, want the injected error", err)
+	}
+	require("after a restore that did not commit", store.WorkspaceRunState{Archived: true, Restores: 1})
+	f.restore(t)
+	require("after the second cycle", store.WorkspaceRunState{Restores: 2})
+
+	// A read of named workspaces holds those and no other, in the same terms.
+	named, err := f.Backend.WorkspaceRunStates(f.ctx, f.live, f.Workspace+"-unknown", f.live)
+	if err != nil || !reflect.DeepEqual(named, map[string]store.WorkspaceRunState{f.live: {}}) {
+		t.Fatalf("the state of one live workspace and one unknown one = %+v err=%v, want only the live one", named, err)
+	}
+	named, err = f.Backend.WorkspaceRunStates(f.ctx, f.Workspace, f.live)
+	if err != nil || !reflect.DeepEqual(named, map[string]store.WorkspaceRunState{f.live: {}, f.Workspace: {Restores: 2}}) {
+		t.Fatalf("the states of both workspaces = %+v err=%v", named, err)
+	}
+
+	cancelled, cancel := context.WithCancel(f.ctx)
+	cancel()
+	if f.Backend.IsDurable() {
+		if states, err := f.Backend.WorkspaceRunStates(cancelled); err == nil || states != nil {
+			t.Fatalf("a failed read = %v err=%v, want an error and no states", states, err)
+		}
+	}
+}
+
+// runArchiveValidate proves that a restore tests the stored settings after it
+// knows the caller and before it writes, and that a refusal changes nothing.
+func runArchiveValidate(t *testing.T, f archiveFixture) {
+	operator := f.member(t, "restore-operator", f.Workspace, core.WorkspaceRoleOperator)
+	member := f.member(t, "restore-member", f.Workspace, core.WorkspaceRoleMaintainer)
+	calls := 0
+	var refusal error
+	checked := func(ctx context.Context) context.Context {
+		return store.WithWorkspaceRestoreCheck(ctx, func(id string, configYAML []byte) error {
+			calls++
+			if id != f.Workspace || len(configYAML) == 0 {
+				t.Errorf("the check got workspace %q and %d bytes, want %q and its settings", id, len(configYAML), f.Workspace)
+			}
+			return refusal
+		})
+	}
+	if state, err := f.Backend.RestoreWorkspace(checked(f.ctx), f.Workspace); err != nil || state.Changed || calls != 0 {
+		t.Fatalf("restore of a live workspace = %+v err=%v after %d checks, want no change and no check", state, err, calls)
+	}
+	f.archive(t)
+	_, err := f.Backend.RestoreWorkspace(checked(f.as(member)), f.Workspace)
+	requireArchiveNotFound(t, "restore by a member who is no operator", err)
+	if calls != 0 {
+		t.Fatalf("the settings were checked %d times for a person who may not restore", calls)
+	}
+	notices := f.Backend.Changes().Subscribe(f.Workspace, changes.Workspace)
+	defer notices.Close()
+	before := len(f.archiveEvents(t, f.Workspace))
+	archived, err := f.Backend.ListArchivedWorkspaces(f.ctx)
+	requireOK(t, err)
+	refusal = errors.New("the settings name a limit that this server does not allow")
+	state, err := f.Backend.RestoreWorkspace(checked(f.as(operator)), f.Workspace)
+	if !errors.Is(err, store.ErrWorkspaceSettingsNotLoaded) || !errors.Is(err, refusal) || state != (store.WorkspaceArchiveState{}) || calls != 1 {
+		t.Fatalf("refused restore = %+v err=%v after %d checks, want the settings refusal after one", state, err, calls)
+	}
+	if still, err := f.Backend.WorkspaceArchived(f.ctx, f.Workspace); err != nil || !still {
+		t.Fatalf("after the refusal archived=%t err=%v, want still archived", still, err)
+	}
+	if after := len(f.archiveEvents(t, f.Workspace)); after != before {
+		t.Fatalf("the refused restore left %d archive events, want %d", after, before)
+	}
+	if raised := takeWorkspaceNotices(notices); len(raised) != 0 {
+		t.Fatalf("the refused restore raised %v, want no notice", raised)
+	}
+	if rows, err := f.Backend.ListArchivedWorkspaces(f.ctx); err != nil || !reflect.DeepEqual(rows, archived) {
+		t.Fatalf("after the refusal the archived list = %+v err=%v, want %+v", rows, err, archived)
+	}
+	refusal = nil
+	if state, err = f.Backend.RestoreWorkspace(checked(f.as(operator)), f.Workspace); err != nil || !state.Changed || calls != 2 {
+		t.Fatalf("restore after the correction = %+v err=%v after %d checks, want a change after two", state, err, calls)
+	}
+	if after := len(f.archiveEvents(t, f.Workspace)); after != before+1 {
+		t.Fatalf("the restore left %d archive events, want %d", after, before+1)
+	}
+	if raised := takeWorkspaceNotices(notices); len(raised) == 0 {
+		t.Fatal("the restore raised no notice")
+	}
+}
+
+// runArchiveBootstrap proves that a server start never parses the settings of
+// an archived default workspace. The same unreadable settings stop the start
+// while the workspace is live.
+func runArchiveBootstrap(t *testing.T, f archiveFixture) {
+	if f.SeedWorkspaceConfigYAML == nil || f.WorkspaceConfigYAML == nil {
+		t.Fatal("conformance fixture must provide SeedWorkspaceConfigYAML and WorkspaceConfigYAML for the archived start")
+	}
+	const unreadable = "schema_version: [unreadable"
+	deployment := *f.Config
+	deployment.Workspace = f.Workspace
+	f.SeedWorkspaceConfigYAML(t, f.ctx, unreadable)
+	if seeded, err := f.Backend.BootstrapWorkspaceConfig(f.ctx, &deployment); err == nil || seeded {
+		t.Fatalf("a start with unreadable live settings: seeded=%t err=%v, want an error", seeded, err)
+	}
+	f.archive(t)
+	events := len(f.archiveEvents(t, f.Workspace))
+	if seeded, err := f.Backend.BootstrapWorkspaceConfig(f.ctx, &deployment); err != nil || seeded {
+		t.Fatalf("a start with unreadable archived settings: seeded=%t err=%v, want neither", seeded, err)
+	}
+	if stored := f.WorkspaceConfigYAML(t, f.ctx); stored != unreadable {
+		t.Fatalf("the start changed the archived settings to %q", stored)
+	}
+	if after := len(f.archiveEvents(t, f.Workspace)); after != events {
+		t.Fatalf("the start left %d archive events, want %d", after, events)
+	}
+	if archived, err := f.Backend.WorkspaceArchived(f.ctx, f.Workspace); err != nil || !archived {
+		t.Fatalf("after the start archived=%t err=%v, want archived", archived, err)
+	}
+}
+
+// runArchiveRuns proves what ties work to the run that accepted it. The work may
+// act only in that run, so an archive ends it and a restore does not bring it
+// back. The first refusal ends the whole piece of work. Work without a run is
+// never asked.
+func runArchiveRuns(t *testing.T, f archiveFixture) {
+	accept := func(phase string, want bool) store.WorkspaceRun {
+		t.Helper()
+		run, open, err := store.AcceptWorkspaceRun(f.ctx, f.Backend, f.Workspace)
+		if err != nil || open != want {
+			t.Fatalf("%s: accepted=%t err=%v, want %t", phase, open, err, want)
+		}
+		return run
+	}
+	may := func(phase string, run store.WorkspaceRun, want bool) {
+		t.Helper()
+		carried := store.WithWorkspaceRun(f.ctx, run)
+		if open, err := store.WorkspaceOpen(carried, f.Backend, run.ID); err != nil || open != want {
+			t.Fatalf("%s: work of run %d may act=%t err=%v, want %t", phase, run.Restores, open, err, want)
+		}
+		if err := store.CheckWorkspaceRun(carried); err == nil != want || err != nil && !store.WorkspaceWorkOver(err) {
+			t.Fatalf("%s: check of run %d = %v, want allowed=%t and otherwise the end of the work", phase, run.Restores, err, want)
+		}
+	}
+	plain := func(phase string, want bool) {
+		t.Helper()
+		if open, err := store.WorkspaceOpen(f.ctx, f.Backend, f.Workspace); err != nil || open != want {
+			t.Fatalf("%s: work without a run may act=%t err=%v, want %t", phase, open, err, want)
+		}
+		if err := store.CheckWorkspaceRun(f.ctx); err != nil {
+			t.Fatalf("%s: the check of work that carries no run = %v, want none", phase, err)
+		}
+	}
+	first := accept("before the archive", true)
+	may("before the archive", first, true)
+	plain("before the archive", true)
+	f.archive(t)
+	accept("during the archive", false)
+	may("during the archive", first, false)
+	plain("during the archive", false)
+	f.restore(t)
+	second := accept("after the restore", true)
+	may("after the restore", first, false)
+	may("after the restore", second, true)
+	plain("after the restore", true)
+
+	// The first refusal ends the piece of work. The work around it goes on, and
+	// a save that outlives the work can still see why it ended.
+	err := store.RunWorkspaceWork(store.WithWorkspaceRun(f.ctx, second), func(outer context.Context) error {
+		refused := store.RunWorkspaceWork(store.WithWorkspaceRun(outer, first), func(ctx context.Context) error {
+			if err := store.WorkspaceWorkRefusal(ctx); err != nil || ctx.Err() != nil {
+				t.Fatalf("before the check: refusal=%v ctx=%v", err, ctx.Err())
+			}
+			if err := store.CheckWorkspaceRun(ctx); !store.WorkspaceWorkOver(err) {
+				t.Fatalf("the check of an ended run = %v", err)
+			}
+			if err := store.WorkspaceWorkRefusal(context.WithoutCancel(ctx)); ctx.Err() == nil || !store.WorkspaceWorkOver(err) {
+				t.Fatalf("after the check: ctx=%v refusal=%v, want both ended", ctx.Err(), err)
+			}
+			return nil
+		})
+		if !store.WorkspaceWorkOver(refused) || outer.Err() != nil {
+			t.Fatalf("the inner work = %v with the outer context %v, want only the inner one refused", refused, outer.Err())
+		}
+		return store.CheckWorkspaceRun(outer)
+	})
+	if err != nil {
+		t.Fatalf("the outer work = %v, want no error", err)
+	}
+
+	other := first
+	other.ID = f.live
+	if open, err := store.WorkspaceOpen(store.WithWorkspaceRun(f.ctx, other), f.Backend, f.Workspace); err != nil || !open {
+		t.Fatalf("the run of another workspace decides: open=%t err=%v", open, err)
+	}
+	unknown := f.Workspace + "-unknown"
+	if _, _, err := store.AcceptWorkspaceRun(f.ctx, f.Backend, unknown); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("accepting for an unknown workspace: err=%v, want ErrNotFound", err)
+	}
+	if name, err := store.ArchivedWorkspaceOf(f.ctx, f.Backend, f.live, f.Workspace); err != nil || name != "" {
+		t.Fatalf("archived workspace of two live ones = %q err=%v", name, err)
+	}
+	if _, err := store.ArchivedWorkspaceOf(f.ctx, f.Backend, f.live, unknown); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("with an unknown workspace: err=%v, want ErrNotFound", err)
+	}
+	f.archive(t)
+	if name, err := store.ArchivedWorkspaceOf(f.ctx, f.Backend, f.live, f.Workspace); err != nil || name != f.Workspace {
+		t.Fatalf("archived workspace = %q err=%v, want %s", name, err, f.Workspace)
 	}
 }

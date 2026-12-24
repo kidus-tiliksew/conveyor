@@ -152,6 +152,13 @@ func (s *Store) RestoreWorkspace(ctx context.Context, id string) (store.Workspac
 		if len(operated) == 0 {
 			return store.WorkspaceArchiveNotFound(id)
 		}
+		var configYAML string
+		if err := tx.QueryRow(ctx, `SELECT config_yaml FROM workspaces WHERE id=$1`, id).Scan(&configYAML); err != nil {
+			return err
+		}
+		if err := store.CheckWorkspaceRestore(ctx, id, []byte(configYAML)); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(ctx, `UPDATE workspaces SET archived=false,archived_at=NULL,archived_by=NULL WHERE id=$1`, id); err != nil {
 			return err
 		}
@@ -238,4 +245,35 @@ func (s *Store) WorkspaceArchivePreview(ctx context.Context, id string) (store.W
 		return store.WorkspaceArchivePreview{}, err
 	}
 	return preview, nil
+}
+
+// WorkspaceRunStates implements store.WorkspaceArchiveStore. One statement
+// reads the states and the counts, so they come from one snapshot.
+func (s *Store) WorkspaceRunStates(ctx context.Context, ids ...string) (map[string]store.WorkspaceRunState, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "WorkspaceRunStates")
+	workspaces, events, args := "", "", []any{store.WorkspaceRestoredEvent}
+	if len(ids) > 0 {
+		workspaces, events, args = " WHERE w.id=ANY($2)", " AND workspace_id=ANY($2)", append(args, ids)
+	}
+	rows, err := s.boundary.Query(ctx, `SELECT w.id,w.archived,COALESCE(r.restores,0)
+		FROM workspaces w
+		LEFT JOIN (SELECT workspace_id,count(*) AS restores FROM events
+			WHERE task_id IS NULL AND kind=$1`+events+` GROUP BY workspace_id) r ON r.workspace_id=w.id`+workspaces, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	states := map[string]store.WorkspaceRunState{}
+	for rows.Next() {
+		var id string
+		var state store.WorkspaceRunState
+		if err := rows.Scan(&id, &state.Archived, &state.Restores); err != nil {
+			return nil, err
+		}
+		states[id] = state
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return states, nil
 }

@@ -65,6 +65,9 @@ func (p *monitorPoller) PollWorkspace(ctx context.Context, workspace string) err
 		if pollErr == nil {
 			continue
 		}
+		if refused := store.WorkspaceWorkRefusal(workspaceCtx); refused != nil {
+			return refused
+		}
 		if _, limited := githubtrigger.RateLimitRetryAt(pollErr); limited {
 			return fmt.Errorf("monitor poll: %s: %w", strings.Join(append(failures, repositoryName), "; "), pollErr)
 		}
@@ -127,7 +130,9 @@ func monitoredBase(repository config.Repo) string {
 
 // pollRepository is one poll of one monitored repository, as the removed
 // five-second loop ran it. A timed poll stops at a rate-limited answer
-// instead of retrying it; a push delivery's poll keeps the bounded retries.
+// instead of retrying it; a push delivery's poll keeps the bounded retries. A
+// GitHub request that the stored state refuses ends the piece of work that the
+// poll belongs to, so no failure of GitHub is recorded.
 func (p *monitorPoller) pollRepository(workspaceCtx context.Context, workspaceID string, current *config.Config, repositoryName string, timed bool) error {
 	st, d := p.Store, p.Dispatcher
 	repository, ok := current.Repo(repositoryName)
@@ -144,6 +149,9 @@ func (p *monitorPoller) pollRepository(workspaceCtx context.Context, workspaceID
 		}
 	}
 	runGitHub, tokenErr := resolve(workspaceCtx, workspaceID, repository.GitHub)
+	if githubtrigger.RequestRefused(tokenErr) != nil {
+		return tokenErr
+	}
 	if tokenErr != nil {
 		// Recorded as before, and returned so a push delivery is retried
 		// and the timed fallback logs it (component-runtime, GitHub webhook

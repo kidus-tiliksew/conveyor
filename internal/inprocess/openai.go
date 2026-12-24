@@ -24,6 +24,8 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/lineagecontext"
 	"github.com/kidus-tiliksew/conveyor/internal/redact"
+	"github.com/kidus-tiliksew/conveyor/internal/store"
+	"github.com/kidus-tiliksew/conveyor/internal/trigger/github"
 )
 
 type Result struct {
@@ -278,7 +280,10 @@ func (client *OpenAI) run(ctx context.Context, model string, input Input) (Resul
 		}
 		req.Header.Set("Authorization", "Bearer "+client.APIKey)
 		req.Header.Set("Content-Type", "application/json")
-		response, err := httpClient.Do(req)
+		if err := store.CheckWorkspaceRun(ctx); err != nil {
+			return nil, 0, "", "", err
+		}
+		response, err := github.GatedClient(ctx, httpClient).Do(req)
 		if err != nil {
 			return nil, 0, "", "", err
 		}
@@ -312,6 +317,11 @@ func (client *OpenAI) run(ctx context.Context, model string, input Input) (Resul
 	for try := 1; ; try++ {
 		attempts = try
 		raw, statusCode, status, requestID, err = attempt()
+		if refused := github.RequestRefused(err); refused != nil {
+			// Background work of a workspace that stopped. The refusal alone
+			// is returned, because a redirect's error names the endpoint.
+			return Result{}, refused
+		}
 		// The audit transcript records this error too, and a credential in the
 		// endpoint's path is not a known value the redactor could find.
 		err = withoutEndpointURL(err, endpointHost)
@@ -899,11 +909,14 @@ func (client *OpenAI) transcribe(ctx context.Context, endpoint string, attachmen
 	}
 	req.Header.Set("Authorization", "Bearer "+client.APIKey)
 	req.Header.Set("Content-Type", writer.FormDataContentType())
+	if err := store.CheckWorkspaceRun(ctx); err != nil {
+		return "", err
+	}
 	httpClient := client.Client
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 2 * time.Hour}
 	}
-	response, err := httpClient.Do(req)
+	response, err := github.GatedClient(ctx, httpClient).Do(req)
 	if err != nil {
 		return "", err
 	}

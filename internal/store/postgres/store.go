@@ -248,6 +248,16 @@ func (s *Store) BootstrapWorkspaceConfig(ctx context.Context, cfg *config.Config
 		ID: cfg.Workspace, Name: cfg.Workspace, ConfigYaml: string(configYAML),
 	}); errors.Is(err, pgx.ErrNoRows) {
 		seeded = false
+		// An archived workspace does not run, so its settings must not stop a
+		// start. Its row can appear between the caller's own check and this
+		// one. Historical migration fixtures stop before the column exists.
+		var archived bool
+		if err := tx.QueryRow(ctx, `SELECT COALESCE((to_jsonb(w)->>'archived')::boolean,false) FROM workspaces w WHERE id=$1`, cfg.Workspace).Scan(&archived); err != nil {
+			return false, err
+		}
+		if archived {
+			return false, nil
+		}
 		row, getErr := q.GetWorkspaceConfig(ctx, cfg.Workspace)
 		if getErr != nil {
 			return false, getErr

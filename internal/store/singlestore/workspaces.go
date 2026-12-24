@@ -70,7 +70,13 @@ func (s *Store) BootstrapWorkspaceConfig(ctx context.Context, cfg *config.Config
 			return err
 		}
 		var existing string
-		err := tx.QueryRowContext(ctx, `SELECT config_yaml FROM workspaces WHERE id=? FOR UPDATE`, cfg.Workspace).Scan(&existing)
+		var archived bool
+		err := tx.QueryRowContext(ctx, `SELECT config_yaml,archived FROM workspaces WHERE id=? FOR UPDATE`, cfg.Workspace).Scan(&existing, &archived)
+		if err == nil && archived {
+			// An archived workspace does not run, so its settings must not
+			// stop a start.
+			return nil
+		}
 		if err == nil {
 			_, _, err = config.ParseStoredWorkspaceDocument([]byte(existing), cfg, "stored workspace config")
 			return err
