@@ -112,7 +112,14 @@ func (s *Server) callVerificationMCP(r *http.Request, name string, args map[stri
 	if s.WorkOrders == nil {
 		return nil, store.ErrVerificationAccess
 	}
-	return s.WorkOrders.Verification(ctx, get("work_order_id"), get("session_id"), get("client_token"), name, raw)
+	result, err := s.WorkOrders.Verification(ctx, get("work_order_id"), get("session_id"), get("client_token"), name, raw)
+	// Other validation errors stay hidden behind the general answer. This one
+	// holds numbers only, and the caller needs them to send a smaller image.
+	var limit *core.ArtifactImageLimitError
+	if errors.As(err, &limit) {
+		return nil, verificationRequestRefusal(store.ErrVerificationInvalid, "verification_invalid", "Conveyor cannot open this image: "+limit.Error()+".", "Send the evidence again with an image within the limit.")
+	}
+	return result, err
 }
 
 func (s *Server) verificationOrder(w http.ResponseWriter, r *http.Request) {

@@ -2,6 +2,7 @@ package core
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"image"
 	"image/gif"
@@ -32,6 +33,33 @@ type ArtifactMediaPolicy int
 const TypedVerificationMedia ArtifactMediaPolicy = 1
 
 func ValidateArtifactMedia(declared string, content []byte, policy ...ArtifactMediaPolicy) (string, error) {
+	return validateArtifactMedia(declared, content, decodeArtifactImage, policy...)
+}
+
+// PreflightArtifactImage is ValidateArtifactMedia without the full decode. A
+// caller that must act on an image over a limit, and not only refuse it, uses
+// it to look for an *ArtifactImageLimitError. Success does not prove that the
+// image is complete.
+func PreflightArtifactImage(declared string, content []byte) error {
+	_, err := validateArtifactMedia(declared, content, func(string, []byte) error { return nil })
+	return err
+}
+
+// decodeArtifactImage decodes the entire image, not only its signature or
+// configuration.
+func decodeArtifactImage(mediaType string, content []byte) error {
+	var err error
+	if mediaType == "image/gif" {
+		_, err = gif.DecodeAll(bytes.NewReader(content))
+	} else {
+		_, _, err = image.Decode(bytes.NewReader(content))
+	}
+	return err
+}
+
+// validateArtifactMedia takes the full decode as an argument, so a test can
+// prove that an image over a limit never reaches it.
+func validateArtifactMedia(declared string, content []byte, decode func(mediaType string, content []byte) error, policy ...ArtifactMediaPolicy) (string, error) {
 	detected := strings.Split(http.DetectContentType(content), ";")[0]
 	fail := func(err error) (string, error) {
 		return "", fmt.Errorf("artifact media declared %q, detected %q: %w", declared, detected, err)
@@ -67,15 +95,17 @@ func ValidateArtifactMedia(declared string, content []byte, policy ...ArtifactMe
 	if normalized != detected {
 		return fail(fmt.Errorf("declared and detected image types differ; use %s", detected))
 	}
-	// Decode the entire image, not only its signature or configuration.
-	var err error
-	if detected == "image/gif" {
-		_, err = gif.DecodeAll(bytes.NewReader(content))
-	} else {
-		_, _, err = image.Decode(bytes.NewReader(content))
-	}
-	if err != nil {
-		return fail(fmt.Errorf("corrupt image: %w", err))
+	// The size check comes first, because the decode reserves memory for the
+	// claimed size before it finds that pixels are missing.
+	for _, check := range []func(string, []byte) error{preflightArtifactImage, decode} {
+		err := check(detected, content)
+		var limit *ArtifactImageLimitError
+		if errors.As(err, &limit) {
+			return fail(limit)
+		}
+		if err != nil {
+			return fail(fmt.Errorf("corrupt image: %w", err))
+		}
 	}
 	return detected, nil
 }

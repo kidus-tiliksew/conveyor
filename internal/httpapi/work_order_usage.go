@@ -37,6 +37,7 @@ func (s *Server) reportWorkOrderUsage(w http.ResponseWriter, r *http.Request) {
 		CacheWriteTokens json.RawMessage `json:"cache_write_tokens"`
 		CostUSD          json.RawMessage `json:"cost_usd"`
 		Model            json.RawMessage `json:"model"`
+		Harness          json.RawMessage `json:"harness"`
 		RateLimit        json.RawMessage `json:"rate_limit"`
 		Source           json.RawMessage `json:"source"`
 	}
@@ -62,7 +63,7 @@ func (s *Server) reportWorkOrderUsage(w http.ResponseWriter, r *http.Request) {
 	for name, raw := range map[string]json.RawMessage{
 		"tokens_in": body.TokensIn, "tokens_out": body.TokensOut,
 		"cache_read_tokens": body.CacheReadTokens, "cache_write_tokens": body.CacheWriteTokens,
-		"cost_usd": body.CostUSD, "model": body.Model, "rate_limit": body.RateLimit, "source": body.Source,
+		"cost_usd": body.CostUSD, "model": body.Model, "harness": body.Harness, "rate_limit": body.RateLimit, "source": body.Source,
 	} {
 		if raw == nil {
 			continue
@@ -170,6 +171,13 @@ func usageReportArg(args map[string]any) (workorder.UsageReport, error) {
 			return report, errors.New("model must be a string")
 		}
 		report.Model = model
+	}
+	if value, ok := args["harness"]; ok && value != nil {
+		harness, valid := value.(string)
+		if !valid {
+			return report, errors.New("harness must be a string")
+		}
+		report.Harness = harness
 	}
 	if value, ok := args["rate_limit"]; ok && value != nil {
 		// The decoder below matches field names in any letter case, so every
