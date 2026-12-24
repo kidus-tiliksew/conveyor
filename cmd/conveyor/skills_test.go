@@ -427,7 +427,8 @@ func TestPlainEnglishGuidanceShipsPersonTextRules(t *testing.T) {
 			"Put each identifier after its meaning in the same sentence.",
 			"In a question, state the product or code choice, then the effect of each answer, then the gate.",
 			"`conveyor` or `conveyord` messages, a task description, the opening of an execution plan, a pull request summary, a document proposal note, and new or changed requirements, System Design documents, and decisions.",
-			"Apply the profile, as advice, to a task description, the opening of an execution plan, a pull request summary, a document proposal note, and new or changed requirements, System Design documents, and decisions.",
+			"Apply the profile, as advice, to a task description. People read it before the work starts.",
+			"Apply the profile, as advice, to the opening of an execution plan, a pull request summary, a document proposal note, and new or changed requirements, System Design documents, and decisions.",
 			"Never change code, identifiers, commands, paths, quoted text, or official names.",
 		},
 		"conveyor-plan/conveyor-planning.md": {
