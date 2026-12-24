@@ -34,6 +34,7 @@ func runLifecycleCorrections(t *testing.T, factory Factory) {
 		{"Scope", runCorrectionScope},
 		{"Concurrent", runCorrectionConcurrent},
 		{"Mismatch", runCorrectionMismatch},
+		{"CredentialIdentifier", runCorrectionCredentialIdentifier},
 		{"Rebuild", runCorrectionRebuild},
 		{"Activity", runCorrectionActivity},
 		{"Notices", runCorrectionNotices},
@@ -270,7 +271,9 @@ func runCorrectionParity(t *testing.T, x Fixture) {
 	add(second, 4, "task.created", `{"state":"queued","title":"an older whole-task payload","policy_contract":{"verify_stage":true}}`)
 	add(second, 5, "task.state_changed", `{"from":"queued","to":"running","command":"dispatch.start"}`)
 	add(second, 6, "task.created", `{"state":"approved","plan_version":"not a number"}`)
+	add(second, 6, "task.state_changed", `{"from":"queued","to":"running","command":9}`)
 	add(second, 7, "task.state_changed", `{"from":"running","to":"awaiting_human","command":"triage.route_human"}`)
+	add(first, 7, "task.state_changed", `["queued","running"]`)
 	add(first, 8, "task.note", `{"from":"running","to":"merged"}`)
 	add(first, 9, "work_order.lease_renewed", `{}`)
 	add(first, 10, "work_order.claimed", `{"id":"whole-order","state":"claimed","stage":"implement"}`)
@@ -305,11 +308,13 @@ func runCorrectionParity(t *testing.T, x Fixture) {
 		t.Fatalf("stored corrections differ from the full audit:\n got %+v\nwant %+v", got, want)
 	}
 	// The audit computes both sides above, so these faults are written out: an
-	// update's new_state wins over its state, and a wrong JSON type is a fault
-	// with no readable value.
+	// update's new_state wins over its state, and a malformed member is empty
+	// while the readable ones beside it stay.
 	for kind, expect := range map[string]store.LifecycleCorrection{
 		"work_order.recovered": {Space: core.WorkOrderLifecycle, Entity: second.JobID, PriorState: string(core.WorkOrderCancelled)},
-		`{"from":7`:            {Space: core.TaskLifecycle, Entity: first.TaskID, PriorState: string(core.TaskRunning)},
+		`{"from":7`:            {Space: core.TaskLifecycle, Entity: first.TaskID, To: string(core.TaskQueued), PriorState: string(core.TaskRunning)},
+		`{"from":"queued","to":"running","command":9`: {Space: core.TaskLifecycle, Entity: second.TaskID, From: string(core.TaskQueued), To: string(core.TaskRunning), PriorState: string(core.TaskRunning)},
+		`["queued"`: {Space: core.TaskLifecycle, Entity: first.TaskID, PriorState: string(core.TaskApproved)},
 	} {
 		i := slices.IndexFunc(events, func(event core.Event) bool {
 			return event.Kind == kind || strings.HasPrefix(string(event.Payload), kind)
@@ -425,6 +430,25 @@ func runCorrectionMismatch(t *testing.T, x Fixture) {
 	}
 	if want := map[store.LifecycleCorrection]bool{older: true, mismatch: true, absent: true}; !maps.Equal(got, want) {
 		t.Fatalf("corrections=%+v, want %+v", got, want)
+	}
+	recordCorrections(t, x, 0)
+}
+
+// runCorrectionCredentialIdentifier: a corrupt order ID can hold a credential.
+// The stored record loses it, stays on the right task, and is still found by
+// the next run.
+func runCorrectionCredentialIdentifier(t *testing.T, x Fixture) {
+	secret := "ghp_" + strings.Repeat("aB3", 12)
+	task := newAggregateTask(t, x)
+	requireOK(t, x.Backend.CreateJob(x.Context, core.Job{ID: secret, TaskID: task.ID, Stage: core.StageImplement, State: core.JobPending}))
+	edge := x.SeedLifecycleCorrectionEdge(t, x.Context, badOrderEdge(core.WorkOrder{TaskID: task.ID, JobID: secret}))
+	recordCorrections(t, x, 1)
+	got := storedCorrections(t, x, task.ID)
+	if len(got) != 1 || got[0].payload.CorrectedEventID != edge.ID || got[0].payload.Entity == "" {
+		t.Fatalf("the task has %d corrections, want one that names event %d and an entity", len(got), edge.ID)
+	}
+	if strings.Contains(string(got[0].event.Payload), secret) {
+		t.Fatal("the stored correction holds the credential-shaped order ID")
 	}
 	recordCorrections(t, x, 0)
 }

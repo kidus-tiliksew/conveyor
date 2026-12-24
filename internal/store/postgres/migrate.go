@@ -69,9 +69,17 @@ func migrateControlPlaneToVersion(ctx context.Context, pool *pgxpool.Pool, maxVe
 		return err
 	}
 	if correctionErr := recordBlockedLifecycleCorrections(ctx, pool, blocked.findings); correctionErr != nil {
-		return errors.Join(err, fmt.Errorf("record lifecycle history corrections: %w", correctionErr))
+		return joinBlockedUpgradeError(err, "record lifecycle history corrections", correctionErr)
 	}
 	return err
+}
+
+// joinBlockedUpgradeError adds a failure that followed a refused upgrade to
+// the refusal. The result reaches the start-up log, and database text can
+// quote a row value, so the failure becomes the store's own error and its
+// detail goes only to the redacted driver log line.
+func joinBlockedUpgradeError(refusal error, step string, driverErr error) error {
+	return errors.Join(refusal, fmt.Errorf("%s: %w", step, translateDriverError(driverErr)))
 }
 
 func applyControlPlaneMigrations(ctx context.Context, pool *pgxpool.Pool, maxVersion int) error {
@@ -158,12 +166,12 @@ CREATE TABLE IF NOT EXISTS conveyor_schema_migrations (
 		if version == 35 {
 			findings, auditErr := auditPersistedLifecycles(ctx, tx)
 			if auditErr != nil {
-				return fmt.Errorf("audit lifecycle history before migration %s: %w", name, auditErr)
+				return fmt.Errorf("audit lifecycle history before migration %s: %w", name, translateDriverError(auditErr))
 			}
 			if len(findings) != 0 {
 				var blocked error = &lifecycleBlockedError{migration: name, findings: findings}
 				if rollbackErr := tx.Rollback(ctx); rollbackErr != nil {
-					blocked = errors.Join(blocked, fmt.Errorf("roll back blocked migration: %w", rollbackErr))
+					blocked = joinBlockedUpgradeError(blocked, "roll back blocked migration", rollbackErr)
 				}
 				return blocked
 			}

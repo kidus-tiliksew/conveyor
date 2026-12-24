@@ -9,12 +9,68 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/redact"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
+
+// correctionSecret has the form of a credential. The fixtures put it where a
+// corrupt row or a database message can carry one.
+var correctionSecret = "ghp_" + strings.Repeat("aB3", 12)
+
+// requireSafeDriverFailure requires err to be the store's own error for a
+// refused insert, and the log to hold exactly one driver line for it, with the
+// database's error code and without its text. A failure never prints either
+// one, because a failing text can hold the fixture secret.
+func requireSafeDriverFailure(t *testing.T, err error, captured *driverLogCapture) {
+	t.Helper()
+	if !errors.Is(err, store.ErrBackendOperation) {
+		t.Fatal("the failure is not the store's own backend error")
+	}
+	var driverErr *pgconn.PgError
+	if errors.As(err, &driverErr) || strings.Contains(err.Error(), correctionSecret) || strings.Contains(err.Error(), "refused by the fixture") {
+		t.Fatal("the returned error carries the database's error")
+	}
+	if line := parseDriverLogLine(t, onlyDriverLogLine(t, captured)); line.state != "P0001" || line.message != serverMessageOmitted {
+		t.Fatalf("driver log line has sqlstate=%s, want P0001 with the message omitted", line.state)
+	}
+	captured.mu.Lock()
+	defer captured.mu.Unlock()
+	if logged := captured.buf.String(); strings.Contains(logged, correctionSecret) || strings.Contains(logged, "refused by the fixture") {
+		t.Fatal("the log carries the database's text")
+	}
+}
+
+// TestLifecycleCorrectionGateErrors: a refused upgrade reaches the start-up
+// log, so what it says about a later failure and about corrupt identifiers
+// holds no database text and no credential. It needs no database.
+func TestLifecycleCorrectionGateErrors(t *testing.T) {
+	refusal := &lifecycleBlockedError{migration: "035_fixture.sql", findings: []workspaceLifecycleFindings{{workspace: "gate", violations: []store.LifecycleAuditViolation{
+		{Space: core.WorkOrderLifecycle, Entity: correctionSecret, TaskID: correctionSecret, EventID: 7, Reason: "edge is absent from the canonical table"},
+	}}}}
+	const text = "migration 035_fixture.sql blocked by 1 non-canonical lifecycle edge(s): "
+	if strings.Contains(refusal.Error(), correctionSecret) {
+		t.Fatal("the refusal holds a raw identifier")
+	}
+	if !strings.HasPrefix(refusal.Error(), text) || !strings.Contains(refusal.Error(), "EventID:7") {
+		t.Fatalf("refusal=%q, want %q and the finding", refusal.Error(), text)
+	}
+	for _, step := range []string{"record lifecycle history corrections", "roll back blocked migration"} {
+		t.Run(step, func(t *testing.T) {
+			captured := captureDriverLog(t)
+			err := joinBlockedUpgradeError(refusal, step, fmt.Errorf("insert: %w", &pgconn.PgError{Code: "P0001", Message: correctionSecret + " refused by the fixture", Detail: correctionSecret}))
+			requireSafeDriverFailure(t, err, captured)
+			var blocked *lifecycleBlockedError
+			if !errors.As(err, &blocked) || blocked != refusal || !strings.HasPrefix(err.Error(), text) || !strings.Contains(err.Error(), step+": ") {
+				t.Fatal("the joined error lost the refusal or the label of the failed step")
+			}
+		})
+	}
+}
 
 // correctionStore migrates a fresh schema and seeds two bad task edges in one
 // workspace. It returns the store, the start-up context and the two tasks.
@@ -54,7 +110,7 @@ func countCorrections(t *testing.T, pool *pgxpool.Pool) int {
 }
 
 // refuseCorrectionInserts installs a trigger that refuses every correction
-// insert from the nth on. Its sequence keeps counting through a rollback, so
+// insert from the nth on, with a message that holds correctionSecret. Its sequence keeps counting through a rollback, so
 // the returned reader proves how many inserts ran.
 func refuseCorrectionInserts(t *testing.T, pool *pgxpool.Pool, nth int) (attempts func() int, remove func()) {
 	t.Helper()
@@ -68,10 +124,10 @@ func refuseCorrectionInserts(t *testing.T, pool *pgxpool.Pool, nth int) (attempt
 	exec(fmt.Sprintf(`CREATE FUNCTION refuse_correction() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
 	IF NEW.kind = '%s' THEN
-		IF nextval('correction_attempts') >= %d THEN RAISE EXCEPTION 'correction insert refused by the fixture'; END IF;
+		IF nextval('correction_attempts') >= %d THEN RAISE EXCEPTION '%s refused by the fixture'; END IF;
 	END IF;
 	RETURN NEW;
-END $$`, store.TaskHistoryCorrected, nth))
+END $$`, store.TaskHistoryCorrected, nth, correctionSecret))
 	exec(`CREATE TRIGGER refuse_correction BEFORE INSERT ON events FOR EACH ROW EXECUTE FUNCTION refuse_correction()`)
 	attempts = func() int {
 		t.Helper()
@@ -89,10 +145,12 @@ END $$`, store.TaskHistoryCorrected, nth))
 func TestLifecycleCorrectionRollbackIntegration(t *testing.T) {
 	st, ctx, _ := correctionStore(t)
 	attempts, remove := refuseCorrectionInserts(t, st.pool, 2)
+	captured := captureDriverLog(t)
 	written, err := st.RecordLifecycleHistoryCorrections(ctx)
 	if err == nil || written != 0 || attempts() != 2 {
-		t.Fatalf("written=%d attempts=%d err=%v, want the second insert refused", written, attempts(), err)
+		t.Fatalf("written=%d attempts=%d failed=%t, want the second insert refused", written, attempts(), err != nil)
 	}
+	requireSafeDriverFailure(t, err, captured)
 	if got := countCorrections(t, st.pool); got != 0 {
 		t.Fatalf("a refused batch left %d corrections", got)
 	}
@@ -197,8 +255,9 @@ func TestLifecycleCorrectionLockIntegration(t *testing.T) {
 var gateWorkspaces = []string{"gate-one", "gate-two"}
 
 // seedGateHistory writes the history of an old installation: a valid and a bad
-// task edge in each workspace, and a bad order edge in the first. The events
-// table gains its workspace column at version 8.
+// task edge in each workspace, and in the first a bad edge of an order whose
+// corrupt ID has the form of a credential. The events table gains its
+// workspace column at version 8.
 func seedGateHistory(t *testing.T, ctx context.Context, pool *pgxpool.Pool, workspaceColumn bool) {
 	t.Helper()
 	exec := func(sql string, args ...any) {
@@ -225,9 +284,9 @@ func seedGateHistory(t *testing.T, ctx context.Context, pool *pgxpool.Pool, work
 		event(task, nil, "task.state_changed", `{"from":"running","to":"claiming"}`)
 	}
 	task := gateWorkspaces[0] + "-task"
-	exec(`INSERT INTO jobs (id,task_id,stage,harness,runner,confinement_tier,state,started_at) VALUES ('gate-order',$1,'implement','fixture','fixture','fixture','completed',now())`, task)
-	event(task, "gate-order", "work_order.created", `{"state":"queued"}`)
-	event(task, "gate-order", "work_order.updated", `{"state":"completed"}`)
+	exec(`INSERT INTO jobs (id,task_id,stage,harness,runner,confinement_tier,state,started_at) VALUES ($2,$1,'implement','fixture','fixture','fixture','completed',now())`, task, correctionSecret)
+	event(task, correctionSecret, "work_order.created", `{"state":"queued"}`)
+	event(task, correctionSecret, "work_order.updated", `{"state":"completed"}`)
 }
 
 func gateEvents(t *testing.T, ctx context.Context, pool *pgxpool.Pool, corrections bool) []string {
@@ -310,7 +369,11 @@ func TestLifecycleCorrectionGateIntegration(t *testing.T) {
 			pool := gatePool(t, ctx, c.version)
 			originals := gateEvents(t, ctx, pool, false)
 			const refusal = "blocked by 3 non-canonical lifecycle edge(s)"
-			if err := Migrate(ctx, pool); err == nil || !strings.Contains(err.Error(), refusal) || strings.Contains(err.Error(), "record lifecycle history corrections") {
+			err := Migrate(ctx, pool)
+			if err == nil || strings.Contains(err.Error(), correctionSecret) {
+				t.Fatalf("first attempt failed=%t, want a refusal without the raw order ID", err != nil)
+			}
+			if !strings.Contains(err.Error(), refusal) || strings.Contains(err.Error(), "record lifecycle history corrections") {
 				t.Fatalf("first attempt err=%v, want only %q", err, refusal)
 			}
 			if got := gateVersion(t, ctx, pool); got != c.version {
@@ -337,9 +400,10 @@ func TestLifecycleCorrectionGateIntegration(t *testing.T) {
 			}
 			slices.Sort(got)
 			const absent = "edge is absent from the canonical table"
+			gateOrder, _ := redact.New(nil).Redact(correctionSecret)
 			want := []string{
 				fmt.Sprint("gate-one", "gate-one-task", "", "startup-check", "system", "task", "gate-one-task", "running", "claiming", "running", absent, true),
-				fmt.Sprint("gate-one", "gate-one-task", "", "startup-check", "system", "work_order", "gate-order", "", "completed", "queued", absent, true),
+				fmt.Sprint("gate-one", "gate-one-task", "", "startup-check", "system", "work_order", gateOrder, "", "completed", "queued", absent, true),
 				fmt.Sprint("gate-two", "gate-two-task", "", "startup-check", "system", "task", "gate-two-task", "running", "claiming", "running", absent, true),
 			}
 			slices.Sort(want)
@@ -386,16 +450,24 @@ func TestLifecycleCorrectionGateFailureIntegration(t *testing.T) {
 	defer cancel()
 	pool := gatePool(t, ctx, 34)
 	attempts, remove := refuseCorrectionInserts(t, pool, 2)
+	captured := captureDriverLog(t)
 	err := Migrate(ctx, pool)
+	requireSafeDriverFailure(t, err, captured)
+	const failedStep = "record lifecycle history corrections: "
 	var blocked *lifecycleBlockedError
-	if !errors.As(err, &blocked) || !strings.Contains(err.Error(), "blocked by 3 non-canonical") || !strings.Contains(err.Error(), "correction insert refused by the fixture") {
-		t.Fatalf("err=%v, want the refusal and the write error", err)
+	if !errors.As(err, &blocked) || !strings.Contains(err.Error(), "blocked by 3 non-canonical") || !strings.Contains(err.Error(), failedStep) {
+		t.Fatalf("err=%v, want the refusal and the failed step", err)
 	}
 	if got := countCorrections(t, pool); got != 0 || attempts() != 2 {
 		t.Fatalf("corrections=%d attempts=%d, want 0 after the second insert failed", got, attempts())
 	}
+	// The database's own error does hold the secret, so the checks above
+	// looked for text that was really there.
+	if _, rawErr := pool.Exec(ctx, `INSERT INTO events (workspace_id,task_id,kind,actor_id,actor_role,payload_json) SELECT workspace_id,id,$1::text,'fixture','system','{}'::jsonb FROM tasks LIMIT 1`, store.TaskHistoryCorrected); rawErr == nil || !strings.Contains(rawErr.Error(), correctionSecret) {
+		t.Fatal("the fixture trigger did not raise the credential-shaped text")
+	}
 	remove()
-	if err = Migrate(ctx, pool); !errors.As(err, &blocked) || strings.Contains(err.Error(), "correction insert refused") {
+	if err = Migrate(ctx, pool); !errors.As(err, &blocked) || strings.Contains(err.Error(), failedStep) {
 		t.Fatalf("err=%v, want the refusal alone", err)
 	}
 	if got := countCorrections(t, pool); got != 3 || gateVersion(t, ctx, pool) != 34 {

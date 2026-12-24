@@ -287,6 +287,7 @@ func TestConveyordDurableStartupIntegration(t *testing.T) {
 				}
 			}
 			const failure = "record task history corrections workspace=startup:"
+			secret := "ghp_" + strings.Repeat("aB3", 12)
 			if name == "postgres" {
 				exec := func(sql string) {
 					t.Helper()
@@ -301,7 +302,7 @@ func TestConveyordDurableStartupIntegration(t *testing.T) {
 				}
 				exec(`CREATE FUNCTION refuse_startup_correction() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-	RAISE EXCEPTION 'correction refused by the fixture';
+	RAISE EXCEPTION '` + secret + ` refused by the fixture';
 END $$`)
 				exec(`CREATE TRIGGER refuse_startup_correction BEFORE INSERT ON events FOR EACH ROW
 	WHEN (NEW.kind = '` + store.TaskHistoryCorrected + `' AND NEW.workspace_id = 'startup') EXECUTE FUNCTION refuse_startup_correction()`)
@@ -311,6 +312,12 @@ END $$`)
 					t.Fatalf("corrections=%v, want none in the failed workspace and one in the next", got)
 				}
 				logs := string(daemon.stop(t))
+				if strings.Contains(logs, secret) || strings.Contains(logs, "refused by the fixture") {
+					t.Fatal("the start-up log carries the database's text")
+				}
+				if strings.Count(logs, "sqlstate=P0001") != 1 {
+					t.Fatalf("the start-up log holds %d driver lines for the refused insert, want 1", strings.Count(logs, "sqlstate=P0001"))
+				}
 				failed, later := strings.Index(logs, failure), strings.Index(logs, "recorded 1 task history correction(s) workspace=zz-later")
 				if failed < 0 || later < failed {
 					t.Fatalf("log order failure=%d later=%d, want the logged failure and then the next workspace: %s", failed, later, logs)

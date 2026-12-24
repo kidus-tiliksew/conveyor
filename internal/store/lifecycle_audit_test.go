@@ -209,7 +209,7 @@ func TestLifecycleCorrectionReasons(t *testing.T) {
 	if got := pending[0].Correction.Reason; got != refused {
 		t.Fatalf("refusal reason=%q, want %q", got, refused)
 	}
-	if got := pending[1].Correction; !strings.HasPrefix(got.Reason, "invalid state-change payload: json: cannot unmarshal number") || got.From != "" || got.To != "" {
+	if got := pending[1].Correction; !strings.HasPrefix(got.Reason, "invalid state-change payload: json: cannot unmarshal number") || got.From != "" || got.To != string(core.TaskQueued) {
 		t.Fatalf("unreadable payload correction=%+v", got)
 	}
 	if payload := string(pending[2].Event().Payload); strings.Contains(payload, secret) || pending[2].Correction.To == "" {
@@ -264,5 +264,66 @@ func TestLifecycleCorrectionInterleaving(t *testing.T) {
 	}
 	if got := AuditLifecycleHistory(mixed); !reflect.DeepEqual(got, want) {
 		t.Fatalf("violations with corrections=%+v, want %+v", got, want)
+	}
+}
+
+// TestLifecycleCorrectionReadableMembers: a damaged event keeps every value it
+// holds in readable form, the malformed and absent ones alone are empty, and
+// the finding, its reason and the history after it stay as they were.
+func TestLifecycleCorrectionReadableMembers(t *testing.T) {
+	const badFrom = "invalid state-change payload: json: cannot unmarshal number into Go struct field .from of type core.TaskState"
+	for _, c := range []struct {
+		name, kind, payload       string
+		from, command, to, reason string
+	}{
+		{"source", "task.state_changed", `{"from":7,"to":"running","command":"dispatch.start"}`, "", "dispatch.start", "running", badFrom},
+		{"command", "task.state_changed", `{"from":"queued","to":"running","command":9}`, "queued", "", "running", "invalid state-change payload: json: cannot unmarshal number into Go struct field .command of type core.TaskCommand"},
+		{"target", "task.state_changed", `{"from":"queued","to":["running"],"command":"dispatch.start"}`, "queued", "dispatch.start", "", "invalid state-change payload: json: cannot unmarshal array into Go struct field .to of type core.TaskState"},
+		{"absent beside malformed", "task.state_changed", `{"from":7}`, "", "", "", badFrom},
+		{"null beside malformed", "task.state_changed", `{"from":7,"to":null,"command":"dispatch.start"}`, "", "dispatch.start", "", badFrom},
+		{"no object", "task.state_changed", `["queued","running"]`, "", "", "", "invalid state-change payload: json: cannot unmarshal array into Go value of type struct { From core.TaskState \"json:\\\"from\\\"\"; To core.TaskState \"json:\\\"to\\\"\"; Command core.TaskCommand \"json:\\\"command\\\"\" }"},
+		{"order without recorded source", "work_order.updated", `{"state":"completed"}`, "", "", "completed", "edge is absent from the canonical table"},
+		{"order with recorded source", "work_order.recovered", `{"prior_state":"stale","command":"recover","new_state":"queued"}`, "stale", "recover", "queued", `invalid work_order transition from "" with command "order.recover" (allowed: order.create->queued)`},
+		{"order with malformed state", "work_order.recovered", `{"prior_state":4,"command":"recover","state":"queued","new_state":5}`, "", "recover", "queued", `invalid work_order transition from "" with command "order.recover" (allowed: order.create->queued)`},
+		{"order without object", "work_order.recovered", `["queued"]`, "", "", "", `invalid work_order transition from "" with command "order.recover" (allowed: order.create->queued)`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			at := time.Date(2026, 12, 24, 0, 0, 0, 0, time.UTC)
+			violations := AuditLifecycleHistory([]core.Event{
+				{ID: 1, TaskID: "task", Kind: "task.created", At: at, Payload: json.RawMessage(`{"state":"queued"}`)},
+				{ID: 2, TaskID: "task", JobID: "order", Kind: c.kind, At: at.Add(time.Second), Payload: json.RawMessage(c.payload)},
+				// Valid only while the damaged event left the task queued.
+				{ID: 3, TaskID: "task", Kind: "task.state_changed", At: at.Add(2 * time.Second), Payload: json.RawMessage(`{"from":"queued","to":"running","command":"dispatch.start"}`)},
+			})
+			pending := PendingLifecycleCorrections(violations, nil)
+			if len(pending) != 1 {
+				t.Fatalf("corrections=%+v, want one for the damaged event", pending)
+			}
+			got := pending[0].Correction
+			if got.CorrectedEventID != 2 || got.From != c.from || got.Command != c.command || got.To != c.to || got.Reason != c.reason {
+				t.Fatalf("correction=%+v, want from=%q command=%q to=%q reason=%q", got, c.from, c.command, c.to, c.reason)
+			}
+		})
+	}
+}
+
+// TestLifecycleCorrectionIdentifiers: an identifier of a corrupt event can hold
+// a credential. The payload and the text for people lose it, and the event
+// still goes to its real task.
+func TestLifecycleCorrectionIdentifiers(t *testing.T) {
+	secret := "ghp_" + strings.Repeat("aB3", 12)
+	violations := AuditLifecycleHistory([]core.Event{
+		{ID: 1, TaskID: secret, JobID: secret, Kind: "work_order.updated", Payload: json.RawMessage(`{"state":"completed"}`)},
+	})
+	pending := PendingLifecycleCorrections(violations, nil)
+	if len(pending) != 1 || pending[0].Event().TaskID != secret {
+		t.Fatalf("pending=%d corrections, want one on the original task", len(pending))
+	}
+	if payload := string(pending[0].Event().Payload); strings.Contains(payload, secret) || pending[0].Correction.Entity == "" {
+		t.Fatal("the correction payload holds the raw identifier or no entity")
+	}
+	scrubbed := ScrubLifecycleViolations(violations)[0]
+	if scrubbed.TaskID == secret || scrubbed.Entity == secret || violations[0].TaskID != secret {
+		t.Fatal("the text for people holds a raw identifier, or scrubbing changed the finding")
 	}
 }

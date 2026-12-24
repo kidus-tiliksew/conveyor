@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/kidus-tiliksew/conveyor/internal/redact"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
 
@@ -39,6 +41,12 @@ func (s *historyRepairSpy) RecordLifecycleHistoryCorrections(ctx context.Context
 // check that never returns before its deadline, are logged with the workspace,
 // and every later check still runs.
 func TestLifecycleCorrectionStartupOrder(t *testing.T) {
+	// A corrupt ID that has the form of a credential is logged redacted.
+	corruptTaskID := "ghp_" + strings.Repeat("aB3", 12)
+	shownTaskID, _ := redact.New(nil).Redact(corruptTaskID)
+	if shownTaskID == corruptTaskID {
+		t.Fatal("the fixture ID does not have the form of a credential")
+	}
 	for _, c := range []struct {
 		name    string
 		timeout time.Duration
@@ -47,10 +55,10 @@ func TestLifecycleCorrectionStartupOrder(t *testing.T) {
 	}{
 		{"error", time.Minute, func(_ context.Context, workspace string) (int, error) {
 			if workspace == "one" {
-				return 0, errors.New("history unreadable")
+				return 0, errors.New("task " + corruptTaskID + " not found")
 			}
 			return 2, nil
-		}, "history unreadable"},
+		}, "task " + shownTaskID + " not found"},
 		{"deadline", time.Millisecond, func(ctx context.Context, workspace string) (int, error) {
 			if workspace == "one" {
 				if _, bounded := ctx.Deadline(); !bounded {

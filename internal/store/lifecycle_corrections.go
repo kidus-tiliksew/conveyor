@@ -63,7 +63,7 @@ func (p PendingLifecycleCorrection) Event() core.Event {
 func PendingLifecycleCorrections(violations []LifecycleAuditViolation, recorded map[LifecycleCorrectionKey]bool) []PendingLifecycleCorrection {
 	var pending []PendingLifecycleCorrection
 	batch := map[LifecycleCorrectionKey]bool{}
-	for _, violation := range ScrubLifecycleViolations(violations) {
+	for i, violation := range ScrubLifecycleViolations(violations) {
 		correction := LifecycleCorrection{
 			CorrectedEventID: violation.EventID, Space: violation.Space, Entity: violation.Entity,
 			From: violation.RecordedFrom, Command: violation.RecordedCommand, To: violation.To,
@@ -74,19 +74,22 @@ func PendingLifecycleCorrections(violations []LifecycleAuditViolation, recorded 
 			continue
 		}
 		batch[key] = true
-		pending = append(pending, PendingLifecycleCorrection{TaskID: violation.TaskID, Correction: correction})
+		// The event must reach its real task, so its address keeps the original
+		// ID. Only the payload holds redacted text.
+		pending = append(pending, PendingLifecycleCorrection{TaskID: violations[i].TaskID, Correction: correction})
 	}
 	return pending
 }
 
 // ScrubLifecycleViolations removes credential-shaped values. A corrupt event
-// can hold any text in its state fields, and a violation copies that text into
-// a new record and into the start-up log.
+// can hold any text in its state fields and its identifiers, and a violation
+// copies that text into a new record and into the start-up log. The result is
+// for people to read: a redacted TaskID addresses no task.
 func ScrubLifecycleViolations(violations []LifecycleAuditViolation) []LifecycleAuditViolation {
 	redactor := redact.New(nil)
 	scrubbed := append([]LifecycleAuditViolation(nil), violations...)
 	for i := range scrubbed {
-		for _, field := range []*string{&scrubbed[i].From, &scrubbed[i].RecordedFrom, &scrubbed[i].PriorState,
+		for _, field := range []*string{&scrubbed[i].Entity, &scrubbed[i].TaskID, &scrubbed[i].From, &scrubbed[i].RecordedFrom, &scrubbed[i].PriorState,
 			&scrubbed[i].Command, &scrubbed[i].RecordedCommand, &scrubbed[i].To, &scrubbed[i].Reason} {
 			*field, _ = redactor.Redact(*field)
 		}

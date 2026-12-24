@@ -721,7 +721,10 @@ func repairWorkspaceHistories(ctx context.Context, st workspaceHistoryRepairer, 
 		written, err := st.RecordLifecycleHistoryCorrections(correctionCtx)
 		cancel()
 		if err != nil {
-			logf("record task history corrections workspace=%s: %v", workspaceID, err)
+			// A store error can name the task of a damaged event, and that ID
+			// can hold any text.
+			message, _ := redact.New(nil).Redact(err.Error())
+			logf("record task history corrections workspace=%s: %s", workspaceID, message)
 		} else if written > 0 {
 			logf("recorded %d task history correction(s) workspace=%s", written, workspaceID)
 		}

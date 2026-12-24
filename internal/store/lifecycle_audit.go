@@ -95,6 +95,7 @@ func (f *LifecycleAuditFold) observeTaskChange(event core.Event) {
 		Command core.TaskCommand `json:"command"`
 	}
 	if err := json.Unmarshal(event.Payload, &payload); err != nil {
+		found.RecordedFrom, found.RecordedCommand, found.To = readableStateChange(event.Payload)
 		report("", "", "invalid state-change payload: "+err.Error())
 		return
 	}
@@ -117,6 +118,49 @@ func (f *LifecycleAuditFold) observeTaskChange(event core.Event) {
 	}
 }
 
+// readableStateChange returns each member of a damaged state change that holds
+// a string by itself. One malformed member must not hide what the event
+// recorded beside it, so the malformed and absent ones alone are empty.
+func readableStateChange(payload json.RawMessage) (from, command, to string) {
+	var members struct {
+		From    json.RawMessage `json:"from"`
+		To      json.RawMessage `json:"to"`
+		Command json.RawMessage `json:"command"`
+	}
+	if json.Unmarshal(payload, &members) != nil {
+		return "", "", ""
+	}
+	return readableString(members.From), readableString(members.Command), readableString(members.To)
+}
+
+func readableString(member json.RawMessage) string {
+	var value string
+	if json.Unmarshal(member, &value) != nil {
+		return ""
+	}
+	return value
+}
+
+// readableWorkOrderChange returns what a work-order event recorded about its
+// move, each member read by itself. Some kinds record a prior state and a
+// command, and the others leave them empty. The audit judges the event by its
+// kind and by workOrderStateFromEvent, so these values change no finding.
+func readableWorkOrderChange(payload json.RawMessage) (from, command, to string) {
+	var members struct {
+		PriorState json.RawMessage `json:"prior_state"`
+		Command    json.RawMessage `json:"command"`
+		State      json.RawMessage `json:"state"`
+		NewState   json.RawMessage `json:"new_state"`
+	}
+	if json.Unmarshal(payload, &members) != nil {
+		return "", "", ""
+	}
+	if to = readableString(members.NewState); to == "" {
+		to = readableString(members.State)
+	}
+	return readableString(members.PriorState), readableString(members.Command), to
+}
+
 func (f *LifecycleAuditFold) observeWorkOrder(event core.Event) {
 	from := f.workOrderStates[event.JobID]
 	command, relevant := workOrderEventCommand(event, from)
@@ -124,11 +168,12 @@ func (f *LifecycleAuditFold) observeWorkOrder(event core.Event) {
 		return
 	}
 	to := workOrderStateFromEvent(event)
-	// A work-order event records no source and no command, so the recorded
-	// values stay empty and only From and Command carry what the audit judged.
+	// From and Command carry what the audit judged, which is the prior history
+	// and the event's kind. The recorded values come from the event alone.
 	report := func(command, reason string) {
+		recordedFrom, recordedCommand, recordedTo := readableWorkOrderChange(event.Payload)
 		f.violations = append(f.violations, LifecycleAuditViolation{Space: core.WorkOrderLifecycle, Entity: event.JobID, TaskID: event.TaskID, EventID: event.ID,
-			From: string(from), PriorState: string(from), Command: command, To: string(to), Reason: reason})
+			From: string(from), RecordedFrom: recordedFrom, PriorState: string(from), Command: command, RecordedCommand: recordedCommand, To: recordedTo, Reason: reason})
 	}
 	if command != "" {
 		expected, err := core.TransitionWorkOrder(from, command)
