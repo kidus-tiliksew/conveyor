@@ -380,6 +380,7 @@ func RunAll(t *testing.T, factory Factory) {
 	run("QueueReentry", func(t *testing.T) { runQueueReentry(t, factory) })
 	run("TaskStartOver", func(t *testing.T) { runTaskStartOver(t, factory) })
 	run("ManualAssignmentPosition", func(t *testing.T) { runManualAssignmentPosition(t, factory) })
+	run("AnsweredStopClock", func(t *testing.T) { runAnsweredStopClock(t, factory) })
 	run("OperatorRecoveryTargets", func(t *testing.T) { runOperatorRecoveryTargets(t, factory) })
 	run("MutationOutcomes", func(t *testing.T) { runMutationOutcomes(t, factory) })
 	run("StartOverSubscriptions", func(t *testing.T) { runStartOverSubscriptions(t, factory) })

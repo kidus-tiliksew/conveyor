@@ -44,6 +44,12 @@ func TestEventDeadlineNotice(t *testing.T) {
 		{name: "completed order raises nothing", kind: "work_order.updated", payload: order(func(o *core.WorkOrder) { o.State = core.WorkOrderCompleted }), none: true},
 		{name: "cancelled order raises nothing", kind: "work_order.cancelled", payload: order(func(o *core.WorkOrder) { o.State = core.WorkOrderCancelled }), none: true},
 		{name: "renewal raises its lease", kind: "work_order.lease_renewed", payload: core.JSONPayload(map[string]any{"attempt_id": "a", "lease_expires_at": lease}), want: lease},
+		// A mechanical recovery's next time is a record for a reader. The order
+		// runs now, so it is no deadline, and every other deadline still is.
+		{name: "mechanical recovery raises nothing for its next recovery time", kind: "work_order.recovered", payload: core.JSONPayload(map[string]any{"work_order_id": "o", "new_state": "queued", "automatic": true, "next_automatic_recovery_at": recovery}), none: true},
+		{name: "mechanical recovery still raises an execution deadline", kind: "work_order.recovered", payload: core.JSONPayload(map[string]any{"work_order_id": "o", "automatic": true, "next_automatic_recovery_at": recovery, "execution_deadline": execution}), want: execution},
+		{name: "mechanical redispatch is due at once", kind: "work_order.redispatched", payload: core.JSONPayload(map[string]any{"work_order_id": "o", "new_state": "queued", "automatic": true, "next_automatic_recovery_at": recovery}), want: at},
+		{name: "a stored next recovery time raises it", kind: "work_order.recovery_scheduled", payload: core.JSONPayload(map[string]any{"work_order_id": "o", "next_automatic_recovery_at": recovery}), want: recovery},
 		{name: "progress raises nothing", kind: "work_order.progress_reported", payload: core.JSONPayload(map[string]any{"message": "working"}), none: true},
 		{name: "review publication failure is due at once", kind: "review.publication_failed", payload: []byte(`{}`), want: at},
 		{name: "GitHub issue publication failure is due at once", kind: "github_issue.publication_failed", payload: []byte(`{}`), want: at},

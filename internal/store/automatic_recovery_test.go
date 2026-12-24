@@ -1,7 +1,10 @@
 package store
 
 import (
+	"context"
+	"encoding/json"
 	"math/rand/v2"
+	"reflect"
 	"testing"
 	"time"
 
@@ -309,6 +312,165 @@ func TestDecideAutomaticRecovery(t *testing.T) {
 				t.Fatalf("got kind=%s at=%s number=%d want kind=%s at=%s number=%d", got.Kind, got.At, got.Number, row.want, row.at, row.number)
 			}
 		})
+	}
+
+	// The expired claim of an order whose stop a person answered.
+	expiredOrder := func(checkpoint *core.WorkOrderCheckpoint) core.WorkOrder {
+		order := base(core.WorkOrderQueued)
+		order.Stage, order.LastAttemptOutcome, order.LastAttemptID, order.RetrySuppressed = core.StageImplement, core.WorkOrderOutcomeExpired, "attempt-2", true
+		order.Checkpoint = checkpoint
+		return order
+	}
+	question := core.WorkOrderCheckpoint{DecisionRequest: "Which provider?"}
+	answered := question
+	answered.Answer = &core.WorkOrderCheckpointAnswer{ActorID: "user:operator", At: now.Add(-time.Hour)}
+	t.Run("AnsweredLease", func(t *testing.T) {
+		order := expiredOrder(&answered)
+		if !RecoverableStop(order, now) {
+			t.Fatal("an answered stop still holds the expired order")
+		}
+		if got := DecideAutomaticRecovery(policy, running, order, now); got.Kind != AutomaticRecoverySchedule || got.Number != 1 || !got.At.Equal(now.Add(time.Minute)) {
+			t.Fatalf("first tick=%+v, want the first backoff scheduled", got)
+		}
+		order.NextAutomaticRecoveryAt = future
+		if got := DecideAutomaticRecovery(policy, running, order, now); got.Kind != AutomaticRecoveryNone {
+			t.Fatalf("tick before the due time=%+v, want none", got)
+		}
+		if got := DecideAutomaticRecovery(policy, running, order, future); got.Kind != AutomaticRecoveryRecover || got.Number != 1 {
+			t.Fatalf("due tick=%+v, want the first recovery", got)
+		}
+	})
+	t.Run("OpenLease", func(t *testing.T) {
+		if control := expiredOrder(&answered); !RecoverableStop(control, now) || DecideAutomaticRecovery(policy, running, control, now).Kind != AutomaticRecoverySchedule {
+			t.Fatal("the answered control does not schedule")
+		}
+		stored := func(answer string) *core.WorkOrderCheckpoint {
+			t.Helper()
+			var checkpoint core.WorkOrderCheckpoint
+			if err := json.Unmarshal([]byte(`{"decision_request":"Which provider?","answer":`+answer+`}`), &checkpoint); err != nil || checkpoint.DecisionRequest != question.DecisionRequest {
+				t.Fatalf("checkpoint with answer %s read as %+v err=%v", answer, checkpoint, err)
+			}
+			return &checkpoint
+		}
+		if control := stored(string(core.JSONPayload(answered.Answer))); !reflect.DeepEqual(control, &answered) || control.Open() {
+			t.Fatalf("a whole stored mark read as %+v, want %+v", control, answered)
+		}
+		for name, checkpoint := range map[string]*core.WorkOrderCheckpoint{
+			"no mark":            &question,
+			"null mark":          stored(`null`),
+			"no actor":           stored(`{"at":"2026-10-12T08:00:00Z"}`),
+			"blank actor":        stored(`{"actor_id":" ","at":"2026-10-12T08:00:00Z"}`),
+			"no time":            stored(`{"actor_id":"user:operator"}`),
+			"zero time":          stored(`{"actor_id":"user:operator","at":"0001-01-01T00:00:00Z"}`),
+			"unreadable time":    stored(`{"actor_id":"user:operator","at":"soon"}`),
+			"time in local form": stored(`{"actor_id":"user:operator","at":"2026-10-12T10:00:00+02:00"}`),
+			"numeric actor":      stored(`{"actor_id":7,"at":"2026-10-12T08:00:00Z"}`),
+			"mark of text":       stored(`"answered"`),
+		} {
+			for _, order := range []core.WorkOrder{expiredOrder(checkpoint), func() core.WorkOrder { o := expiredOrder(checkpoint); o.NextAutomaticRecoveryAt = due; return o }()} {
+				if RecoverableStop(order, now) {
+					t.Errorf("%s: the unanswered stop reads as recoverable", name)
+				}
+				if got := DecideAutomaticRecovery(policy, running, order, now); got.Kind != AutomaticRecoveryNone {
+					t.Errorf("%s: decision=%+v, want none", name, got)
+				}
+			}
+		}
+	})
+	t.Run("AnsweredGuards", func(t *testing.T) {
+		if got := DecideAutomaticRecovery(policy, running, expiredOrder(&answered), now); got.Kind != AutomaticRecoverySchedule {
+			t.Fatalf("control decision=%+v, want a schedule", got)
+		}
+		for name, tc := range map[string]struct {
+			task   core.TaskState
+			bound  int
+			mutate func(*core.WorkOrder)
+		}{
+			"recovery refusal": {core.TaskRunning, 2, func(o *core.WorkOrder) { o.RecoveryRefusal = "verify dispatch refused" }},
+			"live claim": {core.TaskRunning, 2, func(o *core.WorkOrder) {
+				o.State, o.LeaseExpiresAt = core.WorkOrderClaimed, future
+			}},
+			"identical failure": {core.TaskRunning, 2, func(o *core.WorkOrder) { o.RetrySuppressionReason = core.IdenticalFailureSuppressionReason }},
+			"new question":      {core.TaskRunning, 2, func(o *core.WorkOrder) { o.Checkpoint = &question }},
+			"checkpoint reason": {core.TaskRunning, 2, func(o *core.WorkOrder) {
+				o.RetrySuppressionReason = core.WorkOrderReleaseReasonOperatorCheckpointReached
+			}},
+			"already exhausted":  {core.TaskRunning, 2, func(o *core.WorkOrder) { o.RetrySuppressionReason = core.AutomaticRecoveryExhaustedReason }},
+			"task at a gate":     {core.TaskAwaiting, 2, func(*core.WorkOrder) {}},
+			"closed task":        {core.TaskClosed, 2, func(*core.WorkOrder) {}},
+			"recovery is off":    {core.TaskRunning, 0, func(*core.WorkOrder) {}},
+			"order never broken": {core.TaskRunning, 2, func(o *core.WorkOrder) { o.LastAttemptOutcome, o.RetrySuppressed = "", false }},
+		} {
+			order := expiredOrder(&answered)
+			tc.mutate(&order)
+			if got := DecideAutomaticRecovery(recoveryPolicy(tc.bound, window), core.Task{State: tc.task}, order, now); got.Kind != AutomaticRecoveryNone {
+				t.Errorf("%s: decision=%+v, want none", name, got)
+			}
+		}
+	})
+}
+
+// The mark names the person of the act once. It never changes the checkpoint
+// that a receipt or an earlier read holds, and no other actor answers.
+func TestAnswerCheckpoint(t *testing.T) {
+	at := time.Date(2026, 12, 24, 9, 0, 0, 123456789, time.FixedZone("local", 3600))
+	person := WithActor(context.Background(), Actor{ID: "user:operator", Role: core.ActorHuman})
+	question := &core.WorkOrderCheckpoint{DecisionRequest: "Which provider?"}
+	answered := AnswerCheckpoint(person, question, at)
+	if answered.Open() || answered.Answer.ActorID != "user:operator" || !answered.Answer.At.Equal(at.Truncate(time.Microsecond)) || answered.Answer.At.Location() != time.UTC || answered.DecisionRequest != question.DecisionRequest {
+		t.Fatalf("answered=%+v, want the question with the person and the UTC time", answered)
+	}
+	if question.Answer != nil {
+		t.Fatal("the mark changed the shared question")
+	}
+	if again := AnswerCheckpoint(WithActor(context.Background(), Actor{ID: "user:other", Role: core.ActorHuman}), answered, at.Add(time.Hour)); again != answered {
+		t.Fatalf("a second answer=%+v, want the first one kept", again)
+	}
+	if AnswerCheckpoint(person, nil, at) != nil {
+		t.Fatal("an order without a question got an answer")
+	}
+	for name, actor := range map[string]Actor{"system": SystemActor("queue:o"), "agent": {ID: "agent", Role: core.ActorAgent}, "companion": core.CompanionActor("c", "u", ""), "unnamed person": {ID: " ", Role: core.ActorHuman}} {
+		if got := AnswerCheckpoint(WithActor(context.Background(), actor), question, at); got != question || !got.Open() {
+			t.Fatalf("%s answered the question: %+v", name, got)
+		}
+	}
+	if released := ReleasedCheckpoint(answered); released.Answer != nil || !released.Open() || answered.Open() {
+		t.Fatalf("a release kept the answer: %+v", released)
+	}
+}
+
+// No command reaches the redispatch of a stale order any more, because a
+// stored stale order reads as queued. The kept branch still tells a person's
+// act from the clock's.
+func TestRedispatchOrderLockedAnswersForAPersonOnly(t *testing.T) {
+	now := time.Date(2026, 12, 24, 9, 0, 0, 0, time.UTC)
+	question := &core.WorkOrderCheckpoint{DecisionRequest: "Which provider?"}
+	for _, automatic := range []bool{false, true} {
+		m := NewMemory().(*memory)
+		order := core.WorkOrder{ID: "o", TaskID: "t", JobID: "j", Stage: core.StageReview, State: core.WorkOrderStale, Checkpoint: question}
+		m.tasks["t"], m.workOrders["o"] = core.Task{ID: "t", Workspace: "ws", State: core.TaskRunning}, order
+		ctx := WithActor(WithWorkspace(context.Background(), "ws"), Actor{ID: "user:operator", Role: core.ActorHuman})
+		got, err := m.redispatchOrderLocked(ctx, order, time.Hour, now, automatic, recoveryPolicy(2, time.Hour), "request")
+		if err != nil || got.State != core.WorkOrderQueued {
+			t.Fatalf("automatic=%v redispatch=%+v err=%v", automatic, got, err)
+		}
+		if got.Checkpoint.Open() != automatic || question.Answer != nil {
+			t.Fatalf("automatic=%v left the question %+v, want an answer from the person alone", automatic, got.Checkpoint)
+		}
+	}
+}
+
+// The event names the delay of the next recovery number, also when the window
+// ends sooner, and nothing when the bound is spent.
+func TestNextAutomaticRecoveryRecord(t *testing.T) {
+	at := time.Date(2026, 12, 24, 9, 0, 0, 1500, time.UTC)
+	for _, tc := range []struct {
+		bound, number int
+		want          any
+	}{{2, 1, "2026-12-24T09:05:00.000001Z"}, {10, 2, "2026-12-24T09:25:00.000001Z"}, {10, 9, "2026-12-24T10:00:00.000001Z"}, {2, 2, nil}, {1, 1, nil}} {
+		if got := NextAutomaticRecoveryRecord(recoveryPolicy(tc.bound, time.Minute), tc.number, at); got != tc.want {
+			t.Errorf("recovery %d of %d: next=%v want %v", tc.number, tc.bound, got, tc.want)
+		}
 	}
 }
 
