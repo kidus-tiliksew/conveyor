@@ -123,11 +123,6 @@ func ValidateSealedVerificationReview(task core.Task, decision *core.ReviewDecis
 	if row.State != "sealed" {
 		return notCurrent()
 	}
-	if _, failure := core.FailedPolishVerifyOrder(task, state.VerifyOrders); failure == core.PolishFailureUnrecorded {
-		// The newest verification of the commit is the failed one, and nothing
-		// can be cited for it.
-		return notCurrent()
-	}
 	vc := verificationDecode[VerificationContext](row)
 	if vc.SealedAt == nil || vc.Result == nil || (vc.Result.Submission.Outcome != "succeeded" && !failedPolishCitation(task, state, vc)) || vc.Result.Binding.ContextID != vc.ID || vc.Result.Binding.ReviewScope != vc.ReviewScope || vc.Result.Binding.BaselineSHA != vc.BaselineSHA || !verificationEqual(vc.Result.Binding.Revisions, vc.Revisions) || !verificationEqual(vc.Result.Binding.GoverningPins, vc.GoverningPins) {
 		return notCurrent()

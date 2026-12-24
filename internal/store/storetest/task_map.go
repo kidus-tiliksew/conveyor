@@ -322,6 +322,7 @@ func recoveryFields(task core.Task) core.Task {
 		ID: task.ID, State: task.State, NextStage: task.NextStage, RecoveryStage: task.RecoveryStage,
 		SetupContract: task.SetupContract, ApprovalStale: task.ApprovalStale,
 		ReviewedHeadSHA: task.ReviewedHeadSHA, RefreshHeadSHA: task.RefreshHeadSHA,
+		PolishFastCloseActive: task.PolishFastCloseActive, PolishFallbackDelta: task.PolishFallbackDelta, PolishHeadSHA: task.PolishHeadSHA,
 	}
 }
 

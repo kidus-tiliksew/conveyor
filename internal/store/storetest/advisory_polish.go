@@ -1038,6 +1038,15 @@ func runFailedPolish(t *testing.T, x Fixture) {
 			_, err := open.tryClaimSeat(seats[1].ID, "late-reviewer", time.Hour, time.Hour)
 			return err
 		})
+		// The work order list reads its tasks in a batch and must give the same
+		// answer as the claim.
+		batched, err := st.ListTasksForRecovery(ctx, []string{open.taskID})
+		requireOK(t, err)
+		listed, err := st.ListWorkOrdersForTasks(ctx, []string{open.taskID})
+		requireOK(t, err)
+		if err = store.WorkOrderRecoveryRefusal(batched[open.taskID], open.order(seats[1].ID), listed); !errors.Is(err, store.ErrReviewSeatVerifiedPins) {
+			t.Fatalf("the listed seat: err=%v, want the refusal of its claim", err)
+		}
 		open.requireRefused("an added seat", store.ErrReviewRoundNotOpen, unready, func() error {
 			_, err := rs5Add(x, rs5Request(open.taskID, "missing-"+open.taskID, 1))
 			return err
@@ -1239,6 +1248,7 @@ func runFailedPolish(t *testing.T, x Fixture) {
 		for label, edit := range map[string]func(task *core.Task, seat, source *core.WorkOrder){
 			"a failure that was no polish pass": func(_ *core.Task, _, source *core.WorkOrder) { source.PolishFailureReviewEnabled = false },
 			"another failed context":            func(_ *core.Task, _, source *core.WorkOrder) { source.FailedPolishContextID = "other" },
+			"a failure without its record":      func(_ *core.Task, _, source *core.WorkOrder) { source.FailedPolishContextID = "" },
 			"another failure text":              func(_ *core.Task, _, source *core.WorkOrder) { source.FailedPolishFeedback = "other" },
 			"another verified commit":           func(_ *core.Task, _, source *core.WorkOrder) { source.HeadSHA = r.approvedHead },
 			"a seat that names no failure":      func(_ *core.Task, seat, _ *core.WorkOrder) { seat.FailedPolishContextID = "" },
