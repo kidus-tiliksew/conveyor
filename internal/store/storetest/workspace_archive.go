@@ -340,11 +340,11 @@ func runArchiveRepeat(t *testing.T, f archiveFixture) {
 	repeated := func(what string, state store.WorkspaceArchiveState, err error, want store.WorkspaceArchiveState, events int) {
 		t.Helper()
 		requireOK(t, err)
-		if state.Changed || state.ID != want.ID || state.Archived != want.Archived || !state.ArchivedAt.Equal(want.ArchivedAt) || state.ArchivedBy != want.ArchivedBy {
-			t.Fatalf("%s = %+v, want the unchanged state %+v", what, state, want)
-		}
 		if got := len(f.archiveEvents(t, f.Workspace)); got != events {
 			t.Fatalf("%s: events=%d, want %d: a second event for one change", what, got, events)
+		}
+		if state.Changed || state.ID != want.ID || state.Archived != want.Archived || !state.ArchivedAt.Equal(want.ArchivedAt) || state.ArchivedBy != want.ArchivedBy {
+			t.Fatalf("%s = %+v, want the unchanged state %+v", what, state, want)
 		}
 	}
 	refused("live")
