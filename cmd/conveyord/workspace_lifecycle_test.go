@@ -18,6 +18,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/dispatch"
 	"github.com/kidus-tiliksew/conveyor/internal/eventlog/jobindex"
+	"github.com/kidus-tiliksew/conveyor/internal/monitor"
 	"github.com/kidus-tiliksew/conveyor/internal/queue"
 	"github.com/kidus-tiliksew/conveyor/internal/queue/logqueue"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
@@ -195,12 +196,10 @@ type lifecycleRig struct {
 	// beforeStates runs before a read of the states and can fail it.
 	beforeStates atomic.Pointer[func() error]
 	settingsErr  atomic.Pointer[error]
-	// stepAnswer, when set, answers one read of the states that a start step
-	// makes, and is then gone.
-	stepAnswer atomic.Pointer[func(map[string]store.WorkspaceRunState) error]
-	// failHistory fails the next state read that the history repair makes.
-	failHistory atomic.Bool
-	converged   chan error
+	// stepAnswer, when set, answers one state read of a start step, and is then
+	// gone.
+	stepAnswer atomic.Pointer[stepAnswer]
+	converged  chan error
 	// notices is the watcher's subscription. begun and ended count its
 	// convergences.
 	notices      *changes.Subscription
@@ -215,6 +214,38 @@ type lifecycleRig struct {
 	// ending lets a held job end, so a failed case still stops.
 	ending   chan struct{}
 	stopOnce sync.Once
+}
+
+// stepAnswer changes the state that a start step of alpha reads, or fails the
+// read, once the named step is the last one that alpha made.
+type stepAnswer struct {
+	after  string
+	answer func(map[string]store.WorkspaceRunState) error
+}
+
+// rigState is the stored state that the rig's lifecycle reads.
+type rigState struct{ *lifecycleRig }
+
+func (r rigState) WorkspaceArchived(ctx context.Context, id string) (bool, error) {
+	r.reads.Add(1)
+	return r.st.WorkspaceArchived(ctx, id)
+}
+
+func (r rigState) WorkspaceRunStates(ctx context.Context, ids ...string) (map[string]store.WorkspaceRunState, error) {
+	r.reads.Add(1)
+	if before := r.beforeStates.Load(); before != nil && len(ids) == 0 {
+		if err := (*before)(); err != nil {
+			return nil, err
+		}
+	}
+	states, err := r.st.WorkspaceRunStates(ctx, ids...)
+	if answer := r.stepAnswer.Load(); err == nil && answer != nil && (calledBy("tryStep") || calledBy("repairHistory")) {
+		steps := r.trace.of("alpha")
+		if last := append([]string{""}, steps...)[len(steps)]; last == answer.after && r.stepAnswer.CompareAndSwap(answer, nil) {
+			err = answer.answer(states)
+		}
+	}
+	return states, err
 }
 
 type rigOptions struct {
@@ -292,30 +323,7 @@ func newLifecycleRig(t *testing.T, options rigOptions) *lifecycleRig {
 	}
 
 	r.lifecycle = (&workspaceLifecycle{
-		ctx: r.ctx, logf: t.Logf,
-		states: func(ctx context.Context) (map[string]store.WorkspaceRunState, error) {
-			r.reads.Add(1)
-			if before := r.beforeStates.Load(); before != nil {
-				if err := (*before)(); err != nil {
-					return nil, err
-				}
-			}
-			states, err := r.st.WorkspaceRunStates(ctx)
-			// Only the watcher reads under the server's own context.
-			if err == nil && ctx != r.ctx {
-				if answer := r.stepAnswer.Swap(nil); answer != nil {
-					err = (*answer)(states)
-				}
-			}
-			return states, err
-		},
-		archived: func(ctx context.Context, id string) (bool, error) {
-			r.reads.Add(1)
-			if calledBy("repairHistory") && r.failHistory.CompareAndSwap(true, false) {
-				return false, errors.New("state unavailable")
-			}
-			return r.st.WorkspaceArchived(ctx, id)
-		},
+		ctx: r.ctx, logf: t.Logf, state: rigState{r},
 		settings: func(context.Context, string) error {
 			r.reads.Add(1)
 			if err := r.settingsErr.Load(); err != nil {
@@ -332,7 +340,7 @@ func newLifecycleRig(t *testing.T, options rigOptions) *lifecycleRig {
 			return ctx.Err()
 		}}
 	}
-	r.d.WorkspaceOpen = r.lifecycle.open
+	r.d.WorkspaceOpen, r.d.ArchivedWorkspaceOf = r.lifecycle.open, r.lifecycle.archivedOf
 	reader, ok := jobindex.ReaderOf(r.st.Log())
 	if !ok {
 		t.Fatal("the store's log keeps no job index")
@@ -360,7 +368,7 @@ func newLifecycleRig(t *testing.T, options rigOptions) *lifecycleRig {
 		return nil
 	}})
 	r.lifecycle.runtime = &tracedRuntime{r.runtime, r.trace}
-	r.fallback = &dispatch.GitHubFallback{Dispatcher: r.d, Hub: r.hub, Webhooks: r.st.GitHubWebhookStatus, Open: r.lifecycle.open, Logf: t.Logf}
+	r.fallback = &dispatch.GitHubFallback{Dispatcher: r.d, Hub: r.hub, Webhooks: r.st.GitHubWebhookStatus, Accept: r.lifecycle.accept, Logf: t.Logf}
 	r.lifecycle.fallback = &tracedFallback{r.fallback, r.trace}
 
 	// The order of a daemon start.
@@ -442,6 +450,22 @@ func (r *lifecycleRig) awaitStopped() {
 func (r *lifecycleRig) awaitRunning() {
 	r.t.Helper()
 	reached(r.t, "the workspace does not run again", func() bool {
+		r.lifecycle.mu.Lock()
+		defer r.lifecycle.mu.Unlock()
+		run := r.lifecycle.runs["alpha"]
+		return run != nil && run.polls
+	})
+}
+
+// finishStart waits until alpha runs and offers the watcher its retries. A
+// later notice of the restore can come before a retry, so none is forced.
+func (r *lifecycleRig) finishStart(phase string) {
+	r.t.Helper()
+	reached(r.t, "the workspace stays half started after "+phase, func() bool {
+		select {
+		case r.retries <- time.Now():
+		default:
+		}
 		r.lifecycle.mu.Lock()
 		defer r.lifecycle.mu.Unlock()
 		run := r.lifecycle.runs["alpha"]
@@ -612,7 +636,7 @@ func TestArchiveBoot(t *testing.T) {
 		jobs, history := seed.jobKinds("alpha", "waiting"), seed.events("alpha", "alpha-task")
 
 		// The settings of alpha do not load. The live workspace's are read.
-		states := (&workspaceLifecycle{ctx: seed.ctx, states: seed.st.WorkspaceRunStates}).prepare()
+		states := (&workspaceLifecycle{ctx: seed.ctx, state: seed.st}).prepare()
 		var loaded []string
 		live, configs, err := states.startupWorkspaces(seed.ctx, func(ctx context.Context) (*config.Config, error) {
 			workspace, _ := store.WorkspaceFromContext(ctx)
@@ -729,14 +753,27 @@ func TestArchiveConvergence(t *testing.T) {
 	r.awaitRunning()
 	requireSteps(t, "once the settings load", r.trace.of("alpha"), resumeSteps...)
 
-	// A start step that finds another state, or none, ends the run. The retry
-	// starts the workspace again from its first step.
-	for name, answer := range map[string]func(map[string]store.WorkspaceRunState) error{
-		"another state": func(states map[string]store.WorkspaceRunState) error {
+	// A start step that finds another state, or none, waits for the watcher's
+	// next read and is then repeated alone. The steps before it stay done, so a
+	// restore makes one GitHub read and starts one timed worker, whichever step
+	// failed.
+	unread := func(map[string]store.WorkspaceRunState) error { return errors.New("states unavailable") }
+	for _, c := range []struct {
+		name, after string
+		answer      func(map[string]store.WorkspaceRunState) error
+	}{
+		{"registering, with an unreadable state", "", unread},
+		{"registering, with a missing workspace", "", func(states map[string]store.WorkspaceRunState) error {
 			delete(states, "alpha")
 			return nil
-		},
-		"an unreadable state": func(map[string]store.WorkspaceRunState) error { return errors.New("states unavailable") },
+		}},
+		{"the history repair", "drift", unread},
+		{"the release of the loops", "history", unread},
+		{"the timed reads, with an unreadable state", "github", unread},
+		{"the timed reads, with another state", "github", func(states map[string]store.WorkspaceRunState) error {
+			states["alpha"] = store.WorkspaceRunState{Archived: true, Restores: states["alpha"].Restores}
+			return nil
+		}},
 	} {
 		r.archive("alpha", "alpha")
 		r.awaitStopped()
@@ -745,43 +782,36 @@ func TestArchiveConvergence(t *testing.T) {
 		for len(r.delays) > 0 {
 			<-r.delays
 		}
-		r.stepAnswer.Store(&answer)
+		r.stepAnswer.Store(&stepAnswer{c.after, c.answer})
 		r.restore("alpha")
-		received(t, "the retry of a step that found "+name, r.delays)
-		// A later notice of the restore can start the workspace before the retry
-		// does, so the retry is offered and not forced.
-		reached(t, "the workspace stays half started after "+name, func() bool {
-			select {
-			case r.retries <- time.Now():
-			default:
-			}
-			r.lifecycle.mu.Lock()
-			defer r.lifecycle.mu.Unlock()
-			run := r.lifecycle.runs["alpha"]
-			return run != nil && run.polls
-		})
-		requireSteps(t, "the retry after "+name, r.trace.of("alpha"), append([]string{"drop"}, resumeSteps...)...)
+		received(t, "the retry of "+c.name, r.delays)
+		if r.stepAnswer.Load() != nil {
+			t.Fatalf("%s: no start step read the state after %q", c.name, c.after)
+		}
+		r.finishStart(c.name)
+		r.noise()
+		requireSteps(t, "the retry of "+c.name, r.trace.of("alpha"), resumeSteps...)
+		// The watcher holds one subscription. The queue and the timed worker of
+		// each of the two workspaces hold two each.
+		reached(t, c.name+": the workspaces do not run one queue and one timed worker each", func() bool { return hubSubscriptions(r.hub) == 1+2*4 })
 	}
 
-	// A history repair that cannot read the state must not be skipped, so the
-	// workspace works only after a start that repaired it.
+	// An archive and a restore while a step waits are another restore, so the
+	// workspace starts from its first step.
 	r.archive("alpha", "alpha")
 	r.awaitStopped()
 	r.noise()
 	r.trace.clear()
-	for len(r.delays) > 0 {
-		<-r.delays
-	}
-	r.failHistory.Store(true)
+	r.stepAnswer.Store(&stepAnswer{"github", func(states map[string]store.WorkspaceRunState) error {
+		r.archive("alpha", "alpha")
+		r.restore("alpha")
+		return errors.New("states unavailable")
+	}})
 	r.restore("alpha")
-	reached(t, "the workspace does not run after an unread history repair", func() bool {
-		select {
-		case r.retries <- time.Now():
-		default:
-		}
-		return slices.Contains(r.trace.of("alpha"), "timed reads")
-	})
-	requireSteps(t, "work started without the history repair", r.trace.of("alpha"), append([]string{"hold", "drift", "drop"}, resumeSteps...)...)
+	reached(t, "the second restore does not start the workspace", func() bool { return slices.Contains(r.trace.of("alpha"), "drop") })
+	r.finishStart("the second restore")
+	r.noise()
+	requireSteps(t, "a second restore while a step waits", r.trace.of("alpha"), slices.Concat(resumeSteps[:len(resumeSteps)-1], []string{"drop"}, resumeSteps)...)
 
 	// A create that conflicts starts nothing. A new workspace starts at once
 	// and has nothing to repair.
@@ -1138,4 +1168,149 @@ func TestArchiveRestoreCheck(t *testing.T) {
 	if err := check("alpha", []byte("workspace: [unreadable")); err == nil {
 		t.Fatal("unreadable settings pass the check")
 	}
+}
+
+// A poll of the repository monitor asks the stored state before each GitHub
+// request, so an archive during a request or during the wait for a retry ends
+// the poll. A restore during that wait does not bring it back.
+func TestArchiveMonitorPoll(t *testing.T) {
+	r := newLifecycleRig(t, rigOptions{})
+	r.awaitRunning()
+	cfg := rigSettings("alpha")
+	cfg.Monitor = config.MonitorConfig{Enabled: true, Repositories: []string{"app"}, PollInterval: time.Minute, StartupWindow: time.Hour}
+	var requests, tokens int
+	var answer func() error
+	var sleeps func()
+	polls := &monitorPoller{Store: r.st, Dispatcher: r.d, Open: r.lifecycle.open,
+		Service: &monitor.Service{Store: r.st, WorkspaceID: "alpha", Enabled: true, Repositories: map[string]struct{}{"app": {}}},
+		Config:  func(context.Context) (*config.Config, error) { return cfg, nil },
+		Runner: func(context.Context, string, string) (func(context.Context, ...string) ([]byte, error), error) {
+			tokens++
+			return func(_ context.Context, args ...string) ([]byte, error) {
+				requests++
+				if err := answer(); err != nil {
+					return nil, err
+				}
+				return quietMonitorRead(args...), nil
+			}, nil
+		},
+		Sleep: func(ctx context.Context, _ time.Duration) error {
+			if act := sleeps; act != nil && ctx.Err() == nil {
+				sleeps = nil
+				act()
+			}
+			return ctx.Err()
+		},
+	}
+	failed := errors.New("GitHub does not answer")
+	none := func() {}
+	cycle := func() {
+		r.archive("alpha", "alpha")
+		r.restore("alpha")
+	}
+	for _, c := range []struct {
+		name string
+		// answer runs at each request, and sleeps during the first wait for a
+		// retry.
+		answer func() error
+		sleeps func()
+		// requests is the number of requests that reach GitHub.
+		requests int
+		archived bool
+	}{
+		{"live after one failure", func() error {
+			if requests == 1 {
+				return failed
+			}
+			return nil
+		}, none, 3, false},
+		{"archive during the wait for a retry", func() error { return failed }, func() { r.archive("alpha", "alpha") }, 1, true},
+		{"archive and restore during the wait for a retry", func() error { return failed }, cycle, 1, false},
+		{"archive during a request", func() error {
+			if requests == 1 {
+				r.archive("alpha", "alpha")
+			}
+			return nil
+		}, none, 1, true},
+	} {
+		requests, tokens, answer, sleeps = 0, 0, c.answer, c.sleeps
+		ctx, open, err := r.lifecycle.accept(store.WithWorkspace(r.ctx, "alpha"), "alpha")
+		if err != nil || !open {
+			t.Fatalf("%s: the push is not accepted: open=%t err=%v", c.name, open, err)
+		}
+		if err := polls.PushedRef(ctx, "acme/app", "refs/heads/main"); err != nil {
+			t.Fatalf("%s: err=%v, want none, so nothing tries the push again", c.name, err)
+		}
+		if requests != c.requests || tokens != 1 {
+			t.Fatalf("%s: %d GitHub requests with %d tokens, want %d and 1", c.name, requests, tokens, c.requests)
+		}
+		if c.archived {
+			r.restore("alpha")
+		}
+	}
+
+	// An unreadable state sends no request, and the poll asks again after its
+	// usual wait. The first read is the poll's own check.
+	requests, answer = 0, func() error { return nil }
+	reads := 0
+	polls.Open = func(ctx context.Context, id string) (bool, error) {
+		if reads++; reads == 2 {
+			return false, errors.New("state unavailable")
+		}
+		return r.lifecycle.open(ctx, id)
+	}
+	waits := 0
+	sleeps = func() {
+		if waits++; requests != 0 {
+			t.Errorf("%d GitHub requests with an unreadable state, want none", requests)
+		}
+	}
+	if err := polls.PushedRef(store.WithWorkspace(r.ctx, "alpha"), "acme/app", "refs/heads/main"); err != nil || waits != 1 || requests == 0 {
+		t.Fatalf("unreadable state: err=%v waits=%d requests=%d, want one wait and then the poll", err, waits, requests)
+	}
+}
+
+// Work that was accepted while the state was unreadable carries the last count
+// that the server read. It runs when that count still holds and never when the
+// workspace was restored since, and nobody takes it as archived either.
+func TestArchiveUnreadAcceptance(t *testing.T) {
+	r := newLifecycleRig(t, rigOptions{})
+	r.awaitRunning()
+	unreadable := failedStates{errors.New("states unavailable")}
+	accept := func(id string) context.Context {
+		t.Helper()
+		l := &workspaceLifecycle{state: unreadable, recheck: make(chan struct{}, 1)}
+		l.observed.Store(r.lifecycle.observed.Load())
+		ctx, open, err := l.accept(r.ctx, id)
+		if open || err == nil || len(l.recheck) != 1 {
+			t.Fatalf("open=%t err=%v rechecks=%d, want an error and one recheck", open, err, len(l.recheck))
+		}
+		return ctx
+	}
+	known, unknown := accept("alpha"), accept("other")
+	if open, err := r.lifecycle.open(known, "alpha"); err != nil || !open {
+		t.Fatalf("in the same run: open=%t err=%v, want open", open, err)
+	}
+	r.archive("alpha", "alpha")
+	if open, err := r.lifecycle.open(known, "alpha"); err != nil || open {
+		t.Fatalf("during the archive: open=%t err=%v, want closed", open, err)
+	}
+	r.restore("alpha")
+	if open, err := r.lifecycle.open(known, "alpha"); open || !errors.Is(err, store.ErrWorkspaceRunUnknown) {
+		t.Fatalf("after the restore: open=%t err=%v, want ErrWorkspaceRunUnknown", open, err)
+	}
+	if _, err := r.st.CreateWorkspace(r.owner, "other", "Other", rigSettings("other")); err != nil {
+		t.Fatal(err)
+	}
+	if open, err := r.lifecycle.open(unknown, "other"); open || !errors.Is(err, store.ErrWorkspaceRunUnknown) {
+		t.Fatalf("a workspace that the server had not read: open=%t err=%v, want ErrWorkspaceRunUnknown", open, err)
+	}
+}
+
+type failedStates struct{ err error }
+
+func (f failedStates) WorkspaceArchived(context.Context, string) (bool, error) { return false, f.err }
+
+func (f failedStates) WorkspaceRunStates(context.Context, ...string) (map[string]store.WorkspaceRunState, error) {
+	return nil, f.err
 }

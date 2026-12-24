@@ -362,12 +362,23 @@ func (s *Store) WorkspaceArchivePreview(ctx context.Context, id string) (store.W
 
 // WorkspaceRunStates implements store.WorkspaceArchiveStore. One statement
 // reads the states and the counts, so they come from one snapshot.
-func (s *Store) WorkspaceRunStates(ctx context.Context) (map[string]store.WorkspaceRunState, error) {
+func (s *Store) WorkspaceRunStates(ctx context.Context, ids ...string) (map[string]store.WorkspaceRunState, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "WorkspaceRunStates")
+	workspaces, events, args := "", "", []any{store.WorkspaceRestoredEvent}
+	if len(ids) > 0 {
+		marks := "(?" + strings.Repeat(",?", len(ids)-1) + ")"
+		workspaces, events = " WHERE w.id IN "+marks, " AND workspace_id IN "+marks
+		// The names are bound twice, for the events and for the workspaces.
+		for range 2 {
+			for _, id := range ids {
+				args = append(args, id)
+			}
+		}
+	}
 	rows, err := backendRows(ctx, s.db, `SELECT w.id,w.archived,COALESCE(r.restores,0)
 		FROM workspaces w
 		LEFT JOIN (SELECT workspace_id,COUNT(*) AS restores FROM events_columnstore
-			WHERE task_id IS NULL AND kind=? GROUP BY workspace_id) r ON r.workspace_id=w.id`, store.WorkspaceRestoredEvent)
+			WHERE task_id IS NULL AND kind=?`+events+` GROUP BY workspace_id) r ON r.workspace_id=w.id`+workspaces, args...)
 	if err != nil {
 		return nil, translateBackendConflict(err)
 	}

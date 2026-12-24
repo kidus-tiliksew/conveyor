@@ -211,13 +211,28 @@ func (s *Server) requireOpenWorkspace(ctx context.Context) error {
 // workspaceOpen is the check of requireOpenWorkspace for work that keeps the
 // archive store itself, so a running job reads no server field. Work that
 // starts after a request ends calls it before it starts and again before it
-// calls a model or GitHub.
+// calls a model or GitHub. Work that acceptWorkspaceRun tied to a run is
+// refused once that run ended, also after a restore.
 func workspaceOpen(ctx context.Context, archives store.WorkspaceArchiveStore, workspaceID string) error {
 	if archives == nil {
 		return nil
 	}
-	archived, err := archives.WorkspaceArchived(ctx, workspaceID)
-	if errors.Is(err, store.ErrNotFound) || err == nil && archived {
+	open, err := store.WorkspaceOpen(ctx, archives, workspaceID)
+	return workspaceOpenRefusal(open, err)
+}
+
+// acceptWorkspaceRun returns the workspace's present run for work that goes on
+// after this call, or the refusal of workspaceOpen.
+func acceptWorkspaceRun(ctx context.Context, archives store.WorkspaceArchiveStore, workspaceID string) (store.WorkspaceRun, error) {
+	if archives == nil {
+		return store.WorkspaceRun{}, nil
+	}
+	run, open, err := store.AcceptWorkspaceRun(ctx, archives, workspaceID)
+	return run, workspaceOpenRefusal(open, err)
+}
+
+func workspaceOpenRefusal(open bool, err error) error {
+	if errors.Is(err, store.ErrNotFound) || err == nil && !open {
 		return errWorkspaceNotVisible
 	}
 	if err != nil {

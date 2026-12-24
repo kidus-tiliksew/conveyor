@@ -127,11 +127,14 @@ func (s *Server) dispatchFeedbackReportNotifications(reader notifications.Feedba
 		"Conveyor stopped feedback report notifications after an internal fault. workspace=%s environment_id=%s report_id=%s",
 		[]any{workspaceID, environmentID, joinedIDs},
 		func(ctx context.Context) {
+			// The router asks again before it routes, in the run that this read
+			// finds, so nothing goes out after an archive that commits here.
 			scoped := store.WithWorkspace(store.WithActor(ctx, store.SystemActor("notifications")), workspaceID)
-			if workspaceOpen(scoped, archives, workspaceID) != nil {
+			run, err := acceptWorkspaceRun(scoped, archives, workspaceID)
+			if err != nil {
 				return
 			}
-			router.NotifyFeedbackReports(scoped, reader, workspaceID, environmentID, reportIDs)
+			router.NotifyFeedbackReports(store.WithWorkspaceRun(scoped, run), reader, workspaceID, environmentID, reportIDs)
 		},
 	)
 }
@@ -156,11 +159,14 @@ func (s *Server) dispatchReplyMessageNotification(crates notifications.CrateName
 		"Conveyor stopped reply message notifications after an internal fault. workspace=%s crate_id=%s report_id=%s",
 		[]any{workspaceID, crateID, reportID},
 		func(ctx context.Context) {
+			// The router asks again before it routes, in the run that this read
+			// finds, so nothing goes out after an archive that commits here.
 			scoped := store.WithWorkspace(store.WithActor(ctx, store.SystemActor("notifications")), workspaceID)
-			if workspaceOpen(scoped, archives, workspaceID) != nil {
+			run, err := acceptWorkspaceRun(scoped, archives, workspaceID)
+			if err != nil {
 				return
 			}
-			router.NotifyReplyMessage(scoped, crates, workspaceID, report, crateID)
+			router.NotifyReplyMessage(store.WithWorkspaceRun(scoped, run), crates, workspaceID, report, crateID)
 		},
 	)
 }

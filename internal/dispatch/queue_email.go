@@ -135,18 +135,13 @@ func (w *emailSendWorker) Work(ctx context.Context, job queue.Job) error {
 }
 
 // archivedWorkspace names the first archived workspace among the job's own and
-// the ones whose content the email shows, or nothing when all are live.
+// the ones whose content the email shows, or nothing when all are live. One
+// read answers for all of them, because an archive can commit between two.
 func (w *emailSendWorker) archivedWorkspace(ctx context.Context, own string, shown []string) (string, error) {
-	for _, workspace := range append([]string{own}, shown...) {
-		open, err := w.dispatcher.workspaceOpen(ctx, workspace)
-		if err != nil {
-			return "", err
-		}
-		if !open {
-			return workspace, nil
-		}
+	if w.dispatcher.ArchivedWorkspaceOf == nil {
+		return "", nil
 	}
-	return "", nil
+	return w.dispatcher.ArchivedWorkspaceOf(ctx, append([]string{own}, shown...)...)
 }
 
 // failed returns a counted failure. After the last attempt the queue

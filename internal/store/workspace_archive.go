@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
@@ -107,10 +108,12 @@ type WorkspaceArchiveStore interface {
 	// WorkspaceArchivePreview counts one live workspace at one time. An
 	// archived or missing workspace is ErrNotFound.
 	WorkspaceArchivePreview(ctx context.Context, id string) (WorkspaceArchivePreview, error)
-	// WorkspaceRunStates reads the run state of every workspace in one
-	// snapshot, keyed by workspace ID. A failed read returns no states, so a
-	// caller never mistakes a partial answer for a removed workspace.
-	WorkspaceRunStates(ctx context.Context) (map[string]WorkspaceRunState, error)
+	// WorkspaceRunStates reads the run state of the named workspaces in one
+	// snapshot, keyed by workspace ID, and of every workspace when none is
+	// named. An unknown workspace is left out. A failed read returns no
+	// states, so a caller never mistakes a partial answer for a removed
+	// workspace.
+	WorkspaceRunStates(ctx context.Context, ids ...string) (map[string]WorkspaceRunState, error)
 }
 
 // WorkspaceRunState is what a server needs to know to run or stop the
@@ -120,6 +123,100 @@ type WorkspaceArchiveStore interface {
 type WorkspaceRunState struct {
 	Archived bool
 	Restores int64
+}
+
+// WorkspaceRun names the uninterrupted period in which a workspace runs: the
+// time since its latest restore. Work that waits in memory carries the run that
+// accepted it, so an archive and a restore during the wait end the work.
+type WorkspaceRun struct {
+	ID       string
+	Restores int64
+	// Guessed is set when the state could not be read at the acceptance. The
+	// count is then the last one known, or -1. A different stored count proves
+	// nothing about guessed work, so such work is neither run nor dropped as
+	// old.
+	Guessed bool
+}
+
+// ErrWorkspaceRunUnknown reports that nothing proves which run accepted the
+// work.
+var ErrWorkspaceRunUnknown = errors.New("the run of the workspace that accepted this work is unknown")
+
+// WorkspaceStateReader is the part of WorkspaceArchiveStore that background
+// work reads before it acts.
+type WorkspaceStateReader interface {
+	WorkspaceArchived(ctx context.Context, id string) (bool, error)
+	WorkspaceRunStates(ctx context.Context, ids ...string) (map[string]WorkspaceRunState, error)
+}
+
+type workspaceRunKey struct{}
+
+// WithWorkspaceRun ties the work under ctx to one run of a workspace.
+func WithWorkspaceRun(ctx context.Context, run WorkspaceRun) context.Context {
+	return context.WithValue(ctx, workspaceRunKey{}, run)
+}
+
+// WorkspaceRunFrom returns the run that ctx carries for the workspace.
+func WorkspaceRunFrom(ctx context.Context, id string) (WorkspaceRun, bool) {
+	run, ok := ctx.Value(workspaceRunKey{}).(WorkspaceRun)
+	return run, ok && run.ID == id
+}
+
+// AcceptWorkspaceRun reads the run that accepts new work now. open is false for
+// an archived workspace.
+func AcceptWorkspaceRun(ctx context.Context, reader WorkspaceStateReader, id string) (run WorkspaceRun, open bool, err error) {
+	states, err := reader.WorkspaceRunStates(ctx, id)
+	if err != nil {
+		return WorkspaceRun{}, false, err
+	}
+	state, ok := states[id]
+	if !ok {
+		return WorkspaceRun{}, false, WorkspaceArchiveNotFound(id)
+	}
+	return WorkspaceRun{ID: id, Restores: state.Restores}, !state.Archived, nil
+}
+
+// WorkspaceOpen reports from the stored state whether the workspace may do
+// background work now. Work that carries a run may act only in that run. An
+// unreadable state is an error, and no caller takes it as live or as archived.
+func WorkspaceOpen(ctx context.Context, reader WorkspaceStateReader, id string) (bool, error) {
+	run, bound := WorkspaceRunFrom(ctx, id)
+	if !bound {
+		archived, err := reader.WorkspaceArchived(ctx, id)
+		return err == nil && !archived, err
+	}
+	current, open, err := AcceptWorkspaceRun(ctx, reader, id)
+	switch {
+	case err != nil:
+		return false, err
+	case !open:
+		return false, nil
+	case current.Restores == run.Restores:
+		return true, nil
+	case run.Guessed:
+		return false, ErrWorkspaceRunUnknown
+	}
+	return false, nil
+}
+
+// ArchivedWorkspaceOf names the first archived workspace among ids, or nothing
+// when all of them are live. One read answers for all, so an archive cannot
+// slip between two of them.
+func ArchivedWorkspaceOf(ctx context.Context, reader WorkspaceStateReader, ids ...string) (string, error) {
+	states, err := reader.WorkspaceRunStates(ctx, ids...)
+	if err != nil {
+		return "", err
+	}
+	for _, id := range ids {
+		state, ok := states[id]
+		if !ok {
+			return "", WorkspaceArchiveNotFound(id)
+		}
+		if state.Archived {
+			return id, nil
+		}
+	}
+	return "", nil
 }
 
 // ErrWorkspaceSettingsNotLoaded refuses a restore because this server cannot
@@ -340,7 +437,7 @@ func (m *volatileMemory) WorkspaceArchived(_ context.Context, id string) (bool, 
 }
 
 // WorkspaceRunStates implements WorkspaceArchiveStore.
-func (m *volatileMemory) WorkspaceRunStates(context.Context) (map[string]WorkspaceRunState, error) {
+func (m *volatileMemory) WorkspaceRunStates(_ context.Context, ids ...string) (map[string]WorkspaceRunState, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	// Events without a task share one list for every workspace, so the payload
@@ -360,7 +457,9 @@ func (m *volatileMemory) WorkspaceRunStates(context.Context) (map[string]Workspa
 	}
 	states := make(map[string]WorkspaceRunState, len(m.workspaces))
 	for id, record := range m.workspaces {
-		states[id] = WorkspaceRunState{Archived: record.Archived, Restores: restores[id]}
+		if len(ids) == 0 || slices.Contains(ids, id) {
+			states[id] = WorkspaceRunState{Archived: record.Archived, Restores: restores[id]}
+		}
 	}
 	return states, nil
 }

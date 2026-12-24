@@ -249,12 +249,16 @@ func (s *Store) WorkspaceArchivePreview(ctx context.Context, id string) (store.W
 
 // WorkspaceRunStates implements store.WorkspaceArchiveStore. One statement
 // reads the states and the counts, so they come from one snapshot.
-func (s *Store) WorkspaceRunStates(ctx context.Context) (map[string]store.WorkspaceRunState, error) {
+func (s *Store) WorkspaceRunStates(ctx context.Context, ids ...string) (map[string]store.WorkspaceRunState, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "WorkspaceRunStates")
+	workspaces, events, args := "", "", []any{store.WorkspaceRestoredEvent}
+	if len(ids) > 0 {
+		workspaces, events, args = " WHERE w.id=ANY($2)", " AND workspace_id=ANY($2)", append(args, ids)
+	}
 	rows, err := s.boundary.Query(ctx, `SELECT w.id,w.archived,COALESCE(r.restores,0)
 		FROM workspaces w
 		LEFT JOIN (SELECT workspace_id,count(*) AS restores FROM events
-			WHERE task_id IS NULL AND kind=$1 GROUP BY workspace_id) r ON r.workspace_id=w.id`, store.WorkspaceRestoredEvent)
+			WHERE task_id IS NULL AND kind=$1`+events+` GROUP BY workspace_id) r ON r.workspace_id=w.id`+workspaces, args...)
 	if err != nil {
 		return nil, err
 	}

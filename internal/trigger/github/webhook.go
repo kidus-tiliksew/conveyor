@@ -365,10 +365,15 @@ type WebhookApplier struct {
 	// Delivered tells the timed GitHub fallback that the workspace has
 	// webhook delivery (component-runtime, Timed GitHub fallback).
 	Delivered func(workspace string)
-	// Open reads whether the workspace may do background work now. A delivery
-	// asks it before each attempt. A delivery of an archived workspace is
-	// dropped and stays recorded, because the restore reads GitHub instead.
-	// Nil means that every workspace may.
+	// Accept reads whether the workspace may do background work now and returns
+	// the context that ties the delivery to the workspace's present run. Submit
+	// asks it once. Nil accepts every delivery and ties it to nothing.
+	Accept func(ctx context.Context, workspace string) (context.Context, bool, error)
+	// Open reads whether the workspace may do background work now, and whether
+	// it is still in the run that accepted the delivery. A delivery asks it
+	// before each attempt. One that waited into an archive is dropped, also
+	// after the restore, and stays recorded, because the restore reads GitHub
+	// instead. Nil means that every workspace may.
 	Open func(ctx context.Context, workspace string) (bool, error)
 	// Logf writes error-level lines; nil uses log.Printf.
 	Logf func(string, ...any)
@@ -409,11 +414,14 @@ func (a *WebhookApplier) init() {
 // Submit applies one delivery on its own goroutine.
 func (a *WebhookApplier) Submit(delivery WebhookDelivery) {
 	a.init()
-	if a.Open != nil {
+	ctx := a.ctx
+	if a.Accept != nil {
 		// A failed read decides nothing here: the attempt asks again.
-		if open, err := a.Open(a.ctx, delivery.Workspace); err == nil && !open {
+		accepted, open, err := a.Accept(ctx, delivery.Workspace)
+		if err == nil && !open {
 			return
 		}
+		ctx = accepted
 	}
 	if a.Delivered != nil {
 		a.Delivered(delivery.Workspace)
@@ -421,7 +429,6 @@ func (a *WebhookApplier) Submit(delivery WebhookDelivery) {
 	a.pending.Add(1)
 	go func() {
 		defer a.pending.Done()
-		ctx := a.ctx
 		select {
 		case a.slots <- struct{}{}:
 		case <-ctx.Done():

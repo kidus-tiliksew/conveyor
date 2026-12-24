@@ -109,6 +109,10 @@ type Dispatcher struct {
 	// daemon binds it to the stored archive state. Nil means that every
 	// workspace may.
 	WorkspaceOpen func(ctx context.Context, workspace string) (bool, error)
+	// ArchivedWorkspaceOf names the first archived workspace among ids from one
+	// read of all of them, or nothing. An email that shows several workspaces
+	// asks it right before the send. Nil means that none is archived.
+	ArchivedWorkspaceOf func(ctx context.Context, ids ...string) (string, error)
 	// Notifications routes committed workspace events to people and flushes
 	// scheduled digests (component-operator-notifications). Nil routes
 	// nothing, and every hook call is then a no-op.
@@ -135,7 +139,6 @@ func New(st store.Store, cfg *config.Config, agent inprocess.Agent) *Dispatcher 
 		Store: st, Cfg: cfg, Agent: agent, memoryQueue: make(chan queuedTask, 64), durableQueue: st.IsDurable(),
 		WorkspaceGitHubApps:        workspaceGitHubAppStore(st),
 		RequestMergeWithCredential: github.MergePullRequestWithCredential,
-		MarkIssueDispatched:        github.MarkIssueDispatched,
 
 		Now: func() time.Time { return time.Now().UTC() },
 	}
@@ -238,6 +241,14 @@ func New(st store.Store, cfg *config.Config, agent inprocess.Agent) *Dispatcher 
 		}
 		return github.UpdatePullRequestBranch(forgeCtx, repo, number, expectedHeadSHA)
 	}
+	// The issue intake holds one token for several issues, so the act asks for
+	// itself whether the workspace still runs.
+	d.MarkIssueDispatched = func(ctx context.Context, repo string, number int, taskID string) error {
+		if err := d.requireBackgroundOpen(ctx); err != nil {
+			return err
+		}
+		return github.MarkIssueDispatched(ctx, repo, number, taskID)
+	}
 	d.ReadCommitChecks = newCommitChecksReader(d)
 	d.RequestMerge = func(ctx context.Context, repo string, number int) error {
 		token, err := d.workspaceCredential(ctx, repo)
@@ -277,17 +288,35 @@ func (d *Dispatcher) workspaceForgeContext(ctx context.Context, repositories ...
 
 // workspaceCredential returns the token that every GitHub call of the
 // dispatcher needs first. Background work therefore asks here, before each
-// call, whether its workspace still runs.
+// call, whether its workspace still runs. It asks before the token, which can
+// be a GitHub request of its own, and again after it, right before the call.
 func (d *Dispatcher) workspaceCredential(ctx context.Context, repositories ...string) (string, error) {
 	workspaceID, _ := store.WorkspaceFromContext(ctx)
-	if background, _ := ctx.Value(backgroundWorkKey{}).(bool); background {
-		if open, err := d.workspaceOpen(ctx, workspaceID); err != nil {
-			return "", err
-		} else if !open {
-			return "", errWorkspaceStopped
-		}
+	if err := d.requireBackgroundOpen(ctx); err != nil {
+		return "", err
 	}
-	return d.appClient().RepositoryToken(ctx, d.WorkspaceGitHubApps, workspaceID, repositories...)
+	token, err := d.appClient().RepositoryToken(ctx, d.WorkspaceGitHubApps, workspaceID, repositories...)
+	if err != nil {
+		return "", err
+	}
+	if err := d.requireBackgroundOpen(ctx); err != nil {
+		return "", err
+	}
+	return token, nil
+}
+
+// requireBackgroundOpen refuses background work of a workspace that stopped.
+// Other work passes without a read.
+func (d *Dispatcher) requireBackgroundOpen(ctx context.Context) error {
+	if background, _ := ctx.Value(backgroundWorkKey{}).(bool); !background {
+		return nil
+	}
+	workspaceID, _ := store.WorkspaceFromContext(ctx)
+	open, err := d.workspaceOpen(ctx, workspaceID)
+	if err == nil && !open {
+		err = errWorkspaceStopped
+	}
+	return err
 }
 
 func (d *Dispatcher) appClient() *github.AppClient {
@@ -2732,7 +2761,20 @@ func (d *Dispatcher) pollReadyIssues(ctx context.Context, denied func(error)) {
 	}
 	forgeCtx := github.WithCredential(ctx, token, github.AppIdentity(workspaceID))
 	coverageCtx, listed := github.WithRepositorySnapshot(ctx)
-	for _, repo := range repos {
+	// The token serves the whole pass, so each GitHub call after the first asks
+	// for itself whether the workspace still runs. The issues of a pass that
+	// stops stay ready on GitHub, and the first pass after a restore lists them.
+	stopped := func() bool {
+		err := d.requireBackgroundOpen(ctx)
+		if err != nil && !errors.Is(err, errWorkspaceStopped) && ctx.Err() == nil {
+			log.Printf("GitHub issue poll of workspace %s stopped: %v", workspaceID, err)
+		}
+		return err != nil
+	}
+	for i, repo := range repos {
+		if i > 0 && stopped() {
+			return
+		}
 		if err := d.appClient().RequireRepository(coverageCtx, workspaceID, token, repo.GitHub); err != nil {
 			if !listed() {
 				failed(err)
@@ -2741,12 +2783,18 @@ func (d *Dispatcher) pollReadyIssues(ctx context.Context, denied func(error)) {
 			denied(err)
 			continue
 		}
+		if stopped() {
+			return
+		}
 		issues, err := github.ListReadyIssues(forgeCtx, repo.GitHub)
 		if err != nil {
 			log.Printf("poll %s: %v", repo.GitHub, err)
 			continue
 		}
 		for _, issue := range issues {
+			if stopped() {
+				return
+			}
 			// The intake body is shared with the issues webhook delivery
 			// (component-runtime, Timed issue intake).
 			if err := d.TakeInReadyIssue(ctx, forgeCtx, cfg.Workspace, repo, issue); err != nil {

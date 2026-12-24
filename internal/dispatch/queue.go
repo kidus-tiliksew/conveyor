@@ -74,13 +74,6 @@ func (r *WorkspaceQueueRegistrar) Converge(workspaces []core.Workspace) error {
 	return errors.Join(errs...)
 }
 
-// Remove drops one workspace, so a later convergence adds it again.
-func (r *WorkspaceQueueRegistrar) Remove(workspace string) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.dropLocked(workspace)
-}
-
 func (r *WorkspaceQueueRegistrar) dropLocked(workspace string) {
 	if _, ok := r.known[workspace]; !ok || r.Drop == nil {
 		return

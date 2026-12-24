@@ -243,7 +243,7 @@ func main() {
 	var checkWorkspaceRestore func(string, []byte) error
 	// workspaces starts and stops the background work of each workspace.
 	workspaces := (&workspaceLifecycle{
-		ctx: ctx, states: st.WorkspaceRunStates, archived: st.WorkspaceArchived, logf: log.Printf,
+		ctx: ctx, state: st, logf: log.Printf,
 		repair: func(ctx context.Context, workspaceID string) {
 			repairWorkspaceHistories(ctx, st, []string{workspaceID}, historyCorrectionTimeout, log.Printf)
 		},
@@ -251,7 +251,8 @@ func main() {
 	workspaces.newChecks = func() *dispatch.StartupChecks {
 		return &dispatch.StartupChecks{Dispatcher: d, Store: st, Logf: log.Printf, Open: workspaces.open}
 	}
-	d.WorkspaceOpen, notifier.Open = workspaces.open, workspaces.open
+	d.WorkspaceOpen, d.ArchivedWorkspaceOf = workspaces.open, workspaces.archivedOf
+	notifier.Open = workspaces.open
 	// The subscription precedes the first read of the workspaces, so a change
 	// in between raises a notice that the watcher reads later.
 	workspaceNotices := st.Changes().SubscribeAll(changes.Workspace)
@@ -443,7 +444,8 @@ func main() {
 	monitorPolls := &monitorPoller{Store: st, Dispatcher: d, Service: srv.Monitor, Config: workOrders.ConfigProvider, Open: workspaces.open}
 	gitHubFallback := newGitHubFallback(st, d, listWorkspaceIDs, monitorPolls, log.Printf)
 	webhookApplier := newGitHubWebhookApplier(st, d, monitorPolls.PushedRef, monitorPolls.ChecksCompleted, srv.FeedbackDeploymentReports(), gitHubFallback.WebhookDelivered, log.Printf)
-	gitHubFallback.Open, webhookApplier.Open = workspaces.open, workspaces.open
+	gitHubFallback.Accept = workspaces.accept
+	webhookApplier.Accept, webhookApplier.Open = workspaces.accept, workspaces.open
 	webhookApplier.Start(ctx)
 	srv.GitHubWebhooks = st
 	srv.GitHubWebhookApplier = webhookApplier

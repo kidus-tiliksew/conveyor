@@ -20,10 +20,12 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/dispatch"
+	"github.com/kidus-tiliksew/conveyor/internal/feedback"
 	"github.com/kidus-tiliksew/conveyor/internal/inprocess"
 	"github.com/kidus-tiliksew/conveyor/internal/planning"
 	"github.com/kidus-tiliksew/conveyor/internal/redact"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
+	"github.com/kidus-tiliksew/conveyor/internal/trigger/github"
 )
 
 // The route reach table names every mounted route. The two archive routes sit
@@ -1276,11 +1278,11 @@ func testArchiveRestoreConfig(t *testing.T) {
 // That read waits for the archive, which commits before it answers.
 type archiveAtCheck struct {
 	store.Backend
-	mu       sync.Mutex
-	left     int
-	archived bool
-	asked    chan struct{}
-	commit   chan struct{}
+	mu     sync.Mutex
+	left   int
+	state  store.WorkspaceRunState
+	asked  chan struct{}
+	commit chan struct{}
 }
 
 func newArchiveAtCheck(backend store.Backend) *archiveAtCheck {
@@ -1294,16 +1296,37 @@ func (a *archiveAtCheck) at(n int) {
 	a.left = n
 }
 
+// set archives or restores the workspace. A restore raises its count.
 func (a *archiveAtCheck) set(archived bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.archived = archived
+	if a.state.Archived && !archived {
+		a.state.Restores++
+	}
+	a.state.Archived = archived
 }
 
-func (a *archiveAtCheck) WorkspaceArchived(_ context.Context, id string) (bool, error) {
-	if id != "alpha" {
-		return false, nil
+func (a *archiveAtCheck) cycle() {
+	a.set(true)
+	a.set(false)
+}
+
+func (a *archiveAtCheck) WorkspaceArchived(ctx context.Context, id string) (bool, error) {
+	states, err := a.WorkspaceRunStates(ctx, id)
+	return states[id].Archived, err
+}
+
+func (a *archiveAtCheck) WorkspaceRunStates(_ context.Context, ids ...string) (map[string]store.WorkspaceRunState, error) {
+	states := map[string]store.WorkspaceRunState{}
+	for _, id := range ids {
+		if states[id] = (store.WorkspaceRunState{}); id == "alpha" {
+			states[id] = a.read()
+		}
 	}
+	return states, nil
+}
+
+func (a *archiveAtCheck) read() store.WorkspaceRunState {
 	a.mu.Lock()
 	a.left--
 	overtaken := a.left == 0
@@ -1314,18 +1337,18 @@ func (a *archiveAtCheck) WorkspaceArchived(_ context.Context, id string) (bool, 
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.archived, nil
+	return a.state
 }
 
-// overtake archives the workspace while the background work reads its state.
-func (a *archiveAtCheck) overtake(t *testing.T) {
+// overtake changes the workspace while the background work reads its state.
+func (a *archiveAtCheck) overtake(t *testing.T, change func()) {
 	t.Helper()
 	select {
 	case <-a.asked:
 	case <-time.After(10 * time.Second):
 		t.Fatal("the background work did not check the workspace")
 	}
-	a.set(true)
+	change()
 	a.commit <- struct{}{}
 }
 
@@ -1364,10 +1387,14 @@ func TestArchiveDetachedWork(t *testing.T) {
 		if live == 0 {
 			t.Fatal("the live signal made no GitHub call")
 		}
-		state.at(2) // The first read admits the job to the queue.
-		signal(1)
-		state.overtake(t)
-		h.settle()
+		// The first read admits the job to the queue. The second comes when a
+		// worker takes it, and a whole archive and restore can precede it.
+		for _, change := range []func(){state.cycle, func() { state.set(true) }} {
+			state.at(2)
+			signal(1)
+			state.overtake(t, change)
+			h.settle()
+		}
 		signal(2)
 		h.settle()
 		if got := h.forge.count(); got != live {
@@ -1387,6 +1414,7 @@ func TestArchiveDetachedWork(t *testing.T) {
 			t.Fatalf("after the restore %d GitHub calls, want more than %d", got, live)
 		}
 	})
+	t.Run("feedback requests", testArchiveFeedbackRequests)
 	t.Run("notifications", func(t *testing.T) {
 		h := newReadsHarness(t)
 		notifier, _ := hookNotifier(h.st)
@@ -1419,9 +1447,27 @@ func TestArchiveDetachedWork(t *testing.T) {
 			}
 			run(1, "while live", nil)
 			state.at(1)
-			run(0, "queued before the archive", func() { state.overtake(t) })
+			run(0, "queued before the archive", func() { state.overtake(t, func() { state.set(true) }) })
 			state.set(false)
 			run(1, "after the restore", nil)
+		}
+		// The router checks again before it routes, in the run that accepted
+		// the notification.
+		state := newArchiveAtCheck(h.st)
+		h.server.Workspaces = state
+		routed := make(chan bool, 1)
+		notifier.Open = func(ctx context.Context, id string) (bool, error) {
+			state.cycle()
+			open, err := store.WorkspaceOpen(ctx, state, id)
+			routed <- open
+			return open, err
+		}
+		if !h.server.dispatchReplyMessageNotification(reader, "alpha", reply, "crate") {
+			t.Fatal("the job did not start")
+		}
+		h.server.feedbackNotifier().wait()
+		if len(routed) != 1 || <-routed {
+			t.Fatal("a notification from before the archive is routed after the restore, or the router did not check")
 		}
 	})
 	t.Run("briefing", func(t *testing.T) {
@@ -1436,7 +1482,7 @@ func TestArchiveDetachedWork(t *testing.T) {
 			h.task(t, crate.ID)
 			before := h.server.crateBriefingJobsStarted.Load()
 			if during != nil {
-				state.at(1)
+				state.at(2) // The first read accepts the background work.
 			}
 			h.server.startCrateBriefingAfterJoin(editor, crate.ID)
 			h.requireJobsStarted(t, before+1)
@@ -1451,11 +1497,173 @@ func TestArchiveDetachedWork(t *testing.T) {
 		if calls != 1 {
 			t.Fatalf("model calls while live=%d, want 1", calls)
 		}
-		crateID := generate(func() { state.overtake(t) })
-		if _, stored := h.storedBriefingFor(t, crateID); stored || h.agent.callCount() != calls {
-			t.Fatalf("the queued briefing of the archived workspace: stored=%t model calls=%d, want none and %d", stored, h.agent.callCount(), calls)
+		for _, change := range []func(){state.cycle, func() { state.set(true) }} {
+			crateID := generate(func() { state.overtake(t, change) })
+			if _, stored := h.storedBriefingFor(t, crateID); stored || h.agent.callCount() != calls {
+				t.Fatalf("the queued briefing of the archived workspace: stored=%t model calls=%d, want none and %d", stored, h.agent.callCount(), calls)
+			}
 		}
 		state.set(false)
 		h.requireJoinBriefing(t, generate(nil))
 	})
+}
+
+// Each feedback request to GitHub asks the stored state first, also with the
+// installation token that the job already holds. An archive during one request
+// lets that one finish and starts no other, also when a restore follows before
+// the answer. The live control makes every request.
+func testArchiveFeedbackRequests(t *testing.T) {
+	commits := []string{readsCommit("a1a1a1a1a1a1"), readsCommit("b2b2b2b2b2b2"), readsCommit("c3c3c3c3c3c3")}
+	missing := feedback.Missing{
+		Branches:    []feedback.BranchRef{{Slug: "acme/app", Branch: "main"}, {Slug: "acme/app", Branch: "next"}},
+		Comparisons: []store.FeedbackComparisonKey{{Repository: "acme/app", Base: commits[0], Head: commits[1]}},
+	}
+	for _, c := range []struct {
+		name string
+		// start asks for the work. An empty run is a request in a live
+		// workspace, and a delivery carries the run that accepted it.
+		start func(h *tokenHarness, ctx context.Context) error
+		// inline work runs in the call itself, as a delivery does.
+		inline bool
+		// held is the request during which the workspace changes, and live the
+		// fewest requests of a live workspace.
+		held, live int
+	}{
+		{"versions of a signal", func(h *tokenHarness, _ context.Context) error {
+			h.server.enqueueFeedbackSignal("alpha", store.FeedbackSignal{EnvironmentID: h.environment.ID, ArrivedAt: h.clock(),
+				Services: []store.FeedbackSignalService{{Name: "app", Repository: "app", Versions: []store.FeedbackSignalVersion{{Commit: commits[0]}, {Commit: commits[1]}}}}})
+			return nil
+		}, false, 1, 2},
+		{"branches", func(h *tokenHarness, _ context.Context) error {
+			h.server.requestFeedbackAnswers("alpha", missing)
+			return nil
+		}, false, 1, 3},
+		{"the comparison after the branches", func(h *tokenHarness, _ context.Context) error {
+			h.server.requestFeedbackAnswers("alpha", missing)
+			return nil
+		}, false, 2, 3},
+		{"tracked branch of a deployment", func(h *tokenHarness, ctx context.Context) error {
+			return h.server.FeedbackDeploymentReports()(ctx, "acme/app", github.DeploymentStatus{State: "success", Environment: "staging", Commit: commits[0], ReportedAt: h.clock()})
+		}, true, 1, 3},
+		{"the job after a recorded deployment", func(h *tokenHarness, ctx context.Context) error {
+			return h.server.FeedbackDeploymentReports()(ctx, "acme/app", github.DeploymentStatus{State: "success", Environment: "staging", Commit: commits[0], ReportedAt: h.clock()})
+		}, true, 2, 3},
+	} {
+		for _, change := range []string{"live", "archive", "archive and restore"} {
+			t.Run(c.name+"/"+change, func(t *testing.T) {
+				h := newTokenHarness(t, commits...)
+				state := newArchiveAtCheck(h.st)
+				h.server.Workspaces = state
+				h.forge.setBranch("acme/app", "main", commits[2])
+				h.forge.setBranch("acme/app", "next", commits[2])
+				if _, err := h.st.CreateEnvironment(h.ctx, store.EnvironmentInput{Name: "Staging", GitHubEnvironments: []string{"staging"}, TrackedBranches: map[string]string{"app": "main"}}); err != nil {
+					t.Fatal(err)
+				}
+				run, open, err := store.AcceptWorkspaceRun(h.ctx, state, "alpha")
+				if err != nil || !open {
+					t.Fatalf("open=%t err=%v", open, err)
+				}
+				release := h.forge.hold(t)
+				ended := make(chan error, 1)
+				go func() { ended <- c.start(h, store.WithWorkspaceRun(h.ctx, run)) }()
+				entered := func() {
+					t.Helper()
+					select {
+					case <-h.forge.entered:
+					case <-time.After(10 * time.Second):
+						t.Fatal("the work sends no request")
+					}
+				}
+				entered()
+				for range c.held - 1 {
+					// The next request waits at a gate of its own.
+					next := h.forge.hold(t)
+					release()
+					entered()
+					release = next
+				}
+				switch change {
+				case "archive":
+					state.set(true)
+				case "archive and restore":
+					state.cycle()
+				}
+				release()
+				err = <-ended
+				h.settle()
+				calls := h.forge.count()
+				if change == "live" {
+					if err != nil || calls < c.live || h.provider.count() != 1 {
+						t.Fatalf("err=%v requests=%d tokens=%d, want at least %d requests with one token", err, calls, h.provider.count(), c.live)
+					}
+					return
+				}
+				if calls != c.held {
+					t.Fatalf("%d requests, want %d: another one started after the archive", calls, c.held)
+				}
+				if refused := err != nil; refused != (c.inline && c.held == 1) {
+					t.Fatalf("err=%v, want one only from a delivery that did not finish its check", err)
+				}
+			})
+		}
+	}
+
+	// The token is a request of its own, so an archive during it stops the read
+	// that wanted it.
+	for _, change := range []string{"live", "archive", "archive and restore"} {
+		h := newTokenHarness(t, commits...)
+		state := newArchiveAtCheck(h.st)
+		h.server.Workspaces = state
+		forgeFor := h.server.feedbackForgeFor
+		h.server.feedbackForgeFor = func(token, identity string) feedback.Forge {
+			switch change {
+			case "archive":
+				state.set(true)
+			case "archive and restore":
+				state.cycle()
+			}
+			return forgeFor(token, identity)
+		}
+		h.server.requestFeedbackAnswers("alpha", missing)
+		h.settle()
+		if calls := h.forge.count(); h.provider.count() != 1 || calls != 0 != (change == "live") {
+			t.Fatalf("%s during the token request: tokens=%d requests=%d", change, h.provider.count(), calls)
+		}
+	}
+
+	// An unreadable state sends nothing. The work stays eligible, so the same
+	// request runs once the state is readable.
+	h := newTokenHarness(t, commits...)
+	failing := &unreadableArchive{archiveAtCheck: newArchiveAtCheck(h.st)}
+	h.server.Workspaces = failing
+	failing.after.Store(2) // One read queues the job, and one starts it.
+	h.server.requestFeedbackAnswers("alpha", missing)
+	h.settle()
+	if calls := h.forge.count(); calls != 0 || h.provider.count() != 0 {
+		t.Fatalf("unreadable state: requests=%d tokens=%d, want none", calls, h.provider.count())
+	}
+	failing.after.Store(1 << 30)
+	h.server.requestFeedbackAnswers("alpha", missing)
+	h.settle()
+	if h.forge.count() == 0 {
+		t.Fatal("the answers are not asked for again once the state is readable")
+	}
+}
+
+// unreadableArchive fails each state read after the given number of them.
+type unreadableArchive struct {
+	*archiveAtCheck
+	after atomic.Int64
+}
+
+func (u *unreadableArchive) WorkspaceArchived(ctx context.Context, id string) (bool, error) {
+	states, err := u.WorkspaceRunStates(ctx, id)
+	return states[id].Archived, err
+}
+
+func (u *unreadableArchive) WorkspaceRunStates(ctx context.Context, ids ...string) (map[string]store.WorkspaceRunState, error) {
+	if u.after.Add(-1) < 0 {
+		return nil, errors.New("state unavailable")
+	}
+	return u.archiveAtCheck.WorkspaceRunStates(ctx, ids...)
 }

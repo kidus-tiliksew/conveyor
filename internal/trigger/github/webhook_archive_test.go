@@ -6,36 +6,74 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"testing"
 	"time"
 )
 
-// The three stored states of a workspace that a delivery can read.
-const (
-	webhookLive int32 = iota
-	webhookArchived
-	webhookUnreadable
-)
+// webhookState is the stored state of the workspace "demo". Every other one is
+// live.
+type webhookState struct {
+	mu         sync.Mutex
+	archived   bool
+	restores   int
+	unreadable bool
+}
 
-func webhookState(state *atomic.Int32) func(context.Context, string) (bool, error) {
-	return func(_ context.Context, workspace string) (bool, error) {
-		if workspace != "demo" {
-			return true, nil
-		}
-		switch state.Load() {
-		case webhookLive:
-			return true, nil
-		case webhookArchived:
-			return false, nil
-		}
-		return false, errors.New("state unavailable")
+type webhookRunKey struct{}
+
+func (s *webhookState) archive() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.archived = true
+}
+
+func (s *webhookState) restore() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.archived = false
+	s.restores++
+}
+
+func (s *webhookState) none() {}
+
+func (s *webhookState) unread(on bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.unreadable = on
+}
+
+func (s *webhookState) read(workspace string) (restores int, open bool, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch {
+	case workspace != "demo":
+		return 0, true, nil
+	case s.unreadable:
+		return s.restores, false, errors.New("state unavailable")
 	}
+	return s.restores, !s.archived, nil
+}
+
+func (s *webhookState) accept(ctx context.Context, workspace string) (context.Context, bool, error) {
+	restores, open, err := s.read(workspace)
+	return context.WithValue(ctx, webhookRunKey{}, restores), open, err
+}
+
+func (s *webhookState) open(ctx context.Context, workspace string) (bool, error) {
+	restores, open, err := s.read(workspace)
+	return open && ctx.Value(webhookRunKey{}) == restores, err
+}
+
+func (f *applierFixture) archives(state *webhookState) {
+	f.applier.Accept, f.applier.Open = state.accept, state.open
 }
 
 // A delivery that was accepted before an archive reaches no handler after it:
-// not when it waited for a free slot, and not when it waited for its retry. It
-// stays recorded. A delivery of another workspace still applies.
+// not when it waited for a free slot, not when it waited for its retry, and not
+// after a restore that came before the wait ended. It stays recorded. A
+// delivery of another workspace still applies, and so does a new submission of
+// the same delivery after the restore.
 func TestArchivePendingWebhook(t *testing.T) {
 	bodies := map[string]string{
 		"pull_request":      `{"action":"closed","pull_request":{"number":7,"merged":true,"merge_commit_sha":"m","head":{"ref":"branch","sha":"h"},"base":{"ref":"main"}},"repository":{"full_name":"acme/app"}}`,
@@ -46,10 +84,10 @@ func TestArchivePendingWebhook(t *testing.T) {
 	}
 	for event, body := range bodies {
 		t.Run(event, func(t *testing.T) {
-			var state atomic.Int32
+			var state webhookState
 			f := newApplierFixture(nil)
 			f.applier.MaxConcurrent = 1
-			f.applier.Open = webhookState(&state)
+			f.archives(&state)
 			delivery := WebhookDelivery{Workspace: "demo", ID: "kept", Event: event, Body: []byte(body)}
 
 			// The control: the same delivery reaches its handler while live.
@@ -62,7 +100,7 @@ func TestArchivePendingWebhook(t *testing.T) {
 			// The only slot is taken, so the next delivery waits for it.
 			f.applier.slots <- struct{}{}
 			f.applier.Submit(delivery)
-			state.Store(webhookArchived)
+			state.archive()
 			f.applier.Submit(delivery)
 			<-f.applier.slots
 			f.applier.Wait()
@@ -77,36 +115,62 @@ func TestArchivePendingWebhook(t *testing.T) {
 			other.Workspace = "other"
 			f.applier.Submit(other)
 			f.applier.Wait()
-			state.Store(webhookLive)
+			state.restore()
 			f.applier.Submit(delivery)
 			f.applier.Wait()
 			if len(f.recorder.calls) != 3 {
 				t.Fatalf("calls=%v, want one more from the other workspace and one after the restore", f.recorder.calls)
 			}
+
+			// The whole archive and restore pass while the delivery waits.
+			f.applier.slots <- struct{}{}
+			f.applier.Submit(delivery)
+			state.archive()
+			state.restore()
+			<-f.applier.slots
+			f.applier.Wait()
+			if len(f.recorder.calls) != 3 || len(f.forgotten) != 0 || len(f.sleeps) != 0 || len(f.lines) != 0 {
+				t.Fatalf("a %s delivery from before the archive reached its handler after the restore: calls=%v forgotten=%v sleeps=%v lines=%v", event, f.recorder.calls, f.forgotten, f.sleeps, f.lines)
+			}
+			f.applier.Submit(delivery)
+			f.applier.Wait()
+			if len(f.recorder.calls) != 4 {
+				t.Fatalf("calls=%v, want the delivery that came again after the restore", f.recorder.calls)
+			}
 		})
 	}
 
 	t.Run("retry", func(t *testing.T) {
-		var state atomic.Int32
-		f := newApplierFixture(nil)
-		f.applier.Open = webhookState(&state)
-		f.recorder.err = []error{errors.New("first attempt"), nil}
-		f.applier.Sleep = func(context.Context, time.Duration) error {
-			state.Store(webhookArchived)
-			return nil
-		}
-		f.applier.Submit(pushDelivery)
-		f.applier.Wait()
-		if len(f.recorder.calls) != 1 || len(f.forgotten) != 0 || len(f.lines) != 0 {
-			t.Fatalf("calls=%v forgotten=%v lines=%v, want the one attempt from before the archive", f.recorder.calls, f.forgotten, f.lines)
+		for name, during := range map[string]func(*webhookState){
+			"live":                (*webhookState).none,
+			"archive":             (*webhookState).archive,
+			"archive and restore": func(state *webhookState) { state.archive(); state.restore() },
+		} {
+			var state webhookState
+			f := newApplierFixture(nil)
+			f.archives(&state)
+			f.recorder.err = []error{errors.New("first attempt"), nil}
+			f.applier.Sleep = func(context.Context, time.Duration) error {
+				during(&state)
+				return nil
+			}
+			f.applier.Submit(pushDelivery)
+			f.applier.Wait()
+			want := 1
+			if name == "live" {
+				want = 2
+			}
+			if len(f.recorder.calls) != want || len(f.forgotten) != 0 || len(f.lines) != 0 {
+				t.Fatalf("%s during the wait: calls=%v forgotten=%v lines=%v, want %d attempts", name, f.recorder.calls, f.forgotten, f.lines, want)
+			}
 		}
 	})
 
 	t.Run("unreadable state", func(t *testing.T) {
-		var state atomic.Int32
-		state.Store(webhookUnreadable)
+		var state webhookState
+		state.unread(true)
 		f := newApplierFixture(nil)
-		f.applier.Open = webhookState(&state)
+		f.archives(&state)
 		f.applier.Submit(pushDelivery)
 		f.applier.Wait()
 		if len(f.recorder.calls) != 0 || len(f.sleeps) != 2 || !slices.Equal(f.forgotten, []string{"demo/delivery-7"}) {
@@ -117,10 +181,9 @@ func TestArchivePendingWebhook(t *testing.T) {
 		}
 		// The state becomes readable before the last attempt.
 		g := newApplierFixture(nil)
-		state.Store(webhookUnreadable)
-		g.applier.Open = webhookState(&state)
+		g.archives(&state)
 		g.applier.Sleep = func(context.Context, time.Duration) error {
-			state.Store(webhookLive)
+			state.unread(false)
 			return nil
 		}
 		g.applier.Submit(pushDelivery)

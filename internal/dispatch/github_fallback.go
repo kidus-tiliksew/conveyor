@@ -52,10 +52,11 @@ type GitHubFallback struct {
 	// Now and Timer drive time; nil uses the wall clock. Tests inject both.
 	Now   func() time.Time
 	Timer func(time.Duration) (<-chan time.Time, func())
-	// Open reads whether the workspace may do background work now. The first
-	// evaluation and each fire ask it before they read GitHub. Nil means that
-	// every workspace may.
-	Open func(ctx context.Context, workspace string) (bool, error)
+	// Accept reads whether the workspace may do background work now and returns
+	// the context that ties the work to its present run. The first evaluation
+	// and each fire ask it before they read GitHub, and their later calls check
+	// the returned context. Nil means that every workspace may.
+	Accept func(ctx context.Context, workspace string) (context.Context, bool, error)
 	// Logf writes error-level lines; nil uses log.Printf.
 	Logf func(string, ...any)
 	// Stepped, when set, is called after the goroutine of a workspace
@@ -262,12 +263,14 @@ func (f *GitHubFallback) run(ctx context.Context, workspace string, worker *fall
 // task, so the first fire comes one minute later.
 func (f *GitHubFallback) begin(ctx context.Context, workspace string, st *fallbackState) {
 	now := f.now()
-	if open, err := f.open(ctx, workspace); err != nil {
+	ctx, open, err := f.accept(ctx, workspace)
+	if err != nil {
 		// The first fire asks again and reads what this one could not.
 		st.waiting, st.lastRead, st.lastFire = true, now, now
 		f.schedule(st, now)
 		return
-	} else if !open {
+	}
+	if !open {
 		return
 	}
 	if status, ok := f.webhookStatus(ctx, workspace); ok && status.HasWebhookDelivery() {
@@ -430,10 +433,12 @@ func (f *GitHubFallback) fire(ctx context.Context, workspace string, st *fallbac
 		st.stop()
 		st.stop = nil
 	}
-	if open, err := f.open(ctx, workspace); err != nil {
+	ctx, open, err := f.accept(ctx, workspace)
+	if err != nil {
 		f.arm(st, now, now.Add(GitHubFallbackInterval))
 		return
-	} else if !open {
+	}
+	if !open {
 		// No timer runs for an archived workspace. The restore starts a new
 		// goroutine from the stored times.
 		return
@@ -641,17 +646,18 @@ func (f *GitHubFallback) webhookStatus(ctx context.Context, workspace string) (c
 	return status, true
 }
 
-// open reports whether the workspace may do background work now. A failed read
-// writes one error line and is returned, so the caller asks again later.
-func (f *GitHubFallback) open(ctx context.Context, workspace string) (bool, error) {
-	if f.Open == nil {
-		return true, nil
+// accept reports whether the workspace may do background work now and ties the
+// work under the returned context to its run. A failed read writes one error
+// line and is returned, so the caller asks again later.
+func (f *GitHubFallback) accept(ctx context.Context, workspace string) (context.Context, bool, error) {
+	if f.Accept == nil {
+		return ctx, true, nil
 	}
-	open, err := f.Open(ctx, workspace)
+	accepted, open, err := f.Accept(ctx, workspace)
 	if err != nil && ctx.Err() == nil {
 		f.logf(`level=error msg="timed GitHub check failed" workspace=%s step=workspace_state err=%v`, workspace, err)
 	}
-	return open, err
+	return accepted, open, err
 }
 
 func (f *GitHubFallback) monitor(ctx context.Context, workspace string) (bool, time.Duration, error) {

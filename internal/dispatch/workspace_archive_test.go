@@ -26,27 +26,69 @@ import (
 
 // archiveStates is the stored archive state that the code under test reads.
 type archiveStates struct {
-	mu       sync.Mutex
-	archived map[string]bool
-	errs     map[string]error
-	asked    chan string
+	mu     sync.Mutex
+	stored map[string]store.WorkspaceRunState
+	errs   map[string]error
+	asked  chan string
+	// statement, when set, runs before each read, with the workspaces that the
+	// read names. An archive that it makes commits before the read's snapshot.
+	statement func(ids []string)
 }
 
 func newArchiveStates() *archiveStates {
-	return &archiveStates{archived: map[string]bool{}, errs: map[string]error{}, asked: make(chan string, 1024)}
+	return &archiveStates{stored: map[string]store.WorkspaceRunState{}, errs: map[string]error{}, asked: make(chan string, 1024)}
 }
 
+// set archives or restores the workspace. A restore raises its count.
 func (a *archiveStates) set(workspace string, archived bool, err error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.archived[workspace], a.errs[workspace] = archived, err
+	state := a.stored[workspace]
+	if state.Archived && !archived {
+		state.Restores++
+	}
+	state.Archived = archived
+	a.stored[workspace], a.errs[workspace] = state, err
 }
 
-func (a *archiveStates) open(_ context.Context, workspace string) (bool, error) {
+func (a *archiveStates) cycle(workspace string) {
+	a.set(workspace, true, nil)
+	a.set(workspace, false, nil)
+}
+
+func (a *archiveStates) WorkspaceRunStates(_ context.Context, ids ...string) (map[string]store.WorkspaceRunState, error) {
+	if a.statement != nil {
+		a.statement(ids)
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.asked <- workspace
-	return !a.archived[workspace], a.errs[workspace]
+	states := map[string]store.WorkspaceRunState{}
+	for _, id := range ids {
+		a.asked <- id
+		if a.errs[id] != nil {
+			return nil, a.errs[id]
+		}
+		states[id] = a.stored[id]
+	}
+	return states, nil
+}
+
+func (a *archiveStates) WorkspaceArchived(ctx context.Context, workspace string) (bool, error) {
+	states, err := a.WorkspaceRunStates(ctx, workspace)
+	return states[workspace].Archived, err
+}
+
+func (a *archiveStates) open(ctx context.Context, workspace string) (bool, error) {
+	return store.WorkspaceOpen(ctx, a, workspace)
+}
+
+func (a *archiveStates) accept(ctx context.Context, workspace string) (context.Context, bool, error) {
+	run, open, err := store.AcceptWorkspaceRun(ctx, a, workspace)
+	return store.WithWorkspaceRun(ctx, run), open, err
+}
+
+func (a *archiveStates) archivedOf(ctx context.Context, ids ...string) (string, error) {
+	return store.ArchivedWorkspaceOf(ctx, a, ids...)
 }
 
 const archiveLimit = 10 * time.Second
@@ -220,7 +262,7 @@ func TestArchiveFallbackCycles(t *testing.T) {
 		}
 	}
 	states := newArchiveStates()
-	f.fallback.Open = states.open
+	f.fallback.Accept = states.accept
 	f.deliveredAt(f.start.Add(-time.Hour))
 	f.approveTask("approved", false, f.start.Add(-2*time.Hour), f.start)
 	timers := func() (active int) {
@@ -351,7 +393,7 @@ func TestArchiveEmail(t *testing.T) {
 	}
 	prepare := func() *attempt {
 		a := &attempt{sender: &fakeSender{}, logs: &logCapture{}, states: newArchiveStates()}
-		a.d = &Dispatcher{MailSender: a.sender, emailLogf: a.logs.logf, WorkspaceOpen: a.states.open}
+		a.d = &Dispatcher{MailSender: a.sender, emailLogf: a.logs.logf, WorkspaceOpen: a.states.open, ArchivedWorkspaceOf: a.states.archivedOf}
 		return a
 	}
 	work := func(t *testing.T, a *attempt, args queue.EmailSendArgs) error {
@@ -419,6 +461,54 @@ func TestArchiveEmail(t *testing.T) {
 		if err := work(t, a, immediate); err != nil || len(a.sender.sent()) != 1 {
 			t.Fatalf("next attempt: err=%v sends=%d, want one send", err, len(a.sender.sent()))
 		}
+		// The state of a workspace that is only shown decides in the same way.
+		a.states.set("hidden", false, errors.New(secretProvider))
+		if err := work(t, a, mixed); !errors.Is(err, errWorkspaceStateRead) || len(a.sender.sent()) != 1 || len(a.logs.all()) != 0 {
+			t.Fatalf("shown workspace: err=%v sends=%d lines=%v, want the retry error and no send", err, len(a.sender.sent()), a.logs.all())
+		}
+	})
+	// One read answers for every workspace that the email shows. With a read
+	// for each of them, the archive of one can commit after its own read and
+	// before the next, and the email still leaves.
+	t.Run("one read", func(t *testing.T) {
+		three := emailArgs()
+		three.RecipientUserID, three.RecipientWorkspaceIDs = secretRecipient, []string{"first", "second"}
+		// at is the read before which the workspace "first" is archived.
+		for at, want := range map[int]struct{ sends, lines int }{1: {0, 1}, 2: {1, 0}} {
+			a := prepare()
+			reading, proceed := make(chan []string), make(chan struct{})
+			reads := 0
+			a.states.statement = func(ids []string) {
+				if reads++; reads == at {
+					reading <- ids
+					<-proceed
+				}
+			}
+			done := make(chan error, 1)
+			go func() { done <- work(t, a, three) }()
+			var err error
+			select {
+			case <-reading:
+				a.states.set("first", true, nil)
+				proceed <- struct{}{}
+				err = arrives(t, "the end of the job", done)
+			case err = <-done:
+			case <-time.After(archiveLimit):
+				t.Fatal("the job neither reads nor ends")
+			}
+			if err != nil {
+				t.Fatalf("archive before read %d: err=%v, want the job complete", at, err)
+			}
+			archived := a.states.stored["first"].Archived
+			if sends := len(a.sender.sent()); archived && sends != 0 {
+				t.Fatalf("archive before read %d: an email that shows the archived workspace left", at)
+			} else if sends != want.sends || len(a.logs.all()) != want.lines {
+				t.Fatalf("archive before read %d: sends=%d lines=%v, want %d and %d", at, sends, a.logs.all(), want.sends, want.lines)
+			}
+			if reads != 1 || len(a.states.asked) != 3 {
+				t.Fatalf("%d reads of %d workspaces before the send, want one read of all three", reads, len(a.states.asked))
+			}
+		}
 	})
 	t.Run("restore", func(t *testing.T) {
 		a := prepare()
@@ -462,4 +552,123 @@ func TestArchiveEmail(t *testing.T) {
 			t.Fatalf("after the restore %d attempts and %d sends, want one of each", got.Attempt, len(a.sender.sent()))
 		}
 	})
+}
+
+// The issue intake asks the stored state before each GitHub request and before
+// it takes in each issue, although one token serves the whole pass. An archive
+// ends the pass there, also when a restore follows at once.
+func TestArchiveIssuePass(t *testing.T) {
+	repos := []config.Repo{{Name: "alias-star", GitHub: "acme/star"}, {Name: "alias-rocket", GitHub: "acme/rocket"}}
+	star, rocket := "github:acme/star#3", "github:acme/rocket#1"
+	token, listed := []string{appAccessMint}, []string{appAccessMint, appAccessList}
+	starRead := append(slices.Clone(listed), intakeStarIssues)
+	bothRead := append(slices.Clone(starRead), intakeRocketIssues)
+	// The entry at n is what the pass did before its check n+1.
+	stops := []struct {
+		before          string
+		requests, tasks []string
+	}{
+		{"the token", nil, nil},
+		{"the repository list", token, nil},
+		{"the issues of the first repository", listed, nil},
+		{"its issue", starRead, nil},
+		{"the second repository", starRead, []string{star}},
+		{"the issues of the second repository", starRead, []string{star}},
+		{"its issue", bothRead, []string{star}},
+		{"nothing", bothRead, []string{rocket, star}},
+	}
+	for _, restored := range []bool{false, true} {
+		for at, want := range stops {
+			f := newIntakeAccess(t, repos...)
+			states := newArchiveStates()
+			f.d.WorkspaceOpen = states.open
+			ctx, open, err := states.accept(WithBackgroundWork(f.ctx), "acme-space")
+			if err != nil || !open {
+				t.Fatalf("the pass is not accepted: open=%t err=%v", open, err)
+			}
+			checks := 0
+			states.statement = func([]string) {
+				if checks++; checks == at+1 {
+					states.set("acme-space", true, nil)
+					if restored {
+						states.set("acme-space", false, nil)
+					}
+				}
+			}
+			f.d.PollOnce(ctx)
+			if requests, tasks := f.take(), f.sources(t); !slices.Equal(requests, want.requests) || !slices.Equal(tasks, want.tasks) || len(f.moved) != len(want.tasks) {
+				t.Fatalf("archive before %s, restored=%t: requests=%q tasks=%q moved=%q, want %q and %q", want.before, restored, requests, tasks, f.moved, want.requests, want.tasks)
+			}
+		}
+	}
+
+	// The label move is a GitHub act of its own, for a poll and for a delivery.
+	// An unreadable state refuses it too, and other work is not asked.
+	g, d, ctx := newAppAccess(t, store.NewMemory(), "acme-space", repos...)
+	states := newArchiveStates()
+	d.WorkspaceOpen = states.open
+	forge := func(ctx context.Context) context.Context {
+		return githubtrigger.WithCredential(ctx, appAccessToken, "test")
+	}
+	accepted, _, _ := states.accept(WithBackgroundWork(ctx), "acme-space")
+	if err := d.MarkIssueDispatched(forge(accepted), "acme/star", 3, "task"); err != nil || len(g.take()) == 0 {
+		t.Fatalf("live: err=%v, want the labels moved", err)
+	}
+	states.set("acme-space", false, errors.New("state unavailable"))
+	if err := d.MarkIssueDispatched(forge(accepted), "acme/star", 3, "task"); !errors.Is(err, errWorkspaceStateRead) || len(g.take()) != 0 {
+		t.Fatalf("unreadable: err=%v, want the read error and no request", err)
+	}
+	states.cycle("acme-space")
+	if err := d.MarkIssueDispatched(forge(accepted), "acme/star", 3, "task"); !errors.Is(err, errWorkspaceStopped) || len(g.take()) != 0 {
+		t.Fatalf("after an archive and a restore: err=%v, want errWorkspaceStopped and no request", err)
+	}
+	states.set("acme-space", true, nil)
+	if err := d.MarkIssueDispatched(forge(ctx), "acme/star", 3, "task"); err != nil || len(g.take()) == 0 {
+		t.Fatalf("a job that already runs: err=%v, want the labels moved", err)
+	}
+}
+
+// One fire makes several GitHub calls. Those after an archive are refused, also
+// when the restore came before them, and the next fire works again.
+func TestArchiveFallbackCalls(t *testing.T) {
+	f := newFallbackFixture(t)
+	states := newArchiveStates()
+	f.fallback.Accept = states.accept
+	f.monitor.Store(true)
+	f.approveTask("approved", false, f.start, f.start)
+	var during func()
+	f.fallback.Dispatcher.ViewPullRequest = func(context.Context, string, string) (githubtrigger.PullRequest, error) {
+		if during != nil {
+			during()
+		}
+		return githubtrigger.PullRequest{}, githubtrigger.ErrPullRequestNotFound
+	}
+	polls := make(chan bool, 16)
+	f.fallback.PollMonitor = func(ctx context.Context, workspace string) error {
+		open, err := states.open(ctx, workspace)
+		polls <- open
+		return err
+	}
+	f.fallback.Manage(f.ctx)
+	f.fallback.Add("test")
+	f.await("start")
+	if !arrives(t, "the first monitor poll", polls) {
+		t.Fatal("the first monitor poll is refused in a live workspace")
+	}
+	for _, c := range []struct {
+		name   string
+		during func()
+		want   bool
+	}{
+		{"live", nil, true},
+		{"archive and restore during the pull request read", func() { states.cycle("test") }, false},
+		{"the fire after the restore", nil, true},
+	} {
+		during = c.during
+		f.clock.Advance(GitHubFallbackInterval)
+		f.await("fire")
+		if got := arrives(t, c.name+": the monitor poll", polls); got != c.want {
+			t.Fatalf("%s: the monitor poll may ask GitHub=%t, want %t", c.name, got, c.want)
+		}
+	}
 }

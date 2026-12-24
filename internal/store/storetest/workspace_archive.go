@@ -51,6 +51,7 @@ func runWorkspaceArchive(t *testing.T, factory Factory) {
 		{"Preview", runArchivePreview},
 		{"Names", runArchiveNames},
 		{"RunStates", runArchiveRunStates},
+		{"Runs", runArchiveRuns},
 		{"Validate", runArchiveValidate},
 		{"Bootstrap", runArchiveBootstrap},
 	} {
@@ -1364,6 +1365,16 @@ func runArchiveRunStates(t *testing.T, f archiveFixture) {
 	f.restore(t)
 	require("after the second cycle", store.WorkspaceRunState{Restores: 2})
 
+	// A read of named workspaces holds those and no other, in the same terms.
+	named, err := f.Backend.WorkspaceRunStates(f.ctx, f.live, f.Workspace+"-unknown", f.live)
+	if err != nil || !reflect.DeepEqual(named, map[string]store.WorkspaceRunState{f.live: {}}) {
+		t.Fatalf("the state of one live workspace and one unknown one = %+v err=%v, want only the live one", named, err)
+	}
+	named, err = f.Backend.WorkspaceRunStates(f.ctx, f.Workspace, f.live)
+	if err != nil || !reflect.DeepEqual(named, map[string]store.WorkspaceRunState{f.live: {}, f.Workspace: {Restores: 2}}) {
+		t.Fatalf("the states of both workspaces = %+v err=%v", named, err)
+	}
+
 	cancelled, cancel := context.WithCancel(f.ctx)
 	cancel()
 	if f.Backend.IsDurable() {
@@ -1459,5 +1470,68 @@ func runArchiveBootstrap(t *testing.T, f archiveFixture) {
 	}
 	if archived, err := f.Backend.WorkspaceArchived(f.ctx, f.Workspace); err != nil || !archived {
 		t.Fatalf("after the start archived=%t err=%v, want archived", archived, err)
+	}
+}
+
+// runArchiveRuns proves what ties waiting work to the run that accepted it. The
+// work may act only in that run, so an archive ends it and a restore does not
+// bring it back. Guessed work whose count differs proves nothing.
+func runArchiveRuns(t *testing.T, f archiveFixture) {
+	accept := func(phase string, want bool) store.WorkspaceRun {
+		t.Helper()
+		run, open, err := store.AcceptWorkspaceRun(f.ctx, f.Backend, f.Workspace)
+		if err != nil || open != want {
+			t.Fatalf("%s: accepted=%t err=%v, want %t", phase, open, err, want)
+		}
+		return run
+	}
+	may := func(phase string, run store.WorkspaceRun, want bool, wantErr error) {
+		t.Helper()
+		open, err := store.WorkspaceOpen(store.WithWorkspaceRun(f.ctx, run), f.Backend, run.ID)
+		if open != want || !errors.Is(err, wantErr) {
+			t.Fatalf("%s: work of run %+v may act=%t err=%v, want %t and %v", phase, run, open, err, want, wantErr)
+		}
+	}
+	plain := func(phase string, want bool) {
+		t.Helper()
+		if open, err := store.WorkspaceOpen(f.ctx, f.Backend, f.Workspace); err != nil || open != want {
+			t.Fatalf("%s: work without a run may act=%t err=%v, want %t", phase, open, err, want)
+		}
+	}
+	first := accept("before the archive", true)
+	guessed := first
+	guessed.Guessed = true
+	may("before the archive", first, true, nil)
+	may("before the archive", guessed, true, nil)
+	plain("before the archive", true)
+	f.archive(t)
+	accept("during the archive", false)
+	may("during the archive", first, false, nil)
+	may("during the archive", guessed, false, nil)
+	plain("during the archive", false)
+	f.restore(t)
+	second := accept("after the restore", true)
+	may("after the restore", first, false, nil)
+	may("after the restore", guessed, false, store.ErrWorkspaceRunUnknown)
+	may("after the restore", second, true, nil)
+	plain("after the restore", true)
+
+	other := store.WorkspaceRun{ID: f.live, Restores: 9}
+	if open, err := store.WorkspaceOpen(store.WithWorkspaceRun(f.ctx, other), f.Backend, f.Workspace); err != nil || !open {
+		t.Fatalf("the run of another workspace decides: open=%t err=%v", open, err)
+	}
+	unknown := f.Workspace + "-unknown"
+	if _, _, err := store.AcceptWorkspaceRun(f.ctx, f.Backend, unknown); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("accepting for an unknown workspace: err=%v, want ErrNotFound", err)
+	}
+	if name, err := store.ArchivedWorkspaceOf(f.ctx, f.Backend, f.live, f.Workspace); err != nil || name != "" {
+		t.Fatalf("archived workspace of two live ones = %q err=%v", name, err)
+	}
+	if _, err := store.ArchivedWorkspaceOf(f.ctx, f.Backend, f.live, unknown); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("with an unknown workspace: err=%v, want ErrNotFound", err)
+	}
+	f.archive(t)
+	if name, err := store.ArchivedWorkspaceOf(f.ctx, f.Backend, f.live, f.Workspace); err != nil || name != f.Workspace {
+		t.Fatalf("archived workspace = %q err=%v, want %s", name, err, f.Workspace)
 	}
 }

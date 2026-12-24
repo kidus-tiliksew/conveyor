@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
@@ -28,7 +30,8 @@ type monitorPoller struct {
 	// Config reads the workspace bound to the context.
 	Config func(context.Context) (*config.Config, error)
 	// Open reads whether the workspace may do background work now. A poll asks
-	// it before each repository. Nil means that every workspace may.
+	// it before each repository and before each GitHub request, a retry
+	// included. Nil means that every workspace may.
 	Open func(ctx context.Context, workspace string) (bool, error)
 	// Runner resolves the workspace App's REST runner for a repository;
 	// nil uses the workspace App installation identity.
@@ -130,7 +133,9 @@ func monitoredBase(repository config.Repo) string {
 
 // pollRepository is one poll of one monitored repository, as the removed
 // five-second loop ran it. A timed poll stops at a rate-limited answer
-// instead of retrying it; a push delivery's poll keeps the bounded retries.
+// instead of retrying it; a push delivery's poll keeps the bounded retries. A
+// workspace that stops during the poll ends it before the next GitHub request,
+// with no error, because no retry is wanted.
 func (p *monitorPoller) pollRepository(workspaceCtx context.Context, workspaceID string, current *config.Config, repositoryName string, timed bool) error {
 	if p.Open != nil {
 		if open, err := p.Open(workspaceCtx, workspaceID); err != nil || !open {
@@ -158,6 +163,24 @@ func (p *monitorPoller) pollRepository(workspaceCtx context.Context, workspaceID
 		// applier).
 		_ = p.Service.Store.RecordMonitorFailure(workspaceCtx, repositoryName, string(githubtrigger.ErrorCategory(tokenErr)), tokenErr.Error(), time.Now().Add(current.Monitor.PollInterval))
 		return fmt.Errorf("resolve GitHub runner for %s: %w", repository.GitHub, tokenErr)
+	}
+	workspaceCtx, stop := context.WithCancel(workspaceCtx)
+	defer stop()
+	var stopped atomic.Bool
+	if p.Open != nil {
+		request := runGitHub
+		runGitHub = func(ctx context.Context, args ...string) ([]byte, error) {
+			open, err := p.Open(ctx, workspaceID)
+			if err != nil {
+				return nil, errMonitorStateRead
+			}
+			if !open {
+				stopped.Store(true)
+				stop()
+				return nil, context.Canceled
+			}
+			return request(ctx, args...)
+		}
 	}
 	source := monitor.GitHubSource{
 		WorkspaceID: workspaceID, Repository: repositoryName, GitHubSlug: repository.GitHub, Base: monitoredBase(repository), Run: runGitHub,
@@ -198,5 +221,12 @@ func (p *monitorPoller) pollRepository(workspaceCtx context.Context, workspaceID
 		RetryInitial: time.Second, RetryMaximum: 30 * time.Second, Sleep: sleep,
 		StopOnRateLimit: timed,
 	}
-	return poller.Poll(workspaceCtx)
+	if err := poller.Poll(workspaceCtx); !stopped.Load() {
+		return err
+	}
+	return nil
 }
+
+// errMonitorStateRead holds no text of the failed read, because the monitor
+// stores the error of a failed request.
+var errMonitorStateRead = errors.New("the state of the workspace could not be read")

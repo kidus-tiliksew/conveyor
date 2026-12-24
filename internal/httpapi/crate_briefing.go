@@ -367,6 +367,15 @@ func (s *Server) startCrateBriefingAfterJoin(ctx context.Context, crateID string
 	} else if stored != nil {
 		return
 	}
+	// The background work belongs to the workspace's present run. An archive
+	// ends it, also when a restore follows while it waits.
+	archives, _ := s.workspaceArchives()
+	workspaceID, _ := store.WorkspaceFromContext(jobCtx)
+	run, err := acceptWorkspaceRun(jobCtx, archives, workspaceID)
+	if err != nil {
+		return
+	}
+	jobCtx = store.WithWorkspaceRun(jobCtx, run)
 	started = true
 	s.crateBriefingJobs.Add(1)
 	s.crateBriefingJobsStarted.Add(1)
