@@ -16,8 +16,8 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/taskops"
 )
 
-// Tests for conveyor task status (req-operator-next-action REQ-5, AC-5.1,
-// AC-5.5, AC-1.4, AC-1.8).
+// Tests for conveyor task status. It must print what the server states and
+// nothing of its own.
 
 const taskStatusTestTask = "261011-aaaaaa"
 
@@ -105,8 +105,8 @@ func TestTaskStatusChoiceEquivalents(t *testing.T) {
 		{"redirect", "POST", taskPath + "/review", "cli: conveyor task redirect " + task + " --reason changes-requested -m <direction>"},
 		{"approve_revision", "POST", taskPath + "/review", "cli: conveyor task plan-revision approve " + task},
 		{"decline", "POST", taskPath + "/review", "cli: conveyor task plan-revision decline " + task + " -m <direction>"},
-		{"reject", "POST", taskPath + "/review", "no CLI command; use the dashboard: POST " + taskPath + "/review"},
-		{"request_changes", "POST", taskPath + "/request-changes", "cli: conveyor task request-changes " + task},
+		{"reject", "POST", taskPath + "/review", "cli: conveyor task reject " + task + " --reason <reason>"},
+		{"request_changes", "POST", taskPath + "/request-changes", "cli: conveyor task request-changes " + task + " -f <feedback>"},
 		{"merge", "POST", taskPath + "/merge", "cli: conveyor task merge " + task},
 		{"close", "POST", taskPath + "/close", "cli: conveyor task close " + task},
 		{"fix_merge_conflict", "POST", taskPath + "/merge-conflict-fix", "no CLI command; use the dashboard: POST " + taskPath + "/merge-conflict-fix"},
@@ -117,7 +117,7 @@ func TestTaskStatusChoiceEquivalents(t *testing.T) {
 		{"confirm:requirement:req-x:2", "POST", "/v1/requirements/req-x/versions/2/confirm", "no CLI command; use the dashboard: POST /v1/requirements/req-x/versions/2/confirm"},
 		{"dismiss:requirement:req-x:2", "POST", "/v1/requirements/req-x/versions/2/dismiss", "no CLI command; use the dashboard: POST /v1/requirements/req-x/versions/2/dismiss"},
 		{"recover", "POST", taskPath + "/redispatch", "cli: conveyor order redispatch 261011-aaaaaa-spec-9"},
-		{"start_over", "POST", taskPath + "/restart", "cli: conveyor task restart " + task},
+		{"start_over", "POST", taskPath + "/restart", "cli: conveyor task restart " + task + " --reason <reason>"},
 		{"recover", "POST", orderPath + "/recover", "cli: conveyor order recover " + order},
 		{"redispatch", "POST", taskPath + "/redispatch", "cli: conveyor order redispatch 261011-aaaaaa-spec-9"},
 		{"change_policy", "POST", taskPath + "/policy", "no CLI command; use the dashboard: POST " + taskPath + "/policy"},
