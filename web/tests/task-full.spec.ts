@@ -1,6 +1,7 @@
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { expect, type Locator, type Page, type Request, type Route, type TestInfo } from '@playwright/test'
+import { fulfillBoardLanes, isBoardLanePath } from './helpers/board-lanes'
 import { choiceBody } from '../src/components/inbox/choice-bodies'
 import { buildTimeline, deriveCurrentExecutionState, historyNoteEntries, type TimelineEntry } from '../src/lib/activity'
 import type {
@@ -2163,11 +2164,10 @@ async function mockTaskAPIs(page: Page) {
       await route.fulfill({ json: blueprintProjection() })
       return
     }
-    if (url.pathname === '/v1/activity') {
+    if (isBoardLanePath(url.pathname)) {
       const item = activity('diagnostics', false)
-      const parent = activity('blueprint-parent', false)
-      await route.fulfill({
-        json: [
+      await fulfillBoardLanes(route, {
+        review: [
           {
             task: item.task,
             latest_stage: 'review',
@@ -2175,7 +2175,6 @@ async function mockTaskAPIs(page: Page) {
             needs_attention: false,
             review_diagnostics: item.review_diagnostics,
           },
-          { task: parent.task, latest_stage: 'implement', last_event_at: createdAt, needs_attention: false },
         ],
       })
       return

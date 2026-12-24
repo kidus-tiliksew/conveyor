@@ -19,6 +19,7 @@ import type {
   EnvironmentRow,
   TaskEnvironmentStatus,
 } from '../src/lib/types'
+import { fulfillBoardLanes, isBoardLanePath } from './helpers/board-lanes'
 import { withLine } from './crate-line-fixtures'
 import { test } from './helpers/bounded-detail'
 import { callerIdentity } from './helpers/caller-identity'
@@ -338,6 +339,7 @@ async function mockServer(page: Page, options: Options = {}) {
       return route.fulfill({ json: { briefing: null, fingerprint: 'none', can_generate: false } })
     if (path === '/v1/pending-proposals')
       return route.fulfill({ json: { items: [], attention: { total: 0, task_count: 0, pending_proposal_count: 0 } } })
+    if (isBoardLanePath(path)) return fulfillBoardLanes(route)
     return route.fulfill({ json: [] })
   })
   return state

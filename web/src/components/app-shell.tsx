@@ -28,7 +28,6 @@ import {
   useSyncExternalStore,
 } from 'react'
 import {
-  fetchActivity,
   fetchBlueprints,
   fetchCallerIdentity,
   fetchPendingProposals,
@@ -38,11 +37,21 @@ import {
   signOutDashboardSession,
   WorkspacesError,
 } from '../lib/api'
+import type { GroupKey } from '../lib/contracts'
 import { sameWorkspacePlaceholder } from '../lib/query-keys'
-import type { ActivityPage, WorkspaceCapability, WorkspaceRole } from '../lib/types'
+import type { WorkspaceCapability, WorkspaceRole } from '../lib/types'
 import { useMediaQuery, wideLayoutQuery } from '../lib/use-media-query'
 import { cn } from '../lib/utils'
 import { startWorkspaceChangeRefresh } from '../lib/workspace-changes'
+import {
+  appendBoardLane,
+  type BoardLanesSnapshot,
+  boardLaneReadRunning,
+  boardLanesExpanded,
+  boardLanesQueryKey,
+  boardLanesWithoutTag,
+  refreshBoardLanes,
+} from './board/board-lanes'
 import { ThemeProvider, useTheme } from './theme-provider'
 import { Badge } from './ui/badge'
 import { Button } from './ui/button'
@@ -235,44 +244,93 @@ function normalizeActivityFilter(filter?: ActivityFilter): Record<string, string
   )
 }
 
-// Every activity consumer reads a server-paged representation from the one
-// workspace cache family. WorkspaceProvider serializes and refreshes every
-// active member, so adding a filtered Board page does not add another polling
-// lifecycle or overlap the unfiltered task-detail consumers.
-export function useActivity(filter?: ActivityFilter, enabled = true, offset = 0, limit = 100) {
+// What the person did below the columns of one workspace and filter: the
+// columns that load more, and the refresh count at which a column's last Show
+// more failed.
+interface BoardLaneMarks {
+  selection: string
+  loading: Partial<Record<GroupKey, true>>
+  failed: Partial<Record<GroupKey, number>>
+}
+
+// The Board's columns, read as one cache entry. Every read of it goes through
+// the workspace's request queue, so a refresh and a Show more never overlap.
+// WorkspaceProvider refreshes the entry; nothing here runs on a timer.
+export function useBoardLanes(filter?: ActivityFilter, enabled = true) {
   const { workspace } = useWorkspaceSelection()
   const queryClient = useQueryClient()
-  const normalizedFilter = normalizeActivityFilter(filter)
-  const queryKey = ['activity', workspace, { filter: normalizedFilter, limit, offset }] as const
-  return useQuery({
+  const lanesOf = { workspace, filter: normalizeActivityFilter(filter) }
+  const queryKey = boardLanesQueryKey(lanesOf)
+  const selection = JSON.stringify(queryKey)
+  const query = useQuery({
     queryKey,
-    queryFn: ({ signal }) => {
-      const previous = queryClient.getQueryData<import('../lib/types').ActivityPage>(queryKey)
-      return enqueueActivityRequest(queryClient, () =>
-        fetchActivity({
-          workspace,
-          signal,
-          limit,
-          offset,
-          filter: normalizedFilter,
-          // Only the unfiltered first page has a stable merge boundary. Later
-          // pages can shift when newer tasks arrive, while a filtered task can
-          // leave its result without appearing in the delta. Those pages use
-          // ETag revalidation with full response bodies instead.
-          cursor: offset === 0 && Object.keys(normalizedFilter).length === 0 ? previous?.cursor : undefined,
-          etag: previous?.etag,
-          previous,
-        }),
-      )
-    },
+    queryFn: ({ signal }) => enqueueActivityRequest(queryClient, () => refreshBoardLanes(queryClient, lanesOf, signal)),
     enabled: enabled && !!workspace,
-    // A filter or page change keeps the previous page on screen; a workspace
-    // switch shows the first-load state instead.
+    // Only a Board with nothing to show tries again by itself. A failed refresh
+    // keeps the columns and waits for the next change.
+    retry: (failures) => failures < 1 && queryClient.getQueryData(queryKey) === undefined,
+    // A filter change keeps the previous columns on screen; a workspace switch
+    // shows the first-load state instead.
     placeholderData: sameWorkspacePlaceholder(workspace),
     refetchInterval: false,
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
   })
+  const { data } = query
+
+  const [marks, setMarks] = useState<BoardLaneMarks>({ selection, loading: {}, failed: {} })
+  const paging = useRef<{ controller: AbortController; loading: Set<GroupKey> }>(undefined)
+  useEffect(() => {
+    const scope = { controller: new AbortController(), loading: new Set<GroupKey>() }
+    paging.current = scope
+    setMarks({ selection, loading: {}, failed: {} })
+    return () => {
+      scope.controller.abort()
+      // Each visit starts at the first page, so an opened entry is not kept.
+      const key = JSON.parse(selection) as typeof queryKey
+      if (boardLanesExpanded(queryClient.getQueryData(key))) queryClient.removeQueries({ queryKey: key, exact: true })
+    }
+  }, [queryClient, selection])
+
+  const canPage = enabled && data !== undefined && !query.isPlaceholderData
+  const showMore = (lane: GroupKey) => {
+    const scope = paging.current
+    // The set is read and written in the same turn, so a second press cannot
+    // pass before the first one renders.
+    if (!canPage || !scope || scope.loading.has(lane)) return
+    scope.loading.add(lane)
+    const settle = (failedAt?: number) => {
+      scope.loading.delete(lane)
+      if (scope.controller.signal.aborted) return
+      setMarks((current) => ({
+        ...current,
+        loading: { ...current.loading, [lane]: undefined },
+        failed: { ...current.failed, [lane]: failedAt },
+      }))
+    }
+    setMarks((current) => ({
+      ...current,
+      loading: { ...current.loading, [lane]: true },
+      failed: { ...current.failed, [lane]: undefined },
+    }))
+    void appendBoardLane(queryClient, lanesOf, lane, scope.controller.signal, (request) =>
+      enqueueActivityRequest(queryClient, request),
+    ).then(
+      () => settle(),
+      () => settle(queryClient.getQueryData<BoardLanesSnapshot>(queryKey)?.pass),
+    )
+  }
+  const shown = marks.selection === selection ? marks : undefined
+  return {
+    data,
+    isFetching: query.isFetching,
+    error: query.error,
+    refetch: query.refetch,
+    canPage,
+    showMore,
+    laneLoading: (lane: GroupKey) => shown?.loading[lane] === true,
+    laneFailed: (lane: GroupKey) => data !== undefined && shown?.failed[lane] === data.pass,
+  }
 }
 
 export function useWorkspaceMembers() {
@@ -308,14 +366,12 @@ function isForumPath(pathname: string) {
   return path === '/forum' || path.startsWith('/forum/')
 }
 
-// The Board's current activity page, read from the Query cache without
-// mounting an activity observer or sending a request (component-web-dashboard,
-// Server-state discipline). The Kanban view is the only activity observer, so
-// its page is the one active member of the workspace's activity family, and
-// that member's key already carries the Board's canonical filter, limit, and
-// offset. No active member, more than one, or one without data yields nothing:
-// an inactive cached page is never read, and nothing pages or fetches.
-export function useBoardActivityPage(): ActivityPage | undefined {
+// The Board's columns as they are on screen, read from the Query cache without
+// mounting an observer or sending a request. The Kanban view is the only
+// observer, so its entry is the one active Board entry of the workspace. No
+// active entry, more than one, or one without data yields nothing: an inactive
+// cached entry is never read, and nothing pages or fetches.
+export function useBoardLanesSnapshot(): BoardLanesSnapshot | undefined {
   const { workspace } = useWorkspaceSelection()
   const queryClient = useQueryClient()
   const subscribe = useCallback(
@@ -332,8 +388,10 @@ export function useBoardActivityPage(): ActivityPage | undefined {
   )
   const snapshot = useCallback(() => {
     if (!workspace) return undefined
-    const pages = queryClient.getQueryCache().findAll({ queryKey: ['activity', workspace], type: 'active' })
-    return pages.length === 1 ? (pages[0].state.data as ActivityPage | undefined) : undefined
+    const boards = queryClient
+      .getQueryCache()
+      .findAll({ queryKey: ['activity', workspace, 'board-lanes'], type: 'active' })
+    return boards.length === 1 ? (boards[0].state.data as BoardLanesSnapshot | undefined) : undefined
   }, [queryClient, workspace])
   return useSyncExternalStore(subscribe, snapshot)
 }
@@ -537,7 +595,7 @@ function WorkspaceProvider({
     let refreshPending = false
     let coldPending = false
 
-    // One pass refreshes all active activity representations in sequence.
+    // One pass refreshes the active Board.
     // It has no timer: the workspace change stream starts it after each
     // change and each connect, and window focus starts it cold. Calls that
     // arrive while a pass is running coalesce into one follow-up pass, so no
@@ -559,12 +617,16 @@ function WorkspaceProvider({
         refreshPending = false
         const queries = queryClient.getQueryCache().findAll({ queryKey: ['activity', workspace], type: 'active' })
         for (const query of queries) {
+          // A read that already runs can predate this change, so let it settle
+          // and then read again. The check and the fetch below have no wait
+          // between them.
+          while (boardLaneReadRunning(queryClient, query)) await query.promise?.catch(() => undefined)
           if (disposed) break
-          if (coldPass) {
-            queryClient.setQueryData<import('../lib/types').ActivityPage>(query.queryKey, (current) =>
-              current ? { ...current, cursor: undefined, etag: undefined } : current,
-            )
-          }
+          // The person left this filter during the wait. Its successor reads
+          // for itself.
+          if (!query.isActive()) continue
+          // This runs after every older read, so none can bring its tag back.
+          if (coldPass) queryClient.setQueryData<BoardLanesSnapshot>(query.queryKey, boardLanesWithoutTag)
           try {
             await query.fetch()
           } catch {

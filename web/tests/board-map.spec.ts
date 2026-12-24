@@ -15,6 +15,7 @@ import type {
   TaskMapRequirement,
   TaskMapResponse,
 } from '../src/lib/types'
+import { fulfillBoardLanes, isBoardLanePath } from './helpers/board-lanes'
 import { test } from './helpers/bounded-detail'
 import { callerIdentity } from './helpers/caller-identity'
 import { waitForSheetSettled } from './helpers/sheet'
@@ -287,6 +288,7 @@ async function mockMap(page: Page, server: MapServer = defaultServer) {
       })
     }
     if (path.endsWith('/stream')) return route.fulfill({ status: 204 })
+    if (isBoardLanePath(path)) return fulfillBoardLanes(route)
     return route.fulfill({ json: [] })
   })
   return seen

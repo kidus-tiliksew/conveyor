@@ -1,4 +1,5 @@
 import { expect, type Locator, type Page, type Route } from '@playwright/test'
+import { fulfillBoardLanes, isBoardLanePath } from './helpers/board-lanes'
 import { test } from './helpers/bounded-detail'
 import { callerIdentity } from './helpers/caller-identity'
 import { waitForSheetSettled } from './helpers/sheet'
@@ -247,6 +248,7 @@ async function mockTaskCreateAPIs(
       })
       return
     }
+    if (isBoardLanePath(url.pathname)) return fulfillBoardLanes(route)
     await route.fulfill({ json: [] })
   })
   return {

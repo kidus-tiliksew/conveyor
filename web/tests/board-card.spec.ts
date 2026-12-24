@@ -1,6 +1,14 @@
 import { join } from 'node:path'
-import { expect, type Locator, type Page, type TestInfo, test } from '@playwright/test'
+import { expect, type Locator, type Page, type Route, type TestInfo, test } from '@playwright/test'
 import type { TaskFlow, TaskFlowStage, TaskFlowStatus } from '../src/lib/types'
+import {
+  type BoardLaneName,
+  type BoardLaneRead,
+  boardLaneNames,
+  boardLaneRead,
+  fulfillBoardLanes,
+  isBoardLanePath,
+} from './helpers/board-lanes'
 import { callerIdentity } from './helpers/caller-identity'
 import { installQueryClientProbe, withQueryClient } from './helpers/query-client'
 
@@ -20,8 +28,12 @@ function card(
   nextAction: Record<string, unknown> | undefined,
   extra: Record<string, unknown> = {},
   task: Record<string, unknown> = {},
+  // The column that the server puts the card in. The fixture states it, and
+  // the mock never sends it as a field of the card.
+  lane = stage as BoardLaneName,
 ) {
   return {
+    lane,
     task: {
       id,
       workspace: 'demo',
@@ -107,18 +119,9 @@ const planApproval = {
   deadline: null,
 }
 
+// In the order the server sends a column: these share one creation time, so by
+// ID.
 const items = [
-  card('task-proposal', 'Confirm the dashboard proposal', 'spec', proposal),
-  card(
-    'task-working',
-    'Build the opt-in stripe',
-    'implement',
-    working,
-    {},
-    { assignee: { user_id: 'usr_kt', display_name: 'Kidus Tiliksew' } },
-  ),
-  card('task-merging', 'Ship touch tooltips', 'merge', merging, {}, { state: 'approved' }),
-  card('task-queued', 'Paginate lineage reads', 'implement', queued),
   card(
     'task-blocked',
     'Wire the timeline attempt',
@@ -133,17 +136,6 @@ const items = [
       ],
     },
   ),
-  card(
-    'task-unsatisfiable',
-    'Retire the stage chart',
-    'implement',
-    blocked,
-    { stalled: { blocking_task_ids: ['task-gone'], unsatisfiable_edge: true } },
-    { dependencies: [{ id: 'task-gone', title: 'Abandoned prerequisite', state: 'closed' }] },
-  ),
-  card('task-failed', 'Recover the stalled order', 'implement', stalled, {
-    stalled: { last_failure: 'claim refused: no live claimant' },
-  }),
   // A deliberate checkpoint release also matches the stalled row, so the
   // activity item carries its release message (component-web-task-surfaces,
   // Board and Tasks list).
@@ -154,6 +146,28 @@ const items = [
     stalled: { needed: true, reason: 'retry suppressed', last_failure: 'operator checkpoint reached' },
     forge_failure: { surface: 'pull request comment', detail: 'GitHub refused the comment', category: 'forge' },
   }),
+  card('task-failed', 'Recover the stalled order', 'implement', stalled, {
+    stalled: { last_failure: 'claim refused: no live claimant' },
+  }),
+  card('task-merging', 'Ship touch tooltips', 'merge', merging, {}, { state: 'approved' }),
+  card('task-proposal', 'Confirm the dashboard proposal', 'spec', proposal),
+  card('task-queued', 'Paginate lineage reads', 'implement', queued),
+  card(
+    'task-unsatisfiable',
+    'Retire the stage chart',
+    'implement',
+    blocked,
+    { stalled: { blocking_task_ids: ['task-gone'], unsatisfiable_edge: true } },
+    { dependencies: [{ id: 'task-gone', title: 'Abandoned prerequisite', state: 'closed' }] },
+  ),
+  card(
+    'task-working',
+    'Build the opt-in stripe',
+    'implement',
+    working,
+    {},
+    { assignee: { user_id: 'usr_kt', display_name: 'Kidus Tiliksew' } },
+  ),
 ]
 
 // The fixture carries the whole wire contract; the stripe reads only id, gate,
@@ -245,7 +259,7 @@ async function mockBoard(
     cards = items,
     capabilities,
     assignable = { status: 200, json: { companions: [] } },
-    total,
+    boardAnswer,
   }: {
     stageProgress?: string
     stream?: () => Promise<string | null>
@@ -255,17 +269,16 @@ async function mockBoard(
     capabilities?: string[]
     // The answer to GET /v1/workspaces/demo/companions/assignable.
     assignable?: { status: number; json: unknown }
-    // The served total, so the Board shows its pager.
-    total?: number
+    // Answers a Board read itself when it returns true, after any hold.
+    boardAnswer?: (read: BoardLaneRead, route: Route) => Promise<boolean>
   } = {},
 ) {
   const counts = {
     flow: 0,
     detail: 0,
     flowTasks: new Set<string>(),
-    activityQueries: [] as string[],
-    // Each /v1/activity read's assignee and offset parameters.
-    activityReads: [] as Array<{ assignee: string | null; offset: string | null }>,
+    // Every Board read, in the order the page sent them.
+    boardReads: [] as BoardLaneRead[],
     assignableReads: 0,
   }
   await page.addInitScript((value) => {
@@ -324,11 +337,12 @@ async function mockBoard(
       if (body !== null) return route.fulfill({ contentType: 'text/event-stream', body })
       return route.fulfill({ status: 204 })
     }
-    if (path === '/v1/activity') {
-      const q = url.searchParams.get('q') ?? ''
-      const assignee = url.searchParams.get('assignee')
-      counts.activityQueries.push(q)
-      counts.activityReads.push({ assignee, offset: url.searchParams.get('offset') })
+    if (isBoardLanePath(path)) {
+      const read = boardLaneRead(route.request())
+      counts.boardReads.push(read)
+      if (await boardAnswer?.(read, route)) return
+      const q = read.params.get('q') ?? ''
+      const assignee = read.params.get('assignee')
       const matching = cards.filter((item) => {
         const held = item.task.assignee as { user_id?: string; companion_id?: string } | undefined
         const assigned =
@@ -336,18 +350,23 @@ async function mockBoard(
           (assignee === 'unassigned' ? !held : held?.user_id === assignee || held?.companion_id === assignee)
         return assigned && (!q || item.task.id.includes(q) || item.task.title.includes(q))
       })
-      return route.fulfill({
-        json: matching,
-        headers: {
-          'X-Conveyor-Total': String(total ?? matching.length),
-          'X-Conveyor-Limit': '100',
-          'X-Conveyor-Offset': url.searchParams.get('offset') ?? '0',
-        },
-      })
+      const rows = Object.fromEntries(
+        boardLaneNames.map((name) => [
+          name,
+          matching.filter((item) => item.lane === name).map(({ lane: _, ...row }) => row),
+        ]),
+      )
+      return fulfillBoardLanes(route, rows)
     }
     return route.fulfill({ json: [] })
   })
   return counts
+}
+
+// The latest Board read, as the parts that the filter tests check.
+function lastRead(counts: { boardReads: BoardLaneRead[] }) {
+  const read = counts.boardReads.at(-1)
+  return read && { lane: read.lane, assignee: read.params.get('assignee'), limit: read.limit, offset: read.offset }
 }
 
 const cardFor = (page: Page, title: string) => page.getByRole('link', { name: new RegExp(`^${title}`) })
@@ -528,7 +547,7 @@ test('Board search still matches a task ID', async ({ page }) => {
   const counts = await mockBoard(page)
   await page.goto('/')
   await page.getByRole('searchbox', { name: 'Search tasks' }).fill('task-merging')
-  await expect.poll(() => counts.activityQueries.at(-1)).toBe('task-merging')
+  await expect.poll(() => counts.boardReads.at(-1)?.params.get('q')).toBe('task-merging')
   await expect(cardFor(page, 'Ship touch tooltips')).toBeVisible()
   await expect(cardFor(page, 'Paginate lineage reads')).toHaveCount(0)
 })
@@ -719,7 +738,7 @@ test('the stripe prints a held merge and a finished merge as the flow serves the
     },
     cards: [
       card('held', 'Hold the merge on a failed check', 'merge', checkHold, {}, { state: 'approved' }),
-      card('merged', 'Finish the merge', 'merge', terminal, {}, { state: 'merged' }),
+      card('merged', 'Finish the merge', 'merge', terminal, {}, { state: 'merged' }, 'done'),
     ],
   })
   await page.goto('/')
@@ -819,14 +838,13 @@ test('a Companion assignee shows on the card and the assignee filter sends membe
 }, testInfo) => {
   test.setTimeout(90_000)
   const cards = [
-    ...items,
     card(
       'task-relay',
       'Rotate the payment keys',
       'implement',
       working,
       {},
-      { assignee: { companion_id: 'cmp_relay', name: relayName } },
+      { assignee: { companion_id: 'cmp_relay', name: relayName }, created_at: '2026-10-15T11:00:00Z' },
     ),
     // The server keeps the ID of a connection whose row is gone and omits its
     // empty name.
@@ -836,14 +854,19 @@ test('a Companion assignee shows on the card and the assignee filter sends membe
       'implement',
       working,
       {},
-      { assignee: { companion_id: 'cmp_gone' } },
+      { assignee: { companion_id: 'cmp_gone' }, created_at: '2026-10-15T10:00:00Z' },
+    ),
+    ...items,
+    // More tasks than the column shows first, so it has a second page.
+    ...Array.from({ length: 30 }, (_, index) =>
+      card(`task-zz-${10 + index}`, `More work ${index}`, 'implement', queued),
     ),
   ]
   const relayRows = { companions: [{ id: 'cmp_relay', name: relayName }] }
   // The test changes this answer between opens of the filter.
   const assignable: { status: number; json: unknown } = { status: 500, json: { error: 'internal error' } }
   await installQueryClientProbe(page)
-  const counts = await mockBoard(page, { cards, total: 250, assignable })
+  const counts = await mockBoard(page, { cards, assignable })
   await page.goto('/')
   const relay = cardFor(page, 'Rotate the payment keys')
   const chip = relay.getByRole('button', { name: `Assigned to ${relayLabel}` })
@@ -881,11 +904,13 @@ test('a Companion assignee shows on the card and the assignee filter sends membe
   }
   await page.setViewportSize({ width: 1280, height: 900 })
 
-  // The closed filter reads no connections. On the second page, each assignee
-  // choice sends its ID as it is and returns to the first page.
+  // The closed filter reads no connections. With a second page open in one
+  // column, each assignee choice sends its ID as it is and returns every column
+  // to its first page.
   expect(counts.assignableReads).toBe(0)
-  await page.getByRole('button', { name: 'Next' }).click()
-  await expect.poll(() => counts.activityReads.at(-1)).toEqual({ assignee: null, offset: '100' })
+  await page.getByRole('button', { name: /^Show more .*, Implement$/ }).click()
+  await expect.poll(() => lastRead(counts)).toEqual({ lane: 'implement', assignee: null, limit: 30, offset: '30' })
+  await expect(cardFor(page, 'More work 29')).toBeAttached()
   const openAssigneeFilter = async () => {
     await page.getByRole('button', { name: 'Filters', exact: true }).click()
     await page.getByRole('tab', { name: /Assignee/ }).click()
@@ -911,8 +936,8 @@ test('a Companion assignee shows on the card and the assignee filter sends membe
   ]) {
     await page.getByRole('option', { name: choice.option, exact: true }).click()
     await expect
-      .poll(() => counts.activityReads.at(-1), choice.option)
-      .toEqual({ assignee: choice.assignee, offset: '0' })
+      .poll(() => lastRead(counts), choice.option)
+      .toEqual({ lane: '', assignee: choice.assignee, limit: 30, offset: null })
     await expect(page.getByRole('option', { name: choice.option, exact: true })).toHaveAttribute(
       'aria-selected',
       'true',
@@ -921,13 +946,13 @@ test('a Companion assignee shows on the card and the assignee filter sends membe
   }
   // Any assignee drops the value. The unfiltered first page can come from the
   // cache, so a read after the reset, if any, names no assignee.
-  const readsAtReset = counts.activityReads.length
+  const readsAtReset = counts.boardReads.length
   await page.getByRole('option', { name: 'Any assignee', exact: true }).click()
   await expect(page.getByRole('option', { name: 'Any assignee', exact: true })).toHaveAttribute('aria-selected', 'true')
   for (const title of ['Rotate the payment keys', 'Build the opt-in stripe', 'Confirm the dashboard proposal']) {
     await expect(cardFor(page, title), 'Any assignee').toBeVisible()
   }
-  expect(counts.activityReads.slice(readsAtReset).filter((read) => read.assignee !== null)).toEqual([])
+  expect(counts.boardReads.slice(readsAtReset).filter((read) => read.params.has('assignee'))).toEqual([])
   await page.getByRole('option', { name: relayLabel, exact: true }).click()
   await expect(cardFor(page, 'Rotate the payment keys')).toBeVisible()
   await expect(cardFor(page, 'Build the opt-in stripe')).toHaveCount(0)
@@ -1010,11 +1035,8 @@ test('a Companion assignee shows on the card and the assignee filter sends membe
       await page.goto(`/?assignee=${scenario.value}`)
     }
     await expect
-      .poll(() => fresh.activityReads.at(-1), scenario.name)
-      .toEqual({
-        assignee: scenario.value,
-        offset: '0',
-      })
+      .poll(() => lastRead(fresh), scenario.name)
+      .toEqual({ lane: '', assignee: scenario.value, limit: 30, offset: null })
     // The filtered result has rendered: the Board shows exactly these cards,
     // and with none, every lane says it has no matching task.
     await expect(lanes.first(), scenario.name).toBeVisible()
@@ -1035,7 +1057,9 @@ test('a Companion assignee shows on the card and the assignee filter sends membe
     ).toHaveCount(0)
     await expect(page.locator('[data-filter-panel]'), scenario.name).not.toContainText(scenario.value)
     await page.getByRole('option', { name: 'Any assignee', exact: true }).click()
-    await expect.poll(() => fresh.activityReads.at(-1), scenario.name).toEqual({ assignee: null, offset: '0' })
+    await expect
+      .poll(() => lastRead(fresh), scenario.name)
+      .toEqual({ lane: '', assignee: null, limit: 30, offset: null })
     await expect(page.getByText('Assignee filter active'), scenario.name).toHaveCount(0)
     await page.keyboard.press('Escape')
     expect(fresh.assignableReads, scenario.name).toBe(0)

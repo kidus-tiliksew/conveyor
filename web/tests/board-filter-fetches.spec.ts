@@ -1,4 +1,5 @@
 import { type Browser, expect, type Locator, type Page, type Request, test } from '@playwright/test'
+import { fulfillBoardLanes, isBoardLanePath } from './helpers/board-lanes'
 import { callerIdentity } from './helpers/caller-identity'
 import { controlWorkspaceChanges } from './helpers/workspace-changes'
 
@@ -100,16 +101,8 @@ async function mockBoard(page: Page, saved: Partial<Record<Workspace, Record<str
         return route.fulfill({ json: requirementLists[listed] })
       case '/v1/system-designs':
         return route.fulfill({ json: designLists[listed] })
-      case '/v1/activity':
-        return route.fulfill({
-          json: cards[listed],
-          headers: {
-            'X-Conveyor-Total': String(cards[listed].length),
-            'X-Conveyor-Limit': '100',
-            'X-Conveyor-Offset': '0',
-          },
-        })
     }
+    if (isBoardLanePath(url.pathname)) return fulfillBoardLanes(route, { implement: cards[listed] })
     if (url.pathname === `/v1/workspaces/${listed}/members`) {
       return route.fulfill({
         json: [
@@ -133,11 +126,11 @@ async function mockBoard(page: Page, saved: Partial<Record<Workspace, Record<str
       R: count('/v1/requirements', workspace),
       D: count('/v1/system-designs', workspace),
     }),
-    activity: (workspace: Workspace) => count('/v1/activity', workspace),
+    activity: (workspace: Workspace) => count('/v1/board/lanes', workspace),
     members: (workspace: Workspace) =>
       server.sent.filter((entry) => entry.path === `/v1/workspaces/${workspace}/members`).length,
     lastActivity: (workspace: Workspace) =>
-      server.sent.filter((entry) => entry.path === '/v1/activity' && entry.workspace === workspace).at(-1)?.params,
+      server.sent.filter((entry) => entry.path === '/v1/board/lanes' && entry.workspace === workspace).at(-1)?.params,
   }
 }
 

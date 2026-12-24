@@ -1,6 +1,8 @@
 // Wire types mirroring internal/core/types.go and the httpapi payloads
 // Keep field names in lockstep with the Go JSON tags.
 
+import type { GroupKey } from './contracts'
+
 export type TaskState =
   | 'claiming'
   | 'queued'
@@ -1062,12 +1064,19 @@ export interface ActivitySummary {
   next_action?: NextActionCompact
 }
 
-export interface ActivityPage {
+// One page of one Board column. `total` counts every matching task of the
+// column, not only the returned ones.
+export interface BoardLanePage {
   items: ActivitySummary[]
   total: number
   limit: number
   offset: number
-  cursor?: string
+}
+
+// GET /v1/board/lanes: the first page of all seven columns. The tag comes from
+// the answer's header, and an answer that a write crossed has none.
+export interface BoardLanesResponse {
+  lanes: Record<GroupKey, BoardLanePage>
   etag?: string
 }
 

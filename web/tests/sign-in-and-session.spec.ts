@@ -1,4 +1,5 @@
 import { expect, type Page, type Route, test } from '@playwright/test'
+import { fulfillBoardLanes, isBoardLanePath } from './helpers/board-lanes'
 import { callerIdentity } from './helpers/caller-identity'
 import { openSettingsRow } from './helpers/settings'
 
@@ -173,6 +174,7 @@ test('an invitation opens a scoped session, guides first token setup, and signs 
     // The operator's General tab reads the Companion connections and roster.
     if (path === '/v1/workspaces/demo/companions') return route.fulfill({ json: { companions: [] } })
     if (path === '/v1/workspaces/demo/companions/agents') return route.fulfill({ json: { agents: [] } })
+    if (isBoardLanePath(path)) return fulfillBoardLanes(route)
     return route.fulfill({ json: [] })
   })
 
@@ -322,6 +324,7 @@ test('a returning user signs in with a password and resets it through an operato
     if (path === '/v1/tokens') return route.fulfill({ json: [] })
     if (path === '/v1/pending-proposals')
       return route.fulfill({ json: { items: [], attention: { total: 0, pending_proposal_count: 0 } } })
+    if (isBoardLanePath(path)) return fulfillBoardLanes(route)
     return route.fulfill({ json: [] })
   })
 
@@ -408,6 +411,7 @@ async function routeProfile(page: Page) {
     if (path === '/v1/workspaces/demo/github-app') return route.fulfill({ json: { connected: false } })
     if (path === '/v1/pending-proposals')
       return route.fulfill({ json: { items: [], attention: { total: 0, pending_proposal_count: 0 } } })
+    if (isBoardLanePath(path)) return fulfillBoardLanes(route)
     return route.fulfill({ json: [] })
   })
   return state
@@ -514,6 +518,7 @@ async function routeSessionShell(page: Page, workspaces: Array<{ id: string; nam
       })
     if (path === '/v1/pending-proposals')
       return route.fulfill({ json: { items: [], attention: { total: 0, pending_proposal_count: 0 } } })
+    if (isBoardLanePath(path)) return fulfillBoardLanes(route)
     return route.fulfill({ json: [] })
   })
   return state
