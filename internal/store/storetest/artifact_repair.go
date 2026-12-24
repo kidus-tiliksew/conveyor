@@ -9,6 +9,7 @@ import (
 	"image"
 	"image/jpeg"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -241,5 +242,64 @@ func runArtifactRepair(t *testing.T, x Fixture) {
 				t.Fatalf("invalid fixture: %v", err)
 			}
 		})
+	}
+	t.Run("PixelStored", func(t *testing.T) { runArtifactRepairPixelStored(t, x, ctx) })
+}
+
+// runArtifactRepairPixelStored: a repair refuses a stored image that is over
+// the pixel limit and changes nothing. The same repair of a complete image
+// changes its type.
+func runArtifactRepairPixelStored(t *testing.T, x Fixture, ctx context.Context) {
+	task := newAggregateTask(t, x)
+	type state struct {
+		Artifact core.Artifact
+		Content  []byte
+		Links    []core.Artifact
+		Events   []core.Event
+	}
+	read := func(id string) state {
+		t.Helper()
+		var s state
+		var err error
+		s.Artifact, s.Content, err = x.Backend.GetArtifact(ctx, id)
+		requireOK(t, err)
+		s.Links, err = x.Backend.ListArtifacts(ctx)
+		requireOK(t, err)
+		s.Events, err = x.ArtifactRepairEvents(ctx)
+		requireOK(t, err)
+		return s
+	}
+	// seed stores a file as a document, then gives its row the wrong image type
+	// that an old intake could leave.
+	seed := func(name string, content []byte) store.ArtifactRepairRequest {
+		t.Helper()
+		stored, err := x.Backend.CreateArtifact(ctx, core.Artifact{Name: name, ContentType: "application/x-historical", TaskID: task.ID, Role: core.ArtifactRoleTaskContext}, content)
+		requireOK(t, err)
+		stored.ContentType = "image/jpeg"
+		x.SeedArtifact(t, ctx, stored, content)
+		return store.ArtifactRepairRequest{ArtifactID: stored.ID, ExpectedOldContentType: "image/jpeg", NewContentType: "image/png", RequestID: "pixel-" + name}
+	}
+
+	good := seed("complete", testimage.PNG("artifact pixel repair"))
+	before := read(good.ArtifactID)
+	result, err := x.Backend.RepairArtifactMetadata(ctx, good)
+	if err != nil || !result.WouldChange {
+		t.Fatalf("repair of a complete image: %+v %v", result, err)
+	}
+	if after := read(good.ArtifactID); after.Artifact.ContentType != "image/png" || !bytes.Equal(after.Content, before.Content) || len(after.Events) != len(before.Events)+1 {
+		t.Fatalf("repair of a complete image left type %q and %d new events", after.Artifact.ContentType, len(after.Events)-len(before.Events))
+	}
+
+	claim := seed("claim", artifactPixelClaim("repair"))
+	before = read(claim.ArtifactID)
+	for _, preview := range []bool{true, false} {
+		claim.DryRun = preview
+		result, err := x.Backend.RepairArtifactMetadata(ctx, claim)
+		if !errors.Is(err, store.ErrArtifactRepairInvalid) || errors.Is(err, store.ErrArtifactRepairConflict) || !strings.Contains(err.Error(), "claims 8000 x 8000 pixels, and the limit is 25,600,000 pixels") || result != (store.ArtifactRepairResult{}) {
+			t.Fatalf("preview=%t of an image over the limit: %+v %v", preview, result, err)
+		}
+		if after := read(claim.ArtifactID); !reflect.DeepEqual(after, before) {
+			t.Fatalf("preview=%t of an image over the limit changed the store:\nbefore=%+v\nafter=%+v", preview, before, after)
+		}
 	}
 }

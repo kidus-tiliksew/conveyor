@@ -14,6 +14,7 @@ import (
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
+	"github.com/kidus-tiliksew/conveyor/internal/testimage"
 	"github.com/kidus-tiliksew/conveyor/internal/verification"
 )
 
@@ -295,6 +296,29 @@ func runVerificationLimits(t *testing.T, x Fixture) {
 		input.SizeBytes--
 		c.Artifacts[0] = input
 		v.apply(t, c)
+	})
+	t.Run("PixelFinalize", func(t *testing.T) {
+		v := newVerificationFixture(t, x)
+		finalize := func(uploadID string, content []byte) error {
+			v.apply(t, store.VerificationCommand{Kind: store.VerificationStageChunk, Chunk: &store.VerificationUploadChunk{UploadID: uploadID, Content: content}})
+			_, err := x.Backend.ApplyVerification(v.ctx, v.command(store.VerificationCommand{Kind: store.VerificationFinalizeArtifact, Key: uploadID, Artifacts: []store.VerificationArtifactInput{{
+				UploadID: uploadID, Name: "capture.png", ContentType: "image/png", SHA256: verificationSHA(content), SizeBytes: int64(len(content)),
+				SanitationRecord: "capture sanitized", MaskingAttestation: "sensitive regions masked"}}}))
+			return err
+		}
+		valid, claim := testimage.PNG("verification pixel valid"), artifactPixelClaim("verification")
+		requireOK(t, finalize("valid", valid))
+		if files, links := x.ArtifactRowCounts(t, x.Context, x.Workspace, verificationSHA(valid)); files != 1 || links == 0 {
+			t.Fatalf("the valid image has %d files and %d links", files, links)
+		}
+		err := finalize("claim", claim)
+		var limit *core.ArtifactImageLimitError
+		if !errors.As(err, &limit) || limit.Width != 8000 || limit.Height != 8000 || limit.Limit != 25_600_000 {
+			t.Fatalf("an image over the limit: %v, want the limit refusal with its numbers", err)
+		}
+		if files, links := x.ArtifactRowCounts(t, x.Context, x.Workspace, verificationSHA(claim)); files != 0 || links != 0 {
+			t.Fatalf("the refused image has %d files and %d links", files, links)
+		}
 	})
 	t.Run("ClaimLossOperationHistory", func(t *testing.T) {
 		v := newVerificationFixture(t, x)
