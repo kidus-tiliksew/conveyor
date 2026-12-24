@@ -100,12 +100,12 @@ func TestMergeJudgmentScopeMigrationIntegration(t *testing.T) {
 	if after := rowsAsJSON(t, ctx, st.pool, ledger); !slices.Equal(after, recorded) {
 		t.Fatalf("the migration changed recorded events:\nbefore=%v\nafter=%v", recorded, after)
 	}
-	after, current := rule()
-	if !slices.Contains(current, judged) || strings.Replace(after, "'"+judged+"'::text, ", "", 1) != before {
-		t.Fatalf("the rule changed by more than the one added kind:\nbefore=%s\nafter=%s", before, after)
-	}
 	accepts("the migrated schema", judged, "", "")
 	refuses("the migrated schema", judged, "", "job-of-no-task")
 	accepts("the migrated schema", judged, taskID, "")
 	exercise("the migrated schema")
+	after, current := rule()
+	if !slices.Contains(current, judged) || strings.Replace(after, "'"+judged+"'::text, ", "", 1) != before {
+		t.Fatalf("the rule changed by more than the one added kind:\nbefore=%s\nafter=%s", before, after)
+	}
 }
