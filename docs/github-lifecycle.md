@@ -166,20 +166,31 @@ adds the access in three steps:
    account that installed the App to accept the change.
 
 `GET /v1/workspaces/{workspace}/github-app` states the result in
-`deployment_reports`. Conveyor reads it from the installation that GitHub
-verifies, not from the manifest and not from received deliveries:
+`deployment_reports`. Conveyor takes the access from the permissions that GitHub
+grants the installation token. It takes the events from the signed
+`installation` messages that GitHub sends to the webhook receiver. It reads
+neither from the manifest, and it never uses the App key to read the
+installation:
 
 | Value | Meaning |
 | --- | --- |
 | `on` | The installation grants read access to deployments and subscribes to `deployment_status`. Write access to deployments also counts |
-| `missing_permission` | The installation subscribes to the event, but it has no access to deployments |
+| `event_unknown` | The installation has access to deployments, but Conveyor has not yet seen which events it sends. The dashboard shows "not confirmed" |
+| `missing_permission` | The installation has no access to deployments. It subscribes to the event, or Conveyor has not yet seen which events it sends |
 | `missing_event` | The installation has access to deployments, but it does not subscribe to the event |
 | `missing_permission_and_event` | The installation has neither |
 
+Conveyor has seen the events when a signed message for the recorded installation
+lists them. It keeps a message that arrives before setup finishes, and it uses
+that message only after setup records the same installation. When you accept new
+permissions for the App on GitHub, GitHub sends an installation message with the
+action new_permissions_accepted. See [GitHub's
+guidance](https://docs.github.com/en/apps/creating-github-apps/about-creating-github-apps/best-practices-for-creating-a-github-app).
+
 The field is left out when the workspace has no installation. A missing access
 or event is status data, not an error, and every other part of the status read
-stays the same. A failed read of the installation answers as a failed coverage
-read does. A workspace whose App lacks either setting receives no deployment
+stays the same. A refused installation token answers as a failed coverage read
+does. A workspace whose App lacks either setting receives no deployment
 report, and nothing else changes.
 
 A deployment report creates no task, changes no task, and raises no task or

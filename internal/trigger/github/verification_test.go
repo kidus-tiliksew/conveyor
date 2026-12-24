@@ -62,13 +62,11 @@ kits:
 		t.Run(mode, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
-				case "/app/installations/12":
+				case "/app/installations/12/access_tokens":
 					if mode == "token_transport" {
 						w.WriteHeader(503)
 						return
 					}
-					fmt.Fprint(w, `{"id":12,"app_id":41,"account":{"login":"org"},"suspended_at":null}`)
-				case "/app/installations/12/access_tokens":
 					json.NewEncoder(w).Encode(map[string]any{"token": "fixture-secret", "expires_at": time.Now().Add(time.Hour)})
 				case "/installation/repositories":
 					if mode == "permission" {
