@@ -11,8 +11,10 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -107,6 +109,9 @@ type kitVerifier struct {
 	// beforeOutcome just before the last claim check ahead of an outcome.
 	beforeStart   func(store.VerificationSubjectContract)
 	beforeOutcome func()
+	// invalidSiblings holds the invalid kits that the checkout has beside a
+	// subject that may still run.
+	invalidSiblings []verification.KitReceipt
 	// shared is the verifier that owns the claim state. A fork made for one
 	// subject routes every claim-state method to it; the owner's is nil.
 	shared *kitVerifier
@@ -262,9 +267,15 @@ func verifyKits(ctx context.Context, rpc kitRPC, root, taskID string, o kitVerif
 		return fmt.Errorf("attempt directory must be private")
 	}
 	var subjects []store.VerificationSubjectContract
+	invalidKits, listed := false, map[string]bool{}
 	for _, s := range v.snapshot.Selections {
-		if s.Receipt.Invalid() {
-			return fmt.Errorf("manifest discovery is invalid or unavailable")
+		mixed, err := kitSelectionAdmission(s, v.task.Repo)
+		if err != nil {
+			return err
+		}
+		invalidKits = invalidKits || mixed
+		for _, k := range s.Receipt.Kits {
+			listed[k.KitID] = listed[k.KitID] || k.Eligibility == "invalid"
 		}
 		subjects = append(subjects, s.Subjects...)
 	}
@@ -283,8 +294,101 @@ func verifyKits(ctx context.Context, rpc kitRPC, root, taskID string, o kitVerif
 	if len(refused) > 0 {
 		return kitCheckpointGuidanceWithConfig(output, v.order.ID, vc.ID, v.configPath, refused, causes)
 	}
+	for _, k := range v.invalidSiblings {
+		if listed[k.KitID] {
+			continue
+		}
+		// The server receipt does not list this kit as invalid, so the error
+		// below would not lead to it.
+		for _, reason := range k.Reasons {
+			text, _ := v.redactor.Redact(fmt.Sprintf("kit %s: %s: %s", k.KitID, reason.Path, reason.Message))
+			_, _ = fmt.Fprintf(output, "Invalid kit in this checkout: %s\n", text)
+		}
+	}
+	if invalidKits || len(v.invalidSiblings) > 0 {
+		return errKitInvalidSiblings
+	}
 	_, err = fmt.Fprintf(output, "Verification exercises recorded for context %s. Submit coverage and the verification result through submit_verification.\n", vc.ID)
 	return err
+}
+
+// errKitInvalidSiblings ends a run whose valid kits all recorded their outcomes
+// while another kit of the manifest is invalid. The command fails, so no reader
+// takes the recorded outcomes for a verification that can succeed. The text is
+// printed to a person as it stands.
+var errKitInvalidSiblings = errors.New("Valid kits ran, but verification cannot succeed. Fix the invalid kits listed in the receipt.")
+
+// kitEntryDetailPath is the path that preparation gives a copied diagnostic of
+// one manifest entry, after the repository prefix.
+var kitEntryDetailPath = regexp.MustCompile(`^manifest\.kits\[(\d+)\](?:\.|$)`)
+
+// kitSelectionAdmission refuses a frozen selection unless the runner can explain
+// every problem in its receipt as a fault of one kit entry. Then mixed is true
+// and the frozen valid kits may run. A receipt from an older server, or one
+// with any other diagnostic, is refused before anything starts.
+func kitSelectionAdmission(s store.VerificationSelection, repository string) (mixed bool, err error) {
+	r := s.Receipt
+	if !r.Invalid() {
+		return false, nil
+	}
+	refused := errors.New("manifest discovery is invalid or unavailable")
+	if r.Fallback != nil && r.Fallback.State == verification.FallbackInvalid || !r.OnlyInvalidEntries() || !kitEntryDiagnosticsOnly(r, repository) {
+		return false, refused
+	}
+	frozen := false
+	for _, subject := range s.Subjects {
+		if subject.Subject.Kind != "kit" {
+			continue
+		}
+		copies, eligible := 0, false
+		for _, k := range r.Kits {
+			if k.KitID == subject.Subject.KitID {
+				copies++
+				eligible = k.Eligibility == "eligible" && k.Digest != "" && k.Digest == subject.Subject.ContentDigest
+			}
+		}
+		if copies != 1 || !eligible {
+			return false, refused
+		}
+		frozen = true
+	}
+	if !frozen {
+		return false, refused
+	}
+	return true, nil
+}
+
+// kitEntryDiagnosticsOnly reports whether the receipt has no diagnostic, or the
+// one summary for faults inside single kits with the details of those kits. A
+// kit whose digest alone is refused leaves no diagnostic.
+func kitEntryDiagnosticsOnly(r verification.SelectionReceipt, repository string) bool {
+	if len(r.Diagnostics) == 0 {
+		return true
+	}
+	summaries, details, notices := 0, 0, 0
+	for _, d := range r.Diagnostics {
+		if d.Path == "kit_entries."+repository && d.Message == "malformed" {
+			summaries++
+			continue
+		}
+		rest, ok := strings.CutPrefix(d.Path, "discovery."+repository+".")
+		if !ok {
+			return false
+		}
+		if rest == "truncated" {
+			notices++
+			continue
+		}
+		match := kitEntryDetailPath.FindStringSubmatch(rest)
+		if match == nil {
+			return false
+		}
+		if i, err := strconv.Atoi(match[1]); err != nil || i >= len(r.Kits) || r.Kits[i].Eligibility != "invalid" {
+			return false
+		}
+		details++
+	}
+	return summaries == 1 && details > 0 && notices <= 1
 }
 
 // kitAdmissionError marks a subject the runner refused before any attempt
@@ -525,6 +629,8 @@ type kitSubjectResult struct {
 	message string
 	err     error
 	failure bool
+	// invalidSiblings carries the fork's list back to the owner.
+	invalidSiblings []verification.KitReceipt
 }
 
 // runSubjects runs every subject on its own fork and returns, in subject
@@ -558,7 +664,7 @@ func (v *kitVerifier) runSubjects(ctx context.Context, parallel int, subjects []
 		subject := subjects[i]
 		err := f.run(runCtx, subject, attemptRoot)
 		if err == nil {
-			return kitSubjectResult{}
+			return kitSubjectResult{invalidSiblings: f.invalidSiblings}
 		}
 		if errors.Is(err, errKitNotStarted) {
 			printNotStarted(i)
@@ -629,6 +735,10 @@ func (v *kitVerifier) runSubjects(ctx context.Context, parallel int, subjects []
 	var refused []string
 	var causes, failures []error
 	for _, r := range results {
+		if len(v.invalidSiblings) == 0 {
+			// Every subject reads the same checkout, so one list is enough.
+			v.invalidSiblings = r.invalidSiblings
+		}
 		switch {
 		case r.failure:
 			failures = append(failures, r.err)
@@ -1004,6 +1114,51 @@ func (v *kitVerifier) finishContext(ctx context.Context) (context.Context, conte
 	}
 }
 
+// kitInvalidSiblings returns the invalid kits of a local receipt. ok is false
+// unless they are all kits other than id and each is invalid only through its
+// own entry.
+func kitInvalidSiblings(r verification.SelectionReceipt, id string) (siblings []verification.KitReceipt, ok bool) {
+	if len(r.Diagnostics) > 0 || r.Fallback != nil && r.Fallback.State == verification.FallbackInvalid || !r.OnlyInvalidEntries() {
+		return nil, false
+	}
+	for _, k := range r.Kits {
+		if k.Eligibility != "invalid" {
+			continue
+		}
+		if k.KitID == id {
+			return nil, false
+		}
+		siblings = append(siblings, k)
+	}
+	return siblings, true
+}
+
+// kitManifestEntry returns the one entry that names the kit to run. A parse
+// error is allowed only when other kit entries explain all of it.
+func kitManifestEntry(m *verification.Manifest, parseErr error, id string) (*verification.Kit, error) {
+	refused := parseErr
+	if refused == nil {
+		refused = fmt.Errorf("kit %s is not one valid entry of the checkout's manifest", id)
+	}
+	if m == nil || len(m.Diagnostics) > 0 || m.Fallback != nil && len(m.Fallback.Diagnostics) > 0 {
+		return nil, refused
+	}
+	var own *verification.Kit
+	for i := range m.Kits {
+		if m.Kits[i].ID != id {
+			continue
+		}
+		if own != nil || len(m.Kits[i].Diagnostics) > 0 {
+			return nil, refused
+		}
+		own = &m.Kits[i]
+	}
+	if own == nil {
+		return nil, refused
+	}
+	return own, nil
+}
+
 // run uses the same process-group teardown as the worker launcher. A replayed
 // start receipt never authorizes a second launch.
 func (v *kitVerifier) run(ctx context.Context, subject store.VerificationSubjectContract, attemptRoot string) error {
@@ -1032,9 +1187,13 @@ func (v *kitVerifier) run(ctx context.Context, subject store.VerificationSubject
 		}
 	}
 	if subject.Subject.Kind == "kit" {
-		receipt, err := validateLocalKits(ctx, v.root, "verify", pins)
-		if err != nil {
-			return err
+		receipt, validationErr := validateLocalKits(ctx, v.root, "verify", pins)
+		if validationErr != nil {
+			siblings, only := kitInvalidSiblings(receipt, subject.Subject.KitID)
+			if !errors.Is(validationErr, errKitInvalidEntries) || !only {
+				return validationErr
+			}
+			v.invalidSiblings = siblings
 		}
 		found := false
 		for _, k := range receipt.Kits {
@@ -1053,18 +1212,19 @@ func (v *kitVerifier) run(ctx context.Context, subject store.VerificationSubject
 		if err != nil {
 			return err
 		}
-		manifest, err := verification.Parse(strings.NewReader(string(manifestBytes)), check)
+		manifest, parseErr := verification.Parse(strings.NewReader(string(manifestBytes)), check)
+		own, err := kitManifestEntry(manifest, parseErr, subject.Subject.KitID)
 		if err != nil {
 			return err
 		}
-		for _, k := range manifest.Kits {
-			if k.ID == subject.Subject.KitID {
-				kitRoot = filepath.Join(v.root, k.Path)
-				if v.withUI {
-					v.ui = k.UI
-					v.uiRoot = kitRoot
-				}
-			}
+		if parseErr != nil && validationErr == nil {
+			// The manifest changed after the check above.
+			return parseErr
+		}
+		kitRoot = filepath.Join(v.root, own.Path)
+		if v.withUI {
+			v.ui = own.UI
+			v.uiRoot = kitRoot
 		}
 	}
 	// The run's start is a fixed point: renew the claim and reread the

@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -28,6 +29,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/redact"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
+	"github.com/kidus-tiliksew/conveyor/internal/testsupport/kitisolation"
 	"github.com/kidus-tiliksew/conveyor/internal/verification"
 	"github.com/kidus-tiliksew/conveyor/internal/workorder"
 	"gopkg.in/yaml.v3"
@@ -2261,4 +2263,470 @@ func TestKitRPCReadsStructuredRefusalCode(t *testing.T) {
 			t.Fatalf("%s: err=%v code=%q, want %q", tc.name, err, refusal.code, tc.code)
 		}
 	}
+}
+
+// isolationRun is a claimed verify order over a checkout that holds two valid
+// kits, whose checks each write one line to marker, and maybe a broken kit. One
+// ordinary obligation stands beside the kits.
+type isolationRun struct {
+	*kitExecutionFixture
+	t       *testing.T
+	marker  string
+	receipt verification.SelectionReceipt
+	digests map[string]string
+	options kitVerifyOptions
+}
+
+// newIsolationRun commits files and freezes the selection that preparation
+// builds for them. Every file with the shared script runs the marker script.
+func newIsolationRun(t *testing.T, files []kitisolation.File) *isolationRun {
+	t.Helper()
+	r := &isolationRun{t: t, marker: filepath.Join(t.TempDir(), "ran"), digests: map[string]string{}}
+	files = slices.Clone(files)
+	for i := range files {
+		if files[i].Body == kitisolation.Script {
+			files[i].Body = fmt.Sprintf("#!/bin/sh\necho \"${PWD##*/}\" >> '%s'\n", r.marker)
+		}
+	}
+	r.kitExecutionFixture = newKitExecutionFixture(t, verification.Exercise{ID: "ordinary", Kind: "script", Argv: []string{"true"}, Cwd: ".", TimeoutSeconds: 5, RequiredAssertions: []verification.Assertion{}, Operations: []verification.Operation{}})
+	r.uniqueRuns = true
+	isolationCommit(t, r.v.root, files, true)
+	r.order.HeadSHA = isolationGit(t, r.v.root, "", "rev-parse", "HEAD")
+	vc := &r.snapshot.Contexts[0]
+	vc.Revisions[0].SHA = r.order.HeadSHA
+	vc.GoverningPins = []core.VerificationPin{{Kind: "requirement", DocumentID: kitisolation.Requirement, Version: 1}}
+	r.receipt, _ = validateLocalKits(t.Context(), r.v.root, "verify", []verification.Pin{{Kind: "requirement", DocumentID: kitisolation.Requirement, Version: 1}})
+	details := []verification.Diagnostic{}
+	for _, kit := range r.receipt.Kits {
+		r.digests[kit.KitID] = kit.Digest
+		for _, reason := range kit.Reasons {
+			if strings.HasPrefix(reason.Path, "manifest.") {
+				details = append(details, verification.Diagnostic{Path: "discovery.repo." + reason.Path, Message: ".conveyor/kits/manifest.yaml: kit " + kit.KitID + ": " + reason.Message})
+			}
+		}
+	}
+	if len(details) > 0 {
+		r.receipt.Diagnostics = append([]verification.Diagnostic{{Path: "kit_entries.repo", Message: "malformed"}}, details...)
+	}
+	r.freeze(r.receipt, r.subject(kitisolation.GoodA), r.subject(kitisolation.GoodB))
+	return r
+}
+
+func (r *isolationRun) subject(id string) store.VerificationSubjectContract {
+	return store.VerificationSubjectContract{
+		Subject:  core.VerificationSubject{Kind: "kit", KitID: id, KitVersion: "1", ExerciseID: "check", ContentDigest: r.digests[id]},
+		Contract: verification.Exercise{ID: id, Kind: "script", Argv: []string{"./check.sh"}, Cwd: ".", TimeoutSeconds: 30, RequiredAssertions: []verification.Assertion{}, Operations: []verification.Operation{}},
+	}
+}
+
+// freeze stores one selection with coverage that names every subject.
+func (r *isolationRun) freeze(receipt verification.SelectionReceipt, subjects ...store.VerificationSubjectContract) {
+	r.t.Helper()
+	ordinary := core.VerificationSubject{Kind: "ordinary", ObligationID: "ordinary", ContractDigest: strings.Repeat("a", 64)}
+	coverage := store.VerificationCoverage{ObligationIDs: []string{"ordinary"}, Justification: "every subject checks the requirement", Sources: []store.VerificationCoverageSource{{Source: store.VerificationCoverageReference{DocumentID: kitisolation.Requirement, Version: 1, SectionID: "REQ-1"}, Disposition: "covered", Explanation: "kits and check", Subjects: []core.VerificationSubject{ordinary}}}}
+	for _, s := range subjects {
+		coverage.Sources[0].Subjects = append(coverage.Sources[0].Subjects, s.Subject)
+	}
+	r.mu.Lock()
+	r.snapshot.Attempts = nil
+	r.snapshot.Selections = []store.VerificationSelection{{Receipt: receipt, Subjects: subjects}}
+	r.mu.Unlock()
+	dir := r.t.TempDir()
+	r.options = kitVerifyOptions{configPath: filepath.Join(dir, "config.yaml"), configSource: "flag", coveragePath: filepath.Join(dir, "coverage.json"), attemptRoot: filepath.Join(dir, "attempts")}
+	for p, data := range map[string][]byte{r.options.configPath: []byte("{}\n"), r.options.coveragePath: core.JSONPayload(coverage)} {
+		if err := os.WriteFile(p, data, 0600); err != nil {
+			r.t.Fatal(err)
+		}
+	}
+}
+
+func (r *isolationRun) verify() error {
+	return verifyKits(r.t.Context(), r.v.rpc, r.v.root, "task", r.options, &r.output)
+}
+
+// ran lists the kits whose check really ran, in order.
+func (r *isolationRun) ran() []string {
+	data, err := os.ReadFile(r.marker)
+	if err != nil && !os.IsNotExist(err) {
+		r.t.Fatal(err)
+	}
+	return strings.Fields(string(data))
+}
+
+// attempts lists each started subject with its recorded state.
+func (r *isolationRun) attempts() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := []string{}
+	for _, a := range r.snapshot.Attempts {
+		out = append(out, a.Subject.KitID+a.Subject.ObligationID+"="+a.State)
+	}
+	return out
+}
+
+const isolationMixedText = "Valid kits ran, but verification cannot succeed. Fix the invalid kits listed in the receipt."
+
+// TestKitVerifyIsolatedEntries: the runner runs each valid kit beside a broken
+// one, records its outcome, and then fails. It never starts the broken kit, and
+// it starts nothing on a receipt that it cannot explain in full.
+func TestKitVerifyIsolatedEntries(t *testing.T) {
+	good := []string{kitisolation.GoodA, kitisolation.GoodB}
+	succeeded := []string{kitisolation.GoodA + "=succeeded", kitisolation.GoodB + "=succeeded", "ordinary=succeeded"}
+	shapes := map[string]kitisolation.Shape{}
+	for _, shape := range kitisolation.Shapes() {
+		// checkCheckout refuses a checkout that cannot hold every entry.
+		if !shape.NoCheckout {
+			shapes[shape.Name] = shape
+		}
+	}
+	commit := func(name string) []kitisolation.File { return shapes[name].Commit(kitisolation.Script) }
+
+	t.Run("clean", func(t *testing.T) {
+		r := newIsolationRun(t, kitisolation.Clean(kitisolation.Script))
+		if err := r.verify(); err != nil || !slices.Equal(r.ran(), good) || !slices.Equal(r.attempts(), succeeded) || !strings.Contains(r.output.String(), "Verification exercises recorded for context context.") {
+			t.Fatalf("clean control: %v ran %v attempts %v\n%s", err, r.ran(), r.attempts(), r.output.String())
+		}
+	})
+	for name := range shapes {
+		t.Run("mixed/"+name, func(t *testing.T) {
+			r := newIsolationRun(t, commit(name))
+			err := r.verify()
+			if !slices.Equal(r.ran(), good) || !slices.Equal(r.attempts(), succeeded) {
+				t.Fatalf("no start beside a broken kit: %v ran %v attempts %v", err, r.ran(), r.attempts())
+			}
+			// Each subject starts, uploads its evidence and records its outcome.
+			calls := slices.DeleteFunc(slices.Clone(r.rpcs), func(name string) bool {
+				return name != "start_verification_attempt" && name != "submit_verification_evidence" && name != "report_verification_outcome"
+			})
+			if want := slices.Repeat([]string{"start_verification_attempt", "submit_verification_evidence", "report_verification_outcome"}, 3); !slices.Equal(calls, want) {
+				t.Fatalf("calls = %v", calls)
+			}
+			if err == nil || err.Error() != isolationMixedText || strings.Contains(r.output.String(), "Verification exercises recorded") {
+				t.Fatalf("mixed run ended with %v\n%s", err, r.output.String())
+			}
+		})
+	}
+	t.Run("mixed/parallel", func(t *testing.T) {
+		r := newIsolationRun(t, commit("gitlink"))
+		r.options.parallel = 2
+		err := r.verify()
+		ran, attempts := r.ran(), r.attempts()
+		slices.Sort(ran)
+		slices.Sort(attempts)
+		if err == nil || err.Error() != isolationMixedText || !slices.Equal(ran, good) || !slices.Equal(attempts, succeeded) {
+			t.Fatalf("parallel: %v ran %v attempts %v", err, ran, attempts)
+		}
+	})
+	t.Run("mixed/command", func(t *testing.T) {
+		// The real command prints the line and exits 1 after the last outcome
+		// is recorded.
+		r := newIsolationRun(t, commit("escape"))
+		r.mu.Lock()
+		r.renewExtends = 10 * time.Minute
+		r.mu.Unlock()
+		command := exec.Command(os.Args[0], "-test.run=^TestKitParallelProcessHelper$")
+		command.Dir = r.v.root
+		home := t.TempDir()
+		args := []string{"--server", r.v.rpc.client.base, "--workspace", "demo", "kit", "verify", "task", "--config", r.options.configPath, "--coverage", r.options.coveragePath, "--attempt-root", r.options.attemptRoot}
+		command.Env = append(taskWaitChildEnvironment(),
+			kitParallelHelperEnv+"=1", kitParallelHelperArgsEnv+"="+strings.Join(args, "\x1f"),
+			"HOME="+home, "XDG_CONFIG_HOME="+filepath.Join(home, ".config"), "XDG_CACHE_HOME="+filepath.Join(home, ".cache"),
+			"CONVEYOR_API_TOKEN="+r.v.rpc.client.token, "CONVEYOR_WORK_ORDER_ID=order", "CONVEYOR_SESSION_ID=session", "CONVEYOR_CLIENT_TOKEN="+r.v.rpc.claimToken)
+		var stdout bytes.Buffer
+		stderr := &isolationStderr{attempts: r.attempts}
+		command.Stdout, command.Stderr = &stdout, stderr
+		err := command.Run()
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) || exit.ExitCode() != 1 {
+			t.Fatalf("exit = %v\n%s%s", err, stdout.String(), stderr.text.String())
+		}
+		if !slices.Equal(r.ran(), good) || !slices.Equal(stderr.seen, succeeded) {
+			t.Fatalf("no recorded successful outcome before the error line: ran %v, recorded %v", r.ran(), stderr.seen)
+		}
+		if stderr.text.String() != "error: "+isolationMixedText+"\n" || strings.Contains(stdout.String(), "Verification exercises recorded") {
+			t.Fatalf("stderr %q\nstdout %s", stderr.text.String(), stdout.String())
+		}
+	})
+	t.Run("mixed/refused start", func(t *testing.T) {
+		// What the operator must fix on this machine comes first.
+		r := newIsolationRun(t, commit("field"))
+		refused := r.subject(kitisolation.GoodB)
+		refused.Contract.Prerequisites = []verification.Prerequisite{{ID: "tool", Kind: "executable", EnvironmentBinding: "kit-unavailable-fixture"}}
+		r.freeze(r.receipt, r.subject(kitisolation.GoodA), refused)
+		err := r.verify()
+		if err == nil || !strings.Contains(err.Error(), "1 subject(s) not admitted before start") || strings.Contains(err.Error(), "Valid kits ran") || !strings.Contains(r.output.String(), `outcome "operator_action_required"`) {
+			t.Fatalf("refusal guidance lost: %v\n%s", err, r.output.String())
+		}
+		if want := []string{kitisolation.GoodA + "=succeeded", "ordinary=succeeded"}; !slices.Equal(r.attempts(), want) {
+			t.Fatalf("attempts = %v, want %v", r.attempts(), want)
+		}
+	})
+
+	// A checkout can show a broken kit that the frozen receipt does not.
+	t.Run("local/sibling", func(t *testing.T) {
+		for _, name := range []string{"field", "escape"} {
+			r := newIsolationRun(t, commit(name))
+			r.freeze(isolationClean(r.receipt), r.subject(kitisolation.GoodA), r.subject(kitisolation.GoodB))
+			err := r.verify()
+			if !slices.Equal(r.ran(), good) || !slices.Equal(r.attempts(), succeeded) {
+				t.Fatalf("%s: no start beside a bad kit: %v ran %v", name, err, r.ran())
+			}
+			if err == nil || err.Error() != isolationMixedText || strings.Count(r.output.String(), "Invalid kit in this checkout: kit broken: "+shapes[name].Field) == 0 {
+				t.Fatalf("%s: %v\n%s", name, err, r.output.String())
+			}
+		}
+	})
+	// The runner itself refuses an unsafe kit, whatever the server froze.
+	for _, name := range []string{"escape", "escape-repository", "escape-through-link", "detour", "detour-self", "absolute", "cycle", "dangling", "gitlink", "root-link", "root-above-link", "field"} {
+		t.Run("local/unsafe "+name, func(t *testing.T) {
+			r := newIsolationRun(t, commit(name))
+			clean := isolationClean(r.receipt)
+			digest := isolationUncheckedDigest(t, r.v.root, shapes[name])
+			clean.Kits = append(clean.Kits, verification.KitReceipt{KitID: kitisolation.Broken, Digest: digest, Eligibility: "eligible", Reasons: []verification.SelectionReason{}})
+			r.digests[kitisolation.Broken] = digest
+			r.freeze(clean, r.subject(kitisolation.GoodA), r.subject(kitisolation.Broken))
+			err := r.verify()
+			if !slices.Equal(r.ran(), good[:1]) || !slices.Equal(r.attempts(), []string{kitisolation.GoodA + "=succeeded"}) {
+				t.Fatalf("unsafe kit started: %v ran %v attempts %v", err, r.ran(), r.attempts())
+			}
+			if !errors.Is(err, errKitInvalidEntries) {
+				t.Fatalf("unsafe kit ended with %v", err)
+			}
+		})
+	}
+	t.Run("local/stop", func(t *testing.T) {
+		kits := []string{kitisolation.Kit(kitisolation.GoodA, "kits/"+kitisolation.GoodA), shapes["field"].Kit, kitisolation.Kit(kitisolation.GoodB, "kits/"+kitisolation.GoodB)}
+		manifest := kitisolation.Manifest(kits...)
+		const invalid, differs = "kit manifest contains invalid entries", "kit content digest differs from server receipt"
+		for name, bad := range map[string][2]string{
+			"root key":     {manifest + "surprise: true\n", invalid},
+			"schema":       {strings.Replace(manifest, "schema_version: 2", "schema_version: 3", 1), invalid},
+			"fallback":     {manifest + "fallback:\n  description: Runs the fallback check.\n  argv: [./absent.sh]\n  cwd: .\n  timeout_seconds: 60\n", invalid},
+			"repeated kit": {kitisolation.Manifest(kits[0], kits[0], kits[2]), invalid},
+			"missing kit":  {kitisolation.Manifest(kits[1], kits[2]), differs},
+		} {
+			control := newIsolationRun(t, kitisolation.Files(manifest, kitisolation.Script, shapes["field"].Files...))
+			if err := control.verify(); err == nil || err.Error() != isolationMixedText || control.starts != 3 {
+				t.Fatalf("%s control: %v after %d starts", name, err, control.starts)
+			}
+			r := newIsolationRun(t, kitisolation.Files(bad[0], kitisolation.Script, shapes["field"].Files...))
+			// The frozen receipt is a clean one with the real digests of this
+			// checkout, so only the check of its manifest can stop the run.
+			receipt := isolationClean(control.receipt)
+			for i, kit := range []string{kits[0], kits[2]} {
+				receipt.Kits[i].Digest = isolationUncheckedDigest(t, r.v.root, kitisolation.Shape{Kit: kit})
+				r.digests[receipt.Kits[i].KitID] = receipt.Kits[i].Digest
+			}
+			r.freeze(receipt, r.subject(kitisolation.GoodA), r.subject(kitisolation.GoodB))
+			if err := r.verify(); err == nil || err.Error() != bad[1] || r.starts != 0 || len(r.ran()) != 0 {
+				t.Fatalf("%s: %v after %d starts, ran %v, want %q", name, err, r.starts, r.ran(), bad[1])
+			}
+		}
+	})
+	t.Run("local/more than the receipt", func(t *testing.T) {
+		// The receipt lists one broken kit, and the checkout breaks another
+		// kit that no subject needs.
+		extra := strings.Replace(kitisolation.Kit("extra", "kits/extra"), "version: 1}", "version: 9}", 1)
+		manifest := kitisolation.Manifest(kitisolation.Kit(kitisolation.GoodA, "kits/"+kitisolation.GoodA), shapes["field"].Kit, extra, kitisolation.Kit(kitisolation.GoodB, "kits/"+kitisolation.GoodB))
+		r := newIsolationRun(t, kitisolation.Files(manifest, kitisolation.Script, append([]kitisolation.File{{Path: "kits/extra/check.sh", Mode: "100755", Body: kitisolation.Script}}, shapes["field"].Files...)...))
+		if kit := r.receipt.Kits[2]; kit.KitID != "extra" || kit.Eligibility != "ineligible" {
+			t.Fatalf("control: %+v", kit)
+		}
+		for p, text := range map[string]string{".git/info/exclude": "kits/extra/build.out\n", "kits/extra/build.out": "ignored output"} {
+			if err := os.WriteFile(filepath.Join(r.v.root, p), []byte(text), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		err := r.verify()
+		if err == nil || err.Error() != isolationMixedText || !slices.Equal(r.ran(), good) || !slices.Equal(r.attempts(), succeeded) {
+			t.Fatalf("%v ran %v attempts %v", err, r.ran(), r.attempts())
+		}
+		if out := r.output.String(); strings.Count(out, "Invalid kit in this checkout: ") != 1 || !strings.Contains(out, "Invalid kit in this checkout: kit extra: manifest.kits[2].path: kit kits/extra has uncommitted files") {
+			t.Fatalf("the kit that only the checkout breaks is not named alone:\n%s", out)
+		}
+	})
+	t.Run("local/read", func(t *testing.T) {
+		// A Git object that cannot be read is no fault of the broken kit.
+		r := newIsolationRun(t, commit("escape"))
+		if err := r.verify(); err == nil || err.Error() != isolationMixedText || r.starts != 3 {
+			t.Fatalf("control: %v after %d starts", err, r.starts)
+		}
+		r = newIsolationRun(t, commit("escape"))
+		// A newer index keeps git status from comparing the link by content,
+		// which would need the object that this case removes.
+		later := time.Now().Add(time.Hour)
+		if err := os.Chtimes(filepath.Join(r.v.root, ".git/index"), later, later); err != nil {
+			t.Fatal(err)
+		}
+		oid := kitisolation.File{Mode: "120000", Body: "../a-good/check.sh"}.OID()
+		if err := os.Remove(filepath.Join(r.v.root, ".git/objects", oid[:2], oid[2:])); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.verify(); err == nil || !strings.Contains(err.Error(), "local git cat-file") || r.starts != 0 || len(r.ran()) != 0 {
+			t.Fatalf("failed read: %v after %d starts, ran %v", err, r.starts, r.ran())
+		}
+	})
+	t.Run("mismatch", func(t *testing.T) {
+		for _, name := range []string{"field", "gitlink"} {
+			r := newIsolationRun(t, commit(name))
+			good := r.receipt
+			// The receipt and the subject agree on another digest, so only the
+			// comparison with the checkout can stop the start.
+			r.receipt.Kits = slices.Clone(good.Kits)
+			r.receipt.Kits[0].Digest = strings.Repeat("b", 64)
+			changed := r.subject(kitisolation.GoodA)
+			changed.Subject.ContentDigest = strings.Repeat("b", 64)
+			r.freeze(r.receipt, changed, r.subject(kitisolation.GoodB))
+			if err := r.verify(); err == nil || err.Error() != "kit content digest differs from server receipt" || r.starts != 0 || len(r.ran()) != 0 {
+				t.Fatalf("%s: mismatched subject starts: %v after %d starts, ran %v", name, err, r.starts, r.ran())
+			}
+			r.freeze(good, r.subject(kitisolation.GoodA), r.subject(kitisolation.GoodB))
+			if err := r.verify(); err == nil || err.Error() != isolationMixedText || r.starts != 3 {
+				t.Fatalf("%s: control %v after %d starts", name, err, r.starts)
+			}
+		}
+	})
+
+	// The server stop comes before any start, the ordinary check included.
+	summary := verification.Diagnostic{Path: "kit_entries.repo", Message: "malformed"}
+	for _, tc := range []struct {
+		name string
+		edit func(*verification.SelectionReceipt, *[]store.VerificationSubjectContract)
+	}{
+		{"legacy", func(r *verification.SelectionReceipt, _ *[]store.VerificationSubjectContract) {
+			r.Diagnostics[0].Path = "discovery.repo"
+		}},
+		{"unavailable", func(r *verification.SelectionReceipt, s *[]store.VerificationSubjectContract) {
+			*r = verification.SelectionReceipt{Kits: []verification.KitReceipt{}, Diagnostics: []verification.Diagnostic{{Path: "manifest", Message: "unavailable"}, {Path: "discovery.repo", Message: "transport"}}}
+			*s = nil
+		}},
+		{"unavailable beside kits", func(r *verification.SelectionReceipt, _ *[]store.VerificationSubjectContract) {
+			r.Diagnostics[0].Message = "rate_limited"
+		}},
+		{"both summaries", func(r *verification.SelectionReceipt, _ *[]store.VerificationSubjectContract) {
+			r.Diagnostics = append(r.Diagnostics, verification.Diagnostic{Path: "discovery.repo", Message: "malformed"})
+		}},
+		{"two summaries", func(r *verification.SelectionReceipt, _ *[]store.VerificationSubjectContract) {
+			r.Diagnostics = append(r.Diagnostics, summary)
+		}},
+		{"summary alone", func(r *verification.SelectionReceipt, _ *[]store.VerificationSubjectContract) {
+			r.Diagnostics = r.Diagnostics[:1]
+		}},
+		{"details alone", func(r *verification.SelectionReceipt, _ *[]store.VerificationSubjectContract) {
+			r.Diagnostics = r.Diagnostics[1:]
+		}},
+		{"other repository", func(r *verification.SelectionReceipt, _ *[]store.VerificationSubjectContract) {
+			r.Diagnostics = append(r.Diagnostics, verification.Diagnostic{Path: "discovery.other.manifest.kits[1].path", Message: "bad"})
+		}},
+		{"global manifest", func(r *verification.SelectionReceipt, _ *[]store.VerificationSubjectContract) {
+			r.Diagnostics = append(r.Diagnostics, verification.Diagnostic{Path: "discovery.repo.manifest.surprise", Message: "unknown field"})
+		}},
+		{"global schema", func(r *verification.SelectionReceipt, _ *[]store.VerificationSubjectContract) {
+			r.Diagnostics = append(r.Diagnostics, verification.Diagnostic{Path: "manifest.schema_version", Message: "unsupported schema"})
+		}},
+		{"global reason", func(r *verification.SelectionReceipt, _ *[]store.VerificationSubjectContract) {
+			r.Kits[1].Reasons = append(r.Kits[1].Reasons, verification.SelectionReason{Code: "invalid_manifest_or_context"})
+		}},
+		{"detail of a valid kit", func(r *verification.SelectionReceipt, _ *[]store.VerificationSubjectContract) {
+			r.Diagnostics = append(r.Diagnostics, verification.Diagnostic{Path: "discovery.repo.manifest.kits[0].path", Message: "bad"})
+		}},
+		{"detail of no kit", func(r *verification.SelectionReceipt, _ *[]store.VerificationSubjectContract) {
+			r.Diagnostics = append(r.Diagnostics, verification.Diagnostic{Path: "discovery.repo.manifest.kits[7].path", Message: "bad"})
+		}},
+		{"fallback detail", func(r *verification.SelectionReceipt, _ *[]store.VerificationSubjectContract) {
+			r.Diagnostics = append(r.Diagnostics, verification.Diagnostic{Path: "discovery.repo.manifest.fallback.argv", Message: "bad"})
+		}},
+		{"invalid fallback", func(r *verification.SelectionReceipt, _ *[]store.VerificationSubjectContract) {
+			r.Fallback = &verification.FallbackReceipt{State: verification.FallbackInvalid}
+		}},
+		{"unexplained kit", func(r *verification.SelectionReceipt, _ *[]store.VerificationSubjectContract) {
+			r.Kits[1].Reasons = nil
+		}},
+		{"no valid kit", func(r *verification.SelectionReceipt, s *[]store.VerificationSubjectContract) {
+			*s = nil
+		}},
+		{"broken kit frozen", func(_ *verification.SelectionReceipt, s *[]store.VerificationSubjectContract) {
+			broken := (*s)[0]
+			broken.Subject.KitID = kitisolation.Broken
+			*s = append(*s, broken)
+		}},
+		{"frozen digest differs", func(r *verification.SelectionReceipt, _ *[]store.VerificationSubjectContract) {
+			r.Kits[0].Digest = strings.Repeat("b", 64)
+		}},
+		{"kit listed twice", func(r *verification.SelectionReceipt, _ *[]store.VerificationSubjectContract) {
+			r.Kits = append(r.Kits, r.Kits[0])
+		}},
+	} {
+		t.Run("server/"+tc.name, func(t *testing.T) {
+			r := newIsolationRun(t, commit("field"))
+			receipt := r.receipt
+			receipt.Kits = slices.Clone(receipt.Kits)
+			receipt.Kits[1].Reasons = slices.Clone(receipt.Kits[1].Reasons)
+			receipt.Diagnostics = slices.Clone(receipt.Diagnostics)
+			subjects := []store.VerificationSubjectContract{r.subject(kitisolation.GoodA), r.subject(kitisolation.GoodB)}
+			tc.edit(&receipt, &subjects)
+			r.freeze(receipt, subjects...)
+			if err := r.verify(); err == nil || err.Error() != "manifest discovery is invalid or unavailable" || r.starts != 0 || len(r.ran()) != 0 {
+				t.Fatalf("unexpected start on an unexplained receipt: %v after %d starts, ran %v", err, r.starts, r.ran())
+			}
+			// The same order runs on the receipt that preparation wrote.
+			r.freeze(r.receipt, r.subject(kitisolation.GoodA), r.subject(kitisolation.GoodB))
+			if err := r.verify(); err == nil || err.Error() != isolationMixedText || r.starts != 3 || !slices.Equal(r.ran(), good) {
+				t.Fatalf("control: %v after %d starts, ran %v", err, r.starts, r.ran())
+			}
+		})
+	}
+	t.Run("server/omission notice", func(t *testing.T) {
+		r := newIsolationRun(t, commit("field"))
+		r.receipt.Diagnostics = append(r.receipt.Diagnostics, verification.Diagnostic{Path: "discovery.repo.truncated", Message: "3 further diagnostics omitted"})
+		r.freeze(r.receipt, r.subject(kitisolation.GoodA), r.subject(kitisolation.GoodB))
+		if err := r.verify(); err == nil || err.Error() != isolationMixedText || r.starts != 3 {
+			t.Fatalf("notice refused: %v after %d starts", err, r.starts)
+		}
+	})
+}
+
+// isolationClean is the receipt of a server that saw no broken kit.
+func isolationClean(r verification.SelectionReceipt) verification.SelectionReceipt {
+	r.Diagnostics = []verification.Diagnostic{}
+	r.Kits = slices.DeleteFunc(slices.Clone(r.Kits), func(k verification.KitReceipt) bool { return k.Eligibility != "eligible" })
+	return r
+}
+
+// isolationUncheckedDigest is the digest of the broken kit for a server that
+// checks no link. A tree that has no digest gets a made-up one.
+func isolationUncheckedDigest(t *testing.T, root string, shape kitisolation.Shape) string {
+	t.Helper()
+	entries, err := localKitEntries(t.Context(), root, "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, _ := verification.Parse(strings.NewReader(kitisolation.Manifest(shape.Kit)), nil)
+	tree := []verification.TreeEntry{}
+	for name, e := range entries {
+		if rest, ok := strings.CutPrefix(name, m.Kits[0].Path+"/"); ok && e.Mode != "040000" {
+			e.Path = rest
+			tree = append(tree, e)
+		}
+	}
+	digest, err := verification.ContentDigest(m.Kits[0], tree)
+	if err != nil {
+		return strings.Repeat("d", 64)
+	}
+	return digest
+}
+
+// isolationStderr keeps what a command prints and the attempts that the server
+// had recorded when the error line arrived.
+type isolationStderr struct {
+	text     bytes.Buffer
+	attempts func() []string
+	seen     []string
+}
+
+func (w *isolationStderr) Write(p []byte) (int, error) {
+	if w.seen == nil {
+		w.seen = w.attempts()
+	}
+	return w.text.Write(p)
 }

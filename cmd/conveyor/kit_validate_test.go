@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/kidus-tiliksew/conveyor/internal/testsupport/kitisolation"
 	"github.com/kidus-tiliksew/conveyor/internal/verification"
 )
 
@@ -165,6 +167,294 @@ func TestKitValidateSchema2(t *testing.T) {
 		if err == nil || !r.Invalid() || r.Kits[0].Eligibility != "invalid" || !strings.Contains(fmt.Sprint(r.Kits[0].Reasons), tc.want) {
 			t.Fatalf("%s: %+v %v", tc.want, r, err)
 		}
+	}
+}
+
+// isolationGit runs Git on a fixture repository with stdin.
+func isolationGit(t *testing.T, root, stdin string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", root}, args...)...)
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null")
+	cmd.Stdin = strings.NewReader(stdin)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %s %v", args, out, err)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// isolationCommit replaces the repository's content with files in one commit
+// and checks it out. It writes Git objects directly, because no file system
+// holds every shape. checkout is false for a commit that cannot be checked out.
+func isolationCommit(t *testing.T, root string, files []kitisolation.File, checkout bool) {
+	t.Helper()
+	var index strings.Builder
+	written := map[string]bool{}
+	for _, f := range files {
+		if f.Mode != "160000" && !written[f.OID()] {
+			written[f.OID()] = true
+			if oid := isolationGit(t, root, f.Body, "hash-object", "-w", "--stdin"); oid != f.OID() {
+				t.Fatalf("%s has object ID %s, want %s", f.Path, oid, f.OID())
+			}
+		}
+		fmt.Fprintf(&index, "%s %s\t%s\n", f.Mode, f.OID(), f.Path)
+	}
+	isolationGit(t, root, "", "read-tree", "--empty")
+	isolationGit(t, root, index.String(), "update-index", "--index-info")
+	isolationGit(t, root, "", "commit", "-qm", "isolated kits")
+	if checkout {
+		isolationGit(t, root, "", "reset", "-q", "--hard")
+		isolationGit(t, root, "", "clean", "-fdq")
+		if status := isolationGit(t, root, "", "status", "--porcelain"); status != "" {
+			t.Fatalf("fixture checkout is not clean: %s", status)
+		}
+		return
+	}
+	// The manifest is what the command reads from the checkout, and the valid
+	// kits must be clean.
+	isolationGit(t, root, "", "checkout-index", "-qf", "--", ".conveyor/kits/manifest.yaml")
+	for _, f := range files {
+		if len(f.Body) < 4096 && f.Mode != "160000" {
+			isolationGit(t, root, "", "checkout-index", "-qf", "--", f.Path)
+		}
+	}
+}
+
+// TestKitValidateIsolatedEntries: a broken kit is invalid by itself, with the
+// cause that forge discovery gives, and the command still fails. The valid kits
+// keep the digests that discovery computes for the same commit.
+func TestKitValidateIsolatedEntries(t *testing.T) {
+	pin := "requirement:" + kitisolation.Requirement + ":1"
+	siblings := func(t *testing.T, r verification.SelectionReceipt) {
+		t.Helper()
+		for id, digest := range kitisolation.Digests {
+			found := false
+			for _, kit := range r.Kits {
+				found = found || kit.KitID == id && kit.Eligibility == "eligible" && kit.Digest == digest
+			}
+			if !found {
+				t.Fatalf("valid kit %s did not keep digest %s: %+v", id, digest, r)
+			}
+		}
+	}
+	cause := func(kit verification.KitReceipt, field, text string) bool {
+		for _, reason := range kit.Reasons {
+			if reason.Code == "invalid_entry" && reason.Path == field && strings.Contains(reason.Message, text) {
+				return kit.Eligibility == "invalid" && kit.Digest == ""
+			}
+		}
+		return false
+	}
+	t.Run("clean", func(t *testing.T) {
+		root, _ := kitCLIRepo(t)
+		isolationCommit(t, root, kitisolation.Clean(kitisolation.Script), true)
+		r, err := runKitCLI(t, root, "--pin", pin)
+		if err != nil || r.Invalid() || len(r.Kits) != 2 {
+			t.Fatalf("clean control: %+v %v", r, err)
+		}
+		siblings(t, r)
+	})
+	for _, shape := range kitisolation.Shapes() {
+		t.Run(shape.Name, func(t *testing.T) {
+			root, _ := kitCLIRepo(t)
+			isolationCommit(t, root, shape.Commit(kitisolation.Script), !shape.NoCheckout)
+			r, err := runKitCLI(t, root, "--pin", pin)
+			if err == nil {
+				t.Fatalf("command succeeds with an invalid kit: %+v", r)
+			}
+			if !errors.Is(err, errKitInvalidEntries) || len(r.Diagnostics) != 0 || len(r.Kits) != 3 {
+				t.Fatalf("receipt = %+v %v", r, err)
+			}
+			siblings(t, r)
+			if !cause(r.Kits[1], shape.Field, shape.Cause) {
+				t.Fatalf("missing cause %s %q: %+v", shape.Field, shape.Cause, r.Kits[1])
+			}
+		})
+	}
+	for _, shape := range kitisolation.ValidShapes() {
+		t.Run("valid/"+shape.Name, func(t *testing.T) {
+			root, _ := kitCLIRepo(t)
+			isolationCommit(t, root, shape.Commit(kitisolation.Script), true)
+			r, err := runKitCLI(t, root, "--pin", pin)
+			if err != nil || len(r.Kits) != 3 || r.Kits[1].Eligibility != "eligible" {
+				t.Fatalf("valid kit refused: %+v %v", r, err)
+			}
+			siblings(t, r)
+		})
+	}
+	for _, shape := range kitisolation.RefusedOutputs() {
+		t.Run("refused/"+shape.Name, func(t *testing.T) {
+			root, _ := kitCLIRepo(t)
+			isolationCommit(t, root, shape.Commit(kitisolation.Script), true)
+			// The checkout itself refuses this path, in its own words.
+			r, err := runKitCLI(t, root, "--pin", pin)
+			if !errors.Is(err, errKitInvalidEntries) || len(r.Kits) != 3 || !cause(r.Kits[1], shape.Field, "") {
+				t.Fatalf("output accepted: %+v %v", r, err)
+			}
+			siblings(t, r)
+		})
+	}
+	t.Run("dirty", func(t *testing.T) {
+		root, _ := kitCLIRepo(t)
+		shape := kitisolation.Shape{Kit: kitisolation.Kit(kitisolation.Broken, "kits/broken"), Files: []kitisolation.File{{Path: "kits/broken/check.sh", Mode: "100755", Body: kitisolation.Script}}}
+		isolationCommit(t, root, shape.Commit(kitisolation.Script), true)
+		if r, err := runKitCLI(t, root, "--pin", pin); err != nil || r.Kits[1].Eligibility != "eligible" {
+			t.Fatalf("control: %+v %v", r, err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "kits/broken/new.sh"), []byte("draft"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		r, err := runKitCLI(t, root, "--pin", pin)
+		if !errors.Is(err, errKitInvalidEntries) || !cause(r.Kits[1], "manifest.kits[1].path", "uncommitted files") {
+			t.Fatalf("dirty kit: %+v %v", r, err)
+		}
+		siblings(t, r)
+	})
+	t.Run("read", func(t *testing.T) {
+		// A Git object that cannot be read is no fault of a kit, also when
+		// another kit has a real one. The command names no kit then.
+		for _, name := range []string{"escape", "gitlink"} {
+			root, _ := kitCLIRepo(t)
+			for _, shape := range kitisolation.Shapes() {
+				if shape.Name == name {
+					isolationCommit(t, root, shape.Commit(kitisolation.Script), true)
+				}
+			}
+			if r, err := runKitCLI(t, root, "--pin", pin); !errors.Is(err, errKitInvalidEntries) || len(r.Kits) != 3 {
+				t.Fatalf("control: %+v %v", r, err)
+			}
+			latest := kitisolation.File{Path: "kits/a-good/latest", Mode: "120000", Body: "check.sh"}.OID()
+			if err := os.Remove(filepath.Join(root, ".git/objects", latest[:2], latest[2:])); err != nil {
+				t.Fatal(err)
+			}
+			r, err := runKitCLI(t, root, "--pin", pin)
+			if err == nil || errors.Is(err, errKitInvalidEntries) || !strings.Contains(err.Error(), "local git cat-file") || len(r.Kits) != 0 || len(r.Diagnostics) != 1 {
+				t.Fatalf("%s: a failed read became a kit fault: %+v %v", name, r, err)
+			}
+		}
+	})
+}
+
+// TestKitPathCheckMatchesCheckout compares the check of the committed tree with
+// the check of the real checkout on one commit, for every kind of path part, in
+// the last place and with more path after it. The two must agree. Where they
+// differ, the committed tree check must be the stricter one, for the reason
+// that the row names.
+func TestKitPathCheckMatchesCheckout(t *testing.T) {
+	const accepted, isNew, refused = "accepted", "new", "refused"
+	const folder = "kits/" + kitisolation.Broken
+	rows := []struct {
+		kind, part string
+		// last is the answer for the part in the last place, and below the
+		// answer for a missing path after it.
+		last, below string
+		// stricter gives the reason why the checkout may accept more.
+		stricter string
+	}{
+		{kind: "file", part: "check.sh", last: accepted, below: refused},
+		{kind: "folder", part: "out", last: accepted, below: isNew},
+		{kind: "missing", part: "absent", last: isNew, below: isNew},
+		{kind: "link to a file", part: "to-file", last: accepted, below: refused},
+		{kind: "link to a folder", part: "to-folder", last: accepted, below: isNew},
+		{kind: "link to nothing", part: "to-nothing", last: refused, below: refused},
+		{kind: "chain to a file", part: "chain-file", last: accepted, below: refused},
+		{kind: "chain to a folder", part: "chain-folder", last: accepted, below: isNew},
+		{kind: "chain to nothing", part: "chain-nothing", last: refused, below: refused},
+		{kind: "link through a file", part: "through-file", last: refused, below: refused},
+		{kind: "gitlink", part: "vendor", last: refused, below: refused, stricter: "a checkout holds an empty folder for a gitlink"},
+		{kind: "link to a gitlink", part: "to-vendor", last: refused, below: refused, stricter: "a checkout holds an empty folder for a gitlink"},
+		{kind: "link out of the kit", part: "leaves", last: refused, below: refused, stricter: "the checkout calls a missing path behind the link new, and its rule for outputs refuses the link itself"},
+		{kind: "detour to a file", part: "detour-file", last: refused, below: refused, stricter: "the way back depends on folders that the digest does not cover"},
+		{kind: "detour to a folder", part: "detour-folder", last: refused, below: refused, stricter: "the way back depends on folders that the digest does not cover"},
+	}
+	// The kit folder and its folder out hold the same parts. up leads from the
+	// place to the folder that holds the kits.
+	files := kitisolation.Files(kitisolation.Manifest(kitisolation.Kit(kitisolation.Broken, folder)), kitisolation.Script)
+	for place, up := range map[string]string{folder: "..", folder + "/out": "../.."} {
+		back := up + "/" + kitisolation.GoodB + "/../" + strings.TrimPrefix(place, "kits/")
+		files = append(files,
+			kitisolation.File{Path: place + "/check.sh", Mode: "100755", Body: kitisolation.Script},
+			kitisolation.File{Path: place + "/out/.keep", Mode: "100644", Body: "kept"},
+			kitisolation.File{Path: place + "/vendor", Mode: "160000"})
+		for part, target := range map[string]string{
+			"to-file": "check.sh", "to-folder": "out", "to-nothing": "gone", "to-vendor": "vendor",
+			"chain-file": "to-file", "chain-folder": "to-folder", "chain-nothing": "to-nothing",
+			"through-file": "check.sh/more", "leaves": up + "/" + kitisolation.GoodB, "detour-file": back + "/check.sh", "detour-folder": back + "/out",
+		} {
+			files = append(files, kitisolation.File{Path: place + "/" + part, Mode: "120000", Body: target})
+		}
+	}
+	root, _ := kitCLIRepo(t)
+	isolationCommit(t, root, files, true)
+	checkout, err := verification.FilesystemPathCheck(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := localKitEntries(t.Context(), root, "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree := verification.NewIsolatedTree(entries, func(e verification.TreeEntry) ([]byte, error) {
+		return localKitGit(t.Context(), root, "cat-file", "blob", e.BlobOID)
+	})
+	answer := func(check verification.PathCheck, p string) string {
+		err := check(folder, folder+"/"+p)
+		switch {
+		case err == nil:
+			return accepted
+		case os.IsNotExist(err):
+			return isNew
+		}
+		return refused
+	}
+	// allows runs the manifest rule for one declared path.
+	allows := func(check verification.PathCheck, kind, p string) bool {
+		kit := strings.Replace(kitisolation.Kit(kitisolation.Broken, folder), "        required_assertions:", "        permissions: [{kind: "+kind+", path: "+p+"}]\n        required_assertions:", 1)
+		m, _ := verification.Parse(strings.NewReader(kitisolation.Manifest(kit)), check)
+		for _, d := range m.Kits[0].Diagnostics {
+			if d.Path != "manifest.kits[0].exercises[0].permissions[0].path" {
+				t.Fatalf("%s %s: another field failed: %v", kind, p, d)
+			}
+		}
+		return len(m.Kits[0].Diagnostics) == 0
+	}
+	seen := map[string]int{}
+	for _, row := range rows {
+		differs := false
+		for _, place := range []string{"", "out/", "to-folder/", "chain-folder/"} {
+			for after, want := range map[string]string{"": row.last, "/new": row.below, "/new/deeper": row.below} {
+				p := place + row.part + after
+				server, local := answer(tree.CheckPath, p), answer(checkout, p)
+				seen[server]++
+				if server != want {
+					t.Errorf("%s at %s: the tree check says %s, want %s (the checkout says %s)", row.kind, p, server, want, local)
+				}
+				if server != local {
+					differs = true
+					if row.stricter == "" || server != refused {
+						t.Errorf("%s at %s: the tree check says %s and the checkout says %s", row.kind, p, server, local)
+					}
+				}
+				for kind, want := range map[string]bool{"filesystem_read": want == accepted, "filesystem_write": want != refused} {
+					server, local := allows(tree.CheckPath, kind, p), allows(checkout, kind, p)
+					if server != want {
+						t.Errorf("%s at %s: %s allowed on the server: %t, want %t", row.kind, p, kind, server, want)
+					}
+					if server != local && (row.stricter == "" || server) {
+						t.Errorf("%s at %s: %s allowed on the server: %t, in the checkout: %t", row.kind, p, kind, server, local)
+					}
+				}
+			}
+		}
+		if differs != (row.stricter != "") {
+			t.Errorf("%s: the checks differ: %t, but the row gives the reason %q", row.kind, differs, row.stricter)
+		}
+	}
+	if err := tree.ReadFailure(); err != nil {
+		t.Fatal(err)
+	}
+	if seen[accepted] == 0 || seen[isNew] == 0 || seen[refused] == 0 {
+		t.Fatalf("the paths do not reach every answer: %v", seen)
 	}
 }
 func TestKitValidatePins(t *testing.T) {
