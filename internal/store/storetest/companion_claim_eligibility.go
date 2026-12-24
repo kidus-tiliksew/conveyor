@@ -1602,6 +1602,41 @@ func runCompanionAssignment(t *testing.T, f companionFixture) {
 		}
 	})
 
+	t.Run("RenewalAfterReassignment", func(t *testing.T) {
+		// The holder renews while the task is its own. Once the task moves to a
+		// person or to another connection, the renewal is refused and changes
+		// neither the order nor the events.
+		for _, c := range []struct{ name, userID, companionID string }{
+			{"to a member", memberA, ""},
+			{"to another connection", "", connectionD.ID},
+		} {
+			order := newAggregateOrder(t, f.Fixture, core.StageImplement)
+			assign(t, order.TaskID, "", connectionC.ID)
+			claimed, err := ClaimWorkOrder(ctx, st, order.ID, connectionClaim(connectionC))
+			requireOK(t, err)
+			renewed, err := RenewWorkerClaim(ctx, st, order.ID, "worker", claimed.SessionID, 2*time.Minute)
+			requireOK(t, err)
+			if !renewed.LeaseExpiresAt.After(claimed.LeaseExpiresAt) {
+				t.Fatalf("%s: the holder's renewal left lease %s", c.name, renewed.LeaseExpiresAt)
+			}
+			assign(t, order.TaskID, c.userID, c.companionID)
+			before, err := st.GetWorkOrder(ctx, order.ID)
+			requireOK(t, err)
+			eventsBefore, err := st.ListEvents(ctx, order.TaskID)
+			requireOK(t, err)
+			_, err = RenewWorkerClaim(ctx, st, order.ID, "worker", claimed.SessionID, 3*time.Minute)
+			if !errors.Is(err, store.ErrCompanionClaimRefused) || !strings.Contains(err.Error(), "is assigned to "+c.userID+c.companionID) {
+				t.Fatalf("%s: renewal = %v, want the assignment refusal", c.name, err)
+			}
+			after, err := st.GetWorkOrder(ctx, order.ID)
+			requireOK(t, err)
+			eventsAfter, err := st.ListEvents(ctx, order.TaskID)
+			requireOK(t, err)
+			requireSameJSON(t, c.name+" order after the refused renewal", after, before)
+			requireSameJSON(t, c.name+" events after the refused renewal", eventsAfter, eventsBefore)
+		}
+	})
+
 	t.Run("AssignmentReads", func(t *testing.T) {
 		renamed := f.create(t, "Assignee before rename", store.CompanionConnectionInput{Capabilities: claimWork, AllowedStages: []string{"implement"}})
 		first := newAggregateOrder(t, f.Fixture)

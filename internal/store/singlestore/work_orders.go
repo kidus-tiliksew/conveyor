@@ -1520,12 +1520,12 @@ func lockedClaimAssigneeTx(ctx context.Context, tx *sql.Tx, claim core.WorkOrder
 // (component-companions invariant 2). The caller has already locked the
 // connection and owner rows and decided the rest of the rule.
 func lockedCompanionAssigneeRecheckTx(ctx context.Context, tx *sql.Tx, taskID, companionID string) error {
-	locked, err := lockedTaskRow(ctx, tx, taskID)
+	assignee, err := taskAssigneePairTx(ctx, tx, taskID, true)
 	if err != nil {
 		return err
 	}
-	if locked.Assignee != nil && locked.Assignee.CompanionID != strings.TrimSpace(companionID) {
-		return store.CompanionAssignedRefusal(locked.Assignee)
+	if assignee != nil && assignee.CompanionID != strings.TrimSpace(companionID) {
+		return store.CompanionAssignedRefusal(assignee)
 	}
 	return nil
 }

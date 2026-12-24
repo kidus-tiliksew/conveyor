@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
+	"github.com/kidus-tiliksew/conveyor/internal/taskops"
 )
 
 // runCitedDelivery covers what a claim saves for its session and the reads
@@ -444,4 +447,340 @@ func runClaimDeliveryRollback(t *testing.T, x Fixture) {
 	if len(claimedEvents) <= len(beforeEvents) {
 		t.Fatalf("the successful claim recorded %d events, want more than %d", len(claimedEvents), len(beforeEvents))
 	}
+}
+
+// CitedDeliveryReads connects RunCitedDeliveryReads to one durable backend.
+// Recorded is a store over the fixture's database whose driver reports every
+// statement, prepared ones included.
+type CitedDeliveryReads struct {
+	Recorded store.Backend
+	// Reset forgets the reported statements and Statements returns those since,
+	// in order.
+	Reset      func()
+	Statements func() []string
+	// BeforeStatement runs act once, just before the first statement that
+	// matches pattern. The transaction that issues it waits for act.
+	BeforeStatement func(pattern string, act func())
+	// FailRecords makes each write of a claim's delivery record fail until the
+	// returned function runs.
+	FailRecords func(t *testing.T) (repair func())
+	// Reassign commits another assignee on the task row from a connection of its
+	// own, without the locks that an assignment takes. A real assignment waits
+	// for the renewal, so only this shows what the locked read is for.
+	Reassign func(taskID, userID string) error
+	// Refresh is the refresh of workorder.Service over Recorded, and Claim is
+	// its claim. storetest cannot import workorder.
+	Refresh func(ctx context.Context, workOrderID, session string) (core.ContextFreshness, error)
+	Claim   func(ctx context.Context, workOrderID string, claim core.WorkOrderClaim) (core.WorkOrder, error)
+}
+
+// citedTextColumns match the columns that hold a task body, a plan, a design
+// text, or a snapshot, and the forms that select every column.
+var citedTextColumns = map[string]*regexp.Regexp{
+	"task body":            regexp.MustCompile(`(?i)\bbody\b`),
+	"plan":                 regexp.MustCompile(`(?i)\btask_specs\b`),
+	"document content":     regexp.MustCompile(`(?i)\bcontent\b`),
+	"requirement snapshot": regexp.MustCompile(`(?i)\bserved_requirement_snapshot\b`),
+	"governance snapshot":  regexp.MustCompile(`(?i)\bgovernance_snapshots\b`),
+	"every column":         regexp.MustCompile(`(?i)(select|returning)\s+(\w+\.)?\*`),
+}
+
+// requireNoTextColumns fails when a statement selects one of the named text
+// columns. No name means all of them.
+func requireNoTextColumns(t *testing.T, label string, statements []string, names ...string) {
+	t.Helper()
+	if len(statements) == 0 {
+		t.Fatalf("%s reported no statement", label)
+	}
+	for name, column := range citedTextColumns {
+		if len(names) > 0 && !slices.Contains(names, name) {
+			continue
+		}
+		for _, statement := range statements {
+			if column.MatchString(statement) {
+				t.Fatalf("%s reads the %s: %s", label, name, statement)
+			}
+		}
+	}
+}
+
+// statementIndex returns the position of the first statement that matches, or
+// -1.
+func statementIndex(statements []string, pattern string) int {
+	match := regexp.MustCompile(`(?is)` + pattern)
+	return slices.IndexFunc(statements, func(statement string) bool { return match.MatchString(statement) })
+}
+
+// RunCitedDeliveryReads proves at the database driver which columns the
+// observation write, the renewal acknowledgement, and a Companion renewal
+// read. It also fails the record write inside the database and restarts a
+// server over a claim that an older one made.
+func RunCitedDeliveryReads(t *testing.T, factory Factory, reads CitedDeliveryReads) {
+	f := newCompanionFixture(t, factory)
+	st, person := f.Backend, f.as(f.operator)
+	claimant := core.TaskRunClaimantID(f.operator)
+	design := citedDesign(t, f.Fixture, "driver", "conveyor", "DESIGN-CONTENT-SENTINEL")
+	parent := citedDeliveryTask(t, f.Fixture, core.StageSpec, nil)
+	_, err := st.CreateSpecVersion(f.Context, core.SpecVersion{TaskID: parent.ID, Content: "PARENT-PLAN-SENTINEL"})
+	requireOK(t, err)
+	child := func(stage core.Stage) core.WorkOrder {
+		t.Helper()
+		task := citedDeliveryTask(t, f.Fixture, stage, func(task *core.Task) {
+			task.ParentTaskID, task.OriginSpecVersion, task.OriginSubID = parent.ID, 1, "SUB-1"
+			if stage == core.StageVerify {
+				task.ReviewedHeadSHA = "submitted-head"
+				task.SetupContract.VerifyStage = true
+			}
+		})
+		_, err := st.UpdateTaskContext(f.Context, task.ID, store.TaskContextChange{Add: store.TaskContextInput{DesignIDs: []string{design}}})
+		requireOK(t, err)
+		job := core.Job{ID: task.ID + "-" + string(stage) + "-1", TaskID: task.ID, Stage: stage, State: core.JobPending}
+		order := core.WorkOrder{ID: job.ID, TaskID: task.ID, JobID: job.ID, Stage: stage, State: core.WorkOrderQueued, HeadSHA: task.ReviewedHeadSHA, QueueEnteredAt: task.CreatedAt, QueueDeadline: task.CreatedAt.Add(time.Hour), CreatedAt: task.CreatedAt}
+		_, err = CreateStageWorkOrder(f.Context, st, job, order)
+		requireOK(t, err)
+		return order
+	}
+	request := func(session string) core.WorkOrderClaim {
+		return core.WorkOrderClaim{ClaimantID: claimant, OwnerUserID: f.operator, SessionID: session, ClientToken: session + "-token", Agent: "codex", Model: "model", Lease: time.Hour, ExecutionTimeout: 2 * time.Hour}
+	}
+	observe := func(order core.WorkOrder) string {
+		t.Helper()
+		stored, err := st.GetWorkOrder(f.Context, order.ID)
+		requireOK(t, err)
+		task, err := st.GetTask(f.Context, order.TaskID)
+		requireOK(t, err)
+		events, err := st.ListEvents(f.Context, order.TaskID)
+		requireOK(t, err)
+		return string(core.JSONPayload(map[string]any{"order": stored, "task": task, "events": events}))
+	}
+
+	t.Run("control", func(t *testing.T) {
+		// The full reads select every column that the cases below forbid, so
+		// the recorder and the patterns do see them.
+		order := child(core.StageVerify)
+		reads.Reset()
+		_, err := reads.Recorded.GetWorkOrder(f.Context, order.ID)
+		requireOK(t, err)
+		_, err = reads.Recorded.GetTask(f.Context, order.TaskID)
+		requireOK(t, err)
+		_, _, err = reads.Recorded.GetSpecVersion(f.Context, parent.ID, 1)
+		requireOK(t, err)
+		_, err = reads.Recorded.GetSystemDesignVersion(f.Context, design, 1)
+		requireOK(t, err)
+		statements := reads.Statements()
+		for name, column := range citedTextColumns {
+			if name != "every column" && !slices.ContainsFunc(statements, column.MatchString) {
+				t.Fatalf("the control reads show no %s in %q", name, statements)
+			}
+		}
+	})
+
+	t.Run("rollback", func(t *testing.T) {
+		order := child(core.StageImplement)
+		before := observe(order)
+		repair := reads.FailRecords(t)
+		claimed, err := reads.Claim(person, order.ID, request("rollback-"+order.ID))
+		repair()
+		if err == nil {
+			t.Fatalf("the claim survived its failed record: %+v", claimed.PreparedDelivery)
+		}
+		// Only the failure record of the whole claim may exist, and it is no
+		// part of the order, the task, or the events.
+		if after := observe(order); after != before {
+			t.Fatalf("the failed claim left\n%s\nwant\n%s", after, before)
+		}
+		claimed, err = reads.Claim(person, order.ID, request("repaired-"+order.ID))
+		requireOK(t, err)
+		record, found, err := st.GetClaimDelivery(f.Context, claimed.ID, claimed.AttemptID)
+		requireOK(t, err)
+		if !found || !record.Parent.Present || observe(order) == before {
+			t.Fatalf("the repaired claim saved %+v (found=%t)", record, found)
+		}
+	})
+
+	t.Run("observation", func(t *testing.T) {
+		order := child(core.StageImplement)
+		claimed, err := reads.Claim(person, order.ID, request("observed-"+order.ID))
+		requireOK(t, err)
+		snapshot := core.ContextSnapshot{Schema: 1, Workspace: f.Workspace, TaskID: order.TaskID}
+		snapshot.Seal()
+		observation := core.ContextObservation{Schema: 1, Workspace: f.Workspace, TaskID: order.TaskID, WorkOrderID: order.ID, AttemptID: claimed.AttemptID, SessionID: claimed.SessionID, Kind: "context.refresh_observed", SelectionRevision: snapshot.Revision, Snapshot: &snapshot, Outcome: "available", DeliveryBoundary: "service"}
+		write := func() (core.ContextObservation, []string) {
+			t.Helper()
+			var receipt core.ContextObservation
+			var statements []string
+			_, err := taskops.ExecuteWorkOrder(person, reads.Recorded, order.TaskID, store.ContextObservationCommand, func(lease taskops.TaskLease) (struct{}, error) {
+				reads.Reset()
+				var err error
+				receipt, err = reads.Recorded.(store.ContextObservationStore).RecordContextObservation(person, lease, observation)
+				statements = reads.Statements()
+				return struct{}{}, err
+			})
+			requireOK(t, err)
+			return receipt, statements
+		}
+		first, statements := write()
+		requireNoTextColumns(t, "observation write", statements)
+		if first.ID == "" || statementIndex(statements, `insert\s+into\s+events`) < 0 {
+			t.Fatalf("observation %q inserted no event: %q", first.ID, statements)
+		}
+		replay, statements := write()
+		requireNoTextColumns(t, "observation replay", statements)
+		if replay.ID != first.ID || !replay.ObservedAt.Equal(first.ObservedAt) || statementIndex(statements, `insert\s+into\s+events`) >= 0 {
+			t.Fatalf("replay = %q at %s with %q, want the first receipt and no insert", replay.ID, replay.ObservedAt, statements)
+		}
+		events, err := st.ListEvents(f.Context, order.TaskID)
+		requireOK(t, err)
+		recorded := 0
+		for _, event := range events {
+			if event.Kind == "context.refresh_observed" && strings.Contains(string(event.Payload), first.ID) {
+				recorded++
+			}
+		}
+		if recorded != 1 {
+			t.Fatalf("the task holds %d events of observation %s, want 1", recorded, first.ID)
+		}
+	})
+
+	t.Run("refresh after a restart", func(t *testing.T) {
+		// Both claims exist before the recorded store reads them, as after a
+		// restart. The older one saved no record.
+		for _, saved := range []bool{true, false} {
+			order := child(core.StageImplement)
+			session := "restart-" + order.ID
+			var claimed core.WorkOrder
+			var err error
+			if saved {
+				claimed, err = reads.Claim(person, order.ID, request(session))
+			} else {
+				claimed, err = ClaimWorkOrder(person, st, order.ID, request(session))
+			}
+			requireOK(t, err)
+			if _, found, err := reads.Recorded.GetClaimDelivery(f.Context, order.ID, claimed.AttemptID); err != nil || found != saved {
+				t.Fatalf("saved=%t: record found=%t, %v", saved, found, err)
+			}
+			first, err := reads.Refresh(person, order.ID, session)
+			requireOK(t, err)
+			reads.Reset()
+			second, err := reads.Refresh(person, order.ID, session)
+			requireOK(t, err)
+			statements := reads.Statements()
+			requireNoTextColumns(t, "refresh", statements, "task body", "plan", "every column")
+			for _, statement := range statements {
+				if strings.Contains(statement, "system_design_versions") && citedTextColumns["document content"].MatchString(statement) {
+					t.Fatalf("saved=%t: refresh reads design text: %s", saved, statement)
+				}
+			}
+			want := "unavailable"
+			if saved {
+				want = "unchanged"
+			}
+			if first.ComparisonStatus != "unavailable" || second.ComparisonStatus != want || second.ObservationRecorded != saved {
+				t.Fatalf("saved=%t: refreshes = %q and %q (recorded=%t), want %q last", saved, first.ComparisonStatus, second.ComparisonStatus, second.ObservationRecorded, want)
+			}
+		}
+	})
+
+	renew := func(ctx context.Context, order core.WorkOrder) (core.WorkOrder, []string, error) {
+		t.Helper()
+		bounded, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		var statements []string
+		renewed, err := taskops.ExecuteWorkOrder(bounded, reads.Recorded, order.TaskID, core.WorkOrderCmdRenew, func(lease taskops.TaskLease) (core.WorkOrder, error) {
+			reads.Reset()
+			renewed, err := reads.Recorded.RenewWorkerClaimCommand(bounded, lease, order.ID, core.WorkOrderClaimIdentity{ClaimantID: order.ClaimantID, SessionID: order.SessionID}, 90*time.Minute)
+			statements = reads.Statements()
+			return renewed, err
+		})
+		return renewed, statements, err
+	}
+	bind := func(ctx context.Context, order core.WorkOrder) context.Context {
+		return store.WithClaimBinding(ctx, store.ClaimBinding{WorkOrderID: order.ID, SessionID: order.SessionID, ClaimantID: order.ClaimantID})
+	}
+
+	t.Run("acknowledgement", func(t *testing.T) {
+		order := child(core.StageVerify)
+		claimed, err := reads.Claim(person, order.ID, request("acknowledged-"+order.ID))
+		requireOK(t, err)
+		claimed.PreparedDelivery = nil
+		claimed.State = core.WorkOrderCompleted
+		requireOK(t, UpdateWorkOrder(person, st, claimed, core.WorkOrderCmdSubmitVerification))
+		stored, err := st.GetWorkOrder(f.Context, order.ID)
+		requireOK(t, err)
+		if stored.GovernanceSnapshot == nil || !strings.Contains(string(core.JSONPayload(stored.GovernanceSnapshot)), "DESIGN-CONTENT-SENTINEL") {
+			t.Fatal("the completed order pins no design text, so its acknowledgement proves nothing")
+		}
+		before := observe(order)
+		for name, ctx := range map[string]context.Context{"unbound": person, "bound": bind(person, claimed)} {
+			reply, statements, err := renew(ctx, claimed)
+			requireOK(t, err)
+			requireNoTextColumns(t, name+" acknowledgement", statements)
+			if reply.State != core.WorkOrderCompleted || reply.AttemptID != stored.AttemptID || reply.HeadSHA != stored.HeadSHA || reply.GovernanceSnapshotDigest != stored.GovernanceSnapshotDigest || reply.GovernanceSnapshotDigest == "" || !reply.LeaseExpiresAt.Equal(stored.LeaseExpiresAt) {
+				t.Fatalf("%s acknowledgement = %+v", name, reply)
+			}
+		}
+		if after := observe(order); after != before {
+			t.Fatalf("an acknowledgement changed the order:\n%s\nwant\n%s", after, before)
+		}
+	})
+
+	t.Run("companion", func(t *testing.T) {
+		connection := f.create(t, "Cited reads", store.CompanionConnectionInput{Capabilities: []core.Capability{core.CapabilityClaimWork}, AllowedStages: []string{"implement"}})
+		companion := store.WithActor(f.Context, core.CompanionActor(connection.ID, f.operator, ""))
+		other := f.member(t, f.Workspace, "cited-other", core.WorkspaceRoleExecutor)
+		claimed := func() core.WorkOrder {
+			t.Helper()
+			order := child(core.StageImplement)
+			_, err := taskops.New(st).SetAssignee(f.ctx, order.TaskID, "", connection.ID)
+			requireOK(t, err)
+			claim := request("companion-" + order.ID)
+			claim.CompanionID = connection.ID
+			held, err := ClaimWorkOrder(companion, st, order.ID, claim)
+			requireOK(t, err)
+			return held
+		}
+		const lockedAssignee, leaseUpdate = `select[^;]*assignee_user_id[^;]*from\s+tasks[^;]*for\s+(update|share)`, `update\s+work_orders\s+set\s+lease_expires_at`
+
+		order := claimed()
+		renewed, statements, err := renew(bind(companion, order), order)
+		requireOK(t, err)
+		requireNoTextColumns(t, "Companion renewal", statements)
+		locked, update := statementIndex(statements, lockedAssignee), statementIndex(statements, leaseUpdate)
+		if locked < 0 || update <= locked {
+			t.Fatalf("Companion renewal reads the locked assignee at %d and writes the lease at %d: %q", locked, update, statements)
+		}
+		if !renewed.LeaseExpiresAt.After(order.LeaseExpiresAt) || renewed.CompanionID != connection.ID {
+			t.Fatalf("Companion renewal = lease %s of %q, want one after %s", renewed.LeaseExpiresAt, renewed.CompanionID, order.LeaseExpiresAt)
+		}
+
+		// The task moves to another person after the renewal's first reads and
+		// before its locked read. The renewal is refused, and the lease stays.
+		order = claimed()
+		before, err := st.GetWorkOrder(f.Context, order.ID)
+		requireOK(t, err)
+		eventsBefore, err := st.ListEvents(f.Context, order.TaskID)
+		requireOK(t, err)
+		moved := make(chan error, 1)
+		reads.BeforeStatement(lockedAssignee, func() { moved <- reads.Reassign(order.TaskID, other) })
+		_, statements, err = renew(bind(companion, order), order)
+		select {
+		case moveErr := <-moved:
+			requireOK(t, moveErr)
+		default:
+			t.Fatalf("the renewal never reached its locked assignee read: %q", statements)
+		}
+		if !errors.Is(err, store.ErrCompanionClaimRefused) || !strings.Contains(err.Error(), "is assigned to "+other) {
+			t.Fatalf("renewal across a reassignment = %v, want the assignment refusal", err)
+		}
+		if statementIndex(statements, leaseUpdate) >= 0 {
+			t.Fatalf("the refused renewal wrote a lease: %q", statements)
+		}
+		after, err := st.GetWorkOrder(f.Context, order.ID)
+		requireOK(t, err)
+		eventsAfter, err := st.ListEvents(f.Context, order.TaskID)
+		requireOK(t, err)
+		before.Assignee, after.Assignee = nil, nil
+		requireSameJSON(t, "order after a refused Companion renewal", after, before)
+		requireSameJSON(t, "events after a refused Companion renewal", eventsAfter, eventsBefore)
+	})
 }

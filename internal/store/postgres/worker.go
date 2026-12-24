@@ -636,7 +636,7 @@ func renewCompanionClaimInTx(ctx context.Context, tx pgx.Tx, current core.WorkOr
 	if err := lockTaskOperationTx(ctx, tx, workspace(ctx), current.TaskID); err != nil {
 		return core.WorkOrder{}, err
 	}
-	locked, err := scanWorkOrder(tx.QueryRow(ctx, `SELECT `+activityWorkOrderColumns+` FROM work_orders WHERE workspace_id=$1 AND id=$2 FOR UPDATE`, workspace(ctx), current.ID))
+	locked, err := lockClaimRowTx(ctx, tx, current.ID)
 	if err != nil {
 		return core.WorkOrder{}, err
 	}

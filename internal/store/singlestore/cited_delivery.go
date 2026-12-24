@@ -35,6 +35,27 @@ func claimRowTx(ctx context.Context, tx *sql.Tx, workOrderID string) (core.WorkO
 	return order, nil
 }
 
+// taskAssigneePairTx reads only the task's two assignee columns. With lock it
+// takes the row lock, so it waits for an assignment that wrote the row and
+// returns what that assignment committed.
+func taskAssigneePairTx(ctx context.Context, tx *sql.Tx, taskID string, lock bool) (*core.TaskAssignee, error) {
+	query := `SELECT COALESCE(assignee_user_id,''),COALESCE(assignee_companion_id,'') FROM tasks WHERE workspace_id=? AND id=?`
+	if lock {
+		query += ` FOR UPDATE`
+	}
+	var userID, companionID string
+	if err := documentRow(ctx, tx, query, documentWorkspace(ctx), taskID).Scan(&userID, &companionID); err != nil {
+		return nil, notFound(err, "task %s", taskID)
+	}
+	switch {
+	case companionID != "":
+		return &core.TaskAssignee{CompanionID: companionID}, nil
+	case userID != "":
+		return &core.TaskAssignee{UserID: userID}, nil
+	}
+	return nil, nil
+}
+
 // attemptObservationsTx reads the observations of one kind that an attempt
 // already recorded. A replay repeats one of them exactly.
 func attemptObservationsTx(ctx context.Context, tx *sql.Tx, taskID string, observation core.ContextObservation) ([]core.Event, error) {

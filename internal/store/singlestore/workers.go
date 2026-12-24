@@ -39,15 +39,15 @@ func cancelledSessionMatches(ctx context.Context, tx *sql.Tx, ws, task, job, ses
 }
 
 // companionRenewalCheckTx admits a Companion claim's renewal again inside the
-// renewal transaction: it reads the order's task for its assignee and decides
+// renewal transaction: it reads the assignee of the order's task and decides
 // the stored claim attribution. It writes no lease, and an error from any
 // read returns before the renewal's lease update.
 func companionRenewalCheckTx(ctx context.Context, tx *sql.Tx, o core.WorkOrder) error {
-	task, err := getTaskRow(ctx, tx, o.TaskID)
+	assignee, err := taskAssigneePairTx(ctx, tx, o.TaskID, false)
 	if err != nil {
 		return err
 	}
-	if err := companionClaimCheckTx(ctx, tx, store.CompanionRenewalSubject(documentWorkspace(ctx), o, task.Assignee)); err != nil {
+	if err := companionClaimCheckTx(ctx, tx, store.CompanionRenewalSubject(documentWorkspace(ctx), o, assignee)); err != nil {
 		return err
 	}
 	// The assignee pair is read again under the task row lock, after the
