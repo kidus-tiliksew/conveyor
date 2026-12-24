@@ -1101,12 +1101,12 @@ func TestPrivateLoginFileRefuse(t *testing.T) {
 			}
 			err := f.run("--server", f.server.URL, "--token-file", path)
 			f.refused(err, fmt.Sprintf("token file %q: %s", path, reason))
+			f.reached(test.opens, test.read)
 			if inputErr == nil {
 				input.unchanged(t, path)
 			} else if _, err := os.Lstat(path); !errors.Is(inputErr, fs.ErrNotExist) || !errors.Is(err, fs.ErrNotExist) {
 				t.Errorf("missing token file: before=%v after=%v", inputErr, err)
 			}
-			f.reached(test.opens, test.read)
 			f.secret(err, refusedFileMarker, "old-stored-token", "other-stored-token")
 			if stored != nil {
 				stored.unchanged(t, f.credentials())
