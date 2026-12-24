@@ -40,8 +40,9 @@ var (
 
 	// Only a known source file ending makes a colon and a number a line, so a
 	// time, a version, or a port passes.
-	taskFileLinePattern   = regexp.MustCompile(`(?i)[a-z0-9_-]\.` + taskSourceEndings + `(?::[1-9][0-9]*|#L[1-9][0-9]*)\b`)
-	taskSourcePathPattern = regexp.MustCompile(`(?i)[a-z0-9_.-]/[a-z0-9_./-]*[a-z0-9_-]\.` + taskSourceEndings + `\b`)
+	taskFileLinePattern = regexp.MustCompile(`(?i)[a-z0-9_-]\.` + taskSourceEndings + `(?::[1-9][0-9]*|#L[1-9][0-9]*)\b`)
+	// A folder name can end with a bracket or a tilde, as in src/[id]/page.tsx.
+	taskSourcePathPattern = regexp.MustCompile(`(?i)[a-z0-9_.@~)\]}-]/[a-z0-9_@.-]*[a-z0-9_-]\.` + taskSourceEndings + `\b`)
 	taskCheckboxPattern   = regexp.MustCompile(`^\s*(?:[-*+]|[0-9]{1,9}[.)])\s+\[[ xX]\](?:\s|$)`)
 	// A host name can end like a source file and carry a port, so the line
 	// pattern never reads the host.

@@ -1049,9 +1049,6 @@ func TestShortDocTaskLength(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			writePlanFile(t, draft, "tasks/build.md", header+tc.body+"\n")
 			out, err := runPlanCommand(t, "check", draft)
-			if err != nil {
-				t.Fatalf("a warning failed the check: %v\n%s", err, out)
-			}
 			var got []string
 			for _, line := range strings.Split(out, "\n") {
 				if strings.Contains(line, "short-docs") {
@@ -1060,6 +1057,9 @@ func TestShortDocTaskLength(t *testing.T) {
 			}
 			if !slices.Equal(got, tc.want) {
 				t.Errorf("short-docs lines:\n got %q\nwant %q", got, tc.want)
+			}
+			if err != nil {
+				t.Errorf("a warning failed the check: %v\n%s", err, out)
 			}
 		})
 	}

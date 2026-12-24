@@ -69,7 +69,9 @@ func TestTaskDescriptionWarnings(t *testing.T) {
 
 		{"paths/source file", "The page is src/app.ts today.", []string{detail}},
 		{"paths/document", "The guide is `docs/tasks.md` today.", []string{detail}},
-		{"paths/every ending", "Uses a/b.tsx.", []string{detail}},
+		{"paths/folder in parentheses", "The page is src/(app)/page.tsx today.", []string{detail}},
+		{"paths/folder in brackets", "The page is src/[id]/page.tsx today.", []string{detail}},
+		{"paths/home folder", "The tool is ~/x.go today.", []string{detail}},
 		{"paths/inside a code block", "```text\nsrc/app.ts\n```", []string{detail}},
 		{"paths/beside a link", "See https://demo.test/start and src/app.ts first.", []string{detail}},
 		{"paths/inside a link", "See https://demo.test/src/app.ts first.", nil},
