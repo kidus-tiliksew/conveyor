@@ -25,7 +25,7 @@ func TestImplementClaimDesignPins(t *testing.T) {
 	cfg := &config.Config{Workspace: "demo", Repos: []config.Repo{{Name: "app", Base: "main"}}, Routing: config.Routing{Stages: map[string]config.StageRoute{"implement": {Execution: config.ExecutionMCP, TimeoutText: "4h", Timeout: 4 * time.Hour}}}}
 	const designID = "design-claim-pin"
 	content := func(version string) string {
-		// Each version cites its own decision: v1 DEC-1, v2 DEC-2, v3 DEC-3.
+		// Each version cites the decision of its own number.
 		return "# Claim pin " + version + "\n\nDEC-" + strings.TrimPrefix(version, "v") + "\n\n```conveyor:governs\n- repo: elsewhere\n  paths:\n    - internal/**\n```"
 	}
 	confirm := func(version int) {
@@ -109,8 +109,8 @@ func TestImplementClaimDesignPins(t *testing.T) {
 		if !strings.Contains(prompt, "- "+designID+" v2:") || strings.Contains(prompt, designID+" v1:") || strings.Contains(prompt, designID+" v3:") {
 			t.Fatalf("%s: contract does not list %s v2 alone:\n%s", label, designID, prompt)
 		}
-		// The attached v2 cites DEC-2. The v1 before the claim cites DEC-1 and
-		// the v3 beside it cites DEC-3.
+		// The list follows the attached second version, not the first one
+		// before the claim or the third one beside it.
 		if !strings.Contains(prompt, "- DEC-2: Fixture rule.\n") || strings.Contains(prompt, "- DEC-1:") || strings.Contains(prompt, "- DEC-3:") || strings.Contains(prompt, "- DEC-4:") ||
 			!strings.Contains(prompt, "Confirmed decisions left out of this list: 3. "+core.ClaimDecisionReadNote) {
 			t.Fatalf("%s: contract does not list DEC-2 alone:\n%s", label, prompt)

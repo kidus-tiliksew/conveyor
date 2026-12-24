@@ -72,15 +72,16 @@ func deliveryDesignID(index int) string {
 	return fmt.Sprintf("component-delivery-fixture-%02d", index)
 }
 
-// The fixture's decision IDs follow from its fresh store: DEC-1 up to DEC-102,
-// then the retired decision and its replacement.
+// The fixture's decision IDs follow from its fresh store: they count up from 1,
+// and the retired decision and its replacement come last.
 const (
 	deliveryRetired     = "DEC-103"
 	deliveryReplacement = "DEC-104"
 )
 
 // deliveryCites names the decisions that each text of the fixture cites.
-// Design 00 always cites DEC-9, and it only governs the repository.
+// Design 00 always cites the ninth decision, and it only governs the
+// repository.
 type deliveryCites struct {
 	body, plan string
 	designs    map[string]string

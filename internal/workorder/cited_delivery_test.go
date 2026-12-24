@@ -70,7 +70,7 @@ type citedClaimFixture struct {
 }
 
 // newCitedClaimFixture holds five confirmed decisions, an approved plan that
-// cites DEC-4, and a queued implement order of a child task with a parent
+// cites the fourth, and a queued implement order of a child task with a parent
 // plan.
 func newCitedClaimFixture(t *testing.T, id string) *citedClaimFixture {
 	t.Helper()

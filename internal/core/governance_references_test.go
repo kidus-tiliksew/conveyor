@@ -241,8 +241,8 @@ func jsonForCompare(t *testing.T, value any) string {
 }
 
 // TestSelectClaimDecisionIDs covers each text that can cite a decision and
-// each text that cannot. Every row also holds DEC-9, which only the texts that
-// do not count name.
+// each text that cannot. Every row also holds one decision that only the texts
+// that do not count name.
 func TestSelectClaimDecisionIDs(t *testing.T) {
 	t.Parallel()
 	decisions := []Decision{

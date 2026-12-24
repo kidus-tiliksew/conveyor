@@ -2550,8 +2550,8 @@ func TestInProcessReviewUsesTaskScopedGovernanceForPromptAndValidation(t *testin
 }
 
 // citedStageFixture is an in-process review of a task whose body, plan,
-// attached design, and diff-covering design each cite one decision. DEC-5 is
-// superseded and DEC-6 is cited by nothing.
+// attached design, and diff-covering design each cite one decision. The fifth
+// decision is superseded, and only a repository design cites the sixth.
 func citedStageFixture(t *testing.T, id string) (context.Context, store.Store, *Dispatcher, *config.Config, core.Task) {
 	t.Helper()
 	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "test")
