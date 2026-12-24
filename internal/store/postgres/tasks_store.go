@@ -1531,6 +1531,7 @@ func (s *Store) ListDependencyBlockers(ctx context.Context, taskIDs []string) (m
 	if err != nil {
 		return nil, err
 	}
+	rows = pgBatchFailureRows(ctx, "ListDependencyBlockers", "blockers", rows)
 	defer rows.Close()
 	result := map[string]store.DependencyBlockers{}
 	for rows.Next() {

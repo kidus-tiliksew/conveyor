@@ -60,6 +60,7 @@ func (s *Store) ListPendingProposals(ctx context.Context) ([]core.PendingProposa
 	if err != nil {
 		return nil, err
 	}
+	rows = pgBatchFailureRows(ctx, "ListPendingProposals", "proposals", rows)
 	defer rows.Close()
 	return scanPendingProposals(rows)
 }
@@ -95,6 +96,7 @@ func (s *Store) ListPendingProposalsForDocuments(ctx context.Context, documentID
 	if err != nil {
 		return nil, err
 	}
+	rows = pgBatchFailureRows(ctx, "ListPendingProposalsForDocuments", "proposals", rows)
 	defer rows.Close()
 	return scanPendingProposals(rows)
 }

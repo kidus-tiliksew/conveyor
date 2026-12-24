@@ -1285,6 +1285,7 @@ func (s *Store) listWorkOrdersForTasks(ctx context.Context, taskIDs []string) ([
 	if err != nil {
 		return nil, err
 	}
+	rows = pgBatchFailureRows(ctx, "ListWorkOrdersForTasks", "orders", rows)
 	defer rows.Close()
 	orders := make([]core.WorkOrder, 0)
 	for rows.Next() {

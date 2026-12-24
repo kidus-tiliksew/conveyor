@@ -870,10 +870,11 @@ func (s *Store) ListRequirementDeliveryEventsForTasks(ctx context.Context, ids [
 		return out, nil
 	}
 	query, args := requirementDeliveryEventsStatement(documentWorkspace(ctx), ids)
-	rows, err := documentRows(ctx, s.db, query, args...)
+	raw, err := documentRows(ctx, s.db, query, args...)
 	if err != nil {
 		return nil, err
 	}
+	rows := ssBatchFailureRows(ctx, "ListRequirementDeliveryEventsForTasks", "events", raw)
 	defer rows.Close()
 	for rows.Next() {
 		var e core.Event
@@ -890,10 +891,11 @@ func (s *Store) ListMonitorPullRequestEventsForTasks(ctx context.Context, ids []
 	if len(ids) == 0 {
 		return out, nil
 	}
-	rows, err := documentBatchRows(ctx, s.db, `SELECT id,task_id,COALESCE(job_id,''),kind,actor_id,actor_role,payload_json,at FROM events_columnstore WHERE workspace_id=? AND event_shard_key=task_id AND task_id IN (%s) AND kind='pull_request.opened' ORDER BY task_id,at,id`, documentWorkspace(ctx), ids)
+	raw, err := documentBatchRows(ctx, s.db, `SELECT id,task_id,COALESCE(job_id,''),kind,actor_id,actor_role,payload_json,at FROM events_columnstore WHERE workspace_id=? AND event_shard_key=task_id AND task_id IN (%s) AND kind='pull_request.opened' ORDER BY task_id,at,id`, documentWorkspace(ctx), ids)
 	if err != nil {
 		return nil, err
 	}
+	rows := ssBatchFailureRows(ctx, "ListMonitorPullRequestEventsForTasks", "events", raw)
 	defer rows.Close()
 	for rows.Next() {
 		var e core.Event
@@ -910,10 +912,11 @@ func (s *Store) ListLatestPullRequestEventsForTasks(ctx context.Context, ids []s
 	if len(ids) == 0 {
 		return out, nil
 	}
-	rows, err := documentBatchRows(ctx, s.db, `SELECT id,task_id,job_id,kind,actor_id,actor_role,payload_json,at FROM (SELECT id,task_id,COALESCE(job_id,'') AS job_id,kind,actor_id,actor_role,payload_json,at,ROW_NUMBER() OVER (PARTITION BY task_id ORDER BY at DESC,id DESC) AS rn FROM events_columnstore WHERE workspace_id=? AND event_shard_key=task_id AND task_id IN (%s) AND kind='pull_request.opened') ranked WHERE rn=1`, documentWorkspace(ctx), ids)
+	raw, err := documentBatchRows(ctx, s.db, `SELECT id,task_id,job_id,kind,actor_id,actor_role,payload_json,at FROM (SELECT id,task_id,COALESCE(job_id,'') AS job_id,kind,actor_id,actor_role,payload_json,at,ROW_NUMBER() OVER (PARTITION BY task_id ORDER BY at DESC,id DESC) AS rn FROM events_columnstore WHERE workspace_id=? AND event_shard_key=task_id AND task_id IN (%s) AND kind='pull_request.opened') ranked WHERE rn=1`, documentWorkspace(ctx), ids)
 	if err != nil {
 		return nil, err
 	}
+	rows := ssBatchFailureRows(ctx, "ListLatestPullRequestEventsForTasks", "events", raw)
 	defer rows.Close()
 	for rows.Next() {
 		var e core.Event

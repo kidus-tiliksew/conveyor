@@ -591,6 +591,7 @@ func (s *Store) ListRequirementDeliveryEventsForTasks(ctx context.Context, taskI
 	if err != nil {
 		return nil, err
 	}
+	rows = pgBatchFailureRows(ctx, "ListRequirementDeliveryEventsForTasks", "events", rows)
 	defer rows.Close()
 	for rows.Next() {
 		var event db.Event

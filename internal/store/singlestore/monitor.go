@@ -1053,10 +1053,11 @@ func (s *Store) MonitorOriginsForTasks(ctx context.Context, taskIDs []string) (m
 	// The task sources are read first and matched in Go, so the observation
 	// read needs no correlated subquery.
 	kinds := map[string]string{}
-	taskRows, err := backendRows(ctx, s.db, "SELECT id,source FROM tasks WHERE workspace_id=? AND id IN ("+placeholders+")", args...)
+	rawTasks, err := backendRows(ctx, s.db, "SELECT id,source FROM tasks WHERE workspace_id=? AND id IN ("+placeholders+")", args...)
 	if err != nil {
 		return nil, translateBackendConflict(err)
 	}
+	taskRows := ssBatchFailureRows(ctx, "MonitorOriginsForTasks", "sources", rawTasks)
 	for taskRows.Next() {
 		var id, source string
 		if err := taskRows.Scan(&id, &source); err != nil {
@@ -1076,10 +1077,11 @@ func (s *Store) MonitorOriginsForTasks(ctx context.Context, taskIDs []string) (m
 	if len(kinds) == 0 {
 		return result, nil
 	}
-	rows, err := backendRows(ctx, s.db, "SELECT "+observationColumns+" FROM monitor_observations WHERE workspace_id=? AND task_id IN ("+placeholders+") ORDER BY task_id,created_at,identity", args...)
+	raw, err := backendRows(ctx, s.db, "SELECT "+observationColumns+" FROM monitor_observations WHERE workspace_id=? AND task_id IN ("+placeholders+") ORDER BY task_id,created_at,identity", args...)
 	if err != nil {
 		return nil, translateBackendConflict(err)
 	}
+	rows := ssBatchFailureRows(ctx, "MonitorOriginsForTasks", "observations", raw)
 	defer rows.Close()
 	for rows.Next() {
 		record, err := scanObservation(rows, ws)

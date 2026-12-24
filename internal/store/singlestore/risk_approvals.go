@@ -67,10 +67,11 @@ func (s *Store) ListTaskApprovalsForTasks(ctx context.Context, taskIDs []string)
 		args = append(args, id)
 	}
 	marks := strings.TrimSuffix(strings.Repeat("?,", len(taskIDs)), ",")
-	rows, err := documentRows(ctx, s.db, `SELECT task_id,payload_json FROM task_risk_approvals WHERE workspace_id=? AND task_id IN (`+marks+`)`, args...)
+	raw, err := documentRows(ctx, s.db, `SELECT task_id,payload_json FROM task_risk_approvals WHERE workspace_id=? AND task_id IN (`+marks+`)`, args...)
 	if err != nil {
 		return nil, err
 	}
+	rows := ssBatchFailureRows(ctx, "ListTaskApprovalsForTasks", "approvals", raw)
 	defer rows.Close()
 	for rows.Next() {
 		var taskID string

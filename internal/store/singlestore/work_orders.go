@@ -353,10 +353,11 @@ func (s *Store) listOrderColumns(ctx context.Context, db s2log.Executor, columns
 			args = append(args, id)
 		}
 	}
-	rows, err := documentRows(ctx, db, query+` ORDER BY created_at,id`, args...)
+	raw, err := documentRows(ctx, db, query+` ORDER BY created_at,id`, args...)
 	if err != nil {
 		return nil, err
 	}
+	rows := ssBatchFailureRows(ctx, "ListWorkOrdersForTasks", "orders", raw)
 	defer rows.Close()
 	out := []core.WorkOrder{}
 	for rows.Next() {
@@ -2710,11 +2711,12 @@ func (s *Store) ListWorkOrderClaimFailures(ctx context.Context, workOrderIDs []s
 	for _, id := range padStrings(workOrderIDs) {
 		args = append(args, id)
 	}
-	rows, err := documentRows(ctx, s.db, `SELECT work_order_id,consecutive_failures,first_failed_at,last_failed_at,error_class FROM work_order_claim_failures
+	raw, err := documentRows(ctx, s.db, `SELECT work_order_id,consecutive_failures,first_failed_at,last_failed_at,error_class FROM work_order_claim_failures
 		WHERE workspace_id=? AND work_order_id IN (`+paddedPlaceholders(len(workOrderIDs))+`) ORDER BY work_order_id`, args...)
 	if err != nil {
 		return nil, err
 	}
+	rows := ssBatchFailureRows(ctx, "ListWorkOrderClaimFailures", "failures", raw)
 	defer rows.Close()
 	for rows.Next() {
 		var record core.WorkOrderClaimFailure

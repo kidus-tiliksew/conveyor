@@ -84,7 +84,7 @@ func (s *Store) ListDependencyBlockers(ctx context.Context, taskIDs []string) (m
 	if len(taskIDs) == 0 {
 		return map[string]store.DependencyBlockers{}, nil
 	}
-	rows, err := documentBatchRows(ctx, s.db, `SELECT edge.task_id, dependency.id, dependency.state
+	raw, err := documentBatchRows(ctx, s.db, `SELECT edge.task_id, dependency.id, dependency.state
 		FROM task_dependencies edge
 		JOIN tasks dependency ON dependency.workspace_id=edge.workspace_id
 			AND dependency.id=edge.depends_on_task_id
@@ -94,6 +94,7 @@ func (s *Store) ListDependencyBlockers(ctx context.Context, taskIDs []string) (m
 	if err != nil {
 		return nil, err
 	}
+	rows := ssBatchFailureRows(ctx, "ListDependencyBlockers", "blockers", raw)
 	defer rows.Close()
 	result := map[string]store.DependencyBlockers{}
 	for rows.Next() {
