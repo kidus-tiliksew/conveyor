@@ -2350,13 +2350,21 @@ func (s *Server) listCallerAttentionTasks(w http.ResponseWriter, r *http.Request
 	s.writeActivityItems(w, r, page.Tasks, false, nil)
 }
 
+// readsUnscopedTasks reports the no-auth in-memory server that embedders use.
+// It has no configured workspace, and its tasks can name none. The request
+// still carries a stand-in workspace name, so the request alone cannot tell
+// this server from one with workspaces.
+func (s *Server) readsUnscopedTasks() bool {
+	compatibilityStore, supportsUnscopedActivity := s.Store.(store.UnscopedActivityStore)
+	return s.Workspace == "" && s.Workspaces == nil && supportsUnscopedActivity && compatibilityStore.SupportsUnscopedActivity()
+}
+
 // readTaskPage reads one page of the shared task filter. The no-auth
 // in-memory server used by embedders predates explicit workspace resolution.
 // Preserve that singleton compatibility path while production requests
 // continue through the workspace-scoped store page.
 func (s *Server) readTaskPage(ctx context.Context, query store.TaskOperationsQuery) (store.TaskPage, error) {
-	compatibilityStore, supportsUnscopedActivity := s.Store.(store.UnscopedActivityStore)
-	if s.Workspace == "" && s.Workspaces == nil && supportsUnscopedActivity && compatibilityStore.SupportsUnscopedActivity() {
+	if s.readsUnscopedTasks() {
 		tasks, err := s.Store.ListTasksFiltered(ctx, query.TaskFilter)
 		if err != nil {
 			return store.TaskPage{}, err

@@ -199,6 +199,11 @@ func (s *Server) readBoardOpenLanes(ctx context.Context, request boardLaneReques
 	if err != nil {
 		return nil, err
 	}
+	// The in-memory store lists the open tasks of every workspace. Only those
+	// of the request's workspace may be projected, counted, or paged.
+	if workspace, bound := store.WorkspaceFromContext(ctx); bound && !s.readsUnscopedTasks() {
+		tasks = slices.DeleteFunc(tasks, func(task core.Task) bool { return task.Workspace != workspace })
+	}
 	rows, err := s.boardLaneRows(ctx, tasks, request.opts)
 	if err != nil {
 		return nil, err

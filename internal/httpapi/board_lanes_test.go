@@ -44,7 +44,6 @@ type boardLaneRead struct {
 type boardLaneStore struct {
 	store.Store
 	store.CrateStore
-	unscoped bool
 	reads    []boardLaneRead
 	after    map[string]func()
 	failures map[string]int
@@ -62,7 +61,9 @@ type boardLaneStore struct {
 
 var errBoardLane = errors.New("board lane store failure text")
 
-func (s *boardLaneStore) SupportsUnscopedActivity() bool { return s.unscoped }
+func (s *boardLaneStore) SupportsUnscopedActivity() bool {
+	return s.Store.(store.UnscopedActivityStore).SupportsUnscopedActivity()
+}
 
 func (s *boardLaneStore) IsDurable() bool { return s.Store.IsDurable() }
 
@@ -108,13 +109,7 @@ func (s *boardLaneStore) ListTasksFilteredWithoutBody(ctx context.Context, filte
 		return nil, err
 	}
 	defer s.finish("open")
-	tasks, err := s.Store.ListTasksFilteredWithoutBody(ctx, filter)
-	// The memory store lists every workspace here. The SQL stores read only the
-	// request's workspace, so the fixture keeps that rule by the same context.
-	if workspace, _ := store.WorkspaceFromContext(ctx); !s.unscoped {
-		tasks = slices.DeleteFunc(tasks, func(task core.Task) bool { return task.Workspace != workspace })
-	}
-	return tasks, err
+	return s.Store.ListTasksFilteredWithoutBody(ctx, filter)
 }
 
 func (s *boardLaneStore) ListTaskPage(ctx context.Context, query store.TaskOperationsQuery) (store.TaskPage, error) {
@@ -123,6 +118,9 @@ func (s *boardLaneStore) ListTaskPage(ctx context.Context, query store.TaskOpera
 	}
 	defer s.finish("page")
 	page, err := s.Store.ListTaskPage(ctx, query)
+	if s.hidden == "" {
+		return page, err
+	}
 	page.Tasks = slices.DeleteFunc(page.Tasks, func(task core.Task) bool {
 		if task.ID != s.hidden {
 			return false
@@ -544,6 +542,7 @@ func TestBoardLanes(t *testing.T) {
 	t.Run("Names", testBoardLaneNames)
 	t.Run("Parity", testBoardLaneParity)
 	t.Run("Auth", testBoardLaneAuth)
+	t.Run("Workspaces", testBoardLaneWorkspaces)
 	t.Run("Singleton", testBoardLaneSingleton)
 	t.Run("Trace", testBoardLaneTraces)
 	t.Run("Scope", testBoardLaneScope)
@@ -1208,12 +1207,96 @@ func testBoardLaneAuth(t *testing.T) {
 	})
 }
 
-// An in-memory server without workspaces keeps the old unscoped page read.
+// The in-memory store answers the open read with the tasks of every workspace.
+// Neither route may project, count, or page a task of another one.
+func testBoardLaneWorkspaces(t *testing.T) {
+	f := newBoardLaneFixture(t)
+	// The two workspaces alternate in time, so a foreign row that got through
+	// would take a place on each page. Only beta has a task in review.
+	want := map[string][]string{}
+	for i := range 6 {
+		for j, workspace := range []string{"beta", "alpha"} {
+			task := boardLaneTask("implement", fmt.Sprintf("%s-open-%d", workspace, i))
+			task.Workspace = workspace
+			if workspace == "alpha" || i < 5 {
+				f.add(task, 10+2*i+j)
+				want[workspace] = append(want[workspace], task.ID)
+			}
+		}
+	}
+	review := boardLaneTask("review", "beta-review")
+	review.Workspace = "beta"
+	f.add(review, 5)
+	for _, workspace := range []string{"alpha", "beta"} {
+		done := boardLaneTask("done", workspace+"-done")
+		done.Workspace = workspace
+		f.add(done, 50)
+	}
+	// The store itself does return the foreign tasks to a request of alpha.
+	stored, err := f.st.ListTasksFilteredWithoutBody(f.context("alpha"), store.TaskFilter{Open: true, ExcludeBlueprintAnchors: true})
+	foreign := 0
+	for _, task := range stored {
+		if task.Workspace == "beta" {
+			foreign++
+		}
+	}
+	if err != nil || foreign != 6 || len(stored) != 12 {
+		t.Fatalf("the open read holds %d tasks, %d of them foreign (%v), want 12 and 6", len(stored), foreign, err)
+	}
+	get := func(workspace, path string) (*httptest.ResponseRecorder, []boardLaneRead) {
+		t.Helper()
+		f.st.reset()
+		response := f.send(path, func(r *http.Request) {
+			r.Header.Set("Authorization", "Bearer "+humanIntakeToken(core.WorkspaceRoleMaintainer))
+			r.Header.Set("X-Workspace-ID", workspace)
+		})
+		return response, f.st.reset()
+	}
+	reviews := map[string][]string{"alpha": {}, "beta": {"beta-review"}}
+	projected := map[string][]string{}
+	for workspace, ids := range want {
+		projected[workspace] = slices.Sorted(slices.Values(append(slices.Clone(ids), reviews[workspace]...)))
+	}
+	t.Run("all", func(t *testing.T) {
+		for workspace, ids := range want {
+			response, reads := get(workspace, "/v1/board/lanes?limit=2")
+			lanes := boardLaneAll(t, response)
+			lanes["implement"].want(t, workspace+" implement", ids[:2], len(ids), 2, 0)
+			lanes["review"].want(t, workspace+" review", reviews[workspace], len(reviews[workspace]), 2, 0)
+			lanes["done"].want(t, workspace+" done", []string{workspace + "-done"}, 1, 2, 0)
+			if got := boardLaneBatches(reads, "inputs"); !reflect.DeepEqual(got, [][]string{projected[workspace], {workspace + "-done"}}) {
+				t.Fatalf("%s projected %v, want only %v and its finished task", workspace, got, projected[workspace])
+			}
+		}
+	})
+	t.Run("single", func(t *testing.T) {
+		for workspace, ids := range want {
+			var paged []string
+			for offset := 0; offset <= len(ids); offset += 2 {
+				response, reads := get(workspace, fmt.Sprintf("/v1/board/lanes/implement?limit=2&offset=%d", offset))
+				page := boardLaneOne(t, response)
+				page.want(t, fmt.Sprintf("%s implement at offset %d", workspace, offset), ids[min(offset, len(ids)):min(offset+2, len(ids))], len(ids), 2, offset)
+				boardLaneHeaders(t, response, len(ids), 2, offset)
+				paged = append(paged, page.ids(t)...)
+				if got := boardLaneBatches(reads, "inputs"); !reflect.DeepEqual(got, [][]string{projected[workspace]}) {
+					t.Fatalf("%s projected %v, want only %v", workspace, got, projected[workspace])
+				}
+			}
+			if !slices.Equal(paged, ids) {
+				t.Fatalf("%s implement by pages = %v, want %v", workspace, paged, ids)
+			}
+			response, _ := get(workspace, "/v1/board/lanes/review")
+			boardLaneOne(t, response).want(t, workspace+" review", reviews[workspace], len(reviews[workspace]), 30, 0)
+		}
+	})
+}
+
+// An in-memory server without workspaces keeps the old unscoped reads. Its
+// request carries a stand-in workspace name that no task has.
 func testBoardLaneSingleton(t *testing.T) {
 	f := newBoardLaneFixture(t)
 	server := NewServer(f.st)
 	server.nextActionClock = f.server.nextActionClock
-	f.st.unscoped = true
 	ctx := store.WithActor(t.Context(), store.SystemActor())
 	for i, lane := range []string{"implement", "done", "done", "done"} {
 		task := boardLaneTask(lane, fmt.Sprintf("single-%d", i))
@@ -1296,9 +1379,6 @@ func testBoardLaneTraces(t *testing.T) {
 
 func testBoardLaneScope(t *testing.T) {
 	f := newBoardLaneFixture(t)
-	// One validation state for every request leaves the scope as the only
-	// difference between tags of equal bodies.
-	f.st.validation = &store.ActivityValidation{EventCount: 1}
 	const base = "/v1/board/lanes/triage"
 	plain, tag := f.stable(base)
 	maintainer := func(workspace string) func(*http.Request) {
@@ -1347,6 +1427,14 @@ func testBoardLaneScope(t *testing.T) {
 	f.members.setRole(intakeOwner(core.WorkspaceRoleOperator), "alpha", core.WorkspaceRoleViewer)
 	refuse("the same caller with fewer grants", base, tag, true, nil)
 	f.members.setRole(intakeOwner(core.WorkspaceRoleOperator), "alpha", core.WorkspaceRoleOperator)
+
+	// Every request read one equal validation state, so the scope is the only
+	// difference between the tags of equal bodies.
+	for i, validation := range f.st.validated {
+		if validation != f.st.validated[0] {
+			t.Fatalf("validation read %d of %d differs from the first", i, len(f.st.validated))
+		}
+	}
 
 	for _, path := range []string{base, "/v1/board/lanes/done", "/v1/board/lanes"} {
 		_, tag := f.stable(path)
