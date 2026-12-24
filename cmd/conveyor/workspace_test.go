@@ -416,6 +416,21 @@ func (f *workspaceFixture) archives(id, name string) {
 	f.reset()
 }
 
+// restores proves the same for the archived list and the restore request.
+func (f *workspaceFixture) restores(id, name string) {
+	f.t.Helper()
+	if _, err := f.archive(id, name+"\n"); err != nil {
+		f.t.Fatal(err)
+	}
+	if output, err := f.run("workspace", "archived"); err != nil || !strings.Contains(output, "\n"+id+"\t") {
+		f.t.Fatalf("control list: error = %v, output = %q", err, output)
+	}
+	if _, err := f.run("workspace", "restore", id); err != nil || f.find(id).Archived || len(f.events) != 2 {
+		f.t.Fatalf("control restore of %s: error = %v, events = %q, steps = %q", id, err, f.events, f.steps())
+	}
+	f.reset()
+}
+
 // control proves that an ordinary command still sends the selected workspace.
 func (f *workspaceFixture) control(want string) {
 	f.t.Helper()
@@ -840,6 +855,7 @@ func TestWorkspaceHintServer(t *testing.T) {
 func TestWorkspaceOutput(t *testing.T) {
 	f := newWorkspaceFixture(t)
 	f.archives("alpha", "Alpha  Ops")
+	f.restores("alpha", "Alpha  Ops")
 	for i, start := range []string{"This workspace", "Unfinished", "Type the"} {
 		f.refused(start, badOutputText, append(slices.Clone(archiveSteps[:2+i]), "failed write"), func() (string, error) {
 			return f.archiveOn(&workspaceTerminal{server: f.workspaceServer, input: "Alpha  Ops\n", failWrite: start}, "alpha")
@@ -1124,6 +1140,7 @@ func TestWorkspaceRestore(t *testing.T) {
 
 func TestWorkspaceRestoreSettings(t *testing.T) {
 	f := newWorkspaceFixture(t)
+	f.restores("alpha", "Alpha  Ops")
 	const message = "The workspace was not restored and stays archived. Its settings do not load on this server. The person who runs the server has to look at the server log."
 	if _, err := f.archive("alpha", "Alpha  Ops\n"); err != nil {
 		t.Fatal(err)
@@ -1197,6 +1214,7 @@ func TestWorkspaceRestoreDefault(t *testing.T) {
 func TestWorkspaceReceipt(t *testing.T) {
 	f := newWorkspaceFixture(t)
 	f.archives("alpha", "Alpha  Ops")
+	f.restores("alpha", "Alpha  Ops")
 	const receipt = `{"id":"alpha","archived":true,"archived_at":"2026-12-24T09:30:00Z","archived_by":"usr-owner"}`
 	archive := func() (string, error) { return f.archive("alpha", "Alpha  Ops\n") }
 	restore := func() (string, error) { return f.run("workspace", "restore", "alpha") }
@@ -1254,6 +1272,7 @@ func TestWorkspaceReceipt(t *testing.T) {
 func TestWorkspaceRefusal(t *testing.T) {
 	f := newWorkspaceFixture(t)
 	f.archives("alpha", "Alpha  Ops")
+	f.restores("alpha", "Alpha  Ops")
 	restore := func(id string) func() (string, error) {
 		return func() (string, error) { return f.run("workspace", "restore", id) }
 	}
@@ -1304,6 +1323,7 @@ func TestWorkspaceRefusal(t *testing.T) {
 func TestWorkspaceSignIn(t *testing.T) {
 	f := newWorkspaceFixture(t)
 	f.archives("alpha", "Alpha  Ops")
+	f.restores("alpha", "Alpha  Ops")
 	commands := map[string]func() (string, error){
 		alphaPreview: func() (string, error) { return f.archive("alpha", "Alpha  Ops\n") },
 		firstPage:    func() (string, error) { return f.run("workspace", "archived") },
@@ -1387,6 +1407,10 @@ func TestWorkspaceExit(t *testing.T) {
 
 func TestWorkspaceCommands(t *testing.T) {
 	f := newWorkspaceFixture(t)
+	// The recorder sees the working commands, so an empty trace of a refusal
+	// below means that it sent nothing.
+	f.archives("alpha", "Alpha  Ops")
+	f.restores("alpha", "Alpha  Ops")
 	const note = "These commands use no default workspace and ignore --workspace."
 	for path, text := range map[string]string{
 		"workspace":          "Archive, list or restore workspaces.",
@@ -1395,7 +1419,7 @@ func TestWorkspaceCommands(t *testing.T) {
 		"workspace restore":  "Restore an archived workspace.",
 	} {
 		output, err := f.run(append(strings.Fields(path), "--help")...)
-		if err != nil || !strings.HasPrefix(output, text+"\n\n"+note+"\n\nUsage:\n") {
+		if err != nil || !strings.HasPrefix(output, text+"\n\n"+note+"\n\nUsage:\n") || !strings.Contains(output, "Global Flags:\n      --server string ") {
 			t.Fatalf("%s --help: error = %v, output = %q", path, err, output)
 		}
 		command, _, err := newRootCmd().Find(strings.Fields(path))
@@ -1430,9 +1454,4 @@ func TestWorkspaceCommands(t *testing.T) {
 		refuse(badArgumentsText, "workspace", "archive", id)
 		refuse(badArgumentsText, "workspace", "restore", id)
 	}
-	// The same recorder sees a request of the working siblings.
-	if _, err := f.run("workspace", "archived"); err != nil {
-		t.Fatal(err)
-	}
-	f.wantSteps("sibling", firstPage, "empty")
 }
