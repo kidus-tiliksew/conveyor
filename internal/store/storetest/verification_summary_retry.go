@@ -549,10 +549,20 @@ func runSummaryAlarm(t *testing.T, fresh func(*testing.T) Fixture) {
 	start := summaryStart()
 	scheduled := c.failRound(t, start)
 	due := *scheduled.NextAttemptAt
+	// A backend with peers can echo another deadline without its time. The hub
+	// folds the two into one notice without a time, which means "read the stored
+	// deadline now" and so finds the same time.
 	for {
-		if n := awaitNotice(t, notices, "deadline notice of the automatic round"); n.At.Equal(due) {
+		if n := awaitNotice(t, notices, "deadline notice of the automatic round"); n.At.Equal(due) || n.At.IsZero() && c.x.Backend.IsDurable() {
 			break
 		}
+	}
+	failed := c.events(t, store.VerificationDeliveryFailedEvent)
+	if len(failed) != 1 {
+		t.Fatalf("%d failed rounds recorded, want 1", len(failed))
+	}
+	if n, raised := store.EventDeadlineNotice(c.x.Workspace, failed[0].Kind, failed[0].Payload, failed[0].At); !raised || !n.At.Equal(due) {
+		t.Fatalf("the stored event raises %+v, want the deadline %s", n, due)
 	}
 	if at := c.nextRetry(t, start); !at.Equal(due) {
 		t.Fatalf("next stored deadline %s, want %s", at, due)
@@ -863,17 +873,26 @@ func runSummaryRaces(t *testing.T, fresh func(*testing.T) Fixture) {
 		c := newSummaryCase(t, fresh(t), 1)
 		scheduled := c.failRound(t, summaryStart())
 		job := c.job(t)
+		// The two writers take the same locks. A deadline well under the
+		// database's own lock timeout fails the case if one blocks the other.
+		person, cancel := context.WithTimeout(c.person("usr-one"), 20*time.Second)
+		defer cancel()
 		errs := race(
-			func() error { _, err := c.retry(c.person("usr-one"), "race-1"); return err },
+			func() error { _, err := c.retry(person, "race-1"); return err },
 			func() error {
 				ctx, _ := c.reconcileContext(*scheduled.NextAttemptAt)
-				return retryVerificationDeliveryBusy(ctx, c.x.Backend.ReconcileVerificationDeliveries)
+				return c.x.Backend.ReconcileVerificationDeliveries(ctx)
 			},
 		)
-		requireOK(t, errs[1])
 		if errs[0] != nil {
 			requireDeliveryRefusal(t, errs[0], store.VerificationDeliveryNotFailedCode)
 		}
+		// A pass that met the person's retry skips the key and reports it. A
+		// pass after the race has nothing left to start.
+		if errs[1] != nil && !errors.Is(errs[1], store.ErrVerificationDeliveryBusy) {
+			t.Fatal(errs[1])
+		}
+		c.reconcileOK(t, *scheduled.NextAttemptAt)
 		oneRound(t, c, job)
 	})
 	t.Run("person and discard", func(t *testing.T) {
