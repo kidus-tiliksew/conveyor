@@ -1,6 +1,6 @@
 ---
 name: conveyor-plain-english
-description: Write Conveyor text for people and agents under the plain-English profile, with its rules, word list for people, names for people, exemptions, and glossary of Conveyor names. Use it when you write text for a person who manages tasks or for an agent. This text includes timeline text, operator questions, gate offers, skill or playbook text, dashboard interface text, `conveyor` or `conveyord` messages, the opening of an execution plan, a pull request summary, a document proposal note, and new or changed requirements, System Design documents, and decisions.
+description: Write Conveyor text for people and agents under the plain-English profile, with its rules, word list for people, names for people, exemptions, and glossary of Conveyor names. Use it when you write text for a person who manages tasks or for an agent. This text includes timeline text, operator questions, gate offers, skill or playbook text, dashboard interface text, `conveyor` or `conveyord` messages, a task description, the opening of an execution plan, a pull request summary, a document proposal note, and new or changed requirements, System Design documents, and decisions.
 ---
 
 # Conveyor plain-English profile
@@ -23,9 +23,9 @@ Non-negotiables, restated:
 - Put each identifier after its meaning in the same sentence.
 - In a question, state the product or code choice, then the effect of each
   answer, then the gate.
-- Apply the profile, as advice, to the opening of an execution plan, a pull
-  request summary, a document proposal note, and new or changed requirements,
-  System Design documents, and decisions.
+- Apply the profile, as advice, to a task description, the opening of an
+  execution plan, a pull request summary, a document proposal note, and new or
+  changed requirements, System Design documents, and decisions.
 - Never change code, identifiers, commands, paths, quoted text, or official
   names.
 - Treat a profile finding as advice. No gate, CI job, or validator fails on a

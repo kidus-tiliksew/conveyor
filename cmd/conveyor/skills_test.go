@@ -380,10 +380,12 @@ var personWordList = [][]string{
 // The plain-English profile, its wrapper, and the planning playbook carry the
 // rules for text that a person reads, in the source, embedded, and installed
 // copies: the reader, the word list for people with one meaning each, meaning
-// before identifier, the names for people, choice first, the wider scope,
-// the repaired examples, and the decision form (req-readable-agent-text AC-2.1
-// to AC-2.3, AC-2.5; DEC-186(1) to (5), (7), (8)). The test checks guidance
-// text only, never whether agent output meets the profile (DEC-126(4)).
+// before identifier, the names for people, choice first, the scope with task
+// descriptions in it, the repaired examples, and the decision form. The
+// repository guidance states the same scope. An old exemption left beside the
+// new scope would tell an agent two opposite things, so each file must hold the
+// current text and none of the old. The test checks guidance text only, never
+// whether a person's or an agent's prose meets the profile.
 func TestPlainEnglishGuidanceShipsPersonTextRules(t *testing.T) {
 	t.Parallel()
 	required := map[string][]string{
@@ -396,7 +398,11 @@ func TestPlainEnglishGuidanceShipsPersonTextRules(t *testing.T) {
 			"Before: See AC-2.1. After: Explain each unfamiliar factory word in the same sentence (AC-2.1).",
 			"- The opening section of an execution plan, the summary of a pull request body, and the note that goes with a document proposal (req-readable-agent-text AC-2.5).",
 			"- Requirements, System Design documents, and decisions, as [Documents for the person who confirms them](#documents-for-the-person-who-confirms-them) describes (DEC-186(8)).",
-			"The profile does not apply to these kinds of text (DEC-126(3)): - Reference documents. - Task bodies.",
+			"- Task descriptions, which people read before the work starts (DEC-291(2)).",
+			"This text includes task descriptions, questions, gate offers, status lines, timeline text, dashboard text, and command messages.",
+			"The profile does not apply to reference documents (DEC-291(3)).",
+			"The profile never changes code, identifiers, commands, paths, quoted text, or official names (DEC-291(3)).",
+			"A profile finding is advice (DEC-291(4)).",
 			"- Open the statement of a decision with one sentence that says what is decided.",
 			"- Write a statement with more than one rule as a numbered list. Put one rule in each item.",
 			"- **Requirement.** After the title, say what people get and why.",
@@ -420,7 +426,9 @@ func TestPlainEnglishGuidanceShipsPersonTextRules(t *testing.T) {
 			"Write text for a person to \"you\". Give each factory word outside the word list for people its meaning in the same sentence.",
 			"Put each identifier after its meaning in the same sentence.",
 			"In a question, state the product or code choice, then the effect of each answer, then the gate.",
-			"Apply the profile, as advice, to the opening of an execution plan, a pull request summary, a document proposal note, and new or changed requirements, System Design documents, and decisions.",
+			"`conveyor` or `conveyord` messages, a task description, the opening of an execution plan, a pull request summary, a document proposal note, and new or changed requirements, System Design documents, and decisions.",
+			"Apply the profile, as advice, to a task description, the opening of an execution plan, a pull request summary, a document proposal note, and new or changed requirements, System Design documents, and decisions.",
+			"Never change code, identifiers, commands, paths, quoted text, or official names.",
 		},
 		"conveyor-plan/conveyor-planning.md": {
 			"State one choice in one sentence. Add at most 5 numbered rules. In `context`, explain why. Name the requirement it serves and any decision it replaces there. In `alternatives_rejected`, give each option and why you rejected it in one sentence (DEC-189; DEC-191).",
@@ -436,6 +444,13 @@ func TestPlainEnglishGuidanceShipsPersonTextRules(t *testing.T) {
 			"This step serves AC-2.1.",
 			"Reply with one of these words: approve, changes, or wait.",
 			"The operator can revise that design or the plan.",
+			"Task bodies.",
+			"DEC-126",
+			"DEC-213",
+		},
+		"conveyor-plain-english/SKILL.md": {
+			"Task bodies",
+			"task bodies",
 		},
 		"conveyor-plan/conveyor-planning.md": {
 			"<the posture, one enforceable sentence>",
@@ -500,6 +515,17 @@ func TestPlainEnglishGuidanceShipsPersonTextRules(t *testing.T) {
 		}
 		check("embedded", file, embedded)
 	}
+	guidance, err := os.ReadFile(filepath.Join("..", "..", "AGENTS.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	required["AGENTS.md"] = []string{
+		"interface, a task description, or a `conveyor` or `conveyord` message follows the `conveyor-plain-english` profile in [docs/playbooks/conveyor-plain-english.md](docs/playbooks/conveyor-plain-english.md) (DEC-291).",
+		"A profile finding is advice. No gate, CI job, or validator fails on a profile finding alone.",
+	}
+	retired["AGENTS.md"] = []string{"DEC-213"}
+	check("source", "AGENTS.md", guidance)
+	delete(required, "AGENTS.md")
 	base := t.TempDir()
 	destinations := skillDestinations(base, supportedSkillTools, false)
 	if _, _, err := installEmbeddedSkillsForDestinations(base, destinations, "v1"); err != nil {
@@ -1248,6 +1274,219 @@ func TestShortDocumentGuidanceShipsContentAndLimits(t *testing.T) {
 	}
 }
 
+// guidanceCopy is one shipped copy of a guidance file, with its line breaks
+// folded so that a test does not depend on where the text wraps.
+type guidanceCopy struct {
+	label, text string
+}
+
+// guidanceCopies reads a repository file and, when it ships in a binary, the
+// embedded copy too: an agent reads the embedded one.
+func guidanceCopies(t *testing.T, source string) []guidanceCopy {
+	t.Helper()
+	// A quoted example compares without its blockquote markers.
+	fold := func(content []byte) string { return wordsOutsideBlockquotes(string(content)) }
+	content, err := os.ReadFile(filepath.Join("..", "..", filepath.FromSlash(source)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	copies := []guidanceCopy{{"source " + source, fold(content)}}
+	for _, asset := range embeddedSkillManifest {
+		if filepath.ToSlash(asset.sourcePath) != source {
+			continue
+		}
+		embedded, err := embeddedSkills.ReadFile(asset.assetPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		copies = append(copies, guidanceCopy{"embedded " + asset.assetPath, fold(embedded)})
+	}
+	if role, ok := strings.CutPrefix(source, "pack/"); ok {
+		embedded, err := embeddedpack.RoleFiles.ReadFile(role)
+		if err != nil {
+			t.Fatal(err)
+		}
+		copies = append(copies, guidanceCopy{"embedded " + source, fold(embedded)})
+	}
+	return copies
+}
+
+// Every surface that tells someone how to file a task teaches the same short
+// description for people. If one of them kept another limit or audience, the
+// description would depend on the page that the writer opened. The test reads
+// guidance only and measures nobody's prose.
+func TestShortTaskDescriptionGuidance(t *testing.T) {
+	t.Parallel()
+	const (
+		audience  = "for people, not for agents"
+		wordLimit = "at most 200 words"
+		sentence  = "at most 25 words in a sentence"
+		ceilings  = "These limits are ceilings, not targets."
+		links     = "one optional `Links:` line"
+		advice    = "refuses no task."
+	)
+	rules := []struct{ name, fragment string }{
+		{"written for people", audience},
+		{"what stays the same", "what stays the same"},
+		{"reason", "why it matters"},
+		{"word limit", wordLimit},
+		{"sentence limit", sentence},
+		{"optional Links line", links},
+		{"warnings refuse nothing", advice},
+	}
+	// The full guides also state how the limits and the warnings work.
+	counting := []string{
+		ceilings,
+		"A word is a run without white space that contains a letter. Every word counts, code blocks included. Exactly 200 or 25 passes.",
+		"The checks look for file paths, file-and-line anchors, route lists, schemas, code values, edit steps, and checklists. They find common forms only",
+		"Show why a task stopped so you know what to do next. Keep the same choices for how to continue.",
+		"summarize the outcome and name the source",
+		"when there is nothing to cite",
+	}
+	for source, extra := range map[string][]string{
+		"docs/playbooks/conveyor-task-filing.md":             counting,
+		"docs/tasks.md":                                      counting,
+		".claude/skills/conveyor-file-tasks/SKILL.md":        {ceilings, "leave it out only when there is nothing to cite"},
+		"docs/playbooks/conveyor-planning.md":                {ceilings, "Leave the line out only when there is nothing to cite."},
+		".claude/skills/conveyor-plan/SKILL.md":              nil,
+		"plugins/conveyor/skills/conveyor-operator/SKILL.md": {ceilings, "summarize the outcome and give the source URL"},
+		"pack/roles/planning.md": {
+			ceilings,
+			"Leave the line out only when there is nothing to cite.",
+			"A bundle carries no plan.",
+			"Give the evidence for a task proposal in `response_text`, never in a task `body`.",
+		},
+	} {
+		for _, copied := range guidanceCopies(t, source) {
+			for _, rule := range rules {
+				if !strings.Contains(copied.text, rule.fragment) {
+					t.Errorf("%s does not state the rule %q: missing %q", copied.label, rule.name, rule.fragment)
+				}
+			}
+			for _, fragment := range extra {
+				if !strings.Contains(copied.text, fragment) {
+					t.Errorf("%s lacks %q", copied.label, fragment)
+				}
+			}
+			for _, obsolete := range []string{
+				"400 words",
+				"Include the issue body",
+				"evidence in document revisions and task proposals",
+				"Add the durable policy.",
+				"Use the policy in dispatch.",
+				"Render the policy state.",
+			} {
+				if strings.Contains(copied.text, obsolete) {
+					t.Errorf("%s still carries %q", copied.label, obsolete)
+				}
+			}
+		}
+	}
+}
+
+// The plan holds the evidence and the technical contract. A guide that also
+// asked for them in the description would bring the long descriptions back, so
+// each file must place them in the plan before the old body template counts as
+// gone.
+func TestTaskFilingGuidancePutsTechnicalWorkInThePlan(t *testing.T) {
+	t.Parallel()
+	for source, required := range map[string][]string{
+		"docs/playbooks/conveyor-task-filing.md": {
+			"Do not open with a `#` or `##` summary heading.",
+			"### Put technical work in the plan",
+			"Put the recorded actor/source, event ID, and timestamp in the plan. State unknown attribution as unknown.",
+			"Put the anchors and the `origin/<base>` commit that you read in the plan, not in the description.",
+			"State it explicitly in each plan: which files each sibling owns",
+			"**Verification notes.** Add them only where they apply.",
+			"Never write a criterion requiring an operator-only act",
+			"When a task needs no plan, describe the result that a person can observe and what must stay the same. That is enough to judge when the task is done.",
+		},
+		".claude/skills/conveyor-file-tasks/SKILL.md": {
+			"Put evidence, file paths, line anchors, edit steps, and done checklists in the execution plan.",
+			"sibling plans declare file ownership and migration- number starts",
+			"no acceptance criterion may require an operator-only act",
+			"When a task needs no plan, describe the observable result and what must stay the same.",
+		},
+		"AGENTS.md": {
+			"Put the technical detail that they ask for in the execution plan, not in the task description:",
+			"List it in the plan when the task touches edge kinds.",
+			"for web-only work, state in the plan that regenerating `internal/httpapi/dashboard` is expected build output",
+		},
+		"pack/roles/spec.md": {
+			"Put file paths, schemas, route lists, constants, and edit steps in the plan.",
+			"Record each piece of evidence in the plan with its source and the base commit.",
+			"Find the files that each sibling task owns and where migration numbers start.",
+			"Use an operator checkpoint, never an operator act.",
+			"Add verification notes only where they apply.",
+		},
+	} {
+		for _, copied := range guidanceCopies(t, source) {
+			for _, fragment := range required {
+				if !strings.Contains(copied.text, fragment) {
+					t.Errorf("%s lacks %q", copied.label, fragment)
+				}
+			}
+			for _, obsolete := range []string{
+				"Structure that has survived contact with the agents:",
+				"Numbered contract items, most important first.",
+				"`## Boundaries`",
+				"`## Exit`",
+				"write it for them, not for the operator",
+				"opening paragraph",
+			} {
+				if strings.Contains(copied.text, obsolete) {
+					t.Errorf("%s still asks for the old task body: %q", copied.label, obsolete)
+				}
+			}
+		}
+	}
+
+	// These parts of the contract must sit under the plan heading, not in the
+	// steps that describe the description.
+	for _, copied := range guidanceCopies(t, "docs/playbooks/conveyor-task-filing.md") {
+		_, style, found := strings.Cut(copied.text, "## Body house style ")
+		style, _, ended := strings.Cut(style, "## Authority boundary in acceptance criteria")
+		description, plan, split := strings.Cut(style, "### Put technical work in the plan ")
+		if !found || !ended || !split {
+			t.Errorf("%s has no plan heading inside its body house style", copied.label)
+			continue
+		}
+		for _, fragment := range []string{
+			"`file.go:line` anchors",
+			"Carry evidence inline in the plan",
+			"conformance suites extend, never shrink",
+			"ending with the gates the repository's validation documentation names for the touched scope",
+			"the gate is exact-head green CI recorded in the pull request body",
+		} {
+			if !strings.Contains(plan, fragment) {
+				t.Errorf("%s does not put %q in the plan", copied.label, fragment)
+			}
+			if strings.Contains(description, fragment) {
+				t.Errorf("%s asks for %q in the description", copied.label, fragment)
+			}
+		}
+	}
+}
+
+// A server without a role override serves the prompts that its binary embeds,
+// so both changed prompts must ship exactly as the repository holds them.
+func TestEmbeddedPlanningAndSpecRolesMatchRepositorySources(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"planning.md", "spec.md"} {
+		source, err := os.ReadFile(filepath.Join("..", "..", "pack", "roles", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		embedded, err := embeddedpack.RoleFiles.ReadFile("roles/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(source) == 0 || !bytes.Equal(source, embedded) {
+			t.Errorf("embedded role %s differs from its repository source", name)
+		}
+	}
+}
+
 func TestQueueOversightSkillsShipFrozenPolicyAndExactHeadDiscipline(t *testing.T) {
 	t.Parallel()
 	base := t.TempDir()
@@ -1263,9 +1502,9 @@ func TestQueueOversightSkillsShipFrozenPolicyAndExactHeadDiscipline(t *testing.T
 		{
 			path: filepath.Join("conveyor-file-tasks", "conveyor-task-filing.md"),
 			required: []string{
-				"People and agents who missed the filing session read task bodies.",
+				"People who missed the filing session read task descriptions.",
 				"Attribute actions and observations to people by name, never by personal host aliases, SSH config names, home-directory paths, or IP addresses",
-				"Carry evidence inline in the body, or cite an uploaded artifact or a PR/task/event reference",
+				"Carry evidence inline in the plan, or cite an uploaded artifact or a PR/task/event reference",
 				"Never point at a file that only one machine can read",
 				"Do not tell the implementer to preserve or rely on state that exists only on the filer's machine",
 				"replace “verified on `<personal SSH alias>`” with “verified by `<operator name>` on their development server”",
@@ -1280,9 +1519,10 @@ func TestQueueOversightSkillsShipFrozenPolicyAndExactHeadDiscipline(t *testing.T
 		{
 			path: filepath.Join("conveyor-file-tasks", "SKILL.md"),
 			required: []string{
-				"Write task bodies for people and agents who never saw the filing session:",
+				"Write task descriptions for people, not for agents.",
+				"People who never saw the filing session read the description:",
 				"attribute actions and observations to people by name, never personal host aliases, SSH config names, home-directory paths, or IP addresses",
-				"carry evidence inline or cite an uploaded artifact or a PR/task/event reference",
+				"In the plan, carry evidence inline or cite an uploaded artifact or a PR/task/event reference",
 				"Never point to a file only one machine can read. Never require anyone to preserve or rely on state only the filer has.",
 			},
 		},

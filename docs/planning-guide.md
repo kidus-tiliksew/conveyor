@@ -122,6 +122,11 @@ Once the documents are confirmed, the agent files the tasks. For work that chang
 no document, skip all of this and ask the agent to file tasks with
 `conveyor-file-tasks`.
 
+Each task description is written for you. It says what changes, why, and what stays
+the same, in at most 200 words. The technical detail goes in the execution plan.
+Conveyor warns about a long or technical description, and refuses no task. See
+[Write the description](tasks.md#write-the-description) for the rule and an example.
+
 ## Further reading
 
 See [The document corpus](document-corpus.md) for what each document is, and
