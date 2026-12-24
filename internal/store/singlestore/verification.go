@@ -764,28 +764,50 @@ func (s *Store) RunVerificationDelivery(ctx context.Context, a queue.Verificatio
 	}))
 }
 
-// tryVerificationDeliveryTaskTx locks the task's row and returns its state, or
-// store.ErrVerificationDeliveryBusy when another transaction keeps the row past
-// keyLockWait. The pass holds the pull request's lock here, and an evidence
-// write may hold the row while it waits for that lock, so the pass gives up
-// instead of waiting. The ended deadline drops the pass's own connection, whose
-// transaction rolls back.
-func tryVerificationDeliveryTaskTx(ctx context.Context, tx *sql.Tx, ws, taskID string) (core.TaskState, error) {
-	acquireCtx, cancel := context.WithTimeout(ctx, keyLockWait)
-	defer cancel()
+// tryVerificationDeliveryLocksTx takes the task's row and then the pull
+// request's lock for the reconcile pass, and returns the task's state. Each wait
+// is bounded by keyLockWait, and a lock another transaction keeps longer gives
+// store.ErrVerificationDeliveryBusy.
+//
+// The order matters more here than elsewhere. SingleStore goes on running a
+// statement whose client gave up, and its transaction keeps every lock it holds
+// until that statement ends. A pass that gave up on the task's row while it held
+// the pull request's lock would block the evidence write that holds the row and
+// waits for the lock. In this order an abandoned wait holds nothing that a
+// holder of the awaited lock needs.
+func tryVerificationDeliveryLocksTx(ctx context.Context, tx *sql.Tx, ws, key string) (core.TaskState, error) {
+	var taskID string
+	if err := tx.QueryRowContext(ctx, `SELECT task_id FROM verification_publication_deliveries WHERE workspace_id=? AND pr_key=? LIMIT 1`, ws, key).Scan(&taskID); err != nil {
+		return "", err
+	}
+	bounded := func(lock func(context.Context) error) error {
+		acquireCtx, cancel := context.WithTimeout(ctx, keyLockWait)
+		defer cancel()
+		err := lock(acquireCtx)
+		if err == nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		var driverErr *mysql.MySQLError
+		if errors.Is(acquireCtx.Err(), context.DeadlineExceeded) || errors.As(err, &driverErr) && driverErr.Number == 1205 {
+			return store.ErrVerificationDeliveryBusy
+		}
+		return err
+	}
 	var state string
-	err := tx.QueryRowContext(acquireCtx, `SELECT state FROM tasks WHERE workspace_id=? AND id=? FOR UPDATE`, ws, taskID).Scan(&state)
-	if err == nil {
-		return core.TaskState(state), nil
+	if err := bounded(func(ctx context.Context) error {
+		return notFound(tx.QueryRowContext(ctx, `SELECT state FROM tasks WHERE workspace_id=? AND id=? FOR UPDATE`, ws, taskID).Scan(&state), "task %s", taskID)
+	}); err != nil {
+		return "", err
 	}
-	if ctx.Err() != nil {
-		return "", ctx.Err()
+	if err := bounded(func(ctx context.Context) error {
+		return lockKey(ctx, tx, verificationDeliveryLockName(ws, key))
+	}); err != nil {
+		return "", err
 	}
-	var driverErr *mysql.MySQLError
-	if errors.Is(acquireCtx.Err(), context.DeadlineExceeded) || errors.As(err, &driverErr) && driverErr.Number == 1205 {
-		return "", store.ErrVerificationDeliveryBusy
-	}
-	return "", notFound(err, "task %s", taskID)
+	return core.TaskState(state), claimVerificationDeliveryTx(ctx, tx, ws, key)
 }
 
 // ReconcileVerificationDeliveries converges due deliveries for each
@@ -795,12 +817,12 @@ func tryVerificationDeliveryTaskTx(ctx context.Context, tx *sql.Tx, ws, taskID s
 //
 // The pass never waits on a delivery lock. It reads the due window without a
 // lock, then gives each key its own short transaction on its own connection
-// that tries the key's lock for at most keyLockWait and skips the key when
-// another transaction keeps it. A change that records a task event tries the
-// task's row the same way. No transaction of the pass holds an event-log
-// position lock while it waits for a key. After every other key commits, a
-// skipped key makes the pass return ErrVerificationDeliveryBusy, so its caller
-// runs it again.
+// that tries the task's row and the key's lock for at most keyLockWait each and
+// skips the key when another transaction keeps one. A lock of the pass alone
+// keeps two passes from settling one key at the same time. No transaction of the
+// pass holds an event-log position lock while it waits for a key. After every
+// other key commits, a skipped key makes the pass return
+// ErrVerificationDeliveryBusy, so its caller runs it again.
 func (s *Store) ReconcileVerificationDeliveries(ctx context.Context) error {
 	ctx = dbmetrics.WithReadLabel(ctx, "ReconcileVerificationDeliveries")
 	ws, err := workspace(ctx)
@@ -827,8 +849,9 @@ func (s *Store) ReconcileVerificationDeliveries(ctx context.Context) error {
 	busy := false
 	for _, key := range keys {
 		var repaired, discarded []string
-		held, err := s.withKeyTx(ctx, verificationDeliveryLockName(ws, key), func(tx *sql.Tx) error {
-			if err := claimVerificationDeliveryTx(ctx, tx, ws, key); err != nil {
+		held, err := s.withKeyTx(ctx, "verification-delivery-pass:"+ws+":"+key, func(tx *sql.Tx) error {
+			state, err := tryVerificationDeliveryLocksTx(ctx, tx, ws, key)
+			if err != nil {
 				return err
 			}
 			latest, err := verificationDeliveryLatestGenerationTx(ctx, tx, ws, key)
@@ -842,10 +865,6 @@ func (s *Store) ReconcileVerificationDeliveries(ctx context.Context) error {
 			}
 			for _, d := range ds {
 				rule := func() (store.VerificationDeliveryRule, error) {
-					state, err := tryVerificationDeliveryTaskTx(ctx, tx, ws, d.TaskID)
-					if err != nil {
-						return store.VerificationDeliveryRule{}, err
-					}
 					return verificationDeliveryRuleTx(ctx, tx, state)
 				}
 				write := func(d core.VerificationDelivery, event *core.Event) error {
