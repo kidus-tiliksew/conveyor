@@ -196,6 +196,13 @@ type SettingsRow struct {
 // keeps a stated table so turning the mode on later reuses it; an omitted
 // table takes DefaultTable (AC-1.2, AC-1.3).
 func (s Settings) Resolve() (Policy, error) {
+	// A person who states a policy wants risk rated. Record is the only mode
+	// that rates without changing a review, an approval, or a merge, so it is
+	// the safe reading of a policy that names no mode. Only an empty mode takes
+	// it: any other unknown text is a mistake that the person must see.
+	if s.Mode == "" {
+		s.Mode = ModeRecord
+	}
 	if !s.Mode.Valid() {
 		return Policy{}, errors.New("risk_policy.mode must be off, record, or enforce")
 	}

@@ -1438,6 +1438,12 @@ func ParseStoredWorkspaceDocument(data []byte, deployment *Config, source string
 		return nil, false, err
 	}
 	cfg, err := ParseWorkspaceDocument(canonicalData, deployment, source)
+	// The caller rewrites a legacy row at startup. For a stated risk policy with
+	// no mode, that rewrite would store a mode that nobody saved. The row still
+	// loads as record, and it keeps its bytes until a person saves it.
+	if document.RiskPolicy != nil && document.RiskPolicy.Mode == "" {
+		legacy = false
+	}
 	return cfg, legacy, err
 }
 
