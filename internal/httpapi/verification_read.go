@@ -3,7 +3,6 @@ package httpapi
 import (
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"strconv"
 
@@ -210,7 +209,11 @@ func (s *Server) recordTaskVerificationObservation(w http.ResponseWriter, r *htt
 		verificationReadError(w, store.ErrVerificationAccess)
 		return
 	}
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
+	raw, err := readBoundedBody(w, r, 64<<10)
+	if errors.Is(err, errBodyTooLarge) {
+		writeBodyTooLarge(w)
+		return
+	}
 	if err != nil {
 		verificationReadError(w, store.ErrVerificationInvalid)
 		return

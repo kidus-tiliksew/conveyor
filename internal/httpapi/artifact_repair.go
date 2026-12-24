@@ -29,7 +29,12 @@ func (s *Server) repairArtifactMetadata(w http.ResponseWriter, r *http.Request) 
 		RequestID              string          `json:"request_id"`
 		DryRun                 json.RawMessage `json:"dry_run"`
 	}
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+	reader, err := boundedJSONReader(w, r, 1<<20)
+	if err != nil {
+		writeBodyTooLarge(w)
+		return
+	}
+	dec := json.NewDecoder(reader)
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&req); err != nil {
 		http.Error(w, "invalid repair request: "+err.Error(), http.StatusBadRequest)

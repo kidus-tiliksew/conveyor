@@ -12,12 +12,18 @@ import (
 
 // decodeDocumentDismissalNote is shared by both tiers' confirm and dismiss
 // routes. Authorization remains on their existing confirm_documents middleware.
-func decodeDocumentDismissalNote(r *http.Request) (*http.Request, error) {
+// An oversized body returns errBodyTooLarge, so each caller answers a failure
+// with writeBodyDecodeError.
+func decodeDocumentDismissalNote(w http.ResponseWriter, r *http.Request) (*http.Request, error) {
 	var body struct {
 		Note string `json:"note"`
 	}
 	if r.Body != nil {
-		decoder := json.NewDecoder(r.Body)
+		reader, err := boundedJSONReader(w, r, taskRouteBodyLimit)
+		if err != nil {
+			return nil, err
+		}
+		decoder := json.NewDecoder(reader)
 		if err := decoder.Decode(&body); err != nil && !errors.Is(err, io.EOF) {
 			return nil, fmt.Errorf("invalid dismissal note: %w", err)
 		}

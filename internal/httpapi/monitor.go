@@ -113,7 +113,12 @@ func (s *Server) observeMonitorSignal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var observation monitor.Observation
-	if err := json.NewDecoder(r.Body).Decode(&observation); err != nil {
+	reader, err := boundedJSONReader(w, r, taskRouteBodyLimit)
+	if err != nil {
+		writeBodyTooLarge(w)
+		return
+	}
+	if err := json.NewDecoder(reader).Decode(&observation); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -138,7 +143,12 @@ func (s *Server) resolveMonitorDrift(w http.ResponseWriter, r *http.Request) {
 		Outcome       string `json:"outcome"`
 		RequirementID string `json:"requirement_id"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+	reader, err := boundedJSONReader(w, r, taskRouteBodyLimit)
+	if err != nil {
+		writeBodyTooLarge(w)
+		return
+	}
+	if err := json.NewDecoder(reader).Decode(&request); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}

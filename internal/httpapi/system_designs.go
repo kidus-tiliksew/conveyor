@@ -231,7 +231,12 @@ func validateOperatorSystemDesignMutation(input systemDesignMutation) error {
 }
 func (s *Server) createSystemDesign(w http.ResponseWriter, r *http.Request) {
 	var input systemDesignMutation
-	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+	reader, err := boundedJSONReader(w, r, taskCreateBodyLimit)
+	if err != nil {
+		writeBodyTooLarge(w)
+		return
+	}
+	if err := json.NewDecoder(reader).Decode(&input); err != nil {
 		http.Error(w, "invalid JSON body", http.StatusBadRequest)
 		return
 	}
@@ -263,7 +268,12 @@ func (s *Server) createSystemDesign(w http.ResponseWriter, r *http.Request) {
 }
 func (s *Server) proposeSystemDesignVersion(w http.ResponseWriter, r *http.Request) {
 	var input systemDesignMutation
-	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+	reader, err := boundedJSONReader(w, r, taskCreateBodyLimit)
+	if err != nil {
+		writeBodyTooLarge(w)
+		return
+	}
+	if err := json.NewDecoder(reader).Decode(&input); err != nil {
 		http.Error(w, "invalid JSON body", http.StatusBadRequest)
 		return
 	}
@@ -296,9 +306,9 @@ func (s *Server) proposeSystemDesignVersion(w http.ResponseWriter, r *http.Reque
 }
 func (s *Server) confirmSystemDesignVersion(w http.ResponseWriter, r *http.Request) {
 	var decodeErr error
-	r, decodeErr = decodeDocumentDismissalNote(r)
+	r, decodeErr = decodeDocumentDismissalNote(w, r)
 	if decodeErr != nil {
-		http.Error(w, decodeErr.Error(), http.StatusBadRequest)
+		writeBodyDecodeError(w, decodeErr)
 		return
 	}
 	version, err := strconv.Atoi(chi.URLParam(r, "version"))
@@ -347,7 +357,12 @@ func (s *Server) setSystemDesignArchiveState(w http.ResponseWriter, r *http.Requ
 		var input struct {
 			SupersededBy []string `json:"superseded_by"`
 		}
-		if decodeErr := json.NewDecoder(r.Body).Decode(&input); decodeErr != nil && !errors.Is(decodeErr, io.EOF) {
+		reader, readErr := boundedJSONReader(w, r, taskRouteBodyLimit)
+		if readErr != nil {
+			writeBodyTooLarge(w)
+			return
+		}
+		if decodeErr := json.NewDecoder(reader).Decode(&input); decodeErr != nil && !errors.Is(decodeErr, io.EOF) {
 			http.Error(w, decodeErr.Error(), http.StatusBadRequest)
 			return
 		}
@@ -379,9 +394,9 @@ func (s *Server) setSystemDesignArchiveState(w http.ResponseWriter, r *http.Requ
 
 func (s *Server) dismissSystemDesignVersion(w http.ResponseWriter, r *http.Request) {
 	var decodeErr error
-	r, decodeErr = decodeDocumentDismissalNote(r)
+	r, decodeErr = decodeDocumentDismissalNote(w, r)
 	if decodeErr != nil {
-		http.Error(w, decodeErr.Error(), http.StatusBadRequest)
+		writeBodyDecodeError(w, decodeErr)
 		return
 	}
 	version, err := strconv.Atoi(chi.URLParam(r, "version"))
@@ -467,7 +482,12 @@ func decisionDetailWithSizeWarnings(item core.Decision) decisionDetailView {
 }
 func (s *Server) proposeDecision(w http.ResponseWriter, r *http.Request) {
 	var input core.Decision
-	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+	reader, err := boundedJSONReader(w, r, taskCreateBodyLimit)
+	if err != nil {
+		writeBodyTooLarge(w)
+		return
+	}
+	if err := json.NewDecoder(reader).Decode(&input); err != nil {
 		http.Error(w, "invalid JSON body", http.StatusBadRequest)
 		return
 	}

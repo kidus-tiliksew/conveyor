@@ -464,8 +464,10 @@ type multipartArtifactUpload struct {
 }
 
 func readMultipartArtifact(w http.ResponseWriter, r *http.Request) (multipartArtifactUpload, int, error) {
-	r.Body = http.MaxBytesReader(w, r.Body, maxArtifactBytes+(1<<20))
-	if err := r.ParseMultipartForm(maxArtifactBytes); err != nil {
+	if err := parseWholeFormToLimit(w, r, maxArtifactBytes+(1<<20), maxArtifactBytes); err != nil {
+		if errors.Is(err, errBodyTooLarge) {
+			return multipartArtifactUpload{}, http.StatusRequestEntityTooLarge, err
+		}
 		return multipartArtifactUpload{}, http.StatusRequestEntityTooLarge, fmt.Errorf("artifact exceeds 25 MiB or form is invalid")
 	}
 	defer r.MultipartForm.RemoveAll()

@@ -18,13 +18,13 @@ const (
 )
 
 func referenceUpload(w http.ResponseWriter, r *http.Request) (string, string, string, []byte, error) {
-	r.Body = http.MaxBytesReader(w, r.Body, maxReferenceUploadBytes)
 	// Keep every accepted request in memory while parsing. The body cap leaves
 	// bounded room for multipart headers and fields above the file limit, and
 	// matching it here prevents oversized file parts from spilling to disk.
-	if err := r.ParseMultipartForm(maxReferenceUploadBytes); err != nil {
+	if err := parseWholeFormToLimit(w, r, maxReferenceUploadBytes, maxReferenceUploadBytes); err != nil {
 		return "", "", "", nil, err
 	}
+	defer r.MultipartForm.RemoveAll()
 	file, header, err := r.FormFile("file")
 	if err != nil {
 		return "", "", "", nil, err
@@ -101,8 +101,11 @@ func (s *Server) supersedeReferenceDocument(w http.ResponseWriter, r *http.Reque
 }
 
 func writeReferenceUploadError(w http.ResponseWriter, err error) {
-	var tooLarge *http.MaxBytesError
-	if errors.As(err, &tooLarge) || strings.Contains(err.Error(), "exceeds 2 MiB") || strings.Contains(err.Error(), "request body too large") {
+	if errors.Is(err, errBodyTooLarge) {
+		writeBodyTooLarge(w)
+		return
+	}
+	if strings.Contains(err.Error(), "exceeds 2 MiB") {
 		http.Error(w, "reference document exceeds 2 MiB or form is invalid", http.StatusRequestEntityTooLarge)
 		return
 	}
