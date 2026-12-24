@@ -1,8 +1,11 @@
 package httpapi
 
 import (
+	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -40,6 +43,92 @@ func TestPasswordSignInRefusalsAndRateLimit(t *testing.T) {
 	}
 	if response := call("limited@example.test", "198.51.100.99"); response.Code != http.StatusTooManyRequests || response.Body.String() != passwordSignInRefusal+"\n" {
 		t.Fatalf("limited status=%d body=%q", response.Code, response.Body.String())
+	}
+}
+
+// TestPasswordSourceProxyBudget spends one source's attempts and then signs in
+// from an independent source. Every attempt uses its own email, so only the
+// source limit can refuse one.
+func TestPasswordSourceProxyBudget(t *testing.T) {
+	proxies := []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}
+	// FORGED stands for an address that differs on every attempt.
+	for _, tc := range []struct {
+		name                                   string
+		trusted                                []netip.Prefix
+		peer, forwarded, source                string
+		otherPeer, otherForwarded, otherSource string
+	}{
+		{"Pair", proxies, "10.0.0.1", "203.0.113.10", "source:203.0.113.10", "10.0.0.1", "203.0.113.20", "source:203.0.113.20"},
+		{"Forged", proxies, "203.0.113.10", "FORGED", "source:203.0.113.10", "203.0.113.20", "FORGED", "source:203.0.113.20"},
+		{"Chain", proxies, "10.0.0.1", "FORGED, 203.0.113.10, 10.0.0.2", "source:203.0.113.10", "10.0.0.1", "FORGED, 203.0.113.20, 10.0.0.2", "source:203.0.113.20"},
+		{"Malformed", proxies, "10.0.0.1", "bad, FORGED", "source:10.0.0.1", "10.0.0.2", "bad, FORGED", "source:10.0.0.2"},
+		{"Default", nil, "10.0.0.1", "FORGED", "source:10.0.0.1", "10.0.0.2", "FORGED", "source:10.0.0.2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := NewServer(nil)
+			server.InvitationSessions = &invitationSessionFixture{}
+			server.InvitationDelivery.PublicURL = "https://conveyor.example"
+			// The test sets the proxies itself, so the environment of the
+			// test run cannot change a case.
+			server.TrustedProxies = tc.trusted
+			handler := server.Handler()
+			email := func(attempt int) string { return fmt.Sprintf("person-%d@example.test", attempt) }
+			call := func(attempt int, peer, forwarded string) *httptest.ResponseRecorder {
+				request := httptest.NewRequest(http.MethodPost, "/v1/sign-in/password", strings.NewReader(`{"email":"`+email(attempt)+`","password":"not-the-password"}`))
+				request.RemoteAddr = peer + ":4321"
+				request.Header.Set("Content-Type", "application/json")
+				request.Header.Set("X-Conveyor-CSRF", "1")
+				request.Header.Set("Origin", "https://conveyor.example")
+				request.Header.Set("X-Forwarded-For", strings.ReplaceAll(forwarded, "FORGED", fmt.Sprintf("198.51.100.%d", attempt)))
+				response := httptest.NewRecorder()
+				handler.ServeHTTP(response, request)
+				return response
+			}
+			counts := func() map[string]int {
+				counted := make(map[string]int)
+				for key, state := range server.passwordAttempts().windows {
+					counted[key] = state.count
+				}
+				return counted
+			}
+
+			want := map[string]int{tc.source: 6}
+			var refusal string
+			for attempt := 1; attempt <= 5; attempt++ {
+				response := call(attempt, tc.peer, tc.forwarded)
+				if response.Code != http.StatusUnauthorized {
+					t.Errorf("attempt %d status = %d, want 401", attempt, response.Code)
+				}
+				if attempt == 1 {
+					refusal = response.Body.String()
+				}
+				want[passwordAccountLimitKey(email(attempt))] = 1
+			}
+			sixth := call(6, tc.peer, tc.forwarded)
+			want[passwordAccountLimitKey(email(6))] = 1
+			if sixth.Code != http.StatusTooManyRequests {
+				t.Errorf("sixth attempt status = %d, want 429", sixth.Code)
+			}
+			if body := sixth.Body.String(); body != refusal || body != "invalid email or password\n" {
+				t.Errorf("sixth attempt body = %q, want the first refusal %q", body, refusal)
+			}
+			if got := counts(); !maps.Equal(got, want) {
+				t.Errorf("counts after six attempts = %v, want %v", got, want)
+			}
+
+			other := call(7, tc.otherPeer, tc.otherForwarded)
+			if other.Code != http.StatusUnauthorized {
+				t.Errorf("independent source status = %d, want 401", other.Code)
+			}
+			want[tc.otherSource] = 1
+			want[passwordAccountLimitKey(email(7))] = 1
+			if got := counts(); !maps.Equal(got, want) {
+				t.Errorf("counts after the independent source = %v, want %v", got, want)
+			}
+			if passwordAttemptWindow != 15*time.Minute {
+				t.Errorf("attempt window = %v, want 15m", passwordAttemptWindow)
+			}
+		})
 	}
 }
 
