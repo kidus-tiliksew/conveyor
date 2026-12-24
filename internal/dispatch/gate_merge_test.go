@@ -827,8 +827,8 @@ func TestGateRefreshReadsStartNothing(t *testing.T) {
 
 // TestBackgroundPairBasePush: a push to a base branch reads each approved task
 // on exactly that branch of that repository, gate on or off, and starts the one
-// fix of a conflict. A task at the merge gate keeps its gate step, and a task
-// held for a person's approval stays held. A repeated delivery starts nothing.
+// fix of a conflict. A task at the merge gate keeps its gate step. A task held
+// for a person's approval gets the fix and no merge. A repeated delivery starts nothing.
 func TestBackgroundPairBasePush(t *testing.T) {
 	approved := func(gate backgroundPairGate, mergeable, head string) func(*testing.T) *backgroundPairFixture {
 		return func(t *testing.T) *backgroundPairFixture {
@@ -854,6 +854,15 @@ func TestBackgroundPairBasePush(t *testing.T) {
 			return f
 		}
 	}
+	held := func(mergeable, head string, edit ...func(*core.Task)) func(*testing.T) *backgroundPairFixture {
+		return func(t *testing.T) *backgroundPairFixture {
+			f := newBackgroundPairFixture()
+			f.seedHeld(t, "pushed", edit...)
+			f.answer("pushed", mergeable, head)
+			return f
+		}
+	}
+	unbound := func(task *core.Task) { task.ApprovedHeadSHA = "" }
 	fixed := func(head string) func(*testing.T, *backgroundPairFixture) {
 		return func(t *testing.T, f *backgroundPairFixture) { f.requireFix(t, "pushed", head) }
 	}
@@ -891,8 +900,12 @@ func TestBackgroundPairBasePush(t *testing.T) {
 				}
 			}
 		}},
-		{name: "held for a person, green", setup: enforced(riskpolicy.TierMedium, "MERGEABLE"), steps: read, exact: true, again: read},
-		{name: "held for a person, conflict", setup: enforced(riskpolicy.TierMedium, "CONFLICTING"), steps: read, exact: true, again: read},
+		{name: "held for a person, green", setup: held("MERGEABLE", backgroundPairHead), steps: read, exact: true, again: read},
+		{name: "held for a person, green at a moved head", setup: held("MERGEABLE", movedHead), steps: read, exact: true, again: read},
+		{name: "held for a person, unknown", setup: held("UNKNOWN", backgroundPairHead), steps: read, exact: true, again: read},
+		{name: "held for a person, conflict", setup: held("CONFLICTING", backgroundPairHead), steps: backgroundPairFixSteps("pushed"), exact: true, check: fixed(backgroundPairHead)},
+		{name: "held for a person, conflict at a moved head", setup: held("CONFLICTING", movedHead), steps: backgroundPairFixSteps("pushed"), exact: true, check: fixed(movedHead)},
+		{name: "held for a person, no approved commit", setup: held("CONFLICTING", backgroundPairHead, unbound), steps: read, exact: true, again: read},
 		{name: "enforced, no person needed", setup: enforced(riskpolicy.TierLow, "MERGEABLE"), steps: append(slices.Clone(read), "checks "+gateHead), check: merged},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -948,6 +961,200 @@ func TestBackgroundPairBasePush(t *testing.T) {
 			f.requireUnchanged(t, others, "other-base", "other-repository")
 			f.requireUnchanged(t, before, "pushed")
 			f.requireSpies(t)
+		})
+	}
+}
+
+// TestBackgroundPairHeld: while an automatic merge waits for a person's
+// approval, every automatic read repairs a conflict as it does without the
+// hold, once, and ends an open episode when GitHub reports the pull request
+// mergeable. It reads no checks and requests no merge. The hold changes nothing
+// for a task at the merge gate, for an open fix, or for a closed pull request.
+func TestBackgroundPairHeld(t *testing.T) {
+	reads := append(backgroundPairTriggers(), backgroundPairTrigger{"after an approval", func(f *backgroundPairFixture, tasks ...core.Task) error {
+		// The caller of this merge logs a hold, and a task that left approved.
+		err := f.d.MergeApprovedTaskAutomatically(f.ctx, tasks[0])
+		if errors.Is(err, errMergeIneligible) {
+			return nil
+		}
+		return err
+	}})
+	for _, read := range reads {
+		t.Run(read.name, func(t *testing.T) {
+			f := newBackgroundPairFixture()
+			startupPRProcessLog(t, &lines{})
+			task := f.seedHeld(t, "held")
+			run := func() {
+				t.Helper()
+				if err := read.run(f, task); err != nil && !strings.Contains(err.Error(), "order creation unavailable") {
+					t.Fatal(err)
+				}
+			}
+			f.answer(task.ID, "MERGEABLE", movedHead)
+			before := f.record(t, task.ID)
+			run()
+			requireBackgroundPairSteps(t, f.take(), backgroundPairReadSteps(task.ID)...)
+			f.requireUnchanged(t, before, task.ID)
+
+			// Three failed creations spend the budget of the episode.
+			f.createErr = func(string) error { return errors.New("order creation unavailable") }
+			f.answer(task.ID, "CONFLICTING", backgroundPairHead)
+			for range 3 {
+				run()
+				f.advance(time.Hour)
+			}
+			f.createErr = nil
+			f.take()
+			before = f.record(t, task.ID)
+			run()
+			requireBackgroundPairSteps(t, f.take(), backgroundPairReadSteps(task.ID)...)
+			f.requireUnchanged(t, before, task.ID)
+			if blocked := gateProofCount(t, f.raw, f.ctx, task.ID, "merge.blocked"); blocked != 1 {
+				t.Fatalf("merge.blocked=%d, want 1", blocked)
+			}
+
+			f.answer(task.ID, "MERGEABLE", movedHead)
+			run()
+			if steps, want := f.take(), append(backgroundPairReadSteps(task.ID), "merge.conflict_cleared "+task.ID); !slices.Equal(steps, want) {
+				t.Errorf("steps=%v, want %v", steps, want)
+			}
+			f.answer(task.ID, "CONFLICTING", backgroundPairHead)
+			run()
+			requireBackgroundPairSteps(t, f.take(), backgroundPairFixSteps(task.ID)...)
+			all := gateProofRead(t, f.raw, f.ctx, task.ID)
+			if all.Task.State != core.TaskQueued || all.Task.ApprovedHeadSHA != backgroundPairHead || len(all.Orders) != 1 || all.Orders[0].BaselineSHA != backgroundPairHead {
+				t.Fatalf("task=%s orders=%s", all.TaskText, all.OrdersText)
+			}
+			before = f.record(t, task.ID)
+			run()
+			f.requireUnchanged(t, before, task.ID)
+			f.requireSpies(t)
+		})
+	}
+	t.Run("nothing else starts a fix", func(t *testing.T) {
+		f := newBackgroundPairFixture()
+		open := f.seedHeld(t, "open-fix")
+		f.seedActiveFix(t, open.ID, false)
+		closed := f.seedHeld(t, "closed")
+		for _, id := range []string{open.ID, closed.ID} {
+			f.answer(id, "CONFLICTING", movedHead)
+		}
+		pr := f.pulls[closed.Branch]
+		pr.State = "closed"
+		f.pulls[closed.Branch] = pr
+		_, st, atGate, _, _ := riskGateFixture(t, "at-gate", riskMergeCase{riskpolicy.ModeEnforce, riskpolicy.TierMedium, 0})
+		g := wrapBackgroundPair(f.ctx, st, newForgeDispatcher(st))
+		g.answer(atGate.ID, "CONFLICTING", gateHead)
+		control := f.seedHeld(t, "conflict")
+		f.answer(control.ID, "CONFLICTING", backgroundPairHead)
+
+		before, gate := f.record(t, open.ID, closed.ID), g.record(t, atGate.ID)
+		for _, fixture := range []*backgroundPairFixture{f, g} {
+			if err := fixture.d.ApplyBasePushDelivery(f.ctx, "acme/app", "refs/heads/main"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		requireBackgroundPairSteps(t, f.take(), slices.Concat(backgroundPairReadSteps(open.ID), backgroundPairReadSteps(closed.ID), backgroundPairFixSteps(control.ID))...)
+		requireBackgroundPairSteps(t, g.take(), backgroundPairReadSteps(atGate.ID)...)
+		f.requireUnchanged(t, before, open.ID, closed.ID)
+		g.requireUnchanged(t, gate, atGate.ID)
+		f.requireFix(t, control.ID, backgroundPairHead)
+	})
+}
+
+// TestBackgroundPairOtherPullRequest: a delivery that finds a merged pull
+// request completes the task only when Conveyor recorded that pull request for
+// the task in this repository and it came from the task's branch. The same
+// commit merged by another pull request changes nothing. The recorded one
+// merged at another head still records its mismatch, once. A person's read and
+// the automatic merge after an approval compare only the head.
+func TestBackgroundPairOtherPullRequest(t *testing.T) {
+	const recorded = 7
+	seeds := []struct {
+		name string
+		seed func(*testing.T, *backgroundPairFixture)
+	}{
+		{"gate on", func(t *testing.T, f *backgroundPairFixture) { f.seed(t, "landed", backgroundPairOn) }},
+		{"gate off", func(t *testing.T, f *backgroundPairFixture) { f.seed(t, "landed", backgroundPairOff) }},
+		{"held for a person", func(t *testing.T, f *backgroundPairFixture) { f.seedHeld(t, "landed") }},
+		{"at the gate", func(t *testing.T, f *backgroundPairFixture) {
+			enterMergeGate(t, f.raw, f.ctx, "landed", backgroundPairHead, "", true)
+		}},
+	}
+	for _, seeded := range seeds {
+		for _, trigger := range backgroundPairTriggers()[1:] {
+			t.Run(seeded.name+"/"+trigger.name, func(t *testing.T) {
+				for _, tc := range []struct {
+					name       string
+					repository string
+					number     int
+					head, ref  string
+					merged     bool
+					mismatch   int
+				}{
+					{name: "recorded", repository: "acme/app", number: recorded, head: backgroundPairHead, ref: "conveyor/landed", merged: true},
+					{name: "another number", repository: "acme/app", number: 8, head: backgroundPairHead, ref: "conveyor/landed"},
+					{name: "another branch", repository: "acme/app", number: recorded, head: backgroundPairHead, ref: "conveyor/renamed"},
+					{name: "recorded in another repository", repository: "acme/other", number: recorded, head: backgroundPairHead, ref: "conveyor/landed"},
+					{name: "another number and head", repository: "acme/app", number: 8, head: movedHead, ref: "conveyor/landed"},
+					{name: "recorded at another head", repository: "acme/app", number: recorded, head: movedHead, ref: "conveyor/landed", mismatch: 1},
+				} {
+					f, standard := newBackgroundPairFixture(), &lines{}
+					startupPRProcessLog(t, standard)
+					seeded.seed(t, f)
+					if err := f.raw.AppendEvent(f.ctx, core.Event{TaskID: "landed", Kind: "pull_request.opened", Payload: core.JSONPayload(map[string]any{"repository": tc.repository, "number": recorded, "head_sha": backgroundPairHead})}); err != nil {
+						t.Fatal(err)
+					}
+					task, err := f.raw.GetTask(f.ctx, "landed")
+					if err != nil {
+						t.Fatal(err)
+					}
+					f.answerMerged("landed", tc.number, tc.head, tc.ref)
+					before := f.record(t, "landed")
+					for range 2 {
+						if err := trigger.run(f, task); err != nil {
+							t.Fatalf("%s: %v", tc.name, err)
+						}
+					}
+					all := gateProofRead(t, f.raw, f.ctx, "landed")
+					if (all.Task.State == core.TaskMerged) != tc.merged {
+						t.Errorf("%s: state=%s, want merged=%t", tc.name, all.Task.State, tc.merged)
+					}
+					if !tc.merged && tc.mismatch == 0 {
+						if after := f.record(t, "landed"); after != before {
+							t.Errorf("%s: the record changed:\n%s", tc.name, after)
+						}
+						if logged := standard.matching("is not the recorded pull request"); len(logged) != 2 {
+							t.Errorf("%s: log lines=%v", tc.name, logged)
+						}
+					}
+					if failed := all.payloads(t, "merge.failed"); len(failed) != tc.mismatch || tc.mismatch == 1 && failed[0]["reason_code"] != "merged_head_mismatch" {
+						t.Errorf("%s: merge.failed=%v, want %d", tc.name, failed, tc.mismatch)
+					}
+				}
+			})
+		}
+	}
+	for name, complete := range map[string]func(*backgroundPairFixture, core.Task) error{
+		"person's read": func(f *backgroundPairFixture, task core.Task) error {
+			_, err := f.d.ReadMergeReadiness(f.ctx, task)
+			return err
+		},
+		"after an approval": func(f *backgroundPairFixture, task core.Task) error {
+			return f.d.MergeApprovedTaskAutomatically(f.ctx, task)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newBackgroundPairFixture()
+			task := f.seed(t, "landed", backgroundPairOff)
+			openPullRequest(t, f.raw, f.ctx, task.ID, recorded, backgroundPairHead)
+			f.answerMerged(task.ID, 8, backgroundPairHead, task.Branch)
+			if err := complete(f, task); err != nil {
+				t.Fatal(err)
+			}
+			if current, err := f.raw.GetTask(f.ctx, task.ID); err != nil || current.State != core.TaskMerged {
+				t.Fatalf("task=%+v err=%v", current, err)
+			}
 		})
 	}
 }

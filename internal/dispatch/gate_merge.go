@@ -690,7 +690,7 @@ func (d *Dispatcher) gateMergeReadinessFromPush(ctx context.Context, task core.T
 		}
 		if pr.Merged {
 			// A merged pull request takes the sweep's merged short-circuit.
-			_, err = d.readMergeReadinessLocked(lockedCtx, current, true)
+			_, err = d.readMergeReadinessLocked(lockedCtx, current, readByDelivery)
 			return err
 		}
 		_, err = d.refreshMovedGateHeadLocked(lockedCtx, current, pr)

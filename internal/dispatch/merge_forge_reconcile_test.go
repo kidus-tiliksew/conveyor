@@ -1015,6 +1015,25 @@ func (f *backgroundPairFixture) seed(t *testing.T, id string, gate backgroundPai
 	return stored
 }
 
+// seedHeld files an approved gate-off task whose enforced risk policy needs one
+// person's approval, so its automatic merge is held.
+func (f *backgroundPairFixture) seedHeld(t *testing.T, id string, edit ...func(*core.Task)) core.Task {
+	t.Helper()
+	policy := func(task *core.Task) { task.SetupContract.Risk = riskPolicyFor(riskpolicy.ModeEnforce) }
+	f.seed(t, id, backgroundPairOff, append([]func(*core.Task){policy}, edit...)...)
+	recordPathRating(t, f.raw, f.ctx, id, riskMergeCase{riskpolicy.ModeEnforce, riskpolicy.TierMedium, 0})
+	// The first evaluation queues the policy status, which no case here watches.
+	if err := f.d.SyncReviewPolicyStatus(f.ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	f.take()
+	stored, err := f.raw.GetTask(f.ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return stored
+}
+
 // answer sets what GitHub says about the task's pull request.
 func (f *backgroundPairFixture) answer(id, mergeable, head string) {
 	f.mu.Lock()
@@ -1025,6 +1044,14 @@ func (f *backgroundPairFixture) answer(id, mergeable, head string) {
 		number = 100 + len(f.pulls)
 	}
 	f.pulls[branch] = githubtrigger.PullRequest{Number: number, State: "open", Mergeable: mergeable, HeadSHA: head, BaseSHA: "base", HeadRef: branch}
+}
+
+// answerMerged says that GitHub merged pull request number at head, from the
+// branch headRef.
+func (f *backgroundPairFixture) answerMerged(id string, number int, head, headRef string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.pulls["conveyor/"+id] = githubtrigger.PullRequest{Number: number, State: "closed", Merged: true, Mergeable: "UNKNOWN", HeadSHA: head, HeadRef: headRef, BaseSHA: "base", MergeCommitSHA: "landed", MergedBy: "github-operator"}
 }
 
 // failRead makes GitHub fail the task's pull request read; nil ends that.
@@ -1345,7 +1372,7 @@ func TestBackgroundPairActive(t *testing.T) {
 			var readiness MergeReadiness
 			if err := f.d.withTaskSideEffectLock(f.ctx, task.ID, func(lockedCtx context.Context) error {
 				var err error
-				readiness, err = f.d.readMergeReadinessLocked(lockedCtx, task, true)
+				readiness, err = f.d.readMergeReadinessLocked(lockedCtx, task, readBySweep)
 				return err
 			}); err != nil || readiness.State != "UNKNOWN" || readiness.HeadSHA != "unseen-head" {
 				t.Fatalf("readiness=%+v err=%v", readiness, err)
