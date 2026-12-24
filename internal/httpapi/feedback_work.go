@@ -221,7 +221,11 @@ func (s *Server) FeedbackDeploymentReports() func(ctx context.Context, repositor
 	return func(ctx context.Context, repository string, status github.DeploymentStatus) error {
 		workspaceID, _ := store.WorkspaceFromContext(ctx)
 		env := s.feedbackJobEnv()
-		env.run, _ = store.WorkspaceRunFrom(ctx, workspaceID)
+		carried := false
+		if env.run, carried = store.WorkspaceRunFrom(ctx, workspaceID); !carried {
+			// Every delivery carries its run. A call without one starts here.
+			env.run, _ = s.acceptBackgroundWork(workspaceID)
+		}
 		applied := reports
 		applied.Recorded = env.processSignal
 		return applied.Apply(ctx, repository, status)
