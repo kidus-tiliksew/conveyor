@@ -266,21 +266,13 @@ func main() {
 		// Peers; feature-quiet-idle-runtime, Peers). It is selected before the
 		// workspaces are read, so a peer's change after that read is noticed.
 		peerCheck := changes.SelectPeerCheck(ctx, deployment.Runtime.Peers, st, st.Changes(), logqueue.PeerTailInterval, log.Printf)
-		live, listErr := workspaces.list(ctx)
+		live, workspaceConfigs, listErr := workspaces.startupWorkspaces(ctx, d.ConfigProvider)
 		if listErr != nil {
-			log.Fatalf("list workspaces: %v", listErr)
+			log.Fatal(listErr)
 		}
 		workspaceIDs := make([]string, 0, len(live))
 		for _, item := range live {
 			workspaceIDs = append(workspaceIDs, item.ID)
-		}
-		workspaceConfigs := make(map[string]*config.Config, len(workspaceIDs))
-		for _, workspaceID := range workspaceIDs {
-			workspaceConfig, configErr := st.RuntimeConfig(store.WithWorkspace(ctx, workspaceID), deployment)
-			if configErr != nil {
-				log.Fatalf("load route config for workspace %s: %v", workspaceID, configErr)
-			}
-			workspaceConfigs[workspaceID] = workspaceConfig
 		}
 		rescueAfter, rescueErr := dispatch.QueueRescueThreshold(workspaceConfigs)
 		if rescueErr != nil {

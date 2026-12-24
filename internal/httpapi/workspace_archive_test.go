@@ -1,19 +1,25 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/kidus-tiliksew/conveyor/internal/changes"
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/dispatch"
 	"github.com/kidus-tiliksew/conveyor/internal/inprocess"
 	"github.com/kidus-tiliksew/conveyor/internal/planning"
 	"github.com/kidus-tiliksew/conveyor/internal/redact"
@@ -42,6 +48,7 @@ func TestWorkspaceArchive(t *testing.T) {
 	t.Run("Routes", testArchiveRoutes)
 	t.Run("Confirm", testArchiveConfirm)
 	t.Run("Restore", testArchiveRestore)
+	t.Run("RestoreConfig", testArchiveRestoreConfig)
 	t.Run("Claim", testArchiveClaim)
 	t.Run("Cache", testArchiveCache)
 	t.Run("Open", testArchiveOpen)
@@ -1176,5 +1183,279 @@ func testArchiveCredentials(t *testing.T) {
 		if got := h.do(doomed, http.MethodGet, "/v1/workspaces/alpha/companions/agents", ""); got.Code != http.StatusUnauthorized {
 			t.Fatalf("a token revoked during the archive: status=%d body=%s, want 401", got.Code, got.Body)
 		}
+	})
+}
+
+// testArchiveRestoreConfig restores a workspace whose stored settings this
+// server cannot run. The restore is refused with one stable answer, changes
+// nothing, and succeeds once the settings load.
+func testArchiveRestoreConfig(t *testing.T) {
+	h := newArchiveHarness(t)
+	secret := "ghp_" + strings.Repeat("aB3", 12)
+	// limit is the longest stage this server allows, and replaced stands in for
+	// settings that an older release or a hand-made change left in the row.
+	limit, replaced, checks := 24*time.Hour, "", 0
+	h.server.CheckWorkspaceRestore = func(workspace string, configYAML []byte) error {
+		checks++
+		if workspace != "alpha" || !bytes.Contains(configYAML, []byte("workspace: alpha\n")) {
+			t.Errorf("the check got %q for %q, want the stored settings of alpha", configYAML, workspace)
+		}
+		if replaced != "" {
+			configYAML = []byte(replaced)
+		}
+		base := *h.server.Deployment
+		base.Workspace = workspace
+		cfg, err := config.ParseRuntimeWorkspaceDocument(configYAML, &base, "stored workspace config")
+		if err != nil {
+			return err
+		}
+		return dispatch.ValidateQueueRescueThreshold(workspace, cfg, limit)
+	}
+	h.archive()
+	requireWorkspaceMissing(t, "a maintainer's restore", h.do(h.tokens[core.WorkspaceRoleMaintainer], http.MethodPost, archiveRestorePath, ""))
+	if checks != 0 {
+		t.Fatalf("the settings were checked %d times for a person who may not restore", checks)
+	}
+	list := func() string {
+		t.Helper()
+		return h.do(h.operator(), http.MethodGet, archivedListPath, "").Body.String()
+	}
+	archived, events := list(), h.events()
+	notices := h.st.Changes().Subscribe("alpha", changes.Workspace)
+	defer notices.Close()
+	logged, _ := captureCrateLog(t)
+	for _, c := range []struct {
+		name, reason string
+		arrange      func()
+	}{
+		{"malformed", "stored workspace config", func() { replaced = "schema_version: [" + secret }},
+		{"excessive timeout", "must be strictly below rescue threshold", func() { replaced, limit = "", time.Second }},
+	} {
+		c.arrange()
+		logged.Reset()
+		got := h.do(h.operator(), http.MethodPost, archiveRestorePath, "")
+		if got.Code != http.StatusConflict || got.Header().Get(refusalErrorCodeHeader) != "workspace_settings_not_loaded" {
+			t.Fatalf("%s settings: status=%d code=%q body=%s, want 409 workspace_settings_not_loaded", c.name, got.Code, got.Header().Get(refusalErrorCodeHeader), got.Body)
+		}
+		var answer map[string]string
+		requireOKHTTP(t, json.Unmarshal(got.Body.Bytes(), &answer))
+		if want := map[string]string{"error": "workspace_settings_not_loaded", "message": "The workspace was not restored and stays archived. Its settings do not load on this server. The person who runs the server has to look at the server log."}; !reflect.DeepEqual(answer, want) {
+			t.Fatalf("%s settings: answer=%v, want %v", c.name, answer, want)
+		}
+		if line := logged.String(); strings.Count(line, "\n") != 1 || !strings.Contains(line, "workspace=alpha") || !strings.Contains(line, c.reason) || strings.Contains(line, secret) {
+			t.Fatalf("%s settings: log=%q, want one line with the workspace and the reason and no secret", c.name, line)
+		}
+		if !h.archived() || h.events() != events || list() != archived {
+			t.Fatalf("%s settings: 409 leaves active row or event: archived=%t events=%d list=%s", c.name, h.archived(), h.events(), list())
+		}
+		select {
+		case notice := <-notices.C():
+			t.Fatalf("%s settings: the refusal raised %+v", c.name, notice)
+		default:
+		}
+	}
+	limit = 24 * time.Hour
+	h.restore()
+	if h.archived() || h.events() != events+1 || checks != 3 {
+		t.Fatalf("after the correction: archived=%t events=%d checks=%d, want live, %d, and 3", h.archived(), h.events(), checks, events+1)
+	}
+	select {
+	case <-notices.C():
+	default:
+		t.Fatal("the restore raised no notice")
+	}
+	// A failure of the store itself is no refusal of the settings.
+	h.archive()
+	h.server.Workspaces = failingArchive{h.st}
+	if got := h.do(h.operator(), http.MethodPost, archiveRestorePath, ""); got.Code != http.StatusInternalServerError || strings.Contains(got.Body.String(), "workspace_settings_not_loaded") {
+		t.Fatalf("a failed store: status=%d body=%s, want the usual 500", got.Code, got.Body)
+	}
+}
+
+// archiveAtCheck is a live workspace until its state is read for the nth time.
+// That read waits for the archive, which commits before it answers.
+type archiveAtCheck struct {
+	store.Backend
+	mu       sync.Mutex
+	left     int
+	archived bool
+	asked    chan struct{}
+	commit   chan struct{}
+}
+
+func newArchiveAtCheck(backend store.Backend) *archiveAtCheck {
+	return &archiveAtCheck{Backend: backend, asked: make(chan struct{}, 1), commit: make(chan struct{})}
+}
+
+// at makes the nth next state read the one that the archive overtakes.
+func (a *archiveAtCheck) at(n int) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.left = n
+}
+
+func (a *archiveAtCheck) set(archived bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.archived = archived
+}
+
+func (a *archiveAtCheck) WorkspaceArchived(_ context.Context, id string) (bool, error) {
+	if id != "alpha" {
+		return false, nil
+	}
+	a.mu.Lock()
+	a.left--
+	overtaken := a.left == 0
+	a.mu.Unlock()
+	if overtaken {
+		a.asked <- struct{}{}
+		<-a.commit
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.archived, nil
+}
+
+// overtake archives the workspace while the background work reads its state.
+func (a *archiveAtCheck) overtake(t *testing.T) {
+	t.Helper()
+	select {
+	case <-a.asked:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the background work did not check the workspace")
+	}
+	a.set(true)
+	a.commit <- struct{}{}
+}
+
+// detachedReader counts the reads that a background notification starts with.
+type detachedReader struct {
+	store.Backend
+	reads atomic.Int32
+}
+
+func (r *detachedReader) ReadFeedbackReports(ctx context.Context, ids []string) ([]store.FeedbackReport, store.FeedbackReportDetails, error) {
+	r.reads.Add(1)
+	return r.Backend.ReadFeedbackReports(ctx, ids)
+}
+
+func (r *detachedReader) CrateNames(context.Context, []string) (map[string]string, error) {
+	r.reads.Add(1)
+	return map[string]string{"crate": "Crate"}, nil
+}
+
+// Work that a request left in the background starts nothing once an archive
+// committed, even when it was already queued. Each kind first runs in the live
+// workspace, and runs again after the restore.
+func TestArchiveDetachedWork(t *testing.T) {
+	t.Run("feedback", func(t *testing.T) {
+		commits := []string{readsCommit("a1a1a1a1a1a1"), readsCommit("b2b2b2b2b2b2"), readsCommit("c3c3c3c3c3c3")}
+		h := newReadsHarness(t, commits...)
+		state := newArchiveAtCheck(h.st)
+		h.server.Workspaces = state
+		signal := func(i int) {
+			h.server.enqueueFeedbackSignal("alpha", store.FeedbackSignal{EnvironmentID: h.environment.ID, ArrivedAt: h.clock().Add(time.Duration(i) * time.Minute),
+				Services: []store.FeedbackSignalService{{Name: "app", Repository: "app", Versions: []store.FeedbackSignalVersion{{Commit: commits[i]}}}}})
+		}
+		signal(0)
+		h.settle()
+		live := h.forge.count()
+		if live == 0 {
+			t.Fatal("the live signal made no GitHub call")
+		}
+		state.at(2) // The first read admits the job to the queue.
+		signal(1)
+		state.overtake(t)
+		h.settle()
+		signal(2)
+		h.settle()
+		if got := h.forge.count(); got != live {
+			t.Fatalf("queued feedback of the archived workspace called GitHub: %d calls, want %d", got, live)
+		}
+		worker := h.server.feedbackWorker()
+		worker.mu.Lock()
+		pending := len(worker.pending)
+		worker.mu.Unlock()
+		if pending != 0 {
+			t.Fatalf("%d keys stay pending, so the same signal could not run after the restore", pending)
+		}
+		state.set(false)
+		signal(1)
+		h.settle()
+		if got := h.forge.count(); got <= live {
+			t.Fatalf("after the restore %d GitHub calls, want more than %d", got, live)
+		}
+	})
+	t.Run("notifications", func(t *testing.T) {
+		h := newReadsHarness(t)
+		notifier, _ := hookNotifier(h.st)
+		h.server.Notifier = notifier
+		reader := &detachedReader{Backend: h.st}
+		reply := store.FeedbackReport{ID: "rpt-reply", Origin: store.FeedbackReportOrigin{Source: store.FeedbackSourceReplyLink}, Summary: "text"}
+		if !reply.IsReplyMessage() {
+			t.Fatal("the fixture is no reply message")
+		}
+		for name, start := range map[string]func() bool{
+			"report": func() bool {
+				return h.server.dispatchFeedbackReportNotifications(reader, "alpha", h.environment.ID, []string{"rpt-1"})
+			},
+			"reply": func() bool { return h.server.dispatchReplyMessageNotification(reader, "alpha", reply, "crate") },
+		} {
+			state := newArchiveAtCheck(h.st)
+			h.server.Workspaces = state
+			run := func(want int32, phase string, during func()) {
+				t.Helper()
+				if !start() {
+					t.Fatalf("%s %s: the job did not start", name, phase)
+				}
+				if during != nil {
+					during()
+				}
+				h.server.feedbackNotifier().wait()
+				if got := reader.reads.Swap(0); got != want {
+					t.Fatalf("%s %s: %d reads for a notification, want %d", name, phase, got, want)
+				}
+			}
+			run(1, "while live", nil)
+			state.at(1)
+			run(0, "queued before the archive", func() { state.overtake(t) })
+			state.set(false)
+			run(1, "after the restore", nil)
+		}
+	})
+	t.Run("briefing", func(t *testing.T) {
+		h := newCrateBriefingHarness(t)
+		h.agent.reply = insightReply{output: h.reply(t), model: "served-model"}
+		state := newArchiveAtCheck(store.NewVolatileBackend())
+		h.server.Workspaces = state
+		editor := crateJoinContext(t.Context(), core.WorkspaceRoleMaintainer)
+		generate := func(during func()) string {
+			t.Helper()
+			crate := h.createCrate(t, h.editor, map[string]any{"name": "Crate " + core.NewTaskID()})
+			h.task(t, crate.ID)
+			before := h.server.crateBriefingJobsStarted.Load()
+			if during != nil {
+				state.at(1)
+			}
+			h.server.startCrateBriefingAfterJoin(editor, crate.ID)
+			h.requireJobsStarted(t, before+1)
+			if during != nil {
+				during()
+			}
+			waitCrateBriefingJobs(t, h.server)
+			return crate.ID
+		}
+		h.requireJoinBriefing(t, generate(nil))
+		calls := h.agent.callCount()
+		if calls != 1 {
+			t.Fatalf("model calls while live=%d, want 1", calls)
+		}
+		crateID := generate(func() { state.overtake(t) })
+		if _, stored := h.storedBriefingFor(t, crateID); stored || h.agent.callCount() != calls {
+			t.Fatalf("the queued briefing of the archived workspace: stored=%t model calls=%d, want none and %d", stored, h.agent.callCount(), calls)
+		}
+		state.set(false)
+		h.requireJoinBriefing(t, generate(nil))
 	})
 }

@@ -147,6 +147,25 @@ func (l *workspaceLifecycle) list(ctx context.Context) ([]core.Workspace, error)
 	return live, nil
 }
 
+// startupWorkspaces lists the workspaces that a server start runs, with their
+// settings. A live workspace whose settings do not load stops the start. An
+// archived one is not read at all.
+func (l *workspaceLifecycle) startupWorkspaces(ctx context.Context, load func(context.Context) (*config.Config, error)) ([]core.Workspace, map[string]*config.Config, error) {
+	live, err := l.list(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	configs := make(map[string]*config.Config, len(live))
+	for _, workspace := range live {
+		cfg, err := load(store.WithWorkspace(ctx, workspace.ID))
+		if err != nil {
+			return nil, nil, fmt.Errorf("load route config for workspace %s: %w", workspace.ID, err)
+		}
+		configs[workspace.ID] = cfg
+	}
+	return live, configs, nil
+}
+
 // adopt records the workspaces of a server start. The caller runs their checks
 // and starts the runtime itself, in the order of a start.
 func (l *workspaceLifecycle) adopt(live []core.Workspace) {
