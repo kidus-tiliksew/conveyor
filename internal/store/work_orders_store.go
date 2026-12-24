@@ -765,7 +765,7 @@ func (m *memory) AcceptReviewDecisionCommand(ctx context.Context, lease taskops.
 	if !ok {
 		return fmt.Errorf("task %s: %w", decision.TaskID, ErrNotFound)
 	}
-	if !m.reviewRoundReadyLocked(task) {
+	if !m.reviewRoundReadyLocked(task) && !FailedPolishSeatAnswered(m.workOrders[decision.ReviewWorkOrderID]) {
 		return fmt.Errorf("review requires completed verification for the submitted head")
 	}
 	lookup := ExecutionDocumentLookup(func(ctx context.Context, id string, version int) (core.SpecVersion, bool, error) {

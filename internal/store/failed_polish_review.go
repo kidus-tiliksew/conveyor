@@ -1,6 +1,7 @@
 package store
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
@@ -76,10 +77,21 @@ func failedPolishSource(seat core.WorkOrder, vc VerificationContext, source core
 
 // failedPolishCitation reports whether a verdict can cite vc although its
 // outcome is a failure: the seat judges exactly that failure, and it is still
-// the current one of the task.
+// the current one of the task. A seat that already answered can repeat its
+// verdict after the round ended the failure. That repeat writes no review.
 func failedPolishCitation(task core.Task, state VerificationReviewState, vc VerificationContext) bool {
-	current, ok := core.FailedPolishVerifyOrder(task, state.VerifyOrders)
-	return ok && failedPolishSource(state.Order, vc, current)
+	if current, ok := core.FailedPolishVerifyOrder(task, state.VerifyOrders); ok {
+		return failedPolishSource(state.Order, vc, current)
+	}
+	return FailedPolishSeatAnswered(state.Order) && slices.ContainsFunc(state.VerifyOrders, func(source core.WorkOrder) bool {
+		return failedPolishSource(state.Order, vc, source)
+	})
+}
+
+// FailedPolishSeatAnswered reports whether the seat judged a failed polish pass
+// and its verdict was accepted.
+func FailedPolishSeatAnswered(seat core.WorkOrder) bool {
+	return seat.Stage == core.StageReview && seat.State == core.WorkOrderCompleted && seat.FailedPolishContextID != ""
 }
 
 // FailedPolishRound returns the binding that the seats of a round recorded, and

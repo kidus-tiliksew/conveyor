@@ -14,8 +14,9 @@ type VerificationReviewState struct {
 	Rows  []VerificationRow
 	Order core.WorkOrder
 	// VerifyOrders holds the orders that decide whether the task's polished
-	// commit failed verification (core.FailedPolishVerifyOrder). The store
-	// loads them, so a verdict never supplies the failure it cites.
+	// commit failed verification (core.FailedPolishVerifyOrder), and the
+	// verify order whose failure the seat recorded. The store loads them, so a
+	// verdict never supplies the failure it cites.
 	VerifyOrders []core.WorkOrder
 }
 

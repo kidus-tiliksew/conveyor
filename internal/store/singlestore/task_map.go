@@ -886,6 +886,10 @@ func (s *Store) ReadVerificationReviews(ctx context.Context, refs []store.Verifi
 				verifyOrders[order.TaskID] = []core.WorkOrder{order}
 			}
 		}
+		failures, err := scannedOrdersTx(ctx, tx, `SELECT `+activityWorkOrderColumns+` FROM work_orders WHERE workspace_id=? AND task_id IN (`+taskMapMarks(len(taskIDs))+`) AND stage='verify' AND failed_polish_context_id<>'' ORDER BY id`, append([]any{ws}, taskMapArgs(taskIDs)...)...)
+		if err != nil {
+			return err
+		}
 		for _, ref := range refs {
 			order, ok := orders[ref.OrderID]
 			if !ok {
@@ -894,7 +898,13 @@ func (s *Store) ReadVerificationReviews(ctx context.Context, refs []store.Verifi
 			if order.TaskID != ref.TaskID {
 				return store.ErrVerificationAccess
 			}
-			out[ref.OrderID] = store.VerificationReviewState{Rows: byTask[ref.TaskID], Order: order, VerifyOrders: verifyOrders[ref.TaskID]}
+			state := store.VerificationReviewState{Rows: byTask[ref.TaskID], Order: order, VerifyOrders: slices.Clone(verifyOrders[ref.TaskID])}
+			for _, source := range failures {
+				if order.FailedPolishContextID != "" && source.TaskID == ref.TaskID && source.FailedPolishContextID == order.FailedPolishContextID {
+					state.VerifyOrders = append(state.VerifyOrders, source)
+				}
+			}
+			out[ref.OrderID] = state
 		}
 		return nil
 	})

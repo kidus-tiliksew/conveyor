@@ -2660,7 +2660,7 @@ func (s *Store) AcceptReviewDecisionCommand(ctx context.Context, lease taskops.T
 		// A regressed projection is re-derived on before below, so the state
 		// guard needs what the row held when this command read it.
 		storedState := before.State
-		if err := requireVerifyReviewTx(ctx, tx, taskFromDB(before)); err != nil {
+		if err := requireVerifyReviewTx(ctx, tx, taskFromDB(before), decision.ReviewWorkOrderID); err != nil {
 			return err
 		}
 		lookup := store.ExecutionDocumentLookup(func(ctx context.Context, id string, version int) (core.SpecVersion, bool, error) {
@@ -2684,7 +2684,7 @@ ORDER BY s.version DESC LIMIT 1`, workspace(ctx), id, version).Scan(&spec.Conten
 			if e != nil {
 				return e
 			}
-			verifyOrders, e := failedPolishOrdersTx(ctx, tx, workspace(ctx), taskFromDB(before))
+			verifyOrders, e := failedPolishSourcesTx(ctx, tx, workspace(ctx), taskFromDB(before), reviewOrder)
 			if e != nil {
 				return e
 			}

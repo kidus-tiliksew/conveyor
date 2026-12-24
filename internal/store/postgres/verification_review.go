@@ -27,7 +27,7 @@ func (s *Store) ReadVerificationReview(ctx context.Context, taskID, orderID stri
 		if err != nil {
 			return notFound(err, "task %s", taskID)
 		}
-		verifyOrders, err := failedPolishOrdersTx(ctx, tx, workspace(ctx), taskFromDB(task))
+		verifyOrders, err := failedPolishSourcesTx(ctx, tx, workspace(ctx), taskFromDB(task), order)
 		if err != nil {
 			return err
 		}

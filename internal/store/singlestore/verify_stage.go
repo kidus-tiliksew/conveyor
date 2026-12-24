@@ -47,6 +47,20 @@ func failedPolishOrdersTx(ctx context.Context, tx *sql.Tx, task core.Task) ([]co
 	return scannedOrdersTx(ctx, tx, `SELECT `+activityWorkOrderColumns+` FROM work_orders WHERE workspace_id=? AND task_id=? AND ((stage='verify' AND state='completed' AND head_sha=?) OR (stage='implement' AND state IN ('submitted','completed'))) ORDER BY created_at DESC, id DESC LIMIT 1`, documentWorkspace(ctx), task.ID, task.PolishHeadSHA)
 }
 
+// failedPolishSourcesTx reads store.VerificationReviewState.VerifyOrders for
+// one seat.
+func failedPolishSourcesTx(ctx context.Context, tx *sql.Tx, task core.Task, seat core.WorkOrder) ([]core.WorkOrder, error) {
+	orders, err := failedPolishOrdersTx(ctx, tx, task)
+	if err != nil || seat.FailedPolishContextID == "" {
+		return orders, err
+	}
+	sources, err := scannedOrdersTx(ctx, tx, `SELECT `+activityWorkOrderColumns+` FROM work_orders WHERE workspace_id=? AND task_id=? AND stage='verify' AND failed_polish_context_id=? ORDER BY id`, documentWorkspace(ctx), task.ID, seat.FailedPolishContextID)
+	if err != nil {
+		return nil, err
+	}
+	return append(orders, sources...), nil
+}
+
 // failedPolishRoundTx reads the failure that the seats of the decision's round
 // recorded, as store.FailedPolishRound selects it.
 func failedPolishRoundTx(ctx context.Context, tx *sql.Tx, decision core.ReviewDecision) (store.ReviewRoundBinding, bool, error) {
@@ -80,7 +94,10 @@ func scannedOrdersTx(ctx context.Context, tx *sql.Tx, query string, args ...any)
 	return orders, nil
 }
 
-func requireVerifyReviewTx(ctx context.Context, tx *sql.Tx, task core.Task) error {
+// requireVerifyReviewTx admits a verdict of reviewOrderID: the submitted commit
+// passed verification, its failed polish pass is under review, or the seat
+// repeats the verdict it already gave on such a failure.
+func requireVerifyReviewTx(ctx context.Context, tx *sql.Tx, task core.Task, reviewOrderID string) error {
 	ready, err := verifyReviewReadyTx(ctx, tx, task)
 	if err != nil {
 		return err
@@ -89,6 +106,13 @@ func requireVerifyReviewTx(ctx context.Context, tx *sql.Tx, task core.Task) erro
 		if ready, err = failedPolishReviewTx(ctx, tx, task); err != nil {
 			return err
 		}
+	}
+	if !ready {
+		seats, readErr := scannedOrdersTx(ctx, tx, `SELECT `+activityWorkOrderColumns+` FROM work_orders WHERE workspace_id=? AND task_id=? AND id=?`, documentWorkspace(ctx), task.ID, reviewOrderID)
+		if readErr != nil {
+			return readErr
+		}
+		ready = len(seats) == 1 && store.FailedPolishSeatAnswered(seats[0])
 	}
 	if !ready {
 		return fmt.Errorf("review requires completed verification for the submitted head")

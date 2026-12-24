@@ -348,7 +348,7 @@ func (s *Store) AcceptReviewDecisionCommand(ctx context.Context, lease taskops.T
 		if err != nil {
 			return err
 		}
-		if err := requireVerifyReviewTx(ctx, tx, before); err != nil {
+		if err := requireVerifyReviewTx(ctx, tx, before, decision.ReviewWorkOrderID); err != nil {
 			return err
 		}
 		lookup := store.ExecutionDocumentLookup(func(ctx context.Context, id string, version int) (core.SpecVersion, bool, error) {
@@ -371,7 +371,7 @@ ORDER BY version DESC LIMIT 1`, documentWorkspace(ctx), id, version, version, ve
 			if e != nil {
 				return e
 			}
-			verifyOrders, e := failedPolishOrdersTx(ctx, tx, before)
+			verifyOrders, e := failedPolishSourcesTx(ctx, tx, before, reviewOrder)
 			if e != nil {
 				return e
 			}

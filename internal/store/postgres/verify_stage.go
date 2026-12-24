@@ -44,9 +44,42 @@ func failedPolishOrdersTx(ctx context.Context, tx pgx.Tx, workspaceID string, ta
 	if !task.PolishFallbackDelta || task.PolishHeadSHA == "" {
 		return nil, nil
 	}
-	rows, err := tx.Query(ctx, "SELECT "+activityWorkOrderColumns+` FROM work_orders WHERE workspace_id=$1 AND task_id=$2
+	return scannedOrdersTx(ctx, tx, "SELECT "+activityWorkOrderColumns+` FROM work_orders WHERE workspace_id=$1 AND task_id=$2
 		AND ((stage='verify' AND state='completed' AND head_sha=$3) OR (stage='implement' AND state IN ('submitted','completed')))
 		ORDER BY created_at DESC, id DESC LIMIT 1`, workspaceID, task.ID, task.PolishHeadSHA)
+}
+
+// failedPolishSourcesTx reads store.VerificationReviewState.VerifyOrders for
+// one seat.
+func failedPolishSourcesTx(ctx context.Context, tx pgx.Tx, workspaceID string, task core.Task, seat core.WorkOrder) ([]core.WorkOrder, error) {
+	orders, err := failedPolishOrdersTx(ctx, tx, workspaceID, task)
+	if err != nil || seat.FailedPolishContextID == "" {
+		return orders, err
+	}
+	sources, err := scannedOrdersTx(ctx, tx, "SELECT "+activityWorkOrderColumns+` FROM work_orders WHERE workspace_id=$1 AND task_id=$2
+		AND stage='verify' AND failed_polish_context_id=$3 ORDER BY id`, workspaceID, task.ID, seat.FailedPolishContextID)
+	if err != nil {
+		return nil, err
+	}
+	return append(orders, sources...), nil
+}
+
+// failedPolishRoundTx reads the failure that the seats of the decision's round
+// recorded, as store.FailedPolishRound selects it.
+func failedPolishRoundTx(ctx context.Context, tx pgx.Tx, workspaceID string, decision core.ReviewDecision) (store.ReviewRoundBinding, bool, error) {
+	seats, err := scannedOrdersTx(ctx, tx, "SELECT "+activityWorkOrderColumns+` FROM work_orders WHERE workspace_id=$1 AND task_id=$2
+		AND stage='review' AND review_round=$3 AND failed_polish_context_id<>'' ORDER BY review_seat, id`, workspaceID, decision.TaskID, decision.ReviewRound)
+	if err != nil {
+		return store.ReviewRoundBinding{}, false, err
+	}
+	binding, failed := store.FailedPolishRound(seats, decision.TaskID, decision.ReviewRound, decision.ReviewWorkOrderID)
+	return binding, failed, nil
+}
+
+// scannedOrdersTx returns every order of a query over the activity columns, or
+// the first query, scan or iteration error and no order.
+func scannedOrdersTx(ctx context.Context, tx pgx.Tx, query string, args ...any) ([]core.WorkOrder, error) {
+	rows, err := tx.Query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -59,34 +92,16 @@ func failedPolishOrdersTx(ctx context.Context, tx pgx.Tx, workspaceID string, ta
 		}
 		orders = append(orders, order)
 	}
-	return orders, rows.Err()
-}
-
-// failedPolishRoundTx reads the failure that the seats of the decision's round
-// recorded, as store.FailedPolishRound selects it.
-func failedPolishRoundTx(ctx context.Context, tx pgx.Tx, workspaceID string, decision core.ReviewDecision) (store.ReviewRoundBinding, bool, error) {
-	rows, err := tx.Query(ctx, "SELECT "+activityWorkOrderColumns+` FROM work_orders WHERE workspace_id=$1 AND task_id=$2
-		AND stage='review' AND review_round=$3 AND failed_polish_context_id<>'' ORDER BY review_seat, id`, workspaceID, decision.TaskID, decision.ReviewRound)
-	if err != nil {
-		return store.ReviewRoundBinding{}, false, err
-	}
-	defer rows.Close()
-	var seats []core.WorkOrder
-	for rows.Next() {
-		seat, scanErr := scanWorkOrder(rows)
-		if scanErr != nil {
-			return store.ReviewRoundBinding{}, false, scanErr
-		}
-		seats = append(seats, seat)
-	}
 	if err = rows.Err(); err != nil {
-		return store.ReviewRoundBinding{}, false, err
+		return nil, err
 	}
-	binding, failed := store.FailedPolishRound(seats, decision.TaskID, decision.ReviewRound, decision.ReviewWorkOrderID)
-	return binding, failed, nil
+	return orders, nil
 }
 
-func requireVerifyReviewTx(ctx context.Context, tx pgx.Tx, task core.Task) error {
+// requireVerifyReviewTx admits a verdict of reviewOrderID: the submitted commit
+// passed verification, its failed polish pass is under review, or the seat
+// repeats the verdict it already gave on such a failure.
+func requireVerifyReviewTx(ctx context.Context, tx pgx.Tx, task core.Task, reviewOrderID string) error {
 	ready, err := verifyReviewReadyTx(ctx, tx, task)
 	if err != nil {
 		return err
@@ -95,6 +110,13 @@ func requireVerifyReviewTx(ctx context.Context, tx pgx.Tx, task core.Task) error
 		if ready, err = failedPolishReviewTx(ctx, tx, task); err != nil {
 			return err
 		}
+	}
+	if !ready {
+		seats, readErr := scannedOrdersTx(ctx, tx, "SELECT "+activityWorkOrderColumns+` FROM work_orders WHERE workspace_id=$1 AND task_id=$2 AND id=$3`, workspace(ctx), task.ID, reviewOrderID)
+		if readErr != nil {
+			return readErr
+		}
+		ready = len(seats) == 1 && store.FailedPolishSeatAnswered(seats[0])
 	}
 	if !ready {
 		return fmt.Errorf("review requires completed verification for the submitted head")

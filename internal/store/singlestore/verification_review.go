@@ -26,7 +26,7 @@ func (s *Store) ReadVerificationReview(ctx context.Context, taskID, orderID stri
 		if err != nil {
 			return err
 		}
-		verifyOrders, err := failedPolishOrdersTx(ctx, tx, task)
+		verifyOrders, err := failedPolishSourcesTx(ctx, tx, task, order)
 		if err != nil {
 			return err
 		}
