@@ -101,7 +101,20 @@ func (x *answeredStop) answer(t *testing.T, stopped core.WorkOrder) core.WorkOrd
 	if stored.State != core.WorkOrderQueued || stored.RetrySuppressed || stored.LastAttemptOutcome != "" {
 		t.Fatalf("answered order = %+v, want it queued and claimable", stored)
 	}
+	requireResumedQueuedAction(t, x.Backend, x.Context, stopped.TaskID, stopped.ID)
 	return stored
+}
+
+// expire claims the order for one second and returns a clock time one minute
+// after after, when that lease has ended and the time limit has not.
+func (x *answeredStop) expire(t *testing.T, order core.WorkOrder, after time.Time) time.Time {
+	t.Helper()
+	claimed := x.claim(t, order, time.Second, 96*time.Hour)
+	at := after.Add(time.Minute)
+	if !at.After(claimed.LeaseExpiresAt) || !claimed.ExecutionDeadline.After(at) {
+		t.Fatalf("the clock time %s is not between the lease end %s and the time limit %s", at, claimed.LeaseExpiresAt, claimed.ExecutionDeadline)
+	}
+	return at
 }
 
 func (x *answeredStop) requireAnswered(t *testing.T, stopped, stored core.WorkOrder, act core.Event) {
@@ -213,16 +226,24 @@ func (x *answeredStop) requireActs(t *testing.T, order core.WorkOrder, want ...a
 	}
 }
 
-// answeredStopNext is the event value for a next recovery at at.
-func answeredStopNext(at time.Time) string {
-	return string(core.JSONPayload(at.UTC().Format(time.RFC3339Nano)))
+// answeredStopStep is one expected mechanical recovery: its event kind and
+// number, the wait before it, and the wait that its event records after it. A
+// zero next means that the bound is spent.
+type answeredStopStep struct {
+	kind   string
+	number int
+	wait   time.Duration
+	next   time.Duration
 }
+
+// answeredStopFirst is the first recovery of a window with a bound of two.
+var answeredStopFirst = answeredStopStep{kind: "work_order.redispatched", number: 1, wait: time.Minute, next: 5 * time.Minute}
 
 // requireScheduledThenDue drives a stopped order from its first tick to its
 // recovery. It requires discovery and one schedule at first, nothing just
 // before the scheduled time, and one act when due and on no later tick.
 // scheduledCheck reads the order between the first tick and the due one.
-func (x *answeredStop) requireScheduledThenDue(t *testing.T, order core.WorkOrder, first time.Time, delay time.Duration, checkpoint *core.WorkOrderCheckpoint, scheduledCheck func(core.WorkOrder)) time.Time {
+func (x *answeredStop) requireScheduledThenDue(t *testing.T, order core.WorkOrder, first time.Time, want answeredStopStep, checkpoint *core.WorkOrderCheckpoint, scheduledCheck func(core.WorkOrder)) time.Time {
 	t.Helper()
 	earlier := x.mechanicalActs(t, order)
 	if !x.discovered(t, order.TaskID, first) {
@@ -230,7 +251,7 @@ func (x *answeredStop) requireScheduledThenDue(t *testing.T, order core.WorkOrde
 	}
 	tickTask(t, x.Fixture, order.TaskID, first)
 	scheduled := storedOrder(t, x.Fixture, order)
-	due := first.Add(delay)
+	due := first.Add(want.wait)
 	if !scheduled.NextAutomaticRecoveryAt.Equal(due) {
 		t.Fatalf("the first tick stored %s with next recovery %s, want %s", scheduled.State, scheduled.NextAutomaticRecoveryAt, due)
 	}
@@ -253,6 +274,11 @@ func (x *answeredStop) requireScheduledThenDue(t *testing.T, order core.WorkOrde
 	if acted := tickTask(t, x.Fixture, order.TaskID, due); acted != 1 {
 		t.Fatalf("the due tick acted %d times, want 1", acted)
 	}
+	act := answeredStopAct{kind: want.kind, number: want.number, next: "null"}
+	if want.next != 0 {
+		act.next = string(core.JSONPayload(due.Add(want.next).UTC().Format(time.RFC3339Nano)))
+	}
+	x.requireActs(t, order, append(earlier, act)...)
 	recovered := storedOrder(t, x.Fixture, order)
 	if recovered.State != core.WorkOrderQueued || recovered.RetrySuppressed || recovered.LastAttemptOutcome != "" || recovered.AutomaticRecoveryCount != scheduled.AutomaticRecoveryCount+1 {
 		t.Fatalf("recovered order = %+v, want it queued, claimable, and counted once", recovered)
@@ -306,17 +332,6 @@ func answeredStopHistory(t *testing.T, x *answeredStop) {
 	person := store.WithActor(x.Context, answeredStopPerson)
 	order := newAggregateOrder(t, x.Fixture)
 	stopped := x.ask(t, order, answeredStopConflict("design-"+order.TaskID))
-
-	// Neither a refused act nor a refused claim answers.
-	before := x.snapshot(t, order.TaskID)
-	if _, err := RedispatchWorkOrder(person, x.Backend, order.ID, time.Hour); core.RefusalCodeOf(err) != core.OrderNotStaleCode {
-		t.Fatalf("redispatch of a stopped order err=%v, want code %s", err, core.OrderNotStaleCode)
-	}
-	if _, err := x.tryClaim(order, time.Hour, time.Hour); err == nil {
-		t.Fatal("a session claimed the order while its question waits")
-	}
-	x.requireUnchanged(t, "a refused act", order.TaskID, before)
-
 	request := core.NewTaskID()
 	first, err := RecoverWorkOrder(person, x.Backend, order.ID, request, time.Hour)
 	requireOK(t, err)
@@ -326,10 +341,11 @@ func answeredStopHistory(t *testing.T, x *answeredStop) {
 	if act.Kind != "work_order.redispatched" || !reflect.DeepEqual(first.Checkpoint, stored.Checkpoint) {
 		t.Fatalf("the act %s returned %+v, want the stored question %+v", act.Kind, first.Checkpoint, stored.Checkpoint)
 	}
+	requireResumedQueuedAction(t, x.Backend, x.Context, order.TaskID, order.ID)
 	answered := stored.Checkpoint
 
 	// A replay by anyone returns the first answer and writes nothing.
-	before = x.snapshot(t, order.TaskID)
+	before := x.snapshot(t, order.TaskID)
 	replay, err := RecoverWorkOrder(store.WithActor(x.Context, store.Actor{ID: "user:someone-else", Role: core.ActorHuman}), x.Backend, order.ID, request, time.Hour)
 	requireOK(t, err)
 	if !reflect.DeepEqual(replay.Checkpoint, answered) {
@@ -337,28 +353,33 @@ func answeredStopHistory(t *testing.T, x *answeredStop) {
 	}
 	x.requireUnchanged(t, "a replay", order.TaskID, before)
 
-	// A claim and a renewal keep the answered question for a reader.
-	claimed := x.claim(t, order, time.Minute, time.Hour)
-	renewed, err := RenewWorkerClaim(x.Context, x.Backend, order.ID, claimed.ClaimantID, claimed.SessionID, 2*time.Minute)
-	requireOK(t, err)
-	if !renewed.LeaseExpiresAt.After(claimed.LeaseExpiresAt) || !reflect.DeepEqual(claimed.Checkpoint, answered) || !reflect.DeepEqual(renewed.Checkpoint, answered) ||
-		!reflect.DeepEqual(storedOrder(t, x.Fixture, order).Checkpoint, answered) {
-		t.Fatalf("claim and renewal questions = %+v and %+v, want %+v on a longer lease", claimed.Checkpoint, renewed.Checkpoint, answered)
+	// A claim and a renewal keep the answered question for a reader, and the
+	// order recovers when that claim is lost.
+	claimed, renewed := x.claimAndRenew(t, order)
+	if !reflect.DeepEqual(claimed.Checkpoint, answered) || !reflect.DeepEqual(renewed.Checkpoint, answered) || !reflect.DeepEqual(storedOrder(t, x.Fixture, order).Checkpoint, answered) {
+		t.Fatalf("claim and renewal questions = %+v and %+v, want %+v", claimed.Checkpoint, renewed.Checkpoint, answered)
 	}
+	x.requireScheduledThenDue(t, order, renewed.LeaseExpiresAt.Truncate(time.Microsecond).Add(time.Second), answeredStopFirst, answered, nil)
 
-	// Recovery by anyone but a person is no answer.
+	// Neither a refused act nor a refused claim answers. Nor does a recovery
+	// by anyone but a person, or the claim and the renewal after it, so the
+	// lost claim of this order stays held.
 	machine := newAggregateOrder(t, x.Fixture)
 	asked := x.ask(t, machine, answeredStopQuestion())
+	before = x.snapshot(t, machine.TaskID)
+	if _, err = RedispatchWorkOrder(person, x.Backend, machine.ID, time.Hour); core.RefusalCodeOf(err) != core.OrderNotStaleCode {
+		t.Fatalf("redispatch of a stopped order err=%v, want code %s", err, core.OrderNotStaleCode)
+	}
+	if _, err = x.tryClaim(machine, time.Hour, time.Hour); store.RefusalCode(err) != store.RefusalOperatorCheckpoint {
+		t.Fatalf("claim of a stopped order err=%v code=%s, want %s", err, store.RefusalCode(err), store.RefusalOperatorCheckpoint)
+	}
+	x.requireUnchanged(t, "a refused act", machine.TaskID, before)
 	_, err = RecoverWorkOrder(x.Context, x.Backend, machine.ID, core.NewTaskID(), time.Hour)
 	requireOK(t, err)
 	if got := storedOrder(t, x.Fixture, machine); got.RetrySuppressed || !reflect.DeepEqual(got.Checkpoint, asked.Checkpoint) {
 		t.Fatalf("a recovery by the system stored %+v, want the open question %+v", got, asked.Checkpoint)
 	}
-	// Nor is a claim or a renewal, so this order's next stop stays held. The
-	// answered order's next stop recovers.
-	live := x.claim(t, machine, time.Minute, time.Hour)
-	live, err = RenewWorkerClaim(x.Context, x.Backend, machine.ID, live.ClaimantID, live.SessionID, 2*time.Minute)
-	requireOK(t, err)
+	_, live := x.claimAndRenew(t, machine)
 	lost := live.LeaseExpiresAt.Truncate(time.Microsecond).Add(time.Second)
 	tickTask(t, x.Fixture, machine.TaskID, lost)
 	if got := storedOrder(t, x.Fixture, machine); got.LastAttemptOutcome != core.WorkOrderOutcomeExpired || !got.NextAutomaticRecoveryAt.IsZero() || !reflect.DeepEqual(got.Checkpoint, asked.Checkpoint) {
@@ -366,20 +387,36 @@ func answeredStopHistory(t *testing.T, x *answeredStop) {
 	}
 	x.requireHeld(t, machine, lost.Add(time.Minute))
 	x.requireActs(t, machine)
-	due := x.requireScheduledThenDue(t, order, renewed.LeaseExpiresAt.Truncate(time.Microsecond).Add(time.Second), time.Minute, answered, nil)
-	x.requireActs(t, order, answeredStopAct{kind: "work_order.redispatched", number: 1, next: answeredStopNext(due.Add(5 * time.Minute))})
 
 	// A plain or failed release starts a different stop without a question.
 	for _, outcome := range []string{core.WorkOrderOutcomeReleased, core.WorkOrderOutcomeChildFailure} {
 		other := newAggregateOrder(t, x.Fixture)
 		x.answer(t, x.ask(t, other, answeredStopQuestion()))
-		if got := x.release(t, other, outcome); got.Checkpoint != nil || got.LastAttemptOutcome != outcome || got.LastFailureMessage != "model at capacity" {
+		got := x.release(t, other, outcome)
+		if got.Checkpoint != nil || got.LastAttemptOutcome != outcome || got.LastFailureMessage != "model at capacity" || got.RetrySuppressionReason != "" {
 			t.Fatalf("a %s release stored %+v, want its own reason and no question", outcome, got)
+		}
+		if failed := outcome == core.WorkOrderOutcomeChildFailure; got.RetrySuppressed == failed || got.NextRetryAt.IsZero() == failed || (got.AutomaticRetryCount == 1) != failed {
+			t.Fatalf("a %s release stored suppressed=%v next retry %s count %d, want a retry only after a failure", outcome, got.RetrySuppressed, got.NextRetryAt, got.AutomaticRetryCount)
 		}
 	}
 }
 
+// claimAndRenew returns the claimed order and the same order on a longer lease.
+func (x *answeredStop) claimAndRenew(t *testing.T, order core.WorkOrder) (core.WorkOrder, core.WorkOrder) {
+	t.Helper()
+	claimed := x.claim(t, order, time.Minute, time.Hour)
+	renewed, err := RenewWorkerClaim(x.Context, x.Backend, order.ID, claimed.ClaimantID, claimed.SessionID, 2*time.Minute)
+	requireOK(t, err)
+	if !renewed.LeaseExpiresAt.After(claimed.LeaseExpiresAt) {
+		t.Fatalf("renewed lease ends at %s, want it after %s", renewed.LeaseExpiresAt, claimed.LeaseExpiresAt)
+	}
+	return claimed, renewed
+}
+
 func answeredStopRedispatch(t *testing.T, x *answeredStop) {
+	control := newAggregateOrder(t, x.Fixture)
+	x.answer(t, x.ask(t, control, answeredStopQuestion()))
 	order := newAggregateOrder(t, x.Fixture)
 	stopped := x.ask(t, order, answeredStopQuestion())
 	// The retired stale value refuses a redispatch and stays unanswered.
@@ -412,7 +449,9 @@ func answeredStopRedispatch(t *testing.T, x *answeredStop) {
 
 func answeredStopReplace(t *testing.T, x *answeredStop) {
 	order := newAggregateOrder(t, x.Fixture)
-	x.answer(t, x.ask(t, order, answeredStopQuestion()))
+	answered := x.answer(t, x.ask(t, order, answeredStopQuestion())).Checkpoint
+	due := x.requireScheduledThenDue(t, order, x.expire(t, order, time.Now().UTC().Truncate(time.Microsecond)), answeredStopFirst, answered, nil)
+	recovered := x.mechanicalActs(t, order)
 
 	forged := answeredStopQuestion()
 	forged.DecisionRequest = "Which region should the export use?"
@@ -441,13 +480,11 @@ func answeredStopReplace(t *testing.T, x *answeredStop) {
 		t.Fatalf("read %d release events, want 2", recorded)
 	}
 
-	at := time.Now().UTC().Add(time.Minute).Truncate(time.Microsecond)
-	x.requireHeld(t, order, at)
-	x.requireActs(t, order)
-	answered := x.answer(t, stopped).Checkpoint
-	claimed := x.claim(t, order, time.Minute, time.Hour)
-	due := x.requireScheduledThenDue(t, order, claimed.LeaseExpiresAt.Truncate(time.Microsecond).Add(2*time.Hour), time.Minute, answered, nil)
-	x.requireActs(t, order, answeredStopAct{kind: "work_order.recovered", number: 1, next: answeredStopNext(due.Add(5 * time.Minute))})
+	held := due.Add(time.Minute)
+	x.requireHeld(t, order, held)
+	x.requireActs(t, order, recovered...)
+	answered = x.answer(t, stopped).Checkpoint
+	x.requireScheduledThenDue(t, order, x.expire(t, order, held.Add(time.Hour)), answeredStopFirst, answered, nil)
 }
 
 func answeredStopLease(t *testing.T, x *answeredStop) {
@@ -456,12 +493,8 @@ func answeredStopLease(t *testing.T, x *answeredStop) {
 	order := newAggregateOrder(t, x.Fixture)
 	answered := x.answer(t, x.ask(t, order, answeredStopConflict("design-"+order.TaskID))).Checkpoint
 	claimed := x.claim(t, order, time.Minute, time.Hour)
-	lease := claimed.LeaseExpiresAt.Truncate(time.Microsecond)
-	if x.discovered(t, order.TaskID, lease.Add(-time.Second)) {
-		t.Fatal("discovery selected a live claim")
-	}
-	first := lease.Add(time.Second)
-	due := x.requireScheduledThenDue(t, order, first, time.Minute, answered, func(scheduled core.WorkOrder) {
+	first := claimed.LeaseExpiresAt.Truncate(time.Microsecond).Add(time.Second)
+	due := x.requireScheduledThenDue(t, order, first, answeredStopFirst, answered, func(scheduled core.WorkOrder) {
 		if scheduled.State != core.WorkOrderQueued || scheduled.LastAttemptOutcome != core.WorkOrderOutcomeExpired || !scheduled.RetrySuppressed || scheduled.AutomaticRecoveryCount != 0 {
 			t.Fatalf("the expiry stored %+v, want a held expired order with no recovery counted", scheduled)
 		}
@@ -472,7 +505,12 @@ func answeredStopLease(t *testing.T, x *answeredStop) {
 			t.Fatalf("next action = %s with question %q, want the scheduled retry", action.Kind, action.Details.Checkpoint)
 		}
 	})
-	x.requireActs(t, order, answeredStopAct{kind: "work_order.redispatched", number: 1, next: answeredStopNext(due.Add(5 * time.Minute))})
+	x.claim(t, order, 4*time.Hour, 8*time.Hour)
+	before := x.snapshot(t, order.TaskID)
+	if x.discovered(t, order.TaskID, due.Add(time.Hour)) || tickTask(t, x.Fixture, order.TaskID, due.Add(time.Hour)) != 0 {
+		t.Fatal("the clock acted on a live claim")
+	}
+	x.requireUnchanged(t, "a tick on a live claim", order.TaskID, before)
 
 	x.requireHeld(t, held, due)
 	x.requireActs(t, held)
@@ -491,12 +529,13 @@ func answeredStopTimeout(t *testing.T, x *answeredStop) {
 	if !claimed.LeaseExpiresAt.After(first) {
 		t.Fatalf("lease ends at %s, want it live at %s", claimed.LeaseExpiresAt, first)
 	}
-	due := x.requireScheduledThenDue(t, order, first, time.Minute, answered, func(scheduled core.WorkOrder) {
+	timedOut := answeredStopFirst
+	timedOut.kind = "work_order.recovered"
+	x.requireScheduledThenDue(t, order, first, timedOut, answered, func(scheduled core.WorkOrder) {
 		if scheduled.State != core.WorkOrderTimedOut || scheduled.SessionID != "" || scheduled.LastAttemptID != claimed.AttemptID || !reflect.DeepEqual(scheduled.Checkpoint, answered) {
 			t.Fatalf("the timeout stored %+v, want the timed-out attempt %s with the answered question", scheduled, claimed.AttemptID)
 		}
 	})
-	x.requireActs(t, order, answeredStopAct{kind: "work_order.recovered", number: 1, next: answeredStopNext(due.Add(5 * time.Minute))})
 }
 
 // answeredStopBound repeats the stop until the bound is spent, resets it by a
@@ -506,24 +545,11 @@ func answeredStopBound(t *testing.T, x *answeredStop) {
 	defer restore()
 	order := newAggregateOrder(t, x.Fixture)
 	answered := x.answer(t, x.ask(t, order, answeredStopQuestion())).Checkpoint
-	expire := func(after time.Time) time.Time {
-		t.Helper()
-		claimed := x.claim(t, order, time.Second, 96*time.Hour)
-		at := after.Add(time.Minute)
-		if !at.After(claimed.LeaseExpiresAt) {
-			t.Fatalf("the clock time %s is not after the lease end %s", at, claimed.LeaseExpiresAt)
-		}
-		return at
-	}
-	start := time.Now().UTC().Truncate(time.Microsecond)
-	due := x.requireScheduledThenDue(t, order, expire(start), time.Minute, answered, nil)
-	acts := []answeredStopAct{{kind: "work_order.redispatched", number: 1, next: answeredStopNext(due.Add(5 * time.Minute))}}
-	x.requireActs(t, order, acts...)
-	due = x.requireScheduledThenDue(t, order, expire(due), 5*time.Minute, answered, nil)
-	acts = append(acts, answeredStopAct{kind: "work_order.redispatched", number: 2, next: "null"})
-	x.requireActs(t, order, acts...)
+	due := x.requireScheduledThenDue(t, order, x.expire(t, order, time.Now().UTC().Truncate(time.Microsecond)), answeredStopFirst, answered, nil)
+	last := answeredStopStep{kind: "work_order.redispatched", number: 2, wait: 5 * time.Minute}
+	due = x.requireScheduledThenDue(t, order, x.expire(t, order, due), last, answered, nil)
 
-	spent := expire(due)
+	spent := x.expire(t, order, due)
 	if !x.discovered(t, order.TaskID, spent) {
 		t.Fatal("discovery missed the stop past the bound")
 	}
@@ -553,28 +579,32 @@ func answeredStopBound(t *testing.T, x *answeredStop) {
 	if reset := storedOrder(t, x.Fixture, order); reset.AutomaticRecoveryCount != 0 || !reset.AutomaticRecoveryWindowStartedAt.IsZero() || !reflect.DeepEqual(reset.Checkpoint, answered) {
 		t.Fatalf("a person's recovery stored %+v, want a new count and the first answer %+v", reset, answered)
 	}
-	due = x.requireScheduledThenDue(t, order, expire(spent), time.Minute, answered, nil)
-	acts = append(acts, answeredStopAct{kind: "work_order.redispatched", number: 1, next: answeredStopNext(due.Add(5 * time.Minute))})
+	due = x.requireScheduledThenDue(t, order, x.expire(t, order, spent), answeredStopFirst, answered, nil)
 	// The next window counts from one again.
-	due = x.requireScheduledThenDue(t, order, expire(due.Add(config.DefaultRecoveryWindow)), time.Minute, answered, nil)
-	acts = append(acts, answeredStopAct{kind: "work_order.redispatched", number: 1, next: answeredStopNext(due.Add(5 * time.Minute))})
-	x.requireActs(t, order, acts...)
+	due = x.requireScheduledThenDue(t, order, x.expire(t, order, due.Add(config.DefaultRecoveryWindow)), answeredStopFirst, answered, nil)
 
+	acts := x.mechanicalActs(t, order)
+	if len(acts) != 4 {
+		t.Fatalf("read %d mechanical recoveries, want 4", len(acts))
+	}
 	off := setAutomaticRecoveryBound(t, x.Backend, x.Context, 0)
-	last := expire(due)
-	tickTask(t, x.Fixture, order.TaskID, last)
+	idle := x.expire(t, order, due)
+	tickTask(t, x.Fixture, order.TaskID, idle)
 	if got := storedOrder(t, x.Fixture, order); got.LastAttemptOutcome != core.WorkOrderOutcomeExpired || !got.NextAutomaticRecoveryAt.IsZero() {
 		t.Fatalf("with recovery off the clock stored %+v, want an expired order with no schedule", got)
 	}
-	x.requireHeld(t, order, last.Add(time.Minute))
+	x.requireHeld(t, order, idle.Add(time.Minute))
 	x.requireActs(t, order, acts...)
 	off()
-	if !x.discovered(t, order.TaskID, last.Add(time.Minute)) {
+	if !x.discovered(t, order.TaskID, idle.Add(time.Minute)) {
 		t.Fatal("discovery missed the stop after recovery was turned on again")
 	}
 }
 
 func answeredStopRevision(t *testing.T, x *answeredStop) {
+	control := newAggregateOrder(t, x.Fixture)
+	recovers := x.answer(t, x.ask(t, control, answeredStopQuestion())).Checkpoint
+	x.requireScheduledThenDue(t, control, x.expire(t, control, time.Now().UTC().Truncate(time.Microsecond)), answeredStopFirst, recovers, nil)
 	fixture := newPlanRevisionFixtureIn(t, x.Backend, x.Context, core.StageImplement, core.PlanNotRequired, false, false)
 	answered := x.answer(t, x.ask(t, fixture.order, answeredStopQuestion())).Checkpoint
 	fixture.order = x.claim(t, fixture.order, time.Hour, 2*time.Hour)
@@ -606,12 +636,6 @@ func answeredStopAuthority(t *testing.T, x *answeredStop) {
 	stopped := x.ask(t, confirmed, answeredStopConflict(design.ID))
 	answered := x.answer(t, x.ask(t, person, answeredStopConflict(design.ID))).Checkpoint
 	at := time.Now().UTC().Add(time.Minute).Truncate(time.Microsecond)
-	before := x.snapshot(t, confirmed.TaskID)
-	if acted := tickTask(t, x.Fixture, confirmed.TaskID, at); acted != 0 {
-		t.Fatalf("a tick before the confirmation acted %d times", acted)
-	}
-	x.requireUnchanged(t, "a tick before the confirmation", confirmed.TaskID, before)
-
 	revision, err := x.Backend.ProposeSystemDesignVersion(x.Context, core.SystemDesignVersion{DocumentID: design.ID, Content: designContent("revised"), Origin: core.SystemDesignOriginOperator})
 	requireOK(t, err)
 	_, _, err = x.Backend.ConfirmSystemDesignVersion(x.Context, design.ID, revision.Version)
@@ -628,14 +652,23 @@ func answeredStopAuthority(t *testing.T, x *answeredStop) {
 	}
 	x.requireActs(t, confirmed, answeredStopAct{kind: "work_order.recovered"})
 
+	// A conflict with the current version has nothing newer to recover it.
+	waiting := newAggregateOrder(t, x.Fixture)
+	conflict := answeredStopConflict(design.ID)
+	conflict.Citations[0].CitedVersion = revision.Version
+	x.ask(t, waiting, conflict)
+	before := x.snapshot(t, waiting.TaskID)
+	if acted := tickTask(t, x.Fixture, waiting.TaskID, at); acted != 0 {
+		t.Fatalf("the clock recovered an unresolved conflict %d times", acted)
+	}
+	x.requireUnchanged(t, "a tick on an unresolved conflict", waiting.TaskID, before)
+
 	before = x.snapshot(t, person.TaskID)
 	if acted := tickTask(t, x.Fixture, person.TaskID, at); acted != 0 {
 		t.Fatalf("the confirmation recovered an answered conflict %d times", acted)
 	}
 	x.requireUnchanged(t, "the confirmation", person.TaskID, before)
-	claimed := x.claim(t, person, time.Minute, time.Hour)
-	due := x.requireScheduledThenDue(t, person, claimed.LeaseExpiresAt.Truncate(time.Microsecond).Add(time.Minute), time.Minute, answered, nil)
-	x.requireActs(t, person, answeredStopAct{kind: "work_order.redispatched", number: 1, next: answeredStopNext(due.Add(5 * time.Minute))})
+	x.requireScheduledThenDue(t, person, x.expire(t, person, at), answeredStopFirst, answered, nil)
 }
 
 // answeredStopRoundCase is one two-seat round. Seat A asked a question and
@@ -710,6 +743,21 @@ func (x *answeredStop) sweep(t *testing.T, sweep ReviewSweepFunc, at time.Time) 
 	return acted
 }
 
+// requireRoundsNotDiscovered requires that the order clock's list holds the
+// plain release of an implementation order and none of the review rounds.
+func (x *answeredStop) requireRoundsNotDiscovered(t *testing.T, at time.Time, taskIDs ...string) {
+	t.Helper()
+	listed := x.release(t, newAggregateOrder(t, x.Fixture), core.WorkOrderOutcomeReleased)
+	if !x.discovered(t, listed.TaskID, at) {
+		t.Fatal("discovery missed the plain release of an implementation order")
+	}
+	for _, taskID := range taskIDs {
+		if x.discovered(t, taskID, at) {
+			t.Fatalf("the order clock selected review round task %s", taskID)
+		}
+	}
+}
+
 func (x *answeredStop) requireRoundActs(t *testing.T, taskID string, want int) {
 	t.Helper()
 	if got := len(automaticRoundEvents(t, x.Backend, x.Context, taskID, "review.round_recovered")); got != want {
@@ -731,9 +779,7 @@ func answeredStopRound(t *testing.T, x *answeredStop, sweep ReviewSweepFunc) {
 	}
 	// A plain release of a review seat belongs to the round sweep, so the
 	// order clock's list never holds the task.
-	if x.discovered(t, c.taskID, at) {
-		t.Fatal("the order clock selected a review round")
-	}
+	x.requireRoundsNotDiscovered(t, at, c.taskID)
 	x.requireRoundActs(t, c.taskID, 0)
 	if acted := x.sweep(t, sweep, at); acted != 1 {
 		t.Fatalf("the sweep acted %d times, want 1", acted)
@@ -759,9 +805,7 @@ func answeredStopRoundGuard(t *testing.T, x *answeredStop, sweep ReviewSweepFunc
 		t.Fatalf("eligible seats of the unanswered round = %v, want both seats", eligible)
 	}
 	at := time.Now().UTC().Add(time.Minute).Truncate(time.Microsecond)
-	if x.discovered(t, held.taskID, at) || x.discovered(t, control.taskID, at) {
-		t.Fatal("the order clock selected a review round")
-	}
+	x.requireRoundsNotDiscovered(t, at, held.taskID, control.taskID)
 	before := x.snapshot(t, held.taskID)
 	for i, want := range []int{1, 0} {
 		if acted := x.sweep(t, sweep, at.Add(time.Duration(i)*time.Hour)); acted != want {
