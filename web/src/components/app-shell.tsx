@@ -37,13 +37,15 @@ import {
   fetchWorkspaceMembers,
   fetchWorkspaces,
   isWorkspaceNotFound,
+  onWorkspaceRead,
   signOutDashboardSession,
   type WorkspaceArchiveResult,
   WorkspacesError,
 } from '../lib/api'
+import { CompanionRequestError } from '../lib/companions'
 import type { GroupKey } from '../lib/contracts'
 import { sameWorkspacePlaceholder } from '../lib/query-keys'
-import type { WorkspaceCapability, WorkspaceRecord, WorkspaceRole } from '../lib/types'
+import type { CallerIdentity, WorkspaceCapability, WorkspaceRecord, WorkspaceRole } from '../lib/types'
 import { useMediaQuery, wideLayoutQuery } from '../lib/use-media-query'
 import { cn } from '../lib/utils'
 import { startWorkspaceChangeRefresh } from '../lib/workspace-changes'
@@ -67,16 +69,19 @@ import { Sheet } from './ui/sheet'
 // ordinary history entry (AC-1.5).
 // `archiveWorkspace` sends one archive and, on success, leaves the workspace.
 // The shell owns it, because the page that asked can be gone when the answer
-// arrives. `mainRef` is the region that takes the focus after that move.
+// arrives. `mayArchive` answers from the caches and the address of the moment,
+// which can be newer than what the page shows. `mainRef` is the region that takes the focus after that move.
 const WorkspaceContext = createContext<{
   workspace: string
   switchWorkspace: (id: string) => void
   archiveWorkspace: (id: string, name: string) => Promise<WorkspaceArchiveResult>
+  mayArchive: (id: string, name: string) => boolean
   mainRef?: RefObject<HTMLElement | null>
 }>({
   workspace: '',
   switchWorkspace: () => {},
   archiveWorkspace: async () => ({ kind: 'unconfirmed' }),
+  mayArchive: () => false,
 })
 
 export function useWorkspaceSelection() {
@@ -138,10 +143,12 @@ async function retireWorkspace(queryClient: QueryClient, workspace: string): Pro
   return queryClient.getQueryData<WorkspaceRecord[]>(['workspaces']) ?? []
 }
 
-// The two reads that every workspace page keeps. Asking again about a workspace
-// that is gone cannot succeed, so only another failure gets its one retry.
-const watchedWorkspaceReads: readonly unknown[] = ['workspace', 'pending-proposals']
+// The reads that do not go through the request functions of api.ts. Their
+// failure keeps the server's code, so the cache tells when one is refused.
+const companionReads: readonly unknown[] = ['companions', 'companion-agents']
 
+// Every workspace page keeps the two reads that use this. Asking again about a
+// workspace that is gone cannot succeed, so only another failure gets a retry.
 function retryWorkspaceRead(failures: number, error: unknown) {
   return !isWorkspaceNotFound(error) && failures < 1
 }
@@ -645,22 +652,46 @@ function WorkspaceProvider({ workspaces, children }: { workspaces: WorkspaceReco
   // Someone can archive the workspace while this tab shows it. A not-found
   // answer alone does not prove that, so it asks the list, and the page goes
   // only when a list that was read has no such workspace. Answers that arrive
-  // during that read share it, and a failed one waits for the next answer.
+  // during that read share it. A read asks once: a page that repeats it on a
+  // timer must not repeat the list read too. It can ask again after the
+  // workspace answered it, or after a notice said that something changed.
+  const askedReads = useRef(new Set<string>())
   useEffect(() => {
     if (!workspace) return
+    const asked = askedReads.current
     let reading = false
-    return queryClient.getQueryCache().subscribe((event) => {
-      if (event.type !== 'updated' || event.action.type !== 'error') return
-      const [family, id] = event.query.queryKey
-      if (id !== workspace || !watchedWorkspaceReads.includes(family)) return
-      if (reading || !isWorkspaceNotFound(event.action.error)) return
+    const answered = (read: string, found: boolean) => {
+      if (found) {
+        asked.delete(read)
+        return
+      }
+      const repeated = asked.has(read)
+      asked.add(read)
+      if (reading || repeated) return
       reading = true
       rereadWorkspaces(queryClient)
         .catch(() => undefined)
         .finally(() => {
           reading = false
         })
+    }
+    const stopReads = onWorkspaceRead((read) => {
+      if (read.workspace === workspace) answered(read.path, read.found)
     })
+    const stopCompanionReads = queryClient.getQueryCache().subscribe((event) => {
+      if (event.type !== 'updated') return
+      const { queryKey, queryHash } = event.query
+      if (queryKey[1] !== workspace || !companionReads.includes(queryKey[0])) return
+      if (event.action.type === 'success') answered(queryHash, true)
+      if (event.action.type !== 'error') return
+      const { error } = event.action as { error: unknown }
+      if (error instanceof CompanionRequestError && error.code === 'workspace_not_found') answered(queryHash, false)
+    })
+    return () => {
+      stopReads()
+      stopCompanionReads()
+      asked.clear()
+    }
   }, [queryClient, workspace])
   // The workspace whose Board opens after an archive, or '' for the page
   // without one. The control that had the focus is gone by then, so the main
@@ -677,6 +708,19 @@ function WorkspaceProvider({ workspaces, children }: { workspaces: WorkspaceReco
     main.addEventListener('blur', () => main.removeAttribute('tabindex'), { once: true })
     main.focus()
   }, [addressed, arrival])
+  const mayArchive = useCallback(
+    (id: string, name: string) => {
+      const identity = queryClient.getQueryState<CallerIdentity>(callerIdentityQueryOptions(id).queryKey)
+      const list = queryClient.getQueryData<WorkspaceRecord[]>(['workspaces'])
+      return (
+        identity?.status === 'success' &&
+        identity.data?.capabilities?.includes('manage_workspace') === true &&
+        list?.find((item) => item.id === id)?.name === name &&
+        addressWorkspace(router.history.location.pathname) === id
+      )
+    },
+    [queryClient, router],
+  )
   const archive = useCallback(
     async (id: string, name: string) => {
       const list = workspaceListQuery(queryClient)
@@ -775,7 +819,10 @@ function WorkspaceProvider({ workspaces, children }: { workspaces: WorkspaceReco
     // connect refresh runs the cold pass (component-web-dashboard, Workspace
     // change stream).
     const stopChanges = startWorkspaceChangeRefresh(queryClient, workspace, {
-      refreshActivity: (cold) => void refreshActivity(cold, true),
+      refreshActivity: (cold) => {
+        askedReads.current.clear()
+        void refreshActivity(cold, true)
+      },
       blueprintsActive: () => onBlueprintsRef.current,
       cratesActive: () => onCratesRef.current,
       forumActive: () => onForumRef.current,
@@ -787,7 +834,7 @@ function WorkspaceProvider({ workspaces, children }: { workspaces: WorkspaceReco
     }
   }, [queryClient, workspace])
   return (
-    <WorkspaceContext.Provider value={{ workspace, switchWorkspace, archiveWorkspace: archive, mainRef }}>
+    <WorkspaceContext.Provider value={{ workspace, switchWorkspace, archiveWorkspace: archive, mayArchive, mainRef }}>
       {children}
     </WorkspaceContext.Provider>
   )

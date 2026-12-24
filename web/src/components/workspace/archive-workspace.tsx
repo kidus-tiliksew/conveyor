@@ -81,7 +81,7 @@ function ArchiveWorkspaceDialog({
   onClose: () => void
 }) {
   const queryClient = useQueryClient()
-  const { archiveWorkspace } = useWorkspaceSelection()
+  const { archiveWorkspace, mayArchive } = useWorkspaceSelection()
   const inputId = useId()
   const formRef = useRef<HTMLFormElement>(null)
   const [typed, setTyped] = useState('')
@@ -96,9 +96,18 @@ function ArchiveWorkspaceDialog({
   // The checks end with the dialog. An answer that comes later changes nothing.
   const scope = useRef(new AbortController())
 
-  const forgetTyped = () => setTyped('')
+  // The press that waits for its last count check. An edit or a rename ends it,
+  // also when the field shows the right name again afterwards.
+  const confirmation = useRef<symbol>(undefined)
+
+  const type = (text: string) => {
+    confirmation.current = undefined
+    setTyped(text)
+  }
+  const forgetTyped = () => type('')
+  const nameField = () => formRef.current?.querySelector<HTMLInputElement>('input, textarea')
   // A press can remove or disable its own button, which drops the focus.
-  const focusInput = () => formRef.current?.querySelector<HTMLElement>('input, textarea')?.focus()
+  const focusInput = () => nameField()?.focus()
 
   // A name typed for the old name confirms nothing about the new one.
   const [shownName, setShownName] = useState(name)
@@ -108,8 +117,6 @@ function ArchiveWorkspaceDialog({
     setFailure('')
     setNotice(nameChanged)
   }
-  const latestName = useRef(name)
-  latestName.current = name
 
   // Both counts leave together when they cannot be read, so no old number
   // stands beside a failure.
@@ -159,16 +166,23 @@ function ArchiveWorkspaceDialog({
     event.preventDefault()
     if (busy.current || check !== 'ready' || !counts || !confirms) return
     busy.current = true
+    const pressed = Symbol('confirmation')
+    confirmation.current = pressed
     const { signal } = scope.current
     setNotice('')
     setFailure('')
     try {
       const latest = await readCounts()
-      if (!latest || latestName.current !== name) return
+      if (!latest) return
       if (latest.unfinished_tasks !== counts.unfinished_tasks || latest.live_claims !== counts.live_claims) {
-        setNotice(countsChanged)
+        setNotice((shown) => shown || countsChanged)
         return
       }
+      // The check took time, so everything that the write rests on is looked at
+      // once more. Nothing waits between here and the request.
+      if (confirmation.current !== pressed) return
+      if (nameField()?.value !== name) return
+      if (!mayArchive(workspace, name)) return
       setSending(true)
       const result = await archiveWorkspace(workspace, name)
       if (signal.aborted || result.kind === 'archived') return
@@ -198,7 +212,7 @@ function ArchiveWorkspaceDialog({
     autoComplete: 'off',
     autoCapitalize: 'none',
     spellCheck: false,
-    onChange: (event: { target: { value: string } }) => setTyped(event.target.value),
+    onChange: (event: { target: { value: string } }) => type(event.target.value),
   }
   const command = restoreCommand(workspace)
   const blocked = check === 'name' || check === 'counts' ? check : undefined

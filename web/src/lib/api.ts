@@ -80,6 +80,53 @@ export class JSONReadError extends Error {
   }
 }
 
+/** One answer to a read inside a workspace: the workspace was there, or it was not found. */
+export type WorkspaceRead = { workspace: string; path: string; found: boolean }
+
+const workspaceReadListeners = new Set<(read: WorkspaceRead) => void>()
+
+/** Hears each such answer. A failure that says nothing about the workspace is not one. */
+export function onWorkspaceRead(listener: (read: WorkspaceRead) => void) {
+  workspaceReadListeners.add(listener)
+  return () => {
+    workspaceReadListeners.delete(listener)
+  }
+}
+
+// Every request of this file goes through here, unchanged. The address of a
+// read names its workspace, so this one place sees each answer about it. The
+// callers cannot: many drop the server's code, and some keep no cache entry.
+async function fetch(input: string, init?: RequestInit) {
+  const response = await globalThis.fetch(input, init)
+  if ((init?.method ?? 'GET') === 'GET') void reportWorkspaceRead(input, response)
+  return response
+}
+
+function workspaceSegment(path: string) {
+  const segment = /^\/v1\/workspaces\/([^/]+)\/./.exec(path)?.[1]
+  return segment === undefined ? undefined : decodeURIComponent(segment)
+}
+
+async function reportWorkspaceRead(input: string, response: Response) {
+  if (!response.ok && response.status !== 404) return
+  const { pathname: path, searchParams } = new URL(input, window.location.origin)
+  const workspace = searchParams.get('workspace_id') ?? workspaceSegment(path)
+  if (!workspace) return
+  // The caller reads the body itself, so this reads a copy, and only when the
+  // header does not carry the code.
+  const named = response.ok || response.headers.has('X-Conveyor-Error-Code')
+  const body = named
+    ? ''
+    : await response
+        .clone()
+        .text()
+        .catch(() => '')
+  if (!response.ok && refusalCode(response, body) !== 'workspace_not_found') return
+  for (const listener of workspaceReadListeners) {
+    listener({ workspace, path, found: response.ok })
+  }
+}
+
 // A 404 that names the workspace itself: it is gone, or the caller lost it. A
 // missing record inside a workspace answers 404 with another code.
 export function isWorkspaceNotFound(error: unknown) {
@@ -938,7 +985,13 @@ export type WorkspaceArchiveResult =
   | { kind: 'refused'; status: number; code: string }
   | { kind: 'unconfirmed' }
 
-const utcTime = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/
+// A parsed time rolls over: 30 February becomes 2 March, and 24:00 the next
+// day. Only a real time comes back with the same date and clock fields.
+function isUTCTime(value: unknown) {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/.test(value)) return false
+  const time = new Date(value)
+  return !Number.isNaN(time.getTime()) && time.toISOString().slice(0, 19) === value.slice(0, 19)
+}
 
 function isArchiveReceipt(body: unknown, workspace: string) {
   if (!body || typeof body !== 'object') return false
@@ -946,9 +999,7 @@ function isArchiveReceipt(body: unknown, workspace: string) {
   return (
     receipt.id === workspace &&
     receipt.archived === true &&
-    typeof receipt.archived_at === 'string' &&
-    utcTime.test(receipt.archived_at) &&
-    !Number.isNaN(Date.parse(receipt.archived_at)) &&
+    isUTCTime(receipt.archived_at) &&
     typeof receipt.archived_by === 'string' &&
     receipt.archived_by.trim() !== ''
   )

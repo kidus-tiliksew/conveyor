@@ -235,6 +235,22 @@ function refreshList(page: Page) {
   })
 }
 
+// Reads every shown query of the workspace again.
+function readAgain() {
+  void (window as unknown as ClientWindow).__conveyorQueryClient.refetchQueries({
+    type: 'active',
+    predicate: (query) => query.queryKey[1] === 'alpha',
+  })
+}
+
+// Follows an address as a link does, without loading the page again.
+function openInApp(address: string) {
+  const { __TSR_ROUTER__: router } = window as unknown as {
+    __TSR_ROUTER__: { navigate: (to: { href: string }) => Promise<void> }
+  }
+  return router.navigate({ href: address })
+}
+
 async function expectNotFoundPage(page: Page, address: string) {
   await expect(page).toHaveURL(address)
   await expect
@@ -423,6 +439,144 @@ test('Archive section and confirmation', async ({ browser, baseURL }) => {
     await expect(page).toHaveURL('/')
     expect(tab.posts().map((call) => call.body)).toEqual([{ name }])
     await context.close()
+  })
+
+  await test.step('an edit or a rename ends a confirmation that still waits', async () => {
+    let held = gate()
+    held.open()
+    const tab = await openPage(browser, baseURL, {
+      reply: async ({ path }) => {
+        if (path.endsWith('/archive-preview')) await held.opened
+        return undefined
+      },
+    })
+    const { context, server, page } = tab
+    await page.goto('/w/alpha/workspace')
+    const { dialog, input, confirm, status } = await openDialog(tab)
+    const rename = async (name: string) => {
+      server.workspaces = [{ id: 'alpha', name }]
+      await refreshList(page)
+      await expect(page.getByRole('dialog').getByText(`Type the workspace name exactly: ${name}`)).toBeVisible()
+    }
+    const put = (text: string) =>
+      input.evaluate((field: HTMLInputElement, value) => {
+        field.value = value
+      }, text)
+    // What happens while the last count check is held, and what the field holds
+    // afterwards.
+    const changes: Array<[string, () => Promise<unknown>, string]> = [
+      ['another name', () => input.fill('WRONG'), 'WRONG'],
+      ['an empty field', () => input.fill(''), ''],
+      [
+        'an edit and back',
+        async () => {
+          await input.fill('WRONG')
+          await input.fill(alpha.name)
+        },
+        alpha.name,
+      ],
+      [
+        'a rename and back',
+        async () => {
+          await rename('Café Ops Two')
+          await rename(alpha.name)
+          await expect(input).toHaveValue('')
+          await input.fill(alpha.name)
+        },
+        alpha.name,
+      ],
+      // The next two put a text into the field before the page hears of it.
+      ['a text that is ahead of the page', () => put('WRONG'), alpha.name],
+      [
+        'a rename and back, with the old text put back',
+        async () => {
+          await rename('Café Ops Two')
+          await rename(alpha.name)
+          await expect(input).toHaveValue('')
+          await put(alpha.name)
+        },
+        '',
+      ],
+    ]
+    const press = { button: () => confirm.click(), Enter: () => input.press('Enter') }
+    for (const way of ['button', 'Enter'] as const) {
+      for (const [what, change, after] of changes) {
+        await test.step(`${what}, by ${way}`, async () => {
+          await input.fill(alpha.name)
+          await expect(confirm).toBeEnabled()
+          const previews = tab.previews()
+          held = gate()
+          await press[way]()
+          await expect.poll(tab.previews).toBe(previews + 1)
+          await expect(status).toContainText('Checking the counts…')
+          await change()
+          held.open()
+          // A write would close the dialog, so this waits for either end.
+          await expect(page.getByText('Checking the counts…')).toHaveCount(0)
+          expect(tab.posts()).toEqual([])
+          await expect(dialog).toBeVisible()
+          await expect(input).toHaveValue(after)
+          expect(tab.previews()).toBe(previews + 1)
+        })
+      }
+    }
+    // The same press with nothing changed sends one write.
+    await input.fill(alpha.name)
+    await expect(confirm).toBeEnabled()
+    const previews = tab.previews()
+    held = gate()
+    await input.press('Enter')
+    await expect.poll(tab.previews).toBe(previews + 1)
+    held.open()
+    await expect(page).toHaveURL('/')
+    expect(tab.posts().map((call) => call.body)).toEqual([{ name: alpha.name }])
+    await context.close()
+  })
+
+  await test.step('the last look before the write sees what the page does not show yet', async () => {
+    // Each change lands with the answer of the last count check, before the page
+    // can render it. `none` shows that the same path writes.
+    const changes = {
+      none: () => {},
+      name: (client: QueryClient) => client.setQueryData(['workspaces'], [{ id: 'alpha', name: 'Café Ops Two' }]),
+      permission: (client: QueryClient) =>
+        client.setQueryData(['caller-identity', 'alpha'], (identity: object | undefined) => ({
+          ...identity,
+          capabilities: ['view_workspace'],
+        })),
+      // The router knows the new address, and the page still shows the old one.
+      address: () => {
+        const { history } = (window as unknown as { __TSR_ROUTER__: { history: { location: object } } }).__TSR_ROUTER__
+        const { location } = history
+        Object.defineProperty(history, 'location', { get: () => ({ ...location, pathname: '/w/beta/' }) })
+      },
+    }
+    for (const [what, change] of Object.entries(changes)) {
+      await test.step(what, async () => {
+        const tab = await openPage(browser, baseURL, { workspaces: [alpha, beta] })
+        const { context, page } = tab
+        await page.goto('/w/alpha/workspace')
+        const { dialog, input, confirm } = await openDialog(tab)
+        await input.fill(alpha.name)
+        await page.evaluate((source) => {
+          const act = (0, eval)(`(${source})`) as (client: QueryClient) => void
+          const json = Response.prototype.json
+          Response.prototype.json = async function () {
+            const body: unknown = await json.call(this)
+            if (this.url.endsWith('/archive-preview')) act((window as unknown as ClientWindow).__conveyorQueryClient)
+            return body
+          }
+        }, change.toString())
+        await confirm.click()
+        if (what === 'none') await expect(page).toHaveURL('/w/beta/')
+        if (what === 'name') await expect(page.getByRole('dialog').getByRole('status')).toContainText(renamedText)
+        else if (what === 'address') await expect(confirm).toBeEnabled()
+        else await expect(dialog).toHaveCount(0)
+        expect(tab.previews()).toBe(2)
+        expect(tab.posts()).toHaveLength(what === 'none' ? 1 : 0)
+        await context.close()
+      })
+    }
   })
 })
 
@@ -841,6 +995,132 @@ test('Archive and leave the workspace', async ({ browser, baseURL }) => {
     expect(first.posts()).toHaveLength(1)
     await context.close()
   })
+
+  await test.step('a page that refreshes by itself notices without a stream, and starts no loop', async () => {
+    const tab = await openPage(browser, baseURL, { workspaces: [alpha, beta] })
+    const { context, server, page, lists } = tab
+    await page.clock.install()
+    await page.goto('/w/alpha/monitor')
+    await expect(page.getByRole('heading', { name: 'Repository monitor' })).toBeVisible()
+    const monitor = () => tab.sent('GET', '/v1/monitor', 'alpha')
+    const state = () =>
+      page.evaluate(
+        () => (window as unknown as ClientWindow).__conveyorQueryClient.getQueryState(['monitor', 'alpha'])?.status,
+      )
+    // One turn of the page's own 15-second refresh.
+    const turn = async () => {
+      const before = monitor()
+      await page.clock.runFor(16_000)
+      await expect.poll(monitor).toBeGreaterThan(before)
+    }
+    await expect.poll(state).toBe('success')
+    expect(lists()).toBe(1)
+
+    // Only Monitor says that the workspace is gone. The list still has it, so
+    // the page stays, and its next turns ask the list nothing.
+    server.reply = ({ path }) => (path === '/v1/monitor' ? notFound : undefined)
+    await turn()
+    await expect.poll(lists).toBe(2)
+    for (let count = 0; count < 3; count++) await turn()
+    await expect.poll(state).toBe('error')
+    await expect(page.getByRole('heading', { name: 'Repository monitor' })).toBeVisible()
+    expect(lists()).toBe(2)
+
+    // Once Monitor answers again, a new refusal asks again. The list cannot be
+    // read: it gets its two usual repeats, and then the turns ask nothing.
+    server.reply = undefined
+    await turn()
+    await expect.poll(state).toBe('success')
+    server.reply = ({ path }) => {
+      if (path === '/v1/workspaces') return { status: 500, body: serverText }
+      return path === '/v1/monitor' ? notFound : undefined
+    }
+    await turn()
+    for (const count of [3, 4, 5]) {
+      await expect.poll(lists).toBe(count)
+      await page.clock.runFor(2_100)
+    }
+    for (let count = 0; count < 3; count++) await turn()
+    await expect(page.getByRole('heading', { name: 'Repository monitor' })).toBeVisible()
+    expect(lists()).toBe(5)
+
+    // Now it is really archived. No notice arrives, and Monitor alone finds out.
+    server.reply = undefined
+    await turn()
+    await expect.poll(state).toBe('success')
+    server.workspaces = [beta]
+    await turn()
+    await expectNotFoundPage(page, '/w/alpha/monitor')
+    expect(lists()).toBe(6)
+    expect(await tab.changes.open()).toBe(0)
+    expect(await cachedKeys(page, 'alpha')).toEqual([])
+    const total = tab.calls.length
+    await page.clock.runFor(35_000)
+    expect(tab.calls).toHaveLength(total)
+    await context.close()
+  })
+
+  await test.step('every kind of read can say that the workspace is gone, and a missing record says nothing', async () => {
+    // One read for each way in which the pages handle a failure: with and
+    // without the server's code on the error, as pages of a list, through the
+    // Forum and the Companions requests, and as the permission read itself.
+    const reads = [
+      ['/w/alpha/', '/v1/board/lanes'],
+      ['/w/alpha/tasks/gone', '/v1/tasks/gone/activity'],
+      ['/w/alpha/tasks/gone', '/v1/tasks/gone/next-action'],
+      ['/w/alpha/requirements', '/v1/requirements'],
+      ['/w/alpha/system-design', '/v1/system-designs'],
+      ['/w/alpha/decisions', '/v1/decisions'],
+      ['/w/alpha/crates', '/v1/crates'],
+      ['/w/alpha/inbox', '/v1/next-actions'],
+      ['/w/alpha/forum', '/v1/workspaces/alpha/forum/subforums'],
+      ['/w/alpha/workspace', '/v1/workspace/config'],
+      ['/w/alpha/workspace', '/v1/workspaces/alpha/companions'],
+      ['/w/alpha/settings', '/v1/workspaces/alpha/github-app'],
+      ['/w/alpha/workspace', '/v1/me'],
+    ]
+    const check = async (
+      { server, page, lists }: Awaited<ReturnType<typeof openPage>>,
+      address: string,
+      read: string,
+    ) => {
+      await test.step(`${read} on ${address}`, async () => {
+        const before = lists()
+        const missing = page.waitForResponse((response) => new URL(response.url()).pathname === read)
+        let code = 'record_not_found'
+        // The code stands in the body alone here, as behind a proxy that drops
+        // the header.
+        server.reply = ({ path, workspace }) =>
+          path === read && workspace === 'alpha'
+            ? { status: 404, json: { error: code, message: serverText } }
+            : undefined
+        await page.evaluate(openInApp, address)
+        // A read that another page made a moment ago is still fresh.
+        await page.evaluate(readAgain)
+        await (await missing).finished()
+        // A request of its own marks the moment after that answer.
+        await page.evaluate(() => fetch('/v1/me').then((response) => response.text()))
+        expect(lists()).toBe(before)
+        await expect(page.getByRole('button', { name: 'Switch to Café Ops' })).toBeVisible()
+        code = 'workspace_not_found'
+        await page.evaluate(readAgain)
+        await expect.poll(lists).toBe(before + 1)
+        await expect(page).toHaveURL(address)
+        await expect(page.getByRole('button', { name: 'Switch to Café Ops' })).toBeVisible()
+        expect(lists()).toBe(before + 1)
+      })
+    }
+    // Three pages share the rows, so that the step stays short.
+    await Promise.all(
+      [0, 1, 2].map(async (lane) => {
+        const tab = await openPage(browser, baseURL, { workspaces: [alpha, beta] })
+        await tab.page.goto('/w/alpha/monitor')
+        await expect(tab.rail.getByRole('button', { name: 'Switch to Café Ops' })).toBeVisible()
+        for (const [address, read] of reads.filter((_, index) => index % 3 === lane)) await check(tab, address, read)
+        await tab.context.close()
+      }),
+    )
+  })
 })
 
 // case: req-workspace-archive REQ-2
@@ -973,6 +1253,22 @@ test('Archive refusal', async ({ browser, baseURL }) => {
     await context.close()
   })
 
+  await test.step('a receipt from a real leap day counts', async () => {
+    const tab = await openPage(browser, baseURL, {
+      reply: ({ path }) =>
+        path.endsWith('/archive')
+          ? { json: { ...receipt('alpha'), archived_at: '2028-02-29T23:59:59.123456789Z' } }
+          : undefined,
+    })
+    await tab.page.goto('/w/alpha/workspace')
+    const { input, confirm } = await openDialog(tab)
+    await input.fill(alpha.name)
+    await confirm.click()
+    await expect(tab.page).toHaveURL('/')
+    expect(tab.posts()).toHaveLength(1)
+    await tab.context.close()
+  })
+
   await test.step('each refusal keeps the dialog, says why and repeats nothing', async () => {
     let reply: Answer | undefined
     const tab = await openPage(browser, baseURL, {
@@ -1003,7 +1299,10 @@ test('Archive refusal', async ({ browser, baseURL }) => {
       [{ json: { ...good, id: 'beta' } }, unconfirmedText],
       [{ json: { ...good, archived: false } }, unconfirmedText],
       [{ json: { ...good, archived_at: '2026-12-24T10:00:00+01:00' } }, unconfirmedText],
-      [{ json: { ...good, archived_at: '2026-13-41T10:00:00Z' } }, unconfirmedText],
+      // Times that a browser's parser refuses or silently moves to another day.
+      ...['2026-13-41T10:00:00Z', '2026-02-30T10:00:00Z', '2026-02-29T10:00:00Z', '2026-12-24T24:00:00Z'].map(
+        (time): [Answer, string] => [{ json: { ...good, archived_at: time } }, unconfirmedText],
+      ),
       [{ json: { ...good, archived_by: '' } }, unconfirmedText],
       [{ status: 201, json: good }, unconfirmedText],
       [{ json: null }, unconfirmedText],
