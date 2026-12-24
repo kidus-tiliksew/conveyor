@@ -343,6 +343,9 @@ type ClaimDeliveryInputs struct {
 	ChangedPaths []string
 	Live         *GovernanceSnapshot
 	Parent       ParentItemDescriptor
+	// Skipped is set when the order was not claimable at the service's read,
+	// so the service read nothing and expects the store to refuse.
+	Skipped bool
 }
 
 // PreparedClaimDelivery is what a committed claim answers with: its saved
@@ -413,6 +416,33 @@ func FullDecisionView(references GovernanceReferences, note string) GovernanceVi
 		ids = append(ids, decision.ID)
 	}
 	return CitedDecisionView(references, ids, note)
+}
+
+// WithRecordedDiffGroup moves the designs that a review claim found through its
+// diff from the repository group to the diff-covering group. A renewal has no
+// diff to read, so it takes the group from the claim's record.
+func WithRecordedDiffGroup(references GovernanceReferences, diffDesignIDs []string) GovernanceReferences {
+	recorded := make(map[string]bool, len(diffDesignIDs))
+	for _, id := range diffDesignIDs {
+		recorded[id] = true
+	}
+	var before, diff, repository []GovernanceDesignReference
+	for _, design := range references.Designs {
+		switch {
+		case design.Group == GovernanceDesignDiffScoped:
+			diff = append(diff, design)
+		case design.Group == GovernanceDesignRepository && recorded[design.ID]:
+			design.Group = GovernanceDesignDiffScoped
+			diff = append(diff, design)
+		case design.Group == GovernanceDesignRepository:
+			repository = append(repository, design)
+		default:
+			before = append(before, design)
+		}
+	}
+	sort.SliceStable(diff, func(i, j int) bool { return diff[i].ID < diff[j].ID })
+	references.Designs = append(append(append([]GovernanceDesignReference{}, before...), diff...), repository...)
+	return references
 }
 
 // UnlistedDecisionView lists no decision and counts every confirmed one.

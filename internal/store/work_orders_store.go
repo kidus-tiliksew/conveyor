@@ -2387,7 +2387,10 @@ func (m *memory) claimWorkOrderLocked(ctx context.Context, lifecycleLease taskop
 	}
 	// This backend has no transaction to roll back, so the record is checked
 	// before the claim's first write.
-	prepared := PrepareClaimDelivery(order, claim.Delivery)
+	prepared, err := PrepareClaimDelivery(order, claim.Delivery)
+	if err != nil {
+		return core.WorkOrder{}, err
+	}
 	if prepared != nil {
 		if err := ValidateClaimDelivery(order.ID, order.AttemptID, prepared.ClaimDelivery); err != nil {
 			return core.WorkOrder{}, err

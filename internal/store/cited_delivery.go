@@ -65,10 +65,15 @@ func ValidateClaimDelivery(workOrderID, attemptID string, record core.ClaimDeliv
 // judged by the live authority that the caller read. An implement claim pins
 // nothing and selects from the live authority. Other stages list no document
 // and save only the parent plan descriptor. It returns nil for a claim that
-// carries no inputs.
-func PrepareClaimDelivery(order core.WorkOrder, inputs *core.ClaimDeliveryInputs) *core.PreparedClaimDelivery {
+// carries no inputs. When the service read nothing, because nobody could claim
+// the order at that moment, and the order became claimable since, the claim
+// fails here and the caller repeats it.
+func PrepareClaimDelivery(order core.WorkOrder, inputs *core.ClaimDeliveryInputs) (*core.PreparedClaimDelivery, error) {
 	if inputs == nil {
-		return nil
+		return nil, nil
+	}
+	if inputs.Skipped {
+		return nil, fmt.Errorf("work order %s became claimable during the claim: %w", order.ID, ErrRetryable)
 	}
 	prepared := &core.PreparedClaimDelivery{ClaimDelivery: core.ClaimDelivery{SelectedIDs: []string{}, DiffDesignIDs: []string{}, Parent: inputs.Parent}}
 	var snapshot *core.GovernanceSnapshot
@@ -79,13 +84,13 @@ func PrepareClaimDelivery(order core.WorkOrder, inputs *core.ClaimDeliveryInputs
 		snapshot = inputs.Live
 	}
 	if snapshot == nil {
-		return prepared
+		return prepared, nil
 	}
 	references := core.ProjectGovernanceReferences(*snapshot, inputs.Repository, inputs.Provenance, inputs.ChangedPaths)
 	prepared.References = &references
 	prepared.SelectedIDs = core.SelectClaimDecisionIDs(*snapshot, references.Designs, inputs.Body, inputs.Plan)
 	if order.Stage != core.StageReview {
-		return prepared
+		return prepared, nil
 	}
 	submitted := make(map[string]bool, len(inputs.Provenance.DiffScoped))
 	for _, id := range inputs.Provenance.DiffScoped {
@@ -96,7 +101,7 @@ func PrepareClaimDelivery(order core.WorkOrder, inputs *core.ClaimDeliveryInputs
 			prepared.DiffDesignIDs = append(prepared.DiffDesignIDs, design.ID)
 		}
 	}
-	return prepared
+	return prepared, nil
 }
 
 // ClaimGovernanceForTask is GovernanceForTask at the design versions that an

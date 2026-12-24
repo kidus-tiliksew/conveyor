@@ -1712,7 +1712,10 @@ func (s *Store) ClaimWorkOrderCommand(ctx context.Context, lifecycleLease taskop
 		}
 	}
 	store.PinClaimGovernance(&order, claimGovernance, repin)
-	prepared := store.PrepareClaimDelivery(order, claim.Delivery)
+	prepared, err := store.PrepareClaimDelivery(order, claim.Delivery)
+	if err != nil {
+		return core.WorkOrder{}, err
+	}
 	// Only a Companion claim stores the claim attribution; a claim by a
 	// person stores NULL in all three columns, also when OwnerUserID names
 	// that person (component-companions; component-work-orders).

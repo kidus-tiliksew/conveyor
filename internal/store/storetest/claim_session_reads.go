@@ -168,6 +168,65 @@ func (r *WorkOrderReadRecorder) GetWorkOrderGovernancePin(ctx context.Context, i
 	return pin, err
 }
 
+// The thin delivery reads are counted beside the full reads they replace, so a
+// test can prove which of the two a path used.
+func (r *WorkOrderReadRecorder) GetClaimDelivery(ctx context.Context, workOrderID, attemptID string) (core.ClaimDelivery, bool, error) {
+	r.record("GetClaimDelivery", nil)
+	return r.Store.GetClaimDelivery(ctx, workOrderID, attemptID)
+}
+
+func (r *WorkOrderReadRecorder) GetDeliveryTask(ctx context.Context, id string) (core.Task, error) {
+	r.record("GetDeliveryTask", nil)
+	return r.Store.GetDeliveryTask(ctx, id)
+}
+
+func (r *WorkOrderReadRecorder) GetLiveDeliveryMetadata(ctx context.Context, repository string, attached map[string]int) (store.DeliveryDesigns, error) {
+	r.record("GetLiveDeliveryMetadata", nil)
+	return r.Store.GetLiveDeliveryMetadata(ctx, repository, attached)
+}
+
+func (r *WorkOrderReadRecorder) GetDeliveryAuthority(ctx context.Context, workOrderID string) (store.DeliveryAuthority, error) {
+	r.record("GetDeliveryAuthority", nil)
+	return r.Store.GetDeliveryAuthority(ctx, workOrderID)
+}
+
+// The reads below return a task body, a plan, a design text, or a whole
+// decision record.
+func (r *WorkOrderReadRecorder) GetSpecVersion(ctx context.Context, taskID string, version int) (core.SpecVersion, bool, error) {
+	r.record("GetSpecVersion", nil)
+	return r.Store.GetSpecVersion(ctx, taskID, version)
+}
+
+func (r *WorkOrderReadRecorder) GetLatestSpecVersion(ctx context.Context, taskID string) (core.SpecVersion, bool, error) {
+	r.record("GetLatestSpecVersion", nil)
+	return r.Store.GetLatestSpecVersion(ctx, taskID)
+}
+
+func (r *WorkOrderReadRecorder) GetApprovedSpecVersion(ctx context.Context, taskID string) (core.SpecVersion, bool, error) {
+	r.record("GetApprovedSpecVersion", nil)
+	return r.Store.GetApprovedSpecVersion(ctx, taskID)
+}
+
+func (r *WorkOrderReadRecorder) GetSystemDesign(ctx context.Context, id string) (core.SystemDesign, error) {
+	r.record("GetSystemDesign", nil)
+	return r.Store.GetSystemDesign(ctx, id)
+}
+
+func (r *WorkOrderReadRecorder) GetSystemDesignVersion(ctx context.Context, id string, version int) (core.SystemDesignVersion, error) {
+	r.record("GetSystemDesignVersion", nil)
+	return r.Store.GetSystemDesignVersion(ctx, id, version)
+}
+
+func (r *WorkOrderReadRecorder) ListGovernanceDesigns(ctx context.Context, repository string) ([]core.GovernanceDesignContext, error) {
+	r.record("ListGovernanceDesigns", nil)
+	return r.Store.ListGovernanceDesigns(ctx, repository)
+}
+
+func (r *WorkOrderReadRecorder) ListDecisions(ctx context.Context) ([]core.Decision, error) {
+	r.record("ListDecisions", nil)
+	return r.Store.ListDecisions(ctx)
+}
+
 // GetTask, GetTaskRepository, and the event reads are counted so a test can
 // prove which task and timeline reads a path makes.
 func (r *WorkOrderReadRecorder) GetTask(ctx context.Context, id string) (core.Task, error) {

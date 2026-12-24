@@ -1818,7 +1818,10 @@ func (s *Store) ClaimWorkOrderCommand(ctx context.Context, lease taskops.TaskLea
 				store.PinClaimGovernance(&o, claim.Governance, repin)
 			}
 		}
-		prepared := store.PrepareClaimDelivery(o, claim.Delivery)
+		prepared, err := store.PrepareClaimDelivery(o, claim.Delivery)
+		if err != nil {
+			return err
+		}
 		if err = orderWrite(ctx, tx, o); err != nil {
 			return err
 		}

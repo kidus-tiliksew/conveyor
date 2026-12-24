@@ -25,7 +25,8 @@ func TestImplementClaimDesignPins(t *testing.T) {
 	cfg := &config.Config{Workspace: "demo", Repos: []config.Repo{{Name: "app", Base: "main"}}, Routing: config.Routing{Stages: map[string]config.StageRoute{"implement": {Execution: config.ExecutionMCP, TimeoutText: "4h", Timeout: 4 * time.Hour}}}}
 	const designID = "design-claim-pin"
 	content := func(version string) string {
-		return "# Claim pin " + version + "\n\n```conveyor:governs\n- repo: elsewhere\n  paths:\n    - internal/**\n```"
+		// Each version cites its own decision: v1 DEC-1, v2 DEC-2, v3 DEC-3.
+		return "# Claim pin " + version + "\n\nDEC-" + strings.TrimPrefix(version, "v") + "\n\n```conveyor:governs\n- repo: elsewhere\n  paths:\n    - internal/**\n```"
 	}
 	confirm := func(version int) {
 		t.Helper()
@@ -43,6 +44,15 @@ func TestImplementClaimDesignPins(t *testing.T) {
 		t.Fatal(err)
 	}
 	confirm(1)
+	for range 4 {
+		decision, err := st.ProposeDecision(ctx, core.Decision{Statement: "Fixture rule.", Context: "Fixture.", AlternativesRejected: "None.", Origin: core.DecisionOriginOperator})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = st.ConfirmDecision(ctx, decision.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
 	task := core.Task{ID: "implement-claim-pins", Workspace: "demo", Repo: "app", BaseBranch: "main", Branch: "conveyor/task-implement-claim-pins", State: core.TaskRunning, NextStage: core.StageImplement, CreatedAt: time.Now().UTC()}
 	if err := st.CreateTask(ctx, task); err != nil {
 		t.Fatal(err)
@@ -71,10 +81,13 @@ func TestImplementClaimDesignPins(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	requireDelivered := func(label string, references *core.GovernanceReferences) {
+	requireDelivered := func(label string, references *core.GovernanceView, decisions string, omitted int, note string) {
 		t.Helper()
 		if references == nil {
 			t.Fatalf("%s: no governance references", label)
+		}
+		if got := string(core.JSONPayload(references.Decisions)); got != decisions || references.OmittedDecisionCount != omitted || references.DecisionListNote != note {
+			t.Fatalf("%s: decisions %s, count %d, note %q; want %s, %d, %q", label, got, references.OmittedDecisionCount, references.DecisionListNote, decisions, omitted, note)
 		}
 		for _, design := range references.Designs {
 			if design.ID == designID {
@@ -96,25 +109,33 @@ func TestImplementClaimDesignPins(t *testing.T) {
 		if !strings.Contains(prompt, "- "+designID+" v2:") || strings.Contains(prompt, designID+" v1:") || strings.Contains(prompt, designID+" v3:") {
 			t.Fatalf("%s: contract does not list %s v2 alone:\n%s", label, designID, prompt)
 		}
+		// The attached v2 cites DEC-2. The v1 before the claim cites DEC-1 and
+		// the v3 beside it cites DEC-3.
+		if !strings.Contains(prompt, "- DEC-2: Fixture rule.\n") || strings.Contains(prompt, "- DEC-1:") || strings.Contains(prompt, "- DEC-3:") || strings.Contains(prompt, "- DEC-4:") ||
+			!strings.Contains(prompt, "Confirmed decisions left out of this list: 3. "+core.ClaimDecisionReadNote) {
+			t.Fatalf("%s: contract does not list DEC-2 alone:\n%s", label, prompt)
+		}
 	}
-	delivery := s.DeliverOrder(ctx, order)
+	delivery := s.DeliverOrder(ctx, order, DeliverClaim)
 	if delivery.GovernanceReferencesError != "" {
 		t.Fatalf("claim delivery error = %s", delivery.GovernanceReferencesError)
 	}
-	requireDelivered("claim response", delivery.GovernanceReferences)
+	requireDelivered("claim response", delivery.GovernanceReferences, `[{"id":"DEC-2","status":"confirmed","summary":"Fixture rule."}]`, 3, core.ClaimDecisionReadNote)
 	requireContract("contract after claim")
 
 	// Confirming the pending v3 under the live claim moves nothing the
 	// session reads.
 	confirm(3)
-	if _, err = s.RefreshContext(ctx, order.ID, session, ""); err != nil {
+	refreshed, err := s.RefreshContext(ctx, order.ID, session, "")
+	if err != nil {
 		t.Fatal(err)
 	}
+	requireDelivered("refresh response", s.DeliverFreshness(ctx, order.ID, refreshed).GovernanceReferences, `[]`, 4, core.UnlistedDecisionNote)
 	renewed, err := s.RenewClaimWithLease(ctx, core.WorkOrderClaimIdentity{ClaimantID: claimant, SessionID: session}, order.ID, time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
-	requireDelivered("renewal response", s.DeliverOrder(ctx, renewed).GovernanceReferences)
+	requireDelivered("renewal response", s.DeliverOrder(ctx, renewed, RenewalDeliveryMode(renewed.State)).GovernanceReferences, `[]`, 4, core.UnlistedDecisionNote)
 	requireContract("contract under a live claim")
 	events, err := st.ListEvents(ctx, task.ID)
 	if err != nil {

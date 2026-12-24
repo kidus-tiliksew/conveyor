@@ -6,10 +6,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -22,6 +25,8 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/pack"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/store/storetest"
+	"github.com/kidus-tiliksew/conveyor/internal/taskops"
+	"github.com/kidus-tiliksew/conveyor/internal/trigger/github"
 	"github.com/kidus-tiliksew/conveyor/internal/workorder"
 )
 
@@ -59,11 +64,34 @@ const (
 	deliveryReviewDiff     = "component-delivery-fixture-21"
 )
 
+// deliveryPlainDiff is the comparison a fixture serves unless its test sets
+// another one. No design of the fixture covers its path.
+const deliveryPlainDiff = "diff --git a/plain/a.go b/plain/a.go\n--- a/plain/a.go\n+++ b/plain/a.go\n@@ -1 +1 @@\n-old\n+new\n"
+
 func deliveryDesignID(index int) string {
 	return fmt.Sprintf("component-delivery-fixture-%02d", index)
 }
 
+// The fixture's decision IDs follow from its fresh store: DEC-1 up to DEC-102,
+// then the retired decision and its replacement.
+const (
+	deliveryRetired     = "DEC-103"
+	deliveryReplacement = "DEC-104"
+)
+
+// deliveryCites names the decisions that each text of the fixture cites.
+// Design 00 always cites DEC-9, and it only governs the repository.
+type deliveryCites struct {
+	body, plan string
+	designs    map[string]string
+}
+
 func newDeliveryFixture(t *testing.T, id string, configure ...func(*core.Task)) *deliveryFixture {
+	t.Helper()
+	return newCitedDeliveryFixture(t, id, deliveryCites{body: "DEC-2", plan: "DEC-11"}, configure...)
+}
+
+func newCitedDeliveryFixture(t *testing.T, id string, cites deliveryCites, configure ...func(*core.Task)) *deliveryFixture {
 	t.Helper()
 	st := store.NewMemory()
 	ctx := store.WithWorkspace(withCredentialActor(t.Context(), core.AuthenticatedCredential{ID: "pat-delivery", OwnerUserID: "usr-delivery", Kind: core.CredentialUser, Scope: core.CredentialScopeUser}), "demo")
@@ -71,7 +99,7 @@ func newDeliveryFixture(t *testing.T, id string, configure ...func(*core.Task)) 
 	// 37 designs, and 103 long decisions). Nine sentences leave room for the
 	// contract's progress_report_interval_seconds field (component-work-orders
 	// invariant 67).
-	body := strings.Repeat("Deliver this task against the confirmed requirements and record the evidence the reviewer reads. ", 9)
+	body := strings.Repeat("Deliver this task against the confirmed requirements and record the evidence the reviewer reads. ", 9) + cites.body
 	task := core.Task{ID: id, Workspace: "demo", Repo: "conveyor", Title: "Work orders name governing documents", Body: body, BaseBranch: "main", Branch: "conveyor/task-" + id, State: core.TaskRunning, NextStage: core.StageImplement, CreatedAt: time.Now().UTC()}
 	for _, apply := range configure {
 		apply(&task)
@@ -90,7 +118,11 @@ func newDeliveryFixture(t *testing.T, id string, configure ...func(*core.Task)) 
 			paths = "    - internal/reviewed/**\n"
 		}
 		title := fmt.Sprintf("Delivery fixture component number %02d", index)
-		content := fmt.Sprintf("# %s\n\n%s-%s\n\n%s\n\n```conveyor:governs\n- repo: conveyor\n  paths:\n%s```\n", title, deliveryBodySentinel, designID, strings.Repeat("Mechanism prose the session reads by section. ", deliveryDesignBytes/46), paths)
+		cited := cites.designs[designID]
+		if index == 0 {
+			cited = "DEC-9"
+		}
+		content := fmt.Sprintf("# %s\n\n%s-%s\n\n%s "+cited+"\n\n```conveyor:governs\n- repo: conveyor\n  paths:\n%s```\n", title, deliveryBodySentinel, designID, strings.Repeat("Mechanism prose the session reads by section. ", deliveryDesignBytes/46), paths)
 		design, version, err := st.CreateSystemDesign(ctx, core.SystemDesign{ID: designID, Title: title, Category: "Component design"}, core.SystemDesignVersion{Content: content, Origin: core.SystemDesignOriginOperator})
 		if err != nil {
 			t.Fatal(err)
@@ -134,6 +166,9 @@ func newDeliveryFixture(t *testing.T, id string, configure ...func(*core.Task)) 
 		t.Fatal(err)
 	}
 	f.decision = append(f.decision, replacement.ID)
+	if superseded.ID != deliveryRetired || replacement.ID != deliveryReplacement {
+		t.Fatalf("fixture decisions are %s and %s", superseded.ID, replacement.ID)
+	}
 
 	statements := make([]core.RequirementStatement, 0, 3)
 	var yaml strings.Builder
@@ -158,7 +193,7 @@ func newDeliveryFixture(t *testing.T, id string, configure ...func(*core.Task)) 
 	}
 
 	var plan strings.Builder
-	plan.WriteString("## Approach\n" + deliveryPlanSentinel + " opens the approach.\n")
+	plan.WriteString("## Approach\n" + deliveryPlanSentinel + " opens the approach. " + cites.plan + "\n")
 	for plan.Len() < deliveryPlanMinBytes-2048 {
 		plan.WriteString("Keep the complete snapshot on the server and deliver one compact list of references to each session.\n")
 	}
@@ -215,6 +250,8 @@ func newDeliveryFixture(t *testing.T, id string, configure ...func(*core.Task)) 
 	f.server = NewServer(st)
 	f.server.Workspace = "demo"
 	f.server.WorkOrders = &workorder.Service{Store: st, Pack: bundle, Dispatcher: dispatcher, ConfigProvider: func(context.Context) (*config.Config, error) { return cfg, nil }}
+	f.server.WorkOrders.ReviewDiffBetween = func(context.Context, string, string, string) (string, error) { return deliveryPlainDiff, nil }
+	f.server.WorkOrders.ReviewPRDescription = func(context.Context, string, string) (string, error) { return "", nil }
 	return f
 }
 
@@ -356,28 +393,92 @@ func deliveryReviewDiffText() string {
 
 var deliveryDecisionLine = regexp.MustCompile(`(?m)^- (DEC-\d+): (.*)$`)
 
-// requireDecisionLines checks the confirmed list and each summary's bounds
-// (req-design-delivery AC-1.3).
-func requireDecisionLines(t *testing.T, role string, want []string) {
+// requireDecisionLines checks that the role lists exactly the wanted decisions
+// in order, confirmed ones as lines and superseded ones as not active, that
+// each summary keeps its bounds, and that the count and the note are there.
+func requireDecisionLines(t *testing.T, role string, want []string, omitted int, note string) {
 	t.Helper()
-	got := map[string]string{}
+	got := []string{}
 	for _, match := range deliveryDecisionLine.FindAllStringSubmatch(role, -1) {
-		if _, duplicate := got[match[1]]; duplicate {
-			t.Fatalf("decision %s listed twice", match[1])
-		}
-		got[match[1]] = match[2]
+		got = append(got, match[1])
 		if utf8.RuneCountInString(match[2]) > core.DecisionSummaryMaxRunes || len(match[2]) > core.DecisionSummaryMaxBytes || !utf8.ValidString(match[2]) {
 			t.Fatalf("%s summary out of bounds: %d runes, %d bytes", match[1], utf8.RuneCountInString(match[2]), len(match[2]))
 		}
-	}
-	for _, id := range want {
-		if got[id] == "" {
-			t.Fatalf("confirmed decision %s missing from role", id)
+		if !strings.HasSuffix(match[2], "…") {
+			t.Fatalf("long statement of %s lost its visible ellipsis: %q", match[1], match[2])
 		}
 	}
-	if long := got[want[1]]; !strings.HasSuffix(long, "…") {
-		t.Fatalf("long statement lost its visible ellipsis: %q", long)
+	if inactive := regexp.MustCompile(`(?m)^Not active authority: (.*)$`).FindStringSubmatch(role); inactive != nil {
+		got = append(got, core.DecisionTokens(regexp.MustCompile(` \[[^\]]*\]`).ReplaceAllString(inactive[1], ""))...)
 	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("role lists decisions %v, want %v", got, want)
+	}
+	if line := fmt.Sprintf("\nConfirmed decisions left out of this list: %d. %s\n", omitted, note); strings.Count(role, line) != 1 {
+		t.Fatalf("role lacks %q: %s", line, role)
+	}
+}
+
+// deliveredList is the JSON of one governance_references field, field by field,
+// so a check sees a value that is missing or null.
+type deliveredList map[string]json.RawMessage
+
+func requireDeliveredList(t *testing.T, tool, text string) deliveredList {
+	t.Helper()
+	var response struct {
+		References deliveredList   `json:"governance_references"`
+		Error      json.RawMessage `json:"governance_references_error"`
+	}
+	if err := json.Unmarshal([]byte(text), &response); err != nil {
+		t.Fatal(err)
+	}
+	if response.References == nil || response.Error != nil {
+		t.Fatalf("%s carries no document list: error=%s", tool, response.Error)
+	}
+	return response.References
+}
+
+// requireDecisions checks the exact ordered decision IDs, the count, and the
+// note of one list. No wanted ID means a present empty array.
+func (l deliveredList) requireDecisions(t *testing.T, tool string, want []string, omitted int, note string) {
+	t.Helper()
+	if len(want) == 0 && string(l["decisions"]) != "[]" {
+		t.Fatalf("%s decisions = %q, want a present []", tool, l["decisions"])
+	}
+	var decisions []core.GovernanceDecisionReference
+	if err := json.Unmarshal(l["decisions"], &decisions); err != nil {
+		t.Fatalf("%s decisions: %v", tool, err)
+	}
+	got := []string{}
+	for _, decision := range decisions {
+		got = append(got, decision.ID)
+		if (decision.Status == core.DecisionConfirmed) != (decision.Summary != "") || (decision.Status == core.DecisionSuperseded) != (decision.SupersededBy != "") {
+			t.Fatalf("%s decision = %+v", tool, decision)
+		}
+	}
+	if !slices.Equal(got, append([]string{}, want...)) {
+		t.Fatalf("%s lists decisions %v, want %v", tool, got, want)
+	}
+	if string(l["omitted_decision_count"]) != strconv.Itoa(omitted) {
+		t.Fatalf("%s omitted_decision_count = %q, want %d", tool, l["omitted_decision_count"], omitted)
+	}
+	var gotNote string
+	if err := json.Unmarshal(l["decision_list_note"], &gotNote); err != nil || gotNote != note {
+		t.Fatalf("%s decision_list_note = %s, want %q", tool, l["decision_list_note"], note)
+	}
+}
+
+// editedTaskStore serves another task body, because no act edits a stored one.
+type editedTaskStore struct {
+	store.Store
+	store.ContextObservationStore
+	body string
+}
+
+func (s editedTaskStore) GetTask(ctx context.Context, id string) (core.Task, error) {
+	task, err := s.Store.GetTask(ctx, id)
+	task.Body = s.body
+	return task, err
 }
 
 // requireOrderedRoleGroups asserts each design appears once, at its version,
@@ -418,11 +519,11 @@ func requireOrderedRoleGroups(t *testing.T, role string, wantDiff []string) {
 // (req-design-delivery REQ-1; req-260802-72fc68 AC-2.2; req-task-centric-delivery AC-1.2).
 func TestWorkOrderDeliveryMCPResponses(t *testing.T) {
 	t.Parallel()
-	f := newDeliveryFixture(t, "delivery-implement")
+	f := newCitedDeliveryFixture(t, "delivery-implement", deliveryCites{body: "DEC-2 " + deliveryRetired, plan: "DEC-11", designs: map[string]string{deliveryAttachedSecond: "DEC-21"}})
 	order := f.order(t, core.StageImplement)
 	const session = "delivery-session"
 
-	_, claimText := f.call(t, "claim_work_order", deliveryArgs(order, session, map[string]any{"client_token": "delivery-token", "agent": "claude-code", "model": "claude-opus-5-5", "lease_seconds": 3600}))
+	claimBody, claimText := f.call(t, "claim_work_order", deliveryArgs(order, session, map[string]any{"client_token": "delivery-token", "agent": "claude-code", "model": "claude-opus-5-5", "lease_seconds": 3600}))
 	_, renewText := f.call(t, "renew_work_order", deliveryArgs(order, session, map[string]any{"lease_seconds": 3600}))
 	contractBody, contractText := f.call(t, "get_work_order", deliveryArgs(order, session, nil))
 	_, refreshText := f.call(t, "refresh_work_order_context", deliveryArgs(order, session, nil))
@@ -433,34 +534,35 @@ func TestWorkOrderDeliveryMCPResponses(t *testing.T) {
 			t.Fatalf("%s result is %d bytes", tool, len(text))
 		}
 	}
-	t.Logf("get_work_order: %d-byte JSON-RPC body, %d-byte tool result", len(contractBody), len(contractText))
+	t.Logf("get_work_order: %d-byte JSON-RPC body (%d under the bound), %d-byte tool result (%d under)", len(contractBody), deliveryResponseBound-len(contractBody), len(contractText), deliveryResponseBound-len(contractText))
+	t.Logf("claim_work_order: %d-byte JSON-RPC body (%d under the bound), %d-byte tool result (%d under)", len(claimBody), deliveryResponseBound-len(claimBody), len(claimText), deliveryResponseBound-len(claimText))
 	if len(contractBody) >= deliveryResponseBound {
 		t.Fatalf("get_work_order body is %d bytes, bound %d", len(contractBody), deliveryResponseBound)
 	}
+	if len(claimBody) >= deliveryResponseBound {
+		t.Fatalf("claim_work_order body is %d bytes, bound %d", len(claimBody), deliveryResponseBound)
+	}
 
 	// The compact responses that carry no role hold the list once at the root.
+	// Only the claim lists decisions, and every list names the same designs.
+	want := []string{"DEC-11", "DEC-2", "DEC-21", deliveryRetired}
+	claimDesigns := requireDeliveredList(t, "claim_work_order", claimText)["designs"]
 	for tool, text := range map[string]string{"claim_work_order": claimText, "renew_work_order": renewText, "refresh_work_order_context": refreshText} {
-		var response struct {
-			References *core.GovernanceReferences `json:"governance_references"`
+		list := requireDeliveredList(t, tool, text)
+		if tool == "claim_work_order" {
+			list.requireDecisions(t, tool, want, len(f.decision)-3, core.ClaimDecisionReadNote)
+		} else {
+			list.requireDecisions(t, tool, nil, len(f.decision), core.UnlistedDecisionNote)
 		}
-		if err := json.Unmarshal([]byte(text), &response); err != nil {
+		var designs []core.GovernanceDesignReference
+		if err := json.Unmarshal(list["designs"], &designs); err != nil {
 			t.Fatal(err)
 		}
-		if response.References == nil || len(response.References.Designs) != deliveryDesignCount {
-			t.Fatalf("%s references=%+v", tool, response.References)
+		if string(list["designs"]) != string(claimDesigns) || len(designs) != deliveryDesignCount {
+			t.Fatalf("%s lists %d designs %s, want the claim's %s", tool, len(designs), list["designs"], claimDesigns)
 		}
-		designs := response.References.Designs
 		if designs[0].ID != deliveryAttachedFirst || designs[0].Group != core.GovernanceDesignAttached || designs[1].ID != deliveryAttachedSecond || designs[2].Group != core.GovernanceDesignRepository || designs[0].Version != 1 || designs[0].Title == "" {
 			t.Fatalf("%s design order=%+v", tool, designs[:3])
-		}
-		confirmed := 0
-		for _, decision := range response.References.Decisions {
-			if decision.Status == core.DecisionConfirmed && decision.Summary != "" {
-				confirmed++
-			}
-		}
-		if confirmed != len(f.decision) {
-			t.Fatalf("%s lists %d confirmed decisions, want %d", tool, confirmed, len(f.decision))
 		}
 		if strings.Count(text, deliveryAttachedFirst) != 1 {
 			t.Fatalf("%s lists a design %d times", tool, strings.Count(text, deliveryAttachedFirst))
@@ -496,7 +598,7 @@ func TestWorkOrderDeliveryMCPResponses(t *testing.T) {
 		t.Fatal("role prompt does not open with the shipped implement role")
 	}
 	requireOrderedRoleGroups(t, role, nil)
-	requireDecisionLines(t, role, f.decision)
+	requireDecisionLines(t, role, want, len(f.decision)-3, core.ClaimDecisionReadNote)
 
 	// The whole plan, its done criteria, and each statement stay, once each.
 	var spec core.SpecVersion
@@ -518,6 +620,49 @@ func TestWorkOrderDeliveryMCPResponses(t *testing.T) {
 		t.Fatal("acceptance criterion missing from role")
 	}
 
+	// The list is the claimed one after the body, the plan, and an attached
+	// design cite another decision, each on its own. The contract shows each new
+	// text, so the list did not stay only because the edit was missed.
+	reread := func(edit, visible string) {
+		t.Helper()
+		_, text := f.call(t, "get_work_order", deliveryArgs(order, session, nil))
+		var again struct {
+			RolePrompt string `json:"role_prompt"`
+		}
+		if err := json.Unmarshal([]byte(text), &again); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(text, visible) {
+			t.Fatalf("the contract does not show the edited %s", edit)
+		}
+		requireDecisionLines(t, again.RolePrompt, want, len(f.decision)-3, core.ClaimDecisionReadNote)
+	}
+	f.server.WorkOrders.Store = editedTaskStore{Store: f.store, ContextObservationStore: f.store.(store.ContextObservationStore), body: "EDITED-BODY cites DEC-31."}
+	reread("task body", "EDITED-BODY cites DEC-31.")
+	f.server.WorkOrders.Store = f.store
+	revised, err := f.store.CreateSpecVersion(f.ctx, core.SpecVersion{TaskID: f.task.ID, Content: "EDITED-PLAN cites DEC-32.\n\n" + f.plan})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = f.store.ApproveSpecVersion(f.ctx, f.task.ID, revised.Version); err != nil {
+		t.Fatal(err)
+	}
+	reread("plan", "EDITED-PLAN cites DEC-32.")
+	next, err := f.store.ProposeSystemDesignVersion(f.ctx, core.SystemDesignVersion{DocumentID: deliveryAttachedSecond, Content: "# Next\n\nDEC-33\n\n```conveyor:governs\n- repo: conveyor\n  paths:\n    - nowhere/**\n```\n", Origin: core.SystemDesignOriginOperator})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = f.store.ConfirmSystemDesignVersion(f.ctx, deliveryAttachedSecond, next.Version); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.store.UpdateTaskContext(f.ctx, f.task.ID, store.TaskContextChange{Remove: store.TaskContextInput{DesignIDs: []string{deliveryAttachedSecond}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.store.UpdateTaskContext(f.ctx, f.task.ID, store.TaskContextChange{Add: store.TaskContextInput{DesignIDs: []string{deliveryAttachedSecond}}}); err != nil {
+		t.Fatal(err)
+	}
+	reread("attached design", "- "+deliveryAttachedSecond+" v2:")
+
 	// Naming a document is not reading it: delivering the list records no
 	// consultation for any listed design (req-design-delivery AC-5.2).
 	events, err := f.store.ListEvents(f.ctx, "")
@@ -536,7 +681,8 @@ func TestWorkOrderDeliveryMCPResponses(t *testing.T) {
 // keep their meaning (req-design-delivery AC-1.2, AC-1.4, AC-6.1).
 func TestWorkOrderDeliveryReviewListsPinsAndOrdersTheDiff(t *testing.T) {
 	t.Parallel()
-	f := newDeliveryFixture(t, "delivery-review")
+	f := newCitedDeliveryFixture(t, "delivery-review", deliveryCites{plan: "DEC-11", designs: map[string]string{deliveryReviewDiff: "DEC-31"}})
+	want := []string{"DEC-11", "DEC-31"}
 	if _, err := f.store.AttachSubmissionGovernance(f.ctx, f.task.ID, "conveyor", []string{"internal/submitted/a.go"}, store.SubmissionGovernanceAttribution{WorkOrderID: "delivery-implement", SessionID: "implement-session"}); err != nil {
 		t.Fatal(err)
 	}
@@ -550,6 +696,8 @@ func TestWorkOrderDeliveryReviewListsPinsAndOrdersTheDiff(t *testing.T) {
 	if !strings.Contains(reviewClaimText, `"governance_snapshot_digest":`) || !strings.Contains(reviewClaimText, `"governance_references":`) {
 		t.Fatalf("review claim lost its pin identity or list: %d bytes", len(reviewClaimText))
 	}
+	claimList := requireDeliveredList(t, "claim_work_order", reviewClaimText)
+	claimList.requireDecisions(t, "claim_work_order", want, len(f.decision)-2, core.ClaimDecisionReadNote)
 	// Every other lifecycle response of a pinned order stays free of bodies too.
 	_, progressText := f.call(t, "report_progress", deliveryArgs(order, session, map[string]any{"message": "Reading the pinned designs."}))
 	requireNoGovernanceBodies(t, "report_progress", progressText)
@@ -601,7 +749,7 @@ func TestWorkOrderDeliveryReviewListsPinsAndOrdersTheDiff(t *testing.T) {
 		t.Fatalf("digest=%q, want the pinned digest %q", contract.Order.GovernanceSnapshotDigest, digest)
 	}
 	requireOrderedRoleGroups(t, contract.RolePrompt, []string{deliverySubmissionDiff, deliveryReviewDiff})
-	requireDecisionLines(t, contract.RolePrompt, f.decision)
+	requireDecisionLines(t, contract.RolePrompt, want, len(f.decision)-2, core.ClaimDecisionReadNote)
 	if strings.Contains(contract.RolePrompt, "- "+later.ID+":") || strings.Contains(contract.RolePrompt, "NEWER-BODY-SENTINEL") || strings.Contains(contract.RolePrompt, deliveryAttachedFirst+" v2") {
 		t.Fatal("review role names authority newer than its pin")
 	}
@@ -638,6 +786,13 @@ func TestWorkOrderDeliveryReviewListsPinsAndOrdersTheDiff(t *testing.T) {
 	_, refreshText := f.call(t, "refresh_work_order_context", deliveryArgs(order, session, map[string]any{"prior_revision": baseline.ContextFreshness.SelectionRevision}))
 	for tool, text := range map[string]string{"renew_work_order": renewText, "refresh_work_order_context": refreshText} {
 		requireNoGovernanceBodies(t, tool, text)
+		// The count is the pin's, so the later decision does not change it. The
+		// designs are the claim's, also the one that only the diff reached.
+		list := requireDeliveredList(t, tool, text)
+		list.requireDecisions(t, tool, nil, len(f.decision), core.UnlistedDecisionNote)
+		if string(list["designs"]) != string(claimList["designs"]) {
+			t.Fatalf("%s designs = %s, want the claim's %s", tool, list["designs"], claimList["designs"])
+		}
 		var response struct {
 			References core.GovernanceReferences `json:"governance_references"`
 		}
@@ -668,14 +823,20 @@ func TestWorkOrderDeliveryReviewListsPinsAndOrdersTheDiff(t *testing.T) {
 // component-context-freshness, Pinned verify authority).
 func TestWorkOrderDeliveryVerifyListsPinsAndReportsDivergence(t *testing.T) {
 	t.Parallel()
-	f := newDeliveryFixture(t, "delivery-verify", func(task *core.Task) {
+	f := newCitedDeliveryFixture(t, "delivery-verify", deliveryCites{plan: "DEC-11", designs: map[string]string{deliveryAttachedFirst: "DEC-21", deliveryReviewDiff: "DEC-31"}}, func(task *core.Task) {
 		task.SetupContract.VerifyStage = true
 		task.NextStage = core.StageVerify
 		task.ReviewedHeadSHA = strings.Repeat("b", 40)
 	})
 	order := f.order(t, core.StageVerify)
 	const session = "delivery-verify-session"
-	f.call(t, "claim_work_order", deliveryArgs(order, session, map[string]any{"client_token": "delivery-verify-token", "agent": "codex", "model": "gpt-6.1-sol", "lease_seconds": 3600}))
+	want := []string{"DEC-11", "DEC-21"}
+	f.server.WorkOrders.ReviewDiffBetween = func(context.Context, string, string, string) (string, error) {
+		t.Error("a verify claim read the review diff")
+		return "", nil
+	}
+	_, claimText := f.call(t, "claim_work_order", deliveryArgs(order, session, map[string]any{"client_token": "delivery-verify-token", "agent": "codex", "model": "gpt-6.1-sol", "lease_seconds": 3600}))
+	requireDeliveredList(t, "claim_work_order", claimText).requireDecisions(t, "claim_work_order", want, len(f.decision)-2, core.ClaimDecisionReadNote)
 	next, err := f.store.ProposeSystemDesignVersion(f.ctx, core.SystemDesignVersion{DocumentID: deliveryDesignID(0), Content: "# Newer\n\n```conveyor:governs\n- repo: conveyor\n  paths:\n    - nowhere/**\n```\n", Origin: core.SystemDesignOriginOperator})
 	if err != nil {
 		t.Fatal(err)
@@ -694,6 +855,7 @@ func TestWorkOrderDeliveryVerifyListsPinsAndReportsDivergence(t *testing.T) {
 	if !strings.Contains(contract.RolePrompt, "- "+deliveryDesignID(0)+" v1:") || strings.Contains(contract.RolePrompt, "- "+deliveryDesignID(0)+" v2:") {
 		t.Fatal("verify role does not name the pinned version")
 	}
+	requireDecisionLines(t, contract.RolePrompt, want, len(f.decision)-2, core.ClaimDecisionReadNote)
 	_, refreshText := f.call(t, "refresh_work_order_context", deliveryArgs(order, session, nil))
 	var refreshed workorder.FreshnessDelivery
 	if err = json.Unmarshal([]byte(refreshText), &refreshed); err != nil {
@@ -702,6 +864,7 @@ func TestWorkOrderDeliveryVerifyListsPinsAndReportsDivergence(t *testing.T) {
 	if refreshed.AuthorityDivergenceCount == 0 || refreshed.GovernanceReferences == nil {
 		t.Fatalf("verify refresh lost its divergence or its list: count=%d", refreshed.AuthorityDivergenceCount)
 	}
+	requireDeliveredList(t, "refresh_work_order_context", refreshText).requireDecisions(t, "refresh_work_order_context", nil, len(f.decision), core.UnlistedDecisionNote)
 	for _, design := range refreshed.GovernanceReferences.Designs {
 		if design.ID == deliveryDesignID(0) && design.Version != 1 {
 			t.Fatalf("verify refresh lists %+v, want the pinned version", design)
@@ -835,6 +998,8 @@ func newBoundedReviewFixture(t *testing.T, id string, configure ...func(*core.Ta
 	f.server = NewServer(st)
 	f.server.Workspace = "demo"
 	f.server.WorkOrders = &workorder.Service{Store: st, Pack: bundle, Dispatcher: dispatcher, ConfigProvider: func(context.Context) (*config.Config, error) { return cfg, nil }}
+	f.server.WorkOrders.ReviewDiffBetween = func(context.Context, string, string, string) (string, error) { return deliveryPlainDiff, nil }
+	f.server.WorkOrders.ReviewPRDescription = func(context.Context, string, string) (string, error) { return "", nil }
 	return f
 }
 
@@ -914,6 +1079,11 @@ func TestWorkOrderDeliveryReadReviewMaterial(t *testing.T) {
 	order := f.order(t, core.StageReview)
 	const session = "paged-session"
 	f.call(t, "claim_work_order", deliveryArgs(order, session, map[string]any{"client_token": "paged-token", "agent": "codex", "model": "gpt-6.1-sol", "lease_seconds": 3600}))
+	// The claim reads the comparison once to find the designs it covers.
+	if diffFetches != 1 {
+		t.Fatalf("the claim fetched the diff %d times, want 1", diffFetches)
+	}
+	diffFetches = 0
 
 	pages := func(part, path, digest string) (string, int) {
 		t.Helper()
@@ -1198,5 +1368,270 @@ func TestWorkOrderDeliveryPersonClaimCarriesNoCompanionAttribution(t *testing.T)
 	}
 	if stored.CompanionID != "" || stored.OwnerUserID != "" || stored.AgentHandle != "" {
 		t.Fatalf("a person's claim stored attribution %q %q %q", stored.CompanionID, stored.OwnerUserID, stored.AgentHandle)
+	}
+}
+
+// TestCitedClaimListsEveryCitation claims an order whose plan cites every
+// decision. The list holds all of them and stays inside the response bound, so
+// nothing is cut to fit.
+func TestCitedClaimListsEveryCitation(t *testing.T) {
+	t.Parallel()
+	all := make([]string, 0, deliveryDecisionCount+1)
+	for index := 1; index <= deliveryDecisionCount+1; index++ {
+		all = append(all, fmt.Sprintf("DEC-%d", index))
+	}
+	f := newCitedDeliveryFixture(t, "delivery-all-cited", deliveryCites{plan: strings.Join(all, ", ")})
+	order := f.order(t, core.StageImplement)
+	body, text := f.call(t, "claim_work_order", deliveryArgs(order, "all-cited-session", map[string]any{"client_token": "all-cited-token", "agent": "claude-code", "model": "claude-opus-5-6"}))
+	want := slices.DeleteFunc(slices.Clone(all), func(id string) bool { return id == deliveryRetired })
+	slices.Sort(want)
+	requireDeliveredList(t, "claim_work_order", text).requireDecisions(t, "claim_work_order", append(want, deliveryRetired), 0, core.ClaimDecisionReadNote)
+	t.Logf("claim_work_order with every decision cited: %d-byte JSON-RPC body (%d under the bound)", len(body), deliveryResponseBound-len(body))
+	if len(body) >= deliveryResponseBound {
+		t.Fatalf("claim body is %d bytes, bound %d", len(body), deliveryResponseBound)
+	}
+}
+
+// concludedOrderStore answers a renewal with the completed order.
+type concludedOrderStore struct{ store.Store }
+
+func (s concludedOrderStore) RenewWorkerClaimCommand(ctx context.Context, lease taskops.TaskLease, id string, claim core.WorkOrderClaimIdentity, duration time.Duration) (core.WorkOrder, error) {
+	order, err := s.Store.RenewWorkerClaimCommand(ctx, lease, id, claim, duration)
+	order.State = core.WorkOrderCompleted
+	return order, err
+}
+
+// TestCitedCompactReplies reads the raw JSON of every reply that lists no
+// decision: a renewal, the acknowledgements of a submitted and a completed
+// order, and a refresh, for each stage. decisions, omitted_decision_count, and
+// decision_list_note are present in each, and the designs are the claim's.
+func TestCitedCompactReplies(t *testing.T) {
+	t.Parallel()
+	type reply struct {
+		stage core.Stage
+		state core.WorkOrderState
+	}
+	replies := []reply{}
+	for _, stage := range []core.Stage{core.StageImplement, core.StageReview, core.StageVerify} {
+		replies = append(replies, reply{stage, core.WorkOrderSubmitted}, reply{stage, core.WorkOrderCompleted})
+	}
+	for _, tc := range replies {
+		stage, state := tc.stage, tc.state
+		t.Run(string(stage)+" "+string(state), func(t *testing.T) {
+			t.Parallel()
+			f := newCitedDeliveryFixture(t, "compact-"+string(stage), deliveryCites{plan: "DEC-11"}, func(task *core.Task) {
+				if stage == core.StageVerify {
+					task.SetupContract.VerifyStage = true
+					task.NextStage = core.StageVerify
+					task.ReviewedHeadSHA = strings.Repeat("b", 40)
+				}
+			})
+			// The submission found one design, so an entry carries its source
+			// and its matching paths.
+			if _, err := f.store.AttachSubmissionGovernance(f.ctx, f.task.ID, "conveyor", []string{"internal/submitted/a.go"}, store.SubmissionGovernanceAttribution{WorkOrderID: "earlier", SessionID: "earlier-session"}); err != nil {
+				t.Fatal(err)
+			}
+			order, session := f.order(t, stage), "compact-"+string(stage)+"-session"
+			_, claimText := f.call(t, "claim_work_order", deliveryArgs(order, session, map[string]any{"client_token": session + "-token", "agent": "codex", "model": "gpt-6.1-sol", "lease_seconds": 3600}))
+			claimed := requireDeliveredList(t, "claim_work_order", claimText)
+			claimed.requireDecisions(t, "claim_work_order", []string{"DEC-11"}, len(f.decision)-1, core.ClaimDecisionReadNote)
+			if !strings.Contains(string(claimed["designs"]), `"matching_paths":["internal/submitted/a.go"]`) {
+				t.Fatalf("claim designs carry no matching path: %s", claimed["designs"])
+			}
+			requireReply := func(label, tool string, extra map[string]any) string {
+				t.Helper()
+				_, text := f.call(t, tool, deliveryArgs(order, session, extra))
+				list := requireDeliveredList(t, label, text)
+				list.requireDecisions(t, label, nil, len(f.decision), core.UnlistedDecisionNote)
+				if string(list["designs"]) != string(claimed["designs"]) {
+					t.Fatalf("%s designs = %s, want the claim's %s", label, list["designs"], claimed["designs"])
+				}
+				return text
+			}
+			requireReply("renewal", "renew_work_order", map[string]any{"lease_seconds": 3600})
+			requireReply("refresh", "refresh_work_order_context", nil)
+			stored, err := f.store.GetWorkOrder(f.ctx, order)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stored.State = state
+			if stage == core.StageImplement {
+				stored.State = core.WorkOrderSubmitted
+			}
+			requireOKHTTP(t, storetest.For(f.store).UpdateWorkOrder(f.ctx, stored))
+			if stored.State != state {
+				// No single act of a session completes an implement order, so
+				// the store answers the renewal as it does after the review.
+				f.server.WorkOrders.Store = concludedOrderStore{f.store}
+			}
+			text := requireReply(string(state)+" acknowledgement", "renew_work_order", nil)
+			if !strings.Contains(text, `"state":"`+string(state)+`"`) {
+				t.Fatalf("%s acknowledgement answered another state", state)
+			}
+		})
+	}
+
+	// A workspace without decisions states a count of zero. Its order cites
+	// nothing and still carries both fields.
+	t.Run("zero", func(t *testing.T) {
+		t.Parallel()
+		f := newBoundedReviewFixture(t, "compact-zero")
+		order := f.order(t, core.StageReview)
+		_, claimText := f.call(t, "claim_work_order", deliveryArgs(order, "zero-session", map[string]any{"client_token": "zero-token", "agent": "codex", "model": "gpt-6.1-sol"}))
+		requireDeliveredList(t, "claim_work_order", claimText).requireDecisions(t, "claim_work_order", nil, 0, core.ClaimDecisionReadNote)
+		for tool, note := range map[string]string{"renew_work_order": core.UnlistedDecisionNote, "refresh_work_order_context": core.UnlistedDecisionNote} {
+			_, text := f.call(t, tool, deliveryArgs(order, "zero-session", nil))
+			requireDeliveredList(t, tool, text).requireDecisions(t, tool, nil, 0, note)
+		}
+	})
+
+	// A claim of an older server saved no list. Its texts differ from those of
+	// a claim that saved an empty list.
+	t.Run("older claim", func(t *testing.T) {
+		t.Parallel()
+		roles := map[bool]string{}
+		for _, saved := range []bool{true, false} {
+			f := newCitedDeliveryFixture(t, "compact-older", deliveryCites{})
+			order, session := f.order(t, core.StageImplement), "older-session"
+			if saved {
+				_, text := f.call(t, "claim_work_order", deliveryArgs(order, session, map[string]any{"client_token": "saved-token", "agent": "codex", "model": "gpt-6.1-sol"}))
+				requireDeliveredList(t, "claim_work_order", text).requireDecisions(t, "claim_work_order", nil, len(f.decision), core.ClaimDecisionReadNote)
+			} else {
+				if _, err := storetest.For(f.store).ClaimWorkOrder(f.ctx, order, core.WorkOrderClaim{ClaimantID: core.TaskRunClaimantID("usr-delivery"), SessionID: session, ClientToken: "older-token", Agent: "codex", Model: "gpt-6.1-sol", Lease: time.Hour, OwnerUserID: "usr-delivery"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, contractText := f.call(t, "get_work_order", deliveryArgs(order, session, nil))
+			var contract struct {
+				RolePrompt string `json:"role_prompt"`
+			}
+			if err := json.Unmarshal([]byte(contractText), &contract); err != nil {
+				t.Fatal(err)
+			}
+			note, renewNote := core.ClaimDecisionReadNote, core.UnlistedDecisionNote
+			if !saved {
+				note, renewNote = core.UnsavedDecisionNote, core.UnsavedDecisionNote
+			}
+			requireDecisionLines(t, contract.RolePrompt, []string{}, len(f.decision), note)
+			_, renewText := f.call(t, "renew_work_order", deliveryArgs(order, session, nil))
+			requireDeliveredList(t, "renew_work_order", renewText).requireDecisions(t, "renew_work_order", nil, len(f.decision), renewNote)
+			roles[saved] = contract.RolePrompt
+		}
+		if !strings.Contains(roles[true], "cite none of them") || strings.Contains(roles[true], "no saved list") || !strings.Contains(roles[false], "no saved list") || strings.Contains(roles[false], "cite none of them") {
+			t.Fatal("a saved empty list and a missing list read the same")
+		}
+	})
+}
+
+// backendFailureStore fails the claim command as a broken database does.
+type backendFailureStore struct{ store.Store }
+
+func (backendFailureStore) ClaimWorkOrderCommand(context.Context, taskops.TaskLease, string, core.WorkOrderClaim) (core.WorkOrder, error) {
+	return core.WorkOrder{}, fmt.Errorf("claim write failed: %w", store.ErrBackendOperation)
+}
+
+// TestCitedReviewDiffRefusal claims a review order while GitHub cannot serve
+// its diff. The claim is refused with the reason and the next step, writes
+// nothing, and is not counted as a failed claim. The same order then claims
+// once GitHub answers.
+func TestCitedReviewDiffRefusal(t *testing.T) {
+	t.Parallel()
+	reset := time.Date(2030, 1, 2, 3, 4, 5, int(time.Millisecond), time.UTC)
+	for _, tc := range []struct {
+		name  string
+		cause error
+		want  core.RefusalBody
+	}{
+		{"failure", github.StatusError(503, errors.New("GITHUB-ANSWER-SENTINEL")), core.RefusalBody{Error: "review_diff_unavailable", NextStep: &core.RefusalStep{Text: "Claim the order again. If that fails too, ask the operator to check the GitHub connection of the workspace."}}},
+		{"limit with a reset", github.RateLimitedError(reset, errors.New("GITHUB-ANSWER-SENTINEL")), core.RefusalBody{Error: "review_diff_rate_limited", NextStep: &core.RefusalStep{Text: "Claim the order again after the limit resets."}}},
+		{"limit without a reset", github.RateLimitedError(time.Time{}, errors.New("GITHUB-ANSWER-SENTINEL")), core.RefusalBody{Error: "review_diff_rate_limited", NextStep: &core.RefusalStep{Text: "Wait for the limit to reset. Then claim the order again."}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newBoundedReviewFixture(t, "diff-refusal-"+strings.ReplaceAll(tc.name, " ", "-"))
+			order := f.order(t, core.StageReview)
+			arguments := deliveryArgs(order, "refused-session", map[string]any{"client_token": "refused-token", "agent": "codex", "model": "gpt-6.1-sol"})
+			type state struct {
+				Order    core.WorkOrder
+				Task     core.Task
+				Events   []core.Event
+				Failures []core.WorkOrderClaimFailure
+			}
+			observe := func() string {
+				t.Helper()
+				var got state
+				var err error
+				if got.Order, err = f.store.GetWorkOrder(f.ctx, order); err != nil {
+					t.Fatal(err)
+				}
+				if got.Task, err = f.store.GetTask(f.ctx, f.task.ID); err != nil {
+					t.Fatal(err)
+				}
+				if got.Events, err = f.store.ListEvents(f.ctx, f.task.ID); err != nil {
+					t.Fatal(err)
+				}
+				if got.Failures, err = f.store.ListWorkOrderClaimFailures(f.ctx, []string{order}); err != nil {
+					t.Fatal(err)
+				}
+				return string(core.JSONPayload(got))
+			}
+			before := observe()
+			served := 0
+			f.server.WorkOrders.ReviewDiffBetween = func(context.Context, string, string, string) (string, error) {
+				served++
+				return "", tc.cause
+			}
+			body, isError, text := f.rawCall(t, "claim_work_order", arguments)
+			if !isError || served != 1 {
+				t.Fatalf("claim isError=%t after %d diff reads: %s", isError, served, body)
+			}
+			if strings.Contains(string(body), "GITHUB-ANSWER-SENTINEL") {
+				t.Fatalf("the refusal shows the GitHub answer: %s", body)
+			}
+			var envelope struct {
+				Result struct {
+					Structured json.RawMessage `json:"structuredContent"`
+				} `json:"result"`
+			}
+			if err := json.Unmarshal(body, &envelope); err != nil {
+				t.Fatal(err)
+			}
+			got, ok := core.ParseRefusalBody(envelope.Result.Structured)
+			if !ok || got.Error != tc.want.Error || !strings.Contains(got.Message, "review diff") || got.Unchanged != "This call did not grant a claim." || got.NextStep == nil ||
+				got.NextStep.Actor != core.RefusalThisAgent || got.NextStep.Text != tc.want.NextStep.Text || !strings.HasPrefix(got.NextStep.Tool, "claim_work_order(") {
+				t.Fatalf("refusal = %+v step %+v (text %q)", got, got.NextStep, text)
+			}
+			if tc.name == "limit with a reset" {
+				// The half-shown millisecond rounds up, so the step is not early.
+				if want := time.Date(2030, 1, 2, 3, 4, 6, 0, time.UTC); got.NextStep.After == nil || !got.NextStep.After.Equal(want) {
+					t.Fatalf("refusal after = %v, want %s", got.NextStep.After, want)
+				}
+			} else if got.NextStep.After != nil {
+				t.Fatalf("refusal names a time that GitHub did not give: %s", got.NextStep.After)
+			}
+			if after := observe(); after != before {
+				t.Fatalf("the refused claim changed the stored state:\n%s\nwant\n%s", after, before)
+			}
+
+			// The same recorder does count a real store failure.
+			f.server.WorkOrders.ReviewDiffBetween = func(context.Context, string, string, string) (string, error) { return deliveryPlainDiff, nil }
+			f.server.WorkOrders.Store = backendFailureStore{f.store}
+			if _, isError, _ := f.rawCall(t, "claim_work_order", arguments); !isError {
+				t.Fatal("a failed store command granted a claim")
+			}
+			if failures, err := f.store.ListWorkOrderClaimFailures(f.ctx, []string{order}); err != nil || len(failures) != 1 || failures[0].ConsecutiveFailures != 1 {
+				t.Fatalf("claim failures after a store failure = %+v, %v", failures, err)
+			}
+			f.server.WorkOrders.Store = f.store
+			_, claimText := f.call(t, "claim_work_order", arguments)
+			requireDeliveredList(t, "claim_work_order", claimText)
+			stored, err := f.store.GetWorkOrder(f.ctx, order)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, found, err := f.store.GetClaimDelivery(f.ctx, order, stored.AttemptID); err != nil || !found {
+				t.Fatalf("the successful claim saved no list: found=%t err=%v", found, err)
+			}
+		})
 	}
 }

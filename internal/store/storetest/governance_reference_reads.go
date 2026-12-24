@@ -6,6 +6,7 @@ import (
 	"errors"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -106,9 +107,21 @@ func newGovernanceReferenceTask(t *testing.T, x Fixture, stage core.Stage, desig
 	}
 	governance, err := store.GovernanceForTask(ctx, st, id, task.Repo)
 	requireOK(t, err)
-	claim := core.WorkOrderClaim{ClaimantID: core.TaskRunClaimantID("claim-session"), SessionID: session, ClientToken: session, Lease: time.Hour, ExecutionTimeout: time.Hour, Requirements: ClaimSessionRequirements(), Governance: &governance}
+	attachments, err := st.ListTaskDesignContextEvents(ctx, id)
+	requireOK(t, err)
+	claim := core.WorkOrderClaim{ClaimantID: core.TaskRunClaimantID("claim-session"), SessionID: session, ClientToken: session, Lease: time.Hour, ExecutionTimeout: time.Hour, Requirements: ClaimSessionRequirements(), Governance: &governance,
+		Delivery: &core.ClaimDeliveryInputs{Body: task.Body, Repository: task.Repo, Provenance: store.TaskDesignProvenance(attachments)}}
 	fixture := governanceReferenceTask{task: task, designs: designs}
 	switch stage {
+	case core.StageImplement:
+		// An implement claim pins no governance and lists the live one.
+		claim.Governance, claim.Requirements, claim.Delivery.Live = nil, nil, &governance
+		job := core.Job{ID: id + "-implement-1", TaskID: id, Stage: stage, State: core.JobPending}
+		_, err := CreateStageWorkOrder(ctx, st, job, core.WorkOrder{ID: job.ID, TaskID: id, JobID: job.ID, Stage: stage, State: core.WorkOrderQueued, QueueEnteredAt: task.CreatedAt, QueueDeadline: task.CreatedAt.Add(time.Hour), CreatedAt: task.CreatedAt})
+		requireOK(t, err)
+		fixture.pinned, err = ClaimWorkOrder(ctx, st, job.ID, claim)
+		requireOK(t, err)
+		return fixture
 	case core.StageVerify:
 		job := core.Job{ID: id + "-verify-1", TaskID: id, Stage: stage, State: core.JobPending}
 		order := core.WorkOrder{ID: job.ID, TaskID: id, JobID: job.ID, Stage: stage, State: core.WorkOrderQueued, HeadSHA: task.ReviewedHeadSHA, QueueEnteredAt: task.CreatedAt, QueueDeadline: task.CreatedAt.Add(time.Hour), CreatedAt: task.CreatedAt}
@@ -207,11 +220,16 @@ func legacyGovernanceReferences(t *testing.T, ctx context.Context, st store.Stor
 	t.Helper()
 	order, err := st.GetWorkOrder(ctx, orderID)
 	requireOK(t, err)
+	task, err := st.GetTask(ctx, order.TaskID)
+	requireOK(t, err)
+	if order.Stage == core.StageImplement {
+		live, err := store.GovernanceForTask(ctx, st, task.ID, task.Repo)
+		requireOK(t, err)
+		order.GovernanceSnapshot = &live
+	}
 	if order.GovernanceSnapshot == nil {
 		t.Fatalf("order %s holds no pin", orderID)
 	}
-	task, err := st.GetTask(ctx, order.TaskID)
-	requireOK(t, err)
 	events, err := st.ListCompactEvents(ctx, order.TaskID)
 	requireOK(t, err)
 	return core.ProjectGovernanceReferences(*order.GovernanceSnapshot, task.Repo, store.TaskDesignProvenance(events), nil), order
@@ -367,7 +385,34 @@ func runGovernanceReferenceReads(t *testing.T, x Fixture) {
 // workorder.Service.DeliverOrder. It returns the delivered order, its
 // document list, and its governance_references_error. storetest cannot import
 // workorder, so each test binary supplies it.
-type RenewDeliveryFunc func(st store.Store) func(ctx context.Context, claim core.WorkOrderClaimIdentity, workOrderID string, lease time.Duration) (core.WorkOrder, *core.GovernanceReferences, string, error)
+//
+// The document list is the JSON that MCP serves, so a check sees a field that
+// is null or missing.
+type RenewDeliveryFunc func(st store.Store) func(ctx context.Context, claim core.WorkOrderClaimIdentity, workOrderID string, lease time.Duration) (core.WorkOrder, json.RawMessage, string, error)
+
+// requireUnlistedDelivery checks a list that shows no decision: its designs
+// are those of want, decisions is a present empty array, and the count names
+// every confirmed decision of want.
+func requireUnlistedDelivery(t *testing.T, label string, references json.RawMessage, want core.GovernanceReferences, note string) {
+	t.Helper()
+	var fields map[string]json.RawMessage
+	requireOK(t, json.Unmarshal(references, &fields))
+	if got := string(fields["decisions"]); got != "[]" {
+		t.Fatalf("%s decisions = %q, want a present []", label, got)
+	}
+	designs, err := json.Marshal(want.Designs)
+	requireOK(t, err)
+	if string(fields["designs"]) != string(designs) {
+		t.Fatalf("%s designs = %s, want %s", label, fields["designs"], designs)
+	}
+	if got, count := string(fields["omitted_decision_count"]), strconv.Itoa(want.ConfirmedDecisionCount()); got != count {
+		t.Fatalf("%s omitted_decision_count = %q, want %s", label, got, count)
+	}
+	var gotNote string
+	if err := json.Unmarshal(fields["decision_list_note"], &gotNote); err != nil || gotNote != note {
+		t.Fatalf("%s decision_list_note = %s (%v), want %q", label, fields["decision_list_note"], err, note)
+	}
+}
 
 // RunRenewalDeliveryReads renews a pinned verify order and a pinned review
 // seat through deliver over a WorkOrderReadRecorder, in a workspace that also
@@ -393,6 +438,7 @@ func RunRenewalDeliveryReads(t *testing.T, x Fixture, scale ClaimSessionScale, d
 	designs, requirement := governanceReferenceCorpus(t, x)
 	verify := newGovernanceReferenceTask(t, x, core.StageVerify, designs, requirement, "delivery-verify-"+suffix)
 	review := newGovernanceReferenceTask(t, x, core.StageReview, designs, requirement, "delivery-review-"+suffix)
+	implement := newGovernanceReferenceTask(t, x, core.StageImplement, designs, requirement, "delivery-implement-"+suffix)
 	shapes := newGovernanceReferencePinShapes(t, x, "delivery-shape-"+suffix)
 	drain := func() map[string]uint64 {
 		if scale.DrainReadBytes == nil {
@@ -416,10 +462,16 @@ func RunRenewalDeliveryReads(t *testing.T, x Fixture, scale ClaimSessionScale, d
 		ctx      context.Context
 		order    core.WorkOrder
 		attached bool
+		note     string
 	}
-	cases := []renewalCase{{"verify", ctx, verify.pinned, true}, {"review", ctx, review.pinned, true}}
+	cases := []renewalCase{
+		{"verify", ctx, verify.pinned, true, core.UnlistedDecisionNote},
+		{"review", ctx, review.pinned, true, core.UnlistedDecisionNote},
+		{"implement", ctx, implement.pinned, true, core.UnlistedDecisionNote},
+	}
 	for _, shape := range shapes {
-		cases = append(cases, renewalCase{shape.name, shape.ctx, shape.order, false})
+		// These claims saved no list, as a claim of an older server.
+		cases = append(cases, renewalCase{shape.name, shape.ctx, shape.order, false, core.UnsavedDecisionNote})
 	}
 	for _, c := range cases {
 		stage := c.name
@@ -433,7 +485,7 @@ func RunRenewalDeliveryReads(t *testing.T, x Fixture, scale ClaimSessionScale, d
 		if referencesError != "" || references == nil {
 			t.Fatalf("%s renewal delivered no list: %q", stage, referencesError)
 		}
-		requireSameJSON(t, stage+" renewal references", *references, want)
+		requireUnlistedDelivery(t, stage+" renewal", references, want, c.note)
 		if c.attached && (len(want.Designs) < 2 || want.Designs[0].ID != designs[0] || want.Designs[1].ID != designs[1] || want.Designs[0].Group != core.GovernanceDesignAttached) {
 			t.Fatalf("%s renewal does not list the attached designs in attachment order: %+v", stage, want.Designs)
 		}
@@ -448,7 +500,11 @@ func RunRenewalDeliveryReads(t *testing.T, x Fixture, scale ClaimSessionScale, d
 				t.Fatalf("%s renewal called %s %d times, want none", stage, method, n)
 			}
 		}
-		for _, method := range []string{"GetWorkOrderGovernancePin", "GetTaskRepository", "ListTaskDesignContextEvents"} {
+		authorityRead := "GetWorkOrderGovernancePin"
+		if c.order.Stage == core.StageImplement {
+			authorityRead = "GetLiveDeliveryMetadata"
+		}
+		for _, method := range []string{authorityRead, "GetClaimDelivery", "GetTaskRepository", "ListTaskDesignContextEvents"} {
 			if n := recorder.Calls(method); n != 1 {
 				t.Fatalf("%s renewal called %s %d times, want once", stage, method, n)
 			}
@@ -464,6 +520,9 @@ func RunRenewalDeliveryReads(t *testing.T, x Fixture, scale ClaimSessionScale, d
 				t.Fatalf("%s renewal and delivery received %d bytes, want more than 0 and fewer than one %d-byte snapshot", stage, got, ClaimSessionSnapshotBytes)
 			}
 			t.Logf("%s renewal and delivery received %d bytes", stage, got)
+		}
+		if c.order.Stage == core.StageImplement {
+			continue
 		}
 		after, err := st.GetWorkOrder(c.ctx, c.order.ID)
 		requireOK(t, err)
@@ -489,8 +548,8 @@ func RunRenewalDeliveryReads(t *testing.T, x Fixture, scale ClaimSessionScale, d
 	if acknowledged.State != core.WorkOrderCompleted || acknowledged.GovernanceSnapshot == nil || referencesError != "" || references == nil {
 		t.Fatalf("completed-order renewal = state %s, snapshot %v, list error %q", acknowledged.State, acknowledged.GovernanceSnapshot != nil, referencesError)
 	}
-	requireSameJSON(t, "acknowledgement references", *references, want)
-	if recorder.Calls("GetWorkOrderGovernancePin") != 0 {
-		t.Fatal("the acknowledgement read the pin again instead of using its own order")
+	requireUnlistedDelivery(t, "acknowledgement", references, want, core.UnlistedDecisionNote)
+	if recorder.Calls("GetWorkOrderGovernancePin") != 1 {
+		t.Fatal("the acknowledgement did not read the reference projection of its pin")
 	}
 }
