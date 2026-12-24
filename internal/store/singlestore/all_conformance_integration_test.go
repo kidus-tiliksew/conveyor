@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -911,12 +912,18 @@ func revocationRows(t *testing.T, ctx context.Context, st *Store, email string) 
 			t.Fatal(err)
 		}
 	}
-	const owned = "user_id IN (SELECT id FROM users WHERE email=?)"
-	read(storetest.RevocationSessions, "id", "user_id", "", owned, email)
-	read(storetest.RevocationLinks, "id", "user_id", "", "email=? OR "+owned, email, email)
 	read(storetest.RevocationUsers, "id", "", "status", "email=?", email)
 	read(storetest.RevocationInvitations, "workspace_id", "", "role", "email=?", email)
-	read(storetest.RevocationBindings, "workspace_id", "user_id", "role", owned, email)
+	links, linkArgs := "email=?", []any{email}
+	for _, user := range slices.Clone(out) {
+		if user.Table != storetest.RevocationUsers {
+			continue
+		}
+		read(storetest.RevocationSessions, "id", "user_id", "", "user_id=?", user.ID)
+		read(storetest.RevocationBindings, "workspace_id", "user_id", "role", "user_id=?", user.ID)
+		links, linkArgs = links+" OR user_id=?", append(linkArgs, user.ID)
+	}
+	read(storetest.RevocationLinks, "id", "user_id", "", links, linkArgs...)
 	return out
 }
 

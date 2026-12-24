@@ -9,7 +9,6 @@ import (
 	"errors"
 	"reflect"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
@@ -128,14 +127,17 @@ func TestInvitationRevocationTransactionIntegration(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		// A rollback keeps a sequence's value, so the sequences prove that each
-		// trigger ran in the attempt that rolled back.
-		exec(`CREATE SEQUENCE revocation_link_updates; CREATE SEQUENCE revocation_events;
+		// The store hides database messages, and a rollback keeps a sequence's
+		// value. So the triggers count in sequences what they saw, also in the
+		// attempt that rolls back.
+		exec(`CREATE SEQUENCE link_updates; CREATE SEQUENCE revocation_events; CREATE SEQUENCE injected_failures;
+CREATE SEQUENCE invitation_at_link_update; CREATE SEQUENCE live_link_at_event;
 CREATE FUNCTION check_link_update() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-	PERFORM nextval('revocation_link_updates');
+	PERFORM nextval('link_updates');
 	IF EXISTS (SELECT 1 FROM workspace_membership_invitations WHERE email=NEW.email) THEN
-		RAISE EXCEPTION 'order: the link ended while the invitation was still stored';
+		PERFORM nextval('invitation_at_link_update');
+		RAISE EXCEPTION 'the link ended while the invitation was still stored';
 	END IF;
 	RETURN NEW;
 END $$;
@@ -144,31 +146,39 @@ CREATE FUNCTION check_revocation_event() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
 	PERFORM nextval('revocation_events');
 	IF EXISTS (SELECT 1 FROM invitation_signin_tokens WHERE email=NEW.payload_json->>'email' AND redeemed_at IS NULL) THEN
-		RAISE EXCEPTION 'order: the event was recorded while a link was still live';
+		PERFORM nextval('live_link_at_event');
+		RAISE EXCEPTION 'the event was recorded while a link was still live';
 	END IF;
 	RETURN NEW;
 END $$;
 CREATE TRIGGER check_revocation_event BEFORE INSERT ON events FOR EACH ROW WHEN (NEW.kind='workspace.membership_revoked') EXECUTE FUNCTION check_revocation_event();
 CREATE FUNCTION fail_revocation_event() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN RAISE EXCEPTION 'injected revocation audit failure'; END $$;
+BEGIN
+	PERFORM nextval('injected_failures');
+	RAISE EXCEPTION 'injected revocation audit failure';
+END $$;
 CREATE TRIGGER fail_revocation_event AFTER INSERT ON events FOR EACH ROW WHEN (NEW.kind='workspace.membership_revoked') EXECUTE FUNCTION fail_revocation_event()`)
-		ran := func() (updates, events int64) {
+		type sightings struct{ linkUpdates, events, injected, earlyLinkUpdates, liveLinks int64 }
+		seen := func() sightings {
 			t.Helper()
-			if err := c.st.pool.QueryRow(c.ctx, `SELECT (SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM revocation_link_updates), (SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM revocation_events)`).Scan(&updates, &events); err != nil {
-				t.Fatal(err)
+			var s sightings
+			for name, count := range map[string]*int64{"link_updates": &s.linkUpdates, "revocation_events": &s.events, "injected_failures": &s.injected, "invitation_at_link_update": &s.earlyLinkUpdates, "live_link_at_event": &s.liveLinks} {
+				if err := c.st.pool.QueryRow(c.ctx, `SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM `+name).Scan(count); err != nil {
+					t.Fatal(err)
+				}
 			}
-			return updates, events
+			return s
 		}
 
 		before := c.state(t)
 		if before.liveLinks() != 1 || len(before.keys(storetest.RevocationInvitations)) != 1 {
 			t.Fatalf("fixture holds %d unused links and %d invitations, want one of each", before.liveLinks(), len(before.keys(storetest.RevocationInvitations)))
 		}
-		if err := c.st.RevokeWorkspaceInvitation(c.ctx, c.email, c.workspace); err == nil || !strings.Contains(err.Error(), "injected revocation audit failure") {
-			t.Fatalf("revocation with a failing audit error=%v, want the injected failure after both order checks", err)
+		if err := c.st.RevokeWorkspaceInvitation(c.ctx, c.email, c.workspace); err == nil {
+			t.Fatal("revocation succeeded although its audit event failed")
 		}
-		if updates, events := ran(); updates != 1 || events != 1 {
-			t.Fatalf("the failed revocation reached %d link updates and %d events, want one of each", updates, events)
+		if got, want := seen(), (sightings{linkUpdates: 1, events: 1, injected: 1}); got != want {
+			t.Fatalf("the failed revocation showed the triggers %+v, want %+v: the invitation goes first, then its links end, then the event is recorded", got, want)
 		}
 		requireSamePGState(t, "the failed revocation", before, c.state(t))
 
@@ -176,8 +186,8 @@ CREATE TRIGGER fail_revocation_event AFTER INSERT ON events FOR EACH ROW WHEN (N
 		if err := c.st.RevokeWorkspaceInvitation(c.ctx, c.email, c.workspace); err != nil {
 			t.Fatalf("revocation after the audit recovered: %v", err)
 		}
-		if updates, events := ran(); updates != 2 || events != 2 {
-			t.Fatalf("both revocations reached %d link updates and %d events, want two of each", updates, events)
+		if got, want := seen(), (sightings{linkUpdates: 2, events: 2, injected: 1}); got != want {
+			t.Fatalf("both revocations showed the triggers %+v, want %+v", got, want)
 		}
 		after := c.state(t)
 		if after.liveLinks() != 0 || len(after.keys(storetest.RevocationInvitations)) != 0 || len(after.workspace) != len(before.workspace)+1 || countKind(after.workspace, "workspace.membership_revoked") != 1 {
