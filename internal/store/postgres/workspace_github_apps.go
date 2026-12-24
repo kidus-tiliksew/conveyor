@@ -141,6 +141,9 @@ func (s *Store) GetWorkspaceGitHubAppStatus(ctx context.Context, id string) (cor
 	return result, translateBackendConflict(err)
 }
 func (s *Store) GetWorkspaceGitHubAppForUse(ctx context.Context, id string) (core.WorkspaceGitHubAppCredential, error) {
+	if err := store.CheckSecretReaderWorkspace(ctx, id, store.ErrNotFound); err != nil {
+		return core.WorkspaceGitHubAppCredential{}, err
+	}
 	ctx = dbmetrics.WithReadLabel(ctx, "GetWorkspaceGitHubAppForUse")
 	var r core.WorkspaceGitHubAppCredential
 	var at sql.NullTime

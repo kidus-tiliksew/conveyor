@@ -80,6 +80,9 @@ func (s *Store) SetWorkspaceGitHubWebhookSecret(ctx context.Context, id, secret 
 }
 
 func (s *Store) GetWorkspaceGitHubWebhookSecretForUse(ctx context.Context, id string) (string, error) {
+	if err := store.CheckSecretReaderWorkspace(ctx, id, store.ErrNotFound); err != nil {
+		return "", err
+	}
 	ctx = dbmetrics.WithReadLabel(ctx, "GetWorkspaceGitHubWebhookSecretForUse")
 	var nonce, ciphertext []byte
 	err := backendRow(ctx, s.db, `SELECT secret_nonce,secret_ciphertext FROM workspace_github_webhook_secrets WHERE workspace_id=?`, id).Scan(&nonce, &ciphertext)

@@ -264,7 +264,7 @@ func TestWorkspaceGitHubAppHTTPFlow(t *testing.T) {
 	}
 	// The callback stores the webhook secret GitHub's conversion returned
 	// (component-identity-membership, The webhook secret).
-	if secret, err := st.GetWorkspaceGitHubWebhookSecretForUse(t.Context(), "alpha"); err != nil || secret != "conversion-webhook-secret-from-github" {
+	if secret, err := st.GetWorkspaceGitHubWebhookSecretForUse(store.WithWorkspace(t.Context(), "alpha"), "alpha"); err != nil || secret != "conversion-webhook-secret-from-github" {
 		t.Fatalf("conversion webhook secret not stored: err=%v", err)
 	}
 	if got := call("GET", "/setup?installation_id=99&setup_action=install&state="+setupState, "session-a", "", false); got.Code != 422 {
