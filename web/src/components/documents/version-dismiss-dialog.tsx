@@ -9,6 +9,7 @@ export function VersionDismissDialog({
   archivesDocument = false,
   version,
   pending,
+  dismissDisabled = false,
   error,
   onCancel,
   onConfirm,
@@ -16,7 +17,10 @@ export function VersionDismissDialog({
   documentTitle: string
   archivesDocument?: boolean
   version: number
+  // A dismissal is being sent, which locks the whole dialog.
   pending: boolean
+  // The person cannot dismiss yet, but can still write the note or cancel.
+  dismissDisabled?: boolean
   error?: string
   onCancel: () => void
   onConfirm: (note: string) => void
@@ -53,7 +57,7 @@ export function VersionDismissDialog({
           <Button variant="secondary" disabled={pending} onClick={onCancel}>
             Cancel
           </Button>
-          <Button variant="destructive" disabled={pending} onClick={() => onConfirm(note)}>
+          <Button variant="destructive" disabled={pending || dismissDisabled} onClick={() => onConfirm(note)}>
             <X /> {pending ? 'Dismissing…' : `Dismiss version ${version}`}
           </Button>
         </div>
