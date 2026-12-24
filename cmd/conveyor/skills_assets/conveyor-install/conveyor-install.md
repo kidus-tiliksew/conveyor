@@ -710,6 +710,12 @@ changes no role. After a failed send, the operator sends a new one. With email
 off, the answer holds the link in `sign_in_url`, so the person runs this
 request in their own terminal.
 
+A recovery email needs `CONVEYOR_PUBLIC_URL`. When email is on and that address
+is not set, Conveyor sends no recovery email and `delivery` is `failed`. The
+person sets the address, restarts `conveyord`, and sends a new link. An
+invitation email still uses the address of the operator's own request when
+`CONVEYOR_PUBLIC_URL` is not set.
+
 Never read a link yourself, from an answer or the dashboard. Each invitee then
 follows section 11 on their own machine. Roles and capabilities are in [Authentication](https://github.com/kidus-tiliksew/conveyor/blob/main/docs/auth.md#roles-and-capabilities).
 

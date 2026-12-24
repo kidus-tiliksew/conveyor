@@ -61,9 +61,11 @@ answer and the dashboard then never show it, also when the send fails. With
 email off, the answer shows the link and the operator passes it on. On the
 host, `conveyor user issue-link <email>` prints a link.
 
-Set `CONVEYOR_PUBLIC_URL` when email is on. Without it, Conveyor builds the
-link from the address of the operator's own request, so an operator who sends a
-false address could make the email point to another server.
+A recovery email needs `CONVEYOR_PUBLIC_URL`. When email is on and that address
+is not set, Conveyor sends no recovery email and reports `failed`, and the
+server log names the missing setting. Set the address, then send a new link. An
+invitation email still uses the address of the operator's own request when
+`CONVEYOR_PUBLIC_URL` is not set.
 
 An operator can have Conveyor send a link in three ways:
 
