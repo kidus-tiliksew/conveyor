@@ -3,13 +3,16 @@ package singlestore
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/store/storetest"
 	"reflect"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestWorkspaceGitHubAppEncryptedLedgerIntegration(t *testing.T) {
@@ -229,4 +232,163 @@ func TestWorkspaceGitHubAppMigrationGuard(t *testing.T) {
 		t.Fatal("app migration missing")
 	}
 
+}
+
+// TestWebhookConnectionRace runs a replacement and a delivery against each
+// other on the workspace row, with every wait read from the server's own view.
+func TestWebhookConnectionRace(t *testing.T) {
+	st := integrationStore(t)
+	base, cancelAll := context.WithTimeout(store.WithActor(t.Context(), store.SystemActor()), 2*time.Minute)
+	t.Cleanup(cancelAll)
+	step := lockOrderStep{name: "workspace lock", statement: []string{"SELECT id FROM workspaces WHERE id=", "FOR UPDATE"}}
+	storetest.RunWebhookConnectionRace(t, storetest.WebhookConnectionRace{
+		Fixture: storetest.Fixture{Backend: st, Context: base, Workspace: "hook-race-" + strings.ToLower(core.NewTaskID())},
+		Hold: func(t *testing.T, workspace string, connectedAt time.Time) storetest.WebhookConnectionHold {
+			t.Helper()
+			ctx, cancel := context.WithCancel(base)
+			t.Cleanup(cancel)
+			c := &lockOrderCase{T: t, ctx: ctx, cancel: cancel, st: st}
+			tx, id := c.session()
+			var held string
+			c.must("hold the workspace", tx.QueryRowContext(ctx, `SELECT id FROM workspaces WHERE id=? FOR UPDATE`, workspace).Scan(&held))
+			if !connectedAt.IsZero() {
+				staged, err := tx.ExecContext(ctx, `UPDATE workspace_github_apps SET connected_at=? WHERE workspace_id=?`, connectedAt.UTC(), workspace)
+				c.must("stage the connection", err)
+				if rows, err := staged.RowsAffected(); err != nil || rows != 1 {
+					t.Fatalf("stage the connection: rows=%d err=%v", rows, err)
+				}
+			}
+			return storetest.WebhookConnectionHold{
+				Blocked: func(run func() error) func() error {
+					t.Helper()
+					call := c.start("the waiting call", func(context.Context, *Store) error { return run() })
+					c.awaitWait(call, id, step)
+					return func() error { return c.awaitDone(call) }
+				},
+				Commit: func() { t.Helper(); c.must("commit the holder", tx.Commit()) },
+			}
+		},
+		Mark: func(t *testing.T, workspace, deliveryID string) *time.Time {
+			t.Helper()
+			var mark sql.NullTime
+			if err := st.db.QueryRowContext(base, `SELECT verified_connected_at FROM github_webhook_deliveries WHERE workspace_id=? AND delivery_id=?`, workspace, deliveryID).Scan(&mark); err != nil {
+				t.Fatal(err)
+			}
+			if !mark.Valid {
+				return nil
+			}
+			return &mark.Time
+		},
+	})
+}
+
+// TestWebhookConnectionUpgrade runs the real migration from each point that an
+// interrupted start can leave: no column, the column without marks, and marks
+// without the version record.
+func TestWebhookConnectionUpgrade(t *testing.T) {
+	const version = webhookDeliveryConnectionMigrationVersion
+	column := webhookDeliveryConnectionColumn
+	st := integrationStore(t)
+	st.ConfigureGitHubAppKeyEncryptionKey(bytes.Repeat([]byte{47}, 32))
+	system := store.WithActor(t.Context(), store.SystemActor())
+	exec := func(t *testing.T, statement string, args ...any) {
+		t.Helper()
+		if _, err := st.db.ExecContext(system, statement, args...); err != nil {
+			t.Fatalf("%s: %v", statement, err)
+		}
+	}
+	requireColumn := func(t *testing.T, want bool) {
+		t.Helper()
+		if exists, err := st.columnExists(system, column.table, column.name); err != nil || exists != want {
+			t.Fatalf("%s exists=%t err=%v, want %t", column.name, exists, err, want)
+		}
+	}
+	// The database is shared, so a failed case must not leave it on the previous
+	// schema.
+	t.Cleanup(func() {
+		if err := st.migrate(store.WithActor(context.Background(), store.SystemActor())); err != nil {
+			t.Errorf("restore migration %d: %v", version, err)
+		}
+	})
+	for _, c := range []struct{ name, workspace string }{
+		{"no column", "hook-upgrade-none"},
+		{"after the column", "hook-upgrade-column"},
+		{"after the marks", "hook-upgrade-marks"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ctx := store.WithWorkspace(system, c.workspace)
+			if _, err := st.BootstrapWorkspaceConfig(ctx, &config.Config{Workspace: c.workspace}); err != nil {
+				t.Fatal(err)
+			}
+			app, err := st.StoreWorkspaceGitHubApp(ctx, c.workspace, core.WorkspaceGitHubAppCredential{WorkspaceGitHubAppStatus: core.WorkspaceGitHubAppStatus{AppID: 41, AppSlug: "upgrade-fixture", ClientID: "client"}, PrivateKey: "upgrade-app-private-key-material", WebhookSecret: "upgrade-webhook-secret-material"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			exec(t, `DELETE FROM conveyor_singlestore_migrations WHERE version=?`, version)
+			if c.name == "no column" {
+				exec(t, `ALTER TABLE `+column.table+` DROP COLUMN `+column.name)
+			}
+			requireColumn(t, c.name != "no column")
+			interrupted := c.name == "after the marks"
+			storetest.RunWebhookConnectionUpgrade(t, storetest.WebhookConnectionUpgrade{
+				Fixture: storetest.Fixture{Backend: st, Context: ctx, Workspace: c.workspace},
+				Insert: func(t *testing.T, workspace, deliveryID string, receivedAt time.Time) {
+					t.Helper()
+					exec(t, `INSERT INTO github_webhook_deliveries (workspace_id,delivery_id,event,received_at) VALUES (?,?,'pull_request',?)`, workspace, deliveryID, receivedAt.UTC())
+				},
+				Migrate: func(t *testing.T) {
+					t.Helper()
+					kept := "kept-" + c.workspace
+					if interrupted {
+						// The earlier start already ran the marking step. It also
+						// left a mark that the repeated step must not change.
+						interrupted = false
+						if err := st.migrateWebhookDeliveryConnection(ctx); err != nil {
+							t.Fatal(err)
+						}
+						exec(t, `INSERT INTO github_webhook_deliveries (workspace_id,delivery_id,event,received_at,verified_connected_at) VALUES (?,?,'pull_request',?,?)`, kept, "marked", app.ConnectedAt.UTC(), app.ConnectedAt.Add(-time.Hour).UTC())
+						exec(t, `INSERT INTO workspace_github_apps (workspace_id,app_id,app_slug,client_id,private_key_nonce,private_key_ciphertext,connected_by,connected_at) SELECT ?,app_id,app_slug,client_id,private_key_nonce,private_key_ciphertext,connected_by,connected_at FROM workspace_github_apps WHERE workspace_id=?`, kept, c.workspace)
+						defer func() {
+							var mark time.Time
+							if err := st.db.QueryRowContext(ctx, `SELECT verified_connected_at FROM github_webhook_deliveries WHERE workspace_id=?`, kept).Scan(&mark); err != nil || !mark.Equal(app.ConnectedAt.Add(-time.Hour)) {
+								t.Errorf("a stored mark became %s err=%v, want %s", mark, err, app.ConnectedAt.Add(-time.Hour))
+							}
+						}()
+					}
+					if err := st.migrate(ctx); err != nil {
+						t.Fatal(err)
+					}
+					requireColumn(t, true)
+					var ledger int
+					if err := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM conveyor_singlestore_migrations WHERE version=?`, version).Scan(&ledger); err != nil || ledger != 1 {
+						t.Fatalf("ledger rows=%d err=%v, want 1", ledger, err)
+					}
+				},
+				Marks: func(t *testing.T, workspace string) map[string]*time.Time {
+					t.Helper()
+					rows, err := st.db.QueryContext(ctx, `SELECT delivery_id,verified_connected_at FROM github_webhook_deliveries WHERE workspace_id=?`, workspace)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer rows.Close()
+					marks := map[string]*time.Time{}
+					for rows.Next() {
+						var id string
+						var mark sql.NullTime
+						if err := rows.Scan(&id, &mark); err != nil {
+							t.Fatal(err)
+						}
+						marks[id] = nil
+						if mark.Valid {
+							marks[id] = &mark.Time
+						}
+					}
+					if err := rows.Err(); err != nil {
+						t.Fatal(err)
+					}
+					return marks
+				},
+			})
+		})
+	}
 }

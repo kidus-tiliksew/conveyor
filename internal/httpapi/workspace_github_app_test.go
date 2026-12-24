@@ -1053,6 +1053,22 @@ func TestAppInstallationReceipt(t *testing.T) {
 		f.install(12, "org")
 		logs := captureLog(t)
 		body := installationMessage("created", 12, appProofAppID, "named", subscribed)
+		requireCounted := func(label string, want bool) {
+			t.Helper()
+			status, err := f.store.GitHubWebhookStatus(f.ctx, "alpha")
+			if err != nil || status.HasWebhookDelivery() != want {
+				t.Fatalf("%s: last delivery=%v err=%v, want a counted delivery=%t", label, status.LastDeliveryAt, err, want)
+			}
+		}
+		// Without a receipt nothing is applied, and the same delivery can come
+		// again.
+		f.store.at("receipt", func(context.Context) error { return errors.New("receipt failed") })
+		f.requireDelivery("retried", body, http.StatusInternalServerError, "internal_error")
+		if got := f.store.take(); !slices.Equal(got, []string{"status", "receipt"}) {
+			t.Fatalf("store calls with a failed receipt=%v, want no values", got)
+		}
+		requireCounted("failed receipt", false)
+		f.store.at("receipt", nil)
 		// GitHub closes the request while the write fails. The receipt must
 		// still go, under a bounded context of the same workspace.
 		requestCtx, cancel := context.WithCancel(t.Context())
@@ -1079,9 +1095,11 @@ func TestAppInstallationReceipt(t *testing.T) {
 			t.Fatalf("store calls=%v", got)
 		}
 		f.requireRecord("failed write", 12, "org", nil)
+		requireCounted("forgotten receipt", false)
 		f.store.at("facts", nil)
 		f.requireDelivery("retried", body, http.StatusAccepted, "accepted")
 		f.requireRecord("redelivery", 12, "named", subscribedEvents)
+		requireCounted("redelivery", true)
 
 		// When the receipt cannot go either, both failures are logged without
 		// the secret, and the redelivery stays a duplicate.
@@ -1219,6 +1237,49 @@ func TestAppInstallationReceipt(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestWebhookResetJSON reads the raw webhook view, because a missing field and
+// a null decode to the same Go value.
+func TestWebhookResetJSON(t *testing.T) {
+	f := newAppProofFixture(t)
+	requireWebhook := func(label, configured string, lastDelivery *time.Time) {
+		t.Helper()
+		got := f.call("")
+		var view struct {
+			Webhook map[string]json.RawMessage `json:"webhook"`
+		}
+		if err := json.Unmarshal(got.Body.Bytes(), &view); err != nil || got.Code != http.StatusOK {
+			t.Fatalf("%s: status read %d %s", label, got.Code, got.Body.String())
+		}
+		want := "null"
+		if lastDelivery != nil {
+			raw, err := json.Marshal(lastDelivery)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want = string(raw)
+		}
+		if raw, ok := view.Webhook["configured"]; !ok || string(raw) != configured {
+			t.Fatalf("%s: configured present=%t %s, want %s", label, ok, raw, configured)
+		}
+		if raw, ok := view.Webhook["last_delivery_at"]; !ok || string(raw) != want {
+			t.Fatalf("%s: last_delivery_at present=%t %s, want %s", label, ok, raw, want)
+		}
+	}
+	delivered := func(id string) *time.Time {
+		t.Helper()
+		f.requireDelivery(id, installationMessage("created", 12, appProofAppID, "org", `["push"]`), http.StatusAccepted, "accepted")
+		status, err := f.store.GitHubWebhookStatus(f.ctx, "alpha")
+		if err != nil || status.LastDeliveryAt == nil {
+			t.Fatalf("delivery %s: last delivery=%v err=%v", id, status.LastDeliveryAt, err)
+		}
+		return status.LastDeliveryAt
+	}
+	requireWebhook("a delivery of the first App", "true", delivered("first"))
+	f.connect(42)
+	requireWebhook("after the replacement", "false", nil)
+	requireWebhook("a delivery of the replacement", "true", delivered("second"))
 }
 
 // replacedAppSecrets replaces the App right before the webhook secret is read.

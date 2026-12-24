@@ -1178,3 +1178,224 @@ func RunLegacyGitHubAppKeyRecovery(t *testing.T, st store.Backend, ctx context.C
 		t.Fatal("legacy App key changed after refusals")
 	}
 }
+
+// WebhookConnectionHold is a transaction of its own that holds one workspace's
+// lock.
+type WebhookConnectionHold struct {
+	// Blocked starts call and returns once the database reports that the call's
+	// workspace lock waits for this transaction. finish waits for the call.
+	Blocked func(call func() error) (finish func() error)
+	Commit  func()
+}
+
+// WebhookConnectionRace is what a database adds to RunWebhookConnectionRace.
+type WebhookConnectionRace struct {
+	Fixture
+	// Hold locks the workspace. With a connection time it also moves the stored
+	// App to that connection, as an uncommitted replacement does.
+	Hold func(t *testing.T, workspace string, connectedAt time.Time) WebhookConnectionHold
+	// Mark reads the stored connection of one delivery, nil when it has none.
+	Mark func(t *testing.T, workspace, deliveryID string) *time.Time
+}
+
+// RunWebhookConnectionRace runs an App replacement against a delivery that was
+// verified under the replaced App. Every wait is one that the database itself
+// reports, and each case has a workspace of its own.
+func RunWebhookConnectionRace(t *testing.T, r WebhookConnectionRace) {
+	requireMark := func(t *testing.T, f *hookFixture, id string, want *time.Time) {
+		t.Helper()
+		got := r.Mark(t, f.workspace, id)
+		if (got == nil) != (want == nil) || (got != nil && !got.Equal(*want)) {
+			t.Fatalf("delivery %s is stored with connection %v, want %v", id, got, want)
+		}
+	}
+	// requireStale records a delivery verified under an earlier connection. Its
+	// ID is stored, it does not count, and a fresh delivery then does.
+	requireStale := func(t *testing.T, f *hookFixture, id string, received, verified time.Time) {
+		t.Helper()
+		f.record(id, received, verified, true)
+		requireMark(t, f, id, nil)
+		f.requireNone("a delivery verified under the replaced App")
+		f.record(id, received, verified, false)
+		f.deliver("fresh")
+		requireMark(t, f, "fresh", &f.connected.ConnectedAt)
+	}
+	t.Run("Replacement", func(t *testing.T) {
+		f := newHookFixture(t, r.Fixture, 81)
+		f.deliver("before")
+		notices := f.st.Changes().Subscribe(f.workspace, changes.Workspace)
+		defer notices.Close()
+		old := f.used
+		hold := r.Hold(t, f.workspace, time.Time{})
+		f.app.AppID, f.app.WebhookSecret = 82, f.app.WebhookSecret+"-replacement"
+		var replaced core.WorkspaceGitHubAppStatus
+		finish := hold.Blocked(func() (err error) {
+			replaced, err = f.st.StoreWorkspaceGitHubApp(f.ctx, f.workspace, f.app)
+			return err
+		})
+		// The replacement waits, so this delivery still sees the old secret.
+		received := nextTick(t, f.ctx, f.last)
+		verified, err := readHookSecret(f.ctx, f.st, f.workspace)
+		requireOK(t, err)
+		if verified != old {
+			t.Fatal("the waiting replacement is already visible")
+		}
+		released := nextTick(t, f.ctx, received)
+		hold.Commit()
+		requireOK(t, finish())
+		if !replaced.ConnectedAt.After(released) {
+			t.Fatalf("connected at %s, before the lock was released at %s", replaced.ConnectedAt, released)
+		}
+		f.connected = replaced
+		f.used, err = readHookSecret(f.ctx, f.st, f.workspace)
+		requireOK(t, err)
+		if f.used.secret != f.app.WebhookSecret || !f.used.connectedAt.Equal(replaced.ConnectedAt) || !f.appStatus().ConnectedAt.Equal(replaced.ConnectedAt) {
+			t.Fatalf("connection returned=%s reloaded=%s with the secret=%s, want one time", replaced.ConnectedAt, f.appStatus().ConnectedAt, f.used.connectedAt)
+		}
+		awaitNotice(t, notices, "workspace notice after the replacement")
+		select {
+		case n := <-notices.C():
+			t.Fatalf("one replacement raised a second notice %+v", n)
+		default:
+		}
+		requireStale(t, f, "raced", received, old.connectedAt)
+	})
+	t.Run("Overlap", func(t *testing.T) {
+		f := newHookFixture(t, r.Fixture, 81)
+		f.deliver("before")
+		old := f.used
+		hold := r.Hold(t, f.workspace, time.Time{})
+		f.app.AppID = 82
+		finish := hold.Blocked(func() (err error) {
+			f.connected, err = f.st.StoreWorkspaceGitHubApp(f.ctx, f.workspace, f.app)
+			return err
+		})
+		hold.Commit()
+		requireOK(t, finish())
+		var err error
+		f.used, err = readHookSecret(f.ctx, f.st, f.workspace)
+		requireOK(t, err)
+		// The receipt is later than the new connection, so its time alone would
+		// let it count. Only the connection it was verified under keeps it out.
+		received := nextTick(t, f.ctx, f.connected.ConnectedAt)
+		f.last = received
+		requireStale(t, f, "overlapping", received, old.connectedAt)
+	})
+	t.Run("RecordWait", func(t *testing.T) {
+		f := newHookFixture(t, r.Fixture, 81)
+		f.deliver("before")
+		old := f.used
+		staged := nextTick(t, f.ctx, f.last)
+		hold := r.Hold(t, f.workspace, staged)
+		received := nextTick(t, f.ctx, staged)
+		var accepted bool
+		finish := hold.Blocked(func() (err error) {
+			accepted, err = f.st.RecordGitHubWebhookDelivery(f.ctx, f.workspace, "waiting", "pull_request", received, old.connectedAt)
+			return err
+		})
+		hold.Commit()
+		requireOK(t, finish())
+		if !accepted {
+			t.Fatal("the waiting delivery was refused")
+		}
+		if got := f.appStatus().ConnectedAt; !got.Equal(staged) {
+			t.Fatalf("connected at %s, want the staged %s", got, staged)
+		}
+		requireMark(t, f, "waiting", nil)
+		f.requireNone("a delivery that waited for the replacement")
+		f.record("waiting", received, old.connectedAt, false)
+		f.connected.ConnectedAt, f.last = staged, received
+		var err error
+		f.used, err = readHookSecret(f.ctx, f.st, f.workspace)
+		requireOK(t, err)
+		f.deliver("fresh")
+		requireMark(t, f, "fresh", &staged)
+	})
+}
+
+// WebhookConnectionUpgrade is one database at the schema of the previous
+// release, with the App of Workspace connected by the current code.
+type WebhookConnectionUpgrade struct {
+	Fixture
+	// Insert writes one delivery as the previous release does, without the
+	// connection column.
+	Insert func(t *testing.T, workspace, deliveryID string, receivedAt time.Time)
+	// Migrate runs a daemon start's migrations.
+	Migrate func(t *testing.T)
+	// Marks reads the stored connection of every delivery of a workspace.
+	Marks func(t *testing.T, workspace string) map[string]*time.Time
+}
+
+// RunWebhookConnectionUpgrade stores deliveries under the previous schema, runs
+// the real migrations, and then lets a server of the previous release write once
+// more before the next start.
+func RunWebhookConnectionUpgrade(t *testing.T, u WebhookConnectionUpgrade) {
+	st, ctx := u.Backend, u.Context
+	orphan := u.Workspace + "-orphan"
+	_, err := st.BootstrapWorkspaceConfig(store.WithWorkspace(ctx, orphan), &config.Config{Workspace: orphan})
+	requireOK(t, err)
+	app, err := st.GetWorkspaceGitHubAppStatus(ctx, u.Workspace)
+	requireOK(t, err)
+	if !app.Connected {
+		t.Fatal("the upgrade starts without an App")
+	}
+	at := app.ConnectedAt
+	eligible := at.Add(2 * time.Second)
+	u.Insert(t, u.Workspace, "earlier", at.Add(-time.Second))
+	u.Insert(t, u.Workspace, "equal", at)
+	u.Insert(t, u.Workspace, "eligible", eligible)
+	u.Insert(t, orphan, "orphan", eligible)
+	u.Migrate(t)
+	requireMarks := func(label, workspace string, want map[string]*time.Time) {
+		t.Helper()
+		got := u.Marks(t, workspace)
+		if len(got) != len(want) {
+			t.Fatalf("%s: %s holds %d deliveries, want %d", label, workspace, len(got), len(want))
+		}
+		for id, mark := range want {
+			stored, ok := got[id]
+			if !ok || (stored == nil) != (mark == nil) || (stored != nil && !stored.Equal(*mark)) {
+				t.Fatalf("%s: delivery %s is stored=%t with connection %v, want %v", label, id, ok, stored, mark)
+			}
+		}
+	}
+	requireLast := func(label, workspace string, want *time.Time) {
+		t.Helper()
+		status, err := st.GitHubWebhookStatus(store.WithWorkspace(ctx, workspace), workspace)
+		requireOK(t, err)
+		if (status.LastDeliveryAt == nil) != (want == nil) || (want != nil && !status.LastDeliveryAt.Equal(*want)) {
+			t.Fatalf("%s: last delivery of %s=%v, want %v", label, workspace, status.LastDeliveryAt, want)
+		}
+	}
+	marks := map[string]*time.Time{"earlier": nil, "equal": &at, "eligible": &at}
+	requireLast("upgrade", u.Workspace, &eligible)
+	requireMarks("upgrade", u.Workspace, marks)
+	requireLast("upgrade", orphan, nil)
+	requireMarks("upgrade", orphan, map[string]*time.Time{"orphan": nil})
+
+	// A server of the previous release writes a newer delivery. The next start
+	// leaves it alone, because the version is already recorded.
+	newer := eligible.Add(time.Second)
+	u.Insert(t, u.Workspace, "old-writer", newer)
+	u.Migrate(t)
+	marks["old-writer"] = nil
+	requireLast("restart", u.Workspace, &eligible)
+	requireMarks("restart", u.Workspace, marks)
+	for _, id := range []string{"earlier", "eligible", "old-writer"} {
+		accepted, err := st.RecordGitHubWebhookDelivery(ctx, u.Workspace, id, "pull_request", newer, at)
+		requireOK(t, err)
+		if accepted {
+			t.Fatalf("delivery %s of the previous release was accepted again", id)
+		}
+	}
+	requireMarks("refused repetitions", u.Workspace, marks)
+	fresh := newer.Add(time.Second)
+	accepted, err := st.RecordGitHubWebhookDelivery(ctx, u.Workspace, "fresh", "pull_request", fresh, at)
+	requireOK(t, err)
+	if !accepted {
+		t.Fatal("a fresh delivery was refused")
+	}
+	marks["fresh"] = &at
+	requireLast("fresh delivery", u.Workspace, &fresh)
+	requireMarks("fresh delivery", u.Workspace, marks)
+}
