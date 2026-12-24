@@ -154,7 +154,8 @@ func TestChoiceQuote02f0(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			command, ok := OfferedCommand("task-1", "", "", Choice{ID: "answer", Path: "/v1/work-orders/order-1/recover", Direction: tc.value})
 			if !ok || command != prefix+tc.word {
-				t.Errorf("quoted bytes differ: command = %q, want %q", command, prefix+tc.word)
+				// Wrong text stops here, because the shell would run part of it.
+				t.Fatalf("quoted bytes differ: command = %q, want %q", command, prefix+tc.word)
 			}
 			requireOneShellWord02f0(t, strings.TrimPrefix(command, prefix), tc.value)
 		})
