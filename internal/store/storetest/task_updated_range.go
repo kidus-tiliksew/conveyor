@@ -22,7 +22,8 @@ import (
 // their creation order (created_at descending, then ID). A later append
 // with an older time does not move a task back, equal times sit on the same
 // side of a bound, another workspace pages none of the tasks, and an empty
-// or inverted range is refused.
+// or inverted range is refused. BoardLaneOrder adds the order and the count the
+// Board's columns page by.
 func RunTaskUpdatedRangeConformance(t *testing.T, x Fixture) {
 	st, ctx := x.Backend, x.Context
 	base := time.Now().UTC().Add(2 * time.Hour).Truncate(time.Second)
@@ -190,6 +191,59 @@ func RunTaskUpdatedRangeConformance(t *testing.T, x Fixture) {
 			if _, err := st.ListTaskOperations(ctx, store.TaskOperationsQuery{TaskFilter: filter, Limit: 2}); err == nil {
 				t.Fatalf("ListTaskOperations accepted %s", label)
 			}
+		}
+	})
+	// The Board reads unfinished tasks as one list and finished tasks as
+	// pages, and joins pages by position, so both reads must order tasks of
+	// one creation instant by ID and count every match.
+	t.Run("BoardLaneOrder", func(t *testing.T) {
+		const repo = "board-lane-order"
+		tie := base.Add(-48 * time.Hour).Add(123456 * time.Microsecond)
+		add := func(id string, state core.TaskState, at time.Time, parent string) {
+			t.Helper()
+			requireOK(t, st.CreateTask(ctx, core.Task{ID: id, Workspace: x.Workspace, Source: "test", Title: id, Repo: repo, BaseBranch: "main",
+				Branch: "conveyor/task-" + id, State: state, NextStage: core.StageImplement, ParentTaskID: parent, CreatedAt: at}))
+		}
+		// Insertion order, ID order, and creation order all differ.
+		add("lane-order-open-c", core.TaskQueued, tie, "")
+		add("lane-order-open-a", core.TaskRunning, tie, "")
+		add("lane-order-open-old", core.TaskAwaiting, tie.Add(-time.Microsecond), "")
+		add("lane-order-open-b", core.TaskApproved, tie, "")
+		add("lane-order-open-new", core.TaskParked, tie.Add(time.Microsecond), "")
+		add("lane-order-done-c", core.TaskMerged, tie, "")
+		add("lane-order-done-old", core.TaskClosed, tie.Add(-time.Microsecond), "")
+		add("lane-order-done-a", core.TaskClosed, tie, "")
+		add("lane-order-done-b", core.TaskMerged, tie, "")
+		add("lane-order-done-parent", core.TaskMerged, tie, "")
+		add("lane-order-done-new", core.TaskMerged, tie.Add(time.Microsecond), "lane-order-done-parent")
+		wantOpen := []string{"lane-order-open-new", "lane-order-open-a", "lane-order-open-b", "lane-order-open-c", "lane-order-open-old"}
+		wantDone := []string{"lane-order-done-new", "lane-order-done-a", "lane-order-done-b", "lane-order-done-c", "lane-order-done-old"}
+
+		open, err := st.ListTasksFilteredWithoutBody(ctx, store.TaskFilter{Repositories: []string{repo}, Open: true, ExcludeBlueprintAnchors: true})
+		requireOK(t, err)
+		if got := ids(open); !slices.Equal(got, wantOpen) {
+			t.Fatalf("open tasks = %v, want %v", got, wantOpen)
+		}
+		for i, task := range open[1:4] {
+			if !task.CreatedAt.Equal(tie) {
+				t.Fatalf("tied task %d has creation time %s, want %s", i, task.CreatedAt, tie)
+			}
+		}
+		done := store.TaskFilter{Repositories: []string{repo}, States: []core.TaskState{core.TaskMerged, core.TaskClosed}, ExcludeBlueprintAnchors: true}
+		var paged []string
+		for offset := 0; ; offset++ {
+			page, err := st.ListTaskPage(ctx, store.TaskOperationsQuery{TaskFilter: done, Limit: 1, Offset: offset})
+			requireOK(t, err)
+			if page.Total != len(wantDone) {
+				t.Fatalf("finished tasks at offset %d have total %d, want %d", offset, page.Total, len(wantDone))
+			}
+			if len(page.Tasks) == 0 {
+				break
+			}
+			paged = append(paged, ids(page.Tasks)...)
+		}
+		if !slices.Equal(paged, wantDone) {
+			t.Fatalf("finished tasks by pages of one = %v, want %v", paged, wantDone)
 		}
 	})
 }

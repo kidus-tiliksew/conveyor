@@ -88,6 +88,8 @@ var fa2ddeReached = []struct {
 		GET /v1/inbox/acts
 		GET /v1/next-actions
 		GET /v1/board
+		GET /v1/board/lanes
+		GET /v1/board/lanes/{lane}
 		GET /v1/lineage/{type}/{id}
 		GET /v1/lineage/{type}/{id}/impact
 		GET /v1/lineage/{type}/{id}/related
