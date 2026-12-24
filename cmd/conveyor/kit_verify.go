@@ -109,9 +109,9 @@ type kitVerifier struct {
 	// beforeOutcome just before the last claim check ahead of an outcome.
 	beforeStart   func(store.VerificationSubjectContract)
 	beforeOutcome func()
-	// invalidSiblings names the invalid kits that the checkout holds beside a
+	// invalidSiblings holds the invalid kits that the checkout has beside a
 	// subject that may still run.
-	invalidSiblings []string
+	invalidSiblings []verification.KitReceipt
 	// shared is the verifier that owns the claim state. A fork made for one
 	// subject routes every claim-state method to it; the owner's is nil.
 	shared *kitVerifier
@@ -267,13 +267,16 @@ func verifyKits(ctx context.Context, rpc kitRPC, root, taskID string, o kitVerif
 		return fmt.Errorf("attempt directory must be private")
 	}
 	var subjects []store.VerificationSubjectContract
-	invalidKits := false
+	invalidKits, listed := false, map[string]bool{}
 	for _, s := range v.snapshot.Selections {
 		mixed, err := kitSelectionAdmission(s, v.task.Repo)
 		if err != nil {
 			return err
 		}
 		invalidKits = invalidKits || mixed
+		for _, k := range s.Receipt.Kits {
+			listed[k.KitID] = listed[k.KitID] || k.Eligibility == "invalid"
+		}
 		subjects = append(subjects, s.Subjects...)
 	}
 	for _, ob := range v.snapshot.Obligations {
@@ -291,11 +294,14 @@ func verifyKits(ctx context.Context, rpc kitRPC, root, taskID string, o kitVerif
 	if len(refused) > 0 {
 		return kitCheckpointGuidanceWithConfig(output, v.order.ID, vc.ID, v.configPath, refused, causes)
 	}
-	if !invalidKits {
-		// The server receipt lists no invalid kit, so name the ones that only
-		// this checkout shows.
-		for _, defect := range v.invalidSiblings {
-			text, _ := v.redactor.Redact(defect)
+	for _, k := range v.invalidSiblings {
+		if listed[k.KitID] {
+			continue
+		}
+		// The server receipt does not list this kit as invalid, so the error
+		// below would not lead to it.
+		for _, reason := range k.Reasons {
+			text, _ := v.redactor.Redact(fmt.Sprintf("kit %s: %s: %s", k.KitID, reason.Path, reason.Message))
 			_, _ = fmt.Fprintf(output, "Invalid kit in this checkout: %s\n", text)
 		}
 	}
@@ -624,7 +630,7 @@ type kitSubjectResult struct {
 	err     error
 	failure bool
 	// invalidSiblings carries the fork's list back to the owner.
-	invalidSiblings []string
+	invalidSiblings []verification.KitReceipt
 }
 
 // runSubjects runs every subject on its own fork and returns, in subject
@@ -1108,10 +1114,10 @@ func (v *kitVerifier) finishContext(ctx context.Context) (context.Context, conte
 	}
 }
 
-// kitInvalidSiblings names the invalid kits of a local receipt. ok is false
+// kitInvalidSiblings returns the invalid kits of a local receipt. ok is false
 // unless they are all kits other than id and each is invalid only through its
 // own entry.
-func kitInvalidSiblings(r verification.SelectionReceipt, id string) (siblings []string, ok bool) {
+func kitInvalidSiblings(r verification.SelectionReceipt, id string) (siblings []verification.KitReceipt, ok bool) {
 	if len(r.Diagnostics) > 0 || r.Fallback != nil && r.Fallback.State == verification.FallbackInvalid || !r.OnlyInvalidEntries() {
 		return nil, false
 	}
@@ -1122,9 +1128,7 @@ func kitInvalidSiblings(r verification.SelectionReceipt, id string) (siblings []
 		if k.KitID == id {
 			return nil, false
 		}
-		for _, reason := range k.Reasons {
-			siblings = append(siblings, fmt.Sprintf("kit %s: %s: %s", k.KitID, reason.Path, reason.Message))
-		}
+		siblings = append(siblings, k)
 	}
 	return siblings, true
 }

@@ -68,6 +68,11 @@ func (t *IsolatedTree) target(e TreeEntry) (string, error) {
 			t.failure = err
 			return "", err
 		}
+		if len(raw) > maxKitLinkBytes {
+			// Many links can name one large blob. The refusal needs only its
+			// length, so do not keep the rest in memory for each of them.
+			raw = append([]byte(nil), raw[:maxKitLinkBytes+1]...)
+		}
 		t.targets[e.Path] = raw
 	}
 	if len(raw) > maxKitLinkBytes {

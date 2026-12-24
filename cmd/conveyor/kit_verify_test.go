@@ -2497,28 +2497,52 @@ func TestKitVerifyIsolatedEntries(t *testing.T) {
 	t.Run("local/stop", func(t *testing.T) {
 		kits := []string{kitisolation.Kit(kitisolation.GoodA, "kits/"+kitisolation.GoodA), shapes["field"].Kit, kitisolation.Kit(kitisolation.GoodB, "kits/"+kitisolation.GoodB)}
 		manifest := kitisolation.Manifest(kits...)
-		for name, bad := range map[string]string{
-			"root key":     manifest + "surprise: true\n",
-			"schema":       strings.Replace(manifest, "schema_version: 2", "schema_version: 3", 1),
-			"fallback":     manifest + "fallback:\n  description: Runs the fallback check.\n  argv: [./absent.sh]\n  cwd: .\n  timeout_seconds: 60\n",
-			"repeated kit": kitisolation.Manifest(kits[0], kits[0], kits[2]),
-			"missing kit":  kitisolation.Manifest(kits[1], kits[2]),
+		const invalid, differs = "kit manifest contains invalid entries", "kit content digest differs from server receipt"
+		for name, bad := range map[string][2]string{
+			"root key":     {manifest + "surprise: true\n", invalid},
+			"schema":       {strings.Replace(manifest, "schema_version: 2", "schema_version: 3", 1), invalid},
+			"fallback":     {manifest + "fallback:\n  description: Runs the fallback check.\n  argv: [./absent.sh]\n  cwd: .\n  timeout_seconds: 60\n", invalid},
+			"repeated kit": {kitisolation.Manifest(kits[0], kits[0], kits[2]), invalid},
+			"missing kit":  {kitisolation.Manifest(kits[1], kits[2]), differs},
 		} {
 			control := newIsolationRun(t, kitisolation.Files(manifest, kitisolation.Script, shapes["field"].Files...))
 			if err := control.verify(); err == nil || err.Error() != isolationMixedText || control.starts != 3 {
 				t.Fatalf("%s control: %v after %d starts", name, err, control.starts)
 			}
-			r := newIsolationRun(t, kitisolation.Files(bad, kitisolation.Script, shapes["field"].Files...))
-			// The frozen receipt is the clean one of the control, so only the
-			// check of the checkout can stop the run.
-			for i := range control.receipt.Kits {
-				control.receipt.Kits[i].Digest = strings.Repeat("c", 64)
+			r := newIsolationRun(t, kitisolation.Files(bad[0], kitisolation.Script, shapes["field"].Files...))
+			// The frozen receipt is a clean one with the real digests of this
+			// checkout, so only the check of its manifest can stop the run.
+			receipt := isolationClean(control.receipt)
+			for i, kit := range []string{kits[0], kits[2]} {
+				receipt.Kits[i].Digest = isolationUncheckedDigest(t, r.v.root, kitisolation.Shape{Kit: kit})
+				r.digests[receipt.Kits[i].KitID] = receipt.Kits[i].Digest
 			}
-			r.digests = map[string]string{kitisolation.GoodA: strings.Repeat("c", 64), kitisolation.GoodB: strings.Repeat("c", 64)}
-			r.freeze(isolationClean(control.receipt), r.subject(kitisolation.GoodA), r.subject(kitisolation.GoodB))
-			if err := r.verify(); err == nil || r.starts != 0 || len(r.ran()) != 0 {
-				t.Fatalf("%s: %v after %d starts, ran %v", name, err, r.starts, r.ran())
+			r.freeze(receipt, r.subject(kitisolation.GoodA), r.subject(kitisolation.GoodB))
+			if err := r.verify(); err == nil || err.Error() != bad[1] || r.starts != 0 || len(r.ran()) != 0 {
+				t.Fatalf("%s: %v after %d starts, ran %v, want %q", name, err, r.starts, r.ran(), bad[1])
 			}
+		}
+	})
+	t.Run("local/more than the receipt", func(t *testing.T) {
+		// The receipt lists one broken kit, and the checkout breaks another
+		// kit that no subject needs.
+		extra := strings.Replace(kitisolation.Kit("extra", "kits/extra"), "version: 1}", "version: 9}", 1)
+		manifest := kitisolation.Manifest(kitisolation.Kit(kitisolation.GoodA, "kits/"+kitisolation.GoodA), shapes["field"].Kit, extra, kitisolation.Kit(kitisolation.GoodB, "kits/"+kitisolation.GoodB))
+		r := newIsolationRun(t, kitisolation.Files(manifest, kitisolation.Script, append([]kitisolation.File{{Path: "kits/extra/check.sh", Mode: "100755", Body: kitisolation.Script}}, shapes["field"].Files...)...))
+		if kit := r.receipt.Kits[2]; kit.KitID != "extra" || kit.Eligibility != "ineligible" {
+			t.Fatalf("control: %+v", kit)
+		}
+		for p, text := range map[string]string{".git/info/exclude": "kits/extra/build.out\n", "kits/extra/build.out": "ignored output"} {
+			if err := os.WriteFile(filepath.Join(r.v.root, p), []byte(text), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		err := r.verify()
+		if err == nil || err.Error() != isolationMixedText || !slices.Equal(r.ran(), good) || !slices.Equal(r.attempts(), succeeded) {
+			t.Fatalf("%v ran %v attempts %v", err, r.ran(), r.attempts())
+		}
+		if out := r.output.String(); strings.Count(out, "Invalid kit in this checkout: ") != 1 || !strings.Contains(out, "Invalid kit in this checkout: kit extra: manifest.kits[2].path: kit kits/extra has uncommitted files") {
+			t.Fatalf("the kit that only the checkout breaks is not named alone:\n%s", out)
 		}
 	})
 	t.Run("local/read", func(t *testing.T) {
