@@ -366,6 +366,9 @@ func TestSubmissionDispositionsAtomicOnRefusalAndUpheldRequiresDisposition(t *te
 		SubmissionChangedPaths: func(context.Context, *config.Config, core.Task) ([]string, error) {
 			return []string{"a.go"}, nil
 		},
+		DiscoverDocumentationPolicy: func(_ context.Context, _, revision string) github.DocumentationPolicyDiscovery {
+			return github.DocumentationPolicyDiscovery{Revision: revision, State: "absent"}
+		},
 		ReviewDiffBetween: func(context.Context, string, string, string) (string, error) {
 			return "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -1 +1 @@\n-old\n+new\n", nil
 		},

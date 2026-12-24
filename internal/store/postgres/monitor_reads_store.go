@@ -22,6 +22,7 @@ func (s *Store) ListMonitorPullRequestEventsForTasks(ctx context.Context, taskID
 	if err != nil {
 		return nil, err
 	}
+	rows = pgBatchFailureRows(ctx, "ListMonitorPullRequestEventsForTasks", "events", rows)
 	defer rows.Close()
 	for rows.Next() {
 		var event db.Event
@@ -32,7 +33,10 @@ func (s *Store) ListMonitorPullRequestEventsForTasks(ctx context.Context, taskID
 		converted := eventFromDB(event)
 		result[converted.TaskID] = append(result[converted.TaskID], converted)
 	}
-	return result, rows.Err()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return result, nil
 }
 
 func (s *Store) ListLatestPullRequestEventsForTasks(ctx context.Context, taskIDs []string) (map[string]core.Event, error) {
@@ -47,6 +51,7 @@ func (s *Store) ListLatestPullRequestEventsForTasks(ctx context.Context, taskIDs
 	if err != nil {
 		return nil, err
 	}
+	rows = pgBatchFailureRows(ctx, "ListLatestPullRequestEventsForTasks", "events", rows)
 	defer rows.Close()
 	for rows.Next() {
 		var event db.Event
@@ -57,7 +62,10 @@ func (s *Store) ListLatestPullRequestEventsForTasks(ctx context.Context, taskIDs
 		converted := eventFromDB(event)
 		result[converted.TaskID] = converted
 	}
-	return result, rows.Err()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return result, nil
 }
 
 func (s *Store) MonitorOriginsForTasks(ctx context.Context, taskIDs []string) (map[string]monitor.ObservationRecord, error) {
@@ -74,6 +82,7 @@ func (s *Store) MonitorOriginsForTasks(ctx context.Context, taskIDs []string) (m
 	if err != nil {
 		return nil, err
 	}
+	rows = pgBatchFailureRows(ctx, "MonitorOriginsForTasks", "observations", rows)
 	defer rows.Close()
 	for rows.Next() {
 		record, err := scanObservation(rows, ws)
@@ -84,5 +93,8 @@ func (s *Store) MonitorOriginsForTasks(ctx context.Context, taskIDs []string) (m
 			result[record.TaskID] = record
 		}
 	}
-	return result, rows.Err()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return result, nil
 }

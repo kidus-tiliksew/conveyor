@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -637,4 +638,36 @@ func TestSingleStoreMapFinishedReadsIntegration(t *testing.T) {
 		}
 		return statement.Args[strings.Count(before, "?")], true
 	})
+}
+
+// A batch of review orders is refused whole: an order that is missing or
+// belongs to another task leaves none of the orders before it in the answer.
+func TestSingleStoreVerificationBatchRejectsLaterOrderIntegration(t *testing.T) {
+	seed := newBatchReadSeed(t, integrationStore(t))
+	refs := seed.reviewRefs()
+	got, err := seed.st.ReadVerificationReviews(seed.ctx, refs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[refs[0].OrderID].Order.TaskID != seed.first || got[refs[1].OrderID].Order.TaskID != seed.second {
+		t.Fatalf("own orders = %+v, want both", got)
+	}
+	for _, tc := range []struct {
+		name  string
+		later store.VerificationReviewRef
+		want  error
+	}{
+		{"missing", store.VerificationReviewRef{TaskID: seed.first, OrderID: batchReadMissing}, store.ErrNotFound},
+		{"foreign", store.VerificationReviewRef{TaskID: seed.first, OrderID: refs[1].OrderID}, store.ErrVerificationAccess},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := seed.st.ReadVerificationReviews(seed.ctx, []store.VerificationReviewRef{refs[0], tc.later})
+			if !errors.Is(err, tc.want) {
+				t.Errorf("error = %v, want %v", err, tc.want)
+			}
+			if got != nil {
+				t.Errorf("the refused batch returned a non-nil map of %d orders with error %v, want nil", len(got), err)
+			}
+		})
+	}
 }
