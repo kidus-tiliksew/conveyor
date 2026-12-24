@@ -1306,8 +1306,9 @@ that submitted it. Each call waits up to `timeout_seconds`, at most 600.
      non-fast-forward history resets all seats.
    - **Recovery:** use `conveyor task recover <task-id>`,
      `conveyor task redispatch <task-id>`, and `conveyor order ops <order-id>`
-     for parked/stuck tasks and order operations (`task plan-state`,
-     `task attach-plan`, and `order retire` also accept optional `--reason`).
+     for parked/stuck tasks and order operations (`task plan-state` and
+     `task attach-plan` require `--reason`, and `order retire` accepts an
+     optional `--reason`).
 6. When the result names `risk_work_order_id`, start a risk agent as
    [Start a risk agent](#start-a-risk-agent) describes. In every case, then
    return to

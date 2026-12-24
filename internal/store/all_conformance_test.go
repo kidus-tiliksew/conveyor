@@ -194,6 +194,22 @@ func TestMemoryConformance(t *testing.T) {
 				return storetest.ImplementerEvidenceRows{Staging: staging, Blobs: blobs, Links: links}
 			}, DrainFeedbackReportReadCopies: func() uint64 {
 				return store.DrainFeedbackReportReadCopiesForTest(st)
+			}, PlanActAtomicFault: func(_ *testing.T, ctx context.Context, request storetest.PlanActAtomicFaultRequest) storetest.PlanActAtomicFault {
+				armed, ran := store.PlanActAtomicFaultForTest(ctx, request.TaskID, request.Step == storetest.PlanActAtomicLifecycle, request.Selected, request.To)
+				return storetest.PlanActAtomicFault{Backend: st, Context: armed, Err: store.ErrPlanActAtomicForTest, Remove: func(*testing.T) {}, RequireRan: func(t *testing.T) {
+					t.Helper()
+					if runs, problem := ran(); runs != 1 || problem != "" {
+						t.Fatalf("the injected fault ran %d times, want 1; %s", runs, problem)
+					}
+				}}
+			}, PlanActAtomicRows: func(_ *testing.T, _ context.Context, taskID string) []storetest.PlanActAtomicRow {
+				var rows []storetest.PlanActAtomicRow
+				for _, record := range store.PlanActAtomicRowsForTest(st, taskID) {
+					rows = append(rows, storetest.PlanActAtomicRow(record))
+				}
+				return rows
+			}, SeedPlanActAtomicReplay: func(_ *testing.T, _ context.Context, replay storetest.PlanActAtomicReplay) {
+				store.SeedPlanActAtomicReplayForTest(st, workspace, replay.Policy, replay.PolicyResult, replay.Attach, replay.AttachResult)
 			}, LineageHTTP: func(*testing.T) http.Handler {
 				// The shared-token operator fixture (component-lineage).
 				server := httpapi.NewServer(st)

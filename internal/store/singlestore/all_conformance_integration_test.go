@@ -777,6 +777,12 @@ func TestSingleStoreConformanceIntegration(t *testing.T) {
 				closeFeedbackReport(t, ctx, st, reportID, at)
 			}, SeedFeedbackReportLink: func(t *testing.T, ctx context.Context, link store.FeedbackReportLink) {
 				seedFeedbackReportLink(t, ctx, st, link)
+			}, PlanActAtomicFault: func(t *testing.T, ctx context.Context, request storetest.PlanActAtomicFaultRequest) storetest.PlanActAtomicFault {
+				return planActAtomicFault(t, ctx, st, ws, request)
+			}, PlanActAtomicRows: func(t *testing.T, ctx context.Context, taskID string) []storetest.PlanActAtomicRow {
+				return planActAtomicRows(t, ctx, st, ws, taskID)
+			}, SeedPlanActAtomicReplay: func(t *testing.T, ctx context.Context, replay storetest.PlanActAtomicReplay) {
+				seedPlanActAtomicReplay(t, ctx, st, ws, replay)
 			}, LineageHTTP: func(*testing.T) http.Handler {
 				// The shared-token operator fixture (component-lineage).
 				server := httpapi.NewServer(st)
