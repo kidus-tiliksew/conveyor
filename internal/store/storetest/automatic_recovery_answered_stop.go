@@ -354,6 +354,20 @@ func answeredStopHistory(t *testing.T, x *answeredStop) {
 	if got := storedOrder(t, x.Fixture, machine); got.RetrySuppressed || !reflect.DeepEqual(got.Checkpoint, asked.Checkpoint) {
 		t.Fatalf("a recovery by the system stored %+v, want the open question %+v", got, asked.Checkpoint)
 	}
+	// Nor is a claim or a renewal, so this order's next stop stays held. The
+	// answered order's next stop recovers.
+	live := x.claim(t, machine, time.Minute, time.Hour)
+	live, err = RenewWorkerClaim(x.Context, x.Backend, machine.ID, live.ClaimantID, live.SessionID, 2*time.Minute)
+	requireOK(t, err)
+	lost := live.LeaseExpiresAt.Truncate(time.Microsecond).Add(time.Second)
+	tickTask(t, x.Fixture, machine.TaskID, lost)
+	if got := storedOrder(t, x.Fixture, machine); got.LastAttemptOutcome != core.WorkOrderOutcomeExpired || !got.NextAutomaticRecoveryAt.IsZero() || !reflect.DeepEqual(got.Checkpoint, asked.Checkpoint) {
+		t.Fatalf("the lost claim stored %+v, want the expired order held by its open question %+v", got, asked.Checkpoint)
+	}
+	x.requireHeld(t, machine, lost.Add(time.Minute))
+	x.requireActs(t, machine)
+	due := x.requireScheduledThenDue(t, order, renewed.LeaseExpiresAt.Truncate(time.Microsecond).Add(time.Second), time.Minute, answered, nil)
+	x.requireActs(t, order, answeredStopAct{kind: "work_order.redispatched", number: 1, next: answeredStopNext(due.Add(5 * time.Minute))})
 
 	// A plain or failed release starts a different stop without a question.
 	for _, outcome := range []string{core.WorkOrderOutcomeReleased, core.WorkOrderOutcomeChildFailure} {
