@@ -2,6 +2,7 @@ package core
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -290,6 +291,79 @@ func TestPixelClaimWebPFrame(t *testing.T) {
 	} {
 		requirePixelClaimCorrupt(t, name, content, 0)
 	}
+}
+
+// A lossy file that ends right after its frame header still states its size,
+// so the size decides between the two refusals. Neither reaches the decoder,
+// which would reserve memory for the missing part.
+func TestPixelClaimWebPShort(t *testing.T) {
+	requirePixelClaimAdmitted(t, "a complete lossy file", testimage.WebPFile(testimage.WebPLossy(1, 1)))
+	const container, chunkHeader, frameHeader = 12, 8, 10
+	for _, tc := range []struct {
+		name   string
+		before []byte
+	}{{"a plain file", nil}, {"a file with a canvas", testimage.WebPCanvas(1, 1, false)}} {
+		t.Run(tc.name, func(t *testing.T) {
+			short := func(width int) []byte {
+				return testimage.WebPFile(tc.before, testimage.WebPLossy(width, 4000))[:container+len(tc.before)+chunkHeader+frameHeader]
+			}
+			requirePixelClaimRefused(t, "a short file over the limit", short(6401), ArtifactImagePixels, "6401 x 4000 pixels", "25,600,000 pixels")
+			requirePixelClaimCorrupt(t, "a short file at the limit", short(6400), 0)
+			// One byte less and the size is not known.
+			unknown := short(6401)
+			requirePixelClaimCorrupt(t, "a file without its last size byte", unknown[:len(unknown)-1], 0)
+		})
+	}
+	// The decoder does not read a frame in a chunk of 2 GiB or more.
+	huge := testimage.WebPFile(testimage.WebPLossy(6401, 4000))
+	binary.LittleEndian.PutUint32(huge[4:], 1<<32-1)
+	binary.LittleEndian.PutUint32(huge[container+4:], 1<<31)
+	requirePixelClaimCorrupt(t, "a chunk of 2 GiB", huge, 0)
+}
+
+// Each file here ends right after the bytes from which its decoder can read
+// the size. calls is how often the same file at the limit reaches the full
+// decode, which then finds the missing pixels.
+func TestPixelClaimCutAfterSize(t *testing.T) {
+	claimed := func(t *testing.T, claim func(int) []byte, calls int) {
+		t.Helper()
+		requirePixelClaimRefused(t, "over the limit", claim(6401), ArtifactImagePixels, "6401 x 4000 pixels", "25,600,000 pixels")
+		requirePixelClaimCorrupt(t, "at the limit", claim(6400), calls)
+	}
+	for _, tc := range []struct {
+		name  string
+		claim func(width int) []byte
+		calls int
+	}{
+		{"PNG", func(width int) []byte { return testimage.PNGClaim(uint32(width), 4000, 8, 0, 0) }, 1},
+		{"PNG with a palette", func(width int) []byte { return testimage.PNGClaim(uint32(width), 4000, 8, 3, 0) }, 0},
+		{"JPEG", func(width int) []byte { return testimage.JPEGClaim(uint16(width), 4000, 3, false) }, 1},
+		{"GIF", func(width int) []byte { return testimage.GIFClaim(uint16(width), 4000)[:13] }, 1},
+		{"lossless WebP", func(width int) []byte {
+			return testimage.WebPLossless(testimage.WebPLosslessHeader(width, 4000).Put(0, 3))[:12+8+5]
+		}, 0},
+		{"WebP canvas", func(width int) []byte { return testimage.WebPFile(testimage.WebPCanvas(width, 4000, false)) }, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) { claimed(t, tc.claim, tc.calls) })
+	}
+	t.Run("GIF frames", func(t *testing.T) {
+		cut := func(last []byte) []byte {
+			return append(append(testimage.GIFClaim(4000, 4000), bytes.Repeat(testimage.GIFFrame(4000, 4000), 16)...), last[:10]...)
+		}
+		requirePixelClaimAdmitted(t, "at the limit", cut(testimage.GIFFrame(0, 0)))
+		requirePixelClaimRefused(t, "over the limit", cut(testimage.GIFFrame(1, 1)), ArtifactGIFFramePixels, "256,000,001 pixels")
+	})
+	// Without a JFIF marker, the decoder states a size only when it reaches the
+	// first scan. A file that ends before that proves no size.
+	t.Run("JPEG without a JFIF marker", func(t *testing.T) {
+		plain := func(width uint16) []byte {
+			claim := testimage.JPEGClaim(width, 4000, 3, false)
+			return append(claim[:2:2], claim[2+2+16:]...)
+		}
+		scan := []byte{0xff, 0xda, 0, 2}
+		requirePixelClaimRefused(t, "over the limit with a scan", append(plain(6401), scan...), ArtifactImagePixels, "6401 x 4000 pixels")
+		requirePixelClaimCorrupt(t, "over the limit without a scan", plain(6401), 0)
+	})
 }
 
 func TestPixelClaimWebPAlpha(t *testing.T) {

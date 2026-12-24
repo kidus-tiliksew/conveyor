@@ -163,12 +163,18 @@ func pixelClaimProvider(t *testing.T) (*inprocess.OpenAI, func() []pixelClaimReq
 }
 
 func TestPixelClaimTriage(t *testing.T) {
+	local := func(f *pixelClaimFixture) string { return f.task.ID }
 	for _, tc := range []struct {
-		name  string
-		owner func(*pixelClaimFixture) string
+		name        string
+		owner       func(*pixelClaimFixture) string
+		file, media string
+		content     []byte
+		size        string
 	}{
-		{"Local", func(f *pixelClaimFixture) string { return f.task.ID }},
-		{"Lineage", func(f *pixelClaimFixture) string { return f.sibling.ID }},
+		{"Local", local, "claim.png", "image/png", testimage.PNGClaim(8000, 8000, 8, 0, 0), "8000 x 8000"},
+		{"Lineage", func(f *pixelClaimFixture) string { return f.sibling.ID }, "claim.png", "image/png", testimage.PNGClaim(8000, 8000, 8, 0, 0), "8000 x 8000"},
+		// The file ends right after the size of its lossy frame.
+		{"ShortWebP", local, "claim.webp", "image/webp", testimage.WebPFile(testimage.WebPLossy(6401, 4000))[:30], "6401 x 4000"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			agent, requests := pixelClaimProvider(t)
@@ -178,7 +184,7 @@ func TestPixelClaimTriage(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			claim := f.stored(t, tc.owner(f), "claim.png", "image/png", testimage.PNGClaim(8000, 8000, 8, 0, 0))
+			claim := f.stored(t, tc.owner(f), tc.file, tc.media, tc.content)
 			if err := f.d.DispatchNow(f.ctx, f.task.ID); err != nil {
 				t.Fatal(err)
 			}
@@ -190,7 +196,7 @@ func TestPixelClaimTriage(t *testing.T) {
 			supplied := func(a core.Artifact) string {
 				return "Context artifact supplied as image input: " + artifactIdentity(a.Name, a.ContentType, int(a.SizeBytes), a.ID)
 			}
-			note := "\nImage " + claim.ID + " omitted: 8000 x 8000 pixels; limit 25600000; " + artifactUntrustedNote(claim) + "\n"
+			note := "\nImage " + claim.ID + " omitted: " + tc.size + " pixels; limit 25600000; " + artifactUntrustedNote(claim) + "\n"
 			for i, request := range sent {
 				if len(request.images) != 1 || !bytes.Equal(request.images[0], neighbor) {
 					t.Fatalf("request %d carries %d images, want only the valid neighbor", i+1, len(request.images))
@@ -198,7 +204,7 @@ func TestPixelClaimTriage(t *testing.T) {
 				if !strings.Contains(request.text, supplied(valid)) || strings.Contains(request.text, supplied(claim)) || strings.Count(request.text, note) != 1 {
 					t.Fatalf("request %d does not say that one image is supplied and the other one is left out:\n%s", i+1, request.text)
 				}
-				if !strings.Contains(request.text, "Exact task intent.") || !strings.Contains(request.text, "claim.png") {
+				if !strings.Contains(request.text, "Exact task intent.") || !strings.Contains(request.text, tc.file) {
 					t.Fatalf("request %d lost the task or the name of the image", i+1)
 				}
 			}

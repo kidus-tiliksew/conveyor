@@ -77,8 +77,9 @@ func webPClaimedSize(content []byte) (width, height int, err error) {
 				return 0, 0, errWebPFormat
 			}
 		case "VP8 ":
-			// The decoder reserves memory for the claimed size of the chunk.
-			if wantAlpha || !complete {
+			// The decoder refuses a chunk of 2 GiB or more before it reads the
+			// frame, so such a chunk states no size.
+			if wantAlpha || int32(size) < 0 {
 				return 0, 0, errWebPFormat
 			}
 			frame := vp8.NewDecoder()
@@ -90,7 +91,16 @@ func webPClaimedSize(content []byte) (width, height int, err error) {
 			if !header.KeyFrame {
 				return 0, 0, errWebPFormat
 			}
-			return header.Width, header.Height, checkArtifactPixels(ArtifactImagePixels, header.Width, header.Height, maxArtifactImagePixels)
+			if err := checkArtifactPixels(ArtifactImagePixels, header.Width, header.Height, maxArtifactImagePixels); err != nil {
+				return 0, 0, err
+			}
+			// The decoder reserves memory for the claimed size of the chunk, so a
+			// short file must not reach it. This comes after the size check, so
+			// that a short file over the limit is refused with its numbers.
+			if !complete {
+				return 0, 0, errWebPFormat
+			}
+			return header.Width, header.Height, nil
 		case "VP8L":
 			if wantAlpha || seenAlpha {
 				return 0, 0, errWebPFormat
