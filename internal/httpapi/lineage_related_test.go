@@ -512,6 +512,8 @@ func newRelatedPopulated(t *testing.T, spare int) relatedPopulated {
 	// Neither this link nor the submitted range above forms a group
 	// (component-lineage invariant 45).
 	f.event("task-root", "system_design.consulted", map[string]any{"document_id": "design-a", "version": 2, "delivery_task_id": "task-root"})
+	// A merge judgment link is walked and forms no group either.
+	f.event(relatedLedger, "system_design.merge_judged", map[string]any{"document_id": "design-a", "version": 2, "delivery_task_id": "task-root"})
 	return f
 }
 
@@ -529,6 +531,21 @@ func TestLineageRelatedRelations(t *testing.T) {
 			}
 		}
 	}
+	// The link is there to be grouped: a walk of the backing store returns it.
+	t.Run("a walk returns the merge judgment link", func(t *testing.T) {
+		request := httptest.NewRequest(http.MethodGet, "/v1/lineage/task/task-root?workspace_id=demo&direction=out&kind=merge_judged", nil)
+		server := NewServer(f.store)
+		server.Workspace = "demo"
+		response := httptest.NewRecorder()
+		server.Handler().ServeHTTP(response, authenticatedMemoryRead(server, request))
+		var graph core.LineageTraversal
+		if err := json.Unmarshal(response.Body.Bytes(), &graph); err != nil || response.Code != http.StatusOK {
+			t.Fatalf("walk status=%d err=%v body=%s", response.Code, err, response.Body.String())
+		}
+		if len(graph.Links) != 1 || graph.Links[0].Kind != "merge_judged" || graph.Links[0].SrcID != "task-root" || graph.Links[0].DstType != core.LineageSystemDesignVersion || graph.Links[0].DstID != core.SystemDesignVersionLineageID("design-a", 2) {
+			t.Fatalf("walked links=%+v, want the one merge judgment link", graph.Links)
+		}
+	})
 	t.Run("task", func(t *testing.T) {
 		read(t, "task/task-root/related",
 			"depends_on 1", "  task:task-dep is merged",

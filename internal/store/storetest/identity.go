@@ -18,6 +18,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
+	"github.com/kidus-tiliksew/conveyor/internal/taskops"
 )
 
 func requireOK(t *testing.T, err error) {
@@ -2207,4 +2208,980 @@ func RunFreshDeploymentBootstrap(t *testing.T, fresh FreshDeployment) {
 			t.Fatalf("deactivation removed the operator binding: %+v", members)
 		}
 	})
+}
+
+// accountCase is one fresh deployment for the account status cases, with a
+// second workspace. It reads everything that belongs to an account around each
+// act.
+type accountCase struct {
+	*oauthCase
+	second     string
+	production bool
+}
+
+func newAccountCase(t *testing.T, factory Factory) *accountCase {
+	t.Helper()
+	c := &accountCase{oauthCase: newOAuthCase(t, factory), production: factory.ProductionCapable}
+	x := c.x
+	if x.DeploymentEvents == nil || x.ReactivateUser == nil || x.RevocationSnapshot == nil || x.WorkspaceEvents == nil || x.AccountTokenRows == nil {
+		t.Fatal("conformance fixture must provide DeploymentEvents, ReactivateUser, RevocationSnapshot, WorkspaceEvents, and AccountTokenRows for the account status cases")
+	}
+	if factory.ProductionCapable && x.AwaitIdentityWait == nil {
+		t.Fatal("a database fixture must provide AwaitIdentityWait for the account status cases")
+	}
+	c.second = newForeignWorkspace(t, x, "account")
+	return c
+}
+
+// accountActCase is one of the two acts, with what it leaves.
+type accountActCase struct {
+	name, status, kind string
+	run                func(store.Backend, context.Context, string) (store.AccountStatusResult, error)
+}
+
+var (
+	deactivateAct = accountActCase{"deactivate", "deactivated", "identity.account_deactivated", store.Backend.DeactivateAccount}
+	reactivateAct = accountActCase{"reactivate", "active", "identity.account_reactivated", store.Backend.ReactivateAccount}
+)
+
+func accountResult(status string, others int, named ...string) store.AccountStatusResult {
+	if named == nil {
+		named = []string{}
+	}
+	return store.AccountStatusResult{Status: status, WorkspacesWithoutActiveOperator: named, OtherWorkspacesWithoutActiveOperator: others}
+}
+
+// accountState is every stored thing that an account status act could change.
+type accountState struct {
+	revocationState
+	tokens []string
+	oauth  []OAuthStoredRow
+	tasks  []string
+}
+
+func (c *accountCase) snapshot(t *testing.T, user core.IdentityUser, tasks ...string) accountState {
+	t.Helper()
+	state := accountState{
+		revocationState: revocationCase{x: c.x, st: c.st, ctx: c.ctx, owner: c.owner, second: c.second}.state(t, user.Email),
+		oauth:           c.hooks.rows(t, c.ctx),
+	}
+	if user.ID != "" {
+		state.tokens = c.x.AccountTokenRows(t, c.ctx, user.ID)
+	}
+	for _, id := range tasks {
+		task, err := c.st.GetTask(c.ctx, id)
+		requireOK(t, err)
+		events, err := c.st.ListEvents(c.ctx, id)
+		requireOK(t, err)
+		state.tasks = append(state.tasks, oauthJSONText(t, task), oauthJSONText(t, events))
+	}
+	return state
+}
+
+// requireSameCredentials compares the stored credentials and tasks, and names
+// only which kind differs, because a row holds a digest.
+func requireSameCredentials(t *testing.T, what string, before, after accountState) {
+	t.Helper()
+	if !slices.Equal(before.tokens, after.tokens) {
+		t.Fatalf("%s: stored access tokens differ, %d before and %d after", what, len(before.tokens), len(after.tokens))
+	}
+	if !reflect.DeepEqual(before.oauth, after.oauth) {
+		t.Fatalf("%s: stored OAuth rows differ, %d before and %d after", what, len(before.oauth), len(after.oauth))
+	}
+	if !slices.Equal(before.tasks, after.tasks) {
+		t.Fatalf("%s: a task or its events differ", what)
+	}
+}
+
+func requireSameAccount(t *testing.T, what string, before, after accountState) {
+	t.Helper()
+	requireSameState(t, what, before.revocationState, after.revocationState)
+	requireSameCredentials(t, what, before, after)
+}
+
+// requireStatusOnly requires exactly one new event, which names the act, the
+// actor and the account and holds no other key, and then that the stored
+// status is the only other change.
+func (c *accountCase) requireStatusOnly(t *testing.T, act accountActCase, actor core.Actor, user core.IdentityUser, before, after accountState) {
+	t.Helper()
+	added := requireAppended(t, act.name+" deployment ledger", before.deployment, after.deployment)
+	if len(added) != 1 {
+		t.Fatalf("%s recorded %d deployment events, want 1", act.name, len(added))
+	}
+	if added[0].Kind != act.kind || added[0].ActorID != actor.ID || added[0].ActorRole != actor.Role {
+		t.Fatalf("%s event kind=%s actor=%s role=%s, want %s by %+v", act.name, added[0].Kind, added[0].ActorID, added[0].ActorRole, act.kind, actor)
+	}
+	if payload := eventPayload(t, added[0]); !reflect.DeepEqual(payload, map[string]any{"user_id": user.ID, "email": user.Email}) {
+		t.Fatalf("%s event payload has %d keys or other values than the account's ID and email", act.name, len(payload))
+	}
+	was := map[string]string{"deactivated": "active", "active": "deactivated"}[act.status]
+	want, changed := slices.Clone(before.rows), 0
+	for i, row := range want {
+		if row.Table == RevocationUsers && row.Value == was && strings.Count(row.Record, `"`+was+`"`) == 1 {
+			want[i].Value = act.status
+			want[i].Record = strings.Replace(row.Record, `"`+was+`"`, `"`+act.status+`"`, 1)
+			changed++
+		}
+	}
+	if changed != 1 {
+		t.Fatalf("%s: %d stored accounts were %s before the act, want 1", act.name, changed, was)
+	}
+	requireSameRows(t, act.name, want, after.rows)
+	for workspace := range before.workspace {
+		if extra := requireAppended(t, act.name+" ledger of "+workspace, before.workspace[workspace], after.workspace[workspace]); len(extra) != 0 {
+			t.Fatalf("%s recorded %d events in %s, first %s", act.name, len(extra), workspace, extra[0].Kind)
+		}
+	}
+	requireSameCredentials(t, act.name, before, after)
+}
+
+func (c *accountCase) ownerActor() core.Actor {
+	return core.Actor{ID: "user:" + c.owner.ID, Role: core.ActorUser}
+}
+
+func (c *accountCase) act(t *testing.T, act accountActCase, ctx context.Context, email string, want store.AccountStatusResult) {
+	t.Helper()
+	got, err := act.run(c.st, ctx, email)
+	if err != nil {
+		t.Fatalf("%s: %v", act.name, err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("%s answered %+v, want %+v", act.name, got, want)
+	}
+}
+
+// grantIn gives the account of email a role as the owner.
+func (c *accountCase) grantIn(t *testing.T, email, workspace string, role core.WorkspaceRole) core.MembershipGrant {
+	t.Helper()
+	granted, err := c.st.GrantWorkspaceRole(c.ctx, email, workspace, role)
+	requireOK(t, err)
+	return granted
+}
+
+// session signs email in through a fresh link.
+func (c *accountCase) session(t *testing.T, email string) core.DashboardSession {
+	t.Helper()
+	link, err := c.st.IssueSignInLink(systemContext(c.x.Context), email)
+	requireOK(t, err)
+	session, _, err := c.st.RedeemSignInLink(c.x.Context, link.Value)
+	requireOK(t, err)
+	return session
+}
+
+// runAccountDeactivation covers the two acts that turn an account off and on.
+// case: AC-1.6
+func runAccountDeactivation(t *testing.T, factory Factory) {
+	for _, test := range []struct {
+		name string
+		run  func(*testing.T, *accountCase)
+	}{
+		{"Preserve", accountPreserve},
+		{"Credentials", accountCredentials},
+		{"Repeat", accountRepeat},
+		{"Unknown", accountUnknown},
+		{"Normalized", accountNormalized},
+		{"Ledger", accountLedger},
+		{"AuditFailure", accountAuditFailure},
+		{"Protected", accountProtected},
+		{"Refused", accountRefused},
+		{"Operators", accountOperators},
+		{"Archived", accountArchived},
+		{"Rebuild", accountRebuild},
+	} {
+		t.Run(test.name, func(t *testing.T) { test.run(t, newAccountCase(t, factory)) })
+	}
+	t.Run("Concurrent", func(t *testing.T) { accountConcurrent(t, factory) })
+}
+
+// accountPreserve proves that neither act touches a role, a pending
+// invitation, a sign-in link, or a task assignment.
+func accountPreserve(t *testing.T, c *accountCase) {
+	user := c.user(t, "account-preserve@example.test")
+	third := newForeignWorkspace(t, c.x, "account-third")
+	c.grantIn(t, user.Email, c.x.Workspace, core.WorkspaceRoleContributor)
+	c.grantIn(t, user.Email, third, core.WorkspaceRoleOperator)
+	// An invitation of an existing account stays pending only when the account
+	// was off at the grant.
+	deactivateUser(t, c.x, c.ctx, user.ID)
+	if granted := c.grantIn(t, user.Email, c.second, core.WorkspaceRoleMaintainer); !granted.Invitation {
+		t.Fatal("a grant to a deactivated account made no invitation")
+	}
+	c.x.ReactivateUser(t, c.ctx, user.ID)
+	link, err := c.st.IssueSignInLink(systemContext(c.x.Context), user.Email)
+	requireOK(t, err)
+	task := createTask(t, c.st, c.ctx, c.x.Workspace, core.TaskQueued, core.StageImplement)
+	if _, err := taskops.New(c.st).SetAssignee(c.ctx, task, user.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	before := c.snapshot(t, user, task)
+	if roles := before.roles(RevocationBindings); !maps.Equal(roles, map[string]core.WorkspaceRole{c.x.Workspace: core.WorkspaceRoleContributor, third: core.WorkspaceRoleOperator}) {
+		t.Fatalf("roles before the acts=%v", roles)
+	}
+	if invited := before.roles(RevocationInvitations); !maps.Equal(invited, map[string]core.WorkspaceRole{c.second: core.WorkspaceRoleMaintainer}) || len(before.table(RevocationLinks)) != 1 {
+		t.Fatalf("invitations=%v links=%d before the acts", invited, len(before.table(RevocationLinks)))
+	}
+	if stored, err := c.st.GetTask(c.ctx, task); err != nil || stored.Assignee == nil || stored.Assignee.UserID != user.ID {
+		t.Fatalf("the task is not assigned to the account before the acts: err=%v", err)
+	}
+
+	// The owner has no role in the third workspace, so it is only counted.
+	c.act(t, deactivateAct, c.ctx, user.Email, accountResult("deactivated", 1))
+	off := c.snapshot(t, user, task)
+	c.requireStatusOnly(t, deactivateAct, c.ownerActor(), user, before, off)
+	c.act(t, reactivateAct, c.ctx, user.Email, accountResult("active", 0))
+	on := c.snapshot(t, user, task)
+	c.requireStatusOnly(t, reactivateAct, c.ownerActor(), user, off, on)
+	requireSameRows(t, "both acts together", before.rows, on.rows)
+
+	// The kept link still opens a session for the same account.
+	if session, redeemed, err := c.st.RedeemSignInLink(c.x.Context, link.Value); err != nil || redeemed.ID != user.ID || session.Value == "" {
+		t.Fatalf("the kept link opened a session for %q: %v", redeemed.ID, err)
+	}
+}
+
+// accountCredentials proves that each kind of credential works before the
+// account is turned off, is refused while it is off without being used up, and
+// works again with the same value.
+func accountCredentials(t *testing.T, c *accountCase) {
+	const password = "account status password"
+	user := c.user(t, "account-credentials@example.test")
+	c.grantIn(t, user.Email, c.x.Workspace, core.WorkspaceRoleExecutor)
+	pat, err := c.st.IssueOwnPersonalAccessToken(userContext(c.x.Context, user.ID), user.ID, "kept")
+	requireOK(t, err)
+	ended, err := c.st.IssueOwnPersonalAccessToken(userContext(c.x.Context, user.ID), user.ID, "ended")
+	requireOK(t, err)
+	_, err = c.st.RevokeOwnPersonalAccessToken(userContext(c.x.Context, user.ID), user.ID, ended.ID)
+	requireOK(t, err)
+	session := c.session(t, user.Email)
+	endedSession := c.session(t, user.Email)
+	requireOK(t, c.st.RevokeDashboardSession(c.x.Context, user.ID, endedSession.ID))
+	requireOK(t, c.st.SetOwnPassword(c.x.Context, user.ID, session.ID, "", password))
+	client := c.client(t, "Account Client")
+	pair := c.grant(t, user.ID, client.ID, client.Name)
+
+	// uses tries every credential. A sign-in opens a session and a refresh
+	// rotates its token, so those run only when rotate is set.
+	uses := func(t *testing.T, works, rotate bool) {
+		t.Helper()
+		check := func(name string, err error, refusals ...error) {
+			t.Helper()
+			if works && err != nil {
+				t.Fatalf("%s failed: %v", name, err)
+			}
+			if !works && !slices.ContainsFunc(refusals, func(want error) bool { return errors.Is(err, want) }) {
+				t.Fatalf("%s of a deactivated account: err=%v, want a refusal", name, err)
+			}
+		}
+		_, err := c.st.VerifyCredential(c.x.Context, pat.Value)
+		check("access token", err, core.ErrInvalidCredential)
+		_, err = c.st.VerifyPersonalAccessToken(c.x.Context, pat.Value)
+		check("personal access token", err, core.ErrInvalidCredential)
+		_, err = c.st.VerifyDashboardSession(c.x.Context, session.Value)
+		check("session", err, core.ErrInvalidCredential)
+		_, err = c.st.VerifyOAuthAccessToken(c.x.Context, pair.AccessToken)
+		check("OAuth access token", err, core.ErrInvalidCredential)
+		_, err = c.st.GetCallerIdentity(store.WithWorkspaceRoleMemo(c.x.Context), user.ID, c.x.Workspace)
+		check("caller identity", err, store.ErrNotFound)
+		if !works || rotate {
+			_, _, err = c.st.SignInWithPassword(c.x.Context, user.Email, password)
+			check("password", err, core.ErrInvalidCredential)
+			_, err = c.refresh(c.x.Context, pair)
+			check("OAuth refresh token", err, store.ErrOAuthTokenInvalid)
+		}
+		// A credential that its person ended stays ended in every state.
+		if _, err := c.st.VerifyCredential(c.x.Context, ended.Value); !errors.Is(err, core.ErrInvalidCredential) {
+			t.Fatalf("the revoked access token: err=%v", err)
+		}
+		if _, err := c.st.VerifyDashboardSession(c.x.Context, endedSession.Value); !errors.Is(err, core.ErrInvalidCredential) {
+			t.Fatalf("the revoked session: err=%v", err)
+		}
+		// The role itself stays stored, whatever the account's status.
+		if allowed, err := c.st.AuthorizeWorkspace(store.WithWorkspaceRoleMemo(c.x.Context), user.ID, c.x.Workspace, core.CapabilityClaimWork); err != nil || !allowed {
+			t.Fatalf("stored role allows=%v err=%v", allowed, err)
+		}
+	}
+	uses(t, true, false)
+	before := c.snapshot(t, user)
+	if len(before.tokens) != 2 || len(before.table(RevocationSessions)) != 2 || len(before.oauth) == 0 {
+		t.Fatalf("stored tokens=%d sessions=%d OAuth rows=%d before the acts", len(before.tokens), len(before.table(RevocationSessions)), len(before.oauth))
+	}
+	c.act(t, deactivateAct, c.ctx, user.Email, accountResult("deactivated", 0))
+	off := c.snapshot(t, user)
+	c.requireStatusOnly(t, deactivateAct, c.ownerActor(), user, before, off)
+	uses(t, false, false)
+	requireSameAccount(t, "refused uses", off, c.snapshot(t, user))
+	c.act(t, reactivateAct, c.ctx, user.Email, accountResult("active", 0))
+	c.requireStatusOnly(t, reactivateAct, c.ownerActor(), user, off, c.snapshot(t, user))
+	uses(t, true, true)
+	if rotated := c.snapshot(t, user); reflect.DeepEqual(rotated.oauth, before.oauth) || len(rotated.table(RevocationSessions)) != 3 {
+		t.Fatalf("the uses after the reactivation left %d sessions or the same OAuth rows, so a snapshot sees no use", len(rotated.table(RevocationSessions)))
+	}
+}
+
+// accountRepeat proves that a repeat answers the same and changes nothing.
+func accountRepeat(t *testing.T, c *accountCase) {
+	user := c.user(t, "account-repeat@example.test")
+	c.grantIn(t, c.owner.Email, c.second, core.WorkspaceRoleViewer)
+	c.grantIn(t, user.Email, c.second, core.WorkspaceRoleOperator)
+	// The account is active, so its reactivation is already a repeat.
+	before := c.snapshot(t, user)
+	c.act(t, reactivateAct, c.ctx, user.Email, accountResult("active", 0))
+	requireSameAccount(t, "reactivating an active account", before, c.snapshot(t, user))
+	for _, step := range []struct {
+		act  accountActCase
+		want store.AccountStatusResult
+	}{{deactivateAct, accountResult("deactivated", 0, c.second)}, {reactivateAct, accountResult("active", 0)}} {
+		before := c.snapshot(t, user)
+		c.act(t, step.act, c.ctx, user.Email, step.want)
+		first := c.snapshot(t, user)
+		c.requireStatusOnly(t, step.act, c.ownerActor(), user, before, first)
+		for range 2 {
+			c.act(t, step.act, c.ctx, user.Email, step.want)
+			requireSameAccount(t, "repeat of "+step.act.name, first, c.snapshot(t, user))
+		}
+	}
+}
+
+func accountUnknown(t *testing.T, c *accountCase) {
+	known := c.user(t, "account-known@example.test")
+	invited := "account-invited@example.test"
+	c.grantIn(t, invited, c.second, core.WorkspaceRoleViewer)
+	for _, act := range []accountActCase{deactivateAct, reactivateAct} {
+		// An address that only holds an invitation has no account either.
+		for _, email := range []string{"account-unknown@example.test", invited} {
+			before := c.snapshot(t, core.IdentityUser{Email: email})
+			got, err := act.run(c.st, c.ctx, email)
+			if !errors.Is(err, store.ErrNotFound) || !reflect.DeepEqual(got, store.AccountStatusResult{}) {
+				t.Fatalf("%s of %s answered %+v, %v, want not found", act.name, email, got, err)
+			}
+			requireSameAccount(t, act.name+" of no account", before, c.snapshot(t, core.IdentityUser{Email: email}))
+		}
+		before := c.snapshot(t, known)
+		c.act(t, act, c.ctx, known.Email, accountResult(act.status, 0))
+		c.requireStatusOnly(t, act, c.ownerActor(), known, before, c.snapshot(t, known))
+	}
+}
+
+func accountNormalized(t *testing.T, c *accountCase) {
+	user := c.user(t, "account-normal@example.test")
+	for _, act := range []accountActCase{deactivateAct, reactivateAct} {
+		before := c.snapshot(t, user)
+		for _, invalid := range []string{"", "account-normal", "Normal <account-normal@example.test>"} {
+			if got, err := act.run(c.st, c.ctx, invalid); err == nil || errors.Is(err, store.ErrNotFound) || !reflect.DeepEqual(got, store.AccountStatusResult{}) {
+				t.Fatalf("%s of %q answered %+v, %v, want an address error", act.name, invalid, got, err)
+			}
+		}
+		requireSameAccount(t, act.name+" of an invalid address", before, c.snapshot(t, user))
+		c.act(t, act, c.ctx, "  Account-NORMAL@Example.Test\t", accountResult(act.status, 0))
+		c.requireStatusOnly(t, act, c.ownerActor(), user, before, c.snapshot(t, user))
+	}
+}
+
+// accountLedger proves who each event names: the administrator, or the host
+// command when a person runs it on the server.
+func accountLedger(t *testing.T, c *accountCase) {
+	user := c.user(t, "account-ledger@example.test")
+	host := store.WithActor(c.x.Context, store.HostAccountActor())
+	for _, step := range []struct {
+		act   accountActCase
+		ctx   context.Context
+		actor core.Actor
+	}{
+		{deactivateAct, c.ctx, c.ownerActor()},
+		{reactivateAct, c.ctx, c.ownerActor()},
+		{deactivateAct, c.ctx, c.ownerActor()},
+		{reactivateAct, host, core.Actor{ID: "conveyor-cli", Role: core.ActorSystem}},
+	} {
+		before := c.snapshot(t, user)
+		c.act(t, step.act, step.ctx, user.Email, accountResult(step.act.status, 0))
+		c.requireStatusOnly(t, step.act, step.actor, user, before, c.snapshot(t, user))
+	}
+	if events := c.x.DeploymentEvents(t, c.ctx, "identity.account_"); len(events) != 4 {
+		t.Fatalf("the ledger holds %d account status events, want 4", len(events))
+	}
+}
+
+// accountAuditFailure proves that an act whose event cannot be recorded leaves
+// the account as it was.
+func accountAuditFailure(t *testing.T, c *accountCase) {
+	user := c.user(t, "account-audit@example.test")
+	c.grantIn(t, user.Email, c.second, core.WorkspaceRoleOperator)
+	broken := errors.New("the event cannot be recorded")
+	for _, act := range []accountActCase{deactivateAct, reactivateAct} {
+		before := c.snapshot(t, user)
+		reached := 0
+		failing := store.WithIdentityTestHook(c.ctx, func(stage string) error {
+			if stage != store.IdentityHookAccountStatusAudit {
+				return nil
+			}
+			reached++
+			return broken
+		})
+		if got, err := act.run(c.st, failing, user.Email); !errors.Is(err, broken) || !reflect.DeepEqual(got, store.AccountStatusResult{}) {
+			t.Fatalf("%s without its event answered %+v, %v", act.name, got, err)
+		}
+		if reached != 1 {
+			t.Fatalf("%s reached the audit step %d times, want 1", act.name, reached)
+		}
+		requireSameAccount(t, act.name+" without its event", before, c.snapshot(t, user))
+		// The same account and act succeed once the event can be recorded.
+		others := 0
+		if act.status == "deactivated" {
+			others = 1
+		}
+		c.act(t, act, c.ctx, user.Email, accountResult(act.status, others))
+		c.requireStatusOnly(t, act, c.ownerActor(), user, before, c.snapshot(t, user))
+	}
+}
+
+// accountProtected proves that the administrator's own account cannot be
+// turned off, also after the deployment token itself is revoked.
+func accountProtected(t *testing.T, c *accountCase) {
+	other := c.user(t, "account-other@example.test")
+	refused := func(t *testing.T, marker string) {
+		t.Helper()
+		before := c.snapshot(t, c.owner)
+		if got, err := deactivateAct.run(c.st, c.ctx, c.owner.Email); !errors.Is(err, store.ErrInstanceAdministratorProtected) || !reflect.DeepEqual(got, store.AccountStatusResult{}) {
+			t.Fatalf("%s marker: own deactivation answered %+v, %v", marker, got, err)
+		}
+		c.act(t, reactivateAct, c.ctx, c.owner.Email, accountResult("active", 0))
+		requireSameAccount(t, marker+" marker", before, c.snapshot(t, c.owner))
+		if admin, err := c.st.AuthorizeInstanceAdministration(c.ctx, c.owner.ID); err != nil || !admin {
+			t.Fatalf("%s marker: owner administers=%v err=%v", marker, admin, err)
+		}
+		for _, act := range []accountActCase{deactivateAct, reactivateAct} {
+			c.act(t, act, c.ctx, other.Email, accountResult(act.status, 0))
+		}
+	}
+	refused(t, "live")
+	tokens, err := c.st.ListOwnPersonalAccessTokens(c.ctx, c.owner.ID)
+	requireOK(t, err)
+	revoked := 0
+	for _, token := range tokens {
+		if token.DeploymentCredential {
+			_, err := c.st.RevokeOwnPersonalAccessToken(c.ctx, c.owner.ID, token.ID)
+			requireOK(t, err)
+			revoked++
+		}
+	}
+	if revoked != 1 {
+		t.Fatalf("revoked %d deployment tokens, want 1", revoked)
+	}
+	refused(t, "revoked")
+}
+
+// accountRefused proves the store's own authority check. A caller without the
+// authority gets one answer, whether the address has an account or not.
+func accountRefused(t *testing.T, c *accountCase) {
+	operator := memberWith(t, c.st, c.ctx, "account-operator@example.test", c.x.Workspace, core.WorkspaceRoleOperator)
+	target := c.user(t, "account-target@example.test")
+	ownerCredential, _ := store.CredentialFromContext(c.ctx)
+	withKind := ownerCredential
+	withKind.Kind = "agent"
+	host := store.HostAccountActor()
+	owner := store.Actor{ID: store.UserActorID(c.owner.ID), Role: core.ActorUser}
+	bare := t.Context()
+	callers := []struct {
+		name string
+		ctx  context.Context
+		acts []accountActCase
+	}{
+		{"an operator", userContext(bare, operator.ID), []accountActCase{deactivateAct, reactivateAct}},
+		{"the owner's name with an operator's credential", store.WithActor(userContext(bare, operator.ID), owner), []accountActCase{deactivateAct, reactivateAct}},
+		{"an operator's name with the owner's credential", store.WithActor(store.WithCredential(bare, ownerCredential), store.Actor{ID: store.UserActorID(operator.ID), Role: core.ActorUser}), []accountActCase{deactivateAct, reactivateAct}},
+		{"the owner without a credential", store.WithActor(bare, owner), []accountActCase{deactivateAct, reactivateAct}},
+		{"a credential of another kind", store.WithActor(store.WithCredential(bare, withKind), owner), []accountActCase{deactivateAct, reactivateAct}},
+		{"the system", store.WithActor(bare, store.SystemActor()), []accountActCase{deactivateAct, reactivateAct}},
+		{"the host with a credential", store.WithActor(store.WithCredential(bare, ownerCredential), host), []accountActCase{deactivateAct, reactivateAct}},
+		{"the host", store.WithActor(bare, host), []accountActCase{deactivateAct}},
+	}
+	before := c.snapshot(t, target)
+	for _, caller := range callers {
+		for _, act := range caller.acts {
+			for _, email := range []string{target.Email, c.owner.Email, "account-nobody@example.test"} {
+				got, err := act.run(c.st, caller.ctx, email)
+				if !errors.Is(err, store.ErrInstanceAdministrationRequired) || errors.Is(err, store.ErrNotFound) || !reflect.DeepEqual(got, store.AccountStatusResult{}) {
+					t.Fatalf("%s by %s for %s answered %+v, %v", act.name, caller.name, email, got, err)
+				}
+			}
+		}
+	}
+	for _, act := range []accountActCase{deactivateAct, reactivateAct} {
+		if _, err := act.run(c.st, bare, target.Email); !errors.Is(err, store.ErrMissingActor) {
+			t.Fatalf("%s without an actor: %v", act.name, err)
+		}
+	}
+	requireSameAccount(t, "refused callers", before, c.snapshot(t, target))
+	c.act(t, deactivateAct, c.ctx, target.Email, accountResult("deactivated", 0))
+	c.requireStatusOnly(t, deactivateAct, c.ownerActor(), target, before, c.snapshot(t, target))
+
+	// A deactivated owner administers nothing, and no operator takes the
+	// owner's place. The host command brings the owner back.
+	deactivateUser(t, c.x, c.ctx, c.owner.ID)
+	off := c.snapshot(t, c.owner)
+	for _, ctx := range []context.Context{c.ctx, userContext(bare, operator.ID)} {
+		for _, email := range []string{c.owner.Email, target.Email, "account-nobody@example.test"} {
+			if _, err := reactivateAct.run(c.st, ctx, email); !errors.Is(err, store.ErrInstanceAdministrationRequired) {
+				t.Fatalf("reactivation of %s without an active administrator: %v", email, err)
+			}
+		}
+	}
+	requireSameAccount(t, "no active administrator", off, c.snapshot(t, c.owner))
+	c.act(t, reactivateAct, store.WithActor(bare, host), c.owner.Email, accountResult("active", 0))
+	c.requireStatusOnly(t, reactivateAct, host, c.owner, off, c.snapshot(t, c.owner))
+	c.act(t, reactivateAct, c.ctx, target.Email, accountResult("active", 0))
+}
+
+// accountOperators proves which workspaces a deactivation reports. A workspace
+// where the administrator has a role is named, and any other is only counted.
+func accountOperators(t *testing.T, c *accountCase) {
+	target := c.user(t, "account-sole@example.test")
+	peer := c.user(t, "account-peer@example.test")
+	absent := c.user(t, "account-absent@example.test")
+	workspace := map[string]string{}
+	for _, name := range []string{"z-sole", "a-sole", "m-active-peer", "k-inactive-peer", "unrelated", "viewer-only", "hidden-b", "hidden-a", "hidden-active-peer"} {
+		workspace[name] = newForeignWorkspace(t, c.x, "account-"+name)
+		if !strings.HasPrefix(name, "hidden") {
+			c.grantIn(t, c.owner.Email, workspace[name], core.WorkspaceRoleViewer)
+		}
+	}
+	for _, name := range []string{"z-sole", "a-sole", "m-active-peer", "k-inactive-peer", "hidden-b", "hidden-a", "hidden-active-peer"} {
+		c.grantIn(t, target.Email, workspace[name], core.WorkspaceRoleOperator)
+	}
+	for _, name := range []string{"m-active-peer", "hidden-active-peer"} {
+		c.grantIn(t, peer.Email, workspace[name], core.WorkspaceRoleOperator)
+	}
+	// A maintainer is no operator, so this member fills no vacancy.
+	c.grantIn(t, peer.Email, workspace["a-sole"], core.WorkspaceRoleMaintainer)
+	for _, name := range []string{"k-inactive-peer", "unrelated", "viewer-only"} {
+		c.grantIn(t, absent.Email, workspace[name], core.WorkspaceRoleOperator)
+	}
+	c.grantIn(t, target.Email, workspace["viewer-only"], core.WorkspaceRoleViewer)
+	c.act(t, deactivateAct, c.ctx, absent.Email, accountResult("deactivated", 0, workspace["unrelated"], workspace["viewer-only"]))
+
+	named := []string{workspace["a-sole"], workspace["k-inactive-peer"], workspace["z-sole"]}
+	want := accountResult("deactivated", 2, named...)
+	before := c.snapshot(t, target)
+	c.act(t, deactivateAct, c.ctx, target.Email, want)
+	off := c.snapshot(t, target)
+	c.requireStatusOnly(t, deactivateAct, c.ownerActor(), target, before, off)
+	c.act(t, deactivateAct, c.ctx, target.Email, want)
+	requireSameAccount(t, "repeat", off, c.snapshot(t, target))
+	text := oauthJSONText(t, want)
+	for _, hidden := range []string{"hidden-a", "hidden-b", "hidden-active-peer"} {
+		if strings.Contains(text, workspace[hidden]) {
+			t.Fatalf("the answer names the hidden workspace %s", hidden)
+		}
+	}
+	// A repeat reads the workspaces as they are now: the last peer leaves two
+	// more without an operator, and an operator that comes back fills one.
+	c.act(t, deactivateAct, c.ctx, peer.Email, accountResult("deactivated", 1, workspace["m-active-peer"]))
+	c.act(t, deactivateAct, c.ctx, target.Email, accountResult("deactivated", 3, workspace["a-sole"], workspace["k-inactive-peer"], workspace["m-active-peer"], workspace["z-sole"]))
+	c.act(t, reactivateAct, c.ctx, absent.Email, accountResult("active", 0))
+	c.act(t, deactivateAct, c.ctx, target.Email, accountResult("deactivated", 3, workspace["a-sole"], workspace["m-active-peer"], workspace["z-sole"]))
+	c.act(t, reactivateAct, c.ctx, target.Email, accountResult("active", 0))
+	result, err := c.st.ReactivateAccount(c.ctx, target.Email)
+	requireOK(t, err)
+	if got := oauthJSONText(t, result); got != `{"status":"active","workspaces_without_active_operator":[],"other_workspaces_without_active_operator":0}` {
+		t.Fatalf("reactivation answers %s", got)
+	}
+	member := c.user(t, "account-nonoperator@example.test")
+	c.grantIn(t, member.Email, workspace["a-sole"], core.WorkspaceRoleMaintainer)
+	result, err = c.st.DeactivateAccount(c.ctx, member.Email)
+	requireOK(t, err)
+	if got := oauthJSONText(t, result); got != `{"status":"deactivated","workspaces_without_active_operator":[],"other_workspaces_without_active_operator":0}` {
+		t.Fatalf("deactivation of a person who operates nothing answers %s", got)
+	}
+}
+
+// accountArchived proves that a deactivation neither names nor counts an
+// archived workspace, and that both acts still work for a person who has a
+// role in one.
+func accountArchived(t *testing.T, c *accountCase) {
+	user := c.user(t, "account-archived@example.test")
+	workspace := map[string]string{}
+	for _, name := range []string{"archived-named", "archived-hidden", "live-named", "live-hidden"} {
+		workspace[name] = newForeignWorkspace(t, c.x, "account-"+name)
+		c.grantIn(t, user.Email, workspace[name], core.WorkspaceRoleOperator)
+		if strings.HasSuffix(name, "named") {
+			c.grantIn(t, c.owner.Email, workspace[name], core.WorkspaceRoleViewer)
+		}
+	}
+	archived := []string{workspace["archived-named"], workspace["archived-hidden"]}
+	live := []string{workspace["live-named"], workspace["live-hidden"]}
+	as := userContext(c.x.Context, user.ID)
+	archive := func(ids []string) {
+		t.Helper()
+		for _, id := range ids {
+			state, err := c.st.ArchiveWorkspace(as, id, id)
+			requireOK(t, err)
+			if !state.Changed || !state.Archived {
+				t.Fatalf("archive of %s = %+v", id, state)
+			}
+		}
+	}
+	restore := func(ids []string) {
+		t.Helper()
+		for _, id := range ids {
+			state, err := c.st.RestoreWorkspace(as, id)
+			requireOK(t, err)
+			if !state.Changed || state.Archived {
+				t.Fatalf("restore of %s = %+v", id, state)
+			}
+		}
+	}
+	// Each step turns the account off, repeats that, and turns it on again. The
+	// roles in the archived workspaces stay stored through every act.
+	step := func(want store.AccountStatusResult) {
+		t.Helper()
+		before := c.snapshot(t, user)
+		if roles := before.roles(RevocationBindings); len(roles) != 4 {
+			t.Fatalf("the account has %d roles, want 4", len(roles))
+		}
+		c.act(t, deactivateAct, c.ctx, user.Email, want)
+		off := c.snapshot(t, user)
+		c.requireStatusOnly(t, deactivateAct, c.ownerActor(), user, before, off)
+		c.act(t, deactivateAct, c.ctx, user.Email, want)
+		requireSameAccount(t, "repeat", off, c.snapshot(t, user))
+		c.act(t, reactivateAct, c.ctx, user.Email, accountResult("active", 0))
+		c.requireStatusOnly(t, reactivateAct, c.ownerActor(), user, off, c.snapshot(t, user))
+	}
+	both := []string{workspace["archived-named"], workspace["live-named"]}
+	slices.Sort(both)
+	step(accountResult("deactivated", 2, both...))
+	archive(archived)
+	step(accountResult("deactivated", 1, workspace["live-named"]))
+	archive(live)
+	step(accountResult("deactivated", 0))
+	restore(append(archived, live...))
+	step(accountResult("deactivated", 2, both...))
+}
+
+// accountRebuild proves that the two events belong to the deployment alone and
+// give the lineage projector nothing to project.
+func accountRebuild(t *testing.T, c *accountCase) {
+	user := c.user(t, "account-rebuild@example.test")
+	c.grantIn(t, user.Email, c.x.Workspace, core.WorkspaceRoleOperator)
+	links := func() []string {
+		t.Helper()
+		stored, err := c.st.ListLineageLinks(c.ctx)
+		requireOK(t, err)
+		var out []string
+		for _, link := range stored {
+			out = append(out, oauthJSONText(t, link))
+		}
+		slices.Sort(out)
+		return out
+	}
+	empty := links()
+	first := createTask(t, c.st, c.ctx, c.x.Workspace, core.TaskQueued, core.StageImplement)
+	second := core.NewTaskID()
+	requireOK(t, c.st.CreateTaskWithDependencies(c.ctx, core.Task{ID: second, Workspace: c.x.Workspace, Repo: "conveyor", BaseBranch: "main", Branch: "conveyor/task-" + second,
+		Title: "Dependent", State: core.TaskQueued, NextStage: core.StageImplement, CreatedAt: time.Now().UTC().Truncate(time.Microsecond)}, []string{first}))
+	projected := links()
+	if len(projected) <= len(empty) {
+		t.Fatalf("the projector made %d links from a task dependency", len(projected)-len(empty))
+	}
+	for _, act := range []accountActCase{deactivateAct, reactivateAct} {
+		before := c.snapshot(t, user)
+		c.act(t, act, c.ctx, user.Email, accountResult(act.status, 0))
+		c.requireStatusOnly(t, act, c.ownerActor(), user, before, c.snapshot(t, user))
+		if after := links(); !slices.Equal(after, projected) {
+			t.Fatalf("%s changed the links from %d to %d", act.name, len(projected), len(after))
+		}
+	}
+	// The in-memory reader returns deployment events for every workspace, so
+	// only the databases can show that no workspace holds a copy.
+	if c.production {
+		for _, workspace := range []string{c.x.Workspace, c.second} {
+			events, err := c.x.WorkspaceEvents(store.WithWorkspace(c.x.Context, workspace), "identity.")
+			requireOK(t, err)
+			if len(events) != 0 {
+				t.Fatalf("workspace %s holds %d deployment events", workspace, len(events))
+			}
+		}
+	}
+	result, err := c.st.RebuildLineage(c.ctx, core.LineageRebuildRequest{Reason: "account status conformance", RequestID: core.NewTaskID()})
+	requireOK(t, err)
+	if result.Projected == 0 {
+		t.Fatal("the rebuild projected no link")
+	}
+	if after := links(); !slices.Equal(after, projected) {
+		t.Fatalf("the rebuild changed the links from %d to %d", len(projected), len(after))
+	}
+	if events := c.x.DeploymentEvents(t, c.ctx, "identity.account_"); len(events) != 2 {
+		t.Fatalf("the ledger holds %d account status events after the rebuild, want 2", len(events))
+	}
+}
+
+// accountRace is one write that meets an account status act which holds its
+// locks. contend runs the write and answers its error.
+type accountRace struct {
+	name  string
+	wait  IdentityWait
+	setup func(*testing.T, *accountCase, core.IdentityUser)
+	// held is the act that the test holds, a deactivation when it is empty.
+	held    accountActCase
+	contend func(*accountCase, context.Context, core.IdentityUser) error
+	// first is the held act's answer, and check reads the outcome.
+	first func(*accountCase) store.AccountStatusResult
+	check func(*testing.T, *accountCase, core.IdentityUser, error)
+}
+
+// accountConcurrent holds one act under its locks and proves by the store's
+// own report that the other write waits for it. Both then finish in that order.
+func accountConcurrent(t *testing.T, factory Factory) {
+	const password = "account race password"
+	var (
+		link   core.IssuedSignInLink
+		second store.AccountStatusResult
+	)
+	operated := func(t *testing.T, c *accountCase, user core.IdentityUser) {
+		c.grantIn(t, c.owner.Email, c.second, core.WorkspaceRoleViewer)
+		c.grantIn(t, user.Email, c.second, core.WorkspaceRoleOperator)
+	}
+	plain := func(*accountCase) store.AccountStatusResult { return accountResult("deactivated", 0) }
+	vacant := func(c *accountCase) store.AccountStatusResult { return accountResult("deactivated", 0, c.second) }
+	refusedCredential := func(sessions int) func(*testing.T, *accountCase, core.IdentityUser, error) {
+		return func(t *testing.T, c *accountCase, user core.IdentityUser, err error) {
+			if !errors.Is(err, core.ErrInvalidCredential) {
+				t.Fatalf("the sign-in answered %v, want a refusal", err)
+			}
+			if got := len(c.snapshot(t, user).table(RevocationSessions)); got != sessions {
+				t.Fatalf("the account has %d sessions, want %d", got, sessions)
+			}
+		}
+	}
+	peerEmail := "account-race-peer@example.test"
+	races := []accountRace{
+		{name: "the same deactivation", wait: IdentityWaitAct, setup: operated, first: vacant,
+			contend: func(c *accountCase, ctx context.Context, user core.IdentityUser) (err error) {
+				second, err = c.st.DeactivateAccount(ctx, user.Email)
+				return err
+			},
+			check: func(t *testing.T, c *accountCase, _ core.IdentityUser, err error) {
+				if want := accountResult("deactivated", 0, c.second); err != nil || !reflect.DeepEqual(second, want) {
+					t.Fatalf("the second deactivation answered %+v, %v, want %+v", second, err, want)
+				}
+			}},
+		{name: "the same reactivation", wait: IdentityWaitAct, held: reactivateAct,
+			setup: func(t *testing.T, c *accountCase, user core.IdentityUser) {
+				c.act(t, deactivateAct, c.ctx, user.Email, accountResult("deactivated", 0))
+			},
+			first: func(*accountCase) store.AccountStatusResult { return accountResult("active", 0) },
+			contend: func(c *accountCase, ctx context.Context, user core.IdentityUser) (err error) {
+				second, err = c.st.ReactivateAccount(ctx, user.Email)
+				return err
+			},
+			check: func(t *testing.T, _ *accountCase, _ core.IdentityUser, err error) {
+				if err != nil || !reflect.DeepEqual(second, accountResult("active", 0)) {
+					t.Fatalf("the second reactivation answered %+v, %v", second, err)
+				}
+			}},
+		{name: "the other operator", wait: IdentityWaitAct, first: plain,
+			setup: func(t *testing.T, c *accountCase, user core.IdentityUser) {
+				operated(t, c, user)
+				c.user(t, peerEmail)
+				c.grantIn(t, peerEmail, c.second, core.WorkspaceRoleOperator)
+			},
+			contend: func(c *accountCase, ctx context.Context, _ core.IdentityUser) (err error) {
+				second, err = c.st.DeactivateAccount(ctx, peerEmail)
+				return err
+			},
+			// Only the act that takes the last operator reports the workspace.
+			check: func(t *testing.T, c *accountCase, _ core.IdentityUser, err error) {
+				if want := accountResult("deactivated", 0, c.second); err != nil || !reflect.DeepEqual(second, want) {
+					t.Fatalf("the last operator's deactivation answered %+v, %v, want %+v", second, err, want)
+				}
+			}},
+		{name: "a role grant", wait: IdentityWaitEmail, first: plain,
+			contend: func(c *accountCase, ctx context.Context, user core.IdentityUser) error {
+				_, err := c.st.GrantWorkspaceRole(ctx, user.Email, c.second, core.WorkspaceRoleOperator)
+				return err
+			},
+			check: func(t *testing.T, c *accountCase, user core.IdentityUser, err error) {
+				requireOK(t, err)
+				state := c.snapshot(t, user)
+				if len(state.table(RevocationBindings)) != 0 || state.roles(RevocationInvitations)[c.second] != core.WorkspaceRoleOperator {
+					t.Fatal("a grant after the deactivation made a role instead of an invitation")
+				}
+			}},
+		{name: "an invitation's end", wait: IdentityWaitEmail, first: plain,
+			setup: func(t *testing.T, c *accountCase, user core.IdentityUser) {
+				deactivateUser(t, c.x, c.ctx, user.ID)
+				c.grantIn(t, user.Email, c.second, core.WorkspaceRoleViewer)
+				c.x.ReactivateUser(t, c.ctx, user.ID)
+			},
+			contend: func(c *accountCase, ctx context.Context, user core.IdentityUser) error {
+				return c.st.RevokeWorkspaceInvitation(ctx, user.Email, c.second)
+			},
+			check: func(t *testing.T, c *accountCase, user core.IdentityUser, err error) {
+				requireOK(t, err)
+				if left := c.snapshot(t, user).table(RevocationInvitations); len(left) != 0 {
+					t.Fatalf("%d invitations are left", len(left))
+				}
+			}},
+		{name: "a role removal", wait: IdentityWaitWorkspace, first: plain,
+			setup: func(t *testing.T, c *accountCase, user core.IdentityUser) {
+				operated(t, c, user)
+				c.user(t, peerEmail)
+				c.grantIn(t, peerEmail, c.second, core.WorkspaceRoleOperator)
+			},
+			contend: func(c *accountCase, ctx context.Context, user core.IdentityUser) error {
+				return c.st.RevokeWorkspaceRole(ctx, user.ID, c.second)
+			},
+			check: func(t *testing.T, c *accountCase, user core.IdentityUser, err error) {
+				requireOK(t, err)
+				if left := c.snapshot(t, user).table(RevocationBindings); len(left) != 0 {
+					t.Fatalf("%d roles are left", len(left))
+				}
+			}},
+		{name: "an archive", wait: IdentityWaitWorkspace, setup: operated, first: vacant,
+			contend: func(c *accountCase, ctx context.Context, user core.IdentityUser) error {
+				_, err := c.st.ArchiveWorkspace(userContext(ctx, user.ID), c.second, c.second)
+				return err
+			},
+			// The person who asks for the archive is off when it runs.
+			check: func(t *testing.T, c *accountCase, _ core.IdentityUser, err error) {
+				if archived, readErr := c.st.WorkspaceArchived(c.ctx, c.second); !errors.Is(err, store.ErrNotFound) || readErr != nil || archived {
+					t.Fatalf("an archive by a deactivated person: err=%v archived=%v read=%v", err, archived, readErr)
+				}
+			}},
+		{name: "a link's use", wait: IdentityWaitEmail, first: plain,
+			setup: func(t *testing.T, c *accountCase, user core.IdentityUser) {
+				var err error
+				link, err = c.st.IssueSignInLink(systemContext(c.x.Context), user.Email)
+				requireOK(t, err)
+			},
+			contend: func(c *accountCase, ctx context.Context, _ core.IdentityUser) error {
+				_, _, err := c.st.RedeemSignInLink(ctx, link.Value)
+				return err
+			},
+			check: refusedCredential(0)},
+		{name: "a password sign-in", wait: IdentityWaitAccount, first: plain,
+			setup: func(t *testing.T, c *accountCase, user core.IdentityUser) {
+				requireOK(t, c.st.SetOwnPassword(c.x.Context, user.ID, c.session(t, user.Email).ID, "", password))
+			},
+			contend: func(c *accountCase, ctx context.Context, user core.IdentityUser) error {
+				_, _, err := c.st.SignInWithPassword(ctx, user.Email, password)
+				return err
+			},
+			check: refusedCredential(1)},
+		{name: "a new access token", wait: IdentityWaitAccount, first: plain,
+			contend: func(c *accountCase, ctx context.Context, user core.IdentityUser) error {
+				_, err := c.st.IssueOwnPersonalAccessToken(ctx, user.ID, "late")
+				return err
+			},
+			check: func(t *testing.T, c *accountCase, user core.IdentityUser, err error) {
+				if err == nil || len(c.snapshot(t, user).tokens) != 0 {
+					t.Fatalf("a deactivated account got a token: err=%v", err)
+				}
+			}},
+	}
+	for _, race := range races {
+		t.Run(race.name, func(t *testing.T) {
+			c := newAccountCase(t, factory)
+			user := c.user(t, "account-race@example.test")
+			if race.setup != nil {
+				race.setup(t, c, user)
+			}
+			held := race.held
+			if held.run == nil {
+				held = deactivateAct
+			}
+			ctx, cancel := context.WithTimeout(c.ctx, 60*time.Second)
+			defer cancel()
+			before := c.x.DeploymentEvents(t, c.ctx, held.kind)
+
+			locked, release := make(chan struct{}), make(chan struct{})
+			releaseOnce := sync.OnceFunc(func() { close(release) })
+			defer releaseOnce()
+			var lockedOnce sync.Once
+			holding := store.WithIdentityTestHook(ctx, func(stage string) error {
+				if stage == store.IdentityHookAccountStatusLocked {
+					lockedOnce.Do(func() { close(locked) })
+					<-release
+				}
+				return nil
+			})
+			type outcome struct {
+				result store.AccountStatusResult
+				err    error
+			}
+			first := make(chan outcome, 1)
+			go func() {
+				result, err := held.run(c.st, holding, user.Email)
+				first <- outcome{result, err}
+			}()
+			select {
+			case <-locked:
+			case got := <-first:
+				t.Fatalf("the held act finished without its locks: %+v", got)
+			}
+
+			waiting := make(chan struct{})
+			var waitingOnce sync.Once
+			contending := store.WithIdentityTestHook(ctx, func(stage string) error {
+				// The in-memory archive tells of its own step right before it
+				// asks for the store lock, which the held act has.
+				if stage == store.IdentityHookStoreLockWaiting || stage == store.IdentityHookWorkspaceArchiveLocking {
+					waitingOnce.Do(func() { close(waiting) })
+				}
+				return nil
+			})
+			done := make(chan struct{})
+			var contendErr error
+			go func() {
+				defer close(done)
+				contendErr = race.contend(c, contending, user)
+			}()
+			if c.x.AwaitIdentityWait != nil {
+				c.x.AwaitIdentityWait(t, ctx, race.wait, done)
+			} else {
+				select {
+				case <-waiting:
+				case <-done:
+					t.Fatalf("the write finished without waiting for %s", race.wait)
+				case <-ctx.Done():
+					t.Fatalf("the write never waited for %s", race.wait)
+				}
+			}
+			releaseOnce()
+			got := <-first
+			if want := race.first(c); got.err != nil || !reflect.DeepEqual(got.result, want) {
+				t.Fatalf("the held act answered %+v, %v, want %+v", got.result, got.err, want)
+			}
+			<-done
+			race.check(t, c, user, contendErr)
+			added := requireAppended(t, "status events", before, c.x.DeploymentEvents(t, c.ctx, held.kind))
+			want := []string{user.ID}
+			if race.name == "the other operator" {
+				peer, ok := c.accountID(t, peerEmail)
+				if !ok {
+					t.Fatal("the other operator has no account")
+				}
+				want = append(want, peer)
+			}
+			var targets []string
+			for _, event := range added {
+				id, _ := eventPayload(t, event)["user_id"].(string)
+				targets = append(targets, id)
+			}
+			if !slices.Equal(targets, want) {
+				t.Fatalf("the status events name %v, want %v", targets, want)
+			}
+		})
+	}
+}
+
+// accountID reads the ID of the one account that email has.
+func (c *accountCase) accountID(t *testing.T, email string) (string, bool) {
+	t.Helper()
+	for _, row := range c.x.RevocationSnapshot(t, c.ctx, email) {
+		if row.Table == RevocationUsers {
+			return row.ID, true
+		}
+	}
+	return "", false
 }

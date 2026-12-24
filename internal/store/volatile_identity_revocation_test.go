@@ -120,6 +120,31 @@ func RevocationRowsForTest(t *testing.T, st Backend, email string) []RevocationR
 	return rows
 }
 
+// AccountTokenRowsForTest returns every stored access token of one account,
+// ordered by ID.
+func AccountTokenRowsForTest(t *testing.T, st Backend, userID string) []string {
+	t.Helper()
+	m := st.(*volatileMemory)
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var rows []string
+	for id, credential := range m.credentials {
+		if credential.UserID != userID {
+			continue
+		}
+		encoded, err := json.Marshal(credential)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(encoded), "token_hash") {
+			t.Fatal("a stored token no longer encodes its digest")
+		}
+		rows = append(rows, id+" "+string(encoded))
+	}
+	slices.Sort(rows)
+	return rows
+}
+
 func TestVolatileRevocationLinkRows(t *testing.T) {
 	invite := func(t *testing.T, m *volatileMemory, ctx context.Context, email string) (core.IssuedSignInLink, string) {
 		t.Helper()

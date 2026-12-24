@@ -161,9 +161,15 @@ func RunLineageConformance(t *testing.T, factory LineageFactory) {
 	t.Run("node statuses and out-link reads cover tasks, versions, decisions, bundles, and verdicts", func(t *testing.T) {
 		assertLineageNodeStatusesAndOutLinks(t, fixture)
 	})
-	// Runs last: its seeded history sits above every later event ID.
+	// Runs last on this fixture: its seeded history sits above every later
+	// event ID.
 	t.Run("decision citations from verdicts and confirmed documents are reachable and rebuild", func(t *testing.T) {
 		assertDecisionCitationLineage(t, fixture)
+	})
+	// Each case takes a fresh fixture, and a new fixture can reset the database
+	// that the cases above share.
+	t.Run("merge judgment histories project and rebuild one link each", func(t *testing.T) {
+		assertMergeJudgmentHistories(t, factory)
 	})
 }
 
@@ -2130,9 +2136,95 @@ func assertLineageArtifactOrderingAndBounds(t *testing.T, st store.Store, ctx co
 	}
 }
 
+// assertMergeJudgmentHistories records merge judgments as earlier releases
+// stored them, as this release stores them, and both. Each event projects
+// exactly one link, and a rebuild gives the same links again.
+func assertMergeJudgmentHistories(t *testing.T, factory LineageFactory) {
+	t.Helper()
+	for _, row := range []struct {
+		name     string
+		old, new bool
+	}{{"old only", true, false}, {"new only", false, true}, {"old and new", true, true}} {
+		t.Run(row.name, func(t *testing.T) {
+			fixture := factory(t, []config.Repo{{Name: "conveyor", Base: "main"}})
+			st, ctx := fixture.Store, fixture.Context
+			mergeAt := time.Now().UTC().Truncate(time.Microsecond)
+			want := map[int64]core.LineageLink{}
+			for _, side := range []struct {
+				enabled      bool
+				design, kind string
+				linkKind     string
+			}{
+				{row.old, "design-judged-old", "system_design.consulted", "consulted"},
+				{row.new, "design-judged-new", "system_design.merge_judged", "merge_judged"},
+			} {
+				if !side.enabled {
+					continue
+				}
+				task := createDriftTask(t, st, ctx, fixture.Workspace, side.design)
+				design := createConfirmedDesign(t, st, ctx, side.design, "internal/dispatch/**")
+				payload := legacyMergeJudgmentPayload(fixture.Workspace, design.ID, 1, task.ID, latestEventID(t, st, ctx, task.ID, "task.created"), "head-"+side.design, []string{"internal/dispatch/dispatch.go"})
+				if side.kind == "system_design.merge_judged" {
+					delete(payload, "consultation")
+				}
+				event := seedMergeJudgment(t, st, ctx, design.ID, core.Event{Kind: side.kind, At: mergeAt, Payload: core.JSONPayload(payload)})
+				if event.TaskID != "" {
+					t.Fatalf("seeded judgment has a task: %+v", event)
+				}
+				want[event.ID] = core.LineageLink{Workspace: fixture.Workspace, SrcType: core.LineageTask, SrcID: task.ID, DstType: core.LineageSystemDesignVersion, DstID: core.SystemDesignVersionLineageID(design.ID, 1), Kind: side.linkKind, CreatedByEventID: event.ID, CreatedAt: mergeAt}
+			}
+			links := func() []core.LineageLink {
+				t.Helper()
+				all, err := st.ListLineageLinks(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for i := range all {
+					all[i].CreatedAt = all[i].CreatedAt.UTC().Truncate(time.Microsecond)
+				}
+				sort.Slice(all, func(i, j int) bool { return fmt.Sprintf("%+v", all[i]) < fmt.Sprintf("%+v", all[j]) })
+				return all
+			}
+			assertJudgmentLinks := func(when string, all []core.LineageLink) {
+				t.Helper()
+				got := map[int64][]core.LineageLink{}
+				for _, link := range all {
+					if _, judged := want[link.CreatedByEventID]; judged || link.Kind == "merge_judged" || link.Kind == "consulted" {
+						got[link.CreatedByEventID] = append(got[link.CreatedByEventID], link)
+					}
+				}
+				for id, link := range want {
+					if len(got[id]) != 1 || got[id][0] != link {
+						t.Fatalf("%s the rebuild: event %d has links %+v, want only %+v", when, id, got[id], link)
+					}
+				}
+				if len(got) != len(want) {
+					t.Fatalf("%s the rebuild: judgment links=%+v want %+v", when, got, want)
+				}
+			}
+			before := links()
+			assertJudgmentLinks("before", before)
+			result, err := st.RebuildLineage(ctx, core.LineageRebuildRequest{Reason: "merge judgment histories", RequestID: core.NewTaskID()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			after := links()
+			assertJudgmentLinks("after", after)
+			if !reflect.DeepEqual(before, after) {
+				t.Fatalf("the rebuild changed the links:\nbefore=%+v\nafter=%+v", before, after)
+			}
+			// Every link was derived again. None was kept as one that the
+			// replay cannot derive.
+			if result.Projected != len(after) || result.PreservedUnregenerable != 0 || result.Existing != 0 || result.Unsupported != 0 {
+				t.Fatalf("rebuild=%+v, want %d projected links and none preserved", result, len(after))
+			}
+		})
+	}
+}
+
 func assertCanonicalVocabulary(t *testing.T) {
 	t.Helper()
-	want := []string{"consulted", "creates", "depends_on", "derived_from", "dispatches", "governs", "materializes", "merged_range", "plans", "produced_blueprint", "produced_bundle", "produced_design", "produced_requirement", "produced_verdict", "proposed_by", "proposes", "serves", "submitted_as", "submitted_range", "succeeded_by", "supersedes", "supports", "versions", "cites", "flags_superseded"}
+	want := []string{"consulted", "merge_judged", "creates", "depends_on", "derived_from", "dispatches", "governs", "materializes", "merged_range", "plans", "produced_blueprint", "produced_bundle", "produced_design", "produced_requirement", "produced_verdict", "proposed_by", "proposes", "serves", "submitted_as", "submitted_range", "succeeded_by", "supersedes", "supports", "versions", "cites", "flags_superseded"}
 	got := store.CanonicalLineageKinds()
 	if len(got) != len(want) {
 		t.Fatalf("canonical lineage vocabulary=%v, want %v", got, want)

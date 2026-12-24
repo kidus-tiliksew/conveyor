@@ -630,6 +630,7 @@ task                  --depends_on-->       task
 task                  --succeeded_by-->     task
 task                  --dispatches-->       work_order
 work_order / task / planning_session --consulted--> system_design_version
+task                  --merge_judged-->     system_design_version
 planning_session      --consulted-->        reference_document_version
 work_order            --produced_verdict--> verdict  <--supports-- evidence
 verdict / requirement_version / system_design_version --cites--> decision

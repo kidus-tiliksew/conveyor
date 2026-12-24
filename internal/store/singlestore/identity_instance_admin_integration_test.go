@@ -4,12 +4,17 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
@@ -444,5 +449,328 @@ func TestFreshDeploymentBootstrapIntegration(t *testing.T) {
 		DeploymentEvents: func(t *testing.T, backend store.Backend, kind string) int {
 			return countRows(t, backend.(*Store), `SELECT COUNT(*) FROM deployment_events WHERE kind=?`, kind)
 		},
+	})
+}
+
+// TestAccountHostRecoveryIntegration proves that the host command brings back
+// a deactivated instance administrator, also when the deployment token itself
+// is revoked, and that the administrator is protected again afterwards.
+// case: AC-1.6
+func TestAccountHostRecoveryIntegration(t *testing.T) {
+	st, ctx, owner := ownedIdentityFixture(t)
+	pat, err := st.IssueOwnPersonalAccessToken(ctx, owner.ID, "separate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, write := range []string{
+		`UPDATE user_tokens SET revoked_at=CURRENT_TIMESTAMP(6) WHERE deployment_credential=TRUE`,
+		`UPDATE users SET status='deactivated' WHERE email='owner@example.test'`,
+	} {
+		result, err := st.db.ExecContext(ctx, write)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n, err := result.RowsAffected(); err != nil || n != 1 {
+			t.Fatalf("%s: rows=%d err=%v", write, n, err)
+		}
+	}
+	if admin, err := st.AuthorizeInstanceAdministration(ctx, owner.ID); err != nil || admin {
+		t.Fatalf("the deactivated owner administers=%v err=%v", admin, err)
+	}
+	if _, err := st.VerifyPersonalAccessToken(ctx, pat.Value); !errors.Is(err, core.ErrInvalidCredential) {
+		t.Fatalf("the deactivated owner's token: %v", err)
+	}
+	if _, err := st.ReactivateAccount(ctx, owner.Email); !errors.Is(err, store.ErrInstanceAdministrationRequired) {
+		t.Fatalf("the deactivated owner's own reactivation: %v", err)
+	}
+	if events := countRows(t, st, `SELECT COUNT(*) FROM deployment_events WHERE kind LIKE 'identity.account_%'`); events != 0 {
+		t.Fatalf("refused acts recorded %d events", events)
+	}
+
+	result, err := st.ReactivateAccount(store.WithActor(t.Context(), store.HostAccountActor()), owner.Email)
+	if err != nil || result.Status != "active" || result.WorkspacesWithoutActiveOperator == nil || len(result.WorkspacesWithoutActiveOperator) != 0 || result.OtherWorkspacesWithoutActiveOperator != 0 {
+		t.Fatalf("host recovery answered %+v, %v", result, err)
+	}
+	var payload []byte
+	if err := st.db.QueryRowContext(ctx, `SELECT payload_json FROM deployment_events WHERE kind='identity.account_reactivated' AND actor_id='conveyor-cli' AND actor_role='system'`).Scan(&payload); err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]string
+	if err := json.Unmarshal(payload, &fields); err != nil || !maps.Equal(fields, map[string]string{"user_id": owner.ID, "email": owner.Email}) {
+		t.Fatalf("host recovery recorded %d fields or other values, err=%v", len(fields), err)
+	}
+	if admin, err := st.AuthorizeInstanceAdministration(ctx, owner.ID); err != nil || !admin {
+		t.Fatalf("the recovered owner administers=%v err=%v", admin, err)
+	}
+	if _, err := st.VerifyPersonalAccessToken(ctx, pat.Value); err != nil {
+		t.Fatalf("the recovered owner's token: %v", err)
+	}
+	if _, err := st.DeactivateAccount(ctx, owner.Email); !errors.Is(err, store.ErrInstanceAdministratorProtected) {
+		t.Fatalf("the recovered owner's own deactivation: %v", err)
+	}
+}
+
+// TestAccountLedgerRebuildIntegration records both acts beside a row of a
+// retired kind and rebuilds the lineage projection. No workspace ledger holds
+// a copy of an act, and the projection keeps the same links.
+func TestAccountLedgerRebuildIntegration(t *testing.T) {
+	st, ctx, owner := ownedIdentityFixture(t)
+	const workspace = "identity-fixture"
+	if _, err := st.db.ExecContext(ctx, `INSERT INTO deployment_events(kind,actor_id,actor_role,payload_json) VALUES('identity.forge_token_stored','historical','user','{}')`); err != nil {
+		t.Fatal(err)
+	}
+	member, err := st.ProvisionIdentityUser(ctx, "account-ledger@example.test", "Ledger")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.GrantWorkspaceRole(ctx, member.Email, workspace, core.WorkspaceRoleOperator); err != nil {
+		t.Fatal(err)
+	}
+	links := func() []core.LineageLink {
+		t.Helper()
+		found, err := st.ListLineageLinks(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		slices.SortFunc(found, func(a, b core.LineageLink) int {
+			return strings.Compare(a.Kind+a.SrcID+a.DstID, b.Kind+b.SrcID+b.DstID)
+		})
+		return found
+	}
+	first, second := core.NewTaskID(), core.NewTaskID()
+	task := func(id string) core.Task {
+		return core.Task{ID: id, Workspace: workspace, Repo: "conveyor", BaseBranch: "main", Branch: "conveyor/task-" + id, Title: id, State: core.TaskQueued, NextStage: core.StageImplement, CreatedAt: time.Now().UTC().Truncate(time.Microsecond)}
+	}
+	if err := st.CreateTask(ctx, task(first)); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateTaskWithDependencies(ctx, task(second), []string{first}); err != nil {
+		t.Fatal(err)
+	}
+	projected := links()
+	if len(projected) == 0 {
+		t.Fatal("the projector made no link from a task dependency")
+	}
+	workspaceEvents := countRows(t, st, `SELECT COUNT(*) FROM events_columnstore`)
+	for _, act := range []struct {
+		run  func(context.Context, string) (store.AccountStatusResult, error)
+		kind string
+	}{{st.DeactivateAccount, "identity.account_deactivated"}, {st.ReactivateAccount, "identity.account_reactivated"}} {
+		if _, err := act.run(ctx, member.Email); err != nil {
+			t.Fatal(err)
+		}
+		if events := countRows(t, st, `SELECT COUNT(*) FROM deployment_events WHERE kind=? AND actor_id=?`, act.kind, "user:"+owner.ID); events != 1 {
+			t.Fatalf("%s: %d events, want 1", act.kind, events)
+		}
+		if after := links(); !reflect.DeepEqual(after, projected) {
+			t.Fatalf("%s changed the links from %d to %d", act.kind, len(projected), len(after))
+		}
+	}
+	if after := countRows(t, st, `SELECT COUNT(*) FROM events_columnstore`); after != workspaceEvents {
+		t.Fatalf("the acts changed the workspace ledger from %d to %d events", workspaceEvents, after)
+	}
+	result, err := st.RebuildLineage(ctx, core.LineageRebuildRequest{Reason: "account status", RequestID: core.NewTaskID()})
+	if err != nil || result.Projected == 0 {
+		t.Fatalf("rebuild=%+v err=%v", result, err)
+	}
+	if after := links(); !reflect.DeepEqual(after, projected) {
+		t.Fatalf("the rebuild changed the links from %d to %d", len(projected), len(after))
+	}
+	if kept := countRows(t, st, `SELECT COUNT(*) FROM deployment_events WHERE kind='identity.forge_token_stored'`); kept != 1 {
+		t.Fatalf("%d historical rows are left, want 1", kept)
+	}
+}
+
+// TestAccountStatusWaitIntegration proves that a status act waits for the
+// status and the deployment marker that earlier claims name, and that it
+// writes nothing when they stay out of sight.
+func TestAccountStatusWaitIntegration(t *testing.T) {
+	const workspace = "identity-fixture"
+	exec := func(t *testing.T, st *Store, statement string, args ...any) {
+		t.Helper()
+		result, err := st.db.ExecContext(t.Context(), statement, args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n, err := result.RowsAffected(); err != nil || n != 1 {
+			t.Fatalf("rows=%d err=%v, want one", n, err)
+		}
+	}
+	member := func(t *testing.T, st *Store, ctx context.Context, email string) core.IdentityUser {
+		t.Helper()
+		user, err := st.ProvisionIdentityUser(ctx, email, "Wait")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.GrantWorkspaceRole(ctx, email, workspace, core.WorkspaceRoleOperator); err != nil {
+			t.Fatal(err)
+		}
+		return user
+	}
+	limit := func(t *testing.T, wait time.Duration) {
+		t.Helper()
+		previous := claimedRecordWaitLimit
+		claimedRecordWaitLimit = wait
+		t.Cleanup(func() { claimedRecordWaitLimit = previous })
+	}
+	// lagging runs act while a claimed row is hidden, proves by the act's own report
+	// that it waits, makes the row visible and returns the act's answer.
+	lagging := func(t *testing.T, ctx context.Context, act func(context.Context) (store.AccountStatusResult, error), show func()) (store.AccountStatusResult, error) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+		defer cancel()
+		waitCtx, observer := observeClaimedRecordWait(ctx)
+		done := make(chan struct{})
+		var result store.AccountStatusResult
+		var err error
+		go func() {
+			defer close(done)
+			result, err = act(waitCtx)
+		}()
+		select {
+		case <-observer.waits:
+		case <-done:
+			t.Fatalf("the act did not wait: %+v, %v", result, err)
+		case <-ctx.Done():
+			t.Fatal("the act never reached its wait")
+		}
+		show()
+		<-done
+		return result, err
+	}
+	unseen := func(t *testing.T, st *Store, ctx context.Context, act func(context.Context) (store.AccountStatusResult, error)) {
+		t.Helper()
+		limit(t, 20*time.Millisecond)
+		events := countRows(t, st, `SELECT COUNT(*) FROM deployment_events`)
+		if result, err := act(ctx); !errors.Is(err, store.ErrRetryable) || !reflect.DeepEqual(result, store.AccountStatusResult{}) {
+			t.Fatalf("an act that cannot see a claimed row answered %+v, %v", result, err)
+		} else if strings.Contains(err.Error(), workspace) {
+			t.Fatal("the error of an act names a workspace that the administrator may not see")
+		}
+		if after := countRows(t, st, `SELECT COUNT(*) FROM deployment_events`); after != events {
+			t.Fatalf("an act that cannot see a claimed row recorded %d events", after-events)
+		}
+	}
+
+	t.Run("target", func(t *testing.T) {
+		st, ctx, _ := ownedIdentityFixture(t)
+		user := member(t, st, ctx, "account-lag@example.test")
+		if _, err := st.IssueSignInLink(ctx, user.Email); err != nil {
+			t.Fatal(err)
+		}
+		link := claimHolder(t, st, signInLinkClaimKey(user.Email))
+		reactivate := func(ctx context.Context) (store.AccountStatusResult, error) {
+			return st.ReactivateAccount(ctx, user.Email)
+		}
+		if _, err := st.DeactivateAccount(ctx, user.Email); err != nil {
+			t.Fatal(err)
+		}
+		if holder := claimHolder(t, st, accountStatusClaimKey(user.ID)); holder != "deactivated" {
+			t.Fatalf("status claim=%q", holder)
+		}
+		// The row still reads active, as it does before the deactivation
+		// arrives. A reactivation that trusted it would be a silent repeat.
+		exec(t, st, `UPDATE users SET status='active' WHERE id=?`, user.ID)
+		unseen(t, st, ctx, reactivate)
+		if holder := claimHolder(t, st, accountStatusClaimKey(user.ID)); holder != "deactivated" {
+			t.Fatalf("the refused act moved the status claim to %q", holder)
+		}
+		limit(t, 60*time.Second)
+		result, err := lagging(t, ctx, reactivate, func() { exec(t, st, `UPDATE users SET status='deactivated' WHERE id=?`, user.ID) })
+		if err != nil || result.Status != "active" {
+			t.Fatalf("the waiting reactivation answered %+v, %v", result, err)
+		}
+		if events := countRows(t, st, `SELECT COUNT(*) FROM deployment_events WHERE kind='identity.account_reactivated'`); events != 1 {
+			t.Fatalf("%d reactivation events, want 1", events)
+		}
+		if holder := claimHolder(t, st, accountStatusClaimKey(user.ID)); holder != "active" || countRows(t, st, `SELECT COUNT(*) FROM users WHERE id=? AND status='active'`, user.ID) != 1 {
+			t.Fatalf("status claim=%q after the reactivation, or the account is off", holder)
+		}
+		if after := claimHolder(t, st, signInLinkClaimKey(user.Email)); after != link || link == "" {
+			t.Fatalf("the acts moved the link claim from %q to %q", link, after)
+		}
+		// A visible claim makes no act wait.
+		waitCtx, observer := observeClaimedRecordWait(ctx)
+		if _, err := st.DeactivateAccount(waitCtx, user.Email); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-observer.waits:
+			t.Fatal("an act waited for a visible status")
+		default:
+		}
+	})
+
+	t.Run("other operator", func(t *testing.T) {
+		st, ctx, owner := ownedIdentityFixture(t)
+		user, peer := member(t, st, ctx, "account-lag-a@example.test"), member(t, st, ctx, "account-lag-b@example.test")
+		if _, err := st.GrantWorkspaceRole(ctx, owner.Email, workspace, core.WorkspaceRoleViewer); err != nil {
+			t.Fatal(err)
+		}
+		if result, err := st.DeactivateAccount(ctx, peer.Email); err != nil || len(result.WorkspacesWithoutActiveOperator) != 0 {
+			t.Fatalf("the first operator's act answered %+v, %v", result, err)
+		}
+		exec(t, st, `UPDATE users SET status='active' WHERE id=?`, peer.ID)
+		limit(t, 60*time.Second)
+		result, err := lagging(t, ctx, func(ctx context.Context) (store.AccountStatusResult, error) {
+			return st.DeactivateAccount(ctx, user.Email)
+		},
+			func() { exec(t, st, `UPDATE users SET status='deactivated' WHERE id=?`, peer.ID) })
+		if err != nil || !slices.Equal(result.WorkspacesWithoutActiveOperator, []string{workspace}) {
+			t.Fatalf("the last operator's act answered %+v, %v", result, err)
+		}
+	})
+
+	t.Run("archived workspace", func(t *testing.T) {
+		st, ctx, owner := ownedIdentityFixture(t)
+		user := member(t, st, ctx, "account-lag-archive@example.test")
+		if _, err := st.GrantWorkspaceRole(ctx, owner.Email, workspace, core.WorkspaceRoleViewer); err != nil {
+			t.Fatal(err)
+		}
+		if state, err := st.ArchiveWorkspace(instanceUserContext(ctx, user.ID), workspace, workspace); err != nil || !state.Changed {
+			t.Fatalf("archive=%+v err=%v", state, err)
+		}
+		access := claimHolder(t, st, workspaceAccessClaimKey(workspace))
+		// The row still reads live, as it does before the archive arrives. A
+		// deactivation that trusted it would name an archived workspace.
+		exec(t, st, `UPDATE workspaces SET archived=FALSE WHERE id=?`, workspace)
+		deactivate := func(ctx context.Context) (store.AccountStatusResult, error) {
+			return st.DeactivateAccount(ctx, user.Email)
+		}
+		unseen(t, st, ctx, deactivate)
+		limit(t, 60*time.Second)
+		result, err := lagging(t, ctx, deactivate, func() { exec(t, st, `UPDATE workspaces SET archived=TRUE WHERE id=?`, workspace) })
+		if err != nil || !reflect.DeepEqual(result, store.NewAccountStatusResult(store.AccountDeactivated, nil)) {
+			t.Fatalf("the waiting deactivation answered %+v, %v", result, err)
+		}
+		if after := claimHolder(t, st, workspaceAccessClaimKey(workspace)); after != access || access == "" {
+			t.Fatalf("the act moved the access claim from %q to %q", access, after)
+		}
+	})
+
+	t.Run("deployment marker", func(t *testing.T) {
+		st, ctx, owner := ownedIdentityFixture(t)
+		user := member(t, st, ctx, "account-marker@example.test")
+		deactivate := func(ctx context.Context) (store.AccountStatusResult, error) {
+			return st.DeactivateAccount(ctx, user.Email)
+		}
+		marker := claimHolder(t, st, "one-deployment-credential")
+		if marker == "" {
+			t.Fatal("the bootstrap named no deployment credential")
+		}
+		exec(t, st, `UPDATE user_tokens SET deployment_credential=FALSE WHERE id=?`, marker)
+		unseen(t, st, ctx, deactivate)
+		limit(t, 60*time.Second)
+		if result, err := lagging(t, ctx, deactivate, func() { exec(t, st, `UPDATE user_tokens SET deployment_credential=TRUE WHERE id=?`, marker) }); err != nil || result.Status != "deactivated" {
+			t.Fatalf("the waiting deactivation answered %+v, %v", result, err)
+		}
+		// A marker from before the claims has no holder, and its row decides.
+		exec(t, st, "UPDATE conveyor_locks SET holder='' WHERE `key`=?", lockRowKey("one-deployment-credential"))
+		if _, err := st.DeactivateAccount(ctx, owner.Email); !errors.Is(err, store.ErrInstanceAdministratorProtected) {
+			t.Fatalf("own deactivation with an unclaimed marker: %v", err)
+		}
+		if result, err := st.ReactivateAccount(ctx, user.Email); err != nil || result.Status != "active" {
+			t.Fatalf("reactivation with an unclaimed marker answered %+v, %v", result, err)
+		}
 	})
 }

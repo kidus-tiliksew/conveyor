@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
@@ -14,6 +15,110 @@ import (
 // (REQ-1/AC-1.2-AC-1.3; DEC-75(2)).
 type IdentityProvisioner interface {
 	ProvisionIdentityUser(context.Context, string, string) (core.IdentityUser, error)
+	// DeactivateAccount turns the account of an email address off, and
+	// ReactivateAccount turns it back on. Each changes the account's status
+	// and nothing else, so roles, invitations, credentials, sessions and task
+	// assignments wait unchanged. A real change records one deployment event
+	// in the same transaction. A repeat writes nothing and answers the same
+	// result. Both check again, under the locks that order them, that the
+	// caller still holds instance administration. ReactivateAccount also
+	// accepts the server host's own command, HostAccountActor with no
+	// credential.
+	DeactivateAccount(ctx context.Context, email string) (AccountStatusResult, error)
+	ReactivateAccount(ctx context.Context, email string) (AccountStatusResult, error)
+}
+
+// The two values of an account's status.
+const (
+	AccountActive      = "active"
+	AccountDeactivated = "deactivated"
+)
+
+// The deployment events of the two account status acts.
+const (
+	EventAccountDeactivated = "identity.account_deactivated"
+	EventAccountReactivated = "identity.account_reactivated"
+)
+
+// AccountStatusResult answers an account status act. After a deactivation
+// WorkspacesWithoutActiveOperator names, in order, each workspace the account
+// operates that has no active operator, but only where the caller holds a role.
+// OtherWorkspacesWithoutActiveOperator counts the rest, because a person must
+// not learn the ID of a workspace they cannot see. An archived workspace is in
+// neither. A reactivation answers an empty list and 0.
+type AccountStatusResult struct {
+	Status                               string   `json:"status"`
+	WorkspacesWithoutActiveOperator      []string `json:"workspaces_without_active_operator"`
+	OtherWorkspacesWithoutActiveOperator int      `json:"other_workspaces_without_active_operator"`
+}
+
+// AccountVacancy is one workspace that a deactivated account leaves without an
+// active operator. Visible reports whether the caller holds a role there.
+type AccountVacancy struct {
+	WorkspaceID string
+	Visible     bool
+}
+
+// NewAccountStatusResult builds the answer from the vacancies a store read.
+func NewAccountStatusResult(status string, vacancies []AccountVacancy) AccountStatusResult {
+	result := AccountStatusResult{Status: status, WorkspacesWithoutActiveOperator: []string{}}
+	for _, vacancy := range vacancies {
+		if vacancy.Visible {
+			result.WorkspacesWithoutActiveOperator = append(result.WorkspacesWithoutActiveOperator, vacancy.WorkspaceID)
+		} else {
+			result.OtherWorkspacesWithoutActiveOperator++
+		}
+	}
+	slices.Sort(result.WorkspacesWithoutActiveOperator)
+	return result
+}
+
+// AccountStatusEvent returns the kind and the payload of the event that a
+// change to status records.
+func AccountStatusEvent(status, userID, email string) (string, map[string]any) {
+	kind := EventAccountReactivated
+	if status == AccountDeactivated {
+		kind = EventAccountDeactivated
+	}
+	return kind, map[string]any{"user_id": userID, "email": email}
+}
+
+var (
+	// ErrInstanceAdministrationRequired refuses an account status act whose
+	// caller does not hold instance administration. It is not ErrNotFound, so
+	// a caller that lost the authority never learns whether the account exists.
+	ErrInstanceAdministrationRequired = errors.New("instance administration is required")
+	// ErrInstanceAdministratorProtected refuses to deactivate the account that
+	// holds instance administration, because nobody could turn it back on
+	// through the API.
+	ErrInstanceAdministratorProtected = errors.New("the account that holds instance administration cannot be deactivated")
+)
+
+// HostAccountActor is the actor of an account act that a person runs on the
+// server host, where access to the database is the authority.
+func HostAccountActor() Actor { return SystemActor("conveyor-cli") }
+
+// AccountStatusCaller returns the user ID whose instance administration a
+// change to status needs. The ID is empty for the host command, which may only
+// reactivate. Any other caller must be the person that its own credential
+// names, so a payload or a mismatched actor never lends authority.
+func AccountStatusCaller(ctx context.Context, status string) (string, error) {
+	actor, err := RequireActor(ctx)
+	if err != nil {
+		return "", err
+	}
+	credential, ok := CredentialFromContext(ctx)
+	if !ok {
+		if status == AccountActive && actor == HostAccountActor() {
+			return "", nil
+		}
+		return "", ErrInstanceAdministrationRequired
+	}
+	if credential.Kind != core.CredentialUser || credential.OwnerUserID == "" ||
+		actor != (Actor{ID: UserActorID(credential.OwnerUserID), Role: core.ActorUser}) {
+		return "", ErrInstanceAdministrationRequired
+	}
+	return credential.OwnerUserID, nil
 }
 
 // CallerIdentityStore reads only the authenticated caller. The caller user ID
@@ -142,6 +247,16 @@ const (
 	// IdentityHookCredentialStamped runs only after a stamp changed the
 	// credential row, so exactly the winning verification reaches it.
 	IdentityHookCredentialStamped = "credential_stamped"
+	// IdentityHookAccountStatusLocked runs after an account status act holds
+	// its locks and before it decides from the account's status.
+	IdentityHookAccountStatusLocked = "account_status_locked"
+	// IdentityHookAccountStatusAudit runs after an account status act staged
+	// the new status and before it appends the event.
+	IdentityHookAccountStatusAudit = "account_status_audit"
+	// IdentityHookStoreLockWaiting runs in the in-memory store when an
+	// identity write finds the store lock taken, before the write waits for
+	// it. The database stores report such a wait themselves.
+	IdentityHookStoreLockWaiting = "store_lock_waiting"
 )
 
 type identityTestHookKey struct{}

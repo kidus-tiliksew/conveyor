@@ -59,6 +59,7 @@ func (q *Queries) InsertLineageLink(ctx context.Context, arg InsertLineageLinkPa
 func (q *Queries) DeleteLineageLinks(ctx context.Context, workspaceID string) (int64, error) {
 	// Canonical directions include planning_session -consulted-> reference_document_version,
 	// task/work_order -consulted-> system_design_version,
+	// task -merge_judged-> system_design_version,
 	// requirement_version -derived_from-> reference_document_version,
 	// system_design_version -governs-> repository_path,
 	// system_design_version -proposed_by-> task/planning_session, and
@@ -71,7 +72,7 @@ func (q *Queries) DeleteLineageLinks(ctx context.Context, workspaceID string) (i
 	// verdict -flags_superseded-> decision.
 	tag, err := q.db.Exec(ctx, `DELETE FROM links WHERE workspace_id=$1
 		AND created_by_event_id IS NOT NULL AND kind = ANY(ARRAY[
-		'consulted','depends_on','derived_from','dispatches','materializes','merged_range','produced_blueprint',
+		'consulted','depends_on','derived_from','dispatches','materializes','merge_judged','merged_range','produced_blueprint',
 		'produced_requirement','produced_verdict','serves','submitted_as','submitted_range',
 		'supersedes','supports','versions'
 		,'governs','proposed_by','produced_design','produced_bundle','proposes','creates'

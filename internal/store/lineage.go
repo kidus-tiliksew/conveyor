@@ -275,6 +275,9 @@ func projectLineageEvent(workspace string, event core.Event) LineageEventProject
 			return emit(link(core.LineageTask, taskID, core.LineageSystemDesignVersion, destination, "consulted"))
 		}
 		return emit(link(core.LineagePlanningSession, text("session_id"), core.LineageSystemDesignVersion, destination, "consulted"))
+	case "system_design.merge_judged":
+		// The event has no task of its own, so the payload names the delivery.
+		return emit(link(core.LineageTask, text("delivery_task_id"), core.LineageSystemDesignVersion, core.SystemDesignVersionLineageID(text("document_id"), number("version")), "merge_judged"))
 	case "system_design.version_confirmed":
 		id, version, predecessor := text("document_id"), number("version"), number("supersedes_version")
 		versionID := core.SystemDesignVersionLineageID(id, version)
@@ -537,7 +540,7 @@ var projectorOwnedLineageKinds = map[string]struct{}{
 	"dispatches": {}, "produced_requirement": {}, "produced_blueprint": {}, "serves": {},
 	"versions": {}, "supersedes": {}, "submitted_as": {}, "submitted_range": {},
 	"merged_range": {}, "produced_verdict": {}, "supports": {}, "depends_on": {}, "materializes": {},
-	"consulted": {}, "derived_from": {},
+	"consulted": {}, "merge_judged": {}, "derived_from": {},
 	"governs": {}, "proposed_by": {}, "produced_design": {},
 	"produced_bundle": {}, "proposes": {}, "creates": {},
 	"plans": {}, "succeeded_by": {},
@@ -546,7 +549,8 @@ var projectorOwnedLineageKinds = map[string]struct{}{
 
 // Direction is part of the vocabulary contract even though ownership is keyed
 // only by kind: planning_session -consulted-> reference_document_version,
-// task/work_order -consulted-> system_design_version, and
+// task/work_order -consulted-> system_design_version,
+// task -merge_judged-> system_design_version, and
 // requirement_version -derived_from-> reference_document_version,
 // system_design_version -governs-> repository_path/task,
 // requirement/requirement_version -serves-> blueprint/task,

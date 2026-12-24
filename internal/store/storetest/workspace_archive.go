@@ -960,17 +960,22 @@ func runArchiveHook(t *testing.T, f archiveFixture) {
 	}
 	require := func(phase, workspace, want string) {
 		t.Helper()
-		got, err := st.GetWorkspaceGitHubWebhookSecretForUse(store.WithWorkspace(f.Context, workspace), workspace)
+		got, connectedAt, err := st.GetWorkspaceGitHubWebhookSecretForUse(store.WithWorkspace(f.Context, workspace), workspace)
 		if want == "" {
 			unknown := f.Workspace + "-unknown"
-			_, unknownErr := st.GetWorkspaceGitHubWebhookSecretForUse(store.WithWorkspace(f.Context, unknown), unknown)
-			if got != "" || !errors.Is(err, store.ErrNotFound) || err.Error() != unknownErr.Error() {
-				t.Fatalf("%s: a secret was returned=%t err=%v, want the answer of an unknown workspace (%v)", phase, got != "", err, unknownErr)
+			_, _, unknownErr := st.GetWorkspaceGitHubWebhookSecretForUse(store.WithWorkspace(f.Context, unknown), unknown)
+			if got != "" || !connectedAt.IsZero() || !errors.Is(err, store.ErrNotFound) || err.Error() != unknownErr.Error() {
+				t.Fatalf("%s: a secret was returned=%t with connection %s err=%v, want the answer of an unknown workspace (%v)", phase, got != "", connectedAt, err, unknownErr)
 			}
 			return
 		}
 		if err != nil || got != want {
 			t.Fatalf("%s: the secret of %s matches=%t err=%v", phase, workspace, got == want, err)
+		}
+		app, err := st.GetWorkspaceGitHubAppStatus(store.WithWorkspace(f.Context, workspace), workspace)
+		requireOK(t, err)
+		if connectedAt.IsZero() || !connectedAt.Equal(app.ConnectedAt) {
+			t.Fatalf("%s: the secret of %s came with connection %s, want %s", phase, workspace, connectedAt, app.ConnectedAt)
 		}
 	}
 	require("before the archive", f.Workspace, first)

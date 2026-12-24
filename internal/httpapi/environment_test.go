@@ -673,7 +673,7 @@ func TestEnvironmentKeyIsRefusedOnEveryRoute(t *testing.T) {
 	key := h.issue(environment.ID)
 	before := h.recorded()
 	routes := []struct{ method, path string }{
-		{http.MethodGet, "/v1/tasks"}, {http.MethodPost, "/v1/tasks"}, {http.MethodGet, "/v1/workspaces"}, {http.MethodGet, "/v1/me"}, {http.MethodGet, "/v1/tokens"}, {http.MethodPost, "/v1/tokens"}, {http.MethodPost, "/v1/users"},
+		{http.MethodGet, "/v1/tasks"}, {http.MethodPost, "/v1/tasks"}, {http.MethodGet, "/v1/workspaces"}, {http.MethodGet, "/v1/me"}, {http.MethodGet, "/v1/tokens"}, {http.MethodPost, "/v1/tokens"}, {http.MethodPost, "/v1/users"}, {http.MethodPost, "/v1/users/deactivate"}, {http.MethodPost, "/v1/users/reactivate"},
 		{http.MethodGet, "/v1/workspace/config"}, {http.MethodGet, "/v1/crates"}, {http.MethodPost, "/v1/artifacts"}, {http.MethodGet, "/v1/workspaces/alpha/changes"},
 		{http.MethodPost, "/mcp"}, {http.MethodGet, "/mcp"},
 		{http.MethodGet, "/v1/work-orders"}, {http.MethodGet, "/v1/work-orders/any/pull-request-template"}, {http.MethodPost, "/v1/work-orders/any/submit-for-review"}, {http.MethodPost, "/v1/work-orders/any/context-refresh"}, {http.MethodPost, "/v1/work-orders/any/usage"}, {http.MethodPost, "/v1/work-orders/any/verification/submit-verification"},
