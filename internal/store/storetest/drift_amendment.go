@@ -272,6 +272,16 @@ func runDriftAmendmentConformance(t *testing.T, factory RequirementFactory) {
 		x.assertDocumentResolved(t, drift.SystemDesignID, versions[1].Version, 1)
 	})
 
+	// The archive cases share one database and use workspaces of their own.
+	t.Run("archive closes requirement drift", func(t *testing.T) {
+		st, ctx, _ := newRequirementFixture(t, factory)
+		world := func(t *testing.T, name string) *archiveWorld { return newArchiveWorld(t, st, ctx, name) }
+		t.Run("LinkedArchive", func(t *testing.T) {
+			runRequirementArchiveDrift(t, world(t, "linked"), world(t, "linked-foreign"), true)
+		})
+		t.Run("DismissRequirementDrift", func(t *testing.T) { runDismissRequirementDrift(t, world(t, "dismiss")) })
+	})
+
 	// Each requirement is archived before its drift is recorded, so the rows
 	// do not depend on what archiving does to drift that is already open.
 	t.Run("archived drift amendment", func(t *testing.T) {
@@ -362,6 +372,122 @@ func runDriftAmendmentConformance(t *testing.T, factory RequirementFactory) {
 			})
 		}
 	})
+}
+
+// runRequirementArchiveDrift proves that a person's archive of a requirement
+// closes its open drift once, whatever raised the drift and whether or not it
+// names a design. With amend, a real pending amendment links the design drift.
+func runRequirementArchiveDrift(t *testing.T, w, foreign *archiveWorld, amend bool) {
+	w.foreign = foreign
+	doc, other := w.document(t, archiveReq, "archived-requirement", true), w.document(t, archiveReq, "other-requirement", true)
+	design := w.document(t, archiveDesign, "linked-design", true)
+	foreign.document(t, archiveReq, doc.id, true)
+	foreign.drift(t, "repository", monitor.DirectPush, doc.id, "")
+
+	repository := w.drift(t, "repository", monitor.DirectPush, doc.id, "")
+	var linked monitor.Drift
+	if amend {
+		linked = w.drift(t, "linked", monitor.LineagedMerge, "", design.id)
+		if proposed, err := w.monitor.ResolveDrift(w.as("setup"), linked.ID, "requirements_amended", doc.id); err != nil || proposed.RequirementID != doc.id || !proposed.ResolvedAt.IsZero() {
+			t.Fatalf("amendment=%+v err=%v, want open drift linked to %s", proposed, err, doc.id)
+		}
+	} else {
+		linked = w.drift(t, "linked", monitor.LineagedMerge, doc.id, design.id)
+	}
+	// These stay open: another requirement's drift, drift with no document, and
+	// the design's own drift. The last one is already closed.
+	w.drift(t, "other", monitor.DirectPush, other.id, "")
+	w.drift(t, "no-document", monitor.Revert, "", "")
+	w.drift(t, "design-only", monitor.LineagedMerge, "", design.id)
+	resolved := w.drift(t, "resolved", monitor.DirectPush, doc.id, "")
+	_, err := w.monitor.ResolveDrift(w.as("setup"), resolved.ID, "conflict_resolved", "")
+	requireOK(t, err)
+
+	replay := func(label string, drift monitor.Drift) {
+		w.quiet(t, label, func() {
+			got, err := w.monitor.ResolveDrift(w.as("resolver"), drift.ID, "requirements_amended", "")
+			if err != nil || got.Outcome != "document_archived" || got.ResolvedAt.IsZero() {
+				t.Fatalf("%s=%+v err=%v, want the archive's closure", label, got, err)
+			}
+		})
+	}
+	w.step(t, "archive", func() { requireOK(t, w.archive(w.as("archiver"), doc)) }, []string{"document " + doc.id, "drift repository", "drift linked"}, func(after archiveRecord) []archiveEvent {
+		events := append(w.closed(t, after, "archiver", repository, doc), w.closed(t, after, "archiver", linked, doc)...)
+		return append(events, w.audited("archived", "archiver", doc, 1))
+	})
+	w.quiet(t, "quiet repeat archive", func() { requireOK(t, w.archive(w.as("archiver"), doc)) })
+	replay("amendment retry after the archive", linked)
+
+	// The monitor checks only that a requirement exists, so it can record drift
+	// on an archived one. An amendment is refused and a repeat archive closes it.
+	late, lateLinked := w.drift(t, "late", monitor.ExternalPRMerge, doc.id, ""), w.drift(t, "late-linked", monitor.LineagedMerge, doc.id, design.id)
+	w.quiet(t, "amendment on an archived requirement", func() {
+		_, err := w.monitor.ResolveDrift(w.as("resolver"), late.ID, "requirements_amended", "")
+		requireArchiveError[*store.RequirementArchivedError](t, "amendment on an archived requirement", err)
+	})
+	w.quiet(t, "repeat archive without an actor", func() {
+		if err := w.archive(w.nobody(), doc); err == nil {
+			t.Fatal("a repeat archive without an actor succeeded")
+		}
+	})
+	w.step(t, "repeat archive", func() { requireOK(t, w.archive(w.as("second archiver"), doc)) }, []string{"drift late", "drift late-linked"}, func(after archiveRecord) []archiveEvent {
+		return append(w.closed(t, after, "second archiver", late, doc), w.closed(t, after, "second archiver", lateLinked, doc)...)
+	})
+	w.quiet(t, "quiet repeat archive after the closure", func() { requireOK(t, w.archive(w.as("archiver"), doc)) })
+
+	w.step(t, "restore", func() { requireOK(t, w.restore(w.as("restorer"), doc)) }, []string{"document " + doc.id}, func(archiveRecord) []archiveEvent {
+		return []archiveEvent{w.audited("restored", "restorer", doc, 1)}
+	})
+	replay("amendment retry after the restore", late)
+}
+
+// runDismissRequirementDrift proves that dismissing a requirement's only
+// proposal closes the drift that names it, after the archive is on record.
+func runDismissRequirementDrift(t *testing.T, w *archiveWorld) {
+	doc, live := w.document(t, archiveReq, "only-proposed", false), w.document(t, archiveReq, "live", true)
+	design := w.document(t, archiveDesign, "linked-design", true)
+	repository := w.drift(t, "repository", monitor.DirectPush, doc.id, "")
+	linked := w.drift(t, "linked", monitor.LineagedMerge, doc.id, design.id)
+	w.drift(t, "other", monitor.DirectPush, live.id, "")
+	w.drift(t, "no-document", monitor.Revert, "", "")
+
+	before := w.record(t)
+	after := w.step(t, "dismissal archive", func() { requireOK(t, w.dismiss(w.as("dismisser"), doc, 1)) },
+		[]string{"document " + doc.id, "versions " + doc.id, "drift repository", "drift linked"}, func(after archiveRecord) []archiveEvent {
+			events := append(w.dismissed("dismisser", doc, 1), w.closed(t, after, "dismisser", repository, doc)...)
+			return append(events, w.closed(t, after, "dismisser", linked, doc)...)
+		})
+	requireDismissalOrder(t, archiveReq, newArchiveEvents(t, "dismissal order", before, after))
+
+	w.quiet(t, "refused restore", func() {
+		requireArchiveError[*store.DocumentRestoreConflict](t, "restore of a dismissal archive", w.restore(w.as("restorer"), doc))
+	})
+	// The same reads see a person's archive and restore of another requirement.
+	other := w.drifts[2]
+	w.step(t, "person archive", func() { requireOK(t, w.archive(w.as("archiver"), live)) }, []string{"document " + live.id, "drift other"}, func(after archiveRecord) []archiveEvent {
+		return append(w.closed(t, after, "archiver", other, live), w.audited("archived", "archiver", live, 1))
+	})
+	w.step(t, "person restore", func() { requireOK(t, w.restore(w.as("restorer"), live)) }, []string{"document " + live.id}, func(archiveRecord) []archiveEvent {
+		return []archiveEvent{w.audited("restored", "restorer", live, 1)}
+	})
+	late := w.drift(t, "late", monitor.DirectPush, doc.id, "")
+	w.step(t, "repeat archive", func() { requireOK(t, w.archive(w.as("archiver"), doc)) }, []string{"drift late"}, func(after archiveRecord) []archiveEvent {
+		return w.closed(t, after, "archiver", late, doc)
+	})
+}
+
+// requireDismissalOrder checks the ledger order of a dismissal archive: the
+// dismissal, then the archive, then every closure.
+func requireDismissalOrder(t *testing.T, tier string, events []core.Event) {
+	t.Helper()
+	if len(events) < 3 || events[0].Kind != tier+".version_dismissed" || events[1].Kind != tier+".archived" {
+		t.Fatalf("dismissal archive order:%s\nwant the dismissal, the archive, then the closures", describeArchiveEvents(events))
+	}
+	for _, event := range events[2:] {
+		if event.Kind != "monitor.drift_reconciled" && event.Kind != "system_design.drift_resolved" {
+			t.Fatalf("dismissal archive order:%s\nwant only closures after the archive", describeArchiveEvents(events))
+		}
+	}
 }
 
 // archivedDriftAmendmentState is everything a refused amendment must leave

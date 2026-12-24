@@ -1,4 +1,5 @@
 import { onlineManager } from '@tanstack/react-query'
+import { type GroupKey, stageGroups } from './contracts'
 import {
   type NotificationCategories,
   type NotificationPreferences,
@@ -12,10 +13,10 @@ import {
 import { describeStagePreferenceField, type StagePreferenceStages, type StagePreferences } from './stage-preferences'
 import type {
   ActivityItem,
-  ActivityPage,
-  ActivitySummary,
   Artifact,
   BlueprintView,
+  BoardLanePage,
+  BoardLanesResponse,
   FindingLedgerEntry,
   InboxBand,
   InterventionAction,
@@ -223,81 +224,54 @@ export async function recordVerificationObservation(
   return response.json() as Promise<{ ID: string; EvidenceIDs: string[] }>
 }
 
-// The Board sends its whole filter family to the server, which narrows the
-// whole workspace history before paging (req-operator-next-action AC-6.12,
-// AC-6.13), so the browser never narrows a fully-loaded workspace itself. A
-// caller that names its query's workspace and abort signal reads that
-// workspace and can cancel the request (component-web-dashboard).
-async function fetchActivityPage(
-  path: string,
-  input: {
-    workspace: string
-    signal?: AbortSignal
-    limit: number
-    offset: number
-    filter?: Record<string, string | string[] | undefined>
-    cursor?: string
-    etag?: string
-    previous?: ActivityPage
-  },
-) {
-  const query = new URLSearchParams({ limit: String(input.limit), offset: String(input.offset) })
-  if (input.cursor) query.set('since', input.cursor)
-  for (const [key, value] of Object.entries(input.filter ?? {})) {
-    for (const entry of Array.isArray(value) ? value : value ? [value] : []) query.append(key, entry)
-  }
-  const headers = new Headers()
-  if (input.etag) headers.set('If-None-Match', input.etag)
-  const response = await fetch(workspaceURL(`${path}?${query}`, input.workspace), { headers, signal: input.signal })
-  if (response.status === 304 && input.previous) return input.previous
-  if (response.status === 400 && input.cursor) {
-    return fetchActivityPage(path, { ...input, cursor: undefined, etag: undefined, previous: undefined })
-  }
-  if (!response.ok) throw new Error(apiErrorMessage(await response.text(), response.statusText))
-  const incoming = (await response.json()) as ActivitySummary[]
-  // A representation can change through a read-time projection even when no
-  // task event advances its marker. The ETag detects that case; retrying cold
-  // prevents an empty delta from blessing stale summary data.
-  if (input.cursor && input.previous && incoming.length === 0 && response.headers.get('ETag') !== input.etag) {
-    return fetchActivityPage(path, { ...input, cursor: undefined, etag: undefined, previous: undefined })
-  }
-  const items =
-    input.cursor && input.previous ? mergeActivity(input.previous.items, incoming).slice(0, input.limit) : incoming
-  return {
-    items,
-    total: Number(response.headers.get('X-Conveyor-Total') ?? items.length),
-    limit: Number(response.headers.get('X-Conveyor-Limit') ?? input.limit),
-    offset: Number(response.headers.get('X-Conveyor-Offset') ?? input.offset),
-    cursor: response.headers.get('X-Conveyor-Cursor') ?? input.cursor,
-    etag: response.headers.get('ETag') ?? undefined,
-  } satisfies ActivityPage
-}
-
-function mergeActivity(current: ActivitySummary[], incoming: ActivitySummary[]): ActivitySummary[] {
-  const byID = new Map(current.map((item) => [item.task.id, item]))
-  for (const item of incoming) byID.set(item.task.id, item)
-  return [...byID.values()].sort((a, b) => {
-    const created = new Date(b.task.created_at).getTime() - new Date(a.task.created_at).getTime()
-    return created || a.task.id.localeCompare(b.task.id)
-  })
-}
-
-export function fetchActivity(input: {
+type BoardLaneRead = {
   workspace: string
   signal?: AbortSignal
   limit: number
-  offset: number
-  filter?: Record<string, string | string[] | undefined>
-  cursor?: string
-  etag?: string
-  previous?: ActivityPage
-}) {
-  return fetchActivityPage('/v1/activity', input)
+  // The Board sends its whole filter family to the server, which narrows the
+  // whole workspace history before it counts and pages, so the browser never
+  // narrows a loaded list itself.
+  filter?: Record<string, string[]>
 }
 
-// The caller's attention list spans their memberships, so it names no workspace.
-export function fetchCallerAttentionTasks(input: { limit: number; offset: number }) {
-  return fetchActivityPage('/v1/attention/tasks', { ...input, workspace: '' })
+function boardLaneURL(path: string, input: BoardLaneRead, page: Record<string, string>) {
+  const query = new URLSearchParams(page)
+  for (const [key, values] of Object.entries(input.filter ?? {})) {
+    for (const value of values) query.append(key, value)
+  }
+  return workspaceURL(`${path}?${query}`, input.workspace)
+}
+
+function isBoardLanePage(page: BoardLanePage | undefined) {
+  return Array.isArray(page?.items) && Number.isInteger(page?.total)
+}
+
+/**
+ * Reads the first page of every Board column. A held answer must come from this
+ * exact workspace, filter, and limit: its tag goes out with the request, and an
+ * unchanged board returns that same answer without a body to read.
+ */
+export async function fetchBoardLanes(input: BoardLaneRead & { held?: BoardLanesResponse }) {
+  const headers = new Headers()
+  if (input.held?.etag) headers.set('If-None-Match', input.held.etag)
+  const url = boardLaneURL('/v1/board/lanes', input, { limit: String(input.limit) })
+  const response = await fetch(url, { headers, signal: input.signal })
+  if (response.status === 304 && input.held) return input.held
+  if (!response.ok) throw new Error(apiErrorMessage(await response.text(), response.statusText))
+  const { lanes } = (await response.json()) as BoardLanesResponse
+  // A missing column would look like a column without work.
+  if (!stageGroups.every(({ key }) => isBoardLanePage(lanes?.[key]))) {
+    throw new Error('The server sent an answer without every column.')
+  }
+  return { lanes, etag: response.headers.get('ETag') ?? undefined } satisfies BoardLanesResponse
+}
+
+/** Reads one page of one Board column. An offset past the end returns no rows and the true total. */
+export async function fetchBoardLanePage(input: BoardLaneRead & { lane: GroupKey; offset: number }) {
+  const page = { limit: String(input.limit), offset: String(input.offset) }
+  const body = await getJSON<BoardLanePage>(boardLaneURL(`/v1/board/lanes/${input.lane}`, input, page), input.signal)
+  if (!isBoardLanePage(body)) throw new Error('The server sent an answer without its tasks.')
+  return body
 }
 
 export function fetchPendingProposals(workspace: string) {

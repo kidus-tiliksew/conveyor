@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -109,7 +110,7 @@ func (s *Store) RequirementExists(ctx context.Context, id string) (bool, error) 
 	return exists, err
 }
 
-func (s *Store) ResolveCausalSystemDesignMerge(ctx context.Context, documentID, repository, commitSHA string, causalEventID int64, driftID string, matchingPaths []string, recordConsulted bool) (monitor.SystemDesignMergeJudgment, error) {
+func (s *Store) ResolveCausalSystemDesignMerge(ctx context.Context, documentID, repository, commitSHA string, causalEventID int64, driftID string, matchingPaths []string, recordJudgment bool) (monitor.SystemDesignMergeJudgment, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ResolveCausalSystemDesignMerge")
 	if causalEventID <= 0 || commitSHA == "" {
 		return monitor.SystemDesignMergeJudgment{}, nil
@@ -133,6 +134,38 @@ func (s *Store) ResolveCausalSystemDesignMerge(ctx context.Context, documentID, 
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, lockKey); err != nil {
 			return err
 		}
+		readHeld := func() error {
+			var contextKind string
+			var attachedVersion int
+			contextErr := tx.QueryRow(ctx, `SELECT kind,COALESCE((payload_json->>'version')::integer,0)
+				FROM events WHERE workspace_id=$1 AND task_id=$2 AND (at, id) < ($5::timestamptz, $3::bigint)
+					AND kind IN ('task.context_design_added','task.context_design_removed')
+					AND payload_json->>'id'=$4 ORDER BY at DESC, id DESC LIMIT 1`, workspace(ctx), causalTaskID, causalEventID, documentID, causalAt).Scan(&contextKind, &attachedVersion)
+			if contextErr != nil && !errors.Is(contextErr, pgx.ErrNoRows) {
+				return contextErr
+			}
+			if contextErr == nil && contextKind == store.TaskContextDesignAdded {
+				result.AttachedVersion = attachedVersion
+			}
+			return nil
+		}
+		if recordJudgment {
+			// In a hand-off the design the task held decides, and a proposal
+			// does not. This check runs before any write, so a design the task
+			// did not hold leaves no suppression record and a judged merge
+			// writes nothing.
+			if err := readHeld(); err != nil || result.AttachedVersion <= 0 {
+				return err
+			}
+			// Earlier releases stored the judgment as a consultation with the
+			// delivery_no_revision marker. Any other consultation is a reading
+			// and judges nothing.
+			if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM events WHERE workspace_id=$1
+				AND (kind='system_design.merge_judged' OR kind='system_design.consulted' AND payload_json->>'consultation'='delivery_no_revision')
+				AND payload_json->>'document_id'=$2 AND payload_json->>'merge_event_id'=$3)`, workspace(ctx), documentID, strconv.FormatInt(causalEventID, 10)).Scan(&result.Judged); err != nil || result.Judged {
+				return err
+			}
+		}
 		var eventID int64
 		var version int
 		var confirmed bool
@@ -155,7 +188,6 @@ func (s *Store) ResolveCausalSystemDesignMerge(ctx context.Context, documentID, 
 			if existingErr == nil {
 				if existingDrift == driftID {
 					result.Proposal = monitor.ProposalSuppression{EventID: eventID, Status: existingStatus}
-					return nil
 				}
 			} else if !errors.Is(existingErr, pgx.ErrNoRows) {
 				return existingErr
@@ -172,41 +204,24 @@ func (s *Store) ResolveCausalSystemDesignMerge(ctx context.Context, documentID, 
 					return insertErr
 				}
 				result.Proposal = monitor.ProposalSuppression{EventID: eventID, Status: status}
+			}
+		}
+		if !recordJudgment {
+			if result.Proposal.EventID != 0 {
 				return nil
 			}
+			return readHeld()
 		}
-
-		var contextKind string
-		var attachedVersion int
-		contextErr := tx.QueryRow(ctx, `SELECT kind,COALESCE((payload_json->>'version')::integer,0)
-			FROM events WHERE workspace_id=$1 AND task_id=$2 AND (at, id) < ($5::timestamptz, $3::bigint)
-				AND kind IN ('task.context_design_added','task.context_design_removed')
-				AND payload_json->>'id'=$4 ORDER BY at DESC, id DESC LIMIT 1`, workspace(ctx), causalTaskID, causalEventID, documentID, causalAt).Scan(&contextKind, &attachedVersion)
-		if contextErr != nil && !errors.Is(contextErr, pgx.ErrNoRows) {
-			return contextErr
-		}
-		if contextErr == nil && contextKind == store.TaskContextDesignAdded {
-			result.AttachedVersion = attachedVersion
-		}
-		if !recordConsulted || result.AttachedVersion == 0 {
-			return nil
-		}
-		var exists bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM events WHERE workspace_id=$1
-			AND kind='system_design.consulted' AND payload_json->>'document_id'=$2
-			AND payload_json->>'merge_event_id'=$3)`, workspace(ctx), documentID, strconv.FormatInt(causalEventID, 10)).Scan(&exists); err != nil {
+		paths := slices.Clone(matchingPaths)
+		slices.Sort(paths)
+		if err := insertWorkspaceEvent(ctx, q, core.Event{Kind: "system_design.merge_judged", At: causalAt, Payload: core.JSONPayload(map[string]any{
+			"workspace_id": workspace(ctx), "document_id": documentID, "version": result.AttachedVersion,
+			"delivery_task_id": causalTaskID, "merge_event_id": causalEventID, "merge_head_sha": commitSHA,
+			"matching_paths": paths,
+		})}); err != nil {
 			return err
 		}
-		if !exists {
-			if err := insertWorkspaceEvent(ctx, q, core.Event{Kind: "system_design.consulted", At: causalAt, Payload: core.JSONPayload(map[string]any{
-				"workspace_id": workspace(ctx), "document_id": documentID, "version": result.AttachedVersion,
-				"delivery_task_id": causalTaskID, "merge_event_id": causalEventID, "merge_head_sha": commitSHA,
-				"matching_paths": matchingPaths, "consultation": "delivery_no_revision",
-			})}); err != nil {
-				return err
-			}
-		}
-		result.Consulted = true
+		result.Judged = true
 		return nil
 	})
 	return result, err
@@ -484,6 +499,22 @@ func (s *Store) ResolveDrift(ctx context.Context, id, outcome, requirementID str
 			return err
 		}
 		var err error
+		// Archive and dismissal lock the design before its drift. This outcome
+		// also needs both, so it finds the design without a lock, locks it, and
+		// then locks and checks the drift again.
+		var designVersion *int
+		designID := ""
+		if outcome == "design_document_updated" {
+			discovered, err := scanResolutionDrift(ctx, tx, id, "")
+			if err != nil {
+				return err
+			}
+			if designID = discovered.SystemDesignID; designID != "" && discovered.ResolvedAt.IsZero() {
+				if err = tx.QueryRow(ctx, `SELECT current_version FROM system_designs WHERE workspace_id=$1 AND id=$2 FOR UPDATE`, workspace(ctx), designID).Scan(&designVersion); err != nil {
+					return err
+				}
+			}
+		}
 		if drift, err = scanResolutionDrift(ctx, tx, id, " FOR UPDATE"); err != nil {
 			return err
 		}
@@ -495,15 +526,15 @@ func (s *Store) ResolveDrift(ctx context.Context, id, outcome, requirementID str
 			if drift.SystemDesignID == "" {
 				return fmt.Errorf("drift %s cannot resolve as design_document_updated without a system design", id)
 			}
-			var currentVersion *int
-			if err := tx.QueryRow(ctx, `SELECT current_version FROM system_designs WHERE workspace_id=$1 AND id=$2 FOR UPDATE`, workspace(ctx), drift.SystemDesignID).Scan(&currentVersion); err != nil {
-				return err
+			if drift.SystemDesignID != designID {
+				// The locked design is not the one this drift names now.
+				return store.ErrRetryable
 			}
-			if currentVersion == nil || *currentVersion <= drift.SystemDesignVersion {
+			if designVersion == nil || *designVersion <= drift.SystemDesignVersion {
 				return fmt.Errorf("drift %s requires a confirmed replacement version for system design %s", id, drift.SystemDesignID)
 			}
 			var confirmed bool
-			if err := tx.QueryRow(ctx, `SELECT confirmed FROM system_design_versions WHERE workspace_id=$1 AND document_id=$2 AND version=$3`, workspace(ctx), drift.SystemDesignID, *currentVersion).Scan(&confirmed); err != nil {
+			if err := tx.QueryRow(ctx, `SELECT confirmed FROM system_design_versions WHERE workspace_id=$1 AND document_id=$2 AND version=$3`, workspace(ctx), drift.SystemDesignID, *designVersion).Scan(&confirmed); err != nil {
 				return err
 			}
 			if !confirmed {

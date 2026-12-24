@@ -124,6 +124,13 @@ type Fixture struct {
 	// time. No command writes stale any more (component-work-orders
 	// invariant 5).
 	SeedStoredStaleWorkOrder func(t *testing.T, ctx context.Context, orderID string, exhausted bool, scheduledAt time.Time)
+	// SeedStoredArchive marks one live document of the bound workspace archived
+	// with no archive effects, as an earlier release left it: its open flags and
+	// open drift stay open. tier is a decision sweep tier. The write fails
+	// unless exactly one live document changed. Every public archive applies the
+	// effects now, so each test binary seeds the row directly. The archive
+	// repair and repeat cases require it and never skip.
+	SeedStoredArchive func(t *testing.T, ctx context.Context, tier, documentID string)
 	// SeedLifecycleCorrectionEdge appends one task or work-order event whose
 	// edge no lifecycle command would record, and returns it as stored. Every
 	// public writer checks its edge, so each test binary seeds it directly. The
@@ -291,6 +298,17 @@ type Fixture struct {
 	// done closes first. The in-memory backend reports the wait through the
 	// archive's own locking step and leaves it nil.
 	AwaitWorkspaceLockWait func(t *testing.T, ctx context.Context, workspace string, done <-chan struct{})
+	// PlanActAtomicFault makes the next plan act on one task fail at one step.
+	// PlanActAtomicRows returns every stored record of one task, or, for an
+	// empty task ID, the workspace's own records that a plan act can reach.
+	// Its tables come in a fixed order: the task, its plan versions, orders,
+	// events, jobs, risk records, and replay records. SeedPlanActAtomicReplay
+	// stores a replay record with a blank reason, as an earlier release did. No
+	// public writer or read offers any of them, so each test binary supplies
+	// all three. The PlanStateActs cases require them and never skip.
+	PlanActAtomicFault      func(t *testing.T, ctx context.Context, request PlanActAtomicFaultRequest) PlanActAtomicFault
+	PlanActAtomicRows       func(t *testing.T, ctx context.Context, taskID string) []PlanActAtomicRow
+	SeedPlanActAtomicReplay func(t *testing.T, ctx context.Context, replay PlanActAtomicReplay)
 }
 
 // The tables a RevocationRow comes from.
@@ -500,6 +518,7 @@ func RunAll(t *testing.T, factory Factory) {
 	run("PlanRiskOrders", func(t *testing.T) {
 		RunPlanRiskOrderConformance(t, factory.fresh(t, nil))
 	})
+	run("PlanStateActs", func(t *testing.T) { RunPlanStateActConformance(t, factory.fresh(t, nil)) })
 	run("LifecycleCorrections", func(t *testing.T) { runLifecycleCorrections(t, factory) })
 	run("LifecycleRules", func(t *testing.T) { RunLifecycleRules(t, factory.fresh(t, nil)) })
 	run("TaskApprovals", func(t *testing.T) {

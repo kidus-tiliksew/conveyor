@@ -18,6 +18,7 @@ import type {
   CrateStation,
   CrateTask,
 } from '../src/lib/types'
+import { isBoardLanePath } from './helpers/board-lanes'
 import { distinctWords, servedLine, withLine } from './crate-line-fixtures'
 import { test } from './helpers/bounded-detail'
 import { callerIdentity } from './helpers/caller-identity'
@@ -684,8 +685,8 @@ async function serveCrates(
   }
   const insightRequests: string[] = []
   const listRequests: string[] = []
-  // The workspace-wide activity read the Board's task order comes from.
-  const boardActivityReads: string[] = []
+  // The reads the Board's task order comes from.
+  const boardReads: string[] = []
   const created: Record<string, unknown>[] = []
   const crateCreates: Record<string, unknown>[] = []
   const patched: Record<string, unknown>[] = []
@@ -705,7 +706,7 @@ async function serveCrates(
     }
     if (path === '/v1/workspaces')
       return route.fulfill({ json: [{ id: 'demo', name: 'Demo', config_version: 1, created_at: createdAt }] })
-    if (path === '/v1/activity') boardActivityReads.push(url.search)
+    if (isBoardLanePath(path)) boardReads.push(`${path}${url.search}`)
     if (path === '/v1/me') return route.fulfill({ json: callerIdentity({ id: `usr_${role}`, role }, request) })
     if (path === '/v1/workspace')
       return route.fulfill({
@@ -916,7 +917,7 @@ async function serveCrates(
     insightRequests,
     briefingGets,
     briefingPosts,
-    boardActivityReads,
+    boardReads,
   }
 }
 
@@ -1801,7 +1802,7 @@ test('a crate task opens in the task sheet over the crate page, which stays moun
 
   // No Board activity read, and no second briefing post.
   await page.waitForTimeout(300)
-  expect(server.boardActivityReads).toEqual([])
+  expect(server.boardReads).toEqual([])
   expect(server.briefingPosts).toEqual([lineCrate.id])
 })
 

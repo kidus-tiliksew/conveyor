@@ -110,16 +110,28 @@ func (p taskIntakePlan) apply(payload map[string]any) {
 	}
 }
 
+// requirePlanActReason refuses a blank --reason of a plan act, so the command
+// stops before it reads a plan or sends a request.
+func requirePlanActReason(reason string) error {
+	if strings.TrimSpace(reason) == "" {
+		return fmt.Errorf("--reason is required")
+	}
+	return nil
+}
+
 func taskPlanStateCmd() *cobra.Command {
 	var reason string
 	cmd := &cobra.Command{
-		Use:   "plan-state <task-id> needed|not-required [--reason <text>]",
+		Use:   "plan-state <task-id> needed|not-required --reason <text>",
 		Short: "Set whether a task requires a plan",
-		Long: "Sets the task's plan state to needed or not-required with an optional operator reason. " +
+		Long: "Sets the task's plan state to needed or not-required and records your reason, which is required. " +
 			"The server opens or cancels the task's plan work order to match, keeps every earlier plan version, " +
 			"and refuses the change while an implementation work order of the task is claimed.",
 		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := requirePlanActReason(reason); err != nil {
+				return err
+			}
 			requestID, err := newReviewSeatRequestID()
 			if err != nil {
 				return err
@@ -127,7 +139,7 @@ func taskPlanStateCmd() *cobra.Command {
 			return runTaskSetPlanState(newClient(), cmd.OutOrStdout(), args[0], args[1], reason, requestID)
 		},
 	}
-	cmd.Flags().StringVarP(&reason, "reason", "r", "", "operator reason recorded with the change")
+	cmd.Flags().StringVarP(&reason, "reason", "r", "", "reason recorded with the change (required)")
 	return cmd
 }
 
@@ -161,15 +173,19 @@ func runTaskSetPlanState(c *client, w io.Writer, taskID, value, reason, requestI
 func taskAttachPlanCmd() *cobra.Command {
 	var reason, planFile, planBase string
 	cmd := &cobra.Command{
-		Use:   "attach-plan <task-id> --plan-file <path|-> [--plan-base <commit>] [--reason <text>]",
+		Use:   "attach-plan <task-id> --plan-file <path|-> --reason <text> [--plan-base <commit>]",
 		Short: "Attach an execution plan to a task for approval",
 		Long: "Records the plan as the task's next plan version and sets its plan state to plan awaiting approval. " +
+			"It also records your reason, which is required. " +
 			"Approval comes only through the plan approval gate. The server refuses the act unless the task's plan state is " +
 			"needed or not-required and no implementation work order of the task is claimed.",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if !cmd.Flags().Changed("plan-file") {
 				return fmt.Errorf("--plan-file is required")
+			}
+			if err := requirePlanActReason(reason); err != nil {
+				return err
 			}
 			plan, err := readPlanFile(planFile, cmd.InOrStdin())
 			if err != nil {
@@ -184,7 +200,7 @@ func taskAttachPlanCmd() *cobra.Command {
 	}
 	cmd.Flags().StringVar(&planFile, "plan-file", "", "file holding the execution plan, or - for standard input (required)")
 	cmd.Flags().StringVar(&planBase, "plan-base", "", "full commit ID the plan was read against")
-	cmd.Flags().StringVarP(&reason, "reason", "r", "", "operator reason recorded with the act")
+	cmd.Flags().StringVarP(&reason, "reason", "r", "", "reason recorded with the act (required)")
 	return cmd
 }
 

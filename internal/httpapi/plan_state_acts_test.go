@@ -1,10 +1,13 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -77,7 +80,7 @@ func seedPlanActsTask(t *testing.T, st store.Store, id string, seed planActsFixt
 // component-plan-state invariant 4's refusals with 409 (component-task-lifecycle
 // invariants 44 and 45; req-task-plan-state AC-3.1).
 func TestPolicyPlanStateBodyRules(t *testing.T) {
-	_, st, handler := policyHTTPFixture(t)
+	server, st, handler := policyHTTPFixture(t)
 	seedPlanActsTask(t, st, "plan-policy", planActsFixtureTask{state: core.TaskQueued, next: core.StageTriage, planState: core.PlanNeeded})
 	seedPlanActsTask(t, st, "plan-claimed", planActsFixtureTask{state: core.TaskRunning, next: core.StageImplement, planState: core.PlanNotRequired, order: core.StageImplement, claimed: true})
 	for _, tc := range []struct {
@@ -98,8 +101,9 @@ func TestPolicyPlanStateBodyRules(t *testing.T) {
 		{"plan-policy", `{"plan_state":"not_required","reason":"small change","request_id":"ps-11"}`, http.StatusOK},
 		{"plan-policy", `{"plan_state":"not_required","reason":"small change","request_id":"ps-11"}`, http.StatusOK},
 		{"plan-policy", `{"plan_state":"needed","reason":"small change","request_id":"ps-11"}`, http.StatusConflict},
-		{"plan-policy", `{"plan_state":"needed","reason":" ","request_id":"ps-12"}`, http.StatusOK},
-		{"plan-policy", `{"plan_state":"not_required","reason":"","request_id":"ps-13"}`, http.StatusOK},
+		{"plan-policy", `{"plan_state":"needed","reason":" ","request_id":"ps-12"}`, http.StatusBadRequest},
+		{"plan-policy", `{"plan_state":"needed","reason":"","request_id":"ps-13"}`, http.StatusBadRequest},
+		{"plan-policy", `{"plan_state":"needed","request_id":"ps-14"}`, http.StatusBadRequest},
 	} {
 		response := planActsRequest(t, handler, http.MethodPost, "/v1/tasks/"+tc.task+"/policy", tc.body)
 		if response.Code != tc.status {
@@ -113,6 +117,232 @@ func TestPolicyPlanStateBodyRules(t *testing.T) {
 	if stored.PlanState != core.PlanNotRequired {
 		t.Fatalf("plan state = %s", stored.PlanState)
 	}
+
+	t.Run("matrix", func(t *testing.T) {
+		const proceeds, blank, alone = "", planActAtomicRouteReason, "plan_state must be the only policy field in its change"
+		rows := []struct{ name, fields, blank, reasoned string }{
+			{"plan_state alone", `"plan_state":"not_required"`, blank, proceeds},
+			{"plan_state beside null fields", `"plan_state":"not_required","verify_stage":null,"later_round_review":null`, blank, proceeds},
+			{"plan_state and verify_stage", `"plan_state":"not_required","verify_stage":true`, alone, alone},
+			{"plan_state and empty stage_timeouts", `"plan_state":"not_required","stage_timeouts":{}`, alone, alone},
+			{"review settings", `"review_distinct_models":true`, blank, proceeds},
+			{"verify_stage", `"verify_stage":true`, blank, proceeds},
+			{"later_round_review alone", `"later_round_review":"full"`, blank, proceeds},
+			{"an invalid plan_state", `"plan_state":"completed"`, "plan_state must be needed or not_required", "plan_state must be needed or not_required"},
+		}
+		for i, row := range rows {
+			id := fmt.Sprintf("matrix-%d", i)
+			seedPlanActsTask(t, st, id, planActsFixtureTask{state: core.TaskQueued, next: core.StageTriage, planState: core.PlanNeeded})
+			for j, reason := range []string{"", `,"reason":""`, `,"reason":" \t\n "`, `,"reason":" a reason "`} {
+				want := row.blank
+				if j == 3 {
+					want = row.reasoned
+				}
+				body := fmt.Sprintf(`{%s,"request_id":"%s-%d"%s}`, row.fields, id, j, reason)
+				before := planActAtomicRouteState(t, st, id)
+				response := planActsRequest(t, handler, http.MethodPost, "/v1/tasks/"+id+"/policy", body)
+				if want == proceeds {
+					if response.Code != http.StatusOK || planActAtomicRouteState(t, st, id) == before {
+						t.Fatalf("%s %s: %d %s, want an accepted change", row.name, body, response.Code, response.Body)
+					}
+					continue
+				}
+				requirePlanActAtomicRefusal(t, row.name+" "+body, response, http.StatusBadRequest, want)
+				if after := planActAtomicRouteState(t, st, id); after != before {
+					t.Fatalf("%s: a refused change wrote\n%s\nwant\n%s", row.name, after, before)
+				}
+			}
+		}
+	})
+
+	t.Run("order", func(t *testing.T) {
+		seedPlanActsTask(t, st, "plan-order", planActsFixtureTask{state: core.TaskQueued, next: core.StageTriage, planState: core.PlanNeeded})
+		requirePlanActAtomicCredentialFirst(t, server, st, "/v1/tasks/plan-order/policy", `{"plan_state":"not_required","reason":"x","request_id":"order-valid"}`)
+		for name, tc := range map[string]struct{ body, want string }{
+			"mixed fields before a missing request ID": {`{"plan_state":"not_required","verify_stage":true}`, "plan_state must be the only policy field in its change"},
+			"a missing request ID before the reason":   {`{"plan_state":"not_required"}`, "nonblank request_id is required"},
+			"the reason of a change without a plan":    {`{"verify_stage":true,"request_id":"order-verify"}`, planActAtomicRouteReason},
+		} {
+			requirePlanActAtomicRefusal(t, name, planActsRequest(t, handler, http.MethodPost, "/v1/tasks/plan-order/policy", tc.body), http.StatusBadRequest, tc.want)
+		}
+	})
+
+	// The review-only exception skips the claim check. It does not skip the
+	// reason.
+	t.Run("review exception", func(t *testing.T) {
+		path := "/v1/tasks/plan-claimed/policy"
+		requirePlanActAtomicRefusal(t, "a later round setting without a reason", planActsRequest(t, handler, http.MethodPost, path, `{"later_round_review":"full","request_id":"later-blank"}`), http.StatusBadRequest, planActAtomicRouteReason)
+		requirePlanActAtomicRefusal(t, "another setting of a claimed task", planActsRequest(t, handler, http.MethodPost, path, `{"verify_stage":true,"reason":"x","request_id":"later-verify"}`), http.StatusConflict, "claimed attempt")
+		if response := planActsRequest(t, handler, http.MethodPost, path, `{"later_round_review":"full","reason":"x","request_id":"later-reason"}`); response.Code != http.StatusOK {
+			t.Fatalf("a later round setting of a claimed task: %d %s", response.Code, response.Body)
+		}
+	})
+
+	t.Run("replay", func(t *testing.T) {
+		seedPlanActsTask(t, st, "plan-replay", planActsFixtureTask{state: core.TaskQueued, next: core.StageImplement, planState: core.PlanNotRequired, order: core.StageImplement})
+		requirePlanActAtomicRouteReplay(t, server, st, handler, "plan-replay", "/v1/tasks/plan-replay/policy", "task.setup.changed", map[string]any{"plan_state": "needed"})
+	})
+}
+
+// planActAtomicRouteReason is the routes' answer to a blank reason. The store
+// words the same refusal differently, so the text shows which check answered.
+const planActAtomicRouteReason = "A nonblank reason is required. Nothing changed. Send the request again with a reason."
+
+func requirePlanActAtomicRefusal(t *testing.T, name string, response *httptest.ResponseRecorder, status int, text string) {
+	t.Helper()
+	var body map[string]string
+	if response.Code != status || json.Unmarshal(response.Body.Bytes(), &body) != nil || !strings.Contains(body["error"], text) {
+		t.Fatalf("%s: %d %s, want %d with %q", name, response.Code, response.Body, status, text)
+	}
+}
+
+// planActAtomicRouteState serializes everything that a plan act can write for
+// one task.
+func planActAtomicRouteState(t *testing.T, st store.Store, id string) string {
+	t.Helper()
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
+	var state []any
+	add := func(value any, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		state = append(state, value)
+	}
+	task, err := st.GetTask(ctx, id)
+	add(task, err)
+	for version := 1; ; version++ {
+		spec, ok, err := st.GetSpecVersion(ctx, id, version)
+		if err == nil && !ok {
+			break
+		}
+		add(spec, err)
+	}
+	orders, err := st.ListTaskWorkOrdersStored(ctx, id)
+	add(orders, err)
+	events, err := st.ListEvents(ctx, id)
+	add(events, err)
+	jobs, err := st.ListJobs(ctx, id)
+	add(jobs, err)
+	return planActsJSON(t, state)
+}
+
+// planActAtomicLockStore counts the entries into the task side-effect lock.
+type planActAtomicLockStore struct {
+	store.Store
+	entered *int
+}
+
+func (s planActAtomicLockStore) WithTaskSideEffectLock(ctx context.Context, taskID string, fn func(context.Context) error) error {
+	*s.entered++
+	return s.Store.WithTaskSideEffectLock(ctx, taskID, fn)
+}
+
+// requirePlanActAtomicCredentialFirst checks that the route judges the caller
+// before it reads the body. A malformed body answers a viewer with the
+// refusal of the credential: 403 for a dashboard session without its request
+// proof, and the hidden workspace's 404 for a token, because a viewer cannot
+// operate gates. The same body answers an operator with 400, and the operator's
+// valid body is accepted.
+func requirePlanActAtomicCredentialFirst(t *testing.T, server *Server, st store.Store, path, valid string) {
+	t.Helper()
+	members := &membershipFixture{workspaces: []core.Workspace{{ID: "demo"}}, roles: map[string]map[string]core.WorkspaceRole{
+		"viewer": {"demo": core.WorkspaceRoleViewer}, "operator": {"demo": core.WorkspaceRoleOperator}}}
+	gated := NewServer(st)
+	gated.ConfigProvider, gated.WorkOrders = server.ConfigProvider, server.WorkOrders
+	gated.Workspaces, gated.Memberships = members, members
+	gated.Credentials = staticCredentialVerifier{
+		"viewer-session": {ID: "session_viewer", OwnerUserID: "viewer", Kind: core.CredentialUser, Scope: core.CredentialScopeUser, Method: core.CredentialMethodSession},
+		"viewer-token":   {ID: "pat_viewer", OwnerUserID: "viewer", Kind: core.CredentialUser, Scope: core.CredentialScopeUser},
+		"operator-token": {ID: "pat_operator", OwnerUserID: "operator", Kind: core.CredentialUser, Scope: core.CredentialScopeUser},
+	}
+	handler := gated.Handler()
+	for _, tc := range []struct {
+		token, body string
+		status      int
+	}{
+		{"viewer-session", `{`, http.StatusForbidden},
+		{"viewer-token", `{`, http.StatusNotFound},
+		{"operator-token", `{`, http.StatusBadRequest},
+		{"operator-token", valid, http.StatusOK},
+	} {
+		request := httptest.NewRequest(http.MethodPost, path+"?workspace_id=demo", strings.NewReader(tc.body))
+		request.Header.Set("Authorization", "Bearer "+tc.token)
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		if response.Code != tc.status {
+			t.Fatalf("%s with body %.20s: %d %s, want %d", tc.token, tc.body, response.Code, response.Body, tc.status)
+		}
+		if tc.status == http.StatusNotFound && response.Body.String() != canonicalWorkspaceNotFoundBody() {
+			t.Fatalf("%s: %s, want the hidden workspace", tc.token, response.Body)
+		}
+	}
+}
+
+// requirePlanActAtomicRouteReplay refuses a blank reason on a fresh and on a
+// used request ID without entering the task lock, stores the trimmed reason
+// once in an event of kind, and replays a retry with the same result.
+func requirePlanActAtomicRouteReplay(t *testing.T, server *Server, st store.Store, handler http.Handler, id, path, kind string, fields map[string]any) {
+	t.Helper()
+	entered := 0
+	watched := planActAtomicLockStore{st, &entered}
+	server.Store, server.WorkOrders.Store = watched, watched
+	t.Cleanup(func() { server.Store, server.WorkOrders.Store = st, st })
+	post := func(requestID string, reason any) *httptest.ResponseRecorder {
+		t.Helper()
+		body := maps.Clone(fields)
+		body["request_id"] = requestID
+		if reason != nil {
+			body["reason"] = reason
+		}
+		return planActsRequest(t, handler, http.MethodPost, path, planActsJSON(t, body))
+	}
+	refuse := func(requestID string) {
+		t.Helper()
+		before, locks := planActAtomicRouteState(t, st, id), entered
+		for _, reason := range []any{nil, "", " \t\n "} {
+			requirePlanActAtomicRefusal(t, fmt.Sprintf("request %s with reason %#v", requestID, reason), post(requestID, reason), http.StatusBadRequest, planActAtomicRouteReason)
+			if entered != locks {
+				t.Fatalf("request %s with reason %#v entered the task lock", requestID, reason)
+			}
+		}
+		if after := planActAtomicRouteState(t, st, id); after != before {
+			t.Fatalf("a blank reason wrote\n%s\nwant\n%s", after, before)
+		}
+	}
+	refuse("fresh-" + id)
+	first := post("used-"+id, "  the design changed\n")
+	if first.Code != http.StatusOK || entered == 0 {
+		t.Fatalf("a reasoned act: %d %s after %d lock entries", first.Code, first.Body, entered)
+	}
+	events, err := st.ListEvents(store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo"), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var recorded []string
+	for _, event := range events {
+		var payload struct {
+			Reason    string `json:"reason"`
+			RequestID string `json:"request_id"`
+		}
+		if event.Kind == kind && json.Unmarshal(event.Payload, &payload) == nil && payload.RequestID == "used-"+id {
+			recorded = append(recorded, payload.Reason)
+		}
+	}
+	if !slices.Equal(recorded, []string{"the design changed"}) {
+		t.Fatalf("the %s events hold the reasons %q, want one trimmed reason", kind, recorded)
+	}
+	accepted := planActAtomicRouteState(t, st, id)
+	if retry := post("used-"+id, "the design changed"); retry.Code != http.StatusOK || retry.Body.String() != first.Body.String() {
+		t.Fatalf("retry: %d %s, want the first result %s", retry.Code, retry.Body, first.Body)
+	}
+	if conflict := post("used-"+id, "another reason"); conflict.Code != http.StatusConflict {
+		t.Fatalf("a used request ID with another reason: %d %s", conflict.Code, conflict.Body)
+	}
+	if after := planActAtomicRouteState(t, st, id); after != accepted {
+		t.Fatalf("a retry wrote\n%s\nwant\n%s", after, accepted)
+	}
+	refuse("used-" + id)
 }
 
 // TestAttachPlanRoute covers POST /v1/tasks/{id}/plan: the strict body, the
@@ -195,10 +425,33 @@ func TestAttachPlanRoute(t *testing.T) {
 	if latest, ok, err := st.GetLatestSpecVersion(ctx, "plan-attach-earlier"); err != nil || !ok || latest.Version != 1 {
 		t.Fatalf("retry recorded a new plan version: %+v ok=%t err=%v", latest, ok, err)
 	}
-	seedPlanActsTask(t, st, "plan-attach-no-reason", planActsFixtureTask{state: core.TaskQueued, next: core.StageImplement, planState: core.PlanNotRequired, order: core.StageImplement})
-	if noReason := planActsRequest(t, handler, http.MethodPost, "/v1/tasks/plan-attach-no-reason/plan", body(map[string]any{"plan": httpPlan, "request_id": "attach-no-reason"})); noReason.Code != http.StatusOK {
-		t.Fatalf("attach without reason: %d %s", noReason.Code, noReason.Body)
-	}
+	// The blank reason comes last among the body checks, so an earlier refusal
+	// keeps its own text, an identical retry of an earlier plan included.
+	t.Run("order", func(t *testing.T) {
+		seedPlanActsTask(t, st, "plan-attach-order", planActsFixtureTask{state: core.TaskQueued, next: core.StageImplement, planState: core.PlanNotRequired})
+		requirePlanActAtomicCredentialFirst(t, server, st, "/v1/tasks/plan-attach-order/plan", body(map[string]any{"plan": httpPlan, "reason": "x", "request_id": "order-valid-attach"}))
+		for name, tc := range map[string]struct {
+			fields map[string]any
+			want   string
+		}{
+			"a missing request ID":        {map[string]any{"plan": httpPlan}, "nonblank request_id is required"},
+			"a missing plan":              {map[string]any{"request_id": "o-1"}, "plan is required"},
+			"an invalid plan":             {map[string]any{"plan": "## Approach\nOnly an approach.", "request_id": "o-2"}, "invalid plan: "},
+			"an earlier five-section one": {map[string]any{"plan": fiveSectionHTTPPlan, "request_id": "attach-earlier"}, "What changes"},
+			"a short base commit":         {map[string]any{"plan": httpPlan, "base_commit": "abc123", "request_id": "o-3"}, "base_commit must be a full commit ID"},
+			"an unknown task":             {map[string]any{"plan": httpPlan, "request_id": "o-4"}, planActAtomicRouteReason},
+		} {
+			path := "/v1/tasks/plan-attach-earlier/plan"
+			if name == "an unknown task" {
+				path = "/v1/tasks/plan-absent/plan"
+			}
+			requirePlanActAtomicRefusal(t, name, planActsRequest(t, handler, http.MethodPost, path, body(tc.fields)), http.StatusBadRequest, tc.want)
+		}
+	})
+	t.Run("replay", func(t *testing.T) {
+		seedPlanActsTask(t, st, "plan-attach-reason", planActsFixtureTask{state: core.TaskQueued, next: core.StageImplement, planState: core.PlanNotRequired, order: core.StageImplement})
+		requirePlanActAtomicRouteReplay(t, server, st, handler, "plan-attach-reason", "/v1/tasks/plan-attach-reason/plan", "spec.version_created", map[string]any{"plan": httpPlan})
+	})
 }
 
 // TestPlanActsMatchWhatTheRoutesAccept reads plan_acts on GET /v1/tasks/{id}

@@ -43,6 +43,15 @@ var triageRouteAliasKeys = []struct{ key, setting string }{
 // deployment file names none (component-runtime).
 var policyStageTimeoutDefaults = map[string]string{"spec": "30m", "implement": "4h", "review": "1h", "verify": "1h"}
 
+// A deployment file that names no triage model takes these triage settings.
+// They are the values conveyor init wrote into each file while it still stated
+// them, so a file without them runs the same way as one of those files.
+const (
+	deploymentFallbackTriageModel       = "gpt-5.6-luna"
+	deploymentFallbackTriageEffort      = "high"
+	deploymentFallbackTriageTimeoutText = "20m"
+)
+
 // LoadDeployment reads the server's deployment file. Execution detail that a
 // file written before DEC-56 still carries is removed before validation and
 // named through logf, without values. Unknown unrelated keys still fail.
@@ -78,11 +87,11 @@ func ParseDeployment(data []byte, path string, logf func(string, ...any)) (*Conf
 		return nil, fmt.Errorf("parse %s: %w", path, err)
 	}
 	c.RiskPolicy = riskPolicy
-	return normalizeDeployment(&c, path)
+	return normalizeDeploymentSettings(&c, path, true)
 }
 
 // MarshalDeployment renders the deployment file that conveyor init writes:
-// policy and control-plane settings only. It never emits harnesses, setups,
+// policy, and control-plane settings when c holds them. It never emits harnesses, setups,
 // routing, a stage harness, model, model policy, or effort, review seat
 // contents, or first_activity_timeout. It never emits database.url, which can
 // hold a password: the file names the backend and the loader takes the URL
@@ -344,8 +353,17 @@ func promoteLegacyDefaultSetup(root map[string]any) {
 // normalizeDeployment validates a stripped deployment file. It shares the
 // scalar and planning rules of the client loader but resolves only the
 // in-process triage route and policy stage timeouts, so no executor model,
-// harness, or effort is required or retained.
+// harness, or effort is required or retained. It refuses settings without a
+// triage model; only a deployment file takes the built-in triage settings.
 func normalizeDeployment(c *Config, path string) (*Config, error) {
+	return normalizeDeploymentSettings(c, path, false)
+}
+
+// normalizeDeploymentSettings does the work of normalizeDeployment. With
+// fillMissingTriage it completes settings that name no triage model in place of
+// refusing them. Settings that name a model never take a built-in value, because
+// such a file already loads and must keep its meaning.
+func normalizeDeploymentSettings(c *Config, path string, fillMissingTriage bool) (*Config, error) {
 	for _, grant := range c.KitPermissions {
 		if err := grant.Validate(); err != nil {
 			return nil, err
@@ -416,7 +434,16 @@ func normalizeDeployment(c *Config, path string) (*Config, error) {
 	triage.Model = strings.TrimSpace(triage.Model)
 	triage.Effort = strings.TrimSpace(triage.Effort)
 	if triage.Model == "" {
-		return nil, fmt.Errorf("execution_settings.control_plane.triage.model is required")
+		if !fillMissingTriage {
+			return nil, fmt.Errorf("execution_settings.control_plane.triage.model is required")
+		}
+		triage.Model = deploymentFallbackTriageModel
+		if triage.Effort == "" {
+			triage.Effort = deploymentFallbackTriageEffort
+		}
+		if strings.TrimSpace(triage.TimeoutText) == "" {
+			triage.TimeoutText = deploymentFallbackTriageTimeoutText
+		}
 	}
 	if triage.Effort != "" && !validResponsesEffort(triage.Effort) {
 		return nil, errors.New("execution_settings.control_plane.triage.effort must be minimal, low, medium, or high")

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -144,7 +145,7 @@ func (m *memory) RequirementExists(ctx context.Context, id string) (bool, error)
 	return exists, nil
 }
 
-func (m *memory) ResolveCausalSystemDesignMerge(ctx context.Context, documentID, repository, commitSHA string, causalEventID int64, driftID string, matchingPaths []string, recordConsulted bool) (monitor.SystemDesignMergeJudgment, error) {
+func (m *memory) ResolveCausalSystemDesignMerge(ctx context.Context, documentID, repository, commitSHA string, causalEventID int64, driftID string, matchingPaths []string, recordJudgment bool) (monitor.SystemDesignMergeJudgment, error) {
 	if _, err := RequireActor(ctx); err != nil {
 		return monitor.SystemDesignMergeJudgment{}, err
 	}
@@ -184,7 +185,46 @@ func (m *memory) ResolveCausalSystemDesignMerge(ctx context.Context, documentID,
 	}
 	result.CausalEventValid = true
 	// Causal windows compare chronological (at, id) tuples, never numeric IDs
-	// alone, matching the durable backends (component-persistence; DEC-39).
+	// alone, matching the durable backends.
+	readHeld := func() {
+		causalEvents := make([]core.Event, 0, len(m.events[causal.TaskID]))
+		for _, event := range m.events[causal.TaskID] {
+			if TaskEventBefore(event, causal) {
+				causalEvents = append(causalEvents, event)
+			}
+		}
+		_, designs := ActiveTaskContextReferences(ChronologicalTaskEvents(causalEvents))
+		result.AttachedVersion = designs[documentID]
+	}
+	if recordJudgment {
+		// In a hand-off the design the task held decides, and a proposal does
+		// not. This check runs before any write, so a design the task did not
+		// hold leaves no suppression record and a judged merge writes nothing.
+		readHeld()
+		if result.AttachedVersion <= 0 {
+			return result, nil
+		}
+		for _, event := range m.events[""] {
+			if event.Kind != "system_design.merge_judged" && event.Kind != "system_design.consulted" {
+				continue
+			}
+			var payload struct {
+				WorkspaceID  string `json:"workspace_id"`
+				DocumentID   string `json:"document_id"`
+				MergeEventID int64  `json:"merge_event_id"`
+				Consultation string `json:"consultation"`
+			}
+			if json.Unmarshal(event.Payload, &payload) != nil || payload.WorkspaceID != workspace || payload.DocumentID != documentID || payload.MergeEventID != causalEventID {
+				continue
+			}
+			// Earlier releases stored the judgment as a consultation with this
+			// marker. Any other consultation is a reading and judges nothing.
+			if event.Kind == "system_design.merge_judged" || payload.Consultation == "delivery_no_revision" {
+				result.Judged = true
+				return result, nil
+			}
+		}
+	}
 	var latest int64
 	var latestEvent core.Event
 	var proposalVersion int
@@ -212,7 +252,6 @@ func (m *memory) ResolveCausalSystemDesignMerge(ctx context.Context, documentID,
 			consumed = true
 			if fmt.Sprint(activity.Payload["drift_id"]) == driftID {
 				result.Proposal = monitor.ProposalSuppression{EventID: latest, Status: fmt.Sprint(activity.Payload["proposal_status"])}
-				return result, nil
 			}
 			break
 		}
@@ -228,40 +267,22 @@ func (m *memory) ResolveCausalSystemDesignMerge(ctx context.Context, documentID,
 				Payload: map[string]any{"document_id": documentID, "drift_id": driftID, "merge_event_id": causalEventID, "proposal_event_id": latest, "proposal_status": status, "matching_paths": append([]string(nil), matchingPaths...)},
 			})
 			result.Proposal = monitor.ProposalSuppression{EventID: latest, Status: status}
-			return result, nil
 		}
 	}
-
-	causalEvents := make([]core.Event, 0, len(m.events[causal.TaskID]))
-	for _, event := range m.events[causal.TaskID] {
-		if TaskEventBefore(event, causal) {
-			causalEvents = append(causalEvents, event)
+	if !recordJudgment {
+		if result.Proposal.EventID == 0 {
+			readHeld()
 		}
-	}
-	_, designs := ActiveTaskContextReferences(ChronologicalTaskEvents(causalEvents))
-	result.AttachedVersion = designs[documentID]
-	if !recordConsulted || result.AttachedVersion == 0 {
 		return result, nil
 	}
-	for _, event := range m.events[""] {
-		if event.Kind != "system_design.consulted" {
-			continue
-		}
-		var payload struct {
-			DocumentID   string `json:"document_id"`
-			MergeEventID int64  `json:"merge_event_id"`
-		}
-		if json.Unmarshal(event.Payload, &payload) == nil && payload.DocumentID == documentID && payload.MergeEventID == causalEventID {
-			result.Consulted = true
-			return result, nil
-		}
-	}
-	m.appendEventLocked(ctx, core.Event{Kind: "system_design.consulted", At: causal.At, Payload: core.JSONPayload(map[string]any{
+	paths := append([]string(nil), matchingPaths...)
+	slices.Sort(paths)
+	m.appendEventLocked(ctx, core.Event{Kind: "system_design.merge_judged", At: causal.At, Payload: core.JSONPayload(map[string]any{
 		"workspace_id": workspace, "document_id": documentID, "version": result.AttachedVersion,
 		"delivery_task_id": causal.TaskID, "merge_event_id": causalEventID, "merge_head_sha": strings.TrimSpace(commitSHA),
-		"matching_paths": append([]string(nil), matchingPaths...), "consultation": "delivery_no_revision",
+		"matching_paths": paths,
 	})})
-	result.Consulted = true
+	result.Judged = true
 	return result, nil
 }
 
@@ -430,21 +451,118 @@ func (m *memory) closeOpenSystemDesignDriftLocked(ctx context.Context, documentI
 	}
 }
 
+// closeOpenRequirementDriftLocked closes the open drift that names an archived
+// requirement. Drift linked by an amendment also names a design. That design's
+// history gets its own closure under the design's ID, never the requirement's.
+func (m *memory) closeOpenRequirementDriftLocked(ctx context.Context, requirementID string, resolvedAt time.Time) {
+	workspace := workspaceOrDefault(ctx, "")
+	prefix := workspace + "\x00"
+	for key, drift := range m.monitorDrift {
+		if !strings.HasPrefix(key, prefix) || drift.RequirementID != requirementID || !drift.ResolvedAt.IsZero() {
+			continue
+		}
+		drift.Outcome, drift.ResolvedAt = "document_archived", resolvedAt
+		m.monitorDrift[key] = drift
+		m.appendEventLocked(ctx, core.Event{TaskID: drift.TaskID, Kind: "monitor.drift_reconciled", At: resolvedAt, Payload: core.JSONPayload(map[string]any{
+			"drift_id": drift.ID, "outcome": drift.Outcome, "resolved_at": drift.ResolvedAt,
+			"requirement_id": requirementID,
+		})})
+		if drift.SystemDesignID != "" {
+			m.appendEventLocked(ctx, core.Event{Kind: "system_design.drift_resolved", At: resolvedAt, Payload: core.JSONPayload(map[string]any{
+				"workspace_id": workspace, "document_id": drift.SystemDesignID, "drift_id": drift.ID,
+				"outcome": drift.Outcome, "resolved_at": drift.ResolvedAt,
+			})})
+		}
+	}
+}
+
+// applyArchiveEffectsLocked clears the open flags and closes the open drift of
+// one archived document. Every archive path and the start-up repair call it, so
+// they all leave the same state and events. It changes only open rows, so a
+// repeat with nothing open writes nothing.
+func (m *memory) applyArchiveEffectsLocked(ctx context.Context, tier, documentID string, now time.Time) {
+	m.clearArchivedDecisionSweepsLocked(ctx, tier, documentID, now)
+	if tier == core.DecisionSweepTierRequirement {
+		m.closeOpenRequirementDriftLocked(ctx, documentID, now)
+		return
+	}
+	m.closeOpenSystemDesignDriftLocked(ctx, documentID, now)
+}
+
+// CloseArchivedSystemDesignDrift repairs the documents that an earlier release
+// archived without the archive effects.
 func (m *memory) CloseArchivedSystemDesignDrift(ctx context.Context) error {
 	if _, err := RequireActor(ctx); err != nil {
 		return err
 	}
+	return m.repairArchivedDocuments(ctx, m.archivedDocumentsToRepair(ctx))
+}
+
+// archivedDocumentRef names one archived document that still has open rows.
+type archivedDocumentRef struct{ tier, id string }
+
+// archivedDocumentsToRepair lists the archived documents of the bound workspace
+// that still have an open flag or open drift. Requirements come first, so drift
+// that names both an archived requirement and an archived design closes under
+// the requirement.
+func (m *memory) archivedDocumentsToRepair(ctx context.Context) []archivedDocumentRef {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	workspace := workspaceOrDefault(ctx, "")
+	found := map[archivedDocumentRef]bool{}
+	add := func(tier, id string) {
+		if id != "" && m.documentArchivedLocked(workspace, tier, id) {
+			found[archivedDocumentRef{tier, id}] = true
+		}
+	}
+	for key, entry := range m.decisionSupersessionSweeps {
+		if key.workspace == workspace && entry.Status == core.DecisionSweepOpen {
+			add(key.documentTier, key.documentID)
+		}
+	}
+	for key, drift := range m.monitorDrift {
+		if strings.HasPrefix(key, workspace+"\x00") && drift.ResolvedAt.IsZero() {
+			add(core.DecisionSweepTierRequirement, drift.RequirementID)
+			add(core.DecisionSweepTierSystemDesign, drift.SystemDesignID)
+		}
+	}
+	refs := make([]archivedDocumentRef, 0, len(found))
+	for ref := range found {
+		refs = append(refs, ref)
+	}
+	slices.SortFunc(refs, func(a, b archivedDocumentRef) int {
+		return cmp.Or(cmp.Compare(a.tier, b.tier), cmp.Compare(a.id, b.id))
+	})
+	return refs
+}
+
+// repairArchivedDocuments applies the archive effects to the listed documents.
+// A person can restore a document after the list was read, so each one is
+// checked again under the lock and a restored document is left alone.
+func (m *memory) repairArchivedDocuments(ctx context.Context, refs []archivedDocumentRef) error {
+	if len(refs) == 0 {
+		return nil
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	workspace := workspaceOrDefault(ctx, "")
-	now := time.Now().UTC()
-	for key, document := range m.systemDesigns {
-		if key.workspace != workspace || !document.Archived {
-			continue
+	workspace, now := workspaceOrDefault(ctx, ""), time.Now().UTC()
+	for _, ref := range refs {
+		if m.documentArchivedLocked(workspace, ref.tier, ref.id) {
+			m.applyArchiveEffectsLocked(ctx, ref.tier, ref.id, now)
 		}
-		m.closeOpenSystemDesignDriftLocked(ctx, document.ID, now)
 	}
 	return nil
+}
+
+func (m *memory) documentArchivedLocked(workspace, tier, id string) bool {
+	key := memoryScopedKey{workspace: workspace, id: id}
+	switch tier {
+	case core.DecisionSweepTierRequirement:
+		return m.requirements[key].Archived
+	case core.DecisionSweepTierSystemDesign:
+		return m.systemDesigns[key].Archived
+	}
+	return false
 }
 
 func (m *memory) ResolveDrift(ctx context.Context, id, outcome, requirementID string) (monitor.Drift, error) {

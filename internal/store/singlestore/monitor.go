@@ -797,6 +797,22 @@ func (s *Store) ResolveDrift(ctx context.Context, id, outcome, requirementID str
 			d, err = proposeDriftAmendment(ctx, tx, ws, id, requirementID)
 			return translateBackendConflict(err)
 		}
+		// Archive and dismissal lock the design before its drift. This outcome
+		// also needs both, so it finds the design without a lock, locks it, and
+		// then locks and checks the drift again.
+		var current sql.NullInt64
+		designID := ""
+		if outcome == "design_document_updated" {
+			discovered, err := scanDrift(tx.QueryRowContext(ctx, "SELECT "+driftColumns+" FROM repository_drift WHERE workspace_id=? AND id=?", ws, id), ws)
+			if err != nil {
+				return translateBackendConflict(err)
+			}
+			if designID = discovered.SystemDesignID; designID != "" && discovered.ResolvedAt.IsZero() {
+				if err = tx.QueryRowContext(ctx, "SELECT current_version FROM system_designs WHERE workspace_id=? AND id=? FOR UPDATE", ws, designID).Scan(&current); err != nil {
+					return translateBackendConflict(err)
+				}
+			}
+		}
 		d, err = scanDrift(tx.QueryRowContext(ctx, "SELECT "+driftColumns+" FROM repository_drift WHERE workspace_id=? AND id=? FOR UPDATE", ws, id), ws)
 		if err != nil {
 			return translateBackendConflict(err)
@@ -808,9 +824,9 @@ func (s *Store) ResolveDrift(ctx context.Context, id, outcome, requirementID str
 			if d.SystemDesignID == "" {
 				return errors.New("design_document_updated requires a system design")
 			}
-			var current sql.NullInt64
-			if err = tx.QueryRowContext(ctx, "SELECT current_version FROM system_designs WHERE workspace_id=? AND id=? FOR UPDATE", ws, d.SystemDesignID).Scan(&current); err != nil {
-				return translateBackendConflict(err)
+			if d.SystemDesignID != designID {
+				// The locked design is not the one this drift names now.
+				return store.ErrRetryable
 			}
 			if !current.Valid || current.Int64 <= int64(d.SystemDesignVersion) {
 				return errors.New("drift requires a confirmed replacement design version")

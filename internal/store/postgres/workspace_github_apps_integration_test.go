@@ -243,7 +243,7 @@ func TestWebhookConnectionRace(t *testing.T) {
 // TestWebhookConnectionUpgrade upgrades a schema of its own from the previous
 // release.
 func TestWebhookConnectionUpgrade(t *testing.T) {
-	const version = 210
+	const version = 211
 	const workspace = "hook-upgrade"
 	st := newIdentityIntegrationStore(t, version-1)
 	st.ConfigureGitHubAppKeyEncryptionKey(bytes.Repeat([]byte{47}, 32))

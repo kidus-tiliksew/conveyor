@@ -1,4 +1,5 @@
 import { expect, type Page, type Request, test } from '@playwright/test'
+import { fulfillBoardLanes, isBoardLanePath } from './helpers/board-lanes'
 import { callerIdentity } from './helpers/caller-identity'
 
 // The Decisions surface and each decision's page
@@ -204,6 +205,7 @@ async function serve(
       return route.fulfill({ json: { ...entry('req-alpha', 'requirement', 'dismissed') } })
     }
     if (url.pathname === '/v1/system-designs') return route.fulfill({ json: [] })
+    if (isBoardLanePath(url.pathname)) return fulfillBoardLanes(route)
     return route.fulfill({ json: [] })
   })
   return served

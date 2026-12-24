@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -270,7 +271,8 @@ type AttachPlanResult struct {
 }
 
 // PrepareAttachPlanRequest normalizes an attach request and refuses a blank
-// identity, an empty plan, or a base commit that is not a full commit ID.
+// identity, an empty plan, a base commit that is not a full commit ID, or a
+// blank reason.
 func PrepareAttachPlanRequest(request AttachPlanRequest) (AttachPlanRequest, error) {
 	request.TaskID = strings.TrimSpace(request.TaskID)
 	request.RequestID = strings.TrimSpace(request.RequestID)
@@ -285,6 +287,9 @@ func PrepareAttachPlanRequest(request AttachPlanRequest) (AttachPlanRequest, err
 	}
 	if request.BaseCommit != "" && !core.ValidPlanBaseCommit(request.BaseCommit) {
 		return request, Refusef("base_commit must be a full commit ID of 40 lowercase hex characters")
+	}
+	if request.Reason == "" {
+		return request, Refusef("nonblank reason is required")
 	}
 	return request, nil
 }
@@ -346,34 +351,46 @@ func (m *memory) changeTaskPlanStateLocked(ctx context.Context, workspace string
 	effects := *request.PlanStateEffects
 	actor := ActorFromContext(ctx)
 	now := time.Now().UTC()
-	cancelled := m.cancelPlanActOrdersLocked(ctx, task.ID, effects.CancelWorkOrderIDs, PlanActSetPlanState, actor, now)
-	if task, err = m.applyPlanStateEffectsLocked(ctx, task, effects); err != nil {
+	// The act runs on a copy, so a failure at any step changes nothing.
+	staged, actCtx := m.stagePlanActLocked(ctx)
+	cancelled, err := staged.cancelPlanActOrdersLocked(actCtx, task.ID, effects.CancelWorkOrderIDs, PlanActSetPlanState, actor, now)
+	if err != nil {
+		return SetupChangeResult{}, err
+	}
+	if task, err = staged.applyPlanStateEffectsLocked(actCtx, task, effects); err != nil {
 		return SetupChangeResult{}, err
 	}
 	result := SetupChangeResult{RequestID: request.RequestID, Task: task, ReviewTransition: request.ReviewTransition,
 		UpdatedWorkOrders: []string{}, CreatedWorkOrders: []string{}, RetainedWorkOrders: []string{}, SupersededWorkOrders: []string{},
 		CancelledWorkOrders: cancelled}
-	m.appendEventLocked(ctx, core.Event{TaskID: task.ID, Kind: "task.setup.changed", ActorID: actor.ID, ActorRole: actor.Role, At: now,
+	staged.appendEventLocked(actCtx, core.Event{TaskID: task.ID, Kind: "task.setup.changed", ActorID: actor.ID, ActorRole: actor.Role, At: now,
 		Payload: core.JSONPayload(PlanStateSetupChangedPayload(workspace, actor, task, request, effects))})
-	m.setupChanges[request.RequestID] = memorySetupChange{Workspace: workspace, Request: request, Result: result}
+	staged.setupChanges[request.RequestID] = memorySetupChange{Workspace: workspace, Request: request, Result: result}
+	m.publishPlanActLocked(ctx, staged)
 	return result, nil
 }
 
 // cancelPlanActOrdersLocked cancels the named orders as the terminal sweep
-// does, with retry suppressed for reason plan_state_changed.
-func (m *memory) cancelPlanActOrdersLocked(ctx context.Context, taskID string, ids []string, act string, actor Actor, now time.Time) []string {
-	selected := map[string]bool{}
-	for _, id := range ids {
-		selected[id] = true
+// does, in ID order, with retry suppressed for reason plan_state_changed. The
+// sweep reports no order that it could not cancel, so this compares its answer
+// with the order that the act selected. A difference fails the act, as it does
+// on the durable backends.
+func (m *memory) cancelPlanActOrdersLocked(ctx context.Context, taskID string, ids []string, act string, actor Actor, now time.Time) ([]string, error) {
+	cancelled := make([]string, 0, len(ids))
+	for _, selected := range slices.Sorted(slices.Values(ids)) {
+		done := m.cancelWorkOrdersLocked(ctx, taskID, func(order core.WorkOrder) bool { return order.ID == selected }, PlanStateChangedSuppressionReason,
+			func(id, attemptID, sessionID string, from core.WorkOrderState) json.RawMessage {
+				return PlanStateCancelPayload(id, attemptID, sessionID, from, act)
+			}, actor.ID, actor.Role, now)
+		if !slices.Equal(done, []string{selected}) {
+			return nil, planActRefusal("a work order of task %s changed during the plan act", taskID)
+		}
+		if err := m.planActAtomicStepLocked(ctx, planActAtomicOrderCancelled, selected); err != nil {
+			return nil, err
+		}
+		cancelled = append(cancelled, selected)
 	}
-	cancelled := m.cancelWorkOrdersLocked(ctx, taskID, func(order core.WorkOrder) bool { return selected[order.ID] }, PlanStateChangedSuppressionReason,
-		func(id, attemptID, sessionID string, from core.WorkOrderState) json.RawMessage {
-			return PlanStateCancelPayload(id, attemptID, sessionID, from, act)
-		}, actor.ID, actor.Role, now)
-	if cancelled == nil {
-		cancelled = []string{}
-	}
-	return cancelled
+	return cancelled, nil
 }
 
 // applyPlanStateEffectsLocked issues the act's lifecycle command with its
@@ -440,18 +457,21 @@ func (m *memory) AttachTaskPlanCommand(ctx context.Context, lease taskops.TaskLe
 			version = spec.Version + 1
 		}
 	}
-	cancelled := m.cancelPlanActOrdersLocked(ctx, task.ID, effects.CancelWorkOrderIDs, PlanActAttachPlan, request.Actor, now)
-	spec := AttachedPlanSpecVersion(request, version, now)
-	if m.specs == nil {
-		m.specs = map[string][]core.SpecVersion{}
+	// The act runs on a copy, so a failure at any step changes nothing.
+	staged, actCtx := m.stagePlanActLocked(ctx)
+	cancelled, err := staged.cancelPlanActOrdersLocked(actCtx, task.ID, effects.CancelWorkOrderIDs, PlanActAttachPlan, request.Actor, now)
+	if err != nil {
+		return AttachPlanResult{}, err
 	}
-	m.specs[task.ID] = append(m.specs[task.ID], spec)
-	m.appendEventLocked(ctx, AttachedPlanVersionCreatedEvent(spec, request))
-	if task, err = m.applyPlanStateEffectsLocked(ctx, task, effects); err != nil {
+	spec := AttachedPlanSpecVersion(request, version, now)
+	staged.specs[task.ID] = append(staged.specs[task.ID], spec)
+	staged.appendEventLocked(actCtx, AttachedPlanVersionCreatedEvent(spec, request))
+	if task, err = staged.applyPlanStateEffectsLocked(actCtx, task, effects); err != nil {
 		return AttachPlanResult{}, err
 	}
 	result := AttachPlanResult{RequestID: request.RequestID, Task: task, PlanVersion: version, CancelledWorkOrders: cancelled}
-	m.setupChanges[request.RequestID] = memorySetupChange{Workspace: workspace, Identity: identity, Attach: &result}
+	staged.setupChanges[request.RequestID] = memorySetupChange{Workspace: workspace, Identity: identity, Attach: &result}
+	m.publishPlanActLocked(ctx, staged)
 	return result, nil
 }
 

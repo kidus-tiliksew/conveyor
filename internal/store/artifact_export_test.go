@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -202,6 +203,63 @@ func SeedStoredStaleWorkOrderForTest(t *testing.T, st Backend, orderID string, e
 		order.NextAutomaticRecoveryAt = scheduledAt
 	}
 	m.workOrders[orderID] = order
+}
+
+// SeedStoredArchiveForTest marks one live document archived and nothing else, as
+// a release before the archive effects left it.
+func SeedStoredArchiveForTest(t *testing.T, st Backend, ctx context.Context, tier, documentID string) {
+	t.Helper()
+	m := st.(*volatileMemory).memory
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	workspace, _ := WorkspaceFromContext(ctx)
+	key, now := memoryScopedKey{workspace: workspace, id: documentID}, time.Now().UTC()
+	switch tier {
+	case core.DecisionSweepTierRequirement:
+		document, ok := m.requirements[key]
+		if !ok || document.Archived {
+			t.Fatalf("seed requires the live requirement %s", documentID)
+		}
+		document.Archived, document.ArchivedBy, document.ArchivedAt, document.UpdatedAt = true, "earlier-release", now, now
+		m.requirements[key] = document
+	case core.DecisionSweepTierSystemDesign:
+		document, ok := m.systemDesigns[key]
+		if !ok || document.Archived {
+			t.Fatalf("seed requires the live system design %s", documentID)
+		}
+		document.Archived, document.ArchivedBy, document.ArchivedAt, document.UpdatedAt = true, "earlier-release", now, now
+		m.systemDesigns[key] = document
+	default:
+		t.Fatalf("seed cannot archive tier %q", tier)
+	}
+}
+
+// WorkspaceEventsForTest returns the bound workspace's events without a task.
+// The volatile ledger keeps those events of every workspace in one list. An
+// event whose payload names another workspace belongs to that workspace.
+func (m *memory) WorkspaceEventsForTest(ctx context.Context, kindPrefix string) ([]core.Event, error) {
+	workspace, _ := WorkspaceFromContext(ctx)
+	events, err := m.ListEvents(ctx, "")
+	var out []core.Event
+	for _, event := range events {
+		var scope struct {
+			WorkspaceID string `json:"workspace_id"`
+		}
+		if json.Unmarshal(event.Payload, &scope) == nil && scope.WorkspaceID != "" && scope.WorkspaceID != workspace {
+			continue
+		}
+		if strings.HasPrefix(event.Kind, kindPrefix) {
+			out = append(out, event)
+		}
+	}
+	return out, err
+}
+
+// SelectArchiveRepairForTest runs the start-up repair's read and returns its
+// write step.
+func (m *memory) SelectArchiveRepairForTest(ctx context.Context) (func(context.Context) error, error) {
+	refs := m.archivedDocumentsToRepair(ctx)
+	return func(ctx context.Context) error { return m.repairArchivedDocuments(ctx, refs) }, nil
 }
 
 // ClaimIdentitiesForTest returns a copy of one task's rows in the
@@ -475,4 +533,17 @@ func ImplementerEvidenceRowsForTest(t *testing.T, st Backend, workspace string) 
 		}
 	}
 	return staging, blobs, links
+}
+
+// SeedMergeJudgmentHistory appends one task-less workspace event through the
+// normal writer, so a shared case can start from the judgment an earlier
+// release stored. AppendEvent takes only task events.
+func (m *memory) SeedMergeJudgmentHistory(ctx context.Context, event core.Event) error {
+	if _, err := RequireActor(ctx); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.appendEventLocked(ctx, event)
+	return nil
 }

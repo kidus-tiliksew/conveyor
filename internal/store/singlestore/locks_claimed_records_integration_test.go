@@ -17,6 +17,7 @@ import (
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/monitor"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/taskops"
 )
@@ -241,6 +242,227 @@ func TestClaimedRecordTimesOutIntegration(t *testing.T) {
 	if after := countTaskEvents(t, st, ws, task.ID); after != before+2 {
 		t.Fatalf("task events %d -> %d, want only the fixture job and merge events", before, after)
 	}
+}
+
+// assertMergeJudgmentClaim checks that the judgment claim of one document and
+// merge names the one stored judgment event, by its table, ID and shard. It
+// returns the claimed record.
+func assertMergeJudgmentClaim(t *testing.T, st *Store, workspace, documentID string, mergeEventID int64) claimedRecord {
+	t.Helper()
+	merge := strconv.FormatInt(mergeEventID, 10)
+	record, err := parseClaimedRecord(claimHolder(t, st, workspace+":conveyor:design-merge-judgment:"+documentID+":"+merge))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if record.Table != claimedEventsTable {
+		t.Fatalf("claim names %+v, want an event", record)
+	}
+	const judged = `kind='system_design.merge_judged' AND task_id IS NULL AND job_id IS NULL AND JSON_EXTRACT_STRING(payload_json,'document_id')=? AND JSON_EXTRACT_STRING(payload_json,'merge_event_id')=?`
+	var named, stored int
+	if err = st.db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM events_columnstore WHERE workspace_id=? AND event_shard_key=? AND id=? AND `+judged, workspace, record.Shard, record.ID, documentID, merge).Scan(&named); err != nil {
+		t.Fatal(err)
+	}
+	if err = st.db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM events_columnstore WHERE workspace_id=? AND `+judged, workspace, documentID, merge).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if named != 1 || stored != 1 {
+		t.Fatalf("claim %+v names %d judgments and %d are stored, want one and the same", record, named, stored)
+	}
+	return record
+}
+
+// mergeJudgmentClaimFixture is a fresh task that holds version 1 of a fresh
+// design and has one confirmed merge.
+type mergeJudgmentClaimFixture struct {
+	st        *Store
+	ctx       context.Context
+	workspace string
+	document  string
+	key       string
+	task      core.Task
+	merge     int64
+}
+
+func newMergeJudgmentClaimFixture(t *testing.T, st *Store, proposal bool) mergeJudgmentClaimFixture {
+	t.Helper()
+	ctx, ws, task := seedClaimTask(t, st, "judgment-claim")
+	f := mergeJudgmentClaimFixture{st: st, ctx: ctx, workspace: ws, task: task, document: "judged-" + core.NewTaskID()}
+	const content = "# Judged\n\n```conveyor:governs\n- repo: repo\n  paths:\n    - internal/judged/**\n```"
+	_, first, err := st.CreateSystemDesign(ctx, core.SystemDesign{ID: f.document, Title: f.document, Category: "Architecture"}, core.SystemDesignVersion{Content: content, Origin: core.SystemDesignOriginOperator})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = st.ConfirmSystemDesignVersion(ctx, f.document, first.Version, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err = st.AppendEvent(ctx, core.Event{TaskID: task.ID, Kind: store.TaskContextDesignAdded, Payload: core.JSONPayload(map[string]any{"id": f.document, "version": first.Version})}); err != nil {
+		t.Fatal(err)
+	}
+	if proposal {
+		if _, err = st.ProposeSystemDesignVersion(ctx, core.SystemDesignVersion{DocumentID: f.document, Content: content + "\n\nRevised.", Origin: core.SystemDesignOriginImplementation, OriginTaskID: task.ID}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = st.AppendEvent(ctx, core.Event{TaskID: task.ID, Kind: "merge.confirmed", Payload: core.JSONPayload(map[string]any{"head_sha": "judged-sha"})}); err != nil {
+		t.Fatal(err)
+	}
+	if err = st.db.QueryRowContext(ctx, `SELECT id FROM events_columnstore WHERE workspace_id=? AND event_shard_key=? AND kind='merge.confirmed'`, ws, task.ID).Scan(&f.merge); err != nil {
+		t.Fatal(err)
+	}
+	f.key = ws + ":conveyor:design-merge-judgment:" + f.document + ":" + strconv.FormatInt(f.merge, 10)
+	return f
+}
+
+func (f mergeJudgmentClaimFixture) resolve(ctx context.Context, handoff bool) (monitor.SystemDesignMergeJudgment, error) {
+	return f.st.ResolveCausalSystemDesignMerge(ctx, f.document, "repo", "judged-sha", f.merge, "judged-drift", []string{"internal/judged/a.go"}, handoff)
+}
+
+// judge runs one hand-off decision that must find or write a judgment.
+func (f mergeJudgmentClaimFixture) judge(t *testing.T) {
+	t.Helper()
+	if judgment, err := f.resolve(f.ctx, true); err != nil || !judgment.CausalEventValid || judgment.AttachedVersion != 1 || !judgment.Judged {
+		t.Fatalf("judgment=%+v err=%v, want the held version judged", judgment, err)
+	}
+}
+
+// count returns the stored judgments of either form and the suppression rows.
+func (f mergeJudgmentClaimFixture) count(t *testing.T) (judged, legacy, suppressed int) {
+	t.Helper()
+	if err := f.st.db.QueryRowContext(f.ctx, `SELECT
+		(SELECT COUNT(*) FROM events_columnstore WHERE workspace_id=? AND kind='system_design.merge_judged'),
+		(SELECT COUNT(*) FROM events_columnstore WHERE workspace_id=? AND kind='system_design.consulted'),
+		(SELECT COUNT(*) FROM monitor_activity WHERE workspace_id=? AND kind='system_design.drift_suppressed')`, f.workspace, f.workspace, f.workspace).Scan(&judged, &legacy, &suppressed); err != nil {
+		t.Fatal(err)
+	}
+	return judged, legacy, suppressed
+}
+
+// judgeWhileHidden starts a hand-off decision while the claimed record is
+// missing, waits until the decision found it missing, and then restores it.
+func (f mergeJudgmentClaimFixture) judgeWhileHidden(t *testing.T, restore func()) {
+	t.Helper()
+	waitCtx, obs := observeClaimedRecordWait(f.ctx)
+	type outcome struct {
+		judgment monitor.SystemDesignMergeJudgment
+		err      error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		judgment, err := f.resolve(waitCtx, true)
+		done <- outcome{judgment, err}
+	}()
+	awaitClaimWait(t, obs)
+	restore()
+	if o := <-done; o.err != nil || !o.judgment.Judged {
+		t.Fatalf("judgment after the record became visible=%+v err=%v", o.judgment, o.err)
+	}
+}
+
+// TestMergeJudgmentClaimNamesEventIntegration checks which record a merge
+// judgment's claim names, and that the next decision waits for that record
+// before it reads the history.
+func TestMergeJudgmentClaimNamesEventIntegration(t *testing.T) {
+	st := integrationStore(t)
+	for _, row := range []struct {
+		name       string
+		proposal   bool
+		suppressed int
+	}{{"held design", false, 0}, {"held proposal", true, 1}} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newMergeJudgmentClaimFixture(t, st, row.proposal)
+			f.judge(t)
+			first := assertMergeJudgmentClaim(t, st, f.workspace, f.document, f.merge)
+			for _, pass := range []string{"first decision", "retry"} {
+				if pass == "retry" {
+					f.judge(t)
+				}
+				if again := assertMergeJudgmentClaim(t, st, f.workspace, f.document, f.merge); again != first {
+					t.Fatalf("%s: claim names %+v, want %+v", pass, again, first)
+				}
+				if judged, legacy, suppressed := f.count(t); judged != 1 || legacy != 0 || suppressed != row.suppressed {
+					t.Fatalf("%s: judgments=%d consultations=%d suppressions=%d, want 1, 0 and %d", pass, judged, legacy, suppressed, row.suppressed)
+				}
+			}
+		})
+	}
+	t.Run("claimed histories", func(t *testing.T) {
+		t.Run("judgment not visible yet", func(t *testing.T) {
+			f := newMergeJudgmentClaimFixture(t, st, true)
+			f.judge(t)
+			first := assertMergeJudgmentClaim(t, st, f.workspace, f.document, f.merge)
+			hidden := hideEvent(t, st, f.workspace, first.ID)
+			f.judgeWhileHidden(t, func() { hidden.restore(t, st) })
+			if again := assertMergeJudgmentClaim(t, st, f.workspace, f.document, f.merge); again != first {
+				t.Fatalf("claim names %+v, want %+v", again, first)
+			}
+			if judged, _, suppressed := f.count(t); judged != 1 || suppressed != 1 {
+				t.Fatalf("judgments=%d suppressions=%d, want one of each", judged, suppressed)
+			}
+		})
+		// An earlier release named its consultation, and one before that named
+		// it under the old table.
+		for _, table := range []string{claimedEventsTable, "events"} {
+			t.Run("older judgment in "+table+" not visible yet", func(t *testing.T) {
+				f := newMergeJudgmentClaimFixture(t, st, true)
+				if err := st.SeedMergeJudgmentHistory(f.ctx, core.Event{Kind: "system_design.consulted", Payload: core.JSONPayload(map[string]any{
+					"workspace_id": f.workspace, "document_id": f.document, "version": 1, "delivery_task_id": f.task.ID, "merge_event_id": f.merge,
+					"merge_head_sha": "judged-sha", "matching_paths": []string{"internal/judged/a.go"}, "consultation": "delivery_no_revision",
+				})}); err != nil {
+					t.Fatal(err)
+				}
+				var id int64
+				if err := st.db.QueryRowContext(f.ctx, `SELECT id FROM events_columnstore WHERE workspace_id=? AND kind='system_design.consulted'`, f.workspace).Scan(&id); err != nil {
+					t.Fatal(err)
+				}
+				hidden := hideEvent(t, st, f.workspace, id)
+				holder := claimedRecord{Table: table, ID: id, Shard: hidden.shard}.holder()
+				nameClaim(t, st, f.ctx, f.key, holder)
+				f.judgeWhileHidden(t, func() { hidden.restore(t, st) })
+				if got := claimHolder(t, st, f.key); got != holder {
+					t.Fatalf("holder=%q, want the unchanged %q", got, holder)
+				}
+				if judged, legacy, suppressed := f.count(t); judged != 0 || legacy != 1 || suppressed != 0 {
+					t.Fatalf("judgments=%d consultations=%d suppressions=%d, want only the older one", judged, legacy, suppressed)
+				}
+				// Another merge of this task writes the new form, so the
+				// empty count above is not a writer that never runs.
+				control := newMergeJudgmentClaimFixture(t, st, false)
+				control.judge(t)
+				assertMergeJudgmentClaim(t, st, control.workspace, control.document, control.merge)
+			})
+		}
+		t.Run("suppression not visible yet", func(t *testing.T) {
+			f := newMergeJudgmentClaimFixture(t, st, true)
+			// A decision outside a hand-off leaves a suppression row alone, as
+			// earlier releases did for a held design too.
+			judgment, err := f.resolve(f.ctx, false)
+			if err != nil || judgment.Proposal.EventID == 0 || judgment.Judged {
+				t.Fatalf("outside decision=%+v err=%v, want a suppression alone", judgment, err)
+			}
+			record, err := parseClaimedRecord(claimHolder(t, st, f.key))
+			if err != nil || record.Table != claimedMonitorActivityTable {
+				t.Fatalf("claim names %+v err=%v, want the suppression row", record, err)
+			}
+			var kind string
+			var payload []byte
+			var at time.Time
+			if err = st.db.QueryRowContext(f.ctx, `SELECT kind,payload_json,at FROM monitor_activity WHERE workspace_id=? AND id=?`, f.workspace, record.ID).Scan(&kind, &payload, &at); err != nil || kind != "system_design.drift_suppressed" {
+				t.Fatalf("claimed activity kind=%q err=%v", kind, err)
+			}
+			if _, err = st.db.ExecContext(f.ctx, `DELETE FROM monitor_activity WHERE workspace_id=? AND id=?`, f.workspace, record.ID); err != nil {
+				t.Fatal(err)
+			}
+			f.judgeWhileHidden(t, func() {
+				if _, err := st.db.ExecContext(f.ctx, `INSERT INTO monitor_activity (id,workspace_id,kind,payload_json,at) VALUES (?,?,?,?,?)`, record.ID, f.workspace, kind, payload, at); err != nil {
+					t.Fatal(err)
+				}
+			})
+			assertMergeJudgmentClaim(t, st, f.workspace, f.document, f.merge)
+			if judged, _, suppressed := f.count(t); judged != 1 || suppressed != 1 {
+				t.Fatalf("judgments=%d suppressions=%d, want the new judgment and the older suppression", judged, suppressed)
+			}
+		})
+	})
 }
 
 // TestClaimedObservationAndRebuildNameTheirRecordsIntegration checks that the

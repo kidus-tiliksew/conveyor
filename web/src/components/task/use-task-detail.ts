@@ -1,6 +1,5 @@
 import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useMemo } from 'react'
-import { boardColumnFor } from '../../lib/activity'
 import {
   fetchTaskActivity,
   fetchTaskAudit,
@@ -8,12 +7,11 @@ import {
   fetchVerificationSummary,
   JSONReadError,
 } from '../../lib/api'
-import { isBlueprintAnchor } from '../../lib/blueprint'
 import { stageGroups } from '../../lib/contracts'
 import { taskDetailQueryKey } from '../../lib/query-keys'
 import type { ActivityItem, TaskAuditKind, VerificationCollection } from '../../lib/types'
 import { useTaskStream } from '../../lib/use-task-stream'
-import { useBoardActivityPage, useWorkspaceSelection } from '../app-shell'
+import { useBoardLanesSnapshot, useWorkspaceSelection } from '../app-shell'
 
 // Reads a query's abort signal one microtask after the query function starts.
 // React StrictMode mounts, unmounts, and remounts every effect once in
@@ -129,44 +127,26 @@ export function useTaskAudit(taskId: string, kind: TaskAuditKind, recordId: stri
   })
 }
 
-// Prev/next follow the visual order of the Board page the Kanban view shows:
-// columns left to right, blueprint anchors skipped, newest creation first with
-// the task ID breaking ties, exactly as the Board sorts. The page comes from
-// the cache, so no activity query is mounted here; navigation stays on that
-// page (req-operator-next-action AC-6.12), and without one (the full route,
-// the Board map, a pending read) there are no neighbours
-// (component-web-task-surfaces, Board navigation).
+// Previous and Next follow the cards that the Kanban view has loaded: columns
+// left to right, and each column in the order the server sent. The columns come
+// from the cache, so navigation sends no board request. Without an active
+// Kanban view (the full route, the Board map, a pending read) there are no
+// neighbours and no note.
 export function useTaskOrder(taskId: string) {
-  const activity = useBoardActivityPage()
+  const board = useBoardLanesSnapshot()
   return useMemo(() => {
-    const byGroup = new Map<string, Array<{ id: string; created: number }>>()
-    for (const summary of activity?.items ?? []) {
-      if (isBlueprintAnchor(summary.task)) continue
-      const key = boardColumnFor(summary)
-      byGroup.set(key, [
-        ...(byGroup.get(key) ?? []),
-        { id: summary.task.id, created: new Date(summary.task.created_at).getTime() },
-      ])
-    }
-    const order = stageGroups.flatMap(({ key }) =>
-      (byGroup.get(key) ?? [])
-        .sort((a, b) => b.created - a.created || a.id.localeCompare(b.id))
-        .map((entry) => entry.id),
-    )
+    if (!board) return { previousId: undefined, nextId: undefined, windowEdge: '' }
+    const order = stageGroups.flatMap(({ key }) => board.lanes[key].items.map((item) => item.task.id))
     const index = order.indexOf(taskId)
-    const edges: string[] = []
-    if (activity && index < 0) {
-      edges.push('This task is outside the loaded page of tasks.')
-    } else if (activity) {
-      if (index === 0 && activity.offset > 0) edges.push('The previous task is on an earlier page of tasks.')
-      if (index === order.length - 1 && activity.offset + activity.items.length < activity.total) {
-        edges.push('The next task is on a later page of tasks.')
-      }
+    if (index < 0) {
+      return { previousId: undefined, nextId: undefined, windowEdge: 'This task is not on the loaded board.' }
     }
-    return {
-      previousId: index > 0 ? order[index - 1] : undefined,
-      nextId: index >= 0 && index < order.length - 1 ? order[index + 1] : undefined,
-      windowEdge: edges.join(' '),
+    const notes: string[] = []
+    const lane = stageGroups.find(({ key }) => board.lanes[key].items.at(-1)?.task.id === taskId)
+    if (lane && board.lanes[lane.key].items.length < board.lanes[lane.key].total) {
+      notes.push(`Choose Show more in ${lane.label} to see more tasks there.`)
     }
-  }, [activity, taskId])
+    if (index === order.length - 1) notes.push('This is the last task on the loaded board.')
+    return { previousId: order[index - 1], nextId: order[index + 1], windowEdge: notes.join(' ') }
+  }, [board, taskId])
 }
