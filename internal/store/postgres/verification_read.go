@@ -99,16 +99,7 @@ func (m verificationReadMembership) AuthorizeWorkspaceUsers(ctx context.Context,
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var userID string
-		var role core.WorkspaceRole
-		if err := rows.Scan(&userID, &role); err != nil {
-			return nil, err
-		}
-		out[userID] = core.RoleAllows(role, capability)
-	}
-	return out, rows.Err()
+	return readPGBatchPermissions(rows, out, capability)
 }
 
 // verificationReadScopedKey carries a test-only callback that runs after the
