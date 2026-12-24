@@ -53,9 +53,9 @@ type GitHubFallback struct {
 	Now   func() time.Time
 	Timer func(time.Duration) (<-chan time.Time, func())
 	// Accept reads whether the workspace may do background work now and returns
-	// the context that ties the work to its present run. The first evaluation
-	// and each fire ask it before they read GitHub, and their later calls check
-	// the returned context. Nil means that every workspace may.
+	// the context that carries its present run. The first evaluation and each
+	// fire are one piece of work each and ask it first. Nil means that every
+	// workspace may.
 	Accept func(ctx context.Context, workspace string) (context.Context, bool, error)
 	// Logf writes error-level lines; nil uses log.Printf.
 	Logf func(string, ...any)
@@ -223,7 +223,7 @@ func (f *GitHubFallback) ensure(workspace string) {
 		defer cancel()
 		defer tasks.Close()
 		defer settings.Close()
-		f.run(WithBackgroundWork(store.WithWorkspace(store.WithActor(ctx, store.SystemActor(FallbackActor)), workspace)), workspace, worker, tasks, settings)
+		f.run(store.WithWorkspace(store.WithActor(ctx, store.SystemActor(FallbackActor)), workspace), workspace, worker, tasks, settings)
 	}()
 }
 
@@ -273,6 +273,17 @@ func (f *GitHubFallback) begin(ctx context.Context, workspace string, st *fallba
 	if !open {
 		return
 	}
+	if refused := store.RunWorkspaceWork(ctx, func(ctx context.Context) error {
+		f.evaluate(ctx, workspace, st, now)
+		return nil
+	}); refused != nil {
+		st.waiting, st.lastRead, st.lastFire = true, now, now
+		f.arm(st, now, now)
+	}
+}
+
+// evaluate is begin's work in an accepted workspace.
+func (f *GitHubFallback) evaluate(ctx context.Context, workspace string, st *fallbackState, now time.Time) {
 	if status, ok := f.webhookStatus(ctx, workspace); ok && status.HasWebhookDelivery() {
 		st.webhook, st.lastDelivery = true, *status.LastDeliveryAt
 	}
@@ -282,6 +293,9 @@ func (f *GitHubFallback) begin(ctx context.Context, workspace string, st *fallba
 	}
 	if enabled {
 		f.pollMonitor(ctx, workspace, st, now)
+		if ctx.Err() != nil {
+			return
+		}
 		st.lastMonitor = now
 	}
 	st.monitoring, st.interval = enabled || err != nil, interval
@@ -443,6 +457,19 @@ func (f *GitHubFallback) fire(ctx context.Context, workspace string, st *fallbac
 		// goroutine from the stored times.
 		return
 	}
+	if refused := store.RunWorkspaceWork(ctx, func(ctx context.Context) error {
+		f.read(ctx, workspace, st, now)
+		return nil
+	}); refused != nil {
+		// What this fire did not read is still due. The next fire asks the
+		// state again, and an archived workspace then arms no timer.
+		f.arm(st, now, now.Add(GitHubFallbackInterval))
+	}
+}
+
+// read is fire's work in an accepted workspace. It returns without a timer when
+// its context ends.
+func (f *GitHubFallback) read(ctx context.Context, workspace string, st *fallbackState, now time.Time) {
 	if status, ok := f.webhookStatus(ctx, workspace); ok && status.HasWebhookDelivery() && (!st.webhook || status.LastDeliveryAt.After(st.lastDelivery)) {
 		// A delivery accepted here or on a peer daemon ends the fallback
 		// and a running silence fallback.
@@ -462,16 +489,10 @@ func (f *GitHubFallback) fire(ctx context.Context, workspace string, st *fallbac
 		return
 	}
 	if st.waiting && !now.Before(st.lastRead.Add(GitHubFallbackInterval)) && !st.paused(now) {
-		// A read that the stored state refuses ends here, and the tasks still
-		// wait.
-		waiting := true
-		err := RunBackgroundWork(ctx, func(ctx context.Context) (err error) {
-			read, err := f.readWaiting(ctx, workspace)
-			if ctx.Err() == nil {
-				waiting = read
-			}
-			return err
-		})
+		waiting, err := f.readWaiting(ctx, workspace)
+		if ctx.Err() != nil {
+			return
+		}
 		st.lastRead = now
 		if f.rateLimited(workspace, st, now, err) {
 			// The fire's remaining GitHub reads would fail too; the tasks
@@ -479,9 +500,6 @@ func (f *GitHubFallback) fire(ctx context.Context, workspace string, st *fallbac
 			waiting, err = true, nil
 		}
 		if err != nil {
-			if ctx.Err() != nil {
-				return
-			}
 			f.logf(`level=error msg="timed GitHub check failed" workspace=%s step=merge_readiness err=%v`, workspace, err)
 			waiting = true
 		}
@@ -500,6 +518,9 @@ func (f *GitHubFallback) fire(ctx context.Context, workspace string, st *fallbac
 	}
 	if st.monitoring && err == nil && !now.Before(st.lastMonitor.Add(monitorInterval(st.interval))) && !st.paused(now) {
 		f.pollMonitor(ctx, workspace, st, now)
+		if ctx.Err() != nil {
+			return
+		}
 		st.lastMonitor = now
 	}
 	f.schedule(st, now)

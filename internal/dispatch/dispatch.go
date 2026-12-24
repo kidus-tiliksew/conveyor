@@ -105,10 +105,6 @@ type Dispatcher struct {
 	// transient error (component-email-delivery invariant 8;
 	// component-operator-notifications invariants 7 and 9).
 	CheckEmailRecipient func(ctx context.Context, recipientUserID string, workspaceIDs []string) (allowed bool, err error)
-	// WorkspaceOpen reads whether a workspace may do background work now. The
-	// daemon binds it to the stored archive state. Nil means that every
-	// workspace may.
-	WorkspaceOpen func(ctx context.Context, workspace string) (bool, error)
 	// ArchivedWorkspaceOf names the first archived workspace among ids from one
 	// read of all of them, or nothing. An email that shows several workspaces
 	// asks it right before the send. Nil means that none is archived.
@@ -241,13 +237,19 @@ func New(st store.Store, cfg *config.Config, agent inprocess.Agent) *Dispatcher 
 		}
 		return github.UpdatePullRequestBranch(forgeCtx, repo, number, expectedHeadSHA)
 	}
-	// The issue intake holds one token for several issues, so the act asks for
-	// itself whether the workspace still runs.
+	// Once the labels moved, no later pass lists the issue, so its task must
+	// finish its intake. A refusal of the comment after them, which is only a
+	// note, therefore stays inside this act.
 	d.MarkIssueDispatched = func(ctx context.Context, repo string, number int, taskID string) error {
-		if err := d.requireBackgroundOpen(ctx); err != nil {
-			return err
+		var moved error
+		refused := store.RunWorkspaceWork(ctx, func(ctx context.Context) error {
+			moved = github.MarkIssueDispatched(ctx, repo, number, taskID)
+			return moved
+		})
+		if moved == nil {
+			return nil
 		}
-		return github.MarkIssueDispatched(ctx, repo, number, taskID)
+		return refused
 	}
 	d.ReadCommitChecks = newCommitChecksReader(d)
 	d.RequestMerge = func(ctx context.Context, repo string, number int) error {
@@ -287,41 +289,10 @@ func (d *Dispatcher) workspaceForgeContext(ctx context.Context, repositories ...
 }
 
 // workspaceCredential returns the token that every GitHub call of the
-// dispatcher needs first. Background work therefore asks here, before each
-// call, whether its workspace still runs. It asks before the token, which can
-// be a GitHub request of its own, and again after it, right before the call.
+// dispatcher needs first.
 func (d *Dispatcher) workspaceCredential(ctx context.Context, repositories ...string) (string, error) {
 	workspaceID, _ := store.WorkspaceFromContext(ctx)
-	if err := d.requireBackgroundOpen(ctx); err != nil {
-		return "", err
-	}
-	token, err := d.appClient().RepositoryToken(ctx, d.WorkspaceGitHubApps, workspaceID, repositories...)
-	if err != nil {
-		return "", err
-	}
-	if err := d.requireBackgroundOpen(ctx); err != nil {
-		return "", err
-	}
-	return token, nil
-}
-
-// requireBackgroundOpen refuses background work of a workspace that stopped,
-// and ends the RunBackgroundWork that it belongs to. Other work passes without
-// a read.
-func (d *Dispatcher) requireBackgroundOpen(ctx context.Context) error {
-	work, background := ctx.Value(backgroundWorkKey{}).(backgroundWork)
-	if !background {
-		return nil
-	}
-	workspaceID, _ := store.WorkspaceFromContext(ctx)
-	open, err := d.workspaceOpen(ctx, workspaceID)
-	if err == nil && !open {
-		err = errWorkspaceStopped
-	}
-	if err != nil && work.refuse != nil {
-		work.refuse(err)
-	}
-	return err
+	return d.appClient().RepositoryToken(ctx, d.WorkspaceGitHubApps, workspaceID, repositories...)
 }
 
 func (d *Dispatcher) appClient() *github.AppClient {
@@ -2751,6 +2722,9 @@ func (d *Dispatcher) pollReadyIssues(ctx context.Context, denied func(error)) {
 	}
 	workspaceID, _ := store.WorkspaceFromContext(ctx)
 	failed := func(err error) {
+		if github.RequestRefused(err) != nil {
+			return
+		}
 		if github.ErrorCategory(err) != github.ForgePermission {
 			denied(err)
 			return
@@ -2766,20 +2740,7 @@ func (d *Dispatcher) pollReadyIssues(ctx context.Context, denied func(error)) {
 	}
 	forgeCtx := github.WithCredential(ctx, token, github.AppIdentity(workspaceID))
 	coverageCtx, listed := github.WithRepositorySnapshot(ctx)
-	// The token serves the whole pass, so each GitHub call after the first asks
-	// for itself whether the workspace still runs. The issues of a pass that
-	// stops stay ready on GitHub, and the first pass after a restore lists them.
-	stopped := func() bool {
-		err := d.requireBackgroundOpen(ctx)
-		if err != nil && !errors.Is(err, errWorkspaceStopped) && ctx.Err() == nil {
-			log.Printf("GitHub issue poll of workspace %s stopped: %v", workspaceID, err)
-		}
-		return err != nil
-	}
-	for i, repo := range repos {
-		if i > 0 && stopped() {
-			return
-		}
+	for _, repo := range repos {
 		if err := d.appClient().RequireRepository(coverageCtx, workspaceID, token, repo.GitHub); err != nil {
 			if !listed() {
 				failed(err)
@@ -2788,21 +2749,24 @@ func (d *Dispatcher) pollReadyIssues(ctx context.Context, denied func(error)) {
 			denied(err)
 			continue
 		}
-		if stopped() {
+		issues, err := github.ListReadyIssues(forgeCtx, repo.GitHub)
+		if github.RequestRefused(err) != nil {
+			// The issues of a pass that an archive ends stay ready on GitHub,
+			// and the first pass after a restore lists them.
 			return
 		}
-		issues, err := github.ListReadyIssues(forgeCtx, repo.GitHub)
 		if err != nil {
 			log.Printf("poll %s: %v", repo.GitHub, err)
 			continue
 		}
 		for _, issue := range issues {
-			if stopped() {
-				return
-			}
 			// The intake body is shared with the issues webhook delivery
 			// (component-runtime, Timed issue intake).
-			if err := d.TakeInReadyIssue(ctx, forgeCtx, cfg.Workspace, repo, issue); err != nil {
+			err := d.TakeInReadyIssue(ctx, forgeCtx, cfg.Workspace, repo, issue)
+			if github.RequestRefused(err) != nil {
+				return
+			}
+			if err != nil {
 				log.Printf("GitHub intake %s#%d: %v", repo.GitHub, issue.Number, err)
 			}
 		}
@@ -2826,59 +2790,6 @@ func (d *Dispatcher) sourceTaskExists(ctx context.Context, source string) bool {
 
 // PollOnce runs one explicit-workspace GitHub intake pass.
 func (d *Dispatcher) PollOnce(ctx context.Context) { d.pollOnce(ctx) }
-
-// workspaceOpen reports whether the workspace may do background work now. The
-// error holds no text of the failed read, because a job outcome can store it.
-func (d *Dispatcher) workspaceOpen(ctx context.Context, workspace string) (bool, error) {
-	if d.WorkspaceOpen == nil {
-		return true, nil
-	}
-	open, err := d.WorkspaceOpen(ctx, workspace)
-	if err != nil {
-		return false, errWorkspaceStateRead
-	}
-	return open, nil
-}
-
-var (
-	errWorkspaceStateRead = errors.New("the state of the workspace could not be read")
-	errWorkspaceStopped   = errors.New("the workspace is archived, so its background work stopped")
-)
-
-type backgroundWorkKey struct{}
-
-// backgroundWork marks a context. refuse, when set, ends the work under it.
-type backgroundWork struct{ refuse context.CancelCauseFunc }
-
-// WithBackgroundWork marks work that no queue job and no request carries, such
-// as a start-up check or a webhook delivery. An archive stops it before its
-// next GitHub call. A queue job that already runs is not marked, because it
-// may finish.
-func WithBackgroundWork(ctx context.Context) context.Context {
-	return context.WithValue(ctx, backgroundWorkKey{}, backgroundWork{})
-}
-
-// RunBackgroundWork runs one piece of background work, whose context ends when
-// the stored state refuses one of its GitHub calls. A refusal is no answer of
-// GitHub, and work whose context ended records none, so no task keeps a hold or
-// a failure that only the archive caused. The work of a stopped workspace is
-// over and has no error. An unreadable state is an error, so the caller tries
-// again as after any failed read.
-func RunBackgroundWork(ctx context.Context, work func(context.Context) error) error {
-	scoped, end := context.WithCancelCause(ctx)
-	defer end(nil)
-	err := work(context.WithValue(scoped, backgroundWorkKey{}, backgroundWork{refuse: end}))
-	if ctx.Err() != nil {
-		return err
-	}
-	switch cause := context.Cause(scoped); {
-	case errors.Is(cause, errWorkspaceStopped):
-		return nil
-	case errors.Is(cause, errWorkspaceStateRead):
-		return cause
-	}
-	return err
-}
 
 func workspaceGitHubAppStore(st store.Store) store.WorkspaceGitHubAppStore {
 	apps, _ := st.(store.WorkspaceGitHubAppStore)

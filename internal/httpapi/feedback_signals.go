@@ -208,6 +208,7 @@ func (s *Server) receiveFeedbackSignal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	accepted = true
+	jobs, live := s.acceptFeedbackJobs(scope.key.Workspace)
 	writeJSON(w, http.StatusAccepted, map[string]time.Time{"accepted_at": signal.ArrivedAt})
 	// The answer is written and flushed before the background work starts,
 	// so no forge call holds the signal (component-production-feedback
@@ -215,7 +216,9 @@ func (s *Server) receiveFeedbackSignal(w http.ResponseWriter, r *http.Request) {
 	if flusher, ok := w.(http.Flusher); ok {
 		flusher.Flush()
 	}
-	s.enqueueFeedbackSignal(scope.key.Workspace, signal)
+	if live {
+		jobs.processSignal(scope.key.Workspace, signal)
+	}
 }
 
 func feedbackRefusal(field, message string) error {

@@ -106,34 +106,19 @@ func feedbackNotificationLogf(router *notifications.Router) func(string, ...any)
 	return log.Printf
 }
 
-// acceptFeedbackNotification reads the run of the workspace that a notification
-// belongs to. An archived workspace starts none. The router asks again before
-// it routes, so an archive after this read still ends the notification. The
-// read is outside the job, because the job's deadline is for its own reads.
-func (s *Server) acceptFeedbackNotification(workspaceID string) (store.WorkspaceRun, bool) {
-	archives, _ := s.workspaceArchives()
-	ctx, cancel := context.WithTimeout(context.Background(), feedbackOpenTimeout)
-	defer cancel()
-	run, err := acceptWorkspaceRun(ctx, archives, workspaceID)
-	return run, err == nil
-}
-
 // dispatchFeedbackReportNotifications hands a committed report request's
 // created report IDs to the server's bounded notification runner. It checks
 // Enabled and the created-ID guard before taking a slot, clones the IDs, and
 // captures only immutable values and interfaces so no request, writer, key, or
-// raw input survives the handler.
-func (s *Server) dispatchFeedbackReportNotifications(reader notifications.FeedbackReportsReader, workspaceID, environmentID string, created []string) bool {
+// raw input survives the handler. run is the workspace's run that accepted the
+// request. The router checks it before it routes.
+func (s *Server) dispatchFeedbackReportNotifications(run store.WorkspaceRun, reader notifications.FeedbackReportsReader, workspaceID, environmentID string, created []string) bool {
 	router := s.Notifier
 	if !router.Enabled() || len(created) == 0 {
 		return false
 	}
 	reportIDs := slices.Clone(created)
 	joinedIDs := strings.Join(reportIDs, ",")
-	run, accepted := s.acceptFeedbackNotification(workspaceID)
-	if !accepted {
-		return false
-	}
 	logf := feedbackNotificationLogf(router)
 	return s.feedbackNotifier().start(
 		logf,
@@ -152,18 +137,15 @@ func (s *Server) dispatchFeedbackReportNotifications(reader notifications.Feedba
 // redacted report to the server's bounded notification runner. It checks
 // Enabled and the report guard before taking a slot and captures only values
 // and readers so no request, writer, link secret, or raw input survives the
-// handler.
-func (s *Server) dispatchReplyMessageNotification(crates notifications.CrateNameReader, workspaceID string, report store.FeedbackReport, crateID string) bool {
+// handler. run is the workspace's run that accepted the message. The router
+// checks it before it routes.
+func (s *Server) dispatchReplyMessageNotification(run store.WorkspaceRun, crates notifications.CrateNameReader, workspaceID string, report store.FeedbackReport, crateID string) bool {
 	router := s.Notifier
 	if workspaceID == "" || !router.Enabled() || report.ID == "" {
 		return false
 	}
 	logf := feedbackNotificationLogf(router)
 	reportID := report.ID
-	run, accepted := s.acceptFeedbackNotification(workspaceID)
-	if !accepted {
-		return false
-	}
 	return s.feedbackNotifier().start(
 		logf,
 		"Conveyor skipped reply message notifications because all notification slots are busy. workspace=%s crate_id=%s report_id=%s",

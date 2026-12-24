@@ -105,6 +105,22 @@ func (s *Server) receiveGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal_error"})
 		return
 	}
+	// The delivery belongs to the workspace's run before it is recorded. An
+	// archive from here on ends its background work, also after a restore. An
+	// installation message starts none.
+	var run store.WorkspaceRun
+	if event != gitHubInstallationEvent {
+		var live bool
+		if run, live, err = s.acceptWebhookRun(ctx, workspace); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal_error"})
+			return
+		} else if !live {
+			// As for every delivery of an archived workspace, nothing is
+			// recorded, so GitHub can send it again after the restore.
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid_signature"})
+			return
+		}
+	}
 	accepted, err := s.GitHubWebhooks.RecordGitHubWebhookDelivery(ctx, workspace, deliveryID, event, received, verified)
 	if err != nil {
 		log.Printf("GitHub webhook: workspace=%s delivery=%s event=%s record: %v", workspace, deliveryID, event, err)
@@ -126,9 +142,26 @@ func (s *Server) receiveGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusAccepted, map[string]string{"status": "accepted"})
 		return
 	}
-	s.GitHubWebhookApplier.Submit(github.WebhookDelivery{Workspace: workspace, ID: deliveryID, Event: event, Body: body, ReceivedAt: received})
+	s.GitHubWebhookApplier.Submit(github.WebhookDelivery{Workspace: workspace, ID: deliveryID, Event: event, Body: body, ReceivedAt: received, Carry: func(ctx context.Context) context.Context { return store.WithWorkspaceRun(ctx, run) }})
 	log.Printf("GitHub webhook: workspace=%s delivery=%s event=%s accepted", workspace, deliveryID, event)
 	writeJSON(w, http.StatusAccepted, map[string]string{"status": "accepted"})
+}
+
+// acceptWebhookRun reads the run that accepts a delivery. live is false for an
+// archived workspace.
+func (s *Server) acceptWebhookRun(ctx context.Context, workspace string) (run store.WorkspaceRun, live bool, err error) {
+	archives, ok := s.workspaceArchives()
+	if !ok {
+		return store.WorkspaceRun{}, true, nil
+	}
+	run, open, err := store.AcceptWorkspaceRun(ctx, archives, workspace)
+	switch refusal := workspaceOpenRefusal(open, err); {
+	case errors.Is(refusal, errWorkspaceNotVisible):
+		return store.WorkspaceRun{}, false, nil
+	case refusal != nil:
+		return store.WorkspaceRun{}, false, refusal
+	}
+	return run, true, nil
 }
 
 // recordInstallationMessage records the account name and the events of an

@@ -65,16 +65,12 @@ type feedbackJobEnv struct {
 	// worker is the queue a job hands further jobs to. A further job takes
 	// this environment, so a running job reads no server field.
 	worker *feedbackWorker
-	// archives holds the archive state that a job checks before it is queued,
-	// before it runs, and before each GitHub request. Nil means that no
-	// workspace is archived.
+	// archives holds the archive state of a server that keeps one. Nil means
+	// that no workspace is archived.
 	archives store.WorkspaceArchiveStore
 	// run is the run of the workspace that accepted the job. A further job
 	// takes it with this environment, so it ends with the job that asked.
 	run store.WorkspaceRun
-	// stop ends the running job. A refused GitHub request calls it, so the job
-	// claims nothing more.
-	stop context.CancelFunc
 }
 
 func (s *Server) feedbackJobEnv() feedbackJobEnv {
@@ -102,25 +98,32 @@ func (s *Server) feedbackJobEnv() feedbackJobEnv {
 type feedbackWorker struct {
 	jobs    chan feedbackJob
 	mu      sync.Mutex
-	pending map[string]bool
+	pending map[feedbackPendingJob]bool
 	running sync.WaitGroup
 	backoff *feedbackTokenBackoff
 }
 
+// feedbackPendingJob names a queued or running job. The restore count is part
+// of the name, because a job from before an archive does nothing any more and
+// must not keep out the same job of the restored workspace.
+type feedbackPendingJob struct {
+	key      string
+	restores int64
+}
+
+func (job feedbackJob) pending() feedbackPendingJob {
+	return feedbackPendingJob{key: job.key, restores: job.env.run.Restores}
+}
+
 func (s *Server) feedbackWorker() *feedbackWorker {
 	s.feedbackWorkOnce.Do(func() {
-		worker := &feedbackWorker{jobs: make(chan feedbackJob, feedbackWorkQueue), pending: map[string]bool{}, backoff: &feedbackTokenBackoff{until: map[string]feedbackTokenFailure{}}}
+		worker := &feedbackWorker{jobs: make(chan feedbackJob, feedbackWorkQueue), pending: map[feedbackPendingJob]bool{}, backoff: &feedbackTokenBackoff{until: map[string]feedbackTokenFailure{}}}
 		for range feedbackWorkers {
 			go func() {
 				for job := range worker.jobs {
-					// An archive can commit while the job waits, and a restore
-					// can follow it. The job is then dropped, and the next
-					// signal or read asks for its work.
-					if job.open() {
-						runFeedbackJob(job)
-					}
+					runFeedbackJob(job)
 					worker.mu.Lock()
-					delete(worker.pending, job.key)
+					delete(worker.pending, job.pending())
 					worker.mu.Unlock()
 					worker.running.Done()
 				}
@@ -131,45 +134,32 @@ func (s *Server) feedbackWorker() *feedbackWorker {
 	return s.feedbackWork
 }
 
-// feedbackOpenTimeout bounds the workspace check of a job.
-const feedbackOpenTimeout = 5 * time.Second
-
-// open reports whether the job's workspace may do background work now, in the
-// run that accepted the job.
-func (job feedbackJob) open() bool {
-	ctx, cancel := context.WithTimeout(store.WithWorkspaceRun(context.Background(), job.env.run), feedbackOpenTimeout)
-	defer cancel()
-	return workspaceOpen(ctx, job.env.archives, job.workspace) == nil
+// acceptFeedbackJobs returns the environment for the jobs that one request or
+// one read asks for. All of them take the one run that it holds.
+func (s *Server) acceptFeedbackJobs(workspace string) (feedbackJobEnv, bool) {
+	run, accepted := s.acceptBackgroundWork(workspace)
+	env := s.feedbackJobEnv()
+	env.run = run
+	return env, accepted
 }
 
-// accept ties a new job to the workspace's present run. A job that a running
-// job or a delivery asked for already carries a run, and only that run counts.
-func (job *feedbackJob) accept() bool {
-	if job.env.run.ID == job.workspace {
-		return job.open()
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), feedbackOpenTimeout)
-	defer cancel()
-	run, err := acceptWorkspaceRun(ctx, job.env.archives, job.workspace)
-	job.env.run = run
-	return err == nil
-}
-
-// enqueue adds a job unless the same job is queued or running, or its
-// workspace is archived.
+// enqueue adds a job unless the same job is queued or running. A job without
+// a run is never queued on a server that keeps archive states, because no check
+// could end it.
 func (w *feedbackWorker) enqueue(job feedbackJob) {
-	if !job.accept() {
+	if job.env.archives != nil && job.env.run.State == nil {
+		log.Printf("feedback_work workspace=%s outcome=failed step=workspace_state error=%q", job.workspace, "the job carries no run of its workspace")
 		return
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.pending[job.key] {
+	if w.pending[job.pending()] {
 		return
 	}
 	w.running.Add(1)
 	select {
 	case w.jobs <- job:
-		w.pending[job.key] = true
+		w.pending[job.pending()] = true
 	default:
 		w.running.Done()
 		log.Printf("feedback_work workspace=%s outcome=deferred reason=queue_full", job.workspace)
@@ -179,18 +169,10 @@ func (w *feedbackWorker) enqueue(job feedbackJob) {
 // wait returns when no job is queued or running. Tests use it.
 func (w *feedbackWorker) wait() { w.running.Wait() }
 
-// enqueueFeedbackSignal hands an accepted signal to the background work. The
+// processSignal hands an accepted signal to the background work. The
 // route calls it only after its answer is written and flushed
 // (component-production-feedback invariant 8).
-func (s *Server) enqueueFeedbackSignal(workspace string, signal store.FeedbackSignal) {
-	s.enqueueFeedbackSignalOf(store.WorkspaceRun{}, workspace, signal)
-}
-
-// enqueueFeedbackSignalOf hands over a signal that work of the given run
-// recorded. An empty run takes the workspace's present one.
-func (s *Server) enqueueFeedbackSignalOf(run store.WorkspaceRun, workspace string, signal store.FeedbackSignal) {
-	env := s.feedbackJobEnv()
-	env.run = run
+func (env feedbackJobEnv) processSignal(workspace string, signal store.FeedbackSignal) {
 	copied := signal
 	copied.Services = make([]store.FeedbackSignalService, len(signal.Services))
 	for i, service := range signal.Services {
@@ -202,16 +184,16 @@ func (s *Server) enqueueFeedbackSignalOf(run store.WorkspaceRun, workspace strin
 	// reach the background work.
 	services := sha256.Sum256(core.JSONPayload(copied.Services))
 	key := "signal:" + workspace + ":" + signal.EnvironmentID + ":" + signal.ArrivedAt.Format(time.RFC3339Nano) + ":" + hex.EncodeToString(services[:])
-	s.feedbackWorker().enqueue(feedbackJob{key: key, workspace: workspace, signal: &copied, env: env})
+	env.worker.enqueue(feedbackJob{key: key, workspace: workspace, signal: &copied, env: env})
 	// An accepted signal also asks for the linking of the environment's
 	// pending reports. The background job reads them, so the route makes no
 	// scan (component-feedback-reports invariant 15). A GitHub deployment
 	// report is not a watcher signal and asks for none.
 	if signal.KeyID != "" {
-		s.enqueueFeedbackPendingReports(workspace, signal.EnvironmentID, nil)
+		env.linkPendingReports(workspace, signal.EnvironmentID, nil)
 		// It also asks for the fix checks of the environment's due reports,
 		// read in the background (component-feedback-reports invariant 31).
-		s.enqueueFeedbackFixChecks(workspace, signal.EnvironmentID, nil)
+		env.checkDueFixes(workspace, signal.EnvironmentID, nil)
 	}
 }
 
@@ -238,11 +220,10 @@ func (s *Server) FeedbackDeploymentReports() func(ctx context.Context, repositor
 	}
 	return func(ctx context.Context, repository string, status github.DeploymentStatus) error {
 		workspaceID, _ := store.WorkspaceFromContext(ctx)
-		run, _ := store.WorkspaceRunFrom(ctx, workspaceID)
+		env := s.feedbackJobEnv()
+		env.run, _ = store.WorkspaceRunFrom(ctx, workspaceID)
 		applied := reports
-		applied.Recorded = func(workspace string, signal store.FeedbackSignal) {
-			s.enqueueFeedbackSignalOf(run, workspace, signal)
-		}
+		applied.Recorded = env.processSignal
 		return applied.Apply(ctx, repository, status)
 	}
 }
@@ -253,7 +234,9 @@ func (s *Server) FeedbackDeploymentReports() func(ctx context.Context, repositor
 // and in-flight pairs and admits at most the workspace allowance, so a pair
 // that keeps failing never holds back the pairs after it.
 func (s *Server) requestFeedbackAnswers(workspace string, missing feedback.Missing) {
-	s.feedbackJobEnv().requestAnswers(workspace, missing)
+	if env, accepted := s.acceptFeedbackJobs(workspace); accepted {
+		env.requestAnswers(workspace, missing)
+	}
 }
 
 // requestAnswers queues the read job for missing answers with this
@@ -285,11 +268,25 @@ func (env feedbackJobEnv) requestAnswers(workspace string, missing feedback.Miss
 }
 
 // runFeedbackJob runs one job under a fresh, bounded context that carries the
-// job's workspace and the system actor, never a request's credential.
+// job's workspace, its run, and the system actor, never a request's credential.
+// An archive can commit while the job waits, and a restore can follow it. The
+// job is then dropped, and the next signal or read asks for its work.
 func runFeedbackJob(job feedbackJob) {
 	ctx, cancel := context.WithTimeout(store.WithWorkspace(store.WithActor(context.Background(), store.SystemActor()), job.workspace), feedbackJobTimeout)
 	defer cancel()
-	ctx, job.env.stop = store.WithWorkspaceRun(ctx, job.env.run), cancel
+	err := store.RunWorkspaceWork(store.WithWorkspaceRun(ctx, job.env.run), func(ctx context.Context) error {
+		if err := store.CheckWorkspaceRun(ctx); err != nil {
+			return err
+		}
+		job.run(ctx)
+		return nil
+	})
+	if err != nil && !store.WorkspaceWorkOver(err) {
+		log.Printf("feedback_work workspace=%s outcome=failed step=workspace_state error=%v", job.workspace, err)
+	}
+}
+
+func (job feedbackJob) run(ctx context.Context) {
 	backend, ok := job.env.store.(store.FeedbackStore)
 	if !ok {
 		return
@@ -320,7 +317,7 @@ func runFeedbackJob(job feedbackJob) {
 	// The GitHub repository fill honors the workspace's retry hold, which
 	// the rate limit of any job of the workspace sets
 	// (component-production-feedback invariants 8 and 28).
-	work := feedback.Work{Store: backend, Forge: forge, Now: job.env.clock, Logf: log.Printf, Held: job.env.forgeHeld(job.workspace), HoldRateLimit: job.env.holdRateLimit(job.workspace)}
+	work := feedback.Work{Store: refusedFeedbackOutcomes{backend}, Forge: forge, Now: job.env.clock, Logf: log.Printf, Held: job.env.forgeHeld(job.workspace), HoldRateLimit: job.env.holdRateLimit(job.workspace)}
 	if job.signal == nil {
 		// A rate limit on a branch read stops the job before any comparison
 		// starts. The branches not read and every comparison stay eligible
@@ -344,6 +341,18 @@ func runFeedbackJob(job feedbackJob) {
 	}
 }
 
+// refusedFeedbackOutcomes keeps a refused request out of a version's stored
+// outcome. The claim of the version already set its next time, and a reason
+// would name a failure of GitHub that never happened.
+type refusedFeedbackOutcomes struct{ store.FeedbackStore }
+
+func (s refusedFeedbackOutcomes) RecordFeedbackResolution(ctx context.Context, resolution store.FeedbackResolution) error {
+	if refused := store.WorkspaceWorkRefusal(ctx); refused != nil && !resolution.Resolved() {
+		return refused
+	}
+	return s.FeedbackStore.RecordFeedbackResolution(ctx, resolution)
+}
+
 // logFeedbackJobStop logs why a job stopped early. A GitHub rate limit
 // defers the rest of the job, and it is not a failure.
 func logFeedbackJobStop(workspace, step string, err error) {
@@ -354,6 +363,9 @@ func logFeedbackJobStop(workspace, step string, err error) {
 // rate-limited, so the linking work of the workspace sends no request and
 // asks for no comparison before it, and then logs the stop.
 func recordFeedbackJobStop(env feedbackJobEnv, workspace, step string, err error) {
+	if github.RequestRefused(err) != nil {
+		return
+	}
 	// A rate limit whose hold the work already set at the forge boundary
 	// is only logged, so the hold stays at GitHub's time.
 	if errors.Is(err, feedback.ErrRateLimited) && !errors.Is(err, feedback.ErrWorkspaceHeld) {
@@ -556,10 +568,13 @@ func (env feedbackJobEnv) holdRateLimit(workspace string) func(error) {
 	}
 }
 
-// lazyForge returns the job's forge. It binds the workspace App's installation
-// token at its first request. A test forge needs no token, and it is
-// checked in the same way.
+// lazyForge returns the job's forge. A test forge is used as is. Otherwise
+// the forge binds the workspace App's installation token at its first
+// request.
 func (env feedbackJobEnv) lazyForge(workspace string) feedback.Forge {
+	if env.forge != nil {
+		return env.forge
+	}
 	return &lazyFeedbackForge{env: env, workspace: workspace}
 }
 
@@ -567,9 +582,6 @@ func (env feedbackJobEnv) lazyForge(workspace string) feedback.Forge {
 // or readiness check of its job. A permission failure means the workspace
 // has no usable App and answers feedback.ErrNoGitHubApp. Any other failure
 // keeps its category and GitHub's retry time.
-//
-// Each request first asks the stored state, also with a token that the forge
-// already holds, because an archive can commit during the request before it.
 type lazyFeedbackForge struct {
 	env       feedbackJobEnv
 	workspace string
@@ -578,31 +590,8 @@ type lazyFeedbackForge struct {
 	err       error
 }
 
-// admit refuses a GitHub request of a workspace that no longer runs, or whose
-// state is unreadable, and ends the job that asked for it. The refusal reads as
-// a cancelled request, because GitHub gave no answer to keep.
-func (f *lazyFeedbackForge) admit(ctx context.Context) error {
-	err := workspaceOpen(ctx, f.env.archives, f.workspace)
-	if err == nil {
-		return nil
-	}
-	if f.env.stop != nil {
-		f.env.stop()
-	}
-	return fmt.Errorf("%w: %w", err, context.Canceled)
-}
-
 func (f *lazyFeedbackForge) acquire(ctx context.Context) (feedback.Forge, error) {
-	if err := f.admit(ctx); err != nil {
-		return nil, err
-	}
-	requested := false
 	f.once.Do(func() {
-		if f.env.forge != nil {
-			f.forge = f.env.forge
-			return
-		}
-		requested = true
 		if f.err = f.env.backoff.failure(f.workspace, f.env.clock()); f.err != nil {
 			return
 		}
@@ -611,6 +600,9 @@ func (f *lazyFeedbackForge) acquire(ctx context.Context) (feedback.Forge, error)
 		case err == nil:
 			f.forge = f.env.makeForge(token, github.AppIdentity(f.workspace))
 			return
+		case github.RequestRefused(err) != nil:
+			// The token was never asked for, so no later job has to wait.
+			f.err = err
 		case github.ErrorCategory(err) == github.ForgePermission:
 			f.err = fmt.Errorf("%w: %w", feedback.ErrNoGitHubApp, err)
 		default:
@@ -618,21 +610,12 @@ func (f *lazyFeedbackForge) acquire(ctx context.Context) (feedback.Forge, error)
 			f.env.backoff.record(f.workspace, err, f.env.clock())
 		}
 	})
-	if requested && f.err == nil {
-		// The token was a request of its own.
-		if err := f.admit(ctx); err != nil {
-			return nil, err
-		}
-	}
 	return f.forge, f.err
 }
 
 // Ready implements feedback.ReadyForge.
 func (f *lazyFeedbackForge) Ready(ctx context.Context) error {
-	forge, err := f.acquire(ctx)
-	if ready, ok := forge.(feedback.ReadyForge); ok && err == nil {
-		return ready.Ready(ctx)
-	}
+	_, err := f.acquire(ctx)
 	return err
 }
 

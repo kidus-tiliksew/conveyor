@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/trigger/github"
 )
 
 // The workspace events that record an archive and a restore. Each one is
@@ -125,23 +127,6 @@ type WorkspaceRunState struct {
 	Restores int64
 }
 
-// WorkspaceRun names the uninterrupted period in which a workspace runs: the
-// time since its latest restore. Work that waits in memory carries the run that
-// accepted it, so an archive and a restore during the wait end the work.
-type WorkspaceRun struct {
-	ID       string
-	Restores int64
-	// Guessed is set when the state could not be read at the acceptance. The
-	// count is then the last one known, or -1. A different stored count proves
-	// nothing about guessed work, so such work is neither run nor dropped as
-	// old.
-	Guessed bool
-}
-
-// ErrWorkspaceRunUnknown reports that nothing proves which run accepted the
-// work.
-var ErrWorkspaceRunUnknown = errors.New("the run of the workspace that accepted this work is unknown")
-
 // WorkspaceStateReader is the part of WorkspaceArchiveStore that background
 // work reads before it acts.
 type WorkspaceStateReader interface {
@@ -149,11 +134,27 @@ type WorkspaceStateReader interface {
 	WorkspaceRunStates(ctx context.Context, ids ...string) (map[string]WorkspaceRunState, error)
 }
 
+// WorkspaceRun names the uninterrupted period in which a workspace runs: the
+// time since its latest restore. The first step that accepts background work
+// reads it once, and the work carries it in its context. An archive therefore
+// ends the work, also when a restore follows.
+type WorkspaceRun struct {
+	ID       string
+	Restores int64
+	// State is where the work reads later whether its run still lasts.
+	State WorkspaceStateReader
+}
+
 type workspaceRunKey struct{}
 
-// WithWorkspaceRun ties the work under ctx to one run of a workspace.
+// WithWorkspaceRun makes ctx carry the run. Every GitHub request under ctx then
+// checks it right before it goes out, and CheckWorkspaceRun does so for any
+// other act. A zero run carries nothing.
 func WithWorkspaceRun(ctx context.Context, run WorkspaceRun) context.Context {
-	return context.WithValue(ctx, workspaceRunKey{}, run)
+	if run.State == nil {
+		return ctx
+	}
+	return github.WithRequestGate(context.WithValue(ctx, workspaceRunKey{}, run), checkWorkspaceRun)
 }
 
 // WorkspaceRunFrom returns the run that ctx carries for the workspace.
@@ -173,30 +174,87 @@ func AcceptWorkspaceRun(ctx context.Context, reader WorkspaceStateReader, id str
 	if !ok {
 		return WorkspaceRun{}, false, WorkspaceArchiveNotFound(id)
 	}
-	return WorkspaceRun{ID: id, Restores: state.Restores}, !state.Archived, nil
+	return WorkspaceRun{ID: id, Restores: state.Restores, State: reader}, !state.Archived, nil
 }
 
 // WorkspaceOpen reports from the stored state whether the workspace may do
 // background work now. Work that carries a run may act only in that run. An
 // unreadable state is an error, and no caller takes it as live or as archived.
 func WorkspaceOpen(ctx context.Context, reader WorkspaceStateReader, id string) (bool, error) {
-	run, bound := WorkspaceRunFrom(ctx, id)
-	if !bound {
+	run, carried := WorkspaceRunFrom(ctx, id)
+	if !carried {
 		archived, err := reader.WorkspaceArchived(ctx, id)
 		return err == nil && !archived, err
 	}
 	current, open, err := AcceptWorkspaceRun(ctx, reader, id)
-	switch {
-	case err != nil:
-		return false, err
-	case !open:
-		return false, nil
-	case current.Restores == run.Restores:
-		return true, nil
-	case run.Guessed:
-		return false, ErrWorkspaceRunUnknown
+	return err == nil && open && current.Restores == run.Restores, err
+}
+
+type workspaceWorkKey struct{}
+
+// workspaceWork is one piece of background work. refusal is the first refusal
+// inside it, and end cancels its context.
+type workspaceWork struct {
+	refusal atomic.Pointer[github.RequestRefusedError]
+	end     context.CancelFunc
+}
+
+// RunWorkspaceWork runs one piece of background work whose context carries a
+// run. The first refused request or check inside it ends that context, so the
+// work starts nothing more and records nothing for the refusal. It then returns
+// the refusal, a *github.RequestRefusedError, and otherwise the work's error.
+func RunWorkspaceWork(ctx context.Context, work func(context.Context) error) error {
+	scoped, end := context.WithCancel(ctx)
+	defer end()
+	piece := &workspaceWork{end: end}
+	err := work(context.WithValue(scoped, workspaceWorkKey{}, piece))
+	if refusal := piece.refusal.Load(); refusal != nil {
+		return refusal
 	}
-	return false, nil
+	return err
+}
+
+// WorkspaceWorkRefusal returns the refusal that ended the piece of work of ctx,
+// or nil. It also answers under a context that outlives the work's end.
+func WorkspaceWorkRefusal(ctx context.Context) error {
+	if piece, ok := ctx.Value(workspaceWorkKey{}).(*workspaceWork); ok {
+		if refusal := piece.refusal.Load(); refusal != nil {
+			return refusal
+		}
+	}
+	return nil
+}
+
+// WorkspaceWorkOver reports whether err says that the workspace of the work was
+// archived. Nothing tries such work again.
+func WorkspaceWorkOver(err error) bool {
+	refused := github.RequestRefused(err)
+	return refused != nil && !refused.Unread
+}
+
+// CheckWorkspaceRun returns a refusal when the run that ctx carries has ended,
+// or when that cannot be read. Without a carried run it reads nothing and
+// allows the act.
+func CheckWorkspaceRun(ctx context.Context) error { return github.CheckRequestGate(ctx) }
+
+func checkWorkspaceRun(ctx context.Context) error {
+	if err := WorkspaceWorkRefusal(ctx); err != nil {
+		return err
+	}
+	run := ctx.Value(workspaceRunKey{}).(WorkspaceRun)
+	open, err := WorkspaceOpen(ctx, run.State, run.ID)
+	if open {
+		return nil
+	}
+	if err != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	refusal := &github.RequestRefusedError{Unread: err != nil}
+	if piece, ok := ctx.Value(workspaceWorkKey{}).(*workspaceWork); ok {
+		piece.refusal.CompareAndSwap(nil, refusal)
+		piece.end()
+	}
+	return refusal
 }
 
 // ArchivedWorkspaceOf names the first archived workspace among ids, or nothing

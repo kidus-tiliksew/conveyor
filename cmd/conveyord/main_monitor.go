@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -28,10 +27,6 @@ type monitorPoller struct {
 	Service    *monitor.Service
 	// Config reads the workspace bound to the context.
 	Config func(context.Context) (*config.Config, error)
-	// Open reads whether the workspace may do background work now. A poll asks
-	// it before each repository and before each GitHub request, a retry
-	// included. Nil means that every workspace may.
-	Open func(ctx context.Context, workspace string) (bool, error)
 	// Runner resolves the workspace App's REST runner for a repository;
 	// nil uses the workspace App installation identity.
 	Runner func(ctx context.Context, workspace, slug string) (func(context.Context, ...string) ([]byte, error), error)
@@ -69,6 +64,9 @@ func (p *monitorPoller) PollWorkspace(ctx context.Context, workspace string) err
 		pollErr := p.pollRepository(workspaceCtx, workspace, current, repositoryName, true)
 		if pollErr == nil {
 			continue
+		}
+		if refused := store.WorkspaceWorkRefusal(workspaceCtx); refused != nil {
+			return refused
 		}
 		if _, limited := githubtrigger.RateLimitRetryAt(pollErr); limited {
 			return fmt.Errorf("monitor poll: %s: %w", strings.Join(append(failures, repositoryName), "; "), pollErr)
@@ -133,16 +131,9 @@ func monitoredBase(repository config.Repo) string {
 // pollRepository is one poll of one monitored repository, as the removed
 // five-second loop ran it. A timed poll stops at a rate-limited answer
 // instead of retrying it; a push delivery's poll keeps the bounded retries. A
-// workspace that stops during the poll ends it before the next GitHub request,
-// with no error, because no retry is wanted. An unreadable workspace state ends
-// it too, with an error, so the push or the next timed read polls again. Neither
-// is a failure of GitHub, and an ended poll records none.
+// GitHub request that the stored state refuses ends the piece of work that the
+// poll belongs to, so no failure of GitHub is recorded.
 func (p *monitorPoller) pollRepository(workspaceCtx context.Context, workspaceID string, current *config.Config, repositoryName string, timed bool) error {
-	if p.Open != nil {
-		if open, err := p.Open(workspaceCtx, workspaceID); err != nil || !open {
-			return err
-		}
-	}
 	st, d := p.Store, p.Dispatcher
 	repository, ok := current.Repo(repositoryName)
 	if !ok || repository.GitHub == "" {
@@ -158,29 +149,15 @@ func (p *monitorPoller) pollRepository(workspaceCtx context.Context, workspaceID
 		}
 	}
 	runGitHub, tokenErr := resolve(workspaceCtx, workspaceID, repository.GitHub)
+	if githubtrigger.RequestRefused(tokenErr) != nil {
+		return tokenErr
+	}
 	if tokenErr != nil {
 		// Recorded as before, and returned so a push delivery is retried
 		// and the timed fallback logs it (component-runtime, GitHub webhook
 		// applier).
 		_ = p.Service.Store.RecordMonitorFailure(workspaceCtx, repositoryName, string(githubtrigger.ErrorCategory(tokenErr)), tokenErr.Error(), time.Now().Add(current.Monitor.PollInterval))
 		return fmt.Errorf("resolve GitHub runner for %s: %w", repository.GitHub, tokenErr)
-	}
-	workspaceCtx, stop := context.WithCancelCause(workspaceCtx)
-	defer stop(nil)
-	if p.Open != nil {
-		request := runGitHub
-		runGitHub = func(ctx context.Context, args ...string) ([]byte, error) {
-			open, err := p.Open(ctx, workspaceID)
-			if err == nil && open {
-				return request(ctx, args...)
-			}
-			refusal := errMonitorStopped
-			if err != nil {
-				refusal = errMonitorStateRead
-			}
-			stop(refusal)
-			return nil, refusal
-		}
 	}
 	source := monitor.GitHubSource{
 		WorkspaceID: workspaceID, Repository: repositoryName, GitHubSlug: repository.GitHub, Base: monitoredBase(repository), Run: runGitHub,
@@ -221,18 +198,5 @@ func (p *monitorPoller) pollRepository(workspaceCtx context.Context, workspaceID
 		RetryInitial: time.Second, RetryMaximum: 30 * time.Second, Sleep: sleep,
 		StopOnRateLimit: timed,
 	}
-	err := dispatch.RunBackgroundWork(workspaceCtx, poller.Poll)
-	switch cause := context.Cause(workspaceCtx); {
-	case errors.Is(cause, errMonitorStopped):
-		return nil
-	case errors.Is(cause, errMonitorStateRead):
-		return cause
-	}
-	return err
+	return poller.Poll(workspaceCtx)
 }
-
-// The two refusals that end a poll. Neither holds text of the failed read.
-var (
-	errMonitorStopped   = errors.New("the workspace is archived, so its monitor poll stopped")
-	errMonitorStateRead = errors.New("the state of the workspace could not be read")
-)

@@ -166,11 +166,19 @@ func (w *orderClockWorker) Work(ctx context.Context, job queue.Job) error {
 		return nil
 	}
 	ctx = store.WithActor(ctx, store.SystemActor(fmt.Sprintf("queue:%s", job.ID)))
-	ctx = WithBackgroundWork(store.WithWorkspace(ctx, job.WorkspaceID))
+	ctx = store.WithWorkspace(ctx, job.WorkspaceID)
+	return store.RunWorkspaceWork(ctx, func(ctx context.Context) error { return w.pass(ctx, job) })
+}
+
+// pass runs the passes of one fire. The runtime admitted it, and its context
+// carries the run that it was admitted in. A refused GitHub request ends the
+// pass, and no later pass runs after it. The refusal is returned, so the alarm
+// fires again and what is still due is read in the workspace's next run.
+func (w *orderClockWorker) pass(ctx context.Context, job queue.Job) error {
 	st := w.dispatcher.Store
 	var errs []error
 	now := time.Now().UTC()
-	if _, err = taskops.New(st).TickOrderClock(ctx, now); err != nil {
+	if _, err := taskops.New(st).TickOrderClock(ctx, now); err != nil {
 		errs = append(errs, fmt.Errorf("order clock: %w", err))
 	}
 	// Bounded automatic recovery AR-5 (feature-bounded-automatic-recovery).
@@ -189,12 +197,16 @@ func (w *orderClockWorker) Work(ctx context.Context, job queue.Job) error {
 		}
 	}
 	// A due check-status deadline reads that head once
-	// (component-submission-merge invariant 61). It asks GitHub, so it checks
-	// again that the workspace did not stop during the passes before it.
-	if open, openErr := w.dispatcher.workspaceOpen(ctx, job.WorkspaceID); openErr != nil || !open {
-		return errors.Join(append(errs, openErr)...)
+	// (component-submission-merge invariant 61). The workspace can stop during
+	// the passes before it, and the passes after it ask nobody.
+	if refused := store.CheckWorkspaceRun(ctx); refused != nil {
+		return refused
 	}
-	if deadlineErr := RunBackgroundWork(ctx, w.dispatcher.ApplyDueCheckStatusDeadlines); deadlineErr != nil {
+	deadlineErr := w.dispatcher.ApplyDueCheckStatusDeadlines(ctx)
+	if refused := store.WorkspaceWorkRefusal(ctx); refused != nil {
+		return refused
+	}
+	if deadlineErr != nil {
 		log.Printf("check-status deadlines in workspace %s: %v", job.WorkspaceID, deadlineErr)
 		errs = append(errs, fmt.Errorf("check-status deadlines: %w", deadlineErr))
 	}

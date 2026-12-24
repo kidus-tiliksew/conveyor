@@ -49,21 +49,21 @@ const (
 	feedbackWaitingLineUnanswered = "line_read_unanswered"
 )
 
-// enqueueFeedbackReports asks for the linking of the reports a report request
+// linkReports asks for the linking of the reports a report request
 // stored. The route calls it only after its answer is written and flushed, so
 // the route answers before any link is worked out and before any forge call
 // (component-feedback-reports invariant 15).
-func (s *Server) enqueueFeedbackReports(workspace string, batch store.FeedbackReportBatch) {
+func (env feedbackJobEnv) linkReports(workspace string, batch store.FeedbackReportBatch) {
 	keys := make([]string, 0, len(batch.Entries))
 	for _, entry := range batch.Entries {
 		keys = append(keys, entry.Key)
 	}
-	s.enqueueFeedbackPendingReports(workspace, batch.EnvironmentID, keys)
+	env.linkPendingReports(workspace, batch.EnvironmentID, keys)
 }
 
-// enqueueFeedbackPendingReports queues one job that reads the environment's
+// linkPendingReports queues one job that reads the environment's
 // pending reports and queues the linking job of each that the request names.
-func (s *Server) enqueueFeedbackPendingReports(workspace, environmentID string, keys []string) {
+func (env feedbackJobEnv) linkPendingReports(workspace, environmentID string, keys []string) {
 	request := &feedbackReportsRequest{environmentID: environmentID}
 	key := "reports:" + workspace + ":" + environmentID
 	if keys != nil {
@@ -77,14 +77,16 @@ func (s *Server) enqueueFeedbackPendingReports(workspace, environmentID string, 
 		sum := sha256.Sum256([]byte(strings.Join(digests, ",")))
 		key += ":" + hex.EncodeToString(sum[:])
 	}
-	s.feedbackWorker().enqueue(feedbackJob{key: key, workspace: workspace, reports: request, env: s.feedbackJobEnv()})
+	env.worker.enqueue(feedbackJob{key: key, workspace: workspace, reports: request, env: env})
 }
 
 // enqueueFeedbackReportLinking queues the linking job of one report. The job
 // is deduplicated by report: a report whose job is queued or running is not
 // queued again.
 func (s *Server) enqueueFeedbackReportLinking(workspace, reportID string) {
-	s.feedbackJobEnv().linkReport(workspace, reportID)
+	if env, accepted := s.acceptFeedbackJobs(workspace); accepted {
+		env.linkReport(workspace, reportID)
+	}
 }
 
 // linkReport queues the linking job of one report with this environment, so

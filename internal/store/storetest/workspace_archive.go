@@ -1486,9 +1486,10 @@ func runArchiveBootstrap(t *testing.T, f archiveFixture) {
 	}
 }
 
-// runArchiveRuns proves what ties waiting work to the run that accepted it. The
-// work may act only in that run, so an archive ends it and a restore does not
-// bring it back. Guessed work whose count differs proves nothing.
+// runArchiveRuns proves what ties work to the run that accepted it. The work may
+// act only in that run, so an archive ends it and a restore does not bring it
+// back. The first refusal ends the whole piece of work. Work without a run is
+// never asked.
 func runArchiveRuns(t *testing.T, f archiveFixture) {
 	accept := func(phase string, want bool) store.WorkspaceRun {
 		t.Helper()
@@ -1498,11 +1499,14 @@ func runArchiveRuns(t *testing.T, f archiveFixture) {
 		}
 		return run
 	}
-	may := func(phase string, run store.WorkspaceRun, want bool, wantErr error) {
+	may := func(phase string, run store.WorkspaceRun, want bool) {
 		t.Helper()
-		open, err := store.WorkspaceOpen(store.WithWorkspaceRun(f.ctx, run), f.Backend, run.ID)
-		if open != want || !errors.Is(err, wantErr) {
-			t.Fatalf("%s: work of run %+v may act=%t err=%v, want %t and %v", phase, run, open, err, want, wantErr)
+		carried := store.WithWorkspaceRun(f.ctx, run)
+		if open, err := store.WorkspaceOpen(carried, f.Backend, run.ID); err != nil || open != want {
+			t.Fatalf("%s: work of run %d may act=%t err=%v, want %t", phase, run.Restores, open, err, want)
+		}
+		if err := store.CheckWorkspaceRun(carried); err == nil != want || err != nil && !store.WorkspaceWorkOver(err) {
+			t.Fatalf("%s: check of run %d = %v, want allowed=%t and otherwise the end of the work", phase, run.Restores, err, want)
 		}
 	}
 	plain := func(phase string, want bool) {
@@ -1510,26 +1514,49 @@ func runArchiveRuns(t *testing.T, f archiveFixture) {
 		if open, err := store.WorkspaceOpen(f.ctx, f.Backend, f.Workspace); err != nil || open != want {
 			t.Fatalf("%s: work without a run may act=%t err=%v, want %t", phase, open, err, want)
 		}
+		if err := store.CheckWorkspaceRun(f.ctx); err != nil {
+			t.Fatalf("%s: the check of work that carries no run = %v, want none", phase, err)
+		}
 	}
 	first := accept("before the archive", true)
-	guessed := first
-	guessed.Guessed = true
-	may("before the archive", first, true, nil)
-	may("before the archive", guessed, true, nil)
+	may("before the archive", first, true)
 	plain("before the archive", true)
 	f.archive(t)
 	accept("during the archive", false)
-	may("during the archive", first, false, nil)
-	may("during the archive", guessed, false, nil)
+	may("during the archive", first, false)
 	plain("during the archive", false)
 	f.restore(t)
 	second := accept("after the restore", true)
-	may("after the restore", first, false, nil)
-	may("after the restore", guessed, false, store.ErrWorkspaceRunUnknown)
-	may("after the restore", second, true, nil)
+	may("after the restore", first, false)
+	may("after the restore", second, true)
 	plain("after the restore", true)
 
-	other := store.WorkspaceRun{ID: f.live, Restores: 9}
+	// The first refusal ends the piece of work. The work around it goes on, and
+	// a save that outlives the work can still see why it ended.
+	err := store.RunWorkspaceWork(store.WithWorkspaceRun(f.ctx, second), func(outer context.Context) error {
+		refused := store.RunWorkspaceWork(store.WithWorkspaceRun(outer, first), func(ctx context.Context) error {
+			if err := store.WorkspaceWorkRefusal(ctx); err != nil || ctx.Err() != nil {
+				t.Fatalf("before the check: refusal=%v ctx=%v", err, ctx.Err())
+			}
+			if err := store.CheckWorkspaceRun(ctx); !store.WorkspaceWorkOver(err) {
+				t.Fatalf("the check of an ended run = %v", err)
+			}
+			if err := store.WorkspaceWorkRefusal(context.WithoutCancel(ctx)); ctx.Err() == nil || !store.WorkspaceWorkOver(err) {
+				t.Fatalf("after the check: ctx=%v refusal=%v, want both ended", ctx.Err(), err)
+			}
+			return nil
+		})
+		if !store.WorkspaceWorkOver(refused) || outer.Err() != nil {
+			t.Fatalf("the inner work = %v with the outer context %v, want only the inner one refused", refused, outer.Err())
+		}
+		return store.CheckWorkspaceRun(outer)
+	})
+	if err != nil {
+		t.Fatalf("the outer work = %v, want no error", err)
+	}
+
+	other := first
+	other.ID = f.live
 	if open, err := store.WorkspaceOpen(store.WithWorkspaceRun(f.ctx, other), f.Backend, f.Workspace); err != nil || !open {
 		t.Fatalf("the run of another workspace decides: open=%t err=%v", open, err)
 	}

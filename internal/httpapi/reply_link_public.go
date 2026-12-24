@@ -500,6 +500,12 @@ func (p *replyLinkPublic) message(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case err == nil:
 		logReplyLink(r.Context(), admission.link.CrateID, admission.link.ID, "message_stored")
+		workspace, scoped := store.WorkspaceFromContext(r.Context())
+		notify := scoped && p.server.Notifier.Enabled() && report.ID != ""
+		var run store.WorkspaceRun
+		if notify {
+			run, notify = p.server.acceptBackgroundWork(workspace)
+		}
 		writeJSON(w, http.StatusAccepted, struct{}{})
 		// The stored message enters the Inbox and notifies the feedback
 		// category by its report ID off the request on bounded slots. A link
@@ -509,9 +515,9 @@ func (p *replyLinkPublic) message(w http.ResponseWriter, r *http.Request) {
 		// invariants 13, 14, and 20; component-feedback-reports invariant 35).
 		// The hook reads the crate's name once, and with mail disabled no job
 		// starts and nothing is read (invariant 11).
-		if workspace, ok := store.WorkspaceFromContext(r.Context()); ok && p.server.Notifier.Enabled() && report.ID != "" {
+		if notify {
 			crates, _ := p.server.Store.(store.CrateStore)
-			p.server.dispatchReplyMessageNotification(crates, workspace, report, admission.link.CrateID)
+			p.server.dispatchReplyMessageNotification(run, crates, workspace, report, admission.link.CrateID)
 		}
 	case errors.Is(err, store.ErrReplyLinkRevoked), errors.Is(err, store.ErrNotFound):
 		// The link was revoked after the first check (invariants 5 and 10).

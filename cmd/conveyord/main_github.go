@@ -33,19 +33,11 @@ type gitHubWebhookDispatcher interface {
 func newGitHubWebhookApplier(webhooks store.GitHubWebhookStore, d gitHubWebhookDispatcher, pushed func(ctx context.Context, repository, ref string) error, checked func(ctx context.Context, repository string, branches []string) error, deployed func(ctx context.Context, repository string, status githubtrigger.DeploymentStatus) error, delivered func(workspace string), logf func(string, ...any)) *githubtrigger.WebhookApplier {
 	return &githubtrigger.WebhookApplier{
 		Handlers: githubtrigger.WebhookHandlers{
-			// Each handler runs as one piece of background work, so an archive
-			// between two of its GitHub calls records no failure of GitHub.
-			PullRequest: func(ctx context.Context, repository string, pr githubtrigger.PullRequest) error {
-				return dispatch.RunBackgroundWork(ctx, func(ctx context.Context) error {
-					return d.ApplyPullRequestDelivery(ctx, repository, pr)
-				})
-			},
+			PullRequest: d.ApplyPullRequestDelivery,
 			// Merge readiness and the monitor poll each run whatever the
 			// other's result, and either failure retries the delivery.
 			Checks: func(ctx context.Context, repository, sha string, branches []string) error {
-				return errors.Join(dispatch.RunBackgroundWork(ctx, func(ctx context.Context) error {
-					return d.ApplyChecksDelivery(ctx, repository, sha, branches)
-				}), checked(ctx, repository, branches))
+				return errors.Join(d.ApplyChecksDelivery(ctx, repository, sha, branches), checked(ctx, repository, branches))
 			},
 			// A push to a task's base branch reads the merge approval gates
 			// of that base, whatever the monitor settings, and the monitor
@@ -56,20 +48,15 @@ func newGitHubWebhookApplier(webhooks store.GitHubWebhookStore, d gitHubWebhookD
 				if pushed != nil {
 					monitorErr = pushed(ctx, repository, ref)
 				}
-				return errors.Join(dispatch.RunBackgroundWork(ctx, func(ctx context.Context) error {
-					return d.ApplyBasePushDelivery(ctx, repository, ref)
-				}), monitorErr)
+				return errors.Join(d.ApplyBasePushDelivery(ctx, repository, ref), monitorErr)
 			},
-			ReadyIssue: func(ctx context.Context, repository string, issue githubtrigger.Issue) error {
-				return dispatch.RunBackgroundWork(ctx, func(ctx context.Context) error {
-					return d.IntakeReadyIssue(ctx, repository, issue)
-				})
-			},
+			ReadyIssue:       d.IntakeReadyIssue,
 			DeploymentStatus: deployed,
 		},
 		Bind: func(ctx context.Context, workspace string) context.Context {
-			return dispatch.WithBackgroundWork(store.WithWorkspace(store.WithActor(ctx, store.SystemActor(httpapi.GitHubWebhookActor)), workspace))
+			return store.WithWorkspace(store.WithActor(ctx, store.SystemActor(httpapi.GitHubWebhookActor)), workspace)
 		},
+		Run:       store.RunWorkspaceWork,
 		Forget:    webhooks.ForgetGitHubWebhookDelivery,
 		Delivered: delivered,
 		Logf:      logf,

@@ -249,10 +249,9 @@ func main() {
 		},
 	}).prepare()
 	workspaces.newChecks = func() *dispatch.StartupChecks {
-		return &dispatch.StartupChecks{Dispatcher: d, Store: st, Logf: log.Printf, Open: workspaces.open}
+		return &dispatch.StartupChecks{Dispatcher: d, Store: st, Logf: log.Printf}
 	}
-	d.WorkspaceOpen, d.ArchivedWorkspaceOf = workspaces.open, workspaces.archivedOf
-	notifier.Open = workspaces.open
+	d.ArchivedWorkspaceOf, notifier.Open = workspaces.archivedOf, workspaces.open
 	// The subscription precedes the first read of the workspaces, so a change
 	// in between raises a notice that the watcher reads later.
 	workspaceNotices := st.Changes().SubscribeAll(changes.Workspace)
@@ -294,7 +293,7 @@ func main() {
 		}
 		runtime := logqueue.NewRuntime(st.Log(), logqueue.Options{
 			Workspaces: workspaceIDs, RescueStuckAfter: rescueAfter, WorkerID: hostname, Logf: log.Printf,
-			Changes: st.Changes(), Deadlines: dispatch.StoreDeadlines(st), Admit: workspaces.open,
+			Changes: st.Changes(), Deadlines: dispatch.StoreDeadlines(st), Admit: workspaces.open, AdmitClock: workspaces.accept,
 		})
 		workspaces.runtime = runtime
 		workspaces.settings = func(ctx context.Context, workspace string) error {
@@ -441,11 +440,10 @@ func main() {
 		}
 		return []string{cfg.Workspace}, nil
 	}
-	monitorPolls := &monitorPoller{Store: st, Dispatcher: d, Service: srv.Monitor, Config: workOrders.ConfigProvider, Open: workspaces.open}
+	monitorPolls := &monitorPoller{Store: st, Dispatcher: d, Service: srv.Monitor, Config: workOrders.ConfigProvider}
 	gitHubFallback := newGitHubFallback(st, d, listWorkspaceIDs, monitorPolls, log.Printf)
 	webhookApplier := newGitHubWebhookApplier(st, d, monitorPolls.PushedRef, monitorPolls.ChecksCompleted, srv.FeedbackDeploymentReports(), gitHubFallback.WebhookDelivered, log.Printf)
 	gitHubFallback.Accept = workspaces.accept
-	webhookApplier.Accept, webhookApplier.Open = workspaces.accept, workspaces.open
 	webhookApplier.Start(ctx)
 	srv.GitHubWebhooks = st
 	srv.GitHubWebhookApplier = webhookApplier

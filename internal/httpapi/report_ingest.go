@@ -118,6 +118,7 @@ func (s *Server) receiveFeedbackReports(w http.ResponseWriter, r *http.Request) 
 		writeFeedbackReportError(w, r, err)
 		return
 	}
+	jobs, live := s.acceptFeedbackJobs(scope.key.Workspace)
 	// The answer states the arrival at the stored precision, as the signal
 	// route does. The store decided on the exact arrival.
 	writeJSON(w, http.StatusAccepted, map[string]time.Time{"accepted_at": store.EnvironmentTime(batch.ArrivedAt)})
@@ -129,8 +130,11 @@ func (s *Server) receiveFeedbackReports(w http.ResponseWriter, r *http.Request) 
 	if flusher, ok := w.(http.Flusher); ok {
 		flusher.Flush()
 	}
-	s.enqueueFeedbackReports(scope.key.Workspace, batch)
-	s.enqueueFeedbackFixCheckReports(scope.key.Workspace, batch)
+	if !live {
+		return
+	}
+	jobs.linkReports(scope.key.Workspace, batch)
+	jobs.checkReportedFixes(scope.key.Workspace, batch)
 	// Each report this request created enters the Inbox and notifies the
 	// feedback category; an updated or reopened report does not
 	// (component-operator-notifications, Category mapping; invariants 13 and
@@ -141,7 +145,7 @@ func (s *Server) receiveFeedbackReports(w http.ResponseWriter, r *http.Request) 
 	// (component-operator-notifications v6 invariant 20;
 	// component-feedback-reports invariant 5). With mail disabled no job
 	// starts and nothing is read (invariant 11).
-	s.dispatchFeedbackReportNotifications(backend, scope.key.Workspace, scope.key.EnvironmentID, created)
+	s.dispatchFeedbackReportNotifications(jobs.run, backend, scope.key.Workspace, scope.key.EnvironmentID, created)
 }
 
 // checkFeedbackReportsBeforeReservation runs every check that can refuse a

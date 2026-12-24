@@ -23,6 +23,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/crateinsight"
 	"github.com/kidus-tiliksew/conveyor/internal/dispatch"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
+	"github.com/kidus-tiliksew/conveyor/internal/trigger/github"
 )
 
 // crateBriefingFailureWithheld is the 502 detail when redaction is
@@ -269,6 +270,9 @@ func (s *Server) runCrateBriefing(ctx context.Context, backend crateBackend, cra
 		result.outcome = crateBriefingUnconfigured
 		return result, nil
 	}
+	if github.RequestRefused(err) != nil {
+		return crateBriefingResult{}, err
+	}
 	if err != nil {
 		result.outcome = crateBriefingFailed
 		result.detail = s.redactedFailureDetail(ctx, err, crateBriefingFailureWithheld)
@@ -368,11 +372,11 @@ func (s *Server) startCrateBriefingAfterJoin(ctx context.Context, crateID string
 		return
 	}
 	// The background work belongs to the workspace's present run. An archive
-	// ends it, also when a restore follows while it waits.
-	archives, _ := s.workspaceArchives()
+	// ends it, also when a restore follows while it waits. A join that starts
+	// nothing has returned before this read.
 	workspaceID, _ := store.WorkspaceFromContext(jobCtx)
-	run, err := acceptWorkspaceRun(jobCtx, archives, workspaceID)
-	if err != nil {
+	run, accepted := s.acceptBackgroundWork(workspaceID)
+	if !accepted {
 		return
 	}
 	jobCtx = store.WithWorkspaceRun(jobCtx, run)
@@ -382,10 +386,13 @@ func (s *Server) startCrateBriefingAfterJoin(ctx context.Context, crateID string
 	go func() {
 		defer s.crateBriefingJobs.Done()
 		defer cancel()
-		// The generation can wait for another one of the same crate, so the
-		// workspace is checked directly before the model call.
-		_, err := s.runCrateBriefing(jobCtx, backend, crateID, true, func() error { return s.requireOpenWorkspace(jobCtx) })
-		if err != nil && !errors.Is(err, errWorkspaceNotVisible) {
+		// The model client asks before each attempt whether the run still
+		// lasts.
+		err := store.RunWorkspaceWork(jobCtx, func(ctx context.Context) error {
+			_, err := s.runCrateBriefing(ctx, backend, crateID, true, nil)
+			return err
+		})
+		if err != nil && !store.WorkspaceWorkOver(err) {
 			log.Printf("crate briefing after a join for %s: %s", crateID, s.redactedFailureDetail(jobCtx, err, crateBriefingFailureWithheld))
 		}
 	}()

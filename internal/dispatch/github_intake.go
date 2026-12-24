@@ -72,6 +72,11 @@ func (d *Dispatcher) TakeInReadyIssue(ctx, forgeCtx context.Context, workspace s
 		}
 		id = core.NewTaskID()
 		task := core.Task{ID: id, Workspace: workspace, Source: source, Title: title, Body: issue.Body, Level: core.L2, Repo: repo.Name, BaseBranch: repo.Base, Branch: gitx.BranchName(id), State: core.TaskClaiming, NextStage: core.StageTriage, CreatedAt: time.Now().UTC()}
+		// The wait for the lock and the reads above can outlast the run that
+		// accepted the issue.
+		if err := store.CheckWorkspaceRun(ctx); err != nil {
+			return err
+		}
 		if err := d.Store.CreateTask(store.WithTaskTitleRedactions(ctx, titleStats), task); err != nil {
 			return err
 		}

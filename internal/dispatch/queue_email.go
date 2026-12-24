@@ -53,6 +53,7 @@ var (
 	errEmailJobInvalid       = errors.New("email job: the job data is not valid")
 	errEmailSendUnclassified = errors.New("email job: the send failed with an error that has no class")
 	errEmailRecipientCheck   = errors.New("email job: the recipient check could not read")
+	errEmailWorkspaceState   = errors.New("email job: the state of the workspaces could not be read")
 )
 
 type emailSendWorker struct {
@@ -97,7 +98,7 @@ func (w *emailSendWorker) Work(ctx context.Context, job queue.Job) error {
 	archived, err := w.archivedWorkspace(ctx, job.WorkspaceID, args.RecipientWorkspaceIDs)
 	switch {
 	case err != nil:
-		return w.failed(job, domain, emailUnknown, errWorkspaceStateRead)
+		return w.failed(job, domain, emailUnknown, errEmailWorkspaceState)
 	case archived != "":
 		w.logf("email not sent: the workspace that sends it, or one whose content it shows, is archived, so the email job completes with no send, and every other entry of a digest is lost with it. workspace=%s archived_workspace=%s recipient_domain=%s", job.WorkspaceID, archived, domain)
 		return nil

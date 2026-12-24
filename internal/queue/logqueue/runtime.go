@@ -78,6 +78,10 @@ type Options struct {
 	// workspace can stop while its work already waits here. Work that is
 	// refused stays queued. An error refuses the work too. Nil admits all.
 	Admit func(ctx context.Context, workspace string) (bool, error)
+	// AdmitClock is Admit for a pass of the order clock. The context that it
+	// returns carries what the pass was admitted under, and the pass runs in
+	// it. Nil uses Admit.
+	AdmitClock func(ctx context.Context, workspace string) (context.Context, bool, error)
 	// WorkerID names this process in claims.
 	WorkerID string
 	// Now is the clock; tests replace it.

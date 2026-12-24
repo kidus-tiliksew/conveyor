@@ -208,11 +208,7 @@ func (s *Server) requireOpenWorkspace(ctx context.Context) error {
 	return workspaceOpen(ctx, archives, workspaceID)
 }
 
-// workspaceOpen is the check of requireOpenWorkspace for work that keeps the
-// archive store itself, so a running job reads no server field. Work that
-// starts after a request ends calls it before it starts and again before it
-// calls a model or GitHub. Work that acceptWorkspaceRun tied to a run is
-// refused once that run ended, also after a restore.
+// workspaceOpen is the check of requireOpenWorkspace with the archive store.
 func workspaceOpen(ctx context.Context, archives store.WorkspaceArchiveStore, workspaceID string) error {
 	if archives == nil {
 		return nil
@@ -221,14 +217,24 @@ func workspaceOpen(ctx context.Context, archives store.WorkspaceArchiveStore, wo
 	return workspaceOpenRefusal(open, err)
 }
 
-// acceptWorkspaceRun returns the workspace's present run for work that goes on
-// after this call, or the refusal of workspaceOpen.
-func acceptWorkspaceRun(ctx context.Context, archives store.WorkspaceArchiveStore, workspaceID string) (store.WorkspaceRun, error) {
-	if archives == nil {
-		return store.WorkspaceRun{}, nil
+// backgroundAcceptTimeout bounds the state read that accepts background work.
+const backgroundAcceptTimeout = 5 * time.Second
+
+// acceptBackgroundWork reads the workspace's present run for work that goes on
+// after a request. A request calls it once, when it is known to start such work
+// and before its answer is written, and hands the run to all of that work. The
+// work starts nothing when accepted is false: the workspace is archived, or its
+// state is unreadable, which is logged. A server that keeps no archive state
+// accepts all work with a run that carries nothing.
+func (s *Server) acceptBackgroundWork(workspaceID string) (run store.WorkspaceRun, accepted bool) {
+	archives, ok := s.workspaceArchives()
+	if !ok {
+		return store.WorkspaceRun{}, true
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), backgroundAcceptTimeout)
+	defer cancel()
 	run, open, err := store.AcceptWorkspaceRun(ctx, archives, workspaceID)
-	return run, workspaceOpenRefusal(open, err)
+	return run, workspaceOpenRefusal(open, err) == nil
 }
 
 func workspaceOpenRefusal(open bool, err error) error {

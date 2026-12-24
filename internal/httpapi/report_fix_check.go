@@ -59,11 +59,11 @@ type feedbackFixCheckRequest struct {
 	fixTaskID string
 }
 
-// enqueueFeedbackFixChecks queues one job that reads the environment's due
+// checkDueFixes queues one job that reads the environment's due
 // reports and queues the fix check of each that the request names. The
 // report route and an accepted watcher signal call it only after their
 // answer is written and flushed.
-func (s *Server) enqueueFeedbackFixChecks(workspace, environmentID string, keys []string) {
+func (env feedbackJobEnv) checkDueFixes(workspace, environmentID string, keys []string) {
 	// A report with no environment is a reply message, and no fix check
 	// runs for one (component-feedback-reports invariant 37).
 	if environmentID == "" {
@@ -82,19 +82,19 @@ func (s *Server) enqueueFeedbackFixChecks(workspace, environmentID string, keys 
 		sum := sha256.Sum256([]byte(strings.Join(digests, ",")))
 		key += ":" + hex.EncodeToString(sum[:])
 	}
-	s.feedbackWorker().enqueue(feedbackJob{key: key, workspace: workspace, fixChecks: request, env: s.feedbackJobEnv()})
+	env.worker.enqueue(feedbackJob{key: key, workspace: workspace, fixChecks: request, env: env})
 }
 
-// enqueueFeedbackFixCheckReports asks for the fix checks of the reports a
+// checkReportedFixes asks for the fix checks of the reports a
 // report request stored or updated, by their problem keys. The route calls it
 // only after its answer is written and flushed, so the route answers before
 // any check runs and before any forge call.
-func (s *Server) enqueueFeedbackFixCheckReports(workspace string, batch store.FeedbackReportBatch) {
+func (env feedbackJobEnv) checkReportedFixes(workspace string, batch store.FeedbackReportBatch) {
 	keys := make([]string, 0, len(batch.Entries))
 	for _, entry := range batch.Entries {
 		keys = append(keys, entry.Key)
 	}
-	s.enqueueFeedbackFixChecks(workspace, batch.EnvironmentID, keys)
+	env.checkDueFixes(workspace, batch.EnvironmentID, keys)
 }
 
 // checkFix queues the fix check of one report with this environment. The job
@@ -713,11 +713,14 @@ func (s *Server) requestFeedbackFixWork(ctx context.Context, view feedbackFixVie
 	if !ok || workspace == "" {
 		return
 	}
-	s.requestFeedbackMissing(ctx, view.missing)
-	if len(view.asks) == 0 {
+	if view.missing.Empty() && len(view.asks) == 0 {
 		return
 	}
-	env := s.feedbackJobEnv()
+	env, accepted := s.acceptFeedbackJobs(workspace)
+	if !accepted {
+		return
+	}
+	env.requestAnswers(workspace, view.missing)
 	for _, ask := range view.asks {
 		if s.feedbackFixAsked != nil {
 			s.feedbackFixAsked(workspace, ask.reportID)

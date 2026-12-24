@@ -52,10 +52,6 @@ type StartupChecks struct {
 	// Sleep waits before a retry and returns ctx's error when it ends
 	// first; nil waits on a timer.
 	Sleep func(context.Context, time.Duration) error
-	// Open reads whether the workspace may do background work now. Each
-	// attempt asks it first, so a workspace that stops ends its checks and
-	// their retries. Nil means that every workspace may.
-	Open func(ctx context.Context, workspace string) (bool, error)
 
 	retries sync.WaitGroup
 }
@@ -169,7 +165,7 @@ func (r *startupPRRun) pass(body func(context.Context) (int, error)) func(contex
 			return 0, nil
 		}
 		read, err := body(context.WithValue(ctx, startupPRRunKey{}, r))
-		if errors.Is(context.Cause(ctx), errWorkspaceStateRead) {
+		if store.WorkspaceWorkRefusal(ctx) != nil {
 			// The refusal ended the pass inside the work of its last task. The
 			// retry must read that task again.
 			delete(r.read, r.last)
@@ -364,9 +360,6 @@ func (c *StartupChecks) readPullRequests(ctx context.Context) (int, error) {
 		if run.alreadyRead(task.ID) {
 			continue
 		}
-		if open, err := d.workspaceOpen(ctx, workspace); err != nil || !open {
-			return read, err
-		}
 		run.reading(task.ID)
 		pr, viewErr := d.ViewPullRequest(ctx, repo.GitHub, task.Branch)
 		switch {
@@ -508,27 +501,23 @@ func (c *StartupChecks) run(ctx context.Context, workspace string, pass startupP
 func (c *StartupChecks) attempt(ctx context.Context, workspace string, pass startupPass, attempt int, retryIn time.Duration) error {
 	var mu sync.Mutex
 	var repairs []store.DriftRepair
-	passCtx := WithBackgroundWork(store.WithWorkspace(store.WithActor(ctx, store.SystemActor("startup-check")), workspace))
+	passCtx := store.WithWorkspace(store.WithActor(ctx, store.SystemActor("startup-check")), workspace)
 	recordCtx := passCtx
 	passCtx = store.WithDriftRecorder(passCtx, func(repair store.DriftRepair) {
 		mu.Lock()
 		repairs = append(repairs, repair)
 		mu.Unlock()
 	})
-	open, err := true, error(nil)
-	if c.Open != nil {
-		if open, err = c.Open(ctx, workspace); err != nil {
-			err = fmt.Errorf("read the workspace state: %w", err)
-		}
-	}
-	if err == nil && !open {
-		return nil
-	}
-	if err == nil {
-		err = RunBackgroundWork(passCtx, func(ctx context.Context) error {
-			_, err := pass.run(ctx)
+	err := store.RunWorkspaceWork(passCtx, func(ctx context.Context) error {
+		// A pass also repairs what no GitHub request leads to.
+		if err := store.CheckWorkspaceRun(ctx); err != nil {
 			return err
-		})
+		}
+		_, err := pass.run(ctx)
+		return err
+	})
+	if store.WorkspaceWorkOver(err) {
+		err = nil
 	}
 	mu.Lock()
 	reported := repairs

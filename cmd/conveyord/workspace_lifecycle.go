@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"slices"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
@@ -59,9 +58,8 @@ type workspaceLifecycle struct {
 
 	mu        sync.Mutex
 	registrar *dispatch.WorkspaceQueueRegistrar
-	// observed is the latest read of all states. The map is replaced and never
-	// changed, so accept reads it without the mutex, which a slow read holds.
-	observed atomic.Pointer[map[string]store.WorkspaceRunState]
+	// observed is the latest read of all states.
+	observed map[string]store.WorkspaceRunState
 	runs     map[string]*workspaceRun
 	// ending holds the newest stopped run of a workspace until nothing of it
 	// runs any more. The next run of the workspace waits for it.
@@ -97,7 +95,6 @@ type workspaceRun struct {
 // prepare makes the empty state of a lifecycle whose functions are set.
 func (l *workspaceLifecycle) prepare() *workspaceLifecycle {
 	l.recheck = make(chan struct{}, 1)
-	l.observed.Store(&map[string]store.WorkspaceRunState{})
 	l.runs, l.ending, l.missed = map[string]*workspaceRun{}, map[string]*workspaceRun{}, map[string]bool{}
 	return l
 }
@@ -108,39 +105,42 @@ func (l *workspaceLifecycle) prepare() *workspaceLifecycle {
 // open only in that run. An unreadable state is not open, and it asks the
 // watcher for a retry.
 func (l *workspaceLifecycle) open(ctx context.Context, id string) (bool, error) {
-	open, err := store.WorkspaceOpen(ctx, l.state, id)
-	if err != nil && ctx.Err() == nil {
-		l.requestRecheck()
-	}
-	return open, err
+	return store.WorkspaceOpen(ctx, lifecycleState{l}, id)
 }
 
-// accept ties new work to the workspace's present run, so that open refuses the
-// work once the workspace was archived, also after its restore. When the state
-// is unreadable, the work carries the last count that this server read, and
-// open decides at the next read whether that count still proves anything.
+// accept returns the context that carries the workspace's present run. The work
+// under it ends once the workspace is archived, also after its restore.
 func (l *workspaceLifecycle) accept(ctx context.Context, id string) (context.Context, bool, error) {
-	run, open, err := store.AcceptWorkspaceRun(ctx, l.state, id)
-	if err != nil {
-		if ctx.Err() == nil {
-			l.requestRecheck()
-		}
-		run = store.WorkspaceRun{ID: id, Restores: -1, Guessed: true}
-		if last, ok := (*l.observed.Load())[id]; ok {
-			run.Restores = last.Restores
-		}
-	}
+	run, open, err := store.AcceptWorkspaceRun(ctx, lifecycleState{l}, id)
 	return store.WithWorkspaceRun(ctx, run), open, err
 }
 
 // archivedOf names the first archived workspace among ids, from one read of
 // all of them.
 func (l *workspaceLifecycle) archivedOf(ctx context.Context, ids ...string) (string, error) {
-	id, err := store.ArchivedWorkspaceOf(ctx, l.state, ids...)
+	return store.ArchivedWorkspaceOf(ctx, lifecycleState{l}, ids...)
+}
+
+// lifecycleState is the stored state as background work reads it. A failed read
+// asks the watcher for a retry.
+type lifecycleState struct{ *workspaceLifecycle }
+
+func (s lifecycleState) WorkspaceArchived(ctx context.Context, id string) (bool, error) {
+	archived, err := s.state.WorkspaceArchived(ctx, id)
+	s.recheckAfter(ctx, err)
+	return archived, err
+}
+
+func (s lifecycleState) WorkspaceRunStates(ctx context.Context, ids ...string) (map[string]store.WorkspaceRunState, error) {
+	states, err := s.state.WorkspaceRunStates(ctx, ids...)
+	s.recheckAfter(ctx, err)
+	return states, err
+}
+
+func (s lifecycleState) recheckAfter(ctx context.Context, err error) {
 	if err != nil && ctx.Err() == nil {
-		l.requestRecheck()
+		s.requestRecheck()
 	}
-	return id, err
 }
 
 func (l *workspaceLifecycle) requestRecheck() {
@@ -158,7 +158,7 @@ func (l *workspaceLifecycle) list(ctx context.Context) ([]core.Workspace, error)
 	if err != nil {
 		return nil, fmt.Errorf("read workspace states: %w", err)
 	}
-	l.observed.Store(&states)
+	l.observed = states
 	var live []core.Workspace
 	for id, state := range states {
 		if state.Archived {
@@ -210,9 +210,9 @@ func (l *workspaceLifecycle) adopt(live []core.Workspace) {
 }
 
 func (l *workspaceLifecycle) newRunLocked(id string) *workspaceRun {
-	restores := (*l.observed.Load())[id].Restores
+	restores := l.observed[id].Restores
 	run := &workspaceRun{id: id, restores: restores, checks: l.newChecks(), previous: l.ending[id], again: make(chan struct{}, 1), done: make(chan struct{})}
-	run.ctx, run.cancel = context.WithCancel(store.WithWorkspaceRun(l.ctx, store.WorkspaceRun{ID: id, Restores: restores}))
+	run.ctx, run.cancel = context.WithCancel(store.WithWorkspaceRun(l.ctx, store.WorkspaceRun{ID: id, Restores: restores, State: lifecycleState{l}}))
 	l.runs[id] = run
 	return run
 }
@@ -228,7 +228,7 @@ func (l *workspaceLifecycle) converge(live []core.Workspace) error {
 	}
 	unbroken := make([]core.Workspace, 0, len(live))
 	for _, workspace := range live {
-		if run, ok := l.runs[workspace.ID]; !ok || run.restores == (*l.observed.Load())[workspace.ID].Restores {
+		if run, ok := l.runs[workspace.ID]; !ok || run.restores == l.observed[workspace.ID].Restores {
 			unbroken = append(unbroken, workspace)
 		}
 	}
@@ -506,7 +506,10 @@ func (l *workspaceLifecycle) pollIssues(poll func(context.Context)) func(context
 		}
 		defer run.work.Done()
 		if ctx, open, err := l.accept(run.ctx, id); err == nil && open {
-			poll(dispatch.WithBackgroundWork(store.WithWorkspace(ctx, id)))
+			_ = store.RunWorkspaceWork(store.WithWorkspace(ctx, id), func(ctx context.Context) error {
+				poll(ctx)
+				return nil
+			})
 		}
 	}
 }
