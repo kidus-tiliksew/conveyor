@@ -72,10 +72,10 @@ and historical phase status lives in the "Roadmap" reference document.
   finding can ask for a missing case of a rule. Answer it with a Go test or a
   one-test table, not with a new Playwright test per case.
 - New and changed text in a skill wrapper, a playbook, the web dashboard
-  interface, or a `conveyor` or `conveyord` message follows the
+  interface, a task description, or a `conveyor` or `conveyord` message follows the
   `conveyor-plain-english` profile in
   [docs/playbooks/conveyor-plain-english.md](docs/playbooks/conveyor-plain-english.md)
-  (DEC-213). A profile finding is advice. No gate, CI job, or validator fails
+  (DEC-291). A profile finding is advice. No gate, CI job, or validator fails
   on a profile finding alone.
 - Code changes reach `main` only through a Conveyor task. Documentation-only
   changes may reach `main` without a Conveyor task. Documentation-only means
@@ -111,12 +111,13 @@ operator-only acts.
 
 ## Filing tasks for this repository
 
-These rules extend the filing playbook's body house style for this repository:
+These rules extend the filing playbook for this repository. Put the technical
+detail that they ask for in the execution plan, not in the task description:
 
 - Standing boundary: new edge kinds ship with projector + two-store
-  conformance + vocabulary lockstep + rebuild proof on day one. List it under
-  a task's `## Boundaries` when the task touches edge kinds.
-- Source boundaries: for web-only work, state that regenerating
+  conformance + vocabulary lockstep + rebuild proof on day one. List it in the
+  plan when the task touches edge kinds.
+- Source boundaries: for web-only work, state in the plan that regenerating
   `internal/httpapi/dashboard` is expected build output of the web change
   under DEC-238. Never impose a blanket "no changes under `internal/**`"
   boundary; exclude unrelated internal source explicitly without excluding the

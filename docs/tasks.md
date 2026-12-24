@@ -49,6 +49,34 @@ A new task gets an ID like `260822-2bc3b1` (date plus random hex) and a
 branch assignment `conveyor/task-<id>`. The branch is an assignment, not a
 ref; nothing is created in Git until an agent checks out.
 
+### Write the description
+
+Write a task description for people, not for agents. Open with what changes.
+Then say why it matters and what stays the same. An example of a complete
+description:
+
+> Show why a task stopped so you know what to do next. Keep the same choices for
+> how to continue.
+
+Use at most 200 words, and at most 25 words in a sentence. These limits are
+ceilings, not targets. A word is a run without white space that contains a
+letter. Every word counts, code blocks included. Exactly 200 or 25 passes.
+
+Put requirement, decision, and design IDs on one optional `Links:` line. Leave
+the line out only when there is nothing to cite. For a GitHub issue, summarize
+the outcome and name the source.
+
+The execution plan holds the technical detail, such as file paths, evidence, and
+done criteria. An agent finds that detail when it writes the plan. When a task
+needs no plan, describe the result that a person can observe and what must stay
+the same.
+
+The filing tools and the dashboard warn when a description passes a limit or
+holds implementation detail. The checks look for file paths, file-and-line
+anchors, route lists, schemas, code values, edit steps, and checklists. They
+find common forms only, and a `Links:` line is not implementation detail. A
+warning refuses no task.
+
 ## Plan state
 
 Every task carries exactly one plan state. It decides whether the task needs
