@@ -239,8 +239,16 @@ func New(st store.Store, cfg *config.Config, agent inprocess.Agent) *Dispatcher 
 	}
 	// Once the labels moved, no later pass lists the issue, so its task must
 	// finish its intake. A refusal of the comment after them, which is only a
-	// note, therefore stays inside this act.
+	// note, therefore stays inside this act. The notice of an archive can also
+	// cancel the caller while GitHub moves the labels, and the act would then
+	// not learn that they moved. So it ends only at its own time limit. Each of
+	// its requests still asks the gate.
 	d.MarkIssueDispatched = func(ctx context.Context, repo string, number int, taskID string) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), issueLabelsTimeout)
+		defer cancel()
 		var moved error
 		refused := store.RunWorkspaceWork(ctx, func(ctx context.Context) error {
 			moved = github.MarkIssueDispatched(ctx, repo, number, taskID)

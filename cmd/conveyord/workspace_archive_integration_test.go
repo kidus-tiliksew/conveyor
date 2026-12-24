@@ -280,3 +280,25 @@ func TestArchiveDaemonIntegration(t *testing.T) {
 		}
 	}
 }
+
+// The cases of TestArchiveIssueFinish on both databases, which refuse the write
+// of a cancelled poll. The name puts the test into the SingleStore command shard
+// of CI, beside the start-up cases.
+func TestConveyordDurableStartupIntegrationIssueIntake(t *testing.T) {
+	for _, name := range []string{"postgres", "singlestore"} {
+		t.Run(name, func(t *testing.T) {
+			ctx := store.WithActor(context.Background(), store.SystemActor())
+			st, err := backend.Open(ctx, config.Database{Backend: name, URL: durableStartupDatabase(t, name)})
+			if err != nil {
+				t.Fatal("open the store failed")
+			}
+			t.Cleanup(st.Close)
+			seed := true
+			testArchiveIssueFinish(t, func(*testing.T) rigOptions {
+				options := rigOptions{st: st, seed: seed}
+				seed = false
+				return options
+			})
+		})
+	}
+}

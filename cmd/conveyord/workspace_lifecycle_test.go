@@ -36,6 +36,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/queue/logqueue"
 	"github.com/kidus-tiliksew/conveyor/internal/riskpolicy"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
+	"github.com/kidus-tiliksew/conveyor/internal/taskops"
 	githubtrigger "github.com/kidus-tiliksew/conveyor/internal/trigger/github"
 )
 
@@ -1239,6 +1240,7 @@ type gateForge struct {
 	// at is the number of the request whose answer waits, and held takes it
 	// until release.
 	at      int
+	named   string
 	held    chan struct{}
 	release chan struct{}
 	// head is the commit of the pull request, and merged is set by a merge.
@@ -1260,7 +1262,7 @@ func newGateForge(t *testing.T, head string) *gateForge {
 		if req.URL.Host != "api.github.com" {
 			t.Errorf("a request left for %s", req.URL)
 		}
-		return f.serve(req), nil
+		return f.serve(req)
 	})
 	t.Cleanup(func() { http.DefaultTransport = original })
 	return f
@@ -1317,13 +1319,20 @@ func (f *gateForge) hold(n int) {
 	f.at = n
 }
 
+// holdRequest makes the answer of the next request of that name wait.
+func (f *gateForge) holdRequest(name string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.named = name
+}
+
 func (f *gateForge) seen() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return slices.Clone(f.requests)
 }
 
-func (f *gateForge) serve(req *http.Request) *http.Response {
+func (f *gateForge) serve(req *http.Request) (*http.Response, error) {
 	request := req.Method + " " + req.URL.Path
 	if page := req.URL.Query().Get("page"); page != "" {
 		request += " page " + page
@@ -1333,16 +1342,25 @@ func (f *gateForge) serve(req *http.Request) *http.Response {
 	}
 	f.mu.Lock()
 	f.requests = append(f.requests, request)
-	waits := len(f.requests) == f.at
+	waits := len(f.requests) == f.at || request == f.named
+	if waits {
+		f.named = ""
+	}
 	w := f.reply(request)
 	f.mu.Unlock()
 	if waits {
 		f.held <- struct{}{}
-		<-f.release
+		// As over a connection, a cancelled request gets no answer, although
+		// GitHub has done what it asks.
+		select {
+		case <-f.release:
+		case <-req.Context().Done():
+			return nil, req.Context().Err()
+		}
 	}
 	response := w.Result()
 	response.Request = req
-	return response
+	return response, nil
 }
 
 func (f *gateForge) reply(request string) *httptest.ResponseRecorder {
@@ -1393,7 +1411,7 @@ func (f *gateForge) reply(request string) *httptest.ResponseRecorder {
 		body = map[string]any{"sha": gateBase}
 	case rest == "issues" && method == http.MethodGet:
 		body = []any{map[string]any{"number": 7, "title": "Ready", "body": "Text", "html_url": "https://github.com/acme/app/issues/7"}}
-	case rest == "issues/7" && method == http.MethodGet:
+	case strings.HasPrefix(rest, "issues/") && method == http.MethodGet:
 		body = map[string]any{"number": 7, "labels": []any{map[string]any{"name": githubtrigger.ReadyLabel}}}
 	case rest == "commits page 1":
 		body = []any{}
@@ -1447,9 +1465,16 @@ func (h heldDeliveries) RecordGitHubWebhookDelivery(ctx context.Context, workspa
 
 func newGateRig(t *testing.T, head string) *gateRig {
 	t.Helper()
+	return newGateRigOn(t, head, rigOptions{hub: changes.NewHub()})
+}
+
+// newGateRigOn is newGateRig with a given store or notice hub.
+func newGateRigOn(t *testing.T, head string, options rigOptions) *gateRig {
+	t.Helper()
 	g := &gateRig{forge: newGateForge(t, head)}
 	g.release = sync.OnceFunc(func() { close(g.forge.release) })
-	g.lifecycleRig = newLifecycleRig(t, rigOptions{hub: changes.NewHub(), forge: g.forge})
+	options.forge = g.forge
+	g.lifecycleRig = newLifecycleRig(t, options)
 	settings := rigSettings("alpha")
 	settings.Monitor = config.MonitorConfig{Enabled: true, Repositories: []string{"app"}, PollInterval: time.Minute, StartupWindow: time.Hour}
 	g.polls = &monitorPoller{Store: g.st, Dispatcher: g.d,
@@ -1512,6 +1537,13 @@ func (g *gateRig) approved() {
 type endedStore struct {
 	scopedTasks
 	trace *workTrace
+}
+
+func (s endedStore) ApplyTaskCommand(ctx context.Context, lease taskops.TaskLease, id string, command taskops.Command) (core.Task, error) {
+	if err := ctx.Err(); err != nil {
+		return core.Task{}, err
+	}
+	return s.scopedTasks.ApplyTaskCommand(ctx, lease, id, command)
 }
 
 // ReconcileVerificationDeliveries is the first pass of the order clock after
@@ -1919,4 +1951,151 @@ func TestArchiveMonitorPoll(t *testing.T) {
 			}
 		})
 	}
+}
+
+// An archive in the middle of an issue's intake loses no issue, although its
+// notice cancels the poll. Once GitHub was asked to move the labels, no later
+// poll lists the issue, so its task finishes its intake during the archive.
+// Before that the issue stays ready, and the first poll after the restore takes
+// it in. Each way ends with one task, one finish, and one dispatch, and no
+// GitHub request starts after the archive.
+func TestArchiveIssueFinish(t *testing.T) {
+	testArchiveIssueFinish(t, func(t *testing.T) rigOptions { return rigOptions{} })
+}
+
+func testArchiveIssueFinish(t *testing.T, options func(*testing.T) rigOptions) {
+	const label, move, comment = "POST /repos/acme/app/labels", "PATCH /repos/acme/app/issues/%d", "POST /repos/acme/app/issues/%d/comments"
+	for i, c := range []struct {
+		// held is the request whose answer waits while the workspace is
+		// archived.
+		name, held string
+		delivery   bool
+		// during is the state of the task in the archived workspace.
+		during core.TaskState
+	}{
+		{"poll, held comment", comment, false, core.TaskQueued},
+		{"poll, held label move", move, false, core.TaskQueued},
+		{"poll, labels not moved", label, false, core.TaskClaiming},
+		{"delivery, held comment", comment, true, core.TaskQueued},
+		{"delivery, labels not moved", label, true, core.TaskClaiming},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			// Cases that share a database have an issue each.
+			number := 7 + i
+			source := fmt.Sprintf("github:acme/app#%d", number)
+			g := newGateRigOn(t, gateHead, options(t))
+			g.awaitRunning()
+			known := len(g.issueTasks())
+			// GitHub lists the issue until its labels moved.
+			moved := false
+			g.forge.answer = func(request string) *httptest.ResponseRecorder {
+				moved = moved || request == fmt.Sprintf(move, number)
+				if request != "GET /repos/acme/app/issues" {
+					return nil
+				}
+				listed := []any{}
+				if !moved {
+					listed = append(listed, map[string]any{"number": number, "title": "Ready", "body": "Text", "html_url": fmt.Sprintf("https://github.com/acme/app/issues/%d", number)})
+				}
+				w := httptest.NewRecorder()
+				_ = json.NewEncoder(w).Encode(listed)
+				return w
+			}
+			ticks, ended := make(chan time.Time), make(chan struct{}, 16)
+			// The daemon's own issue poll. It starts with a poll at once.
+			poll := func() {
+				startIssueIntakePoll(g.ctx, time.Minute, g.lifecycle.polled, g.lifecycle.pollIssues(func(ctx context.Context) {
+					g.d.PollOnce(ctx)
+					if workspace, _ := store.WorkspaceFromContext(ctx); workspace == "alpha" {
+						ended <- struct{}{}
+					}
+				}), func(time.Duration) (<-chan time.Time, func()) { return ticks, func() {} }, t.Logf)
+			}
+			held := c.held
+			if strings.Contains(held, "%d") {
+				held = fmt.Sprintf(held, number)
+			}
+			g.forge.holdRequest(held)
+			if c.delivery {
+				go func() {
+					g.deliverAs(fmt.Sprintf("issue-%d", number), "issues", readyIssue(number))
+					ended <- struct{}{}
+				}()
+			} else {
+				poll()
+			}
+			received(t, "the held request", g.forge.held)
+			sent := g.forge.seen()
+			g.archive("alpha", "alpha")
+			// The notice has cancelled the run and all that derives from it.
+			reached(t, "the notice does not stop the workspace", func() bool {
+				g.lifecycle.mu.Lock()
+				defer g.lifecycle.mu.Unlock()
+				return g.lifecycle.runs["alpha"] == nil
+			})
+			g.release()
+			received(t, "the end of the intake", ended)
+			if got := g.forge.seen(); !slices.Equal(got, sent) {
+				t.Fatalf("after the archive the intake sent %v", got[len(sent):])
+			}
+			if tasks := g.issueTasks(); len(tasks) != known+1 || tasks[source] != c.during {
+				t.Fatalf("during the archive the tasks are %v, want the issue's task %s", tasks, c.during)
+			}
+			g.awaitStopped()
+			g.restore("alpha")
+			g.awaitRunning()
+			if c.delivery {
+				poll()
+			} else {
+				ticks <- time.Now()
+			}
+			received(t, "the first poll after the restore", ended)
+			ticks <- time.Now()
+			received(t, "the second poll after the restore", ended)
+			if tasks := g.issueTasks(); len(tasks) != known+1 || tasks[source] != core.TaskQueued {
+				t.Fatalf("after the restore the tasks are %v, want the issue's task taken in once", tasks)
+			}
+			finishes, dispatches := g.intakes(source)
+			if want := g.dispatchesPerIntake(); finishes != 1 || dispatches != want {
+				t.Fatalf("the intake finished %d times with %d dispatches, want 1 and %d", finishes, dispatches, want)
+			}
+		})
+	}
+}
+
+// intakes counts the finished intakes of the tasks of one source and the
+// dispatch jobs that they queued.
+func (g *gateRig) intakes(source string) (finishes, dispatches int) {
+	g.t.Helper()
+	ctx := store.WithWorkspace(g.ctx, "alpha")
+	tasks, err := scopedTasks{g.st}.ListTasksFiltered(ctx, store.TaskFilter{})
+	if err != nil {
+		g.t.Fatal(err)
+	}
+	for _, task := range tasks {
+		if task.Source != source {
+			continue
+		}
+		for _, event := range g.events("alpha", task.ID) {
+			if event.Kind == "task.state_changed" && strings.Contains(string(event.Payload), string(core.TaskIntakeFinalize)) {
+				finishes++
+			}
+		}
+		args := queue.DispatchTaskArgs{WorkspaceID: "alpha", TaskID: task.ID}
+		jobs, err := g.st.Log().Read(ctx, "alpha", logqueue.StreamFor(args.Kind(), args.UniqueKey()), 0, 0)
+		if err != nil {
+			g.t.Fatal(err)
+		}
+		dispatches += len(jobs)
+	}
+	return finishes, dispatches
+}
+
+// dispatchesPerIntake is one for a database, which queues the dispatch with the
+// finish. The in-memory store has no durable dispatch job.
+func (g *gateRig) dispatchesPerIntake() int {
+	if g.st.IsDurable() {
+		return 1
+	}
+	return 0
 }
