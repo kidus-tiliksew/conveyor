@@ -23,7 +23,7 @@ func TestDiscoverDocumentationPolicy(t *testing.T) {
 	_, private := github.SecretScopeTestKey(t)
 	sha, treeSHA, dirSHA, blobSHA := strings.Repeat("a", 40), strings.Repeat("b", 40), strings.Repeat("c", 40), strings.Repeat("d", 40)
 	const (
-		installation = "/app/installations/12"
+		mint         = "/app/installations/12/access_tokens"
 		repositories = "/installation/repositories"
 		marker       = "seeded_declaration_marker"
 	)
@@ -45,7 +45,7 @@ func TestDiscoverDocumentationPolicy(t *testing.T) {
 		{"unavailable-root", "unknown", rootPath, "the base commit's tree could not be read"},
 		{"bad-sha", "unknown", "", "the base revision is not a full commit SHA"},
 		{"bad-slug", "unknown", "", "the repository slug is not owner/name"},
-		{"token", "unknown", installation, "the workspace GitHub App token is unavailable"},
+		{"token", "unknown", mint, "the workspace GitHub App token is unavailable"},
 		{"unavailable-commit", "unknown", commitPath, "the base commit could not be read"},
 		{"unavailable-directory", "unknown", directoryPath, "the .conveyor directory could not be read"},
 		{"directory-truncated-without-declaration", "unknown", directoryPath, "the .conveyor directory listing is truncated"},
@@ -68,13 +68,11 @@ func TestDiscoverDocumentationPolicy(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				hits[r.URL.Path]++
 				switch r.URL.Path {
-				case installation:
+				case mint:
 					if tc.mode == "token" {
 						w.WriteHeader(403)
 						return
 					}
-					fmt.Fprint(w, `{"id":12,"app_id":41,"account":{"login":"org"},"suspended_at":null}`)
-				case "/app/installations/12/access_tokens":
 					json.NewEncoder(w).Encode(map[string]any{"token": "fixture-secret", "expires_at": time.Now().Add(time.Hour)})
 				case repositories:
 					if tc.mode == "permission" {
@@ -175,7 +173,6 @@ func TestDocsReadGuardRequestLimit(t *testing.T) {
 	reset := time.Date(2126, 12, 24, 10, 7, 36, 0, time.UTC)
 	const sentinel = "github-response-sentinel"
 	answers := map[string]string{
-		"/app/installations/12":                `{"id":12,"app_id":41,"account":{"login":"org"},"suspended_at":null}`,
 		"/app/installations/12/access_tokens":  fmt.Sprintf(`{"token":"fixture-secret","expires_at":%q}`, time.Now().Add(30*time.Minute).Format(time.RFC3339)),
 		"/installation/repositories":           `{"repositories":[{"full_name":"org/repo"}]}`,
 		"/repos/org/repo/git/ref/heads/main":   fmt.Sprintf(`{"object":{"sha":%q,"type":"commit"}}`, sha),
@@ -188,14 +185,13 @@ func TestDocsReadGuardRequestLimit(t *testing.T) {
 		path, state, reason string
 		branch              bool
 	}{
-		{"/app/installations/12", "unknown", "the workspace GitHub App token is unavailable", false},
 		{"/app/installations/12/access_tokens", "unknown", "the workspace GitHub App token is unavailable", false},
 		{"/installation/repositories", "unknown", "the workspace GitHub App cannot read the repository", false},
 		{"/repos/org/repo/git/commits/" + sha, "unknown", "the base commit could not be read", false},
 		{"/repos/org/repo/git/trees/" + treeSHA, "unknown", "the base commit's tree could not be read", false},
 		{"/repos/org/repo/git/trees/" + dirSHA, "unknown", "the .conveyor directory could not be read", false},
 		{"/repos/org/repo/git/blobs/" + blobSHA, "unavailable", "the declaration blob could not be read", false},
-		{"/app/installations/12", "rate_limited", "", true},
+		{"/app/installations/12/access_tokens", "rate_limited", "", true},
 		{"/installation/repositories", "rate_limited", "", true},
 		{"/repos/org/repo/git/ref/heads/main", "rate_limited", "", true},
 	} {
