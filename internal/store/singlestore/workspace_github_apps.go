@@ -33,24 +33,34 @@ var githubInstallationEventsColumns = []nullableColumn{
 type appScanner interface{ Scan(...any) error }
 
 func scanAppStatus(row appScanner) (core.WorkspaceGitHubAppStatus, error) {
+	r, events, err := scanAppRow(row)
+	if err != nil {
+		return r, err
+	}
+	if r.InstallationEvents, err = store.DecodeGitHubInstallationEvents(events); err != nil {
+		return core.WorkspaceGitHubAppStatus{}, err
+	}
+	return r, nil
+}
+
+// scanAppRow leaves the events in their stored form, for a caller that does
+// not need them.
+func scanAppRow(row appScanner) (core.WorkspaceGitHubAppStatus, *string, error) {
 	var r core.WorkspaceGitHubAppStatus
 	var at sql.NullTime
 	var events *string
 	err := row.Scan(&r.WorkspaceID, &r.AppID, &r.AppSlug, &r.ClientID, &r.InstallationID, &r.InstallationAccount, &r.ConnectedBy, &r.ConnectedAt, &at, &events)
 	if errors.Is(err, sql.ErrNoRows) {
-		return r, store.ErrNotFound
+		return r, nil, store.ErrNotFound
 	}
 	if err != nil {
-		return r, translateBackendConflict(err)
-	}
-	if r.InstallationEvents, err = store.DecodeGitHubInstallationEvents(events); err != nil {
-		return core.WorkspaceGitHubAppStatus{}, err
+		return r, nil, translateBackendConflict(err)
 	}
 	r.Connected = true
 	if at.Valid {
 		r.InstallationRecordedAt = &at.Time
 	}
-	return r, nil
+	return r, events, nil
 }
 func (s *Store) StoreWorkspaceGitHubApp(ctx context.Context, id string, app core.WorkspaceGitHubAppCredential) (core.WorkspaceGitHubAppStatus, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "StoreWorkspaceGitHubApp")
@@ -222,15 +232,16 @@ func (s *Store) GetWorkspaceGitHubAppForUse(ctx context.Context, id string) (cor
 	if err != nil {
 		return core.WorkspaceGitHubAppCredential{}, store.ErrGitHubAppKeyDecrypt
 	}
+	r.PrivateKey = string(key)
+	// The key is open from here on, so it is registered before any return.
+	redact.RegisterSecret(r.PrivateKey, time.Time{})
 	if r.InstallationEvents, err = store.DecodeGitHubInstallationEvents(events); err != nil {
 		return core.WorkspaceGitHubAppCredential{}, err
 	}
-	r.PrivateKey = string(key)
 	r.Connected = true
 	if at.Valid {
 		r.InstallationRecordedAt = &at.Time
 	}
-	redact.RegisterSecret(r.PrivateKey, time.Time{})
 	return r, nil
 }
 func (s *Store) DeleteWorkspaceGitHubApp(ctx context.Context, id string) error {
@@ -246,7 +257,9 @@ func (s *Store) DeleteWorkspaceGitHubApp(ctx context.Context, id string) error {
 			}
 			return err
 		}
-		result, err := scanAppStatus(tx.QueryRowContext(ctx, `SELECT `+appStatusColumns+` FROM workspace_github_apps WHERE workspace_id=?`, id))
+		// Disconnect must work whatever the row holds, so it does not decode the
+		// events.
+		result, _, err := scanAppRow(tx.QueryRowContext(ctx, `SELECT `+appStatusColumns+` FROM workspace_github_apps WHERE workspace_id=?`, id))
 		if errors.Is(err, store.ErrNotFound) {
 			return nil
 		}

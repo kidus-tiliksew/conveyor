@@ -79,6 +79,22 @@ func TestWorkspaceGitHubAppEncryptedLedgerIntegration(t *testing.T) {
 	if _, err = st.GetWorkspaceGitHubAppForUse(target, other); !errors.Is(err, store.ErrGitHubAppKeyDecrypt) {
 		t.Fatalf("cross-workspace ciphertext replay: err=%v, want %v", err, store.ErrGitHubAppKeyDecrypt)
 	}
+	t.Run("UnreadableEvents", func(t *testing.T) {
+		storetest.RunUnreadableInstallationEvents(t, st, target, other, func(t *testing.T, key, events string) {
+			t.Helper()
+			sealed, err := st.gitHubAppKeyAEAD()
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := st.db.ExecContext(target, `UPDATE workspace_github_apps SET private_key_nonce=?,private_key_ciphertext=?,installation_events=? WHERE workspace_id=?`, nonce, sealed.Seal(nil, nonce, []byte(key), []byte("workspace-app:"+other)), events, other)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rows, rowsErr := result.RowsAffected(); rowsErr != nil || rows != 1 {
+				t.Fatalf("seed the App row: rows=%d err=%v", rows, rowsErr)
+			}
+		})
+	})
 	t.Run("Upgrade", func(t *testing.T) { runGitHubInstallationEventsUpgrade(t, st, ctx, workspace) })
 }
 

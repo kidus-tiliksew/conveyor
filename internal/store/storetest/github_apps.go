@@ -14,6 +14,7 @@ import (
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/redact"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/store/dbmetrics"
 )
@@ -704,6 +705,55 @@ func mustHex(value string) []byte {
 		panic(err)
 	}
 	return decoded
+}
+
+// RunUnreadableInstallationEvents: when the stored events of an App cannot be
+// read, its key is still a secret as soon as it is open, and Disconnect still
+// removes the App and the cached key list. seed stores the key, sealed, and the
+// unreadable events in the workspace's App row.
+func RunUnreadableInstallationEvents(t *testing.T, st store.Backend, ctx context.Context, workspace string, seed func(t *testing.T, key, events string)) {
+	t.Helper()
+	app := core.WorkspaceGitHubAppCredential{WorkspaceGitHubAppStatus: core.WorkspaceGitHubAppStatus{AppID: 41, AppSlug: "unreadable-events", ClientID: "client"}, PrivateKey: "placeholder-app-private-key-material"}
+	_, err := st.StoreWorkspaceGitHubApp(ctx, workspace, app)
+	requireOK(t, err)
+	key := "opaque key of " + workspace
+	hidden := func() bool {
+		t.Helper()
+		clean, _, err := redact.Text(ctx, nil, "before "+key+" after")
+		requireOK(t, err)
+		return !strings.Contains(clean, key)
+	}
+	seed(t, key, "{")
+	if hidden() {
+		t.Fatal("the redactor hides the key before any read")
+	}
+	if _, err = st.GetWorkspaceGitHubAppForUse(ctx, workspace); err == nil || strings.Contains(err.Error(), key) {
+		t.Fatal("unreadable events were served, or the error holds the key")
+	}
+	if !hidden() {
+		t.Fatal("an opened App key escaped redaction")
+	}
+	generation := redact.GitHubAppKeyGeneration()
+	if err = st.DeleteWorkspaceGitHubApp(ctx, workspace); err != nil {
+		t.Fatalf("disconnect with unreadable events: %v", err)
+	}
+	if redact.GitHubAppKeyGeneration() == generation {
+		t.Fatal("disconnect kept the cached key list")
+	}
+	status, err := st.GetWorkspaceGitHubAppStatus(ctx, workspace)
+	requireOK(t, err)
+	if status.Connected {
+		t.Fatal("the App is still connected")
+	}
+	// The same row with readable events is served, so only they were at fault.
+	_, err = st.StoreWorkspaceGitHubApp(ctx, workspace, app)
+	requireOK(t, err)
+	seed(t, key, `["push"]`)
+	readable, err := st.GetWorkspaceGitHubAppForUse(ctx, workspace)
+	requireOK(t, err)
+	if readable.PrivateKey != key || !slices.Equal(readable.InstallationEvents, []string{"push"}) {
+		t.Fatalf("readable events: %v", readable.InstallationEvents)
+	}
 }
 
 // RunLegacyGitHubAppKeyRecovery proves that an App key sealed before the

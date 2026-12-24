@@ -78,6 +78,19 @@ func TestWorkspaceGitHubAppEncryptedLedgerIntegration(t *testing.T) {
 	if _, err = st.GetWorkspaceGitHubAppForUse(target, other); !errors.Is(err, store.ErrGitHubAppKeyDecrypt) {
 		t.Fatalf("cross-workspace ciphertext replay: err=%v, want %v", err, store.ErrGitHubAppKeyDecrypt)
 	}
+	t.Run("UnreadableEvents", func(t *testing.T) {
+		storetest.RunUnreadableInstallationEvents(t, st, target, other, func(t *testing.T, key, events string) {
+			t.Helper()
+			sealed, err := st.gitHubAppKeyAEAD()
+			if err != nil {
+				t.Fatal(err)
+			}
+			tag, err := st.pool.Exec(target, `UPDATE workspace_github_apps SET private_key_nonce=$2,private_key_ciphertext=$3,installation_events=$4 WHERE workspace_id=$1`, other, nonce, sealed.Seal(nil, nonce, []byte(key), []byte("workspace-app:"+other)), events)
+			if err != nil || tag.RowsAffected() != 1 {
+				t.Fatalf("seed the App row: rows=%d err=%v", tag.RowsAffected(), err)
+			}
+		})
+	})
 }
 
 // DEC-59 clause 2; req-delivery-and-forge AC-1.11: an App key sealed before
