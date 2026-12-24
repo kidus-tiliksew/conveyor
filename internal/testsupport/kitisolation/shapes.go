@@ -114,6 +114,7 @@ func Shapes() []Shape {
 		{Name: "field", Kit: strings.Replace(kit, "kind: script", "kind: robot", 1), Files: []File{check}, Field: "manifest.kits[1].exercises[0].kind", Cause: "unknown exercise kind"},
 		{Name: "unknown-field", Kit: kit + "    surprise: true\n", Files: []File{check}, Field: "manifest.kits[1].surprise", Cause: "unknown field"},
 		{Name: "duplicate-exercise", Kit: kit + kit[strings.Index(kit, "      - id: check"):], Files: []File{check}, Field: "manifest.kits[1].exercises[1].id", Cause: "missing or duplicate exercise ID"},
+		{Name: "unsafe-path", Kit: Kit(Broken, "../outside"), Field: path1, Cause: `path traversal "../outside"`},
 		{Name: "missing-folder", Kit: Kit(Broken, "kits/absent"), Field: path1, Cause: `"kits/absent": the commit has no such kit folder`},
 		{Name: "escape", Kit: kit, Files: []File{check, link(folder+"/link", "../"+GoodA+"/check.sh")}, Field: path1, Cause: `"kits/broken/link": path escapes the kit folder`},
 		{Name: "escape-repository", Kit: kit, Files: []File{check, link(folder+"/link", "../../../outside.sh")}, Field: path1, Cause: `"kits/broken/link": path escapes the kit folder`},
