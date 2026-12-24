@@ -61,6 +61,10 @@ answer and the dashboard then never show it, also when the send fails. With
 email off, the answer shows the link and the operator passes it on. On the
 host, `conveyor user issue-link <email>` prints a link.
 
+Set `CONVEYOR_PUBLIC_URL` when email is on. Without it, Conveyor builds the
+link from the address of the operator's own request, so an operator who sends a
+false address could make the email point to another server.
+
 An operator can have Conveyor send a link in three ways:
 
 - **Invite.** Give a role to an email that has no active account. A role for
