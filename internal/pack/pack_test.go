@@ -326,8 +326,10 @@ func TestCitedDecisionRendering(t *testing.T) {
 			t.Fatalf("contract has no decision section: %s", contract)
 		}
 		rest := contract[start:]
-		if end := strings.Index(rest[1:], "\n# "); end >= 0 {
-			rest = rest[:end+1]
+		for _, next := range []string{"\n# ", "\nRecord governance_assessment"} {
+			if end := strings.Index(rest[1:], next); end >= 0 {
+				rest = rest[:end+1]
+			}
 		}
 		return rest
 	}
