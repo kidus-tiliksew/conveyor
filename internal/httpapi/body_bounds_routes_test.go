@@ -767,7 +767,7 @@ func boundsRoutes() []boundsRoute {
 		})},
 		{key: "POST /v1/workspaces", limit: 2 << 20, status: 201, writes: []string{"configurations", "events", "members", "subforums", "workspaces"}, answer: []string{`"id":"fresh"`, `"config_version":1`}, setup: boundsWorkspaceCreate},
 		{key: "POST /v1/workspaces/{workspace_id}/archive", limit: 4096, status: 200, writes: []string{"archived workspaces", "events"}, answer: []string{`"id":"demo"`, `"archived":true`}, setup: owner("/v1/workspaces/demo/archive", `{"name":"demo"}`, nil, archived)},
-		{key: "POST /v1/archived-workspaces/{workspace_id}/restore", limit: 4096, status: 200, writes: []string{"archived workspaces", "events"}, answer: []string{`{"id":"demo","archived":false}`}, setup: owner("/v1/archived-workspaces/demo/restore", "", func(f *boundsFixture) {
+		{key: "POST /v1/archived-workspaces/{workspace_id}/restore", limit: 4096, status: 200, writes: []string{"archived workspaces", "events"}, answer: []string{`{"id":"demo","archived":false}`}, setup: owner("/v1/archived-workspaces/demo/restore", " ", func(f *boundsFixture) {
 			_, err := f.st.ArchiveWorkspace(f.ownerContext(), "demo", "demo")
 			requireOKHTTP(f.t, err)
 		}, archived)},
@@ -1619,6 +1619,26 @@ var boundsAnswers = map[string][]string{
 		"200",
 		"200",
 		`422 {"error":"validation_failed","fields":[{"field":"user","message":"must be valid JSON with only email and display_name fields"}]}`,
+	},
+	"POST /v1/workspaces/{workspace_id}/archive": {
+		"400 invalid JSON body: EOF",
+		"400 invalid JSON body: unexpected EOF",
+		`400 {"error":"workspace_name_mismatch","message":"The typed name does not match the workspace name. The workspace is not archived. Send the exact workspace name."}`,
+		`400 invalid JSON body: json: unknown field "unknown_field"`,
+		"200",
+		"400 invalid JSON body: expected one JSON value",
+		"400 invalid JSON body: expected one JSON value",
+		"400 read request body: connection reset",
+	},
+	"POST /v1/archived-workspaces/{workspace_id}/restore": {
+		"200",
+		"400 a restore takes no request body",
+		"400 a restore takes no request body",
+		"400 a restore takes no request body",
+		"400 a restore takes no request body",
+		"400 a restore takes no request body",
+		"400 a restore takes no request body",
+		"400 read request body: connection reset",
 	},
 	"POST /v1/workspaces/{workspace_id}/members": {
 		`422 {"error":"validation_failed","fields":[{"field":"membership","message":"EOF"}]}`,
