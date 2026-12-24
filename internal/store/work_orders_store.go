@@ -22,8 +22,9 @@ import (
 // duplicating execution authority. The event names the work order, the
 // content-addressed governance digest, and, when the order holds a pin, each
 // pinned document and decision by identity; persisted snapshots supply the
-// bodies (req-design-delivery REQ-1; DEC-103). The text of a failed polish
-// verification stays on the order, so its events name the context only.
+// bodies (req-design-delivery REQ-1; DEC-103).
+// The text of a failed polish verification stays on the order, so its events
+// name the context only.
 func WorkOrderEventPayload(order core.WorkOrder) json.RawMessage {
 	digest := order.GovernanceSnapshotDigest
 	if digest == "" {

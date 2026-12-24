@@ -22,8 +22,7 @@ import (
 // store.ReviewRoundBindingFor selects it: the failed context of a polished
 // commit first, and otherwise the completed verify order at the verify head
 // carrying a context, updated last. It is empty when no such order exists, and
-// with verify_stage off unless the commit has such a failure
-// (component-verification-service; req-verification-kits AC-4.2, AC-8.3).
+// with verify_stage off unless the commit has such a failure.
 func reviewRoundBindingTx(ctx context.Context, tx *sql.Tx, task core.Task) (store.ReviewRoundBinding, error) {
 	deciding, err := failedPolishOrdersTx(ctx, tx, task)
 	if err != nil {
@@ -58,8 +57,7 @@ func (s *Store) CreateReviewRoundCommand(ctx context.Context, lease taskops.Task
 		}
 		// The same predicate as core.ReviewRoundReady and PostgreSQL: only a
 		// successful seal sets verification_context_id, and only a failed
-		// polish pass opens a round without one
-		// (component-verification-service; req-verification-kits AC-4.3).
+		// polish pass opens a round without one.
 		// The read also names the sealed context every seat reviews.
 		binding, err := reviewRoundBindingTx(ctx, tx, task)
 		if err != nil {

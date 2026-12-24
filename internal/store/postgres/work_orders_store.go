@@ -447,8 +447,7 @@ func verifiedReviewSeatPinsTx(ctx context.Context, tx pgx.Tx, q *db.Queries, tas
 // store.ReviewRoundBindingFor selects it: the failed context of a polished
 // commit first, and otherwise the completed verify order at the verify head
 // carrying a context, updated last. It is empty when no such order exists, and
-// with verify_stage off unless the commit has such a failure
-// (component-verification-service; req-verification-kits AC-4.2, AC-8.3).
+// with verify_stage off unless the commit has such a failure.
 func reviewRoundBindingTx(ctx context.Context, tx pgx.Tx, workspaceID string, task core.Task) (store.ReviewRoundBinding, error) {
 	deciding, err := failedPolishOrdersTx(ctx, tx, workspaceID, task)
 	if err != nil {
