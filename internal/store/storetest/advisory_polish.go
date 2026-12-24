@@ -1129,6 +1129,41 @@ func runFailedPolish(t *testing.T, x Fixture) {
 		}
 		approve(later, 2, later.claimVerify(later.verify, later.taskID+"-verify-later", later.polishedHead, store.ReviewScopeDelta, later.approvedHead, true), later.polishedHead)
 
+		// With verification off, such a task stays at review, dispatch refuses,
+		// and its last attempt parks the task. A person turns verification on
+		// and recovers the task, which verifies the commit again, also when no
+		// seat of the commit ever opened. Only the new success is approved.
+		for _, seats := range []int{0, 1} {
+			parked := newPolishRun(t, x, polishRunOptions{sameHead: true})
+			if seats == 0 {
+				parked.loseRecord()
+			} else {
+				parked.loseRecordOfOpenRound(seats, nil)
+			}
+			requireOK(t, parked.setVerifyStage(false))
+			perform := func(command taskops.Command) core.Task {
+				t.Helper()
+				command.ProjectStages = true
+				_, err := taskops.New(st).Perform(ctx, parked.taskID, command)
+				requireOK(t, err)
+				return parked.task()
+			}
+			if task := parked.toReview(); task.NextStage != core.StageReview {
+				t.Fatalf("%d seats: task=%+v, want it at review with verification off", seats, task)
+			}
+			perform(taskops.Command{Kind: core.TaskDispatchFailFinal, RecoveryStage: core.StageReview})
+			requireOK(t, parked.setVerifyStage(true))
+			task := parked.task()
+			if task.State != core.TaskParked || core.TaskRedispatchStage(task) != core.StageReview {
+				t.Fatalf("%d seats: task=%+v, want it parked for review", seats, task)
+			}
+			task = perform(taskops.Command{Kind: core.TaskRedispatchCommand(task.State), NextStage: core.TaskRedispatchStage(task)})
+			if task.State != core.TaskQueued || task.NextStage != core.StageVerify || task.ApprovedHeadSHA != "" {
+				t.Fatalf("%d seats: task=%+v, want a new verification and no approval", seats, task)
+			}
+			approve(parked, 2+seats, parked.claimVerify(parked.verify, parked.taskID+"-verify-parked", parked.polishedHead, store.ReviewScopeDelta, parked.approvedHead, true), parked.polishedHead)
+		}
+
 		// A marked order that passed after the polish exemption was disabled goes
 		// to review on its own success.
 		disabled := newPolishRun(t, x, polishRunOptions{})

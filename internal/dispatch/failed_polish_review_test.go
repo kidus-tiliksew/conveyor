@@ -144,14 +144,47 @@ func TestFailedPolishDispatch(t *testing.T) {
 		for _, verify := range []bool{true, false} {
 			ctx, st, d, polish := polishDispatcher(t, storetest.NewReverifiedPolishTask, nil)
 			polish.LoseRecord()
-			if !verify {
+			setVerifyStage := func(on bool) {
+				t.Helper()
 				if _, err := taskops.ExecuteSetupChange(ctx, st.Store, polish.TaskID, func(lease taskops.TaskLease) (store.SetupChangeResult, error) {
-					return st.ChangeTaskPolicyCommand(ctx, lease, store.SetupChangeRequest{TaskID: polish.TaskID, RequestID: core.NewTaskID(), Reason: "change verification", Policy: &store.TaskPolicyChange{VerifyStage: &verify}})
+					return st.ChangeTaskPolicyCommand(ctx, lease, store.SetupChangeRequest{TaskID: polish.TaskID, RequestID: core.NewTaskID(), Reason: "change verification", Policy: &store.TaskPolicyChange{VerifyStage: &on}})
 				}); err != nil {
 					t.Fatal(err)
 				}
 			}
+			if !verify {
+				setVerifyStage(false)
+			}
 			refused(t, ctx, st, d, polish)
+			if verify {
+				continue
+			}
+			// The last refused attempt parks the task. With verification on
+			// again, its recovery has the commit verified, not reviewed.
+			for _, step := range []taskops.Command{{Kind: core.TaskDispatchFailFinal, RecoveryStage: core.StageReview, ProjectStages: true}, {Kind: core.TaskRecover, NextStage: core.StageReview, ProjectStages: true}} {
+				if step.Kind == core.TaskRecover {
+					setVerifyStage(true)
+				}
+				if _, err := taskops.New(st.Store).Perform(ctx, polish.TaskID, step); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := d.DispatchNow(ctx, polish.TaskID); err != nil {
+				t.Fatal(err)
+			}
+			orders, err := st.ListTaskWorkOrders(ctx, polish.TaskID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var queued []core.WorkOrder
+			for _, order := range orders {
+				if order.State == core.WorkOrderQueued {
+					queued = append(queued, order)
+				}
+			}
+			if len(queued) != 1 || queued[0].Stage != core.StageVerify || queued[0].HeadSHA != polish.PolishedHead || queued[0].PolishFailureReviewEnabled {
+				t.Fatalf("open orders=%+v, want one new verification of %s", queued, polish.PolishedHead)
+			}
 		}
 	})
 
