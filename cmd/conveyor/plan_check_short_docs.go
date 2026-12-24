@@ -11,7 +11,6 @@ import (
 	"regexp"
 	"sort"
 	"strings"
-	"unicode"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/verification"
@@ -21,81 +20,18 @@ const (
 	planRuleShortDocs = "short-docs"
 
 	shortDocRequirementBulletLimit = 10
-	shortDocTaskWordLimit          = 400
 	shortDocKitManifestRelPath     = ".conveyor/kits/manifest.yaml"
 )
 
 var (
-	shortDocFenceOpenPattern   = regexp.MustCompile("^ {0,3}(`{3,}|~{3,})(.*)$")
 	shortDocHeadingPattern     = regexp.MustCompile(`^ {0,3}(#{1,6})[ \t]+(.*?)[ \t]*$`)
 	shortDocClosingHashPattern = regexp.MustCompile(`(?:^|[ \t]+)#+[ \t]*$`)
 	shortDocBulletPattern      = regexp.MustCompile(`^\s*[-*+]\s+\S`)
 	shortDocNumberedPattern    = regexp.MustCompile(`^\s*[0-9]{1,9}[.)]\s+\S`)
-	shortDocHTTPRoutePattern   = regexp.MustCompile("^\\s*(?:(?:[-*+]|[0-9]{1,9}[.)])\\s+)?`?(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\\s+/[A-Za-z0-9_./:{}-]+")
-	shortDocRPCPattern         = regexp.MustCompile(`(?i)\brpc\s+[A-Za-z][A-Za-z0-9_]*\s*\(`)
-	shortDocSQLDDLPattern      = regexp.MustCompile(`(?i)\b(?:CREATE\s+TABLE|ALTER\s+TABLE|DROP\s+TABLE|PRIMARY\s+KEY|FOREIGN\s+KEY)\b`)
-	shortDocTableDelimPattern  = regexp.MustCompile(`^\s*\|?\s*:?-{2,}:?\s*\|`)
-	shortDocConstAssignPattern = regexp.MustCompile(`\b(?:[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\s*(?:=|:)\s*(?:"[^"]*"|'[^']*'|[-+]?[0-9][0-9A-Za-z._-]*)|const\s+[A-Za-z_][A-Za-z0-9_]*\s*=\s*(?:"[^"]*"|[-+]?[0-9]))`)
-	// A name that holds "limit" or "threshold" and is assigned a number, signed
-	// or not, is a code value. Prose such as "the limit is 5" has no assignment,
-	// so it passes.
-	shortDocLimitAssignPattern = regexp.MustCompile("(?i)\\b[a-z0-9_]*(?:limit|threshold)[a-z0-9_]*`?\\s*(?::=|=|:)\\s*`?[-+]?[0-9]")
-	shortDocImplStepPattern    = regexp.MustCompile(`(?i)\b(?:edit|modify|update|create|add|delete|remove|change|rename|refactor|wire)\b[^.\n]{0,60}(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+\.(?:go|ts|tsx|js|jsx|py|sql|ya?ml|json)\b|\b[A-Za-z0-9_-]+\.(?:go|ts|tsx|js|jsx|py|sql)\b|\bfunc\s+[A-Za-z_][A-Za-z0-9_]*\()`)
-	// The call must directly follow the edit verb, so prose that only names a
-	// function passes.
-	shortDocFuncEditPattern    = regexp.MustCompile("(?i)\\b(?:edit|modify|update|create|add|delete|remove|change|rename|refactor|wire)\\s+(?:the\\s+)?`?[a-z_][a-z0-9_.]*\\([^)]*\\)")
 	shortDocCitationPattern    = regexp.MustCompile(`\b(?:REQ-[1-9][0-9]*|AC-[1-9][0-9]*\.[1-9][0-9]*|DEC-[1-9][0-9]*)\b`)
-	shortDocLinksPrefixPattern = regexp.MustCompile(`(?i)^(?:[-*+]\s+)?(?:\*\*)?links:(?:\*\*)?(?:\s|$)`)
-
-	// A code block can open on a list item line, after the item's marker.
-	shortDocListItemPrefixPattern = regexp.MustCompile(`^ *(?:[-*+]|[0-9]{1,9}[.)]) {1,4}`)
 	// A line of "=" or "-" makes the line above it a heading.
 	shortDocSetextUnderlinePattern = regexp.MustCompile(`^ {0,3}(=+|-+)[ \t]*$`)
 )
-
-// shortDocNonFencedLines returns lines outside fenced code blocks, preserving
-// original order, with one empty line in place of each block so that the lines
-// around it do not become neighbours. A fence opens with 3+ backticks or tildes,
-// on its own line or after a list item marker, and closes with a matching marker
-// of at least the same length, indented at most three spaces past the list
-// item's content.
-func shortDocNonFencedLines(text string) []string {
-	var out []string
-	var marker string
-	var contentIndent int
-	for _, line := range strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n") {
-		if marker != "" {
-			trimmed := strings.TrimLeft(line, " ")
-			if len(line)-len(trimmed) <= contentIndent+3 && strings.HasPrefix(trimmed, marker) && strings.Trim(strings.TrimRight(trimmed, " \t"), marker[:1]) == "" {
-				marker = ""
-			}
-			continue
-		}
-		prefix := shortDocListItemPrefixPattern.FindString(line)
-		if m := shortDocFenceOpenPattern.FindStringSubmatch(line[len(prefix):]); m != nil && !(m[1][0] == '`' && strings.Contains(m[2], "`")) {
-			marker, contentIndent = m[1], len(prefix)
-			out = append(out, "")
-			continue
-		}
-		out = append(out, line)
-	}
-	return out
-}
-
-func shortDocWordCount(lines []string) int {
-	count := 0
-	for _, line := range lines {
-		for _, tok := range strings.Fields(line) {
-			for _, r := range tok {
-				if unicode.IsLetter(r) {
-					count++
-					break
-				}
-			}
-		}
-	}
-	return count
-}
 
 func shortDocHeadingText(raw string) string {
 	return strings.TrimSpace(shortDocClosingHashPattern.ReplaceAllString(strings.TrimRight(raw, " \t"), ""))
@@ -114,7 +50,7 @@ func shortDocCanBeUnderlined(line string) bool {
 // checkShortDocRequirement warns on uncovered bullet ceilings and excluded
 // detail in a requirement draft.
 func (c *planChecker) checkShortDocRequirement(item PlanItem, markdown string) {
-	lines := shortDocNonFencedLines(markdown)
+	lines := core.ShortDocLines(markdown)
 	bullets := 0
 	for _, line := range lines {
 		if shortDocBulletPattern.MatchString(line) {
@@ -130,7 +66,7 @@ func (c *planChecker) checkShortDocRequirement(item PlanItem, markdown string) {
 // checkShortDocSystemDesign warns on stray inline REQ/AC/DEC citations outside
 // Links: and on excluded detail in a System Design draft.
 func (c *planChecker) checkShortDocSystemDesign(item PlanItem, content string) {
-	lines := shortDocNonFencedLines(content)
+	lines := core.ShortDocLines(content)
 	c.checkShortDocStrayCitations(item.ID, lines)
 	c.checkShortDocExcludedDetail(item.ID, lines)
 }
@@ -140,7 +76,7 @@ func (c *planChecker) checkShortDocSystemDesign(item PlanItem, content string) {
 // on excluded detail. Required REQ/AC citations in statement/context (AC-1.5)
 // are never flagged as stray citations.
 func (c *planChecker) checkShortDocDecision(item PlanItem) {
-	stmtLines := shortDocNonFencedLines(item.Decision.Statement)
+	stmtLines := core.ShortDocLines(item.Decision.Statement)
 	bullets, numbered := 0, 0
 	for _, line := range stmtLines {
 		switch {
@@ -155,17 +91,16 @@ func (c *planChecker) checkShortDocDecision(item PlanItem) {
 	}
 	var allLines []string
 	allLines = append(allLines, stmtLines...)
-	allLines = append(allLines, shortDocNonFencedLines(item.Decision.Context)...)
-	allLines = append(allLines, shortDocNonFencedLines(item.Decision.AlternativesRejected)...)
+	allLines = append(allLines, core.ShortDocLines(item.Decision.Context)...)
+	allLines = append(allLines, core.ShortDocLines(item.Decision.AlternativesRejected)...)
 	c.checkShortDocExcludedDetail(item.ID, allLines)
 }
 
-// checkShortDocTask warns when a task description exceeds shortDocTaskWordLimit
-// words outside fenced code blocks.
+// checkShortDocTask shows the shared task description advice, the same
+// sentences the server returns when the task is filed.
 func (c *planChecker) checkShortDocTask(item PlanItem) {
-	words := shortDocWordCount(shortDocNonFencedLines(item.Content))
-	if words > shortDocTaskWordLimit {
-		c.warn(item.ID, planRuleShortDocs, "task description has %d words; the limit is %d", words, shortDocTaskWordLimit)
+	for _, sentence := range core.TaskDescriptionWarnings(item.Content) {
+		c.warn(item.ID, planRuleShortDocs, "%s", sentence)
 	}
 }
 
@@ -173,42 +108,17 @@ func (c *planChecker) checkShortDocTask(item PlanItem) {
 // column schemas, code-level constants/thresholds, and imperative code-edit
 // implementation steps.
 func (c *planChecker) checkShortDocExcludedDetail(itemID string, lines []string) {
-	httpRoutes, rpcMethods := 0, 0
-	hasSQLDDL, hasSchemaTable := false, false
-	hasConst, hasImplStep := false, false
-	for i, line := range lines {
-		if shortDocHTTPRoutePattern.MatchString(line) {
-			httpRoutes++
-		}
-		if shortDocRPCPattern.MatchString(line) {
-			rpcMethods++
-		}
-		if shortDocSQLDDLPattern.MatchString(line) {
-			hasSQLDDL = true
-		}
-		if i+1 < len(lines) && strings.Contains(line, "|") && shortDocTableDelimPattern.MatchString(lines[i+1]) {
-			lower := strings.ToLower(line)
-			if strings.Contains(lower, "column") && strings.Contains(lower, "type") {
-				hasSchemaTable = true
-			}
-		}
-		if shortDocConstAssignPattern.MatchString(line) || shortDocLimitAssignPattern.MatchString(line) {
-			hasConst = true
-		}
-		if shortDocImplStepPattern.MatchString(line) || shortDocFuncEditPattern.MatchString(line) {
-			hasImplStep = true
-		}
-	}
-	if httpRoutes >= 2 || rpcMethods >= 2 {
+	detail := core.FindShortDocDetail(lines)
+	if detail.APIList {
 		c.warn(itemID, planRuleShortDocs, "possible excluded detail: API endpoint or RPC list belongs in code/contracts rather than short docs")
 	}
-	if hasSQLDDL || hasSchemaTable {
+	if detail.Schema {
 		c.warn(itemID, planRuleShortDocs, "possible excluded detail: table or column schema belongs in migrations/code rather than short docs")
 	}
-	if hasConst {
+	if detail.Constant {
 		c.warn(itemID, planRuleShortDocs, "possible excluded detail: code-level constant or threshold assignment belongs in code rather than short docs")
 	}
-	if hasImplStep {
+	if detail.EditStep {
 		c.warn(itemID, planRuleShortDocs, "possible excluded detail: implementation step citing source files or functions belongs in task plans rather than short docs")
 	}
 }
@@ -244,7 +154,7 @@ func (c *planChecker) checkShortDocStrayCitations(itemID string, lines []string)
 		if linksSectionLevel > 0 {
 			continue
 		}
-		if shortDocLinksPrefixPattern.MatchString(strings.TrimSpace(line)) {
+		if core.IsShortDocLinksLine(line) {
 			continue
 		}
 		for _, tok := range shortDocCitationPattern.FindAllString(line, -1) {

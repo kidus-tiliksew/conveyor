@@ -460,14 +460,23 @@ func (f *planFakeFactory) createTask(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "idempotency_key is already used by a different task", http.StatusConflict)
 			return
 		}
-		f.answer(w, r, http.StatusOK, f.tasks[id])
+		f.answer(w, r, http.StatusOK, planFakeTaskReply(f.tasks[id]))
 		return
 	}
 	f.nextTask++
 	text := func(name string) string { value, _ := body[name].(string); return value }
 	task := core.Task{ID: fmt.Sprintf("261020-t%03d", f.nextTask), Body: text("body"), Repo: text("repo"), State: "queued", Workspace: "demo"}
 	f.tasks[task.ID], f.taskKeys[key], f.taskRequests[task.ID] = task, task.ID, string(canonical)
-	f.answer(w, r, http.StatusCreated, task)
+	f.answer(w, r, http.StatusCreated, planFakeTaskReply(task))
+}
+
+// planFakeTaskReply answers as the server does: the flat task and the advice
+// on its description.
+func planFakeTaskReply(task core.Task) any {
+	return struct {
+		core.Task
+		SizeWarnings []string `json:"size_warnings,omitempty"`
+	}{task, core.TaskDescriptionWarnings(task.Body)}
 }
 
 // getCrate answers the crate read with the crate's ID and state, or 404 for
@@ -2643,4 +2652,60 @@ func planCorpusKeys[T any](rows []T, key func(T) string) []string {
 		keys[i] = key(row)
 	}
 	return keys
+}
+
+// Push shows the advice on a task before it posts, once, and posts anyway. The
+// server repeats the advice in its reply, and push does not print it again.
+func TestPlanPushTaskWarnings(t *testing.T) {
+	const prefix = "warning: draft:task/build: short-docs: "
+	want := []string{
+		prefix + "The task description has 227 words. The limit is 200.",
+		prefix + "1 sentence is longer than 25 words. The longest has 26.",
+		prefix + "The task description holds implementation detail, such as a file path, a route list or a code value. Move it to the execution plan.",
+	}
+	warnings := func(out string) []string {
+		var lines []string
+		for _, line := range strings.Split(out, "\n") {
+			if strings.Contains(line, "short-docs") || strings.Contains(line, "size_warnings") {
+				lines = append(lines, line)
+			}
+		}
+		return lines
+	}
+	f := newPlanFakeFactory(t)
+	root := newPlanFixture(t)
+	writePlanFile(t, root, "tasks/build.md", strings.TrimSpace(planFixtureBuildTask)+" "+
+		strings.Repeat("Short task detail stays readable. ", 38)+strings.TrimSpace(strings.Repeat("word ", 26))+". See docs/tasks.md first.\n")
+	approveAllPlanItems(t, root)
+	pushPlanThrough(t, f, root, PlanLayerTasks)
+
+	state, posts := readPlanStateBytes(t, root), f.postCount()
+	dryOut, dryErr := pushPlan(t, root, PlanLayerTasks, "--dry-run")
+	if dryErr != nil || f.postCount() != posts || !bytes.Equal(state, readPlanStateBytes(t, root)) {
+		t.Fatalf("dry run: %v, posts %d→%d, state changed %v\n%s", dryErr, posts, f.postCount(), !bytes.Equal(state, readPlanStateBytes(t, root)), dryOut)
+	}
+	if got := warnings(dryOut); !reflect.DeepEqual(got, want) {
+		t.Fatalf("dry run warnings:\n got %q\nwant %q", got, want)
+	}
+	predicted := planDryRunPayloads(t, dryOut)
+
+	out, err := pushPlan(t, root, PlanLayerTasks)
+	if err != nil {
+		t.Fatalf("a warning stopped the push: %v\n%s", err, out)
+	}
+	if got := warnings(out); !reflect.DeepEqual(got, want) {
+		t.Fatalf("push warnings:\n got %q\nwant %q", got, want)
+	}
+	sent := f.postsTo("/v1/tasks")
+	if len(sent) != 2 || f.postCount() != posts+2 || bytes.Equal(state, readPlanStateBytes(t, root)) {
+		t.Fatalf("push sent %d task posts and changed state %v, want 2 and a new state", len(sent), !bytes.Equal(state, readPlanStateBytes(t, root)))
+	}
+	if !reflect.DeepEqual(predicted["draft:task/build"], sent[0].Body) {
+		t.Fatalf("dry run printed %v, push sent %v", predicted["draft:task/build"], sent[0].Body)
+	}
+	record := planPushRecord(t, root, "draft:task/build")
+	posted, ok := f.tasks[record.ServerID]
+	if record.Phase != PlanPushPosted || !ok || len(core.TaskDescriptionWarnings(posted.Body)) != 3 {
+		t.Fatalf("record = %+v, posted task = %+v; the reply must hold the advice too", record, posted)
+	}
 }
