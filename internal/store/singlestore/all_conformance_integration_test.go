@@ -495,27 +495,7 @@ func TestSingleStoreConformanceIntegration(t *testing.T) {
 					result = append(result, e)
 				}
 				return result, rows.Err()
-			}, WorkspaceEvents: func(ctx context.Context, kindPrefix string) ([]core.Event, error) {
-				ws, _ := store.WorkspaceFromContext(ctx)
-				rows, err := st.db.QueryContext(ctx, `SELECT id,kind,actor_id,actor_role,payload_json,at FROM events_columnstore WHERE workspace_id=? AND task_id IS NULL AND LEFT(kind,CHAR_LENGTH(?))=? ORDER BY at,id`, ws, kindPrefix, kindPrefix)
-				if err != nil {
-					return nil, err
-				}
-				defer rows.Close()
-				var result []core.Event
-				for rows.Next() {
-					var e core.Event
-					var payload []byte
-					var role string
-					if err := rows.Scan(&e.ID, &e.Kind, &e.ActorID, &role, &payload, &e.At); err != nil {
-						return nil, err
-					}
-					e.ActorRole = core.ActorRole(role)
-					e.Payload = payload
-					result = append(result, e)
-				}
-				return result, rows.Err()
-			}, SeedHistoricalLink: func(t *testing.T, ctx context.Context, link core.LineageLink) {
+			}, WorkspaceEvents: st.WorkspaceEventsForTest, SeedHistoricalLink: func(t *testing.T, ctx context.Context, link core.LineageLink) {
 				if _, err := st.db.ExecContext(ctx, `INSERT INTO links (workspace_id,src_type,src_id,dst_type,dst_id,kind,legacy_created_by_event,created_at) VALUES (?,?,?,?,?,?,?,?)`,
 					link.Workspace, string(link.SrcType), link.SrcID, string(link.DstType), link.DstID, link.Kind, link.LegacyCreatedByEvent, link.CreatedAt); err != nil {
 					t.Fatal(err)
@@ -593,6 +573,16 @@ func TestSingleStoreConformanceIntegration(t *testing.T) {
 				}
 				if rows, err := result.RowsAffected(); err != nil || rows != 1 {
 					t.Fatalf("seed stored stale rows=%d err=%v", rows, err)
+				}
+			}, SeedStoredArchive: func(t *testing.T, ctx context.Context, tier, documentID string) {
+				table := map[string]string{core.DecisionSweepTierRequirement: "requirements", core.DecisionSweepTierSystemDesign: "system_designs"}[tier]
+				now := time.Now().UTC()
+				result, err := st.db.ExecContext(ctx, `UPDATE `+table+` SET archived_at=?,archived_by='earlier-release',updated_at=? WHERE workspace_id=? AND id=? AND archived_at IS NULL`, now, now, documentWorkspace(ctx), documentID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if rows, err := result.RowsAffected(); err != nil || rows != 1 {
+					t.Fatalf("seed stored archive rows=%d err=%v", rows, err)
 				}
 			}, ClaimIdentities: func(ctx context.Context, taskID string) ([]store.ClaimIdentity, error) {
 				rows, err := st.db.QueryContext(ctx, `SELECT task_id,work_order_id,attempt_id,stage,session_id,client_token_hash,claimed_at
@@ -1091,4 +1081,35 @@ func setMapFinishedTimes(t *testing.T, st *Store, ctx context.Context, workspace
 	if err = rows.Err(); err != nil || stored != len(times) {
 		t.Fatalf("stored finish times=%d want %d: %v", stored, len(times), err)
 	}
+}
+
+// WorkspaceEventsForTest returns the bound workspace's events without a task
+// whose kind starts with kindPrefix, ascending by time and then ID.
+func (s *Store) WorkspaceEventsForTest(ctx context.Context, kindPrefix string) ([]core.Event, error) {
+	ws, _ := store.WorkspaceFromContext(ctx)
+	rows, err := s.db.QueryContext(ctx, `SELECT id,kind,actor_id,actor_role,payload_json,at FROM events_columnstore WHERE workspace_id=? AND task_id IS NULL AND LEFT(kind,CHAR_LENGTH(?))=? ORDER BY at,id`, ws, kindPrefix, kindPrefix)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var result []core.Event
+	for rows.Next() {
+		var e core.Event
+		var payload []byte
+		var role string
+		if err := rows.Scan(&e.ID, &e.Kind, &e.ActorID, &role, &payload, &e.At); err != nil {
+			return nil, err
+		}
+		e.ActorRole = core.ActorRole(role)
+		e.Payload = payload
+		result = append(result, e)
+	}
+	return result, rows.Err()
+}
+
+// SelectArchiveRepairForTest runs the start-up repair's read and returns its
+// write step, so a shared case can restore a document in between.
+func (s *Store) SelectArchiveRepairForTest(ctx context.Context) (func(context.Context) error, error) {
+	refs, err := s.archivedDocumentsToRepair(ctx)
+	return func(ctx context.Context) error { return s.repairArchivedDocuments(ctx, refs) }, err
 }

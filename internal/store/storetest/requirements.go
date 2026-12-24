@@ -165,6 +165,10 @@ func RunRequirementConformance(t *testing.T, factory RequirementFactory) {
 		if _, err = fixture.Store.ProposeSystemDesignVersion(ctx, core.SystemDesignVersion{DocumentID: design.ID, Content: designVersion.Content, Origin: core.SystemDesignOriginOperator}); err != nil {
 			t.Fatalf("design proposal after restore: %v", err)
 		}
+		// This case runs in workspaces of its own on the same database.
+		t.Run("ArchiveDrift", func(t *testing.T) {
+			runRequirementArchiveDrift(t, newArchiveWorld(t, fixture.Store, fixture.Context, "drift"), newArchiveWorld(t, fixture.Store, fixture.Context, "drift-foreign"), false)
+		})
 	})
 
 	t.Run("archive superseding documents are validated persisted and exposed", func(t *testing.T) {

@@ -124,6 +124,13 @@ type Fixture struct {
 	// time. No command writes stale any more (component-work-orders
 	// invariant 5).
 	SeedStoredStaleWorkOrder func(t *testing.T, ctx context.Context, orderID string, exhausted bool, scheduledAt time.Time)
+	// SeedStoredArchive marks one live document of the bound workspace archived
+	// with no archive effects, as an earlier release left it: its open flags and
+	// open drift stay open. tier is a decision sweep tier. The write fails
+	// unless exactly one live document changed. Every public archive applies the
+	// effects now, so each test binary seeds the row directly. The archive
+	// repair and repeat cases require it and never skip.
+	SeedStoredArchive func(t *testing.T, ctx context.Context, tier, documentID string)
 	// SeedLifecycleCorrectionEdge appends one task or work-order event whose
 	// edge no lifecycle command would record, and returns it as stored. Every
 	// public writer checks its edge, so each test binary seeds it directly. The

@@ -86,7 +86,10 @@ func (s *Store) ConfirmDecision(ctx context.Context, id string) (core.Decision, 
 	ctx = dbmetrics.WithReadLabel(ctx, "ConfirmDecision")
 	var decision core.Decision
 	err := s.documentTx(ctx, func(tx *sql.Tx) error {
-		var err error
+		err := lockArchiveAndDecisionsTx(ctx, tx)
+		if err != nil {
+			return err
+		}
 		decision, err = scanDecision(documentRow(ctx, tx, decisionSelect+` WHERE workspace_id=? AND id=? FOR UPDATE`, documentWorkspace(ctx), id), id)
 		if err != nil {
 			return err
@@ -617,6 +620,87 @@ func recomputeDecisionSweepsForDocumentTx(ctx context.Context, tx *sql.Tx, tier,
 				return err
 			}
 		}
+	}
+	return nil
+}
+
+// clearArchivedDecisionSweepsTx clears the open flags of one archived document.
+// An archived document governs nothing, so nobody has to answer them. Dismissed
+// and cleared flags keep their recorded state.
+func clearArchivedDecisionSweepsTx(ctx context.Context, tx *sql.Tx, tier, documentID string, resolvedAt time.Time) error {
+	rows, err := documentRows(ctx, tx, decisionSupersessionSweepSelect+` WHERE workspace_id=? AND document_tier=? AND document_id=? AND status='open' FOR UPDATE`, documentWorkspace(ctx), tier, documentID)
+	if err != nil {
+		return err
+	}
+	var open []core.DecisionSupersessionSweepEntry
+	for rows.Next() {
+		entry, scanErr := scanDecisionSupersessionSweep(rows)
+		if scanErr != nil {
+			rows.Close()
+			return scanErr
+		}
+		open = append(open, entry)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return err
+	}
+	actor := store.ActorFromContext(ctx)
+	for _, entry := range open {
+		result, err := documentExec(ctx, tx, `UPDATE decision_supersession_sweeps SET status='auto_cleared',resolved_by=?,resolved_at=? WHERE workspace_id=? AND decision_id=? AND document_tier=? AND document_id=? AND status='open'`, actor.ID, resolvedAt, documentWorkspace(ctx), entry.DecisionID, tier, documentID)
+		if err != nil {
+			return err
+		}
+		changed, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if changed == 0 {
+			continue
+		}
+		entry.Status, entry.ResolvedBy, entry.ResolvedAt = core.DecisionSweepAutoCleared, actor.ID, resolvedAt
+		if err = insertWorkspaceEvent(ctx, tx, core.Event{Kind: "decision.supersession_sweep_auto_cleared", Payload: core.JSONPayload(entry)}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// recheckRestoredDocumentSweepsTx checks a restored document's confirmed text
+// against every confirmed replacing decision. That includes a decision
+// confirmed during the archive, whose own scan skipped the document. A document
+// with no confirmed version has no text that counts, so it gets no flag.
+func recheckRestoredDocumentSweepsTx(ctx context.Context, tx *sql.Tx, tier, documentID string, version int) error {
+	if version <= 0 {
+		return nil
+	}
+	query := `SELECT content FROM requirement_versions WHERE workspace_id=? AND requirement_id=? AND version=? AND confirmed`
+	if tier == core.DecisionSweepTierSystemDesign {
+		query = `SELECT content FROM system_design_versions WHERE workspace_id=? AND document_id=? AND version=? AND confirmed`
+	}
+	var content string
+	if err := documentRow(ctx, tx, query, documentWorkspace(ctx), documentID, version).Scan(&content); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%s %s current version %d is not confirmed", tier, documentID, version)
+		}
+		return err
+	}
+	return recomputeDecisionSweepsForDocumentTx(ctx, tx, tier, documentID, content)
+}
+
+// lockArchiveAndDecisionsTx puts a person's archive or restore, the start-up
+// repair and a decision's confirmation in one order for the workspace. Without
+// it, a decision confirmed beside a restore could miss the document while the
+// restore misses the decision, and no flag would open. The document lock that
+// documentTx takes is not enough here: its row can sit on another partition and
+// be released before the earlier holder's rows are visible. The workspace row
+// shares the partition of the decisions, documents, flags and drift, so holding
+// it proves that they are visible.
+func lockArchiveAndDecisionsTx(ctx context.Context, tx *sql.Tx) error {
+	var locked string
+	if err := documentRow(ctx, tx, `SELECT id FROM workspaces WHERE id=? FOR UPDATE`, documentWorkspace(ctx)).Scan(&locked); err != nil {
+		return notFound(err, "workspace %s", documentWorkspace(ctx))
 	}
 	return nil
 }

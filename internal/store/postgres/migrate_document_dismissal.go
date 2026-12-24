@@ -48,7 +48,7 @@ func repairDismissalArchives(ctx context.Context, tx pgx.Tx) (map[string][]strin
 			if err != nil {
 				return nil, err
 			}
-			changed, err := archiveDismissedDocumentTx(scoped, tx, db.New(tx), tier.kind, c.id, time.Now().UTC())
+			changed, err := markDismissedDocumentArchivedTx(scoped, tx, db.New(tx), tier.kind, c.id, time.Now().UTC())
 			if err != nil {
 				return nil, err
 			}
