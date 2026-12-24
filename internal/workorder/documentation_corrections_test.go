@@ -359,14 +359,24 @@ func TestDocumentationCorrectionRegressions(t *testing.T) {
 						f.service.DiscoverDocumentationPolicy = func(_ context.Context, _, revision string) githubtrigger.DocumentationPolicyDiscovery {
 							return githubtrigger.DocumentationPolicyDiscovery{Revision: revision, State: "absent"}
 						}
-						if failure == "pr" {
-							f.service.SubmissionPR = func(context.Context, string, string) (githubtrigger.SubmissionPullRequest, error) {
-								t.Fatal("legacy-off submission read the PR before establishing opt-in")
-								return githubtrigger.SubmissionPullRequest{}, errors.New("transient read failed")
-							}
-						} else {
+						lookup, before := f.service.SubmissionPR, f.eventCount(t)
+						want := docsReadGuardPRUnread()
+						f.service.SubmissionPR = func(context.Context, string, string) (githubtrigger.SubmissionPullRequest, error) {
+							return githubtrigger.SubmissionPullRequest{}, errors.New("read failed")
+						}
+						if failure == "forge" {
+							want = docsReadGuardNoForge()
 							f.service.SubmissionPR = nil
 						}
+						// The absence is proven only at the base of a pull request that
+						// Conveyor could read, so the earlier evidence stays until then.
+						_, err := f.submit("fixer", head)
+						checkLimitRefusal(t, err, want)
+						f.assertUntouched(t, before, core.TaskQueued)
+						if got, err := st.GetDocumentationGateEvidence(f.ctx, f.task.ID, head); err != nil || got.NoneReason != "STORED-REASON" {
+							t.Fatalf("the refusal changed same-head evidence: %+v %v", got, err)
+						}
+						f.service.SubmissionPR = lookup
 						if _, err := f.submit("fixer", head); err != nil {
 							t.Fatal(err)
 						}
@@ -393,15 +403,14 @@ func TestDocumentationCorrectionRegressions(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				known, calls := false, 0
+				calls := 0
 				f.service.DiscoverDocumentationPolicy = func(_ context.Context, _, revision string) githubtrigger.DocumentationPolicyDiscovery {
-					known = true
+					if calls != 3 {
+						t.Fatalf("documentation discovery ran after %d pull request reads", calls)
+					}
 					return githubtrigger.DocumentationPolicyDiscovery{Revision: revision, State: "present", Policy: policy}
 				}
 				f.service.SubmissionPR = func(_ context.Context, _, branch string) (githubtrigger.SubmissionPullRequest, error) {
-					if !known {
-						t.Fatal("PR read preceded documentation discovery")
-					}
 					calls++
 					if calls < 3 {
 						return githubtrigger.SubmissionPullRequest{}, githubtrigger.StatusError(503, errors.New("server unavailable"))
@@ -634,97 +643,175 @@ func (s documentationAppStore) GetWorkspaceGitHubAppForUse(context.Context, stri
 	return s.credential, nil
 }
 
-// Exercise conveyord's nil-discoverer prelude, not the injected policy shortcut.
+// A conflict fix is judged by the declaration at its own pull request's base
+// commit, read through the client that conveyord uses, and only once GitHub
+// shows a pull request that matches the fix.
 func TestProductionConflictFixDocumentationDiscovery(t *testing.T) {
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
-	private := string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}))
 	for _, backend := range []string{"memory", "postgres", "singlestore"} {
 		t.Run(backend, func(t *testing.T) {
 			docsReadGuardProduction(t, backend)
-			for _, persistent := range []bool{false, true} {
-				t.Run(fmt.Sprintf("persistent-5xx=%t", persistent), func(t *testing.T) {
-					st := documentationCorrectionStore(t, backend)
-					f := newConflictSubmission(t, config.PolicyContract{}, func(store.Store) store.Store { return st })
-					head, base := strings.Repeat("a", 40), strings.Repeat("b", 40)
-					tree, directory, blob := strings.Repeat("c", 40), strings.Repeat("d", 40), strings.Repeat("e", 40)
-					f.prHead = func(int) string { return head }
-					f.dispatchExistingRefresh(t, head, config.RefreshReviewDelta)
-					f.service.DiscoverDocumentationPolicy = nil
-					f.service.WorkspaceGitHubApps = documentationAppStore{credential: core.WorkspaceGitHubAppCredential{
-						WorkspaceGitHubAppStatus: core.WorkspaceGitHubAppStatus{WorkspaceID: "test", AppID: 41, InstallationID: 12, Connected: true},
-						PrivateKey:               private,
-					}}
-					refReads, policyReads, prReads := 0, 0, 0
-					server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-						switch r.URL.Path {
-						case "/app/installations/12":
-							fmt.Fprint(w, `{"id":12,"app_id":41,"account":{"login":"acme"},"suspended_at":null}`)
-						case "/app/installations/12/access_tokens":
-							_ = json.NewEncoder(w).Encode(map[string]any{"token": "fixture-secret", "expires_at": time.Now().Add(time.Hour)})
-						case "/installation/repositories":
-							fmt.Fprint(w, `{"repositories":[{"full_name":"acme/app"}]}`)
-						case "/repos/acme/app/git/ref/heads/main":
-							refReads++
-							if persistent || refReads == 1 {
-								w.WriteHeader(http.StatusBadGateway)
-								return
-							}
-							_ = json.NewEncoder(w).Encode(map[string]any{"object": map[string]string{"sha": base, "type": "commit"}})
-						case "/repos/acme/app/git/commits/" + base:
-							policyReads++
-							_ = json.NewEncoder(w).Encode(map[string]any{"sha": base, "tree": map[string]string{"sha": tree}})
-						case "/repos/acme/app/git/trees/" + tree:
-							_ = json.NewEncoder(w).Encode(map[string]any{"sha": tree, "tree": []map[string]string{{"path": ".conveyor", "mode": "040000", "type": "tree", "sha": directory}}})
-						case "/repos/acme/app/git/trees/" + directory:
-							_ = json.NewEncoder(w).Encode(map[string]any{"sha": directory, "tree": []map[string]string{{"path": "docs.yaml", "mode": "100644", "type": "blob", "sha": blob}}})
-						case "/repos/acme/app/git/blobs/" + blob:
-							content := "schema_version: 1\ndocs:\n  - path: docs/api.md\n    governs: ['internal/**']\n"
-							_ = json.NewEncoder(w).Encode(map[string]any{"encoding": "base64", "content": base64.StdEncoding.EncodeToString([]byte(content)), "size": len(content)})
-						default:
-							t.Errorf("unexpected GitHub endpoint: %s", r.URL.Path)
-							w.WriteHeader(http.StatusNotFound)
-						}
-					}))
-					defer server.Close()
-					f.service.GitHubApps = githubtrigger.NewAppClient(server.Client(), server.URL)
-					f.service.SubmissionPR = func(_ context.Context, _, branch string) (githubtrigger.SubmissionPullRequest, error) {
-						prReads++
-						p := githubtrigger.SubmissionPullRequest{Number: 1098, URL: "https://github.com/acme/app/pull/1098"}
-						p.Head.Ref, p.Head.SHA, p.Base.Ref, p.Base.SHA = branch, head, "main", base
-						return p, nil
-					}
-					f.service.SubmissionChangedPaths = func(context.Context, *config.Config, core.Task) ([]string, error) {
-						return []string{"internal/server.go"}, nil
-					}
-					before := f.eventCount(t)
-					result, err := f.submit("fixer", head)
-					if persistent {
-						if result != nil || refReads != 3 || policyReads != 0 || prReads != 0 {
-							t.Fatalf("exhausted branch read did not refuse first: result=%v err=%v refs=%d policy=%d PR=%d", result, err, refReads, policyReads, prReads)
-						}
-						checkLimitRefusal(t, err, docsReadGuardRefusal("unknown", "base branch main", "the branch head could not be read (transport)", "Check that GitHub can read base branch main."))
-						f.assertUntouched(t, before, core.TaskQueued)
-						if evidence, err := st.GetDocumentationGateEvidence(f.ctx, f.task.ID, head); !errors.Is(err, store.ErrNotFound) {
-							t.Fatalf("refused conflict fix recorded evidence: %+v %v", evidence, err)
-						}
-						// The same claim reads the branch again once GitHub answers.
-						persistent = false
-						if _, err := f.submit("fixer", head); err == nil || !strings.Contains(err.Error(), "docs/api.md") || refReads != 4 || policyReads != 1 || prReads != 1 {
-							t.Fatalf("later submission did not read again: err=%v refs=%d policy=%d PR=%d", err, refReads, policyReads, prReads)
-						}
-					} else {
-						if err == nil || !strings.Contains(err.Error(), "docs/api.md") || refReads != 2 || policyReads != 1 || prReads != 1 {
-							t.Fatalf("transient base discovery bypassed gate: result=%v err=%v refs=%d policy=%d PR=%d", result, err, refReads, policyReads, prReads)
-						}
-						if f.eventCount(t) != before || f.jobState(t, f.order.JobID) != core.JobRunning {
-							t.Fatal("refused production conflict-fix wrote submission side effects")
-						}
-					}
-				})
+			t.Run("bases", func(t *testing.T) { conflictFixDeclarationBases(t, backend) })
+			t.Run("lookup", func(t *testing.T) { conflictFixPullRequestLookup(t, backend) })
+		})
+	}
+}
+
+// conflictFixDeclarationBases gives the base branch's head and the pull
+// request's base commit different declarations. Only the second one counts.
+func conflictFixDeclarationBases(t *testing.T, backend string) {
+	for _, tc := range []struct {
+		name      string
+		tip, base string
+	}{
+		{"tipOnly", "present", "absent"},
+		{"baseOnly", "absent", "present"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newDocsReadGuard(t, backend, true)
+			f.prBody = ""
+			f.seedEvidence(t)
+			g := f.github(t)
+			g.undeclared["tip root"], g.undeclared["root"] = tc.tip == "absent", tc.base == "absent"
+
+			// The fixture really has two commits with opposite declarations.
+			workspace, _ := store.WorkspaceFromContext(f.ctx)
+			tip, state := f.service.GitHubApps.ResolveBranchHead(f.ctx, f.service.WorkspaceGitHubApps, workspace, "acme/app", "main")
+			atTip := f.service.GitHubApps.DiscoverDocumentationPolicy(f.ctx, f.service.WorkspaceGitHubApps, workspace, "acme/app", tip)
+			atBase := f.service.GitHubApps.DiscoverDocumentationPolicy(f.ctx, f.service.WorkspaceGitHubApps, workspace, "acme/app", f.base)
+			if state != "present" || tip != f.tip || tip == f.base || atTip.State != tc.tip || atBase.State != tc.base {
+				t.Fatalf("branch head %s (%s) declares %s, base %s declares %s", tip, state, atTip.State, f.base, atBase.State)
 			}
+			if want := []string{"ref main", "commit " + f.tip, "commit " + f.base}; !slices.Equal(g.revisions, want) {
+				t.Fatalf("the fixture recorded the reads %q, want %q", g.revisions, want)
+			}
+			g.revisions = nil
+			f.onCall = func(call string) error {
+				g.revisions = append(g.revisions, call)
+				return nil
+			}
+
+			if tc.base == "absent" {
+				f.passed(t, false, "pr")
+				if want := []string{"pr", "commit " + f.base}; !slices.Equal(g.revisions, want) {
+					t.Fatalf("reads=%q want %q", g.revisions, want)
+				}
+				return
+			}
+			var compared core.Task
+			paths := f.service.SubmissionChangedPaths
+			f.service.SubmissionChangedPaths = func(ctx context.Context, cfg *config.Config, task core.Task) ([]string, error) {
+				compared = task
+				return paths(ctx, cfg, task)
+			}
+			message := store.ErrDocumentationGateUnresolved.Error() +
+				`: affected documents not updated: docs/api.md; governed paths: internal/server.go; update the documents or supply "docs: none"`
+			reads := []string{"pr", "commit " + f.base, "paths"}
+			f.refused(t, core.RefusalBody{Error: "docs_not_updated", Message: message, Unchanged: core.RefusalUnchangedChange,
+				NextStep: &core.RefusalStep{Actor: core.RefusalThisAgent, Text: "Update the affected documents."}}, "pr", "paths")
+			if !slices.Equal(g.revisions, reads) {
+				t.Fatalf("reads=%q want %q", g.revisions, reads)
+			}
+			if compared.BaseBranch != f.base || compared.ReviewedHeadSHA != f.head {
+				t.Fatalf("compared %s...%s, want %s...%s", compared.BaseBranch, compared.ReviewedHeadSHA, f.base, f.head)
+			}
+			// The exemption in the pull request admits the same head, so the
+			// refusal came from the rules at the base.
+			f.prBody, g.revisions = docsReadGuardExempt, nil
+			f.passed(t, true, "pr", "paths")
+			if !slices.Equal(g.revisions, reads) {
+				t.Fatalf("reads=%q want %q", g.revisions, reads)
+			}
+		})
+	}
+}
+
+// conflictFixPullRequestLookup answers the pull request read of a conflict fix
+// in every way that ends without a matching pull request, and in the ways that
+// recover. No declaration is read before the pull request matches.
+func conflictFixPullRequestLookup(t *testing.T, backend string) {
+	type pullRequest = githubtrigger.SubmissionPullRequest
+	transient := githubtrigger.StatusError(http.StatusBadGateway, errors.New(limitResponse))
+	unread, unbound := docsReadGuardPRUnread(), docsReadGuardUnbound()
+	// change makes the answer to one read from the matching pull request. A
+	// row without want recovers.
+	for _, tc := range []struct {
+		name   string
+		reads  int
+		want   *core.RefusalBody
+		change func(read int, pr *pullRequest) error
+	}{
+		{"error", 1, &unread, func(int, *pullRequest) error {
+			return githubtrigger.StatusError(http.StatusNotFound, errors.New(limitResponse))
+		}},
+		{"exhausted", 3, &unread, func(int, *pullRequest) error { return transient }},
+		{"recoveredSecond", 2, nil, func(read int, _ *pullRequest) error {
+			if read < 2 {
+				return transient
+			}
+			return nil
+		}},
+		{"recovered", 3, nil, func(read int, _ *pullRequest) error {
+			if read < 3 {
+				return transient
+			}
+			return nil
+		}},
+		{"zero", 1, &unread, func(_ int, pr *pullRequest) error {
+			*pr = pullRequest{}
+			return nil
+		}},
+		{"emptyBase", 1, &unread, func(_ int, pr *pullRequest) error {
+			pr.Base.SHA = ""
+			return nil
+		}},
+		// A second read would show the pushed head. It is not made: the agent
+		// submits the same commit again instead.
+		{"head", 1, &unbound, func(read int, pr *pullRequest) error {
+			if read == 1 {
+				pr.Head.SHA = strings.Repeat("c", 40)
+			}
+			return nil
+		}},
+		{"headRef", 1, &unbound, func(_ int, pr *pullRequest) error {
+			pr.Head.Ref = "conveyor/another-task"
+			return nil
+		}},
+		{"baseRef", 1, &unbound, func(_ int, pr *pullRequest) error {
+			pr.Base.Ref = "release"
+			return nil
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newDocsReadGuard(t, backend, true)
+			// The declaration is absent, so a submission that read it would pass.
+			f.answers("absent", "")
+			matching, read := f.service.SubmissionPR, 0
+			f.service.SubmissionPR = func(ctx context.Context, repo, branch string) (pullRequest, error) {
+				read++
+				pr, err := matching(ctx, repo, branch)
+				if err == nil {
+					err = tc.change(read, &pr)
+				}
+				if err != nil {
+					return pullRequest{}, err
+				}
+				return pr, nil
+			}
+			reads := slices.Repeat([]string{"pr"}, tc.reads)
+			if tc.want == nil {
+				f.seedEvidence(t)
+				f.passed(t, false, append(reads, "policy:base")...)
+				return
+			}
+			f.refused(t, *tc.want, reads...)
+			f.seedEvidence(t)
+			read = 0
+			f.refused(t, *tc.want, reads...)
+			// The same claim passes once the pull request matches, and the same
+			// reads show the evidence and events that the refusals did not write.
+			f.service.SubmissionPR = matching
+			f.answers("present", "")
+			f.passed(t, true, "pr", "policy:base", "paths")
 		})
 	}
 }
@@ -741,6 +828,7 @@ var docsReadGuardKey = sync.OnceValue(func() string {
 
 const (
 	docsReadGuardPolicy = "schema_version: 1\ndocs:\n  - path: docs/api.md\n    governs: ['internal/**']\n"
+	docsReadGuardExempt = "docs: none unchanged API"
 	docsReadGuardMarker = "seeded_declaration_marker"
 	docsReadGuardNoRead = "Conveyor could not determine whether the documentation declaration exists"
 )
@@ -755,8 +843,8 @@ type docsReadGuardFixture struct {
 	conflictFix     bool
 	task, order     string
 	session         string
-	head, base      string
-	prHead          string
+	head, base, tip string
+	prHead, prBody  string
 	again, designID string
 	calls           []string
 	declare         func(revision string) githubtrigger.DocumentationPolicyDiscovery
@@ -769,8 +857,8 @@ func newDocsReadGuard(t *testing.T, backend string, conflictFix bool) *docsReadG
 	t.Helper()
 	st := documentationCorrectionStore(t, backend)
 	open := func(store.Store) store.Store { return st }
-	f := &docsReadGuardFixture{conflictFix: conflictFix, head: strings.Repeat("a", 40), base: strings.Repeat("b", 40), onCall: func(string) error { return nil }}
-	f.prHead = f.head
+	f := &docsReadGuardFixture{conflictFix: conflictFix, head: strings.Repeat("a", 40), base: strings.Repeat("b", 40), tip: strings.Repeat("f", 40), onCall: func(string) error { return nil }}
+	f.prHead, f.prBody = f.head, docsReadGuardExempt
 	if conflictFix {
 		c := newConflictSubmission(t, config.PolicyContract{}, open)
 		c.dispatchExistingRefresh(t, f.head, config.RefreshReviewDelta)
@@ -815,7 +903,7 @@ func newDocsReadGuard(t *testing.T, backend string, conflictFix bool) *docsReadG
 		if err := call("pr"); err != nil {
 			return githubtrigger.SubmissionPullRequest{}, err
 		}
-		pr := githubtrigger.SubmissionPullRequest{Number: 54, URL: "https://github.com/acme/app/pull/54", Body: "docs: none unchanged API"}
+		pr := githubtrigger.SubmissionPullRequest{Number: 54, URL: "https://github.com/acme/app/pull/54", Body: f.prBody}
 		pr.Head.Ref, pr.Head.SHA, pr.Base.Ref, pr.Base.SHA = branch, f.prHead, "main", f.base
 		return pr, nil
 	}
@@ -842,6 +930,21 @@ func (f *docsReadGuardFixture) answers(state, reason string) {
 			d.Policy = f.policy
 		}
 		return d
+	}
+}
+
+// seedEvidence stores earlier evidence of the same head, which only a proven
+// absence of the declaration may erase.
+func (f *docsReadGuardFixture) seedEvidence(t *testing.T) {
+	t.Helper()
+	seeded := core.DocumentationGateEvidence{TaskID: f.task, HeadSHA: f.head, BaseSHA: f.base,
+		PolicyJSON:   []byte(`{"schema_version":1,"docs":[{"path":"docs/api.md","governs":["internal/**"]}],"rule":{"none_statement":"docs: none","reason_required":true}}`),
+		ChangedPaths: []string{"internal/server.go"}, AgentAuthoredBody: "docs: none STORED-REASON"}
+	if err := f.st.RecordDocumentationGateEvidence(f.ctx, seeded); err != nil {
+		t.Fatal(err)
+	}
+	if evidence := f.state(t).Evidence; evidence == nil || evidence.NoneReason != "STORED-REASON" {
+		t.Fatalf("seeded evidence=%+v", evidence)
 	}
 }
 
@@ -921,13 +1024,13 @@ func (f *docsReadGuardFixture) refused(t *testing.T, want core.RefusalBody, call
 	t.Helper()
 	before := f.state(t)
 	result, err := f.submit(f.ctx)
-	if !slices.Equal(f.calls, calls) {
-		t.Fatalf("reads=%q want %q", f.calls, calls)
-	}
 	if result != nil || err == nil {
 		t.Fatalf("the submission passed: %v", result)
 	}
 	checkLimitRefusal(t, err, want)
+	if !slices.Equal(f.calls, calls) {
+		t.Fatalf("reads=%q want %q", f.calls, calls)
+	}
 	f.unchanged(t, before)
 	return err.Error()
 }
@@ -970,6 +1073,27 @@ func docsReadGuardRefusal(state, where, reason, check string) core.RefusalBody {
 		Unchanged: core.RefusalUnchangedChange, NextStep: &core.RefusalStep{Actor: core.RefusalOperator, Text: check}}
 }
 
+// docsReadGuardPRUnread is the refusal of a conflict fix whose pull request
+// GitHub does not show.
+func docsReadGuardPRUnread() core.RefusalBody {
+	return core.RefusalBody{Error: "refresh_pr_read", Message: "Conveyor cannot read the conflict-fix pull request.", Unchanged: core.RefusalUnchangedChange,
+		NextStep: &core.RefusalStep{Actor: core.RefusalThisAgent, Text: "Check that the conflict-fix pull request exists and GitHub can read it."}}
+}
+
+// docsReadGuardUnbound is the refusal of a conflict fix whose pull request has
+// another head or branch.
+func docsReadGuardUnbound() core.RefusalBody {
+	return core.RefusalBody{Error: "refresh_pr_binding", Unchanged: core.RefusalUnchangedChange,
+		Message:  "submission refused before side effects: documentation declaration pull request does not match the conflict-fix head and branch",
+		NextStep: &core.RefusalStep{Actor: core.RefusalThisAgent, Text: "Match the pull request head and branch to the conflict fix."}}
+}
+
+// docsReadGuardNoForge is the refusal of a conflict fix without GitHub access.
+func docsReadGuardNoForge() core.RefusalBody {
+	return core.RefusalBody{Error: "refresh_forge", Message: "Conveyor cannot reach GitHub for the conflict fix.", Unchanged: core.RefusalUnchangedChange,
+		NextStep: &core.RefusalStep{Actor: core.RefusalOperator, Text: "Check the GitHub access of the workspace for the conflict fix."}}
+}
+
 func docsReadGuardAtBase(state, base, reason string) core.RefusalBody {
 	return docsReadGuardRefusal(state, "base "+base, reason, "Check the documentation declaration at base "+base+".")
 }
@@ -983,20 +1107,39 @@ func docsReadGuardLimited(t *testing.T, want core.RefusalBody, again, after stri
 	return want
 }
 
-// docsReadGuardGitHub is a GitHub App server with valid documentation rules.
-// fail answers a named read instead when it returns true.
+// docsReadGuardGitHub is a GitHub App server with valid documentation rules at
+// the pull request's base and at the base branch's head, two commits. A root
+// tree named in undeclared has no .conveyor directory. revisions lists every
+// request for a branch or a commit, in order. fail answers a named read
+// instead when it returns true.
 type docsReadGuardGitHub struct {
-	hits    map[string]int
-	content string
-	fail    func(read string, w http.ResponseWriter) bool
+	hits       map[string]int
+	revisions  []string
+	undeclared map[string]bool
+	content    string
+	fail       func(read string, w http.ResponseWriter) bool
 }
 
 // github makes the service read the declaration from a fake GitHub through
 // the client that conveyord uses.
 func (f *docsReadGuardFixture) github(t *testing.T) *docsReadGuardGitHub {
 	t.Helper()
-	g := &docsReadGuardGitHub{hits: map[string]int{}, content: docsReadGuardPolicy, fail: func(string, http.ResponseWriter) bool { return false }}
-	tree, directory, blob := strings.Repeat("c", 40), strings.Repeat("d", 40), strings.Repeat("e", 40)
+	g := &docsReadGuardGitHub{hits: map[string]int{}, undeclared: map[string]bool{}, content: docsReadGuardPolicy, fail: func(string, http.ResponseWriter) bool { return false }}
+	tree, tipTree, directory, blob := strings.Repeat("c", 40), strings.Repeat("9", 40), strings.Repeat("d", 40), strings.Repeat("e", 40)
+	commit := func(sha, tree string) func() any {
+		return func() any {
+			return map[string]any{"sha": sha, "tree": map[string]string{"sha": tree}}
+		}
+	}
+	root := func(name, tree string) func() any {
+		return func() any {
+			entry := map[string]string{"path": ".conveyor", "mode": "040000", "type": "tree", "sha": directory}
+			if g.undeclared[name] {
+				entry = map[string]string{"path": "README.md", "mode": "100644", "type": "blob", "sha": blob}
+			}
+			return map[string]any{"sha": tree, "tree": []map[string]string{entry}}
+		}
+	}
 	reads := map[string]struct {
 		name   string
 		answer func() any
@@ -1011,14 +1154,12 @@ func (f *docsReadGuardFixture) github(t *testing.T) *docsReadGuardGitHub {
 			return map[string]any{"repositories": []map[string]string{{"full_name": "acme/app"}}}
 		}},
 		"/repos/acme/app/git/ref/heads/main": {"ref", func() any {
-			return map[string]any{"object": map[string]string{"sha": f.base, "type": "commit"}}
+			return map[string]any{"object": map[string]string{"sha": f.tip, "type": "commit"}}
 		}},
-		"/repos/acme/app/git/commits/" + f.base: {"commit", func() any {
-			return map[string]any{"sha": f.base, "tree": map[string]string{"sha": tree}}
-		}},
-		"/repos/acme/app/git/trees/" + tree: {"root", func() any {
-			return map[string]any{"sha": tree, "tree": []map[string]string{{"path": ".conveyor", "mode": "040000", "type": "tree", "sha": directory}}}
-		}},
+		"/repos/acme/app/git/commits/" + f.base: {"commit", commit(f.base, tree)},
+		"/repos/acme/app/git/commits/" + f.tip:  {"tip commit", commit(f.tip, tipTree)},
+		"/repos/acme/app/git/trees/" + tree:     {"root", root("root", tree)},
+		"/repos/acme/app/git/trees/" + tipTree:  {"tip root", root("tip root", tipTree)},
 		"/repos/acme/app/git/trees/" + directory: {"directory", func() any {
 			return map[string]any{"sha": directory, "tree": []map[string]string{{"path": "docs.yaml", "mode": "100644", "type": "blob", "sha": blob}}}
 		}},
@@ -1034,6 +1175,11 @@ func (f *docsReadGuardFixture) github(t *testing.T) *docsReadGuardGitHub {
 			return
 		}
 		g.hits[read.name]++
+		if sha, ok := strings.CutPrefix(r.URL.Path, "/repos/acme/app/git/commits/"); ok {
+			g.revisions = append(g.revisions, "commit "+sha)
+		} else if branch, ok := strings.CutPrefix(r.URL.Path, "/repos/acme/app/git/ref/heads/"); ok {
+			g.revisions = append(g.revisions, "ref "+branch)
+		}
 		if !g.fail(read.name, w) {
 			_ = json.NewEncoder(w).Encode(read.answer())
 		}
@@ -1077,6 +1223,8 @@ func (g *docsReadGuardGitHub) healthy() {
 // already dispatched.
 func docsReadGuardCorrections(t *testing.T, backend string) {
 	ordinary := []string{"pr", "paths", "policy:base"}
+	// A conflict fix lists its changed paths only for a declaration that exists.
+	fix, governed := []string{"pr", "policy:base"}, []string{"pr", "policy:base", "paths"}
 
 	// Only a proven absence may erase earlier evidence of the same head.
 	t.Run("docsReadGuardPrior", func(t *testing.T) {
@@ -1094,20 +1242,17 @@ func docsReadGuardCorrections(t *testing.T, backend string) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				f := newDocsReadGuard(t, backend, true)
-				seeded := core.DocumentationGateEvidence{TaskID: f.task, HeadSHA: f.head, BaseSHA: f.base,
-					PolicyJSON:   []byte(`{"schema_version":1,"docs":[{"path":"docs/api.md","governs":["internal/**"]}],"rule":{"none_statement":"docs: none","reason_required":true}}`),
-					ChangedPaths: []string{"internal/server.go"}, AgentAuthoredBody: "docs: none STORED-REASON"}
-				if err := f.st.RecordDocumentationGateEvidence(f.ctx, seeded); err != nil {
-					t.Fatal(err)
-				}
+				f.seedEvidence(t)
 				before := f.state(t)
-				if before.Evidence == nil || before.Evidence.NoneReason != "STORED-REASON" {
-					t.Fatalf("seeded evidence=%+v", before.Evidence)
-				}
-				if tc.name == "unknown/forge" {
-					f.service.SubmissionPR = nil
-				}
 				f.answers(tc.state, tc.reason)
+				if tc.name == "unknown/forge" {
+					// Without GitHub access nothing is read at all. The failed
+					// read of the declaration refuses once access is back.
+					lookup := f.service.SubmissionPR
+					f.service.SubmissionPR = nil
+					f.refused(t, docsReadGuardNoForge())
+					f.service.SubmissionPR = lookup
+				}
 				state, reason := tc.state, tc.reason
 				if state == "" {
 					state, reason = "unknown", docsReadGuardNoRead
@@ -1128,18 +1273,18 @@ func docsReadGuardCorrections(t *testing.T, backend string) {
 						}
 						return present(revision)
 					}
-					f.refused(t, docsReadGuardAtBase(state, f.base, reason), "policy:main", "pr", "policy:base")
+					f.refused(t, docsReadGuardAtBase(state, f.base, reason), fix...)
 				case "cancelled":
-					f.cancelled(t, "policy:main", "policy:main")
+					f.cancelled(t, "policy:base", fix...)
 				default:
-					f.refused(t, docsReadGuardAtBase(state, "main", reason), "policy:main")
+					f.refused(t, docsReadGuardAtBase(state, f.base, reason), fix...)
 				}
 				if after := f.state(t); !reflect.DeepEqual(after, before) {
 					t.Fatalf("stored records changed:\nbefore %+v\n after %+v", before, after)
 				}
 				// The proven absence of the declaration does erase it.
 				f.answers("absent", "")
-				f.passed(t, false, "policy:main")
+				f.passed(t, false, fix...)
 			})
 		}
 	})
@@ -1235,10 +1380,10 @@ func docsReadGuardCorrections(t *testing.T, backend string) {
 			f.answers("absent", "")
 			f.refused(t, docsReadGuardMissingRepository())
 			f.cfg.Repos = repos
-			f.passed(t, false, "policy:main")
+			f.passed(t, false, fix...)
 		})
 		t.Run("local", func(t *testing.T) {
-			for slug, calls := range map[string][]string{"": nil, "acme/app": {"policy:main"}} {
+			for slug, calls := range map[string][]string{"": nil, "acme/app": fix} {
 				f := newDocsReadGuard(t, backend, true)
 				f.cfg.Repos[0].GitHub = slug
 				f.answers("absent", "")
@@ -1252,16 +1397,16 @@ func docsReadGuardCorrections(t *testing.T, backend string) {
 			t.Run(tc.name, func(t *testing.T) {
 				f := newDocsReadGuard(t, backend, true)
 				f.answers(tc.state, tc.reason)
-				f.refused(t, docsReadGuardAtBase(tc.shown, "main", tc.text), "policy:main")
-				// Valid rules read the pull request, so the list above would show it.
+				f.refused(t, docsReadGuardAtBase(tc.shown, f.base, tc.text), fix...)
+				// Valid rules read the changed paths, so the list above would show it.
 				f.answers("present", "")
-				f.passed(t, true, "policy:main", "pr", "policy:base", "paths")
+				f.passed(t, true, governed...)
 			})
 		}
 		t.Run("absent", func(t *testing.T) {
 			f := newDocsReadGuard(t, backend, true)
 			f.answers("absent", "")
-			f.passed(t, false, "policy:main")
+			f.passed(t, false, fix...)
 		})
 		t.Run("moved", func(t *testing.T) {
 			f := newDocsReadGuard(t, backend, true)
@@ -1273,12 +1418,14 @@ func docsReadGuardCorrections(t *testing.T, backend string) {
 				}
 				return present(revision)
 			}
-			// The pull request is at another head too. The failed read of its
-			// base commit is refused before that is compared.
+			// A pull request at another head is refused before its base commit
+			// is read. The failed read shows once the pull request matches.
 			f.prHead = strings.Repeat("c", 40)
-			f.refused(t, docsReadGuardAtBase("unknown", f.base, "the base commit's tree could not be read"), "policy:main", "pr", "policy:base")
-			f.declare, f.prHead = present, f.head
-			f.passed(t, true, "policy:main", "pr", "policy:base", "paths")
+			f.refused(t, docsReadGuardUnbound(), "pr")
+			f.prHead = f.head
+			f.refused(t, docsReadGuardAtBase("unknown", f.base, "the base commit's tree could not be read"), fix...)
+			f.declare = present
+			f.passed(t, true, governed...)
 		})
 	})
 	t.Run("docsReadGuardCancel", func(t *testing.T) {
@@ -1293,20 +1440,17 @@ func docsReadGuardCorrections(t *testing.T, backend string) {
 			at    string
 			calls []string
 		}{
-			{"pr", []string{"policy:main", "pr"}},
-			{"paths", []string{"policy:main", "pr", "policy:base", "paths"}},
-			{"forge", []string{"policy:main", "forge"}},
+			{"pr", []string{"pr"}},
+			{"paths", governed},
+			{"forge", []string{"forge"}},
 		} {
 			t.Run("conflict fix/"+tc.at, func(t *testing.T) {
 				f := newDocsReadGuard(t, backend, true)
 				f.answers("present", "")
-				lookup := f.service.SubmissionPR
+				lookup, discover := f.service.SubmissionPR, f.service.DiscoverDocumentationPolicy
 				if tc.at == "forge" {
 					f.github(t)
-					f.service.DiscoverDocumentationPolicy = func(_ context.Context, _, revision string) githubtrigger.DocumentationPolicyDiscovery {
-						f.calls = append(f.calls, "policy:"+revision)
-						return f.declare(revision)
-					}
+					f.service.DiscoverDocumentationPolicy = discover
 					f.service.SubmissionPR = nil
 					f.service.GitHubApps = &githubtrigger.AppClient{Runner: func(string, string) githubtrigger.AppRunner {
 						return func(context.Context, ...string) ([]byte, error) {
@@ -1318,7 +1462,7 @@ func docsReadGuardCorrections(t *testing.T, backend string) {
 				f.cancelled(t, tc.at, tc.calls...)
 				f.service.SubmissionPR = lookup
 				f.answers("absent", "")
-				f.passed(t, false, "policy:main")
+				f.passed(t, false, fix...)
 			})
 		}
 	})
@@ -1379,14 +1523,17 @@ func (f *docsReadGuardFixture) cancelled(t *testing.T, at string, calls ...strin
 	}
 	result, err := f.submit(ctx)
 	f.onCall = func(string) error { return nil }
-	if result != nil || !errors.Is(err, context.Canceled) || refusalCode(err) != "" || !slices.Equal(f.calls, calls) {
-		t.Fatalf("result=%v err=%v code=%q reads=%q want %q", result, err, refusalCode(err), f.calls, calls)
+	if result != nil || !errors.Is(err, context.Canceled) || refusalCode(err) != "" {
+		t.Fatalf("not canceled: result=%v err=%v code=%q", result, err, refusalCode(err))
+	}
+	if !slices.Equal(f.calls, calls) {
+		t.Fatalf("reads=%q want %q", f.calls, calls)
 	}
 	f.unchanged(t, before)
 }
 
-// docsReadGuardProduction reads the base branch head of a conflict fix through
-// the client that conveyord uses.
+// docsReadGuardProduction reads the pull request's base commit of a conflict
+// fix through the client that conveyord uses.
 func docsReadGuardProduction(t *testing.T, backend string) {
 	t.Run("docsReadGuardCancel", func(t *testing.T) {
 		f := newDocsReadGuard(t, backend, true)
@@ -1394,7 +1541,7 @@ func docsReadGuardProduction(t *testing.T, backend string) {
 		ctx, cancel := context.WithCancel(f.ctx)
 		defer cancel()
 		g.fail = func(read string, w http.ResponseWriter) bool {
-			if read != "ref" {
+			if read != "commit" {
 				return false
 			}
 			cancel()
@@ -1403,43 +1550,40 @@ func docsReadGuardProduction(t *testing.T, backend string) {
 		}
 		before := f.state(t)
 		result, err := f.submit(ctx)
-		if result != nil || !errors.Is(err, context.Canceled) || refusalCode(err) != "" || g.hits["ref"] != 1 || g.hits["commit"] != 0 || len(f.calls) != 0 {
+		if result != nil || !errors.Is(err, context.Canceled) || refusalCode(err) != "" || g.hits["commit"] != 1 || g.hits["ref"] != 0 || !slices.Equal(f.calls, []string{"pr"}) {
 			t.Fatalf("result=%v err=%v GitHub reads=%v calls=%q", result, err, g.hits, f.calls)
 		}
 		f.unchanged(t, before)
 		g.healthy()
 		f.passed(t, true, "pr", "paths")
-		if g.hits["ref"] != 2 || g.hits["commit"] != 1 {
+		if g.hits["commit"] != 2 || g.hits["ref"] != 0 {
 			t.Fatalf("the later submission did not read again: %v", g.hits)
 		}
 	})
 	t.Run("docsReadGuardLimit", func(t *testing.T) {
 		reset := time.Date(2126, 12, 24, 10, 7, 36, 0, time.UTC)
 		for _, tc := range []struct {
-			name, read   string
-			status, hits int
-			limited      bool
-			reset        time.Time
-			after, state string
+			name, read           string
+			status, hits         int
+			limited              bool
+			reset                time.Time
+			after, state, reason string
 		}{
-			{"timed", "ref", http.StatusForbidden, 1, true, reset, "2126-12-24T10:07:36Z", "rate_limited"},
-			{"untimed", "ref", http.StatusTooManyRequests, 3, true, time.Time{}, "", "rate_limited"},
-			{"permission", "ref", http.StatusForbidden, 1, false, time.Time{}, "", "permission"},
-			{"declaration", "commit", http.StatusForbidden, 1, true, reset, "2126-12-24T10:07:36Z", ""},
+			{"timed", "commit", http.StatusForbidden, 1, true, reset, "2126-12-24T10:07:36Z", "unknown", "the base commit could not be read"},
+			{"untimed", "commit", http.StatusTooManyRequests, 3, true, time.Time{}, "", "unknown", "the base commit could not be read"},
+			{"permission", "commit", http.StatusForbidden, 1, false, time.Time{}, "", "unknown", "the base commit could not be read"},
+			{"declaration", "blob", http.StatusForbidden, 1, true, reset, "2126-12-24T10:07:36Z", "unavailable", "the declaration blob could not be read"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				f := newDocsReadGuard(t, backend, true)
 				g := f.github(t)
 				g.failing(tc.read, tc.status, tc.limited, tc.reset)
-				want := docsReadGuardRefusal("unknown", "base branch main", "the branch head could not be read ("+tc.state+")", "Check that GitHub can read base branch main.")
-				if tc.read == "commit" {
-					want = docsReadGuardAtBase("unknown", f.base, "the base commit could not be read")
-				}
+				want := docsReadGuardAtBase(tc.state, f.base, tc.reason)
 				if tc.limited {
 					want = docsReadGuardLimited(t, want, f.again, tc.after)
 				}
-				f.refused(t, want)
-				if g.hits[tc.read] != tc.hits || tc.read == "ref" && g.hits["commit"] != 0 {
+				f.refused(t, want, "pr")
+				if g.hits[tc.read] != tc.hits || g.hits["ref"] != 0 {
 					t.Fatalf("GitHub reads=%v", g.hits)
 				}
 				g.healthy()

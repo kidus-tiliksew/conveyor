@@ -1181,7 +1181,11 @@ func documentationSubmissionEvidence(ctx context.Context, taskID, headSHA string
 }
 
 // A dispatched refresh retains its existing handoff, but its conflict-fix head
-// still needs documentation admission before the order/job completion.
+// still needs documentation admission before the order/job completion. The
+// rules that count are those at the pull request's own base commit: the base
+// branch can move while the fix is written, and its new head can hold other
+// rules. So the pull request is read and matched to the fix first, and the
+// declaration is read once, at that base.
 func (s *Service) dispatchedRefreshDocumentationAdmission(ctx context.Context, cfg *config.Config, task core.Task, head string) (*core.DocumentationGateEvidence, bool, error) {
 	repo, ok := cfg.Repo(task.Repo)
 	if !ok {
@@ -1189,31 +1193,6 @@ func (s *Service) dispatchedRefreshDocumentationAdmission(ctx context.Context, c
 	}
 	if repo.GitHub == "" {
 		return nil, false, nil
-	}
-	// Establish opt-in before reading the PR or resolving execution credentials.
-	base := task.BaseBranch
-	if s.DiscoverDocumentationPolicy == nil && len(base) != 40 {
-		client := s.GitHubApps
-		if client == nil {
-			client = github.DefaultAppClient
-		}
-		workspace, _ := store.WorkspaceFromContext(ctx)
-		resolved, state, limit := client.ResolveBranchHeadWithRetries(ctx, s.WorkspaceGitHubApps, workspace, repo.GitHub, base)
-		if err := ctx.Err(); err != nil {
-			return nil, true, err
-		}
-		if state != "present" {
-			branch := "base branch " + base
-			return nil, true, refuseDocumentationRead(branch, "unknown", "the branch head could not be read ("+state+")", limit, "Check that GitHub can read "+branch+".", conflictFixStep)
-		}
-		base = resolved
-	}
-	declaration := s.discoverDocumentationPolicy(ctx, repo.GitHub, base)
-	if declaration.State != "present" {
-		var target github.SubmissionPullRequest
-		target.Base.SHA = base
-		evidence, err := documentationSubmissionEvidence(ctx, task.ID, head, target, nil, declaration, conflictFixStep)
-		return evidence, true, err
 	}
 	forgeCtx := ctx
 	lookup := s.SubmissionPR
@@ -1245,21 +1224,31 @@ func (s *Service) dispatchedRefreshDocumentationAdmission(ctx context.Context, c
 		case <-time.After(time.Duration(attempt+1) * 100 * time.Millisecond):
 		}
 	}
+	unreadable := func(cause error) error {
+		return submissionLimit(refuseChangeSafe(store.Refuse(fmt.Errorf("read conflict-fix pull request: %w", cause)), "refresh_pr_read", "Conveyor cannot read the conflict-fix pull request.", core.RefusalThisAgent, "Check that the conflict-fix pull request exists and GitHub can read it."), conflictFixStep)
+	}
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, true, ctxErr
 		}
-		return nil, true, submissionLimit(refuseChangeSafe(store.Refuse(fmt.Errorf("read conflict-fix pull request: %w", err)), "refresh_pr_read", "Conveyor cannot read the conflict-fix pull request.", core.RefusalThisAgent, "Check that the conflict-fix pull request exists and GitHub can read it."), conflictFixStep)
+		return nil, true, unreadable(err)
 	}
-	if target.Base.SHA != declaration.Revision {
-		declaration = s.discoverDocumentationPolicy(ctx, repo.GitHub, target.Base.SHA)
-	}
-	if declaration.State != "present" {
-		evidence, err := documentationSubmissionEvidence(ctx, task.ID, head, target, nil, declaration, conflictFixStep)
-		return evidence, true, err
+	// The lookup answers a branch without an open pull request with a zero
+	// value and no error.
+	if target.Number <= 0 {
+		return nil, true, unreadable(errors.New("the branch has no open pull request"))
 	}
 	if target.Head.SHA != head || target.Head.Ref != task.Branch || target.Base.Ref != task.BaseBranch {
 		return nil, true, refuseChange(store.Refusef("submission refused before side effects: documentation declaration pull request does not match the conflict-fix head and branch"), "refresh_pr_binding", core.RefusalThisAgent, "Match the pull request head and branch to the conflict fix.", core.RefusalUnchangedChange)
+	}
+	// Without a base commit there is no revision to read the rules at.
+	if target.Base.SHA == "" {
+		return nil, true, unreadable(errors.New("the pull request names no base commit"))
+	}
+	declaration := s.discoverDocumentationPolicy(ctx, repo.GitHub, target.Base.SHA)
+	if declaration.State != "present" {
+		evidence, err := documentationSubmissionEvidence(ctx, task.ID, head, target, nil, declaration, conflictFixStep)
+		return evidence, true, err
 	}
 	comparison := task
 	comparison.ReviewedHeadSHA, comparison.BaseBranch = head, target.Base.SHA

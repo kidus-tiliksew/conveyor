@@ -506,9 +506,9 @@ func TestSubmissionLimit(t *testing.T) {
 		{"S5", nil, []string{"pr", "paths", "diff"}, "submission_diff", "Conveyor cannot read the review diff for head " + head + " from GitHub.", agent, "Check that GitHub can read the base and head commits of the comparison.", change, submit, early},
 		{"S6", noBody, []string{"pr", "paths", "diff", "policy", "risk"}, "forge_context", "Conveyor cannot reach GitHub with the workspace's GitHub connection.", person, "Check the GitHub connection of the workspace.", change, submit, late},
 		{"S7", nil, []string{"pr", "paths", "diff", "policy", "risk", "body"}, "pr_body_sync", "Conveyor cannot update the task link in the pull request body.", agent, "Check that Conveyor can update the pull request body.", change, submit, late},
-		{"F1", noPR, []string{"policy"}, "refresh_forge", "Conveyor cannot reach GitHub for the conflict fix.", person, "Check the GitHub access of the workspace for the conflict fix.", change, fix, early},
-		{"F2", nil, []string{"policy", "pr"}, "refresh_pr_read", "Conveyor cannot read the conflict-fix pull request.", agent, "Check that the conflict-fix pull request exists and GitHub can read it.", change, fix, early},
-		{"F3", nil, []string{"policy", "pr", "policy", "paths"}, "docs_paths", "Conveyor cannot list the changed paths for the documentation check.", agent, "Check that GitHub can read the commits of the documentation comparison.", change, fix, early},
+		{"F1", noPR, nil, "refresh_forge", "Conveyor cannot reach GitHub for the conflict fix.", person, "Check the GitHub access of the workspace for the conflict fix.", change, fix, early},
+		{"F2", nil, []string{"pr"}, "refresh_pr_read", "Conveyor cannot read the conflict-fix pull request.", agent, "Check that the conflict-fix pull request exists and GitHub can read it.", change, fix, early},
+		{"F3", nil, []string{"pr", "policy", "paths"}, "docs_paths", "Conveyor cannot list the changed paths for the documentation check.", agent, "Check that GitHub can read the commits of the documentation comparison.", change, fix, early},
 	}
 	detail := errors.New(limitResponse + " for " + limitToken)
 	reset := time.Date(2026, 12, 23, 10, 7, 36, 0, time.FixedZone("UTC+3", 3*60*60))
@@ -635,7 +635,7 @@ func TestSubmissionLimit(t *testing.T) {
 			return pr, err
 		}
 		result, err := f.act(false)
-		if want := []string{"policy", "pr", "pr", "policy", "paths"}; err != nil || result["refresh_already_dispatched"] != true || len(f.served) != 1 || !slices.Equal(f.calls, want) {
+		if want := []string{"pr", "pr", "policy", "paths"}; err != nil || result["refresh_already_dispatched"] != true || len(f.served) != 1 || !slices.Equal(f.calls, want) {
 			t.Fatalf("result=%v err=%v served=%v calls=%v", result, err, f.served, f.calls)
 		}
 	})

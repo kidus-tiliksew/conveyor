@@ -193,7 +193,6 @@ type Markers struct {
 	InterruptedReview           bool
 	UserChangesRequested        bool
 	ParkCommand                 string
-	VerificationHoldDeadline    *time.Time
 	VerificationDisposition     bool
 	CheckpointDecision          bool
 	Checkpoint                  string
