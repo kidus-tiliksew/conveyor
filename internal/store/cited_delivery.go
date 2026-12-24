@@ -142,12 +142,12 @@ func ClaimGovernanceForTask(ctx context.Context, st Store, taskID, repository st
 // GetClaimDelivery returns what the named attempt's claim saved. False means
 // that the claim saved nothing, because an older server made it.
 func (m *memory) GetClaimDelivery(ctx context.Context, workOrderID, attemptID string) (core.ClaimDelivery, bool, error) {
+	workspace, bound := WorkspaceFromContext(ctx)
+	if !bound {
+		return core.ClaimDelivery{}, false, ErrWorkspaceRequired
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	workspace := m.tasks[m.workOrders[workOrderID].TaskID].Workspace
-	if selected, present := WorkspaceFromContext(ctx); present && selected != "" && selected != workspace {
-		return core.ClaimDelivery{}, false, nil
-	}
 	record, ok := m.claimDeliveries[memoryClaimDeliveryKey{workspace, workOrderID, attemptID}]
 	if !ok {
 		return core.ClaimDelivery{}, false, nil
@@ -157,13 +157,14 @@ func (m *memory) GetClaimDelivery(ctx context.Context, workOrderID, attemptID st
 
 // GetDeliveryTask copies only the fields that the durable backends select.
 func (m *memory) GetDeliveryTask(ctx context.Context, id string) (core.Task, error) {
+	workspace, bound := WorkspaceFromContext(ctx)
+	if !bound {
+		return core.Task{}, ErrWorkspaceRequired
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	stored, ok := m.tasks[id]
-	if selected, present := WorkspaceFromContext(ctx); ok && present && selected != "" && stored.Workspace != selected {
-		ok = false
-	}
-	if !ok {
+	if !ok || stored.Workspace != workspace {
 		return core.Task{}, fmt.Errorf("%w: task %s", ErrNotFound, id)
 	}
 	task := core.Task{ID: stored.ID, Workspace: stored.Workspace, Repo: stored.Repo, ParentTaskID: stored.ParentTaskID, OriginSpecVersion: stored.OriginSpecVersion, OriginSubID: stored.OriginSubID}
@@ -179,9 +180,12 @@ func (m *memory) GetDeliveryTask(ctx context.Context, id string) (core.Task, err
 // GetLiveDeliveryMetadata projects the designs and decisions under one read
 // hold.
 func (m *memory) GetLiveDeliveryMetadata(ctx context.Context, repository string, attached map[string]int) (DeliveryDesigns, error) {
+	workspace, bound := WorkspaceFromContext(ctx)
+	if !bound {
+		return DeliveryDesigns{}, ErrWorkspaceRequired
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	workspace := workspaceOrDefault(ctx, "")
 	heads := []core.GovernanceDesignContext{}
 	pinned := []core.GovernanceDesignContext{}
 	for key, document := range m.systemDesigns {
@@ -252,6 +256,10 @@ func CountDeliveryDecision(status core.DecisionStatus, count, confirmed int, see
 // GetDeliveryAuthority projects the stored pins as the durable backends
 // project them in SQL.
 func (m *memory) GetDeliveryAuthority(ctx context.Context, workOrderID string) (DeliveryAuthority, error) {
+	// GetWorkOrder checks a bound workspace and accepts a missing one.
+	if _, bound := WorkspaceFromContext(ctx); !bound {
+		return DeliveryAuthority{}, ErrWorkspaceRequired
+	}
 	order, err := m.GetWorkOrder(ctx, workOrderID)
 	if err != nil {
 		return DeliveryAuthority{}, err

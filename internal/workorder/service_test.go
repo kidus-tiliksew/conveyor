@@ -1592,7 +1592,7 @@ func (agent *staticAgent) Run(_ context.Context, _ string, input inprocess.Input
 }
 
 func TestReviewWorkOrderContextUsesMCPCompletionContract(t *testing.T) {
-	ctx := store.WithActor(context.Background(), store.SystemActor())
+	ctx := store.WithActor(store.WithWorkspace(context.Background(), "test"), store.SystemActor())
 	st := store.NewMemory()
 	task := core.Task{ID: "mcp-review-context", Workspace: "test", State: core.TaskRunning, NextStage: core.StageReview, CreatedAt: time.Now()}
 	if err := st.CreateTask(ctx, task); err != nil {
@@ -1642,7 +1642,7 @@ func TestReviewWorkOrderRolePromptLabelsTheStatementOfDone(t *testing.T) {
 	for name, body := range untrustedtest.HostileBodies(label) {
 		index++
 		t.Run(name, func(t *testing.T) {
-			ctx := store.WithActor(context.Background(), store.SystemActor())
+			ctx := store.WithActor(store.WithWorkspace(context.Background(), "test"), store.SystemActor())
 			st := store.NewMemory()
 			id := fmt.Sprintf("mcp-review-label-%d", index)
 			task := core.Task{ID: id, Workspace: "test", Body: body, Source: "github:acme/app#7", State: core.TaskRunning, NextStage: core.StageReview, CreatedAt: time.Now()}

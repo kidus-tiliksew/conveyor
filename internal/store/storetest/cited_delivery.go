@@ -27,6 +27,48 @@ func runCitedDelivery(t *testing.T, x Fixture) {
 	t.Run("absent", func(t *testing.T) { runAbsentClaimDelivery(t, x) })
 	t.Run("winner", func(t *testing.T) { runClaimDeliveryWinner(t, x) })
 	t.Run("rollback", func(t *testing.T) { runClaimDeliveryRollback(t, x) })
+	t.Run("workspace", func(t *testing.T) { runDeliveryWorkspace(t, x) })
+}
+
+// runDeliveryWorkspace reads one claimed order's delivery facts with its own
+// workspace, with another one, and with none. Only the first may return
+// anything. A missing workspace can be an error or an empty answer, because
+// the backends differ there.
+func runDeliveryWorkspace(t *testing.T, x Fixture) {
+	st, ctx := x.Backend, x.Context
+	design := citedDesign(t, x, "workspace", "conveyor", "The text cites nothing.")
+	citedDecision(t, x, "Fixture rule of one workspace.", "")
+	order := newAggregateOrder(t, x, core.StageVerify)
+	session := "workspace-" + core.NewTaskID()
+	governance := &core.GovernanceSnapshot{Designs: []core.GovernanceDesignContext{{ID: design, Title: "Pinned", Version: 1}}, Decisions: citedDecisions()}
+	claimed, err := ClaimWorkOrder(ctx, st, order.ID, core.WorkOrderClaim{ClaimantID: core.TaskRunClaimantID("cited"), SessionID: session, ClientToken: session, Lease: time.Hour, ExecutionTimeout: time.Hour,
+		Requirements: []core.ServedRequirementContext{}, Governance: governance, Delivery: &core.ClaimDeliveryInputs{Body: "The task follows DEC-3.", Repository: "conveyor"}})
+	requireOK(t, err)
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+		want bool
+	}{
+		{"bound", ctx, true},
+		{"foreign", store.WithWorkspace(ctx, x.Workspace+"-foreign"), false},
+		{"missing", store.WithActor(context.Background(), store.SystemActor()), false},
+	} {
+		check := func(read string, got bool, err error) {
+			t.Helper()
+			empty := err == nil || errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrWorkspaceRequired)
+			if got != tc.want || !empty || (tc.want && err != nil) {
+				t.Fatalf("%s with a %s workspace returned data=%t, %v; want data=%t", read, tc.name, got, err, tc.want)
+			}
+		}
+		record, found, err := st.GetClaimDelivery(tc.ctx, claimed.ID, claimed.AttemptID)
+		check("GetClaimDelivery", found || !reflect.DeepEqual(record, core.ClaimDelivery{}), err)
+		task, err := st.GetDeliveryTask(tc.ctx, claimed.TaskID)
+		check("GetDeliveryTask", !reflect.DeepEqual(task, core.Task{}), err)
+		authority, err := st.GetDeliveryAuthority(tc.ctx, claimed.ID)
+		check("GetDeliveryAuthority", authority.Governance != nil || authority.Requirements != nil, err)
+		live, err := st.GetLiveDeliveryMetadata(tc.ctx, "conveyor", nil)
+		check("GetLiveDeliveryMetadata", len(live.Designs) > 0 || live.ConfirmedDecisions > 0 || live.HasDecisions, err)
+	}
 }
 
 // citedDeliveryTask creates one ordinary task whose body holds a sentinel that
