@@ -565,14 +565,14 @@ function WorkOrderRecoveryState({ item, state }: { item: ActivityItem; state: Cu
               <Check className="size-4" aria-hidden /> Confirmed — resuming
             </p>
           ) : bulk != null ? (
-            <Button
-              size="sm"
-              disabled={!canConfirmDocuments || documentDecisionPending}
-              onClick={() => confirmAll.mutate(bulk)}
-            >
-              <Check aria-hidden />
-              {confirmAll.isPending ? 'Confirming…' : confirmLabel}
-            </Button>
+            // The right is checked inside this branch, so a person without it
+            // gets no Respond button for a decision that is not theirs.
+            canConfirmDocuments && (
+              <Button size="sm" disabled={documentDecisionPending} onClick={() => confirmAll.mutate(bulk)}>
+                <Check aria-hidden />
+                {confirmAll.isPending ? 'Confirming…' : confirmLabel}
+              </Button>
+            )
           ) : (
             <Button
               size="sm"
@@ -586,9 +586,6 @@ function WorkOrderRecoveryState({ item, state }: { item: ActivityItem; state: Cu
           )}
         </div>
       </div>
-      {bulk != null && !resuming && !canConfirmDocuments && (
-        <p className="text-xs text-muted">Document confirmation capability is required.</p>
-      )}
       {projectionAlert}
       {confirmAll.error != null && (
         <p role="alert" className="text-xs text-failure">
@@ -877,10 +874,12 @@ function CitedDocumentBlock({
               const key = `${first.document_id}:${proposal.version ?? 0}`
               return (
                 <div key={key} className="flex flex-wrap items-center gap-2">
-                  <Button size="sm" disabled={!canConfirm || isPending} onClick={() => onConfirm(proposal)}>
-                    <Check aria-hidden />
-                    {inFlight && activeKey === key ? 'Confirming…' : `Confirm v${proposal.version}`}
-                  </Button>
+                  {canConfirm && (
+                    <Button size="sm" disabled={isPending} onClick={() => onConfirm(proposal)}>
+                      <Check aria-hidden />
+                      {inFlight && activeKey === key ? 'Confirming…' : `Confirm v${proposal.version}`}
+                    </Button>
+                  )}
                   {canConfirm && (
                     <Link
                       to="/w/$workspaceId/inbox"
@@ -903,7 +902,6 @@ function CitedDocumentBlock({
               )
             })}
           </div>
-          {!canConfirm && <p className="text-xs text-muted">Document confirmation capability is required.</p>}
           {error != null && activeKey.startsWith(`${first.document_id}:`) && (
             <p className="text-xs text-failure">{errorMessage(error, 'Could not confirm this revision.')}</p>
           )}

@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -834,32 +836,777 @@ func TestReconcileMergeReadinessGateOnNotStarvedByErrors(t *testing.T) {
 	}
 }
 
+// backgroundPairHead is the approved commit of every seeded background task.
+const backgroundPairHead = "approved-head"
+
+// backgroundPairFixture records, in one trace, each step a readiness read
+// takes: the ask for the task lock, the lock, the pull request read, a check
+// read, a merge request, and each store write that a read can make.
+type backgroundPairFixture struct {
+	ctx context.Context
+	raw store.Store
+	d   *Dispatcher
+
+	mu      sync.Mutex
+	steps   []string
+	filters []store.TaskFilter
+	pulls   map[string]githubtrigger.PullRequest
+	readErr map[string]error
+	seeded  int
+	now     time.Time
+	// createErr answers the creation of a task's conflict fix.
+	createErr func(taskID string) error
+	// beforeLock runs once per call, before the lock of the task is taken, so
+	// a test changes the task between the list and the locked read.
+	beforeLock func(taskID string)
+	// afterLock runs after the lock of the task is released.
+	afterLock func(taskID string)
+}
+
+// backgroundPairStore is the fixture's store, which records on the way.
+type backgroundPairStore struct {
+	mergeIdentityStore
+	f *backgroundPairFixture
+}
+
+func (f *backgroundPairFixture) step(format string, args ...any) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.steps = append(f.steps, fmt.Sprintf(format, args...))
+}
+
+// take returns the steps since the last take.
+func (f *backgroundPairFixture) take() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	steps := f.steps
+	f.steps = nil
+	return steps
+}
+
+func (s *backgroundPairStore) ListTasksFiltered(ctx context.Context, filter store.TaskFilter) ([]core.Task, error) {
+	s.f.mu.Lock()
+	s.f.filters = append(s.f.filters, filter)
+	s.f.mu.Unlock()
+	return s.mergeIdentityStore.ListTasksFiltered(ctx, filter)
+}
+
+func (s *backgroundPairStore) WithTaskSideEffectLock(ctx context.Context, taskID string, fn func(context.Context) error) error {
+	s.f.step("ask %s", taskID)
+	if s.f.beforeLock != nil {
+		s.f.beforeLock(taskID)
+	}
+	err := s.mergeIdentityStore.WithTaskSideEffectLock(ctx, taskID, func(lockedCtx context.Context) error {
+		s.f.step("lock %s", taskID)
+		return fn(lockedCtx)
+	})
+	if s.f.afterLock != nil {
+		s.f.afterLock(taskID)
+	}
+	return err
+}
+
+func (s *backgroundPairStore) AppendEvent(ctx context.Context, event core.Event) error {
+	s.f.step("%s %s", event.Kind, event.TaskID)
+	return s.mergeIdentityStore.AppendEvent(ctx, event)
+}
+
+func (s *backgroundPairStore) BindTaskApproval(ctx context.Context, taskID, head string) error {
+	s.f.step("bind %s", taskID)
+	return s.mergeIdentityStore.BindTaskApproval(ctx, taskID, head)
+}
+
+func (s *backgroundPairStore) SkipTaskRefresh(ctx context.Context, taskID, head, reason string) error {
+	s.f.step("skip-refresh %s", taskID)
+	return s.mergeIdentityStore.SkipTaskRefresh(ctx, taskID, head, reason)
+}
+
+func (s *backgroundPairStore) MarkTaskApprovalStale(ctx context.Context, taskID, approvedHead, newHead, scope, reason string) (bool, error) {
+	s.f.step("stale %s", taskID)
+	return s.mergeIdentityStore.MarkTaskApprovalStale(ctx, taskID, approvedHead, newHead, scope, reason)
+}
+
+func (s *backgroundPairStore) CreateConflictFixCommand(ctx context.Context, lease taskops.TaskLease, request store.ConflictFixRequest) (store.ConflictFixResult, error) {
+	s.f.step("create %s", request.TaskID)
+	if s.f.createErr != nil {
+		if err := s.f.createErr(request.TaskID); err != nil {
+			return store.ConflictFixResult{}, err
+		}
+	}
+	return s.mergeIdentityStore.CreateConflictFixCommand(ctx, lease, request)
+}
+
+// wrapBackgroundPair records every step that d takes on st.
+func wrapBackgroundPair(ctx context.Context, st store.Store, d *Dispatcher) *backgroundPairFixture {
+	f := &backgroundPairFixture{ctx: ctx, raw: st, d: d, pulls: map[string]githubtrigger.PullRequest{}, readErr: map[string]error{},
+		now: time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)}
+	d.Store = &backgroundPairStore{mergeIdentityStore{st}, f}
+	d.Now = func() time.Time {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return f.now
+	}
+	d.ViewPullRequest = func(_ context.Context, repo, branch string) (githubtrigger.PullRequest, error) {
+		f.step("read %s %s", repo, strings.TrimPrefix(branch, "conveyor/"))
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		pr, known := f.pulls[branch]
+		if err := f.readErr[branch]; err != nil {
+			return githubtrigger.PullRequest{}, err
+		}
+		if !known {
+			return githubtrigger.PullRequest{}, fmt.Errorf("unexpected read of %s %s", repo, branch)
+		}
+		return pr, nil
+	}
+	d.ReadCommitChecks = func(_ context.Context, _, sha string) (githubtrigger.CheckStatus, error) {
+		f.step("checks %s", sha)
+		return githubtrigger.CheckStatus{}, nil
+	}
+	merge := func(number int) error {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		for branch, pr := range f.pulls {
+			if pr.Number == number {
+				f.steps = append(f.steps, "merge "+strings.TrimPrefix(branch, "conveyor/"))
+				pr.Merged, pr.State, pr.MergeCommitSHA = true, "closed", "landed"
+				f.pulls[branch] = pr
+			}
+		}
+		return nil
+	}
+	d.RequestMerge = func(_ context.Context, _ string, number int) error { return merge(number) }
+	d.RequestMergeWithCredential = func(_ context.Context, _ string, number int, _ string) error { return merge(number) }
+	return f
+}
+
+func newBackgroundPairFixture() *backgroundPairFixture {
+	st := store.NewMemory()
+	return wrapBackgroundPair(forgeReconcileCtx(), st, newForgeDispatcher(st))
+}
+
+// backgroundPairGate names the frozen merge gate of a seeded task.
+type backgroundPairGate bool
+
+const (
+	backgroundPairOn  backgroundPairGate = true
+	backgroundPairOff backgroundPairGate = false
+)
+
+// seed files an approved task. A later seed is older, so every store list
+// returns the tasks in the order they were seeded.
+func (f *backgroundPairFixture) seed(t *testing.T, id string, gate backgroundPairGate, edit ...func(*core.Task)) core.Task {
+	t.Helper()
+	f.seeded++
+	task := core.Task{ID: id, Workspace: "test", Repo: "app", BaseBranch: "main", Branch: "conveyor/" + id, State: core.TaskApproved, MergeApproval: bool(gate),
+		ApprovedHeadSHA: backgroundPairHead, ReviewedHeadSHA: backgroundPairHead, PolicyVersion: 1,
+		SetupContract: config.PolicyContract{RefreshReview: config.RefreshReviewNone},
+		CreatedAt:     time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC).Add(-time.Duration(f.seeded) * time.Minute)}
+	for _, change := range edit {
+		change(&task)
+	}
+	if err := f.raw.CreateTask(f.ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := f.raw.GetTask(f.ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return stored
+}
+
+// seedHeld files an approved gate-off task whose enforced risk policy needs one
+// person's approval, so its automatic merge is held.
+func (f *backgroundPairFixture) seedHeld(t *testing.T, id string, edit ...func(*core.Task)) core.Task {
+	t.Helper()
+	policy := func(task *core.Task) { task.SetupContract.Risk = riskPolicyFor(riskpolicy.ModeEnforce) }
+	f.seed(t, id, backgroundPairOff, append([]func(*core.Task){policy}, edit...)...)
+	recordPathRating(t, f.raw, f.ctx, id, riskMergeCase{riskpolicy.ModeEnforce, riskpolicy.TierMedium, 0})
+	// The first evaluation queues the policy status, which no case here watches.
+	if err := f.d.SyncReviewPolicyStatus(f.ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	f.take()
+	stored, err := f.raw.GetTask(f.ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return stored
+}
+
+// answer sets what GitHub says about the task's pull request.
+func (f *backgroundPairFixture) answer(id, mergeable, head string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	branch := "conveyor/" + id
+	number := f.pulls[branch].Number
+	if number == 0 {
+		number = 100 + len(f.pulls)
+	}
+	f.pulls[branch] = githubtrigger.PullRequest{Number: number, State: "open", Mergeable: mergeable, HeadSHA: head, BaseSHA: "base", HeadRef: branch}
+}
+
+// answerMerged says that GitHub merged pull request number at head, from the
+// branch headRef.
+func (f *backgroundPairFixture) answerMerged(id string, number int, head, headRef string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.pulls["conveyor/"+id] = githubtrigger.PullRequest{Number: number, State: "closed", Merged: true, Mergeable: "UNKNOWN", HeadSHA: head, HeadRef: headRef, BaseSHA: "base", MergeCommitSHA: "landed", MergedBy: "github-operator"}
+}
+
+// failRead makes GitHub fail the task's pull request read; nil ends that.
+func (f *backgroundPairFixture) failRead(id string, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.readErr["conveyor/"+id] = err
+}
+
+func (f *backgroundPairFixture) advance(by time.Duration) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.now = f.now.Add(by)
+}
+
+func (f *backgroundPairFixture) sweep(t *testing.T, want int) {
+	t.Helper()
+	// The steps and the record that the caller reads next say more, so a wrong
+	// count does not end the test.
+	if reconciled, err := f.d.ReconcileMergeReadiness(f.ctx); err != nil || reconciled != want {
+		t.Errorf("sweep reconciled=%d err=%v, want %d", reconciled, err, want)
+	}
+}
+
+// record is the whole durable record of the tasks: the rows, orders, jobs,
+// interventions, approvals, and events.
+func (f *backgroundPairFixture) record(t *testing.T, ids ...string) string {
+	t.Helper()
+	var out strings.Builder
+	for _, id := range ids {
+		all := gateProofRead(t, f.raw, f.ctx, id)
+		jobs, err := f.raw.ListJobs(f.ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.Marshal([]any{all.Task, all.Orders, all.Approvals, all.Interventions, all.Events, jobs})
+		if err != nil {
+			t.Fatal(err)
+		}
+		out.Write(raw)
+		out.WriteByte('\n')
+	}
+	return out.String()
+}
+
+func (f *backgroundPairFixture) requireUnchanged(t *testing.T, before string, ids ...string) {
+	t.Helper()
+	if after := f.record(t, ids...); after != before {
+		t.Fatalf("the record changed:\n%s\nbefore:\n%s", after, before)
+	}
+}
+
+func requireBackgroundPairSteps(t *testing.T, got []string, want ...string) {
+	t.Helper()
+	if !slices.Equal(got, want) {
+		t.Fatalf("steps:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// backgroundPairFixSteps are the steps of a background read that starts a fix:
+// one pull request read under the lock, then the blocked record, then the fix.
+// No check read, merge request, binding, or refresh is among them.
+func backgroundPairFixSteps(id string) []string {
+	return []string{"ask " + id, "lock " + id, "read acme/app " + id, "merge.blocked " + id, "create " + id}
+}
+
+func backgroundPairReadSteps(id string) []string {
+	return []string{"ask " + id, "lock " + id, "read acme/app " + id}
+}
+
+// requireFix checks the task's one conflict fix for the pair of the approved
+// commit and head: the fix order, one blocked record, and the task moved to
+// implementation with its approved commit kept and no refresh.
+func (f *backgroundPairFixture) requireFix(t *testing.T, id, head string) {
+	t.Helper()
+	all := gateProofRead(t, f.raw, f.ctx, id)
+	if all.Task.State != core.TaskQueued || all.Task.NextStage != core.StageImplement || all.Task.ApprovedHeadSHA != backgroundPairHead || all.Task.ApprovalStale || all.Task.RefreshHeadSHA != "" {
+		t.Fatalf("task=%s", all.TaskText)
+	}
+	if len(all.Orders) != 1 || all.Orders[0].Stage != core.StageImplement || all.Orders[0].ReasonCode != "merge-conflict" ||
+		all.Orders[0].BaselineSHA != backgroundPairHead || all.Orders[0].State != core.WorkOrderQueued {
+		t.Fatalf("orders=%s", all.OrdersText)
+	}
+	blocked := all.payloads(t, "merge.blocked")
+	if len(blocked) != 1 || blocked[0]["reason_code"] != "merge-conflict" || blocked[0]["approved_head"] != backgroundPairHead || blocked[0]["new_head"] != head {
+		t.Fatalf("merge.blocked=%v", blocked)
+	}
+	for kind, want := range map[string]int{"merge.conflict_fix_dispatched": 1, "approval.stale": 0, "approval.bound": 0, "review.refresh_skipped": 0, "merge.requested": 0} {
+		if got := len(all.payloads(t, kind)); got != want {
+			t.Fatalf("%s=%d, want %d", kind, got, want)
+		}
+	}
+}
+
+// requireSpies proves that the steps which the assertions above found absent
+// would have been recorded: an eligible gate-off task reaches the check read
+// and the merge request, a person's read of a moved head skips the refresh and
+// rebinds, and a person's read of a task with no approved commit binds one.
+func (f *backgroundPairFixture) requireSpies(t *testing.T) {
+	t.Helper()
+	f.take()
+	green := f.seed(t, "control-green", backgroundPairOff)
+	f.answer(green.ID, "MERGEABLE", backgroundPairHead)
+	if err := f.d.MergeApprovedTaskAutomatically(f.ctx, green); err != nil {
+		t.Fatal(err)
+	}
+	moved := f.seed(t, "control-moved", backgroundPairOn)
+	f.answer(moved.ID, "MERGEABLE", movedHead)
+	unbound := f.seed(t, "control-unbound", backgroundPairOn, func(task *core.Task) { task.ApprovedHeadSHA = "" })
+	f.answer(unbound.ID, "CONFLICTING", backgroundPairHead)
+	for _, task := range []core.Task{moved, unbound} {
+		if _, err := f.d.ReadMergeReadiness(f.ctx, task); err != nil {
+			t.Fatal(err)
+		}
+	}
+	steps := f.take()
+	for _, want := range []string{"checks " + backgroundPairHead, "merge " + green.ID, "skip-refresh " + moved.ID, "bind " + unbound.ID, "create " + unbound.ID} {
+		if !slices.Contains(steps, want) {
+			t.Fatalf("control steps=%v, want %q among them", steps, want)
+		}
+	}
+	if current, err := f.raw.GetTask(f.ctx, moved.ID); err != nil || current.ApprovedHeadSHA != movedHead {
+		t.Fatalf("a person's read of a moved head left task=%+v err=%v", current, err)
+	}
+}
+
+// TestReconcileMergeReadinessGateOnSweepDoesNotDispatchOrRefresh: with the
+// merge gate on, the sweep starts one conflict fix for a conflicting pull
+// request, at the approved head or a moved one, and nothing else. A moved head
+// without a conflict starts nothing, because its refresh waits for a person.
+// The task leaves approved for implementation and keeps its approved commit.
 func TestReconcileMergeReadinessGateOnSweepDoesNotDispatchOrRefresh(t *testing.T) {
-	for _, pr := range []githubtrigger.PullRequest{
-		{Number: 101, State: "open", Mergeable: "CONFLICTING", HeadSHA: "approved-head"},
-		{Number: 102, State: "open", Mergeable: "MERGEABLE", HeadSHA: "moved-head"},
+	for _, tc := range []struct {
+		name string
+		pr   githubtrigger.PullRequest
+		fix  bool
+	}{
+		{name: "CONFLICTING", pr: githubtrigger.PullRequest{Mergeable: "CONFLICTING", HeadSHA: backgroundPairHead}, fix: true},
+		{name: "MERGEABLE", pr: githubtrigger.PullRequest{Mergeable: "MERGEABLE", HeadSHA: movedHead}},
+		{name: "CONFLICTING moved head", pr: githubtrigger.PullRequest{Mergeable: "CONFLICTING", HeadSHA: movedHead}, fix: true},
 	} {
-		t.Run(pr.Mergeable, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			ctx, st, task, d := approvedMergeFixtureWithScopeAndGate(t, "acme/app", config.RefreshReviewNone, true)
-			if err := st.BindTaskApproval(ctx, task.ID, "approved-head"); err != nil {
+			if err := st.BindTaskApproval(ctx, task.ID, backgroundPairHead); err != nil {
 				t.Fatal(err)
 			}
-			d.ViewPullRequest = func(context.Context, string, string) (githubtrigger.PullRequest, error) { return pr, nil }
-			forbidMergeCalls(t, d)
-			if reconciled, err := d.ReconcileMergeReadiness(ctx); err != nil || reconciled != 0 {
-				t.Fatalf("reconciled=%d err=%v", reconciled, err)
+			bound := gateProofCount(t, st, ctx, task.ID, "approval.bound")
+			f := wrapBackgroundPair(ctx, st, d)
+			f.answer(task.ID, tc.pr.Mergeable, tc.pr.HeadSHA)
+			before := f.record(t, task.ID)
+			if !tc.fix {
+				f.sweep(t, 0)
+				requireBackgroundPairSteps(t, f.take(), backgroundPairReadSteps(task.ID)...)
+				f.requireUnchanged(t, before, task.ID)
+			} else {
+				f.sweep(t, 1)
+				requireBackgroundPairSteps(t, f.take(), backgroundPairFixSteps(task.ID)...)
+				all := gateProofRead(t, st, ctx, task.ID)
+				if all.Task.State != core.TaskQueued || all.Task.NextStage != core.StageImplement || all.Task.ApprovedHeadSHA != backgroundPairHead || all.Task.ApprovalStale {
+					t.Fatalf("task=%s", all.TaskText)
+				}
+				if len(all.Orders) != 1 || all.Orders[0].Stage != core.StageImplement || all.Orders[0].ReasonCode != "merge-conflict" || all.Orders[0].BaselineSHA != backgroundPairHead {
+					t.Fatalf("orders=%s", all.OrdersText)
+				}
+				if blocked := all.payloads(t, "merge.blocked"); len(blocked) != 1 || blocked[0]["approved_head"] != backgroundPairHead || blocked[0]["new_head"] != tc.pr.HeadSHA {
+					t.Fatalf("merge.blocked=%v", blocked)
+				}
+				if now := gateProofCount(t, st, ctx, task.ID, "approval.bound"); now != bound {
+					t.Fatalf("approval.bound events=%d, want %d", now, bound)
+				}
+				// The task left approved, so a second sweep finds nothing to do.
+				before = f.record(t, task.ID)
+				f.sweep(t, 0)
+				requireBackgroundPairSteps(t, f.take())
+				f.requireUnchanged(t, before, task.ID)
 			}
-			orders, err := st.ListTaskWorkOrders(ctx, task.ID)
-			if err != nil || len(orders) != 0 {
+			f.requireSpies(t)
+		})
+	}
+}
+
+// TestBackgroundPairTimed: a fire of the timed fallback starts the one fix of
+// a gate-on approved task, and the next fire starts no second one.
+func TestBackgroundPairTimed(t *testing.T) {
+	fallback := newFallbackFixture(t)
+	f := wrapBackgroundPair(fallback.ctx, fallback.st, fallback.fallback.Dispatcher)
+	task := f.seed(t, "timed", backgroundPairOn)
+	openPullRequest(t, f.raw, f.ctx, task.ID, 100, backgroundPairHead)
+	f.answer(task.ID, "CONFLICTING", backgroundPairHead)
+	if s := fallback.run(); !s.armed {
+		t.Fatalf("start step=%+v", s)
+	}
+	if _, fired := fallback.advance(time.Minute); !fired {
+		t.Fatal("the fallback did not fire")
+	}
+	// The fire's own pull request pass reads and then locks. It follows the sweep.
+	pass := []string{"read acme/app " + task.ID, "ask " + task.ID, "lock " + task.ID}
+	requireBackgroundPairSteps(t, f.take(), append(backgroundPairFixSteps(task.ID), pass...)...)
+	f.requireFix(t, task.ID, backgroundPairHead)
+	before := f.record(t, task.ID)
+	if _, fired := fallback.advance(time.Minute); !fired {
+		t.Fatal("the fallback did not fire again")
+	}
+	requireBackgroundPairSteps(t, f.take(), pass...)
+	f.requireUnchanged(t, before, task.ID)
+	f.requireSpies(t)
+}
+
+// TestBackgroundPairStart: a start reads each task's pull request once across
+// both passes and starts the fix from that one read. A creation that fails
+// leaves no partial order, is logged, and is not read again; a rate limit in
+// it ends the start's reads with one line.
+func TestBackgroundPairStart(t *testing.T) {
+	refused := errors.New("order creation unavailable")
+	limitLine := `level=error msg="start-up GitHub reads stopped: GitHub rate limit exhausted" workspace=test reset_at=2026-11-03T07:00:00Z err=API rate limit exceeded`
+	failed := append(backgroundPairFixSteps("first"), "merge.conflict_dispatch_failed first")
+	// The pull request pass reads first and then locks.
+	pass := []string{"read acme/app waiting", "ask waiting", "lock waiting"}
+	for _, tc := range []struct {
+		name             string
+		create, view     error
+		steps            []string
+		fixed            []string
+		logged, standard []string
+	}{
+		{name: "success", steps: slices.Concat(backgroundPairFixSteps("first"), backgroundPairFixSteps("second"), pass), fixed: []string{"first", "second"}},
+		{name: "creation fails", create: refused, steps: slices.Concat(failed, backgroundPairFixSteps("second"), pass), fixed: []string{"second"},
+			standard: []string{"[task first] gate-on merge readiness: order creation unavailable"}},
+		{name: "creation is rate limited", create: startupPRLimit(), steps: failed, logged: []string{limitLine}},
+		{name: "lookup is rate limited", view: startupPRLimit(), steps: backgroundPairReadSteps("first"), logged: []string{limitLine}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newBackgroundPairFixture()
+			for _, id := range []string{"first", "second"} {
+				f.seed(t, id, backgroundPairOn)
+				f.answer(id, "CONFLICTING", backgroundPairHead)
+			}
+			// The pull request pass reads this one, which shows that it ran.
+			f.seed(t, "waiting", backgroundPairOn, func(task *core.Task) {
+				task.State, task.NextStage, task.ApprovedHeadSHA, task.ReviewedHeadSHA = core.TaskQueued, core.StageImplement, "", ""
+			})
+			openPullRequest(t, f.raw, f.ctx, "waiting", 9, "waiting-head")
+			f.answer("waiting", "MERGEABLE", "waiting-head")
+			f.failRead("first", tc.view)
+			f.createErr = func(id string) error {
+				if id == "first" {
+					return tc.create
+				}
+				return nil
+			}
+			logged, standard, slept := &lines{}, &lines{}, 0
+			startupPRProcessLog(t, standard)
+			checks := &StartupChecks{Dispatcher: f.d, Logf: logged.logf, Sleep: func(ctx context.Context, _ time.Duration) error { slept++; return ctx.Err() }}
+			checks.RunGitHub(f.ctx, []string{"test"})
+			checks.Wait()
+			requireBackgroundPairSteps(t, f.take(), tc.steps...)
+			requireStartupPRLines(t, "start-up", logged, tc.logged...)
+			requireStartupPRLines(t, "process log", standard, tc.standard...)
+			if slept != 0 {
+				t.Fatalf("a pass was tried again %d times", slept)
+			}
+			for _, id := range []string{"first", "second"} {
+				if slices.Contains(tc.fixed, id) {
+					f.requireFix(t, id, backgroundPairHead)
+					continue
+				}
+				all := gateProofRead(t, f.raw, f.ctx, id)
+				jobs, err := f.raw.ListJobs(f.ctx, id)
+				if err != nil || all.Task.State != core.TaskApproved || all.Task.ApprovedHeadSHA != backgroundPairHead || len(all.Orders) != 0 || len(jobs) != 0 || len(all.Interventions) != 0 {
+					t.Fatalf("%s kept a partial fix: task=%s orders=%s jobs=%+v err=%v", id, all.TaskText, all.OrdersText, jobs, err)
+				}
+				failures := all.payloads(t, "merge.conflict_dispatch_failed")
+				if id == "first" && tc.create != nil {
+					if len(failures) != 1 || failures[0]["next_retry_at"] != "2026-12-01T12:01:00Z" {
+						t.Fatalf("dispatch failures=%v", failures)
+					}
+				} else if len(failures) != 0 || len(all.payloads(t, "merge.blocked")) != 0 {
+					t.Fatalf("%s was not read, and its events are %+v", id, all.Events)
+				}
+			}
+			f.requireSpies(t)
+		})
+	}
+}
+
+// seedActiveFix files an open conflict fix beside a task that stays approved.
+func (f *backgroundPairFixture) seedActiveFix(t *testing.T, id string, claim bool) {
+	t.Helper()
+	job := core.Job{ID: id + "-implement-1", TaskID: id, Stage: core.StageImplement, State: core.JobPending}
+	if err := f.raw.CreateJob(f.ctx, job); err != nil {
+		t.Fatal(err)
+	}
+	if err := storetest.For(f.raw).CreateWorkOrder(f.ctx, core.WorkOrder{ID: job.ID, TaskID: id, JobID: job.ID, Stage: core.StageImplement, State: core.WorkOrderQueued, ReasonCode: "merge-conflict", BaselineSHA: backgroundPairHead}); err != nil {
+		t.Fatal(err)
+	}
+	if !claim {
+		return
+	}
+	if _, err := storetest.For(f.raw).ClaimWorkOrder(f.ctx, job.ID, core.WorkOrderClaim{SessionID: "fixer", ClientToken: "token", Lease: time.Hour}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestBackgroundPairActive: while a fix order is active, the locked background
+// read answers UNKNOWN and the sweep adds nothing, even for a new head pair.
+// Once that order ends, the same sweep starts the next fix.
+func TestBackgroundPairActive(t *testing.T) {
+	for _, claim := range []bool{false, true} {
+		t.Run(fmt.Sprintf("claimed=%t", claim), func(t *testing.T) {
+			f := newBackgroundPairFixture()
+			task := f.seed(t, "active", backgroundPairOn)
+			f.seedActiveFix(t, task.ID, claim)
+			if current, err := f.raw.GetTask(f.ctx, task.ID); err != nil || current.State != core.TaskApproved {
+				t.Fatalf("seeded task=%+v err=%v", current, err)
+			}
+			f.answer(task.ID, "CONFLICTING", "unseen-head")
+			before := f.record(t, task.ID)
+			var readiness MergeReadiness
+			if err := f.d.withTaskSideEffectLock(f.ctx, task.ID, func(lockedCtx context.Context) error {
+				var err error
+				readiness, err = f.d.readMergeReadinessLocked(lockedCtx, task, readBySweep)
+				return err
+			}); err != nil || readiness.State != "UNKNOWN" || readiness.HeadSHA != "unseen-head" {
+				t.Fatalf("readiness=%+v err=%v", readiness, err)
+			}
+			f.requireUnchanged(t, before, task.ID)
+			f.sweep(t, 0)
+			requireBackgroundPairSteps(t, f.take(), append(backgroundPairReadSteps(task.ID), backgroundPairReadSteps(task.ID)...)...)
+			f.requireUnchanged(t, before, task.ID)
+
+			orders, err := f.raw.ListTaskWorkOrders(f.ctx, task.ID)
+			if err != nil || len(orders) != 1 {
 				t.Fatalf("orders=%+v err=%v", orders, err)
 			}
-			current, err := st.GetTask(ctx, task.ID)
-			if err != nil || current.State != core.TaskApproved || current.ApprovalStale || current.ApprovedHeadSHA != "approved-head" {
-				t.Fatalf("task=%+v err=%v", current, err)
+			var commands []core.WorkOrderCommand
+			if claim {
+				orders[0].State, commands = core.WorkOrderQueued, []core.WorkOrderCommand{core.WorkOrderCmdExpire}
 			}
-			if count, _ := st.CountEvents(ctx, task.ID, "merge.blocked"); count != 0 {
-				t.Fatalf("merge.blocked events=%d", count)
+			orders[0].RetrySuppressed, orders[0].LastAttemptOutcome = true, core.WorkOrderOutcomeExpired
+			if err = storetest.For(f.raw).UpdateWorkOrder(f.ctx, orders[0], commands...); err != nil {
+				t.Fatal(err)
 			}
+			f.sweep(t, 1)
+			requireBackgroundPairSteps(t, f.take(), backgroundPairFixSteps(task.ID)...)
+			if orders, err = f.raw.ListTaskWorkOrders(f.ctx, task.ID); err != nil || len(orders) != 2 {
+				t.Fatalf("orders after the first fix ended=%+v err=%v", orders, err)
+			}
+			f.requireSpies(t)
+		})
+	}
+}
+
+// TestBackgroundPairLegacy: a gate-on approved task with no recorded approved
+// commit is an old row. A background read starts and writes nothing on it, on
+// any trigger and with an open conflict episode, while the task beside it that
+// has the commit gets its fix. A person's read keeps binding the old row.
+func TestBackgroundPairLegacy(t *testing.T) {
+	for _, tc := range []struct{ name, reviewed, mergeable string }{
+		{"reviewed commit only", backgroundPairHead, "CONFLICTING"},
+		{"no commit", "", "CONFLICTING"},
+		{"conflict ended", backgroundPairHead, "MERGEABLE"},
+	} {
+		for _, trigger := range backgroundPairTriggers() {
+			t.Run(tc.name+"/"+trigger.name, func(t *testing.T) {
+				f := newBackgroundPairFixture()
+				unbound := f.seed(t, "unbound", backgroundPairOn, func(task *core.Task) { task.ApprovedHeadSHA, task.ReviewedHeadSHA = "", tc.reviewed })
+				bound := f.seed(t, "bound", backgroundPairOn)
+				if tc.mergeable == "MERGEABLE" {
+					if err := f.raw.AppendEvent(f.ctx, core.Event{TaskID: unbound.ID, Kind: "merge.blocked", Payload: core.JSONPayload(map[string]any{"approved_head": tc.reviewed, "new_head": backgroundPairHead})}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				f.answer(unbound.ID, tc.mergeable, backgroundPairHead)
+				f.answer(bound.ID, "CONFLICTING", backgroundPairHead)
+				before := f.record(t, unbound.ID)
+				if err := trigger.run(f, unbound, bound); err != nil {
+					t.Fatal(err)
+				}
+				requireBackgroundPairSteps(t, f.take(), append(backgroundPairReadSteps(unbound.ID), backgroundPairFixSteps(bound.ID)...)...)
+				f.requireUnchanged(t, before, unbound.ID)
+				f.requireFix(t, bound.ID, backgroundPairHead)
+				f.requireSpies(t)
+			})
+		}
+	}
+}
+
+// backgroundPairTrigger is one of the reads that no person asks for.
+type backgroundPairTrigger struct {
+	name string
+	run  func(f *backgroundPairFixture, tasks ...core.Task) error
+}
+
+func backgroundPairTriggers() []backgroundPairTrigger {
+	return []backgroundPairTrigger{
+		{"sweep", func(f *backgroundPairFixture, _ ...core.Task) error {
+			_, err := f.d.ReconcileMergeReadiness(f.ctx)
+			return err
+		}},
+		{"check delivery", func(f *backgroundPairFixture, tasks ...core.Task) error {
+			var branches []string
+			for _, task := range tasks {
+				branches = append(branches, task.Branch)
+			}
+			return f.d.ApplyChecksDelivery(f.ctx, "acme/app", "", branches)
+		}},
+		{"base push", func(f *backgroundPairFixture, _ ...core.Task) error {
+			return f.d.ApplyBasePushDelivery(f.ctx, "acme/app", "refs/heads/main")
+		}},
+	}
+}
+
+// TestBackgroundPairLaterConflict: a background read ends a conflict episode
+// when GitHub reports the pull request mergeable, at the approved head or a
+// moved one, so a later conflict of the same head pair gets a fresh retry
+// budget. An UNKNOWN answer ends nothing, and a mergeable answer with no open
+// episode writes nothing.
+func TestBackgroundPairLaterConflict(t *testing.T) {
+	for _, tc := range []struct{ name, resolved string }{{"same head", backgroundPairHead}, {"moved head", movedHead}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newBackgroundPairFixture()
+			startupPRProcessLog(t, &lines{})
+			task := f.seed(t, "later", backgroundPairOn)
+			f.answer(task.ID, "MERGEABLE", tc.resolved)
+			before := f.record(t, task.ID)
+			f.sweep(t, 0)
+			requireBackgroundPairSteps(t, f.take(), backgroundPairReadSteps(task.ID)...)
+			f.requireUnchanged(t, before, task.ID)
+
+			refuse := true
+			f.createErr = func(string) error {
+				if refuse {
+					return errors.New("order creation unavailable")
+				}
+				return nil
+			}
+			f.answer(task.ID, "CONFLICTING", backgroundPairHead)
+			for range 3 {
+				f.sweep(t, 0)
+				f.advance(time.Hour)
+			}
+			creates := 0
+			for _, step := range f.take() {
+				if step == "create "+task.ID {
+					creates++
+				}
+			}
+			if exhausted := gateProofCount(t, f.raw, f.ctx, task.ID, "merge.conflict_dispatch_exhausted"); creates != 3 || exhausted != 1 {
+				t.Fatalf("creates=%d exhausted=%d, want 3 and 1", creates, exhausted)
+			}
+			refuse = false
+
+			f.answer(task.ID, "UNKNOWN", backgroundPairHead)
+			before = f.record(t, task.ID)
+			f.sweep(t, 0)
+			// GitHub gets two more asks while it still works on the answer.
+			again := "read acme/app " + task.ID
+			requireBackgroundPairSteps(t, f.take(), append(backgroundPairReadSteps(task.ID), again, again)...)
+			f.requireUnchanged(t, before, task.ID)
+			f.answer(task.ID, "CONFLICTING", backgroundPairHead)
+			f.sweep(t, 0)
+			// The budget is still spent: the read happens and creates nothing.
+			requireBackgroundPairSteps(t, f.take(), backgroundPairReadSteps(task.ID)...)
+			f.requireUnchanged(t, before, task.ID)
+
+			f.answer(task.ID, "MERGEABLE", tc.resolved)
+			f.sweep(t, 0)
+			if steps, want := f.take(), append(backgroundPairReadSteps(task.ID), "merge.conflict_cleared "+task.ID); !slices.Equal(steps, want) {
+				t.Errorf("steps=%v, want %v", steps, want)
+			}
+			f.answer(task.ID, "CONFLICTING", backgroundPairHead)
+			f.sweep(t, 1)
+			requireBackgroundPairSteps(t, f.take(), backgroundPairFixSteps(task.ID)...)
+			all := gateProofRead(t, f.raw, f.ctx, task.ID)
+			if len(all.payloads(t, "merge.blocked")) != 2 || len(all.payloads(t, "merge.conflict_cleared")) != 1 || len(all.Orders) != 1 || all.Task.ApprovedHeadSHA != backgroundPairHead {
+				t.Fatalf("task=%s orders=%s events=%+v", all.TaskText, all.OrdersText, all.Events)
+			}
+			f.requireSpies(t)
+		})
+	}
+}
+
+// TestBackgroundPairRelist: the sweep lists a task, and the task changes
+// before the sweep has its lock. The task read under the lock decides alone.
+func TestBackgroundPairRelist(t *testing.T) {
+	perform := func(t *testing.T, f *backgroundPairFixture, id string, commands ...taskops.Command) {
+		t.Helper()
+		for _, command := range commands {
+			command.ProjectStages = true
+			if _, err := taskops.New(f.raw).Perform(f.ctx, id, command); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	toGate := []taskops.Command{{Kind: core.TaskRefreshReview, NextStage: core.StageReview}, {Kind: core.TaskDispatchStart, NextStage: core.StageReview}, {Kind: core.TaskGateMerge, RecoveryStage: core.StageImplement}}
+	for _, tc := range []struct {
+		name   string
+		gate   backgroundPairGate
+		atGate bool
+		change func(*testing.T, *backgroundPairFixture, string)
+		state  core.TaskState
+		fix    bool
+	}{
+		{name: "unchanged", gate: backgroundPairOn, fix: true},
+		{name: "closed", gate: backgroundPairOn, state: core.TaskClosed, change: func(t *testing.T, f *backgroundPairFixture, id string) {
+			perform(t, f, id, taskops.Command{Kind: core.TaskCancel})
+		}},
+		{name: "moved to the merge gate", gate: backgroundPairOn, state: core.TaskAwaiting, change: func(t *testing.T, f *backgroundPairFixture, id string) {
+			perform(t, f, id, toGate...)
+		}},
+		{name: "fix started by a person", gate: backgroundPairOn, state: core.TaskQueued, change: func(t *testing.T, f *backgroundPairFixture, id string) {
+			if readiness, err := f.d.ReadMergeReadiness(f.ctx, core.Task{ID: id}); err != nil || readiness.State != "CONFLICTING" {
+				t.Fatalf("readiness=%+v err=%v", readiness, err)
+			}
+		}},
+		{name: "fix already open", gate: backgroundPairOn, state: core.TaskApproved, change: func(t *testing.T, f *backgroundPairFixture, id string) {
+			f.seedActiveFix(t, id, false)
+		}},
+		{name: "listed at the gate, approved with the gate off", gate: backgroundPairOff, atGate: true, state: core.TaskApproved, change: func(t *testing.T, f *backgroundPairFixture, id string) {
+			perform(t, f, id, taskops.Command{Kind: core.TaskInterventionApproveReview})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newBackgroundPairFixture()
+			task := f.seed(t, "relist", tc.gate)
+			if tc.atGate {
+				perform(t, f, task.ID, toGate...)
+			}
+			f.answer(task.ID, "CONFLICTING", backgroundPairHead)
+			var changed string
+			f.beforeLock = func(id string) {
+				f.beforeLock = nil
+				if tc.change != nil {
+					tc.change(t, f, id)
+				}
+				changed = f.record(t, id)
+				f.take()
+				f.step("changed %s", id)
+			}
+			if tc.fix {
+				f.sweep(t, 1)
+				requireBackgroundPairSteps(t, f.take(), append([]string{"changed relist"}, backgroundPairFixSteps(task.ID)[1:]...)...)
+				f.requireFix(t, task.ID, backgroundPairHead)
+				f.requireSpies(t)
+				return
+			}
+			if _, err := f.d.ReconcileMergeReadiness(f.ctx); err != nil {
+				t.Fatal(err)
+			}
+			requireBackgroundPairSteps(t, f.take(), "changed relist", "lock relist", "read acme/app relist")
+			f.requireUnchanged(t, changed, task.ID)
+			if current, err := f.raw.GetTask(f.ctx, task.ID); err != nil || current.State != tc.state {
+				t.Fatalf("task=%+v err=%v, want %s", current, err, tc.state)
+			}
+			f.requireSpies(t)
 		})
 	}
 }

@@ -67,10 +67,11 @@ func (s *Store) ListTaskApprovalsForTasks(ctx context.Context, taskIDs []string)
 		args = append(args, id)
 	}
 	marks := strings.TrimSuffix(strings.Repeat("?,", len(taskIDs)), ",")
-	rows, err := documentRows(ctx, s.db, `SELECT task_id,payload_json FROM task_risk_approvals WHERE workspace_id=? AND task_id IN (`+marks+`)`, args...)
+	raw, err := documentRows(ctx, s.db, `SELECT task_id,payload_json FROM task_risk_approvals WHERE workspace_id=? AND task_id IN (`+marks+`)`, args...)
 	if err != nil {
 		return nil, err
 	}
+	rows := ssBatchFailureRows(ctx, "ListTaskApprovalsForTasks", "approvals", raw)
 	defer rows.Close()
 	for rows.Next() {
 		var taskID string
@@ -84,10 +85,13 @@ func (s *Store) ListTaskApprovalsForTasks(ctx context.Context, taskIDs []string)
 		}
 		out[taskID] = append(out[taskID], approval)
 	}
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
 	for _, approvals := range out {
 		slices.SortStableFunc(approvals, func(a, b core.TaskApproval) int { return a.CreatedAt.Compare(b.CreatedAt) })
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 func listTaskApprovals(ctx context.Context, db interface {
