@@ -281,7 +281,7 @@ func runCorrectionParity(t *testing.T, x Fixture) {
 	add(first, 14, "work_order.updated", `{}`)
 	add(second, 15, "work_order.recovered", `{}`)
 	add(first, 16, "work_order.released", `{"state":"completed"}`)
-	x.SeedEvents(t, x.Context, 0, events)
+	stored := x.SeedEvents(t, x.Context, 0, events)
 
 	var history []core.Event
 	for _, order := range []core.WorkOrder{first, second} {
@@ -303,6 +303,31 @@ func runCorrectionParity(t *testing.T, x Fixture) {
 	}
 	if !maps.Equal(got, want) {
 		t.Fatalf("stored corrections differ from the full audit:\n got %+v\nwant %+v", got, want)
+	}
+	// The audit computes both sides above, so these faults are written out: an
+	// update's new_state wins over its state, and a wrong JSON type is a fault
+	// with no readable value.
+	for kind, expect := range map[string]store.LifecycleCorrection{
+		"work_order.recovered": {Space: core.WorkOrderLifecycle, Entity: second.JobID, PriorState: string(core.WorkOrderCancelled)},
+		`{"from":7`:            {Space: core.TaskLifecycle, Entity: first.TaskID, PriorState: string(core.TaskRunning)},
+	} {
+		i := slices.IndexFunc(events, func(event core.Event) bool {
+			return event.Kind == kind || strings.HasPrefix(string(event.Payload), kind)
+		})
+		found := 0
+		for record := range got {
+			if record.CorrectedEventID != stored[i].ID {
+				continue
+			}
+			found++
+			expect.CorrectedEventID, expect.Reason = record.CorrectedEventID, record.Reason
+			if record != expect {
+				t.Fatalf("correction of %s=%+v, want %+v", kind, record, expect)
+			}
+		}
+		if found != 1 {
+			t.Fatalf("%s has %d corrections, want 1", kind, found)
+		}
 	}
 }
 
