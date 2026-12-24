@@ -3,8 +3,10 @@ package singlestore
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -221,5 +223,264 @@ func TestMonitorStatusPageBoundedReadsIntegration(t *testing.T) {
 		if row.ID != wantActivity[i] || !row.At.Equal(tiedAt) {
 			t.Fatalf("activity %d id=%d at=%s, want id %d", i, row.ID, row.At, wantActivity[i])
 		}
+	}
+}
+
+// A pending drift amendment on an archived requirement cannot be made through
+// store calls, so this test writes one directly. The retry must refuse it
+// before it reads any version, and must reuse it once the requirement is
+// restored.
+func TestSingleStoreArchivedDriftPendingRetryIntegration(t *testing.T) {
+	st := integrationStore(t)
+	workspace := "archived-drift-" + strings.ToLower(core.NewTaskID())
+	ctx := store.WithActor(store.WithWorkspace(t.Context(), workspace), store.Actor{ID: "operator", Role: core.ActorHuman})
+	if _, err := st.BootstrapWorkspaceConfig(ctx, &config.Config{Workspace: workspace, Repos: []config.Repo{{Name: "repo", URL: "https://example.test/repo", Base: "main"}}}); err != nil {
+		t.Fatal(err)
+	}
+	requirement, _, err := st.CreateRequirement(ctx, core.Requirement{ID: "req-" + core.NewTaskID(), Title: "Archived runtime intent"}, core.RequirementVersion{
+		Content: "# Runtime behavior remains aligned.", Statements: []core.RequirementStatement{{ID: "REQ-1", Statement: "Outside changes require reconciliation."}},
+		Origin: core.RequirementOriginChat, OriginSessionID: "session-runtime",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = st.ConfirmRequirementVersion(ctx, requirement.ID, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err = st.ArchiveRequirement(ctx, requirement.ID, "operator", nil); err != nil {
+		t.Fatal(err)
+	}
+	taskID := core.NewTaskID()
+	task := core.Task{ID: taskID, Workspace: workspace, Repo: "repo", BaseBranch: "main", Branch: "conveyor/task-" + taskID, Title: "Drift task", State: core.TaskQueued, NextStage: core.StageTriage, CreatedAt: time.Now().UTC()}
+	if err = st.CreateTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	drift := monitor.Drift{ID: "drift-" + core.NewTaskID(), WorkspaceID: workspace, Repository: "repo", Kind: monitor.DirectPush,
+		SourceURL: "https://example.test/commit/archived", CommitSHA: "archived", RequirementID: requirement.ID, TaskID: task.ID,
+		DetectedAt: time.Now().UTC().Truncate(time.Microsecond)}
+	if _, fresh, recordErr := st.RecordDrift(ctx, drift); recordErr != nil || !fresh {
+		t.Fatalf("fresh=%t err=%v", fresh, recordErr)
+	}
+	type archivedDriftAmendmentState struct {
+		drift, requirement            string
+		versions                      []string
+		link, outcome                 string
+		open                          bool
+		requirementKinds, taskKinds   map[string]int
+		requirementEvents, taskEvents int
+	}
+	encode := func(value any) string {
+		t.Helper()
+		encoded, encodeErr := json.Marshal(value)
+		if encodeErr != nil {
+			t.Fatal(encodeErr)
+		}
+		return string(encoded)
+	}
+	encodeDrift := func(d monitor.Drift) string {
+		t.Helper()
+		d.DetectedAt, d.ResolvedAt = d.DetectedAt.UTC(), d.ResolvedAt.UTC()
+		return encode(d)
+	}
+	// Records are kept as JSON text with UTC times, so they compare by instant.
+	observe := func() archivedDriftAmendmentState {
+		t.Helper()
+		// RecordDrift on an existing identity reports the stored record.
+		stored, fresh, readErr := st.RecordDrift(ctx, drift)
+		if readErr != nil || fresh {
+			t.Fatalf("read drift fresh=%t err=%v", fresh, readErr)
+		}
+		state := archivedDriftAmendmentState{drift: encodeDrift(stored), link: stored.RequirementID, outcome: stored.Outcome,
+			requirementKinds: map[string]int{}, taskKinds: map[string]int{}}
+		unresolved, readErr := st.ListUnresolvedDrift(ctx)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		state.open = slices.ContainsFunc(unresolved, func(d monitor.Drift) bool { return d.ID == drift.ID })
+		document, readErr := st.GetRequirement(ctx, requirement.ID)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		document.ArchivedAt, document.CreatedAt, document.UpdatedAt = document.ArchivedAt.UTC(), document.CreatedAt.UTC(), document.UpdatedAt.UTC()
+		state.requirement = encode(document)
+		versions, readErr := st.ListRequirementVersions(ctx, requirement.ID)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		for _, version := range versions {
+			version.ConfirmedAt, version.RetiredAt, version.CreatedAt = version.ConfirmedAt.UTC(), version.RetiredAt.UTC(), version.CreatedAt.UTC()
+			state.versions = append(state.versions, encode(version))
+		}
+		requirementEvents, readErr := st.ListRequirementEvents(ctx, requirement.ID)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		for _, event := range requirementEvents {
+			state.requirementKinds[event.Kind]++
+		}
+		taskEvents, readErr := st.ListEvents(ctx, task.ID)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		for _, event := range taskEvents {
+			state.taskKinds[event.Kind]++
+		}
+		state.requirementEvents, state.taskEvents = len(requirementEvents), len(taskEvents)
+		return state
+	}
+	assertUnchanged := func(want, got archivedDriftAmendmentState) {
+		t.Helper()
+		if got.drift != want.drift || got.open != want.open {
+			t.Fatalf("persisted drift changed: open=%t %s, want open=%t %s", got.open, got.drift, want.open, want.drift)
+		}
+		if got.requirement != want.requirement {
+			t.Fatalf("requirement changed: %s, want %s", got.requirement, want.requirement)
+		}
+		if !slices.Equal(got.versions, want.versions) {
+			t.Fatalf("requirement versions changed: %s, want %s", got.versions, want.versions)
+		}
+		if got.requirementEvents != want.requirementEvents || got.taskEvents != want.taskEvents {
+			t.Fatalf("events changed: requirement %v task %v, want requirement %v task %v", got.requirementKinds, got.taskKinds, want.requirementKinds, want.taskKinds)
+		}
+	}
+	type pendingVersion struct {
+		workspace, requirement, content, origin, session, drift string
+		version                                                 int
+		confirmed, retired                                      bool
+		statements                                              string
+		createdAt                                               int64
+	}
+	// Database engines format JSON differently, so statements compare decoded
+	// and encoded again.
+	canonical := func(raw []byte) string {
+		t.Helper()
+		var statements []core.RequirementStatement
+		if decodeErr := json.Unmarshal(raw, &statements); decodeErr != nil {
+			t.Fatal(decodeErr)
+		}
+		return encode(statements)
+	}
+	readPending := func() pendingVersion {
+		t.Helper()
+		var pending pendingVersion
+		var statements []byte
+		var createdAt time.Time
+		if readErr := st.db.QueryRowContext(ctx, "SELECT workspace_id,requirement_id,version,content,statements_json,origin,origin_session_id,origin_drift_id,confirmed,retired,created_at FROM requirement_versions WHERE workspace_id=? AND requirement_id=? AND version=2", workspace, requirement.ID).
+			Scan(&pending.workspace, &pending.requirement, &pending.version, &pending.content, &statements, &pending.origin, &pending.session, &pending.drift, &pending.confirmed, &pending.retired, &createdAt); readErr != nil {
+			t.Fatal(readErr)
+		}
+		pending.statements, pending.createdAt = canonical(statements), createdAt.UnixMicro()
+		return pending
+	}
+
+	current, err := st.GetRequirementVersion(ctx, requirement.ID, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proposal, err := store.DriftAmendmentVersion(drift, current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seeded := pendingVersion{workspace: workspace, requirement: requirement.ID, version: 2, content: proposal.Content,
+		origin: "drift_amendment", drift: drift.ID, statements: encode(proposal.Statements)}
+	seededAt := time.Now().UTC().Truncate(time.Microsecond)
+	seeded.createdAt = seededAt.UnixMicro()
+	inserted, err := st.db.ExecContext(ctx, "INSERT INTO requirement_versions (workspace_id,requirement_id,version,content,statements_json,origin,origin_session_id,origin_drift_id,confirmed,retired,created_at) VALUES (?,?,2,?,?,'drift_amendment','',?,false,false,?)",
+		workspace, requirement.ID, seeded.content, seeded.statements, drift.ID, seededAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rows, rowsErr := inserted.RowsAffected(); rowsErr != nil || rows != 1 {
+		t.Fatalf("seeded %d pending versions err=%v, want 1", rows, rowsErr)
+	}
+	if pending := readPending(); pending != seeded {
+		t.Fatalf("seeded pending version=%+v, want %+v", pending, seeded)
+	}
+
+	recorder := &selectedBytesRecorder{}
+	connector, err := mysql.NewConnector(sharedDatabase.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := sql.OpenDB(recordingConnector{Connector: connector, recorder: recorder})
+	t.Cleanup(func() { _ = db.Close() })
+	recorded := &Store{db: db, log: s2log.New(db)}
+	resolve := func() (monitor.Drift, []string, error) {
+		recorder.start()
+		resolved, resolveErr := recorded.ResolveDrift(ctx, drift.ID, "requirements_amended", "")
+		queries, _ := recorder.stop()
+		return resolved, queries, resolveErr
+	}
+
+	// The trace names the reads in the order the store issued them. Only the
+	// order shows that the refusal waited for the locked drift read and came
+	// before any version read: the result alone would be the same.
+	trace := func(queries []string) []string {
+		t.Helper()
+		var steps []string
+		for _, query := range queries {
+			query = strings.Join(strings.Fields(query), " ")
+			locked := strings.HasSuffix(query, "FOR UPDATE")
+			switch {
+			case !strings.HasPrefix(query, "SELECT "):
+			case strings.Contains(query, " FROM repository_drift ") && locked:
+				steps = append(steps, "locked drift")
+			case strings.Contains(query, " FROM repository_drift "):
+				steps = append(steps, "drift")
+			case strings.Contains(query, " FROM requirement_versions ") && strings.Contains(query, "origin_drift_id=") &&
+				strings.Contains(query, "origin=") && strings.Contains(query, "NOT confirmed AND NOT retired"):
+				steps = append(steps, "pending version")
+			case strings.Contains(query, " FROM requirement_versions "):
+				steps = append(steps, "version")
+			case strings.Contains(query, " FROM requirements ") && locked && strings.Contains(query, "archived_at IS NOT NULL AS archived"):
+				steps = append(steps, "locked requirement with archive flag")
+			case strings.Contains(query, " FROM requirements "):
+				steps = append(steps, "requirement")
+			}
+		}
+		return steps
+	}
+
+	before := observe()
+	if !before.open || before.link != requirement.ID || before.outcome != "" || len(before.versions) != 2 ||
+		before.requirementKinds["requirement.version_proposed"] != 1 || before.requirementKinds["requirement.archived"] != 1 ||
+		before.taskKinds["task.created"] != 1 {
+		t.Fatalf("seeded fixture=%+v", before)
+	}
+	got, queries, err := resolve()
+	var refused *store.RequirementArchivedError
+	if !errors.As(err, &refused) || refused.RequirementID != requirement.ID {
+		t.Fatalf("archived retry drift=%+v err=%v, want requirement %s refused as archived", got, err, requirement.ID)
+	}
+	if !reflect.DeepEqual(got, monitor.Drift{}) {
+		t.Fatalf("refused retry returned drift %+v", got)
+	}
+	if steps, want := trace(queries), []string{"drift", "locked requirement with archive flag", "locked drift"}; !slices.Equal(steps, want) {
+		t.Fatalf("refused retry reads=%q, want %q", steps, want)
+	}
+	assertUnchanged(before, observe())
+
+	// Restoring the same requirement makes the same pending version reachable,
+	// so the refusal above came from the archive and not from the seed.
+	if err = st.RestoreRequirement(ctx, requirement.ID, "operator"); err != nil {
+		t.Fatal(err)
+	}
+	if pending := readPending(); pending != seeded {
+		t.Fatalf("pending version after restore=%+v, want %+v", pending, seeded)
+	}
+	restored := observe()
+	if restored.requirement == before.requirement || restored.requirementEvents <= before.requirementEvents {
+		t.Fatalf("restore was not observed: %+v", restored)
+	}
+	got, queries, err = resolve()
+	if err != nil || encodeDrift(got) != restored.drift {
+		t.Fatalf("restored retry drift=%+v err=%v, want %s", got, err, restored.drift)
+	}
+	if steps, want := trace(queries), []string{"drift", "locked requirement with archive flag", "locked drift", "pending version", "requirement"}; !slices.Equal(steps, want) {
+		t.Fatalf("restored retry reads=%q, want %q", steps, want)
+	}
+	assertUnchanged(restored, observe())
+	if pending := readPending(); pending != seeded {
+		t.Fatalf("pending version after retry=%+v, want %+v", pending, seeded)
 	}
 }

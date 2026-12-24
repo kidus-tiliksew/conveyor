@@ -1,4 +1,4 @@
-package github
+package github_test
 
 import (
 	"encoding/base64"
@@ -12,6 +12,8 @@ import (
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/riskpolicy"
+	"github.com/kidus-tiliksew/conveyor/internal/store"
+	"github.com/kidus-tiliksew/conveyor/internal/trigger/github"
 )
 
 // TestDiscoverRiskDeclaration reads .conveyor/risk.yaml at the named base
@@ -19,7 +21,7 @@ import (
 // returned as read for internal/riskpolicy to parse (req-risk-based-review
 // AC-3.2, AC-3.4, AC-3.5; component-risk-review invariants 6 and 15).
 func TestDiscoverRiskDeclaration(t *testing.T) {
-	_, private := appTestKey(t)
+	_, private := github.SecretScopeTestKey(t)
 	sha, treeSHA, dirSHA, blobSHA := strings.Repeat("a", 40), strings.Repeat("b", 40), strings.Repeat("c", 40), strings.Repeat("d", 40)
 	declaration := "schema_version: 1\nrules:\n  - paths: [\"internal/billing/**\"]\n    min_tier: high\n    description: billing\n"
 	for _, tc := range []struct {
@@ -94,7 +96,7 @@ func TestDiscoverRiskDeclaration(t *testing.T) {
 			if tc.mode == "bad-revision" {
 				revision = "main"
 			}
-			got := NewAppClient(server.Client(), server.URL).DiscoverRiskDeclaration(t.Context(), app, "demo", "org/repo", revision)
+			got := github.NewAppClient(server.Client(), server.URL).DiscoverRiskDeclaration(store.WithWorkspace(t.Context(), "demo"), app, "demo", "org/repo", revision)
 			if got.State != tc.want || !strings.Contains(got.Reason, tc.reason) {
 				t.Fatalf("discovery=%+v want state %s reason %q", got, tc.want, tc.reason)
 			}

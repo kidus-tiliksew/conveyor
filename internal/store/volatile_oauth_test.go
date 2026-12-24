@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -103,4 +104,46 @@ func OAuthStoredRowsForTest(_ context.Context, t *testing.T, st Backend) []OAuth
 	}
 	sort.Slice(rows, func(i, j int) bool { return rows[i].Table+rows[i].ID < rows[j].Table+rows[j].ID })
 	return rows
+}
+
+// TestOAuthGrantAuditBlankOwner proves that a grant without an owner records
+// nothing. "user:" alone is a complete actor by shape, so only the grant's own
+// owner check stops an event that names nobody. The complete caller shows
+// that no append falls back to the context.
+func TestOAuthGrantAuditBlankOwner(t *testing.T) {
+	st := NewVolatileBackend()
+	t.Cleanup(st.Close)
+	m := st.(*volatileMemory)
+	caller := Actor{ID: UserActorID("usr_caller"), Role: core.ActorUser}
+	reached := 0
+	ctx := WithIdentityTestHook(WithActor(t.Context(), caller), func(stage string) error {
+		if stage == IdentityHookOAuthAudit {
+			reached++
+		}
+		return nil
+	})
+	appendFor := func(userID string) error {
+		grant := core.OAuthGrant{ID: "ogr_blank", UserID: userID, ClientID: "ocl_blank", ClientName: "Blank Client"}
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return m.appendOAuthEventLocked(ctx, OAuthGrantAuditActor(grant), OAuthEventGrantRevoked, grant, time.Now().UTC())
+	}
+	for _, userID := range []string{"", "  "} {
+		if actor := OAuthGrantAuditActor(core.OAuthGrant{UserID: userID}); actor != (Actor{}) {
+			t.Fatalf("owner %q gives the actor %+v, want an empty one", userID, actor)
+		}
+		if err := appendFor(userID); !errors.Is(err, ErrMissingActor) {
+			t.Fatalf("append for owner %q err=%v, want %v", userID, err, ErrMissingActor)
+		}
+	}
+	if events := OAuthDeploymentEventsForTest(t, st); len(events) != 0 || reached != 0 {
+		t.Fatalf("a grant without an owner left events=%+v and reached the append %d times", events, reached)
+	}
+	if err := appendFor("usr_owner"); err != nil {
+		t.Fatal(err)
+	}
+	events := OAuthDeploymentEventsForTest(t, st)
+	if len(events) != 1 || reached != 1 || events[0].ActorID != UserActorID("usr_owner") || events[0].ActorRole != core.ActorUser {
+		t.Fatalf("events=%+v after %d appends, want one that names the owner", events, reached)
+	}
 }

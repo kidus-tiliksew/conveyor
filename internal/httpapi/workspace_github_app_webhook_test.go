@@ -101,7 +101,7 @@ func TestWorkspaceGitHubWebhookSettings(t *testing.T) {
 	if len(first.Secret) != 64 || first.ReceiverURL != before.Webhook.ReceiverURL || len(first.Events) != 7 {
 		t.Fatalf("created secret response=%+v", first)
 	}
-	stored, err := st.GetWorkspaceGitHubWebhookSecretForUse(t.Context(), "alpha")
+	stored, err := st.GetWorkspaceGitHubWebhookSecretForUse(store.WithWorkspace(t.Context(), "alpha"), "alpha")
 	if err != nil || stored != first.Secret {
 		t.Fatalf("stored secret differs: err=%v", err)
 	}

@@ -99,7 +99,10 @@ func (m *volatileMemory) GetWorkspaceGitHubAppStatus(_ context.Context, id strin
 	}
 	return result, nil
 }
-func (m *volatileMemory) GetWorkspaceGitHubAppForUse(_ context.Context, id string) (core.WorkspaceGitHubAppCredential, error) {
+func (m *volatileMemory) GetWorkspaceGitHubAppForUse(ctx context.Context, id string) (core.WorkspaceGitHubAppCredential, error) {
+	if err := CheckSecretReaderWorkspace(ctx, id, ErrNotFound); err != nil {
+		return core.WorkspaceGitHubAppCredential{}, err
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	r, ok := m.workspaceGitHubApps[id]
@@ -162,7 +165,10 @@ func (m *volatileMemory) SetWorkspaceGitHubWebhookSecret(ctx context.Context, id
 	return at, nil
 }
 
-func (m *volatileMemory) GetWorkspaceGitHubWebhookSecretForUse(_ context.Context, id string) (string, error) {
+func (m *volatileMemory) GetWorkspaceGitHubWebhookSecretForUse(ctx context.Context, id string) (string, error) {
+	if err := CheckSecretReaderWorkspace(ctx, id, ErrNotFound); err != nil {
+		return "", err
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	r, ok := m.workspaceGitHubApps[id]
