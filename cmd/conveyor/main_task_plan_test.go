@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -238,18 +239,32 @@ func TestTaskPlanCommandsRefuseInvalidInputAndSurfaceRefusals(t *testing.T) {
 			}
 		})
 	}
-	for name, args := range map[string][]string{
-		"plan-state without reason":  {"task", "plan-state", "task-1", "needed"},
-		"attach-plan without reason": {"task", "attach-plan", "task-1", "--plan-file", planPath},
+	for name, tc := range map[string]struct {
+		args []string
+		path string
+	}{
+		"plan-state":  {[]string{"task", "plan-state", "task-1", "needed"}, "/v1/tasks/task-1/policy"},
+		"attach-plan": {[]string{"task", "attach-plan", "task-1", "--plan-file", planPath}, "/v1/tasks/task-1/plan"},
+		// Standard input is not read before the reason is checked.
+		"attach-plan from stdin": {[]string{"task", "attach-plan", "task-1", "--plan-file", "-"}, "/v1/tasks/task-1/plan"},
 	} {
-		t.Run(name, func(t *testing.T) {
+		t.Run(name+" reason", func(t *testing.T) {
 			capture := planCaptureServer(t, http.StatusOK, map[string]string{"request_id": "x"})
-			if _, err := runTaskRoot(t, "", args...); err != nil {
-				t.Fatalf("omitted reason failed: %v", err)
+			for _, reason := range [][]string{nil, {"--reason", ""}, {"--reason", " \t "}, {"-r", " "}} {
+				_, err := runTaskRoot(t, "", slices.Concat(tc.args, reason)...)
+				if requests := capture.all(); len(requests) != 0 {
+					t.Fatalf("%v sent %+v, want no request", reason, requests)
+				}
+				if err == nil || err.Error() != "--reason is required" {
+					t.Fatalf("%v answered %v, want --reason is required", reason, err)
+				}
+			}
+			if _, err := runTaskRoot(t, cliPlan, slices.Concat(tc.args, []string{"-r", "a reason"})...); err != nil {
+				t.Fatal(err)
 			}
 			requests := capture.all()
-			if len(requests) != 1 || requests[0].Body["reason"] != "" {
-				t.Fatalf("requests = %+v", requests)
+			if len(requests) != 1 || requests[0].Path != tc.path || requests[0].Body["reason"] != "a reason" {
+				t.Fatalf("requests = %+v, want one with the reason", requests)
 			}
 		})
 	}
@@ -267,6 +282,28 @@ func TestTaskPlanCommandsRefuseInvalidInputAndSurfaceRefusals(t *testing.T) {
 				t.Fatalf("requests = %+v", requests)
 			}
 		})
+	}
+}
+
+// TestPlanActAtomicReasonHelp reads the help of both commands, which must show
+// the reason as required.
+func TestPlanActAtomicReasonHelp(t *testing.T) {
+	for command, usage := range map[string]string{
+		"plan-state":  "plan-state <task-id> needed|not-required --reason <text>",
+		"attach-plan": "attach-plan <task-id> --plan-file <path|-> --reason <text> [--plan-base <commit>]",
+	} {
+		output, err := runTaskRoot(t, "", "task", command, "--help")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(output, "[--reason") {
+			t.Fatalf("the help of %s shows --reason as optional:\n%s", command, output)
+		}
+		for _, text := range []string{usage, "your reason, which is required", "(required)"} {
+			if !strings.Contains(output, text) {
+				t.Fatalf("the help of %s lacks %q:\n%s", command, text, output)
+			}
+		}
 	}
 }
 

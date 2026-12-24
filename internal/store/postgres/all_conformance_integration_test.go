@@ -639,6 +639,12 @@ func TestPostgresConformanceIntegration(t *testing.T) {
 				closeFeedbackReport(t, ctx, st, reportID, at)
 			}, SeedFeedbackReportLink: func(t *testing.T, ctx context.Context, link store.FeedbackReportLink) {
 				seedFeedbackReportLink(t, ctx, st, link)
+			}, PlanActAtomicFault: func(t *testing.T, ctx context.Context, request storetest.PlanActAtomicFaultRequest) storetest.PlanActAtomicFault {
+				return planActAtomicFault(t, ctx, st, workspace, request)
+			}, PlanActAtomicRows: func(t *testing.T, ctx context.Context, taskID string) []storetest.PlanActAtomicRow {
+				return planActAtomicRows(t, ctx, st, workspace, taskID)
+			}, SeedPlanActAtomicReplay: func(t *testing.T, ctx context.Context, replay storetest.PlanActAtomicReplay) {
+				seedPlanActAtomicReplay(t, ctx, st, workspace, replay)
 			}, LineageHTTP: func(*testing.T) http.Handler {
 				// The shared-token operator fixture (component-lineage).
 				server := httpapi.NewServer(st)
