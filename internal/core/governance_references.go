@@ -239,6 +239,149 @@ func GovernanceEventReferences(snapshot GovernanceSnapshot) GovernanceReferences
 	return GovernanceReferences{Designs: designs, Decisions: decisions}
 }
 
+// ClaimDecisionReadNote tells an MCP session how to read a decision that a
+// list leaves out. The claim response and the instructions share the text, so
+// the two cannot give different advice.
+const ClaimDecisionReadNote = "Use list_decisions to find decisions. Use get_decision with an ID for the full record. Pass include_history: true for a superseded decision. A Companion connection cannot call either tool."
+
+// UnlistedDecisionNote is the note of a renewal, an acknowledgement, or a
+// refresh, which list no decision.
+const UnlistedDecisionNote = "The claim response and get_work_order instructions list cited decisions. " + ClaimDecisionReadNote
+
+// UnsavedDecisionNote replaces both notes for a claim that an older server
+// made. That claim saved no list, which differs from a saved empty list.
+const UnsavedDecisionNote = ClaimDecisionReadNote + " This claim predates saved lists."
+
+// QueuedDecisionNote is the note of a preview of an order that nobody has
+// claimed. Only a claim selects decisions.
+const QueuedDecisionNote = ClaimDecisionReadNote + " No claim has saved a list for this order yet."
+
+// InProcessDecisionNote is the note of a model call that has no tools.
+const InProcessDecisionNote = "This call cannot read other decisions."
+
+// SelectClaimDecisionIDs returns the decisions that one claim lists: those
+// that the task body, the approved plan, or a listed attached or
+// diff-covering design names as a whole ID. A design that only governs the
+// repository does not count, because every task of the repository lists it. An
+// ID outside the snapshot's authority is left out. The order is the order the
+// instructions print: confirmed decisions, then superseded ones, each in the
+// order of the full list. The result is never nil, so a claim that cites
+// nothing differs from a claim that saved no list.
+func SelectClaimDecisionIDs(snapshot GovernanceSnapshot, designs []GovernanceDesignReference, body, plan string) []string {
+	cited := map[string]bool{}
+	cite := func(text string) {
+		for _, id := range DecisionTokens(text) {
+			cited[id] = true
+		}
+	}
+	cite(body)
+	cite(plan)
+	type version struct {
+		id      string
+		version int
+	}
+	counted := map[version]bool{}
+	for _, design := range designs {
+		if design.Group == GovernanceDesignAttached || design.Group == GovernanceDesignDiffScoped {
+			counted[version{design.ID, design.Version}] = true
+		}
+	}
+	for _, design := range snapshot.Designs {
+		if counted[version{design.ID, design.Version}] {
+			cite(design.Content)
+		}
+	}
+	selected := []string{}
+	for _, status := range []DecisionStatus{DecisionConfirmed, DecisionSuperseded} {
+		for _, decision := range sortedGovernanceDecisions(snapshot.Decisions) {
+			if decision.Status == status && cited[decision.ID] {
+				selected = append(selected, decision.ID)
+			}
+		}
+	}
+	return selected
+}
+
+// GovernanceView is what one response or one set of instructions shows of an
+// order's authority. It is built for delivery only. The pinned snapshot keeps
+// every decision, and verdicts are checked against that snapshot. Its count
+// and its note are always present, so a reader can tell a short list from a
+// complete one.
+type GovernanceView struct {
+	GovernanceReferences
+	OmittedDecisionCount int    `json:"omitted_decision_count"`
+	DecisionListNote     string `json:"decision_list_note"`
+	hasDecisions         bool
+	selected             bool
+}
+
+// HasDecisions reports whether the authority behind the view holds a confirmed
+// or superseded decision, listed or not.
+func (v GovernanceView) HasDecisions() bool { return v.hasDecisions }
+
+// Selected reports whether the view shows a saved selection. An empty selection
+// means that nothing is cited. A view without a selection cannot say that.
+func (v GovernanceView) Selected() bool { return v.selected }
+
+// CitedDecisionView lists the selected decisions of the full references in the
+// selection's order and counts the confirmed ones that it leaves out.
+func CitedDecisionView(references GovernanceReferences, selected []string, note string) GovernanceView {
+	byID := make(map[string]GovernanceDecisionReference, len(references.Decisions))
+	omitted := 0
+	for _, decision := range references.Decisions {
+		byID[decision.ID] = decision
+		if decision.Status == DecisionConfirmed {
+			omitted++
+		}
+	}
+	view := GovernanceView{GovernanceReferences: references, DecisionListNote: note, hasDecisions: len(references.Decisions) > 0, selected: true}
+	view.Decisions = make([]GovernanceDecisionReference, 0, len(selected))
+	// The saved order is kept inside each status. A decision that was
+	// superseded after the claim moves behind the confirmed ones, because it
+	// is no longer active authority.
+	for _, confirmed := range []bool{true, false} {
+		for _, id := range selected {
+			decision, ok := byID[id]
+			if !ok || (decision.Status == DecisionConfirmed) != confirmed {
+				continue
+			}
+			view.Decisions = append(view.Decisions, decision)
+			if confirmed {
+				omitted--
+			}
+		}
+	}
+	view.OmittedDecisionCount = omitted
+	return view
+}
+
+// FullDecisionView lists every decision of the references.
+func FullDecisionView(references GovernanceReferences, note string) GovernanceView {
+	ids := make([]string, 0, len(references.Decisions))
+	for _, decision := range references.Decisions {
+		ids = append(ids, decision.ID)
+	}
+	return CitedDecisionView(references, ids, note)
+}
+
+// UnlistedDecisionView lists no decision and counts every confirmed one.
+// Decisions is an empty list and not nil, so its JSON is [] and never null.
+func UnlistedDecisionView(references GovernanceReferences, confirmed int, hasDecisions bool, note string) GovernanceView {
+	references.Decisions = []GovernanceDecisionReference{}
+	return GovernanceView{GovernanceReferences: references, OmittedDecisionCount: confirmed, DecisionListNote: note, hasDecisions: hasDecisions}
+}
+
+// ConfirmedDecisionCount counts the confirmed decisions of the references.
+func (r GovernanceReferences) ConfirmedDecisionCount() int {
+	count := 0
+	for _, decision := range r.Decisions {
+		if decision.Status == DecisionConfirmed {
+			count++
+		}
+	}
+	return count
+}
+
 func sortedGovernanceDecisions(decisions []Decision) []Decision {
 	sorted := append([]Decision(nil), decisions...)
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i].ID < sorted[j].ID })

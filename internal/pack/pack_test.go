@@ -277,7 +277,8 @@ func TestGovernanceContractDirectsReadsThroughTheLiveClaim(t *testing.T) {
 	references := core.ProjectGovernanceReferences(governanceContractFixture(), "conveyor", core.GovernanceDesignProvenance{}, nil)
 	for _, stage := range []core.Stage{core.StageImplement, core.StageReview} {
 		contract := RenderGovernanceContract(stage, references, GovernanceDeliveryMCP)
-		for _, required := range []string{"`search_documents`", "`get_document`", "`outline: true`", "`section_id`", "`next_byte_offset`", "`version`", "`work_order_id`", "`session_id`", "refuses an agent credential"} {
+		for _, required := range []string{"`search_documents`", "`get_document`", "`outline: true`", "`section_id`", "`next_byte_offset`", "`version`", "`work_order_id`", "`session_id`", "- DEC-1: Statement one spans lines.",
+			"Use list_decisions to find decisions.", "Use get_decision with an ID for the full record.", "Pass include_history: true for a superseded decision.", "A Companion connection cannot call either tool."} {
 			if !strings.Contains(contract, required) {
 				t.Fatalf("%s contract missing %q: %s", stage, required, contract)
 			}
@@ -290,13 +291,90 @@ func TestGovernanceContractDirectsReadsThroughTheLiveClaim(t *testing.T) {
 	}
 	// An in-process call has no tools, so it is not told to use them.
 	inProcess := RenderGovernanceContract(core.StageReview, references, GovernanceDeliveryInProcess)
-	for _, forbidden := range []string{"search_documents", "get_document", "get_decision", "BODY-OF-"} {
+	if !strings.Contains(inProcess, "Confirmed decisions left out of this list: 0. This call cannot read other decisions.") {
+		t.Fatalf("in-process contract does not state its count and limit: %s", inProcess)
+	}
+	for _, forbidden := range []string{"search_documents", "get_document", "get_decision", "list_decisions", "BODY-OF-"} {
 		if strings.Contains(inProcess, forbidden) {
 			t.Fatalf("in-process contract carries %q: %s", forbidden, inProcess)
 		}
 	}
 	if !strings.Contains(inProcess, "no document read tools") || !strings.Contains(inProcess, "design-a v3") {
 		t.Fatalf("in-process contract lost its list or its limit: %s", inProcess)
+	}
+}
+
+// TestCitedDecisionRendering covers the decision section of a view that chose
+// its decisions: the lines and their order, the count, the note, and the three
+// texts for a list with no line.
+func TestCitedDecisionRendering(t *testing.T) {
+	t.Parallel()
+	decisions := []core.Decision{
+		{ID: "DEC-1", Status: core.DecisionConfirmed, Statement: "First\nrule."},
+		{ID: "DEC-2", Status: core.DecisionSuperseded, SupersededBy: "DEC-3", Statement: "SUPERSEDED-STATEMENT"},
+		{ID: "DEC-3", Status: core.DecisionConfirmed, Statement: "Third rule."},
+		{ID: "DEC-4", Status: core.DecisionConfirmed, Statement: "UNCITED-STATEMENT"},
+	}
+	project := func(decisions ...core.Decision) core.GovernanceReferences {
+		return core.ProjectGovernanceReferences(core.GovernanceSnapshot{Decisions: decisions}, "conveyor", core.GovernanceDesignProvenance{}, nil)
+	}
+	section := func(stage core.Stage, view core.GovernanceView, delivery GovernanceDelivery) string {
+		t.Helper()
+		contract := RenderGovernanceView(stage, view, delivery)
+		start := strings.Index(contract, "# Pinned decision authority\n")
+		if start < 0 {
+			t.Fatalf("contract has no decision section: %s", contract)
+		}
+		rest := contract[start:]
+		if end := strings.Index(rest[1:], "\n# "); end >= 0 {
+			rest = rest[:end+1]
+		}
+		return rest
+	}
+	const none, noneSaved, noneExist = "cite none of them", "no saved list of cited decisions", "No confirmed or superseded decisions existed"
+	for _, tc := range []struct {
+		name     string
+		view     core.GovernanceView
+		delivery GovernanceDelivery
+		want     []string
+		forbid   []string
+	}{
+		{"cited", core.CitedDecisionView(project(decisions...), []string{"DEC-1", "DEC-3", "DEC-2"}, core.ClaimDecisionReadNote), GovernanceDeliveryMCP,
+			[]string{"- DEC-1: First rule.\n- DEC-3: Third rule.\n", "\nNot active authority: DEC-2 [superseded by DEC-3]\n", "\nConfirmed decisions left out of this list: 1. " + core.ClaimDecisionReadNote + "\n"},
+			[]string{"UNCITED-STATEMENT", "SUPERSEDED-STATEMENT", "DEC-4", "- DEC-2", none, noneSaved, noneExist}},
+		{"cited in process", core.CitedDecisionView(project(decisions...), []string{"DEC-3"}, core.InProcessDecisionNote), GovernanceDeliveryInProcess,
+			[]string{"- DEC-3: Third rule.\n", "\nConfirmed decisions left out of this list: 2. This call cannot read other decisions.\n"},
+			[]string{"DEC-1", "DEC-2", "DEC-4", "get_decision", "list_decisions", none, noneSaved, noneExist}},
+		{"none cited", core.CitedDecisionView(project(decisions...), []string{}, core.ClaimDecisionReadNote), GovernanceDeliveryMCP,
+			[]string{none, "\nConfirmed decisions left out of this list: 3. " + core.ClaimDecisionReadNote + "\n"},
+			[]string{"DEC-", noneSaved, noneExist}},
+		{"none cited of superseded only", core.CitedDecisionView(project(decisions[1]), []string{}, core.ClaimDecisionReadNote), GovernanceDeliveryMCP,
+			[]string{none, "\nConfirmed decisions left out of this list: 0. " + core.ClaimDecisionReadNote + "\n"},
+			[]string{"DEC-", noneSaved, noneExist}},
+		{"no saved list", core.UnlistedDecisionView(project(decisions...), 3, true, core.UnsavedDecisionNote), GovernanceDeliveryMCP,
+			[]string{noneSaved, "\nConfirmed decisions left out of this list: 3. " + core.ClaimDecisionReadNote + " This claim predates saved lists.\n"},
+			[]string{"DEC-", none, noneExist}},
+		{"no decision in authority", core.CitedDecisionView(project(), []string{}, core.ClaimDecisionReadNote), GovernanceDeliveryMCP,
+			[]string{noneExist, "\nConfirmed decisions left out of this list: 0. " + core.ClaimDecisionReadNote + "\n"},
+			[]string{"DEC-", none, noneSaved}},
+	} {
+		got := section(core.StageReview, tc.view, tc.delivery)
+		last := -1
+		for _, want := range tc.want {
+			index := strings.Index(got, want)
+			if index <= last {
+				t.Fatalf("%s: %q at %d after %d in %s", tc.name, want, index, last, got)
+			}
+			last = index
+		}
+		for _, forbidden := range tc.forbid {
+			if strings.Contains(got, forbidden) {
+				t.Fatalf("%s: section carries %q: %s", tc.name, forbidden, got)
+			}
+		}
+	}
+	if got := section(core.StageImplement, core.CitedDecisionView(project(), nil, core.ClaimDecisionReadNote), GovernanceDeliveryMCP); strings.Contains(got, noneExist) || !strings.Contains(got, "holds no confirmed or superseded decision") {
+		t.Fatalf("implement section without authority: %s", got)
 	}
 }
 
