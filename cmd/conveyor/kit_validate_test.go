@@ -271,6 +271,29 @@ func TestKitValidateIsolatedEntries(t *testing.T) {
 			}
 		})
 	}
+	for _, shape := range kitisolation.ValidShapes() {
+		t.Run("valid/"+shape.Name, func(t *testing.T) {
+			root, _ := kitCLIRepo(t)
+			isolationCommit(t, root, shape.Commit(kitisolation.Script), true)
+			r, err := runKitCLI(t, root, "--pin", pin)
+			if err != nil || len(r.Kits) != 3 || r.Kits[1].Eligibility != "eligible" {
+				t.Fatalf("valid kit refused: %+v %v", r, err)
+			}
+			siblings(t, r)
+		})
+	}
+	for _, shape := range kitisolation.RefusedOutputs() {
+		t.Run("refused/"+shape.Name, func(t *testing.T) {
+			root, _ := kitCLIRepo(t)
+			isolationCommit(t, root, shape.Commit(kitisolation.Script), true)
+			// The checkout itself refuses this path, in its own words.
+			r, err := runKitCLI(t, root, "--pin", pin)
+			if !errors.Is(err, errKitInvalidEntries) || len(r.Kits) != 3 || !cause(r.Kits[1], shape.Field, "") {
+				t.Fatalf("output accepted: %+v %v", r, err)
+			}
+			siblings(t, r)
+		})
+	}
 	t.Run("dirty", func(t *testing.T) {
 		root, _ := kitCLIRepo(t)
 		shape := kitisolation.Shape{Kit: kitisolation.Kit(kitisolation.Broken, "kits/broken"), Files: []kitisolation.File{{Path: "kits/broken/check.sh", Mode: "100755", Body: kitisolation.Script}}}

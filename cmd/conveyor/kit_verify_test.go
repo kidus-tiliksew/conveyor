@@ -2477,7 +2477,7 @@ func TestKitVerifyIsolatedEntries(t *testing.T) {
 		}
 	})
 	// The runner itself refuses an unsafe kit, whatever the server froze.
-	for _, name := range []string{"escape", "escape-repository", "escape-through-link", "absolute", "cycle", "dangling", "gitlink", "root-link", "root-above-link", "field"} {
+	for _, name := range []string{"escape", "escape-repository", "escape-through-link", "detour", "detour-self", "absolute", "cycle", "dangling", "gitlink", "root-link", "root-above-link", "field"} {
 		t.Run("local/unsafe "+name, func(t *testing.T) {
 			r := newIsolationRun(t, commit(name))
 			clean := isolationClean(r.receipt)

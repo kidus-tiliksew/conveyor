@@ -174,6 +174,27 @@ kits:
 		})
 	}
 
+	for _, shape := range kitisolation.ValidShapes() {
+		t.Run("valid/"+shape.Name, func(t *testing.T) {
+			got := newIsolationForge(t, private, shape.Commit(kitisolation.Script)).discover(t)
+			kit := isolationReceipt(got).Kits[1]
+			if got.State != "present" || kit.Eligibility != "eligible" || len(kit.Digest) != 64 {
+				t.Fatalf("valid kit refused: %s %+v", got.State, kit)
+			}
+			checkIsolationSiblings(t, got, clean)
+		})
+	}
+	for _, shape := range kitisolation.RefusedOutputs() {
+		t.Run("refused/"+shape.Name, func(t *testing.T) {
+			got := newIsolationForge(t, private, shape.Commit(kitisolation.Script)).discover(t)
+			kit := isolationReceipt(got).Kits[1]
+			if got.State != "malformed" || kit.Eligibility != "invalid" || !isolationCause(kit.Reasons, shape.Field, shape.Cause) {
+				t.Fatalf("output accepted: %s, want %s %q in %+v", got.State, shape.Field, shape.Cause, kit)
+			}
+			checkIsolationSiblings(t, got, clean)
+		})
+	}
+
 	t.Run("nested", func(t *testing.T) {
 		// The folder of the second kit holds the folder of the third.
 		inner := "kits/" + kitisolation.GoodB + "/inner"

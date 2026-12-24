@@ -122,6 +122,10 @@ func Shapes() []Shape {
 		// Followed step by step, x/up is the kit folder, so the target is
 		// kits/outside.sh.
 		{Name: "escape-through-link", Kit: kit, Files: []File{check, file(folder + "/x/outside.sh"), link(folder+"/x/up", ".."), link(folder+"/link", "x/up/../outside.sh")}, Field: path1, Cause: `"kits/broken/link": path escapes the kit folder`},
+		// Both detours end inside the kit, but the way there needs folders that
+		// the digest does not cover.
+		{Name: "detour", Kit: kit, Files: []File{check, link(folder+"/link", "../"+GoodB+"/../"+Broken+"/check.sh")}, Field: path1, Cause: `"kits/broken/link": path escapes the kit folder`},
+		{Name: "detour-self", Kit: kit, Files: []File{check, link(folder+"/link", "../"+Broken+"/check.sh")}, Field: path1, Cause: `"kits/broken/link": path escapes the kit folder`},
 		{Name: "absolute", Kit: kit, Files: []File{check, link(folder+"/link", "/check.sh")}, Field: path1, Cause: `"kits/broken/link": symlink has an absolute target`},
 		{Name: "cycle", Kit: kit, Files: []File{check, link(folder+"/link", "other"), link(folder+"/other", "link")}, Field: path1, Cause: `"kits/broken/link": symlink cycle`},
 		{Name: "dangling", Kit: kit, Files: []File{check, link(folder+"/link", "absent.sh")}, Field: path1, Cause: `"kits/broken/link": "kits/broken/absent.sh" is missing from the commit`},
@@ -132,6 +136,38 @@ func Shapes() []Shape {
 		{Name: "root-gitlink", Kit: kit, Files: []File{gitlink(folder)}, Field: path1, Cause: `"kits/broken": gitlink in the kit path`},
 		{Name: "root-above-gitlink", Kit: Kit(Broken, "module/inner"), Files: []File{gitlink("module")}, Field: path1, Cause: `"module": gitlink in the kit path`},
 		{Name: "file-name", Kit: kit, Files: []File{check, file(folder + "/odd:name")}, Field: "tree." + Broken, Cause: "odd:name", DigestOnly: true},
+	}
+}
+
+// writeKit is the broken kit's entry with one declared write destination.
+func writeKit(destination string) string {
+	return strings.Replace(Kit(Broken, "kits/"+Broken), "        required_assertions:", "        permissions: [{kind: filesystem_write, path: "+destination+"}]\n        required_assertions:", 1)
+}
+
+// ValidShapes returns kits that stay valid although they hold links: a declared
+// output that does not exist yet below a link to a folder, and a parent step
+// that stays inside the kit. They stand in the place of the broken kit.
+func ValidShapes() []Shape {
+	folder := "kits/" + Broken
+	check, keep := file(folder+"/check.sh"), file(folder+"/out/.keep")
+	return []Shape{
+		{Name: "new-output-below-link", Kit: writeKit("latest/result.json"), Files: []File{check, keep, link(folder+"/latest", "out")}},
+		{Name: "new-output-below-chain", Kit: writeKit("latest/run/result.json"), Files: []File{check, keep, link(folder+"/latest", "sub/next"), link(folder+"/sub/next", "../out")}},
+		{Name: "parent-step-inside", Kit: Kit(Broken, folder), Files: []File{check, link(folder+"/sub/link", "../check.sh")}},
+	}
+}
+
+// RefusedOutputs returns kits whose declared output lies below a link that does
+// not lead to a folder. Field names the declaration. The last kit holds no other
+// problem, because a link to its own file is valid.
+func RefusedOutputs() []Shape {
+	folder := "kits/" + Broken
+	check, field := file(folder+"/check.sh"), "manifest.kits[1].exercises[0].permissions[0].path"
+	return []Shape{
+		{Name: "output-at-dangling-link", Kit: writeKit("latest"), Files: []File{check, link(folder+"/latest", "absent")}, Field: field, Cause: `"kits/broken/absent" is missing from the commit`},
+		{Name: "output-below-dangling-link", Kit: writeKit("latest/result.json"), Files: []File{check, link(folder+"/latest", "absent")}, Field: field, Cause: `"kits/broken/absent" is missing from the commit`},
+		{Name: "output-below-dangling-chain", Kit: writeKit("latest/result.json"), Files: []File{check, link(folder+"/latest", "next"), link(folder+"/next", "absent")}, Field: field, Cause: `"kits/broken/absent" is missing from the commit`},
+		{Name: "output-below-file-link", Kit: writeKit("latest/result.json"), Files: []File{check, link(folder+"/latest", "check.sh")}, Field: field, Cause: `"kits/broken/check.sh" is a file, and the link needs a folder there`},
 	}
 }
 

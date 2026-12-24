@@ -84,7 +84,9 @@ func (t *IsolatedTree) target(e TreeEntry) (string, error) {
 
 // CheckPath is a PathCheck over the committed tree. It walks one component at
 // a time, as the operating system does. Joining a target as text instead would
-// let a "link/.." step hide an escape.
+// let a "link/.." step hide an escape. The path may be new below a folder, also
+// below a link to a folder, and then the error is fs.ErrNotExist. A link that
+// does not lead to a committed entry gives another error.
 func (t *IsolatedTree) CheckPath(boundary, relative string) error {
 	escape := errors.New("path escapes the kit folder")
 	if boundary == "." {
@@ -93,10 +95,15 @@ func (t *IsolatedTree) CheckPath(boundary, relative string) error {
 	if path.IsAbs(relative) || !inTreeFolder(boundary, relative) {
 		return escape
 	}
-	at, rest, links := ".", strings.Split(relative, "/"), 0
+	// The first fromLinks parts of rest come from link targets, and the parts
+	// after them from the path itself.
+	at, rest, links, fromLinks := ".", strings.Split(relative, "/"), 0, 0
 	for len(rest) > 0 {
-		part := rest[0]
+		part, fromLink := rest[0], fromLinks > 0
 		rest = rest[1:]
+		if fromLink {
+			fromLinks--
+		}
 		switch part {
 		case "", ".":
 			continue
@@ -105,6 +112,11 @@ func (t *IsolatedTree) CheckPath(boundary, relative string) error {
 				return escape
 			}
 			at = path.Dir(at)
+			if !inTreeFolder(boundary, at) {
+				// Coming back later does not help: the way back depends on
+				// folders that the digest does not cover.
+				return escape
+			}
 			continue
 		}
 		next := path.Join(at, part)
@@ -123,7 +135,9 @@ func (t *IsolatedTree) CheckPath(boundary, relative string) error {
 			if err != nil {
 				return err
 			}
-			rest = append(strings.Split(target, "/"), rest...)
+			parts := strings.Split(target, "/")
+			rest = append(parts, rest...)
+			fromLinks += len(parts)
 		case listed && e.Mode == "160000":
 			return errors.New("path leads into a gitlink")
 		case t.folders[next]:
@@ -132,10 +146,12 @@ func (t *IsolatedTree) CheckPath(boundary, relative string) error {
 			at = next
 		case !inTreeFolder(boundary, next) && !inTreeFolder(next, boundary):
 			return escape
-		case links == 0:
-			// Only this error says that the path itself is new, which a
-			// declared write destination may be. A link to nothing may not.
+		case !fromLink:
+			// Every link before this part led to a folder, so the path itself
+			// is new. A declared write destination may be new.
 			return &fs.PathError{Op: "find in the commit", Path: next, Err: fs.ErrNotExist}
+		case listed:
+			return fmt.Errorf("%q is a file, and the link needs a folder there", next)
 		default:
 			return fmt.Errorf("%q is missing from the commit", next)
 		}
