@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/kidus-tiliksew/conveyor/internal/testsupport/kitisolation"
 	"github.com/kidus-tiliksew/conveyor/internal/verification"
 )
 
@@ -166,6 +168,148 @@ func TestKitValidateSchema2(t *testing.T) {
 			t.Fatalf("%s: %+v %v", tc.want, r, err)
 		}
 	}
+}
+
+// isolationGit runs Git on a fixture repository with stdin.
+func isolationGit(t *testing.T, root, stdin string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", root}, args...)...)
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null")
+	cmd.Stdin = strings.NewReader(stdin)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %s %v", args, out, err)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// isolationCommit replaces the repository's content with files in one commit
+// and checks it out. It writes Git objects directly, because no file system
+// holds every shape. checkout is false for a commit that cannot be checked out.
+func isolationCommit(t *testing.T, root string, files []kitisolation.File, checkout bool) {
+	t.Helper()
+	var index strings.Builder
+	written := map[string]bool{}
+	for _, f := range files {
+		if f.Mode != "160000" && !written[f.OID()] {
+			written[f.OID()] = true
+			if oid := isolationGit(t, root, f.Body, "hash-object", "-w", "--stdin"); oid != f.OID() {
+				t.Fatalf("%s has object ID %s, want %s", f.Path, oid, f.OID())
+			}
+		}
+		fmt.Fprintf(&index, "%s %s\t%s\n", f.Mode, f.OID(), f.Path)
+	}
+	isolationGit(t, root, "", "read-tree", "--empty")
+	isolationGit(t, root, index.String(), "update-index", "--index-info")
+	isolationGit(t, root, "", "commit", "-qm", "isolated kits")
+	if checkout {
+		isolationGit(t, root, "", "reset", "-q", "--hard")
+		isolationGit(t, root, "", "clean", "-fdq")
+		if status := isolationGit(t, root, "", "status", "--porcelain"); status != "" {
+			t.Fatalf("fixture checkout is not clean: %s", status)
+		}
+		return
+	}
+	// The manifest is what the command reads from the checkout, and the valid
+	// kits must be clean.
+	isolationGit(t, root, "", "checkout-index", "-qf", "--", ".conveyor/kits/manifest.yaml")
+	for _, f := range files {
+		if len(f.Body) < 4096 && f.Mode != "160000" {
+			isolationGit(t, root, "", "checkout-index", "-qf", "--", f.Path)
+		}
+	}
+}
+
+// TestKitValidateIsolatedEntries: a broken kit is invalid by itself, with the
+// cause that forge discovery gives, and the command still fails. The valid kits
+// keep the digests that discovery computes for the same commit.
+func TestKitValidateIsolatedEntries(t *testing.T) {
+	pin := "requirement:" + kitisolation.Requirement + ":1"
+	siblings := func(t *testing.T, r verification.SelectionReceipt) {
+		t.Helper()
+		for id, digest := range kitisolation.Digests {
+			found := false
+			for _, kit := range r.Kits {
+				found = found || kit.KitID == id && kit.Eligibility == "eligible" && kit.Digest == digest
+			}
+			if !found {
+				t.Fatalf("valid kit %s did not keep digest %s: %+v", id, digest, r)
+			}
+		}
+	}
+	cause := func(kit verification.KitReceipt, field, text string) bool {
+		for _, reason := range kit.Reasons {
+			if reason.Code == "invalid_entry" && reason.Path == field && strings.Contains(reason.Message, text) {
+				return kit.Eligibility == "invalid" && kit.Digest == ""
+			}
+		}
+		return false
+	}
+	t.Run("clean", func(t *testing.T) {
+		root, _ := kitCLIRepo(t)
+		isolationCommit(t, root, kitisolation.Clean(kitisolation.Script), true)
+		r, err := runKitCLI(t, root, "--pin", pin)
+		if err != nil || r.Invalid() || len(r.Kits) != 2 {
+			t.Fatalf("clean control: %+v %v", r, err)
+		}
+		siblings(t, r)
+	})
+	for _, shape := range kitisolation.Shapes() {
+		t.Run(shape.Name, func(t *testing.T) {
+			root, _ := kitCLIRepo(t)
+			isolationCommit(t, root, shape.Commit(kitisolation.Script), !shape.NoCheckout)
+			r, err := runKitCLI(t, root, "--pin", pin)
+			if err == nil {
+				t.Fatalf("command succeeds with an invalid kit: %+v", r)
+			}
+			if !errors.Is(err, errKitInvalidEntries) || len(r.Diagnostics) != 0 || len(r.Kits) != 3 {
+				t.Fatalf("receipt = %+v %v", r, err)
+			}
+			siblings(t, r)
+			if !cause(r.Kits[1], shape.Field, shape.Cause) {
+				t.Fatalf("missing cause %s %q: %+v", shape.Field, shape.Cause, r.Kits[1])
+			}
+		})
+	}
+	t.Run("dirty", func(t *testing.T) {
+		root, _ := kitCLIRepo(t)
+		shape := kitisolation.Shape{Kit: kitisolation.Kit(kitisolation.Broken, "kits/broken"), Files: []kitisolation.File{{Path: "kits/broken/check.sh", Mode: "100755", Body: kitisolation.Script}}}
+		isolationCommit(t, root, shape.Commit(kitisolation.Script), true)
+		if r, err := runKitCLI(t, root, "--pin", pin); err != nil || r.Kits[1].Eligibility != "eligible" {
+			t.Fatalf("control: %+v %v", r, err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "kits/broken/new.sh"), []byte("draft"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		r, err := runKitCLI(t, root, "--pin", pin)
+		if !errors.Is(err, errKitInvalidEntries) || !cause(r.Kits[1], "manifest.kits[1].path", "uncommitted files") {
+			t.Fatalf("dirty kit: %+v %v", r, err)
+		}
+		siblings(t, r)
+	})
+	t.Run("read", func(t *testing.T) {
+		// A Git object that cannot be read is no fault of a kit, also when
+		// another kit has a real one. The command names no kit then.
+		for _, name := range []string{"escape", "gitlink"} {
+			root, _ := kitCLIRepo(t)
+			for _, shape := range kitisolation.Shapes() {
+				if shape.Name == name {
+					isolationCommit(t, root, shape.Commit(kitisolation.Script), true)
+				}
+			}
+			if r, err := runKitCLI(t, root, "--pin", pin); !errors.Is(err, errKitInvalidEntries) || len(r.Kits) != 3 {
+				t.Fatalf("control: %+v %v", r, err)
+			}
+			latest := kitisolation.File{Path: "kits/a-good/latest", Mode: "120000", Body: "check.sh"}.OID()
+			if err := os.Remove(filepath.Join(root, ".git/objects", latest[:2], latest[2:])); err != nil {
+				t.Fatal(err)
+			}
+			r, err := runKitCLI(t, root, "--pin", pin)
+			if err == nil || errors.Is(err, errKitInvalidEntries) || !strings.Contains(err.Error(), "local git cat-file") || len(r.Kits) != 0 || len(r.Diagnostics) != 1 {
+				t.Fatalf("%s: a failed read became a kit fault: %+v %v", name, r, err)
+			}
+		}
+	})
 }
 func TestKitValidatePins(t *testing.T) {
 	for _, pin := range []string{"req-sample:1", "unknown:req:1", "requirement::1", "requirement:req:0", "requirement:req:no"} {
