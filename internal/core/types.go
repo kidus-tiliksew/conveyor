@@ -1002,6 +1002,42 @@ type WorkOrderCheckpoint struct {
 	Class           string                               `json:"class,omitempty"`
 	Citations       []WorkOrderAuthorityConflictCitation `json:"citations,omitempty"`
 	Verification    *WorkOrderVerificationCheckpoint     `json:"verification,omitempty"`
+	// Answer records the person who answered this stop. Only the store writes
+	// it, when a person recovers the order. A release never carries it.
+	Answer *WorkOrderCheckpointAnswer `json:"answer,omitempty"`
+}
+
+// WorkOrderCheckpointAnswer names who answered a stop and when, in UTC. The
+// two fields are written together, so a mark that lacks one is no answer.
+type WorkOrderCheckpointAnswer struct {
+	ActorID string    `json:"actor_id"`
+	At      time.Time `json:"at"`
+}
+
+// UnmarshalJSON reads a stored mark. A field that is missing, of another type,
+// or a time not in the form that the store writes stays empty instead of
+// failing the read of the whole order. The stop then counts as unanswered, so
+// a damaged mark never restarts work that waits for a person.
+func (a *WorkOrderCheckpointAnswer) UnmarshalJSON(data []byte) error {
+	*a = WorkOrderCheckpointAnswer{}
+	var fields map[string]any
+	if json.Unmarshal(data, &fields) != nil {
+		return nil
+	}
+	a.ActorID, _ = fields["actor_id"].(string)
+	text, _ := fields["at"].(string)
+	if at, err := time.Parse(time.RFC3339Nano, text); err == nil && at.UTC().Format(time.RFC3339Nano) == text {
+		a.At = at.UTC()
+	}
+	return nil
+}
+
+// Open reports whether the stop still waits for a person. An order without a
+// checkpoint has no open stop. Every rule that holds an order for its question
+// asks this one, so a question that a person answered stays readable and holds
+// nothing.
+func (c *WorkOrderCheckpoint) Open() bool {
+	return c != nil && (c.Answer == nil || strings.TrimSpace(c.Answer.ActorID) == "" || c.Answer.At.IsZero())
 }
 
 // WorkOrderVerificationCheckpoint references the sealed operator checkpoint of

@@ -961,6 +961,9 @@ func (s *Store) RecoverInterruptedReviewRoundCommand(ctx context.Context, lease 
 		actor := store.ActorFromContext(ctx)
 		for _, o := range recovery.EligibleOrders {
 			prior := o.LastAttemptOutcome
+			if !r.Automatic {
+				o.Checkpoint = store.AnswerCheckpoint(ctx, o.Checkpoint, now)
+			}
 			o.LastAttemptOutcome = ""
 			o.RetrySuppressed = false
 			o.RetrySuppressionReason = ""

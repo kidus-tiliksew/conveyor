@@ -79,6 +79,7 @@ type deadlineFields struct {
 	QueueDeadline           *time.Time `json:"queue_deadline"`
 	ExecutionDeadline       *time.Time `json:"execution_deadline"`
 	NextAutomaticRecoveryAt *time.Time `json:"next_automatic_recovery_at"`
+	Automatic               bool       `json:"automatic"`
 }
 
 // EventDeadlineNotice maps an inserted event to the deadline notice it
@@ -91,7 +92,8 @@ type deadlineFields struct {
 //     recoverable stop with no automatic-recovery time, because the next
 //     order clock run schedules its recovery;
 //   - a work_order.* event that carries deadline fields without a state
-//     raises the earliest of them;
+//     raises the earliest of them, except the next recovery time that a
+//     mechanical recovery records for a reader;
 //   - a review or GitHub issue publication failure, a workspace
 //     configuration update, a requirement, System Design, or decision
 //     confirmation, and a decision dismissal raise the event time, so the
@@ -153,6 +155,11 @@ func EventDeadlineNotice(workspace, kind string, payload json.RawMessage, at tim
 	var fields deadlineFields
 	if err := json.Unmarshal(payload, &fields); err != nil {
 		return changes.Notice{}, false
+	}
+	if kind == "work_order.recovered" && fields.Automatic {
+		// A mechanical recovery records when the clock could act again if the
+		// order stopped at once. The order runs now and has no such deadline.
+		fields.NextAutomaticRecoveryAt = nil
 	}
 	var earliest time.Time
 	// queue_deadline is inert compatibility data and raises no notice

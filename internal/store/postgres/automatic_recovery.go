@@ -42,7 +42,8 @@ func readClockPolicyTx(ctx context.Context, tx pgx.Tx) (config.RecoveryPolicy, t
 // on. A task must be queued or running, except for the risk order of the
 // plan version at the plan approval gate of an enforcing task, which the
 // clock decides while the task is awaiting_human (component-work-orders
-// invariant 46). A plain release mirrors store.PlainReleaseStop, and the
+// invariant 46). A stop holds its order until both parts of a person's answer
+// are stored. A plain release mirrors store.PlainReleaseStop, and the
 // anti-join leaves out an implement attempt that a plan revision request
 // released (req-bounded-automatic-recovery AC-1.1, AC-2.4; DEC-185(1)). The
 // per-task transaction decides again on locked rows.
@@ -54,7 +55,7 @@ const automaticRecoveryElapsedSQL = ` OR (
 					AND EXISTS (SELECT 1 FROM risk_orders r WHERE r.workspace_id=work_orders.workspace_id AND r.work_order_id=work_orders.id
 						AND r.plan_version>0 AND r.plan_version=(SELECT MAX(s.version) FROM task_specs s WHERE s.task_id=t.id)))))
 			AND (retry_suppression_reason='' OR retry_suppression_reason='attempt retries exhausted')
-			AND checkpoint='{}'::jsonb
+			AND (checkpoint='{}'::jsonb OR (COALESCE(checkpoint #>> '{answer,actor_id}','')<>'' AND COALESCE(checkpoint #>> '{answer,at}','')<>''))
 			AND (
 				state='timed_out'
 				OR (state='queued' AND last_attempt_outcome='expired')
@@ -107,17 +108,19 @@ func planRevisionAttemptsTx(ctx context.Context, tx pgx.Tx, taskID string, order
 
 // writeRecoveredWorkOrder requeues a stopped order. outcome is the attempt
 // outcome that stays on it: empty for every recovery but a person's one retry
-// after an identical failure (store.RecoveredAttemptOutcome).
-func writeRecoveredWorkOrder(ctx context.Context, tx pgx.Tx, id string, now time.Time, queueTimeout time.Duration, direction, timeoutText, outcome string, count int, window time.Time) (core.WorkOrder, error) {
+// after an identical failure (store.RecoveredAttemptOutcome). checkpoint is the
+// stop that stays on the order: marked answered by a person's recovery, and
+// unchanged by a mechanical one.
+func writeRecoveredWorkOrder(ctx context.Context, tx pgx.Tx, id string, now time.Time, queueTimeout time.Duration, direction, timeoutText, outcome string, count int, window time.Time, checkpoint *core.WorkOrderCheckpoint) (core.WorkOrder, error) {
 	var windowValue any
 	if !window.IsZero() {
 		windowValue = window
 	}
-	return scanWorkOrder(tx.QueryRow(ctx, `UPDATE work_orders SET state='queued',claimant_id='',session_id='',attempt_id='',client_token_hash='',agent='',model='',worker_id='',lease_expires_at=NULL,model_enforcement='',execution_started_at=NULL,execution_deadline=NULL,last_attempt_outcome=$9,retry_suppressed=false,retry_suppression_reason='',automatic_retry_count=0,next_retry_at=NULL,queue_entered_at=$1,queue_deadline=$2,redispatch_count=redispatch_count+1,operator_direction=$3,`+clearExecutionPinsSQL+`,execution_timeout=$4,automatic_recovery_count=$7,automatic_recovery_window_started_at=$8,next_automatic_recovery_at=NULL,updated_at=$1 WHERE workspace_id=$5 AND id=$6 AND state IN ('queued','stale','timed_out') RETURNING `+workOrderColumns,
-		now, now.Add(queueTimeout), direction, timeoutText, workspace(ctx), id, count, windowValue, outcome))
+	return scanWorkOrder(tx.QueryRow(ctx, `UPDATE work_orders SET state='queued',claimant_id='',session_id='',attempt_id='',client_token_hash='',agent='',model='',worker_id='',lease_expires_at=NULL,model_enforcement='',execution_started_at=NULL,execution_deadline=NULL,last_attempt_outcome=$9,retry_suppressed=false,retry_suppression_reason='',automatic_retry_count=0,next_retry_at=NULL,queue_entered_at=$1,queue_deadline=$2,redispatch_count=redispatch_count+1,operator_direction=$3,`+clearExecutionPinsSQL+`,execution_timeout=$4,automatic_recovery_count=$7,automatic_recovery_window_started_at=$8,next_automatic_recovery_at=NULL,checkpoint=$10,updated_at=$1 WHERE workspace_id=$5 AND id=$6 AND state IN ('queued','stale','timed_out') RETURNING `+workOrderColumns,
+		now, now.Add(queueTimeout), direction, timeoutText, workspace(ctx), id, count, windowValue, outcome, checkpointJSON(checkpoint)))
 }
 
-func writeRedispatchedWorkOrder(ctx context.Context, tx pgx.Tx, id string, now time.Time, queueTimeout time.Duration, count int, window time.Time, clearExhaustion bool) (core.WorkOrder, error) {
+func writeRedispatchedWorkOrder(ctx context.Context, tx pgx.Tx, id string, now time.Time, queueTimeout time.Duration, count int, window time.Time, clearExhaustion bool, checkpoint *core.WorkOrderCheckpoint) (core.WorkOrder, error) {
 	var windowValue any
 	if !window.IsZero() {
 		windowValue = window
@@ -134,9 +137,9 @@ func writeRedispatchedWorkOrder(ctx context.Context, tx pgx.Tx, id string, now t
 		queue_entered_at=$1, queue_deadline=$2, execution_started_at=NULL,
 		execution_deadline=NULL, redispatch_count=redispatch_count+1, progress='',
 		automatic_recovery_count=$5, automatic_recovery_window_started_at=$6, next_automatic_recovery_at=NULL,
-		retry_suppression_reason=`+clear+`, retry_suppressed=`+suppressed+`, updated_at=$1
+		retry_suppression_reason=`+clear+`, retry_suppressed=`+suppressed+`, checkpoint=$7, updated_at=$1
 		WHERE workspace_id=$3 AND id=$4 RETURNING `+workOrderColumns,
-		now, now.Add(queueTimeout), workspace(ctx), id, count, windowValue))
+		now, now.Add(queueTimeout), workspace(ctx), id, count, windowValue, checkpointJSON(checkpoint)))
 }
 
 func (s *Store) applyAutomaticRecoveryTx(ctx context.Context, tx pgx.Tx, taskID string, now time.Time) (int, error) {
@@ -268,7 +271,7 @@ func (s *Store) actAutomaticRecoveryTx(ctx context.Context, tx pgx.Tx, q *db.Que
 	command := core.WorkOrderCmdRecover
 	reason := core.AutomaticRecoveryReason
 	if decision.Kind == store.AutomaticRecoveryRedispatch {
-		updated, err = writeRedispatchedWorkOrder(ctx, tx, order.ID, now, queueTimeout, count, window, true)
+		updated, err = writeRedispatchedWorkOrder(ctx, tx, order.ID, now, queueTimeout, count, window, true, order.Checkpoint)
 		kind = "work_order.redispatched"
 		command = core.WorkOrderCmdRedispatch
 	} else {
@@ -276,7 +279,7 @@ func (s *Store) actAutomaticRecoveryTx(ctx context.Context, tx pgx.Tx, q *db.Que
 			command = ""
 			kind = "work_order.redispatched"
 		}
-		updated, err = writeRecoveredWorkOrder(ctx, tx, order.ID, now, queueTimeout, "", order.ExecutionTimeoutText, "", count, window)
+		updated, err = writeRecoveredWorkOrder(ctx, tx, order.ID, now, queueTimeout, "", order.ExecutionTimeoutText, "", count, window, order.Checkpoint)
 	}
 	if err != nil {
 		return core.WorkOrder{}, err
@@ -299,7 +302,7 @@ func (s *Store) actAutomaticRecoveryTx(ctx context.Context, tx pgx.Tx, q *db.Que
 	payload := map[string]any{
 		"work_order_id": updated.ID, "prior_state": order.State, "new_state": updated.State, "command": command,
 		"reason": reason, "request_id": requestID, "automatic": true, "recovery_number": count,
-		"window_started_at": window, "next_automatic_recovery_at": nil,
+		"window_started_at": window, "next_automatic_recovery_at": store.NextAutomaticRecoveryRecord(policy, count, now),
 	}
 	if err = insertEvent(eventCtx, q, core.Event{TaskID: updated.TaskID, JobID: updated.JobID, Kind: kind, Payload: core.JSONPayload(payload), At: now}); err != nil {
 		return core.WorkOrder{}, err

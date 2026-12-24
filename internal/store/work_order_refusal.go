@@ -720,7 +720,7 @@ func PlanRevisionUnreadableRefusal(order core.WorkOrder, cause error) error {
 }
 
 // ClaimStopRefusal refuses a claim of an order whose retry is suppressed. It
-// names the one cause the stored order shows: exhaustion and checkpoints
+// names the one cause the stored order shows: exhaustion and open checkpoints
 // first, then the waits that Conveyor clears by itself, then the rest. A
 // time is given only when the clock has set it; Conveyor never computes one
 // from the release (DEC-185(1); feature-stops-clear-themselves change 1).
@@ -733,11 +733,11 @@ func ClaimStopRefusal(order core.WorkOrder, cause error) error {
 			operatorStep("Use the review round recovery action of task "+order.TaskID+".", "conveyor task status "+order.TaskID))
 	case order.RetrySuppressionReason == core.AutomaticRecoveryExhaustedReason:
 		return AutomaticRecoveryExhaustedRefusal(order, cause)
-	case order.Checkpoint != nil && order.Checkpoint.Class == core.WorkOrderCheckpointClassAuthorityConflict:
+	case order.Checkpoint.Open() && order.Checkpoint.Class == core.WorkOrderCheckpointClassAuthorityConflict:
 		return refusal(cause, RefusalAuthorityConflict,
 			"Work order "+order.ID+" stopped at an authority conflict checkpoint.", unchanged,
 			operatorStep("Resolve the conflict that the checkpoint of task "+order.TaskID+" cites.", "conveyor task status "+order.TaskID))
-	case order.Checkpoint != nil:
+	case order.Checkpoint.Open():
 		return refusal(cause, RefusalOperatorCheckpoint,
 			"Work order "+order.ID+" stopped at an operator checkpoint.", unchanged,
 			operatorStep("Answer the checkpoint of task "+order.TaskID+".", "conveyor task status "+order.TaskID))

@@ -835,15 +835,16 @@ func markersFromHistory(marker ActivityMarker, parkCommand string, orders []core
 	}
 	// The agent question reads the checkpoint of the order it selects, the
 	// latest queued order, never an older order's, and only while that order
-	// is still released at the checkpoint. An operator recovery keeps the
-	// checkpoint for history but clears the released outcome
+	// is still released at the checkpoint with no answer. An operator recovery
+	// keeps the checkpoint for history, marks it answered, and clears the
+	// released outcome, and a later release for a plan revision keeps it too
 	// (component-work-orders, Next action; feature-operator-next-action NA-3
 	// row 9).
 	for i := len(orders) - 1; i >= 0; i-- {
 		if orders[i].State != core.WorkOrderQueued {
 			continue
 		}
-		if checkpoint := orders[i].Checkpoint; checkpoint != nil && checkpoint.DecisionRequest != "" && orders[i].LastAttemptOutcome == core.WorkOrderOutcomeReleased {
+		if checkpoint := orders[i].Checkpoint; checkpoint.Open() && checkpoint.DecisionRequest != "" && orders[i].LastAttemptOutcome == core.WorkOrderOutcomeReleased {
 			out.CheckpointDecision = true
 			out.Checkpoint = checkpoint.DecisionRequest
 			out.CheckpointClass = checkpoint.Class

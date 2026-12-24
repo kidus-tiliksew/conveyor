@@ -1947,6 +1947,7 @@ func (s *Store) RedispatchWorkOrderCommand(ctx context.Context, lease taskops.Ta
 		o.ExecutionStartedAt = time.Time{}
 		o.ExecutionDeadline = time.Time{}
 		o.RedispatchCount++
+		o.Checkpoint = store.AnswerCheckpoint(ctx, o.Checkpoint, now)
 		store.ResetAutomaticRecoveryLedger(&o)
 		store.ClearAutomaticRecoveryExhaustion(&o)
 		o.Progress = ""
@@ -2222,6 +2223,7 @@ func (s *Store) recoverWorkOrder(ctx context.Context, lease taskops.TaskLease, i
 		o.QueueEnteredAt = now
 		o.QueueDeadline = now.Add(timeout)
 		o.RedispatchCount++
+		o.Checkpoint = store.AnswerCheckpoint(ctx, o.Checkpoint, now)
 		store.ResetAutomaticRecoveryLedger(&o)
 		o.OperatorDirection = direction
 		o.UpdatedAt = now
