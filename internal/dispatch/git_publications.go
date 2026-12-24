@@ -4,9 +4,11 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
@@ -21,6 +23,99 @@ type PRBodyContext struct {
 	PublicURL string
 	// Repository is the task repository's GitHub owner/repo slug.
 	Repository string
+}
+
+// PullRequestCrateFacts is what one read of the task's crate says about its
+// pull request. The zero value is a task in no crate.
+type PullRequestCrateFacts struct {
+	// Linked means that the crate names this task as its consolidation task.
+	Linked bool
+	// TargetsCrateBranch means that the pull request merges into the crate's
+	// own branch, as the pull request of an ordinary member does.
+	TargetsCrateBranch bool
+	// LookupFailed means that the task is in a crate that could not be read.
+	LookupFailed bool
+}
+
+// maxPullRequestTitleRunes is the longest title, in Unicode code points, that
+// GitHub documents for an automated pull request update.
+const maxPullRequestTitleRunes = 256
+
+var (
+	// A tag is one bracketed word group at the very start, followed by a
+	// space. The space keeps a Markdown link from reading as a tag.
+	pullRequestTitleTag = regexp.MustCompile(`^\[[^\[\]\n\v\f\r\x{85}\x{2028}\x{2029}]+\] `)
+	// The colon is required, so a title that only opens with such a word
+	// ("fix the build") states no kind.
+	pullRequestTitleType = regexp.MustCompile(`^(fix|feat|chore|refactor|docs|test|perf|ci)(?:\([^()]+\))?!?:`)
+	// Each class that triage can store, with its tag.
+	pullRequestClassTags = map[string]string{"bug": "FIX", "feature": "FEAT", "chore": "CHORE"}
+)
+
+// TaskPullRequestTitle puts the kind of change at the start of a pull request
+// title. The kind comes from the stored task and never from summary, because
+// summary can be an author's own wording. A summary that already has a tag
+// keeps it, so a repeated submission changes nothing. The result is one line
+// that fits GitHub's title limit.
+func TaskPullRequestTitle(task core.Task, repoBase string, crate PullRequestCrateFacts, summary string) string {
+	prefix := ""
+	if tag := pullRequestTitleKind(task, repoBase, crate, summary); tag != "" {
+		prefix = "[" + tag + "] "
+	}
+	return boundPullRequestTitle(prefix, summary)
+}
+
+// pullRequestTitleKind returns the tag to add, or nothing. The first case that
+// matches wins.
+func pullRequestTitleKind(task core.Task, repoBase string, crate PullRequestCrateFacts, summary string) string {
+	kind := pullRequestTitleType.FindStringSubmatch(task.Title)
+	switch {
+	case strings.TrimSpace(summary) == "", pullRequestTitleTag.MatchString(summary):
+		return ""
+	case crate.Linked, crateBranchIntoBase(task, repoBase) && !crate.TargetsCrateBranch:
+		return "CRATE"
+	case crate.LookupFailed:
+		// The task may be the crate's consolidation task. A tag is never
+		// replaced, so a guess here would keep the wrong tag for good. The
+		// next submission reads the crate again.
+		return ""
+	case task.Branch == "develop" && task.BaseBranch == "master":
+		return "DEVELOP>MASTER"
+	case kind != nil:
+		return strings.ToUpper(kind[1])
+	default:
+		return pullRequestClassTags[task.Class]
+	}
+}
+
+// crateBranchIntoBase recognizes a crate branch by its name. A member's
+// branch can have such a name too, so only a merge into the repository's
+// configured base counts.
+func crateBranchIntoBase(task core.Task, repoBase string) bool {
+	suffix, named := strings.CutPrefix(task.Branch, "crate/")
+	return named && suffix != "" && task.BaseBranch == repoBase
+}
+
+// boundPullRequestTitle joins prefix and summary into one line within the
+// title limit. It cuts whole characters from the end of summary only.
+func boundPullRequestTitle(prefix, summary string) string {
+	var line strings.Builder
+	inBreak := false
+	for _, r := range summary {
+		isBreak := unicode.IsControl(r) || unicode.In(r, unicode.Zl, unicode.Zp)
+		if !isBreak {
+			line.WriteRune(r)
+		} else if !inBreak {
+			line.WriteByte(' ')
+		}
+		inBreak = isBreak
+	}
+	runes := []rune(line.String())
+	room := maxPullRequestTitleRunes - len([]rune(prefix))
+	if len(runes) <= room {
+		return prefix + string(runes)
+	}
+	return prefix + string(runes[:room-1]) + "…"
 }
 
 // PRBody renders the Conveyor-managed pull-request body region. The task ID

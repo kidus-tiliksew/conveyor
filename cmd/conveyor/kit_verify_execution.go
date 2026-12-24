@@ -378,6 +378,23 @@ func (v *kitVerifier) launch(ctx context.Context, e verification.Exercise, cwd, 
 		return v.prelaunchBlocked(launchCtx, dir, runID, "operation relay channel could not start", err)
 	}
 	defer channel.Close()
+	// A command line that holds a secret can never run, so the refusal comes
+	// before any operation is registered for it. The reason is fixed text,
+	// because the command line itself must not reach the report.
+	for _, arg := range e.Argv {
+		clean, _ := v.redactor.Redact(arg)
+		if clean != arg {
+			return v.prelaunchBlocked(launchCtx, dir, runID, "exercise command line holds a secret")
+		}
+	}
+	if v.ui != nil {
+		for _, arg := range v.ui.Argv {
+			clean, _ := v.redactor.Redact(arg)
+			if clean != arg {
+				return v.prelaunchBlocked(launchCtx, dir, runID, "kit UI command line holds a secret")
+			}
+		}
+	}
 	// Register the entire closed operation set before any child starts (component-verification-runner).
 	// A child that exits without signalling must still leave durable uncertainty.
 	for _, op := range e.Operations {
@@ -465,20 +482,6 @@ func (v *kitVerifier) launch(ctx context.Context, e verification.Exercise, cwd, 
 	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	command.Stdout = stdout
 	command.Stderr = stderr
-	for _, arg := range e.Argv {
-		clean, _ := v.redactor.Redact(arg)
-		if clean != arg {
-			return fmt.Errorf("sensitive argv refused")
-		}
-	}
-	if v.ui != nil {
-		for _, arg := range v.ui.Argv {
-			clean, _ := v.redactor.Redact(arg)
-			if clean != arg {
-				return fmt.Errorf("sensitive UI argv refused")
-			}
-		}
-	}
 	if err := v.liveFresh(launchCtx); err != nil {
 		return err
 	}

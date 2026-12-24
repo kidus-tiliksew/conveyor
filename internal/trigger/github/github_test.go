@@ -1056,3 +1056,184 @@ func TestRefusalNextStepSubmissionPullRequest(t *testing.T) {
 		t.Fatalf("matching pull request err=%v", err)
 	}
 }
+
+// titleForge is a GitHub double that holds at most one open pull request, records
+// the fields of each write, and applies them, so a later read shows them.
+type titleForge struct {
+	// open is the pull request as GitHub lists it, or nil. A key that is left
+	// out is absent from the answer.
+	open map[string]any
+	// loseCreate opens the pull request but answers its creation with an
+	// error, as when another process creates it first.
+	loseCreate bool
+	token      string
+	reads      int
+	writes     []titleForgeWrite
+}
+
+type titleForgeWrite struct {
+	Method, Path string
+	Fields       map[string]any
+}
+
+func newTitleForge(t *testing.T, token string) *titleForge {
+	t.Helper()
+	f := &titleForge{token: token}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("Authorization"); got != "Bearer "+f.token {
+			t.Errorf("%s %s used the credential %q", r.Method, r.URL, got)
+		}
+		if r.Method == http.MethodGet {
+			if r.URL.Path != "/repos/acme/app/pulls" || r.URL.Query().Get("head") != "acme:conveyor/task-1" || r.URL.Query().Get("state") != "open" {
+				t.Errorf("lookup request %s", r.URL)
+			}
+			f.reads++
+			list := []map[string]any{}
+			if f.open != nil {
+				list = append(list, f.open)
+			}
+			_ = json.NewEncoder(w).Encode(list)
+			return
+		}
+		write := titleForgeWrite{Method: r.Method, Path: r.URL.Path}
+		if err := json.NewDecoder(r.Body).Decode(&write.Fields); err != nil {
+			t.Error(err)
+		}
+		f.writes = append(f.writes, write)
+		if f.open == nil {
+			f.open = titleForgePR(nil)
+		}
+		for _, key := range []string{"title", "body"} {
+			if value, sent := write.Fields[key]; sent {
+				f.open[key] = value
+			}
+		}
+		if r.Method == http.MethodPost && f.loseCreate {
+			http.Error(w, `{"message":"A pull request already exists"}`, http.StatusUnprocessableEntity)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(f.open)
+	}))
+	t.Cleanup(server.Close)
+	previousClient, previousURL := defaultRESTHTTPClient, defaultRESTBaseURL
+	defaultRESTHTTPClient, defaultRESTBaseURL = server.Client(), server.URL
+	t.Cleanup(func() { defaultRESTHTTPClient, defaultRESTBaseURL = previousClient, previousURL })
+	return f
+}
+
+// titleForgePR is an open pull request of the task branch with extra keys.
+func titleForgePR(extra map[string]any) map[string]any {
+	pr := map[string]any{
+		"number": 7, "html_url": "https://github.com/acme/app/pull/7",
+		"head": map[string]string{"sha": "head-sha", "ref": "conveyor/task-1"},
+		"base": map[string]string{"sha": "base-sha", "ref": "main"},
+	}
+	for key, value := range extra {
+		pr[key] = value
+	}
+	return pr
+}
+
+// TestSubmissionTitleCreateReuse sends the served title unchanged when the
+// executing machine opens the pull request, and writes nothing when the pull
+// request is already open.
+func TestSubmissionTitleCreateReuse(t *testing.T) {
+	const (
+		token  = "machine-token"
+		title  = "[FEAT] Add export = import"
+		link   = "<!-- conveyor:task-link -->\nConveyor task `task-1`\n\nSource: mcp"
+		opened = "https://github.com/acme/app/pull/7"
+	)
+	want := []titleForgeWrite{{http.MethodPost, "/repos/acme/app/pulls", map[string]any{
+		"head": "conveyor/task-1", "base": "main", "title": title, "body": link + "\n" + pullRequestLifecycleEndMarker,
+	}}}
+	ensure := func(served string) (string, error) {
+		return EnsureSubmissionPRWithCredential(t.Context(), "acme/app", "conveyor/task-1", "main", served, link, token)
+	}
+
+	forge := newTitleForge(t, token)
+	if url, err := ensure(title); err != nil || url != opened {
+		t.Fatalf("create: url=%q err=%v", url, err)
+	}
+	if !reflect.DeepEqual(forge.writes, want) || forge.reads != 1 {
+		t.Fatalf("create: writes %+v after %d reads, want %+v after 1", forge.writes, forge.reads, want)
+	}
+	// The pull request now exists, so another title is not written over it.
+	if url, err := ensure("[FIX] Other"); err != nil || url != opened {
+		t.Fatalf("reuse: url=%q err=%v", url, err)
+	}
+	if !reflect.DeepEqual(forge.writes, want) || forge.reads != 2 || forge.open["title"] != title {
+		t.Fatalf("reuse: writes %+v after %d reads, title %v", forge.writes, forge.reads, forge.open["title"])
+	}
+
+	lost := newTitleForge(t, token)
+	lost.loseCreate = true
+	if url, err := ensure(title); err != nil || url != opened {
+		t.Fatalf("lost create: url=%q err=%v", url, err)
+	}
+	if !reflect.DeepEqual(lost.writes, want) || lost.reads != 2 {
+		t.Fatalf("lost create: writes %+v after %d reads, want %+v after 2", lost.writes, lost.reads, want)
+	}
+}
+
+// TestSubmissionTitlePatch reads the open pull request and updates it. One
+// update carries exactly the fields that differ, and the same submission
+// again carries none.
+func TestSubmissionTitlePatch(t *testing.T) {
+	const (
+		token = "workspace-token"
+		link  = "<!-- conveyor:task-link -->\nConveyor task `task-1`\n\nSource: mcp"
+		stale = "Why.\n\n<!-- conveyor:task-link -->\nConveyor task `old`\n\nSource: mcp\n" + pullRequestLifecycleEndMarker + "\n\nEvidence."
+		fresh = "Why.\n\n" + link + "\n" + pullRequestLifecycleEndMarker + "\n\nEvidence."
+	)
+	for _, tc := range []struct {
+		name     string
+		open     map[string]any
+		observed string
+		desired  string
+		want     map[string]any
+	}{
+		{"title only", map[string]any{"title": "Add export", "body": fresh}, "Add export", "[FEAT] Add export", map[string]any{"title": "[FEAT] Add export"}},
+		{"body only, tagged title", map[string]any{"title": "[fix] x", "body": stale}, "[fix] x", "", map[string]any{"body": fresh}},
+		{"body only, same title", map[string]any{"title": "[fix] x", "body": stale}, "[fix] x", "[fix] x", map[string]any{"body": fresh}},
+		{"both", map[string]any{"title": "Add export", "body": stale}, "Add export", "[FEAT] Add export", map[string]any{"title": "[FEAT] Add export", "body": fresh}},
+		{"no title in the answer", map[string]any{"body": stale}, "", "", map[string]any{"body": fresh}},
+		{"neither", map[string]any{"title": "[fix] x", "body": fresh}, "[fix] x", "", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			forge := newTitleForge(t, token)
+			forge.open = titleForgePR(tc.open)
+			ctx := WithCredential(t.Context(), token, "workspace demo GitHub App")
+			var want []titleForgeWrite
+			if tc.want != nil {
+				want = []titleForgeWrite{{http.MethodPatch, "/repos/acme/app/pulls/7", tc.want}}
+			}
+			submit := func(observed string) {
+				t.Helper()
+				pr, err := SubmissionPRForBranch(ctx, "acme/app", "conveyor/task-1")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if pr.Title != observed || pr.DesiredTitle != "" {
+					t.Fatalf("observed title %q and desired title %q, want %q and none", pr.Title, pr.DesiredTitle, observed)
+				}
+				pr.DesiredTitle = tc.desired
+				if err = ReconcileSubmissionPR(ctx, "acme/app", pr, link); err != nil {
+					t.Fatal(err)
+				}
+				if !reflect.DeepEqual(forge.writes, want) {
+					t.Fatalf("writes %+v, want %+v", forge.writes, want)
+				}
+			}
+			submit(tc.observed)
+			after := tc.observed
+			if title, sent := tc.want["title"].(string); sent {
+				after = title
+			}
+			submit(after)
+			if forge.reads != 2 {
+				t.Fatalf("%d lookups, want 2", forge.reads)
+			}
+		})
+	}
+}
