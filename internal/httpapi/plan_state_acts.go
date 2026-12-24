@@ -24,11 +24,12 @@ const blankReasonMessage = "A nonblank reason is required. Nothing changed. Send
 
 // attachTaskPlan is POST /v1/tasks/{id}/plan under operate_gates. Its strict
 // body is {plan, base_commit, reason, request_id}, base_commit optional and
-// reason nonblank. The plan passes the content rules of a submitted plan and base_commit is a full
-// commit ID, as at intake; each refusal answers 400 and records nothing. The
-// backend applies component-plan-state invariant 5's predicate, answering
-// 409, and records the next plan version, cancels the orders the act
-// retires, and moves the plan state to awaiting_approval in one transaction.
+// reason nonblank. The plan passes the content rules of a submitted plan and
+// base_commit is a full commit ID, as at intake; each refusal answers 400 and
+// records nothing. The backend applies component-plan-state invariant 5's
+// predicate, answering 409, and records the next plan version, cancels the
+// orders the act retires, and moves the plan state to awaiting_approval in one
+// transaction.
 // Approval comes only through the plan_approval gate (req-task-plan-state
 // AC-3.2; DEC-125(6)).
 func (s *Server) attachTaskPlan(w http.ResponseWriter, r *http.Request) {

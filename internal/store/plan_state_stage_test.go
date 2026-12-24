@@ -211,6 +211,9 @@ func TestPlanActAtomicStage(t *testing.T) {
 				st, m := open(t)
 				planActAtomicStageTask(t, base, st, "installed", core.StageSpec)
 				planActAtomicStageTask(t, base, st, "second", core.StageSpec)
+				// Read before any act runs, so an act that empties a collection
+				// cannot hide behind an earlier one that emptied it too.
+				untouched := planActAtomicFields(m)
 				// With this act the store holds a risk order, a replay record and a
 				// second task that the act under test must keep.
 				if _, err := planActAtomicAttach(base, st, "second", "second"); err != nil {
@@ -222,7 +225,7 @@ func TestPlanActAtomicStage(t *testing.T) {
 				}
 				var changed []string
 				for field, value := range planActAtomicFields(m) {
-					if value != before[field] {
+					if value != before[field] || !slices.Contains(written, field) && value != untouched[field] {
 						changed = append(changed, field)
 					}
 				}

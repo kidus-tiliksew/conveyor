@@ -141,8 +141,9 @@ for a person (AC-2.4; DEC-125(6)).
 
 Both operator acts need `operate_gates` and are refused while an
 implementation work order of the task is claimed. A request with a blank or
-missing reason is refused. An act that is refused or fails changes nothing. A change to the workspace
-default never moves an existing task's plan state (AC-3.5; DEC-125(7)).
+missing reason is refused. An act that is refused or fails changes nothing. A
+change to the workspace default never moves an existing task's plan state
+(AC-3.5; DEC-125(7)).
 
 **Plan versions.** Each plan version records its origin: `plan_order` for a
 plan a plan work order submitted, `intake` for a plan filed with the task, and

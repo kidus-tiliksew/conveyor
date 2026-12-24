@@ -372,9 +372,9 @@ func (m *memory) changeTaskPlanStateLocked(ctx context.Context, workspace string
 
 // cancelPlanActOrdersLocked cancels the named orders as the terminal sweep
 // does, in ID order, with retry suppressed for reason plan_state_changed. The
-// sweep skips an order that it cannot cancel without a word, so an order that
-// the act selected and the sweep left open fails the act, as it does on the
-// durable backends.
+// sweep reports no order that it could not cancel, so this compares its answer
+// with the order that the act selected. A difference fails the act, as it does
+// on the durable backends.
 func (m *memory) cancelPlanActOrdersLocked(ctx context.Context, taskID string, ids []string, act string, actor Actor, now time.Time) ([]string, error) {
 	cancelled := make([]string, 0, len(ids))
 	for _, selected := range slices.Sorted(slices.Values(ids)) {
