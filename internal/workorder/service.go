@@ -911,7 +911,7 @@ func (s *Service) retryReviewRound(ctx context.Context, taskID, requestID, reaso
 	reviewTarget := s.ReviewTarget
 	if reviewTarget == nil {
 		reviewTarget = github.ReviewTargetForBranch
-		ctx, err = s.workspaceForgeContext(ctx)
+		ctx, err = s.workspaceForgeContext(ctx, repo.GitHub)
 		if err != nil {
 			return store.ReviewRoundRetryResult{}, store.Refuse(err)
 		}
@@ -1593,22 +1593,14 @@ func (s *Service) ensureCrateBranch(ctx context.Context, repo, branch, fromBase 
 }
 
 func (s *Service) workspaceForgeContext(ctx context.Context, repositories ...string) (context.Context, error) {
-	workspaceID, ok := store.WorkspaceFromContext(ctx)
-	if !ok || strings.TrimSpace(workspaceID) == "" {
-		return nil, github.AppPermission(workspaceID)
-	}
+	workspaceID, _ := store.WorkspaceFromContext(ctx)
 	client := s.GitHubApps
 	if client == nil {
 		client = github.DefaultAppClient
 	}
-	token, err := client.WorkspaceToken(ctx, s.WorkspaceGitHubApps, workspaceID)
+	token, err := client.RepositoryToken(ctx, s.WorkspaceGitHubApps, workspaceID, repositories...)
 	if err != nil {
 		return nil, err
-	}
-	for _, repo := range repositories {
-		if err := client.RequireRepository(ctx, workspaceID, token, repo); err != nil {
-			return nil, err
-		}
 	}
 	return github.WithCredential(ctx, token, github.AppIdentity(workspaceID)), nil
 }

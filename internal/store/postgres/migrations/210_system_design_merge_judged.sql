@@ -1,14 +1,14 @@
 -- A merge that a confirmed design judged writes one task-less workspace event,
--- system_design.merge_judged. This keeps every kind that migration 194 admits,
+-- system_design.merge_judged. This keeps every kind that migration 209 admits,
 -- keeps its task and job rules, and adds that one kind. The rule is added NOT
--- VALID, as migration 194 adds it, so adding it scans no stored row under the
+-- VALID, as migration 209 adds it, so adding it scans no stored row under the
 -- table lock.
 ALTER TABLE events DROP CONSTRAINT IF EXISTS events_scope_check;
 ALTER TABLE events ADD CONSTRAINT events_scope_check CHECK (
   task_id IS NOT NULL OR (kind IN ('artifact.metadata_repaired',
     'workspace.github_app_connected','workspace.github_app_replaced','workspace.github_app_disconnected','workspace.github_app_installation_recorded',
     'workspace.github_webhook_secret_set',
-    'config.updated','workspace.created','workspace.membership_granted','workspace.membership_revoked','workspace.invitation_resent','identity.legacy_token_rotated',
+    'config.updated','workspace.created','workspace.archived','workspace.restored','workspace.membership_granted','workspace.membership_revoked','workspace.invitation_resent','identity.legacy_token_rotated',
     'worker.pairing_issued','worker.enrolled','worker.revoked','worker.heartbeat',
     'requirement.created','requirement.version_proposed','requirement.version_confirmed','requirement.version_retired','requirement.version_dismissed','requirement.staleness_acknowledged',
     'requirement.archived','requirement.restored','requirement.title_changed',

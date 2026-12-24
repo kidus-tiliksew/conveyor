@@ -152,15 +152,19 @@ func (m *volatileMemory) userByEmail(email string) (identityUser, bool) {
 	return identityUser{}, false
 }
 
+// hasOperatorBinding reports whether the user is an operator of at least one
+// workspace that is not archived.
 func (m *volatileMemory) hasOperatorBinding(userID string) bool {
 	for key, binding := range m.memberships {
-		if key.id == userID && binding.Role == core.WorkspaceRoleOperator {
+		if key.id == userID && binding.Role == core.WorkspaceRoleOperator && !m.archivedLocked(key.workspace) {
 			return true
 		}
 	}
 	return false
 }
 
+// operatorCount counts the stored operator roles, also in an archived
+// workspace, because it guards the last stored role and grants nothing.
 func (m *volatileMemory) operatorCount(workspaceID string) int {
 	count := 0
 	for key, binding := range m.memberships {
@@ -212,7 +216,7 @@ func (m *volatileMemory) GetCallerIdentity(_ context.Context, userID, workspaceI
 	identity := core.CallerIdentity{ID: user.ID, Email: user.Email, DisplayName: user.DisplayName}
 	if workspaceID != "" {
 		binding, member := m.memberships[memoryScopedKey{workspace: workspaceID, id: userID}]
-		if !member {
+		if !member || m.archivedLocked(workspaceID) {
 			return core.CallerIdentity{}, ErrNotFound
 		}
 		identity.Role = binding.Role
@@ -997,7 +1001,7 @@ func (m *volatileMemory) AuthorizeWorkspaceUsers(_ context.Context, userIDs []st
 	out := make(map[string]bool, len(userIDs))
 	for _, userID := range userIDs {
 		binding, ok := m.memberships[memoryScopedKey{workspace: workspaceID, id: userID}]
-		out[userID] = ok && core.RoleAllows(binding.Role, capability)
+		out[userID] = ok && !m.archivedLocked(workspaceID) && core.RoleAllows(binding.Role, capability)
 	}
 	return out, nil
 }
@@ -1023,7 +1027,7 @@ func (m *volatileMemory) loadWorkspaceRole(userID, workspaceID string) func() (c
 		m.mu.RLock()
 		defer m.mu.RUnlock()
 		binding, ok := m.memberships[memoryScopedKey{workspace: workspaceID, id: userID}]
-		if !ok {
+		if !ok || m.archivedLocked(workspaceID) {
 			return "", false, nil
 		}
 		return binding.Role, true, nil
@@ -1039,7 +1043,7 @@ func (m *volatileMemory) ListWorkspacesForUser(_ context.Context, userID string)
 		if key.id != userID {
 			continue
 		}
-		if record, ok := m.workspaces[key.workspace]; ok {
+		if record, ok := m.workspaces[key.workspace]; ok && !record.Archived {
 			result = append(result, record.Workspace)
 		}
 	}
@@ -1126,7 +1130,9 @@ func (m *volatileMemory) GrantWorkspaceRole(ctx context.Context, email, workspac
 	}
 	m.lock()
 	defer m.unlock()
-	if _, ok := m.workspaces[workspaceID]; !ok {
+	// An archived workspace refuses a role change as a missing one does, so a
+	// change that lost the race with an archive cannot alter who can restore it.
+	if record, ok := m.workspaces[workspaceID]; !ok || record.Archived {
 		return core.MembershipGrant{}, fmt.Errorf("%w: workspace membership", ErrNotFound)
 	}
 	now := time.Now().UTC()
@@ -1204,7 +1210,7 @@ func (m *volatileMemory) RevokeWorkspaceRole(ctx context.Context, userID, worksp
 	}
 	m.lock()
 	defer m.unlock()
-	if _, ok := m.workspaces[workspaceID]; !ok {
+	if record, ok := m.workspaces[workspaceID]; !ok || record.Archived {
 		return fmt.Errorf("%w: workspace membership", ErrNotFound)
 	}
 	key := memoryScopedKey{workspace: workspaceID, id: userID}

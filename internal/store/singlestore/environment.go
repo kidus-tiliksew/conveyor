@@ -536,7 +536,7 @@ func (s *Store) RevokeEnvironmentKey(ctx context.Context, environmentID, keyID s
 func (s *Store) readEnvironmentKey(ctx context.Context, hash []byte) (store.VerifiedEnvironmentKey, error) {
 	var verified store.VerifiedEnvironmentKey
 	var stored []byte
-	err := backendRow(ctx, s.db, "SELECT k.key_hash,k.workspace_id,k.environment_id,k.id,k.label FROM environment_keys k JOIN environments e ON e.workspace_id=k.workspace_id AND e.id=k.environment_id WHERE k.key_hash=? AND k.revoked_at IS NULL AND e.archived=0", hash).
+	err := backendRow(ctx, s.db, "SELECT k.key_hash,k.workspace_id,k.environment_id,k.id,k.label FROM environment_keys k JOIN environments e ON e.workspace_id=k.workspace_id AND e.id=k.environment_id JOIN workspaces w ON w.id=k.workspace_id WHERE k.key_hash=? AND k.revoked_at IS NULL AND e.archived=0 AND w.archived=FALSE", hash).
 		Scan(&stored, &verified.Workspace, &verified.EnvironmentID, &verified.KeyID, &verified.Label)
 	if errors.Is(err, sql.ErrNoRows) {
 		return store.VerifiedEnvironmentKey{}, store.ErrInvalidEnvironmentKey

@@ -87,7 +87,7 @@ func (s *Store) GetWorkspaceGitHubWebhookSecretForUse(ctx context.Context, id st
 		return "", err
 	}
 	var nonce, ciphertext []byte
-	err := s.boundary.QueryRow(ctx, `SELECT secret_nonce,secret_ciphertext FROM workspace_github_webhook_secrets WHERE workspace_id=$1`, id).Scan(&nonce, &ciphertext)
+	err := s.boundary.QueryRow(ctx, `SELECT s.secret_nonce,s.secret_ciphertext FROM workspace_github_webhook_secrets s JOIN workspaces w ON w.id=s.workspace_id AND NOT w.archived WHERE s.workspace_id=$1`, id).Scan(&nonce, &ciphertext)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", store.ErrNotFound
 	}

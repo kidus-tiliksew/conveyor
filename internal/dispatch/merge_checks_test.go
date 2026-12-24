@@ -2,13 +2,17 @@ package dispatch
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"reflect"
 	"testing"
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/nextaction"
 	"github.com/kidus-tiliksew/conveyor/internal/pipeline"
 	"github.com/kidus-tiliksew/conveyor/internal/queue"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
@@ -33,6 +37,101 @@ func TestRealCommitChecksReaderRefusesWithoutWorkspaceApp(t *testing.T) {
 	_, err := realCommitChecksReader(d)(ctx, "acme/app", "abc")
 	if github.ErrorCategory(err) != github.ForgePermission {
 		t.Fatalf("err = %v, want the permission category", err)
+	}
+
+	// The merge that the read holds, the wait and the hold name the repository
+	// only when the App gives no access. A refusal by GitHub's check endpoint
+	// keeps its own text. Both keep the step about the App's settings.
+	const (
+		refusedMessage = "GitHub refused to show the checks of the pull request to Conveyor."
+		refusedRead    = "GitHub refused the check-status read for lack of permission."
+	)
+	access := appAccessText("test", "acme/app")
+	for name, tc := range map[string]struct {
+		deny          func(*appAccessGitHub)
+		message, read string
+		served        int
+	}{
+		"no App":                  {func(g *appAccessGitHub) { g.connected = false }, access + ".", access, 0},
+		"an uncovered repository": {func(g *appAccessGitHub) { g.covered = []string{"acme/other"} }, access + ".", access, 0},
+		"a refused check read": {func(g *appAccessGitHub) {
+			g.fail["GET /repos/acme/app/commits/head/check-runs"] = appAccessStatus(403, nil)
+		}, refusedMessage, refusedRead, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, st, task, d := approvedMergeFixture(t, "acme/app")
+			if err := st.BindTaskApproval(ctx, task.ID, "head"); err != nil {
+				t.Fatal(err)
+			}
+			g, wired, _ := newAppAccess(t, st, "test", config.Repo{Name: "app", GitHub: "acme/app"})
+			d.GitHubApps, d.WorkspaceGitHubApps = wired.GitHubApps, wired.WorkspaceGitHubApps
+			reads, merges := 0, 0
+			read := realCommitChecksReader(d)
+			d.ReadCommitChecks = func(ctx context.Context, repo, sha string) (github.CheckStatus, error) {
+				reads++
+				return read(ctx, repo, sha)
+			}
+			d.ViewPullRequest = func(context.Context, string, string) (github.PullRequest, error) {
+				return github.PullRequest{Number: 41, State: "open", Mergeable: "MERGEABLE", Merged: merges > 0, HeadSHA: "head", BaseSHA: "base"}, nil
+			}
+			d.RequestMerge = func(context.Context, string, int) error { merges++; return nil }
+			tc.deny(g)
+			task, err := st.GetTask(ctx, task.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = d.MergeApprovedTaskAutomatically(ctx, task)
+			var refusal *core.Refusal
+			if reads != 1 || g.served != tc.served || !errors.Is(err, ErrCheckStatusHeld) || !errors.As(err, &refusal) || github.ErrorCategory(err) != github.ForgePermission {
+				t.Fatalf("reads=%d refused=%d err=%v", reads, g.served, err)
+			}
+			body := refusal.Body()
+			want := core.RefusalBody{Error: "merge_checks_permission", Message: tc.message, Unchanged: "Conveyor did not merge the pull request.",
+				NextStep: &core.RefusalStep{Actor: core.RefusalOperator, Text: CheckReadRemedy}}
+			if !reflect.DeepEqual(body, want) {
+				t.Fatalf("refusal\n got %+v\nwant %+v", body, want)
+			}
+			text := tc.message + " Conveyor did not merge the pull request. Next: The operator: " + CheckReadRemedy
+			if body.CommandText() != text || body.ToolText("") != "merge_checks_permission: "+text {
+				t.Fatalf("texts\n got %q\n and %q\nwant %q", body.CommandText(), body.ToolText(""), text)
+			}
+			requireNoAppAccessSecret(t, text+err.Error())
+			// The recorded text stands alone, so it has no full stop.
+			failures := map[string]string{}
+			events, err := st.ListEvents(ctx, task.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, event := range events {
+				if event.Kind != store.EventCheckHold && event.Kind != store.EventCheckPending {
+					continue
+				}
+				requireNoAppAccessSecret(t, string(event.Payload))
+				var payload struct {
+					Failure string `json:"read_failure"`
+					Reason  string `json:"reason"`
+					Remedy  string `json:"remedy"`
+				}
+				if err := json.Unmarshal(event.Payload, &payload); err != nil {
+					t.Fatal(err)
+				}
+				if payload.Reason != nextaction.CheckHoldPermission || event.Kind == store.EventCheckHold && payload.Remedy != CheckReadRemedy {
+					t.Fatalf("%s payload %s", event.Kind, event.Payload)
+				}
+				failures[event.Kind] = payload.Failure
+			}
+			if want := map[string]string{store.EventCheckHold: tc.read, store.EventCheckPending: tc.read}; !maps.Equal(failures, want) || merges != 0 {
+				t.Fatalf("recorded %q, want %q, merges=%d", failures, want, merges)
+			}
+			g.connected, g.covered = true, []string{"acme/app"}
+			clear(g.fail)
+			if task, err = st.GetTask(ctx, task.ID); err != nil {
+				t.Fatal(err)
+			}
+			if err = d.MergeApprovedTaskAutomatically(ctx, task); err != nil || reads != 2 || merges != 1 {
+				t.Fatalf("with access: reads=%d merges=%d err=%v", reads, merges, err)
+			}
+		})
 	}
 }
 

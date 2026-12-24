@@ -100,13 +100,14 @@ func AppPermission(workspace string) error {
 
 // AppRepositoryPermission is AppPermission for an act that addressed one
 // repository, so the failure names that repository as well as the workspace
-// and the remedy (req-delivery-and-forge AC-1.4). An empty slug has nothing to
-// name and answers AppPermission.
+// and the remedy. Its inner error is typed, so a surface that hides forge text
+// can still show this one. An empty slug has nothing to name and answers
+// AppPermission.
 func AppRepositoryPermission(workspace, slug string) error {
 	if slug == "" {
 		return AppPermission(workspace)
 	}
-	return PermissionError(fmt.Errorf("workspace %s GitHub App is missing, revoked, suspended, or lacks access to repository %s; connect the GitHub App in workspace settings", workspace, slug))
+	return PermissionError(&core.AppRepositoryAccessError{Workspace: workspace, Repository: slug})
 }
 func (c *AppClient) runner(token, workspace string) AppRunner {
 	if c.Runner != nil {
@@ -252,6 +253,82 @@ func (c *AppClient) WorkspaceToken(ctx context.Context, st AppStore, workspace s
 	return c.Token(ctx, workspace, app)
 }
 
+// RepositoryToken returns the workspace installation's token for an act on
+// slugs, after it checks in order that the installation covers each of them. A
+// permission failure names the repository that the act addressed, because the
+// token request itself knows none. With no slug nothing can be named or
+// checked, so the token answers alone. Every other failure keeps its category
+// and its reset time.
+func (c *AppClient) RepositoryToken(ctx context.Context, st AppStore, workspace string, slugs ...string) (string, error) {
+	first := ""
+	if len(slugs) > 0 {
+		first = slugs[0]
+	}
+	// An act without a workspace never reaches the store.
+	if strings.TrimSpace(workspace) == "" {
+		return "", AppRepositoryPermission(workspace, first)
+	}
+	token, err := c.WorkspaceToken(ctx, st, workspace)
+	if err != nil {
+		if ErrorCategory(err) == ForgePermission {
+			return "", AppRepositoryPermission(workspace, first)
+		}
+		return "", err
+	}
+	for _, slug := range slugs {
+		if err := c.RequireRepository(ctx, workspace, token, slug); err != nil {
+			return "", err
+		}
+	}
+	return token, nil
+}
+
+// repositorySnapshot keeps the first repository list that one pass read. The
+// client, workspace and token say whose list it is.
+type repositorySnapshot struct {
+	mu        sync.Mutex
+	client    *AppClient
+	workspace string
+	token     string
+	repos     map[string]bool
+}
+
+type repositorySnapshotKey struct{}
+
+// WithRepositorySnapshot is for one issue poll pass over many repositories.
+// Under the returned context RequireRepository reads the installation's
+// repository list once and answers every later check from it. loaded reports
+// whether that list was read: before it is, a permission failure means that the
+// list itself failed, and not that one repository is absent. The list lives in
+// this context only, so the next pass reads it again.
+func WithRepositorySnapshot(ctx context.Context) (snapshot context.Context, loaded func() bool) {
+	s := &repositorySnapshot{}
+	return context.WithValue(ctx, repositorySnapshotKey{}, s), func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.repos != nil
+	}
+}
+
+// coveredRepositories is Repositories, answered from the pass's snapshot when
+// ctx carries one for the same client, workspace and token.
+func (c *AppClient) coveredRepositories(ctx context.Context, workspace, token string) (map[string]bool, error) {
+	s, ok := ctx.Value(repositorySnapshotKey{}).(*repositorySnapshot)
+	if !ok {
+		return c.Repositories(ctx, workspace, token)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.repos != nil && s.client == c && s.workspace == workspace && s.token == token {
+		return s.repos, nil
+	}
+	repos, err := c.Repositories(ctx, workspace, token)
+	if err == nil && s.repos == nil {
+		s.client, s.workspace, s.token, s.repos = c, workspace, token, repos
+	}
+	return repos, err
+}
+
 var appSlugPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9-]*$`)
 var manifestCodePattern = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 
@@ -325,7 +402,7 @@ func (c *AppClient) ConvertManifest(ctx context.Context, code string) (core.Work
 // RequireRepository makes uncovered installation access a permission failure
 // before a monitor operation reaches a repository endpoint.
 func (c *AppClient) RequireRepository(ctx context.Context, workspace, token, slug string) error {
-	repos, err := c.Repositories(ctx, workspace, token)
+	repos, err := c.coveredRepositories(ctx, workspace, token)
 	if err != nil {
 		if ErrorCategory(err) == ForgePermission {
 			return AppRepositoryPermission(workspace, slug)

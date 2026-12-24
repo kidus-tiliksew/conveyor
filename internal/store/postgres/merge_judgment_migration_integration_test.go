@@ -14,7 +14,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
 
-const mergeJudgedMigrationVersion = 209
+const mergeJudgedMigrationVersion = 210
 
 var scopeCheckKind = regexp.MustCompile(`'([a-z_]+\.[a-z_]+)'::text`)
 
@@ -94,7 +94,7 @@ func TestMergeJudgmentScopeMigrationIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	var applied int
-	if err := st.pool.QueryRow(ctx, `SELECT count(*) FROM conveyor_schema_migrations WHERE version=$1 AND name='209_system_design_merge_judged.sql'`, mergeJudgedMigrationVersion).Scan(&applied); err != nil || applied != 1 {
+	if err := st.pool.QueryRow(ctx, `SELECT count(*) FROM conveyor_schema_migrations WHERE version=$1 AND name='210_system_design_merge_judged.sql'`, mergeJudgedMigrationVersion).Scan(&applied); err != nil || applied != 1 {
 		t.Fatalf("migration ledger rows=%d err=%v", applied, err)
 	}
 	if after := rowsAsJSON(t, ctx, st.pool, ledger); !slices.Equal(after, recorded) {

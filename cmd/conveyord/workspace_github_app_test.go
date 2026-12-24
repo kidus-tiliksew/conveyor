@@ -141,3 +141,72 @@ func TestWorkspaceGitHubAppResolverUsesInstallationIdentity(t *testing.T) {
 		t.Fatal("forge credential in event")
 	}
 }
+
+// monitorAccessStore is an App store that a test disconnects.
+type monitorAccessStore struct {
+	app core.WorkspaceGitHubAppCredential
+	err error
+}
+
+func (s *monitorAccessStore) GetWorkspaceGitHubAppForUse(context.Context, string) (core.WorkspaceGitHubAppCredential, error) {
+	return s.app, s.err
+}
+
+// TestMonitorAppAccess: the monitor of a repository names it when the App gives
+// no access, and gets no runner. Another failure names none. The same monitor
+// gets its runner once access is back.
+func TestMonitorAppAccess(t *testing.T) {
+	const denied = "workspace acme-space GitHub App is missing, revoked, suspended, or lacks access to repository acme/rocket; connect the GitHub App in workspace settings"
+	const token, response = "opaque-monitor-token", "opaque-monitor-response"
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	connected := core.WorkspaceGitHubAppCredential{WorkspaceGitHubAppStatus: core.WorkspaceGitHubAppStatus{Connected: true, WorkspaceID: "acme-space", AppID: 41, InstallationID: 12},
+		PrivateKey: string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}))}
+	for name, tc := range map[string]struct {
+		app      core.WorkspaceGitHubAppCredential
+		status   int
+		covered  string
+		category github.ForgeErrorCategory
+		want     string
+		requests int
+	}{
+		"no App":                  {core.WorkspaceGitHubAppCredential{}, 0, "acme/rocket", github.ForgePermission, denied, 0},
+		"a refused token":         {connected, http.StatusUnauthorized, "acme/rocket", github.ForgePermission, denied, 1},
+		"an uncovered repository": {connected, 0, "acme/other", github.ForgePermission, denied, 2},
+		"a server error":          {connected, http.StatusBadGateway, "acme/rocket", github.ForgeStatus, "GitHub App request failed: GitHub error status", 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			status, covered, requests := tc.status, tc.covered, 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests++
+				switch {
+				case r.URL.Path == "/app/installations/12/access_tokens" && status != 0:
+					w.WriteHeader(status)
+					fmt.Fprintf(w, `{"message":%q,"token":%q}`, response, token)
+				case r.URL.Path == "/app/installations/12/access_tokens":
+					_ = json.NewEncoder(w).Encode(map[string]any{"token": token, "expires_at": time.Now().Add(30 * time.Minute)})
+				case r.URL.Path == "/installation/repositories":
+					fmt.Fprintf(w, `{"repositories":[{"full_name":%q}]}`, covered)
+				default:
+					t.Errorf("unexpected GitHub endpoint %s", r.URL.Path)
+				}
+			}))
+			defer server.Close()
+			st := &monitorAccessStore{app: tc.app}
+			client := github.NewAppClient(server.Client(), server.URL)
+			runner, err := workspaceMonitorGitHubRunner(t.Context(), st, "acme-space", "acme/rocket", client)
+			if runner != nil || err == nil || err.Error() != tc.want || github.ErrorCategory(err) != tc.category {
+				t.Fatalf("runner=%t category=%q\n got %v\nwant %s", runner != nil, github.ErrorCategory(err), err, tc.want)
+			}
+			if requests < tc.requests || tc.requests == 0 && requests != 0 {
+				t.Fatalf("GitHub requests=%d, want %d", requests, tc.requests)
+			}
+			st.app, status, covered = connected, 0, "acme/rocket"
+			if runner, err = workspaceMonitorGitHubRunner(t.Context(), st, "acme-space", "acme/rocket", client); err != nil || runner == nil {
+				t.Fatalf("with access: runner=%t err=%v", runner != nil, err)
+			}
+		})
+	}
+}
