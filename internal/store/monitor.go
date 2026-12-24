@@ -528,6 +528,13 @@ func (m *memory) proposeDriftAmendmentLocked(ctx context.Context, workspace, key
 	if !exists {
 		return monitor.Drift{}, fmt.Errorf("%w: %s", monitor.ErrUnknownRequirementID, drift.RequirementID)
 	}
+	// An archived requirement can't confirm an amendment, so a proposal would
+	// leave the drift open with no way to close it. This comes before the
+	// current-version check because dismissing a requirement's only proposal
+	// archives it with no current version.
+	if requirement.Archived {
+		return monitor.Drift{}, &RequirementArchivedError{RequirementID: requirement.ID}
+	}
 	if requirement.CurrentVersion == 0 {
 		return monitor.Drift{}, fmt.Errorf("%w: requirement %s has no confirmed current version", monitor.ErrRequirementIDInvalid, drift.RequirementID)
 	}
