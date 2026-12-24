@@ -45,6 +45,30 @@ func reach(t *testing.T, what string, cond func() bool) {
 
 // loopsIn counts the goroutines that are inside the named runtime method.
 func loopsIn(methods ...string) int {
+	count := 0
+	for _, stack := range goroutineStacks() {
+		if slices.ContainsFunc(methods, func(method string) bool { return strings.Contains(stack, method+"(") }) {
+			count++
+		}
+	}
+	return count
+}
+
+// loopsBlockedIn counts the goroutines that wait in a select of the named
+// runtime method itself. One that only passes through it does not count.
+func loopsBlockedIn(method string) int {
+	count := 0
+	for _, stack := range goroutineStacks() {
+		if state, frames, _ := strings.Cut(stack, "\n"); strings.Contains(state, "[select") {
+			if frame, _, _ := strings.Cut(frames, "\n"); strings.Contains(frame, method+"(") {
+				count++
+			}
+		}
+	}
+	return count
+}
+
+func goroutineStacks() []string {
 	buffer := make([]byte, 1<<20)
 	for {
 		if n := runtime.Stack(buffer, true); n < len(buffer) {
@@ -53,13 +77,7 @@ func loopsIn(methods ...string) int {
 		}
 		buffer = make([]byte, 2*len(buffer))
 	}
-	count := 0
-	for _, stack := range strings.Split(string(buffer), "\n\n") {
-		if slices.ContainsFunc(methods, func(method string) bool { return strings.Contains(stack, method+"(") }) {
-			count++
-		}
-	}
-	return count
+	return strings.Split(string(buffer), "\n\n")
 }
 
 // subscriptions counts the open subscriptions of a hub.
@@ -447,7 +465,7 @@ func TestDropRestoreBarrier(t *testing.T) {
 		if loads := len(r.log.traced("ws load")); loads != 1 {
 			t.Fatalf("%d index loads before the blocked old outcome, want the 1 of the first run", loads)
 		}
-		return loopsIn("awaitStart") == 4
+		return loopsBlockedIn("awaitStart") == 4
 	})
 	reach(t, "the wait holds more subscriptions than the 2 of the live workspace", func() bool { return subscriptions(r.log.Changes()) == 2 })
 	close(write)
