@@ -170,6 +170,53 @@ func assertNoExecutorDetail(t *testing.T, cfg *Config) {
 	}
 }
 
+// retiredValuesDeployment holds retired keys whose values the earlier validation
+// would refuse.
+const retiredValuesDeployment = `workspace: default
+database: {url: "postgres://db.invalid/conveyor"}
+execution_settings:
+  control_plane:
+    triage: {model: gpt-luna, timeout: 20m}
+  spec: {harness: "not a harness!", model: "", model_policy: bogus, effort: extreme, timeout: 45m}
+  implementation: {harness: missing, model_policy: harness_default, effort: maximal, timeout: 3h}
+  review: {execution: sideways, fallback_harness: missing, timeout: 50m}
+harnesses:
+  - {name: "bad name!", mcp_transport: carrier-pigeon, command: []}
+setups:
+  - {name: ""}
+default_setup: nope
+review:
+  seats:
+    - {model: "", harness: missing, effort: extreme}
+    - {}
+routing:
+  stages:
+    triage: {harness: codex, execution: mcp}
+    implement: {model: x, model_policy: nonsense, harness: missing, harnesses: [a], model_tier: big, execution: in_process}
+repos: []
+`
+
+// sharedAnchorDeployment shares control-plane settings and a seat through anchors
+// and merge keys.
+const sharedAnchorDeployment = `workspace: default
+database: {url: "postgres://db.invalid/conveyor"}
+execution_settings:
+  control_plane:
+    triage: &control {model: gpt-luna, effort: high, timeout: 20m}
+    planning: *control
+  spec:
+    <<: *control
+    timeout: 45m
+  implementation:
+    <<: [*control]
+    harness: codex
+    timeout: 3h
+review:
+  seats:
+    - &seat {model: gpt-terra, effort: high}
+    - *seat
+`
+
 // DEC-56(2), DEC-56(3); component-runtime "Configuration scopes": a file in
 // the pre-DEC-56 init shape loads with its executor keys ignored and named,
 // its policy and control-plane settings kept, and unknown keys still refused.
@@ -225,29 +272,7 @@ func TestDeploymentLoadIgnoresLegacyExecutorKeys(t *testing.T) {
 		}
 	})
 	t.Run("invalid retired values never validate", func(t *testing.T) {
-		data := []byte(`workspace: default
-database: {url: "postgres://db.invalid/conveyor"}
-execution_settings:
-  control_plane:
-    triage: {model: gpt-luna, timeout: 20m}
-  spec: {harness: "not a harness!", model: "", model_policy: bogus, effort: extreme, timeout: 45m}
-  implementation: {harness: missing, model_policy: harness_default, effort: maximal, timeout: 3h}
-  review: {execution: sideways, fallback_harness: missing, timeout: 50m}
-harnesses:
-  - {name: "bad name!", mcp_transport: carrier-pigeon, command: []}
-setups:
-  - {name: ""}
-default_setup: nope
-review:
-  seats:
-    - {model: "", harness: missing, effort: extreme}
-    - {}
-routing:
-  stages:
-    triage: {harness: codex, execution: mcp}
-    implement: {model: x, model_policy: nonsense, harness: missing, harnesses: [a], model_tier: big, execution: in_process}
-repos: []
-`)
+		data := []byte(retiredValuesDeployment)
 		var warnings warningLog
 		cfg, err := ParseDeployment(data, "inline.yaml", warnings.logf)
 		if err != nil {
@@ -274,24 +299,7 @@ repos: []
 		}
 	})
 	t.Run("aliases and merge keys keep shared control-plane anchors", func(t *testing.T) {
-		data := []byte(`workspace: default
-database: {url: "postgres://db.invalid/conveyor"}
-execution_settings:
-  control_plane:
-    triage: &control {model: gpt-luna, effort: high, timeout: 20m}
-    planning: *control
-  spec:
-    <<: *control
-    timeout: 45m
-  implementation:
-    <<: [*control]
-    harness: codex
-    timeout: 3h
-review:
-  seats:
-    - &seat {model: gpt-terra, effort: high}
-    - *seat
-`)
+		data := []byte(sharedAnchorDeployment)
 		var warnings warningLog
 		cfg, err := ParseDeployment(data, "aliases.yaml", warnings.logf)
 		if err != nil {
@@ -331,11 +339,12 @@ review:
 			}
 		}
 	})
-	t.Run("control-plane triage model is required", func(t *testing.T) {
-		_, err := ParseDeployment([]byte("workspace: default\nharnesses: []\n"), "missing.yaml", nil)
-		if err == nil || !strings.Contains(err.Error(), "execution_settings.control_plane.triage.model is required") {
-			t.Fatalf("err = %v", err)
+	t.Run("control-plane triage model is optional", func(t *testing.T) {
+		cfg, err := ParseDeployment([]byte("workspace: default\nharnesses: []\n"), "missing.yaml", nil)
+		if err != nil {
+			t.Fatal(err)
 		}
+		requireHostSettings(t, cfg, hostSettings{triage: fallbackHostTriple, planning: fallbackHostTriple, stages: defaultHostStages})
 	})
 	t.Run("no warning without retired keys", func(t *testing.T) {
 		data := []byte("workspace: default\nexecution_settings: {control_plane: {triage: {model: m}}}\n")
@@ -838,13 +847,12 @@ func TestDeploymentWithEveryRemovedKeyLoadsAndLogsNames(t *testing.T) {
 	}
 }
 
-// The legacy triage route keeps its earlier precedence: the control-plane
-// triage settings win, the route's model comes next, and its model_tier
-// alias supplies the model only when the route names none (DEC-132(3)).
-func TestDeploymentLegacyTriageRoutePrecedence(t *testing.T) {
-	for name, test := range map[string]struct {
-		document, model, effort string
-	}{
+type legacyTriageRouteCase struct{ document, model, effort string }
+
+// legacyTriageRouteCases are the legacy triage route spellings with the model
+// and effort each one resolves to.
+func legacyTriageRouteCases() map[string]legacyTriageRouteCase {
+	return map[string]legacyTriageRouteCase{
 		"control plane wins": {
 			document: "execution_settings: {control_plane: {triage: {model: control-model, effort: high}}}\nrouting: {stages: {triage: {model: route-model, model_tier: route-tier, effort: low}}}\n",
 			model:    "control-model", effort: "high",
@@ -865,7 +873,14 @@ func TestDeploymentLegacyTriageRoutePrecedence(t *testing.T) {
 			document: "routing: {stages: {triage: &shared {model: anchored-model, effort: minimal, timeout: 4m}, spec: *shared}}\n",
 			model:    "anchored-model", effort: "minimal",
 		},
-	} {
+	}
+}
+
+// The legacy triage route keeps its earlier precedence: the control-plane
+// triage settings win, the route's model comes next, and its model_tier
+// alias supplies the model only when the route names none (DEC-132(3)).
+func TestDeploymentLegacyTriageRoutePrecedence(t *testing.T) {
+	for name, test := range legacyTriageRouteCases() {
 		t.Run(name, func(t *testing.T) {
 			data := "workspace: default\n" + test.document
 			var warnings warningLog
@@ -998,5 +1013,354 @@ func TestDeploymentRiskModePresence(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// hostTriple is the model, effort, and time limit of one stage that runs inside
+// the server.
+type hostTriple struct{ model, effort, timeout string }
+
+// hostSettings are the settings a deployment file gives the server: triage,
+// planning, and the time limits of the spec, implement, review, and verify
+// stages. exploration and models are the planning values a file can also state.
+type hostSettings struct {
+	triage, planning hostTriple
+	stages           [4]string
+	exploration      int
+	models           []string
+}
+
+// The expected values are written out here. A test that read them from the
+// constants under test would accept any change to those constants.
+var (
+	fallbackHostTriple = hostTriple{"gpt-5.6-luna", "high", "20m"}
+	defaultHostStages  = [4]string{"30m", "4h", "1h", "1h"}
+)
+
+// setHostModelEnvironment sets every process model override and pins the other
+// variables the loader reads, so a comparison depends on the file alone and
+// shows that parsing ignores the overrides.
+func setHostModelEnvironment(t *testing.T) {
+	t.Helper()
+	for name, value := range map[string]string{
+		ControlPlaneModelEnv: "environment-general", TriageModelEnv: "environment-triage", PlanningModelEnv: "environment-planning",
+		"CONVEYOR_DATABASE_URL": "postgres://conveyor@db.invalid/conveyor", "CONVEYOR_DATABASE_MAX_CONNS": "", "CONVEYOR_SINGLESTORE_COMPRESS": "",
+	} {
+		t.Setenv(name, value)
+	}
+}
+
+// requireHostSettings compares the complete routing, execution settings, and
+// planning models, and the time limits of the workspace row the file seeds.
+func requireHostSettings(t *testing.T, cfg *Config, want hostSettings) {
+	t.Helper()
+	duration := func(text string) time.Duration {
+		parsed, err := time.ParseDuration(text)
+		if err != nil {
+			t.Fatalf("expected duration %q: %v", text, err)
+		}
+		return parsed
+	}
+	stages := map[string]StageRoute{}
+	limits := map[string]string{}
+	for i, stage := range []string{"spec", "implement", "review", "verify"} {
+		stages[stage] = StageRoute{Execution: ExecutionMCP, TimeoutText: want.stages[i], Timeout: duration(want.stages[i])}
+		limits[stage] = want.stages[i]
+	}
+	routing := Routing{Stages: stages, Triage: TriageRoute{
+		Model: want.triage.model, Effort: want.triage.effort, TimeoutText: want.triage.timeout, Timeout: duration(want.triage.timeout),
+	}}
+	exploration := want.exploration
+	if exploration == 0 {
+		exploration = 10000
+	}
+	settings := &ContextualExecutionSettings{
+		ControlPlane: ControlPlaneSettings{
+			Triage: ModelTimeoutSettings{Model: want.triage.model, Effort: want.triage.effort, TimeoutText: want.triage.timeout},
+			Planning: PlanningSettings{
+				Model: want.planning.model, Effort: want.planning.effort, TimeoutText: want.planning.timeout, ExplorationOutputTokens: exploration,
+				Context: LineageContextSettings{Depth: 5, Nodes: 32, RenderableBytes: 262144, ArtifactRefs: 64, AuthorityNodes: 256},
+			},
+		},
+		Spec:           ImplementationSettings{TimeoutText: want.stages[0]},
+		Implementation: ImplementationSettings{TimeoutText: want.stages[1]},
+		Review:         ReviewExecutionSettings{Execution: ExecutionMCP, TimeoutText: want.stages[2]},
+		Verify:         ImplementationSettings{TimeoutText: want.stages[3]},
+	}
+	models := want.models
+	if models == nil {
+		models = []string{want.planning.model}
+	}
+	if !reflect.DeepEqual(cfg.Routing, routing) {
+		t.Fatalf("routing = %+v, want %+v", cfg.Routing, routing)
+	}
+	if !reflect.DeepEqual(cfg.ExecutionSettings, settings) {
+		t.Fatalf("execution settings = %+v, want %+v", cfg.ExecutionSettings, settings)
+	}
+	if !reflect.DeepEqual(cfg.PlanningModels, models) {
+		t.Fatalf("planning models = %q, want %q", cfg.PlanningModels, models)
+	}
+	view := policyView(t, cfg)
+	if !reflect.DeepEqual(view.StageTimeouts, limits) || view.Planning != settings.ControlPlane.Planning ||
+		view.Triage != (TriageRoute{Model: want.triage.model, Effort: want.triage.effort, TimeoutText: want.triage.timeout}) {
+		t.Fatalf("seeded policy = %+v, want limits %v and the same triage and planning", view, limits)
+	}
+}
+
+// earlierInitDeployment is the file conveyor init wrote while it still stated
+// the models and time limits, byte for byte.
+const earlierInitDeployment = `database:
+    backend: postgres
+execution:
+    default_plan_state: needed
+    implement_concurrency: 1
+    merge_approval: true
+    progress_report_interval: ""
+    review_concurrency: 1
+    verify_stage: false
+execution_settings:
+    control_plane:
+        planning:
+            context:
+                artifact_refs: 0
+                authority_nodes: 0
+                depth: 0
+                nodes: 0
+                renderable_bytes: 0
+            effort: high
+            exploration_output_tokens: 0
+            model: gpt-5.6-luna
+            timeout: 20m
+        triage:
+            effort: high
+            model: gpt-5.6-luna
+            timeout: 20m
+    implementation:
+        timeout: 4h
+    review:
+        timeout: 1h
+    spec:
+        timeout: 30m
+max_bounces: 3
+monitor:
+    enabled: false
+    poll_interval: 1m
+    startup_window: 24h
+repos:
+    - base: main
+      github: example/app
+      name: app
+      url: https://github.com/example/app
+review:
+    seats:
+        - {}
+work_order_queue_timeout: 24h
+workspace: demo
+`
+
+// A file that already loads keeps every setting it gives the server. The
+// expected values were recorded with the loader that still required a triage
+// model, and the same test passes on that loader.
+func TestDeploymentHostCompatibility(t *testing.T) {
+	setHostModelEnvironment(t)
+	example, err := os.ReadFile(filepath.Join("..", "..", "conveyor.example.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	inherited := func(triage hostTriple, stages [4]string) hostSettings {
+		return hostSettings{triage: triage, planning: triage, stages: stages}
+	}
+	const file = "workspace: default\n"
+	const fullRoute = "routing: {stages: {triage: {model: r, effort: low, timeout: 9m}}}\n"
+	setup := hostSettings{
+		triage: hostTriple{"setup-triage-model", "medium", "25m"}, planning: hostTriple{"setup-planning-model", "low", "35m"},
+		stages: [4]string{"45m", "5h", "2h", "90m"}, exploration: 4000,
+	}
+	type row struct {
+		name, data string
+		want       hostSettings
+	}
+	rows := []row{
+		{"annotated example", string(example), inherited(hostTriple{"gpt-5.6-luna", "", "20m"}, defaultHostStages)},
+		{"earlier init output", earlierInitDeployment, inherited(fallbackHostTriple, defaultHostStages)},
+		{"init output with executor keys", string(legacyInitShapedDeployment(t)), inherited(fallbackHostTriple, defaultHostStages)},
+		{"init output that asks for no install", strings.ReplaceAll(string(legacyInitShapedDeployment(t)), "install_conveyor: true", "install_conveyor: false"), inherited(fallbackHostTriple, defaultHostStages)},
+		{"setup only", string(legacySetupDeployment(t, false)), setup},
+		{"setup over a stale projection", string(legacySetupDeployment(t, true)), setup},
+		{"every removed key", everyRemovedKeyDeployment, hostSettings{
+			triage: hostTriple{"route-triage", "low", "9m"}, planning: hostTriple{"deploy-planner", "low", "9m"}, stages: [4]string{"32m", "3h", "55m", "75m"}}},
+		{"retired values", retiredValuesDeployment, inherited(hostTriple{"gpt-luna", "", "20m"}, [4]string{"45m", "3h", "50m", "1h"})},
+		{"shared anchors", sharedAnchorDeployment, inherited(hostTriple{"gpt-luna", "high", "20m"}, [4]string{"45m", "3h", "1h", "1h"})},
+		{"model only", file + "execution_settings: {control_plane: {triage: {model: m}}}\n", inherited(hostTriple{"m", "", "2h0m0s"}, defaultHostStages)},
+		{"model with blank settings", file + "execution_settings: {control_plane: {triage: {model: m, effort: \"\", timeout: \"\"}, planning: {model: \"\", effort: \"\", timeout: \"\"}}}\n",
+			inherited(hostTriple{"m", "", "2h0m0s"}, defaultHostStages)},
+		{"model with a space as its limit", file + "execution_settings: {control_plane: {triage: {model: m, timeout: \" \"}}}\n", inherited(hostTriple{"m", "", "2h0m0s"}, defaultHostStages)},
+		{"route model beside its alias", file + "routing: {stages: {triage: {model: r, model_tier: t}}}\n", inherited(hostTriple{"r", "", "2h0m0s"}, defaultHostStages)},
+		{"route alias only", file + "routing: {stages: {triage: {model_tier: t}}}\n", inherited(hostTriple{"t", "", "2h0m0s"}, defaultHostStages)},
+		{"explicit settings over a route", file + "execution_settings: {control_plane: {triage: {model: m, effort: high, timeout: 8m}}}\n" + fullRoute,
+			inherited(hostTriple{"m", "high", "8m"}, defaultHostStages)},
+		{"route under a blank model and limit", file + "execution_settings: {control_plane: {triage: {model: \"\", effort: high, timeout: \"\"}}}\n" + fullRoute,
+			inherited(hostTriple{"r", "high", "9m"}, defaultHostStages)},
+	}
+	for name, test := range legacyTriageRouteCases() {
+		want := inherited(hostTriple{test.model, test.effort, "2h0m0s"}, defaultHostStages)
+		if strings.Contains(test.document, "timeout: 4m") {
+			want = inherited(hostTriple{test.model, test.effort, "4m"}, [4]string{"4m", "4h", "1h", "1h"})
+		}
+		rows = append(rows, row{"legacy triage route/" + name, file + test.document, want})
+	}
+	for _, tc := range riskModeCases() {
+		if tc.refusal != "" {
+			continue
+		}
+		for shape, prefix := range map[string]string{"current": "", "with retired detail": "harnesses: [{name: codex}]\n"} {
+			rows = append(rows, row{"risk policy/" + tc.name + "/" + shape,
+				file + prefix + "execution_settings: {control_plane: {triage: {model: fixture-model}}}\n" + tc.yaml,
+				inherited(hostTriple{"fixture-model", "", "2h0m0s"}, defaultHostStages)})
+		}
+	}
+	for _, tc := range rows {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := ParseDeployment([]byte(tc.data), "existing.yaml", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireHostSettings(t, cfg, tc.want)
+			// Rendering writes the settings out, and the written file gives
+			// them again.
+			rendered, err := MarshalDeployment(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			again, err := ParseDeployment(rendered, "rendered.yaml", nil)
+			if err != nil {
+				t.Fatalf("the rendered file does not load: %v", err)
+			}
+			requireHostSettings(t, again, tc.want)
+		})
+	}
+}
+
+// A file that names no triage model takes the built-in triage settings and keeps
+// each setting it does state. A refusal of a stated value stays, with and
+// without a model.
+func TestDeploymentHostDefaults(t *testing.T) {
+	setHostModelEnvironment(t)
+	const file = "workspace: default\n"
+	triage := func(body string) string {
+		return file + "execution_settings: {control_plane: {triage: {" + body + "}}}\n"
+	}
+	planning := func(body string) string {
+		return file + "execution_settings: {control_plane: {planning: {" + body + "}}}\n"
+	}
+	route := func(body string) string {
+		return file + "routing: {stages: {triage: {" + body + "}}}\n"
+	}
+	with := func(triage, planning hostTriple) hostSettings {
+		return hostSettings{triage: triage, planning: planning, stages: defaultHostStages}
+	}
+	low, sevenMinutes := hostTriple{"gpt-5.6-luna", "low", "20m"}, hostTriple{"gpt-5.6-luna", "high", "7m"}
+	nineMinutes := hostTriple{"gpt-5.6-luna", "high", "9m"}
+	for _, tc := range []struct {
+		name, data string
+		want       hostSettings
+	}{
+		{"nothing stated", file, with(fallbackHostTriple, fallbackHostTriple)},
+		{"blank settings", triage(`model: "", effort: "", timeout: ""`), with(fallbackHostTriple, fallbackHostTriple)},
+		{"spaces as settings", triage(`model: " ", effort: " ", timeout: " "`), with(fallbackHostTriple, fallbackHostTriple)},
+		{"effort only", triage("effort: low"), with(low, low)},
+		{"limit only", triage("timeout: 7m"), with(sevenMinutes, sevenMinutes)},
+		{"planning only", planning("model: p, effort: medium, timeout: 8m"), with(fallbackHostTriple, hostTriple{"p", "medium", "8m"})},
+		{"planning model and spec limit", file + "execution_settings: {control_plane: {planning: {model: p}}, spec: {timeout: 40m}}\n", hostSettings{
+			triage: fallbackHostTriple, planning: hostTriple{"p", "high", "20m"}, stages: [4]string{"40m", "4h", "1h", "1h"}}},
+		{"route effort only", route("effort: low"), with(low, low)},
+		{"route limit only", route("timeout: 9m"), with(nineMinutes, nineMinutes)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := ParseDeployment([]byte(tc.data), "fallback.yaml", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireHostSettings(t, cfg, tc.want)
+		})
+	}
+	const triageLimit = "execution_settings.control_plane.triage.timeout must be a positive duration"
+	const planningLimit = "execution_settings.control_plane.planning.timeout must be a positive duration"
+	for _, tc := range []struct{ name, stage, setting, refusal string }{
+		{"triage zero", "triage", "timeout: 0", triageLimit},
+		{"triage zero seconds", "triage", "timeout: 0s", triageLimit},
+		{"triage negative limit", "triage", "timeout: -5m", triageLimit},
+		{"triage unknown effort", "triage", "effort: extreme", "execution_settings.control_plane.triage.effort must be minimal, low, medium, or high"},
+		{"planning zero", "planning", "timeout: 0", planningLimit},
+		{"planning zero seconds", "planning", "timeout: 0s", planningLimit},
+		{"planning negative limit", "planning", "timeout: -5m", planningLimit},
+		{"planning unknown effort", "planning", "effort: extreme", "execution_settings.control_plane.planning.effort must be minimal, low, medium, or high"},
+	} {
+		t.Run("refused/"+tc.name, func(t *testing.T) {
+			model := "triage: {model: m}, planning: {" + tc.setting + "}"
+			if tc.stage == "triage" {
+				model = "triage: {model: m, " + tc.setting + "}"
+			}
+			for _, data := range []string{
+				file + "execution_settings: {control_plane: {" + tc.stage + ": {" + tc.setting + "}}}\n",
+				file + "execution_settings: {control_plane: {" + model + "}}\n",
+			} {
+				if cfg, err := ParseDeployment([]byte(data), "refused.yaml", nil); cfg != nil || err == nil || !strings.Contains(err.Error(), tc.refusal) {
+					t.Fatalf("%s: config=%v err=%v, want %q", data, cfg != nil, err, tc.refusal)
+				}
+			}
+		})
+	}
+	// Only the stage route is a legacy spelling. A triage key directly under
+	// routing was never one, and stays unknown.
+	t.Run("routing.triage is unknown", func(t *testing.T) {
+		_, err := ParseDeployment([]byte(file+"routing: {triage: {model: r}}\n"), "route.yaml", nil)
+		if err == nil || !strings.Contains(err.Error(), "field triage not found") {
+			t.Fatalf("err = %v, want the unknown-key refusal", err)
+		}
+	})
+	t.Run("other callers still need a model", func(t *testing.T) {
+		_, err := normalizeDeployment(&Config{Workspace: "default"}, "in code")
+		if err == nil || !strings.Contains(err.Error(), "execution_settings.control_plane.triage.model is required") {
+			t.Fatalf("err = %v", err)
+		}
+	})
+}
+
+// The process model variables apply when a stage runs, over the parsed value:
+// the stage's own variable first, then the general one, then the file.
+func TestDeploymentHostModelResolution(t *testing.T) {
+	const general, triage, planning = ControlPlaneModelEnv, TriageModelEnv, PlanningModelEnv
+	const file = "gpt-5.6-luna"
+	for _, tc := range []struct {
+		name                     string
+		environment              map[string]string
+		wantTriage, wantPlanning string
+	}{
+		{"no variable", nil, file, file},
+		{"general only", map[string]string{general: "g"}, "g", "g"},
+		{"triage over general", map[string]string{general: "g", triage: "t"}, "t", "g"},
+		{"planning over general", map[string]string{general: "g", planning: "p"}, "g", "p"},
+		{"both over general", map[string]string{general: "g", triage: "t", planning: "p"}, "t", "p"},
+		{"both without general", map[string]string{triage: "t", planning: "p"}, "t", "p"},
+		{"blank stage variables", map[string]string{general: "g", triage: " ", planning: " "}, "g", "g"},
+		{"all blank", map[string]string{general: " ", triage: "", planning: " "}, file, file},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, name := range []string{general, triage, planning} {
+				t.Setenv(name, tc.environment[name])
+			}
+			cfg, err := ParseDeployment([]byte("workspace: default\n"), "models.yaml", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireHostSettings(t, cfg, hostSettings{triage: fallbackHostTriple, planning: fallbackHostTriple, stages: defaultHostStages})
+			if got := ResolveControlPlaneModel("triage", cfg.Routing.Triage.Model); got != tc.wantTriage {
+				t.Errorf("triage model = %q, want %q", got, tc.wantTriage)
+			}
+			if got := ResolveControlPlaneModel("planning", cfg.ExecutionSettings.ControlPlane.Planning.Model); got != tc.wantPlanning {
+				t.Errorf("planning model = %q, want %q", got, tc.wantPlanning)
+			}
+		})
 	}
 }
