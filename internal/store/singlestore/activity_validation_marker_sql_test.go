@@ -98,7 +98,7 @@ func TestMarkerFoldQueryShape(t *testing.T) {
 		t.Fatalf("the narrow read binds %d arguments, want %d", wantArgs, 2*markerTaskChunk+2)
 	}
 	markerTestsNoPayload(t, "narrow read", want)
-	for _, kind := range append([]string{"pipeline.bounced", "merge.failed", "review.completed", "work_order.released", "task.setup.changed"}, store.MarkerReviewRoundKinds...) {
+	for _, kind := range append([]string{"pipeline.bounced", "merge.failed", "review.completed", "work_order.released", "task.setup.changed", "verification.delivery_planned", "verification.delivery_failed", "verification.delivery_retry", "verification.delivery_published"}, store.MarkerReviewRoundKinds...) {
 		if !strings.Contains(want, "'"+kind+"'") {
 			t.Fatalf("the narrow read does not select %s", kind)
 		}

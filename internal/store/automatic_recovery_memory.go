@@ -87,7 +87,7 @@ func (m *memory) automaticRecoveryCandidateLocked(ctx context.Context, order cor
 	if order.RetrySuppressionReason != "" && order.RetrySuppressionReason != core.AttemptRetriesExhaustedReason {
 		return false
 	}
-	if order.Checkpoint != nil {
+	if order.Checkpoint.Open() {
 		return false
 	}
 	if !RecoverableStop(order, now) {
@@ -180,7 +180,8 @@ func (m *memory) applyAutomaticRecoveryLocked(ctx context.Context, taskID string
 }
 
 // recoveryMode selects the ledger and audit of one recovery transition: an
-// operator recovery resets the ledger, a mechanical recovery stamps it (AR-3),
+// operator recovery resets the ledger and marks the order's stop answered, a
+// mechanical recovery stamps the ledger and leaves the stop as it is (AR-3),
 // and an authority-confirmed recovery leaves it unchanged and clears the
 // answered checkpoint (feature-bounded-automatic-recovery AR-3a).
 type recoveryMode int
@@ -302,6 +303,7 @@ func (m *memory) recoverOrderLocked(ctx context.Context, order core.WorkOrder, r
 	case recoveryAuthorityConfirmed:
 		order.Checkpoint = nil
 	default:
+		order.Checkpoint = AnswerCheckpoint(ctx, order.Checkpoint, now)
 		ResetAutomaticRecoveryLedger(&order)
 	}
 	if order.Stage == core.StageImplement {
@@ -323,7 +325,7 @@ func (m *memory) recoverOrderLocked(ctx context.Context, order core.WorkOrder, r
 		payload["automatic"] = true
 		payload["recovery_number"] = number
 		payload["window_started_at"] = windowStart
-		payload["next_automatic_recovery_at"] = nil
+		payload["next_automatic_recovery_at"] = NextAutomaticRecoveryRecord(policy, number, now)
 		payload["reason"] = core.AutomaticRecoveryReason
 		eventCtx = WithActor(ctx, SystemActor("queue:"+order.JobID))
 	case recoveryAuthorityConfirmed:
@@ -357,6 +359,7 @@ func (m *memory) redispatchOrderLocked(ctx context.Context, order core.WorkOrder
 	if automatic {
 		number, windowStart = StampAutomaticRecovery(&order, policy, now)
 	} else {
+		order.Checkpoint = AnswerCheckpoint(ctx, order.Checkpoint, now)
 		ResetAutomaticRecoveryLedger(&order)
 		ClearAutomaticRecoveryExhaustion(&order)
 	}
@@ -374,7 +377,7 @@ func (m *memory) redispatchOrderLocked(ctx context.Context, order core.WorkOrder
 		payload["automatic"] = true
 		payload["recovery_number"] = number
 		payload["window_started_at"] = windowStart
-		payload["next_automatic_recovery_at"] = nil
+		payload["next_automatic_recovery_at"] = NextAutomaticRecoveryRecord(policy, number, now)
 		payload["request_id"] = requestID
 		payload["reason"] = core.AutomaticRecoveryReason
 		eventCtx = WithActor(ctx, SystemActor("queue:"+order.JobID))

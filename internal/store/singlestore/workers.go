@@ -296,6 +296,7 @@ func (s *Store) ReleaseWorkerClaimCommand(ctx context.Context, taskLease taskops
 		order.QueueEnteredAt = now
 		order.QueueDeadline = now.Add(queueTimeout)
 		order.OperatorDirection = ""
+		release.Checkpoint = store.ReleasedCheckpoint(release.Checkpoint)
 		order.Checkpoint = release.Checkpoint
 		order.UpdatedAt = now
 		if err = orderWrite(ctx, tx, order); err != nil {

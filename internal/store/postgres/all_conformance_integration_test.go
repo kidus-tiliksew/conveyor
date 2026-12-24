@@ -19,7 +19,9 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/changes"
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/dispatch"
 	"github.com/kidus-tiliksew/conveyor/internal/httpapi"
+	"github.com/kidus-tiliksew/conveyor/internal/queue"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/store/dbmetrics"
 	"github.com/kidus-tiliksew/conveyor/internal/store/postgres/db"
@@ -231,7 +233,38 @@ func TestPostgresConformanceIntegration(t *testing.T) {
 				if err != nil || tag.RowsAffected() == 0 {
 					t.Fatalf("restore superseded delivery: %v, rows %d", err, tag.RowsAffected())
 				}
-			}, DeliveryPassSkipsHeldKeys: true, RestoreHistoricalDelivery: func(t *testing.T, ctx context.Context, taskID string, generation int, state, errorClass string, next *time.Time) {
+			}, DeliveryPassSkipsHeldKeys: true, HoldDeliveryKey: func(t *testing.T, ctx context.Context, key string) func() {
+				t.Helper()
+				tx, err := st.pool.Begin(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err = lockVerificationDeliveryTx(ctx, tx, key); err != nil {
+					t.Fatalf("take the delivery lock: %v", err)
+				}
+				return func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }
+			}, HoldTaskRow: func(t *testing.T, ctx context.Context, taskID string) func() {
+				t.Helper()
+				tx, err := st.pool.Begin(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var id string
+				if err = tx.QueryRow(ctx, `SELECT id FROM tasks WHERE workspace_id=$1 AND id=$2 FOR UPDATE`, workspace, taskID).Scan(&id); err != nil {
+					t.Fatal(err)
+				}
+				return func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }
+			}, SummaryWorker: func(st store.Store, cfg *config.Config, forge storetest.SummaryForge) queue.Registration {
+				d := dispatch.New(st, cfg, nil)
+				d.ReadVerificationPR, d.WriteVerificationPR = forge.Read, forge.Write
+				d.WorkspaceGitHubApps, d.GitHubApps = forge.Apps, forge.Client
+				for _, registration := range d.Registrations(nil) {
+					if registration.Kind == (queue.VerificationPublicationArgs{}).Kind() {
+						return registration
+					}
+				}
+				panic("the daemon registers no verification summary job")
+			}, RestoreHistoricalDelivery: func(t *testing.T, ctx context.Context, taskID string, generation int, state, errorClass string, next *time.Time) {
 				t.Helper()
 				var raw []byte
 				if err := st.pool.QueryRow(ctx, `SELECT body FROM verification_publication_deliveries WHERE workspace_id=$1 AND task_id=$2 AND generation=$3 AND state='superseded'`, workspace, taskID, generation).Scan(&raw); err != nil {
@@ -402,6 +435,9 @@ func TestPostgresConformanceIntegration(t *testing.T) {
 				}); err != nil {
 					t.Fatal(err)
 				}
+			}, SeedLifecycleCorrectionEdge: func(t *testing.T, ctx context.Context, event core.Event) core.Event {
+				event.ID = 1
+				return postgresSeedEvents(t, st, ctx, 0, []core.Event{event})[0]
 			}, SeedStoredStaleWorkOrder: func(t *testing.T, ctx context.Context, orderID string, exhausted bool, scheduledAt time.Time) {
 				// A row the retired queue clock left; no command writes stale
 				// any more (component-work-orders invariant 5).
@@ -558,6 +594,16 @@ func TestPostgresConformanceIntegration(t *testing.T) {
 				return lastUsed.UTC()
 			}, OAuthDeploymentEvents: func(t *testing.T, ctx context.Context) []core.Event {
 				return oauthDeploymentEvents(t, ctx, st)
+			}, DeploymentEvents: func(t *testing.T, ctx context.Context, kindPrefix string) []core.Event {
+				return deploymentEvents(t, ctx, st, kindPrefix)
+			}, ReactivateUser: func(t *testing.T, ctx context.Context, userID string) {
+				t.Helper()
+				tag, err := st.pool.Exec(ctx, `UPDATE users SET status='active' WHERE id=$1 AND status='deactivated'`, userID)
+				if err != nil || tag.RowsAffected() != 1 {
+					t.Fatalf("reactivate account rows=%d err=%v", tag.RowsAffected(), err)
+				}
+			}, RevocationSnapshot: func(t *testing.T, ctx context.Context, email string) []storetest.RevocationRow {
+				return revocationRows(t, ctx, st, email)
 			}, AgeOAuthRecord: func(t *testing.T, ctx context.Context, table storetest.OAuthTable, id string, by time.Duration) {
 				ageOAuthRecord(t, ctx, st, table, id, by)
 			}, OAuthStoredRows: func(t *testing.T, ctx context.Context) []storetest.OAuthStoredRow {
@@ -681,12 +727,18 @@ func (l *conformanceReadLedger) drain(pending *map[string]uint64) map[string]uin
 	return drained
 }
 
-// oauthDeploymentEvents reads the appended OAuth audit records from the
-// deployment ledger itself; no workspace feed carries them
-// (component-identity-membership invariant 36).
+// oauthDeploymentEvents reads the appended OAuth audit records.
 func oauthDeploymentEvents(t *testing.T, ctx context.Context, st *Store) []core.Event {
 	t.Helper()
-	rows, err := st.pool.Query(ctx, `SELECT id,kind,actor_id,actor_role,payload_json,at FROM deployment_events WHERE starts_with(kind, 'identity.oauth_') ORDER BY at,id`)
+	return deploymentEvents(t, ctx, st, "identity.oauth_")
+}
+
+// deploymentEvents reads the appended audit records whose kind starts with the
+// literal kindPrefix from the deployment ledger itself; no workspace feed
+// carries them.
+func deploymentEvents(t *testing.T, ctx context.Context, st *Store, kindPrefix string) []core.Event {
+	t.Helper()
+	rows, err := st.pool.Query(ctx, `SELECT id,kind,actor_id,actor_role,payload_json,at FROM deployment_events WHERE starts_with(kind, $1) ORDER BY at,id`, kindPrefix)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -705,6 +757,42 @@ func oauthDeploymentEvents(t *testing.T, ctx context.Context, st *Store) []core.
 		t.Fatal(err)
 	}
 	return events
+}
+
+// revocationRows reads every stored identity row that belongs to email in one
+// statement, ordered by table and key.
+func revocationRows(t *testing.T, ctx context.Context, st *Store, email string) []storetest.RevocationRow {
+	t.Helper()
+	rows, err := st.pool.Query(ctx, `WITH owned AS (SELECT * FROM users WHERE email=$1)
+SELECT 'users' AS source, id AS key, '' AS account, status AS value, NULL::timestamptz AS expires, NULL::timestamptz AS redeemed, to_jsonb(owned)::text AS record FROM owned
+UNION ALL SELECT 'dashboard_sessions', s.id, s.user_id, '', NULL, NULL, to_jsonb(s)::text FROM dashboard_sessions s WHERE s.user_id IN (SELECT id FROM owned)
+UNION ALL SELECT 'workspace_role_bindings', b.workspace_id, b.user_id, b.role, NULL, NULL, to_jsonb(b)::text FROM workspace_role_bindings b WHERE b.user_id IN (SELECT id FROM owned)
+UNION ALL SELECT 'workspace_membership_invitations', i.workspace_id, '', i.role, NULL, NULL, to_jsonb(i)::text FROM workspace_membership_invitations i WHERE i.email=$1
+UNION ALL SELECT 'invitation_signin_tokens', l.id, COALESCE(l.user_id,''), '', l.expires_at, l.redeemed_at, to_jsonb(l)::text FROM invitation_signin_tokens l WHERE l.email=$1 OR l.user_id IN (SELECT id FROM owned)
+ORDER BY source, key, account`, email)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var out []storetest.RevocationRow
+	for rows.Next() {
+		var row storetest.RevocationRow
+		var expires, redeemed *time.Time
+		if err := rows.Scan(&row.Table, &row.ID, &row.UserID, &row.Value, &expires, &redeemed, &row.Record); err != nil {
+			t.Fatal(err)
+		}
+		if expires != nil {
+			row.ExpiresAt = expires.UTC()
+		}
+		if redeemed != nil {
+			row.RedeemedAt = redeemed.UTC()
+		}
+		out = append(out, row)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return out
 }
 
 // oauthTimeColumns lists every stored time of each OAuth table.

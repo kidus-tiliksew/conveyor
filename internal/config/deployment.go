@@ -69,6 +69,15 @@ func ParseDeployment(data []byte, path string, logf func(string, ...any)) (*Conf
 		return nil, fmt.Errorf("parse %s: %w", path, err)
 	}
 	c.packDirSet = packDirSet
+	// The deployment file seeds workspace rows as it stands, so its risk policy
+	// is resolved here by the same rule as a workspace save. A new row then
+	// states its mode and its full table, and a policy that a save refuses stops
+	// setup or startup before the database opens.
+	riskPolicy, err := normalizeRiskPolicy(c.RiskPolicy)
+	if err != nil {
+		return nil, fmt.Errorf("parse %s: %w", path, err)
+	}
+	c.RiskPolicy = riskPolicy
 	return normalizeDeployment(&c, path)
 }
 

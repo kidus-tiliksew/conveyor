@@ -865,6 +865,41 @@ func TestTaskHistoryKeepsTimelineHiddenKindsTechnical(t *testing.T) {
 	}
 }
 
+// TestHistoryCorrectionTechnicalOnly: a correction of old history is a record
+// for technical history. Both human lists show the visible event beside it and
+// never the correction.
+func TestHistoryCorrectionTechnicalOnly(t *testing.T) {
+	st := newLedgerStore(t, "corrected-task")
+	st.commit(
+		ledgerEvent("corrected-task", 1, time.Second, "merge.reconciled", `{"url":"https://example.test/pr/9"}`),
+		ledgerEvent("corrected-task", 2, 2*time.Second, store.TaskHistoryCorrected, `{"corrected_event_id":7,"space":"task","entity":"corrected-task","from":"running","command":"","to":"claiming","prior_state":"running","reason":"edge is absent from the canonical table"}`),
+	)
+	h := newHistoryHarness(t, st)
+	ids := func(events []historyEventJSON) []string {
+		var out []string
+		for _, event := range events {
+			out = append(out, event.ID+" "+event.Kind)
+		}
+		return out
+	}
+	visible, correction := "1 merge.reconciled", "2 "+store.TaskHistoryCorrected
+	technical, response := h.history(historyTokenA, "corrected-task", "?selection=technical&limit=10")
+	if response.Code != http.StatusOK || !slices.Equal(ids(technical.Events), []string{visible, correction}) {
+		t.Fatalf("technical page=%v (%d), want the visible event and the correction", ids(technical.Events), response.Code)
+	}
+	human, response := h.history(historyTokenA, "corrected-task", "?selection=human&limit=10")
+	if response.Code != http.StatusOK || !slices.Equal(ids(human.Events), []string{visible}) {
+		t.Fatalf("human page=%v (%d), want only the visible event", ids(human.Events), response.Code)
+	}
+	detail, _ := h.bounded("corrected-task")
+	if !slices.Equal(ids(detail.Events), []string{visible}) {
+		t.Fatalf("bounded view=%v, want only the visible event", ids(detail.Events))
+	}
+	if audit := h.get(historyTokenA, "/v1/tasks/corrected-task/audit/event/2"); audit.Code != http.StatusOK || !strings.Contains(audit.Body.String(), "edge is absent from the canonical table") {
+		t.Fatalf("audit read of the correction: %d %s", audit.Code, audit.Body.String())
+	}
+}
+
 func TestTaskEventPayloadIndexBoundsAndMinimalForm(t *testing.T) {
 	fields := map[string]any{"nested": map[string]any{"n": 1}, "text": "x", "list": []any{1}, "blob": strings.Repeat("p", 9000)}
 	for i := 0; i < 20; i++ {

@@ -21,13 +21,17 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/trigger/github"
 )
 
-// tokenApps serves one connected GitHub App credential for workspace alpha.
+// tokenApps serves one connected GitHub App credential for workspace alpha. It
+// checks the caller's scope as every store does, so a dropped context fails.
 type tokenApps struct {
 	store.WorkspaceGitHubAppStore
 	app core.WorkspaceGitHubAppCredential
 }
 
-func (a tokenApps) GetWorkspaceGitHubAppForUse(context.Context, string) (core.WorkspaceGitHubAppCredential, error) {
+func (a tokenApps) GetWorkspaceGitHubAppForUse(ctx context.Context, workspace string) (core.WorkspaceGitHubAppCredential, error) {
+	if err := store.CheckSecretReaderWorkspace(ctx, workspace, store.ErrNotFound); err != nil {
+		return core.WorkspaceGitHubAppCredential{}, err
+	}
 	return a.app, nil
 }
 

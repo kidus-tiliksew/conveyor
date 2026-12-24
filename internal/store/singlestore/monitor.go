@@ -856,6 +856,7 @@ func proposeDriftAmendment(ctx context.Context, tx *sql.Tx, ws, id, requirementI
 	// A drift already closed needs no requirement lock: the replay below
 	// reports it as recorded.
 	target := ""
+	var archived bool
 	if discovered.ResolvedAt.IsZero() {
 		target = requirementID
 		if requirementID != "" && discovered.RequirementID != "" && requirementID != discovered.RequirementID {
@@ -868,7 +869,7 @@ func proposeDriftAmendment(ctx context.Context, tx *sql.Tx, ws, id, requirementI
 			return monitor.Drift{}, monitor.ErrRequirementIDMissing
 		}
 		var locked string
-		err = tx.QueryRowContext(ctx, "SELECT id FROM requirements WHERE workspace_id=? AND id=? FOR UPDATE", ws, target).Scan(&locked)
+		err = tx.QueryRowContext(ctx, "SELECT id,archived_at IS NOT NULL AS archived FROM requirements WHERE workspace_id=? AND id=? FOR UPDATE", ws, target).Scan(&locked, &archived)
 		if errors.Is(err, sql.ErrNoRows) {
 			return monitor.Drift{}, monitor.ErrUnknownRequirementID
 		}
@@ -890,6 +891,13 @@ func proposeDriftAmendment(ctx context.Context, tx *sql.Tx, ws, id, requirementI
 		return monitor.Drift{}, monitor.ErrRequirementIDInvalid
 	}
 	d.RequirementID = target
+	// The locked requirement read supplies the flag, and only the locked drift
+	// read shows that the drift is still open: a closed drift replays above
+	// even when its requirement is archived now. Refusing before the pending
+	// lookup keeps a pending amendment from passing as a retry.
+	if archived {
+		return monitor.Drift{}, &store.RequirementArchivedError{RequirementID: target}
+	}
 	var pending int
 	err = tx.QueryRowContext(ctx, "SELECT version FROM requirement_versions WHERE workspace_id=? AND requirement_id=? AND origin_drift_id=? AND origin=? AND NOT confirmed AND NOT retired ORDER BY version DESC LIMIT 1",
 		ws, target, d.ID, string(core.RequirementOriginDriftAmendment)).Scan(&pending)
@@ -1053,10 +1061,11 @@ func (s *Store) MonitorOriginsForTasks(ctx context.Context, taskIDs []string) (m
 	// The task sources are read first and matched in Go, so the observation
 	// read needs no correlated subquery.
 	kinds := map[string]string{}
-	taskRows, err := backendRows(ctx, s.db, "SELECT id,source FROM tasks WHERE workspace_id=? AND id IN ("+placeholders+")", args...)
+	rawTasks, err := backendRows(ctx, s.db, "SELECT id,source FROM tasks WHERE workspace_id=? AND id IN ("+placeholders+")", args...)
 	if err != nil {
 		return nil, translateBackendConflict(err)
 	}
+	taskRows := ssBatchFailureRows(ctx, "MonitorOriginsForTasks", "sources", rawTasks)
 	for taskRows.Next() {
 		var id, source string
 		if err := taskRows.Scan(&id, &source); err != nil {
@@ -1076,10 +1085,11 @@ func (s *Store) MonitorOriginsForTasks(ctx context.Context, taskIDs []string) (m
 	if len(kinds) == 0 {
 		return result, nil
 	}
-	rows, err := backendRows(ctx, s.db, "SELECT "+observationColumns+" FROM monitor_observations WHERE workspace_id=? AND task_id IN ("+placeholders+") ORDER BY task_id,created_at,identity", args...)
+	raw, err := backendRows(ctx, s.db, "SELECT "+observationColumns+" FROM monitor_observations WHERE workspace_id=? AND task_id IN ("+placeholders+") ORDER BY task_id,created_at,identity", args...)
 	if err != nil {
 		return nil, translateBackendConflict(err)
 	}
+	rows := ssBatchFailureRows(ctx, "MonitorOriginsForTasks", "observations", raw)
 	defer rows.Close()
 	for rows.Next() {
 		record, err := scanObservation(rows, ws)
@@ -1091,5 +1101,8 @@ func (s *Store) MonitorOriginsForTasks(ctx context.Context, taskIDs []string) (m
 		}
 		result[record.TaskID] = record
 	}
-	return result, translateBackendConflict(rows.Err())
+	if err = rows.Err(); err != nil {
+		return nil, translateBackendConflict(err)
+	}
+	return result, nil
 }

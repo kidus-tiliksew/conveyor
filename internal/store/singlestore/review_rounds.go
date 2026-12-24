@@ -895,6 +895,11 @@ func (s *Store) RecoverInterruptedReviewRoundCommand(ctx context.Context, lease 
 	}
 	err := s.taskTx(ctx, r.TaskID, func(tx *sql.Tx) error {
 		ws := documentWorkspace(ctx)
+		// The order rows come before every read below. Without their lock, this
+		// recovery can still read the stop that the previous one answered.
+		if err := lockClockOrderRowsTx(ctx, tx, r.TaskID); err != nil {
+			return err
+		}
 		if err := lockKey(ctx, tx, "interrupted-review-request:"+r.RequestID); err != nil {
 			return err
 		}
@@ -942,6 +947,7 @@ func (s *Store) RecoverInterruptedReviewRoundCommand(ctx context.Context, lease 
 		if err != nil {
 			return err
 		}
+		noteClockOrderRead(ctx, clockOrderReadOperator)
 		superseded := store.SupersededReviewWorkOrders(events)
 		current := orders[:0]
 		for _, o := range orders {
@@ -961,6 +967,9 @@ func (s *Store) RecoverInterruptedReviewRoundCommand(ctx context.Context, lease 
 		actor := store.ActorFromContext(ctx)
 		for _, o := range recovery.EligibleOrders {
 			prior := o.LastAttemptOutcome
+			if !r.Automatic {
+				o.Checkpoint = store.AnswerCheckpoint(ctx, o.Checkpoint, now)
+			}
 			o.LastAttemptOutcome = ""
 			o.RetrySuppressed = false
 			o.RetrySuppressionReason = ""

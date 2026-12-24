@@ -10,7 +10,9 @@ import (
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/dispatch"
 	"github.com/kidus-tiliksew/conveyor/internal/httpapi"
+	"github.com/kidus-tiliksew/conveyor/internal/queue"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/store/storetest"
 	githubtrigger "github.com/kidus-tiliksew/conveyor/internal/trigger/github"
@@ -103,6 +105,16 @@ func TestMemoryConformance(t *testing.T) {
 				return store.SeedTaskIntakeKeyForTest(t, st, taskID, key)
 			}, RestoreSupersededDeliveries: func(t *testing.T, _ context.Context, taskID string) {
 				store.RestoreSupersededDeliveriesForTest(t, st, taskID)
+			}, SummaryWorker: func(st store.Store, cfg *config.Config, forge storetest.SummaryForge) queue.Registration {
+				d := dispatch.New(st, cfg, nil)
+				d.ReadVerificationPR, d.WriteVerificationPR = forge.Read, forge.Write
+				d.WorkspaceGitHubApps, d.GitHubApps = forge.Apps, forge.Client
+				for _, registration := range d.Registrations(nil) {
+					if registration.Kind == (queue.VerificationPublicationArgs{}).Kind() {
+						return registration
+					}
+				}
+				panic("the daemon registers no verification summary job")
 			}, RestoreHistoricalDelivery: func(t *testing.T, _ context.Context, taskID string, generation int, state, errorClass string, next *time.Time) {
 				store.RestoreHistoricalDeliveryForTest(t, st, taskID, generation, state, errorClass, next)
 			}, SeedForeignVerificationOperation: func(t *testing.T, _ context.Context, taskID string) {
@@ -111,6 +123,9 @@ func TestMemoryConformance(t *testing.T) {
 				store.SeedStoredTaskHoldForTest(t, st, taskID)
 			}, SeedLegacySpecGate: func(t *testing.T, _ context.Context, taskID string, version int) {
 				store.SeedLegacySpecGateForTest(t, st, taskID, version)
+			}, SeedLifecycleCorrectionEdge: func(t *testing.T, ctx context.Context, event core.Event) core.Event {
+				event.ID = 1
+				return store.SeedEventsForTest(t, st, ctx, 0, []core.Event{event})[0]
 			}, SeedStoredStaleWorkOrder: func(t *testing.T, _ context.Context, orderID string, exhausted bool, scheduledAt time.Time) {
 				store.SeedStoredStaleWorkOrderForTest(t, st, orderID, exhausted, scheduledAt)
 			}, ClaimIdentities: func(ctx context.Context, taskID string) ([]store.ClaimIdentity, error) {
@@ -145,6 +160,16 @@ func TestMemoryConformance(t *testing.T) {
 				return store.CredentialLastUsedForTest(t, st, credentialID)
 			}, OAuthDeploymentEvents: func(t *testing.T, _ context.Context) []core.Event {
 				return store.OAuthDeploymentEventsForTest(t, st)
+			}, DeploymentEvents: func(t *testing.T, _ context.Context, kindPrefix string) []core.Event {
+				return store.DeploymentEventsForTest(t, st, kindPrefix)
+			}, ReactivateUser: func(t *testing.T, _ context.Context, userID string) {
+				store.ReactivateUserForTest(t, st, userID)
+			}, RevocationSnapshot: func(t *testing.T, _ context.Context, email string) []storetest.RevocationRow {
+				var rows []storetest.RevocationRow
+				for _, row := range store.RevocationRowsForTest(t, st, email) {
+					rows = append(rows, storetest.RevocationRow(row))
+				}
+				return rows
 			}, AgeOAuthRecord: func(t *testing.T, _ context.Context, table storetest.OAuthTable, id string, by time.Duration) {
 				store.AgeOAuthRecordForTest(t, st, string(table), id, by)
 			}, OAuthStoredRows: func(t *testing.T, ctx context.Context) []storetest.OAuthStoredRow {

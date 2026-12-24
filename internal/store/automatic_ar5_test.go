@@ -125,4 +125,41 @@ func TestDecideAutomaticReviewAct(t *testing.T) {
 			t.Errorf("%s: decision=%+v want %+v", tc.name, got, tc.want)
 		}
 	}
+	answeredSeat := func(o *core.WorkOrder) {
+		o.LastFailureMessage, o.LastAttemptID = core.WorkOrderReleaseReasonOperatorCheckpointReached, "attempt-1"
+		o.Checkpoint = &core.WorkOrderCheckpoint{DecisionRequest: "hold", Answer: &core.WorkOrderCheckpointAnswer{ActorID: "user:operator", At: now}}
+	}
+	// Seat 2 holds the question, and seat 1 stopped by itself afterwards.
+	broken := core.WorkOrder{ID: "seat-1", TaskID: "task", Stage: core.StageReview, State: core.WorkOrderQueued, ReviewRound: 1, ReviewSeat: 1, RetrySuppressed: true, LastAttemptOutcome: core.WorkOrderOutcomeReleased}
+	decide := func(mutate func(*core.WorkOrder)) AutomaticReviewDecision {
+		return DecideAutomaticReviewAct(policy, running, []core.WorkOrder{broken, seat(1, mutate)}, nil, now)
+	}
+	recoverRound := AutomaticReviewDecision{Kind: AutomaticReviewRecover, Round: 1}
+	none := AutomaticReviewDecision{Kind: AutomaticReviewNone}
+	t.Run("AnsweredMessage", func(t *testing.T) {
+		if got := decide(answeredSeat); got != recoverRound {
+			t.Fatalf("answered seat decision=%+v want %+v", got, recoverRound)
+		}
+		if got := decide(func(o *core.WorkOrder) { answeredSeat(o); o.Checkpoint.Answer = nil }); got != none {
+			t.Fatalf("open seat decision=%+v want %+v", got, none)
+		}
+	})
+	t.Run("NewMessage", func(t *testing.T) {
+		if got := decide(func(o *core.WorkOrder) { o.LastFailureMessage = "model at capacity" }); got != recoverRound {
+			t.Fatalf("control decision=%+v want %+v", got, recoverRound)
+		}
+		if got := decide(func(o *core.WorkOrder) { answeredSeat(o); o.Checkpoint = nil }); got != none {
+			t.Fatalf("a later stop with the operator reason decision=%+v want %+v", got, none)
+		}
+	})
+	t.Run("NewSuppression", func(t *testing.T) {
+		if got := decide(func(o *core.WorkOrder) { answeredSeat(o); o.RetrySuppressed = true }); got != recoverRound {
+			t.Fatalf("control decision=%+v want %+v", got, recoverRound)
+		}
+		for _, reason := range []string{core.WorkOrderReleaseReasonOperatorCheckpointReached, core.IdenticalFailureSuppressionReason} {
+			if got := decide(func(o *core.WorkOrder) { answeredSeat(o); o.RetrySuppressed, o.RetrySuppressionReason = true, reason }); got != none {
+				t.Fatalf("answered seat suppressed for %q decision=%+v want %+v", reason, got, none)
+			}
+		}
+	})
 }

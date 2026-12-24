@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -279,7 +280,11 @@ func TestRefusalNextStepRouteStatuses(t *testing.T) {
 }
 
 func verificationRawCall(s *Server, ctx context.Context, method, id, operation, query string, body []byte) *httptest.ResponseRecorder {
-	r := httptest.NewRequest(method, "/v1/work-orders/"+id+"/verification/"+operation+query, bytes.NewReader(body)).WithContext(ctx)
+	return verificationRawReaderCall(s, ctx, method, id, operation, query, bytes.NewReader(body))
+}
+
+func verificationRawReaderCall(s *Server, ctx context.Context, method, id, operation, query string, body io.Reader) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(method, "/v1/work-orders/"+id+"/verification/"+operation+query, body).WithContext(ctx)
 	r.Header.Set("X-Workspace-ID", "demo")
 	route := chi.NewRouteContext()
 	route.URLParams.Add("id", id)
@@ -306,7 +311,6 @@ func TestRefusalNextStepVerificationRequests(t *testing.T) {
 		// response (finding 2 of review round 1).
 		{"repeated query field", http.MethodGet, "get-verification-context", "?" + untrustedKey + "=a&" + untrustedKey + "=b", "verification_query_once", nil},
 		{"offset", http.MethodGet, "read-verification-evidence", "?offset=x", "verification_offset", nil},
-		{"body too large", http.MethodPost, "prepare-verification", "", "verification_body", bytes.Repeat([]byte(" "), 8<<20+1)},
 		{"not one object", http.MethodPost, "prepare-verification", "", "verification_json", []byte(`{"request_key":"a"} {}`)},
 		{"field type", http.MethodPost, "prepare-verification", "", "verification_invalid", []byte(`{"workspace_id":"demo","session_id":7,"request_key":"a"}`)},
 		// Authenticated prepare input (finding 1 of review round 1).
@@ -322,6 +326,17 @@ func TestRefusalNextStepVerificationRequests(t *testing.T) {
 		if strings.Contains(response.Body.String(), "ghs_") || strings.Contains(response.Body.String(), "untrusted") {
 			t.Fatalf("%s: response echoes caller text: %s", tc.name, response.Body)
 		}
+	}
+	// A body past the bound answers 413 like every other route. Only a body
+	// that cannot be read keeps the typed refusal.
+	if response := verificationRawCall(s, ctx, http.MethodPost, id, "prepare-verification", "", bytes.Repeat([]byte(" "), 8<<20+1)); response.Code != http.StatusRequestEntityTooLarge ||
+		response.Body.String() != "request body exceeds the size limit\n" || response.Header().Get(refusalErrorCodeHeader) != "" {
+		t.Fatalf("body too large: %d %v %s", response.Code, response.Header(), response.Body)
+	}
+	unreadable := verificationRawReaderCall(s, ctx, http.MethodPost, id, "prepare-verification", "", failingBodyReader{})
+	if body, ok := core.ParseRefusalBody(unreadable.Body.Bytes()); unreadable.Code != http.StatusBadRequest || !ok || body.Error != "verification_body" ||
+		body.NextStep == nil || unreadable.Header().Get(refusalErrorCodeHeader) != "verification_body" || strings.Contains(unreadable.Body.String(), "connection reset") {
+		t.Fatalf("unreadable body: %d %v %s", unreadable.Code, unreadable.Header(), unreadable.Body)
 	}
 	// MCP carries the same prepare refusals as one complete text item and
 	// the same structured content (AC-1.4).

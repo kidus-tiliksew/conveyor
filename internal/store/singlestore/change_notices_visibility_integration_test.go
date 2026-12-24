@@ -492,6 +492,30 @@ func TestSingleStoreTaskEventWritePathIntegration(t *testing.T) {
 	if p, _ := taskEventPosition(t, writer, wsA); p != position {
 		t.Fatalf("verification delivery without a task event moved the position %d -> %d", position, p)
 	}
+	// A save that ends a round records its task event in the same commit. The
+	// first read and the attempt record none.
+	stopped := core.VerificationDelivery{WorkspaceID: wsA, Repository: "owner/repo", TaskID: taskA, ID: "peer-delivery", Generation: 1, PullRequestNumber: 2, State: "pending", UpdatedAt: time.Now().UTC()}
+	if err := writer.withTx(ctxA, func(tx *sql.Tx) error { return putDelivery(ctxA, tx, stopped) }); err != nil {
+		t.Fatal(err)
+	}
+	takePrepared()
+	if err := writer.RunVerificationDelivery(ctxA, store.VerificationDeliveryArgs(stopped), func(d *core.VerificationDelivery, save func(string, core.VerificationDelivery) error) error {
+		if err := save("attempt", *d); err != nil {
+			return err
+		}
+		next := *d
+		next.ErrorClass = "forge"
+		return save("fail", next)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := takePrepared(); len(got) != 3 || len(got[0]) != 0 || len(got[1]) != 0 || len(got[2]) != 1 || got[2][0] != wsA {
+		t.Fatalf("stopped delivery preparations=%v, want only the last with a task event", got)
+	}
+	if p := requireCounterWitnessed(t, writer, wsA, 1, "a stopped delivery"); p != position+1 {
+		t.Fatalf("a stopped delivery: position %d -> %d, want +1", position, p)
+	}
+	position++
 	// So does the reconcile pass, and a task event in one of its per-key
 	// transactions advances the position like any other commit.
 	if err := writer.ReconcileVerificationDeliveries(ctxA); err != nil {

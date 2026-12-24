@@ -9,12 +9,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/pack"
+	"github.com/kidus-tiliksew/conveyor/internal/riskpolicy"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/store/backend"
 	"github.com/kidus-tiliksew/conveyor/internal/testsupport/connprobe"
@@ -622,6 +624,107 @@ func TestInitRerunOverLegacyURLFile(t *testing.T) {
 				t.Fatalf("legacy file was rewritten (read err %v)", err)
 			}
 			assertOnlyDirectoryEntries(t, directory, "conveyor.yaml")
+		})
+	}
+}
+
+// Init stores the risk policy of an existing deployment file with its mode and
+// its full table, and leaves the file as the person wrote it. A file that init
+// generates states no policy. An invalid mode stops init before it opens the
+// store, and the same store then takes a valid file under the same workspace ID.
+func TestInitRiskModePresence(t *testing.T) {
+	answers := initFixtureAnswers()
+	generated, err := defaultInitConfig(initFixtureURL, answers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := config.MarshalDeployment(&generated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const custom = "{low: {agent_reviews: 2, human_approvals: 0}, medium: {agent_reviews: 3, human_approvals: 1}, high: {agent_reviews: 4, human_approvals: 2}}"
+	record := func(tiers riskpolicy.Table) *riskpolicy.Settings {
+		return riskpolicy.SettingsFor(riskpolicy.Policy{Mode: riskpolicy.ModeRecord, Tiers: tiers})
+	}
+	run := func(path string) error {
+		return initializeDeployment(t.Context(), &strings.Builder{}, path, answers)
+	}
+	stored := func(t *testing.T, fixture *initFixtureStore) *riskpolicy.Settings {
+		t.Helper()
+		row, err := fixture.WorkspaceConfig(store.WithWorkspace(t.Context(), answers.WorkspaceID))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if row.Document.Workspace != answers.WorkspaceID {
+			t.Fatalf("stored row is for workspace %q", row.Document.Workspace)
+		}
+		return row.Document.RiskPolicy
+	}
+
+	t.Run("generated file", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "conveyor.yaml")
+		fixture := useInitFixtureStore(t, nil)
+		captureInitLog(t)
+		if err := run(path); err != nil {
+			t.Fatal(err)
+		}
+		if data, err := os.ReadFile(path); err != nil || !bytes.Contains(data, []byte("workspace: demo")) || bytes.Contains(data, []byte("risk_policy")) {
+			t.Fatalf("generated file states a risk policy or no workspace: %s, err=%v", data, err)
+		}
+		if policy := stored(t, fixture); policy != nil {
+			t.Fatalf("stored row holds risk policy %+v, want none", policy)
+		}
+	})
+	for _, tc := range []struct {
+		name, policy string
+		want         *riskpolicy.Settings
+	}{
+		{"null policy", "risk_policy: null\n", nil},
+		{"empty object", "risk_policy: {}\n", record(riskpolicy.DefaultTable())},
+		{"tiers only", "risk_policy: {tiers: " + custom + "}\n", record(riskpolicy.Table{
+			Low: riskpolicy.Requirement{AgentReviews: 2}, Medium: riskpolicy.Requirement{AgentReviews: 3, HumanApprovals: 1}, High: riskpolicy.Requirement{AgentReviews: 4, HumanApprovals: 2},
+		})},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "conveyor.yaml")
+			opens := 0
+			fixture := useInitFixtureStore(t, func() { opens++ })
+			captureInitLog(t)
+
+			invalid := append(append([]byte{}, base...), []byte("risk_policy: {mode: strict}\n")...)
+			if err := os.WriteFile(path, invalid, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			err := run(path)
+			if err == nil || !strings.Contains(err.Error(), path) || !strings.Contains(err.Error(), "risk_policy.mode must be off, record, or enforce") || strings.Contains(err.Error(), "strict") {
+				t.Fatalf("invalid mode err=%v, want the file and the field without the value", err)
+			}
+			if opens != 0 {
+				t.Fatalf("init opened the store %d times before it refused the file", opens)
+			}
+			if _, err := fixture.GetWorkspace(t.Context(), answers.WorkspaceID); !errors.Is(err, store.ErrNotFound) {
+				t.Fatalf("workspace after the refusal err=%v, want not found", err)
+			}
+			if after, err := os.ReadFile(path); err != nil || !bytes.Equal(after, invalid) {
+				t.Fatalf("refused file was rewritten (read err %v)", err)
+			}
+
+			valid := append(append([]byte{}, base...), []byte(tc.policy)...)
+			if err := os.WriteFile(path, valid, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := run(path); err != nil {
+				t.Fatal(err)
+			}
+			if opens != 1 {
+				t.Fatalf("init opened the store %d times for a valid file, want 1", opens)
+			}
+			if policy := stored(t, fixture); !reflect.DeepEqual(policy, tc.want) {
+				t.Fatalf("stored row holds risk policy %+v, want %+v", policy, tc.want)
+			}
+			if after, err := os.ReadFile(path); err != nil || !bytes.Equal(after, valid) {
+				t.Fatalf("existing file was rewritten (read err %v)", err)
+			}
 		})
 	}
 }

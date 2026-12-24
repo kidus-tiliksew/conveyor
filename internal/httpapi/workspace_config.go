@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net/http"
 	"strconv"
@@ -168,9 +167,13 @@ func (s *Server) putWorkspaceConfigLocked(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusPreconditionRequired, map[string]any{"error": "if_match_required", "message": err.Error()})
 		return
 	}
-	body, readErr := io.ReadAll(io.LimitReader(r.Body, 2<<20))
+	body, readErr := readBoundedBody(w, r, workspaceDocumentBodyLimit)
+	if errors.Is(readErr, errBodyTooLarge) {
+		writeBodyTooLarge(w)
+		return
+	}
 	if readErr != nil {
-		writeValidationError(w, "document", readErr)
+		writeValidationError(w, "document", bodyReadCause(readErr))
 		return
 	}
 	var raw any

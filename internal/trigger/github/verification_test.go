@@ -1,4 +1,4 @@
-package github
+package github_test
 
 import (
 	"context"
@@ -12,18 +12,25 @@ import (
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/store"
+	"github.com/kidus-tiliksew/conveyor/internal/trigger/github"
 	"github.com/kidus-tiliksew/conveyor/internal/verification"
 )
 
+// verificationAppFixture checks the caller's scope as every store does, so a
+// discovery that drops its context fails.
 type verificationAppFixture struct {
 	credential core.WorkspaceGitHubAppCredential
 }
 
-func (s verificationAppFixture) GetWorkspaceGitHubAppForUse(context.Context, string) (core.WorkspaceGitHubAppCredential, error) {
+func (s verificationAppFixture) GetWorkspaceGitHubAppForUse(ctx context.Context, workspace string) (core.WorkspaceGitHubAppCredential, error) {
+	if err := store.CheckSecretReaderWorkspace(ctx, workspace, store.ErrNotFound); err != nil {
+		return core.WorkspaceGitHubAppCredential{}, err
+	}
 	return s.credential, nil
 }
 func TestVerificationDiscoveryExactRevision(t *testing.T) {
-	_, private := appTestKey(t)
+	_, private := github.SecretScopeTestKey(t)
 	sha, treeSHA, blobSHA := strings.Repeat("a", 40), strings.Repeat("b", 40), strings.Repeat("c", 40)
 	manifest := `schema_version: 1
 kits:
@@ -55,13 +62,11 @@ kits:
 		t.Run(mode, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
-				case "/app/installations/12":
+				case "/app/installations/12/access_tokens":
 					if mode == "token_transport" {
 						w.WriteHeader(503)
 						return
 					}
-					fmt.Fprint(w, `{"id":12,"app_id":41,"account":{"login":"org"},"suspended_at":null}`)
-				case "/app/installations/12/access_tokens":
 					json.NewEncoder(w).Encode(map[string]any{"token": "fixture-secret", "expires_at": time.Now().Add(time.Hour)})
 				case "/installation/repositories":
 					if mode == "permission" {
@@ -107,13 +112,13 @@ kits:
 				}
 			}))
 			defer server.Close()
-			client := NewAppClient(server.Client(), server.URL)
+			client := github.NewAppClient(server.Client(), server.URL)
 			app := verificationAppFixture{core.WorkspaceGitHubAppCredential{PrivateKey: private}}
 			app.credential.AppID = 41
 			app.credential.InstallationID = 12
 			app.credential.WorkspaceID = "demo"
 			app.credential.Connected = true
-			got := client.DiscoverVerification(t.Context(), app, "demo", "org/repo", sha)
+			got := client.DiscoverVerification(store.WithWorkspace(t.Context(), "demo"), app, "demo", "org/repo", sha)
 			expected := mode
 			if mode == "token_transport" {
 				expected = "transport"
@@ -138,7 +143,7 @@ kits:
 }
 
 func TestResolveBranchHead(t *testing.T) {
-	_, private := appTestKey(t)
+	_, private := github.SecretScopeTestKey(t)
 	sha := strings.Repeat("d", 40)
 	for _, mode := range []string{"present", "unknown_revision", "permission", "transport", "malformed", "nested"} {
 		t.Run(mode, func(t *testing.T) {
@@ -171,7 +176,7 @@ func TestResolveBranchHead(t *testing.T) {
 				}
 			}))
 			defer server.Close()
-			client := NewAppClient(server.Client(), server.URL)
+			client := github.NewAppClient(server.Client(), server.URL)
 			app := verificationAppFixture{core.WorkspaceGitHubAppCredential{PrivateKey: private}}
 			app.credential.AppID = 41
 			app.credential.InstallationID = 12
@@ -186,13 +191,13 @@ func TestResolveBranchHead(t *testing.T) {
 			case "malformed":
 				want = "transport"
 			}
-			got, state := client.ResolveBranchHead(t.Context(), app, "demo", "org/repo", branch)
+			got, state := client.ResolveBranchHead(store.WithWorkspace(t.Context(), "demo"), app, "demo", "org/repo", branch)
 			if state != want || got != wantSHA {
 				t.Fatalf("got %q %q, want %q %q", got, state, wantSHA, want)
 			}
 		})
 	}
-	client := NewAppClient(http.DefaultClient, "http://127.0.0.1:1")
+	client := github.NewAppClient(http.DefaultClient, "http://127.0.0.1:1")
 	for _, branch := range []string{"", "../main", "a b", "main?x"} {
 		if _, state := client.ResolveBranchHead(t.Context(), verificationAppFixture{}, "demo", "org/repo", branch); state != "unknown_revision" {
 			t.Fatalf("branch %q state %s", branch, state)
@@ -204,7 +209,7 @@ func TestResolveBranchHead(t *testing.T) {
 }
 
 func TestVerificationDiscoveryFallback(t *testing.T) {
-	_, private := appTestKey(t)
+	_, private := github.SecretScopeTestKey(t)
 	sha, treeSHA := strings.Repeat("a", 40), strings.Repeat("b", 40)
 	manifestBlobSHA := strings.Repeat("c", 40)
 	fileBlobSHA := strings.Repeat("d", 40)
@@ -391,14 +396,14 @@ kits:
 			}))
 			defer server.Close()
 
-			client := NewAppClient(server.Client(), server.URL)
+			client := github.NewAppClient(server.Client(), server.URL)
 			app := verificationAppFixture{core.WorkspaceGitHubAppCredential{PrivateKey: private}}
 			app.credential.AppID = 41
 			app.credential.InstallationID = 12
 			app.credential.WorkspaceID = "demo"
 			app.credential.Connected = true
 
-			got := client.DiscoverVerification(t.Context(), app, "demo", "org/repo", sha)
+			got := client.DiscoverVerification(store.WithWorkspace(t.Context(), "demo"), app, "demo", "org/repo", sha)
 			if got.State != tc.wantState {
 				t.Fatalf("state = %q, want %q (manifest=%+v)", got.State, tc.wantState, got.Manifest)
 			}

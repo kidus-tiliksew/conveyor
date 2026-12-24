@@ -353,10 +353,11 @@ func (s *Store) listOrderColumns(ctx context.Context, db s2log.Executor, columns
 			args = append(args, id)
 		}
 	}
-	rows, err := documentRows(ctx, db, query+` ORDER BY created_at,id`, args...)
+	raw, err := documentRows(ctx, db, query+` ORDER BY created_at,id`, args...)
 	if err != nil {
 		return nil, err
 	}
+	rows := ssBatchFailureRows(ctx, "ListWorkOrdersForTasks", "orders", raw)
 	defer rows.Close()
 	out := []core.WorkOrder{}
 	for rows.Next() {
@@ -366,7 +367,10 @@ func (s *Store) listOrderColumns(ctx context.Context, db s2log.Executor, columns
 		}
 		out = append(out, o)
 	}
-	return out, rows.Err()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 func (s *Store) ListWorkOrders(ctx context.Context) ([]core.WorkOrder, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ListWorkOrders")
@@ -1927,8 +1931,11 @@ func (s *Store) RedispatchWorkOrderCommand(ctx context.Context, lease taskops.Ta
 		if !lease.ValidForCommand(o.TaskID, string(core.WorkOrderCmdRedispatch)) {
 			return fmt.Errorf("work-order redispatch requires a valid taskops lease")
 		}
-		now := time.Now().UTC()
 		var err error
+		if o, err = recoveryOrderTx(ctx, tx, o.TaskID, id); err != nil {
+			return err
+		}
+		now := time.Now().UTC()
 		if o.State == core.WorkOrderClaimed && o.LeaseExpiresAt.After(now) {
 			return core.OrderClaimActive(o)
 		}
@@ -1957,6 +1964,7 @@ func (s *Store) RedispatchWorkOrderCommand(ctx context.Context, lease taskops.Ta
 		o.ExecutionStartedAt = time.Time{}
 		o.ExecutionDeadline = time.Time{}
 		o.RedispatchCount++
+		o.Checkpoint = store.AnswerCheckpoint(ctx, o.Checkpoint, now)
 		store.ResetAutomaticRecoveryLedger(&o)
 		store.ClearAutomaticRecoveryExhaustion(&o)
 		o.Progress = ""
@@ -2075,8 +2083,11 @@ func recoveryWaitAllowed(ctx context.Context, db s2log.Executor, wait store.Reco
 
 // recoveryWaitTx runs after the task-operation lock. It locks the person's
 // account and role rows and reads the role under them, takes the workspace's
-// edge lock and the two task rows in ID order, and reads the order again. It
-// reports true when both receipts show that the request already happened.
+// edge lock and the two task rows in ID order, and then locks the order rows
+// and reads the order again. The merge of the target task holds that task's
+// row when it resumes the orders that wait for it, so this recovery takes the
+// order rows after the task rows too. It reports true when both receipts show
+// that the request already happened.
 func recoveryWaitTx(ctx context.Context, tx *sql.Tx, id, taskID string, wait store.RecoveryWait) (core.WorkOrder, bool, error) {
 	if err := lockCompanionOwnerRowsTx(ctx, tx, documentWorkspace(ctx), wait.UserID()); err != nil {
 		return core.WorkOrder{}, false, err
@@ -2091,7 +2102,7 @@ func recoveryWaitTx(ctx context.Context, tx *sql.Tx, id, taskID string, wait sto
 	if err != nil {
 		return core.WorkOrder{}, false, err
 	}
-	o, err := getOrderRow(ctx, tx, id)
+	o, err := recoveryOrderTx(ctx, tx, taskID, id)
 	if err != nil {
 		return core.WorkOrder{}, false, err
 	}
@@ -2138,6 +2149,11 @@ func (s *Store) recoverWorkOrder(ctx context.Context, lease taskops.TaskLease, i
 			if o, replayed = current, replay; replay {
 				result = store.ProjectWorkOrderAt(o, time.Now().UTC())
 				return nil
+			}
+		} else {
+			var err error
+			if o, err = recoveryOrderTx(ctx, tx, o.TaskID, id); err != nil {
+				return err
 			}
 		}
 		if store.VerificationRecoveryFromContext(ctx) != nil {
@@ -2232,6 +2248,7 @@ func (s *Store) recoverWorkOrder(ctx context.Context, lease taskops.TaskLease, i
 		o.QueueEnteredAt = now
 		o.QueueDeadline = now.Add(timeout)
 		o.RedispatchCount++
+		o.Checkpoint = store.AnswerCheckpoint(ctx, o.Checkpoint, now)
 		store.ResetAutomaticRecoveryLedger(&o)
 		o.OperatorDirection = direction
 		o.UpdatedAt = now
@@ -2720,11 +2737,12 @@ func (s *Store) ListWorkOrderClaimFailures(ctx context.Context, workOrderIDs []s
 	for _, id := range padStrings(workOrderIDs) {
 		args = append(args, id)
 	}
-	rows, err := documentRows(ctx, s.db, `SELECT work_order_id,consecutive_failures,first_failed_at,last_failed_at,error_class FROM work_order_claim_failures
+	raw, err := documentRows(ctx, s.db, `SELECT work_order_id,consecutive_failures,first_failed_at,last_failed_at,error_class FROM work_order_claim_failures
 		WHERE workspace_id=? AND work_order_id IN (`+paddedPlaceholders(len(workOrderIDs))+`) ORDER BY work_order_id`, args...)
 	if err != nil {
 		return nil, err
 	}
+	rows := ssBatchFailureRows(ctx, "ListWorkOrderClaimFailures", "failures", raw)
 	defer rows.Close()
 	for rows.Next() {
 		var record core.WorkOrderClaimFailure
@@ -2734,7 +2752,10 @@ func (s *Store) ListWorkOrderClaimFailures(ctx context.Context, workOrderIDs []s
 		record.FirstFailedAt, record.LastFailedAt = record.FirstFailedAt.UTC(), record.LastFailedAt.UTC()
 		out = append(out, record)
 	}
-	return out, rows.Err()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // companionClaimCheckTx reads the live Companion claim state inside the claim

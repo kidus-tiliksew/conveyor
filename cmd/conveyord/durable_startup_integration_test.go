@@ -235,6 +235,106 @@ func TestConveyordDurableStartupIntegration(t *testing.T) {
 				t.Fatalf("second operator binding=%+v err=%v", caller, err)
 			}
 		})
+		// A damaged history gets its corrections at start-up. On PostgreSQL a
+		// trigger first refuses the first workspace's correction: the daemon
+		// logs the failure, checks the next workspace, serves, and the next
+		// start repeats the check.
+		t.Run(name+"/HistoryCorrections", func(t *testing.T) {
+			raw := database(t)
+			cfgPath := filepath.Join(t.TempDir(), "conveyor.yaml")
+			requireStartupWrite(t, cfgPath, []byte(durableStartupConfig(name, "startup")))
+			system := store.WithActor(t.Context(), store.SystemActor())
+			st, err := backend.Open(system, config.Database{Backend: name, URL: raw})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			if name == "singlestore" {
+				migrated = strings.TrimSpace(raw)
+			}
+			workspaces := []string{"startup", "zz-later"}
+			for _, workspace := range workspaces {
+				ctx := store.WithWorkspace(system, workspace)
+				if _, err := st.BootstrapWorkspaceConfig(ctx, &config.Config{Workspace: workspace, Repos: []config.Repo{{Name: "repo", URL: "https://example.test/repo", Base: "main"}}}); err != nil {
+					t.Fatal(err)
+				}
+				id := workspace + "-task"
+				if err := st.CreateTask(ctx, core.Task{ID: id, Workspace: workspace, Repo: "repo", BaseBranch: "main", Branch: "conveyor/task-" + id, State: core.TaskClosed, CreatedAt: time.Now().UTC()}); err != nil {
+					t.Fatal(err)
+				}
+				if err := st.AppendEvent(ctx, core.Event{TaskID: id, Kind: "task.state_changed", Payload: core.JSONPayload(map[string]any{"from": core.TaskClosed, "to": core.TaskClaiming})}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			corrections := func(workspace string) int {
+				t.Helper()
+				events, err := st.ListEvents(store.WithWorkspace(system, workspace), workspace+"-task")
+				if err != nil {
+					t.Fatal(err)
+				}
+				count := 0
+				for _, event := range events {
+					if event.Kind == store.TaskHistoryCorrected {
+						count++
+					}
+				}
+				return count
+			}
+			requireHealthy := func(daemon *durableDaemon) {
+				t.Helper()
+				if code, body := daemon.get(t, "/healthz", durableStartupToken); code != http.StatusOK {
+					t.Fatalf("health after the history check: status=%d body=%s", code, body)
+				}
+			}
+			const failure = "record task history corrections workspace=startup:"
+			secret := "ghp_" + strings.Repeat("aB3", 12)
+			if name == "postgres" {
+				exec := func(sql string) {
+					t.Helper()
+					pool, err := pgxpool.New(t.Context(), raw)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer pool.Close()
+					if _, err := pool.Exec(t.Context(), sql); err != nil {
+						t.Fatal(err)
+					}
+				}
+				exec(`CREATE FUNCTION refuse_startup_correction() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+	RAISE EXCEPTION '` + secret + ` refused by the fixture';
+END $$`)
+				exec(`CREATE TRIGGER refuse_startup_correction BEFORE INSERT ON events FOR EACH ROW
+	WHEN (NEW.kind = '` + store.TaskHistoryCorrected + `' AND NEW.workspace_id = 'startup') EXECUTE FUNCTION refuse_startup_correction()`)
+				daemon := start(t, raw, cfgPath, 90*time.Second)
+				requireHealthy(daemon)
+				if got := []int{corrections("startup"), corrections("zz-later")}; got[0] != 0 || got[1] != 1 {
+					t.Fatalf("corrections=%v, want none in the failed workspace and one in the next", got)
+				}
+				logs := string(daemon.stop(t))
+				if strings.Contains(logs, secret) || strings.Contains(logs, "refused by the fixture") {
+					t.Fatal("the start-up log carries the database's text")
+				}
+				if strings.Count(logs, "sqlstate=P0001") != 1 {
+					t.Fatalf("the start-up log holds %d driver lines for the refused insert, want 1", strings.Count(logs, "sqlstate=P0001"))
+				}
+				failed, later := strings.Index(logs, failure), strings.Index(logs, "recorded 1 task history correction(s) workspace=zz-later")
+				if failed < 0 || later < failed {
+					t.Fatalf("log order failure=%d later=%d, want the logged failure and then the next workspace: %s", failed, later, logs)
+				}
+				exec(`DROP TRIGGER refuse_startup_correction ON events`)
+			}
+			daemon := start(t, raw, cfgPath, 90*time.Second)
+			requireHealthy(daemon)
+			for _, workspace := range workspaces {
+				if got := corrections(workspace); got != 1 {
+					t.Fatalf("%s has %d corrections after start-up, want 1", workspace, got)
+				}
+			}
+			if logs := string(daemon.stop(t)); strings.Contains(logs, failure) || !strings.Contains(logs, "recorded 1 task history correction(s) workspace=startup") {
+				t.Fatalf("start-up log lacks the recorded correction: %s", logs)
+			}
+		})
 		if name != "singlestore" {
 			// PostgreSQL runs the same table in the dispatch package, as
 			// TestDispatchFinalFailureIntegration.

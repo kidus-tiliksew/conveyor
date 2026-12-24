@@ -168,8 +168,8 @@ func (m *volatileMemory) applyVerification(ctx context.Context, lease taskops.Ta
 			m.appendEventLocked(ctx, e)
 		}
 	}
-	m.putDeliveriesLocked(deliveryUpdates)
 	m.appendEventLocked(ctx, mutation.Event)
+	m.recordDeliveryIntentLocked(ctx, deliveryUpdates)
 	committed = true
 	return mutation.Receipt, nil
 }
@@ -465,7 +465,9 @@ func (m *volatileMemory) enqueueDeliveryLocked(ctx context.Context, updates []co
 	for _, d := range updates {
 		if d.State == "pending" {
 			a := VerificationDeliveryArgs(d)
-			if _, err := logqueue.Enqueue(ctx, m.log, d.WorkspaceID, a.Kind(), a.UniqueKey(), a, 5, time.Now().UTC()); err != nil {
+			// A job that runs now may be delivering the older summary, so it is
+			// asked to run again and then reads this one.
+			if _, err := logqueue.EnqueueOrRerun(ctx, m.log, d.WorkspaceID, a.Kind(), a.UniqueKey(), a, 5, time.Now().UTC()); err != nil {
 				return err
 			}
 		}
@@ -478,6 +480,22 @@ func (m *volatileMemory) putDeliveriesLocked(updates []core.VerificationDelivery
 	}
 	for _, d := range updates {
 		m.verificationDeliveries[d.WorkspaceID+"\x00"+d.ID] = d
+	}
+}
+
+// recordDeliveryIntentLocked stores planned deliveries with their task events.
+func (m *volatileMemory) recordDeliveryIntentLocked(ctx context.Context, updates []core.VerificationDelivery) {
+	m.putDeliveriesLocked(updates)
+	for _, event := range VerificationDeliveryPlannedEvents(updates) {
+		m.appendEventLocked(ctx, event)
+	}
+}
+
+// deliveryRuleLocked is the automatic-round rule of a task.
+func (m *volatileMemory) deliveryRuleLocked(ws, taskID string) func() (VerificationDeliveryRule, error) {
+	return func() (VerificationDeliveryRule, error) {
+		policy, _ := m.recoveryPolicyLocked(ws)
+		return VerificationDeliveryRule{Policy: policy, TaskState: m.tasks[taskID].State}, nil
 	}
 }
 func (m *volatileMemory) RecordVerificationPullRequest(ctx context.Context, e core.Event) error {
@@ -513,11 +531,14 @@ func (m *volatileMemory) RecordVerificationPullRequest(ctx context.Context, e co
 	for _, row := range rows {
 		m.verificationRows[ws+"\x00"+row.Table+"\x00"+row.ID] = row
 	}
-	m.putDeliveriesLocked(updates)
 	m.appendEventLocked(ctx, e)
+	m.recordDeliveryIntentLocked(ctx, updates)
 	return nil
 }
 func (m *volatileMemory) TranslateVerificationPublication(ctx context.Context, p VerificationPublication) error {
+	if _, err := RequireActor(ctx); err != nil {
+		return err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	ws, _ := WorkspaceFromContext(ctx)
@@ -531,54 +552,66 @@ func (m *volatileMemory) TranslateVerificationPublication(ctx context.Context, p
 	if err = m.enqueueDeliveryLocked(ctx, updates); err != nil {
 		return err
 	}
-	m.putDeliveriesLocked(updates)
+	m.recordDeliveryIntentLocked(ctx, updates)
 	return nil
 }
-func (m *volatileMemory) RunVerificationDelivery(ctx context.Context, a queue.VerificationPublicationArgs, fn func(*core.VerificationDelivery, func(string, core.VerificationDelivery) error) error) error {
-	ws, _ := WorkspaceFromContext(ctx)
-	if !a.ValidWorkspace(ws) {
-		return ErrVerificationAccess
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
+
+// latestDeliveryLocked is the pull request's newest delivery that is not
+// superseded.
+func (m *volatileMemory) latestDeliveryLocked(ws string, a queue.VerificationPublicationArgs) (core.VerificationDelivery, bool) {
 	var ds []core.VerificationDelivery
 	for _, d := range m.verificationDeliveries {
 		if d.WorkspaceID == ws && d.Repository == a.Repository && d.PullRequestNumber == a.PullRequestNumber {
 			ds = append(ds, d)
 		}
 	}
-	current, ok := VerificationDeliveryLatest(ds)
+	return VerificationDeliveryLatest(ds)
+}
+
+func (m *volatileMemory) RunVerificationDelivery(ctx context.Context, a queue.VerificationPublicationArgs, fn func(*core.VerificationDelivery, func(string, core.VerificationDelivery) error) error) error {
+	ws, _ := WorkspaceFromContext(ctx)
+	if !a.ValidWorkspace(ws) {
+		return ErrVerificationAccess
+	}
+	if _, err := RequireActor(ctx); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	seen, ok := m.latestDeliveryLocked(ws, a)
+	m.mu.Unlock()
 	if !ok {
 		return nil
 	}
-	noteVerificationReadTask(ctx, VerificationReadDelivery, current.TaskID, 1)
-	view := current
-	save := func(command string, next core.VerificationDelivery) error {
+	noteVerificationReadTask(ctx, VerificationReadDelivery, seen.TaskID, 1)
+	view := seen
+	// The mutex is held inside save only. The callback calls GitHub, and an
+	// evidence write must not wait for that.
+	return fn(&view, func(command string, next core.VerificationDelivery) error {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		latest, ok := m.latestDeliveryLocked(ws, a)
+		if !ok || !VerificationDeliverySnapshotCurrent(seen, latest) {
+			return ErrVerificationConflict
+		}
 		if command == "check" {
-			if m.verificationDeliveries[ws+"\x00"+current.ID].Generation != current.Generation {
-				return ErrVerificationConflict
-			}
 			return nil
 		}
-		updated, err := AdvanceVerificationDelivery(current, command, next, time.Now().UTC())
+		updated, event, err := SaveVerificationDelivery(seen, command, next, m.deliveryRuleLocked(ws, seen.TaskID), VerificationDeliveryNow(ctx))
 		if err != nil {
 			return err
 		}
-
-		current = updated
-		view = updated
-		if command == "attempt" {
-			m.putDeliveriesLocked([]core.VerificationDelivery{updated})
+		m.putDeliveriesLocked([]core.VerificationDelivery{updated})
+		if event != nil {
+			m.appendEventLocked(ctx, *event)
 		}
+		seen, view = updated, updated
 		return nil
-	}
-	if err := fn(&view, save); err != nil {
-		return err
-	}
-	m.putDeliveriesLocked([]core.VerificationDelivery{current})
-	return nil
+	})
 }
 func (m *volatileMemory) ReconcileVerificationDeliveries(ctx context.Context) error {
+	if _, err := RequireActor(ctx); err != nil {
+		return err
+	}
 	ws, ok := WorkspaceFromContext(ctx)
 	if !ok {
 		return ErrVerificationAccess
@@ -653,13 +686,23 @@ func (m *volatileMemory) ReconcileVerificationDeliveries(ctx context.Context) er
 	}
 	noteVerificationReadTask(ctx, VerificationReadDue, "", len(window))
 	noteVerificationReadTask(ctx, VerificationReadBodies, "", len(window))
-	put := func(d core.VerificationDelivery) error {
+	write := func(d core.VerificationDelivery, event *core.Event) error {
 		m.putDeliveriesLocked([]core.VerificationDelivery{d})
+		if event != nil {
+			// The pass runs for a whole workspace and no person, so its events
+			// name the system act.
+			m.appendEventLocked(WithActor(ctx, AutomaticPublicationActor(d.TaskID)), *event)
+		}
 		return nil
 	}
+	busy := false
 	for _, d := range window {
 		key := VerificationDeliveryKey(d.Repository, d.PullRequestNumber)
-		rowRepaired, rowDiscarded, err := ReconcileVerificationDeliveryRow(ctx, m.log, d, latest[key], now, put)
+		rowRepaired, rowDiscarded, err := ReconcileVerificationDeliveryRow(ctx, m.log, d, latest[key], now, m.deliveryRuleLocked(ws, d.TaskID), write)
+		if errors.Is(err, ErrVerificationDeliveryBusy) {
+			busy = true
+			continue
+		}
 		if err != nil {
 			return err
 		}
@@ -669,6 +712,9 @@ func (m *volatileMemory) ReconcileVerificationDeliveries(ctx context.Context) er
 		if rowDiscarded {
 			discarded = append(discarded, d.TaskID)
 		}
+	}
+	if busy {
+		return ErrVerificationDeliveryBusy
 	}
 	return nil
 }

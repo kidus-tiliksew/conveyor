@@ -47,8 +47,12 @@ func (s *Server) createPlanningSession(w http.ResponseWriter, r *http.Request) {
 		Goal      string                      `json:"goal"`
 		Promotion *core.RequirementDerivation `json:"promotion"`
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, maxPlanningRequestBytes)
-	if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+	reader, err := boundedJSONReader(w, r, maxPlanningRequestBytes)
+	if err != nil {
+		writeBodyTooLarge(w)
+		return
+	}
+	if err := json.NewDecoder(reader).Decode(&request); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -238,7 +242,12 @@ func (s *Server) abandonPlanningSession(w http.ResponseWriter, r *http.Request) 
 		Reason string `json:"reason"`
 	}
 	if r.Body != nil && r.ContentLength != 0 {
-		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+		reader, err := boundedJSONReader(w, r, taskRouteBodyLimit)
+		if err != nil {
+			writeBodyTooLarge(w)
+			return
+		}
+		if err := json.NewDecoder(reader).Decode(&request); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
@@ -267,8 +276,12 @@ func (s *Server) streamPlanningMessage(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusNotFound)
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, maxPlanningRequestBytes)
-	message, err := decodePlanningUserMessage(r.Body)
+	reader, err := boundedJSONReader(w, r, maxPlanningRequestBytes)
+	if err != nil {
+		writeBodyTooLarge(w)
+		return
+	}
+	message, err := decodePlanningUserMessage(reader)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return

@@ -10,6 +10,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/eventlog"
+	"github.com/kidus-tiliksew/conveyor/internal/nextaction"
 	"github.com/kidus-tiliksew/conveyor/internal/queue"
 	"github.com/kidus-tiliksew/conveyor/internal/queue/logqueue"
 	"github.com/kidus-tiliksew/conveyor/internal/riskpolicy"
@@ -423,6 +424,76 @@ func RunPlanRiskOrderConformance(t *testing.T, x Fixture) {
 		requireGate(t, task.ID)
 		if open := requireOrders(t, task.ID, 1)[0]; !open.Open() {
 			t.Fatalf("recovered risk order is not open: %+v", open)
+		}
+
+		// The rating agent stops with a question. The clock leaves the order to
+		// a person, and after the answer it recovers the order's next stop. The
+		// gate and the ratings stay as they are throughout.
+		asked := planningTask(t, riskpolicy.ModeEnforce)
+		mustSubmit(t, asked.ID)
+		question := requireOrders(t, asked.ID, 1)[0].Order
+		claimRisk := func(t *testing.T, session, claimant string, lease time.Duration) core.WorkOrder {
+			t.Helper()
+			claimed, err := ClaimWorkOrder(ctx, st, question.ID, core.WorkOrderClaim{ClaimantID: claimant, SessionID: session + question.ID, ClientToken: session + question.ID,
+				Agent: "claude-code", Model: "risk-model", Lease: lease, ExecutionTimeout: time.Hour})
+			requireOK(t, err)
+			return claimed
+		}
+		stopped := claimRisk(t, "question-", "run:plan-risk", time.Hour)
+		_, err := ReleaseWorkerClaim(ctx, st, question.ID, stopped.ClaimantID, core.WorkOrderRelease{SessionID: stopped.SessionID, Reason: core.WorkOrderReleaseReasonOperatorCheckpointReached,
+			Cause: core.WorkOrderReleaseCauseOperatorAction, Outcome: core.WorkOrderOutcomeReleased, Checkpoint: &core.WorkOrderCheckpoint{DecisionRequest: "Which clause sets the tier?"}})
+		requireOK(t, err)
+		nextKind := func(t *testing.T, now time.Time) string {
+			t.Helper()
+			action, err := store.ReadNextAction(ctx, st, asked.ID, store.NextActionOptions{Now: now})
+			requireOK(t, err)
+			return action.Kind
+		}
+		gateBefore, err := st.GetTask(ctx, asked.ID)
+		requireOK(t, err)
+		waiting := time.Now().UTC().Add(time.Minute).Truncate(time.Microsecond)
+		if discovered(t, asked.ID, waiting) || tickTask(t, x, asked.ID, waiting) != 0 || nextKind(t, waiting) != nextaction.KindAgentQuestion {
+			t.Fatal("the clock or the next action passed over the risk order's question")
+		}
+		if got := orderState(t, question.ID); !got.NextAutomaticRecoveryAt.IsZero() || !got.Checkpoint.Open() {
+			t.Fatalf("the unanswered risk order=%+v, want it left alone", got)
+		}
+		person := store.Actor{ID: "user:risk-answer", Role: core.ActorHuman}
+		_, err = RecoverWorkOrder(store.WithActor(ctx, person), st, question.ID, "answer-"+question.ID, time.Hour)
+		requireOK(t, err)
+		if got := orderState(t, question.ID); got.Checkpoint.Open() || got.Checkpoint.Answer.ActorID != person.ID || got.Checkpoint.DecisionRequest != "Which clause sets the tier?" {
+			t.Fatalf("answered risk order=%+v, want the question with the person's answer", got)
+		}
+		// A claimant that is not a task run loses its claim into the held
+		// stop that the recovery clock owns.
+		expiry := claimRisk(t, "again-", "worker", time.Minute).LeaseExpiresAt.Truncate(time.Microsecond).Add(time.Second)
+		tickTask(t, x, asked.ID, expiry)
+		due := orderState(t, question.ID).NextAutomaticRecoveryAt
+		if !due.Equal(expiry.Add(time.Minute)) || nextKind(t, expiry) != nextaction.KindRetrying {
+			t.Fatalf("the expired risk order has next recovery %s, want one minute after %s and a scheduled retry", due, expiry)
+		}
+		if discovered(t, asked.ID, due.Add(-time.Microsecond)) {
+			t.Fatal("discovery selected the risk order before its recovery time")
+		}
+		if !discovered(t, asked.ID, due) {
+			t.Fatal("discovery missed the due risk order whose question was answered")
+		}
+		if acted := tickTask(t, x, asked.ID, due); acted != 1 {
+			t.Fatalf("the due tick acted %d times on the answered risk order, want 1", acted)
+		}
+		if acts := automaticOrderActs(t, x, question); len(acts) != 1 || acts[0].kind != "work_order.redispatched" || acts[0].number != 1 {
+			t.Fatalf("automatic acts on the answered risk order=%+v, want one recovery", acts)
+		}
+		requireGate(t, asked.ID)
+		gateAfter, err := st.GetTask(ctx, asked.ID)
+		requireOK(t, err)
+		if !reflect.DeepEqual(gateAfter, gateBefore) {
+			t.Fatalf("the clock changed the gated task to %+v, want %+v", gateAfter, gateBefore)
+		}
+		// The rating read that requireGate finds empty does show a rating.
+		rate(t, asked.ID, question.ID, "after-answer", riskpolicy.TierLow)
+		if ratings, err := st.ListTaskRiskRatings(ctx, asked.ID); err != nil || len(ratings) != 1 {
+			t.Fatalf("ratings after the rating=%+v err=%v, want 1", ratings, err)
 		}
 
 		recorded := planningTask(t, riskpolicy.ModeRecord)

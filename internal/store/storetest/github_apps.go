@@ -14,12 +14,293 @@ import (
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/redact"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
+	"github.com/kidus-tiliksew/conveyor/internal/store/dbmetrics"
 )
 
 func runGitHubApps(t *testing.T, x Fixture) {
 	runGitHubAppLifecycle(t, x)
 	t.Run("WebhookSecretAndDeliveries", func(t *testing.T) { runGitHubWebhooks(t, x) })
+	t.Run("InstallationFacts", func(t *testing.T) { runGitHubInstallationFacts(t, x) })
+}
+
+// installationFactsFixture is one App connection in a workspace of its own, so
+// that no case sees another case's values or adds to another ledger.
+type installationFactsFixture struct {
+	st        store.Backend
+	ctx       context.Context
+	workspace string
+	app       core.WorkspaceGitHubAppCredential
+	connected core.WorkspaceGitHubAppStatus
+}
+
+func newInstallationFactsFixture(t *testing.T, x Fixture) *installationFactsFixture {
+	t.Helper()
+	workspace := x.Workspace + "-facts-" + strings.ToLower(core.NewTaskID())
+	f := &installationFactsFixture{st: x.Backend, workspace: workspace,
+		ctx: store.WithWorkspace(store.WithActor(x.Context, store.SystemActor()), workspace),
+		app: core.WorkspaceGitHubAppCredential{WorkspaceGitHubAppStatus: core.WorkspaceGitHubAppStatus{AppID: 61, AppSlug: "conveyor-facts-fixture", ClientID: "client-facts"}, PrivateKey: "facts-app-private-key-material"},
+	}
+	_, err := f.st.BootstrapWorkspaceConfig(f.ctx, &config.Config{Workspace: workspace})
+	requireOK(t, err)
+	f.st.ConfigureGitHubAppKeyEncryptionKey(bytes.Repeat([]byte{45}, 32))
+	f.connect(t)
+	return f
+}
+
+// connect stores the App, which replaces an earlier connection.
+func (f *installationFactsFixture) connect(t *testing.T) {
+	t.Helper()
+	connected, err := f.st.StoreWorkspaceGitHubApp(f.ctx, f.workspace, f.app)
+	requireOK(t, err)
+	f.connected = connected
+}
+
+func (f *installationFactsFixture) setup(t *testing.T, installationID int64, owner string) {
+	t.Helper()
+	_, err := f.st.RecordWorkspaceGitHubAppInstallation(f.ctx, f.workspace, f.app.AppID, installationID, owner)
+	requireOK(t, err)
+}
+
+// message is what one signed installation message supplies under the current
+// connection.
+func (f *installationFactsFixture) message(beforeSetup bool, installationID int64, account string, events []string) core.GitHubInstallationFacts {
+	return core.GitHubInstallationFacts{AppID: f.app.AppID, ConnectedAt: f.connected.ConnectedAt, BeforeSetup: beforeSetup, InstallationID: installationID, Account: account, Events: events}
+}
+
+func (f *installationFactsFixture) record(t *testing.T, facts core.GitHubInstallationFacts) {
+	t.Helper()
+	requireOK(t, f.st.RecordGitHubInstallationFacts(f.ctx, f.workspace, facts))
+}
+
+// require reads the installation through both projections. Nil events and an
+// empty list differ.
+func (f *installationFactsFixture) require(t *testing.T, label string, installationID int64, account string, events []string) {
+	t.Helper()
+	status, err := f.st.GetWorkspaceGitHubAppStatus(f.ctx, f.workspace)
+	requireOK(t, err)
+	credential, err := f.st.GetWorkspaceGitHubAppForUse(f.ctx, f.workspace)
+	requireOK(t, err)
+	if credential.PrivateKey != f.app.PrivateKey {
+		t.Fatalf("%s: the App key changed", label)
+	}
+	for _, read := range []struct {
+		name string
+		got  core.WorkspaceGitHubAppStatus
+	}{{"status", status}, {"use", credential.WorkspaceGitHubAppStatus}} {
+		if read.got.InstallationID != installationID || read.got.InstallationAccount != account || !reflect.DeepEqual(read.got.InstallationEvents, events) {
+			t.Fatalf("%s: %s read installation=%d account=%q events=%#v, want %d %q %#v", label, read.name, read.got.InstallationID, read.got.InstallationAccount, read.got.InstallationEvents, installationID, account, events)
+		}
+		if (read.got.InstallationRecordedAt != nil) != (installationID != 0) {
+			t.Fatalf("%s: %s read recorded time=%v", label, read.name, read.got.InstallationRecordedAt)
+		}
+	}
+}
+
+// runGitHubInstallationFacts checks the account name and the events that signed
+// installation messages supply, before and after setup records the
+// installation.
+func runGitHubInstallationFacts(t *testing.T, x Fixture) {
+	known := []string{"pull_request", "deployment_status"}
+	t.Run("RoundTrip", func(t *testing.T) {
+		f := newInstallationFactsFixture(t, x)
+		f.require(t, "before setup", 0, "", nil)
+		f.setup(t, 12, "")
+		f.require(t, "setup without an owner", 12, "", nil)
+		f.record(t, f.message(false, 12, "org", []string{}))
+		f.require(t, "known empty list", 12, "org", []string{})
+		f.record(t, f.message(false, 12, "renamed", known))
+		f.require(t, "known list", 12, "renamed", known)
+		// A message without a login says nothing about the name.
+		f.record(t, f.message(false, 12, "", nil))
+		f.require(t, "no login and no events", 12, "renamed", nil)
+		f.record(t, f.message(false, 12, "", known))
+		// A caller cannot change the store through a returned slice.
+		status, err := f.st.GetWorkspaceGitHubAppStatus(f.ctx, f.workspace)
+		requireOK(t, err)
+		status.InstallationEvents[0] = "changed"
+		credential, err := f.st.GetWorkspaceGitHubAppForUse(f.ctx, f.workspace)
+		requireOK(t, err)
+		credential.InstallationEvents[0] = "changed"
+		f.require(t, "after a caller changed its copy", 12, "renamed", known)
+		// Nor through the slice it passed.
+		passed := slices.Clone(known)
+		f.record(t, f.message(false, 12, "", passed))
+		passed[0] = "changed"
+		f.require(t, "after a caller changed its argument", 12, "renamed", known)
+		raw, err := json.Marshal(status)
+		requireOK(t, err)
+		if !strings.Contains(string(raw), "renamed") || strings.Contains(string(raw), "deployment_status") {
+			t.Fatalf("status JSON=%s, want the account and no events", raw)
+		}
+	})
+	t.Run("Conditional", func(t *testing.T) {
+		f := newInstallationFactsFixture(t, x)
+		f.setup(t, 12, "org")
+		f.record(t, f.message(false, 12, "org", known))
+		change := func(edit func(*core.GitHubInstallationFacts)) core.GitHubInstallationFacts {
+			facts := f.message(false, 12, "stranger", []string{"push"})
+			edit(&facts)
+			return facts
+		}
+		for _, stale := range []struct {
+			name  string
+			facts core.GitHubInstallationFacts
+		}{
+			{"another installation", change(func(m *core.GitHubInstallationFacts) { m.InstallationID = 99 })},
+			{"another installation read before setup", change(func(m *core.GitHubInstallationFacts) { m.InstallationID, m.BeforeSetup = 99, true })},
+			{"another App", change(func(m *core.GitHubInstallationFacts) { m.AppID = 62 })},
+			{"an earlier connection", change(func(m *core.GitHubInstallationFacts) { m.ConnectedAt = m.ConnectedAt.Add(-time.Second) })},
+		} {
+			f.record(t, stale.facts)
+			f.require(t, stale.name, 12, "org", known)
+		}
+		// The binding is refused before any statement. The same collector then
+		// counts the statement of the call that is allowed.
+		collector := dbmetrics.NewCollector()
+		counted := dbmetrics.WithCollector(f.ctx, collector)
+		facts := change(func(*core.GitHubInstallationFacts) {})
+		if err := f.st.RecordGitHubInstallationFacts(store.WithWorkspace(counted, ""), f.workspace, facts); !errors.Is(err, store.ErrWorkspaceRequired) {
+			t.Fatalf("unbound context: %v", err)
+		}
+		if err := f.st.RecordGitHubInstallationFacts(store.WithWorkspace(counted, x.Workspace), f.workspace, facts); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("foreign context: %v", err)
+		}
+		if n := collector.Snapshot().Queries; n != 0 {
+			t.Fatalf("refused writes sent %d statements, want 0", n)
+		}
+		f.require(t, "refused binding", 12, "org", known)
+		requireOK(t, f.st.RecordGitHubInstallationFacts(counted, f.workspace, facts))
+		if n := collector.Snapshot().Queries; f.st.IsDurable() && n == 0 {
+			t.Fatal("the allowed write sent no counted statement")
+		}
+		f.require(t, "matching message", 12, "stranger", []string{"push"})
+		// A message for an empty slot is held only when it was checked before
+		// setup, and a workspace without an App gains none.
+		g := newInstallationFactsFixture(t, x)
+		g.record(t, g.message(false, 12, "org", known))
+		g.setup(t, 12, "")
+		g.require(t, "not an early message", 12, "", nil)
+		requireOK(t, g.st.DeleteWorkspaceGitHubApp(g.ctx, g.workspace))
+		g.record(t, g.message(true, 12, "org", known))
+		status, err := g.st.GetWorkspaceGitHubAppStatus(g.ctx, g.workspace)
+		requireOK(t, err)
+		if status.Connected {
+			t.Fatal("a message connected an App")
+		}
+	})
+	t.Run("Reset", func(t *testing.T) {
+		for _, reset := range []struct {
+			name string
+			act  func(*testing.T, *installationFactsFixture)
+			// id and owner are the installation recorded after the reset.
+			id    int64
+			owner string
+		}{
+			{"another installation", func(t *testing.T, f *installationFactsFixture) { f.setup(t, 99, "other") }, 99, "other"},
+			{"another installation without an owner", func(t *testing.T, f *installationFactsFixture) { f.setup(t, 99, "") }, 99, ""},
+			{"another App", func(t *testing.T, f *installationFactsFixture) { f.app.AppID = 62; f.connect(t); f.setup(t, 12, "") }, 12, ""},
+			{"the same App again", func(t *testing.T, f *installationFactsFixture) { f.connect(t); f.setup(t, 12, "") }, 12, ""},
+			{"removal", func(t *testing.T, f *installationFactsFixture) {
+				requireOK(t, f.st.DeleteWorkspaceGitHubApp(f.ctx, f.workspace))
+				f.connect(t)
+				f.setup(t, 12, "")
+			}, 12, ""},
+		} {
+			f := newInstallationFactsFixture(t, x)
+			f.setup(t, 12, "org")
+			f.record(t, f.message(false, 12, "org", known))
+			f.require(t, reset.name+": before", 12, "org", known)
+			reset.act(t, f)
+			f.require(t, reset.name, reset.id, reset.owner, nil)
+
+			held := newInstallationFactsFixture(t, x)
+			held.record(t, held.message(true, 12, "held", known))
+			reset.act(t, held)
+			held.require(t, reset.name+" with held values", reset.id, reset.owner, nil)
+		}
+		// Setup of the recorded installation is no reset.
+		f := newInstallationFactsFixture(t, x)
+		f.setup(t, 12, "org")
+		f.record(t, f.message(false, 12, "org", known))
+		f.setup(t, 12, "")
+		f.require(t, "same installation without an owner", 12, "org", known)
+		f.setup(t, 12, "renamed")
+		f.require(t, "same installation with an owner", 12, "renamed", known)
+	})
+	t.Run("Pending", func(t *testing.T) {
+		seed := func(t *testing.T) *installationFactsFixture {
+			f := newInstallationFactsFixture(t, x)
+			f.record(t, f.message(true, 12, "first", known))
+			f.require(t, "first early message", 0, "", nil)
+			f.record(t, f.message(true, 99, "second", []string{"push"}))
+			f.require(t, "second early message", 0, "", nil)
+			return f
+		}
+		f := seed(t)
+		f.setup(t, 99, "")
+		f.require(t, "setup of the held installation", 99, "second", []string{"push"})
+		f = seed(t)
+		f.setup(t, 99, "owner")
+		f.require(t, "the held name wins over the resolved owner", 99, "second", []string{"push"})
+		f = seed(t)
+		f.setup(t, 12, "owner")
+		f.require(t, "setup of the superseded installation", 12, "owner", nil)
+		f = seed(t)
+		f.record(t, f.message(true, 99, "", []string{}))
+		f.setup(t, 99, "owner")
+		f.require(t, "a held message without a login", 99, "owner", []string{})
+	})
+	t.Run("PendingOrders", func(t *testing.T) {
+		for _, c := range []struct {
+			name    string
+			id      int64
+			account string
+			// want is the end state, whichever writer goes first.
+			wantAccount string
+			wantEvents  []string
+		}{
+			{"same installation", 12, "held", "held", known},
+			{"same installation without a login", 12, "", "owner", known},
+			{"another installation", 99, "held", "owner", nil},
+		} {
+			for _, paused := range []string{"message", "setup", "neither"} {
+				f := newInstallationFactsFixture(t, x)
+				facts := f.message(true, c.id, c.account, known)
+				writers := map[string]func() error{
+					"message": func() error { return f.st.RecordGitHubInstallationFacts(f.ctx, f.workspace, facts) },
+					"setup": func() error {
+						_, err := f.st.RecordWorkspaceGitHubAppInstallation(f.ctx, f.workspace, f.app.AppID, 12, "owner")
+						return err
+					},
+				}
+				// The paused writer stops at the store's door until the other
+				// one has committed. With neither paused both run at once.
+				gate, entered, done := make(chan struct{}), make(chan string, 2), make(chan error, 2)
+				for name, write := range writers {
+					go func() {
+						if name == paused {
+							entered <- name
+							<-gate
+						}
+						done <- write()
+					}()
+				}
+				if paused != "neither" {
+					if got := <-entered; got != paused {
+						t.Fatalf("paused %s, want %s", got, paused)
+					}
+					requireOK(t, <-done)
+					close(gate)
+					requireOK(t, <-done)
+				} else {
+					requireOK(t, errors.Join(<-done, <-done))
+				}
+				f.require(t, c.name+", paused "+paused, 12, c.wantAccount, c.wantEvents)
+			}
+		}
+	})
 }
 
 func runGitHubAppLifecycle(t *testing.T, x Fixture) {
@@ -157,6 +438,24 @@ func runGitHubWebhooks(t *testing.T, x Fixture) {
 	if secret != conversionSecret {
 		t.Fatal("conversion webhook secret did not round trip")
 	}
+	t.Run("AppReaderBinding", func(t *testing.T) {
+		runSecretReaderBinding(t, x, ctx, key, secretReader[core.WorkspaceGitHubAppCredential]{
+			read: st.GetWorkspaceGitHubAppForUse,
+			issued: func(got core.WorkspaceGitHubAppCredential) bool {
+				return got.PrivateKey == app.PrivateKey && got.Connected && got.WorkspaceID == x.Workspace && got.AppID == app.AppID && got.AppSlug == app.AppSlug && got.ClientID == app.ClientID
+			},
+			emptyID:    store.ErrNotFound,
+			missingKey: store.ErrGitHubAppKey,
+		})
+	})
+	t.Run("HookReaderBinding", func(t *testing.T) {
+		runSecretReaderBinding(t, x, ctx, key, secretReader[string]{
+			read:       st.GetWorkspaceGitHubWebhookSecretForUse,
+			issued:     func(got string) bool { return got == conversionSecret },
+			emptyID:    store.ErrNotFound,
+			missingKey: store.ErrGitHubAppKey,
+		})
+	})
 	raw, err := json.Marshal(app)
 	requireOK(t, err)
 	if strings.Contains(string(raw), conversionSecret) {
@@ -255,6 +554,105 @@ func runGitHubWebhooks(t *testing.T, x Fixture) {
 	}
 }
 
+// secretReader is one reader of a stored secret, with the answers in which the
+// readers differ.
+type secretReader[T any] struct {
+	read func(ctx context.Context, workspace string) (T, error)
+	// issued reports whether a result is the complete stored secret.
+	issued func(T) bool
+	// emptyID is the answer to a bound caller that names no workspace.
+	emptyID error
+	// trimsID is true when a padded workspace ID still names its workspace.
+	trimsID    bool
+	missingKey error
+}
+
+// runSecretReaderBinding holds the arguments and the actor still and varies
+// only the bound workspace around one readable secret. A refusal answers the
+// zero value and, on a durable store, sends no statement; the matching reads
+// before and after it prove that the secret stayed readable and that the
+// counter sees this reader's statements. The system actor gets no exception.
+// Failures never print a result, because a wrong one holds the secret.
+func runSecretReaderBinding[T any](t *testing.T, x Fixture, ctx context.Context, key []byte, reader secretReader[T]) {
+	t.Helper()
+	other := x.Workspace + "-other"
+	for _, actor := range []struct {
+		name string
+		ctx  context.Context
+	}{
+		{"person", ctx},
+		{"system", store.WithActor(ctx, store.SystemActor())},
+	} {
+		t.Run(actor.name, func(t *testing.T) {
+			collector := dbmetrics.NewCollector()
+			counted := dbmetrics.WithCollector(actor.ctx, collector)
+			matching := store.WithWorkspace(counted, x.Workspace)
+			unbound := store.WithWorkspace(counted, "")
+			foreign := store.WithWorkspace(counted, other)
+			var first *T
+			read := func(name string, ctx context.Context, workspace string, want error) {
+				t.Helper()
+				before := collector.Snapshot().Queries
+				got, err := reader.read(ctx, workspace)
+				statements := collector.Snapshot().Queries - before
+				if want != nil {
+					if !errors.Is(err, want) {
+						t.Fatalf("%s: err=%v, want %v", name, err, want)
+					}
+					var zero T
+					if !reflect.DeepEqual(got, zero) {
+						t.Fatalf("%s: a refusal returned a nonzero result", name)
+					}
+					if statements != 0 {
+						t.Fatalf("%s: a refusal sent %d statements, want 0", name, statements)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("%s: err=%v, want the stored secret", name, err)
+				}
+				if !reader.issued(got) {
+					t.Fatalf("%s: the result is not the stored secret", name)
+				}
+				if first == nil {
+					first = &got
+				} else if !reflect.DeepEqual(got, *first) {
+					t.Fatalf("%s: the result differs from the first read", name)
+				}
+				if x.Backend.IsDurable() && statements == 0 {
+					t.Fatalf("%s: the counter saw no statement of a successful read", name)
+				}
+			}
+			read("matching binding", matching, x.Workspace, nil)
+			read("no binding", unbound, x.Workspace, store.ErrWorkspaceRequired)
+			read("another workspace bound", foreign, x.Workspace, store.ErrNotFound)
+			read("matching binding after the refusals", matching, x.Workspace, nil)
+
+			read("no binding and an empty ID", unbound, "", store.ErrWorkspaceRequired)
+			read("an empty ID", matching, "", reader.emptyID)
+			read("a blank ID", matching, "  ", reader.emptyID)
+			var padded error = store.ErrNotFound
+			if reader.trimsID {
+				padded = nil
+			}
+			read("a padded ID", matching, " "+x.Workspace+" ", padded)
+			read("another workspace bound and a padded ID", foreign, " "+x.Workspace+" ", store.ErrNotFound)
+
+			// Without the key only a caller in scope learns that it is missing.
+			x.Backend.ConfigureGitHubAppKeyEncryptionKey(nil)
+			defer x.Backend.ConfigureGitHubAppKeyEncryptionKey(key)
+			read("another workspace bound without the key", foreign, x.Workspace, store.ErrNotFound)
+			read("no binding without the key", unbound, x.Workspace, store.ErrWorkspaceRequired)
+			var zero T
+			if got, err := reader.read(matching, x.Workspace); !errors.Is(err, reader.missingKey) || !reflect.DeepEqual(got, zero) {
+				t.Fatalf("matching binding without the key: err=%v, want %v and no result", err, reader.missingKey)
+			}
+			x.Backend.ConfigureGitHubAppKeyEncryptionKey(key)
+			read("matching binding with the key restored", matching, x.Workspace, nil)
+		})
+	}
+}
+
 func AssertGitHubAppEvents(t *testing.T, events []core.Event, workspace, actor string) {
 	t.Helper()
 	kinds := []string{}
@@ -309,6 +707,55 @@ func mustHex(value string) []byte {
 	return decoded
 }
 
+// RunUnreadableInstallationEvents: when the stored events of an App cannot be
+// read, its key is still a secret as soon as it is open, and Disconnect still
+// removes the App and the cached key list. seed stores the key, sealed, and the
+// unreadable events in the workspace's App row.
+func RunUnreadableInstallationEvents(t *testing.T, st store.Backend, ctx context.Context, workspace string, seed func(t *testing.T, key, events string)) {
+	t.Helper()
+	app := core.WorkspaceGitHubAppCredential{WorkspaceGitHubAppStatus: core.WorkspaceGitHubAppStatus{AppID: 41, AppSlug: "unreadable-events", ClientID: "client"}, PrivateKey: "placeholder-app-private-key-material"}
+	_, err := st.StoreWorkspaceGitHubApp(ctx, workspace, app)
+	requireOK(t, err)
+	key := "opaque key of " + workspace
+	hidden := func() bool {
+		t.Helper()
+		clean, _, err := redact.Text(ctx, nil, "before "+key+" after")
+		requireOK(t, err)
+		return !strings.Contains(clean, key)
+	}
+	seed(t, key, "{")
+	if hidden() {
+		t.Fatal("the redactor hides the key before any read")
+	}
+	if _, err = st.GetWorkspaceGitHubAppForUse(ctx, workspace); err == nil || strings.Contains(err.Error(), key) {
+		t.Fatal("unreadable events were served, or the error holds the key")
+	}
+	if !hidden() {
+		t.Fatal("an opened App key escaped redaction")
+	}
+	generation := redact.GitHubAppKeyGeneration()
+	if err = st.DeleteWorkspaceGitHubApp(ctx, workspace); err != nil {
+		t.Fatalf("disconnect with unreadable events: %v", err)
+	}
+	if redact.GitHubAppKeyGeneration() == generation {
+		t.Fatal("disconnect kept the cached key list")
+	}
+	status, err := st.GetWorkspaceGitHubAppStatus(ctx, workspace)
+	requireOK(t, err)
+	if status.Connected {
+		t.Fatal("the App is still connected")
+	}
+	// The same row with readable events is served, so only they were at fault.
+	_, err = st.StoreWorkspaceGitHubApp(ctx, workspace, app)
+	requireOK(t, err)
+	seed(t, key, `["push"]`)
+	readable, err := st.GetWorkspaceGitHubAppForUse(ctx, workspace)
+	requireOK(t, err)
+	if readable.PrivateKey != key || !slices.Equal(readable.InstallationEvents, []string{"push"}) {
+		t.Fatalf("readable events: %v", readable.InstallationEvents)
+	}
+}
+
 // RunLegacyGitHubAppKeyRecovery proves that an App key sealed before the
 // rename still decrypts through GetWorkspaceGitHubAppForUse and
 // ListGitHubAppKeysForRedaction, and that wrong keys, another workspace's
@@ -322,6 +769,10 @@ func RunLegacyGitHubAppKeyRecovery(t *testing.T, st store.Backend, ctx context.C
 	fixture := LegacyGitHubAppKeyFixture
 	app := core.WorkspaceGitHubAppCredential{WorkspaceGitHubAppStatus: core.WorkspaceGitHubAppStatus{AppID: 41, AppSlug: "legacy-app", ClientID: "legacy-client"}, PrivateKey: "placeholder-app-private-key-material"}
 	other := fixture.Workspace + "-other"
+	// Each scope comes from the caller's context, so no read borrows the
+	// other workspace's binding.
+	target := store.WithWorkspace(ctx, other)
+	ctx = store.WithWorkspace(ctx, fixture.Workspace)
 	for _, workspace := range []string{fixture.Workspace, other} {
 		if _, err := st.BootstrapWorkspaceConfig(store.WithWorkspace(ctx, workspace), &config.Config{Workspace: workspace}); err != nil {
 			t.Fatal(err)
@@ -366,13 +817,13 @@ func RunLegacyGitHubAppKeyRecovery(t *testing.T, st store.Backend, ctx context.C
 	requireOK(t, seed(t, fixture.Workspace, fixture.Nonce, fixture.Ciphertext))
 
 	// The same bytes under another workspace fail the additional-data check.
-	_, err = st.StoreWorkspaceGitHubApp(ctx, other, app)
+	_, err = st.StoreWorkspaceGitHubApp(target, other, app)
 	requireOK(t, err)
 	requireOK(t, seed(t, other, fixture.Nonce, fixture.Ciphertext))
-	if _, err = st.GetWorkspaceGitHubAppForUse(ctx, other); !errors.Is(err, store.ErrGitHubAppKeyDecrypt) {
+	if _, err = st.GetWorkspaceGitHubAppForUse(target, other); !errors.Is(err, store.ErrGitHubAppKeyDecrypt) {
 		t.Fatalf("cross-workspace legacy replay: %v", err)
 	}
-	requireOK(t, st.DeleteWorkspaceGitHubApp(ctx, other))
+	requireOK(t, st.DeleteWorkspaceGitHubApp(target, other))
 	credential, err = st.GetWorkspaceGitHubAppForUse(ctx, fixture.Workspace)
 	requireOK(t, err)
 	if credential.PrivateKey != fixture.Plaintext {

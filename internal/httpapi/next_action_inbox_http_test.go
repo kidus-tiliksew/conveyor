@@ -57,7 +57,15 @@ func TestNextActionInboxBandsPagingAndActs(t *testing.T) {
 	}
 	recent := core.Event{TaskID: plain.ID, Kind: "pipeline.bounced", ActorID: "dispatcher", ActorRole: core.ActorSystem, At: now, Payload: core.JSONPayload(map[string]any{"source": "mcp-review"})}
 	old := core.Event{TaskID: plain.ID, Kind: "merge.conflict_fix_dispatched", ActorID: "dispatcher", ActorRole: core.ActorSystem, At: now.Add(-25 * time.Hour)}
-	for _, event := range []core.Event{recent, old} {
+	// A stopped verification summary asks for a person's decision, and Conveyor's
+	// own round before it is one of its acts.
+	summary := core.Task{ID: "stopped-summary", Workspace: "demo", Repo: "conveyor", Branch: "summary", State: core.TaskRunning, CreatedAt: now}
+	if err := st.CreateTask(ctx, summary); err != nil {
+		t.Fatal(err)
+	}
+	round := core.Event{TaskID: summary.ID, Kind: store.VerificationDeliveryRetryEvent, ActorID: "dispatcher", ActorRole: core.ActorSystem, At: now, Payload: core.JSONPayload(map[string]any{"pr_key": "pr", "generation": 1, "automatic": true})}
+	stop := core.Event{TaskID: summary.ID, Kind: store.VerificationDeliveryFailedEvent, ActorID: "dispatcher", ActorRole: core.ActorSystem, At: now.Add(time.Second), Payload: core.JSONPayload(map[string]any{"pr_key": "pr", "generation": 1, "error_class": "forge", "automatic_rounds": 1})}
+	for _, event := range []core.Event{recent, old, round, stop} {
 		if err := st.AppendEvent(ctx, event); err != nil {
 			t.Fatal(err)
 		}
@@ -162,6 +170,19 @@ func TestNextActionInboxBandsPagingAndActs(t *testing.T) {
 	stallAt, plainAt := indexOf(ids, running.ID), indexOf(ids, plain.ID)
 	if stallAt < 0 || plainAt < 0 || stallAt > plainAt {
 		t.Fatalf("deadline-before-nil order=%v", ids)
+	}
+	summaryBand := ""
+	for _, item := range payload.Items {
+		if item.Task != nil && item.Task.ID == summary.ID {
+			summaryBand = item.Band
+		}
+	}
+	sawRound := false
+	for _, act := range payload.Acts {
+		sawRound = sawRound || act.Kind == store.VerificationDeliveryRetryEvent
+	}
+	if summaryBand != "decisions" || !sawRound {
+		t.Fatalf("stopped summary band=%q automatic round listed=%t", summaryBand, sawRound)
 	}
 	var sawOld bool
 	for _, act := range payload.Acts {

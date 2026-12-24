@@ -1455,7 +1455,14 @@ export interface WorkspaceGitHubAppStatus {
   deployment_reports?: DeploymentReportsState
 }
 
-export type DeploymentReportsState = 'on' | 'missing_permission' | 'missing_event' | 'missing_permission_and_event'
+// `event_unknown` means that the App has the access and GitHub has not yet told
+// Conveyor which events the installation sends.
+export type DeploymentReportsState =
+  | 'on'
+  | 'event_unknown'
+  | 'missing_permission'
+  | 'missing_event'
+  | 'missing_permission_and_event'
 
 // The secret-free webhook projection of GET …/github-app
 // (component-identity-membership; req-quiet-idle-runtime AC-3.6). A workspace

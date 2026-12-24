@@ -25,11 +25,31 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/trigger/github"
 )
 
+// publicationWorkerFixture keeps one delivery and saves as the stores do: each
+// save is one short section that compares the row the worker last saw, and no
+// lock is held while the callback runs.
 type publicationWorkerFixture struct {
 	store.Backend
 	mu         sync.Mutex
 	delivery   core.VerificationDelivery
 	translated []string
+	// saves lists each save the worker made, in order.
+	saves []string
+	// onSave runs after each accepted save, outside the section.
+	onSave func(command string)
+	rule   *store.VerificationDeliveryRule
+}
+
+func (b *publicationWorkerFixture) current() core.VerificationDelivery {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.delivery
+}
+
+func (b *publicationWorkerFixture) replace(change func(*core.VerificationDelivery)) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	change(&b.delivery)
 }
 
 func (b *publicationWorkerFixture) RunVerificationDelivery(ctx context.Context, a queue.VerificationPublicationArgs, fn func(*core.VerificationDelivery, func(string, core.VerificationDelivery) error) error) error {
@@ -37,29 +57,38 @@ func (b *publicationWorkerFixture) RunVerificationDelivery(ctx context.Context, 
 	if !a.ValidWorkspace(ws) {
 		return store.ErrVerificationAccess
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	current := b.delivery
-	view := current
-	err := fn(&view, func(command string, next core.VerificationDelivery) error {
-		if command == "check" {
-			if current.Generation != b.delivery.Generation {
+	seen := b.current()
+	view := seen
+	return fn(&view, func(command string, next core.VerificationDelivery) error {
+		if err := func() error {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			if !store.VerificationDeliverySnapshotCurrent(seen, b.delivery) {
 				return store.ErrVerificationConflict
 			}
+			b.saves = append(b.saves, command)
+			if command == "check" {
+				return nil
+			}
+			updated, _, err := store.SaveVerificationDelivery(seen, command, next, func() (store.VerificationDeliveryRule, error) {
+				if b.rule != nil {
+					return *b.rule, nil
+				}
+				return store.VerificationDeliveryRule{Policy: config.DefaultRecoveryPolicy(), TaskState: core.TaskRunning}, nil
+			}, store.VerificationDeliveryNow(ctx))
+			if err != nil {
+				return err
+			}
+			b.delivery, seen, view = updated, updated, updated
 			return nil
-		}
-		d, err := store.AdvanceVerificationDelivery(current, command, next, time.Now().UTC())
-		if err != nil {
+		}(); err != nil {
 			return err
 		}
-		current = d
-		view = d
+		if b.onSave != nil {
+			b.onSave(command)
+		}
 		return nil
 	})
-	if err == nil {
-		b.delivery = current
-	}
-	return err
 }
 func (b *publicationWorkerFixture) TranslateVerificationPublication(ctx context.Context, p store.VerificationPublication) error {
 	ws, _ := store.WorkspaceFromContext(ctx)
@@ -313,5 +342,239 @@ func TestVerificationDispatchReviewBinding(t *testing.T) {
 				t.Fatal("review producer did not create an order")
 			}
 		})
+	}
+}
+
+// summaryApps answers the worker's App lookup and runs before on each one.
+type summaryApps struct {
+	store.WorkspaceGitHubAppStore
+	app    core.WorkspaceGitHubAppCredential
+	before func()
+}
+
+func (a summaryApps) GetWorkspaceGitHubAppForUse(context.Context, string) (core.WorkspaceGitHubAppCredential, error) {
+	if a.before != nil {
+		a.before()
+	}
+	return a.app, nil
+}
+
+// summaryWorker is the delivery worker over one pending delivery and a GitHub
+// whose pull request body the test holds. trace lists every App lookup and
+// every call, and hook runs inside each of them.
+type summaryWorker struct {
+	*verificationPublicationWorker
+	fixture *publicationWorkerFixture
+	ctx     context.Context
+	now     time.Time
+	mu      sync.Mutex
+	body    string
+	fail    bool
+	trace   []string
+	hook    func(step string)
+}
+
+func (w *summaryWorker) step(name string) {
+	w.mu.Lock()
+	w.trace = append(w.trace, name)
+	hook := w.hook
+	w.mu.Unlock()
+	if hook != nil {
+		hook(name)
+	}
+}
+
+func newSummaryWorker(t *testing.T) *summaryWorker {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/app/installations/12":
+			fmt.Fprint(w, `{"id":12,"app_id":41,"account":{"login":"org"}}`)
+		case "/app/installations/12/access_tokens":
+			_ = json.NewEncoder(w).Encode(map[string]any{"token": "fixture-installation-token", "expires_at": time.Now().Add(time.Hour).Truncate(time.Second)})
+		case "/installation/repositories":
+			fmt.Fprint(w, `{"repositories":[{"full_name":"org/repo"}]}`)
+		default:
+			t.Errorf("unexpected App request: %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(server.Close)
+	summary := "### Durable verification\nallowlisted metadata"
+	fixture := &publicationWorkerFixture{delivery: core.VerificationDelivery{WorkspaceID: "demo", Repository: "org/repo", TaskID: "task", ContextID: "context", SourcePublicationID: "source", ID: "delivery", Generation: 1, State: "pending", PullRequestNumber: 42, TargetHead: strings.Repeat("a", 40), TargetDigest: fmt.Sprintf("%x", sha256.Sum256([]byte(summary))), Summary: summary}}
+	w := &summaryWorker{fixture: fixture, now: time.Date(2026, 12, 24, 9, 0, 0, 0, time.UTC), body: "agent Markdown"}
+	w.ctx = store.WithVerificationDeliveryClock(t.Context(), func() time.Time { return w.now })
+	d := &Dispatcher{Store: fixture, GitHubApps: github.NewAppClient(server.Client(), server.URL)}
+	d.WorkspaceGitHubApps = summaryApps{before: func() { w.step("app") }, app: core.WorkspaceGitHubAppCredential{
+		WorkspaceGitHubAppStatus: core.WorkspaceGitHubAppStatus{Connected: true, WorkspaceID: "demo", AppID: 41, AppSlug: "fixture", ClientID: "client", InstallationID: 12, InstallationAccount: "org"},
+		PrivateKey:               string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})),
+	}}
+	d.ReadVerificationPR = func(context.Context, string, int) (github.VerificationPullRequest, error) {
+		w.step("read")
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		if w.fail {
+			return github.VerificationPullRequest{}, errors.New("private provider text")
+		}
+		pr := github.VerificationPullRequest{Number: 42, Body: w.body}
+		pr.Head.SHA = strings.Repeat("a", 40)
+		return pr, nil
+	}
+	d.WriteVerificationPR = func(_ context.Context, _ string, _ int, body string) error {
+		w.step("write")
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		w.body = body
+		return nil
+	}
+	w.verificationPublicationWorker = &verificationPublicationWorker{dispatcher: d}
+	return w
+}
+
+// try runs the queue's given attempt of the delivery job.
+func (w *summaryWorker) try(t *testing.T, attempt int) error {
+	t.Helper()
+	raw, err := json.Marshal(queue.VerificationPublicationArgs{WorkspaceID: "demo", Repository: "org/repo", PullRequestNumber: 42})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return w.Work(w.ctx, queue.Job{WorkspaceID: "demo", ID: "summary-stream", Args: raw, Attempt: attempt, MaxAttempts: 5})
+}
+
+// The fifth failed attempt ends the round, and no earlier one does. The store
+// then keeps the time of the automatic round only while the rule allows it.
+func TestSummaryFive(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		bound int
+		timed bool
+	}{{"one round left", 2, true}, {"no round allowed", 0, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newSummaryWorker(t)
+			w.fail = true
+			w.fixture.rule = &store.VerificationDeliveryRule{Policy: config.RecoveryPolicy{AutomaticRecoveries: tc.bound, Window: time.Hour}, TaskState: core.TaskRunning}
+			for attempt := 1; attempt <= 4; attempt++ {
+				if err := w.try(t, attempt); err == nil {
+					t.Fatalf("attempt %d reported success", attempt)
+				}
+				want := w.now.Add(time.Second << (attempt - 1))
+				if d := w.fixture.current(); d.State != "retrying" || d.CycleAttempts != attempt || d.NextAttemptAt == nil || !d.NextAttemptAt.Equal(want) {
+					t.Fatalf("after attempt %d: %+v", attempt, d)
+				}
+			}
+			if err := w.try(t, 5); err == nil {
+				t.Fatal("the fifth attempt reported success")
+			}
+			d := w.fixture.current()
+			if d.State != "failed" || d.ErrorClass != "forge" || d.Attempts != 5 || strings.Contains(d.ErrorMessage, "private") {
+				t.Fatalf("after the fifth attempt: %+v", d)
+			}
+			if tc.timed != (d.NextAttemptAt != nil) || tc.timed && !d.NextAttemptAt.Equal(w.now.Add(15*time.Minute)) {
+				t.Fatalf("retry time after the fifth attempt: %v", d.NextAttemptAt)
+			}
+		})
+	}
+}
+
+// A newer summary can take over a job that already used its tries. The queue's
+// last try then waits instead of ending the job, until the summary had its own
+// five tries.
+func TestSummaryInherited(t *testing.T) {
+	w := newSummaryWorker(t)
+	w.fail = true
+	for own := 1; own <= 4; own++ {
+		err := w.try(t, 5)
+		var snooze *queue.SnoozeError
+		if !errors.As(err, &snooze) || snooze.Duration != time.Second<<(own-1) {
+			t.Fatalf("own attempt %d on the queue's last try returned %v, want a wait", own, err)
+		}
+		if d := w.fixture.current(); d.State != "retrying" || d.CycleAttempts != own {
+			t.Fatalf("after own attempt %d: %+v", own, d)
+		}
+	}
+	err := w.try(t, 5)
+	var snooze *queue.SnoozeError
+	if err == nil || errors.As(err, &snooze) {
+		t.Fatalf("the fifth own attempt returned %v, want the job to end", err)
+	}
+	if d := w.fixture.current(); d.State != "failed" || d.CycleAttempts != 5 {
+		t.Fatalf("after five own attempts: %+v", d)
+	}
+}
+
+// The attempt is stored before the App lookup, and each of the four calls has
+// its own check just before it.
+func TestSummaryCalls(t *testing.T) {
+	w := newSummaryWorker(t)
+	var order []string
+	w.fixture.onSave = func(command string) { order = append(order, command) }
+	w.hook = func(step string) {
+		if d := w.fixture.current(); d.State != "retrying" || d.Attempts != 1 {
+			t.Errorf("%s saw %+v, want the stored attempt", step, d)
+		}
+		if !w.fixture.mu.TryLock() {
+			t.Errorf("%s ran while the delivery was locked", step)
+			return
+		}
+		w.fixture.mu.Unlock()
+		order = append(order, step)
+	}
+	if err := w.try(t, 1); err != nil {
+		t.Fatal(err)
+	}
+	want := "attempt check app check read check write check read publish"
+	if got := strings.Join(order, " "); got != want {
+		t.Fatalf("order\n got %s\nwant %s", got, want)
+	}
+	if d := w.fixture.current(); d.State != "published" {
+		t.Fatalf("delivery=%+v", d)
+	}
+}
+
+// A newer summary, or a newer attempt of the same summary, that appears before
+// or during any call makes the older job stop: it makes no further call, saves
+// nothing and ends normally, so the queue reads the newest summary next.
+func TestSummaryFence(t *testing.T) {
+	calls := []string{"app", "read", "write", "read"}
+	replacements := map[string]func(*core.VerificationDelivery){
+		"newer summary": func(d *core.VerificationDelivery) {
+			d.ID, d.SourcePublicationID, d.Generation, d.State, d.Attempts, d.CycleAttempts = "newer", "newer-source", 2, "pending", 0, 0
+		},
+		"newer attempt": func(d *core.VerificationDelivery) { d.Attempts, d.CycleAttempts = 2, 2 },
+	}
+	for name, change := range replacements {
+		for at := range calls {
+			t.Run(fmt.Sprintf("%s during call %d %s", name, at+1, calls[at]), func(t *testing.T) {
+				w := newSummaryWorker(t)
+				made := 0
+				w.hook = func(string) {
+					if made++; made == at+1 {
+						w.fixture.replace(change)
+					}
+				}
+				if err := w.try(t, 1); err != nil {
+					t.Fatalf("the replaced job returned %v, want a normal end", err)
+				}
+				if got := strings.Join(w.trace, " "); got != strings.Join(calls[:at+1], " ") {
+					t.Fatalf("calls after the replacement: %s", got)
+				}
+				want := core.VerificationDelivery{State: "retrying", Attempts: 1, CycleAttempts: 1, Generation: 1}
+				change(&want)
+				if d := w.fixture.current(); d.State != want.State || d.Attempts != want.Attempts || d.Generation != want.Generation || d.ErrorClass != "" {
+					t.Fatalf("the replaced job changed the row: %+v", d)
+				}
+			})
+		}
+	}
+	control := newSummaryWorker(t)
+	if err := control.try(t, 1); err != nil {
+		t.Fatal(err)
+	}
+	if d := control.fixture.current(); d.State != "published" || !strings.Contains(control.body, "Durable verification") || strings.Join(control.trace, " ") != strings.Join(calls, " ") {
+		t.Fatalf("the unreplaced job did not publish: %+v calls %v", d, control.trace)
 	}
 }

@@ -1,5 +1,5 @@
 import { expect, type Page, test } from '@playwright/test'
-import type { WorkspaceGitHubAppStatus, WorkspaceGitHubWebhookStatus } from '../src/lib/types'
+import type { DeploymentReportsState, WorkspaceGitHubAppStatus, WorkspaceGitHubWebhookStatus } from '../src/lib/types'
 import { callerIdentity } from './helpers/caller-identity'
 import { installQueryClientProbe, withQueryClient } from './helpers/query-client'
 import { openSettingsRow, settingsRowHeader } from './helpers/settings'
@@ -417,4 +417,50 @@ test('the closed row shows coverage and webhook facts and marks gaps for attenti
   await expect(header).toContainText('No delivery has arrived yet')
   await expect(header.getByText('Needs attention')).toBeVisible()
   await expect(page.getByRole('button', { name: 'Disconnect', exact: true })).toHaveCount(0)
+})
+
+// Every served value of `deployment_reports` has its own text, and only `on`
+// reads as on. An installation without an account name still shows as
+// installed.
+test('deployment reports follow the served status', async ({ page }) => {
+  const state = await mockApp(page)
+  const approve = 'Then an owner of the installation account must approve the change to the installation.'
+  const permission = 'The App does not have read access to Deployments'
+  const event = 'does not subscribe to the Deployment status event.'
+  const rows: Array<[DeploymentReportsState, string]> = [
+    ['on', 'Deployment reports: on. GitHub sends deployment reports to Conveyor.'],
+    [
+      'event_unknown',
+      'Deployment reports: not confirmed. The App has read access to Deployments. Conveyor has not yet seen which events this installation sends.',
+    ],
+    [
+      'missing_permission',
+      `Deployment reports: off. ${permission}. The App owner must give the App read access to Deployments on GitHub. ${approve}`,
+    ],
+    [
+      'missing_event',
+      `Deployment reports: off. The App ${event} The App owner must subscribe the App to the Deployment status event on GitHub. ${approve}`,
+    ],
+    [
+      'missing_permission_and_event',
+      `Deployment reports: off. ${permission} and ${event} The App owner must give the App read access to Deployments and subscribe it to the Deployment status event on GitHub. ${approve}`,
+    ],
+  ]
+  for (const [served, text] of rows) {
+    // The nameless installation is the state right after a setup that found
+    // no repository.
+    const account = served === 'event_unknown' ? '' : 'demo-org'
+    state.status = { ...connected, installation_account: account, deployment_reports: served }
+    await page.goto('/w/demo/settings')
+    const installed = account ? `Installed on ${account}` : 'Installed. Account name not available.'
+    await expect(settingsRowHeader(page, 'GitHub App')).toContainText(`conveyor-demo · ${installed}`)
+    const region = await openSettingsRow(page, 'GitHub App')
+    await expect(region.getByText(installed, { exact: true })).toBeVisible()
+    await expect(region.getByText(/Not installed yet/)).toHaveCount(0)
+    const line = region.locator('[data-deployment-reports]')
+    await expect(line).toHaveAttribute('data-deployment-reports', served)
+    await expect.poll(async () => (await line.innerText()).replace(/\s+/g, ' ')).toBe(text)
+    // The word that marks a working connection shows for `on` alone.
+    await expect(line.locator('.text-positive')).toHaveText(served === 'on' ? ['on'] : [])
+  }
 })

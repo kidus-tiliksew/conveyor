@@ -494,6 +494,27 @@ func runCompanionSecretIsolationAndDelivery(t *testing.T, f companionFixture) {
 	if secret != issued.WebhookSecret {
 		t.Fatal("the secret for use differs from the issued secret")
 	}
+	t.Run("CompanionReaderBinding", func(t *testing.T) {
+		runSecretReaderBinding(t, f.Fixture, f.ctx, f.key, secretReader[string]{
+			read: func(ctx context.Context, workspace string) (string, error) {
+				return st.GetCompanionWebhookSecretForUse(ctx, workspace, issued.ID)
+			},
+			issued:     func(got string) bool { return got == issued.WebhookSecret },
+			emptyID:    store.ErrWorkspaceRequired,
+			trimsID:    true,
+			missingKey: store.ErrCompanionSigningKeyUnavailable,
+		})
+		// The scope answers before the connection ID, so a caller with no
+		// workspace learns nothing about the ID.
+		for _, id := range []string{"", "not-a-connection"} {
+			if value, err := st.GetCompanionWebhookSecretForUse(store.WithWorkspace(f.Context, ""), f.Workspace, id); !errors.Is(err, store.ErrWorkspaceRequired) || value != "" {
+				t.Fatalf("no binding and the invalid ID %q: err=%v", id, err)
+			}
+			if value, err := st.GetCompanionWebhookSecretForUse(f.Context, f.Workspace, id); !errors.Is(err, store.ErrNotFound) || value != "" {
+				t.Fatalf("the invalid ID %q: err=%v", id, err)
+			}
+		}
+	})
 	// The stored form opens only under the key that sealed it: another key
 	// or no key opens nothing, so the secret is not stored in plaintext.
 	other := make([]byte, 32)

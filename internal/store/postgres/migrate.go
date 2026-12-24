@@ -57,7 +57,32 @@ func migrateControlPlane(ctx context.Context, pool *pgxpool.Pool) error {
 // migrateControlPlaneToVersion runs the production migration path through an
 // optional upper bound. Production passes zero for every embedded migration;
 // integration coverage uses a historical bound to exercise real upgrades.
+//
+// A history that blocks the upgrade gets its corrections here, after the
+// migration transaction has rolled back: the pool may hold one connection, so
+// a second transaction could never start inside the first, and a correction
+// written in the first would roll back with it.
 func migrateControlPlaneToVersion(ctx context.Context, pool *pgxpool.Pool, maxVersion int) error {
+	err := applyControlPlaneMigrations(ctx, pool, maxVersion)
+	var blocked *lifecycleBlockedError
+	if !errors.As(err, &blocked) {
+		return err
+	}
+	if correctionErr := recordBlockedLifecycleCorrections(ctx, pool, blocked.findings); correctionErr != nil {
+		return joinBlockedUpgradeError(err, "record lifecycle history corrections", correctionErr)
+	}
+	return err
+}
+
+// joinBlockedUpgradeError adds a failure that followed a refused upgrade to
+// the refusal. The result reaches the start-up log, and database text can
+// quote a row value, so the failure becomes the store's own error and its
+// detail goes only to the redacted driver log line.
+func joinBlockedUpgradeError(refusal error, step string, driverErr error) error {
+	return errors.Join(refusal, fmt.Errorf("%s: %w", step, translateDriverError(driverErr)))
+}
+
+func applyControlPlaneMigrations(ctx context.Context, pool *pgxpool.Pool, maxVersion int) error {
 	files, err := fs.Glob(migrationFiles, "migrations/*.sql")
 	if err != nil {
 		return err
@@ -139,16 +164,16 @@ CREATE TABLE IF NOT EXISTS conveyor_schema_migrations (
 			continue
 		}
 		if version == 35 {
-			violations, auditErr := auditPersistedLifecycles(ctx, tx)
+			findings, auditErr := auditPersistedLifecycles(ctx, tx)
 			if auditErr != nil {
-				return fmt.Errorf("audit lifecycle history before migration %s: %w", name, auditErr)
+				return fmt.Errorf("audit lifecycle history before migration %s: %w", name, translateDriverError(auditErr))
 			}
-			if len(violations) != 0 {
-				limit := len(violations)
-				if limit > 20 {
-					limit = 20
+			if len(findings) != 0 {
+				var blocked error = &lifecycleBlockedError{migration: name, findings: findings}
+				if rollbackErr := tx.Rollback(ctx); rollbackErr != nil {
+					blocked = joinBlockedUpgradeError(blocked, "roll back blocked migration", rollbackErr)
 				}
-				return fmt.Errorf("migration %s blocked by %d non-canonical lifecycle edge(s): %+v", name, len(violations), violations[:limit])
+				return blocked
 			}
 		}
 		if version == 121 {
@@ -571,33 +596,122 @@ WHERE NOT EXISTS (
       AND content.workspace_id = feature.workspace_id
 );`
 
-func auditPersistedLifecycles(ctx context.Context, tx pgx.Tx) ([]controlstore.LifecycleAuditViolation, error) {
+// workspaceLifecycleFindings is the audit result of one workspace.
+type workspaceLifecycleFindings struct {
+	workspace  string
+	violations []controlstore.LifecycleAuditViolation
+}
+
+// lifecycleBlockedError refuses the canonical-state migration. It carries the
+// findings out of the rolled-back transaction that read them.
+type lifecycleBlockedError struct {
+	migration string
+	findings  []workspaceLifecycleFindings
+}
+
+func (e *lifecycleBlockedError) Error() string {
+	var violations []controlstore.LifecycleAuditViolation
+	for _, finding := range e.findings {
+		violations = append(violations, finding.violations...)
+	}
+	shown := controlstore.ScrubLifecycleViolations(violations[:min(len(violations), 20)])
+	return fmt.Sprintf("migration %s blocked by %d non-canonical lifecycle edge(s): %+v", e.migration, len(violations), shown)
+}
+
+// auditPersistedLifecycles audits each workspace's history by itself, as the
+// start-up check does, so both record the same corrections. It returns the
+// workspaces with a violation, in workspace order.
+func auditPersistedLifecycles(ctx context.Context, tx pgx.Tx) ([]workspaceLifecycleFindings, error) {
 	// Workspace-scoped events (worker heartbeats, config updates, pairing)
 	// carry no task and are not lifecycle edges.
-	rows, err := tx.Query(ctx, `SELECT id,task_id,job_id,kind,payload_json,at FROM events WHERE task_id IS NOT NULL ORDER BY at,id`)
+	rows, err := tx.Query(ctx, `SELECT workspace_id,id,task_id,COALESCE(job_id,''),kind,payload_json,at FROM events
+WHERE task_id IS NOT NULL AND kind=ANY($1) ORDER BY workspace_id,at,id`, controlstore.LifecycleAuditEventKinds())
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var events []core.Event
+	var findings []workspaceLifecycleFindings
+	var current string
+	fold := controlstore.NewLifecycleAuditFold()
+	collect := func() {
+		if violations := fold.Violations(); len(violations) != 0 {
+			findings = append(findings, workspaceLifecycleFindings{workspace: current, violations: violations})
+		}
+	}
 	for rows.Next() {
+		var workspaceID string
 		var event core.Event
-		var taskID, jobID *string
-		if err = rows.Scan(&event.ID, &taskID, &jobID, &event.Kind, &event.Payload, &event.At); err != nil {
+		if err = rows.Scan(&workspaceID, &event.ID, &event.TaskID, &event.JobID, &event.Kind, &event.Payload, &event.At); err != nil {
 			return nil, err
 		}
-		if taskID != nil {
-			event.TaskID = *taskID
+		if workspaceID != current {
+			collect()
+			current, fold = workspaceID, controlstore.NewLifecycleAuditFold()
 		}
-		if jobID != nil {
-			event.JobID = *jobID
-		}
-		events = append(events, event)
+		fold.Observe(event)
 	}
 	if err = rows.Err(); err != nil {
 		return nil, err
 	}
-	return controlstore.AuditLifecycleHistory(events), nil
+	collect()
+	return findings, nil
+}
+
+// recordBlockedLifecycleCorrections commits the corrections of a refused
+// upgrade in their own transaction. The ordinary event writer needs columns
+// and tables that a later migration adds, so this one writes only the columns
+// the events table already has. The rollback can also undo the migration that
+// added the workspace column, so that column is written only when present.
+func recordBlockedLifecycleCorrections(ctx context.Context, pool *pgxpool.Pool, findings []workspaceLifecycleFindings) error {
+	actor := controlstore.SystemActor("startup-check")
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck -- commit below owns the outcome
+	var hasWorkspace bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='events' AND column_name='workspace_id')`).Scan(&hasWorkspace); err != nil {
+		return err
+	}
+	for _, finding := range findings {
+		if err := lockLifecycleCorrections(ctx, tx, finding.workspace); err != nil {
+			return err
+		}
+		recorded, err := blockedLifecycleCorrectionsTx(ctx, tx, finding.violations)
+		if err != nil {
+			return err
+		}
+		for _, pending := range controlstore.PendingLifecycleCorrections(finding.violations, recorded) {
+			event := pending.Event()
+			if hasWorkspace {
+				_, err = tx.Exec(ctx, `INSERT INTO events (workspace_id,task_id,job_id,kind,actor_id,actor_role,payload_json,at) VALUES ($1,$2,NULL,$3,$4,$5,$6,now())`,
+					finding.workspace, event.TaskID, event.Kind, actor.ID, string(actor.Role), []byte(event.Payload))
+			} else {
+				_, err = tx.Exec(ctx, `INSERT INTO events (task_id,job_id,kind,actor_id,actor_role,payload_json,at) VALUES ($1,NULL,$2,$3,$4,$5,now())`,
+					event.TaskID, event.Kind, actor.ID, string(actor.Role), []byte(event.Payload))
+			}
+			if err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit(ctx)
+}
+
+// blockedLifecycleCorrectionsTx reads the stored corrections by task and
+// corrected event, a lookup that works with and without the workspace column.
+func blockedLifecycleCorrectionsTx(ctx context.Context, tx pgx.Tx, violations []controlstore.LifecycleAuditViolation) (map[controlstore.LifecycleCorrectionKey]bool, error) {
+	tasks, events := []string{}, []string{}
+	for _, violation := range violations {
+		tasks = append(tasks, violation.TaskID)
+		events = append(events, strconv.FormatInt(violation.EventID, 10))
+	}
+	rows, err := tx.Query(ctx, `SELECT payload_json FROM events WHERE kind=$1 AND task_id=ANY($2) AND payload_json->>'corrected_event_id'=ANY($3)`,
+		controlstore.TaskHistoryCorrected, tasks, events)
+	if err != nil {
+		return nil, err
+	}
+	return scanLifecycleCorrectionKeys(rows)
 }
 
 func renderMigration(sql []byte) ([]byte, error) {

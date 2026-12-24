@@ -128,8 +128,12 @@ func (s *Server) putOwnDisplayName(w http.ResponseWriter, r *http.Request) {
 	var request struct {
 		DisplayName string `json:"display_name"`
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, 4096)
-	decoder := json.NewDecoder(r.Body)
+	reader, err := boundedJSONReader(w, r, accountRouteBodyLimit)
+	if err != nil {
+		writeBodyTooLarge(w)
+		return
+	}
+	decoder := json.NewDecoder(reader)
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&request); err != nil {
 		writeValidationError(w, "display_name", errors.New("valid display name input is required"))

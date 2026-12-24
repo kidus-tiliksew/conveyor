@@ -820,7 +820,9 @@ it exits zero and reports that only the built-in minimums apply.
 
 The workspace `risk_policy` setting holds a `mode` (`off`, `record`, or
 `enforce`) and a `tiers` table of `agent_reviews` and `human_approvals` for
-`low`, `medium`, and `high`, each a plain decimal integer. A policy saved
+`low`, `medium`, and `high`, each a plain decimal integer. If you set a risk
+policy without a mode, Conveyor records risk but keeps your review and
+approval rules. If you set no risk policy, Conveyor rates no task. A policy saved
 with no table takes 1 and 0, 1 and 1, and 2 and 2. Each new task freezes the
 policy at intake, and a later edit changes no filed task. A table that needs more human approvals than the
 workspace has people who hold `operate_gates` saves with a warning.

@@ -49,7 +49,8 @@ func AutomaticReviewRetryRefusal(request ReviewRoundRetryRequest, recovery *Revi
 
 // AutomaticInterruptedRecoveryRefusal is the in-transaction recheck of an
 // automatic in-place recovery: once per round, and never re-queueing a seat
-// whose bounded automatic recovery is exhausted.
+// that waits for a person's answer or whose bounded automatic recovery is
+// exhausted.
 func AutomaticInterruptedRecoveryRefusal(request InterruptedReviewRecoveryRequest, recovery *InterruptedReviewRecoveryState) error {
 	if !request.Automatic {
 		return nil
@@ -58,11 +59,27 @@ func AutomaticInterruptedRecoveryRefusal(request InterruptedReviewRecoveryReques
 		return fmt.Errorf("%w: review round %d already had its automatic act", ErrReviewRetryConflict, request.Round)
 	}
 	for _, order := range recovery.EligibleOrders {
+		if reviewSeatStopOpen(order) {
+			return fmt.Errorf("%w: review seat %s waits for a person's answer", ErrReviewRetryConflict, order.ID)
+		}
 		if ReviewSeatRecoveryExhausted(order) {
 			return fmt.Errorf("%w: review seat %s has exhausted automatic recovery", ErrReviewRetryConflict, order.ID)
 		}
 	}
 	return nil
+}
+
+// reviewSeatStopOpen reports a review seat whose stop still waits for a
+// person. Every release replaces the checkpoint and the last failure message
+// together, so while an answered checkpoint stays on the seat, the stop's
+// message belongs to that answered question and holds nothing. The message
+// without a checkpoint still holds the seat, and so does the suppression
+// reason, which every recovery clears.
+func reviewSeatStopOpen(order core.WorkOrder) bool {
+	if order.Checkpoint.Open() || order.RetrySuppressionReason == core.WorkOrderReleaseReasonOperatorCheckpointReached {
+		return true
+	}
+	return order.Checkpoint == nil && order.LastFailureMessage == core.WorkOrderReleaseReasonOperatorCheckpointReached
 }
 
 // ReviewSeatRecoveryExhausted reports a queued, unclaimed review seat whose
@@ -102,7 +119,7 @@ func AutomaticReviewAct(events []core.Event, round int) bool {
 // DecideAutomaticReviewAct is the AR-5 review-round rule. One automatic act
 // is allowed per round, and none at all when the bound is 0 (AC-5.1). The
 // rule defers while the AR-3 clock still owns a seat, never touches a seat
-// stopped by an operator checkpoint or identical-failure suppression
+// stopped by an unanswered operator checkpoint or identical-failure suppression
 // (AC-2.2), and never re-queues an AR-3-exhausted seat: a round holding one
 // is replaced by a round retry instead of an in-place recovery.
 func DecideAutomaticReviewAct(policy config.RecoveryPolicy, task core.Task, orders []core.WorkOrder, events []core.Event, now time.Time) AutomaticReviewDecision {
@@ -124,9 +141,7 @@ func DecideAutomaticReviewAct(policy config.RecoveryPolicy, task core.Task, orde
 		if order.Stage != core.StageReview || order.ReviewRound != round {
 			continue
 		}
-		if order.Checkpoint != nil || order.RetrySuppressionReason == core.IdenticalFailureSuppressionReason ||
-			order.RetrySuppressionReason == core.WorkOrderReleaseReasonOperatorCheckpointReached ||
-			order.LastFailureMessage == core.WorkOrderReleaseReasonOperatorCheckpointReached {
+		if reviewSeatStopOpen(order) || order.RetrySuppressionReason == core.IdenticalFailureSuppressionReason {
 			return none
 		}
 		if automaticClockOwns(policy, task, order, orders, now) {

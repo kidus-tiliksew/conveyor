@@ -1948,12 +1948,34 @@ func runSealedCheckpointOffersDispositionsFirst(t *testing.T, x Fixture) {
 
 	operator, owner := bootstrapOwner(t, x)
 	operator = store.WithActor(operator, store.Actor{ID: store.UserActorID(owner.ID), Role: core.ActorUser})
+	// An incomplete disposition set answers nothing, so the stop still holds
+	// the order: no session claims it, the clock leaves it alone, and the
+	// question stays open.
+	partial := recoveryFixtureRequest("Operator restored one fixture.", action.Details.Dispositions[:1], "applied")
+	if _, err = RecoverWorkOrder(store.WithVerificationRecovery(operator, partial), x.Backend, order.ID, "sealed-checkpoint-partial", time.Hour); !errors.Is(err, store.ErrVerificationInvalid) {
+		t.Fatalf("recovery with one of two dispositions err = %v, want an invalid recovery refusal", err)
+	}
+	claimSealed := func(session string) (core.WorkOrder, error) {
+		return ClaimWorkOrder(x.Context, x.Backend, order.ID, core.WorkOrderClaim{ClaimantID: "worker", SessionID: session + order.ID, ClientToken: session + order.ID, Lease: time.Hour, ExecutionTimeout: 2 * time.Hour})
+	}
+	if _, err = claimSealed("sealed-held-"); store.RefusalCode(err) != store.RefusalOperatorCheckpoint {
+		t.Fatalf("claim of the sealed stop err = %v code %s, want %s", err, store.RefusalCode(err), store.RefusalOperatorCheckpoint)
+	}
+	tickTask(t, x, order.TaskID, time.Now().UTC().Add(time.Minute).Truncate(time.Microsecond))
+	if held := storedOrder(t, x, order); !held.Checkpoint.Open() || !held.RetrySuppressed || !held.NextAutomaticRecoveryAt.IsZero() {
+		t.Fatalf("the refused recovery and the clock stored %+v, want the open stop left alone", held)
+	}
+
 	requestID := "sealed-checkpoint-recovery"
 	request := recoveryFixtureRequest("Operator restored both fixtures and authorizes one retry of each.", action.Details.Dispositions, "applied", "not_applied")
 	_, err = RecoverWorkOrder(store.WithVerificationRecovery(operator, request), x.Backend, order.ID, requestID, time.Hour)
 	requireOK(t, err)
 	if n := recoveryFixtureAuthorized(t, x, order.TaskID); n != len(want) {
 		t.Fatalf("recovery appended %d recovery_authorized events, want %d", n, len(want))
+	}
+	answered := storedOrder(t, x, order)
+	if answered.Checkpoint.Open() || answered.Checkpoint.Answer.ActorID != store.UserActorID(owner.ID) || !reflect.DeepEqual(answered.Checkpoint.Verification, order.Checkpoint.Verification) || answered.RetrySuppressed {
+		t.Fatalf("the complete recovery stored %+v, want the sealed stop with the owner's answer", answered.Checkpoint)
 	}
 	after, err := store.ReadNextAction(x.Context, x.Backend, order.TaskID, store.NextActionOptions{Now: time.Now().UTC(), Capabilities: gates})
 	requireOK(t, err)

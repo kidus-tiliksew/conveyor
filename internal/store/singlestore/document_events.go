@@ -655,7 +655,7 @@ func (s *Store) ListFactoryActs(ctx context.Context, since time.Time, limit int)
 	if limit <= 0 || limit > 100 {
 		limit = 100
 	}
-	rows, err := documentRows(ctx, s.db, `SELECT id,COALESCE(task_id,''),kind,actor_role,payload_json,at FROM events_columnstore WHERE workspace_id=? AND at>=? AND kind IN ('pipeline.bounced','work_order.expired','work_order.released','work_order.requeued','merge.conflict_fix_dispatched','review.refresh_round_created','review.seat_recovered','merge.confirmed','drift.repaired','merge.bypass_recorded') ORDER BY at DESC, id DESC LIMIT ?`, documentWorkspace(ctx), since, limit*8)
+	rows, err := documentRows(ctx, s.db, `SELECT id,COALESCE(task_id,''),kind,actor_role,payload_json,at FROM events_columnstore WHERE workspace_id=? AND at>=? AND kind IN ('pipeline.bounced','work_order.expired','work_order.released','work_order.requeued','merge.conflict_fix_dispatched','review.refresh_round_created','review.seat_recovered','merge.confirmed','drift.repaired','merge.bypass_recorded','verification.delivery_retry') ORDER BY at DESC, id DESC LIMIT ?`, documentWorkspace(ctx), since, limit*8)
 	if err != nil {
 		return nil, err
 	}
@@ -870,10 +870,11 @@ func (s *Store) ListRequirementDeliveryEventsForTasks(ctx context.Context, ids [
 		return out, nil
 	}
 	query, args := requirementDeliveryEventsStatement(documentWorkspace(ctx), ids)
-	rows, err := documentRows(ctx, s.db, query, args...)
+	raw, err := documentRows(ctx, s.db, query, args...)
 	if err != nil {
 		return nil, err
 	}
+	rows := ssBatchFailureRows(ctx, "ListRequirementDeliveryEventsForTasks", "events", raw)
 	defer rows.Close()
 	for rows.Next() {
 		var e core.Event
@@ -882,7 +883,10 @@ func (s *Store) ListRequirementDeliveryEventsForTasks(ctx context.Context, ids [
 		}
 		out[e.TaskID] = append(out[e.TaskID], e)
 	}
-	return out, rows.Err()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 func (s *Store) ListMonitorPullRequestEventsForTasks(ctx context.Context, ids []string) (map[string][]core.Event, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ListMonitorPullRequestEventsForTasks")
@@ -890,10 +894,11 @@ func (s *Store) ListMonitorPullRequestEventsForTasks(ctx context.Context, ids []
 	if len(ids) == 0 {
 		return out, nil
 	}
-	rows, err := documentBatchRows(ctx, s.db, `SELECT id,task_id,COALESCE(job_id,''),kind,actor_id,actor_role,payload_json,at FROM events_columnstore WHERE workspace_id=? AND event_shard_key=task_id AND task_id IN (%s) AND kind='pull_request.opened' ORDER BY task_id,at,id`, documentWorkspace(ctx), ids)
+	raw, err := documentBatchRows(ctx, s.db, `SELECT id,task_id,COALESCE(job_id,''),kind,actor_id,actor_role,payload_json,at FROM events_columnstore WHERE workspace_id=? AND event_shard_key=task_id AND task_id IN (%s) AND kind='pull_request.opened' ORDER BY task_id,at,id`, documentWorkspace(ctx), ids)
 	if err != nil {
 		return nil, err
 	}
+	rows := ssBatchFailureRows(ctx, "ListMonitorPullRequestEventsForTasks", "events", raw)
 	defer rows.Close()
 	for rows.Next() {
 		var e core.Event
@@ -902,7 +907,10 @@ func (s *Store) ListMonitorPullRequestEventsForTasks(ctx context.Context, ids []
 		}
 		out[e.TaskID] = append(out[e.TaskID], e)
 	}
-	return out, rows.Err()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 func (s *Store) ListLatestPullRequestEventsForTasks(ctx context.Context, ids []string) (map[string]core.Event, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ListLatestPullRequestEventsForTasks")
@@ -910,10 +918,11 @@ func (s *Store) ListLatestPullRequestEventsForTasks(ctx context.Context, ids []s
 	if len(ids) == 0 {
 		return out, nil
 	}
-	rows, err := documentBatchRows(ctx, s.db, `SELECT id,task_id,job_id,kind,actor_id,actor_role,payload_json,at FROM (SELECT id,task_id,COALESCE(job_id,'') AS job_id,kind,actor_id,actor_role,payload_json,at,ROW_NUMBER() OVER (PARTITION BY task_id ORDER BY at DESC,id DESC) AS rn FROM events_columnstore WHERE workspace_id=? AND event_shard_key=task_id AND task_id IN (%s) AND kind='pull_request.opened') ranked WHERE rn=1`, documentWorkspace(ctx), ids)
+	raw, err := documentBatchRows(ctx, s.db, `SELECT id,task_id,job_id,kind,actor_id,actor_role,payload_json,at FROM (SELECT id,task_id,COALESCE(job_id,'') AS job_id,kind,actor_id,actor_role,payload_json,at,ROW_NUMBER() OVER (PARTITION BY task_id ORDER BY at DESC,id DESC) AS rn FROM events_columnstore WHERE workspace_id=? AND event_shard_key=task_id AND task_id IN (%s) AND kind='pull_request.opened') ranked WHERE rn=1`, documentWorkspace(ctx), ids)
 	if err != nil {
 		return nil, err
 	}
+	rows := ssBatchFailureRows(ctx, "ListLatestPullRequestEventsForTasks", "events", raw)
 	defer rows.Close()
 	for rows.Next() {
 		var e core.Event
@@ -922,7 +931,10 @@ func (s *Store) ListLatestPullRequestEventsForTasks(ctx context.Context, ids []s
 		}
 		out[e.TaskID] = e
 	}
-	return out, rows.Err()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 func (s *Store) ListDocumentEventPage(ctx context.Context, kind core.LineageNodeType, id string, q store.DocumentEventQuery) (store.DocumentEventPage, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ListDocumentEventPage")

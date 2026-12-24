@@ -679,6 +679,9 @@ func (s *Server) Handler() http.Handler {
 			// REQ-6; component-risk-review invariant 18).
 			r.With(s.requireMutationCapability(core.CapabilityOperateGates)).Post("/tasks/{id}/risk-tier", s.raiseTaskRiskTier)
 			r.With(s.requireMutationCapability(core.CapabilityRecoverWork)).Post("/tasks/{id}/review-round/recover", s.recoverInterruptedReviewRound)
+			// A person's retry of the task's failed verification summaries. The
+			// request names no pull request and carries no content.
+			r.With(s.requireMutationCapability(core.CapabilityRecoverWork)).Post("/tasks/{id}/verification/deliveries/retry", s.retryVerificationDeliveries)
 			r.With(s.requireMutationCapability(core.CapabilityClaimWork)).Post("/tasks/{id}/review-rounds/{round}/summaries", s.recordReviewSummary)
 			r.With(s.requireMutationCapability(core.CapabilityOperateGates)).Post("/tasks/{id}/review", s.reviewTask)
 			r.With(s.requireMutationCapability(core.CapabilityOperateGates)).Post("/tasks/{id}/close", s.closeTask)
@@ -1870,17 +1873,8 @@ func (s *Server) createTaskWithAttachments(w http.ResponseWriter, r *http.Reques
 	// The whole request is bounded before parsing; every refusal precedes
 	// opening, validating, titling, or persisting an attachment
 	// (component-artifacts "Atomic multipart intake").
-	if r.ContentLength > limit {
-		http.Error(w, tooLarge, http.StatusRequestEntityTooLarge)
-		return
-	}
-	r.Body = http.MaxBytesReader(w, r.Body, limit)
-	if err := r.ParseMultipartForm(maxArtifactBytes); err != nil {
-		if r.MultipartForm != nil {
-			_ = r.MultipartForm.RemoveAll()
-		}
-		var overflow *http.MaxBytesError
-		if errors.As(err, &overflow) {
+	if err := parseWholeForm(w, r, limit, maxArtifactBytes); err != nil {
+		if errors.Is(err, errBodyTooLarge) {
 			http.Error(w, tooLarge, http.StatusRequestEntityTooLarge)
 			return
 		}
@@ -1888,18 +1882,6 @@ func (s *Server) createTaskWithAttachments(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	defer r.MultipartForm.RemoveAll()
-	// The parser stops at the closing boundary. Drain any epilogue through
-	// the same bounded reader so trailing bytes cannot exceed the limit
-	// unnoticed.
-	if _, err := io.Copy(io.Discard, r.Body); err != nil {
-		var overflow *http.MaxBytesError
-		if errors.As(err, &overflow) {
-			http.Error(w, tooLarge, http.StatusRequestEntityTooLarge)
-			return
-		}
-		http.Error(w, "invalid attachment task form: "+err.Error(), http.StatusBadRequest)
-		return
-	}
 	var req createTaskReq
 	if err := json.Unmarshal([]byte(r.FormValue("task")), &req); err != nil {
 		http.Error(w, "invalid task metadata: "+err.Error(), http.StatusBadRequest)

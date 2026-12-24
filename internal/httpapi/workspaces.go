@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net/http"
 	"net/mail"
@@ -141,7 +140,12 @@ func (s *Server) provisionIdentityUser(w http.ResponseWriter, r *http.Request) {
 		Email       string `json:"email"`
 		DisplayName string `json:"display_name"`
 	}
-	decoder := json.NewDecoder(r.Body)
+	reader, err := boundedJSONReader(w, r, accountRouteBodyLimit)
+	if err != nil {
+		writeBodyTooLarge(w)
+		return
+	}
+	decoder := json.NewDecoder(reader)
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&request); err != nil {
 		writeValidationError(w, "user", errors.New("must be valid JSON with only email and display_name fields"))
@@ -275,7 +279,12 @@ func (s *Server) grantWorkspaceMembership(w http.ResponseWriter, r *http.Request
 		Email string             `json:"email"`
 		Role  core.WorkspaceRole `json:"role"`
 	}
-	decoder := json.NewDecoder(r.Body)
+	reader, err := boundedJSONReader(w, r, accountRouteBodyLimit)
+	if err != nil {
+		writeBodyTooLarge(w)
+		return
+	}
+	decoder := json.NewDecoder(reader)
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&request); err != nil {
 		writeValidationError(w, "membership", err)
@@ -357,9 +366,13 @@ func (s *Server) createWorkspace(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "workspace creation unavailable", http.StatusNotFound)
 		return
 	}
-	body, readErr := io.ReadAll(io.LimitReader(r.Body, 2<<20))
+	body, readErr := readBoundedBody(w, r, workspaceDocumentBodyLimit)
+	if errors.Is(readErr, errBodyTooLarge) {
+		writeBodyTooLarge(w)
+		return
+	}
 	if readErr != nil {
-		writeValidationError(w, "workspace", readErr)
+		writeValidationError(w, "workspace", bodyReadCause(readErr))
 		return
 	}
 	// Creation refuses client-local execution detail exactly as the

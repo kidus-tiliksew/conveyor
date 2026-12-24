@@ -9,8 +9,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/nextaction"
+	"github.com/kidus-tiliksew/conveyor/internal/riskpolicy"
 	"github.com/kidus-tiliksew/conveyor/internal/verification"
 )
 
@@ -399,6 +401,52 @@ func TestVerificationDispositionSetHoldsEveryRetryGatedAttempt(t *testing.T) {
 			}
 			if got.Refusal != "" || !reflect.DeepEqual(got.Set, tc.want) {
 				t.Fatalf("set = %+v refusal %q, want %+v", got.Set, got.Refusal, tc.want)
+			}
+		})
+	}
+}
+
+// An answered stop is history for the next action: no question, no
+// disposition, and no question of a plan's risk order. The paired open stop
+// still asks.
+func TestAnsweredStopProjection(t *testing.T) {
+	now := time.Date(2026, 12, 24, 9, 0, 0, 0, time.UTC)
+	mark := &core.WorkOrderCheckpointAnswer{ActorID: "user:operator", At: now.Add(-time.Hour)}
+	next := now.Add(time.Minute)
+	risk := core.Task{ID: "t", State: core.TaskAwaiting, GateKind: core.GateKindPlanApproval, SetupContract: config.PolicyContract{Risk: &riskpolicy.Policy{Mode: riskpolicy.ModeEnforce}}}
+	for _, tc := range []struct {
+		name       string
+		task       core.Task
+		stage      core.Stage
+		checkpoint core.WorkOrderCheckpoint
+		open       string
+		answered   string
+	}{
+		{"question", core.Task{ID: "t", State: core.TaskRunning}, core.StageImplement, core.WorkOrderCheckpoint{DecisionRequest: "Which provider?"}, nextaction.KindAgentQuestion, nextaction.KindRetrying},
+		{"verification", core.Task{ID: "t", State: core.TaskRunning}, core.StageVerify, core.WorkOrderCheckpoint{DecisionRequest: "Inspect the provider.", Verification: &core.WorkOrderVerificationCheckpoint{ContextID: "ctx"}}, nextaction.KindVerificationDisposition, nextaction.KindRetrying},
+		{"plan risk order", risk, core.StageRisk, core.WorkOrderCheckpoint{DecisionRequest: "Which clause applies?", Class: core.WorkOrderCheckpointClassAuthorityConflict, Citations: []core.WorkOrderAuthorityConflictCitation{{DocumentID: "design-a", CitedVersion: 1}}}, nextaction.KindAgentQuestion, nextaction.KindRetrying},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			project := func(answer *core.WorkOrderCheckpointAnswer) nextaction.NextAction {
+				checkpoint := tc.checkpoint
+				checkpoint.Answer = answer
+				order := core.WorkOrder{ID: "o", TaskID: "t", Stage: tc.stage, State: core.WorkOrderQueued, LastAttemptID: "attempt-1", LastAttemptOutcome: core.WorkOrderOutcomeReleased,
+					RetrySuppressed: true, NextAutomaticRecoveryAt: next, Checkpoint: &checkpoint}
+				orders := []core.WorkOrder{order}
+				input := nextaction.Input{Task: tc.task, Orders: orders, Now: now, Markers: markersFrom(ActivityMarker{}, nil, orders), Recovery: AutomaticRecoveryFor(orders)}
+				if tc.stage == core.StageRisk {
+					input.GateSpecVersion, input.PlanRiskOrder = 1, &nextaction.PlanRiskOrderRef{PlanVersion: 1, Order: order}
+				}
+				if citations := nextaction.PlanRiskCheckpointCitations(input); (tc.stage == core.StageRisk && answer == nil) != (len(citations) == 1) {
+					t.Fatalf("answer=%+v cites %+v", answer, citations)
+				}
+				return nextaction.Project(input)
+			}
+			if got := project(nil); got.Kind != tc.open || got.Details.Checkpoint != tc.checkpoint.DecisionRequest {
+				t.Fatalf("open stop = %s with question %q, want %s with %q", got.Kind, got.Details.Checkpoint, tc.open, tc.checkpoint.DecisionRequest)
+			}
+			if got := project(mark); got.Kind != tc.answered || got.Details.Checkpoint != "" || got.Judgment {
+				t.Fatalf("answered stop = %s with question %q judgment=%v, want %s and no question", got.Kind, got.Details.Checkpoint, got.Judgment, tc.answered)
 			}
 		})
 	}

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
+	"github.com/kidus-tiliksew/conveyor/internal/queue"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
 
@@ -42,6 +43,18 @@ type Fixture struct {
 	// DeliveryPassSkipsHeldKeys is set by a backend whose delivery commands
 	// hold per-pull-request locks a reconcile pass can skip.
 	DeliveryPassSkipsHeldKeys bool
+	// HoldDeliveryKey takes one pull request's delivery lock in a transaction
+	// of its own and returns once it holds the lock; release ends that
+	// transaction. A backend that sets DeliveryPassSkipsHeldKeys provides it.
+	HoldDeliveryKey func(t *testing.T, ctx context.Context, key string) (release func())
+	// HoldTaskRow locks one task's row the same way, as an evidence write does
+	// before it asks for the pull request's delivery lock.
+	HoldTaskRow func(t *testing.T, ctx context.Context, taskID string) (release func())
+	// SummaryWorker returns the daemon's registration of the verification
+	// summary job over st, with GitHub and its App replaced by forge. storetest
+	// cannot import dispatch, because dispatch tests import storetest. The
+	// verification summary cases require it and never skip.
+	SummaryWorker func(st store.Store, cfg *config.Config, forge SummaryForge) queue.Registration
 	// SeedForeignVerificationOperation stores one more operation row for a
 	// task whose payload does not decode, so a read that decoded another
 	// task's operations fails.
@@ -81,6 +94,11 @@ type Fixture struct {
 	// deactivation operation, such as SingleStore. Others use their
 	// DeactivateIdentityUser method (component-identity-membership).
 	DeactivateUser func(t *testing.T, ctx context.Context, userID string)
+	// ReactivateUser marks one deactivated account active again by a direct
+	// write, and fails unless exactly one deactivated account changed. No
+	// backend offers reactivation yet. The InvitationSessions cases require it
+	// and never skip.
+	ReactivateUser func(t *testing.T, ctx context.Context, userID string)
 	// SeedTaskIntakeKey writes key as one task's intake key directly, without
 	// the command's uniqueness check, as a SingleStore row an older writer
 	// could leave. It reports whether the backend stored the key: a backend
@@ -106,6 +124,11 @@ type Fixture struct {
 	// time. No command writes stale any more (component-work-orders
 	// invariant 5).
 	SeedStoredStaleWorkOrder func(t *testing.T, ctx context.Context, orderID string, exhausted bool, scheduledAt time.Time)
+	// SeedLifecycleCorrectionEdge appends one task or work-order event whose
+	// edge no lifecycle command would record, and returns it as stored. Every
+	// public writer checks its edge, so each test binary seeds it directly. The
+	// LifecycleCorrections cases require it and never skip.
+	SeedLifecycleCorrectionEdge func(t *testing.T, ctx context.Context, event core.Event) core.Event
 	// ClaimIdentities returns every row that the claim-identity ledger holds
 	// for one task of the bound workspace, in no stated order. No public read
 	// exposes the ledger, because it holds client-token hashes, so each test
@@ -210,6 +233,18 @@ type Fixture struct {
 	OAuthDeploymentEvents func(t *testing.T, ctx context.Context) []core.Event
 	AgeOAuthRecord        func(t *testing.T, ctx context.Context, table OAuthTable, id string, by time.Duration)
 	OAuthStoredRows       func(t *testing.T, ctx context.Context) []OAuthStoredRow
+	// DeploymentEvents returns the deployment audit events whose kind starts
+	// with kindPrefix, ascending by time and then ID. The prefix is literal
+	// text, and an empty prefix selects every deployment event. No public read
+	// exposes the deployment ledger, so each test binary supplies the reader.
+	// The InvitationSessions cases require it and never skip.
+	DeploymentEvents func(t *testing.T, ctx context.Context, kindPrefix string) []core.Event
+	// RevocationSnapshot returns every stored identity row that belongs to
+	// email: its accounts, their sessions and role bindings, and the email's
+	// invitations and sign-in links, ordered by table and key. No public read
+	// exposes link or session rows, so each test binary supplies it. The
+	// InvitationSessions cases require it and never skip.
+	RevocationSnapshot func(t *testing.T, ctx context.Context, email string) []RevocationRow
 	// AgeEnvironmentKey moves one environment key's stored last use back by
 	// the given duration, and StoredEnvironmentKey returns the key's stored
 	// row. No public writer or read exposes either, so each test binary
@@ -251,6 +286,27 @@ type Fixture struct {
 	// it. The volatile backend derives the time from its ledger and leaves it
 	// nil. The TaskMapFinishedBound cases require it on a durable backend.
 	SetMapFinishedTimes func(t *testing.T, ctx context.Context, times map[string]time.Time)
+}
+
+// The tables a RevocationRow comes from.
+const (
+	RevocationUsers       = "users"
+	RevocationSessions    = "dashboard_sessions"
+	RevocationBindings    = "workspace_role_bindings"
+	RevocationInvitations = "workspace_membership_invitations"
+	RevocationLinks       = "invitation_signin_tokens"
+)
+
+// RevocationRow is one stored identity row. ID is the row's own ID, or the
+// workspace of a binding or an invitation. Value is an account's status or the
+// role of a binding or an invitation. ExpiresAt and RedeemedAt belong to a
+// sign-in link, and a zero RedeemedAt is an unused link. Record holds every
+// stored column, digests included, so two reads compare whole rows; a failure
+// message never prints it.
+type RevocationRow struct {
+	Table, ID, UserID, Value string
+	ExpiresAt, RedeemedAt    time.Time
+	Record                   string
 }
 
 // requireStoredTaskHoldSeed returns the fixture's historical hold seed or
@@ -381,6 +437,7 @@ func RunAll(t *testing.T, factory Factory) {
 	run("QueueReentry", func(t *testing.T) { runQueueReentry(t, factory) })
 	run("TaskStartOver", func(t *testing.T) { runTaskStartOver(t, factory) })
 	run("ManualAssignmentPosition", func(t *testing.T) { runManualAssignmentPosition(t, factory) })
+	run("AnsweredStopClock", func(t *testing.T) { runAnsweredStopClock(t, factory) })
 	run("OperatorRecoveryTargets", func(t *testing.T) { runOperatorRecoveryTargets(t, factory) })
 	run("MutationOutcomes", func(t *testing.T) { runMutationOutcomes(t, factory) })
 	run("StartOverSubscriptions", func(t *testing.T) { runStartOverSubscriptions(t, factory) })
@@ -437,6 +494,7 @@ func RunAll(t *testing.T, factory Factory) {
 	run("PlanRiskOrders", func(t *testing.T) {
 		RunPlanRiskOrderConformance(t, factory.fresh(t, nil))
 	})
+	run("LifecycleCorrections", func(t *testing.T) { runLifecycleCorrections(t, factory) })
 	run("LifecycleRules", func(t *testing.T) { RunLifecycleRules(t, factory.fresh(t, nil)) })
 	run("TaskApprovals", func(t *testing.T) {
 		RunTaskApprovalConformance(t, factory.fresh(t, nil))
@@ -461,7 +519,10 @@ func RunAll(t *testing.T, factory Factory) {
 		{"ArtifactRepair", true, runArtifactRepair},
 		{"ArtifactPermissions", true, runArtifactPermissions},
 		{"ImplementerEvidence", true, runImplementerEvidence},
-		{"Verification", true, runVerification},
+		{"Verification", true, func(t *testing.T, x Fixture) {
+			runVerification(t, x)
+			runVerificationSummaryRetry(t, func(t *testing.T) Fixture { return factory.fresh(t, nil) })
+		}},
 		{"WorkOrders", true, runWorkOrders},
 		{"CheckStatusDeadline", true, runCheckStatusDeadline},
 		{"GateRefresh", true, runGateRefresh},

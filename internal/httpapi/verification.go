@@ -3,7 +3,6 @@ package httpapi
 import (
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"reflect"
 	"strconv"
@@ -154,7 +153,11 @@ func (s *Server) verificationOrder(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	} else {
-		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 8<<20))
+		raw, err := readBoundedBody(w, r, 8<<20)
+		if errors.Is(err, errBodyTooLarge) {
+			writeBodyTooLarge(w)
+			return
+		}
 		if err != nil {
 			writeVerificationInputRefusal(w, "verification_body", "Conveyor cannot read the request body, or it is larger than 8 MiB.", "Send a readable request body of 8 MiB or less.")
 			return

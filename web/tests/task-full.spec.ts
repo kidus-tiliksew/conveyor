@@ -7,6 +7,8 @@ import type {
   ActivityItem,
   NextAction,
   PlanActs,
+  SystemDesignVersion,
+  SystemDesignView,
   TaskAssignee,
   TaskEventView,
   TaskReviewSeatMetadata,
@@ -15,7 +17,7 @@ import type {
   WorkspaceMembership,
 } from '../src/lib/types'
 import { boundedView, type CompleteActivity, test } from './helpers/bounded-detail'
-import { callerIdentity } from './helpers/caller-identity'
+import { callerIdentity, isScopedIdentityRequest } from './helpers/caller-identity'
 import { expectNoNextActionOmissions } from './helpers/next-action-omissions'
 import {
   parkedRecoverEffect,
@@ -5521,6 +5523,7 @@ test('an authority-conflict checkpoint states the decision request and groups se
   test.setTimeout(120_000)
   await installQueryClientProbe(page)
   await expectDocumentStopCards(page)
+  await expectCheckpointConfirmVisibility(page)
   const confirmed = new Set<string>()
   const { confirms, recoveries } = await routeSevenCitationCheckpoint(page, confirmed)
   await page.goto('/w/demo/tasks/operator-checkpoint/full')
@@ -5718,6 +5721,372 @@ async function expectDocumentStopCards(page: Page) {
     }
   }
   if (size) await page.setViewportSize(size)
+}
+
+// Two sets of rights that differ by the document confirmation right alone.
+const withoutConfirmRight = ['view_workspace', 'operate_gates', 'recover_work']
+const withConfirmRight = [...withoutConfirmRight, 'confirm_documents']
+const confirmRightLine = 'Document confirmation capability is required.'
+
+function closedGate() {
+  let release = () => {}
+  const closed = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  return { closed, release }
+}
+
+// Serves the workspace's own identity read with rights the test can change,
+// fail or hold. `reread` returns once the page has settled a new read, and
+// `remove` hands the read back to the mock that was there before.
+async function routeCheckpointRights(page: Page, capabilities: string[]) {
+  const served = { capabilities, fail: false, hold: undefined as Promise<void> | undefined, reads: 0 }
+  let active = true
+  await page.route('**/v1/me**', async (route) => {
+    if (!active || !isScopedIdentityRequest(route.request())) return route.fallback()
+    served.reads++
+    await served.hold
+    if (served.fail) return route.fulfill({ status: 503, body: 'unavailable' })
+    await route.fulfill({
+      json: callerIdentity(
+        { id: 'usr_ada', role: 'operator', capabilities: [...served.capabilities] },
+        route.request(),
+      ),
+    })
+  })
+  const reread = async () => {
+    const reads = served.reads
+    const status = await withQueryClient(
+      page,
+      async (client, key) => {
+        await (client as unknown as { refetchQueries(filter: { queryKey: unknown[] }): Promise<void> }).refetchQueries({
+          queryKey: key,
+        })
+        return (client.getQueryState(key) as unknown as { status: string }).status
+      },
+      ['caller-identity', 'demo'],
+    )
+    expect(served.reads).toBeGreaterThan(reads)
+    expect(status).toBe(served.fail ? 'error' : 'success')
+  }
+  const remove = () => {
+    active = false
+  }
+  return { served, reread, remove }
+}
+
+const comparedText = (title: string, version: number) => `${title} text of version ${version}.`
+
+// Serves each cited design with its confirmed and its proposed version, as the
+// detail read returns them, so a comparison has two different texts to show.
+async function routeCitedDesigns(page: Page) {
+  let active = true
+  await page.route('**/v1/system-designs/*', async (route) => {
+    const id = new URL(route.request().url()).pathname.split('/')[3]
+    const document = sevenCitationDocuments.find((candidate) => candidate.id === id)
+    if (!active || !document) return route.fallback()
+    const version = (number: number, confirmed: boolean): SystemDesignVersion => ({
+      document_id: id,
+      version: number,
+      content: `# ${document.title}\n\n${comparedText(document.title, number)}`,
+      governs: [],
+      origin: 'operator',
+      confirmed,
+      dismissed: false,
+      workspace: 'demo',
+      created_at: createdAt,
+    })
+    const current = version(document.cited, true)
+    const pending = version(document.proposal, false)
+    const view: SystemDesignView = {
+      document: {
+        id,
+        slug: id,
+        title: document.title,
+        category: '',
+        current_version: document.cited,
+        archived: false,
+        workspace: 'demo',
+        created_at: createdAt,
+        updated_at: createdAt,
+      },
+      current_version: current,
+      pending_versions: [pending],
+      versions: [current, pending],
+      drift: [],
+    }
+    await route.fulfill({ json: view })
+  })
+  return () => {
+    active = false
+  }
+}
+
+// The checkpoint card's local confirm controls show only to a person who may
+// confirm documents, and nothing takes their place for anyone else. The rest
+// of the card reads the same for both. A right that is still being read, or
+// whose read failed, counts as missing.
+async function expectCheckpointConfirmVisibility(page: Page) {
+  const size = page.viewportSize()
+  const removeDesigns = await routeCitedDesigns(page)
+  const card = page.getByRole('region', { name: 'Checkpoint decision and recovery' })
+  const review = card.getByRole('button', { name: 'Review', exact: true })
+  const direction = card.getByLabel('Operator direction')
+  // Each count reads the whole card, the closed drawer included.
+  const bulk = card.getByRole('button', { name: /^Confirm (\d+ revisions|v\d+) & resume$/, includeHidden: true })
+  const respond = card.getByRole('button', { name: 'Respond', includeHidden: true })
+  const confirms = card.getByRole('button', { name: /^Confirm v\d+$/, includeHidden: true })
+  const links = card.getByRole('link', { name: /^Review or dismiss v\d+$/, includeHidden: true })
+  const line = card.getByText(confirmRightLine, { exact: true })
+  const comparison = (version: number) =>
+    card.locator('details').filter({ has: page.getByText(`Show changes in v${version}`, { exact: true }) })
+  // The card's parts outside the drawer that Review opens.
+  const header = async () => card.locator(`> :not([id="${await review.getAttribute('aria-controls')}"])`)
+  const openPage = () => page.goto('/w/demo/tasks/operator-checkpoint/full')
+
+  for (const capabilities of [withConfirmRight, withoutConfirmRight]) {
+    const allowed = capabilities.includes('confirm_documents')
+    for (const confirmed of [[], ['component-http-api']]) {
+      const name = `${allowed ? 'with' : 'without'} the right, ${confirmed.length} of 4 documents without a proposal`
+      const pending = sevenCitationDocuments.filter((document) => !confirmed.includes(document.id))
+      const versions = pending.map((document) => document.proposal)
+      const rights = await routeCheckpointRights(page, capabilities)
+      await routeSevenCitationCheckpoint(page, new Set(confirmed))
+      const statement = page.waitForResponse((response) =>
+        new URL(response.url()).pathname.endsWith('/tasks/operator-checkpoint/next-action'),
+      )
+      await openPage()
+      expect((await (await statement).json()).actor, name).toBe('operator')
+      await expect(
+        nextActionBox(page).getByText('Cited revisions need a decision', { exact: true }),
+        name,
+      ).toBeVisible()
+      await expect(card.getByText(sevenCitationDecision, { exact: true }), name).toBeVisible()
+      await expect(review, name).toBeVisible()
+      // Attach context follows another right of the same read, so its presence
+      // proves that the read has reached the card.
+      await expect(card.getByRole('button', { name: 'Attach context', includeHidden: true }), name).toHaveCount(1)
+      expect(rights.served.reads, name).toBeGreaterThan(0)
+
+      await expect(bulk, name).toHaveCount(allowed && confirmed.length === 0 ? 1 : 0)
+      if (allowed && confirmed.length === 0) await expect(bulk, name).toHaveText('Confirm 4 revisions & resume')
+      await expect(respond, name).toHaveCount(confirmed.length === 0 ? 0 : 1)
+      await expect((await header()).getByText(confirmRightLine), `${name}: header`).toHaveCount(0)
+
+      await review.click()
+      await expect(review, name).toHaveAttribute('aria-expanded', 'true')
+      const citations = card.getByRole('list', { name: /^Citations of / })
+      await expect(citations, name).toHaveCount(4)
+      await expect(citations.getByRole('listitem'), name).toHaveCount(7)
+      for (const document of sevenCitationDocuments) {
+        await expect(card.getByRole('link', { name: document.title, exact: true }), name).toBeVisible()
+      }
+      if (confirmed.length > 0) {
+        await expect(card.getByText('Now confirmed at v44', { exact: true }), name).toBeVisible()
+        await expect(card.getByText(/^No revision is waiting for a decision\./), name).toBeVisible()
+      }
+      await expect(confirms, name).toHaveText(allowed ? versions.map((version) => `Confirm v${version}`) : [])
+      for (const button of await confirms.all()) await expect(button, name).toBeEnabled()
+      await expect(links, name).toHaveText(allowed ? versions.map((version) => `Review or dismiss v${version}`) : [])
+      await expect(line, `${name}: document blocks`).toHaveCount(0)
+      await expect(card.getByText(/^Show changes in v/), name).toHaveCount(pending.length)
+      for (const [index, document] of pending.entries()) {
+        const changes = comparison(document.proposal)
+        await changes.getByText(`Show changes in v${document.proposal}`, { exact: true }).click()
+        for (const text of [
+          `Confirmed v${document.cited}`,
+          comparedText(document.title, document.cited),
+          `Proposed v${document.proposal}`,
+          comparedText(document.title, document.proposal),
+        ])
+          await expect(changes.getByText(text, { exact: true }), name).toBeVisible()
+        const shots = process.env.CONVEYOR_SCREENSHOT_DIR
+        if (shots && index === 0 && !allowed && confirmed.length === 0) {
+          for (const [width, height] of [
+            [375, 812],
+            [1280, 900],
+          ]) {
+            await page.setViewportSize({ width, height })
+            // The page scrolls inside itself and would cut a tall card, so the
+            // capture gives the viewport the room the card needs.
+            const box = await card.boundingBox()
+            await page.setViewportSize({ width, height: height + Math.ceil(box?.height ?? 0) })
+            await card.screenshot({ path: join(shots, `checkpoint-without-confirm-right-${width}.png`) })
+          }
+          if (size) await page.setViewportSize(size)
+        }
+      }
+      rights.remove()
+    }
+  }
+
+  // A card that cites a decision never offers the combined act. Its decision
+  // block keeps its own line, and the document beside it has none.
+  for (const capabilities of [withConfirmRight, withoutConfirmRight]) {
+    const allowed = capabilities.includes('confirm_documents')
+    const name = `a decision beside a document, ${allowed ? 'with' : 'without'} the right`
+    const rights = await routeCheckpointRights(page, capabilities)
+    await routeDecisionStop(page, { proposals: ['DEC-2'], document: { confirmed: 1, pending: 2 } })
+    await openPage()
+    await expect(respond, name).toBeVisible()
+    await expect(card.getByRole('button', { name: 'Attach context', includeHidden: true }), name).toHaveCount(1)
+    await expect(bulk, name).toHaveCount(0)
+    await expect((await header()).getByText(confirmRightLine), name).toHaveCount(0)
+    await review.click()
+    const blocks = card.getByRole('region', { name: 'Authority conflict references' }).locator('> div')
+    const decision = blocks.filter({ has: page.getByRole('list', { name: 'Citations of DEC-1' }) })
+    const document = blocks.filter({ has: page.getByRole('list', { name: 'Citations of Queue requirement' }) })
+    await expect(decision.getByText('Replacement DEC-2', { exact: true }), name).toBeVisible()
+    await expect(decision.getByRole('button'), name).toHaveText(allowed ? ['Confirm DEC-2', 'Dismiss DEC-2'] : [])
+    await expect(decision.getByText(confirmRightLine, { exact: true }), name).toHaveCount(allowed ? 0 : 1)
+    await expect(document.getByText('Show changes in v2', { exact: true }), name).toBeVisible()
+    await expect(document.getByRole('button'), name).toHaveText(allowed ? ['Confirm v2'] : [])
+    await expect(document.getByText(confirmRightLine), name).toHaveCount(0)
+    rights.remove()
+  }
+
+  // While the first read of the rights runs, and after a later read fails, the
+  // timeline shows no recovery card, so no confirm control shows either. Each
+  // returns once a read lists the right.
+  for (const state of ['first read running', 'later read failed']) {
+    const rights = await routeCheckpointRights(page, withConfirmRight)
+    const read = closedGate()
+    if (state === 'first read running') rights.served.hold = read.closed
+    await routeSevenCitationCheckpoint(page, new Set())
+    await openPage()
+    await expect.poll(() => rights.served.reads, `${state}: the page asks for the rights`).toBeGreaterThan(0)
+    if (state === 'later read failed') {
+      await expect(bulk, state).toBeVisible()
+      await expect(confirms, state).toHaveCount(4)
+      rights.served.fail = true
+      await rights.reread()
+    }
+    await expect(nextActionBox(page).getByText(sevenCitationDecision, { exact: true }), state).toBeVisible()
+    for (const absent of [card, bulk, respond, confirms, links, line]) await expect(absent, state).toHaveCount(0)
+    if (state === 'first read running') read.release()
+    else {
+      rights.served.fail = false
+      await rights.reread()
+    }
+    await expect(bulk, state).toBeVisible()
+    await expect(confirms, state).toHaveCount(4)
+    rights.remove()
+  }
+
+  // A later read that no longer lists the right removes the controls. The open
+  // drawer, the written direction and an open comparison stay.
+  {
+    const rights = await routeCheckpointRights(page, withConfirmRight)
+    await routeSevenCitationCheckpoint(page, new Set())
+    await openPage()
+    await review.click()
+    await direction.fill('My own words.')
+    await comparison(44).getByText('Show changes in v44', { exact: true }).click()
+    await expect(bulk).toBeVisible()
+    await expect(confirms).toHaveCount(4)
+    await expect(links).toHaveCount(4)
+    rights.served.capabilities = withoutConfirmRight
+    await rights.reread()
+    for (const absent of [bulk, confirms, links, respond, line]) await expect(absent).toHaveCount(0)
+    await expect(review).toHaveAttribute('aria-expanded', 'true')
+    await expect(direction).toHaveValue('My own words.')
+    await expect(comparison(44).getByText(comparedText('HTTP API', 44), { exact: true })).toBeVisible()
+    rights.remove()
+  }
+
+  // A decision in flight pauses every confirm control and leaves the links.
+  for (const act of ['one version', 'all versions']) {
+    const rights = await routeCheckpointRights(page, withConfirmRight)
+    await routeSevenCitationCheckpoint(page, new Set())
+    const confirmation = closedGate()
+    let held = 0
+    await page.route('**/v1/system-designs/component-http-api/versions/44/confirm**', async (route) => {
+      held++
+      await confirmation.closed
+      await route.fallback()
+    })
+    await openPage()
+    await review.click()
+    await expect(confirms, act).toHaveCount(4)
+    for (const button of [bulk, ...(await confirms.all())]) await expect(button, act).toBeEnabled()
+    await (act === 'one version' ? card.getByRole('button', { name: 'Confirm v44', exact: true }) : bulk).click()
+    await expect.poll(() => held, `${act}: the confirmation is in flight`).toBe(1)
+    await expect(card.getByRole('button', { name: 'Confirming…' }), act).toBeDisabled()
+    if (act === 'one version') await expect(bulk, act).toBeDisabled()
+    await expect(confirms, act).toHaveText(
+      (act === 'one version' ? [8, 26, 4] : [44, 8, 26, 4]).map((version) => `Confirm v${version}`),
+    )
+    for (const button of await confirms.all()) await expect(button, act).toBeDisabled()
+    await expect(links, act).toHaveCount(4)
+    confirmation.release()
+    if (act === 'one version') {
+      await expect(card.getByText('Now confirmed at v44', { exact: true })).toBeVisible()
+      for (const button of await confirms.all()) await expect(button, act).toBeEnabled()
+    } else {
+      const resuming = card.getByRole('status').filter({ hasText: 'Confirmed — resuming' })
+      await expect(resuming).toBeVisible()
+      await expect(card.getByText(/^Now confirmed at v/)).toHaveCount(4)
+      rights.served.capabilities = withoutConfirmRight
+      await rights.reread()
+      await expect(resuming, 'the status does not depend on the right').toBeVisible()
+      for (const absent of [bulk, respond, confirms, line]) await expect(absent).toHaveCount(0)
+    }
+    rights.remove()
+  }
+
+  removeDesigns()
+  await expectVerificationRecoveryRights(page)
+}
+
+// Recover verification keeps its own right: the gate right shows it. The
+// timeline shows the card itself only with the work recovery right. Each row
+// changes what the row before it showed, so a stale card cannot pass.
+async function expectVerificationRecoveryRights(page: Page) {
+  const requiredAction = 'Record what happened, then recover this verification.'
+  await page.route('**/v1/tasks/operator-checkpoint/activity*', async (route) => {
+    const item = activity('operator-checkpoint', false)
+    const order = item.work_orders?.[0]
+    if (!order) throw new Error('Expected the checkpoint fixture to include a work order.')
+    item.work_orders = [
+      {
+        ...order,
+        stage: 'verify',
+        last_failure_message: undefined,
+        checkpoint: {
+          verification: {
+            context_id: 'context-1',
+            head_sha: 'a'.repeat(40),
+            reason: 'The verification stopped for a person.',
+            required_action: requiredAction,
+            grounds: [],
+            operation_ids: [],
+          },
+        },
+      },
+    ]
+    await route.fulfill({ json: item })
+  })
+  const rights = await routeCheckpointRights(page, ['view_workspace', 'operate_gates', 'recover_work'])
+  await page.goto('/w/demo/tasks/operator-checkpoint/full')
+  const card = page.getByRole('region', { name: 'Verification checkpoint' })
+  const recover = card.getByRole('button', { name: 'Recover verification' })
+  for (const row of [
+    { capabilities: ['view_workspace', 'operate_gates', 'recover_work'], card: 1, recover: 1 },
+    { capabilities: ['view_workspace', 'recover_work'], card: 1, recover: 0 },
+    { capabilities: ['view_workspace', 'operate_gates'], card: 0, recover: 0 },
+  ]) {
+    const name = `Recover verification with ${row.capabilities.join(', ')}`
+    await expect(nextActionBox(page), name).toBeVisible()
+    rights.served.capabilities = row.capabilities
+    await rights.reread()
+    await expect(card.getByText(requiredAction, { exact: true }), name).toHaveCount(row.card)
+    await expect(recover, name).toHaveCount(row.recover)
+    if (row.recover > 0) {
+      await expect(recover, name).toBeEnabled()
+      await expect(card.getByText('Work recovery capability is required.', { exact: true }), name).toHaveCount(0)
+    }
+  }
+  rights.remove()
 }
 
 // The card for each state of a cited decision: which proposal it lets the

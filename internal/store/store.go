@@ -1434,7 +1434,9 @@ func (m *memory) appendEventLocked(ctx context.Context, event core.Event) {
 			m.lineage.put(link)
 		}
 	}
-	m.refreshMemoryTaskActivityLocked(event.TaskID)
+	if event.Kind != TaskHistoryCorrected {
+		m.refreshMemoryTaskActivityLocked(event.TaskID)
+	}
 }
 
 type memoryTaskActivity struct {
@@ -1457,7 +1459,7 @@ func (m *memory) refreshMemoryTaskActivityLocked(taskID string) {
 		return
 	}
 	summary := memoryTaskActivity{lastEventAt: task.CreatedAt}
-	if latest, ok := LatestTaskEvent(m.events[taskID], ""); ok {
+	if latest, ok := latestTaskActivity(m.events[taskID]); ok {
 		summary.lastEventAt, summary.lastEventID = latest.At, latest.ID
 	}
 	var newestJob *core.Job

@@ -289,6 +289,13 @@ func (s *Store) RevokeWorkspaceInvitation(ctx context.Context, email, workspaceI
 		if result.RowsAffected() == 0 {
 			return fmt.Errorf("%w: workspace membership invitation", store.ErrNotFound)
 		}
+		// The person's link must stop working with the invitation, and a link
+		// does not record which invitation or act issued it. So every unused link
+		// of the address ends, also one that names an account. Another workspace
+		// that still invites the address can send a fresh link.
+		if _, err := tx.Exec(ctx, `UPDATE invitation_signin_tokens SET redeemed_at=now() WHERE email=$1 AND redeemed_at IS NULL`, email); err != nil {
+			return err
+		}
 		return insertWorkspaceEvent(store.WithWorkspace(ctx, workspaceID), q, core.Event{Kind: "workspace.membership_revoked", Payload: core.JSONPayload(map[string]any{
 			"workspace_id": workspaceID, "email": email, "invitation": true, "revoked_by": credential.OwnerUserID,
 		})})

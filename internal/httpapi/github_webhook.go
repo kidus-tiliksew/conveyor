@@ -1,9 +1,11 @@
 package httpapi
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io"
 	"log"
@@ -13,6 +15,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/trigger/github"
 )
@@ -36,6 +39,14 @@ const maxGitHubWebhookBody = 25 << 20
 // applied under.
 const GitHubWebhookActor = "github-webhook"
 
+// gitHubInstallationEvent is the event GitHub sends to every App about its own
+// installations.
+const gitHubInstallationEvent = "installation"
+
+// installationFactsForgetTimeout bounds the removal of a receipt after a failed
+// write, which must run even when GitHub has already closed the request.
+const installationFactsForgetTimeout = 15 * time.Second
+
 func (s *Server) receiveGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 	workspace := strings.TrimSpace(chi.URLParam(r, "workspace"))
 	if s.GitHubWebhooks == nil || s.GitHubWebhookApplier == nil {
@@ -52,6 +63,17 @@ func (s *Server) receiveGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := store.WithWorkspace(store.WithActor(r.Context(), store.SystemActor(GitHubWebhookActor)), workspace)
+	event := strings.TrimSpace(r.Header.Get("X-GitHub-Event"))
+	// The App connection is read before the secret. If the App is replaced in
+	// between, the message then belongs to the earlier connection, and the write
+	// below changes nothing. A failed read waits until the signature is checked,
+	// so an unsigned caller learns nothing from it.
+	var connection core.WorkspaceGitHubAppStatus
+	var connectionErr error
+	installationMessage := event == gitHubInstallationEvent && s.WorkspaceGitHubApps != nil
+	if installationMessage && workspace != "" {
+		connection, connectionErr = s.WorkspaceGitHubApps.GetWorkspaceGitHubAppStatus(ctx, workspace)
+	}
 	secret := ""
 	if workspace != "" {
 		secret, err = s.GitHubWebhooks.GetWorkspaceGitHubWebhookSecretForUse(ctx, workspace)
@@ -68,9 +90,13 @@ func (s *Server) receiveGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	deliveryID := strings.TrimSpace(r.Header.Get("X-GitHub-Delivery"))
-	event := strings.TrimSpace(r.Header.Get("X-GitHub-Event"))
 	if deliveryID == "" || event == "" || len(deliveryID) > 255 || len(event) > 255 {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "delivery_headers_required"})
+		return
+	}
+	if connectionErr != nil {
+		log.Printf("GitHub webhook: workspace=%s delivery=%s event=%s read App connection: %s", workspace, deliveryID, event, s.redactedFailureDetail(ctx, connectionErr, "detail withheld because redaction is unavailable"))
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal_error"})
 		return
 	}
 	received := time.Now().UTC()
@@ -86,9 +112,61 @@ func (s *Server) receiveGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "duplicate"})
 		return
 	}
+	if event == gitHubInstallationEvent {
+		if installationMessage && !s.recordInstallationMessage(ctx, workspace, deliveryID, connection, body) {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal_error"})
+			return
+		}
+		log.Printf("GitHub webhook: workspace=%s delivery=%s event=%s accepted", workspace, deliveryID, event)
+		writeJSON(w, http.StatusAccepted, map[string]string{"status": "accepted"})
+		return
+	}
 	s.GitHubWebhookApplier.Submit(github.WebhookDelivery{Workspace: workspace, ID: deliveryID, Event: event, Body: body, ReceivedAt: received})
 	log.Printf("GitHub webhook: workspace=%s delivery=%s event=%s accepted", workspace, deliveryID, event)
 	writeJSON(w, http.StatusAccepted, map[string]string{"status": "accepted"})
+}
+
+// recordInstallationMessage records the account name and the events of an
+// accepted installation message, and acts on nothing else in it. It reports
+// false when the write failed. The receipt is then removed, so that GitHub's
+// redelivery of the same message is accepted and applied. A message this App or
+// installation cannot use keeps its receipt and records nothing.
+func (s *Server) recordInstallationMessage(ctx context.Context, workspace, deliveryID string, connection core.WorkspaceGitHubAppStatus, body []byte) bool {
+	var message struct {
+		Installation struct {
+			ID      int64 `json:"id"`
+			AppID   int64 `json:"app_id"`
+			Account struct {
+				Login string `json:"login"`
+			} `json:"account"`
+			// A missing or null list stays nil, which means unknown.
+			Events []string `json:"events"`
+		} `json:"installation"`
+	}
+	if json.Unmarshal(body, &message) != nil {
+		return true
+	}
+	installation := message.Installation
+	if !connection.Connected || installation.ID <= 0 || installation.AppID != connection.AppID {
+		return true
+	}
+	if connection.InstallationID != 0 && connection.InstallationID != installation.ID {
+		return true
+	}
+	err := s.WorkspaceGitHubApps.RecordGitHubInstallationFacts(ctx, workspace, core.GitHubInstallationFacts{
+		AppID: connection.AppID, ConnectedAt: connection.ConnectedAt, BeforeSetup: connection.InstallationID == 0,
+		InstallationID: installation.ID, Account: installation.Account.Login, Events: installation.Events,
+	})
+	if err == nil {
+		return true
+	}
+	log.Printf("GitHub webhook: workspace=%s delivery=%s event=%s record installation values: %s", workspace, deliveryID, gitHubInstallationEvent, s.redactedFailureDetail(ctx, err, "detail withheld because redaction is unavailable"))
+	forgetCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), installationFactsForgetTimeout)
+	defer cancel()
+	if err = s.GitHubWebhooks.ForgetGitHubWebhookDelivery(forgetCtx, workspace, deliveryID); err != nil {
+		log.Printf("GitHub webhook: workspace=%s delivery=%s event=%s could not be forgotten: %s", workspace, deliveryID, gitHubInstallationEvent, s.redactedFailureDetail(forgetCtx, err, "detail withheld because redaction is unavailable"))
+	}
+	return false
 }
 
 // validGitHubSignature checks X-Hub-Signature-256, "sha256=" and the hex

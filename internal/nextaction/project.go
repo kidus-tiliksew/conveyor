@@ -93,7 +93,7 @@ func rules() []rule {
 		{match: gateOffApproved, build: mergingBuild},
 		{match: agentQuestion, build: agentQuestionBuild},
 		{match: verificationDisposition, build: dispositionBuild},
-		{match: forgeFailure, build: func(Input) built { return built{actor: ActorOperator, kind: KindForgeFailure} }},
+		{match: forgeFailure, build: forgeFailureBuild},
 		{match: reviewRecovery, build: func(Input) built { return built{actor: ActorOperator, kind: KindReviewRecovery} }},
 		{match: dependencyUnsatisfiable, build: func(in Input) built {
 			hit := stallIn(in)
@@ -316,6 +316,17 @@ func dispositionBuild(in Input) built {
 
 func forgeFailure(in Input) bool { return in.Markers.ForgeFailure }
 
+// forgeFailureBuild asks for a person's judgment only when the failure is a
+// stopped verification summary: Conveyor will not try again by itself, and the
+// person decides whether GitHub or the pull request is ready for a retry.
+func forgeFailureBuild(in Input) built {
+	row := built{actor: ActorOperator, kind: KindForgeFailure}
+	if in.Markers.StoppedVerificationDelivery != nil {
+		row.judgment, row.reason, row.variant = true, StoppedDelivery, StoppedDelivery
+	}
+	return row
+}
+
 func reviewRecovery(in Input) bool {
 	return in.Markers.ReviewRecovery || in.Markers.InterruptedReview
 }
@@ -411,6 +422,11 @@ func finish(in Input, row built, secondary []Secondary) NextAction {
 		hold := in.CheckStatus.Hold
 		na.Details.Checks = hold.Checks
 		na.Details.CheckHoldReason, na.Details.CheckReadFailure, na.Details.CheckRemedy = hold.Reason, hold.ReadFailure, hold.Remedy
+	case KindForgeFailure:
+		if stopped := in.Markers.StoppedVerificationDelivery; stopped != nil {
+			delivery := *stopped
+			na.Details.VerificationDelivery = &delivery
+		}
 	case KindMerging:
 		na.Details.Checks, na.Details.CheckReadFailure = in.CheckStatus.Waiting, in.CheckStatus.ReadFailure
 	}
@@ -472,6 +488,10 @@ func varsFor(in Input, row built) Vars {
 	switch row.kind {
 	case KindCheckHold:
 		vars.Checks, vars.ReadFailure = checkList(in.CheckStatus.Hold.Checks), in.CheckStatus.Hold.ReadFailure
+	case KindForgeFailure:
+		if stopped := in.Markers.StoppedVerificationDelivery; stopped != nil {
+			vars.DeliveryError, vars.DeliveryRounds = stopped.ErrorMessage, stopped.AutomaticRounds
+		}
 	case KindMerging:
 		vars.ReadFailure = in.CheckStatus.ReadFailure
 	}
@@ -694,15 +714,15 @@ func dispositionOrder(orders []core.WorkOrder) *core.WorkOrder {
 }
 
 // AtVerificationCheckpoint reports whether a verify order is queued and still
-// released at its sealed verification checkpoint. An operator recovery clears
-// the released outcome and keeps the checkpoint for history, and a later
+// released at its unanswered sealed verification checkpoint. An operator
+// recovery clears the released outcome and marks the checkpoint answered, and a later
 // claim, submission, or retirement moves the order out of the queue, so none
 // of those shapes asks for a disposition (feature-operator-next-action NA-3
 // row 10; component-work-orders, Recovery).
 func AtVerificationCheckpoint(order core.WorkOrder) bool {
 	return order.Stage == core.StageVerify && order.State == core.WorkOrderQueued &&
 		order.LastAttemptOutcome == core.WorkOrderOutcomeReleased &&
-		order.Checkpoint != nil && order.Checkpoint.Verification != nil
+		order.Checkpoint.Open() && order.Checkpoint.Verification != nil
 }
 
 func currentOrder(in Input) *core.WorkOrder {
