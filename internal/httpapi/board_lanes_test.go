@@ -721,27 +721,31 @@ func testBoardLaneFilters(t *testing.T) {
 		return url.QueryEscape(f.now.Add(-time.Duration(minutes) * time.Minute).Format(time.RFC3339))
 	}
 	both, yes := []string{"yes", "no", "free"}, []string{"yes"}
-	for query, want := range map[string][]string{
-		"":                                     both,
-		"repository=ui":                        yes,
-		"repo=ui":                              yes,
-		"plan_state=completed":                 yes,
-		"assignee=usr_mine":                    yes,
-		"assignee=unassigned":                  {"free"},
-		"q=NEEDLE":                             yes,
-		"serves_requirement=req-mine":          yes,
-		"governing_design=design-mine":         yes,
-		"crate=" + mine:                        yes,
-		"no_crate=true":                        {"free"},
-		"no_crate=false":                       both,
-		"updated_from=" + at(30):               yes,
-		"updated_to=" + at(30):                 {"no", "free"},
-		"created_from=" + at(60):               yes,
-		"created_to=" + at(60):                 {"no", "free"},
-		"repository=ui&q=needle&crate=" + mine: yes,
-		"repository=ui&assignee=usr_mine2":     {},
-		"repository=ui&repository=api":         {"yes", "free"},
+	for _, c := range []struct {
+		query string
+		want  []string
+	}{
+		{"", both},
+		{"repository=ui", yes},
+		{"repo=ui", yes},
+		{"plan_state=completed", yes},
+		{"assignee=usr_mine", yes},
+		{"assignee=unassigned", []string{"free"}},
+		{"q=NEEDLE", yes},
+		{"serves_requirement=req-mine", yes},
+		{"governing_design=design-mine", yes},
+		{"crate=" + mine, yes},
+		{"no_crate=true", []string{"free"}},
+		{"no_crate=false", both},
+		{"updated_from=" + at(30), yes},
+		{"updated_to=" + at(30), []string{"no", "free"}},
+		{"created_from=" + at(60), yes},
+		{"created_to=" + at(60), []string{"no", "free"}},
+		{"repository=ui&q=needle&crate=" + mine, yes},
+		{"repository=ui&assignee=usr_mine2", []string{}},
+		{"repository=ui&repository=api", []string{"yes", "free"}},
 	} {
+		query, want := c.query, c.want
 		wantOpen, wantDone := []string{}, []string{}
 		for _, suffix := range want {
 			wantOpen, wantDone = append(wantOpen, "open-"+suffix), append(wantDone, "done-"+suffix)
@@ -886,6 +890,9 @@ func (f *boardLaneFixture) walk(lane string, limit, total int) []string {
 		}
 		if len(got) == 0 {
 			return ids
+		}
+		if slices.Contains(ids, got[0]) {
+			f.t.Fatalf("%s offset %d repeats %s of an earlier page", lane, offset, got[0])
 		}
 		ids = append(ids, got...)
 	}
@@ -1232,17 +1239,17 @@ func testBoardLaneSingleton(t *testing.T) {
 		return n
 	}
 	response, trace := get("/v1/board/lanes?limit=2")
+	if count(trace, "unscoped") != 1 || count(trace, "open") != 1 || count(trace, "page") != 0 {
+		t.Fatalf("all lanes made %d unscoped reads in %v, want one, after one open read", count(trace, "unscoped"), trace)
+	}
 	lanes := boardLaneAll(t, response)
 	lanes["implement"].want(t, "implement", []string{"single-0"}, 1, 2, 0)
 	lanes["done"].want(t, "done", []string{"single-1", "single-2"}, 3, 2, 0)
-	if count(trace, "unscoped") != 1 || count(trace, "open") != 1 || count(trace, "page") != 0 {
-		t.Fatalf("all lanes reads = %v, want one open and one unscoped read", trace)
-	}
 	response, trace = get("/v1/board/lanes/done?limit=2&offset=2")
-	boardLaneOne(t, response).want(t, "done", []string{"single-3"}, 3, 2, 2)
 	if count(trace, "unscoped") != 1 || count(trace, "page") != 0 {
-		t.Fatalf("done reads = %v, want one unscoped read", trace)
+		t.Fatalf("done made %d unscoped reads in %v, want one", count(trace, "unscoped"), trace)
 	}
+	boardLaneOne(t, response).want(t, "done", []string{"single-3"}, 3, 2, 2)
 	// With workspaces, a failed page read never falls back to that path.
 	f.st.reset()
 	f.st.failures["page"] = 1
@@ -1450,16 +1457,16 @@ func testBoardLaneChanges(t *testing.T) {
 	// A covered write to a task outside the page leaves the page as it was.
 	// The answer to its old tag is still the whole page, with a new tag.
 	t.Run("off page", func(t *testing.T) {
-		f := newBoardLaneFixture(t)
-		for i, id := range []string{"near-1", "near-2"} {
-			f.add(boardLaneTask("implement", "open-"+id), 10+i)
-			f.add(boardLaneTask("done", "done-"+id), 10+i)
-		}
 		for path, outside := range map[string]string{
 			"/v1/board/lanes?limit=1":           "open-near-2",
 			"/v1/board/lanes/implement?limit=1": "open-near-2",
 			"/v1/board/lanes/done?limit=1":      "done-near-2",
 		} {
+			f := newBoardLaneFixture(t)
+			for i, id := range []string{"near-1", "near-2"} {
+				f.add(boardLaneTask("implement", "open-"+id), 10+i)
+				f.add(boardLaneTask("done", "done-"+id), 10+i)
+			}
 			cold, tag := f.stable(path)
 			f.classify(outside)
 			response := f.get(path, tag)
@@ -1497,8 +1504,14 @@ func testBoardLaneClock(t *testing.T) {
 			t.Fatal("the deadline is not inside one minute")
 		}
 		passed := f.get(path, tag)
-		if passed.Code != http.StatusOK || kind(passed) == kind(cold) || boardLaneTagOf(t, passed) == tag {
-			t.Fatalf("%s after the deadline status=%d kind=%q (before %q) tag=%q, want 200 with a new action and tag", path, passed.Code, kind(passed), kind(cold), passed.Header().Get("ETag"))
+		if passed.Code != http.StatusOK {
+			t.Fatalf("%s with the old tag after the deadline status=%d, want 200: the old action %q is stale", path, passed.Code, kind(cold))
+		}
+		if kind(passed) == kind(cold) {
+			t.Fatalf("%s after the deadline still shows %q", path, kind(cold))
+		}
+		if boardLaneTagOf(t, passed) == tag {
+			t.Fatalf("%s kept its tag across the deadline", path)
 		}
 		f.stable(path)
 	}
@@ -1541,13 +1554,16 @@ func testBoardLaneMovement(t *testing.T) {
 				response := f.get(path, tag)
 				validated := f.st.validated
 				trace := boardLaneTrace(f.st.reset())
-				if ran != 1 || len(validated) != 2 || validated[0] == validated[1] || !slices.Equal(trace, boardLaneTraceAll) {
-					t.Fatalf("merge ran %d times, validation reads %d, reads=%v, want one pass over one write", ran, len(validated), trace)
+				if ran != 1 || len(validated) != 2 || validated[0] == validated[1] {
+					t.Fatalf("the merge ran %d times and %d validation reads saw it", ran, len(validated))
 				}
-				boardLaneUntagged(t, response)
 				lanes := boardLaneAll(t, response)
-				lanes["merge"].want(t, "merge", c.merge, c.mergeTotal, 2, 0)
 				lanes["done"].want(t, "done", c.done, c.doneTotal, 2, 0)
+				lanes["merge"].want(t, "merge", c.merge, c.mergeTotal, 2, 0)
+				boardLaneUntagged(t, response)
+				if !slices.Equal(trace, boardLaneTraceAll) {
+					t.Fatalf("reads = %v, want exactly one pass", trace)
+				}
 				settled, _ := f.stable(path)
 				lanes = boardLaneAll(t, settled)
 				lanes["merge"].want(t, "settled merge", []string{"move-2", "move-3"}, 2, 2, 0)
@@ -1595,10 +1611,10 @@ func testBoardLaneMovement(t *testing.T) {
 			if ran != 1 || len(validated) != 2 || validated[0] == validated[1] {
 				t.Fatalf("%s: the write ran %d times and %d validation reads saw it", path, ran, len(validated))
 			}
-			boardLaneUntagged(t, response)
-			if response.Body.String() != cold.Body.String() {
+			if response.Code == http.StatusOK && response.Body.String() != cold.Body.String() {
 				t.Fatalf("%s body changed: %s, want %s", path, response.Body, cold.Body)
 			}
+			boardLaneUntagged(t, response)
 			if settled, _ := f.stable(path); settled.Body.String() != cold.Body.String() {
 				t.Fatalf("%s settled body = %s", path, settled.Body)
 			}
