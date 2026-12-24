@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,13 +11,16 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -826,7 +830,7 @@ func TestKitRunnerRejectsParentCredentialInOrdinaryInput(t *testing.T) {
 func TestKitRunnerPrelaunchBlocked(t *testing.T) {
 	for _, name := range []string{"missing", "digest", "report-failure", "authority-loss", "prepared-operation"} {
 		t.Run(name, func(t *testing.T) {
-			e := verification.Exercise{ID: "check", Kind: "script", Argv: []string{"missing-credential-secret-fixture"}, TimeoutSeconds: 5}
+			e := verification.Exercise{ID: "check", Kind: "script", Argv: []string{"missing-tool-fixture"}, TimeoutSeconds: 5}
 			if name == "prepared-operation" {
 				e.Operations = []verification.Operation{{ID: "create", TargetBinding: "fixture"}}
 			}
@@ -852,7 +856,7 @@ func TestKitRunnerPrelaunchBlocked(t *testing.T) {
 			if f.refuseOutcome && !strings.Contains(err.Error(), "outcome reporting failed") {
 				t.Fatalf("lost reporting error: %v", err)
 			}
-			if strings.Contains(err.Error(), "credential-secret-fixture") {
+			if strings.Contains(err.Error(), "missing-tool-fixture") {
 				t.Fatal("diagnostic exposed argv")
 			}
 			if f.uploads != 0 || f.mutations != 0 {
@@ -863,7 +867,7 @@ func TestKitRunnerPrelaunchBlocked(t *testing.T) {
 			}
 			if !f.loseClaim {
 				data, readErr := os.ReadFile(filepath.Join(root, "run", "prelaunch.json"))
-				if readErr != nil || !strings.Contains(string(data), "diagnostic") || strings.Contains(string(data), "credential-secret-fixture") {
+				if readErr != nil || !strings.Contains(string(data), "diagnostic") || strings.Contains(string(data), "missing-tool-fixture") {
 					t.Fatalf("unsafe or missing diagnostic: %s %v", data, readErr)
 				}
 			}
@@ -875,6 +879,308 @@ func TestKitRunnerPrelaunchBlocked(t *testing.T) {
 			if f.uploads != 0 || f.mutations != 0 || len(f.operations) != before {
 				t.Fatal("replay performed work")
 			}
+		})
+	}
+}
+
+// A command line that holds a secret must stop the attempt with a reason
+// before the exercise, its kit page or a declared operation starts. Each row
+// first runs the same two programs without the secret, so a missing trace in
+// the refused run means that the runner held it back.
+func TestKitRunnerSecretCommandBlocked(t *testing.T) {
+	instrumented, err := filepath.Abs("testdata/verification-kit-runner/instrumented.py")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The characters give every encoded form of the value its own spelling.
+	const secret = `launch >>>??? "fixture"`
+	const argument, sentinel = "ordinary-argument", "harmless-argument-sentinel"
+	goQuoted, jsonQuoted := strconv.Quote(secret), string(core.JSONPayload(secret))
+	forms := []struct{ name, value string }{
+		{"argument sentinel", sentinel},
+		{"raw", secret},
+		{"standard base64", base64.StdEncoding.EncodeToString([]byte(secret))},
+		{"raw standard base64", base64.RawStdEncoding.EncodeToString([]byte(secret))},
+		{"URL base64", base64.URLEncoding.EncodeToString([]byte(secret))},
+		{"raw URL base64", base64.RawURLEncoding.EncodeToString([]byte(secret))},
+		{"query escaped", url.QueryEscape(secret)},
+		{"path escaped", url.PathEscape(secret)},
+		{"Go quoted", goQuoted[1 : len(goQuoted)-1]},
+		// A JSON file or request spells the value with JSON's own escapes.
+		{"JSON quoted", jsonQuoted[1 : len(jsonQuoted)-1]},
+	}
+	// Failures name the form that was found and never print the text.
+	found := func(text string) []string {
+		var names []string
+		for _, form := range forms {
+			if strings.Contains(text, form.value) {
+				names = append(names, form.name)
+			}
+		}
+		return names
+	}
+	// foundBelow scans the name and content of everything below root and lists
+	// the regular files.
+	foundBelow := func(t *testing.T, root string) (names, files []string) {
+		t.Helper()
+		if err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			relative, err := filepath.Rel(root, path)
+			if err != nil {
+				return err
+			}
+			names = append(names, found(relative)...)
+			if entry.IsDir() {
+				return nil
+			}
+			files = append(files, relative)
+			data, err := os.ReadFile(path)
+			names = append(names, found(string(data))...)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return names, files
+	}
+	redactor := redact.New([]string{"factory-secret-fixture", "claim-secret-fixture", secret})
+	spellings := map[string]bool{}
+	for _, form := range forms {
+		spellings[form.value] = true
+		if !slices.Contains(found("before "+form.value+" after"), form.name) {
+			t.Fatalf("the scan misses the %s form", form.name)
+		}
+		seeded := t.TempDir()
+		if err := os.WriteFile(filepath.Join(seeded, "seeded"), []byte(form.value), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if names, _ := foundBelow(t, seeded); !slices.Contains(names, form.name) {
+			t.Fatalf("the file scan misses the %s form", form.name)
+		}
+	}
+	if len(spellings) != len(forms) {
+		t.Fatalf("%d spellings for %d forms", len(spellings), len(forms))
+	}
+	for _, tc := range []struct {
+		name, reason string
+		ui, program  bool
+	}{
+		{name: "exercise", reason: "exercise command line holds a secret"},
+		{name: "UI", reason: "kit UI command line holds a secret", ui: true},
+		{name: "exercise name", reason: "exercise command line holds a secret", program: true},
+		{name: "UI name", reason: "kit UI command line holds a secret", ui: true, program: true},
+	} {
+		// run launches both programs on its own fixture, with the secret in
+		// the selected command line or with an ordinary value in its place.
+		run := func(t *testing.T, refused bool) {
+			outside := t.TempDir()
+			exerciseMark, uiMark, handshake := filepath.Join(outside, "exercise-ran"), filepath.Join(outside, "ui-ran"), filepath.Join(outside, "handshake")
+			if err := syscall.Mkfifo(handshake, 0600); err != nil {
+				t.Fatal(err)
+			}
+			// The exercise waits on the pipe for the kit page, so a run that
+			// starts both programs always leaves both marks.
+			e := verification.Exercise{ID: "check", Kind: "script", TimeoutSeconds: 20, RequiredAssertions: []verification.Assertion{}, Operations: []verification.Operation{{ID: "create", TargetBinding: "fixture"}},
+				Argv: []string{"sh", "-c", `: > "$1" && read -r ready < "$2" && exec python3 "$3"`, "exercise", exerciseMark, handshake, instrumented, argument, sentinel}}
+			ui := &verification.UI{Port: 8765, Argv: []string{"sh", "-c", `: > "$1" && echo ready > "$2"`, "ui", uiMark, handshake, argument, sentinel}}
+			selected := e.Argv
+			if tc.ui {
+				selected = ui.Argv
+			}
+			position, value := slices.Index(selected, argument), argument
+			if refused {
+				value = secret
+			}
+			if tc.program {
+				// Both names lead to the same shell, so only the name differs.
+				shell, err := kitDefaultToolchain().lookPath("sh", outside)
+				if err != nil {
+					t.Fatal(err)
+				}
+				position, value = 0, filepath.Join(outside, value)
+				if err := os.Symlink(shell, value); err != nil {
+					t.Fatal(err)
+				}
+			}
+			selected[position] = value
+			for _, argv := range [][]string{e.Argv, ui.Argv} {
+				for i, arg := range argv {
+					clean, _ := redactor.Redact(arg)
+					holds := refused && &argv[0] == &selected[0] && i == position
+					if (clean != arg) != holds {
+						t.Fatalf("argument %d of a command line: redacted %t, want %t", i, clean != arg, holds)
+					}
+				}
+			}
+
+			f := newKitExecutionFixture(t, e)
+			provider := f.v.rpc.client.base + "/provider"
+			f.v.ui, f.v.uiRoot, f.v.redactor = ui, f.v.root, redactor
+			toolchain := kitDefaultToolchain()
+			tools, err := toolchain.preflight("ordinary:check", e, f.v.root, ui, f.v.uiRoot, redactor)
+			if err != nil {
+				t.Fatal("a tool did not resolve")
+			}
+			f.v.toolchain, f.v.tools = &toolchain, &tools
+			attributes := toolchain.attributes(tools)
+			for role, tool := range map[string]*kitResolvedTool{"entrypoint": tools.entrypoint, "ui": tools.ui} {
+				shell, err := toolchain.lookPath("sh", f.v.root)
+				if err != nil {
+					t.Fatal(err)
+				}
+				digest, err := kitToolDigest(shell)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if tool == nil || tool.path != shell || tool.digest != digest || attributes[role+"_path"] != shell || attributes[role+"_sha256"] != digest {
+					t.Fatalf("the %s did not resolve to the shell and its digest", role)
+				}
+			}
+			environment := core.VerificationEnvironment{Target: "fixture", OS: "unknown", Architecture: "unknown", Runtime: "fixture", Deployment: "unknown", Attributes: attributes}
+
+			// The recorder keeps each request as sent and passes it on.
+			var recorded sync.Mutex
+			requests := map[string][]string{}
+			upstream := f.v.rpc.client.base
+			recorder := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					w.WriteHeader(http.StatusBadGateway)
+					return
+				}
+				var call struct {
+					Params struct {
+						Name string `json:"name"`
+					} `json:"params"`
+				}
+				_ = json.Unmarshal(body, &call)
+				recorded.Lock()
+				requests[call.Params.Name] = append(requests[call.Params.Name], string(body))
+				recorded.Unlock()
+				forward, err := http.NewRequestWithContext(r.Context(), r.Method, upstream+r.URL.Path, bytes.NewReader(body))
+				if err != nil {
+					w.WriteHeader(http.StatusBadGateway)
+					return
+				}
+				response, err := http.DefaultClient.Do(forward)
+				if err != nil {
+					w.WriteHeader(http.StatusBadGateway)
+					return
+				}
+				defer response.Body.Close()
+				w.WriteHeader(response.StatusCode)
+				_, _ = io.Copy(w, response.Body)
+			}))
+			t.Cleanup(recorder.Close)
+			f.v.rpc.client.base = recorder.URL
+
+			if state := f.snapshot.Attempts[0].State; state != "running" {
+				t.Fatalf("the attempt starts %s", state)
+			}
+			attempts := t.TempDir()
+			launchErr := f.v.launch(t.Context(), e, f.v.root, attempts, "run", f.snapshot.Attempts[0].Subject, environment, []string{"FIXTURE_PROVIDER_URL=" + provider})
+
+			recorded.Lock()
+			defer recorded.Unlock()
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			state, operations := f.snapshot.Attempts[0].State, strings.Join(f.operations, ",")
+			_, exerciseErr := os.Stat(exerciseMark)
+			_, uiErr := os.Stat(uiMark)
+			names, files := foundBelow(t, attempts)
+			if !refused {
+				if launchErr != nil || f.outcome != "succeeded" || state != "succeeded" {
+					t.Fatalf("the ordinary command lines ended %s with the attempt %s: %v", f.outcome, state, launchErr)
+				}
+				if exerciseErr != nil || uiErr != nil {
+					t.Fatalf("a program left no mark: exercise %v, UI %v", exerciseErr, uiErr)
+				}
+				if operations != "prepare,dispatching,completed" || f.mutations != 1 {
+					t.Fatalf("operation actions %s with %d mutations", operations, f.mutations)
+				}
+				var reports []string
+				for _, record := range f.snapshot.Evidence {
+					reports = append(reports, record.Envelope.SubmissionKey+":"+record.Envelope.Type)
+				}
+				slices.Sort(reports)
+				if f.uploads != 2 || strings.Join(reports, ",") != "execution-ui:execution_report,execution:execution_report" {
+					t.Fatalf("%d uploads of reports %v", f.uploads, reports)
+				}
+				// The sentinel in both reports proves that the recorder sees
+				// what the runner sends.
+				if sent := requests["submit_verification_evidence"]; len(sent) != 2 || !slices.Contains(found(sent[0]), "argument sentinel") || !slices.Contains(found(sent[1]), "argument sentinel") {
+					t.Fatalf("the recorder missed a report: %d requests", len(sent))
+				}
+				if len(requests["report_verification_outcome"]) != 1 {
+					t.Fatalf("%d outcome requests", len(requests["report_verification_outcome"]))
+				}
+				return
+			}
+
+			// Every check reports its own failure, so one fault cannot hide
+			// another. No message prints text that can hold the secret.
+			if f.outcome != "blocked" || state != "blocked" || len(requests["report_verification_outcome"]) != 1 {
+				t.Errorf("outcome %q with the attempt still %s after %d outcome requests", f.outcome, state, len(requests["report_verification_outcome"]))
+			}
+			if f.explanation != tc.reason {
+				t.Errorf("wrong explanation; it holds %v", found(f.explanation))
+			}
+			if launchErr == nil || launchErr.Error() != tc.reason {
+				t.Error("the returned error is not the fixed reason")
+			}
+			if launchErr != nil && len(found(launchErr.Error())) != 0 {
+				t.Errorf("the returned error holds %v", found(launchErr.Error()))
+			}
+			if f.output.String() != tc.reason+": blocked (attempt run)\n" {
+				t.Error("the output is not the fixed reason and the attempt")
+			}
+			if held := found(f.output.String()); len(held) != 0 {
+				t.Errorf("the output holds %v", held)
+			}
+			diagnostic, readErr := os.ReadFile(filepath.Join(attempts, "run", "prelaunch.json"))
+			if readErr != nil || !bytes.Equal(diagnostic, core.JSONPayload(map[string]string{"diagnostic": tc.reason})) {
+				t.Errorf("prelaunch.json does not hold only the fixed reason: read error %v", readErr)
+			}
+			if strings.Join(files, ",") != filepath.Join("run", "prelaunch.json") {
+				t.Errorf("the attempt directory holds %d files", len(files))
+			}
+			if len(names) != 0 {
+				t.Errorf("the attempt directory holds %v", names)
+			}
+			for _, key := range []string{"entrypoint_path", "entrypoint_sha256", "ui_path", "ui_sha256", "toolchain_scope", "toolchain_search_path"} {
+				if environment.Attributes[key] == "" {
+					t.Errorf("the environment lost %s", key)
+				}
+			}
+			for key, value := range environment.Attributes {
+				if held := append(found(key), found(value)...); len(held) != 0 {
+					t.Errorf("an environment attribute holds %v", held)
+				}
+			}
+			for name, sent := range requests {
+				for _, body := range sent {
+					if held := found(body); len(held) != 0 {
+						t.Errorf("a %s request holds %v", name, held)
+					}
+				}
+			}
+			if !errors.Is(exerciseErr, syscall.ENOENT) || !errors.Is(uiErr, syscall.ENOENT) {
+				t.Errorf("a program ran: exercise mark %v, UI mark %v", exerciseErr == nil, uiErr == nil)
+			}
+			if f.uploads != 0 || len(f.snapshot.Evidence) != 0 || len(requests["submit_verification_evidence"]) != 0 {
+				t.Errorf("evidence request observed: %d uploads, %d records", f.uploads, len(f.snapshot.Evidence))
+			}
+			if operations != "" || len(requests["prepare_verification_operation"]) != 0 {
+				t.Errorf("operation actions reached the server: %s", operations)
+			}
+			if f.mutations != 0 {
+				t.Errorf("the provider changed %d times", f.mutations)
+			}
+		}
+		t.Run(tc.name, func(t *testing.T) {
+			run(t, false)
+			run(t, true)
 		})
 	}
 }
@@ -893,7 +1199,7 @@ func TestKitRunnerPreparationRefusal(t *testing.T) {
 		{name: "outcome refused", refuseAt: 1, refuseOutcome: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			e := verification.Exercise{ID: "check", Kind: "script", Argv: []string{"credential-secret-fixture"}, TimeoutSeconds: 5, Operations: []verification.Operation{{ID: "first", TargetBinding: "fixture"}, {ID: "second", TargetBinding: "fixture"}}}
+			e := verification.Exercise{ID: "check", Kind: "script", Argv: []string{"missing-tool-fixture"}, TimeoutSeconds: 5, Operations: []verification.Operation{{ID: "first", TargetBinding: "fixture"}, {ID: "second", TargetBinding: "fixture"}}}
 			f := newKitExecutionFixture(t, e)
 			f.refusePrepareAt, f.prepareRefusal, f.loseOnPrepare, f.refuseOutcome = tc.refuseAt, "verification_operation_held_by_another_task at step_id: reconcile the holder", tc.loseClaim, tc.refuseOutcome
 			f.prepareState = tc.prepareState
@@ -901,7 +1207,7 @@ func TestKitRunnerPreparationRefusal(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), "prepare_verification_operation refused: verification_operation_held_by_another_task") {
 				t.Fatalf("missing preparation refusal: %v", err)
 			}
-			for _, secret := range []string{"credential-secret-fixture", "claim-secret-fixture", "factory-secret-fixture"} {
+			for _, secret := range []string{"missing-tool-fixture", "claim-secret-fixture", "factory-secret-fixture"} {
 				if strings.Contains(err.Error(), secret) {
 					t.Fatalf("error exposed a secret or argv: %v", err)
 				}
