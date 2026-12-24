@@ -516,7 +516,10 @@ func (c *StartupChecks) attempt(ctx context.Context, workspace string, pass star
 		return nil
 	}
 	if err == nil {
-		_, err = pass.run(passCtx)
+		err = RunBackgroundWork(passCtx, func(ctx context.Context) error {
+			_, err := pass.run(ctx)
+			return err
+		})
 	}
 	mu.Lock()
 	reported := repairs

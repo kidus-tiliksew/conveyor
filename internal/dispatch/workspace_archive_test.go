@@ -678,3 +678,101 @@ func TestArchiveFallbackCalls(t *testing.T) {
 		}
 	}
 }
+
+// An archive between two GitHub calls of one piece of background work, or an
+// unreadable state there, is no answer of GitHub. The task keeps its events and
+// its due check-status deadline as they were, so nothing holds its merge after
+// the restore, and the next run reads GitHub again.
+func TestArchiveRefusedRead(t *testing.T) {
+	stop, cycle, unread := "archive", "archive and restore", "unreadable state"
+	for name, run := range map[string]func(context.Context, *Dispatcher, *archiveStates) error{
+		"order clock": func(ctx context.Context, d *Dispatcher, _ *archiveStates) error {
+			return (&orderClockWorker{dispatcher: d}).Work(ctx, orderClockJob())
+		},
+		"checks delivery": func(ctx context.Context, d *Dispatcher, _ *archiveStates) error {
+			return RunBackgroundWork(ctx, func(ctx context.Context) error {
+				return d.ApplyChecksDelivery(ctx, "acme/app", "head", []string{"conveyor/merge-task"})
+			})
+		},
+		"start-up check": func(ctx context.Context, d *Dispatcher, states *archiveStates) error {
+			checks := &StartupChecks{Dispatcher: d, Logf: t.Logf, Open: states.open}
+			return checks.attempt(ctx, "test", startupPass{StartupMergeReadinessPass, d.ReconcileMergeReadiness}, 1, 0)
+		},
+		"timed fire": func(ctx context.Context, d *Dispatcher, _ *archiveStates) error {
+			f := &GitHubFallback{Dispatcher: d, Logf: t.Logf, Now: func() time.Time { return d.checkClock() }}
+			st := &fallbackState{waiting: true, since: map[string]waitingSince{}}
+			defer st.disarm()
+			f.fire(ctx, "test", st)
+			if !st.waiting || !st.armed {
+				t.Errorf("after a fire waiting=%t armed=%t, want the task to wait for the next fire", st.waiting, st.armed)
+			}
+			return nil
+		},
+	} {
+		for _, change := range []string{"", stop, cycle, unread} {
+			ctx, st, task, d := approvedMergeFixture(t, "acme/app")
+			if err := st.BindTaskApproval(ctx, task.ID, "head"); err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now().UTC()
+			d.Now = func() time.Time { return now }
+			due := now.Add(-time.Minute)
+			if _, err := st.RecordCheckStatusDeadline(ctx, task.ID, "head", due, core.Event{TaskID: task.ID, Kind: store.EventCheckPending, Payload: core.JSONPayload(map[string]any{"head_sha": "head", "reason": "pending"})}); err != nil {
+				t.Fatal(err)
+			}
+			states := newArchiveStates()
+			d.WorkspaceOpen = states.open
+			ctx, open, err := states.accept(ctx, "test")
+			if err != nil || !open {
+				t.Fatalf("the work is not accepted: open=%t err=%v", open, err)
+			}
+			d.ViewPullRequest = func(context.Context, string, string) (githubtrigger.PullRequest, error) {
+				return githubtrigger.PullRequest{Number: 12, State: "open", Mergeable: "MERGEABLE", BaseSHA: "base", HeadSHA: "head", HeadRef: task.Branch}, nil
+			}
+			reads := 0
+			d.ReadCommitChecks = func(ctx context.Context, _, _ string) (githubtrigger.CheckStatus, error) {
+				// The change comes after every earlier check of the work and
+				// before the check of this call.
+				switch change {
+				case stop:
+					states.set("test", true, nil)
+				case cycle:
+					states.cycle("test")
+				case unread:
+					states.set("test", false, errors.New("state unavailable"))
+				}
+				if err := d.requireBackgroundOpen(ctx); err != nil {
+					return githubtrigger.CheckStatus{}, err
+				}
+				reads++
+				return githubtrigger.CheckStatus{Checks: []githubtrigger.Check{{Name: "deploy", State: githubtrigger.CheckFailed}}}, nil
+			}
+			history := func() []core.Event {
+				t.Helper()
+				events, err := st.ListEvents(ctx, task.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return events
+			}
+			before := history()
+			err = run(WithBackgroundWork(ctx), d, states)
+			if change == "" {
+				if err != nil || reads != 1 || len(history()) == len(before) {
+					t.Fatalf("%s, live: err=%v reads=%d new events=%d, want one read and its record", name, err, reads, len(history())-len(before))
+				}
+				continue
+			}
+			current, taskErr := st.GetTask(ctx, task.ID)
+			if taskErr != nil {
+				t.Fatal(taskErr)
+			}
+			if after := history(); reads != 0 || !reflect.DeepEqual(after, before) || current.CheckStatusDeadline == nil {
+				t.Fatalf("%s, %s: reads=%d deadline=%v events=%+v, want the task untouched by the refused read", name, change, reads, current.CheckStatusDeadline, after[len(before):])
+			}
+			if retried := errors.Is(err, errWorkspaceStateRead); retried != (change == unread && name != "timed fire") || err != nil && !retried {
+				t.Fatalf("%s, %s: err=%v, want the read error only for an unreadable state", name, change, err)
+			}
+		}
+	}
+}

@@ -221,7 +221,7 @@ func (p *monitorPoller) pollRepository(workspaceCtx context.Context, workspaceID
 		RetryInitial: time.Second, RetryMaximum: 30 * time.Second, Sleep: sleep,
 		StopOnRateLimit: timed,
 	}
-	if err := poller.Poll(workspaceCtx); !stopped.Load() {
+	if err := dispatch.RunBackgroundWork(workspaceCtx, poller.Poll); !stopped.Load() {
 		return err
 	}
 	return nil

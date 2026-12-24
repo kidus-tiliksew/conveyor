@@ -194,7 +194,7 @@ func (w *orderClockWorker) Work(ctx context.Context, job queue.Job) error {
 	if open, openErr := w.dispatcher.workspaceOpen(ctx, job.WorkspaceID); openErr != nil || !open {
 		return errors.Join(append(errs, openErr)...)
 	}
-	if deadlineErr := w.dispatcher.ApplyDueCheckStatusDeadlines(ctx); deadlineErr != nil {
+	if deadlineErr := RunBackgroundWork(ctx, w.dispatcher.ApplyDueCheckStatusDeadlines); deadlineErr != nil {
 		log.Printf("check-status deadlines in workspace %s: %v", job.WorkspaceID, deadlineErr)
 		errs = append(errs, fmt.Errorf("check-status deadlines: %w", deadlineErr))
 	}

@@ -305,16 +305,21 @@ func (d *Dispatcher) workspaceCredential(ctx context.Context, repositories ...st
 	return token, nil
 }
 
-// requireBackgroundOpen refuses background work of a workspace that stopped.
-// Other work passes without a read.
+// requireBackgroundOpen refuses background work of a workspace that stopped,
+// and ends the RunBackgroundWork that it belongs to. Other work passes without
+// a read.
 func (d *Dispatcher) requireBackgroundOpen(ctx context.Context) error {
-	if background, _ := ctx.Value(backgroundWorkKey{}).(bool); !background {
+	work, background := ctx.Value(backgroundWorkKey{}).(backgroundWork)
+	if !background {
 		return nil
 	}
 	workspaceID, _ := store.WorkspaceFromContext(ctx)
 	open, err := d.workspaceOpen(ctx, workspaceID)
 	if err == nil && !open {
 		err = errWorkspaceStopped
+	}
+	if err != nil && work.refuse != nil {
+		work.refuse(err)
 	}
 	return err
 }
@@ -2842,12 +2847,37 @@ var (
 
 type backgroundWorkKey struct{}
 
+// backgroundWork marks a context. refuse, when set, ends the work under it.
+type backgroundWork struct{ refuse context.CancelCauseFunc }
+
 // WithBackgroundWork marks work that no queue job and no request carries, such
 // as a start-up check or a webhook delivery. An archive stops it before its
 // next GitHub call. A queue job that already runs is not marked, because it
 // may finish.
 func WithBackgroundWork(ctx context.Context) context.Context {
-	return context.WithValue(ctx, backgroundWorkKey{}, true)
+	return context.WithValue(ctx, backgroundWorkKey{}, backgroundWork{})
+}
+
+// RunBackgroundWork runs one piece of background work, whose context ends when
+// the stored state refuses one of its GitHub calls. A refusal is no answer of
+// GitHub, and work whose context ended records none, so no task keeps a hold or
+// a failure that only the archive caused. The work of a stopped workspace is
+// over and has no error. An unreadable state is an error, so the caller tries
+// again as after any failed read.
+func RunBackgroundWork(ctx context.Context, work func(context.Context) error) error {
+	scoped, end := context.WithCancelCause(ctx)
+	defer end(nil)
+	err := work(context.WithValue(scoped, backgroundWorkKey{}, backgroundWork{refuse: end}))
+	if ctx.Err() != nil {
+		return err
+	}
+	switch cause := context.Cause(scoped); {
+	case errors.Is(cause, errWorkspaceStopped):
+		return nil
+	case errors.Is(cause, errWorkspaceStateRead):
+		return cause
+	}
+	return err
 }
 
 func workspaceGitHubAppStore(st store.Store) store.WorkspaceGitHubAppStore {

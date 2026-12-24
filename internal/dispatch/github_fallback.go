@@ -462,7 +462,16 @@ func (f *GitHubFallback) fire(ctx context.Context, workspace string, st *fallbac
 		return
 	}
 	if st.waiting && !now.Before(st.lastRead.Add(GitHubFallbackInterval)) && !st.paused(now) {
-		waiting, err := f.readWaiting(ctx, workspace)
+		// A read that the stored state refuses ends here, and the tasks still
+		// wait.
+		waiting := true
+		err := RunBackgroundWork(ctx, func(ctx context.Context) (err error) {
+			read, err := f.readWaiting(ctx, workspace)
+			if ctx.Err() == nil {
+				waiting = read
+			}
+			return err
+		})
 		st.lastRead = now
 		if f.rateLimited(workspace, st, now, err) {
 			// The fire's remaining GitHub reads would fail too; the tasks
