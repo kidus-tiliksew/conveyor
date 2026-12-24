@@ -156,7 +156,9 @@ func saveLocalAuthConfig(config localAuthConfig) error {
 	if err := os.Rename(tempPath, path); err != nil {
 		return fmt.Errorf("publish credential update: %w", err)
 	}
-	return os.Chmod(path, 0o600)
+	// The renamed file is already owner-only. A step that could fail here would
+	// report a failed save after the credential is stored.
+	return nil
 }
 
 // resolveClientConfig binds an environment token to its environment server:
