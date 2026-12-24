@@ -1022,6 +1022,7 @@ func TestExecutorAndMaintainerRouteBoundaries(t *testing.T) {
 		{http.MethodPost, "/v1/tasks/task/merge?workspace_id=alpha", `{}`},
 		{http.MethodPost, "/v1/tasks/task/merge-conflict-fix?workspace_id=alpha", `{}`},
 		{http.MethodPost, "/v1/tasks/task/redispatch?workspace_id=alpha", `{}`},
+		{http.MethodPost, "/v1/tasks/task/verification/deliveries/retry?workspace_id=alpha", `{}`},
 		{http.MethodPost, "/v1/tasks/task/dependencies?workspace_id=alpha", `{}`},
 		{http.MethodPost, "/v1/work-orders/order/recover?workspace_id=alpha", `{}`},
 		{http.MethodPost, "/v1/work-orders/order/preempt?workspace_id=alpha", `{}`},

@@ -23,7 +23,12 @@ func (s *Server) addReviewSeats(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "work-order service unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	request, err := decodeReviewSeatAddition(r.Body)
+	reader, err := boundedJSONReader(w, r, taskRouteBodyLimit)
+	if err != nil {
+		writeBodyTooLarge(w)
+		return
+	}
+	request, err := decodeReviewSeatAddition(reader)
 	if err == nil {
 		request.TaskID = chi.URLParam(r, "id")
 		err = request.Validate()

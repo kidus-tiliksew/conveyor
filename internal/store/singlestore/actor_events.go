@@ -37,6 +37,11 @@ func insertEventWithID(ctx context.Context, tx *sql.Tx, e core.Event) (int64, er
 	if e.At.IsZero() {
 		e.At = time.Now().UTC()
 	}
+	// A history correction is no activity, so it leaves the task's stored event
+	// columns as they are.
+	if e.Kind == store.TaskHistoryCorrected {
+		ctx = context.WithValue(ctx, withoutTaskActivityKey{}, true)
+	}
 	if err := insertWorkspaceEvent(ctx, tx, e); err != nil {
 		return 0, err
 	}
@@ -58,11 +63,16 @@ type taskActivityMark struct {
 	id int64
 }
 
+// withoutTaskActivityKey marks the write of an event that is no activity on
+// its task. The event writer and the row writer below it both note activity,
+// so the mark travels in the context and both obey it.
+type withoutTaskActivityKey struct{}
+
 // noteTaskEventActivity remembers the newest event tuple in tx. Commit
 // preparation writes it, so a held event transaction does not lock the task
 // row for as long as it stays open.
 func noteTaskEventActivity(ctx context.Context, tx *sql.Tx, taskID string, at time.Time, id int64) error {
-	if strings.TrimSpace(taskID) == "" || id == 0 {
+	if strings.TrimSpace(taskID) == "" || id == 0 || ctx.Value(withoutTaskActivityKey{}) != nil {
 		return nil
 	}
 	value, ok := txBatches.Load(tx)

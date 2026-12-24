@@ -79,6 +79,7 @@ type deadlineFields struct {
 	QueueDeadline           *time.Time `json:"queue_deadline"`
 	ExecutionDeadline       *time.Time `json:"execution_deadline"`
 	NextAutomaticRecoveryAt *time.Time `json:"next_automatic_recovery_at"`
+	Automatic               bool       `json:"automatic"`
 }
 
 // EventDeadlineNotice maps an inserted event to the deadline notice it
@@ -91,14 +92,17 @@ type deadlineFields struct {
 //     recoverable stop with no automatic-recovery time, because the next
 //     order clock run schedules its recovery;
 //   - a work_order.* event that carries deadline fields without a state
-//     raises the earliest of them;
+//     raises the earliest of them, except the next recovery time that a
+//     mechanical recovery records for a reader;
 //   - a review or GitHub issue publication failure, a workspace
 //     configuration update, a requirement, System Design, or decision
 //     confirmation, and a decision dismissal raise the event time, so the
 //     alarm fires at once. A dismissal can remove the last proposal that held
 //     an answered stop (component-durable-queue rule 7);
 //   - a merge.check_pending event raises the deadline its payload records
-//     (req-quiet-idle-runtime AC-2.4), a failed read's included.
+//     (req-quiet-idle-runtime AC-2.4), a failed read's included;
+//   - a verification summary's failed round raises the time of its automatic
+//     round. A stopped one raises none.
 //
 // The time is in-process only; a peer receives the notice without it.
 func EventDeadlineNotice(workspace, kind string, payload json.RawMessage, at time.Time) (changes.Notice, bool) {
@@ -121,6 +125,14 @@ func EventDeadlineNotice(workspace, kind string, payload json.RawMessage, at tim
 			at = time.Now().UTC()
 		}
 		return notice(at.Add(VerificationUploadLifetime))
+	case VerificationDeliveryFailedEvent:
+		var failed struct {
+			NextAttemptAt time.Time `json:"next_attempt_at"`
+		}
+		if json.Unmarshal(payload, &failed) != nil || failed.NextAttemptAt.IsZero() {
+			return changes.Notice{}, false
+		}
+		return notice(failed.NextAttemptAt)
 	case EventCheckPending:
 		var recorded struct {
 			Deadline time.Time `json:"deadline"`
@@ -153,6 +165,11 @@ func EventDeadlineNotice(workspace, kind string, payload json.RawMessage, at tim
 	var fields deadlineFields
 	if err := json.Unmarshal(payload, &fields); err != nil {
 		return changes.Notice{}, false
+	}
+	if kind == "work_order.recovered" && fields.Automatic {
+		// A mechanical recovery records when the clock could act again if the
+		// order stopped at once. The order runs now and has no such deadline.
+		fields.NextAutomaticRecoveryAt = nil
 	}
 	var earliest time.Time
 	// queue_deadline is inert compatibility data and raises no notice

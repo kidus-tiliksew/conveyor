@@ -4,6 +4,7 @@ import (
 	"context"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/redact"
+	"slices"
 	"time"
 )
 
@@ -14,6 +15,25 @@ type workspaceAppRecord struct {
 	// (component-identity-membership, The webhook secret).
 	webhook      *gitHubAppKeyRecord
 	webhookSetAt time.Time
+	// pendingInstallationID names the installation that the account and events
+	// in status belong to while setup has not recorded one.
+	pendingInstallationID int64
+}
+
+// visible is the status every read returns. It hides values held for an
+// installation that setup has not recorded, and it shares no memory with the
+// stored record.
+func (r workspaceAppRecord) visible() core.WorkspaceGitHubAppStatus {
+	status := r.status
+	if r.pendingInstallationID != 0 {
+		status.InstallationAccount, status.InstallationEvents = "", nil
+	}
+	status.InstallationEvents = slices.Clone(status.InstallationEvents)
+	if status.InstallationRecordedAt != nil {
+		at := *status.InstallationRecordedAt
+		status.InstallationRecordedAt = &at
+	}
+	return status
 }
 
 func (m *volatileMemory) StoreWorkspaceGitHubApp(ctx context.Context, id string, app core.WorkspaceGitHubAppCredential) (core.WorkspaceGitHubAppStatus, error) {
@@ -71,19 +91,45 @@ func (m *volatileMemory) RecordWorkspaceGitHubAppInstallation(ctx context.Contex
 	if r.status.AppID != appID {
 		return core.WorkspaceGitHubAppStatus{}, ErrGitHubAppChanged
 	}
-	if installationID <= 0 || account == "" {
+	if installationID <= 0 {
 		return core.WorkspaceGitHubAppStatus{}, ErrNotFound
 	}
 	now := time.Now().UTC()
-	r.status.InstallationID = installationID
-	r.status.InstallationAccount = account
+	next := GitHubInstallationRecord{InstallationID: r.status.InstallationID, PendingID: r.pendingInstallationID, Account: r.status.InstallationAccount, Events: r.status.InstallationEvents}.AfterSetup(installationID, account)
+	r.status.InstallationID = next.InstallationID
+	r.status.InstallationAccount = next.Account
+	r.status.InstallationEvents = next.Events
 	r.status.InstallationRecordedAt = &now
+	r.pendingInstallationID = next.PendingID
 	m.workspaceGitHubApps[id] = r
 	m.workspaceEventLocked(ctx, id, core.Event{Kind: "workspace.github_app_installation_recorded", Payload: core.JSONPayload(WorkspaceGitHubAppEvent(r.status))})
-	result := r.status
-	at := *result.InstallationRecordedAt
-	result.InstallationRecordedAt = &at
-	return result, nil
+	return r.visible(), nil
+}
+
+func (m *volatileMemory) RecordGitHubInstallationFacts(ctx context.Context, id string, facts core.GitHubInstallationFacts) error {
+	if err := CheckGitHubInstallationFacts(ctx, id, facts); err != nil {
+		return err
+	}
+	m.lock()
+	defer m.unlock()
+	r, ok := m.workspaceGitHubApps[id]
+	if !ok || r.status.AppID != facts.AppID || !r.status.ConnectedAt.Equal(facts.ConnectedAt) {
+		return nil
+	}
+	switch {
+	case r.status.InstallationID == facts.InstallationID:
+		if facts.Account != "" {
+			r.status.InstallationAccount = facts.Account
+		}
+	case r.status.InstallationID == 0 && facts.BeforeSetup:
+		r.pendingInstallationID = facts.InstallationID
+		r.status.InstallationAccount = facts.Account
+	default:
+		return nil
+	}
+	r.status.InstallationEvents = slices.Clone(facts.Events)
+	m.workspaceGitHubApps[id] = r
+	return nil
 }
 func (m *volatileMemory) GetWorkspaceGitHubAppStatus(_ context.Context, id string) (core.WorkspaceGitHubAppStatus, error) {
 	m.mu.RLock()
@@ -91,13 +137,7 @@ func (m *volatileMemory) GetWorkspaceGitHubAppStatus(_ context.Context, id strin
 	if _, ok := m.workspaces[id]; !ok {
 		return core.WorkspaceGitHubAppStatus{}, ErrNotFound
 	}
-	r := m.workspaceGitHubApps[id]
-	result := r.status
-	if result.InstallationRecordedAt != nil {
-		at := *result.InstallationRecordedAt
-		result.InstallationRecordedAt = &at
-	}
-	return result, nil
+	return m.workspaceGitHubApps[id].visible(), nil
 }
 func (m *volatileMemory) GetWorkspaceGitHubAppForUse(ctx context.Context, id string) (core.WorkspaceGitHubAppCredential, error) {
 	if err := CheckSecretReaderWorkspace(ctx, id, ErrNotFound); err != nil {
@@ -114,12 +154,7 @@ func (m *volatileMemory) GetWorkspaceGitHubAppForUse(ctx context.Context, id str
 		return core.WorkspaceGitHubAppCredential{}, err
 	}
 	redact.RegisterSecret(pem, time.Time{})
-	status := r.status
-	if status.InstallationRecordedAt != nil {
-		at := *status.InstallationRecordedAt
-		status.InstallationRecordedAt = &at
-	}
-	return core.WorkspaceGitHubAppCredential{WorkspaceGitHubAppStatus: status, PrivateKey: pem}, nil
+	return core.WorkspaceGitHubAppCredential{WorkspaceGitHubAppStatus: r.visible(), PrivateKey: pem}, nil
 }
 func (m *volatileMemory) DeleteWorkspaceGitHubApp(ctx context.Context, id string) error {
 	if _, err := RequireActor(ctx); err != nil {
@@ -135,7 +170,7 @@ func (m *volatileMemory) DeleteWorkspaceGitHubApp(ctx context.Context, id string
 		return nil
 	}
 	delete(m.workspaceGitHubApps, id)
-	m.workspaceEventLocked(ctx, id, core.Event{Kind: "workspace.github_app_disconnected", Payload: core.JSONPayload(WorkspaceGitHubAppEvent(r.status))})
+	m.workspaceEventLocked(ctx, id, core.Event{Kind: "workspace.github_app_disconnected", Payload: core.JSONPayload(WorkspaceGitHubAppEvent(r.visible()))})
 	redact.BumpGitHubAppKeyGeneration()
 	return nil
 }

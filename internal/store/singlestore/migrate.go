@@ -362,6 +362,11 @@ func (s *Store) migrateFiles(ctx context.Context, files []migration) error {
 				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)
 			}
 		}
+		if file.version == githubInstallationEventsMigrationVersion {
+			if err := s.addNullableColumns(ctx, githubInstallationEventsColumns...); err != nil {
+				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)
+			}
+		}
 		if file.version == failedPolishReviewMigrationVersion {
 			if err := s.addNullableColumns(ctx, failedPolishReviewColumns...); err != nil {
 				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)

@@ -28,6 +28,10 @@ type Vars struct {
 	// failure text of an order at one of the two recovery stops.
 	Recoveries  int
 	LastFailure string
+	// DeliveryError and DeliveryRounds are the fixed error text and the
+	// automatic rounds of a stopped verification summary.
+	DeliveryError  string
+	DeliveryRounds int
 	// RetryScheduled reports a retry time still ahead. The time itself is the
 	// statement's deadline, never part of a sentence (component-next-action
 	// invariants 14, 18).
@@ -284,6 +288,24 @@ func init() {
 		return "Rerun " + v.Checks + " on GitHub, merge the approved head anyway, request changes, or close?"
 	}
 	catalogueTable[catalogueKey{KindCheckHold, "", "", "", ""}] = failedHold
+	stoppedDelivery := catalogueTable[catalogueKey{KindForgeFailure, "", "", "", ""}]
+	stoppedDelivery.Label = "Verification summary stopped"
+	stoppedDelivery.Summary = func(v Vars) string {
+		summary := "The verification summary did not reach the pull request."
+		if v.DeliveryError != "" {
+			summary += " " + v.DeliveryError
+		}
+		if v.DeliveryRounds == 1 {
+			return summary + " Conveyor started 1 extra round, and it failed too."
+		}
+		return summary + " Conveyor started no extra round."
+	}
+	stoppedDelivery.Question = text("Retry the failed verification summaries?")
+	stoppedDelivery.IfIgnored = text("The summary stays off the pull request until a person retries it or new evidence replaces it. Nothing else waits for it.")
+	// Only its own retry answers a stopped summary. A review round changes
+	// nothing about it.
+	stoppedDelivery.Choices = deliveryRetryChoices()
+	catalogueTable[catalogueKey{KindForgeFailure, "", "", "", StoppedDelivery}] = stoppedDelivery
 	refused := failedHold
 	refused.Label = "Grant Checks read"
 	refused.Summary = text("GitHub refused the check-status read, so Conveyor cannot tell whether the approved head may merge.")

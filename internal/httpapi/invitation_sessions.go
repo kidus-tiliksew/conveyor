@@ -25,7 +25,12 @@ func (s *Server) redeemSignInLink(w http.ResponseWriter, r *http.Request) {
 	var request struct {
 		Token string `json:"token"`
 	}
-	decoder := json.NewDecoder(r.Body)
+	reader, err := boundedJSONReader(w, r, accountRouteBodyLimit)
+	if err != nil {
+		writeBodyTooLarge(w)
+		return
+	}
+	decoder := json.NewDecoder(reader)
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&request); err != nil || strings.TrimSpace(request.Token) == "" {
 		writeValidationError(w, "token", errors.New("token is required"))

@@ -347,6 +347,7 @@ func (s *Store) ReleaseWorkerClaimCommand(ctx context.Context, taskLease taskops
 		lastFailureAt = now
 	}
 	attemptID := current.AttemptID
+	release.Checkpoint = store.ReleasedCheckpoint(release.Checkpoint)
 	order, err := scanWorkOrder(tx.QueryRow(ctx, `UPDATE work_orders SET state='queued',claimant_id='',session_id='',attempt_id='',last_attempt_id=$1,client_token_hash='',agent='',model='',worker_id='',lease_expires_at=NULL,model_enforcement='',execution_started_at=NULL,execution_deadline=NULL,`+clearExecutionPinsSQL+`,last_attempt_outcome=$2,last_failure_category=$3,last_failure_message=$4,last_failure_detail=$5,last_failure_exit_status=$6,last_failure_at=$7,automatic_retry_count=$8,next_retry_at=$9,retry_suppressed=$10,retry_suppression_reason=$11,queue_entered_at=$12,queue_deadline=$13,operator_direction='',checkpoint=$14,updated_at=$12 WHERE workspace_id=$15 AND id=$16 AND worker_id=$17 AND claimant_id=$18 AND session_id=$19 AND state='claimed' RETURNING `+workOrderColumns,
 		attemptID, release.Outcome, lastFailureCategory, lastFailureMessage, lastFailureDetail, lastFailureExitStatus, nullableTimeValue(lastFailureAt), retryCount, nullableTimeValue(nextRetry), suppressed, suppressionReason, now, now.Add(queueTimeout), checkpointJSON(release.Checkpoint), workspace(ctx), workOrderID, claim.WorkerID, claim.ClaimantID, release.SessionID))
 	if errors.Is(err, pgx.ErrNoRows) {

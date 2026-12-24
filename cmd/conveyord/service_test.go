@@ -632,6 +632,70 @@ func TestConveyordStartupLogDropsValidatorRefusedValue(t *testing.T) {
 	}
 }
 
+// The real server process checks the risk policy of its deployment file while it
+// loads the file, before it reads the API token and so before it can open a
+// database. Without a token, a file with a valid policy, no policy, or a policy
+// without a mode stops at the token, and a file with an invalid policy stops at
+// the load.
+func TestConveyordRiskModeBeforeToken(t *testing.T) {
+	const childEnv = "CONVEYOR_TEST_RISK_MODE_CONFIG"
+	if path := os.Getenv(childEnv); path != "" {
+		flag.CommandLine = flag.NewFlagSet("conveyord", flag.ExitOnError)
+		os.Args = []string{"conveyord", "-config", path, "-addr", "127.0.0.1:0"}
+		main()
+		t.Fatal("conveyord started without a token")
+	}
+	const tokenRefusal = "CONVEYOR_API_TOKEN is required"
+	const modeRefusal = "risk_policy.mode must be off, record, or enforce"
+	const custom = "{low: {agent_reviews: 2, human_approvals: 0}, medium: {agent_reviews: 3, human_approvals: 1}, high: {agent_reviews: 4, human_approvals: 2}}"
+	for _, tc := range []struct{ name, policy, refusal string }{
+		{"no key", "", ""},
+		{"null policy", "risk_policy: null\n", ""},
+		{"empty object", "risk_policy: {}\n", ""},
+		{"tiers only", "risk_policy: {tiers: " + custom + "}\n", ""},
+		{"empty mode", "risk_policy: {mode: \"\"}\n", ""},
+		{"null mode", "risk_policy: {mode: null}\n", ""},
+		{"record", "risk_policy: {mode: record}\n", ""},
+		{"enforce", "risk_policy: {mode: enforce, tiers: " + custom + "}\n", ""},
+		{"off", "risk_policy: {mode: \"off\"}\n", ""},
+		{"invalid mode", "risk_policy: {mode: strict}\n", modeRefusal},
+		{"unknown key", "risk_policy: {mode: record, trusted: true}\n", "field trusted not found"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			configPath := filepath.Join(dir, "conveyor.yaml")
+			envPath := filepath.Join(dir, "empty.env")
+			writeOwnerFile(t, configPath, "workspace: demo\ndatabase: {backend: memory}\nexecution_settings: {control_plane: {triage: {model: fixture-model}}}\n"+tc.policy)
+			writeOwnerFile(t, envPath, "")
+			command := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestConveyordRiskModeBeforeToken$")
+			for _, item := range os.Environ() {
+				if !strings.HasPrefix(item, "CONVEYOR_") {
+					command.Env = append(command.Env, item)
+				}
+			}
+			command.Env = append(command.Env, childEnv+"="+configPath, "CONVEYOR_ENV_FILE="+envPath)
+			output, err := command.CombinedOutput()
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) || exitErr.ExitCode() == 0 {
+				t.Fatalf("conveyord exit status is not a refusal: %v", err)
+			}
+			startupLog := string(output)
+			if tc.refusal == "" {
+				if !strings.Contains(startupLog, tokenRefusal) || strings.Contains(startupLog, "load config: ") {
+					t.Fatalf("an accepted file did not reach the token check: %s", startupLog)
+				}
+				return
+			}
+			if !strings.Contains(startupLog, "load config: parse "+configPath+": ") || !strings.Contains(startupLog, tc.refusal) || strings.Contains(startupLog, tokenRefusal) {
+				t.Fatalf("startup log lacks the file and %q, or passed the load: %s", tc.refusal, startupLog)
+			}
+			if strings.Contains(startupLog, "strict") {
+				t.Fatal("startup log repeats the supplied mode")
+			}
+		})
+	}
+}
+
 // A tagged or aliased value takes yaml.v3's plain errors instead of its type
 // errors, and the startup log still holds no value. The control is the same file
 // with a well-formed tagged value, which gets past the decoder.

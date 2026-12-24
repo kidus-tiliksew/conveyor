@@ -87,7 +87,14 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var request rpcRequest
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<20))
+	// An oversized request is refused as an HTTP request. Its request ID was
+	// never read, so no JSON-RPC answer could name it.
+	reader, err := boundedJSONReader(w, r, 8<<20)
+	if err != nil {
+		writeBodyTooLarge(w)
+		return
+	}
+	decoder := json.NewDecoder(reader)
 	if err := decoder.Decode(&request); err != nil {
 		writeRPC(w, rpcResponse{JSONRPC: "2.0", Error: &rpcError{Code: -32700, Message: "parse error"}})
 		return

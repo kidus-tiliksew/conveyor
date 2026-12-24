@@ -19,6 +19,9 @@ var factoryActKinds = map[string]bool{
 	"review.refresh_round_created":  true,
 	"review.seat_recovered":         true,
 	"merge.confirmed":               true,
+	// An automatic round of a verification summary. A person's retry has the
+	// same kind and a person as its actor, so it is no act of the factory.
+	VerificationDeliveryRetryEvent: true,
 	// A start-up check's repair (feature-operator-next-action NA-5;
 	// req-quiet-idle-runtime AC-4.2).
 	DriftRepairedEvent: true,

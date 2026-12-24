@@ -18,6 +18,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/dispatch"
 	"github.com/kidus-tiliksew/conveyor/internal/inprocess"
 	"github.com/kidus-tiliksew/conveyor/internal/pack"
+	"github.com/kidus-tiliksew/conveyor/internal/riskpolicy"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
 
@@ -349,6 +350,69 @@ func TestCreateWorkspaceValidatesAndUsesDefaults(t *testing.T) {
 		t.Fatalf("created=%+v queue=%q", control.created, queued)
 	}
 	createWorkspaceAcceptsPolicyOnlyDocuments(t)
+}
+
+// A new workspace takes the deployment's risk policy, resolved to its mode and
+// its full table, before the queues and the store see it. A policy in the
+// request is refused as an unknown field of the document, and the same server
+// then creates the workspace under the same ID.
+func TestCreateWorkspaceRiskModePresence(t *testing.T) {
+	const custom = "{low: {agent_reviews: 2, human_approvals: 0}, medium: {agent_reviews: 3, human_approvals: 1}, high: {agent_reviews: 4, human_approvals: 2}}"
+	record := func(tiers riskpolicy.Table) *riskpolicy.Settings {
+		return riskpolicy.SettingsFor(riskpolicy.Policy{Mode: riskpolicy.ModeRecord, Tiers: tiers})
+	}
+	for _, tc := range []struct {
+		name, policy string
+		want         *riskpolicy.Settings
+	}{
+		{"no key", "", nil},
+		{"null policy", "risk_policy: null\n", nil},
+		{"empty object", "risk_policy: {}\n", record(riskpolicy.DefaultTable())},
+		{"tiers only", "risk_policy: {tiers: " + custom + "}\n", record(riskpolicy.Table{
+			Low: riskpolicy.Requirement{AgentReviews: 2}, Medium: riskpolicy.Requirement{AgentReviews: 3, HumanApprovals: 1}, High: riskpolicy.Requirement{AgentReviews: 4, HumanApprovals: 2},
+		})},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			deployment, err := config.ParseDeployment([]byte("workspace: demo\ndatabase: {backend: memory}\nexecution_settings: {control_plane: {triage: {model: fixture-model}}}\nrepos: [{name: repo, url: \"https://example.test/repo\", base: main}]\n"+tc.policy), "deployment.yaml", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			control := &fakeWorkspaceControl{}
+			var queued []*config.Config
+			srv := NewServer(store.NewMemory())
+			srv.Workspaces, srv.Deployment, srv.BearerToken = control, deployment, "token"
+			srv.Memberships = localOperatorInstanceAdmin()
+			srv.EnsureWorkspaceQueues = func(_ string, candidate *config.Config) error {
+				queued = append(queued, candidate)
+				return nil
+			}
+			create := func(body string) *httptest.ResponseRecorder {
+				request := httptest.NewRequest(http.MethodPost, "/v1/workspaces", strings.NewReader(body))
+				request.Header.Set("Authorization", "Bearer token")
+				response := httptest.NewRecorder()
+				srv.Handler().ServeHTTP(response, request)
+				return response
+			}
+			for _, literal := range []string{`{}`, `null`, `{"mode":"record"}`, `{"mode":"strict"}`} {
+				refused := create(`{"id":"engineering","name":"Engineering","document":{"risk_policy":` + literal + `}}`)
+				if refused.Code != http.StatusUnprocessableEntity || !strings.Contains(refused.Body.String(), `"field":"document"`) {
+					t.Fatalf("literal %s status=%d body=%s, want 422 naming document", literal, refused.Code, refused.Body)
+				}
+				if len(queued) != 0 || control.created != nil || len(control.items) != 0 {
+					t.Fatalf("literal %s had side effects: queued=%d created=%t", literal, len(queued), control.created != nil)
+				}
+			}
+			created := create(`{"id":"engineering","name":"Engineering"}`)
+			if created.Code != http.StatusCreated || len(queued) != 1 || control.created == nil || len(control.items) != 1 {
+				t.Fatalf("create status=%d queued=%d body=%s", created.Code, len(queued), created.Body)
+			}
+			for label, candidate := range map[string]*config.Config{"queued": queued[0], "created": control.created} {
+				if !reflect.DeepEqual(candidate.RiskPolicy, tc.want) {
+					t.Fatalf("%s workspace holds risk policy %+v, want %+v", label, candidate.RiskPolicy, tc.want)
+				}
+			}
+		})
+	}
 }
 
 func TestCreateWorkspaceDoesNotPersistWhenQueueRegistrationFails(t *testing.T) {

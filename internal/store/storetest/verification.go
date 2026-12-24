@@ -655,6 +655,9 @@ func runVerificationPublicationDelivery(t *testing.T, x Fixture) {
 				next.NextAttemptAt = &past
 				return save("fail", next)
 			}))
+			// The planning job ends, as it does after a failed round, so the due
+			// retry can add the round's own job.
+			(deliveryCase{x: x, v: v, args: args, stream: logqueue.StreamFor(args.Kind(), args.UniqueKey())}).settle(t)
 			requireOK(t, retryVerificationDeliveryBusy(v.ctx, x.Backend.ReconcileVerificationDeliveries))
 			read()
 			if current.State != "pending" || current.Attempts != 1 || current.CycleAttempts != 0 {
@@ -736,7 +739,7 @@ func runVerificationPublicationLegacyAndRace(t *testing.T, x Fixture) {
 			t.Fatal("adapter rewrote legacy queue history")
 		}
 		args := queue.VerificationPublicationArgs{WorkspaceID: x.Workspace, Repository: "fixture/publication", PullRequestNumber: 4301}
-		locked := make(chan struct{})
+		called := make(chan struct{})
 		release := make(chan struct{})
 		done := make(chan error, 1)
 		go func() {
@@ -744,11 +747,9 @@ func runVerificationPublicationLegacyAndRace(t *testing.T, x Fixture) {
 				if err := save("attempt", *d); err != nil {
 					return err
 				}
-				close(locked)
+				// GitHub answers only after the newer evidence committed.
+				close(called)
 				<-release
-				if err := save("check", *d); err != nil {
-					return err
-				}
 				next := *d
 				next.ObservedHead = d.TargetHead
 				next.ObservedDigest = d.TargetDigest
@@ -756,27 +757,18 @@ func runVerificationPublicationLegacyAndRace(t *testing.T, x Fixture) {
 			})
 		}()
 		select {
-		case <-locked:
+		case <-called:
 		case err := <-done:
-			t.Fatalf("worker failed before lock: %v", err)
+			t.Fatalf("worker failed before its call: %v", err)
 		case <-time.After(5 * time.Second):
-			t.Fatal("worker did not acquire lock")
+			t.Fatal("worker did not reach its call")
 		}
 		newer := v.envelope("race-new-evidence", "race-new-evidence", "newer payload")
-		evidenceDone := make(chan error, 1)
-		go func() {
-			_, err := x.Backend.ApplyVerification(v.ctx, v.command(store.VerificationCommand{Kind: store.VerificationWriteEvidence, Key: newer.SubmissionKey, Evidence: []json.RawMessage{verificationBytes(newer)}}))
-			evidenceDone <- err
-		}()
-		select {
-		case err := <-evidenceDone:
-			close(release)
-			t.Fatalf("evidence crossed held delivery lock: %v", err)
-		case <-time.After(50 * time.Millisecond):
-		}
+		v.apply(t, store.VerificationCommand{Kind: store.VerificationWriteEvidence, Key: newer.SubmissionKey, Evidence: []json.RawMessage{verificationBytes(newer)}})
 		close(release)
-		requireOK(t, <-done)
-		requireOK(t, <-evidenceDone)
+		if err := <-done; !errors.Is(err, store.ErrVerificationConflict) {
+			t.Fatalf("the replaced delivery's save returned %v, want a conflict", err)
+		}
 		var latest core.VerificationDelivery
 		requireOK(t, x.Backend.RunVerificationDelivery(v.ctx, args, func(d *core.VerificationDelivery, _ func(string, core.VerificationDelivery) error) error {
 			latest = *d

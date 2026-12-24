@@ -141,9 +141,7 @@ export function WorkspaceGitHubAppCard() {
           <>
             <div>
               <p className="text-sm font-medium">{current.app_slug}</p>
-              <p className="text-sm text-muted">
-                {current.installation_account ? `Installed on ${current.installation_account}` : 'Not installed yet.'}
-              </p>
+              <p className="text-sm text-muted">{installationText(current) ?? 'Not installed yet.'}</p>
             </div>
             <ul className="space-y-2" aria-label="Repository coverage">
               {current.repositories.map((repository) => (
@@ -231,6 +229,14 @@ export function WorkspaceGitHubAppCard() {
   )
 }
 
+// GitHub can leave an installation without an account name. The read serves
+// `deployment_reports` for every installation, so its presence tells such an
+// installation from an App that is not installed.
+function installationText(status: WorkspaceGitHubAppStatus) {
+  if (status.installation_account) return `Installed on ${status.installation_account}`
+  return status.deployment_reports ? 'Installed. Account name not available.' : undefined
+}
+
 // The connection facts of the closed row (req-delivery-and-forge AC-1.5;
 // req-quiet-idle-runtime AC-3.6).
 function GitHubAppSummary({ status }: { status: WorkspaceGitHubAppStatus }) {
@@ -241,7 +247,7 @@ function GitHubAppSummary({ status }: { status: WorkspaceGitHubAppStatus }) {
       <SummaryLine>
         <span className="text-foreground">{status.app_slug}</span>
         {' · '}
-        {status.installation_account ? `Installed on ${status.installation_account}` : 'Not installed yet'}
+        {installationText(status) ?? 'Not installed yet'}
       </SummaryLine>
       {status.repositories.length === 0 && <SummaryLine>No repositories registered.</SummaryLine>}
       {status.repositories.map((repository) => (
@@ -268,7 +274,10 @@ function GitHubAppSummary({ status }: { status: WorkspaceGitHubAppStatus }) {
 // served `deployment_reports` (component-production-feedback invariant 12;
 // DEC-149(5)). The read omits the field when the App has no installation, and
 // then this line does not render.
-const deploymentReportsMissing: Record<Exclude<DeploymentReportsState, 'on'>, { missing: string; add: string }> = {
+const deploymentReportsMissing: Record<
+  Exclude<DeploymentReportsState, 'on' | 'event_unknown'>,
+  { missing: string; add: string }
+> = {
   missing_permission: {
     missing: 'The App does not have read access to Deployments.',
     add: 'The App owner must give the App read access to Deployments on GitHub.',
@@ -291,7 +300,15 @@ function DeploymentReports({ state }: { state: DeploymentReportsState }) {
         deployment reports to Conveyor.
       </p>
     )
-  const text = deploymentReportsMissing[state as Exclude<DeploymentReportsState, 'on'>]
+  // Nothing is known to be missing, so this state gives no repair advice.
+  if (state === 'event_unknown')
+    return (
+      <p className="text-sm" data-deployment-reports={state}>
+        <span className="font-medium">Deployment reports:</span> not confirmed. The App has read access to Deployments.
+        Conveyor has not yet seen which events this installation sends.
+      </p>
+    )
+  const text = deploymentReportsMissing[state]
   if (!text) return null
   return (
     <div

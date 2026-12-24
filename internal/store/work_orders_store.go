@@ -536,6 +536,7 @@ func (m *memory) ReleaseWorkerClaimCommand(ctx context.Context, taskLease taskop
 	order.LastAttemptID = attemptID
 	clearActiveAttempt(&order)
 	order.OperatorDirection = ""
+	release.Checkpoint = ReleasedCheckpoint(release.Checkpoint)
 	order.Checkpoint = release.Checkpoint
 	order.State = next
 	previousOutcome := order.LastAttemptOutcome
@@ -1718,6 +1719,9 @@ func (m *memory) RecoverInterruptedReviewRoundCommand(ctx context.Context, lease
 	for _, eligible := range recovery.EligibleOrders {
 		order := m.workOrders[eligible.ID]
 		priorOutcome := order.LastAttemptOutcome
+		if !request.Automatic {
+			order.Checkpoint = AnswerCheckpoint(ctx, order.Checkpoint, now)
+		}
 		order.LastAttemptOutcome = ""
 		order.RetrySuppressed = false
 		order.RetrySuppressionReason = ""

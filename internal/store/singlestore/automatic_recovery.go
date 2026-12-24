@@ -38,7 +38,8 @@ func readClockPolicyTx(ctx context.Context, tx *sql.Tx) (config.RecoveryPolicy, 
 }
 
 // automaticRecoveryElapsedSQL selects the orders of a queued or running task
-// that the shared decision may act on. A plain release mirrors
+// that the shared decision may act on. A stop holds its order until both parts
+// of a person's answer are stored. A plain release mirrors
 // store.PlainReleaseStop, and the anti-join on the task's own event shard
 // leaves out an implement attempt that a plan revision request released
 // (req-bounded-automatic-recovery AC-1.1, AC-2.4; DEC-185(1)). The per-task
@@ -46,7 +47,7 @@ func readClockPolicyTx(ctx context.Context, tx *sql.Tx) (config.RecoveryPolicy, 
 const automaticRecoveryElapsedSQL = ` OR (
 			EXISTS (SELECT 1 FROM tasks t WHERE t.workspace_id=work_orders.workspace_id AND t.id=work_orders.task_id AND t.state IN ('queued','running'))
 			AND (retry_suppression_reason='' OR retry_suppression_reason='attempt retries exhausted')
-			AND JSON_LENGTH(checkpoint)=0
+			AND (JSON_LENGTH(checkpoint)=0 OR (COALESCE(JSON_EXTRACT_STRING(checkpoint,'answer','actor_id'),'')<>'' AND COALESCE(JSON_EXTRACT_STRING(checkpoint,'answer','at'),'')<>''))
 			AND (
 				state='timed_out'
 				OR (state='queued' AND last_attempt_outcome='expired')
@@ -78,7 +79,7 @@ const planGateRiskElapsedSQL = `SELECT DISTINCT w.task_id FROM work_orders w
 			AND EXISTS (SELECT 1 FROM task_specs s WHERE s.workspace_id=r.workspace_id AND s.task_id=r.task_id AND s.version=r.plan_version)
 			AND NOT EXISTS (SELECT 1 FROM task_specs later WHERE later.workspace_id=r.workspace_id AND later.task_id=r.task_id AND later.version>r.plan_version)
 			AND (w.retry_suppression_reason='' OR w.retry_suppression_reason='attempt retries exhausted')
-			AND JSON_LENGTH(w.checkpoint)=0
+			AND (JSON_LENGTH(w.checkpoint)=0 OR (COALESCE(JSON_EXTRACT_STRING(w.checkpoint,'answer','actor_id'),'')<>'' AND COALESCE(JSON_EXTRACT_STRING(w.checkpoint,'answer','at'),'')<>''))
 			AND (
 				w.state='timed_out'
 				OR (w.state='queued' AND w.last_attempt_outcome='expired')
@@ -155,6 +156,9 @@ const (
 	clockOrderReadTransitions clockOrderRead = iota
 	// clockOrderReadRecovery is the read behind the automatic recovery decision.
 	clockOrderReadRecovery
+	// clockOrderReadOperator is the read behind a person's recovery or
+	// redispatch of an order, or an in-place recovery of a review round.
+	clockOrderReadOperator
 )
 
 // clockOrderReadObserver is a test-only hook; production callers leave it
@@ -183,7 +187,8 @@ func noteClockOrderRead(ctx context.Context, point clockOrderRead) {
 // one. Tests shorten it.
 var clockOrderLockWait = 10 * time.Second
 
-// lockClockOrderRowsTx locks the task's order rows before the clock reads them.
+// lockClockOrderRowsTx locks the task's order rows before the clock, or a
+// recovery that can answer a stop, reads them.
 // Holding the task-operation lock doesn't prove the previous holder's order
 // write is visible, because its commit spans partitions and can release the
 // lock row first (component-persistence invariant 8). A tick that read the rows
@@ -215,6 +220,19 @@ func lockClockOrderRowsTx(ctx context.Context, tx *sql.Tx, taskID string) error 
 		return fmt.Errorf("%w: order rows of task %s stayed locked", store.ErrRetryable, taskID)
 	}
 	return err
+}
+
+// recoveryOrderTx reads the order that a recovery or redispatch decides on. It
+// locks the task's order rows first. Without that lock, the next recovery can
+// still read the stop that the previous one answered, and write its own person
+// and time over the first answer.
+func recoveryOrderTx(ctx context.Context, tx *sql.Tx, taskID, id string) (core.WorkOrder, error) {
+	if err := lockClockOrderRowsTx(ctx, tx, taskID); err != nil {
+		return core.WorkOrder{}, err
+	}
+	o, err := getOrderRow(ctx, tx, id)
+	noteClockOrderRead(ctx, clockOrderReadOperator)
+	return o, err
 }
 
 func (s *Store) applyAutomaticRecoveryTx(ctx context.Context, tx *sql.Tx, taskID string, now time.Time) (int, error) {
@@ -370,7 +388,7 @@ func (s *Store) actAutomaticRecoveryTx(ctx context.Context, tx *sql.Tx, order co
 	if err := taskEvent(eventCtx, tx, core.Event{TaskID: order.TaskID, JobID: order.JobID, Kind: kind, Payload: core.JSONPayload(map[string]any{
 		"work_order_id": order.ID, "prior_state": prior, "new_state": order.State, "command": command,
 		"reason": core.AutomaticRecoveryReason, "request_id": requestID, "automatic": true, "recovery_number": count,
-		"window_started_at": window, "next_automatic_recovery_at": nil,
+		"window_started_at": window, "next_automatic_recovery_at": store.NextAutomaticRecoveryRecord(policy, count, now),
 	}), At: now}); err != nil {
 		return core.WorkOrder{}, err
 	}

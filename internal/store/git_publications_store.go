@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -22,6 +24,18 @@ type ForgeFailure struct {
 	Surface                 string    `json:"surface"`
 	At                      time.Time `json:"at"`
 	AutomaticRetryExhausted bool      `json:"automatic_retry_exhausted"`
+	// VerificationDelivery is set when the failure is a verification summary
+	// that Conveyor stopped retrying. Category is then its error class and
+	// Detail the class's fixed text.
+	VerificationDelivery *StoppedVerificationDelivery `json:"verification_delivery,omitempty"`
+}
+
+// StoppedVerificationDelivery names the pull request and the summary generation
+// that stopped, and the automatic rounds the delivery had before it stopped.
+type StoppedVerificationDelivery struct {
+	PRKey           string `json:"pr_key"`
+	Generation      int    `json:"generation"`
+	AutomaticRounds int    `json:"automatic_rounds"`
 }
 
 // ForgeFailureEventKinds lists every event kind LatestForgeFailure reads. A
@@ -35,6 +49,8 @@ var ForgeFailureEventKinds = []string{
 	"merge.failed", "merge.confirmed", "merge.reconciled",
 	"merge.blocked", "merge.conflict_cleared", "merge.conflict_fix_dispatched",
 	"merge.conflict_recovery_blocked", "merge.conflict_dispatch_exhausted",
+	VerificationDeliveryPlannedEvent, VerificationDeliveryFailedEvent,
+	VerificationDeliveryRetryEvent, VerificationDeliveryPublishedEvent,
 	"work_order.updated",
 }
 
@@ -76,6 +92,11 @@ func implementationSubmission(event core.Event) (string, string, bool) {
 // pull request do not answer it, and a later merge failure is the operator's
 // again (req-operator-next-action AC-1.1; DEC-117(3); component-next-action;
 // component-submission-merge).
+//
+// A stopped verification summary comes before every other failure, because only
+// its own retry answers it and that retry is offered only while it is the
+// failure stated. The others stay open behind it. Each pull request's stop ends
+// with a retry, a publication or a newer summary of that pull request alone.
 func LatestForgeFailure(events []core.Event) *ForgeFailure {
 	var issue *ForgeFailure
 	issueAutomatic := false
@@ -88,6 +109,8 @@ func LatestForgeFailure(events []core.Event) *ForgeFailure {
 	submittedHead := ""
 	submittedOrders := make(map[string]bool)
 	var conflict *ForgeFailure
+	stops := make(map[string]*ForgeFailure)
+	generations := make(map[string]int)
 	for _, event := range events {
 		var payload struct {
 			ReviewWorkOrderID  string `json:"review_work_order_id"`
@@ -142,6 +165,26 @@ func LatestForgeFailure(events []core.Event) *ForgeFailure {
 					mergeHead = submittedHead
 				}
 			}
+		case VerificationDeliveryPlannedEvent, VerificationDeliveryFailedEvent, VerificationDeliveryRetryEvent, VerificationDeliveryPublishedEvent:
+			// Its own fields, so a value of another kind can never fail the
+			// decode of these.
+			var delivery struct {
+				PRKey           string `json:"pr_key"`
+				Generation      int    `json:"generation"`
+				ErrorClass      string `json:"error_class"`
+				AutomaticRounds int    `json:"automatic_rounds"`
+				NextAttemptAt   string `json:"next_attempt_at"`
+			}
+			if json.Unmarshal(event.Payload, &delivery) != nil || delivery.PRKey == "" || delivery.Generation < generations[delivery.PRKey] {
+				continue
+			}
+			generations[delivery.PRKey] = delivery.Generation
+			delete(stops, delivery.PRKey)
+			if event.Kind == VerificationDeliveryFailedEvent && delivery.NextAttemptAt == "" {
+				message, _ := verificationDeliveryErrorMessage(delivery.ErrorClass)
+				stops[delivery.PRKey] = &ForgeFailure{Category: delivery.ErrorClass, Detail: message, Surface: "Verification summary", At: event.At, AutomaticRetryExhausted: delivery.AutomaticRounds > 0,
+					VerificationDelivery: &StoppedVerificationDelivery{PRKey: delivery.PRKey, Generation: delivery.Generation, AutomaticRounds: delivery.AutomaticRounds}}
+			}
 		case "merge.confirmed", "merge.reconciled":
 			merge, mergeHead = nil, ""
 		case "merge.conflict_fix_dispatched":
@@ -181,6 +224,12 @@ func LatestForgeFailure(events []core.Event) *ForgeFailure {
 			copy := *candidate
 			latest = &copy
 		}
+	}
+	for _, key := range slices.Sorted(maps.Keys(stops)) {
+		consider(stops[key])
+	}
+	if latest != nil {
+		return latest
 	}
 	consider(issue)
 	for _, review := range reviews {

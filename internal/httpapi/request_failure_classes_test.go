@@ -531,6 +531,7 @@ func TestTaskRoutesBoundBodies(t *testing.T) {
 		{name: "rebuildLineage", method: http.MethodPost, path: "/v1/lineage/rebuild", limit: taskRouteBodyLimit},
 		{name: "retryReviewRound", method: http.MethodPost, path: "/v1/tasks/failure-task/review-round/retry", limit: taskRouteBodyLimit},
 		{name: "recoverInterruptedReviewRound", method: http.MethodPost, path: "/v1/tasks/failure-task/review-round/recover", limit: taskRouteBodyLimit},
+		{name: "retryVerificationDeliveries", method: http.MethodPost, path: "/v1/tasks/failure-task/verification/deliveries/retry", limit: taskRouteBodyLimit},
 		{name: "reportWorkOrderUsage", method: http.MethodPost, path: "/v1/work-orders/failure-order/usage", limit: usageRouteBodyLimit},
 		{name: "submitWorkOrderReview", method: http.MethodPost, path: "/v1/work-orders/failure-order/submit-for-review", limit: taskRouteBodyLimit},
 		{name: "attachTaskBranch", method: http.MethodPost, path: "/v1/tasks/failure-task/branch", limit: taskRouteBodyLimit},
@@ -574,6 +575,7 @@ func TestOptionalBodiesStayOptional(t *testing.T) {
 		{"/v1/work-orders/failure-order/preempt", http.StatusBadRequest, "are required"},
 		{"/v1/tasks/failure-task/review-round/retry", http.StatusBadRequest, "are required"},
 		{"/v1/tasks/failure-task/review-round/recover", http.StatusBadRequest, reviewRecoveryRequestIDMissingCode},
+		{"/v1/tasks/failure-task/verification/deliveries/retry", http.StatusBadRequest, "request_id is required"},
 	} {
 		response := failureRequest(t, server, http.MethodPost, tc.path, "")
 		if response.Code != tc.status || !strings.Contains(response.Body.String(), tc.contains) {

@@ -57,7 +57,12 @@ func (s *Server) issueOwnPersonalAccessToken(w http.ResponseWriter, r *http.Requ
 	var request struct {
 		Label string `json:"label"`
 	}
-	decoder := json.NewDecoder(r.Body)
+	reader, err := boundedJSONReader(w, r, accountRouteBodyLimit)
+	if err != nil {
+		writeBodyTooLarge(w)
+		return
+	}
+	decoder := json.NewDecoder(reader)
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&request); err != nil {
 		writeValidationError(w, "label", err)

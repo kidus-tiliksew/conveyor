@@ -180,7 +180,12 @@ func (s *Server) recordReviewSummary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body reviewSummaryRequestBody
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&body); err != nil {
+	reader, err := boundedJSONReader(w, r, 1<<20)
+	if err != nil {
+		writeBodyTooLarge(w)
+		return
+	}
+	if err := json.NewDecoder(reader).Decode(&body); err != nil {
 		if errors.Is(err, io.EOF) {
 			err = errors.New("request body is required")
 		}

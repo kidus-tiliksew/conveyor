@@ -3,6 +3,7 @@ package config
 import (
 	"bytes"
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -228,6 +229,31 @@ func TestPolicyContractRefusesInvalidStoredRisk(t *testing.T) {
 	if err := json.Unmarshal([]byte(invalid), &decoded); err == nil || err.Error() != errPolicyContractShape.Error() {
 		t.Fatalf("invalid stored risk err=%v", err)
 	}
+	// A frozen policy always states its mode, because intake resolves it first.
+	// The default that a workspace policy takes therefore never applies here.
+	// Each refusal has the same valid table as the record policy that decodes.
+	const tiers = `"tiers":{"low":{"agent_reviews":1,"human_approvals":0},"medium":{"agent_reviews":2,"human_approvals":1},"high":{"agent_reviews":3,"human_approvals":2}}`
+	for name, member := range map[string]string{
+		"missing mode": `"risk":{` + tiers + `}`,
+		"empty mode":   `"risk":{"mode":"",` + tiers + `}`,
+		"null mode":    `"risk":{"mode":null,` + tiers + `}`,
+		"invalid mode": `"risk":{"mode":"strict",` + tiers + `}`,
+	} {
+		var refused PolicyContract
+		if err := json.Unmarshal([]byte(withRisk(member)), &refused); err == nil || err.Error() != errPolicyContractShape.Error() {
+			t.Fatalf("frozen policy with %s: err=%v risk=%+v, want the shape refusal", name, err, refused.Risk)
+		}
+	}
+	var valid PolicyContract
+	if err := json.Unmarshal([]byte(withRisk(`"risk":{"mode":"record",`+tiers+`}`)), &valid); err != nil {
+		t.Fatal(err)
+	}
+	want := riskpolicy.Policy{Mode: riskpolicy.ModeRecord, Tiers: riskpolicy.Table{
+		Low: riskpolicy.Requirement{AgentReviews: 1}, Medium: riskpolicy.Requirement{AgentReviews: 2, HumanApprovals: 1}, High: riskpolicy.Requirement{AgentReviews: 3, HumanApprovals: 2},
+	}}
+	if valid.Risk == nil || *valid.Risk != want {
+		t.Fatalf("frozen record policy decoded as %+v", valid.Risk)
+	}
 }
 
 func intPtr(v int) *int { return &v }
@@ -258,5 +284,181 @@ func TestRiskPolicyCountRefusalHoldsNoValue(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), want) || strings.Contains(err.Error(), strings.Trim(value, `"`)) {
 			t.Fatalf("%s: err=%v, want %q without the value", value, err, want)
 		}
+	}
+}
+
+// customRiskTiers is a complete table in which every count differs from the
+// default table's, except the zero that both start from.
+const customRiskTiers = "{low: {agent_reviews: 2, human_approvals: 0}, medium: {agent_reviews: 3, human_approvals: 2}, high: {agent_reviews: 4, human_approvals: 3}}"
+
+// riskModeCase is one way to write risk_policy and what the stored row states
+// for it. A nil stored value means that the row has no risk_policy key.
+type riskModeCase struct {
+	name, yaml string
+	stored     map[string]any
+	refusal    string
+}
+
+func riskModeCases() []riskModeCase {
+	table := func(mode string, counts [6]int) map[string]any {
+		row := func(agents, humans int) map[string]any {
+			return map[string]any{"agent_reviews": agents, "human_approvals": humans}
+		}
+		return map[string]any{"mode": mode, "tiers": map[string]any{
+			"low": row(counts[0], counts[1]), "medium": row(counts[2], counts[3]), "high": row(counts[4], counts[5]),
+		}}
+	}
+	defaults, custom := [6]int{1, 0, 1, 1, 2, 2}, [6]int{2, 0, 3, 2, 4, 3}
+	const modeRule = "risk_policy.mode must be off, record, or enforce"
+	return []riskModeCase{
+		{name: "no key"},
+		{name: "null policy", yaml: "risk_policy: null\n"},
+		{name: "empty object", yaml: "risk_policy: {}\n", stored: table("record", defaults)},
+		{name: "tiers only", yaml: "risk_policy: {tiers: " + customRiskTiers + "}\n", stored: table("record", custom)},
+		{name: "empty mode", yaml: "risk_policy: {mode: \"\"}\n", stored: table("record", defaults)},
+		{name: "null mode", yaml: "risk_policy: {mode: null}\n", stored: table("record", defaults)},
+		{name: "record", yaml: "risk_policy: {mode: record}\n", stored: table("record", defaults)},
+		{name: "record with tiers", yaml: "risk_policy: {mode: record, tiers: " + customRiskTiers + "}\n", stored: table("record", custom)},
+		{name: "enforce", yaml: "risk_policy: {mode: enforce}\n", stored: table("enforce", defaults)},
+		{name: "enforce with tiers", yaml: "risk_policy: {mode: enforce, tiers: " + customRiskTiers + "}\n", stored: table("enforce", custom)},
+		{name: "off", yaml: "risk_policy: {mode: \"off\"}\n", stored: table("off", defaults)},
+		{name: "off with tiers", yaml: "risk_policy: {mode: \"off\", tiers: " + customRiskTiers + "}\n", stored: table("off", custom)},
+		{name: "invalid mode", yaml: "risk_policy: {mode: strict}\n", refusal: modeRule},
+		{name: "blank mode", yaml: "risk_policy: {mode: \" \"}\n", refusal: modeRule},
+		{name: "incomplete tiers", yaml: "risk_policy: {tiers: {low: {agent_reviews: 1, human_approvals: 0}}}\n", refusal: "risk_policy.tiers.medium is required when a table is stated"},
+		{name: "unknown key", yaml: "risk_policy: {mode: record, trusted: true}\n", refusal: "field trusted not found"},
+	}
+}
+
+// statedRiskPolicy returns the risk_policy node that a YAML document states,
+// read as plain data so that no policy code can fill in a missing value.
+func statedRiskPolicy(t *testing.T, data []byte) map[string]any {
+	t.Helper()
+	var root map[string]any
+	if err := yaml.Unmarshal(data, &root); err != nil {
+		t.Fatal(err)
+	}
+	node, present := root["risk_policy"]
+	if !present {
+		return nil
+	}
+	policy, ok := node.(map[string]any)
+	if !ok {
+		t.Fatalf("risk_policy is %T, want a mapping", node)
+	}
+	return policy
+}
+
+func requireStatedRiskPolicy(t *testing.T, label string, data []byte, want map[string]any) {
+	t.Helper()
+	got := statedRiskPolicy(t, data)
+	if (got == nil) != (want == nil) || (want != nil && !reflect.DeepEqual(got, want)) {
+		t.Fatalf("%s states risk_policy %v, want %v", label, got, want)
+	}
+}
+
+// Every way to write a workspace risk policy reaches the same result through a
+// save and through a stored row. A policy without a mode is record with its full
+// table, no policy stays no policy, and an invalid policy is refused.
+func TestWorkspaceRiskModePresence(t *testing.T) {
+	base, err := normalizeDeployment(validConfig(), "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, err := MarshalPolicyDocument(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The deployment states a policy of its own, so a workspace without one
+	// shows that it inherits nothing when its document is read.
+	deployment := func() *Config {
+		cfg := validConfig()
+		cfg.RiskPolicy = &riskpolicy.Settings{Mode: riskpolicy.ModeEnforce}
+		return cfg
+	}
+	for _, tc := range riskModeCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			row := append(append([]byte{}, plain...), []byte(tc.yaml)...)
+			for path, parse := range map[string]func() (*Config, error){
+				"save": func() (*Config, error) { return ParseWorkspaceDocument(row, deployment(), "save") },
+				"stored row": func() (*Config, error) {
+					cfg, _, err := ParseStoredWorkspaceDocument(row, deployment(), "stored row")
+					return cfg, err
+				},
+			} {
+				cfg, err := parse()
+				if tc.refusal != "" {
+					if err == nil || !strings.Contains(err.Error(), tc.refusal) {
+						t.Fatalf("%s err=%v, want %q", path, err, tc.refusal)
+					}
+					continue
+				}
+				if err != nil {
+					t.Fatalf("%s: %v", path, err)
+				}
+				stored, err := MarshalPolicyDocument(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				requireStatedRiskPolicy(t, path, stored, tc.stored)
+				served, err := json.Marshal(cfg.PolicyDocument())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if bytes.Contains(served, []byte(`"risk_policy"`)) != (tc.stored != nil) {
+					t.Fatalf("%s served document presence differs from the stored row: %s", path, served)
+				}
+				frozen := cfg.FreezePolicy().Risk
+				if rates := tc.stored != nil && tc.stored["mode"] != "off"; (frozen != nil) != rates {
+					t.Fatalf("%s froze %+v, want a frozen policy: %t", path, frozen, rates)
+				}
+				if frozen != nil && string(frozen.Mode) != tc.stored["mode"] {
+					t.Fatalf("%s froze mode %q, want %q", path, frozen.Mode, tc.stored["mode"])
+				}
+			}
+		})
+	}
+}
+
+// Startup rewrites a row that ParseStoredWorkspaceDocument reports as legacy. A
+// stated policy with no mode is never reported, also beside another old field,
+// so startup stores no mode that a person did not save. Every other row keeps
+// the report it had.
+func TestStoredRiskPolicyWithoutModeIsNotRewritten(t *testing.T) {
+	base, err := normalizeDeployment(validConfig(), "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, err := MarshalPolicyDocument(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const oldField = "harnesses: [{name: codex}]\n"
+	for _, tc := range []struct {
+		name, yaml string
+		rewrite    bool
+	}{
+		{"empty object", "risk_policy: {}\n", false},
+		{"tiers only", "risk_policy: {tiers: " + customRiskTiers + "}\n", false},
+		{"null mode", "risk_policy: {mode: null}\n", false},
+		{"empty object beside an old field", oldField + "risk_policy: {}\n", false},
+		{"no key", "", true},
+		{"null policy", "risk_policy: null\n", true},
+		{"record", "risk_policy: {mode: record}\n", true},
+		{"no key beside an old field", oldField, true},
+		{"record beside an old field", oldField + "risk_policy: {mode: record}\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, rewrite, err := ParseStoredWorkspaceDocument(append(append([]byte{}, plain...), []byte(tc.yaml)...), validConfig(), "stored row")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rewrite != tc.rewrite {
+				t.Fatalf("rewrite=%t, want %t", rewrite, tc.rewrite)
+			}
+			if states := strings.Contains(tc.yaml, "risk_policy: {"); states != (cfg.RiskPolicy != nil) || (states && cfg.RiskPolicy.Mode != riskpolicy.ModeRecord) {
+				t.Fatalf("row loaded with policy %+v", cfg.RiskPolicy)
+			}
+		})
 	}
 }

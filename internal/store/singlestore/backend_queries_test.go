@@ -35,6 +35,8 @@ type scriptedConnector struct {
 	iteration error
 	// deliveryRow is the body a delivery read returns; empty means no row.
 	deliveryRow string
+	// holder is what the lock row of a claimed key names; empty means nothing.
+	holder string
 }
 
 func (c *scriptedConnector) script(statement func(string) error, iteration error) {
@@ -85,6 +87,9 @@ func (c *scriptedConn) QueryContext(ctx context.Context, query string, _ []drive
 	}
 	c.connector.mu.Lock()
 	defer c.connector.mu.Unlock()
+	if strings.HasPrefix(query, "SELECT holder FROM conveyor_locks") {
+		rows.value = c.connector.holder
+	}
 	if c.connector.deliveryRow != "" && strings.Contains(query, "FROM verification_publication_deliveries") {
 		rows.pending, rows.value = 1, c.connector.deliveryRow
 	}
@@ -429,8 +434,8 @@ func TestLockedCallbacksTranslateDriverErrors(t *testing.T) {
 	})
 }
 
-// TestVerificationDeliveryTranslatesDriverErrors covers the one store method
-// that begins and commits its own transaction on each of its statements.
+// TestVerificationDeliveryTranslatesDriverErrors covers the short transactions
+// of a delivery run: its first read, a check and a save, each on its own.
 func TestVerificationDeliveryTranslatesDriverErrors(t *testing.T) {
 	args := queue.VerificationPublicationArgs{WorkspaceID: "demo", Repository: "owner/repo", PullRequestNumber: 7}
 	noDelivery := func(*core.VerificationDelivery, func(string, core.VerificationDelivery) error) error {
@@ -483,7 +488,7 @@ func TestVerificationDeliveryTranslatesDriverErrors(t *testing.T) {
 			failOn(connector, "COMMIT")
 			return save("attempt", *view)
 		},
-		"attempt relock": func(connector *scriptedConnector, view *core.VerificationDelivery, save func(string, core.VerificationDelivery) error) error {
+		"attempt lock": func(connector *scriptedConnector, view *core.VerificationDelivery, save func(string, core.VerificationDelivery) error) error {
 			failOn(connector, "conveyor_locks")
 			return save("attempt", *view)
 		},
@@ -504,6 +509,51 @@ func TestVerificationDeliveryTranslatesDriverErrors(t *testing.T) {
 			}
 			requireGenericBackendError(t, err)
 		})
+	}
+}
+
+// TestVerificationDeliveryClaimWaitsForTheNamedRow: the next holder of a pull
+// request's lock reads the delivery only once the version its predecessor named
+// is visible. A row that stays older ends the transaction as retryable, and a
+// row a server of an earlier release changed later counts as visible.
+func TestVerificationDeliveryClaimWaitsForTheNamedRow(t *testing.T) {
+	previous := claimedRecordWaitLimit
+	claimedRecordWaitLimit = time.Millisecond
+	t.Cleanup(func() { claimedRecordWaitLimit = previous })
+	args := queue.VerificationPublicationArgs{WorkspaceID: "demo", Repository: "owner/repo", PullRequestNumber: 7}
+	at := time.Date(2026, 12, 24, 9, 0, 0, 0, time.UTC)
+	named := core.VerificationDelivery{WorkspaceID: "demo", Repository: "owner/repo", ID: "delivery", Generation: 1, PullRequestNumber: 7, State: "retrying", Attempts: 2, UpdatedAt: at}
+	for _, tc := range []struct {
+		name    string
+		change  func(*core.VerificationDelivery)
+		visible bool
+	}{
+		{"the named version", func(*core.VerificationDelivery) {}, true},
+		{"a later version", func(d *core.VerificationDelivery) { d.State, d.UpdatedAt = "failed", at.Add(time.Second) }, true},
+		{"an older attempt", func(d *core.VerificationDelivery) { d.Attempts, d.UpdatedAt = 1, at.Add(-time.Second) }, false},
+		{"another state at the same time", func(d *core.VerificationDelivery) { d.State = "pending" }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stored := named
+			tc.change(&stored)
+			body, err := json.Marshal(stored)
+			if err != nil {
+				t.Fatal(err)
+			}
+			st, connector, ctx := scriptedStore(t)
+			connector.deliveryRow, connector.holder = string(body), verificationDeliveryClaimOf(named).holder()
+			ran := false
+			err = st.RunVerificationDelivery(ctx, args, func(*core.VerificationDelivery, func(string, core.VerificationDelivery) error) error {
+				ran = true
+				return nil
+			})
+			if ran != tc.visible || tc.visible && err != nil || !tc.visible && !errors.Is(err, store.ErrRetryable) {
+				t.Fatalf("callback ran=%t err=%v, want visible=%t", ran, err, tc.visible)
+			}
+		})
+	}
+	if _, err := parseVerificationDeliveryClaim("events_columnstore:1::"); err == nil {
+		t.Fatal("a holder of another record parsed as a delivery")
 	}
 }
 

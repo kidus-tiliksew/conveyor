@@ -51,11 +51,11 @@ func planRiskWaitOrder(in Input) *core.WorkOrder {
 }
 
 // planRiskQuestion reports whether the risk order is queued and still
-// released at a checkpoint with a decision request of its agent, the shape
+// released at an unanswered checkpoint with a decision request of its agent, the shape
 // row 10 asks about (component-next-action invariant 10).
 func planRiskQuestion(order core.WorkOrder) bool {
 	return order.State == core.WorkOrderQueued && order.LastAttemptOutcome == core.WorkOrderOutcomeReleased &&
-		order.Checkpoint != nil && order.Checkpoint.DecisionRequest != ""
+		order.Checkpoint.Open() && order.Checkpoint.DecisionRequest != ""
 }
 
 // PlanRiskCheckpointCitations returns the citations of the decision request

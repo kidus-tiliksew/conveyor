@@ -43,7 +43,12 @@ type deliveryCase struct {
 
 func newDeliveryCase(t *testing.T, x Fixture, repository string, number int) deliveryCase {
 	t.Helper()
-	v := newVerificationFixture(t, x)
+	return planDeliveryCase(t, x, newVerificationFixture(t, x), repository, number)
+}
+
+// planDeliveryCase writes evidence of v and records its pull request.
+func planDeliveryCase(t *testing.T, x Fixture, v verificationFixture, repository string, number int) deliveryCase {
+	t.Helper()
 	name := fmt.Sprintf("recovery-%s-%d", strings.ReplaceAll(repository, "/", "-"), number)
 	e := v.envelope(name, name+"-key", "observed state")
 	v.apply(t, store.VerificationCommand{Kind: store.VerificationWriteEvidence, Key: e.SubmissionKey, Evidence: []json.RawMessage{verificationBytes(e)}})
@@ -80,6 +85,18 @@ func (c deliveryCase) job(t *testing.T) logqueue.Job {
 	job, err := logqueue.Load(c.v.ctx, c.x.Backend.Log(), c.x.Workspace, c.stream)
 	requireOK(t, err)
 	return job
+}
+
+// settle ends the pull request's queue job, as the queue does after a round, so
+// the stream can take a new one.
+func (c deliveryCase) settle(t *testing.T) {
+	t.Helper()
+	job := c.job(t)
+	if !job.Active() {
+		return
+	}
+	_, err := c.x.Backend.Log().Append(c.v.ctx, c.x.Workspace, c.stream, job.Head, []eventlog.NewEvent{{Kind: logqueue.KindCompleted, Payload: []byte(`{}`), At: time.Now().UTC()}})
+	requireOK(t, err)
 }
 
 // reconcile runs one pass at now and returns the drift it reported for this
@@ -458,30 +475,15 @@ func runDeliveryPassSkipsHeldKey(t *testing.T, x Fixture) {
 	}
 	fail(held)
 	fail(free)
-	locked := make(chan struct{})
-	release := make(chan struct{})
-	holder := make(chan error, 1)
-	go func() {
-		holder <- x.Backend.RunVerificationDelivery(held.v.ctx, held.args, func(*core.VerificationDelivery, func(string, core.VerificationDelivery) error) error {
-			close(locked)
-			<-release
-			return nil
-		})
-	}()
-	select {
-	case <-locked:
-	case err := <-holder:
-		t.Fatalf("holder ended before it locked: %v", err)
-	case <-time.After(10 * time.Second):
-		t.Fatal("holder did not take the lock")
+	// The planning jobs end, as they do after a failed round, so a due retry
+	// can add the round's own job.
+	held.settle(t)
+	free.settle(t)
+	if x.HoldDeliveryKey == nil {
+		t.Fatal("fixture cannot hold a delivery key")
 	}
-	released := false
-	defer func() {
-		if !released {
-			close(release)
-			<-holder
-		}
-	}()
+	release := sync.OnceFunc(x.HoldDeliveryKey(t, held.v.ctx, store.VerificationDeliveryKey(held.args.Repository, held.args.PullRequestNumber)))
+	defer release()
 	freeJob := free.job(t)
 	pass := make(chan error, 1)
 	enqueued := make(chan error, 1)
@@ -506,18 +508,14 @@ func runDeliveryPassSkipsHeldKey(t *testing.T, x Fixture) {
 			t.Fatal("the pass or an unrelated enqueue waited on the held delivery lock")
 		}
 	}
-	// The planning job still serves the free key, so its retry adds no second
-	// job.
 	if d := free.read(t); d.State != "pending" {
 		t.Fatalf("free key after the pass: %+v", d)
 	}
-	if job := free.job(t); !job.Active() || job.Generation != freeJob.Generation {
+	if job := free.job(t); !job.Active() || job.Generation != freeJob.Generation+1 {
 		t.Fatalf("free key job after the pass: before %+v after %+v", freeJob, job)
 	}
 	heldJob := held.job(t)
-	close(release)
-	released = true
-	requireOK(t, <-holder)
+	release()
 	if d := held.read(t); d.State != "failed" {
 		t.Fatalf("held key changed while its lock was held: %+v", d)
 	}
@@ -526,7 +524,7 @@ func runDeliveryPassSkipsHeldKey(t *testing.T, x Fixture) {
 	if d := held.read(t); d.State != "pending" {
 		t.Fatalf("a later pass did not settle the skipped key: %+v", d)
 	}
-	if job := held.job(t); !job.Active() || job.Generation != heldJob.Generation {
+	if job := held.job(t); !job.Active() || job.Generation != heldJob.Generation+1 {
 		t.Fatalf("skipped key job after the later pass: before %+v after %+v", heldJob, job)
 	}
 }
