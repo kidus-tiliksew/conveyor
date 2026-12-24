@@ -775,6 +775,36 @@ func RunCitedDeliveryReads(t *testing.T, factory Factory, reads CitedDeliveryRea
 		}
 	})
 
+	t.Run("lapsed lease", func(t *testing.T) {
+		// A claim that finds a lapsed lease saves the expiry and is refused, so
+		// it reads no authority. The next claim gets the order and does.
+		order := child(t, core.StageImplement)
+		held, err := reads.Claim(person, order.ID, request("lapsed-"+order.ID))
+		requireOK(t, err)
+		held.PreparedDelivery = nil
+		held.LeaseExpiresAt = time.Now().UTC().Add(-time.Minute).Truncate(time.Microsecond)
+		requireOK(t, UpdateWorkOrder(person, st, held))
+		const authorityRead = `from\s+system_design_versions`
+		reads.Reset()
+		_, err = reads.Claim(person, order.ID, request("early-"+order.ID))
+		var refusal *core.Refusal
+		if !errors.As(err, &refusal) || refusal.Code != store.RefusalLeaseExpired {
+			t.Fatalf("claim over a lapsed lease = %v, want %s", err, store.RefusalLeaseExpired)
+		}
+		if at := statementIndex(reads.Statements(), authorityRead); at >= 0 {
+			t.Fatalf("the refused claim reads the authority: %s", reads.Statements()[at])
+		}
+		reads.Reset()
+		claimed, err := reads.Claim(person, order.ID, request("next-"+order.ID))
+		requireOK(t, err)
+		if statementIndex(reads.Statements(), authorityRead) < 0 {
+			t.Fatal("the granted claim shows no authority read, so the check above proves nothing")
+		}
+		if _, found, err := st.GetClaimDelivery(f.Context, order.ID, claimed.AttemptID); err != nil || !found {
+			t.Fatalf("the granted claim saved no list: found=%t, %v", found, err)
+		}
+	})
+
 	t.Run("companion", func(t *testing.T) {
 		connection := f.create(t, "Cited reads", store.CompanionConnectionInput{Capabilities: []core.Capability{core.CapabilityClaimWork}, AllowedStages: []string{"implement"}})
 		companion := store.WithActor(f.Context, core.CompanionActor(connection.ID, f.operator, ""))
@@ -790,48 +820,84 @@ func RunCitedDeliveryReads(t *testing.T, factory Factory, reads CitedDeliveryRea
 			requireOK(t, err)
 			return held
 		}
-		const lockedAssignee, leaseUpdate = `select[^;]*assignee_user_id[^;]*from\s+tasks[^;]*for\s+(update|share)`, `update\s+work_orders\s+set\s+lease_expires_at`
+		const assigneeRead, leaseUpdate = `select[^;]*assignee_user_id[^;]*from\s+tasks\b[^;]*`, `update\s+work_orders\s+set\s+lease_expires_at`
+		const lockedAssignee = assigneeRead + `for\s+(update|share)`
+		// requireAssigneeReads compares the assignee reads, in order and by
+		// whether each one locks the row, and requires each one before the
+		// lease update when there is one.
+		requireAssigneeReads := func(t *testing.T, label string, statements []string, renewed bool, want ...bool) {
+			t.Helper()
+			read, locks := regexp.MustCompile(`(?is)`+assigneeRead), regexp.MustCompile(`(?is)`+lockedAssignee)
+			update, got := statementIndex(statements, leaseUpdate), []bool{}
+			for i, statement := range statements {
+				if !read.MatchString(statement) {
+					continue
+				}
+				got = append(got, locks.MatchString(statement))
+				if update >= 0 && i > update {
+					t.Fatalf("%s reads the assignee after the lease write: %q", label, statements)
+				}
+			}
+			if !slices.Equal(got, want) || (update >= 0) != renewed {
+				t.Fatalf("%s reads the assignee with locks %v and writes the lease at %d, want locks %v and a write=%t: %q", label, got, update, want, renewed, statements)
+			}
+		}
 
 		order := claimed()
 		renewed, statements, err := renew(bind(companion, order), order)
 		requireOK(t, err)
 		requireNoTextColumns(t, "Companion renewal", statements)
-		locked, update := statementIndex(statements, lockedAssignee), statementIndex(statements, leaseUpdate)
-		if locked < 0 || update <= locked {
-			t.Fatalf("Companion renewal reads the locked assignee at %d and writes the lease at %d: %q", locked, update, statements)
-		}
+		requireAssigneeReads(t, "Companion renewal", statements, true, false, true)
 		if !renewed.LeaseExpiresAt.After(order.LeaseExpiresAt) || renewed.CompanionID != connection.ID {
 			t.Fatalf("Companion renewal = lease %s of %q, want one after %s", renewed.LeaseExpiresAt, renewed.CompanionID, order.LeaseExpiresAt)
 		}
 
-		// The task moves to another person after the renewal's first reads and
-		// before its locked read. The renewal is refused, and the lease stays.
+		// refuse renews an order that the renewal may not extend and requires
+		// the given refusal and an unchanged order and events.
+		refuse := func(t *testing.T, label, reason string, order core.WorkOrder, locks ...bool) {
+			t.Helper()
+			before, err := st.GetWorkOrder(f.Context, order.ID)
+			requireOK(t, err)
+			eventsBefore, err := st.ListEvents(f.Context, order.TaskID)
+			requireOK(t, err)
+			_, statements, err := renew(bind(companion, order), order)
+			if !errors.Is(err, store.ErrCompanionClaimRefused) || !strings.Contains(err.Error(), reason) {
+				t.Fatalf("%s = %v, want the refusal %q", label, err, reason)
+			}
+			requireAssigneeReads(t, label, statements, false, locks...)
+			after, err := st.GetWorkOrder(f.Context, order.ID)
+			requireOK(t, err)
+			eventsAfter, err := st.ListEvents(f.Context, order.TaskID)
+			requireOK(t, err)
+			before.Assignee, after.Assignee = nil, nil
+			requireSameJSON(t, "order after "+label, after, before)
+			requireSameJSON(t, "events after "+label, eventsAfter, eventsBefore)
+		}
+
+		// The task moves to another person after the renewal's first assignee
+		// check and before its locked read. The renewal is refused, and the
+		// lease stays.
 		order = claimed()
-		before, err := st.GetWorkOrder(f.Context, order.ID)
-		requireOK(t, err)
-		eventsBefore, err := st.ListEvents(f.Context, order.TaskID)
-		requireOK(t, err)
 		moved := make(chan error, 1)
 		reads.BeforeStatement(lockedAssignee, func() { moved <- reads.Reassign(order.TaskID, other) })
-		_, statements, err = renew(bind(companion, order), order)
+		refuse(t, "renewal across a reassignment", "is assigned to "+other, order, false, true)
 		select {
 		case moveErr := <-moved:
 			requireOK(t, moveErr)
 		default:
-			t.Fatalf("the renewal never reached its locked assignee read: %q", statements)
+			t.Fatal("the renewal never reached its locked assignee read")
 		}
-		if !errors.Is(err, store.ErrCompanionClaimRefused) || !strings.Contains(err.Error(), "is assigned to "+other) {
-			t.Fatalf("renewal across a reassignment = %v, want the assignment refusal", err)
-		}
-		if statementIndex(statements, leaseUpdate) >= 0 {
-			t.Fatalf("the refused renewal wrote a lease: %q", statements)
-		}
-		after, err := st.GetWorkOrder(f.Context, order.ID)
+
+		// The first check already finds the other person, so the renewal stops
+		// there and takes no lock on the task row.
+		order = claimed()
+		requireOK(t, reads.Reassign(order.TaskID, other))
+		refuse(t, "renewal after a reassignment", "is assigned to "+other, order, false)
+
+		// A revoked connection is the first reason, also for a task that
+		// belongs to someone else.
+		_, err = st.RevokeCompanionConnection(f.ctx, f.Workspace, connection.ID)
 		requireOK(t, err)
-		eventsAfter, err := st.ListEvents(f.Context, order.TaskID)
-		requireOK(t, err)
-		before.Assignee, after.Assignee = nil, nil
-		requireSameJSON(t, "order after a refused Companion renewal", after, before)
-		requireSameJSON(t, "events after a refused Companion renewal", eventsAfter, eventsBefore)
+		refuse(t, "renewal of a revoked connection after a reassignment", "the companion connection is revoked", order, false)
 	})
 }

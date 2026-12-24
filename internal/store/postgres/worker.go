@@ -655,7 +655,20 @@ func renewCompanionClaimInTx(ctx context.Context, tx pgx.Tx, current core.WorkOr
 		// caller rereads the order and tries again.
 		return core.WorkOrder{}, errCompanionOwnerMoved
 	}
-	// Both assignee columns are read under the row lock, so a reassignment
+	// The first assignee check reads without a lock, so a task that already
+	// belongs to someone else is refused before the task row is locked. The
+	// full check decides, because another refusal, such as a revoked
+	// connection, comes before the assignment.
+	assigned, err := lockedTaskAssigneeIdentityTx(ctx, tx, workspace(ctx), locked.TaskID, "")
+	if err != nil {
+		return core.WorkOrder{}, err
+	}
+	if assigned != nil && assigned.CompanionID != locked.CompanionID {
+		if err := companionClaimCheckTx(ctx, tx, store.CompanionRenewalSubject(workspace(ctx), locked, assigned)); err != nil {
+			return core.WorkOrder{}, err
+		}
+	}
+	// Both assignee columns are read again under the row lock, so a reassignment
 	// to a member or to another connection that commits first refuses the
 	// renewal (component-companions invariant 2).
 	assignee, err := lockedTaskAssigneeIdentityTx(ctx, tx, workspace(ctx), locked.TaskID, "FOR SHARE")
