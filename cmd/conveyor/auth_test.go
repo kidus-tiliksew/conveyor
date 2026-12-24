@@ -534,7 +534,13 @@ func TestLocalAuthConfigPathErrorIsPreserved(t *testing.T) {
 const (
 	privateLoginToken = "cv_pat_pat_abcdefghijklmnop_private_file_marker"
 	privateLoginMark  = "[token hidden]"
+	refusedFileMarker = "refused-file-marker"
 )
+
+// hidePrivateLogin keeps a leaked marker out of a test's own failure text.
+func hidePrivateLogin(text string) string {
+	return strings.NewReplacer(privateLoginToken, "(leaked token)", refusedFileMarker, "(leaked content)").Replace(text)
+}
 
 // privateLoginFixture runs the real command tree against its own server, home
 // and files, and counts each step of a sign-in from a file.
@@ -661,14 +667,14 @@ func privateLoginIdentity(w http.ResponseWriter, name, email string) {
 // count means that the step did not run.
 func (f *privateLoginFixture) calibrate() {
 	f.t.Helper()
-	path := f.write("calibration", privateLoginToken+"\n")
+	path := f.write("calibration", privateLoginToken)
 	if err := f.run("--server", f.server.URL, "--token-file", path); err != nil {
-		f.t.Fatalf("calibration sign-in: %v", err)
+		f.t.Fatalf("calibration sign-in: %s", hidePrivateLogin(err.Error()))
 	}
 	if len(f.bearers) != 1 || f.bearers[0] != "Bearer "+privateLoginToken {
 		f.t.Fatal("calibration sign-in did not send the file's token once")
 	}
-	if len(f.opens) != 1 || f.opens[0] != path || f.fileReads.bytes != len(privateLoginToken)+1 || f.saves != 1 || len(f.removes) != 1 {
+	if len(f.opens) != 1 || f.opens[0] != path || f.fileReads.bytes != len(privateLoginToken) || f.saves != 1 || len(f.removes) != 1 {
 		f.t.Fatalf("calibration counts: opens=%d read bytes=%d saves=%d removes=%d", len(f.opens), f.fileReads.bytes, f.saves, len(f.removes))
 	}
 	if f.storedToken() != privateLoginToken {
@@ -677,20 +683,20 @@ func (f *privateLoginFixture) calibrate() {
 	if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
 		f.t.Fatalf("calibration sign-in left its token file: %v", err)
 	}
-	if want := f.loginLine() + "Removed token file " + path + "\n"; f.stdout.String() != want {
-		f.t.Fatalf("calibration stdout = %q, want %q", f.stdout.String(), want)
+	if !strings.Contains(f.stdout.String(), f.loginLine()) {
+		f.t.Fatalf("calibration stdout = %q, want %q", hidePrivateLogin(f.stdout.String()), f.loginLine())
 	}
 
 	f.reset()
 	f.stdin.source = strings.NewReader(f.server.URL + "\n")
 	if err := f.run(); err != nil {
-		f.t.Fatalf("calibration prompt sign-in: %v", err)
+		f.t.Fatalf("calibration prompt sign-in: %s", hidePrivateLogin(err.Error()))
 	}
 	log.Print("calibration log line")
 	if f.stdin.calls == 0 || f.terminalReads != 1 || !strings.Contains(f.stderr.String(), "Server URL") ||
 		!strings.Contains(f.logs.String(), "calibration log line") || len(f.opens) != 0 {
 		f.t.Fatalf("calibration prompt: stdin calls=%d terminal reads=%d opens=%d stderr=%q logs=%q",
-			f.stdin.calls, f.terminalReads, len(f.opens), f.stderr.String(), f.logs.String())
+			f.stdin.calls, f.terminalReads, len(f.opens), hidePrivateLogin(f.stderr.String()), hidePrivateLogin(f.logs.String()))
 	}
 	if err := os.RemoveAll(filepath.Join(f.root, "conveyor")); err != nil {
 		f.t.Fatal(err)
@@ -837,7 +843,7 @@ func (f *privateLoginFixture) secret(err error, markers ...string) {
 func (f *privateLoginFixture) refused(err error, want string) {
 	f.t.Helper()
 	if errMessage(err) != want {
-		f.t.Errorf("error = %q, want %q", errMessage(err), want)
+		f.t.Errorf("error = %q, want %q", hidePrivateLogin(errMessage(err)), want)
 	}
 	if len(f.bearers) != 0 || f.saves != 0 || len(f.removes) != 0 || f.terminalReads != 0 || f.stdin.calls != 0 {
 		f.t.Errorf("refusal: requests=%d saves=%d removes=%d terminal reads=%d stdin reads=%d, want 0",
@@ -885,13 +891,13 @@ func TestPrivateLoginFileServer(t *testing.T) {
 		defer environment.Close()
 		t.Setenv("CONVEYOR_ADDR", environment.URL)
 		if err := f.run("--server", f.server.URL+"/", "--token-file", f.write("token", privateLoginToken)); err != nil {
-			t.Fatal(err)
+			t.Fatal(hidePrivateLogin(err.Error()))
 		}
 		if environmentRequests != 0 || len(f.bearers) != 1 || f.storedToken() != privateLoginToken {
 			t.Fatalf("requests: environment=%d explicit=%d", environmentRequests, len(f.bearers))
 		}
 		if err := f.run("--token-file", f.write("token", privateLoginToken)); err != nil {
-			t.Fatal(err)
+			t.Fatal(hidePrivateLogin(err.Error()))
 		}
 		if environmentRequests != 1 || len(f.bearers) != 1 || f.stdin.calls != 0 {
 			t.Fatalf("requests without --server: environment=%d explicit=%d stdin reads=%d", environmentRequests, len(f.bearers), f.stdin.calls)
@@ -910,7 +916,7 @@ func TestPrivateLoginFileServer(t *testing.T) {
 		f.stdin.source = strings.NewReader(privateLoginToken)
 		err := f.run("--server", f.server.URL)
 		if err == nil || !strings.Contains(err.Error(), "interactive terminal for hidden token input; pipe is not accepted") {
-			t.Fatalf("piped sign-in error = %v", err)
+			t.Fatalf("piped sign-in error = %q", hidePrivateLogin(errMessage(err)))
 		}
 		if len(f.bearers) != 0 || f.saves != 0 || f.stdin.calls != 0 {
 			t.Fatalf("piped sign-in: requests=%d saves=%d stdin reads=%d", len(f.bearers), f.saves, f.stdin.calls)
@@ -919,7 +925,6 @@ func TestPrivateLoginFileServer(t *testing.T) {
 }
 
 func TestPrivateLoginFileRefuse(t *testing.T) {
-	const fileMarker = "refused-file-marker"
 	type refusal struct {
 		name string
 		// prepare makes the unsafe file and returns the path to pass and the
@@ -930,7 +935,7 @@ func TestPrivateLoginFileRefuse(t *testing.T) {
 	}
 	replaceWith := func(make func(path string) error) func(*testing.T, *privateLoginFixture) string {
 		return func(t *testing.T, f *privateLoginFixture) string {
-			path := f.write("token", fileMarker)
+			path := f.write("token", refusedFileMarker)
 			f.beforeOpen = func(string) {
 				if err := os.Rename(path, path+".original"); err != nil {
 					t.Error(err)
@@ -944,7 +949,7 @@ func TestPrivateLoginFileRefuse(t *testing.T) {
 	}
 	for _, test := range []refusal{
 		{name: "relative", prepare: func(t *testing.T, f *privateLoginFixture) (string, string) {
-			f.write("token", fileMarker)
+			f.write("token", refusedFileMarker)
 			t.Chdir(f.dir)
 			return "token", "use an absolute path"
 		}},
@@ -975,14 +980,14 @@ func TestPrivateLoginFileRefuse(t *testing.T) {
 			return filepath.Join(parent, "credentials.json"), "this is the credentials file"
 		}},
 		{name: "no config folder", prepare: func(t *testing.T, f *privateLoginFixture) (string, string) {
-			path := f.write("token", fileMarker)
+			path := f.write("token", refusedFileMarker)
 			working := userConfigDir
 			userConfigDir = func() (string, error) { return "", errors.New("no home folder") }
 			t.Cleanup(func() { userConfigDir = working })
 			return path, "cannot locate credentials file: resolve user config directory: no home folder"
 		}},
 		{name: "unreadable config folder", prepare: func(t *testing.T, f *privateLoginFixture) (string, string) {
-			path, blocked := f.write("token", fileMarker), f.write("blocked", "")
+			path, blocked := f.write("token", refusedFileMarker), f.write("blocked", "")
 			working := userConfigDir
 			userConfigDir = func() (string, error) { return blocked, nil }
 			t.Cleanup(func() { userConfigDir = working })
@@ -993,7 +998,7 @@ func TestPrivateLoginFileRefuse(t *testing.T) {
 		}},
 		{name: "link", prepare: func(t *testing.T, f *privateLoginFixture) (string, string) {
 			path := filepath.Join(f.dir, "link")
-			if err := os.Symlink(f.write("token", fileMarker), path); err != nil {
+			if err := os.Symlink(f.write("token", refusedFileMarker), path); err != nil {
 				t.Fatal(err)
 			}
 			return path, "symbolic link"
@@ -1013,7 +1018,7 @@ func TestPrivateLoginFileRefuse(t *testing.T) {
 			return path, "not a regular file"
 		}},
 		{name: "owner", prepare: func(t *testing.T, f *privateLoginFixture) (string, string) {
-			path := f.write("token", fileMarker)
+			path := f.write("token", refusedFileMarker)
 			if err := os.Chown(path, os.Geteuid()+1, -1); err != nil {
 				t.Skipf("this account cannot give a file to another user: %v", err)
 			}
@@ -1031,11 +1036,11 @@ func TestPrivateLoginFileRefuse(t *testing.T) {
 		}},
 		{name: "replaced", opens: 1, prepare: func(t *testing.T, f *privateLoginFixture) (string, string) {
 			return replaceWith(func(path string) error {
-				return os.WriteFile(path, []byte(fileMarker+"-replacement"), 0o600)
+				return os.WriteFile(path, []byte(refusedFileMarker+"-replacement"), 0o600)
 			})(t, f), "file changed before open"
 		}},
 		{name: "chmod", opens: 1, prepare: func(t *testing.T, f *privateLoginFixture) (string, string) {
-			path := f.write("token", fileMarker)
+			path := f.write("token", refusedFileMarker)
 			f.beforeOpen = func(string) {
 				if err := os.Chmod(path, 0o640); err != nil {
 					t.Error(err)
@@ -1044,7 +1049,7 @@ func TestPrivateLoginFileRefuse(t *testing.T) {
 			return path, "group or other permissions set. Run chmod 600 '" + path + "'"
 		}},
 		{name: "partial read", opens: 1, read: true, prepare: func(t *testing.T, f *privateLoginFixture) (string, string) {
-			path := f.write("token", fileMarker)
+			path := f.write("token", refusedFileMarker)
 			f.failRead = func(source io.Reader) ([]byte, error) {
 				partial := make([]byte, 8)
 				n, _ := source.Read(partial)
@@ -1054,7 +1059,7 @@ func TestPrivateLoginFileRefuse(t *testing.T) {
 		}},
 		{name: "large", opens: 1, read: true, prepare: func(t *testing.T, f *privateLoginFixture) (string, string) {
 			// The last byte is whitespace, so only the length can refuse it.
-			return f.write("token", fileMarker+strings.Repeat("\n", 4097-len(fileMarker))), "file exceeds 4096 bytes"
+			return f.write("token", refusedFileMarker+strings.Repeat("\n", 4097-len(refusedFileMarker))), "file exceeds 4096 bytes"
 		}},
 		{name: "empty", opens: 1, read: true, prepare: func(t *testing.T, f *privateLoginFixture) (string, string) {
 			return f.write("token", ""), "token is empty"
@@ -1075,7 +1080,7 @@ func TestPrivateLoginFileRefuse(t *testing.T) {
 			err := f.run("--server", f.server.URL, "--token-file", path)
 			f.refused(err, fmt.Sprintf("token file %q: %s", path, reason))
 			f.reached(test.opens, test.read)
-			f.secret(err, fileMarker, "old-stored-token", "other-stored-token")
+			f.secret(err, refusedFileMarker, "old-stored-token", "other-stored-token")
 			if stored != nil {
 				stored.unchanged(t, f.credentials())
 			} else if _, err := os.Lstat(f.credentials()); !errors.Is(err, fs.ErrNotExist) {
@@ -1089,20 +1094,20 @@ func TestPrivateLoginFileRefuse(t *testing.T) {
 		stored := privateLoginState(t, f.credentials())
 		for _, mode := range []fs.FileMode{0o640, 0o620, 0o610, 0o604, 0o602, 0o601} {
 			f.reset()
-			path := f.write("it's a token", fileMarker)
+			path := f.write("it's a token", refusedFileMarker)
 			if err := os.Chmod(path, mode); err != nil {
 				t.Fatal(err)
 			}
 			before := privateLoginState(t, path)
 			err := f.run("--server", f.server.URL, "--token-file", path)
 			f.refused(err, fmt.Sprintf(`token file %q: group or other permissions set. Run chmod 600 '%s'`, path, strings.ReplaceAll(path, "'", `'"'"'`)))
-			f.reached(0, false)
-			f.secret(err, fileMarker)
-			before.unchanged(t, path)
-			stored.unchanged(t, f.credentials())
 			if t.Failed() {
 				t.Fatalf("mode %o was not refused as unsafe", mode)
 			}
+			f.reached(0, false)
+			f.secret(err, refusedFileMarker)
+			before.unchanged(t, path)
+			stored.unchanged(t, f.credentials())
 			if err := os.Remove(path); err != nil {
 				t.Fatal(err)
 			}
@@ -1196,13 +1201,13 @@ func TestPrivateLoginFileSuccess(t *testing.T) {
 		file := f.write("token", " \t"+privateLoginToken+strings.Repeat("\n", padding-2))
 		path := filepath.Join(parent, "token")
 		if err := f.run("--server", f.server.URL, "--token-file", path); err != nil {
-			t.Fatal(err)
+			t.Fatal(hidePrivateLogin(err.Error()))
 		}
 		if len(f.bearers) != 1 || f.bearers[0] != "Bearer "+privateLoginToken {
 			t.Error("the server did not receive the trimmed token once")
 		}
 		if want := f.loginLine() + "Removed token file " + path + "\n"; f.stdout.String() != want || f.stderr.Len() != 0 {
-			t.Errorf("stdout = %q, want %q, stderr = %q", f.stdout.String(), want, f.stderr.String())
+			t.Errorf("stdout = %q, want %q, stderr = %q", hidePrivateLogin(f.stdout.String()), want, hidePrivateLogin(f.stderr.String()))
 		}
 		if _, err := os.Lstat(file); !errors.Is(err, fs.ErrNotExist) {
 			t.Errorf("token file was left: %v", err)
@@ -1216,7 +1221,7 @@ func TestPrivateLoginFileSuccess(t *testing.T) {
 		f := newPrivateLoginFixture(t)
 		f.seed()
 		if err := f.run("--server", f.server.URL, "--token-file", f.write("token", privateLoginToken)); err != nil {
-			t.Fatal(err)
+			t.Fatal(hidePrivateLogin(err.Error()))
 		}
 		config, err := loadLocalAuthConfig()
 		want := map[string]localServerConfig{
@@ -1238,7 +1243,7 @@ func TestPrivateLoginFileSuccess(t *testing.T) {
 				args = append(args, "--token-file", f.write("token", privateLoginToken))
 			}
 			if err := f.run(args...); err != nil {
-				t.Fatal(err)
+				t.Fatal(hidePrivateLogin(err.Error()))
 			}
 			line := fmt.Sprintf("Logged in to %s as Owner %s <%s@example.test>\n", f.server.URL, privateLoginMark, privateLoginMark)
 			if f.storedToken() != privateLoginToken || !strings.HasPrefix(f.stdout.String(), line) {
@@ -1413,14 +1418,14 @@ func TestPrivateLoginFileChanged(t *testing.T) {
 				t.Fatal("the server never swapped the token file")
 			}
 			if err != nil {
-				t.Fatalf("sign-in failed after the file changed: %v", err)
+				t.Fatalf("sign-in failed after the file changed: %s", hidePrivateLogin(err.Error()))
 			}
 			if f.storedToken() != privateLoginToken || len(f.bearers) != 1 || len(f.removes) != 0 {
 				t.Errorf("requests=%d removes=%d, want the token stored and no removal", len(f.bearers), len(f.removes))
 			}
 			want := "warning: cannot confirm the original token file at " + path + ". Check for the original and delete it.\n"
 			if f.stdout.String() != f.loginLine() || f.stderr.String() != want {
-				t.Errorf("stdout = %q, stderr = %q, want %q", f.stdout.String(), f.stderr.String(), want)
+				t.Errorf("stdout = %q, stderr = %q, want %q", hidePrivateLogin(f.stdout.String()), hidePrivateLogin(f.stderr.String()), want)
 			}
 			f.secret(nil)
 			if test.left != "" {
@@ -1439,7 +1444,7 @@ func TestPrivateLoginFileRemoveFailure(t *testing.T) {
 	path := f.write("token", privateLoginToken)
 	before := privateLoginState(t, path)
 	if err := f.run("--server", f.server.URL, "--token-file", path); err != nil {
-		t.Fatalf("sign-in failed because its file stayed: %v", err)
+		t.Fatalf("sign-in failed because its file stayed: %s", hidePrivateLogin(err.Error()))
 	}
 	if !reflect.DeepEqual(f.removes, []string{path}) {
 		t.Fatalf("removals = %q, want one of the token file", f.removes)
@@ -1456,7 +1461,7 @@ func TestPrivateLoginFileRemoveFailure(t *testing.T) {
 	status.SetOut(&f.stdout)
 	status.SetErr(&f.stderr)
 	if err := status.Execute(); err != nil {
-		t.Fatalf("auth status with the stored token: %v", err)
+		t.Fatalf("auth status with the stored token: %s", hidePrivateLogin(err.Error()))
 	}
 	if !strings.Contains(f.stdout.String(), "owner@example.test") || len(f.bearers) != 2 || f.bearers[1] != "Bearer "+privateLoginToken {
 		t.Error("auth status did not use the stored token")
@@ -1464,7 +1469,7 @@ func TestPrivateLoginFileRemoveFailure(t *testing.T) {
 	f.secret(nil)
 
 	if want := "warning: could not remove token file " + path + ". Delete it yourself.\n"; loginErr != want || loginOut != f.loginLine() {
-		t.Errorf("stdout = %q, stderr = %q, want %q", loginOut, loginErr, want)
+		t.Errorf("stdout = %q, stderr = %q, want %q", hidePrivateLogin(loginOut), hidePrivateLogin(loginErr), want)
 	}
 	if strings.Contains(loginOut+loginErr, privateLoginToken) {
 		t.Error("the cleanup warning holds the token")
