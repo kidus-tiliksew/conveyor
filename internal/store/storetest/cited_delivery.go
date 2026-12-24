@@ -2,6 +2,7 @@ package storetest
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"reflect"
 	"regexp"
@@ -521,8 +522,10 @@ func RunCitedDeliveryReads(t *testing.T, factory Factory, reads CitedDeliveryRea
 	claimant := core.TaskRunClaimantID(f.operator)
 	design := citedDesign(t, f.Fixture, "driver", "conveyor", "DESIGN-CONTENT-SENTINEL")
 	parent := citedDeliveryTask(t, f.Fixture, core.StageSpec, nil)
-	_, err := st.CreateSpecVersion(f.Context, core.SpecVersion{TaskID: parent.ID, Content: "PARENT-PLAN-SENTINEL"})
+	plan, err := st.CreateSpecVersion(f.Context, core.SpecVersion{TaskID: parent.ID, Content: "PARENT-PLAN-SENTINEL", Acceptance: json.RawMessage(`[]`), Decomposition: json.RawMessage(`[]`)})
 	requireOK(t, err)
+	// A child without a plan of its own follows the approved parent plan.
+	requireOK(t, st.ApproveSpecVersion(f.Context, parent.ID, plan.Version))
 	child := func(stage core.Stage) core.WorkOrder {
 		t.Helper()
 		task := citedDeliveryTask(t, f.Fixture, stage, func(task *core.Task) {
