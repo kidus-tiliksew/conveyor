@@ -28,6 +28,13 @@ type DeliveryAuthority struct {
 	Governance   *core.GovernanceSnapshot
 }
 
+// LapsedLeaseRefuser is a store that refuses every claim that finds a lapsed
+// lease: it saves the expiry, and the next claim gets the order. The memory
+// store grants such a claim at once and does not implement this.
+type LapsedLeaseRefuser interface {
+	RefusesLapsedLease() bool
+}
+
 type memoryClaimDeliveryKey struct{ workspace, workOrderID, attemptID string }
 
 // ValidateClaimDelivery refuses a record that no claim can have built. Every

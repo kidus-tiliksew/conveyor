@@ -231,3 +231,49 @@ func TestCitedClaimLifetime(t *testing.T) {
 	f.store.body = "The body cites DEC-3 after the submission."
 	requireRole("third", "cite none of them", "- DEC-3:")
 }
+
+// lapsedLeaseStore refuses a claim that finds a lapsed lease, as the SQL
+// stores do.
+type lapsedLeaseStore struct{ store.Store }
+
+func (lapsedLeaseStore) RefusesLapsedLease() bool { return true }
+
+// TestCitedClaimableNow holds the claim's reads to the orders that a store can
+// grant. An order that a store grants must never be skipped.
+func TestCitedClaimableNow(t *testing.T) {
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	past, future := now.Add(-time.Second), now.Add(time.Second)
+	person := core.TaskRunClaimantID("owner")
+	for _, tc := range []struct {
+		name        string
+		order       core.WorkOrder
+		memory, sql bool
+	}{
+		{"queued", core.WorkOrder{State: core.WorkOrderQueued}, true, true},
+		{"queued with an old blocked time", core.WorkOrder{State: core.WorkOrderQueued, QueueBlockedAt: past}, true, true},
+		{"backoff", core.WorkOrder{State: core.WorkOrderQueued, NextRetryAt: future}, false, false},
+		{"backoff that ends now", core.WorkOrder{State: core.WorkOrderQueued, NextRetryAt: now}, true, true},
+		{"suppressed retries", core.WorkOrder{State: core.WorkOrderQueued, RetrySuppressed: true}, false, false},
+		{"passed execution deadline", core.WorkOrder{State: core.WorkOrderQueued, ExecutionDeadline: past}, false, false},
+		{"stale", core.WorkOrder{State: core.WorkOrderStale}, true, true},
+		{"stale by age after its recoveries", core.WorkOrder{State: core.WorkOrderStale, RetrySuppressed: true, RetrySuppressionReason: core.AutomaticRecoveryExhaustedReason}, true, true},
+		{"stale after failed attempts", core.WorkOrder{State: core.WorkOrderStale, RetrySuppressed: true, RetrySuppressionReason: core.AttemptRetriesExhaustedReason}, false, false},
+		{"live lease", core.WorkOrder{State: core.WorkOrderClaimed, ClaimantID: person, LeaseExpiresAt: future}, false, false},
+		{"lapsed lease", core.WorkOrder{State: core.WorkOrderClaimed, ClaimantID: person, LeaseExpiresAt: past}, true, false},
+		{"lapsed lease of an old worker", core.WorkOrder{State: core.WorkOrderClaimed, ClaimantID: "worker", LeaseExpiresAt: past}, false, false},
+		{"submitted", core.WorkOrder{State: core.WorkOrderSubmitted}, false, false},
+		{"completed", core.WorkOrder{State: core.WorkOrderCompleted}, false, false},
+		{"cancelled", core.WorkOrder{State: core.WorkOrderCancelled}, false, false},
+		{"timed out", core.WorkOrder{State: core.WorkOrderTimedOut}, false, false},
+	} {
+		// The service reads an order that is already projected. Both forms must
+		// give the same answer.
+		for form, order := range map[string]core.WorkOrder{"stored": tc.order, "projected": store.ProjectWorkOrderAt(tc.order, now)} {
+			memory := (&Service{Store: store.NewMemory()}).claimableNow(order, now)
+			sql := (&Service{Store: lapsedLeaseStore{}}).claimableNow(order, now)
+			if memory != tc.memory || sql != tc.sql {
+				t.Errorf("%s, %s: claimable on memory=%t and SQL=%t, want %t and %t", tc.name, form, memory, sql, tc.memory, tc.sql)
+			}
+		}
+	}
+}

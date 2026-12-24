@@ -25,7 +25,7 @@ var errReviewDiffTooLarge = errors.New("review diff exceeds the 25 MiB input lim
 // wrong. An order that nobody can claim now is left to the store's refusal
 // without any read.
 func (s *Service) claimDeliveryInputs(ctx context.Context, cfg *config.Config, task core.Task, order core.WorkOrder) (*core.ClaimDeliveryInputs, error) {
-	if order.State != core.WorkOrderQueued && order.State != core.WorkOrderStale {
+	if !s.claimableNow(order, time.Now().UTC()) {
 		return &core.ClaimDeliveryInputs{Skipped: true}, nil
 	}
 	parent, err := lineagecontext.DescribeParentItem(ctx, s.Store, task)
@@ -63,6 +63,23 @@ func (s *Service) claimDeliveryInputs(ctx context.Context, cfg *config.Config, t
 		}
 	}
 	return inputs, nil
+}
+
+// claimableNow reports whether the store can grant a claim of this order by its
+// state, its retry suppression, and its backoff time. The order comes from a
+// store read, which already shows a stale order and a lapsed lease as queued.
+// The projection repeats that for the clock of this check. A SQL store refuses
+// the claim that finds a lapsed lease, and the memory store grants it.
+// WorkOrder.Claimable is not used: it is also false for an order whose
+// dependencies have merged since, which a claim does get.
+func (s *Service) claimableNow(order core.WorkOrder, now time.Time) bool {
+	order = store.ProjectWorkOrderAt(order, now)
+	if order.ClaimExpiryUnpersisted {
+		if refuser, ok := s.Store.(store.LapsedLeaseRefuser); ok && refuser.RefusesLapsedLease() {
+			return false
+		}
+	}
+	return order.ClaimableAt(now)
 }
 
 // claimReviewPaths reads the same comparison that get_work_order delivers and

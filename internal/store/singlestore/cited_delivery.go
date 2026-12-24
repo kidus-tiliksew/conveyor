@@ -315,3 +315,7 @@ func (s *Store) GetDeliveryAuthority(ctx context.Context, workOrderID string) (s
 	}
 	return authority, nil
 }
+
+// RefusesLapsedLease reports that a claim which finds a lapsed lease saves the
+// expiry and is refused.
+func (s *Store) RefusesLapsedLease() bool { return true }

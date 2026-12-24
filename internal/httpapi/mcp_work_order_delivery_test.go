@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -1531,6 +1532,95 @@ func (backendFailureStore) ClaimWorkOrderCommand(context.Context, taskops.TaskLe
 	return core.WorkOrder{}, fmt.Errorf("claim write failed: %w", store.ErrBackendOperation)
 }
 
+// savedClaimLists returns the attempts of one order that hold a saved decision
+// list. A refused claim returns no attempt to read by, so the test walks the
+// memory store's own records.
+func savedClaimLists(t *testing.T, st store.Store, order string) []string {
+	t.Helper()
+	records := reflect.Indirect(reflect.ValueOf(st)).FieldByName("claimDeliveries")
+	if records.Kind() != reflect.Map {
+		t.Fatalf("%T keeps no saved lists", st)
+	}
+	attempts := []string{}
+	for _, key := range records.MapKeys() {
+		if key.FieldByName("workOrderID").String() == order {
+			attempts = append(attempts, key.FieldByName("attemptID").String())
+		}
+	}
+	return attempts
+}
+
+// TestCitedClaimSkipsUnclaimableOrder claims a review order that waits for a
+// retry or that no claim may take. GitHub is down and is not called, and the
+// store's own refusal arrives with its retry time. An order that a claim can
+// take does read the diff.
+func TestCitedClaimSkipsUnclaimableOrder(t *testing.T) {
+	t.Parallel()
+	retryAt := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
+	for _, tc := range []struct {
+		name    string
+		prepare func(*core.WorkOrder)
+		code    string
+		after   *time.Time
+		reads   int
+	}{
+		{"backoff", func(o *core.WorkOrder) { o.NextRetryAt = retryAt }, store.RefusalRetryBackoff, &retryAt, 0},
+		{"suppressed retries", func(o *core.WorkOrder) {
+			o.RetrySuppressed, o.RetrySuppressionReason = true, core.AttemptRetriesExhaustedReason
+		}, store.RefusalAttemptRetriesExhausted, nil, 0},
+		{"backoff that ended", func(o *core.WorkOrder) { o.NextRetryAt = time.Now().UTC().Add(-time.Second) }, "review_diff_unavailable", nil, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newBoundedReviewFixture(t, "diff-skip-"+strings.ReplaceAll(tc.name, " ", "-"))
+			order := f.order(t, core.StageReview)
+			stored, err := f.store.GetWorkOrder(f.ctx, order)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.prepare(&stored)
+			requireOKHTTP(t, storetest.For(f.store).UpdateWorkOrder(f.ctx, stored))
+			reads, down := 0, true
+			f.server.WorkOrders.ReviewDiffBetween = func(context.Context, string, string, string) (string, error) {
+				reads++
+				if down {
+					return "", github.StatusError(503, errors.New("GitHub is down"))
+				}
+				return deliveryPlainDiff, nil
+			}
+			arguments := deliveryArgs(order, "skip-session", map[string]any{"client_token": "skip-token", "agent": "codex", "model": "gpt-6.1-sol"})
+			body, isError, text := f.rawCall(t, "claim_work_order", arguments)
+			var envelope struct {
+				Result struct {
+					Structured json.RawMessage `json:"structuredContent"`
+				} `json:"result"`
+			}
+			if err := json.Unmarshal(body, &envelope); err != nil {
+				t.Fatal(err)
+			}
+			got, ok := core.ParseRefusalBody(envelope.Result.Structured)
+			if !isError || !ok || got.Error != tc.code || got.NextStep == nil || reads != tc.reads {
+				t.Fatalf("claim refused as %q after %d diff reads, want %q after %d: %s", got.Error, reads, tc.code, tc.reads, text)
+			}
+			if tc.after != nil && (got.NextStep.After == nil || !got.NextStep.After.Equal(*tc.after)) {
+				t.Fatalf("refusal after = %v, want %s", got.NextStep.After, tc.after)
+			}
+			if lists := savedClaimLists(t, f.store, order); len(lists) != 0 {
+				t.Fatalf("the refused claim saved a list for %q", lists)
+			}
+			// The answer does not depend on GitHub while the claim reads nothing.
+			down = false
+			_, isError, again := f.rawCall(t, "claim_work_order", arguments)
+			if tc.reads == 0 && (!isError || again != text || reads != 0) {
+				t.Fatalf("with GitHub back the claim answers %q after %d diff reads, want %q", again, reads, text)
+			}
+			if tc.reads == 1 && (isError || reads != 2) {
+				t.Fatalf("with GitHub back the claim fails after %d diff reads: %s", reads, again)
+			}
+		})
+	}
+}
+
 // TestCitedReviewDiffRefusal claims a review order while GitHub cannot serve
 // its diff. The claim is refused with the reason and the next step, writes
 // nothing, and is not counted as a failed claim. The same order then claims
@@ -1613,6 +1703,9 @@ func TestCitedReviewDiffRefusal(t *testing.T) {
 			if after := observe(); after != before {
 				t.Fatalf("the refused claim changed the stored state:\n%s\nwant\n%s", after, before)
 			}
+			if lists := savedClaimLists(t, f.store, order); len(lists) != 0 {
+				t.Fatalf("the refused claim saved a list for %q", lists)
+			}
 
 			// The same recorder does count a real store failure.
 			f.server.WorkOrders.ReviewDiffBetween = func(context.Context, string, string, string) (string, error) { return deliveryPlainDiff, nil }
@@ -1632,6 +1725,9 @@ func TestCitedReviewDiffRefusal(t *testing.T) {
 			}
 			if _, found, err := f.store.GetClaimDelivery(f.ctx, order, stored.AttemptID); err != nil || !found {
 				t.Fatalf("the successful claim saved no list: found=%t err=%v", found, err)
+			}
+			if lists := savedClaimLists(t, f.store, order); !slices.Equal(lists, []string{stored.AttemptID}) {
+				t.Fatalf("the order holds lists for %q, want only %q", lists, stored.AttemptID)
 			}
 		})
 	}
