@@ -769,11 +769,12 @@ const pendingProposalsSelect = `
 
 func (s *Store) ListPendingProposals(ctx context.Context) ([]core.PendingProposal, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ListPendingProposals")
-	rows, err := documentRows(ctx, s.db, pendingProposalsSelect+`
+	raw, err := documentRows(ctx, s.db, pendingProposalsSelect+`
 		ORDER BY proposed_at,tier,proposal_id,version`, documentWorkspace(ctx), documentWorkspace(ctx), documentWorkspace(ctx), documentWorkspace(ctx))
 	if err != nil {
 		return nil, err
 	}
+	rows := ssBatchFailureRows(ctx, "ListPendingProposals", "proposals", raw)
 	defer rows.Close()
 	return scanPendingProposals(rows)
 }
@@ -795,7 +796,7 @@ func (s *Store) ListPendingProposalsForDocuments(ctx context.Context, documentID
 			args = append(args, id)
 		}
 	}
-	rows, err := documentRows(ctx, s.db, `
+	raw, err := documentRows(ctx, s.db, `
 		SELECT proposal_id,title,tier,version,origin_type,origin_id,target_kind,justification,proposed_at
 		FROM (
 			SELECT v.document_id AS proposal_id,d.title,'system_design' AS tier,v.version,
@@ -817,11 +818,12 @@ func (s *Store) ListPendingProposalsForDocuments(ctx context.Context, documentID
 	if err != nil {
 		return nil, err
 	}
+	rows := ssBatchFailureRows(ctx, "ListPendingProposalsForDocuments", "proposals", raw)
 	defer rows.Close()
 	return scanPendingProposals(rows)
 }
 
-func scanPendingProposals(rows *documentResultSet) ([]core.PendingProposal, error) {
+func scanPendingProposals(rows ssBatchRows) ([]core.PendingProposal, error) {
 	out := make([]core.PendingProposal, 0)
 	for rows.Next() {
 		item, err := scanPendingProposal(rows)
@@ -830,7 +832,10 @@ func scanPendingProposals(rows *documentResultSet) ([]core.PendingProposal, erro
 		}
 		out = append(out, item)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func scanPendingProposal(row documentScanner) (core.PendingProposal, error) {

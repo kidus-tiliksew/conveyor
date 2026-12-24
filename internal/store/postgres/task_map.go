@@ -231,6 +231,7 @@ func (s *Store) listTaskMapReferences(ctx context.Context, workspaceID string, t
 	if err != nil {
 		return nil, err
 	}
+	rows = pgBatchFailureRows(ctx, "listTaskMapReferences", "references", rows)
 	defer rows.Close()
 	var attachments []store.TaskMapAttachment
 	for rows.Next() {
@@ -290,6 +291,23 @@ ORDER BY e.task_id, e.at, e.id`, workspace(ctx), taskIDs, store.NextActionEventK
 	return out, nil
 }
 
+// pgBatchRowsHook replaces one named row set of a batch read, and
+// pgBatchRowsHookKey carries it in the context of one call.
+type pgBatchRowsHook func(read, set string, rows pgx.Rows) pgx.Rows
+
+type pgBatchRowsHookKey struct{}
+
+// pgBatchFailureRows returns rows unchanged unless the call's context carries
+// a hook. Only tests set one: a real database cannot be told to fail after a
+// chosen row, so the hook is how a test shows that a batch read returns
+// nothing with a late error. It reads no row itself.
+func pgBatchFailureRows(ctx context.Context, read, set string, rows pgx.Rows) pgx.Rows {
+	if hook, ok := ctx.Value(pgBatchRowsHookKey{}).(pgBatchRowsHook); ok {
+		return hook(read, set, rows)
+	}
+	return rows
+}
+
 // ListLatestSpecVersionNumbers reads each requested task's latest plan
 // version in one query, the version GetLatestSpecVersion returns.
 func (s *Store) ListLatestSpecVersionNumbers(ctx context.Context, taskIDs []string) (map[string]int, error) {
@@ -306,6 +324,7 @@ GROUP BY s.task_id`, workspace(ctx), taskIDs)
 	if err != nil {
 		return nil, err
 	}
+	rows = pgBatchFailureRows(ctx, "ListLatestSpecVersionNumbers", "specs", rows)
 	defer rows.Close()
 	for rows.Next() {
 		var taskID string
@@ -315,7 +334,10 @@ GROUP BY s.task_id`, workspace(ctx), taskIDs)
 		}
 		out[taskID] = version
 	}
-	return out, rows.Err()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // ListTaskHeads reads the requested tasks' identity, title, and state in one
@@ -330,6 +352,7 @@ func (s *Store) ListTaskHeads(ctx context.Context, taskIDs []string) (map[string
 	if err != nil {
 		return nil, err
 	}
+	rows = pgBatchFailureRows(ctx, "ListTaskHeads", "tasks", rows)
 	defer rows.Close()
 	for rows.Next() {
 		var head store.TaskHead
@@ -340,7 +363,10 @@ func (s *Store) ListTaskHeads(ctx context.Context, taskIDs []string) (map[string
 		head.State = core.TaskState(state)
 		out[head.ID] = head
 	}
-	return out, rows.Err()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // positiveInt64SQL accepts a JSON number token that Go decodes into a
@@ -603,6 +629,7 @@ ORDER BY t.id`, workspace(ctx), taskIDs)
 	if err != nil {
 		return nil, err
 	}
+	rows = pgBatchFailureRows(ctx, "ListOpenDependents", "dependents", rows)
 	defer rows.Close()
 	for rows.Next() {
 		var head store.TaskHead
@@ -613,7 +640,10 @@ ORDER BY t.id`, workspace(ctx), taskIDs)
 		head.State = core.TaskState(state)
 		out = append(out, head)
 	}
-	return out, rows.Err()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // designPinsSQL selects the latest decodable design add or remove per task
@@ -648,6 +678,7 @@ func (s *Store) ListTaskContextDesignPins(ctx context.Context, taskIDs, document
 	if err != nil {
 		return nil, err
 	}
+	rows = pgBatchFailureRows(ctx, "ListTaskContextDesignPins", "pins", rows)
 	defer rows.Close()
 	for rows.Next() {
 		var taskID, designID string
@@ -660,7 +691,10 @@ func (s *Store) ListTaskContextDesignPins(ctx context.Context, taskIDs, document
 		}
 		out[taskID][designID] = int(version)
 	}
-	return out, rows.Err()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // ListDocumentHeads reads requirement and System Design heads in one query;
@@ -679,6 +713,7 @@ WHERE workspace_id=$1 AND id=ANY($2::text[])`, workspace(ctx), ids)
 	if err != nil {
 		return nil, err
 	}
+	rows = pgBatchFailureRows(ctx, "ListDocumentHeads", "documents", rows)
 	defer rows.Close()
 	for rows.Next() {
 		var head store.DocumentHead
@@ -690,7 +725,10 @@ WHERE workspace_id=$1 AND id=ANY($2::text[])`, workspace(ctx), ids)
 		}
 		out[head.ID] = head
 	}
-	return out, rows.Err()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // ReadVerificationReviews reads ReadVerificationReview's verification tables
@@ -722,6 +760,7 @@ func (s *Store) ReadVerificationReviews(ctx context.Context, refs []store.Verifi
 			if err != nil {
 				return err
 			}
+			rows = pgBatchFailureRows(ctx, "ReadVerificationReviews", table, rows)
 			for rows.Next() {
 				v := db.VerificationRecord{Table: table, WorkspaceID: ws}
 				if err = rows.Scan(&v.ID, &v.TaskID, &v.ContextID, &v.RunID, &v.LogicalKey, &v.KeyHash, &v.State, &v.Body, &v.ExpiresAt); err != nil {
@@ -740,6 +779,7 @@ func (s *Store) ReadVerificationReviews(ctx context.Context, refs []store.Verifi
 		if err != nil {
 			return err
 		}
+		rows = pgBatchFailureRows(ctx, "ReadVerificationReviews", "work_orders", rows)
 		orders := map[string]core.WorkOrder{}
 		for rows.Next() {
 			order, err := scanWorkOrder(rows)
@@ -791,5 +831,10 @@ func (s *Store) ReadVerificationReviews(ctx context.Context, refs []store.Verifi
 		}
 		return nil
 	})
-	return out, err
+	// The orders are checked one by one as they are added, so a refusal leaves
+	// the earlier ones in the map.
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
