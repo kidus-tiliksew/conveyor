@@ -7,6 +7,7 @@ import (
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/lineagecontext"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/taskops"
 )
@@ -130,23 +131,27 @@ func (s *Service) authorityDivergence(ctx context.Context, order core.WorkOrder)
 	}
 	return core.CompareContextAuthority(order.ServedRequirementSnapshot, live.Requirements, order.GovernanceSnapshot, &governance), nil
 }
+
+// RefreshContext compares the claim's context with its earlier observations
+// and records what it saw. It reads no task body, plan, design text, or
+// snapshot: identities, versions, digests, and sizes answer the comparison.
 func (s *Service) RefreshContext(ctx context.Context, id, session, prior string) (core.ContextFreshness, error) {
 	if prior != "" && !core.ValidContextRevision(prior) {
 		return core.ContextFreshness{}, store.Refusef("invalid prior_revision")
 	}
-	order, err := s.authorized(ctx, id, session)
+	order, _, err := s.claimBoundOrder(ctx, id, session, claimRefresh)
 	if err != nil {
 		return core.ContextFreshness{}, store.ErrWorkOrderClaimUnauthorized
 	}
-	task, err := s.Store.GetTask(ctx, order.TaskID)
+	task, err := s.Store.GetDeliveryTask(ctx, order.TaskID)
 	if err != nil {
 		return core.ContextFreshness{}, store.ErrWorkOrderClaimUnauthorized
 	}
 	if err = store.ValidateContextClaim(ctx, task, order, order.AttemptID, session, time.Now()); err != nil {
 		return core.ContextFreshness{}, err
 	}
-	f := s.refreshContext(ctx, order, prior, "context.refresh_observed")
-	latest, err := s.authorized(ctx, id, session)
+	f := s.refreshClaimContext(ctx, task, order, prior)
+	latest, _, err := s.claimBoundOrder(ctx, id, session, claimRefresh)
 	if err != nil || latest.AttemptID != order.AttemptID {
 		return core.ContextFreshness{}, store.ErrWorkOrderClaimUnauthorized
 	}
@@ -154,4 +159,100 @@ func (s *Service) RefreshContext(ctx context.Context, id, session, prior string)
 		return core.ContextFreshness{}, err
 	}
 	return f, nil
+}
+
+// refreshClaimContext is refreshContext over the thin delivery reads. Its
+// selection equals the one that get_work_order records, so the two compare.
+func (s *Service) refreshClaimContext(ctx context.Context, task core.Task, order core.WorkOrder, prior string) core.ContextFreshness {
+	unavailable := core.ContextFreshness{SelectionSchema: 1, ComparisonStatus: "unavailable", Diagnostic: "refresh_unavailable"}
+	options := lineagecontext.Options{Task: &task}
+	if lineagecontext.HasParentItem(task) {
+		record, found, err := s.Store.GetClaimDelivery(ctx, order.ID, order.AttemptID)
+		if err != nil || !found {
+			// An older server made this claim and saved no parent descriptor.
+			// Without it the selection cannot be compared, as with a missing
+			// baseline. An observation of a selection without the parent item
+			// would mislead the next comparison, so none is recorded.
+			return unavailable
+		}
+		options.ParentItem = &record.Parent
+	}
+	pinned := order.Stage == core.StageReview || order.Stage == core.StageVerify
+	var authority store.DeliveryAuthority
+	if pinned {
+		var err error
+		authority, err = s.Store.GetDeliveryAuthority(ctx, order.ID)
+		if err != nil || authority.Requirements == nil || authority.Governance == nil {
+			return unavailable
+		}
+		options.PinnedRequirements = authority.Requirements
+	}
+	cfg, err := s.optionalConfig(ctx)
+	if err != nil {
+		return unavailable
+	}
+	lineage, err := lineagecontext.AssembleWithOptions(ctx, s.Store, lineagecontext.BudgetFromConfig(cfg), workOrderLineageRoots(order), order.TaskID, true, options)
+	if err != nil {
+		return unavailable
+	}
+	var snapshot core.ContextSnapshot
+	var divergence []core.ContextAuthorityDivergence
+	var comparisonErr error
+	if pinned {
+		snapshot = core.WithContextAuthority(lineage.Snapshot, "pinned", authority.Requirements, authority.Governance)
+		if order.Stage == core.StageVerify {
+			var live []core.ServedRequirementContext
+			var governance *core.GovernanceSnapshot
+			if live, governance, comparisonErr = s.liveDeliveryAuthority(ctx, cfg, task, true); comparisonErr == nil {
+				divergence = core.CompareContextAuthority(authority.Requirements, live, authority.Governance, governance)
+			}
+		}
+	} else {
+		live, governance, err := s.liveDeliveryAuthority(ctx, cfg, task, order.Stage == core.StageImplement)
+		if err != nil {
+			return unavailable
+		}
+		snapshot = core.WithContextAuthority(lineage.Snapshot, "live", live, governance)
+	}
+	f := s.observeContext(ctx, order, snapshot, prior, "context.refresh_observed", divergence)
+	if comparisonErr != nil && f.Diagnostic == "" {
+		f.Diagnostic = "authority_comparison_unavailable"
+	}
+	return f
+}
+
+// liveDeliveryAuthority resolves the task's current requirement versions and,
+// when designs is set, its current design versions without any design text.
+func (s *Service) liveDeliveryAuthority(ctx context.Context, cfg *config.Config, task core.Task, designs bool) ([]core.ServedRequirementContext, *core.GovernanceSnapshot, error) {
+	served, err := store.ServedRequirementsForDeliveryTask(ctx, s.Store, task, config.ServedRequirementAuthorityNodes(cfg))
+	if err != nil || !designs {
+		return served.Requirements, nil, err
+	}
+	events, err := s.Store.ListTaskDesignContextEvents(ctx, task.ID)
+	if err != nil {
+		return nil, nil, err
+	}
+	_, attached := store.ActiveTaskContextReferences(events)
+	live, err := s.Store.GetLiveDeliveryMetadata(ctx, task.Repo, attached)
+	if err != nil {
+		return nil, nil, err
+	}
+	return served.Requirements, &core.GovernanceSnapshot{Designs: live.Designs}, nil
+}
+
+// optionalConfig returns the workspace configuration, or nil when the service
+// has no provider.
+func (s *Service) optionalConfig(ctx context.Context) (*config.Config, error) {
+	if s.ConfigProvider == nil {
+		return nil, nil
+	}
+	return s.config(ctx)
+}
+
+// workOrderLineageRoots are the graph roots of one order's context.
+func workOrderLineageRoots(order core.WorkOrder) []core.LineageNode {
+	return []core.LineageNode{
+		{Type: core.LineageTask, ID: order.TaskID},
+		{Type: core.LineageWorkOrder, ID: order.ID},
+	}
 }

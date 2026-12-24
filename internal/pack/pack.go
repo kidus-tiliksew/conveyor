@@ -184,7 +184,25 @@ func WithGovernanceContract(role string, stage core.Stage, references core.Gover
 	return strings.TrimSpace(role) + RenderGovernanceContract(stage, references, delivery)
 }
 
+// WithGovernanceView is WithGovernanceContract for a view that already chose
+// the decisions it shows.
+func WithGovernanceView(role string, stage core.Stage, view core.GovernanceView, delivery GovernanceDelivery) string {
+	return strings.TrimSpace(role) + RenderGovernanceView(stage, view, delivery)
+}
+
+// RenderGovernanceContract renders the full references, with no decision left
+// out.
 func RenderGovernanceContract(stage core.Stage, references core.GovernanceReferences, delivery GovernanceDelivery) string {
+	note := core.ClaimDecisionReadNote
+	if delivery == GovernanceDeliveryInProcess {
+		note = core.InProcessDecisionNote
+	}
+	return RenderGovernanceView(stage, core.FullDecisionView(references, note), delivery)
+}
+
+// RenderGovernanceView renders the documents of one view, the decisions it
+// lists, and how many confirmed ones it leaves out.
+func RenderGovernanceView(stage core.Stage, references core.GovernanceView, delivery GovernanceDelivery) string {
 	var out strings.Builder
 	pinned := stage == core.StageReview || stage == core.StageVerify
 	if len(references.Designs) > 0 {
@@ -211,11 +229,7 @@ func RenderGovernanceContract(stage core.Stage, references core.GovernanceRefere
 			fmt.Fprintf(&out, "\n  reason: %q\n", reason)
 		}
 	}
-	if len(references.Decisions) > 0 {
-		renderDecisions(&out, references.Decisions, delivery)
-	} else if stage == core.StageReview {
-		out.WriteString("\n# Pinned decision authority\n\nNo confirmed or superseded decisions existed when this review authority was pinned.\n")
-	}
+	renderDecisions(&out, stage, references)
 	if stage == core.StageImplement {
 		out.WriteString("\n# Authority conflicts\n\nA task implements confirmed authority and never changes it: author no requirement, System Design, or decision version. If the approved plan conflicts with the repository while confirmed documents stand, use `request_plan_revision`. If the work would require changing a confirmed document, stop and release at an authority-conflict checkpoint as the role states, citing the confirmed clauses in conflict and describing the conflict in the decision request.\n")
 	}
@@ -270,15 +284,33 @@ func renderDesignGroup(out *strings.Builder, designs []core.GovernanceDesignRefe
 	}
 }
 
-// renderDecisions lists each confirmed decision on one line (AC-1.3).
-// get_decision stays refused to agent credentials, so this text promises only
-// the read a credential actually has.
-func renderDecisions(out *strings.Builder, decisions []core.GovernanceDecisionReference, delivery GovernanceDelivery) {
-	out.WriteString("\n# Pinned decision authority\n\nDecisions are workspace-wide and citable independently of repository-scoped System Design governance. Confirmed decisions belong in cited_ids; superseded decisions are findings in superseded_ids. Each line summarizes one statement.")
-	if delivery == GovernanceDeliveryMCP {
-		out.WriteString(" `get_decision` serves a user credential and refuses an agent credential, so an agent session works from these summaries and reports any it cannot resolve.")
+// renderDecisions lists each decision of the view on one line and always
+// states how many confirmed decisions it leaves out and how to read them. An
+// authority with no decision, a saved list that is empty, and a missing list
+// are three different facts, so each has its own sentence.
+func renderDecisions(out *strings.Builder, stage core.Stage, view core.GovernanceView) {
+	out.WriteString("\n# Pinned decision authority\n\n")
+	switch {
+	case !view.HasDecisions() && stage == core.StageReview:
+		out.WriteString("No confirmed or superseded decisions existed when this review authority was pinned.\n")
+	case !view.HasDecisions():
+		out.WriteString("The authority of this order holds no confirmed or superseded decision.\n")
+	default:
+		out.WriteString("Decisions are workspace-wide and citable independently of repository-scoped System Design governance. Confirmed decisions belong in cited_ids; superseded decisions are findings in superseded_ids.")
+		switch {
+		case len(view.Decisions) > 0:
+			out.WriteString(" The list shows only the decisions that the task, the approved plan, an attached design, or a design covering the diff cites. Each line summarizes one statement.\n\n")
+		case view.Selected():
+			out.WriteString(" The task, the approved plan, the attached designs, and the designs covering the diff cite none of them.\n")
+		default:
+			out.WriteString(" These instructions have no saved list of cited decisions.\n")
+		}
 	}
-	out.WriteString("\n\n")
+	renderDecisionLines(out, view.Decisions)
+	fmt.Fprintf(out, "\nConfirmed decisions left out of this list: %d. %s\n", view.OmittedDecisionCount, view.DecisionListNote)
+}
+
+func renderDecisionLines(out *strings.Builder, decisions []core.GovernanceDecisionReference) {
 	var superseded []string
 	for _, decision := range decisions {
 		if decision.Status == core.DecisionConfirmed {
