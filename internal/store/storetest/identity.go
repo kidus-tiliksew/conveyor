@@ -2858,27 +2858,39 @@ func accountArchived(t *testing.T, c *accountCase) {
 	step(accountResult("deactivated", 2, both...))
 }
 
+// lineageLinks returns every projected link of the first workspace as text that
+// holds each stored field, its provenance included, in a fixed order.
+func (c *accountCase) lineageLinks(t *testing.T) []string {
+	t.Helper()
+	stored, err := c.st.ListLineageLinks(c.ctx)
+	requireOK(t, err)
+	var out []string
+	for _, link := range stored {
+		out = append(out, oauthJSONText(t, link))
+	}
+	slices.Sort(out)
+	return out
+}
+
+// dependentTask creates a task that depends on another one, which is a real
+// relation for the lineage projector.
+func (c *accountCase) dependentTask(t *testing.T) (task, dependency string) {
+	t.Helper()
+	first := createTask(t, c.st, c.ctx, c.x.Workspace, core.TaskQueued, core.StageImplement)
+	second := core.NewTaskID()
+	requireOK(t, c.st.CreateTaskWithDependencies(c.ctx, core.Task{ID: second, Workspace: c.x.Workspace, Repo: "conveyor", BaseBranch: "main", Branch: "conveyor/task-" + second,
+		Title: "Dependent", State: core.TaskQueued, NextStage: core.StageImplement, CreatedAt: time.Now().UTC().Truncate(time.Microsecond)}, []string{first}))
+	return second, first
+}
+
 // accountRebuild proves that the two events belong to the deployment alone and
 // give the lineage projector nothing to project.
 func accountRebuild(t *testing.T, c *accountCase) {
 	user := c.user(t, "account-rebuild@example.test")
 	c.grantIn(t, user.Email, c.x.Workspace, core.WorkspaceRoleOperator)
-	links := func() []string {
-		t.Helper()
-		stored, err := c.st.ListLineageLinks(c.ctx)
-		requireOK(t, err)
-		var out []string
-		for _, link := range stored {
-			out = append(out, oauthJSONText(t, link))
-		}
-		slices.Sort(out)
-		return out
-	}
+	links := func() []string { t.Helper(); return c.lineageLinks(t) }
 	empty := links()
-	first := createTask(t, c.st, c.ctx, c.x.Workspace, core.TaskQueued, core.StageImplement)
-	second := core.NewTaskID()
-	requireOK(t, c.st.CreateTaskWithDependencies(c.ctx, core.Task{ID: second, Workspace: c.x.Workspace, Repo: "conveyor", BaseBranch: "main", Branch: "conveyor/task-" + second,
-		Title: "Dependent", State: core.TaskQueued, NextStage: core.StageImplement, CreatedAt: time.Now().UTC().Truncate(time.Microsecond)}, []string{first}))
+	c.dependentTask(t)
 	projected := links()
 	if len(projected) <= len(empty) {
 		t.Fatalf("the projector made %d links from a task dependency", len(projected)-len(empty))
@@ -3059,6 +3071,25 @@ func accountConcurrent(t *testing.T, factory Factory) {
 				return err
 			},
 			check: refusedCredential(0)},
+		{name: "a member's recovery link", wait: IdentityWaitEmail, first: plain,
+			setup: func(t *testing.T, c *accountCase, user core.IdentityUser) {
+				c.grantIn(t, user.Email, c.second, core.WorkspaceRoleViewer)
+			},
+			contend: func(c *accountCase, ctx context.Context, user core.IdentityUser) (err error) {
+				link, err = c.st.IssueMemberRecoveryLink(store.WithWorkspace(ctx, c.second), c.second, user.ID)
+				return err
+			},
+			// The account was active when the operator asked, and off when the
+			// link would have been stored.
+			check: func(t *testing.T, c *accountCase, user core.IdentityUser, err error) {
+				state := c.snapshot(t, user)
+				if !errors.Is(err, store.ErrNotFound) || link != (core.IssuedSignInLink{}) || len(state.table(RevocationLinks)) != 0 {
+					t.Fatalf("a recovery link after the deactivation: err=%v, %d stored links", err, len(state.table(RevocationLinks)))
+				}
+				if len(state.table(RevocationBindings)) != 1 {
+					t.Fatal("the refused member holds no role, so the case proves nothing about the status")
+				}
+			}},
 		{name: "a password sign-in", wait: IdentityWaitAccount, first: plain,
 			setup: func(t *testing.T, c *accountCase, user core.IdentityUser) {
 				requireOK(t, c.st.SetOwnPassword(c.x.Context, user.ID, c.session(t, user.Email).ID, "", password))
@@ -3184,4 +3215,484 @@ func (c *accountCase) accountID(t *testing.T, email string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// memberLinkCase is one fresh deployment for the recovery link cases.
+type memberLinkCase struct {
+	*accountCase
+	links revocationCase
+}
+
+// runMemberRecoveryLink covers the link that an operator sends to a member.
+// Each case has a deployment of its own.
+func runMemberRecoveryLink(t *testing.T, factory Factory) {
+	for _, test := range []struct {
+		name string
+		run  func(*testing.T, *memberLinkCase)
+	}{
+		{"member", memberLinkIssued},
+		{"self", memberLinkSelf},
+		{"sender", memberLinkSender},
+		{"unknown", memberLinkUnknown},
+		{"inactive", memberLinkInactive},
+		{"foreign", memberLinkForeign},
+		{"removed", memberLinkRemoved},
+		{"archived", memberLinkArchived},
+		{"replace", memberLinkReplace},
+		{"auditFault", memberLinkAuditFault},
+		{"outcome", memberLinkOutcome},
+		{"pending", memberLinkPending},
+		{"publicNamed", memberLinkPublicNamed},
+		{"replay", memberLinkReplay},
+		{"replayControl", memberLinkReplayControl},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			c := newAccountCase(t, factory)
+			test.run(t, &memberLinkCase{accountCase: c, links: revocationCase{x: c.x, st: c.st, ctx: c.ctx, owner: c.owner, second: c.second}})
+		})
+	}
+}
+
+// member makes an active account with a role in workspace.
+func (c *memberLinkCase) member(t *testing.T, email, workspace string, role core.WorkspaceRole) core.IdentityUser {
+	t.Helper()
+	return memberWith(t, c.st, c.ctx, email, workspace, role)
+}
+
+// in is the request context of sender for an act in workspace.
+func (c *memberLinkCase) in(workspace string, sender core.IdentityUser) context.Context {
+	return store.WithWorkspace(userContext(c.x.Context, sender.ID), workspace)
+}
+
+// send has sender issue a recovery link, and proves everything that the act
+// stored: one new link that names the member, the end of each earlier unused
+// link, one issue event, and one workspace event that names the workspace, the
+// member and the sender and holds nothing of the link.
+func (c *memberLinkCase) send(t *testing.T, workspace string, sender, member core.IdentityUser) (core.IssuedSignInLink, RevocationRow) {
+	t.Helper()
+	before := c.links.state(t, member.Email)
+	link, err := c.st.IssueMemberRecoveryLink(c.in(workspace, sender), workspace, member.ID)
+	requireOK(t, err)
+	row := c.links.issued(t, member.Email, link)
+	if row.UserID != member.ID {
+		t.Fatalf("the link names account %q, want %s", row.UserID, member.ID)
+	}
+	after := c.links.state(t, member.Email)
+	for _, table := range []string{RevocationUsers, RevocationSessions, RevocationBindings, RevocationInvitations} {
+		requireSameRows(t, "recovery link", before.table(table), after.table(table))
+	}
+	kept := slices.DeleteFunc(after.table(RevocationLinks), func(stored RevocationRow) bool { return stored.ID == row.ID })
+	earlier := before.table(RevocationLinks)
+	if len(kept) != len(earlier) {
+		t.Fatalf("the act left %d earlier links of %d", len(kept), len(earlier))
+	}
+	for i, old := range earlier {
+		if !old.RedeemedAt.IsZero() {
+			requireSameRows(t, "a used link", earlier[i:i+1], kept[i:i+1])
+			continue
+		}
+		if kept[i].ID != old.ID || kept[i].UserID != old.UserID || !kept[i].ExpiresAt.Equal(old.ExpiresAt) || kept[i].RedeemedAt.IsZero() {
+			t.Fatalf("earlier link %s is unused=%v or changed more than its use time", old.ID, kept[i].RedeemedAt.IsZero())
+		}
+	}
+
+	actor := store.UserActorID(sender.ID)
+	issued := requireAppended(t, "recovery link deployment ledger", before.deployment, after.deployment)
+	if len(issued) != 1 || issued[0].Kind != "identity.signin_link_issued" || issued[0].ActorID != actor || issued[0].ActorRole != core.ActorUser {
+		t.Fatalf("the act recorded %d deployment events, want one issue by the sender", len(issued))
+	}
+	if payload := eventPayload(t, issued[0]); !reflect.DeepEqual(payload, map[string]any{"signin_link_id": row.ID, "email": member.Email}) {
+		t.Fatalf("the issue event has %d keys or other values than the link ID and the email", len(payload))
+	}
+	for scope := range before.workspace {
+		added := requireAppended(t, "recovery link ledger of "+scope, before.workspace[scope], after.workspace[scope])
+		if scope != workspace {
+			if len(added) != 0 {
+				t.Fatalf("the act recorded %d events in %s", len(added), scope)
+			}
+			continue
+		}
+		if len(added) != 1 || added[0].Kind != "workspace.member_recovery_link_sent" {
+			t.Fatalf("the act recorded %d events in the workspace, want one recovery link", len(added))
+		}
+		if added[0].ActorID != actor || added[0].ActorRole != core.ActorUser {
+			t.Fatalf("the recovery link's actor is %s with role %s, want the sender %s", added[0].ActorID, added[0].ActorRole, actor)
+		}
+		if added[0].TaskID != "" || added[0].JobID != "" {
+			t.Fatalf("the recovery link names task %q and job %q", added[0].TaskID, added[0].JobID)
+		}
+		var keys []string
+		payload := eventPayload(t, added[0])
+		for key := range payload {
+			keys = append(keys, key)
+		}
+		slices.Sort(keys)
+		if !slices.Equal(keys, []string{"sent_by", "user_id", "workspace_id"}) {
+			t.Fatalf("the recovery link's event has the keys %v, want sent_by, user_id and workspace_id", keys)
+		}
+		if payload["workspace_id"] != workspace || payload["user_id"] != member.ID || payload["sent_by"] != sender.ID {
+			t.Fatal("the recovery link's event names another workspace, member or sender")
+		}
+	}
+	for _, event := range append(slices.Clone(issued), c.workspaceLedger(t, workspace)...) {
+		if strings.Contains(string(event.Payload), link.Value) || strings.Contains(string(event.Payload), "cv_signin_") {
+			t.Fatalf("event %d of kind %s holds a link", event.ID, event.Kind)
+		}
+	}
+	return link, row
+}
+
+func (c *memberLinkCase) workspaceLedger(t *testing.T, workspace string) []core.Event {
+	t.Helper()
+	return workspaceEventsOf(t, c.x, workspace, "workspace.member_recovery_link_sent")
+}
+
+// refuse proves that userID gets no link in workspace: the answer is not
+// found with an empty result, and no row or ledger changes. watched is the
+// address whose rows are compared.
+func (c *memberLinkCase) refuse(t *testing.T, workspace, userID, watched string) {
+	t.Helper()
+	before := c.links.state(t, watched)
+	link, err := c.st.IssueMemberRecoveryLink(c.in(workspace, c.owner), workspace, userID)
+	if !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("a recovery link for a refused user answered %v, want not found", err)
+	}
+	if link != (core.IssuedSignInLink{}) {
+		t.Fatalf("a refusal answered an email=%v and a link=%v", link.Email != "", link.Value != "")
+	}
+	requireSameState(t, "a refused recovery link", before, c.links.state(t, watched))
+}
+
+// hostLink issues a link on the host, so a refusal has an unused link that it
+// could end.
+func (c *memberLinkCase) hostLink(t *testing.T, email string) (core.IssuedSignInLink, RevocationRow) {
+	t.Helper()
+	link, err := c.st.IssueSignInLink(systemContext(c.x.Context), email)
+	requireOK(t, err)
+	return link, c.links.issued(t, email, link)
+}
+
+// memberLinkIssued sends a link as an operator who does not own the
+// deployment, and the member signs in with it and keeps the same role.
+func memberLinkIssued(t *testing.T, c *memberLinkCase) {
+	operator := c.member(t, "link-operator@example.test", c.second, core.WorkspaceRoleOperator)
+	member := c.member(t, "link-member@example.test", c.second, core.WorkspaceRoleExecutor)
+	c.grantIn(t, member.Email, c.x.Workspace, core.WorkspaceRoleViewer)
+	link, row := c.send(t, c.second, operator, member)
+	c.links.redeemed(t, member.Email, link, row, map[string]core.WorkspaceRole{c.second: core.WorkspaceRoleExecutor, c.x.Workspace: core.WorkspaceRoleViewer})
+}
+
+// memberLinkSelf lets an operator send a link to themselves.
+func memberLinkSelf(t *testing.T, c *memberLinkCase) {
+	operator := c.member(t, "link-self@example.test", c.second, core.WorkspaceRoleOperator)
+	link, row := c.send(t, c.second, operator, operator)
+	c.links.redeemed(t, operator.Email, link, row, map[string]core.WorkspaceRole{c.second: core.WorkspaceRoleOperator})
+}
+
+// memberLinkSender refuses a caller whose credential, actor or workspace does
+// not name the person that the event would name.
+func memberLinkSender(t *testing.T, c *memberLinkCase) {
+	member := c.member(t, "link-sender@example.test", c.x.Workspace, core.WorkspaceRoleViewer)
+	person := c.in(c.x.Workspace, c.owner)
+	before := c.links.state(t, member.Email)
+	for _, caller := range []struct {
+		name string
+		ctx  context.Context
+	}{
+		{"no credential", store.WithWorkspace(systemContext(c.x.Context), c.x.Workspace)},
+		{"another actor", store.WithActor(person, store.Actor{ID: store.UserActorID(member.ID), Role: core.ActorUser})},
+		{"no person", store.WithCredential(person, core.AuthenticatedCredential{ID: "conformance", Kind: core.CredentialUser})},
+		{"another workspace", store.WithWorkspace(person, c.second)},
+	} {
+		link, err := c.st.IssueMemberRecoveryLink(caller.ctx, c.x.Workspace, member.ID)
+		if err == nil || errors.Is(err, store.ErrNotFound) || link != (core.IssuedSignInLink{}) {
+			t.Fatalf("%s: error=%v, email=%v, link=%v, want a failure with an empty result", caller.name, err, link.Email != "", link.Value != "")
+		}
+	}
+	requireSameState(t, "a caller without a matching person", before, c.links.state(t, member.Email))
+	c.send(t, c.x.Workspace, c.owner, member)
+}
+
+// memberLinkUnknown refuses an ID that names nobody, also one that differs
+// from a member's only by case or by space.
+func memberLinkUnknown(t *testing.T, c *memberLinkCase) {
+	member := c.member(t, "link-unknown@example.test", c.x.Workspace, core.WorkspaceRoleViewer)
+	c.hostLink(t, member.Email)
+	for _, id := range []string{"usr_missing", "", member.ID + " ", " " + member.ID, strings.ToUpper(member.ID), member.Email} {
+		c.refuse(t, c.x.Workspace, id, member.Email)
+	}
+	c.refuse(t, c.x.Workspace+"-missing", member.ID, member.Email)
+	c.send(t, c.x.Workspace, c.owner, member)
+}
+
+// memberLinkInactive refuses a deactivated account that still holds its role,
+// and serves the same account once it is active again.
+func memberLinkInactive(t *testing.T, c *memberLinkCase) {
+	member := c.member(t, "link-inactive@example.test", c.x.Workspace, core.WorkspaceRoleViewer)
+	c.hostLink(t, member.Email)
+	c.act(t, deactivateAct, c.ctx, member.Email, accountResult("deactivated", 0))
+	if held := c.links.state(t, member.Email).roles(RevocationBindings); held[c.x.Workspace] != core.WorkspaceRoleViewer {
+		t.Fatalf("the deactivated account holds %v, want its role", held)
+	}
+	c.refuse(t, c.x.Workspace, member.ID, member.Email)
+	c.act(t, reactivateAct, c.ctx, member.Email, accountResult("active", 0))
+	c.send(t, c.x.Workspace, c.owner, member)
+}
+
+// memberLinkForeign refuses a person whose only role is in another workspace,
+// although the sender operates both, and leaves that person's own link.
+func memberLinkForeign(t *testing.T, c *memberLinkCase) {
+	c.grantIn(t, c.owner.Email, c.second, core.WorkspaceRoleOperator)
+	member := c.member(t, "link-foreign@example.test", c.second, core.WorkspaceRoleViewer)
+	link, row := c.hostLink(t, member.Email)
+	c.refuse(t, c.x.Workspace, member.ID, member.Email)
+	c.links.redeemed(t, member.Email, link, row, map[string]core.WorkspaceRole{c.second: core.WorkspaceRoleViewer})
+	c.send(t, c.second, c.owner, member)
+}
+
+// memberLinkRemoved refuses an active account that lost its role.
+func memberLinkRemoved(t *testing.T, c *memberLinkCase) {
+	member := c.member(t, "link-removed@example.test", c.x.Workspace, core.WorkspaceRoleViewer)
+	c.send(t, c.x.Workspace, c.owner, member)
+	requireOK(t, c.st.RevokeWorkspaceRole(c.ctx, member.ID, c.x.Workspace))
+	c.refuse(t, c.x.Workspace, member.ID, member.Email)
+	c.grantIn(t, member.Email, c.x.Workspace, core.WorkspaceRoleViewer)
+	c.send(t, c.x.Workspace, c.owner, member)
+}
+
+// memberLinkArchived refuses a member of an archived workspace, and serves the
+// same member after the restore.
+func memberLinkArchived(t *testing.T, c *memberLinkCase) {
+	c.grantIn(t, c.owner.Email, c.second, core.WorkspaceRoleOperator)
+	member := c.member(t, "link-archived@example.test", c.second, core.WorkspaceRoleViewer)
+	c.hostLink(t, member.Email)
+	workspace, err := c.st.GetWorkspace(c.ctx, c.second)
+	requireOK(t, err)
+	_, err = c.st.ArchiveWorkspace(c.ctx, c.second, workspace.Name)
+	requireOK(t, err)
+	c.refuse(t, c.second, member.ID, member.Email)
+	_, err = c.st.RestoreWorkspace(c.ctx, c.second)
+	requireOK(t, err)
+	c.send(t, c.second, c.owner, member)
+}
+
+// memberLinkReplace proves that only the newest link works.
+func memberLinkReplace(t *testing.T, c *memberLinkCase) {
+	member := c.member(t, "link-replace@example.test", c.x.Workspace, core.WorkspaceRoleViewer)
+	first, row := c.send(t, c.x.Workspace, c.owner, member)
+	second, newest := c.send(t, c.x.Workspace, c.owner, member)
+	if first.Value == second.Value || row.ID == newest.ID {
+		t.Fatal("the second link repeats the first")
+	}
+	c.links.refused(t, member.Email, first, row)
+	c.links.redeemed(t, member.Email, second, newest, map[string]core.WorkspaceRole{c.x.Workspace: core.WorkspaceRoleViewer})
+}
+
+// memberLinkAuditFault proves that the link is stored before its event is
+// recorded, and that a failure at either step leaves no link and no event and
+// keeps the earlier link.
+func memberLinkAuditFault(t *testing.T, c *memberLinkCase) {
+	member := c.member(t, "link-audit@example.test", c.x.Workspace, core.WorkspaceRoleViewer)
+	earlier, row := c.hostLink(t, member.Email)
+	before := c.links.state(t, member.Email)
+	broken := errors.New("the step cannot finish")
+	attempt := func(failAt string) ([]string, core.IssuedSignInLink, error) {
+		var stages []string
+		ctx := store.WithIdentityTestHook(c.in(c.x.Workspace, c.owner), func(stage string) error {
+			if stage != store.IdentityHookSignInLinkStored && stage != store.IdentityHookRecoveryLinkAudit {
+				return nil
+			}
+			stages = append(stages, stage)
+			if stage == failAt {
+				return broken
+			}
+			return nil
+		})
+		link, err := c.st.IssueMemberRecoveryLink(ctx, c.x.Workspace, member.ID)
+		return stages, link, err
+	}
+	both := []string{store.IdentityHookSignInLinkStored, store.IdentityHookRecoveryLinkAudit}
+	for _, fault := range []struct {
+		stage string
+		want  []string
+	}{{store.IdentityHookRecoveryLinkAudit, both}, {store.IdentityHookSignInLinkStored, both[:1]}} {
+		stages, link, err := attempt(fault.stage)
+		if !slices.Equal(stages, fault.want) {
+			t.Fatalf("the act ran the steps %v, want %v", stages, fault.want)
+		}
+		if !errors.Is(err, broken) || link != (core.IssuedSignInLink{Email: member.Email}) {
+			t.Fatalf("a failure at %s answered error=%v, link=%v, want the failure with only the member's email", fault.stage, err, link.Value != "")
+		}
+		requireSameState(t, "a failure at "+fault.stage, before, c.links.state(t, member.Email))
+	}
+	c.links.redeemed(t, member.Email, earlier, row, map[string]core.WorkspaceRole{c.x.Workspace: core.WorkspaceRoleViewer})
+	if stages, link, err := attempt(""); err != nil || link.Value == "" || !slices.Equal(stages, both) {
+		t.Fatalf("the act without a failure ran %v and answered error=%v, link=%v", stages, err, link.Value != "")
+	}
+}
+
+// memberLinkOutcome proves that a delivery outcome is recorded for a member
+// who has no invitation, once for each delivery.
+func memberLinkOutcome(t *testing.T, c *memberLinkCase) {
+	member := c.member(t, "link-outcome@example.test", c.x.Workspace, core.WorkspaceRoleViewer)
+	c.send(t, c.x.Workspace, c.owner, member)
+	if pending := c.links.state(t, member.Email).table(RevocationInvitations); len(pending) != 0 {
+		t.Fatalf("the member has %d invitations, want none", len(pending))
+	}
+	for _, outcome := range []string{"fallback", "sent", "failed"} {
+		before := c.links.state(t, member.Email)
+		requireOK(t, c.st.RecordInvitationDelivery(c.in(c.x.Workspace, c.owner), member.Email, outcome))
+		after := c.links.state(t, member.Email)
+		added := requireAppended(t, outcome+" outcome", before.deployment, after.deployment)
+		if len(added) != 1 || added[0].Kind != "identity.invitation_delivery_"+outcome || added[0].ActorID != store.UserActorID(c.owner.ID) || added[0].ActorRole != core.ActorUser {
+			t.Fatalf("the %s outcome recorded %d deployment events, want one by the sender", outcome, len(added))
+		}
+		if payload := eventPayload(t, added[0]); !reflect.DeepEqual(payload, map[string]any{"email": member.Email}) {
+			t.Fatalf("the %s outcome has %d keys or another value than the member's email", outcome, len(payload))
+		}
+		before.deployment = after.deployment
+		requireSameState(t, outcome+" outcome", before, after)
+	}
+	before := c.links.state(t, member.Email)
+	if err := c.st.RecordInvitationDelivery(c.in(c.x.Workspace, c.owner), member.Email, "lost"); err == nil {
+		t.Fatal("an unknown outcome was recorded")
+	}
+	requireSameState(t, "an unknown outcome", before, c.links.state(t, member.Email))
+}
+
+// invited gives an account with a role a pending invitation in each workspace,
+// through the public acts: a deactivated account is invited, not bound.
+func (c *memberLinkCase) invited(t *testing.T, member core.IdentityUser, workspaces ...string) {
+	t.Helper()
+	c.act(t, deactivateAct, c.ctx, member.Email, accountResult("deactivated", 0))
+	for _, workspace := range workspaces {
+		c.links.grant(t, member.Email, workspace, core.WorkspaceRoleMaintainer)
+	}
+	c.act(t, reactivateAct, c.ctx, member.Email, accountResult("active", 0))
+}
+
+// signsIn redeems a link that names member, and proves that the redemption
+// opened one session and left every role and invitation as it was.
+func (c *memberLinkCase) signsIn(t *testing.T, member core.IdentityUser, link core.IssuedSignInLink) {
+	t.Helper()
+	before := c.links.state(t, member.Email)
+	session, user, err := c.st.RedeemSignInLink(c.x.Context, link.Value)
+	requireOK(t, err)
+	after := c.links.state(t, member.Email)
+	if user.ID != member.ID || session.UserID != member.ID || len(after.table(RevocationSessions)) != len(before.table(RevocationSessions))+1 {
+		t.Fatalf("the link signed in %q with %d sessions, want %s with one more", user.ID, len(after.table(RevocationSessions)), member.ID)
+	}
+	for _, table := range []string{RevocationUsers, RevocationBindings, RevocationInvitations} {
+		requireSameRows(t, "redemption of a recovery link", before.table(table), after.table(table))
+	}
+	for scope := range before.workspace {
+		if added := requireAppended(t, "redemption ledger of "+scope, before.workspace[scope], after.workspace[scope]); len(added) != 0 {
+			t.Fatalf("the redemption recorded %d events in %s", len(added), scope)
+		}
+	}
+}
+
+// memberLinkPending proves that a recovery link leaves the member's pending
+// invitations pending, here and elsewhere, and that the end of an invitation
+// still ends an unused recovery link.
+func memberLinkPending(t *testing.T, c *memberLinkCase) {
+	member := c.member(t, "link-pending@example.test", c.x.Workspace, core.WorkspaceRoleViewer)
+	c.invited(t, member, c.x.Workspace, c.second)
+	held := c.links.state(t, member.Email)
+	if roles := held.roles(RevocationInvitations); len(roles) != 2 || held.roles(RevocationBindings)[c.x.Workspace] != core.WorkspaceRoleViewer {
+		t.Fatalf("the member has the invitations %v and the roles %v, want two and the first role", roles, held.roles(RevocationBindings))
+	}
+	link, _ := c.send(t, c.x.Workspace, c.owner, member)
+	c.signsIn(t, member, link)
+	for _, workspace := range []string{c.second, c.x.Workspace} {
+		link, row := c.send(t, c.x.Workspace, c.owner, member)
+		requireRevoked := c.links.revoke(t, member.Email, workspace)
+		c.links.refused(t, member.Email, link, row)
+		requireRevoked(t)
+	}
+	link, _ = c.send(t, c.x.Workspace, c.owner, member)
+	c.signsIn(t, member, link)
+}
+
+// memberLinkPublicNamed repeats the revocation of a link that names an
+// account with the public account acts, beside a twin that nobody revokes.
+func memberLinkPublicNamed(t *testing.T, c *memberLinkCase) {
+	resent := func(email string) (core.IdentityUser, core.IssuedSignInLink, RevocationRow) {
+		user := c.user(t, email)
+		c.invited(t, user, c.x.Workspace)
+		link, err := c.st.IssueInvitationSignInLink(c.ctx, c.x.Workspace, email, store.SignInLinkResend)
+		requireOK(t, err)
+		row := c.links.issued(t, email, link)
+		if row.UserID != user.ID {
+			t.Fatalf("the resent link names account %q, want %s", row.UserID, user.ID)
+		}
+		return user, link, row
+	}
+	user, link, row := resent("link-named@example.test")
+	twin, kept, _ := resent("link-named-twin@example.test")
+	requireRevoked := c.links.revoke(t, user.Email, c.x.Workspace)
+	after := c.links.refused(t, user.Email, link, row)
+	requireRevoked(t)
+	if users := after.table(RevocationUsers); len(users) != 1 || users[0].ID != user.ID || users[0].Value != "active" || len(after.table(RevocationSessions)) != 0 {
+		t.Fatalf("the refused link left %d accounts and %d sessions, want the same active account without a session", len(users), len(after.table(RevocationSessions)))
+	}
+	c.signsIn(t, twin, kept)
+}
+
+// memberLinkReplay proves that the event gives the lineage projector nothing
+// to project, now or in a rebuild.
+func memberLinkReplay(t *testing.T, c *memberLinkCase) {
+	c.dependentTask(t)
+	projected := c.lineageLinks(t)
+	if len(projected) == 0 {
+		t.Fatal("the projector made no link from a task dependency")
+	}
+	c.send(t, c.x.Workspace, c.owner, c.member(t, "link-replay@example.test", c.x.Workspace, core.WorkspaceRoleViewer))
+	if after := c.lineageLinks(t); !slices.Equal(after, projected) {
+		t.Fatalf("the recovery link changed the projected links from %d to %d", len(projected), len(after))
+	}
+	events := c.workspaceLedger(t, c.x.Workspace)
+	if len(events) != 1 {
+		t.Fatalf("the workspace holds %d recovery link events, want 1", len(events))
+	}
+	if projection := store.ProjectLineageEvent(c.x.Workspace, events[0]); !reflect.DeepEqual(projection, store.LineageEventProjection{}) {
+		t.Fatalf("the event projects %d links and suppresses %d, want none", len(projection.Links), len(projection.Suppresses))
+	}
+	result, err := c.st.RebuildLineage(c.ctx, core.LineageRebuildRequest{Reason: "recovery link conformance", RequestID: core.NewTaskID()})
+	requireOK(t, err)
+	if result.Projected == 0 {
+		t.Fatal("the rebuild projected no link")
+	}
+	if after := c.lineageLinks(t); !slices.Equal(after, projected) {
+		t.Fatalf("the rebuild changed the projected links from %d to %d", len(projected), len(after))
+	}
+}
+
+// memberLinkReplayControl proves that a rebuild does replay events: it brings
+// back a link that a recorded dependency event names and that is missing.
+func memberLinkReplayControl(t *testing.T, c *memberLinkCase) {
+	if c.x.SeedEvents == nil {
+		t.Fatal("conformance fixture must provide SeedEvents for the recovery link cases")
+	}
+	first := createTask(t, c.st, c.ctx, c.x.Workspace, core.TaskQueued, core.StageImplement)
+	second := createTask(t, c.st, c.ctx, c.x.Workspace, core.TaskQueued, core.StageImplement)
+	before := c.lineageLinks(t)
+	c.x.SeedEvents(t, c.ctx, 0, []core.Event{{ID: 1, TaskID: second, Kind: "task.dependency_added", At: time.Now().UTC().Truncate(time.Microsecond),
+		Payload: core.JSONPayload(map[string]any{"task_id": second, "depends_on_task_id": first})}})
+	if missing := c.lineageLinks(t); !slices.Equal(missing, before) {
+		t.Fatalf("the seeded event projected %d links by itself", len(missing)-len(before))
+	}
+	_, err := c.st.RebuildLineage(c.ctx, core.LineageRebuildRequest{Reason: "recovery link control", RequestID: core.NewTaskID()})
+	requireOK(t, err)
+	restored := 0
+	stored, err := c.st.ListLineageLinks(c.ctx)
+	requireOK(t, err)
+	for _, link := range stored {
+		if link.Kind == "depends_on" && link.SrcID == second && link.DstID == first {
+			restored++
+		}
+	}
+	if restored != 1 {
+		t.Fatalf("the rebuild restored %d dependency links, want 1", restored)
+	}
 }

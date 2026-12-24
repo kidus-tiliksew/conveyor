@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"maps"
 	"net/mail"
 	"sort"
 	"strings"
@@ -599,7 +600,7 @@ func (m *volatileMemory) IssueSignInLink(ctx context.Context, email string) (cor
 	if !hasUser && !invited {
 		return core.IssuedSignInLink{}, ErrNotFound
 	}
-	return m.storeSignInLinkLocked(ctx, id, email, value, hash), nil
+	return m.storeSignInLinkLocked(ctx, id, email, value, hash, nil)
 }
 
 // IssueInvitationSignInLink implements InvitationSessionStore. It issues a
@@ -646,7 +647,10 @@ func (m *volatileMemory) IssueInvitationSignInLink(ctx context.Context, workspac
 			return core.IssuedSignInLink{}, err
 		}
 	}
-	issued := m.storeSignInLinkLocked(ctx, id, email, value, hash)
+	issued, err := m.storeSignInLinkLocked(ctx, id, email, value, hash, nil)
+	if err != nil {
+		return core.IssuedSignInLink{}, err
+	}
 	if purpose == SignInLinkResend {
 		m.workspaceEventLocked(ctx, workspaceID, core.Event{
 			Kind: "workspace.invitation_resent", ActorID: UserActorID(resentBy), ActorRole: core.ActorUser,
@@ -656,23 +660,71 @@ func (m *volatileMemory) IssueInvitationSignInLink(ctx context.Context, workspac
 	return issued, nil
 }
 
+// IssueMemberRecoveryLink implements InvitationSessionStore. The store lock
+// covers the check, the rotation and both events.
+func (m *volatileMemory) IssueMemberRecoveryLink(ctx context.Context, workspaceID, userID string) (core.IssuedSignInLink, error) {
+	sentBy, err := RecoveryLinkSender(ctx, workspaceID)
+	if err != nil {
+		return core.IssuedSignInLink{}, err
+	}
+	id, err := randomIdentityID("sil", 12)
+	if err != nil {
+		return core.IssuedSignInLink{}, err
+	}
+	value, hash, err := randomSecret("cv_signin_", id)
+	if err != nil {
+		return core.IssuedSignInLink{}, err
+	}
+	m.takeIdentityLock(ctx)
+	defer m.unlock()
+	_, bound := m.memberships[memoryScopedKey{workspace: workspaceID, id: userID}]
+	record, stored := m.workspaces[workspaceID]
+	if !bound || !stored || record.Archived || !m.userActive(userID) {
+		return core.IssuedSignInLink{}, fmt.Errorf("%w: workspace member", ErrNotFound)
+	}
+	email := m.users[userID].Email
+	issued, err := m.storeSignInLinkLocked(ctx, id, email, value, hash, func() error {
+		return RunIdentityTestHook(ctx, IdentityHookRecoveryLinkAudit)
+	})
+	if err != nil {
+		return core.IssuedSignInLink{Email: email}, err
+	}
+	m.workspaceEventLocked(ctx, workspaceID, core.Event{
+		Kind: EventMemberRecoveryLinkSent, ActorID: UserActorID(sentBy), ActorRole: core.ActorUser,
+		Payload: core.JSONPayload(MemberRecoveryLinkPayload(workspaceID, userID, sentBy)),
+	})
+	return issued, nil
+}
+
 // storeSignInLinkLocked rotates earlier unredeemed links for email, stores the
-// new link, and records identity.signin_link_issued.
-func (m *volatileMemory) storeSignInLinkLocked(ctx context.Context, id, email, value string, hash []byte) core.IssuedSignInLink {
+// new link, and records identity.signin_link_issued. The in-memory store
+// commits by writing its maps, so the changed rows are staged and published
+// only after ready, the caller's last step that can fail, succeeds.
+func (m *volatileMemory) storeSignInLinkLocked(ctx context.Context, id, email, value string, hash []byte, ready func() error) (core.IssuedSignInLink, error) {
 	now := time.Now().UTC()
+	staged := map[string]signInLink{}
 	for linkID, link := range m.signInLinks {
 		if link.Email == email && link.RedeemedAt == nil {
 			link.RedeemedAt = timePtr(now)
-			m.signInLinks[linkID] = link
+			staged[linkID] = link
 		}
 	}
 	link := signInLink{ID: id, Email: email, TokenHash: hash, ExpiresAt: now.Add(signInLinkLifetime)}
 	if user, ok := m.userByEmail(email); ok && user.Status == "active" {
 		link.UserID = user.ID
 	}
-	m.signInLinks[id] = link
+	staged[id] = link
+	if err := RunIdentityTestHook(ctx, IdentityHookSignInLinkStored); err != nil {
+		return core.IssuedSignInLink{}, err
+	}
+	if ready != nil {
+		if err := ready(); err != nil {
+			return core.IssuedSignInLink{}, err
+		}
+	}
+	maps.Copy(m.signInLinks, staged)
 	m.deploymentEventLocked(ctx, "identity.signin_link_issued", map[string]any{"signin_link_id": id, "email": email})
-	return core.IssuedSignInLink{Email: email, Value: value, ExpiresAt: link.ExpiresAt}
+	return core.IssuedSignInLink{Email: email, Value: value, ExpiresAt: link.ExpiresAt}, nil
 }
 
 // RedeemSignInLink consumes the link and creates its browser session; a
