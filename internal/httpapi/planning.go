@@ -350,6 +350,10 @@ func (s *Server) streamPlanningMessage(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_ = emit(map[string]any{"type": "error", "errorText": s.planningTurnFailureText(context.WithoutCancel(r.Context()), err)})
+		// A turn that failed during the archive finds it out only here.
+		if withheld != nil {
+			return
+		}
 	}
 	_, _ = io.WriteString(w, "data: [DONE]\n\n")
 	flusher.Flush()

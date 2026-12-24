@@ -317,7 +317,8 @@ func TestPostgresConformanceIntegration(t *testing.T) {
 				t.Helper()
 				// The row lock on the workspace is the first lock that an
 				// archive and a role change share, so a session that waits in
-				// that statement for another session is the second command.
+				// that statement for another session is the second command. The
+				// relation lock names this fixture's own schema.
 				for {
 					select {
 					case <-done:
@@ -327,7 +328,8 @@ func TestPostgresConformanceIntegration(t *testing.T) {
 					default:
 					}
 					var waiting int
-					if err := st.pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity a WHERE a.datname=current_database() AND a.query LIKE 'SELECT name,archived%FROM workspaces%FOR UPDATE%' AND cardinality(pg_blocking_pids(a.pid))>0`).Scan(&waiting); err != nil {
+					if err := st.pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity a WHERE a.query LIKE 'SELECT name,archived%FROM workspaces%FOR UPDATE%' AND cardinality(pg_blocking_pids(a.pid))>0
+						AND EXISTS (SELECT 1 FROM pg_locks l WHERE l.pid=a.pid AND l.relation='workspaces'::regclass AND l.database=(SELECT oid FROM pg_database WHERE datname=current_database()))`).Scan(&waiting); err != nil {
 						t.Fatalf("read the waiting command: %v", err)
 					}
 					if waiting > 0 {

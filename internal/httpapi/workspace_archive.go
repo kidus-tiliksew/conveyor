@@ -173,8 +173,9 @@ func writeWorkspaceArchiveFailure(w http.ResponseWriter, r *http.Request, err er
 }
 
 // errWorkspaceStateRead reports that the archive state of an open request's
-// workspace could not be read. The request then ends as if it were archived.
-var errWorkspaceStateRead = errors.New("workspace state read failed")
+// workspace could not be read. The request then ends without its answer. It is
+// a store failure with no store text, because the log line holds the cause.
+var errWorkspaceStateRead = fmt.Errorf("workspace state: %w", store.ErrBackendOperation)
 
 // requireOpenWorkspace checks that the workspace of a request that is already
 // admitted is still not archived. A stream or a wait outlives its admission,
@@ -196,7 +197,7 @@ func (s *Server) requireOpenWorkspace(ctx context.Context) error {
 	}
 	if err != nil {
 		log.Printf("httpapi: open request workspace check: error=%q", redactedErrorLogText(err))
-		return fmt.Errorf("%w: %v", errWorkspaceStateRead, err)
+		return errWorkspaceStateRead
 	}
 	return nil
 }

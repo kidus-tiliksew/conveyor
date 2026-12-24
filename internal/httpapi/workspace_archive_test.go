@@ -542,10 +542,16 @@ func (s *awaitArchiveStore) ListCompactEvents(ctx context.Context, taskID string
 	return events, err
 }
 
-type archivingPlanningAgent struct{ before func() }
+type archivingPlanningAgent struct {
+	before func()
+	err    error
+}
 
 func (a archivingPlanningAgent) Run(context.Context, string, inprocess.Input) (inprocess.Result, error) {
 	a.before()
+	if a.err != nil {
+		return inprocess.Result{}, a.err
+	}
 	return inprocess.Result{Output: `{"response_text":"A private answer.","tool_calls":[]}`}, nil
 }
 
@@ -553,7 +559,7 @@ func testArchiveOpen(t *testing.T) {
 	// openStream opens path as the viewer and hands over its frames one by one.
 	openStream := func(t *testing.T, h archiveHarness, path string) *notifyConnection {
 		t.Helper()
-		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+		ctx, cancel := context.WithCancel(t.Context())
 		t.Cleanup(cancel)
 		request := httptest.NewRequest(http.MethodGet, path, nil).WithContext(ctx)
 		request.Header.Set("Authorization", "Bearer "+h.tokens[core.WorkspaceRoleViewer])
@@ -578,7 +584,10 @@ func testArchiveOpen(t *testing.T) {
 	// ends requires the stream to end by itself with no further frame but want.
 	ends := func(t *testing.T, connection *notifyConnection, taskID, want string) {
 		t.Helper()
+		// The request has no deadline of its own, so only the archive can end
+		// it, and a stream that stays open fails here.
 		var frames []string
+		limit := time.After(10 * time.Second)
 		for {
 			select {
 			case got := <-connection.recorder.flushes:
@@ -589,6 +598,8 @@ func testArchiveOpen(t *testing.T) {
 				if len(frames) > 3 {
 					t.Fatalf("frames after the archive: %q", frames)
 				}
+			case <-limit:
+				t.Fatalf("the stream stays open after the archive, with frames %q", frames)
 			case <-connection.done:
 				if got := strings.Join(frames, ""); got != want {
 					t.Fatalf("frames after the archive: %q, want %q", got, want)
@@ -690,24 +701,48 @@ func testArchiveOpen(t *testing.T) {
 	}
 
 	t.Run("planning", func(t *testing.T) {
-		for _, archiving := range []bool{false, true} {
-			h := newArchiveHarness(t)
-			contributor := h.operator()
-			h.server.Planning = &planning.Service{Store: h.st, Model: "planner", Prompt: planningHTTPPrompt, Agent: archivingPlanningAgent{func() {
-				if archiving {
-					h.archive()
+		for _, failure := range []error{nil, errors.New("the model failed")} {
+			answer := "A private answer."
+			if failure != nil {
+				answer = "Planning request failed. Please retry."
+			}
+			for _, archiving := range []bool{false, true} {
+				h := newArchiveHarness(t)
+				h.server.Planning = &planning.Service{Store: h.st, Model: "planner", Prompt: planningHTTPPrompt, Agent: archivingPlanningAgent{func() {
+					if archiving {
+						h.archive()
+					}
+				}, failure}}
+				h.handler = h.server.Handler()
+				session := h.want(http.StatusCreated, h.operator(), http.MethodPost, "/v1/planning-sessions?workspace_id=alpha", `{"title":"Plan retries"}`)
+				got := h.do(h.operator(), http.MethodPost, fmt.Sprintf("/v1/planning-sessions/%v/messages?workspace_id=alpha", session["id"]), `{"message":{"role":"user","parts":[{"type":"text","text":"Plan a retry."}]}}`)
+				body := got.Body.String()
+				if got.Code != http.StatusOK || !strings.Contains(body, `"type":"start"`) {
+					t.Fatalf("planning turn: status=%d body=%s", got.Code, body)
 				}
-			}}}
-			h.handler = h.server.Handler()
-			session := h.want(http.StatusCreated, contributor, http.MethodPost, "/v1/planning-sessions?workspace_id=alpha", `{"title":"Plan retries"}`)
-			got := h.do(contributor, http.MethodPost, fmt.Sprintf("/v1/planning-sessions/%v/messages?workspace_id=alpha", session["id"]), `{"message":{"role":"user","parts":[{"type":"text","text":"Plan a retry."}]}}`)
-			body := got.Body.String()
-			if got.Code != http.StatusOK || !strings.Contains(body, `"type":"start"`) {
-				t.Fatalf("planning turn: status=%d body=%s", got.Code, body)
+				if answered := strings.Contains(body, answer); answered == archiving || strings.Contains(body, "[DONE]") == archiving {
+					t.Fatalf("archived during the turn=%t, model failure=%v: body=%s, want an end of the turn only in a live workspace", archiving, failure, body)
+				}
 			}
-			if answered := strings.Contains(body, "A private answer."); answered == archiving || strings.Contains(body, "[DONE]") == archiving {
-				t.Fatalf("archived during the turn=%t: body=%s, want the answer only in a live workspace", archiving, body)
-			}
+		}
+	})
+
+	t.Run("await_review with an unreadable state", func(t *testing.T) {
+		h := newArchiveHarness(t)
+		order := h.claim(h.users[core.WorkspaceRoleExecutor], "", "await-session")
+		var readErr error
+		h.server.Workspaces = archiveStateProbe{h.st, func(context.Context, string) (bool, error) { return false, readErr }}
+		h.handler = h.server.Handler()
+		wait := func() mcpAnswer {
+			return h.mcpCall(h.tokens[core.WorkspaceRoleExecutor], "await_review", map[string]any{"workspace_id": "alpha", "work_order_id": order.ID, "session_id": "await-session", "timeout_seconds": 0.05})
+		}
+		if got := wait(); got.isError || !strings.Contains(got.text, "pending") {
+			t.Fatalf("a readable state = %+v, want the pending answer", got)
+		}
+		readErr = errArchiveStore
+		got := wait()
+		if !got.isError || strings.Contains(got.text, "pending") || strings.Contains(got.text, workspaceNotFoundCode) || strings.Contains(got.raw, errArchiveStore.Error()) {
+			t.Fatalf("an unreadable state = %+v, want a store failure without the answer or the store's text", got)
 		}
 	})
 

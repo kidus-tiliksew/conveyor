@@ -715,9 +715,10 @@ func (s *Server) callMCPTool(r *http.Request, name string, args map[string]any) 
 		}
 		answer, err := s.WorkOrders.AwaitReview(ctx, stringArg("work_order_id"), session, time.Duration(seconds*float64(time.Second)))
 		// The wait outlives the call's admission, so an archive during it
-		// withholds the verdict and the pending answer alike.
+		// withholds the verdict and the pending answer alike. A state that
+		// cannot be read withholds them too and answers as a store failure.
 		if admitErr := s.requireOpenWorkspace(ctx); admitErr != nil {
-			return nil, errWorkspaceNotVisible
+			return nil, admitErr
 		}
 		return answer, err
 	case "submit_review_verdict":
