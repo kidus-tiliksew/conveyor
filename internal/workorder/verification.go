@@ -479,7 +479,7 @@ func (s *Service) prepareVerification(ctx context.Context, b store.VerificationS
 	}
 	selection := store.VerificationSelection{Receipt: verification.SelectionReceipt{SchemaVersion: 1, ContextPins: selectionPins, Stage: "verify", ManifestRevision: o.HeadSHA, SourceRevision: o.HeadSHA, Kits: []verification.KitReceipt{}, Diagnostics: []verification.Diagnostic{}}, Subjects: []store.VerificationSubjectContract{}}
 	vc := store.VerificationContext{ReviewScope: o.ReviewScope, BaselineSHA: o.BaselineSHA, RequestDigest: scopeHash, GoverningPins: pins, Discovery: []json.RawMessage{}}
-	seenRepos, seenKits := map[string]bool{}, map[string]bool{}
+	seenRepos, seenKits := map[string]bool{}, map[string]string{}
 	// Only the task repository's fallback can freeze, and only when no
 	// receipt of the context holds an eligible kit
 	// (component-verification-service invariant 56).
@@ -498,8 +498,16 @@ func (s *Service) prepareVerification(ctx context.Context, b store.VerificationS
 			manifest = &verification.Manifest{SchemaVersion: 1, Kits: []verification.Kit{}}
 		}
 		receipt := verification.Evaluate(manifest, verification.SelectionContext{Pins: selectionPins, Stage: "verify", ManifestRevision: source.SHA, SourceRevision: source.SHA}, d.Trees)
+		kitDefectsOnly := verificationKitDefectsOnly(d, receipt)
 		if d.State != "present" && d.State != "no_manifest" {
-			receipt.Diagnostics = append(receipt.Diagnostics, verification.Diagnostic{Path: "discovery." + source.Repository, Message: d.State})
+			summary := "discovery." + source.Repository
+			if kitDefectsOnly {
+				// The runner needs to tell this state from a manifest that
+				// failed as a whole. A path is a value, so older readers
+				// still decode the receipt, and they still refuse to run.
+				summary = "kit_entries." + source.Repository
+			}
+			receipt.Diagnostics = append(receipt.Diagnostics, verification.Diagnostic{Path: summary, Message: d.State})
 			if d.State == "malformed" && d.Manifest != nil {
 				receipt.Diagnostics = append(receipt.Diagnostics, verificationDeclarationDiagnostics(source.Repository, d.Manifest)...)
 			}
@@ -509,11 +517,17 @@ func (s *Service) prepareVerification(ctx context.Context, b store.VerificationS
 		}
 		for _, selected := range receipt.Kits {
 			anyEligible = anyEligible || selected.Eligibility == "eligible"
-			if seenKits[selected.KitID] {
+			// A subject names its kit without a repository, so one ID in two
+			// repositories is ambiguous. Copies inside one manifest are
+			// already invalid and freeze nothing, and an entry without an ID
+			// names no kit.
+			if owner, seen := seenKits[selected.KitID]; seen && owner != source.Repository {
 				return nil, fmt.Errorf("%w: duplicate scoped kit identity", store.ErrVerificationInvalid)
 			}
-			seenKits[selected.KitID] = true
-			if selected.Eligibility == "eligible" && d.State == "present" {
+			if selected.KitID != "" {
+				seenKits[selected.KitID] = source.Repository
+			}
+			if selected.Eligibility == "eligible" && (d.State == "present" || kitDefectsOnly) {
 				for _, kit := range d.Manifest.Kits {
 					if kit.ID == selected.KitID {
 						for _, exercise := range kit.Exercises {
@@ -562,6 +576,25 @@ func (s *Service) prepareVerification(ctx context.Context, b store.VerificationS
 		return nil, err
 	}
 	return b.ReadVerification(ctx, a, result.ID)
+}
+
+// verificationKitDefectsOnly reports whether a malformed discovery is explained
+// in full by problems inside single kit entries, so that the other kits can
+// still freeze. It asks for that proof instead of trusting that no manifest
+// diagnostic exists, because a broken fallback leaves none either. The receipt
+// is the one that Evaluate returned, before any discovery diagnostic joins it.
+func verificationKitDefectsOnly(d github.VerificationDiscovery, receipt verification.SelectionReceipt) bool {
+	if d.State != "malformed" || d.Manifest == nil || len(d.Manifest.Diagnostics) > 0 || len(receipt.Diagnostics) > 0 {
+		return false
+	}
+	if d.Manifest.Fallback != nil && len(d.Manifest.Fallback.Diagnostics) > 0 || receipt.Fallback != nil && receipt.Fallback.State == verification.FallbackInvalid {
+		return false
+	}
+	defects := false
+	for _, kit := range d.Manifest.Kits {
+		defects = defects || len(kit.Diagnostics) > 0
+	}
+	return defects && receipt.OnlyInvalidEntries()
 }
 
 // verificationFallback decides the task repository's fallback for one
