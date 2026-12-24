@@ -97,6 +97,69 @@ func (s *Store) IssueInvitationSignInLink(ctx context.Context, workspaceID, emai
 	})
 }
 
+// IssueMemberRecoveryLink implements store.InvitationSessionStore. The first
+// read only finds the member's email, and the locked reads decide. The claims
+// come in the order that an account status act takes them: the address, the
+// workspace, the account. The workspace claim shows the last role change and
+// archive, and the account claim the last status, also when that commit
+// released the registry locks before its rows reached this transaction.
+func (s *Store) IssueMemberRecoveryLink(ctx context.Context, workspaceID, userID string) (core.IssuedSignInLink, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "IssueMemberRecoveryLink")
+	sentBy, err := store.RecoveryLinkSender(ctx, workspaceID)
+	if err != nil {
+		return core.IssuedSignInLink{}, err
+	}
+	if !store.StorableID(userID) {
+		return core.IssuedSignInLink{}, store.ErrNotFound
+	}
+	var id, email string
+	if err := backendRow(ctx, s.db, "SELECT u.id,u.email FROM workspace_role_bindings b JOIN users u ON u.id=b.user_id WHERE b.workspace_id=? AND b.user_id=?", workspaceID, userID).Scan(&id, &email); err != nil {
+		return core.IssuedSignInLink{}, identityNotFound(err)
+	}
+	// The column comparison ignores trailing spaces, and an ID must match
+	// exactly.
+	if id != userID {
+		return core.IssuedSignInLink{}, store.ErrNotFound
+	}
+	admitted := false
+	issued, err := s.issueSignInLink(ctx, email, func(tx *sql.Tx) error {
+		if _, err := claimKey(ctx, tx, signInLinkClaimKey(email)); err != nil {
+			return translateBackendConflict(err)
+		}
+		if _, err := claimLiveWorkspace(ctx, tx, workspaceID); err != nil {
+			return translateBackendConflict(err)
+		}
+		if err := awaitAccountStatus(ctx, tx, userID); err != nil {
+			return err
+		}
+		var current, status, role string
+		if err := tx.QueryRowContext(ctx, "SELECT email,status FROM users WHERE id=? FOR UPDATE", userID).Scan(&current, &status); err != nil {
+			return identityNotFound(err)
+		}
+		if err := tx.QueryRowContext(ctx, "SELECT role FROM workspace_role_bindings WHERE workspace_id=? AND user_id=? FOR UPDATE", workspaceID, userID).Scan(&role); err != nil {
+			return identityNotFound(err)
+		}
+		if current != email || status != store.AccountActive {
+			return store.ErrNotFound
+		}
+		admitted = true
+		return nil
+	}, func(tx *sql.Tx) error {
+		if err := store.RunIdentityTestHook(ctx, store.IdentityHookRecoveryLinkAudit); err != nil {
+			return err
+		}
+		_, err := appendWorkspaceEvent(ctx, tx, workspaceID, store.EventMemberRecoveryLinkSent, store.MemberRecoveryLinkPayload(workspaceID, userID, sentBy))
+		return translateBackendConflict(err)
+	})
+	if err == nil {
+		return issued, nil
+	}
+	if !admitted && errors.Is(err, store.ErrNotFound) {
+		return core.IssuedSignInLink{}, err
+	}
+	return core.IssuedSignInLink{Email: email}, err
+}
+
 // issueSignInLink runs admit under identityTx, rotates earlier unredeemed
 // links, stores the new hash, appends identity.signin_link_issued, and then
 // runs audit in the same transaction.
@@ -138,6 +201,9 @@ func (s *Store) issueSignInLink(ctx context.Context, email string, admit, audit 
 		}
 		if _, err := writeRow(ctx, tx, rowWrite{table: "invitation_signin_tokens", operation: "INSERT", values: map[string]any{"id": id, "email": email, "user_id": uid, "token_hash": hash[:], "expires_at": expires}}); err != nil {
 			return translateBackendConflict(err)
+		}
+		if err := store.RunIdentityTestHook(ctx, store.IdentityHookSignInLinkStored); err != nil {
+			return err
 		}
 		if err := setClaim(ctx, tx, signInLinkClaimKey(email), id); err != nil {
 			return translateBackendConflict(err)

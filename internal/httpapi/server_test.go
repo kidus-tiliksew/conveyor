@@ -5984,6 +5984,22 @@ func TestHTTPResponseCompressionMatrix(t *testing.T) {
 			requireFreshSecretIdentity(t, exchangeCodings(serveWith(h.handler, http.MethodPost, "/v1/workspaces/alpha/invitations/pending%40example.test/resend", "", bearer(h.manager()))), http.StatusOK, "sign_in_url")
 			requireGzipJSON(t, exchangeCodings(serveWith(h.handler, http.MethodPost, "/v1/workspaces/alpha/invitations/nobody%40example.test/resend", "", bearer(h.manager()))), http.StatusNotFound, true)
 		}},
+		{"POST /v1/workspaces/{workspace_id}/members/{user_id}/recovery-link", func(t *testing.T) {
+			h := newEnvironmentHarness(t)
+			route := "POST /v1/workspaces/{workspace_id}/members/{user_id}/recovery-link"
+			if rule, ok := apiCodingRules[route]; !ok || rule.freshSecret == nil {
+				t.Fatalf("no coding rule covers the link that %s answers", route)
+			}
+			member, err := h.st.ProvisionIdentityUser(store.WithActor(t.Context(), store.SystemActor()), "viewer@example.test", "Viewer")
+			if err != nil {
+				t.Fatal(err)
+			}
+			send := func(userID string) codingPair {
+				return exchangeCodings(serveWith(h.handler, http.MethodPost, "/v1/workspaces/alpha/members/"+userID+"/recovery-link", "", bearer(h.manager())))
+			}
+			requireFreshSecretIdentity(t, send(member.ID), http.StatusOK, "sign_in_url")
+			requireGzipJSON(t, send("usr_nobody"), http.StatusNotFound, true)
+		}},
 		{"POST /v1/sign-in/redeem", func(t *testing.T) {
 			h := newEnvironmentHarness(t)
 			redeem := func(acceptEncoding string) *httptest.ResponseRecorder {
@@ -6529,8 +6545,8 @@ func TestHTTPResponseCompressionMatrix(t *testing.T) {
 			}
 		}},
 	}
-	if len(rows) != 31 {
-		t.Fatalf("matrix has %d rows, the plan's response table has 31", len(rows))
+	if len(rows) != 32 {
+		t.Fatalf("matrix has %d rows, the plan's response table has 32", len(rows))
 	}
 	for _, row := range rows {
 		t.Run(row.name, row.run)

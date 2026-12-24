@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 )
@@ -180,9 +182,18 @@ type MembershipStore interface {
 // the named workspace and email under the same email serialization that
 // rotates and stores the link (req-accounts-and-membership AC-2.1, AC-4.3;
 // component-identity-membership).
+//
+// IssueMemberRecoveryLink issues a link for an active account that holds a
+// role in the named workspace, which must also be the bound workspace, and
+// records who sent it in the same transaction. Every other user ID answers
+// ErrNotFound with an empty result, so a caller cannot learn that the account
+// exists elsewhere. When a later step fails, the result still names the
+// member's stored email and never the link, so the caller can record the
+// failed delivery.
 type InvitationSessionStore interface {
 	IssueSignInLink(context.Context, string) (core.IssuedSignInLink, error)
 	IssueInvitationSignInLink(ctx context.Context, workspaceID, email string, purpose SignInLinkPurpose) (core.IssuedSignInLink, error)
+	IssueMemberRecoveryLink(ctx context.Context, workspaceID, userID string) (core.IssuedSignInLink, error)
 	RedeemSignInLink(context.Context, string) (core.DashboardSession, core.IdentityUser, error)
 	SignInWithPassword(context.Context, string, string) (core.DashboardSession, core.IdentityUser, error)
 	SetOwnPassword(context.Context, string, string, string, string) error
@@ -212,6 +223,44 @@ func (p SignInLinkPurpose) Valid() bool {
 	return p == SignInLinkInvitation || p == SignInLinkResend
 }
 
+// StorableID reports whether a database can hold id as text. A database fails
+// on a zero byte or invalid UTF-8, and an ID that nobody can have must read as
+// not found instead.
+func StorableID(id string) bool {
+	return utf8.ValidString(id) && !strings.ContainsRune(id, 0)
+}
+
+// EventMemberRecoveryLinkSent records that an operator had a recovery link
+// issued for a member. It says nothing about the email, whose outcome is a
+// deployment event of its own.
+const EventMemberRecoveryLinkSent = "workspace.member_recovery_link_sent"
+
+// RecoveryLinkSender returns the user ID of the person who sends a recovery
+// link in workspaceID. The link lets its holder sign in as the member, so the
+// sender must be the person that the request's own credential names, acting in
+// the workspace that the request was authorized for.
+func RecoveryLinkSender(ctx context.Context, workspaceID string) (string, error) {
+	actor, err := RequireActor(ctx)
+	if err != nil {
+		return "", err
+	}
+	if bound, ok := WorkspaceFromContext(ctx); !ok || bound != workspaceID {
+		return "", errors.New("a recovery link must be sent in the bound workspace")
+	}
+	credential, ok := CredentialFromContext(ctx)
+	if !ok || credential.Kind != core.CredentialUser || credential.OwnerUserID == "" ||
+		actor != (Actor{ID: UserActorID(credential.OwnerUserID), Role: core.ActorUser}) {
+		return "", errors.New("authenticated user credential is required")
+	}
+	return credential.OwnerUserID, nil
+}
+
+// MemberRecoveryLinkPayload is the payload of the event of one recovery link.
+// It names the workspace, the member and the sender, and never the link.
+func MemberRecoveryLinkPayload(workspaceID, userID, sentBy string) map[string]any {
+	return map[string]any{"workspace_id": workspaceID, "user_id": userID, "sent_by": sentBy}
+}
+
 // Identity test-hook stages. Each backend calls the context hook at these
 // points while holding its email serialization, so shared and native tests
 // can hold one side of a race with channels or inject a failure at the resend
@@ -221,6 +270,12 @@ const (
 	IdentityHookInvitationResentAudit  = "invitation_resent_audit"
 	IdentityHookInvitationRevokeLocked = "invitation_revoke_locked"
 	IdentityHookSignInRedeemLocked     = "signin_redeem_locked"
+	// IdentityHookSignInLinkStored runs right after a new link's row was
+	// written, or staged in the in-memory store, and before anything commits.
+	IdentityHookSignInLinkStored = "signin_link_stored"
+	// IdentityHookRecoveryLinkAudit runs after a recovery link was stored and
+	// before its workspace event is appended.
+	IdentityHookRecoveryLinkAudit = "recovery_link_audit"
 	// IdentityHookBootstrapLocked runs after BootstrapIdentity holds its
 	// serialization and before it reads the deployment marker.
 	IdentityHookBootstrapLocked = "bootstrap_locked"

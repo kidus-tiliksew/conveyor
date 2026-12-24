@@ -150,6 +150,7 @@ var fa2ddeReached = []struct {
 	{[]core.Capability{core.CapabilityManageMembership}, `
 		POST /v1/workspaces/{workspace_id}/members
 		DELETE /v1/workspaces/{workspace_id}/members/{user_id}
+		POST /v1/workspaces/{workspace_id}/members/{user_id}/recovery-link
 		GET /v1/workspaces/{workspace_id}/invitations
 		DELETE /v1/workspaces/{workspace_id}/invitations/{email}
 		POST /v1/workspaces/{workspace_id}/invitations/{email}/resend`},

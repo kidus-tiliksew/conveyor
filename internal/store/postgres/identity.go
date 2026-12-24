@@ -545,6 +545,59 @@ func (s *Store) IssueInvitationSignInLink(ctx context.Context, workspaceID, emai
 	})
 }
 
+// IssueMemberRecoveryLink implements store.InvitationSessionStore. The first
+// read only finds the member's email, because the email names the lock that
+// orders this act with a redemption, a revocation, a grant and an account
+// status act. The locked read decides. It takes the workspace before the
+// account, in the order those acts use, and a role change or an archive holds
+// the workspace, so neither can end between the check and the commit.
+func (s *Store) IssueMemberRecoveryLink(ctx context.Context, workspaceID, userID string) (core.IssuedSignInLink, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "IssueMemberRecoveryLink")
+	sentBy, err := store.RecoveryLinkSender(ctx, workspaceID)
+	if err != nil {
+		return core.IssuedSignInLink{}, err
+	}
+	if !store.StorableID(userID) {
+		return core.IssuedSignInLink{}, fmt.Errorf("%w: workspace member", store.ErrNotFound)
+	}
+	var email string
+	if err := s.boundary.QueryRow(ctx, `SELECT u.email FROM workspace_role_bindings b JOIN users u ON u.id=b.user_id
+		WHERE b.workspace_id=$1 AND b.user_id=$2`, workspaceID, userID).Scan(&email); err != nil {
+		return core.IssuedSignInLink{}, notFound(err, "workspace member")
+	}
+	admitted := false
+	issued, err := s.issueSignInLink(ctx, email, func(tx pgx.Tx) error {
+		if err := lockLiveWorkspace(ctx, tx, workspaceID); err != nil {
+			return err
+		}
+		var current string
+		if err := tx.QueryRow(ctx, `SELECT u.email FROM workspace_role_bindings b JOIN users u ON u.id=b.user_id
+			WHERE b.workspace_id=$1 AND b.user_id=$2 AND u.status='active' FOR SHARE OF u`, workspaceID, userID).Scan(&current); err != nil {
+			return notFound(err, "workspace member")
+		}
+		if current != email {
+			return fmt.Errorf("%w: workspace member", store.ErrNotFound)
+		}
+		admitted = true
+		return nil
+	}, func(q *db.Queries) error {
+		if err := store.RunIdentityTestHook(ctx, store.IdentityHookRecoveryLinkAudit); err != nil {
+			return err
+		}
+		return insertWorkspaceEvent(store.WithWorkspace(ctx, workspaceID), q, core.Event{
+			Kind: store.EventMemberRecoveryLinkSent, ActorID: store.UserActorID(sentBy), ActorRole: core.ActorUser,
+			Payload: core.JSONPayload(store.MemberRecoveryLinkPayload(workspaceID, userID, sentBy)),
+		})
+	})
+	if err == nil {
+		return issued, nil
+	}
+	if !admitted && errors.Is(err, store.ErrNotFound) {
+		return core.IssuedSignInLink{}, err
+	}
+	return core.IssuedSignInLink{Email: email}, err
+}
+
 // issueSignInLink holds the identity email lock, runs admit, rotates earlier
 // unredeemed links, stores the new hash, appends identity.signin_link_issued,
 // and then runs audit, all in one transaction.
@@ -578,6 +631,9 @@ func (s *Store) issueSignInLink(ctx context.Context, email string, admit func(pg
 			return err
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO invitation_signin_tokens(id,email,user_id,token_hash,expires_at) VALUES($1,$2,$3,$4,$5)`, id, email, userID, hash[:], expires); err != nil {
+			return err
+		}
+		if err := store.RunIdentityTestHook(ctx, store.IdentityHookSignInLinkStored); err != nil {
 			return err
 		}
 		actor := store.ActorFromContext(ctx)
