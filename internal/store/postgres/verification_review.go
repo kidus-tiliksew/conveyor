@@ -23,7 +23,15 @@ func (s *Store) ReadVerificationReview(ctx context.Context, taskID, orderID stri
 		if order.TaskID != taskID {
 			return store.ErrVerificationAccess
 		}
-		state = store.VerificationReviewState{Rows: verificationRows(records), Order: order}
+		task, err := q.GetTask(ctx, db.GetTaskParams{ID: taskID, WorkspaceID: workspace(ctx)})
+		if err != nil {
+			return notFound(err, "task %s", taskID)
+		}
+		verifyOrders, err := failedPolishSourcesTx(ctx, tx, workspace(ctx), taskFromDB(task), order)
+		if err != nil {
+			return err
+		}
+		state = store.VerificationReviewState{Rows: verificationRows(records), Order: order, VerifyOrders: verifyOrders}
 		return nil
 	})
 	return state, err

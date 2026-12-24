@@ -233,6 +233,7 @@ const workOrderColumns = `id, task_id, job_id, stage, state, claimant_id,
 session_id, attempt_id, client_token_hash, agent, model, worker_id, lease_expires_at,
 				review_round, review_seat, required_model, required_harness, required_effort, required_harness_config, execution_timeout, model_enforcement,
 				reason_code, review_kind, review_scope, baseline_sha, head_sha, verification_context_id,
+COALESCE(polish_failure_review_enabled, false), COALESCE(failed_polish_context_id, ''), COALESCE(failed_polish_feedback, ''),
 queue_entered_at, queue_deadline, queue_blocked_at, execution_started_at, execution_deadline,
 last_attempt_id, last_attempt_outcome, last_failure_category, last_failure_message, last_failure_detail, last_failure_exit_status, last_failure_at,
 automatic_retry_count, next_retry_at, retry_suppressed, retry_suppression_reason,
@@ -277,6 +278,18 @@ func writeOrderUsageTelemetryTx(ctx context.Context, tx pgx.Tx, order core.WorkO
 	}
 	_, err := tx.Exec(ctx, `UPDATE work_orders SET cost_reported=$3, cache_read_tokens=$4, cache_write_tokens=$5, resolved_model=$6 WHERE workspace_id=$1 AND id=$2`,
 		workspace(ctx), order.ID, order.CostReported, order.CacheReadTokens, order.CacheWriteTokens, order.ResolvedModel)
+	return err
+}
+
+// writeFailedPolishTx stores the failed polish values of an order this
+// transaction wrote, with the context the order cites. Every other order keeps
+// NULL in the three columns, so its insert does not name them.
+func writeFailedPolishTx(ctx context.Context, tx pgx.Tx, workspaceID string, order core.WorkOrder) error {
+	if !order.PolishFailureReviewEnabled && order.FailedPolishContextID == "" {
+		return nil
+	}
+	_, err := tx.Exec(ctx, `UPDATE work_orders SET polish_failure_review_enabled=NULLIF($3::boolean,false), failed_polish_context_id=NULLIF($4,''), failed_polish_feedback=NULLIF($5,''), verification_context_id=$6 WHERE workspace_id=$1 AND id=$2`,
+		workspaceID, order.ID, order.PolishFailureReviewEnabled, order.FailedPolishContextID, order.FailedPolishFeedback, order.VerificationContextID)
 	return err
 }
 
@@ -383,6 +396,18 @@ func (s *Store) CreateWorkOrderCommand(ctx context.Context, lease taskops.TaskLe
 		if err := writeOrderUsageTelemetryTx(ctx, tx, order); err != nil {
 			return err
 		}
+		if order.Stage == core.StageVerify {
+			taskRow, taskErr := q.GetTask(ctx, db.GetTaskParams{ID: order.TaskID, WorkspaceID: workspace(ctx)})
+			if taskErr != nil {
+				return notFound(taskErr, "task %s", order.TaskID)
+			}
+			store.FreezePolishFailureReview(taskFromDB(taskRow), &order)
+		} else {
+			store.FreezePolishFailureReview(core.Task{}, &order)
+		}
+		if err := writeFailedPolishTx(ctx, tx, workspace(ctx), order); err != nil {
+			return err
+		}
 		if err := firstOrderDirectionTx(ctx, tx, &order); err != nil {
 			return err
 		}
@@ -418,21 +443,29 @@ func verifiedReviewSeatPinsTx(ctx context.Context, tx pgx.Tx, q *db.Queries, tas
 	return store.VerifiedReviewSeatPins(task, seat, vc, source)
 }
 
-// reviewVerificationContextIDTx reads the sealed context a review round
-// reviews, as store.ReviewVerificationContextID selects it: the completed
-// verify order at the verify head carrying a context, updated last. It is
-// empty with verify_stage off or when no such order exists
-// (component-verification-service; req-verification-kits AC-4.2, AC-8.3).
-func reviewVerificationContextIDTx(ctx context.Context, tx pgx.Tx, workspaceID string, task core.Task) (string, error) {
+// reviewRoundBindingTx reads the sealed context a review round reviews, as
+// store.ReviewRoundBindingFor selects it: the failed context of a polished
+// commit first, and otherwise the completed verify order at the verify head
+// carrying a context, updated last. It is empty when no such order exists, with
+// verify_stage off unless the commit has such a failure, and when the record of
+// the failure is missing, which the second result tells.
+func reviewRoundBindingTx(ctx context.Context, tx pgx.Tx, workspaceID string, task core.Task) (store.ReviewRoundBinding, core.PolishFailure, error) {
+	deciding, err := failedPolishOrdersTx(ctx, tx, workspaceID, task)
+	if err != nil {
+		return store.ReviewRoundBinding{}, core.NoPolishFailure, err
+	}
+	if binding, failure := store.ReviewRoundBindingFor(task, deciding); failure != core.NoPolishFailure {
+		return binding, failure, nil
+	}
 	if !task.SetupContract.VerifyStage {
-		return "", nil
+		return store.ReviewRoundBinding{}, core.NoPolishFailure, nil
 	}
-	var contextID string
-	err := tx.QueryRow(ctx, `SELECT verification_context_id FROM work_orders WHERE workspace_id=$1 AND task_id=$2 AND stage='verify' AND state='completed' AND head_sha=$3 AND head_sha<>'' AND verification_context_id<>'' ORDER BY updated_at DESC, id DESC LIMIT 1`, workspaceID, task.ID, core.VerifyStageHead(task)).Scan(&contextID)
+	var binding store.ReviewRoundBinding
+	err = tx.QueryRow(ctx, `SELECT verification_context_id FROM work_orders WHERE workspace_id=$1 AND task_id=$2 AND stage='verify' AND state='completed' AND head_sha=$3 AND head_sha<>'' AND verification_context_id<>'' ORDER BY updated_at DESC, id DESC LIMIT 1`, workspaceID, task.ID, core.VerifyStageHead(task)).Scan(&binding.ContextID)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return "", nil
+		return store.ReviewRoundBinding{}, core.NoPolishFailure, nil
 	}
-	return contextID, err
+	return binding, core.NoPolishFailure, err
 }
 
 func (s *Store) CreateReviewRoundCommand(ctx context.Context, lease taskops.TaskLease, taskID string, seats store.ReviewRoundSeatResolution, jobs []core.Job, orders []core.WorkOrder) error {
@@ -456,11 +489,11 @@ func (s *Store) CreateReviewRoundCommand(ctx context.Context, lease taskops.Task
 		}
 		task := taskFromDB(taskRow)
 		// The admission read also names the sealed context every seat reviews.
-		contextID, err := reviewVerificationContextIDTx(ctx, tx, workspace(ctx), task)
+		binding, failure, err := reviewRoundBindingTx(ctx, tx, workspace(ctx), task)
 		if err != nil {
 			return err
 		}
-		if task.SetupContract.VerifyStage && contextID == "" {
+		if failure == core.PolishFailureUnrecorded || (task.SetupContract.VerifyStage && binding.ContextID == "") {
 			return fmt.Errorf("review requires completed verification for the submitted head")
 		}
 		round := orders[0].ReviewRound
@@ -516,7 +549,7 @@ func (s *Store) CreateReviewRoundCommand(ctx context.Context, lease taskops.Task
 				return transitionErr
 			}
 			order.State, order.Claimable = state, true
-			order.VerificationContextID = contextID
+			binding.Apply(&order)
 			digest, persistErr := persistGovernanceSnapshot(ctx, tx, workspace(ctx), order.GovernanceSnapshot)
 			if persistErr != nil {
 				return persistErr
@@ -538,6 +571,9 @@ func (s *Store) CreateReviewRoundCommand(ctx context.Context, lease taskops.Task
 				order.ReasonCode, order.ReviewKind, order.ReviewScope, order.BaselineSHA, order.HeadSHA,
 				order.QueueEnteredAt, order.QueueDeadline, order.CreatedAt, servedRequirementSnapshotJSON(order.ServedRequirementSnapshot), digest, order.VerificationContextID)
 			if err != nil {
+				return err
+			}
+			if err = writeFailedPolishTx(ctx, tx, workspace(ctx), order); err != nil {
 				return err
 			}
 			if err = insertEvent(ctx, q, core.Event{TaskID: taskID, JobID: job.ID, Kind: "work_order.created", Payload: store.WorkOrderEventPayload(order)}); err != nil {
@@ -655,6 +691,10 @@ func (s *Store) CreateStageWorkOrderCommand(ctx context.Context, lease taskops.T
 			// (feature-delta-review-rounds DR-4; component-verification-service).
 			order.ReviewScope)
 		if err != nil {
+			return err
+		}
+		store.FreezePolishFailureReview(taskFromDB(taskRow), &order)
+		if err := writeFailedPolishTx(ctx, tx, workspaceID, order); err != nil {
 			return err
 		}
 		if err := firstOrderDirectionTx(ctx, tx, &order); err != nil {
@@ -783,9 +823,12 @@ func (s *Store) RetryReviewRoundCommand(ctx context.Context, lease taskops.TaskL
 		return store.ReviewRoundRetryResult{}, fmt.Errorf("%w: %w", store.ErrReviewRetryConflict, err)
 	}
 	// The retried round reviews the same sealed context (component-verification-service).
-	contextID, err := reviewVerificationContextIDTx(ctx, tx, workspaceID, taskFromDB(before))
+	binding, failure, err := reviewRoundBindingTx(ctx, tx, workspaceID, taskFromDB(before))
 	if err != nil {
 		return store.ReviewRoundRetryResult{}, err
+	}
+	if failure == core.PolishFailureUnrecorded {
+		return store.ReviewRoundRetryResult{}, store.PolishFailureUnrecordedRefusal(store.ErrReviewRetryConflict)
 	}
 	now := time.Now().UTC()
 	created := make([]core.WorkOrder, 0, len(orders))
@@ -811,7 +854,7 @@ func (s *Store) RetryReviewRoundCommand(ctx context.Context, lease taskops.TaskL
 			return store.ReviewRoundRetryResult{}, transitionErr
 		}
 		order.State, order.Claimable, order.UpdatedAt = state, true, now
-		order.VerificationContextID = contextID
+		binding.Apply(&order)
 		digest, persistErr := persistGovernanceSnapshot(ctx, tx, workspaceID, order.GovernanceSnapshot)
 		if persistErr != nil {
 			return store.ReviewRoundRetryResult{}, persistErr
@@ -833,6 +876,9 @@ func (s *Store) RetryReviewRoundCommand(ctx context.Context, lease taskops.TaskL
 			order.ReasonCode, order.ReviewKind, order.ReviewScope, order.BaselineSHA, order.HeadSHA,
 			order.QueueEnteredAt, order.QueueDeadline, order.CreatedAt, servedRequirementSnapshotJSON(order.ServedRequirementSnapshot), digest, order.VerificationContextID)
 		if err != nil {
+			return store.ReviewRoundRetryResult{}, err
+		}
+		if err = writeFailedPolishTx(ctx, tx, workspaceID, order); err != nil {
 			return store.ReviewRoundRetryResult{}, err
 		}
 		created = append(created, order)
@@ -985,6 +1031,9 @@ func (s *Store) RecoverInterruptedReviewRoundCommand(ctx context.Context, lease 
 		return store.InterruptedReviewRecoveryResult{}, fmt.Errorf("%w: task %s has no recoverable interrupted review seats or has a conflicting active attempt", store.ErrReviewRetryConflict, request.TaskID)
 	}
 	if err = store.AutomaticInterruptedRecoveryRefusal(request, recovery); err != nil {
+		return store.InterruptedReviewRecoveryResult{}, err
+	}
+	if err = refuseUnrecordedPolishFailureTx(ctx, tx, recoveryTask, store.ErrReviewRetryConflict); err != nil {
 		return store.InterruptedReviewRecoveryResult{}, err
 	}
 	now := time.Now().UTC()
@@ -2634,7 +2683,7 @@ func (s *Store) AcceptReviewDecisionCommand(ctx context.Context, lease taskops.T
 		// A regressed projection is re-derived on before below, so the state
 		// guard needs what the row held when this command read it.
 		storedState := before.State
-		if err := requireVerifyReviewTx(ctx, tx, taskFromDB(before)); err != nil {
+		if err := requireVerifyReviewTx(ctx, tx, taskFromDB(before), decision.ReviewWorkOrderID); err != nil {
 			return err
 		}
 		lookup := store.ExecutionDocumentLookup(func(ctx context.Context, id string, version int) (core.SpecVersion, bool, error) {
@@ -2658,7 +2707,11 @@ ORDER BY s.version DESC LIMIT 1`, workspace(ctx), id, version).Scan(&spec.Conten
 			if e != nil {
 				return e
 			}
-			verificationState = store.VerificationReviewState{Rows: verificationRows(records), Order: reviewOrder}
+			verifyOrders, e := failedPolishSourcesTx(ctx, tx, workspace(ctx), taskFromDB(before), reviewOrder)
+			if e != nil {
+				return e
+			}
+			verificationState = store.VerificationReviewState{Rows: verificationRows(records), Order: reviewOrder, VerifyOrders: verifyOrders}
 		}
 		if err := store.ValidateReviewAcceptance(ctx, lookup, taskFromDB(before), &decision, verificationState); err != nil {
 			return err
@@ -2752,8 +2805,18 @@ ORDER BY s.version DESC LIMIT 1`, workspace(ctx), id, version).Scan(&spec.Conten
 				return err
 			}
 		}
+		failedPolish, judgesFailure, err := failedPolishRoundTx(ctx, tx, workspace(ctx), decision)
+		if err != nil {
+			return err
+		}
 		if decision.ReviewRound > 0 && decision.ReviewSeat > 0 {
-			switch decision.Verdict {
+			covering := decision.Verdict
+			if judgesFailure {
+				// An approval of a commit that failed verification covers no
+				// later round, and it ends what the seat covered before.
+				covering = "changes_requested"
+			}
+			switch covering {
 			case "approve":
 				approvedHead := decision.ReviewedCommitSHA
 				if approvedHead == "" {
@@ -2827,6 +2890,10 @@ ORDER BY s.version DESC LIMIT 1`, workspace(ctx), id, version).Scan(&spec.Conten
 			sort.Ints(seats)
 			aggregate.Settlement, aggregate.CancelledSeats = store.ReviewFailFastSettlement, seats
 		}
+		if judgesFailure {
+			resolved := store.FailedPolishResolution(failedPolish.FailedPolishFeedback, store.RoundVerdict{Verdict: aggregate.Verdict, ReasonCode: aggregate.ReasonCode, Summary: aggregate.Summary, Feedback: aggregate.Feedback, ApprovedHeadSHA: aggregate.ApprovedHeadSHA})
+			aggregate.Verdict, aggregate.ReasonCode, aggregate.Summary, aggregate.Feedback, aggregate.ApprovedHeadSHA = resolved.Verdict, resolved.ReasonCode, resolved.Summary, resolved.Feedback, resolved.ApprovedHeadSHA
+		}
 		if err = insertEvent(ctx, q, core.Event{TaskID: decision.TaskID, JobID: decision.JobID, Kind: "review.round_completed", Payload: core.JSONPayload(aggregate)}); err != nil {
 			return err
 		}
@@ -2863,7 +2930,7 @@ ORDER BY s.version DESC LIMIT 1`, workspace(ctx), id, version).Scan(&spec.Conten
 				ReasonCode: aggregate.ReasonCode, Feedback: aggregate.Feedback, Source: "mcp-review-panel",
 				Count: int(count), Window: int(window), MaxBounces: decision.MaxBounces, ReviewRound: decision.ReviewRound,
 				Reviews: aggregate.Reviews, ReviewPolicy: store.FrozenReviewPolicySummaryFor(decodedBefore.SetupContract),
-				Requeue: core.TaskStageAdvance, EnforceLimit: true,
+				Requeue: core.TaskStageAdvance, EnforceLimit: true, VerificationFeedback: failedPolish.FailedPolishFeedback,
 			})
 			if core.TaskState(before.State) == core.TaskAwaiting && plan.Command == core.TaskStageBounceLimit {
 				return nil
@@ -3192,6 +3259,7 @@ func scanWorkOrder(row interface{ Scan(...any) error }) (core.WorkOrder, error) 
 		&order.SessionID, &order.AttemptID, &order.ClientTokenHash, &order.Agent, &order.Model, &order.WorkerID, &lease,
 		&order.ReviewRound, &order.ReviewSeat, &order.RequiredModel, &order.RequiredHarness, &order.RequiredEffort, &harnessConfig, &order.ExecutionTimeoutText, &order.ModelEnforcement,
 		&order.ReasonCode, &order.ReviewKind, &order.ReviewScope, &order.BaselineSHA, &order.HeadSHA, &order.VerificationContextID,
+		&order.PolishFailureReviewEnabled, &order.FailedPolishContextID, &order.FailedPolishFeedback,
 		&queueEntered, &queueDeadline, &queueBlockedAt, &executionStarted, &executionDeadline,
 		&order.LastAttemptID, &order.LastAttemptOutcome, &order.LastFailureCategory, &order.LastFailureMessage, &order.LastFailureDetail, &order.LastFailureExitStatus, &lastFailureAt,
 		&order.AutomaticRetryCount, &nextRetryAt, &order.RetrySuppressed, &order.RetrySuppressionReason,

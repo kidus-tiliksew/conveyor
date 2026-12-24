@@ -91,6 +91,19 @@ func PrepareVerificationCompletion(ctx context.Context, task core.Task, order co
 			// component-verification-service: feedback, findings, and declaration diagnostics.
 			delivered = c.SealedFeedback.Text
 		}
+		if opensFailedPolishReview(task, order) {
+			// The reviewers judge the commit with its failure, and the end of
+			// their round counts the one bounce, so nothing here records one.
+			// The order keeps the failed context apart from
+			// verification_context_id, which only a success sets.
+			order.FailedPolishContextID, order.FailedPolishFeedback = c.ContextID, delivered
+			task.PolishPending = false
+			task.PolishFastCloseActive = false
+			task.PolishFallbackDelta = true
+			out.PolishChanged = true
+			out.Events = append(out.Events, AdvisoryPolishExemptionClearedEvent(task, job.ID, task.PolishRound, task.PolishBaselineSHA, order.HeadSHA, "verification_failed"))
+			break
+		}
 		plan := PlanChangesRequested(ChangesRequestedInput{TaskID: task.ID, JobID: job.ID, ActorID: actor.ID, ActorRole: actor.Role, ReasonCode: "verification-failed", Feedback: delivered, Source: "verification", Count: count, Window: window, MaxBounces: task.SetupContract.MaxBounces, ReviewPolicy: FrozenReviewPolicySummaryFor(task.SetupContract), Requeue: core.TaskStageAdvance, EnforceLimit: true, At: now})
 		command, next, recovery = plan.Command, plan.NextStage, plan.Recovery
 		out.Events = append(out.Events, plan.Events...)

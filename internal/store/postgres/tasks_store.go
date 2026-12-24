@@ -251,14 +251,14 @@ func (s *Store) ListTasksForRecovery(ctx context.Context, taskIDs []string) (map
 	if len(taskIDs) == 0 {
 		return out, nil
 	}
-	rows, err := s.boundary.Query(ctx, `SELECT id,state,next_stage,recovery_stage,setup_contract,approval_stale,reviewed_head_sha,refresh_head_sha FROM tasks WHERE workspace_id=$1 AND id=ANY($2::text[])`, workspace(ctx), taskIDs)
+	rows, err := s.boundary.Query(ctx, `SELECT id,state,next_stage,recovery_stage,setup_contract,approval_stale,reviewed_head_sha,refresh_head_sha,polish_fast_close_active,polish_fallback_delta,polish_head_sha FROM tasks WHERE workspace_id=$1 AND id=ANY($2::text[])`, workspace(ctx), taskIDs)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var row db.Task
-		if err = rows.Scan(&row.ID, &row.State, &row.NextStage, &row.RecoveryStage, &row.SetupContract, &row.ApprovalStale, &row.ReviewedHeadSha, &row.RefreshHeadSha); err != nil {
+		if err = rows.Scan(&row.ID, &row.State, &row.NextStage, &row.RecoveryStage, &row.SetupContract, &row.ApprovalStale, &row.ReviewedHeadSha, &row.RefreshHeadSha, &row.PolishFastCloseActive, &row.PolishFallbackDelta, &row.PolishHeadSha); err != nil {
 			return nil, err
 		}
 		out[row.ID] = taskFromDB(row)

@@ -278,6 +278,16 @@ func PlanTaskPolicyChange(task core.Task, orders []core.WorkOrder, r SetupChange
 			r.SupersedeWorkOrderIDs = append(r.SupersedeWorkOrderIDs, order.ID)
 		}
 	}
+	// A polished commit that failed its newest completed verification keeps that
+	// failure when the verify stage goes off, so approvals of the new seats do
+	// not bind either. Without the record of the failure there is nothing that a
+	// seat could judge, and the handoff changes nothing.
+	atReview := task
+	atReview.NextStage = core.StageReview
+	failed, failure := core.FailedPolishVerifyOrder(atReview, orders)
+	if target == core.StageReview && failure == core.PolishFailureUnrecorded {
+		return r, PolishFailureUnrecordedRefusal(ErrSetupChangeConflict)
+	}
 	r.NextStage, r.ReviewTransition = target, "policy_handoff"
 	// While an enforcing task's risk order for the submitted head is open,
 	// the handoff keeps that head at review and opens no round: no job, seat
@@ -318,6 +328,11 @@ func PlanTaskPolicyChange(task core.Task, orders []core.WorkOrder, r SetupChange
 			if task.ApprovalStale {
 				order.ReviewKind = "refresh"
 			}
+			if failure == core.PolishFailureRecorded {
+				FailedPolishBinding(failed).Apply(&order)
+			}
+		} else {
+			FreezePolishFailureReview(task, &order)
 		}
 		r.NewJobs = append(r.NewJobs, job)
 		r.NewWorkOrders = append(r.NewWorkOrders, order)

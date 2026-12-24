@@ -300,6 +300,8 @@ func recoveryCauseMessage(code string, task core.Task) string {
 		return "The task has moved on to review."
 	case RefusalImplementationPassedVerify:
 		return "The task has moved on to verify."
+	case ReviewSeatVerifiedPinsCode:
+		return "The polished commit failed verification, and the record of that failure is missing."
 	case RefusalVerifyDisabled:
 		return "The verify stage is off in the task's frozen policy."
 	case RefusalVerifyNotNext:
@@ -381,6 +383,10 @@ func workOrderRecoveryCause(task core.Task, order core.WorkOrder, taskOrders []c
 	case core.StageVerify:
 		if pastStage(core.StageVerify) || task.NextStage == core.StageReview || task.RecoveryStage == core.StageReview {
 			return recoveryRefusalCause{RefusalVerifySuperseded, fmt.Errorf("verify work order %s is superseded", order.ID)}
+		}
+	case core.StageReview:
+		if _, failure := core.FailedPolishVerifyOrder(task, taskOrders); failure == core.PolishFailureUnrecorded {
+			return recoveryRefusalCause{ReviewSeatVerifiedPinsCode, PolishFailureUnrecordedRefusal(ErrReviewSeatVerifiedPins)}
 		}
 	case core.StageImplement:
 		if pastStage(core.StageImplement) || task.NextStage == core.StageVerify || task.NextStage == core.StageReview || task.RecoveryStage == core.StageVerify || task.RecoveryStage == core.StageReview {
@@ -778,10 +784,11 @@ func (m *memory) applyTaskCommandLocked(ctx context.Context, id string, command 
 		if state == core.TaskApproved || state == core.TaskMerged {
 			return core.Task{}, fmt.Errorf("verification is required before approval or merge")
 		}
-		if command.NextStage == core.StageReview {
+		returns := ReviewReturnsToVerify(task, m.polishFailureLocked(task))
+		if command.NextStage == core.StageReview && returns {
 			command.NextStage = core.StageVerify
 		}
-		if command.RecoveryStage == core.StageReview {
+		if command.RecoveryStage == core.StageReview && returns {
 			command.RecoveryStage = core.StageVerify
 		}
 	}

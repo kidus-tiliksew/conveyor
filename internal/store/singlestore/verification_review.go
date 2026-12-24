@@ -22,7 +22,15 @@ func (s *Store) ReadVerificationReview(ctx context.Context, taskID, orderID stri
 		if order.TaskID != taskID {
 			return store.ErrVerificationAccess
 		}
-		state = store.VerificationReviewState{Rows: rows, Order: order}
+		task, err := getTaskRow(ctx, tx, taskID)
+		if err != nil {
+			return err
+		}
+		verifyOrders, err := failedPolishSourcesTx(ctx, tx, task, order)
+		if err != nil {
+			return err
+		}
+		state = store.VerificationReviewState{Rows: rows, Order: order, VerifyOrders: verifyOrders}
 		return nil
 	})
 	return state, err

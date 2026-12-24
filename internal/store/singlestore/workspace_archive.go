@@ -21,7 +21,7 @@ import (
 const liveWorkspaceJoin = ` JOIN workspaces live ON live.id=b.workspace_id AND live.archived=FALSE `
 
 // workspaceArchiveMigrationVersion adds the archive state to workspaces.
-const workspaceArchiveMigrationVersion = 75
+const workspaceArchiveMigrationVersion = 76
 
 var workspaceArchiveColumns = []nullableColumn{
 	{"workspaces", "archived", "BOOLEAN NOT NULL DEFAULT false"},
