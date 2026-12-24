@@ -117,8 +117,8 @@ func VerifiedReviewSeatSourceMissing(seat core.WorkOrder) error {
 // (ValidateSealedVerificationReview). A seat of a failed polish pass names the
 // failed result instead, and that must still be the task's newest context.
 // VerifiedReviewSeatPins then checks the order that sealed it. A missing,
-// foreign, unsealed, or inconsistent context is refused. The caller then reads the verify order the
-// context names.
+// foreign, unsealed, or inconsistent context is refused. The caller then reads
+// the verify order the context names.
 func VerifiedReviewSeatContext(task core.Task, seat core.WorkOrder, rows []VerificationRow) (VerificationContext, error) {
 	row, ok := verificationFind(rows, "verification_contexts", seat.VerificationContextID)
 	if !ok || row.TaskID != task.ID || seat.TaskID != task.ID {
