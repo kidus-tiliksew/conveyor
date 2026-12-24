@@ -395,6 +395,10 @@ func (m *volatileMemory) provisionUserLocked(ctx context.Context, email, display
 		m.users[id] = user
 	}
 	if user.Status != "active" {
+		if byLink {
+			// A link to a deactivated account is refused like an unknown link.
+			return identityUser{}, core.ErrInvalidCredential
+		}
 		return identityUser{}, errors.New("provisioned account is deactivated")
 	}
 	m.redeemInvitationsLocked(ctx, user, byLink)
@@ -749,25 +753,28 @@ func (m *volatileMemory) RedeemSignInLink(ctx context.Context, candidate string)
 		return core.DashboardSession{}, core.IdentityUser{}, core.ErrInvalidCredential
 	}
 	if err := RunIdentityTestHook(ctx, IdentityHookSignInRedeemLocked); err != nil {
-		return core.DashboardSession{}, core.IdentityUser{}, core.ErrInvalidCredential
+		return core.DashboardSession{}, core.IdentityUser{}, err
 	}
-	link.RedeemedAt = timePtr(now)
+	// This store cannot roll back, so every step that can fail comes before the
+	// first write. A failed redemption then leaves the link usable.
+	prepared, err := prepareDashboardSession(true)
+	if err != nil {
+		return core.DashboardSession{}, core.IdentityUser{}, err
+	}
 	if link.UserID == "" {
 		user, err := m.provisionUserLocked(ctx, link.Email, link.Email, true)
 		if err != nil {
-			return core.DashboardSession{}, core.IdentityUser{}, core.ErrInvalidCredential
+			return core.DashboardSession{}, core.IdentityUser{}, err
 		}
 		link.UserID = user.ID
 	}
-	m.signInLinks[link.ID] = link
 	user, ok := m.users[link.UserID]
 	if !ok || user.Status != "active" {
 		return core.DashboardSession{}, core.IdentityUser{}, core.ErrInvalidCredential
 	}
-	session, err := m.mintSessionLocked(user.ID, true)
-	if err != nil {
-		return core.DashboardSession{}, core.IdentityUser{}, core.ErrInvalidCredential
-	}
+	link.RedeemedAt = timePtr(now)
+	m.signInLinks[link.ID] = link
+	session := m.openSessionLocked(user.ID, prepared)
 	m.userEventLocked(user.ID, "identity.signin_link_redeemed", map[string]any{"signin_link_id": link.ID})
 	m.userEventLocked(user.ID, "identity.dashboard_session_created", map[string]any{"session_id": session.ID})
 	return session, user.IdentityUser, nil
@@ -839,18 +846,40 @@ func (m *volatileMemory) SetOwnPassword(_ context.Context, userID, sessionID, cu
 }
 
 func (m *volatileMemory) mintSessionLocked(userID string, establishedByLink bool) (core.DashboardSession, error) {
-	id, err := randomIdentityID("ses", 12)
+	prepared, err := prepareDashboardSession(establishedByLink)
 	if err != nil {
 		return core.DashboardSession{}, err
+	}
+	return m.openSessionLocked(userID, prepared), nil
+}
+
+// preparedSession is a session that no account holds yet, with its value.
+type preparedSession struct {
+	record dashboardSession
+	value  string
+}
+
+// prepareDashboardSession makes the random parts of a session, which can fail,
+// and stores nothing.
+func prepareDashboardSession(establishedByLink bool) (preparedSession, error) {
+	id, err := randomIdentityID("ses", 12)
+	if err != nil {
+		return preparedSession{}, err
 	}
 	value, hash, err := randomSecret("cv_session_", id)
 	if err != nil {
-		return core.DashboardSession{}, err
+		return preparedSession{}, err
 	}
 	now := time.Now().UTC()
-	expires := now.Add(dashboardSessionLifetime)
-	m.sessions[id] = dashboardSession{ID: id, UserID: userID, SessionHash: hash, ExpiresAt: expires, LastUsedAt: now, EstablishedByLink: establishedByLink}
-	return core.DashboardSession{ID: id, UserID: userID, Value: value, ExpiresAt: expires}, nil
+	return preparedSession{value: value, record: dashboardSession{ID: id, SessionHash: hash, ExpiresAt: now.Add(dashboardSessionLifetime), LastUsedAt: now, EstablishedByLink: establishedByLink}}, nil
+}
+
+// openSessionLocked stores a prepared session for the account. It cannot fail.
+func (m *volatileMemory) openSessionLocked(userID string, prepared preparedSession) core.DashboardSession {
+	record := prepared.record
+	record.UserID = userID
+	m.sessions[record.ID] = record
+	return core.DashboardSession{ID: record.ID, UserID: userID, Value: prepared.value, ExpiresAt: record.ExpiresAt}
 }
 
 // VerifyDashboardSession implements InvitationSessionStore. It reads under
@@ -1266,20 +1295,11 @@ func (m *volatileMemory) ListWorkspaceInvitations(_ context.Context, workspaceID
 // account gets a pending invitation; an account gets the binding now.
 func (m *volatileMemory) GrantWorkspaceRole(ctx context.Context, email, workspaceID string, role core.WorkspaceRole) (core.MembershipGrant, error) {
 	if _, err := RequireActor(ctx); err != nil {
-		return core.MembershipGrant{}, err
+		return core.MembershipGrant{}, &GrantInputError{Field: GrantInputActor, cause: err}
 	}
-	email, err := normalizeIdentityEmail(email)
+	email, credential, err := ValidateGrantInput(ctx, email, role)
 	if err != nil {
 		return core.MembershipGrant{}, err
-	}
-	switch role {
-	case core.WorkspaceRoleViewer, core.WorkspaceRoleExecutor, core.WorkspaceRoleContributor, core.WorkspaceRoleMaintainer, core.WorkspaceRoleOperator:
-	default:
-		return core.MembershipGrant{}, errors.New("role must be viewer, executor, contributor, maintainer, or operator")
-	}
-	credential, ok := CredentialFromContext(ctx)
-	if !ok {
-		return core.MembershipGrant{}, errors.New("authenticated user credential is required")
 	}
 	m.takeIdentityLock(ctx)
 	defer m.unlock()

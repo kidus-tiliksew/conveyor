@@ -577,6 +577,34 @@ func (s *Service) ProcessDesignMerge(ctx context.Context, observation Observatio
 	return record, nil
 }
 
+// ObservationRefusalReason says why Process refused an observation.
+type ObservationRefusalReason string
+
+const (
+	// ObservationInvalid is an observation with input the sender can correct.
+	ObservationInvalid ObservationRefusalReason = "invalid"
+	// ObservationOutsideScope names a repository the monitor does not watch.
+	ObservationOutsideScope ObservationRefusalReason = "outside_scope"
+	// ObservationDisabled means that the workspace's monitor is off.
+	ObservationDisabled ObservationRefusalReason = "disabled"
+)
+
+// ObservationRefusal is a refusal that Process decided before it stored
+// anything. Its type tells a caller that the text is safe to show and that the
+// store did not fail.
+type ObservationRefusal struct {
+	Reason ObservationRefusalReason
+	cause  error
+}
+
+func (e *ObservationRefusal) Error() string { return e.cause.Error() }
+
+func (e *ObservationRefusal) Unwrap() error { return e.cause }
+
+func refuseObservation(reason ObservationRefusalReason, cause error) error {
+	return &ObservationRefusal{Reason: reason, cause: cause}
+}
+
 // Process records one observation. Status success belongs to the pass that
 // read and processed everything, so it is Poller.Poll's to record and never
 // one observation's (component-monitor-drift invariant 15;
@@ -591,7 +619,7 @@ func (s *Service) Process(ctx context.Context, observation Observation) (Observa
 		}
 	}
 	if !enabled {
-		return ObservationRecord{}, errors.New("monitor is disabled for this workspace")
+		return ObservationRecord{}, refuseObservation(ObservationDisabled, errors.New("monitor is disabled for this workspace"))
 	}
 	if s.Store == nil || s.Intake == nil {
 		return ObservationRecord{}, errors.New("monitor storage or normal task intake is unavailable")
@@ -601,10 +629,10 @@ func (s *Service) Process(ctx context.Context, observation Observation) (Observa
 		now = s.Now().UTC()
 	}
 	if err := observation.Normalize(workspace, now); err != nil {
-		return ObservationRecord{}, err
+		return ObservationRecord{}, refuseObservation(ObservationInvalid, err)
 	}
 	if _, ok := repositories[observation.Repository]; !ok {
-		return ObservationRecord{}, fmt.Errorf("repository %q is outside configured monitor scope", observation.Repository)
+		return ObservationRecord{}, refuseObservation(ObservationOutsideScope, fmt.Errorf("repository %q is outside configured monitor scope", observation.Repository))
 	}
 	if observation.RequirementID != "" {
 		exists, err := s.Store.RequirementExists(ctx, observation.RequirementID)

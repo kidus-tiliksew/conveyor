@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"maps"
 	"net/http"
 	"net/url"
@@ -20,6 +21,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/redact"
@@ -243,13 +245,60 @@ type AppStore interface {
 	GetWorkspaceGitHubAppForUse(context.Context, string) (core.WorkspaceGitHubAppCredential, error)
 }
 
+// appReadError is a failed read of a workspace's App. Its text names no detail
+// of the store, and errors.Is and errors.As still find the cause.
+type appReadError struct{ cause error }
+
+func (e *appReadError) Error() string {
+	return "Conveyor could not read the GitHub App settings of the workspace"
+}
+
+func (e *appReadError) Unwrap() error { return e.cause }
+
+// appReadLogLimit bounds the cause that one log line carries.
+const appReadLogLimit = 2048
+
+// appReadLogText is a cause as the log may carry it: without credentials, and
+// cut on a rune boundary.
+func appReadLogText(err error) string {
+	text, _ := redact.New(nil).Redact(err.Error())
+	if len(text) <= appReadLogLimit {
+		return text
+	}
+	cut := appReadLogLimit
+	for cut > 0 && !utf8.RuneStart(text[cut]) {
+		cut--
+	}
+	return text[:cut]
+}
+
+// appStatusStore is the part of an App store that can state that a workspace
+// has no App, which is not a failure.
+type appStatusStore interface {
+	GetWorkspaceGitHubAppStatus(context.Context, string) (core.WorkspaceGitHubAppStatus, error)
+}
+
+// WorkspaceToken returns the token of the workspace's App. A workspace with no
+// App is a permission failure, because connecting one is the remedy. A failed
+// read says nothing about the App, so it stays the store's error and never
+// reads as a refusal of GitHub. This package cannot name the store's error for
+// a missing row, so the store's status read decides which of the two it was.
+//
+// The error reaches answers and logs of many callers, so its text is fixed and
+// the cause goes to the log here, once and without credentials.
 func (c *AppClient) WorkspaceToken(ctx context.Context, st AppStore, workspace string) (string, error) {
 	if st == nil {
 		return "", AppPermission(workspace)
 	}
 	app, err := st.GetWorkspaceGitHubAppForUse(ctx, workspace)
 	if err != nil {
-		return "", AppPermission(workspace)
+		if statuses, ok := st.(appStatusStore); ok {
+			if status, statusErr := statuses.GetWorkspaceGitHubAppStatus(ctx, workspace); statusErr == nil && !status.Connected {
+				return "", AppPermission(workspace)
+			}
+		}
+		log.Printf("github: App settings read failed: workspace=%q error=%q", workspace, appReadLogText(err))
+		return "", &appReadError{cause: err}
 	}
 	return c.Token(ctx, workspace, app)
 }
@@ -259,7 +308,7 @@ func (c *AppClient) WorkspaceToken(ctx context.Context, st AppStore, workspace s
 // permission failure names the repository that the act addressed, because the
 // token request itself knows none. With no slug nothing can be named or
 // checked, so the token answers alone. Every other failure keeps its category
-// and its reset time.
+// and its reset time, and a failed store read stays the store's error.
 func (c *AppClient) RepositoryToken(ctx context.Context, st AppStore, workspace string, slugs ...string) (string, error) {
 	first := ""
 	if len(slugs) > 0 {

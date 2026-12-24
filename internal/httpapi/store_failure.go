@@ -1,9 +1,15 @@
 package httpapi
 
 import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"log"
 	"net/http"
+	"regexp"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/go-chi/chi/v5/middleware"
@@ -20,8 +26,12 @@ const errorLogLimit = 2048
 // redactedErrorLogText is an error's text as a log line may carry it:
 // credentials redacted and cut at errorLogLimit on a rune boundary
 // (req-security-boundaries REQ-2).
-func redactedErrorLogText(err error) string {
-	logged, _ := redact.New(nil).Redact(err.Error())
+func redactedErrorLogText(err error) string { return redactedLogText(err.Error()) }
+
+// redactedLogText is any text as a log line may carry it, by the rule of
+// redactedErrorLogText.
+func redactedLogText(text string) string {
+	logged, _ := redact.New(nil).Redact(text)
 	if len(logged) > errorLogLimit {
 		cut := errorLogLimit
 		for cut > 0 && !utf8.RuneStart(logged[cut]) {
@@ -31,6 +41,43 @@ func redactedErrorLogText(err error) string {
 	}
 	return logged
 }
+
+// redactorKeeps reports whether the redactor finds nothing to hide in text.
+func redactorKeeps(text string) bool {
+	clean, _ := redact.New(nil).Redact(text)
+	return clean == text
+}
+
+// ordinaryRequestID is the form of the IDs that this server, the command line
+// and common proxies make.
+var ordinaryRequestID = regexp.MustCompile(`^[A-Za-z0-9._/:-]{1,128}$`)
+
+// requestIDKey makes the replacement of an unusual ID useless for guessing the
+// text it stands for.
+var requestIDKey = sync.OnceValue(func() []byte {
+	key := make([]byte, 32)
+	_, _ = rand.Read(key) // never fails: the runtime stops the process instead
+	return key
+})
+
+// loggedRequestID is the request's ID as a failure line or an answer may carry
+// it. The router takes the ID from the caller's header, which can hold any text,
+// a credential included. An ordinary ID stays as it is, so an operator can match
+// it with the caller's. Any other ID becomes a value that holds nothing of the
+// text and is the same on every line and answer of the request.
+func loggedRequestID(r *http.Request) string {
+	id := middleware.GetReqID(r.Context())
+	if id == "" || ordinaryRequestID.MatchString(id) && redactorKeeps(id) {
+		return id
+	}
+	mac := hmac.New(sha256.New, requestIDKey())
+	mac.Write([]byte(id))
+	return "replaced-" + hex.EncodeToString(mac.Sum(nil)[:8])
+}
+
+// loggedPath is the request's path as a failure line may carry it. It leaves out
+// the query, and a credential in a segment is redacted.
+func loggedPath(r *http.Request) string { return redactedLogText(r.URL.Path) }
 
 // writeStoreFailure answers a store failure: it logs the cause, redacted, with
 // the request ID, and answers 500 with a generic message that carries no error
@@ -45,7 +92,7 @@ func writeStoreFailure(w http.ResponseWriter, r *http.Request, err error) {
 // logStoreFailure logs one store failure's cause, redacted, with the request
 // ID. A request that met two failures logs each and still answers once.
 func logStoreFailure(r *http.Request, err error) {
-	log.Printf("httpapi: store failure: request_id=%q method=%s path=%q error=%q", middleware.GetReqID(r.Context()), r.Method, r.URL.Path, redactedErrorLogText(err))
+	log.Printf("httpapi: store failure: request_id=%q method=%s path=%q error=%q", loggedRequestID(r), r.Method, loggedPath(r), redactedErrorLogText(err))
 }
 
 // storeRefusal classifies one sentinel or typed store error as the 4xx it

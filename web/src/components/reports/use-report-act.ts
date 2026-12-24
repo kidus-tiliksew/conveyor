@@ -27,15 +27,18 @@ const fieldNames: Record<string, string> = {
   body: 'the request',
 }
 
+/** What the page tells a person whose browser was offline when they acted. */
+export const offlineActMessage = 'This browser is offline. Nothing was sent. Try again when you are online.'
+
 /**
  * What the page tells a person after an act fails. A refusal records
  * nothing (docs/feedback-reports.md, Acts), so typed input stays in place
- * and the person can send it again. A 500 or a lost answer is told apart:
- * the act may be recorded.
+ * and the person can send it again. A browser that is offline sent nothing. A
+ * server error or a lost answer is told apart: the act may be recorded.
  */
 export function reportActMessage(error: unknown) {
   if (!(error instanceof FeedbackReportActError)) return 'Something went wrong. Nothing changed on this page.'
-  if (error.outcome === 'retryable') return 'Conveyor recorded nothing. Try again.'
+  if (error.outcome === 'retryable') return offlineActMessage
   if (error.outcome === 'unknown')
     return 'Conveyor does not know whether it recorded this. Conveyor read the report again. Look at it before you try again.'
   switch (error.code) {
@@ -191,8 +194,8 @@ export async function readReportsAgain(queryClient: QueryClient, workspace: stri
  * way, or its outcome is unknown, no copy can send another act.
  *
  * - 200: the act is recorded or changed nothing. The reads refresh.
- * - 503 `retryable`: nothing was recorded. The person may send it again.
- * - 500 or no answer: the act may be recorded. The page reads the reports
+ * - The browser is offline: nothing was sent. The person may send it later.
+ * - A server error or no answer: the act may be recorded. The page reads the reports
  *   again, and only a read that started after the answer and answered lets
  *   any copy act again. A failed read leaves the report blocked, with a
  *   control on every copy to read it again. The page never sends the act

@@ -17,8 +17,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/go-chi/chi/v5/middleware"
-
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
 
@@ -625,21 +623,15 @@ func writeReplyLinkNotActive(w http.ResponseWriter, r *http.Request) {
 	http.NotFound(w, r)
 }
 
-// writeReplyLinkStoreFailure answers 503 retryable with Retry-After when
-// the store asks the caller to send again, and otherwise the generic 500 of
-// DEC-105. The failure line holds the request ID, the route, the workspace,
+// writeReplyLinkStoreFailure answers the generic 500 of every store failure. The
+// failure line holds the request ID, the route, the workspace,
 // the crate's ID, the link's ID when the link is known, an outcome, and a
 // fixed class of the failure. It never holds the backend's error text, which
 // can repeat the submitted message (component-reply-links v2 invariant 17;
 // component-feedback-reports v9 invariant 29).
 func writeReplyLinkStoreFailure(w http.ResponseWriter, r *http.Request, err error, link store.ReplyLinkRecord) {
-	if errors.Is(err, store.ErrRetryable) {
-		w.Header().Set("Retry-After", "1")
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "retryable", "message": storeRetryableMessage})
-		return
-	}
 	log.Printf("httpapi: reply link: workspace=%q crate=%q link=%q outcome=store_failure request_id=%q method=%s path=%q failure=%s",
-		link.Workspace, link.CrateID, link.ID, middleware.GetReqID(r.Context()), r.Method, r.URL.Path, replyLinkFailureClass(err))
+		link.Workspace, link.CrateID, link.ID, loggedRequestID(r), r.Method, loggedPath(r), replyLinkFailureClass(err))
 	http.Error(w, "internal server error", http.StatusInternalServerError)
 }
 

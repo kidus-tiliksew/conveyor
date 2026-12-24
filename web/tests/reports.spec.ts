@@ -353,8 +353,8 @@ test.describe('untrusted text', () => {
 })
 
 // Every act against every answer (class 2). Each act walks the same answers in
-// one page: 503 retryable, a refusal, a 500 with a slow fresh read, no answer,
-// and a slow 200 that a second press cannot send twice. Typed input stays in
+// one page: an old server's 503 retryable, a refusal, a 500 with a slow fresh
+// read, no answer, and a slow 200 that a second press cannot send twice. Typed input stays in
 // place after each failure, and after a 500 or no answer the page reads the
 // report again and never sends the act again by itself.
 interface ActCase {
@@ -406,14 +406,14 @@ test.describe('acts and their answers', () => {
       if (item.typed) await expect(item.typed(page)).toHaveValue(item.typedValue ?? '')
     }
 
-    // 503 retryable: nothing was recorded.
+    // An old server's 503 retryable promises nothing, so it reads as a 500.
     server.actAnswers.push({
       status: 503,
       json: { error: 'retryable', message: 'Send it again.' },
       headers: { 'Retry-After': '1' },
     })
     await item.button(page).click()
-    await expect(alert).toHaveText('Conveyor recorded nothing. Try again.')
+    await expect(alert).toContainText('Conveyor does not know whether it recorded this.')
     expect(server.acts).toHaveLength(1)
     expect(server.acts[0]).toEqual(item.expected)
     await expectTyped()
@@ -517,6 +517,57 @@ async function createFixTask(page: Page, causes: string[] = ['Send invoices by e
       .check()
   await createButton(page).click()
 }
+
+// What the page says about each way an act can fail without a refusal.
+const unknownActText =
+  'Conveyor does not know whether it recorded this. Conveyor read the report again. Look at it before you try again.'
+const offlineActText = 'This browser is offline. Nothing was sent. Try again when you are online.'
+
+test.describe('acts without an answer to trust', () => {
+  test('report act server errors and offline', async ({ page, context }) => {
+    const item = confirmLinkCase
+    const server = await mockReportServer(page, { reports: item.reports })
+    await page.goto('/w/demo/monitor')
+    await expect(item.button(page)).toBeEnabled()
+    const alert = page.locator('[data-report-card] [data-report-act-error]')
+    // The outcome that the dashboard's own client gives the same act.
+    const outcome = () =>
+      page.evaluate(async (id) => {
+        const api = await import('/src/lib/api.ts' as string)
+        return api.linkFeedbackReport('demo', id, { task_id: '261120-a01' }).then(
+          () => 'recorded',
+          (error: { outcome: string }) => error.outcome,
+        )
+      }, actReport.id)
+    // Loads the client module while the browser is still online.
+    await page.evaluate(() => import('/src/lib/api.ts' as string))
+    const failures = [
+      { name: 'old 503', answer: { status: 503, json: { error: 'retryable', message: 'Send it again.' } } },
+      { name: '500', answer: { status: 500, json: { error: 'internal error' } } },
+      { name: 'offline', answer: null },
+    ]
+    for (const { name, answer } of failures) {
+      const [sends, reads] = [server.acts.length, listReads(server).length]
+      if (answer) server.actAnswers.push(answer, answer)
+      else await context.setOffline(true)
+      expect(await outcome(), name).toBe(answer ? 'unknown' : 'retryable')
+      await item.button(page).click()
+      await expect(alert, name).toHaveText(answer ? unknownActText : offlineActText)
+      await expect(item.button(page), name).toBeEnabled()
+      // The client call and the click each sent once, and the page sent
+      // nothing by itself. Only an answer to doubt reads the report again.
+      expect(server.acts.length - sends, name).toBe(answer ? 2 : 0)
+      if (answer) expect(listReads(server).length, name).toBeGreaterThan(reads)
+      else expect(listReads(server).length, name).toBe(reads)
+    }
+    await context.setOffline(false)
+    const sends = server.acts.length
+    await item.button(page).click()
+    await item.done(page)
+    await expect(alert).toHaveCount(0)
+    expect(server.acts.length - sends).toBe(1)
+  })
+})
 
 test.describe('starting a fix task', () => {
   test('prefills once, preselects nothing, creates, and records the fix task', async ({ page }) => {

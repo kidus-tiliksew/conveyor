@@ -202,8 +202,9 @@ function ReportDetail({ item, report, workspace }: { item: InboxItem; report: Fe
  * was on its way or unresolved ends, the Inbox and the attention count of the
  * captured workspace read again. `recorded` is true for an act this page
  * sent that the server answered with 200, also when it changed nothing
- * because the same act was already recorded. A refusal, a retryable answer,
- * an unknown answer, and a cancelled act (none sent) resolve nothing
+ * because the same act was already recorded. A refusal, an unknown answer, and
+ * an act that was not sent, because the browser was offline or the person
+ * cancelled it, resolve nothing
  * (component-next-action v18 invariant 37).
  */
 export function ReportActWatcher({

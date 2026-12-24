@@ -244,16 +244,25 @@ type appAccessGitHub struct {
 	key       string
 	workspace string
 	connected bool
-	covered   []string
-	pages     int
-	issues    map[string]string
-	fail      map[string]func(http.ResponseWriter)
-	lost      map[string]bool
-	served    int
-	requests  []string
+	// broken fails every read of the stored App.
+	broken   error
+	covered  []string
+	pages    int
+	issues   map[string]string
+	fail     map[string]func(http.ResponseWriter)
+	lost     map[string]bool
+	served   int
+	requests []string
+}
+
+func (g *appAccessGitHub) GetWorkspaceGitHubAppStatus(context.Context, string) (core.WorkspaceGitHubAppStatus, error) {
+	return core.WorkspaceGitHubAppStatus{Connected: g.connected}, g.broken
 }
 
 func (g *appAccessGitHub) GetWorkspaceGitHubAppForUse(context.Context, string) (core.WorkspaceGitHubAppCredential, error) {
+	if g.broken != nil {
+		return core.WorkspaceGitHubAppCredential{}, g.broken
+	}
 	if !g.connected {
 		return core.WorkspaceGitHubAppCredential{}, errors.New(appAccessBody)
 	}
@@ -470,6 +479,16 @@ func TestDispatcherAppPaths(t *testing.T) {
 			denied("no workspace", store.WithActor(t.Context(), store.SystemActor()), "")
 			g.connected, g.covered = true, []string{"acme/other"}
 			denied("an uncovered repository", ctx, "acme-space", appAccessMint, appAccessList)
+			// A failed read of the App is no refusal of GitHub, and its text
+			// shows nothing of the store.
+			g.broken = errors.New(appAccessBody)
+			if err := act.run(ctx, d); !errors.Is(err, g.broken) || github.ErrorCategory(err) != "" || strings.Contains(err.Error(), appAccessBody) || !strings.Contains(err.Error(), "Conveyor could not read the GitHub App settings of the workspace") {
+				t.Fatalf("failed read: category=%q err=%v", github.ErrorCategory(err), err)
+			}
+			if got := g.take(); len(got) != 0 {
+				t.Fatalf("failed read: requests %q, want none", got)
+			}
+			g.broken = nil
 			g.covered = []string{slug}
 			if err := act.run(ctx, d); err != nil {
 				t.Fatalf("with access: %v after %q", err, g.requests)

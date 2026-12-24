@@ -19,6 +19,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/taskops"
+	"github.com/kidus-tiliksew/conveyor/internal/trigger/github"
 )
 
 func requireOK(t *testing.T, err error) {
@@ -101,10 +102,85 @@ func runMembership(t *testing.T, x Fixture) {
 	if len(invitations) != 0 {
 		t.Fatal("revoked invitation remains listed")
 	}
+	t.Run("GrantInputOrder", func(t *testing.T) { runGrantInputOrder(t, x, ctx, owner) })
+	t.Run("MissingAppRemedy", func(t *testing.T) { runMissingAppRemedy(t, x, ctx) })
 	t.Run("MembershipAuditEvents", func(t *testing.T) { runMembershipAuditEvents(t, x, ctx, owner) })
 	t.Run("InstanceAdministrationOwnerOnly", func(t *testing.T) { runInstanceAdministrationOwnerOnly(t, x) })
 	t.Run("WorkspaceCreatorAuthority", func(t *testing.T) { runWorkspaceCreatorAuthority(t, x) })
 	t.Run("AuthorizeWorkspaceCapabilitiesMatchesSingleDecisions", func(t *testing.T) { runAuthorizeWorkspaceCapabilities(t, x, ctx) })
+}
+
+// runGrantInputOrder: every store refuses the same first input of a grant with
+// one typed error and a fixed message, and writes nothing. The same address is
+// then granted.
+func runGrantInputOrder(t *testing.T, x Fixture, ctx context.Context, owner core.IdentityUser) {
+	const email, badEmail = "grant-order@example.test", "not an address"
+	const badRole = core.WorkspaceRole("captain")
+	credential, _ := store.CredentialFromContext(ctx)
+	scoped := store.WithWorkspace(t.Context(), x.Workspace)
+	acting := store.WithActor(scoped, store.ActorFromContext(ctx))
+	stored := func() (int, int) {
+		t.Helper()
+		invitations, err := x.Backend.ListWorkspaceInvitations(ctx, x.Workspace)
+		requireOK(t, err)
+		return len(invitations), len(workspaceEventsOf(t, x, x.Workspace, "workspace.membership_granted"))
+	}
+	invitations, events := stored()
+	for _, tc := range []struct {
+		name, email, field, message string
+		ctx                         context.Context
+		role                        core.WorkspaceRole
+		cause                       error
+	}{
+		{"missing actor", badEmail, store.GrantInputActor, "an actor is required", store.WithCredential(scoped, credential), badRole, store.ErrMissingActor},
+		{"retired actor", badEmail, store.GrantInputActor, "an actor is required", store.WithActor(scoped, store.Actor{ID: "worker:1", Role: core.ActorWorker}), badRole, store.ErrRetiredWorkerActor},
+		{"email", badEmail, store.GrantInputEmail, "email must be a valid normalized address", acting, badRole, nil},
+		{"role", email, store.GrantInputRole, "role must be viewer, executor, contributor, maintainer, or operator", acting, badRole, nil},
+		{"credential", email, store.GrantInputCredential, "authenticated user credential is required", acting, core.WorkspaceRoleViewer, nil},
+	} {
+		granted, err := x.Backend.GrantWorkspaceRole(tc.ctx, tc.email, x.Workspace, tc.role)
+		var input *store.GrantInputError
+		if !errors.As(err, &input) || input.Field != tc.field || input.Error() != tc.message {
+			t.Fatalf("%s: error=%v, want the refused field %s: %s", tc.name, err, tc.field, tc.message)
+		}
+		if tc.cause != nil && !errors.Is(err, tc.cause) {
+			t.Fatalf("%s: error=%v no longer matches %v", tc.name, err, tc.cause)
+		}
+		if granted != (core.MembershipGrant{}) {
+			t.Fatalf("%s: a refused grant returned %+v", tc.name, granted)
+		}
+	}
+	if _, err := x.Backend.GrantWorkspaceRole(ctx, email, x.Workspace+"-missing", core.WorkspaceRoleViewer); !errors.Is(err, store.ErrNotFound) || errors.As(err, new(*store.GrantInputError)) {
+		t.Fatalf("missing workspace: error=%v, want not found and no refused input", err)
+	}
+	if gotInvitations, gotEvents := stored(); gotInvitations != invitations || gotEvents != events {
+		t.Fatalf("refused grants changed invitations %d->%d or events %d->%d", invitations, gotInvitations, events, gotEvents)
+	}
+	granted, err := x.Backend.GrantWorkspaceRole(ctx, "  Grant-Order@Example.TEST ", x.Workspace, core.WorkspaceRoleViewer)
+	requireOK(t, err)
+	if gotInvitations, gotEvents := stored(); granted.Email != email || !granted.Invitation || gotInvitations != invitations+1 || gotEvents != events+1 {
+		t.Fatalf("grant=%+v invitations %d->%d events %d->%d", granted, invitations, gotInvitations, events, gotEvents)
+	}
+	requireOK(t, x.Backend.RevokeWorkspaceInvitation(ctx, email, x.Workspace))
+}
+
+// runMissingAppRemedy: a workspace without a GitHub App keeps the advice to
+// connect one. The GitHub client learns that from the store's status read, so a
+// store that offers none would answer a plain failure here.
+func runMissingAppRemedy(t *testing.T, x Fixture, ctx context.Context) {
+	ctx = store.WithWorkspace(ctx, x.Workspace)
+	status, err := x.Backend.GetWorkspaceGitHubAppStatus(ctx, x.Workspace)
+	requireOK(t, err)
+	if status.Connected {
+		t.Fatal("the fixture workspace has an App")
+	}
+	if _, err := x.Backend.GetWorkspaceGitHubAppForUse(ctx, x.Workspace); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("read of a missing App: %v, want not found", err)
+	}
+	token, err := (&github.AppClient{}).WorkspaceToken(ctx, x.Backend, x.Workspace)
+	if token != "" || err == nil || err.Error() != github.AppPermission(x.Workspace).Error() || github.ErrorCategory(err) != github.ForgePermission {
+		t.Fatalf("token of a missing App: returned=%t category=%q err=%v", token != "", github.ErrorCategory(err), err)
+	}
 }
 
 // runAuthorizeWorkspaceCapabilities proves every batched entry equals the
@@ -246,6 +322,7 @@ func runInvitationSessions(t *testing.T, x Fixture) {
 	t.Run("HostLocalIssueLinkAdmission", func(t *testing.T) { runHostLocalIssueLinkAdmission(t, x, ctx, owner) })
 	t.Run("ScopedResend", func(t *testing.T) { runScopedResend(t, x, ctx, owner) })
 	t.Run("RevokedInvitationLinks", func(t *testing.T) { runRevokedInvitationLinks(t, x, ctx, owner) })
+	t.Run("RedeemCause", func(t *testing.T) { runRedeemCause(t, x, ctx, owner) })
 	t.Run("RedemptionActor", func(t *testing.T) { runRedemptionActor(t, x, ctx, owner) })
 	t.Run("ResendSerialization", func(t *testing.T) { runResendSerialization(t, x, ctx) })
 	t.Run("SessionRefresh", func(t *testing.T) { runSessionRefresh(t, x, ctx) })
@@ -1602,6 +1679,76 @@ func runRevokedInvitationLinks(t *testing.T, x Fixture, ctx context.Context, own
 			}
 		})
 	}
+}
+
+// runRedeemCause: a store that fails while it redeems a link returns that
+// failure and changes nothing, and the same link then works once. Only a link
+// that cannot be used reads as an invalid credential.
+func runRedeemCause(t *testing.T, x Fixture, ctx context.Context, owner core.IdentityUser) {
+	if x.DeploymentEvents == nil || x.RevocationSnapshot == nil || x.WorkspaceEvents == nil {
+		t.Fatal("conformance fixture must provide DeploymentEvents, RevocationSnapshot, and WorkspaceEvents for the redemption cause cases")
+	}
+	c := revocationCase{x: x, st: x.Backend, ctx: ctx, owner: owner, second: newForeignWorkspace(t, x, "redeem-cause")}
+	for _, tc := range []struct {
+		name, email string
+		failure     error
+	}{
+		{"plain failure", "redeem-cause-plain@example.test", errors.New("redemption hook failure")},
+		{"retryable failure", "redeem-cause-retry@example.test", fmt.Errorf("redemption hook conflict: %w", store.ErrRetryable)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c.grant(t, tc.email, x.Workspace, core.WorkspaceRoleViewer)
+			link, err := c.st.IssueInvitationSignInLink(ctx, x.Workspace, tc.email, store.SignInLinkInvitation)
+			requireOK(t, err)
+			row := c.issued(t, tc.email, link)
+			before := c.state(t, tc.email)
+			reached := 0
+			session, user, err := c.st.RedeemSignInLink(store.WithIdentityTestHook(ctx, func(stage string) error {
+				if stage != store.IdentityHookSignInRedeemLocked {
+					return nil
+				}
+				reached++
+				return tc.failure
+			}), link.Value)
+			if reached != 1 {
+				t.Fatalf("the redemption reached the hook %d times, want once", reached)
+			}
+			if !errors.Is(err, tc.failure) || errors.Is(err, core.ErrInvalidCredential) {
+				t.Fatalf("failed redemption: error=%v, want its cause and no invalid credential", err)
+			}
+			if session != (core.DashboardSession{}) || user != (core.IdentityUser{}) {
+				t.Fatalf("failed redemption returned session %q for account %q", session.ID, user.ID)
+			}
+			requireSameState(t, "failed redemption", before, c.state(t, tc.email))
+			c.redeemed(t, tc.email, link, row, map[string]core.WorkspaceRole{x.Workspace: core.WorkspaceRoleViewer})
+			c.unusable(t, "used link", tc.email, link.Value)
+			if sessions := c.state(t, tc.email).table(RevocationSessions); len(sessions) != 1 {
+				t.Fatalf("%d sessions, want the one of the redemption", len(sessions))
+			}
+		})
+	}
+	t.Run("unusable links", func(t *testing.T) {
+		const email = "redeem-cause-inactive@example.test"
+		c.unusable(t, "unknown link", email, "cv_signin_unknown")
+		c.fresh(t, email)
+		link, err := c.st.IssueSignInLink(ctx, email)
+		requireOK(t, err)
+		_, err = c.st.DeactivateAccount(ctx, email)
+		requireOK(t, err)
+		c.unusable(t, "deactivated account", email, link.Value)
+	})
+}
+
+// unusable requires that a link is refused as an invalid credential and that
+// the refusal changes nothing.
+func (c revocationCase) unusable(t *testing.T, what, email, value string) {
+	t.Helper()
+	before := c.state(t, email)
+	session, user, err := c.st.RedeemSignInLink(c.ctx, value)
+	if !errors.Is(err, core.ErrInvalidCredential) || session != (core.DashboardSession{}) || user != (core.IdentityUser{}) {
+		t.Fatalf("%s: session=%q account=%q error=%v, want the invalid credential error", what, session.ID, user.ID, err)
+	}
+	requireSameState(t, what, before, c.state(t, email))
 }
 
 // runRedemptionActor checks that redeeming a link attributes each consumed

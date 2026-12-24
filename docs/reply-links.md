@@ -59,8 +59,8 @@ or a dashboard session and the workspace context that
 | `DELETE /v1/crates/{id}/reply-link` | 204. The crate's link stops working. A crate with no active link also answers 204, and nothing is recorded |
 
 A crate that does not exist, or that is in another workspace, answers 404
-`crate_not_found`. When the store asks the caller to send the request again,
-the answer is 503 `retryable` with `Retry-After`.
+`crate_not_found`. A store that fails answers 500 with no detail. Read the crate
+to learn whether its link changed before you send the request again.
 
 The crate read, `GET /v1/crates/{id}`, and MCP `get_crate` carry
 `reply_link`: `null`, or the `id`, `created_by`, and `created_at` of the
@@ -128,7 +128,7 @@ whose link is not active learns nothing about its other fields.
 | 413 | The body is larger than 16 KiB, with or without a `Content-Length` |
 | 404 | The link is not active. This is the same answer as a POST to a `/v1` path that does not exist: the same status, body, and headers. Only the date and the `Server-Timing` value can differ |
 | 400 `invalid_message` with `field` and `message` | A field other than `link` is not valid. The message never repeats a submitted value |
-| 503 `retryable` with `Retry-After` | The store asks the caller to send the request again |
+| 500 | The store failed. The answer holds no detail and does not say whether the message was recorded |
 
 A link is not active when the body is not one whole JSON object, when its
 `link` member is absent, null, repeated, not a string, or not in the shape of a

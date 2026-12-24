@@ -27,7 +27,7 @@ import (
 //     409 report_closed for every act but reopening on a closed report, then
 //     the targets: 404 task_not_found, crate_not_found, or link_not_found, and
 //     409 task_not_merged.
-//  4. A store failure: 503 retryable, or a generic 500.
+//  4. A store failure: a generic 500.
 //
 // A success answers 200 with the served report as it stands after the act.
 // An act that changes nothing records nothing and answers the same way.
@@ -103,15 +103,13 @@ func readFeedbackReportActBody(w http.ResponseWriter, r *http.Request, allowed .
 
 // recordFeedbackReportAct records one act and answers the served report.
 //
-// An answer says "send it again" (503 retryable) only when nothing was
-// written, and once an act has committed no later step can turn its answer
-// into an error: the caller is told that it succeeded whenever the answer
-// reaches it (component-persistence invariant 8; component-feedback-reports
-// v4 invariants 17 to 20). A connection that closes during the answer leaves
-// the act committed with no answer delivered, and a lost answer to the commit
-// statement itself answers a generic 500 that never asks for a repeat. So the store reads the report as it stands after the
-// act, with its details, in the act's own transaction, and every failure of
-// the act is decided before the commit. After the commit the handler builds
+// No answer asks for the act again, because after a failure the caller cannot
+// know whether it was recorded: a connection that closes during the answer
+// leaves the act committed with no answer delivered, and a lost answer to the
+// commit statement itself answers the generic 500. The caller reads the report
+// again instead. To keep that case rare, the store reads the report as it stands
+// after the act, with its details, in the act's own transaction, so every
+// failure of the act is decided before the commit. After the commit the handler builds
 // the served form from that result through servedFeedbackReports, the path
 // every read takes, so the answer carries the fix status of the report as it
 // stands after the act and asks for its fix check when it is due, as a read
@@ -138,8 +136,8 @@ func (s *Server) recordFeedbackReportAct(w http.ResponseWriter, r *http.Request,
 	}
 	served, err := s.servedFeedbackReports(r.Context(), []store.FeedbackReport{result.Report}, result.Details)
 	if err != nil {
-		// The act committed. A retryable answer would ask for it again, so
-		// every failure here is the generic 500.
+		// The act committed, so this failure is one of the answer alone and the
+		// act is not repeated.
 		writeStoreFailure(w, r, err)
 		return
 	}

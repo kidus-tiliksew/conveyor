@@ -40,7 +40,9 @@ func (s *Server) redeemSignInLink(w http.ResponseWriter, r *http.Request) {
 	}
 	session, user, err := s.InvitationSessions.RedeemSignInLink(r.Context(), request.Token)
 	if err != nil {
-		http.Error(w, "invalid or expired sign-in link", http.StatusUnauthorized)
+		// Only an unusable link is refused. A failure of the store left the link
+		// as it was, so the answer must not tell the person to ask for another.
+		writeClassifiedStoreError(w, r, err, refuseSentinel(core.ErrInvalidCredential, http.StatusUnauthorized, "invalid or expired sign-in link"))
 		return
 	}
 	setDashboardSessionCookie(w, r, s.InvitationDelivery.PublicURL, session.Value, session.ExpiresAt)
@@ -56,6 +58,22 @@ func setDashboardSessionCookie(w http.ResponseWriter, r *http.Request, publicURL
 	http.SetCookie(w, &http.Cookie{Name: dashboardSessionCookie, Value: value, Path: "/v1", HttpOnly: true, Secure: secure, SameSite: http.SameSiteStrictMode, Expires: expires, MaxAge: maxAge})
 }
 
+type sessionRefreshCookieHeldKey struct{}
+
+// withoutSessionRefreshCookie keeps the cookie of a session refresh out of the
+// answer. A sign-out clears the cookie itself, and one that failed must leave
+// the browser's cookie exactly as it was.
+func withoutSessionRefreshCookie(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), sessionRefreshCookieHeldKey{}, true)))
+	})
+}
+
+func holdsSessionRefreshCookie(r *http.Request) bool {
+	held, _ := r.Context().Value(sessionRefreshCookieHeldKey{}).(bool)
+	return held
+}
+
 func (s *Server) signOutDashboardSession(w http.ResponseWriter, r *http.Request) {
 	credential, _ := store.CredentialFromContext(r.Context())
 	if credential.Method != core.CredentialMethodSession {
@@ -63,7 +81,9 @@ func (s *Server) signOutDashboardSession(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if err := s.InvitationSessions.RevokeDashboardSession(r.Context(), credential.OwnerUserID, credential.ID); err != nil {
-		http.Error(w, "session unavailable", http.StatusUnauthorized)
+		// After a failed revocation the session still works, so the browser
+		// keeps its cookie.
+		writeClassifiedStoreError(w, r, err, refuseSentinel(store.ErrNotFound, http.StatusUnauthorized, "session unavailable"))
 		return
 	}
 	http.SetCookie(w, &http.Cookie{Name: dashboardSessionCookie, Value: "", Path: "/v1", HttpOnly: true, Secure: r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") || strings.HasPrefix(strings.ToLower(s.InvitationDelivery.PublicURL), "https://"), SameSite: http.SameSiteStrictMode, MaxAge: -1})

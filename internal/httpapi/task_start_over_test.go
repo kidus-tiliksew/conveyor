@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -192,20 +193,19 @@ func TestTaskStartOverErrorMapping(t *testing.T) {
 		err    error
 		status int
 		code   string
-		retry  bool
 	}{
-		{store.ErrTaskTerminal, http.StatusConflict, "task_terminal", false},
-		{store.ErrStartOverRequestConflict, http.StatusConflict, "start_over_request_conflict", false},
-		{store.NewTaskDependencyError("dep", "is not open"), http.StatusConflict, "task_dependency", false},
-		{&core.ErrInvalidTransition{Space: core.TaskLifecycle, From: string(core.TaskRunning), Command: string(core.TaskStartOver)}, http.StatusConflict, "invalid_transition", false},
-		{&store.RequirementArchivedError{RequirementID: "req-1"}, http.StatusConflict, "requirement_archived", false},
-		{&store.SystemDesignArchivedError{DocumentID: "sd-1"}, http.StatusConflict, "system_design_archived", false},
-		{&store.TaskContextReferenceError{Kind: "requirement", ID: "req-1", Reason: store.ContextReasonNotFound}, http.StatusConflict, "invalid_context_reference", false},
-		{store.ErrTaskBranchConflict, http.StatusConflict, "task_branch_conflict", false},
-		{store.ErrTaskAlreadyStartedOver, http.StatusConflict, "task_already_started_over", false},
-		{store.ErrRetryable, http.StatusServiceUnavailable, "retryable", true},
-		{store.ErrNotFound, http.StatusNotFound, "not_found", false},
-		{errors.New("untyped boom"), http.StatusInternalServerError, "internal_error", false},
+		{store.ErrTaskTerminal, http.StatusConflict, "task_terminal"},
+		{store.ErrStartOverRequestConflict, http.StatusConflict, "start_over_request_conflict"},
+		{store.NewTaskDependencyError("dep", "is not open"), http.StatusConflict, "task_dependency"},
+		{&core.ErrInvalidTransition{Space: core.TaskLifecycle, From: string(core.TaskRunning), Command: string(core.TaskStartOver)}, http.StatusConflict, "invalid_transition"},
+		{&store.RequirementArchivedError{RequirementID: "req-1"}, http.StatusConflict, "requirement_archived"},
+		{&store.SystemDesignArchivedError{DocumentID: "sd-1"}, http.StatusConflict, "system_design_archived"},
+		{&store.TaskContextReferenceError{Kind: "requirement", ID: "req-1", Reason: store.ContextReasonNotFound}, http.StatusConflict, "invalid_context_reference"},
+		{store.ErrTaskBranchConflict, http.StatusConflict, "task_branch_conflict"},
+		{store.ErrTaskAlreadyStartedOver, http.StatusConflict, "task_already_started_over"},
+		{fmt.Errorf("lock wait boom: %w", store.ErrRetryable), http.StatusInternalServerError, "retryable"},
+		{store.ErrNotFound, http.StatusNotFound, "not_found"},
+		{errors.New("untyped boom"), http.StatusInternalServerError, "untyped"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.code, func(t *testing.T) {
@@ -221,13 +221,14 @@ func TestTaskStartOverErrorMapping(t *testing.T) {
 			r.Header.Set("X-Request-Id", "req-map-"+tc.code)
 			w := httptest.NewRecorder()
 			server.Handler().ServeHTTP(w, r)
+			if tc.status == http.StatusInternalServerError {
+				requireGenericStoreFailure(t, tc.code, w)
+				if id := w.Header().Get("X-Request-Id"); id != "req-map-"+tc.code {
+					t.Fatalf("request ID = %q", id)
+				}
+				return
+			}
 			got := assertRestartError(t, w, tc.status, tc.code)
-			if tc.retry && w.Header().Get("Retry-After") != "1" {
-				t.Fatalf("Retry-After=%q", w.Header().Get("Retry-After"))
-			}
-			if tc.code == "internal_error" && (got["message"] != "internal server error" || w.Header().Get("X-Request-Id") != "req-map-"+tc.code) {
-				t.Fatalf("internal message=%q request-id=%q", got["message"], w.Header().Get("X-Request-Id"))
-			}
 			if tc.code == "task_already_started_over" && got["message"] != "task already has a successor; read it with GET /v1/tasks/{id}" {
 				t.Fatalf("already started over message=%q", got["message"])
 			}

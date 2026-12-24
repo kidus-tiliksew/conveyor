@@ -100,8 +100,8 @@ func TestCreateTaskRetryAnswersOriginalWhenGeneratedTitleHeldSecret(t *testing.T
 	}
 }
 
-// A failed secret read answers as a failed generation does, with fixed text,
-// and stores nothing (DEC-8; component-task-lifecycle invariant 13).
+// A failed secret read is a store failure and not a failed generation, so it
+// answers the generic 500 and stores nothing.
 func TestCreateTaskFailedSecretReadRefusesLikeFailedTitle(t *testing.T) {
 	const cause = "driver detail fixture"
 	s, st, ctx, _ := titleServer(t, titleSecrets{err: errors.New(cause)}, "Fix "+titleStoredKey)
@@ -109,12 +109,7 @@ func TestCreateTaskFailedSecretReadRefusesLikeFailedTitle(t *testing.T) {
 	request.Header.Set("Authorization", "Bearer token")
 	response := httptest.NewRecorder()
 	s.Handler().ServeHTTP(response, request)
-	if response.Code != http.StatusServiceUnavailable {
-		t.Fatalf("status = %d", response.Code)
-	}
-	if text := response.Body.String(); strings.Contains(text, cause) || strings.Contains(text, titleStoredKey) {
-		t.Fatal("the refusal carries the cause or the title")
-	}
+	requireGenericStoreFailure(t, "failed secret read", response)
 	tasks, err := st.ListTasks(ctx)
 	if err != nil || len(tasks) != 0 {
 		t.Fatalf("tasks = %d err = %v", len(tasks), err)

@@ -3,7 +3,6 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
-	"log"
 	"net/http"
 	"strings"
 
@@ -87,9 +86,7 @@ func (t intakeTitleInput) normalize() (*string, *taskCreateError) {
 func (s *Server) redactIntakeTitle(ctx context.Context, title string) (string, core.RedactionStats, error) {
 	redacted, stats, err := redact.Text(ctx, s.redactionSecrets(), title)
 	if err != nil {
-		logged, _ := redact.New(nil).Redact(err.Error())
-		log.Printf("task title redaction unavailable: %s", logged)
-		return "", core.RedactionStats{}, &taskCreateError{Status: http.StatusServiceUnavailable, Message: "task title redaction is unavailable"}
+		return "", core.RedactionStats{}, intakeStoreFailure("task title redaction is unavailable", err)
 	}
 	return core.TruncateUTF8Bytes(redacted, core.MaxTaskTitleBytes), stats, nil
 }

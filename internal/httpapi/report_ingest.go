@@ -165,35 +165,16 @@ func checkFeedbackReportsBeforeReservation(ctx context.Context, backend store.Re
 	return nil
 }
 
-// writeFeedbackReportRetryable answers a store call that asks for the
-// request to be sent again with 503 retryable and Retry-After: 1, and reports
-// whether it did. Every store call of the report route, the key check
-// included, answers that error here, and the answer repeats no store text
-// (component-feedback-reports, Refusals; component-persistence invariant 8).
-func writeFeedbackReportRetryable(w http.ResponseWriter, err error) bool {
-	if !errors.Is(err, store.ErrRetryable) {
-		return false
-	}
-	w.Header().Set("Retry-After", "1")
-	writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "retryable", "message": storeRetryableMessage})
-	return true
-}
-
 // writeFeedbackReportKeyFailure answers a key check of the report route that
-// failed for a reason other than the key.
+// failed for a reason other than the key, as every other failed store call of
+// the route is answered.
 func writeFeedbackReportKeyFailure(w http.ResponseWriter, r *http.Request, err error) {
-	if writeFeedbackReportRetryable(w, err) {
-		return
-	}
-	writeFeedbackKeyFailure(w, r, err)
+	writeStoreFailure(w, r, err)
 }
 
 // writeFeedbackReportError answers an error of the report route after the
-// key check: a refusal, a retryable store call, or a store failure.
+// key check: a refusal or a store failure.
 func writeFeedbackReportError(w http.ResponseWriter, r *http.Request, err error) {
-	if writeFeedbackReportRetryable(w, err) {
-		return
-	}
 	switch {
 	case errors.Is(err, store.ErrInvalidEnvironmentKey):
 		// The key was revoked or its environment archived after the check.

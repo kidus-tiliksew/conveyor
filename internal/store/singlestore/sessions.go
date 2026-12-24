@@ -259,7 +259,7 @@ func (s *Store) RedeemSignInLink(ctx context.Context, candidate string) (core.Da
 			return err
 		}
 		if err := tx.QueryRowContext(ctx, "SELECT id,email,user_id FROM invitation_signin_tokens WHERE token_hash=? AND redeemed_at IS NULL AND expires_at>CURRENT_TIMESTAMP(6)", hash[:]).Scan(&id, &email, &uid); err != nil {
-			return translateBackendConflict(err)
+			return unusableLink(identityNotFound(err))
 		}
 		// The row can still look unused after a revocation, a newer link, or a
 		// redemption ended it, so the claim decides when it names something else.
@@ -289,7 +289,7 @@ func (s *Store) RedeemSignInLink(ctx context.Context, candidate string) (core.Da
 		}
 		user, err = scanIdentity(tx.QueryRowContext(ctx, "SELECT id,email,display_name,status,created_at FROM users WHERE id=? AND status='active'", uid.String))
 		if err != nil {
-			return translateBackendConflict(err)
+			return unusableLink(err)
 		}
 		session, err = mintDashboardSession(ctx, tx, user.ID, true)
 		if err != nil {
@@ -302,9 +302,19 @@ func (s *Store) RedeemSignInLink(ctx context.Context, candidate string) (core.Da
 		return appendDeploymentEvent(actorCtx, tx, "identity.dashboard_session_created", map[string]any{"session_id": session.ID})
 	})
 	if err != nil {
-		return core.DashboardSession{}, core.IdentityUser{}, core.ErrInvalidCredential
+		return core.DashboardSession{}, core.IdentityUser{}, translateBackendConflict(err)
 	}
 	return session, user, nil
+}
+
+// unusableLink answers a missing link row or a missing active account as an
+// invalid link. Every other error stays a failure of the store, so an outage
+// never reads as a refused link.
+func unusableLink(err error) error {
+	if errors.Is(err, store.ErrNotFound) {
+		return core.ErrInvalidCredential
+	}
+	return translateBackendConflict(err)
 }
 func (s *Store) SignInWithPassword(ctx context.Context, email, password string) (core.DashboardSession, core.IdentityUser, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "SignInWithPassword")

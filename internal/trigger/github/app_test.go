@@ -1,6 +1,7 @@
 package github
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"crypto/rand"
@@ -12,6 +13,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"log"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -563,6 +565,86 @@ func requireAccessDenied(t *testing.T, token string, err error, want string) {
 	}
 }
 
+// statusStore is an App store that can also state whether an App is connected.
+type statusStore struct {
+	*accessStore
+	status    core.WorkspaceGitHubAppStatus
+	statusErr error
+}
+
+func (s *statusStore) GetWorkspaceGitHubAppStatus(context.Context, string) (core.WorkspaceGitHubAppStatus, error) {
+	return s.status, s.statusErr
+}
+
+// TestWorkspaceTokenRetainsStoreCause: a failed read of the App stays the
+// store's error for the workspace token and for the token of a repository, and
+// never reads as a refusal of GitHub. A workspace with no App stays a permission
+// failure. No case asks GitHub, and the same client asks it once the read works.
+func TestWorkspaceTokenRetainsStoreCause(t *testing.T) {
+	_, private := appTestKey(t)
+	connected := core.WorkspaceGitHubAppCredential{WorkspaceGitHubAppStatus: core.WorkspaceGitHubAppStatus{Connected: true, WorkspaceID: "acme-space", AppID: 41, InstallationID: 12}, PrivateKey: private}
+	const credential = "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+	const fixed = "Conveyor could not read the GitHub App settings of the workspace"
+	cause := errors.New("relation workspace_github_apps: dial postgres://conveyor:" + credential + "@db.internal/prod " + strings.Repeat("é", appReadLogLimit))
+	for name, tc := range map[string]struct {
+		store      func(*accessStore) AppStore
+		permission bool
+	}{
+		"store without a status read": {func(s *accessStore) AppStore { return s }, false},
+		"both reads fail": {func(s *accessStore) AppStore {
+			return &statusStore{accessStore: s, statusErr: errors.New("status read failed")}
+		}, false},
+		"an App is connected": {func(s *accessStore) AppStore {
+			return &statusStore{accessStore: s, status: connected.WorkspaceGitHubAppStatus}
+		}, false},
+		"no App is connected": {func(s *accessStore) AppStore { return &statusStore{accessStore: s} }, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			remote := &accessGitHub{covered: []string{"org/first"}, status: map[string]int{}}
+			server := httptest.NewServer(remote)
+			t.Cleanup(server.Close)
+			client, access := NewAppClient(server.Client(), server.URL), &accessStore{err: fmt.Errorf("wrapped: %w", cause)}
+			st := tc.store(access)
+			for label, read := range map[string]func() (string, error){
+				"workspace":  func() (string, error) { return client.WorkspaceToken(t.Context(), st, "acme-space") },
+				"repository": func() (string, error) { return client.RepositoryToken(t.Context(), st, "acme-space", "org/first") },
+			} {
+				var logged bytes.Buffer
+				previous := log.Writer()
+				log.SetOutput(&logged)
+				token, err := read()
+				log.SetOutput(previous)
+				if token != "" || err == nil || errors.Is(err, cause) == tc.permission || (ErrorCategory(err) == ForgePermission) != tc.permission {
+					t.Fatalf("%s token: returned=%t category=%q err=%v", label, token != "", ErrorCategory(err), err)
+				}
+				line := logged.String()
+				if tc.permission {
+					if line != "" {
+						t.Fatalf("%s token: a missing App logged a failure: %q", label, line)
+					}
+					continue
+				}
+				if err.Error() != fixed {
+					t.Fatalf("%s token: the error is %q, want the fixed sentence", label, err)
+				}
+				if strings.Count(line, "github: App settings read failed:") != 1 || strings.Count(line, "\n") != 1 || !strings.Contains(line, `workspace="acme-space"`) || !strings.Contains(line, "relation workspace_github_apps") {
+					t.Fatalf("%s token: log = %.300q, want one line with the workspace and the cause", label, line)
+				}
+				if strings.Contains(line, credential) || strings.ContainsRune(line, '\uFFFD') || len(line) > appReadLogLimit+300 {
+					t.Fatalf("%s token: the line holds the credential or is not cut (%d bytes)", label, len(line))
+				}
+			}
+			if got := remote.take(); len(got) != 0 {
+				t.Fatalf("a failed read asked GitHub %q", got)
+			}
+			access.app, access.err = connected, nil
+			if token, err := client.RepositoryToken(t.Context(), st, "acme-space", "org/first"); err != nil || token != accessToken || !slices.Equal(remote.take(), []string{accessMint, accessList}) {
+				t.Fatalf("after the read works: token returned=%t err=%v", token == accessToken, err)
+			}
+		})
+	}
+}
+
 // TestRepositoryToken: one helper gets the token of every act on a repository.
 // Each permission failure names the workspace, the repository that the act
 // addressed and the settings fix, and every other failure keeps its category
@@ -592,7 +674,6 @@ func TestRepositoryToken(t *testing.T) {
 		for name, breakStore := range map[string]func(*accessStore) AppStore{
 			"no stored App": func(s *accessStore) AppStore { s.app = core.WorkspaceGitHubAppCredential{}; return s },
 			"no store":      func(*accessStore) AppStore { return nil },
-			"failed store":  func(s *accessStore) AppStore { s.err = errors.New(accessBody); return s },
 		} {
 			t.Run(name, func(t *testing.T) {
 				remote, st, client := setup(t)

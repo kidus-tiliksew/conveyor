@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
 	"net/http"
 	"net/url"
 
@@ -116,8 +115,7 @@ func (s *Server) installWorkspaceRepository(w http.ResponseWriter, r *http.Reque
 		return nil
 	})
 	if err != nil {
-		log.Printf("lock repository registration: %v", err)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+		writeStoreFailure(w, r, err)
 	}
 }
 
