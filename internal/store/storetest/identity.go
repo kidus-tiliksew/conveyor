@@ -1181,7 +1181,7 @@ func (c revocationCase) grant(t *testing.T, email, workspace string, role core.W
 	t.Helper()
 	granted, err := c.st.GrantWorkspaceRole(c.ctx, email, workspace, role)
 	requireOK(t, err)
-	if !granted.Invitation {
+	if !granted.Invitation || !c.pending(t, email, workspace) {
 		t.Fatalf("grant to %s in %s left no pending invitation", email, workspace)
 	}
 }
@@ -1394,9 +1394,6 @@ func runRevokedInvitationLinks(t *testing.T, x Fixture, ctx context.Context, own
 	}{
 		{"New", "revoked-new@example.test", true, func(t *testing.T, email string) {
 			c.grant(t, email, first, core.WorkspaceRoleViewer)
-			if !c.pending(t, email, first) {
-				t.Fatal("granted invitation is not pending")
-			}
 			link, err := c.st.IssueInvitationSignInLink(ctx, first, email, store.SignInLinkInvitation)
 			requireOK(t, err)
 			row := c.issued(t, email, link)
@@ -1494,18 +1491,20 @@ func runRevokedInvitationLinks(t *testing.T, x Fixture, ctx context.Context, own
 		}},
 		{"Ledger", "revoked-ledger@example.test", false, func(t *testing.T, email string) {
 			c.grant(t, email, first, core.WorkspaceRoleViewer)
+			if len(workspaceEventsOf(t, x, first, "workspace.membership_granted")) == 0 {
+				t.Fatal("the workspace ledger holds no grant to exclude")
+			}
+			for _, event := range x.DeploymentEvents(t, ctx, "") {
+				if !strings.HasPrefix(event.Kind, "identity.") {
+					t.Fatalf("the empty prefix returned %s, which is no deployment event", event.Kind)
+				}
+			}
 			link, err := c.st.IssueInvitationSignInLink(ctx, first, email, store.SignInLinkInvitation)
 			requireOK(t, err)
 			row := c.issued(t, email, link)
 			c.redeemed(t, email, link, row, map[string]core.WorkspaceRole{first: core.WorkspaceRoleViewer})
-			if len(workspaceEventsOf(t, x, first, "workspace.membership_granted")) == 0 {
-				t.Fatal("the workspace ledger holds no grant to exclude")
-			}
 			all := x.DeploymentEvents(t, ctx, "")
 			for i, event := range all {
-				if !strings.HasPrefix(event.Kind, "identity.") {
-					t.Fatalf("the empty prefix returned %s, which is no deployment event", event.Kind)
-				}
 				if i > 0 && (event.At.Before(all[i-1].At) || event.At.Equal(all[i-1].At) && event.ID <= all[i-1].ID) {
 					t.Fatalf("deployment event %d is out of order after %d", event.ID, all[i-1].ID)
 				}

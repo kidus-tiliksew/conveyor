@@ -31,12 +31,17 @@ type linkClaimCase struct {
 }
 
 // newLinkClaimCase issues one link for a pending invitation and proves that
-// the claim names it.
+// the claim names it, also after a revocation that finds no invitation.
 func newLinkClaimCase(t *testing.T) linkClaimCase {
 	t.Helper()
 	s, ctx, _ := ownedIdentityFixture(t)
 	c := linkClaimCase{s: s, ctx: ctx, email: "claimed@example.test"}
 	c.link, c.row = c.issue(t, c.email, store.SignInLinkInvitation)
+	before := c.state(t, c.email)
+	if err := s.RevokeWorkspaceInvitation(ctx, c.email, linkClaimWorkspace+"-absent"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("revocation of an absent invitation error=%v, want not found", err)
+	}
+	requireSameLinkClaimState(t, "the missing revocation", before, c.state(t, c.email))
 	return c
 }
 
@@ -232,11 +237,6 @@ func (c linkClaimCase) redeemFresh(t *testing.T) {
 func TestSingleStoreSignInLinkClaimIntegration(t *testing.T) {
 	t.Run("Revoke", func(t *testing.T) {
 		c := newLinkClaimCase(t)
-		before := c.state(t, c.email)
-		if err := c.s.RevokeWorkspaceInvitation(c.ctx, c.email, linkClaimWorkspace+"-absent"); !errors.Is(err, store.ErrNotFound) {
-			t.Fatalf("revocation of an absent invitation error=%v, want not found", err)
-		}
-		requireSameLinkClaimState(t, "the missing revocation", before, c.state(t, c.email))
 		if err := c.s.RevokeWorkspaceInvitation(c.ctx, "unclaimed@example.test", linkClaimWorkspace); !errors.Is(err, store.ErrNotFound) {
 			t.Fatalf("revocation for an unknown address error=%v, want not found", err)
 		}
