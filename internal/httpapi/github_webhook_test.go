@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
@@ -139,7 +141,7 @@ func TestGitHubWebhookRefusesUnsignedDeliveriesBeforeParsing(t *testing.T) {
 		t.Fatalf("refused deliveries submitted %d", applier.count())
 	}
 	for _, workspace := range []string{"demo", "plain"} {
-		status, err := st.GitHubWebhookStatus(t.Context(), workspace)
+		status, err := st.GitHubWebhookStatus(store.WithWorkspace(t.Context(), workspace), workspace)
 		if err != nil || status.HasWebhookDelivery() {
 			t.Fatalf("%s recorded a refused delivery: %+v err=%v", workspace, status, err)
 		}
@@ -162,8 +164,9 @@ func TestGitHubWebhookAcceptsOnceAndRefusesDuplicates(t *testing.T) {
 	if w := postWebhook(server, "demo", signature, "delivery-1", "", body); w.Code != http.StatusBadRequest {
 		t.Fatalf("missing event: %d", w.Code)
 	}
-	if status, _ := st.GitHubWebhookStatus(t.Context(), "demo"); status.HasWebhookDelivery() {
-		t.Fatal("a delivery without headers was recorded")
+	demo := store.WithWorkspace(t.Context(), "demo")
+	if status, err := st.GitHubWebhookStatus(demo, "demo"); err != nil || status.HasWebhookDelivery() {
+		t.Fatalf("a delivery without headers was recorded: %+v err=%v", status, err)
 	}
 	w := postWebhook(server, "demo", signature, "delivery-1", "pull_request", body)
 	if w.Code != http.StatusAccepted {
@@ -176,7 +179,7 @@ func TestGitHubWebhookAcceptsOnceAndRefusesDuplicates(t *testing.T) {
 	if got.Workspace != "demo" || got.ID != "delivery-1" || got.Event != "pull_request" || !bytes.Equal(got.Body, body) || got.ReceivedAt.IsZero() {
 		t.Fatalf("delivery=%+v", got)
 	}
-	status, err := st.GitHubWebhookStatus(t.Context(), "demo")
+	status, err := st.GitHubWebhookStatus(demo, "demo")
 	if err != nil || !status.HasWebhookDelivery() {
 		t.Fatalf("accepted delivery not recorded: %+v err=%v", status, err)
 	}
@@ -256,4 +259,78 @@ func fmtHeader(h http.Header) string {
 		b.WriteString(key + ":" + strings.Join(values, ",") + "\n")
 	}
 	return b.String()
+}
+
+// receiptSpy replaces the App while the receiver reads the webhook secret, and
+// keeps what the receiver then records.
+type receiptSpy struct {
+	store.Backend
+	// replace runs after the secret was read and before it is returned.
+	replace            func()
+	received, verified time.Time
+	accepted           bool
+}
+
+func (s *receiptSpy) GetWorkspaceGitHubWebhookSecretForUse(ctx context.Context, id string) (string, time.Time, error) {
+	secret, connectedAt, err := s.Backend.GetWorkspaceGitHubWebhookSecretForUse(ctx, id)
+	if s.replace != nil {
+		s.replace()
+	}
+	return secret, connectedAt, err
+}
+
+func (s *receiptSpy) RecordGitHubWebhookDelivery(ctx context.Context, id, deliveryID, event string, received, verified time.Time) (bool, error) {
+	accepted, err := s.Backend.RecordGitHubWebhookDelivery(ctx, id, deliveryID, event, received, verified)
+	s.received, s.verified, s.accepted = received, verified, accepted
+	return accepted, err
+}
+
+// TestWebhookReceiptBeforeSecret: a replacement that lands while the receiver
+// reads the secret is later than the receipt. The delivery is recorded and
+// applied, but it does not count for the new App.
+func TestWebhookReceiptBeforeSecret(t *testing.T) {
+	const replacementSecret = "replacement-webhook-secret-material"
+	server, st, applier := newWebhookReceiverFixture(t)
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
+	_, old, err := st.GetWorkspaceGitHubWebhookSecretForUse(ctx, "demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var connected core.WorkspaceGitHubAppStatus
+	spy := &receiptSpy{Backend: st}
+	spy.replace = func() {
+		app := core.WorkspaceGitHubAppCredential{WorkspaceGitHubAppStatus: core.WorkspaceGitHubAppStatus{AppID: 8, AppSlug: "conveyor-demo", ClientID: "client"}, PrivateKey: "replacement-app-private-key", WebhookSecret: replacementSecret}
+		if connected, err = st.StoreWorkspaceGitHubApp(ctx, "demo", app); err != nil {
+			t.Fatal(err)
+		}
+	}
+	server.GitHubWebhooks = spy
+	body := []byte(`{"action":"opened"}`)
+	if w := postWebhook(server, "demo", signWebhook(webhookTestSecret, body), "during", "pull_request", body); w.Code != http.StatusAccepted {
+		t.Fatalf("delivery during the replacement: %d %s", w.Code, w.Body.String())
+	}
+	if connected.AppID != 8 || !spy.accepted {
+		t.Fatalf("replaced by App %d, receipt accepted=%t", connected.AppID, spy.accepted)
+	}
+	if !spy.received.Before(connected.ConnectedAt) {
+		t.Fatalf("received at %s, want earlier than the new connection %s", spy.received, connected.ConnectedAt)
+	}
+	if !spy.verified.Equal(old) {
+		t.Fatalf("verified under the connection %s, want %s", spy.verified, old)
+	}
+	if applier.count() != 1 || !applier.deliveries[0].ReceivedAt.Equal(spy.received) {
+		t.Fatalf("submitted %d deliveries, want one with the recorded receipt", applier.count())
+	}
+	status, err := st.GitHubWebhookStatus(ctx, "demo")
+	if err != nil || status.HasWebhookDelivery() || status.LastDeliveryAt != nil {
+		t.Fatalf("status after the replacement=%+v err=%v, want no delivery", status, err)
+	}
+	spy.replace = nil
+	if w := postWebhook(server, "demo", signWebhook(replacementSecret, body), "after", "pull_request", body); w.Code != http.StatusAccepted {
+		t.Fatalf("delivery of the new App: %d %s", w.Code, w.Body.String())
+	}
+	status, err = st.GitHubWebhookStatus(ctx, "demo")
+	if err != nil || !status.HasWebhookDelivery() || !status.LastDeliveryAt.Equal(spy.received.Truncate(time.Microsecond)) || !spy.verified.Equal(connected.ConnectedAt) {
+		t.Fatalf("status after a delivery of the new App=%+v err=%v, want %s", status, err, spy.received)
+	}
 }
