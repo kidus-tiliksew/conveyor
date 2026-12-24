@@ -302,7 +302,9 @@ func init() {
 	}
 	stoppedDelivery.Question = text("Retry the failed verification summaries?")
 	stoppedDelivery.IfIgnored = text("The summary stays off the pull request until a person retries it or new evidence replaces it. Nothing else waits for it.")
-	stoppedDelivery.Choices = append(deliveryRetryChoices(), roundChoices()...)
+	// Only its own retry answers a stopped summary. A review round changes
+	// nothing about it.
+	stoppedDelivery.Choices = deliveryRetryChoices()
 	catalogueTable[catalogueKey{KindForgeFailure, "", "", "", StoppedDelivery}] = stoppedDelivery
 	refused := failedHold
 	refused.Label = "Grant Checks read"

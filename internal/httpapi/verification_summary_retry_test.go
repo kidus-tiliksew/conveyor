@@ -269,6 +269,9 @@ func TestSummaryStatus(t *testing.T) {
 	}
 	allowed := func(body map[string]any) (bool, bool) {
 		choices, _ := body["choices"].([]any)
+		if len(choices) != 1 {
+			t.Fatalf("a stopped summary offers %v, want only its retry", choices)
+		}
 		for _, item := range choices {
 			choice, _ := item.(map[string]any)
 			if choice["id"] == "retry_delivery" {
@@ -291,6 +294,45 @@ func TestSummaryStatus(t *testing.T) {
 	_, body = fresh("after the retry", tag)
 	if body["kind"] == "forge_failure" {
 		t.Fatalf("a retried summary still asks: %v", body)
+	}
+}
+
+// A task can have a stopped summary and another forge failure. The stop comes
+// first and offers only its retry, though the other failure is newer. The retry
+// uncovers the other failure with its own choices and texts.
+func TestSummaryBesideAnotherFailure(t *testing.T) {
+	h := newSummaryHTTP(t, 7001)
+	fail := func() {
+		t.Helper()
+		if err := h.st.AppendEvent(h.ctx, core.Event{TaskID: h.seed.TaskID, Kind: "review.publication_failed", Payload: core.JSONPayload(map[string]any{"review_work_order_id": "r-1", "forge_error_category": "transport", "last_error": "comment refused"})}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func() (string, []string, bool) {
+		t.Helper()
+		body := h.want(http.StatusOK, h.maintainer(), http.MethodGet, "/v1/tasks/"+h.seed.TaskID+"/next-action?workspace_id=alpha", "")
+		var ids []string
+		choices, _ := body["choices"].([]any)
+		for _, item := range choices {
+			choice, _ := item.(map[string]any)
+			ids = append(ids, choice["id"].(string))
+		}
+		details, _ := body["details"].(map[string]any)
+		return body["kind"].(string) + ": " + body["summary"].(string), ids, details["verification_delivery"] != nil
+	}
+	const other = "forge_failure: A forge write failed."
+	fail()
+	if text, ids, stopped := read(); text != other || !reflect.DeepEqual(ids, []string{"retry_round"}) || stopped {
+		t.Fatalf("before the stop: %q %v stopped=%t", text, ids, stopped)
+	}
+	h.seed.Stop(t, 7001, "forge", true)
+	fail()
+	if text, ids, stopped := read(); text == other || !strings.HasPrefix(text, "forge_failure: ") || !reflect.DeepEqual(ids, []string{"retry_delivery"}) || !stopped {
+		t.Fatalf("with both: %q %v stopped=%t", text, ids, stopped)
+	}
+	h.want(http.StatusOK, h.maintainer(), http.MethodPost, h.path(h.seed.TaskID), `{"request_id":"beside-1"}`)
+	if text, ids, stopped := read(); text != other || !reflect.DeepEqual(ids, []string{"retry_round"}) || stopped {
+		t.Fatalf("after the retry: %q %v stopped=%t", text, ids, stopped)
 	}
 }
 
