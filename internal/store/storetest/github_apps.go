@@ -411,6 +411,7 @@ func RunGitHubAppConformance(t *testing.T, x Fixture) { runGitHubAppLifecycle(t,
 // (component-identity-membership, The webhook secret; req-quiet-idle-runtime
 // AC-3.2, AC-3.3, AC-3.6).
 func runGitHubWebhooks(t *testing.T, x Fixture) {
+	runGitHubWebhookConnections(t, x)
 	st := x.Backend
 	ctx, _ := bootstrapOwner(t, x)
 	key := bytes.Repeat([]byte{43}, 32)
@@ -552,7 +553,7 @@ func runGitHubWebhooks(t *testing.T, x Fixture) {
 			if strings.Contains(string(event.Payload), conversionSecret) || strings.Contains(string(event.Payload), generatedSecret) {
 				t.Fatalf("event %s carries the webhook secret", event.Kind)
 			}
-			if event.Kind == store.GitHubWebhookSecretSetEvent {
+			if event.Kind == store.GitHubWebhookSecretSetEvent && strings.Contains(string(event.Payload), `"`+x.Workspace+`"`) {
 				set++
 			}
 		}
@@ -560,7 +561,6 @@ func runGitHubWebhooks(t *testing.T, x Fixture) {
 			t.Fatalf("secret events=%d, want 2", set)
 		}
 	}
-	runGitHubWebhookConnections(t, x)
 }
 
 // hookSecret is one answer of the webhook secret reader: the secret and the App

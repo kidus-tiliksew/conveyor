@@ -108,26 +108,26 @@ func TestVolatileGitHubAppKeyDecryptsPreRenameRecord(t *testing.T) {
 
 // slowClock shows each microsecond twice, as a fast caller sees a real clock.
 type slowClock struct {
-	mu       sync.Mutex
-	at       time.Time
-	repeated bool
+	mu    sync.Mutex
+	at    time.Time
+	shown int
 }
 
 func (c *slowClock) now() time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.repeated {
-		c.at = c.at.Add(time.Microsecond)
+	if c.shown == 2 {
+		c.at, c.shown = c.at.Add(time.Microsecond), 0
 	}
-	c.repeated = !c.repeated
+	c.shown++
 	return c.at
 }
 
-// set moves the clock, which then shows at twice.
+// set moves the clock to at.
 func (c *slowClock) set(at time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.at, c.repeated = at, false
+	c.at, c.shown = at, 0
 }
 
 // webhookRace is one connected App on the in-memory store under a slow clock.
