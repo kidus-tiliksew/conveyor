@@ -31,9 +31,9 @@ const groupIcons: Record<GroupKey, LucideIcon> = {
 }
 
 // What the last Show more did, for a screen reader.
-function addedStatus(label: string, added: NonNullable<BoardLane['added']>) {
-  const count = added.ids.length
-  return `${label}: ${count === 0 ? 'no' : count} more ${count === 1 ? 'task' : 'tasks'}. ${added.loaded} of ${added.total} tasks shown.`
+function addedStatus(label: string, { ids, loaded, total }: NonNullable<BoardLane['added']>) {
+  if (ids.length === 0) return `${label}: no more tasks.`
+  return `${label}: ${ids.length} more ${ids.length === 1 ? 'task' : 'tasks'}. ${loaded} of ${total} tasks shown.`
 }
 
 export function BoardColumn({

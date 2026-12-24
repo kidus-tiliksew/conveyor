@@ -107,6 +107,7 @@ async function boardLanePass(
   const limit = Math.min(boardLaneMaxLimit, Math.max(...stageGroups.map(({ key }) => depthOf(key))))
   const held = !current?.repair && current?.held?.limit === limit ? current.held.answer : undefined
   const answer = await fetchBoardLanes({ ...selection, signal, limit, held })
+  // The queue has moved on after a cancel, so a late reply must change nothing.
   signal.throwIfAborted()
 
   let crossed = false
@@ -159,7 +160,6 @@ export async function refreshBoardLanes(
   selection: BoardLaneSelection,
   signal: AbortSignal,
 ): Promise<BoardLanesSnapshot> {
-  signal.throwIfAborted()
   const queryKey = boardLanesQueryKey(selection)
   const publish: Publish = (update) => {
     queryClient.setQueryData<BoardLanesSnapshot>(queryKey, (snapshot) => snapshot && update(snapshot))
@@ -193,7 +193,6 @@ export async function appendBoardLane(
   while (boardLaneReadRunning(queryClient, query)) await query.promise?.catch(() => undefined)
   signal.throwIfAborted()
   return enqueue(async () => {
-    signal.throwIfAborted()
     const loaded = queryClient.getQueryData<BoardLanesSnapshot>(queryKey)?.lanes[lane]
     if (!loaded || loaded.items.length >= loaded.total) return
     const offset = loaded.items.length
@@ -210,7 +209,7 @@ export async function appendBoardLane(
       const ids = lanes[lane].items.flatMap((item) => (held.has(item.task.id) ? [] : [item.task.id]))
       lanes[lane] = {
         ...lanes[lane],
-        depth: loaded.depth + boardLanePageSize,
+        depth: boardLaneDepth(loaded.depth + boardLanePageSize, page.total),
         added: { ids, loaded: lanes[lane].items.length, total: page.total },
       }
       repair = crossed || refreshFailed || page.total !== loaded.total || boardLaneShort(lanes[lane])

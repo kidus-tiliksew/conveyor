@@ -209,17 +209,26 @@ export function useWorkspaceRoles(): WorkspaceRole[] {
 
 type ActivityFilter = Record<string, string | string[] | undefined>
 
-// TanStack keeps each server representation independently addressable, while
-// this queue keeps simultaneous consumers from issuing overlapping activity
-// reads. WorkspaceProvider owns the only refresh clock below; queries merely
-// describe the page they need (component-web-dashboard). Each read carries its
-// query's abort signal, so a cancelled read, such as one a workspace switch
-// cancels, aborts its request and releases the queue for the next workspace.
+// One queue for each client keeps the Board's reads apart: a refresh and a Show
+// more never run at the same time. WorkspaceProvider owns the only refresh clock
+// below. A cancelled read, such as one that a workspace switch cancels, leaves
+// the queue at once, so the next workspace never waits for its reply.
 const activityRequestTails = new WeakMap<QueryClient, Promise<void>>()
 
-function enqueueActivityRequest<T>(queryClient: QueryClient, request: () => Promise<T>): Promise<T> {
+function enqueueActivityRequest<T>(
+  queryClient: QueryClient,
+  signal: AbortSignal,
+  request: () => Promise<T>,
+): Promise<T> {
   const previous = activityRequestTails.get(queryClient) ?? Promise.resolve()
-  const current = previous.catch(() => undefined).then(request)
+  const current = previous.then(
+    () =>
+      new Promise<T>((resolve, reject) => {
+        signal.throwIfAborted()
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+        request().then(resolve, reject)
+      }),
+  )
   activityRequestTails.set(
     queryClient,
     current.then(
@@ -264,7 +273,8 @@ export function useBoardLanes(filter?: ActivityFilter, enabled = true) {
   const selection = JSON.stringify(queryKey)
   const query = useQuery({
     queryKey,
-    queryFn: ({ signal }) => enqueueActivityRequest(queryClient, () => refreshBoardLanes(queryClient, lanesOf, signal)),
+    queryFn: ({ signal }) =>
+      enqueueActivityRequest(queryClient, signal, () => refreshBoardLanes(queryClient, lanesOf, signal)),
     enabled: enabled && !!workspace,
     // Only a Board with nothing to show tries again by itself. A failed refresh
     // keeps the columns and waits for the next change.
@@ -314,7 +324,7 @@ export function useBoardLanes(filter?: ActivityFilter, enabled = true) {
       failed: { ...current.failed, [lane]: undefined },
     }))
     void appendBoardLane(queryClient, lanesOf, lane, scope.controller.signal, (request) =>
-      enqueueActivityRequest(queryClient, request),
+      enqueueActivityRequest(queryClient, scope.controller.signal, request),
     ).then(
       () => settle(),
       () => settle(queryClient.getQueryData<BoardLanesSnapshot>(queryKey)?.pass),
