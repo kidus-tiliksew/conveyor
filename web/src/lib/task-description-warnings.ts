@@ -20,11 +20,9 @@ const fenceOpen = /^ {0,3}(`{3,}|~{3,})(.*)$/
 // A code block can open on a list item line, after the item's marker.
 const listItemPrefix = /^ *(?:[-*+]|[0-9]{1,9}[.)]) {1,4}/
 const heading = /^ {0,3}#{1,6}(?:[ \t]|$)/
-const listItem = /^\s*(?:[-*+]|[0-9]{1,9}[.)])\s+\S/
-const thematicBreak = /^ {0,3}(?:(?:-[ \t]*){3,}|(?:_[ \t]*){3,}|(?:\*[ \t]*){3,})$/
-// A line of "=" or "-" makes the text above it a heading.
-const headingUnderline = /^ {0,3}(?:=+|-+)[ \t]*$/
-const tableDelimiter = /^\s*\|?\s*:?-{2,}:?\s*\|/
+const listItem = /^\s*(?:[-*+]|[0-9]{1,9}[.)])(?:\s|$)/
+const blockBreak = /^ {0,3}(?:(?:[-*_=][ \t]*){3,})$/
+const delimiterCell = /^:?-+:?$/
 
 // One route or RPC in a sentence is ordinary prose. A list of them is not.
 const httpRoute =
@@ -33,6 +31,7 @@ const rpcMethod = /\brpc\s+[A-Za-z][A-Za-z0-9_]*\s*\(/i
 const checkboxItem = /^\s*(?:[-*+]|[0-9]{1,9}[.)])\s+\[[ xX]\](?:\s|$)/
 const LIST_MINIMUM = 2
 
+const schemaDelimiter = /^\s*\|?\s*:?-{2,}:?\s*\|/
 const sqlSchema = /\b(?:CREATE\s+TABLE|ALTER\s+TABLE|DROP\s+TABLE|PRIMARY\s+KEY|FOREIGN\s+KEY)\b/i
 const constantAssignment =
   /\b(?:[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\s*(?:=|:)\s*(?:"[^"]*"|'[^']*'|[-+]?[0-9][0-9A-Za-z._-]*)|const\s+[A-Za-z_][A-Za-z0-9_]*\s*=\s*(?:"[^"]*"|[-+]?[0-9]))/
@@ -45,12 +44,14 @@ const detailPatterns = [sqlSchema, constantAssignment, limitAssignment, fileEdit
 
 // The known endings keep times, ports, and version numbers quiet.
 const sourceEnding = '\\.(?:go|tsx?|jsx?|py|sql|ya?ml|json|md|css|html|sh)'
-const sourceFileLine = new RegExp(`[\\w-]${sourceEnding}\`?(?::[1-9]|#L[1-9])`, 'i')
+const sourceFileLine = new RegExp(`[a-z0-9_-]${sourceEnding}(?::[1-9][0-9]*|#L[1-9][0-9]*)\\b`, 'i')
 // A file needs a directory before it. A bare file name stays quiet, and so does
 // a route such as /openapi.json.
 const sourcePath = new RegExp(`[\\w.@~)\\]}-]/[\\w@.-]*[\\w-]${sourceEnding}\\b`, 'i')
-// The part of a web address after its scheme. Its path is not a source path.
-const addressRest = /:\/\/\S*/g
+// A host name can end like a source file and carry a port, so the line pattern
+// never reads the host. The path of a web address is not a source path.
+const addressHost = /\b[a-z][a-z0-9+.-]*:\/\/[^\s/?#<>|"'`)\]]*/gi
+const address = /\b[a-z][a-z0-9+.-]*:\/\/[^\s<>|"'`)\]]*/gi
 
 // Every run of text that holds a letter is a word, in any script.
 function wordCount(text: string): number {
@@ -78,36 +79,67 @@ function closesFence(line: string, fence: Fence): boolean {
   )
 }
 
-const startsTable = (lines: string[], index: number) =>
-  lines[index].includes('|') && index + 1 < lines.length && tableDelimiter.test(lines[index + 1])
+// The server's patterns take only ASCII white space as space. A pasted no-break
+// space is text to them, so it is text here before a pattern reads a line.
+const asPatternText = (line: string) => line.replace(/[^\S\t\n\f\r ]/g, '\u00b7')
+
+const withoutLinks = (lines: string[]) => lines.map((line) => (linksLine.test(asPatternText(line.trim())) ? '' : line))
+
+// One blank line stands for each code block, so the lines around it do not
+// become neighbours.
+function withoutCode(lines: string[]): string[] {
+  const kept: string[] = []
+  let fence: Fence | undefined
+  for (const line of lines) {
+    if (fence) {
+      if (closesFence(line, fence)) fence = undefined
+      continue
+    }
+    fence = openedFence(line)
+    kept.push(fence ? '' : line)
+  }
+  return kept
+}
+
+const tableCells = (row: string) =>
+  row
+    .replaceAll('\\|', '')
+    .trim()
+    .replace(/^\|/, '')
+    .replace(/\|$/, '')
+    .split('|')
+    .map((cell) => cell.trim())
+
+function startsTable(header: string, delimiter = ''): boolean {
+  if (!header.includes('|') || !delimiter.includes('|')) return false
+  const cells = tableCells(delimiter)
+  return cells.every((cell) => delimiterCell.test(cell)) && cells.length === tableCells(header).length
+}
 
 // The text whose sentences are measured, one entry for each block. A plain line
 // break stays inside its block, because an editor or a paste can wrap one
 // sentence over several lines. Code, tables, and link lines hold no sentences.
 function proseBlocks(lines: string[]): string[] {
   const blocks: string[][] = [[]]
-  let fence: Fence | undefined
+  const endBlock = () => blocks.push([])
+  const read = withoutLinks(withoutCode(lines))
   let inTable = false
-  lines.forEach((line, index) => {
-    if (fence) {
-      if (closesFence(line, fence)) fence = undefined
+  let delimiterRow = -1
+  read.forEach((line, index) => {
+    const isBreak = blockBreak.test(line)
+    const isListItem = listItem.test(asPatternText(line))
+    if (line.trim() === '' || heading.test(line)) {
+      inTable = false
+      blocks.push([line], [])
       return
     }
-    fence = openedFence(line)
-    const startsBlock =
-      line.trim() === '' ||
-      heading.test(line) ||
-      listItem.test(line) ||
-      thematicBreak.test(line) ||
-      headingUnderline.test(line)
-    inTable = startsTable(lines, index) || (inTable && !startsBlock)
-    if (fence || inTable || linksLine.test(line.trim())) {
-      blocks.push([])
-      return
+    if (index !== delimiterRow && (isBreak || isListItem)) inTable = false
+    if (!inTable && startsTable(line, read[index + 1])) {
+      inTable = true
+      delimiterRow = index + 1
     }
-    if (startsBlock) blocks.push([])
-    blocks[blocks.length - 1].push(line)
-    if (heading.test(line)) blocks.push([])
+    if (inTable || isBreak || isListItem) endBlock()
+    if (!inTable && !isBreak) blocks[blocks.length - 1].push(line)
   })
   return blocks.map((block) => block.join('\n'))
 }
@@ -121,21 +153,22 @@ const hasLongSentence = (lines: string[]) =>
 
 // Code blocks are read too, because pasted code is the detail to point out.
 function hasTechnicalDetail(lines: string[]): boolean {
-  const read = lines.map((line) => (linksLine.test(line.trim()) ? '' : line))
+  const read = withoutLinks(lines).map(asPatternText)
   const isList = (pattern: RegExp) => read.filter((line) => pattern.test(line)).length >= LIST_MINIMUM
   return (
     isList(httpRoute) ||
     isList(rpcMethod) ||
     isList(checkboxItem) ||
-    read.some((line, index) => {
-      const outsideAddresses = line.replace(addressRest, ' ')
-      return (
+    read.some(
+      (line, index) =>
         detailPatterns.some((pattern) => pattern.test(line)) ||
-        sourceFileLine.test(outsideAddresses) ||
-        sourcePath.test(outsideAddresses) ||
-        (startsTable(read, index) && /column/i.test(line) && /type/i.test(line))
-      )
-    })
+        sourceFileLine.test(line.replace(addressHost, ' ')) ||
+        sourcePath.test(line.replace(address, ' ')) ||
+        (line.includes('|') &&
+          schemaDelimiter.test(read[index + 1] ?? '') &&
+          /column/i.test(line) &&
+          /type/i.test(line)),
+    )
   )
 }
 
