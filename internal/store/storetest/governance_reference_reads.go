@@ -422,8 +422,8 @@ func requireUnlistedDelivery(t *testing.T, label string, references json.RawMess
 // no task body, and no whole timeline. With DrainReadBytes, the whole
 // renewal, delivery included, must receive fewer bytes than one snapshot,
 // although the task body, its timeline, and the pinned design body each
-// exceed that. The same claim's completed order keeps the acknowledgement
-// exception: it answers with its own snapshot and reads no pin. A
+// exceed that. The same claim's submitted and completed orders are
+// acknowledged the same way. A
 // design-only, a decision-only, and an empty pin, each in its own workspace,
 // renew with the same checks. With TimelineReads, no renewal may copy a whole
 // task timeline inside the backend (component-work-orders invariants 14, 20,
@@ -537,19 +537,57 @@ func RunRenewalDeliveryReads(t *testing.T, x Fixture, scale ClaimSessionScale, d
 		t.Fatalf("mismatched renewal = %v with list %v, want a lost claim and no list", err, references)
 	}
 
-	// The same claim's completed order is acknowledged with the stored order,
-	// and its list comes from that order's own snapshot.
-	want, completed := legacyGovernanceReferences(t, ctx, st, verify.pinned.ID)
-	completed.State = core.WorkOrderCompleted
-	requireOK(t, UpdateWorkOrder(ctx, st, completed, core.WorkOrderCmdSubmitVerification))
-	recorder.Reset()
-	acknowledged, references, referencesError, err := renew(ctx, identity(verify.pinned.SessionID), verify.pinned.ID, time.Hour)
-	requireOK(t, err)
-	if acknowledged.State != core.WorkOrderCompleted || acknowledged.GovernanceSnapshot == nil || referencesError != "" || references == nil {
-		t.Fatalf("completed-order renewal = state %s, snapshot %v, list error %q", acknowledged.State, acknowledged.GovernanceSnapshot != nil, referencesError)
-	}
-	requireUnlistedDelivery(t, "acknowledgement", references, want, core.UnlistedDecisionNote)
-	if recorder.Calls("GetWorkOrderGovernancePin") != 1 {
-		t.Fatal("the acknowledgement did not read the reference projection of its pin")
+	// A submitted and a completed order of the same claim are acknowledged
+	// without either snapshot. The list has the designs of the reference
+	// projection and no decision, and the acknowledgement extends no lease.
+	for _, c := range []struct {
+		name    string
+		stage   core.Stage
+		state   core.WorkOrderState
+		command core.WorkOrderCommand
+	}{
+		{"implement submitted", core.StageImplement, core.WorkOrderSubmitted, core.WorkOrderCmdSubmitForReview},
+		{"verify submitted", core.StageVerify, core.WorkOrderSubmitted, core.WorkOrderCmdSubmitForReview},
+		{"verify completed", core.StageVerify, core.WorkOrderCompleted, core.WorkOrderCmdSubmitVerification},
+		{"review submitted", core.StageReview, core.WorkOrderSubmitted, core.WorkOrderCmdSubmitForReview},
+		{"review completed", core.StageReview, core.WorkOrderCompleted, core.WorkOrderCmdSubmitReviewVerdict},
+	} {
+		fixture := newGovernanceReferenceTask(t, x, c.stage, designs, requirement, "acknowledged-"+strings.ReplaceAll(c.name, " ", "-")+"-"+suffix)
+		concluded, err := st.GetWorkOrder(ctx, fixture.pinned.ID)
+		requireOK(t, err)
+		concluded.State = c.state
+		requireOK(t, UpdateWorkOrder(ctx, st, concluded, c.command))
+		want, stored := legacyGovernanceReferences(t, ctx, st, concluded.ID)
+		_ = drain()
+		recorder.Reset()
+		label := "acknowledgement-" + strings.ReplaceAll(c.name, " ", "-")
+		acknowledged, references, referencesError, err := renew(dbmetrics.WithReadLabel(ctx, label), identity(concluded.SessionID), concluded.ID, time.Hour)
+		requireOK(t, err)
+		if referencesError != "" || references == nil {
+			t.Fatalf("%s acknowledgement delivered no list: %q", c.name, referencesError)
+		}
+		requireUnlistedDelivery(t, c.name+" acknowledgement", references, want, core.UnlistedDecisionNote)
+		if acknowledged.State != c.state || acknowledged.SessionID != stored.SessionID || acknowledged.ClaimantID != stored.ClaimantID || acknowledged.AttemptID != stored.AttemptID ||
+			acknowledged.HeadSHA != stored.HeadSHA || !acknowledged.LeaseExpiresAt.Equal(stored.LeaseExpiresAt) || acknowledged.GovernanceSnapshotDigest != stored.GovernanceSnapshotDigest {
+			t.Fatalf("%s acknowledgement = %+v, want the stored order's identity and clocks", c.name, acknowledged)
+		}
+		if got := encodedSnapshotBytes([]core.WorkOrder{acknowledged}); got != 0 || recorder.SnapshotBytes() != 0 {
+			t.Fatalf("%s acknowledgement carries %d snapshot bytes and decoded %d, want 0", c.name, got, recorder.SnapshotBytes())
+		}
+		for _, method := range []string{"GetWorkOrder", "GetTask", "ListCompactEvents", "ListEvents", "ListTaskContextEvents", "ListGovernanceDesigns", "GetSystemDesignVersion", "ListDecisions"} {
+			if n := recorder.Calls(method); n != 0 {
+				t.Fatalf("%s acknowledgement called %s %d times, want none", c.name, method, n)
+			}
+		}
+		if bytes := drain(); bytes != nil && (bytes[label] == 0 || bytes[label] >= ClaimSessionSnapshotBytes) {
+			t.Fatalf("%s acknowledgement received %d bytes, want more than 0 and fewer than one %d-byte snapshot", c.name, bytes[label], ClaimSessionSnapshotBytes)
+		}
+		after, err := st.GetWorkOrder(ctx, concluded.ID)
+		requireOK(t, err)
+		if c.stage == core.StageImplement {
+			// legacyGovernanceReferences adds the live authority to its copy.
+			stored.GovernanceSnapshot = nil
+		}
+		requireSameJSON(t, c.name+" stored order", after, stored)
 	}
 }

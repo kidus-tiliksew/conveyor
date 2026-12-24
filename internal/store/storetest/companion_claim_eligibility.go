@@ -1301,17 +1301,17 @@ func runBoundRenewalAcknowledgement(t *testing.T, f companionFixture, options Bo
 			if options.HydratesAssignee && (reply.Assignee == nil || reply.Assignee.UserID != owner) {
 				t.Fatalf("acknowledgement assignee = %v, want %s", reply.Assignee, owner)
 			}
-			// Both snapshots are compared whole, so a partial hydration (a
-			// design without its body or version) fails as a missing one does.
-			for name, pair := range map[string][2]any{
-				"requirements": {reply.ServedRequirementSnapshot, order.ServedRequirementSnapshot},
-				"governance":   {reply.GovernanceSnapshot, order.GovernanceSnapshot},
-			} {
-				got, gotErr := json.Marshal(pair[0])
-				want, wantErr := json.Marshal(pair[1])
-				if gotErr != nil || wantErr != nil || string(got) != string(want) {
-					t.Fatalf("acknowledgement %s snapshot = %s, want %s (errors %v, %v)", name, got, want, gotErr, wantErr)
-				}
+			// The reply carries neither snapshot, whole or in part, and names
+			// the pin by its digest. The stored order keeps both unchanged.
+			if reply.ServedRequirementSnapshot != nil || reply.GovernanceSnapshot != nil || reply.GovernanceSnapshotDigest != order.GovernanceSnapshotDigest {
+				t.Fatalf("acknowledgement carries snapshots or another digest: %d bytes, digest %q, want none and %q", encodedSnapshotBytes([]core.WorkOrder{reply}), reply.GovernanceSnapshotDigest, order.GovernanceSnapshotDigest)
+			}
+			stored, err := f.Backend.GetWorkOrder(base, order.ID)
+			requireOK(t, err)
+			requireSameJSON(t, "stored requirements after the acknowledgement", stored.ServedRequirementSnapshot, order.ServedRequirementSnapshot)
+			requireSameJSON(t, "stored governance after the acknowledgement", stored.GovernanceSnapshot, order.GovernanceSnapshot)
+			if stored.GovernanceSnapshot == nil || !stored.LeaseExpiresAt.Equal(order.LeaseExpiresAt) {
+				t.Fatalf("the acknowledgement changed the stored order: pin=%t lease %s, want %s", stored.GovernanceSnapshot != nil, stored.LeaseExpiresAt, order.LeaseExpiresAt)
 			}
 		})
 	}

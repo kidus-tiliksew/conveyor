@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -11,6 +12,28 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/store/dbmetrics"
 )
+
+// lockClaimRowTx locks one order row and reads only what a claim check
+// compares: its identity, stage, state, owner, attempt, and clocks.
+func lockClaimRowTx(ctx context.Context, tx pgx.Tx, workOrderID string) (core.WorkOrder, error) {
+	var order core.WorkOrder
+	var lease, deadline *time.Time
+	err := tx.QueryRow(ctx, `SELECT id,task_id,job_id,stage,state,claimant_id,session_id,attempt_id,worker_id,
+		COALESCE(companion_id,''),COALESCE(owner_user_id,''),COALESCE(agent_handle,''),lease_expires_at,execution_deadline
+		FROM work_orders WHERE workspace_id=$1 AND id=$2 FOR UPDATE`, workspace(ctx), workOrderID).
+		Scan(&order.ID, &order.TaskID, &order.JobID, &order.Stage, &order.State, &order.ClaimantID, &order.SessionID, &order.AttemptID, &order.WorkerID,
+			&order.CompanionID, &order.OwnerUserID, &order.AgentHandle, &lease, &deadline)
+	if err != nil {
+		return core.WorkOrder{}, err
+	}
+	if lease != nil {
+		order.LeaseExpiresAt = lease.UTC()
+	}
+	if deadline != nil {
+		order.ExecutionDeadline = deadline.UTC()
+	}
+	return order, nil
+}
 
 // insertClaimDeliveryTx saves one claim's record in the claim transaction, so
 // a failed write also undoes the claim.

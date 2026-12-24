@@ -864,8 +864,16 @@ func RunRenewalReads(t *testing.T, x Fixture, scale ClaimSessionScale, renew Ren
 			if err != nil {
 				t.Fatalf("%s-order renewal: %v", concluded.State, err)
 			}
-			if acknowledged.ID != concluded.ID || acknowledged.State != concluded.State || acknowledged.GovernanceSnapshot == nil || len(acknowledged.GovernanceSnapshot.Designs[0].Content) != ClaimSessionSnapshotBytes {
-				t.Fatalf("%s-order renewal returned %s in state %s, want the stored order with its snapshots", concluded.State, acknowledged.ID, acknowledged.State)
+			// The reply names the pin by its digest and carries no snapshot. The
+			// stored order keeps both.
+			stored, err := st.GetWorkOrder(ctx, concluded.ID)
+			requireOK(t, err)
+			if stored.GovernanceSnapshot == nil || len(stored.GovernanceSnapshot.Designs[0].Content) != ClaimSessionSnapshotBytes || stored.ServedRequirementSnapshot == nil {
+				t.Fatalf("stored %s order lost its snapshots", concluded.State)
+			}
+			if acknowledged.ID != concluded.ID || acknowledged.State != concluded.State || acknowledged.AttemptID != concluded.AttemptID || acknowledged.SessionID != concluded.SessionID ||
+				encodedSnapshotBytes([]core.WorkOrder{acknowledged}) != 0 || acknowledged.GovernanceSnapshotDigest == "" || acknowledged.GovernanceSnapshotDigest != stored.GovernanceSnapshotDigest {
+				t.Fatalf("%s-order renewal returned %s in state %s with %d snapshot bytes and digest %q, want the order without snapshots", concluded.State, acknowledged.ID, acknowledged.State, encodedSnapshotBytes([]core.WorkOrder{acknowledged}), acknowledged.GovernanceSnapshotDigest)
 			}
 		})
 	}

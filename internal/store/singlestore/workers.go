@@ -62,9 +62,8 @@ func (s *Store) RenewWorkerClaimCommand(ctx context.Context, lease taskops.TaskL
 	// Refusals and the renewal itself are decided from the stored order without
 	// its authority snapshots. A successful renewal writes only the lease and
 	// update times and returns the snapshot-free order it read; the row keeps
-	// both snapshots because the update never touches them. A completed-order
-	// acknowledgement returns the full row (component-work-orders invariant 23;
-	// req-delegated-execution AC-1.1).
+	// both snapshots because the update never touches them. The acknowledgement
+	// of a submitted or completed order adds only the digest that names its pin.
 	err := s.orderTxColumns(ctx, id, activityWorkOrderColumns, func(tx *sql.Tx, o core.WorkOrder) error {
 		if !lease.ValidForCommand(o.TaskID, string(core.WorkOrderCmdRenew)) {
 			return fmt.Errorf("work-order renewal requires a valid taskops lease")
@@ -115,11 +114,11 @@ func (s *Store) RenewWorkerClaimCommand(ctx context.Context, lease taskops.TaskL
 			if err := store.ClaimCommandRefusal(ctx, o); err != nil {
 				return err
 			}
-			full, err := getOrderRow(ctx, tx, id)
+			acknowledged, err := getOrderRowColumns(ctx, tx, clockWorkOrderColumns, id)
 			if err != nil {
 				return err
 			}
-			result = full
+			result = acknowledged
 			return nil
 		}
 		if o.State == core.WorkOrderQueued && o.WorkerID == "" && o.ClaimantID == "" && o.SessionID == "" && (o.LastFailureMessage == core.WorkOrderReleaseReasonOperatorCheckpointReached || o.LastFailureMessage == core.WorkOrderReleaseReasonPlanRevisionRequested) && o.LastAttemptID != "" {

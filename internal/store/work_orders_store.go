@@ -454,6 +454,11 @@ func (m *memory) renewWorkerClaimLocked(ctx context.Context, taskLease taskops.T
 		return core.WorkOrder{}, err
 	}
 	if order.State == core.WorkOrderSubmitted || order.State == core.WorkOrderCompleted {
+		// The acknowledgement keeps the digest that names the pin and leaves
+		// the pin's text in the store.
+		digest := order.GovernanceSnapshotDigest
+		order = withoutAuthoritySnapshots(order)
+		order.GovernanceSnapshotDigest = digest
 		return order, nil
 	}
 	if order.State != core.WorkOrderClaimed {
