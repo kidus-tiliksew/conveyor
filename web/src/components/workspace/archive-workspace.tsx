@@ -8,7 +8,7 @@ import { Button } from '../ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '../ui/card'
 import { CopyButton } from '../ui/copy-button'
 import { Dialog } from '../ui/dialog'
-import { Input } from '../ui/input'
+import { Input, Textarea } from '../ui/input'
 
 const countsChanged = 'The counts changed. Check the new counts.'
 const nameChanged = 'The workspace name changed. Type the new name.'
@@ -98,7 +98,7 @@ function ArchiveWorkspaceDialog({
 
   const forgetTyped = () => setTyped('')
   // A press can remove or disable its own button, which drops the focus.
-  const focusInput = () => formRef.current?.querySelector('input')?.focus()
+  const focusInput = () => formRef.current?.querySelector<HTMLElement>('input, textarea')?.focus()
 
   // A name typed for the old name confirms nothing about the new one.
   const [shownName, setShownName] = useState(name)
@@ -191,6 +191,15 @@ function ArchiveWorkspaceDialog({
     if (!sending) onClose()
   }
 
+  const field = {
+    id: inputId,
+    value: typed,
+    readOnly: sending,
+    autoComplete: 'off',
+    autoCapitalize: 'none',
+    spellCheck: false,
+    onChange: (event: { target: { value: string } }) => setTyped(event.target.value),
+  }
   const command = restoreCommand(workspace)
   const blocked = check === 'name' || check === 'counts' ? check : undefined
   const alert = blocked ? blockedText[blocked] : failure
@@ -226,15 +235,8 @@ function ArchiveWorkspaceDialog({
             <span className="mb-1.5 block whitespace-pre-wrap wrap-anywhere">
               Type the workspace name exactly: <span className="font-medium">{name}</span>
             </span>
-            <Input
-              id={inputId}
-              value={typed}
-              readOnly={sending}
-              autoComplete="off"
-              autoCapitalize="none"
-              spellCheck={false}
-              onChange={(event) => setTyped(event.target.value)}
-            />
+            {/* A one-line field drops line breaks, and the server allows them in a name. */}
+            {name.includes('\n') ? <Textarea {...field} /> : <Input {...field} />}
           </label>
           {alert && (
             <div

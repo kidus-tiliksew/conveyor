@@ -405,6 +405,25 @@ test('Archive section and confirmation', async ({ browser, baseURL }) => {
     expect(tab.posts().map((call) => call.body)).toEqual([{ name: alpha.name }])
     await context.close()
   })
+
+  await test.step('a name with a line break can be typed too', async () => {
+    const name = 'Two\nLines'
+    const tab = await openPage(browser, baseURL, { workspaces: [{ id: 'alpha', name }] })
+    const { context, page, opener } = tab
+    await page.goto('/w/alpha/workspace')
+    await opener.click()
+    const dialog = page.getByRole('dialog')
+    const input = dialog.getByRole('textbox')
+    const confirm = dialog.getByRole('button', { name: 'Archive workspace' })
+    await expect(dialog.getByRole('status')).toContainText('Live claims')
+    await input.fill('Two Lines')
+    await expect(confirm).toBeDisabled()
+    await input.fill(name)
+    await confirm.click()
+    await expect(page).toHaveURL('/')
+    expect(tab.posts().map((call) => call.body)).toEqual([{ name }])
+    await context.close()
+  })
 })
 
 // case: req-workspace-archive REQ-1
@@ -415,16 +434,18 @@ test('Archive and leave the workspace', async ({ browser, baseURL }) => {
     const preview = gate()
     const again = gate()
     const post = gate()
+    const save = gate()
     const lateList = gate()
     const lateRead = gate()
     let step: 'open' | 'changed' | 'confirm' = 'open'
     let late = false
     const tab = await openPage(browser, baseURL, {
       workspaces: [beta, alpha, gamma],
-      reply: async ({ path, workspace }) => {
+      reply: async ({ method, path, workspace }) => {
         if (path.endsWith('/archive-preview') && step === 'changed') await preview.opened
         if (path.endsWith('/archive-preview') && step === 'confirm') await again.opened
         if (path.endsWith('/archive')) await post.opened
+        if (method === 'PUT') await save.opened
         if (late && path === '/v1/workspaces') {
           await lateList.opened
           return { json: [beta, alpha, gamma] }
@@ -442,7 +463,10 @@ test('Archive and leave the workspace', async ({ browser, baseURL }) => {
     // A save of its own is a write that the page sends, so its absence later
     // means something.
     await draft.fill('36h')
+    await expect(tab.opener).toBeEnabled()
     await page.getByRole('button', { name: 'Save changes' }).click()
+    await expect(tab.opener).toBeDisabled()
+    save.open()
     await expect(page.getByText(/Recorded config.updated event 7/)).toBeVisible()
     expect(saves()).toBe(1)
     await draft.fill('37h')
@@ -477,6 +501,7 @@ test('Archive and leave the workspace', async ({ browser, baseURL }) => {
     await expect.poll(tab.previews).toBeGreaterThan(2)
     again.open()
     await expect.poll(() => tab.posts().length).toBeGreaterThan(0)
+    expect(tab.previews()).toBe(3)
     await expect(dialog.getByRole('button', { name: 'Archiving…' })).toBeDisabled()
     await expect(dialog.getByRole('button', { name: 'Cancel' })).toBeDisabled()
     await page.keyboard.press('Escape')
@@ -654,10 +679,14 @@ test('Archive and leave the workspace', async ({ browser, baseURL }) => {
     await expect.poll(() => signedIn.posts().length).toBe(1)
     // A new sign-in empties the cache, and the new person's list has both.
     const lists = signedIn.lists()
-    await signedIn.page.evaluate(() => {
+    await signedIn.page.evaluate(async () => {
       const client = (window as unknown as ClientWindow).__conveyorQueryClient
       client.clear()
-      void client.fetchQuery({ queryKey: ['workspaces'], queryFn: () => fetch('/v1/workspaces').then((r) => r.json()) })
+      // A later refresh reaches only an entry that has loaded once.
+      await client.fetchQuery({
+        queryKey: ['workspaces'],
+        queryFn: () => fetch('/v1/workspaces').then((r) => r.json()),
+      })
     })
     await expect.poll(signedIn.lists).toBeGreaterThan(lists)
     const answer = signedIn.page.waitForResponse((response) => response.url().endsWith('/archive'))
