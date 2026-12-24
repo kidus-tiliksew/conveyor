@@ -116,3 +116,11 @@ func TestRequestIDMiddlewareReachesStoreFailureLog(t *testing.T) {
 		t.Fatalf("log has no request ID: %q", logged)
 	}
 }
+
+// TestStoreFailurePermissionMatrix covers one path of each class of permission
+// check, the self-service credential check and the identity reads behind them. A
+// failed check answers 500, stops before the handler that the control reaches,
+// and logs its cause once, without the credential in it.
+func TestStoreFailurePermissionMatrix(t *testing.T) {
+	runFailureSites(t, failurePermissionSites())
+}
