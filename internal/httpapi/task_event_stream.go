@@ -44,10 +44,10 @@ type taskEventStream struct {
 	// unset. A failure ends the poll as a read failure, with nothing marked sent.
 	annotate func(context.Context, []core.Event) error
 	// admit refuses a poll whose workspace was archived after the stream
-	// opened. It runs before each page read and before each frame, because one
-	// page holds many frames and a slow client can hold up any of them. An
-	// archive therefore withholds every frame that is not yet being written.
-	// Nil admits.
+	// opened. It runs first, before each page read, and before each frame,
+	// because one page holds many frames and a slow client can hold up any of
+	// them. An archive therefore withholds every frame that is not yet being
+	// written. Nil admits.
 	admit    func(context.Context) error
 	taskID   string
 	window   time.Duration
@@ -84,6 +84,11 @@ func (s *taskEventStream) lowerBound() time.Time {
 // is still found. A write or marshal failure stops the poll without marking
 // the unsent event delivered.
 func (s *taskEventStream) poll(ctx context.Context, w io.Writer) error {
+	// This check comes before the redactor, so an archived workspace ends the
+	// stream in silence also when the redactor cannot be built.
+	if err := admitStream(ctx, s.admit); err != nil {
+		return err
+	}
 	redactor, err := s.redactor(ctx)
 	if err != nil {
 		return fmt.Errorf("%w: %v", errTaskEventStreamRead, err)

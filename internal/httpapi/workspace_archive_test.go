@@ -16,6 +16,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/inprocess"
 	"github.com/kidus-tiliksew/conveyor/internal/planning"
+	"github.com/kidus-tiliksew/conveyor/internal/redact"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
 
@@ -795,7 +796,12 @@ func testArchiveOpen(t *testing.T) {
 		})
 	}
 	// The archive commits between the read of an event page and its output.
-	for _, s := range streams[1:] {
+	for _, s := range []struct {
+		name  string
+		path  func(string) string
+		open  func(string) string
+		reads int
+	}{{streams[1].name, streams[1].path, streams[1].open, 1}, {streams[2].name, streams[2].path, streams[2].open, 2}} {
 		t.Run(s.name+" page read before the archive", func(t *testing.T) {
 			h, taskID, commit := setup(t)
 			armed, checks := make(chan struct{}), 0
@@ -803,7 +809,7 @@ func testArchiveOpen(t *testing.T) {
 				select {
 				case <-armed:
 					checks++
-					return checks > 1, nil
+					return checks > s.reads, nil
 				default:
 					return false, nil
 				}
@@ -814,13 +820,32 @@ func testArchiveOpen(t *testing.T) {
 			close(armed)
 			commit("archive.hidden")
 			ends(t, connection, taskID, "")
-			if checks != 2 {
-				t.Fatalf("state checks=%d, want one before the read and one before the output", checks)
+			if checks != s.reads+1 {
+				t.Fatalf("state checks=%d, want %d up to the read and one before the output", checks, s.reads)
 			}
 		})
 	}
 
 	t.Run("task frame paused in its write", func(t *testing.T) { testArchivePausedFrame(t) })
+
+	// An archived workspace ends the stream in silence also when the redactor
+	// cannot be built, and a live one reports that failure.
+	t.Run("task stream without a redactor", func(t *testing.T) {
+		for _, archiving := range []bool{false, true} {
+			h := newArchiveHarness(t)
+			if archiving {
+				h.archive()
+			}
+			pages := &countedEventPages{taskEventStreamReader: h.st}
+			stream := newTaskEventStream(pages, "any-task", func(context.Context) (*redact.Redactor, error) { return nil, errArchiveStore })
+			stream.admit = h.server.requireOpenWorkspace
+			var out strings.Builder
+			err := stream.poll(store.WithWorkspace(h.system, "alpha"), &out)
+			if errors.Is(err, errWorkspaceNotVisible) != archiving || errors.Is(err, errTaskEventStreamRead) == archiving || out.Len() != 0 || pages.reads != 0 {
+				t.Fatalf("archived=%t: err=%v output=%q pages=%d, want the failure reported only in a live workspace", archiving, err, out.String(), pages.reads)
+			}
+		}
+	})
 
 	// The archive commits after the last part of the turn and before the end
 	// marker, for a turn that ends well and for one that fails.
