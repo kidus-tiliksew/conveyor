@@ -1275,7 +1275,9 @@ func (f *docsReadGuardFixture) cancelled(t *testing.T, at string, calls ...strin
 			return nil
 		}
 		cancel()
-		return errors.New("the read was cut off")
+		// A failure that is not read again, so no retry wait sees the
+		// cancellation before the failure is judged.
+		return githubtrigger.StatusError(http.StatusNotFound, errors.New("the read was cut off"))
 	}
 	result, err := f.submit(ctx)
 	f.onCall = func(string) error { return nil }
