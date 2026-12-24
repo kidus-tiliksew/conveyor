@@ -10,8 +10,8 @@ import (
 
 // workspaceRegistrationWatcher converges the queue runtime's workspaces with
 // the persisted ones at start and on each workspace change notice, which
-// covers a workspace a peer daemon created, archived, or restored. A failed convergence is logged at
-// error level and retried after a delay that starts at five seconds and
+// covers a workspace a peer daemon created, archived, or restored. A failed
+// convergence is logged at error level and retried after a delay that starts at five seconds and
 // doubles to one minute; a later notice converges at once. It replaces the
 // convergence the minute reconcile tick ran (component-runtime, Start-up
 // checks and background loops; req-quiet-idle-runtime AC-4.3).

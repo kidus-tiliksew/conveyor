@@ -275,8 +275,10 @@ func (l *workspaceLifecycle) resume(run *workspaceRun) {
 }
 
 // step runs one start step of a run that is still current, after it read again
-// that the workspace is live and was not restored a second time. When the read
-// or the step fails, the run ends and the watcher starts the workspace again.
+// that the workspace is live and was not restored a second time. Otherwise, and
+// when the read or the step fails, the run ends and asks the watcher for a
+// convergence, so a half-started workspace never stays behind. The notice of
+// the other change can still be on its way.
 func (l *workspaceLifecycle) step(run *workspaceRun, act func() error) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -285,22 +287,22 @@ func (l *workspaceLifecycle) step(run *workspaceRun, act func() error) bool {
 	}
 	states, err := l.states(run.ctx)
 	if err == nil {
-		if state, ok := states[run.id]; !ok || state.Archived || state.Restores != run.restores {
-			// The notice of that change can still be on its way.
-			l.requestRecheck()
-			return false
+		state, ok := states[run.id]
+		if ok && !state.Archived && state.Restores == run.restores {
+			if err = act(); err == nil {
+				return true
+			}
 		}
-		err = act()
 	}
-	if err == nil {
-		return true
+	if run.ctx.Err() != nil {
+		return false
 	}
-	if run.ctx.Err() == nil {
+	if err != nil {
 		message, _ := redact.New(nil).Redact(err.Error())
 		l.logf(`level=error msg="workspace not started after its restore" workspace=%s err=%s`, run.id, message)
-		l.registrar.Remove(run.id)
-		l.requestRecheck()
 	}
+	l.registrar.Remove(run.id)
+	l.requestRecheck()
 	return false
 }
 

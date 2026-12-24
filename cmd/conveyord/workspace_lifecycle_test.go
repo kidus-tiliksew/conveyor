@@ -180,7 +180,10 @@ type lifecycleRig struct {
 	// beforeStates runs before a read of the states and can fail it.
 	beforeStates atomic.Pointer[func() error]
 	settingsErr  atomic.Pointer[error]
-	converged    chan error
+	// stepAnswer, when set, answers one read of the states that a start step
+	// makes, and is then gone.
+	stepAnswer atomic.Pointer[func(map[string]store.WorkspaceRunState) error]
+	converged  chan error
 	// notices is the watcher's subscription. begun and ended count its
 	// convergences.
 	notices      *changes.Subscription
@@ -277,7 +280,14 @@ func newLifecycleRig(t *testing.T, options rigOptions) *lifecycleRig {
 					return nil, err
 				}
 			}
-			return r.st.WorkspaceRunStates(ctx)
+			states, err := r.st.WorkspaceRunStates(ctx)
+			// Only the watcher reads under the server's own context.
+			if err == nil && ctx != r.ctx {
+				if answer := r.stepAnswer.Swap(nil); answer != nil {
+					err = (*answer)(states)
+				}
+			}
+			return states, err
 		},
 		archived: func(ctx context.Context, id string) (bool, error) {
 			r.reads.Add(1)
@@ -691,6 +701,40 @@ func TestArchiveConvergence(t *testing.T) {
 	r.retries <- time.Now()
 	r.awaitRunning()
 	requireSteps(t, "once the settings load", r.trace.of("alpha"), resumeSteps...)
+
+	// A start step that finds another state, or none, ends the run. The retry
+	// starts the workspace again from its first step.
+	for name, answer := range map[string]func(map[string]store.WorkspaceRunState) error{
+		"another state": func(states map[string]store.WorkspaceRunState) error {
+			delete(states, "alpha")
+			return nil
+		},
+		"an unreadable state": func(map[string]store.WorkspaceRunState) error { return errors.New("states unavailable") },
+	} {
+		r.archive("alpha", "alpha")
+		r.awaitStopped()
+		r.noise()
+		r.trace.clear()
+		for len(r.delays) > 0 {
+			<-r.delays
+		}
+		r.stepAnswer.Store(&answer)
+		r.restore("alpha")
+		received(t, "the retry of a step that found "+name, r.delays)
+		// A later notice of the restore can start the workspace before the retry
+		// does, so the retry is offered and not forced.
+		reached(t, "the workspace stays half started after "+name, func() bool {
+			select {
+			case r.retries <- time.Now():
+			default:
+			}
+			r.lifecycle.mu.Lock()
+			defer r.lifecycle.mu.Unlock()
+			run := r.lifecycle.runs["alpha"]
+			return run != nil && run.polls
+		})
+		requireSteps(t, "the retry after "+name, r.trace.of("alpha"), append([]string{"drop"}, resumeSteps...)...)
+	}
 
 	// A create that conflicts starts nothing. A new workspace starts at once
 	// and has nothing to repair.
