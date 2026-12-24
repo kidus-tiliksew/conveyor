@@ -313,16 +313,21 @@ func issueOAuthPair(ctx context.Context, tx *sql.Tx, grant core.OAuthGrant, now 
 	return pair, nil
 }
 
-// appendOAuthEvent appends one OAuth audit event through the deployment
-// ledger's insert-only write path. Its payload carries IDs and the client
-// name only (component-identity-membership invariant 36). The identity test
-// hook runs first, after the caller's state change, so a test can fail the
-// append and prove that the transaction rolls back.
-func appendOAuthEvent(ctx context.Context, tx *sql.Tx, kind string, grant core.OAuthGrant) error {
+// appendOAuthEvent appends one OAuth audit event under the actor the caller
+// names, through the deployment ledger's insert-only write path, and refuses
+// an incomplete actor. Its payload carries IDs and the client name only. The
+// identity test hook runs next, after the caller's state change, so a test can
+// fail the append and prove that the transaction rolls back.
+func appendOAuthEvent(ctx context.Context, tx *sql.Tx, actor store.Actor, kind string, grant core.OAuthGrant) error {
+	if !actor.Complete() {
+		return fmt.Errorf("%w: OAuth event %q names no actor", store.ErrMissingActor, kind)
+	}
 	if err := store.RunIdentityTestHook(ctx, store.IdentityHookOAuthAudit); err != nil {
 		return err
 	}
-	return appendDeploymentEvent(ctx, tx, kind, store.OAuthGrantEventPayload(grant))
+	// The ledger write takes its actor from its context, which can be absent or
+	// another person here, so the write alone sees the named actor.
+	return appendDeploymentEvent(store.WithActor(ctx, actor), tx, kind, store.OAuthGrantEventPayload(grant))
 }
 
 // ExchangeOAuthAuthorizationCode implements store.OAuthStore. Consumption,
@@ -331,9 +336,6 @@ func appendOAuthEvent(ctx context.Context, tx *sql.Tx, kind string, grant core.O
 // invariant 5).
 func (s *Store) ExchangeOAuthAuthorizationCode(ctx context.Context, exchange store.OAuthCodeExchange) (core.IssuedOAuthTokenPair, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ExchangeOAuthAuthorizationCode")
-	if _, err := store.RequireActor(ctx); err != nil {
-		return core.IssuedOAuthTokenPair{}, err
-	}
 	if err := store.ValidateOAuthCodeExchange(exchange); err != nil {
 		return core.IssuedOAuthTokenPair{}, err
 	}
@@ -390,7 +392,7 @@ func (s *Store) ExchangeOAuthAuthorizationCode(ctx context.Context, exchange sto
 		if pair, err = issueOAuthPair(ctx, tx, grant, now); err != nil {
 			return err
 		}
-		return appendOAuthEvent(ctx, tx, store.OAuthEventGrantCreated, grant)
+		return appendOAuthEvent(ctx, tx, store.OAuthGrantAuditActor(grant), store.OAuthEventGrantCreated, grant)
 	})
 	if err != nil {
 		return core.IssuedOAuthTokenPair{}, translateBackendConflict(err)
@@ -416,13 +418,14 @@ func lockOAuthGrant(ctx context.Context, tx *sql.Tx, grantID string) (core.OAuth
 	return grant, current, true, nil
 }
 
-// revokeOAuthGrant revokes a locked, unrevoked grant and appends kind.
-func revokeOAuthGrant(ctx context.Context, tx *sql.Tx, grant *core.OAuthGrant, kind string, now time.Time) error {
+// revokeOAuthGrant revokes a locked, unrevoked grant and appends kind under
+// actor.
+func revokeOAuthGrant(ctx context.Context, tx *sql.Tx, actor store.Actor, grant *core.OAuthGrant, kind string, now time.Time) error {
 	if _, err := writeRow(ctx, tx, rowWrite{table: "oauth_grants", operation: "UPDATE", values: map[string]any{"revoked_at": now}, where: map[string]any{"id": grant.ID}}); err != nil {
 		return err
 	}
 	grant.RevokedAt = &now
-	return appendOAuthEvent(ctx, tx, kind, *grant)
+	return appendOAuthEvent(ctx, tx, actor, kind, *grant)
 }
 
 // oauthTokenRef is one token row found by digest without a lock.
@@ -456,9 +459,6 @@ func findOAuthToken(ctx context.Context, tx *sql.Tx, hash []byte) (oauthTokenRef
 // revocation back and returns that failure instead (req-mcp-oauth AC-4.2).
 func (s *Store) RefreshOAuthTokens(ctx context.Context, exchange store.OAuthRefreshExchange) (core.IssuedOAuthTokenPair, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "RefreshOAuthTokens")
-	if _, err := store.RequireActor(ctx); err != nil {
-		return core.IssuedOAuthTokenPair{}, err
-	}
 	hash := core.OAuthCredentialDigest(exchange.RefreshToken)
 	var pair core.IssuedOAuthTokenPair
 	reused := false
@@ -488,7 +488,7 @@ func (s *Store) RefreshOAuthTokens(ctx context.Context, exchange store.OAuthRefr
 		}
 		if current != token.id {
 			reused = true
-			return revokeOAuthGrant(ctx, tx, &grant, store.OAuthEventRefreshReuseDetected, now)
+			return revokeOAuthGrant(ctx, tx, store.OAuthGrantAuditActor(grant), &grant, store.OAuthEventRefreshReuseDetected, now)
 		}
 		if !now.Before(token.expiresAt) {
 			return store.ErrOAuthTokenInvalid
@@ -592,11 +592,12 @@ func (s *Store) ListOwnOAuthGrants(ctx context.Context, userID string) ([]core.O
 // the locked row, so another user's grant answers like a missing one.
 func (s *Store) RevokeOwnOAuthGrant(ctx context.Context, userID, grantID string) (core.OAuthGrant, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "RevokeOwnOAuthGrant")
-	if _, err := store.RequireActor(ctx); err != nil {
+	actor, err := store.RequireActor(ctx)
+	if err != nil {
 		return core.OAuthGrant{}, err
 	}
 	var grant core.OAuthGrant
-	err := s.withTx(ctx, func(tx *sql.Tx) error {
+	err = s.withTx(ctx, func(tx *sql.Tx) error {
 		locked, _, ok, err := lockOAuthGrant(ctx, tx, grantID)
 		if err != nil {
 			return err
@@ -612,7 +613,7 @@ func (s *Store) RevokeOwnOAuthGrant(ctx context.Context, userID, grantID string)
 		if err != nil {
 			return err
 		}
-		return revokeOAuthGrant(ctx, tx, &grant, store.OAuthEventGrantRevoked, now)
+		return revokeOAuthGrant(ctx, tx, actor, &grant, store.OAuthEventGrantRevoked, now)
 	})
 	if err != nil {
 		return core.OAuthGrant{}, translateBackendConflict(err)
@@ -623,9 +624,6 @@ func (s *Store) RevokeOwnOAuthGrant(ctx context.Context, userID, grantID string)
 // RevokeOAuthToken implements store.OAuthStore (RFC 7009).
 func (s *Store) RevokeOAuthToken(ctx context.Context, clientID, candidate string) error {
 	ctx = dbmetrics.WithReadLabel(ctx, "RevokeOAuthToken")
-	if _, err := store.RequireActor(ctx); err != nil {
-		return err
-	}
 	hash := core.OAuthCredentialDigest(candidate)
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
 		token, ok, err := findOAuthToken(ctx, tx, hash)
@@ -640,7 +638,7 @@ func (s *Store) RevokeOAuthToken(ctx context.Context, clientID, candidate string
 		if err != nil {
 			return err
 		}
-		return revokeOAuthGrant(ctx, tx, &grant, store.OAuthEventGrantRevoked, now)
+		return revokeOAuthGrant(ctx, tx, store.OAuthGrantAuditActor(grant), &grant, store.OAuthEventGrantRevoked, now)
 	})
 	return translateBackendConflict(err)
 }

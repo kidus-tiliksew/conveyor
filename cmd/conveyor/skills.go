@@ -216,7 +216,7 @@ func skillsInstallCmd() *cobra.Command {
 }
 
 func skillsInstallCmdWithLookPath(lookPath func(string) (string, error)) *cobra.Command {
-	var project, list, adopt, force bool
+	var project, list, force bool
 	var selectedTool string
 	command := &cobra.Command{
 		Use:   "install",
@@ -235,7 +235,7 @@ func skillsInstallCmdWithLookPath(lookPath func(string) (string, error)) *cobra.
 			if list {
 				return listEmbeddedSkillsForDestinations(cmd, base, destinations, releaseinfo.Version)
 			}
-			results, reports, err := installEmbeddedSkillsForDestinationsWithForce(base, destinations, releaseinfo.Version, adopt, force)
+			results, reports, err := installEmbeddedSkillsForDestinationsWithForce(base, destinations, releaseinfo.Version, force)
 			if err != nil {
 				return err
 			}
@@ -251,7 +251,6 @@ func skillsInstallCmdWithLookPath(lookPath func(string) (string, error)) *cobra.
 	command.Flags().BoolVar(&project, "project", false, "install under each tool's project skills directory instead of the user-global directory")
 	command.Flags().BoolVar(&list, "list", false, "list embedded files and their installed state without writing")
 	command.Flags().StringVar(&selectedTool, "tool", "", "install only for one detected tool (claude, codex, cursor, opencode, or antigravity)")
-	command.Flags().BoolVar(&adopt, "adopt", false, "adopt unmarked skill files in a selected native destination")
 	command.Flags().BoolVar(&force, "force", false, "allow replacing managed skills installed by a newer Conveyor release")
 	return command
 }
@@ -334,7 +333,7 @@ func listEmbeddedSkills(cmd *cobra.Command, base, root, version string) error {
 func listEmbeddedSkillsForDestinations(cmd *cobra.Command, base string, destinations []skillDestination, version string) error {
 	fmt.Fprintf(cmd.OutOrStdout(), "embedded release %s\n", version)
 	for _, destination := range destinations {
-		plan, err := buildSkillInstallPlanForTool(base, destination, version, false, false)
+		plan, err := buildSkillInstallPlanForTool(base, destination, version, false)
 		if err != nil {
 			return err
 		}
@@ -359,22 +358,22 @@ func listEmbeddedSkillsForDestinations(cmd *cobra.Command, base string, destinat
 // AC-1.2, AC-1.3, AC-1.4; component-cli-onboarding, conveyor skills install).
 func installEmbeddedSkills(base, root, version string) ([]skillInstallFile, error) {
 	destination := skillDestination{tool: supportedSkillTools[0], root: root}
-	plan, _, err := installEmbeddedSkillsForDestinations(base, []skillDestination{destination}, version, false)
+	plan, _, err := installEmbeddedSkillsForDestinations(base, []skillDestination{destination}, version)
 	return plan, err
 }
 
-func installEmbeddedSkillsForDestinations(base string, destinations []skillDestination, version string, adopt bool) ([]skillInstallFile, []skillInstallReport, error) {
-	return installEmbeddedSkillsForDestinationsWithForce(base, destinations, version, adopt, false)
+func installEmbeddedSkillsForDestinations(base string, destinations []skillDestination, version string) ([]skillInstallFile, []skillInstallReport, error) {
+	return installEmbeddedSkillsForDestinationsWithForce(base, destinations, version, false)
 }
 
-func installEmbeddedSkillsForDestinationsWithForce(base string, destinations []skillDestination, version string, adopt, force bool) ([]skillInstallFile, []skillInstallReport, error) {
+func installEmbeddedSkillsForDestinationsWithForce(base string, destinations []skillDestination, version string, force bool) ([]skillInstallFile, []skillInstallReport, error) {
 	active, reports, err := activeSkillDestinations(base, destinations)
 	if err != nil {
 		return nil, nil, err
 	}
 	plan := make([]skillInstallFile, 0, len(active)*len(embeddedSkillManifest))
 	for _, destination := range active {
-		items, buildErr := buildSkillInstallPlanForToolWithForce(base, destination, version, true, adopt, force)
+		items, buildErr := buildSkillInstallPlanForToolWithForce(base, destination, version, true, force)
 		if buildErr != nil {
 			return nil, nil, buildErr
 		}
@@ -382,7 +381,7 @@ func installEmbeddedSkillsForDestinationsWithForce(base string, destinations []s
 	}
 	for _, item := range plan {
 		if item.status == "collision" {
-			return nil, nil, fmt.Errorf("refusing to overwrite %s: file is not owned by Conveyor; move it aside or rerun with --adopt", item.target)
+			return nil, nil, unownedSkillError(item.target)
 		}
 	}
 
@@ -442,13 +441,13 @@ func installEmbeddedSkillsForDestinationsWithForce(base string, destinations []s
 	// Re-run the full preflight after staging so a collision or symlink that
 	// appeared while files were prepared cannot be overwritten.
 	for _, destination := range active {
-		rechecked, recheckErr := buildSkillInstallPlanForToolWithForce(base, destination, version, true, adopt, force)
+		rechecked, recheckErr := buildSkillInstallPlanForToolWithForce(base, destination, version, true, force)
 		if recheckErr != nil {
 			return nil, nil, recheckErr
 		}
 		for _, item := range rechecked {
 			if item.status == "collision" {
-				return nil, nil, fmt.Errorf("refusing to overwrite %s: file is not owned by Conveyor", item.target)
+				return nil, nil, unownedSkillError(item.target)
 			}
 		}
 	}
@@ -480,16 +479,23 @@ func installEmbeddedSkillsForDestinationsWithForce(base string, destinations []s
 	return plan, reports, nil
 }
 
+// unownedSkillError refuses a skill file that Conveyor did not write. The file
+// can hold a person's own work, so no option replaces it. The check before
+// staging and the check before publication share this one message.
+func unownedSkillError(target string) error {
+	return fmt.Errorf("Conveyor did not write %s and will not replace it. Move the file aside. Then run the command again.", target)
+}
+
 func buildSkillInstallPlan(base, root, version string, rejectUnsafe bool) ([]skillInstallFile, error) {
 	destination := skillDestination{tool: supportedSkillTools[0], root: root}
-	return buildSkillInstallPlanForTool(base, destination, version, rejectUnsafe, false)
+	return buildSkillInstallPlanForTool(base, destination, version, rejectUnsafe)
 }
 
-func buildSkillInstallPlanForTool(base string, destination skillDestination, version string, rejectUnsafe, adopt bool) ([]skillInstallFile, error) {
-	return buildSkillInstallPlanForToolWithForce(base, destination, version, rejectUnsafe, adopt, false)
+func buildSkillInstallPlanForTool(base string, destination skillDestination, version string, rejectUnsafe bool) ([]skillInstallFile, error) {
+	return buildSkillInstallPlanForToolWithForce(base, destination, version, rejectUnsafe, false)
 }
 
-func buildSkillInstallPlanForToolWithForce(base string, destination skillDestination, version string, rejectUnsafe, adopt, force bool) ([]skillInstallFile, error) {
+func buildSkillInstallPlanForToolWithForce(base string, destination skillDestination, version string, rejectUnsafe, force bool) ([]skillInstallFile, error) {
 	if err := validMarkerValue(version); err != nil {
 		return nil, err
 	}
@@ -547,8 +553,6 @@ func buildSkillInstallPlanForToolWithForce(base string, destination skillDestina
 			item.exists, item.mode = true, info.Mode()
 			installedVersion, owned := managedSkillVersion(item.prior, asset.sourcePath)
 			switch {
-			case !owned && adopt:
-				item.status = "adopted"
 			case !owned:
 				item.status = "collision"
 			case bytes.Equal(item.prior, item.content):

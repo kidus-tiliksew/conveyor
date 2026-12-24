@@ -1,4 +1,4 @@
-package github
+package github_test
 
 import (
 	"encoding/base64"
@@ -11,11 +11,13 @@ import (
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/store"
+	"github.com/kidus-tiliksew/conveyor/internal/trigger/github"
 )
 
 // REQ-9/AC-9.1, AC-9.4, AC-9.6; DEC-71: no recursive tree or unknown-read opt-in.
 func TestDiscoverDocumentationPolicy(t *testing.T) {
-	_, private := appTestKey(t)
+	_, private := github.SecretScopeTestKey(t)
 	sha, treeSHA, dirSHA, blobSHA := strings.Repeat("a", 40), strings.Repeat("b", 40), strings.Repeat("c", 40), strings.Repeat("d", 40)
 	for _, tc := range []struct{ mode, want string }{
 		{"present", "present"}, {"absent", "absent"}, {"malformed", "malformed"},
@@ -83,7 +85,7 @@ func TestDiscoverDocumentationPolicy(t *testing.T) {
 			app := verificationAppFixture{core.WorkspaceGitHubAppCredential{PrivateKey: private}}
 			app.credential.AppID, app.credential.InstallationID = 41, 12
 			app.credential.WorkspaceID, app.credential.Connected = "demo", true
-			got := NewAppClient(server.Client(), server.URL).DiscoverDocumentationPolicy(t.Context(), app, "demo", "org/repo", sha)
+			got := github.NewAppClient(server.Client(), server.URL).DiscoverDocumentationPolicy(store.WithWorkspace(t.Context(), "demo"), app, "demo", "org/repo", sha)
 			if got.State != tc.want || got.Revision != sha {
 				t.Fatalf("discovery=%+v want=%s", got, tc.want)
 			}
@@ -97,11 +99,11 @@ func TestDiscoverDocumentationPolicy(t *testing.T) {
 	}
 }
 func TestAgentAuthoredDocumentationBody(t *testing.T) {
-	generated := pullRequestLifecycleMarker + "\ndocs: none generated reason\n"
-	if got := AgentAuthoredPullRequestBody(generated); strings.Contains(got, "docs: none") {
+	generated := github.SecretScopeTestLifecycleMarker + "\ndocs: none generated reason\n"
+	if got := github.AgentAuthoredPullRequestBody(generated); strings.Contains(got, "docs: none") {
 		t.Fatalf("generated statement accepted: %q", got)
 	}
-	if got := AgentAuthoredPullRequestBody("docs: none agent reason\r\n\r\n" + generated); !strings.Contains(got, "docs: none agent reason") || strings.Contains(got, "generated reason") {
+	if got := github.AgentAuthoredPullRequestBody("docs: none agent reason\r\n\r\n" + generated); !strings.Contains(got, "docs: none agent reason") || strings.Contains(got, "generated reason") {
 		t.Fatalf("agent extraction=%q", got)
 	}
 }

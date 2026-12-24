@@ -187,6 +187,10 @@ var volatileDerivedActorEntryPoints = map[string]string{
 	"IssueOwnPersonalAccessToken":  "delegates to IssuePersonalAccessToken",
 	"RevokePersonalAccessToken":    "records the credential-derived user's actor (personalTokenEventLocked)",
 	"RevokeOwnPersonalAccessToken": "records the credential-derived user's actor (personalTokenEventLocked)",
+
+	"ExchangeOAuthAuthorizationCode": "a tool redeems a code with no signed-in person, so it records the owner of the grant that the locked code creates (OAuthGrantAuditActor)",
+	"RefreshOAuthTokens":             "a tool presents a spent refresh token with no signed-in person, so it records the owner of the locked grant (OAuthGrantAuditActor)",
+	"RevokeOAuthToken":               "a tool gives up its token with no signed-in person, so it records the owner of the locked grant (OAuthGrantAuditActor)",
 }
 
 // contextActorWriters are the functions through which a volatile write records
