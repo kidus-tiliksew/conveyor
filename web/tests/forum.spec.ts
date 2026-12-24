@@ -7,7 +7,7 @@
 // the Go handler tests prove the server.
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
-import { expect, type Page, type Route, test } from '@playwright/test'
+import { expect, type Locator, type Page, type Route, test } from '@playwright/test'
 import type {
   ForumAgent,
   ForumComment,
@@ -1361,7 +1361,218 @@ test('a reply goes to its branch once, keeps its draft through a notice, and cou
   await expect(page.getByRole('form', { name: 'Reply' })).toHaveCount(0)
 })
 
+type Point = { x: number; y: number }
+type PointerReport = Point & { type: string; id: number; row: number }
+
+// Logs what the browser reports about the pointer. A check that the choice
+// stayed put is worth nothing unless the browser had sent the hover event for
+// another row, and only this log shows that it did.
+async function logPointer(page: Page) {
+  await page.evaluate(async () => {
+    await document.fonts.ready
+    const reports: PointerReport[] = []
+    Object.assign(window, { pointerReports: reports })
+    for (const type of ['pointermove', 'mouseover']) {
+      const report = (event: Event) => {
+        const { clientX: x, clientY: y, pointerId: id } = event as PointerEvent
+        const row = event.target instanceof Element ? event.target.closest('[role="option"]') : null
+        reports.push({ type, x, y, id, row: row ? [...document.querySelectorAll('[role="option"]')].indexOf(row) : -1 })
+      }
+      document.addEventListener(type, report, true)
+    }
+  })
+}
+
+const twoFrames = (page: Page) =>
+  page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))))
+
+// Moves the real pointer and waits until the page has received the movement.
+async function movePointer(page: Page, to: Point) {
+  await page.mouse.move(to.x, to.y)
+  await page.waitForFunction(({ x, y }) => {
+    const { pointerReports } = window as unknown as { pointerReports: PointerReport[] }
+    const last = pointerReports.filter((report) => report.type === 'pointermove').at(-1)
+    return last?.x === x && last.y === y
+  }, to)
+  await twoFrames(page)
+}
+
+// The middle of each open row, in whole pixels as mouse events report them.
+const rowCenters = (page: Page) =>
+  page.locator('[role="option"]').evaluateAll((rows) =>
+    rows.map((row) => {
+      const { left, top, width, height } = row.getBoundingClientRect()
+      return { x: Math.round(left + width / 2), y: Math.round(top + height / 2) }
+    }),
+  )
+
+// Waits until the browser has sent the hover event for the row that is now
+// under the resting pointer, then reads the picker once. Rows count from 0. A
+// movement inside a row sends no new hover event, so that caller names the
+// point where the pointer entered the row.
+async function readUnderPointer(field: Locator, at: Point, enteredAt = at) {
+  const page = field.page()
+  await twoFrames(page)
+  await page.waitForFunction(
+    ({ at, enteredAt }) => {
+      const { pointerReports } = window as unknown as { pointerReports: PointerReport[] }
+      const hover = pointerReports.filter((report) => report.type === 'mouseover').at(-1)
+      const row = document.elementFromPoint(at.x, at.y)?.closest('[role="option"]')
+      if (!row?.matches(':hover') || hover?.x !== enteredAt.x || hover.y !== enteredAt.y) return false
+      return document.querySelectorAll('[role="option"]')[hover.row] === row
+    },
+    { at, enteredAt },
+    { timeout: 5_000 },
+  )
+  await twoFrames(page)
+  return field.evaluate((element, { x, y }) => {
+    const rows = [...document.querySelectorAll('[role="option"]')]
+    const under = document.elementFromPoint(x, y)?.closest('[role="option"]')
+    return {
+      active: rows.findIndex((row) => row.id === element.getAttribute('aria-activedescendant')),
+      under: under ? rows.indexOf(under) : -1,
+      scrollTop: rows[0].closest('.overflow-y-auto')?.scrollTop ?? 0,
+    }
+  }, at)
+}
+
+// Sends the pointermove again with the coordinates that it already had.
+const repeatPointerMove = (page: Page, at: Point) =>
+  page.evaluate(({ x, y }) => {
+    const { pointerReports } = window as unknown as { pointerReports: PointerReport[] }
+    const pointerId = pointerReports.filter((report) => report.type === 'pointermove').at(-1)?.id
+    document
+      .elementFromPoint(x, y)
+      ?.dispatchEvent(
+        new PointerEvent('pointermove', { bubbles: true, clientX: x, clientY: y, pointerId, pointerType: 'mouse' }),
+      )
+  }, at)
+
+// Scrolls the page part that holds the field. The open list follows its field.
+const scrollAround = (field: Locator, by: number) =>
+  field.evaluate((element, distance) => {
+    let part = element.parentElement
+    while (part && !(part.scrollHeight > part.clientHeight && getComputedStyle(part).overflowY === 'auto')) {
+      part = part.parentElement
+    }
+    part?.scrollBy({ top: distance, behavior: 'instant' })
+  }, by)
+
 test('the mention picker lists people and agents, works by keyboard, and inserts IDs and handles', async ({ page }) => {
+  // Six page loads in one test come close to the default time limit.
+  test.slow()
+  // A pointer that rests over the list never changes the choice, and one that
+  // moves does. Each case has its own page, so a failed case hides no other.
+  const openCase = async (options: Partial<Server> = {}, setupMove = true) => {
+    const casePage = await page.context().newPage()
+    const threads = [thread('t1', { body: 'One more line.\n\n'.repeat(30) })]
+    await openForum(casePage, await mockServer(casePage, { threads, ...options }), '/w/demo/forum/t1')
+    const field = casePage.getByRole('form', { name: 'Add a comment' }).getByRole('combobox')
+    await field.focus()
+    await scrollAround(field, 10_000)
+    await scrollAround(field, -80)
+    await logPointer(casePage)
+    if (setupMove) await movePointer(casePage, { x: 1, y: 1 })
+    return { casePage, field, rows: casePage.getByRole('listbox', { name: 'Mention someone' }).getByRole('option') }
+  }
+
+  // The list opens under a resting pointer. The first opening only measures
+  // where the second row will be.
+  const opening = await openCase()
+  await opening.casePage.keyboard.type('Hi @')
+  await expect(opening.rows).toHaveCount(3)
+  await twoFrames(opening.casePage)
+  const [, resting] = await rowCenters(opening.casePage)
+  await opening.casePage.keyboard.press('Escape')
+  await opening.casePage.keyboard.press('Backspace')
+  await expect(opening.rows).toHaveCount(0)
+  await movePointer(opening.casePage, resting)
+  await opening.casePage.keyboard.type('@')
+  const opened = await readUnderPointer(opening.field, resting)
+  expect(opened.under).toBe(1)
+  expect.soft(opened.active, 'the list opens on its first row').toBe(0)
+  await opening.casePage.keyboard.press('Enter')
+  await twoFrames(opening.casePage)
+  expect.soft(await opening.field.inputValue(), 'Enter inserts the first match').toBe('Hi @usr_ada ')
+  await opening.casePage.close()
+
+  // Arrow keys scroll a long list under a resting pointer.
+  const long = await openCase({
+    members: Array.from({ length: 50 }, (_, index) => ({ user_id: `usr_m${index}`, display_name: `Member ${index}` })),
+    agents: [{ companion_id: 'cmp_1', companion_name: 'Review crew', handle: 'usr', display_name: 'Usher' }],
+  })
+  await long.casePage.keyboard.type('@usr')
+  await expect(long.rows).toHaveCount(51)
+  await twoFrames(long.casePage)
+  const top = (await rowCenters(long.casePage))[0]
+  await movePointer(long.casePage, top)
+  let before = await readUnderPointer(long.field, top)
+  expect(before).toEqual({ active: 0, under: 0, scrollTop: 0 })
+  const presses: Array<typeof before & { crossed: boolean }> = []
+  for (let press = 1; press <= 20; press++) {
+    await long.casePage.keyboard.press('ArrowDown')
+    const after = await readUnderPointer(long.field, top)
+    // The row that the key reached is one below the row that was active.
+    presses.push({ ...after, crossed: after.under !== before.under && after.under <= before.active })
+    before = after
+  }
+  const record = JSON.stringify(presses)
+  expect(Math.max(...presses.map((press) => press.scrollTop)), record).toBeGreaterThan(0)
+  expect(presses.filter((press) => press.crossed).length, record).toBeGreaterThan(0)
+  expect
+    .soft(
+      presses.map((press) => press.active),
+      `each press goes down one row: ${record}`,
+    )
+    .toEqual(Array.from({ length: 20 }, (_, index) => index + 1))
+  await long.casePage.mouse.wheel(0, -120)
+  await expect.poll(async () => (await readUnderPointer(long.field, top)).under).not.toBe(before.under)
+  expect.soft((await readUnderPointer(long.field, top)).active, 'the wheel only scrolls').toBe(before.active)
+  await long.casePage.close()
+
+  // The pointer moves onto a row, and then inside that row after a key press.
+  const moving = await openCase()
+  await moving.casePage.keyboard.type('@')
+  await expect(moving.rows).toHaveCount(3)
+  await twoFrames(moving.casePage)
+  const [, second, third] = await rowCenters(moving.casePage)
+  await movePointer(moving.casePage, second)
+  const entered = await readUnderPointer(moving.field, second)
+  await moving.casePage.keyboard.press('ArrowUp')
+  await repeatPointerMove(moving.casePage, second)
+  const still = await readUnderPointer(moving.field, second)
+  const inside = { x: second.x + 6, y: second.y }
+  await movePointer(moving.casePage, inside)
+  const moved = await readUnderPointer(moving.field, inside, second)
+  expect([entered.under, still.under, moved.under]).toEqual([1, 1, 1])
+  expect.soft(entered.active, 'a movement onto a row chooses it').toBe(1)
+  expect.soft([still.active, moved.active], 'only a movement inside the row takes the choice back').toEqual([0, 1])
+  // The page scrolls, and the list moves with its field under the pointer.
+  await scrollAround(moving.field, third.y - second.y)
+  const shifted = await readUnderPointer(moving.field, inside)
+  expect(shifted.under).toBe(2)
+  expect.soft(shifted.active, 'a list that moves keeps its choice').toBe(moved.active)
+  await moving.casePage.close()
+
+  // The first movement on a page goes directly onto a row.
+  const first = await openCase({}, false)
+  await first.casePage.keyboard.type('Hi @')
+  await expect(first.rows).toHaveCount(3)
+  await expect(first.rows.first()).toHaveAttribute('aria-selected', 'true')
+  await twoFrames(first.casePage)
+  const [, target] = await rowCenters(first.casePage)
+  await movePointer(first.casePage, target)
+  const movedOver = await first.casePage.evaluate(() =>
+    (window as unknown as { pointerReports: PointerReport[] }).pointerReports
+      .filter((report) => report.type === 'pointermove')
+      .map((report) => report.row),
+  )
+  expect(movedOver, 'the pointer moved once, onto the second row').toEqual([1])
+  await first.casePage.keyboard.press('Enter')
+  await twoFrames(first.casePage)
+  expect.soft(await first.field.inputValue(), 'the first movement on a page chooses its row').toBe('Hi @usr_bo ')
+  await first.casePage.close()
+
   const server = await mockServer(page, { threads: [thread('t1')] })
   await openForum(page, server, '/w/demo/forum/t1')
   const box = page.getByRole('form', { name: 'Add a comment' }).getByRole('combobox')
