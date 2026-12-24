@@ -1352,6 +1352,14 @@ func (a *archiveAtCheck) overtake(t *testing.T, change func()) {
 	a.commit <- struct{}{}
 }
 
+// enqueueFeedbackSignal hands over a signal as the signal route does once it has
+// answered.
+func (s *Server) enqueueFeedbackSignal(workspace string, signal store.FeedbackSignal) {
+	if jobs, accepted := s.acceptFeedbackJobs(workspace); accepted {
+		jobs.processSignal(workspace, signal)
+	}
+}
+
 // detachedReader counts the reads that a background notification starts with.
 type detachedReader struct {
 	store.Backend
@@ -1413,14 +1421,31 @@ func TestArchiveDetachedWork(t *testing.T) {
 		if pending != 0 {
 			t.Fatalf("%d keys stay pending, so the same signal could not run after the restore", pending)
 		}
+		// The same signal can come again while the old job still waits for its
+		// worker. The old job's key belongs to the ended run, so it does not
+		// keep out the new job, and its end does not free the new job's key.
 		state.set(false)
+		state.at(2)
 		signal(1)
+		calls := 0
+		state.overtake(t, func() {
+			state.cycle()
+			signal(1)
+			reachedHTTP(t, "the signal of the restored workspace makes no GitHub call", func() bool { calls = h.forge.count(); return calls > live })
+		})
 		h.settle()
-		if got := h.forge.count(); got <= live {
-			t.Fatalf("after the restore %d GitHub calls, want more than %d", got, live)
+		if got := h.forge.count(); got != calls {
+			t.Fatalf("the job of the ended run called GitHub: %d calls, want %d", got, calls)
+		}
+		inputs, err = h.st.ReadFeedbackInputs(h.ctx, []string{h.environment.ID})
+		requireOKHTTP(t, err)
+		if resolved := slices.DeleteFunc(inputs.Resolutions, func(r store.FeedbackResolution) bool { return !strings.HasPrefix(commits[1], r.Commit) }); len(resolved) != 1 || !resolved[0].Resolved() {
+			t.Fatalf("the version after the restore = %+v, want it resolved once", resolved)
 		}
 	})
 	t.Run("feedback requests", testArchiveFeedbackRequests)
+	t.Run("answers", testArchiveAnswers)
+	t.Run("model requests", testArchiveModelRequests)
 	t.Run("notifications", func(t *testing.T) {
 		h := newReadsHarness(t)
 		notifier, _ := hookNotifier(h.st)
@@ -1430,17 +1455,20 @@ func TestArchiveDetachedWork(t *testing.T) {
 		if !reply.IsReplyMessage() {
 			t.Fatal("the fixture is no reply message")
 		}
-		for name, start := range map[string]func() bool{
-			"report": func() bool {
-				return h.server.dispatchFeedbackReportNotifications(reader, "alpha", h.environment.ID, []string{"rpt-1"})
+		for name, start := range map[string]func(store.WorkspaceRun) bool{
+			"report": func(run store.WorkspaceRun) bool {
+				return h.server.dispatchFeedbackReportNotifications(run, reader, "alpha", h.environment.ID, []string{"rpt-1"})
 			},
-			"reply": func() bool { return h.server.dispatchReplyMessageNotification(reader, "alpha", reply, "crate") },
+			"reply": func(run store.WorkspaceRun) bool {
+				return h.server.dispatchReplyMessageNotification(run, reader, "alpha", reply, "crate")
+			},
 		} {
 			state := newArchiveAtCheck(h.st)
 			h.server.Workspaces = state
 			run := func(phase string, want bool) {
 				t.Helper()
-				if started := start(); started != want {
+				accepted, live := h.server.acceptBackgroundWork("alpha")
+				if started := live && start(accepted); started != want {
 					t.Fatalf("%s %s: a notification job started=%t, want %t", name, phase, started, want)
 				}
 				h.server.feedbackNotifier().wait()
@@ -1470,7 +1498,8 @@ func TestArchiveDetachedWork(t *testing.T) {
 				routed <- open
 				return open, err
 			}
-			if !h.server.dispatchReplyMessageNotification(reader, "alpha", reply, "crate") {
+			run, _ := h.server.acceptBackgroundWork("alpha")
+			if !h.server.dispatchReplyMessageNotification(run, reader, "alpha", reply, "crate") {
 				t.Fatal("the job did not start")
 			}
 			h.server.feedbackNotifier().wait()
@@ -1482,189 +1511,337 @@ func TestArchiveDetachedWork(t *testing.T) {
 			}
 		}
 	})
-	t.Run("briefing", func(t *testing.T) {
-		h := newCrateBriefingHarness(t)
-		h.agent.reply = insightReply{output: h.reply(t), model: "served-model"}
-		state := newArchiveAtCheck(store.NewVolatileBackend())
-		h.server.Workspaces = state
-		editor := crateJoinContext(t.Context(), core.WorkspaceRoleMaintainer)
-		generate := func(during func()) string {
-			t.Helper()
-			crate := h.createCrate(t, h.editor, map[string]any{"name": "Crate " + core.NewTaskID()})
-			h.task(t, crate.ID)
-			before := h.server.crateBriefingJobsStarted.Load()
-			if during != nil {
-				state.at(2) // The first read accepts the background work.
-			}
-			h.server.startCrateBriefingAfterJoin(editor, crate.ID)
-			h.requireJobsStarted(t, before+1)
-			if during != nil {
-				during()
-			}
-			waitCrateBriefingJobs(t, h.server)
-			return crate.ID
-		}
-		h.requireJoinBriefing(t, generate(nil))
-		calls := h.agent.callCount()
-		if calls != 1 {
-			t.Fatalf("model calls while live=%d, want 1", calls)
-		}
-		for _, change := range []func(){state.cycle, func() { state.set(true) }} {
-			crateID := generate(func() { state.overtake(t, change) })
-			if _, stored := h.storedBriefingFor(t, crateID); stored || h.agent.callCount() != calls {
-				t.Fatalf("the queued briefing of the archived workspace: stored=%t model calls=%d, want none and %d", stored, h.agent.callCount(), calls)
-			}
-		}
-		state.set(false)
-		h.requireJoinBriefing(t, generate(nil))
-	})
 }
 
-// Each feedback request to GitHub asks the stored state first, also with the
-// installation token that the job already holds. An archive during one request
-// lets that one finish and starts no other, also when a restore follows before
-// the answer. The live control makes every request.
+func reachedHTTP(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); !cond(); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal(what)
+		}
+	}
+}
+
+// archiveForge is GitHub behind the default HTTP transport, so every request of
+// the feedback work reaches it, the token request included. It holds the answer
+// of one request until release.
+type archiveForge struct {
+	mu       sync.Mutex
+	requests []string
+	at       int
+	held     chan struct{}
+	release  chan struct{}
+	clock    func() time.Time
+	heads    map[string]string
+}
+
+type archiveTransport func(*http.Request) (*http.Response, error)
+
+func (f archiveTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func (f *archiveForge) seen() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.requests)
+}
+
+func (f *archiveForge) serve(r *http.Request) *http.Response {
+	request := r.Method + " " + r.URL.Path
+	f.mu.Lock()
+	f.requests = append(f.requests, request)
+	waits := len(f.requests) == f.at
+	f.mu.Unlock()
+	if waits {
+		f.held <- struct{}{}
+		<-f.release
+	}
+	var body any = map[string]any{}
+	switch rest := strings.TrimPrefix(r.URL.Path, "/repos/acme/app/"); {
+	case strings.HasSuffix(rest, "/access_tokens"):
+		body = map[string]any{"token": "feedback-installation-token", "expires_at": f.clock().Add(time.Hour - time.Second)}
+	case strings.HasPrefix(rest, "commits/heads/"):
+		body = map[string]any{"sha": f.heads[strings.TrimPrefix(rest, "commits/heads/")]}
+	case strings.HasPrefix(rest, "commits/"):
+		body = map[string]any{"sha": readsCommit(strings.TrimPrefix(rest, "commits/"))}
+	case strings.HasPrefix(rest, "compare/"):
+		body = map[string]any{"status": "ahead", "ahead_by": 0, "behind_by": 0, "total_commits": 0, "commits": []any{}, "merge_base_commit": map[string]any{"sha": readsCommit("a1a1a1a1a1a1")}}
+	}
+	w := httptest.NewRecorder()
+	_ = json.NewEncoder(w).Encode(body)
+	response := w.Result()
+	response.Request = r
+	return response
+}
+
+// newArchiveForge makes the harness ask GitHub as a server does, with the
+// installation token of its App.
+func newArchiveForge(t *testing.T, h *feedbackHarness, head string) (*archiveForge, *archiveAtCheck) {
+	t.Helper()
+	tokens := newTokenHarness(t)
+	h.server.WorkspaceGitHubApps = tokens.server.WorkspaceGitHubApps
+	h.server.GitHubApps = &github.AppClient{Now: h.clock}
+	h.server.feedbackForge, h.server.feedbackForgeFor = nil, nil
+	state := newArchiveAtCheck(h.st)
+	h.server.Workspaces = state
+	f := &archiveForge{held: make(chan struct{}, 1), release: make(chan struct{}), clock: h.clock, heads: map[string]string{"main": head, "next": head}}
+	original := http.DefaultTransport
+	http.DefaultTransport = archiveTransport(func(r *http.Request) (*http.Response, error) { return f.serve(r), nil })
+	t.Cleanup(func() { http.DefaultTransport = original })
+	return f, state
+}
+
+// Every GitHub request of a feedback job asks the stored state right before it
+// goes out, also with a token that the job already holds. As for the other
+// background work, each request of the live job is held in turn, the workspace
+// is archived, and no other request follows. A refusal is no answer of GitHub,
+// so no version and no report keeps a reason for it.
 func testArchiveFeedbackRequests(t *testing.T) {
 	commits := []string{readsCommit("a1a1a1a1a1a1"), readsCommit("b2b2b2b2b2b2"), readsCommit("c3c3c3c3c3c3")}
-	missing := feedback.Missing{
-		Branches:    []feedback.BranchRef{{Slug: "acme/app", Branch: "main"}, {Slug: "acme/app", Branch: "next"}},
-		Comparisons: []store.FeedbackComparisonKey{{Repository: "acme/app", Base: commits[0], Head: commits[1]}},
-	}
 	for _, c := range []struct {
-		name string
-		// start asks for the work. An empty run is a request in a live
-		// workspace, and a delivery carries the run that accepted it.
-		start func(h *tokenHarness, ctx context.Context) error
-		// inline work runs in the call itself, as a delivery does.
-		inline bool
-		// held is the request during which the workspace changes, and live the
-		// fewest requests of a live workspace.
-		held, live int
+		name  string
+		start func(*linkingHarness)
+		least int
 	}{
-		{"versions of a signal", func(h *tokenHarness, _ context.Context) error {
-			h.server.enqueueFeedbackSignal("alpha", store.FeedbackSignal{EnvironmentID: h.environment.ID, ArrivedAt: h.clock(),
-				Services: []store.FeedbackSignalService{{Name: "app", Repository: "app", Versions: []store.FeedbackSignalVersion{{Commit: commits[0]}, {Commit: commits[1]}}}}})
-			return nil
-		}, false, 1, 2},
-		{"branches", func(h *tokenHarness, _ context.Context) error {
-			h.server.requestFeedbackAnswers("alpha", missing)
-			return nil
-		}, false, 1, 3},
-		{"the comparison after the branches", func(h *tokenHarness, _ context.Context) error {
-			h.server.requestFeedbackAnswers("alpha", missing)
-			return nil
-		}, false, 2, 3},
-		{"tracked branch of a deployment", func(h *tokenHarness, ctx context.Context) error {
-			return h.server.FeedbackDeploymentReports()(ctx, "acme/app", github.DeploymentStatus{State: "success", Environment: "staging", Commit: commits[0], ReportedAt: h.clock()})
-		}, true, 1, 3},
-		{"the job after a recorded deployment", func(h *tokenHarness, ctx context.Context) error {
-			return h.server.FeedbackDeploymentReports()(ctx, "acme/app", github.DeploymentStatus{State: "success", Environment: "staging", Commit: commits[0], ReportedAt: h.clock()})
-		}, true, 2, 3},
-	} {
-		for _, change := range []string{"live", "archive", "archive and restore"} {
-			t.Run(c.name+"/"+change, func(t *testing.T) {
-				h := newTokenHarness(t, commits...)
-				state := newArchiveAtCheck(h.st)
-				h.server.Workspaces = state
-				h.forge.setBranch("acme/app", "main", commits[2])
-				h.forge.setBranch("acme/app", "next", commits[2])
-				if _, err := h.st.CreateEnvironment(h.ctx, store.EnvironmentInput{Name: "Staging", GitHubEnvironments: []string{"staging"}, TrackedBranches: map[string]string{"app": "main"}}); err != nil {
-					t.Fatal(err)
-				}
-				run, open, err := store.AcceptWorkspaceRun(h.ctx, state, "alpha")
-				if err != nil || !open {
-					t.Fatalf("open=%t err=%v", open, err)
-				}
-				release := h.forge.hold(t)
-				ended := make(chan error, 1)
-				go func() { ended <- c.start(h, store.WithWorkspaceRun(h.ctx, run)) }()
-				entered := func() {
-					t.Helper()
-					select {
-					case <-h.forge.entered:
-					case <-time.After(10 * time.Second):
-						t.Fatal("the work sends no request")
-					}
-				}
-				entered()
-				for range c.held - 1 {
-					// The next request waits at a gate of its own.
-					next := h.forge.hold(t)
-					release()
-					entered()
-					release = next
-				}
-				switch change {
-				case "archive":
-					state.set(true)
-				case "archive and restore":
-					state.cycle()
-				}
-				release()
-				err = <-ended
-				h.settle()
-				calls := h.forge.count()
-				if change == "live" {
-					if err != nil || calls < c.live || h.provider.count() != 1 {
-						t.Fatalf("err=%v requests=%d tokens=%d, want at least %d requests with one token", err, calls, h.provider.count(), c.live)
-					}
-					return
-				}
-				if calls != c.held {
-					t.Fatalf("%d requests, want %d: another one started after the archive", calls, c.held)
-				}
-				if refused := err != nil; refused != (c.inline && c.held == 1) {
-					t.Fatalf("err=%v, want one only from a delivery that did not finish its check", err)
-				}
+		{"signal", func(h *linkingHarness) { h.accept(feedbackSignalBody("app", commits[0], commits[1])) }, 3},
+		{"answers that a read misses", func(h *linkingHarness) {
+			h.server.requestFeedbackAnswers("alpha", feedback.Missing{
+				Branches:    []feedback.BranchRef{{Slug: "acme/app", Branch: "main"}, {Slug: "acme/app", Branch: "next"}},
+				Comparisons: []store.FeedbackComparisonKey{{Repository: "acme/app", Base: commits[0], Head: commits[1]}},
 			})
-		}
-	}
-
-	// The token is a request of its own, so an archive during it stops the read
-	// that wanted it. A signal asks for the token right before its first read.
-	for _, change := range []string{"live", "archive", "archive and restore"} {
-		h := newTokenHarness(t, commits...)
-		state := newArchiveAtCheck(h.st)
-		h.server.Workspaces = state
-		forgeFor := h.server.feedbackForgeFor
-		h.server.feedbackForgeFor = func(token, identity string) feedback.Forge {
-			switch change {
-			case "archive":
-				state.set(true)
-			case "archive and restore":
-				state.cycle()
+		}, 4},
+		{"report", func(h *linkingHarness) { h.acceptReport(reportBody(lineEntry("crash"))) }, 3},
+		// The delivery reads the branch and compares, and the job that it asks
+		// for goes on with the run that the delivery carries.
+		{"deployment delivery and its job", func(h *linkingHarness) {
+			run, _ := h.server.acceptBackgroundWork("alpha")
+			h.server.feedbackWorker().running.Add(1)
+			go func() {
+				defer h.server.feedbackWorker().running.Done()
+				_ = store.RunWorkspaceWork(store.WithWorkspaceRun(h.ctx, run), func(ctx context.Context) error {
+					return h.server.FeedbackDeploymentReports()(ctx, "acme/app", github.DeploymentStatus{State: "success", Environment: "staging", Commit: commits[0], ReportedAt: h.clock()})
+				})
+			}()
+		}, 4},
+	} {
+		run := func(t *testing.T, at int, change func(*archiveAtCheck)) []string {
+			t.Helper()
+			h := newLinkingHarness(t)
+			forge, state := newArchiveForge(t, h.feedbackHarness, commits[2])
+			forge.at = at
+			if _, err := h.st.CreateEnvironment(h.ctx, store.EnvironmentInput{Name: "Staging", GitHubEnvironments: []string{"staging"}, TrackedBranches: map[string]string{"app": "main"}}); err != nil {
+				t.Fatal(err)
 			}
-			return forgeFor(token, identity)
+			c.start(h)
+			if at > 0 {
+				select {
+				case <-forge.held:
+				case <-time.After(10 * time.Second):
+					t.Fatalf("the job sends no request %d", at)
+				}
+				change(state)
+				close(forge.release)
+			}
+			h.settle()
+			inputs, err := h.st.ReadFeedbackInputs(h.ctx, []string{h.environment.ID})
+			requireOKHTTP(t, err)
+			for _, resolution := range inputs.Resolutions {
+				if !resolution.Resolved() && resolution.Reason != store.FeedbackReasonPending {
+					t.Fatalf("a version keeps the reason %q of a request that never went out", resolution.Reason)
+				}
+			}
+			return forge.seen()
 		}
-		h.server.enqueueFeedbackSignal("alpha", store.FeedbackSignal{EnvironmentID: h.environment.ID, ArrivedAt: h.clock(),
-			Services: []store.FeedbackSignalService{{Name: "app", Repository: "app", Versions: []store.FeedbackSignalVersion{{Commit: commits[0]}}}}})
-		h.settle()
-		if calls := h.forge.count(); h.provider.count() != 1 || calls != 0 != (change == "live") {
-			t.Fatalf("%s during the token request: tokens=%d requests=%d", change, h.provider.count(), calls)
+		live := run(t, 0, nil)
+		if len(live) < c.least {
+			t.Fatalf("%s: the live job made %v, want at least %d requests", c.name, live, c.least)
+		}
+		for at := 1; at < len(live); at++ {
+			for name, change := range map[string]func(*archiveAtCheck){"archive": func(state *archiveAtCheck) { state.set(true) }, "archive and restore": (*archiveAtCheck).cycle} {
+				if got := run(t, at, change); !slices.Equal(got, live[:at]) {
+					t.Fatalf("%s, %s during %s: another request started after the archive: %v", c.name, name, live[at-1], got[min(at, len(got)):])
+				}
+			}
 		}
 	}
 
-	// An unreadable state sends nothing. The work stays eligible, so the same
-	// request runs once the state is readable.
-	h := newTokenHarness(t, commits...)
-	failing := &unreadableArchive{archiveAtCheck: newArchiveAtCheck(h.st)}
+	// An unreadable state sends nothing. The work stays eligible, and no later
+	// job waits for a token that nobody asked for.
+	h := newLinkingHarness(t)
+	forge, state := newArchiveForge(t, h.feedbackHarness, commits[2])
+	failing := &unreadableArchive{archiveAtCheck: state}
 	h.server.Workspaces = failing
-	failing.after.Store(2) // One read queues the job, and one starts it.
-	h.server.requestFeedbackAnswers("alpha", missing)
-	h.settle()
-	if calls := h.forge.count(); calls != 0 || h.provider.count() != 0 {
-		t.Fatalf("unreadable state: requests=%d tokens=%d, want none", calls, h.provider.count())
-	}
-	// The refusal is no answer of GitHub, so a fix check keeps no reason for it.
-	_, err := h.server.feedbackJobEnv().lazyForge("alpha").ReadCommit(h.ctx, "acme/app", "heads/main")
-	if _, saves := feedbackFixFailure(h.ctx, err); !errors.Is(err, errWorkspaceStateRead) || saves {
-		t.Fatalf("unreadable state: err=%v saved=%t, want the read error and nothing saved", err, saves)
+	for _, readable := range []int64{0, 1, 2} {
+		// The state is readable for the acceptance, and for the start of the job.
+		failing.after.Store(readable)
+		h.accept(feedbackSignalBody("app", commits[0]))
+		h.settle()
+		if got := forge.seen(); len(got) != 0 {
+			t.Fatalf("unreadable after %d reads: requests=%v, want none", readable, got)
+		}
 	}
 	failing.after.Store(1 << 30)
-	h.server.requestFeedbackAnswers("alpha", missing)
+	h.accept(feedbackSignalBody("app", commits[1]))
 	h.settle()
-	if h.forge.count() == 0 {
-		t.Fatal("the answers are not asked for again once the state is readable")
+	if len(forge.seen()) < 2 {
+		t.Fatalf("once the state is readable the next signal sends %v", forge.seen())
+	}
+}
+
+// answeredRequest is a request whose answer runs a hook when it is complete:
+// at its flush, or at its status for a route that does not flush.
+type answeredRequest struct {
+	*httptest.ResponseRecorder
+	flushes bool
+	then    func()
+}
+
+func (a *answeredRequest) Flush() {
+	if a.flushes {
+		a.then()
+	}
+}
+
+func (a *answeredRequest) WriteHeader(status int) {
+	a.ResponseRecorder.WriteHeader(status)
+	if !a.flushes {
+		a.then()
+	}
+}
+
+// The background work of a request belongs to the run in which the request was
+// answered. A whole archive and restore right after the answer ends all of it,
+// and the next request starts work again.
+func testArchiveAnswers(t *testing.T) {
+	commit := readsCommit("a1a1a1a1a1a1")
+	send := func(handler http.Handler, path, token, body string, flushes bool, then func()) int {
+		request := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		request.Header.Set("Content-Type", "application/json")
+		if token != "" {
+			request.Header.Set("Authorization", "Bearer "+token)
+		}
+		answer := &answeredRequest{httptest.NewRecorder(), flushes, then}
+		handler.ServeHTTP(answer, request)
+		return answer.Code
+	}
+	none := func() {}
+
+	h := newLinkingHarness(t)
+	forge, state := newArchiveForge(t, h.feedbackHarness, commit)
+	notifier, emails := hookNotifier(h.st)
+	notifier.Open = func(ctx context.Context, id string) (bool, error) { return store.WorkspaceOpen(ctx, state, id) }
+	feedbackImmediate(t, h.environmentHarness, hookOperator(t, h.environmentHarness))
+	h.server.Notifier = notifier
+	for path, body := range map[string]func(int) string{
+		environmentSignalPath: func(i int) string { return feedbackSignalBody("app", readsCommit(fmt.Sprintf("a%da1a1a1a1a1", i))) },
+		environmentReportPath: func(i int) string { return reportBody(lineEntry(fmt.Sprintf("crash-%d", i))) },
+	} {
+		for i, step := range []struct {
+			then  func()
+			works bool
+		}{{state.cycle, false}, {none, true}} {
+			h.advance(feedbackSignalWindow)
+			before, mails := len(forge.seen()), len(emails.emails())
+			if code := send(h.handler, path, h.key.Value, body(i), true, step.then); code != http.StatusAccepted {
+				t.Fatalf("%s: status=%d, want 202", path, code)
+			}
+			h.settle()
+			waitFeedbackNotifications(t, h.server)
+			if requests := forge.seen()[before:]; len(requests) != 0 != step.works {
+				t.Fatalf("%s, request %d: the background work sent %v, want any=%t", path, i, requests, step.works)
+			}
+			if sent := len(emails.emails()) - mails; sent != 0 != (step.works && path == environmentReportPath) {
+				t.Fatalf("%s, request %d: %d emails", path, i, sent)
+			}
+		}
+	}
+
+	replies := newReplyPublicHarness(t, 0, nil)
+	state = newArchiveAtCheck(replies.st)
+	replies.server.Workspaces = state
+	notifier, emails = hookNotifier(replies.st)
+	notifier.Open = func(ctx context.Context, id string) (bool, error) { return store.WorkspaceOpen(ctx, state, id) }
+	feedbackImmediate(t, replies.environmentHarness, hookOperator(t, replies.environmentHarness))
+	replies.server.Notifier = notifier
+	for i, then := range []func(){state.cycle, none} {
+		if code := send(replies.handler, "/v1/reply/messages", "", replyMessageBody(replies.link.Value, store.ReplyMessageProblem, fmt.Sprintf("Reply %d", i)), false, then); code != http.StatusAccepted {
+			t.Fatalf("reply: status=%d, want 202", code)
+		}
+		waitFeedbackNotifications(t, replies.server)
+		if got := len(emails.emails()); got != i {
+			t.Fatalf("after reply %d there are %d emails, want %d", i, got, i)
+		}
+	}
+	// With mail disabled a reply starts nothing, so it reads no state.
+	notifier.MailEnabled = false
+	state.at(1)
+	if code := send(replies.handler, "/v1/reply/messages", "", replyMessageBody(replies.link.Value, store.ReplyMessageProblem, "No work"), false, none); code != http.StatusAccepted {
+		t.Fatalf("reply without mail: status=%d, want 202", code)
+	}
+	if len(state.asked) != 0 {
+		t.Fatal("a request that starts no background work reads the workspace state")
+	}
+}
+
+// The briefing after a join asks the stored state right before each request to
+// the model: after the read of its settings, and again before it tries a failed
+// request again. A person's own request for a briefing is never asked.
+func testArchiveModelRequests(t *testing.T) {
+	for name, c := range map[string]struct {
+		// atSettings and atAnswer change the workspace during the settings read
+		// of the job, and during the first answer, which fails.
+		atSettings, atAnswer func(*archiveAtCheck)
+		requests             int
+		stored               bool
+	}{
+		"live":                                    {nil, nil, 2, true},
+		"archive during the settings read":        {func(state *archiveAtCheck) { state.set(true) }, nil, 0, false},
+		"cycle during the settings read":          {(*archiveAtCheck).cycle, nil, 0, false},
+		"archive during an answer that is failed": {nil, func(state *archiveAtCheck) { state.set(true) }, 1, false},
+		"cycle during an answer that is failed":   {nil, (*archiveAtCheck).cycle, 1, false},
+	} {
+		h := newCrateBriefingHarness(t)
+		state := newArchiveAtCheck(store.NewVolatileBackend())
+		h.server.Workspaces = state
+		var requests atomic.Int32
+		provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if requests.Add(1) == 1 {
+				if c.atAnswer != nil {
+					c.atAnswer(state)
+				}
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"model": "served-model", "output": []any{map[string]any{"type": "message", "content": []any{map[string]any{"type": "output_text", "text": h.reply(t)}}}}, "usage": map[string]any{"input_tokens": 1, "output_tokens": 1}})
+		}))
+		h.install(&inprocess.OpenAI{APIKey: "sk-test", BaseURL: provider.URL, Client: provider.Client(), RetryDelay: time.Nanosecond}, config.TriageRoute{Model: "triage-model"})
+		dispatcher := h.server.WorkOrders.Dispatcher
+		settings := dispatcher.Cfg
+		var reads atomic.Int32
+		dispatcher.ConfigProvider = func(context.Context) (*config.Config, error) {
+			// The join itself reads the settings first.
+			if reads.Add(1) == 2 && c.atSettings != nil {
+				c.atSettings(state)
+			}
+			return settings, nil
+		}
+		crate := h.createCrate(t, h.editor, map[string]any{"name": "Joined"})
+		task := h.task(t, "")
+		if status, raw := h.do(t, h.editor, http.MethodPut, "/v1/tasks/"+task.ID+"/crate", map[string]any{"crate_id": crate.ID}); status != http.StatusOK {
+			t.Fatalf("%s: join status=%d body=%s", name, status, raw)
+		}
+		waitCrateBriefingJobs(t, h.server)
+		_, stored := h.storedBriefingFor(t, crate.ID)
+		if got := int(requests.Load()); got != c.requests || stored != c.stored || reads.Load() < 2 {
+			t.Fatalf("%s: %d requests to the model, stored=%t, %d settings reads, want %d and %t", name, got, stored, reads.Load(), c.requests, c.stored)
+		}
+		if !c.stored {
+			// The person's own request in the same workspace is not refused.
+			requests.Store(1)
+			if status, raw := h.do(t, h.editor, http.MethodPost, crateBriefingPath(crate.ID), nil); status != http.StatusOK {
+				t.Fatalf("%s: a person's request: status=%d body=%s", name, status, raw)
+			}
+		}
+		provider.Close()
 	}
 }
 
