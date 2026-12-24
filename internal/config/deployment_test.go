@@ -847,35 +847,6 @@ func TestDeploymentWithEveryRemovedKeyLoadsAndLogsNames(t *testing.T) {
 	}
 }
 
-type legacyTriageRouteCase struct{ document, model, effort string }
-
-// legacyTriageRouteCases are the legacy triage route spellings with the model
-// and effort each one resolves to.
-func legacyTriageRouteCases() map[string]legacyTriageRouteCase {
-	return map[string]legacyTriageRouteCase{
-		"control plane wins": {
-			document: "execution_settings: {control_plane: {triage: {model: control-model, effort: high}}}\nrouting: {stages: {triage: {model: route-model, model_tier: route-tier, effort: low}}}\n",
-			model:    "control-model", effort: "high",
-		},
-		"route model": {
-			document: "routing: {stages: {triage: {model: route-model, model_tier: route-tier, effort: low}}}\n",
-			model:    "route-model", effort: "low",
-		},
-		"model tier alias": {
-			document: "routing: {stages: {triage: {model_tier: route-tier}}}\n",
-			model:    "route-tier",
-		},
-		"blank control-plane model takes the route": {
-			document: "execution_settings: {control_plane: {triage: {model: \"\", effort: high}}}\nrouting: {stages: {triage: {model: route-model, effort: low}}}\n",
-			model:    "route-model", effort: "high",
-		},
-		"route shared with an agent stage through an anchor": {
-			document: "routing: {stages: {triage: &shared {model: anchored-model, effort: minimal, timeout: 4m}, spec: *shared}}\n",
-			model:    "anchored-model", effort: "minimal",
-		},
-	}
-}
-
 // The legacy triage route keeps its earlier precedence: the control-plane
 // triage settings win, the route's model comes next, and its model_tier
 // alias supplies the model only when the route names none (DEC-132(3)).
@@ -906,6 +877,35 @@ func TestDeploymentLegacyTriageRoutePrecedence(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+type legacyTriageRouteCase struct{ document, model, effort string }
+
+// legacyTriageRouteCases are the legacy triage route spellings with the model
+// and effort each one resolves to.
+func legacyTriageRouteCases() map[string]legacyTriageRouteCase {
+	return map[string]legacyTriageRouteCase{
+		"control plane wins": {
+			document: "execution_settings: {control_plane: {triage: {model: control-model, effort: high}}}\nrouting: {stages: {triage: {model: route-model, model_tier: route-tier, effort: low}}}\n",
+			model:    "control-model", effort: "high",
+		},
+		"route model": {
+			document: "routing: {stages: {triage: {model: route-model, model_tier: route-tier, effort: low}}}\n",
+			model:    "route-model", effort: "low",
+		},
+		"model tier alias": {
+			document: "routing: {stages: {triage: {model_tier: route-tier}}}\n",
+			model:    "route-tier",
+		},
+		"blank control-plane model takes the route": {
+			document: "execution_settings: {control_plane: {triage: {model: \"\", effort: high}}}\nrouting: {stages: {triage: {model: route-model, effort: low}}}\n",
+			model:    "route-model", effort: "high",
+		},
+		"route shared with an agent stage through an anchor": {
+			document: "routing: {stages: {triage: &shared {model: anchored-model, effort: minimal, timeout: 4m}, spec: *shared}}\n",
+			model:    "anchored-model", effort: "minimal",
+		},
 	}
 }
 

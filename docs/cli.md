@@ -158,10 +158,12 @@ Each prompted answer also has a flag:
 | `--default-branch` | Default branch | `main` |
 
 With no answer flag, `conveyor init` prompts for each answer and also accepts
-the eight answers piped line by line on standard input. With at least one
-answer flag, it reads nothing from standard input: each answer comes from its
-flag or, when the flag is absent, from the default above. A flag given with a
-blank value is not replaced by a default. When any answer is empty, init exits
+the eight answers piped line by line on standard input. Input that ends early
+gives each remaining answer its default. `--public-url` is not an answer flag,
+so it leaves the prompts on. With at least one answer flag, it reads nothing
+from standard input: each answer comes from its flag or, when the flag is
+absent, from the default above. A flag given with a blank value is not replaced
+by a default. When any answer is empty, init exits
 nonzero, names every empty answer's flag, and writes nothing. No answer flag
 carries a secret; the database URL, operator token, and LLM key stay in the
 environment variables above. `--workspace-id` names the workspace init creates
