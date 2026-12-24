@@ -1113,3 +1113,48 @@ func (s *Store) SelectArchiveRepairForTest(ctx context.Context) (func(context.Co
 	refs, err := s.archivedDocumentsToRepair(ctx)
 	return func(ctx context.Context) error { return s.repairArchivedDocuments(ctx, refs) }, err
 }
+
+// HoldDocumentRowForTest locks one document's row in a transaction of its own.
+// waiting reads from the server that a locking read of the document's table
+// waits for this transaction, so no timing decides that the wait happened.
+func (s *Store) HoldDocumentRowForTest(t *testing.T, ctx context.Context, tier, documentID string) (waiting func(done <-chan error), release func()) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	t.Cleanup(cancel)
+	ws, _ := store.WorkspaceFromContext(ctx)
+	table := map[string]string{core.DecisionSweepTierRequirement: "requirements", core.DecisionSweepTierSystemDesign: "system_designs"}[tier]
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release = sync.OnceFunc(func() { _ = tx.Rollback() })
+	t.Cleanup(release)
+	var held string
+	if err = tx.QueryRowContext(ctx, `SELECT id FROM `+table+` WHERE workspace_id=? AND id=? FOR UPDATE`, ws, documentID).Scan(&held); err != nil {
+		t.Fatal(err)
+	}
+	var holder int64
+	if err = tx.QueryRowContext(ctx, `SELECT CONNECTION_ID()`).Scan(&holder); err != nil {
+		t.Fatal(err)
+	}
+	waiting = func(done <-chan error) {
+		t.Helper()
+		for {
+			select {
+			case err := <-done:
+				t.Fatalf("the call returned (%v) without waiting for the held row", err)
+			case <-ctx.Done():
+				t.Fatalf("no statement waited for the held row: %v", ctx.Err())
+			default:
+			}
+			var blocked bool
+			if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*)>0 FROM information_schema.MV_BLOCKED_QUERIES WHERE BLOCKING_ID=? AND QUERY_TEXT LIKE ?`, holder, "%FROM "+table+" WHERE%FOR UPDATE%").Scan(&blocked); err != nil {
+				t.Fatalf("read the waiting statements: %v", err)
+			}
+			if blocked {
+				return
+			}
+		}
+	}
+	return waiting, release
+}

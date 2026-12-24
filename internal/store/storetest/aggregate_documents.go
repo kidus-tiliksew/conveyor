@@ -1268,6 +1268,11 @@ func runRepairArchives(t *testing.T, x Fixture) {
 		})
 	})
 
+	// The in-memory store has no lock that another transaction can hold.
+	if x.Backend.IsDurable() {
+		t.Run("held document row", func(t *testing.T) { runRepairBehindHeldRow(t, x) })
+	}
+
 	for _, tier := range []string{archiveReq, archiveDesign} {
 		t.Run("order against a restore of one "+tier, func(t *testing.T) {
 			w := world(t, "repair-restore")
@@ -1330,6 +1335,64 @@ func runRepairArchives(t *testing.T, x Fixture) {
 					t.Fatalf("round %d: flag=%+v events=%v, want an open flag and %v", round, entry, kinds, want)
 				}
 			}
+		})
+	}
+}
+
+// archiveLockStore is what a durable store's test binary adds for the held row
+// case.
+type archiveLockStore interface {
+	// HoldDocumentRowForTest locks one document's row in a transaction of its
+	// own. waiting returns once the database reports that a statement which
+	// locks a row of that document's table waits for this transaction, and
+	// fails when done yields first. release ends the transaction.
+	HoldDocumentRowForTest(t *testing.T, ctx context.Context, tier, documentID string) (waiting func(done <-chan error), release func())
+}
+
+// heldRepairLimit is the deadline of the repair that meets a held row. The
+// database must report the wait before it passes.
+const heldRepairLimit = 3 * time.Second
+
+// runRepairBehindHeldRow proves that the start-up repair stops at its deadline
+// when another transaction holds a document's row, that the interrupted repair
+// writes nothing, and that the next one does the whole work.
+func runRepairBehindHeldRow(t *testing.T, x Fixture) {
+	locks, ok := x.Backend.(archiveLockStore)
+	if !ok {
+		t.Fatal("a durable store's test binary must provide HoldDocumentRowForTest")
+	}
+	for _, tier := range []string{archiveReq, archiveDesign} {
+		t.Run(tier, func(t *testing.T) {
+			w := newArchiveWorld(t, x.Backend, x.Context, "repair-held")
+			// The repair locks the requirement first, so behind a held design
+			// it already holds another document when its time ends.
+			requirement, design := w.legacy(t, x, archiveReq, "held-r"), w.legacy(t, x, archiveDesign, "held-d")
+			held := requirement.doc
+			if tier == archiveDesign {
+				held = design.doc
+			}
+			waiting, release := locks.HoldDocumentRowForTest(t, w.as("setup"), held.tier, held.id)
+			w.quiet(t, "repair behind the held row", func() {
+				ctx, cancel := context.WithTimeout(w.startup(), heldRepairLimit)
+				defer cancel()
+				done := make(chan error, 1)
+				go func() { done <- w.st.CloseArchivedSystemDesignDrift(ctx) }()
+				waiting(done)
+				if err := <-done; !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("repair behind the held row error=%v, want %v", err, context.DeadlineExceeded)
+				}
+				// A server can keep the interrupted session in the row's queue
+				// after its caller has gone. The release lets that session go
+				// on, so the read after it shows that it commits nothing.
+				release()
+			})
+			w.step(t, "repair after the release", func() {
+				ctx, cancel := context.WithTimeout(w.startup(), time.Minute)
+				defer cancel()
+				requireOK(t, w.st.CloseArchivedSystemDesignDrift(ctx))
+			}, append(requirement.rows(), design.rows()...), func(after archiveRecord) []archiveEvent {
+				return append(requirement.repaired(t, w, after), design.repaired(t, w, after)...)
+			})
 		})
 	}
 }
