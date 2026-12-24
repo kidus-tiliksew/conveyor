@@ -42,9 +42,17 @@ const (
 	oauthTestVerifier = "verifier-0123456789-abcdefghijklmnopqrstuvwxyz-ABCDEFGH"
 )
 
+// oauthGrantCall is one call that can write a grant event, with the actor its
+// context carried.
+type oauthGrantCall struct {
+	method string
+	actor  store.Actor
+}
+
 // recordingOAuthStore wraps the real store. It counts calls, keeps issued
-// records for lifetime checks, and can mark a dynamic client expired the way
-// the store answers an unused client past its deadline (ErrNotFound).
+// records for lifetime checks and the actor of every grant call, and can mark
+// a dynamic client expired the way the store answers an unused client past its
+// deadline (ErrNotFound).
 type recordingOAuthStore struct {
 	store.OAuthStore
 	mu             sync.Mutex
@@ -52,6 +60,7 @@ type recordingOAuthStore struct {
 	cleanups       int
 	issued         []core.OAuthAuthorizationCode
 	exchanged      []core.IssuedOAuthTokenPair
+	grantCalls     []oauthGrantCall
 	expiredClients map[string]bool
 	verifyErr      error
 	listErr        error
@@ -99,6 +108,7 @@ func (r *recordingOAuthStore) IssueOAuthAuthorizationCode(ctx context.Context, r
 }
 
 func (r *recordingOAuthStore) ExchangeOAuthAuthorizationCode(ctx context.Context, exchange store.OAuthCodeExchange) (core.IssuedOAuthTokenPair, error) {
+	r.noteGrantCall(ctx, "exchange")
 	pair, err := r.OAuthStore.ExchangeOAuthAuthorizationCode(ctx, exchange)
 	if err == nil {
 		r.mu.Lock()
@@ -106,6 +116,33 @@ func (r *recordingOAuthStore) ExchangeOAuthAuthorizationCode(ctx context.Context
 		r.mu.Unlock()
 	}
 	return pair, err
+}
+
+func (r *recordingOAuthStore) RefreshOAuthTokens(ctx context.Context, exchange store.OAuthRefreshExchange) (core.IssuedOAuthTokenPair, error) {
+	r.noteGrantCall(ctx, "refresh")
+	return r.OAuthStore.RefreshOAuthTokens(ctx, exchange)
+}
+
+func (r *recordingOAuthStore) RevokeOAuthToken(ctx context.Context, clientID, token string) error {
+	r.noteGrantCall(ctx, "revoke")
+	return r.OAuthStore.RevokeOAuthToken(ctx, clientID, token)
+}
+
+func (r *recordingOAuthStore) noteGrantCall(ctx context.Context, method string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.grantCalls = append(r.grantCalls, oauthGrantCall{method: method, actor: store.ActorFromContext(ctx)})
+}
+
+// lastExchangedGrant returns the grant of the latest successful exchange.
+func (r *recordingOAuthStore) lastExchangedGrant(t *testing.T) string {
+	t.Helper()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.exchanged) == 0 {
+		t.Fatal("no exchange succeeded")
+	}
+	return r.exchanged[len(r.exchanged)-1].GrantID
 }
 
 func (r *recordingOAuthStore) VerifyOAuthAccessToken(ctx context.Context, value string) (core.AuthenticatedCredential, error) {
@@ -1764,6 +1801,137 @@ func TestOAuthRevocationEndpointIsIdempotentAndRevokesTheGrant(t *testing.T) {
 				t.Fatalf("repeat revocation status=%d", again.Code)
 			}
 		})
+	}
+}
+
+// TestOAuthRouteGrantAuditOrigin drives the open token and revocation routes
+// and proves that each grant event names the person who approved the tool. The
+// routes know no person, so they must hand the store no actor at all: an actor
+// of their own would be the service.
+func TestOAuthRouteGrantAuditOrigin(t *testing.T) {
+	h := newOAuthHarness(t)
+	ledger := func() []core.Event {
+		t.Helper()
+		events, err := h.st.ListEvents(t.Context(), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return events
+	}
+	recorded := 0
+	// step runs one request and requires its exact effect on the whole
+	// deployment ledger: no event for an empty kind, or one event that names
+	// the member and the grant of the latest exchange.
+	step := func(what, kind string, request func()) {
+		t.Helper()
+		before := ledger()
+		request()
+		after := ledger()
+		want := 0
+		if kind != "" {
+			want = 1
+		}
+		if len(after)-len(before) != want {
+			t.Fatalf("%s appended %d events, want %d", what, len(after)-len(before), want)
+		}
+		known := map[int64]bool{}
+		for _, event := range before {
+			known[event.ID] = true
+		}
+		for _, event := range after {
+			if known[event.ID] {
+				continue
+			}
+			recorded++
+			var payload struct {
+				GrantID string `json:"grant_id"`
+			}
+			if err := json.Unmarshal(event.Payload, &payload); err != nil {
+				t.Fatal(err)
+			}
+			if event.ActorID == "oauth" {
+				t.Fatalf("%s event names the service, want the person who approved the tool", what)
+			}
+			if event.Kind != kind || payload.GrantID != h.oauth.lastExchangedGrant(t) || event.ActorID != store.UserActorID(h.member.ID) || event.ActorRole != core.ActorUser {
+				t.Fatalf("%s event=%+v, want %s of grant %s by the member %s", what, event, kind, h.oauth.lastExchangedGrant(t), h.member.ID)
+			}
+		}
+	}
+	requireGrant := func(what string, pair oauthTokenResponse, live bool) {
+		t.Helper()
+		grants, err := h.st.ListOwnOAuthGrants(t.Context(), h.member.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		listed := slices.ContainsFunc(grants, func(grant core.OAuthGrant) bool { return grant.ID == h.oauth.lastExchangedGrant(t) })
+		status := http.StatusUnauthorized
+		if live {
+			status = http.StatusOK
+		}
+		if result := h.mcp(pair.AccessToken, getStagePreferencesTool, map[string]any{"workspace_id": "alpha"}); listed != live || result.status != status {
+			t.Fatalf("%s: listed=%t access status=%d, want live=%t", what, listed, result.status, live)
+		}
+	}
+	exchange := func(state string) (string, oauthTokenResponse) {
+		t.Helper()
+		clientID := h.register(oauthTestRedirect)
+		code := h.approve(h.memberSession, clientID, oauthTestRedirect, state).Query().Get("code")
+		var pair oauthTokenResponse
+		step("code exchange", store.OAuthEventGrantCreated, func() {
+			pair = decodeTokenPair(t, h.token(codeExchangeForm(code, clientID, oauthTestRedirect)))
+		})
+		return clientID, pair
+	}
+
+	clientID, first := exchange("reuse")
+	var second oauthTokenResponse
+	step("ordinary refresh", "", func() { second = decodeTokenPair(t, h.token(refreshForm(first.RefreshToken, clientID))) })
+	requireGrant("before the reuse", second, true)
+	step("refresh token reuse", store.OAuthEventRefreshReuseDetected, func() {
+		body := expectOAuthError(t, h.token(refreshForm(first.RefreshToken, clientID)), http.StatusBadRequest, "invalid_grant")
+		if !strings.Contains(fmt.Sprint(body["error_description"]), "sign in again") {
+			t.Fatalf("reuse description=%v", body["error_description"])
+		}
+	})
+	requireGrant("after the reuse", second, false)
+
+	clientID, pair := exchange("revocation")
+	revoke := func(what, kind, token, client string) {
+		t.Helper()
+		step(what, kind, func() {
+			form := url.Values{"token": {token}, "client_id": {client}}
+			response := h.do(oauthRequest{method: http.MethodPost, path: "/oauth/revoke", body: form.Encode(), contentType: "application/x-www-form-urlencoded"})
+			if response.Code != http.StatusOK || response.Body.Len() != 0 {
+				t.Fatalf("%s status=%d body=%q, want an empty 200", what, response.Code, response.Body.String())
+			}
+		})
+	}
+	revoke("revocation of an unknown token", "", "cv_oat_unknown_value", clientID)
+	revoke("revocation for another client", "", pair.AccessToken, "ocl_other")
+	requireGrant("before the revocation", pair, true)
+	revoke("revocation", store.OAuthEventGrantRevoked, pair.AccessToken, clientID)
+	requireGrant("after the revocation", pair, false)
+	revoke("repeated revocation", "", pair.AccessToken, clientID)
+	if recorded != 4 {
+		t.Fatalf("the routes recorded %d events, want 4", recorded)
+	}
+
+	calls := func() []oauthGrantCall {
+		h.oauth.mu.Lock()
+		defer h.oauth.mu.Unlock()
+		return slices.Clone(h.oauth.grantCalls)
+	}
+	want := []oauthGrantCall{{method: "exchange"}, {method: "refresh"}, {method: "refresh"}, {method: "exchange"}, {method: "revoke"}, {method: "revoke"}, {method: "revoke"}, {method: "revoke"}}
+	if got := calls(); !slices.Equal(got, want) {
+		t.Fatalf("grant calls=%+v, want each route call with no actor: %+v", got, want)
+	}
+	// A direct call with an actor shows that the recorder would have seen one.
+	service := store.SystemActor("oauth")
+	if err := h.oauth.RevokeOAuthToken(store.WithActor(t.Context(), service), clientID, "cv_oat_unknown_value"); err != nil {
+		t.Fatal(err)
+	}
+	if got := calls(); len(got) != len(want)+1 || got[len(want)] != (oauthGrantCall{method: "revoke", actor: service}) {
+		t.Fatalf("the recorder missed the actor of a direct call: %+v", got)
 	}
 }
 
