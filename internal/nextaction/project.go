@@ -294,7 +294,7 @@ func agentQuestionBuild(in Input) built {
 // row its current orders state (feature-operator-next-action NA-3 row 10;
 // task 261030-54fbd3).
 func verificationDisposition(in Input) bool {
-	if !in.Markers.VerificationDisposition && in.Markers.VerificationHoldDeadline == nil {
+	if !in.Markers.VerificationDisposition {
 		return false
 	}
 	return dispositionOrder(in.Orders) != nil
@@ -307,7 +307,7 @@ func verificationDisposition(in Input) bool {
 // (component-next-action invariant 15).
 func dispositionBuild(in Input) built {
 	order := dispositionOrder(in.Orders)
-	row := built{actor: ActorOperator, kind: KindVerificationDisposition, judgment: true, deadline: in.Markers.VerificationHoldDeadline, order: order}
+	row := built{actor: ActorOperator, kind: KindVerificationDisposition, judgment: true, order: order}
 	if order != nil && AtVerificationCheckpoint(*order) {
 		row.checkpoint = order.Checkpoint.DecisionRequest
 	}
