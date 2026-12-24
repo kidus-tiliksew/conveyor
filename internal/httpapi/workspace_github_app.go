@@ -1,12 +1,14 @@
 package httpapi
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"github.com/go-chi/chi/v5/middleware"
+	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -199,12 +201,12 @@ func (s *Server) workspaceGitHubAppSetup(w http.ResponseWriter, r *http.Request)
 		appHTTPError(w, http.StatusBadRequest, "invalid_installation_state")
 		return
 	}
-	installation, err := s.appClient().Installation(r.Context(), workspace, github.AppCredentials{AppID: app.AppID, PrivateKey: app.PrivateKey}, id)
+	owner, err := s.verifyInstallation(r.Context(), workspace, app, id)
 	if err != nil {
 		appHTTPError(w, http.StatusUnprocessableEntity, "installation_verification_failed")
 		return
 	}
-	if _, err = s.WorkspaceGitHubApps.RecordWorkspaceGitHubAppInstallation(r.Context(), workspace, app.AppID, id, installation.Account.Login); err != nil {
+	if _, err = s.WorkspaceGitHubApps.RecordWorkspaceGitHubAppInstallation(r.Context(), workspace, app.AppID, id, owner); err != nil {
 		appHTTPError(w, http.StatusConflict, "github_app_changed")
 		return
 	}
@@ -212,6 +214,34 @@ func (s *Server) workspaceGitHubAppSetup(w http.ResponseWriter, r *http.Request)
 	// The return lands on the workspace's own Settings address
 	// (req-workspace-addresses AC-1.10).
 	http.Redirect(w, r, strings.TrimRight(s.InvitationDelivery.PublicURL, "/")+"/w/"+url.PathEscape(workspace)+"/settings", http.StatusFound)
+}
+
+// verifyInstallation proves that the App can act for the installation the
+// browser named: GitHub mints a token only for an installation of this App
+// that is not suspended. It returns the owner of the installation's
+// repositories, read with that token, or an empty owner when the installation
+// covers none. The token comes from a client of its own that ends with the
+// request, so a refused or abandoned setup never puts the candidate's token
+// where ordinary requests of the recorded installation would find it.
+func (s *Server) verifyInstallation(ctx context.Context, workspace string, app core.WorkspaceGitHubAppCredential, installationID int64) (string, error) {
+	shared := s.appClient()
+	client := &github.AppClient{Runner: shared.Runner, HTTP: shared.HTTP, BaseURL: shared.BaseURL, Now: shared.Now}
+	app.InstallationID = installationID
+	token, err := client.Token(ctx, workspace, app)
+	if err != nil {
+		return "", err
+	}
+	repositories, err := client.Repositories(ctx, workspace, token)
+	if err != nil {
+		return "", err
+	}
+	// The first name in order makes the answer the same on every setup.
+	for _, name := range slices.Sorted(maps.Keys(repositories)) {
+		if owner, repo, ok := strings.Cut(name, "/"); ok && owner != "" && repo != "" && !strings.Contains(repo, "/") {
+			return owner, nil
+		}
+	}
+	return "", nil
 }
 func (s *Server) getWorkspaceGitHubApp(w http.ResponseWriter, r *http.Request) {
 	workspace, _ := store.WorkspaceFromContext(r.Context())
@@ -232,17 +262,23 @@ func (s *Server) getWorkspaceGitHubApp(w http.ResponseWriter, r *http.Request) {
 	covered := map[string]bool{}
 	deploymentReports := ""
 	if status.Connected && status.InstallationID > 0 {
-		token, err := s.appClient().WorkspaceToken(r.Context(), s.WorkspaceGitHubApps, workspace)
+		// One credential read supplies the token, the account name and the
+		// events, so the answer never mixes two installations.
+		app, err := s.WorkspaceGitHubApps.GetWorkspaceGitHubAppForUse(r.Context(), workspace)
+		if err != nil {
+			writeGitHubAppStatusFailure(w, workspace, github.AppPermission(workspace))
+			return
+		}
+		status = app.WorkspaceGitHubAppStatus
+		token, permissions, err := s.appClient().TokenWithPermissions(r.Context(), workspace, app)
 		if err == nil {
 			covered, err = s.appClient().Repositories(r.Context(), workspace, token)
-		}
-		if err == nil {
-			deploymentReports, err = s.gitHubDeploymentReports(r, workspace)
 		}
 		if err != nil {
 			writeGitHubAppStatusFailure(w, workspace, err)
 			return
 		}
+		deploymentReports = gitHubDeploymentReports(permissions, status.InstallationEvents)
 	}
 	if s.ConfigProvider != nil {
 		cfg, err := s.ConfigProvider(r.Context())
@@ -282,42 +318,37 @@ func (s *Server) getWorkspaceGitHubApp(w http.ResponseWriter, r *http.Request) {
 }
 
 // deployment_reports values: on, or which of deployments read access and the
-// deployment_status event the installation lacks
-// (feature-production-feedback-live FB-4; component-production-feedback
-// invariant 12; DEC-149(5)).
+// deployment_status event the installation lacks. event_unknown says that the
+// access is there and that GitHub has not stated the installation's events yet.
 const (
 	deploymentReportsOn                        = "on"
 	deploymentReportsMissingPermission         = "missing_permission"
 	deploymentReportsMissingEvent              = "missing_event"
+	deploymentReportsEventUnknown              = "event_unknown"
 	deploymentReportsMissingPermissionAndEvent = "missing_permission_and_event"
 )
 
-// gitHubDeploymentReports reads the verified installation and states whether
-// it grants read access to deployments and subscribes deployment_status.
-// Write access to deployments also admits reads. A missing grant or event is
-// status data, not a failure. A failed read keeps the status read's failure
-// answer.
-func (s *Server) gitHubDeploymentReports(r *http.Request, workspace string) (string, error) {
-	app, err := s.WorkspaceGitHubApps.GetWorkspaceGitHubAppForUse(r.Context(), workspace)
-	if err != nil {
-		return "", github.AppPermission(workspace)
-	}
-	installation, err := s.appClient().Installation(r.Context(), workspace, github.AppCredentials{AppID: app.AppID, PrivateKey: app.PrivateKey}, app.InstallationID)
-	if err != nil {
-		return "", err
-	}
-	access := installation.Permissions["deployments"]
+// gitHubDeploymentReports states whether the installation grants read access to
+// deployments and sends deployment_status. The permissions are the ones GitHub
+// granted the installation token, and the events are the ones a signed
+// installation message stated. Write access to deployments also admits reads.
+// Nil events are unknown: they never count as sent, and they never count as
+// missing.
+func gitHubDeploymentReports(permissions map[string]string, events []string) string {
+	access := permissions["deployments"]
 	permission := access == "read" || access == "write"
-	event := slices.Contains(installation.Events, "deployment_status")
+	event := slices.Contains(events, "deployment_status")
 	switch {
 	case permission && event:
-		return deploymentReportsOn, nil
-	case event:
-		return deploymentReportsMissingPermission, nil
+		return deploymentReportsOn
+	case permission && events == nil:
+		return deploymentReportsEventUnknown
 	case permission:
-		return deploymentReportsMissingEvent, nil
+		return deploymentReportsMissingEvent
+	case event || events == nil:
+		return deploymentReportsMissingPermission
 	}
-	return deploymentReportsMissingPermissionAndEvent, nil
+	return deploymentReportsMissingPermissionAndEvent
 }
 
 // writeGitHubAppStatusFailure answers a failed installation token or

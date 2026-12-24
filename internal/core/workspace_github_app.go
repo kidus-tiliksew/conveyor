@@ -14,6 +14,28 @@ type WorkspaceGitHubAppStatus struct {
 	ConnectedBy            string     `json:"connected_by"`
 	ConnectedAt            time.Time  `json:"connected_at"`
 	InstallationRecordedAt *time.Time `json:"installation_recorded_at,omitempty"`
+	// InstallationEvents are the webhook events the installation sends, taken
+	// from GitHub's signed installation messages. Nil means that no message has
+	// stated them yet, and an empty list means that a message stated none. It
+	// stays out of JSON because only the deployment report status uses it.
+	InstallationEvents []string `json:"-"`
+}
+
+// GitHubInstallationFacts are the values one signed installation message
+// supplies, with the App connection it was checked against. The connection
+// fields stop a message that was verified for an earlier App from writing to
+// the App that replaced it.
+type GitHubInstallationFacts struct {
+	AppID       int64
+	ConnectedAt time.Time
+	// BeforeSetup is true when the App had no recorded installation at the time
+	// the message was checked. Only such a message can be held for setup.
+	BeforeSetup    bool
+	InstallationID int64
+	// Account is empty when the message names no account login.
+	Account string
+	// Events is nil when the message does not state the events.
+	Events []string
 }
 
 // WorkspaceGitHubAppCredential crosses only the immediate in-process use boundary.

@@ -338,11 +338,6 @@ func newLimitFixture(t *testing.T, conflictFix bool, privateKey string) *limitFi
 					return nil, err
 				}
 				return json.Marshal(map[string]any{"token": limitToken, "expires_at": time.Now().Add(30 * time.Minute)})
-			case strings.HasPrefix(endpoint, "/app/installations/"):
-				if err := f.call("installation"); err != nil {
-					return nil, err
-				}
-				return []byte(`{"id":12,"app_id":41,"account":{"login":"acme"}}`), nil
 			default:
 				f.tokens = append(f.tokens, token)
 				if err := f.call("repositories"); err != nil {
@@ -486,7 +481,7 @@ func TestSubmissionLimit(t *testing.T) {
 	noBody := func(s *Service) { s.ReconcileSubmissionPR = nil }
 	head := strings.Repeat("a", 40)
 	// access marks a call that first gets the workspace's GitHub access: the
-	// installation, the token and the repository list. Leaving its hook out
+	// token and the repository list. Leaving its hook out
 	// makes the service read that access.
 	rows := []struct {
 		name      string
@@ -536,7 +531,7 @@ func TestSubmissionLimit(t *testing.T) {
 	for _, row := range rows {
 		stages := []string{""}
 		if row.access != nil {
-			stages = []string{"installation", "token", "repositories"}
+			stages = []string{"token", "repositories"}
 		}
 		for i, stage := range stages {
 			name, calls := row.name, slices.Clone(row.calls)
@@ -697,7 +692,7 @@ func TestSubmissionLimit(t *testing.T) {
 	// Each access reads the repository list again.
 	original := http.DefaultTransport
 	t.Cleanup(func() { http.DefaultTransport = original })
-	requests := []string{"installation", "token", "repositories 1", "repositories 1 page 2", "pull request", "repositories 2", "changed files", "repositories 3", "diff", "repositories 4", "body"}
+	requests := []string{"token", "repositories 1", "repositories 1 page 2", "pull request", "repositories 2", "changed files", "repositories 3", "diff", "repositories 4", "body"}
 	for i := range len(requests) + 1 {
 		limited := append(slices.Clone(requests), "none")[i]
 		t.Run("REST/"+limited, func(t *testing.T) {
@@ -710,8 +705,6 @@ func TestSubmissionLimit(t *testing.T) {
 			http.DefaultTransport = appTestTransport(func(r *http.Request) (*http.Response, error) {
 				name, body, header := "", "", http.Header{}
 				switch path := r.URL.Path; {
-				case path == "/app/installations/12":
-					name, body = "installation", `{"id":12,"app_id":41,"account":{"login":"acme"}}`
 				case path == "/app/installations/12/access_tokens":
 					name, body = "token", fmt.Sprintf(`{"token":%q,"expires_at":%q}`, limitToken, time.Now().Add(30*time.Minute).Format(time.RFC3339))
 				case path == "/installation/repositories" && r.URL.Query().Get("page") == "2":
@@ -734,7 +727,7 @@ func TestSubmissionLimit(t *testing.T) {
 				default:
 					t.Errorf("unexpected GitHub request %s %s", r.Method, r.URL)
 				}
-				if len(seen) > 1 && r.Header.Get("Authorization") != "Bearer "+limitToken {
+				if len(seen) > 0 && r.Header.Get("Authorization") != "Bearer "+limitToken {
 					t.Errorf("%s did not use the workspace token", name)
 				}
 				seen = append(seen, name)

@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -64,6 +65,7 @@ type AppRunner = func(context.Context, ...string) ([]byte, error)
 type cachedAppToken struct {
 	fingerprint [32]byte
 	token       string
+	permissions map[string]string
 	expires     time.Time
 }
 
@@ -146,69 +148,46 @@ func appFailureMessage(category ForgeErrorCategory) string {
 	return "GitHub App request failed"
 }
 
-type AppInstallation struct {
-	ID      int64 `json:"id"`
-	AppID   int64 `json:"app_id"`
-	Account struct {
-		Login string `json:"login"`
-	} `json:"account"`
-	SuspendedAt *time.Time `json:"suspended_at"`
-	// Permissions and Events are what the installation grants and
-	// subscribes, as GitHub reports them for the verified installation. The
-	// App status read takes deployment report access from them
-	// (feature-production-feedback-live FB-4; DEC-149(5)).
-	Permissions map[string]string `json:"permissions"`
-	Events      []string          `json:"events"`
+// Token returns the workspace installation's token, minting one when the cache
+// holds none that is still usable.
+func (c *AppClient) Token(ctx context.Context, workspace string, app core.WorkspaceGitHubAppCredential) (string, error) {
+	token, _, err := c.TokenWithPermissions(ctx, workspace, app)
+	return token, err
 }
 
-func (c *AppClient) Installation(ctx context.Context, workspace string, app AppCredentials, id int64) (AppInstallation, error) {
-	var installation AppInstallation
-	jwt, err := app.JWT(c.now())
-	if err != nil || id <= 0 {
-		return installation, AppPermission(workspace)
-	}
-	raw, err := c.runner(jwt, workspace)(ctx, "api", fmt.Sprintf("/app/installations/%d", id))
-	if err != nil {
-		return installation, appOperationError(workspace, err)
-	}
-	if json.Unmarshal(raw, &installation) != nil {
-		return installation, forgeResponseError("invalid GitHub App installation response")
-	}
-	if installation.ID != id || installation.AppID != app.AppID || installation.SuspendedAt != nil || installation.Account.Login == "" {
-		return installation, AppPermission(workspace)
-	}
-	return installation, nil
-}
-func (c *AppClient) Token(ctx context.Context, workspace string, app core.WorkspaceGitHubAppCredential) (string, error) {
+// TokenWithPermissions returns the installation token together with the
+// permissions GitHub granted it. The mint is the only request that carries the
+// App's signed identity: GitHub itself refuses a token for a suspended, deleted
+// or foreign installation, so nothing reads the installation first. The
+// permissions come from the same cached answer as the token, and the caller
+// owns the returned map.
+func (c *AppClient) TokenWithPermissions(ctx context.Context, workspace string, app core.WorkspaceGitHubAppCredential) (string, map[string]string, error) {
 	if workspace == "" || !app.Connected || app.WorkspaceID != workspace || app.InstallationID <= 0 {
-		return "", AppPermission(workspace)
+		return "", nil, AppPermission(workspace)
 	}
 	fingerprint := sha256.Sum256([]byte(fmt.Sprintf("%d:%d:%s:%s", app.AppID, app.InstallationID, app.ConnectedAt.Format(time.RFC3339Nano), app.PrivateKey)))
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := c.now()
 	if entry, ok := c.cache[workspace]; ok && entry.fingerprint == fingerprint && now.Before(entry.expires.Add(-5*time.Minute)) {
-		return entry.token, nil
+		return entry.token, maps.Clone(entry.permissions), nil
 	}
 	delete(c.cache, workspace)
-	credentials := AppCredentials{app.AppID, app.PrivateKey}
-	if _, err := c.Installation(ctx, workspace, credentials, app.InstallationID); err != nil {
-		return "", err
-	}
-	jwt, err := credentials.JWT(now)
+	jwt, err := AppCredentials{app.AppID, app.PrivateKey}.JWT(now)
 	if err != nil {
-		return "", AppPermission(workspace)
+		return "", nil, AppPermission(workspace)
 	}
 	raw, err := c.runner(jwt, workspace)(ctx, "api", fmt.Sprintf("/app/installations/%d/access_tokens", app.InstallationID), "--method", "POST")
 	if err != nil {
-		return "", appOperationError(workspace, err)
+		return "", nil, appOperationError(workspace, err)
 	}
 	var result struct {
-		Token     string    `json:"token"`
-		ExpiresAt time.Time `json:"expires_at"`
+		Token       string            `json:"token"`
+		ExpiresAt   time.Time         `json:"expires_at"`
+		Permissions map[string]string `json:"permissions"`
 	}
 	if json.Unmarshal(raw, &result) != nil {
-		return "", forgeResponseError("invalid GitHub App token response")
+		return "", nil, forgeResponseError("invalid GitHub App token response")
 	}
 	// Bound expiry from receipt: network time before GitHub mints a token
 	// must not make a legitimate one-hour token appear too long-lived.
@@ -216,13 +195,13 @@ func (c *AppClient) Token(ctx context.Context, workspace string, app core.Worksp
 	// Register even malformed candidate tokens before returning any diagnostic.
 	redact.RegisterSecret(result.Token, result.ExpiresAt)
 	if result.Token == "" || !result.ExpiresAt.After(now.Add(5*time.Minute)) || result.ExpiresAt.After(now.Add(time.Hour)) {
-		return "", forgeResponseError("invalid GitHub App token expiry")
+		return "", nil, forgeResponseError("invalid GitHub App token expiry")
 	}
 	if c.cache == nil {
 		c.cache = map[string]cachedAppToken{}
 	}
-	c.cache[workspace] = cachedAppToken{fingerprint, result.Token, result.ExpiresAt}
-	return result.Token, nil
+	c.cache[workspace] = cachedAppToken{fingerprint, result.Token, result.Permissions, result.ExpiresAt}
+	return result.Token, maps.Clone(result.Permissions), nil
 }
 func (c *AppClient) Invalidate(workspace string) {
 	c.mu.Lock()
