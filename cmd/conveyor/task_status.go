@@ -9,13 +9,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kidus-tiliksew/conveyor/internal/nextaction"
 	"github.com/spf13/cobra"
 )
 
 // conveyor task status prints the server's next-action projection for one
-// task (req-operator-next-action REQ-5, AC-5.1, AC-1.4, AC-1.8; DEC-61). The
-// CLI decodes the wire shape with local structs that copy the JSON tags of
-// internal/nextaction and never derives an action, label, or choice itself.
+// task. The CLI decodes the wire shape with local structs that copy the JSON
+// tags of internal/nextaction. It never derives an action, label, or choice
+// itself, so it cannot disagree with the server about what a task offers.
 
 type nextActionBlocker struct {
 	TaskID string `json:"task_id"`
@@ -311,79 +312,15 @@ func writeTaskStatus(w io.Writer, taskID string, action nextActionView) error {
 	return err
 }
 
-// choiceCommand maps one offered choice to its CLI equivalent, keyed on the
-// choice id plus its rendered route. It reports false when no command exists.
+// choiceCommand gives the shared mapping the fields it reads from the decoded
+// statement, so this output and a recovery refusal print the same command. It
+// reports false when no command exists.
 func choiceCommand(taskID string, action nextActionView, choice nextActionChoice) (string, bool) {
-	onTask := strings.HasPrefix(choice.Path, "/v1/tasks/")
-	onOrder := strings.HasPrefix(choice.Path, "/v1/work-orders/")
-	switch {
-	// Gate acts record through POST /v1/tasks/{id}/review; no launcher command
-	// exists (DEC-97(1)).
-	case onTask && strings.HasSuffix(choice.Path, "/review") && choice.ID == "approve":
-		return "conveyor task approve " + taskID, true
-	case onTask && strings.HasSuffix(choice.Path, "/review") && choice.ID == "redirect":
-		return "conveyor task redirect " + taskID + " --reason changes-requested -m <direction>", true
-	case onTask && strings.HasSuffix(choice.Path, "/review") && choice.ID == "approve_revision":
-		return "conveyor task plan-revision approve " + taskID, true
-	case onTask && strings.HasSuffix(choice.Path, "/review") && choice.ID == "decline":
-		return "conveyor task plan-revision decline " + taskID + " -m <direction>", true
-	case onTask && strings.HasSuffix(choice.Path, "/review") && choice.ID == "reject" && action.Details.GateKind == "plan_revision":
-		return "conveyor task plan-revision reject " + taskID, true
-	case onTask && choice.ID == "merge":
-		return "conveyor task merge " + taskID, true
-	case onTask && choice.ID == "request_changes":
-		return "conveyor task request-changes " + taskID, true
-	case onTask && choice.ID == "start_over":
-		return "conveyor task restart " + taskID, true
-	case onTask && choice.ID == "close":
-		return "conveyor task close " + taskID, true
-	case onTask && strings.HasSuffix(choice.Path, "/adjudicate-findings") && choice.ID == "adjudicate_findings":
-		return "conveyor task adjudicate " + taskID + ` --finding <id> --resolution <upheld|overruled|wont_fix> --rationale "<rationale>"`, true
-	case onTask && choice.ID == "remove_dependency":
-		dependency := pathSegmentAfter(choice.Path, "dependencies")
-		if dependency == "" {
-			return "", false
-		}
-		return "conveyor task unlink " + taskID + " " + dependency, true
-	case onOrder && choice.ID == "recover":
-		if order := pathSegmentAfter(choice.Path, "work-orders"); order != "" {
-			return "conveyor order recover " + order, true
-		}
-	case onOrder && choice.ID == "answer":
-		// A choice that suggests a direction prints it shell-quoted, so the
-		// command recovers with the confirmed versions as stated
-		// (feature-operator-next-action NA-4, NA-8).
-		if order := pathSegmentAfter(choice.Path, "work-orders"); order != "" && choice.Direction != "" {
-			return "conveyor order recover " + order + " --direction " + shellWord(choice.Direction), true
-		} else if order != "" {
-			return "conveyor order recover " + order + ` --direction "<answer>"`, true
-		}
-	case onOrder && choice.ID == "record_dispositions":
-		// The command reads the disposition set from this next action, so the
-		// operator types only the answers and the reason
-		// (component-verification-service invariant 45).
-		if order := pathSegmentAfter(choice.Path, "work-orders"); order != "" {
-			return "conveyor order recover " + order + ` --disposition <applied|not_applied> --reason "<reason>"`, true
-		}
-	case onTask && strings.HasSuffix(choice.Path, "/redispatch") && (choice.ID == "recover" || choice.ID == "redispatch"):
-		if action.CurrentOrder != nil && action.CurrentOrder.ID != "" {
-			return "conveyor order redispatch " + action.CurrentOrder.ID, true
-		}
-		return "conveyor task redispatch " + taskID, true
+	currentOrderID := ""
+	if action.CurrentOrder != nil {
+		currentOrderID = action.CurrentOrder.ID
 	}
-	return "", false
-}
-
-func pathSegmentAfter(path, segment string) string {
-	parts := strings.Split(strings.Trim(path, "/"), "/")
-	for i := 0; i+1 < len(parts); i++ {
-		if parts[i] == segment {
-			value, err := url.PathUnescape(parts[i+1])
-			if err != nil {
-				return parts[i+1]
-			}
-			return value
-		}
-	}
-	return ""
+	return nextaction.OfferedCommand(taskID, action.Details.GateKind, currentOrderID, nextaction.Choice{
+		ID: choice.ID, Method: choice.Method, Path: choice.Path, Direction: choice.Direction,
+	})
 }

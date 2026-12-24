@@ -184,8 +184,8 @@ func workOrderIDFromRecoverPath(path string) string {
 // task's next action offers nothing to recover. Its code names the action
 // kind, its message states the step the task is at, and its next step is the
 // offered command, a choice among the offered commands, or the status read
-// when the action offers none (req-refusal-next-step AC-1.1, AC-1.2, AC-1.5;
-// DEC-184(1)). The earlier text stays the wrapped cause.
+// when the action offers none, so a person always has one step to take. The
+// earlier text stays the wrapped cause.
 func taskRecoverRefusal(taskID string, action nextaction.NextAction) *core.Refusal {
 	label := strings.TrimSpace(action.Label)
 	if label == "" {
@@ -241,7 +241,15 @@ func taskRecoverRefusalMessage(taskID string, action nextaction.NextAction) stri
 	return fmt.Sprintf("Task %s cannot be recovered right now because it is at %s (%s). Choose one of: %s", taskID, label, action.Kind, strings.Join(commands, "; "))
 }
 
+// taskRecoverAlternativeCommands lists the command of each offered choice once,
+// in the offered order. It is empty when no choice has a command, and the
+// refusal then names the status read, because a refusal offers only what the
+// task's status offers.
 func taskRecoverAlternativeCommands(taskID string, action nextaction.NextAction) []string {
+	currentOrderID := ""
+	if action.CurrentOrder != nil {
+		currentOrderID = action.CurrentOrder.ID
+	}
 	var commands []string
 	seen := make(map[string]struct{}, len(action.Choices))
 	add := func(cmd string) {
@@ -255,59 +263,9 @@ func taskRecoverAlternativeCommands(taskID string, action nextaction.NextAction)
 		commands = append(commands, cmd)
 	}
 	for _, choice := range action.Choices {
-		add(taskRecoverChoiceCommand(taskID, action.Details.GateKind, choice))
-	}
-	if len(commands) == 0 && action.Kind == nextaction.KindAgentQuestion && action.CurrentOrder != nil && action.CurrentOrder.ID != "" {
-		add(fmt.Sprintf("conveyor order recover %s --direction \"<answer>\"", action.CurrentOrder.ID))
+		if command, ok := nextaction.OfferedCommand(taskID, action.Details.GateKind, currentOrderID, choice); ok {
+			add(command)
+		}
 	}
 	return commands
-}
-
-func taskRecoverChoiceCommand(taskID, gateKind string, choice nextaction.Choice) string {
-	onTask := strings.HasPrefix(choice.Path, "/v1/tasks/")
-	onOrder := strings.HasPrefix(choice.Path, "/v1/work-orders/")
-	switch {
-	case onTask && strings.HasSuffix(choice.Path, "/review") && choice.ID == "approve":
-		return "conveyor task approve " + taskID
-	case onTask && strings.HasSuffix(choice.Path, "/review") && choice.ID == "redirect":
-		return "conveyor task redirect " + taskID + " --reason changes-requested -m <direction>"
-	case onTask && strings.HasSuffix(choice.Path, "/review") && choice.ID == "approve_revision":
-		return "conveyor task redirect " + taskID + " --reason plan-revision-approved -m <comment>"
-	case onTask && strings.HasSuffix(choice.Path, "/review") && choice.ID == "decline":
-		return "conveyor task redirect " + taskID + " --reason plan-revision-declined -m <direction>"
-	case onTask && strings.HasSuffix(choice.Path, "/review") && choice.ID == "reject" && gateKind == nextaction.KindPlanRevision:
-		return "conveyor task plan-revision reject " + taskID
-	case onTask && strings.HasSuffix(choice.Path, "/review") && choice.ID == "reject":
-		return "conveyor task reject " + taskID + " --reason <reason>"
-	case onTask && choice.ID == "merge":
-		return "conveyor task merge " + taskID
-	case onTask && choice.ID == "request_changes":
-		return "conveyor task request-changes " + taskID + " -f <feedback>"
-	case onTask && choice.ID == "start_over":
-		return "conveyor task restart " + taskID
-	case onTask && choice.ID == "close":
-		return "conveyor task close " + taskID
-	case onTask && choice.ID == "remove_dependency":
-		if dep := taskRecoverPathSegmentAfter(choice.Path, "dependencies"); dep != "" {
-			return "conveyor task unlink " + taskID + " " + dep
-		}
-	case onOrder && choice.ID == "answer":
-		if orderID := taskRecoverPathSegmentAfter(choice.Path, "work-orders"); orderID != "" {
-			return fmt.Sprintf("conveyor order recover %s --direction \"<answer>\"", orderID)
-		}
-	}
-	return ""
-}
-
-func taskRecoverPathSegmentAfter(path, segment string) string {
-	parts := strings.Split(strings.Trim(path, "/"), "/")
-	for i := 0; i+1 < len(parts); i++ {
-		if parts[i] == segment {
-			if value, err := url.PathUnescape(parts[i+1]); err == nil {
-				return value
-			}
-			return parts[i+1]
-		}
-	}
-	return ""
 }
