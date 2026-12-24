@@ -278,7 +278,7 @@ including one with a zone-qualified address such as `fe80::1%eth0`, is
 ignored, and the peer address stays the source. An
 IPv4-mapped prefix such as `::ffff:10.0.0.0/104` is read as the IPv4 prefix it
 covers. An invalid setting is logged at startup and trusts no proxy. Password sign-in
-keeps its own limiter, which reads only the peer address.
+keeps its own limiter and reads the source address by the same rule.
 
 ### Discovery
 

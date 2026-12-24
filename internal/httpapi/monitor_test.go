@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -343,6 +344,173 @@ func TestResolveDriftProposesRequirementAmendmentUntilConfirmed(t *testing.T) {
 	status, err = st.(monitor.Store).MonitorStatus(ctx, true, time.Now().UTC())
 	if err != nil || status.DriftCount != 1 || status.Drift[0].ID != missing.ID {
 		t.Fatalf("unresolved missing-reference drift=%+v err=%v", status.Drift, err)
+	}
+}
+
+// An archived requirement cannot confirm an amendment, so the route refuses one
+// with a conflict that names the requirement and changes nothing. A live
+// requirement still takes the proposal.
+func TestResolveDriftArchivedRequirementConflict(t *testing.T) {
+	for _, row := range []struct {
+		name      string
+		dismissed bool // archived by dismissing its only proposal
+		linked    bool // the drift names the requirement; otherwise the request does
+	}{
+		{name: "request supplies a manually archived requirement"},
+		{name: "drift is linked to a requirement whose only proposal was dismissed", dismissed: true, linked: true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
+			st := store.NewMemory()
+			create := func(id string) {
+				t.Helper()
+				if _, _, err := st.CreateRequirement(ctx, core.Requirement{ID: id, Title: "Contract " + id}, core.RequirementVersion{
+					Content:    "# Runtime changes remain aligned.",
+					Statements: []core.RequirementStatement{{ID: "REQ-1", Statement: "Out-of-pipeline changes are reconciled."}},
+					Origin:     core.RequirementOriginChat, OriginSessionID: "session-runtime",
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			confirm := func(id string) {
+				t.Helper()
+				if _, _, err := st.ConfirmRequirementVersion(ctx, id, 1); err != nil {
+					t.Fatal(err)
+				}
+			}
+			create("req-live")
+			confirm("req-live")
+			create("req-runtime")
+			if row.dismissed {
+				if _, _, err := st.DismissRequirementVersion(ctx, "req-runtime", 1); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				confirm("req-runtime")
+				if err := st.ArchiveRequirement(ctx, "req-runtime", "alice", nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			record := func(id, requirementID string) monitor.Drift {
+				t.Helper()
+				task := core.Task{ID: "task-" + id, Workspace: "demo", Title: "Reconcile runtime", State: core.TaskQueued}
+				if err := st.CreateTask(ctx, task); err != nil {
+					t.Fatal(err)
+				}
+				drift := monitor.Drift{
+					ID: id, WorkspaceID: "demo", Repository: "conveyor", Kind: monitor.DirectPush,
+					SourceURL: "https://github.com/acme/conveyor/commit/abc", CommitSHA: "abc",
+					RequirementID: requirementID, TaskID: task.ID, DetectedAt: time.Now().UTC(),
+				}
+				if _, fresh, err := st.(monitor.Store).RecordDrift(ctx, drift); err != nil || !fresh {
+					t.Fatalf("record drift fresh=%t err=%v", fresh, err)
+				}
+				return drift
+			}
+			server := NewServer(st)
+			server.Workspace, server.BearerToken = "demo", "token"
+			server.Monitor = &monitor.Service{Store: st.(monitor.Store), WorkspaceID: "demo", Enabled: true}
+			resolve := func(id, body string) *httptest.ResponseRecorder {
+				request := httptest.NewRequest(http.MethodPost, "/v1/monitor/drift/"+id+"/resolve", strings.NewReader(body))
+				request.Header.Set("Authorization", "Bearer token")
+				response := httptest.NewRecorder()
+				server.Handler().ServeHTTP(response, request)
+				return response
+			}
+			// Records are kept as JSON text, so a snapshot shares no memory
+			// with the store. Each entry names what it covers.
+			type archivedDriftAmendmentState struct {
+				records                                           [][2]string
+				open                                              bool
+				link                                              string
+				versions, requirementEvents, taskEvents, reported int
+			}
+			observe := func(drift monitor.Drift, requirementID string) archivedDriftAmendmentState {
+				t.Helper()
+				var state archivedDriftAmendmentState
+				add := func(name string, value any) {
+					t.Helper()
+					encoded, err := json.Marshal(value)
+					if err != nil {
+						t.Fatal(err)
+					}
+					state.records = append(state.records, [2]string{name, string(encoded)})
+				}
+				stored, fresh, err := st.(monitor.Store).RecordDrift(ctx, drift)
+				if err != nil || fresh {
+					t.Fatalf("read drift fresh=%t err=%v", fresh, err)
+				}
+				add("drift", stored)
+				state.link = stored.RequirementID
+				unresolved, err := st.(monitor.Store).ListUnresolvedDrift(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				state.open = slices.ContainsFunc(unresolved, func(d monitor.Drift) bool { return d.ID == drift.ID })
+				add("open drift", unresolved)
+				requirement, err := st.GetRequirement(ctx, requirementID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				add("requirement", requirement)
+				versions, err := st.ListRequirementVersions(ctx, requirementID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				add("requirement versions", versions)
+				state.versions = len(versions)
+				requirementEvents, err := st.ListRequirementEvents(ctx, requirementID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				add("requirement events", requirementEvents)
+				state.requirementEvents = len(requirementEvents)
+				taskEvents, err := st.ListEvents(ctx, drift.TaskID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				add("task events", taskEvents)
+				state.taskEvents = len(taskEvents)
+				status, err := st.(monitor.Store).MonitorStatus(ctx, true, drift.DetectedAt)
+				if err != nil {
+					t.Fatal(err)
+				}
+				state.reported = status.DriftCount
+				return state
+			}
+
+			link, body := "", `{"outcome":"requirements_amended","requirement_id":"req-runtime"}`
+			if row.linked {
+				link, body = "req-runtime", `{"outcome":"requirements_amended"}`
+			}
+			drift := record("drift-runtime", link)
+			before := observe(drift, "req-runtime")
+			if !before.open || before.link != link || before.versions != 1 || before.requirementEvents == 0 || before.taskEvents == 0 || before.reported != 1 {
+				t.Fatalf("archived fixture=%+v", before)
+			}
+			response := resolve(drift.ID, body)
+			if response.Code != http.StatusConflict {
+				t.Fatalf("archived requirement status=%d body=%s, want %d", response.Code, response.Body.String(), http.StatusConflict)
+			}
+			if got, want := response.Body.String(), "requirement req-runtime is archived\n"; got != want {
+				t.Fatalf("archived requirement body=%q, want %q", got, want)
+			}
+			if after := observe(drift, "req-runtime"); !reflect.DeepEqual(after, before) {
+				t.Fatalf("refused amendment changed state:\n got %+v\nwant %+v", after, before)
+			}
+
+			// The same route and reads see a live requirement take a proposal.
+			live := record("drift-live", "")
+			unproposed := observe(live, "req-live")
+			if response = resolve(live.ID, `{"outcome":"requirements_amended","requirement_id":"req-live"}`); response.Code != http.StatusOK {
+				t.Fatalf("live requirement status=%d body=%s", response.Code, response.Body.String())
+			}
+			proposed := observe(live, "req-live")
+			if unproposed.link != "" || proposed.link != "req-live" || !proposed.open || proposed.versions != unproposed.versions+1 ||
+				proposed.requirementEvents != unproposed.requirementEvents+1 || proposed.reported != 2 {
+				t.Fatalf("live amendment before=%+v after=%+v", unproposed, proposed)
+			}
+		})
 	}
 }
 

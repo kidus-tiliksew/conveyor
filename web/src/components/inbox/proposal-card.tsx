@@ -1,7 +1,7 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { Check, X } from 'lucide-react'
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   confirmRequirementVersion,
   confirmSystemDesignVersion,
@@ -36,6 +36,29 @@ export function knownTier(tier: string): tier is PendingProposal['tier'] {
   return tier === 'requirement' || tier === 'system_design' || tier === 'decision'
 }
 
+// One opening of the version dismissal dialog. The read behind it answers
+// whether the dismissal archives the document, which the person must know
+// before they send it.
+type DismissalCheck =
+  | { state: 'closed' }
+  | { state: 'reading' }
+  | { state: 'ready'; archivesDocument: boolean }
+  | { state: 'failed'; message: string }
+
+interface DismissalOpening {
+  workspace: string
+  tier: 'requirement' | 'system_design'
+  id: string
+  version: number
+}
+
+// The document pages use the same test: with nothing confirmed, dismissing the
+// only pending version leaves the document with no version to show.
+async function dismissalArchivesDocument({ workspace, tier, id }: DismissalOpening) {
+  const view = await (tier === 'requirement' ? fetchRequirement(id, workspace) : fetchSystemDesign(id, workspace))
+  return !view.current_version && view.pending_versions.length === 1
+}
+
 // The selected pending document proposal in the Inbox's detail view
 // (component-next-action invariant 36; req-operator-next-action AC-1.8,
 // AC-2.6, AC-2.8, AC-2.9). It reads like a task decision: the server's label,
@@ -62,7 +85,38 @@ export function ProposalDetail({
   const canProposeDocuments = useWorkspaceCapability('propose_documents')
   const { workspace } = useWorkspaceSelection()
   const client = useQueryClient()
-  const [dismissing, setDismissing] = useState(false)
+  const [dismissal, setDismissal] = useState<DismissalCheck>({ state: 'closed' })
+  // The opening on screen. A read that finds another opening here, or none, is
+  // late and changes nothing.
+  const liveOpening = useRef<DismissalOpening | null>(null)
+  useEffect(
+    () => () => {
+      liveOpening.current = null
+    },
+    [],
+  )
+  const closeDismissal = () => {
+    liveOpening.current = null
+    setDismissal({ state: 'closed' })
+  }
+  // Each opening reads the document itself instead of reusing the preview's
+  // cached answer, so the warning is as fresh as the dialog.
+  const openDismissal = async (tier: DismissalOpening['tier'], version: number) => {
+    const opening: DismissalOpening = { workspace, tier, id: proposal.id, version }
+    liveOpening.current = opening
+    setDismissal({ state: 'reading' })
+    let answer: DismissalCheck
+    try {
+      answer = { state: 'ready', archivesDocument: await dismissalArchivesDocument(opening) }
+    } catch (error) {
+      const reason = errorMessage(error, 'Could not load this document.')
+      // Some server errors have no full stop, and the next step follows them.
+      const sentence = /[.!?]$/.test(reason) ? reason : `${reason}.`
+      answer = { state: 'failed', message: `${sentence} Cancel and open Dismiss again.` }
+    }
+    if (liveOpening.current === opening) setDismissal(answer)
+  }
+  const dismissing = dismissal.state !== 'closed'
   const [reviseTarget, setReviseTarget] = useState<ReviseTarget | null>(null)
   const resolve = useMutation({
     onMutate: (): MutationWorkspace => ({ workspace }),
@@ -84,7 +138,7 @@ export function ProposalDetail({
       return confirmSystemDesignVersion(workspace, proposal.id, proposal.version, view.document.current_version ?? 0)
     },
     onSuccess: (_, variables) => {
-      if (variables.action === 'dismiss') setDismissing(false)
+      if (variables.action === 'dismiss') closeDismissal()
       onActed()
     },
     onSettled: async (_data, _error, _variables, context) => {
@@ -126,10 +180,20 @@ export function ProposalDetail({
         <VersionDismissDialog
           documentTitle={proposal.title}
           version={proposal.version}
+          archivesDocument={dismissal.state === 'ready' && dismissal.archivesDocument}
           pending={resolve.isPending}
-          error={resolve.error ? errorMessage(resolve.error, 'Could not dismiss this version.') : undefined}
-          onCancel={() => setDismissing(false)}
-          onConfirm={(note) => resolve.mutate({ action: 'dismiss', note })}
+          dismissDisabled={dismissal.state !== 'ready'}
+          error={
+            dismissal.state === 'failed'
+              ? dismissal.message
+              : resolve.error
+                ? errorMessage(resolve.error, 'Could not dismiss this version.')
+                : undefined
+          }
+          onCancel={closeDismissal}
+          onConfirm={(note) => {
+            if (dismissal.state === 'ready' && !resolve.isPending) resolve.mutate({ action: 'dismiss', note })
+          }}
         />
       )}
       <div className="min-h-0 min-w-0 flex-1 space-y-3 overflow-y-auto px-5 pb-5 pt-5">
@@ -206,7 +270,7 @@ export function ProposalDetail({
               onClick={() => {
                 resolve.reset()
                 if (proposal.tier === 'decision') resolve.mutate({ action: 'dismiss' })
-                else setDismissing(true)
+                else if (proposal.version != null) void openDismissal(proposal.tier, proposal.version)
               }}
             >
               <X />

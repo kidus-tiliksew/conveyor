@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -269,6 +271,245 @@ func runDriftAmendmentConformance(t *testing.T, factory RequirementFactory) {
 		}
 		x.assertDocumentResolved(t, drift.SystemDesignID, versions[1].Version, 1)
 	})
+
+	// Each requirement is archived before its drift is recorded, so the rows
+	// do not depend on what archiving does to drift that is already open.
+	t.Run("archived drift amendment", func(t *testing.T) {
+		for _, row := range []struct {
+			name      string
+			dismissed bool // archived by dismissing its only proposal
+			linked    bool // the drift names the requirement when recorded
+			closed    bool // the drift is closed before the attempt
+		}{
+			{name: "linked to a manually archived requirement", linked: true},
+			{name: "request supplies the archived requirement"},
+			{name: "linked to a requirement whose only proposal was dismissed", dismissed: true, linked: true},
+			{name: "closed drift replays as recorded", linked: true, closed: true},
+		} {
+			t.Run(row.name, func(t *testing.T) {
+				x := newDriftAmendmentFixture(t, factory)
+				archived, current, reason := x.archivedDriftAmendmentRequirement(t, row.dismissed)
+				link := ""
+				if row.linked {
+					link = archived
+				}
+				drift := x.archivedDriftAmendmentRecord(t, link)
+				if row.closed {
+					if closed, err := x.monitor.ResolveDrift(x.ctx, drift.ID, "conflict_resolved", ""); err != nil || closed.Outcome != "conflict_resolved" || closed.ResolvedAt.IsZero() {
+						t.Fatalf("close drift=%+v err=%v", closed, err)
+					}
+				}
+				before := x.archivedDriftAmendmentObserve(t, archived, drift)
+				if !before.archived || before.reason != reason || before.current != current || before.versionCount != 1 ||
+					before.link != link || before.open == row.closed ||
+					before.requirementKinds["requirement.created"] != 1 || before.requirementKinds["requirement.version_proposed"] != 1 ||
+					before.requirementKinds["requirement.archived"] != 1 || before.taskKinds["task.created"] != 1 {
+					t.Fatalf("archived fixture=%+v", before)
+				}
+
+				// A request that names another requirement than the link is
+				// refused for that reason first, on open and closed drift.
+				if row.linked && !row.dismissed {
+					got, err := x.monitor.ResolveDrift(x.ctx, drift.ID, "requirements_amended", x.requirement.ID)
+					if !errors.Is(err, monitor.ErrRequirementIDInvalid) || !reflect.DeepEqual(got, monitor.Drift{}) {
+						t.Fatalf("mismatched requirement drift=%+v err=%v, want %v", got, err, monitor.ErrRequirementIDInvalid)
+					}
+					before.assertUnchanged(t, x.archivedDriftAmendmentObserve(t, archived, drift))
+				}
+
+				supplied := ""
+				if !row.linked || row.closed {
+					supplied = archived
+				}
+				got, err := x.monitor.ResolveDrift(x.ctx, drift.ID, "requirements_amended", supplied)
+				if row.closed {
+					if err != nil || archivedDriftAmendmentDrift(t, got) != before.drift || got.Outcome != "conflict_resolved" {
+						t.Fatalf("closed replay drift=%+v err=%v, want %s", got, err, before.drift)
+					}
+				} else {
+					var refused *store.RequirementArchivedError
+					if !errors.As(err, &refused) || refused.RequirementID != archived {
+						t.Fatalf("archived amendment drift=%+v err=%v, want requirement %s refused as archived", got, err, archived)
+					}
+					if !reflect.DeepEqual(got, monitor.Drift{}) {
+						t.Fatalf("refused amendment returned drift %+v", got)
+					}
+				}
+				before.assertUnchanged(t, x.archivedDriftAmendmentObserve(t, archived, drift))
+
+				// The same reads see an amendment of a live requirement, so an
+				// unchanged result above is not a blind read.
+				liveDrift := x.archivedDriftAmendmentRecord(t, "")
+				live := x.archivedDriftAmendmentObserve(t, x.requirement.ID, liveDrift)
+				if _, err = x.monitor.ResolveDrift(x.ctx, liveDrift.ID, "requirements_amended", x.requirement.ID); err != nil {
+					t.Fatal(err)
+				}
+				proposed := x.archivedDriftAmendmentObserve(t, x.requirement.ID, liveDrift)
+				if live.link != "" || proposed.link != x.requirement.ID || !proposed.open || proposed.versionCount != live.versionCount+1 ||
+					proposed.requirementEvents <= live.requirementEvents ||
+					proposed.requirementKinds["requirement.version_proposed"] != live.requirementKinds["requirement.version_proposed"]+1 {
+					t.Fatalf("live amendment before=%+v after=%+v", live, proposed)
+				}
+				if _, _, err = x.st.ConfirmRequirementVersion(x.ctx, x.requirement.ID, proposed.versionCount); err != nil {
+					t.Fatal(err)
+				}
+				confirmed := x.archivedDriftAmendmentObserve(t, x.requirement.ID, liveDrift)
+				if confirmed.open || confirmed.outcome != "requirements_amended" || confirmed.current != proposed.current+1 ||
+					confirmed.taskEvents <= proposed.taskEvents ||
+					proposed.taskKinds["monitor.drift_reconciled"] != 0 || confirmed.taskKinds["monitor.drift_reconciled"] != 1 {
+					t.Fatalf("live confirmation before=%+v after=%+v", proposed, confirmed)
+				}
+			})
+		}
+	})
+}
+
+// archivedDriftAmendmentState is everything a refused amendment must leave
+// alone. The records are kept as JSON text with UTC times, so a snapshot
+// shares no memory with the store and compares times by instant.
+type archivedDriftAmendmentState struct {
+	drift, requirement string
+	versions           []string
+
+	open              bool
+	link, outcome     string
+	archived          bool
+	reason            string
+	current           int
+	versionCount      int
+	requirementEvents int
+	taskEvents        int
+	requirementKinds  map[string]int
+	taskKinds         map[string]int
+}
+
+func (want archivedDriftAmendmentState) assertUnchanged(t *testing.T, got archivedDriftAmendmentState) {
+	t.Helper()
+	if got.drift != want.drift {
+		t.Fatalf("persisted drift changed:\n got %s\nwant %s", got.drift, want.drift)
+	}
+	if got.open != want.open {
+		t.Fatalf("drift in the open list=%t, want %t", got.open, want.open)
+	}
+	if got.requirement != want.requirement {
+		t.Fatalf("requirement changed:\n got %s\nwant %s", got.requirement, want.requirement)
+	}
+	if !slices.Equal(got.versions, want.versions) {
+		t.Fatalf("requirement versions changed:\n got %s\nwant %s", got.versions, want.versions)
+	}
+	if got.requirementEvents != want.requirementEvents {
+		t.Fatalf("requirement events=%d, want %d: %v", got.requirementEvents, want.requirementEvents, got.requirementKinds)
+	}
+	if got.taskEvents != want.taskEvents {
+		t.Fatalf("task events=%d, want %d: %v", got.taskEvents, want.taskEvents, got.taskKinds)
+	}
+}
+
+func archivedDriftAmendmentJSON(t *testing.T, value any) string {
+	t.Helper()
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(encoded)
+}
+
+func archivedDriftAmendmentDrift(t *testing.T, drift monitor.Drift) string {
+	t.Helper()
+	drift.DetectedAt, drift.ResolvedAt = drift.DetectedAt.UTC(), drift.ResolvedAt.UTC()
+	return archivedDriftAmendmentJSON(t, drift)
+}
+
+// archivedDriftAmendmentObserve reads the drift, its place in the open list,
+// the requirement, every version and both event streams through the store.
+func (x *driftAmendmentFixture) archivedDriftAmendmentObserve(t *testing.T, requirementID string, recorded monitor.Drift) archivedDriftAmendmentState {
+	t.Helper()
+	// RecordDrift on an existing identity reports the stored record.
+	drift, fresh, err := x.monitor.RecordDrift(x.ctx, recorded)
+	if err != nil || fresh {
+		t.Fatalf("read drift %s fresh=%t err=%v", recorded.ID, fresh, err)
+	}
+	state := archivedDriftAmendmentState{
+		drift: archivedDriftAmendmentDrift(t, drift), link: drift.RequirementID, outcome: drift.Outcome,
+		requirementKinds: map[string]int{}, taskKinds: map[string]int{},
+	}
+	listed, open := x.unresolved(t, recorded.ID)
+	if open && archivedDriftAmendmentDrift(t, listed) != state.drift {
+		t.Fatalf("open list drift=%+v, want %s", listed, state.drift)
+	}
+	state.open = open
+	requirement, err := x.st.GetRequirement(x.ctx, requirementID)
+	if err != nil {
+		t.Fatalf("read requirement %s: %v", requirementID, err)
+	}
+	requirement.ArchivedAt, requirement.CreatedAt, requirement.UpdatedAt = requirement.ArchivedAt.UTC(), requirement.CreatedAt.UTC(), requirement.UpdatedAt.UTC()
+	state.requirement = archivedDriftAmendmentJSON(t, requirement)
+	state.archived, state.reason, state.current = requirement.Archived, requirement.ArchiveReason, requirement.CurrentVersion
+	versions, err := x.st.ListRequirementVersions(x.ctx, requirementID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, version := range versions {
+		version.ConfirmedAt, version.RetiredAt, version.CreatedAt = version.ConfirmedAt.UTC(), version.RetiredAt.UTC(), version.CreatedAt.UTC()
+		state.versions = append(state.versions, archivedDriftAmendmentJSON(t, version))
+	}
+	state.versionCount = len(versions)
+	requirementEvents, err := x.st.ListRequirementEvents(x.ctx, requirementID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, event := range requirementEvents {
+		state.requirementKinds[event.Kind]++
+	}
+	state.requirementEvents = len(requirementEvents)
+	taskEvents, err := x.st.ListEvents(x.ctx, recorded.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, event := range taskEvents {
+		state.taskKinds[event.Kind]++
+	}
+	state.taskEvents = len(taskEvents)
+	return state
+}
+
+// archivedDriftAmendmentRequirement creates and archives one requirement and
+// returns its ID, the current version it keeps and the archive reason.
+func (x *driftAmendmentFixture) archivedDriftAmendmentRequirement(t *testing.T, dismissed bool) (string, int, string) {
+	t.Helper()
+	if !dismissed {
+		requirement := x.confirmedRequirement(t, "Archived intent")
+		if err := x.st.ArchiveRequirement(x.ctx, requirement.ID, requirementConformanceActor, nil); err != nil {
+			t.Fatal(err)
+		}
+		return requirement.ID, 1, ""
+	}
+	requirement, version, err := x.st.CreateRequirement(x.ctx, core.Requirement{ID: "req-" + core.NewTaskID(), Title: "Dismissed intent"},
+		core.RequirementVersion{Content: "# Dismissed intent.", Statements: x.statements, Origin: core.RequirementOriginOperator})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = x.st.DismissRequirementVersion(x.ctx, requirement.ID, version.Version); err != nil {
+		t.Fatal(err)
+	}
+	return requirement.ID, 0, core.ArchiveReasonOnlyProposalDismissed
+}
+
+// archivedDriftAmendmentRecord records open drift that already names
+// requirementID, or none when it is empty.
+func (x *driftAmendmentFixture) archivedDriftAmendmentRecord(t *testing.T, requirementID string) monitor.Drift {
+	t.Helper()
+	task := createDriftTask(t, x.st, x.ctx, x.workspace, "archived amendment drift")
+	drift := monitor.Drift{
+		ID: "drift-" + core.NewTaskID(), WorkspaceID: x.workspace, Repository: "conveyor",
+		Kind: monitor.ExternalPRMerge, SourceURL: "https://example.test/pull/9120", CommitSHA: "abc9120",
+		RequirementID: requirementID, TaskID: task.ID, DetectedAt: time.Now().UTC().Truncate(time.Microsecond),
+	}
+	recorded, fresh, err := x.monitor.RecordDrift(x.ctx, drift)
+	if err != nil || !fresh || recorded.RequirementID != requirementID || recorded.Outcome != "" || !recorded.ResolvedAt.IsZero() {
+		t.Fatalf("record drift=%+v fresh=%t err=%v", recorded, fresh, err)
+	}
+	return drift
 }
 
 type driftAmendmentFixture struct {

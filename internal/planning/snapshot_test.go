@@ -162,12 +162,17 @@ func TestSnapshotCleanupAfterFinalizeAndDaemonStartup(t *testing.T) {
 	}
 }
 
+// snapshotAppStore checks the caller's scope as every store does, so a dropped
+// context fails.
 type snapshotAppStore struct {
 	store.Store
 	credential core.WorkspaceGitHubAppCredential
 }
 
-func (s snapshotAppStore) GetWorkspaceGitHubAppForUse(context.Context, string) (core.WorkspaceGitHubAppCredential, error) {
+func (s snapshotAppStore) GetWorkspaceGitHubAppForUse(ctx context.Context, workspace string) (core.WorkspaceGitHubAppCredential, error) {
+	if err := store.CheckSecretReaderWorkspace(ctx, workspace, store.ErrNotFound); err != nil {
+		return core.WorkspaceGitHubAppCredential{}, err
+	}
 	return s.credential, nil
 }
 func TestSnapshotWorkspaceCredentialPermissionAndCoverage(t *testing.T) {

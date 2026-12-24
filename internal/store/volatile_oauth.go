@@ -203,10 +203,6 @@ func (m *volatileMemory) issueOAuthPairLocked(grant *oauthGrantRecord, now time.
 // grant, the first pair, the client's first use, and the audit event commit
 // together under one critical section, or nothing changes.
 func (m *volatileMemory) ExchangeOAuthAuthorizationCode(ctx context.Context, exchange OAuthCodeExchange) (core.IssuedOAuthTokenPair, error) {
-	actor, err := RequireActor(ctx)
-	if err != nil {
-		return core.IssuedOAuthTokenPair{}, err
-	}
 	if err := ValidateOAuthCodeExchange(exchange); err != nil {
 		return core.IssuedOAuthTokenPair{}, err
 	}
@@ -222,16 +218,21 @@ func (m *volatileMemory) ExchangeOAuthAuthorizationCode(ctx context.Context, exc
 		m.oauth = snapshot
 		return core.IssuedOAuthTokenPair{}, err
 	}
-	if err := m.appendOAuthEventLocked(ctx, actor, OAuthEventGrantCreated, grant.OAuthGrant, time.Now().UTC()); err != nil {
+	if err := m.appendOAuthEventLocked(ctx, OAuthGrantAuditActor(grant.OAuthGrant), OAuthEventGrantCreated, grant.OAuthGrant, time.Now().UTC()); err != nil {
 		m.oauth = snapshot
 		return core.IssuedOAuthTokenPair{}, err
 	}
 	return pair, nil
 }
 
-// appendOAuthEventLocked appends one OAuth audit event. The test hook runs
-// first, so a failed append leaves the caller to restore its state change.
+// appendOAuthEventLocked appends one OAuth audit event under the actor the
+// caller names, never the actor of ctx. It refuses an incomplete actor. The
+// test hook runs next, so a failed append leaves the caller to restore its
+// state change.
 func (m *volatileMemory) appendOAuthEventLocked(ctx context.Context, actor Actor, kind string, grant core.OAuthGrant, at time.Time) error {
+	if !actor.Complete() {
+		return fmt.Errorf("%w: OAuth event %q names no actor", ErrMissingActor, kind)
+	}
 	if err := RunIdentityTestHook(ctx, IdentityHookOAuthAudit); err != nil {
 		return err
 	}
@@ -286,10 +287,6 @@ func (s oauthState) clone() oauthState {
 // serializes rotation with both revocation paths. A replay commits the
 // grant's revocation and its audit event before the sentinel returns.
 func (m *volatileMemory) RefreshOAuthTokens(ctx context.Context, exchange OAuthRefreshExchange) (core.IssuedOAuthTokenPair, error) {
-	actor, err := RequireActor(ctx)
-	if err != nil {
-		return core.IssuedOAuthTokenPair{}, err
-	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := time.Now().UTC()
@@ -305,7 +302,7 @@ func (m *volatileMemory) RefreshOAuthTokens(ctx context.Context, exchange OAuthR
 		live := grant
 		grant.RevokedAt = timePtr(now)
 		m.oauth.grants[grant.ID] = grant
-		if err := m.appendOAuthEventLocked(ctx, actor, OAuthEventRefreshReuseDetected, grant.OAuthGrant, now); err != nil {
+		if err := m.appendOAuthEventLocked(ctx, OAuthGrantAuditActor(grant.OAuthGrant), OAuthEventRefreshReuseDetected, grant.OAuthGrant, now); err != nil {
 			m.oauth.grants[grant.ID] = live
 			return core.IssuedOAuthTokenPair{}, err
 		}
@@ -449,10 +446,6 @@ func (m *volatileMemory) revokeOAuthGrantLocked(ctx context.Context, actor Actor
 
 // RevokeOAuthToken implements OAuthStore.
 func (m *volatileMemory) RevokeOAuthToken(ctx context.Context, clientID, candidate string) error {
-	actor, err := RequireActor(ctx)
-	if err != nil {
-		return err
-	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	token, ok := m.oauthTokenByHashLocked(core.OAuthCredentialDigest(candidate))
@@ -463,5 +456,5 @@ func (m *volatileMemory) RevokeOAuthToken(ctx context.Context, clientID, candida
 	if !ok || grant.ClientID != clientID {
 		return nil
 	}
-	return m.revokeOAuthGrantLocked(ctx, actor, &grant)
+	return m.revokeOAuthGrantLocked(ctx, OAuthGrantAuditActor(grant.OAuthGrant), &grant)
 }

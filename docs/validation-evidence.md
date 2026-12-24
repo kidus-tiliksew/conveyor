@@ -336,6 +336,8 @@ The external network is inspected and used as configuration only; validation
 never creates, prunes, or removes shared networks, volumes, containers, or
 foreign databases. Missing configuration, capacity, client, network/readiness,
 or database creation is fixture failure and missing evidence, never a skip.
+An `ownership.json` file from an earlier version can hold `url_sha256`, a plain
+hash of the database URL, and you can delete that file after its run has ended.
 
 When a database policy contains the optional `fixture` object, the evidence
 helper owns the complete order: prepare, authenticated before snapshot,
