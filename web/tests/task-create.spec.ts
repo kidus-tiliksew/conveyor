@@ -1,6 +1,7 @@
 import { expect, type Locator, type Page, type Route } from '@playwright/test'
 import { test } from './helpers/bounded-detail'
 import { callerIdentity } from './helpers/caller-identity'
+import { waitForSheetSettled } from './helpers/sheet'
 
 const createdAt = '2026-07-18T00:00:00Z'
 
@@ -405,6 +406,7 @@ test('description advice never blocks task creation', async ({ page }) => {
   // the hint, inside the sheet at phone width.
   await expect(note).toHaveClass(/(^| )text-muted( |$)/)
   await page.setViewportSize({ width: 375, height: 1000 })
+  await waitForSheetSettled(sheet)
   const [editorBox, noteBox, hintBox] = await Promise.all([editor, note, hint].map((part) => part.boundingBox()))
   expect(noteBox!.y).toBeGreaterThanOrEqual(editorBox!.y + editorBox!.height)
   expect(hintBox!.y).toBeGreaterThanOrEqual(noteBox!.y + noteBox!.height)
@@ -849,6 +851,7 @@ test('the new-task form shows the What changes example and refusal at 375 px and
     const sheet = page.getByRole('dialog', { name: 'New task' })
     await expect(sheet.getByText(descriptionHint, { exact: true })).toBeVisible()
     await expect(adviceNote(page)).toHaveCount(0)
+    await waitForSheetSettled(sheet)
     await page.screenshot({ path: `${visualCheckDir}/task-create-empty-${width}.png` })
     await descriptionEditor(page).fill(combinedDescription)
     await expect(adviceNote(page).locator('p')).toHaveText(allAdvice)
