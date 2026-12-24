@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -43,8 +44,39 @@ type boundsRequest struct {
 	path   string
 	header map[string]string
 	body   string
-	// rows reads what the successful act writes, with the events around it.
-	rows func() any
+	// rows reads the stored records that the act can write.
+	rows func() boundsRecords
+	// person returns the access token of another person who holds role in the
+	// workspace, or no role when it is empty.
+	person func(role core.WorkspaceRole) string
+	// confirm checks what a successful answer left behind.
+	confirm func(*testing.T, boundsAnswer)
+}
+
+// boundsRecords holds stored records under their names, so that a test sees
+// which of them a request changed.
+type boundsRecords map[string]string
+
+// boundsAdd reads one kind of record into boundsRecords.
+type boundsAdd func(name string, value any, err error)
+
+func (r boundsRecords) add(t *testing.T) boundsAdd {
+	return func(name string, value any, err error) {
+		t.Helper()
+		requireOKHTTP(t, err)
+		r[name] = boundsJSON(t, value)
+	}
+}
+
+// changed names the records that differ from after.
+func (r boundsRecords) changed(after boundsRecords) []string {
+	var names []string
+	for _, name := range slices.Sorted(maps.Keys(after)) {
+		if r[name] != after[name] {
+			names = append(names, name)
+		}
+	}
+	return names
 }
 
 // boundsRoute is one route that reads its body through a limit, with the answer
@@ -58,8 +90,9 @@ type boundsRoute struct {
 	answer []string
 	// form marks a multipart body. It is padded after its closing boundary.
 	form bool
-	// readOnly marks a request that writes nothing even when it succeeds.
-	readOnly bool
+	// writes names every kind of record that the successful act changes. It is
+	// empty for a request that only reads.
+	writes []string
 	// issuesCookie marks a route whose success signs the caller in.
 	issuesCookie bool
 }
@@ -72,6 +105,71 @@ type boundsFixture struct {
 	ctx    context.Context
 	server *Server
 	owner  core.IdentityUser
+	// identity watches the account service that the server uses.
+	identity *boundsIdentity
+}
+
+// boundsIdentity wraps the real account service. It notes each act after the
+// service has stored it, because the store lists no session and no link.
+type boundsIdentity struct {
+	store.InvitationSessionStore
+	sessions, links, passwords []string
+}
+
+func (s *boundsIdentity) IssueSignInLink(ctx context.Context, email string) (core.IssuedSignInLink, error) {
+	link, err := s.InvitationSessionStore.IssueSignInLink(ctx, email)
+	if err == nil {
+		s.links = append(s.links, "issued "+link.Value)
+	}
+	return link, err
+}
+
+func (s *boundsIdentity) IssueInvitationSignInLink(ctx context.Context, workspace, email string, purpose store.SignInLinkPurpose) (core.IssuedSignInLink, error) {
+	link, err := s.InvitationSessionStore.IssueInvitationSignInLink(ctx, workspace, email, purpose)
+	if err == nil {
+		s.links = append(s.links, "issued "+link.Value)
+	}
+	return link, err
+}
+
+func (s *boundsIdentity) RedeemSignInLink(ctx context.Context, token string) (core.DashboardSession, core.IdentityUser, error) {
+	session, user, err := s.InvitationSessionStore.RedeemSignInLink(ctx, token)
+	if err == nil {
+		s.links = append(s.links, "used "+token)
+		s.sessions = append(s.sessions, session.ID)
+	}
+	return session, user, err
+}
+
+func (s *boundsIdentity) SignInWithPassword(ctx context.Context, email, password string) (core.DashboardSession, core.IdentityUser, error) {
+	session, user, err := s.InvitationSessionStore.SignInWithPassword(ctx, email, password)
+	if err == nil {
+		s.sessions = append(s.sessions, session.ID)
+	}
+	return session, user, err
+}
+
+func (s *boundsIdentity) SetOwnPassword(ctx context.Context, user, session, current, next string) error {
+	err := s.InvitationSessionStore.SetOwnPassword(ctx, user, session, current, next)
+	if err == nil {
+		s.passwords = append(s.passwords, user)
+	}
+	return err
+}
+
+// requireSession checks that the answer's cookie opens the one session that
+// the request stored.
+func (f *boundsFixture) requireSession(t *testing.T, answer boundsAnswer, byLink bool) {
+	t.Helper()
+	cookies := (&http.Response{Header: answer.header}).Cookies()
+	if len(cookies) != 1 || cookies[0].Name != dashboardSessionCookie {
+		t.Fatalf("the answer set %d cookies, want one session", len(cookies))
+	}
+	session, err := f.st.VerifyDashboardSession(f.ctx, cookies[0].Value)
+	requireOKHTTP(t, err)
+	if len(f.identity.sessions) != 1 || session.ID != f.identity.sessions[0] || session.OwnerUserID != f.owner.ID || session.SessionEstablishedByLink != byLink {
+		t.Fatalf("the cookie opens session %s of %s by link=%v, want the stored session %v of %s by link=%v", session.ID, session.OwnerUserID, session.SessionEstablishedByLink, f.identity.sessions, f.owner.ID, byLink)
+	}
 }
 
 func newBoundsFixture(t *testing.T) *boundsFixture {
@@ -95,7 +193,8 @@ func newBoundsFixture(t *testing.T) *boundsFixture {
 	requireOKHTTP(t, err)
 	owner, err := st.VerifyPersonalAccessToken(ctx, boundsOwnerToken)
 	requireOKHTTP(t, err)
-	f := &boundsFixture{t: t, st: st, ctx: ctx, owner: owner, server: NewServer(st)}
+	f := &boundsFixture{t: t, st: st, ctx: ctx, owner: owner, server: NewServer(st), identity: &boundsIdentity{InvitationSessionStore: st}}
+	f.server.InvitationSessions = f.identity
 	_, err = st.GrantWorkspaceRole(f.ownerContext(), owner.Email, "demo", core.WorkspaceRoleOperator)
 	requireOKHTTP(t, err)
 	f.server.Workspaces, f.server.ConfigStore, f.server.Deployment = st, st, cfg
@@ -113,23 +212,39 @@ func (f *boundsFixture) ownerContext() context.Context {
 		store.Actor{ID: store.UserActorID(f.owner.ID), Role: core.ActorUser})
 }
 
-// request is a valid request of the owner's access token. read returns the
-// rows that the act writes.
-func (f *boundsFixture) request(path, body string, read func() (any, error)) boundsRequest {
-	return boundsRequest{server: f.server, path: path, body: body, header: map[string]string{"Authorization": "Bearer " + boundsOwnerToken}, rows: f.rows(read)}
+// request is a valid request of the owner's access token. read adds the records
+// that only this act writes.
+func (f *boundsFixture) request(path, body string, read func(boundsAdd)) boundsRequest {
+	return boundsRequest{
+		server: f.server, path: path, body: body, header: map[string]string{"Authorization": "Bearer " + boundsOwnerToken}, person: f.person,
+		rows: func() boundsRecords {
+			f.t.Helper()
+			records := boundsEvents(f.t, f.ctx, f.st)
+			add := records.add(f.t)
+			if f.identity != nil {
+				add("sessions", f.identity.sessions, nil)
+				add("sign-in links", f.identity.links, nil)
+				add("passwords", f.identity.passwords, nil)
+			}
+			if read != nil {
+				read(add)
+			}
+			return records
+		},
+	}
 }
 
-func (f *boundsFixture) rows(read func() (any, error)) func() any {
-	return func() any {
-		f.t.Helper()
-		rows := []any{boundsEvents(f.t, f.ctx, f.st)}
-		if read != nil {
-			row, err := read()
-			requireOKHTTP(f.t, err)
-			rows = append(rows, row)
-		}
-		return rows
+func (f *boundsFixture) person(role core.WorkspaceRole) string {
+	f.t.Helper()
+	user, err := f.st.ProvisionIdentityUser(f.ctx, "other@example.test", "Other")
+	requireOKHTTP(f.t, err)
+	if role != "" {
+		_, err = f.st.GrantWorkspaceRole(f.ownerContext(), user.Email, "demo", role)
+		requireOKHTTP(f.t, err)
 	}
+	token, err := f.st.IssueOwnPersonalAccessToken(store.WithActor(f.ctx, store.Actor{ID: store.UserActorID(user.ID), Role: core.ActorUser}), user.ID, "other")
+	requireOKHTTP(f.t, err)
+	return token.Value
 }
 
 // linkSession signs the owner in with a sign-in link.
@@ -161,13 +276,14 @@ func boundsSessionHeader(session core.DashboardSession) map[string]string {
 	return map[string]string{"Cookie": dashboardSessionCookie + "=" + session.Value, "X-Conveyor-CSRF": "1", "Origin": boundsOrigin}
 }
 
-// boundsEvents reads every event of the workspace: those without a task, which
-// hold the account, session and sign-in link events, those of each task, and
-// the event log.
-func boundsEvents(t *testing.T, ctx context.Context, st store.Store) any {
+// boundsEvents reads the tasks, every event of the workspace, and the event
+// log. The events without a task hold those of accounts, sessions and links.
+func boundsEvents(t *testing.T, ctx context.Context, st store.Store) boundsRecords {
 	t.Helper()
+	records := boundsRecords{}
+	add := records.add(t)
 	tasks, err := st.ListTasks(ctx)
-	requireOKHTTP(t, err)
+	add("tasks", tasks, err)
 	general, err := st.ListEvents(ctx, "")
 	requireOKHTTP(t, err)
 	events := map[string][]core.Event{"": general}
@@ -175,13 +291,13 @@ func boundsEvents(t *testing.T, ctx context.Context, st store.Store) any {
 		events[task.ID], err = st.ListEvents(ctx, task.ID)
 		requireOKHTTP(t, err)
 	}
-	var logged []eventlog.Event
+	add("events", events, nil)
 	if log, ok := st.(interface{ Log() eventlog.Store }); ok {
 		workspace, _ := store.WorkspaceFromContext(ctx)
-		logged, err = log.Log().Tail(ctx, workspace, 0, 0)
-		requireOKHTTP(t, err)
+		logged, err := log.Log().Tail(ctx, workspace, 0, 0)
+		add("event log", logged, err)
 	}
-	return []any{tasks, events, logged}
+	return records
 }
 
 func boundsJSON(t *testing.T, value any) string {
@@ -207,20 +323,25 @@ func (f *boundsFixture) requirement(confirm bool) {
 	}
 }
 
-func (f *boundsFixture) requirementRows() (any, error) {
-	documents, err := f.st.ListRequirements(f.ctx, true)
-	if err != nil {
-		return nil, err
-	}
-	rows := []any{documents}
+// boundsVersions reads the versions of each document by its ID.
+func boundsVersions[D, V any](f *boundsFixture, documents []D, id func(D) string, read func(context.Context, string) ([]V, error)) map[string][]V {
+	f.t.Helper()
+	versions := map[string][]V{}
 	for _, document := range documents {
-		versions, err := f.st.ListRequirementVersions(f.ctx, document.ID)
-		if err != nil {
-			return nil, err
-		}
-		rows = append(rows, versions)
+		items, err := read(f.ctx, id(document))
+		requireOKHTTP(f.t, err)
+		versions[id(document)] = items
 	}
-	return rows, nil
+	return versions
+}
+
+func (f *boundsFixture) requirementRows(add boundsAdd) {
+	f.t.Helper()
+	documents, err := f.st.ListRequirements(f.ctx, true)
+	add("requirements", documents, err)
+	id := func(d core.Requirement) string { return d.ID }
+	add("requirement versions", boundsVersions(f, documents, id, f.st.ListRequirementVersions), nil)
+	add("requirement events", boundsVersions(f, documents, id, f.st.ListRequirementEvents), nil)
 }
 
 func (f *boundsFixture) design(confirm bool) {
@@ -233,20 +354,13 @@ func (f *boundsFixture) design(confirm bool) {
 	}
 }
 
-func (f *boundsFixture) designRows() (any, error) {
+func (f *boundsFixture) designRows(add boundsAdd) {
+	f.t.Helper()
 	documents, err := f.st.ListSystemDesigns(f.ctx, true)
-	if err != nil {
-		return nil, err
-	}
-	rows := []any{documents}
-	for _, document := range documents {
-		versions, err := f.st.ListSystemDesignVersions(f.ctx, document.ID)
-		if err != nil {
-			return nil, err
-		}
-		rows = append(rows, versions)
-	}
-	return rows, nil
+	add("designs", documents, err)
+	id := func(d core.SystemDesign) string { return d.ID }
+	add("design versions", boundsVersions(f, documents, id, f.st.ListSystemDesignVersions), nil)
+	add("design events", boundsVersions(f, documents, id, f.st.ListSystemDesignEvents), nil)
 }
 
 func (f *boundsFixture) planningSession() {
@@ -255,70 +369,74 @@ func (f *boundsFixture) planningSession() {
 	requireOKHTTP(f.t, err)
 }
 
-func (f *boundsFixture) planningRows() (any, error) {
+func (f *boundsFixture) planningRows(add boundsAdd) {
+	f.t.Helper()
 	sessions, err := f.st.ListPlanningSessions(f.ctx)
-	if err != nil {
-		return nil, err
-	}
-	rows := []any{sessions}
-	for _, session := range sessions {
-		messages, err := f.st.ListPlanningMessages(f.ctx, session.ID)
-		if err != nil {
-			return nil, err
-		}
-		events, err := f.st.(interface {
-			ListPlanningSessionEvents(context.Context, string) ([]core.Event, error)
-		}).ListPlanningSessionEvents(f.ctx, session.ID)
-		if err != nil {
-			return nil, err
-		}
-		rows = append(rows, messages, events)
-	}
-	return rows, nil
+	add("planning sessions", sessions, err)
+	id := func(s core.PlanningSession) string { return s.ID }
+	add("planning messages", boundsVersions(f, sessions, id, f.st.ListPlanningMessages), nil)
+	add("planning events", boundsVersions(f, sessions, id, f.st.(interface {
+		ListPlanningSessionEvents(context.Context, string) ([]core.Event, error)
+	}).ListPlanningSessionEvents), nil)
 }
 
-func (f *boundsFixture) memberRows() (any, error) {
+// memberRows holds the account of each member with the member's role.
+func (f *boundsFixture) memberRows(add boundsAdd) {
+	f.t.Helper()
 	members, err := f.st.ListWorkspaceMembers(f.ownerContext(), f.owner.ID, "demo")
-	if err != nil {
-		return nil, err
-	}
+	add("members", members, err)
 	invitations, err := f.st.ListWorkspaceInvitations(f.ownerContext(), "demo")
-	return []any{members, invitations}, err
+	add("invitations", invitations, err)
 }
 
-// configRows holds the workspace records and the stored configuration, whose
-// version number rises with every write.
-func (f *boundsFixture) configRows() (any, error) {
+// configRows holds the records that a workspace starts with. The stored
+// configuration names its version, which rises with every write.
+func (f *boundsFixture) configRows(add boundsAdd) {
+	f.t.Helper()
 	workspaces, err := f.st.ListWorkspaces(f.ctx)
-	if err != nil {
-		return nil, err
+	add("workspaces", workspaces, err)
+	configs, members, subforums := map[string]any{}, map[string]any{}, map[string]any{}
+	for _, workspace := range workspaces {
+		ctx := store.WithWorkspace(f.ownerContext(), workspace.ID)
+		configs[workspace.ID], err = f.st.WorkspaceConfig(ctx)
+		requireOKHTTP(f.t, err)
+		members[workspace.ID], err = f.st.ListWorkspaceMembers(ctx, f.owner.ID, workspace.ID)
+		requireOKHTTP(f.t, err)
+		subforums[workspace.ID], err = f.st.ListForumSubforums(ctx, store.ForumSubforumQuery{IncludeArchived: true})
+		requireOKHTTP(f.t, err)
 	}
-	record, err := f.st.WorkspaceConfig(f.ctx)
-	return []any{workspaces, record}, err
+	add("configurations", configs, nil)
+	add("members", members, nil)
+	add("subforums", subforums, nil)
 }
 
-func (f *boundsFixture) monitorRows() (any, error) {
+func (f *boundsFixture) monitorRows(add boundsAdd) {
+	f.t.Helper()
 	status, err := f.st.MonitorStatus(f.ctx, true, time.Time{})
-	return []any{status.Drift, status.DriftCount}, err
+	add("drift", status.Drift, err)
+	add("observations", status.Observations, nil)
+	add("monitor activity", status.Activity, nil)
 }
 
-func (f *boundsFixture) referenceRows() (any, error) {
+func (f *boundsFixture) referenceRows(add boundsAdd) {
+	f.t.Helper()
 	documents, err := f.st.ListReferenceDocuments(f.ctx, true)
-	if err != nil {
-		return nil, err
-	}
-	rows := []any{documents}
-	for _, document := range documents {
-		versions, err := f.st.ListReferenceDocumentVersions(f.ctx, document.ID)
-		if err != nil {
-			return nil, err
-		}
-		rows = append(rows, versions)
-	}
-	return rows, nil
+	add("reference documents", documents, err)
+	id := func(d core.ReferenceDocument) string { return d.ID }
+	add("reference versions", boundsVersions(f, documents, id, f.st.ListReferenceDocumentVersions), nil)
+	add("reference events", boundsVersions(f, documents, id, f.st.ListReferenceDocumentEvents), nil)
 }
 
-func (f *boundsFixture) artifactRows() (any, error) { return f.st.ListArtifacts(f.ctx) }
+func (f *boundsFixture) artifactRows(add boundsAdd) {
+	f.t.Helper()
+	artifacts, err := f.st.ListArtifacts(f.ctx)
+	add("artifacts", artifacts, err)
+	id := func(a core.Artifact) string { return a.ID }
+	add("artifact content", boundsVersions(f, artifacts, id, func(ctx context.Context, id string) ([]byte, error) {
+		_, content, err := f.st.GetArtifact(ctx, id)
+		return content, err
+	}), nil)
+}
 
 // boundsForm is a complete multipart body that ends at its closing boundary.
 func boundsForm(fields map[string]string, filename, contentType, content string) string {
@@ -330,7 +448,7 @@ func boundsForm(fields map[string]string, filename, contentType, content string)
 	return body.String()
 }
 
-func (f *boundsFixture) formRequest(path, body string, read func() (any, error)) boundsRequest {
+func (f *boundsFixture) formRequest(path, body string, read func(boundsAdd)) boundsRequest {
 	request := f.request(path, body, read)
 	request.header["Content-Type"] = "multipart/form-data; boundary=" + boundsBoundary
 	return request
@@ -384,9 +502,10 @@ func boundsPasswordSignIn(t *testing.T) boundsRequest {
 	f.password()
 	now := time.Now()
 	f.server.passwordAttempts().now = func() time.Time { return now }
-	request := f.request("/v1/sign-in/password", `{"email":"owner@example.test","password":"`+boundsPassword+`"}`, func() (any, error) {
-		return fmt.Sprintf("%+v", f.server.passwordAttempts().windows), nil
+	request := f.request("/v1/sign-in/password", `{"email":"owner@example.test","password":"`+boundsPassword+`"}`, func(add boundsAdd) {
+		add("sign-in attempts", fmt.Sprintf("%+v", f.server.passwordAttempts().windows), nil)
 	})
+	request.confirm = func(t *testing.T, answer boundsAnswer) { f.requireSession(t, answer, false) }
 	request.header = map[string]string{"X-Conveyor-CSRF": "1", "Origin": boundsOrigin}
 	return request
 }
@@ -394,19 +513,63 @@ func boundsPasswordSignIn(t *testing.T) boundsRequest {
 func boundsSummary(t *testing.T) boundsRequest {
 	f := newSummarySurfaceFixture(t)
 	token := f.user("usr_executor", core.WorkspaceRoleExecutor)
-	f.user("usr_viewer", core.WorkspaceRoleViewer)
 	taskID, _ := f.settledSummaryTask("bounds")
 	return boundsRequest{
 		server: f.server, header: map[string]string{"Authorization": "Bearer " + token},
 		path: "/v1/tasks/" + taskID + "/review-rounds/1/summaries?workspace_id=" + governanceWorkspace,
 		body: `{"request_id":"bounds","summary":"Seat 1 found one defect.","author_model":"model","findings":[{"severity":"blocking","problem":"Defect.","seats":[1]}]}`,
-		rows: func() any { return boundsEvents(t, f.ctx, f.store) },
+		person: func(role core.WorkspaceRole) string {
+			if role != "" {
+				return f.user("usr_other", role)
+			}
+			f.credentials["pat-stranger"] = core.AuthenticatedCredential{ID: "pat_stranger", OwnerUserID: "usr_stranger", Kind: core.CredentialUser, Scope: core.CredentialScopeUser}
+			return "pat-stranger"
+		},
+		rows: func() boundsRecords {
+			records := boundsEvents(t, f.ctx, f.store)
+			summaries, _ := f.summaryEventCount(taskID)
+			records.add(t)("summaries", summaries, nil)
+			return records
+		},
+	}
+}
+
+// boundsVerification adds the owner and their workspace role to a claimed
+// verification order. It returns the order and the context of its claim.
+func boundsVerification(t *testing.T) (*boundsFixture, context.Context, string) {
+	t.Helper()
+	s, worker, id := verificationHTTPFixture(t)
+	st := s.Store.(store.Backend)
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
+	_, err := st.BootstrapIdentity(ctx, config.FirstOperatorIdentity{OrganizationName: "Bounds", Email: "owner@example.test", DisplayName: "Owner"}, boundsOwnerToken)
+	requireOKHTTP(t, err)
+	owner, err := st.VerifyPersonalAccessToken(ctx, boundsOwnerToken)
+	requireOKHTTP(t, err)
+	f := &boundsFixture{t: t, st: st, ctx: ctx, owner: owner, server: s}
+	_, err = st.GrantWorkspaceRole(f.ownerContext(), owner.Email, "demo", core.WorkspaceRoleOperator)
+	requireOKHTTP(t, err)
+	return f, worker, id
+}
+
+// verificationRows reads the pages of the named kinds, with the orders and
+// jobs of the task.
+func (f *boundsFixture) verificationRows(contextID string, kinds ...string) func(boundsAdd) {
+	return func(add boundsAdd) {
+		f.t.Helper()
+		for _, kind := range kinds {
+			page, err := f.st.(store.VerificationReader).ReadVerificationPage(f.ownerContext(), store.VerificationAccess{TaskID: "verification-http", UserID: f.owner.ID}, store.VerificationPageRequest{Kind: kind, ContextID: contextID, Limit: 50})
+			add("verification "+kind, page, err)
+		}
+		orders, err := f.st.ListTaskWorkOrders(f.ctx, "verification-http")
+		add("orders", orders, err)
+		jobs, err := f.st.ListJobs(f.ctx, "verification-http")
+		add("jobs", jobs, err)
 	}
 }
 
 func boundsObservation(t *testing.T) boundsRequest {
-	s, worker, id := verificationHTTPFixture(t)
-	st := s.Store.(store.Backend)
+	f, worker, id := boundsVerification(t)
+	s, st := f.server, f.st
 	call := func(name string, args map[string]any) any {
 		t.Helper()
 		args["workspace_id"], args["work_order_id"], args["session_id"], args["client_token"] = "demo", id, "session", "token"
@@ -443,30 +606,19 @@ func boundsObservation(t *testing.T) boundsRequest {
 		Revisions: prepared.Revisions, GoverningPins: prepared.GoverningPins, SafeInputs: map[string]json.RawMessage{}, Environment: environment, Artifacts: []core.VerificationArtifactReference{},
 		Payload: core.JSONPayload(core.StateObservationPayload{Target: "fixture", Method: "read", CapturedAt: at, Value: core.JSONPayload("observed")}),
 	}}})
-	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
-	_, err = st.BootstrapIdentity(ctx, config.FirstOperatorIdentity{OrganizationName: "Bounds", Email: "owner@example.test", DisplayName: "Owner"}, boundsOwnerToken)
-	requireOKHTTP(t, err)
-	owner, err := st.VerifyPersonalAccessToken(ctx, boundsOwnerToken)
-	requireOKHTTP(t, err)
+	// The claim's person has no role, so roles count only from here on.
 	s.Workspaces = st
-	f := &boundsFixture{t: t, st: st, ctx: ctx, owner: owner, server: s}
-	_, err = st.GrantWorkspaceRole(f.ownerContext(), owner.Email, "demo", core.WorkspaceRoleOperator)
-	requireOKHTTP(t, err)
 	body := boundsJSON(t, map[string]any{"context_id": contextID, "run_id": run.ID, "idempotency_key": "observation", "fact": "The fixture is ready.", "supporting": []any{map[string]any{"evidence_id": "support"}}})
-	return f.request("/v1/tasks/verification-http/verification/observations?workspace_id=demo", body, func() (any, error) {
-		return s.Store.(store.VerificationReader).ReadVerificationPage(f.ownerContext(), store.VerificationAccess{TaskID: "verification-http", UserID: owner.ID}, store.VerificationPageRequest{Kind: "evidence", ContextID: contextID, Limit: 50})
-	})
+	return f.request("/v1/tasks/verification-http/verification/observations?workspace_id=demo", body, f.verificationRows(contextID, "contexts", "evidence"))
 }
 
 func boundsVerificationPrepare(t *testing.T) boundsRequest {
-	s, ctx, id := verificationHTTPFixture(t)
-	s.Credentials = staticCredentialVerifier{boundsOwnerToken: {ID: "pat-fixture", OwnerUserID: "fixture", Kind: core.CredentialUser, Scope: core.CredentialScopeUser}}
-	return boundsRequest{
-		server: s, path: "/v1/work-orders/" + id + "/verification/prepare-verification",
-		header: map[string]string{"Authorization": "Bearer " + boundsOwnerToken, "X-Workspace-ID": "demo"},
-		body:   `{"workspace_id":"demo","session_id":"session","client_token":"token","request_key":"bounds"}`,
-		rows:   func() any { return boundsEvents(t, ctx, s.Store) },
-	}
+	f, _, id := boundsVerification(t)
+	request := f.request("/v1/work-orders/"+id+"/verification/prepare-verification", `{"workspace_id":"demo","session_id":"session","client_token":"token","request_key":"bounds"}`, f.verificationRows("", "contexts"))
+	request.header["X-Workspace-ID"] = "demo"
+	// The order's claim belongs to the person of verificationHTTPFixture.
+	f.server.Credentials = staticCredentialVerifier{boundsOwnerToken: {ID: "pat-fixture", OwnerUserID: "fixture", Kind: core.CredentialUser, Scope: core.CredentialScopeUser}}
+	return request
 }
 
 func boundsContextRefresh(t *testing.T) boundsRequest {
@@ -476,28 +628,36 @@ func boundsContextRefresh(t *testing.T) boundsRequest {
 	return boundsRequest{
 		server: f.server, path: "/v1/work-orders/" + f.order + "/context-refresh", body: f41292JSON(t, body),
 		header: map[string]string{"Authorization": "Bearer pat-" + f.person.OwnerUserID},
-		rows:   func() any { return boundsEvents(t, f.ctx, f.st) },
+		rows:   func() boundsRecords { return boundsEvents(t, f.ctx, f.st) },
 	}
 }
 
 func boundsReviewSeats(t *testing.T) boundsRequest {
 	_, st := seatHTTPFixture(t, nil)
-	members := &membershipFixture{workspaces: []core.Workspace{{ID: "alpha"}}, roles: map[string]map[string]core.WorkspaceRole{"operator": {"alpha": core.WorkspaceRoleOperator}, "contributor": {"alpha": core.WorkspaceRoleContributor}}}
+	members := &membershipFixture{workspaces: []core.Workspace{{ID: "alpha"}}, roles: map[string]map[string]core.WorkspaceRole{"operator": {"alpha": core.WorkspaceRoleOperator}}}
 	server := NewServer(st)
 	server.Workspaces, server.Memberships = members, members
 	server.WorkOrders = &workorder.Service{Store: st}
 	server.Credentials = staticCredentialVerifier{
-		boundsOwnerToken:    {ID: "pat_operator", OwnerUserID: "operator", Kind: core.CredentialUser, Scope: core.CredentialScopeUser},
-		"contributor-token": {ID: "pat_contributor", OwnerUserID: "contributor", Kind: core.CredentialUser, Scope: core.CredentialScopeUser},
+		boundsOwnerToken: {ID: "pat_operator", OwnerUserID: "operator", Kind: core.CredentialUser, Scope: core.CredentialScopeUser},
+		"other-token":    {ID: "pat_other", OwnerUserID: "other", Kind: core.CredentialUser, Scope: core.CredentialScopeUser},
 	}
 	return boundsRequest{
 		server: server, path: "/v1/tasks/seat-http/review-round/seats?workspace_id=alpha", body: `{"request_id":"bounds","reason":"second opinion","add":1}`,
 		header: map[string]string{"Authorization": "Bearer " + boundsOwnerToken},
-		rows: func() any {
+		person: func(role core.WorkspaceRole) string {
+			members.roles["other"] = map[string]core.WorkspaceRole{"alpha": role}
+			return "other-token"
+		},
+		rows: func() boundsRecords {
 			ctx := store.WithWorkspace(t.Context(), "alpha")
+			records := boundsEvents(t, ctx, st)
+			add := records.add(t)
 			orders, err := st.ListTaskWorkOrders(ctx, "seat-http")
-			requireOKHTTP(t, err)
-			return []any{orders, boundsEvents(t, ctx, st)}
+			add("orders", orders, err)
+			jobs, err := st.ListJobs(ctx, "seat-http")
+			add("jobs", jobs, err)
+			return records
 		},
 	}
 }
@@ -505,7 +665,7 @@ func boundsReviewSeats(t *testing.T) boundsRequest {
 // boundsRoutes lists every route that this file covers.
 func boundsRoutes() []boundsRoute {
 	const demo = "?workspace_id=demo"
-	owner := func(path, body string, seed func(*boundsFixture), rows func(*boundsFixture) func() (any, error)) func(*testing.T) boundsRequest {
+	owner := func(path, body string, seed func(*boundsFixture), rows func(*boundsFixture) func(boundsAdd)) func(*testing.T) boundsRequest {
 		return func(t *testing.T) boundsRequest {
 			f := newBoundsFixture(t)
 			if seed != nil {
@@ -514,110 +674,138 @@ func boundsRoutes() []boundsRoute {
 			return f.request(path, body, rows(f))
 		}
 	}
-	requirements := func(f *boundsFixture) func() (any, error) { return f.requirementRows }
-	designs := func(f *boundsFixture) func() (any, error) { return f.designRows }
-	members := func(f *boundsFixture) func() (any, error) { return f.memberRows }
-	sessions := func(f *boundsFixture) func() (any, error) { return f.planningRows }
-	monitored := func(f *boundsFixture) func() (any, error) { return f.monitorRows }
-	onlyEvents := func(*boundsFixture) func() (any, error) { return nil }
+	requirements := func(f *boundsFixture) func(boundsAdd) { return f.requirementRows }
+	designs := func(f *boundsFixture) func(boundsAdd) { return f.designRows }
+	members := func(f *boundsFixture) func(boundsAdd) { return f.memberRows }
+	sessions := func(f *boundsFixture) func(boundsAdd) { return f.planningRows }
+	monitored := func(f *boundsFixture) func(boundsAdd) { return f.monitorRows }
+	onlyEvents := func(*boundsFixture) func(boundsAdd) { return nil }
 	mcpTask := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"create_task","arguments":{"workspace_id":"demo","body":"Bound the body.","repo":"conveyor","idempotency_key":"bounds"}}}`
 
 	return []boundsRoute{
-		{key: "POST /v1/sign-in/redeem", limit: 4096, status: 200, answer: []string{`"onboarding_required":true`, `"email":"owner@example.test"`}, issuesCookie: true, setup: func(t *testing.T) boundsRequest {
+		{key: "POST /v1/sign-in/redeem", limit: 4096, status: 200, writes: []string{"events", "sessions", "sign-in links"}, answer: []string{`"onboarding_required":true`, `"email":"owner@example.test"`}, issuesCookie: true, setup: func(t *testing.T) boundsRequest {
 			f := newBoundsFixture(t)
 			link, err := f.st.IssueSignInLink(f.ctx, f.owner.Email)
 			requireOKHTTP(t, err)
 			request := f.request("/v1/sign-in/redeem", boundsJSON(t, map[string]string{"token": link.Value}), nil)
 			request.header = map[string]string{}
+			request.confirm = func(t *testing.T, answer boundsAnswer) {
+				t.Helper()
+				f.requireSession(t, answer, true)
+				if want := []string{"used " + link.Value}; !slices.Equal(f.identity.links, want) {
+					t.Fatal("the request did not use the seeded link once")
+				}
+				if _, _, err := f.st.RedeemSignInLink(f.ctx, link.Value); !errors.Is(err, core.ErrInvalidCredential) {
+					t.Fatalf("second use of the seeded link: err=%v, want a refusal", err)
+				}
+			}
 			return request
 		}},
-		{key: "POST /v1/users", limit: 4096, status: 200, answer: []string{`{"accepted":true}`}, setup: owner("/v1/users", `{"email":"new@example.test","display_name":"New"}`, func(f *boundsFixture) {
+		{key: "POST /v1/users", limit: 4096, status: 200, writes: []string{"events", "invitations", "members"}, answer: []string{`{"accepted":true}`}, setup: owner("/v1/users", `{"email":"new@example.test","display_name":"New"}`, func(f *boundsFixture) {
 			_, err := f.st.GrantWorkspaceRole(f.ownerContext(), "new@example.test", "demo", core.WorkspaceRoleViewer)
 			requireOKHTTP(f.t, err)
 		}, members)},
-		{key: "POST /v1/workspaces/{workspace_id}/members", limit: 4096, status: 201, answer: []string{`"email":"member@example.test"`, `"role":"viewer"`}, setup: owner("/v1/workspaces/demo/members", `{"email":"member@example.test","role":"viewer"}`, func(f *boundsFixture) {
+		{key: "POST /v1/workspaces/{workspace_id}/members", limit: 4096, status: 201, writes: []string{"events", "members"}, answer: []string{`"email":"member@example.test"`, `"role":"viewer"`}, setup: owner("/v1/workspaces/demo/members", `{"email":"member@example.test","role":"viewer"}`, func(f *boundsFixture) {
 			_, err := f.st.ProvisionIdentityUser(f.ctx, "member@example.test", "Member")
 			requireOKHTTP(f.t, err)
 		}, members)},
-		{key: "POST /v1/tokens", limit: 4096, status: 201, answer: []string{`"label":"laptop"`, `"value":"cv_pat_`}, setup: owner("/v1/tokens", `{"label":"laptop"}`, nil, func(f *boundsFixture) func() (any, error) {
-			return func() (any, error) {
+		{key: "POST /v1/tokens", limit: 4096, status: 201, writes: []string{"access tokens", "events"}, answer: []string{`"label":"laptop"`, `"value":"cv_pat_`}, setup: owner("/v1/tokens", `{"label":"laptop"}`, nil, func(f *boundsFixture) func(boundsAdd) {
+			return func(add boundsAdd) {
 				tokens, err := f.st.ListOwnPersonalAccessTokens(f.ctx, f.owner.ID)
-				var rows []string
-				for _, token := range tokens {
-					rows = append(rows, token.ID+" "+token.Label)
+				// Admission can write the time of the last use.
+				for i := range tokens {
+					tokens[i].LastUsedAt = nil
 				}
-				return rows, err
+				add("access tokens", tokens, err)
 			}
 		})},
-		{key: "POST /v1/requirements/{id}/versions/{version}/confirm", limit: 1 << 20, status: 200, answer: []string{`"requirement":`, `"current_version":1`}, setup: owner("/v1/requirements/req-bounds/versions/1/confirm"+demo, `{"note":"Agreed."}`, func(f *boundsFixture) { f.requirement(false) }, requirements)},
-		{key: "POST /v1/requirements/{id}/versions/{version}/dismiss", limit: 1 << 20, status: 200, answer: []string{`"requirement":`, `"version":`}, setup: owner("/v1/requirements/req-bounds/versions/1/dismiss"+demo, `{"note":"Not now."}`, func(f *boundsFixture) { f.requirement(false) }, requirements)},
-		{key: "POST /v1/system-designs/{id}/versions/{version}/confirm", limit: 1 << 20, status: 200, answer: []string{`"document":`, `"current_version":1`}, setup: owner("/v1/system-designs/design-bounds/versions/1/confirm"+demo, `{"note":"Agreed."}`, func(f *boundsFixture) { f.design(false) }, designs)},
-		{key: "POST /v1/system-designs/{id}/versions/{version}/dismiss", limit: 1 << 20, status: 200, answer: []string{`"document":`, `"version":`}, setup: owner("/v1/system-designs/design-bounds/versions/1/dismiss"+demo, `{"note":"Not now."}`, func(f *boundsFixture) { f.design(false) }, designs)},
-		{key: "POST /v1/monitor/observations", limit: 1 << 20, status: 202, answer: []string{`"occurrence_id":"commit:abc"`}, setup: owner("/v1/monitor/observations"+demo, `{"repository":"conveyor","kind":"direct_push","occurrence_id":"commit:abc","source_url":"https://github.com/acme/conveyor/commit/abc","commit_sha":"abc"}`, nil, monitored)},
-		{key: "POST /v1/monitor/drift/{id}/resolve", limit: 1 << 20, status: 200, answer: []string{`"id":"drift-bounds"`, `"outcome":"conflict_resolved"`}, setup: owner("/v1/monitor/drift/drift-bounds/resolve"+demo, `{"outcome":"conflict_resolved"}`, func(f *boundsFixture) {
+		{key: "POST /v1/requirements/{id}/versions/{version}/confirm", limit: 1 << 20, status: 200, writes: []string{"events", "requirement events", "requirement versions", "requirements"}, answer: []string{`"requirement":`, `"current_version":1`}, setup: owner("/v1/requirements/req-bounds/versions/1/confirm"+demo, `{"note":"Agreed."}`, func(f *boundsFixture) { f.requirement(false) }, requirements)},
+		{key: "POST /v1/requirements/{id}/versions/{version}/dismiss", limit: 1 << 20, status: 200, writes: []string{"events", "requirement events", "requirement versions", "requirements"}, answer: []string{`"requirement":`, `"version":`}, setup: owner("/v1/requirements/req-bounds/versions/1/dismiss"+demo, `{"note":"Not now."}`, func(f *boundsFixture) { f.requirement(false) }, requirements)},
+		{key: "POST /v1/system-designs/{id}/versions/{version}/confirm", limit: 1 << 20, status: 200, writes: []string{"design events", "design versions", "designs", "events"}, answer: []string{`"document":`, `"current_version":1`}, setup: owner("/v1/system-designs/design-bounds/versions/1/confirm"+demo, `{"note":"Agreed."}`, func(f *boundsFixture) { f.design(false) }, designs)},
+		{key: "POST /v1/system-designs/{id}/versions/{version}/dismiss", limit: 1 << 20, status: 200, writes: []string{"design events", "design versions", "designs", "events"}, answer: []string{`"document":`, `"version":`}, setup: owner("/v1/system-designs/design-bounds/versions/1/dismiss"+demo, `{"note":"Not now."}`, func(f *boundsFixture) { f.design(false) }, designs)},
+		{key: "POST /v1/monitor/observations", limit: 1 << 20, status: 202, writes: []string{"drift", "events", "monitor activity", "observations", "tasks"}, answer: []string{`"occurrence_id":"commit:abc"`}, setup: owner("/v1/monitor/observations"+demo, `{"repository":"conveyor","kind":"direct_push","occurrence_id":"commit:abc","source_url":"https://github.com/acme/conveyor/commit/abc","commit_sha":"abc"}`, nil, monitored)},
+		{key: "POST /v1/monitor/drift/{id}/resolve", limit: 1 << 20, status: 200, writes: []string{"drift", "events", "monitor activity"}, answer: []string{`"id":"drift-bounds"`, `"outcome":"conflict_resolved"`}, setup: owner("/v1/monitor/drift/drift-bounds/resolve"+demo, `{"outcome":"conflict_resolved"}`, func(f *boundsFixture) {
 			requireOKHTTP(f.t, f.st.CreateTask(f.ctx, core.Task{ID: "drift-task", Workspace: "demo", Repo: "conveyor", Title: "Reconcile", State: core.TaskQueued, CreatedAt: time.Now().UTC()}))
 			_, _, err := f.st.RecordDrift(f.ctx, monitor.Drift{ID: "drift-bounds", WorkspaceID: "demo", Repository: "conveyor", Kind: monitor.DirectPush, SourceURL: "https://github.com/acme/conveyor/commit/abc", CommitSHA: "abc", TaskID: "drift-task", DetectedAt: time.Now().UTC()})
 			requireOKHTTP(f.t, err)
 		}, monitored)},
-		{key: "POST /v1/planning-sessions/{id}/abandon", limit: 1 << 20, status: 200, answer: []string{`"id":"session-bounds"`, `"abandoned"`}, setup: owner("/v1/planning-sessions/session-bounds/abandon"+demo, `{"reason":"No longer needed."}`, (*boundsFixture).planningSession, sessions)},
-		{key: "POST /v1/requirements/{id}/archive", limit: 1 << 20, status: 200, answer: []string{`"id":"req-bounds"`}, setup: owner("/v1/requirements/req-bounds/archive"+demo, `{"superseded_by":[]}`, func(f *boundsFixture) { f.requirement(true) }, requirements)},
-		{key: "POST /v1/system-designs/{id}/archive", limit: 1 << 20, status: 200, answer: []string{`"id":"design-bounds"`}, setup: owner("/v1/system-designs/design-bounds/archive"+demo, `{"superseded_by":[]}`, func(f *boundsFixture) { f.design(true) }, designs)},
-		{key: "POST /v1/requirements", limit: 8 << 20, status: 201, answer: []string{`"requirement":`, `"id":"req-fresh"`}, setup: func(t *testing.T) boundsRequest {
+		{key: "POST /v1/planning-sessions/{id}/abandon", limit: 1 << 20, status: 200, writes: []string{"events", "planning events", "planning sessions"}, answer: []string{`"id":"session-bounds"`, `"abandoned"`}, setup: owner("/v1/planning-sessions/session-bounds/abandon"+demo, `{"reason":"No longer needed."}`, (*boundsFixture).planningSession, sessions)},
+		{key: "POST /v1/requirements/{id}/archive", limit: 1 << 20, status: 200, writes: []string{"events", "requirement events", "requirements"}, answer: []string{`"id":"req-bounds"`}, setup: owner("/v1/requirements/req-bounds/archive"+demo, `{"superseded_by":[]}`, func(f *boundsFixture) { f.requirement(true) }, requirements)},
+		{key: "POST /v1/system-designs/{id}/archive", limit: 1 << 20, status: 200, writes: []string{"design events", "designs", "events"}, answer: []string{`"id":"design-bounds"`}, setup: owner("/v1/system-designs/design-bounds/archive"+demo, `{"superseded_by":[]}`, func(f *boundsFixture) { f.design(true) }, designs)},
+		{key: "POST /v1/requirements", limit: 8 << 20, status: 201, writes: []string{"events", "requirement events", "requirement versions", "requirements"}, answer: []string{`"requirement":`, `"id":"req-fresh"`}, setup: func(t *testing.T) boundsRequest {
 			f := newBoundsFixture(t)
 			return f.request("/v1/requirements"+demo, boundsJSON(t, map[string]string{"id": "req-fresh", "title": "Fresh", "content": boundsRequirement}), f.requirementRows)
 		}},
-		{key: "POST /v1/requirements/{id}/versions", limit: 8 << 20, status: 201, answer: []string{`"requirement_id":"req-bounds"`, `"version":2`}, setup: func(t *testing.T) boundsRequest {
+		{key: "POST /v1/requirements/{id}/versions", limit: 8 << 20, status: 201, writes: []string{"events", "requirement events", "requirement versions", "requirements"}, answer: []string{`"requirement_id":"req-bounds"`, `"version":2`}, setup: func(t *testing.T) boundsRequest {
 			f := newBoundsFixture(t)
 			f.requirement(true)
 			return f.request("/v1/requirements/req-bounds/versions"+demo, boundsJSON(t, map[string]string{"content": boundsRequirement + "\n\nMore."}), f.requirementRows)
 		}},
-		{key: "POST /v1/system-designs", limit: 8 << 20, status: 201, answer: []string{`"document":`, `"id":"design-fresh"`}, setup: func(t *testing.T) boundsRequest {
+		{key: "POST /v1/system-designs", limit: 8 << 20, status: 201, writes: []string{"design events", "design versions", "designs", "events"}, answer: []string{`"document":`, `"id":"design-fresh"`}, setup: func(t *testing.T) boundsRequest {
 			f := newBoundsFixture(t)
 			return f.request("/v1/system-designs"+demo, boundsJSON(t, map[string]string{"id": "design-fresh", "title": "Fresh", "category": "Architecture", "content": boundsDesign}), f.designRows)
 		}},
-		{key: "POST /v1/system-designs/{id}/versions", limit: 8 << 20, status: 201, answer: []string{`"document_id":"design-bounds"`, `"version":2`}, setup: func(t *testing.T) boundsRequest {
+		{key: "POST /v1/system-designs/{id}/versions", limit: 8 << 20, status: 201, writes: []string{"design events", "design versions", "designs", "events"}, answer: []string{`"document_id":"design-bounds"`, `"version":2`}, setup: func(t *testing.T) boundsRequest {
 			f := newBoundsFixture(t)
 			f.design(true)
 			return f.request("/v1/system-designs/design-bounds/versions"+demo, boundsJSON(t, map[string]string{"content": boundsDesign + "\n\nMore."}), f.designRows)
 		}},
-		{key: "POST /v1/decisions", limit: 8 << 20, status: 201, answer: []string{`"statement":"Bound bodies."`, `"status":"proposed"`}, setup: owner("/v1/decisions"+demo, `{"statement":"Bound bodies.","context":"Bodies were unbounded.","alternatives_rejected":"A router-wide limit."}`, nil, func(f *boundsFixture) func() (any, error) {
-			return func() (any, error) { return f.st.ListDecisions(f.ctx) }
+		{key: "POST /v1/decisions", limit: 8 << 20, status: 201, writes: []string{"decisions", "events"}, answer: []string{`"statement":"Bound bodies."`, `"status":"proposed"`}, setup: owner("/v1/decisions"+demo, `{"statement":"Bound bodies.","context":"Bodies were unbounded.","alternatives_rejected":"A router-wide limit."}`, nil, func(f *boundsFixture) func(boundsAdd) {
+			return func(add boundsAdd) {
+				decisions, err := f.st.ListDecisions(f.ctx)
+				add("decisions", decisions, err)
+			}
 		})},
-		{key: "POST /v1/workspaces", limit: 2 << 20, status: 201, answer: []string{`"id":"fresh"`, `"config_version":1`}, setup: boundsWorkspaceCreate},
-		{key: "PUT /v1/workspaces/{workspace_id}/config", limit: 2 << 20, status: 200, answer: []string{`"version":2`, `"implement":"45m"`}, setup: boundsConfigPut("/v1/workspaces/demo/config")},
-		{key: "PUT /v1/workspace/config", limit: 2 << 20, status: 200, answer: []string{`"version":2`, `"implement":"45m"`}, setup: boundsConfigPut("/v1/workspace/config" + demo)},
-		{key: "POST /v1/sign-in/password", limit: 4096, status: 200, answer: []string{`"email":"owner@example.test"`, `"expires_at":`}, issuesCookie: true, setup: boundsPasswordSignIn},
-		{key: "PUT /v1/me", limit: 4096, status: 200, answer: []string{`"display_name":"Renamed"`}, setup: func(t *testing.T) boundsRequest {
+		{key: "POST /v1/workspaces", limit: 2 << 20, status: 201, writes: []string{"configurations", "events", "members", "subforums", "workspaces"}, answer: []string{`"id":"fresh"`, `"config_version":1`}, setup: boundsWorkspaceCreate},
+		{key: "PUT /v1/workspaces/{workspace_id}/config", limit: 2 << 20, status: 200, writes: []string{"configurations", "events", "workspaces"}, answer: []string{`"version":2`, `"implement":"45m"`}, setup: boundsConfigPut("/v1/workspaces/demo/config")},
+		{key: "PUT /v1/workspace/config", limit: 2 << 20, status: 200, writes: []string{"configurations", "events", "workspaces"}, answer: []string{`"version":2`, `"implement":"45m"`}, setup: boundsConfigPut("/v1/workspace/config" + demo)},
+		{key: "POST /v1/sign-in/password", limit: 4096, status: 200, writes: []string{"events", "sessions", "sign-in attempts"}, answer: []string{`"email":"owner@example.test"`, `"expires_at":`}, issuesCookie: true, setup: boundsPasswordSignIn},
+		{key: "PUT /v1/me", limit: 4096, status: 200, writes: []string{"account", "events"}, answer: []string{`"display_name":"Renamed"`}, setup: func(t *testing.T) boundsRequest {
 			f := newBoundsFixture(t)
-			request := f.request("/v1/me", `{"display_name":"Renamed"}`, func() (any, error) { return f.st.VerifyPersonalAccessToken(f.ctx, boundsOwnerToken) })
+			request := f.request("/v1/me", `{"display_name":"Renamed"}`, func(add boundsAdd) {
+				account, err := f.st.VerifyPersonalAccessToken(f.ctx, boundsOwnerToken)
+				add("account", account, err)
+			})
 			_, request.header = f.linkSession()
 			return request
 		}},
-		{key: "POST /v1/password", limit: 2048, status: 204, setup: func(t *testing.T) boundsRequest {
+		{key: "POST /v1/password", limit: 2048, status: 204, writes: []string{"events", "passwords"}, setup: func(t *testing.T) boundsRequest {
 			f := newBoundsFixture(t)
 			request := f.request("/v1/password", `{"current_password":"`+boundsPassword+`","new_password":"another correct horse battery"}`, nil)
 			request.header = f.passwordSession()
+			request.confirm = func(t *testing.T, _ boundsAnswer) {
+				t.Helper()
+				if _, _, err := f.st.SignInWithPassword(f.ctx, f.owner.Email, "another correct horse battery"); err != nil {
+					t.Fatalf("sign-in with the new password: %v", err)
+				}
+			}
 			return request
 		}},
-		{key: "POST /v1/work-orders/{id}/context-refresh", limit: 8192, status: 200, answer: []string{`"observation_id":`, `"observation_recorded":true`}, setup: boundsContextRefresh},
-		{key: "POST /v1/planning-sessions", limit: 1 << 20, status: 201, answer: []string{`"goal":"requirement"`}, setup: owner("/v1/planning-sessions"+demo, `{"goal":"requirement"}`, nil, sessions)},
-		{key: "POST /v1/planning-sessions/{id}/messages", limit: 1 << 20, status: 200, answer: []string{"Name the repository.", "data: [DONE]"}, setup: boundsPlanningMessage("messages")},
-		{key: "POST /v1/planning-sessions/{id}/chat", limit: 1 << 20, status: 200, answer: []string{"Name the repository.", "data: [DONE]"}, setup: boundsPlanningMessage("chat")},
-		{key: "POST /mcp", limit: 8 << 20, status: 200, answer: []string{`{"jsonrpc":"2.0","id":1,"result":{}}`}, readOnly: true, setup: owner("/mcp", `{"jsonrpc":"2.0","id":1,"method":"ping"}`, nil, onlyEvents)},
-		{key: "POST /mcp tools/call", limit: 8 << 20, status: 200, answer: []string{`"id":2`, `Bound the body.`}, setup: owner("/mcp", mcpTask, nil, onlyEvents)},
-		{key: "POST /v1/work-orders/{id}/verification/{operation}", limit: 8 << 20, status: 200, answer: []string{`"Contexts":[{`, `"TaskID":"verification-http"`}, setup: boundsVerificationPrepare},
-		{key: "POST /v1/tasks/{id}/verification/observations", limit: 64 << 10, status: 200, answer: []string{`"EvidenceIDs":["`}, setup: boundsObservation},
-		{key: "POST /v1/artifacts/{id}/metadata-repair", limit: 1 << 20, status: 200, answer: []string{`"image/jpeg"`}, setup: func(t *testing.T) boundsRequest {
+		{key: "POST /v1/work-orders/{id}/context-refresh", limit: 8192, status: 200, writes: []string{"events"}, answer: []string{`"observation_id":`, `"observation_recorded":true`}, setup: boundsContextRefresh},
+		{key: "POST /v1/planning-sessions", limit: 1 << 20, status: 201, writes: []string{"events", "planning events", "planning messages", "planning sessions"}, answer: []string{`"goal":"requirement"`}, setup: owner("/v1/planning-sessions"+demo, `{"goal":"requirement"}`, nil, sessions)},
+		{key: "POST /v1/planning-sessions/{id}/messages", limit: 1 << 20, status: 200, writes: []string{"events", "planning events", "planning messages", "planning sessions"}, answer: []string{"Name the repository.", "data: [DONE]"}, setup: boundsPlanningMessage("messages")},
+		{key: "POST /v1/planning-sessions/{id}/chat", limit: 1 << 20, status: 200, writes: []string{"events", "planning events", "planning messages", "planning sessions"}, answer: []string{"Name the repository.", "data: [DONE]"}, setup: boundsPlanningMessage("chat")},
+		{key: "POST /mcp", limit: 8 << 20, status: 200, answer: []string{`{"jsonrpc":"2.0","id":1,"result":{}}`}, setup: owner("/mcp", `{"jsonrpc":"2.0","id":1,"method":"ping"}`, nil, onlyEvents)},
+		{key: "POST /mcp tools/call", limit: 8 << 20, status: 200, writes: []string{"events", "tasks"}, answer: []string{`"id":2`, `Bound the body.`}, setup: owner("/mcp", mcpTask, nil, onlyEvents)},
+		{key: "POST /v1/work-orders/{id}/verification/{operation}", limit: 8 << 20, status: 200, writes: []string{"events", "verification contexts"}, answer: []string{`"Contexts":[{`, `"TaskID":"verification-http"`}, setup: boundsVerificationPrepare},
+		{key: "POST /v1/tasks/{id}/verification/observations", limit: 64 << 10, status: 200, writes: []string{"events", "verification evidence"}, answer: []string{`"EvidenceIDs":["`}, setup: boundsObservation},
+		{key: "POST /v1/artifacts/{id}/metadata-repair", limit: 1 << 20, status: 200, writes: []string{"artifacts", "events", "repair receipt"}, answer: []string{`"image/jpeg"`}, setup: func(t *testing.T) boundsRequest {
 			f := newBoundsFixture(t)
 			artifact, err := f.st.CreateArtifact(f.ctx, core.Artifact{Name: "legacy", ContentType: "application/binary"}, testimage.JPEG("bounds"))
 			requireOKHTTP(t, err)
-			return f.request("/v1/artifacts/"+artifact.ID+"/metadata-repair"+demo, `{"expected_old_content_type":"application/binary","new_content_type":"image/jpeg","request_id":"bounds"}`, f.artifactRows)
+			return f.request("/v1/artifacts/"+artifact.ID+"/metadata-repair"+demo, `{"expected_old_content_type":"application/binary","new_content_type":"image/jpeg","request_id":"bounds"}`, func(add boundsAdd) {
+				f.artifactRows(add)
+				// A dry run writes nothing. It conflicts with the stored receipt
+				// of the same request ID and is refused another way without one.
+				_, err := f.st.RepairArtifactMetadata(f.ownerContext(), store.ArtifactRepairRequest{ArtifactID: artifact.ID, ExpectedOldContentType: "application/binary", NewContentType: "image/png", RequestID: "bounds", DryRun: true})
+				add("repair receipt", fmt.Sprint(err), nil)
+			})
 		}},
-		{key: "POST /v1/tasks/{id}/review-round/seats", limit: 1 << 20, status: 200, answer: []string{`"task_id":"seat-http"`}, setup: boundsReviewSeats},
-		{key: "POST /v1/tasks/{id}/review-rounds/{round}/summaries", limit: 1 << 20, status: 201, answer: []string{`"review_round":1`, `"version":1`}, setup: boundsSummary},
-		{key: "POST /v1/reference-documents", limit: 2112 << 10, status: 201, answer: []string{`"name":"Guide"`, `"version":1`}, form: true, setup: boundsReferenceCreate},
-		{key: "POST /v1/reference-documents/{id}/versions", limit: 2112 << 10, status: 201, answer: []string{`"version":2`}, form: true, setup: boundsReferenceSupersede},
-		{key: "POST /v1/artifacts", limit: 26 << 20, status: 201, answer: []string{`"name":"note.txt"`, `"role":"task_context"`}, form: true, setup: boundsArtifactUpload},
+		{key: "POST /v1/tasks/{id}/review-round/seats", limit: 1 << 20, status: 200, writes: []string{"events", "jobs", "orders"}, answer: []string{`"task_id":"seat-http"`}, setup: boundsReviewSeats},
+		{key: "POST /v1/tasks/{id}/review-rounds/{round}/summaries", limit: 1 << 20, status: 201, writes: []string{"events", "summaries"}, answer: []string{`"review_round":1`, `"version":1`}, setup: boundsSummary},
+		{key: "POST /v1/reference-documents", limit: 2112 << 10, status: 201, writes: []string{"events", "reference documents", "reference events", "reference versions"}, answer: []string{`"name":"Guide"`, `"version":1`}, form: true, setup: boundsReferenceCreate},
+		{key: "POST /v1/reference-documents/{id}/versions", limit: 2112 << 10, status: 201, writes: []string{"events", "reference documents", "reference events", "reference versions"}, answer: []string{`"version":2`}, form: true, setup: boundsReferenceSupersede},
+		{key: "POST /v1/artifacts", limit: 26 << 20, status: 201, writes: []string{"artifact content", "artifacts"}, answer: []string{`"name":"note.txt"`, `"role":"task_context"`}, form: true, setup: boundsArtifactUpload},
 	}
 }
 
@@ -807,6 +995,17 @@ func TestBodyBoundsRoutes(t *testing.T) {
 	if want := strings.Fields(strings.ReplaceAll(boundsChangedRoutes, " ", "~")); !slices.Equal(strings.Fields(strings.ReplaceAll(strings.Join(keys, "\n"), " ", "~")), want) {
 		t.Fatalf("covered routes:\n%s\nwant:%s", strings.Join(keys, "\n"), boundsChangedRoutes)
 	}
+	// No route here writes the event log, so this proves that a write to it is seen.
+	t.Run("event log", func(t *testing.T) {
+		f := newBoundsFixture(t)
+		request := f.request("", "", nil)
+		before := request.rows()
+		_, err := f.st.Log().Append(f.ctx, "demo", "bounds/1", eventlog.ExpectNew, []eventlog.NewEvent{{Kind: "bounds.checked"}})
+		requireOKHTTP(t, err)
+		if changed := before.changed(request.rows()); !slices.Equal(changed, []string{"event log"}) {
+			t.Fatalf("changed=%q, want the event log", changed)
+		}
+	})
 	for _, route := range boundsRoutes() {
 		t.Run(route.key, func(t *testing.T) {
 			for _, shape := range []struct {
@@ -828,19 +1027,19 @@ func TestBodyBoundsRoutes(t *testing.T) {
 					}
 					return io.MultiReader(padding, strings.NewReader(request.body)), length
 				}
-				before := boundsJSON(t, request.rows())
+				before := request.rows()
 				over, length := body(route.limit + 1)
 				answer := request.send(t, route.method(), over, length)
 				boundsRequireTooLarge(t, shape.name, answer.status, answer.header, answer.body)
+				if changed := before.changed(request.rows()); len(changed) != 0 {
+					t.Fatalf("%s: the refused request changed stored rows or events: %v", shape.name, changed)
+				}
 				if shape.declared {
 					if answer.arrival != (boundsArrival{length: route.limit + 1, declared: fmt.Sprint(route.limit + 1)}) {
 						t.Fatalf("%s: arrival=%+v, want the declared length and no read", shape.name, answer.arrival)
 					}
 				} else if answer.arrival != (boundsArrival{length: -1, chunked: true, read: route.limit + 1}) {
 					t.Fatalf("%s: arrival=%+v, want a chunked body of %d bytes", shape.name, answer.arrival, route.limit+1)
-				}
-				if boundsJSON(t, request.rows()) != before {
-					t.Fatalf("%s: the refused request changed stored rows or events", shape.name)
 				}
 
 				exact, length := body(route.limit)
@@ -849,8 +1048,11 @@ func TestBodyBoundsRoutes(t *testing.T) {
 				if answer.arrival.read != route.limit || answer.arrival.chunked == shape.declared {
 					t.Fatalf("%s at the limit: arrival=%+v, want %d bytes read", shape.name, answer.arrival, route.limit)
 				}
-				if changed := boundsJSON(t, request.rows()) != before; changed == route.readOnly {
-					t.Fatalf("%s at the limit: rows changed=%v, want %v", shape.name, changed, !route.readOnly)
+				if changed := before.changed(request.rows()); !slices.Equal(changed, route.writes) {
+					t.Fatalf("%s at the limit: the request changed %q, want %q", shape.name, changed, route.writes)
+				}
+				if request.confirm != nil {
+					request.confirm(t, answer)
 				}
 			}
 
@@ -953,19 +1155,19 @@ func TestBodyBoundsWholeTails(t *testing.T) {
 	junk := bytes.Repeat([]byte("x"), 26<<20+1)
 	refuse := func(t *testing.T, label string, request boundsRequest, method string, size int64, parts ...io.Reader) {
 		t.Helper()
-		before := boundsJSON(t, request.rows())
+		before := request.rows()
 		answer := request.send(t, method, io.MultiReader(parts...), size)
 		boundsRequireTooLarge(t, label, answer.status, answer.header, answer.body)
-		if boundsJSON(t, request.rows()) != before {
-			t.Fatalf("%s: the refused request changed stored rows or events", label)
+		if changed := before.changed(request.rows()); len(changed) != 0 {
+			t.Fatalf("%s: the refused request changed stored rows or events: %v", label, changed)
 		}
 	}
 	accept := func(t *testing.T, label string, route boundsRoute, request boundsRequest, size int64, parts ...io.Reader) {
 		t.Helper()
-		before := boundsJSON(t, request.rows())
+		before := request.rows()
 		route.requireSuccess(t, label, request.send(t, route.method(), io.MultiReader(parts...), size))
-		if boundsJSON(t, request.rows()) == before {
-			t.Fatalf("%s: the accepted request wrote nothing", label)
+		if changed := before.changed(request.rows()); !slices.Equal(changed, route.writes) {
+			t.Fatalf("%s: the request changed %q, want %q", label, changed, route.writes)
 		}
 	}
 
@@ -1037,7 +1239,7 @@ func TestBodyBoundsWholeTails(t *testing.T) {
 			// taken when the handler returns, before the HTTP server cleans up.
 			files := boundsTempFiles(t)
 			request := route.setup(t)
-			before := boundsJSON(t, request.rows())
+			before := request.rows()
 			head, end, _ := strings.Cut(boundsForm(map[string]string{"name": "Large"}, form.filename, form.media, "CONTENT"), "CONTENT")
 			overhead := int64(len(head) + len(end))
 			unclosed := strings.TrimSuffix(request.body, "--"+boundsBoundary+"--\r\n")
@@ -1066,12 +1268,12 @@ func TestBodyBoundsWholeTails(t *testing.T) {
 					t.Fatalf("%s: %d temporary files remain", tc.name, left)
 				}
 			}
-			if boundsJSON(t, request.rows()) != before {
-				t.Fatal("a refused form changed stored rows or events")
+			if changed := before.changed(request.rows()); len(changed) != 0 {
+				t.Fatalf("a refused form changed stored rows or events: %v", changed)
 			}
 			response, _ := request.serve(t, route.method(), strings.NewReader(request.body), -1)
-			if response.Code != route.status || boundsJSON(t, request.rows()) == before {
-				t.Fatalf("valid form: status=%d body=%.300q, want %d and a write", response.Code, response.Body, route.status)
+			if changed := before.changed(request.rows()); response.Code != route.status || !slices.Equal(changed, route.writes) {
+				t.Fatalf("valid form: status=%d body=%.300q changed=%q, want %d and %q", response.Code, response.Body, changed, route.status, route.writes)
 			}
 			if left := files(); left != 0 {
 				t.Fatalf("valid form: %d temporary files remain", left)
@@ -1138,24 +1340,34 @@ var boundsInputs = []struct {
 	{"trailing text", func(valid string) string { return valid + ` x` }},
 }
 
+// boundsLockFailure cannot take the lock of a side effect.
+type boundsLockFailure struct{ store.Store }
+
+func (boundsLockFailure) WithTaskSideEffectLock(context.Context, string, func(context.Context) error) error {
+	return errors.New("lock unavailable")
+}
+
+// boundsPlainStore is a store without the verification methods.
+type boundsPlainStore struct{ store.Store }
+
 // TestBodyBoundsReaderParity proves that the limit changed nothing else. Every
 // check before the body still answers first and reads no byte of it. Every
 // body within the limit keeps its answer.
 func TestBodyBoundsReaderParity(t *testing.T) {
-	viewer := func(t *testing.T, r *boundsRequest) {
-		t.Helper()
-		st := r.server.Store.(store.Backend)
-		ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
-		owner, err := st.VerifyPersonalAccessToken(ctx, boundsOwnerToken)
-		requireOKHTTP(t, err)
-		f := &boundsFixture{t: t, st: st, ctx: ctx, owner: owner}
-		user, err := st.ProvisionIdentityUser(ctx, "viewer@example.test", "Viewer")
-		requireOKHTTP(t, err)
-		_, err = st.GrantWorkspaceRole(f.ownerContext(), user.Email, "demo", core.WorkspaceRoleViewer)
-		requireOKHTTP(t, err)
-		token, err := st.IssueOwnPersonalAccessToken(store.WithActor(ctx, store.Actor{ID: store.UserActorID(user.ID), Role: core.ActorUser}), user.ID, "viewer")
-		requireOKHTTP(t, err)
-		r.header["Authorization"] = "Bearer " + token.Value
+	as := func(role core.WorkspaceRole) func(*testing.T, *boundsRequest) {
+		return func(_ *testing.T, r *boundsRequest) {
+			r.header = map[string]string{"Authorization": "Bearer " + r.person(role)}
+		}
+	}
+	token := func(value string) func(*testing.T, *boundsRequest) {
+		return func(_ *testing.T, r *boundsRequest) { r.header["Authorization"] = "Bearer " + value }
+	}
+	session := func(header map[string]string) func(*testing.T, *boundsRequest) {
+		return func(_ *testing.T, r *boundsRequest) {
+			r.server.InvitationSessions = &invitationSessionFixture{credential: core.AuthenticatedCredential{ID: "ses_1", OwnerUserID: "usr_1", Kind: core.CredentialUser, Scope: core.CredentialScopeUser, Method: core.CredentialMethodSession}}
+			r.header = maps.Clone(header)
+			r.header["Cookie"] = dashboardSessionCookie + "=session"
+		}
 	}
 	set := func(change func(*Server)) func(*testing.T, *boundsRequest) {
 		return func(_ *testing.T, r *boundsRequest) { change(r.server) }
@@ -1174,77 +1386,132 @@ func TestBodyBoundsReaderParity(t *testing.T) {
 		change func(*testing.T, *boundsRequest)
 		status int
 		text   string
+		// method replaces the method of the route.
+		method string
+		// empty declares an empty body.
+		empty bool
 	}
-	noSignIn := check{"no sign-in service", set(func(s *Server) { s.InvitationSessions = nil }), 404, "sign-in unavailable\n"}
-	noMonitor := check{"no monitor", set(func(s *Server) { s.Monitor = nil }), 501, "monitor is not configured\n"}
-	noOrders := check{"no work-order service", set(func(s *Server) { s.WorkOrders = nil }), 503, "work-order service unavailable\n"}
-	token := func(value string) func(*testing.T, *boundsRequest) {
-		return func(_ *testing.T, r *boundsRequest) { r.header["Authorization"] = "Bearer " + value }
-	}
-	noProof := check{"no session proof", drop("X-Conveyor-CSRF"), 403, "CSRF proof required\n"}
-	noOrigin := check{"no origin", drop("Origin"), 403, "invalid request origin\n"}
-	noSession := check{"access token", bearer, 400, "session required\n"}
+	noSignIn := check{name: "no sign-in service", change: set(func(s *Server) { s.InvitationSessions = nil }), status: 404, text: "sign-in unavailable\n"}
+	noMonitor := check{name: "no monitor", change: set(func(s *Server) { s.Monitor = nil }), status: 501, text: "monitor is not configured\n"}
+	noOrders := check{name: "no work-order service", change: set(func(s *Server) { s.WorkOrders = nil }), status: 503, text: "work-order service unavailable\n"}
+	noSession := check{name: "access token", change: bearer, status: 400, text: "session required\n"}
 	config := []check{
-		{"no configuration store", set(func(s *Server) { s.ConfigStore = nil }), 404, "workspace config unavailable\n"},
-		{"no If-Match", drop("If-Match"), 428, `"error":"if_match_required"`},
+		{name: "lock not taken", change: set(func(s *Server) { s.Store = boundsLockFailure{s.Store} }), status: 500, text: "internal server error\n"},
+		{name: "no configuration store", change: set(func(s *Server) { s.ConfigStore = nil }), status: 404, text: "workspace config unavailable\n"},
+		{name: "no deployment", change: set(func(s *Server) { s.Deployment = nil }), status: 404, text: "workspace config unavailable\n"},
+		{name: "no If-Match", change: drop("If-Match"), status: 428, text: `"error":"if_match_required"`},
 	}
 	messages := []check{
-		{"no planning service", set(func(s *Server) { s.Planning = nil }), 503, "planning service unavailable\n"},
-		{"unknown session", path("session-bounds", "session-missing"), 404, "session-missing"},
+		{name: "no planning service", change: set(func(s *Server) { s.Planning = nil }), status: 503, text: "planning service unavailable\n"},
+		{name: "unknown session", change: path("session-bounds", "session-missing"), status: 404, text: "session-missing"},
 	}
+	restore := func(answer string) []check {
+		return []check{{name: "restore reads no body", change: path("/archive", "/restore"), status: 200, text: answer}}
+	}
+	getMCP := []check{{name: "GET", status: 405, text: "method not allowed\n", method: http.MethodGet}}
 	checks := map[string][]check{
-		"POST /v1/sign-in/redeem":                             {noSignIn},
-		"POST /v1/sign-in/password":                           {noSignIn, noProof, noOrigin},
-		"POST /v1/users":                                      {{"no account service", set(func(s *Server) { s.IdentityProvisioner = nil }), 404, "user provisioning unavailable\n"}},
-		"POST /v1/tokens":                                     {{"no token service", set(func(s *Server) { s.PersonalTokens = nil }), 404, "personal access tokens unavailable\n"}},
-		"POST /v1/monitor/observations":                       {noMonitor},
-		"POST /v1/monitor/drift/{id}/resolve":                 {noMonitor},
-		"POST /v1/workspaces":                                 {{"no deployment", set(func(s *Server) { s.Deployment = nil }), 404, "workspace creation unavailable\n"}},
-		"PUT /v1/workspaces/{workspace_id}/config":            config,
-		"PUT /v1/workspace/config":                            config,
-		"PUT /v1/me":                                          {{"no profile service", set(func(s *Server) { s.OwnProfiles = nil }), 404, "profile unavailable\n"}, noProof, noOrigin, noSession},
-		"POST /v1/password":                                   {noProof, noOrigin, noSession},
-		"POST /v1/planning-sessions/{id}/messages":            messages,
-		"POST /v1/planning-sessions/{id}/chat":                messages,
-		"POST /v1/work-orders/{id}/verification/{operation}":  {{"unknown operation", path("prepare-verification", "guess-verification"), 404, "404 page not found\n"}},
-		"POST /v1/artifacts/{id}/metadata-repair":             {{"no named workspace", path("?workspace_id=demo", ""), 400, "workspace_id is required for artifact metadata repair\n"}},
-		"POST /v1/tasks/{id}/review-round/seats":              {noOrders, {"role without the capability", token("contributor-token"), 404, canonicalWorkspaceNotFoundBody()}},
-		"POST /v1/tasks/{id}/review-rounds/{round}/summaries": {noOrders, {"role without the capability", token("pat-usr_viewer"), 404, canonicalWorkspaceNotFoundBody()}, {"round is not a number", path("/review-rounds/1/", "/review-rounds/one/"), 400, "invalid_argument: review round must be an integer\n"}},
+		"POST /v1/sign-in/redeem": {noSignIn},
+		"POST /v1/sign-in/password": {
+			noSignIn,
+			{name: "no session proof", change: drop("X-Conveyor-CSRF"), status: 403, text: "CSRF proof required\n"},
+			{name: "no origin", change: drop("Origin"), status: 403, text: "invalid request origin\n"},
+		},
+		"POST /v1/users":                          {{name: "no account service", change: set(func(s *Server) { s.IdentityProvisioner = nil }), status: 404, text: "user provisioning unavailable\n"}},
+		"POST /v1/tokens":                         {{name: "no token service", change: set(func(s *Server) { s.PersonalTokens = nil }), status: 404, text: "personal access tokens unavailable\n"}},
+		"POST /v1/monitor/observations":           {noMonitor},
+		"POST /v1/monitor/drift/{id}/resolve":     {noMonitor},
+		"POST /v1/planning-sessions/{id}/abandon": {{name: "declared empty body", status: 200, text: `"abandoned"`, empty: true}},
+		"POST /v1/requirements/{id}/archive":      restore(`"id":"req-bounds"`),
+		"POST /v1/system-designs/{id}/archive":    restore(`"id":"design-bounds"`),
+		"POST /v1/workspaces": {
+			{name: "no workspace store", change: set(func(s *Server) { s.Workspaces = nil }), status: 404, text: "workspace creation unavailable\n"},
+			{name: "no deployment", change: set(func(s *Server) { s.Deployment = nil }), status: 404, text: "workspace creation unavailable\n"},
+		},
+		"PUT /v1/workspaces/{workspace_id}/config": config,
+		"PUT /v1/workspace/config":                 config,
+		"PUT /v1/me":                               {{name: "no profile service", change: set(func(s *Server) { s.OwnProfiles = nil }), status: 404, text: "profile unavailable\n"}, noSession},
+		"POST /v1/password":                        {noSession},
+		"POST /v1/planning-sessions/{id}/messages": messages,
+		"POST /v1/planning-sessions/{id}/chat":     messages,
+		"POST /mcp":                                getMCP,
+		"POST /mcp tools/call":                     getMCP,
+		"POST /v1/work-orders/{id}/verification/{operation}": {
+			{name: "unknown operation", change: path("prepare-verification", "guess-verification"), status: 404, text: "404 page not found\n"},
+			{name: "GET", status: 405, text: "method not allowed\n", method: http.MethodGet},
+		},
+		"POST /v1/tasks/{id}/verification/observations": {{name: "no verification store", change: set(func(s *Server) { s.Store = boundsPlainStore{s.Store} }), status: 404, text: "verification access refused\n"}},
+		"POST /v1/artifacts/{id}/metadata-repair":       {{name: "no named workspace", change: path("?workspace_id=demo", ""), status: 400, text: "workspace_id is required for artifact metadata repair\n"}},
+		"POST /v1/tasks/{id}/review-round/seats":        {noOrders},
+		"POST /v1/tasks/{id}/review-rounds/{round}/summaries": {
+			noOrders,
+			{name: "round is not a number", change: path("/review-rounds/1/", "/review-rounds/one/"), status: 400, text: "invalid_argument: review round must be an integer\n"},
+		},
+	}
+	// admission lists the checks in front of the handler. It follows how the
+	// router mounts the route: open, for an agent's bearer, or for a person.
+	admission := func(route boundsRoute, request boundsRequest) []check {
+		all := []check{{name: "environment key", change: token("cv_env_key"), status: 401, text: "unauthorized\n"}}
+		if !strings.HasPrefix(route.key, "POST /mcp") {
+			all = append(all, check{name: "OAuth token", change: token("cv_oat_token"), status: 401, text: "unauthorized\n"})
+		}
+		if strings.HasPrefix(route.key, "POST /v1/sign-in/") {
+			return all
+		}
+		all = append(all, check{name: "no credential", change: func(_ *testing.T, r *boundsRequest) {
+			delete(r.header, "Authorization")
+			delete(r.header, "Cookie")
+		}, status: 401, text: "unauthorized\n"})
+		if strings.HasPrefix(route.key, "POST /mcp") || strings.HasPrefix(route.key, "POST /v1/work-orders/") {
+			return all
+		}
+		all = append(all,
+			check{name: "session without proof", change: session(map[string]string{}), status: 403, text: "CSRF proof required\n"},
+			check{name: "session without origin", change: session(map[string]string{"X-Conveyor-CSRF": "1"}), status: 403, text: "invalid request origin\n"})
+		if route.key == "POST /v1/users" || route.key == "POST /v1/workspaces" {
+			return append(all, check{name: "not an administrator", change: as(core.WorkspaceRoleViewer), status: 404, text: canonicalWorkspaceNotFoundBody()})
+		}
+		for _, selector := range []string{"/v1/workspaces/demo/", "workspace_id=demo", "workspace_id=alpha"} {
+			if strings.Contains(request.path, selector) {
+				workspace := strings.NewReplacer("/v1/workspaces/", "", "workspace_id=", "", "/", "").Replace(selector)
+				all = append(all,
+					check{name: "two workspaces", change: func(_ *testing.T, r *boundsRequest) { r.header["X-Workspace-ID"] = "other" }, status: 400, text: `"error":"workspace_conflict"`},
+					check{name: "unknown workspace", change: path(selector, strings.Replace(selector, workspace, "missing", 1)), status: 404, text: canonicalWorkspaceNotFoundBody()},
+					check{name: "no role in the workspace", change: as(""), status: 404, text: canonicalWorkspaceNotFoundBody()},
+					check{name: "role without the capability", change: as(core.WorkspaceRoleViewer), status: 404, text: canonicalWorkspaceNotFoundBody()})
+			}
+		}
+		return all
 	}
 	for _, route := range boundsRoutes() {
 		t.Run("checks "+route.key, func(t *testing.T) {
-			oversized := func(r boundsRequest, method string) (*httptest.ResponseRecorder, int64) {
-				return r.serve(t, method, io.MultiReader(strings.NewReader(r.body), boundsPad(route.limit)), -1)
+			oversized := func(r boundsRequest, method string, length int64) (*httptest.ResponseRecorder, int64) {
+				return r.serve(t, method, io.MultiReader(strings.NewReader(r.body), boundsPad(route.limit)), length)
 			}
-			all := checks[route.key]
 			probe := route.setup(t)
-			if probe.header["Authorization"] != "" {
-				all = append([]check{{"no credential", drop("Authorization"), 401, "unauthorized\n"}}, all...)
-			}
-			if _, backend := probe.server.Store.(store.Backend); backend && (strings.Contains(probe.path, "workspace_id=demo") || strings.HasPrefix(probe.path, "/v1/workspaces/demo/")) {
-				all = append([]check{{"role without the capability", viewer, 404, canonicalWorkspaceNotFoundBody()}}, all...)
-			}
-			if strings.HasPrefix(route.key, "POST /mcp") {
-				response, read := oversized(probe, http.MethodGet)
-				if response.Code != http.StatusMethodNotAllowed || response.Body.String() != "method not allowed\n" || read != 0 {
-					t.Fatalf("GET: status=%d body=%.300q read=%d", response.Code, response.Body, read)
-				}
-			}
-			if len(all) == 0 {
-				t.Fatal("the route has no check before its body")
-			}
-			for _, check := range all {
+			var names []string
+			for _, check := range append(admission(route, probe), checks[route.key]...) {
+				names = append(names, check.name)
 				request := route.setup(t)
-				check.change(t, &request)
-				response, read := oversized(request, route.method())
+				method, length := route.method(), int64(-1)
+				if check.change != nil {
+					check.change(t, &request)
+				}
+				if check.empty {
+					length = 0
+				}
+				if check.method != "" {
+					method = check.method
+				}
+				response, read := oversized(request, method, length)
 				if response.Code != check.status || !strings.Contains(response.Body.String(), check.text) {
-					t.Fatalf("%s: status=%d body=%.300q, want %d %q", check.name, response.Code, response.Body, check.status, check.text)
+					t.Errorf("%s: status=%d body=%.300q, want %d %q", check.name, response.Code, response.Body, check.status, check.text)
 				}
 				if read != 0 {
-					t.Fatalf("%s: the handler read %d bytes before the check", check.name, read)
+					t.Errorf("%s: the handler read %d bytes before the check", check.name, read)
 				}
 			}
-			response, read := oversized(probe, route.method())
+			t.Logf("checks before the body: %s", strings.Join(names, ", "))
+			response, read := oversized(probe, route.method(), -1)
 			boundsRequireTooLarge(t, "admitted", response.Code, response.Header(), response.Body.String())
 			if read != route.limit+1 {
 				t.Fatalf("admitted: the handler read %d bytes, want %d", read, route.limit+1)
