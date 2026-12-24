@@ -1285,6 +1285,7 @@ func (s *Store) listWorkOrdersForTasks(ctx context.Context, taskIDs []string) ([
 	if err != nil {
 		return nil, err
 	}
+	rows = pgBatchFailureRows(ctx, "ListWorkOrdersForTasks", "orders", rows)
 	defer rows.Close()
 	orders := make([]core.WorkOrder, 0)
 	for rows.Next() {
@@ -1294,7 +1295,10 @@ func (s *Store) listWorkOrdersForTasks(ctx context.Context, taskIDs []string) ([
 		}
 		orders = append(orders, store.ProjectWorkOrderAt(order, time.Now().UTC()))
 	}
-	return orders, rows.Err()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return orders, nil
 }
 
 // ListTaskWorkOrders is the projected per-task read of detail and next-action

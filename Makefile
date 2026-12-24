@@ -71,6 +71,25 @@ GO_TEST_REQUIRE_TESTS = $(VALIDATION_CHILD_ENV) bash scripts/go-test-require-tes
 # -exec=true runs no test binary or TestMain. A build failure stops the recipe.
 go_test_compile = $(VALIDATION_CHILD_ENV) go test -exec=true -count=1 $(1)
 GO_INTEGRATION_FLAGS ?=
+# Two tests of the documentation declaration run each case on the store that
+# their subtest names. make test-go clears the database URLs and covers only
+# the memory store, so one PostgreSQL and one SingleStore shard run the other
+# two. The cases skip without a URL, so a skip fails here, and so does a test
+# that has no subtest for the store. $(1) is the store, $(2) the URL variable,
+# and $(3) the timeout.
+DOCS_DECLARATION_TESTS = TestDocumentationCorrectionRegressions TestProductionConflictFixDocumentationDiscovery
+define docs_declaration_tests
+@test -n "$${$(2):-}" || (echo "$(2) is required" >&2; exit 1)
+$(call go_test_compile,./internal/workorder)
+@status=0; \
+	out=$$($(GO_TEST_REQUIRE_TESTS) -v -p=1 ./internal/workorder -run '^($(call singlestore_pattern_list,$(DOCS_DECLARATION_TESTS)))$$/^$(1)$$' -count=1 -timeout=$(3) $(GO_INTEGRATION_FLAGS) 2>&1) || status=$$?; \
+	printf '%s\n' "$$out"; \
+	case "$$out" in *'--- SKIP'*) echo "a documentation declaration case was skipped on $(1)" >&2; exit 1;; esac; \
+	test "$$status" = 0 || exit "$$status"; \
+	for name in $(DOCS_DECLARATION_TESTS); do \
+		case "$$out" in *"--- PASS: $$name/$(1) "*) ;; *) echo "$$name ran no case on $(1)" >&2; exit 1;; esac; \
+	done
+endef
 DEV_COMPOSE := docker compose --env-file $(ENV_FILE) -f compose.dev.yaml
 
 .PHONY: all build image test-image release release-archives test-release web-deps web-typecheck ui dashboard-fresh test test-web test-ui test-ui-evidence compose-check test-integration test-integration-ci test-postgres test-db-identity test-db-up test-db-down vet plugin-check fmt fmt-check tidy clean db-up db-down run build-run dev test-validation-fixtures
@@ -365,6 +384,7 @@ _test-postgres-shard:
 	@test -n "$(POSTGRES_INTEGRATION_PACKAGES_$(POSTGRES_INTEGRATION_SHARD))" || (echo "unknown POSTGRES_INTEGRATION_SHARD '$(POSTGRES_INTEGRATION_SHARD)'; expected one of: $(POSTGRES_INTEGRATION_SHARDS)" >&2; exit 1)
 	$(call go_test_compile,$(POSTGRES_INTEGRATION_PACKAGES_$(POSTGRES_INTEGRATION_SHARD)))
 	$(GO_TEST_REQUIRE_TESTS) -v -p=1 $(call postgres_integration_args,$(POSTGRES_INTEGRATION_SHARD)) -count=1 -timeout=10m $(GO_INTEGRATION_FLAGS)
+	$(if $(filter runtime,$(POSTGRES_INTEGRATION_SHARD)),$(call docs_declaration_tests,postgres,CONVEYOR_TEST_DATABASE_URL,10m))
 
 # Keep the accepted work-order validation command explicit while sharing the
 # integration suite's isolated Postgres lifecycle.
@@ -534,6 +554,7 @@ _test-singlestore-shard:
 	@test -n "$(SINGLESTORE_INTEGRATION_PACKAGES_$(SINGLESTORE_INTEGRATION_SHARD))" || (echo "unknown SINGLESTORE_INTEGRATION_SHARD '$(SINGLESTORE_INTEGRATION_SHARD)'; expected one of: $(SINGLESTORE_INTEGRATION_SHARDS)" >&2; exit 1)
 	$(call go_test_compile,$(SINGLESTORE_INTEGRATION_PACKAGES_$(SINGLESTORE_INTEGRATION_SHARD)))
 	$(GO_TEST_REQUIRE_TESTS) -v -p=1 $(call singlestore_integration_args,$(SINGLESTORE_INTEGRATION_SHARD)) -count=1 $(GO_INTEGRATION_FLAGS)
+	$(if $(filter commands,$(SINGLESTORE_INTEGRATION_SHARD)),$(call docs_declaration_tests,singlestore,CONVEYOR_TEST_SINGLESTORE_URL,15m))
 
 # component-testing-strategy invariant 34: the real-engine reference kit runs only
 # in GitHub Actions, against the job's own service container, which this
