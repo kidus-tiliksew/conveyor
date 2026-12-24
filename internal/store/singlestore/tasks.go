@@ -464,7 +464,7 @@ func (s *Store) ListTasksForRecovery(ctx context.Context, taskIDs []string) (map
 	unique := slices.Clone(taskIDs)
 	slices.Sort(unique)
 	unique = slices.Compact(unique)
-	rows, err := documentRows(ctx, s.db, `SELECT id,state,next_stage,recovery_stage,setup_contract,approval_stale,reviewed_head_sha,refresh_head_sha FROM tasks WHERE workspace_id=? AND id IN (`+taskMapMarks(len(unique))+`)`, append([]any{ws}, taskMapArgs(unique)...)...)
+	rows, err := documentRows(ctx, s.db, `SELECT id,state,next_stage,recovery_stage,setup_contract,approval_stale,reviewed_head_sha,refresh_head_sha,polish_fast_close_active,polish_fallback_delta,polish_head_sha FROM tasks WHERE workspace_id=? AND id IN (`+taskMapMarks(len(unique))+`)`, append([]any{ws}, taskMapArgs(unique)...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -472,7 +472,7 @@ func (s *Store) ListTasksForRecovery(ctx context.Context, taskIDs []string) (map
 	for rows.Next() {
 		var t core.Task
 		var setup []byte
-		if err = rows.Scan(&t.ID, &t.State, &t.NextStage, &t.RecoveryStage, &setup, &t.ApprovalStale, &t.ReviewedHeadSHA, &t.RefreshHeadSHA); err != nil {
+		if err = rows.Scan(&t.ID, &t.State, &t.NextStage, &t.RecoveryStage, &setup, &t.ApprovalStale, &t.ReviewedHeadSHA, &t.RefreshHeadSHA, &t.PolishFastCloseActive, &t.PolishFallbackDelta, &t.PolishHeadSHA); err != nil {
 			return nil, err
 		}
 		if len(setup) > 0 {
@@ -1763,10 +1763,15 @@ func (s *Store) applyTaskCommandClaimedTx(ctx context.Context, tx *sql.Tx, id st
 			if state == core.TaskApproved || state == core.TaskMerged {
 				return fmt.Errorf("verification is required before approval or merge")
 			}
-			if command.NextStage == core.StageReview {
+			failure, failureErr := polishFailureTx(ctx, tx, before)
+			if failureErr != nil {
+				return failureErr
+			}
+			returns := store.ReviewReturnsToVerify(before, failure)
+			if command.NextStage == core.StageReview && returns {
 				command.NextStage = core.StageVerify
 			}
-			if command.RecoveryStage == core.StageReview {
+			if command.RecoveryStage == core.StageReview && returns {
 				command.RecoveryStage = core.StageVerify
 			}
 		}

@@ -234,14 +234,8 @@ func (m *memory) planRiskSeatsLocked(ctx context.Context, task core.Task, rating
 	if !task.SetupContract.Risk.Enforcing() {
 		return ReviewSeatAdditionPlan{}, false, nil
 	}
-	var orders []core.WorkOrder
-	for _, order := range m.workOrders {
-		if order.TaskID == task.ID && order.Stage == core.StageReview {
-			orders = append(orders, order)
-		}
-	}
 	plan, add, err := PlanRiskSeatAddition(RiskSeatAdditionInputs{
-		Workspace: task.Workspace, Task: task, Orders: orders, Events: m.events[task.ID],
+		Workspace: task.Workspace, Task: task, Orders: m.taskOrdersLocked(task.ID), Events: m.events[task.ID],
 		Records: m.reviewRoundSeatsLocked(task.Workspace, task.ID), Ratings: ratings, Trigger: trigger,
 		WorkspaceReviewSeats: seats.WorkspaceReviewSeats, QueueTimeout: seats.QueueTimeout, Now: time.Now().UTC(),
 	})

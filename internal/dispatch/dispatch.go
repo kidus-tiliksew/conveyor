@@ -440,14 +440,14 @@ func (d *Dispatcher) dispatchSnapshot(ctx context.Context, task core.Task, check
 	if !ok {
 		return fmt.Errorf("no route for stage %s", task.NextStage)
 	}
-	if task.NextStage == core.StageReview && task.SetupContract.VerifyStage {
+	if task.NextStage == core.StageReview && (task.SetupContract.VerifyStage || task.PolishFallbackDelta) {
 		// Readiness folds only this task's orders, read without authority
 		// snapshots (component-work-orders invariant 23).
 		orders, err := d.taskOrders(ctx, task.ID)
 		if err != nil {
 			return err
 		}
-		if !core.VerifyReviewReady(task, orders) {
+		if !core.ReviewRoundReady(task, orders) {
 			return fmt.Errorf("review requires completed verification for the submitted head")
 		}
 	}

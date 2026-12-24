@@ -221,10 +221,15 @@ func (s *Store) applyTaskCommandTx(ctx context.Context, tx pgx.Tx, q *db.Queries
 			if state == core.TaskApproved || state == core.TaskMerged {
 				return fmt.Errorf("verification is required before approval or merge")
 			}
-			if command.NextStage == core.StageReview {
+			failure, failureErr := polishFailureTx(ctx, tx, taskFromDB(before))
+			if failureErr != nil {
+				return failureErr
+			}
+			returns := store.ReviewReturnsToVerify(taskFromDB(before), failure)
+			if command.NextStage == core.StageReview && returns {
 				command.NextStage = core.StageVerify
 			}
-			if command.RecoveryStage == core.StageReview {
+			if command.RecoveryStage == core.StageReview && returns {
 				command.RecoveryStage = core.StageVerify
 			}
 		}
@@ -590,8 +595,8 @@ func retireWorkOrderSiblingsTx(ctx context.Context, tx pgx.Tx, q *db.Queries, wo
 func workOrderSupersessionGuardTx(ctx context.Context, tx pgx.Tx, workspaceID string, order core.WorkOrder, op core.RecoveryOperation) error {
 	var task core.Task
 	var policy []byte
-	if err := tx.QueryRow(ctx, `SELECT id,state,next_stage,recovery_stage,setup_contract,reviewed_head_sha,approval_stale,refresh_head_sha FROM tasks WHERE workspace_id=$1 AND id=$2 FOR UPDATE`, workspaceID, order.TaskID).
-		Scan(&task.ID, &task.State, &task.NextStage, &task.RecoveryStage, &policy, &task.ReviewedHeadSHA, &task.ApprovalStale, &task.RefreshHeadSHA); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT id,state,next_stage,recovery_stage,setup_contract,reviewed_head_sha,approval_stale,refresh_head_sha,polish_fast_close_active,polish_fallback_delta,polish_head_sha FROM tasks WHERE workspace_id=$1 AND id=$2 FOR UPDATE`, workspaceID, order.TaskID).
+		Scan(&task.ID, &task.State, &task.NextStage, &task.RecoveryStage, &policy, &task.ReviewedHeadSHA, &task.ApprovalStale, &task.RefreshHeadSHA, &task.PolishFastCloseActive, &task.PolishFallbackDelta, &task.PolishHeadSHA); err != nil {
 		return err
 	}
 	if len(policy) > 0 {

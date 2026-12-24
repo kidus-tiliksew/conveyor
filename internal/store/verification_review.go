@@ -13,6 +13,11 @@ import (
 type VerificationReviewState struct {
 	Rows  []VerificationRow
 	Order core.WorkOrder
+	// VerifyOrders holds the orders that decide whether the task's polished
+	// commit failed verification (core.FailedPolishVerifyOrder), and the
+	// verify order whose failure the seat recorded. The store loads them, so a
+	// verdict never supplies the failure it cites.
+	VerifyOrders []core.WorkOrder
 }
 
 type VerificationReviewReader interface {
@@ -119,7 +124,11 @@ func ValidateSealedVerificationReview(task core.Task, decision *core.ReviewDecis
 		return notCurrent()
 	}
 	vc := verificationDecode[VerificationContext](row)
-	if vc.SealedAt == nil || vc.Result == nil || vc.Result.Submission.Outcome != "succeeded" || vc.Result.Binding.ContextID != vc.ID || vc.Result.Binding.ReviewScope != vc.ReviewScope || vc.Result.Binding.BaselineSHA != vc.BaselineSHA || !verificationEqual(vc.Result.Binding.Revisions, vc.Revisions) || !verificationEqual(vc.Result.Binding.GoverningPins, vc.GoverningPins) {
+	if vc.SealedAt == nil || vc.Result == nil || (vc.Result.Submission.Outcome != "succeeded" && !failedPolishCitation(task, state, vc)) || vc.Result.Binding.ContextID != vc.ID || vc.Result.Binding.ReviewScope != vc.ReviewScope || vc.Result.Binding.BaselineSHA != vc.BaselineSHA || !verificationEqual(vc.Result.Binding.Revisions, vc.Revisions) || !verificationEqual(vc.Result.Binding.GoverningPins, vc.GoverningPins) {
+		return notCurrent()
+	}
+	if failed := state.Order.FailedPolishContextID; failed != "" && failed != vc.ID {
+		// A seat that judges a failure cites that failure and no success.
 		return notCurrent()
 	}
 	for _, other := range state.Rows {
@@ -318,7 +327,7 @@ func reviewAuthorityDrift(contextPins, seatPins []core.VerificationPin) error {
 }
 
 func (m *memory) verificationReviewStateLocked(task core.Task, orderID string) VerificationReviewState {
-	state := VerificationReviewState{Order: m.workOrders[orderID]}
+	state := VerificationReviewState{Order: m.workOrders[orderID], VerifyOrders: m.taskOrdersLocked(task.ID)}
 	for key, row := range m.verificationRows {
 		if strings.HasPrefix(key, task.Workspace+"\x00") && row.TaskID == task.ID {
 			state.Rows = append(state.Rows, row)
@@ -338,12 +347,23 @@ func (m *memory) ReadVerificationReview(ctx context.Context, taskID, orderID str
 	return m.verificationReviewStateLocked(task, orderID), nil
 }
 
+// verifyReviewReadyLocked reports whether the submitted commit passed
+// verification. It guards an approval or a merge.
 func (m *memory) verifyReviewReadyLocked(task core.Task) bool {
+	return core.VerifyReviewReady(task, m.taskOrdersLocked(task.ID))
+}
+
+func (m *memory) polishFailureLocked(task core.Task) core.PolishFailure {
+	_, failure := core.FailedPolishVerifyOrder(task, m.taskOrdersLocked(task.ID))
+	return failure
+}
+
+func (m *memory) taskOrdersLocked(taskID string) []core.WorkOrder {
 	var orders []core.WorkOrder
 	for _, order := range m.workOrders {
-		if order.TaskID == task.ID {
+		if order.TaskID == taskID {
 			orders = append(orders, order)
 		}
 	}
-	return core.VerifyReviewReady(task, orders)
+	return orders
 }
