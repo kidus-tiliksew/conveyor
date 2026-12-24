@@ -473,8 +473,14 @@ func TestArchiveEmail(t *testing.T) {
 	t.Run("one read", func(t *testing.T) {
 		three := emailArgs()
 		three.RecipientUserID, three.RecipientWorkspaceIDs = secretRecipient, []string{"first", "second"}
-		// at is the read before which the workspace "first" is archived.
-		for at, want := range map[int]struct{ sends, lines int }{1: {0, 1}, 2: {1, 0}} {
+		// The workspace is archived before the read that at counts. From the
+		// second read on, it is the one that a read of its own had just passed.
+		for _, want := range []struct {
+			at           int
+			archived     string
+			sends, lines int
+		}{{2, "ws", 1, 0}, {3, "first", 1, 0}, {1, "first", 0, 1}} {
+			at := want.at
 			a := prepare()
 			reading, proceed := make(chan []string), make(chan struct{})
 			reads := 0
@@ -489,7 +495,7 @@ func TestArchiveEmail(t *testing.T) {
 			var err error
 			select {
 			case <-reading:
-				a.states.set("first", true, nil)
+				a.states.set(want.archived, true, nil)
 				proceed <- struct{}{}
 				err = arrives(t, "the end of the job", done)
 			case err = <-done:
@@ -499,7 +505,7 @@ func TestArchiveEmail(t *testing.T) {
 			if err != nil {
 				t.Fatalf("archive before read %d: err=%v, want the job complete", at, err)
 			}
-			archived := a.states.stored["first"].Archived
+			archived := a.states.stored[want.archived].Archived
 			if sends := len(a.sender.sent()); archived && sends != 0 {
 				t.Fatalf("archive before read %d: an email that shows the archived workspace left", at)
 			} else if sends != want.sends || len(a.logs.all()) != want.lines {

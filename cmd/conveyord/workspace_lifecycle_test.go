@@ -1238,11 +1238,12 @@ func TestArchiveMonitorPoll(t *testing.T) {
 		if err != nil || !open {
 			t.Fatalf("%s: the push is not accepted: open=%t err=%v", c.name, open, err)
 		}
-		if err := polls.PushedRef(ctx, "acme/app", "refs/heads/main"); err != nil {
-			t.Fatalf("%s: err=%v, want none, so nothing tries the push again", c.name, err)
-		}
+		err = polls.PushedRef(ctx, "acme/app", "refs/heads/main")
 		if requests != c.requests || tokens != 1 {
 			t.Fatalf("%s: %d GitHub requests with %d tokens, want %d and 1", c.name, requests, tokens, c.requests)
+		}
+		if err != nil {
+			t.Fatalf("%s: err=%v, want none, so nothing tries the push again", c.name, err)
 		}
 		if c.archived {
 			r.restore("alpha")

@@ -1395,6 +1395,12 @@ func TestArchiveDetachedWork(t *testing.T) {
 			state.overtake(t, change)
 			h.settle()
 		}
+		// A dropped job claims nothing, so the version is due after the restore.
+		inputs, err := h.st.ReadFeedbackInputs(h.ctx, []string{h.environment.ID})
+		requireOKHTTP(t, err)
+		if slices.ContainsFunc(inputs.Resolutions, func(r store.FeedbackResolution) bool { return strings.HasPrefix(commits[1], r.Commit) }) {
+			t.Fatalf("queued feedback of the archived workspace claimed a version: %+v", inputs.Resolutions)
+		}
 		signal(2)
 		h.settle()
 		if got := h.forge.count(); got != live {
@@ -1609,7 +1615,7 @@ func testArchiveFeedbackRequests(t *testing.T) {
 	}
 
 	// The token is a request of its own, so an archive during it stops the read
-	// that wanted it.
+	// that wanted it. A signal asks for the token right before its first read.
 	for _, change := range []string{"live", "archive", "archive and restore"} {
 		h := newTokenHarness(t, commits...)
 		state := newArchiveAtCheck(h.st)
@@ -1624,7 +1630,8 @@ func testArchiveFeedbackRequests(t *testing.T) {
 			}
 			return forgeFor(token, identity)
 		}
-		h.server.requestFeedbackAnswers("alpha", missing)
+		h.server.enqueueFeedbackSignal("alpha", store.FeedbackSignal{EnvironmentID: h.environment.ID, ArrivedAt: h.clock(),
+			Services: []store.FeedbackSignalService{{Name: "app", Repository: "app", Versions: []store.FeedbackSignalVersion{{Commit: commits[0]}}}}})
 		h.settle()
 		if calls := h.forge.count(); h.provider.count() != 1 || calls != 0 != (change == "live") {
 			t.Fatalf("%s during the token request: tokens=%d requests=%d", change, h.provider.count(), calls)
