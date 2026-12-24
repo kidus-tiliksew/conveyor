@@ -42,7 +42,9 @@ type kitForgeRepo struct {
 	limitedSymlink bool
 	// files, when set, is the whole commit at head. It replaces manifests
 	// and roots.
-	files     []kitisolation.File
+	files []kitisolation.File
+	// lostBlob names an object of files whose read answers 404.
+	lostBlob  string
 	head      string
 	manifests map[string]string
 	roots     map[string][]string
@@ -155,7 +157,7 @@ func newKitForge(t *testing.T, private string, repos map[string]*kitForgeRepo) *
 				}
 			}
 			for _, file := range repo.files {
-				if file.Mode != "160000" && file.OID() == blob {
+				if file.Mode != "160000" && file.OID() == blob && blob != repo.lostBlob {
 					_ = json.NewEncoder(w).Encode(map[string]any{"encoding": "base64", "content": base64.StdEncoding.EncodeToString([]byte(file.Body)), "size": len(file.Body)})
 					return
 				}

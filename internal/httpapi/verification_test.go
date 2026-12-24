@@ -1969,6 +1969,11 @@ type isolationPrepareFixture struct {
 
 func newIsolationPrepareFixture(t *testing.T, private string, files []kitisolation.File, other *kitForgeRepo) *isolationPrepareFixture {
 	t.Helper()
+	return newIsolationPrepareRepo(t, private, &kitForgeRepo{files: files}, other)
+}
+
+func newIsolationPrepareRepo(t *testing.T, private string, repo, other *kitForgeRepo) *isolationPrepareFixture {
+	t.Helper()
 	b := store.NewVolatileBackend()
 	t.Cleanup(b.Close)
 	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
@@ -1979,10 +1984,11 @@ func newIsolationPrepareFixture(t *testing.T, private string, files []kitisolati
 		}
 	}
 	head := fixtureSHA("isolation-head")
+	repo.head = head
 	if other == nil {
 		other = &kitForgeRepo{head: fixtureSHA("isolation-other"), files: []kitisolation.File{{Path: "README.md", Mode: "100644", Body: "none"}}}
 	}
-	forge := newKitForge(t, private, map[string]*kitForgeRepo{"org/repo": {head: head, files: files}, "org/other": other})
+	forge := newKitForge(t, private, map[string]*kitForgeRepo{"org/repo": repo, "org/other": other})
 	cfg := &config.Config{Workspace: "demo", Repos: []config.Repo{{Name: "repo", URL: "https://github.com/org/repo", GitHub: "org/repo", Base: "main"}, {Name: "other", URL: "https://github.com/org/other", GitHub: "org/other", Base: "main"}}, Routing: config.Routing{Stages: map[string]config.StageRoute{"verify": {Execution: config.ExecutionMCP, TimeoutText: "1h", Timeout: time.Hour}}}}
 	_, err := b.BootstrapWorkspaceConfig(ctx, cfg)
 	must(err)
@@ -2141,6 +2147,17 @@ func TestPrepareIsolatedKitEntries(t *testing.T) {
 			if err != nil || len(interventions) != 1 || !strings.Contains(interventions[0].Comment, shape.Cause) {
 				t.Fatalf("feedback lost the cause %q: %+v %v", shape.Cause, interventions, err)
 			}
+			access := store.VerificationAccess{TaskID: f.task, WorkOrderID: f.id, WorkOrderAttemptID: got.Contexts[0].WorkOrderAttemptID, ClientToken: "token", Claim: core.WorkOrderClaimIdentity{ClaimantID: core.TaskRunClaimantID("fixture"), SessionID: "session"}}
+			sealed, err := f.s.Store.(store.VerificationStore).ReadVerification(f.ctx, access, contextID)
+			if err != nil || sealed.Contexts[0].Result == nil || sealed.Contexts[0].Result.Feedback == nil {
+				t.Fatalf("sealed feedback: %+v %v", sealed.Contexts, err)
+			}
+			grounds := sealed.Contexts[0].Result.Feedback.Grounds
+			if len(grounds) == 0 || !slices.ContainsFunc(grounds, func(g store.VerificationFeedbackGround) bool { return strings.Contains(g.Message, shape.Cause) }) || slices.ContainsFunc(grounds, func(g store.VerificationFeedbackGround) bool {
+				return g.Kind != store.VerificationFeedbackDeclarationDefect
+			}) {
+				t.Fatalf("feedback grounds = %+v", grounds)
+			}
 		})
 	}
 
@@ -2183,6 +2200,26 @@ func TestPrepareIsolatedKitEntries(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("unavailable", func(t *testing.T) {
+		// A link that GitHub does not deliver stops the whole repository. It
+		// blames no kit, and no valid kit runs on a partial read.
+		for _, shape := range kitisolation.Shapes() {
+			if shape.Name != "field" && shape.Name != "escape" && shape.Name != "gitlink" {
+				continue
+			}
+			files := shape.Commit(kitisolation.Script)
+			if got := newIsolationPrepareFixture(t, private, files, nil).snapshot("prepare_verification", prepare); !slices.Equal(isolationSubjects(got), valid) {
+				t.Fatalf("%s: control froze %v", shape.Name, isolationSubjects(got))
+			}
+			lost := kitisolation.File{Mode: "120000", Body: "check.sh"}.OID()
+			got := newIsolationPrepareRepo(t, private, &kitForgeRepo{files: files, lostBlob: lost}, nil).snapshot("prepare_verification", prepare)
+			receipt := got.Selections[0].Receipt
+			if len(isolationSubjects(got)) != 0 || len(receipt.Kits) != 0 || !slices.Equal(summaries(got), []string{"manifest=unavailable", "discovery.repo=unavailable"}) {
+				t.Fatalf("%s: a failed read froze %v with receipt %+v", shape.Name, isolationSubjects(got), receipt)
+			}
+		}
+	})
 
 	t.Run("duplicates/two repositories", func(t *testing.T) {
 		for _, tc := range []struct {
