@@ -1414,6 +1414,8 @@ type gateRig struct {
 	sent     atomic.Int64
 	// unread fails the state reads of deliveries.
 	unread atomic.Bool
+	// release lets the held answer go. A case that failed releases it, too.
+	release func()
 }
 
 // deliveryStates is the stored state as the receiver and its deliveries read
@@ -1446,6 +1448,7 @@ func (h heldDeliveries) RecordGitHubWebhookDelivery(ctx context.Context, workspa
 func newGateRig(t *testing.T, head string) *gateRig {
 	t.Helper()
 	g := &gateRig{forge: newGateForge(t, head)}
+	g.release = sync.OnceFunc(func() { close(g.forge.release) })
 	g.lifecycleRig = newLifecycleRig(t, rigOptions{hub: changes.NewHub(), forge: g.forge})
 	settings := rigSettings("alpha")
 	settings.Monitor = config.MonitorConfig{Enabled: true, Repositories: []string{"app"}, PollInterval: time.Minute, StartupWindow: time.Hour}
@@ -1463,6 +1466,7 @@ func newGateRig(t *testing.T, head string) *gateRig {
 	server.GitHubWebhookApplier = g.applier
 	g.receiver = server.Handler()
 	t.Cleanup(g.applier.Wait)
+	t.Cleanup(g.release)
 	return g
 }
 
@@ -1703,7 +1707,7 @@ func TestArchiveGitHubGate(t *testing.T) {
 						if restored {
 							g.restore("alpha")
 						}
-						close(g.forge.release)
+						g.release()
 						received(t, "the end of the entry", done)
 						if got := g.forge.seen(); !slices.Equal(got, live[:at]) {
 							t.Fatalf("after an archive during %s the entry sent %v, want nothing more", live[at-1], got[min(at, len(got)):])
@@ -1803,7 +1807,7 @@ func TestArchiveIssueWait(t *testing.T) {
 			before := g.forge.seen()
 			g.archive("alpha", "alpha")
 			g.restore("alpha")
-			close(g.forge.release)
+			g.release()
 			received(t, "the end of the first issue", ended)
 			received(t, "the end of the second issue", ended)
 			if got, tasks := g.forge.seen(), g.issueTasks(); !slices.Equal(got, before) || len(tasks) != 1 || tasks["github:acme/app#8"] == "" {

@@ -347,11 +347,14 @@ func (job feedbackJob) run(ctx context.Context) {
 
 // refusedFeedbackOutcomes keeps a refused request out of a version's stored
 // outcome. The claim of the version already set its next time, and a reason
-// would name a failure of GitHub that never happened.
+// would name a failure of GitHub that never happened. A refusal has no category
+// and no retry time, so the resolver gives it the reason of a request that got
+// no answer. Every other outcome is an answer that came before the refusal.
 type refusedFeedbackOutcomes struct{ store.FeedbackStore }
 
 func (s refusedFeedbackOutcomes) RecordFeedbackResolution(ctx context.Context, resolution store.FeedbackResolution) error {
-	if refused := store.WorkspaceWorkRefusal(ctx); refused != nil && !resolution.Resolved() {
+	unanswered := resolution.Reason == string(github.ForgeRequest) && resolution.NextAttemptAt.IsZero()
+	if refused := store.WorkspaceWorkRefusal(ctx); refused != nil && unanswered {
 		return refused
 	}
 	return s.FeedbackStore.RecordFeedbackResolution(ctx, resolution)

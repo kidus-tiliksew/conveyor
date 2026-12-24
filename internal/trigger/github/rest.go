@@ -94,14 +94,15 @@ func RequestRefused(err error) *RequestRefusedError {
 	return refused
 }
 
-// gated returns the client of one exchange. A redirect is a request of its own,
-// so it asks the gate too.
-func (c *restClient) gated(ctx context.Context) *http.Client {
+// GatedClient returns the client for one request under ctx. A redirect is a
+// request of its own, so it asks the gate, too. Without a gate the client is
+// returned as it is.
+func GatedClient(ctx context.Context, client *http.Client) *http.Client {
 	if ctx.Value(requestGateKey{}) == nil {
-		return c.http
+		return client
 	}
-	client, follow := *c.http, c.http.CheckRedirect
-	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+	gated, follow := *client, client.CheckRedirect
+	gated.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if err := CheckRequestGate(ctx); err != nil {
 			return err
 		}
@@ -114,7 +115,7 @@ func (c *restClient) gated(ctx context.Context) *http.Client {
 		}
 		return nil
 	}
-	return &client
+	return &gated
 }
 
 type restClient struct {
@@ -248,7 +249,7 @@ func (c *restClient) exchange(ctx context.Context, method, endpoint, accept stri
 	if err := CheckRequestGate(ctx); err != nil {
 		return nil, responseSignals{}, err
 	}
-	response, err := c.gated(ctx).Do(req)
+	response, err := GatedClient(ctx, c.http).Do(req)
 	if refused := RequestRefused(err); refused != nil {
 		if response != nil {
 			response.Body.Close()

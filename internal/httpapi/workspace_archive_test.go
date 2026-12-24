@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1664,6 +1665,24 @@ func testArchiveFeedbackRequests(t *testing.T) {
 		}
 	}
 
+	// What GitHub answered before the refusal stays the version's outcome.
+	answered := refusedFeedbackOutcomes{newFeedbackHarness(t).st.(store.FeedbackStore)}
+	carried := store.WithWorkspaceRun(store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "alpha"), store.WorkspaceRun{ID: "alpha", Restores: 7, State: newArchiveAtCheck(nil)})
+	_ = store.RunWorkspaceWork(carried, func(ctx context.Context) error {
+		if err := store.CheckWorkspaceRun(ctx); !store.WorkspaceWorkOver(err) {
+			t.Fatalf("the check of an ended run = %v", err)
+		}
+		writes := context.WithoutCancel(ctx)
+		if err := answered.RecordFeedbackResolution(writes, store.FeedbackResolution{Reason: string(github.ForgeRequest)}); !store.WorkspaceWorkOver(err) {
+			t.Fatalf("the outcome of the refused request = %v, want it refused", err)
+		}
+		limited := store.FeedbackResolution{Reason: string(github.ForgeRateLimited), NextAttemptAt: time.Now().Add(time.Hour)}
+		if err := answered.RecordFeedbackResolution(writes, limited); store.WorkspaceWorkOver(err) {
+			t.Fatal("an answer of GitHub from before the refusal is refused")
+		}
+		return nil
+	})
+
 	// An unreadable state sends nothing. The work stays eligible, and no later
 	// job waits for a token that nobody asked for.
 	h := newLinkingHarness(t)
@@ -1792,12 +1811,16 @@ func testArchiveModelRequests(t *testing.T) {
 		atSettings, atAnswer func(*archiveAtCheck)
 		requests             int
 		stored               bool
+		// status is the first answer, which is an error without it.
+		status int
 	}{
-		"live":                                    {nil, nil, 2, true},
-		"archive during the settings read":        {func(state *archiveAtCheck) { state.set(true) }, nil, 0, false},
-		"cycle during the settings read":          {(*archiveAtCheck).cycle, nil, 0, false},
-		"archive during an answer that is failed": {nil, func(state *archiveAtCheck) { state.set(true) }, 1, false},
-		"cycle during an answer that is failed":   {nil, (*archiveAtCheck).cycle, 1, false},
+		"live":                                    {nil, nil, 2, true, 0},
+		"live redirect":                           {nil, nil, 2, true, http.StatusTemporaryRedirect},
+		"cycle during a redirect":                 {nil, (*archiveAtCheck).cycle, 1, false, http.StatusTemporaryRedirect},
+		"archive during the settings read":        {func(state *archiveAtCheck) { state.set(true) }, nil, 0, false, 0},
+		"cycle during the settings read":          {(*archiveAtCheck).cycle, nil, 0, false, 0},
+		"archive during an answer that is failed": {nil, func(state *archiveAtCheck) { state.set(true) }, 1, false, 0},
+		"cycle during an answer that is failed":   {nil, (*archiveAtCheck).cycle, 1, false, 0},
 	} {
 		h := newCrateBriefingHarness(t)
 		state := newArchiveAtCheck(store.NewVolatileBackend())
@@ -1808,7 +1831,10 @@ func testArchiveModelRequests(t *testing.T) {
 				if c.atAnswer != nil {
 					c.atAnswer(state)
 				}
-				w.WriteHeader(http.StatusInternalServerError)
+				if c.status == http.StatusTemporaryRedirect {
+					w.Header().Set("Location", "/again")
+				}
+				w.WriteHeader(cmp.Or(c.status, http.StatusInternalServerError))
 				return
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"model": "served-model", "output": []any{map[string]any{"type": "message", "content": []any{map[string]any{"type": "output_text", "text": h.reply(t)}}}}, "usage": map[string]any{"input_tokens": 1, "output_tokens": 1}})

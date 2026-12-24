@@ -283,7 +283,7 @@ func (client *OpenAI) run(ctx context.Context, model string, input Input) (Resul
 		if err := store.CheckWorkspaceRun(ctx); err != nil {
 			return nil, 0, "", "", err
 		}
-		response, err := httpClient.Do(req)
+		response, err := github.GatedClient(ctx, httpClient).Do(req)
 		if err != nil {
 			return nil, 0, "", "", err
 		}
@@ -317,9 +317,10 @@ func (client *OpenAI) run(ctx context.Context, model string, input Input) (Resul
 	for try := 1; ; try++ {
 		attempts = try
 		raw, statusCode, status, requestID, err = attempt()
-		if github.RequestRefused(err) != nil {
-			// Background work of a workspace that stopped sent nothing.
-			return Result{}, err
+		if refused := github.RequestRefused(err); refused != nil {
+			// Background work of a workspace that stopped. The refusal alone
+			// is returned, because a redirect's error names the endpoint.
+			return Result{}, refused
 		}
 		// The audit transcript records this error too, and a credential in the
 		// endpoint's path is not a known value the redactor could find.
@@ -915,7 +916,7 @@ func (client *OpenAI) transcribe(ctx context.Context, endpoint string, attachmen
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 2 * time.Hour}
 	}
-	response, err := httpClient.Do(req)
+	response, err := github.GatedClient(ctx, httpClient).Do(req)
 	if err != nil {
 		return "", err
 	}
