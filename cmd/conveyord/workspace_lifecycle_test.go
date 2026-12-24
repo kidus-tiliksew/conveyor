@@ -195,6 +195,9 @@ type lifecycleRig struct {
 	merged atomic.Bool
 	jobs   chan string
 	hold   chan struct{}
+	// ending lets a held job end, so a failed case still stops.
+	ending   chan struct{}
+	stopOnce sync.Once
 }
 
 type rigOptions struct {
@@ -222,7 +225,7 @@ func rigSettings(workspace string) *config.Config {
 
 func newLifecycleRig(t *testing.T, options rigOptions) *lifecycleRig {
 	t.Helper()
-	r := &lifecycleRig{t: t, st: options.st, hub: options.hub, trace: &workTrace{}, observer: &runtimeObserver{}, converged: make(chan error, 1024), retries: make(chan time.Time), delays: make(chan time.Duration, 64), jobs: make(chan string, 64), hold: make(chan struct{})}
+	r := &lifecycleRig{t: t, st: options.st, hub: options.hub, trace: &workTrace{}, observer: &runtimeObserver{}, converged: make(chan error, 1024), retries: make(chan time.Time), delays: make(chan time.Duration, 64), jobs: make(chan string, 64), hold: make(chan struct{}), ending: make(chan struct{})}
 	r.ctx, r.cancel = context.WithCancel(store.WithActor(context.Background(), store.SystemActor()))
 	deployment := rigDeployment()
 	const token = "lifecycle-owner-token"
@@ -329,7 +332,10 @@ func newLifecycleRig(t *testing.T, options rigOptions) *lifecycleRig {
 	r.runtime.Register(queue.Registration{Kind: "demo", Handle: func(_ context.Context, job queue.Job) error {
 		r.jobs <- job.WorkspaceID + " " + job.ID
 		if options.holdJobs && job.WorkspaceID == "alpha" {
-			<-r.hold
+			select {
+			case <-r.hold:
+			case <-r.ending:
+			}
 		}
 		return nil
 	}})
@@ -376,6 +382,7 @@ func newLifecycleRig(t *testing.T, options rigOptions) *lifecycleRig {
 
 // stop ends the server's work and returns once none of it runs.
 func (r *lifecycleRig) stop() {
+	r.stopOnce.Do(func() { close(r.ending) })
 	r.cancel()
 	ctx, cancel := context.WithTimeout(context.Background(), lifecycleLimit)
 	defer cancel()
@@ -761,8 +768,10 @@ func TestArchiveDrain(t *testing.T) {
 	r.enqueue("alpha", "first")
 	r.enqueue("alpha", "second")
 	received(t, "the first job", r.jobs)
+	reached(t, "the watcher does not settle", r.watched)
+	converged := r.ended.Load()
 	r.archive("alpha", "alpha")
-	reached(t, "the watcher does not handle the archive", r.watched)
+	reached(t, "the watcher does not handle the archive", func() bool { return r.ended.Load() > converged && r.watched() })
 	// Another workspace works while the drain goes on.
 	r.enqueue("live", "control")
 	if job := received(t, "the live job", r.jobs); !strings.HasPrefix(job, "live ") {

@@ -28,25 +28,25 @@ import (
 type archiveStates struct {
 	mu       sync.Mutex
 	archived map[string]bool
-	err      error
+	errs     map[string]error
 	asked    chan string
 }
 
 func newArchiveStates() *archiveStates {
-	return &archiveStates{archived: map[string]bool{}, asked: make(chan string, 1024)}
+	return &archiveStates{archived: map[string]bool{}, errs: map[string]error{}, asked: make(chan string, 1024)}
 }
 
 func (a *archiveStates) set(workspace string, archived bool, err error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.archived[workspace], a.err = archived, err
+	a.archived[workspace], a.errs[workspace] = archived, err
 }
 
 func (a *archiveStates) open(_ context.Context, workspace string) (bool, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.asked <- workspace
-	return !a.archived[workspace], a.err
+	return !a.archived[workspace], a.errs[workspace]
 }
 
 const archiveLimit = 10 * time.Second
