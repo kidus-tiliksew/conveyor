@@ -271,7 +271,7 @@ func TestWorkspaceGitHubAppHTTPFlow(t *testing.T) {
 	}
 	// The callback stores the webhook secret GitHub's conversion returned
 	// (component-identity-membership, The webhook secret).
-	if secret, err := st.GetWorkspaceGitHubWebhookSecretForUse(store.WithWorkspace(t.Context(), "alpha"), "alpha"); err != nil || secret != "conversion-webhook-secret-from-github" {
+	if secret, _, err := st.GetWorkspaceGitHubWebhookSecretForUse(store.WithWorkspace(t.Context(), "alpha"), "alpha"); err != nil || secret != "conversion-webhook-secret-from-github" {
 		t.Fatalf("conversion webhook secret not stored: err=%v", err)
 	}
 	if got := call("GET", "/setup?installation_id=99&setup_action=install&state="+setupState, "session-a", "", false); got.Code != 422 {
@@ -485,11 +485,11 @@ func (s *appProofStore) RecordWorkspaceGitHubAppInstallation(ctx context.Context
 	return s.Backend.RecordWorkspaceGitHubAppInstallation(ctx, id, appID, installationID, account)
 }
 
-func (s *appProofStore) RecordGitHubWebhookDelivery(ctx context.Context, id, deliveryID, event string, at time.Time) (bool, error) {
+func (s *appProofStore) RecordGitHubWebhookDelivery(ctx context.Context, id, deliveryID, event string, at, verified time.Time) (bool, error) {
 	if err := s.enter(ctx, "receipt"); err != nil {
 		return false, err
 	}
-	return s.Backend.RecordGitHubWebhookDelivery(ctx, id, deliveryID, event, at)
+	return s.Backend.RecordGitHubWebhookDelivery(ctx, id, deliveryID, event, at, verified)
 }
 
 func (s *appProofStore) RecordGitHubInstallationFacts(ctx context.Context, id string, facts core.GitHubInstallationFacts) error {
@@ -1227,7 +1227,7 @@ type replacedAppSecrets struct {
 	replace func()
 }
 
-func (s replacedAppSecrets) GetWorkspaceGitHubWebhookSecretForUse(ctx context.Context, id string) (string, error) {
+func (s replacedAppSecrets) GetWorkspaceGitHubWebhookSecretForUse(ctx context.Context, id string) (string, time.Time, error) {
 	s.replace()
 	return s.appProofStore.GetWorkspaceGitHubWebhookSecretForUse(ctx, id)
 }

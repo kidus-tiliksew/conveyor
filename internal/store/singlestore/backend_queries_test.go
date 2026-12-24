@@ -310,10 +310,11 @@ func TestAuditedDirectStatementsReturnGenericBackendError(t *testing.T) {
 			return discard(s.GetWorkspaceGitHubAppForUse(c, "demo"))
 		},
 		"GetWorkspaceGitHubWebhookSecretForUse": func(s *Store, c context.Context) error {
-			return discard(s.GetWorkspaceGitHubWebhookSecretForUse(c, "demo"))
+			_, _, err := s.GetWorkspaceGitHubWebhookSecretForUse(c, "demo")
+			return err
 		},
 		"RecordGitHubWebhookDelivery": func(s *Store, c context.Context) error {
-			return discard(s.RecordGitHubWebhookDelivery(c, "demo", "delivery", "event", now))
+			return discard(s.RecordGitHubWebhookDelivery(c, "demo", "delivery", "event", now, now))
 		},
 		"ForgetGitHubWebhookDelivery": func(s *Store, c context.Context) error {
 			return s.ForgetGitHubWebhookDelivery(c, "demo", "delivery")

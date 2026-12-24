@@ -25,8 +25,11 @@ type volatileMemory struct {
 	signInLinks             map[string]signInLink
 	sessions                map[string]dashboardSession
 	workspaceGitHubApps     map[string]workspaceAppRecord
-	gitHubWebhookDeliveries map[string]map[string]time.Time
+	gitHubWebhookDeliveries map[string]map[string]gitHubWebhookDelivery
 	stagePreferences        map[string]StagePreferences
+	// gitHubAppClock gives the time of an App connection. Tests replace it, and
+	// nil is the system clock.
+	gitHubAppClock func() time.Time
 	// notificationState holds notification preferences and digest entries
 	// under the memory mutex (component-operator-notifications).
 	notificationState notificationState

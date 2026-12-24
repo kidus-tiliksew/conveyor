@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kidus-tiliksew/conveyor/internal/changes"
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/redact"
@@ -419,7 +420,7 @@ func runGitHubWebhooks(t *testing.T, x Fixture) {
 	if _, err := st.SetWorkspaceGitHubWebhookSecret(ctx, x.Workspace, generatedSecret); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("secret without an App: %v", err)
 	}
-	if _, err := st.GetWorkspaceGitHubWebhookSecretForUse(ctx, x.Workspace); !errors.Is(err, store.ErrNotFound) {
+	if _, _, err := st.GetWorkspaceGitHubWebhookSecretForUse(ctx, x.Workspace); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("secret before any was set: %v", err)
 	}
 	status, err := st.GitHubWebhookStatus(ctx, x.Workspace)
@@ -431,12 +432,12 @@ func runGitHubWebhooks(t *testing.T, x Fixture) {
 		t.Fatalf("absent workspace status: %v", err)
 	}
 	app := core.WorkspaceGitHubAppCredential{WorkspaceGitHubAppStatus: core.WorkspaceGitHubAppStatus{AppID: 51, AppSlug: "conveyor-webhook-fixture", ClientID: "client-webhook"}, PrivateKey: "webhook-app-private-key-material", WebhookSecret: conversionSecret}
-	_, err = st.StoreWorkspaceGitHubApp(ctx, x.Workspace, app)
+	connected, err := st.StoreWorkspaceGitHubApp(ctx, x.Workspace, app)
 	requireOK(t, err)
-	secret, err := st.GetWorkspaceGitHubWebhookSecretForUse(ctx, x.Workspace)
+	secret, verified, err := st.GetWorkspaceGitHubWebhookSecretForUse(ctx, x.Workspace)
 	requireOK(t, err)
-	if secret != conversionSecret {
-		t.Fatal("conversion webhook secret did not round trip")
+	if secret != conversionSecret || !verified.Equal(connected.ConnectedAt) {
+		t.Fatalf("conversion webhook secret round trip: secret matches=%t connection=%s, want %s", secret == conversionSecret, verified, connected.ConnectedAt)
 	}
 	t.Run("AppReaderBinding", func(t *testing.T) {
 		runSecretReaderBinding(t, x, ctx, key, secretReader[core.WorkspaceGitHubAppCredential]{
@@ -449,11 +450,18 @@ func runGitHubWebhooks(t *testing.T, x Fixture) {
 		})
 	})
 	t.Run("HookReaderBinding", func(t *testing.T) {
-		runSecretReaderBinding(t, x, ctx, key, secretReader[string]{
-			read:       st.GetWorkspaceGitHubWebhookSecretForUse,
-			issued:     func(got string) bool { return got == conversionSecret },
+		runSecretReaderBinding(t, x, ctx, key, secretReader[hookSecret]{
+			read: func(ctx context.Context, workspace string) (hookSecret, error) {
+				return readHookSecret(ctx, st, workspace)
+			},
+			issued: func(got hookSecret) bool {
+				return got.secret == conversionSecret && got.connectedAt.Equal(connected.ConnectedAt)
+			},
 			emptyID:    store.ErrNotFound,
 			missingKey: store.ErrGitHubAppKey,
+			// Two statements could pair the secret of one App with the
+			// connection of its replacement.
+			statements: 1,
 		})
 	})
 	raw, err := json.Marshal(app)
@@ -466,7 +474,7 @@ func runGitHubWebhooks(t *testing.T, x Fixture) {
 	if setAt.IsZero() {
 		t.Fatal("secret set time is zero")
 	}
-	secret, err = st.GetWorkspaceGitHubWebhookSecretForUse(ctx, x.Workspace)
+	secret, _, err = st.GetWorkspaceGitHubWebhookSecretForUse(ctx, x.Workspace)
 	requireOK(t, err)
 	if secret != generatedSecret {
 		t.Fatal("regenerated webhook secret did not replace the conversion secret")
@@ -477,32 +485,32 @@ func runGitHubWebhooks(t *testing.T, x Fixture) {
 		t.Fatalf("configured webhook status=%+v", status)
 	}
 	st.ConfigureGitHubAppKeyEncryptionKey(bytes.Repeat([]byte{44}, 32))
-	if _, err = st.GetWorkspaceGitHubWebhookSecretForUse(ctx, x.Workspace); !errors.Is(err, store.ErrGitHubAppKeyDecrypt) {
+	if _, _, err = st.GetWorkspaceGitHubWebhookSecretForUse(ctx, x.Workspace); !errors.Is(err, store.ErrGitHubAppKeyDecrypt) {
 		t.Fatalf("wrong key: %v", err)
 	}
 	st.ConfigureGitHubAppKeyEncryptionKey(key)
 
-	received := time.Now().UTC().Add(-time.Minute).Truncate(time.Millisecond)
-	accepted, err := st.RecordGitHubWebhookDelivery(ctx, x.Workspace, "delivery-1", "pull_request", received)
+	received := connected.ConnectedAt
+	later := nextTick(t, ctx, received)
+	accepted, err := st.RecordGitHubWebhookDelivery(ctx, x.Workspace, "delivery-1", "pull_request", received, verified)
 	requireOK(t, err)
 	if !accepted {
 		t.Fatal("first delivery refused")
 	}
-	accepted, err = st.RecordGitHubWebhookDelivery(ctx, x.Workspace, "delivery-1", "pull_request", received.Add(time.Second))
+	accepted, err = st.RecordGitHubWebhookDelivery(ctx, x.Workspace, "delivery-1", "pull_request", later, verified)
 	requireOK(t, err)
 	if accepted {
 		t.Fatal("repeated delivery accepted")
 	}
-	later := received.Add(30 * time.Second)
-	accepted, err = st.RecordGitHubWebhookDelivery(ctx, x.Workspace, "delivery-2", "check_suite", later)
+	accepted, err = st.RecordGitHubWebhookDelivery(ctx, x.Workspace, "delivery-2", "check_suite", later, verified)
 	requireOK(t, err)
 	if !accepted {
 		t.Fatal("second delivery refused")
 	}
-	if _, err = st.RecordGitHubWebhookDelivery(ctx, "absent", "delivery-3", "push", later); !errors.Is(err, store.ErrNotFound) {
+	if _, err = st.RecordGitHubWebhookDelivery(ctx, "absent", "delivery-3", "push", later, verified); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("absent workspace delivery: %v", err)
 	}
-	if _, err = st.RecordGitHubWebhookDelivery(ctx, x.Workspace, "", "push", later); err == nil {
+	if _, err = st.RecordGitHubWebhookDelivery(ctx, x.Workspace, "", "push", later, verified); err == nil {
 		t.Fatal("delivery without an ID accepted")
 	}
 	status, err = st.GitHubWebhookStatus(ctx, x.Workspace)
@@ -511,29 +519,29 @@ func runGitHubWebhooks(t *testing.T, x Fixture) {
 		t.Fatalf("last delivery=%v, want %v", status.LastDeliveryAt, later)
 	}
 	requireOK(t, st.ForgetGitHubWebhookDelivery(ctx, x.Workspace, "delivery-1"))
-	accepted, err = st.RecordGitHubWebhookDelivery(ctx, x.Workspace, "delivery-1", "pull_request", received)
+	accepted, err = st.RecordGitHubWebhookDelivery(ctx, x.Workspace, "delivery-1", "pull_request", received, verified)
 	requireOK(t, err)
 	if !accepted {
 		t.Fatal("forgotten delivery refused on redelivery")
 	}
 
-	// A replacement App without a conversion secret removes the earlier one;
-	// recorded deliveries stay.
+	// A replacement App without a conversion secret removes the earlier one,
+	// and the earlier App's deliveries stop counting.
 	app.AppID, app.PrivateKey, app.WebhookSecret = 52, "replacement-webhook-app-private-key", ""
 	_, err = st.StoreWorkspaceGitHubApp(ctx, x.Workspace, app)
 	requireOK(t, err)
-	if _, err = st.GetWorkspaceGitHubWebhookSecretForUse(ctx, x.Workspace); !errors.Is(err, store.ErrNotFound) {
+	if _, _, err = st.GetWorkspaceGitHubWebhookSecretForUse(ctx, x.Workspace); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("replacement kept the earlier secret: %v", err)
 	}
 	status, err = st.GitHubWebhookStatus(ctx, x.Workspace)
 	requireOK(t, err)
-	if status.SecretConfigured || !status.HasWebhookDelivery() {
+	if status.SecretConfigured || status.HasWebhookDelivery() {
 		t.Fatalf("replacement webhook status=%+v", status)
 	}
 	_, err = st.SetWorkspaceGitHubWebhookSecret(ctx, x.Workspace, generatedSecret)
 	requireOK(t, err)
 	requireOK(t, st.DeleteWorkspaceGitHubApp(ctx, x.Workspace))
-	if _, err = st.GetWorkspaceGitHubWebhookSecretForUse(ctx, x.Workspace); !errors.Is(err, store.ErrNotFound) {
+	if _, _, err = st.GetWorkspaceGitHubWebhookSecretForUse(ctx, x.Workspace); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("secret outlived its App: %v", err)
 	}
 	if !st.IsDurable() {
@@ -552,6 +560,340 @@ func runGitHubWebhooks(t *testing.T, x Fixture) {
 			t.Fatalf("secret events=%d, want 2", set)
 		}
 	}
+	runGitHubWebhookConnections(t, x)
+}
+
+// hookSecret is one answer of the webhook secret reader: the secret and the App
+// connection it belongs to.
+type hookSecret struct {
+	secret      string
+	connectedAt time.Time
+}
+
+func readHookSecret(ctx context.Context, st store.Backend, workspace string) (hookSecret, error) {
+	secret, connectedAt, err := st.GetWorkspaceGitHubWebhookSecretForUse(ctx, workspace)
+	return hookSecret{secret, connectedAt}, err
+}
+
+// nextTick waits for the clock to show a later microsecond than after and
+// returns it, so that two times of one case are never equal.
+func nextTick(t *testing.T, ctx context.Context, after time.Time) time.Time {
+	t.Helper()
+	at, err := store.NextGitHubAppConnectedAt(ctx, time.Now, after)
+	requireOK(t, err)
+	return at
+}
+
+// hookFixture is one connected App with a webhook secret in a workspace of its
+// own.
+type hookFixture struct {
+	t         *testing.T
+	st        store.Backend
+	ctx       context.Context
+	workspace string
+	app       core.WorkspaceGitHubAppCredential
+	connected core.WorkspaceGitHubAppStatus
+	// used is the pair read for the current connection.
+	used hookSecret
+	// last is the latest time a delivery of this fixture was received.
+	last time.Time
+}
+
+func newHookFixture(t *testing.T, x Fixture, appID int64) *hookFixture {
+	t.Helper()
+	workspace := x.Workspace + "-hook-" + strings.ToLower(core.NewTaskID())
+	f := &hookFixture{t: t, st: x.Backend, workspace: workspace,
+		ctx: store.WithWorkspace(store.WithActor(x.Context, store.SystemActor()), workspace),
+		app: core.WorkspaceGitHubAppCredential{WorkspaceGitHubAppStatus: core.WorkspaceGitHubAppStatus{AppID: appID, AppSlug: "conveyor-hook-fixture", ClientID: "client-hook"},
+			PrivateKey: "hook-private-key-of-" + workspace, WebhookSecret: "hook-secret-of-" + workspace},
+	}
+	_, err := f.st.BootstrapWorkspaceConfig(f.ctx, &config.Config{Workspace: workspace})
+	requireOK(t, err)
+	f.st.ConfigureGitHubAppKeyEncryptionKey(bytes.Repeat([]byte{46}, 32))
+	f.connect()
+	return f
+}
+
+// connect stores the App, which replaces an earlier connection. It first waits
+// past the last receipt, so an earlier delivery is older than the connection.
+func (f *hookFixture) connect() {
+	f.t.Helper()
+	if !f.last.IsZero() {
+		nextTick(f.t, f.ctx, f.last)
+	}
+	connected, err := f.st.StoreWorkspaceGitHubApp(f.ctx, f.workspace, f.app)
+	requireOK(f.t, err)
+	if !connected.ConnectedAt.After(f.last) || !connected.ConnectedAt.After(f.connected.ConnectedAt) || !connected.ConnectedAt.Equal(connected.ConnectedAt.Truncate(time.Microsecond)) {
+		f.t.Fatalf("connected at %s, want a whole microsecond after the receipt %s and the connection %s", connected.ConnectedAt, f.last, f.connected.ConnectedAt)
+	}
+	f.connected = connected
+	f.used, err = readHookSecret(f.ctx, f.st, f.workspace)
+	requireOK(f.t, err)
+	reloaded := f.appStatus()
+	if f.used.secret != f.app.WebhookSecret || !f.used.connectedAt.Equal(connected.ConnectedAt) || !reloaded.ConnectedAt.Equal(connected.ConnectedAt) {
+		f.t.Fatalf("connection returned=%s reloaded=%s with the secret=%s, want one time", connected.ConnectedAt, reloaded.ConnectedAt, f.used.connectedAt)
+	}
+}
+
+func (f *hookFixture) appStatus() core.WorkspaceGitHubAppStatus {
+	f.t.Helper()
+	status, err := f.st.GetWorkspaceGitHubAppStatus(f.ctx, f.workspace)
+	requireOK(f.t, err)
+	return status
+}
+
+func (f *hookFixture) status() core.GitHubWebhookStatus {
+	f.t.Helper()
+	status, err := f.st.GitHubWebhookStatus(f.ctx, f.workspace)
+	requireOK(f.t, err)
+	return status
+}
+
+// record stores one delivery and requires the answer.
+func (f *hookFixture) record(id string, received, verified time.Time, want bool) {
+	f.t.Helper()
+	accepted, err := f.st.RecordGitHubWebhookDelivery(f.ctx, f.workspace, id, "pull_request", received, verified)
+	requireOK(f.t, err)
+	if accepted != want {
+		f.t.Fatalf("delivery %s accepted=%t, want %t", id, accepted, want)
+	}
+}
+
+// deliver stores a delivery received now and verified under the current
+// connection, and requires that the status shows it.
+func (f *hookFixture) deliver(id string) time.Time {
+	f.t.Helper()
+	after := f.connected.ConnectedAt
+	if f.last.After(after) {
+		after = f.last
+	}
+	f.last = nextTick(f.t, f.ctx, after)
+	f.record(id, f.last, f.used.connectedAt, true)
+	f.requireLast("delivery "+id, f.last)
+	return f.last
+}
+
+func (f *hookFixture) requireLast(label string, want time.Time) {
+	f.t.Helper()
+	if status := f.status(); !status.HasWebhookDelivery() || !status.LastDeliveryAt.Equal(want) {
+		f.t.Fatalf("%s: last delivery=%v, want %s", label, status.LastDeliveryAt, want)
+	}
+}
+
+func (f *hookFixture) requireNone(label string) {
+	f.t.Helper()
+	status := f.status()
+	if status.HasWebhookDelivery() {
+		f.t.Fatalf("%s: a webhook delivery still counts, last delivery=%v", label, status.LastDeliveryAt)
+	}
+	if status.LastDeliveryAt != nil {
+		f.t.Fatalf("%s: last delivery=%s, want none", label, status.LastDeliveryAt)
+	}
+}
+
+// runGitHubWebhookConnections checks which deliveries the status counts after
+// the App is replaced, reconnected or disconnected. Each case has a workspace
+// of its own and shows a delivery that counts beside the ones that do not.
+func runGitHubWebhookConnections(t *testing.T, x Fixture) {
+	t.Run("Window", func(t *testing.T) {
+		f := newHookFixture(t, x, 71)
+		at := f.connected.ConnectedAt
+		f.record("before", at.Add(-time.Microsecond), at, true)
+		f.requireNone("one microsecond before the connection")
+		f.record("first", at, at, true)
+		f.requireLast("at the connection", at)
+		second := nextTick(t, f.ctx, at)
+		third := nextTick(t, f.ctx, second)
+		f.record("third", third, at, true)
+		f.requireLast("a later delivery", third)
+		f.record("second", second, at, true)
+		f.requireLast("an earlier delivery stored last", third)
+	})
+	t.Run("Reset", func(t *testing.T) {
+		f := newHookFixture(t, x, 71)
+		f.deliver("before")
+		f.app.AppID, f.app.WebhookSecret = 72, f.app.WebhookSecret+"-replacement"
+		f.connect()
+		f.requireNone("after the replacement")
+		f.deliver("after")
+		// A row marked with the first connection must stay out whatever its
+		// receipt time is, so this one is received after the replacement.
+		g := newHookFixture(t, x, 71)
+		ahead := g.connected.ConnectedAt.Add(time.Hour)
+		g.record("ahead", ahead, g.used.connectedAt, true)
+		g.requireLast("a marked delivery of the first App", ahead)
+		g.connect()
+		if !ahead.After(g.connected.ConnectedAt) {
+			t.Fatal("the probe is not later than the replacement")
+		}
+		g.requireNone("a marked delivery of the replaced App")
+		g.deliver("fresh")
+	})
+	t.Run("Reconnect", func(t *testing.T) {
+		f := newHookFixture(t, x, 71)
+		f.deliver("before")
+		requireOK(t, f.st.DeleteWorkspaceGitHubApp(f.ctx, f.workspace))
+		f.requireNone("while disconnected")
+		f.connect()
+		f.requireNone("after the new connection")
+		f.deliver("after")
+	})
+	t.Run("Duplicate", func(t *testing.T) {
+		f := newHookFixture(t, x, 71)
+		received := f.deliver("old")
+		f.record("old", nextTick(t, f.ctx, received), f.used.connectedAt, false)
+		f.requireLast("a refused repetition", received)
+		f.connect()
+		f.record("old", nextTick(t, f.ctx, f.connected.ConnectedAt), f.used.connectedAt, false)
+		f.requireNone("a repetition after the replacement")
+		f.deliver("new")
+	})
+	t.Run("Installation", func(t *testing.T) {
+		f := newHookFixture(t, x, 71)
+		f.deliver("before")
+		before := f.status()
+		nextTick(t, f.ctx, f.last)
+		installed, err := f.st.RecordWorkspaceGitHubAppInstallation(f.ctx, f.workspace, 71, 12, "org")
+		requireOK(t, err)
+		if installed.InstallationID != 12 || installed.InstallationAccount != "org" || f.appStatus().InstallationID != 12 {
+			t.Fatalf("recorded installation=%+v", installed)
+		}
+		if after := f.status(); !reflect.DeepEqual(after, before) {
+			t.Fatalf("the installation changed the webhook status: %+v, want %+v", after, before)
+		}
+		if !installed.ConnectedAt.Equal(f.connected.ConnectedAt) {
+			t.Fatalf("the installation moved the connection to %s, want %s", installed.ConnectedAt, f.connected.ConnectedAt)
+		}
+	})
+	t.Run("Rotation", func(t *testing.T) {
+		f := newHookFixture(t, x, 71)
+		f.deliver("before")
+		app, before := f.appStatus(), f.status()
+		nextTick(t, f.ctx, f.last)
+		rotated := f.app.WebhookSecret + "-rotated"
+		setAt, err := f.st.SetWorkspaceGitHubWebhookSecret(f.ctx, f.workspace, rotated)
+		requireOK(t, err)
+		got, err := readHookSecret(f.ctx, f.st, f.workspace)
+		requireOK(t, err)
+		if got.secret != rotated {
+			t.Fatal("the new secret did not replace the earlier one")
+		}
+		if !got.connectedAt.Equal(f.connected.ConnectedAt) {
+			t.Fatalf("the new secret moved the connection to %s, want %s", got.connectedAt, f.connected.ConnectedAt)
+		}
+		if after := f.appStatus(); !reflect.DeepEqual(after, app) {
+			t.Fatalf("the new secret changed the App: %+v, want %+v", after, app)
+		}
+		after := f.status()
+		if after.SecretSetAt == nil || before.SecretSetAt == nil || !after.SecretSetAt.After(*before.SecretSetAt) || !after.SecretSetAt.Equal(setAt) {
+			t.Fatalf("secret set at %v, want %s, later than %v", after.SecretSetAt, setAt, before.SecretSetAt)
+		}
+		after.SecretSetAt = before.SecretSetAt
+		if !reflect.DeepEqual(after, before) {
+			t.Fatalf("the new secret changed the delivery status: %+v, want %+v", after, before)
+		}
+	})
+	t.Run("TwoWorkspaces", func(t *testing.T) {
+		f, g := newHookFixture(t, x, 71), newHookFixture(t, x, 72)
+		if f.used.secret == g.used.secret || f.used.connectedAt.Equal(g.used.connectedAt) || f.appStatus().AppID == g.appStatus().AppID {
+			t.Fatal("the two workspaces share an App, a secret or a connection")
+		}
+		for _, c := range []struct{ own, other *hookFixture }{{f, g}, {g, f}} {
+			got, err := readHookSecret(c.own.ctx, c.own.st, c.other.workspace)
+			if !errors.Is(err, store.ErrNotFound) || got != (hookSecret{}) {
+				t.Fatalf("a read of the other workspace: err=%v, returned a secret or a connection=%t", err, got != (hookSecret{}))
+			}
+			own, err := readHookSecret(c.own.ctx, c.own.st, c.own.workspace)
+			requireOK(t, err)
+			if own.secret != c.own.app.WebhookSecret || !own.connectedAt.Equal(c.own.connected.ConnectedAt) {
+				t.Fatal("a workspace's own read did not return its own secret and connection")
+			}
+		}
+		// The connection of the other workspace never makes a delivery count.
+		f.record("crossed", nextTick(t, f.ctx, g.used.connectedAt), g.used.connectedAt, true)
+		f.requireNone("a delivery verified in the other workspace")
+		f.deliver("own")
+		g.requireNone("the other workspace")
+	})
+	t.Run("Orphan", func(t *testing.T) {
+		f := newHookFixture(t, x, 71)
+		f.deliver("connected")
+		requireOK(t, f.st.DeleteWorkspaceGitHubApp(f.ctx, f.workspace))
+		received := nextTick(t, f.ctx, f.last)
+		f.record("orphan", received, f.used.connectedAt, true)
+		f.record("orphan", received, f.used.connectedAt, false)
+		f.record("unverified", received, time.Time{}, true)
+		f.last = received
+		f.requireNone("without an App")
+		f.connect()
+		f.requireNone("deliveries stored without an App")
+		f.record("orphan", nextTick(t, f.ctx, f.connected.ConnectedAt), f.used.connectedAt, false)
+		f.deliver("fresh")
+	})
+	t.Run("Forget", func(t *testing.T) {
+		f := newHookFixture(t, x, 71)
+		first := f.deliver("first")
+		f.deliver("second")
+		requireOK(t, f.st.ForgetGitHubWebhookDelivery(f.ctx, f.workspace, "second"))
+		f.requireLast("after the latest delivery was forgotten", first)
+		f.deliver("second")
+		f.connect()
+		requireOK(t, f.st.ForgetGitHubWebhookDelivery(f.ctx, f.workspace, "second"))
+		f.requireNone("a forgotten delivery of the replaced App")
+		f.deliver("second")
+		f.record("first", f.last, f.used.connectedAt, false)
+	})
+	t.Run("Notice", func(t *testing.T) {
+		f := newHookFixture(t, x, 71)
+		notices := f.st.Changes().Subscribe(f.workspace, changes.Workspace)
+		defer notices.Close()
+		// A commit publishes before its write returns, so an empty channel
+		// after a write proves that the write raised nothing.
+		requireNoNotice := func(label string) {
+			t.Helper()
+			select {
+			case n := <-notices.C():
+				t.Fatalf("%s raised %+v", label, n)
+			default:
+			}
+		}
+		requireOK(t, f.st.DeleteWorkspaceGitHubApp(f.ctx, f.workspace))
+		requireNoNotice("the disconnect")
+		requireStored := func(label string, appID int64) {
+			t.Helper()
+			n := awaitNotice(t, notices, "workspace notice after "+label)
+			if n.Workspace != f.workspace || n.Kind != changes.Workspace {
+				t.Fatalf("%s raised %+v", label, n)
+			}
+			if got := f.appStatus(); got.AppID != appID || !got.ConnectedAt.Equal(f.connected.ConnectedAt) {
+				t.Fatalf("%s: App %d connected at %s, want App %d at %s", label, got.AppID, got.ConnectedAt, appID, f.connected.ConnectedAt)
+			}
+			requireNoNotice("a second read of " + label)
+		}
+		f.connect()
+		requireStored("the connection", 71)
+		f.app.AppID = 72
+		f.connect()
+		requireStored("the replacement", 72)
+		f.deliver("counting")
+		app, status := f.appStatus(), f.status()
+		// An event needs an actor, so this write fails after the App row is
+		// written and must leave nothing behind.
+		refused := f.app
+		refused.AppID, refused.WebhookSecret = 73, "refused-webhook-secret-material"
+		if _, err := f.st.StoreWorkspaceGitHubApp(store.WithWorkspace(context.Background(), f.workspace), f.workspace, refused); err == nil {
+			t.Fatal("an App was stored without an actor")
+		}
+		requireNoNotice("the refused write")
+		kept, err := readHookSecret(f.ctx, f.st, f.workspace)
+		requireOK(t, err)
+		if kept != f.used || !reflect.DeepEqual(f.appStatus(), app) || !reflect.DeepEqual(f.status(), status) {
+			t.Fatal("the refused write changed the App, its secret or the webhook status")
+		}
+		f.app.AppID = 74
+		f.connect()
+		requireStored("the next replacement", 74)
+	})
 }
 
 // secretReader is one reader of a stored secret, with the answers in which the
@@ -565,6 +907,9 @@ type secretReader[T any] struct {
 	// trimsID is true when a padded workspace ID still names its workspace.
 	trimsID    bool
 	missingKey error
+	// statements is the exact number of statements of one successful read on a
+	// durable store. Zero accepts any number above zero.
+	statements uint64
 }
 
 // runSecretReaderBinding holds the arguments and the actor still and varies
@@ -621,6 +966,9 @@ func runSecretReaderBinding[T any](t *testing.T, x Fixture, ctx context.Context,
 				}
 				if x.Backend.IsDurable() && statements == 0 {
 					t.Fatalf("%s: the counter saw no statement of a successful read", name)
+				}
+				if x.Backend.IsDurable() && reader.statements != 0 && statements != reader.statements {
+					t.Fatalf("%s: a successful read sent %d statements, want %d", name, statements, reader.statements)
 				}
 			}
 			read("matching binding", matching, x.Workspace, nil)

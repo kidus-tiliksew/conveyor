@@ -79,56 +79,70 @@ func (s *Store) SetWorkspaceGitHubWebhookSecret(ctx context.Context, id, secret 
 	return at, nil
 }
 
-func (s *Store) GetWorkspaceGitHubWebhookSecretForUse(ctx context.Context, id string) (string, error) {
+func (s *Store) GetWorkspaceGitHubWebhookSecretForUse(ctx context.Context, id string) (string, time.Time, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "GetWorkspaceGitHubWebhookSecretForUse")
 	if err := store.CheckSecretReaderWorkspace(ctx, id, store.ErrNotFound); err != nil {
-		return "", err
+		return "", time.Time{}, err
 	}
 	var nonce, ciphertext []byte
-	err := backendRow(ctx, s.db, `SELECT secret_nonce,secret_ciphertext FROM workspace_github_webhook_secrets WHERE workspace_id=?`, id).Scan(&nonce, &ciphertext)
+	var connectedAt time.Time
+	err := backendRow(ctx, s.db, `SELECT s.secret_nonce,s.secret_ciphertext,a.connected_at FROM workspace_github_webhook_secrets s JOIN workspace_github_apps a ON a.workspace_id=s.workspace_id WHERE s.workspace_id=?`, id).Scan(&nonce, &ciphertext, &connectedAt)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", store.ErrNotFound
+		return "", time.Time{}, store.ErrNotFound
 	}
 	if err != nil {
-		return "", translateBackendConflict(err)
+		return "", time.Time{}, translateBackendConflict(err)
 	}
 	a, err := s.gitHubAppKeyAEAD()
 	if err != nil {
-		return "", translateBackendConflict(err)
+		return "", time.Time{}, translateBackendConflict(err)
 	}
 	if len(nonce) != a.NonceSize() {
-		return "", store.ErrGitHubAppKeyDecrypt
+		return "", time.Time{}, store.ErrGitHubAppKeyDecrypt
 	}
 	plaintext, err := a.Open(nil, nonce, ciphertext, store.GitHubWebhookSecretAAD(id))
 	if err != nil {
-		return "", store.ErrGitHubAppKeyDecrypt
+		return "", time.Time{}, store.ErrGitHubAppKeyDecrypt
 	}
 	secret := string(plaintext)
 	redact.RegisterSecret(secret, time.Time{})
-	return secret, nil
+	return secret, connectedAt.UTC(), nil
 }
 
-func (s *Store) RecordGitHubWebhookDelivery(ctx context.Context, id, deliveryID, event string, receivedAt time.Time) (bool, error) {
+func (s *Store) RecordGitHubWebhookDelivery(ctx context.Context, id, deliveryID, event string, receivedAt, verifiedAt time.Time) (bool, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "RecordGitHubWebhookDelivery")
 	if err := store.ValidateGitHubWebhookDelivery(id, deliveryID, event); err != nil {
 		return false, translateBackendConflict(err)
 	}
-	var exists string
-	if err := backendRow(ctx, s.db, `SELECT id FROM workspaces WHERE id=?`, id).Scan(&exists); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return false, store.ErrNotFound
+	accepted := false
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		// A replacement takes the same lock, so the connection read below stays
+		// current until this delivery commits. Both rows share one shard key, so
+		// the App row a finished replacement wrote is visible once its lock is
+		// free.
+		var locked string
+		if err := tx.QueryRowContext(ctx, `SELECT id FROM workspaces WHERE id=? FOR UPDATE`, id).Scan(&locked); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return store.ErrNotFound
+			}
+			return err
 		}
-		return false, translateBackendConflict(err)
-	}
-	result, err := backendExec(ctx, s.db, `INSERT IGNORE INTO github_webhook_deliveries (workspace_id,delivery_id,event,received_at) VALUES (?,?,?,?)`, id, deliveryID, event, receivedAt.UTC().Truncate(time.Microsecond))
+		var connectedAt time.Time
+		if err := tx.QueryRowContext(ctx, `SELECT connected_at FROM workspace_github_apps WHERE workspace_id=? FOR UPDATE`, id).Scan(&connectedAt); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		result, err := tx.ExecContext(ctx, `INSERT IGNORE INTO github_webhook_deliveries (workspace_id,delivery_id,event,received_at,verified_connected_at) VALUES (?,?,?,?,?)`, id, deliveryID, event, receivedAt.UTC().Truncate(time.Microsecond), store.GitHubDeliveryConnection(verifiedAt, connectedAt))
+		if err != nil {
+			return err
+		}
+		inserted, err := result.RowsAffected()
+		accepted = inserted == 1
+		return err
+	})
 	if err != nil {
 		return false, translateBackendConflict(err)
 	}
-	inserted, err := result.RowsAffected()
-	if err != nil {
-		return false, translateBackendConflict(err)
-	}
-	return inserted == 1, nil
+	return accepted, nil
 }
 
 func (s *Store) ForgetGitHubWebhookDelivery(ctx context.Context, id, deliveryID string) error {
@@ -141,23 +155,23 @@ func (s *Store) GitHubWebhookStatus(ctx context.Context, id string) (core.GitHub
 	ctx = dbmetrics.WithReadLabel(ctx, "GitHubWebhookStatus")
 	var status core.GitHubWebhookStatus
 	var exists string
-	if err := backendRow(ctx, s.db, `SELECT id FROM workspaces WHERE id=?`, id).Scan(&exists); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return status, store.ErrNotFound
-		}
-		return status, translateBackendConflict(err)
+	var setAt, lastAt sql.NullTime
+	// One statement, so the App and its deliveries come from one snapshot.
+	err := backendRow(ctx, s.db, `SELECT w.id, s.set_at, MAX(d.received_at)
+		FROM workspaces w
+		LEFT JOIN workspace_github_webhook_secrets s ON s.workspace_id=w.id
+		LEFT JOIN workspace_github_apps a ON a.workspace_id=w.id
+		LEFT JOIN github_webhook_deliveries d ON d.workspace_id=a.workspace_id AND d.verified_connected_at=a.connected_at AND d.received_at>=a.connected_at
+		WHERE w.id=? GROUP BY w.id, s.set_at`, id).Scan(&exists, &setAt, &lastAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return status, store.ErrNotFound
 	}
-	var setAt sql.NullTime
-	if err := backendRow(ctx, s.db, `SELECT set_at FROM workspace_github_webhook_secrets WHERE workspace_id=?`, id).Scan(&setAt); err != nil && !errors.Is(err, sql.ErrNoRows) {
+	if err != nil {
 		return status, translateBackendConflict(err)
 	}
 	if setAt.Valid {
 		at := setAt.Time.UTC()
 		status.SecretConfigured, status.SecretSetAt = true, &at
-	}
-	var lastAt sql.NullTime
-	if err := backendRow(ctx, s.db, `SELECT MAX(received_at) FROM github_webhook_deliveries WHERE workspace_id=?`, id).Scan(&lastAt); err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return status, translateBackendConflict(err)
 	}
 	if lastAt.Valid {
 		at := lastAt.Time.UTC()

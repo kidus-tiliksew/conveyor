@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -16,6 +17,58 @@ func ValidateWorkspaceGitHubApp(workspace string, app core.WorkspaceGitHubAppCre
 		return errors.New("workspace GitHub App identity is incomplete")
 	}
 	return nil
+}
+
+// gitHubAppClockWait is the longest time that a connection waits for the clock.
+// The workspace stays locked during the wait.
+const gitHubAppClockWait = time.Second
+
+// gitHubAppClockPause is the time between two clock readings of that wait.
+const gitHubAppClockPause = 20 * time.Microsecond
+
+// NextGitHubAppConnectedAt returns the connection time of an App that is being
+// stored. The caller holds the workspace lock and passes the replaced
+// connection's time, or the zero time when no App is stored.
+//
+// The connection time names the connection a webhook delivery was verified
+// under, so no two connections of a workspace can share one. The databases keep
+// microseconds. The function therefore waits until the clock shows a later
+// microsecond than both the replaced connection and its own first reading. The
+// first reading also covers a connection that was deleted a moment ago, which
+// the caller can no longer see. It never invents a time ahead of the clock,
+// because a delivery received before that time would not count.
+func NextGitHubAppConnectedAt(ctx context.Context, clock func() time.Time, replaced time.Time) (time.Time, error) {
+	reading := func() time.Time { return clock().UTC().Truncate(time.Microsecond) }
+	last := reading()
+	if replaced.After(last) {
+		last = replaced
+	}
+	stalled := time.NewTimer(gitHubAppClockWait)
+	defer stalled.Stop()
+	for {
+		if at := reading(); at.After(last) {
+			return at, nil
+		}
+		select {
+		case <-ctx.Done():
+			return time.Time{}, ctx.Err()
+		case <-stalled.C:
+			return time.Time{}, fmt.Errorf("the clock did not pass the previous GitHub App connection: %w", ErrRetryable)
+		case <-time.After(gitHubAppClockPause):
+		}
+	}
+}
+
+// GitHubDeliveryConnection returns the connection to store with a delivery.
+// verifiedAt is the connection whose secret verified the delivery, and
+// connectedAt is the current one, read under the workspace lock. It returns nil
+// when they differ or no App is connected, and such a delivery never counts.
+func GitHubDeliveryConnection(verifiedAt, connectedAt time.Time) *time.Time {
+	if verifiedAt.IsZero() || !verifiedAt.Equal(connectedAt) {
+		return nil
+	}
+	at := connectedAt.UTC()
+	return &at
 }
 
 // CheckSecretReaderWorkspace is the first step of every reader that returns a
@@ -55,17 +108,22 @@ type GitHubWebhookStore interface {
 	// SetWorkspaceGitHubWebhookSecret seals and stores the secret for a
 	// workspace with a connected App; ErrNotFound without one.
 	SetWorkspaceGitHubWebhookSecret(ctx context.Context, workspace, secret string) (time.Time, error)
-	// GetWorkspaceGitHubWebhookSecretForUse returns the plaintext secret;
+	// GetWorkspaceGitHubWebhookSecretForUse returns the plaintext secret and
+	// the connection time of the App it belongs to, from one read;
 	// ErrNotFound when the workspace has none.
-	GetWorkspaceGitHubWebhookSecretForUse(ctx context.Context, workspace string) (string, error)
+	GetWorkspaceGitHubWebhookSecretForUse(ctx context.Context, workspace string) (secret string, connectedAt time.Time, err error)
 	// RecordGitHubWebhookDelivery records one accepted delivery and reports
-	// false, writing nothing, when the ID is already recorded.
-	RecordGitHubWebhookDelivery(ctx context.Context, workspace, deliveryID, event string, receivedAt time.Time) (bool, error)
+	// false, writing nothing, when the ID is already recorded. verifiedAt is
+	// the connection time that came with the secret that verified it. The
+	// delivery counts in the status only while that connection is current,
+	// and its ID is recorded either way.
+	RecordGitHubWebhookDelivery(ctx context.Context, workspace, deliveryID, event string, receivedAt, verifiedAt time.Time) (bool, error)
 	// ForgetGitHubWebhookDelivery removes one delivery so a redelivery of a
 	// delivery whose application failed is accepted again.
 	ForgetGitHubWebhookDelivery(ctx context.Context, workspace, deliveryID string) error
-	// GitHubWebhookStatus reports the secret's presence and the last
-	// accepted delivery time.
+	// GitHubWebhookStatus reports the secret's presence and the time of the
+	// last delivery accepted since the current App was connected. Without an
+	// App no delivery counts.
 	GitHubWebhookStatus(ctx context.Context, workspace string) (core.GitHubWebhookStatus, error)
 }
 

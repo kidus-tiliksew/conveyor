@@ -81,55 +81,67 @@ func (s *Store) SetWorkspaceGitHubWebhookSecret(ctx context.Context, id, secret 
 	return at, nil
 }
 
-func (s *Store) GetWorkspaceGitHubWebhookSecretForUse(ctx context.Context, id string) (string, error) {
+func (s *Store) GetWorkspaceGitHubWebhookSecretForUse(ctx context.Context, id string) (string, time.Time, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "GetWorkspaceGitHubWebhookSecretForUse")
 	if err := store.CheckSecretReaderWorkspace(ctx, id, store.ErrNotFound); err != nil {
-		return "", err
+		return "", time.Time{}, err
 	}
 	var nonce, ciphertext []byte
-	err := s.boundary.QueryRow(ctx, `SELECT secret_nonce,secret_ciphertext FROM workspace_github_webhook_secrets WHERE workspace_id=$1`, id).Scan(&nonce, &ciphertext)
+	var connectedAt time.Time
+	err := s.boundary.QueryRow(ctx, `SELECT s.secret_nonce,s.secret_ciphertext,a.connected_at FROM workspace_github_webhook_secrets s JOIN workspace_github_apps a ON a.workspace_id=s.workspace_id WHERE s.workspace_id=$1`, id).Scan(&nonce, &ciphertext, &connectedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return "", store.ErrNotFound
+		return "", time.Time{}, store.ErrNotFound
 	}
 	if err != nil {
-		return "", translateBackendConflict(err)
+		return "", time.Time{}, translateBackendConflict(err)
 	}
 	a, err := s.gitHubAppKeyAEAD()
 	if err != nil {
-		return "", translateBackendConflict(err)
+		return "", time.Time{}, translateBackendConflict(err)
 	}
 	if len(nonce) != a.NonceSize() {
-		return "", store.ErrGitHubAppKeyDecrypt
+		return "", time.Time{}, store.ErrGitHubAppKeyDecrypt
 	}
 	plaintext, err := a.Open(nil, nonce, ciphertext, store.GitHubWebhookSecretAAD(id))
 	if err != nil {
-		return "", store.ErrGitHubAppKeyDecrypt
+		return "", time.Time{}, store.ErrGitHubAppKeyDecrypt
 	}
 	secret := string(plaintext)
 	redact.RegisterSecret(secret, time.Time{})
-	return secret, nil
+	return secret, connectedAt.UTC(), nil
 }
 
-func (s *Store) RecordGitHubWebhookDelivery(ctx context.Context, id, deliveryID, event string, receivedAt time.Time) (bool, error) {
+func (s *Store) RecordGitHubWebhookDelivery(ctx context.Context, id, deliveryID, event string, receivedAt, verifiedAt time.Time) (bool, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "RecordGitHubWebhookDelivery")
 	if err := store.ValidateGitHubWebhookDelivery(id, deliveryID, event); err != nil {
 		return false, translateBackendConflict(err)
 	}
-	tag, err := s.boundary.Exec(ctx, `INSERT INTO github_webhook_deliveries (workspace_id,delivery_id,event,received_at) SELECT id,$2::text,$3::text,$4::timestamptz FROM workspaces WHERE id=$1 ON CONFLICT (workspace_id,delivery_id) DO NOTHING`, id, deliveryID, event, receivedAt.UTC().Truncate(time.Microsecond))
+	accepted := false
+	err := s.inTx(ctx, func(tx pgx.Tx, _ *db.Queries) error {
+		// A replacement takes the same lock, so the connection read below stays
+		// current until this delivery commits.
+		var locked string
+		if err := tx.QueryRow(ctx, `SELECT id FROM workspaces WHERE id=$1 FOR UPDATE`, id).Scan(&locked); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return store.ErrNotFound
+			}
+			return err
+		}
+		var connectedAt time.Time
+		if err := tx.QueryRow(ctx, `SELECT connected_at FROM workspace_github_apps WHERE workspace_id=$1`, id).Scan(&connectedAt); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		tag, err := tx.Exec(ctx, `INSERT INTO github_webhook_deliveries (workspace_id,delivery_id,event,received_at,verified_connected_at) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (workspace_id,delivery_id) DO NOTHING`, id, deliveryID, event, receivedAt.UTC().Truncate(time.Microsecond), store.GitHubDeliveryConnection(verifiedAt, connectedAt))
+		if err != nil {
+			return err
+		}
+		accepted = tag.RowsAffected() == 1
+		return nil
+	})
 	if err != nil {
 		return false, translateBackendConflict(err)
 	}
-	if tag.RowsAffected() == 1 {
-		return true, nil
-	}
-	var exists string
-	if err := s.boundary.QueryRow(ctx, `SELECT id FROM workspaces WHERE id=$1`, id).Scan(&exists); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return false, store.ErrNotFound
-		}
-		return false, translateBackendConflict(err)
-	}
-	return false, nil
+	return accepted, nil
 }
 
 func (s *Store) ForgetGitHubWebhookDelivery(ctx context.Context, id, deliveryID string) error {
@@ -143,10 +155,15 @@ func (s *Store) GitHubWebhookStatus(ctx context.Context, id string) (core.GitHub
 	var status core.GitHubWebhookStatus
 	var exists string
 	var setAt, lastAt *time.Time
-	err := s.boundary.QueryRow(ctx, `SELECT w.id,
-		(SELECT set_at FROM workspace_github_webhook_secrets WHERE workspace_id=w.id),
-		(SELECT received_at FROM github_webhook_deliveries WHERE workspace_id=w.id ORDER BY received_at DESC LIMIT 1)
-		FROM workspaces w WHERE w.id=$1`, id).Scan(&exists, &setAt, &lastAt)
+	// One statement, so the App and its deliveries come from one snapshot. The
+	// aggregate runs per workspace and can use the received_at index.
+	err := s.boundary.QueryRow(ctx, `SELECT w.id, s.set_at,
+		(SELECT MAX(d.received_at) FROM github_webhook_deliveries d
+			WHERE d.workspace_id=w.id AND d.verified_connected_at=a.connected_at AND d.received_at>=a.connected_at)
+		FROM workspaces w
+		LEFT JOIN workspace_github_webhook_secrets s ON s.workspace_id=w.id
+		LEFT JOIN workspace_github_apps a ON a.workspace_id=w.id
+		WHERE w.id=$1`, id).Scan(&exists, &setAt, &lastAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return status, store.ErrNotFound
 	}

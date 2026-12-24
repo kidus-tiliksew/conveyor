@@ -30,6 +30,11 @@ var workspaceNoticeEventKinds = map[string]bool{
 	"decision.supersession_sweep_dismissed": true,
 	"workspace.membership_granted":          true,
 	"workspace.membership_revoked":          true,
+	// A connected or replaced App starts the webhook delivery status again, so
+	// a running GitHub fallback must read that status. An installation or a new
+	// webhook secret keeps the connection and raises nothing.
+	"workspace.github_app_connected": true,
+	"workspace.github_app_replaced":  true,
 	// A crate's name and state reach task rows and inbox items.
 	CrateCreatedEvent:  true,
 	CrateUpdatedEvent:  true,

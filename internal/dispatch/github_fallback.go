@@ -41,7 +41,8 @@ type GitHubFallback struct {
 	Hub *changes.Hub
 	// Workspaces lists the persisted workspaces.
 	Workspaces func(context.Context) ([]string, error)
-	// Webhooks reports whether a workspace has accepted a delivery.
+	// Webhooks reports whether a workspace has accepted a delivery since its
+	// current GitHub App was connected.
 	Webhooks func(ctx context.Context, workspace string) (core.GitHubWebhookStatus, error)
 	// Monitor reports whether the workspace's monitor is enabled and its
 	// poll interval.
@@ -148,8 +149,10 @@ func (f *GitHubFallback) Start(ctx context.Context, workspaces []string) {
 // Wait returns once every goroutine has ended with the service context.
 func (f *GitHubFallback) Wait() { f.running.Wait() }
 
-// WebhookDelivered stops the workspace's timer: the workspace has accepted
-// a webhook delivery now, which also ends a running silence fallback.
+// WebhookDelivered tells the workspace's goroutine that a webhook delivery was
+// accepted. The goroutine reads the stored status first, because the signal can
+// belong to a delivery of an App that was replaced in the meantime. A counting
+// delivery stops the timer and ends a running silence fallback.
 func (f *GitHubFallback) WebhookDelivered(workspace string) {
 	f.mu.Lock()
 	worker := f.workers[workspace]
@@ -199,7 +202,7 @@ func (f *GitHubFallback) run(ctx context.Context, workspace string, worker *fall
 			return
 		case <-worker.delivered:
 			event = "delivered"
-			f.deliveryAccepted(workspace, st, f.now())
+			f.readDelivery(ctx, workspace, st)
 		case notice := <-tasks.C():
 			event = "task"
 			f.onTask(ctx, workspace, st, notice)
@@ -283,14 +286,58 @@ func (f *GitHubFallback) onTask(ctx context.Context, workspace string, st *fallb
 	f.schedule(st, now)
 }
 
-// onSettings re-reads the monitor setting and the union after a workspace
-// notice, raised on creation and on every configuration update.
+// readDelivery reads the workspace's webhook status once. A first delivery, or
+// one stored later than the last known one, is accepted and stops the timer.
+// Old evidence changes nothing, so a delayed signal cannot end timed checks.
+// newer reports an accepted delivery. lost reports that the goroutine believes
+// in webhook delivery and the status shows none, because the App was replaced
+// or reconnected. A failed read reports neither.
+func (f *GitHubFallback) readDelivery(ctx context.Context, workspace string, st *fallbackState) (newer, lost bool) {
+	status, ok := f.webhookStatus(ctx, workspace)
+	if !ok {
+		return false, false
+	}
+	if !status.HasWebhookDelivery() {
+		return false, st.webhook
+	}
+	if st.webhook && !status.LastDeliveryAt.After(st.lastDelivery) {
+		return false, false
+	}
+	f.deliveryAccepted(workspace, st, *status.LastDeliveryAt)
+	return true, false
+}
+
+// loseDelivery forgets everything the goroutine derived from the deliveries of
+// a replaced App. The rate-limit pause and the time of the last fire stay, so a
+// reset never brings a GitHub read forward.
+func (st *fallbackState) loseDelivery() {
+	st.webhook, st.lastDelivery = false, time.Time{}
+	st.endSilence()
+	clear(st.since)
+}
+
+// onSettings re-reads the webhook status, the monitor setting and the union
+// after a workspace notice, raised on creation, on every configuration update
+// and when a GitHub App is connected or replaced.
 func (f *GitHubFallback) onSettings(ctx context.Context, workspace string, st *fallbackState) {
+	now := f.now()
+	// A timer that only waits for the silence does not count: no timed read
+	// ran, so the first one comes a full minute after a reset.
+	wasArmed := st.armed && (!st.webhook || st.silent)
+	newer, lost := f.readDelivery(ctx, workspace, st)
+	if newer {
+		// The delivery can be older than an approval, for example when a peer
+		// daemon accepted it, so the silence of that task is computed again.
+		f.evaluateSilence(ctx, workspace, st, now, false)
+		f.schedule(st, now)
+		return
+	}
+	if lost {
+		st.loseDelivery()
+	}
 	if st.webhook && !st.silent {
 		return
 	}
-	now := f.now()
-	wasArmed := st.armed
 	enabled, interval, err := f.monitor(ctx, workspace)
 	if err != nil {
 		f.logf(`level=error msg="timed GitHub check failed" workspace=%s step=monitor_settings err=%v`, workspace, err)

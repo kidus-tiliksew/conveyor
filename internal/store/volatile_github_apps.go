@@ -20,6 +20,12 @@ type workspaceAppRecord struct {
 	pendingInstallationID int64
 }
 
+// gitHubWebhookDelivery is one recorded delivery. verifiedConnectedAt is the
+// App connection it was verified under, and zero when it does not count.
+type gitHubWebhookDelivery struct {
+	receivedAt, verifiedConnectedAt time.Time
+}
+
 // visible is the status every read returns. It hides values held for an
 // installation that setup has not recorded, and it shares no memory with the
 // stored record.
@@ -52,11 +58,20 @@ func (m *volatileMemory) StoreWorkspaceGitHubApp(ctx context.Context, id string,
 	if err != nil {
 		return core.WorkspaceGitHubAppStatus{}, err
 	}
-	status := core.WorkspaceGitHubAppStatus{Connected: true, WorkspaceID: id, AppID: app.AppID, AppSlug: app.AppSlug, ClientID: app.ClientID, ConnectedBy: ActorFromContext(ctx).ID, ConnectedAt: time.Now().UTC()}
 	kind := "workspace.github_app_connected"
-	if _, ok := m.workspaceGitHubApps[id]; ok {
+	replaced, ok := m.workspaceGitHubApps[id]
+	if ok {
 		kind = "workspace.github_app_replaced"
 	}
+	clock := m.gitHubAppClock
+	if clock == nil {
+		clock = time.Now
+	}
+	connectedAt, err := NextGitHubAppConnectedAt(ctx, clock, replaced.status.ConnectedAt)
+	if err != nil {
+		return core.WorkspaceGitHubAppStatus{}, err
+	}
+	status := core.WorkspaceGitHubAppStatus{Connected: true, WorkspaceID: id, AppID: app.AppID, AppSlug: app.AppSlug, ClientID: app.ClientID, ConnectedBy: ActorFromContext(ctx).ID, ConnectedAt: connectedAt}
 	if m.workspaceGitHubApps == nil {
 		m.workspaceGitHubApps = map[string]workspaceAppRecord{}
 	}
@@ -200,25 +215,25 @@ func (m *volatileMemory) SetWorkspaceGitHubWebhookSecret(ctx context.Context, id
 	return at, nil
 }
 
-func (m *volatileMemory) GetWorkspaceGitHubWebhookSecretForUse(ctx context.Context, id string) (string, error) {
+func (m *volatileMemory) GetWorkspaceGitHubWebhookSecretForUse(ctx context.Context, id string) (string, time.Time, error) {
 	if err := CheckSecretReaderWorkspace(ctx, id, ErrNotFound); err != nil {
-		return "", err
+		return "", time.Time{}, err
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	r, ok := m.workspaceGitHubApps[id]
 	if !ok || r.webhook == nil {
-		return "", ErrNotFound
+		return "", time.Time{}, ErrNotFound
 	}
 	secret, err := m.openGitHubAppKey(*r.webhook)
 	if err != nil {
-		return "", err
+		return "", time.Time{}, err
 	}
 	redact.RegisterSecret(secret, time.Time{})
-	return secret, nil
+	return secret, r.status.ConnectedAt, nil
 }
 
-func (m *volatileMemory) RecordGitHubWebhookDelivery(ctx context.Context, id, deliveryID, event string, receivedAt time.Time) (bool, error) {
+func (m *volatileMemory) RecordGitHubWebhookDelivery(ctx context.Context, id, deliveryID, event string, receivedAt, verifiedAt time.Time) (bool, error) {
 	if err := ValidateGitHubWebhookDelivery(id, deliveryID, event); err != nil {
 		return false, err
 	}
@@ -228,17 +243,21 @@ func (m *volatileMemory) RecordGitHubWebhookDelivery(ctx context.Context, id, de
 		return false, ErrNotFound
 	}
 	if m.gitHubWebhookDeliveries == nil {
-		m.gitHubWebhookDeliveries = map[string]map[string]time.Time{}
+		m.gitHubWebhookDeliveries = map[string]map[string]gitHubWebhookDelivery{}
 	}
 	deliveries := m.gitHubWebhookDeliveries[id]
 	if deliveries == nil {
-		deliveries = map[string]time.Time{}
+		deliveries = map[string]gitHubWebhookDelivery{}
 		m.gitHubWebhookDeliveries[id] = deliveries
 	}
 	if _, seen := deliveries[deliveryID]; seen {
 		return false, nil
 	}
-	deliveries[deliveryID] = receivedAt.UTC().Truncate(time.Microsecond)
+	delivery := gitHubWebhookDelivery{receivedAt: receivedAt.UTC().Truncate(time.Microsecond)}
+	if at := GitHubDeliveryConnection(verifiedAt, m.workspaceGitHubApps[id].status.ConnectedAt); at != nil {
+		delivery.verifiedConnectedAt = *at
+	}
+	deliveries[deliveryID] = delivery
 	return true, nil
 }
 
@@ -256,13 +275,20 @@ func (m *volatileMemory) GitHubWebhookStatus(_ context.Context, id string) (core
 		return core.GitHubWebhookStatus{}, ErrNotFound
 	}
 	var status core.GitHubWebhookStatus
-	if r, ok := m.workspaceGitHubApps[id]; ok && r.webhook != nil {
+	r, ok := m.workspaceGitHubApps[id]
+	if !ok {
+		return status, nil
+	}
+	if r.webhook != nil {
 		at := r.webhookSetAt
 		status.SecretConfigured, status.SecretSetAt = true, &at
 	}
-	for _, at := range m.gitHubWebhookDeliveries[id] {
-		if status.LastDeliveryAt == nil || at.After(*status.LastDeliveryAt) {
-			last := at
+	for _, delivery := range m.gitHubWebhookDeliveries[id] {
+		if delivery.verifiedConnectedAt.IsZero() || !delivery.verifiedConnectedAt.Equal(r.status.ConnectedAt) || delivery.receivedAt.Before(r.status.ConnectedAt) {
+			continue
+		}
+		if status.LastDeliveryAt == nil || delivery.receivedAt.After(*status.LastDeliveryAt) {
+			last := delivery.receivedAt
 			status.LastDeliveryAt = &last
 		}
 	}

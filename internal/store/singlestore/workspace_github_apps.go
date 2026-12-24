@@ -30,6 +30,12 @@ var githubInstallationEventsColumns = []nullableColumn{
 	{"workspace_github_apps", "pending_installation_id", "BIGINT NULL"},
 }
 
+// webhookDeliveryConnectionMigrationVersion adds the App connection that each
+// webhook delivery was verified under.
+const webhookDeliveryConnectionMigrationVersion = 76
+
+var webhookDeliveryConnectionColumn = nullableColumn{"github_webhook_deliveries", "verified_connected_at", "DATETIME(6) NULL"}
+
 type appScanner interface{ Scan(...any) error }
 
 func scanAppStatus(row appScanner) (core.WorkspaceGitHubAppStatus, error) {
@@ -76,7 +82,7 @@ func (s *Store) StoreWorkspaceGitHubApp(ctx context.Context, id string, app core
 		return core.WorkspaceGitHubAppStatus{}, translateBackendConflict(err)
 	}
 	ciphertext := a.Seal(nil, nonce, []byte(app.PrivateKey), []byte("workspace-app:"+id))
-	result := core.WorkspaceGitHubAppStatus{Connected: true, WorkspaceID: id, AppID: app.AppID, AppSlug: app.AppSlug, ClientID: app.ClientID, ConnectedBy: store.ActorFromContext(ctx).ID, ConnectedAt: time.Now().UTC().Truncate(time.Microsecond)}
+	result := core.WorkspaceGitHubAppStatus{Connected: true, WorkspaceID: id, AppID: app.AppID, AppSlug: app.AppSlug, ClientID: app.ClientID, ConnectedBy: store.ActorFromContext(ctx).ID}
 	err = s.withTx(ctx, func(tx *sql.Tx) error {
 		var locked string
 		if err := tx.QueryRowContext(ctx, `SELECT id FROM workspaces WHERE id=? FOR UPDATE`, id).Scan(&locked); err != nil {
@@ -85,11 +91,20 @@ func (s *Store) StoreWorkspaceGitHubApp(ctx context.Context, id string, app core
 			}
 			return err
 		}
-		var count int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM workspace_github_apps WHERE workspace_id=?`, id).Scan(&count); err != nil {
+		kind := "workspace.github_app_replaced"
+		var replaced time.Time
+		err := tx.QueryRowContext(ctx, `SELECT connected_at FROM workspace_github_apps WHERE workspace_id=? FOR UPDATE`, id).Scan(&replaced)
+		if errors.Is(err, sql.ErrNoRows) {
+			kind = "workspace.github_app_connected"
+		} else if err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, `INSERT INTO workspace_github_apps (workspace_id,app_id,app_slug,client_id,private_key_nonce,private_key_ciphertext,connected_by,connected_at) VALUES (?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE app_id=VALUES(app_id),app_slug=VALUES(app_slug),client_id=VALUES(client_id),private_key_nonce=VALUES(private_key_nonce),private_key_ciphertext=VALUES(private_key_ciphertext),connected_by=VALUES(connected_by),connected_at=VALUES(connected_at),installation_id=NULL,installation_account=NULL,installation_recorded_at=NULL,installation_events=NULL,pending_installation_id=NULL`, id, app.AppID, app.AppSlug, app.ClientID, nonce, ciphertext, result.ConnectedBy, result.ConnectedAt)
+		// The time is taken under the lock, so every delivery that an earlier
+		// lock holder recorded is older than this connection.
+		if result.ConnectedAt, err = store.NextGitHubAppConnectedAt(ctx, time.Now, replaced); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO workspace_github_apps (workspace_id,app_id,app_slug,client_id,private_key_nonce,private_key_ciphertext,connected_by,connected_at) VALUES (?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE app_id=VALUES(app_id),app_slug=VALUES(app_slug),client_id=VALUES(client_id),private_key_nonce=VALUES(private_key_nonce),private_key_ciphertext=VALUES(private_key_ciphertext),connected_by=VALUES(connected_by),connected_at=VALUES(connected_at),installation_id=NULL,installation_account=NULL,installation_recorded_at=NULL,installation_events=NULL,pending_installation_id=NULL`, id, app.AppID, app.AppSlug, app.ClientID, nonce, ciphertext, result.ConnectedBy, result.ConnectedAt)
 		if err != nil {
 			return err
 		}
@@ -97,10 +112,6 @@ func (s *Store) StoreWorkspaceGitHubApp(ctx context.Context, id string, app core
 		// replacement without one removes it (component-identity-membership).
 		if err := s.storeWebhookSecretTx(ctx, tx, id, app.WebhookSecret, result.ConnectedAt); err != nil {
 			return err
-		}
-		kind := "workspace.github_app_connected"
-		if count > 0 {
-			kind = "workspace.github_app_replaced"
 		}
 		return s.appendAppEvent(ctx, tx, kind, result)
 	})
