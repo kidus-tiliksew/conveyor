@@ -38,8 +38,14 @@ func redactedErrorLogText(err error) string {
 // keeps its own answer, so a forge failure still names its remedy (DEC-105(1);
 // component-http-api invariant 16; req-delivery-and-forge AC-1.4, AC-1.8).
 func writeStoreFailure(w http.ResponseWriter, r *http.Request, err error) {
-	log.Printf("httpapi: store failure: request_id=%q method=%s path=%q error=%q", middleware.GetReqID(r.Context()), r.Method, r.URL.Path, redactedErrorLogText(err))
+	logStoreFailure(r, err)
 	http.Error(w, "internal server error", http.StatusInternalServerError)
+}
+
+// logStoreFailure logs one store failure's cause, redacted, with the request
+// ID. A request that met two failures logs each and still answers once.
+func logStoreFailure(r *http.Request, err error) {
+	log.Printf("httpapi: store failure: request_id=%q method=%s path=%q error=%q", middleware.GetReqID(r.Context()), r.Method, r.URL.Path, redactedErrorLogText(err))
 }
 
 // storeRefusal classifies one sentinel or typed store error as the 4xx it

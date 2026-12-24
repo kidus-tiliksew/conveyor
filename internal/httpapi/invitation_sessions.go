@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"log"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/mailer"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
@@ -68,37 +70,105 @@ func (s *Server) signOutDashboardSession(w http.ResponseWriter, r *http.Request)
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// errNoSignInLinkRecipient reports that the workspace holds nobody that the
+// request could send a link to, so nothing was issued, sent or recorded.
+var errNoSignInLinkRecipient = errors.New("the workspace has no recipient for a sign-in link")
+
+// signInLinkFailure holds the store failures of one issue and delivery, in the
+// order they happened. A grant, an invitation or a sent email that came before
+// them stays.
+type signInLinkFailure struct{ causes []error }
+
+func (f *signInLinkFailure) Error() string { return errors.Join(f.causes...).Error() }
+
+// signInLinkIssue is the store act that issues one link. refused reports that
+// the workspace holds nobody to send it to. After any other error the returned
+// link holds only the recipient's email, or nothing when the store failed
+// before it could name one.
+type signInLinkIssue func(context.Context) (issued core.IssuedSignInLink, refused bool, err error)
+
 // issueAndDeliverSignInLink issues a link for a pending invitation in
 // workspaceID and delivers it. The purpose is chosen by the calling handler,
 // never by request input; the store refuses with ErrNotFound unless that
 // workspace holds a pending invitation for the email
-// (component-identity-membership).
+// (component-identity-membership). After a grant the invitation is already
+// stored, so a missing one is a failure there and not a refusal.
 func (s *Server) issueAndDeliverSignInLink(r *http.Request, workspaceID, email string, purpose store.SignInLinkPurpose) (core.MembershipGrant, error) {
-	issued, err := s.InvitationSessions.IssueInvitationSignInLink(r.Context(), workspaceID, email, purpose)
+	return s.deliverSignInLink(r, false, func(ctx context.Context) (core.IssuedSignInLink, bool, error) {
+		issued, err := s.InvitationSessions.IssueInvitationSignInLink(ctx, workspaceID, email, purpose)
+		if err != nil {
+			refused := purpose == store.SignInLinkResend && errors.Is(err, store.ErrNotFound)
+			return core.IssuedSignInLink{Email: strings.ToLower(strings.TrimSpace(email))}, refused, err
+		}
+		return issued, false, nil
+	})
+}
+
+// deliverSignInLink issues a link, delivers it once, and records the outcome.
+// A mail failure is an outcome and not an error. A store failure is an error
+// even after the email went out: the link never reaches the answer then, and
+// nothing is issued or sent again.
+//
+// emailNeedsPublicURL keeps a link out of an email unless the deployment's own
+// public address is set. Without that address the link would start with the
+// host of the caller's request, and a caller who names another site there would
+// receive the secret when the recipient opens the email. The check comes after
+// the store found the recipient, so its outcome tells nothing about an account.
+func (s *Server) deliverSignInLink(r *http.Request, emailNeedsPublicURL bool, issue signInLinkIssue) (core.MembershipGrant, error) {
+	issued, refused, err := issue(r.Context())
+	if refused {
+		return core.MembershipGrant{}, errNoSignInLinkRecipient
+	}
 	if err != nil {
-		return core.MembershipGrant{}, err
+		failure := &signInLinkFailure{causes: []error{err}}
+		if issued.Email != "" {
+			if err := s.recordInvitationDelivery(r, issued.Email, "failed"); err != nil {
+				failure.causes = append(failure.causes, err)
+			}
+		}
+		return core.MembershipGrant{}, failure
 	}
 	link := s.signInURL(r, issued.Value)
 	result := core.MembershipGrant{Email: issued.Email, SignInURL: link, Delivery: "fallback"}
-	if !s.MailConfigured() {
-		s.recordInvitationDelivery(r, issued.Email, result.Delivery)
-		return result, nil
+	if s.MailConfigured() {
+		// Configured mail sends one invitation synchronously through the shared
+		// sender. Neither outcome returns the link: a failed send changes no
+		// invitation or role and reports failed.
+		result.SignInURL, result.Delivery = "", "sent"
+		if emailNeedsPublicURL && s.InvitationDelivery.PublicURL == "" {
+			log.Printf("recovery email: not sent because %s is not set", config.PublicURLEnv)
+			result.Delivery = "failed"
+		} else if _, err := s.MailSender.Send(r.Context(), invitationMessage(issued.Email, link)); err != nil {
+			// A classified send error names no link, address, or credential.
+			log.Printf("invitation email: %s", safeMailError(err))
+			result.Delivery = "failed"
+		}
 	}
-	// Configured mail sends one invitation synchronously through the shared
-	// sender. Neither outcome returns the link: a failed send keeps the
-	// invitation pending and reports failed (req-outbound-email AC-3.2;
-	// component-identity-membership invariant 26).
-	result.SignInURL = ""
-	if _, err := s.MailSender.Send(r.Context(), invitationMessage(issued.Email, link)); err != nil {
-		// A classified send error names no link, address, or credential.
-		log.Printf("invitation email: %s", safeMailError(err))
-		result.Delivery = "failed"
-		s.recordInvitationDelivery(r, issued.Email, result.Delivery)
-		return result, nil
+	if err := s.recordInvitationDelivery(r, issued.Email, result.Delivery); err != nil {
+		return core.MembershipGrant{}, &signInLinkFailure{causes: []error{err}}
 	}
-	result.Delivery = "sent"
-	s.recordInvitationDelivery(r, issued.Email, result.Delivery)
 	return result, nil
+}
+
+// writeSignInLinkError answers an error of deliverSignInLink. Every refused
+// recipient gets the one answer of a missing workspace, so the caller learns
+// nothing about an account. A store failure logs each cause once and answers
+// one generic error.
+func writeSignInLinkError(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, errNoSignInLinkRecipient) {
+		writeWorkspaceNotFound(w)
+		return
+	}
+	var failure *signInLinkFailure
+	if !errors.As(err, &failure) {
+		writeStoreFailure(w, r, err)
+		return
+	}
+	last := len(failure.causes) - 1
+	for _, cause := range failure.causes[:last] {
+		logStoreFailure(r, cause)
+	}
+	writeStoreFailure(w, r, failure.causes[last])
 }
 
 // invitationMessage is the plain-text invitation email. It carries no
@@ -111,12 +181,13 @@ func invitationMessage(to, link string) mailer.Message {
 	}
 }
 
-func (s *Server) recordInvitationDelivery(r *http.Request, email, outcome string) {
-	if s.InvitationSessions != nil {
-		if err := s.InvitationSessions.RecordInvitationDelivery(r.Context(), email, outcome); err != nil {
-			log.Printf("audit invitation delivery outcome: %v", err)
-		}
+// recordInvitationDelivery records the outcome of one delivery. A caller must
+// not hide its error, because the outcome is then missing from the record.
+func (s *Server) recordInvitationDelivery(r *http.Request, email, outcome string) error {
+	if s.InvitationSessions == nil {
+		return nil
 	}
+	return s.InvitationSessions.RecordInvitationDelivery(r.Context(), email, outcome)
 }
 
 func (s *Server) signInURL(r *http.Request, token string) string {
@@ -145,14 +216,51 @@ func (s *Server) resendWorkspaceInvitation(w http.ResponseWriter, r *http.Reques
 	workspaceID, _ := store.WorkspaceFromContext(r.Context())
 	result, err := s.issueAndDeliverSignInLink(r, workspaceID, chiURLParamEmail(r), store.SignInLinkResend)
 	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			writeWorkspaceNotFound(w)
-			return
-		}
-		http.Error(w, "could not issue sign-in link", http.StatusInternalServerError)
+		writeSignInLinkError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, result)
+}
+
+// sendMemberRecoveryLink issues a sign-in link for an active member of the
+// request workspace and delivers it like an invitation, except that an email
+// needs the deployment's public address. The link lets the member sign in and
+// set a new password, and it changes no role. Every user ID
+// without an active member behind it gets the same 404 workspace_not_found, so
+// the route cannot confirm that an account exists elsewhere.
+func (s *Server) sendMemberRecoveryLink(w http.ResponseWriter, r *http.Request) {
+	if s.InvitationSessions == nil {
+		http.Error(w, "sign-in unavailable", http.StatusNotFound)
+		return
+	}
+	workspaceID, _ := store.WorkspaceFromContext(r.Context())
+	userID := exactURLParam(r, "user_id")
+	result, err := s.deliverSignInLink(r, true, func(ctx context.Context) (core.IssuedSignInLink, bool, error) {
+		issued, err := s.InvitationSessions.IssueMemberRecoveryLink(ctx, workspaceID, userID)
+		// The store names the member's email once it has found the member, so a
+		// missing row after that point is a failure and not a refusal.
+		return issued, errors.Is(err, store.ErrNotFound) && issued.Email == "", err
+	})
+	if err != nil {
+		writeSignInLinkError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
+}
+
+// exactURLParam returns a route parameter decoded exactly once. chi routes on
+// the raw path only when there is one, and the path is decoded already when
+// there is none, so a second decoding could turn one ID into another.
+func exactURLParam(r *http.Request, name string) string {
+	value := chi.URLParam(r, name)
+	if r.URL.RawPath == "" {
+		return value
+	}
+	decoded, err := url.PathUnescape(value)
+	if err != nil {
+		return value
+	}
+	return decoded
 }
 
 func chiURLParamEmail(r *http.Request) string {

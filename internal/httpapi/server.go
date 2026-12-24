@@ -493,6 +493,7 @@ func (s *Server) Handler() http.Handler {
 		r.With(s.requireWorkspaceAuth, s.resolveWorkspaceContext, s.requireWorkspaceCapability(core.CapabilityManageMembership)).Delete("/workspaces/{workspace_id}/invitations/{email}", s.revokeWorkspaceInvitation)
 		r.With(s.requireWorkspaceAuth, s.resolveWorkspaceContext, s.requireWorkspaceCapability(core.CapabilityManageMembership)).Post("/workspaces/{workspace_id}/invitations/{email}/resend", s.resendWorkspaceInvitation)
 		r.With(s.requireWorkspaceAuth, s.resolveWorkspaceContext, s.requireWorkspaceCapability(core.CapabilityManageMembership)).Delete("/workspaces/{workspace_id}/members/{user_id}", s.revokeWorkspaceMembership)
+		r.With(s.requireWorkspaceAuth, s.resolveWorkspaceContext, s.requireWorkspaceCapability(core.CapabilityManageMembership)).Post("/workspaces/{workspace_id}/members/{user_id}/recovery-link", s.sendMemberRecoveryLink)
 		// Companion connections (component-companions v2, Public surfaces).
 		// The operator routes take a person's manage_workspace through the
 		// unchanged human guards, which refuse every Companion token. Only
@@ -3622,15 +3623,16 @@ var apiCodingRules = map[string]apiCodingRule{
 	// shares a compression context with reflected request data.
 	"POST /v1/tokens":                 {freshSecret: successAnswer},
 	"POST /v1/environments/{id}/keys": {freshSecret: successAnswer},
-	"POST /v1/workspaces/{workspace_id}/github-app/webhook-secret":  {freshSecret: successAnswer},
-	"POST /v1/workspaces/{workspace_id}/github-app/manifest":        {freshSecret: successAnswer},
-	"POST /v1/crates/{id}/reply-link":                               {freshSecret: successAnswer},
-	"POST /v1/workspaces/{workspace_id}/members":                    {freshSecret: carriesSignInURL},
-	"POST /v1/workspaces/{workspace_id}/invitations/{email}/resend": {freshSecret: carriesSignInURL},
-	"POST /v1/sign-in/redeem":                                       {freshSecret: setsSessionCookie},
-	"POST /v1/sign-in/password":                                     {freshSecret: setsSessionCookie},
-	"GET /v1/workspaces/{workspace_id}/github-app":                  {freshSecret: carriesInstallationURL},
-	"POST /v1/oauth/authorize":                                      {freshSecret: carriesAuthorizationCode},
+	"POST /v1/workspaces/{workspace_id}/github-app/webhook-secret":       {freshSecret: successAnswer},
+	"POST /v1/workspaces/{workspace_id}/github-app/manifest":             {freshSecret: successAnswer},
+	"POST /v1/crates/{id}/reply-link":                                    {freshSecret: successAnswer},
+	"POST /v1/workspaces/{workspace_id}/members":                         {freshSecret: carriesSignInURL},
+	"POST /v1/workspaces/{workspace_id}/invitations/{email}/resend":      {freshSecret: carriesSignInURL},
+	"POST /v1/workspaces/{workspace_id}/members/{user_id}/recovery-link": {freshSecret: carriesSignInURL},
+	"POST /v1/sign-in/redeem":                                            {freshSecret: setsSessionCookie},
+	"POST /v1/sign-in/password":                                          {freshSecret: setsSessionCookie},
+	"GET /v1/workspaces/{workspace_id}/github-app":                       {freshSecret: carriesInstallationURL},
+	"POST /v1/oauth/authorize":                                           {freshSecret: carriesAuthorizationCode},
 	// Companion answers that issue a bearer token or a signing secret
 	// (component-companions invariant 4).
 	"POST /v1/workspaces/{workspace_id}/companions":                                     {freshSecret: successAnswer},

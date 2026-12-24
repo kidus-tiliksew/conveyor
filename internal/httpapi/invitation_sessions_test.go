@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -42,6 +44,12 @@ func (f *invitationSessionFixture) IssueInvitationSignInLink(ctx context.Context
 		return core.IssuedSignInLink{}, store.ErrNotFound
 	}
 	return f.IssueSignInLink(ctx, email)
+}
+
+// IssueMemberRecoveryLink records its call in scoped as "workspace|user|recovery".
+func (f *invitationSessionFixture) IssueMemberRecoveryLink(ctx context.Context, workspaceID, userID string) (core.IssuedSignInLink, error) {
+	f.scoped = append(f.scoped, workspaceID+"|"+userID+"|recovery")
+	return f.IssueSignInLink(ctx, "member@example.test")
 }
 
 func (f *invitationSessionFixture) RedeemSignInLink(context.Context, string) (core.DashboardSession, core.IdentityUser, error) {
@@ -377,4 +385,645 @@ func invitationDeliveryLabels(values []string) []string {
 		labels[index] = invitationDeliveryLabel(value)
 	}
 	return labels
+}
+
+// memberLinkCanary is a credential inside the injected store errors. No answer
+// and no log line may hold it.
+const memberLinkCanary = "cv_pat_canaryid_Ab3dE6gH9jK2mN5pQ8sT1vW4y"
+
+// memberLinkProbe sits between the server and the real store. It notes the
+// order of the steps, and it can fail the store's own issue step or the record
+// step. A failed step names the sign-in link in its error, as a careless
+// driver could.
+type memberLinkProbe struct {
+	store.InvitationSessionStore
+	store.MembershipStore
+	mail        *fakeMailSender
+	trace       []string
+	issued      []core.IssuedSignInLink
+	records     []string
+	beforeIssue func()
+	failIssue   bool
+	failLookup  bool
+	failRecord  bool
+}
+
+func (p *memberLinkProbe) GrantWorkspaceRole(ctx context.Context, email, workspaceID string, role core.WorkspaceRole) (core.MembershipGrant, error) {
+	granted, err := p.MembershipStore.GrantWorkspaceRole(ctx, email, workspaceID, role)
+	p.trace = append(p.trace, "grant")
+	return granted, err
+}
+
+func (p *memberLinkProbe) issue(ctx context.Context, act func(context.Context) (core.IssuedSignInLink, error)) (core.IssuedSignInLink, error) {
+	p.trace = append(p.trace, "issue")
+	if p.beforeIssue != nil {
+		p.beforeIssue()
+	}
+	if p.failLookup {
+		return core.IssuedSignInLink{}, errors.New("issue step broke with " + memberLinkCanary)
+	}
+	if p.failIssue {
+		ctx = store.WithIdentityTestHook(ctx, func(stage string) error {
+			if stage == store.IdentityHookSignInLinkStored {
+				return errors.New("issue step broke with " + memberLinkCanary + " at https://conveyor.example/sign-in#token=cv_signin_canaryid_Ab3dE6gH9jK2mN5pQ8sT1vW4y")
+			}
+			return nil
+		})
+	}
+	issued, err := act(ctx)
+	if err == nil {
+		p.issued = append(p.issued, issued)
+	}
+	return issued, err
+}
+
+func (p *memberLinkProbe) IssueInvitationSignInLink(ctx context.Context, workspaceID, email string, purpose store.SignInLinkPurpose) (core.IssuedSignInLink, error) {
+	return p.issue(ctx, func(ctx context.Context) (core.IssuedSignInLink, error) {
+		return p.InvitationSessionStore.IssueInvitationSignInLink(ctx, workspaceID, email, purpose)
+	})
+}
+
+func (p *memberLinkProbe) IssueMemberRecoveryLink(ctx context.Context, workspaceID, userID string) (core.IssuedSignInLink, error) {
+	return p.issue(ctx, func(ctx context.Context) (core.IssuedSignInLink, error) {
+		return p.InvitationSessionStore.IssueMemberRecoveryLink(ctx, workspaceID, userID)
+	})
+}
+
+func (p *memberLinkProbe) Send(ctx context.Context, message mailer.Message) (mailer.Receipt, error) {
+	p.trace = append(p.trace, "send")
+	return p.mail.Send(ctx, message)
+}
+
+func (p *memberLinkProbe) RecordInvitationDelivery(ctx context.Context, email, outcome string) error {
+	p.trace = append(p.trace, "record")
+	p.records = append(p.records, email+"|"+outcome)
+	if p.failRecord {
+		link := "no link"
+		if len(p.issued) > 0 {
+			link = "https://conveyor.example/sign-in#token=" + p.issued[len(p.issued)-1].Value
+		}
+		// A missing row here is a failure and must not read as a refusal.
+		return fmt.Errorf("record step broke with %s at %s: %w", memberLinkCanary, link, store.ErrNotFound)
+	}
+	return p.InvitationSessionStore.RecordInvitationDelivery(ctx, email, outcome)
+}
+
+// memberLinkAct is one of the three routes that issue and deliver a link.
+type memberLinkAct struct {
+	name, email, path, body, kind string
+	success                       int
+	// role is the role that the answer names. Only a grant names one.
+	role string
+}
+
+// TestMemberLinkDeliveryMatrix proves, for a grant, a resend and a recovery
+// link, the answer, the email, the recorded outcome, the kept state and the
+// log for each way that a delivery can end.
+func TestMemberLinkDeliveryMatrix(t *testing.T) {
+	const memberEmail, senderEmail = "matrix-member@example.test", "owner@example.test"
+	acts := []memberLinkAct{
+		{name: "grant", email: "matrix-new@example.test", path: "/v1/workspaces/alpha/members", body: `{"email":"  Matrix-New@Example.test ","role":"executor"}`, success: http.StatusCreated, role: "executor"},
+		{name: "resend", email: "matrix-invited@example.test", path: "/v1/workspaces/alpha/invitations/Matrix-Invited@example.TEST/resend", kind: "workspace.invitation_resent", success: http.StatusOK},
+		{name: "recovery", email: memberEmail, path: "", kind: store.EventMemberRecoveryLinkSent, success: http.StatusOK},
+	}
+	refusedMail := &mailer.SendError{Provider: mailer.ProviderSMTP, Class: mailer.Permanent, Reason: "the SMTP server refused the recipient", SMTPCode: 550}
+	cells := []struct {
+		name                  string
+		mailOn                bool
+		mailErr               error
+		failIssue, failRecord bool
+		failLookup            bool
+		// outcome is the one delivery outcome that Conveyor tries to record.
+		outcome string
+		// logs names the failure lines in order.
+		logs []string
+	}{
+		{name: "off", outcome: "fallback"},
+		{name: "sent", mailOn: true, outcome: "sent"},
+		{name: "sendError", mailOn: true, mailErr: refusedMail, outcome: "failed", logs: []string{"mail"}},
+		{name: "issue", mailOn: true, failIssue: true, outcome: "failed", logs: []string{"issue"}},
+		{name: "issueOff", failIssue: true, outcome: "failed", logs: []string{"issue"}},
+		{name: "recordOff", failRecord: true, outcome: "fallback", logs: []string{"record"}},
+		{name: "recordSent", mailOn: true, failRecord: true, outcome: "sent", logs: []string{"record"}},
+		{name: "recordSendError", mailOn: true, mailErr: refusedMail, failRecord: true, outcome: "failed", logs: []string{"mail", "record"}},
+		{name: "both", mailOn: true, failIssue: true, failRecord: true, outcome: "failed", logs: []string{"issue", "record"}},
+		// The store failed before it found the member, so there is no address
+		// to record an outcome for.
+		{name: "lookup", mailOn: true, failLookup: true, logs: []string{"issue"}},
+	}
+	for _, act := range acts {
+		for _, cell := range cells {
+			if cell.failLookup && act.name != "recovery" {
+				continue
+			}
+			t.Run(act.name+"/"+cell.name, func(t *testing.T) {
+				h := newScopedInvitationHarness(t)
+				member := h.person(memberEmail, map[string]core.WorkspaceRole{"alpha": core.WorkspaceRoleMaintainer, "beta": core.WorkspaceRoleViewer})
+				h.grant("matrix-invited@example.test", "alpha", core.WorkspaceRoleViewer)
+				path := act.path
+				if act.name == "recovery" {
+					path = "/v1/workspaces/alpha/members/" + member.ID + "/recovery-link"
+				}
+				var earlier core.IssuedSignInLink
+				if act.name != "grant" {
+					var err error
+					if earlier, err = h.st.IssueSignInLink(store.WithActor(t.Context(), store.SystemActor()), act.email); err != nil {
+						t.Fatal("issuing the earlier link failed")
+					}
+				}
+				probe := &memberLinkProbe{InvitationSessionStore: h.st, MembershipStore: h.st, mail: &fakeMailSender{err: cell.mailErr},
+					failIssue: cell.failIssue, failLookup: cell.failLookup, failRecord: cell.failRecord}
+				h.server.InvitationSessions, h.server.Memberships = probe, probe
+				h.server.InvitationDelivery = config.InvitationDelivery{PublicURL: "https://conveyor.example"}
+				if cell.mailOn {
+					h.server.MailSender = probe
+				}
+				type kept struct {
+					invitations []core.WorkspaceInvitation
+					alpha, beta []core.WorkspaceMembership
+				}
+				state := func() kept {
+					t.Helper()
+					var got kept
+					var err error
+					if got.invitations, err = h.st.ListWorkspaceInvitations(h.ownerCtx, "alpha"); err != nil {
+						t.Fatal("listing the invitations failed")
+					}
+					if got.alpha, err = h.st.ListWorkspaceMembers(h.ownerCtx, h.owner.ID, "alpha"); err != nil {
+						t.Fatal("listing the members of alpha failed")
+					}
+					if got.beta, err = h.st.ListWorkspaceMembers(h.ownerCtx, h.owner.ID, "beta"); err != nil {
+						t.Fatal("listing the members of beta failed")
+					}
+					if len(got.invitations) == 0 || len(got.alpha) != 2 || len(got.beta) != 2 {
+						t.Fatalf("the fixture shows %d invitations and %d and %d members", len(got.invitations), len(got.alpha), len(got.beta))
+					}
+					return got
+				}
+				before := state()
+				// A grant is stored before the link is issued, so a later
+				// failure cannot take it back.
+				probe.beforeIssue = func() {
+					if act.name == "grant" {
+						before = state()
+						if !slices.ContainsFunc(before.invitations, func(item core.WorkspaceInvitation) bool {
+							return item.Email == act.email && item.Role == core.WorkspaceRoleExecutor && item.InvitedBy == h.owner.ID
+						}) {
+							t.Error("the invitation was not stored before the link was issued")
+						}
+					}
+				}
+				captured := captureStandardLog(t)
+				requestID := "member-link-" + act.name + "-" + cell.name
+				response := h.call(http.MethodPost, path, act.body, map[string]string{"X-Request-Id": requestID})
+
+				// Answer.
+				stored := !cell.failIssue && !cell.failLookup
+				answered := stored && !cell.failRecord
+				body := response.Body.String()
+				if answered {
+					if response.Code != act.success {
+						t.Fatalf("the answer has status %d, want %d", response.Code, act.success)
+					}
+					var answer map[string]any
+					if err := json.Unmarshal(response.Body.Bytes(), &answer); err != nil {
+						t.Fatal("the answer is not JSON")
+					}
+					want := map[string]any{"email": act.email, "role": act.role, "delivery": cell.outcome}
+					if got, _ := answer["delivery"].(string); got != cell.outcome {
+						t.Fatalf("the answer's delivery is %q, want %q", invitationDeliveryLabel(got), cell.outcome)
+					}
+					if !cell.mailOn {
+						want["sign_in_url"] = "https://conveyor.example/sign-in#token=" + probe.issued[0].Value
+					}
+					if _, shown := answer["sign_in_url"]; shown == cell.mailOn {
+						t.Fatalf("the answer shows a sign_in_url=%v with mail on=%v", shown, cell.mailOn)
+					}
+					if !reflect.DeepEqual(answer, want) {
+						t.Fatalf("the answer has %d fields or other values than the %d expected", len(answer), len(want))
+					}
+				} else if response.Code != http.StatusInternalServerError || body != "internal server error\n" {
+					t.Fatalf("the answer has status %d and the generic text=%v, want a generic 500", response.Code, body == "internal server error\n")
+				}
+				if shown := strings.Contains(body, "cv_signin_"); shown != (answered && !cell.mailOn) || strings.Contains(body, memberLinkCanary) {
+					t.Fatalf("the answer holds a link=%v and the store's error text=%v", shown, strings.Contains(body, memberLinkCanary))
+				}
+
+				// Email.
+				sent := probe.mail.sent()
+				if stored && cell.mailOn {
+					if len(sent) != 1 || sent[0].To != act.email {
+						t.Fatalf("%d messages were sent and the first went to the person=%v (to the sender=%v), want one to the person", len(sent), len(sent) > 0 && sent[0].To == act.email, len(sent) > 0 && sent[0].To == senderEmail)
+					}
+					if strings.Count(sent[0].Text, "https://conveyor.example/sign-in#token="+probe.issued[0].Value) != 1 {
+						t.Fatal("the message does not hold the issued link exactly once")
+					}
+				} else if len(sent) != 0 {
+					t.Fatalf("%d messages were sent, want none", len(sent))
+				}
+
+				// Recorded outcome, and the order of the steps.
+				var records []string
+				steps := []string{"issue"}
+				if act.name == "grant" {
+					steps = []string{"grant", "issue"}
+				}
+				if stored && cell.mailOn {
+					steps = append(steps, "send")
+				}
+				if cell.outcome != "" {
+					records = []string{act.email + "|" + cell.outcome}
+					steps = append(steps, "record")
+				}
+				if !slices.Equal(probe.records, records) {
+					t.Fatalf("%d outcomes were given to the store, want %d: %q", len(probe.records), len(records), records)
+				}
+				if !slices.Equal(probe.trace, steps) {
+					t.Fatalf("the steps ran as %v, want %v", probe.trace, steps)
+				}
+
+				// Kept state.
+				if after := state(); !reflect.DeepEqual(after, before) {
+					t.Fatalf("the delivery changed the stored invitations or roles: %d and %d invitations", len(before.invitations), len(after.invitations))
+				}
+				if act.kind != "" {
+					want := 0
+					if stored {
+						want = 1
+					}
+					if events := h.workspaceEvents("alpha", act.kind); len(events) != want {
+						t.Fatalf("the workspace records %d %s events, want %d", len(events), act.kind, want)
+					}
+				}
+				redeems := func(link core.IssuedSignInLink) bool {
+					_, user, err := h.st.RedeemSignInLink(t.Context(), link.Value)
+					return err == nil && user.Email == act.email
+				}
+				if stored {
+					if earlier.Value != "" && redeems(earlier) {
+						t.Fatal("the earlier link still signs in after a new one was issued")
+					}
+					if len(probe.issued) != 1 || !redeems(probe.issued[0]) {
+						t.Fatalf("%d links were issued, or the new one does not sign in", len(probe.issued))
+					}
+				} else if len(probe.issued) != 0 || earlier.Value != "" && !redeems(earlier) {
+					t.Fatalf("%d links were issued, or the earlier link ended with a link that was never stored", len(probe.issued))
+				}
+
+				// Log.
+				logged := captured.String()
+				var lines []string
+				for _, line := range strings.Split(strings.TrimSpace(logged), "\n") {
+					switch {
+					case strings.Contains(line, "store failure") && strings.Contains(line, "issue step broke"):
+						lines = append(lines, "issue")
+					case strings.Contains(line, "store failure") && strings.Contains(line, "record step broke"):
+						lines = append(lines, "record")
+					case strings.Contains(line, "invitation email:") && strings.Contains(line, refusedMail.Reason):
+						lines = append(lines, "mail")
+						continue
+					case strings.Contains(line, "store failure") || strings.Contains(line, "step broke"):
+						t.Fatal("a failure line names no known cause")
+					default:
+						continue
+					}
+					if !strings.Contains(line, `request_id="`+requestID+`"`) {
+						t.Fatal("a store failure line does not name the request")
+					}
+				}
+				if !slices.Equal(lines, cell.logs) {
+					t.Fatalf("the log names the failures %v, want %v", lines, cell.logs)
+				}
+				if strings.Contains(logged, memberLinkCanary) || strings.Contains(logged, "cv_signin_") {
+					t.Fatalf("the log holds the credential=%v or a link=%v", strings.Contains(logged, memberLinkCanary), strings.Contains(logged, "cv_signin_"))
+				}
+			})
+		}
+	}
+}
+
+// TestMemberLinkEmailAddress sends each request to a foreign host with a
+// forwarded protocol, as an operator could to receive a member's link. A
+// recovery email starts with the configured public address or is not sent. A
+// grant and a resend keep the address they used before, in every mail setting.
+func TestMemberLinkEmailAddress(t *testing.T) {
+	const (
+		public, foreign = "https://conveyor.example", "https://foreign.example"
+		memberEmail     = "address-member@example.test"
+		notSent         = "recovery email: not sent because CONVEYOR_PUBLIC_URL is not set"
+	)
+	refusedMail := &mailer.SendError{Provider: mailer.ProviderSMTP, Class: mailer.Permanent, Reason: "the SMTP server refused the recipient", SMTPCode: 550}
+	acts := []memberLinkAct{
+		{name: "grant", email: "address-new@example.test", path: "/v1/workspaces/alpha/members", body: `{"email":"address-new@example.test","role":"viewer"}`, success: http.StatusCreated, role: "viewer"},
+		{name: "resend", email: "address-invited@example.test", path: "/v1/workspaces/alpha/invitations/address-invited@example.test/resend", success: http.StatusOK},
+		{name: "recovery", email: memberEmail, success: http.StatusOK},
+	}
+	cells := []struct {
+		name    string
+		mailOn  bool
+		mailErr error
+		outcome string
+	}{
+		{"off", false, nil, "fallback"},
+		{"sent", true, nil, "sent"},
+		{"sendError", true, refusedMail, "failed"},
+	}
+	// start serves a fresh deployment with one member and one invitation.
+	start := func(t *testing.T, address string, mailOn bool, mailErr error) (*scopedInvitationHarness, *memberLinkProbe, core.IdentityUser) {
+		t.Helper()
+		h := newScopedInvitationHarness(t)
+		member := h.person(memberEmail, map[string]core.WorkspaceRole{"alpha": core.WorkspaceRoleContributor})
+		h.grant("address-invited@example.test", "alpha", core.WorkspaceRoleViewer)
+		probe := &memberLinkProbe{InvitationSessionStore: h.st, MembershipStore: h.st, mail: &fakeMailSender{err: mailErr}}
+		h.server.InvitationSessions, h.server.Memberships = probe, probe
+		h.server.InvitationDelivery = config.InvitationDelivery{PublicURL: address}
+		if mailOn {
+			h.server.MailSender = probe
+		}
+		return h, probe, member
+	}
+	send := func(h *scopedInvitationHarness, path, body string) *httptest.ResponseRecorder {
+		return h.call(http.MethodPost, "http://foreign.example"+path, body, map[string]string{"X-Forwarded-Proto": "https"})
+	}
+	recovery := func(userID string) string { return "/v1/workspaces/alpha/members/" + userID + "/recovery-link" }
+	members := func(t *testing.T, h *scopedInvitationHarness) []core.WorkspaceMembership {
+		t.Helper()
+		items, err := h.st.ListWorkspaceMembers(h.ownerCtx, h.owner.ID, "alpha")
+		if err != nil || len(items) != 2 {
+			t.Fatalf("alpha lists %d members, read failed=%v", len(items), err != nil)
+		}
+		return items
+	}
+	// stored counts the recorded outcomes of one kind and fails when any
+	// recorded event holds a link or the foreign host. The in-memory reader
+	// returns the deployment's events too.
+	stored := func(t *testing.T, h *scopedInvitationHarness, outcome string) int {
+		t.Helper()
+		events, err := h.st.ListEvents(store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "alpha"), "")
+		if err != nil || len(events) == 0 {
+			t.Fatalf("the ledger shows %d events, read failed=%v", len(events), err != nil)
+		}
+		count := 0
+		for _, event := range events {
+			if payload := string(event.Payload); strings.Contains(payload, "cv_signin_") || strings.Contains(payload, "foreign.example") {
+				t.Fatalf("event %s holds a link or the foreign host", event.Kind)
+			}
+			if event.Kind == "identity.invitation_delivery_"+outcome {
+				count++
+			}
+		}
+		return count
+	}
+
+	for _, act := range acts {
+		for _, address := range []struct{ name, value string }{{"address unset", ""}, {"address set", public}} {
+			for _, cell := range cells {
+				t.Run(act.name+"/"+address.name+"/"+cell.name, func(t *testing.T) {
+					h, probe, member := start(t, address.value, cell.mailOn, cell.mailErr)
+					path := act.path
+					if act.name == "recovery" {
+						path = recovery(member.ID)
+					}
+					held := members(t, h)
+					// Only a recovery email without the public address is held back.
+					withheld := act.name == "recovery" && cell.mailOn && address.value == ""
+					base, outcome := foreign, cell.outcome
+					if address.value != "" {
+						base = public
+					}
+					if withheld {
+						outcome = "failed"
+					}
+					captured := captureStandardLog(t)
+					response := send(h, path, act.body)
+					if len(probe.issued) != 1 {
+						t.Fatalf("status %d after %d issued links, want one", response.Code, len(probe.issued))
+					}
+					link := base + "/sign-in#token=" + probe.issued[0].Value
+
+					sent := probe.mail.sent()
+					if !cell.mailOn || withheld {
+						if len(sent) != 0 {
+							t.Fatalf("%d messages were sent and the first names the foreign host=%v, want none", len(sent), strings.Contains(sent[0].Text, "foreign.example"))
+						}
+					} else if len(sent) != 1 || sent[0].To != act.email || !strings.Contains(sent[0].Text, "\n"+link+"\r\n") {
+						t.Fatalf("%d messages were sent, want one to the person whose link starts with %s", len(sent), base)
+					}
+					want := map[string]any{"email": act.email, "role": act.role, "delivery": outcome}
+					if !cell.mailOn {
+						want["sign_in_url"] = link
+					}
+					var answer map[string]any
+					if err := json.Unmarshal(response.Body.Bytes(), &answer); err != nil || response.Code != act.success || !reflect.DeepEqual(answer, want) {
+						got, _ := answer["delivery"].(string)
+						t.Fatalf("the answer has status %d, delivery %q and a link=%v, want %d, %q and a link=%v", response.Code, invitationDeliveryLabel(got), answer["sign_in_url"] != nil, act.success, outcome, !cell.mailOn)
+					}
+					if cell.mailOn && (strings.Contains(response.Body.String(), "foreign.example") || strings.Contains(response.Body.String(), "cv_signin_")) {
+						t.Fatal("the answer holds a link or the foreign host")
+					}
+					if !slices.Equal(probe.records, []string{act.email + "|" + outcome}) || stored(t, h, outcome) != 1 {
+						t.Fatalf("%d outcomes were given to the store, want one %s record", len(probe.records), outcome)
+					}
+
+					var lines []string
+					for _, line := range strings.Split(captured.String(), "\n") {
+						if line != "" {
+							lines = append(lines, line)
+						}
+					}
+					var wantLines []string
+					if withheld {
+						wantLines = []string{notSent}
+					} else if cell.mailErr != nil {
+						wantLines = []string{"invitation email: " + refusedMail.Error()}
+					}
+					if !slices.Equal(lines, wantLines) {
+						t.Fatalf("the log has %d lines and names the missing setting=%v, want %d lines and %v", len(lines), slices.Contains(lines, notSent), len(wantLines), withheld)
+					}
+					if after := members(t, h); !reflect.DeepEqual(after, held) {
+						t.Fatal("the delivery changed a role")
+					}
+					if act.name == "recovery" {
+						if got := len(h.workspaceEvents("alpha", store.EventMemberRecoveryLinkSent)); got != 1 {
+							t.Fatalf("the workspace records %d recovery links, want 1", got)
+						}
+					}
+					if _, user, err := h.st.RedeemSignInLink(t.Context(), probe.issued[0].Value); err != nil || user.Email != act.email {
+						t.Fatal("the stored link does not sign the person in")
+					}
+				})
+			}
+		}
+	}
+
+	t.Run("refusals do not name the setting", func(t *testing.T) {
+		var answers []*httptest.ResponseRecorder
+		for _, address := range []string{"", public} {
+			h, probe, member := start(t, address, true, nil)
+			if _, err := h.st.DeactivateAccount(h.ownerCtx, member.Email); err != nil {
+				t.Fatal("deactivating the member failed")
+			}
+			captured := captureStandardLog(t)
+			answers = append(answers, send(h, "/v1/workspaces/alpha/invitations/missing@example.test/resend", ""), send(h, recovery("usr_nobody"), ""), send(h, recovery(member.ID), ""))
+			if len(probe.trace) != 3 || len(probe.issued) != 0 || len(probe.records) != 0 || len(probe.mail.sent()) != 0 || captured.String() != "" {
+				t.Fatalf("the refusals ran %v, issued %d links, recorded %d outcomes and logged=%v", probe.trace, len(probe.issued), len(probe.records), captured.String() != "")
+			}
+			// The same member gets an outcome once the account is active.
+			if _, err := h.st.ReactivateAccount(h.ownerCtx, member.Email); err != nil {
+				t.Fatal("reactivating the member failed")
+			}
+			if response := send(h, recovery(member.ID), ""); response.Code != http.StatusOK || len(probe.records) != 1 {
+				t.Fatalf("the active member's link answered %d with %d records", response.Code, len(probe.records))
+			}
+		}
+		for _, answer := range answers {
+			if answer.Code != http.StatusNotFound || answer.Body.String() != canonicalWorkspaceNotFoundBody() || !reflect.DeepEqual(answer.Header(), answers[0].Header()) {
+				t.Fatalf("a refusal answered %d or differs from the missing resend", answer.Code)
+			}
+		}
+	})
+
+	t.Run("store failures keep their answer", func(t *testing.T) {
+		for _, failure := range []struct {
+			name   string
+			set    func(*memberLinkProbe)
+			causes []string
+		}{
+			{"issue", func(p *memberLinkProbe) { p.failIssue = true }, []string{"issue step broke"}},
+			{"record", func(p *memberLinkProbe) { p.failRecord = true }, []string{notSent, "record step broke"}},
+		} {
+			h, probe, member := start(t, "", true, nil)
+			failure.set(probe)
+			captured := captureStandardLog(t)
+			response := send(h, recovery(member.ID), "")
+			if response.Code != http.StatusInternalServerError || response.Body.String() != "internal server error\n" {
+				t.Fatalf("%s: status %d, want the generic 500", failure.name, response.Code)
+			}
+			if !slices.Equal(probe.trace, []string{"issue", "record"}) || !slices.Equal(probe.records, []string{memberEmail + "|failed"}) {
+				t.Fatalf("%s: the steps ran as %v with %d records, want one failed record and no send", failure.name, probe.trace, len(probe.records))
+			}
+			lines := strings.Split(strings.TrimSpace(captured.String()), "\n")
+			if len(lines) != len(failure.causes) {
+				t.Fatalf("%s: the log has %d lines, want %d", failure.name, len(lines), len(failure.causes))
+			}
+			for index, cause := range failure.causes {
+				if !strings.Contains(lines[index], cause) || strings.Contains(lines[index], "cv_signin_") || strings.Contains(lines[index], "foreign.example") {
+					t.Fatalf("%s: log line %d does not name its cause, or holds a link or the foreign host", failure.name, index+1)
+				}
+			}
+		}
+	})
+}
+
+// TestMemberLinkPassword proves that a member who forgot the password gets back
+// in with the newest recovery link, sets a new password without the old one,
+// and keeps every role.
+func TestMemberLinkPassword(t *testing.T) {
+	const email, old, next = "locked-out@example.test", "the forgotten password", "the password set again"
+	h := newScopedInvitationHarness(t)
+	h.server.InvitationDelivery.PublicURL = "https://conveyor.example"
+	member := h.person(email, map[string]core.WorkspaceRole{"alpha": core.WorkspaceRoleContributor, "beta": core.WorkspaceRoleViewer})
+	proof := map[string]string{"X-Conveyor-CSRF": "1", "Origin": "https://conveyor.example"}
+	call := func(path, body, session string, header map[string]string) *httptest.ResponseRecorder {
+		t.Helper()
+		request := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		request.Header.Set("Content-Type", "application/json")
+		for key, value := range header {
+			request.Header.Set(key, value)
+		}
+		if session != "" {
+			request.AddCookie(&http.Cookie{Name: dashboardSessionCookie, Value: session})
+		}
+		response := httptest.NewRecorder()
+		h.server.Handler().ServeHTTP(response, request)
+		return response
+	}
+	signIn := func(password string) int {
+		t.Helper()
+		return call("/v1/sign-in/password", `{"email":"`+email+`","password":"`+password+`"}`, "", proof).Code
+	}
+	link, err := h.st.IssueSignInLink(store.WithActor(t.Context(), store.SystemActor()), email)
+	if err != nil {
+		t.Fatal("issuing the first link failed")
+	}
+	first, _, err := h.st.RedeemSignInLink(t.Context(), link.Value)
+	if err != nil {
+		t.Fatal("redeeming the first link failed")
+	}
+	if err := h.st.SetOwnPassword(t.Context(), member.ID, first.ID, "", old); err != nil {
+		t.Fatal("setting the first password failed")
+	}
+	if code := signIn(old); code != http.StatusOK {
+		t.Fatalf("the first password signs in with status %d, want 200", code)
+	}
+	roles := func() [2][]core.WorkspaceMembership {
+		t.Helper()
+		var out [2][]core.WorkspaceMembership
+		for index, workspace := range []string{"alpha", "beta"} {
+			members, err := h.st.ListWorkspaceMembers(h.ownerCtx, h.owner.ID, workspace)
+			if err != nil || len(members) != 2 {
+				t.Fatalf("%s lists %d members, read failed=%v", workspace, len(members), err != nil)
+			}
+			out[index] = members
+		}
+		return out
+	}
+	before := roles()
+
+	send := func() string {
+		t.Helper()
+		response := h.call(http.MethodPost, "/v1/workspaces/alpha/members/"+member.ID+"/recovery-link", "", nil)
+		var answer core.MembershipGrant
+		if err := json.Unmarshal(response.Body.Bytes(), &answer); err != nil || response.Code != http.StatusOK || answer.Delivery != "fallback" {
+			t.Fatalf("the recovery link answered %d with delivery %q", response.Code, invitationDeliveryLabel(answer.Delivery))
+		}
+		_, token, found := strings.Cut(answer.SignInURL, "https://conveyor.example/sign-in#token=")
+		if !found || token == "" {
+			t.Fatal("the answer shows no sign-in link")
+		}
+		return token
+	}
+	replaced, newest := send(), send()
+	if response := call("/v1/sign-in/redeem", `{"token":"`+replaced+`"}`, "", nil); response.Code != http.StatusUnauthorized || len(response.Result().Cookies()) != 0 {
+		t.Fatalf("the replaced link answered %d with %d cookies, want 401 without one", response.Code, len(response.Result().Cookies()))
+	}
+	redeemed := call("/v1/sign-in/redeem", `{"token":"`+newest+`"}`, "", nil)
+	cookies := redeemed.Result().Cookies()
+	if redeemed.Code != http.StatusOK || len(cookies) != 1 || cookies[0].Name != dashboardSessionCookie || cookies[0].Value == "" {
+		t.Fatalf("the newest link answered %d with %d cookies, want 200 with one session", redeemed.Code, len(cookies))
+	}
+	session := cookies[0].Value
+	me := getMeWithSession(h.server, session)
+	var caller struct {
+		User struct {
+			ID string `json:"id"`
+		} `json:"user"`
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(me.Body.Bytes(), &caller); err != nil || me.Code != http.StatusOK || caller.User.ID != member.ID && caller.ID != member.ID {
+		t.Fatalf("the session reads its own account with status %d as the member=%v", me.Code, caller.User.ID == member.ID || caller.ID == member.ID)
+	}
+
+	set := `{"new_password":"` + next + `"}`
+	if response := call("/v1/password", set, session, map[string]string{"Origin": "https://conveyor.example"}); response.Code != http.StatusForbidden {
+		t.Fatalf("a password change without the session proof answered %d, want 403", response.Code)
+	}
+	if response := call("/v1/password", set, session, map[string]string{"X-Conveyor-CSRF": "1", "Origin": "https://other.example"}); response.Code != http.StatusForbidden {
+		t.Fatalf("a password change from another origin answered %d, want 403", response.Code)
+	}
+	if code := signIn(old); code != http.StatusOK {
+		t.Fatalf("a refused change ended the first password: status %d", code)
+	}
+	if response := call("/v1/password", set, session, proof); response.Code != http.StatusNoContent {
+		t.Fatalf("the new password without the old one answered %d, want 204", response.Code)
+	}
+	if code := signIn(next); code != http.StatusOK {
+		t.Fatalf("the new password signs in with status %d, want 200", code)
+	}
+	if code := signIn(old); code != http.StatusUnauthorized {
+		t.Fatalf("the forgotten password answers %d after the change, want 401", code)
+	}
+	if after := roles(); !reflect.DeepEqual(after, before) {
+		t.Fatal("the recovery changed a stored role")
+	}
 }
