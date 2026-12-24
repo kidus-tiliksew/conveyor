@@ -1265,6 +1265,13 @@ test.describe('visual check', () => {
         await capture(page, `github-app-deployment-reports-${served}`, width)
         await region.screenshot({ path: join(outputDir as string, `github-app-card-${served}-${width}.png`) })
       }
+      // An installation without an account name still reads as installed.
+      state.githubApp = { ...settingsGitHubApp, installation_account: '', deployment_reports: 'event_unknown' }
+      await page.goto('/w/demo/settings')
+      await expect(settingsRowHeader(page, 'GitHub App')).toContainText('Installed. Account name not available.')
+      await capture(page, 'github-app-row-nameless', width)
+      const nameless = await openSettingsRow(page, 'GitHub App')
+      await nameless.screenshot({ path: join(outputDir as string, `github-app-card-nameless-${width}.png`) })
     })
   }
 })
