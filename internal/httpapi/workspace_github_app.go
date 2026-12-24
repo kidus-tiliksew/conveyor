@@ -117,7 +117,7 @@ func (s *Server) createWorkspaceGitHubAppManifest(w http.ResponseWriter, r *http
 	}
 	record, err := s.Workspaces.GetWorkspace(r.Context(), workspace)
 	if err != nil {
-		writeWorkspaceNotFound(w)
+		writeWorkspaceReadError(w, r, err)
 		return
 	}
 	base, err := url.Parse(strings.TrimRight(s.InvitationDelivery.PublicURL, "/"))
@@ -167,7 +167,7 @@ func (s *Server) workspaceGitHubAppCallback(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	if _, err = s.WorkspaceGitHubApps.StoreWorkspaceGitHubApp(r.Context(), workspace, app); err != nil {
-		appHTTPError(w, http.StatusUnprocessableEntity, "github_app_store_failed")
+		writeStoreFailure(w, r, err)
 		return
 	}
 	s.appClient().Invalidate(workspace)
@@ -194,7 +194,7 @@ func (s *Server) workspaceGitHubAppSetup(w http.ResponseWriter, r *http.Request)
 	}
 	app, err := s.WorkspaceGitHubApps.GetWorkspaceGitHubAppForUse(r.Context(), workspace)
 	if err != nil {
-		appHTTPError(w, http.StatusNotFound, "github_app_not_connected")
+		writeGitHubAppSetupError(w, r, err)
 		return
 	}
 	if !s.appSetupStates.consume(workspace, cookie, r.URL.Query().Get("state")) {
@@ -207,13 +207,33 @@ func (s *Server) workspaceGitHubAppSetup(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if _, err = s.WorkspaceGitHubApps.RecordWorkspaceGitHubAppInstallation(r.Context(), workspace, app.AppID, id, owner); err != nil {
-		appHTTPError(w, http.StatusConflict, "github_app_changed")
+		writeGitHubAppSetupError(w, r, err)
 		return
 	}
 	s.appClient().Invalidate(workspace)
 	// The return lands on the workspace's own Settings address
 	// (req-workspace-addresses AC-1.10).
 	http.Redirect(w, r, strings.TrimRight(s.InvitationDelivery.PublicURL, "/")+"/w/"+url.PathEscape(workspace)+"/settings", http.StatusFound)
+}
+
+// writeGitHubAppSetupError answers a store error of the installation return: no
+// App, an App that was replaced in between, or a store failure.
+func writeGitHubAppSetupError(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case errors.Is(err, store.ErrGitHubAppChanged):
+		appHTTPError(w, http.StatusConflict, "github_app_changed")
+	case errors.Is(err, store.ErrNotFound):
+		appHTTPError(w, http.StatusNotFound, "github_app_not_connected")
+	default:
+		writeStoreFailure(w, r, err)
+	}
+}
+
+// appStoreFailure logs a store failure's cause and answers 500 with the fixed
+// code that the settings page knows.
+func appStoreFailure(w http.ResponseWriter, r *http.Request, code string, err error) {
+	logStoreFailure(r, err)
+	appHTTPError(w, http.StatusInternalServerError, code)
 }
 
 // verifyInstallation proves that the App can act for the installation the
@@ -250,8 +270,12 @@ func (s *Server) getWorkspaceGitHubApp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	status, err := s.WorkspaceGitHubApps.GetWorkspaceGitHubAppStatus(r.Context(), workspace)
+	if errors.Is(err, store.ErrNotFound) {
+		writeWorkspaceNotFound(w)
+		return
+	}
 	if err != nil {
-		appHTTPError(w, http.StatusInternalServerError, "github_app_status_failed")
+		appStoreFailure(w, r, "github_app_status_failed", err)
 		return
 	}
 	type repositoryCoverage struct {
@@ -265,25 +289,30 @@ func (s *Server) getWorkspaceGitHubApp(w http.ResponseWriter, r *http.Request) {
 		// One credential read supplies the token, the account name and the
 		// events, so the answer never mixes two installations.
 		app, err := s.WorkspaceGitHubApps.GetWorkspaceGitHubAppForUse(r.Context(), workspace)
-		if err != nil {
-			writeGitHubAppStatusFailure(w, workspace, github.AppPermission(workspace))
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			// The App was disconnected after the first read.
+			status = core.WorkspaceGitHubAppStatus{WorkspaceID: workspace}
+		case err != nil:
+			writeStoreFailure(w, r, err)
 			return
+		default:
+			status = app.WorkspaceGitHubAppStatus
+			token, permissions, err := s.appClient().TokenWithPermissions(r.Context(), workspace, app)
+			if err == nil {
+				covered, err = s.appClient().Repositories(r.Context(), workspace, token)
+			}
+			if err != nil {
+				writeGitHubAppStatusFailure(w, workspace, err)
+				return
+			}
+			deploymentReports = gitHubDeploymentReports(permissions, status.InstallationEvents)
 		}
-		status = app.WorkspaceGitHubAppStatus
-		token, permissions, err := s.appClient().TokenWithPermissions(r.Context(), workspace, app)
-		if err == nil {
-			covered, err = s.appClient().Repositories(r.Context(), workspace, token)
-		}
-		if err != nil {
-			writeGitHubAppStatusFailure(w, workspace, err)
-			return
-		}
-		deploymentReports = gitHubDeploymentReports(permissions, status.InstallationEvents)
 	}
 	if s.ConfigProvider != nil {
 		cfg, err := s.ConfigProvider(r.Context())
 		if err != nil {
-			appHTTPError(w, http.StatusInternalServerError, "workspace_config_failed")
+			appStoreFailure(w, r, "workspace_config_failed", err)
 			return
 		}
 		for _, repo := range cfg.Repos {
@@ -297,7 +326,7 @@ func (s *Server) getWorkspaceGitHubApp(w http.ResponseWriter, r *http.Request) {
 	}
 	webhook, err := s.workspaceGitHubWebhookView(r, workspace)
 	if err != nil {
-		appHTTPError(w, http.StatusInternalServerError, "github_webhook_status_failed")
+		appStoreFailure(w, r, "github_webhook_status_failed", err)
 		return
 	}
 	result["webhook"] = webhook
@@ -306,7 +335,11 @@ func (s *Server) getWorkspaceGitHubApp(w http.ResponseWriter, r *http.Request) {
 	if cookie, ok := appSession(r); ok && status.Connected && s.Memberships != nil {
 		credential, _ := store.CredentialFromContext(r.Context())
 		allowed, err := s.Memberships.AuthorizeWorkspace(r.Context(), credential.OwnerUserID, workspace, core.CapabilityManageWorkspace)
-		if err == nil && allowed {
+		if err != nil {
+			writeStoreFailure(w, r, err)
+			return
+		}
+		if allowed {
 			state, err := s.appSetupStates.issue(workspace, cookie)
 			if err == nil {
 				result["installation_url"] = "https://github.com/apps/" + status.AppSlug + "/installations/new?state=" + url.QueryEscape(state)
@@ -382,7 +415,7 @@ func (s *Server) deleteWorkspaceGitHubApp(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if err := s.WorkspaceGitHubApps.DeleteWorkspaceGitHubApp(r.Context(), workspace); err != nil {
-		appHTTPError(w, http.StatusInternalServerError, "github_app_disconnect_failed")
+		appStoreFailure(w, r, "github_app_disconnect_failed", err)
 		return
 	}
 	s.appClient().Invalidate(workspace)
@@ -490,7 +523,7 @@ func (s *Server) createWorkspaceGitHubWebhookSecret(w http.ResponseWriter, r *ht
 		return
 	}
 	if err != nil {
-		appHTTPError(w, http.StatusInternalServerError, "github_webhook_secret_failed")
+		appStoreFailure(w, r, "github_webhook_secret_failed", err)
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")

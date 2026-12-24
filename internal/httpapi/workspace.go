@@ -37,7 +37,7 @@ func (s *Server) getWorkspace(w http.ResponseWriter, r *http.Request) {
 	if s.ConfigProvider != nil {
 		cfg, err := s.ConfigProvider(r.Context())
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			writeStoreFailure(w, r, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, NewWorkspaceInfo(cfg))

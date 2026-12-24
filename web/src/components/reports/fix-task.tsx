@@ -24,6 +24,7 @@ import { feedbackReportQueryKey } from './query-keys'
 import { Untrusted } from './report-card'
 import { fixTaskDescription, MAX_CAUSE_TASKS } from './report-text'
 import {
+  offlineActMessage,
   type ReportActState,
   readReportActState,
   refreshAfterWrite,
@@ -363,7 +364,7 @@ type RecordState =
 
 function recordFailureMessage(error: unknown) {
   if (error instanceof FeedbackReportActError) {
-    if (error.outcome === 'retryable') return 'The report recorded nothing. Try again.'
+    if (error.outcome === 'retryable') return offlineActMessage
     switch (error.code) {
       case 'report_closed':
         return 'The report is closed now, so it did not record the task. Reopen the report, then record the task again.'

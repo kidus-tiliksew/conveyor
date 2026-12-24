@@ -3202,9 +3202,10 @@ export function fetchFeedbackReport(workspace: string, reportId: string, signal?
 /**
  * What an act's answer means (docs/feedback-reports.md, Acts):
  * - `refused`: the server refused the act and recorded nothing.
- * - `retryable`: 503 `retryable`; nothing was recorded.
- * - `unknown`: a 500 or no answer. The act may be recorded, so the page reads
- *   the report again and never sends the act again by itself.
+ * - `retryable`: the browser is offline, so nothing was sent. No answer of the
+ *   server has this outcome.
+ * - `unknown`: a server error or no answer. The act may be recorded, so the
+ *   page reads the report again and never sends the act again by itself.
  */
 export type FeedbackReportActOutcome = 'refused' | 'retryable' | 'unknown'
 
@@ -3266,8 +3267,7 @@ async function feedbackReportAct(workspace: string, method: string, path: string
   } catch {
     // A body that is not JSON keeps no code and no field.
   }
-  const outcome: FeedbackReportActOutcome =
-    response.status === 503 && code === 'retryable' ? 'retryable' : response.status >= 500 ? 'unknown' : 'refused'
+  const outcome: FeedbackReportActOutcome = response.status >= 500 ? 'unknown' : 'refused'
   throw new FeedbackReportActError(response.status, code, field, apiErrorMessage(text, response.statusText), outcome)
 }
 

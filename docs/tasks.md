@@ -312,8 +312,9 @@ records nothing. The refusals are:
 - 404 `crate_not_found` with the `crate_id`. A crate of another workspace
   answers the same.
 - 409 `crate_closed` with the `crate_id`.
-- 503 `unavailable` when workspace configuration cannot be read while checking
-  a `branch` against configured repository base branches.
+- 500 with no detail when the store fails, also when the workspace configuration
+  cannot be read while checking a `branch` against configured repository base
+  branches. Read the crate before you send the request again.
 
 ## Ordering, blocking, and eligibility
 

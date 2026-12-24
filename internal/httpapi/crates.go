@@ -236,7 +236,7 @@ func (s *Server) patchCrate(w http.ResponseWriter, r *http.Request) {
 		if patch.Branch != nil {
 			baseBranches, repoBases, basesErr := s.crateBranchBases(r.Context())
 			if basesErr != nil {
-				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "unavailable", "message": "workspace configuration is unavailable"})
+				writeStoreFailure(w, r, basesErr)
 				return
 			}
 			if err := store.CheckCrateBranchNotBase(patch.Branch, baseBranches); err != nil {
@@ -489,7 +489,7 @@ func (s *Server) setTaskCrate(w http.ResponseWriter, r *http.Request) {
 	}
 	_, bases, basesErr := s.crateBranchBases(r.Context())
 	if basesErr != nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "unavailable", "message": "workspace configuration is unavailable"})
+		writeStoreFailure(w, r, basesErr)
 		return
 	}
 	r, releaseRouting := s.holdRouting(r)
@@ -612,7 +612,7 @@ func crateStringListField(fields map[string]json.RawMessage, name string) ([]str
 // base map (for member retargeting and join). With no configuration provider,
 // base refusal still checks "main" and each name in s.Repos maps to "main",
 // matching the intake default at task_intake.go:184. A config read failure is
-// returned so the caller can refuse with 503 before any write (req-crates
+// returned so the caller can answer it before any write (req-crates
 // AC-7.2; component-crates invariant 40; DEC-155(7)).
 func (s *Server) crateBranchBases(ctx context.Context) ([]string, map[string]string, error) {
 	if s.ConfigProvider == nil {
@@ -627,7 +627,7 @@ func (s *Server) crateBranchBases(ctx context.Context) ([]string, map[string]str
 		return nil, nil, err
 	}
 	if cfg == nil {
-		return nil, nil, errors.New("workspace configuration is unavailable")
+		return nil, nil, errNoWorkspaceConfiguration
 	}
 	baseBranches := make([]string, 0, len(cfg.Repos))
 	repoBases := make(map[string]string, len(cfg.Repos))
@@ -641,15 +641,18 @@ func (s *Server) crateBranchBases(ctx context.Context) ([]string, map[string]str
 // crateAutoBranch reads the workspace configuration once for a create that
 // omits branch. It reports whether auto_crate_branch is on and, when it is,
 // every configured repository base branch. With no configuration provider the
-// setting is off. A failed read answers 503 unavailable, so a create never
-// guesses the setting (req-crates AC-7.5; DEC-164(1)).
+// setting is off. A failed read answers the generic 500, so a create never
+// guesses the setting.
 func (s *Server) crateAutoBranch(w http.ResponseWriter, r *http.Request) (bool, []string, bool) {
 	if s.ConfigProvider == nil {
 		return false, nil, true
 	}
 	cfg, err := s.ConfigProvider(r.Context())
-	if err != nil || cfg == nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "unavailable", "message": "workspace configuration is unavailable"})
+	if err == nil && cfg == nil {
+		err = errNoWorkspaceConfiguration
+	}
+	if err != nil {
+		writeStoreFailure(w, r, err)
 		return false, nil, false
 	}
 	if !cfg.AutoCrateBranch {
@@ -662,13 +665,17 @@ func (s *Server) crateAutoBranch(w http.ResponseWriter, r *http.Request) (bool, 
 	return true, bases, true
 }
 
+// errNoWorkspaceConfiguration is the cause of a configuration read that
+// returned neither a configuration nor an error.
+var errNoWorkspaceConfiguration = errors.New("the workspace configuration read returned nothing")
+
 func (s *Server) refuseCrateBaseBranch(w http.ResponseWriter, r *http.Request, branch *string) bool {
 	if branch == nil {
 		return false
 	}
 	bases, _, err := s.crateBranchBases(r.Context())
 	if err != nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "unavailable", "message": "workspace configuration is unavailable"})
+		writeStoreFailure(w, r, err)
 		return true
 	}
 	if err := store.CheckCrateBranchNotBase(branch, bases); err != nil {
@@ -679,9 +686,9 @@ func (s *Server) refuseCrateBaseBranch(w http.ResponseWriter, r *http.Request, b
 }
 
 // writeCrateError maps the crate refusals to the codes component-crates
-// lists. store.ErrRetryable answers 503 retryable with Retry-After, the
-// same as writeReplyLinkError (component-persistence invariant 8). Any
-// other failure answers 500 through writeStoreFailure (DEC-105).
+// lists. Any other failure answers 500 through writeStoreFailure, also one that
+// the store could take on a second try, because the caller cannot know that
+// nothing was written.
 func writeCrateError(w http.ResponseWriter, r *http.Request, err error) {
 	var field *store.CrateFieldError
 	var notFound *store.CrateNotFoundError
@@ -689,9 +696,6 @@ func writeCrateError(w http.ResponseWriter, r *http.Request, err error) {
 	var reference *store.TaskContextReferenceError
 	var archived *store.RequirementArchivedError
 	switch {
-	case errors.Is(err, store.ErrRetryable):
-		w.Header().Set("Retry-After", "1")
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "retryable", "message": storeRetryableMessage})
 	case errors.As(err, &field):
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_crate", "field": field.Field, "message": field.Message})
 	case errors.As(err, &reference):

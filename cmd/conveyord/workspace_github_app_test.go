@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
@@ -109,12 +110,15 @@ func TestWorkspaceGitHubAppResolverUsesInstallationIdentity(t *testing.T) {
 	}
 	// The token cache is warm here. A caller that names demo outside demo's
 	// scope still gets no runner, and the caller in scope keeps its own.
-	for name, scope := range map[string]context.Context{
-		"missing binding": store.WithWorkspace(ctx, ""),
-		"foreign binding": store.WithWorkspace(ctx, "other"),
+	for name, tc := range map[string]struct {
+		scope   context.Context
+		refusal error
+	}{
+		"missing binding": {store.WithWorkspace(ctx, ""), store.ErrWorkspaceRequired},
+		"foreign binding": {store.WithWorkspace(ctx, "other"), store.ErrNotFound},
 	} {
-		if runner, err := workspaceMonitorGitHubRunner(scope, st, "demo", "org/repo", client); github.ErrorCategory(err) != github.ForgePermission || runner != nil {
-			t.Fatalf("%s: runner=%v err=%v, want a permission refusal", name, runner != nil, err)
+		if runner, err := workspaceMonitorGitHubRunner(tc.scope, st, "demo", "org/repo", client); !errors.Is(err, tc.refusal) || runner != nil {
+			t.Fatalf("%s: runner=%v err=%v, want the store's refusal %v", name, runner != nil, err, tc.refusal)
 		}
 	}
 	if runner, err := workspaceMonitorGitHubRunner(ctx, st, "demo", "org/repo", client); err != nil || runner == nil {

@@ -430,8 +430,8 @@ func TestFixMergeConflictRefusesEmptyOrder(t *testing.T) {
 }
 
 // TestTaskIntakeFailureClasses separates intake's answers: a store failure is the
-// generic 500, a store refusal stays 409, and unavailable configuration stays
-// 503 without its error text (component-task-lifecycle invariant 14).
+// generic 500, a failed configuration read included, and a store refusal stays
+// 409.
 func TestTaskIntakeFailureClasses(t *testing.T) {
 	body := `{"body":"work","repo":"conveyor"}`
 	titled := func(s *Server) {
@@ -454,12 +454,7 @@ func TestTaskIntakeFailureClasses(t *testing.T) {
 		titled(server)
 		server.ConfigProvider = func(context.Context) (*config.Config, error) { return nil, errors.New(failingStoreDriverText) }
 		response := failureRequest(t, server, http.MethodPost, "/v1/tasks", body)
-		if response.Code != http.StatusServiceUnavailable || strings.Contains(response.Body.String(), "does not exist") {
-			t.Fatalf("status=%d body=%q", response.Code, response.Body.String())
-		}
-		if strings.Contains(captured.String(), failingStoreCredential) {
-			t.Fatalf("log carries the credential: %q", captured.String())
-		}
+		requireGenericFailure(t, response, captured)
 	})
 }
 

@@ -124,14 +124,40 @@ func (s *Server) observeMonitorSignal(w http.ResponseWriter, r *http.Request) {
 	}
 	record, err := s.Monitor.Process(r.Context(), observation)
 	if err != nil {
-		status := taskCreateStatus(err)
-		if errors.Is(err, monitor.ErrUnknownRequirementID) {
-			status = http.StatusUnprocessableEntity
-		}
-		http.Error(w, fmt.Sprintf("observe signal: %v", err), status)
+		writeObservationError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusAccepted, record)
+}
+
+// writeObservationError answers an error of the monitor's processing. The
+// monitor and task intake name their refusals by type. Any other error is a
+// failure, whose text stays in the log.
+func writeObservationError(w http.ResponseWriter, r *http.Request, err error) {
+	var observation *monitor.ObservationRefusal
+	var intake *taskCreateError
+	status := 0
+	switch {
+	case errors.Is(err, monitor.ErrUnknownRequirementID):
+		status = http.StatusUnprocessableEntity
+	case errors.As(err, &observation):
+		status = map[monitor.ObservationRefusalReason]int{
+			monitor.ObservationInvalid:      http.StatusBadRequest,
+			monitor.ObservationOutsideScope: http.StatusUnprocessableEntity,
+			monitor.ObservationDisabled:     http.StatusConflict,
+		}[observation.Reason]
+	case errors.As(err, &intake):
+		if intake.cause != nil {
+			writeStoreFailure(w, r, intake.cause)
+			return
+		}
+		status = intake.Status
+	}
+	if status == 0 {
+		writeStoreFailure(w, r, err)
+		return
+	}
+	http.Error(w, fmt.Sprintf("observe signal: %v", err), status)
 }
 
 func (s *Server) resolveMonitorDrift(w http.ResponseWriter, r *http.Request) {

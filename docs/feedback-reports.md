@@ -159,9 +159,13 @@ refused by this limit.
 | 409 `open_report_limit` | Accepting the request would store new reports beyond the limit of 200 open reports in the environment. Nothing was recorded |
 | 413 | The body is over 256 KiB |
 | 429 | The request arrived less than 5 seconds before or after another accepted report request of the key, or one that is on its way to the store. `Retry-After` holds the whole seconds to wait from the answer, from 1 to 5 |
-| 500 | The store failed, or the check of the key took more than 10 seconds. The answer holds no detail |
+| 500 | The store failed, or the check of the key took more than 10 seconds. The answer is the plain text `internal server error` and holds no detail. The reports may or may not be recorded |
 | 503 | The server holds the most keys it can for this route. Try again. Nothing was recorded |
-| 503 `retryable` | The store asks for the request to be sent again. The answer is JSON with `error` of `retryable`, and `Retry-After` is `1`. Nothing was recorded and the 5 seconds did not start, so send the same request again after that second |
+
+A 500 does not ask you to send the request again. A key cannot read reports, so
+the sender cannot check what was recorded. Report the delivery as unknown and
+let a person who can read the workspace's reports compare them before you send
+the same reports again: a second sighting adds to a report's count.
 
 Each rule of the body is checked before the 5 seconds. An invalid request gets
 400 inside them, and it never delays a valid request of the same key. A refused
@@ -430,7 +434,6 @@ A closed report refuses every act but reopening with 409 `report_closed`.
 | 409 `report_closed` | The report is closed. Reopen it first |
 | 413 | The body is over 16 KiB |
 | 500 | The store failed before the act was recorded, the answer of the commit itself was lost, or the read of the fix task's merge facts and live status for the answer failed after the act was recorded. The answer holds no detail and does not ask you to send the request again. Read the report to learn whether the act is there |
-| 503 `retryable` | Nothing was recorded, and the store asks for the request to be sent again. `Retry-After` is `1` |
 
 Every refusal records nothing.
 
@@ -443,8 +446,7 @@ whether the act was recorded and answers 500; if the connection closes while
 the answer is sent, the act stays recorded and no answer arrives. Neither
 asks you to send the request again. The fix status of the answer comes from a
 read after the commit, as every read serves it. When that read fails, the act
-stays recorded and the answer is 500. 503 `retryable` always means that nothing
-was recorded. An act that changes nothing answers 200 in the same way, and a
+stays recorded and the answer is 500. An act that changes nothing answers 200 in the same way, and a
 refusal answers its refusal. The answer has the same shape on all five act
 routes.
 

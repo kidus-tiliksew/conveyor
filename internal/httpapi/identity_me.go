@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"log"
 	"net/http"
 	"strings"
 
@@ -40,8 +39,7 @@ func (s *Server) resolveOptionalWorkspaceCapability(capability core.Capability) 
 			}
 			allowed, err := s.Memberships.AuthorizeWorkspace(r.Context(), credential.OwnerUserID, workspaceID, capability)
 			if err != nil {
-				log.Printf("authorize caller workspace: %v", err)
-				http.Error(w, "internal server error", http.StatusInternalServerError)
+				writeStoreFailure(w, r, err)
 				return
 			}
 			if !allowed {
@@ -71,8 +69,7 @@ func (s *Server) getCallerIdentity(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		log.Printf("get caller identity: %v", err)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+		writeStoreFailure(w, r, err)
 		return
 	}
 	// The creation right comes from the same predicate that admits
@@ -81,8 +78,7 @@ func (s *Server) getCallerIdentity(w http.ResponseWriter, r *http.Request) {
 	// (component-identity-membership; req-accounts-and-membership REQ-4).
 	canCreate, err := s.canCreateWorkspaces(r.Context(), credential.OwnerUserID)
 	if err != nil {
-		log.Printf("authorize workspace creation: %v", err)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+		writeStoreFailure(w, r, err)
 		return
 	}
 	projection := callerIdentityProjection(identity, workspaceID)
@@ -157,8 +153,7 @@ func (s *Server) putOwnDisplayName(w http.ResponseWriter, r *http.Request) {
 	// authority error leaves the display name unchanged.
 	canCreate, err := s.canCreateWorkspaces(r.Context(), credential.OwnerUserID)
 	if err != nil {
-		log.Printf("authorize workspace creation: %v", err)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+		writeStoreFailure(w, r, err)
 		return
 	}
 	identity, err := s.OwnProfiles.SetOwnDisplayName(r.Context(), credential.OwnerUserID, credential.ID, request.DisplayName)
@@ -167,7 +162,7 @@ func (s *Server) putOwnDisplayName(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		log.Printf("set own display name: %v", err)
+		logStoreFailure(r, err)
 		http.Error(w, "could not update profile", http.StatusInternalServerError)
 		return
 	}

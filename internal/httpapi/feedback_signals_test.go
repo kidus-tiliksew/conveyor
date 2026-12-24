@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
@@ -702,10 +701,9 @@ func TestFeedbackSignalStoreFailure(t *testing.T) {
 }
 
 // TestFeedbackSignalRetryable proves that a signal whose store write asks to
-// be sent again answers 503 retryable with Retry-After, records nothing,
+// be sent again answers the generic 500 without Retry-After, records nothing,
 // starts no rate window, and that the same handler accepts the signal sent
-// again at once (component-production-feedback, Public surfaces and
-// invariant 27; req-production-feedback AC-1.1).
+// again at once.
 func TestFeedbackSignalRetryable(t *testing.T) {
 	h := newFeedbackHarness(t)
 	logs := captureStandardLog(t)
@@ -720,17 +718,7 @@ func TestFeedbackSignalRetryable(t *testing.T) {
 	}})
 	before := h.stored()
 	response := h.signal(h.key.Value, feedbackMinimalSignal)
-	if response.Code != http.StatusServiceUnavailable || response.Header().Get("Retry-After") != "1" {
-		t.Fatalf("status=%d headers=%v body=%s, want 503 with Retry-After 1", response.Code, response.Header(), response.Body)
-	}
-	var body map[string]string
-	decodeEnvironmentBody(t, response, &body)
-	if want := (map[string]string{"error": "retryable", "message": storeRetryableMessage}); !maps.Equal(body, want) {
-		t.Fatalf("body = %s, want %v", response.Body, want)
-	}
-	if strings.Contains(response.Body.String(), "driver detail") || strings.Contains(response.Body.String(), h.key.Value) {
-		t.Fatalf("body repeats the store text: %s", response.Body)
-	}
+	requireGenericStoreFailure(t, "retryable write", response)
 	if strings.Contains(logs.String(), h.key.Value) {
 		t.Fatal("the log holds the key value")
 	}

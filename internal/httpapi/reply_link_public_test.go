@@ -686,7 +686,7 @@ func TestFeedbackReplyLinkCheckOrder(t *testing.T) {
 		requireReplyStatus(t, "bad fields, spent link", h.post("/v1/reply/messages", badFields, "192.0.2.2:1", nil), http.StatusBadRequest)
 		// The rules by link versus the write: the write would fail with a
 		// retryable error, and a rate rule refuses first, so the answer is
-		// 429, not 503, and the write is never called.
+		// 429, not 500, and the write is never called.
 		h.double.recordErr = store.ErrRetryable
 		requireReplyStatus(t, "spent pair, failing write", h.send(h.link.Value, "", "two"), http.StatusTooManyRequests)
 		requireReplyStatus(t, "spent link, failing write", h.send(h.link.Value, "192.0.2.2:1", "three"), http.StatusTooManyRequests)
@@ -1054,10 +1054,8 @@ func TestFeedbackReplyLinkFullTables(t *testing.T) {
 
 // TestFeedbackReplyLinkWriteRefusals proves the answers of the write: a link
 // revoked between the first check and the write answers as a link that is
-// not active and leaves no record or event; a retryable store call answers
-// 503 retryable with Retry-After; and any other failure answers 500 with no
-// store text (invariants 5 and 10; component-persistence invariant 8;
-// DEC-105).
+// not active and leaves no record or event; and a store failure, retryable or
+// not, answers the generic 500 with no store text and no Retry-After.
 func TestFeedbackReplyLinkWriteRefusals(t *testing.T) {
 	t.Parallel()
 	h := newReplyPublicHarness(t, 0, roomy)
@@ -1091,16 +1089,10 @@ func TestFeedbackReplyLinkWriteRefusals(t *testing.T) {
 	} {
 		c.set(fmt.Errorf("busy: %w", store.ErrRetryable))
 		response := c.send()
-		requireReplyStatus(t, c.name+" retryable", response, http.StatusServiceUnavailable)
-		if response.Header().Get("Retry-After") == "" || !strings.Contains(response.Body.String(), `"retryable"`) {
-			t.Fatalf("%s retryable = %v %s", c.name, response.Header(), response.Body)
-		}
+		requireGenericStoreFailure(t, c.name+" retryable", response)
 		c.set(errors.New("MARK store text"))
 		response = c.send()
-		requireReplyStatus(t, c.name+" failure", response, http.StatusInternalServerError)
-		if strings.Contains(response.Body.String(), "MARK") {
-			t.Fatalf("%s failure repeats store text: %s", c.name, response.Body)
-		}
+		requireGenericStoreFailure(t, c.name+" failure", response)
 		c.set(nil)
 	}
 	if stored := h.stored(); len(stored) != 0 {

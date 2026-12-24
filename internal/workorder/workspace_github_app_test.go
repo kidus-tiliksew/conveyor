@@ -144,13 +144,22 @@ type workAccess struct {
 	key       string
 	workspace string
 	connected bool
-	covered   string
-	refuse    string
-	refused   int
-	requests  []string
+	// broken fails every read of the stored App.
+	broken   error
+	covered  string
+	refuse   string
+	refused  int
+	requests []string
+}
+
+func (g *workAccess) GetWorkspaceGitHubAppStatus(context.Context, string) (core.WorkspaceGitHubAppStatus, error) {
+	return core.WorkspaceGitHubAppStatus{Connected: g.connected}, g.broken
 }
 
 func (g *workAccess) GetWorkspaceGitHubAppForUse(context.Context, string) (core.WorkspaceGitHubAppCredential, error) {
+	if g.broken != nil {
+		return core.WorkspaceGitHubAppCredential{}, g.broken
+	}
 	if !g.connected {
 		return core.WorkspaceGitHubAppCredential{}, errors.New(workAccessResponse)
 	}
@@ -278,6 +287,16 @@ func TestWorkOrderAppPaths(t *testing.T) {
 				g.connected, g.covered = true, slug
 			}
 			denied("no workspace", store.WithActor(t.Context(), store.SystemActor()), "")
+			// A failed read of the App is no refusal of GitHub, and its text
+			// shows nothing of the store.
+			g.broken = errors.New(workAccessResponse)
+			if err := act.run(ctx, s); !errors.Is(err, g.broken) || github.ErrorCategory(err) != "" || strings.Contains(err.Error(), workAccessResponse) || !strings.Contains(err.Error(), "Conveyor could not read the GitHub App settings of the workspace") {
+				t.Fatalf("failed read: category=%q err=%v", github.ErrorCategory(err), err)
+			}
+			if got := g.take(); len(got) != 0 {
+				t.Fatalf("failed read: requests %q, want none", got)
+			}
+			g.broken = nil
 			s.GitHubApps = &github.AppClient{}
 			if err := act.run(ctx, s); err != nil {
 				t.Fatalf("with access: %v after %q", err, g.requests)

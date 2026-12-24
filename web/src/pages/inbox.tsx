@@ -182,9 +182,9 @@ export function InboxPage() {
     setHolds((current) => ({ ...current, [holdKey(id)]: hold }))
   }
   // A 200 marks the hold as recorded; the choice waits for a list that no
-  // longer lists the report. A refusal, a retryable or unknown answer, or a
-  // failed request ends the rule, and an item that left falls back as any
-  // stale selection does.
+  // longer lists the report. A refusal, an unknown answer, a request that the
+  // offline browser did not send, or a failed request ends the rule, and an
+  // item that left falls back as any stale selection does.
   const reportActSettled = (id: string, recorded: boolean) => {
     setHolds((current) => {
       const hold = current[holdKey(id)]
@@ -437,9 +437,10 @@ function EmptyDecisions() {
 //    the page's behaviour for that change applies.
 // 6. A read that fails changes no list: the page shows the failure as it
 //    does for any read, and the next list decides.
-// 7. A refused, retryable, unknown (500), or failed act, a cancelled act
-//    (no act sent), and an item that leaves through someone else's act, end
-//    or never start the rule: the stale-selection fallback applies.
+// 7. A refused, unknown (server error), or failed act, an act that was not
+//    sent because the browser was offline or the person cancelled it, and an
+//    item that leaves through someone else's act, end or never start the rule:
+//    the stale-selection fallback applies.
 interface ReportHold {
   workspace: string
   key: string

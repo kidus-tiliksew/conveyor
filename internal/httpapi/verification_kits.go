@@ -103,14 +103,14 @@ func (s *Server) getWorkspaceVerificationKits(w http.ResponseWriter, r *http.Req
 	}
 	cfg, err := s.ConfigProvider(r.Context())
 	if err != nil {
-		appHTTPError(w, http.StatusInternalServerError, "workspace_config_failed")
+		appStoreFailure(w, r, "workspace_config_failed", err)
 		return
 	}
 	connected := false
 	if s.WorkspaceGitHubApps != nil {
 		status, err := s.WorkspaceGitHubApps.GetWorkspaceGitHubAppStatus(r.Context(), workspace)
 		if err != nil && !errors.Is(err, store.ErrNotFound) {
-			appHTTPError(w, http.StatusInternalServerError, "github_app_status_failed")
+			appStoreFailure(w, r, "github_app_status_failed", err)
 			return
 		}
 		connected = err == nil && status.Connected && status.InstallationID > 0

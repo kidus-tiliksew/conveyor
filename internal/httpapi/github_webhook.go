@@ -10,6 +10,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
@@ -84,7 +85,7 @@ func (s *Server) receiveGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 	if workspace != "" {
 		secret, verified, err = s.GitHubWebhooks.GetWorkspaceGitHubWebhookSecretForUse(ctx, workspace)
 		if err != nil && !errors.Is(err, store.ErrNotFound) {
-			log.Printf("GitHub webhook: workspace=%s read webhook secret: %v", workspace, err)
+			s.logGitHubWebhookFailure(ctx, r, workspace, "", "", "read webhook secret", err)
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal_error"})
 			return
 		}
@@ -101,13 +102,13 @@ func (s *Server) receiveGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if connectionErr != nil {
-		log.Printf("GitHub webhook: workspace=%s delivery=%s event=%s read App connection: %s", workspace, deliveryID, event, s.redactedFailureDetail(ctx, connectionErr, "detail withheld because redaction is unavailable"))
+		s.logGitHubWebhookFailure(ctx, r, workspace, deliveryID, event, "read App connection", connectionErr)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal_error"})
 		return
 	}
 	accepted, err := s.GitHubWebhooks.RecordGitHubWebhookDelivery(ctx, workspace, deliveryID, event, received, verified)
 	if err != nil {
-		log.Printf("GitHub webhook: workspace=%s delivery=%s event=%s record: %v", workspace, deliveryID, event, err)
+		s.logGitHubWebhookFailure(ctx, r, workspace, deliveryID, event, "record delivery", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal_error"})
 		return
 	}
@@ -118,7 +119,7 @@ func (s *Server) receiveGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if event == gitHubInstallationEvent {
-		if installationMessage && !s.recordInstallationMessage(ctx, workspace, deliveryID, connection, body) {
+		if installationMessage && !s.recordInstallationMessage(ctx, r, workspace, deliveryID, connection, body) {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal_error"})
 			return
 		}
@@ -136,7 +137,7 @@ func (s *Server) receiveGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 // false when the write failed. The receipt is then removed, so that GitHub's
 // redelivery of the same message is accepted and applied. A message this App or
 // installation cannot use keeps its receipt and records nothing.
-func (s *Server) recordInstallationMessage(ctx context.Context, workspace, deliveryID string, connection core.WorkspaceGitHubAppStatus, body []byte) bool {
+func (s *Server) recordInstallationMessage(ctx context.Context, r *http.Request, workspace, deliveryID string, connection core.WorkspaceGitHubAppStatus, body []byte) bool {
 	var message struct {
 		Installation struct {
 			ID      int64 `json:"id"`
@@ -165,13 +166,40 @@ func (s *Server) recordInstallationMessage(ctx context.Context, workspace, deliv
 	if err == nil {
 		return true
 	}
-	log.Printf("GitHub webhook: workspace=%s delivery=%s event=%s record installation values: %s", workspace, deliveryID, gitHubInstallationEvent, s.redactedFailureDetail(ctx, err, "detail withheld because redaction is unavailable"))
+	s.logGitHubWebhookFailure(ctx, r, workspace, deliveryID, gitHubInstallationEvent, "record installation values", err)
 	forgetCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), installationFactsForgetTimeout)
 	defer cancel()
 	if err = s.GitHubWebhooks.ForgetGitHubWebhookDelivery(forgetCtx, workspace, deliveryID); err != nil {
-		log.Printf("GitHub webhook: workspace=%s delivery=%s event=%s could not be forgotten: %s", workspace, deliveryID, gitHubInstallationEvent, s.redactedFailureDetail(forgetCtx, err, "detail withheld because redaction is unavailable"))
+		s.logGitHubWebhookFailure(forgetCtx, r, workspace, deliveryID, gitHubInstallationEvent, "forget delivery", err)
 	}
 	return false
+}
+
+// logGitHubWebhookFailure logs one failed step of a delivery with the request
+// ID. The cause passes the filter for stored secrets first, because a delivery
+// is checked against one. The workspace comes from an unauthenticated path and
+// the other values from headers, so the line keeps each only in the form that
+// the value really has. That check reads no store, because the store may be
+// what failed.
+func (s *Server) logGitHubWebhookFailure(ctx context.Context, r *http.Request, workspace, deliveryID, event, step string, err error) {
+	detail := s.redactedFailureDetail(ctx, err, "detail withheld because redaction is unavailable")
+	log.Printf("GitHub webhook: request_id=%q workspace=%q delivery=%q event=%q step=%q error=%q", loggedRequestID(r),
+		webhookLogValue(workspaceIDPattern, workspace), webhookLogValue(webhookDeliveryPattern, deliveryID), webhookLogValue(webhookEventPattern, event), step, redactedErrorLogText(errors.New(detail)))
+}
+
+// The forms of the values that GitHub sends with a delivery.
+var (
+	webhookDeliveryPattern = regexp.MustCompile(`^[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}$`)
+	webhookEventPattern    = regexp.MustCompile(`^[a-z0-9_]{1,64}$`)
+)
+
+// webhookLogValue returns value when it has its form and the redactor finds
+// nothing in it. A step that has no value yet logs it as empty.
+func webhookLogValue(form *regexp.Regexp, value string) string {
+	if value == "" || form.MatchString(value) && redactorKeeps(value) {
+		return value
+	}
+	return "withheld"
 }
 
 // validGitHubSignature checks X-Hub-Signature-256, "sha256=" and the hex

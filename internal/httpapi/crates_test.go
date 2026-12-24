@@ -287,14 +287,14 @@ func TestCrateBranchField(t *testing.T) {
 	}
 	f.setConfigError(errors.New("boom"))
 	status, raw = f.do(t, f.editor, http.MethodPost, "/v1/crates", map[string]any{"name": "Blocked", "branch": "feature/wave"})
-	if status != http.StatusServiceUnavailable || !strings.Contains(string(raw), "workspace configuration is unavailable") {
+	if status != http.StatusInternalServerError || string(raw) != "internal server error\n" {
 		t.Fatalf("config error status=%d body=%s", status, raw)
 	}
 	// An omitted branch reads auto_crate_branch, so a configuration failure
 	// refuses it. An explicit null reads no configuration (req-crates
 	// AC-7.5, AC-7.6; component-crates invariant 43).
 	status, raw = f.do(t, f.editor, http.MethodPost, "/v1/crates", map[string]any{"name": "No branch"})
-	if status != http.StatusServiceUnavailable || !strings.Contains(string(raw), `"error":"unavailable"`) {
+	if status != http.StatusInternalServerError || string(raw) != "internal server error\n" {
 		t.Fatalf("create without branch during config error status=%d body=%s", status, raw)
 	}
 	status, raw = f.do(t, f.editor, http.MethodPost, "/v1/crates", `{"name":"No branch","branch":null}`)
@@ -391,7 +391,7 @@ func TestCrateAutoBranch(t *testing.T) {
 	}
 	f.setConfigError(errors.New("boom"))
 	status, raw = f.do(t, f.editor, http.MethodPost, "/v1/crates", map[string]any{"name": "Blocked"})
-	if status != http.StatusServiceUnavailable || !strings.Contains(string(raw), `"error":"unavailable"`) {
+	if status != http.StatusInternalServerError || string(raw) != "internal server error\n" {
 		t.Fatalf("config error status=%d body=%s", status, raw)
 	}
 	f.setConfigError(nil)
@@ -1531,7 +1531,7 @@ func TestCrateBranchEditUnavailableWhenConfigFails(t *testing.T) {
 	}
 	f.setConfigError(errors.New("config store down"))
 	status, raw := f.do(t, f.editor, http.MethodPatch, "/v1/crates/"+crate.ID, map[string]any{"branch": "feature/other"})
-	if status != http.StatusServiceUnavailable || !strings.Contains(string(raw), `"error":"unavailable"`) {
+	if status != http.StatusInternalServerError || string(raw) != "internal server error\n" {
 		t.Fatalf("patch status=%d body=%s", status, raw)
 	}
 	got, err := f.store.GetTask(f.ctx, task.ID)
@@ -1574,7 +1574,7 @@ func TestTaskCrateJoinUnavailableWhenConfigFails(t *testing.T) {
 	}
 	f.setConfigError(errors.New("config store down"))
 	status, raw := f.do(t, f.editor, http.MethodPut, "/v1/tasks/"+task.ID+"/crate", map[string]any{"crate_id": crate.ID})
-	if status != http.StatusServiceUnavailable || !strings.Contains(string(raw), `"error":"unavailable"`) {
+	if status != http.StatusInternalServerError || string(raw) != "internal server error\n" {
 		t.Fatalf("join status=%d body=%s", status, raw)
 	}
 	got, err := f.store.GetTask(f.ctx, task.ID)
@@ -1587,7 +1587,7 @@ func TestTaskCrateJoinUnavailableWhenConfigFails(t *testing.T) {
 }
 
 // crateRetryableStore answers crate writes with store.ErrRetryable so the
-// crate routes can prove the 503 mapping.
+// crate routes can prove that they answer it like any other store failure.
 type crateRetryableStore struct {
 	crateBackend
 }
@@ -1601,7 +1601,7 @@ func (s crateRetryableStore) JoinTaskCrate(ctx context.Context, taskID, crateID 
 }
 
 // TestCrateRoutesRetryable: PATCH crate and PUT task crate map
-// store.ErrRetryable to 503 retryable with Retry-After 1.
+// store.ErrRetryable to the generic 500 without Retry-After.
 func TestCrateRoutesRetryable(t *testing.T) {
 	f := newCrateFixture(t)
 	crate := f.createCrate(t, f.editor, map[string]any{"name": "Retry"})
@@ -1611,7 +1611,6 @@ func TestCrateRoutesRetryable(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.server.Store = crateRetryableStore{crateBackend: f.store.(crateBackend)}
-	want := map[string]string{"error": "retryable", "message": storeRetryableMessage}
 	for _, tc := range []struct {
 		name, method, path string
 		body               any
@@ -1629,13 +1628,7 @@ func TestCrateRoutesRetryable(t *testing.T) {
 			request.Header.Set("Content-Type", "application/json")
 			response := httptest.NewRecorder()
 			f.handler.ServeHTTP(response, request)
-			var body map[string]string
-			if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
-				t.Fatalf("decode: %v body=%s", err, response.Body.Bytes())
-			}
-			if response.Code != http.StatusServiceUnavailable || response.Header().Get("Retry-After") != "1" || !maps.Equal(body, want) {
-				t.Fatalf("status=%d Retry-After=%q body=%s", response.Code, response.Header().Get("Retry-After"), response.Body.Bytes())
-			}
+			requireGenericStoreFailure(t, tc.name, response)
 		})
 	}
 }

@@ -5,14 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"net/http"
 	"reflect"
 	"sort"
 	"strings"
 	"time"
-
-	"github.com/go-chi/chi/v5/middleware"
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
@@ -35,21 +32,31 @@ type taskCreateError struct {
 	// answer: only the Forum graduation adapter reads it, to answer
 	// idempotency_conflict (component-forum invariant 13).
 	keyConflict bool
+	// cause is set when a store failure, and not the request, stopped the
+	// creation. The HTTP boundary logs it and answers the generic 500. The
+	// message is the safe text that an agent's tool result shows.
+	cause error
 }
 
 func (e *taskCreateError) Error() string { return e.Message }
 
-func taskCreateStatus(err error) int {
-	if typed, ok := err.(*taskCreateError); ok {
-		return typed.Status
-	}
-	return http.StatusInternalServerError
+// mcpLogCause gives the tool error log line the cause that the tool result
+// leaves out.
+func (e *taskCreateError) mcpLogCause() error { return e.cause }
+
+// intakeStoreFailure is a creation that a failed read stopped.
+func intakeStoreFailure(message string, cause error) *taskCreateError {
+	return &taskCreateError{Status: http.StatusInternalServerError, Message: message, cause: cause}
 }
 
 func writeTaskCreateError(w http.ResponseWriter, r *http.Request, err error) {
 	typed, ok := err.(*taskCreateError)
 	if !ok {
 		writeStoreFailure(w, r, err)
+		return
+	}
+	if typed.cause != nil {
+		writeStoreFailure(w, r, typed.cause)
 		return
 	}
 	if typed.Code == "" {
@@ -137,8 +144,7 @@ func (s *Server) createTaskRecordWithOptions(ctx context.Context, req createTask
 		}
 		loaded, err := s.ConfigProvider(ctx)
 		if err != nil {
-			log.Printf("httpapi: task intake configuration unavailable: request_id=%q error=%q", middleware.GetReqID(ctx), redactedErrorLogText(err))
-			return &taskCreateError{Status: http.StatusServiceUnavailable, Message: "workspace configuration is unavailable"}
+			return intakeStoreFailure("workspace configuration is unavailable", err)
 		}
 		current, currentLoaded = loaded, true
 		return nil

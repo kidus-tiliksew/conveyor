@@ -214,16 +214,9 @@ func (s *Store) ListWorkspaceInvitations(ctx context.Context, workspaceID string
 
 func (s *Store) GrantWorkspaceRole(ctx context.Context, email, workspaceID string, role core.WorkspaceRole) (core.MembershipGrant, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "GrantWorkspaceRole")
-	email, err := normalizeIdentityEmail(email)
+	email, c, err := store.ValidateGrantInput(ctx, email, role)
 	if err != nil {
-		return core.MembershipGrant{}, translateBackendConflict(err)
-	}
-	if !core.RoleAllows(role, core.CapabilityViewWorkspace) {
-		return core.MembershipGrant{}, errors.New("role must be viewer, executor, contributor, maintainer, or operator")
-	}
-	c, ok := store.CredentialFromContext(ctx)
-	if !ok {
-		return core.MembershipGrant{}, errors.New("authenticated user credential is required")
+		return core.MembershipGrant{}, err
 	}
 	r := core.MembershipGrant{Email: email, Role: role}
 	err = s.identityTx(ctx, func(tx *sql.Tx) error {

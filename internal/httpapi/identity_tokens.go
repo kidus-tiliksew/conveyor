@@ -3,7 +3,6 @@ package httpapi
 import (
 	"encoding/json"
 	"errors"
-	"log"
 	"net/http"
 	"strings"
 
@@ -35,8 +34,7 @@ func (s *Server) listOwnPersonalAccessTokens(w http.ResponseWriter, r *http.Requ
 	}
 	items, err := s.PersonalTokens.ListOwnPersonalAccessTokens(r.Context(), credential.OwnerUserID)
 	if err != nil {
-		log.Printf("list personal access tokens: %v", err)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+		writeStoreFailure(w, r, err)
 		return
 	}
 	if items == nil {
@@ -84,8 +82,7 @@ func (s *Server) issueOwnPersonalAccessToken(w http.ResponseWriter, r *http.Requ
 			http.Error(w, "not found", http.StatusNotFound)
 			return
 		}
-		log.Printf("issue personal access token: %v", err)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+		writeStoreFailure(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, issued)
@@ -104,8 +101,7 @@ func (s *Server) revokeOwnPersonalAccessToken(w http.ResponseWriter, r *http.Req
 			http.Error(w, "personal access token not found", http.StatusNotFound)
 			return
 		}
-		log.Printf("revoke personal access token: %v", err)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+		writeStoreFailure(w, r, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
