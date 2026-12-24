@@ -79,7 +79,40 @@ const designEvents = [
     },
     at: '2026-08-05T09:30:00Z',
   },
+  {
+    id: 75,
+    task_id: '',
+    kind: 'system_design.merge_judged',
+    actor_id: 'system',
+    actor_role: 'system',
+    payload: {
+      workspace_id: 'demo',
+      document_id: 'design-dispatch',
+      version: 2,
+      delivery_task_id: '260814-delivery',
+      merge_event_id: 74,
+      merge_head_sha: 'judged-head',
+      matching_paths: ['internal/dispatch/dispatch.go'],
+    },
+    at: '2026-08-05T09:45:00Z',
+  },
+  {
+    id: 76,
+    task_id: '',
+    kind: 'system_design.consulted',
+    actor_id: 'user:usr_operator',
+    actor_role: 'human',
+    payload: {
+      workspace_id: 'demo',
+      document_id: 'design-dispatch',
+      version: 1,
+      session_id: 'reader-session',
+      work_order_id: '260815-reader-implement-1',
+    },
+    at: '2026-08-05T09:50:00Z',
+  },
 ]
+const mergeJudgmentLabel = 'Conveyor judged this merge against this design'
 
 function documentEventPage(
   events: Array<{ id: number }>,
@@ -245,8 +278,16 @@ test('System Design renders a category tree, one attention surface, and authenti
   // does not enter the document's attention surface or count.
   await page.getByRole('tab', { name: 'history', exact: true }).click()
   const deliveryHistory = page.getByRole('region', { name: 'Delivery history' })
-  await expect(deliveryHistory).toContainText('Consulted at delivery — no revision warranted')
+  // The older record and the new one show one label. The ordinary reading is
+  // in the same page of events and is not a judgment, so it is not listed.
+  await expect(page.getByText('3 activity events')).toBeVisible()
+  await expect(deliveryHistory.getByRole('listitem')).toHaveCount(2)
+  await expect(deliveryHistory.getByText(mergeJudgmentLabel, { exact: true })).toHaveCount(2)
   await expect(deliveryHistory).toContainText('Pinned version 1 · task 260813-delivery · merge reviewed-head')
+  await expect(deliveryHistory).toContainText('Pinned version 2 · task 260814-delivery · merge judged-head')
+  await expect(deliveryHistory).not.toContainText('Consulted')
+  await expect(attention).toContainText('Version 2 is waiting for you')
+  await expect(attention).not.toContainText(mergeJudgmentLabel)
   await expect(attention).not.toContainText('Consulted at delivery')
   await expect(tree.getByRole('button', { name: /Dispatch ownership/ })).toContainText('2')
 
@@ -764,12 +805,12 @@ test('System Design activity loads only in History, pages from the first snapsho
   // The first page names no snapshot.
   await expect.poll(() => eventReads).toEqual([{ offset: '0', snapshot: null, limit: '50' }])
   const deliveryHistory = page.getByRole('region', { name: 'Delivery history' })
-  await expect(deliveryHistory.getByText('Consulted at delivery — no revision warranted')).toHaveCount(49)
+  await expect(deliveryHistory.getByText(mergeJudgmentLabel, { exact: true })).toHaveCount(49)
   await expect(page.getByRole('region', { name: 'Archive activity' })).toContainText('System Design document archived')
   expect(lineageReads).toEqual([])
   await page.getByRole('button', { name: 'Load older activity' }).click()
   await expect(page.getByText('oldest-delivery-task', { exact: true })).toBeVisible()
-  await expect(deliveryHistory.getByText('Consulted at delivery — no revision warranted')).toHaveCount(50)
+  await expect(deliveryHistory.getByText(mergeJudgmentLabel, { exact: true })).toHaveCount(50)
   await expect(page.getByRole('button', { name: 'Load older activity' })).toHaveCount(0)
   // The older page passes the first page's snapshot and the next offset.
   await expect

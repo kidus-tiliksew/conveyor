@@ -1,10 +1,12 @@
 package storetest
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -28,17 +30,17 @@ func RunSystemDesignDriftConformance(t *testing.T, factory SystemDesignDriftFact
 		attachAfter      bool
 		proposal         bool
 		wantDrift        bool
-		wantConsultation bool
+		wantJudgment     bool
 		// readBeforeMerge records a session's read of the design under the
 		// delivering task's work order, which drift judgment never consults.
 		readBeforeMerge bool
 	}{
-		{name: "submission-attached lineaged merge records consultation", attachBefore: true, submissionAttach: true, wantConsultation: true},
+		{name: "submission-attached lineaged merge records a merge judgment", attachBefore: true, submissionAttach: true, wantJudgment: true},
 		{name: "unattached lineaged merge records drift", wantDrift: true},
 		{name: "attachment after merge does not rewrite causal context", attachAfter: true, wantDrift: true},
-		{name: "same task proposal wins over attached consultation", attachBefore: true, proposal: true},
+		{name: "same task proposal keeps the judgment of the held version", attachBefore: true, proposal: true, wantJudgment: true},
 		{name: "session read does not suppress drift for an unattached design", readBeforeMerge: true, wantDrift: true},
-		{name: "session read does not replace attached delivery judgment", attachBefore: true, submissionAttach: true, readBeforeMerge: true, wantConsultation: true},
+		{name: "session read does not replace attached delivery judgment", attachBefore: true, submissionAttach: true, readBeforeMerge: true, wantJudgment: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			st, ctx, workspace := factory(t)
@@ -84,61 +86,124 @@ func RunSystemDesignDriftConformance(t *testing.T, factory SystemDesignDriftFact
 				attach()
 			}
 			observation := monitor.Observation{Repository: "conveyor", Kind: monitor.LineagedMerge, OccurrenceID: "pr:520", SourceURL: "https://example.test/pull/520", CommitSHA: "lineaged-head", ChangedPaths: []string{"internal/dispatch/dispatch.go"}, CausalEventID: mergeEventID}
-			if _, err := service.ProcessDesignMerge(ctx, observation, delivery.ID); err != nil {
-				t.Fatal(err)
+			documentEvents := func() map[int64]core.Event {
+				events, err := st.ListSystemDesignEvents(ctx, document.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				byID := map[int64]core.Event{}
+				for _, event := range events {
+					byID[event.ID] = event
+				}
+				return byID
 			}
+			suppressions := func(status monitor.Status) int {
+				count := 0
+				for _, activity := range status.Activity {
+					if activity.Kind == "system_design.drift_suppressed" && fmt.Sprint(activity.Payload["document_id"]) == document.ID {
+						count++
+					}
+				}
+				return count
+			}
+			before := documentEvents()
 			// Re-evaluation is expected after recovery and must not duplicate the
 			// append-only delivery judgment.
-			if _, err := service.ProcessDesignMerge(ctx, observation, delivery.ID); err != nil {
-				t.Fatal(err)
+			for _, pass := range []string{"first evaluation", "retry"} {
+				if _, err := service.ProcessDesignMerge(ctx, observation, delivery.ID); err != nil {
+					t.Fatal(err)
+				}
+				judgments := 0
+				for id, event := range documentEvents() {
+					if _, old := before[id]; old {
+						continue
+					}
+					// Only events the hand-off wrote are counted, so an ordinary
+					// reading from before the merge stays out of the count.
+					if event.Kind == "system_design.consulted" {
+						t.Fatalf("%s wrote a consultation: %+v", pass, event)
+					}
+					if event.Kind != "system_design.merge_judged" {
+						continue
+					}
+					judgments++
+					var payload struct {
+						Version        int      `json:"version"`
+						DeliveryTaskID string   `json:"delivery_task_id"`
+						MergeEventID   int64    `json:"merge_event_id"`
+						MergeHeadSHA   string   `json:"merge_head_sha"`
+						MatchingPaths  []string `json:"matching_paths"`
+					}
+					if err := json.Unmarshal(event.Payload, &payload); err != nil {
+						t.Fatal(err)
+					}
+					if payload.Version != 1 || payload.DeliveryTaskID != delivery.ID || payload.MergeEventID != mergeEventID || payload.MergeHeadSHA != "lineaged-head" || !slices.Equal(payload.MatchingPaths, []string{"internal/dispatch/dispatch.go"}) {
+						t.Fatalf("%s judgment payload=%+v", pass, payload)
+					}
+				}
+				wantJudgments := 0
+				if test.wantJudgment {
+					wantJudgments = 1
+				}
+				if judgments != wantJudgments {
+					t.Fatalf("%s judgments=%d want=%d", pass, judgments, wantJudgments)
+				}
+				status, err := service.Status(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				wantSuppressions := 0
+				if test.proposal {
+					wantSuppressions = 1
+				}
+				if got := suppressions(status); got != wantSuppressions {
+					t.Fatalf("%s suppression records=%d want=%d: %+v", pass, got, wantSuppressions, status.Activity)
+				}
+				drifts := 0
+				for _, drift := range status.Drift {
+					if drift.SystemDesignID == document.ID {
+						drifts++
+					}
+				}
+				wantDrifts := 0
+				if test.wantDrift {
+					wantDrifts = 1
+				}
+				if drifts != wantDrifts {
+					t.Fatalf("%s design drift=%d want=%d: %+v", pass, drifts, wantDrifts, status.Drift)
+				}
 			}
-			status, err := service.Status(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
-			driftFound := false
-			for _, drift := range status.Drift {
-				driftFound = driftFound || drift.SystemDesignID == document.ID
-			}
-			if driftFound != test.wantDrift {
-				t.Fatalf("design drift found=%t want=%t: %+v", driftFound, test.wantDrift, status.Drift)
-			}
-			events, err := st.ListSystemDesignEvents(ctx, document.ID)
-			if err != nil {
-				t.Fatal(err)
-			}
-			consultations := 0
-			for _, event := range events {
+			after := documentEvents()
+			readings := 0
+			for id, event := range before {
 				if event.Kind != "system_design.consulted" {
 					continue
 				}
+				readings++
 				var payload struct {
-					Version        int      `json:"version"`
-					DeliveryTaskID string   `json:"delivery_task_id"`
-					MergeEventID   int64    `json:"merge_event_id"`
-					MergeHeadSHA   string   `json:"merge_head_sha"`
-					MatchingPaths  []string `json:"matching_paths"`
-					Consultation   string   `json:"consultation"`
+					SessionID   string `json:"session_id"`
+					WorkOrderID string `json:"work_order_id"`
 				}
-				if json.Unmarshal(event.Payload, &payload) == nil && payload.Consultation == "delivery_no_revision" {
-					consultations++
-					if payload.Version != 1 || payload.DeliveryTaskID != delivery.ID || payload.MergeEventID != mergeEventID || payload.MergeHeadSHA != "lineaged-head" || !slices.Equal(payload.MatchingPaths, []string{"internal/dispatch/dispatch.go"}) {
-						t.Fatalf("consulted payload=%+v", payload)
-					}
+				if err := json.Unmarshal(event.Payload, &payload); err != nil {
+					t.Fatal(err)
+				}
+				if payload.SessionID != "reader-session" || payload.WorkOrderID != delivery.ID+"-implement-read" || after[id].Kind != event.Kind || !bytes.Equal(after[id].Payload, event.Payload) {
+					t.Fatalf("session reading changed: before=%+v after=%+v", event, after[id])
 				}
 			}
-			if got := consultations == 1; got != test.wantConsultation {
-				t.Fatalf("consultations=%d want_one=%t events=%+v", consultations, test.wantConsultation, events)
+			if want := map[bool]int{true: 1}[test.readBeforeMerge]; readings != want {
+				t.Fatalf("session readings=%d want=%d", readings, want)
 			}
-			if test.wantConsultation {
+			if test.wantJudgment {
 				sibling := store.WithWorkspace(ctx, workspace+"-sibling")
 				judgment, err := st.(monitor.Store).ResolveCausalSystemDesignMerge(sibling, document.ID, "conveyor", "lineaged-head", mergeEventID, "sibling-drift", []string{"internal/dispatch/dispatch.go"}, true)
-				if err != nil || judgment.CausalEventValid || judgment.Consulted {
+				if err != nil || judgment.CausalEventValid || judgment.Judged {
 					t.Fatalf("workspace-isolated judgment=%+v err=%v", judgment, err)
 				}
 			}
 		})
 	}
+	runMergeJudgmentConformance(t, factory)
 	for _, kind := range []monitor.SignalKind{monitor.DirectPush, monitor.ExternalPRMerge, monitor.Revert} {
 		t.Run(string(kind)+" keeps drift behavior for attached designs", func(t *testing.T) {
 			st, ctx, workspace := factory(t)
@@ -166,6 +231,9 @@ func RunSystemDesignDriftConformance(t *testing.T, factory SystemDesignDriftFact
 			}
 			if !found {
 				t.Fatalf("%s design drift missing: %+v", kind, status.Drift)
+			}
+			if judged := countDocumentEventKind(t, st, ctx, document.ID, "system_design.merge_judged"); judged != 0 {
+				t.Fatalf("%s wrote %d merge judgments, want none outside a hand-off", kind, judged)
 			}
 		})
 	}
@@ -1250,6 +1318,15 @@ func runNoPathSystemDesignConformance(t *testing.T, factory SystemDesignDriftFac
 			service := driftService(t, st, ctx, workspace, time.Date(2026, 11, 4, 8, 0, 0, 0, time.UTC))
 			seed(t, st, ctx)
 			delivery := createDriftTask(t, st, ctx, workspace, "no-path-merge")
+			// A design the change matches and the task holds shows that this
+			// hand-off writes judgments, so their absence below means something.
+			judged := ""
+			if test.attached && test.kind == monitor.LineagedMerge {
+				judged = createConfirmedDesign(t, st, ctx, "DESIGN-no-path-judged", "internal/dispatch/**").ID
+				if err := st.AppendEvent(ctx, core.Event{TaskID: delivery.ID, Kind: store.TaskContextDesignAdded, Payload: core.JSONPayload(map[string]any{"id": judged, "version": 1})}); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if test.attached {
 				for _, id := range []string{noPath, emptyHere} {
 					if err := st.AppendEvent(ctx, core.Event{TaskID: delivery.ID, Kind: store.TaskContextDesignAdded, Payload: core.JSONPayload(map[string]any{"id": id, "version": 1})}); err != nil {
@@ -1291,17 +1368,670 @@ func runNoPathSystemDesignConformance(t *testing.T, factory SystemDesignDriftFac
 			if !slices.Equal(drifted, []string{control, emptyElsewhere}) {
 				t.Fatalf("design drift=%v status=%+v", drifted, status.Drift)
 			}
+			if judged != "" {
+				if got := countDocumentEventKind(t, st, ctx, judged, "system_design.merge_judged"); got != 1 {
+					t.Fatalf("matched held design judgments=%d want=1", got)
+				}
+			}
 			for _, id := range []string{noPath, emptyHere} {
 				events, err := st.ListSystemDesignEvents(ctx, id)
 				if err != nil {
 					t.Fatal(err)
 				}
 				for _, event := range events {
-					if strings.HasPrefix(event.Kind, "system_design.drift") || event.Kind == "system_design.consulted" {
+					if strings.HasPrefix(event.Kind, "system_design.drift") || event.Kind == "system_design.consulted" || event.Kind == "system_design.merge_judged" {
 						t.Fatalf("%s merge event %s: %s", id, event.Kind, event.Payload)
 					}
 				}
 			}
+		})
+	}
+}
+
+// mergeJudgmentSeeder is the test-only writer each concrete backend adds in its
+// own test files. It appends one task-less workspace event through the store's
+// normal writer, so a case can start from a record an earlier release wrote.
+type mergeJudgmentSeeder interface {
+	SeedMergeJudgmentHistory(context.Context, core.Event) error
+}
+
+// seedMergeJudgment appends one workspace event about a document and returns
+// the stored event, found as the only new event of that document.
+func seedMergeJudgment(t *testing.T, st store.Store, ctx context.Context, documentID string, event core.Event) core.Event {
+	t.Helper()
+	seeder, ok := st.(mergeJudgmentSeeder)
+	if !ok {
+		t.Fatalf("%T has no SeedMergeJudgmentHistory", st)
+	}
+	before, err := st.ListSystemDesignEvents(ctx, documentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = seeder.SeedMergeJudgmentHistory(ctx, event); err != nil {
+		t.Fatal(err)
+	}
+	after, err := st.ListSystemDesignEvents(ctx, documentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var added []core.Event
+	for _, candidate := range after {
+		if !slices.ContainsFunc(before, func(old core.Event) bool { return old.ID == candidate.ID }) {
+			added = append(added, candidate)
+		}
+	}
+	if len(added) != 1 || added[0].Kind != event.Kind {
+		t.Fatalf("seeded %s, document gained %+v", event.Kind, added)
+	}
+	return added[0]
+}
+
+// legacyMergeJudgmentPayload is the payload earlier releases stored for a
+// merge judgment. The new event carries the same fields without consultation.
+func legacyMergeJudgmentPayload(workspace, documentID string, version int, taskID string, mergeEventID int64, head string, paths []string) map[string]any {
+	return map[string]any{
+		"workspace_id": workspace, "document_id": documentID, "version": version, "delivery_task_id": taskID,
+		"merge_event_id": mergeEventID, "merge_head_sha": head, "matching_paths": paths, "consultation": "delivery_no_revision",
+	}
+}
+
+// mergeJudgmentFixture is one delivering task with three designs that govern
+// the changed path. A case sets up the subject. The other two are controls: the
+// task holds and revised one, and never held the other, so every hand-off in
+// the fixture shows a judgment, a suppression record and a drift as well.
+type mergeJudgmentFixture struct {
+	st              store.Store
+	ctx             context.Context
+	workspace       string
+	service         *monitor.Service
+	delivery        core.Task
+	subject         string
+	heldControl     string
+	unheldControl   string
+	mergeAt         time.Time
+	matchingPaths   []string
+	requestedChange []string
+}
+
+func newMergeJudgmentFixture(t *testing.T, factory SystemDesignDriftFactory) *mergeJudgmentFixture {
+	t.Helper()
+	st, ctx, workspace := factory(t)
+	f := &mergeJudgmentFixture{st: st, ctx: ctx, workspace: workspace,
+		service:  driftService(t, st, ctx, workspace, time.Date(2026, 12, 24, 8, 0, 0, 0, time.UTC)),
+		delivery: createDriftTask(t, st, ctx, workspace, "merge-judgment-delivery"),
+		// A merge in the future of the test clock keeps the merge time apart
+		// from the time the judgment is written.
+		mergeAt:         time.Now().UTC().Truncate(time.Microsecond).Add(time.Hour),
+		matchingPaths:   []string{"internal/dispatch/a.go", "internal/dispatch/z.go"},
+		requestedChange: []string{"internal/dispatch/z.go", "README.md", "internal/dispatch/a.go", "internal/dispatch/z.go"},
+	}
+	f.subject = createConfirmedDesign(t, st, ctx, "DESIGN-judged-subject", "internal/dispatch/**").ID
+	f.heldControl = createConfirmedDesign(t, st, ctx, "DESIGN-judged-held-control", "internal/dispatch/**").ID
+	f.unheldControl = createConfirmedDesign(t, st, ctx, "DESIGN-judged-unheld-control", "internal/dispatch/**").ID
+	f.hold(t, f.heldControl)
+	proposeDesignRevision(t, st, ctx, f.heldControl, f.delivery.ID)
+	return f
+}
+
+func (f *mergeJudgmentFixture) hold(t *testing.T, documentID string) {
+	t.Helper()
+	if err := f.st.AppendEvent(f.ctx, core.Event{TaskID: f.delivery.ID, Kind: store.TaskContextDesignAdded, Payload: core.JSONPayload(map[string]any{"id": documentID, "version": 1})}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// merge records one confirmed merge of the delivering task and returns its
+// observation as a Conveyor hand-off.
+func (f *mergeJudgmentFixture) merge(t *testing.T, number int) monitor.Observation {
+	t.Helper()
+	head := fmt.Sprintf("judged-head-%d", number)
+	f.mergeAt = f.mergeAt.Add(time.Minute)
+	if err := f.st.AppendEvent(f.ctx, core.Event{TaskID: f.delivery.ID, Kind: "merge.confirmed", At: f.mergeAt, Payload: core.JSONPayload(map[string]any{"repository": "kidus-tiliksew/conveyor", "head_sha": head})}); err != nil {
+		t.Fatal(err)
+	}
+	return monitor.Observation{WorkspaceID: f.workspace, Repository: "conveyor", Kind: monitor.LineagedMerge, OccurrenceID: fmt.Sprintf("pr:%d", number), SourceURL: fmt.Sprintf("https://example.test/pull/%d", number), CommitSHA: head, ChangedPaths: slices.Clone(f.requestedChange), CausalEventID: latestEventID(t, f.st, f.ctx, f.delivery.ID, "merge.confirmed")}
+}
+
+func (f *mergeJudgmentFixture) driftID(documentID string, observation monitor.Observation) string {
+	return "design:" + documentID + ":" + observation.Identity()
+}
+
+// proposal returns the event of the task's latest proposal on a document.
+func (f *mergeJudgmentFixture) proposal(t *testing.T, documentID string) int64 {
+	t.Helper()
+	events, err := f.st.ListSystemDesignEvents(f.ctx, documentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := int64(0)
+	for _, event := range events {
+		var payload struct {
+			OriginTaskID string `json:"origin_task_id"`
+		}
+		if event.Kind == "system_design.version_proposed" && json.Unmarshal(event.Payload, &payload) == nil && payload.OriginTaskID == f.delivery.ID {
+			found = event.ID
+		}
+	}
+	if found == 0 {
+		t.Fatalf("task %s has no proposal on %s", f.delivery.ID, documentID)
+	}
+	return found
+}
+
+// suppression writes the record an earlier release left for a proposal that
+// spared the drift of this observation.
+func (f *mergeJudgmentFixture) suppression(t *testing.T, documentID string, observation monitor.Observation) {
+	t.Helper()
+	if err := f.st.(monitor.Store).AuditMonitor(f.ctx, "system_design.drift_suppressed", map[string]any{
+		"document_id": documentID, "drift_id": f.driftID(documentID, observation), "merge_event_id": observation.CausalEventID,
+		"proposal_event_id": f.proposal(t, documentID), "proposal_status": "pending", "proposal_version": 2, "matching_paths": f.matchingPaths,
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// mergeJudgmentRecords is every record the hand-off can write, keyed by
+// identity. Each value is the whole record, with its time in UTC microseconds.
+type mergeJudgmentRecords struct {
+	raw        map[string]string
+	events     map[string]core.Event
+	activities map[string]monitor.Activity
+	drifts     map[string]monitor.Drift
+	links      map[string]core.LineageLink
+}
+
+func (f *mergeJudgmentFixture) records(t *testing.T) mergeJudgmentRecords {
+	t.Helper()
+	records := mergeJudgmentRecords{raw: map[string]string{}, events: map[string]core.Event{}, activities: map[string]monitor.Activity{}, drifts: map[string]monitor.Drift{}, links: map[string]core.LineageLink{}}
+	put := func(key string, value any) {
+		encoded, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, duplicate := records.raw[key]; duplicate {
+			t.Fatalf("two records share the identity %s", key)
+		}
+		records.raw[key] = string(encoded)
+	}
+	utc := func(at time.Time) time.Time { return at.UTC().Truncate(time.Microsecond) }
+	addEvents := func(events []core.Event, err error) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, event := range events {
+			event.At = utc(event.At)
+			key := fmt.Sprintf("event/%d", event.ID)
+			put(key, event)
+			records.events[key] = event
+		}
+	}
+	for _, documentID := range []string{f.subject, f.heldControl, f.unheldControl} {
+		addEvents(f.st.ListSystemDesignEvents(f.ctx, documentID))
+	}
+	addEvents(f.st.ListEvents(f.ctx, f.delivery.ID))
+	status, err := f.service.Status(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, activity := range status.Activity {
+		activity.At = utc(activity.At)
+		key := fmt.Sprintf("activity/%d", activity.ID)
+		put(key, activity)
+		records.activities[key] = activity
+	}
+	for _, drift := range status.Drift {
+		drift.DetectedAt, drift.ResolvedAt = utc(drift.DetectedAt), utc(drift.ResolvedAt)
+		key := "drift/" + drift.ID
+		put(key, drift)
+		records.drifts[key] = drift
+	}
+	links, err := f.st.ListLineageLinks(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, link := range links {
+		link.CreatedAt = utc(link.CreatedAt)
+		key := strings.Join([]string{"link", string(link.SrcType), link.SrcID, link.Kind, string(link.DstType), link.DstID}, "/")
+		put(key, link)
+		records.links[key] = link
+	}
+	return records
+}
+
+// mergeJudgmentOutcome is what one pass writes for one design.
+type mergeJudgmentOutcome struct {
+	judged     bool
+	suppressed bool
+	drift      bool
+	// noCause means the drift names no merge, because the observation's
+	// cause is missing or is not this merge.
+	noCause bool
+}
+
+// pass evaluates the observation once and checks exactly what it wrote for
+// each design. It checks the wanted records before the absent ones, and each
+// absent record has a control that does get one.
+func (f *mergeJudgmentFixture) pass(t *testing.T, name string, observation monitor.Observation, want map[string]mergeJudgmentOutcome) {
+	t.Helper()
+	before := f.records(t)
+	var err error
+	handoff := observation.Kind == monitor.LineagedMerge
+	if handoff {
+		var observed monitor.ObservationRecord
+		observed, err = f.service.ProcessDesignMerge(f.ctx, observation, f.delivery.ID)
+		if err == nil && observed.Identity() != observation.Identity() {
+			t.Fatalf("%s observed %s, want %s", name, observed.Identity(), observation.Identity())
+		}
+	} else {
+		_, err = f.service.Process(f.ctx, observation)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	after := f.records(t)
+	for key, record := range before.raw {
+		if after.raw[key] != record {
+			t.Fatalf("%s changed %s:\nbefore %s\nafter  %s", name, key, record, after.raw[key])
+		}
+	}
+	evaluations := 0
+	judgments, readings := map[string][]core.Event{}, 0
+	for key, event := range after.events {
+		if _, old := before.events[key]; old {
+			continue
+		}
+		var payload struct {
+			DocumentID string `json:"document_id"`
+		}
+		if err := json.Unmarshal(event.Payload, &payload); err != nil {
+			t.Fatal(err)
+		}
+		switch event.Kind {
+		case "system_design.merge_judged":
+			judgments[payload.DocumentID] = append(judgments[payload.DocumentID], event)
+		case "system_design.consulted":
+			readings++
+		}
+	}
+	suppressions := map[string][]monitor.Activity{}
+	for key, activity := range after.activities {
+		if _, old := before.activities[key]; old {
+			continue
+		}
+		switch activity.Kind {
+		case "system_design.drift_evaluated":
+			evaluations++
+		case "system_design.drift_suppressed":
+			documentID := fmt.Sprint(activity.Payload["document_id"])
+			suppressions[documentID] = append(suppressions[documentID], activity)
+		}
+	}
+	drifts := map[string][]monitor.Drift{}
+	for key, drift := range after.drifts {
+		if _, old := before.drifts[key]; !old && drift.SystemDesignID != "" {
+			drifts[drift.SystemDesignID] = append(drifts[drift.SystemDesignID], drift)
+		}
+	}
+	// The audit of each pass shows that the pass ran, also when it writes
+	// nothing else.
+	if handoff && evaluations != 1 {
+		t.Fatalf("%s wrote %d evaluation audits, want 1", name, evaluations)
+	}
+	mergeAt := time.Time{}
+	for _, event := range after.events {
+		if event.ID == observation.CausalEventID {
+			mergeAt = event.At
+		}
+	}
+	wantLinks := map[string]core.LineageLink{}
+	documents := []string{f.subject, f.heldControl, f.unheldControl}
+	for _, documentID := range documents {
+		outcome := want[documentID]
+		if outcome.judged {
+			if len(judgments[documentID]) != 1 {
+				t.Fatalf("%s: %s gained %d taskless merge judgments, want 1", name, documentID, len(judgments[documentID]))
+			}
+			event := judgments[documentID][0]
+			var payload map[string]any
+			if err := json.Unmarshal(event.Payload, &payload); err != nil {
+				t.Fatal(err)
+			}
+			var wantPayload map[string]any
+			legacy := legacyMergeJudgmentPayload(f.workspace, documentID, 1, f.delivery.ID, observation.CausalEventID, observation.CommitSHA, f.matchingPaths)
+			if _, marked := legacy["consultation"]; !marked {
+				t.Fatal("the older payload carries no consultation marker to compare with")
+			}
+			delete(legacy, "consultation")
+			if err := json.Unmarshal(core.JSONPayload(legacy), &wantPayload); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(payload, wantPayload) {
+				t.Fatalf("%s: %s judgment payload=%v want %v", name, documentID, payload, wantPayload)
+			}
+			if event.TaskID != "" || event.JobID != "" || event.ActorID != store.SystemActor().ID {
+				t.Fatalf("%s: %s judgment scope=%+v, want no task, no job and the system actor", name, documentID, event)
+			}
+			if mergeAt.IsZero() || !event.At.Equal(mergeAt) {
+				t.Fatalf("%s: %s judgment at %s, want the merge time %s", name, documentID, event.At, mergeAt)
+			}
+			link := core.LineageLink{Workspace: f.workspace, SrcType: core.LineageTask, SrcID: f.delivery.ID, DstType: core.LineageSystemDesignVersion, DstID: core.SystemDesignVersionLineageID(documentID, 1), Kind: "merge_judged", CreatedByEventID: event.ID, CreatedAt: mergeAt}
+			key := strings.Join([]string{"link", string(link.SrcType), link.SrcID, link.Kind, string(link.DstType), link.DstID}, "/")
+			// A later judgment of the same version keeps the first link.
+			if _, linked := before.links[key]; !linked {
+				wantLinks[key] = link
+			}
+		}
+		if outcome.suppressed {
+			if len(suppressions[documentID]) != 1 {
+				t.Fatalf("%s: %s gained %d suppression records, want 1", name, documentID, len(suppressions[documentID]))
+			}
+			payload := suppressions[documentID][0].Payload
+			got := []string{fmt.Sprint(payload["drift_id"]), fmt.Sprint(payloadNumber(payload["merge_event_id"])), fmt.Sprint(payloadNumber(payload["proposal_event_id"])), fmt.Sprint(payload["proposal_status"])}
+			if want := []string{f.driftID(documentID, observation), fmt.Sprint(observation.CausalEventID), fmt.Sprint(f.proposal(t, documentID)), "pending"}; !slices.Equal(got, want) {
+				t.Fatalf("%s: %s suppression=%v want %v", name, documentID, got, want)
+			}
+		}
+		if outcome.drift {
+			if len(drifts[documentID]) != 1 {
+				t.Fatalf("%s: %s gained %d drift records, want 1", name, documentID, len(drifts[documentID]))
+			}
+			drift := drifts[documentID][0]
+			cause := observation.CausalEventID
+			if outcome.noCause {
+				cause = 0
+			}
+			if drift.ID != f.driftID(documentID, observation) || drift.CausalEventID != cause || drift.CommitSHA != observation.CommitSHA || drift.SystemDesignVersion != 1 || !slices.Equal(drift.MatchingPaths, f.matchingPaths) {
+				t.Fatalf("%s: %s drift=%+v, want ID %s that names merge event %d", name, documentID, drift, f.driftID(documentID, observation), cause)
+			}
+		}
+	}
+	for _, documentID := range documents {
+		outcome := want[documentID]
+		if !outcome.judged && len(judgments[documentID]) != 0 {
+			t.Fatalf("%s: %s gained unexpected merge judgments %+v", name, documentID, judgments[documentID])
+		}
+		if !outcome.suppressed && len(suppressions[documentID]) != 0 {
+			t.Fatalf("%s: %s gained unexpected suppression records %+v", name, documentID, suppressions[documentID])
+		}
+		if !outcome.drift && len(drifts[documentID]) != 0 {
+			t.Fatalf("%s: %s gained unexpected drift %+v", name, documentID, drifts[documentID])
+		}
+	}
+	if readings != 0 {
+		t.Fatalf("%s wrote %d consultations, want none", name, readings)
+	}
+	for key, link := range after.links {
+		if !handoff && link.Kind != "merge_judged" && link.Kind != "consulted" {
+			// A change outside a hand-off files a task, which has its own links.
+			continue
+		}
+		if _, old := before.links[key]; !old && wantLinks[key] != link {
+			t.Fatalf("%s wrote link %+v, want %+v", name, link, wantLinks[key])
+		}
+		delete(wantLinks, key)
+	}
+	if len(wantLinks) != 0 {
+		t.Fatalf("%s wrote no link for %v", name, wantLinks)
+	}
+}
+
+func payloadNumber(value any) int64 {
+	switch number := value.(type) {
+	case int64:
+		return number
+	case int:
+		return int64(number)
+	case float64:
+		return int64(number)
+	}
+	return 0
+}
+
+// handOff runs the first evaluation and a retry of one Conveyor merge. The
+// controls add their own outcomes: the held control's proposal is fresh only
+// for the first merge, and the control the task never held always drifts.
+func (f *mergeJudgmentFixture) handOff(t *testing.T, name string, observation monitor.Observation, subject mergeJudgmentOutcome, controlProposalFresh bool) {
+	t.Helper()
+	f.pass(t, name, observation, map[string]mergeJudgmentOutcome{
+		f.subject: subject, f.heldControl: {judged: true, suppressed: controlProposalFresh}, f.unheldControl: {drift: true},
+	})
+	f.pass(t, name+" retry", observation, nil)
+}
+
+// mergeJudgmentStaleStore returns altered judgment results for one design, as
+// a store with older records could, and forwards every other call.
+type mergeJudgmentStaleStore struct {
+	monitor.Store
+	document string
+	alter    func(*monitor.SystemDesignMergeJudgment)
+	altered  int
+}
+
+func (s *mergeJudgmentStaleStore) ResolveCausalSystemDesignMerge(ctx context.Context, documentID, repository, commitSHA string, causalEventID int64, driftID string, matchingPaths []string, recordJudgment bool) (monitor.SystemDesignMergeJudgment, error) {
+	judgment, err := s.Store.ResolveCausalSystemDesignMerge(ctx, documentID, repository, commitSHA, causalEventID, driftID, matchingPaths, recordJudgment)
+	if err == nil && documentID == s.document {
+		s.alter(&judgment)
+		s.altered++
+	}
+	return judgment, err
+}
+
+// runMergeJudgmentConformance covers what a merge writes for a design: a
+// judgment when the task held it, drift when the task did not, and a
+// suppression record only beside a judgment or outside a hand-off.
+func runMergeJudgmentConformance(t *testing.T, factory SystemDesignDriftFactory) {
+	t.Run("held merge judgment", func(t *testing.T) {
+		f := newMergeJudgmentFixture(t, factory)
+		f.hold(t, f.subject)
+		f.handOff(t, "hand-off", f.merge(t, 1), mergeJudgmentOutcome{judged: true}, true)
+	})
+
+	t.Run("held proposal judgment", func(t *testing.T) {
+		f := newMergeJudgmentFixture(t, factory)
+		f.hold(t, f.subject)
+		proposeDesignRevision(t, f.st, f.ctx, f.subject, f.delivery.ID)
+		f.handOff(t, "first merge", f.merge(t, 1), mergeJudgmentOutcome{judged: true, suppressed: true}, true)
+		// One proposal serves one drift, so the next merge gets its own
+		// judgment and no second suppression record.
+		f.handOff(t, "second merge", f.merge(t, 2), mergeJudgmentOutcome{judged: true}, false)
+	})
+
+	t.Run("unheld proposal drift", func(t *testing.T) {
+		f := newMergeJudgmentFixture(t, factory)
+		proposeDesignRevision(t, f.st, f.ctx, f.subject, f.delivery.ID)
+		f.handOff(t, "hand-off", f.merge(t, 1), mergeJudgmentOutcome{drift: true}, true)
+		f.handOff(t, "second merge", f.merge(t, 2), mergeJudgmentOutcome{drift: true}, false)
+	})
+
+	t.Run("unheld suppression replay", func(t *testing.T) {
+		f := newMergeJudgmentFixture(t, factory)
+		proposeDesignRevision(t, f.st, f.ctx, f.subject, f.delivery.ID)
+		observation := f.merge(t, 1)
+		f.suppression(t, f.subject, observation)
+		f.handOff(t, "hand-off", observation, mergeJudgmentOutcome{drift: true}, true)
+	})
+	for _, stale := range []struct {
+		name  string
+		alter func(*monitor.SystemDesignMergeJudgment)
+	}{
+		{"proposal", func(judgment *monitor.SystemDesignMergeJudgment) {
+			judgment.Proposal = monitor.ProposalSuppression{EventID: 1, Status: "pending"}
+		}},
+		{"judgment", func(judgment *monitor.SystemDesignMergeJudgment) { judgment.Judged = true }},
+	} {
+		t.Run("unheld suppression replay through a stale "+stale.name, func(t *testing.T) {
+			f := newMergeJudgmentFixture(t, factory)
+			wrapper := &mergeJudgmentStaleStore{Store: f.st.(monitor.Store), document: f.subject, alter: stale.alter}
+			f.service.Store = wrapper
+			f.handOff(t, "hand-off", f.merge(t, 1), mergeJudgmentOutcome{drift: true}, true)
+			if wrapper.altered != 2 {
+				t.Fatalf("the service read %d stale results, want one for each pass", wrapper.altered)
+			}
+		})
+	}
+
+	t.Run("held suppression replay", func(t *testing.T) {
+		f := newMergeJudgmentFixture(t, factory)
+		f.hold(t, f.subject)
+		proposeDesignRevision(t, f.st, f.ctx, f.subject, f.delivery.ID)
+		observation := f.merge(t, 1)
+		f.suppression(t, f.subject, observation)
+		f.handOff(t, "hand-off", observation, mergeJudgmentOutcome{judged: true}, true)
+	})
+
+	for _, row := range []struct {
+		name       string
+		legacy     bool
+		unheld     bool
+		proposal   bool
+		suppressed bool
+	}{
+		{name: "legacy judgment pair", legacy: true},
+		{name: "legacy judgment pair with fresh proposal", legacy: true, proposal: true},
+		{name: "legacy judgment pair with used proposal", legacy: true, proposal: true, suppressed: true},
+		{name: "legacy judgment of an unheld design", legacy: true, unheld: true},
+		{name: "new judgment pair"},
+		{name: "new judgment pair with fresh proposal", proposal: true},
+		{name: "new judgment pair with used proposal", proposal: true, suppressed: true},
+		{name: "new judgment of an unheld design", unheld: true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newMergeJudgmentFixture(t, factory)
+			if !row.unheld {
+				f.hold(t, f.subject)
+			}
+			if row.proposal {
+				proposeDesignRevision(t, f.st, f.ctx, f.subject, f.delivery.ID)
+			}
+			observation := f.merge(t, 1)
+			payload := legacyMergeJudgmentPayload(f.workspace, f.subject, 1, f.delivery.ID, observation.CausalEventID, observation.CommitSHA, f.matchingPaths)
+			kind := "system_design.consulted"
+			if !row.legacy {
+				kind = "system_design.merge_judged"
+				delete(payload, "consultation")
+			}
+			seedMergeJudgment(t, f.st, f.ctx, f.subject, core.Event{Kind: kind, At: f.mergeAt, Payload: core.JSONPayload(payload)})
+			if row.suppressed {
+				f.suppression(t, f.subject, observation)
+			}
+			first, second := mergeJudgmentOutcome{}, mergeJudgmentOutcome{judged: true, suppressed: row.proposal && !row.suppressed}
+			if row.unheld {
+				// A stored judgment of a design the task never held is not
+				// valid history, and it must not hide the drift.
+				first, second = mergeJudgmentOutcome{drift: true}, mergeJudgmentOutcome{drift: true}
+			}
+			f.handOff(t, "judged merge", observation, first, true)
+			f.handOff(t, "second merge", f.merge(t, 2), second, false)
+		})
+	}
+
+	t.Run("read beside judgment", func(t *testing.T) {
+		f := newMergeJudgmentFixture(t, factory)
+		f.hold(t, f.subject)
+		observation := f.merge(t, 1)
+		order := f.delivery.ID + "-implement-read"
+		if err := f.st.CreateJob(f.ctx, core.Job{ID: order, TaskID: f.delivery.ID, Stage: core.StageImplement, State: core.JobPending}); err != nil {
+			t.Fatal(err)
+		}
+		if err := CreateWorkOrder(f.ctx, f.st, core.WorkOrder{ID: order, TaskID: f.delivery.ID, JobID: order, Stage: core.StageImplement, State: core.WorkOrderQueued, QueueEnteredAt: time.Now().UTC(), QueueDeadline: time.Now().UTC().Add(time.Hour)}); err != nil {
+			t.Fatal(err)
+		}
+		// This consultation names the merge and carries no judgment marker.
+		control := legacyMergeJudgmentPayload(f.workspace, f.subject, 1, f.delivery.ID, observation.CausalEventID, observation.CommitSHA, f.matchingPaths)
+		control["consultation"] = "delivery_revision"
+		seedMergeJudgment(t, f.st, f.ctx, f.subject, core.Event{Kind: "system_design.consulted", Payload: core.JSONPayload(control)})
+		// This judgment belongs to another merge and carries the reader's
+		// session and order, which no real judgment does.
+		synthetic := legacyMergeJudgmentPayload(f.workspace, f.subject, 1, f.delivery.ID, latestEventID(t, f.st, f.ctx, f.delivery.ID, store.TaskContextDesignAdded), "other-head", f.matchingPaths)
+		delete(synthetic, "consultation")
+		synthetic["session_id"], synthetic["work_order_id"] = "reader-session", order
+		seedMergeJudgment(t, f.st, f.ctx, f.subject, core.Event{Kind: "system_design.merge_judged", Payload: core.JSONPayload(synthetic)})
+		readings := func() []core.Event {
+			t.Helper()
+			var found []core.Event
+			for _, event := range f.records(t).events {
+				var payload struct {
+					DocumentID  string `json:"document_id"`
+					Version     int    `json:"version"`
+					SessionID   string `json:"session_id"`
+					WorkOrderID string `json:"work_order_id"`
+				}
+				if err := json.Unmarshal(event.Payload, &payload); err != nil {
+					t.Fatal(err)
+				}
+				if event.Kind == "system_design.consulted" && payload.DocumentID == f.subject && payload.Version == 1 && payload.SessionID == "reader-session" && payload.WorkOrderID == order {
+					found = append(found, event)
+				}
+			}
+			return found
+		}
+		if before := readings(); len(before) != 0 {
+			t.Fatalf("readings before the read=%+v", before)
+		}
+		for range 2 {
+			if err := f.st.RecordSystemDesignConsulted(f.ctx, f.subject, 1, "reader-session", order); err != nil {
+				t.Fatal(err)
+			}
+			if got := readings(); len(got) != 1 {
+				t.Fatalf("work-order readings=%d want 1: %+v", len(got), got)
+			}
+		}
+		recorded := readings()
+		// The second task link of this design already exists through the
+		// synthetic judgment, so the pass below checks the event itself.
+		f.handOff(t, "hand-off", observation, mergeJudgmentOutcome{judged: true}, true)
+		if after := readings(); !reflect.DeepEqual(after, recorded) {
+			t.Fatalf("readings before=%+v after=%+v", recorded, after)
+		}
+	})
+
+	for _, invalid := range []struct {
+		name  string
+		cause func(t *testing.T, f *mergeJudgmentFixture, observation *monitor.Observation)
+	}{
+		{"missing cause", func(_ *testing.T, _ *mergeJudgmentFixture, observation *monitor.Observation) {
+			observation.CausalEventID = 0
+		}},
+		{"cause of another kind", func(t *testing.T, f *mergeJudgmentFixture, observation *monitor.Observation) {
+			observation.CausalEventID = latestEventID(t, f.st, f.ctx, f.delivery.ID, "task.created")
+		}},
+		{"cause with another head", func(_ *testing.T, _ *mergeJudgmentFixture, observation *monitor.Observation) {
+			observation.CommitSHA = "head-of-another-merge"
+		}},
+	} {
+		t.Run("invalid handoff with a "+invalid.name, func(t *testing.T) {
+			f := newMergeJudgmentFixture(t, factory)
+			f.hold(t, f.subject)
+			proposeDesignRevision(t, f.st, f.ctx, f.subject, f.delivery.ID)
+			observation := f.merge(t, 1)
+			invalid.cause(t, f, &observation)
+			drift := mergeJudgmentOutcome{drift: true, noCause: true}
+			f.pass(t, "invalid hand-off", observation, map[string]mergeJudgmentOutcome{f.subject: drift, f.heldControl: drift, f.unheldControl: drift})
+			f.pass(t, "invalid hand-off retry", observation, nil)
+			// The proposals are still unused, so a valid hand-off judges the
+			// held designs and records both.
+			f.handOff(t, "valid hand-off", f.merge(t, 2), mergeJudgmentOutcome{judged: true, suppressed: true}, true)
+		})
+	}
+
+	for _, kind := range []monitor.SignalKind{monitor.DirectPush, monitor.ExternalPRMerge, monitor.Revert} {
+		t.Run(string(kind)+" outside a hand-off", func(t *testing.T) {
+			f := newMergeJudgmentFixture(t, factory)
+			f.hold(t, f.subject)
+			observation := f.merge(t, 1)
+			observation.Kind = kind
+			f.pass(t, "outside change", observation, map[string]mergeJudgmentOutcome{f.subject: {drift: true}, f.heldControl: {suppressed: true}, f.unheldControl: {drift: true}})
+			f.pass(t, "outside change retry", observation, nil)
+			used := f.merge(t, 2)
+			used.Kind = kind
+			f.pass(t, "outside change with a used proposal", used, map[string]mergeJudgmentOutcome{f.subject: {drift: true}, f.heldControl: {drift: true}, f.unheldControl: {drift: true}})
+			unknown := f.merge(t, 3)
+			unknown.Kind, unknown.CausalEventID = kind, 0
+			drift := mergeJudgmentOutcome{drift: true, noCause: true}
+			f.pass(t, "outside change with no cause", unknown, map[string]mergeJudgmentOutcome{f.subject: drift, f.heldControl: drift, f.unheldControl: drift})
+			f.pass(t, "outside change with no cause retry", unknown, nil)
+			// The same fixture still writes judgments in a hand-off.
+			f.handOff(t, "hand-off", f.merge(t, 4), mergeJudgmentOutcome{judged: true}, false)
 		})
 	}
 }

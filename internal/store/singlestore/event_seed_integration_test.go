@@ -2,6 +2,7 @@ package singlestore
 
 import (
 	"context"
+	"database/sql"
 	"testing"
 	"time"
 
@@ -45,4 +46,11 @@ func singlestoreSeedEvents(t *testing.T, st *Store, ctx context.Context, base in
 		out = append(out, e)
 	}
 	return out
+}
+
+// SeedMergeJudgmentHistory appends one task-less workspace event through the
+// normal writer, so a shared case can start from the judgment an earlier
+// release stored. AppendEvent takes only task events.
+func (s *Store) SeedMergeJudgmentHistory(ctx context.Context, event core.Event) error {
+	return s.withTx(ctx, func(tx *sql.Tx) error { return insertWorkspaceEvent(ctx, tx, event) })
 }

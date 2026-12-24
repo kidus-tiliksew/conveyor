@@ -144,7 +144,7 @@ func (m *memory) RequirementExists(ctx context.Context, id string) (bool, error)
 	return exists, nil
 }
 
-func (m *memory) ResolveCausalSystemDesignMerge(ctx context.Context, documentID, repository, commitSHA string, causalEventID int64, driftID string, matchingPaths []string, recordConsulted bool) (monitor.SystemDesignMergeJudgment, error) {
+func (m *memory) ResolveCausalSystemDesignMerge(ctx context.Context, documentID, repository, commitSHA string, causalEventID int64, driftID string, matchingPaths []string, recordJudgment bool) (monitor.SystemDesignMergeJudgment, error) {
 	if _, err := RequireActor(ctx); err != nil {
 		return monitor.SystemDesignMergeJudgment{}, err
 	}
@@ -184,7 +184,46 @@ func (m *memory) ResolveCausalSystemDesignMerge(ctx context.Context, documentID,
 	}
 	result.CausalEventValid = true
 	// Causal windows compare chronological (at, id) tuples, never numeric IDs
-	// alone, matching the durable backends (component-persistence; DEC-39).
+	// alone, matching the durable backends.
+	readHeld := func() {
+		causalEvents := make([]core.Event, 0, len(m.events[causal.TaskID]))
+		for _, event := range m.events[causal.TaskID] {
+			if TaskEventBefore(event, causal) {
+				causalEvents = append(causalEvents, event)
+			}
+		}
+		_, designs := ActiveTaskContextReferences(ChronologicalTaskEvents(causalEvents))
+		result.AttachedVersion = designs[documentID]
+	}
+	if recordJudgment {
+		// In a hand-off the design the task held decides, and a proposal does
+		// not. This check runs before any write, so a design the task did not
+		// hold leaves no suppression record and a judged merge writes nothing.
+		readHeld()
+		if result.AttachedVersion <= 0 {
+			return result, nil
+		}
+		for _, event := range m.events[""] {
+			if event.Kind != "system_design.merge_judged" && event.Kind != "system_design.consulted" {
+				continue
+			}
+			var payload struct {
+				WorkspaceID  string `json:"workspace_id"`
+				DocumentID   string `json:"document_id"`
+				MergeEventID int64  `json:"merge_event_id"`
+				Consultation string `json:"consultation"`
+			}
+			if json.Unmarshal(event.Payload, &payload) != nil || payload.WorkspaceID != workspace || payload.DocumentID != documentID || payload.MergeEventID != causalEventID {
+				continue
+			}
+			// Earlier releases stored the judgment as a consultation with this
+			// marker. Any other consultation is a reading and judges nothing.
+			if event.Kind == "system_design.merge_judged" || payload.Consultation == "delivery_no_revision" {
+				result.Judged = true
+				return result, nil
+			}
+		}
+	}
 	var latest int64
 	var latestEvent core.Event
 	var proposalVersion int
@@ -212,7 +251,6 @@ func (m *memory) ResolveCausalSystemDesignMerge(ctx context.Context, documentID,
 			consumed = true
 			if fmt.Sprint(activity.Payload["drift_id"]) == driftID {
 				result.Proposal = monitor.ProposalSuppression{EventID: latest, Status: fmt.Sprint(activity.Payload["proposal_status"])}
-				return result, nil
 			}
 			break
 		}
@@ -228,40 +266,22 @@ func (m *memory) ResolveCausalSystemDesignMerge(ctx context.Context, documentID,
 				Payload: map[string]any{"document_id": documentID, "drift_id": driftID, "merge_event_id": causalEventID, "proposal_event_id": latest, "proposal_status": status, "matching_paths": append([]string(nil), matchingPaths...)},
 			})
 			result.Proposal = monitor.ProposalSuppression{EventID: latest, Status: status}
-			return result, nil
 		}
 	}
-
-	causalEvents := make([]core.Event, 0, len(m.events[causal.TaskID]))
-	for _, event := range m.events[causal.TaskID] {
-		if TaskEventBefore(event, causal) {
-			causalEvents = append(causalEvents, event)
+	if !recordJudgment {
+		if result.Proposal.EventID == 0 {
+			readHeld()
 		}
-	}
-	_, designs := ActiveTaskContextReferences(ChronologicalTaskEvents(causalEvents))
-	result.AttachedVersion = designs[documentID]
-	if !recordConsulted || result.AttachedVersion == 0 {
 		return result, nil
 	}
-	for _, event := range m.events[""] {
-		if event.Kind != "system_design.consulted" {
-			continue
-		}
-		var payload struct {
-			DocumentID   string `json:"document_id"`
-			MergeEventID int64  `json:"merge_event_id"`
-		}
-		if json.Unmarshal(event.Payload, &payload) == nil && payload.DocumentID == documentID && payload.MergeEventID == causalEventID {
-			result.Consulted = true
-			return result, nil
-		}
-	}
-	m.appendEventLocked(ctx, core.Event{Kind: "system_design.consulted", At: causal.At, Payload: core.JSONPayload(map[string]any{
+	paths := append([]string(nil), matchingPaths...)
+	slices.Sort(paths)
+	m.appendEventLocked(ctx, core.Event{Kind: "system_design.merge_judged", At: causal.At, Payload: core.JSONPayload(map[string]any{
 		"workspace_id": workspace, "document_id": documentID, "version": result.AttachedVersion,
 		"delivery_task_id": causal.TaskID, "merge_event_id": causalEventID, "merge_head_sha": strings.TrimSpace(commitSHA),
-		"matching_paths": append([]string(nil), matchingPaths...), "consultation": "delivery_no_revision",
+		"matching_paths": paths,
 	})})
-	result.Consulted = true
+	result.Judged = true
 	return result, nil
 }
 
