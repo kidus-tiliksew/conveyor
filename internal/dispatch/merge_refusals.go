@@ -281,7 +281,7 @@ func checkHoldRefusal(cause error, taskID string, stuck bool, checks []github.Ch
 // to the repository, no read reached GitHub, so the message says that instead.
 func checkPermissionRefusal(cause error) error {
 	message := "GitHub refused to show the checks of the pull request to Conveyor."
-	if text, ok := core.AppRepositoryAccessText(cause); ok {
+	if text, ok := core.AppRepositoryAccessSentence(cause); ok {
 		message = text
 	}
 	return core.NewRefusal(cause, MergeChecksPermissionCode, message, mergeUnchangedMerge,

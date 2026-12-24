@@ -580,7 +580,7 @@ func TestSubmissionLimit(t *testing.T) {
 						if isFix {
 							workspace = "test"
 						}
-						want.Message = "workspace " + workspace + " GitHub App is missing, revoked, suspended, or lacks access to repository acme/app; connect the GitHub App in workspace settings"
+						want.Message = "workspace " + workspace + " GitHub App is missing, revoked, suspended, or lacks access to repository acme/app; connect the GitHub App in workspace settings."
 						want.NextStep = &core.RefusalStep{Actor: person, Text: "Connect the GitHub App in workspace settings."}
 					}
 					checkLimitRefusal(t, err, want)

@@ -31,3 +31,13 @@ func AppRepositoryAccessText(err error) (string, bool) {
 	}
 	return access.Error(), true
 }
+
+// AppRepositoryAccessSentence is AppRepositoryAccessText with a full stop, for
+// a refusal, where the sentence about what did not change follows it.
+func AppRepositoryAccessSentence(err error) (string, bool) {
+	text, ok := AppRepositoryAccessText(err)
+	if !ok {
+		return "", false
+	}
+	return text + ".", true
+}

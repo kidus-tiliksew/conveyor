@@ -1821,7 +1821,7 @@ func refuseChange(cause error, code string, actor core.RefusalActor, step, uncha
 func refuseChangeSafe(cause error, code, message string, actor core.RefusalActor, step string) error {
 	switch code {
 	case "refresh_forge", "submission_diff", "governance_paths", "docs_paths":
-		if access, ok := core.AppRepositoryAccessText(cause); ok {
+		if access, ok := core.AppRepositoryAccessSentence(cause); ok {
 			message, actor, step = access, core.RefusalOperator, core.AppRepositoryAccessStep
 		}
 	}
@@ -1847,7 +1847,7 @@ func refuseRejectedHead(cause error, headSHA string) error {
 // Missing App access has fixed text of its own, which names the repository.
 func refuseForgeContext(cause error, unchanged string) error {
 	message, step := "Conveyor cannot reach GitHub with the workspace's GitHub connection.", "Check the GitHub connection of the workspace."
-	if access, ok := core.AppRepositoryAccessText(cause); ok {
+	if access, ok := core.AppRepositoryAccessSentence(cause); ok {
 		message, step = access, core.AppRepositoryAccessStep
 	}
 	return core.RefuseActor(cause, "forge_context", message, unchanged, core.RefusalOperator, step)
