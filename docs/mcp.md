@@ -856,12 +856,12 @@ access token.
 | Tool | What it does |
 |---|---|
 | `list_work_orders` | List queued, claimed, or execution-timed-out spec, implement, verify, review, and risk orders, with their clocks, claimability, and refusal reasons. A risk order also carries `risk_subject`: the plan version, or the head and base, that it rates. |
-| `claim_work_order` | Claim one order with a fresh `session_id` and secret `client_token`, optionally choosing a lease up to one hour. Claimant identity comes from the credential. Self-review is refused, as is any session or client token already used by the implementer or another seat. The response is the order without pinned bodies, plus `governance_references`; see [Work order delivery](#work-order-delivery). |
+| `claim_work_order` | Claim one order with a fresh `session_id` and secret `client_token`, optionally choosing a lease up to one hour. Claimant identity comes from the credential. Self-review is refused, as is any session or client token already used by the implementer or another seat. The response is the order without pinned bodies, plus `governance_references` with the designs and only the cited decisions; see [Work order delivery](#work-order-delivery). A review claim whose diff GitHub cannot serve is refused and writes nothing. |
 | `get_work_order` | The stage context: role prompt with the served requirement statements and the design and decision lists, task, approved plan, triage brief, bounce history, lineage context, artifact references, and, for review, `change_summary`, `diff` only when `change_summary.diff_inline` is true, and the pull request description cut at 16 KiB with its truncation flag and SHA-256 digest. A risk order instead carries `risk_order`: its `subject` (one plan version, or one head with its base), the plan version itself in `plan` for a plan subject, the head's stored `changed_paths` and `matched_rules`, and the task's frozen risk `mode` and `tiers`; a head subject also gets the review order's `review_comparison`, `change_summary`, and `diff` for exactly that base and head when inline. A subject that cannot be read fails the call rather than delivering another one. It carries no document body; see [Work order delivery](#work-order-delivery). `authority_source` says whether authority is `pinned` (claim-time snapshot) or `live`. |
 | `get_task_status` | The task's next action exactly as `GET /v1/tasks/{id}/next-action` returns it: label, who acts next, kind, judgment, summary, question, choices with their effects, what happens if nobody acts, deadline, blockers, and the current order and attempt. For an agent question, `details` carries the checkpoint's decision request, `checkpoint_class`, `citations`, and the `pending_proposals` on the cited items; an `authority_conflict` checkpoint lists confirm and dismiss for each cited pending version before the answer choice. A decision citation has `document_kind` `decision`, `document_title`, `newer_confirmed`, `confirmed_successor_id` once it is replaced, and no version. A decision proposal names the decision it `supersedes` and states `can_confirm`. When `can_confirm` is false, no confirm choice is listed, dismiss stays, and `confirm_withheld_reason` gives the reason. Any workspace member reads any task in the workspace. Read only: it never renews the lease or records an observation. |
 | `read_artifact` | Fetch one artifact's content, base64-encoded. Scoped to the claim and to the bounded lineage selection that served the reference; an artifact ID alone is not enough. |
 | `read_review_material` | Page a review order's or head-risk order's change and pull request description, scoped to the live claim. `part` is `diff` or `pull_request_description`; `path` optionally selects one changed diff entry; `byte_offset` resumes a page at 0 or the previous `next_byte_offset`. Each page is at most 65,536 encoded bytes and never splits a UTF-8 character; follow `next_byte_offset` until a page has none. A digest mismatch means the description changed: call `get_work_order` again, discard the pages already read, and restart at `byte_offset` 0 with the new digest. A comparison over 25 MiB fails `get_work_order` and this tool; it is not paged. A change over 32 KiB and at most 25 MiB is paged rather than inline. Refuses another session, a released or expired claim, a verify order, a plan-subject risk order, and an unknown path or part, with no text. Read only: it records no observation. |
-| `renew_work_order` | Renew the claim lease. Never extends the fixed execution deadline. The response adds `governance_references`, as a claim's does. Requires `claim_work`. |
+| `renew_work_order` | Renew the claim lease. Never extends the fixed execution deadline. The response adds `governance_references` with the governing designs, an empty `decisions` list, and the count of confirmed decisions. Requires `claim_work`. |
 | `report_progress` | Report progress text for the operator's timeline. Requires `claim_work`. |
 | `release_work_order` | Release the claim with an outcome, reason, and cause. Also the vehicle for operator checkpoints: release with reason `operator checkpoint reached` and a structured `checkpoint` carrying the decision request (at most 1024 Unicode characters), `class: authority_conflict`, and citations. A requirement or System Design citation names the confirmed version in conflict in `cited_version`. A citation of a confirmed decision (`DEC-n`) omits `cited_version`, because a decision has no versions, and can name a numbered clause as `2`, `(2)`, or `DEC-n(2)`. A nonzero version on a decision, and a decision that is unknown, proposed, dismissed, or replaced, is refused, and the order stays claimed. No proposal needs to exist. A System Design clause may name a code-formatted heading. Requires `claim_work`. |
 
@@ -982,7 +982,13 @@ attachments form the diff group, joined on a review order by the designs its
 delivered diff reaches. With no diff that group is absent. A review or verify
 order lists its pinned versions, never newer ones.
 
-**Decisions.** Each confirmed decision is one line: its ID and a summary of its
+**Decisions.** The claim lists only the decisions that the task body, the
+approved plan, or a listed design cites by whole ID. A design counts when it is
+attached to the task or covers the diff, and not when it only governs the
+repository. The claim chooses them once and saves their IDs. `get_work_order`
+shows the saved list, so a later edit of the task, the plan, or a design does
+not change it. The list always states how many confirmed decisions it leaves
+out and how to read them, also when it is empty. Each confirmed decision is one line: its ID and a summary of its
 statement, with whitespace normalized and cut at 240 characters and 240 UTF-8
 bytes, ellipsis included. Superseded decisions are named with their status and
 replacement, apart from that list, and are never active authority.
@@ -997,20 +1003,32 @@ covering the diff (`req-design-delivery` AC-6.1). `get_decision` and
 
 **Claim, renewal, and refresh.** `claim_work_order`, `renew_work_order`, and
 `refresh_work_order_context` carry no role prompt, so each adds one list at the
-response root:
+response root. This is a claim's list:
 
 ```json
 {"governance_references": {
   "designs": [{"id": "component-http-api", "title": "HTTP API", "version": 82, "group": "attached"}],
   "decisions": [{"id": "DEC-103", "status": "confirmed", "summary": "Work orders name documents…"},
-                {"id": "DEC-9", "status": "superseded", "superseded_by": "DEC-40"}]}}
+                {"id": "DEC-9", "status": "superseded", "superseded_by": "DEC-40"}],
+  "omitted_decision_count": 101,
+  "decision_list_note": "Use list_decisions to find decisions. …"}}
 ```
+
+`decisions`, `omitted_decision_count`, and `decision_list_note` are always
+present. The count covers confirmed decisions only. A renewal, the
+acknowledgement of a submitted or completed order, and a refresh list no
+decision: `decisions` is `[]`, the count is every confirmed decision in the
+order's authority, and the note says where the cited ones are. They read no
+task body, plan, design text, or pinned snapshot. A claim that an older server
+made saved no list, and the note says so.
 
 `group` is `attached`, `diff_scoped`, or `repository`. The lifecycle act has
 already succeeded when this list is read, so a failed read adds
 `governance_references_error` instead of failing the call; `get_work_order`
-delivers the list. These responses have no diff to read, so their diff group
-holds submission attachments only. Refresh and `get_work_order` omit the current
+delivers the list. A review claim reads its diff to find the designs that it
+covers, and later responses keep the groups that the claim found. When GitHub
+cannot serve that diff, the claim is refused with the reason and the next step,
+and nothing is written. Refresh and `get_work_order` omit the current
 `authority_references` from `context_freshness.snapshot` and keep
 `authority_digest`, and `prior_authority_references` names only what changed.
 

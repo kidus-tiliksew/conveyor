@@ -610,6 +610,10 @@ func newFa2ddeDelivery(t *testing.T, stage core.Stage) *fa2ddeDelivery {
 		PolicyVersion: 1, SpecApproval: true, State: core.TaskQueued, NextStage: stage, CreatedAt: time.Now().UTC()}
 	f.task.SetupContract = config.PolicyContract{MaxBounces: 3, Review: config.ReviewPanel{Seats: make([]config.ReviewSeat, 1)}, Risk: &risk}
 	requireOKHTTP(t, st.CreateTask(f.ctx, f.task))
+	if stage == core.StageReview {
+		// A review claim reads the diff of the comparison that the submission recorded.
+		requireOKHTTP(t, st.AppendEvent(f.ctx, core.Event{TaskID: f.task.ID, Kind: "pull_request.opened", Payload: core.JSONPayload(map[string]string{"base_sha": fa2ddeBase, "head_sha": fa2ddeHead})}))
+	}
 	f.dispatcher = dispatch.New(st, cfg, nil)
 	f.dispatcher.DisableMemoryQueueForTest()
 	requireOKHTTP(t, f.dispatcher.DispatchNow(f.ctx, f.task.ID))
