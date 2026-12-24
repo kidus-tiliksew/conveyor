@@ -42,7 +42,7 @@ Available tools and representative arguments:
 - `propose_decision {"id":"","statement":"Use event-derived projections","context":"Lineage must rebuild from history.","alternatives_rejected":"Volunteered edges cannot prove provenance.","supersedes":""}`
 - `finalize_bundle` accepts one reviewable delivery proposal with a title, pending document references, and tasks. Each task has a stable member ID, title, body, repo, optional base branch, member-only dependencies, and requirement/System Design context. It proposes work only; sessions never approve bundles or confirm documents. Invalid references or cycles return an in-band tool error. Bundle objects are in-product-only: local planning files equivalent task sets directly through the task-intake tool and dependency inputs.
 
-Write each task `body` in a bundle for people, not for agents:
+Write each task body in a bundle for people, not for agents:
 
 - State what changes, why it matters, and what stays the same, in plain words.
 - Use at most 200 words, and at most 25 words in a sentence. These limits are
