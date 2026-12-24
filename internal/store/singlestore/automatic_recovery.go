@@ -156,6 +156,9 @@ const (
 	clockOrderReadTransitions clockOrderRead = iota
 	// clockOrderReadRecovery is the read behind the automatic recovery decision.
 	clockOrderReadRecovery
+	// clockOrderReadOperator is the read behind a person's recovery or
+	// redispatch of an order, or an in-place recovery of a review round.
+	clockOrderReadOperator
 )
 
 // clockOrderReadObserver is a test-only hook; production callers leave it
@@ -184,7 +187,8 @@ func noteClockOrderRead(ctx context.Context, point clockOrderRead) {
 // one. Tests shorten it.
 var clockOrderLockWait = 10 * time.Second
 
-// lockClockOrderRowsTx locks the task's order rows before the clock reads them.
+// lockClockOrderRowsTx locks the task's order rows before the clock, or a
+// recovery that can answer a stop, reads them.
 // Holding the task-operation lock doesn't prove the previous holder's order
 // write is visible, because its commit spans partitions and can release the
 // lock row first (component-persistence invariant 8). A tick that read the rows
@@ -216,6 +220,19 @@ func lockClockOrderRowsTx(ctx context.Context, tx *sql.Tx, taskID string) error 
 		return fmt.Errorf("%w: order rows of task %s stayed locked", store.ErrRetryable, taskID)
 	}
 	return err
+}
+
+// recoveryOrderTx reads the order that a recovery or redispatch decides on. It
+// locks the task's order rows first. Without that lock, the next recovery can
+// still read the stop that the previous one answered, and write its own person
+// and time over the first answer.
+func recoveryOrderTx(ctx context.Context, tx *sql.Tx, taskID, id string) (core.WorkOrder, error) {
+	if err := lockClockOrderRowsTx(ctx, tx, taskID); err != nil {
+		return core.WorkOrder{}, err
+	}
+	o, err := getOrderRow(ctx, tx, id)
+	noteClockOrderRead(ctx, clockOrderReadOperator)
+	return o, err
 }
 
 func (s *Store) applyAutomaticRecoveryTx(ctx context.Context, tx *sql.Tx, taskID string, now time.Time) (int, error) {
