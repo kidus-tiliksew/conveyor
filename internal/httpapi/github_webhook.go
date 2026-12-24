@@ -10,11 +10,11 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/go-chi/chi/v5/middleware"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
@@ -178,10 +178,28 @@ func (s *Server) recordInstallationMessage(ctx context.Context, r *http.Request,
 // logGitHubWebhookFailure logs one failed step of a delivery with the request
 // ID. The cause passes the filter for stored secrets first, because a delivery
 // is checked against one. The workspace comes from an unauthenticated path and
-// the other values from headers, so each is quoted.
+// the other values from headers, so the line keeps each only in the form that
+// the value really has. That check reads no store, because the store may be
+// what failed.
 func (s *Server) logGitHubWebhookFailure(ctx context.Context, r *http.Request, workspace, deliveryID, event, step string, err error) {
 	detail := s.redactedFailureDetail(ctx, err, "detail withheld because redaction is unavailable")
-	log.Printf("GitHub webhook: request_id=%q workspace=%q delivery=%q event=%q step=%q error=%q", middleware.GetReqID(r.Context()), workspace, deliveryID, event, step, redactedErrorLogText(errors.New(detail)))
+	log.Printf("GitHub webhook: request_id=%q workspace=%q delivery=%q event=%q step=%q error=%q", loggedRequestID(r),
+		webhookLogValue(workspaceIDPattern, workspace), webhookLogValue(webhookDeliveryPattern, deliveryID), webhookLogValue(webhookEventPattern, event), step, redactedErrorLogText(errors.New(detail)))
+}
+
+// The forms of the values that GitHub sends with a delivery.
+var (
+	webhookDeliveryPattern = regexp.MustCompile(`^[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}$`)
+	webhookEventPattern    = regexp.MustCompile(`^[a-z0-9_]{1,64}$`)
+)
+
+// webhookLogValue returns value when it has its form and the redactor finds
+// nothing in it. A step that has no value yet logs it as empty.
+func webhookLogValue(form *regexp.Regexp, value string) string {
+	if value == "" || form.MatchString(value) && redactorKeeps(value) {
+		return value
+	}
+	return "withheld"
 }
 
 // validGitHubSignature checks X-Hub-Signature-256, "sha256=" and the hex

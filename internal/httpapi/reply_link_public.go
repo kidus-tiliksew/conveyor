@@ -17,8 +17,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/go-chi/chi/v5/middleware"
-
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
 
@@ -627,7 +625,7 @@ func writeReplyLinkNotActive(w http.ResponseWriter, r *http.Request) {
 // component-feedback-reports v9 invariant 29).
 func writeReplyLinkStoreFailure(w http.ResponseWriter, r *http.Request, err error, link store.ReplyLinkRecord) {
 	log.Printf("httpapi: reply link: workspace=%q crate=%q link=%q outcome=store_failure request_id=%q method=%s path=%q failure=%s",
-		link.Workspace, link.CrateID, link.ID, middleware.GetReqID(r.Context()), r.Method, r.URL.Path, replyLinkFailureClass(err))
+		link.Workspace, link.CrateID, link.ID, loggedRequestID(r), r.Method, loggedPath(r), replyLinkFailureClass(err))
 	http.Error(w, "internal server error", http.StatusInternalServerError)
 }
 

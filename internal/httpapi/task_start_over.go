@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/go-chi/chi/v5/middleware"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/taskops"
@@ -110,7 +109,7 @@ func writeRestartError(w http.ResponseWriter, r *http.Request, err error) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found", "message": "task not found"})
 	default:
 		// The person quotes this ID to the operator, who finds the cause by it.
-		w.Header().Set("X-Request-Id", middleware.GetReqID(r.Context()))
+		w.Header().Set("X-Request-Id", loggedRequestID(r))
 		writeStoreFailure(w, r, err)
 	}
 }

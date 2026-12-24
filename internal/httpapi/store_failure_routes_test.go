@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -22,6 +23,7 @@ import (
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/dispatch"
 	"github.com/kidus-tiliksew/conveyor/internal/mailer"
 	"github.com/kidus-tiliksew/conveyor/internal/monitor"
 	"github.com/kidus-tiliksew/conveyor/internal/riskpolicy"
@@ -551,11 +553,16 @@ func newFailureFixture(t *testing.T) *failureFixture {
 // connectApp stores an App with installation 12.
 func connectApp(t *testing.T, f *failureFixture) {
 	t.Helper()
+	connectAppIn(t, f, f.ctx, "alpha")
+}
+
+func connectAppIn(t *testing.T, f *failureFixture, ctx context.Context, workspace string) {
+	t.Helper()
 	app := core.WorkspaceGitHubAppCredential{WorkspaceGitHubAppStatus: core.WorkspaceGitHubAppStatus{AppID: appProofAppID, AppSlug: "conveyor-alpha", ClientID: "client"}, WebhookSecret: appProofSecret, PrivateKey: appProofPEM()}
-	if _, err := f.st.StoreWorkspaceGitHubApp(f.ctx, "alpha", app); err != nil {
+	if _, err := f.st.StoreWorkspaceGitHubApp(ctx, workspace, app); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.st.RecordWorkspaceGitHubAppInstallation(f.ctx, "alpha", appProofAppID, 12, "org"); err != nil {
+	if _, err := f.st.RecordWorkspaceGitHubAppInstallation(ctx, workspace, appProofAppID, 12, "org"); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -590,8 +597,11 @@ type failureSite struct {
 	// the cause.
 	class bool
 	// ownID marks a route that logs an ID the server made.
-	ownID    bool
-	refusals []failureRefusal
+	ownID bool
+	// ordinaryID sends an ordinary request ID, which the line keeps. Every other
+	// row sends a credential in its place.
+	ordinaryID bool
+	refusals   []failureRefusal
 }
 
 func (f *failureFixture) send(site failureSite) *httptest.ResponseRecorder {
@@ -602,8 +612,11 @@ func (f *failureFixture) send(site failureSite) *httptest.ResponseRecorder {
 	}
 	fill := strings.NewReplacer(pairs...).Replace
 	request := httptest.NewRequest(site.method, fill(site.path), strings.NewReader(fill(site.body)))
-	if !site.ownID {
+	switch {
+	case site.ordinaryID:
 		request.Header.Set("X-Request-Id", failureRequestID)
+	case !site.ownID:
+		request.Header.Set("X-Request-Id", unsafeRequestID)
 	}
 	switch site.as {
 	case "":
@@ -636,7 +649,18 @@ func (f *failureFixture) send(site failureSite) *httptest.ResponseRecorder {
 	return response
 }
 
-const failureRequestID = "matrix-request-1"
+// failureRequestID is an ordinary ID, which a failure line keeps.
+// unsafeRequestID is a second credential, in the place where a caller names the
+// request, and no failure line or answer may hold it.
+const (
+	failureRequestID = "matrix-request-1"
+	unsafeRequestID  = "ghp_zyxwvutsrqponmlkjihgfedcba9876543210"
+)
+
+// replacedRequestID is what stands in a line or an answer for an unsafe ID.
+var replacedRequestID = regexp.MustCompile(`^replaced-[0-9a-f]{16}$`)
+
+var loggedID = regexp.MustCompile(`request_id="([^"]*)"`)
 
 // prepared is a fresh fixture for one request of a site.
 func (site failureSite) prepared(t *testing.T) *failureFixture {
@@ -674,8 +698,9 @@ func (site failureSite) control(t *testing.T) (through, later []string) {
 // plain and a retryable failure answer the same fixed error without the store's
 // text, a retry or a cookie, that nothing runs after the failed step that a
 // success does reach, and that the log has one line with the request ID and the
-// cause without its credential. The named refusals of the step keep their
-// answers.
+// cause without its credential. The request also names itself with a credential,
+// and the line holds a replacement of that ID. The named refusals of the step
+// keep their answers.
 func runFailureSites(t *testing.T, sites []failureSite) {
 	names := map[string]bool{}
 	for _, site := range sites {
@@ -749,8 +774,11 @@ func sameFailureBody(got, want string) bool {
 
 func requireNoFailureTrace(t *testing.T, name string, response *httptest.ResponseRecorder) {
 	t.Helper()
-	if strings.Contains(response.Body.String(), failureMarker) || strings.Contains(response.Body.String(), failingStoreCredential) {
-		t.Fatalf("%s: the answer repeats the store's text: %s", name, response.Body)
+	answered := fmt.Sprint(response.Header()) + response.Body.String()
+	for _, text := range []string{failureMarker, failingStoreCredential, unsafeRequestID} {
+		if strings.Contains(answered, text) {
+			t.Fatalf("%s: the answer holds the text of the store or of the caller's request ID: %s", name, answered)
+		}
 	}
 	if retry := response.Header().Values("Retry-After"); len(retry) != 0 {
 		t.Fatalf("%s: Retry-After=%q, want none", name, retry)
@@ -765,7 +793,13 @@ func requireOneFailureLine(t *testing.T, name, logged string, site failureSite) 
 	if strings.Contains(logged, failingStoreCredential) {
 		t.Fatalf("%s: the log holds the credential: %q", name, logged)
 	}
-	cause, id := failureMarker, `request_id="`+failureRequestID+`"`
+	if strings.Contains(logged, unsafeRequestID) {
+		t.Fatalf("%s: the log holds the caller's request ID: %q", name, logged)
+	}
+	cause, id := failureMarker, `request_id="replaced-`
+	if site.ordinaryID {
+		id = `request_id="` + failureRequestID + `"`
+	}
 	if site.class {
 		cause = "failure=store_error"
 		if strings.Contains(logged, failureMarker) {
@@ -783,6 +817,11 @@ func requireOneFailureLine(t *testing.T, name, logged string, site failureSite) 
 	}
 	if len(lines) != 1 || !strings.Contains(lines[0], cause) || !strings.Contains(lines[0], id) || strings.Contains(lines[0], "request_id=unavailable") {
 		t.Fatalf("%s: failure lines=%q, want one with the request ID and the cause", name, lines)
+	}
+	if !site.ownID && !site.ordinaryID {
+		if found := loggedID.FindStringSubmatch(lines[0]); found == nil || !replacedRequestID.MatchString(found[1]) {
+			t.Fatalf("%s: failure line=%q, want the replacement of the caller's request ID", name, lines[0])
+		}
 	}
 }
 
@@ -882,9 +921,12 @@ const (
 	reportMissing      = `{"error":"report_not_found","message":"The report was not found."}` + "\n"
 )
 
+// matrixDelivery has the form of GitHub's delivery IDs.
+const matrixDelivery = "72d3162e-cc78-11e3-81ab-4c9367dc0958"
+
 // webhookDelivery signs a delivery of the App's webhook.
 func webhookDelivery(event, body string) map[string]string {
-	return map[string]string{"X-GitHub-Event": event, "X-GitHub-Delivery": "matrix-delivery", "X-Hub-Signature-256": signWebhook(appProofSecret, []byte(body))}
+	return map[string]string{"X-GitHub-Event": event, "X-GitHub-Delivery": matrixDelivery, "X-Hub-Signature-256": signWebhook(appProofSecret, []byte(body))}
 }
 
 // approvableCrate gives the crate two plans that wait for approval. The second
@@ -921,7 +963,7 @@ func TestStoreFailureRouteMatrix(t *testing.T) {
 		{name: "resend", method: post, path: "/v1/workspaces/alpha/invitations/invited@example.test/resend", prepare: invitedLink, step: "IssueInvitationSignInLink", after: []string{"RecordInvitationDelivery"}, ok: 200},
 		{name: "redeem", as: "nobody", method: post, path: "/v1/sign-in/redeem", body: `{"token":"{link}"}`, prepare: invitedLink, step: "RedeemSignInLink", ok: 200, refusals: []failureRefusal{{core.ErrInvalidCredential, http.StatusUnauthorized, "invalid or expired sign-in link\n"}}},
 		{name: "logout", as: "session", method: post, path: "/v1/sign-out", prepare: refreshing, step: "RevokeDashboardSession", ok: 204, refusals: []failureRefusal{{store.ErrNotFound, http.StatusUnauthorized, "session unavailable\n"}}},
-		{name: "record", method: get, path: "/v1/workspaces/alpha", step: "GetWorkspace", ok: 200, refusals: []failureRefusal{hidden}},
+		{name: "record", method: get, path: "/v1/workspaces/alpha", step: "GetWorkspace", ok: 200, ordinaryID: true, refusals: []failureRefusal{hidden}},
 		// The GitHub App.
 		{name: "manifest", as: "session", method: post, path: matrixAppPath + "/manifest", step: "GetWorkspace", ok: 200, refusals: []failureRefusal{hidden}},
 		{name: "callback", as: "session", method: get, path: matrixAppPath + "/callback?code=code&state={state}", prepare: pendingManifest, step: "StoreWorkspaceGitHubApp", ok: 302},
@@ -1322,7 +1364,7 @@ func TestWebhookLogsBothFailedWrites(t *testing.T) {
 	captured := captureStandardLog(t)
 	f.failAt("RecordGitHubInstallationFacts", errors.New(failingStoreDriverText))
 	f.faults.alsoStep = "ForgetGitHubWebhookDelivery"
-	response := f.send(failureSite{as: "nobody", method: http.MethodPost, path: "/v1/github/webhook/alpha", body: body, header: webhookDelivery("installation", body)})
+	response := f.send(failureSite{as: "nobody", method: http.MethodPost, path: "/v1/github/webhook/alpha", body: body, header: webhookDelivery("installation", body), ordinaryID: true})
 	if response.Code != http.StatusInternalServerError || response.Body.String() != appCode("internal_error") {
 		t.Fatalf("status=%d body=%s", response.Code, response.Body)
 	}
@@ -1331,11 +1373,196 @@ func TestWebhookLogsBothFailedWrites(t *testing.T) {
 		t.Fatalf("the log holds a credential: %q", logged)
 	}
 	for _, step := range []string{"record installation values", "forget delivery"} {
-		if line := `request_id="` + failureRequestID + `" workspace="alpha" delivery="matrix-delivery" event="installation" step="` + step + `"`; strings.Count(logged, line) != 1 {
+		if line := `request_id="` + failureRequestID + `" workspace="alpha" delivery="` + matrixDelivery + `" event="installation" step="` + step + `"`; strings.Count(logged, line) != 1 {
 			t.Fatalf("%s: log=%q, want one line", step, logged)
 		}
 	}
 	if strings.Count(logged, failureMarker) != 2 {
 		t.Fatalf("log=%q, want one line for each failure", logged)
+	}
+}
+
+// unsafeWebhookValue has the shape of a credential and also the characters of a
+// workspace ID, so only the redactor can tell it from one.
+const unsafeWebhookValue = "sk-abcdefghijklmnop0123456789"
+
+// TestWebhookFailureLinesKeepOnlyKnownForms: the workspace of the path and the
+// two headers reach a failure line only in the form that their values really
+// have. Each failed step is reached with credentials in every value it can
+// carry, and with a normal delivery, whose three values stay.
+func TestWebhookFailureLinesKeepOnlyKnownForms(t *testing.T) {
+	push := "{}"
+	installation := string(installationMessage("created", 12, appProofAppID, "org", ""))
+	const unsafeHeader = failingStoreCredential
+	for _, tc := range []struct {
+		name, step, line, event string
+		// delivered marks a step behind the signature check, whose line names the
+		// delivery and the event.
+		delivered bool
+	}{
+		{"secret", "GetWorkspaceGitHubWebhookSecretForUse", "read webhook secret", "push", false},
+		{"connection", "GetWorkspaceGitHubAppStatus", "read App connection", "installation", true},
+		{"record", "RecordGitHubWebhookDelivery", "record delivery", "push", true},
+		{"facts", "RecordGitHubInstallationFacts", "record installation values", "installation", true},
+		{"forget", "RecordGitHubInstallationFacts", "forget delivery", "installation", true},
+	} {
+		for _, unsafe := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/unsafe=%t", tc.name, unsafe), func(t *testing.T) {
+				f := newFailureFixture(t)
+				workspace, delivery, event, body := "alpha", matrixDelivery, tc.event, push
+				if event == "installation" {
+					body = installation
+				}
+				if unsafe {
+					workspace, delivery = unsafeWebhookValue, unsafeHeader
+					// The steps of an installation message need its own event.
+					if event == "push" {
+						event = unsafeHeader
+					}
+				}
+				ctx := store.WithWorkspace(f.ctx, workspace)
+				if unsafe {
+					if _, err := f.st.BootstrapWorkspaceConfig(ctx, &config.Config{Workspace: workspace}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				connectAppIn(t, f, ctx, workspace)
+				captured := captureStandardLog(t)
+				f.failAt(tc.step, errors.New("the store is away"))
+				if tc.name == "forget" {
+					f.faults.alsoStep = "ForgetGitHubWebhookDelivery"
+				}
+				header := webhookDelivery(event, body)
+				header["X-GitHub-Delivery"] = delivery
+				response := f.send(failureSite{as: "nobody", method: http.MethodPost, path: "/v1/github/webhook/" + workspace, body: body, header: header, ordinaryID: true})
+				if response.Code != http.StatusInternalServerError || response.Body.String() != appCode("internal_error") {
+					t.Fatalf("status=%d body=%s", response.Code, response.Body)
+				}
+				wantWorkspace, wantDelivery, wantEvent := workspace, delivery, event
+				if unsafe {
+					wantWorkspace, wantDelivery = "withheld", "withheld"
+					if event != "installation" {
+						wantEvent = "withheld"
+					}
+				}
+				if !tc.delivered {
+					wantDelivery, wantEvent = "", ""
+				}
+				want := fmt.Sprintf("GitHub webhook: request_id=%q workspace=%q delivery=%q event=%q step=%q error=%q", failureRequestID, wantWorkspace, wantDelivery, wantEvent, tc.line, "the store is away")
+				logged := captured.String()
+				if strings.Count(logged, want) != 1 {
+					t.Fatalf("log=%q, want one line %q", logged, want)
+				}
+				if strings.Contains(logged, unsafeWebhookValue) || strings.Contains(logged, unsafeHeader) {
+					t.Fatalf("the log holds a credential of the request: %q", logged)
+				}
+			})
+		}
+	}
+}
+
+// TestFailureLinesRedactThePath: a credential in a path segment stays out of the
+// line of a failed handler and of a failed credential check, and a long path is
+// cut. An ordinary path stays as it is, and the query never shows.
+func TestFailureLinesRedactThePath(t *testing.T) {
+	for _, step := range []string{"GetCrate", "VerifyCredential"} {
+		for name, segment := range map[string]string{"ordinary": "crate-261221-abc123", "credential": failingStoreCredential, "long": strings.Repeat("a", 2*errorLogLimit)} {
+			t.Run(step+"/"+name, func(t *testing.T) {
+				f := newFailureFixture(t)
+				captured := captureStandardLog(t)
+				f.failAt(step, errors.New("the store is away"))
+				response := f.send(failureSite{method: http.MethodGet, path: "/v1/crates/" + segment + "?workspace_id=alpha", ordinaryID: true})
+				if response.Code != http.StatusInternalServerError {
+					t.Fatalf("status=%d", response.Code)
+				}
+				want := "/v1/crates/" + segment
+				switch name {
+				case "credential":
+					want = "/v1/crates/[REDACTED:pattern]"
+				case "long":
+					want = want[:errorLogLimit]
+				}
+				line := fmt.Sprintf("request_id=%q method=GET path=%q error=%q", failureRequestID, want, "the store is away")
+				if logged := captured.String(); strings.Count(logged, line) != 1 || strings.Contains(logged, failingStoreCredential) || strings.Contains(logged, "workspace_id") {
+					t.Fatalf("log=%.600q, want one line with %.200q", logged, line)
+				}
+			})
+		}
+	}
+}
+
+// TestRestartNamesTheLoggedRequest: the ID that a failed restart answers is the
+// one its log line holds, for an ordinary ID and for the replacement of one that
+// holds a credential.
+func TestRestartNamesTheLoggedRequest(t *testing.T) {
+	for _, ordinary := range []bool{true, false} {
+		f := newFailureFixture(t)
+		captured := captureStandardLog(t)
+		f.failAt("StartOverTaskCommand", errors.New(failingStoreDriverText))
+		response := f.send(failureSite{method: http.MethodPost, path: "/v1/tasks/{task}/restart", body: `{"request_id":"again","reason":"stuck"}`, ordinaryID: ordinary})
+		requireGenericStoreFailure(t, "restart", response)
+		requireNoFailureTrace(t, "restart", response)
+		answered := response.Header().Get("X-Request-Id")
+		if ordinary != (answered == failureRequestID) || ordinary == replacedRequestID.MatchString(answered) {
+			t.Fatalf("ordinary=%t: the answer names request %q", ordinary, answered)
+		}
+		if logged := captured.String(); strings.Count(logged, `request_id="`+answered+`"`) != 1 || strings.Contains(logged, unsafeRequestID) {
+			t.Fatalf("ordinary=%t: log=%q, want one line for request %q", ordinary, logged, answered)
+		}
+	}
+}
+
+// TestOtherLinesReplaceTheRequestID covers the lines that belong to no failed
+// store call: an install task that intake could not make, a merge readiness that
+// GitHub did not give, and a plan revision gate that cannot be read.
+func TestOtherLinesReplaceTheRequestID(t *testing.T) {
+	for _, tc := range []struct {
+		line    string
+		site    failureSite
+		status  int
+		prepare func(*testing.T, *failureFixture)
+	}{
+		{"httpapi: repository install task not filed:", failureSite{method: http.MethodPut, path: "/v1/workspace/config", body: "{document}", header: map[string]string{"If-Match": "1"}}, http.StatusServiceUnavailable, func(t *testing.T, f *failureFixture) {
+			configDocument(false, true)(t, f)
+			f.server.GenerateTaskTitle = nil
+		}},
+		{"httpapi: task detail merge readiness:", failureSite{method: http.MethodGet, path: "/v1/tasks/gate-task/activity"}, http.StatusOK, func(t *testing.T, f *failureFixture) {
+			gateTask(t, f, core.GateKindMergeApproval)
+			f.server.OnMergeReadiness = func(context.Context, core.Task) (dispatch.MergeReadiness, error) {
+				return dispatch.MergeReadiness{}, errors.New("GitHub gave no answer")
+			}
+		}},
+		{"httpapi: redispatch refused at unreadable plan-revision gate:", failureSite{method: http.MethodPost, path: "/v1/tasks/gate-task/redispatch"}, http.StatusConflict, func(t *testing.T, f *failureFixture) {
+			gateTask(t, f, core.GateKindPlanRevision)
+			if err := f.st.AppendEvent(f.ctx, core.Event{TaskID: "gate-task", Kind: "task.state_changed", At: time.Now().UTC(), Payload: json.RawMessage(`{"command":7}`)}); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tc.line, func(t *testing.T) {
+			f := newFailureFixture(t)
+			tc.prepare(t, f)
+			captured := captureStandardLog(t)
+			response := f.send(tc.site)
+			if response.Code != tc.status {
+				t.Fatalf("status=%d body=%s, want %d", response.Code, response.Body, tc.status)
+			}
+			logged := captured.String()
+			if strings.Contains(logged, unsafeRequestID) || strings.Count(logged, tc.line) != 1 {
+				t.Fatalf("log=%q, want one line and no caller text", logged)
+			}
+			_, rest, _ := strings.Cut(logged, tc.line)
+			if found := loggedID.FindStringSubmatch(rest); found == nil || !replacedRequestID.MatchString(found[1]) {
+				t.Fatalf("log=%q, want the replacement of the request ID", logged)
+			}
+		})
+	}
+}
+
+func gateTask(t *testing.T, f *failureFixture, gate core.GateKind) {
+	t.Helper()
+	task := core.Task{ID: "gate-task", Workspace: "alpha", Repo: "app", Title: "Gate", Body: "Gate.", State: core.TaskAwaiting, GateKind: gate, BaseBranch: "main", Branch: "conveyor/gate-task", CreatedAt: time.Now().UTC()}
+	if err := f.st.CreateTask(f.ctx, task); err != nil {
+		t.Fatal(err)
 	}
 }

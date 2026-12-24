@@ -50,6 +50,44 @@ func TestWriteStoreFailureLogsRedactedCauseWithRequestID(t *testing.T) {
 	}
 }
 
+// TestLoggedRequestID: an ordinary ID stays as it is, so an operator can match it
+// with the caller's, and any other ID becomes a value that shows nothing of it
+// and stays the same for the same ID.
+func TestLoggedRequestID(t *testing.T) {
+	fromServer := ""
+	middleware.RequestID(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { fromServer = middleware.GetReqID(r.Context()) })).
+		ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/v1/example", nil))
+	if fromServer == "" {
+		t.Fatal("the middleware made no ID")
+	}
+	for _, tc := range []struct {
+		name, id string
+		kept     bool
+	}{
+		{"made by this server", fromServer, true},
+		{"made by the command line", "0123456789abcdef0123456789abcdef", true},
+		{"every allowed character", "Az09._-/:", true},
+		{"128 characters", strings.Repeat("a", 128), true},
+		{"129 characters", strings.Repeat("a", 129), false},
+		{"with a space", "request 1", false},
+		{"shaped like a credential", unsafeRequestID, false},
+		{"none", "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := loggedRequestID(storeFailureRequest(tc.id))
+			if tc.kept {
+				if got != tc.id {
+					t.Fatalf("ID %q became %q", tc.id, got)
+				}
+				return
+			}
+			if !replacedRequestID.MatchString(got) || got != loggedRequestID(storeFailureRequest(tc.id)) || got == loggedRequestID(storeFailureRequest(tc.id+"x")) {
+				t.Fatalf("ID %q became %q, want one replacement of its own", tc.id, got)
+			}
+		})
+	}
+}
+
 // TestWriteStoreFailureCutsLongCause keeps one failure from writing an
 // unbounded log line.
 func TestWriteStoreFailureCutsLongCause(t *testing.T) {

@@ -11,7 +11,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/go-chi/chi/v5/middleware"
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/gitx"
@@ -284,7 +283,7 @@ func (s *Server) putWorkspaceConfigLocked(w http.ResponseWriter, r *http.Request
 			writeTaskCreateError(w, r, err)
 			return
 		}
-		log.Printf("httpapi: repository install task not filed: request_id=%q error=%q", middleware.GetReqID(r.Context()), redactedErrorLogText(err))
+		log.Printf("httpapi: repository install task not filed: request_id=%q error=%q", loggedRequestID(r), redactedErrorLogText(err))
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "repository_install_pending", "message": repositoryInstallPendingMessage, "version": receipt.Version})
 		return
 	}

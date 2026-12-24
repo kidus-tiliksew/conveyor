@@ -14,8 +14,6 @@ import (
 	"unicode/utf16"
 	"unicode/utf8"
 
-	"github.com/go-chi/chi/v5/middleware"
-
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
 
@@ -91,7 +89,7 @@ func (s *Server) requireFeedbackKeyFor(limiterFor func() *feedbackLimiter, keyFa
 // writeFeedbackKeyFailure answers a key check that failed for a reason other
 // than the key: it logs the cause, redacted, and answers a generic 500.
 func writeFeedbackKeyFailure(w http.ResponseWriter, r *http.Request, err error) {
-	log.Printf("httpapi: environment key verification failed: request_id=%q error=%q", middleware.GetReqID(r.Context()), redactedErrorLogText(err))
+	log.Printf("httpapi: environment key verification failed: request_id=%q error=%q", loggedRequestID(r), redactedErrorLogText(err))
 	http.Error(w, "credential verification failed", http.StatusInternalServerError)
 }
 

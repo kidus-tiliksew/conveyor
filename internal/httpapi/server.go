@@ -824,7 +824,7 @@ func (s *Server) refuseRedispatchAtPlanRevisionGate(w http.ResponseWriter, r *ht
 	_, pending, err := dispatch.PendingPlanRevisionGate(r.Context(), s.Store, id)
 	switch {
 	case errors.Is(err, store.ErrPlanRevisionGateUnreadable):
-		log.Printf("httpapi: redispatch refused at unreadable plan-revision gate: request_id=%q method=%s path=%q error=%q", middleware.GetReqID(r.Context()), r.Method, r.URL.Path, redactedErrorLogText(err))
+		log.Printf("httpapi: redispatch refused at unreadable plan-revision gate: request_id=%q method=%s path=%q error=%q", loggedRequestID(r), r.Method, loggedPath(r), redactedErrorLogText(err))
 		writeActionRefusal(w, http.StatusConflict, core.TaskPlanRevisionRefusal(errors.New(core.TaskRedispatchPlanRevisionUnreadableRefusal), id, true))
 	case err != nil:
 		writeClassifiedStoreError(w, r, err, refuseSentinel(store.ErrNotFound, http.StatusNotFound, "task not found"))
@@ -1033,7 +1033,7 @@ func (s *Server) requireSelfServiceCredential(next http.Handler) http.Handler {
 // logCredentialVerificationFailure is the log line of a verification failure
 // that is not a refused credential.
 func logCredentialVerificationFailure(r *http.Request, err error) {
-	log.Printf("httpapi: credential verification failed: request_id=%q method=%s path=%q error=%q", middleware.GetReqID(r.Context()), r.Method, r.URL.Path, redactedErrorLogText(err))
+	log.Printf("httpapi: credential verification failed: request_id=%q method=%s path=%q error=%q", loggedRequestID(r), r.Method, loggedPath(r), redactedErrorLogText(err))
 }
 
 // selfServiceCredential is requireSelfServiceCredential with the log line of
@@ -3255,7 +3255,7 @@ func (s *Server) getTaskActivity(w http.ResponseWriter, r *http.Request) {
 		case readinessErr != nil:
 			// A failed gate peek omits merge_readiness; the projection then
 			// offers no merge choice (component-http-api).
-			log.Printf("httpapi: task detail merge readiness: request_id=%q task=%s error=%q", middleware.GetReqID(r.Context()), id, redactedErrorLogText(readinessErr))
+			log.Printf("httpapi: task detail merge readiness: request_id=%q task=%s error=%q", loggedRequestID(r), id, redactedErrorLogText(readinessErr))
 		default:
 			mergeReadiness = &readiness
 			// A hook call that finished after the task read may have written
