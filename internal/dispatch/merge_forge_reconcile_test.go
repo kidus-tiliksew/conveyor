@@ -1469,8 +1469,11 @@ func TestBackgroundPairLaterConflict(t *testing.T) {
 			f.answer(task.ID, "UNKNOWN", backgroundPairHead)
 			before = f.record(t, task.ID)
 			f.sweep(t, 0)
+			// GitHub gets two more asks while it still works on the answer.
+			again := "read acme/app " + task.ID
+			requireBackgroundPairSteps(t, f.take(), append(backgroundPairReadSteps(task.ID), again, again)...)
+			f.requireUnchanged(t, before, task.ID)
 			f.answer(task.ID, "CONFLICTING", backgroundPairHead)
-			f.take()
 			f.sweep(t, 0)
 			// The budget is still spent: the read happens and creates nothing.
 			requireBackgroundPairSteps(t, f.take(), backgroundPairReadSteps(task.ID)...)
@@ -1478,7 +1481,9 @@ func TestBackgroundPairLaterConflict(t *testing.T) {
 
 			f.answer(task.ID, "MERGEABLE", tc.resolved)
 			f.sweep(t, 0)
-			requireBackgroundPairSteps(t, f.take(), append(backgroundPairReadSteps(task.ID), "merge.conflict_cleared "+task.ID)...)
+			if steps, want := f.take(), append(backgroundPairReadSteps(task.ID), "merge.conflict_cleared "+task.ID); !slices.Equal(steps, want) {
+				t.Errorf("steps=%v, want %v", steps, want)
+			}
 			f.answer(task.ID, "CONFLICTING", backgroundPairHead)
 			f.sweep(t, 1)
 			requireBackgroundPairSteps(t, f.take(), backgroundPairFixSteps(task.ID)...)
