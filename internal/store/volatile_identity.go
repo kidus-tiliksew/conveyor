@@ -663,6 +663,9 @@ func (m *volatileMemory) IssueInvitationSignInLink(ctx context.Context, workspac
 // IssueMemberRecoveryLink implements InvitationSessionStore. The store lock
 // covers the check, the rotation and both events.
 func (m *volatileMemory) IssueMemberRecoveryLink(ctx context.Context, workspaceID, userID string) (core.IssuedSignInLink, error) {
+	if _, err := RequireActor(ctx); err != nil {
+		return core.IssuedSignInLink{}, err
+	}
 	sentBy, err := RecoveryLinkSender(ctx, workspaceID)
 	if err != nil {
 		return core.IssuedSignInLink{}, err

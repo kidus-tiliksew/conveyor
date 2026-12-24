@@ -3479,13 +3479,22 @@ func memberLinkArchived(t *testing.T, c *memberLinkCase) {
 // memberLinkReplace proves that only the newest link works.
 func memberLinkReplace(t *testing.T, c *memberLinkCase) {
 	member := c.member(t, "link-replace@example.test", c.x.Workspace, core.WorkspaceRoleViewer)
-	first, row := c.send(t, c.x.Workspace, c.owner, member)
-	second, newest := c.send(t, c.x.Workspace, c.owner, member)
-	if first.Value == second.Value || row.ID == newest.ID {
+	issue := func() core.IssuedSignInLink {
+		t.Helper()
+		link, err := c.st.IssueMemberRecoveryLink(c.in(c.x.Workspace, c.owner), c.x.Workspace, member.ID)
+		requireOK(t, err)
+		return link
+	}
+	first, second := issue(), issue()
+	if first.Value == second.Value {
 		t.Fatal("the second link repeats the first")
 	}
-	c.links.refused(t, member.Email, first, row)
-	c.links.redeemed(t, member.Email, second, newest, map[string]core.WorkspaceRole{c.x.Workspace: core.WorkspaceRoleViewer})
+	before := c.links.state(t, member.Email)
+	if _, _, err := c.st.RedeemSignInLink(c.x.Context, first.Value); !errors.Is(err, core.ErrInvalidCredential) {
+		t.Fatalf("the first link still redeems after the second was issued: error=%v", err)
+	}
+	requireSameState(t, "a replaced link", before, c.links.state(t, member.Email))
+	c.links.redeemed(t, member.Email, second, c.links.issued(t, member.Email, second), map[string]core.WorkspaceRole{c.x.Workspace: core.WorkspaceRoleViewer})
 }
 
 // memberLinkAuditFault proves that the link is stored before its event is
