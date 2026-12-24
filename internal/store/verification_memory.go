@@ -573,6 +573,9 @@ func (m *volatileMemory) RunVerificationDelivery(ctx context.Context, a queue.Ve
 	if !a.ValidWorkspace(ws) {
 		return ErrVerificationAccess
 	}
+	if _, err := RequireActor(ctx); err != nil {
+		return err
+	}
 	m.mu.Lock()
 	seen, ok := m.latestDeliveryLocked(ws, a)
 	m.mu.Unlock()
@@ -593,11 +596,6 @@ func (m *volatileMemory) RunVerificationDelivery(ctx context.Context, a queue.Ve
 		if command == "check" {
 			return nil
 		}
-		if VerificationDeliverySaveRecords(command) {
-			if _, err := RequireActor(ctx); err != nil {
-				return err
-			}
-		}
 		updated, event, err := SaveVerificationDelivery(seen, command, next, m.deliveryRuleLocked(ws, seen.TaskID), VerificationDeliveryNow(ctx))
 		if err != nil {
 			return err
@@ -611,6 +609,9 @@ func (m *volatileMemory) RunVerificationDelivery(ctx context.Context, a queue.Ve
 	})
 }
 func (m *volatileMemory) ReconcileVerificationDeliveries(ctx context.Context) error {
+	if _, err := RequireActor(ctx); err != nil {
+		return err
+	}
 	ws, ok := WorkspaceFromContext(ctx)
 	if !ok {
 		return ErrVerificationAccess

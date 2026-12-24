@@ -270,6 +270,9 @@ func PersonVerificationDeliveryRetry(d core.VerificationDelivery, requestID stri
 // roll back, so every stream and every write is checked before the first job is
 // added, and only a holder of this mutex starts a delivery job.
 func (m *volatileMemory) RetryVerificationDeliveriesCommand(ctx context.Context, lease taskops.TaskLease, taskID, requestID string) ([]string, error) {
+	if _, err := RequireActor(ctx); err != nil {
+		return nil, err
+	}
 	if err := ValidateVerificationDeliveryRetry(ctx, lease, taskID, requestID); err != nil {
 		return nil, err
 	}
