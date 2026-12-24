@@ -823,24 +823,32 @@ test('Expanded columns follow workspace changes', async ({ browser, baseURL }) =
     await close()
   })
 
-  await test.step('a change that arrives during a read gets a read of its own', async () => {
-    const { page, changes, board, server, close } = await openLanes({ spec: column('P', 3) })
+  await test.step('a change that arrives during the first load gets a read of its own', async () => {
+    const { context, page, changes, board } = await openBoard(browser, baseURL, {})
+    const { server } = board
+    server.rows.demo = { spec: column('P', 3) }
     const hold = gate()
     server.answer = async (_, route) => {
-      if (server.reads.length !== 2) return false
-      // This answer was made before the change below.
+      if (server.reads.length !== 1) return false
       await hold.opened
+      // This answer was made before the change below.
       await fulfillBoardLanes(route, { spec: column('P', 3) })
       return true
     }
-    await changes.activity('P001')
-    await expect.poll(() => server.reads.length).toBe(2)
+    await page.goto('/w/demo')
+    await expect.poll(() => server.reads.length).toBe(1)
+    const attention = () => server.sent.filter((entry) => entry.path === '/v1/pending-proposals').length
+    const before = attention()
     server.rows.demo = { spec: column('P', 4) }
-    await changes.activity('P004')
+    await changes.ready()
+    // The same refresh reads the attention count, so the refresh has begun.
+    await expect.poll(attention).toBeGreaterThan(before)
+    expect(server.reads).toHaveLength(1)
     hold.open()
     await cardShown(page, 'Task P004')
-    await settledAt(page, board, 3)
-    await close()
+    await settledAt(page, board, 2)
+    expect(server.peak).toBe(1)
+    await context.close()
   })
 
   await test.step('failures keep the cards and end with the next good read', async () => {
