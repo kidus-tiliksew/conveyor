@@ -918,6 +918,9 @@ func runNextActionBatchReads(t *testing.T, x Fixture, ctx context.Context, newTa
 		if (singleErr == nil) != (batchErr == nil) || errors.Is(singleErr, store.ErrVerificationAccess) != errors.Is(batchErr, store.ErrVerificationAccess) {
 			t.Fatalf("another task's order batch err=%v single err=%v", batchErr, singleErr)
 		}
+		if batchErr != nil && crossedBatch != nil {
+			t.Fatalf("a refused batch returned a non-nil map of %d orders with error %v, want nil", len(crossedBatch), batchErr)
+		}
 		if singleErr == nil && (crossedBatch[crossed.OrderID].Order.ID != single.Order.ID || !reflect.DeepEqual(crossedBatch[crossed.OrderID].Rows, single.Rows)) {
 			t.Fatalf("another task's order batch=%+v single=%+v", crossedBatch[crossed.OrderID], single)
 		}

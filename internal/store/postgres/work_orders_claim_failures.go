@@ -57,6 +57,7 @@ func (s *Store) ListWorkOrderClaimFailures(ctx context.Context, workOrderIDs []s
 	if err != nil {
 		return nil, err
 	}
+	rows = pgBatchFailureRows(ctx, "ListWorkOrderClaimFailures", "failures", rows)
 	defer rows.Close()
 	for rows.Next() {
 		var record core.WorkOrderClaimFailure
@@ -66,5 +67,8 @@ func (s *Store) ListWorkOrderClaimFailures(ctx context.Context, workOrderIDs []s
 		record.FirstFailedAt, record.LastFailedAt = record.FirstFailedAt.UTC(), record.LastFailedAt.UTC()
 		out = append(out, record)
 	}
-	return out, rows.Err()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
