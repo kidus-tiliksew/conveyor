@@ -7,6 +7,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/spf13/cobra"
 )
 
@@ -290,8 +292,8 @@ func (c *client) archivedWorkspaces() ([]archivedWorkspaceRow, error) {
 		if err != nil {
 			return nil, err
 		}
-		total, totalErr := strconv.Atoi(header.Get("X-Conveyor-Total"))
-		if totalErr != nil || total < 0 || header.Get("X-Conveyor-Limit") != strconv.Itoa(workspaceListLimit) || header.Get("X-Conveyor-Offset") != strconv.Itoa(offset) {
+		total, totalErr := strconv.Atoi(onlyHeader(header, "X-Conveyor-Total"))
+		if totalErr != nil || total < 0 || onlyHeader(header, "X-Conveyor-Limit") != strconv.Itoa(workspaceListLimit) || onlyHeader(header, "X-Conveyor-Offset") != strconv.Itoa(offset) {
 			return nil, incomplete
 		}
 		if offset == 0 {
@@ -317,6 +319,16 @@ func (c *client) archivedWorkspaces() ([]archivedWorkspaceRow, error) {
 	}
 }
 
+// onlyHeader returns the value of a header that the answer holds exactly once.
+// Any other count reads as no value, because two values can disagree.
+func onlyHeader(header http.Header, name string) string {
+	values := header.Values(name)
+	if len(values) != 1 {
+		return ""
+	}
+	return values[0]
+}
+
 // workspaceReply sends one request and returns the whole body of a 200 answer.
 // failed is the text for an answer that neither confirms nor refuses the
 // request: a lost connection, a server error, or a body that breaks off.
@@ -327,7 +339,7 @@ func (c *client) workspaceReply(method, path string, payload []byte, failed stri
 	if c.token == "" {
 		return nil, nil, errors.New(workspaceSignInText)
 	}
-	resp, err := c.send(method, path, payload, nil)
+	resp, err := c.sendWithoutRedirect(method, path, payload)
 	if err != nil {
 		return nil, nil, c.workspaceRequestError(err, failed)
 	}
@@ -337,6 +349,41 @@ func (c *client) workspaceReply(method, path string, payload []byte, failed stri
 		return nil, nil, errors.New(failed)
 	}
 	return body, resp.Header, nil
+}
+
+// sendWithoutRedirect sends the same request as send, but only to the address
+// that the person selected. A redirect can name another workspace, and the
+// client would repeat an archive or a restore there before the command sees
+// any answer. The redirect itself comes back as a failed request.
+func (c *client) sendWithoutRedirect(method, path string, payload []byte) (*http.Response, error) {
+	req, err := http.NewRequest(method, c.base+path, bytes.NewReader(payload))
+	if err != nil {
+		return nil, err
+	}
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	req.Header.Set("Authorization", "Bearer "+c.token)
+	if c.workspace != "" {
+		req.Header.Set("X-Workspace-ID", c.workspace)
+	}
+	// A copy, so every other command keeps its own redirect rule.
+	direct := *http.DefaultClient
+	direct.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := direct.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 300 {
+		return resp, nil
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	refused := &apiStatusError{Status: resp.StatusCode, Body: body}
+	if refusal, ok := core.ParseRefusalBody(body); ok {
+		refused.Code, refused.message = refusal.Error, refusal.CommandText()
+	}
+	return nil, refused
 }
 
 // workspaceRequestError turns a failed request into one line with a next step.

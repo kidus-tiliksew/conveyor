@@ -1004,6 +1004,54 @@ func TestWorkspacePageError(t *testing.T) {
 	check("later refusal", hiddenWorkspaceText, firstPage, secondPage)
 }
 
+func TestWorkspacePageHeaders(t *testing.T) {
+	f := newWorkspaceFixture(t)
+	const secondPage = "GET /v1/archived-workspaces?limit=100&offset=2"
+	row := func(id string) string {
+		return `{"id":"` + id + `","name":"N","archived_at":"2026-12-24T09:30:00Z","archived_by":"usr-owner","archived_by_name":""}`
+	}
+	// Each page is right by itself. The extra pair adds a second header line.
+	page := func(total, offset, body string, extra ...string) func(http.ResponseWriter) {
+		return func(w http.ResponseWriter) {
+			w.Header().Add("X-Conveyor-Total", total)
+			w.Header().Add("X-Conveyor-Limit", "100")
+			w.Header().Add("X-Conveyor-Offset", offset)
+			if len(extra) == 2 {
+				w.Header().Add(extra[0], extra[1])
+			}
+			_, _ = io.WriteString(w, body)
+		}
+	}
+	list := func() (string, error) { return f.run("workspace", "archived") }
+	check := func(name string, steps ...string) {
+		t.Helper()
+		if output, err := list(); err == nil {
+			t.Fatalf("%s: a doubled page header passes: %q", name, output)
+		}
+		if output := f.refused(name, badListText, steps, list); output != "" {
+			t.Fatalf("%s: partial list %q", name, output)
+		}
+	}
+	two, one := "["+row("a")+","+row("b")+"]", "["+row("c")+"]"
+	f.answers[firstPage], f.answers[secondPage] = page("3", "0", two), page("3", "2", one)
+	if output, err := list(); err != nil || strings.Count(output, "\n") != 4 {
+		t.Fatalf("control pages: error = %v, output = %q", err, output)
+	}
+	for _, tc := range []struct{ header, same, first, later string }{
+		{"X-Conveyor-Total", "3", "4", "4"}, {"X-Conveyor-Limit", "100", "2", "2"}, {"X-Conveyor-Offset", "2", "1", "0"},
+	} {
+		// The first value alone would make a whole list on one page.
+		f.answers[firstPage] = page("2", "0", two, tc.header, tc.first)
+		check("first page, other "+tc.header, firstPage)
+		f.answers[firstPage] = page("3", "0", two)
+		f.answers[secondPage] = page("3", "2", one, tc.header, tc.later)
+		check("later page, other "+tc.header, firstPage, secondPage)
+		// Two equal lines are still not one value.
+		f.answers[secondPage] = page("3", "2", one, tc.header, tc.same)
+		check("later page, equal "+tc.header, firstPage, secondPage)
+	}
+}
+
 func TestWorkspaceRows(t *testing.T) {
 	f := newWorkspaceFixture(t)
 	add := func(id, name, at, by, byName string) {
@@ -1267,6 +1315,139 @@ func TestWorkspaceReceipt(t *testing.T) {
 		"cut JSON":       answerWith(200, `{"id":"alpha","archived":false`),
 		"cut connection": brokenAnswer(`{"id":"alpha","archived":false}`),
 	}, []string{alphaRestore}, restore)
+}
+
+// workspaceRoutes are the five requests of these commands, each with the
+// command that sends it, the steps up to it and the text of an unusable answer.
+func (f *workspaceFixture) workspaceRoutes() []workspaceTestRoute {
+	archive := func() (string, error) { return f.archive("alpha", "Alpha  Ops\n") }
+	return []workspaceTestRoute{
+		{alphaPreview, "", "alpha", archiveSteps[:1], badPreviewText, archive},
+		{alphaRecord, "", "alpha", archiveSteps[:2], badPreviewText, archive},
+		{alphaArchive, `{"name":"Alpha  Ops"}`, "alpha", archiveSteps[:7], uncertainText, archive},
+		{firstPage, "", "", []string{firstPage}, badListText, func() (string, error) { return f.run("workspace", "archived") }},
+		{alphaRestore, "", "", []string{alphaRestore}, uncertainText, func() (string, error) { return f.run("workspace", "restore", "alpha") }},
+	}
+}
+
+type workspaceTestRoute struct {
+	label, body, workspace string
+	steps                  []string
+	text                   string
+	run                    func() (string, error)
+}
+
+func (r workspaceTestRoute) parts() (method, path string, payload []byte) {
+	method, path, _ = strings.Cut(r.label, " ")
+	if r.body != "" {
+		payload = []byte(r.body)
+	}
+	return method, path, payload
+}
+
+func TestWorkspaceRedirect(t *testing.T) {
+	f := newWorkspaceFixture(t)
+	f.restores("alpha", "Alpha  Ops")
+	second := newWorkspaceServer(t)
+	// prepare makes each route succeed on the second server: its alpha is
+	// archived for the list and the restore, and live for the other three.
+	prepare := func(route workspaceTestRoute) {
+		second.reset()
+		if route.workspace == "" {
+			item := second.find("alpha")
+			item.Archived, item.ArchivedAt, item.ArchivedBy, item.ArchivedByName = true, workspaceTestTime, "usr-owner", "Owner"
+		}
+	}
+	for _, route := range f.workspaceRoutes() {
+		method, path, payload := route.parts()
+		for _, status := range []int{301, 302, 303, 307, 308} {
+			name := fmt.Sprintf("%d on %s", status, route.label)
+			f.reset()
+			f.answers[route.label] = func(w http.ResponseWriter) {
+				w.Header().Set("Location", second.URL+path)
+				w.WriteHeader(status)
+			}
+			// The second server records a direct request and serves it.
+			prepare(route)
+			direct := newClient().inWorkspace(route.workspace)
+			direct.base = second.URL
+			if _, _, err := direct.workspaceReply(method, path, payload, "failed"); err != nil || len(second.requests) != 1 || second.requests[0].Label != route.label {
+				t.Fatalf("%s: direct request: error = %v, requests = %+v", name, err, second.requests)
+			}
+			// The Location is good: the shared client follows it to there.
+			if status >= 307 {
+				prepare(route)
+				resp, err := newClient().inWorkspace(route.workspace).send(method, path, payload, nil)
+				if err != nil || resp.StatusCode != http.StatusOK || len(second.requests) != 1 || second.requests[0].Body != route.body {
+					t.Fatalf("%s: followed request: error = %v, requests = %+v", name, err, second.requests)
+				}
+				resp.Body.Close()
+			}
+			prepare(route)
+			before := second.state()
+			output, err := route.run()
+			if len(second.requests) != 0 {
+				t.Fatalf("%s: a second request left: %+v, output = %q, error = %v", name, second.requests, output, err)
+			}
+			f.refused(name, route.text, route.steps, route.run)
+			if len(second.requests) != 0 || second.state() != before {
+				t.Fatalf("%s: requests = %+v, state = %s", name, second.requests, second.state())
+			}
+		}
+	}
+	// The same server can also name another workspace of the same person.
+	for _, status := range []int{307, 308} {
+		f.reset()
+		for _, id := range []string{"alpha", "beta"} {
+			item := f.find(id)
+			item.Archived, item.ArchivedAt, item.ArchivedBy, item.ArchivedByName = true, workspaceTestTime, "usr-owner", "Owner"
+		}
+		f.answers[alphaRestore] = func(w http.ResponseWriter) {
+			w.Header().Set("Location", "/v1/archived-workspaces/beta/restore")
+			w.WriteHeader(status)
+		}
+		f.refused("restore of another workspace", uncertainText, []string{alphaRestore}, func() (string, error) { return f.run("workspace", "restore", "alpha") })
+		if !f.find("beta").Archived {
+			t.Fatal("the redirect restored beta")
+		}
+		if _, err := f.run("workspace", "restore", "beta"); err != nil || f.find("beta").Archived {
+			t.Fatalf("direct restore of beta: error = %v", err)
+		}
+	}
+}
+
+// Apart from redirects, these commands send exactly what the shared client
+// sends, down to the headers that Go adds.
+func TestWorkspaceRequestMatchesClient(t *testing.T) {
+	f := newWorkspaceFixture(t)
+	var seen []string
+	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		headers, _ := json.Marshal(r.Header) // sorted by name
+		seen = append(seen, fmt.Sprintf("%s %s %s host=%s length=%d encoding=%v headers=%s body=%q", r.Method, r.RequestURI, r.Proto, r.Host, r.ContentLength, r.TransferEncoding, headers, body))
+	}))
+	defer server.Close()
+	f.saveLogin(server.URL, "owner-token", "beta")
+	t.Setenv("CONVEYOR_ADDR", server.URL)
+	for _, route := range f.workspaceRoutes() {
+		method, path, payload := route.parts()
+		c := newClient().inWorkspace(route.workspace)
+		seen = nil
+		if _, _, err := c.workspaceReply(method, path, payload, "failed"); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := c.send(method, path, payload, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if len(seen) != 2 || seen[0] != seen[1] {
+			t.Fatalf("%s: requests differ:\n%s", route.label, strings.Join(seen, "\n"))
+		}
+		if !strings.HasPrefix(seen[0], route.label+" HTTP/1.1 ") || !strings.Contains(seen[0], `"Authorization":["Bearer owner-token"]`) || strings.Contains(seen[0], `"X-Workspace-Id":["alpha"]`) != (route.workspace == "alpha") {
+			t.Fatalf("%s: request = %s", route.label, seen[0])
+		}
+	}
 }
 
 func TestWorkspaceRefusal(t *testing.T) {
