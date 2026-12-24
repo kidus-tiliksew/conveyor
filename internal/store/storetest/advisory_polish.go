@@ -847,6 +847,44 @@ func runFailedPolish(t *testing.T, x Fixture) {
 		again.requireImplement()
 	})
 
+	// The failure admits a review and never an approval, whatever the verify
+	// stage setting is, and it never sends the task back to verification.
+	t.Run("Guard", func(t *testing.T) {
+		accept := func(taskID string) error {
+			_, err := taskops.New(st).Perform(ctx, taskID, taskops.Command{Kind: core.TaskReviewAccept})
+			return err
+		}
+		passed := sealedVerifyFixture(t, x)
+		_, err := taskops.New(st).Perform(ctx, passed.access.TaskID, taskops.Command{Kind: core.TaskDispatchStart})
+		requireOK(t, err)
+		requireOK(t, accept(passed.access.TaskID))
+		off := false
+		for _, verify := range []bool{true, false} {
+			r := newPolishRun(t, x, polishRunOptions{})
+			r.fail(polishFailureText)
+			seat := r.openRound(2, 1)[0]
+			if !verify {
+				_, err := taskops.ExecuteSetupChange(ctx, st, r.taskID, func(lease taskops.TaskLease) (store.SetupChangeResult, error) {
+					return st.ChangeTaskPolicyCommand(ctx, lease, store.SetupChangeRequest{TaskID: r.taskID, RequestID: core.NewTaskID(), Reason: "change verification", Policy: &store.TaskPolicyChange{VerifyStage: &off}})
+				})
+				requireOK(t, err)
+			}
+			r.claimSeat(seat.ID)
+			before := r.record()
+			if err := accept(r.taskID); err == nil || !strings.Contains(err.Error(), "verification is required before approval or merge") {
+				t.Fatalf("verify stage %t: approval of the failed commit: %v", verify, err)
+			}
+			if after := r.record(); after != before {
+				t.Fatalf("a refused approval wrote state:\nbefore=%s\nafter=%s", before, after)
+			}
+			_, err := taskops.New(st).Perform(ctx, r.taskID, taskops.Command{Kind: core.TaskStageAdvance, NextStage: core.StageReview, ProjectStages: true})
+			requireOK(t, err)
+			if task := r.task(); task.NextStage != core.StageReview {
+				t.Fatalf("verify stage %t: the failed commit left review for %s", verify, task.NextStage)
+			}
+		}
+	})
+
 	t.Run("Pins", func(t *testing.T) {
 		r := newPolishRun(t, x, polishRunOptions{})
 		source := r.fail(polishFailureText)
@@ -919,6 +957,34 @@ func runFailedPolish(t *testing.T, x Fixture) {
 		refused(r, "the success of the earlier commit", r.verdict(seat, "approve", r.approved))
 		refused(r, "another task's failed polish", r.verdict(seat, "changes_requested", foreign.verify.contextID))
 		refused(r, "an unknown context", r.verdict(seat, "changes_requested", "unknown-context"))
+		// The stored records admit the citation. Each change of one record
+		// leaves an otherwise matching citation without its polish failure.
+		state, err := st.(store.VerificationReviewReader).ReadVerificationReview(ctx, r.taskID, seat.ID)
+		requireOK(t, err)
+		cite := func(edit func(task *core.Task, seat, source *core.WorkOrder)) error {
+			changed, task := state, r.task()
+			changed.VerifyOrders = slices.Clone(state.VerifyOrders)
+			if edit != nil {
+				for i := range changed.VerifyOrders {
+					edit(&task, &changed.Order, &changed.VerifyOrders[i])
+				}
+			}
+			decision := r.verdict(seat, "changes_requested", r.verify.contextID)
+			return store.ValidateSealedVerificationReview(task, &decision, changed)
+		}
+		requireOK(t, cite(nil))
+		for label, edit := range map[string]func(task *core.Task, seat, source *core.WorkOrder){
+			"a failure that was no polish pass": func(_ *core.Task, _, source *core.WorkOrder) { source.PolishFailureReviewEnabled = false },
+			"another failed context":            func(_ *core.Task, _, source *core.WorkOrder) { source.FailedPolishContextID = "other" },
+			"another failure text":              func(_ *core.Task, _, source *core.WorkOrder) { source.FailedPolishFeedback = "other" },
+			"another verified commit":           func(_ *core.Task, _, source *core.WorkOrder) { source.HeadSHA = r.approvedHead },
+			"a seat that names no failure":      func(_ *core.Task, seat, _ *core.WorkOrder) { seat.FailedPolishContextID = "" },
+			"a task with no failed polish pass": func(task *core.Task, _, _ *core.WorkOrder) { task.PolishFallbackDelta = false },
+		} {
+			if err := cite(edit); !errors.Is(err, store.ErrVerificationState) {
+				t.Fatalf("%s: err=%v, want the refusal of a context that is not current", label, err)
+			}
+		}
 		requireOK(t, r.decide(r.verdict(seat, "approve", r.verify.contextID)))
 		r.requireRejected(store.FailedPolishReasonCode, "")
 

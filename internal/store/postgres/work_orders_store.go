@@ -282,14 +282,14 @@ func writeOrderUsageTelemetryTx(ctx context.Context, tx pgx.Tx, order core.WorkO
 }
 
 // writeFailedPolishTx stores the failed polish values of an order this
-// transaction inserted. Every other order keeps NULL in the three columns, so
-// its insert does not name them.
+// transaction wrote, with the context the order cites. Every other order keeps
+// NULL in the three columns, so its insert does not name them.
 func writeFailedPolishTx(ctx context.Context, tx pgx.Tx, workspaceID string, order core.WorkOrder) error {
 	if !order.PolishFailureReviewEnabled && order.FailedPolishContextID == "" {
 		return nil
 	}
-	_, err := tx.Exec(ctx, `UPDATE work_orders SET polish_failure_review_enabled=NULLIF($3::boolean,false), failed_polish_context_id=NULLIF($4,''), failed_polish_feedback=NULLIF($5,'') WHERE workspace_id=$1 AND id=$2`,
-		workspaceID, order.ID, order.PolishFailureReviewEnabled, order.FailedPolishContextID, order.FailedPolishFeedback)
+	_, err := tx.Exec(ctx, `UPDATE work_orders SET polish_failure_review_enabled=NULLIF($3::boolean,false), failed_polish_context_id=NULLIF($4,''), failed_polish_feedback=NULLIF($5,''), verification_context_id=$6 WHERE workspace_id=$1 AND id=$2`,
+		workspaceID, order.ID, order.PolishFailureReviewEnabled, order.FailedPolishContextID, order.FailedPolishFeedback, order.VerificationContextID)
 	return err
 }
 
