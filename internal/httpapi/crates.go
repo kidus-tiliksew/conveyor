@@ -612,7 +612,7 @@ func crateStringListField(fields map[string]json.RawMessage, name string) ([]str
 // base map (for member retargeting and join). With no configuration provider,
 // base refusal still checks "main" and each name in s.Repos maps to "main",
 // matching the intake default at task_intake.go:184. A config read failure is
-// returned so the caller can refuse with 503 before any write (req-crates
+// returned so the caller can answer it before any write (req-crates
 // AC-7.2; component-crates invariant 40; DEC-155(7)).
 func (s *Server) crateBranchBases(ctx context.Context) ([]string, map[string]string, error) {
 	if s.ConfigProvider == nil {
