@@ -26,7 +26,8 @@ type ForgeFailure struct {
 	AutomaticRetryExhausted bool      `json:"automatic_retry_exhausted"`
 	// VerificationDelivery is set when the failure is a verification summary
 	// that Conveyor stopped retrying. Category is then its error class and
-	// Detail the class's fixed text.
+	// Detail the class's fixed text, or the text that names the workspace and
+	// the repository when the GitHub App had no access.
 	VerificationDelivery *StoppedVerificationDelivery `json:"verification_delivery,omitempty"`
 }
 
@@ -172,6 +173,9 @@ func LatestForgeFailure(events []core.Event) *ForgeFailure {
 				PRKey           string `json:"pr_key"`
 				Generation      int    `json:"generation"`
 				ErrorClass      string `json:"error_class"`
+				AppPermission   bool   `json:"app_permission"`
+				WorkspaceID     string `json:"workspace_id"`
+				Repository      string `json:"repository"`
 				AutomaticRounds int    `json:"automatic_rounds"`
 				NextAttemptAt   string `json:"next_attempt_at"`
 			}
@@ -181,7 +185,7 @@ func LatestForgeFailure(events []core.Event) *ForgeFailure {
 			generations[delivery.PRKey] = delivery.Generation
 			delete(stops, delivery.PRKey)
 			if event.Kind == VerificationDeliveryFailedEvent && delivery.NextAttemptAt == "" {
-				message, _ := verificationDeliveryErrorMessage(delivery.ErrorClass)
+				message := verificationDeliveryFailureMessage(delivery.ErrorClass, delivery.AppPermission, delivery.WorkspaceID, delivery.Repository)
 				stops[delivery.PRKey] = &ForgeFailure{Category: delivery.ErrorClass, Detail: message, Surface: "Verification summary", At: event.At, AutomaticRetryExhausted: delivery.AutomaticRounds > 0,
 					VerificationDelivery: &StoppedVerificationDelivery{PRKey: delivery.PRKey, Generation: delivery.Generation, AutomaticRounds: delivery.AutomaticRounds}}
 			}

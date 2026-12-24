@@ -272,24 +272,15 @@ func (d *Dispatcher) workspaceForgeContext(ctx context.Context, repositories ...
 }
 
 func (d *Dispatcher) workspaceCredential(ctx context.Context, repositories ...string) (string, error) {
-	workspaceID, ok := store.WorkspaceFromContext(ctx)
-	if !ok || strings.TrimSpace(workspaceID) == "" {
-		return "", github.AppPermission(workspaceID)
+	workspaceID, _ := store.WorkspaceFromContext(ctx)
+	return d.appClient().RepositoryToken(ctx, d.WorkspaceGitHubApps, workspaceID, repositories...)
+}
+
+func (d *Dispatcher) appClient() *github.AppClient {
+	if d.GitHubApps != nil {
+		return d.GitHubApps
 	}
-	client := d.GitHubApps
-	if client == nil {
-		client = github.DefaultAppClient
-	}
-	token, err := client.WorkspaceToken(ctx, d.WorkspaceGitHubApps, workspaceID)
-	if err != nil {
-		return "", err
-	}
-	for _, repo := range repositories {
-		if err := client.RequireRepository(ctx, workspaceID, token, repo); err != nil {
-			return "", err
-		}
-	}
-	return token, nil
+	return github.DefaultAppClient
 }
 
 type queuedTask struct{ Workspace, TaskID string }
@@ -2685,20 +2676,55 @@ func (d *Dispatcher) pendingSpecGate(
 
 // pollOnce reads every repository's ready-labeled issues once. The
 // dispatcher keeps no timer: conveyord's startIssueIntakePoll drives it
-// through PollOnce only when timed issue intake is enabled
-// (component-runtime, Timed issue intake; req-quiet-idle-runtime AC-3.7).
+// through PollOnce only when timed issue intake is enabled.
 func (d *Dispatcher) pollOnce(ctx context.Context) {
-	forgeCtx, forgeErr := d.workspaceForgeContext(ctx)
-	if forgeErr != nil {
-		log.Printf("GitHub intake: %v", forgeErr)
-		return
-	}
+	d.pollReadyIssues(ctx, func(err error) { log.Printf("GitHub intake: %v", err) })
+}
+
+// pollReadyIssues is one intake pass. It hands denied each failure of the
+// workspace's GitHub access as the typed error, before anything turns it into
+// text. One token and one repository list serve the whole pass, so a failure of
+// either concerns every repository: a permission failure is reported once for
+// each of them, and any other failure once. A repository outside the
+// installation is reported and skipped, and the others are still read.
+func (d *Dispatcher) pollReadyIssues(ctx context.Context, denied func(error)) {
 	cfg, err := d.currentConfig(ctx)
 	if err != nil {
 		return
 	}
+	var repos []config.Repo
 	for _, repo := range cfg.Repos {
-		if repo.GitHub == "" {
+		if strings.TrimSpace(repo.GitHub) != "" {
+			repos = append(repos, repo)
+		}
+	}
+	if len(repos) == 0 {
+		return
+	}
+	workspaceID, _ := store.WorkspaceFromContext(ctx)
+	failed := func(err error) {
+		if github.ErrorCategory(err) != github.ForgePermission {
+			denied(err)
+			return
+		}
+		for _, repo := range repos {
+			denied(github.AppRepositoryPermission(workspaceID, repo.GitHub))
+		}
+	}
+	token, err := d.workspaceCredential(ctx)
+	if err != nil {
+		failed(err)
+		return
+	}
+	forgeCtx := github.WithCredential(ctx, token, github.AppIdentity(workspaceID))
+	coverageCtx, listed := github.WithRepositorySnapshot(ctx)
+	for _, repo := range repos {
+		if err := d.appClient().RequireRepository(coverageCtx, workspaceID, token, repo.GitHub); err != nil {
+			if !listed() {
+				failed(err)
+				return
+			}
+			denied(err)
 			continue
 		}
 		issues, err := github.ListReadyIssues(forgeCtx, repo.GitHub)

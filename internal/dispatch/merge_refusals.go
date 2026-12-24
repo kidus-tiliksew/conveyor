@@ -277,9 +277,14 @@ func checkHoldRefusal(cause error, taskID string, stuck bool, checks []github.Ch
 }
 
 // checkPermissionRefusal is the refusal of a merge whose check read GitHub
-// refused: the operator grants the App Checks read.
+// refused: the operator grants the App Checks read. When the App has no access
+// to the repository, no read reached GitHub, so the message says that instead.
 func checkPermissionRefusal(cause error) error {
-	return core.NewRefusal(cause, MergeChecksPermissionCode, "GitHub refused to show the checks of the pull request to Conveyor.", mergeUnchangedMerge,
+	message := "GitHub refused to show the checks of the pull request to Conveyor."
+	if text, ok := core.AppRepositoryAccessSentence(cause); ok {
+		message = text
+	}
+	return core.NewRefusal(cause, MergeChecksPermissionCode, message, mergeUnchangedMerge,
 		core.OperatorStep(CheckReadRemedy, ""))
 }
 
