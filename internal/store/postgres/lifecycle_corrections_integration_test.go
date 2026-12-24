@@ -1,0 +1,386 @@
+package postgres
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/kidus-tiliksew/conveyor/internal/config"
+	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/store"
+)
+
+// correctionStore migrates a fresh schema and seeds two bad task edges in one
+// workspace. It returns the store, the start-up context and the two tasks.
+func correctionStore(t *testing.T) (*Store, context.Context, []string) {
+	t.Helper()
+	pool, _ := isolatedPool(t, "history_corrections", nil)
+	base := store.WithActor(t.Context(), store.SystemActor("startup-check"))
+	if err := migrateControlPlane(base, pool); err != nil {
+		t.Fatal(err)
+	}
+	st := newStore(pool)
+	workspace := "corrections-" + core.NewTaskID()
+	ctx := store.WithWorkspace(base, workspace)
+	if _, err := st.BootstrapWorkspaceConfig(ctx, &config.Config{Workspace: workspace, Repos: []config.Repo{{Name: "repo", URL: "https://example.test/repo", Base: "main"}}}); err != nil {
+		t.Fatal(err)
+	}
+	var tasks []string
+	for _, suffix := range []string{"-a", "-b"} {
+		id := core.NewTaskID() + suffix
+		if err := st.CreateTask(ctx, core.Task{ID: id, Workspace: workspace, Repo: "repo", BaseBranch: "main", Branch: "conveyor/task-" + id, State: core.TaskRunning, NextStage: core.StageImplement, CreatedAt: time.Now().UTC()}); err != nil {
+			t.Fatal(err)
+		}
+		postgresSeedEvents(t, st, ctx, 0, []core.Event{{ID: 1, TaskID: id, Kind: "task.state_changed", At: time.Now().UTC(),
+			Payload: core.JSONPayload(map[string]any{"from": core.TaskRunning, "to": core.TaskClaiming})}})
+		tasks = append(tasks, id)
+	}
+	return st, ctx, tasks
+}
+
+func countCorrections(t *testing.T, pool *pgxpool.Pool) int {
+	t.Helper()
+	var count int
+	if err := pool.QueryRow(t.Context(), `SELECT count(*) FROM events WHERE kind=$1`, store.TaskHistoryCorrected).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	return count
+}
+
+// refuseCorrectionInserts installs a trigger that refuses every correction
+// insert from the nth on. Its sequence keeps counting through a rollback, so
+// the returned reader proves how many inserts ran.
+func refuseCorrectionInserts(t *testing.T, pool *pgxpool.Pool, nth int) (attempts func() int, remove func()) {
+	t.Helper()
+	exec := func(sql string) {
+		t.Helper()
+		if _, err := pool.Exec(t.Context(), sql); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`CREATE SEQUENCE correction_attempts`)
+	exec(fmt.Sprintf(`CREATE FUNCTION refuse_correction() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+	IF NEW.kind = '%s' AND nextval('correction_attempts') >= %d THEN RAISE EXCEPTION 'correction insert refused by the fixture'; END IF;
+	RETURN NEW;
+END $$`, store.TaskHistoryCorrected, nth))
+	exec(`CREATE TRIGGER refuse_correction BEFORE INSERT ON events FOR EACH ROW EXECUTE FUNCTION refuse_correction()`)
+	attempts = func() int {
+		t.Helper()
+		var count int
+		if err := pool.QueryRow(t.Context(), `SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM correction_attempts`).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		return count
+	}
+	return attempts, func() { t.Helper(); exec(`DROP TRIGGER refuse_correction ON events`) }
+}
+
+// TestLifecycleCorrectionRollbackIntegration: a refused second insert takes
+// the first correction with it, and the run without the refusal writes both.
+func TestLifecycleCorrectionRollbackIntegration(t *testing.T) {
+	st, ctx, _ := correctionStore(t)
+	attempts, remove := refuseCorrectionInserts(t, st.pool, 2)
+	written, err := st.RecordLifecycleHistoryCorrections(ctx)
+	if err == nil || written != 0 || attempts() != 2 {
+		t.Fatalf("written=%d attempts=%d err=%v, want the second insert refused", written, attempts(), err)
+	}
+	if got := countCorrections(t, st.pool); got != 0 {
+		t.Fatalf("a refused batch left %d corrections", got)
+	}
+	remove()
+	if written, err = st.RecordLifecycleHistoryCorrections(ctx); err != nil || written != 2 || countCorrections(t, st.pool) != 2 {
+		t.Fatalf("written=%d stored=%d err=%v, want 2", written, countCorrections(t, st.pool), err)
+	}
+}
+
+// awaitCorrectionWaiter returns once a session waits for the workspace's
+// correction lock, and fails when done answers first.
+func awaitCorrectionWaiter[T any](t *testing.T, st *Store, workspace string, done <-chan T) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	for {
+		select {
+		case result := <-done:
+			t.Fatalf("the repair finished without waiting for the workspace lock: %+v", result)
+		case <-ctx.Done():
+			t.Fatal("no session waited for the workspace lock")
+		default:
+		}
+		var waiting bool
+		if err := st.pool.QueryRow(ctx, `SELECT EXISTS (
+			SELECT 1 FROM pg_locks
+			WHERE locktype='advisory' AND NOT granted AND objsubid=1
+				AND classid::bigint=((hashtextextended($1,0)>>32)&4294967295)
+				AND objid::bigint=(hashtextextended($1,0)&4294967295))`, "conveyor:lifecycle-corrections:"+workspace).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+		if waiting {
+			return
+		}
+	}
+}
+
+type correctionOutcome struct {
+	written int
+	err     error
+}
+
+// TestLifecycleCorrectionLockIntegration: a run waits for the workspace lock
+// and reads the stored corrections only after it holds it. A run whose
+// context ends while it waits returns, so a held lock cannot stop start-up.
+func TestLifecycleCorrectionLockIntegration(t *testing.T) {
+	st, ctx, tasks := correctionStore(t)
+	workspace, _ := store.WorkspaceFromContext(ctx)
+	holder, err := st.begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Rollback(t.Context()) //nolint:errcheck
+	if err = lockLifecycleCorrections(ctx, holder, workspace); err != nil {
+		t.Fatal(err)
+	}
+	run := func(ctx context.Context) <-chan correctionOutcome {
+		done := make(chan correctionOutcome, 1)
+		go func() {
+			written, err := st.RecordLifecycleHistoryCorrections(ctx)
+			done <- correctionOutcome{written, err}
+		}()
+		return done
+	}
+
+	bounded, stop := context.WithCancel(ctx)
+	defer stop()
+	ended := run(bounded)
+	awaitCorrectionWaiter(t, st, workspace, ended)
+	stop()
+	if got := <-ended; got.err == nil || got.written != 0 {
+		t.Fatalf("a run whose context ended returned %+v, want an error", got)
+	}
+
+	waiting := run(ctx)
+	awaitCorrectionWaiter(t, st, workspace, waiting)
+	violations, err := auditLifecycleWorkspaceTx(ctx, holder, workspace)
+	if err != nil || len(violations) != 2 {
+		t.Fatalf("violations=%+v err=%v, want 2", violations, err)
+	}
+	competing := store.PendingLifecycleCorrections(violations, nil)[0]
+	if err = insertEvent(ctx, st.queries.WithTx(holder), competing.Event()); err != nil {
+		t.Fatal(err)
+	}
+	if err = holder.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := <-waiting; got.err != nil || got.written != 1 {
+		t.Fatalf("the waiting run returned %+v, want only the correction the holder did not write", got)
+	}
+	for _, id := range tasks {
+		var count int
+		if err := st.pool.QueryRow(ctx, `SELECT count(*) FROM events WHERE task_id=$1 AND kind=$2`, id, store.TaskHistoryCorrected).Scan(&count); err != nil || count != 1 {
+			t.Fatalf("task %s has %d corrections err=%v, want 1", id, count, err)
+		}
+	}
+}
+
+// gateWorkspaces are the two workspaces of a blocked upgrade.
+var gateWorkspaces = []string{"gate-one", "gate-two"}
+
+// seedGateHistory writes a version 7 history: a valid and a bad task edge in
+// each workspace, and a bad order edge in the first.
+func seedGateHistory(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
+	t.Helper()
+	exec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, sql, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	event := func(task string, job any, kind, payload string) {
+		t.Helper()
+		exec(`INSERT INTO events (task_id,job_id,kind,actor_id,actor_role,payload_json,at) VALUES ($1,$2,$3,'fixture','system',$4::jsonb,clock_timestamp())`, task, job, kind, payload)
+	}
+	for _, workspace := range gateWorkspaces {
+		task := workspace + "-task"
+		exec(`INSERT INTO workspaces (id,name) VALUES ($1,$1)`, workspace)
+		exec(`INSERT INTO repos (workspace_id,name,url,default_base) VALUES ($1,'repo','https://example.test/repo','main')`, workspace)
+		exec(`INSERT INTO tasks (id,workspace_id,source,title,escalation_level,repo_name,base_branch,branch,state,created_at) VALUES ($1,$2,'fixture',$1,'L2','repo','main',$1,'queued',now())`, task, workspace)
+		event(task, nil, "task.created", `{"state":"queued"}`)
+		event(task, nil, "task.state_changed", `{"from":"queued","to":"running","command":"dispatch.start"}`)
+		event(task, nil, "task.state_changed", `{"from":"running","to":"claiming"}`)
+	}
+	task := gateWorkspaces[0] + "-task"
+	exec(`INSERT INTO jobs (id,task_id,stage,harness,runner,confinement_tier,state,started_at) VALUES ('gate-order',$1,'implement','fixture','fixture','fixture','completed',now())`, task)
+	event(task, "gate-order", "work_order.created", `{"state":"queued"}`)
+	event(task, "gate-order", "work_order.updated", `{"state":"completed"}`)
+}
+
+func gateEvents(t *testing.T, ctx context.Context, pool *pgxpool.Pool, corrections bool) []string {
+	t.Helper()
+	rows, err := pool.Query(ctx, `SELECT e::text FROM events e WHERE (kind=$1)=$2 ORDER BY id`, store.TaskHistoryCorrected, corrections)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var row string
+		if err := rows.Scan(&row); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, row)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func gateVersion(t *testing.T, ctx context.Context, pool *pgxpool.Pool) int {
+	t.Helper()
+	var version int
+	if err := pool.QueryRow(ctx, `SELECT max(version) FROM conveyor_schema_migrations`).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	return version
+}
+
+// gatePool opens a one-connection pool on a fresh schema that holds the bad
+// history at version.
+func gatePool(t *testing.T, ctx context.Context, version int) *pgxpool.Pool {
+	t.Helper()
+	_, schema := isolatedPool(t, "history_gate", nil)
+	poolConfig, err := pgxpool.ParseConfig(integrationDatabaseURL(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	poolConfig.ConnConfig.RuntimeParams["search_path"] = schema
+	poolConfig.MaxConns = 1
+	pool, err := pgxpool.NewWithConfig(ctx, poolConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	if err = migrateControlPlaneToVersion(ctx, pool, 7); err != nil {
+		t.Fatal(err)
+	}
+	seedGateHistory(t, ctx, pool)
+	if err = migrateControlPlaneToVersion(ctx, pool, version); err != nil {
+		t.Fatal(err)
+	}
+	return pool
+}
+
+// TestLifecycleCorrectionGateIntegration: a blocked upgrade stays refused and
+// commits one correction for each fault through a pool of one connection, on a
+// schema with and without the events workspace column. A second attempt is
+// refused again and writes nothing.
+func TestLifecycleCorrectionGateIntegration(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		version int
+	}{{"Version34", 34}, {"BeforeWorkspaceColumn", 7}} {
+		t.Run(c.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+			defer cancel()
+			pool := gatePool(t, ctx, c.version)
+			originals := gateEvents(t, ctx, pool, false)
+			const refusal = "blocked by 3 non-canonical lifecycle edge(s)"
+			if err := Migrate(ctx, pool); err == nil || !strings.Contains(err.Error(), refusal) || strings.Contains(err.Error(), "record lifecycle history corrections") {
+				t.Fatalf("first attempt err=%v, want only %q", err, refusal)
+			}
+			if got := gateVersion(t, ctx, pool); got != c.version {
+				t.Fatalf("schema version=%d after the refusal, want %d", got, c.version)
+			}
+			rows, err := pool.Query(ctx, `SELECT t.workspace_id, e.task_id, COALESCE(e.job_id,''), e.actor_id, e.actor_role, e.payload_json->>'space', e.payload_json->>'entity',
+				e.payload_json->>'from', e.payload_json->>'to', e.payload_json->>'prior_state', e.payload_json->>'reason',
+				EXISTS (SELECT 1 FROM events o WHERE o.id=(e.payload_json->>'corrected_event_id')::bigint AND o.task_id=e.task_id AND o.kind IN ('task.state_changed','work_order.updated'))
+				FROM events e JOIN tasks t ON t.id=e.task_id WHERE e.kind=$1`, store.TaskHistoryCorrected)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for rows.Next() {
+				values, err := rows.Values()
+				if err != nil {
+					t.Fatal(err)
+				}
+				got = append(got, fmt.Sprint(values...))
+			}
+			rows.Close()
+			if err := rows.Err(); err != nil {
+				t.Fatal(err)
+			}
+			slices.Sort(got)
+			const absent = "edge is absent from the canonical table"
+			want := []string{
+				fmt.Sprint("gate-one", "gate-one-task", "", "startup-check", "system", "task", "gate-one-task", "running", "claiming", "running", absent, true),
+				fmt.Sprint("gate-one", "gate-one-task", "", "startup-check", "system", "work_order", "gate-order", "", "completed", "queued", absent, true),
+				fmt.Sprint("gate-two", "gate-two-task", "", "startup-check", "system", "task", "gate-two-task", "running", "claiming", "running", absent, true),
+			}
+			slices.Sort(want)
+			if !slices.Equal(got, want) {
+				t.Fatalf("corrections=%q, want %q", got, want)
+			}
+			if c.version >= 8 {
+				var misplaced int
+				if err := pool.QueryRow(ctx, `SELECT count(*) FROM events e JOIN tasks t ON t.id=e.task_id WHERE e.workspace_id<>t.workspace_id`).Scan(&misplaced); err != nil || misplaced != 0 {
+					t.Fatalf("events outside their task's workspace=%d err=%v", misplaced, err)
+				}
+			}
+			corrections := gateEvents(t, ctx, pool, true)
+			if err := Migrate(ctx, pool); err == nil || !strings.Contains(err.Error(), refusal) {
+				t.Fatalf("second attempt err=%v, want %q", err, refusal)
+			}
+			if again := gateEvents(t, ctx, pool, true); !slices.Equal(again, corrections) {
+				t.Fatalf("second attempt changed the corrections:\n got %q\nwant %q", again, corrections)
+			}
+			if after := gateEvents(t, ctx, pool, false); !slices.Equal(after, originals) {
+				t.Fatalf("a refused upgrade changed earlier events:\n got %q\nwant %q", after, originals)
+			}
+			if got := gateVersion(t, ctx, pool); got != c.version {
+				t.Fatalf("schema version=%d after the second refusal, want %d", got, c.version)
+			}
+		})
+	}
+	t.Run("EmptyHistoryUpgrades", func(t *testing.T) {
+		pool, _ := isolatedPool(t, "history_gate_empty", nil)
+		if err := migrateControlPlaneToVersion(t.Context(), pool, 35); err != nil {
+			t.Fatal(err)
+		}
+		if got := gateVersion(t, t.Context(), pool); got != 35 || countCorrections(t, pool) != 0 {
+			t.Fatalf("schema version=%d corrections=%d, want 35 and 0", got, countCorrections(t, pool))
+		}
+	})
+}
+
+// TestLifecycleCorrectionGateFailureIntegration: when the corrections cannot
+// be written, the refusal still names the bad history and adds the write
+// error, and no correction stays behind.
+func TestLifecycleCorrectionGateFailureIntegration(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	pool := gatePool(t, ctx, 34)
+	attempts, remove := refuseCorrectionInserts(t, pool, 2)
+	err := Migrate(ctx, pool)
+	var blocked *lifecycleBlockedError
+	if !errors.As(err, &blocked) || !strings.Contains(err.Error(), "blocked by 3 non-canonical") || !strings.Contains(err.Error(), "correction insert refused by the fixture") {
+		t.Fatalf("err=%v, want the refusal and the write error", err)
+	}
+	if got := countCorrections(t, pool); got != 0 || attempts() != 2 {
+		t.Fatalf("corrections=%d attempts=%d, want 0 after the second insert failed", got, attempts())
+	}
+	remove()
+	if err = Migrate(ctx, pool); !errors.As(err, &blocked) || strings.Contains(err.Error(), "correction insert refused") {
+		t.Fatalf("err=%v, want the refusal alone", err)
+	}
+	if got := countCorrections(t, pool); got != 3 || gateVersion(t, ctx, pool) != 34 {
+		t.Fatalf("corrections=%d version=%d, want 3 and 34", got, gateVersion(t, ctx, pool))
+	}
+}
