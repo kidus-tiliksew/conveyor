@@ -47,8 +47,8 @@ type boundsRequest struct {
 	rows func() any
 }
 
-// boundsRoute is one route whose body limit the task set or whose answer to a
-// larger body it changed.
+// boundsRoute is one route that reads its body through a limit, with the answer
+// to its valid request.
 type boundsRoute struct {
 	key    string
 	limit  int64
@@ -132,16 +132,32 @@ func (f *boundsFixture) rows(read func() (any, error)) func() any {
 	}
 }
 
-// session gives the owner a password and signs them in with it.
-func (f *boundsFixture) session() map[string]string {
+// linkSession signs the owner in with a sign-in link.
+func (f *boundsFixture) linkSession() (core.DashboardSession, map[string]string) {
 	f.t.Helper()
 	link, err := f.st.IssueSignInLink(f.ctx, f.owner.Email)
 	requireOKHTTP(f.t, err)
-	first, _, err := f.st.RedeemSignInLink(f.ctx, link.Value)
+	session, _, err := f.st.RedeemSignInLink(f.ctx, link.Value)
 	requireOKHTTP(f.t, err)
-	requireOKHTTP(f.t, f.st.SetOwnPassword(f.ctx, f.owner.ID, first.ID, "", boundsPassword))
+	return session, boundsSessionHeader(session)
+}
+
+// passwordSession gives the owner a password and signs them in with it.
+func (f *boundsFixture) passwordSession() map[string]string {
+	f.t.Helper()
+	f.password()
 	session, _, err := f.st.SignInWithPassword(f.ctx, f.owner.Email, boundsPassword)
 	requireOKHTTP(f.t, err)
+	return boundsSessionHeader(session)
+}
+
+func (f *boundsFixture) password() {
+	f.t.Helper()
+	session, _ := f.linkSession()
+	requireOKHTTP(f.t, f.st.SetOwnPassword(f.ctx, f.owner.ID, session.ID, "", boundsPassword))
+}
+
+func boundsSessionHeader(session core.DashboardSession) map[string]string {
 	return map[string]string{"Cookie": dashboardSessionCookie + "=" + session.Value, "X-Conveyor-CSRF": "1", "Origin": boundsOrigin}
 }
 
@@ -365,7 +381,7 @@ func boundsPlanningMessage(path string) func(*testing.T) boundsRequest {
 
 func boundsPasswordSignIn(t *testing.T) boundsRequest {
 	f := newBoundsFixture(t)
-	f.session()
+	f.password()
 	now := time.Now()
 	f.server.passwordAttempts().now = func() time.Time { return now }
 	request := f.request("/v1/sign-in/password", `{"email":"owner@example.test","password":"`+boundsPassword+`"}`, func() (any, error) {
@@ -498,15 +514,6 @@ func boundsRoutes() []boundsRoute {
 			return f.request(path, body, rows(f))
 		}
 	}
-	session := func(path, body string, rows func(*boundsFixture) func() (any, error)) func(*testing.T) boundsRequest {
-		return func(t *testing.T) boundsRequest {
-			f := newBoundsFixture(t)
-			header := f.session()
-			request := f.request(path, body, rows(f))
-			request.header = header
-			return request
-		}
-	}
 	requirements := func(f *boundsFixture) func() (any, error) { return f.requirementRows }
 	designs := func(f *boundsFixture) func() (any, error) { return f.designRows }
 	members := func(f *boundsFixture) func() (any, error) { return f.memberRows }
@@ -580,10 +587,18 @@ func boundsRoutes() []boundsRoute {
 		{key: "PUT /v1/workspaces/{workspace_id}/config", limit: 2 << 20, status: 200, answer: []string{`"version":2`, `"implement":"45m"`}, setup: boundsConfigPut("/v1/workspaces/demo/config")},
 		{key: "PUT /v1/workspace/config", limit: 2 << 20, status: 200, answer: []string{`"version":2`, `"implement":"45m"`}, setup: boundsConfigPut("/v1/workspace/config" + demo)},
 		{key: "POST /v1/sign-in/password", limit: 4096, status: 200, answer: []string{`"email":"owner@example.test"`, `"expires_at":`}, issuesCookie: true, setup: boundsPasswordSignIn},
-		{key: "PUT /v1/me", limit: 4096, status: 200, answer: []string{`"display_name":"Renamed"`}, setup: session("/v1/me", `{"display_name":"Renamed"}`, func(f *boundsFixture) func() (any, error) {
-			return func() (any, error) { return f.st.VerifyPersonalAccessToken(f.ctx, boundsOwnerToken) }
-		})},
-		{key: "POST /v1/password", limit: 2048, status: 204, setup: session("/v1/password", `{"current_password":"`+boundsPassword+`","new_password":"another correct horse battery"}`, onlyEvents)},
+		{key: "PUT /v1/me", limit: 4096, status: 200, answer: []string{`"display_name":"Renamed"`}, setup: func(t *testing.T) boundsRequest {
+			f := newBoundsFixture(t)
+			request := f.request("/v1/me", `{"display_name":"Renamed"}`, func() (any, error) { return f.st.VerifyPersonalAccessToken(f.ctx, boundsOwnerToken) })
+			_, request.header = f.linkSession()
+			return request
+		}},
+		{key: "POST /v1/password", limit: 2048, status: 204, setup: func(t *testing.T) boundsRequest {
+			f := newBoundsFixture(t)
+			request := f.request("/v1/password", `{"current_password":"`+boundsPassword+`","new_password":"another correct horse battery"}`, nil)
+			request.header = f.passwordSession()
+			return request
+		}},
 		{key: "POST /v1/work-orders/{id}/context-refresh", limit: 8192, status: 200, answer: []string{`"observation_id":`, `"observation_recorded":true`}, setup: boundsContextRefresh},
 		{key: "POST /v1/planning-sessions", limit: 1 << 20, status: 201, answer: []string{`"goal":"requirement"`}, setup: owner("/v1/planning-sessions"+demo, `{"goal":"requirement"}`, nil, sessions)},
 		{key: "POST /v1/planning-sessions/{id}/messages", limit: 1 << 20, status: 200, answer: []string{"Name the repository.", "data: [DONE]"}, setup: boundsPlanningMessage("messages")},
@@ -735,8 +750,8 @@ func (route boundsRoute) requireSuccess(t *testing.T, label string, answer bound
 	}
 }
 
-// boundsChangedRoutes is the list of routes from the task, written apart from
-// the table, so a row that disappears from the table fails the test.
+// boundsChangedRoutes names the covered routes a second time, apart from the
+// table, so a row that disappears from the table fails the test.
 const boundsChangedRoutes = `
 POST /mcp
 POST /mcp tools/call
