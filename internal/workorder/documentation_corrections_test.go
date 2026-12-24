@@ -1090,8 +1090,9 @@ func docsReadGuardUnbound() core.RefusalBody {
 
 // docsReadGuardNoForge is the refusal of a conflict fix without GitHub access.
 func docsReadGuardNoForge() core.RefusalBody {
-	return core.RefusalBody{Error: "refresh_forge", Message: "Conveyor cannot reach GitHub for the conflict fix.", Unchanged: core.RefusalUnchangedChange,
-		NextStep: &core.RefusalStep{Actor: core.RefusalOperator, Text: "Check the GitHub access of the workspace for the conflict fix."}}
+	return core.RefusalBody{Error: "refresh_forge", Unchanged: core.RefusalUnchangedChange,
+		Message:  "workspace test GitHub App is missing, revoked, suspended, or lacks access to repository acme/app; connect the GitHub App in workspace settings.",
+		NextStep: &core.RefusalStep{Actor: core.RefusalOperator, Text: "Connect the GitHub App in workspace settings."}}
 }
 
 func docsReadGuardAtBase(state, base, reason string) core.RefusalBody {
