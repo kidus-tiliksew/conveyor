@@ -92,6 +92,12 @@ func TestCachedReviewDiffRefusesLostRepositoryAccess(t *testing.T) {
 		if err == nil || page.Text != "" || strings.Contains(err.Error(), secret) || strings.Contains(page.Text, secret) {
 			t.Fatalf("%s read page=%q err=%v, want a refusal with no comparison text", workspace, page.Text, err)
 		}
+		// The refusal names whose App lacks access to what, and where to fix it.
+		for _, want := range []string{"workspace " + workspace + " GitHub App", "repository " + slug, "connect the GitHub App in workspace settings"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("%s read err=%v, want %q", workspace, err, want)
+			}
+		}
 	}
 
 	alphaCtx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "alpha")

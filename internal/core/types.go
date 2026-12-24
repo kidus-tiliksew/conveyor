@@ -1456,8 +1456,11 @@ type VerificationDelivery struct {
 	State                                                                      string
 	CycleAttempts, Attempts                                                    int
 	ErrorClass, ErrorMessage                                                   string
-	CreatedAt, UpdatedAt                                                       time.Time
-	LastAttemptAt, NextAttemptAt                                               *time.Time
+	// AppPermission marks an auth failure in which the workspace's GitHub App
+	// gave no access to Repository. Other auth failures leave it false.
+	AppPermission                bool `json:"app_permission,omitempty"`
+	CreatedAt, UpdatedAt         time.Time
+	LastAttemptAt, NextAttemptAt *time.Time
 	// AutomaticReenqueueAt is when Conveyor started the row's last automatic
 	// round. It opens the recovery window that round belongs to, and a
 	// person's retry clears it. It is zero before the first automatic round.

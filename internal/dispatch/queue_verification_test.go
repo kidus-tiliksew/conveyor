@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -22,6 +23,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/queue"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
+	"github.com/kidus-tiliksew/conveyor/internal/store/storetest"
 	"github.com/kidus-tiliksew/conveyor/internal/trigger/github"
 )
 
@@ -576,5 +578,76 @@ func TestSummaryFence(t *testing.T) {
 	}
 	if d := control.fixture.current(); d.State != "published" || !strings.Contains(control.body, "Durable verification") || strings.Join(control.trace, " ") != strings.Join(calls, " ") {
 		t.Fatalf("the unreplaced job did not publish: %+v calls %v", d, control.trace)
+	}
+}
+
+// TestVerificationAppAccess reads the stored summary after each attempt of the
+// real worker. Missing App access keeps the auth class and names the workspace
+// and the repository of the row, another failure to get a credential keeps the
+// fixed text of the class, and success leaves neither.
+func TestVerificationAppAccess(t *testing.T) {
+	const slug, plain = "fixture/summary", "Workspace GitHub App access is unavailable."
+	named := appAccessText("acme-space", slug)
+	st := store.NewVolatileBackend()
+	defer st.Close()
+	repo := config.Repo{Name: "alias", GitHub: slug}
+	g, d, ctx := newAppAccess(t, st, "acme-space", repo)
+	if _, err := st.BootstrapWorkspaceConfig(ctx, &config.Config{Workspace: "acme-space", Repos: []config.Repo{repo}}); err != nil {
+		t.Fatal(err)
+	}
+	seed := storetest.NewSummarySeed(t, st, ctx, 7001)
+	body, reads, writes := "agent Markdown", 0, 0
+	d.ReadVerificationPR = func(context.Context, string, int) (github.VerificationPullRequest, error) {
+		reads++
+		pr := github.VerificationPullRequest{Number: 7001, Body: body}
+		pr.Head.SHA = strings.Repeat("a", 40)
+		return pr, nil
+	}
+	d.WriteVerificationPR = func(_ context.Context, _ string, _ int, next string) error {
+		writes++
+		body = next
+		return nil
+	}
+	worker := &verificationPublicationWorker{dispatcher: d}
+	args, err := json.Marshal(queue.VerificationPublicationArgs{WorkspaceID: "acme-space", Repository: slug, PullRequestNumber: 7001})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lost := func() { g.lost[appAccessList] = true }
+	for i, step := range []struct {
+		name       string
+		deny       func()
+		requests   []string
+		permission bool
+		message    string
+	}{
+		{"no App", func() { g.connected = false }, nil, true, named},
+		{"network", lost, []string{appAccessMint, appAccessList}, false, plain},
+		{"an uncovered repository", func() { g.covered = []string{"fixture/other"} }, []string{appAccessList}, true, named},
+		{"network again", lost, []string{appAccessList}, false, plain},
+	} {
+		g.connected, g.covered = true, []string{slug}
+		clear(g.lost)
+		step.deny()
+		err := worker.Work(ctx, queue.Job{WorkspaceID: "acme-space", ID: "summary", Args: args, Attempt: i + 1, MaxAttempts: 5})
+		if err == nil || err.Error() != "verification publication auth" {
+			t.Fatalf("%s: err=%v", step.name, err)
+		}
+		if got := g.take(); !slices.Equal(got, step.requests) || reads != 0 || writes != 0 {
+			t.Fatalf("%s: requests %q reads=%d writes=%d", step.name, got, reads, writes)
+		}
+		row := seed.Delivery(t, 7001)
+		if row.State != "retrying" || row.Attempts != i+1 || row.ErrorClass != "auth" || row.AppPermission != step.permission || row.ErrorMessage != step.message {
+			t.Fatalf("%s: %+v", step.name, row)
+		}
+		requireNoAppAccessSecret(t, fmt.Sprintf("%+v", row))
+	}
+	g.connected, g.covered = true, []string{slug}
+	clear(g.lost)
+	if err := worker.Work(ctx, queue.Job{WorkspaceID: "acme-space", ID: "summary", Args: args, Attempt: 5, MaxAttempts: 5}); err != nil {
+		t.Fatal(err)
+	}
+	if row := seed.Delivery(t, 7001); row.State != "published" || row.ErrorClass != "" || row.AppPermission || row.ErrorMessage != "" || reads != 2 || writes != 1 {
+		t.Fatalf("with access: %+v reads=%d writes=%d", row, reads, writes)
 	}
 }

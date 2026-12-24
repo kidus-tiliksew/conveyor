@@ -113,6 +113,11 @@ type verificationDeliveryEventPayload struct {
 	PullRequestNumber int    `json:"pull_request_number"`
 	Generation        int    `json:"generation"`
 	ErrorClass        string `json:"error_class,omitempty"`
+	// AppPermission and WorkspaceID are set on a failed round that ended for
+	// missing App access. With Repository they are what a reader of the ledger
+	// needs to state the failure as the row does.
+	AppPermission bool   `json:"app_permission,omitempty"`
+	WorkspaceID   string `json:"workspace_id,omitempty"`
 	// AutomaticRounds is how many automatic rounds the open recovery window
 	// had when the round failed: none or one.
 	AutomaticRounds int        `json:"automatic_rounds"`
@@ -133,6 +138,9 @@ func verificationDeliveryEvent(kind string, d core.VerificationDelivery, now tim
 func verificationDeliveryFailedEvent(d core.VerificationDelivery, rule VerificationDeliveryRule, now time.Time) core.Event {
 	payload := verificationDeliveryPayload(d)
 	payload.AutomaticRounds = rule.automaticRounds(d, now)
+	if d.AppPermission {
+		payload.AppPermission, payload.WorkspaceID = true, d.WorkspaceID
+	}
 	return core.Event{TaskID: d.TaskID, Kind: VerificationDeliveryFailedEvent, At: now, Payload: core.JSONPayload(payload)}
 }
 
