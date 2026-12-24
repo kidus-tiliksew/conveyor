@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"bytes"
+	"errors"
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
@@ -12,7 +13,8 @@ import (
 func TestWorkspaceGitHubAppEncryptedLedgerIntegration(t *testing.T) {
 	st := newIdentityIntegrationStore(t, 0)
 	workspace := "app-ledger-" + core.NewTaskID()
-	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), workspace)
+	actor := store.WithActor(t.Context(), store.SystemActor())
+	ctx := store.WithWorkspace(actor, workspace)
 	cfg := &config.Config{Workspace: workspace}
 	if _, err := st.BootstrapWorkspaceConfig(ctx, cfg); err != nil {
 		t.Fatal(err)
@@ -53,17 +55,27 @@ func TestWorkspaceGitHubAppEncryptedLedgerIntegration(t *testing.T) {
 	}
 	// Replaying ciphertext in another workspace must fail authentication.
 	other := workspace + "-other"
-	if _, err = st.BootstrapWorkspaceConfig(store.WithWorkspace(ctx, other), &config.Config{Workspace: other}); err != nil {
+	target := store.WithWorkspace(actor, other)
+	if _, err = st.BootstrapWorkspaceConfig(target, &config.Config{Workspace: other}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = st.StoreWorkspaceGitHubApp(ctx, other, app); err != nil {
+	if _, err = st.StoreWorkspaceGitHubApp(target, other, app); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = st.pool.Exec(ctx, `UPDATE workspace_github_apps SET private_key_nonce=$2,private_key_ciphertext=$3 WHERE workspace_id=$1`, other, nonce, ciphertext); err != nil {
+	// The target reads its own key first, so the refusal below comes from the
+	// replayed bytes and not from the binding or the row.
+	if own, err := st.GetWorkspaceGitHubAppForUse(target, other); err != nil || own.PrivateKey != app.PrivateKey {
+		t.Fatalf("target key before the replay: err=%v", err)
+	}
+	replayed, err := st.pool.Exec(target, `UPDATE workspace_github_apps SET private_key_nonce=$2,private_key_ciphertext=$3 WHERE workspace_id=$1`, other, nonce, ciphertext)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = st.GetWorkspaceGitHubAppForUse(ctx, other); err == nil {
-		t.Fatal("cross-workspace ciphertext replay accepted")
+	if replayed.RowsAffected() != 1 {
+		t.Fatalf("replay ciphertext: rows=%d, want 1", replayed.RowsAffected())
+	}
+	if _, err = st.GetWorkspaceGitHubAppForUse(target, other); !errors.Is(err, store.ErrGitHubAppKeyDecrypt) {
+		t.Fatalf("cross-workspace ciphertext replay: err=%v, want %v", err, store.ErrGitHubAppKeyDecrypt)
 	}
 }
 
@@ -71,7 +83,7 @@ func TestWorkspaceGitHubAppEncryptedLedgerIntegration(t *testing.T) {
 // the encryption identifiers were renamed decrypts unchanged.
 func TestWorkspaceGitHubAppLegacyCiphertextIntegration(t *testing.T) {
 	st := newIdentityIntegrationStore(t, 0)
-	ctx := store.WithActor(t.Context(), store.SystemActor())
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), storetest.LegacyGitHubAppKeyFixture.Workspace)
 	storetest.RunLegacyGitHubAppKeyRecovery(t, st, ctx, func(t *testing.T, workspace string, nonce, ciphertext []byte) error {
 		t.Helper()
 		tag, err := st.pool.Exec(ctx, `UPDATE workspace_github_apps SET private_key_nonce=$2,private_key_ciphertext=$3 WHERE workspace_id=$1`, workspace, nonce, ciphertext)

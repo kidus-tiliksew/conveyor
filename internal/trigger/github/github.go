@@ -1776,8 +1776,12 @@ func decodeLineChange(raw []byte, commit, path string, line int, owner, name str
 type SubmissionPullRequest struct {
 	Number int    `json:"number"`
 	URL    string `json:"html_url"`
+	Title  string `json:"title"`
 	Body   string `json:"body"`
-	Head   struct {
+	// DesiredTitle is the title that the next update writes. Conveyor sets
+	// it and GitHub never sends it. Empty keeps the observed title.
+	DesiredTitle string `json:"-"`
+	Head         struct {
 		SHA string `json:"sha"`
 		Ref string `json:"ref"`
 	} `json:"head"`
@@ -1828,14 +1832,23 @@ func ValidateSubmissionPR(pr SubmissionPullRequest, branch, base, head string) e
 	return nil
 }
 
-// ReconcileSubmissionPR updates only the managed task-link suffix under the
-// workspace credential, after comparison and governance attachment succeed.
+// ReconcileSubmissionPR updates the managed task-link region of the body, and
+// the title when pr names a different one, under the workspace credential
+// after comparison and governance attachment succeed. It sends only a field
+// that changes, so it does not overwrite an edit that a person makes to the
+// other field in the meantime, and it sends nothing when both already match.
 func ReconcileSubmissionPR(ctx context.Context, repo string, pr SubmissionPullRequest, body string) error {
-	reconciled := reconcilePullRequestBody(pr.Body, body)
-	if reconciled == pr.Body {
+	var changed []string
+	if pr.DesiredTitle != "" && pr.DesiredTitle != pr.Title {
+		changed = append(changed, "-f", "title="+pr.DesiredTitle)
+	}
+	if reconciled := reconcilePullRequestBody(pr.Body, body); reconciled != pr.Body {
+		changed = append(changed, "-f", "body="+reconciled)
+	}
+	if len(changed) == 0 {
 		return nil
 	}
-	_, err := gh(ctx, "api", "repos/"+repo+"/pulls/"+strconv.Itoa(pr.Number), "--method", "PATCH", "-f", "body="+reconciled)
+	_, err := gh(ctx, append([]string{"api", "repos/" + repo + "/pulls/" + strconv.Itoa(pr.Number), "--method", "PATCH"}, changed...)...)
 	return err
 }
 

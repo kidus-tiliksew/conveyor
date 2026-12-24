@@ -83,8 +83,11 @@ type OAuthRefreshExchange struct {
 // (req-mcp-oauth REQ-2 to REQ-4; DEC-146; component-identity-membership
 // invariants 51 to 54). Every credential is stored only as the SHA-256 of its
 // wire value, and only issuance returns a value (req-security-boundaries
-// AC-2.1). Writers that append audit events require an explicit actor
-// (component-persistence invariant 17). It is separate from VerifyCredential,
+// AC-2.1). Every audit event names a person. The code exchange, the reuse of a
+// spent refresh token, and the client's token revocation arrive with no
+// signed-in person, so they record the grant's owner and need no actor in the
+// context. RevokeOwnOAuthGrant records the signed-in person and refuses a
+// context without an actor. The store is separate from VerifyCredential,
 // which keeps refusing every OAuth value.
 type OAuthStore interface {
 	// RegisterOAuthClient stores a dynamic public client whose unused
@@ -155,6 +158,18 @@ func OAuthGrantEventPayload(grant core.OAuthGrant) map[string]any {
 	clientID, _ := redactor.Redact(grant.ClientID)
 	clientName, _ := redactor.Redact(grant.ClientName)
 	return map[string]any{"grant_id": grant.ID, "user_id": grant.UserID, "client_id": clientID, "client_name": clientName}
+}
+
+// OAuthGrantAuditActor returns the owner of grant as the actor of its audit
+// event. A tool presents a code or a token with no signed-in person, so the
+// writer passes the grant that it locked, and nothing a request or a context
+// says can change whom the event names. A blank owner gives an empty actor,
+// which every OAuth append refuses, because "user:" alone names nobody.
+func OAuthGrantAuditActor(grant core.OAuthGrant) Actor {
+	if strings.TrimSpace(grant.UserID) == "" {
+		return Actor{}
+	}
+	return Actor{ID: UserActorID(grant.UserID), Role: core.ActorUser}
 }
 
 // OAuthCredential is the identity an access token resolves to: its grant and
