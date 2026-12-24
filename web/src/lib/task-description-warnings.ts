@@ -16,7 +16,7 @@ const TECHNICAL_DETAIL = 'This looks like technical detail, such as a file path 
 // A line that names the task's links carries paths and IDs on purpose.
 const linksLine = /^(?:[-*+]\s+)?(?:\*\*)?links:(?:\*\*)?(?:\s|$)/i
 
-const fenceOpen = /^ {0,3}(`{3,}|~{3,})(.*)$/
+const fenceOpen = /^ {0,3}(`{3,}|~{3,})([^\n]*)$/
 // A code block can open on a list item line, after the item's marker.
 const listItemPrefix = /^ *(?:[-*+]|[0-9]{1,9}[.)]) {1,4}/
 const heading = /^ {0,3}#{1,6}(?:[ \t]|$)/
@@ -58,6 +58,10 @@ function wordCount(text: string): number {
   return text.split(/\p{White_Space}+/u).filter((run) => /\p{L}/u.test(run)).length
 }
 
+// The server trims Unicode white space. The built-in trim also takes a byte order
+// mark and leaves a next-line character, so it would read some lines otherwise.
+const trimSpace = (text: string) => /\P{White_Space}(?:.*\P{White_Space})?/su.exec(text)?.[0] ?? ''
+
 interface Fence {
   marker: string
   indent: number
@@ -75,7 +79,9 @@ function closesFence(line: string, fence: Fence): boolean {
   return (
     line.length - text.length <= fence.indent + 3 &&
     text.startsWith(fence.marker) &&
-    text.trimEnd() === fence.marker[0].repeat(text.trimEnd().length)
+    // Only ASCII spaces and tabs can follow the marker. Any other white space
+    // makes the line part of the code.
+    /^(?:`+|~+)[ \t]*$/.test(text)
   )
 }
 
@@ -83,7 +89,8 @@ function closesFence(line: string, fence: Fence): boolean {
 // space is text to them, so it is text here before a pattern reads a line.
 const asPatternText = (line: string) => line.replace(/[^\S\t\n\f\r ]/g, '\u00b7')
 
-const withoutLinks = (lines: string[]) => lines.map((line) => (linksLine.test(asPatternText(line.trim())) ? '' : line))
+const withoutLinks = (lines: string[]) =>
+  lines.map((line) => (linksLine.test(asPatternText(trimSpace(line))) ? '' : line))
 
 // One blank line stands for each code block, so the lines around it do not
 // become neighbours.
@@ -102,13 +109,7 @@ function withoutCode(lines: string[]): string[] {
 }
 
 const tableCells = (row: string) =>
-  row
-    .replaceAll('\\|', '')
-    .trim()
-    .replace(/^\|/, '')
-    .replace(/\|$/, '')
-    .split('|')
-    .map((cell) => cell.trim())
+  trimSpace(row.replaceAll('\\|', '')).replace(/^\|/, '').replace(/\|$/, '').split('|').map(trimSpace)
 
 function startsTable(header: string, delimiter = ''): boolean {
   if (!header.includes('|') || !delimiter.includes('|')) return false
@@ -128,7 +129,7 @@ function proseBlocks(lines: string[]): string[] {
   read.forEach((line, index) => {
     const isBreak = blockBreak.test(line)
     const isListItem = listItem.test(asPatternText(line))
-    if (line.trim() === '' || heading.test(line)) {
+    if (trimSpace(line) === '' || heading.test(line)) {
       inTable = false
       blocks.push([line], [])
       return

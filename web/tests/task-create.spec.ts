@@ -324,6 +324,13 @@ const adviceCases: Array<[description: string, lines: string[]]> = [
   [`| Name | Value |\n| --- |\n${words(26)}`, [longSentence]],
   [`Name | Value\n--- | ---\n- ${words(26)}`, [longSentence]],
   [`Links: ${words(26)}`, []],
+  // Unusual white space, read as the server reads it.
+  [`~~~\n~~~\u00a0\n${words(26)}\n~~~`, []],
+  [`\`\`\`\u2028x\n${words(26)}\n\`\`\``, []],
+  [`${words(13)}\n\u0085\n${words(13)}`, []],
+  [`${words(13)}\n\ufeff\n${words(13)}`, [longSentence]],
+  [`\u0085Links: ${words(26)}`, []],
+  [`Name | Value\n---\u0085| ---\n${words(26)}`, []],
   // Technical detail.
   ['src/app.ts:42', [technicalDetail]],
   ['AGENTS.md:78', [technicalDetail]],
