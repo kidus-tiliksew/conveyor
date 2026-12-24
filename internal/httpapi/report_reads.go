@@ -106,14 +106,11 @@ func (s *Server) reportStore(w http.ResponseWriter) (store.ReportStore, bool) {
 }
 
 // writeFeedbackReportStoreError answers a store error of a route for
-// people: 404 report_not_found for a report the workspace does not hold,
-// 503 retryable for a store call that asks to be sent again, and otherwise
-// a generic 500 that carries no store text (DEC-105(1)). Every route for
-// people answers a store error here, so a retryable failure answers the same
-// way on every path.
+// people: 404 report_not_found for a report the workspace does not hold, and
+// otherwise a generic 500 that carries no store text. Every route for people
+// answers a store error here, so a failure answers the same way on every path.
 func writeFeedbackReportStoreError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
-	case writeFeedbackReportRetryable(w, err):
 	case errors.Is(err, store.ErrNotFound):
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "report_not_found", "message": "The report was not found."})
 	default:

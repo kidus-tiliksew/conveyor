@@ -20,7 +20,11 @@ func (s *Server) forumIntake(ctx context.Context, request forum.IntakeRequest) (
 	result, err := s.createTaskRecordWithOptions(ctx, createTaskReq{Body: request.Body, Repo: request.Repo, Source: forum.SourceForum}, request.IdempotencyKey, forum.SourceForum, core.TaskQueued, intakeOptions{exactKey: true})
 	if err != nil {
 		var refused *taskCreateError
-		if errors.As(err, &refused) {
+		if errors.As(err, &refused) && refused.cause != nil {
+			// The Forum answers and logs a store failure itself.
+			return forum.IntakeResult{}, refused.cause
+		}
+		if refused != nil {
 			return forum.IntakeResult{}, &forum.IntakeRefusal{Status: refused.Status, Message: refused.Message, KeyConflict: refused.keyConflict}
 		}
 		return forum.IntakeResult{}, err

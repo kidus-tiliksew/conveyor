@@ -501,9 +501,9 @@ func (f *faultyReportStore) ReadFeedbackReports(context.Context, []string) ([]st
 }
 
 // TestFeedbackReportRouteStoreFailures sends every route through a store that
-// asks to be sent again and through one that fails with driver text: each
-// path answers 503 retryable with Retry-After, or a generic 500 that carries
-// no store text (DEC-105(1); component-persistence invariant 8).
+// asks to be sent again and through one that fails with driver text: each path
+// answers the same generic 500, which carries no store text and asks for no
+// retry.
 func TestFeedbackReportRouteStoreFailures(t *testing.T) {
 	h := newReportRoutesHarness(t)
 	report := h.storeReport("crash", nil)
@@ -521,17 +521,12 @@ func TestFeedbackReportRouteStoreFailures(t *testing.T) {
 	h.server.Store = &faultyReportStore{Backend: h.st, err: fmt.Errorf("deadlock: %w", store.ErrRetryable)}
 	for _, route := range routes {
 		response := h.do(h.manager(), route.method, route.path, route.body)
-		requireJSONError(t, response, http.StatusServiceUnavailable, "retryable")
-		if response.Header().Get("Retry-After") != "1" || strings.Contains(response.Body.String(), "deadlock") {
-			t.Fatalf("%s %s retryable answer=%v %s", route.method, route.path, response.Header(), response.Body)
-		}
+		requireGenericStoreFailure(t, route.method+" "+route.path+" retryable", response)
 	}
 	h.server.Store = &faultyReportStore{Backend: h.st, err: errors.New("pq: relation feedback_reports SECRET-DRIVER-TEXT")}
 	for _, route := range routes {
 		response := h.do(h.manager(), route.method, route.path, route.body)
-		if response.Code != http.StatusInternalServerError || strings.Contains(response.Body.String(), "SECRET-DRIVER-TEXT") || strings.Contains(response.Body.String(), "feedback_reports") {
-			t.Fatalf("%s %s store failure=%d %s", route.method, route.path, response.Code, response.Body)
-		}
+		requireGenericStoreFailure(t, route.method+" "+route.path, response)
 	}
 }
 

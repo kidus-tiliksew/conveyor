@@ -124,11 +124,17 @@ func (s *Server) observeMonitorSignal(w http.ResponseWriter, r *http.Request) {
 	}
 	record, err := s.Monitor.Process(r.Context(), observation)
 	if err != nil {
-		status := taskCreateStatus(err)
-		if errors.Is(err, monitor.ErrUnknownRequirementID) {
-			status = http.StatusUnprocessableEntity
+		var refused *taskCreateError
+		switch {
+		case errors.Is(err, monitor.ErrUnknownRequirementID):
+			http.Error(w, fmt.Sprintf("observe signal: %v", err), http.StatusUnprocessableEntity)
+		case errors.As(err, &refused) && refused.cause != nil:
+			writeStoreFailure(w, r, refused.cause)
+		case refused != nil:
+			http.Error(w, fmt.Sprintf("observe signal: %v", refused), refused.Status)
+		default:
+			writeStoreFailure(w, r, err)
 		}
-		http.Error(w, fmt.Sprintf("observe signal: %v", err), status)
 		return
 	}
 	writeJSON(w, http.StatusAccepted, record)

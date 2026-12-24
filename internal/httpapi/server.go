@@ -405,9 +405,8 @@ func (s *Server) Handler() http.Handler {
 		// AC-1.5).
 		r.With(s.requireFeedbackKey).Post("/feedback/signals", s.receiveFeedbackSignal)
 		// The report route takes the same key check with a limiter of its
-		// own, and answers a retryable key check as it answers every other
-		// retryable store call (component-feedback-reports, Public surfaces,
-		// Refusals, invariants 2 and 10; req-security-boundaries AC-1.5).
+		// own, and answers a failed key check as it answers every other failed
+		// store call.
 		r.With(s.requireFeedbackKeyFor(s.feedbackReports, writeFeedbackReportKeyFailure)).Post("/feedback/reports", s.receiveFeedbackReports)
 		r.Post("/sign-in/redeem", s.redeemSignInLink)
 		r.Post("/sign-in/password", s.signInWithPassword)
@@ -418,7 +417,7 @@ func (s *Server) Handler() http.Handler {
 		replyLinks := s.replyLinkPublicRoutes()
 		r.Post("/reply/form", replyLinks.form)
 		r.Post("/reply/messages", replyLinks.message)
-		r.With(s.requireSelfServiceCredential).Post("/sign-out", s.signOutDashboardSession)
+		r.With(withoutSessionRefreshCookie, s.requireSelfServiceCredential).Post("/sign-out", s.signOutDashboardSession)
 		r.With(s.requireSelfServiceCredential).Post("/password", s.setOwnPassword)
 		r.With(s.requireWorkspaceAuth).Get("/workspaces", s.listWorkspaces)
 		r.With(s.requireSelfServiceCredential, s.resolveOptionalWorkspaceCapability(core.CapabilityViewWorkspace)).Get("/me", s.getCallerIdentity)
@@ -925,7 +924,7 @@ func (s *Server) requireMutationCapability(capability core.Capability) func(http
 				var err error
 				credential, err = s.authenticateHumanCredential(w, r)
 				if err != nil {
-					writeCredentialVerificationError(w, err)
+					writeCredentialVerificationError(w, r, err)
 					return
 				}
 				ok = true
@@ -948,8 +947,7 @@ func (s *Server) requireMutationCapability(capability core.Capability) func(http
 				}
 				allowed, err := s.Memberships.AuthorizeWorkspace(ctx, credential.OwnerUserID, workspaceID, capability)
 				if err != nil {
-					log.Printf("authorize workspace mutation: %v", err)
-					http.Error(w, "internal server error", http.StatusInternalServerError)
+					writeStoreFailure(w, r, err)
 					return
 				}
 				if !allowed {
@@ -968,8 +966,7 @@ func (s *Server) requireMutationCapability(capability core.Capability) func(http
 				if s.Credentials != nil && s.Memberships != nil {
 					allowed, err := s.Memberships.AuthorizeDeployment(ctx, credential.OwnerUserID, capability)
 					if err != nil {
-						log.Printf("authorize deployment mutation: %v", err)
-						http.Error(w, "internal server error", http.StatusInternalServerError)
+						writeStoreFailure(w, r, err)
 						return
 					}
 					if !allowed {
@@ -1003,7 +1000,7 @@ func (s *Server) withHumanCredential(w http.ResponseWriter, r *http.Request) (*h
 		var err error
 		credential, err = s.authenticateHumanCredential(w, r)
 		if err != nil {
-			writeCredentialVerificationError(w, err)
+			writeCredentialVerificationError(w, r, err)
 			return r, false
 		}
 	}
@@ -1033,8 +1030,8 @@ func (s *Server) requireSelfServiceCredential(next http.Handler) http.Handler {
 	return s.selfServiceCredential(next, logCredentialVerificationFailure)
 }
 
-// logCredentialVerificationFailure is the self-service class's log line for
-// a verification failure that is not a refused credential.
+// logCredentialVerificationFailure is the log line of a verification failure
+// that is not a refused credential.
 func logCredentialVerificationFailure(r *http.Request, err error) {
 	log.Printf("httpapi: credential verification failed: request_id=%q method=%s path=%q error=%q", middleware.GetReqID(r.Context()), r.Method, r.URL.Path, redactedErrorLogText(err))
 }
@@ -1046,10 +1043,7 @@ func (s *Server) selfServiceCredential(next http.Handler, logFailure func(*http.
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		credential, err := s.authenticateHumanCredential(w, r)
 		if err != nil {
-			if !errors.Is(err, core.ErrInvalidCredential) {
-				logFailure(r, err)
-			}
-			writeCredentialVerificationError(w, err)
+			writeCredentialVerificationErrorLogged(w, r, err, logFailure)
 			return
 		}
 		if credential.Kind != core.CredentialUser {
@@ -1089,8 +1083,7 @@ func (s *Server) requireWorkspaceCapability(capability core.Capability) func(htt
 			}
 			allowed, err := s.Memberships.AuthorizeWorkspace(r.Context(), credential.OwnerUserID, workspaceID, capability)
 			if err != nil {
-				log.Printf("authorize workspace capability: %v", err)
-				http.Error(w, "internal server error", http.StatusInternalServerError)
+				writeStoreFailure(w, r, err)
 				return
 			}
 			if !allowed {
@@ -1140,7 +1133,7 @@ func (s *Server) requireMCPAuth(next http.Handler) http.Handler {
 			return
 		}
 		if !errors.Is(verifyErr, core.ErrInvalidCredential) {
-			writeCredentialVerificationError(w, verifyErr)
+			writeCredentialVerificationError(w, r, verifyErr)
 			return
 		}
 		w.Header().Set("WWW-Authenticate", "Bearer")
@@ -1175,7 +1168,7 @@ func (s *Server) authenticateHumanCredential(w http.ResponseWriter, r *http.Requ
 	// SessionExpiresAt is nonzero only when this verification's refresh won,
 	// so the cookie is re-set exactly when the stored expiry moved
 	// (component-identity-membership).
-	if err == nil && !credential.SessionExpiresAt.IsZero() {
+	if err == nil && !credential.SessionExpiresAt.IsZero() && !holdsSessionRefreshCookie(r) {
 		setDashboardSessionCookie(w, r, s.InvitationDelivery.PublicURL, cookie.Value, credential.SessionExpiresAt)
 	}
 	return credential, err
@@ -1220,12 +1213,23 @@ func (s *Server) verifyCredential(ctx context.Context, provided string) (core.Au
 	return core.AuthenticatedCredential{}, core.ErrInvalidCredential
 }
 
-func writeCredentialVerificationError(w http.ResponseWriter, err error) {
+// writeCredentialVerificationError answers a credential that was not verified.
+// A refused credential is a 401. Any other error is a failure to check it, so it
+// is logged and answers a generic 500.
+func writeCredentialVerificationError(w http.ResponseWriter, r *http.Request, err error) {
+	writeCredentialVerificationErrorLogged(w, r, err, logCredentialVerificationFailure)
+}
+
+// writeCredentialVerificationErrorLogged is writeCredentialVerificationError
+// with the log line given by logFailure. It is the only place that logs the
+// failure, so a request writes one line.
+func writeCredentialVerificationErrorLogged(w http.ResponseWriter, r *http.Request, err error, logFailure func(*http.Request, error)) {
 	if errors.Is(err, core.ErrInvalidCredential) {
 		w.Header().Set("WWW-Authenticate", "Bearer")
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
+	logFailure(r, err)
 	http.Error(w, "credential verification failed", http.StatusInternalServerError)
 }
 

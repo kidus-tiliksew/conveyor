@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/go-chi/chi/v5/middleware"
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/gitx"
@@ -35,8 +36,7 @@ func (s *Server) getWorkspaceConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		log.Printf("get workspace config: %v", err)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+		writeStoreFailure(w, r, err)
 		return
 	}
 	if s.Deployment != nil {
@@ -62,14 +62,12 @@ func (s *Server) getWorkspaceConfig(w http.ResponseWriter, r *http.Request) {
 	record.Document.Repos = append([]config.Repo{}, record.Document.Repos...)
 	config.StoredRepositoryDefaults(record.Document.Repos)
 	if err := s.attachRepositoryInstallTasks(r.Context(), record.Document.Repos); err != nil {
-		log.Printf("get repository install tasks: %v", err)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+		writeStoreFailure(w, r, err)
 		return
 	}
 	warnings, err := s.riskPolicyWarnings(r.Context(), record.Document.RiskPolicy)
 	if err != nil {
-		log.Printf("get workspace config risk policy warning: %v", err)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+		writeStoreFailure(w, r, err)
 		return
 	}
 	w.Header().Set("ETag", fmt.Sprintf("\"%d\"", record.Version))
@@ -152,8 +150,7 @@ func (s *Server) putWorkspaceConfig(w http.ResponseWriter, r *http.Request) {
 		return nil
 	})
 	if err != nil {
-		log.Printf("lock repository registration: %v", err)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+		writeStoreFailure(w, r, err)
 	}
 }
 
@@ -255,8 +252,7 @@ func (s *Server) putWorkspaceConfigLocked(w http.ResponseWriter, r *http.Request
 	// nothing.
 	warnings, err := s.riskPolicyWarnings(r.Context(), next.RiskPolicy)
 	if err != nil {
-		log.Printf("update workspace config risk policy warning: %v", err)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+		writeStoreFailure(w, r, err)
 		return
 	}
 	receipt, err := s.ConfigStore.UpdateWorkspaceConfig(r.Context(), expected, next)
@@ -271,8 +267,7 @@ func (s *Server) putWorkspaceConfigLocked(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if err != nil {
-		log.Printf("update workspace config: %v", err)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+		writeStoreFailure(w, r, err)
 		return
 	}
 	var install []config.Repo
@@ -282,14 +277,21 @@ func (s *Server) putWorkspaceConfigLocked(w http.ResponseWriter, r *http.Request
 		}
 	}
 	if err := s.fileRepositoryInstallTasks(r.Context(), install); err != nil {
-		log.Printf("file repository install task: %v", err)
+		// The configuration is saved. A task that intake itself could not make
+		// stays pending, and a failed store answers like any other.
+		var refused *taskCreateError
+		if !errors.As(err, &refused) || refused.cause != nil {
+			writeTaskCreateError(w, r, err)
+			return
+		}
+		log.Printf("httpapi: repository install task not filed: request_id=%q error=%q", middleware.GetReqID(r.Context()), redactedErrorLogText(err))
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "repository_install_pending", "message": repositoryInstallPendingMessage, "version": receipt.Version})
 		return
 	}
 	receipt.Document.Repos = append([]config.Repo{}, receipt.Document.Repos...)
 	config.StoredRepositoryDefaults(receipt.Document.Repos)
 	if err := s.attachRepositoryInstallTasks(r.Context(), receipt.Document.Repos); err != nil {
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+		writeStoreFailure(w, r, err)
 		return
 	}
 	w.Header().Set("ETag", fmt.Sprintf("\"%d\"", receipt.Version))

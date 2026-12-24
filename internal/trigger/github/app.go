@@ -242,13 +242,29 @@ type AppStore interface {
 	GetWorkspaceGitHubAppForUse(context.Context, string) (core.WorkspaceGitHubAppCredential, error)
 }
 
+// appStatusStore is the part of an App store that can state that a workspace
+// has no App, which is not a failure.
+type appStatusStore interface {
+	GetWorkspaceGitHubAppStatus(context.Context, string) (core.WorkspaceGitHubAppStatus, error)
+}
+
+// WorkspaceToken returns the token of the workspace's App. A workspace with no
+// App is a permission failure, because connecting one is the remedy. A failed
+// read says nothing about the App, so it stays the store's error and never
+// reads as a refusal of GitHub. This package cannot name the store's error for
+// a missing row, so the store's status read decides which of the two it was.
 func (c *AppClient) WorkspaceToken(ctx context.Context, st AppStore, workspace string) (string, error) {
 	if st == nil {
 		return "", AppPermission(workspace)
 	}
 	app, err := st.GetWorkspaceGitHubAppForUse(ctx, workspace)
 	if err != nil {
-		return "", AppPermission(workspace)
+		if statuses, ok := st.(appStatusStore); ok {
+			if status, statusErr := statuses.GetWorkspaceGitHubAppStatus(ctx, workspace); statusErr == nil && !status.Connected {
+				return "", AppPermission(workspace)
+			}
+		}
+		return "", err
 	}
 	return c.Token(ctx, workspace, app)
 }
@@ -258,7 +274,7 @@ func (c *AppClient) WorkspaceToken(ctx context.Context, st AppStore, workspace s
 // permission failure names the repository that the act addressed, because the
 // token request itself knows none. With no slug nothing can be named or
 // checked, so the token answers alone. Every other failure keeps its category
-// and its reset time.
+// and its reset time, and a failed store read stays the store's error.
 func (c *AppClient) RepositoryToken(ctx context.Context, st AppStore, workspace string, slugs ...string) (string, error) {
 	first := ""
 	if len(slugs) > 0 {

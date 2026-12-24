@@ -2,13 +2,12 @@ package httpapi
 
 import (
 	"errors"
-	"log"
+	"fmt"
 	"net/http"
 	"sort"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/go-chi/chi/v5/middleware"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
@@ -93,22 +92,21 @@ func (s *Server) approveCratePlans(w http.ResponseWriter, r *http.Request) {
 
 // writeCratePlanApprovalFailure answers the failure that ended a batch with
 // the status, code, and details the failure has on a single task, the task it
-// happened on, and the approvals that had already committed.
+// happened on, and the approvals that had already committed. A store failure
+// keeps this JSON answer instead of the plain text one, so the person still
+// learns which approvals stand.
 func writeCratePlanApprovalFailure(w http.ResponseWriter, r *http.Request, taskID string, result cratePlanApprovalResponse, err error) {
 	var riskOpen *store.PlanRiskRatingOpenError
 	status, body := http.StatusInternalServerError, map[string]any{"error": "internal_error", "message": "internal server error"}
 	switch {
 	case errors.As(err, &riskOpen):
 		status, body = http.StatusConflict, planRiskRatingOpenBody(riskOpen)
-	case errors.Is(err, store.ErrRetryable):
-		w.Header().Set("Retry-After", "1")
-		status, body = http.StatusServiceUnavailable, map[string]any{"error": "retryable", "message": storeRetryableMessage}
 	case errors.Is(err, store.ErrNotFound):
 		status, body = http.StatusNotFound, map[string]any{"error": "task_not_found", "message": "The task was not found."}
 	case isOperationRefusal(err):
 		status, body = http.StatusConflict, map[string]any{"error": "plan_approval_refused", "message": err.Error()}
 	default:
-		log.Printf("httpapi: crate plan approval failed: request_id=%q task=%q error=%q", middleware.GetReqID(r.Context()), taskID, redactedErrorLogText(err))
+		logStoreFailure(r, fmt.Errorf("approve the plan of task %s: %w", taskID, err))
 	}
 	body["task_id"] = taskID
 	body["approved_task_ids"] = result.ApprovedTaskIDs

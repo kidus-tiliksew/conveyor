@@ -80,17 +80,12 @@ func (s *Server) revokeReplyLink(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// writeReplyLinkError maps the store's answers: 503 retryable with
-// Retry-After when the store asks the caller to send again
-// (component-persistence invariant 8), 409 crate_closed for a closed crate,
-// and the crate route answers for every other refusal. Any other failure
-// answers 500 through writeStoreFailure (DEC-105).
+// writeReplyLinkError maps the store's answers: 409 crate_closed for a closed
+// crate, and the crate route answers for every other refusal. Any other failure
+// answers 500 through writeStoreFailure.
 func writeReplyLinkError(w http.ResponseWriter, r *http.Request, err error) {
 	var closed *store.CrateClosedError
 	switch {
-	case errors.Is(err, store.ErrRetryable):
-		w.Header().Set("Retry-After", "1")
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "retryable", "message": storeRetryableMessage})
 	case errors.As(err, &closed):
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "crate_closed", "crate_id": closed.ID, "message": "The crate is closed, so it can have no reply link."})
 	default:

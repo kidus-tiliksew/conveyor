@@ -208,7 +208,13 @@ func TestIntakeExplicitTitleRedaction(t *testing.T) {
 		}
 		for _, key := range keys {
 			_, _, refusal := door.file(t, key, held)
-			if !strings.Contains(refusal, "task title redaction is unavailable") || strings.Contains(refusal, titleStoredKey) {
+			// An agent's tool result keeps its fixed text. A person's request gets
+			// the generic error of every store failure.
+			want := "Internal Server Error: internal server error\n"
+			if door.name == "mcp" {
+				want = "task title redaction is unavailable"
+			}
+			if refusal != want {
 				t.Fatalf("%s %s: refusal=%q", door.name, key, refusal)
 			}
 		}

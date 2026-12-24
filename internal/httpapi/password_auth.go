@@ -129,7 +129,7 @@ func (s *Server) signInWithPassword(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, passwordSignInRefusal, http.StatusUnauthorized)
 			return
 		}
-		http.Error(w, "sign-in unavailable", http.StatusInternalServerError)
+		writeStoreFailure(w, r, err)
 		return
 	}
 	setDashboardSessionCookie(w, r, s.InvitationDelivery.PublicURL, session.Value, session.ExpiresAt)
@@ -166,6 +166,7 @@ func (s *Server) setOwnPassword(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, core.ErrInvalidCredential):
 			http.Error(w, "session unavailable", http.StatusUnauthorized)
 		default:
+			logStoreFailure(r, err)
 			http.Error(w, "could not update password", http.StatusInternalServerError)
 		}
 		return

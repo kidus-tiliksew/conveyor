@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"net/http"
 	"net/mail"
 	"regexp"
@@ -99,14 +98,10 @@ func (s *Server) requireInstanceAdministration(next http.Handler) http.Handler {
 func (s *Server) requireHumanAdministration(operation string, authorize func(context.Context, string) (bool, error), next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		credential, err := s.authenticateHumanCredential(w, r)
-		if err != nil && !errors.Is(err, core.ErrInvalidCredential) {
+		if err != nil {
 			// A failed read decides nothing about the credential, so it is a
 			// server error and never a refusal.
-			writeStoreFailure(w, r, err)
-			return
-		}
-		if err != nil {
-			writeCredentialVerificationError(w, err)
+			writeAdministrationCredentialError(w, r, err)
 			return
 		}
 		if credential.Kind != core.CredentialUser {
@@ -130,6 +125,17 @@ func (s *Server) requireHumanAdministration(operation string, authorize func(con
 		}
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
+}
+
+// writeAdministrationCredentialError answers a credential that an
+// administration route did not verify. These routes answer a failed check with
+// the one generic error of every other store failure.
+func writeAdministrationCredentialError(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, core.ErrInvalidCredential) {
+		writeCredentialVerificationError(w, r, err)
+		return
+	}
+	writeStoreFailure(w, r, err)
 }
 
 // provisionIdentityUser answers the same acknowledgement for a new, an
@@ -167,8 +173,7 @@ func (s *Server) provisionIdentityUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, err := s.IdentityProvisioner.ProvisionIdentityUser(r.Context(), request.Email, request.DisplayName); err != nil && err.Error() != provisionedAccountDeactivatedError {
-		log.Printf("provision identity user: %v", err)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+		writeStoreFailure(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, provisioningAcknowledgement)
@@ -226,8 +231,7 @@ func (s *Server) listWorkspaces(w http.ResponseWriter, r *http.Request) {
 	}
 	items, err := s.Memberships.ListWorkspacesForUser(r.Context(), credential.OwnerUserID)
 	if err != nil {
-		log.Printf("handle workspace request: %v", err)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+		writeStoreFailure(w, r, err)
 		return
 	}
 	writeWorkspaceMembershipPage(w, page, items)
@@ -246,8 +250,7 @@ func (s *Server) listWorkspaceMembers(w http.ResponseWriter, r *http.Request) {
 	workspaceID, _ := store.WorkspaceFromContext(r.Context())
 	items, err := s.Memberships.ListWorkspaceMembers(r.Context(), credential.OwnerUserID, workspaceID)
 	if err != nil {
-		log.Printf("handle workspace request: %v", err)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+		writeStoreFailure(w, r, err)
 		return
 	}
 	writeWorkspaceMembershipPage(w, page, items)
@@ -269,8 +272,7 @@ func (s *Server) listWorkspaceInvitations(w http.ResponseWriter, r *http.Request
 	workspaceID, _ := store.WorkspaceFromContext(r.Context())
 	items, err := s.Memberships.ListWorkspaceInvitations(r.Context(), workspaceID)
 	if err != nil {
-		log.Printf("list workspace invitations: %v", err)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+		writeStoreFailure(w, r, err)
 		return
 	}
 	if items == nil {
@@ -298,14 +300,11 @@ func (s *Server) grantWorkspaceMembership(w http.ResponseWriter, r *http.Request
 	workspaceID, _ := store.WorkspaceFromContext(r.Context())
 	result, err := s.Memberships.GrantWorkspaceRole(r.Context(), request.Email, workspaceID, request.Role)
 	if err != nil {
-		if errors.Is(err, store.ErrLastWorkspaceOperator) {
-			writeJSON(w, http.StatusConflict, map[string]string{
-				"error":   "last_workspace_operator",
-				"message": "cannot demote the sole workspace operator; grant another operator first",
-			})
+		if field, message, refused := grantInputRefusal(err); refused {
+			writeValidationError(w, field, errors.New(message))
 			return
 		}
-		writeValidationError(w, "membership", err)
+		writeMembershipError(w, r, err)
 		return
 	}
 	// Only an invitation receives a sign-in link. A grant to an existing
@@ -328,14 +327,48 @@ func (s *Server) grantWorkspaceMembership(w http.ResponseWriter, r *http.Request
 func (s *Server) revokeWorkspaceMembership(w http.ResponseWriter, r *http.Request) {
 	workspaceID, _ := store.WorkspaceFromContext(r.Context())
 	if err := s.Memberships.RevokeWorkspaceRole(r.Context(), chi.URLParam(r, "user_id"), workspaceID); err != nil {
-		if errors.Is(err, store.ErrLastWorkspaceOperator) {
-			writeJSON(w, http.StatusConflict, map[string]string{"error": "last_workspace_operator", "message": err.Error()})
-			return
-		}
-		http.Error(w, err.Error(), http.StatusNotFound)
+		writeMembershipError(w, r, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// grantInputRefusal returns the field and the fixed message of a grant input
+// that the store refused. An unknown field is not an input the caller can
+// correct, so it stays a failure.
+func grantInputRefusal(err error) (field, message string, refused bool) {
+	var input *store.GrantInputError
+	if !errors.As(err, &input) {
+		return "", "", false
+	}
+	switch input.Field {
+	case store.GrantInputActor:
+		return input.Field, "an actor is required", true
+	case store.GrantInputEmail:
+		return input.Field, "email must be a valid normalized address", true
+	case store.GrantInputRole:
+		return input.Field, "role must be viewer, executor, contributor, maintainer, or operator", true
+	case store.GrantInputCredential:
+		return input.Field, "authenticated user credential is required", true
+	}
+	return "", "", false
+}
+
+// writeMembershipError answers an error of a role change or removal: the sole
+// operator keeps the role, a missing workspace or member gets the one hidden
+// answer, and anything else is a store failure.
+func writeMembershipError(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case errors.Is(err, store.ErrLastWorkspaceOperator):
+		writeJSON(w, http.StatusConflict, map[string]string{
+			"error":   "last_workspace_operator",
+			"message": "cannot demote the sole workspace operator; grant another operator first",
+		})
+	case errors.Is(err, store.ErrNotFound):
+		writeWorkspaceNotFound(w)
+	default:
+		writeStoreFailure(w, r, err)
+	}
 }
 
 func (s *Server) revokeWorkspaceInvitation(w http.ResponseWriter, r *http.Request) {
@@ -345,8 +378,7 @@ func (s *Server) revokeWorkspaceInvitation(w http.ResponseWriter, r *http.Reques
 			writeWorkspaceNotFound(w)
 			return
 		}
-		log.Printf("revoke workspace invitation: %v", err)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+		writeStoreFailure(w, r, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -360,10 +392,20 @@ func (s *Server) getWorkspaceRecord(w http.ResponseWriter, r *http.Request) {
 	}
 	item, err := s.Workspaces.GetWorkspace(r.Context(), id)
 	if err != nil {
-		writeWorkspaceNotFound(w)
+		writeWorkspaceReadError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, item)
+}
+
+// writeWorkspaceReadError answers a failed read of one workspace record. Only a
+// missing workspace gets the hidden answer, so an outage never reads as one.
+func writeWorkspaceReadError(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, store.ErrNotFound) {
+		writeWorkspaceNotFound(w)
+		return
+	}
+	writeStoreFailure(w, r, err)
 }
 
 func (s *Server) createWorkspace(w http.ResponseWriter, r *http.Request) {
@@ -480,8 +522,7 @@ func (s *Server) createWorkspace(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.EnsureWorkspaceQueues != nil {
 		if err := s.EnsureWorkspaceQueues(request.ID, next); err != nil {
-			log.Printf("handle workspace request: %v", err)
-			http.Error(w, "internal server error", http.StatusInternalServerError)
+			writeStoreFailure(w, r, err)
 			return
 		}
 	}
@@ -494,8 +535,7 @@ func (s *Server) createWorkspace(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		log.Printf("handle workspace request: %v", err)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+		writeStoreFailure(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, created)
@@ -539,8 +579,7 @@ func (s *Server) resolveWorkspaceContext(next http.Handler) http.Handler {
 			if explicit != "" {
 				member, err := s.Memberships.AuthorizeWorkspace(ctx, credential.OwnerUserID, explicit, core.CapabilityViewWorkspace)
 				if err != nil {
-					log.Printf("handle workspace request: %v", err)
-					http.Error(w, "internal server error", http.StatusInternalServerError)
+					writeStoreFailure(w, r, err)
 					return
 				}
 				if !member {
@@ -553,8 +592,7 @@ func (s *Server) resolveWorkspaceContext(next http.Handler) http.Handler {
 			var err error
 			items, err = s.Memberships.ListWorkspacesForUser(ctx, credential.OwnerUserID)
 			if err != nil {
-				log.Printf("handle workspace request: %v", err)
-				http.Error(w, "internal server error", http.StatusInternalServerError)
+				writeStoreFailure(w, r, err)
 				return
 			}
 		} else {

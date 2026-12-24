@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"log"
 	"net/http"
 	"strings"
 
@@ -107,18 +106,11 @@ func writeRestartError(w http.ResponseWriter, r *http.Request, err error) {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "task_branch_conflict", "message": err.Error()})
 	case errors.Is(err, store.ErrTaskAlreadyStartedOver):
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "task_already_started_over", "message": "task already has a successor; read it with GET /v1/tasks/{id}"})
-	case errors.Is(err, store.ErrRetryable):
-		w.Header().Set("Retry-After", "1")
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "retryable", "message": err.Error()})
 	case errors.Is(err, store.ErrNotFound):
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found", "message": "task not found"})
 	default:
-		log.Printf("start task over: %v", err)
-		writeRestartInternalError(w, r)
+		// The person quotes this ID to the operator, who finds the cause by it.
+		w.Header().Set("X-Request-Id", middleware.GetReqID(r.Context()))
+		writeStoreFailure(w, r, err)
 	}
-}
-
-func writeRestartInternalError(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("X-Request-Id", middleware.GetReqID(r.Context()))
-	writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal_error", "message": "internal server error"})
 }

@@ -412,19 +412,16 @@ func feedbackActRoutes() []actRoute {
 }
 
 // TestFeedbackReportActAnswersMatchTheStore proves, for each of the five act
-// routes, that an answer says "send it again" only when nothing was
-// written, and that once an act has committed no later step turns its answer
-// into an error, so the caller learns that it succeeded whenever the answer
-// reaches it (component-persistence invariant 8; component-feedback-reports
-// v4 invariants 17 to 20). Each answer shows the act's effect. The store reads the answer in the act's own
+// routes, that no answer asks for the act again, and that once an act has
+// committed no later step turns its answer into an error, so the caller learns
+// that it succeeded whenever the answer reaches it. Each answer shows the act's effect. The store reads the answer in the act's own
 // transaction, so each step after the commit is driven here with a fault:
 // a report read that answers retryable or fails, a request cancelled right
 // after the commit, and a connection that is gone when the answer is
 // written. The act still answers 200 with the served report as it stands
 // after the act, or, with no connection, is recorded and still asks the
 // linking job. A failure before the commit (retryable, any other store
-// error, a cancelled request) writes nothing and answers 503 retryable or a
-// generic 500. An act that changes nothing, and a refused act, answer from
+// error, a cancelled request) writes nothing and answers the generic 500. An act that changes nothing, and a refused act, answer from
 // the act alone while every read fails.
 func TestFeedbackReportActAnswersMatchTheStore(t *testing.T) {
 	h := newReportRoutesHarness(t)
@@ -510,31 +507,22 @@ func TestFeedbackReportActAnswersMatchTheStore(t *testing.T) {
 			}
 		}
 
-		// A failure before the commit writes nothing; only a retryable one
-		// asks for the request again.
+		// A failure before the commit writes nothing, and none asks for the
+		// request again.
 		for _, fault := range []struct {
-			name   string
-			err    error
-			status int
-			code   string
+			name string
+			err  error
 		}{
-			{"the act answers retryable", fmt.Errorf("%w: lock wait", store.ErrRetryable), http.StatusServiceUnavailable, "retryable"},
-			{"the act fails", errors.New("write failed"), http.StatusInternalServerError, ""},
-			{"the request is cancelled before the commit", context.Canceled, http.StatusInternalServerError, ""},
+			{"the act answers retryable", fmt.Errorf("%w: lock wait", store.ErrRetryable)},
+			{"the act fails", errors.New("write failed")},
+			{"the request is cancelled before the commit", context.Canceled},
 		} {
 			reportID, method, path, body, _ := fresh()
 			before, _ := h.reportActState(reportID)
 			h.server.Store = &actFaultStore{Backend: base, actErr: fault.err}
 			response := request(reportID, method, path, body)
 			h.server.Store = base
-			if response.Code != fault.status {
-				t.Fatalf("%s, %s: status=%d body=%s, want %d", route.name, fault.name, response.Code, response.Body, fault.status)
-			}
-			if fault.code != "" {
-				requireJSONError(t, response, fault.status, fault.code)
-			} else if strings.Contains(response.Body.String(), "retryable") {
-				t.Fatalf("%s, %s: a failure that is not retryable asks for the request again: %s", route.name, fault.name, response.Body)
-			}
+			requireGenericStoreFailure(t, route.name+", "+fault.name, response)
 			if after, _ := h.reportActState(reportID); after != before {
 				t.Fatalf("%s, %s: a refused write recorded something", route.name, fault.name)
 			}

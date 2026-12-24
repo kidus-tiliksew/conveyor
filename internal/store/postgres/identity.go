@@ -266,6 +266,10 @@ func provisionIdentityUserInTx(ctx context.Context, tx pgx.Tx, q *db.Queries, em
 		return db.User{}, err
 	}
 	if row.Status != "active" {
+		if byLink {
+			// A link to a deactivated account is refused like an unknown link.
+			return db.User{}, core.ErrInvalidCredential
+		}
 		return db.User{}, errors.New("provisioned account is deactivated")
 	}
 	if err := redeemWorkspaceInvitations(ctx, tx, q, row, byLink); err != nil {
@@ -665,7 +669,7 @@ func (s *Store) RedeemSignInLink(ctx context.Context, candidate string) (core.Da
 		// issuance uses, so redemption cannot deadlock against a concurrent
 		// issuance or resend. The conditional UPDATE still decides the winner.
 		if err := tx.QueryRow(ctx, `SELECT email FROM invitation_signin_tokens WHERE token_hash=$1`, hash[:]).Scan(&email); err != nil {
-			return notFound(err, "sign-in link")
+			return unusableLink(err)
 		}
 		if err := lockIdentityEmail(ctx, tx, email); err != nil {
 			return err
@@ -674,7 +678,7 @@ func (s *Store) RedeemSignInLink(ctx context.Context, candidate string) (core.Da
 			return err
 		}
 		if err := tx.QueryRow(ctx, `UPDATE invitation_signin_tokens SET redeemed_at=now() WHERE token_hash=$1 AND redeemed_at IS NULL AND expires_at>now() RETURNING id,email,user_id`, hash[:]).Scan(&linkID, &email, &userID); err != nil {
-			return notFound(err, "sign-in link")
+			return unusableLink(err)
 		}
 		if userID == nil {
 			row, err := provisionIdentityUserInTx(ctx, tx, q, email, email, true)
@@ -688,7 +692,7 @@ func (s *Store) RedeemSignInLink(ctx context.Context, candidate string) (core.Da
 			}
 		}
 		if err := tx.QueryRow(ctx, `SELECT id,email,display_name,status,created_at FROM users WHERE id=$1 AND status='active'`, *userID).Scan(&user.ID, &user.Email, &user.DisplayName, &user.Status, &user.CreatedAt); err != nil {
-			return err
+			return unusableLink(err)
 		}
 		var mintErr error
 		session, mintErr = mintDashboardSession(ctx, tx, *userID, true)
@@ -702,9 +706,19 @@ func (s *Store) RedeemSignInLink(ctx context.Context, candidate string) (core.Da
 		return insertDeploymentEvent(userActorContext(ctx, *userID), q, db.InsertDeploymentEventParams{Kind: "identity.dashboard_session_created", ActorID: store.UserActorID(*userID), ActorRole: string(core.ActorUser), PayloadJson: core.JSONPayload(map[string]any{"session_id": session.ID}), At: at})
 	})
 	if err != nil {
-		return core.DashboardSession{}, core.IdentityUser{}, core.ErrInvalidCredential
+		return core.DashboardSession{}, core.IdentityUser{}, err
 	}
 	return session, user, nil
+}
+
+// unusableLink answers a missing link row or a missing active account as an
+// invalid link. Every other error stays a failure of the store, so an outage
+// never reads as a refused link.
+func unusableLink(err error) error {
+	if errors.Is(err, pgx.ErrNoRows) {
+		return core.ErrInvalidCredential
+	}
+	return err
 }
 
 // SignInWithPassword never provisions an account. Missing, deactivated, and

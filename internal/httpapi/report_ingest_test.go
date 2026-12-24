@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -760,11 +759,9 @@ func TestFeedbackReportStoredSecretBeforeReservation(t *testing.T) {
 
 // TestFeedbackReportStoreCallFailures covers every store call of the report
 // route: the key check, the read of stored secrets, the repository check, and
-// the write. Each answers store.ErrRetryable with 503 retryable and
-// Retry-After: 1, and any other error with a generic 500. Neither answer
-// repeats store text, records anything, or holds a rate slot, so an
-// immediate valid resend is accepted (component-feedback-reports, Refusals;
-// component-persistence invariant 8; DEC-105(1)).
+// the write. Each answers store.ErrRetryable and any other error with the same
+// generic 500 and asks for no retry. Neither answer repeats store text, records
+// anything, or holds a rate slot, so an immediate valid resend is accepted.
 func TestFeedbackReportStoreCallFailures(t *testing.T) {
 	h := newFeedbackHarness(t)
 	logs := captureStandardLog(t)
@@ -772,24 +769,23 @@ func TestFeedbackReportStoreCallFailures(t *testing.T) {
 	// The entry names a repository, so every call runs.
 	body := reportBody(reportEntryJSON("named", `"repository":"app"`))
 	for _, call := range []struct {
-		name    string
-		set     func(*feedbackReportStore, error)
-		failure string
+		name string
+		set  func(*feedbackReportStore, error)
 	}{
 		{"key check", func(f *feedbackReportStore, err error) {
 			f.checkKey = func(context.Context, string) (store.VerifiedEnvironmentKey, error) {
 				return store.VerifiedEnvironmentKey{}, err
 			}
-		}, "credential verification failed"},
+		}},
 		{"stored-secret read", func(f *feedbackReportStore, err error) {
 			f.secrets = func(context.Context) ([]string, error) { return nil, err }
-		}, "internal server error"},
+		}},
 		{"repository check", func(f *feedbackReportStore, err error) {
 			f.checkRepositories = func(context.Context, store.FeedbackReportBatch) error { return err }
-		}, "internal server error"},
+		}},
 		{"write", func(f *feedbackReportStore, err error) {
 			f.record = func(context.Context, store.FeedbackReportBatch) error { return err }
-		}, "internal server error"},
+		}},
 	} {
 		for _, retryable := range []bool{true, false} {
 			h.advance(feedbackSignalWindow)
@@ -802,15 +798,7 @@ func TestFeedbackReportStoreCallFailures(t *testing.T) {
 			h.use(failing)
 			before := h.reportStored()
 			response := h.sendReport(h.key.Value, body)
-			if retryable {
-				var answer map[string]string
-				decodeEnvironmentBody(t, response, &answer)
-				if response.Code != http.StatusServiceUnavailable || response.Header().Get("Retry-After") != "1" || !maps.Equal(answer, map[string]string{"error": "retryable", "message": storeRetryableMessage}) {
-					t.Fatalf("retryable %s: status=%d headers=%v body=%s, want 503 retryable", call.name, response.Code, response.Header(), response.Body)
-				}
-			} else if response.Code != http.StatusInternalServerError || strings.TrimSpace(response.Body.String()) != call.failure {
-				t.Fatalf("failed %s: status=%d body=%s, want the generic 500", call.name, response.Code, response.Body)
-			}
+			requireGenericStoreFailure(t, fmt.Sprintf("%s, retryable=%v", call.name, retryable), response)
 			if after := h.reportStored(); after != before {
 				t.Fatalf("a failed %s changed a record:\nbefore %s\nafter  %s", call.name, before, after)
 			}
@@ -931,9 +919,7 @@ func TestFeedbackReportKeyCheckLimit(t *testing.T) {
 	}})
 	before := h.reportStored()
 	response := h.sendReport(h.key.Value, feedbackMinimalReport)
-	if response.Code != http.StatusInternalServerError || strings.TrimSpace(response.Body.String()) != "credential verification failed" {
-		t.Fatalf("slow key check: status=%d body=%s, want the generic 500", response.Code, response.Body)
-	}
+	requireGenericStoreFailure(t, "slow key check", response)
 	if after := h.reportStored(); after != before {
 		t.Fatalf("a failed key check changed a record:\nbefore %s\nafter  %s", before, after)
 	}
@@ -980,10 +966,9 @@ func TestFeedbackReportUnavailableStore(t *testing.T) {
 	}
 }
 
-// TestFeedbackReportStoreFailures covers the retryable 503, the generic 500,
-// and a key that loses its validity after the check. None records anything,
-// starts a window, or repeats store text (component-feedback-reports,
-// Refusals; DEC-105(1)).
+// TestFeedbackReportStoreFailures covers a retryable and a plain store failure,
+// which answer the same generic 500, and a key that loses its validity after the
+// check. None records anything, starts a window, or repeats store text.
 func TestFeedbackReportStoreFailures(t *testing.T) {
 	h := newFeedbackHarness(t)
 	logs := captureStandardLog(t)
@@ -993,16 +978,9 @@ func TestFeedbackReportStoreFailures(t *testing.T) {
 	before := h.reportStored()
 	failure = fmt.Errorf("%s: %w", detail, store.ErrRetryable)
 	response := h.sendReport(h.key.Value, feedbackMinimalReport)
-	var body map[string]string
-	decodeEnvironmentBody(t, response, &body)
-	if response.Code != http.StatusServiceUnavailable || response.Header().Get("Retry-After") != "1" || !maps.Equal(body, map[string]string{"error": "retryable", "message": storeRetryableMessage}) {
-		t.Fatalf("retryable: status=%d headers=%v body=%s", response.Code, response.Header(), response.Body)
-	}
+	requireGenericStoreFailure(t, "retryable write", response)
 	failure = errors.New(detail)
-	response = h.sendReport(h.key.Value, feedbackMinimalReport)
-	if response.Code != http.StatusInternalServerError || strings.TrimSpace(response.Body.String()) != "internal server error" {
-		t.Fatalf("store failure: status=%d body=%s, want the generic 500", response.Code, response.Body)
-	}
+	requireGenericStoreFailure(t, "failed write", h.sendReport(h.key.Value, feedbackMinimalReport))
 	failure = store.ErrInvalidEnvironmentKey
 	h.requireUnauthorized(h.sendReport(h.key.Value, feedbackMinimalReport), "a key revoked during the request")
 	if strings.Contains(logs.String(), h.key.Value) {

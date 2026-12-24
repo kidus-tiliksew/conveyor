@@ -258,7 +258,7 @@ func TestCrateApprovePlansPartialFailure(t *testing.T) {
 	}{
 		"a store failure before the commit":  {false, errors.New(secretText), http.StatusInternalServerError, "internal_error"},
 		"a later step after the commit":      {true, errors.New(secretText), http.StatusInternalServerError, "internal_error"},
-		"a retryable conflict":               {false, fmt.Errorf("%w: "+secretText, store.ErrRetryable), http.StatusServiceUnavailable, "retryable"},
+		"a retryable conflict":               {false, fmt.Errorf("%w: "+secretText, store.ErrRetryable), http.StatusInternalServerError, "internal_error"},
 		"a task that no longer exists":       {false, fmt.Errorf("task x: %w", store.ErrNotFound), http.StatusNotFound, "task_not_found"},
 		"a refused transition":               {false, &core.ErrInvalidTransition{Space: core.TaskLifecycle, From: "merged", Command: "x"}, http.StatusConflict, "plan_approval_refused"},
 		"an open risk order after a success": {false, &store.PlanRiskRatingOpenError{TaskID: "x", PlanVersion: 1, WorkOrderID: "x-risk-1"}, http.StatusConflict, store.PlanRiskRatingOpenCode},

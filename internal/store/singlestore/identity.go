@@ -113,6 +113,10 @@ func provisionIdentity(ctx context.Context, tx *sql.Tx, email, name string, byLi
 		return u, translateBackendConflict(err)
 	}
 	if u.Status != "active" {
+		if byLink {
+			// A link to a deactivated account is refused like an unknown link.
+			return u, core.ErrInvalidCredential
+		}
 		return u, errors.New("provisioned account is deactivated")
 	}
 	rows, err := tx.QueryContext(ctx, "SELECT workspace_id,role,invited_by FROM workspace_membership_invitations WHERE email=? ORDER BY workspace_id", email)

@@ -17,7 +17,7 @@ func (s *Server) requireUserBearerAuth(next http.Handler) http.Handler {
 		}
 		credential, err := s.authenticateUserCredential(r)
 		if err != nil {
-			writeCredentialVerificationError(w, err)
+			writeCredentialVerificationError(w, r, err)
 			return
 		}
 		if credential.Kind != core.CredentialUser {
@@ -46,7 +46,7 @@ func (s *Server) requireTaskRequestChangesAuth(next http.Handler) http.Handler {
 		}
 		credential, err := s.authenticateHumanCredential(w, r)
 		if err != nil {
-			writeCredentialVerificationError(w, err)
+			writeCredentialVerificationError(w, r, err)
 			return
 		}
 		if credential.Kind != core.CredentialUser {

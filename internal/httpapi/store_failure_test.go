@@ -19,6 +19,15 @@ func storeFailureRequest(requestID string) *http.Request {
 	return request.WithContext(context.WithValue(request.Context(), middleware.RequestIDKey, requestID))
 }
 
+// requireGenericStoreFailure requires the one answer of every store failure: the
+// plain 500, which asks for no retry.
+func requireGenericStoreFailure(t *testing.T, name string, response *httptest.ResponseRecorder) {
+	t.Helper()
+	if response.Code != http.StatusInternalServerError || response.Body.String() != "internal server error\n" || len(response.Header().Values("Retry-After")) != 0 {
+		t.Fatalf("%s: status=%d Retry-After=%q body=%q, want the generic 500", name, response.Code, response.Header().Values("Retry-After"), response.Body)
+	}
+}
+
 // TestWriteStoreFailureLogsRedactedCauseWithRequestID proves the DEC-105(1)
 // writer: a generic 500, no error text in the response, and one log line with
 // the request ID and the redacted cause.
