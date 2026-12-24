@@ -998,6 +998,9 @@ func (s *Store) RecoverInterruptedReviewRoundCommand(ctx context.Context, lease 
 	actor := store.ActorFromContext(ctx)
 	for _, eligible := range recovery.EligibleOrders {
 		priorOutcome := eligible.LastAttemptOutcome
+		if !request.Automatic {
+			eligible.Checkpoint = store.AnswerCheckpoint(ctx, eligible.Checkpoint, now)
+		}
 		eligible.LastAttemptOutcome = ""
 		eligible.RetrySuppressed = false
 		eligible.RetrySuppressionReason = ""
@@ -1011,9 +1014,9 @@ func (s *Store) RecoverInterruptedReviewRoundCommand(ctx context.Context, lease 
 		eligible.ClearExecutionPins()
 		if change := request.Refreezes[eligible.ID]; change != nil {
 			eligible.ExecutionTimeoutText = change.ExecutionTimeoutText
-			command, updateErr = tx.Exec(ctx, `UPDATE work_orders SET last_attempt_outcome='',retry_suppressed=false,retry_suppression_reason='',automatic_retry_count=0,next_retry_at=NULL,queue_entered_at=$1,queue_deadline=$2,redispatch_count=redispatch_count+1,`+clearExecutionPinsSQL+`,execution_timeout=$3,updated_at=$1 WHERE workspace_id=$4 AND id=$5 AND state='queued' AND retry_suppressed=true AND session_id='' AND worker_id=''`, now, now.Add(queueTimeout), change.ExecutionTimeoutText, workspaceID, eligible.ID)
+			command, updateErr = tx.Exec(ctx, `UPDATE work_orders SET last_attempt_outcome='',retry_suppressed=false,retry_suppression_reason='',automatic_retry_count=0,next_retry_at=NULL,queue_entered_at=$1,queue_deadline=$2,redispatch_count=redispatch_count+1,`+clearExecutionPinsSQL+`,execution_timeout=$3,checkpoint=$6,updated_at=$1 WHERE workspace_id=$4 AND id=$5 AND state='queued' AND retry_suppressed=true AND session_id='' AND worker_id=''`, now, now.Add(queueTimeout), change.ExecutionTimeoutText, workspaceID, eligible.ID, checkpointJSON(eligible.Checkpoint))
 		} else {
-			command, updateErr = tx.Exec(ctx, `UPDATE work_orders SET last_attempt_outcome='',retry_suppressed=false,retry_suppression_reason='',automatic_retry_count=0,next_retry_at=NULL,queue_entered_at=$1,queue_deadline=$2,redispatch_count=redispatch_count+1,`+clearExecutionPinsSQL+`,updated_at=$1 WHERE workspace_id=$3 AND id=$4 AND state='queued' AND retry_suppressed=true AND session_id='' AND worker_id=''`, now, now.Add(queueTimeout), workspaceID, eligible.ID)
+			command, updateErr = tx.Exec(ctx, `UPDATE work_orders SET last_attempt_outcome='',retry_suppressed=false,retry_suppression_reason='',automatic_retry_count=0,next_retry_at=NULL,queue_entered_at=$1,queue_deadline=$2,redispatch_count=redispatch_count+1,`+clearExecutionPinsSQL+`,checkpoint=$5,updated_at=$1 WHERE workspace_id=$3 AND id=$4 AND state='queued' AND retry_suppressed=true AND session_id='' AND worker_id=''`, now, now.Add(queueTimeout), workspaceID, eligible.ID, checkpointJSON(eligible.Checkpoint))
 		}
 		if updateErr != nil {
 			return store.InterruptedReviewRecoveryResult{}, updateErr
@@ -1836,7 +1839,7 @@ func (s *Store) RedispatchWorkOrderCommand(ctx context.Context, lease taskops.Ta
 	if _, transitionErr := core.TransitionWorkOrder(order.State, core.WorkOrderCmdRedispatch); transitionErr != nil {
 		return core.WorkOrder{}, transitionErr
 	}
-	order, err = writeRedispatchedWorkOrder(ctx, tx, id, now, queueTimeout, 0, time.Time{}, true)
+	order, err = writeRedispatchedWorkOrder(ctx, tx, id, now, queueTimeout, 0, time.Time{}, true, store.AnswerCheckpoint(ctx, order.Checkpoint, now))
 	if err != nil {
 		return core.WorkOrder{}, err
 	}
@@ -2034,7 +2037,7 @@ func (s *Store) RecoverWorkOrderCommand(ctx context.Context, lease taskops.TaskL
 	if len(refreeze) != 0 && refreeze[0] != nil {
 		order.ExecutionTimeoutText = refreeze[0].ExecutionTimeoutText
 	}
-	order, err = writeRecoveredWorkOrder(ctx, tx, id, now, queueTimeout, direction, order.ExecutionTimeoutText, store.RecoveredAttemptOutcome(ctx, order), 0, time.Time{})
+	order, err = writeRecoveredWorkOrder(ctx, tx, id, now, queueTimeout, direction, order.ExecutionTimeoutText, store.RecoveredAttemptOutcome(ctx, order), 0, time.Time{}, store.AnswerCheckpoint(ctx, order.Checkpoint, now))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return core.WorkOrder{}, store.Refuse(core.OrderRecoveryChanged(fmt.Errorf("work order %s changed during recovery", id), order.TaskID))
 	}

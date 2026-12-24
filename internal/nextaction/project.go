@@ -694,15 +694,15 @@ func dispositionOrder(orders []core.WorkOrder) *core.WorkOrder {
 }
 
 // AtVerificationCheckpoint reports whether a verify order is queued and still
-// released at its sealed verification checkpoint. An operator recovery clears
-// the released outcome and keeps the checkpoint for history, and a later
+// released at its unanswered sealed verification checkpoint. An operator
+// recovery clears the released outcome and marks the checkpoint answered, and a later
 // claim, submission, or retirement moves the order out of the queue, so none
 // of those shapes asks for a disposition (feature-operator-next-action NA-3
 // row 10; component-work-orders, Recovery).
 func AtVerificationCheckpoint(order core.WorkOrder) bool {
 	return order.Stage == core.StageVerify && order.State == core.WorkOrderQueued &&
 		order.LastAttemptOutcome == core.WorkOrderOutcomeReleased &&
-		order.Checkpoint != nil && order.Checkpoint.Verification != nil
+		order.Checkpoint.Open() && order.Checkpoint.Verification != nil
 }
 
 func currentOrder(in Input) *core.WorkOrder {

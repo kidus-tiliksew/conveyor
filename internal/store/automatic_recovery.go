@@ -1,8 +1,10 @@
 package store
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
@@ -59,7 +61,7 @@ func DecideAutomaticRecoveryAtPlanGate(policy config.RecoveryPolicy, task core.T
 	if order.RetrySuppressionReason != "" && order.RetrySuppressionReason != core.AttemptRetriesExhaustedReason {
 		return AutomaticRecoveryDecision{Kind: AutomaticRecoveryNone}
 	}
-	if order.Checkpoint != nil {
+	if order.Checkpoint.Open() {
 		return AutomaticRecoveryDecision{Kind: AutomaticRecoveryNone}
 	}
 	if order.RecoveryRefusal != "" {
@@ -187,7 +189,7 @@ func AutomaticRecoveryDelay(n int) time.Duration {
 }
 
 // RecoverableStop is the allowlist ListElapsedWorkOrderTaskIDs mirrors in SQL.
-// A set checkpoint or any suppression reason other than attempt-retry
+// An unanswered checkpoint or any suppression reason other than attempt-retry
 // exhaustion is not recoverable. Claimed orders are recoverable only after
 // the claim lease has expired; the clock's deadline pass turns those into
 // queued orders with outcome expired before it decides. A plain release is
@@ -201,7 +203,7 @@ func RecoverableStop(order core.WorkOrder, now time.Time) bool {
 
 // PlainReleaseStop reports whether order is a queued order that an agent
 // released with no decision request: its last attempt ended released, retry
-// stays suppressed with no suppression reason, it carries no checkpoint, and
+// stays suppressed with no suppression reason, it has no unanswered stop, and
 // it is not a review seat. A released review seat belongs to its round's own
 // recovery (component-review invariant 29). A release that a plan revision
 // request made reads as a plain release in the stored row, so the decision
@@ -210,7 +212,7 @@ func RecoverableStop(order core.WorkOrder, now time.Time) bool {
 // feature-stops-clear-themselves change 1; DEC-185(1)).
 func PlainReleaseStop(order core.WorkOrder) bool {
 	return order.State == core.WorkOrderQueued && order.LastAttemptOutcome == core.WorkOrderOutcomeReleased &&
-		order.RetrySuppressed && order.RetrySuppressionReason == "" && order.Checkpoint == nil &&
+		order.RetrySuppressed && order.RetrySuppressionReason == "" && !order.Checkpoint.Open() &&
 		order.Stage != core.StageReview
 }
 
@@ -275,7 +277,7 @@ func AutomaticRecoveryDecisionOrder(order core.WorkOrder, requested PlanRevision
 }
 
 func recoverableOrder(order core.WorkOrder, now time.Time) (bool, bool) {
-	if order.Checkpoint != nil {
+	if order.Checkpoint.Open() {
 		return false, false
 	}
 	if order.RetrySuppressionReason != "" && order.RetrySuppressionReason != core.AttemptRetriesExhaustedReason {
@@ -340,6 +342,46 @@ func StampAutomaticRecovery(order *core.WorkOrder, policy config.RecoveryPolicy,
 	order.AutomaticRecoveryWindowStartedAt = windowStart
 	order.NextAutomaticRecoveryAt = time.Time{}
 	return count, windowStart
+}
+
+// NextAutomaticRecoveryRecord is the next_automatic_recovery_at value of the
+// event that records mechanical recovery number at time at: the earliest time
+// the clock could recover the order again, or nil when the bound is spent. It
+// uses the delay of the next recovery number also when the window ends sooner,
+// as the schedule does. The value is a record for a reader. It sets no
+// schedule and wakes no alarm.
+func NextAutomaticRecoveryRecord(policy config.RecoveryPolicy, number int, at time.Time) any {
+	if number >= policy.AutomaticRecoveries {
+		return nil
+	}
+	return at.UTC().Truncate(time.Microsecond).Add(AutomaticRecoveryDelay(number + 1)).Format(time.RFC3339Nano)
+}
+
+// AnswerCheckpoint returns the checkpoint that a person's recovery leaves on
+// the order: the same question, marked with the person and the time of the
+// act. Only a person answers a stop, so any other actor gets the checkpoint
+// back unchanged, and an answered one keeps its first mark. The result is a
+// copy, because receipts and earlier reads can share the pointer.
+func AnswerCheckpoint(ctx context.Context, checkpoint *core.WorkOrderCheckpoint, at time.Time) *core.WorkOrderCheckpoint {
+	actor := ActorFromContext(ctx)
+	if !checkpoint.Open() || actor.Role != core.ActorHuman || strings.TrimSpace(actor.ID) == "" {
+		return checkpoint
+	}
+	answered := *checkpoint
+	answered.Answer = &core.WorkOrderCheckpointAnswer{ActorID: actor.ID, At: at.UTC().Truncate(time.Microsecond)}
+	return &answered
+}
+
+// ReleasedCheckpoint returns the checkpoint that a release stores and records.
+// It drops an answer that the release supplied, because a session never
+// answers its own stop.
+func ReleasedCheckpoint(checkpoint *core.WorkOrderCheckpoint) *core.WorkOrderCheckpoint {
+	if checkpoint == nil || checkpoint.Answer == nil {
+		return checkpoint
+	}
+	asked := *checkpoint
+	asked.Answer = nil
+	return &asked
 }
 
 // ResetAutomaticRecoveryLedger clears the three order columns. An operator
