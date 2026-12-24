@@ -390,7 +390,7 @@ func (s *Store) setAccountStatus(ctx context.Context, email, status string) (sto
 			return store.ErrInstanceAdministratorProtected
 		}
 		if current != status {
-			if _, err := tx.ExecContext(ctx, "UPDATE users SET status=? WHERE id=?", status, userID); err != nil {
+			if _, err := activityExec(ctx, tx, "", "UPDATE users SET status=? WHERE id=?", status, userID); err != nil {
 				return translateBackendConflict(err)
 			}
 			if err := setClaim(ctx, tx, accountStatusClaimKey(userID), status); err != nil {
