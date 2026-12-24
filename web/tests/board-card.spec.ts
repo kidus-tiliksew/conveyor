@@ -535,6 +535,8 @@ test('a selected card keeps the primary border', async ({ page }) => {
   const sheet = page.getByRole('dialog', { name: 'Task detail' })
   const neighbour = (label: string) => sheet.getByRole('link', { name: label, exact: true })
   const expectOrder = async (previous: string | undefined, next: string | undefined, note: string) => {
+    if (note) await expect(sheet.getByRole('note')).toHaveText(note)
+    else await expect(sheet.getByRole('note')).toHaveCount(0)
     for (const [label, id] of [
       ['Previous task', previous],
       ['Next task', next],
@@ -542,11 +544,11 @@ test('a selected card keeps the primary border', async ({ page }) => {
       if (id) await expect(neighbour(label)).toHaveAttribute('href', `/w/demo/tasks/${id}`)
       else await expect(sheet.getByRole('button', { name: label, exact: true })).toBeDisabled()
     }
-    if (note) await expect(sheet.getByRole('note')).toHaveText(note)
-    else await expect(sheet.getByRole('note')).toHaveCount(0)
   }
   await page.goto('/w/demo/tasks/P30')
   await expect(sheet.getByRole('heading', { name: 'Task P30' })).toBeVisible()
+  // The end of the loaded Plan cards leads to the first Implement card.
+  await expect(neighbour('Next task')).toHaveAttribute('href', '/w/demo/tasks/I01')
   await expectOrder('P29', 'I01', moreInPlan)
   // The one read that opened the Board proves that the log records reads.
   expect(counts.boardReads).toHaveLength(1)
@@ -1342,6 +1344,7 @@ test('Columns load more and recover independently', async ({ browser, baseURL })
       },
     })
     await page.goto('/')
+    await expect(page.getByRole('button', { name: 'Try again' })).toBeVisible()
     await expect(page.getByRole('heading', { name: 'Could not load tasks' })).toBeVisible()
     // The first read and its one automatic retry.
     expect(counts.boardReads).toHaveLength(2)
