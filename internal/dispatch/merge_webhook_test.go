@@ -172,7 +172,7 @@ func TestApplyChecksDeliveryAutoMergesGateOffApprovedTask(t *testing.T) {
 }
 
 // TestApplyChecksDeliveryLeavesGateOnTaskUnmerged: with the merge gate on, a
-// check delivery reads only the merged short-circuit and never requests a
+// check delivery reads a mergeable pull request once and never requests a
 // merge.
 func TestApplyChecksDeliveryLeavesGateOnTaskUnmerged(t *testing.T) {
 	ctx, st, task, d := approvedMergeFixtureWithScopeAndGate(t, "acme/app", config.RefreshReviewDelta, true)
@@ -195,6 +195,109 @@ func TestApplyChecksDeliveryLeavesGateOnTaskUnmerged(t *testing.T) {
 	if kinds := mergeEventKinds(t, st, ctx, task.ID); len(kinds) != 0 {
 		t.Fatalf("gate-on delivery recorded %v", kinds)
 	}
+}
+
+// TestBackgroundPairChecks: a check delivery for a gate-on approved task starts
+// one conflict fix and requests no merge. It reads no task of another commit or
+// branch, a repeat starts nothing, and a mergeable pull request still waits for
+// the person.
+func TestBackgroundPairChecks(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		sha      string
+		branches []string
+	}{
+		{name: "commit", sha: backgroundPairHead},
+		{name: "branch", branches: []string{"conveyor/checked"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newBackgroundPairFixture()
+			task := f.seed(t, "checked", backgroundPairOn)
+			other := f.seed(t, "other", backgroundPairOn, func(task *core.Task) { task.ApprovedHeadSHA, task.ReviewedHeadSHA = "other-head", "other-head" })
+			f.answer(other.ID, "CONFLICTING", "other-head")
+			untouched := f.record(t, other.ID)
+
+			f.answer(task.ID, "MERGEABLE", backgroundPairHead)
+			before := f.record(t, task.ID)
+			if err := f.d.ApplyChecksDelivery(f.ctx, "acme/app", tc.sha, tc.branches); err != nil {
+				t.Fatal(err)
+			}
+			requireBackgroundPairSteps(t, f.take(), backgroundPairReadSteps(task.ID)...)
+			f.requireUnchanged(t, before, task.ID)
+
+			f.answer(task.ID, "CONFLICTING", backgroundPairHead)
+			if err := f.d.ApplyChecksDelivery(f.ctx, "acme/app", tc.sha, tc.branches); err != nil {
+				t.Fatal(err)
+			}
+			requireBackgroundPairSteps(t, f.take(), backgroundPairFixSteps(task.ID)...)
+			f.requireFix(t, task.ID, backgroundPairHead)
+
+			before = f.record(t, task.ID)
+			if err := f.d.ApplyChecksDelivery(f.ctx, "acme/app", tc.sha, tc.branches); err != nil {
+				t.Fatal(err)
+			}
+			requireBackgroundPairSteps(t, f.take())
+			f.requireUnchanged(t, before, task.ID)
+
+			f.requireUnchanged(t, untouched, other.ID)
+			if err := f.d.ApplyChecksDelivery(f.ctx, "acme/app", "other-head", nil); err != nil {
+				t.Fatal(err)
+			}
+			requireBackgroundPairSteps(t, f.take(), backgroundPairFixSteps(other.ID)...)
+			f.requireSpies(t)
+		})
+	}
+}
+
+// TestBackgroundPairAcrossReads: the sweep, a check delivery, a base push, and a
+// person's read share one conflict episode. After a creation fails, each of them
+// reads the same head pair and waits for the retry time, and one fix starts
+// after it.
+func TestBackgroundPairAcrossReads(t *testing.T) {
+	f := newBackgroundPairFixture()
+	startupPRProcessLog(t, &lines{})
+	task := f.seed(t, "shared", backgroundPairOn)
+	f.answer(task.ID, "CONFLICTING", backgroundPairHead)
+	refuse := true
+	f.createErr = func(string) error {
+		if refuse {
+			return errors.New("order creation unavailable")
+		}
+		return nil
+	}
+	f.sweep(t, 0)
+	requireBackgroundPairSteps(t, f.take(), append(backgroundPairFixSteps(task.ID), "merge.conflict_dispatch_failed "+task.ID)...)
+	refuse = false
+
+	reads := append(backgroundPairTriggers(), backgroundPairTrigger{"person", func(f *backgroundPairFixture, tasks ...core.Task) error {
+		_, err := f.d.ReadMergeReadiness(f.ctx, tasks[0])
+		return err
+	}})
+	before := f.record(t, task.ID)
+	for _, read := range reads {
+		if err := read.run(f, task); err != nil {
+			t.Fatalf("%s: %v", read.name, err)
+		}
+		requireBackgroundPairSteps(t, f.take(), backgroundPairReadSteps(task.ID)...)
+		f.requireUnchanged(t, before, task.ID)
+	}
+
+	f.advance(time.Minute)
+	if err := f.d.ApplyChecksDelivery(f.ctx, "acme/app", backgroundPairHead, nil); err != nil {
+		t.Fatal(err)
+	}
+	requireBackgroundPairSteps(t, f.take(), append(backgroundPairReadSteps(task.ID), "create "+task.ID)...)
+	f.requireFix(t, task.ID, backgroundPairHead)
+	before = f.record(t, task.ID)
+	for _, read := range reads {
+		if err := read.run(f, task); err != nil {
+			t.Fatalf("%s repeated: %v", read.name, err)
+		}
+	}
+	// The task left approved, so only the person's read still looks at it.
+	requireBackgroundPairSteps(t, f.take(), backgroundPairReadSteps(task.ID)...)
+	f.requireUnchanged(t, before, task.ID)
+	f.requireSpies(t)
 }
 
 // TestRetryableMergeErrorClassifies: deferrals the merge path already

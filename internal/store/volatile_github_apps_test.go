@@ -58,7 +58,7 @@ func TestVolatileGitHubAppKeyDecryptsPreRenameRecord(t *testing.T) {
 			sealed: gitHubAppKeyRecord{Owner: owner, Nonce: nonce, Ciphertext: ciphertext, AppSlug: "legacy-app"},
 		}
 	}
-	ctx := context.Background()
+	ctx := WithWorkspace(context.Background(), fixture.workspace)
 	owner := "workspace-app:" + fixture.workspace
 	seed(fixture.workspace, owner, nonce, ciphertext)
 

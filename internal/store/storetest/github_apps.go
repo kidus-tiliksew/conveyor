@@ -15,6 +15,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
+	"github.com/kidus-tiliksew/conveyor/internal/store/dbmetrics"
 )
 
 func runGitHubApps(t *testing.T, x Fixture) {
@@ -157,6 +158,24 @@ func runGitHubWebhooks(t *testing.T, x Fixture) {
 	if secret != conversionSecret {
 		t.Fatal("conversion webhook secret did not round trip")
 	}
+	t.Run("AppReaderBinding", func(t *testing.T) {
+		runSecretReaderBinding(t, x, ctx, key, secretReader[core.WorkspaceGitHubAppCredential]{
+			read: st.GetWorkspaceGitHubAppForUse,
+			issued: func(got core.WorkspaceGitHubAppCredential) bool {
+				return got.PrivateKey == app.PrivateKey && got.Connected && got.WorkspaceID == x.Workspace && got.AppID == app.AppID && got.AppSlug == app.AppSlug && got.ClientID == app.ClientID
+			},
+			emptyID:    store.ErrNotFound,
+			missingKey: store.ErrGitHubAppKey,
+		})
+	})
+	t.Run("HookReaderBinding", func(t *testing.T) {
+		runSecretReaderBinding(t, x, ctx, key, secretReader[string]{
+			read:       st.GetWorkspaceGitHubWebhookSecretForUse,
+			issued:     func(got string) bool { return got == conversionSecret },
+			emptyID:    store.ErrNotFound,
+			missingKey: store.ErrGitHubAppKey,
+		})
+	})
 	raw, err := json.Marshal(app)
 	requireOK(t, err)
 	if strings.Contains(string(raw), conversionSecret) {
@@ -255,6 +274,105 @@ func runGitHubWebhooks(t *testing.T, x Fixture) {
 	}
 }
 
+// secretReader is one reader of a stored secret, with the answers in which the
+// readers differ.
+type secretReader[T any] struct {
+	read func(ctx context.Context, workspace string) (T, error)
+	// issued reports whether a result is the complete stored secret.
+	issued func(T) bool
+	// emptyID is the answer to a bound caller that names no workspace.
+	emptyID error
+	// trimsID is true when a padded workspace ID still names its workspace.
+	trimsID    bool
+	missingKey error
+}
+
+// runSecretReaderBinding holds the arguments and the actor still and varies
+// only the bound workspace around one readable secret. A refusal answers the
+// zero value and, on a durable store, sends no statement; the matching reads
+// before and after it prove that the secret stayed readable and that the
+// counter sees this reader's statements. The system actor gets no exception.
+// Failures never print a result, because a wrong one holds the secret.
+func runSecretReaderBinding[T any](t *testing.T, x Fixture, ctx context.Context, key []byte, reader secretReader[T]) {
+	t.Helper()
+	other := x.Workspace + "-other"
+	for _, actor := range []struct {
+		name string
+		ctx  context.Context
+	}{
+		{"person", ctx},
+		{"system", store.WithActor(ctx, store.SystemActor())},
+	} {
+		t.Run(actor.name, func(t *testing.T) {
+			collector := dbmetrics.NewCollector()
+			counted := dbmetrics.WithCollector(actor.ctx, collector)
+			matching := store.WithWorkspace(counted, x.Workspace)
+			unbound := store.WithWorkspace(counted, "")
+			foreign := store.WithWorkspace(counted, other)
+			var first *T
+			read := func(name string, ctx context.Context, workspace string, want error) {
+				t.Helper()
+				before := collector.Snapshot().Queries
+				got, err := reader.read(ctx, workspace)
+				statements := collector.Snapshot().Queries - before
+				if want != nil {
+					if !errors.Is(err, want) {
+						t.Fatalf("%s: err=%v, want %v", name, err, want)
+					}
+					var zero T
+					if !reflect.DeepEqual(got, zero) {
+						t.Fatalf("%s: a refusal returned a nonzero result", name)
+					}
+					if statements != 0 {
+						t.Fatalf("%s: a refusal sent %d statements, want 0", name, statements)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("%s: err=%v, want the stored secret", name, err)
+				}
+				if !reader.issued(got) {
+					t.Fatalf("%s: the result is not the stored secret", name)
+				}
+				if first == nil {
+					first = &got
+				} else if !reflect.DeepEqual(got, *first) {
+					t.Fatalf("%s: the result differs from the first read", name)
+				}
+				if x.Backend.IsDurable() && statements == 0 {
+					t.Fatalf("%s: the counter saw no statement of a successful read", name)
+				}
+			}
+			read("matching binding", matching, x.Workspace, nil)
+			read("no binding", unbound, x.Workspace, store.ErrWorkspaceRequired)
+			read("another workspace bound", foreign, x.Workspace, store.ErrNotFound)
+			read("matching binding after the refusals", matching, x.Workspace, nil)
+
+			read("no binding and an empty ID", unbound, "", store.ErrWorkspaceRequired)
+			read("an empty ID", matching, "", reader.emptyID)
+			read("a blank ID", matching, "  ", reader.emptyID)
+			var padded error = store.ErrNotFound
+			if reader.trimsID {
+				padded = nil
+			}
+			read("a padded ID", matching, " "+x.Workspace+" ", padded)
+			read("another workspace bound and a padded ID", foreign, " "+x.Workspace+" ", store.ErrNotFound)
+
+			// Without the key only a caller in scope learns that it is missing.
+			x.Backend.ConfigureGitHubAppKeyEncryptionKey(nil)
+			defer x.Backend.ConfigureGitHubAppKeyEncryptionKey(key)
+			read("another workspace bound without the key", foreign, x.Workspace, store.ErrNotFound)
+			read("no binding without the key", unbound, x.Workspace, store.ErrWorkspaceRequired)
+			var zero T
+			if got, err := reader.read(matching, x.Workspace); !errors.Is(err, reader.missingKey) || !reflect.DeepEqual(got, zero) {
+				t.Fatalf("matching binding without the key: err=%v, want %v and no result", err, reader.missingKey)
+			}
+			x.Backend.ConfigureGitHubAppKeyEncryptionKey(key)
+			read("matching binding with the key restored", matching, x.Workspace, nil)
+		})
+	}
+}
+
 func AssertGitHubAppEvents(t *testing.T, events []core.Event, workspace, actor string) {
 	t.Helper()
 	kinds := []string{}
@@ -322,6 +440,10 @@ func RunLegacyGitHubAppKeyRecovery(t *testing.T, st store.Backend, ctx context.C
 	fixture := LegacyGitHubAppKeyFixture
 	app := core.WorkspaceGitHubAppCredential{WorkspaceGitHubAppStatus: core.WorkspaceGitHubAppStatus{AppID: 41, AppSlug: "legacy-app", ClientID: "legacy-client"}, PrivateKey: "placeholder-app-private-key-material"}
 	other := fixture.Workspace + "-other"
+	// Each scope comes from the caller's context, so no read borrows the
+	// other workspace's binding.
+	target := store.WithWorkspace(ctx, other)
+	ctx = store.WithWorkspace(ctx, fixture.Workspace)
 	for _, workspace := range []string{fixture.Workspace, other} {
 		if _, err := st.BootstrapWorkspaceConfig(store.WithWorkspace(ctx, workspace), &config.Config{Workspace: workspace}); err != nil {
 			t.Fatal(err)
@@ -366,13 +488,13 @@ func RunLegacyGitHubAppKeyRecovery(t *testing.T, st store.Backend, ctx context.C
 	requireOK(t, seed(t, fixture.Workspace, fixture.Nonce, fixture.Ciphertext))
 
 	// The same bytes under another workspace fail the additional-data check.
-	_, err = st.StoreWorkspaceGitHubApp(ctx, other, app)
+	_, err = st.StoreWorkspaceGitHubApp(target, other, app)
 	requireOK(t, err)
 	requireOK(t, seed(t, other, fixture.Nonce, fixture.Ciphertext))
-	if _, err = st.GetWorkspaceGitHubAppForUse(ctx, other); !errors.Is(err, store.ErrGitHubAppKeyDecrypt) {
+	if _, err = st.GetWorkspaceGitHubAppForUse(target, other); !errors.Is(err, store.ErrGitHubAppKeyDecrypt) {
 		t.Fatalf("cross-workspace legacy replay: %v", err)
 	}
-	requireOK(t, st.DeleteWorkspaceGitHubApp(ctx, other))
+	requireOK(t, st.DeleteWorkspaceGitHubApp(target, other))
 	credential, err = st.GetWorkspaceGitHubAppForUse(ctx, fixture.Workspace)
 	requireOK(t, err)
 	if credential.PrivateKey != fixture.Plaintext {

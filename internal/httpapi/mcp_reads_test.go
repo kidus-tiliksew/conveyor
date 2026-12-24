@@ -599,23 +599,543 @@ func TestMCPReadDismissalArchive(t *testing.T) {
 				t.Fatalf("live list=%+v", p)
 			}
 			a["include_archived"] = true
-			p := mustRead(t, s, "list_documents", a)
-			if p.Total != 1 {
-				t.Fatalf("archive list=%+v", p)
+			// Every answer first proves that it returned the archived document,
+			// then that it carries neither the note field nor the note's text.
+			readArchived := func(name string, args map[string]any) map[string]any {
+				t.Helper()
+				p, wire := dismissalReadWire(t, s, name, args)
+				if p.Total != 1 {
+					t.Fatalf("%s archive read=%+v", name, p)
+				}
+				d := readItem(t, p, 0)
+				if d["kind"] != tier || d["id"] != id || d["archived"] != true || d["archive_reason"] != core.ArchiveReasonOnlyProposalDismissed || d["active_authority"] != false {
+					t.Fatalf("%s archive=%v", name, d)
+				}
+				if note, ok := d["archive_note"]; ok {
+					t.Errorf("%s returned archive_note=%q", name, note)
+				}
+				if strings.Contains(wire, "Not needed") {
+					t.Errorf("%s returned the dismissal note: %s", name, wire)
+				}
+				return d
 			}
-			d := readItem(t, p, 0)
-			if d["archived"] != true || d["archive_reason"] != core.ArchiveReasonOnlyProposalDismissed || d["archive_note"] != "Not needed" || d["active_authority"] != false {
-				t.Fatalf("archive=%v", d)
-			}
+			readArchived("list_documents", a)
 			a = map[string]any{"workspace_id": "demo", "kind": tier, "document_id": id, "include_archived": true}
-			d = readItem(t, mustRead(t, s, "get_document", a), 0)
-			if d["authority_absent"] != true || d["archive_reason"] != core.ArchiveReasonOnlyProposalDismissed || d["active_authority"] != false {
+			if d := readArchived("get_document", a); d["authority_absent"] != true {
 				t.Fatalf("read=%v", d)
 			}
 			a["version"] = 1
-			d = readItem(t, mustRead(t, s, "get_document", a), 0)
-			if d["active_authority"] != false || !strings.Contains(fmt.Sprint(d["content"]), "# Proposal") {
+			if d := readArchived("get_document", a); d["version"] != float64(1) || !strings.Contains(fmt.Sprint(d["content"]), "# Proposal") {
 				t.Fatalf("history=%v", d)
+			}
+		})
+	}
+}
+
+// dismissalSentinel is the note every dismissal fixture below carries. It is
+// one short lowercase word, so no redaction rule, JSON escape or length limit
+// can hide it from a scan of the answer.
+const dismissalSentinel = "plumnib"
+
+// dismissalReadWire calls one read and returns its page beside the exact
+// response bytes. A scan for the note uses those bytes, because a page that is
+// decoded and encoded again would lose any field the page type does not name.
+func dismissalReadWire(t *testing.T, s *Server, name string, args map[string]any) (mcpReadPage, string) {
+	t.Helper()
+	request, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": name, "arguments": args}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(string(request)))
+	req.Header.Set("Authorization", "Bearer reader")
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, req)
+	wire := rec.Body.String()
+	var envelope struct {
+		Result struct {
+			IsError bool `json:"isError"`
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(wire), &envelope); err != nil {
+		t.Fatalf("%s: %v: %s", name, err, wire)
+	}
+	if rec.Code != http.StatusOK || envelope.Result.IsError || len(envelope.Result.Content) != 1 {
+		t.Fatalf("%s: HTTP %d: %s", name, rec.Code, wire)
+	}
+	var page mcpReadPage
+	if err := json.Unmarshal([]byte(envelope.Result.Content[0].Text), &page); err != nil {
+		t.Fatal(err)
+	}
+	return page, wire
+}
+
+// dismissalTier holds what differs between the two document tiers.
+type dismissalTier struct {
+	kind         string
+	dismissedID  string // its only proposal is dismissed, so it is archived
+	attachedID   string // confirmed and attached to a task, with a dismissed revision
+	eventIDKey   string
+	eventPrefix  string
+	lineageType  core.LineageNodeType
+	lineageKind  string
+	contextField string // the attachment field that carries the confirmed version
+	contextValue any
+}
+
+var dismissalTiers = []dismissalTier{
+	{kind: "requirement", dismissedID: "req-plum", attachedID: "req-pear", eventIDKey: "requirement_id", eventPrefix: "requirement", lineageType: core.LineageRequirementVersion, lineageKind: "serves", contextField: "selection", contextValue: "current"},
+	{kind: "system_design", dismissedID: "design-plum", attachedID: "design-pear", eventIDKey: "document_id", eventPrefix: "system_design", lineageType: core.LineageSystemDesignVersion, lineageKind: "governs", contextField: "pinned_version", contextValue: float64(1)},
+}
+
+func (tier dismissalTier) content(heading string) string {
+	content := "# " + heading + "\n\norchard marker"
+	if tier.kind == "system_design" {
+		content += "\n\n```conveyor:governs\n- repo: conveyor\n  paths: [internal/**]\n```"
+	}
+	return content
+}
+
+var dismissalStatements = []core.RequirementStatement{{ID: "REQ-1", Statement: "Keep the orchard."}}
+
+func (tier dismissalTier) create(t *testing.T, ctx context.Context, st store.Store, id string) {
+	t.Helper()
+	var err error
+	if tier.kind == "requirement" {
+		_, _, err = st.CreateRequirement(ctx, core.Requirement{ID: id, Title: id}, core.RequirementVersion{Content: tier.content("Orchard"), Origin: core.RequirementOriginOperator, Statements: dismissalStatements})
+	} else {
+		_, _, err = st.CreateSystemDesign(ctx, core.SystemDesign{ID: id, Title: id, Category: "Architecture"}, core.SystemDesignVersion{Content: tier.content("Orchard"), Origin: core.SystemDesignOriginOperator})
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (tier dismissalTier) confirm(t *testing.T, ctx context.Context, st store.Store, id string) {
+	t.Helper()
+	var err error
+	if tier.kind == "requirement" {
+		_, _, err = st.ConfirmRequirementVersion(ctx, id, 1)
+	} else {
+		_, _, err = st.ConfirmSystemDesignVersion(ctx, id, 1)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// dismiss dismisses one version with the sentinel note and proves that the
+// store kept it, so a later absence is the read's doing.
+func (tier dismissalTier) dismiss(t *testing.T, ctx context.Context, st store.Store, id string, version int) {
+	t.Helper()
+	noted, err := store.WithDocumentDismissalNote(ctx, dismissalSentinel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dismissed bool
+	var note string
+	if tier.kind == "requirement" {
+		if _, _, err = st.DismissRequirementVersion(noted, id, version); err != nil {
+			t.Fatal(err)
+		}
+		stored, err := st.GetRequirementVersion(ctx, id, version)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dismissed, note = stored.Retired, stored.DismissalNote
+	} else {
+		if _, _, err = st.DismissSystemDesignVersion(noted, id, version); err != nil {
+			t.Fatal(err)
+		}
+		stored, err := st.GetSystemDesignVersion(ctx, id, version)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dismissed, note = stored.Dismissed, stored.DismissalNote
+	}
+	if !dismissed || note != dismissalSentinel {
+		t.Fatalf("stored %s v%d dismissed=%v note=%q", id, version, dismissed, note)
+	}
+}
+
+// archive returns the stored archive fields of a document.
+func (tier dismissalTier) archive(t *testing.T, ctx context.Context, st store.Store, id string) (archived bool, reason, note string) {
+	t.Helper()
+	if tier.kind == "requirement" {
+		stored, err := st.GetRequirement(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return stored.Archived, stored.ArchiveReason, stored.ArchiveNote
+	}
+	stored, err := st.GetSystemDesign(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return stored.Archived, stored.ArchiveReason, stored.ArchiveNote
+}
+
+// dismissalReasonStore gives archived documents a reason and a note that the
+// stores cannot record today, so a test can prove that a read passes every
+// reason through and never the note beside it.
+type dismissalReasonStore struct {
+	store.Store
+	reason, note string
+}
+
+func (s dismissalReasonStore) GetRequirement(ctx context.Context, id string) (core.Requirement, error) {
+	v, err := s.Store.GetRequirement(ctx, id)
+	if v.Archived {
+		v.ArchiveReason, v.ArchiveNote = s.reason, s.note
+	}
+	return v, err
+}
+
+func (s dismissalReasonStore) ListRequirements(ctx context.Context, includeArchived bool) ([]core.Requirement, error) {
+	values, err := s.Store.ListRequirements(ctx, includeArchived)
+	for i := range values {
+		if values[i].Archived {
+			values[i].ArchiveReason, values[i].ArchiveNote = s.reason, s.note
+		}
+	}
+	return values, err
+}
+
+func (s dismissalReasonStore) GetSystemDesign(ctx context.Context, id string) (core.SystemDesign, error) {
+	v, err := s.Store.GetSystemDesign(ctx, id)
+	if v.Archived {
+		v.ArchiveReason, v.ArchiveNote = s.reason, s.note
+	}
+	return v, err
+}
+
+func (s dismissalReasonStore) ListSystemDesigns(ctx context.Context, includeArchived bool) ([]core.SystemDesign, error) {
+	values, err := s.Store.ListSystemDesigns(ctx, includeArchived)
+	for i := range values {
+		if values[i].Archived {
+			values[i].ArchiveReason, values[i].ArchiveNote = s.reason, s.note
+		}
+	}
+	return values, err
+}
+
+// TestMCPArchiveReasonWithoutNote archives a confirmed document by hand. That
+// archive records no reason and no note, so both fields stay out. With a
+// supplied reason and note on the same record, the reason passes through and
+// the note does not.
+func TestMCPArchiveReasonWithoutNote(t *testing.T) {
+	for _, tier := range dismissalTiers {
+		for _, supplied := range []string{"", "manual"} {
+			t.Run(fmt.Sprintf("%s/reason=%q", tier.kind, supplied), func(t *testing.T) {
+				s, ctx := newMCPReadFixture(t)
+				id := tier.attachedID
+				tier.create(t, ctx, s.Store, id)
+				tier.confirm(t, ctx, s.Store, id)
+				var err error
+				if tier.kind == "requirement" {
+					err = s.Store.ArchiveRequirement(ctx, id, "user:operator", nil)
+				} else {
+					err = s.Store.ArchiveSystemDesign(ctx, id, "user:operator", nil)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				wantNote := ""
+				if supplied != "" {
+					wantNote = dismissalSentinel
+					s.Store = dismissalReasonStore{Store: s.Store, reason: supplied, note: wantNote}
+				}
+				if archived, reason, note := tier.archive(t, ctx, s.Store, id); !archived || reason != supplied || note != wantNote {
+					t.Fatalf("stored archived=%v reason=%q note=%q", archived, reason, note)
+				}
+				for _, read := range []struct {
+					name string
+					args map[string]any
+				}{
+					{"list_documents", map[string]any{"query": id}},
+					{"get_document", map[string]any{"document_id": id}},
+					{"get_document", map[string]any{"document_id": id, "version": 1}},
+				} {
+					page, wire := dismissalReadWire(t, s, read.name, withArgs(read.args, "workspace_id", "demo", "kind", tier.kind, "include_archived", true))
+					if page.Total != 1 {
+						t.Fatalf("%s %v: page=%+v", read.name, read.args, page)
+					}
+					item := readItem(t, page, 0)
+					if item["kind"] != tier.kind || item["id"] != id || item["archived"] != true {
+						t.Fatalf("%s %v: identity=%v", read.name, read.args, item)
+					}
+					reason, hasReason := item["archive_reason"]
+					if supplied == "" && hasReason || supplied != "" && reason != supplied {
+						t.Fatalf("%s %v: archive_reason=%v present=%v, want %q", read.name, read.args, reason, hasReason, supplied)
+					}
+					if note, ok := item["archive_note"]; ok {
+						t.Errorf("%s %v: returned archive_note=%q", read.name, read.args, note)
+					}
+					if strings.Contains(wire, dismissalSentinel) {
+						t.Errorf("%s %v: returned the note: %s", read.name, read.args, wire)
+					}
+				}
+			})
+		}
+	}
+}
+
+// dismissalSeed is what a matrix row's fixture stored and its read must return.
+type dismissalSeed struct {
+	dismissedEvent, archivedEvent, taskEvent int64
+}
+
+// seedDismissedDocument archives a document by dismissing its only proposal and
+// keeps the real history events that the dismissal wrote.
+func seedDismissedDocument(t *testing.T, s *Server, ctx context.Context, tier dismissalTier) dismissalSeed {
+	t.Helper()
+	tier.create(t, ctx, s.Store, tier.dismissedID)
+	tier.dismiss(t, ctx, s.Store, tier.dismissedID, 1)
+	if archived, reason, note := tier.archive(t, ctx, s.Store, tier.dismissedID); !archived || reason != core.ArchiveReasonOnlyProposalDismissed || note != dismissalSentinel {
+		t.Fatalf("stored archived=%v reason=%q note=%q", archived, reason, note)
+	}
+	list := s.Store.ListRequirementEvents
+	if tier.kind == "system_design" {
+		list = s.Store.ListSystemDesignEvents
+	}
+	events, err := list(ctx, tier.dismissedID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var seed dismissalSeed
+	for _, event := range events {
+		var payload map[string]any
+		if err := json.Unmarshal(event.Payload, &payload); err != nil {
+			t.Fatal(err)
+		}
+		switch event.Kind {
+		case tier.eventPrefix + ".version_dismissed":
+			seed.dismissedEvent = event.ID
+		case tier.eventPrefix + ".archived":
+			seed.archivedEvent = event.ID
+		default:
+			continue
+		}
+		if payload["note"] != dismissalSentinel || payload[tier.eventIDKey] != tier.dismissedID {
+			t.Fatalf("stored %s payload=%v", event.Kind, payload)
+		}
+	}
+	if seed.dismissedEvent == 0 || seed.archivedEvent == 0 {
+		t.Fatalf("dismissal history is incomplete: %+v", events)
+	}
+	return seed
+}
+
+// seedAttachedDocument confirms a document, attaches it to a task, and then
+// dismisses its pending second version.
+func seedAttachedDocument(t *testing.T, s *Server, ctx context.Context, tier dismissalTier) dismissalSeed {
+	t.Helper()
+	st, id := s.Store, tier.attachedID
+	tier.create(t, ctx, st, id)
+	tier.confirm(t, ctx, st, id)
+	if err := st.CreateTask(ctx, core.Task{ID: "pear-task", Workspace: "demo", Repo: "conveyor", Title: "Pear", State: core.TaskQueued, CreatedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+	target := core.TaskContextProposalTargetKind(tier.kind)
+	if _, _, err := st.ProposeTaskContext(store.WithActor(ctx, store.Actor{ID: "agent:triage", Role: core.ActorAgent}), core.TaskContextProposalInput{TaskID: "pear-task", TargetKind: target, TargetID: id, Source: core.TaskContextProposalTriage, Justification: "orchard context"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ConfirmTaskContextProposal(store.WithActor(ctx, store.Actor{ID: "user:operator", Role: core.ActorUser}), "pear-task", target, id); err != nil {
+		t.Fatal(err)
+	}
+	version := 0
+	if tier.kind == "requirement" {
+		proposed, err := st.ProposeRequirementVersion(ctx, core.RequirementVersion{RequirementID: id, Content: tier.content("Orchard revision"), Origin: core.RequirementOriginOperator, Statements: dismissalStatements})
+		if err != nil {
+			t.Fatal(err)
+		}
+		version = proposed.Version
+	} else {
+		proposed, err := st.ProposeSystemDesignVersion(ctx, core.SystemDesignVersion{DocumentID: id, Content: tier.content("Orchard revision"), Origin: core.SystemDesignOriginOperator})
+		if err != nil {
+			t.Fatal(err)
+		}
+		version = proposed.Version
+	}
+	if version != 2 {
+		t.Fatalf("pending revision is v%d", version)
+	}
+	tier.dismiss(t, ctx, st, id, version)
+	return dismissalSeed{}
+}
+
+// seedSyntheticTaskNote stores a synthetic event. A real dismissal belongs to
+// no task and writes no task event, so only an invented one can prove that task
+// activity would drop a note if some later event carried it.
+func seedSyntheticTaskNote(t *testing.T, s *Server, ctx context.Context, _ dismissalTier) dismissalSeed {
+	t.Helper()
+	if err := s.Store.CreateTask(ctx, core.Task{ID: "plum-task", Workspace: "demo", Title: "Plum", State: core.TaskQueued, CreatedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Store.AppendEvent(ctx, core.Event{TaskID: "plum-task", Kind: "task.context_proposed", Payload: core.JSONPayload(map[string]any{"document_id": "plum-target", "note": dismissalSentinel})}); err != nil {
+		t.Fatal(err)
+	}
+	events, err := s.Store.ListEvents(ctx, "plum-task")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, event := range events {
+		var payload map[string]any
+		if event.Kind != "task.context_proposed" {
+			continue
+		}
+		if err := json.Unmarshal(event.Payload, &payload); err != nil {
+			t.Fatal(err)
+		}
+		if event.ID == 0 || payload["note"] != dismissalSentinel || payload["document_id"] != "plum-target" {
+			t.Fatalf("stored event=%+v payload=%v", event, payload)
+		}
+		return dismissalSeed{taskEvent: event.ID}
+	}
+	t.Fatalf("the synthetic event was not stored: %+v", events)
+	return dismissalSeed{}
+}
+
+// TestMCPDismissalNoteReadMatrix gives every agent read of a document or its
+// activity a stored dismissal note and requires that the answer leaves it out.
+// Each row first finds its own seeded record, so an empty answer fails instead
+// of passing the check for the note.
+func TestMCPDismissalNoteReadMatrix(t *testing.T) {
+	type row struct {
+		name, read string
+		tier       dismissalTier
+		seed       func(*testing.T, *Server, context.Context, dismissalTier) dismissalSeed
+		args       map[string]any
+		// match reports whether an item is the seeded record.
+		match func(item map[string]any, seed dismissalSeed) bool
+		// also is a second record the same answer must hold.
+		also func(item map[string]any, seed dismissalSeed) bool
+		// absent names fields that the matched record must not have, whatever
+		// their value. For an event they are payload fields.
+		absent []string
+	}
+	payloadOf := func(item map[string]any) map[string]any {
+		payload, _ := item["payload"].(map[string]any)
+		return payload
+	}
+	rows := []row{{
+		name: "list_task_events", read: "list_task_events", seed: seedSyntheticTaskNote,
+		args: map[string]any{"task_id": "plum-task"},
+		match: func(item map[string]any, seed dismissalSeed) bool {
+			return item["id"] == float64(seed.taskEvent) && item["task_id"] == "plum-task" && item["kind"] == "task.context_proposed" && payloadOf(item)["document_id"] == "plum-target"
+		},
+		absent: []string{"note"},
+	}}
+	for _, tier := range dismissalTiers {
+		archived := func(item map[string]any) bool {
+			return item["kind"] == tier.kind && item["id"] == tier.dismissedID && item["archived"] == true && item["archive_reason"] == core.ArchiveReasonOnlyProposalDismissed
+		}
+		rows = append(rows, row{
+			name: "list_documents", read: "list_documents", tier: tier, seed: seedDismissedDocument,
+			args:   map[string]any{"kind": tier.kind, "query": tier.dismissedID, "include_archived": true},
+			match:  func(item map[string]any, _ dismissalSeed) bool { return archived(item) },
+			absent: []string{"archive_note"},
+		}, row{
+			name: "get_document", read: "get_document", tier: tier, seed: seedDismissedDocument,
+			args: map[string]any{"kind": tier.kind, "document_id": tier.dismissedID, "include_archived": true},
+			match: func(item map[string]any, _ dismissalSeed) bool {
+				return archived(item) && item["authority_absent"] == true
+			},
+			absent: []string{"archive_note"},
+		}, row{
+			name: "get_document v1", read: "get_document", tier: tier, seed: seedDismissedDocument,
+			args: map[string]any{"kind": tier.kind, "document_id": tier.dismissedID, "include_archived": true, "version": 1},
+			match: func(item map[string]any, _ dismissalSeed) bool {
+				content, _ := item["content"].(string)
+				return archived(item) && item["version"] == float64(1) && strings.HasPrefix(content, tier.content("Orchard"))
+			},
+			absent: []string{"archive_note"},
+		}, row{
+			name: "search_documents", read: "search_documents", tier: tier, seed: seedDismissedDocument,
+			args: map[string]any{"kind": tier.kind, "document_ids": []string{tier.dismissedID}, "include_archived": true, "version": 1, "query": "orchard marker"},
+			match: func(item map[string]any, _ dismissalSeed) bool {
+				return item["document_id"] == tier.dismissedID && item["kind"] == tier.kind && item["version"] == float64(1) && item["archived"] == true && item["line"] == "orchard marker"
+			},
+			absent: []string{"archive_note", "archive_reason"},
+		}, row{
+			name: "list_document_events", read: "list_document_events", tier: tier, seed: seedDismissedDocument,
+			args: map[string]any{"kind": tier.kind, "document_id": tier.dismissedID, "include_archived": true},
+			match: func(item map[string]any, seed dismissalSeed) bool {
+				payload := payloadOf(item)
+				return item["id"] == float64(seed.dismissedEvent) && item["kind"] == tier.eventPrefix+".version_dismissed" && payload["version"] == float64(1) && payload[tier.eventIDKey] == tier.dismissedID
+			},
+			also: func(item map[string]any, seed dismissalSeed) bool {
+				return item["id"] == float64(seed.archivedEvent) && item["kind"] == tier.eventPrefix+".archived" && payloadOf(item)[tier.eventIDKey] == tier.dismissedID
+			},
+			absent: []string{"note"},
+		}, row{
+			name: "get_task_context", read: "get_task_context", tier: tier, seed: seedAttachedDocument,
+			args: map[string]any{"task_id": "pear-task"},
+			match: func(item map[string]any, _ dismissalSeed) bool {
+				return item["relation"] == "attached" && item["kind"] == tier.kind && item["id"] == tier.attachedID && item["current_version"] == float64(1) && item[tier.contextField] == tier.contextValue
+			},
+			absent: []string{"note", "archive_note", "dismissal_note"},
+		}, row{
+			name: "get_lineage", read: "get_lineage", tier: tier, seed: seedAttachedDocument,
+			args: map[string]any{"root_type": "task", "root_id": "pear-task", "direction": "in"},
+			match: func(item map[string]any, _ dismissalSeed) bool {
+				path, _ := item["edge_path"].([]any)
+				if item["type"] != string(tier.lineageType) || item["id"] != tier.attachedID+":v1" || item["depth"] != float64(1) || len(path) != 1 {
+					return false
+				}
+				edge, _ := path[0].(map[string]any)
+				return edge["kind"] == tier.lineageKind && edge["dst_type"] == string(core.LineageTask) && edge["dst_id"] == "pear-task"
+			},
+			absent: []string{"note", "archive_note", "dismissal_note"},
+		})
+	}
+	for _, row := range rows {
+		name := row.name
+		if row.tier.kind != "" {
+			name += "/" + row.tier.kind
+		}
+		t.Run(name, func(t *testing.T) {
+			s, ctx := newMCPReadFixture(t)
+			s.ConfigProvider = func(context.Context) (*config.Config, error) {
+				return &config.Config{Workspace: "demo", Repos: []config.Repo{{Name: "conveyor", Base: "main"}}, ExecutionSettings: &config.ContextualExecutionSettings{ControlPlane: config.ControlPlaneSettings{Planning: config.PlanningSettings{Context: config.LineageContextSettings{Depth: 3, Nodes: 8, OperatorReadNodes: 12}}}}}, nil
+			}
+			// The scan means something only if the word reaches an answer unchanged.
+			redactor, err := s.mcpReadRedactor(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rendered, err := renderMCPReadItem(map[string]any{"note": dismissalSentinel}, redactor); err != nil || !strings.Contains(string(rendered), dismissalSentinel) {
+				t.Fatalf("the sentinel does not survive rendering: %s %v", rendered, err)
+			}
+			seed := row.seed(t, s, ctx, row.tier)
+			page, wire := dismissalReadWire(t, s, row.read, withArgs(row.args, "workspace_id", "demo"))
+			var found, second map[string]any
+			for i := range page.Items {
+				item := readItem(t, page, i)
+				if row.match(item, seed) {
+					found = item
+				}
+				if row.also != nil && row.also(item, seed) {
+					second = item
+				}
+			}
+			if found == nil || row.also != nil && second == nil {
+				t.Fatalf("%s did not return the seeded record: %s", row.read, wire)
+			}
+			if strings.Contains(wire, dismissalSentinel) {
+				t.Errorf("%s returned the dismissal note: %s", row.read, wire)
+			}
+			for _, record := range []map[string]any{found, second} {
+				if payload := payloadOf(record); payload != nil {
+					record = payload
+				}
+				for _, field := range row.absent {
+					if value, ok := record[field]; ok {
+						t.Errorf("%s returned the field %s=%v", row.read, field, value)
+					}
+				}
 			}
 		})
 	}

@@ -342,7 +342,7 @@ func preserveRepoInitContext(plan []repoGuidanceFile, verified bool) (bool, erro
 // prepareRepository keeps req-agent-guidance-install REQ-2/AC-2.1 through
 // AC-2.5 in one preflight and rollback boundary (component-runtime, DEC-40).
 // The shared skill installer retains ownership and refresh semantics unchanged.
-type repoSkillInstaller func(string, []skillDestination, string, bool, bool) ([]skillInstallFile, []skillInstallReport, error)
+type repoSkillInstaller func(string, []skillDestination, string, bool) ([]skillInstallFile, []skillInstallReport, error)
 
 func prepareRepository(root, version, name, base string, out io.Writer) error {
 	return prepareRepositoryWithInstaller(root, version, name, base, out, installEmbeddedSkillsForDestinationsWithForce)
@@ -397,7 +397,7 @@ func prepareRepositoryWithOptions(root, version, name, base string, out io.Write
 		if err := ensureSafeInstallPath(root, destination.root); err != nil {
 			return refuse(destination.tool.name, destination.root, err)
 		}
-		items, err := buildSkillInstallPlanForToolWithForce(root, destination, version, true, false, false)
+		items, err := buildSkillInstallPlanForToolWithForce(root, destination, version, true, false)
 		if err != nil {
 			return refuse(destination.tool.name, destination.root, err)
 		}
@@ -456,7 +456,7 @@ func prepareRepositoryWithOptions(root, version, name, base string, out io.Write
 	var results []skillInstallFile
 	var reports []skillInstallReport
 	if !options.guidanceOnly {
-		results, reports, err = install(root, destinations, version, false, false)
+		results, reports, err = install(root, destinations, version, false)
 	}
 	if err != nil {
 		return refuse("repo", root, err)
