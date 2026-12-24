@@ -294,11 +294,12 @@ func (s *Store) listTaskMapReferences(ctx context.Context, ws string, taskIDs []
 	if len(taskIDs) == 0 {
 		return nil, nil
 	}
-	rows, err := documentRows(ctx, s.db, `SELECT active.task_id, active.requirement_id, active.requirement_title
+	raw, err := documentRows(ctx, s.db, `SELECT active.task_id, active.requirement_id, active.requirement_title
 FROM (`+taskMapAttachmentsSQL(" AND e.task_id IN ("+taskMapMarks(len(taskIDs))+")")+`) active`, taskMapAttachmentArgs(ws, taskMapArgs(taskIDs))...)
 	if err != nil {
 		return nil, err
 	}
+	rows := ssBatchFailureRows(ctx, "listTaskMapReferences", "references", raw)
 	defer rows.Close()
 	var attachments []store.TaskMapAttachment
 	for rows.Next() {
@@ -370,6 +371,32 @@ ORDER BY task_id,at,id`, args...)
 	return out, nil
 }
 
+// ssBatchRows is the part of a row set the batch reads use. The translating
+// document rows and the plain rows of a transaction both have it.
+type ssBatchRows interface {
+	Next() bool
+	Scan(dest ...any) error
+	Err() error
+	Close() error
+}
+
+// ssBatchRowsHook replaces one named row set of a batch read, and
+// ssBatchRowsHookKey carries it in the context of one call.
+type ssBatchRowsHook func(read, set string, rows ssBatchRows) ssBatchRows
+
+type ssBatchRowsHookKey struct{}
+
+// ssBatchFailureRows returns rows unchanged unless the call's context carries
+// a hook. Only tests set one: a real database cannot be told to fail after a
+// chosen row, so the hook is how a test shows that a batch read returns
+// nothing with a late error. It reads no row itself.
+func ssBatchFailureRows(ctx context.Context, read, set string, rows ssBatchRows) ssBatchRows {
+	if hook, ok := ctx.Value(ssBatchRowsHookKey{}).(ssBatchRowsHook); ok {
+		return hook(read, set, rows)
+	}
+	return rows
+}
+
 // ListLatestSpecVersionNumbers reads each requested task's latest plan
 // version in one query, the version GetLatestSpecVersion returns.
 func (s *Store) ListLatestSpecVersionNumbers(ctx context.Context, taskIDs []string) (map[string]int, error) {
@@ -382,11 +409,12 @@ func (s *Store) ListLatestSpecVersionNumbers(ctx context.Context, taskIDs []stri
 	if err != nil {
 		return nil, err
 	}
-	rows, err := documentRows(ctx, s.db, `SELECT task_id, MAX(version) FROM task_specs
+	raw, err := documentRows(ctx, s.db, `SELECT task_id, MAX(version) FROM task_specs
 WHERE workspace_id=? AND task_id IN (`+taskMapMarks(len(taskIDs))+`) GROUP BY task_id`, append([]any{ws}, taskMapArgs(taskIDs)...)...)
 	if err != nil {
 		return nil, err
 	}
+	rows := ssBatchFailureRows(ctx, "ListLatestSpecVersionNumbers", "specs", raw)
 	defer rows.Close()
 	for rows.Next() {
 		var taskID string
@@ -396,7 +424,10 @@ WHERE workspace_id=? AND task_id IN (`+taskMapMarks(len(taskIDs))+`) GROUP BY ta
 		}
 		out[taskID] = version
 	}
-	return out, rows.Err()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // ListTaskHeads reads the requested tasks' identity, title, and state in one
@@ -411,10 +442,11 @@ func (s *Store) ListTaskHeads(ctx context.Context, taskIDs []string) (map[string
 	if err != nil {
 		return nil, err
 	}
-	rows, err := documentRows(ctx, s.db, `SELECT id,title,state FROM tasks WHERE workspace_id=? AND id IN (`+taskMapMarks(len(taskIDs))+`)`, append([]any{ws}, taskMapArgs(taskIDs)...)...)
+	raw, err := documentRows(ctx, s.db, `SELECT id,title,state FROM tasks WHERE workspace_id=? AND id IN (`+taskMapMarks(len(taskIDs))+`)`, append([]any{ws}, taskMapArgs(taskIDs)...)...)
 	if err != nil {
 		return nil, err
 	}
+	rows := ssBatchFailureRows(ctx, "ListTaskHeads", "tasks", raw)
 	defer rows.Close()
 	for rows.Next() {
 		var head store.TaskHead
@@ -425,10 +457,13 @@ func (s *Store) ListTaskHeads(ctx context.Context, taskIDs []string) (map[string
 		head.State = core.TaskState(state)
 		out[head.ID] = head
 	}
-	return out, rows.Err()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
-func scanNextActionRows(rows *documentResultSet) ([]core.Event, error) {
+func scanNextActionRows(rows ssBatchRows) ([]core.Event, error) {
 	defer rows.Close()
 	var out []core.Event
 	for rows.Next() {
@@ -438,7 +473,10 @@ func scanNextActionRows(rows *documentResultSet) ([]core.Event, error) {
 		}
 		out = append(out, event)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // positiveInt64SQL accepts a JSON number token that Go decodes into a
@@ -709,13 +747,14 @@ func (s *Store) ListOpenDependents(ctx context.Context, taskIDs []string) ([]sto
 	if err != nil {
 		return nil, err
 	}
-	rows, err := documentRows(ctx, s.db, `SELECT DISTINCT t.id,t.title,t.state FROM tasks t
+	raw, err := documentRows(ctx, s.db, `SELECT DISTINCT t.id,t.title,t.state FROM tasks t
 JOIN task_dependencies edge ON edge.workspace_id=t.workspace_id AND edge.task_id=t.id
 WHERE t.workspace_id=? AND t.state NOT IN ('merged','closed') AND edge.depends_on_task_id IN (`+taskMapMarks(len(taskIDs))+`)
 ORDER BY t.id`, append([]any{ws}, taskMapArgs(taskIDs)...)...)
 	if err != nil {
 		return nil, err
 	}
+	rows := ssBatchFailureRows(ctx, "ListOpenDependents", "dependents", raw)
 	defer rows.Close()
 	for rows.Next() {
 		var head store.TaskHead
@@ -726,7 +765,10 @@ ORDER BY t.id`, append([]any{ws}, taskMapArgs(taskIDs)...)...)
 		head.State = core.TaskState(state)
 		out = append(out, head)
 	}
-	return out, rows.Err()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // ListTaskContextDesignPins selects, in one query, the latest decodable
@@ -747,7 +789,7 @@ func (s *Store) ListTaskContextDesignPins(ctx context.Context, taskIDs, document
 	args = append(args, store.TaskContextDesignAdded, store.TaskContextDesignRemoved)
 	args = append(args, taskMapArgs(documentIDs)...)
 	args = append(args, store.TaskContextDesignAdded)
-	rows, err := documentRows(ctx, s.db, `SELECT task_id, design_id, version FROM (
+	raw, err := documentRows(ctx, s.db, `SELECT task_id, design_id, version FROM (
 	SELECT task_id, kind, COALESCE(JSON_EXTRACT_STRING(payload_json,'id'),'') AS design_id,
 		CASE WHEN `+version+` IS NULL OR `+version+` = 'null' THEN 0 ELSE CAST(`+version+` AS SIGNED) END AS version,
 		ROW_NUMBER() OVER (PARTITION BY task_id, COALESCE(JSON_EXTRACT_STRING(payload_json,'id'),'') ORDER BY at DESC, id DESC) AS position
@@ -762,6 +804,7 @@ WHERE position=1 AND kind=?`, args...)
 	if err != nil {
 		return nil, err
 	}
+	rows := ssBatchFailureRows(ctx, "ListTaskContextDesignPins", "pins", raw)
 	defer rows.Close()
 	for rows.Next() {
 		var taskID, designID string
@@ -774,7 +817,10 @@ WHERE position=1 AND kind=?`, args...)
 		}
 		out[taskID][designID] = int(pinned)
 	}
-	return out, rows.Err()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // ListDocumentHeads reads requirement and System Design heads in one query;
@@ -793,13 +839,14 @@ func (s *Store) ListDocumentHeads(ctx context.Context, ids []string) (map[string
 	args := append([]any{ws}, taskMapArgs(ids)...)
 	args = append(args, ws)
 	args = append(args, taskMapArgs(ids)...)
-	rows, err := documentRows(ctx, s.db, `SELECT id,'requirement' AS tier,COALESCE(current_version,0),archived_at IS NOT NULL FROM requirements
+	raw, err := documentRows(ctx, s.db, `SELECT id,'requirement' AS tier,COALESCE(current_version,0),archived_at IS NOT NULL FROM requirements
 WHERE workspace_id=? AND id IN (`+marks+`)
 UNION ALL SELECT id,'system_design',COALESCE(current_version,0),archived_at IS NOT NULL FROM system_designs
 WHERE workspace_id=? AND id IN (`+marks+`)`, args...)
 	if err != nil {
 		return nil, err
 	}
+	rows := ssBatchFailureRows(ctx, "ListDocumentHeads", "documents", raw)
 	defer rows.Close()
 	for rows.Next() {
 		var head store.DocumentHead
@@ -811,7 +858,10 @@ WHERE workspace_id=? AND id IN (`+marks+`)`, args...)
 		}
 		out[head.ID] = head
 	}
-	return out, rows.Err()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // ReadVerificationReviews reads ReadVerificationReview's verification tables
@@ -838,10 +888,11 @@ func (s *Store) ReadVerificationReviews(ctx context.Context, refs []store.Verifi
 		// and no row of another task (component-verification-service
 		// invariant 55).
 		for _, table := range store.VerificationSnapshotTables {
-			rows, err := tx.QueryContext(ctx, "SELECT id,task_id,context_id,run_id,logical_key,state,body,expires_at FROM "+table+" WHERE workspace_id=? AND task_id IN ("+taskMapMarks(len(taskIDs))+") ORDER BY id", append([]any{ws}, taskMapArgs(taskIDs)...)...)
+			raw, err := tx.QueryContext(ctx, "SELECT id,task_id,context_id,run_id,logical_key,state,body,expires_at FROM "+table+" WHERE workspace_id=? AND task_id IN ("+taskMapMarks(len(taskIDs))+") ORDER BY id", append([]any{ws}, taskMapArgs(taskIDs)...)...)
 			if err != nil {
 				return err
 			}
+			rows := ssBatchFailureRows(ctx, "ReadVerificationReviews", table, raw)
 			for rows.Next() {
 				v := store.VerificationRow{Table: table}
 				if err = rows.Scan(&v.ID, &v.TaskID, &v.ContextID, &v.RunID, &v.LogicalKey, &v.State, &v.Body, &v.ExpiresAt); err != nil {
@@ -856,10 +907,11 @@ func (s *Store) ReadVerificationReviews(ctx context.Context, refs []store.Verifi
 				return err
 			}
 		}
-		rows, err := documentRows(ctx, tx, `SELECT `+workOrderColumns+` FROM work_orders WHERE workspace_id=? AND id IN (`+taskMapMarks(len(orderIDs))+`)`, append([]any{ws}, taskMapArgs(orderIDs)...)...)
+		raw, err := documentRows(ctx, tx, `SELECT `+workOrderColumns+` FROM work_orders WHERE workspace_id=? AND id IN (`+taskMapMarks(len(orderIDs))+`)`, append([]any{ws}, taskMapArgs(orderIDs)...)...)
 		if err != nil {
 			return err
 		}
+		rows := ssBatchFailureRows(ctx, "ReadVerificationReviews", "work_orders", raw)
 		orders := map[string]core.WorkOrder{}
 		for rows.Next() {
 			order, err := scanWorkOrder(rows)
@@ -886,5 +938,10 @@ func (s *Store) ReadVerificationReviews(ctx context.Context, refs []store.Verifi
 		}
 		return nil
 	})
-	return out, err
+	// The orders are checked one by one as they are added, so a refusal leaves
+	// the earlier ones in the map.
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }

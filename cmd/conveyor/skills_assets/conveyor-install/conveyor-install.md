@@ -45,6 +45,8 @@ These rules hold in every section.
   sign-in link. Save the
   body to an owner-only file, print the HTTP status and only an allowlist of
   nonsecret fields, and delete the file, as section 8 shows.
+  For sign-in only, you can give `conveyor auth login` the path of a token file
+  that the person wrote (section 7.1). Never read that file.
 - **Hand browser acts to the person.** When a step needs their browser, such
   as accepting an invitation, minting a token, or connecting the workspace
   GitHub App, give the link and the action to take there, and resume when
@@ -443,22 +445,38 @@ server directory.
 
 ### 7.1 Sign in
 
-Hand the sign-in to the person. `conveyor auth login` prompts for the
-personal access token with hidden input and refuses piped input:
+Run sign-in without a terminal (req-agent-guided-setup REQ-5, AC-3.3). Choose
+a new absolute path in a private folder. Create an empty file that only the
+person can read or write:
 
 ```sh
-conveyor auth login --server <server-url>
+install -m 600 /dev/null <path>
 ```
 
-Then select the workspace and check the result:
+Ask the person to mint a personal access token on **Settings** if they have not
+already done so. Ask them to paste the token into that file with their own
+editor. Tell them: “If your editor replaces the file, run `chmod 600 <path>`
+because others can sometimes read the replacement.” Ask them to tell you when
+they finish. Wait for their reply.
+
+Never open, print or copy the file. Pass only its path:
+
+```sh
+conveyor auth login --server <server-url> --token-file <path>
+```
+
+After saving the token, Conveyor checks the file again before removal. If
+Conveyor warns about cleanup, give the warning to the person.
+
+Select the workspace and check the result:
 
 ```sh
 conveyor --server <server-url> config set workspace <workspace-id>
 conveyor --server <server-url> auth status
 ```
 
-Use the same server address everywhere, because credentials are stored per
-server URL. Resolution rules are in the
+Use the same server address throughout. Conveyor saves credentials per server
+address. Resolution rules are in the
 [CLI reference](https://github.com/kidus-tiliksew/conveyor/blob/main/docs/cli.md#global-flags-and-resolution).
 
 ### 7.2 Skills and MCP
@@ -755,7 +773,8 @@ workspace ID, the repository names, and their invitation, then:
 2. Hand the person the invitation link to open, a password to set, and a
    personal access token to mint on **Settings** (section 6.5, items 1
    and 3).
-3. Sign in and select the workspace (section 7.1).
+3. Follow section 7.1 to sign in with the person's private token file and
+   select the workspace.
 4. Register MCP for each chosen tool (section 7.2).
 5. Clone the repositories it will work on (section 7.3).
 6. Record the worktree location (section 9).

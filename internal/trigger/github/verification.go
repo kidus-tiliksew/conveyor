@@ -263,33 +263,36 @@ func readFailureState(err error, status int) string {
 // (component-verification-kit-contract); no local checkout participates. States are present, permission,
 // unknown_revision, rate_limited or transport.
 func (c *AppClient) ResolveBranchHead(ctx context.Context, st AppStore, workspace, slug, branch string) (string, string) {
-	return c.resolveBranchHead(ctx, st, workspace, slug, branch, 1)
+	sha, state, _ := c.resolveBranchHead(ctx, st, workspace, slug, branch, 1)
+	return sha, state
 }
 
-// ResolveBranchHeadWithRetries uses the documentation-discovery retry budget
-// before an unproven base revision can take the legacy submission path.
-func (c *AppClient) ResolveBranchHeadWithRetries(ctx context.Context, st AppStore, workspace, slug, branch string) (string, string) {
+// ResolveBranchHeadWithRetries uses the documentation-discovery retry budget,
+// because a submission is refused when its base revision stays unproven. The
+// limit is set when a used-up GitHub request limit failed the read, so that
+// refusal can say when to try again.
+func (c *AppClient) ResolveBranchHeadWithRetries(ctx context.Context, st AppStore, workspace, slug, branch string) (string, string, *RequestLimit) {
 	return c.resolveBranchHead(ctx, st, workspace, slug, branch, 3)
 }
 
-func (c *AppClient) resolveBranchHead(ctx context.Context, st AppStore, workspace, slug, branch string, attempts int) (string, string) {
+func (c *AppClient) resolveBranchHead(ctx context.Context, st AppStore, workspace, slug, branch string, attempts int) (string, string, *RequestLimit) {
 	parts := strings.Split(slug, "/")
 	if len(parts) != 2 || parts[0] == "" || parts[1] == "" || strings.ContainsAny(slug, "?#%\\") {
-		return "", "transport"
+		return "", "transport", nil
 	}
 	segments := strings.Split(branch, "/")
 	for i, s := range segments {
 		if s == "" || s == "." || s == ".." || strings.ContainsAny(s, "?#%\\ ") {
-			return "", "unknown_revision"
+			return "", "unknown_revision", nil
 		}
 		segments[i] = url.PathEscape(s)
 	}
 	token, err := c.WorkspaceToken(ctx, st, workspace)
 	if err != nil {
-		return "", readFailureState(err, 0)
+		return "", readFailureState(err, 0), requestLimit(err)
 	}
 	if err = c.RequireRepository(ctx, workspace, token, slug); err != nil {
-		return "", readFailureState(err, 0)
+		return "", readFailureState(err, 0), requestLimit(err)
 	}
 	client, base := c.HTTP, c.BaseURL
 	if client == nil {
@@ -308,12 +311,12 @@ func (c *AppClient) resolveBranchHead(ctx context.Context, st AppStore, workspac
 		}
 		select {
 		case <-ctx.Done():
-			return "", "transport"
+			return "", "transport", nil
 		case <-time.After(time.Duration(attempt+1) * 100 * time.Millisecond):
 		}
 	}
 	if err != nil {
-		return "", readFailureState(err, status)
+		return "", readFailureState(err, status), requestLimit(err)
 	}
 	var ref struct {
 		Object struct {
@@ -322,11 +325,11 @@ func (c *AppClient) resolveBranchHead(ctx context.Context, st AppStore, workspac
 		} `json:"object"`
 	}
 	if json.Unmarshal(raw, &ref) != nil || ref.Object.Type != "commit" {
-		return "", "transport"
+		return "", "transport", nil
 	}
 	sha, err := hex.DecodeString(ref.Object.SHA)
 	if err != nil || (len(sha) != 20 && len(sha) != 32) || strings.ToLower(ref.Object.SHA) != ref.Object.SHA {
-		return "", "transport"
+		return "", "transport", nil
 	}
-	return ref.Object.SHA, "present"
+	return ref.Object.SHA, "present", nil
 }

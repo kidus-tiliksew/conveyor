@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -690,6 +691,19 @@ func TestSingleStoreConformanceIntegration(t *testing.T) {
 				return lastUsed.Time.UTC()
 			}, OAuthDeploymentEvents: func(t *testing.T, ctx context.Context) []core.Event {
 				return oauthDeploymentEvents(t, ctx, st)
+			}, DeploymentEvents: func(t *testing.T, ctx context.Context, kindPrefix string) []core.Event {
+				return deploymentEvents(t, ctx, st, kindPrefix)
+			}, ReactivateUser: func(t *testing.T, ctx context.Context, userID string) {
+				t.Helper()
+				result, err := st.db.ExecContext(ctx, `UPDATE users SET status='active' WHERE id=? AND status='deactivated'`, userID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if rows, err := result.RowsAffected(); err != nil || rows != 1 {
+					t.Fatalf("reactivate account rows=%d err=%v", rows, err)
+				}
+			}, RevocationSnapshot: func(t *testing.T, ctx context.Context, email string) []storetest.RevocationRow {
+				return revocationRows(t, ctx, st, email)
 			}, AgeOAuthRecord: func(t *testing.T, ctx context.Context, table storetest.OAuthTable, id string, by time.Duration) {
 				ageOAuthRecord(t, ctx, st, table, id, by)
 			}, OAuthStoredRows: func(t *testing.T, ctx context.Context) []storetest.OAuthStoredRow {
@@ -807,12 +821,18 @@ func (l *conformanceReadLedger) drain(pending *map[string]uint64) map[string]uin
 	return drained
 }
 
-// oauthDeploymentEvents reads the appended OAuth audit records from the
-// deployment ledger itself; no workspace feed carries them
-// (component-identity-membership invariant 36).
+// oauthDeploymentEvents reads the appended OAuth audit records.
 func oauthDeploymentEvents(t *testing.T, ctx context.Context, st *Store) []core.Event {
 	t.Helper()
-	rows, err := st.db.QueryContext(ctx, "SELECT id,kind,actor_id,actor_role,payload_json,at FROM deployment_events WHERE LEFT(kind, CHAR_LENGTH('identity.oauth_'))='identity.oauth_' ORDER BY at,id")
+	return deploymentEvents(t, ctx, st, "identity.oauth_")
+}
+
+// deploymentEvents reads the appended audit records whose kind starts with the
+// literal kindPrefix from the deployment ledger itself; no workspace feed
+// carries them.
+func deploymentEvents(t *testing.T, ctx context.Context, st *Store, kindPrefix string) []core.Event {
+	t.Helper()
+	rows, err := st.db.QueryContext(ctx, "SELECT id,kind,actor_id,actor_role,payload_json,at FROM deployment_events WHERE LEFT(kind,CHAR_LENGTH(?))=? ORDER BY at,id", kindPrefix, kindPrefix)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -832,6 +852,79 @@ func oauthDeploymentEvents(t *testing.T, ctx context.Context, st *Store) []core.
 		t.Fatal(err)
 	}
 	return events
+}
+
+// revocationRows reads every stored identity row that belongs to email,
+// ordered by table and key.
+func revocationRows(t *testing.T, ctx context.Context, st *Store, email string) []storetest.RevocationRow {
+	t.Helper()
+	var out []storetest.RevocationRow
+	read := func(table, key, account, value, where string, args ...any) {
+		t.Helper()
+		rows, err := st.db.QueryContext(ctx, "SELECT * FROM "+table+" WHERE "+where+" ORDER BY "+key, args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		columns, err := rows.Columns()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for rows.Next() {
+			values, targets := make([]any, len(columns)), make([]any, len(columns))
+			for i := range values {
+				targets[i] = &values[i]
+			}
+			if err := rows.Scan(targets...); err != nil {
+				t.Fatal(err)
+			}
+			row := storetest.RevocationRow{Table: table}
+			for i, column := range columns {
+				text := ""
+				switch stored := values[i].(type) {
+				case nil:
+				case []byte:
+					text = string(stored)
+				case time.Time:
+					text = stored.UTC().Format(time.RFC3339Nano)
+					switch {
+					case table == storetest.RevocationLinks && column == "expires_at":
+						row.ExpiresAt = stored.UTC()
+					case table == storetest.RevocationLinks && column == "redeemed_at":
+						row.RedeemedAt = stored.UTC()
+					}
+				default:
+					text = fmt.Sprint(stored)
+				}
+				row.Record += fmt.Sprintf("%s null=%v %q;", column, values[i] == nil, text)
+				switch column {
+				case key:
+					row.ID = text
+				case account:
+					row.UserID = text
+				case value:
+					row.Value = text
+				}
+			}
+			out = append(out, row)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read(storetest.RevocationUsers, "id", "", "status", "email=?", email)
+	read(storetest.RevocationInvitations, "workspace_id", "", "role", "email=?", email)
+	links, linkArgs := "email=?", []any{email}
+	for _, user := range slices.Clone(out) {
+		if user.Table != storetest.RevocationUsers {
+			continue
+		}
+		read(storetest.RevocationSessions, "id", "user_id", "", "user_id=?", user.ID)
+		read(storetest.RevocationBindings, "workspace_id", "user_id", "role", "user_id=?", user.ID)
+		links, linkArgs = links+" OR user_id=?", append(linkArgs, user.ID)
+	}
+	read(storetest.RevocationLinks, "id", "user_id", "", links, linkArgs...)
+	return out
 }
 
 // oauthTimeColumns lists every stored time of each OAuth table.
