@@ -399,7 +399,7 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 	}
 	repo, ok := cfg.Repo(task.Repo)
 	if !ok {
-		return nil, refuseChange(store.Refusef("repo %s not found", task.Repo), "submission_repo_missing", core.RefusalOperator, "Restore the configuration of task repository "+task.Repo+".", core.RefusalUnchangedChange)
+		return nil, refuseMissingRepository(task.Repo)
 	}
 	var target github.SubmissionPullRequest
 	var documentationEvidence *core.DocumentationGateEvidence
@@ -466,7 +466,7 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 		}
 		if repo.GitHub != "" {
 			declaration := s.discoverDocumentationPolicy(ctx, repo.GitHub, target.Base.SHA)
-			documentationEvidence, err = documentationSubmissionEvidence(ctx, task.ID, headSHA, target, paths, declaration)
+			documentationEvidence, err = documentationSubmissionEvidence(ctx, task.ID, headSHA, target, paths, declaration, submitStep)
 			if err != nil {
 				return nil, err
 			}
@@ -1108,13 +1108,38 @@ func (s *Service) recordSubmissionPathRisk(ctx context.Context, task core.Task, 
 	return err
 }
 
-func documentationSubmissionEvidence(ctx context.Context, taskID, headSHA string, target github.SubmissionPullRequest, paths []string, declaration github.DocumentationPolicyDiscovery) (*core.DocumentationGateEvidence, error) {
+// refuseMissingRepository refuses a submission whose task repository is not in
+// the workspace configuration. Without it Conveyor cannot tell whether
+// documentation rules apply.
+func refuseMissingRepository(repo string) error {
+	return refuseChange(store.Refusef("repo %s not found", repo), "submission_repo_missing", core.RefusalOperator, "Restore the configuration of task repository "+repo+".", core.RefusalUnchangedChange)
+}
+
+// refuseDocumentationRead refuses a submission because the declaration at
+// where is not proven absent and cannot be used. reason is fixed text, so the
+// message is safe to show. An operator checks the failed read, except after a
+// used-up GitHub request limit: nothing is broken then, so the calling agent
+// submits again, as text says, once the limit resets.
+func refuseDocumentationRead(where, state, reason string, limit *github.RequestLimit, check, text string) error {
+	cause := store.Refusef("submission refused before side effects: documentation declaration %s at %s: %s", state, where, reason)
+	if limit == nil {
+		return refuseChange(cause, "docs_declaration", core.RefusalOperator, check, core.RefusalUnchangedChange)
+	}
+	cause = store.Refusef("%s; the workspace's GitHub App has used up its GitHub request limit", cause)
+	return core.NewRefusal(cause, "docs_declaration", cause.Error(), core.RefusalUnchangedChange, limitResetStep(limit.RetryAt, text))
+}
+
+// documentationSubmissionEvidence returns the evidence of a usable
+// declaration, or nil when the read proved that there is none. Every other
+// state refuses: a failed read is no proof, and passing it would drop the
+// repository's rules. again is the act that the caller repeats after a used-up
+// request limit.
+func documentationSubmissionEvidence(ctx context.Context, taskID, headSHA string, target github.SubmissionPullRequest, paths []string, declaration github.DocumentationPolicyDiscovery, again string) (*core.DocumentationGateEvidence, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	switch declaration.State {
-	case "", "absent", "unknown":
-		// DEC-71: an absent or unestablished opt-in contributes no evidence.
+	case "absent":
 		return nil, nil
 	case "present":
 		if declaration.Revision != target.Base.SHA || declaration.Policy == nil {
@@ -1134,7 +1159,15 @@ func documentationSubmissionEvidence(ctx context.Context, taskID, headSHA string
 		}
 		return &evidence, nil
 	default:
-		return nil, refuseChange(store.Refusef("submission refused before side effects: documentation declaration %s at base %s", declaration.State, target.Base.SHA), "docs_declaration", core.RefusalOperator, "Check the documentation declaration at base "+target.Base.SHA+".", core.RefusalUnchangedChange)
+		state, reason := declaration.State, declaration.Reason
+		if state != "malformed" && state != "unavailable" {
+			state = "unknown"
+		}
+		if reason == "" {
+			reason = "Conveyor could not determine whether the documentation declaration exists"
+		}
+		base := "base " + target.Base.SHA
+		return nil, refuseDocumentationRead(base, state, reason, declaration.Limit, "Check the documentation declaration at "+base+".", again)
 	}
 }
 
@@ -1142,7 +1175,10 @@ func documentationSubmissionEvidence(ctx context.Context, taskID, headSHA string
 // still needs documentation admission before the order/job completion.
 func (s *Service) dispatchedRefreshDocumentationAdmission(ctx context.Context, cfg *config.Config, task core.Task, head string) (*core.DocumentationGateEvidence, bool, error) {
 	repo, ok := cfg.Repo(task.Repo)
-	if !ok || repo.GitHub == "" {
+	if !ok {
+		return nil, false, refuseMissingRepository(task.Repo)
+	}
+	if repo.GitHub == "" {
 		return nil, false, nil
 	}
 	// Establish opt-in before reading the PR or resolving execution credentials.
@@ -1153,9 +1189,13 @@ func (s *Service) dispatchedRefreshDocumentationAdmission(ctx context.Context, c
 			client = github.DefaultAppClient
 		}
 		workspace, _ := store.WorkspaceFromContext(ctx)
-		resolved, state := client.ResolveBranchHeadWithRetries(ctx, s.WorkspaceGitHubApps, workspace, repo.GitHub, base)
+		resolved, state, limit := client.ResolveBranchHeadWithRetries(ctx, s.WorkspaceGitHubApps, workspace, repo.GitHub, base)
+		if err := ctx.Err(); err != nil {
+			return nil, true, err
+		}
 		if state != "present" {
-			return nil, true, ctx.Err()
+			branch := "base branch " + base
+			return nil, true, refuseDocumentationRead(branch, "unknown", "the branch head could not be read ("+state+")", limit, "Check that GitHub can read "+branch+".", conflictFixStep)
 		}
 		base = resolved
 	}
@@ -1163,7 +1203,7 @@ func (s *Service) dispatchedRefreshDocumentationAdmission(ctx context.Context, c
 	if declaration.State != "present" {
 		var target github.SubmissionPullRequest
 		target.Base.SHA = base
-		evidence, err := documentationSubmissionEvidence(ctx, task.ID, head, target, nil, declaration)
+		evidence, err := documentationSubmissionEvidence(ctx, task.ID, head, target, nil, declaration, conflictFixStep)
 		return evidence, true, err
 	}
 	forgeCtx := ctx
@@ -1172,6 +1212,9 @@ func (s *Service) dispatchedRefreshDocumentationAdmission(ctx context.Context, c
 		var err error
 		forgeCtx, err = s.workspaceForgeContext(ctx, repo.GitHub)
 		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, true, ctxErr
+			}
 			return nil, true, submissionLimit(refuseChangeSafe(store.Refuse(fmt.Errorf("resolve conflict-fix forge context: %w", err)), "refresh_forge", "Conveyor cannot reach GitHub for the conflict fix.", core.RefusalOperator, "Check the GitHub access of the workspace for the conflict fix."), conflictFixStep)
 		}
 		lookup = github.SubmissionPRForBranch
@@ -1194,13 +1237,16 @@ func (s *Service) dispatchedRefreshDocumentationAdmission(ctx context.Context, c
 		}
 	}
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, true, ctxErr
+		}
 		return nil, true, submissionLimit(refuseChangeSafe(store.Refuse(fmt.Errorf("read conflict-fix pull request: %w", err)), "refresh_pr_read", "Conveyor cannot read the conflict-fix pull request.", core.RefusalThisAgent, "Check that the conflict-fix pull request exists and GitHub can read it."), conflictFixStep)
 	}
 	if target.Base.SHA != declaration.Revision {
 		declaration = s.discoverDocumentationPolicy(ctx, repo.GitHub, target.Base.SHA)
 	}
 	if declaration.State != "present" {
-		evidence, err := documentationSubmissionEvidence(ctx, task.ID, head, target, nil, declaration)
+		evidence, err := documentationSubmissionEvidence(ctx, task.ID, head, target, nil, declaration, conflictFixStep)
 		return evidence, true, err
 	}
 	if target.Head.SHA != head || target.Head.Ref != task.Branch || target.Base.Ref != task.BaseBranch {
@@ -1217,9 +1263,12 @@ func (s *Service) dispatchedRefreshDocumentationAdmission(ctx context.Context, c
 	}
 	paths, err := changedPaths(forgeCtx, cfg, comparison)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, true, ctxErr
+		}
 		return nil, true, submissionLimit(refuseChangeSafe(store.Refuse(fmt.Errorf("resolve documentation admission changed paths: %w", err)), "docs_paths", "Conveyor cannot list the changed paths for the documentation check.", core.RefusalThisAgent, "Check that GitHub can read the commits of the documentation comparison."), conflictFixStep)
 	}
-	evidence, err := documentationSubmissionEvidence(ctx, task.ID, head, target, paths, declaration)
+	evidence, err := documentationSubmissionEvidence(ctx, task.ID, head, target, paths, declaration, conflictFixStep)
 	return evidence, true, err
 }
 
@@ -1780,6 +1829,13 @@ func submissionLimit(err error, text string) error {
 	if !errors.As(err, &old) {
 		return err
 	}
+	return core.NewRefusal(old.Unwrap(), "submission_github_rate_limited", "The workspace's GitHub App has used up its GitHub request limit.", old.Unchanged, limitResetStep(t, text))
+}
+
+// limitResetStep leaves text to the calling agent, not before GitHub's reset
+// time t. The time is rounded up to the second that a refusal shows, so it is
+// never early. A zero t means that GitHub gave no time.
+func limitResetStep(t time.Time, text string) *core.RefusalStep {
 	step := &core.RefusalStep{Actor: core.RefusalThisAgent, Text: "Wait for the limit to reset. " + text}
 	if !t.IsZero() {
 		step.Text = text
@@ -1789,5 +1845,5 @@ func submissionLimit(err error, text string) error {
 		}
 		step.After = &after
 	}
-	return core.NewRefusal(old.Unwrap(), "submission_github_rate_limited", "The workspace's GitHub App has used up its GitHub request limit.", old.Unchanged, step)
+	return step
 }
