@@ -141,7 +141,7 @@ func TestGitHubWebhookRefusesUnsignedDeliveriesBeforeParsing(t *testing.T) {
 		t.Fatalf("refused deliveries submitted %d", applier.count())
 	}
 	for _, workspace := range []string{"demo", "plain"} {
-		status, err := st.GitHubWebhookStatus(t.Context(), workspace)
+		status, err := st.GitHubWebhookStatus(store.WithWorkspace(t.Context(), workspace), workspace)
 		if err != nil || status.HasWebhookDelivery() {
 			t.Fatalf("%s recorded a refused delivery: %+v err=%v", workspace, status, err)
 		}
@@ -164,8 +164,9 @@ func TestGitHubWebhookAcceptsOnceAndRefusesDuplicates(t *testing.T) {
 	if w := postWebhook(server, "demo", signature, "delivery-1", "", body); w.Code != http.StatusBadRequest {
 		t.Fatalf("missing event: %d", w.Code)
 	}
-	if status, _ := st.GitHubWebhookStatus(t.Context(), "demo"); status.HasWebhookDelivery() {
-		t.Fatal("a delivery without headers was recorded")
+	demo := store.WithWorkspace(t.Context(), "demo")
+	if status, err := st.GitHubWebhookStatus(demo, "demo"); err != nil || status.HasWebhookDelivery() {
+		t.Fatalf("a delivery without headers was recorded: %+v err=%v", status, err)
 	}
 	w := postWebhook(server, "demo", signature, "delivery-1", "pull_request", body)
 	if w.Code != http.StatusAccepted {
@@ -178,7 +179,7 @@ func TestGitHubWebhookAcceptsOnceAndRefusesDuplicates(t *testing.T) {
 	if got.Workspace != "demo" || got.ID != "delivery-1" || got.Event != "pull_request" || !bytes.Equal(got.Body, body) || got.ReceivedAt.IsZero() {
 		t.Fatalf("delivery=%+v", got)
 	}
-	status, err := st.GitHubWebhookStatus(t.Context(), "demo")
+	status, err := st.GitHubWebhookStatus(demo, "demo")
 	if err != nil || !status.HasWebhookDelivery() {
 		t.Fatalf("accepted delivery not recorded: %+v err=%v", status, err)
 	}

@@ -111,6 +111,9 @@ func (s *Store) GetWorkspaceGitHubWebhookSecretForUse(ctx context.Context, id st
 
 func (s *Store) RecordGitHubWebhookDelivery(ctx context.Context, id, deliveryID, event string, receivedAt, verifiedAt time.Time) (bool, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "RecordGitHubWebhookDelivery")
+	if err := store.CheckSecretReaderWorkspace(ctx, id, store.ErrNotFound); err != nil {
+		return false, err
+	}
 	if err := store.ValidateGitHubWebhookDelivery(id, deliveryID, event); err != nil {
 		return false, translateBackendConflict(err)
 	}
@@ -147,12 +150,18 @@ func (s *Store) RecordGitHubWebhookDelivery(ctx context.Context, id, deliveryID,
 
 func (s *Store) ForgetGitHubWebhookDelivery(ctx context.Context, id, deliveryID string) error {
 	ctx = dbmetrics.WithReadLabel(ctx, "ForgetGitHubWebhookDelivery")
+	if err := store.CheckSecretReaderWorkspace(ctx, id, store.ErrNotFound); err != nil {
+		return err
+	}
 	_, err := backendExec(ctx, s.db, `DELETE FROM github_webhook_deliveries WHERE workspace_id=? AND delivery_id=?`, id, deliveryID)
 	return translateBackendConflict(err)
 }
 
 func (s *Store) GitHubWebhookStatus(ctx context.Context, id string) (core.GitHubWebhookStatus, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "GitHubWebhookStatus")
+	if err := store.CheckSecretReaderWorkspace(ctx, id, store.ErrNotFound); err != nil {
+		return core.GitHubWebhookStatus{}, err
+	}
 	var status core.GitHubWebhookStatus
 	var exists string
 	var setAt, lastAt sql.NullTime

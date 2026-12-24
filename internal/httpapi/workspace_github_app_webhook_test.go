@@ -109,7 +109,7 @@ func TestWorkspaceGitHubWebhookSettings(t *testing.T) {
 	if !afterSecret.Webhook.SecretConfigured || afterSecret.Webhook.Configured {
 		t.Fatalf("webhook after a secret=%+v", afterSecret.Webhook)
 	}
-	if _, err := st.RecordGitHubWebhookDelivery(t.Context(), "alpha", "first-delivery", "ping", time.Now(), connectedAt); err != nil {
+	if _, err := st.RecordGitHubWebhookDelivery(store.WithWorkspace(t.Context(), "alpha"), "alpha", "first-delivery", "ping", time.Now(), connectedAt); err != nil {
 		t.Fatal(err)
 	}
 	if delivered := read(); !delivered.Webhook.Configured || delivered.Webhook.LastDeliveryAt == nil || delivered.Webhook.SilenceActive == nil || *delivered.Webhook.SilenceActive {

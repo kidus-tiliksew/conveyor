@@ -429,7 +429,8 @@ func runGitHubWebhooks(t *testing.T, x Fixture) {
 	if status.SecretConfigured || status.SecretSetAt != nil || status.HasWebhookDelivery() {
 		t.Fatalf("new workspace webhook status=%+v", status)
 	}
-	if _, err = st.GitHubWebhookStatus(ctx, "absent"); !errors.Is(err, store.ErrNotFound) {
+	absent := store.WithWorkspace(ctx, "absent")
+	if _, err = st.GitHubWebhookStatus(absent, "absent"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("absent workspace status: %v", err)
 	}
 	app := core.WorkspaceGitHubAppCredential{WorkspaceGitHubAppStatus: core.WorkspaceGitHubAppStatus{AppID: 51, AppSlug: "conveyor-webhook-fixture", ClientID: "client-webhook"}, PrivateKey: "webhook-app-private-key-material", WebhookSecret: conversionSecret}
@@ -508,7 +509,7 @@ func runGitHubWebhooks(t *testing.T, x Fixture) {
 	if !accepted {
 		t.Fatal("second delivery refused")
 	}
-	if _, err = st.RecordGitHubWebhookDelivery(ctx, "absent", "delivery-3", "push", later, verified); !errors.Is(err, store.ErrNotFound) {
+	if _, err = st.RecordGitHubWebhookDelivery(absent, "absent", "delivery-3", "push", later, verified); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("absent workspace delivery: %v", err)
 	}
 	if _, err = st.RecordGitHubWebhookDelivery(ctx, x.Workspace, "", "push", later, verified); err == nil {
@@ -814,6 +815,62 @@ func runGitHubWebhookConnections(t *testing.T, x Fixture) {
 		f.requireNone("a delivery verified in the other workspace")
 		f.deliver("own")
 		g.requireNone("the other workspace")
+
+		// The status, the recorder and the forget act refuse a caller that is
+		// bound to another workspace or to none, before any statement.
+		g.deliver("kept")
+		own, other := f.status(), g.status()
+		received := nextTick(t, g.ctx, g.last)
+		for _, c := range []struct {
+			name string
+			ctx  context.Context
+			want error
+		}{
+			{"another workspace bound", f.ctx, store.ErrNotFound},
+			{"no binding", store.WithWorkspace(g.ctx, ""), store.ErrWorkspaceRequired},
+		} {
+			collector := dbmetrics.NewCollector()
+			counted := dbmetrics.WithCollector(c.ctx, collector)
+			if status, err := g.st.GitHubWebhookStatus(counted, g.workspace); !errors.Is(err, c.want) || !reflect.DeepEqual(status, core.GitHubWebhookStatus{}) {
+				t.Fatalf("status with %s: %+v err=%v, want %v and no value", c.name, status, err, c.want)
+			}
+			if accepted, err := g.st.RecordGitHubWebhookDelivery(counted, g.workspace, "shared", "pull_request", received, g.used.connectedAt); !errors.Is(err, c.want) || accepted {
+				t.Fatalf("recording with %s: accepted=%t err=%v, want %v", c.name, accepted, err, c.want)
+			}
+			if err := g.st.ForgetGitHubWebhookDelivery(counted, g.workspace, "kept"); !errors.Is(err, c.want) {
+				t.Fatalf("forgetting with %s: err=%v, want %v", c.name, err, c.want)
+			}
+			if sent := collector.Snapshot().Queries; sent != 0 {
+				t.Fatalf("the refusals with %s sent %d statements, want 0", c.name, sent)
+			}
+			if got := g.status(); !reflect.DeepEqual(got, other) {
+				t.Fatalf("the refusals with %s changed the status: %+v, want %+v", c.name, got, other)
+			}
+		}
+		g.record("kept", received, g.used.connectedAt, false)
+		// The refused ID is still free. Each workspace records it for itself,
+		// and only its own status changes.
+		g.record("shared", received, g.used.connectedAt, true)
+		g.requireLast("the own recording of a refused ID", received)
+		if got := f.status(); !reflect.DeepEqual(got, own) {
+			t.Fatalf("a recording of the other workspace changed the status: %+v, want %+v", got, own)
+		}
+		other = g.status()
+		collector := dbmetrics.NewCollector()
+		f.last = nextTick(t, f.ctx, received)
+		if accepted, err := f.st.RecordGitHubWebhookDelivery(dbmetrics.WithCollector(f.ctx, collector), f.workspace, "shared", "pull_request", f.last, f.used.connectedAt); err != nil || !accepted {
+			t.Fatalf("the same ID in the first workspace: accepted=%t err=%v", accepted, err)
+		}
+		if x.Backend.IsDurable() && collector.Snapshot().Queries == 0 {
+			t.Fatal("the counter saw no statement of a successful recording")
+		}
+		f.requireLast("the same ID in the first workspace", f.last)
+		if got := g.status(); !reflect.DeepEqual(got, other) {
+			t.Fatalf("the first workspace changed the other status: %+v, want %+v", got, other)
+		}
+		requireOK(t, g.st.ForgetGitHubWebhookDelivery(g.ctx, g.workspace, "shared"))
+		g.record("shared", nextTick(t, g.ctx, received), g.used.connectedAt, true)
+		f.record("shared", f.last, f.used.connectedAt, false)
 	})
 	t.Run("Orphan", func(t *testing.T) {
 		f := newHookFixture(t, x, 71)

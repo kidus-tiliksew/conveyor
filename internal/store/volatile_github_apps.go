@@ -234,6 +234,9 @@ func (m *volatileMemory) GetWorkspaceGitHubWebhookSecretForUse(ctx context.Conte
 }
 
 func (m *volatileMemory) RecordGitHubWebhookDelivery(ctx context.Context, id, deliveryID, event string, receivedAt, verifiedAt time.Time) (bool, error) {
+	if err := CheckSecretReaderWorkspace(ctx, id, ErrNotFound); err != nil {
+		return false, err
+	}
 	if err := ValidateGitHubWebhookDelivery(id, deliveryID, event); err != nil {
 		return false, err
 	}
@@ -261,14 +264,20 @@ func (m *volatileMemory) RecordGitHubWebhookDelivery(ctx context.Context, id, de
 	return true, nil
 }
 
-func (m *volatileMemory) ForgetGitHubWebhookDelivery(_ context.Context, id, deliveryID string) error {
+func (m *volatileMemory) ForgetGitHubWebhookDelivery(ctx context.Context, id, deliveryID string) error {
+	if err := CheckSecretReaderWorkspace(ctx, id, ErrNotFound); err != nil {
+		return err
+	}
 	m.lock()
 	defer m.unlock()
 	delete(m.gitHubWebhookDeliveries[id], deliveryID)
 	return nil
 }
 
-func (m *volatileMemory) GitHubWebhookStatus(_ context.Context, id string) (core.GitHubWebhookStatus, error) {
+func (m *volatileMemory) GitHubWebhookStatus(ctx context.Context, id string) (core.GitHubWebhookStatus, error) {
+	if err := CheckSecretReaderWorkspace(ctx, id, ErrNotFound); err != nil {
+		return core.GitHubWebhookStatus{}, err
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	if _, ok := m.workspaces[id]; !ok {

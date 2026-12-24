@@ -77,7 +77,9 @@ func GitHubDeliveryConnection(verifiedAt, connectedAt time.Time) *time.Time {
 // any lock, query, or decryption. A context without a binding is
 // ErrWorkspaceRequired, and another workspace is ErrNotFound. An empty ID under
 // a binding answers emptyID, because the readers differ there. The comparison
-// is exact: a reader that accepts a padded ID trims it before the call.
+// is exact: a reader that accepts a padded ID trims it before the call. The
+// webhook status and the delivery writes start with the same check, because they
+// read or change the secret's and the deliveries' own workspace only.
 func CheckSecretReaderWorkspace(ctx context.Context, workspaceID string, emptyID error) error {
 	bound, ok := WorkspaceFromContext(ctx)
 	if !ok {
@@ -103,7 +105,9 @@ const GitHubWebhookSecretSetEvent = "workspace.github_webhook_secret_set"
 // GitHubWebhookStore owns the workspace's webhook secret and its accepted
 // deliveries (req-quiet-idle-runtime AC-3.2, AC-3.3, AC-3.6;
 // component-identity-membership, The webhook secret). Only
-// GetWorkspaceGitHubWebhookSecretForUse returns the secret.
+// GetWorkspaceGitHubWebhookSecretForUse returns the secret. That reader and the
+// three delivery methods refuse a caller that is bound to another workspace or
+// to none, before they read or write anything.
 type GitHubWebhookStore interface {
 	// SetWorkspaceGitHubWebhookSecret seals and stores the secret for a
 	// workspace with a connected App; ErrNotFound without one.
