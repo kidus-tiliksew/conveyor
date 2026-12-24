@@ -1343,6 +1343,12 @@ export interface WorkspaceRecord {
   created_at: string
 }
 
+// The work that an archive of the workspace stops, counted at one moment.
+export interface WorkspaceArchivePreview {
+  unfinished_tasks: number
+  live_claims: number
+}
+
 // Roles and capabilities are server-defined strings. The dashboard keeps no
 // role-to-capability table: GET /v1/me serves the caller's capability list and
 // the ordered role chain, both derived from the Go bundle table, so a role or

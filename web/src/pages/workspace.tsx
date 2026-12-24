@@ -19,6 +19,7 @@ import { Input, Select } from '../components/ui/input'
 import { PageHeader } from '../components/ui/page-header'
 import { Switch } from '../components/ui/switch'
 import { Tabs, tabPanelProps } from '../components/ui/tabs'
+import { ArchiveWorkspace } from '../components/workspace/archive-workspace'
 import { Field } from '../components/workspace/field'
 import { MembersSection } from '../components/workspace/members-section'
 import { VerificationKits } from '../components/workspace/verification-kits'
@@ -517,6 +518,11 @@ export function WorkspacePage() {
               </div>
             </>
           ) : null}
+          {/* Outside the draft above, so it takes no part in Save changes. A
+              save that still runs would act on the workspace that goes away. */}
+          {workspace && canManageWorkspace && (
+            <ArchiveWorkspace key={workspace} workspace={workspace} saving={save.isPending} />
+          )}
         </div>
       </div>
       <CompanionActDialogs controller={companions} />
