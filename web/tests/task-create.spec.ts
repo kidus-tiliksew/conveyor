@@ -417,7 +417,9 @@ test('description advice never blocks task creation', async ({ page }) => {
   // Each case starts from the opposite state, so its result is a change that
   // this description made.
   for (const [description, expected] of adviceCases) {
-    const name = JSON.stringify(description.length > 80 ? `${description.slice(0, 80)}…` : description)
+    const name = JSON.stringify(
+      description.length > 80 ? `${description.slice(0, 40)}…${description.slice(-40)}` : description,
+    )
     await editor.fill(expected.length ? 'Explain the change.' : combinedDescription)
     await expect(lines, `before ${name}`).toHaveText(expected.length ? [] : allAdvice)
     await editor.fill(description)
