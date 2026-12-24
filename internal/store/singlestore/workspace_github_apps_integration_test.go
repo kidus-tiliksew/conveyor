@@ -2,11 +2,13 @@ package singlestore
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/store/storetest"
+	"reflect"
 	"testing"
 )
 
@@ -76,6 +78,96 @@ func TestWorkspaceGitHubAppEncryptedLedgerIntegration(t *testing.T) {
 	}
 	if _, err = st.GetWorkspaceGitHubAppForUse(target, other); !errors.Is(err, store.ErrGitHubAppKeyDecrypt) {
 		t.Fatalf("cross-workspace ciphertext replay: err=%v, want %v", err, store.ErrGitHubAppKeyDecrypt)
+	}
+	t.Run("Upgrade", func(t *testing.T) { runGitHubInstallationEventsUpgrade(t, st, ctx, workspace) })
+}
+
+// runGitHubInstallationEventsUpgrade takes a stored App back to the previous
+// schema and runs the real migration from each point an interrupted start can
+// leave: no column, one column, and both columns without the version record.
+func runGitHubInstallationEventsUpgrade(t *testing.T, st *Store, ctx context.Context, workspace string) {
+	const version = githubInstallationEventsMigrationVersion
+	exec := func(statement string, args ...any) {
+		t.Helper()
+		if _, err := st.db.ExecContext(ctx, statement, args...); err != nil {
+			t.Fatalf("%s: %v", statement, err)
+		}
+	}
+	// The database is shared, so a failed case must not leave it on the
+	// previous schema.
+	t.Cleanup(func() {
+		if err := st.migrate(store.WithActor(context.Background(), store.SystemActor())); err != nil {
+			t.Errorf("restore migration %d: %v", version, err)
+		}
+	})
+	installed, err := st.RecordWorkspaceGitHubAppInstallation(ctx, workspace, 41, 12, "org")
+	if err != nil {
+		t.Fatal(err)
+	}
+	facts := core.GitHubInstallationFacts{AppID: 41, ConnectedAt: installed.ConnectedAt, InstallationID: 12, Events: []string{"deployment_status"}}
+	// row is every column the previous release stored, sealed key included.
+	row := func() (raw string) {
+		t.Helper()
+		if err := st.db.QueryRowContext(ctx, `SELECT CONCAT_WS('|',workspace_id,app_id,app_slug,client_id,HEX(private_key_nonce),HEX(private_key_ciphertext),installation_id,installation_account,connected_by,connected_at,installation_recorded_at) FROM workspace_github_apps WHERE workspace_id=?`, workspace).Scan(&raw); err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	before := row()
+	requireApp := func(label string, events []string) {
+		t.Helper()
+		for _, column := range githubInstallationEventsColumns {
+			if exists, err := st.columnExists(ctx, column.table, column.name); err != nil || !exists {
+				t.Fatalf("%s: %s exists=%t err=%v", label, column.name, exists, err)
+			}
+		}
+		var ledger int
+		if err := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM conveyor_singlestore_migrations WHERE version=?`, version).Scan(&ledger); err != nil || ledger != 1 {
+			t.Fatalf("%s: ledger rows=%d err=%v, want 1", label, ledger, err)
+		}
+		status, err := st.GetWorkspaceGitHubAppStatus(ctx, workspace)
+		if err != nil || !status.Connected || status.InstallationID != 12 || status.InstallationAccount != "org" || !reflect.DeepEqual(status.InstallationEvents, events) {
+			t.Fatalf("%s: status=%+v err=%v, want events %#v", label, status, err, events)
+		}
+		if after := row(); after != before {
+			t.Fatalf("%s: the stored row changed", label)
+		}
+	}
+	for _, c := range []struct {
+		name    string
+		dropped []nullableColumn
+		// kept is what the events read as right after the migration.
+		kept []string
+	}{
+		{"no column", githubInstallationEventsColumns, nil},
+		{"after one column", githubInstallationEventsColumns[1:], facts.Events},
+		{"after both columns", nil, facts.Events},
+	} {
+		if err := st.RecordGitHubInstallationFacts(ctx, workspace, facts); err != nil {
+			t.Fatal(err)
+		}
+		requireApp(c.name+": before", facts.Events)
+		exec(`DELETE FROM conveyor_singlestore_migrations WHERE version=?`, version)
+		for _, column := range c.dropped {
+			exec(`ALTER TABLE ` + column.table + ` DROP COLUMN ` + column.name)
+			if exists, err := st.columnExists(ctx, column.table, column.name); err != nil || exists {
+				t.Fatalf("%s: %s exists=%t err=%v after the drop", c.name, column.name, exists, err)
+			}
+		}
+		if err := st.migrate(ctx); err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		requireApp(c.name, c.kept)
+		written := facts
+		written.Events = []string{}
+		if err := st.RecordGitHubInstallationFacts(ctx, workspace, written); err != nil {
+			t.Fatal(err)
+		}
+		// An ordinary restart finds the version recorded and changes nothing.
+		if err := st.migrate(ctx); err != nil {
+			t.Fatalf("%s: restart: %v", c.name, err)
+		}
+		requireApp(c.name+": restart", []string{})
 	}
 }
 

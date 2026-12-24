@@ -7,6 +7,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/store/storetest"
+	"reflect"
 	"testing"
 )
 
@@ -104,4 +105,67 @@ func TestWorkspaceGitHubAppMigrationGuard(t *testing.T) {
 		t.Fatal("app migration missing")
 	}
 
+	// The upgrade runs on a schema of its own: a row stored by the previous
+	// release keeps every value, and its events are unknown, not empty.
+	const version = 206
+	old := newIdentityIntegrationStore(t, version-1)
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "app-upgrade")
+	exec := func(statement string, args ...any) {
+		t.Helper()
+		if _, err := old.pool.Exec(ctx, statement, args...); err != nil {
+			t.Fatalf("%s: %v", statement, err)
+		}
+	}
+	columns := func() (count int) {
+		t.Helper()
+		if err := old.pool.QueryRow(ctx, `SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='workspace_github_apps' AND column_name IN ('installation_events','pending_installation_id')`).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		return count
+	}
+	if columns() != 0 {
+		t.Fatal("the previous schema already holds the new columns")
+	}
+	if _, err := old.BootstrapWorkspaceConfig(ctx, &config.Config{Workspace: "app-upgrade"}); err != nil {
+		t.Fatal(err)
+	}
+	exec(`INSERT INTO workspace_github_apps (workspace_id,app_id,app_slug,client_id,private_key_nonce,private_key_ciphertext,installation_id,installation_account,connected_by,connected_at,installation_recorded_at) VALUES ('app-upgrade',41,'upgrade-fixture','client',$1,$2,12,'org','system','2026-12-01T10:00:00Z','2026-12-01T10:01:00Z')`, bytes.Repeat([]byte{7}, 12), []byte("sealed-before-the-upgrade"))
+	row := func() (raw string) {
+		t.Helper()
+		if err := old.pool.QueryRow(ctx, `SELECT (to_jsonb(a)-'installation_events'-'pending_installation_id')::text FROM workspace_github_apps a WHERE workspace_id='app-upgrade'`).Scan(&raw); err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	before := row()
+	requireApp := func(st *Store, label string, events []string) {
+		t.Helper()
+		status, err := st.GetWorkspaceGitHubAppStatus(ctx, "app-upgrade")
+		if err != nil || !status.Connected || status.AppID != 41 || status.InstallationID != 12 || status.InstallationAccount != "org" || !reflect.DeepEqual(status.InstallationEvents, events) {
+			t.Fatalf("%s: status=%+v err=%v, want events %#v", label, status, err, events)
+		}
+		if after := row(); after != before {
+			t.Fatalf("%s: row=%s, want %s", label, after, before)
+		}
+	}
+	if err := migrateControlPlaneToVersion(ctx, old.pool, 0); err != nil {
+		t.Fatal(err)
+	}
+	if columns() != 2 {
+		t.Fatal("the upgrade did not add both columns")
+	}
+	requireApp(old, "upgrade", nil)
+	status, err := old.GetWorkspaceGitHubAppStatus(ctx, "app-upgrade")
+	if err != nil {
+		t.Fatal(err)
+	}
+	facts := core.GitHubInstallationFacts{AppID: 41, ConnectedAt: status.ConnectedAt, InstallationID: 12, Events: []string{"deployment_status"}}
+	if err := old.RecordGitHubInstallationFacts(ctx, "app-upgrade", facts); err != nil {
+		t.Fatal(err)
+	}
+	// A restart runs the migrations again and keeps the new values.
+	if err := migrateControlPlaneToVersion(ctx, old.pool, 0); err != nil {
+		t.Fatal(err)
+	}
+	requireApp(newStore(old.pool), "restart", []string{"deployment_status"})
 }

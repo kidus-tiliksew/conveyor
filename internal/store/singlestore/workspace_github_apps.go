@@ -19,6 +19,17 @@ import (
 // not recorded yet.
 const appStatusColumns = `workspace_id,app_id,app_slug,client_id,COALESCE(installation_id,0),CASE WHEN pending_installation_id IS NULL THEN COALESCE(installation_account,'') ELSE '' END,connected_by,connected_at,installation_recorded_at,CASE WHEN pending_installation_id IS NULL THEN installation_events END`
 
+// githubInstallationEventsMigrationVersion adds the events an installation
+// sends and the installation that held values belong to.
+const githubInstallationEventsMigrationVersion = 73
+
+// Both columns are NULL on every row stored before them: no message has stated
+// the events yet, and no value is held.
+var githubInstallationEventsColumns = []nullableColumn{
+	{"workspace_github_apps", "installation_events", "LONGTEXT NULL"},
+	{"workspace_github_apps", "pending_installation_id", "BIGINT NULL"},
+}
+
 type appScanner interface{ Scan(...any) error }
 
 func scanAppStatus(row appScanner) (core.WorkspaceGitHubAppStatus, error) {

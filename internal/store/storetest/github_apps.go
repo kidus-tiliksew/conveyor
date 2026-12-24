@@ -21,6 +21,285 @@ import (
 func runGitHubApps(t *testing.T, x Fixture) {
 	runGitHubAppLifecycle(t, x)
 	t.Run("WebhookSecretAndDeliveries", func(t *testing.T) { runGitHubWebhooks(t, x) })
+	t.Run("InstallationFacts", func(t *testing.T) { runGitHubInstallationFacts(t, x) })
+}
+
+// installationFactsFixture is one App connection in a workspace of its own, so
+// that no case sees another case's values or adds to another ledger.
+type installationFactsFixture struct {
+	st        store.Backend
+	ctx       context.Context
+	workspace string
+	app       core.WorkspaceGitHubAppCredential
+	connected core.WorkspaceGitHubAppStatus
+}
+
+func newInstallationFactsFixture(t *testing.T, x Fixture) *installationFactsFixture {
+	t.Helper()
+	workspace := x.Workspace + "-facts-" + strings.ToLower(core.NewTaskID())
+	f := &installationFactsFixture{st: x.Backend, workspace: workspace,
+		ctx: store.WithWorkspace(store.WithActor(x.Context, store.SystemActor()), workspace),
+		app: core.WorkspaceGitHubAppCredential{WorkspaceGitHubAppStatus: core.WorkspaceGitHubAppStatus{AppID: 61, AppSlug: "conveyor-facts-fixture", ClientID: "client-facts"}, PrivateKey: "facts-app-private-key-material"},
+	}
+	_, err := f.st.BootstrapWorkspaceConfig(f.ctx, &config.Config{Workspace: workspace})
+	requireOK(t, err)
+	f.st.ConfigureGitHubAppKeyEncryptionKey(bytes.Repeat([]byte{45}, 32))
+	f.connect(t)
+	return f
+}
+
+// connect stores the App, which replaces an earlier connection.
+func (f *installationFactsFixture) connect(t *testing.T) {
+	t.Helper()
+	connected, err := f.st.StoreWorkspaceGitHubApp(f.ctx, f.workspace, f.app)
+	requireOK(t, err)
+	f.connected = connected
+}
+
+func (f *installationFactsFixture) setup(t *testing.T, installationID int64, owner string) {
+	t.Helper()
+	_, err := f.st.RecordWorkspaceGitHubAppInstallation(f.ctx, f.workspace, f.app.AppID, installationID, owner)
+	requireOK(t, err)
+}
+
+// message is what one signed installation message supplies under the current
+// connection.
+func (f *installationFactsFixture) message(beforeSetup bool, installationID int64, account string, events []string) core.GitHubInstallationFacts {
+	return core.GitHubInstallationFacts{AppID: f.app.AppID, ConnectedAt: f.connected.ConnectedAt, BeforeSetup: beforeSetup, InstallationID: installationID, Account: account, Events: events}
+}
+
+func (f *installationFactsFixture) record(t *testing.T, facts core.GitHubInstallationFacts) {
+	t.Helper()
+	requireOK(t, f.st.RecordGitHubInstallationFacts(f.ctx, f.workspace, facts))
+}
+
+// require reads the installation through both projections. Nil events and an
+// empty list differ.
+func (f *installationFactsFixture) require(t *testing.T, label string, installationID int64, account string, events []string) {
+	t.Helper()
+	status, err := f.st.GetWorkspaceGitHubAppStatus(f.ctx, f.workspace)
+	requireOK(t, err)
+	credential, err := f.st.GetWorkspaceGitHubAppForUse(f.ctx, f.workspace)
+	requireOK(t, err)
+	if credential.PrivateKey != f.app.PrivateKey {
+		t.Fatalf("%s: the App key changed", label)
+	}
+	for _, read := range []struct {
+		name string
+		got  core.WorkspaceGitHubAppStatus
+	}{{"status", status}, {"use", credential.WorkspaceGitHubAppStatus}} {
+		if read.got.InstallationID != installationID || read.got.InstallationAccount != account || !reflect.DeepEqual(read.got.InstallationEvents, events) {
+			t.Fatalf("%s: %s read installation=%d account=%q events=%#v, want %d %q %#v", label, read.name, read.got.InstallationID, read.got.InstallationAccount, read.got.InstallationEvents, installationID, account, events)
+		}
+		if (read.got.InstallationRecordedAt != nil) != (installationID != 0) {
+			t.Fatalf("%s: %s read recorded time=%v", label, read.name, read.got.InstallationRecordedAt)
+		}
+	}
+}
+
+// runGitHubInstallationFacts checks the account name and the events that signed
+// installation messages supply, before and after setup records the
+// installation.
+func runGitHubInstallationFacts(t *testing.T, x Fixture) {
+	known := []string{"pull_request", "deployment_status"}
+	t.Run("RoundTrip", func(t *testing.T) {
+		f := newInstallationFactsFixture(t, x)
+		f.require(t, "before setup", 0, "", nil)
+		f.setup(t, 12, "")
+		f.require(t, "setup without an owner", 12, "", nil)
+		f.record(t, f.message(false, 12, "org", []string{}))
+		f.require(t, "known empty list", 12, "org", []string{})
+		f.record(t, f.message(false, 12, "renamed", known))
+		f.require(t, "known list", 12, "renamed", known)
+		// A message without a login says nothing about the name.
+		f.record(t, f.message(false, 12, "", nil))
+		f.require(t, "no login and no events", 12, "renamed", nil)
+		f.record(t, f.message(false, 12, "", known))
+		// A caller cannot change the store through a returned slice.
+		status, err := f.st.GetWorkspaceGitHubAppStatus(f.ctx, f.workspace)
+		requireOK(t, err)
+		status.InstallationEvents[0] = "changed"
+		credential, err := f.st.GetWorkspaceGitHubAppForUse(f.ctx, f.workspace)
+		requireOK(t, err)
+		credential.InstallationEvents[0] = "changed"
+		f.require(t, "after a caller changed its copy", 12, "renamed", known)
+		// Nor through the slice it passed.
+		passed := slices.Clone(known)
+		f.record(t, f.message(false, 12, "", passed))
+		passed[0] = "changed"
+		f.require(t, "after a caller changed its argument", 12, "renamed", known)
+		raw, err := json.Marshal(status)
+		requireOK(t, err)
+		if !strings.Contains(string(raw), "renamed") || strings.Contains(string(raw), "deployment_status") {
+			t.Fatalf("status JSON=%s, want the account and no events", raw)
+		}
+	})
+	t.Run("Conditional", func(t *testing.T) {
+		f := newInstallationFactsFixture(t, x)
+		f.setup(t, 12, "org")
+		f.record(t, f.message(false, 12, "org", known))
+		change := func(edit func(*core.GitHubInstallationFacts)) core.GitHubInstallationFacts {
+			facts := f.message(false, 12, "stranger", []string{"push"})
+			edit(&facts)
+			return facts
+		}
+		for _, stale := range []struct {
+			name  string
+			facts core.GitHubInstallationFacts
+		}{
+			{"another installation", change(func(m *core.GitHubInstallationFacts) { m.InstallationID = 99 })},
+			{"another installation read before setup", change(func(m *core.GitHubInstallationFacts) { m.InstallationID, m.BeforeSetup = 99, true })},
+			{"another App", change(func(m *core.GitHubInstallationFacts) { m.AppID = 62 })},
+			{"an earlier connection", change(func(m *core.GitHubInstallationFacts) { m.ConnectedAt = m.ConnectedAt.Add(-time.Second) })},
+		} {
+			f.record(t, stale.facts)
+			f.require(t, stale.name, 12, "org", known)
+		}
+		// The binding is refused before any statement. The same collector then
+		// counts the statement of the call that is allowed.
+		collector := dbmetrics.NewCollector()
+		counted := dbmetrics.WithCollector(f.ctx, collector)
+		facts := change(func(*core.GitHubInstallationFacts) {})
+		if err := f.st.RecordGitHubInstallationFacts(store.WithWorkspace(counted, ""), f.workspace, facts); !errors.Is(err, store.ErrWorkspaceRequired) {
+			t.Fatalf("unbound context: %v", err)
+		}
+		if err := f.st.RecordGitHubInstallationFacts(store.WithWorkspace(counted, x.Workspace), f.workspace, facts); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("foreign context: %v", err)
+		}
+		if n := collector.Snapshot().Queries; n != 0 {
+			t.Fatalf("refused writes sent %d statements, want 0", n)
+		}
+		f.require(t, "refused binding", 12, "org", known)
+		requireOK(t, f.st.RecordGitHubInstallationFacts(counted, f.workspace, facts))
+		if n := collector.Snapshot().Queries; f.st.IsDurable() && n == 0 {
+			t.Fatal("the allowed write sent no counted statement")
+		}
+		f.require(t, "matching message", 12, "stranger", []string{"push"})
+		// A message for an empty slot is held only when it was checked before
+		// setup, and a workspace without an App gains none.
+		g := newInstallationFactsFixture(t, x)
+		g.record(t, g.message(false, 12, "org", known))
+		g.setup(t, 12, "")
+		g.require(t, "not an early message", 12, "", nil)
+		requireOK(t, g.st.DeleteWorkspaceGitHubApp(g.ctx, g.workspace))
+		g.record(t, g.message(true, 12, "org", known))
+		status, err := g.st.GetWorkspaceGitHubAppStatus(g.ctx, g.workspace)
+		requireOK(t, err)
+		if status.Connected {
+			t.Fatal("a message connected an App")
+		}
+	})
+	t.Run("Reset", func(t *testing.T) {
+		for _, reset := range []struct {
+			name string
+			act  func(*testing.T, *installationFactsFixture)
+			// id and owner are the installation recorded after the reset.
+			id    int64
+			owner string
+		}{
+			{"another installation", func(t *testing.T, f *installationFactsFixture) { f.setup(t, 99, "other") }, 99, "other"},
+			{"another installation without an owner", func(t *testing.T, f *installationFactsFixture) { f.setup(t, 99, "") }, 99, ""},
+			{"another App", func(t *testing.T, f *installationFactsFixture) { f.app.AppID = 62; f.connect(t); f.setup(t, 12, "") }, 12, ""},
+			{"the same App again", func(t *testing.T, f *installationFactsFixture) { f.connect(t); f.setup(t, 12, "") }, 12, ""},
+			{"removal", func(t *testing.T, f *installationFactsFixture) {
+				requireOK(t, f.st.DeleteWorkspaceGitHubApp(f.ctx, f.workspace))
+				f.connect(t)
+				f.setup(t, 12, "")
+			}, 12, ""},
+		} {
+			f := newInstallationFactsFixture(t, x)
+			f.setup(t, 12, "org")
+			f.record(t, f.message(false, 12, "org", known))
+			f.require(t, reset.name+": before", 12, "org", known)
+			reset.act(t, f)
+			f.require(t, reset.name, reset.id, reset.owner, nil)
+
+			held := newInstallationFactsFixture(t, x)
+			held.record(t, held.message(true, 12, "held", known))
+			reset.act(t, held)
+			held.require(t, reset.name+" with held values", reset.id, reset.owner, nil)
+		}
+		// Setup of the recorded installation is no reset.
+		f := newInstallationFactsFixture(t, x)
+		f.setup(t, 12, "org")
+		f.record(t, f.message(false, 12, "org", known))
+		f.setup(t, 12, "")
+		f.require(t, "same installation without an owner", 12, "org", known)
+		f.setup(t, 12, "renamed")
+		f.require(t, "same installation with an owner", 12, "renamed", known)
+	})
+	t.Run("Pending", func(t *testing.T) {
+		seed := func(t *testing.T) *installationFactsFixture {
+			f := newInstallationFactsFixture(t, x)
+			f.record(t, f.message(true, 12, "first", known))
+			f.require(t, "first early message", 0, "", nil)
+			f.record(t, f.message(true, 99, "second", []string{"push"}))
+			f.require(t, "second early message", 0, "", nil)
+			return f
+		}
+		f := seed(t)
+		f.setup(t, 99, "")
+		f.require(t, "setup of the held installation", 99, "second", []string{"push"})
+		f = seed(t)
+		f.setup(t, 99, "owner")
+		f.require(t, "the held name wins over the resolved owner", 99, "second", []string{"push"})
+		f = seed(t)
+		f.setup(t, 12, "owner")
+		f.require(t, "setup of the superseded installation", 12, "owner", nil)
+		f = seed(t)
+		f.record(t, f.message(true, 99, "", []string{}))
+		f.setup(t, 99, "owner")
+		f.require(t, "a held message without a login", 99, "owner", []string{})
+	})
+	t.Run("PendingOrders", func(t *testing.T) {
+		for _, c := range []struct {
+			name    string
+			id      int64
+			account string
+			// want is the end state, whichever writer goes first.
+			wantAccount string
+			wantEvents  []string
+		}{
+			{"same installation", 12, "held", "held", known},
+			{"same installation without a login", 12, "", "owner", known},
+			{"another installation", 99, "held", "owner", nil},
+		} {
+			for _, paused := range []string{"message", "setup", "neither"} {
+				f := newInstallationFactsFixture(t, x)
+				facts := f.message(true, c.id, c.account, known)
+				writers := map[string]func() error{
+					"message": func() error { return f.st.RecordGitHubInstallationFacts(f.ctx, f.workspace, facts) },
+					"setup": func() error {
+						_, err := f.st.RecordWorkspaceGitHubAppInstallation(f.ctx, f.workspace, f.app.AppID, 12, "owner")
+						return err
+					},
+				}
+				// The paused writer stops at the store's door until the other
+				// one has committed. With neither paused both run at once.
+				gate, entered, done := make(chan struct{}), make(chan string, 2), make(chan error, 2)
+				for name, write := range writers {
+					go func() {
+						if name == paused {
+							entered <- name
+							<-gate
+						}
+						done <- write()
+					}()
+				}
+				if paused != "neither" {
+					if got := <-entered; got != paused {
+						t.Fatalf("paused %s, want %s", got, paused)
+					}
+					requireOK(t, <-done)
+					close(gate)
+					requireOK(t, <-done)
+				} else {
+					requireOK(t, errors.Join(<-done, <-done))
+				}
+				f.require(t, c.name+", paused "+paused, 12, c.wantAccount, c.wantEvents)
+			}
+		}
+	})
 }
 
 func runGitHubAppLifecycle(t *testing.T, x Fixture) {
