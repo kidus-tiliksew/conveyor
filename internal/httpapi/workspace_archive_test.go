@@ -893,6 +893,38 @@ func testArchiveCredentials(t *testing.T) {
 		}
 	})
 
+	// The two credentials of a person on the agent connection stay signed in
+	// and reach every live workspace. Only the archived one is hidden.
+	t.Run("person on the agent connection", func(t *testing.T) {
+		h := newOAuthHarness(t)
+		_, pair := h.grant()
+		_, err := h.st.CreateWorkspace(store.WithActor(store.WithCredential(t.Context(), core.AuthenticatedCredential{ID: "member", OwnerUserID: h.member.ID, Kind: core.CredentialUser}),
+			store.Actor{ID: store.UserActorID(h.member.ID), Role: core.ActorUser}), "beta", "Beta", &config.Config{Workspace: "beta"})
+		requireOKHTTP(t, err)
+		act := func(path, body string) {
+			t.Helper()
+			if got := h.do(oauthRequest{method: http.MethodPost, path: path, body: body, bearer: h.memberPAT}); got.Code != http.StatusOK {
+				t.Fatalf("%s: status=%d body=%s", path, got.Code, got.Body)
+			}
+		}
+		probe := func(phase string, archived bool) {
+			t.Helper()
+			for name, bearer := range map[string]string{"OAuth token": pair.AccessToken, "access token": h.memberPAT} {
+				for workspace, hidden := range map[string]bool{"alpha": archived, "beta": false} {
+					got := h.mcp(bearer, "list_workspaces", map[string]any{"workspace_id": workspace})
+					if got.status != http.StatusOK || got.isError != hidden || hidden && got.text != h.mcp(bearer, "list_workspaces", map[string]any{"workspace_id": "unknown"}).text {
+						t.Fatalf("%s: the %s in %s = %+v, want hidden=%t", phase, name, workspace, got, hidden)
+					}
+				}
+			}
+		}
+		probe("before the archive", false)
+		act(archivePath, archiveBody)
+		probe("during the archive", true)
+		act(archiveRestorePath, "")
+		probe("after the restore", false)
+	})
+
 	t.Run("Companion token", func(t *testing.T) {
 		h := newArchiveHarness(t)
 		record, doomed := h.createCompanion(h.operator(), "alpha", `{"name":"Doomed","capabilities":["forum_participate"]}`)
