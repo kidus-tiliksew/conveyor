@@ -617,7 +617,9 @@ function WorkspaceProvider({
         // always queues a follow-up. Focus needs one only when the running
         // pass still carries conditional state.
         if (followUp || (cold && !refreshIsCold)) refreshPending = true
-        if (cold && !refreshIsCold) coldPending = true
+        // A connect clears the tags of older answers too, so its follow-up stays
+        // cold even after a cold pass.
+        if (cold && (followUp || !refreshIsCold)) coldPending = true
         return
       }
       refreshRunning = true

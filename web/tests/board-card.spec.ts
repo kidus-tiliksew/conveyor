@@ -1167,7 +1167,7 @@ test('a Companion assignee shows on the card and the assignee filter sends membe
 // The Board has more tasks than one page in two columns. Each column loads on
 // its own, a failed load keeps every card, and a phone and a desktop show the
 // same states. With CONVEYOR_SCREENSHOT_DIR set, each state is captured.
-// case: req-operator-next-action AC-6.1
+// case: req-operator-next-action REQ-6
 test('Columns load more and recover independently', async ({ browser, baseURL }) => {
   test.setTimeout(120_000)
   const plan = numberedCards('P', 75, 'spec', (index) => (index < 2 ? planApproval : working))

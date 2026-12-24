@@ -66,26 +66,30 @@ export function BoardColumn({
   // actor; they are decided in the Inbox, so the count links there.
   const operator = items.filter((item) => item.next_action?.actor === 'operator').length
   const remaining = total - items.length
+  const hasMore = remaining > 0
   // The header shows the full count, so the badge says when it covers less.
-  const partial =
-    remaining > 0
-      ? `${operator} of the ${items.length} tasks shown ${operator === 1 ? 'waits' : 'wait'} for a person. Open the Inbox.`
-      : undefined
+  const partial = hasMore
+    ? `${operator} of the ${items.length} tasks shown ${operator === 1 ? 'waits' : 'wait'} for a person. Open the Inbox.`
+    : undefined
 
   const section = useRef<HTMLElement>(null)
   const heading = useRef<HTMLHeadingElement>(null)
   // Whether the focus is on Show more. A button that leaves the page with the
   // focus sends no blur, so this stays true for the move below.
   const buttonFocused = useRef(false)
+  // The focus goes to the first new card. When no card arrives and the button
+  // leaves the page, it goes to the heading. A refresh can also complete the
+  // column and remove the button, with or without a press that still waits.
   useEffect(() => {
-    if (!added || !buttonFocused.current) return
-    const first = added.ids[0]
+    if (!buttonFocused.current) return
+    if (!hasMore) buttonFocused.current = false
+    const first = added?.ids[0]
     if (first !== undefined) {
       section.current?.querySelector<HTMLElement>(`[data-board-task="${CSS.escape(first)}"] a`)?.focus()
-    } else if (added.loaded >= added.total) {
+    } else if (!hasMore) {
       heading.current?.focus()
     }
-  }, [added])
+  }, [added, hasMore])
 
   // Every stage keeps the same lane width as work moves or filters change
   // which columns are populated. The shared flex rule fills spare row width
@@ -132,7 +136,7 @@ export function BoardColumn({
               <TaskCard item={item} selected={item.task.id === selectedId} />
             </div>
           ))}
-          {remaining > 0 && (
+          {hasMore && (
             <div className="px-1.5 pb-3 pt-1.5 text-center">
               {failed && (
                 <p role="alert" className="mb-2 text-xs text-failure">

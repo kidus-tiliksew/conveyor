@@ -669,7 +669,7 @@ test('workspace switch and ready preserve activity', async ({ browser, baseURL }
 
 // Opened columns stay open and correct while the workspace changes. Each case has
 // its own page. The Board sends one read at a time in every case.
-// case: req-operator-next-action AC-6.1
+// case: req-operator-next-action REQ-6
 test('Expanded columns follow workspace changes', async ({ browser, baseURL }) => {
   test.setTimeout(180_000)
   const openLanes = async (rows: BoardLaneRows, etag?: string) => {
@@ -790,6 +790,91 @@ test('Expanded columns follow workspace changes', async ({ browser, baseURL }) =
     expect(tags().slice(7)).toEqual([undefined, undefined, '"two"'])
     await close()
   })
+
+  await test.step('a connect during a cold read is followed by another cold read', async () => {
+    const { page, changes, board, server, close } = await openLanes({ spec: column('P', 3) }, '"one"')
+    let hold = gate()
+    server.answer = async () => {
+      await hold.opened
+      return false
+    }
+    const tags = () => server.reads.map((read) => read.tag)
+    // Every stream refresh also reads the attention count, right after it asks
+    // for the Board. So a new count read proves that the refresh was asked for.
+    const attention = () => server.sent.filter((entry) => entry.path === '/v1/pending-proposals').length
+    const refreshAsked = async (send: () => Promise<void>) => {
+      const before = attention()
+      await send()
+      await expect.poll(attention).toBeGreaterThan(before)
+    }
+    await changes.ready()
+    await expect.poll(() => server.reads.length).toBe(2)
+    await refreshAsked(changes.ready)
+    expect(server.reads).toHaveLength(2)
+    hold.open()
+    await settledAt(page, board, 3)
+    expect(tags()).toEqual([undefined, undefined, undefined])
+
+    // An ordinary change during a cold read gets one read, which can send the
+    // tag of the answer before it.
+    hold = gate()
+    await changes.ready()
+    await expect.poll(() => server.reads.length).toBe(4)
+    await refreshAsked(() => changes.activity('P001'))
+    hold.open()
+    await settledAt(page, board, 5)
+    expect(tags().slice(3)).toEqual([undefined, '"one"'])
+
+    // A return to the window during a cold read adds nothing. The same event
+    // reads the Board when no read runs.
+    hold = gate()
+    await changes.ready()
+    await expect.poll(() => server.reads.length).toBe(6)
+    const focus = () => page.evaluate(() => window.dispatchEvent(new Event('focus')))
+    await focus()
+    hold.open()
+    await settledAt(page, board, 6)
+    await focus()
+    await settledAt(page, board, 7)
+    expect(tags().slice(5)).toEqual([undefined, undefined])
+    await close()
+  })
+
+  // The button can leave the page through a refresh. The focus then goes to the
+  // column's name, unless the person moved it.
+  for (const { name, press, moves } of [
+    { name: 'a press waits and the focus is on the button', press: true, moves: false },
+    { name: 'a press waits and the person moved the focus', press: true, moves: true },
+    { name: 'no press waits and the focus is on the button', press: false, moves: false },
+  ]) {
+    await test.step(`a refresh completes a column while ${name}`, async () => {
+      const { page, changes, board, server, close } = await openLanes({ spec: column('P', 75) })
+      const hold = gate()
+      server.answer = async () => {
+        await hold.opened
+        return false
+      }
+      server.rows.demo = { spec: column('P', 30) }
+      await changes.activity('P031')
+      await expect.poll(() => reads(board)).toEqual(['all 30', 'all 30'])
+      const more = moreIn(page, 'Plan')
+      const search = page.getByRole('searchbox', { name: 'Search tasks' })
+      await more.focus()
+      if (press) {
+        await page.keyboard.press('Enter')
+        await expect(more).toHaveText('Loading…')
+      }
+      if (moves) await search.focus()
+      else await expect(more).toBeFocused()
+      hold.open()
+      await expect(more).toHaveCount(0)
+      await expect(moves ? search : laneOf(page, 'Plan').getByRole('heading', { name: 'Plan' })).toBeFocused()
+      await settledAt(page, board, 2)
+      expect(reads(board)).toEqual(['all 30', 'all 30'])
+      expect(await laneIds(page, 'Plan')).toEqual(ids(column('P', 30)))
+      await close()
+    })
+  }
 
   await test.step('a refresh and a Show more wait for each other', async () => {
     const { page, changes, board, server, close } = await openLanes({ spec: column('P', 75) })
