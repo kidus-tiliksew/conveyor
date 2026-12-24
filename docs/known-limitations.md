@@ -15,6 +15,10 @@ submissions from those values. Wall-clock timeouts remain enforced
 independently. Conveyor cannot independently verify an external provider's token
 counts or a reported cost.
 
+A report through `report_usage` or the REST usage route can also name the harness
+that the session runs in. Conveyor keeps that name only in the report's event and
+does not verify it. `conveyor order report-usage` has no flag for it.
+
 In-process stages record exact input/output/cached token counts returned by the
 Responses API. Their transcripts pass through the normal redaction path.
 Conveyor calculates no USD cost for them.

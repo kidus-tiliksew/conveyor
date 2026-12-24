@@ -500,6 +500,10 @@ func TestMCPUsageSchemaListsOptionalTelemetry(t *testing.T) {
 				t.Errorf("report_usage does not list %s: %+v", name, properties)
 			}
 		}
+		harness, _ := properties["harness"].(map[string]any)
+		if harness["type"] != "string" || harness["maxLength"] != 256 {
+			t.Errorf("report_usage harness = %+v, want an optional string of at most 256 characters", harness)
+		}
 		if required := schema["required"]; !slices.Equal(required.([]string), []string{"work_order_id", "session_id", "tokens_in", "tokens_out"}) {
 			t.Fatalf("report_usage required = %v", required)
 		}
@@ -515,7 +519,7 @@ func TestMCPUsageToolDescribesBestEffortObservationalPosture(t *testing.T) {
 			continue
 		}
 		description, _ := tool["description"].(string)
-		for _, required := range []string{"cumulative", "natural checkpoints", "immediately before", "missing usage never blocks", "DEC-1"} {
+		for _, required := range []string{"cumulative", "natural checkpoints", "immediately before", "missing usage never blocks", "DEC-1", "harness is kept only in this report's event", "never compared with anything"} {
 			if !strings.Contains(description, required) {
 				t.Fatalf("report_usage description is missing %q: %s", required, description)
 			}
@@ -3681,7 +3685,7 @@ func TestMCPUsageEventProjection(t *testing.T) {
 		usageKind = "work_order.usage_reported"
 		marker    = "hidden-marker"
 		// Every seeded payload holds fields that no usage event may show.
-		hidden = `"state":"submitted","cost_usd":1.5,"rate_limit":{"status":"` + marker + `"},"resolved_model":"` + marker + `","credentials":"` + marker + `","setup":"` + marker + `","transcript":"` + marker + `"`
+		hidden = `"state":"submitted","cost_usd":1.5,"rate_limit":{"status":"` + marker + `"},"resolved_model":"` + marker + `","harness":"` + marker + `","credentials":"` + marker + `","setup":"` + marker + `","transcript":"` + marker + `"`
 	)
 	type seeded struct{ name, kind, fields, want string }
 	cases := []seeded{
@@ -3732,7 +3736,7 @@ func TestMCPUsageEventProjection(t *testing.T) {
 		t.Fatalf("stored %d events, want %d", len(stored), len(cases))
 	}
 	for i, event := range stored {
-		if event.Kind != cases[i].kind || !strings.Contains(string(event.Payload), marker) || !strings.Contains(string(event.Payload), "cost_usd") {
+		if event.Kind != cases[i].kind || !strings.Contains(string(event.Payload), marker) || !strings.Contains(string(event.Payload), "cost_usd") || !strings.Contains(string(event.Payload), `"harness":"`+marker+`"`) {
 			t.Fatalf("seeded event %d = %s %s", i, event.Kind, event.Payload)
 		}
 	}

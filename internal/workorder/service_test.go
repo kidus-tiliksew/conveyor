@@ -4938,3 +4938,224 @@ func TestUsageReportSecretReadRefusal(t *testing.T) {
 		})
 	}
 }
+
+// usageHarnessWrite is one report as the store received it, and how often the
+// secrets had been read by then.
+type usageHarnessWrite struct {
+	harness any
+	text    string
+	reads   int
+}
+
+// usageHarnessSpyStore copies each report command at its entry, so text that is
+// cleaned only after the write shows.
+type usageHarnessSpyStore struct {
+	store.Store
+	reads  *int
+	writes *[]usageHarnessWrite
+}
+
+func (s usageHarnessSpyStore) ReportWorkOrderCommand(ctx context.Context, lease taskops.TaskLease, report store.WorkOrderReport) (core.WorkOrder, error) {
+	var payload map[string]any
+	if err := json.Unmarshal(report.Event.Payload, &payload); err != nil {
+		return core.WorkOrder{}, err
+	}
+	text, err := json.Marshal([]any{payload, report.Usage, report.Progress})
+	if err != nil {
+		return core.WorkOrder{}, err
+	}
+	*s.writes = append(*s.writes, usageHarnessWrite{harness: payload["harness"], text: string(text), reads: *s.reads})
+	return s.Store.ReportWorkOrderCommand(ctx, lease, report)
+}
+
+// TestUsageHarnessWriteBoundary follows a reported harness to the store: the
+// secrets are read once and before the one write, a refused name reads no
+// secret, and nothing is written when the secrets cannot be read.
+func TestUsageHarnessWriteBoundary(t *testing.T) {
+	t.Parallel()
+	const (
+		known       = "kV7-usage-harness-key-fixture"
+		placeholder = "[REDACTED:exact]"
+		bound       = "harness must be at most 256 characters with no control characters"
+	)
+	unreadable := errors.New("key decrypt failed")
+	named := func(harness string) UsageReport {
+		return UsageReport{TokensIn: 120, TokensOut: 60, Harness: harness}
+	}
+	for _, tc := range []struct {
+		name        string
+		report      UsageReport
+		sourceErr   error
+		refused     func(error) bool
+		reads       int
+		wantHarness string
+		removed     int64
+	}{
+		{name: "write", report: named("pi " + known + " end"), reads: 1, wantHarness: "pi " + placeholder + " end", removed: 1},
+		{
+			name: "all three", reads: 1, wantHarness: "harness " + placeholder, removed: 3,
+			report: UsageReport{TokensIn: 120, TokensOut: 60, Model: "model " + known, Harness: "harness " + known, RateLimit: &core.RateLimitStatus{Status: "status " + known}},
+		},
+		{
+			// A caller inside the program can pass bytes that are no text. Each
+			// one counts as one character and is stored as a replacement.
+			name: "invalid bytes", report: named("\xff\xfe" + strings.Repeat("m", 254)), reads: 1, wantHarness: "\uFFFD\uFFFD" + strings.Repeat("m", 254),
+		},
+		{
+			name: "error", report: named("pi " + known), sourceErr: unreadable, reads: 1,
+			refused: func(err error) bool {
+				return errors.Is(err, unreadable) && strings.HasPrefix(err.Error(), "resolve redaction credentials: ")
+			},
+		},
+		{
+			// The removal would bring this name below its bound.
+			name: "long secret", report: named(known + strings.Repeat("m", 257-len(known))),
+			refused: func(err error) bool { return err.Error() == bound },
+		},
+		{
+			name: "control character", report: named("pi\x00" + known),
+			refused: func(err error) bool { return err.Error() == bound },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, st, service, claimed := claimedUsageOrder(t, "usage-harness-"+strings.ReplaceAll(tc.name, " ", "-"))
+			reads, writes := 0, []usageHarnessWrite{}
+			service.Store = usageHarnessSpyStore{Store: st, reads: &reads, writes: &writes}
+			service.RedactionSecrets = usageSecretProbe{values: []string{known}, err: tc.sourceErr, reads: &reads}
+			before := readUsageReportSnapshot(ctx, t, st, claimed)
+
+			_, err := service.ReportUsage(ctx, claimed.ID, "session", tc.report)
+			if reads != tc.reads {
+				t.Fatalf("the report read the secrets %d times, want %d", reads, tc.reads)
+			}
+			if tc.refused != nil {
+				if err == nil || !tc.refused(err) {
+					t.Fatalf("refusal = %v", err)
+				}
+				if strings.Contains(err.Error(), known) || strings.Contains(err.Error(), "pi") {
+					t.Fatal("the refusal repeats the reported harness")
+				}
+				if len(writes) != 0 {
+					t.Fatalf("a refused report reached the store %d times", len(writes))
+				}
+				if after := readUsageReportSnapshot(ctx, t, st, claimed); !reflect.DeepEqual(after, before) {
+					t.Fatalf("a refused report wrote state: before %s after %s", before.text, after.text)
+				}
+				// The same spy and probe on the same order see the write once
+				// the cause of the refusal is gone.
+				reads = 0
+				service.RedactionSecrets = usageSecretProbe{values: []string{known}, reads: &reads}
+				tc.report, tc.wantHarness, tc.removed = named("retry "+known), "retry "+placeholder, 1
+				_, err = service.ReportUsage(ctx, claimed.ID, "session", tc.report)
+			}
+			if err != nil || reads != 1 {
+				t.Fatalf("report err=%v after %d secret reads, want success after 1", err, reads)
+			}
+			if len(writes) != 1 {
+				t.Fatalf("the report reached the store %d times, want once", len(writes))
+			}
+			write := writes[0]
+			if strings.Contains(write.text, known) || write.harness != tc.wantHarness {
+				t.Fatalf("the store received harness %q, want %q with no secret beside it", write.harness, tc.wantHarness)
+			}
+			if write.reads != 1 {
+				t.Fatalf("the store was called after %d secret reads, want 1", write.reads)
+			}
+
+			after := readUsageReportSnapshot(ctx, t, st, claimed)
+			events := after.usageEvents()
+			if len(events) != 1 {
+				t.Fatalf("got %d usage events, want 1", len(events))
+			}
+			var payload struct {
+				Harness    string              `json:"harness"`
+				Redactions core.RedactionStats `json:"redactions"`
+			}
+			if err = json.Unmarshal(events[0].Payload, &payload); err != nil {
+				t.Fatal(err)
+			}
+			if payload.Harness != tc.wantHarness || payload.Redactions != (core.RedactionStats{Exact: tc.removed}) {
+				t.Fatalf("event harness = %q with redactions %+v, want %q with %d exact", payload.Harness, payload.Redactions, tc.wantHarness, tc.removed)
+			}
+			if strings.Contains(after.text, known) {
+				t.Fatal("a stored record exposes the secret")
+			}
+			if order := after.order; order.Agent != "codex" || order.Model != "claim-model" || order.TokensIn != 120 || order.TokensOut != 60 || !order.UsageReported {
+				t.Fatalf("the stored order misses the report or changed its claim: %+v", order)
+			}
+		})
+	}
+}
+
+// TestUsageHarnessKeepsStoredModelResults holds the stored model name to what
+// it was before the harness shared its routine. Every wanted value also passes
+// against the code from before that change.
+func TestUsageHarnessKeepsStoredModelResults(t *testing.T) {
+	t.Parallel()
+	const (
+		known       = "kV7-usage-model-key-fixture"
+		short       = "Q7zx"
+		tail        = "Z9mqT4vLw8Rb"
+		placeholder = "[REDACTED:exact]"
+		bound       = "model must be at most 256 characters with no control characters"
+	)
+	token := "ghp_" + "abcdefghijklmnopqrstuvwx"
+	for _, tc := range []struct {
+		name, model, want string
+		removed           core.RedactionStats
+		refusal           string
+	}{
+		{name: "clean", model: "claude-opus-5-5", want: "claude-opus-5-5"},
+		{name: "padded", model: " \t claude-opus-5-5 \n", want: "claude-opus-5-5"},
+		{name: "blank", model: " \t\n "},
+		{name: "secret", model: "a <" + known + "> b", want: "a <" + placeholder + "> b", removed: core.RedactionStats{Exact: 1}},
+		{name: "secret alone", model: known, want: placeholder, removed: core.RedactionStats{Exact: 1}},
+		{name: "secret and token", model: known + " " + token, want: placeholder + " [REDACTED:pattern]", removed: core.RedactionStats{Exact: 1, Pattern: 1}},
+		{name: "at the bound", model: strings.Repeat("m", 256), want: strings.Repeat("m", 256)},
+		{name: "over the bound after removal", model: short + strings.Repeat("m", 252), want: placeholder + strings.Repeat("m", 240), removed: core.RedactionStats{Exact: 1}},
+		{name: "multibyte over the bound after removal", model: short + strings.Repeat("界", 252), want: placeholder + strings.Repeat("界", 240), removed: core.RedactionStats{Exact: 1}},
+		{name: "second placeholder cut", model: short + strings.Repeat("界", 236) + tail, want: placeholder + strings.Repeat("界", 236) + placeholder[:4], removed: core.RedactionStats{Exact: 2}},
+		{name: "second placeholder hidden", model: short + strings.Repeat("界", 240) + tail, want: placeholder + strings.Repeat("界", 240), removed: core.RedactionStats{Exact: 2}},
+		{name: "multibyte at the bound", model: strings.Repeat("界", 256), want: strings.Repeat("界", 256)},
+		{name: "invalid bytes", model: "m\xff\xfe界", want: "m\uFFFD\uFFFD界"},
+		{name: "over the bound", model: strings.Repeat("m", 257), refusal: bound},
+		{name: "multibyte over the bound", model: strings.Repeat("界", 257), refusal: bound},
+		{name: "secret over the bound", model: known + strings.Repeat("m", 257-len(known)), refusal: bound},
+		{name: "control character", model: "m\x00m", refusal: bound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, st, service, claimed := claimedUsageOrder(t, "usage-model-"+strings.ReplaceAll(tc.name, " ", "-"))
+			reads := 0
+			service.RedactionSecrets = usageSecretProbe{values: []string{known, short, tail}, reads: &reads}
+			returned, err := service.ReportUsage(ctx, claimed.ID, "session", UsageReport{TokensIn: 120, TokensOut: 60, Model: tc.model})
+			after := readUsageReportSnapshot(ctx, t, st, claimed)
+			events := after.usageEvents()
+			if tc.refusal != "" {
+				if err == nil || err.Error() != tc.refusal || len(events) != 0 || after.order.ResolvedModel != "" {
+					t.Fatalf("refusal = %v with %d usage events and stored model %q, want %q", err, len(events), after.order.ResolvedModel, tc.refusal)
+				}
+				return
+			}
+			if err != nil || len(events) != 1 {
+				t.Fatalf("report err=%v with %d usage events, want 1", err, len(events))
+			}
+			var payload struct {
+				Model      string              `json:"resolved_model"`
+				Redactions core.RedactionStats `json:"redactions"`
+			}
+			if err = json.Unmarshal(events[0].Payload, &payload); err != nil {
+				t.Fatal(err)
+			}
+			for place, model := range map[string]string{"returned order": returned.ResolvedModel, "stored order": after.order.ResolvedModel, "usage event": payload.Model} {
+				if model != tc.want {
+					t.Fatalf("the %s holds model %q with %d characters, want %q with %d", place, model, utf8.RuneCountInString(model), tc.want, utf8.RuneCountInString(tc.want))
+				}
+			}
+			if payload.Redactions != tc.removed {
+				t.Fatalf("event redactions = %+v, want %+v", payload.Redactions, tc.removed)
+			}
+		})
+	}
+}

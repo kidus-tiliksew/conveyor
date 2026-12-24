@@ -34,6 +34,8 @@ func runArtifactPermissions(t *testing.T, x Fixture) {
 	}
 	t.Run("Role", func(t *testing.T) { runArtifactPermissionRole(t, x) })
 	t.Run("Media", func(t *testing.T) { runArtifactPermissionMedia(t, x) })
+	t.Run("PixelMedia", func(t *testing.T) { runArtifactPermissionPixelMedia(t, x) })
+	t.Run("PixelIntake", func(t *testing.T) { runArtifactPermissionPixelIntake(t, x) })
 	t.Run("Owners", func(t *testing.T) { runArtifactPermissionOwners(t, x) })
 	t.Run("Target", func(t *testing.T) { runArtifactPermissionTarget(t, x) })
 	t.Run("LineageControl", func(t *testing.T) { runArtifactPermissionLineageControl(t, x) })
@@ -142,6 +144,57 @@ func runArtifactPermissionMedia(t *testing.T, x Fixture) {
 		})
 	}
 	artifactPermissionRequireStored(t, x, x.Context, core.Artifact{Name: "media.png", ContentType: "image/png", TaskID: task.ID, Role: core.ArtifactRoleVerificationEvidence}, png)
+}
+
+const artifactPixelReason = `artifact media declared "image/png", detected "image/png": the image claims 8000 x 8000 pixels, and the limit is 25,600,000 pixels`
+
+// artifactPixelClaim is a header that states 8000 x 8000 pixels. seed makes its
+// bytes distinct, so each case looks up its own file.
+func artifactPixelClaim(seed string) []byte {
+	return append(testimage.PNGClaim(8000, 8000, 8, 0, 0), testimage.PNGChunk("teXt", []byte(seed))...)
+}
+
+func runArtifactPermissionPixelMedia(t *testing.T, x Fixture) {
+	task := newAggregateTask(t, x)
+	for _, role := range []core.ArtifactRole{core.ArtifactRoleTaskContext, core.ArtifactRoleVerificationEvidence} {
+		artifact := core.Artifact{Name: "pixels.png", ContentType: "image/png", TaskID: task.ID, Role: role}
+		artifactPermissionRequireStored(t, x, x.Context, artifact, testimage.PNG("artifact pixel media "+string(role)))
+		artifactPermissionRequireRefused(t, x, artifact, artifactPixelClaim("media "+string(role)), artifactPixelReason)
+	}
+}
+
+// runArtifactPermissionPixelIntake: one image over the limit refuses the whole
+// filing, with its other file and its task.
+func runArtifactPermissionPixelIntake(t *testing.T, x Fixture) {
+	file := func(images ...[]byte) (string, []store.ArtifactUpload, error) {
+		task := core.Task{ID: fixtureTaskID(), Workspace: x.Workspace, Repo: "conveyor", Title: "Pixel intake", BaseBranch: "main", State: core.TaskQueued, NextStage: core.StageTriage, CreatedAt: time.Now().UTC()}
+		task.Branch = "conveyor/task-" + task.ID
+		uploads := []store.ArtifactUpload{{Name: "note.txt", ContentType: "text/plain", Content: []byte("pixel intake " + task.ID)}}
+		for _, image := range images {
+			uploads = append(uploads, store.ArtifactUpload{Name: "image.png", ContentType: "image/png", Content: image})
+		}
+		return task.ID, uploads, x.Backend.CreateTaskWithAttachments(x.Context, task, nil, store.TaskContextInput{}, uploads)
+	}
+	id, uploads, err := file(testimage.PNG("artifact pixel intake"))
+	requireOK(t, err)
+	if _, err = x.Backend.GetTask(x.Context, id); err != nil {
+		t.Fatalf("the accepted task: %v", err)
+	}
+	for _, upload := range uploads {
+		artifactPermissionRequireRows(t, "after the accepted filing", x, x.Context, upload.Content, 1, 1)
+	}
+
+	id, uploads, err = file(testimage.PNG("artifact pixel intake neighbor"), artifactPixelClaim("intake"))
+	var limit *core.ArtifactImageLimitError
+	if !errors.As(err, &limit) || err.Error() != `attachment "image.png": `+artifactPixelReason {
+		t.Fatalf("filing with an image over the limit: %v", err)
+	}
+	if _, err = x.Backend.GetTask(x.Context, id); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("the refused task: %v, want not found", err)
+	}
+	for _, upload := range uploads {
+		artifactPermissionRequireRows(t, "after the refused filing", x, x.Context, upload.Content, 0, 0)
+	}
 }
 
 // artifactPermissionOwner is one stored owner in one workspace.

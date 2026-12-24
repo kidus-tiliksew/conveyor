@@ -732,7 +732,11 @@ Redaction counts are recorded alongside.
 Agents self-report cumulative token usage through `report_usage`,
 `POST /v1/work-orders/{id}/usage`, or `conveyor order report-usage`. A report
 can also carry prompt-cache counts, a cost, and the model the harness
-resolved. Usage is observational telemetry only: it never gates claims,
+resolved. A report through `report_usage` or `POST /v1/work-orders/{id}/usage` can
+also name the harness that the session runs in; `conveyor order report-usage`
+has no flag for it. Conveyor removes secrets from the name, keeps it only in that
+report's event, and compares it with nothing. The harness that the claim named
+stays on the order. Usage is observational telemetry only: it never gates claims,
 progress, or submissions, and a reported zero is distinguishable from a
 session that never reported. Conveyor stores a cost only when a report carries one, and
 shows an unknown cost as absent. In-process stages record exact token counts.

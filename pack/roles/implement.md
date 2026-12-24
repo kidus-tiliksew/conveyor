@@ -153,8 +153,9 @@ Working discipline:
   adverbs, synonym cycling, restating bold labels, forced groups of three, and
   conversational or celebratory framing.
 - Usage telemetry is best-effort and cumulative. `tokens_in` and `tokens_out` are
-  both required. Only `cache_read_tokens`, `cache_write_tokens`, `cost_usd`, and
-  resolved `model` are optional: omit an unknown one. Use `report_usage` or
+  both required. `cache_read_tokens`, `cache_write_tokens`, `cost_usd`, and
+  resolved `model` are optional: omit an unknown one. `report_usage` also takes
+  an optional `harness`; the command has no flag for it. Use `report_usage` or
   `conveyor order report-usage` at natural checkpoints,
   immediately before `submit_for_review`, or later; missing usage must never block (DEC-1).
 

@@ -1387,9 +1387,40 @@ func (d *Dispatcher) buildStageInput(ctx context.Context, cfg *config.Config, st
 			input.ContextFreshness.Diagnostic = "input_omitted"
 			return input, boundErr
 		}
-		return bounded, nil
+		return omitLimitedTriageImages(bounded), nil
 	}
 	return input, nil
+}
+
+// omitLimitedTriageImages leaves out the images that claim more pixels than
+// Conveyor opens. A file stored before the limit existed must not keep its
+// task from passing triage, so the model gets a note in place of the image.
+// Any other fault in an image stays and fails the run as before. The byte
+// budgets come first: a file that is over a mandatory budget still stops the
+// run, whatever it claims.
+func omitLimitedTriageImages(input inprocess.Input) inprocess.Input {
+	candidates := input.Attachments
+	input.Attachments = make([]inprocess.Attachment, 0, len(candidates))
+	for _, attachment := range candidates {
+		var limit *core.ArtifactImageLimitError
+		if attachment.Kind != inprocess.AttachmentImage || !errors.As(core.PreflightArtifactImage(attachment.ContentType, attachment.Content), &limit) {
+			input.Attachments = append(input.Attachments, attachment)
+			continue
+		}
+		// The note is shorter than the text it replaces, so it cannot push the
+		// prompt over the text budget that was just checked. The name and type
+		// stay in the artifact list above, and the untrusted label that follows
+		// the replaced text stays too.
+		supplied := fmt.Sprintf("Context artifact supplied as %s input: %s", attachment.Kind, artifactIdentity(attachment.Name, attachment.ContentType, len(attachment.Content), attachment.ID))
+		note := fmt.Sprintf("Image %s omitted: %s", attachment.ID, limit.Brief())
+		if index := strings.LastIndex(input.Prompt, supplied); index >= 0 {
+			input.Prompt = input.Prompt[:index] + note + input.Prompt[index+len(supplied):]
+		} else {
+			input.Prompt += "\n" + note + ".\n"
+		}
+		markContextDeliveryOmitted(&input.ContextFreshness, attachment.ID)
+	}
+	return input
 }
 
 // markContextDeliveryOmitted keeps the prepared envelope from claiming delivery

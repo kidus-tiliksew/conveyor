@@ -197,6 +197,7 @@ func runImplementerEvidence(t *testing.T, x Fixture) {
 	t.Run("Replay", func(t *testing.T) { runEvidenceReplay(t, x) })
 	t.Run("Rollback", func(t *testing.T) { runEvidenceRollback(t, x) })
 	t.Run("Replacement", func(t *testing.T) { runEvidenceReplacement(t, x) })
+	t.Run("PixelFinalize", func(t *testing.T) { runEvidencePixelFinalize(t, x) })
 	t.Run("Cleanup", func(t *testing.T) { runEvidenceCleanup(t, x) })
 }
 
@@ -574,6 +575,28 @@ func runEvidenceReplacement(t *testing.T, x Fixture) {
 	}
 	if after := evidenceRows(t, x); len(after.Blobs) != len(base.Blobs)+1 || len(after.Links) != len(base.Links)+1 {
 		t.Fatalf("rows after the good file=%+v, want one file and one link more than %+v", after, base)
+	}
+}
+
+// runEvidencePixelFinalize: finalize refuses an image over the pixel limit as a
+// media fault that states the numbers, and keeps the staging, files and links.
+func runEvidencePixelFinalize(t *testing.T, x Fixture) {
+	c := newEvidenceClaim(t, x)
+	good := testimage.PNG("evidence pixel good")
+	c.upload(t, "good", good)
+	requireEvidenceStored(t, x, c.order.TaskID, good)
+
+	claim := artifactPixelClaim("evidence")
+	c.stage(t, "claim", claim)
+	staged := evidenceRows(t, x)
+	_, err := x.Backend.WriteImplementerEvidence(c.ctx, c.finalize("claim", claim))
+	requireEvidenceCode(t, "an image over the limit", err, store.EvidenceCodeMedia)
+	if !strings.Contains(err.Error(), "the image claims 8000 x 8000 pixels, and the limit is 25,600,000 pixels") {
+		t.Fatalf("the refusal does not state the numbers: %v", err)
+	}
+	requireEvidenceRows(t, "the refused finalize", x, staged)
+	if _, _, err = x.Backend.GetArtifact(x.Context, evidenceDigest(claim)); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("the refused image: err=%v, want not found", err)
 	}
 }
 

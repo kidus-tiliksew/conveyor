@@ -1911,7 +1911,8 @@ func (s *Service) report(bound context.Context, admitted core.WorkOrder, report 
 }
 
 // maxResolvedModelChars bounds a reported resolved model, which SingleStore
-// stores as VARCHAR(256).
+// stores as VARCHAR(256). A reported harness has the same bound, so one routine
+// cleans both names.
 const maxResolvedModelChars = 256
 
 // UsageReport is one cumulative self-reported usage record of a work order
@@ -1926,7 +1927,11 @@ type UsageReport struct {
 	CostUSD          *float64
 	// Model is the model the harness resolved. It is stored as the order's
 	// ResolvedModel and never replaces the claim's Model.
-	Model     string
+	Model string
+	// Harness is the harness the session says it runs in. Only the report's
+	// event holds it. It is compared with nothing and never replaces the
+	// claim's Agent, so a wrong name cannot move usage to another harness.
+	Harness   string
 	RateLimit *core.RateLimitStatus
 }
 
@@ -1951,6 +1956,10 @@ func (r UsageReport) normalized() (UsageReport, error) {
 	r.Model = strings.TrimSpace(r.Model)
 	if utf8.RuneCountInString(r.Model) > maxResolvedModelChars || strings.ContainsFunc(r.Model, unicode.IsControl) {
 		return UsageReport{}, fmt.Errorf("model must be at most %d characters with no control characters", maxResolvedModelChars)
+	}
+	r.Harness = strings.TrimSpace(r.Harness)
+	if utf8.RuneCountInString(r.Harness) > maxResolvedModelChars || strings.ContainsFunc(r.Harness, unicode.IsControl) {
+		return UsageReport{}, fmt.Errorf("harness must be at most %d characters with no control characters", maxResolvedModelChars)
 	}
 	if r.RateLimit != nil {
 		status := *r.RateLimit
@@ -1984,15 +1993,26 @@ func (s *Service) UsageWithRateLimit(ctx context.Context, id, session string, to
 	return s.ReportUsage(ctx, id, session, UsageReport{TokensIn: tokensIn, TokensOut: tokensOut, RateLimit: rateLimit})
 }
 
+// usageHarnessModelText returns a reported model or harness name with secrets
+// removed, cut to the bound of both, and the count of removals.
+func usageHarnessModelText(name string, redactor *redact.Redactor) (string, redact.Stats) {
+	clean, removed := redactor.Redact(name)
+	runes := []rune(clean)
+	return string(runes[:min(len(runes), maxResolvedModelChars)]), removed
+}
+
 // usageRedactedReport returns the valid report r with secrets removed from its
-// model name and rate-limit status, and the count of removals in both. Each
-// string is redacted whole and cut afterwards, because a placeholder can be
-// longer than its secret and an earlier cut could leave a partial secret that
-// nothing recognizes. r and its rate-limit status stay as they are.
+// model name, harness, and rate-limit status, and the count of removals in all
+// three. Each string is redacted whole and cut afterwards, because a
+// placeholder can be longer than its secret and an earlier cut could leave a
+// partial secret that nothing recognizes. r and its rate-limit status stay as
+// they are.
 func usageRedactedReport(r UsageReport, redactor *redact.Redactor) (UsageReport, redact.Stats) {
-	model, removed := redactor.Redact(r.Model)
-	runes := []rune(model)
-	r.Model = string(runes[:min(len(runes), maxResolvedModelChars)])
+	model, removed := usageHarnessModelText(r.Model, redactor)
+	r.Model = model
+	harness, stats := usageHarnessModelText(r.Harness, redactor)
+	r.Harness = harness
+	removed.Add(stats)
 	if r.RateLimit != nil {
 		status := *r.RateLimit
 		text, stats := redactor.Redact(status.Status)
@@ -2035,8 +2055,8 @@ func (s *Service) ReportUsage(ctx context.Context, id, session string, report Us
 	if err != nil {
 		return core.WorkOrder{}, err
 	}
-	// The secrets are read once, so both strings are checked against the same
-	// list. A failed read refuses the report and stores nothing; the session
+	// The secrets are read once, so every string is checked against the
+	// same list. A failed read refuses the report and stores nothing; the session
 	// can report again.
 	redactor, err := redact.WithSecrets(ctx, s.RedactionSecrets, nil)
 	if err != nil {
@@ -2060,6 +2080,9 @@ func (s *Service) ReportUsage(ctx context.Context, id, session string, report Us
 	}
 	if clean.Model != "" {
 		event["resolved_model"] = clean.Model
+	}
+	if clean.Harness != "" {
+		event["harness"] = clean.Harness
 	}
 	// A removal is recorded by count and kind, never by value.
 	if removed.Total() > 0 {

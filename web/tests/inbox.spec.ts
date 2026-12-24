@@ -1,4 +1,4 @@
-import { expect, type Locator, type Page, type Request, type Route } from '@playwright/test'
+import { type BrowserContext, expect, type Locator, type Page, type Request, type Route } from '@playwright/test'
 import { installBoundedDetail, test } from './helpers/bounded-detail'
 import { callerIdentity } from './helpers/caller-identity'
 import { expectNoNextActionOmissions } from './helpers/next-action-omissions'
@@ -717,7 +717,10 @@ function proposalFixture(): Fixture {
 // The Inbox keeps deciding pending proposals of every tier, with a dialog
 // before a version dismissal, and says nothing about a task waiting on one
 // (req-260810-23b69f REQ-1, REQ-3, AC-4.3; req-operator-next-action AC-2.6).
-test('every proposal tier still confirms and dismisses from the inbox without task wait copy', async ({ page }) => {
+test('every proposal tier still confirms and dismisses from the inbox without task wait copy', async ({
+  page,
+  context,
+}) => {
   const fixture = proposalFixture()
   fixture.documents = {
     '/v1/requirements/req-attention': versionView('requirement', 'req-attention', 2, 3),
@@ -789,7 +792,574 @@ test('every proposal tier still confirms and dismisses from the inbox without ta
     'confirm /v1/decisions/DEC-16/confirm',
     'dismiss /v1/requirements/req-other/versions/1/dismiss',
   ])
+
+  // Each row below opens its own page over fresh mocked state, about 1.6
+  // seconds each, so together they come too close to the default 30 seconds.
+  test.setTimeout(120_000)
+  for (const row of dismissalRows) await test.step(row.name, () => runDismissalRow(context, row))
 })
+
+// What the Inbox does when a person dismisses a proposal, one row per case.
+// To add a case, add a row: `id` names the proposal it selects, `served` the
+// document's versions, and `run` the steps. Each row starts on its own page
+// with the proposal selected and its preview on screen, so every later read of
+// the document belongs to the dialog.
+const archiveWarning = 'Dismissing this version archives the document.'
+
+const dismissalTargets = {
+  'req-other': {
+    title: 'Other requirement',
+    key: 'requirement:req-other:1',
+    version: 1,
+    read: '/v1/requirements/req-other',
+    dismiss: '/v1/requirements/req-other/versions/1/dismiss',
+  },
+  'design-dashboard': {
+    title: 'Dashboard architecture',
+    key: 'system_design:design-dashboard:4',
+    version: 4,
+    read: '/v1/system-designs/design-dashboard',
+    dismiss: '/v1/system-designs/design-dashboard/versions/4/dismiss',
+  },
+  'DEC-16': {
+    title: longDecision,
+    key: 'decision:DEC-16:0',
+    version: 0,
+    read: '/v1/decisions/DEC-16',
+    dismiss: '/v1/decisions/DEC-16/dismiss',
+  },
+}
+type DismissalTarget = keyof typeof dismissalTargets
+
+interface DismissalRow {
+  name: string
+  id: DismissalTarget
+  served?: { current: number | null; pending: number[] }
+  run: (at: DismissalStage) => Promise<void>
+}
+
+// The dialog's states, each with every control checked by `expectState`.
+type DismissalState =
+  | { state: 'reading' }
+  | { state: 'ready' | 'sending'; warning: boolean }
+  | { state: 'failed'; message: string }
+  | { state: 'refused'; warning: boolean; message: string }
+
+class DismissalStage {
+  readonly dialog: Locator
+  readonly footer: Locator
+  // Held reads that a row leaves open end with its page.
+  readonly held: (() => void)[] = []
+  constructor(
+    readonly page: Page,
+    readonly harness: Harness,
+    readonly stream: Awaited<ReturnType<typeof controlWorkspaceChanges>>,
+    readonly id: DismissalTarget,
+  ) {
+    this.dialog = page.getByRole('dialog')
+    this.footer = decisionDetail(page).locator('[data-decision-footer]')
+  }
+
+  // Serves other versions of the row's document from the next answer on.
+  serve(current: number | null, ...pending: number[]) {
+    this.harness.fixture.documents ??= {}
+    this.harness.fixture.documents[dismissalTargets[this.id].read] = dismissalView(this.id, current, ...pending)
+  }
+
+  // Selects a proposal and waits for the text its preview reads.
+  async show(id: DismissalTarget) {
+    const detail = await select(this.page, dismissalTargets[id].title)
+    if (id === 'DEC-16')
+      await expect(detail.getByRole('region', { name: 'Proposed decision' })).toContainText('One shared kit')
+    else await expect(detail.locator('[data-comparison-base]')).toContainText(`v${dismissalTargets[id].version}`)
+  }
+
+  async press(via: 'click' | 'd' = 'click') {
+    if (via === 'd') await this.page.keyboard.press('d')
+    else await this.footer.getByRole('button', { name: 'Dismiss' }).click()
+  }
+
+  // Opens the dialog and returns the one document read that it starts.
+  async open(via: 'click' | 'd' = 'click') {
+    const reads = this.harness.documentRequests.length
+    const acts = this.sent()
+    await this.press(via)
+    await expect
+      .poll(() => this.harness.documentRequests.length, 'opening the dialog reads the document')
+      .toBe(reads + 1)
+    expect(this.sent(), 'opening the dialog sends no dismissal').toEqual(acts)
+    await this.expectTitle()
+    const request = this.harness.documentRequests[reads]
+    const url = new URL(request.url())
+    expect(url.pathname + url.search).toBe(`${dismissalTargets[this.id].read}?workspace_id=demo`)
+    return request
+  }
+
+  // Opens the dialog with its read held. Later reads answer at once.
+  async openHeld() {
+    let release = () => {}
+    this.harness.holdDocuments = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const request = await this.open()
+    this.harness.holdDocuments = undefined
+    this.held.push(release)
+    return { request, release }
+  }
+
+  // Opens the dialog with a read that the server refuses once.
+  async openFailing(message: string) {
+    const refused: Request[] = []
+    await this.page.route(
+      `**${dismissalTargets[this.id].read}?workspace_id=demo`,
+      (route) => {
+        refused.push(route.request())
+        return route.fulfill({ status: 503, json: { error: 'unavailable', message } })
+      },
+      { times: 1 },
+    )
+    await this.press()
+    await this.expectTitle()
+    await expect.poll(() => refused.length).toBe(1)
+  }
+
+  // Releases a held read with these versions and waits until the page has
+  // parsed the answer and drawn a frame. The answer names itself, so the
+  // marker proves that this read arrived, not another one.
+  async answerLate(held: { request: Request; release: () => void }, current: number | null, ...pending: number[]) {
+    const marker = 'The late answer arrived.'
+    this.serve(current, ...pending)
+    const path = dismissalTargets[this.id].read
+    const late = { ...(this.harness.fixture.documents?.[path] as Record<string, unknown>), late_marker: marker }
+    this.harness.fixture.documents = { ...this.harness.fixture.documents, [path]: late }
+    held.release()
+    await expect(this.page.locator('output[data-late-answer]')).toHaveText(marker)
+    await expect(this.page.locator('output[data-late-answer]')).toBeVisible()
+    expect(await (await held.request.response())?.json()).toEqual(late)
+  }
+
+  async expectTitle() {
+    const { version, title } = dismissalTargets[this.id]
+    await expect(this.dialog).toHaveAccessibleName(`Dismiss version ${version} of ${title}`)
+    await expect(this.dialog).toContainText(`Dismiss version ${version}?`)
+    await expect(this.dialog).toContainText('stay in version history, but it cannot be confirmed later')
+  }
+
+  get cancel() {
+    return this.dialog.getByRole('button', { name: 'Cancel' })
+  }
+  get dismiss() {
+    return this.dialog.getByRole('button', { name: /^Dismiss/ })
+  }
+  get note() {
+    return this.dialog.getByRole('textbox', { name: 'Why are you dismissing this?' })
+  }
+
+  async expectState(expected: DismissalState) {
+    await this.expectTitle()
+    // The state shows first, so the absences below are read in that state.
+    const { state } = expected
+    const message = 'message' in expected ? expected.message : undefined
+    if (message) await expect(this.dialog.locator('p.text-failure')).toHaveText(message)
+    if (state === 'sending') {
+      await expect(this.cancel).toBeDisabled()
+      await expect(this.note).toBeDisabled()
+    } else {
+      await expect(this.cancel).toBeEnabled()
+      await expect(this.note).toBeEditable()
+    }
+    if (state === 'ready' || state === 'refused') await expect(this.dismiss).toBeEnabled()
+    else await expect(this.dismiss).toBeDisabled()
+    await expect(this.dismiss).toHaveText(
+      state === 'sending' ? 'Dismissing…' : `Dismiss version ${dismissalTargets[this.id].version}`,
+    )
+    await expect(this.dialog.getByText(archiveWarning, { exact: true }), 'the archive warning').toHaveCount(
+      'warning' in expected && expected.warning ? 1 : 0,
+    )
+    if (!message) await expect(this.dialog.locator('p.text-failure')).toHaveCount(0)
+  }
+
+  // Close is the backdrop: a click outside the dialog's panel.
+  async leave(way: (typeof dismissalWays)[number]) {
+    if (way === 'Cancel') await this.cancel.click()
+    else if (way === 'Close') await this.page.mouse.click(4, 4)
+    else await this.page.keyboard.press('Escape')
+  }
+
+  async expectClosed(after = 'the act') {
+    await expect(this.dialog, `no dialog after ${after}`).toHaveCount(0)
+    await expect(this.page.getByText(archiveWarning)).toHaveCount(0)
+  }
+
+  sent() {
+    return this.harness.posts.map((request) => `${request.method()} ${new URL(request.url()).pathname}`)
+  }
+
+  // The row's own dismissal is the only act the page ever sent. It ends every
+  // row, so an earlier empty list is known to come from a recorder that works.
+  async dismissAndExpectOnly(note = '') {
+    await this.dismiss.click()
+    await this.expectLeft()
+    expect(this.sent()).toEqual([`POST ${dismissalTargets[this.id].dismiss}`])
+    expect(this.harness.posts[0].postDataJSON()).toEqual(note ? { note } : null)
+  }
+
+  async expectLeft() {
+    await expect(this.page.locator(`[data-inbox-row="${dismissalTargets[this.id].key}"]`)).toHaveCount(0)
+    await this.expectClosed()
+  }
+}
+
+function dismissalView(id: DismissalTarget, current: number | null, ...pending: number[]) {
+  return versionView(id === 'design-dashboard' ? 'system_design' : 'requirement', id, current, ...pending)
+}
+
+async function runDismissalRow(context: BrowserContext, row: DismissalRow) {
+  const page = await context.newPage()
+  let held: DismissalStage['held'] = []
+  try {
+    await installBoundedDetail(page)
+    const stream = await controlWorkspaceChanges(page)
+    // Shows a marker one frame after the page parsed an answer that names
+    // itself. The page has then acted on the answer, if it acts at all.
+    await page.addInitScript(() => {
+      const parse = Response.prototype.json
+      Response.prototype.json = async function (this: Response) {
+        const body = await parse.call(this)
+        const marker = (body as { late_marker?: unknown } | null)?.late_marker
+        if (typeof marker === 'string')
+          requestAnimationFrame(() => {
+            const output = document.createElement('output')
+            output.dataset.lateAnswer = ''
+            output.textContent = marker
+            output.style.cssText = 'position:fixed;bottom:0;left:0;z-index:99;pointer-events:none'
+            document.body.append(output)
+          })
+        return body
+      }
+    })
+    const fixture = proposalFixture()
+    fixture.documents = {
+      '/v1/requirements/req-attention': versionView('requirement', 'req-attention', 2, 3),
+      '/v1/requirements/req-other': dismissalView('req-other', null, 1),
+      '/v1/system-designs/design-dashboard': dismissalView('design-dashboard', 3, 4),
+      '/v1/decisions/DEC-16': {
+        id: 'DEC-16',
+        statement: longDecision,
+        context: 'Each repository ships its own kit.',
+        alternatives_rejected: 'One shared kit was rejected: repositories diverge.',
+        status: 'proposed',
+      },
+    }
+    const harness = await serve(page, fixture, (_request, path) => {
+      const id = path.split('/')[3]
+      fixture.items = fixture.items.filter((item) => item.proposal?.id !== id)
+      return undefined
+    })
+    const stage = new DismissalStage(page, harness, stream, row.id)
+    held = stage.held
+    if (row.served) stage.serve(row.served.current, ...row.served.pending)
+    await page.goto('/w/demo/inbox')
+    await stage.show(row.id)
+    await row.run(stage)
+  } finally {
+    await page.close()
+    for (const release of held) release()
+  }
+}
+
+const dismissalWays = ['Cancel', 'Close', 'Escape'] as const
+const dismissalRefusal = { status: 409, error: 'conflict', message: 'Version 1 is no longer pending.' }
+
+const dismissalRows: DismissalRow[] = [
+  {
+    name: 'a requirement whose only version is pending: the warning, the note and one request',
+    id: 'req-other',
+    run: async (at) => {
+      for (const way of dismissalWays) {
+        await at.open()
+        await at.expectState({ state: 'ready', warning: true })
+        await at.leave(way)
+        await at.expectClosed(way)
+      }
+      await at.open()
+      await at.expectState({ state: 'ready', warning: true })
+      const dir = process.env.CONVEYOR_SCREENSHOT_DIR
+      if (dir)
+        for (const [width, height] of [
+          [375, 812],
+          [1280, 900],
+        ]) {
+          await at.page.setViewportSize({ width, height })
+          await at.page.screenshot({ path: `${dir}/inbox-dismiss-archives-${width}.png`, animations: 'disabled' })
+        }
+      expect(at.sent()).toEqual([])
+      await at.note.fill('  No longer needed.  ')
+      await at.dismissAndExpectOnly('No longer needed.')
+    },
+  },
+  {
+    name: 'a System Design whose only version is pending: the warning',
+    id: 'design-dashboard',
+    served: { current: null, pending: [4] },
+    run: async (at) => {
+      await at.open()
+      await at.expectState({ state: 'ready', warning: true })
+      await at.dismissAndExpectOnly()
+    },
+  },
+  {
+    name: 'a System Design with a confirmed version: no warning',
+    id: 'design-dashboard',
+    served: { current: 3, pending: [4] },
+    run: async (at) => {
+      for (const way of dismissalWays) {
+        await at.open()
+        await at.expectState({ state: 'ready', warning: false })
+        await at.leave(way)
+        await at.expectClosed(way)
+      }
+      await at.open()
+      await at.expectState({ state: 'ready', warning: false })
+      await at.dismissAndExpectOnly()
+    },
+  },
+  {
+    name: 'two pending versions and none confirmed: no warning',
+    id: 'req-other',
+    served: { current: null, pending: [1, 2] },
+    run: async (at) => {
+      await at.open()
+      await at.expectState({ state: 'ready', warning: false })
+      await at.dismissAndExpectOnly()
+    },
+  },
+  {
+    name: 'each opening reads the document again, by button and by key',
+    id: 'req-other',
+    run: async (at) => {
+      // The preview read one pending version. The dialog reads two.
+      at.serve(null, 1, 2)
+      await at.open('d')
+      await at.expectState({ state: 'ready', warning: false })
+      await at.leave('Cancel')
+      await at.expectClosed()
+      at.serve(null, 1)
+      await at.open('d')
+      await at.expectState({ state: 'ready', warning: true })
+      await at.leave('Cancel')
+      await at.expectClosed()
+      at.serve(null, 1, 2)
+      await at.open()
+      await at.expectState({ state: 'ready', warning: false })
+      expect(at.sent()).toEqual([])
+      await at.dismissAndExpectOnly()
+    },
+  },
+  {
+    name: 'a read that runs: only Dismiss waits for it',
+    id: 'req-other',
+    run: async (at) => {
+      for (const way of dismissalWays) {
+        await at.openHeld()
+        await at.expectState({ state: 'reading' })
+        await at.leave(way)
+        await at.expectClosed(way)
+      }
+      const held = await at.openHeld()
+      await at.expectState({ state: 'reading' })
+      // The note written during the read stays when the answer arrives.
+      await at.note.fill('Written early.')
+      expect(at.sent()).toEqual([])
+      held.release()
+      await at.expectState({ state: 'ready', warning: true })
+      await at.dismissAndExpectOnly('Written early.')
+    },
+  },
+  {
+    name: 'a failed read: its error, no Dismiss, and a new read on the next opening',
+    id: 'req-other',
+    run: async (at) => {
+      const failed = {
+        state: 'failed',
+        message: 'The document store is busy. Cancel and open Dismiss again.',
+      } as const
+      for (const way of dismissalWays) {
+        await at.openFailing('The document store is busy')
+        await at.expectState(failed)
+        await at.leave(way)
+        await at.expectClosed(way)
+      }
+      expect(at.sent()).toEqual([])
+      await at.open()
+      await at.expectState({ state: 'ready', warning: true })
+      await at.dismissAndExpectOnly()
+    },
+  },
+  {
+    name: 'a dismissal that is sent, refused, and sent again by the person',
+    id: 'req-other',
+    run: async (at) => {
+      const path = `POST ${dismissalTargets['req-other'].dismiss}`
+      const accept = at.harness.onPost
+      at.harness.onPost = () => dismissalRefusal
+      const refused = { state: 'refused', warning: true, message: dismissalRefusal.message } as const
+      for (const [index, way] of dismissalWays.entries()) {
+        let release = () => {}
+        at.harness.holdPosts = new Promise<void>((resolve) => {
+          release = resolve
+        })
+        await at.open()
+        await at.expectState({ state: 'ready', warning: true })
+        await at.note.fill('Out of date.')
+        await at.dismiss.click()
+        await expect.poll(() => at.sent()).toHaveLength(index + 1)
+        await at.expectState({ state: 'sending', warning: true })
+        await at.leave('Escape')
+        await at.leave('Close')
+        await at.expectState({ state: 'sending', warning: true })
+        release()
+        await at.expectState(refused)
+        await expect(at.note).toHaveValue('Out of date.')
+        // Nothing sent the refused dismissal again.
+        expect(at.sent()).toEqual(Array(index + 1).fill(path))
+        await at.leave(way)
+        await at.expectClosed(way)
+      }
+      at.harness.holdPosts = undefined
+      await at.open()
+      await at.expectState({ state: 'ready', warning: true })
+      await at.note.fill('Out of date.')
+      await at.dismiss.click()
+      await at.expectState(refused)
+      expect(at.sent()).toEqual(Array(4).fill(path))
+      at.harness.onPost = accept
+      await at.dismiss.click()
+      await at.expectLeft()
+      expect(at.sent()).toEqual(Array(5).fill(path))
+      for (const request of at.harness.posts) expect(request.postDataJSON()).toEqual({ note: 'Out of date.' })
+    },
+  },
+  {
+    name: 'a late answer after Cancel',
+    id: 'req-other',
+    run: async (at) => {
+      const held = await at.openHeld()
+      await at.expectState({ state: 'reading' })
+      await at.leave('Cancel')
+      await at.expectClosed()
+      await at.answerLate(held, null, 1)
+      await at.expectClosed()
+      await expect(decisionDetail(at.page).locator('[data-detail-title]')).toHaveText('Other requirement')
+      expect(at.sent()).toEqual([])
+      await at.open()
+      await at.expectState({ state: 'ready', warning: true })
+      await at.dismissAndExpectOnly()
+    },
+  },
+  // The late answer is the opposite of the answer on screen, in both
+  // directions: it neither adds a warning nor hides one.
+  ...[false, true].map(
+    (warning): DismissalRow => ({
+      name: `a late answer after a new opening that ${warning ? 'warns' : 'does not warn'}`,
+      id: 'req-other',
+      run: async (at) => {
+        const [shown, late] = warning ? [[1], [1, 2]] : [[1, 2], [1]]
+        const held = await at.openHeld()
+        await at.expectState({ state: 'reading' })
+        await at.leave('Cancel')
+        await at.expectClosed()
+        at.serve(null, ...shown)
+        await at.open()
+        await at.expectState({ state: 'ready', warning })
+        await at.answerLate(held, null, ...late)
+        await at.expectState({ state: 'ready', warning })
+        expect(at.sent()).toEqual([])
+        await at.dismissAndExpectOnly()
+      },
+    }),
+  ),
+  {
+    name: 'a late answer after Cancel and another selection',
+    id: 'req-other',
+    run: async (at) => {
+      const held = await at.openHeld()
+      await at.expectState({ state: 'reading' })
+      await at.leave('Cancel')
+      await at.expectClosed()
+      await at.show('design-dashboard')
+      await at.answerLate(held, null, 1)
+      await expectDismissalSelection(at.page, 'design-dashboard')
+      await at.expectClosed()
+      expect(at.sent()).toEqual([])
+      // The selected item still acts, and only it.
+      await at.press()
+      await expect(at.dialog).toContainText('Dashboard architecture')
+      await expect(at.dismiss).toBeEnabled()
+      await at.dismiss.click()
+      await expect(decisionRows(at.page)).toHaveCount(4)
+      expect(at.sent()).toEqual([`POST ${dismissalTargets['design-dashboard'].dismiss}`])
+    },
+  },
+  {
+    name: 'a late answer after the item left with its dialog open',
+    id: 'req-other',
+    run: async (at) => {
+      const held = await at.openHeld()
+      await at.expectState({ state: 'reading' })
+      const { fixture } = at.harness
+      fixture.items = fixture.items.filter((item) => item.proposal?.id !== 'req-other')
+      await at.stream.ready()
+      await at.stream.activity()
+      await expect(decisionRows(at.page)).toHaveCount(4)
+      await expect(decisionDetail(at.page).locator('[data-detail-title]')).toHaveText('Operator attention')
+      await at.expectClosed()
+      await at.answerLate(held, null, 1)
+      await expect(decisionDetail(at.page).locator('[data-detail-title]')).toHaveText('Operator attention')
+      await expect(decisionRows(at.page).first()).toHaveAttribute('aria-current', /.+/)
+      await at.expectClosed()
+      expect(at.sent()).toEqual([])
+      await at.show('design-dashboard')
+      await expectDismissalSelection(at.page, 'design-dashboard')
+      await at.press()
+      await expect(at.dismiss).toBeEnabled()
+      await at.dismiss.click()
+      await expect(decisionRows(at.page)).toHaveCount(3)
+      expect(at.sent()).toEqual([`POST ${dismissalTargets['design-dashboard'].dismiss}`])
+    },
+  },
+  // A decision has no version to archive: Dismiss sends at once.
+  ...(['click', 'd'] as const).map(
+    (via): DismissalRow => ({
+      name: `a decision dismissed by ${via === 'd' ? 'key' : 'button'}: sent at once, with no dialog`,
+      id: 'DEC-16',
+      run: async (at) => {
+        let release = () => {}
+        at.harness.holdPosts = new Promise<void>((resolve) => {
+          release = resolve
+        })
+        const reads = at.harness.documentRequests.length
+        await at.press(via)
+        await expect.poll(() => at.sent()).toEqual([`POST ${dismissalTargets['DEC-16'].dismiss}`])
+        await expect(at.footer.getByRole('button', { name: 'Dismissing…' })).toBeDisabled()
+        await at.expectClosed()
+        expect(at.harness.documentRequests).toHaveLength(reads)
+        release()
+        await expect(decisionRows(at.page)).toHaveCount(4)
+        await at.expectClosed()
+        expect(at.sent()).toHaveLength(1)
+      },
+    }),
+  ),
+]
+
+// The address, the current row and the detail all name this proposal.
+async function expectDismissalSelection(page: Page, id: DismissalTarget) {
+  const { key, title } = dismissalTargets[id]
+  await expect(decisionDetail(page).locator('[data-detail-title]')).toHaveText(title)
+  await expect(page.locator(`[data-inbox-row="${key}"]`)).toHaveAttribute('aria-current', /.+/)
+  expect(new URL(page.url()).searchParams.get('selected')).toBe(key)
+}
 
 // With no decisions, the header and the automatic band follow what the band
 // holds: the header never says that nothing needs you while a one-act item
@@ -937,18 +1507,21 @@ test('with no decisions the header and the automatic groups follow the band, and
   }
 })
 
-function versionView(kind: 'requirement' | 'system_design', id: string, current: number | null, pending: number) {
+// A document read as the server answers it: the current version as an object
+// and as a number on the document, and every pending version.
+function versionView(kind: 'requirement' | 'system_design', id: string, current: number | null, ...pending: number[]) {
   const version = (number: number, text: string) => ({
     version: number,
     content: `# ${id}\n\n## Scope\n\nShared paragraph.\n\n## Rules\n\n${text}`,
     statements: [],
     confirmed: number === current,
   })
-  const head = kind === 'requirement' ? { requirement: { id, title: id } } : { document: { id, title: id } }
+  const document = { id, title: id, ...(current == null ? {} : { current_version: current }) }
+  const head = kind === 'requirement' ? { requirement: document } : { document }
   return {
     ...head,
     ...(current == null ? {} : { current_version: version(current, 'Confirmed rule text.') }),
-    pending_versions: [version(pending, 'Proposed rule text.')],
+    pending_versions: pending.map((number) => version(number, 'Proposed rule text.')),
     versions: [],
   }
 }
