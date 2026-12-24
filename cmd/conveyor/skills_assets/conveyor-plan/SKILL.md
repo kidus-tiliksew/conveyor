@@ -35,3 +35,8 @@ or origins. The confirmed factory document corpus — requirements with
 REQ-n/AC-n.m statements, System Design documents, and DEC-n decisions — is
 the authority; do not direct new work to amend or cite a repository-resident
 specification.
+
+Write each task item for people, not for agents. State what changes, why it
+matters, and what stays the same, in at most 200 words. Use at most 25 words in
+a sentence. Put IDs on one optional `Links:` line, and technical detail in the
+execution plan. A warning about length or implementation detail refuses no task.

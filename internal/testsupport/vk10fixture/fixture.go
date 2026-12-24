@@ -1254,6 +1254,11 @@ func Run(t *testing.T, factory func(*testing.T) store.Backend) {
 			t.Fatalf("declaration diagnostic lost its location: %+v", f.snapshot.Selections[0].Receipt.Diagnostics)
 		}
 		coverage := notApplicable(f)
+		// The kit beside the broken one is frozen, so coverage maps it.
+		for _, subject := range f.snapshot.Selections[0].Subjects {
+			coverage.Sources[0].Disposition = "covered"
+			coverage.Sources[0].Subjects = append(coverage.Sources[0].Subjects, subject.Subject)
+		}
 		before, err := f.b.ListEvents(f.ctx, f.task.ID)
 		must(t, err)
 		if err := f.rpc("submit_verification", workorder.VerificationSubmitRequest{ContextID: f.snapshot.Contexts[0].ID, Outcome: "succeeded", Coverage: coverage}, nil); err == nil || !strings.Contains(err.Error(), "submit_verification: verification_discovery_not_valid: ") || !strings.Contains(err.Error(), " Field: outcome. ") {

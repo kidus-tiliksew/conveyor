@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"os"
 	"path"
 	"strings"
 	"time"
@@ -84,24 +83,24 @@ func (c *AppClient) DiscoverVerification(ctx context.Context, st AppStore, works
 		d.State = "unknown_revision"
 		return d
 	}
-	var tree struct {
+	var listing struct {
 		Truncated bool                                     `json:"truncated"`
 		SHA       string                                   `json:"sha"`
 		Entries   []struct{ Path, Mode, Type, SHA string } `json:"tree"`
 	}
-	if !get("/repos/"+slug+"/git/trees/"+commit.Tree.SHA+"?recursive=1", &tree) {
+	if !get("/repos/"+slug+"/git/trees/"+commit.Tree.SHA+"?recursive=1", &listing) {
 		return d
 	}
-	if tree.Truncated {
+	if listing.Truncated {
 		d.State = "truncated"
 		return d
 	}
-	if tree.SHA != commit.Tree.SHA || tree.Entries == nil {
+	if listing.SHA != commit.Tree.SHA || listing.Entries == nil {
 		d.State = "malformed"
 		return d
 	}
 	entries := map[string]verification.TreeEntry{}
-	for _, e := range tree.Entries {
+	for _, e := range listing.Entries {
 		oid, oidErr := hex.DecodeString(e.SHA)
 		validMode := e.Type == "blob" && (e.Mode == "100644" || e.Mode == "100755" || e.Mode == "120000") || e.Type == "tree" && e.Mode == "040000" || e.Type == "commit" && e.Mode == "160000"
 		if _, found := entries[e.Path]; found || e.Path == "" || path.IsAbs(e.Path) || path.Clean(e.Path) != e.Path || e.Path == ".." || strings.HasPrefix(e.Path, "../") || oidErr != nil || (len(oid) != 20 && len(oid) != 32) || !validMode {
@@ -137,66 +136,36 @@ func (c *AppClient) DiscoverVerification(ctx context.Context, st AppStore, works
 	d.ManifestBytes = data
 	d.ManifestHash = fmt.Sprintf("%x", sha256.Sum256(data))
 	d.MetadataHashes = map[string]string{".conveyor/kits/manifest.yaml": d.ManifestHash}
-	symlinks := map[string]string{}
-	var check func(string, string) error
-	check = func(boundary, relative string) error {
-		for depth := 0; depth < 40; depth++ {
-			if path.IsAbs(relative) || relative == ".." || strings.HasPrefix(relative, "../") || (boundary != "." && relative != boundary && !strings.HasPrefix(relative, boundary+"/")) {
-				return fmt.Errorf("path escapes kit")
-			}
-			if relative == "." {
-				return nil
-			}
-			resolved := false
-			for p := relative; p != "."; p = path.Dir(p) {
-				e, ok := entries[p]
-				if !ok {
-					continue
-				}
-				if e.Mode == "160000" {
-					return fmt.Errorf("gitlink cannot expand verification scope")
-				}
-				if e.Mode != "120000" {
-					continue
-				}
-				target, ok := symlinks[p]
-				if !ok {
-					var link struct {
-						Encoding, Content string
-						Size              int
-					}
-					if !get("/repos/"+slug+"/git/blobs/"+e.BlobOID, &link) {
-						return fmt.Errorf("symlink metadata unavailable")
-					}
-					raw, err := base64.StdEncoding.DecodeString(strings.ReplaceAll(link.Content, "\n", ""))
-					if err != nil || link.Encoding != "base64" || len(raw) != link.Size || len(raw) > 4096 {
-						return fmt.Errorf("invalid symlink metadata")
-					}
-					target = string(raw)
-					symlinks[p] = target
-					d.MetadataHashes[p] = fmt.Sprintf("%x", sha256.Sum256(raw))
-				}
-				if path.IsAbs(target) {
-					return fmt.Errorf("symlink escapes repository")
-				}
-				suffix := strings.TrimPrefix(relative, p)
-				relative = path.Clean(path.Join(path.Dir(p), target) + suffix)
-				resolved = true
-				break
-			}
-			if resolved {
-				continue
-			}
-			if _, ok := entries[relative]; !ok {
-				return os.ErrNotExist
-			}
-			return nil
+	tree := verification.NewIsolatedTree(entries, func(e verification.TreeEntry) ([]byte, error) {
+		// Pointers tell an incomplete answer from the empty target of a
+		// complete one.
+		var link struct {
+			Encoding string
+			Content  *string
+			Size     *int
 		}
-		return fmt.Errorf("symlink cycle")
-	}
+		if !get("/repos/"+slug+"/git/blobs/"+e.BlobOID, &link) {
+			if d.State == "unknown_revision" || d.State == "malformed" {
+				// The commit names this blob, so a missing or unreadable
+				// answer says nothing about the manifest.
+				return nil, linkReadFailure("unavailable")
+			}
+			return nil, linkReadFailure(d.State)
+		}
+		if link.Encoding != "base64" || link.Content == nil || link.Size == nil {
+			return nil, linkReadFailure("truncated")
+		}
+		raw, err := base64.StdEncoding.DecodeString(strings.ReplaceAll(*link.Content, "\n", ""))
+		if err != nil || len(raw) != *link.Size {
+			return nil, linkReadFailure("truncated")
+		}
+		d.MetadataHashes[e.Path] = fmt.Sprintf("%x", sha256.Sum256(raw))
+		return raw, nil
+	})
 	d.State = "present"
-	d.Manifest, err = verification.Parse(bytes.NewReader(data), check)
-	if d.Manifest != nil {
+	d.Manifest, err = verification.Parse(bytes.NewReader(data), tree.CheckPath)
+	readFailure := tree.ReadFailure()
+	if d.Manifest != nil && readFailure == nil {
 		// The exact tree proves the fallback's cwd is a directory and its
 		// entrypoint a regular file (component-verification-kit-contract
 		// invariant 28); a refusal makes discovery malformed.
@@ -204,15 +173,19 @@ func (c *AppClient) DiscoverVerification(ctx context.Context, st AppStore, works
 			e, ok := entries[p]
 			return e.Mode, ok
 		}))
+		var faults error
+		faults, readFailure = verification.CheckIsolatedKitTree(d.Manifest, tree)
+		err = errors.Join(err, faults)
 	}
-	if err != nil && d.State == "present" {
-		d.State = "malformed"
-	}
-	if d.State == "rate_limited" {
-		// A rate-limited symlink read ends discovery: every later read fails
-		// until GitHub's reset, and the registry reports the cause
-		// (req-verification-kit-inventory AC-1.4).
+	if readFailure != nil {
+		// A failed read ends discovery for the whole repository, also when a
+		// kit fault came first: every later check may have stopped early, so
+		// the parsed manifest could blame a kit for GitHub's answer.
+		d.State, d.Manifest = readFailure.Error(), nil
 		return d
+	}
+	if err != nil {
+		d.State = "malformed"
 	}
 	d.Trees = map[string][]verification.TreeEntry{}
 	if d.Manifest != nil {
@@ -222,15 +195,8 @@ func (c *AppClient) DiscoverVerification(ctx context.Context, st AppStore, works
 				if !strings.HasPrefix(p, kit.Path+"/") || e.Mode == "040000" {
 					continue
 				}
-				if e.Mode == "160000" || (e.Mode == "120000" && check(kit.Path, p) != nil) {
-					if d.State == "rate_limited" {
-						// The symlink read was rate limited, not refused;
-						// keep the cause and stop reading.
-						return d
-					}
-					d.State = "unavailable"
-					continue
-				}
+				// An unsafe entry stays in the tree. Its kit already holds the
+				// diagnostic that makes it invalid.
 				e.Path = strings.TrimPrefix(p, kit.Path+"/")
 				kitTree = append(kitTree, e)
 			}
@@ -239,6 +205,11 @@ func (c *AppClient) DiscoverVerification(ctx context.Context, st AppStore, works
 	}
 	return d
 }
+
+// linkReadFailure is the discovery state that a failed symlink read leaves.
+type linkReadFailure string
+
+func (f linkReadFailure) Error() string { return string(f) }
 
 // readFailureState maps a failed App token, coverage, or REST read onto a
 // discovery state. A rate-limited answer, including a rate-limited 403, is

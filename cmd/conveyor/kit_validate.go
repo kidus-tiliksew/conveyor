@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -85,6 +86,12 @@ func localKitGit(ctx context.Context, root string, args ...string) ([]byte, erro
 	}
 	return data, nil
 }
+
+// errKitInvalidEntries is the one validation error that a runner may tolerate
+// for another kit. Every other error means that the check itself failed, so
+// its receipt is incomplete.
+var errKitInvalidEntries = errors.New("kit manifest contains invalid entries")
+
 func validateLocalKits(ctx context.Context, input, stage string, pins []verification.Pin) (verification.SelectionReceipt, error) {
 	failed := func(err error) (verification.SelectionReceipt, error) {
 		return verification.SelectionReceipt{SchemaVersion: 1, ContextPins: pins, Stage: stage, Kits: []verification.KitReceipt{}, Diagnostics: []verification.Diagnostic{{Path: input, Message: err.Error()}}}, err
@@ -127,25 +134,41 @@ func validateLocalKits(ctx context.Context, input, stage string, pins []verifica
 		return failed(err)
 	}
 	sha := strings.TrimSpace(string(head))
+	entries, err := localKitEntries(ctx, root, sha)
+	if err != nil {
+		return failed(err)
+	}
+	// The committed bytes of a link count, not what the checkout made of it.
+	// The receipt lists the faults, and a failed read makes no kit invalid.
+	// This runs before any Git command that names a kit folder, because Git
+	// itself fails on a path below a symlink.
+	if _, err := verification.CheckIsolatedKitTree(m, verification.NewIsolatedTree(entries, func(e verification.TreeEntry) ([]byte, error) {
+		return localKitGit(ctx, root, "cat-file", "blob", e.BlobOID)
+	})); err != nil {
+		return failed(err)
+	}
 	trees := map[string][]verification.TreeEntry{}
 	for i := range m.Kits {
 		k := &m.Kits[i]
 		if len(k.Diagnostics) > 0 {
 			continue
 		}
-		entries, err := localKitTree(ctx, root, sha, k.Path)
+		tree, defect, err := localKitTree(ctx, root, k.Path, entries)
 		if err != nil {
-			k.Diagnostics = append(k.Diagnostics, verification.Diagnostic{Path: fmt.Sprintf("manifest.kits[%d].path", i), Message: err.Error()})
+			return failed(err)
+		}
+		if defect != nil {
+			k.Diagnostics = append(k.Diagnostics, verification.Diagnostic{Path: fmt.Sprintf("manifest.kits[%d].path", i), Message: defect.Error()})
 			continue
 		}
-		trees[k.ID] = entries
+		trees[k.ID] = tree
 	}
 	if err := localFallbackTree(ctx, root, sha, m.Fallback); err != nil {
 		m.Fallback.Diagnostics = append(m.Fallback.Diagnostics, verification.Diagnostic{Path: "manifest.fallback", Message: err.Error()})
 	}
 	receipt := verification.Evaluate(m, verification.SelectionContext{Pins: pins, Stage: stage, ManifestRevision: "working-tree:sha256:" + hex.EncodeToString(manifestHash.Sum(nil)), SourceRevision: sha}, trees)
 	if receipt.Invalid() {
-		return receipt, fmt.Errorf("kit manifest contains invalid entries")
+		return receipt, errKitInvalidEntries
 	}
 	return receipt, nil
 }
@@ -200,45 +223,53 @@ func localFallbackTree(ctx context.Context, root, sha string, f *verification.Fa
 	return lookupErr
 }
 
-func localKitTree(ctx context.Context, root, sha, kitPath string) ([]verification.TreeEntry, error) {
+// localKitEntries lists every entry of a commit by repository path, folders and
+// gitlinks included, as forge discovery reads the same tree.
+func localKitEntries(ctx context.Context, root, sha string) (map[string]verification.TreeEntry, error) {
+	data, err := localKitGit(ctx, root, "ls-tree", "-r", "-t", "-z", "--full-tree", sha)
+	if err != nil {
+		return nil, err
+	}
+	entries := map[string]verification.TreeEntry{}
+	for _, record := range strings.Split(strings.TrimSuffix(string(data), "\x00"), "\x00") {
+		if record == "" {
+			continue
+		}
+		meta, name, ok := strings.Cut(record, "\t")
+		fields := strings.Fields(meta)
+		if !ok || name == "" || len(fields) != 3 {
+			return nil, fmt.Errorf("invalid git tree record")
+		}
+		entries[name] = verification.TreeEntry{Mode: fields[0], Path: name, BlobOID: fields[2]}
+	}
+	return entries, nil
+}
+
+// localKitTree returns the digest entries of one kit folder. The first error is
+// a defect of that kit; the second is a failed Git command.
+func localKitTree(ctx context.Context, root, kitPath string, entries map[string]verification.TreeEntry) ([]verification.TreeEntry, error, error) {
 	// A current manifest may be a draft, but its kit digest must not mislabel
 	// modified checkout bytes as the committed source tree's content.
 	status, err := localKitGit(ctx, root, "status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching", "--", kitPath)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if len(status) != 0 {
-		return nil, fmt.Errorf("kit %s has uncommitted files; commit before computing its source-tree digest", kitPath)
+		return nil, fmt.Errorf("kit %s has uncommitted files; commit before computing its source-tree digest", kitPath), nil
 	}
-	data, err := localKitGit(ctx, root, "ls-tree", "-r", "-z", "--full-tree", sha, "--", kitPath)
-	if err != nil {
-		return nil, err
-	}
-	entries := []verification.TreeEntry{}
-	prefix := strings.TrimSuffix(filepath.ToSlash(filepath.Clean(kitPath)), "/") + "/"
+	prefix := path.Clean(kitPath) + "/"
 	if kitPath == "." {
 		prefix = ""
 	}
-	for _, record := range bytes.Split(data, []byte{0}) {
-		if len(record) == 0 {
-			continue
+	tree := []verification.TreeEntry{}
+	for name, e := range entries {
+		if strings.HasPrefix(name, prefix) && e.Mode != "040000" {
+			e.Path = strings.TrimPrefix(name, prefix)
+			tree = append(tree, e)
 		}
-		parts := bytes.SplitN(record, []byte{'\t'}, 2)
-		if len(parts) != 2 {
-			return nil, fmt.Errorf("invalid git tree record")
-		}
-		fields := strings.Fields(string(parts[0]))
-		if len(fields) != 3 || fields[1] != "blob" {
-			return nil, fmt.Errorf("kit %s contains a non-blob tree entry (submodules are unsupported)", kitPath)
-		}
-		name := string(parts[1])
-		if !strings.HasPrefix(name, prefix) {
-			return nil, fmt.Errorf("git tree path outside kit %s", kitPath)
-		}
-		entries = append(entries, verification.TreeEntry{Mode: fields[0], Path: strings.TrimPrefix(name, prefix), BlobOID: fields[2]})
 	}
-	if len(entries) == 0 {
-		return nil, fmt.Errorf("kit %s has no committed tree entries", kitPath)
+	if len(tree) == 0 {
+		return nil, fmt.Errorf("kit %s has no committed tree entries", kitPath), nil
 	}
-	return entries, nil
+	return tree, nil, nil
 }

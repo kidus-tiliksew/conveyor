@@ -5,13 +5,14 @@ other requirement, design, and reference IDs, cite the Conveyor product's own
 design corpus, not the corpus of the factory you work in. Task work cites the
 working factory's own confirmed corpus, as the delivered contract directs.
 
-Tasks are the factory's only transition object. The body you write is the
-contract the spec, implement, and review agents are held to — write it
-for them, not for the operator.
+Tasks are the factory's only transition object. Write each task description
+for people, not for agents. It states what changes, why it matters, and what
+stays the same (`req-short-documents` REQ-6; DEC-292). The execution plan holds
+the technical contract for the agents that implement and review.
 
-The implementing agent must be able to judge each task contract item alone.
-Cite stable IDs and `file:line` evidence. Cite the reason instead of repeating
-it.
+A reader must be able to judge each result in the description alone. Put stable
+IDs on the `Links:` line and `file:line` evidence in the plan. Cite the reason
+instead of repeating it.
 Apply the sentence rules in ref-260823-f4729f v2 (informative): name the actor,
 mechanism, source, field, or measurement, and keep one term per concept and one
 idea per sentence. Cut generic praise, filler, hedging, ornamental adverbs,
@@ -30,8 +31,9 @@ Use `get_task` for a known ID or `list_tasks` with `state: terminal` / `all`
 and repository or text filters. An empty `list_work_orders` response says
 nothing about task existence. Read `get_task_context` and `list_task_events`
 to distinguish a suggestion, its confirmation, and the resulting attachment.
-Cite recorded actor/source, event ID, and timestamp; state unknown attribution
-as unknown. Do not infer who attached a document from a task description.
+Put the recorded actor/source, event ID, and timestamp in the plan. State
+unknown attribution as unknown. Do not infer who attached a document from a
+task description.
 
 Discover current authority with `list_documents` and `list_decisions`. Read
 an attached design with its explicit `pinned_version` through `get_document`;
@@ -48,9 +50,10 @@ are documented in `docs/mcp.md` in the Conveyor repository.
 
 Investigation uses reads only. Do not create a task, claim, renew, confirm,
 attach, restore, or enqueue work to learn what exists. After the operator
-requests filing, use the separate `create_task` mutation with the evidence and
-confirmed authority IDs. Preserve the task's gate defaults and propose-confirm
-boundary; investigation never grants permission to mutate.
+requests filing, use the separate `create_task` mutation. Put the confirmed
+authority IDs on the `Links:` line and the evidence in the plan. Preserve the
+task's gate defaults and propose-confirm boundary; investigation never grants
+permission to mutate.
 
 ### Search for an existing task first
 
@@ -68,7 +71,7 @@ This step is required for every task and for every task in a set:
 
 When a returned task covers the same scope, do not file. Report each match to
 the operator with its task ID and state. File only on the operator's
-direction, and cite each related task ID in the new body's opening paragraph.
+direction, and cite each related task ID on the new description's `Links:` line.
 
 ### Investigate the current base
 
@@ -76,8 +79,8 @@ Run `git fetch origin <base>` before reading repository code. Take every
 `file:line` anchor and every claim about current behavior from
 `origin/<base>`, for example through `git show origin/<base>:<path>` or
 `git grep <pattern> origin/<base>`. Never take them from a local checkout,
-which may lag the base. Record the `origin/<base>` commit the investigation
-read in the body's opening paragraph.
+which may lag the base. Put the anchors and the `origin/<base>` commit that you
+read in the plan, not in the description.
 
 ### Recheck cited authority before `create_task`
 
@@ -198,13 +201,14 @@ cites:
   same-workspace rules as intake, rejects cycles, and changes ordering only;
   it never changes branches or interrupts claimed work.
 - **Phase-sized work is never one task.** File a dependency-ordered set —
-  each task one coherent slice with its own exit criterion, `depends_on`
+  each task one coherent slice with its own observable result, `depends_on`
   expressing the real order. (Lesson: a phase filed as a single 11-item
   task → one 4-hour session, whole-phase review, migration collision.)
 - Parallel tasks collide on the shared namespaces nobody owns. State it
-  explicitly in each body: which files each sibling owns ("Do NOT touch X
+  explicitly in each plan: which files each sibling owns ("Do NOT touch X
   — sibling task NNN owns it") and where migration numbering starts
   ("migrations start at NNN; the duplicate-version guard enforces this").
+  In the description, say in plain words what the sibling task covers.
 
 ## Record the plan state and merge policy at intake
 
@@ -254,39 +258,73 @@ waiting for a later merge decision.
 
 ## Body house style
 
-Write short, human-readable task descriptions: lead with what changes for
-people, keep prose brief and plain, and keep citations in dedicated sections.
+Write short task descriptions for people. Lead with what changes for people.
+Apply the `conveyor-plain-english` profile as advice (DEC-291).
 
-Structure that has survived contact with the agents:
-
-1. Open directly with one paragraph: what was observed or decided, with
-   evidence (task/PR/review references) — the why. Do not open with a `#` or
+1. Open with the change in one or two plain sentences. Do not open with a `#` or
    `##` summary heading. The task view shows the title above the body (see
    Mechanics), so a summary heading at the start repeats the title.
-2. Numbered contract items, most important first. Each: the defect or
-   goal, `file.go:line` anchors, a concrete failure scenario or behavior
-   spec, and the fix **shape** (constrain the approach only where it
-   matters; leave the rest to the spec stage).
-3. `## Boundaries` — what must NOT change. Always include the standing
-   ones that apply: both gates untouched; no priority/assignee/
-   phase fields; events append-only; propose→confirm authority unchanged;
-   drift is a signal never a gate; conformance suites extend, never
-   shrink. Add the standing boundaries the target repository's own filing
-   guidance names.
-4. `## Exit` — observable, agent-satisfiable criteria ending with the
-   gates the repository's validation documentation names for the touched
-   scope. Where that documentation designates CI as a gate's evidence, the
-   gate is exact-head green CI recorded in the pull request body: run URL,
-   attempt, each job's conclusion, head SHA, and any failed attempts.
+2. Give the reason. Say why the change matters to people.
+3. State any limits in plain words. Say what stays the same and what the task
+   does not cover.
+4. Put IDs on one optional `Links:` line at the end, each after its meaning. An
+   example is `Links: short task descriptions (DEC-292)`. Leave the line out only
+   when there is nothing to cite.
 
-People and agents who missed the filing session read task bodies. Attribute
+Use at most 200 words, and at most 25 words in a sentence. These limits are
+ceilings, not targets. A word is a run without white space that contains a
+letter. Every word counts, code blocks included. Exactly 200 or 25 passes.
+
+An example of a complete description:
+
+> Show why a task stopped so you know what to do next. Keep the same choices for
+> how to continue.
+
+The filing tools and the dashboard warn when a description passes a limit or
+holds implementation detail. The checks look for file paths, file-and-line
+anchors, route lists, schemas, code values, edit steps, and checklists. They
+find common forms only. A `Links:` line is not implementation detail. A warning
+refuses no task.
+
+When a task needs no plan, describe the result that a person can observe and
+what must stay the same. That is enough to judge when the task is done. Do not
+add a checklist, and do not ask for a plan only to hold one.
+
+For a GitHub issue, summarize the outcome and name the source. Do not copy the
+issue text.
+
+People who missed the filing session read task descriptions. Attribute
 actions and observations to people by name, never by personal host aliases, SSH
 config names, home-directory paths, or IP addresses.
-Carry evidence inline in the body, or cite an uploaded artifact or a PR/task/event
-reference. Never point at a file that only one machine can read. Do not tell the
+Never point at a file that only one machine can read. Do not tell the
 implementer to preserve or rely on state that exists only on the filer's machine.
 For example, replace “verified on `<personal SSH alias>`” with “verified by
 `<operator name>` on their development server”.
+
+### Put technical work in the plan
+
+The execution plan holds what an agent needs to do and check the work. When you
+file a plan with the task, put this detail in it. When you file no plan, the
+planner finds the detail in the checkout. Do not move it into the description.
+
+- **Evidence.** Carry evidence inline in the plan, or cite an uploaded artifact
+  or a PR/task/event reference. Name each source and the base commit.
+- **Technical work.** Give the `file.go:line` anchors, the failure cases, and the
+  fix **shape**. Constrain the approach only where it matters. Put schemas, route
+  lists, constants, and edit steps here too.
+- **Shared ownership.** Name the files each sibling task owns and where migration
+  numbers start.
+- **Standing boundaries.** State the ones that apply: both gates untouched, no
+  priority/assignee/phase fields, events append-only, propose→confirm authority
+  unchanged, drift is a signal never a gate, and conformance suites extend,
+  never shrink. Add the standing boundaries that the target repository's own
+  filing guidance names.
+- **Done criteria.** Write observable, agent-satisfiable criteria ending with the
+  gates the repository's validation documentation names for the touched scope.
+  Where that documentation designates CI as a gate's evidence, the gate is
+  exact-head green CI recorded in the pull request body: run URL, attempt, each
+  job's conclusion, head SHA, and any failed attempts.
+- **Verification notes.** Add them only where they apply.
 
 ## Authority boundary in acceptance criteria
 
@@ -311,15 +349,15 @@ describes the conflict for the operator.
 
 Follow the target repository's own filing and generated-artifact guidance,
 such as its `AGENTS.md` or `CLAUDE.md`. When a change regenerates committed
-build output, state that the regenerated output is expected. Never impose a
-blanket boundary that excludes a directory the change must regenerate; exclude
-unrelated source explicitly instead.
+build output, state in the plan that the regenerated output is expected. Never
+impose a blanket boundary that excludes a directory the change must regenerate;
+exclude unrelated source explicitly in the plan instead.
 
 ## Citations and context
 
 - The confirmed factory document corpus is the authority for new work. Cite
   confirmed REQ-n/AC-n.m, DEC-n, and the governing System Design document name
-  or ID. Name the System Design
+  or ID on the `Links:` line. Name the System Design
   document governing the task's paths. A task implements these documents and
   never revises them, so a body never directs a task to propose or revise a
   document (DEC-102; `req-task-authority-boundary` AC-4.1). When the work needs a

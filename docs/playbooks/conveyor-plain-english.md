@@ -5,7 +5,7 @@ other requirement, design, and reference IDs, cite the Conveyor product's own
 design corpus, not the corpus of the factory you work in. Task work cites the
 working factory's own confirmed corpus, as the delivered contract directs.
 
-This playbook defines "plain language" for Conveyor guidance (DEC-126(1)).
+This playbook defines "plain language" for Conveyor guidance (DEC-291).
 The profile is a small subset of ASD-STE100 Simplified Technical English.
 It adds a word list for people and a glossary of Conveyor names for agents.
 A reader with only this playbook can decide if a sentence meets each rule.
@@ -16,13 +16,14 @@ text that can use every glossary name.
 
 ## Scope
 
-The profile applies to new and changed text of these kinds (DEC-126(2);
-DEC-186(7), (8)):
+The profile applies to new and changed text of these kinds
+(DEC-291(1), (2); DEC-186(7), (8)):
 
 - Timeline text: progress messages, release and checkpoint reasons, verdict
   summaries, decision reasons, and verification summaries.
 - Questions, gate offers, and status lines that a skill sends to an operator,
   in chat or through an out-of-band channel.
+- Task descriptions, which people read before the work starts (DEC-291(2)).
 - The text of embedded skill wrappers and playbooks.
 - The interface text of the Conveyor web dashboard.
 - The messages that the `conveyor` and `conveyord` commands print.
@@ -33,10 +34,7 @@ DEC-186(7), (8)):
   [Documents for the person who confirms them](#documents-for-the-person-who-confirms-them)
   describes (DEC-186(8)).
 
-The profile does not apply to these kinds of text (DEC-126(3)):
-
-- Reference documents.
-- Task bodies.
+The profile does not apply to reference documents (DEC-291(3)).
 
 Apply the profile to new and changed text only. Do not rewrite old text only
 to meet the profile. A later change to old text brings that text under the
@@ -93,9 +91,9 @@ Each rule is a test that a reader can apply to one sentence or one paragraph.
 
 Text that the factory or an agent addresses to a person who manages tasks
 has one reader (DEC-186(1)). Write to that person as "you". The person has not
-read the design documents. This text includes questions, gate offers, status
-lines, timeline text, dashboard text, and command messages. It follows rules 1
-to 11 and four more rules (req-readable-agent-text AC-2.1 to AC-2.3):
+read the design documents. This text includes task descriptions, questions,
+gate offers, status lines, timeline text, dashboard text, and command messages.
+It follows rules 1 to 11 and four more rules (req-readable-agent-text AC-2.1 to AC-2.3):
 
 12. **Word list.** Use the words in the
     [word list for people](#word-list-for-people) freely. Give any other
@@ -243,13 +241,13 @@ decision. Write each one for that person first (DEC-186(8)).
 ## Exemptions
 
 - **Fixed text.** The profile never changes code, identifiers, commands,
-  paths, quoted text, or official names (DEC-126(3)). Keep them exactly as
+  paths, quoted text, or official names (DEC-291(3)). Keep them exactly as
   they are. A fixed statement that Conveyor ships byte for byte is quoted
   text. The citation-scope statement is an example.
 - **Short labels.** A button, a column header, a state badge, or another
   label of one word or a few words follows only rules 8 and 14. A label for a
   person uses the word list for people or a name for people.
-- **Advice only.** A profile finding is advice (DEC-126(4)). A reviewer can
+- **Advice only.** A profile finding is advice (DEC-291(4)). A reviewer can
   note a finding. No gate, CI job, or validator fails on a profile finding
   alone.
 
@@ -440,4 +438,4 @@ This profile takes its rule types from ASD-STE100 Simplified Technical
 English, Issue 7 (https://www.asd-ste100.org). This profile is not an
 official ASD document. ASD owns ASD-STE100 and its dictionary. Conveyor ships
 only its own profile text and glossary. Conveyor does not ship the ASD-STE100
-dictionary word list or a copy of a third-party skill (DEC-126(5)).
+dictionary word list or a copy of a third-party skill (DEC-291(5)).

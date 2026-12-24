@@ -1,6 +1,7 @@
 import { expect, type Locator, type Page, type Route } from '@playwright/test'
 import { test } from './helpers/bounded-detail'
 import { callerIdentity } from './helpers/caller-identity'
+import { waitForSheetSettled } from './helpers/sheet'
 
 const createdAt = '2026-07-18T00:00:00Z'
 
@@ -9,6 +10,9 @@ const createdAt = '2026-07-18T00:00:00Z'
 function descriptionEditor(page: Page) {
   return page.getByRole('dialog', { name: 'New task' }).getByRole('textbox', { name: 'Task description' })
 }
+
+const descriptionHint =
+  'Explain what changes and why in plain words, in under 200 words. Leave technical detail for the plan. Conveyor writes the task title.'
 
 async function mockTaskCreateAPIs(
   page: Page,
@@ -21,16 +25,24 @@ async function mockTaskCreateAPIs(
     // states none yet.
     defaultPlanState?: 'needed' | 'not_required' | null
     createRefusal?: { status: number; message: string }
+    // Holds the answer to the create request until releaseCreate runs.
+    holdCreate?: boolean
     capabilities?: string[]
   } = {},
 ) {
   let submitted = ''
+  // The created task carries the description that the form sent.
+  let createdBody = ''
   let taskListRequests = 0
   let taskListQuery = ''
   let workerRequests = 0
   let releaseTaskList = () => {}
   const taskListGate = new Promise<void>((resolve) => {
     releaseTaskList = resolve
+  })
+  let releaseCreate = () => {}
+  const createGate = new Promise<void>((resolve) => {
+    releaseCreate = resolve
   })
   await page.addInitScript(() => {
     localStorage.setItem('conveyor-workspace', 'demo')
@@ -128,6 +140,8 @@ async function mockTaskCreateAPIs(
     }
     if (url.pathname === '/v1/tasks' && route.request().method() === 'POST') {
       submitted = route.request().postData() ?? ''
+      createdBody = String(submittedTask(submitted).body)
+      if (options.holdCreate) await createGate
       if (options.createRefusal) {
         await route.fulfill({ status: options.createRefusal.status, json: { error: options.createRefusal.message } })
         return
@@ -146,7 +160,7 @@ async function mockTaskCreateAPIs(
           id: 'generated',
           workspace: 'demo',
           title: 'Generated title',
-          body: 'Generate this title from context',
+          body: createdBody,
           repo: 'conveyor',
           state: 'queued',
           created_at: '2026-07-18T00:00:00Z',
@@ -195,6 +209,21 @@ async function mockTaskCreateAPIs(
       })
       return
     }
+    if (url.pathname === '/v1/tasks/generated/next-action') {
+      await route.fulfill({
+        json: {
+          kind: 'queued',
+          label: 'Queued',
+          actor: 'agent',
+          judgment: false,
+          summary: 'The task is waiting for triage.',
+          deadline: null,
+          choices: [],
+          details: {},
+        },
+      })
+      return
+    }
     if (url.pathname === '/v1/tasks/generated/activity') {
       await route.fulfill({
         json: {
@@ -202,7 +231,7 @@ async function mockTaskCreateAPIs(
             id: 'generated',
             workspace: 'demo',
             title: 'Generated title',
-            body: 'Generate this title from context',
+            body: createdBody,
             repo: 'conveyor',
             state: 'queued',
             created_at: '2026-07-18T00:00:00Z',
@@ -226,6 +255,7 @@ async function mockTaskCreateAPIs(
     taskListQuery: () => new URLSearchParams(taskListQuery),
     workerRequests: () => workerRequests,
     releaseTaskList,
+    releaseCreate,
   }
 }
 
@@ -234,7 +264,7 @@ test('new task removes title input and submits description for AI title generati
   await page.goto('/w/demo/new')
 
   await expect(page.getByPlaceholder('What should change?')).toHaveCount(0)
-  await expect(page.getByText('AI generates the task title from this context')).toBeVisible()
+  await expect(page.getByText(descriptionHint, { exact: true })).toBeVisible()
   const create = page.getByRole('button', { name: 'Create task' })
   await expect(create).toBeDisabled()
   await descriptionEditor(page).fill('Generate this title from context')
@@ -249,6 +279,199 @@ test('new task removes title input and submits description for AI title generati
   // DEC-125(2), DEC-125(3): no execution-mode selector, and no hold is sent.
   expect(submitted()).not.toContain('"mode"')
   expect(submitted()).not.toContain('"hold"')
+})
+
+const longDescription = 'Your description has more than 200 words.'
+const longSentence = 'At least one sentence has more than 25 words.'
+const technicalDetail = 'This looks like technical detail, such as a file path or a route list. Leave it for the plan.'
+const allAdvice = [longDescription, longSentence, technicalDetail]
+
+const words = (count: number) => Array(count).fill('word').join(' ')
+// 201 words in one sentence that also names a source line.
+const combinedDescription = `${words(199)} Edit src/app.ts:42`
+
+const adviceNote = (page: Page) => page.getByRole('note', { name: 'Task description advice' })
+
+// Each description with exactly the advice lines it must show, in order.
+const eightSentences = Array(8)
+  .fill(`${words(25)}.`)
+  .join(' ')
+const sourceEndings = 'go ts tsx js jsx py sql yaml yml json md css html sh'.split(' ')
+const adviceCases: Array<[description: string, lines: string[]]> = [
+  // Words: 200 pass and 201 do not, wherever they stand.
+  [eightSentences, []],
+  [`${eightSentences} word`, [longDescription]],
+  [`${eightSentences} 123 !!!`, []],
+  [`${eightSentences} 猫`, [longDescription]],
+  [`\`\`\`\n${words(201)}\n\`\`\``, [longDescription]],
+  [`| Name | Value |\n| --- | --- |\n| ${words(199)} | 1 |`, [longDescription]],
+  [`Links: ${words(200)}`, [longDescription]],
+  // Sentences: 25 words pass and 26 do not.
+  [words(25), []],
+  [words(26), [longSentence]],
+  [`${words(13)}\n${words(13)}`, [longSentence]],
+  [`${words(13)} 1.2.3 ${words(13)}`, [longSentence]],
+  [`${words(13)}. ${words(13)}? ${words(13)}! ${words(13)}`, []],
+  [`${words(13)}\n\n${words(13)}`, []],
+  [`${words(13)}\n# ${words(13)}\n${words(13)}`, []],
+  [`${words(13)}\n===\n${words(13)}`, []],
+  [`${words(13)}\n- ${words(13)}\n- ${words(13)}\n1. ${words(13)}`, []],
+  [`${words(13)}\n***\n${words(13)}`, []],
+  [`${words(13)}\n=\n${words(13)}`, [longSentence]],
+  [`${words(13)}\n-\n${words(13)}`, []],
+  [`\`\`\`\n${words(26)}\n\`\`\``, []],
+  [`| ${words(26)} | Value |\n| --- | --- |\n| ${words(26)} | 1 |`, []],
+  [`| Name | Value |\n| --- |\n${words(26)}`, [longSentence]],
+  [`Name | Value\n--- | ---\n- ${words(26)}`, [longSentence]],
+  [`Links: ${words(26)}`, []],
+  // Unusual white space, read as the server reads it.
+  [`~~~\n~~~\u00a0\n${words(26)}\n~~~`, []],
+  [`\`\`\`\u2028x\n${words(26)}\n\`\`\``, []],
+  [`${words(13)}\n\u0085\n${words(13)}`, []],
+  [`${words(13)}\n\ufeff\n${words(13)}`, [longSentence]],
+  [`\u0085Links: ${words(26)}`, []],
+  [`Name | Value\n---\u0085| ---\n${words(26)}`, []],
+  // Technical detail.
+  ['src/app.ts:42', [technicalDetail]],
+  ['AGENTS.md:78', [technicalDetail]],
+  ['app.go#L7', [technicalDetail]],
+  ['Edit app.ts', [technicalDetail]],
+  ['Update saveTask()', [technicalDetail]],
+  ['GET /tasks\nPOST /tasks', [technicalDetail]],
+  ['rpc Read()\nrpc Write()', [technicalDetail]],
+  ['CREATE TABLE tasks', [technicalDetail]],
+  ['Column | Type\n--- | ---', [technicalDetail]],
+  ['MAX_SIZE = 8', [technicalDetail]],
+  ['threshold: 5', [technicalDetail]],
+  ['src/app.ts', [technicalDetail]],
+  ['docs/tasks.md', [technicalDetail]],
+  ['src/(app)/page.tsx', [technicalDetail]],
+  ['See https://demo.test/blob/app.go#L7', [technicalDetail]],
+  ['- [ ] Agent: run tests\n- [x] Tell the team', [technicalDetail]],
+  ['```\nsrc/app.ts\n```', [technicalDetail]],
+  ['Links: DEC-292\nsrc/app.ts:42', [technicalDetail]],
+  ...sourceEndings.flatMap(
+    (ending): Array<[string, string[]]> => [
+      [`See app.${ending}:7`, [technicalDetail]],
+      [`See src/app.${ending} first`, [technicalDetail]],
+      [`See app.${ending} first`, []],
+    ],
+  ),
+  // Ordinary text that only looks technical.
+  ['Version 1.2.3', []],
+  ['Meet at 10:30.', []],
+  ['https://demo.test:8080', []],
+  ['https://demo.sh:8080', []],
+  ['https://demo.test/src/app.ts', []],
+  // A pasted no-break space is text to the server's patterns, and so here.
+  ['Update\u00a0saveTask()', []],
+  ['Use GET /tasks here.', []],
+  ['GET /tasks', []],
+  ['rpc Read()', []],
+  ['The table shows names.', []],
+  ['Name | Value\n--- | ---', []],
+  ['Use `Conveyor`.', []],
+  ['- [ ] Tell the team', []],
+  ['- Tell the team\n- Thank the team', []],
+  ['Links: req-short-documents REQ-6 AC-2.5 DEC-292', []],
+  ['Links: req-short-documents DEC-292 src/app.ts:42', []],
+  // All three lines, in their one order.
+  [combinedDescription, allAdvice],
+]
+
+test('description advice never blocks task creation', async ({ page }) => {
+  const { submitted, releaseCreate } = await mockTaskCreateAPIs(page, { holdCreate: true })
+  await page.goto('/w/demo/new')
+  const sheet = page.getByRole('dialog', { name: 'New task' })
+  const editor = descriptionEditor(page)
+  const hint = sheet.getByText(descriptionHint, { exact: true })
+  const note = adviceNote(page)
+  const lines = note.locator('p')
+  const create = sheet.getByRole('button', { name: 'Create task' })
+  await expect(hint).toBeVisible()
+  await expect(note).toHaveCount(0)
+  await expect(create).toBeDisabled()
+
+  // The region is there before its first note. The log counts each change a
+  // screen reader would hear.
+  const region = sheet.locator('[aria-live="polite"][aria-atomic="true"]')
+  await expect(region).toHaveCount(1)
+  await region.evaluate((element) => {
+    const heard: MutationRecord[] = []
+    const observer = new MutationObserver((records) => heard.push(...records))
+    observer.observe(element, { attributes: true, characterData: true, childList: true, subtree: true })
+    Object.assign(window, { adviceHeard: () => heard.push(...observer.takeRecords()) })
+  })
+  const heard = () => page.evaluate(() => (window as unknown as { adviceHeard: () => number }).adviceHeard())
+  await editor.fill(combinedDescription)
+  await expect(region.getByRole('note').locator('p')).toHaveText(allAdvice)
+  const afterFirstNote = await heard()
+  expect(afterFirstNote).toBeGreaterThan(0)
+
+  // A keystroke that keeps the same lines says nothing again and leaves the
+  // person in the editor.
+  await editor.press('ControlOrMeta+Home')
+  await page.keyboard.type('a')
+  await expect(editor).toHaveValue(`a${combinedDescription}`)
+  await twoFrames(page)
+  await expect(lines).toHaveText(allAdvice)
+  expect(await heard()).toBe(afterFirstNote)
+  await expect(editor).toBeFocused()
+
+  // The quiet style of a pending document's size note, between the editor and
+  // the hint, inside the sheet at phone width.
+  await expect(note).toHaveClass(/(^| )text-muted( |$)/)
+  await page.setViewportSize({ width: 375, height: 1000 })
+  await waitForSheetSettled(sheet)
+  const [editorBox, noteBox, hintBox] = await Promise.all([editor, note, hint].map((part) => part.boundingBox()))
+  expect(noteBox!.y).toBeGreaterThanOrEqual(editorBox!.y + editorBox!.height)
+  expect(hintBox!.y).toBeGreaterThanOrEqual(noteBox!.y + noteBox!.height)
+  for (const part of [note, sheet])
+    expect(await part.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true)
+  await create.scrollIntoViewIfNeeded()
+  await expect(create).toBeInViewport()
+  await page.setViewportSize({ width: 1280, height: 720 })
+
+  // Each case starts from the opposite state, so its result is a change that
+  // this description made.
+  for (const [description, expected] of adviceCases) {
+    const name = JSON.stringify(description.replace(/word(?: word)+/g, (run) => `(${run.split(' ').length} words)`))
+    await editor.fill(expected.length ? 'Explain the change.' : combinedDescription)
+    await expect(lines, `before ${name}`).toHaveText(expected.length ? [] : allAdvice)
+    await editor.fill(description)
+    await expect(editor).toHaveValue(description)
+    await expect(hint).toBeVisible()
+    await expect(lines, name).toHaveText(expected)
+    await expect(note, name).toHaveCount(expected.length ? 1 : 0)
+    await expect(create, name).toBeEnabled()
+  }
+
+  // A closed draft takes its advice with it.
+  await expect(lines).toHaveText(allAdvice)
+  await sheet.getByRole('button', { name: 'Close' }).click()
+  await expect(sheet).toHaveCount(0)
+  await page.getByRole('link', { name: 'New task' }).click()
+  await expect(editor).toHaveValue('')
+  await expect(hint).toBeVisible()
+  await expect(note).toHaveCount(0)
+  await expect(create).toBeDisabled()
+
+  // The advice stays while the request runs, and the request carries the whole
+  // description and nothing about the advice.
+  await editor.fill(combinedDescription)
+  await expect(lines).toHaveText(allAdvice)
+  await create.click()
+  await expect.poll(submitted).not.toBe('')
+  await expect(sheet.getByRole('button', { name: 'Creating…' })).toBeDisabled()
+  await expect(lines).toHaveText(allAdvice)
+  expect(submittedTask(submitted())).toEqual({ body: combinedDescription, repo: 'conveyor', source: 'dashboard' })
+  releaseCreate()
+
+  // The task's own page shows the description without the advice.
+  await expect(page).toHaveURL(/\/tasks\/generated$/)
+  await expect(page.getByRole('heading', { name: 'Generated title' })).toBeVisible()
+  await expect(page.getByText(/word Edit src\/app\.ts:42/)).toBeVisible()
+  await expect(note).toHaveCount(0)
 })
 
 type Point = { x: number; y: number }
@@ -629,8 +852,9 @@ test('a refused plan shows the server message', async ({ page }) => {
   await expect(page).not.toHaveURL(/\/tasks\//)
 })
 
-// Screenshots of the new-task form for the pull request: the Plan field's
-// example and the refusal of a plan without What changes. Set
+// Screenshots of the new-task form for the pull request: the empty form, the
+// description advice, the Plan field's example, and the refusal of a plan
+// without What changes. Set
 // CONVEYOR_VISUAL_CHECK_DIR to a directory outside the checkout to write them.
 // They are never committed.
 const visualCheckDir = process.env.CONVEYOR_VISUAL_CHECK_DIR
@@ -641,6 +865,16 @@ test('the new-task form shows the What changes example and refusal at 375 px and
     await page.setViewportSize({ width, height: 1000 })
     await page.goto('/w/demo/new')
     const sheet = page.getByRole('dialog', { name: 'New task' })
+    await expect(sheet.getByText(descriptionHint, { exact: true })).toBeVisible()
+    await expect(adviceNote(page)).toHaveCount(0)
+    await waitForSheetSettled(sheet)
+    await page.screenshot({ path: `${visualCheckDir}/task-create-empty-${width}.png` })
+    await descriptionEditor(page).fill(combinedDescription)
+    await expect(adviceNote(page).locator('p')).toHaveText(allAdvice)
+    await adviceNote(page).scrollIntoViewIfNeeded()
+    await page.screenshot({ path: `${visualCheckDir}/task-create-advice-${width}.png` })
+    await descriptionEditor(page).fill('')
+    await expect(adviceNote(page)).toHaveCount(0)
     await expect(sheet.getByRole('textbox', { name: 'Plan' })).toHaveAttribute('placeholder', /^## What changes/)
     await sheet.getByRole('textbox', { name: 'Plan' }).scrollIntoViewIfNeeded()
     await page.screenshot({ path: `${visualCheckDir}/task-create-plan-${width}.png` })

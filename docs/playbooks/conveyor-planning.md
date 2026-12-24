@@ -480,7 +480,8 @@ The example shows the form of a statement, not a product rule.
 - Do not put `DEC-n`, `REQ-n`, or `AC-n.m` identifiers in source code
   comments. Write plain-English "why" rules only. Structured test-case links
   such as `// case: <ID>` stay allowed. Confirmed `DEC-n`, `REQ-n`/`AC-n.m`,
-  and governing System Design document IDs stay citable in task bodies.
+  and governing System Design document IDs stay citable in task bodies, on the
+  `Links:` line.
 
 ## Product overviews (informative)
 
@@ -535,6 +536,23 @@ corpus" section of ref-260823-f4729f, current version (informative).
   worth keeping should be distilled into the documents themselves or a
   DEC — that is the promotion doctrine established by DEC-9.
 
-Write task items in the house style of `conveyor-task-filing.md` in this
-directory; a draft's task items reach the factory only through the `tasks`
-layer of `conveyor plan push`.
+## Task descriptions
+
+Write each task item for people, not for agents (`req-short-documents` REQ-6;
+DEC-292). `conveyor-task-filing.md` holds the full rule.
+
+- State what changes, why it matters, and what stays the same, in plain words.
+- Use at most 200 words, and at most 25 words in a sentence. These limits are
+  ceilings, not targets.
+- Put IDs on one optional `Links:` line, each after its meaning. Leave the line
+  out only when there is nothing to cite.
+- Put evidence, file paths, line anchors, schemas, route lists, edit steps, and
+  done checklists in the plan file, `tasks/<name>.plan.md`. When the item has no
+  plan file, the planner finds that detail.
+- When a task needs no plan, describe the observable result and what must stay
+  the same.
+- Read each warning about length or implementation detail as advice. A warning
+  refuses no task.
+
+A draft's task items reach the factory only through the `tasks` layer of
+`conveyor plan push`.
