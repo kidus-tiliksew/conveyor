@@ -190,8 +190,8 @@ func (c linkClaimCase) refuseStale(t *testing.T) {
 }
 
 // redeem proves that a link works through the same reads and leaves the claim
-// at none.
-func (c linkClaimCase) redeem(t *testing.T, email string, link core.IssuedSignInLink, id string) {
+// at none. It returns the opened session.
+func (c linkClaimCase) redeem(t *testing.T, email string, link core.IssuedSignInLink, id string) core.DashboardSession {
 	t.Helper()
 	before := c.state(t, email)
 	session, user, err := c.s.RedeemSignInLink(c.ctx, link.Value)
@@ -225,6 +225,21 @@ func (c linkClaimCase) redeem(t *testing.T, email string, link core.IssuedSignIn
 		t.Fatalf("redeemed link %s recorded workspace events %v", id, got)
 	}
 	c.requireHolder(t, email, signInLinkClaimNone)
+	return session
+}
+
+// revokeAfter proves that a revocation that comes after the redemption finds no
+// invitation, changes nothing, and leaves the session open.
+func (c linkClaimCase) revokeAfter(t *testing.T, session core.DashboardSession) {
+	t.Helper()
+	before := c.state(t, c.email)
+	if err := c.s.RevokeWorkspaceInvitation(c.ctx, c.email, linkClaimWorkspace); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("revocation after the redemption error=%v, want not found for the consumed invitation", err)
+	}
+	requireSameLinkClaimState(t, "the revocation after the redemption", before, c.state(t, c.email))
+	if auth, err := c.s.VerifyDashboardSession(c.ctx, session.Value); err != nil || auth.OwnerUserID != session.UserID || session.UserID == "" {
+		t.Fatalf("session after the late revocation owner=%q want %q err=%v", auth.OwnerUserID, session.UserID, err)
+	}
 }
 
 func (c linkClaimCase) redeemFresh(t *testing.T) {
@@ -265,7 +280,8 @@ func TestSingleStoreSignInLinkClaimIntegration(t *testing.T) {
 
 	t.Run("Redeem", func(t *testing.T) {
 		c := newLinkClaimCase(t)
-		c.redeem(t, c.email, c.link, c.row.ID)
+		session := c.redeem(t, c.email, c.link, c.row.ID)
+		c.revokeAfter(t, session)
 		c.refuseStale(t)
 		c.redeemFresh(t)
 	})
