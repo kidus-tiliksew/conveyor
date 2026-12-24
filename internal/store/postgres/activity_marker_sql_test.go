@@ -77,7 +77,7 @@ func TestMarkerFoldQueryShape(t *testing.T) {
 	query, args := markerFoldQuery(in)
 	flat := check("narrow", query, args)
 	noPayloadTest("narrow", flat)
-	for _, kind := range append(append([]string{"pipeline.bounced", "work_order.released", "review.completed", "review.accepted", "task.setup.changed"}, store.MarkerReviewRoundKinds...), store.MarkerForgePageKinds()...) {
+	for _, kind := range append(append([]string{"pipeline.bounced", "work_order.released", "review.completed", "review.accepted", "task.setup.changed", "verification.delivery_planned", "verification.delivery_failed", "verification.delivery_retry", "verification.delivery_published"}, store.MarkerReviewRoundKinds...), store.MarkerForgePageKinds()...) {
 		if !strings.Contains(flat, "'"+kind+"'") {
 			t.Errorf("narrow statement does not select %s", kind)
 		}
