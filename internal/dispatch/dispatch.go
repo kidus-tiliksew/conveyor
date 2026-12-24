@@ -1351,8 +1351,11 @@ func omitLimitedTriageImages(input inprocess.Input) inprocess.Input {
 		// stay in the artifact list above, and the untrusted label that follows
 		// the replaced text stays too.
 		supplied := fmt.Sprintf("Context artifact supplied as %s input: %s", attachment.Kind, artifactIdentity(attachment.Name, attachment.ContentType, len(attachment.Content), attachment.ID))
+		note := fmt.Sprintf("Image %s omitted: %s", attachment.ID, limit.Brief())
 		if index := strings.LastIndex(input.Prompt, supplied); index >= 0 {
-			input.Prompt = input.Prompt[:index] + fmt.Sprintf("Image %s omitted: %s", attachment.ID, limit.Brief()) + input.Prompt[index+len(supplied):]
+			input.Prompt = input.Prompt[:index] + note + input.Prompt[index+len(supplied):]
+		} else {
+			input.Prompt += "\n" + note + ".\n"
 		}
 		markContextDeliveryOmitted(&input.ContextFreshness, attachment.ID)
 	}

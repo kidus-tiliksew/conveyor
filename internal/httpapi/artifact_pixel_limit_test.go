@@ -44,13 +44,14 @@ func TestPixelClaimUpload(t *testing.T) {
 		return w
 	}
 	valid := testimage.PNG("pixel claim upload")
-	if w := upload("valid.png", valid); w.Code != http.StatusCreated {
+	// The bytes set the type, whatever the file name says.
+	if w := upload("valid.txt", valid); w.Code != http.StatusCreated {
 		t.Fatalf("valid image: %d %s", w.Code, w.Body)
 	}
-	if _, stored, err := st.GetArtifact(ctx, contentHash(valid)); err != nil || !bytes.Equal(stored, valid) {
-		t.Fatalf("the valid image changed: %d bytes, %v", len(stored), err)
+	if artifact, stored, err := st.GetArtifact(ctx, contentHash(valid)); err != nil || artifact.ContentType != "image/png" || !bytes.Equal(stored, valid) {
+		t.Fatalf("the valid image changed: %q with %d bytes, %v", artifact.ContentType, len(stored), err)
 	}
-	if w := upload("photo.txt", pixelClaimPNG()); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), pixelClaimReason) {
+	if w := upload("claim.txt", pixelClaimPNG()); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), pixelClaimReason) {
 		t.Fatalf("image over the limit: %d %s", w.Code, w.Body)
 	}
 	requirePixelClaimAbsent(t, st, ctx, pixelClaimPNG())
@@ -62,35 +63,38 @@ func TestPixelClaimTask(t *testing.T) {
 	s.BearerToken, s.Workspace, s.Repos = "token", "demo", []string{"api"}
 	s.GenerateTaskTitle = func(context.Context, core.Task) (string, error) { return "Attachment task", nil }
 	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
-	create := func(files map[string][]byte) *httptest.ResponseRecorder {
+	create := func(key string, files map[string][]byte) *httptest.ResponseRecorder {
 		w := httptest.NewRecorder()
-		s.Handler().ServeHTTP(w, attachmentTaskRequest(t, "pixel-claim", files))
+		s.Handler().ServeHTTP(w, attachmentTaskRequest(t, key, files))
 		return w
 	}
+	requireStored := func(when string, tasks, files int) {
+		t.Helper()
+		gotTasks, err := st.ListTasks(ctx)
+		requireOKHTTP(t, err)
+		gotFiles, err := st.ListArtifacts(ctx)
+		requireOKHTTP(t, err)
+		if len(gotTasks) != tasks || len(gotFiles) != files {
+			t.Fatalf("%s: %d tasks and %d files, want %d and %d", when, len(gotTasks), len(gotFiles), tasks, files)
+		}
+	}
+	if w := create("pixel-first", map[string][]byte{"note.txt": []byte("note"), "first.png": testimage.PNG("pixel claim first")}); w.Code != http.StatusCreated {
+		t.Fatalf("valid request: %d %s", w.Code, w.Body)
+	}
+	requireStored("after the valid request", 1, 2)
+
 	files := map[string][]byte{"brief.txt": []byte("brief"), "design.png": pixelClaimPNG()}
-	if w := create(files); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "attachment design.png: ") || !strings.Contains(w.Body.String(), pixelClaimReason) {
+	if w := create("pixel-second", files); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "attachment design.png: ") || !strings.Contains(w.Body.String(), pixelClaimReason) {
 		t.Fatalf("image over the limit: %d %s", w.Code, w.Body)
 	}
-	tasks, err := st.ListTasks(ctx)
-	requireOKHTTP(t, err)
-	artifacts, err := st.ListArtifacts(ctx)
-	requireOKHTTP(t, err)
-	if len(tasks) != 0 || len(artifacts) != 0 {
-		t.Fatalf("the refused request left %d tasks and %d files", len(tasks), len(artifacts))
-	}
+	requireStored("after the refused request", 1, 2)
 	requirePixelClaimAbsent(t, st, ctx, pixelClaimPNG())
 
 	files["design.png"] = testimage.PNG("pixel claim task")
-	if w := create(files); w.Code != http.StatusCreated {
+	if w := create("pixel-second", files); w.Code != http.StatusCreated {
 		t.Fatalf("corrected request: %d %s", w.Code, w.Body)
 	}
-	tasks, err = st.ListTasks(ctx)
-	requireOKHTTP(t, err)
-	artifacts, err = st.ListArtifacts(ctx)
-	requireOKHTTP(t, err)
-	if len(tasks) != 1 || len(artifacts) != 2 {
-		t.Fatalf("the corrected request stored %d tasks and %d files, want 1 and 2", len(tasks), len(artifacts))
-	}
+	requireStored("after the corrected request", 2, 4)
 }
 
 func TestPixelClaimAgent(t *testing.T) {

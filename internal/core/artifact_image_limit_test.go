@@ -3,6 +3,7 @@ package core
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -145,13 +146,16 @@ func TestPixelClaimProduct(t *testing.T) {
 func TestPixelClaimPNG(t *testing.T) {
 	palette := testimage.PNGChunk("PLTE", []byte{0, 0, 0, 255, 255, 255})
 	pixels := testimage.PNGChunk("IDAT", nil)
-	for _, interlace := range []byte{0, 1} {
+	// The interlaced form comes first: its passes cost as much again as the
+	// picture.
+	for _, interlace := range []byte{1, 0} {
 		for _, colorType := range []byte{0, 2, 6} {
-			requirePixelClaimAdmitted(t, "16-bit at its limit", testimage.PNGClaim(3200, 4000, 16, colorType, interlace))
-			requirePixelClaimRefused(t, "16-bit over its limit", testimage.PNGClaim(3201, 4000, 16, colorType, interlace), ArtifactDeepPNGPixels, "3201 x 4000 pixels", "16-bit PNG", "12,800,000 pixels")
-			requirePixelClaimAdmitted(t, "8-bit at the 16-bit limit", testimage.PNGClaim(3200, 4000, 8, colorType, interlace))
-			requirePixelClaimAdmitted(t, "8-bit over the 16-bit limit", testimage.PNGClaim(3201, 4000, 8, colorType, interlace))
-			requirePixelClaimRefused(t, "8-bit over its limit", testimage.PNGClaim(6401, 4000, 8, colorType, interlace), ArtifactImagePixels, "25,600,000 pixels")
+			kind := fmt.Sprintf("interlace %d, color type %d, ", interlace, colorType)
+			requirePixelClaimAdmitted(t, kind+"16-bit at its limit", testimage.PNGClaim(3200, 4000, 16, colorType, interlace))
+			requirePixelClaimRefused(t, kind+"16-bit over its limit", testimage.PNGClaim(3201, 4000, 16, colorType, interlace), ArtifactDeepPNGPixels, "3201 x 4000 pixels", "16-bit PNG", "12,800,000 pixels")
+			requirePixelClaimAdmitted(t, kind+"8-bit at the 16-bit limit", testimage.PNGClaim(3200, 4000, 8, colorType, interlace))
+			requirePixelClaimAdmitted(t, kind+"8-bit over the 16-bit limit", testimage.PNGClaim(3201, 4000, 8, colorType, interlace))
+			requirePixelClaimRefused(t, kind+"8-bit over its limit", testimage.PNGClaim(6401, 4000, 8, colorType, interlace), ArtifactImagePixels, "25,600,000 pixels")
 		}
 		requirePixelClaimAdmitted(t, "palette at the limit", bytes.Join([][]byte{testimage.PNGClaim(6400, 4000, 8, 3, interlace), palette, pixels}, nil))
 		requirePixelClaimRefused(t, "palette over the limit", bytes.Join([][]byte{testimage.PNGClaim(6401, 4000, 8, 3, interlace), palette, pixels}, nil), ArtifactImagePixels, "6401 x 4000 pixels")
@@ -175,9 +179,10 @@ func TestPixelClaimPNG(t *testing.T) {
 
 func TestPixelClaimJPEG(t *testing.T) {
 	for _, components := range []int{1, 3, 4} {
-		for _, progressive := range []bool{false, true} {
-			requirePixelClaimAdmitted(t, "at the limit", testimage.JPEGClaim(6400, 4000, components, progressive))
-			requirePixelClaimRefused(t, "over the limit", testimage.JPEGClaim(6401, 4000, components, progressive), ArtifactImagePixels, "6401 x 4000 pixels", "25,600,000 pixels")
+		for _, progressive := range []bool{true, false} {
+			kind := fmt.Sprintf("%d components, progressive %t, ", components, progressive)
+			requirePixelClaimAdmitted(t, kind+"at the limit", testimage.JPEGClaim(6400, 4000, components, progressive))
+			requirePixelClaimRefused(t, kind+"over the limit", testimage.JPEGClaim(6401, 4000, components, progressive), ArtifactImagePixels, "6401 x 4000 pixels", "25,600,000 pixels")
 		}
 	}
 	requirePixelClaimCorrupt(t, "no frame header", testimage.JPEGClaim(6401, 4000, 1, false)[:20], 0)
@@ -268,7 +273,9 @@ func TestPixelClaimWebPFrame(t *testing.T) {
 		"a lossless frame after odd padding": testimage.WebPFile(tiny, odd, lossless(6401, 4000)),
 		"a large canvas and a tiny frame":    testimage.WebPFile(testimage.WebPCanvas(6401, 4000, false), testimage.WebPLossy(1, 1)),
 	} {
-		requirePixelClaimRefused(t, name, content, ArtifactImagePixels, "6401 x 4000 pixels", "25,600,000 pixels")
+		t.Run(name, func(t *testing.T) {
+			requirePixelClaimRefused(t, name, content, ArtifactImagePixels, "6401 x 4000 pixels", "25,600,000 pixels")
+		})
 	}
 	lossy := testimage.WebPFile(testimage.WebPLossy(1, 1))
 	delta := testimage.WebPLossy(1, 1)
@@ -415,8 +422,8 @@ func TestPixelClaimWebPMutations(t *testing.T) {
 
 	cases, accepted, widths, refused := 0, 0, 0, 0
 	for _, s := range streams {
-		if _, ok := requirePixelClaimParity(t, s.name, testimage.WebPLossless(s.bits)); !ok {
-			t.Fatalf("%s: the decoder refuses the unchanged stream", s.name)
+		if _, err := webp.Decode(bytes.NewReader(testimage.WebPLossless(s.bits))); err != nil {
+			t.Fatalf("%s: the decoder refuses the unchanged stream: %v", s.name, err)
 		}
 		changes := append([]int{}, s.metadata...)
 		for bit := 8; bit < 16; bit++ {
@@ -430,7 +437,7 @@ func TestPixelClaimWebPMutations(t *testing.T) {
 			mutant := &testimage.WebPBits{Data: bytes.Clone(s.bits.Data)}
 			mutant.Data[bit/8] ^= 1 << (bit % 8)
 			cases++
-			width, ok := requirePixelClaimParity(t, s.name, testimage.WebPLossless(mutant))
+			width, ok := requirePixelClaimParity(t, fmt.Sprintf("%s with bit %d changed", s.name, bit), testimage.WebPLossless(mutant))
 			switch {
 			case !ok:
 				refused++
