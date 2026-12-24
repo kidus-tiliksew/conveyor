@@ -257,8 +257,13 @@ func (d *Dispatcher) recordUnansweredRead(ctx context.Context, task core.Task, h
 }
 
 // checkReadFailure is the fixed text an event names a failed read by. The
-// category carries the rest, so no response text reaches a surface.
+// category carries the rest, so no response text reaches a surface. Missing App
+// access names the repository, because its repair differs from the permission
+// that a GitHub refusal of the read itself asks for.
 func checkReadFailure(err error) string {
+	if text, ok := core.AppRepositoryAccessText(err); ok {
+		return text
+	}
 	switch category := github.ErrorCategory(err); category {
 	case github.ForgePermission:
 		return "GitHub refused the check-status read for lack of permission."

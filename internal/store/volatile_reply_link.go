@@ -104,6 +104,25 @@ func (m *memory) ActiveReplyLink(ctx context.Context, crateID string) (*ReplyLin
 func (m *memory) ReplyLinkByDigest(_ context.Context, digest []byte) (ReplyLinkRecord, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	return m.replyLinkByDigestLocked(digest)
+}
+
+// ReplyLinkByDigest implements ReplyLinkStore over the workspaces of the full
+// test backend: a link of an archived workspace reads as an unknown one.
+func (m *volatileMemory) ReplyLinkByDigest(_ context.Context, digest []byte) (ReplyLinkRecord, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	record, err := m.replyLinkByDigestLocked(digest)
+	if err != nil {
+		return ReplyLinkRecord{}, err
+	}
+	if m.archivedLocked(record.Workspace) {
+		return ReplyLinkRecord{}, ErrNotFound
+	}
+	return record, nil
+}
+
+func (m *memory) replyLinkByDigestLocked(digest []byte) (ReplyLinkRecord, error) {
 	if len(digest) != ReplyLinkDigestSize {
 		return ReplyLinkRecord{}, ErrNotFound
 	}

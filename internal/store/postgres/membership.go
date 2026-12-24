@@ -13,8 +13,9 @@ import (
 )
 
 // AuthorizeDeployment derives deployment authority from the active account's
-// current operator bindings. Persisted credential scope is only a protocol
-// boundary and never sufficient authority on its own.
+// current operator bindings in workspaces that are not archived. Persisted
+// credential scope is only a protocol boundary and never sufficient authority
+// on its own.
 func (s *Store) AuthorizeDeployment(ctx context.Context, userID string, capability core.Capability) (bool, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "AuthorizeDeployment")
 	// Deployment-scoped calls are restricted to live workspace operators, but
@@ -28,7 +29,7 @@ func (s *Store) AuthorizeDeployment(ctx context.Context, userID string, capabili
 	err := s.boundary.QueryRow(ctx, `SELECT EXISTS (
 		SELECT 1
 		FROM users u
-		JOIN workspace_role_bindings b ON b.user_id=u.id
+		JOIN workspace_role_bindings b ON b.user_id=u.id`+liveWorkspaceJoin+`
 		WHERE u.id=$1 AND u.status='active' AND b.role='operator'
 	)`, userID).Scan(&allowed)
 	return allowed, err
@@ -70,7 +71,7 @@ func (s *Store) AuthorizeWorkspaceUsers(ctx context.Context, userIDs []string, w
 	if len(userIDs) == 0 {
 		return out, nil
 	}
-	rows, err := s.boundary.Query(ctx, `SELECT user_id,role FROM workspace_role_bindings WHERE workspace_id=$1 AND user_id=ANY($2::text[])`, workspaceID, userIDs)
+	rows, err := s.boundary.Query(ctx, `SELECT b.user_id,b.role FROM workspace_role_bindings b`+liveWorkspaceJoin+`WHERE b.workspace_id=$1 AND b.user_id=ANY($2::text[])`, workspaceID, userIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -127,7 +128,7 @@ func (s *Store) AuthorizeWorkspaceCapabilities(ctx context.Context, userID, work
 func (s *Store) workspaceRole(ctx context.Context, userID, workspaceID string) (core.WorkspaceRole, bool, error) {
 	return store.MemoizeWorkspaceRole(ctx, userID, workspaceID, func() (core.WorkspaceRole, bool, error) {
 		var role core.WorkspaceRole
-		err := s.boundary.QueryRow(ctx, `SELECT role FROM workspace_role_bindings WHERE workspace_id=$1 AND user_id=$2`, workspaceID, userID).Scan(&role)
+		err := s.boundary.QueryRow(ctx, `SELECT b.role FROM workspace_role_bindings b`+liveWorkspaceJoin+`WHERE b.workspace_id=$1 AND b.user_id=$2`, workspaceID, userID).Scan(&role)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return "", false, nil
 		}
@@ -142,7 +143,7 @@ func (s *Store) ListWorkspacesForUser(ctx context.Context, userID string) ([]cor
 	ctx = dbmetrics.WithReadLabel(ctx, "ListWorkspacesForUser")
 	rows, err := s.boundary.Query(ctx, `SELECT w.id,w.name,w.config_version,w.created_at
 		FROM workspaces w JOIN workspace_role_bindings b ON b.workspace_id=w.id
-		WHERE b.user_id=$1 ORDER BY lower(w.name),w.id`, userID)
+		WHERE b.user_id=$1 AND NOT w.archived ORDER BY lower(w.name),w.id`, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -224,6 +225,14 @@ func (s *Store) GrantWorkspaceRole(ctx context.Context, email, workspaceID strin
 		if err := lockIdentityEmail(ctx, tx, email); err != nil {
 			return err
 		}
+		// Serialize role transitions with revocation and archive so two
+		// concurrent changes cannot each demote the last operator, race
+		// assignment cleanup, or change a role in an archived workspace. The
+		// lock comes before the invitation branch, because an invitation to an
+		// archived workspace would also change who can restore it.
+		if err := lockLiveWorkspace(ctx, tx, workspaceID); err != nil {
+			return err
+		}
 		var userID string
 		lookupErr := tx.QueryRow(ctx, `SELECT id FROM users WHERE email=$1 AND status='active'`, email).Scan(&userID)
 		if errors.Is(lookupErr, pgx.ErrNoRows) {
@@ -235,15 +244,6 @@ func (s *Store) GrantWorkspaceRole(ctx context.Context, email, workspaceID strin
 		} else if lookupErr != nil {
 			return lookupErr
 		} else {
-			// Serialize role transitions with revocation so two concurrent changes
-			// cannot each demote the last operator or race assignment cleanup.
-			var lockedWorkspace string
-			if err := tx.QueryRow(ctx, `SELECT id FROM workspaces WHERE id=$1 FOR UPDATE`, workspaceID).Scan(&lockedWorkspace); err != nil {
-				if errors.Is(err, pgx.ErrNoRows) {
-					return fmt.Errorf("%w: workspace membership", store.ErrNotFound)
-				}
-				return err
-			}
 			var previousRole core.WorkspaceRole
 			roleErr := tx.QueryRow(ctx, `SELECT role FROM workspace_role_bindings WHERE workspace_id=$1 AND user_id=$2`, workspaceID, userID).Scan(&previousRole)
 			if roleErr != nil && !errors.Is(roleErr, pgx.ErrNoRows) {
@@ -326,11 +326,8 @@ func (s *Store) RevokeWorkspaceRole(ctx context.Context, userID, workspaceID str
 	return s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
 		// Serialize membership revocations per workspace so concurrent operator
 		// removals cannot each observe another operator and leave none behind.
-		var lockedWorkspace string
-		if err := tx.QueryRow(ctx, `SELECT id FROM workspaces WHERE id=$1 FOR UPDATE`, workspaceID).Scan(&lockedWorkspace); err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				return fmt.Errorf("%w: workspace membership", store.ErrNotFound)
-			}
+		// An archived workspace refuses the removal as a missing one does.
+		if err := lockLiveWorkspace(ctx, tx, workspaceID); err != nil {
 			return err
 		}
 		var role core.WorkspaceRole

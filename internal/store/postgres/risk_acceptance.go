@@ -30,7 +30,7 @@ func riskAcceptanceHoldTx(ctx context.Context, tx pgx.Tx, q *db.Queries, task co
 		},
 		OperateGates: func(userID string) (bool, error) {
 			var role core.WorkspaceRole
-			err := tx.QueryRow(ctx, `SELECT role FROM workspace_role_bindings WHERE workspace_id=$1 AND user_id=$2`, workspace(ctx), userID).Scan(&role)
+			err := tx.QueryRow(ctx, `SELECT b.role FROM workspace_role_bindings b`+liveWorkspaceJoin+`WHERE b.workspace_id=$1 AND b.user_id=$2`, workspace(ctx), userID).Scan(&role)
 			if errors.Is(err, pgx.ErrNoRows) {
 				return false, nil
 			}

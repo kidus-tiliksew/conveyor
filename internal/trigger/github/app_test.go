@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -484,4 +485,279 @@ func TestAppMintOnlyTrace(t *testing.T) {
 			})
 		}
 	})
+}
+
+// accessGitHub is the GitHub of the repository token tests. It records each
+// request, and the request that status names is answered with that status and a
+// body that no error may show.
+type accessGitHub struct {
+	requests []string
+	covered  []string
+	status   map[string]int
+	header   http.Header
+	served   int
+}
+
+const (
+	accessToken = "opaque-access-token-sentinel"
+	accessBody  = "opaque-response-body-sentinel"
+	accessMint  = "POST /app/installations/12/access_tokens"
+	accessList  = "GET /installation/repositories"
+)
+
+func (g *accessGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	request := r.Method + " " + r.URL.Path
+	g.requests = append(g.requests, request)
+	if status := g.status[request]; status != 0 {
+		g.served++
+		maps.Copy(w.Header(), g.header)
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(map[string]string{"message": accessBody, "token": accessToken})
+		return
+	}
+	switch request {
+	case accessMint:
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]any{"token": accessToken, "expires_at": time.Now().Add(30 * time.Minute)})
+	case accessList:
+		repos := []map[string]string{}
+		for _, name := range g.covered {
+			repos = append(repos, map[string]string{"full_name": name})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"repositories": repos})
+	default:
+		w.WriteHeader(http.StatusTeapot)
+	}
+}
+
+// take returns the requests since the last take.
+func (g *accessGitHub) take() []string {
+	requests := g.requests
+	g.requests = nil
+	return requests
+}
+
+// accessStore is the App store of the repository token tests.
+type accessStore struct {
+	app   core.WorkspaceGitHubAppCredential
+	err   error
+	reads int
+}
+
+func (s *accessStore) GetWorkspaceGitHubAppForUse(context.Context, string) (core.WorkspaceGitHubAppCredential, error) {
+	s.reads++
+	return s.app, s.err
+}
+
+func accessDenied(workspace, repository string) string {
+	return "workspace " + workspace + " GitHub App is missing, revoked, suspended, or lacks access to repository " + repository + "; connect the GitHub App in workspace settings"
+}
+
+func requireAccessDenied(t *testing.T, token string, err error, want string) {
+	t.Helper()
+	if token != "" || err == nil || err.Error() != want || ErrorCategory(err) != ForgePermission {
+		t.Fatalf("token=%q category=%q\n got %v\nwant %s", token, ErrorCategory(err), err, want)
+	}
+	if _, limited := RateLimitRetryAt(err); limited {
+		t.Fatal("a permission failure reads as a rate limit")
+	}
+}
+
+// TestRepositoryToken: one helper gets the token of every act on a repository.
+// Each permission failure names the workspace, the repository that the act
+// addressed and the settings fix, and every other failure keeps its category
+// and its reset time. The same client then succeeds once access is back.
+func TestRepositoryToken(t *testing.T) {
+	_, private := appTestKey(t)
+	connected := core.WorkspaceGitHubAppCredential{WorkspaceGitHubAppStatus: core.WorkspaceGitHubAppStatus{Connected: true, WorkspaceID: "acme-space", AppID: 41, InstallationID: 12}, PrivateKey: private}
+	setup := func(t *testing.T) (*accessGitHub, *accessStore, *AppClient) {
+		remote := &accessGitHub{covered: []string{"Org/First", "org/second"}, status: map[string]int{}}
+		server := httptest.NewServer(remote)
+		t.Cleanup(server.Close)
+		return remote, &accessStore{app: connected}, NewAppClient(server.Client(), server.URL)
+	}
+	granted := func(t *testing.T, remote *accessGitHub, client *AppClient, st AppStore, want []string, slugs ...string) {
+		t.Helper()
+		remote.take()
+		token, err := client.RepositoryToken(t.Context(), st, "acme-space", slugs...)
+		if err != nil || token != accessToken {
+			t.Fatalf("with access: token returned=%t err=%v", token == accessToken, err)
+		}
+		if got := remote.take(); !slices.Equal(got, want) {
+			t.Fatalf("with access: requests %q, want %q", got, want)
+		}
+	}
+
+	t.Run("missing", func(t *testing.T) {
+		for name, breakStore := range map[string]func(*accessStore) AppStore{
+			"no stored App": func(s *accessStore) AppStore { s.app = core.WorkspaceGitHubAppCredential{}; return s },
+			"no store":      func(*accessStore) AppStore { return nil },
+			"failed store":  func(s *accessStore) AppStore { s.err = errors.New(accessBody); return s },
+		} {
+			t.Run(name, func(t *testing.T) {
+				remote, st, client := setup(t)
+				denied := breakStore(st)
+				token, err := client.RepositoryToken(t.Context(), denied, "acme-space", "org/first", "org/second")
+				requireAccessDenied(t, token, err, accessDenied("acme-space", "org/first"))
+				if (denied != nil) != (st.reads == 1) || len(remote.take()) != 0 {
+					t.Fatalf("store reads=%d", st.reads)
+				}
+				st.app, st.err = connected, nil
+				granted(t, remote, client, st, []string{accessMint, accessList}, "org/first")
+			})
+		}
+	})
+	t.Run("401", func(t *testing.T) {
+		remote, st, client := setup(t)
+		remote.status[accessMint] = http.StatusUnauthorized
+		token, err := client.RepositoryToken(t.Context(), st, "acme-space", "org/first")
+		if got := remote.take(); !slices.Equal(got, []string{accessMint}) || remote.served != 1 {
+			t.Fatalf("requests %q, refused %d", got, remote.served)
+		}
+		requireAccessDenied(t, token, err, accessDenied("acme-space", "org/first"))
+		for _, secret := range []string{accessToken, accessBody, private} {
+			if strings.Contains(err.Error(), secret) {
+				t.Fatal("the error shows a token or a response body")
+			}
+		}
+		delete(remote.status, accessMint)
+		granted(t, remote, client, st, []string{accessMint, accessList}, "org/first")
+	})
+	t.Run("refused coverage read", func(t *testing.T) {
+		remote, st, client := setup(t)
+		remote.status[accessList] = http.StatusForbidden
+		token, err := client.RepositoryToken(t.Context(), st, "acme-space", "org/first", "org/second")
+		if got := remote.take(); !slices.Equal(got, []string{accessMint, accessList}) || remote.served != 1 {
+			t.Fatalf("requests %q, refused %d", got, remote.served)
+		}
+		requireAccessDenied(t, token, err, accessDenied("acme-space", "org/first"))
+		delete(remote.status, accessList)
+		granted(t, remote, client, st, []string{accessList}, "org/first")
+	})
+	t.Run("none", func(t *testing.T) {
+		remote, st, client := setup(t)
+		st.app = core.WorkspaceGitHubAppCredential{}
+		token, err := client.RepositoryToken(t.Context(), st, "acme-space")
+		requireAccessDenied(t, token, err, "workspace acme-space GitHub App is missing, revoked, suspended, or lacks repository access; connect the GitHub App in workspace settings")
+		if st.reads != 1 {
+			t.Fatalf("store reads=%d", st.reads)
+		}
+		st.app = connected
+		// Without a repository there is no coverage to read.
+		granted(t, remote, client, st, []string{accessMint})
+	})
+	t.Run("multiple", func(t *testing.T) {
+		remote, st, client := setup(t)
+		token, err := client.RepositoryToken(t.Context(), st, "acme-space", "org/first", "org/absent", "org/later")
+		requireAccessDenied(t, token, err, accessDenied("acme-space", "org/absent"))
+		// The covered repository was checked first, and nothing after the denial.
+		if got := remote.take(); !slices.Equal(got, []string{accessMint, accessList, accessList}) {
+			t.Fatalf("requests %q", got)
+		}
+		granted(t, remote, client, st, []string{accessList, accessList}, "org/first", "org/second")
+	})
+	t.Run("no workspace", func(t *testing.T) {
+		remote, st, client := setup(t)
+		token, err := client.RepositoryToken(t.Context(), st, " ", "org/first")
+		requireAccessDenied(t, token, err, accessDenied(" ", "org/first"))
+		if st.reads != 0 || len(remote.take()) != 0 {
+			t.Fatalf("an act without a workspace read the store %d times", st.reads)
+		}
+		granted(t, remote, client, st, []string{accessMint, accessList}, "org/first")
+	})
+	t.Run("upstream", func(t *testing.T) {
+		reset := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
+		for _, request := range []string{accessMint, accessList} {
+			for _, tc := range []struct {
+				name     string
+				status   int
+				header   http.Header
+				category ForgeErrorCategory
+				at       time.Time
+			}{
+				{"limit with a reset", http.StatusForbidden, http.Header{"X-Ratelimit-Remaining": {"0"}, "X-Ratelimit-Reset": {strconv.FormatInt(reset.Unix(), 10)}}, ForgeRateLimited, reset},
+				{"limit without a reset", http.StatusForbidden, http.Header{"X-Ratelimit-Remaining": {"0"}}, ForgeRateLimited, time.Time{}},
+				{"server error", http.StatusBadGateway, nil, ForgeStatus, time.Time{}},
+			} {
+				t.Run(request+"/"+tc.name, func(t *testing.T) {
+					remote, st, client := setup(t)
+					remote.status[request], remote.header = tc.status, tc.header
+					token, err := client.RepositoryToken(t.Context(), st, "acme-space", "org/first")
+					at, limited := RateLimitRetryAt(err)
+					if token != "" || err == nil || remote.served == 0 || ErrorCategory(err) != tc.category || limited != (tc.category == ForgeRateLimited) || !at.Equal(tc.at) {
+						t.Fatalf("served=%d category=%q limited=%t at=%s err=%v", remote.served, ErrorCategory(err), limited, at, err)
+					}
+					for _, unwanted := range []string{accessToken, accessBody, "org/first", "workspace settings"} {
+						if strings.Contains(err.Error(), unwanted) {
+							t.Fatalf("err=%q shows %q", err, unwanted)
+						}
+					}
+					delete(remote.status, request)
+					if token, err = client.RepositoryToken(t.Context(), st, "acme-space", "org/first"); err != nil || token != accessToken {
+						t.Fatalf("after the failure: %v", err)
+					}
+				})
+			}
+			t.Run(request+"/transport", func(t *testing.T) {
+				remote, st, client := setup(t)
+				run, broken := client.Runner, true
+				client.Runner = func(token, identity string) AppRunner {
+					return func(ctx context.Context, args ...string) ([]byte, error) {
+						if broken && strings.HasPrefix(args[1], strings.Fields(request)[1]) {
+							remote.served++
+							return nil, &Error{Category: ForgeRequest, Err: errors.New(accessBody)}
+						}
+						return run(token, identity)(ctx, args...)
+					}
+				}
+				token, err := client.RepositoryToken(t.Context(), st, "acme-space", "org/first")
+				if token != "" || remote.served != 1 || ErrorCategory(err) != ForgeRequest || strings.Contains(err.Error(), accessBody) || strings.Contains(err.Error(), "org/first") {
+					t.Fatalf("served=%d category=%q err=%v", remote.served, ErrorCategory(err), err)
+				}
+				broken = false
+				if token, err = client.RepositoryToken(t.Context(), st, "acme-space", "org/first"); err != nil || token != accessToken {
+					t.Fatalf("after the failure: %v", err)
+				}
+			})
+		}
+	})
+}
+
+// TestRepositorySnapshotScope: a pass reads the repository list once, and only
+// for its own client, workspace and token. A failed read is not kept, and
+// another pass reads the list again.
+func TestRepositorySnapshotScope(t *testing.T) {
+	remote := &accessGitHub{covered: []string{"org/first"}, status: map[string]int{accessList: http.StatusForbidden}}
+	server := httptest.NewServer(remote)
+	defer server.Close()
+	client := NewAppClient(server.Client(), server.URL)
+	pass, loaded := WithRepositorySnapshot(t.Context())
+	check := func(label string, ctx context.Context, c *AppClient, workspace, token, slug, want string, lists int) {
+		t.Helper()
+		err := c.RequireRepository(ctx, workspace, token, slug)
+		if want == "" && err != nil || want != "" && (err == nil || err.Error() != want) {
+			t.Fatalf("%s: err=%v, want %q", label, err, want)
+		}
+		if got := remote.take(); len(got) != lists {
+			t.Fatalf("%s: requests %q, want %d", label, got, lists)
+		}
+	}
+	check("a refused list", pass, client, "demo", "one", "org/first", accessDenied("demo", "org/first"), 1)
+	if loaded() {
+		t.Fatal("a refused list counts as read")
+	}
+	delete(remote.status, accessList)
+	check("the first list", pass, client, "demo", "one", "org/first", "", 1)
+	if !loaded() {
+		t.Fatal("the read list does not count")
+	}
+	check("a kept list", pass, client, "demo", "one", "ORG/First", "", 0)
+	check("an absent repository", pass, client, "demo", "one", "org/absent", accessDenied("demo", "org/absent"), 0)
+	check("another workspace", pass, client, "other", "one", "org/first", "", 1)
+	check("another token", pass, client, "demo", "two", "org/first", "", 1)
+	check("another client", pass, NewAppClient(server.Client(), server.URL), "demo", "one", "org/first", "", 1)
+	check("the first scope again", pass, client, "demo", "one", "org/first", "", 0)
+	check("no pass", t.Context(), client, "demo", "one", "org/first", "", 1)
+	next, _ := WithRepositorySnapshot(t.Context())
+	check("the next pass", next, client, "demo", "one", "org/first", "", 1)
 }

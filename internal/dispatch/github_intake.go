@@ -35,7 +35,7 @@ func (d *Dispatcher) IntakeReadyIssue(ctx context.Context, githubRepo string, is
 	if err != nil {
 		return err
 	}
-	forgeCtx, err := d.workspaceForgeContext(ctx)
+	forgeCtx, err := d.workspaceForgeContext(ctx, repo.GitHub)
 	if err != nil {
 		return err
 	}

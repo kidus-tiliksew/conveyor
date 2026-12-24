@@ -44,7 +44,7 @@ const (
 	notificationDigestDue           = `SELECT ` + notificationDigestColumns + ` FROM notification_digest_entries WHERE user_id=? AND delivered_at IS NULL AND deliver_after <= ? ORDER BY deliver_after, id`
 	notificationDigestMark          = `UPDATE notification_digest_entries SET delivered_at=? WHERE user_id=? AND id=? AND delivered_at IS NULL`
 
-	notificationRecipients = `SELECT b.user_id, u.email, b.role FROM workspace_role_bindings b JOIN users u ON u.id=b.user_id WHERE b.workspace_id=? AND u.status='active' ORDER BY b.user_id`
+	notificationRecipients = `SELECT b.user_id, u.email, b.role FROM workspace_role_bindings b JOIN users u ON u.id=b.user_id JOIN workspaces w ON w.id=b.workspace_id WHERE b.workspace_id=? AND u.status='active' AND w.archived=FALSE ORDER BY b.user_id`
 
 	// The task subscription statements name the workspace and task, so each
 	// runs on the task's partition (component-operator-notifications,

@@ -271,6 +271,7 @@ const listNotificationRecipients = `-- name: ListNotificationRecipients :many
 SELECT b.user_id, u.email, b.role
 FROM workspace_role_bindings b
 JOIN users u ON u.id = b.user_id
+JOIN workspaces w ON w.id = b.workspace_id AND NOT w.archived
 WHERE b.workspace_id = $1 AND u.status = 'active'
 ORDER BY b.user_id COLLATE "C"
 `

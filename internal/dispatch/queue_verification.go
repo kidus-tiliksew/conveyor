@@ -82,9 +82,13 @@ func (w *verificationPublicationWorker) Work(ctx context.Context, job queue.Job)
 			return err
 		}
 		observedHead, observedDigest := "", ""
+		// appDenied tells missing App access from every other failure to get a
+		// credential, which share the auth class.
+		appDenied := false
 		fail := func(class string) error {
 			next := *d
 			next.ErrorClass = class
+			next.AppPermission = class == "auth" && appDenied
 			next.ObservedHead = observedHead
 			next.ObservedDigest = observedDigest
 			if class == "head_mismatch" {
@@ -124,6 +128,7 @@ func (w *verificationPublicationWorker) Work(ctx context.Context, job queue.Job)
 		}
 		forgeCtx, authErr := w.dispatcher.workspaceForgeContext(ctx, a.Repository)
 		if authErr != nil {
+			appDenied = github.ErrorCategory(authErr) == github.ForgePermission
 			return fail("auth")
 		}
 		if err := save("check", *d); err != nil {
