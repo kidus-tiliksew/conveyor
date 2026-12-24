@@ -1,4 +1,5 @@
 import { expect, type Locator, type Page, type Route, type TestInfo, test } from '@playwright/test'
+import { fulfillBoardLanes, isBoardLanePath } from './helpers/board-lanes'
 import { compareDocuments, reviewText } from '../src/components/documents/document-review-model'
 import { callerIdentity } from './helpers/caller-identity'
 
@@ -116,7 +117,7 @@ function shell(route: Route) {
   if (path === '/v1/me')
     return route.fulfill({ json: callerIdentity({ id: 'usr_operator', role: 'operator' }, route.request()) })
   if (path === '/v1/workspace') return route.fulfill({ json: { workspace: 'demo', repos: ['conveyor'] } })
-  if (path === '/v1/activity') return route.fulfill({ json: [] })
+  if (isBoardLanePath(path)) return fulfillBoardLanes(route)
 }
 
 const proposedDecisions = [

@@ -1,4 +1,5 @@
 import { expect, type Page, type Request, type Route, test } from '@playwright/test'
+import { fulfillBoardLanes, isBoardLanePath } from './helpers/board-lanes'
 import { callerIdentity } from './helpers/caller-identity'
 import { mockSettingsPage, openSettingsRow, settingsRowHeader } from './helpers/settings'
 
@@ -161,6 +162,7 @@ async function mockConsent(page: Page, overrides: Partial<ConsentMock> = {}) {
     if (path === '/v1/workspace') return route.fulfill({ json: { workspace: 'demo', repos: [] } })
     if (path === '/v1/pending-proposals')
       return route.fulfill({ json: { items: [], attention: { total: 0, task_count: 0, pending_proposal_count: 0 } } })
+    if (isBoardLanePath(path)) return fulfillBoardLanes(route)
     return route.fulfill({ json: [] })
   })
   await page.route('http://127.0.0.1:33418/**', async (route) => {

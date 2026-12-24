@@ -1,4 +1,5 @@
 import { expect, type Page, type Route, test } from '@playwright/test'
+import { fulfillBoardLanes, isBoardLanePath } from './helpers/board-lanes'
 import { callerIdentity } from './helpers/caller-identity'
 
 const requirement = {
@@ -207,7 +208,7 @@ function shellResponse(route: Route) {
     return route.fulfill({ json: callerIdentity({ id: 'usr_operator', role: 'operator' }, route.request()) })
   if (path === '/v1/workspace/config') return route.fulfill({ json: planningConfig })
   if (path === '/v1/workspace') return route.fulfill({ json: { workspace: 'demo', repos: ['conveyor'] } })
-  if (path === '/v1/activity') return route.fulfill({ json: [] })
+  if (isBoardLanePath(path)) return fulfillBoardLanes(route)
 }
 
 test('requirements renders a document tree, one attention surface, and confirms from the canvas', async ({ page }) => {
@@ -526,9 +527,9 @@ test('finalize immediately reveals a complete bundle preview, approval, and crea
       approved = true
       return route.fulfill({ json: bundle() })
     }
-    if (url.pathname === '/v1/activity')
-      return route.fulfill({
-        json: approved
+    if (isBoardLanePath(url.pathname))
+      return fulfillBoardLanes(route, {
+        triage: approved
           ? [
               {
                 task: {
@@ -598,7 +599,7 @@ test('a viewer can read planning and a pending bundle without mutation affordanc
       return route.fulfill({ json: callerIdentity({ id: 'usr_viewer', role: 'viewer' }, route.request()) })
     if (path === '/v1/workspace') return route.fulfill({ json: { workspace: 'demo', repos: ['conveyor'] } })
     if (path === '/v1/workspace/config') return route.fulfill({ json: planningConfig })
-    if (path === '/v1/activity') return route.fulfill({ json: [] })
+    if (isBoardLanePath(path)) return fulfillBoardLanes(route)
     if (path === '/v1/planning-sessions') return route.fulfill({ json: [readOnlySession] })
     if (path === '/v1/planning-sessions/session-viewer') return route.fulfill({ json: readOnlySession })
     if (path === '/v1/planning-sessions/session-viewer/messages')

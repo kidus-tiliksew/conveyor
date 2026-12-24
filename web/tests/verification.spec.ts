@@ -1,6 +1,7 @@
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { expect, type Locator, type Page } from '@playwright/test'
+import { fulfillBoardLanes, isBoardLanePath } from './helpers/board-lanes'
 import { test } from './helpers/bounded-detail'
 import { callerIdentity } from './helpers/caller-identity'
 import { serveNextActionsFromActivity } from './helpers/next-action-stub'
@@ -266,12 +267,13 @@ async function fixture(
       cancelled = true
       return route.fulfill({ json: closedTask })
     }
-    if (path === '/v1/activity')
-      return route.fulfill({
-        json: [
-          { task: cancelled ? closedTask : task, latest_stage: 'verify', last_event_at: at, needs_attention: false },
-        ],
-      })
+    if (isBoardLanePath(path)) {
+      const row = { latest_stage: 'verify', last_event_at: at, needs_attention: false }
+      return fulfillBoardLanes(
+        route,
+        cancelled ? { done: [{ task: closedTask, ...row }] } : { verify: [{ task, ...row }] },
+      )
+    }
     if (path.endsWith('/activity')) return route.fulfill({ json: cancelled ? closedItem : item })
     if (path.endsWith('/events/stream')) {
       await stream
