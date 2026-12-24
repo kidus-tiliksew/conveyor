@@ -32,6 +32,9 @@ when `--server` names a different server, and the source that won is reported by
 errors, never the credential itself. Requests carry
 `Authorization: Bearer <token>` and `X-Workspace-ID`.
 
+The [workspace](#workspace) commands name their workspace as an argument.
+These commands use no default workspace and ignore --workspace.
+
 ### Refusals
 
 Some server refusals have a typed body. The body holds a stable code in
@@ -641,6 +644,37 @@ itself after its own task merges or closes, still from the primary checkout.
 | `conveyor config list` | Show every effective setting and which source supplied it. |
 | `conveyor config export` | Write the server-side workspace config as YAML. |
 | `conveyor config import <path\|->` | Replace the workspace config from YAML, with optimistic concurrency via the current version. Unknown keys are rejected. |
+
+## workspace
+
+An operator archives a workspace, lists the archived ones and restores one. An
+archive hides the workspace and stops its work. It deletes nothing.
+
+| Command | What it does |
+|---|---|
+| `conveyor workspace` | Archive, list or restore workspaces. |
+| `conveyor workspace archive <id>` | Check unfinished tasks and live claims. Type the exact workspace name in a terminal to archive it. |
+| `conveyor workspace archived` | List the archived workspaces you operate. |
+| `conveyor workspace restore <id>` | Restore an archived workspace. |
+
+These commands use no default workspace and ignore --workspace. `archive` sends
+its own ID in `X-Workspace-ID`. `archived` and `restore` send no workspace, so
+they also work when your default workspace is the archived one.
+
+`archive` needs a terminal and has no flag that skips the name. After the
+archive, it prints the restore command with the server in use:
+
+```text
+To restore this workspace, run conveyor --server <url> workspace restore <id>.
+```
+
+`archived` prints one row for each workspace, with tabs between the columns. The
+person's stable ID follows the display name in parentheses. Times are in UTC.
+
+A refusal without a typed body prints what to do next in place of the status
+and the body. When the server cannot load the settings of an archived
+workspace, `restore` prints the server's own text, and the workspace stays
+archived.
 
 ## mcp and skills
 
