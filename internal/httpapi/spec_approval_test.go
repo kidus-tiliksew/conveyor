@@ -308,7 +308,8 @@ func TestPersonGateApprovalRoute(t *testing.T) {
 			}
 			st.failOnce = tc.fail
 
-			dispatcher := dispatch.New(st, &config.Config{Workspace: "demo", Repos: []config.Repo{{Name: "conveyor", Base: "main"}}}, nil)
+			dispatcher := dispatch.New(st, &config.Config{Workspace: "demo", Repos: []config.Repo{{Name: "conveyor", Base: "main"}},
+				Routing: config.Routing{Stages: map[string]config.StageRoute{string(core.StageImplement): {Execution: config.ExecutionMCP}}}}, nil)
 			dispatcher.DisableMemoryQueueForTest()
 			server := NewServer(st)
 			server.Workspace, server.BearerToken = "demo", "token"

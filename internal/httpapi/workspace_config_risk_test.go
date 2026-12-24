@@ -199,14 +199,13 @@ func TestWorkspaceConfigRejectsRetiredPlanSetting(t *testing.T) {
 	document.Workspace = "alpha"
 	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "alpha")
 	cfg := &config.Config{Workspace: "alpha", MaxBounces: document.MaxBounces, Repos: document.Repos, Database: config.Database{Backend: "memory"}}
-	st := store.NewMemoryWithConfig(cfg)
-	configs, ok := st.(WorkspaceConfigStore)
-	if !ok {
-		t.Fatalf("%T stores no workspace configuration", st)
+	st := store.NewVolatileBackend()
+	if _, err := st.BootstrapWorkspaceConfig(ctx, cfg); err != nil {
+		t.Fatal(err)
 	}
 	f := newRiskConfigFixture(t)
 	server := NewServer(st)
-	server.Workspaces, server.Memberships, server.ConfigStore, server.Deployment = f.members, f.members, configs, cfg
+	server.Workspaces, server.Memberships, server.ConfigStore, server.Deployment = f.members, f.members, st, cfg
 	server.Credentials = staticCredentialVerifier{"operator-token": {ID: "pat_operator", OwnerUserID: "operator", Kind: core.CredentialUser, Scope: core.CredentialScopeUser}}
 	f.handler = server.Handler()
 	type saved struct {
@@ -215,7 +214,7 @@ func TestWorkspaceConfigRejectsRetiredPlanSetting(t *testing.T) {
 	}
 	read := func() saved {
 		t.Helper()
-		record, err := configs.WorkspaceConfig(ctx)
+		record, err := st.WorkspaceConfig(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -226,7 +225,6 @@ func TestWorkspaceConfigRejectsRetiredPlanSetting(t *testing.T) {
 		return saved{Record: record, Events: events}
 	}
 	before := read()
-	f.backend.record = before.Record
 	version := fmt.Sprintf("%d", before.Record.Version)
 	table := func(extra string) string {
 		return f.riskBody(t, `{"mode":"enforce","tiers":{"low":{"agent_reviews":1,"human_approvals":0`+extra+`},"medium":{"agent_reviews":1,"human_approvals":1},"high":{"agent_reviews":2,"human_approvals":2}}}`)

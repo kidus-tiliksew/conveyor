@@ -441,7 +441,7 @@ func (s *Store) ReconcileQueuedTasks(ctx context.Context) (int, error) {
 // transaction, so a hold read after that commit is gone and the later job
 // read finds the wake active (component-work-orders invariant 66).
 func reconcileQueuedCandidatesTx(ctx context.Context, tx *sql.Tx, ws string, ids []string) ([]string, error) {
-	query, args := `SELECT t.id,t.next_stage,t.state='awaiting_human' FROM tasks t WHERE t.workspace_id=? AND ((t.state='queued' AND NOT(t.parent_task_id IS NULL AND t.next_stage='implement' AND EXISTS(SELECT 1 FROM tasks c WHERE c.workspace_id=t.workspace_id AND c.parent_task_id=t.id)) AND NOT (`+blockingOrderSQL("t")+`)) OR (t.state='awaiting_human' AND t.gate_kind='plan_approval' AND EXISTS(SELECT 1 FROM task_specs s WHERE s.workspace_id=t.workspace_id AND s.task_id=t.id AND s.version=(SELECT MAX(s2.version) FROM task_specs s2 WHERE s2.workspace_id=t.workspace_id AND s2.task_id=t.id) AND s.approved)))`, []any{ws}
+	query, args := `SELECT t.id,t.next_stage FROM tasks t WHERE t.workspace_id=? AND ((t.state='queued' AND NOT(t.parent_task_id IS NULL AND t.next_stage='implement' AND EXISTS(SELECT 1 FROM tasks c WHERE c.workspace_id=t.workspace_id AND c.parent_task_id=t.id)) AND NOT (`+blockingOrderSQL("t")+`)) OR (t.state='awaiting_human' AND t.gate_kind='plan_approval' AND EXISTS(SELECT 1 FROM task_specs s WHERE s.workspace_id=t.workspace_id AND s.task_id=t.id AND s.version=(SELECT MAX(s2.version) FROM task_specs s2 WHERE s2.workspace_id=t.workspace_id AND s2.task_id=t.id) AND s.approved)))`, []any{ws}
 	if ids != nil {
 		query += ` AND t.id IN (` + strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",") + `)`
 		for _, id := range ids {
@@ -453,14 +453,13 @@ func reconcileQueuedCandidatesTx(ctx context.Context, tx *sql.Tx, ws string, ids
 		return nil, err
 	}
 	type candidate struct {
-		id         string
-		nextStage  core.Stage
-		atPlanGate bool
+		id        string
+		nextStage core.Stage
 	}
 	candidates := []candidate{}
 	for rows.Next() {
 		var c candidate
-		if err = rows.Scan(&c.id, &c.nextStage, &c.atPlanGate); err != nil {
+		if err = rows.Scan(&c.id, &c.nextStage); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -473,8 +472,8 @@ func reconcileQueuedCandidatesTx(ctx context.Context, tx *sql.Tx, ws string, ids
 	}
 	out := make([]string, 0, len(candidates))
 	for _, c := range candidates {
-		if c.atPlanGate {
-			ready, err := personPlanAwaitsDispatchTx(ctx, tx, ws, c.id)
+		if c.nextStage == "" {
+			ready, err := stagelessTaskAwaitsDispatchTx(ctx, tx, ws, c.id)
 			if err != nil {
 				return nil, err
 			}
@@ -496,15 +495,20 @@ func reconcileQueuedCandidatesTx(ctx context.Context, tx *sql.Tx, ws string, ids
 	return out, nil
 }
 
-// personPlanAwaitsDispatchTx reports whether a task that was at the plan gate
-// still waits there with its latest version approved by a person, so its next
-// dispatch can finish that approval. A task that left the gate got its own
-// dispatch job from the act that moved it. A version that only the retired
-// automatic path approved waits for a person, so it gets no job.
-func personPlanAwaitsDispatchTx(ctx context.Context, tx *sql.Tx, ws, taskID string) (bool, error) {
+// stagelessTaskAwaitsDispatchTx decides a candidate that the query returned
+// with no stage. A queued task without a stage is an ordinary candidate. A
+// task at the plan gate is one only while its latest version is approved by a
+// person, so its next dispatch can finish that approval. A task that left the
+// gate since the query got its own dispatch job from the act that moved it. A
+// version that only the retired automatic path approved waits for a person,
+// so it gets no job.
+func stagelessTaskAwaitsDispatchTx(ctx context.Context, tx *sql.Tx, ws, taskID string) (bool, error) {
 	task, err := getTaskRow(ctx, tx, taskID)
 	if err != nil {
 		return false, err
+	}
+	if task.State == core.TaskQueued && task.NextStage == "" {
+		return true, nil
 	}
 	if task.State != core.TaskAwaiting || task.GateKind != core.GateKindPlanApproval || !task.SetupContract.Risk.Enforcing() {
 		return false, nil

@@ -113,7 +113,7 @@ func blockingOrderSQL(task string) string {
 // repair. A held error rolls the reconcile back.
 func (q *logDispatchQueue) queuedTasksWithoutActiveDispatch(ctx context.Context, tx pgx.Tx, workspace string, held func(taskID string) (bool, error)) ([]string, error) {
 	rows, err := tx.Query(ctx, `
-SELECT t.id, t.next_stage, t.state = 'awaiting_human' AS at_plan_gate
+SELECT t.id, t.next_stage
 FROM tasks t
 WHERE t.workspace_id = $1
   AND (
@@ -146,14 +146,13 @@ ORDER BY t.created_at, t.id`, workspace)
 		return nil, err
 	}
 	type candidate struct {
-		id         string
-		nextStage  core.Stage
-		atPlanGate bool
+		id        string
+		nextStage core.Stage
 	}
 	var candidates []candidate
 	for rows.Next() {
 		var c candidate
-		if err := rows.Scan(&c.id, &c.nextStage, &c.atPlanGate); err != nil {
+		if err := rows.Scan(&c.id, &c.nextStage); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -181,8 +180,8 @@ ORDER BY t.created_at, t.id`, workspace)
 				continue
 			}
 		}
-		if c.atPlanGate {
-			ready, err := personPlanAwaitsDispatchTx(ctx, tx, workspace, taskID)
+		if c.nextStage == "" {
+			ready, err := stagelessTaskAwaitsDispatchTx(ctx, tx, workspace, taskID)
 			if err != nil {
 				return nil, err
 			}
@@ -201,18 +200,23 @@ ORDER BY t.created_at, t.id`, workspace)
 	return out, nil
 }
 
-// personPlanAwaitsDispatchTx reports whether a task that was at the plan gate
-// still waits there with its latest version approved by a person, so its next
-// dispatch can finish that approval. A task that left the gate got its own
-// dispatch job from the act that moved it. A version that only the retired
-// automatic path approved waits for a person, so it gets no job.
-func personPlanAwaitsDispatchTx(ctx context.Context, tx pgx.Tx, workspace, taskID string) (bool, error) {
+// stagelessTaskAwaitsDispatchTx decides a candidate that the query returned
+// with no stage. A queued task without a stage is an ordinary candidate. A
+// task at the plan gate is one only while its latest version is approved by a
+// person, so its next dispatch can finish that approval. A task that left the
+// gate since the query got its own dispatch job from the act that moved it. A
+// version that only the retired automatic path approved waits for a person,
+// so it gets no job.
+func stagelessTaskAwaitsDispatchTx(ctx context.Context, tx pgx.Tx, workspace, taskID string) (bool, error) {
 	queries := db.New(tx)
 	taskRow, err := queries.GetTask(ctx, db.GetTaskParams{ID: taskID, WorkspaceID: workspace})
 	if err != nil {
 		return false, err
 	}
 	task := taskFromDB(taskRow)
+	if task.State == core.TaskQueued && task.NextStage == "" {
+		return true, nil
+	}
 	if task.State != core.TaskAwaiting || task.GateKind != core.GateKindPlanApproval || !task.SetupContract.Risk.Enforcing() {
 		return false, nil
 	}
