@@ -74,6 +74,22 @@ func (s *Store) AuthorizeWorkspaceUsers(ctx context.Context, userIDs []string, w
 	if err != nil {
 		return nil, err
 	}
+	return readPGBatchPermissions(rows, out, capability)
+}
+
+// pgBatchPermissionRows is the part of a query result that a batch permission
+// read uses, so a test can supply rows that fail partway.
+type pgBatchPermissionRows interface {
+	Next() bool
+	Scan(...any) error
+	Err() error
+	Close()
+}
+
+// readPGBatchPermissions fills out from one role row per person. A read can
+// stop on an error after it already allowed some people, so an error returns
+// no map: a caller must never act on part of the answers.
+func readPGBatchPermissions(rows pgBatchPermissionRows, out map[string]bool, capability core.Capability) (map[string]bool, error) {
 	defer rows.Close()
 	for rows.Next() {
 		var userID string
@@ -83,7 +99,10 @@ func (s *Store) AuthorizeWorkspaceUsers(ctx context.Context, userIDs []string, w
 		}
 		out[userID] = core.RoleAllows(role, capability)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // AuthorizeWorkspaceCapabilities issues AuthorizeWorkspace's single binding
