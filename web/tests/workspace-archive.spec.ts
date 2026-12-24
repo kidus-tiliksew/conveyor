@@ -251,6 +251,14 @@ function openInApp(address: string) {
   return router.navigate({ href: address })
 }
 
+// Lets the page's own timer repeat a read. The read's retry can move the next
+// turn, so the clock runs until the read is really sent.
+async function nextTurn(page: Page, reads: () => number) {
+  const before = reads()
+  for (let step = 0; step < 30 && reads() === before; step++) await page.clock.runFor(3_000)
+  await expect.poll(reads).toBeGreaterThan(before)
+}
+
 async function expectNotFoundPage(page: Page, address: string) {
   await expect(page).toHaveURL(address)
   await expect
@@ -1008,11 +1016,7 @@ test('Archive and leave the workspace', async ({ browser, baseURL }) => {
         () => (window as unknown as ClientWindow).__conveyorQueryClient.getQueryState(['monitor', 'alpha'])?.status,
       )
     // One turn of the page's own 15-second refresh.
-    const turn = async () => {
-      const before = monitor()
-      await page.clock.runFor(16_000)
-      await expect.poll(monitor).toBeGreaterThan(before)
-    }
+    const turn = () => nextTurn(page, monitor)
     await expect.poll(state).toBe('success')
     expect(lists()).toBe(1)
 
@@ -1058,6 +1062,204 @@ test('Archive and leave the workspace', async ({ browser, baseURL }) => {
     await page.clock.runFor(35_000)
     expect(tab.calls).toHaveLength(total)
     await context.close()
+  })
+
+  await test.step('a person can always ask again, and nothing else does', async () => {
+    // The stream never opens, no window gets the focus, and no read of the
+    // workspace succeeds between a failure and the recovery after it.
+    const open = async (address: string, options: Partial<Server> = {}) => {
+      const tab = await openPage(browser, baseURL, { workspaces: [alpha, beta], ...options })
+      await tab.page.clock.install()
+      await tab.page.goto(address)
+      await expect(tab.rail.getByRole('button', { name: 'Switch to Café Ops' })).toBeVisible()
+      await tab.page.waitForLoadState('networkidle')
+      const stays = () => expect(tab.rail.getByRole('button', { name: 'Switch to Café Ops' })).toBeVisible()
+      // One list read that fails: its first request and its two usual repeats.
+      const listFails = async (before: number) => {
+        for (const count of [1, 2, 3]) {
+          await expect.poll(tab.lists).toBeGreaterThanOrEqual(before + count)
+          await tab.page.clock.runFor(2_100)
+        }
+        await tab.page.clock.runFor(5_000)
+        expect(tab.lists()).toBe(before + 3)
+      }
+      return { ...tab, stays, listFails }
+    }
+    const listFailure: Answer = { status: 500, body: serverText }
+    const row = {
+      id: 'env-staging',
+      name: 'staging',
+      tracked_branches: {},
+      github_environments: [],
+      version_rule: null,
+      timing_window_minutes: 60,
+      archived: false,
+      created_by: 'usr_ada',
+      created_at: '2026-12-01T09:00:00Z',
+      keys: [],
+      listening: false,
+      last_signal_at: null,
+      newest_unresolved: null,
+    }
+
+    const cases: Record<string, () => Promise<void>> = {
+      'a timed read asks first, and the person repeats another one after the list works': async () => {
+        let answer: Answer | undefined
+        const tab = await open('/w/alpha/workspace', {
+          role: 'contributor',
+          reply: ({ path }) => {
+            if (path === '/v1/workspaces') return answer
+            return path === '/v1/environments' && !answer ? { json: [row] } : undefined
+          },
+        })
+        const { page, server, lists, sent } = tab
+        const refresh = page.getByRole('button', { name: 'Refresh verification kits' })
+        const kits = () => sent('GET', '/v1/workspaces/alpha/verification-kits')
+        const turn = () => nextTurn(page, () => sent('GET', '/v1/environments'))
+        await expect(page.getByText('staging', { exact: true })).toBeVisible()
+        expect(lists()).toBe(1)
+        server.workspaces = [beta]
+        answer = listFailure
+        await turn()
+        await tab.listFails(1)
+        await turn()
+        await turn()
+        expect(lists()).toBe(4)
+
+        // The press reads the list once more. The repeat of the kits read asks
+        // nothing, and neither does the timer once the person has gone.
+        const before = kits()
+        await refresh.click()
+        await tab.listFails(4)
+        await expect.poll(kits).toBe(before + 2)
+        await turn()
+        await turn()
+        expect(lists()).toBe(7)
+
+        // The list works again. Only the person finds out.
+        answer = { json: [beta] }
+        await turn()
+        await turn()
+        expect(lists()).toBe(7)
+        await tab.stays()
+        await refresh.click()
+        await expectNotFoundPage(page, '/w/alpha/workspace')
+        expect(lists()).toBe(8)
+        await tab.context.close()
+      },
+      'the list still had the workspace, which is archived afterwards': async () => {
+        const kitsPath = '/v1/workspaces/alpha/verification-kits'
+        const tab = await open('/w/alpha/workspace', { role: 'contributor' })
+        const { page, server, lists, sent } = tab
+        const refresh = page.getByRole('button', { name: 'Refresh verification kits' })
+        server.reply = ({ path }) => (path === kitsPath ? notFound : undefined)
+        const before = sent('GET', kitsPath)
+        await refresh.click()
+        await expect.poll(lists).toBe(2)
+        await page.clock.runFor(1_100)
+        await expect.poll(() => sent('GET', kitsPath)).toBe(before + 2)
+        await expect(refresh).toBeEnabled()
+        expect(lists()).toBe(2)
+        await tab.stays()
+        server.workspaces = [beta]
+        await refresh.click()
+        await expectNotFoundPage(page, '/w/alpha/workspace')
+        expect(lists()).toBe(3)
+        await tab.context.close()
+      },
+      'a companion read': async () => {
+        let answer: Answer = listFailure
+        const tab = await open('/w/alpha/workspace')
+        const { page, server, lists, sent } = tab
+        const companions = () => sent('GET', '/v1/workspaces/alpha/companions')
+        const refresh = page.getByRole('button', { name: 'Refresh companion connections' })
+        // Only the Companions reads are refused. The permission read never
+        // answers, so the page keeps the permission, and every other read fails.
+        server.reply = async ({ path, workspace }) => {
+          if (path === '/v1/workspaces') return answer
+          if (path === '/v1/me' && workspace) await gate().opened
+          if (path.startsWith('/v1/workspaces/alpha/companions')) return notFound
+          return workspace === 'alpha' ? { status: 500, body: serverText } : undefined
+        }
+        await refresh.click()
+        await tab.listFails(1)
+        await expect(refresh).toHaveCount(0)
+        answer = { json: [beta] }
+        await page.getByRole('link', { name: 'Monitor', exact: true }).click()
+        await expect(page.getByRole('heading', { name: 'Repository monitor' })).toBeVisible()
+        expect(lists()).toBe(4)
+        const before = companions()
+        await page.getByRole('link', { name: 'Workspace', exact: true }).click()
+        await expect.poll(companions).toBeGreaterThan(before)
+        await expectNotFoundPage(page, '/w/alpha/workspace')
+        expect(lists()).toBe(5)
+        await tab.context.close()
+      },
+      'Retry in the archive dialog, by mouse and by keyboard': async () => {
+        let answer: Answer = listFailure
+        const tab = await open('/w/alpha/workspace')
+        const { page, server, lists } = tab
+        const { dialog, alert, retry } = dialogOf(page)
+        server.workspaces = [beta]
+        server.reply = ({ path }) => (path === '/v1/workspaces' ? answer : undefined)
+        await tab.opener.click()
+        await expect(alert).toContainText(countsText)
+        await tab.listFails(1)
+        await retry.click()
+        await tab.listFails(4)
+        await expect(alert).toContainText(countsText)
+        expect(tab.previews()).toBe(2)
+        answer = { json: [beta] }
+        await retry.focus()
+        await page.keyboard.press('Enter')
+        await expectNotFoundPage(page, '/w/alpha/workspace')
+        await expect(dialog).toHaveCount(0)
+        expect(tab.previews()).toBe(3)
+        expect(lists()).toBe(8)
+        expect(tab.posts()).toEqual([])
+        await tab.context.close()
+      },
+    }
+    for (const [what, first] of [
+      ['cannot be read', listFailure],
+      ['still holds the workspace', { json: [alpha, beta] }],
+    ] as const) {
+      cases[`Monitor's timer, while the list ${what}`] = async () => {
+        let answer: Answer = first
+        const tab = await open('/w/alpha/monitor')
+        const { page, server, lists, sent } = tab
+        const monitor = () => sent('GET', '/v1/monitor')
+        const turn = () => nextTurn(page, monitor)
+        server.reply = ({ path }) => {
+          if (path === '/v1/workspaces') return answer
+          return path === '/v1/monitor' ? notFound : undefined
+        }
+        await turn()
+        if (first === listFailure) await tab.listFails(1)
+        const asked = first === listFailure ? 4 : 2
+        await expect.poll(lists).toBe(asked)
+        for (let count = 0; count < 3; count++) await turn()
+        expect(lists()).toBe(asked)
+        // Archived, with a list that works: nobody acts, so the timer asks
+        // nothing. After any press its next turn asks once.
+        answer = { json: [beta] }
+        await turn()
+        await turn()
+        expect(lists()).toBe(asked)
+        await tab.stays()
+        await page.getByRole('heading', { name: 'Repository monitor' }).click()
+        await turn()
+        await expectNotFoundPage(page, '/w/alpha/monitor')
+        expect(lists()).toBe(asked + 1)
+        await tab.context.close()
+      }
+    }
+    // Each case has its own page, and three run at a time.
+    const queue = Object.entries(cases)
+    const lane = async () => {
+      for (let next = queue.shift(); next; next = queue.shift()) await test.step(next[0], next[1])
+    }
+    await Promise.all([lane(), lane(), lane()])
   })
 
   await test.step('every kind of read can say that the workspace is gone, and a missing record says nothing', async () => {

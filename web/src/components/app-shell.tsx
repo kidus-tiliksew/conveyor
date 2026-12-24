@@ -70,7 +70,8 @@ import { Sheet } from './ui/sheet'
 // `archiveWorkspace` sends one archive and, on success, leaves the workspace.
 // The shell owns it, because the page that asked can be gone when the answer
 // arrives. `mayArchive` answers from the caches and the address of the moment,
-// which can be newer than what the page shows. `mainRef` is the region that takes the focus after that move.
+// which can be newer than what the page shows. `mainRef` is the region that
+// takes the focus after that move.
 const WorkspaceContext = createContext<{
   workspace: string
   switchWorkspace: (id: string) => void
@@ -652,20 +653,26 @@ function WorkspaceProvider({ workspaces, children }: { workspaces: WorkspaceReco
   // Someone can archive the workspace while this tab shows it. A not-found
   // answer alone does not prove that, so it asks the list, and the page goes
   // only when a list that was read has no such workspace. Answers that arrive
-  // during that read share it. A read asks once: a page that repeats it on a
-  // timer must not repeat the list read too. It can ask again after the
-  // workspace answered it, or after a notice said that something changed.
+  // during that read share it. A read asks once, because its own retry or a
+  // timer can repeat it while nobody is there. It can ask again after the
+  // workspace answered it, or after a notice said that something changed. An
+  // archived workspace sends neither, so a person can always ask: each press
+  // lets the next not-found answer read the list once more, whichever read it
+  // comes from. The press does not make the other reads forget that they asked,
+  // or a timer would ask again after the person has gone.
   const askedReads = useRef(new Set<string>())
   useEffect(() => {
     if (!workspace) return
     const asked = askedReads.current
     let reading = false
+    let pressed = false
     const answered = (read: string, found: boolean) => {
       if (found) {
         asked.delete(read)
         return
       }
-      const repeated = asked.has(read)
+      const repeated = asked.has(read) && !pressed
+      pressed = false
       asked.add(read)
       if (reading || repeated) return
       reading = true
@@ -675,6 +682,13 @@ function WorkspaceProvider({ workspaces, children }: { workspaces: WorkspaceReco
           reading = false
         })
     }
+    // The window hears a press first, before the request that it starts and
+    // before a menu or a dialog can stop it.
+    const press = () => {
+      pressed = true
+    }
+    window.addEventListener('click', press, true)
+    window.addEventListener('keydown', press, true)
     const stopReads = onWorkspaceRead((read) => {
       if (read.workspace === workspace) answered(read.path, read.found)
     })
@@ -690,6 +704,8 @@ function WorkspaceProvider({ workspaces, children }: { workspaces: WorkspaceReco
     return () => {
       stopReads()
       stopCompanionReads()
+      window.removeEventListener('click', press, true)
+      window.removeEventListener('keydown', press, true)
       asked.clear()
     }
   }, [queryClient, workspace])
