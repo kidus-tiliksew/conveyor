@@ -454,8 +454,7 @@ func main() {
 		// The workspaces converge at start and on each workspace notice, which
 		// a creation, an archive, and a restore raise, including a peer's. The
 		// start-up GitHub reads run once. No repair pass runs on a timer
-		// (component-runtime, Start-up checks and background loops;
-		// req-quiet-idle-runtime AC-4.3).
+		// (component-runtime, Start-up checks and background loops).
 		startWorkspaceRegistrationWatcher(ctx, workspaceRegistrationWatcher{
 			notices: workspaceNotices, list: workspaces.list, converge: workspaces.converge,
 			recheck: workspaces.recheck, logf: log.Printf,

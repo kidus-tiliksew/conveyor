@@ -501,9 +501,6 @@ func TestDropRescue(t *testing.T) {
 			adopted := ws.discards[stream]
 			left := len(rt.carried)
 			rt.mu.Unlock()
-			if !reflect.DeepEqual(adopted, carried) || left != 0 {
-				t.Fatalf("adopted discard=%+v with %d left, want %+v and none", adopted, left, carried)
-			}
 			if !c.moved {
 				// The retry time moved too, so a restore does not hurry it.
 				if err := rt.rescue(ws.ctx, ws); !errors.Is(err, errDiscardRetryWaiting) {
@@ -535,7 +532,10 @@ func TestDropRescue(t *testing.T) {
 				t.Fatalf("events=%s, want %s", got, want)
 			}
 			if got := calls.Load(); got != 1 {
-				t.Fatalf("the discard handler ran %d times, want 1", got)
+				t.Fatalf("a second discard callback: the handler ran %d times, want 1", got)
+			}
+			if !reflect.DeepEqual(adopted, carried) || left != 0 {
+				t.Fatalf("adopted discard=%+v with %d left, want %+v and none", adopted, left, carried)
 			}
 		})
 	}

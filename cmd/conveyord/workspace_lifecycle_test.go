@@ -715,20 +715,28 @@ func TestArchiveDrain(t *testing.T) {
 	r.enqueue("alpha", "second")
 	received(t, "the first job", r.jobs)
 	r.archive("alpha", "alpha")
-	reached(t, "the archive does not reach the queue", func() bool { return slices.Contains(r.trace.of("alpha"), "drop") })
+	reached(t, "the watcher does not handle the archive", r.watched)
 	// Another workspace works while the drain goes on.
 	r.enqueue("live", "control")
 	if job := received(t, "the live job", r.jobs); !strings.HasPrefix(job, "live ") {
 		t.Fatalf("job %s runs during the drain, want the live one", job)
 	}
-	r.lifecycle.mu.Lock()
-	draining := r.lifecycle.ending["alpha"] != nil
-	r.lifecycle.mu.Unlock()
-	if !draining {
-		t.Fatal("the workspace counts as stopped while its job runs")
+	state := func() (running, draining bool) {
+		r.lifecycle.mu.Lock()
+		defer r.lifecycle.mu.Unlock()
+		return r.lifecycle.runs["alpha"] != nil, r.lifecycle.ending["alpha"] != nil
+	}
+	if running, draining := state(); running || !draining {
+		t.Fatalf("while its job runs the archived workspace is running=%t draining=%t, want it draining", running, draining)
 	}
 	r.hold <- struct{}{}
-	r.awaitStopped()
+	reached(t, "the archived workspace does not finish its drain", func() bool {
+		if len(r.jobs) != 0 {
+			t.Fatalf("the second job was claimed before the restore: %s", <-r.jobs)
+		}
+		running, draining := state()
+		return !running && !draining
+	})
 	if first, second := r.jobKinds("alpha", "first"), r.jobKinds("alpha", "second"); first != "enqueued,claimed,completed" || second != "enqueued" {
 		t.Fatalf("after the archive first=%s second=%s, want the running job finished and the second queued", first, second)
 	}
