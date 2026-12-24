@@ -239,6 +239,7 @@ var fa2ddeReached = []struct {
 		POST /v1/tasks/{id}/recover
 		POST /v1/tasks/{id}/redispatch
 		POST /v1/tasks/{id}/review-round/recover
+		POST /v1/tasks/{id}/verification/deliveries/retry
 		POST /v1/tasks/{id}/merge-conflict-fix`},
 	{[]core.Capability{core.CapabilityViewWorkspace, core.CapabilityOperateGates}, `
 		POST /v1/tasks/{id}/verification/observations

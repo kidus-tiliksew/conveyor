@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"errors"
 	"net/http"
 	"strings"
 
@@ -33,6 +34,10 @@ func (s *Server) retryVerificationDeliveries(w http.ResponseWriter, r *http.Requ
 	defer releaseRouting()
 	taskID := chi.URLParam(r, "id")
 	ids, err := store.RetryVerificationDeliveries(r.Context(), s.Store, taskID, requestID)
+	if errors.Is(err, store.ErrNotFound) {
+		http.Error(w, "task not found", http.StatusNotFound)
+		return
+	}
 	if err != nil {
 		writeOperationError(w, r, err, http.StatusConflict)
 		return

@@ -9,9 +9,11 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -1058,4 +1060,92 @@ func runSummaryHandoff(t *testing.T, fresh func(*testing.T) Fixture) {
 	if published := c.events(t, store.VerificationDeliveryPublishedEvent); len(published) != 1 {
 		t.Fatalf("%d summaries published, want only the newer one", len(published))
 	}
+}
+
+// SummarySeed is one task with delivered-to-be verification summaries, for the
+// tests of packages that read or retry them through their own surface.
+type SummarySeed struct {
+	TaskID string
+	cases  map[int]deliveryCase
+	first  int
+}
+
+// NewSummarySeed creates a running task in the workspace of ctx, with evidence
+// and one pending summary for each pull request number.
+func NewSummarySeed(t *testing.T, st store.Backend, ctx context.Context, numbers ...int) *SummarySeed {
+	t.Helper()
+	workspace, ok := store.WorkspaceFromContext(ctx)
+	if !ok || len(numbers) == 0 {
+		t.Fatal("a summary seed needs a workspace and a pull request number")
+	}
+	x := Fixture{Backend: st, Context: ctx, Workspace: workspace}
+	first := newDeliveryCase(t, x, summaryRepository, numbers[0])
+	seed := &SummarySeed{TaskID: first.v.access.TaskID, cases: map[int]deliveryCase{numbers[0]: first}, first: numbers[0]}
+	for _, number := range numbers[1:] {
+		seed.cases[number] = addDeliveryCase(t, x, first.v, summaryRepository, number)
+	}
+	return seed
+}
+
+// Stop ends the pull request's round with an error of class and no retry time,
+// and ends the round's queue job when settled is true.
+func (s *SummarySeed) Stop(t *testing.T, number int, class string, settled bool) {
+	t.Helper()
+	c := s.cases[number]
+	requireOK(t, c.x.Backend.RunVerificationDelivery(c.v.ctx, c.args, func(d *core.VerificationDelivery, save func(string, core.VerificationDelivery) error) error {
+		if err := save("attempt", *d); err != nil {
+			return err
+		}
+		next := *d
+		next.ErrorClass, next.NextAttemptAt = class, nil
+		return save("fail", next)
+	}))
+	if settled {
+		c.settle(t)
+	}
+}
+
+// Settle ends the pull request's unfinished queue job.
+func (s *SummarySeed) Settle(t *testing.T, number int) {
+	t.Helper()
+	s.cases[number].settle(t)
+}
+
+// Publish delivers the pull request's pending summary.
+func (s *SummarySeed) Publish(t *testing.T, number int) {
+	t.Helper()
+	c := s.cases[number]
+	requireOK(t, c.x.Backend.RunVerificationDelivery(c.v.ctx, c.args, func(d *core.VerificationDelivery, save func(string, core.VerificationDelivery) error) error {
+		if err := save("attempt", *d); err != nil {
+			return err
+		}
+		next := *d
+		next.ErrorClass, next.ObservedHead, next.ObservedDigest = "", d.TargetHead, d.TargetDigest
+		return save("publish", next)
+	}))
+}
+
+// Delivery is the pull request's newest summary.
+func (s *SummarySeed) Delivery(t *testing.T, number int) core.VerificationDelivery {
+	t.Helper()
+	return s.cases[number].read(t)
+}
+
+// Job is the pull request's queue job.
+func (s *SummarySeed) Job(t *testing.T, number int) logqueue.Job {
+	t.Helper()
+	return s.cases[number].job(t)
+}
+
+// Snapshot is everything a refused act must leave alone: every summary, every
+// queue job's head and the task's ledger.
+func (s *SummarySeed) Snapshot(t *testing.T) string {
+	t.Helper()
+	var out strings.Builder
+	for _, number := range slices.Sorted(maps.Keys(s.cases)) {
+		fmt.Fprintf(&out, "%s\n%d\n", verificationBytes(s.Delivery(t, number)), s.Job(t, number).Head)
+	}
+	c := s.cases[s.first]
+	fmt.Fprintf(&out, "%s", verificationBytes(listEventsOK(t, c.x.Backend, c.v.ctx, s.TaskID)))
+	return out.String()
 }
