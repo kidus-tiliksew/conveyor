@@ -2296,9 +2296,9 @@ func TestCodexLegacyArtifactIsReportOnlyForDefaultMultiToolInstall(t *testing.T)
 }
 
 // No `conveyor skills install` call replaces a skill file that Conveyor did not
-// write. Each case runs the whole command, compares the home directory before
-// and after the refusal, and then shows that the same command writes once the
-// refused file is moved aside.
+// write, and force covers only managed files. Each case runs the whole command
+// in its own home directory. A refusal or a list must leave that directory as
+// it was. A later call must write, which shows that the refusal held it back.
 func TestSkillsInstallRejectsAdoptAndProtectsUnmarkedFiles(t *testing.T) {
 	previous := releaseinfo.Version
 	t.Cleanup(func() { releaseinfo.Version = previous })
