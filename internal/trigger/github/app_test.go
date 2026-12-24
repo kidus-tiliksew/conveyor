@@ -296,6 +296,69 @@ func TestRequireRepositoryCoverageReadFailures(t *testing.T) {
 	}
 }
 
+// TestAppMalformedPermissionsKeepTheTokenSecret: GitHub answered with a live
+// token and permissions that Conveyor cannot read. The token is refused, and
+// it is still a secret. An answer without permissions grants nothing and is
+// accepted.
+func TestAppMalformedPermissionsKeepTheTokenSecret(t *testing.T) {
+	_, private := appTestKey(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	app := core.WorkspaceGitHubAppCredential{WorkspaceGitHubAppStatus: core.WorkspaceGitHubAppStatus{Connected: true, WorkspaceID: "demo", AppID: 41, InstallationID: 12}, PrivateKey: private}
+	for i, c := range []struct {
+		name, permissions string
+		refused           bool
+	}{
+		{"a value that is not a string", `,"permissions":{"metadata":"read","deployments":true}`, true},
+		{"not an object", `,"permissions":["deployments"]`, true},
+		{"absent", ``, false},
+		{"null", `,"permissions":null`, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			candidate := fmt.Sprintf("opaque candidate %d of %d", i, now.UnixNano())
+			hidden := func() bool {
+				t.Helper()
+				clean, _, err := redact.Text(t.Context(), nil, "before "+candidate+" after")
+				if err != nil {
+					t.Fatal(err)
+				}
+				return !strings.Contains(clean, candidate)
+			}
+			// Only its registration can make this text a secret.
+			if hidden() {
+				t.Fatal("the redactor hides the candidate before any answer")
+			}
+			answer := fmt.Sprintf(`{"token":%q,"expires_at":%q%s}`, candidate, now.Add(time.Hour).Format(time.RFC3339), c.permissions)
+			mints := 0
+			client := &AppClient{Now: func() time.Time { return now }, Runner: func(string, string) AppRunner {
+				return func(context.Context, ...string) ([]byte, error) { mints++; return []byte(answer), nil }
+			}}
+			token, permissions, err := client.TokenWithPermissions(t.Context(), "demo", app)
+			if !hidden() {
+				t.Fatal("a live candidate token escaped redaction")
+			}
+			if !c.refused {
+				if err != nil || token != candidate || len(permissions) != 0 || len(client.cache) != 1 || mints != 1 {
+					t.Fatalf("permissions=%v cached=%d mints=%d err=%v, want a token without grants", permissions, len(client.cache), mints, err)
+				}
+				return
+			}
+			if ErrorCategory(err) != ForgeResponse || token != "" || permissions != nil || len(client.cache) != 0 || mints != 1 {
+				t.Fatalf("category=%s permissions=%v cached=%d mints=%d, want a refusal and no cached token", ErrorCategory(err), permissions, len(client.cache), mints)
+			}
+			for _, part := range []string{candidate, "opaque", "metadata", "deployments", "read", "true", now.Add(time.Hour).Format(time.RFC3339)} {
+				if strings.Contains(err.Error(), part) {
+					t.Fatal("the error holds a part of the answer")
+				}
+			}
+			answer = fmt.Sprintf(`{"token":"next-private-token","expires_at":%q,"permissions":{"deployments":"read"}}`, now.Add(time.Hour).Format(time.RFC3339))
+			token, permissions, err = client.TokenWithPermissions(t.Context(), "demo", app)
+			if err != nil || token != "next-private-token" || !maps.Equal(permissions, map[string]string{"deployments": "read"}) || mints != 2 {
+				t.Fatalf("mint after the refusal: permissions=%v mints=%d err=%v", permissions, mints, err)
+			}
+		})
+	}
+}
+
 // appCall is one GitHub request with the kind of credential it carried.
 type appCall struct{ method, endpoint, credential string }
 

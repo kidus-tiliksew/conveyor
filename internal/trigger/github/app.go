@@ -182,9 +182,9 @@ func (c *AppClient) TokenWithPermissions(ctx context.Context, workspace string, 
 		return "", nil, appOperationError(workspace, err)
 	}
 	var result struct {
-		Token       string            `json:"token"`
-		ExpiresAt   time.Time         `json:"expires_at"`
-		Permissions map[string]string `json:"permissions"`
+		Token       string          `json:"token"`
+		ExpiresAt   time.Time       `json:"expires_at"`
+		Permissions json.RawMessage `json:"permissions"`
 	}
 	if json.Unmarshal(raw, &result) != nil {
 		return "", nil, forgeResponseError("invalid GitHub App token response")
@@ -197,11 +197,18 @@ func (c *AppClient) TokenWithPermissions(ctx context.Context, workspace string, 
 	if result.Token == "" || !result.ExpiresAt.After(now.Add(5*time.Minute)) || result.ExpiresAt.After(now.Add(time.Hour)) {
 		return "", nil, forgeResponseError("invalid GitHub App token expiry")
 	}
+	// The permissions are decoded only now, so a value Conveyor cannot read
+	// never keeps a live token from being registered above. GitHub may leave
+	// them out, which grants nothing.
+	var permissions map[string]string
+	if len(result.Permissions) > 0 && json.Unmarshal(result.Permissions, &permissions) != nil {
+		return "", nil, forgeResponseError("invalid GitHub App token permissions")
+	}
 	if c.cache == nil {
 		c.cache = map[string]cachedAppToken{}
 	}
-	c.cache[workspace] = cachedAppToken{fingerprint, result.Token, result.Permissions, result.ExpiresAt}
-	return result.Token, maps.Clone(result.Permissions), nil
+	c.cache[workspace] = cachedAppToken{fingerprint, result.Token, permissions, result.ExpiresAt}
+	return result.Token, maps.Clone(permissions), nil
 }
 func (c *AppClient) Invalidate(workspace string) {
 	c.mu.Lock()
