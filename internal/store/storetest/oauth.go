@@ -197,9 +197,9 @@ func requireOAuthError(t *testing.T, err, want error, what string) {
 	}
 }
 
-// noActor is a context with no actor: every OAuth writer that appends an
-// audit event must refuse it before any state changes (component-persistence
-// invariant 17).
+// noActor is a context with no actor. An owner's own revocation must refuse
+// it before any state changes. The token and revocation routes call the store
+// this way, so their writers must accept it.
 func noActor(t *testing.T) context.Context { return t.Context() }
 
 // runOAuth proves the OAuth store contract on every backend
@@ -221,6 +221,8 @@ func runOAuth(t *testing.T, factory Factory) {
 	t.Run("LongClientID", func(t *testing.T) { runOAuthLongClientID(t, newOAuthCase(t, factory)) })
 	t.Run("OrdinaryMetadata", func(t *testing.T) { runOAuthOrdinaryMetadata(t, newOAuthCase(t, factory)) })
 	t.Run("AuditFailureRollsBack", func(t *testing.T) { runOAuthAuditFailure(t, newOAuthCase(t, factory)) })
+	t.Run("GrantAuditOrigin", func(t *testing.T) { runOAuthGrantAuditOrigin(t, factory) })
+	t.Run("GrantAuditRollback", func(t *testing.T) { runOAuthGrantAuditRollback(t, factory) })
 }
 
 // runOAuthDynamicClients proves registration, live lookup, the 24-hour
@@ -290,8 +292,8 @@ func runOAuthDynamicClients(t *testing.T, c *oauthCase) {
 }
 
 // runOAuthCodeExchange proves code issuance, the 60-second deadline, every
-// binding refusal, single use, the first pair's lifetimes, live owner status,
-// and that a missing actor consumes nothing (req-mcp-oauth AC-3.3, AC-4.1).
+// binding refusal, single use, the first pair's lifetimes, and live owner
+// status (req-mcp-oauth AC-3.3, AC-4.1).
 func runOAuthCodeExchange(t *testing.T, c *oauthCase) {
 	client := c.client(t, "Exchange Client")
 	before := time.Now().UTC()
@@ -317,10 +319,6 @@ func runOAuthCodeExchange(t *testing.T, c *oauthCase) {
 	} {
 		_, err := c.st.ExchangeOAuthAuthorizationCode(c.ctx, refused.exchange)
 		requireOAuthError(t, err, store.ErrOAuthCodeInvalid, refused.name)
-	}
-	// A missing actor fails before anything commits: the code stays unused.
-	if _, err := c.st.ExchangeOAuthAuthorizationCode(noActor(t), oauthExchange(value, client.ID)); err == nil {
-		t.Fatal("an exchange without an actor succeeded")
 	}
 	if got := c.events(t, store.OAuthEventGrantCreated); len(got) != 0 {
 		t.Fatalf("refused exchanges appended %d grant events", len(got))
@@ -460,9 +458,6 @@ func runOAuthRefresh(t *testing.T, c *oauthCase) {
 		_, err := c.st.RefreshOAuthTokens(c.ctx, refused.exchange)
 		requireOAuthError(t, err, store.ErrOAuthTokenInvalid, refused.name)
 	}
-	if _, err := c.refresh(noActor(t), first); err == nil {
-		t.Fatal("a refresh without an actor succeeded")
-	}
 	second, err := c.refresh(c.ctx, first)
 	requireOK(t, err)
 	if second.GrantID != first.GrantID || second.AccessToken == first.AccessToken || second.RefreshToken == first.RefreshToken {
@@ -474,14 +469,8 @@ func runOAuthRefresh(t *testing.T, c *oauthCase) {
 	_, err = c.st.RefreshOAuthTokens(c.ctx, store.OAuthRefreshExchange{RefreshToken: first.RefreshToken, ClientID: oauthCIMD, Resource: oauthResource})
 	requireOAuthError(t, err, store.ErrOAuthTokenInvalid, "rotated token for another client")
 	c.requireAccess(t, second.AccessToken, second.OAuthTokenPair)
-	// A replay whose audit cannot commit leaves the grant live and does not
-	// claim a committed reuse refusal.
-	if _, err := c.refresh(noActor(t), first); err == nil || errors.Is(err, store.ErrOAuthRefreshTokenReused) {
-		t.Fatalf("a replay without an actor err=%v, want a failure that is not a committed reuse refusal", err)
-	}
-	c.requireAccess(t, second.AccessToken, second.OAuthTokenPair)
 	if got := c.events(t, store.OAuthEventRefreshReuseDetected); len(got) != 0 {
-		t.Fatalf("a rolled-back replay appended %d reuse events", len(got))
+		t.Fatalf("refused refreshes appended %d reuse events", len(got))
 	}
 
 	_, err = c.refresh(c.ctx, first)
@@ -733,6 +722,9 @@ func runOAuthOwnerGrants(t *testing.T, c *oauthCase) {
 		t.Fatalf("revocation events=%d, want one for the one revocation", len(revokedEvents))
 	}
 	requirePayload(t, revokedEvents[0], map[string]any{"grant_id": mine.GrantID, "user_id": c.owner.ID, "client_id": client.ID, "client_name": client.Name})
+	if revokedEvents[0].ActorID != store.UserActorID(c.owner.ID) || revokedEvents[0].ActorRole != core.ActorUser {
+		t.Fatalf("own revocation actor=%s/%s, want the signed-in owner %s", revokedEvents[0].ActorID, revokedEvents[0].ActorRole, c.owner.ID)
+	}
 	c.requireAccess(t, theirs.AccessToken, theirs.OAuthTokenPair)
 }
 
@@ -745,10 +737,6 @@ func runOAuthTokenRevocation(t *testing.T, c *oauthCase) {
 	byRefresh := c.grant(t, c.owner.ID, client.ID, client.Name)
 	requireOK(t, c.st.RevokeOAuthToken(c.ctx, client.ID, "cv_oat_unknown_value"))
 	requireOK(t, c.st.RevokeOAuthToken(c.ctx, oauthCIMD, byAccess.AccessToken))
-	c.requireAccess(t, byAccess.AccessToken, byAccess.OAuthTokenPair)
-	if err := c.st.RevokeOAuthToken(noActor(t), client.ID, byAccess.AccessToken); err == nil {
-		t.Fatal("a token revocation without an actor succeeded")
-	}
 	c.requireAccess(t, byAccess.AccessToken, byAccess.OAuthTokenPair)
 	if got := c.events(t, store.OAuthEventGrantRevoked); len(got) != 0 {
 		t.Fatalf("no-op revocations appended %d events", len(got))
@@ -1270,6 +1258,417 @@ func runOAuthAuditFailure(t *testing.T, c *oauthCase) {
 	if kinds[store.OAuthEventGrantCreated] != 1 || len(kinds) != 1 {
 		t.Fatalf("OAuth audit kinds=%v, want only the one committed grant event", kinds)
 	}
+}
+
+// runOAuthGrantAuditOrigin proves whom a grant event names. A tool redeems a
+// code, reuses a spent refresh token, or gives up its token with no signed-in
+// person, so each event must name the grant's owner even when the call carries
+// no actor or another person's. Every case has its own fixture, because one
+// case's event would change the exact counts of the next.
+func runOAuthGrantAuditOrigin(t *testing.T, factory Factory) {
+	acts := []struct {
+		name string
+		run  func(*testing.T, *oauthCase, context.Context)
+	}{
+		{"Exchange", auditOriginExchange},
+		{"Reuse", auditOriginReuse},
+		{"Revoke", auditOriginRevoke},
+	}
+	for _, act := range acts {
+		t.Run(act.name+"/Bare", func(t *testing.T) {
+			c := newOAuthCase(t, factory)
+			act.run(t, c, c.bareContext(t))
+		})
+		t.Run(act.name+"/OtherPerson", func(t *testing.T) {
+			c := newOAuthCase(t, factory)
+			act.run(t, c, c.otherPersonContext(t))
+		})
+	}
+	t.Run("SpentExpired", func(t *testing.T) { auditOriginSpentExpired(t, newOAuthCase(t, factory)) })
+	t.Run("Rotate", func(t *testing.T) { auditOriginRotate(t, newOAuthCase(t, factory)) })
+	t.Run("Unknown", func(t *testing.T) { auditOriginUnknown(t, newOAuthCase(t, factory)) })
+	t.Run("Foreign", func(t *testing.T) { auditOriginForeign(t, newOAuthCase(t, factory)) })
+	t.Run("Repeat", func(t *testing.T) { auditOriginRepeat(t, newOAuthCase(t, factory)) })
+	t.Run("ExpiredAccess", func(t *testing.T) { auditOriginExpiredAccess(t, newOAuthCase(t, factory)) })
+}
+
+// bareContext returns a context that carries no actor.
+func (c *oauthCase) bareContext(t *testing.T) context.Context {
+	t.Helper()
+	ctx := noActor(t)
+	if actor := store.ActorFromContext(ctx); actor != (store.Actor{}) {
+		t.Fatalf("the bare context carries the actor %+v", actor)
+	}
+	return ctx
+}
+
+// otherPersonContext returns a context bound to an active person who is not
+// the owner of the case's grants.
+func (c *oauthCase) otherPersonContext(t *testing.T) context.Context {
+	t.Helper()
+	other := c.user(t, "oauth-audit-other@example.test")
+	if other.ID == "" || other.ID == c.owner.ID || other.Status != "active" {
+		t.Fatalf("other person=%+v, want an active person who is not the owner %s", other, c.owner.ID)
+	}
+	ctx := userContext(t.Context(), other.ID)
+	if actor := store.ActorFromContext(ctx); actor.ID != store.UserActorID(other.ID) || actor.Role != core.ActorUser {
+		t.Fatalf("the other person's context carries the actor %+v", actor)
+	}
+	return ctx
+}
+
+// oauthEventText renders one event for an exact comparison of two reads.
+func oauthEventText(t *testing.T, event core.Event) string {
+	t.Helper()
+	raw, err := json.Marshal(event)
+	requireOK(t, err)
+	return string(raw)
+}
+
+// requireOneGrantEvent requires that exactly one OAuth event followed before,
+// that every earlier event is unchanged, and that the new event has kind,
+// names grantID, and records the case's owner as a user.
+func (c *oauthCase) requireOneGrantEvent(t *testing.T, before []core.Event, kind, grantID string) {
+	t.Helper()
+	after := c.hooks.events(t, c.ctx)
+	if len(after) != len(before)+1 {
+		t.Fatalf("the act appended %d events, want exactly 1", len(after)-len(before))
+	}
+	stored := map[int64]string{}
+	for _, event := range after {
+		stored[event.ID] = oauthEventText(t, event)
+	}
+	if len(stored) != len(after) {
+		t.Fatalf("%d events share %d IDs", len(after), len(stored))
+	}
+	earlier := map[int64]bool{}
+	for _, event := range before {
+		if stored[event.ID] != oauthEventText(t, event) {
+			t.Fatalf("earlier event %d changed to %q", event.ID, stored[event.ID])
+		}
+		earlier[event.ID] = true
+	}
+	for _, event := range after {
+		if earlier[event.ID] {
+			continue
+		}
+		if event.Kind != kind {
+			t.Fatalf("event kind=%s, want %s", event.Kind, kind)
+		}
+		requirePayload(t, event, map[string]any{"grant_id": grantID})
+		if event.ActorID != store.UserActorID(c.owner.ID) {
+			t.Fatalf("%s actor ID=%q, want the grant's owner %q", kind, event.ActorID, store.UserActorID(c.owner.ID))
+		}
+		if event.ActorRole != core.ActorUser {
+			t.Fatalf("%s actor role=%q, want %q", kind, event.ActorRole, core.ActorUser)
+		}
+	}
+}
+
+// requireNoGrantEvent requires that the whole OAuth ledger equals before.
+func (c *oauthCase) requireNoGrantEvent(t *testing.T, before []core.Event, what string) {
+	t.Helper()
+	after := c.hooks.events(t, c.ctx)
+	if len(after) != len(before) {
+		t.Fatalf("%s appended %d events, want 0", what, len(after)-len(before))
+	}
+	for i := range before {
+		if oauthEventText(t, after[i]) != oauthEventText(t, before[i]) {
+			t.Fatalf("%s changed event %d: %+v, was %+v", what, i, after[i], before[i])
+		}
+	}
+}
+
+// oauthState renders every stored OAuth row, the owner's live grants, and one
+// client. A caller reads it before any access check, because an access check
+// stamps the grant's last use.
+func (c *oauthCase) oauthState(t *testing.T, clientID string) []string {
+	t.Helper()
+	var state []string
+	for _, row := range c.hooks.rows(t, c.ctx) {
+		state = append(state, fmt.Sprintf("row %s %s %x %s", row.Table, row.ID, row.Digest, row.Text))
+	}
+	if len(state) == 0 {
+		t.Fatal("the fixture reads no stored OAuth row")
+	}
+	grants, err := c.st.ListOwnOAuthGrants(c.ctx, c.owner.ID)
+	requireOK(t, err)
+	for _, grant := range grants {
+		state = append(state, fmt.Sprintf("live grant %s %s", grant.ID, oauthJSONText(t, grant)))
+	}
+	client, err := c.st.GetOAuthClient(c.ctx, clientID)
+	requireOK(t, err)
+	state = append(state, "client "+oauthJSONText(t, client))
+	slices.Sort(state)
+	return state
+}
+
+func oauthJSONText(t *testing.T, value any) string {
+	t.Helper()
+	raw, err := json.Marshal(value)
+	requireOK(t, err)
+	return string(raw)
+}
+
+func requireSameOAuthState(t *testing.T, after, before []string, what string) {
+	t.Helper()
+	if !slices.Equal(after, before) {
+		t.Fatalf("%s changed stored state:\n%s\nwas:\n%s", what, strings.Join(after, "\n"), strings.Join(before, "\n"))
+	}
+}
+
+// requireLive requires that the grant is listed and its access token works.
+func (c *oauthCase) requireLive(t *testing.T, pair core.IssuedOAuthTokenPair) {
+	t.Helper()
+	if _, ok := c.grantOf(t, c.owner.ID, pair.GrantID); !ok {
+		t.Fatalf("grant %s is not listed, want live", pair.GrantID)
+	}
+	c.requireAccess(t, pair.AccessToken, pair.OAuthTokenPair)
+}
+
+// requireGone requires that the grant left the live list and that its access
+// token and its current refresh token are refused.
+func (c *oauthCase) requireGone(t *testing.T, ctx context.Context, pair core.IssuedOAuthTokenPair) {
+	t.Helper()
+	if _, ok := c.grantOf(t, c.owner.ID, pair.GrantID); ok {
+		t.Fatalf("grant %s is still listed after its revocation", pair.GrantID)
+	}
+	c.requireAccessRefused(t, pair.AccessToken, "access token of a revoked grant")
+	_, err := c.refresh(ctx, pair)
+	requireOAuthError(t, err, store.ErrOAuthTokenInvalid, "current refresh token of a revoked grant")
+}
+
+func auditOriginExchange(t *testing.T, c *oauthCase, ctx context.Context) {
+	client := c.client(t, "Audit Exchange Client")
+	_, value := c.code(t, c.owner.ID, client.ID, client.Name)
+	before := c.hooks.events(t, c.ctx)
+	wrong := oauthExchange(value, client.ID)
+	wrong.CodeVerifier += "x"
+	_, err := c.st.ExchangeOAuthAuthorizationCode(ctx, wrong)
+	requireOAuthError(t, err, store.ErrOAuthCodeInvalid, "exchange with a wrong verifier")
+	c.requireNoGrantEvent(t, before, "a refused exchange")
+	pair, err := c.st.ExchangeOAuthAuthorizationCode(ctx, oauthExchange(value, client.ID))
+	requireOK(t, err)
+	c.remember(pair)
+	if pair.UserID != c.owner.ID {
+		t.Fatalf("pair owner=%s, want the person who approved the code %s", pair.UserID, c.owner.ID)
+	}
+	c.requireOneGrantEvent(t, before, store.OAuthEventGrantCreated, pair.GrantID)
+	c.requireLive(t, pair)
+}
+
+// rotatedGrant returns the spent first pair and the current second pair of a
+// fresh grant of the case's owner.
+func (c *oauthCase) rotatedGrant(t *testing.T, client core.OAuthClient) (core.IssuedOAuthTokenPair, core.IssuedOAuthTokenPair) {
+	t.Helper()
+	spent := c.grant(t, c.owner.ID, client.ID, client.Name)
+	current, err := c.refresh(c.ctx, spent)
+	requireOK(t, err)
+	return spent, current
+}
+
+func auditOriginReuse(t *testing.T, c *oauthCase, ctx context.Context) {
+	client := c.client(t, "Audit Reuse Client")
+	spent, current := c.rotatedGrant(t, client)
+	c.requireLive(t, current)
+	before := c.hooks.events(t, c.ctx)
+	_, err := c.refresh(ctx, spent)
+	requireOAuthError(t, err, store.ErrOAuthRefreshTokenReused, "reuse of a spent refresh token")
+	c.requireOneGrantEvent(t, before, store.OAuthEventRefreshReuseDetected, spent.GrantID)
+	c.requireGone(t, ctx, current)
+	c.requireAccessRefused(t, spent.AccessToken, "first access token after the reuse")
+}
+
+func auditOriginRevoke(t *testing.T, c *oauthCase, ctx context.Context) {
+	client := c.client(t, "Audit Revoke Client")
+	pair := c.grant(t, c.owner.ID, client.ID, client.Name)
+	c.requireLive(t, pair)
+	before := c.hooks.events(t, c.ctx)
+	requireOK(t, c.st.RevokeOAuthToken(ctx, client.ID, pair.AccessToken))
+	c.requireOneGrantEvent(t, before, store.OAuthEventGrantRevoked, pair.GrantID)
+	c.requireGone(t, ctx, pair)
+}
+
+// auditOriginSpentExpired proves that a spent refresh token still revokes the
+// grant after its own expiry: a stolen token must not become harmless to
+// present once it is old.
+func auditOriginSpentExpired(t *testing.T, c *oauthCase) {
+	ctx := c.bareContext(t)
+	client := c.client(t, "Audit Spent Client")
+	spent, current := c.rotatedGrant(t, client)
+	c.hooks.age(t, c.ctx, OAuthTokensTable, spent.RefreshTokenID, core.OAuthRefreshTokenLifetime+time.Minute)
+	c.requireLive(t, current)
+	before := c.hooks.events(t, c.ctx)
+	_, err := c.refresh(ctx, spent)
+	requireOAuthError(t, err, store.ErrOAuthRefreshTokenReused, "reuse of a spent and expired refresh token")
+	c.requireOneGrantEvent(t, before, store.OAuthEventRefreshReuseDetected, spent.GrantID)
+	c.requireGone(t, ctx, current)
+}
+
+// auditOriginRotate proves that an ordinary refresh needs no actor and writes
+// no event. The reuse that follows shows that the same ledger read sees one.
+func auditOriginRotate(t *testing.T, c *oauthCase) {
+	ctx := c.bareContext(t)
+	client := c.client(t, "Audit Rotate Client")
+	first := c.grant(t, c.owner.ID, client.ID, client.Name)
+	before := c.hooks.events(t, c.ctx)
+	_, err := c.st.RefreshOAuthTokens(ctx, store.OAuthRefreshExchange{RefreshToken: "cv_ort_unknown_value", ClientID: client.ID, Resource: oauthResource})
+	requireOAuthError(t, err, store.ErrOAuthTokenInvalid, "refresh by an unknown token")
+	second, err := c.refresh(ctx, first)
+	requireOK(t, err)
+	c.requireNoGrantEvent(t, before, "an ordinary refresh")
+	if second.GrantID != first.GrantID || second.AccessToken == first.AccessToken || second.RefreshToken == first.RefreshToken {
+		t.Fatalf("rotation did not issue a fresh pair on the same grant: %+v", second.OAuthTokenPair)
+	}
+	c.requireLive(t, second)
+	_, err = c.refresh(ctx, first)
+	requireOAuthError(t, err, store.ErrOAuthRefreshTokenReused, "reuse after the rotation")
+	c.requireOneGrantEvent(t, before, store.OAuthEventRefreshReuseDetected, first.GrantID)
+}
+
+// auditOriginNoop proves that revoke answers nil and changes no row, live
+// grant, client, or event, and that the matching revocation right after it
+// appends one event to the same ledger and ends the grant.
+func auditOriginNoop(t *testing.T, c *oauthCase, what string, revoke func(context.Context, core.OAuthClient, core.IssuedOAuthTokenPair) error) {
+	ctx := c.bareContext(t)
+	client := c.client(t, "Audit No-op Client")
+	pair := c.grant(t, c.owner.ID, client.ID, client.Name)
+	before, state := c.hooks.events(t, c.ctx), c.oauthState(t, client.ID)
+	if err := revoke(ctx, client, pair); err != nil {
+		t.Fatalf("%s err=%v, want nil", what, err)
+	}
+	requireSameOAuthState(t, c.oauthState(t, client.ID), state, what)
+	c.requireNoGrantEvent(t, before, what)
+	c.requireLive(t, pair)
+	requireOK(t, c.st.RevokeOAuthToken(ctx, client.ID, pair.AccessToken))
+	c.requireOneGrantEvent(t, before, store.OAuthEventGrantRevoked, pair.GrantID)
+	c.requireGone(t, ctx, pair)
+}
+
+func auditOriginUnknown(t *testing.T, c *oauthCase) {
+	auditOriginNoop(t, c, "revocation of an unknown token", func(ctx context.Context, client core.OAuthClient, _ core.IssuedOAuthTokenPair) error {
+		return c.st.RevokeOAuthToken(ctx, client.ID, "cv_oat_unknown_value")
+	})
+}
+
+func auditOriginForeign(t *testing.T, c *oauthCase) {
+	auditOriginNoop(t, c, "revocation of another client's token", func(ctx context.Context, _ core.OAuthClient, pair core.IssuedOAuthTokenPair) error {
+		return c.st.RevokeOAuthToken(ctx, oauthCIMD, pair.AccessToken)
+	})
+}
+
+// auditOriginRepeat proves that a second revocation, by either token, changes
+// nothing after the first one wrote its event.
+func auditOriginRepeat(t *testing.T, c *oauthCase) {
+	ctx := c.bareContext(t)
+	client := c.client(t, "Audit Repeat Client")
+	pair := c.grant(t, c.owner.ID, client.ID, client.Name)
+	c.requireLive(t, pair)
+	first := c.hooks.events(t, c.ctx)
+	requireOK(t, c.st.RevokeOAuthToken(ctx, client.ID, pair.AccessToken))
+	c.requireOneGrantEvent(t, first, store.OAuthEventGrantRevoked, pair.GrantID)
+	before, state := c.hooks.events(t, c.ctx), c.oauthState(t, client.ID)
+	for _, token := range []string{pair.AccessToken, pair.RefreshToken} {
+		requireOK(t, c.st.RevokeOAuthToken(ctx, client.ID, token))
+		requireSameOAuthState(t, c.oauthState(t, client.ID), state, "a repeated revocation")
+		c.requireNoGrantEvent(t, before, "a repeated revocation")
+	}
+	c.requireGone(t, ctx, pair)
+}
+
+// auditOriginExpiredAccess proves that an expired access token still revokes
+// its grant, because the grant's refresh token can still be live. The second
+// grant, aged the same way, shows that expiry alone ends no grant.
+func auditOriginExpiredAccess(t *testing.T, c *oauthCase) {
+	ctx := c.bareContext(t)
+	client := c.client(t, "Audit Expired Client")
+	revoked := c.grant(t, c.owner.ID, client.ID, client.Name)
+	control := c.grant(t, c.owner.ID, client.ID, client.Name)
+	for _, pair := range []core.IssuedOAuthTokenPair{revoked, control} {
+		c.requireLive(t, pair)
+		c.hooks.age(t, c.ctx, OAuthTokensTable, pair.AccessTokenID, core.OAuthAccessTokenLifetime+time.Second)
+		c.requireAccessRefused(t, pair.AccessToken, "expired access token")
+		if _, ok := c.grantOf(t, c.owner.ID, pair.GrantID); !ok {
+			t.Fatalf("grant %s left the live list when its access token expired", pair.GrantID)
+		}
+	}
+	before := c.hooks.events(t, c.ctx)
+	requireOK(t, c.st.RevokeOAuthToken(ctx, client.ID, revoked.AccessToken))
+	c.requireOneGrantEvent(t, before, store.OAuthEventGrantRevoked, revoked.GrantID)
+	c.requireGone(t, ctx, revoked)
+	next, err := c.refresh(ctx, control)
+	requireOK(t, err)
+	c.requireLive(t, next)
+}
+
+// runOAuthGrantAuditRollback fails the audit append of each act that needs no
+// actor, and proves that the act leaves every row and event as it was, so the
+// same input works on the next try.
+func runOAuthGrantAuditRollback(t *testing.T, factory Factory) {
+	// rollback runs act with a failing append and compares the state around it.
+	rollback := func(t *testing.T, c *oauthCase, clientID string, act func(context.Context) error) []core.Event {
+		t.Helper()
+		reached := 0
+		failing := store.WithIdentityTestHook(c.bareContext(t), func(stage string) error {
+			if stage != store.IdentityHookOAuthAudit {
+				return nil
+			}
+			reached++
+			return errInjectedOAuthAudit
+		})
+		before, state := c.hooks.events(t, c.ctx), c.oauthState(t, clientID)
+		err := act(failing)
+		requireOAuthError(t, err, errInjectedOAuthAudit, "act whose audit append fails")
+		if errors.Is(err, store.ErrOAuthRefreshTokenReused) {
+			t.Fatal("a rolled-back reuse claims a committed revocation")
+		}
+		if reached == 0 {
+			t.Fatal("the act never reached its audit append")
+		}
+		requireSameOAuthState(t, c.oauthState(t, clientID), state, "a rolled-back act")
+		c.requireNoGrantEvent(t, before, "a rolled-back act")
+		return before
+	}
+	t.Run("Exchange", func(t *testing.T) {
+		c := newOAuthCase(t, factory)
+		client := c.client(t, "Rollback Exchange Client")
+		_, value := c.code(t, c.owner.ID, client.ID, client.Name)
+		before := rollback(t, c, client.ID, func(ctx context.Context) error {
+			_, err := c.st.ExchangeOAuthAuthorizationCode(ctx, oauthExchange(value, client.ID))
+			return err
+		})
+		pair, err := c.st.ExchangeOAuthAuthorizationCode(c.bareContext(t), oauthExchange(value, client.ID))
+		requireOK(t, err)
+		c.remember(pair)
+		c.requireOneGrantEvent(t, before, store.OAuthEventGrantCreated, pair.GrantID)
+		c.requireLive(t, pair)
+	})
+	t.Run("Reuse", func(t *testing.T) {
+		c := newOAuthCase(t, factory)
+		client := c.client(t, "Rollback Reuse Client")
+		spent, current := c.rotatedGrant(t, client)
+		before := rollback(t, c, client.ID, func(ctx context.Context) error {
+			_, err := c.refresh(ctx, spent)
+			return err
+		})
+		c.requireLive(t, current)
+		_, err := c.refresh(c.bareContext(t), spent)
+		requireOAuthError(t, err, store.ErrOAuthRefreshTokenReused, "reuse after a rolled-back reuse")
+		c.requireOneGrantEvent(t, before, store.OAuthEventRefreshReuseDetected, spent.GrantID)
+		c.requireGone(t, c.bareContext(t), current)
+	})
+	t.Run("Revoke", func(t *testing.T) {
+		c := newOAuthCase(t, factory)
+		client := c.client(t, "Rollback Revoke Client")
+		pair := c.grant(t, c.owner.ID, client.ID, client.Name)
+		before := rollback(t, c, client.ID, func(ctx context.Context) error {
+			return c.st.RevokeOAuthToken(ctx, client.ID, pair.AccessToken)
+		})
+		c.requireLive(t, pair)
+		requireOK(t, c.st.RevokeOAuthToken(c.bareContext(t), client.ID, pair.AccessToken))
+		c.requireOneGrantEvent(t, before, store.OAuthEventGrantRevoked, pair.GrantID)
+		c.requireGone(t, c.bareContext(t), pair)
+	})
 }
 
 // requireSecretFree fails when value, rendered as text or JSON, holds an
