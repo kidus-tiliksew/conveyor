@@ -63,14 +63,15 @@ func workspaceCommand(use, text string, args cobra.PositionalArgs, run func(*cob
 
 // workspaceArgs accepts exactly count arguments. An ID becomes one path
 // segment, so an ID that a server or proxy could read as another path is
-// refused before any request.
+// refused before any request. The server trims an ID, so one with space around
+// it would name another workspace than the answer does.
 func workspaceArgs(count int) cobra.PositionalArgs {
 	return func(_ *cobra.Command, args []string) error {
 		if len(args) != count {
 			return errors.New(workspaceArgumentText)
 		}
 		for _, id := range args {
-			if strings.TrimSpace(id) == "" || id == "." || id == ".." || strings.Contains(id, "/") || strings.ContainsFunc(id, unicode.IsControl) {
+			if id == "" || strings.TrimSpace(id) != id || id == "." || id == ".." || strings.Contains(id, "/") || strings.ContainsFunc(id, unicode.IsControl) {
 				return errors.New(workspaceArgumentText)
 			}
 		}
@@ -134,7 +135,7 @@ func runWorkspaceArchive(cmd *cobra.Command, c *client, id string, terminal bool
 	if _, err := fmt.Fprintf(out, "Conveyor archived workspace %s. Your default workspace stays the same.\n", terminalToken(id)); err != nil {
 		return errors.New(workspaceUncertainText)
 	}
-	if _, err := fmt.Fprintf(out, "To restore this workspace, run conveyor --server %s workspace restore %s.\n", c.base, terminalToken(id)); err != nil {
+	if _, err := fmt.Fprintf(out, "To restore this workspace, run conveyor --server %s workspace restore %s.\n", shellWord(c.base), terminalToken(id)); err != nil {
 		return errors.New(workspaceUncertainText)
 	}
 	return nil

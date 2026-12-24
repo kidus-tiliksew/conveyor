@@ -501,7 +501,10 @@ func TestWorkspaceNameRead(t *testing.T) {
 		"server error":    answerWith(503, "busy"),
 	} {
 		f.answers[alphaRecord] = answer
-		// A prompt here would ask for the name of the wrong record.
+		f.forget()
+		if output, _ := f.archive("alpha", "Alpha  Ops\n"); strings.Contains(output, "Type the workspace name") {
+			t.Fatalf("%s: prompt for the wrong record: %q", name, output)
+		}
 		f.refused(name, badPreviewText, []string{alphaPreview, alphaRecord}, func() (string, error) { return f.archive("alpha", "Alpha  Ops\n") })
 	}
 }
@@ -629,16 +632,20 @@ func TestWorkspaceTerminal(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer device.Close()
-	for name, input := range map[string]io.Reader{"pipe": read, "character device": device, "reader": strings.NewReader("Alpha  Ops\n")} {
-		output := f.refused(name, noTerminalText, archiveSteps[:4], func() (string, error) {
+	through := func(input io.Reader) func() (string, error) {
+		return func() (string, error) {
 			return (&workspaceTerminal{server: f.workspaceServer}).run(input, "workspace", "archive", "alpha")
-		})
+		}
+	}
+	_, pipeErr := through(read)()
+	if left, err := io.ReadAll(read); err != nil || string(left) != "Alpha  Ops\n" {
+		t.Fatalf("pipe reaches read: %q left, error = %v, command error = %v", left, err, pipeErr)
+	}
+	for name, input := range map[string]io.Reader{"pipe": read, "character device": device, "reader": strings.NewReader("Alpha  Ops\n")} {
+		output := f.refused(name, noTerminalText, archiveSteps[:4], through(input))
 		if !strings.Contains(output, "Unfinished tasks: 3\nLive claims: 2\n") {
 			t.Fatalf("%s: counts are missing in %q", name, output)
 		}
-	}
-	if left, err := io.ReadAll(read); err != nil || string(left) != "Alpha  Ops\n" {
-		t.Fatalf("pipe reaches read: %q left, error = %v", left, err)
 	}
 }
 
@@ -662,8 +669,8 @@ func TestWorkspaceArchiveTarget(t *testing.T) {
 	f := newWorkspaceFixture(t)
 	const odd = "odd id%2F?#ü"
 	for _, tc := range []struct{ name, saved, environment, flag, selected string }{
-		{"no selection", "", "", "", ""},
 		{"another saved default", "beta", "", "", "beta"},
+		{"no selection", "", "", "", ""},
 		{"the target as default", "alpha", "", "", "alpha"},
 		{"another environment value", "beta", "foreign", "", "foreign"},
 		{"another flag", "beta", "foreign", "foreign-old", "foreign-old"},
@@ -679,12 +686,15 @@ func TestWorkspaceArchiveTarget(t *testing.T) {
 		if _, err := f.run(append(flags, "task", "list")...); err != nil || len(f.requests) != 1 || f.requests[0].Workspace != tc.selected {
 			t.Fatalf("%s: control request: error = %v, requests = %+v", tc.name, err, f.requests)
 		}
-		f.refused(tc.name, noTerminalText, archiveSteps[:4], func() (string, error) { return f.run(append(flags, "workspace", "archive", "alpha")...) })
+		f.forget()
+		piped := func() (string, error) { return f.run(append(flags, "workspace", "archive", "alpha")...) }
+		_, _ = piped()
 		for _, request := range f.requests {
 			if request.Workspace != "alpha" {
 				t.Fatalf("%s: conflicting header on %s: %q", tc.name, request.Label, request.Workspace)
 			}
 		}
+		f.refused(tc.name, noTerminalText, archiveSteps[:4], piped)
 		// The terminal runner covers all three requests with the same choice.
 		f.forget()
 		workspaceFlag, workspaceFlagExplicit = tc.flag, tc.flag != ""
@@ -719,11 +729,11 @@ func TestWorkspaceArchive(t *testing.T) {
 	f := newWorkspaceFixture(t)
 	settings := f.settings()
 	output, err := f.archive("alpha", "Alpha  Ops\n")
-	if err != nil {
-		t.Fatal(err)
-	}
 	if last := f.requests[len(f.requests)-1]; last.Body != `{"name":"Alpha  Ops"}` {
 		t.Fatalf("exact body differs: %s", last.Body)
+	}
+	if err != nil {
+		t.Fatal(err)
 	}
 	want := "This workspace will disappear for everyone. All work in it will stop. Conveyor will delete nothing.\n" +
 		"Unfinished tasks: 3\nLive claims: 2\n" +
@@ -808,6 +818,22 @@ func TestWorkspaceHintServer(t *testing.T) {
 	// The printed command, as a person copies it, restores on that server.
 	if _, err := f.run(strings.Fields(strings.TrimSuffix(hint, ".\n"))...); err != nil || other.find("alpha").Archived || len(f.requests) != 0 {
 		t.Fatalf("the printed command: error = %v, state = %s", err, other.state())
+	}
+	// A shell reads a server path with its own characters as one plain word.
+	const base = "/team$USER's"
+	prefixed := httptest.NewServer(http.StripPrefix(base, http.HandlerFunc(other.serve)))
+	defer prefixed.Close()
+	f.saveLogin(prefixed.URL+base, "owner-token", "")
+	other.reset()
+	serverFlag, serverFlagExplicit = prefixed.URL+base, true
+	output, err = f.archiveOn(&workspaceTerminal{server: other, input: "Alpha  Ops\n"}, "alpha")
+	serverFlag, serverFlagExplicit = "", false
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := strings.TrimSuffix(output[strings.LastIndex(output, "--server ")+len("--server "):], " workspace restore alpha.\n")
+	if word, err := exec.Command("sh", "-c", "printf %s "+server).Output(); err != nil || string(word) != prefixed.URL+base {
+		t.Fatalf("a shell reads the server %s as %q, error = %v", server, word, err)
 	}
 }
 
@@ -908,6 +934,9 @@ func TestWorkspacePageError(t *testing.T) {
 	}
 	check := func(name, text string, steps ...string) {
 		t.Helper()
+		if output, err := f.run("workspace", "archived"); err == nil {
+			t.Fatalf("%s: partial success instead of an error: %q", name, output)
+		}
 		if output := f.refused(name, text, steps, func() (string, error) { return f.run("workspace", "archived") }); output != "" {
 			t.Fatalf("%s: partial list %q", name, output)
 		}
@@ -1107,6 +1136,9 @@ func TestWorkspaceRestoreSettings(t *testing.T) {
 	}
 	refuse(`{"error":"workspace_settings_not_loaded","message":"` + message + `"}`)
 	restore := func() (string, error) { return f.run("workspace", "restore", "alpha") }
+	if _, err := restore(); err == nil || !strings.Contains(err.Error(), "stays archived") {
+		t.Fatalf("the server's reason is missing: %v", err)
+	}
 	f.refused("settings that do not load", message, []string{alphaRestore}, restore)
 	if output, err := f.run("workspace", "archived"); err != nil || !strings.Contains(output, "\nalpha\tAlpha  Ops\t") {
 		t.Fatalf("the workspace is not in the archived list: error = %v, output = %q", err, output)
@@ -1232,6 +1264,9 @@ func TestWorkspaceRefusal(t *testing.T) {
 	// A missing workspace, one that another person operates, and one in the
 	// wrong state read the same, so an answer never tells which one exists.
 	for _, id := range []string{"missing", "foreign", "foreign-old"} {
+		if _, err := archive(id)(); err == nil || err.Error() != hiddenWorkspaceText {
+			t.Fatalf("hidden response differs for %s: %v", id, err)
+		}
 		f.refused("archive "+id, hiddenWorkspaceText, []string{"GET /v1/workspaces/" + id + "/archive-preview"}, archive(id))
 	}
 	for _, id := range []string{"missing", "foreign", "foreign-old", "alpha"} {
@@ -1281,6 +1316,9 @@ func TestWorkspaceSignIn(t *testing.T) {
 			if reaches {
 				steps = []string{label}
 				f.answers[label] = answerWith(401, "raw-body secret-token stale-token")
+				if _, err := run(); err == nil || !strings.Contains(err.Error(), "; a stored credential exists for "+f.URL) {
+					t.Fatalf("%s on %s: missing source: %v", name, label, err)
+				}
 			}
 			f.refused(name+" on "+label, text, steps, run)
 		}
@@ -1388,7 +1426,7 @@ func TestWorkspaceCommands(t *testing.T) {
 	for _, args := range [][]string{{"archive"}, {"archive", "alpha", "beta"}, {"archived", "alpha"}, {"restore"}, {"restore", "alpha", "beta"}} {
 		refuse(badArgumentsText, append([]string{"workspace"}, args...)...)
 	}
-	for _, id := range []string{"", " ", "\t", ".", "..", "a/b", "/", "../beta", "a\nb", "a\x1b", "a\x00", "\u0085x"} {
+	for _, id := range []string{"", " ", " alpha", "alpha ", "\u00a0alpha", "\t", ".", "..", "a/b", "/", "../beta", "a\nb", "a\x1b", "a\x00", "\u0085x"} {
 		refuse(badArgumentsText, "workspace", "archive", id)
 		refuse(badArgumentsText, "workspace", "restore", id)
 	}
