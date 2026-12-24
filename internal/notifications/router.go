@@ -324,9 +324,9 @@ type TaskState struct {
 	// is not by the clock.
 	StallByClock bool
 	// column, when set, returns the task's Board column from the task and
-	// next action this read holds (boardColumn). It reads the task's latest
-	// stage only when it is called and the rule needs it, so a read that
-	// renders no email adds no store read (component-operator-notifications
+	// next action this read holds (store.BoardColumnFor). It reads the task's
+	// latest stage only when it is called and the rule needs it, so a read
+	// that renders no email adds no store read (component-operator-notifications
 	// invariants 10, 11, and 15).
 	column func(ctx context.Context) (BoardColumn, error)
 }
@@ -357,70 +357,24 @@ func (s TaskState) station() func(ctx context.Context) (string, error) {
 	}
 }
 
-// BoardColumn is a column of the dashboard Board
-// (component-web-task-surfaces invariant 5).
-type BoardColumn string
+// BoardColumn and the Column constants are the store's Board columns under the
+// names this package's callers use.
+type BoardColumn = store.BoardColumn
 
-// The Board columns, with the keys the dashboard uses.
 const (
-	ColumnTriage    BoardColumn = "triage"
-	ColumnPlan      BoardColumn = "spec"
-	ColumnImplement BoardColumn = "implement"
-	ColumnVerify    BoardColumn = "verify"
-	ColumnReview    BoardColumn = "review"
-	ColumnMerge     BoardColumn = "merge"
-	ColumnCompleted BoardColumn = "done"
+	ColumnTriage    = store.ColumnTriage
+	ColumnPlan      = store.ColumnPlan
+	ColumnImplement = store.ColumnImplement
+	ColumnVerify    = store.ColumnVerify
+	ColumnReview    = store.ColumnReview
+	ColumnMerge     = store.ColumnMerge
+	ColumnCompleted = store.ColumnCompleted
 )
 
-// boardColumn returns the Board column of a task. It copies the rule of
-// boardColumnFor in web/src/lib/activity.ts, so an email names the column the
-// Board shows (component-operator-notifications invariant 15):
-//
-//   - A merged or closed task is in Completed.
-//   - A next-action kind of merge_approval, merge_execution, check_hold,
-//     merge_conflict, or merging is in Merge.
-//   - A next-action kind of parked or dispatch_exhausted is in Triage.
-//   - Otherwise the stage decides. A queued or running task reads its next
-//     stage before its latest stage. Every other state reads the latest stage
-//     before the next stage. An empty stage reads the other one.
-//   - A stage outside spec, implement, verify, review, and merge is Triage.
-//
-// latest returns the latest stage (store.ActivityMarker.LatestStage). The
-// rule calls it only when the stage decides and the next stage does not
-// settle it alone.
+// boardColumn applies the Board's one column rule, so an email names the
+// column the Board shows.
 func boardColumn(state core.TaskState, nextStage core.Stage, kind string, latest func() (core.Stage, error)) (BoardColumn, error) {
-	if state == core.TaskMerged || state == core.TaskClosed {
-		return ColumnCompleted, nil
-	}
-	switch kind {
-	case "merge_approval", "merge_execution", "check_hold", "merge_conflict", "merging":
-		return ColumnMerge, nil
-	case "parked", "dispatch_exhausted":
-		return ColumnTriage, nil
-	}
-	stage := nextStage
-	if (state != core.TaskQueued && state != core.TaskRunning) || stage == "" {
-		read, err := latest()
-		if err != nil {
-			return "", err
-		}
-		if read != "" {
-			stage = read
-		}
-	}
-	switch stage {
-	case core.StageSpec:
-		return ColumnPlan, nil
-	case core.StageImplement:
-		return ColumnImplement, nil
-	case core.StageVerify:
-		return ColumnVerify, nil
-	case core.StageReview:
-		return ColumnReview, nil
-	case core.StageMerge:
-		return ColumnMerge, nil
-	}
-	return ColumnTriage, nil
+	return store.BoardColumnFor(state, nextStage, kind, latest)
 }
 
 // stationFor returns the belt station of a Board column, or empty for no
@@ -1533,7 +1487,7 @@ func StoreTaskStatesWith(st store.Store, inputs NextActionInputs) TaskStateReade
 		// latest stage is read later, and only when the rule needs it.
 		taskState, nextStage, kind, workspace := task.State, task.NextStage, action.Kind, task.Workspace
 		state.column = func(ctx context.Context) (BoardColumn, error) {
-			return boardColumn(taskState, nextStage, kind, latestStageReader(ctx, st, workspace, taskID))
+			return store.BoardColumnFor(taskState, nextStage, kind, latestStageReader(ctx, st, workspace, taskID))
 		}
 		if action.CurrentOrder != nil {
 			state.OrderID = action.CurrentOrder.ID
