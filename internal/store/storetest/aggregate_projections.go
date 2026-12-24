@@ -3,13 +3,17 @@ package storetest
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/riskpolicy"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
+	"gopkg.in/yaml.v3"
 )
 
 func runEmptyProjections(t *testing.T, x Fixture) {
@@ -215,6 +219,138 @@ func runWorkspaceControl(t *testing.T, x Fixture) {
 	// still hold every removed agent-stage key loads unchanged on every
 	// backend (runtime_planning.go).
 	t.Run("LegacyDirectRouteWorkspaceRowLoads", func(t *testing.T) { runLegacyDirectRouteWorkspaceRowLoads(t, x) })
+	t.Run("RiskModeBootstrap", func(t *testing.T) { runRiskModeBootstrap(t, x) })
+}
+
+// runRiskModeBootstrap holds every backend to one rule for a deployment file and
+// a stored row whose risk policy names no mode. The startup import stores a new
+// row with mode record and the full table. A file with an invalid mode stores no
+// row. A row that already exists without a mode loads as record, and startup
+// keeps its bytes until a person saves it.
+func runRiskModeBootstrap(t *testing.T, x Fixture) {
+	st := x.Backend
+	const custom = "{low: {agent_reviews: 2, human_approvals: 0}, medium: {agent_reviews: 3, human_approvals: 1}, high: {agent_reviews: 4, human_approvals: 2}}"
+	record := func(tiers riskpolicy.Table) *riskpolicy.Settings {
+		return riskpolicy.SettingsFor(riskpolicy.Policy{Mode: riskpolicy.ModeRecord, Tiers: tiers})
+	}
+	customTable := riskpolicy.Table{
+		Low: riskpolicy.Requirement{AgentReviews: 2}, Medium: riskpolicy.Requirement{AgentReviews: 3, HumanApprovals: 1}, High: riskpolicy.Requirement{AgentReviews: 4, HumanApprovals: 2},
+	}
+	// start imports a deployment file as the server does: it loads the file and
+	// reaches the store only when the load succeeds.
+	start := func(t *testing.T, workspace, policy string) (context.Context, *config.Config, bool, error) {
+		t.Helper()
+		ctx := store.WithActor(store.WithWorkspace(context.Background(), workspace), store.SystemActor())
+		path := filepath.Join(t.TempDir(), "conveyor.yaml")
+		document := "workspace: " + workspace + "\ndatabase: {url: \"postgres://db.invalid/conveyor\"}\nexecution_settings: {control_plane: {triage: {model: deploy-triage}}}\nrepos: []\n" + policy
+		requireOK(t, os.WriteFile(path, []byte(document), 0o600))
+		deployment, err := config.LoadDeployment(path, nil)
+		if err != nil {
+			return ctx, nil, false, err
+		}
+		seeded, err := st.BootstrapWorkspaceConfig(ctx, deployment)
+		return ctx, deployment, seeded, err
+	}
+	for _, tc := range []struct {
+		name, policy string
+		want         *riskpolicy.Settings
+	}{
+		{"no-policy", "", nil},
+		{"null-policy", "risk_policy: null\n", nil},
+		{"empty-object", "risk_policy: {}\n", record(riskpolicy.DefaultTable())},
+		{"tiers-only", "risk_policy: {tiers: " + custom + "}\n", record(customTable)},
+	} {
+		t.Run("NewRow/"+tc.name, func(t *testing.T) {
+			workspace := x.Workspace + "-risk-" + tc.name
+			ctx, _, seeded, err := start(t, workspace, "risk_policy: {mode: strict}\n")
+			if err == nil || seeded {
+				t.Fatalf("invalid mode seeded=%t err=%v, want a refused file", seeded, err)
+			}
+			if _, err := st.GetWorkspace(ctx, workspace); err == nil {
+				t.Fatal("a refused file left a workspace")
+			}
+			ctx, deployment, seeded, err := start(t, workspace, tc.policy)
+			requireOK(t, err)
+			if !seeded {
+				t.Fatal("the valid file seeded no workspace")
+			}
+			// This read decodes the row and fills in no policy value.
+			row, err := st.WorkspaceConfig(ctx)
+			requireOK(t, err)
+			if row.Document.Workspace != workspace || !reflect.DeepEqual(row.Document.RiskPolicy, tc.want) {
+				t.Fatalf("new row for %q holds risk policy %+v, want %+v", row.Document.Workspace, row.Document.RiskPolicy, tc.want)
+			}
+			runtime, err := st.RuntimeConfig(ctx, deployment)
+			requireOK(t, err)
+			if !reflect.DeepEqual(runtime.RiskPolicy, tc.want) {
+				t.Fatalf("new row loads risk policy %+v, want %+v", runtime.RiskPolicy, tc.want)
+			}
+		})
+	}
+
+	if x.SeedWorkspaceConfigYAML == nil || x.WorkspaceConfigYAML == nil {
+		t.Fatal("conformance fixture must provide SeedWorkspaceConfigYAML and WorkspaceConfigYAML for the existing-row case")
+	}
+	ctx := x.Context
+	original := x.WorkspaceConfigYAML(t, ctx)
+	t.Cleanup(func() { x.SeedWorkspaceConfigYAML(t, ctx, original) })
+	for _, tc := range []struct {
+		name string
+		// extra holds the members that the seeded row adds to the fixture row.
+		extra string
+		raw   *riskpolicy.Settings
+		want  *riskpolicy.Settings
+	}{
+		{"EmptyObject", "risk_policy: {}\n", &riskpolicy.Settings{}, record(riskpolicy.DefaultTable())},
+		{"TiersOnly", "risk_policy: {tiers: " + custom + "}\n", &riskpolicy.Settings{Tiers: record(customTable).Tiers}, record(customTable)},
+		{"EmptyObjectBesideOldFields", "harnesses: [{name: codex}]\nrisk_policy: {}\n", &riskpolicy.Settings{}, record(riskpolicy.DefaultTable())},
+	} {
+		t.Run("ExistingRow/"+tc.name, func(t *testing.T) {
+			var document, extra map[string]any
+			requireOK(t, yaml.Unmarshal([]byte(original), &document))
+			requireOK(t, yaml.Unmarshal([]byte(tc.extra), &extra))
+			for key, value := range extra {
+				document[key] = value
+			}
+			encoded, err := yaml.Marshal(document)
+			requireOK(t, err)
+			seeded := string(encoded)
+			x.SeedWorkspaceConfigYAML(t, ctx, seeded)
+			before, err := st.WorkspaceConfig(ctx)
+			requireOK(t, err)
+			if !reflect.DeepEqual(before.Document.RiskPolicy, tc.raw) {
+				t.Fatalf("seeded row reads risk policy %+v, want %+v as written", before.Document.RiskPolicy, tc.raw)
+			}
+			for start := 1; start <= 2; start++ {
+				created, err := st.BootstrapWorkspaceConfig(ctx, x.Config)
+				requireOK(t, err)
+				if created {
+					t.Fatalf("start %d created the workspace again", start)
+				}
+				if after := x.WorkspaceConfigYAML(t, ctx); after != seeded {
+					t.Fatalf("start %d rewrote the row:\n%s\nwant:\n%s", start, after, seeded)
+				}
+			}
+			runtime, err := st.RuntimeConfig(ctx, x.Config)
+			requireOK(t, err)
+			if !reflect.DeepEqual(runtime.RiskPolicy, tc.want) {
+				t.Fatalf("row loads risk policy %+v, want %+v", runtime.RiskPolicy, tc.want)
+			}
+			unchanged, err := st.WorkspaceConfig(ctx)
+			requireOK(t, err)
+			if !reflect.DeepEqual(unchanged, before) {
+				t.Fatalf("startup changed the record to %+v, want %+v", unchanged, before)
+			}
+
+			receipt, err := st.UpdateWorkspaceConfig(ctx, before.Version, runtime)
+			requireOK(t, err)
+			saved, err := st.WorkspaceConfig(ctx)
+			requireOK(t, err)
+			if receipt.Version != before.Version+1 || saved.Version != receipt.Version || !reflect.DeepEqual(saved.Document.RiskPolicy, tc.want) {
+				t.Fatalf("save stored version %d risk policy %+v, want version %d and %+v", saved.Version, saved.Document.RiskPolicy, before.Version+1, tc.want)
+			}
+		})
+	}
 }
 
 // runBootstrapAndCredentialLifecycleActorsExplicit proves startup and

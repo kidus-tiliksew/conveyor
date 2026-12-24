@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -101,6 +102,32 @@ func TestRESTIntakeFreezesRiskPolicy(t *testing.T) {
 	}
 	if later := createTask(); later.SetupContract.Risk == nil || later.SetupContract.Risk.Mode != riskpolicy.ModeRecord || later.SetupContract.Risk.Tiers.High.AgentReviews != 4 {
 		t.Fatalf("task filed after the edit froze %+v", later.SetupContract.Risk)
+	}
+
+	// A task filed after a save with no mode freezes record with the full table,
+	// and a later save leaves the whole filed task as it was.
+	for _, tc := range []struct {
+		raw   string
+		tiers riskpolicy.Table
+	}{
+		{`{}`, riskpolicy.DefaultTable()},
+		{`{"tiers":{"low":{"agent_reviews":2,"human_approvals":0},"medium":{"agent_reviews":3,"human_approvals":1},"high":{"agent_reviews":4,"human_approvals":2}}}`, riskpolicy.Table{
+			Low: riskpolicy.Requirement{AgentReviews: 2}, Medium: riskpolicy.Requirement{AgentReviews: 3, HumanApprovals: 1}, High: riskpolicy.Requirement{AgentReviews: 4, HumanApprovals: 2},
+		}},
+	} {
+		save(tc.raw)
+		recorded := createTask()
+		if want := (riskpolicy.Policy{Mode: riskpolicy.ModeRecord, Tiers: tc.tiers}); recorded.SetupContract.Risk == nil || *recorded.SetupContract.Risk != want {
+			t.Fatalf("task filed after saving %s froze %+v, want %+v", tc.raw, recorded.SetupContract.Risk, want)
+		}
+		save(`{"mode":"enforce"}`)
+		again, err := st.GetTask(store.WithWorkspace(t.Context(), "demo"), recorded.ID)
+		if err != nil || !reflect.DeepEqual(again, recorded) {
+			t.Fatalf("a later save changed the filed task to %+v, want %+v, err=%v", again, recorded, err)
+		}
+		if enforced := createTask(); enforced.SetupContract.Risk == nil || enforced.SetupContract.Risk.Mode != riskpolicy.ModeEnforce {
+			t.Fatalf("the later save did not reach a new task: %+v", enforced.SetupContract.Risk)
+		}
 	}
 }
 

@@ -952,3 +952,51 @@ func mustMarshalJSON(t *testing.T, value any) []byte {
 	}
 	return data
 }
+
+// The deployment file seeds a new workspace row as it stands. Every policy that
+// a workspace save accepts therefore leaves the parser with its mode and its
+// full table, in the parsed settings, the stored row, and the rendered file. A
+// policy that a save refuses stops the parse with the file, the field, and the
+// rule, and without the value.
+func TestDeploymentRiskModePresence(t *testing.T) {
+	const path = "deployment-fixture.yaml"
+	const base = "workspace: demo\ndatabase: {backend: memory}\nexecution_settings: {control_plane: {triage: {model: fixture-model}}}\nrepos: []\n"
+	for _, tc := range riskModeCases() {
+		// The second shape carries retired detail, so the document is decoded
+		// and rendered once more before the policy is read.
+		for shape, prefix := range map[string]string{"current": "", "with retired detail": "harnesses: [{name: codex}]\n"} {
+			t.Run(tc.name+"/"+shape, func(t *testing.T) {
+				cfg, err := ParseDeployment([]byte(prefix+base+tc.yaml), path, nil)
+				if tc.refusal != "" {
+					if cfg != nil || err == nil || !strings.HasPrefix(err.Error(), "parse "+path+": ") || !strings.Contains(err.Error(), tc.refusal) {
+						t.Fatalf("config=%v err=%v, want a refusal naming %s and %q", cfg != nil, err, path, tc.refusal)
+					}
+					if strings.Contains(err.Error(), "strict") {
+						t.Fatalf("the refusal repeats the supplied mode: %v", err)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				stored, err := MarshalPolicyDocument(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				requireStatedRiskPolicy(t, "stored row", stored, tc.stored)
+				rendered, err := MarshalDeployment(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				requireStatedRiskPolicy(t, "rendered deployment", rendered, tc.stored)
+				again, err := ParseDeployment(rendered, path, nil)
+				if err != nil {
+					t.Fatalf("rendered deployment does not reload: %v", err)
+				}
+				if !reflect.DeepEqual(again.RiskPolicy, cfg.RiskPolicy) {
+					t.Fatalf("reload changed the policy to %+v, want %+v", again.RiskPolicy, cfg.RiskPolicy)
+				}
+			})
+		}
+	}
+}
