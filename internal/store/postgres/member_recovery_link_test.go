@@ -66,3 +66,13 @@ func TestMemberRecoveryKindDelta(t *testing.T) {
 		t.Fatal("the migration changes more of the event rule than the one kind")
 	}
 }
+
+// TestMemberRecoveryStorableID proves which user IDs never reach a query,
+// because PostgreSQL would answer them with an error instead of no row.
+func TestMemberRecoveryStorableID(t *testing.T) {
+	for id, want := range map[string]bool{"usr_member": true, "": true, "usr é": true, "usr_member\x00": false, "\x00": false, "usr_\xff": false} {
+		if got := store.StorableID(id); got != want {
+			t.Errorf("a database can hold %q: %v, want %v", id, got, want)
+		}
+	}
+}

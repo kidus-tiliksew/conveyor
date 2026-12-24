@@ -557,6 +557,9 @@ func (s *Store) IssueMemberRecoveryLink(ctx context.Context, workspaceID, userID
 	if err != nil {
 		return core.IssuedSignInLink{}, err
 	}
+	if !store.StorableID(userID) {
+		return core.IssuedSignInLink{}, fmt.Errorf("%w: workspace member", store.ErrNotFound)
+	}
 	var email string
 	if err := s.boundary.QueryRow(ctx, `SELECT u.email FROM workspace_role_bindings b JOIN users u ON u.id=b.user_id
 		WHERE b.workspace_id=$1 AND b.user_id=$2`, workspaceID, userID).Scan(&email); err != nil {

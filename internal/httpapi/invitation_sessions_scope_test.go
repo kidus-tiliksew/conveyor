@@ -502,6 +502,12 @@ func TestMemberLinkUniformRefusals(t *testing.T) {
 		{"user ID that is encoded twice", viewer, func(_ *testing.T, _ *scopedInvitationHarness, target core.IdentityUser) (string, string) {
 			return route("alpha", "%2575"+target.ID[1:]), scopedOwnerToken
 		}, func(target core.IdentityUser) string { return "alpha|%75" + target.ID[1:] }},
+		{"user ID with a zero byte", viewer, func(_ *testing.T, _ *scopedInvitationHarness, target core.IdentityUser) (string, string) {
+			return route("alpha", target.ID+"%00"), scopedOwnerToken
+		}, func(target core.IdentityUser) string { return "alpha|" + target.ID + "\x00" }},
+		{"user ID that is not UTF-8", viewer, func(*testing.T, *scopedInvitationHarness, core.IdentityUser) (string, string) {
+			return route("alpha", "usr_%FF"), scopedOwnerToken
+		}, func(core.IdentityUser) string { return "alpha|usr_\xff" }},
 		{"archived workspace", viewer, func(t *testing.T, h *scopedInvitationHarness, target core.IdentityUser) (string, string) {
 			workspace, err := h.st.GetWorkspace(h.ownerCtx, "alpha")
 			if err != nil {

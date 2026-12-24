@@ -3414,11 +3414,11 @@ func memberLinkSender(t *testing.T, c *memberLinkCase) {
 }
 
 // memberLinkUnknown refuses an ID that names nobody, also one that differs
-// from a member's only by case or by space.
+// from a member's only by case or by space, and one that no database can hold.
 func memberLinkUnknown(t *testing.T, c *memberLinkCase) {
 	member := c.member(t, "link-unknown@example.test", c.x.Workspace, core.WorkspaceRoleViewer)
 	c.hostLink(t, member.Email)
-	for _, id := range []string{"usr_missing", "", member.ID + " ", " " + member.ID, strings.ToUpper(member.ID), member.Email} {
+	for _, id := range []string{"usr_missing", "", member.ID + " ", " " + member.ID, strings.ToUpper(member.ID), member.Email, member.ID + "\x00", "usr_\xff"} {
 		c.refuse(t, c.x.Workspace, id, member.Email)
 	}
 	c.refuse(t, c.x.Workspace+"-missing", member.ID, member.Email)

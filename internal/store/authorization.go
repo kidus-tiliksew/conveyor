@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 )
@@ -219,6 +221,13 @@ const (
 // Valid reports whether purpose is one of the two server-selected purposes.
 func (p SignInLinkPurpose) Valid() bool {
 	return p == SignInLinkInvitation || p == SignInLinkResend
+}
+
+// StorableID reports whether a database can hold id as text. A database fails
+// on a zero byte or invalid UTF-8, and an ID that nobody can have must read as
+// not found instead.
+func StorableID(id string) bool {
+	return utf8.ValidString(id) && !strings.ContainsRune(id, 0)
 }
 
 // EventMemberRecoveryLinkSent records that an operator had a recovery link
