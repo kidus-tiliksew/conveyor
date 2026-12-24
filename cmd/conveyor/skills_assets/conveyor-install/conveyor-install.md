@@ -312,9 +312,12 @@ first repository by name, URL, and default branch, and writes the
 deployment `conveyor.yaml` with mode 0600. That file names the database
 backend and holds no database URL, so `conveyord` needs
 `CONVEYOR_DATABASE_URL` from the `.env` section 6.1 wrote. Give every answer
-as a flag, so nothing prompts (req-agent-guided-setup AC-5.1). The output
-carries the first sign-in link, which holds a token, so send it to an
-owner-only file and show only the summary lines:
+as a flag, so nothing prompts (req-agent-guided-setup AC-5.1). Init also needs
+the public address that people open the dashboard at. It takes the address from
+`CONVEYOR_PUBLIC_URL`, which section 6.2 wrote to `.env`, or from
+`--public-url`, which wins. The output carries the first sign-in link, which
+holds a token, so send it to an owner-only file and show only the summary
+lines:
 
 ```sh
 cd "$HOME/.conveyor/server"
@@ -328,8 +331,11 @@ sed -n '/^Initialized/,/^Next:/p' init-output.txt
 ```
 
 Replace each example value with the person's answer. Init exits nonzero and
-names each missing answer when one is blank. Rerunning init with the same
-answers issues a fresh sign-in link and changes nothing else.
+names each missing answer when one is blank. It also exits nonzero, before it
+writes anything, when the public address is missing or not valid. Rerunning
+init with the same answers issues a fresh sign-in link and changes nothing
+else. The link always belongs to the account that owns the deployment token,
+also when a rerun gives another email.
 
 Init also exits nonzero when the workspace name is taken by another workspace,
 or when the workspace ID exists under a different name. It then publishes no
@@ -342,16 +348,31 @@ notice names the key and prints no part of the URL. Ask the person to move the
 URL into `CONVEYOR_DATABASE_URL` in `.env` and delete `database.url` in their
 editor. Don't print the file.
 
-Review the control-plane models with the person before starting the server.
-Print only the model lines:
+The file names no models and no time limits, so the server uses its built-in
+ones: triage runs `gpt-5.6-luna` with effort `high` and a limit of 20 minutes,
+and planning uses the same values. Tell the person these values before you
+start the server, and ask whether their endpoint serves that model.
 
-```sh
-grep -n 'model' "$HOME/.conveyor/server/conveyor.yaml"
+If the person wants other models, show them this block with their values and
+add it to the end of the new `conveyor.yaml` only after they agree:
+
+```yaml
+execution_settings:
+  control_plane:
+    triage:
+      model: your-triage-model
+      effort: low
+      timeout: 10m
+    planning:
+      model: your-planning-model
+      effort: medium
+      timeout: 30m
 ```
 
-Change `execution_settings.control_plane.triage.model` and
-`execution_settings.control_plane.planning.model` to model IDs the
-person's endpoint serves. The other deployment settings are described in
+Use model IDs that the person's endpoint serves. Effort is `minimal`, `low`,
+`medium`, or `high`. If the file already has an `execution_settings` block, as
+a file from an earlier version does, change the values in that block and do not
+add a second one. The other deployment settings are described in
 [Configuration](https://github.com/kidus-tiliksew/conveyor/blob/main/docs/configuration.md#deployment-config-server).
 
 ### 6.4 Start the server
