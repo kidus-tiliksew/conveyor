@@ -1459,11 +1459,11 @@ const scrollAround = (field: Locator, by: number) =>
   }, by)
 
 test('the mention picker lists people and agents, works by keyboard, and inserts IDs and handles', async ({ page }) => {
-  // Five page loads in one test come close to the default time limit.
+  // Six page loads in one test come close to the default time limit.
   test.slow()
   // A pointer that rests over the list never changes the choice, and one that
   // moves does. Each case has its own page, so a failed case hides no other.
-  const openCase = async (options: Partial<Server> = {}) => {
+  const openCase = async (options: Partial<Server> = {}, setupMove = true) => {
     const casePage = await page.context().newPage()
     const threads = [thread('t1', { body: 'One more line.\n\n'.repeat(30) })]
     await openForum(casePage, await mockServer(casePage, { threads, ...options }), '/w/demo/forum/t1')
@@ -1472,7 +1472,7 @@ test('the mention picker lists people and agents, works by keyboard, and inserts
     await scrollAround(field, 10_000)
     await scrollAround(field, -80)
     await logPointer(casePage)
-    await movePointer(casePage, { x: 1, y: 1 })
+    if (setupMove) await movePointer(casePage, { x: 1, y: 1 })
     return { casePage, field, rows: casePage.getByRole('listbox', { name: 'Mention someone' }).getByRole('option') }
   }
 
@@ -1553,6 +1553,25 @@ test('the mention picker lists people and agents, works by keyboard, and inserts
   expect(shifted.under).toBe(2)
   expect.soft(shifted.active, 'a list that moves keeps its choice').toBe(moved.active)
   await moving.casePage.close()
+
+  // The first movement on a page goes directly onto a row.
+  const first = await openCase({}, false)
+  await first.casePage.keyboard.type('Hi @')
+  await expect(first.rows).toHaveCount(3)
+  await expect(first.rows.first()).toHaveAttribute('aria-selected', 'true')
+  await twoFrames(first.casePage)
+  const [, target] = await rowCenters(first.casePage)
+  await movePointer(first.casePage, target)
+  const movedOver = await first.casePage.evaluate(() =>
+    (window as unknown as { pointerReports: PointerReport[] }).pointerReports
+      .filter((report) => report.type === 'pointermove')
+      .map((report) => report.row),
+  )
+  expect(movedOver, 'the pointer moved once, onto the second row').toEqual([1])
+  await first.casePage.keyboard.press('Enter')
+  await twoFrames(first.casePage)
+  expect.soft(await first.field.inputValue(), 'the first movement on a page chooses its row').toBe('Hi @usr_bo ')
+  await first.casePage.close()
 
   const server = await mockServer(page, { threads: [thread('t1')] })
   await openForum(page, server, '/w/demo/forum/t1')

@@ -351,19 +351,24 @@ const scrollAround = (field: Locator, by: number) =>
 test('intake attaches confirmed product and design context with authenticated reads', async ({ page }) => {
   // A pointer that rests over the list never changes the choice, and one that
   // moves does. Each case has its own page, so a failed case hides no other.
-  const openCase = async () => {
+  const openCase = async (setupMove = true) => {
     const casePage = await page.context().newPage()
     await mockTaskCreateAPIs(casePage)
     await casePage.goto('/w/demo/new')
     const field = casePage.getByRole('combobox', { name: 'Search context' })
     await logPointer(casePage)
-    await movePointer(casePage, { x: 1, y: 1 })
+    if (setupMove) await movePointer(casePage, { x: 1, y: 1 })
     await field.focus()
     const rows = casePage.getByRole('listbox', { name: 'Context' }).getByRole('option')
     await expect(rows).toHaveCount(3)
     await twoFrames(casePage)
     return { casePage, field, rows }
   }
+
+  const attachedIn = (casePage: Page) =>
+    casePage
+      .getByRole('button', { name: /^Remove context/ })
+      .evaluateAll((chips) => chips.map((chip) => chip.getAttribute('title')?.split(' · ').at(-1)))
 
   // The list opens under a resting pointer. The first opening only measures
   // where the first row will be.
@@ -381,10 +386,9 @@ test('intake attaches confirmed product and design context with authenticated re
   await opening.casePage.keyboard.press('ArrowDown')
   await opening.casePage.keyboard.press('Enter')
   await twoFrames(opening.casePage)
-  const attached = await opening.casePage
-    .getByRole('button', { name: /^Remove context/ })
-    .evaluateAll((chips) => chips.map((chip) => chip.getAttribute('title')?.split(' · ').at(-1)))
-  expect.soft(attached, 'ArrowDown and Enter attach the first document').toEqual(['req-context'])
+  expect
+    .soft(await attachedIn(opening.casePage), 'ArrowDown and Enter attach the first document')
+    .toEqual(['req-context'])
   await opening.casePage.close()
 
   // The pointer moves onto a row, and then inside that row after a key press.
@@ -410,6 +414,25 @@ test('intake attaches confirmed product and design context with authenticated re
   expect(shifted.under).toBe(2)
   expect.soft(shifted.active, 'a list that moves keeps its choice').toBe(moved.active)
   await moving.casePage.close()
+
+  // The first movement on a page goes directly onto a row.
+  const first = await openCase(false)
+  await scrollAround(first.field, 160)
+  await first.casePage.keyboard.press('ArrowDown')
+  await expect(first.field).toHaveAttribute('aria-activedescendant', /-option-0$/)
+  await twoFrames(first.casePage)
+  const [, target] = await rowCenters(first.casePage)
+  await movePointer(first.casePage, target)
+  const movedOver = await first.casePage.evaluate(() =>
+    (window as unknown as { pointerReports: PointerReport[] }).pointerReports
+      .filter((report) => report.type === 'pointermove')
+      .map((report) => report.row),
+  )
+  expect(movedOver, 'the pointer moved once, onto the second row').toEqual([1])
+  await first.casePage.keyboard.press('Enter')
+  await twoFrames(first.casePage)
+  expect.soft(await attachedIn(first.casePage), 'the first movement on a page chooses its row').toEqual(['req-second'])
+  await first.casePage.close()
 
   const { submitted } = await mockTaskCreateAPIs(page)
   await page.goto('/w/demo/new')
