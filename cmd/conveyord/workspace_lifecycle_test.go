@@ -181,6 +181,10 @@ type lifecycleRig struct {
 	beforeStates atomic.Pointer[func() error]
 	settingsErr  atomic.Pointer[error]
 	converged    chan error
+	// notices is the watcher's subscription. begun and ended count its
+	// convergences.
+	notices      *changes.Subscription
+	begun, ended atomic.Int64
 	retries      chan time.Time
 	delays       chan time.Duration
 
@@ -194,9 +198,11 @@ type rigOptions struct {
 	// noticeOnly leaves the stored state out of the queue, so only the notice
 	// can stop it.
 	noticeOnly bool
-	// st and hub make a second server over the store of a first one.
-	st  store.Backend
-	hub *changes.Hub
+	// st is the store to use, and hub the server's own notices. Nil makes an
+	// in-memory store. seed creates the two workspaces in a given store.
+	st   store.Backend
+	hub  *changes.Hub
+	seed bool
 	// holdJobs keeps each job of alpha in its handler until hold is sent to.
 	holdJobs bool
 }
@@ -217,9 +223,11 @@ func newLifecycleRig(t *testing.T, options rigOptions) *lifecycleRig {
 	r.ctx, r.cancel = context.WithCancel(store.WithActor(context.Background(), store.SystemActor()))
 	deployment := rigDeployment()
 	const token = "lifecycle-owner-token"
-	fresh := r.st == nil
-	if fresh {
+	fresh := r.st == nil || options.seed
+	if r.st == nil {
 		r.st = store.NewVolatileBackend()
+	}
+	if fresh {
 		if _, err := r.st.BootstrapIdentity(r.ctx, config.FirstOperatorIdentity{OrganizationName: "Archive", Email: "owner@example.test", DisplayName: "Owner"}, token); err != nil {
 			t.Fatal(err)
 		}
@@ -320,7 +328,7 @@ func newLifecycleRig(t *testing.T, options rigOptions) *lifecycleRig {
 	r.lifecycle.fallback = &tracedFallback{r.fallback, r.trace}
 
 	// The order of a daemon start.
-	notices := r.hub.SubscribeAll(changes.Workspace)
+	r.notices = r.hub.SubscribeAll(changes.Workspace)
 	r.lifecycle.adopt(live)
 	r.lifecycle.startupRepairs()
 	if err := r.runtime.Start(context.Background()); err != nil {
@@ -328,9 +336,18 @@ func newLifecycleRig(t *testing.T, options rigOptions) *lifecycleRig {
 	}
 	r.fallback.Manage(r.ctx)
 	r.watching = startWorkspaceRegistrationWatcher(r.ctx, workspaceRegistrationWatcher{
-		notices: notices, list: r.lifecycle.list, recheck: r.lifecycle.recheck, logf: t.Logf,
+		notices: r.notices, recheck: r.lifecycle.recheck, logf: t.Logf,
+		list: func(ctx context.Context) ([]core.Workspace, error) {
+			r.begun.Add(1)
+			live, err := r.lifecycle.list(ctx)
+			if err != nil {
+				r.ended.Add(1)
+			}
+			return live, err
+		},
 		converge: func(live []core.Workspace) error {
 			err := r.lifecycle.converge(live)
+			r.ended.Add(1)
 			r.converged <- err
 			return err
 		},
@@ -390,6 +407,11 @@ func (r *lifecycleRig) awaitRunning() {
 		run := r.lifecycle.runs["alpha"]
 		return run != nil && run.polls
 	})
+}
+
+// watched reports whether the watcher has handled every notice it got.
+func (r *lifecycleRig) watched() bool {
+	return len(r.notices.C()) == 0 && r.begun.Load() == r.ended.Load()
 }
 
 // noise publishes workspace notices and waits for a convergence that began
@@ -984,7 +1006,7 @@ func TestArchiveIdle(t *testing.T) {
 
 	r.archive("alpha", "alpha")
 	r.awaitStopped()
-	reached(t, "the drain does not settle", idle)
+	reached(t, "the drain does not settle", func() bool { return idle() && r.watched() })
 	before = statements()
 	wake()
 	wake()
