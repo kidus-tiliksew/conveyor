@@ -1,4 +1,5 @@
 import { expect, type Page, type Route, test } from '@playwright/test'
+import { fulfillBoardLanes, isBoardLanePath } from './helpers/board-lanes'
 import { callerIdentity } from './helpers/caller-identity'
 import {
   issuedTokenValue,
@@ -109,7 +110,7 @@ async function mockWorkspace(page: Page, role: 'operator' | 'member' | 'viewer',
         ),
       })
     }
-    if (path === '/v1/activity') return route.fulfill({ json: [] })
+    if (isBoardLanePath(path)) return fulfillBoardLanes(route)
     if (path === '/v1/pending-proposals') return route.fulfill({ json: { items: [], attention: { total: 0 } } })
     if (path === '/v1/workspace')
       return route.fulfill({ json: { workspace: 'demo', max_bounces: 2, database: 'postgres', repos: [] } })
@@ -465,6 +466,7 @@ test('a token secret is shown once, is never re-rendered, and the token can be r
       for (const item of tokens) if (item.id === id) item.revoked_at = '2026-08-13T01:00:00Z'
       return route.fulfill({ status: 204, body: '' })
     }
+    if (isBoardLanePath(path)) return fulfillBoardLanes(route)
     return route.fulfill({ json: [] })
   })
 

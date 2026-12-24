@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"strings"
 	"testing"
 	"time"
 
@@ -65,26 +64,9 @@ func TestMemoryConformance(t *testing.T) {
 			if _, err := st.BootstrapWorkspaceConfig(ctx, cfg); err != nil {
 				t.Fatal(err)
 			}
-			return storetest.Fixture{Backend: st, Context: ctx, Workspace: workspace, Config: cfg, ArtifactRepairEvents: func(ctx context.Context) ([]core.Event, error) { return st.ListEvents(ctx, "") }, WorkspaceEvents: func(ctx context.Context, kindPrefix string) ([]core.Event, error) {
-				// The volatile ledger keeps taskless events of every workspace
-				// in one list. An event whose payload names another
-				// workspace_id belongs to that workspace's ledger.
-				ws, _ := store.WorkspaceFromContext(ctx)
-				events, err := st.ListEvents(ctx, "")
-				var out []core.Event
-				for _, event := range events {
-					var scope struct {
-						WorkspaceID string `json:"workspace_id"`
-					}
-					if json.Unmarshal(event.Payload, &scope) == nil && scope.WorkspaceID != "" && scope.WorkspaceID != ws {
-						continue
-					}
-					if strings.HasPrefix(event.Kind, kindPrefix) {
-						out = append(out, event)
-					}
-				}
-				return out, err
-			}, SeedHistoricalLink: func(t *testing.T, _ context.Context, link core.LineageLink) {
+			return storetest.Fixture{Backend: st, Context: ctx, Workspace: workspace, Config: cfg, ArtifactRepairEvents: func(ctx context.Context) ([]core.Event, error) { return st.ListEvents(ctx, "") }, WorkspaceEvents: st.(interface {
+				WorkspaceEventsForTest(context.Context, string) ([]core.Event, error)
+			}).WorkspaceEventsForTest, SeedHistoricalLink: func(t *testing.T, _ context.Context, link core.LineageLink) {
 				store.SeedLineageLinkForTest(t, st, link)
 			}, SeedArtifact: func(t *testing.T, ctx context.Context, a core.Artifact, b []byte) {
 				store.SeedArtifactMetadataForTest(t, st, ctx, a, b)
@@ -128,6 +110,8 @@ func TestMemoryConformance(t *testing.T) {
 				return store.SeedEventsForTest(t, st, ctx, 0, []core.Event{event})[0]
 			}, SeedStoredStaleWorkOrder: func(t *testing.T, _ context.Context, orderID string, exhausted bool, scheduledAt time.Time) {
 				store.SeedStoredStaleWorkOrderForTest(t, st, orderID, exhausted, scheduledAt)
+			}, SeedStoredArchive: func(t *testing.T, ctx context.Context, tier, documentID string) {
+				store.SeedStoredArchiveForTest(t, st, ctx, tier, documentID)
 			}, ClaimIdentities: func(ctx context.Context, taskID string) ([]store.ClaimIdentity, error) {
 				return store.ClaimIdentitiesForTest(st, ctx, taskID), nil
 			}, SeedClaimRulePins: func(t *testing.T, _ context.Context, orderID string, pins storetest.ClaimRulePins) {
@@ -192,6 +176,22 @@ func TestMemoryConformance(t *testing.T) {
 				return storetest.ImplementerEvidenceRows{Staging: staging, Blobs: blobs, Links: links}
 			}, DrainFeedbackReportReadCopies: func() uint64 {
 				return store.DrainFeedbackReportReadCopiesForTest(st)
+			}, PlanActAtomicFault: func(_ *testing.T, ctx context.Context, request storetest.PlanActAtomicFaultRequest) storetest.PlanActAtomicFault {
+				armed, ran := store.PlanActAtomicFaultForTest(ctx, request.TaskID, request.Step == storetest.PlanActAtomicLifecycle, request.Selected, request.To)
+				return storetest.PlanActAtomicFault{Backend: st, Context: armed, Err: store.ErrPlanActAtomicForTest, Remove: func(*testing.T) {}, RequireRan: func(t *testing.T) {
+					t.Helper()
+					if runs, problem := ran(); runs != 1 || problem != "" {
+						t.Fatalf("the injected fault ran %d times, want 1; %s", runs, problem)
+					}
+				}}
+			}, PlanActAtomicRows: func(_ *testing.T, _ context.Context, taskID string) []storetest.PlanActAtomicRow {
+				var rows []storetest.PlanActAtomicRow
+				for _, record := range store.PlanActAtomicRowsForTest(st, taskID) {
+					rows = append(rows, storetest.PlanActAtomicRow(record))
+				}
+				return rows
+			}, SeedPlanActAtomicReplay: func(_ *testing.T, _ context.Context, replay storetest.PlanActAtomicReplay) {
+				store.SeedPlanActAtomicReplayForTest(st, workspace, replay.Policy, replay.PolicyResult, replay.Attach, replay.AttachResult)
 			}, LineageHTTP: func(*testing.T) http.Handler {
 				// The shared-token operator fixture (component-lineage).
 				server := httpapi.NewServer(st)

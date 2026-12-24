@@ -795,6 +795,15 @@ func RunSystemDesignDriftConformance(t *testing.T, factory SystemDesignDriftFact
 		}
 	})
 
+	// The archive cases share one database and use workspaces of their own.
+	t.Run("archive effects", func(t *testing.T) {
+		st, ctx, _ := factory(t)
+		world := func(t *testing.T, name string) *archiveWorld { return newArchiveWorld(t, st, ctx, name) }
+		t.Run("DismissDesignDrift", func(t *testing.T) { runDismissDesignDrift(t, world(t, "dismiss")) })
+		t.Run("LinkedRepeat", func(t *testing.T) { runLinkedDesignRepeat(t, world(t, "repeat")) })
+		t.Run("ResolutionAgainstDismissal", func(t *testing.T) { runResolutionAgainstDismissal(t, world(t, "resolution")) })
+	})
+
 	t.Run("archive closes pending amendment and later confirm or dismiss leaves document_archived", func(t *testing.T) {
 		for _, action := range []string{"dismiss", "confirm"} {
 			t.Run(action, func(t *testing.T) {
@@ -952,6 +961,110 @@ func RunSystemDesignDriftConformance(t *testing.T, factory SystemDesignDriftFact
 // runSubmissionGovernanceArchiveEligibility proves submission-diff governance
 // resolution skips archived System Designs while preserving pins attached
 // before archive (req-document-archive AC-1.2, AC-1.4).
+// runDismissDesignDrift proves that dismissing a design's only proposal closes
+// the drift that names it, with the events of a person's design archive.
+func runDismissDesignDrift(t *testing.T, w *archiveWorld) {
+	doc, other := w.document(t, archiveDesign, "only-proposed", false), w.document(t, archiveDesign, "other-design", true)
+	requirement := w.document(t, archiveReq, "live-requirement", true)
+	only := w.drift(t, "design-only", monitor.LineagedMerge, "", doc.id)
+	linked := w.drift(t, "linked", monitor.DirectPush, requirement.id, doc.id)
+	control := w.drift(t, "other", monitor.LineagedMerge, "", other.id)
+	w.drift(t, "repository", monitor.DirectPush, "", "")
+
+	before := w.record(t)
+	after := w.step(t, "dismissal archive", func() { requireOK(t, w.dismiss(w.as("dismisser"), doc, 1)) },
+		[]string{"document " + doc.id, "versions " + doc.id, "drift design-only", "drift linked"}, func(after archiveRecord) []archiveEvent {
+			events := append(w.dismissed("dismisser", doc, 1), w.closed(t, after, "dismisser", only, doc)...)
+			return append(events, w.closed(t, after, "dismisser", linked, doc)...)
+		})
+	requireDismissalOrder(t, archiveDesign, newArchiveEvents(t, "dismissal order", before, after))
+
+	w.quiet(t, "refused restore", func() {
+		requireArchiveError[*store.DocumentRestoreConflict](t, "restore of a dismissal archive", w.restore(w.as("restorer"), doc))
+	})
+	// A person's archive of the other design writes the same closure.
+	w.step(t, "person archive", func() { requireOK(t, w.archive(w.as("archiver"), other)) }, []string{"document " + other.id, "drift other"}, func(after archiveRecord) []archiveEvent {
+		return append(w.closed(t, after, "archiver", control, other), w.audited("archived", "archiver", other, 1))
+	})
+	w.step(t, "person restore", func() { requireOK(t, w.restore(w.as("restorer"), other)) }, []string{"document " + other.id}, func(archiveRecord) []archiveEvent {
+		return []archiveEvent{w.audited("restored", "restorer", other, 1)}
+	})
+}
+
+// runLinkedDesignRepeat proves that a design's archive and its repeat close
+// drift that also names a live requirement, under the design's ID.
+func runLinkedDesignRepeat(t *testing.T, w *archiveWorld) {
+	doc, requirement := w.document(t, archiveDesign, "archived-design", true), w.document(t, archiveReq, "live-requirement", true)
+	w.drift(t, "requirement-only", monitor.DirectPush, requirement.id, "")
+	first := w.drift(t, "first", monitor.LineagedMerge, requirement.id, doc.id)
+	w.step(t, "archive", func() { requireOK(t, w.archive(w.as("archiver"), doc)) }, []string{"document " + doc.id, "drift first"}, func(after archiveRecord) []archiveEvent {
+		return append(w.closed(t, after, "archiver", first, doc), w.audited("archived", "archiver", doc, 1))
+	})
+	w.quiet(t, "quiet repeat archive", func() { requireOK(t, w.archive(w.as("archiver"), doc)) })
+	linked, only := w.drift(t, "late-linked", monitor.ExternalPRMerge, requirement.id, doc.id), w.drift(t, "late-only", monitor.Revert, "", doc.id)
+	w.step(t, "repeat archive", func() { requireOK(t, w.archive(w.as("second archiver"), doc)) }, []string{"drift late-linked", "drift late-only"}, func(after archiveRecord) []archiveEvent {
+		return append(w.closed(t, after, "second archiver", linked, doc), w.closed(t, after, "second archiver", only, doc)...)
+	})
+	w.quiet(t, "quiet repeat archive after the closure", func() { requireOK(t, w.archive(w.as("archiver"), doc)) })
+}
+
+// runResolutionAgainstDismissal runs the design_document_updated outcome beside
+// the dismissal of the design's only proposal. Before the closure the outcome
+// is refused, because no replacement is confirmed. After it, the closed drift
+// replays. The drift closes once in either order.
+func runResolutionAgainstDismissal(t *testing.T, w *archiveWorld) {
+	resolve := func(id string) (monitor.Drift, error) {
+		return w.monitor.ResolveDrift(w.as("resolver"), id, "design_document_updated", "")
+	}
+	replayed := func(t *testing.T, label string, got monitor.Drift, err error) {
+		t.Helper()
+		if err != nil || got.Outcome != "document_archived" || got.ResolvedAt.IsZero() {
+			t.Fatalf("%s=%+v err=%v, want the archive's closure", label, got, err)
+		}
+	}
+	doc := w.document(t, archiveDesign, "serial", false)
+	drift := w.drift(t, "serial-drift", monitor.LineagedMerge, "", doc.id)
+	w.quiet(t, "resolution before the dismissal", func() {
+		if got, err := resolve(drift.ID); err == nil {
+			t.Fatalf("resolution without a confirmed replacement=%+v", got)
+		}
+	})
+	dismissal := func(doc archiveDoc, drift monitor.Drift) func(archiveRecord) []archiveEvent {
+		return func(after archiveRecord) []archiveEvent {
+			return append(w.dismissed("dismisser", doc, 1), w.closed(t, after, "dismisser", drift, doc)...)
+		}
+	}
+	rows := func(doc archiveDoc, drift monitor.Drift) []string {
+		return []string{"document " + doc.id, "versions " + doc.id, "drift " + drift.ID}
+	}
+	w.step(t, "dismissal", func() { requireOK(t, w.dismiss(w.as("dismisser"), doc, 1)) }, rows(doc, drift), dismissal(doc, drift))
+	w.quiet(t, "resolution after the dismissal", func() {
+		got, err := resolve(drift.ID)
+		replayed(t, "replay", got, err)
+	})
+	for round := range 6 {
+		doc := w.document(t, archiveDesign, fmt.Sprintf("raced-%d", round), false)
+		drift := w.drift(t, fmt.Sprintf("raced-drift-%d", round), monitor.LineagedMerge, "", doc.id)
+		var got monitor.Drift
+		w.step(t, "resolution beside the dismissal", func() {
+			errs := raceArchive(
+				func() error { return w.dismiss(w.as("dismisser"), doc, 1) },
+				func() (err error) { got, err = resolve(drift.ID); return err },
+			)
+			requireOK(t, errs[0])
+			// A database conflict is neither the refusal nor the replay.
+			if errors.Is(errs[1], store.ErrRetryable) {
+				t.Fatalf("round %d: resolution conflicted with the dismissal: %v", round, errs[1])
+			}
+			if errs[1] == nil {
+				replayed(t, "raced replay", got, nil)
+			} else if !strings.Contains(errs[1].Error(), "confirmed replacement") {
+				t.Fatalf("round %d: resolution error=%v, want the replacement refusal", round, errs[1])
+			}
+		}, rows(doc, drift), dismissal(doc, drift))
+	}
+}
+
 func runSubmissionGovernanceArchiveEligibility(t *testing.T, factory SystemDesignDriftFactory) {
 	t.Helper()
 	paths := []string{"internal/dispatch/dispatch.go"}

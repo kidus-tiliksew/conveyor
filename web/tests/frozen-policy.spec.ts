@@ -1,6 +1,7 @@
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { expect, type Page } from '@playwright/test'
+import { fulfillBoardLanes, isBoardLanePath } from './helpers/board-lanes'
 import { boundedView, type CompleteActivity, test } from './helpers/bounded-detail'
 import { callerIdentity } from './helpers/caller-identity'
 import { serveNextActionsFromActivity } from './helpers/next-action-stub'
@@ -100,6 +101,7 @@ async function mockTaskPage(page: Page, activity: CompleteActivity) {
     if (url.pathname.match(/^\/v1\/tasks\/[^/]+\/subscription$/)) {
       return route.fulfill({ json: { task_id: activity.task.id, status: 'subscribed' } })
     }
+    if (isBoardLanePath(url.pathname)) return fulfillBoardLanes(route)
     return route.fulfill({ json: [] })
   })
 }

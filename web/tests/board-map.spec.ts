@@ -15,6 +15,7 @@ import type {
   TaskMapRequirement,
   TaskMapResponse,
 } from '../src/lib/types'
+import { fulfillBoardLanes, isBoardLanePath } from './helpers/board-lanes'
 import { test } from './helpers/bounded-detail'
 import { callerIdentity } from './helpers/caller-identity'
 import { waitForSheetSettled } from './helpers/sheet'
@@ -287,6 +288,7 @@ async function mockMap(page: Page, server: MapServer = defaultServer) {
       })
     }
     if (path.endsWith('/stream')) return route.fulfill({ status: 204 })
+    if (isBoardLanePath(path)) return fulfillBoardLanes(route)
     return route.fulfill({ json: [] })
   })
   return seen
@@ -1084,6 +1086,30 @@ test('opening a task shows the Board sheet over the map, and closing it returns 
   await node(page, 'a3').dispatchEvent('dblclick')
   await expect(page).toHaveURL(/\/tasks\/a3\?/)
   await waitForSheetSettled(page.getByRole('dialog'))
+
+  // Kanban gives the sheet its neighbours. The map does not, even while the
+  // columns that Kanban loaded are still in the cache.
+  await page.route('**/v1/board/lanes*', (route) =>
+    fulfillBoardLanes(route, {
+      implement: ['a1', 'a3'].map((id) => ({
+        task: { id, workspace: 'demo', title: `Card ${id}`, state: 'running', created_at: '2026-11-01T09:00:00Z' },
+        latest_stage: 'implement',
+        last_event_at: '2026-11-01T09:00:00Z',
+        needs_attention: false,
+      })),
+    }),
+  )
+  await page.goto('/')
+  await page.getByRole('link', { name: /^Card a1/ }).click()
+  await expect(sheet.getByRole('link', { name: 'Next task' })).toHaveAttribute('href', /\/tasks\/a3$/)
+  await page.keyboard.press('Escape')
+  await expect(sheet).toHaveCount(0)
+  await page.getByRole('button', { name: 'Graph' }).click()
+  await expect(node(page, 'a1')).toBeVisible()
+  await node(page, 'a1').dispatchEvent('dblclick')
+  await expect(sheet.getByRole('button', { name: 'Previous task' })).toBeDisabled()
+  await expect(sheet.getByRole('button', { name: 'Next task' })).toBeDisabled()
+  await expect(sheet.getByRole('note')).toHaveCount(0)
 })
 
 test('500 open and 2,000 finished tasks show their groups, tasks, and edges within two seconds of the read', {

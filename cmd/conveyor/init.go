@@ -58,12 +58,12 @@ func initAnswerFields() []initAnswerField {
 }
 
 func initCmd() *cobra.Command {
-	var configPath string
+	var configPath, publicURL string
 	flagAnswers := map[string]*string{}
 	command := &cobra.Command{
 		Use:   "init",
 		Short: "Initialize a Conveyor organization and first workspace",
-		Long:  "Initialize a Conveyor organization and first workspace. Without answer flags, init prompts for each answer on standard input. With any answer flag, init takes every answer from its flags, uses the prompt default for each absent flag, reads nothing from standard input, and exits nonzero naming each required answer that is empty or given blank.",
+		Long:  "Initialize a Conveyor organization and first workspace. Without answer flags, init prompts for each answer on standard input. With any answer flag, init takes every answer from its flags, uses the prompt default for each absent flag, reads nothing from standard input, and exits nonzero naming each required answer that is empty or given blank. Init needs the public address of the dashboard for the first operator's sign-in link, from --public-url or CONVEYOR_PUBLIC_URL.",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			var answers initAnswers
@@ -76,14 +76,11 @@ func initCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			prerequisites := initPrerequisites{getenv: os.Getenv, warnf: log.Printf}
-			if err = checkInitPrerequisites(prerequisites, answers); err != nil {
-				return err
-			}
-			return initializeDeployment(cmd.Context(), cmd.OutOrStdout(), configPath, answers)
+			return initializeDeployment(cmd.Context(), cmd.OutOrStdout(), configPath, answers, givenPublicURL(cmd, &publicURL))
 		},
 	}
 	command.Flags().StringVar(&configPath, "config", "conveyor.yaml", "deployment config to create")
+	addPublicURLFlag(command, &publicURL)
 	for _, field := range initAnswerFields() {
 		value := new(string)
 		flagAnswers[field.flag] = value
@@ -115,66 +112,74 @@ func initAnswerFlagsGiven(cmd *cobra.Command) bool {
 // variable in the caller's command is reported instead of replaced by a
 // default. It never reads standard input.
 func initAnswersFromFlags(cmd *cobra.Command, values map[string]*string) (initAnswers, error) {
+	fields := initAnswerFields()
 	answers := initAnswers{}
-	var missing []string
-	for _, field := range initAnswerFields() {
+	for _, field := range fields {
 		value := field.defaultValue
 		if cmd.Flags().Changed(field.flag) {
 			value = strings.TrimSpace(*values[field.flag])
 		}
-		if value == "" {
-			missing = append(missing, fmt.Sprintf("--%s (%s)", field.flag, initAnswerName(field)))
-		}
 		*field.destination(&answers) = value
 	}
-	if len(missing) > 0 {
-		return initAnswers{}, fmt.Errorf("missing required init answers: %s", strings.Join(missing, ", "))
+	if err := missingInitAnswersInOrder(fields, answers); err != nil {
+		return initAnswers{}, err
 	}
 	return answers, nil
 }
 
+// readInitAnswers prompts for each answer. A blank line takes the default. Input
+// that ends early gives every remaining answer its default, so one run names all
+// answers that are still missing.
 func readInitAnswers(input io.Reader, output io.Writer) (initAnswers, error) {
 	reader := bufio.NewReader(input)
 	fields := initAnswerFields()
 	answers := initAnswers{}
-	for i := range fields {
-		destination := fields[i].destination(&answers)
-		if fields[i].defaultValue == "" {
-			fmt.Fprintf(output, "%s: ", fields[i].label)
-		} else {
-			fmt.Fprintf(output, "%s [%s]: ", fields[i].label, fields[i].defaultValue)
+	ended := false
+	for _, field := range fields {
+		value := field.defaultValue
+		if !ended {
+			if field.defaultValue == "" {
+				fmt.Fprintf(output, "%s: ", field.label)
+			} else {
+				fmt.Fprintf(output, "%s [%s]: ", field.label, field.defaultValue)
+			}
+			line, err := reader.ReadString('\n')
+			ended = errors.Is(err, io.EOF)
+			if err != nil && !ended {
+				return initAnswers{}, fmt.Errorf("read %s: %w", strings.ToLower(field.label), err)
+			}
+			if given := strings.TrimSpace(line); given != "" {
+				value = given
+			}
 		}
-		line, err := reader.ReadString('\n')
-		if err != nil && !errors.Is(err, io.EOF) {
-			return initAnswers{}, fmt.Errorf("read %s: %w", strings.ToLower(fields[i].label), err)
-		}
-		value := strings.TrimSpace(line)
-		if value == "" {
-			value = fields[i].defaultValue
-		}
-		*destination = value
-		if errors.Is(err, io.EOF) && i != len(fields)-1 {
-			return initAnswers{}, fmt.Errorf("read %s: input ended before initialization answers were complete", strings.ToLower(fields[i].label))
-		}
+		*field.destination(&answers) = value
 	}
-	for label, value := range map[string]string{
-		"organization name": answers.Organization, "first operator display name": answers.OperatorName,
-		"first operator email": answers.OperatorEmail, "workspace id": answers.WorkspaceID,
-		"workspace name": answers.WorkspaceName, "repository name": answers.RepositoryName,
-		"repository URL": answers.RepositoryURL, "default branch": answers.BaseBranch,
-	} {
-		if strings.TrimSpace(value) == "" {
-			return initAnswers{}, fmt.Errorf("%s is required", label)
-		}
+	if err := missingInitAnswersInOrder(fields, answers); err != nil {
+		return initAnswers{}, err
 	}
 	return answers, nil
 }
 
-func checkInitPrerequisites(prerequisites initPrerequisites, answers initAnswers) error {
-	generated, err := defaultInitConfig("postgres://init-prerequisite", answers)
-	if err != nil {
-		return err
+// missingInitAnswersInOrder refuses once and names every empty answer by its
+// flag and label, in the order of fields.
+func missingInitAnswersInOrder(fields []initAnswerField, answers initAnswers) error {
+	var missing []string
+	for _, field := range fields {
+		if strings.TrimSpace(*field.destination(&answers)) == "" {
+			missing = append(missing, fmt.Sprintf("--%s (%s)", field.flag, initAnswerName(field)))
+		}
 	}
+	if len(missing) > 0 {
+		return fmt.Errorf("missing required init answers: %s", strings.Join(missing, ", "))
+	}
+	return nil
+}
+
+// checkInitPrerequisites requires the model provider key when the server would
+// run triage or planning itself. It reads the parsed deployment settings, the
+// ones conveyord will use, because a file can inherit those stages without
+// naming them.
+func checkInitPrerequisites(prerequisites initPrerequisites, deployment config.Config) error {
 	getenv := prerequisites.getenv
 	if getenv == nil {
 		getenv = os.Getenv
@@ -184,8 +189,8 @@ func checkInitPrerequisites(prerequisites initPrerequisites, answers initAnswers
 		warnf = log.Printf
 	}
 	llmEnvironment := config.ResolveLLMEnvironment(getenv, warnf)
-	if configUsesInProcessExecution(generated) && strings.TrimSpace(llmEnvironment.APIKey) == "" {
-		return errors.New("CONVEYOR_LLM_API_KEY is required for in-process triage and spec stages; set it and rerun `conveyor init` (CONVEYOR_API_KEY is a deprecated fallback)")
+	if configUsesInProcessExecution(deployment) && strings.TrimSpace(llmEnvironment.APIKey) == "" {
+		return errors.New("CONVEYOR_LLM_API_KEY is required for in-process triage and planning; set it and rerun `conveyor init` (CONVEYOR_API_KEY is a deprecated fallback)")
 	}
 	return nil
 }
@@ -208,7 +213,9 @@ var initOpenStore = func(ctx context.Context, database config.Database) (store.B
 	return backend.Open(ctx, database)
 }
 
-func initializeDeployment(ctx context.Context, output io.Writer, configPath string, answers initAnswers) error {
+// initializeDeployment creates or completes a deployment. publicURL is the
+// --public-url value, or nil when the person did not give the flag.
+func initializeDeployment(ctx context.Context, output io.Writer, configPath string, answers initAnswers, publicURL *string) error {
 	databaseURL := strings.TrimSpace(os.Getenv("CONVEYOR_DATABASE_URL"))
 	if databaseURL == "" {
 		return errors.New("CONVEYOR_DATABASE_URL is required; set it to the running PostgreSQL or SingleStore database and rerun `conveyor init`")
@@ -217,6 +224,13 @@ func initializeDeployment(ctx context.Context, output io.Writer, configPath stri
 	if apiToken == "" {
 		return errors.New("CONVEYOR_API_TOKEN is required; set the first operator's bearer token and rerun `conveyor init`")
 	}
+	// The run ends with a sign-in link, which is useless without the address, so
+	// a missing or invalid one stops init before it writes anything.
+	signInBase, err := hostSignInBase(publicURL)
+	if err != nil {
+		return err
+	}
+	prerequisites := initPrerequisites{getenv: os.Getenv, warnf: log.Printf}
 	// Text a driver or store wrote passes through scrub, so a refusal repeats
 	// neither the database URL nor its password (req-security-boundaries REQ-2).
 	// Init's own messages hold neither and stay readable.
@@ -248,7 +262,7 @@ func initializeDeployment(ctx context.Context, output io.Writer, configPath stri
 		if fileHoldsDatabaseURL, err = config.DeploymentHoldsDatabaseURL(existing); err != nil {
 			return fmt.Errorf("load existing deployment config: %w", err)
 		}
-		if err = requireInitAPIKey(*validated); err != nil {
+		if err = checkInitPrerequisites(prerequisites, *validated); err != nil {
 			return err
 		}
 		if validated.Workspace != answers.WorkspaceID || len(validated.Repos) != 1 || validated.Repos[0].Name != answers.RepositoryName || validated.Repos[0].URL != answers.RepositoryURL || validated.Database.Backend != config.DatabaseForURL(databaseURL).Backend {
@@ -266,12 +280,16 @@ func initializeDeployment(ctx context.Context, output io.Writer, configPath stri
 		if candidateErr != nil {
 			return candidateErr
 		}
-		if err = requireInitAPIKey(candidate); err != nil {
-			return err
-		}
 		data, marshalErr := config.MarshalDeployment(&candidate)
 		if marshalErr != nil {
 			return fmt.Errorf("render deployment config: %w", marshalErr)
+		}
+		validated, err = config.ParseDeployment(data, absoluteConfig, log.Printf)
+		if err != nil {
+			return fmt.Errorf("validate generated deployment config: %w", err)
+		}
+		if err = checkInitPrerequisites(prerequisites, *validated); err != nil {
+			return err
 		}
 		if err = os.MkdirAll(directory, 0o700); err != nil {
 			return fmt.Errorf("create deployment config directory: %w", err)
@@ -292,10 +310,6 @@ func initializeDeployment(ctx context.Context, output io.Writer, configPath stri
 		}
 		if err = temporary.Close(); err != nil {
 			return fmt.Errorf("stage deployment config: %w", err)
-		}
-		validated, err = config.LoadDeployment(temporaryPath, log.Printf)
-		if err != nil {
-			return fmt.Errorf("validate generated deployment config: %w", err)
 		}
 	}
 	if _, err = pack.Load(validated.PackDir); err != nil {
@@ -344,7 +358,9 @@ func initializeDeployment(ctx context.Context, output io.Writer, configPath stri
 	} else {
 		fmt.Fprintf(output, "Next: run `conveyord install --config %s`. The config holds no database URL, so conveyord needs CONVEYOR_DATABASE_URL: the service reads it from the owner-only %s or the file --env-file names, and a foreground conveyord reads it from CONVEYOR_ENV_FILE or from .env in its working directory.\n", absoluteConfig, filepath.Join(directory, ".env"))
 	}
-	if err = issueAndPrintSignInLink(ctx, output, pgStore, answers.OperatorEmail, config.InvitationDeliveryFromEnvironment().PublicURL); err != nil {
+	// A rerun can give another email. The link belongs to the account that owns
+	// the deployment token.
+	if err = issueAndPrintSignInLink(ctx, output, pgStore, owner.Email, signInBase); err != nil {
 		return fmt.Errorf("issue first operator sign-in link; initialization state is safe to retry: %w", scrub(err))
 	}
 	return nil
@@ -423,39 +439,18 @@ func databaseURLSecrets(raw string) []string {
 	return values
 }
 
-func requireInitAPIKey(candidate config.Config) error {
-	if !configUsesInProcessExecution(candidate) {
-		return nil
-	}
-	llmEnvironment := config.ResolveLLMEnvironment(os.Getenv, log.Printf)
-	if strings.TrimSpace(llmEnvironment.APIKey) == "" {
-		return errors.New("CONVEYOR_LLM_API_KEY is required for in-process triage and spec stages; set it and rerun `conveyor init` (CONVEYOR_API_KEY is a deprecated fallback)")
-	}
-	return nil
-}
-
-// defaultInitConfig is the generated deployment configuration: pipeline
-// policy and the in-process control-plane settings only (DEC-104(1), DEC-104(3)).
-// Conveyor holds no harness, setup, or executor model anywhere; the person who
-// starts an agent session chooses them (DEC-104(2)). It takes the URL only to
-// select the backend. The URL can hold a password, so the file names the
-// backend, which the loader can't infer without a URL, and conveyord reads the
-// URL from CONVEYOR_DATABASE_URL (req-security-boundaries REQ-2).
+// defaultInitConfig is the generated deployment configuration: pipeline policy
+// only. The server supplies the models and time limits of a file that names none,
+// so the file holds none that a person would have to maintain. Conveyor holds no
+// harness, setup, or executor model anywhere; the person who starts an agent
+// session chooses them. It takes the URL only to select the backend. The URL can
+// hold a password, so the file names the backend, which the loader can't infer
+// without a URL, and conveyord reads the URL from CONVEYOR_DATABASE_URL.
 func defaultInitConfig(databaseURL string, answers initAnswers) (config.Config, error) {
-	settings := config.ContextualExecutionSettings{
-		ControlPlane: config.ControlPlaneSettings{
-			Triage:   config.ModelTimeoutSettings{Model: "gpt-5.6-luna", Effort: "high", TimeoutText: "20m"},
-			Planning: config.PlanningSettings{Model: "gpt-5.6-luna", Effort: "high", TimeoutText: "20m"},
-		},
-		Spec:           config.ImplementationSettings{TimeoutText: "30m"},
-		Implementation: config.ImplementationSettings{TimeoutText: "4h"},
-		Review:         config.ReviewExecutionSettings{TimeoutText: "1h"},
-	}
 	return config.Config{
 		Workspace: answers.WorkspaceID, MaxBounces: 3,
 		WorkOrderQueueTimeoutText: config.DefaultWorkOrderQueueTimeoutText,
 		Database:                  config.Database{Backend: config.DatabaseForURL(databaseURL).Backend},
-		ExecutionSettings:         &settings,
 		Review:                    config.ReviewPanel{Seats: []config.ReviewSeat{{}}},
 		Execution:                 config.ExecutionPolicy{DefaultPlanState: config.DefaultPlanStateNeeded, MergeApproval: true, ImplementConcurrency: 1, ReviewConcurrency: 1},
 		Repos:                     []config.Repo{{Name: answers.RepositoryName, URL: answers.RepositoryURL, GitHub: gitx.GitHubSlug(answers.RepositoryURL), Base: answers.BaseBranch}},

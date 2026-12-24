@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -450,21 +451,118 @@ func (m *memory) closeOpenSystemDesignDriftLocked(ctx context.Context, documentI
 	}
 }
 
+// closeOpenRequirementDriftLocked closes the open drift that names an archived
+// requirement. Drift linked by an amendment also names a design. That design's
+// history gets its own closure under the design's ID, never the requirement's.
+func (m *memory) closeOpenRequirementDriftLocked(ctx context.Context, requirementID string, resolvedAt time.Time) {
+	workspace := workspaceOrDefault(ctx, "")
+	prefix := workspace + "\x00"
+	for key, drift := range m.monitorDrift {
+		if !strings.HasPrefix(key, prefix) || drift.RequirementID != requirementID || !drift.ResolvedAt.IsZero() {
+			continue
+		}
+		drift.Outcome, drift.ResolvedAt = "document_archived", resolvedAt
+		m.monitorDrift[key] = drift
+		m.appendEventLocked(ctx, core.Event{TaskID: drift.TaskID, Kind: "monitor.drift_reconciled", At: resolvedAt, Payload: core.JSONPayload(map[string]any{
+			"drift_id": drift.ID, "outcome": drift.Outcome, "resolved_at": drift.ResolvedAt,
+			"requirement_id": requirementID,
+		})})
+		if drift.SystemDesignID != "" {
+			m.appendEventLocked(ctx, core.Event{Kind: "system_design.drift_resolved", At: resolvedAt, Payload: core.JSONPayload(map[string]any{
+				"workspace_id": workspace, "document_id": drift.SystemDesignID, "drift_id": drift.ID,
+				"outcome": drift.Outcome, "resolved_at": drift.ResolvedAt,
+			})})
+		}
+	}
+}
+
+// applyArchiveEffectsLocked clears the open flags and closes the open drift of
+// one archived document. Every archive path and the start-up repair call it, so
+// they all leave the same state and events. It changes only open rows, so a
+// repeat with nothing open writes nothing.
+func (m *memory) applyArchiveEffectsLocked(ctx context.Context, tier, documentID string, now time.Time) {
+	m.clearArchivedDecisionSweepsLocked(ctx, tier, documentID, now)
+	if tier == core.DecisionSweepTierRequirement {
+		m.closeOpenRequirementDriftLocked(ctx, documentID, now)
+		return
+	}
+	m.closeOpenSystemDesignDriftLocked(ctx, documentID, now)
+}
+
+// CloseArchivedSystemDesignDrift repairs the documents that an earlier release
+// archived without the archive effects.
 func (m *memory) CloseArchivedSystemDesignDrift(ctx context.Context) error {
 	if _, err := RequireActor(ctx); err != nil {
 		return err
 	}
+	return m.repairArchivedDocuments(ctx, m.archivedDocumentsToRepair(ctx))
+}
+
+// archivedDocumentRef names one archived document that still has open rows.
+type archivedDocumentRef struct{ tier, id string }
+
+// archivedDocumentsToRepair lists the archived documents of the bound workspace
+// that still have an open flag or open drift. Requirements come first, so drift
+// that names both an archived requirement and an archived design closes under
+// the requirement.
+func (m *memory) archivedDocumentsToRepair(ctx context.Context) []archivedDocumentRef {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	workspace := workspaceOrDefault(ctx, "")
+	found := map[archivedDocumentRef]bool{}
+	add := func(tier, id string) {
+		if id != "" && m.documentArchivedLocked(workspace, tier, id) {
+			found[archivedDocumentRef{tier, id}] = true
+		}
+	}
+	for key, entry := range m.decisionSupersessionSweeps {
+		if key.workspace == workspace && entry.Status == core.DecisionSweepOpen {
+			add(key.documentTier, key.documentID)
+		}
+	}
+	for key, drift := range m.monitorDrift {
+		if strings.HasPrefix(key, workspace+"\x00") && drift.ResolvedAt.IsZero() {
+			add(core.DecisionSweepTierRequirement, drift.RequirementID)
+			add(core.DecisionSweepTierSystemDesign, drift.SystemDesignID)
+		}
+	}
+	refs := make([]archivedDocumentRef, 0, len(found))
+	for ref := range found {
+		refs = append(refs, ref)
+	}
+	slices.SortFunc(refs, func(a, b archivedDocumentRef) int {
+		return cmp.Or(cmp.Compare(a.tier, b.tier), cmp.Compare(a.id, b.id))
+	})
+	return refs
+}
+
+// repairArchivedDocuments applies the archive effects to the listed documents.
+// A person can restore a document after the list was read, so each one is
+// checked again under the lock and a restored document is left alone.
+func (m *memory) repairArchivedDocuments(ctx context.Context, refs []archivedDocumentRef) error {
+	if len(refs) == 0 {
+		return nil
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	workspace := workspaceOrDefault(ctx, "")
-	now := time.Now().UTC()
-	for key, document := range m.systemDesigns {
-		if key.workspace != workspace || !document.Archived {
-			continue
+	workspace, now := workspaceOrDefault(ctx, ""), time.Now().UTC()
+	for _, ref := range refs {
+		if m.documentArchivedLocked(workspace, ref.tier, ref.id) {
+			m.applyArchiveEffectsLocked(ctx, ref.tier, ref.id, now)
 		}
-		m.closeOpenSystemDesignDriftLocked(ctx, document.ID, now)
 	}
 	return nil
+}
+
+func (m *memory) documentArchivedLocked(workspace, tier, id string) bool {
+	key := memoryScopedKey{workspace: workspace, id: id}
+	switch tier {
+	case core.DecisionSweepTierRequirement:
+		return m.requirements[key].Archived
+	case core.DecisionSweepTierSystemDesign:
+		return m.systemDesigns[key].Archived
+	}
+	return false
 }
 
 func (m *memory) ResolveDrift(ctx context.Context, id, outcome, requirementID string) (monitor.Drift, error) {
