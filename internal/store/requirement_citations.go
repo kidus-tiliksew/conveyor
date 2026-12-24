@@ -32,6 +32,13 @@ func ServedRequirementsForTask(ctx context.Context, st Store, taskID string, aut
 	if err != nil {
 		return ServedRequirementsResult{}, err
 	}
+	return ServedRequirementsForDeliveryTask(ctx, st, task, authorityNodes...)
+}
+
+// ServedRequirementsForDeliveryTask is ServedRequirementsForTask for a task
+// that the caller already read. The walk needs only the task's ID and its
+// parent's, so a refresh passes a task without its body.
+func ServedRequirementsForDeliveryTask(ctx context.Context, st Store, task core.Task, authorityNodes ...int) (ServedRequirementsResult, error) {
 	roots := []core.LineageNode{{Type: core.LineageBlueprint, ID: task.ID}, {Type: core.LineageTask, ID: task.ID}}
 	if task.ParentTaskID != "" {
 		roots = append(roots, core.LineageNode{Type: core.LineageBlueprint, ID: task.ParentTaskID})
@@ -62,7 +69,7 @@ func ServedRequirementsForTask(ctx context.Context, st Store, taskID string, aut
 		authorityTruncated = authorityTruncated || reason == "nodes" || reason == "fanout" || reason == "links"
 	}
 	if authorityTruncated {
-		return ServedRequirementsResult{}, &AuthorityBudgetError{TaskID: taskID, Limit: limit}
+		return ServedRequirementsResult{}, &AuthorityBudgetError{TaskID: task.ID, Limit: limit}
 	}
 	governingBlueprints := map[string]bool{task.ID: true}
 	governingTasks := map[string]bool{task.ID: true}

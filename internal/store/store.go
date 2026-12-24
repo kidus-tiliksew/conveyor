@@ -176,6 +176,10 @@ type TaskStore interface {
 	// workspace with GetTask's not-found answer. It reads no body and
 	// hydrates no relation (component-work-orders invariant 24).
 	GetTaskRepository(ctx context.Context, id string) (string, error)
+	// GetDeliveryTask returns the ID, workspace, repository, parent, origin,
+	// and dependency IDs of one task and leaves every other field unset, so a
+	// refresh does not read the task body.
+	GetDeliveryTask(ctx context.Context, id string) (core.Task, error)
 	// ListTasksForRecovery reads the requested tasks of the workspace in one
 	// statement, keyed by ID. Each task carries only what the recovery refusal
 	// and the plan-revision gate read: ID, State, NextStage, RecoveryStage,
@@ -395,6 +399,22 @@ type WorkOrderStore interface {
 	// list. The stored pin is never changed (component-work-orders invariants
 	// 20, 23, and 24).
 	GetWorkOrderGovernancePin(ctx context.Context, id string) (*core.GovernanceSnapshot, error)
+	// GetClaimDelivery returns what the claim that started attemptID saved for
+	// its session, and false when that claim saved nothing. The record holds
+	// IDs and sizes and no document text.
+	GetClaimDelivery(ctx context.Context, workOrderID, attemptID string) (core.ClaimDelivery, bool, error)
+	// GetDeliveryAuthority returns the identities of the requirement and
+	// design versions that an order pinned, with GetWorkOrder's not-found
+	// answer. A durable backend extracts them in its own read, so no snapshot
+	// leaves the database.
+	GetDeliveryAuthority(ctx context.Context, workOrderID string) (DeliveryAuthority, error)
+	// GetLiveDeliveryMetadata returns the designs that GovernanceForTask
+	// resolves for a repository and a task's active attachments, without
+	// their content, and the count of the workspace's decisions. attached maps
+	// each attached design to its attached version. A design that no longer
+	// exists is left out, and a missing version is not found, as in
+	// GovernanceForTask.
+	GetLiveDeliveryMetadata(ctx context.Context, repository string, attached map[string]int) (DeliveryDesigns, error)
 	// OtherWorkOrderHoldsSession reports whether an order other than
 	// workOrderID, in the selected workspace, holds the non-empty sessionID
 	// after read-time clock projection. An empty sessionID answers false
@@ -850,6 +870,7 @@ func NewMemoryWithConfig(cfg *config.Config) Store {
 		setupChanges:                map[string]memorySetupChange{},
 		preemptions:                 map[string]memoryWorkOrderPreemption{},
 		claimFailures:               map[string]core.WorkOrderClaimFailure{},
+		claimDeliveries:             map[memoryClaimDeliveryKey]core.ClaimDelivery{},
 		dependencyAdditions:         map[string]memoryDependencyAddition{},
 		dependencyRemovals:          map[string]memoryDependencyRemoval{},
 		monitorObservations:         map[string]monitor.ObservationRecord{},
@@ -962,6 +983,7 @@ type memory struct {
 	setupChanges                map[string]memorySetupChange
 	preemptions                 map[string]memoryWorkOrderPreemption
 	claimFailures               map[string]core.WorkOrderClaimFailure
+	claimDeliveries             map[memoryClaimDeliveryKey]core.ClaimDelivery
 	dependencyAdditions         map[string]memoryDependencyAddition
 	dependencyRemovals          map[string]memoryDependencyRemoval
 	monitorObservations         map[string]monitor.ObservationRecord

@@ -46,8 +46,8 @@ func (s *Store) RenewWorkerClaimCommand(ctx context.Context, taskLease taskops.T
 	// Refusals and the renewal itself read and return the order without its
 	// authority snapshots: the single update writes only the lease and update
 	// times, so the stored snapshots stay in place while no snapshot leaves the
-	// database. Only a completed-order acknowledgement returns the full order
-	// (component-work-orders invariant 23; req-delegated-execution AC-1.1).
+	// database. The acknowledgement of a submitted or completed order returns
+	// the order with its pin's digest and without either snapshot.
 	current, err := s.GetWorkOrderWithoutSnapshots(ctx, workOrderID)
 	if err != nil {
 		return core.WorkOrder{}, err
@@ -113,7 +113,7 @@ func (s *Store) RenewWorkerClaimCommand(ctx context.Context, taskLease taskops.T
 			if bound {
 				return s.boundRenewalAcknowledgement(ctx, workOrderID, claim)
 			}
-			return s.GetWorkOrder(ctx, workOrderID)
+			return s.renewalAcknowledgement(ctx, workOrderID)
 		}
 		if getErr == nil && current.State == core.WorkOrderQueued && current.WorkerID == "" && current.ClaimantID == "" && current.SessionID == "" &&
 			(current.LastFailureMessage == core.WorkOrderReleaseReasonOperatorCheckpointReached ||
@@ -168,14 +168,27 @@ func (s *Store) RenewWorkerClaimCommand(ctx context.Context, taskLease taskops.T
 	return order, nil
 }
 
-// boundRenewalAcknowledgement returns the full order of a bound renewal's
-// submitted or completed acknowledgement only after judging that row itself
-// (component-mcp-protocol v48 invariant 8). Every read runs on the
-// transaction's own connection, so the acknowledgement never waits for a
-// second pool connection: it locks the snapshot-free row FOR UPDATE and
-// checks its session, claimant, worker, terminal state, and caller before it
-// reads any snapshot, then reads the full order and its assignee in the same
-// transaction and checks the returned row again before it answers.
+// renewalAcknowledgement returns the order of an unbound renewal's submitted
+// or completed acknowledgement with its assignee, and no snapshot.
+func (s *Store) renewalAcknowledgement(ctx context.Context, workOrderID string) (core.WorkOrder, error) {
+	order, err := scanWorkOrder(s.boundary.QueryRow(ctx, "SELECT "+clockWorkOrderColumns+" FROM work_orders WHERE workspace_id=$1 AND id=$2", workspace(ctx), workOrderID))
+	if err != nil {
+		return core.WorkOrder{}, notFound(err, "work order %s", workOrderID)
+	}
+	items := []core.WorkOrder{store.ProjectWorkOrderAt(order, time.Now().UTC())}
+	if err = s.hydrateWorkOrderAssignees(ctx, items); err != nil {
+		return core.WorkOrder{}, err
+	}
+	return items[0], nil
+}
+
+// boundRenewalAcknowledgement returns the order of a bound renewal's submitted
+// or completed acknowledgement only after judging that row itself. Every read
+// runs on the transaction's own connection, so the acknowledgement never waits
+// for a second pool connection: it locks the row FOR UPDATE, reading only what
+// the check needs, then reads the answer without either snapshot and its
+// assignee in the same transaction, and checks the returned row again before
+// it answers.
 func (s *Store) boundRenewalAcknowledgement(ctx context.Context, workOrderID string, claim core.WorkOrderClaimIdentity) (core.WorkOrder, error) {
 	check := func(order core.WorkOrder) error {
 		if order.WorkerID != claim.WorkerID || order.ClaimantID != claim.ClaimantID || order.SessionID != claim.SessionID ||
@@ -184,31 +197,30 @@ func (s *Store) boundRenewalAcknowledgement(ctx context.Context, workOrderID str
 		}
 		return store.ClaimCommandRefusal(ctx, order)
 	}
-	var full core.WorkOrder
+	var answer core.WorkOrder
 	err := s.inTx(ctx, func(tx pgx.Tx, _ *db.Queries) error {
-		locked, err := scanWorkOrder(tx.QueryRow(ctx, "SELECT "+activityWorkOrderColumns+" FROM work_orders WHERE workspace_id=$1 AND id=$2 FOR UPDATE", workspace(ctx), workOrderID))
+		locked, err := lockClaimRowTx(ctx, tx, workOrderID)
 		if err != nil {
 			return notFound(err, "work order %s", workOrderID)
 		}
 		if err = check(locked); err != nil {
 			return err
 		}
-		full, err = scanWorkOrder(tx.QueryRow(ctx, "SELECT "+workOrderColumns+" FROM work_orders WHERE workspace_id=$1 AND id=$2", workspace(ctx), workOrderID))
+		answer, err = scanWorkOrder(tx.QueryRow(ctx, "SELECT "+clockWorkOrderColumns+" FROM work_orders WHERE workspace_id=$1 AND id=$2", workspace(ctx), workOrderID))
 		if err != nil {
 			return notFound(err, "work order %s", workOrderID)
 		}
-		full = store.ProjectWorkOrderAt(full, time.Now().UTC())
-		items := []core.WorkOrder{full}
+		items := []core.WorkOrder{store.ProjectWorkOrderAt(answer, time.Now().UTC())}
 		if err = hydrateWorkOrderAssigneesWith(ctx, tx, items); err != nil {
 			return err
 		}
-		full = items[0]
-		return check(full)
+		answer = items[0]
+		return check(answer)
 	})
 	if err != nil {
 		return core.WorkOrder{}, err
 	}
-	return full, nil
+	return answer, nil
 }
 
 func (s *Store) ReleaseWorkerClaimCommand(ctx context.Context, taskLease taskops.TaskLease, workOrderID string, claim core.WorkOrderClaimIdentity, release core.WorkOrderRelease) (core.WorkOrder, error) {
@@ -644,7 +656,20 @@ func renewCompanionClaimInTx(ctx context.Context, tx pgx.Tx, current core.WorkOr
 		// caller rereads the order and tries again.
 		return core.WorkOrder{}, errCompanionOwnerMoved
 	}
-	// Both assignee columns are read under the row lock, so a reassignment
+	// The first assignee check reads without a lock, so a task that already
+	// belongs to someone else is refused before the task row is locked. The
+	// full check decides, because another refusal, such as a revoked
+	// connection, comes before the assignment.
+	assigned, err := lockedTaskAssigneeIdentityTx(ctx, tx, workspace(ctx), locked.TaskID, "")
+	if err != nil {
+		return core.WorkOrder{}, err
+	}
+	if assigned != nil && assigned.CompanionID != locked.CompanionID {
+		if err := companionClaimCheckTx(ctx, tx, store.CompanionRenewalSubject(workspace(ctx), locked, assigned)); err != nil {
+			return core.WorkOrder{}, err
+		}
+	}
+	// Both assignee columns are read again under the row lock, so a reassignment
 	// to a member or to another connection that commits first refuses the
 	// renewal (component-companions invariant 2).
 	assignee, err := lockedTaskAssigneeIdentityTx(ctx, tx, workspace(ctx), locked.TaskID, "FOR SHARE")

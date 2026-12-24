@@ -458,7 +458,7 @@ func TestB9GovReviewClaim(t *testing.T) {
 	t.Parallel()
 	f, _ := submitB9GovSkip(t)
 	claimed := f.claimReview()
-	delivered := f.service.DeliverOrder(f.ctx, claimed)
+	delivered := f.service.DeliverOrder(f.ctx, claimed, DeliverClaim)
 	if delivered.GovernanceReferences == nil || delivered.GovernanceReferencesError != "" {
 		t.Fatalf("claim references=%+v error=%q", delivered.GovernanceReferences, delivered.GovernanceReferencesError)
 	}

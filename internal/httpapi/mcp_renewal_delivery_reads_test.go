@@ -68,11 +68,14 @@ func TestRenewWorkOrderReadsNoSnapshotThroughMCP(t *testing.T) {
 			if renewed.State != core.WorkOrderClaimed || renewed.Error != "" || renewed.References == nil {
 				t.Fatalf("%s renewal = state %s, list error %q", stage, renewed.State, renewed.Error)
 			}
-			claimJSON, _ := json.Marshal(claimed.References)
-			renewJSON, _ := json.Marshal(renewed.References)
-			if string(claimJSON) != string(renewJSON) {
-				t.Fatalf("%s renewal lists\n%s\nwant the claim's\n%s", stage, renewJSON, claimJSON)
+			// The renewal repeats the claim's design entries byte for byte and
+			// lists none of the decisions that the claim listed.
+			claimList, renewList := requireDeliveredList(t, "claim_work_order", claimText), requireDeliveredList(t, "renew_work_order", renewText)
+			if string(claimList["designs"]) != string(renewList["designs"]) {
+				t.Fatalf("%s renewal lists designs\n%s\nwant the claim's\n%s", stage, renewList["designs"], claimList["designs"])
 			}
+			claimList.requireDecisions(t, "claim_work_order", []string{"DEC-11", "DEC-2"}, len(f.decision)-2, core.ClaimDecisionReadNote)
+			renewList.requireDecisions(t, "renew_work_order", nil, len(f.decision), core.UnlistedDecisionNote)
 			if recorder.SnapshotBytes() != 0 {
 				t.Fatalf("%s renewal through MCP decoded %d snapshot bytes, want 0", stage, recorder.SnapshotBytes())
 			}
@@ -81,7 +84,7 @@ func TestRenewWorkOrderReadsNoSnapshotThroughMCP(t *testing.T) {
 					t.Fatalf("%s renewal through MCP called %s %d times, want none", stage, method, n)
 				}
 			}
-			for _, method := range []string{"GetWorkOrderWithoutSnapshots", "RenewWorkerClaimCommand", "GetWorkOrderGovernancePin", "GetTaskRepository", "ListTaskDesignContextEvents"} {
+			for _, method := range []string{"GetWorkOrderWithoutSnapshots", "RenewWorkerClaimCommand", "GetClaimDelivery", "GetWorkOrderGovernancePin", "GetTaskRepository", "ListTaskDesignContextEvents"} {
 				if recorder.Calls(method) == 0 {
 					t.Fatalf("%s renewal through MCP made no %s read", stage, method)
 				}
