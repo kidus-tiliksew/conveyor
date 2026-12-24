@@ -100,9 +100,15 @@ var implementerEvidenceRefusals = map[string]struct{ message, correction string 
 }
 
 // ImplementerEvidenceInputRefusal refuses a request that the caller can
-// correct. cause stays in the error chain and never reaches the caller.
+// correct. cause stays in the error chain and never reaches the caller. The
+// one exception is an image over a size limit: that error holds numbers only,
+// and without them the caller cannot tell what to change.
 func ImplementerEvidenceInputRefusal(code string, cause error) error {
 	text := implementerEvidenceRefusals[code]
+	var limit *core.ArtifactImageLimitError
+	if errors.As(cause, &limit) {
+		text.message = "Conveyor cannot open this image: " + limit.Error() + "."
+	}
 	if cause == nil {
 		cause = ErrRefusal
 	}
