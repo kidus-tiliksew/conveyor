@@ -89,21 +89,6 @@ func TestRESTIntakeFreezesRiskPolicy(t *testing.T) {
 		t.Fatalf("intake read a supplied risk policy: status=%d body=%s", supplied.Code, supplied.Body)
 	}
 
-	save(`{"mode":"enforce"}`)
-	filed := createTask()
-	want := riskpolicy.Policy{Mode: riskpolicy.ModeEnforce, Tiers: riskpolicy.DefaultTable()}
-	if filed.SetupContract.Risk == nil || *filed.SetupContract.Risk != want {
-		t.Fatalf("filed task froze %+v, want %+v", filed.SetupContract.Risk, want)
-	}
-	save(`{"mode":"record","tiers":{"low":{"agent_reviews":2,"human_approvals":2},"medium":{"agent_reviews":2,"human_approvals":2},"high":{"agent_reviews":4,"human_approvals":3}}}`)
-	unchanged, err := st.GetTask(store.WithWorkspace(t.Context(), "demo"), filed.ID)
-	if err != nil || unchanged.SetupContract.Risk == nil || *unchanged.SetupContract.Risk != want {
-		t.Fatalf("workspace edit changed the filed task's risk policy: %+v err=%v", unchanged.SetupContract.Risk, err)
-	}
-	if later := createTask(); later.SetupContract.Risk == nil || later.SetupContract.Risk.Mode != riskpolicy.ModeRecord || later.SetupContract.Risk.Tiers.High.AgentReviews != 4 {
-		t.Fatalf("task filed after the edit froze %+v", later.SetupContract.Risk)
-	}
-
 	// A task filed after a save with no mode freezes record with the full table,
 	// and a later save leaves the whole filed task as it was.
 	for _, tc := range []struct {
@@ -128,6 +113,21 @@ func TestRESTIntakeFreezesRiskPolicy(t *testing.T) {
 		if enforced := createTask(); enforced.SetupContract.Risk == nil || enforced.SetupContract.Risk.Mode != riskpolicy.ModeEnforce {
 			t.Fatalf("the later save did not reach a new task: %+v", enforced.SetupContract.Risk)
 		}
+	}
+
+	save(`{"mode":"enforce"}`)
+	filed := createTask()
+	want := riskpolicy.Policy{Mode: riskpolicy.ModeEnforce, Tiers: riskpolicy.DefaultTable()}
+	if filed.SetupContract.Risk == nil || *filed.SetupContract.Risk != want {
+		t.Fatalf("filed task froze %+v, want %+v", filed.SetupContract.Risk, want)
+	}
+	save(`{"mode":"record","tiers":{"low":{"agent_reviews":2,"human_approvals":2},"medium":{"agent_reviews":2,"human_approvals":2},"high":{"agent_reviews":4,"human_approvals":3}}}`)
+	unchanged, err := st.GetTask(store.WithWorkspace(t.Context(), "demo"), filed.ID)
+	if err != nil || unchanged.SetupContract.Risk == nil || *unchanged.SetupContract.Risk != want {
+		t.Fatalf("workspace edit changed the filed task's risk policy: %+v err=%v", unchanged.SetupContract.Risk, err)
+	}
+	if later := createTask(); later.SetupContract.Risk == nil || later.SetupContract.Risk.Mode != riskpolicy.ModeRecord || later.SetupContract.Risk.Tiers.High.AgentReviews != 4 {
+		t.Fatalf("task filed after the edit froze %+v", later.SetupContract.Risk)
 	}
 }
 
