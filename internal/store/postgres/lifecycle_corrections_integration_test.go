@@ -196,9 +196,10 @@ func TestLifecycleCorrectionLockIntegration(t *testing.T) {
 // gateWorkspaces are the two workspaces of a blocked upgrade.
 var gateWorkspaces = []string{"gate-one", "gate-two"}
 
-// seedGateHistory writes a version 7 history: a valid and a bad task edge in
-// each workspace, and a bad order edge in the first.
-func seedGateHistory(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
+// seedGateHistory writes the history of an old installation: a valid and a bad
+// task edge in each workspace, and a bad order edge in the first. The events
+// table gains its workspace column at version 8.
+func seedGateHistory(t *testing.T, ctx context.Context, pool *pgxpool.Pool, workspaceColumn bool) {
 	t.Helper()
 	exec := func(sql string, args ...any) {
 		t.Helper()
@@ -208,6 +209,10 @@ func seedGateHistory(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
 	}
 	event := func(task string, job any, kind, payload string) {
 		t.Helper()
+		if workspaceColumn {
+			exec(`INSERT INTO events (workspace_id,task_id,job_id,kind,actor_id,actor_role,payload_json,at) SELECT t.workspace_id,t.id,$2,$3,'fixture','system',$4::jsonb,clock_timestamp() FROM tasks t WHERE t.id=$1`, task, job, kind, payload)
+			return
+		}
 		exec(`INSERT INTO events (task_id,job_id,kind,actor_id,actor_role,payload_json,at) VALUES ($1,$2,$3,'fixture','system',$4::jsonb,clock_timestamp())`, task, job, kind, payload)
 	}
 	for _, workspace := range gateWorkspaces {
@@ -271,10 +276,19 @@ func gatePool(t *testing.T, ctx context.Context, version int) *pgxpool.Pool {
 		t.Fatal(err)
 	}
 	t.Cleanup(pool.Close)
-	if err = migrateControlPlaneToVersion(ctx, pool, 7); err != nil {
+	seedAt := min(version, 8)
+	if err = migrateControlPlaneToVersion(ctx, pool, seedAt); err != nil {
 		t.Fatal(err)
 	}
-	seedGateHistory(t, ctx, pool)
+	seedGateHistory(t, ctx, pool, seedAt == 8)
+	if seedAt < 8 {
+		// Migration 8 updates events, which the append-only trigger of the
+		// first migration refuses. An installation this old therefore reaches
+		// the audit only when its operator has disabled that trigger.
+		if _, err = pool.Exec(ctx, `ALTER TABLE events DISABLE TRIGGER events_append_only`); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err = migrateControlPlaneToVersion(ctx, pool, version); err != nil {
 		t.Fatal(err)
 	}
