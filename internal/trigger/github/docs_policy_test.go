@@ -1,4 +1,4 @@
-package github
+package github_test
 
 import (
 	"encoding/base64"
@@ -13,12 +13,14 @@ import (
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/docsconfig"
+	"github.com/kidus-tiliksew/conveyor/internal/store"
+	"github.com/kidus-tiliksew/conveyor/internal/trigger/github"
 )
 
 // A discovery reads no recursive tree, and every outcome but present and absent
 // names the read or check that failed. The reason never quotes the file.
 func TestDiscoverDocumentationPolicy(t *testing.T) {
-	_, private := appTestKey(t)
+	_, private := github.SecretScopeTestKey(t)
 	sha, treeSHA, dirSHA, blobSHA := strings.Repeat("a", 40), strings.Repeat("b", 40), strings.Repeat("c", 40), strings.Repeat("d", 40)
 	const (
 		installation = "/app/installations/12"
@@ -142,7 +144,7 @@ func TestDiscoverDocumentationPolicy(t *testing.T) {
 			case "bad-slug":
 				slug = "org"
 			}
-			got := NewAppClient(server.Client(), server.URL).DiscoverDocumentationPolicy(t.Context(), app, "demo", slug, revision)
+			got := github.NewAppClient(server.Client(), server.URL).DiscoverDocumentationPolicy(store.WithWorkspace(t.Context(), "demo"), app, "demo", slug, revision)
 			if tc.read != "" && hits[tc.read] == 0 || tc.read == "" && len(hits) != 0 {
 				t.Fatalf("the deciding read %q did not run: %v", tc.read, hits)
 			}
@@ -168,7 +170,7 @@ func TestDiscoverDocumentationPolicy(t *testing.T) {
 // Every read of a discovery and of a branch head reports a used-up GitHub
 // request limit with its reset time and nothing else of the answer.
 func TestDocsReadGuardRequestLimit(t *testing.T) {
-	_, private := appTestKey(t)
+	_, private := github.SecretScopeTestKey(t)
 	sha, treeSHA, dirSHA, blobSHA := strings.Repeat("a", 40), strings.Repeat("b", 40), strings.Repeat("c", 40), strings.Repeat("d", 40)
 	reset := time.Date(2126, 12, 24, 10, 7, 36, 0, time.UTC)
 	const sentinel = "github-response-sentinel"
@@ -221,14 +223,15 @@ func TestDocsReadGuardRequestLimit(t *testing.T) {
 				app := verificationAppFixture{core.WorkspaceGitHubAppCredential{PrivateKey: private}}
 				app.credential.AppID, app.credential.InstallationID = 41, 12
 				app.credential.WorkspaceID, app.credential.Connected = "demo", true
-				client := NewAppClient(server.Client(), server.URL)
-				var got DocumentationPolicyDiscovery
+				ctx := store.WithWorkspace(t.Context(), "demo")
+				client := github.NewAppClient(server.Client(), server.URL)
+				var got github.DocumentationPolicyDiscovery
 				if tc.branch {
-					_, got.State, got.Limit = client.ResolveBranchHeadWithRetries(t.Context(), app, "demo", "org/repo", "main")
+					_, got.State, got.Limit = client.ResolveBranchHeadWithRetries(ctx, app, "demo", "org/repo", "main")
 				} else {
-					got = client.DiscoverDocumentationPolicy(t.Context(), app, "demo", "org/repo", sha)
+					got = client.DiscoverDocumentationPolicy(ctx, app, "demo", "org/repo", sha)
 				}
-				want := &RequestLimit{}
+				want := &github.RequestLimit{}
 				if timed {
 					want.RetryAt = reset
 				}
@@ -244,11 +247,11 @@ func TestDocsReadGuardRequestLimit(t *testing.T) {
 }
 
 func TestAgentAuthoredDocumentationBody(t *testing.T) {
-	generated := pullRequestLifecycleMarker + "\ndocs: none generated reason\n"
-	if got := AgentAuthoredPullRequestBody(generated); strings.Contains(got, "docs: none") {
+	generated := github.SecretScopeTestLifecycleMarker + "\ndocs: none generated reason\n"
+	if got := github.AgentAuthoredPullRequestBody(generated); strings.Contains(got, "docs: none") {
 		t.Fatalf("generated statement accepted: %q", got)
 	}
-	if got := AgentAuthoredPullRequestBody("docs: none agent reason\r\n\r\n" + generated); !strings.Contains(got, "docs: none agent reason") || strings.Contains(got, "generated reason") {
+	if got := github.AgentAuthoredPullRequestBody("docs: none agent reason\r\n\r\n" + generated); !strings.Contains(got, "docs: none agent reason") || strings.Contains(got, "generated reason") {
 		t.Fatalf("agent extraction=%q", got)
 	}
 }

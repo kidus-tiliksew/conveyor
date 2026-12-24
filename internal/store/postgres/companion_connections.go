@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -805,6 +806,9 @@ func (s *Store) ListCompanionWebhookTargets(ctx context.Context, workspaceID, ev
 // GetCompanionWebhookSecretForUse implements store.CompanionStore.
 func (s *Store) GetCompanionWebhookSecretForUse(ctx context.Context, workspaceID, companionID string) (string, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "GetCompanionWebhookSecretForUse")
+	if err := store.CheckSecretReaderWorkspace(ctx, strings.TrimSpace(workspaceID), store.ErrWorkspaceRequired); err != nil {
+		return "", err
+	}
 	workspaceID, companionID, err := store.NormalizeCompanionTarget(workspaceID, companionID)
 	if err != nil {
 		return "", err

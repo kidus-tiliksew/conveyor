@@ -107,6 +107,19 @@ func TestWorkspaceGitHubAppResolverUsesInstallationIdentity(t *testing.T) {
 	if _, err = resolve(store.WithActor(context.Background(), store.SystemActor()), "org/repo"); github.ErrorCategory(err) != github.ForgePermission {
 		t.Fatal("implicit workspace accepted")
 	}
+	// The token cache is warm here. A caller that names demo outside demo's
+	// scope still gets no runner, and the caller in scope keeps its own.
+	for name, scope := range map[string]context.Context{
+		"missing binding": store.WithWorkspace(ctx, ""),
+		"foreign binding": store.WithWorkspace(ctx, "other"),
+	} {
+		if runner, err := workspaceMonitorGitHubRunner(scope, st, "demo", "org/repo", client); github.ErrorCategory(err) != github.ForgePermission || runner != nil {
+			t.Fatalf("%s: runner=%v err=%v, want a permission refusal", name, runner != nil, err)
+		}
+	}
+	if runner, err := workspaceMonitorGitHubRunner(ctx, st, "demo", "org/repo", client); err != nil || runner == nil {
+		t.Fatalf("matching binding after the refusals: err=%v", err)
+	}
 	if _, err = resolve(ctx, "org/uncovered"); github.ErrorCategory(err) != github.ForgePermission {
 		t.Fatal("uncovered repository accepted")
 	}

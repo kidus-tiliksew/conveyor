@@ -536,8 +536,17 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 				return nil, submissionLimit(refuseForgeContext(store.Refuse(err), core.RefusalUnchangedChange), submitStep)
 			}
 		}
+		cause, message, step := "reconcile pull request body", "Conveyor cannot update the task link in the pull request body.", "Check that Conveyor can update the pull request body."
+		// A pull request observed without a title gives no wording to keep,
+		// so the title stays as it is and only the body is updated.
+		if strings.TrimSpace(target.Title) != "" {
+			if title := s.pullRequestTitle(ctx, task, repo.Base, target.Title); title != target.Title {
+				target.DesiredTitle = title
+				cause, message, step = "reconcile pull request title and body", "Conveyor cannot update the title or the body of the pull request.", "Check that Conveyor has permission to update the pull request."
+			}
+		}
 		if err = reconcile(forgeCtx, repo.GitHub, target, dispatch.PRBody(task, dispatch.PRBodyContext{PublicURL: s.PublicURL, Repository: repo.GitHub}, evidence...)); err != nil {
-			return nil, submissionLimit(refuseChangeSafe(store.Refuse(fmt.Errorf("reconcile pull request body: %w", err)), "pr_body_sync", "Conveyor cannot update the task link in the pull request body.", core.RefusalThisAgent, "Check that Conveyor can update the pull request body."), submitStep)
+			return nil, submissionLimit(refuseChangeSafe(store.Refuse(fmt.Errorf("%s: %w", cause, err)), "pr_body_sync", message, core.RefusalThisAgent, step), submitStep)
 		}
 		evidenceIDs := make([]string, 0, len(evidence))
 		for _, item := range evidence {
@@ -1742,7 +1751,34 @@ func (s *Service) PullRequestTemplate(ctx context.Context, id, session string) (
 	if err != nil {
 		return result, err
 	}
-	return PullRequestTemplate{TaskID: task.ID, Repository: repo.GitHub, RepositoryURL: repo.URL, Branch: task.Branch, Base: task.BaseBranch, Title: task.Title, Body: dispatch.PRBody(task, dispatch.PRBodyContext{PublicURL: s.PublicURL, Repository: repo.GitHub}, evidence...)}, nil
+	return PullRequestTemplate{TaskID: task.ID, Repository: repo.GitHub, RepositoryURL: repo.URL, Branch: task.Branch, Base: task.BaseBranch, Title: s.pullRequestTitle(ctx, task, repo.Base, task.Title), Body: dispatch.PRBody(task, dispatch.PRBodyContext{PublicURL: s.PublicURL, Repository: repo.GitHub}, evidence...)}, nil
+}
+
+// pullRequestTitle adds the kind of change to summary. Only a crate member
+// needs a crate read. A failed read is logged and never blocks delivery: the
+// title rules then leave out a tag that the crate could contradict.
+func (s *Service) pullRequestTitle(ctx context.Context, task core.Task, repoBase, summary string) string {
+	var facts dispatch.PullRequestCrateFacts
+	if crateID := task.TaskCrateID(); crateID != "" {
+		crate, err := s.readTitleCrate(ctx, crateID)
+		if err != nil {
+			s.logf("pull_request_title task_id=%s crate_id=%s crate_read=failed error=%q", task.ID, crateID, err)
+		}
+		facts = dispatch.PullRequestCrateFacts{
+			Linked:             crate.ConsolidationTaskID != nil && *crate.ConsolidationTaskID == task.ID,
+			TargetsCrateBranch: crate.Branch != nil && *crate.Branch == task.BaseBranch,
+			LookupFailed:       err != nil,
+		}
+	}
+	return dispatch.TaskPullRequestTitle(task, repoBase, facts, summary)
+}
+
+func (s *Service) readTitleCrate(ctx context.Context, crateID string) (store.CrateRecord, error) {
+	crates, ok := s.Store.(store.CrateStore)
+	if !ok {
+		return store.CrateRecord{}, errors.New("the store keeps no crates")
+	}
+	return crates.GetCrate(ctx, crateID)
 }
 
 func (s *Service) taskVerificationEvidence(ctx context.Context, taskID string) ([]core.Artifact, error) {

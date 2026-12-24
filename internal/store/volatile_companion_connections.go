@@ -427,7 +427,10 @@ func (m *volatileMemory) ListCompanionWebhookTargets(_ context.Context, workspac
 }
 
 // GetCompanionWebhookSecretForUse implements CompanionStore.
-func (m *volatileMemory) GetCompanionWebhookSecretForUse(_ context.Context, workspaceID, companionID string) (string, error) {
+func (m *volatileMemory) GetCompanionWebhookSecretForUse(ctx context.Context, workspaceID, companionID string) (string, error) {
+	if err := CheckSecretReaderWorkspace(ctx, strings.TrimSpace(workspaceID), ErrWorkspaceRequired); err != nil {
+		return "", err
+	}
 	workspaceID, companionID, err := NormalizeCompanionTarget(workspaceID, companionID)
 	if err != nil {
 		return "", err
