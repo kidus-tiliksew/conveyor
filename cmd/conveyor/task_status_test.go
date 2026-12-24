@@ -122,6 +122,7 @@ func TestTaskStatusChoiceEquivalents(t *testing.T) {
 		{"redispatch", "POST", taskPath + "/redispatch", "cli: conveyor order redispatch 261011-aaaaaa-spec-9"},
 		{"change_policy", "POST", taskPath + "/policy", "no CLI command; use the dashboard: POST " + taskPath + "/policy"},
 		{"retry_round", "POST", taskPath + "/review-round/retry", "no CLI command; use the dashboard: POST " + taskPath + "/review-round/retry"},
+		{"retry_delivery", "POST", taskPath + "/verification/deliveries/retry", "no CLI command; use the dashboard: POST " + taskPath + "/verification/deliveries/retry"},
 		{"recover_round", "POST", taskPath + "/review-round/recover", "no CLI command; use the dashboard: POST " + taskPath + "/review-round/recover"},
 		{"remove_dependency", "DELETE", taskPath + "/dependencies/261011-cccccc", "cli: conveyor task unlink " + task + " 261011-cccccc"},
 	}

@@ -815,6 +815,9 @@ func markersFromHistory(marker ActivityMarker, parkCommand string, orders []core
 	out := nextaction.Markers{ParkCommand: parkCommand}
 	if marker.ForgeFailure != nil {
 		out.ForgeFailure = true
+		if stopped := marker.ForgeFailure.VerificationDelivery; stopped != nil {
+			out.StoppedVerificationDelivery = &nextaction.StoppedVerificationDelivery{ErrorClass: marker.ForgeFailure.Category, ErrorMessage: marker.ForgeFailure.Detail, AutomaticRounds: stopped.AutomaticRounds}
+		}
 	}
 	if marker.ReviewRecovery != nil {
 		out.ReviewRecovery = true

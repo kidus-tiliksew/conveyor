@@ -19,17 +19,16 @@ import (
 // them, so a tx.QueryContext in a helper is covered by the boundary that began
 // it, as PostgreSQL's boundaryTx covers its transaction helpers.
 var translatingPaths = map[string]bool{
-	"backend_queries.go:backendRow":           true,
-	"backend_queries.go:backendRows":          true,
-	"backend_queries.go:backendExec":          true,
-	"backend_queries.go:loadJob":              true,
-	"store.go:withTx":                         true,
-	"store.go:Open":                           true,
-	"locks.go:sessionLock":                    true,
-	"locks.go:WithTaskSideEffectLock":         true,
-	"locks.go:withKeyTx":                      true,
-	"planning.go:WithPlanningSessionRun":      true,
-	"verification.go:RunVerificationDelivery": true,
+	"backend_queries.go:backendRow":      true,
+	"backend_queries.go:backendRows":     true,
+	"backend_queries.go:backendExec":     true,
+	"backend_queries.go:loadJob":         true,
+	"store.go:withTx":                    true,
+	"store.go:Open":                      true,
+	"locks.go:sessionLock":               true,
+	"locks.go:WithTaskSideEffectLock":    true,
+	"locks.go:withKeyTx":                 true,
+	"planning.go:WithPlanningSessionRun": true,
 }
 
 // startupOnlyFiles and startupOnlyFunctions run only under Open, whose single

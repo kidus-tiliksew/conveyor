@@ -19,7 +19,9 @@ import (
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/dispatch"
 	"github.com/kidus-tiliksew/conveyor/internal/httpapi"
+	"github.com/kidus-tiliksew/conveyor/internal/queue"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/store/storetest"
 	githubtrigger "github.com/kidus-tiliksew/conveyor/internal/trigger/github"
@@ -356,7 +358,38 @@ func TestSingleStoreConformanceIntegration(t *testing.T) {
 				if _, err := st.db.ExecContext(ctx, `UPDATE users SET status='deactivated' WHERE id=?`, userID); err != nil {
 					t.Fatal(err)
 				}
-			}, DeliveryPassSkipsHeldKeys: true, RestoreHistoricalDelivery: func(t *testing.T, ctx context.Context, taskID string, generation int, state, errorClass string, next *time.Time) {
+			}, DeliveryPassSkipsHeldKeys: true, HoldDeliveryKey: func(t *testing.T, ctx context.Context, key string) func() {
+				t.Helper()
+				tx, err := st.db.BeginTx(ctx, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err = lockKey(ctx, tx, verificationDeliveryLockName(ws, key)); err != nil {
+					t.Fatalf("take the delivery lock: %v", err)
+				}
+				return func() { _ = tx.Rollback() }
+			}, HoldTaskRow: func(t *testing.T, ctx context.Context, taskID string) func() {
+				t.Helper()
+				tx, err := st.db.BeginTx(ctx, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var id string
+				if err = tx.QueryRowContext(ctx, `SELECT id FROM tasks WHERE workspace_id=? AND id=? FOR UPDATE`, ws, taskID).Scan(&id); err != nil {
+					t.Fatal(err)
+				}
+				return func() { _ = tx.Rollback() }
+			}, SummaryWorker: func(st store.Store, cfg *config.Config, forge storetest.SummaryForge) queue.Registration {
+				d := dispatch.New(st, cfg, nil)
+				d.ReadVerificationPR, d.WriteVerificationPR = forge.Read, forge.Write
+				d.WorkspaceGitHubApps, d.GitHubApps = forge.Apps, forge.Client
+				for _, registration := range d.Registrations(nil) {
+					if registration.Kind == (queue.VerificationPublicationArgs{}).Kind() {
+						return registration
+					}
+				}
+				panic("the daemon registers no verification summary job")
+			}, RestoreHistoricalDelivery: func(t *testing.T, ctx context.Context, taskID string, generation int, state, errorClass string, next *time.Time) {
 				t.Helper()
 				var raw []byte
 				if err := st.db.QueryRowContext(ctx, `SELECT body FROM verification_publication_deliveries WHERE workspace_id=? AND task_id=? AND generation=? AND state='superseded'`, ws, taskID, generation).Scan(&raw); err != nil {

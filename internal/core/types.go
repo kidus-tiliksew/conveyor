@@ -1440,7 +1440,11 @@ type VerificationDelivery struct {
 	ErrorClass, ErrorMessage                                                   string
 	CreatedAt, UpdatedAt                                                       time.Time
 	LastAttemptAt, NextAttemptAt                                               *time.Time
-	Summary                                                                    string
+	// AutomaticReenqueueAt is when Conveyor started the row's last automatic
+	// round. It opens the recovery window that round belongs to, and a
+	// person's retry clears it. It is zero before the first automatic round.
+	AutomaticReenqueueAt time.Time `json:",omitzero"`
+	Summary              string
 }
 
 // FindingSeverity classifies review findings from blocking (p1, p2) to

@@ -60,6 +60,8 @@ func TestEventDeadlineNotice(t *testing.T) {
 		{name: "decision dismissal is due at once", kind: "decision.dismissed", payload: []byte(`{}`), want: at},
 		{name: "a proposed decision raises nothing", kind: "decision.proposed", payload: []byte(`{}`), none: true},
 		{name: "an unrelated event raises nothing", kind: "task.state_changed", payload: []byte(`{}`), none: true},
+		{name: "a verification summary's failed round raises its automatic round", kind: VerificationDeliveryFailedEvent, payload: core.JSONPayload(map[string]any{"pr_key": "pr", "next_attempt_at": recovery}), want: recovery},
+		{name: "a stopped verification summary raises nothing", kind: VerificationDeliveryFailedEvent, payload: core.JSONPayload(map[string]any{"pr_key": "pr"}), none: true},
 		{name: "a review publication retry raises nothing", kind: "review.publication_retry", payload: []byte(`{}`), none: true},
 		// A verify order that loses its claim is due at once, so the next fire
 		// reconciles its verification attempt's claim loss.

@@ -79,6 +79,9 @@
       {"id": "retry_round", "method": "POST", "route": "/v1/tasks/{id}/review-round/retry", "path": "/v1/tasks/261011-aaaaaa/review-round/retry", "command": ""},
       {"id": "recover_round", "method": "POST", "route": "/v1/tasks/{id}/review-round/recover", "path": "/v1/tasks/261011-aaaaaa/review-round/recover", "command": ""}
     ]},
+    {"name": "stopped verification summary", "kind": "forge_failure", "gate": "", "current_order": "", "choices": [
+      {"id": "retry_delivery", "method": "POST", "route": "/v1/tasks/{id}/verification/deliveries/retry", "path": "/v1/tasks/261011-aaaaaa/verification/deliveries/retry", "command": ""}
+    ]},
     {"name": "review recovery", "kind": "review_recovery", "gate": "", "current_order": "", "choices": [
       {"id": "retry_round", "method": "POST", "route": "/v1/tasks/{id}/review-round/retry", "path": "/v1/tasks/261011-aaaaaa/review-round/retry", "command": ""},
       {"id": "recover_round", "method": "POST", "route": "/v1/tasks/{id}/review-round/recover", "path": "/v1/tasks/261011-aaaaaa/review-round/recover", "command": ""}

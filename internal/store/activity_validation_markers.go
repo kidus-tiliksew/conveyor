@@ -47,7 +47,7 @@ type MarkerFoldInput struct {
 
 // markerForgeKeys are the keys LatestForgeFailure decodes from a forge
 // failure kind.
-var markerForgeKeys = []string{"review_work_order_id", "work_order_id", "forge_error_category", "last_error", "error", "automatic", "head_sha", "expected_head_sha"}
+var markerForgeKeys = []string{"pr_key", "generation", "error_class", "automatic_rounds", "next_attempt_at", "review_work_order_id", "work_order_id", "forge_error_category", "last_error", "error", "automatic", "head_sha", "expected_head_sha"}
 
 // MarkerPayloadProjection is one group of event kinds and the payload keys
 // every fold that reads those kinds decodes.

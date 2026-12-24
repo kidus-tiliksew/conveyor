@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
+	"github.com/kidus-tiliksew/conveyor/internal/queue"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
 
@@ -42,6 +43,18 @@ type Fixture struct {
 	// DeliveryPassSkipsHeldKeys is set by a backend whose delivery commands
 	// hold per-pull-request locks a reconcile pass can skip.
 	DeliveryPassSkipsHeldKeys bool
+	// HoldDeliveryKey takes one pull request's delivery lock in a transaction
+	// of its own and returns once it holds the lock; release ends that
+	// transaction. A backend that sets DeliveryPassSkipsHeldKeys provides it.
+	HoldDeliveryKey func(t *testing.T, ctx context.Context, key string) (release func())
+	// HoldTaskRow locks one task's row the same way, as an evidence write does
+	// before it asks for the pull request's delivery lock.
+	HoldTaskRow func(t *testing.T, ctx context.Context, taskID string) (release func())
+	// SummaryWorker returns the daemon's registration of the verification
+	// summary job over st, with GitHub and its App replaced by forge. storetest
+	// cannot import dispatch, because dispatch tests import storetest. The
+	// verification summary cases require it and never skip.
+	SummaryWorker func(st store.Store, cfg *config.Config, forge SummaryForge) queue.Registration
 	// SeedForeignVerificationOperation stores one more operation row for a
 	// task whose payload does not decode, so a read that decoded another
 	// task's operations fails.
@@ -505,7 +518,10 @@ func RunAll(t *testing.T, factory Factory) {
 		{"ArtifactRepair", true, runArtifactRepair},
 		{"ArtifactPermissions", true, runArtifactPermissions},
 		{"ImplementerEvidence", true, runImplementerEvidence},
-		{"Verification", true, runVerification},
+		{"Verification", true, func(t *testing.T, x Fixture) {
+			runVerification(t, x)
+			runVerificationSummaryRetry(t, func(t *testing.T) Fixture { return factory.fresh(t, nil) })
+		}},
 		{"WorkOrders", true, runWorkOrders},
 		{"CheckStatusDeadline", true, runCheckStatusDeadline},
 		{"GateRefresh", true, runGateRefresh},

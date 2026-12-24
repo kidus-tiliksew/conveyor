@@ -63,9 +63,6 @@ func (w *verificationPublicationWorker) Work(ctx context.Context, job queue.Job)
 		return store.ErrVerificationInvalid
 	}
 	ctx = store.WithWorkspace(store.WithActor(ctx, store.SystemActor("verification-publication")), job.WorkspaceID)
-	// Resolve credentials before the transaction lock: the App client itself reads
-	// store state. Only this typed worker ever writes a verification region.
-	forgeCtx, authErr := w.dispatcher.workspaceForgeContext(ctx, a.Repository)
 	read := w.dispatcher.ReadVerificationPR
 	if read == nil {
 		read = github.ReadVerificationPullRequest
@@ -79,6 +76,8 @@ func (w *verificationPublicationWorker) Work(ctx context.Context, job queue.Job)
 		if d.State == "published" || d.State == "failed" || d.State == "superseded" {
 			return nil
 		}
+		// The attempt is stored before the first call, so a crash during a call
+		// still counts.
 		if err := save("attempt", *d); err != nil {
 			return err
 		}
@@ -92,25 +91,41 @@ func (w *verificationPublicationWorker) Work(ctx context.Context, job queue.Job)
 				next.NextAttemptAt = nil
 				return save("fail", next)
 			}
-			at := time.Now().UTC().Add(time.Second * time.Duration(1<<min(d.CycleAttempts-1, 12)))
-			next.NextAttemptAt = &at
+			now := store.VerificationDeliveryNow(ctx)
+			delay := time.Second * time.Duration(1<<min(d.CycleAttempts-1, 12))
+			at := now.Add(delay)
 			command := "retry_error"
-			if d.CycleAttempts >= 5 {
+			if d.CycleAttempts >= verificationDeliveryRoundAttempts {
+				// The store keeps this time only when the delivery may still
+				// have its automatic round. Otherwise the delivery stops here.
 				command = "fail"
-				retryAt := time.Now().UTC().Add(15 * time.Minute)
-				next.NextAttemptAt = &retryAt
+				at = now.Add(verificationDeliveryRoundDelay)
 			}
+			next.NextAttemptAt = &at
 			if err := save(command, next); err != nil {
 				return err
+			}
+			if command == "retry_error" && job.Attempt >= job.MaxAttempts {
+				// The queue's last try met a delivery with tries left, because
+				// a newer summary took over a job that had used some. An error
+				// here would discard the job, so the job waits instead.
+				deliveryErr = queue.Snooze(delay)
+				return nil
 			}
 			deliveryErr = errors.New("verification publication " + class)
 			return nil
 		}
+		// No lock is held from here on. Each call to GitHub has its own check
+		// just before it, and each save compares the row again, so a delivery
+		// that a newer summary or a newer attempt replaced stops without a
+		// write.
+		if err := save("check", *d); err != nil {
+			return err
+		}
+		forgeCtx, authErr := w.dispatcher.workspaceForgeContext(ctx, a.Repository)
 		if authErr != nil {
 			return fail("auth")
 		}
-		// The backend holds the intent lock across these operations. New generations
-		// cannot commit between the latest-generation read and any forge operation.
 		if err := save("check", *d); err != nil {
 			return err
 		}
@@ -163,11 +178,24 @@ func (w *verificationPublicationWorker) Work(ctx context.Context, job queue.Job)
 	if errors.Is(err, context.Canceled) {
 		return queue.Snooze(time.Second)
 	}
+	if errors.Is(err, store.ErrVerificationConflict) {
+		// Another writer owns the delivery now. A newer summary asked this
+		// running job to run again, so a normal end makes the queue read that
+		// summary next.
+		return nil
+	}
 	if err != nil {
 		return err
 	}
 	return deliveryErr
 }
+
+const (
+	// verificationDeliveryRoundAttempts is how many failed attempts end a round.
+	verificationDeliveryRoundAttempts = 5
+	// verificationDeliveryRoundDelay is the wait before the automatic round.
+	verificationDeliveryRoundDelay = 15 * time.Minute
+)
 
 func (w *verificationPublicationWorker) Discarded(ctx context.Context, job queue.Job, reason string) error {
 	_ = reason
@@ -183,7 +211,7 @@ func (w *verificationPublicationWorker) Discarded(ctx context.Context, job queue
 		return nil
 	}
 	ctx = store.WithWorkspace(store.WithActor(ctx, store.SystemActor("verification-publication")), job.WorkspaceID)
-	return b.RunVerificationDelivery(ctx, a, func(d *core.VerificationDelivery, save func(string, core.VerificationDelivery) error) error {
+	err := b.RunVerificationDelivery(ctx, a, func(d *core.VerificationDelivery, save func(string, core.VerificationDelivery) error) error {
 		if d.State != "pending" && d.State != "retrying" {
 			return nil
 		}
@@ -197,4 +225,10 @@ func (w *verificationPublicationWorker) Discarded(ctx context.Context, job queue
 		next.NextAttemptAt = nil
 		return save("fail", next)
 	})
+	if errors.Is(err, store.ErrVerificationConflict) {
+		// Another writer changed the delivery between the read and the save, so
+		// the discarded job no longer speaks for it.
+		return nil
+	}
+	return err
 }
