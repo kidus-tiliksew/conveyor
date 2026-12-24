@@ -520,6 +520,8 @@ func (s *Server) Handler() http.Handler {
 			r.Get("/inbox", s.listInbox)
 			r.Get("/next-actions", s.listNextActions)
 			r.Get("/board", s.getBoard)
+			r.Get("/board/lanes", s.listBoardLanes)
+			r.Get("/board/lanes/{lane}", s.getBoardLane)
 			r.Get("/inbox/acts", s.listFactoryActs)
 			r.Get("/tasks/{id}/jobs", s.listJobs)
 			r.Get("/tasks/{id}/events", s.listEvents)
@@ -2348,13 +2350,21 @@ func (s *Server) listCallerAttentionTasks(w http.ResponseWriter, r *http.Request
 	s.writeActivityItems(w, r, page.Tasks, false, nil)
 }
 
+// readsUnscopedTasks reports the no-auth in-memory server that embedders use.
+// It has no configured workspace, and its tasks can name none. The request
+// still carries a stand-in workspace name, so the request alone cannot tell
+// this server from one with workspaces.
+func (s *Server) readsUnscopedTasks() bool {
+	compatibilityStore, supportsUnscopedActivity := s.Store.(store.UnscopedActivityStore)
+	return s.Workspace == "" && s.Workspaces == nil && supportsUnscopedActivity && compatibilityStore.SupportsUnscopedActivity()
+}
+
 // readTaskPage reads one page of the shared task filter. The no-auth
 // in-memory server used by embedders predates explicit workspace resolution.
 // Preserve that singleton compatibility path while production requests
 // continue through the workspace-scoped store page.
 func (s *Server) readTaskPage(ctx context.Context, query store.TaskOperationsQuery) (store.TaskPage, error) {
-	compatibilityStore, supportsUnscopedActivity := s.Store.(store.UnscopedActivityStore)
-	if s.Workspace == "" && s.Workspaces == nil && supportsUnscopedActivity && compatibilityStore.SupportsUnscopedActivity() {
+	if s.readsUnscopedTasks() {
 		tasks, err := s.Store.ListTasksFiltered(ctx, query.TaskFilter)
 		if err != nil {
 			return store.TaskPage{}, err
@@ -2423,54 +2433,33 @@ func (s *Server) listActivityFiltered(w http.ResponseWriter, r *http.Request, fi
 	s.writeActivityItems(w, r, tasks, reviewsOnly, nil)
 }
 
-// writeActivityItems projects the activity rows from one marker and order
-// read. A Board read passes its conditional state, whose instant, cursor, and
-// options it reuses; Reviews and Attention pass nil and keep the full-page
-// ETag (component-web-task-surfaces invariant 17).
-func (s *Server) writeActivityItems(w http.ResponseWriter, r *http.Request, tasks []core.Task, reviewsOnly bool, conditional *activityConditional) {
+// boardActivityRows projects tasks into activity rows from one marker and
+// order read, in the given order. It returns the rows newer than since, every
+// row, and the read's inputs. The rows carry crate IDs only, so a caller names
+// the crates of the rows it writes.
+func (s *Server) boardActivityRows(ctx context.Context, tasks []core.Task, reviewsOnly bool, since activityCursor, opts store.NextActionOptions) (items, fullItems []activityItem, inputs store.ActivityInputs, err error) {
 	taskIDs := make([]string, 0, len(tasks))
 	for _, task := range tasks {
 		taskIDs = append(taskIDs, task.ID)
 	}
-	var since activityCursor
-	var opts store.NextActionOptions
-	var err error
-	if conditional != nil {
-		since, opts = conditional.since, conditional.opts
-	} else {
-		if since, err = decodeActivityCursor(r.URL.Query().Get("since")); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		if opts, err = s.nextActionOptions(r); err != nil {
-			log.Printf("handle API request: %v", err)
-			http.Error(w, "internal server error", http.StatusInternalServerError)
-			return
-		}
-	}
 	// One order selection feeds the markers and the next action
 	// (component-web-task-surfaces invariant 19).
-	inputs, err := s.Store.ReadActivityInputs(r.Context(), taskIDs, opts.Now)
+	inputs, err = s.Store.ReadActivityInputs(ctx, taskIDs, opts.Now)
 	if err != nil {
-		log.Printf("handle API request: %v", err)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
-		return
+		return nil, nil, store.ActivityInputs{}, err
 	}
-	markers, orders := inputs.Markers, inputs.Orders
-	markerByTask := make(map[string]store.ActivityMarker, len(markers))
-	for _, marker := range markers {
+	markerByTask := make(map[string]store.ActivityMarker, len(inputs.Markers))
+	for _, marker := range inputs.Markers {
 		markerByTask[marker.TaskID] = marker
 	}
-	opts.MarkersLoaded, opts.Markers = true, markers
-	opts.OrdersLoaded, opts.Orders = true, orders
-	projected, err := store.ReadNextActions(r.Context(), s.Store, tasks, opts)
+	opts.MarkersLoaded, opts.Markers = true, inputs.Markers
+	opts.OrdersLoaded, opts.Orders = true, inputs.Orders
+	projected, err := store.ReadNextActions(ctx, s.Store, tasks, opts)
 	if err != nil {
-		log.Printf("handle API request: %v", err)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
-		return
+		return nil, nil, store.ActivityInputs{}, err
 	}
-	items := make([]activityItem, 0, len(tasks))
-	fullItems := make([]activityItem, 0, len(tasks))
+	items = make([]activityItem, 0, len(tasks))
+	fullItems = make([]activityItem, 0, len(tasks))
 	for _, task := range tasks {
 		// Every row the store returned is projected: the Board and attention
 		// reads exclude blueprint anchors inside their paged store reads, so a
@@ -2499,6 +2488,36 @@ func (s *Server) writeActivityItems(w http.ResponseWriter, r *http.Request, task
 			items = append(items, item)
 		}
 	}
+	return items, fullItems, inputs, nil
+}
+
+// writeActivityItems projects the activity rows from one marker and order
+// read. A Board read passes its conditional state, whose instant, cursor, and
+// options it reuses; Reviews and Attention pass nil and keep the full-page
+// ETag (component-web-task-surfaces invariant 17).
+func (s *Server) writeActivityItems(w http.ResponseWriter, r *http.Request, tasks []core.Task, reviewsOnly bool, conditional *activityConditional) {
+	var since activityCursor
+	var opts store.NextActionOptions
+	var err error
+	if conditional != nil {
+		since, opts = conditional.since, conditional.opts
+	} else {
+		if since, err = decodeActivityCursor(r.URL.Query().Get("since")); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if opts, err = s.nextActionOptions(r); err != nil {
+			log.Printf("handle API request: %v", err)
+			http.Error(w, "internal server error", http.StatusInternalServerError)
+			return
+		}
+	}
+	items, fullItems, inputs, err := s.boardActivityRows(r.Context(), tasks, reviewsOnly, since, opts)
+	if err != nil {
+		log.Printf("handle API request: %v", err)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
 	// The frontier is the page's maximum (at, id) tuple, so a later event with
 	// a lower ID still enters the next delta (component-http-api;
 	// component-persistence).
@@ -2510,7 +2529,7 @@ func (s *Server) writeActivityItems(w http.ResponseWriter, r *http.Request, task
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return
 	}
-	cursor := encodeActivityCursor(store.ActivityFrontier(markers))
+	cursor := encodeActivityCursor(store.ActivityFrontier(inputs.Markers))
 	w.Header().Set("X-Conveyor-Cursor", cursor)
 	if conditional == nil {
 		writeConditionalJSON(w, r, items, fullItems)
