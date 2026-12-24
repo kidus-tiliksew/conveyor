@@ -6955,8 +6955,8 @@ test('merge gate stays pending until the post-success task and activity refreshe
   await expect(gate).toHaveCount(0)
 
   // Over the Board, the accepted merge also waits for the columns behind the
-  // sheet to be read again.
-  merged = false
+  // sheet to be read again. It uses another task, because the next-action stub
+  // still answers for the first one.
   await installQueryClientProbe(page)
   let accepted = false
   let boardReads = 0
@@ -6970,13 +6970,13 @@ test('merge gate stays pending until the post-success task and activity refreshe
   })
   await page.route('**/v1/**', async (route) => {
     const path = new URL(route.request().url()).pathname
-    if (path === '/v1/tasks/merge-delayed/merge') {
+    if (path === '/v1/tasks/merge-failure/merge') {
       accepted = true
-      return route.fulfill({ json: { id: 'merge-delayed', state: 'approved' } })
+      return route.fulfill({ json: { id: 'merge-failure', state: 'approved' } })
     }
-    const item = activity('merge-delayed', false)
+    const item = activity('merge-failure', false)
     if (accepted) item.task.state = 'merged'
-    if (path === '/v1/tasks/merge-delayed/activity' && accepted) {
+    if (path === '/v1/tasks/merge-failure/activity' && accepted) {
       await detailReleased
       return route.fulfill({ json: item })
     }
@@ -6987,9 +6987,9 @@ test('merge gate stays pending until the post-success task and activity refreshe
     await boardReleased
     return fulfillBoardLanes(route, { done: [row] })
   })
-  await page.goto('/w/demo/tasks/merge-delayed')
+  await page.goto('/w/demo/tasks/merge-failure')
   // The sheet makes the Board behind it inert, so the card is found by its link.
-  const cardIn = (lane: string) => page.locator(`section[data-lane="${lane}"] a[href$="/tasks/merge-delayed"]`)
+  const cardIn = (lane: string) => page.locator(`section[data-lane="${lane}"] a[href$="/tasks/merge-failure"]`)
   await expect(cardIn('merge')).toHaveCount(1)
   const sheetGate = page.getByRole('dialog', { name: 'Task detail' }).getByRole('region', { name: 'Human gate' })
   await sheetGate.getByRole('button', { name: 'Merge', exact: true }).click()
