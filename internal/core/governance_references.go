@@ -302,6 +302,57 @@ func SelectClaimDecisionIDs(snapshot GovernanceSnapshot, designs []GovernanceDes
 	return selected
 }
 
+// ParentItemDescriptor describes the text that lineage context takes from a
+// child task's parent plan. A claim saves it, so a later refresh can compare
+// the context without reading the plan again. Present is false when the parent
+// plan version does not exist, which is a different fact from a claim that
+// saved no descriptor.
+type ParentItemDescriptor struct {
+	Present    bool
+	Digest     string
+	Bytes      int
+	FenceBytes int
+}
+
+// ClaimDelivery is what one claim saves for the attempt it starts: the
+// decisions it lists, the designs that only the review diff put in the
+// diff-covering group, and the parent plan descriptor. It holds IDs and sizes
+// and no document text.
+type ClaimDelivery struct {
+	SelectedIDs   []string
+	DiffDesignIDs []string
+	Parent        ParentItemDescriptor
+}
+
+// Clone copies the record, so a caller cannot change the saved one.
+func (d ClaimDelivery) Clone() ClaimDelivery {
+	d.SelectedIDs = append([]string{}, d.SelectedIDs...)
+	d.DiffDesignIDs = append([]string{}, d.DiffDesignIDs...)
+	return d
+}
+
+// ClaimDeliveryInputs are the texts and paths that the service read for one
+// claim. They never come from the client. Live is the authority of an
+// implement claim, which pins none. A review or verify claim selects from the
+// pin that the store keeps, so it sends none.
+type ClaimDeliveryInputs struct {
+	Body         string
+	Plan         string
+	Repository   string
+	Provenance   GovernanceDesignProvenance
+	ChangedPaths []string
+	Live         *GovernanceSnapshot
+	Parent       ParentItemDescriptor
+}
+
+// PreparedClaimDelivery is what a committed claim answers with: its saved
+// record and, for a stage that lists documents, the full references that the
+// record selects from.
+type PreparedClaimDelivery struct {
+	ClaimDelivery
+	References *GovernanceReferences
+}
+
 // GovernanceView is what one response or one set of instructions shows of an
 // order's authority. It is built for delivery only. The pinned snapshot keeps
 // every decision, and verdicts are checked against that snapshot. Its count
