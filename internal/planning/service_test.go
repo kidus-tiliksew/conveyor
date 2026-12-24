@@ -1271,14 +1271,14 @@ func TestServiceAllocatesDeterministicRequirementSlugSuffixes(t *testing.T) {
 		Statements: []core.RequirementStatement{{ID: "REQ-1", Statement: "New."}},
 		Origin:     core.RequirementOriginFeatureMigration,
 	}
-	auth, _, err := service.createRequirementWithAvailableSlug(ctx, "req-auth-new", "Auth", version)
+	auth, _, err := service.createRequirementWithAvailableSlug(ctx, "req-auth-new", "Auth", "", version)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if auth.Slug != "auth-3" {
 		t.Fatalf("same-title slug=%q want auth-3", auth.Slug)
 	}
-	authTwo, _, err := service.createRequirementWithAvailableSlug(ctx, "req-auth-two-new", "Auth 2", version)
+	authTwo, _, err := service.createRequirementWithAvailableSlug(ctx, "req-auth-two-new", "Auth 2", "", version)
 	if err != nil {
 		t.Fatal(err)
 	}

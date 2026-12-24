@@ -362,6 +362,11 @@ func (s *Store) migrateFiles(ctx context.Context, files []migration) error {
 				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)
 			}
 		}
+		if file.version == documentCategoryMigrationVersion {
+			if err := s.addNullableColumns(ctx, requirementCategoryColumn); err != nil {
+				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)
+			}
+		}
 		if file.version == forumMigrationVersion {
 			// After every 0064 statement and before the ledger row, so a stop
 			// in between replays both the DDL and this seed step.
@@ -636,6 +641,13 @@ var advisoryPolishColumns = []nullableColumn{
 const reviewSeatCoverageMigrationVersion = 71
 
 var reviewRoundSeatsCarriedColumn = nullableColumn{"review_round_seats", "carried_seats", "JSON"}
+
+// documentCategoryMigrationVersion adds requirements.category, the editable
+// category label of a requirement. Existing rows read the empty default, so
+// there is no backfill.
+const documentCategoryMigrationVersion = 73
+
+var requirementCategoryColumn = nullableColumn{"requirements", "category", "LONGTEXT NOT NULL DEFAULT ''"}
 
 // addNullableColumns adds each missing column behind an information_schema
 // check, because SingleStore DDL commits implicitly and has no ADD COLUMN IF

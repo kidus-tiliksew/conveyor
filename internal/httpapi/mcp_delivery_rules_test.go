@@ -203,10 +203,12 @@ var fa2ddeReached = []struct {
 		POST /v1/requirements/{id}/versions/{version}/dismiss
 		POST /v1/requirements/{id}/archive
 		POST /v1/requirements/{id}/restore
+		PUT /v1/requirements/{id}/category
 		POST /v1/system-designs/{id}/versions/{version}/confirm
 		POST /v1/system-designs/{id}/versions/{version}/dismiss
 		POST /v1/system-designs/{id}/archive
 		POST /v1/system-designs/{id}/restore
+		PUT /v1/system-designs/{id}/category
 		POST /v1/decisions/{id}/confirm
 		POST /v1/decisions/{id}/dismiss
 		POST /v1/decisions/{id}/sweep/{tier}/{document_id}/dismiss

@@ -117,6 +117,10 @@ type Requirement struct {
 	ID    string `json:"id"`
 	Slug  string `json:"slug"`
 	Title string `json:"title"`
+	// Category is an optional label that groups the requirement in the
+	// dashboard tree. An empty string means no category. It lives on the
+	// document, not on a version, so changing it creates no version.
+	Category string `json:"category"`
 	// CurrentVersion is zero until an operator confirms a first version.
 	CurrentVersion int `json:"current_version,omitempty"`
 	// StatementHighWaterMark is the largest REQ-n ever used by this document.

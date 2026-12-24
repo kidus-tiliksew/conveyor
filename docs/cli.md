@@ -367,6 +367,53 @@ To create a task in a crate, pass `crate_id` to `POST /v1/tasks` or MCP
 each named crate before the first task of the layer posts, and a missing or
 closed crate refuses the whole tasks layer and names the item.
 
+## category
+
+```sh
+conveyor category apply <file> [--dry-run]
+```
+
+A category is a short label that names the subject of a requirement or System
+Design.
+`apply` sets the categories of many documents from one YAML file:
+
+```yaml
+documents:
+  - kind: requirement
+    id: req-260101-abc123
+    category: Billing
+  - kind: system_design
+    id: component-tracking
+    category: Tracking
+```
+
+The command checks every entry before it changes anything.
+It reports each unknown kind, unknown document, duplicate entry, missing
+category and invalid value with its entry number, then exits non-zero.
+It also refuses unknown fields and a second YAML document.
+A category holds at most 80 characters and no control characters.
+An empty category clears a requirement.
+A System Design always keeps a category.
+
+The command then prints one line for each document: `changed`, `unchanged`, or
+`failed` with the server's message.
+It exits non-zero when any document failed.
+When you run the same file again, every line reads `unchanged`.
+`--dry-run` only checks the file.
+
+| Route | Notes |
+|---|---|
+| `PUT /v1/requirements/{id}/category` | The body is `{"category": "..."}`. Requires `confirm_documents`. The answer is the requirement as `GET` returns it, plus `changed`. |
+| `PUT /v1/system-designs/{id}/category` | The same body, capability and answer shape for a System Design, which refuses an empty category. |
+
+A missing, null or invalid category returns `400 invalid_category`.
+A category change makes no new document version and no proposal.
+`POST /v1/requirements` accepts an optional `category`.
+A planning draft states one in the front matter of a requirement with
+`mode: create`.
+After `conveyor plan push` sends a requirement, change its category with
+`apply`, not in the draft.
+
 ## inbox
 
 ```sh

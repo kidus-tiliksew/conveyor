@@ -526,6 +526,14 @@ type DocumentStore interface {
 	ListRequirementPage(ctx context.Context, includeArchived bool, page PageQuery) ([]core.Requirement, int, error)
 	ArchiveRequirement(ctx context.Context, id, actor string, supersededBy []string) error
 	RestoreRequirement(ctx context.Context, id, actor string) error
+	// SetRequirementCategory changes only the requirement's category label.
+	// It normalizes the value with core.NormalizeDocumentCategory, so an
+	// empty value clears the category. The bool reports whether the stored
+	// value changed. An unchanged value writes nothing and records no event.
+	// A change records requirement.category_changed with actor, and writes
+	// no version, proposal, drift, or updated_at change. A document outside
+	// the context workspace returns ErrNotFound.
+	SetRequirementCategory(ctx context.Context, id, category, actor string) (core.Requirement, bool, error)
 	ProposeRequirementVersion(ctx context.Context, version core.RequirementVersion) (core.RequirementVersion, error)
 	ConfirmRequirementVersion(ctx context.Context, requirementID string, version int, expectedCurrentVersion ...int) (core.Requirement, core.RequirementVersion, error)
 	DismissRequirementVersion(ctx context.Context, requirementID string, version int) (core.Requirement, core.RequirementVersion, error)
@@ -556,6 +564,10 @@ type DocumentStore interface {
 	ListSystemDesignPage(ctx context.Context, includeArchived bool, page PageQuery) ([]core.SystemDesign, int, error)
 	ArchiveSystemDesign(ctx context.Context, id, actor string, supersededBy []string) error
 	RestoreSystemDesign(ctx context.Context, id, actor string) error
+	// SetSystemDesignCategory follows SetRequirementCategory, except that a
+	// System Design keeps a non-empty category: an empty value returns
+	// ErrInvalidCategory and changes nothing.
+	SetSystemDesignCategory(ctx context.Context, id, category, actor string) (core.SystemDesign, bool, error)
 	CloseArchivedSystemDesignDrift(ctx context.Context) error
 
 	ProposeSystemDesignVersion(ctx context.Context, version core.SystemDesignVersion) (core.SystemDesignVersion, error)

@@ -278,6 +278,7 @@ func (f *planFakeFactory) createRequirement(w http.ResponseWriter, r *http.Reque
 	id, _ := body["id"].(string)
 	title, _ := body["title"].(string)
 	content, _ := body["content"].(string)
+	category, _ := body["category"].(string)
 	if _, held := f.requirements[id]; held {
 		http.Error(w, "requirement "+id+" already exists", http.StatusConflict)
 		return
@@ -287,7 +288,7 @@ func (f *planFakeFactory) createRequirement(w http.ResponseWriter, r *http.Reque
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	doc := core.Requirement{ID: id, Title: title, Slug: core.RequirementSlug(title), StatementHighWaterMark: core.RequirementStatementHighWaterMark(version.Statements), Workspace: "demo"}
+	doc := core.Requirement{ID: id, Title: title, Slug: core.RequirementSlug(title), StatementHighWaterMark: core.RequirementStatementHighWaterMark(version.Statements), Category: category, Workspace: "demo"}
 	f.requirements[id] = &planFakeRequirement{doc: doc, versions: []core.RequirementVersion{version}}
 	f.answer(w, r, http.StatusCreated, map[string]any{"requirement": doc, "version": version})
 }

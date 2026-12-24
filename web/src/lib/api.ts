@@ -39,6 +39,7 @@ import type {
   RequirementDerivation,
   RequirementVersion,
   RequirementView,
+  SystemDesignView,
   Task,
   TaskAuditKind,
   TaskAuditResponse,
@@ -1665,6 +1666,29 @@ export function archiveRequirement(
 
 export function restoreRequirement(workspace: string, requirementId: string): Promise<import('./types').Requirement> {
   return setRequirementArchived(workspace, requirementId, 'restore')
+}
+
+async function setDocumentCategory<T>(
+  workspace: string,
+  tier: 'requirements' | 'system-designs',
+  id: string,
+  category: string,
+): Promise<T> {
+  const response = await fetch(workspaceURL(`/v1/${tier}/${encodeURIComponent(id)}/category`, workspace), {
+    method: 'PUT',
+    headers: { ...mutationHeaders(), 'Content-Type': 'application/json' },
+    body: JSON.stringify({ category }),
+  })
+  if (!response.ok) throw new Error(apiErrorMessage(await response.text(), response.statusText))
+  return response.json() as Promise<T>
+}
+
+export function setRequirementCategory(workspace: string, requirementId: string, category: string) {
+  return setDocumentCategory<RequirementView & { changed: boolean }>(workspace, 'requirements', requirementId, category)
+}
+
+export function setSystemDesignCategory(workspace: string, id: string, category: string) {
+  return setDocumentCategory<SystemDesignView & { changed: boolean }>(workspace, 'system-designs', id, category)
 }
 
 export async function dismissRequirementVersion(

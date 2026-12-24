@@ -2264,6 +2264,8 @@ export interface Requirement {
   id: string
   slug: string
   title: string
+  // An empty string means the requirement has no category.
+  category: string
   current_version?: number
   statement_high_water_mark: number
   archived: boolean

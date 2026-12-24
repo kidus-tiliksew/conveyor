@@ -229,7 +229,7 @@ func (q *corpusWindowQuerier) Query(ctx context.Context, sql string, args ...any
 		id := fmt.Sprintf("row-%d", n)
 		switch table {
 		case "requirements":
-			return []any{"demo", id, id, id, int32(1), 0, none, text, text, text, []string(nil), at, at}
+			return []any{"demo", id, id, id, text, int32(1), 0, none, text, text, text, []string(nil), at, at}
 		case "system_designs":
 			return []any{"demo", id, id, id, text, 1, none, text, text, text, []string(nil), at, at}
 		case "reference_documents":
@@ -989,7 +989,7 @@ var historyLinksStatements = []historyLinksStatement{
 		return historyLinksRow(14, map[int]any{0: "demo", 1: id, 2: "requirement", 3: "req-" + id, 5: "confirmed", 12: historyLinksAt, 13: historyLinksAt})
 	}},
 	{"requirements", " FROM requirements ", func(_ int, id string) []any {
-		return historyLinksRow(13, map[int]any{0: "demo", 1: "req-" + id, 11: historyLinksAt, 12: historyLinksAt})
+		return historyLinksRow(14, map[int]any{0: "demo", 1: "req-" + id, 12: historyLinksAt, 13: historyLinksAt})
 	}},
 	{"sessions", " FROM planning_sessions ", func(_ int, id string) []any {
 		return historyLinksRow(22, map[int]any{0: "demo", 1: "session-" + id, 3: "finalized", 8: id, 17: []byte(`{}`), 19: historyLinksAt, 20: historyLinksAt})

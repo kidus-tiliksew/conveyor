@@ -422,7 +422,7 @@ func corpusWindowConnector(badScan, failed string) *monitorPageConnector {
 			n, id := int64(i+1), fmt.Sprintf("row-%d", i+1)
 			switch table {
 			case "requirements":
-				rows[i] = []driver.Value{"demo", id, id, id, int64(1), int64(0), nil, text, text, text, []byte("[]"), at, at}
+				rows[i] = []driver.Value{"demo", id, id, id, text, int64(1), int64(0), nil, text, text, text, []byte("[]"), at, at}
 			case "system_designs":
 				rows[i] = []driver.Value{"demo", id, id, id, text, int64(1), nil, text, text, text, []byte("[]"), at, at}
 			case "reference_documents":
@@ -1098,7 +1098,7 @@ var historyLinksStatements = []historyLinksStatement{
 		return historyLinksRow(14, map[int]driver.Value{0: "demo", 1: id, 2: "requirement", 3: "req-" + id, 5: "confirmed", 8: int64(1), 9: int64(0), 12: historyLinksAt, 13: historyLinksAt})
 	}},
 	{"requirements", " FROM requirements ", func(id string) []driver.Value {
-		return historyLinksRow(13, map[int]driver.Value{0: "demo", 1: "req-" + id, 4: int64(1), 5: int64(0), 6: nil, 10: []byte(`[]`), 11: historyLinksAt, 12: historyLinksAt})
+		return historyLinksRow(14, map[int]driver.Value{0: "demo", 1: "req-" + id, 5: int64(1), 6: int64(0), 7: nil, 11: []byte(`[]`), 12: historyLinksAt, 13: historyLinksAt})
 	}},
 	{"sessions", "FROM planning_sessions ", func(id string) []driver.Value {
 		return historyLinksRow(22, map[int]driver.Value{0: "demo", 1: "session-" + id, 3: "finalized", 8: id, 14: int64(0), 15: int64(0), 17: []byte(`{}`), 18: nil, 19: historyLinksAt, 20: historyLinksAt, 21: nil})

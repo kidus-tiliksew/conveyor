@@ -76,8 +76,14 @@ Conveyor reads the governed paths from this code block and nowhere else;
 there is no separate scope field to fill in. That means a document cannot
 describe one scope in its text and register a different one. Paths are
 relative to the repository root, and `**` matches across directories. Each
-document also has a category; the operator names it at creation and it never
-changes.
+document also has a category, which the operator names at creation. A
+requirement may have one too.
+
+A person with the confirm capability changes a category from the document page
+or with `conveyor category apply`. A workspace may use subject categories. The
+`component-` or `feature-` ID prefix still tells the two design shapes apart.
+`Component design` and `Feature design` stay the categories of the `conveyor`
+workspace.
 
 The governs block does double duty. It selects which designs are served as
 pinned authority when a task touches those paths, and it arms
@@ -136,10 +142,10 @@ governed paths block (DEC-191(2)).
 
 ### Component designs
 
-A component design has the category `Component design` and an ID
-`component-<name>`. It describes one lasting capability or platform service: one
-that outlives any single feature, whose contract fits in one paragraph, and that
-owns code named by directory (DEC-101(2)).
+A component design has an ID `component-<name>`. In the `conveyor` workspace its
+category is `Component design`. It describes one lasting capability or platform
+service: one that outlives any single feature, whose contract fits in one
+paragraph, and that owns code named by directory (DEC-194(1)).
 
 A domain component owns one capability from storage through its user-interface
 contract. A platform component sets rules other components follow and names no
@@ -149,10 +155,10 @@ features (DEC-109(6)).
 
 ### Feature designs
 
-A feature design has the category `Feature design` and an ID `feature-<name>`.
-It plans one change that spans several tasks or components, names the component
-versions it changes, and governs no path. A one-task change has no feature
-design (DEC-101(5)).
+A feature design has an ID `feature-<name>`. In the `conveyor` workspace its
+category is `Feature design`. It plans one change that spans several tasks or
+components, names the component versions it changes, and governs no path. A
+one-task change has no feature design (DEC-194(3)).
 
 The last task of a feature design closes it. Its surfaces and invariants move
 into the components it changes, a new capability becomes a new component, and the

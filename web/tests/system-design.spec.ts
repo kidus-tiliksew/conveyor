@@ -333,6 +333,12 @@ test('System Design search and deterministic sorting preserve categories and the
       pending_versions: [],
       drift: [],
     },
+    {
+      ...design,
+      document: { ...design.document, id: 'design-delta', slug: 'delta', title: 'Delta', category: 'billing' },
+      pending_versions: [],
+      drift: [],
+    },
   ]
   await page.route('**/v1/**', async (route) => {
     const handled = shell(route)
@@ -353,7 +359,10 @@ test('System Design search and deterministic sorting preserve categories and the
       .filter({ hasText: /^(Alpha|alpha|Beta)/ })
       .allTextContents()
 
-  await expect.poll(rowOrder).toEqual(['Alpha2', 'Beta', 'alpha'])
+  // Groups run A to Z ignoring letter case, and names do too at first load.
+  const groupHeadings = tree.getByRole('heading', { level: 2 })
+  await expect(groupHeadings).toHaveText(['Architecture', 'billing', 'Operations'])
+  await expect.poll(rowOrder).toEqual(['Alpha2', 'alpha', 'Beta'])
   const sortTrigger = tree.getByRole('button', { name: 'Sort System Design by' })
   const chooseSort = async (label: string) => {
     await sortTrigger.click()
@@ -361,6 +370,8 @@ test('System Design search and deterministic sorting preserve categories and the
     await page.getByRole('menuitemradio', { name: label }).click()
   }
 
+  await chooseSort('Updated')
+  await expect.poll(rowOrder).toEqual(['Alpha2', 'Beta', 'alpha'])
   await chooseSort('Updated')
   await expect.poll(rowOrder).toEqual(['alpha', 'Beta', 'Alpha2'])
   await chooseSort('Name')
@@ -372,12 +383,86 @@ test('System Design search and deterministic sorting preserve categories and the
 
   const search = tree.getByRole('searchbox', { name: 'Search System Design' })
   await search.fill('gAm')
-  await expect(tree.getByRole('heading', { name: 'Architecture' })).toHaveCount(0)
-  await expect(tree.getByRole('heading', { name: 'Operations' })).toBeVisible()
+  await expect(groupHeadings).toHaveText(['Operations'])
   await expect(tree.getByRole('button', { name: 'Gamma' })).toBeVisible()
   await search.fill('missing')
   await expect(tree.getByText('No documents match your search.')).toBeVisible()
   await expect(page.getByRole('heading', { name: 'Alpha' })).toBeVisible()
+})
+
+test('a System Design category change updates the tree and canvas without a reload', async ({ page }) => {
+  await initialize(page)
+  let category = 'Architecture'
+  const writes: Array<{ category: string; workspace: string | null }> = []
+  const view = () => ({ ...design, document: { ...design.document, category }, pending_versions: [], drift: [] })
+  await page.route('**/v1/**', async (route) => {
+    const handled = shell(route)
+    if (handled) return await handled
+    const request = route.request()
+    const url = new URL(request.url())
+    if (url.pathname === '/v1/system-designs') return route.fulfill({ json: [summarizeDesign(view())] })
+    if (url.pathname === '/v1/system-designs/design-dispatch') return route.fulfill({ json: view() })
+    if (url.pathname === '/v1/system-designs/design-dispatch/category' && request.method() === 'PUT') {
+      const body = request.postDataJSON() as { category: string }
+      writes.push({ category: body.category, workspace: url.searchParams.get('workspace_id') })
+      if (writes.length === 1)
+        return route.fulfill({
+          status: 400,
+          json: { error: 'a category holds at most 80 characters', code: 'invalid_category' },
+        })
+      category = body.category
+      return route.fulfill({ json: { ...view(), changed: true } })
+    }
+    if (url.pathname === '/v1/system-designs/design-dispatch/events')
+      return route.fulfill({
+        json: documentEventPage(
+          category === 'Architecture'
+            ? []
+            : [
+                {
+                  ...designEvents[0],
+                  id: 90,
+                  kind: 'system_design.category_changed',
+                  payload: {
+                    workspace_id: 'demo',
+                    document_id: 'design-dispatch',
+                    old_category: 'Architecture',
+                    new_category: category,
+                    changed_by: 'user:usr_operator',
+                  },
+                },
+              ],
+        ),
+      })
+    return route.fulfill({ json: [] })
+  })
+
+  await page.goto('/w/demo/system-design?document=design-dispatch')
+  const tree = page.getByRole('navigation', { name: 'Document tree' })
+  const field = page.getByRole('combobox', { name: 'Category' })
+  await expect(field).toHaveValue('Architecture')
+  // A System Design keeps a category: an empty value is refused without a write.
+  await field.fill('  ')
+  await page.getByRole('button', { name: 'Save' }).click()
+  await expect(page.getByRole('alert')).toContainText('needs a category')
+  await expect(page.getByRole('button', { name: 'Clear' })).toHaveCount(0)
+  expect(writes).toEqual([])
+
+  await field.fill('Dispatch')
+  await page.getByRole('button', { name: 'Save' }).click()
+  await expect(page.getByRole('alert')).toContainText('a category holds at most 80 characters')
+  await expect(tree.getByRole('heading', { level: 2 })).toHaveText(['Architecture'])
+
+  await page.getByRole('tab', { name: 'history', exact: true }).click()
+  await field.fill('Delivery')
+  await page.getByRole('button', { name: 'Save' }).click()
+  await expect(tree.getByRole('heading', { level: 2 })).toHaveText(['Delivery'])
+  await expect(field).toHaveValue('Delivery')
+  await expect(page.getByTitle('The group this document belongs to')).toHaveText('Delivery')
+  await expect(page.getByRole('region', { name: 'Category and archive activity' })).toContainText(
+    'Architecture → Delivery · by an operator',
+  )
+  expect(writes.at(-1)).toEqual({ category: 'Delivery', workspace: 'demo' })
 })
 
 test('a System Design with nothing outstanding says so in one quiet line', async ({ page }) => {
@@ -547,6 +632,7 @@ test('System Design archives with successors, shows inline rejection, and restor
               id: 'req-replacement',
               slug: 'replacement',
               title: 'Replacement requirement',
+              category: '',
               current_version: 1,
               statement_high_water_mark: 1,
               archived: false,
@@ -645,8 +731,10 @@ test('System Design archive controls are absent without document confirmation ca
     return route.fulfill({ json: [] })
   })
   await page.goto('/w/demo/system-design?document=design-dispatch')
+  await expect(page.getByRole('heading', { name: 'Dispatch ownership' })).toBeVisible()
   await expect(page.getByRole('button', { name: 'Archive' })).toHaveCount(0)
   await expect(page.getByRole('button', { name: 'Restore' })).toHaveCount(0)
+  await expect(page.getByRole('combobox', { name: 'Category' })).toHaveCount(0)
   archived = true
   await page.reload()
   await expect(page.getByText('This System Design document is archived.')).toBeVisible()
@@ -1234,6 +1322,7 @@ test('a large requirement compares on Requirements Changes and in the Inbox prev
     id: 'req-large',
     slug: 'large-requirement',
     title: 'Large requirement',
+    category: '',
     statement_high_water_mark: 10,
     workspace: 'demo',
     created_at: '2026-08-05T08:00:00Z',

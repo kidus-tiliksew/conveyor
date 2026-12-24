@@ -344,6 +344,9 @@ Statement schema:
   operator (DEC-109(2)).
 - A draft requirement is a `requirements/` item that push sends as a new
   document or a revision; [The draft flow](#the-draft-flow) covers both.
+  A new requirement may state an optional `category` in its front matter. A
+  revision states none; change the category of an existing requirement from
+  the document page or with `conveyor category apply`.
 - **Promotion**: when a claim originates in an uploaded overview, name the
   overview and its section in the requirement's prose. `conveyor plan push`
   sends no `derived_from` field, so a pushed requirement mints no provenance
@@ -387,8 +390,11 @@ governed paths.
 
 - Glob dialect is `*`, `?`, `**` only — no `[..]` character classes (the
   server rejects them). Paths are repo-relative, case-sensitive.
-- Category is operator-named and immutable after creation. Name it
-  `Component design` or `Feature design` (DEC-101(2), (5)).
+- Category is operator-named. A person with the confirm capability changes it
+  from the document page or with `conveyor category apply`. A workspace may use
+  subject categories. The `component-` or `feature-` ID prefix still tells the
+  two design shapes apart. `Component design` and `Feature design` stay the
+  categories of the `conveyor` workspace (DEC-194).
 - A component design has an ID `component-<name>`. It describes one lasting
   capability or platform service: one that outlives any single feature, whose
   contract fits in one paragraph, and that owns code named by directory

@@ -2,9 +2,15 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useNavigate, useSearch } from '@tanstack/react-router'
 import { Archive, Check, Clock, ExternalLink, History, Layers, RotateCcw, X } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
-import { useWorkspaceCapability, useWorkspaceSelection } from '../components/app-shell'
+import { useWorkspaceCapability, useWorkspaceMembers, useWorkspaceSelection } from '../components/app-shell'
 import { ArchiveDocumentDialog, type SuccessorCandidate } from '../components/documents/archive-document-dialog'
 import { type AttentionItem, AttentionSurface } from '../components/documents/attention-surface'
+import {
+  categoryChangeSummary,
+  documentCategories,
+  groupDocumentsByCategory,
+} from '../components/documents/document-category'
+import { DocumentCategoryControl } from '../components/documents/document-category-control'
 import { DocumentEventsStatus, MoreDocumentEvents, useDocumentEvents } from '../components/documents/document-events'
 import {
   archivedByDismissal,
@@ -47,7 +53,7 @@ import {
   SystemDesignConflictError,
 } from '../lib/api'
 import { errorMessage } from '../lib/errors'
-import type { SystemDesignSummary, SystemDesignVersion, SystemDesignView } from '../lib/types'
+import type { SystemDesignVersion, SystemDesignView } from '../lib/types'
 
 const originLabels: Record<SystemDesignVersion['origin'], string> = {
   planning_session: 'Written in a planning conversation',
@@ -72,8 +78,8 @@ export function SystemDesignPage() {
   const navigate = useNavigate()
   const search = useSearch({ from: '/w/$workspaceId/system-design' })
   const [query, setQuery] = useState('')
-  const [sort, setSort] = useState<DocumentSort>('updated')
-  const [direction, setDirection] = useState<DocumentSortDirection>('descending')
+  const [sort, setSort] = useState<DocumentSort>('name')
+  const [direction, setDirection] = useState<DocumentSortDirection>('ascending')
   const designs = useQuery({
     queryKey: ['system-designs', workspace, { includeArchived: true }],
     queryFn: () => fetchSystemDesigns(workspace, { includeArchived: true }),
@@ -97,23 +103,17 @@ export function SystemDesignPage() {
       replace: true,
     })
   }, [designs.data, navigate, selected])
-  const grouped = useMemo(() => {
-    const groups = new Map<string, SystemDesignSummary[]>()
-    for (const item of (designs.data ?? []).filter(
-      (candidate) => !candidate.document.archived && documentMatchesQuery(candidate.document, query),
-    )) {
-      const list = groups.get(item.document.category) ?? []
-      list.push(item)
-      groups.set(item.document.category, list)
-    }
-    return [...groups.entries()].map(
-      ([category, items]) =>
-        [
-          category,
-          items.sort((left, right) => compareDocuments(left.document, right.document, sort, direction)),
-        ] as const,
-    )
-  }, [designs.data, direction, query, sort])
+  const groups = useMemo(
+    () =>
+      groupDocumentsByCategory(
+        (designs.data ?? []).filter((item) => !item.document.archived),
+        (item) => item.document,
+        query,
+        sort,
+        direction,
+      ),
+    [designs.data, direction, query, sort],
+  )
   const archived = useMemo(() => {
     return (designs.data ?? [])
       .filter((item) => item.document.archived && documentMatchesQuery(item.document, query))
@@ -146,9 +146,9 @@ export function SystemDesignPage() {
               }}
             />
           </div>
-          {grouped.map(([category, items]) => (
-            <DocumentTreeGroup key={category} label={category}>
-              {items.map((item) => (
+          {groups.map((group) => (
+            <DocumentTreeGroup key={group.category} label={group.label}>
+              {group.items.map((item) => (
                 <DocumentTreeItem
                   key={item.document.id}
                   label={item.document.title}
@@ -225,9 +225,7 @@ export function SystemDesignPage() {
           {!designs.isLoading && !designs.error && !designs.data?.length && (
             <DocumentTreeNote>Nothing written down yet.</DocumentTreeNote>
           )}
-          {liveCount > 0 && grouped.length === 0 && (
-            <DocumentTreeNote>No documents match your search.</DocumentTreeNote>
-          )}
+          {liveCount > 0 && groups.length === 0 && <DocumentTreeNote>No documents match your search.</DocumentTreeNote>}
         </DocumentTree>
         <main className="min-w-0 flex-1 overflow-y-auto">
           {detail.data ? (
@@ -236,6 +234,7 @@ export function SystemDesignPage() {
               search={search}
               item={detail.data}
               workspace={workspace}
+              categories={documentCategories((designs.data ?? []).map((item) => item.document))}
             />
           ) : selected && detail.isLoading ? (
             <div className="px-4 py-6 text-sm text-muted sm:px-8 sm:py-8">Loading document…</div>
@@ -269,15 +268,18 @@ function DesignCanvas({
   search,
   item,
   workspace,
+  categories,
 }: {
   search: ReviewSearch & { document?: string; session?: string }
   item: SystemDesignView
   workspace: string
+  categories: string[]
 }) {
   const history = useDocumentEvents('system_design', item.document.id, search.tab === 'history')
   const client = useQueryClient()
   const canManageWorkspace = useWorkspaceCapability('manage_workspace')
   const canConfirm = useWorkspaceCapability('confirm_documents')
+  const { data: members = [] } = useWorkspaceMembers()
   const navigate = useNavigate()
   const onReviewChange = (next: ReviewSearch) =>
     navigate({
@@ -383,8 +385,8 @@ function DesignCanvas({
   const deliveryConsultations = history.events.filter(
     (event) => event.kind === 'system_design.consulted' && event.payload?.consultation === 'delivery_no_revision',
   )
-  const archiveActivity = history.events.filter(
-    (event) => event.kind === 'system_design.archived' || event.kind === 'system_design.restored',
+  const documentChanges = history.events.filter((event) =>
+    ['system_design.archived', 'system_design.restored', 'system_design.category_changed'].includes(event.kind),
   )
 
   // Every signal below is already produced by unchanged machinery; the surface
@@ -570,6 +572,14 @@ function DesignCanvas({
           ) : (
             <p className="mt-1.5 text-xs text-muted">No version has been written yet.</p>
           )}
+          {canConfirm && (
+            <DocumentCategoryControl
+              kind="system_design"
+              id={item.document.id}
+              category={item.document.category}
+              suggestions={categories}
+            />
+          )}
         </div>
         {/* The document's corner affordance (REQ-3): the code, work, and
             evidence this guide governs, on demand. */}
@@ -691,15 +701,18 @@ function DesignCanvas({
                 </ol>
               </section>
             )}
-            {archiveActivity.length > 0 && (
-              <section className="mt-8 border-t border-border pt-5" aria-label="Archive activity">
+            {documentChanges.length > 0 && (
+              <section className="mt-8 border-t border-border pt-5" aria-label="Category and archive activity">
                 <h3 className="flex items-center gap-1.5 text-xs font-medium text-muted">
-                  <History className="size-3.5" /> Archive activity
+                  <History className="size-3.5" /> Category and archive activity
                 </h3>
                 <ol className="mt-3 divide-y divide-border rounded-md border border-border">
-                  {archiveActivity.map((event) => (
+                  {documentChanges.map((event) => (
                     <li key={event.id} className="px-3 py-3 text-xs text-muted">
                       <p className="font-medium text-foreground">{systemDesignEventLabel(event.kind)}</p>
+                      {event.kind === 'system_design.category_changed' && (
+                        <p className="mt-1 break-words">{categoryChangeSummary(event.payload, members)}</p>
+                      )}
                       <time className="mt-1 block text-[11px] text-faint">{formatDate(event.at)}</time>
                     </li>
                   ))}
@@ -725,6 +738,7 @@ function systemDesignEventLabel(kind: string) {
     'system_design.consulted': 'Consulted at delivery — no revision warranted',
     'system_design.archived': 'System Design document archived',
     'system_design.restored': 'System Design document restored',
+    'system_design.category_changed': 'System Design category changed',
   }
   return labels[kind] ?? kind.replaceAll('_', ' ').replaceAll('.', ' ')
 }

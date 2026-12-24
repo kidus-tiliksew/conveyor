@@ -32,6 +32,9 @@ type PlanPushRecord struct {
 	ServerID        string     `json:"server_id,omitempty"`
 	Version         int        `json:"version,omitempty"`
 	PendingVersions []int      `json:"pending_versions,omitempty"`
+	// Category is the requirement category the create body carried, so a
+	// later push can tell a category edit from a content edit.
+	Category string `json:"category,omitempty"`
 }
 
 // PlanState is `.plan/state.json` (LP-2).

@@ -196,6 +196,66 @@ func (s *Server) getRequirement(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, requirementDetailWithSizeWarnings(views[0]))
 }
 
+// setRequirementCategory changes only the category label. It answers with the
+// detail that GET returns, so the caller needs no second read.
+func (s *Server) setRequirementCategory(w http.ResponseWriter, r *http.Request) {
+	category, ok := readDocumentCategory(w, r)
+	if !ok {
+		return
+	}
+	requirement, changed, err := s.Store.SetRequirementCategory(r.Context(), chi.URLParam(r, "id"), category, store.ActorFromContext(r.Context()).ID)
+	if err != nil {
+		writeDocumentCategoryError(w, r, err)
+		return
+	}
+	views, err := s.requirementViews(r, []core.Requirement{requirement}, true)
+	if err != nil {
+		writeStoreFailure(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, struct {
+		requirementDetailView
+		Changed bool `json:"changed"`
+	}{requirementDetailWithSizeWarnings(views[0]), changed})
+}
+
+// readDocumentCategory reads the body of a category change. The field must be
+// present and a string, so a missing or null value can never clear a category
+// by accident. It writes the refusal and reports false for any other body.
+func readDocumentCategory(w http.ResponseWriter, r *http.Request) (string, bool) {
+	var input struct {
+		Category *string `json:"category"`
+	}
+	if err := decodeStrictBoundedJSON(w, r, taskRouteBodyLimit, &input); err != nil {
+		if errors.Is(err, errBodyTooLarge) {
+			writeBodyTooLarge(w)
+		} else {
+			writeInvalidCategory(w, err.Error())
+		}
+		return "", false
+	}
+	if input.Category == nil {
+		writeInvalidCategory(w, "category is required and must be a string")
+		return "", false
+	}
+	return *input.Category, true
+}
+
+func writeInvalidCategory(w http.ResponseWriter, message string) {
+	writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_category", "message": message})
+}
+
+func writeDocumentCategoryError(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case errors.Is(err, core.ErrInvalidCategory):
+		writeInvalidCategory(w, err.Error())
+	case errors.Is(err, store.ErrNotFound):
+		http.Error(w, err.Error(), http.StatusNotFound)
+	default:
+		writeStoreFailure(w, r, err)
+	}
+}
+
 // requirementDetailView is the GET /v1/requirements/{id} response. Each
 // pending version carries the shared size measure's sentences, computed when
 // the request is served and never stored (req-short-documents REQ-3; DEC-188).
@@ -348,6 +408,8 @@ type requirementMutation struct {
 	OriginSessionID string                      `json:"origin_session_id"`
 	OriginTaskID    string                      `json:"origin_task_id"`
 	OriginDriftID   string                      `json:"origin_drift_id"`
+	// Category is read only on create. A version proposal cannot change it.
+	Category string `json:"category"`
 }
 
 func validateOperatorRequirementMutation(input requirementMutation) error {
@@ -395,12 +457,17 @@ func (s *Server) createRequirement(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "requirement id and title are required", http.StatusBadRequest)
 		return
 	}
+	category, err := core.NormalizeDocumentCategory(input.Category, false)
+	if err != nil {
+		writeInvalidCategory(w, err.Error())
+		return
+	}
 	version, err := s.operatorRequirementVersion(r, id, input)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	requirement, version, err := s.Store.CreateRequirement(r.Context(), core.Requirement{ID: id, Title: title}, version)
+	requirement, version, err := s.Store.CreateRequirement(r.Context(), core.Requirement{ID: id, Title: title, Category: category}, version)
 	if err != nil {
 		http.Error(w, err.Error(), requirementMutationStatus(err))
 		return
