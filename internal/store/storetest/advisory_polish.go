@@ -1129,6 +1129,16 @@ func runFailedPolish(t *testing.T, x Fixture) {
 		}
 		approve(later, 2, later.claimVerify(later.verify, later.taskID+"-verify-later", later.polishedHead, store.ReviewScopeDelta, later.approvedHead, true), later.polishedHead)
 
+		// A marked order that passed after the polish exemption was disabled goes
+		// to review on its own success.
+		disabled := newPolishRun(t, x, polishRunOptions{})
+		off := false
+		_, err := taskops.ExecuteSetupChange(ctx, st, disabled.taskID, func(lease taskops.TaskLease) (store.SetupChangeResult, error) {
+			return st.ChangeTaskPolicyCommand(ctx, lease, store.SetupChangeRequest{TaskID: disabled.taskID, RequestID: core.NewTaskID(), Reason: "disable the exemption", Policy: &store.TaskPolicyChange{AdvisoryPolishSkipReview: &off}})
+		})
+		requireOK(t, err)
+		approve(disabled, 2, disabled.verify, disabled.polishedHead)
+
 		// A marked order that failed after its polish pass ended bounces once,
 		// and the next submission is verified and reviewed as usual.
 		late := newPolishRun(t, x, polishRunOptions{})

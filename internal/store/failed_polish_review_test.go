@@ -65,6 +65,7 @@ func TestFailedPolishResolution(t *testing.T) {
 			{"order without its context beside an earlier success", nil, []core.WorkOrder{success("verify-1", at.Add(-time.Hour), at.Add(time.Hour)), missing}, unrecorded, ""},
 			{"order without its context, verification turned off", func(task *core.Task) { task.SetupContract.VerifyStage = false }, []core.WorkOrder{success("verify-1", at.Add(-time.Hour), at), missing}, unrecorded, ""},
 			{"order without its context, later success", nil, []core.WorkOrder{missing, success("verify-3", at.Add(time.Hour), at.Add(time.Hour))}, none, "passed-verify-3"},
+			{"marked order that passed", nil, []core.WorkOrder{changed(func(o *core.WorkOrder) { o.FailedPolishContextID, o.VerificationContextID = "", "passed-itself" })}, none, "passed-itself"},
 			{"order without its context, later submission", nil, []core.WorkOrder{success("verify-1", at.Add(-time.Hour), at), missing, submission}, none, "passed-verify-1"},
 			{"order without its context, task back at implementation", func(task *core.Task) { task.NextStage = core.StageImplement }, []core.WorkOrder{success("verify-1", at.Add(-time.Hour), at), missing}, none, "passed-verify-1"},
 			{"order without the mark or its context, earlier success", nil, []core.WorkOrder{success("verify-1", at.Add(-time.Hour), at), changed(func(o *core.WorkOrder) { o.PolishFailureReviewEnabled, o.FailedPolishContextID = false, "" })}, none, "passed-verify-1"},
