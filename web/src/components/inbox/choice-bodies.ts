@@ -174,6 +174,9 @@ export const choiceBodies: Record<string, ChoiceBody> = {
     }),
   },
   recover_round: { idempotent: true, body: (_input, requestId) => ({ request_id: requestId }) },
+  // The route retries every failed summary of the task. It reads only the
+  // request ID, and it answers a repeated ID without a second retry.
+  retry_delivery: { idempotent: true, body: (_input, requestId) => ({ request_id: requestId }) },
   retry_round: {
     input: { label: 'Reason', required: true },
     idempotent: true,

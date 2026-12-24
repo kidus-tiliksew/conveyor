@@ -132,6 +132,7 @@ func runAuthorizeWorkspaceCapabilities(t *testing.T, x Fixture, ctx context.Cont
 			}
 		}
 	}
+	t.Run("BatchPermissionLists", func(t *testing.T) { runBatchPermissionLists(t, x, ctx) })
 	user, err := st.ProvisionIdentityUser(ctx, "capability-batch@example.test", "Capability batch")
 	requireOK(t, err)
 	check("missing binding", user.ID, x.Workspace)
@@ -146,6 +147,61 @@ func runAuthorizeWorkspaceCapabilities(t *testing.T, x Fixture, ctx context.Cont
 	empty, err := st.AuthorizeWorkspaceCapabilities(ctx, user.ID, x.Workspace, nil)
 	if err != nil || empty == nil || len(empty) != 0 {
 		t.Fatalf("empty request = %v, %v", empty, err)
+	}
+}
+
+// runBatchPermissionLists reads the gate permission for lists of people and
+// compares every answer with a literal value, so a wrong answer that the
+// single decision shares cannot hide.
+func runBatchPermissionLists(t *testing.T, x Fixture, ctx context.Context) {
+	st := x.Backend
+	member := func(name string, role core.WorkspaceRole, gates bool) string {
+		t.Helper()
+		user, err := st.ProvisionIdentityUser(ctx, "batch-permission-"+name+"@example.test", "Batch permission "+name)
+		requireOK(t, err)
+		_, err = st.GrantWorkspaceRole(ctx, user.Email, x.Workspace, role)
+		requireOK(t, err)
+		for capability, want := range map[core.Capability]bool{core.CapabilityViewWorkspace: true, core.CapabilityOperateGates: gates} {
+			allowed, err := st.AuthorizeWorkspace(ctx, user.ID, x.Workspace, capability)
+			requireOK(t, err)
+			if allowed != want {
+				t.Fatalf("%s %s = %v, want %v", name, capability, allowed, want)
+			}
+		}
+		return user.ID
+	}
+	operator := member("operator", core.WorkspaceRoleOperator, true)
+	viewer := member("viewer", core.WorkspaceRoleViewer, false)
+	const missing = "batch-permission-missing"
+	for _, tc := range []struct {
+		name  string
+		users []string
+		want  map[string]bool
+	}{
+		{"Empty", nil, map[string]bool{}},
+		{"Allowed", []string{operator}, map[string]bool{operator: true}},
+		{"Viewer", []string{operator, viewer}, map[string]bool{operator: true, viewer: false}},
+		{"Missing", []string{operator, missing}, map[string]bool{operator: true, missing: false}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := st.AuthorizeWorkspaceUsers(ctx, tc.users, x.Workspace, core.CapabilityOperateGates)
+			requireOK(t, err)
+			if got == nil {
+				t.Fatal("answers are a nil map")
+			}
+			if len(got) != len(tc.want) {
+				t.Fatalf("answers = %v, want %d", got, len(tc.want))
+			}
+			for userID, want := range tc.want {
+				allowed, ok := got[userID]
+				if !ok {
+					t.Fatalf("answers = %v, want an entry for %s", got, userID)
+				}
+				if allowed != want {
+					t.Fatalf("answer for %s = %v, want %v", userID, allowed, want)
+				}
+			}
+		})
 	}
 }
 

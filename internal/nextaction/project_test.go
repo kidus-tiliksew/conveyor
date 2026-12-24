@@ -349,8 +349,7 @@ func mergingAndQuestion(now time.Time) Input {
 }
 
 func questionAndVerify(now time.Time) Input {
-	hold := now.Add(time.Hour)
-	return Input{Task: core.Task{State: core.TaskRunning}, Markers: Markers{CheckpointDecision: true, VerificationDisposition: true, VerificationHoldDeadline: &hold}, Orders: []core.WorkOrder{{ID: "q", State: core.WorkOrderQueued, Stage: core.StageVerify, LastAttemptID: "a", LastAttemptOutcome: core.WorkOrderOutcomeReleased}}, Now: now}
+	return Input{Task: core.Task{State: core.TaskRunning}, Markers: Markers{CheckpointDecision: true, VerificationDisposition: true}, Orders: []core.WorkOrder{{ID: "q", State: core.WorkOrderQueued, Stage: core.StageVerify, LastAttemptID: "a", LastAttemptOutcome: core.WorkOrderOutcomeReleased}}, Now: now}
 }
 
 func unsatisfiableAndSuppressed(now time.Time) Input {

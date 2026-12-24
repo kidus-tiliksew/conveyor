@@ -604,7 +604,91 @@ test('a choice sends one request as stated, refetches the inbox and the badge, a
   for (const row of [
     { gate: 'plan_revision', id: 'T-revision', reasonCode: 'plan-revision-rejected', note: 'Stop revision' },
     { gate: 'plan_approval', id: 'T-approval', reasonCode: 'rejected', note: 'Stop approval' },
+    // A stopped verification summary offers only its own retry, which is sent
+    // without typed input and carries one request ID in its body and header.
+    { delivery: true as const, id: 'T-delivery' },
   ]) {
+    if ('delivery' in row) {
+      const retryPage = await context.newPage()
+      try {
+        await installBoundedDetail(retryPage)
+        const title = 'Summary that did not reach the pull request'
+        const path = `/v1/tasks/${row.id}/verification/deliveries/retry`
+        const stop = {
+          kind: 'forge_failure',
+          label: 'Verification summary stopped',
+          actor: 'operator',
+          judgment: true,
+          summary:
+            'The verification summary did not reach the pull request. GitHub publication could not be verified. Conveyor started 1 extra round, and it failed too.',
+          deadline: null,
+          blocks: [],
+        }
+        const retryFixture = decisionsFixture()
+        retryFixture.items[0] = { band: 'decisions', task: task(row.id, title, 'running'), next_action: stop }
+        retryFixture.actions[row.id] = {
+          ...stop,
+          question: 'Retry the failed verification summaries?',
+          choices: [
+            {
+              ...choice('retry_delivery', 'Retry summary', path),
+              effect: 'Retries every failed verification summary of this task.',
+              capability: 'recover_work',
+            },
+          ],
+          if_ignored:
+            'The summary stays off the pull request until a person retries it or new evidence replaces it. Nothing else waits for it.',
+          details: {
+            reason_code: 'verification_delivery_stopped',
+            verification_delivery: {
+              error_class: 'forge',
+              error_message: 'GitHub publication could not be verified.',
+              automatic_rounds: 1,
+            },
+          },
+        }
+        // Any write removes the item, so a wrong request fails on the checks below.
+        const retryHarness = await serve(retryPage, retryFixture, () => {
+          retryFixture.items = retryFixture.items.filter((item) => item.task?.id !== row.id)
+          retryFixture.operatorDecisions = 2
+          return { task_id: row.id, delivery_ids: ['delivery-1'] }
+        })
+        await retryPage.goto('/w/demo/inbox')
+        const badge = retryPage.getByRole('navigation', { name: 'Primary' }).getByRole('link', { name: /Inbox/ })
+        await expect(badge.getByText('3', { exact: true })).toBeVisible()
+        await expect(decisionRows(retryPage)).toHaveCount(3)
+        const detail = decisionDetail(retryPage)
+        await expect(detail.locator('[data-detail-title]')).toHaveText(title)
+        const retry = detail.getByRole('button', { name: 'Retry summary' })
+        await expect(retry).toBeVisible()
+        await expect(retry).toBeEnabled()
+        const reads = retryHarness.inboxRequests.length
+
+        // The Inbox is read again only after the act has ended, so every
+        // request that the click sends is recorded by then.
+        const readAgain = retryPage.waitForRequest((request) => new URL(request.url()).pathname === '/v1/next-actions')
+        await retry.click()
+        await readAgain
+        expect(retryHarness.posts).toHaveLength(1)
+        const [sent] = retryHarness.posts
+        expect(sent.method()).toBe('POST')
+        expect(new URL(sent.url()).pathname).toBe(path)
+        expect(sent.headers()['x-conveyor-csrf']).toBe('1')
+        expect(sent.postDataJSON()).toEqual({
+          request_id: expect.stringMatching(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/),
+        })
+        expect(sent.headers()['x-idempotency-key']).toBe(sent.postDataJSON().request_id)
+        await expect.poll(() => retryHarness.inboxRequests.length).toBeGreaterThan(reads)
+        await expect(badge.getByText('2', { exact: true })).toBeVisible()
+        await expect(decisionRows(retryPage)).toHaveCount(2)
+        await expect(decisionRows(retryPage).filter({ hasText: title })).toHaveCount(0)
+        await expect(detail.locator('[data-detail-title]')).toHaveText('Alpha agent question')
+        expect(retryHarness.posts).toHaveLength(1)
+      } finally {
+        await retryPage.close()
+      }
+      continue
+    }
     const rejectPage = await context.newPage()
     try {
       await installBoundedDetail(rejectPage)
