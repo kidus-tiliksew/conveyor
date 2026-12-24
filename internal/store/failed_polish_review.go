@@ -1,6 +1,7 @@
 package store
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 
@@ -45,14 +46,35 @@ func FailedPolishBinding(failed core.WorkOrder) ReviewRoundBinding {
 }
 
 // ReviewRoundBindingFor selects the binding of the round that opens for the
-// submitted commit. A failed polish pass comes first, so an earlier success at
-// the same commit never hides the failure. The SQL stores select in the same
-// order from their own reads.
-func ReviewRoundBindingFor(task core.Task, orders []core.WorkOrder) ReviewRoundBinding {
-	if failed, ok := core.FailedPolishVerifyOrder(task, orders); ok {
-		return FailedPolishBinding(failed)
+// submitted commit, and tells what is known of a failed polish pass. The
+// failure comes first, so an earlier success at the same commit never hides
+// it. No seat can open on a failure without its record, which binds nothing.
+// The SQL stores select in the same order from their own reads.
+func ReviewRoundBindingFor(task core.Task, orders []core.WorkOrder) (ReviewRoundBinding, core.PolishFailure) {
+	failed, failure := core.FailedPolishVerifyOrder(task, orders)
+	switch failure {
+	case core.PolishFailureRecorded:
+		return FailedPolishBinding(failed), failure
+	case core.PolishFailureUnrecorded:
+		return ReviewRoundBinding{}, failure
 	}
-	return ReviewRoundBinding{ContextID: ReviewVerificationContextID(task, orders)}
+	return ReviewRoundBinding{ContextID: ReviewVerificationContextID(task, orders)}, failure
+}
+
+// PolishFailureUnrecordedRefusal refuses to retry, recover or add a seat while
+// the polished commit has a failed verification without its record. class is the
+// refusal that the act already gives for a round it cannot change.
+func PolishFailureUnrecordedRefusal(class error) error {
+	return fmt.Errorf("%w: review requires completed verification for the submitted head", class)
+}
+
+// ReviewReturnsToVerify reports whether a move to review lands on verify,
+// because the submitted commit did not pass verification. A polished commit
+// with a recorded failure stays at review for the round that judges it. With
+// the verify stage off there is no verification to go back to, so the task
+// stays at review and its dispatch refuses.
+func ReviewReturnsToVerify(task core.Task, failure core.PolishFailure) bool {
+	return failure != core.PolishFailureRecorded && task.SetupContract.VerifyStage
 }
 
 // Apply writes the binding on a seat about to be stored and replaces whatever
@@ -80,8 +102,9 @@ func failedPolishSource(seat core.WorkOrder, vc VerificationContext, source core
 // the current one of the task. A seat that already answered can repeat its
 // verdict after the round ended the failure. That repeat writes no review.
 func failedPolishCitation(task core.Task, state VerificationReviewState, vc VerificationContext) bool {
-	if current, ok := core.FailedPolishVerifyOrder(task, state.VerifyOrders); ok {
-		return failedPolishSource(state.Order, vc, current)
+	current, failure := core.FailedPolishVerifyOrder(task, state.VerifyOrders)
+	if failure != core.NoPolishFailure {
+		return failure == core.PolishFailureRecorded && failedPolishSource(state.Order, vc, current)
 	}
 	return FailedPolishSeatAnswered(state.Order) && slices.ContainsFunc(state.VerifyOrders, func(source core.WorkOrder) bool {
 		return failedPolishSource(state.Order, vc, source)

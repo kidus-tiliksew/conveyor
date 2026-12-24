@@ -667,7 +667,8 @@ type ReviewSeatAdditionPlan struct {
 type ReviewSeatAdditionInputs struct {
 	Workspace string
 	Task      core.Task
-	// Orders are the task's work orders; only review-stage orders count.
+	// Orders are the task's work orders. Review-stage orders make the round. A
+	// store that reads only those checks a failed polish pass itself.
 	Orders  []core.WorkOrder
 	Events  []core.Event
 	Records []ReviewRoundSeats
@@ -685,6 +686,9 @@ func PlanReviewSeatAddition(in ReviewSeatAdditionInputs) (ReviewSeatAdditionPlan
 	}
 	if core.TaskTerminal(task.State) {
 		return ReviewSeatAdditionPlan{}, fmt.Errorf("%w: task %s is %s", ErrReviewRoundNotOpen, task.ID, task.State)
+	}
+	if _, failure := core.FailedPolishVerifyOrder(task, in.Orders); failure == core.PolishFailureUnrecorded {
+		return ReviewSeatAdditionPlan{}, PolishFailureUnrecordedRefusal(ErrReviewRoundNotOpen)
 	}
 	round := 0
 	for _, order := range in.Orders {
@@ -863,14 +867,8 @@ func (m *memory) AddReviewSeatsCommand(ctx context.Context, lease taskops.TaskLe
 	if !ok || (workspace != "" && task.Workspace != workspace) {
 		return ReviewSeatAdditionResult{}, fmt.Errorf("%w: task %s", ErrNotFound, request.TaskID)
 	}
-	var orders []core.WorkOrder
-	for _, order := range m.workOrders {
-		if order.TaskID == task.ID && order.Stage == core.StageReview {
-			orders = append(orders, order)
-		}
-	}
 	now := time.Now().UTC()
-	plan, err := PlanReviewSeatAddition(ReviewSeatAdditionInputs{Workspace: task.Workspace, Task: task, Orders: orders, Events: m.events[task.ID],
+	plan, err := PlanReviewSeatAddition(ReviewSeatAdditionInputs{Workspace: task.Workspace, Task: task, Orders: m.taskOrdersLocked(task.ID), Events: m.events[task.ID],
 		Records: m.reviewRoundSeatsLocked(task.Workspace, task.ID), Request: request, ActorID: actor.ID, Now: now})
 	if err != nil {
 		return ReviewSeatAdditionResult{}, err

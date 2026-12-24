@@ -123,6 +123,11 @@ func ValidateSealedVerificationReview(task core.Task, decision *core.ReviewDecis
 	if row.State != "sealed" {
 		return notCurrent()
 	}
+	if _, failure := core.FailedPolishVerifyOrder(task, state.VerifyOrders); failure == core.PolishFailureUnrecorded {
+		// The newest verification of the commit is the failed one, and nothing
+		// can be cited for it.
+		return notCurrent()
+	}
 	vc := verificationDecode[VerificationContext](row)
 	if vc.SealedAt == nil || vc.Result == nil || (vc.Result.Submission.Outcome != "succeeded" && !failedPolishCitation(task, state, vc)) || vc.Result.Binding.ContextID != vc.ID || vc.Result.Binding.ReviewScope != vc.ReviewScope || vc.Result.Binding.BaselineSHA != vc.BaselineSHA || !verificationEqual(vc.Result.Binding.Revisions, vc.Revisions) || !verificationEqual(vc.Result.Binding.GoverningPins, vc.GoverningPins) {
 		return notCurrent()
@@ -348,20 +353,14 @@ func (m *memory) ReadVerificationReview(ctx context.Context, taskID, orderID str
 }
 
 // verifyReviewReadyLocked reports whether the submitted commit passed
-// verification. It guards an approval or a merge, so a polish pass that failed
-// verification answers no, also when the commit passed an earlier one.
+// verification. It guards an approval or a merge.
 func (m *memory) verifyReviewReadyLocked(task core.Task) bool {
-	orders := m.taskOrdersLocked(task.ID)
-	if _, failed := core.FailedPolishVerifyOrder(task, orders); failed {
-		return false
-	}
-	return core.VerifyReviewReady(task, orders)
+	return core.VerifyReviewReady(task, m.taskOrdersLocked(task.ID))
 }
 
-// reviewRoundReadyLocked reports whether the submitted commit can stand at
-// review.
-func (m *memory) reviewRoundReadyLocked(task core.Task) bool {
-	return core.ReviewRoundReady(task, m.taskOrdersLocked(task.ID))
+func (m *memory) polishFailureLocked(task core.Task) core.PolishFailure {
+	_, failure := core.FailedPolishVerifyOrder(task, m.taskOrdersLocked(task.ID))
+	return failure
 }
 
 func (m *memory) taskOrdersLocked(taskID string) []core.WorkOrder {

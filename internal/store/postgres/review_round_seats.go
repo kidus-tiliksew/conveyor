@@ -388,6 +388,13 @@ func insertReviewSeatAdditionOrderTx(ctx context.Context, tx pgx.Tx, workspaceID
 // operator addition and the seats a raised enforcing tier adds share it.
 func applyReviewSeatAdditionTx(ctx context.Context, tx pgx.Tx, q *db.Queries, workspaceID string, plan store.ReviewSeatAdditionPlan) error {
 	taskID, now := plan.Ledger.TaskID, plan.Ledger.CreatedAt
+	taskRow, err := q.GetTask(ctx, db.GetTaskParams{ID: taskID, WorkspaceID: workspaceID})
+	if err != nil {
+		return notFound(err, "task %s", taskID)
+	}
+	if err := refuseUnrecordedPolishFailureTx(ctx, tx, taskFromDB(taskRow), store.ErrReviewRoundNotOpen); err != nil {
+		return err
+	}
 	if err := insertReviewSeatAdditionTx(ctx, tx, workspaceID, plan.Ledger); err != nil {
 		return err
 	}

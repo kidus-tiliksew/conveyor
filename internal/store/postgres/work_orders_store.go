@@ -446,25 +446,26 @@ func verifiedReviewSeatPinsTx(ctx context.Context, tx pgx.Tx, q *db.Queries, tas
 // reviewRoundBindingTx reads the sealed context a review round reviews, as
 // store.ReviewRoundBindingFor selects it: the failed context of a polished
 // commit first, and otherwise the completed verify order at the verify head
-// carrying a context, updated last. It is empty when no such order exists, and
-// with verify_stage off unless the commit has such a failure.
-func reviewRoundBindingTx(ctx context.Context, tx pgx.Tx, workspaceID string, task core.Task) (store.ReviewRoundBinding, error) {
+// carrying a context, updated last. It is empty when no such order exists, with
+// verify_stage off unless the commit has such a failure, and when the record of
+// the failure is missing, which the second result tells.
+func reviewRoundBindingTx(ctx context.Context, tx pgx.Tx, workspaceID string, task core.Task) (store.ReviewRoundBinding, core.PolishFailure, error) {
 	deciding, err := failedPolishOrdersTx(ctx, tx, workspaceID, task)
 	if err != nil {
-		return store.ReviewRoundBinding{}, err
+		return store.ReviewRoundBinding{}, core.NoPolishFailure, err
 	}
-	if failed, ok := core.FailedPolishVerifyOrder(task, deciding); ok {
-		return store.FailedPolishBinding(failed), nil
+	if binding, failure := store.ReviewRoundBindingFor(task, deciding); failure != core.NoPolishFailure {
+		return binding, failure, nil
 	}
 	if !task.SetupContract.VerifyStage {
-		return store.ReviewRoundBinding{}, nil
+		return store.ReviewRoundBinding{}, core.NoPolishFailure, nil
 	}
 	var binding store.ReviewRoundBinding
 	err = tx.QueryRow(ctx, `SELECT verification_context_id FROM work_orders WHERE workspace_id=$1 AND task_id=$2 AND stage='verify' AND state='completed' AND head_sha=$3 AND head_sha<>'' AND verification_context_id<>'' ORDER BY updated_at DESC, id DESC LIMIT 1`, workspaceID, task.ID, core.VerifyStageHead(task)).Scan(&binding.ContextID)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return store.ReviewRoundBinding{}, nil
+		return store.ReviewRoundBinding{}, core.NoPolishFailure, nil
 	}
-	return binding, err
+	return binding, core.NoPolishFailure, err
 }
 
 func (s *Store) CreateReviewRoundCommand(ctx context.Context, lease taskops.TaskLease, taskID string, seats store.ReviewRoundSeatResolution, jobs []core.Job, orders []core.WorkOrder) error {
@@ -488,11 +489,11 @@ func (s *Store) CreateReviewRoundCommand(ctx context.Context, lease taskops.Task
 		}
 		task := taskFromDB(taskRow)
 		// The admission read also names the sealed context every seat reviews.
-		binding, err := reviewRoundBindingTx(ctx, tx, workspace(ctx), task)
+		binding, failure, err := reviewRoundBindingTx(ctx, tx, workspace(ctx), task)
 		if err != nil {
 			return err
 		}
-		if task.SetupContract.VerifyStage && binding.ContextID == "" {
+		if failure == core.PolishFailureUnrecorded || (task.SetupContract.VerifyStage && binding.ContextID == "") {
 			return fmt.Errorf("review requires completed verification for the submitted head")
 		}
 		round := orders[0].ReviewRound
@@ -822,9 +823,12 @@ func (s *Store) RetryReviewRoundCommand(ctx context.Context, lease taskops.TaskL
 		return store.ReviewRoundRetryResult{}, fmt.Errorf("%w: %w", store.ErrReviewRetryConflict, err)
 	}
 	// The retried round reviews the same sealed context (component-verification-service).
-	binding, err := reviewRoundBindingTx(ctx, tx, workspaceID, taskFromDB(before))
+	binding, failure, err := reviewRoundBindingTx(ctx, tx, workspaceID, taskFromDB(before))
 	if err != nil {
 		return store.ReviewRoundRetryResult{}, err
+	}
+	if failure == core.PolishFailureUnrecorded {
+		return store.ReviewRoundRetryResult{}, store.PolishFailureUnrecordedRefusal(store.ErrReviewRetryConflict)
 	}
 	now := time.Now().UTC()
 	created := make([]core.WorkOrder, 0, len(orders))
@@ -1027,6 +1031,9 @@ func (s *Store) RecoverInterruptedReviewRoundCommand(ctx context.Context, lease 
 		return store.InterruptedReviewRecoveryResult{}, fmt.Errorf("%w: task %s has no recoverable interrupted review seats or has a conflicting active attempt", store.ErrReviewRetryConflict, request.TaskID)
 	}
 	if err = store.AutomaticInterruptedRecoveryRefusal(request, recovery); err != nil {
+		return store.InterruptedReviewRecoveryResult{}, err
+	}
+	if err = refuseUnrecordedPolishFailureTx(ctx, tx, recoveryTask, store.ErrReviewRetryConflict); err != nil {
 		return store.InterruptedReviewRecoveryResult{}, err
 	}
 	now := time.Now().UTC()

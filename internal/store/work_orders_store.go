@@ -766,7 +766,8 @@ func (m *memory) AcceptReviewDecisionCommand(ctx context.Context, lease taskops.
 	if !ok {
 		return fmt.Errorf("task %s: %w", decision.TaskID, ErrNotFound)
 	}
-	if !m.reviewRoundReadyLocked(task) && !FailedPolishSeatAnswered(m.workOrders[decision.ReviewWorkOrderID]) {
+	repeats := m.polishFailureLocked(task) == core.NoPolishFailure && FailedPolishSeatAnswered(m.workOrders[decision.ReviewWorkOrderID])
+	if !repeats && !core.ReviewRoundReady(task, m.taskOrdersLocked(task.ID)) {
 		return fmt.Errorf("review requires completed verification for the submitted head")
 	}
 	lookup := ExecutionDocumentLookup(func(ctx context.Context, id string, version int) (core.SpecVersion, bool, error) {
@@ -1337,7 +1338,7 @@ func (m *memory) CreateReviewRoundCommand(ctx context.Context, lease taskops.Tas
 		return fmt.Errorf("review requires completed verification for the submitted head")
 	}
 	// Every seat names the sealed context it reviews (component-verification-service).
-	binding := ReviewRoundBindingFor(task, verifyOrders)
+	binding, _ := ReviewRoundBindingFor(task, verifyOrders)
 	if len(jobs) == 0 || len(jobs) != len(orders) {
 		return fmt.Errorf("review round requires one job per work order")
 	}
@@ -1552,6 +1553,11 @@ func (m *memory) RetryReviewRoundCommand(ctx context.Context, lease taskops.Task
 	if err := AutomaticReviewRetryRefusal(request, recovery); err != nil {
 		return ReviewRoundRetryResult{}, err
 	}
+	// The retried round reviews the same sealed context (component-verification-service).
+	binding, failure := ReviewRoundBindingFor(task, m.taskOrdersLocked(request.TaskID))
+	if failure == core.PolishFailureUnrecorded {
+		return ReviewRoundRetryResult{}, PolishFailureUnrecordedRefusal(ErrReviewRetryConflict)
+	}
 	newRound := request.PriorRound + 1
 	seenSeats := make(map[int]struct{}, len(orders))
 	for i, job := range jobs {
@@ -1594,8 +1600,6 @@ func (m *memory) RetryReviewRoundCommand(ctx context.Context, lease taskops.Task
 	if err != nil {
 		return ReviewRoundRetryResult{}, err
 	}
-	// The retried round reviews the same sealed context (component-verification-service).
-	binding := ReviewRoundBindingFor(task, m.taskOrdersLocked(request.TaskID))
 	created := make([]core.WorkOrder, 0, len(orders))
 	for i, job := range jobs {
 		m.jobs[request.TaskID] = append(m.jobs[request.TaskID], job)
@@ -1699,6 +1703,9 @@ func (m *memory) RecoverInterruptedReviewRoundCommand(ctx context.Context, lease
 	}
 	if err := AutomaticInterruptedRecoveryRefusal(request, recovery); err != nil {
 		return InterruptedReviewRecoveryResult{}, err
+	}
+	if m.polishFailureLocked(task) == core.PolishFailureUnrecorded {
+		return InterruptedReviewRecoveryResult{}, PolishFailureUnrecordedRefusal(ErrReviewRetryConflict)
 	}
 	result := InterruptedReviewRecoveryResult{
 		RequestID:       request.RequestID,

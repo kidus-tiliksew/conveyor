@@ -40,10 +40,15 @@ func (s *failedContextHiddenStore) CreateReviewRoundCommand(ctx context.Context,
 
 func failedPolishDispatcher(t *testing.T, setup func(*core.Task)) (context.Context, *failedContextHiddenStore, *Dispatcher, *storetest.PolishTask) {
 	t.Helper()
+	return polishDispatcher(t, storetest.NewPolishTask, setup)
+}
+
+func polishDispatcher(t *testing.T, create func(*testing.T, storetest.Fixture, func(*core.Task)) *storetest.PolishTask, setup func(*core.Task)) (context.Context, *failedContextHiddenStore, *Dispatcher, *storetest.PolishTask) {
+	t.Helper()
 	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "test")
 	backend := store.NewVolatileBackend()
 	t.Cleanup(backend.Close)
-	polish := storetest.NewPolishTask(t, storetest.Fixture{Backend: backend, Context: ctx, Workspace: "test"}, setup)
+	polish := create(t, storetest.Fixture{Backend: backend, Context: ctx, Workspace: "test"}, setup)
 	observed := &failedContextHiddenStore{Store: backend}
 	d := New(observed, &config.Config{
 		Workspace: "test", MaxBounces: 3, WorkOrderQueueTimeout: time.Hour,
@@ -104,6 +109,52 @@ func TestFailedPolishDispatch(t *testing.T) {
 		}
 	})
 
+	// An earlier success of the same commit stands in for neither a hidden nor
+	// a missing failed context, whatever the verify stage setting is. With its
+	// failed context, the same commit is reviewed for the failure.
+	t.Run("ReadyBesideEarlierSuccess", func(t *testing.T) {
+		refused := func(t *testing.T, ctx context.Context, st *failedContextHiddenStore, d *Dispatcher, polish *storetest.PolishTask) {
+			t.Helper()
+			before, err := st.ListEvents(ctx, polish.TaskID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = d.DispatchNow(ctx, polish.TaskID); err == nil || !strings.Contains(err.Error(), "review requires completed verification") {
+				t.Fatalf("dispatch without the failed context: %v", err)
+			}
+			after, err := st.ListEvents(ctx, polish.TaskID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if seats := polishReviewSeats(t, ctx, st.Store, polish.TaskID, 2); st.rounds != 0 || len(seats) != 0 || len(after) != len(before) {
+				t.Fatalf("a refused dispatch asked for %d rounds, left seats %+v and wrote %d events", st.rounds, seats, len(after)-len(before))
+			}
+		}
+		ctx, st, d, polish := polishDispatcher(t, storetest.NewReverifiedPolishTask, nil)
+		failed := polish.Fail()
+		st.hide = true
+		refused(t, ctx, st, d, polish)
+		st.hide = false
+		if err := d.DispatchNow(ctx, polish.TaskID); err != nil {
+			t.Fatal(err)
+		}
+		if seats := polishReviewSeats(t, ctx, st.Store, polish.TaskID, 2); len(seats) != 1 || seats[0].FailedPolishContextID != failed.FailedPolishContextID || seats[0].VerificationContextID != failed.FailedPolishContextID {
+			t.Fatalf("seats=%+v, want one that names the failure %s", seats, failed.FailedPolishContextID)
+		}
+		for _, verify := range []bool{true, false} {
+			ctx, st, d, polish := polishDispatcher(t, storetest.NewReverifiedPolishTask, nil)
+			polish.LoseRecord()
+			if !verify {
+				if _, err := taskops.ExecuteSetupChange(ctx, st.Store, polish.TaskID, func(lease taskops.TaskLease) (store.SetupChangeResult, error) {
+					return st.ChangeTaskPolicyCommand(ctx, lease, store.SetupChangeRequest{TaskID: polish.TaskID, RequestID: core.NewTaskID(), Reason: "change verification", Policy: &store.TaskPolicyChange{VerifyStage: &verify}})
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			refused(t, ctx, st, d, polish)
+		}
+	})
+
 	// An open risk order of the commit still holds its round.
 	t.Run("Risk", func(t *testing.T) {
 		one := riskpolicy.Requirement{AgentReviews: 1, HumanApprovals: 1}
@@ -139,15 +190,17 @@ func TestFailedPolishDispatch(t *testing.T) {
 
 	// An approval of the commit before the polish never merges the polished
 	// commit: not while its verification runs, not while its failed round is
-	// open, and not after that round ends. Each case has its own task and, in
+	// open, not while the record of its failure is missing, and not after its
+	// round ends. Each case has its own task and, in
 	// the same check delivery, an ordinary accepted review that does merge.
 	for _, tc := range []struct {
 		name    string
+		create  func(*testing.T, storetest.Fixture, func(*core.Task)) *storetest.PolishTask
 		prepare func(*testing.T, context.Context, *Dispatcher, store.Store, *storetest.PolishTask)
 		stage   core.Stage
 	}{
-		{"RepairWhileVerificationRuns", func(*testing.T, context.Context, *Dispatcher, store.Store, *storetest.PolishTask) {}, core.StageVerify},
-		{"RepairWhileFailedRoundIsOpen", func(t *testing.T, ctx context.Context, d *Dispatcher, st store.Store, polish *storetest.PolishTask) {
+		{"RepairWhileVerificationRuns", storetest.NewPolishTask, func(*testing.T, context.Context, *Dispatcher, store.Store, *storetest.PolishTask) {}, core.StageVerify},
+		{"RepairWhileFailedRoundIsOpen", storetest.NewPolishTask, func(t *testing.T, ctx context.Context, d *Dispatcher, st store.Store, polish *storetest.PolishTask) {
 			polish.Fail()
 			if err := d.DispatchNow(ctx, polish.TaskID); err != nil {
 				t.Fatal(err)
@@ -156,7 +209,10 @@ func TestFailedPolishDispatch(t *testing.T) {
 				t.Fatalf("open round seats=%+v", seats)
 			}
 		}, core.StageReview},
-		{"RepairAfterFailedRoundEnds", func(t *testing.T, ctx context.Context, d *Dispatcher, st store.Store, polish *storetest.PolishTask) {
+		{"RepairWithoutFailureRecord", storetest.NewReverifiedPolishTask, func(_ *testing.T, _ context.Context, _ *Dispatcher, _ store.Store, polish *storetest.PolishTask) {
+			polish.LoseRecord()
+		}, core.StageReview},
+		{"RepairAfterFailedRoundEnds", storetest.NewPolishTask, func(t *testing.T, ctx context.Context, d *Dispatcher, st store.Store, polish *storetest.PolishTask) {
 			polish.Fail()
 			if err := d.DispatchNow(ctx, polish.TaskID); err != nil {
 				t.Fatal(err)
@@ -165,7 +221,7 @@ func TestFailedPolishDispatch(t *testing.T) {
 		}, core.StageImplement},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, st, d, polish := failedPolishDispatcher(t, nil)
+			ctx, st, d, polish := polishDispatcher(t, tc.create, nil)
 			tc.prepare(t, ctx, d, st.Store, polish)
 			before, err := st.GetTask(ctx, polish.TaskID)
 			if err != nil {

@@ -44,40 +44,55 @@ func TestFailedPolishResolution(t *testing.T) {
 			edit(&order)
 			return order
 		}
+		missing := changed(func(o *core.WorkOrder) { o.FailedPolishContextID = "" })
+		const none, recorded, unrecorded = core.NoPolishFailure, core.PolishFailureRecorded, core.PolishFailureUnrecorded
 		for _, tc := range []struct {
 			name   string
 			task   func(*core.Task)
 			orders []core.WorkOrder
-			failed bool
+			failed core.PolishFailure
 			cited  string
 		}{
-			{"failure alone", nil, []core.WorkOrder{failure}, true, "failed"},
-			{"earlier success, also when usage touched it later", nil, []core.WorkOrder{success("verify-1", at.Add(-time.Hour), at.Add(time.Hour)), failure}, true, "failed"},
-			{"later success", nil, []core.WorkOrder{failure, success("verify-3", at.Add(time.Hour), at.Add(time.Hour))}, false, "passed-verify-3"},
-			{"same instant, larger ID passed", nil, []core.WorkOrder{success("verify-3", at, at), failure}, false, "passed-verify-3"},
-			{"same instant, larger ID failed", nil, []core.WorkOrder{success("verify-1", at, at), failure}, true, "failed"},
-			{"same stored microsecond, larger ID failed", nil, []core.WorkOrder{success("verify-1", at.Add(900*time.Nanosecond), at), failure}, true, "failed"},
-			{"later submission of the same commit", nil, []core.WorkOrder{failure, submission}, false, ""},
-			{"order without the creation mark", nil, []core.WorkOrder{changed(func(o *core.WorkOrder) { o.PolishFailureReviewEnabled = false })}, false, ""},
-			{"order without its context", nil, []core.WorkOrder{changed(func(o *core.WorkOrder) { o.FailedPolishContextID = "" })}, false, ""},
-			{"order of another commit", nil, []core.WorkOrder{changed(func(o *core.WorkOrder) { o.HeadSHA = "other" })}, false, ""},
-			{"order of another task", nil, []core.WorkOrder{changed(func(o *core.WorkOrder) { o.TaskID = "other" })}, false, ""},
-			{"moved head", func(task *core.Task) { task.ReviewedHeadSHA = "moved" }, []core.WorkOrder{failure}, false, ""},
-			{"active polish pass", func(task *core.Task) { task.PolishFastCloseActive = true }, []core.WorkOrder{failure}, false, ""},
-			{"no polish pass", func(task *core.Task) { task.PolishFallbackDelta = false }, []core.WorkOrder{failure}, false, ""},
-			{"back at verification", func(task *core.Task) { task.NextStage = core.StageVerify }, []core.WorkOrder{failure}, false, ""},
-			{"parked with a return to review", func(task *core.Task) { task.NextStage, task.RecoveryStage = "", core.StageReview }, []core.WorkOrder{failure}, true, "failed"},
-			{"verification turned off", func(task *core.Task) { task.SetupContract.VerifyStage = false }, []core.WorkOrder{failure}, true, "failed"},
+			{"failure alone", nil, []core.WorkOrder{failure}, recorded, "failed"},
+			{"earlier success, also when usage touched it later", nil, []core.WorkOrder{success("verify-1", at.Add(-time.Hour), at.Add(time.Hour)), failure}, recorded, "failed"},
+			{"later success", nil, []core.WorkOrder{failure, success("verify-3", at.Add(time.Hour), at.Add(time.Hour))}, none, "passed-verify-3"},
+			{"same instant, larger ID passed", nil, []core.WorkOrder{success("verify-3", at, at), failure}, none, "passed-verify-3"},
+			{"same instant, larger ID failed", nil, []core.WorkOrder{success("verify-1", at, at), failure}, recorded, "failed"},
+			{"same stored microsecond, larger ID failed", nil, []core.WorkOrder{success("verify-1", at.Add(900*time.Nanosecond), at), failure}, recorded, "failed"},
+			{"later submission of the same commit", nil, []core.WorkOrder{failure, submission}, none, ""},
+			{"order without the creation mark", nil, []core.WorkOrder{changed(func(o *core.WorkOrder) { o.PolishFailureReviewEnabled = false })}, none, ""},
+			{"order without its context", nil, []core.WorkOrder{changed(func(o *core.WorkOrder) { o.FailedPolishContextID = "" })}, unrecorded, ""},
+			{"order without its context beside an earlier success", nil, []core.WorkOrder{success("verify-1", at.Add(-time.Hour), at.Add(time.Hour)), missing}, unrecorded, ""},
+			{"order without its context, verification turned off", func(task *core.Task) { task.SetupContract.VerifyStage = false }, []core.WorkOrder{success("verify-1", at.Add(-time.Hour), at), missing}, unrecorded, ""},
+			{"order without its context, later success", nil, []core.WorkOrder{missing, success("verify-3", at.Add(time.Hour), at.Add(time.Hour))}, none, "passed-verify-3"},
+			{"order without its context, later submission", nil, []core.WorkOrder{success("verify-1", at.Add(-time.Hour), at), missing, submission}, none, "passed-verify-1"},
+			{"order without its context, task back at implementation", func(task *core.Task) { task.NextStage = core.StageImplement }, []core.WorkOrder{success("verify-1", at.Add(-time.Hour), at), missing}, none, "passed-verify-1"},
+			{"order without the mark or its context, earlier success", nil, []core.WorkOrder{success("verify-1", at.Add(-time.Hour), at), changed(func(o *core.WorkOrder) { o.PolishFailureReviewEnabled, o.FailedPolishContextID = false, "" })}, none, "passed-verify-1"},
+			{"order of another commit", nil, []core.WorkOrder{changed(func(o *core.WorkOrder) { o.HeadSHA = "other" })}, none, ""},
+			{"order of another task", nil, []core.WorkOrder{changed(func(o *core.WorkOrder) { o.TaskID = "other" })}, none, ""},
+			{"moved head", func(task *core.Task) { task.ReviewedHeadSHA = "moved" }, []core.WorkOrder{failure}, none, ""},
+			{"active polish pass", func(task *core.Task) { task.PolishFastCloseActive = true }, []core.WorkOrder{failure}, none, ""},
+			{"no polish pass", func(task *core.Task) { task.PolishFallbackDelta = false }, []core.WorkOrder{failure}, none, ""},
+			{"back at verification", func(task *core.Task) { task.NextStage = core.StageVerify }, []core.WorkOrder{failure}, none, ""},
+			{"parked with a return to review", func(task *core.Task) { task.NextStage, task.RecoveryStage = "", core.StageReview }, []core.WorkOrder{failure}, recorded, "failed"},
+			{"verification turned off", func(task *core.Task) { task.SetupContract.VerifyStage = false }, []core.WorkOrder{failure}, recorded, "failed"},
 		} {
 			current := task
 			if tc.task != nil {
 				tc.task(&current)
 			}
-			if _, failed := core.FailedPolishVerifyOrder(current, tc.orders); failed != tc.failed {
-				t.Errorf("%s: failed=%t, want %t", tc.name, failed, tc.failed)
+			if _, failure := core.FailedPolishVerifyOrder(current, tc.orders); failure != tc.failed {
+				t.Errorf("%s: failure=%d, want %d", tc.name, failure, tc.failed)
 			}
-			if got := ReviewRoundBindingFor(current, tc.orders); got.ContextID != tc.cited || (got.FailedPolishContextID != "") != tc.failed {
-				t.Errorf("%s: binding=%+v, want context %q", tc.name, got, tc.cited)
+			if got, failure := ReviewRoundBindingFor(current, tc.orders); failure != tc.failed || got.ContextID != tc.cited || (got.FailedPolishContextID != "") != (tc.failed == recorded) {
+				t.Errorf("%s: binding=%+v failure=%d, want context %q", tc.name, got, failure, tc.cited)
+			}
+			passed := tc.failed == none && (tc.cited != "" || !current.SetupContract.VerifyStage)
+			if got := core.VerifyReviewReady(current, tc.orders); got != passed {
+				t.Errorf("%s: ready for approval=%t, want %t", tc.name, got, passed)
+			}
+			if got := core.ReviewRoundReady(current, tc.orders); got != (passed || tc.failed == recorded) {
+				t.Errorf("%s: ready for review=%t, want %t", tc.name, got, passed || tc.failed == recorded)
 			}
 		}
 	})

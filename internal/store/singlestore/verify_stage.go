@@ -10,11 +10,11 @@ import (
 )
 
 // verifyReviewReadyTx reports whether the submitted commit passed
-// verification. It guards an approval or a merge, so a polish pass that failed
-// verification answers no, also when the commit passed an earlier one.
+// verification, as core.VerifyReviewReady decides it. It guards an approval or
+// a merge.
 func verifyReviewReadyTx(ctx context.Context, tx *sql.Tx, task core.Task) (bool, error) {
-	failed, err := failedPolishReviewTx(ctx, tx, task)
-	if err != nil || failed {
+	failure, err := polishFailureTx(ctx, tx, task)
+	if err != nil || failure != core.NoPolishFailure {
 		return false, err
 	}
 	if !task.SetupContract.VerifyStage {
@@ -25,21 +25,34 @@ func verifyReviewReadyTx(ctx context.Context, tx *sql.Tx, task core.Task) (bool,
 	return ready, err
 }
 
-// failedPolishReviewTx reports whether the task stands at the review of a
-// polished commit that failed verification. It admits a review only.
-func failedPolishReviewTx(ctx context.Context, tx *sql.Tx, task core.Task) (bool, error) {
+// polishFailureTx answers core.FailedPolishVerifyOrder for the stored task.
+func polishFailureTx(ctx context.Context, tx *sql.Tx, task core.Task) (core.PolishFailure, error) {
 	deciding, err := failedPolishOrdersTx(ctx, tx, task)
 	if err != nil {
-		return false, err
+		return core.NoPolishFailure, err
 	}
-	_, failed := core.FailedPolishVerifyOrder(task, deciding)
-	return failed, nil
+	_, failure := core.FailedPolishVerifyOrder(task, deciding)
+	return failure, nil
+}
+
+// refuseUnrecordedPolishFailureTx refuses, in the words of class, to change a
+// round while the polished commit has a failed verification without its record.
+func refuseUnrecordedPolishFailureTx(ctx context.Context, tx *sql.Tx, task core.Task, class error) error {
+	failure, err := polishFailureTx(ctx, tx, task)
+	if err != nil {
+		return err
+	}
+	if failure == core.PolishFailureUnrecorded {
+		return store.PolishFailureUnrecordedRefusal(class)
+	}
+	return nil
 }
 
 // failedPolishOrdersTx reads the one order that decides
 // core.FailedPolishVerifyOrder: the newest of the commit's completed verify
-// orders and the task's submissions. A task with no cleared polish pass needs
-// no read.
+// orders and the task's submissions. It filters on no context, so an order whose
+// failure has no record is read with its mark and its empty context. A task with
+// no cleared polish pass needs no read.
 func failedPolishOrdersTx(ctx context.Context, tx *sql.Tx, task core.Task) ([]core.WorkOrder, error) {
 	if !task.PolishFallbackDelta || task.PolishHeadSHA == "" {
 		return nil, nil
@@ -98,16 +111,17 @@ func scannedOrdersTx(ctx context.Context, tx *sql.Tx, query string, args ...any)
 // passed verification, its failed polish pass is under review, or the seat
 // repeats the verdict it already gave on such a failure.
 func requireVerifyReviewTx(ctx context.Context, tx *sql.Tx, task core.Task, reviewOrderID string) error {
-	ready, err := verifyReviewReadyTx(ctx, tx, task)
+	failure, err := polishFailureTx(ctx, tx, task)
 	if err != nil {
 		return err
 	}
-	if !ready {
-		if ready, err = failedPolishReviewTx(ctx, tx, task); err != nil {
+	ready := failure == core.PolishFailureRecorded
+	if failure == core.NoPolishFailure {
+		if ready, err = verifyReviewReadyTx(ctx, tx, task); err != nil {
 			return err
 		}
 	}
-	if !ready {
+	if failure == core.NoPolishFailure && !ready {
 		seats, readErr := scannedOrdersTx(ctx, tx, `SELECT `+activityWorkOrderColumns+` FROM work_orders WHERE workspace_id=? AND task_id=? AND id=?`, documentWorkspace(ctx), task.ID, reviewOrderID)
 		if readErr != nil {
 			return readErr

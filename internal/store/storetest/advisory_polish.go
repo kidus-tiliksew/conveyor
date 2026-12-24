@@ -155,6 +155,9 @@ type polishRunOptions struct {
 	seats  int
 	setup  func(*core.Task)
 	legacy bool
+	// sameHead submits the approved commit again, so the polished commit has an
+	// earlier success of its own.
+	sameHead bool
 }
 
 func polishPolicy(seats int) config.PolicyContract {
@@ -183,6 +186,9 @@ func newPolishRun(t *testing.T, x Fixture, options polishRunOptions) *polishRun 
 		}
 	})
 	r := &polishRun{x: x, t: t, taskID: first.access.TaskID, approvedHead: first.revisions[0].SHA, polishedHead: strings.Repeat("b", 40), approved: first.contextID}
+	if options.sameHead {
+		r.polishedHead = r.approvedHead
+	}
 	r.recordSubmission(strings.Repeat("0", 40), r.approvedHead, store.ReviewScopeFull, strings.Repeat("0", 40))
 	jobs, orders := seatMembers(r.taskID, 1, options.seats)
 	for i := range orders {
@@ -257,6 +263,19 @@ func (r *polishRun) recordSubmission(base, head, scope, baseline string) {
 		"base_sha": base, "head_sha": head, "review_scope": scope, "review_baseline_sha": baseline})}))
 }
 
+// submit claims a new implement order and submits head from it.
+func (r *polishRun) submit(id, head, baseline string) {
+	r.t.Helper()
+	st, ctx, now := r.x.Backend, r.x.Context, time.Now().UTC()
+	_, err := CreateStageWorkOrder(ctx, st, core.Job{ID: id, TaskID: r.taskID, Stage: core.StageImplement, State: core.JobPending}, core.WorkOrder{ID: id, JobID: id, TaskID: r.taskID, Stage: core.StageImplement, State: core.WorkOrderQueued, QueueEnteredAt: now, QueueDeadline: now.Add(time.Hour), CreatedAt: now})
+	requireOK(r.t, err)
+	fix, err := ClaimWorkOrder(ctx, st, id, core.WorkOrderClaim{ClaimantID: core.TaskRunClaimantID("implementer"), SessionID: "fix-implementer", ClientToken: "fix-token", Lease: time.Hour, ExecutionTimeout: time.Hour})
+	requireOK(r.t, err)
+	r.recordSubmission(strings.Repeat("0", 40), head, store.ReviewScopeDelta, baseline)
+	fix.State, fix.HeadSHA = core.WorkOrderSubmitted, head
+	requireOK(r.t, UpdateWorkOrder(ctx, st, fix, core.WorkOrderCmdSubmitForReview))
+}
+
 func (r *polishRun) verifyOrder(id, head, scope, baseline string) core.WorkOrder {
 	now := time.Now().UTC()
 	return core.WorkOrder{ID: id, JobID: id, TaskID: r.taskID, Stage: core.StageVerify, State: core.WorkOrderQueued, HeadSHA: head, ReviewScope: scope, BaselineSHA: baseline,
@@ -309,6 +328,94 @@ func (r *polishRun) fail(feedback string) core.WorkOrder {
 		r.t.Fatalf("failed polish verification left task %+v, want it queued for the review of %s", task, r.polishedHead)
 	}
 	return r.order(r.verify.access.WorkOrderID)
+}
+
+// running starts the task's stage when it waits in the queue.
+func (r *polishRun) running() {
+	r.t.Helper()
+	if r.task().State == core.TaskQueued {
+		_, err := taskops.New(r.x.Backend).Perform(r.x.Context, r.taskID, taskops.Command{Kind: core.TaskDispatchStart})
+		requireOK(r.t, err)
+	}
+}
+
+func (r *polishRun) toReview() core.Task {
+	r.t.Helper()
+	r.running()
+	_, err := taskops.New(r.x.Backend).Perform(r.x.Context, r.taskID, taskops.Command{Kind: core.TaskStageAdvance, NextStage: core.StageReview, ProjectStages: true})
+	requireOK(r.t, err)
+	return r.task()
+}
+
+// failLate ends the polish pass before its verification fails. The marked verify
+// order then completes with neither a success nor a failed context, and the task
+// takes the ordinary route to implementation.
+func (r *polishRun) failLate() {
+	r.t.Helper()
+	bounces := len(r.events("pipeline.bounced"))
+	_, err := For(r.x.Backend).ClearAdvisoryPolishExemption(r.x.Context, r.taskID, r.order(r.verify.access.WorkOrderID).JobID, r.polishedHead, "head_superseded", "")
+	requireOK(r.t, err)
+	r.verify.apply(r.t, polishSeal(r.t, &r.verify, "feedback", polishFailureText))
+	r.requireImplement()
+	order := r.order(r.verify.access.WorkOrderID)
+	if !order.PolishFailureReviewEnabled || order.State != core.WorkOrderCompleted || order.FailedPolishContextID != "" || order.VerificationContextID != "" || len(r.events("pipeline.bounced")) != bounces+1 {
+		r.t.Fatalf("late failure order=%+v bounces=%d, want the mark, no context and one more bounce", order, len(r.events("pipeline.bounced")))
+	}
+}
+
+// loseRecord brings the task to review while the newest verification of its
+// polished commit is a marked failure without its record. The commit's earlier
+// success is what lets the task get there.
+func (r *polishRun) loseRecord() {
+	r.t.Helper()
+	r.failLate()
+	if task := r.toReview(); task.NextStage != core.StageReview {
+		r.t.Fatalf("task=%+v, want it at review", task)
+	}
+	orders, err := r.x.Backend.ListTaskWorkOrders(r.x.Context, r.taskID)
+	requireOK(r.t, err)
+	if _, failure := core.FailedPolishVerifyOrder(r.task(), orders); failure != core.PolishFailureUnrecorded || store.ReviewVerificationContextID(r.task(), orders) != r.approved {
+		r.t.Fatalf("failure=%d cited=%s, want a missing record beside the earlier success %s", failure, store.ReviewVerificationContextID(r.task(), orders), r.approved)
+	}
+}
+
+// loseRecordOfOpenRound fails the polished commit, opens its round, and then
+// verifies the same commit again with a failure that has no record.
+func (r *polishRun) loseRecordOfOpenRound(count int, prepare func([]core.WorkOrder)) []core.WorkOrder {
+	r.t.Helper()
+	r.fail(polishFailureText)
+	seats := r.openRound(2, count)
+	if prepare != nil {
+		prepare(seats)
+	}
+	r.running()
+	_, err := For(r.x.Backend).CompleteAdvisoryPolishSubmission(r.x.Context, r.taskID, r.taskID+"-implement-1", r.polishedHead, true)
+	requireOK(r.t, err)
+	r.running()
+	r.verify = r.claimVerify(r.verify, r.taskID+"-verify-again", r.polishedHead, store.ReviewScopeDelta, r.approvedHead, true)
+	r.loseRecord()
+	return seats
+}
+
+// requireRefused requires act to give the refusal that contains want and to
+// write nothing.
+func (r *polishRun) requireRefused(label string, class error, want string, act func() error) {
+	r.t.Helper()
+	before := r.record()
+	err := act()
+	if err == nil || (class != nil && !errors.Is(err, class)) || !strings.Contains(err.Error(), want) {
+		r.t.Fatalf("%s without the failure record: err=%v, want %q", label, err, want)
+	}
+	if after := r.record(); after != before {
+		r.t.Fatalf("%s without the failure record wrote state:\nbefore=%s\nafter=%s", label, before, after)
+	}
+}
+
+func (r *polishRun) setVerifyStage(on bool) error {
+	_, err := taskops.ExecuteSetupChange(r.x.Context, r.x.Backend, r.taskID, func(lease taskops.TaskLease) (store.SetupChangeResult, error) {
+		return r.x.Backend.ChangeTaskPolicyCommand(r.x.Context, lease, store.SetupChangeRequest{TaskID: r.taskID, RequestID: core.NewTaskID(), Reason: "change verification", Policy: &store.TaskPolicyChange{VerifyStage: &on}})
+	})
+	return err
 }
 
 func (r *polishRun) members(round, count int, head, scope, baseline string) ([]core.Job, []core.WorkOrder) {
@@ -397,7 +504,9 @@ func (r *polishRun) record() string {
 	requireOK(r.t, err)
 	seats, err := st.ListReviewRoundSeats(ctx, r.taskID)
 	requireOK(r.t, err)
-	return string(core.JSONPayload(map[string]any{"task": r.task(), "jobs": jobs, "orders": orders, "coverage": coverage, "interventions": interventions, "findings": findings, "seats": seats, "events": r.events()}))
+	ratings, err := st.ListTaskRiskRatings(ctx, r.taskID)
+	requireOK(r.t, err)
+	return string(core.JSONPayload(map[string]any{"task": r.task(), "ratings": ratings, "jobs": jobs, "orders": orders, "coverage": coverage, "interventions": interventions, "findings": findings, "seats": seats, "events": r.events()}))
 }
 
 type polishSettlement struct {
@@ -885,6 +994,160 @@ func runFailedPolish(t *testing.T, x Fixture) {
 		}
 	})
 
+	// A failure whose record is missing is not the absence of a failure. The
+	// commit's earlier success stands in for nothing: no seat opens, returns or
+	// answers, and no approval binds.
+	t.Run("Missing", func(t *testing.T) {
+		const unready = "review requires completed verification for the submitted head"
+		create := func(r *polishRun, round int) func() error {
+			return func() error {
+				jobs, orders := r.members(round, 1, r.polishedHead, store.ReviewScopeDelta, r.approvedHead)
+				return CreateReviewRound(ctx, st, r.taskID, jobs, orders)
+			}
+		}
+		accept := func(r *polishRun) func() error {
+			return func() error {
+				_, err := taskops.New(st).Perform(ctx, r.taskID, taskops.Command{Kind: core.TaskReviewAccept})
+				return err
+			}
+		}
+
+		// With its record, the failure comes before the earlier success.
+		recorded := newPolishRun(t, x, polishRunOptions{sameHead: true})
+		recorded.fail(polishFailureText)
+		recorded.requireBinding("seat beside an earlier success", recorded.openRound(2, 1)[0])
+
+		for _, verify := range []bool{true, false} {
+			r := newPolishRun(t, x, polishRunOptions{sameHead: true})
+			r.loseRecord()
+			if !verify {
+				requireOK(t, r.setVerifyStage(false))
+			}
+			r.running()
+			r.requireRefused(fmt.Sprintf("a new round with verification %t", verify), nil, unready, create(r, 2))
+			r.requireRefused(fmt.Sprintf("an approval with verification %t", verify), nil, "verification is required before approval or merge", accept(r))
+		}
+
+		// Seats that opened on the recorded failure meet the same answer.
+		open := newPolishRun(t, x, polishRunOptions{sameHead: true, seats: 2, setup: func(task *core.Task) { task.SetupContract.Risk = polishHoldPolicy() }})
+		var held core.WorkOrder
+		seats := open.loseRecordOfOpenRound(2, func(seats []core.WorkOrder) { held = open.claimSeat(seats[0].ID) })
+		open.requireRefused("a verdict", nil, unready, func() error { return open.decide(open.verdict(held, "approve", held.VerificationContextID)) })
+		open.requireRefused("a verdict on the earlier success", nil, unready, func() error { return open.decide(open.verdict(held, "approve", open.approved)) })
+		open.requireRefused("a claim", store.ErrReviewSeatVerifiedPins, unready, func() error {
+			_, err := open.tryClaimSeat(seats[1].ID, "late-reviewer", time.Hour, time.Hour)
+			return err
+		})
+		open.requireRefused("an added seat", store.ErrReviewRoundNotOpen, unready, func() error {
+			_, err := rs5Add(x, rs5Request(open.taskID, "missing-"+open.taskID, 1))
+			return err
+		})
+
+		raised := newPolishRun(t, x, polishRunOptions{sameHead: true, setup: func(task *core.Task) {
+			policy := polishHoldPolicy()
+			policy.Tiers.High.AgentReviews = 2
+			task.SetupContract.Risk = policy
+		}})
+		raised.loseRecordOfOpenRound(1, nil)
+		raised.requireRefused("a seat of a raised tier", store.ErrReviewRoundNotOpen, unready, func() error {
+			_, err := st.RaiseTaskRiskTier(rs5OperatorContext(x).Context, core.RiskRating{TaskID: raised.taskID, Tier: riskpolicy.TierHigh, Reason: "shared code", ActorID: "user:operator"}, store.RiskSeatSettings{WorkspaceReviewSeats: 1, QueueTimeout: time.Hour})
+			return err
+		})
+
+		// A lost claim and an elapsed seat cannot come back either.
+		lost := newPolishRun(t, x, polishRunOptions{sameHead: true})
+		stopped := lost.loseRecordOfOpenRound(1, func(seats []core.WorkOrder) {
+			_, err := ClaimWorkOrder(ctx, st, seats[0].ID, core.WorkOrderClaim{SessionID: "lost-reviewer", ClientToken: "lost-reviewer-token", Lease: time.Nanosecond, ExecutionTimeout: time.Hour})
+			requireOK(t, err)
+			_, err = taskops.New(st).TickOrderClock(ctx, time.Now().UTC())
+			requireOK(t, err)
+		})
+		lost.requireRefused("a recovered round", store.ErrReviewRetryConflict, unready, func() error {
+			_, err := RecoverInterruptedReviewRound(ctx, st, store.InterruptedReviewRecoveryRequest{TaskID: lost.taskID, RequestID: "recover-" + lost.taskID, Round: 2}, time.Hour)
+			return err
+		})
+		lost.requireRefused("a recovered seat", store.ErrReviewSeatVerifiedPins, "", func() error {
+			_, err := For(st).RecoverWorkOrder(rs5OperatorContext(x).Context, stopped[0].ID, "recover-seat-"+lost.taskID, time.Hour)
+			return err
+		})
+		elapsed := newPolishRun(t, x, polishRunOptions{sameHead: true})
+		elapsed.loseRecordOfOpenRound(1, func(seats []core.WorkOrder) {
+			_, err := elapsed.tryClaimSeat(seats[0].ID, "slow-reviewer", time.Hour, time.Nanosecond)
+			requireOK(t, err)
+			_, err = taskops.New(st).TickOrderClock(ctx, time.Now().UTC())
+			requireOK(t, err)
+		})
+		elapsed.requireRefused("a retried round", store.ErrReviewRetryConflict, unready, func() error {
+			jobs, orders := elapsed.members(3, 1, elapsed.polishedHead, store.ReviewScopeDelta, elapsed.approvedHead)
+			_, err := RetryReviewRound(ctx, st, store.ReviewRoundRetryRequest{TaskID: elapsed.taskID, RequestID: "retry-" + elapsed.taskID, PriorRound: 2, Reason: "seat timed out", PRHead: elapsed.polishedHead}, jobs, orders)
+			return err
+		})
+
+		// Turning verification on starts a new verify order. Turning it off
+		// before that one has a result would open seats on the missing record.
+		handed := newPolishRun(t, x, polishRunOptions{sameHead: true})
+		handed.loseRecordOfOpenRound(1, nil)
+		requireOK(t, handed.setVerifyStage(false))
+		requireOK(t, handed.setVerifyStage(true))
+		if task := handed.task(); task.NextStage != core.StageVerify {
+			t.Fatalf("task=%+v, want a new verification", task)
+		}
+		handed.requireRefused("a policy handoff", store.ErrSetupChangeConflict, unready, func() error { return handed.setVerifyStage(false) })
+	})
+
+	// What ends or never starts a missing record keeps its route.
+	t.Run("MissingControls", func(t *testing.T) {
+		approve := func(r *polishRun, round int, passed verificationFixture, head string) {
+			t.Helper()
+			passed.apply(t, polishSeal(t, &passed, "succeeded", ""))
+			jobs, orders := r.members(round, 1, head, store.ReviewScopeDelta, r.approvedHead)
+			requireOK(t, CreateReviewRound(ctx, st, r.taskID, jobs, orders))
+			seat := r.claimSeat(orders[0].ID)
+			if seat.VerificationContextID != passed.contextID || seat.FailedPolishContextID != "" {
+				t.Fatalf("seat=%+v, want the later success %s", seat, passed.contextID)
+			}
+			requireOK(t, r.decide(r.verdict(seat, "approve", passed.contextID)))
+			if task := r.task(); task.State != core.TaskApproved || task.ApprovedHeadSHA != head {
+				t.Fatalf("task=%+v, want %s approved", task, head)
+			}
+		}
+		// A later success of the same commit ends the failure. The move to
+		// review lands on verify until there is one.
+		later := newPolishRun(t, x, polishRunOptions{sameHead: true})
+		later.loseRecord()
+		if task := later.toReview(); task.NextStage != core.StageVerify {
+			t.Fatalf("task=%+v, want it back at verification", task)
+		}
+		approve(later, 2, later.claimVerify(later.verify, later.taskID+"-verify-later", later.polishedHead, store.ReviewScopeDelta, later.approvedHead, true), later.polishedHead)
+
+		// A marked order that failed after its polish pass ended bounces once,
+		// and the next submission is verified and reviewed as usual.
+		late := newPolishRun(t, x, polishRunOptions{})
+		late.failLate()
+		next := strings.Repeat("c", 40)
+		late.submit(late.taskID+"-implement-2", next, late.approvedHead)
+		if task := late.toReview(); task.NextStage != core.StageVerify {
+			t.Fatalf("task=%+v, want the new commit verified", task)
+		}
+		approve(late, 2, late.claimVerify(late.verify, late.taskID+"-verify-next", next, store.ReviewScopeDelta, late.approvedHead, true), next)
+		if got := len(late.events("pipeline.bounced")); got != 1 {
+			t.Fatalf("bounces=%d, want one", got)
+		}
+
+		// An order without the mark leaves the earlier success to decide.
+		legacy := newPolishRun(t, x, polishRunOptions{sameHead: true, legacy: true})
+		legacy.verify.apply(t, polishSeal(t, &legacy.verify, "feedback", polishFailureText))
+		legacy.requireImplement()
+		if task := legacy.toReview(); task.NextStage != core.StageReview {
+			t.Fatalf("task=%+v, want the old route", task)
+		}
+		jobs, orders := legacy.members(2, 1, legacy.polishedHead, store.ReviewScopeDelta, legacy.approvedHead)
+		requireOK(t, CreateReviewRound(ctx, st, legacy.taskID, jobs, orders))
+		if seat := legacy.order(orders[0].ID); seat.VerificationContextID != legacy.approved || seat.FailedPolishContextID != "" {
+			t.Fatalf("seat=%+v, want the earlier success %s as before", seat, legacy.approved)
+		}
+	})
+
 	t.Run("Pins", func(t *testing.T) {
 		r := newPolishRun(t, x, polishRunOptions{})
 		source := r.fail(polishFailureText)
@@ -931,8 +1194,8 @@ func runFailedPolish(t *testing.T, x Fixture) {
 		batch, err := st.(store.VerificationReviewBatchReader).ReadVerificationReviews(ctx, []store.VerificationReviewRef{{TaskID: r.taskID, OrderID: seat.ID}})
 		requireOK(t, err)
 		for name, state := range map[string]store.VerificationReviewState{"single": single, "batch": batch[seat.ID]} {
-			failed, ok := core.FailedPolishVerifyOrder(r.task(), state.VerifyOrders)
-			if !ok || failed.ID != r.verify.access.WorkOrderID || failed.FailedPolishContextID != r.verify.contextID {
+			failed, failure := core.FailedPolishVerifyOrder(r.task(), state.VerifyOrders)
+			if failure != core.PolishFailureRecorded || failed.ID != r.verify.access.WorkOrderID || failed.FailedPolishContextID != r.verify.contextID {
 				t.Fatalf("%s verification read names %+v, want the failed verify order", name, failed)
 			}
 		}
@@ -1070,15 +1333,7 @@ func runFailedPolish(t *testing.T, x Fixture) {
 		}
 		// A new commit goes through verification, and its approval binds.
 		next := strings.Repeat("c", 40)
-		now := time.Now().UTC()
-		job := core.Job{ID: r.taskID + "-implement-2", TaskID: r.taskID, Stage: core.StageImplement, State: core.JobPending}
-		_, err = CreateStageWorkOrder(ctx, st, job, core.WorkOrder{ID: job.ID, JobID: job.ID, TaskID: r.taskID, Stage: core.StageImplement, State: core.WorkOrderQueued, QueueEnteredAt: now, QueueDeadline: now.Add(time.Hour), CreatedAt: now})
-		requireOK(t, err)
-		fix, err := ClaimWorkOrder(ctx, st, job.ID, core.WorkOrderClaim{ClaimantID: core.TaskRunClaimantID("implementer"), SessionID: "fix-implementer", ClientToken: "fix-token", Lease: time.Hour, ExecutionTimeout: time.Hour})
-		requireOK(t, err)
-		r.recordSubmission(strings.Repeat("0", 40), next, store.ReviewScopeDelta, r.polishedHead)
-		fix.State, fix.HeadSHA = core.WorkOrderSubmitted, next
-		requireOK(t, UpdateWorkOrder(ctx, st, fix, core.WorkOrderCmdSubmitForReview))
+		r.submit(r.taskID+"-implement-2", next, r.polishedHead)
 		_, err = taskops.New(st).Perform(ctx, r.taskID, taskops.Command{Kind: core.TaskStageAdvance, NextStage: core.StageReview, ProjectStages: true})
 		requireOK(t, err)
 		if task := r.task(); task.NextStage != core.StageVerify {
@@ -1164,8 +1419,25 @@ type PolishTask struct {
 // verification result. setup adjusts the task before it is created.
 func NewPolishTask(t *testing.T, x Fixture, setup func(*core.Task)) *PolishTask {
 	t.Helper()
-	run := newPolishRun(t, x, polishRunOptions{setup: setup})
+	return polishTask(newPolishRun(t, x, polishRunOptions{setup: setup}))
+}
+
+// NewReverifiedPolishTask is NewPolishTask for a commit that passed an earlier
+// verification.
+func NewReverifiedPolishTask(t *testing.T, x Fixture, setup func(*core.Task)) *PolishTask {
+	t.Helper()
+	return polishTask(newPolishRun(t, x, polishRunOptions{setup: setup, sameHead: true}))
+}
+
+func polishTask(run *polishRun) *PolishTask {
 	return &PolishTask{TaskID: run.taskID, ApprovedHead: run.approvedHead, PolishedHead: run.polishedHead, run: run}
+}
+
+// LoseRecord leaves the task at review with a failed verification that has no
+// record. Only a task of NewReverifiedPolishTask can get there.
+func (p *PolishTask) LoseRecord() {
+	p.run.t.Helper()
+	p.run.loseRecord()
 }
 
 // Fail seals the failed verification of the polished commit and returns its

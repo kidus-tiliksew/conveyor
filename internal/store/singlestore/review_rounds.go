@@ -21,25 +21,26 @@ import (
 // reviewRoundBindingTx reads the sealed context a review round reviews, as
 // store.ReviewRoundBindingFor selects it: the failed context of a polished
 // commit first, and otherwise the completed verify order at the verify head
-// carrying a context, updated last. It is empty when no such order exists, and
-// with verify_stage off unless the commit has such a failure.
-func reviewRoundBindingTx(ctx context.Context, tx *sql.Tx, task core.Task) (store.ReviewRoundBinding, error) {
+// carrying a context, updated last. It is empty when no such order exists, with
+// verify_stage off unless the commit has such a failure, and when the record of
+// the failure is missing, which the second result tells.
+func reviewRoundBindingTx(ctx context.Context, tx *sql.Tx, task core.Task) (store.ReviewRoundBinding, core.PolishFailure, error) {
 	deciding, err := failedPolishOrdersTx(ctx, tx, task)
 	if err != nil {
-		return store.ReviewRoundBinding{}, err
+		return store.ReviewRoundBinding{}, core.NoPolishFailure, err
 	}
-	if failed, ok := core.FailedPolishVerifyOrder(task, deciding); ok {
-		return store.FailedPolishBinding(failed), nil
+	if binding, failure := store.ReviewRoundBindingFor(task, deciding); failure != core.NoPolishFailure {
+		return binding, failure, nil
 	}
 	if !task.SetupContract.VerifyStage {
-		return store.ReviewRoundBinding{}, nil
+		return store.ReviewRoundBinding{}, core.NoPolishFailure, nil
 	}
 	var binding store.ReviewRoundBinding
 	err = tx.QueryRowContext(ctx, `SELECT verification_context_id FROM work_orders WHERE workspace_id=? AND task_id=? AND stage='verify' AND state='completed' AND head_sha=? AND head_sha<>'' AND verification_context_id<>'' ORDER BY updated_at DESC, id DESC LIMIT 1`, documentWorkspace(ctx), task.ID, core.VerifyStageHead(task)).Scan(&binding.ContextID)
 	if errors.Is(err, sql.ErrNoRows) {
-		return store.ReviewRoundBinding{}, nil
+		return store.ReviewRoundBinding{}, core.NoPolishFailure, nil
 	}
-	return binding, err
+	return binding, core.NoPolishFailure, err
 }
 
 func (s *Store) CreateReviewRoundCommand(ctx context.Context, lease taskops.TaskLease, id string, seats store.ReviewRoundSeatResolution, jobs []core.Job, orders []core.WorkOrder) error {
@@ -59,11 +60,11 @@ func (s *Store) CreateReviewRoundCommand(ctx context.Context, lease taskops.Task
 		// successful seal sets verification_context_id, and only a failed
 		// polish pass opens a round without one.
 		// The read also names the sealed context every seat reviews.
-		binding, err := reviewRoundBindingTx(ctx, tx, task)
+		binding, failure, err := reviewRoundBindingTx(ctx, tx, task)
 		if err != nil {
 			return err
 		}
-		if task.SetupContract.VerifyStage && binding.ContextID == "" {
+		if failure == core.PolishFailureUnrecorded || (task.SetupContract.VerifyStage && binding.ContextID == "") {
 			return fmt.Errorf("review requires completed verification for the submitted head")
 		}
 		round := orders[0].ReviewRound
@@ -109,7 +110,18 @@ func (s *Store) CreateReviewRoundCommand(ctx context.Context, lease taskops.Task
 		return taskEvent(ctx, tx, core.Event{TaskID: id, Kind: "review.round_created", Payload: core.JSONPayload(store.ReviewRoundCreatedPayload(round, seats, orders))})
 	})
 }
+
+// insertReviewMemberTx inserts one seat of a round that opens, retries or grows.
+// A new or retried round has checked its binding before. An added seat meets
+// the check here, whether an operator or a raised tier adds it.
 func (s *Store) insertReviewMemberTx(ctx context.Context, tx *sql.Tx, j core.Job, o core.WorkOrder) error {
+	task, err := getTaskRow(ctx, tx, o.TaskID)
+	if err != nil {
+		return err
+	}
+	if err := refuseUnrecordedPolishFailureTx(ctx, tx, task, store.ErrReviewRoundNotOpen); err != nil {
+		return err
+	}
 	if err := insertJobRow(ctx, tx, j); err != nil {
 		return err
 	}
@@ -868,9 +880,12 @@ func (s *Store) RetryReviewRoundCommand(ctx context.Context, lease taskops.TaskL
 			return fmt.Errorf("%w: %w", store.ErrReviewRetryConflict, err)
 		}
 		// The retried round reviews the same sealed context (component-verification-service).
-		binding, err := reviewRoundBindingTx(ctx, tx, t)
+		binding, failure, err := reviewRoundBindingTx(ctx, tx, t)
 		if err != nil {
 			return err
+		}
+		if failure == core.PolishFailureUnrecorded {
+			return store.PolishFailureUnrecordedRefusal(store.ErrReviewRetryConflict)
 		}
 		for i, j := range jobs {
 			member := orders[i]
@@ -979,6 +994,9 @@ func (s *Store) RecoverInterruptedReviewRoundCommand(ctx context.Context, lease 
 			return fmt.Errorf("%w: task has no recoverable interrupted review seats or has a conflicting active attempt", store.ErrReviewRetryConflict)
 		}
 		if err = store.AutomaticInterruptedRecoveryRefusal(r, recovery); err != nil {
+			return err
+		}
+		if err = refuseUnrecordedPolishFailureTx(ctx, tx, t, store.ErrReviewRetryConflict); err != nil {
 			return err
 		}
 		result = store.InterruptedReviewRecoveryResult{RequestID: r.RequestID, TaskID: r.TaskID, ReviewRound: r.Round, RecoveredOrders: []core.WorkOrder{}, RetainedOrders: append([]core.WorkOrder{}, recovery.RetainedOrders...)}
