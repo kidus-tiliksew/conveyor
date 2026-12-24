@@ -1076,14 +1076,14 @@ const activityWorkOrderColumns = `id, task_id, job_id, stage, state, claimant_id
 session_id, attempt_id, client_token_hash, agent, model, worker_id, lease_expires_at,
 				review_round, review_seat, required_model, required_harness, required_effort, required_harness_config, execution_timeout, model_enforcement,
 				reason_code, review_kind, review_scope, baseline_sha, head_sha, verification_context_id,
+COALESCE(polish_failure_review_enabled, false), COALESCE(failed_polish_context_id, ''), COALESCE(failed_polish_feedback, ''),
 queue_entered_at, queue_deadline, queue_blocked_at, execution_started_at, execution_deadline,
 last_attempt_id, last_attempt_outcome, last_failure_category, last_failure_message, last_failure_detail, last_failure_exit_status, last_failure_at,
 automatic_retry_count, next_retry_at, retry_suppressed, retry_suppression_reason,
 COALESCE(automatic_recovery_count, 0), automatic_recovery_window_started_at, next_automatic_recovery_at, base_conflict_checked_at,
 redispatch_count, operator_direction, checkpoint, progress, cost_usd, tokens_in, tokens_out, cost_reported, cache_read_tokens, cache_write_tokens, resolved_model, usage_reported, self_reported,
 rate_limit, rate_limit_observed_at, created_at, updated_at, NULL::jsonb, NULL, NULL::jsonb, declared_review_seats,
-companion_id, owner_user_id, agent_handle,
-COALESCE(polish_failure_review_enabled, false), COALESCE(failed_polish_context_id, ''), COALESCE(failed_polish_feedback, '')`
+companion_id, owner_user_id, agent_handle`
 
 func nullableTimeValue(value time.Time) any {
 	if value.IsZero() {
