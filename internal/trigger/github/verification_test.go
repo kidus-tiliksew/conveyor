@@ -7,11 +7,14 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/testsupport/kitisolation"
 	"github.com/kidus-tiliksew/conveyor/internal/verification"
 )
 
@@ -134,6 +137,323 @@ kits:
 				}
 			}
 		})
+	}
+
+	// One broken kit stays invalid by itself. The kits before and after it
+	// keep the tree and the digest that they have in a clean manifest.
+	clean := newIsolationForge(t, private, kitisolation.Clean(kitisolation.Script)).discover(t)
+	if clean.State != "present" {
+		t.Fatalf("clean control: %s %+v", clean.State, isolationReceipt(clean))
+	}
+	checkIsolationSiblings(t, clean, clean)
+	for _, shape := range kitisolation.Shapes() {
+		t.Run(shape.Name, func(t *testing.T) {
+			got := newIsolationForge(t, private, shape.Commit(kitisolation.Script)).discover(t)
+			want := "malformed"
+			if shape.DigestOnly {
+				want = "present"
+			}
+			if got.State != want {
+				t.Fatalf("state %q want %s", got.State, want)
+			}
+			checkIsolationSiblings(t, got, clean)
+			receipt := isolationReceipt(got)
+			if len(receipt.Diagnostics) != 0 || len(receipt.Kits) != 3 || receipt.Kits[1].KitID != kitisolation.Broken || receipt.Kits[1].Eligibility != "invalid" || receipt.Kits[1].Digest != "" {
+				t.Fatalf("broken kit = %+v", receipt)
+			}
+			if !isolationCause(receipt.Kits[1].Reasons, shape.Field, shape.Cause) {
+				t.Fatalf("missing manifest entry cause %s %q: %+v", shape.Field, shape.Cause, receipt.Kits[1].Reasons)
+			}
+		})
+	}
+
+	t.Run("nested", func(t *testing.T) {
+		// The folder of the second kit holds the folder of the third.
+		inner := "kits/" + kitisolation.GoodB + "/inner"
+		for _, tc := range []struct {
+			name         string
+			extra        []kitisolation.File
+			outer, inner string
+		}{
+			{"clean", nil, "", ""},
+			{"link leaves the inner folder only", []kitisolation.File{{Path: inner + "/link", Mode: "120000", Body: "../check.sh"}}, "", `/inner/link": path escapes the kit folder`},
+			{"gitlink lies in both folders", []kitisolation.File{{Path: inner + "/vendor", Mode: "160000"}}, `/inner/vendor": gitlink`, `/inner/vendor": gitlink`},
+			{"link leaves both folders", []kitisolation.File{{Path: inner + "/link", Mode: "120000", Body: "../../outside.sh"}}, `/inner/link": path escapes the kit folder`, `/inner/link": path escapes the kit folder`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				extra := append([]kitisolation.File{{Path: inner + "/check.sh", Mode: "100755", Body: kitisolation.Script}}, tc.extra...)
+				manifest := kitisolation.Manifest(kitisolation.Kit(kitisolation.GoodA, "kits/"+kitisolation.GoodA), kitisolation.Kit(kitisolation.GoodB, "kits/"+kitisolation.GoodB), kitisolation.Kit(kitisolation.Broken, inner))
+				files := kitisolation.Files(manifest, kitisolation.Script, extra...)
+				got := newIsolationForge(t, private, files).discover(t)
+				receipt := isolationReceipt(got)
+				if len(receipt.Kits) != 3 || receipt.Kits[0].Eligibility != "eligible" || receipt.Kits[0].Digest != kitisolation.Digests[kitisolation.GoodA] {
+					t.Fatalf("separate kit = %+v", receipt)
+				}
+				for i, cause := range map[int]string{1: tc.outer, 2: tc.inner} {
+					kit := receipt.Kits[i]
+					if cause == "" {
+						// The outer digest covers every file of the inner folder.
+						tree := []verification.TreeEntry{}
+						for _, f := range files {
+							if rest, ok := strings.CutPrefix(f.Path, got.Manifest.Kits[i].Path+"/"); ok {
+								tree = append(tree, verification.TreeEntry{Mode: f.Mode, Path: rest, BlobOID: f.OID()})
+							}
+						}
+						want, err := verification.ContentDigest(got.Manifest.Kits[i], tree)
+						if err != nil || kit.Eligibility != "eligible" || kit.Digest != want {
+							t.Fatalf("kit %s digest differs from its whole folder: %+v, want %s %v", kit.KitID, kit, want, err)
+						}
+						continue
+					}
+					if kit.Eligibility != "invalid" || !isolationCause(kit.Reasons, fmt.Sprintf("manifest.kits[%d].path", i), cause) {
+						t.Fatalf("kit %s lacks cause %q: %+v", kit.KitID, cause, kit)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("bounds", func(t *testing.T) {
+		folder := "kits/" + kitisolation.Broken
+		chain := func(links int) []kitisolation.File {
+			files := []kitisolation.File{{Path: folder + "/check.sh", Mode: "100755", Body: kitisolation.Script}}
+			for i := range links {
+				target := fmt.Sprintf("n%02d", i+1)
+				if i == links-1 {
+					target = "check.sh"
+				}
+				files = append(files, kitisolation.File{Path: fmt.Sprintf("%s/n%02d", folder, i), Mode: "120000", Body: target})
+			}
+			return files
+		}
+		many := []kitisolation.File{{Path: folder + "/check.sh", Mode: "100755", Body: kitisolation.Script}}
+		for i := range 25 {
+			many = append(many, kitisolation.File{Path: fmt.Sprintf("%s/m%02d", folder, i), Mode: "160000"})
+		}
+		kit := kitisolation.Kit(kitisolation.Broken, folder)
+		// A declared write destination may be new, so its absence is no fault.
+		writes := strings.Replace(kit, "        required_assertions:", "        permissions: [{kind: filesystem_write, path: out/new.txt}]\n        required_assertions:", 1)
+		for _, tc := range []struct {
+			name  string
+			files []kitisolation.File
+			cause string
+			kit   string
+		}{
+			{"new write destination", chain(0), "", writes},
+			{"39 links", chain(39), "", kit},
+			{"40 links", chain(40), `"kits/broken/n00": symlink cycle`, kit},
+			{"4096 bytes", append(chain(0), kitisolation.File{Path: folder + "/link", Mode: "120000", Body: kitisolation.Target4096}), "", kit},
+			{"empty target", append(chain(0), kitisolation.File{Path: folder + "/link", Mode: "120000"}), "symlink has an empty target", kit},
+			{"many faults", many, "5 further unsafe entries omitted", kit},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				shape := kitisolation.Shape{Kit: tc.kit, Files: tc.files}
+				got := newIsolationForge(t, private, shape.Commit(kitisolation.Script)).discover(t)
+				checkIsolationSiblings(t, got, clean)
+				kit := isolationReceipt(got).Kits[1]
+				if tc.cause == "" {
+					if got.State != "present" || kit.Eligibility != "eligible" {
+						t.Fatalf("valid kit refused: %s %+v", got.State, kit)
+					}
+				} else if got.State != "malformed" || kit.Eligibility != "invalid" || !isolationCause(kit.Reasons, "manifest.kits[1].path", tc.cause) {
+					t.Fatalf("missing cause %q: %s %+v", tc.cause, got.State, kit)
+				}
+			})
+		}
+	})
+
+	// A failed symlink read is GitHub's answer, not a fault of a kit. It ends
+	// discovery for the repository, before or after a real fault.
+	readFailures := map[string]struct {
+		state string
+		reply func(w http.ResponseWriter, body string)
+	}{
+		"missing blob":     {"unavailable", func(w http.ResponseWriter, _ string) { w.WriteHeader(404) }},
+		"bad JSON":         {"unavailable", func(w http.ResponseWriter, _ string) { fmt.Fprint(w, "{") }},
+		"permission":       {"permission", func(w http.ResponseWriter, _ string) { w.WriteHeader(403) }},
+		"transport":        {"transport", func(w http.ResponseWriter, _ string) { w.WriteHeader(503) }},
+		"no size":          {"truncated", func(w http.ResponseWriter, _ string) { fmt.Fprint(w, `{"encoding":"base64","content":""}`) }},
+		"no content":       {"truncated", func(w http.ResponseWriter, _ string) { fmt.Fprint(w, `{"encoding":"base64","size":0}`) }},
+		"unknown encoding": {"truncated", func(w http.ResponseWriter, _ string) { fmt.Fprint(w, `{"encoding":"none","content":"","size":0}`) }},
+		"bad base64":       {"truncated", func(w http.ResponseWriter, _ string) { fmt.Fprint(w, `{"encoding":"base64","content":"!","size":1}`) }},
+		"cut content": {"truncated", func(w http.ResponseWriter, body string) {
+			json.NewEncoder(w).Encode(map[string]any{"encoding": "base64", "content": base64.StdEncoding.EncodeToString([]byte(body[:1])), "size": len(body)})
+		}},
+	}
+	broken := "kits/" + kitisolation.Broken
+	named := strings.Replace(kitisolation.Kit(kitisolation.Broken, broken), "./check.sh", "./link", 1)
+	unnamed := kitisolation.Kit(kitisolation.Broken, broken)
+	faulty := kitisolation.Kit("faulty", "kits/faulty")
+	badField := strings.Replace(faulty, "kind: script", "kind: robot", 1)
+	link := kitisolation.File{Path: broken + "/link", Mode: "120000", Body: "check.sh"}
+	readFiles := func(kits ...string) []kitisolation.File {
+		return kitisolation.Files(kitisolation.Manifest(kits...), kitisolation.Script, link,
+			kitisolation.File{Path: broken + "/check.sh", Mode: "100755", Body: kitisolation.Script},
+			kitisolation.File{Path: "kits/faulty/check.sh", Mode: "100755", Body: kitisolation.Script},
+			kitisolation.File{Path: "kits/faulty/vendor", Mode: "160000"})
+	}
+	t.Run("read", func(t *testing.T) {
+		for order, kits := range map[string][]string{
+			"unnamed link before a gitlink":  {unnamed, faulty},
+			"unnamed link after a gitlink":   {faulty, unnamed},
+			"named link before a bad field":  {named, badField},
+			"named link after a bad field":   {badField, named},
+			"unnamed link after a bad field": {badField, unnamed},
+		} {
+			t.Run(order, func(t *testing.T) {
+				// The same reader reaches the link and reports the real fault.
+				control := newIsolationForge(t, private, readFiles(kits...))
+				if got := control.discover(t); got.State != "malformed" || got.Manifest == nil || control.reads(link) != 1 {
+					t.Fatalf("control: %s after %d link reads", got.State, control.reads(link))
+				}
+				for name, failure := range readFailures {
+					t.Run(name, func(t *testing.T) {
+						forge := newIsolationForge(t, private, readFiles(kits...))
+						forge.fail[link.OID()] = func(w http.ResponseWriter) { failure.reply(w, link.Body) }
+						got := forge.discover(t)
+						if got.State != failure.state || got.Manifest != nil || got.Trees != nil {
+							t.Fatalf("a failed read became a kit fault: state %q want %q, manifest %+v", got.State, failure.state, got.Manifest)
+						}
+						if forge.reads(link) != 1 {
+							t.Fatalf("link read %d times", forge.reads(link))
+						}
+					})
+				}
+			})
+		}
+	})
+	t.Run("quota", func(t *testing.T) {
+		second := kitisolation.File{Path: broken + "/second", Mode: "120000", Body: "./check.sh"}
+		for name, kit := range map[string]string{
+			"named":   strings.Replace(named, "    exercises:", "    ui: {argv: [\"./second\"], port: 8080, assets: []}\n    exercises:", 1),
+			"unnamed": unnamed,
+		} {
+			t.Run(name, func(t *testing.T) {
+				files := append(readFiles(kit), second)
+				control := newIsolationForge(t, private, files)
+				if got := control.discover(t); got.State != "present" || control.reads(link) != 1 || control.reads(second) != 1 {
+					t.Fatalf("control: %s after %d and %d reads", got.State, control.reads(link), control.reads(second))
+				}
+				for state, reply := range map[string]func(http.ResponseWriter){
+					"rate_limited": func(w http.ResponseWriter) {
+						w.Header().Set("X-RateLimit-Remaining", "0")
+						w.WriteHeader(403)
+					},
+					"transport": func(w http.ResponseWriter) { w.WriteHeader(503) },
+				} {
+					forge := newIsolationForge(t, private, files)
+					// The first failure names the state, and no request follows it.
+					forge.fail[link.OID()] = reply
+					forge.fail[second.OID()] = reply
+					got := forge.discover(t)
+					if got.State != state || got.Manifest != nil {
+						t.Fatalf("state %q want %q", got.State, state)
+					}
+					if n := forge.reads(link) + forge.reads(second); n != 1 {
+						t.Fatalf("%s: %d blobs requested after a failed read, want 1", state, n)
+					}
+				}
+			})
+		}
+	})
+}
+
+// isolationForge serves one commit of a repository and counts its blob reads.
+type isolationForge struct {
+	private string
+	files   []kitisolation.File
+	fail    map[string]func(http.ResponseWriter)
+	mu      sync.Mutex
+	blobs   map[string]int
+}
+
+func newIsolationForge(t *testing.T, private string, files []kitisolation.File) *isolationForge {
+	t.Helper()
+	return &isolationForge{private: private, files: files, fail: map[string]func(http.ResponseWriter){}, blobs: map[string]int{}}
+}
+
+func (f *isolationForge) reads(file kitisolation.File) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.blobs[file.OID()]
+}
+
+func (f *isolationForge) discover(t *testing.T) VerificationDiscovery {
+	t.Helper()
+	sha, treeSHA := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/app/installations/12":
+			fmt.Fprint(w, `{"id":12,"app_id":41,"account":{"login":"org"},"suspended_at":null}`)
+		case "/app/installations/12/access_tokens":
+			json.NewEncoder(w).Encode(map[string]any{"token": "fixture-secret", "expires_at": time.Now().Add(time.Hour)})
+		case "/installation/repositories":
+			fmt.Fprint(w, `{"repositories":[{"full_name":"org/repo"}]}`)
+		case "/repos/org/repo/git/commits/" + sha:
+			json.NewEncoder(w).Encode(map[string]any{"sha": sha, "tree": map[string]string{"sha": treeSHA}})
+		case "/repos/org/repo/git/trees/" + treeSHA:
+			json.NewEncoder(w).Encode(map[string]any{"sha": treeSHA, "truncated": false, "tree": kitisolation.Listing(f.files)})
+		default:
+			oid, _ := strings.CutPrefix(r.URL.Path, "/repos/org/repo/git/blobs/")
+			f.mu.Lock()
+			f.blobs[oid]++
+			f.mu.Unlock()
+			if reply := f.fail[oid]; reply != nil {
+				reply(w)
+				return
+			}
+			for _, file := range f.files {
+				if file.Mode != "160000" && file.OID() == oid {
+					json.NewEncoder(w).Encode(map[string]any{"encoding": "base64", "content": base64.StdEncoding.EncodeToString([]byte(file.Body)), "size": len(file.Body)})
+					return
+				}
+			}
+			t.Errorf("unexpected path %s", r.URL.Path)
+			w.WriteHeader(404)
+		}
+	}))
+	defer server.Close()
+	app := verificationAppFixture{core.WorkspaceGitHubAppCredential{PrivateKey: f.private}}
+	app.credential.AppID = 41
+	app.credential.InstallationID = 12
+	app.credential.WorkspaceID = "demo"
+	app.credential.Connected = true
+	return NewAppClient(server.Client(), server.URL).DiscoverVerification(t.Context(), app, "demo", "org/repo", sha)
+}
+
+func isolationReceipt(d VerificationDiscovery) verification.SelectionReceipt {
+	return verification.Evaluate(d.Manifest, verification.SelectionContext{Stage: "verify", Pins: []verification.Pin{{Kind: "requirement", DocumentID: kitisolation.Requirement, Version: 1}}, ManifestRevision: d.Revision}, d.Trees)
+}
+
+func isolationCause(reasons []verification.SelectionReason, field, cause string) bool {
+	return slices.ContainsFunc(reasons, func(r verification.SelectionReason) bool {
+		return r.Code == "invalid_entry" && r.Path == field && strings.Contains(r.Message, cause)
+	})
+}
+
+// checkIsolationSiblings requires both valid kits to be eligible with their
+// pinned digests and the trees of the clean manifest.
+func checkIsolationSiblings(t *testing.T, got, clean VerificationDiscovery) {
+	t.Helper()
+	if got.Manifest == nil {
+		t.Fatalf("no manifest in state %q", got.State)
+	}
+	sorted := func(entries []verification.TreeEntry) []verification.TreeEntry {
+		entries = slices.Clone(entries)
+		slices.SortFunc(entries, func(a, b verification.TreeEntry) int { return strings.Compare(a.Path, b.Path) })
+		return entries
+	}
+	kits := map[string]verification.KitReceipt{}
+	for _, kit := range isolationReceipt(got).Kits {
+		kits[kit.KitID] = kit
+	}
+	for id, digest := range kitisolation.Digests {
+		if kit := kits[id]; kit.Eligibility != "eligible" || kit.Digest != digest {
+			t.Fatalf("valid kit %s = %+v, want digest %s", id, kit, digest)
+		}
+		if tree := sorted(got.Trees[id]); len(tree) == 0 || !slices.Equal(tree, sorted(clean.Trees[id])) {
+			t.Fatalf("tree of %s = %+v, want %+v", id, tree, clean.Trees[id])
+		}
 	}
 }
 

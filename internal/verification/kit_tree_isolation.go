@@ -3,6 +3,7 @@ package verification
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"path"
 	"sort"
 	"strings"
@@ -131,6 +132,10 @@ func (t *IsolatedTree) CheckPath(boundary, relative string) error {
 			at = next
 		case !inTreeFolder(boundary, next) && !inTreeFolder(next, boundary):
 			return escape
+		case links == 0:
+			// Only this error says that the path itself is new, which a
+			// declared write destination may be. A link to nothing may not.
+			return &fs.PathError{Op: "find in the commit", Path: next, Err: fs.ErrNotExist}
 		default:
 			return fmt.Errorf("%q is missing from the commit", next)
 		}
