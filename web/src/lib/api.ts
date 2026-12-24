@@ -52,6 +52,7 @@ import type {
   TaskState,
   VersionedWorkspaceConfig,
   WorkOrder,
+  WorkspaceArchivePreview,
   WorkspaceConfigDocument,
   WorkspaceConfigReceipt,
   WorkspaceInfo,
@@ -79,13 +80,26 @@ export class JSONReadError extends Error {
   }
 }
 
-async function getJSON<T>(url: string, signal?: AbortSignal): Promise<T> {
-  const response = await fetch(url, { signal })
+// A 404 that names the workspace itself: it is gone, or the caller lost it. A
+// missing record inside a workspace answers 404 with another code.
+export function isWorkspaceNotFound(error: unknown) {
+  return error instanceof JSONReadError && error.status === 404 && error.code === 'workspace_not_found'
+}
+
+function refusalCode(response: Response, body: string) {
+  const sent: unknown = response.headers.get('X-Conveyor-Error-Code')?.trim() || membershipErrorCode(body)
+  return typeof sent === 'string' ? sent.trim() : ''
+}
+
+async function getJSON<T>(url: string, signal?: AbortSignal, init?: RequestInit): Promise<T> {
+  const response = await fetch(url, { ...init, signal })
   if (!response.ok) {
     const body = await response.text()
-    const sent: unknown = response.headers.get('X-Conveyor-Error-Code')?.trim() || membershipErrorCode(body)
-    const code = typeof sent === 'string' ? sent.trim() : ''
-    throw new JSONReadError(apiErrorMessage(body, response.statusText), response.status, code || undefined)
+    throw new JSONReadError(
+      apiErrorMessage(body, response.statusText),
+      response.status,
+      refusalCode(response, body) || undefined,
+    )
   }
   return response.json() as Promise<T>
 }
@@ -880,6 +894,85 @@ export async function createWorkspace(input: CreateWorkspaceInput) {
     throw new Error(apiErrorMessage(body, response.statusText))
   }
   return response.json() as Promise<WorkspaceRecord>
+}
+
+// The browser follows a redirect by itself, and a followed 307 or 308 repeats
+// the request at the new address. That address can name another workspace, so
+// the two archive requests refuse every redirect before it is followed.
+const archiveRequestInit: RequestInit = { redirect: 'error' }
+
+function workspaceArchiveURL(workspace: string, action: 'archive-preview' | 'archive') {
+  return `/v1/workspaces/${encodeURIComponent(workspace)}/${action}`
+}
+
+function isCount(value: unknown): value is number {
+  return Number.isSafeInteger(value) && (value as number) >= 0
+}
+
+/**
+ * Reads how much work an archive would stop. An answer without both counts is
+ * a failed read, so a missing count never shows as zero.
+ */
+export async function fetchWorkspaceArchivePreview(
+  workspace: string,
+  signal?: AbortSignal,
+): Promise<WorkspaceArchivePreview> {
+  const body = await getJSON<{ unfinished_tasks?: unknown; live_claims?: unknown } | null>(
+    workspaceArchiveURL(workspace, 'archive-preview'),
+    signal,
+    archiveRequestInit,
+  )
+  const unfinished = body?.unfinished_tasks
+  const claims = body?.live_claims
+  if (!isCount(unfinished) || !isCount(claims)) throw new Error('The archive preview is not readable.')
+  return { unfinished_tasks: unfinished, live_claims: claims }
+}
+
+/**
+ * The answer to an archive request. `refused` carries the server's status and
+ * code. `unconfirmed` means that no usable answer came back, so the workspace
+ * can be archived or not.
+ */
+export type WorkspaceArchiveResult =
+  | { kind: 'archived' }
+  | { kind: 'refused'; status: number; code: string }
+  | { kind: 'unconfirmed' }
+
+const utcTime = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/
+
+function isArchiveReceipt(body: unknown, workspace: string) {
+  if (!body || typeof body !== 'object') return false
+  const receipt = body as { id?: unknown; archived?: unknown; archived_at?: unknown; archived_by?: unknown }
+  return (
+    receipt.id === workspace &&
+    receipt.archived === true &&
+    typeof receipt.archived_at === 'string' &&
+    utcTime.test(receipt.archived_at) &&
+    !Number.isNaN(Date.parse(receipt.archived_at)) &&
+    typeof receipt.archived_by === 'string' &&
+    receipt.archived_by.trim() !== ''
+  )
+}
+
+/**
+ * Archives one workspace. The request is sent once and never repeated. The
+ * server compares `name` with the stored name and decides.
+ */
+export async function archiveWorkspace(workspace: string, name: string): Promise<WorkspaceArchiveResult> {
+  try {
+    const response = await fetch(workspaceArchiveURL(workspace, 'archive'), {
+      ...archiveRequestInit,
+      method: 'POST',
+      headers: mutationHeaders(),
+      body: JSON.stringify({ name }),
+    })
+    const text = await response.text()
+    if (response.status >= 400) return { kind: 'refused', status: response.status, code: refusalCode(response, text) }
+    const confirmed = response.status === 200 && isArchiveReceipt(JSON.parse(text), workspace)
+    return { kind: confirmed ? 'archived' : 'unconfirmed' }
+  } catch {
+    return { kind: 'unconfirmed' }
+  }
 }
 
 // Membership routes carry the workspace in the path. resolveWorkspaceContext
