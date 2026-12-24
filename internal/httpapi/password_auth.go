@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -85,15 +84,11 @@ func passwordAccountLimitKey(email string) string {
 	return "account:" + hex.EncodeToString(hash[:])
 }
 
-func passwordSourceLimitKey(r *http.Request) string {
-	// RemoteAddr is supplied by the HTTP server. Client-controlled forwarding
-	// headers are intentionally ignored until the deployment has an explicit
-	// trusted-proxy contract.
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		host = r.RemoteAddr
-	}
-	return "source:" + host
+// passwordSourceLimitKey uses the registration limiter's source address, so
+// people behind one trusted proxy do not spend each other's attempts and a
+// direct client cannot name its own source.
+func (s *Server) passwordSourceLimitKey(r *http.Request) string {
+	return "source:" + s.oauthSourceAddress(r)
 }
 
 func (s *Server) passwordAttempts() *passwordAttemptLimiter {
@@ -120,7 +115,7 @@ func (s *Server) signInWithPassword(w http.ResponseWriter, r *http.Request) {
 		writeValidationError(w, "credentials", errors.New("email and password are required"))
 		return
 	}
-	if !s.passwordAttempts().allow(passwordAccountLimitKey(request.Email), passwordSourceLimitKey(r)) {
+	if !s.passwordAttempts().allow(passwordAccountLimitKey(request.Email), s.passwordSourceLimitKey(r)) {
 		http.Error(w, passwordSignInRefusal, http.StatusTooManyRequests)
 		return
 	}
