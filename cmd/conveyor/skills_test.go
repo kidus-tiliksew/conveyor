@@ -1360,6 +1360,14 @@ func TestShortTaskDescriptionGuidance(t *testing.T) {
 	} {
 		for _, copied := range guidanceCopies(t, source) {
 			for _, rule := range rules {
+				// No check reads a bundle, so the prompt that writes bundles
+				// must not promise its author a warning.
+				if rule.fragment == advice && source == "pack/roles/planning.md" {
+					if strings.Contains(copied.text, advice) || strings.Contains(copied.text, "Conveyor warns when a description") {
+						t.Errorf("%s promises a size warning for a bundle", copied.label)
+					}
+					continue
+				}
 				if !strings.Contains(copied.text, rule.fragment) {
 					t.Errorf("%s does not state the rule %q: missing %q", copied.label, rule.name, rule.fragment)
 				}

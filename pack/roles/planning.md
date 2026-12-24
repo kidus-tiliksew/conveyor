@@ -54,8 +54,6 @@ Write each task `body` in a bundle for people, not for agents:
   detail later.
 - Describe a result that a person can observe. That is enough to judge when a
   task without a plan is done.
-- Conveyor warns when a description passes a limit or holds implementation
-  detail. A warning refuses no task.
 
 A complete three-task bundle looks like:
 
