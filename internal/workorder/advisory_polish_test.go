@@ -38,7 +38,7 @@ type polishFixture struct {
 	session     int
 }
 
-func newPolishFixture(t *testing.T, contract config.PolicyContract) *polishFixture {
+func newPolishFixture(t *testing.T, contract config.PolicyContract, adjust ...func(*core.Task)) *polishFixture {
 	t.Helper()
 	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
 	memory := store.NewVolatileBackend()
@@ -68,6 +68,9 @@ func newPolishFixture(t *testing.T, contract config.PolicyContract) *polishFixtu
 		ReviewedHeadSHA: head,
 		CreatedAt:       time.Now().UTC(),
 		SetupContract:   contract,
+	}
+	for _, change := range adjust {
+		change(&f.task)
 	}
 	if err := memory.CreateTask(ctx, f.task); err != nil {
 		t.Fatal(err)
@@ -505,176 +508,362 @@ func TestAdvisoryPolishFallbackToDelta(t *testing.T) {
 	}
 }
 
-func TestAdvisoryPolishWithVerifyStage(t *testing.T) {
-	runVerifyCase := func(t *testing.T, outcome string) {
-		t.Helper()
-		contract := config.PolicyContract{
-			VerifyStage: true, MaxBounces: 2, Review: config.ReviewPanel{Seats: make([]config.ReviewSeat, 1)},
-			StageTimeouts:            config.PolicyStageTimeouts{Review: "1h", Implement: "1h", Verify: "1h"},
-			AdvisoryPolishSkipReview: true, AdvisoryPolishMaxLines: 50,
-		}
-		f := newPolishFixture(t, contract)
-		if outcome == "feedback" {
-			if _, err := f.memory.CreateSpecVersion(f.ctx, core.SpecVersion{
-				TaskID: f.task.ID, Version: 1, Content: "# Plan\n## Scope\nPolish.\n",
-			}); err != nil {
-				t.Fatal(err)
-			}
-			if err := f.memory.ApproveSpecVersion(f.ctx, f.task.ID, 1); err != nil {
-				t.Fatal(err)
-			}
-		}
-		// Seed completed verification for the initial head when VerifyStage is on.
-		if _, err := taskops.New(f.st).Perform(f.ctx, f.task.ID, taskops.Command{Kind: core.TaskStageAdvance, NextStage: core.StageVerify, ProjectStages: true}); err != nil {
-			t.Fatal(err)
-		}
-		if err := f.memory.CreateJob(f.ctx, core.Job{ID: "verify-init", TaskID: f.task.ID, Stage: core.StageVerify, State: core.JobPending}); err != nil {
-			t.Fatal(err)
-		}
-		if err := storetest.For(f.st).CreateWorkOrder(f.ctx, core.WorkOrder{
-			ID: "verify-init", TaskID: f.task.ID, JobID: "verify-init", Stage: core.StageVerify,
-			BaselineSHA: f.base, HeadSHA: f.head, VerificationContextID: "vc-init",
-		}); err != nil {
-			t.Fatal(err)
-		}
-		vInitClaimed, err := storetest.For(f.st).ClaimWorkOrder(f.ctx, "verify-init", core.WorkOrderClaim{
-			ClaimantID: core.TaskRunClaimantID("verifier"), SessionID: "v-init-sess",
-			ClientToken: "v-init-tok", OwnerUserID: "usr-v", Agent: "codex", Model: "verifier", Lease: time.Minute,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		vInitCtx := store.WithActor(f.ctx, core.Actor{ID: "user:verifier", Role: core.ActorUser})
-		vInitAccess := store.VerificationAccess{TaskID: f.task.ID, WorkOrderID: vInitClaimed.ID, WorkOrderAttemptID: vInitClaimed.AttemptID, ClientToken: "v-init-tok", Claim: core.WorkOrderClaimIdentity{ClaimantID: vInitClaimed.ClaimantID, SessionID: vInitClaimed.SessionID}}
-		vsInit := f.st.(store.VerificationStore)
-		initReceipt, err := vsInit.ApplyVerification(vInitCtx, store.VerificationCommand{
-			Kind: store.VerificationCreateContext, Key: "vc-init-key", Access: vInitAccess,
-			Context: &store.VerificationContext{
-				BaselineSHA:   f.base,
-				Revisions:     []core.VerificationRevision{{Repository: "app", RemoteIdentity: "https://github.com/acme/app", SHA: f.head}},
-				GoverningPins: []core.VerificationPin{},
-				Discovery:     []json.RawMessage{core.JSONPayload(map[string]any{"repository": "app", "revision": f.head, "state": "no_manifest"})},
-			},
-			Selection: &store.VerificationSelection{
-				Receipt:  verification.SelectionReceipt{SchemaVersion: 1, Stage: "verify", ContextPins: []verification.Pin{}, Kits: []verification.KitReceipt{}},
-				Subjects: []store.VerificationSubjectContract{},
-			},
-		})
-		if err != nil {
-			t.Fatalf("create init context: %v", err)
-		}
-		initCoverage := store.VerificationCoverage{ObligationIDs: []string{}, Justification: "No applicable checks", Sources: []store.VerificationCoverageSource{}}
-		if outcome == "feedback" {
-			initCoverage.Sources = []store.VerificationCoverageSource{{
-				Source:      store.VerificationCoverageReference{DocumentID: "approved_plan", Version: 1, SectionID: "Scope"},
-				Disposition: "not_applicable", Explanation: "No executable checks apply to this fixture",
-				Subjects: []core.VerificationSubject{},
-			}}
-		}
-		if _, err := vsInit.ApplyVerification(vInitCtx, store.VerificationCommand{
-			Kind: store.VerificationSeal, Access: vInitAccess, ContextID: initReceipt.ID,
-			Submission: &store.VerificationSubmission{
-				Outcome: "succeeded", Feedback: "verify init ok",
-				Coverage: initCoverage,
-			},
-		}); err != nil {
-			t.Fatalf("seal init context: %v", err)
-		}
-		// Update VerificationAssessment ContextIDs to initReceipt.ID in settleRound1ApproveWithAdvisory.
-		_ = initReceipt
-		finding := f.settleRound1ApproveWithAdvisory(t, "internal/foo.go:10")
-		claimed := f.dispatchAndClaimPolishOrder(t)
+// verifyPolishContract is the frozen policy of the verified polish cases.
+func verifyPolishContract() config.PolicyContract {
+	return config.PolicyContract{
+		VerifyStage: true, MaxBounces: 2, Review: config.ReviewPanel{Seats: make([]config.ReviewSeat, 1)},
+		StageTimeouts:            config.PolicyStageTimeouts{Review: "1h", Implement: "1h", Verify: "1h"},
+		LaterRoundReview:         config.LaterRoundReviewDelta,
+		AdvisoryPolishSkipReview: true, AdvisoryPolishMaxLines: 50,
+	}
+}
 
-		polishedHead := strings.Repeat("e", 40)
-		f.head = polishedHead
-		f.diffText = "diff --git a/internal/foo.go b/internal/foo.go\n--- a/internal/foo.go\n+++ b/internal/foo.go\n@@ -10,1 +10,1 @@\n-old\n+new\n"
-		res, err := f.service.SubmitForReviewWithOptions(f.ctx, claimed.ID, claimed.SessionID, polishedHead, SubmissionOptions{
-			FindingDispositions: []core.FindingDisposition{{
-				FindingID: finding.FindingID,
-				Status:    core.FindingDispositionFixed,
-				CommitSHA: polishedHead,
-				Evidence:  "fixed",
-			}},
-		})
-		if err != nil {
-			t.Fatalf("submit failed: %v", err)
-		}
-		if pending, _ := res["advisory_polish_fast_close_pending_verify"].(bool); !pending {
-			t.Fatalf("expected pending verify, got %+v", res)
-		}
-		if err := f.dispatcher.DispatchNow(f.ctx, f.task.ID); err != nil {
-			t.Fatal(err)
-		}
-		orders, _ := f.memory.ListWorkOrdersForTasks(f.ctx, []string{f.task.ID})
-		var verifyOrder core.WorkOrder
-		for _, o := range orders {
-			if o.Stage == core.StageVerify && o.State == core.WorkOrderQueued {
-				verifyOrder = o
-			}
-		}
-		if verifyOrder.ID == "" || verifyOrder.HeadSHA != polishedHead {
-			t.Fatalf("expected queued verify order for %s, got %+v", polishedHead, orders)
-		}
-		vClaimed, err := storetest.For(f.st).ClaimWorkOrder(f.ctx, verifyOrder.ID, core.WorkOrderClaim{
-			ClaimantID: core.TaskRunClaimantID("verifier"), SessionID: "v-sess-1",
-			ClientToken: "v-tok", OwnerUserID: "usr-v", Agent: "codex", Model: "verifier", Lease: time.Minute,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		vCtx := store.WithActor(f.ctx, core.Actor{ID: "user:verifier", Role: core.ActorUser})
-		access := store.VerificationAccess{TaskID: f.task.ID, WorkOrderID: vClaimed.ID, WorkOrderAttemptID: vClaimed.AttemptID, ClientToken: "v-tok", Claim: core.WorkOrderClaimIdentity{ClaimantID: vClaimed.ClaimantID, SessionID: vClaimed.SessionID}}
-		vs := f.st.(store.VerificationStore)
-		receipt, err := vs.ApplyVerification(vCtx, store.VerificationCommand{
-			Kind: store.VerificationCreateContext, Key: "vc-key-1", Access: access,
-			Context: &store.VerificationContext{
-				ReviewScope: verifyOrder.ReviewScope, BaselineSHA: verifyOrder.BaselineSHA,
-				Revisions:     []core.VerificationRevision{{Repository: "app", RemoteIdentity: "https://github.com/acme/app", SHA: polishedHead}},
-				GoverningPins: []core.VerificationPin{},
-				Discovery:     []json.RawMessage{core.JSONPayload(map[string]any{"repository": "app", "revision": polishedHead, "state": "no_manifest"})},
-			},
-			Selection: &store.VerificationSelection{
-				Receipt:  verification.SelectionReceipt{SchemaVersion: 1, Stage: "verify", ContextPins: []verification.Pin{}, Kits: []verification.KitReceipt{}},
-				Subjects: []store.VerificationSubjectContract{},
-			},
-		})
-		if err != nil {
-			t.Fatalf("create polish context: %v", err)
-		}
-		submission := store.VerificationSubmission{
-			Outcome: outcome, Feedback: "verify " + outcome,
-			Coverage: store.VerificationCoverage{ObligationIDs: []string{}, Justification: "No applicable checks", Sources: []store.VerificationCoverageSource{}},
-		}
-		if outcome == "feedback" {
-			source := store.VerificationCoverageReference{DocumentID: "approved_plan", Version: 1, SectionID: "Scope"}
-			submission.Coverage.Sources = []store.VerificationCoverageSource{{
-				Source: source, Disposition: "not_applicable", Explanation: "polish check failed",
-				Subjects: []core.VerificationSubject{},
-			}}
-			submission.Findings = []store.VerificationFinding{{
-				Statement: "polish regression", Source: source,
-			}}
-		}
-		if _, err := vs.ApplyVerification(vCtx, store.VerificationCommand{
-			Kind: store.VerificationSeal, Access: access, ContextID: receipt.ID,
-			Submission: &submission,
-		}); err != nil {
-			t.Fatalf("seal polish context: %v", err)
-		}
-		after, _ := f.memory.GetTask(f.ctx, f.task.ID)
-		if outcome == "succeeded" {
-			if after.State != core.TaskApproved || after.ApprovedHeadSHA != polishedHead || after.PolishFastCloseActive {
-				t.Fatalf("expected fast-closed TaskApproved at %s, got %+v", polishedHead, after)
-			}
-		} else {
-			if !after.PolishFallbackDelta || after.PolishFastCloseActive || after.NextStage != core.StageImplement {
-				t.Fatalf("expected PolishFallbackDelta and bounce to implement, got %+v", after)
-			}
+// sealVerifyOrder claims a verify order, opens its context for the order's
+// commit and seals the outcome. It returns the context ID.
+func (f *polishFixture) sealVerifyOrder(t *testing.T, id, outcome string) string {
+	t.Helper()
+	claimed, err := storetest.For(f.st).ClaimWorkOrder(f.ctx, id, core.WorkOrderClaim{
+		ClaimantID: core.TaskRunClaimantID("verifier"), SessionID: "session-" + id,
+		ClientToken: "token-" + id, OwnerUserID: "usr-v", Agent: "codex", Model: "verifier", Lease: time.Minute,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := store.WithActor(f.ctx, core.Actor{ID: "user:verifier", Role: core.ActorUser})
+	access := store.VerificationAccess{TaskID: f.task.ID, WorkOrderID: claimed.ID, WorkOrderAttemptID: claimed.AttemptID, ClientToken: "token-" + id, Claim: core.WorkOrderClaimIdentity{ClaimantID: claimed.ClaimantID, SessionID: claimed.SessionID}}
+	records := f.st.(store.VerificationStore)
+	receipt, err := records.ApplyVerification(ctx, store.VerificationCommand{
+		Kind: store.VerificationCreateContext, Key: "context-" + id, Access: access,
+		Context: &store.VerificationContext{
+			ReviewScope: claimed.ReviewScope, BaselineSHA: claimed.BaselineSHA,
+			Revisions:     []core.VerificationRevision{{Repository: "app", RemoteIdentity: "https://github.com/acme/app", SHA: claimed.HeadSHA}},
+			GoverningPins: []core.VerificationPin{},
+			Discovery:     []json.RawMessage{core.JSONPayload(map[string]any{"repository": "app", "revision": claimed.HeadSHA, "state": "no_manifest"})},
+		},
+		Selection: &store.VerificationSelection{
+			Receipt:  verification.SelectionReceipt{SchemaVersion: 1, Stage: "verify", ContextPins: []verification.Pin{}, Kits: []verification.KitReceipt{}},
+			Subjects: []store.VerificationSubjectContract{},
+		},
+	})
+	if err != nil {
+		t.Fatalf("create context of %s: %v", id, err)
+	}
+	source := store.VerificationCoverageReference{DocumentID: "approved_plan", Version: 1, SectionID: "Scope"}
+	submission := store.VerificationSubmission{
+		Outcome: outcome, Feedback: "verify " + outcome,
+		Coverage: store.VerificationCoverage{ObligationIDs: []string{}, Justification: "No applicable checks", Sources: []store.VerificationCoverageSource{{
+			Source: source, Disposition: "not_applicable", Explanation: "No executable checks apply to this fixture", Subjects: []core.VerificationSubject{},
+		}}},
+	}
+	if outcome == "feedback" {
+		submission.Findings = []store.VerificationFinding{{Statement: "polish regression", Source: source}}
+	}
+	if _, err = records.ApplyVerification(ctx, store.VerificationCommand{Kind: store.VerificationSeal, Access: access, ContextID: receipt.ID, Submission: &submission}); err != nil {
+		t.Fatalf("seal %s: %v", id, err)
+	}
+	return receipt.ID
+}
+
+// queuedOrder dispatches the task and returns its one queued order at stage.
+func (f *polishFixture) queuedOrder(t *testing.T, stage core.Stage) core.WorkOrder {
+	t.Helper()
+	if err := f.dispatcher.DispatchNow(f.ctx, f.task.ID); err != nil {
+		t.Fatal(err)
+	}
+	orders, err := f.memory.ListWorkOrdersForTasks(f.ctx, []string{f.task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var queued []core.WorkOrder
+	for _, order := range orders {
+		if order.Stage == stage && order.State == core.WorkOrderQueued {
+			queued = append(queued, order)
 		}
 	}
+	if len(queued) != 1 {
+		t.Fatalf("queued %s orders=%+v, want one", stage, queued)
+	}
+	return queued[0]
+}
 
-	t.Run("succeeded", func(t *testing.T) { runVerifyCase(t, "succeeded") })
-	t.Run("feedback", func(t *testing.T) { runVerifyCase(t, "feedback") })
+// submitVerifiedPolish takes a task through a verified first round and submits
+// its polished commit, whose ancestry GitHub answers as given.
+func submitVerifiedPolish(t *testing.T, ancestry githubtrigger.CompareAncestryResult, ancestryErr error, adjust ...func(*core.Task)) (*polishFixture, map[string]any) {
+	t.Helper()
+	f := newPolishFixture(t, verifyPolishContract(), adjust...)
+	f.ancestry, f.ancestryErr = ancestry, ancestryErr
+	if _, err := f.memory.CreateSpecVersion(f.ctx, core.SpecVersion{TaskID: f.task.ID, Version: 1, Content: "# Plan\n## Scope\nPolish.\n"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.memory.ApproveSpecVersion(f.ctx, f.task.ID, 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := taskops.New(f.st).Perform(f.ctx, f.task.ID, taskops.Command{Kind: core.TaskStageAdvance, NextStage: core.StageVerify, ProjectStages: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.memory.CreateJob(f.ctx, core.Job{ID: "verify-init", TaskID: f.task.ID, Stage: core.StageVerify, State: core.JobPending}); err != nil {
+		t.Fatal(err)
+	}
+	if err := storetest.For(f.st).CreateWorkOrder(f.ctx, core.WorkOrder{ID: "verify-init", TaskID: f.task.ID, JobID: "verify-init", Stage: core.StageVerify, BaselineSHA: f.base, HeadSHA: f.head}); err != nil {
+		t.Fatal(err)
+	}
+	f.sealVerifyOrder(t, "verify-init", "succeeded")
+	finding := f.settleRound1ApproveWithAdvisory(t, "internal/foo.go:10")
+	claimed := f.dispatchAndClaimPolishOrder(t)
+	polishedHead := strings.Repeat("e", 40)
+	f.head = polishedHead
+	f.diffText = "diff --git a/internal/foo.go b/internal/foo.go\n--- a/internal/foo.go\n+++ b/internal/foo.go\n@@ -10,1 +10,1 @@\n-old\n+new\n"
+	res, err := f.service.SubmitForReviewWithOptions(f.ctx, claimed.ID, claimed.SessionID, polishedHead, SubmissionOptions{
+		FindingDispositions: []core.FindingDisposition{{FindingID: finding.FindingID, Status: core.FindingDispositionFixed, CommitSHA: polishedHead, Evidence: "fixed"}},
+	})
+	if err != nil {
+		t.Fatalf("submit failed: %v", err)
+	}
+	return f, res
+}
+
+// submitPolish submits an eligible polished commit and returns its queued
+// verify order.
+func submitPolish(t *testing.T, adjust ...func(*core.Task)) (*polishFixture, core.WorkOrder) {
+	t.Helper()
+	f, res := submitVerifiedPolish(t, githubtrigger.CompareAncestryResult{Status: "ahead", AheadBy: 1}, nil, adjust...)
+	if pending, _ := res["advisory_polish_fast_close_pending_verify"].(bool); !pending {
+		t.Fatalf("expected pending verify, got %+v", res)
+	}
+	verify := f.queuedOrder(t, core.StageVerify)
+	if verify.HeadSHA != f.head || !verify.PolishFailureReviewEnabled {
+		t.Fatalf("verify order=%+v, want one for %s that opens a review round on failure", verify, f.head)
+	}
+	return f, verify
+}
+
+func (f *polishFixture) currentTask(t *testing.T) core.Task {
+	t.Helper()
+	task, err := f.memory.GetTask(f.ctx, f.task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return task
+}
+
+func (f *polishFixture) claimQueued(t *testing.T, order core.WorkOrder, model string) core.WorkOrder {
+	t.Helper()
+	claimed, err := storetest.For(f.st).ClaimWorkOrder(f.ctx, order.ID, core.WorkOrderClaim{
+		ClaimantID: core.TaskRunClaimantID(model), SessionID: "session-" + order.ID, ClientToken: "token-" + order.ID,
+		OwnerUserID: "usr-" + model, Agent: "codex", Model: model, Lease: time.Minute,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return claimed
+}
+
+func (f *polishFixture) approveSeat(t *testing.T, seat core.WorkOrder) {
+	t.Helper()
+	claimed := f.claimQueued(t, seat, "reviewer")
+	if err := taskops.New(f.st).AcceptReviewDecision(f.ctx, core.ReviewDecision{
+		TaskID: f.task.ID, JobID: claimed.JobID, ReviewWorkOrderID: claimed.ID, ClaimSession: claimed.SessionID, ReviewRound: claimed.ReviewRound, ReviewSeat: claimed.ReviewSeat,
+		Verdict: "approve", ReasonCode: "approved", Summary: "Approved", ReviewedCommitSHA: claimed.HeadSHA, HeadSHA: claimed.HeadSHA, BaselineSHA: claimed.BaselineSHA, ReviewScope: claimed.ReviewScope,
+		MaxBounces: 5, PolicyVersion: 1,
+		VerificationAssessment: &core.VerificationAssessment{ContextIDs: []string{claimed.VerificationContextID}, RunIDs: []string{}, EvidenceIDs: []string{}, Mappings: []core.VerificationAssessmentMapping{}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAdvisoryPolishWithVerifyStage(t *testing.T) {
+	t.Run("succeeded", func(t *testing.T) {
+		f, verify := submitPolish(t)
+		f.sealVerifyOrder(t, verify.ID, "succeeded")
+		if after := f.currentTask(t); after.State != core.TaskApproved || after.ApprovedHeadSHA != f.head || after.PolishFastCloseActive {
+			t.Fatalf("expected fast-closed TaskApproved at %s, got %+v", f.head, after)
+		}
+	})
+
+	t.Run("feedback", func(t *testing.T) {
+		f, verify := submitPolish(t)
+		f.sealVerifyOrder(t, verify.ID, "feedback")
+		after := f.currentTask(t)
+		if after.State != core.TaskQueued || after.NextStage != core.StageReview || after.ReviewedHeadSHA != f.head {
+			t.Fatalf("expected the polished commit queued for review, got %+v", after)
+		}
+		if !after.PolishFallbackDelta || after.PolishFastCloseActive || after.PolishPending {
+			t.Fatalf("expected the polish exemption cleared, got %+v", after)
+		}
+	})
+
+	// The verify order and the seats compare the same commits: from the polish
+	// baseline when the commit is strictly ahead of it, and from the pull
+	// request's base commit otherwise.
+	t.Run("Scope", func(t *testing.T) {
+		f, verify := submitPolish(t)
+		baseline := strings.Repeat("b", 40)
+		f.sealVerifyOrder(t, verify.ID, "feedback")
+		seat := f.queuedOrder(t, core.StageReview)
+		for name, order := range map[string]core.WorkOrder{"verify order": verify, "seat": seat} {
+			if order.ReviewScope != store.ReviewScopeDelta || order.BaselineSHA != baseline || order.HeadSHA != f.head {
+				t.Fatalf("%s=%+v, want delta from %s", name, order, baseline)
+			}
+		}
+		// A commit that is not strictly ahead ends the polish pass at
+		// submission, so its verification compares the whole change and its
+		// failure bounces as an ordinary one.
+		for name, tc := range map[string]struct {
+			ancestry githubtrigger.CompareAncestryResult
+			err      error
+		}{
+			"diverged":           {ancestry: githubtrigger.CompareAncestryResult{Status: "diverged", AheadBy: 1, BehindBy: 1}},
+			"unreadable history": {err: errors.New("github unavailable")},
+		} {
+			full, res := submitVerifiedPolish(t, tc.ancestry, tc.err)
+			if reason, _ := res["advisory_polish_fallback_reason"].(string); reason != "non_ancestor_head" {
+				t.Fatalf("%s: result=%+v, want the polish pass ended at submission", name, res)
+			}
+			order := full.queuedOrder(t, core.StageVerify)
+			if order.PolishFailureReviewEnabled || order.ReviewScope == store.ReviewScopeDelta || order.BaselineSHA != full.base {
+				t.Fatalf("%s: verify order=%+v, want an ordinary full comparison from %s", name, order, full.base)
+			}
+			full.sealVerifyOrder(t, order.ID, "feedback")
+			if after := full.currentTask(t); after.NextStage != core.StageImplement {
+				t.Fatalf("%s: task=%+v, want an ordinary bounce", name, after)
+			}
+		}
+	})
+
+	// The reviewer's own order shows the failure, and the sealed result that it
+	// names is readable under the review claim.
+	t.Run("Read", func(t *testing.T) {
+		f, verify := submitPolish(t)
+		contextID := f.sealVerifyOrder(t, verify.ID, "feedback")
+		seat := f.claimQueued(t, f.queuedOrder(t, core.StageReview), "reviewer")
+		delivered, err := f.service.Get(f.ctx, seat.ID, seat.SessionID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := string(core.JSONPayload(delivered))
+		for _, want := range []string{`"failed_polish_context_id":"` + contextID + `"`, `"verification_context_id":"` + contextID + `"`, "verify feedback", "polish regression"} {
+			if !strings.Contains(text, want) {
+				t.Fatalf("delivered order lacks %s: %s", want, text)
+			}
+		}
+		snapshot, err := f.st.(store.VerificationStore).ReadVerification(store.WithActor(f.ctx, core.Actor{ID: "user:reviewer", Role: core.ActorUser}), store.VerificationAccess{
+			TaskID: f.task.ID, WorkOrderID: seat.ID, WorkOrderAttemptID: seat.AttemptID, ClientToken: "token-" + seat.ID, Claim: core.WorkOrderClaimIdentity{ClaimantID: seat.ClaimantID, SessionID: seat.SessionID}}, contextID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(snapshot.Contexts) != 1 || snapshot.Contexts[0].Result == nil || snapshot.Contexts[0].Result.Submission.Outcome != "feedback" {
+			t.Fatalf("sealed result=%+v, want the failure", snapshot.Contexts)
+		}
+	})
+
+	// The rejected commit is refused again unless a person decides, and the
+	// next commit is verified, reviewed from the rejected one and approved.
+	t.Run("Successor", func(t *testing.T) {
+		settle := func(t *testing.T) (*polishFixture, core.WorkOrder) {
+			t.Helper()
+			f, verify := submitPolish(t)
+			f.sealVerifyOrder(t, verify.ID, "feedback")
+			f.approveSeat(t, f.queuedOrder(t, core.StageReview))
+			if after := f.currentTask(t); after.State != core.TaskQueued || after.NextStage != core.StageImplement || after.ApprovedHeadSHA != "" {
+				t.Fatalf("unanimous approval of the failed commit left task %+v", after)
+			}
+			return f, f.claimQueued(t, f.queuedOrder(t, core.StageImplement), "implementer")
+		}
+		f, fix := settle(t)
+		rejected := f.head
+		before, err := f.memory.ListEvents(f.ctx, f.task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = f.service.SubmitForReviewWithOptions(f.ctx, fix.ID, fix.SessionID, rejected, SubmissionOptions{}); err == nil {
+			t.Fatal("the rejected commit was accepted again")
+		}
+		if after, listErr := f.memory.ListEvents(f.ctx, f.task.ID); listErr != nil || len(after) != len(before) {
+			t.Fatalf("a refused submission wrote %d events, err=%v", len(after)-len(before), listErr)
+		}
+		f.head = strings.Repeat("f", 40)
+		if _, err = f.service.SubmitForReviewWithOptions(f.ctx, fix.ID, fix.SessionID, f.head, SubmissionOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		verify := f.queuedOrder(t, core.StageVerify)
+		if verify.PolishFailureReviewEnabled || verify.HeadSHA != f.head || verify.ReviewScope != store.ReviewScopeDelta || verify.BaselineSHA != rejected {
+			t.Fatalf("verify order=%+v, want an ordinary delta from the rejected commit %s", verify, rejected)
+		}
+		contextID := f.sealVerifyOrder(t, verify.ID, "succeeded")
+		seat := f.queuedOrder(t, core.StageReview)
+		if seat.VerificationContextID != contextID || seat.FailedPolishContextID != "" || seat.BaselineSHA != rejected {
+			t.Fatalf("seat=%+v, want the later success from %s", seat, rejected)
+		}
+		f.approveSeat(t, seat)
+		if after := f.currentTask(t); after.State != core.TaskApproved || after.ApprovedHeadSHA != f.head {
+			t.Fatalf("task=%+v, want %s approved", after, f.head)
+		}
+
+		// The explicit dispute sends the same commit to a person.
+		disputed, order := settle(t)
+		if _, err = disputed.service.SubmitForReviewWithOptions(disputed.ctx, order.ID, order.SessionID, disputed.head, SubmissionOptions{DisputeEscalation: true, DisputeRationale: "The check reads a stale fixture."}); err != nil {
+			t.Fatal(err)
+		}
+		if after := disputed.currentTask(t); after.State != core.TaskAwaiting || after.ApprovedHeadSHA != "" {
+			t.Fatalf("disputed task=%+v, want it waiting for a person with no approval", after)
+		}
+	})
+
+	// A pass opens no round and reads no check. The gate and a disabled
+	// exemption keep their own routes.
+	t.Run("Pass", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			gate     bool
+			state    core.TaskState
+			approved bool
+		}{
+			{"gate off", false, core.TaskApproved, true},
+			{"merge gate on", true, core.TaskAwaiting, false},
+		} {
+			f, verify := submitPolish(t, func(task *core.Task) { task.MergeApproval = tc.gate })
+			checks := 0
+			f.dispatcher.ReadCommitChecks = func(ctx context.Context, repo, head string) (githubtrigger.CheckStatus, error) {
+				checks++
+				return dispatch.NoChecksReportedForTest(ctx, repo, head)
+			}
+			f.sealVerifyOrder(t, verify.ID, "succeeded")
+			after := f.currentTask(t)
+			if after.State != tc.state || after.ReviewedHeadSHA != f.head || (after.ApprovedHeadSHA == f.head) != tc.approved {
+				t.Fatalf("%s: task=%+v", tc.name, after)
+			}
+			if err := f.dispatcher.DispatchNow(f.ctx, f.task.ID); err != nil {
+				t.Fatal(err)
+			}
+			orders, err := f.memory.ListWorkOrdersForTasks(f.ctx, []string{f.task.ID})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, order := range orders {
+				if order.Stage == core.StageReview && order.ReviewRound > 1 {
+					t.Fatalf("%s: a passing polish opened %+v", tc.name, order)
+				}
+			}
+			if checks != 0 {
+				t.Fatalf("%s: closing the polish pass read %d checks", tc.name, checks)
+			}
+			if !tc.approved {
+				continue
+			}
+			// The automatic merge that follows is what reads them.
+			merged := false
+			f.dispatcher.ViewPullRequest = func(context.Context, string, string) (githubtrigger.PullRequest, error) {
+				if merged {
+					return githubtrigger.PullRequest{Number: 1, State: "closed", Merged: true, HeadSHA: f.head}, nil
+				}
+				return githubtrigger.PullRequest{Number: 1, State: "open", Mergeable: "MERGEABLE", HeadSHA: f.head}, nil
+			}
+			f.dispatcher.RequestMerge = func(context.Context, string, int) error { merged = true; return nil }
+			if err = f.dispatcher.MergeApprovedTaskAutomatically(f.ctx, after); err != nil || !merged || checks == 0 {
+				t.Fatalf("%s: automatic merge err=%v merged=%t checks=%d", tc.name, err, merged, checks)
+			}
+		}
+	})
 }
 
 func TestAdvisoryPolishNonAncestorHeadFallsBackToFullReview(t *testing.T) {

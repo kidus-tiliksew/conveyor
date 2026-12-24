@@ -1083,3 +1083,34 @@ func polishHoldPolicy() *riskpolicy.Policy {
 	one := riskpolicy.Requirement{AgentReviews: 1, HumanApprovals: 1}
 	return &riskpolicy.Policy{Mode: riskpolicy.ModeEnforce, Tiers: riskpolicy.Table{Low: one, Medium: one, High: one}}
 }
+
+// PolishTask drives one task to the claimed verify order of its polished commit
+// for tests outside this package. Every step goes through real claims, seals
+// and verdicts.
+type PolishTask struct {
+	TaskID       string
+	ApprovedHead string
+	PolishedHead string
+	run          *polishRun
+}
+
+// NewPolishTask returns a one-seat task whose polished commit waits for its
+// verification result. setup adjusts the task before it is created.
+func NewPolishTask(t *testing.T, x Fixture, setup func(*core.Task)) *PolishTask {
+	t.Helper()
+	run := newPolishRun(t, x, polishRunOptions{setup: setup})
+	return &PolishTask{TaskID: run.taskID, ApprovedHead: run.approvedHead, PolishedHead: run.polishedHead, run: run}
+}
+
+// Fail seals the failed verification of the polished commit and returns its
+// verify order.
+func (p *PolishTask) Fail() core.WorkOrder {
+	p.run.t.Helper()
+	return p.run.fail(polishFailureText)
+}
+
+// Answer claims a review seat of the task and records its verdict.
+func (p *PolishTask) Answer(id, verdict string) {
+	p.run.t.Helper()
+	p.run.answer(id, verdict)
+}
