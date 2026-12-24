@@ -32,6 +32,13 @@ func TestVerificationIndexMigrationIntegration(t *testing.T) {
 	if _, err = st.pool.Exec(ctx, string(polish)); err != nil {
 		t.Fatal(err)
 	}
+	failedPolish, err := migrationFiles.ReadFile("migrations/207_failed_polish_review.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = st.pool.Exec(ctx, string(failedPolish)); err != nil {
+		t.Fatal(err)
+	}
 	workspace := "verification-index-" + core.NewTaskID()
 	if _, err := st.pool.Exec(ctx, `INSERT INTO workspaces(id,name) VALUES ($1,$1)`, workspace); err != nil {
 		t.Fatal(err)
