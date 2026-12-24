@@ -2,8 +2,8 @@ import { BookOpenText } from 'lucide-react'
 import { ErrorState } from '../ui/error-state'
 import { isTaskNotFound } from './use-task-detail'
 
-// The task detail read's failure, in the words of one page state. A missing task
-// is a fact about the link, not a fault to retry.
+// The sheet and full page offer another read unless task activity says the task
+// is missing.
 export function TaskLoadError({
   error,
   retrying,

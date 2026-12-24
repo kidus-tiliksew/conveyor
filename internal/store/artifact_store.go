@@ -94,6 +94,20 @@ func RunArtifactListPageHook() {
 	}
 }
 
+// ArtifactRefusal is a CreateArtifact error that the caller's own input
+// caused, such as a bad role, media type, or attachment target. Each store
+// marks one only at the check that found the fault, so an error without the
+// mark is a store failure, also when it wraps ErrNotFound. Error and Unwrap
+// keep the text and the sentinels of the marked error.
+type ArtifactRefusal struct{ cause error }
+
+// RefuseArtifact marks err as an ArtifactRefusal.
+func RefuseArtifact(err error) error { return &ArtifactRefusal{cause: err} }
+
+func (r *ArtifactRefusal) Error() string { return r.cause.Error() }
+
+func (r *ArtifactRefusal) Unwrap() error { return r.cause }
+
 func (m *memory) CreateArtifact(ctx context.Context, artifact core.Artifact, content []byte) (core.Artifact, error) {
 	if artifact.Role == core.ArtifactRoleTypedVerificationEvidence {
 		return core.Artifact{}, ErrVerificationAccess
@@ -113,7 +127,7 @@ func (m *memory) CreateArtifact(ctx context.Context, artifact core.Artifact, con
 func (m *memory) createArtifactLocked(ctx context.Context, artifact core.Artifact, content []byte) (core.Artifact, error) {
 	media, err := core.ValidateArtifactMedia(artifact.ContentType, content)
 	if err != nil {
-		return core.Artifact{}, err
+		return core.Artifact{}, RefuseArtifact(err)
 	}
 	artifact.ContentType = media
 	workspace := workspaceOrDefault(ctx, artifact.Workspace)
@@ -125,21 +139,21 @@ func (m *memory) createArtifactLocked(ctx context.Context, artifact core.Artifac
 		artifact.Role = core.ArtifactRoleTaskContext
 	}
 	if !artifact.Role.Valid() {
-		return core.Artifact{}, fmt.Errorf("invalid artifact role %q", artifact.Role)
+		return core.Artifact{}, RefuseArtifact(fmt.Errorf("invalid artifact role %q", artifact.Role))
 	}
 	artifact.ID = fmt.Sprintf("%x", sha256.Sum256(content))
 	artifact.SizeBytes = int64(len(content))
 	if err := artifact.ValidateAttachmentTarget(); err != nil {
-		return core.Artifact{}, err
+		return core.Artifact{}, RefuseArtifact(err)
 	}
 	if artifact.RequirementID != "" {
 		if _, ok := m.requirements[memoryScopedKey{workspace: artifact.Workspace, id: artifact.RequirementID}]; !ok {
-			return core.Artifact{}, fmt.Errorf("artifact attachment does not belong to workspace %s", artifact.Workspace)
+			return core.Artifact{}, RefuseArtifact(fmt.Errorf("artifact attachment does not belong to workspace %s", artifact.Workspace))
 		}
 	}
 	if artifact.PlanningSessionID != "" {
 		if _, ok := m.planningSessions[memoryScopedKey{workspace: artifact.Workspace, id: artifact.PlanningSessionID}]; !ok {
-			return core.Artifact{}, fmt.Errorf("artifact attachment does not belong to workspace %s", artifact.Workspace)
+			return core.Artifact{}, RefuseArtifact(fmt.Errorf("artifact attachment does not belong to workspace %s", artifact.Workspace))
 		}
 	}
 	if artifact.Role == core.ArtifactRoleTypedVerificationEvidence {
@@ -152,15 +166,15 @@ func (m *memory) createArtifactLocked(ctx context.Context, artifact core.Artifac
 	}
 	if artifact.Role == core.ArtifactRoleVerificationEvidence {
 		if artifact.TaskID == "" {
-			return core.Artifact{}, fmt.Errorf("verification evidence must be attached directly to one task")
+			return core.Artifact{}, RefuseArtifact(fmt.Errorf("verification evidence must be attached directly to one task"))
 		}
 		task, ok := m.tasks[artifact.TaskID]
 		if !ok || task.Workspace != artifact.Workspace {
-			return core.Artifact{}, fmt.Errorf("verification evidence task does not belong to workspace %s", artifact.Workspace)
+			return core.Artifact{}, RefuseArtifact(fmt.Errorf("verification evidence task does not belong to workspace %s", artifact.Workspace))
 		}
 		normalized, err := core.ValidateVerificationEvidenceArtifact(artifact.ContentType, content)
 		if err != nil {
-			return core.Artifact{}, err
+			return core.Artifact{}, RefuseArtifact(err)
 		}
 		artifact.ContentType = normalized
 	}

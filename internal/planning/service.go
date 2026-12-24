@@ -895,6 +895,18 @@ func (s *Service) prompt(ctx context.Context, session core.PlanningSession, mess
 	for _, tool := range corpus.Tools() {
 		readSchemas = append(readSchemas, map[string]any{"name": tool.Name, "description": tool.Description, "parameters": tool.Parameters})
 	}
+	// The full decision read belongs to planning only: triage shares the corpus
+	// tools and must keep seeing decision summaries without decision text.
+	readSchemas = append(readSchemas, map[string]any{
+		"name":        "read_decision",
+		"description": "Read one confirmed or superseded decision in full: its statement, context, and rejected alternatives.",
+		"parameters": map[string]any{
+			"type": "object", "additionalProperties": false, "required": []string{"decision_id"},
+			"properties": map[string]any{
+				"decision_id": map[string]any{"type": "string", "minLength": 1, "description": "Confirmed or superseded decision identity to read, such as DEC-1."},
+			},
+		},
+	})
 	explorationSchemas, err := json.Marshal(readSchemas)
 	if err != nil {
 		return "", err
@@ -1485,7 +1497,7 @@ func toolNames() []string {
 		corpus.ListRequirements, corpus.ReadRequirement, "list_approved_specs",
 		"read_approved_spec", "read_artifact", "read_task_lineage",
 		"draft_requirement", "revise_requirement", "finalize_requirement",
-		corpus.ListSystemDesigns, corpus.ReadSystemDesign, corpus.ListDecisions,
+		corpus.ListSystemDesigns, corpus.ReadSystemDesign, corpus.ListDecisions, "read_decision",
 		"draft_system_design", "revise_system_design", "finalize_system_design", "propose_decision",
 		"finalize_bundle",
 	}
@@ -1531,6 +1543,8 @@ func planningToolTarget(name string) (any, error) {
 		return &readRequirementArgs{}, nil
 	case corpus.ReadSystemDesign:
 		return &readSystemDesignArgs{}, nil
+	case "read_decision":
+		return &readDecisionArgs{}, nil
 	case "read_approved_spec", "read_task_lineage":
 		return &taskIDArgs{}, nil
 	case "read_artifact":
@@ -1584,6 +1598,8 @@ func toolArgumentsExample(target any) any {
 		return &readRequirementArgs{RequirementID: "req-billing-retries"}
 	case *readSystemDesignArgs:
 		return &readSystemDesignArgs{DocumentID: "design-runtime"}
+	case *readDecisionArgs:
+		return &readDecisionArgs{DecisionID: "DEC-1"}
 	case *taskIDArgs:
 		return &taskIDArgs{TaskID: "260801-a1b2c3"}
 	case *artifactIDArgs:
@@ -1693,6 +1709,10 @@ func validatePlanningToolArguments(call toolCall, maxBytes int) error {
 		if strings.TrimSpace(args.DocumentID) == "" {
 			return fmt.Errorf("document_id is required")
 		}
+	case *readDecisionArgs:
+		if strings.TrimSpace(args.DecisionID) == "" {
+			return fmt.Errorf("decision_id is required")
+		}
 	case *systemDesignArgs:
 		version := core.SystemDesignVersion{Content: args.Content, Origin: core.SystemDesignOriginPlanning, OriginSessionID: "schema-validation"}
 		if err := core.NormalizeSystemDesignVersion(&version); err != nil {
@@ -1722,6 +1742,25 @@ func (s *Service) executeTool(ctx context.Context, session core.PlanningSession,
 	case corpus.ListRequirements, corpus.ReadRequirement, corpus.ListSystemDesigns, corpus.ReadSystemDesign, corpus.ListDecisions:
 		output, err := (corpus.Executor{Store: s.Store}).Execute(ctx, call.Name, call.ArgumentsJSON)
 		return toolExecution{Output: output}, planningStoreError(err)
+	case "read_decision":
+		var args readDecisionArgs
+		if err := decodeArgs(call.ArgumentsJSON, &args); err != nil {
+			return toolExecution{}, err
+		}
+		id := strings.TrimSpace(args.DecisionID)
+		decision, err := s.Store.GetDecision(ctx, id)
+		if err != nil {
+			return toolExecution{}, planningStoreError(err)
+		}
+		// Only the statuses the decision list shows are authority; a proposed or
+		// dismissed decision reads as missing so the turn can recover.
+		if decision.Status != core.DecisionConfirmed && decision.Status != core.DecisionSuperseded {
+			return toolExecution{}, planningStoreError(fmt.Errorf("%w: decision %s is not confirmed or superseded", store.ErrNotFound, id))
+		}
+		return toolExecution{Output: decisionRecord{
+			ID: decision.ID, Status: decision.Status, Statement: decision.Statement, Context: decision.Context,
+			AlternativesRejected: decision.AlternativesRejected, Supersedes: decision.Supersedes, SupersededBy: decision.SupersededBy,
+		}}, nil
 	case "list_approved_specs":
 		var args noPlanningArgs
 		if err := decodeArgs(call.ArgumentsJSON, &args); err != nil {
@@ -2257,6 +2296,22 @@ type requirementArgs struct {
 
 type readSystemDesignArgs struct {
 	DocumentID string `json:"document_id"`
+}
+
+type readDecisionArgs struct {
+	DecisionID string `json:"decision_id"`
+}
+
+// decisionRecord is the decision text a planning session may read. It leaves
+// out who proposed, confirmed, or dismissed the decision and its sweep state.
+type decisionRecord struct {
+	ID                   string              `json:"id"`
+	Status               core.DecisionStatus `json:"status"`
+	Statement            string              `json:"statement"`
+	Context              string              `json:"context"`
+	AlternativesRejected string              `json:"alternatives_rejected"`
+	Supersedes           string              `json:"supersedes"`
+	SupersededBy         string              `json:"superseded_by"`
 }
 
 type systemDesignArgs struct {

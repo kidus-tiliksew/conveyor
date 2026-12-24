@@ -26,6 +26,11 @@ HELPER = "./scripts/validation-fixture-sql"
 SAFE_DATABASE = re.compile(r"^[a-z][a-z0-9_]{2,62}_test$")
 DEFAULT_MINIMUM_BYTES = 1024 * 1024 * 1024
 SINGLESTORE_MINIMUM_BYTES = 5 * 1024 * 1024 * 1024
+DEFAULT_TIMEOUT = "20s"
+# PostgreSQL deletes every file of the database inside the drop, and each table
+# truncation in the suite leaves empty files until the next checkpoint. Healthy
+# drops already come close to the default, and the time grows with the suite.
+POSTGRES_OWNED_DROP_TIMEOUT = "60s"
 
 
 class FixtureError(RuntimeError):
@@ -262,6 +267,9 @@ def _probe(config: dict, env: dict[str, str], ownership: dict, state: Path, labe
 
 
 def teardown(config: dict, base_env: dict[str, str], ownership: dict, state: Path, *, invocation=None) -> None:
+    # The drop and both of its diagnostics use one budget, so a failure names
+    # the limit that applied. A caller without a drop budget keeps its timeout.
+    config = dict(config, timeout=config.get("_owned_drop_timeout", config.get("timeout", DEFAULT_TIMEOUT)))
     _phase(state, "teardown", "started")
     try:
         _teardown(config, base_env, ownership, state)
@@ -440,15 +448,18 @@ def database_identity(reference: str | None, env: dict[str, str]) -> str:
 
 
 def config_from_args(args) -> dict:
-    return {
+    config = {
         "backend": args.backend,
         "url_env": args.url_env,
         "prepared_url_env": args.prepared_url_env,
         "external_network_env": args.external_network_env,
         "database_prefix": args.database_prefix,
         "minimum_free_bytes": args.minimum_free_bytes,
-        "timeout": args.timeout,
+        "timeout": DEFAULT_TIMEOUT if args.timeout is None else args.timeout,
     }
+    if args.timeout is None and args.backend == "postgres":
+        config["_owned_drop_timeout"] = POSTGRES_OWNED_DROP_TIMEOUT
+    return config
 
 
 def parse_args(argv: list[str] | None = None):
@@ -462,7 +473,9 @@ def parse_args(argv: list[str] | None = None):
     run.add_argument("--external-network-env", default="CONVEYOR_TEST_EXTERNAL_NETWORK")
     run.add_argument("--database-prefix", default="conveyor")
     run.add_argument("--minimum-free-bytes", type=int, default=0)
-    run.add_argument("--timeout", default="20s")
+    run.add_argument("--timeout",
+                     help=f"limit for each database operation (default {DEFAULT_TIMEOUT}, and "
+                          f"{POSTGRES_OWNED_DROP_TIMEOUT} for the owned PostgreSQL drop); a given value applies to all")
     run.add_argument("--task", default=os.environ.get(resources.TASK_ENV) or "manual-validation")
     run.add_argument("--managed-postgres", action="store_true",
                      help="create this invocation's own PostgreSQL container and point --url-env at it")

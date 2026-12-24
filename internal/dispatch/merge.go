@@ -295,6 +295,7 @@ func (d *Dispatcher) refreshDocumentationEvidence(ctx context.Context, cfg *conf
 	var target github.SubmissionPullRequest
 	for attempt := range 3 {
 		target, err = d.SubmissionPR(ctx, repo.GitHub, task.Branch)
+		startupPRRunFrom(ctx).noteLimit(err)
 		if err == nil || !github.IsTransientReadError(err) || attempt == 2 {
 			break
 		}
@@ -318,6 +319,7 @@ func (d *Dispatcher) refreshDocumentationEvidence(ctx context.Context, cfg *conf
 		changedPaths = ReviewBranchChangedPaths
 	}
 	paths, err := changedPaths(ctx, cfg, comparison)
+	startupPRRunFrom(ctx).noteLimit(err)
 	if err != nil {
 		return failed("unavailable", fmt.Errorf("resolve documentation refresh changed paths: %w", err))
 	}
@@ -375,6 +377,7 @@ func (d *Dispatcher) cleanRebaseCarries(ctx context.Context, cfg *config.Config,
 		}
 	}
 	clean, err := d.IsCleanBaseRebase(ctx, repo.GitHub, task.BaseBranch, task.ApprovedHeadSHA, observed.HeadSHA)
+	startupPRRunFrom(ctx).noteLimit(err)
 	if err != nil {
 		return denied("compare heads", err)
 	}
@@ -678,7 +681,14 @@ func (d *Dispatcher) readMergeReadinessLocked(ctx context.Context, task core.Tas
 	if !ok || repo.GitHub == "" {
 		return result, fmt.Errorf("repository %q does not configure GitHub", current.Repo)
 	}
-	pr, err := d.readPullRequestMergeability(ctx, repo.GitHub, current.Branch)
+	var pr github.PullRequest
+	if startupPRRunFrom(ctx) != nil {
+		// A start asks GitHub about each task once, so UNKNOWN stays pending
+		// here without another read.
+		pr, err = d.observePullRequestMergeability(ctx, current.ID, repo.GitHub, current.Branch, 1)
+	} else {
+		pr, err = d.readPullRequestMergeability(ctx, repo.GitHub, current.Branch)
+	}
 	if err != nil {
 		return result, err
 	}
@@ -772,10 +782,17 @@ func (d *Dispatcher) readMergeReadinessLocked(ctx context.Context, task core.Tas
 // mergeability. A forge error is returned with its category; an answer that is
 // still UNKNOWN after the third read is returned as is (component-submission-merge).
 func (d *Dispatcher) readPullRequestMergeability(ctx context.Context, githubRepo, branch string) (github.PullRequest, error) {
+	return d.observePullRequestMergeability(ctx, "", githubRepo, branch, 3)
+}
+
+// observePullRequestMergeability reads the branch pull request at most attempts
+// times. taskID names the task a start-up read counts for; it is empty for a
+// caller that has no start-up record.
+func (d *Dispatcher) observePullRequestMergeability(ctx context.Context, taskID, githubRepo, branch string, attempts int) (github.PullRequest, error) {
 	var pr github.PullRequest
 	var err error
-	for attempt, delay := 0, 100*time.Millisecond; attempt < 3; attempt, delay = attempt+1, delay*2 {
-		pr, err = d.ViewPullRequest(ctx, githubRepo, branch)
+	for attempt, delay := 0, 100*time.Millisecond; attempt < attempts; attempt, delay = attempt+1, delay*2 {
+		pr, err = d.observePullRequest(ctx, taskID, githubRepo, branch)
 		if err != nil {
 			if category := github.ErrorCategory(err); category != "" {
 				return github.PullRequest{}, fmt.Errorf("%s: %w", category, err)
@@ -785,7 +802,7 @@ func (d *Dispatcher) readPullRequestMergeability(ctx context.Context, githubRepo
 		if pr.Merged || pr.Mergeable != "UNKNOWN" {
 			break
 		}
-		if attempt < 2 {
+		if attempt < attempts-1 {
 			select {
 			case <-ctx.Done():
 				return github.PullRequest{}, ctx.Err()
@@ -794,6 +811,18 @@ func (d *Dispatcher) readPullRequestMergeability(ctx context.Context, githubRepo
 		}
 	}
 	return pr, nil
+}
+
+// observePullRequest makes one read of a task's pull request to learn where it
+// stands. Inside a start-up pass that read is the task's only one, so the
+// start-up record takes the task and the outcome. The read that confirms a
+// requested merge does not come through here.
+func (d *Dispatcher) observePullRequest(ctx context.Context, taskID, githubRepo, branch string) (github.PullRequest, error) {
+	run := startupPRRunFrom(ctx)
+	run.reading(taskID)
+	pr, err := d.ViewPullRequest(ctx, githubRepo, branch)
+	run.observed(taskID, githubRepo, err)
+	return pr, err
 }
 
 type mergeConflictEpisode struct {
@@ -1252,7 +1281,7 @@ func (d *Dispatcher) mergeApprovedTaskLocked(ctx context.Context, task core.Task
 		return d.recordIneligibleMerge(ctx, current, "unsupported_repository", fmt.Errorf("repository %q does not configure GitHub; merge it in its forge and retry reconciliation", current.Repo), author)
 	}
 
-	pr, err := d.ViewPullRequest(ctx, repo.GitHub, current.Branch)
+	pr, err := d.observePullRequest(ctx, current.ID, repo.GitHub, current.Branch)
 	if err != nil {
 		if errors.Is(err, github.ErrPullRequestNotFound) {
 			return d.recordMergeFailureWithAuthor(ctx, current, "missing_pull_request", store.Refuse(fmt.Errorf("no pull request found for branch %s; push it and submit it for review before merging: %w", current.Branch, err)), author)
@@ -1435,7 +1464,9 @@ func (d *Dispatcher) mergeApprovedTaskLocked(ctx context.Context, task core.Task
 	// The forge merges only the approved head (DEC-64(5); component-submission-merge step 6).
 	ctx = github.WithExpectedHead(github.WithMergeMessage(ctx, mergeMessage), approvedHead)
 	var confirmed github.PullRequest
-	if requestErr := requestMerge(ctx, repo.GitHub, pr.Number); requestErr != nil {
+	requestErr := requestMerge(ctx, repo.GitHub, pr.Number)
+	startupPRRunFrom(ctx).noteLimit(requestErr)
+	if requestErr != nil {
 		if github.MergeRefused(requestErr) {
 			return &MergeAttemptRecordedError{Err: d.recordMergeFailureWithAuthor(ctx, current, "forge_merge_failed", store.Refuse(fmt.Errorf("GitHub could not merge pull request %s#%d; resolve required checks or branch protection and retry: %w", repo.GitHub, pr.Number, requestErr)), author)}
 		}
@@ -1449,6 +1480,7 @@ func (d *Dispatcher) mergeApprovedTaskLocked(ctx context.Context, task core.Task
 		}
 	} else {
 		confirmed, err = d.ViewPullRequest(ctx, repo.GitHub, current.Branch)
+		startupPRRunFrom(ctx).noteLimit(err)
 		if err != nil {
 			return &MergeAttemptRecordedError{Err: d.recordMergeFailureWithAuthor(ctx, current, "merge_verification_failed", store.Refuse(fmt.Errorf("GitHub accepted the merge request but Conveyor could not verify pull request %s#%d; inspect it and retry reconciliation: %w", repo.GitHub, pr.Number, err)), author)}
 		}
@@ -1531,6 +1563,7 @@ func (d *Dispatcher) updateBehindCrateBranchLocked(ctx context.Context, task cor
 	updateErr := errors.New("the branch update is not configured")
 	if d.UpdatePullRequestBranch != nil {
 		updateErr = d.UpdatePullRequestBranch(ctx, githubRepo, pr.Number, pr.HeadSHA)
+		startupPRRunFrom(ctx).noteLimit(updateErr)
 	}
 	if updateErr == nil {
 		return true, pending
@@ -1641,12 +1674,14 @@ func (d *Dispatcher) MergeVerifiedRefresh(ctx context.Context, taskID string) {
 // the in-flight merge.requested (monitor.EndsMergeFlight).
 func (d *Dispatcher) readUncertainMerge(ctx context.Context, task core.Task, githubRepo string, number int, expectedHead string, requestErr error) (github.PullRequest, string, error) {
 	confirmed, readErr := d.ViewPullRequest(ctx, githubRepo, task.Branch)
+	// The error below only quotes readErr, so a start keeps the raw limit.
+	startupPRRunFrom(ctx).noteLimit(readErr)
 	switch {
 	// Each cause keeps its recorded reason and text; uncertain names which
 	// one it is, so its refusal states that cause (req-refusal-next-step
 	// AC-1.3).
 	case readErr != nil:
-		return confirmed, "merge_unconfirmed", uncertain(uncertainReadFailed, store.Refuse(fmt.Errorf("GitHub did not confirm the merge. The pull request can already be merged. Merge request for %s#%d: %w. Pull request read: %v", githubRepo, number, requestErr, readErr)))
+		return confirmed, "merge_unconfirmed", uncertain(uncertainReadFailed, store.Refuse(&unreadConfirmationError{repository: githubRepo, number: number, request: requestErr, read: readErr}))
 	case !confirmed.Merged:
 		return confirmed, "merge_unconfirmed", uncertain(uncertainNotMerged, store.Refuse(fmt.Errorf("GitHub did not confirm the merge. The pull request can already be merged. Merge request for %s#%d: %w", githubRepo, number, requestErr)))
 	case expectedHead != "" && confirmed.HeadSHA != expectedHead:
@@ -1656,6 +1691,21 @@ func (d *Dispatcher) readUncertainMerge(ctx context.Context, task core.Task, git
 	}
 	return confirmed, "", nil
 }
+
+// unreadConfirmationError reports a merge request that failed and a
+// confirmation read that failed after it. It unwraps to the request's error
+// alone, because that error names the recorded forge category. A start-up pass
+// takes the two apart to report a read once.
+type unreadConfirmationError struct {
+	repository    string
+	number        int
+	request, read error
+}
+
+func (e *unreadConfirmationError) Error() string {
+	return fmt.Sprintf("GitHub did not confirm the merge. The pull request can already be merged. Merge request for %s#%d: %v. Pull request read: %v", e.repository, e.number, e.request, e.read)
+}
+func (e *unreadConfirmationError) Unwrap() error { return e.request }
 
 // ReconcileObservedPullRequest records a forge merge at the reviewed head.
 // Lineage accepts any head Conveyor recorded for the pull request
@@ -1739,6 +1789,7 @@ func (d *Dispatcher) observeConfirmedMerge(ctx context.Context, task core.Task, 
 	var paths []string
 	if err == nil {
 		paths, err = d.ListPullRequestFiles(ctx, githubRepo, pr.Number)
+		startupPRRunFrom(ctx).noteLimit(err)
 	}
 	if err == nil {
 		err = d.ObserveDesignMerge(ctx, monitor.Observation{
@@ -1801,7 +1852,10 @@ func (d *Dispatcher) ReconcileMergeReadiness(ctx context.Context) (int, error) {
 // ends the sweep, and that error is returned, because every later GitHub read
 // for the workspace would fail until GitHub's reset. Only the timed GitHub
 // fallback sets it (component-runtime, Timed GitHub fallback). Eligibility
-// and every other failure are handled as the sweep handles them.
+// and every other failure are handled as the sweep handles them. A start-up
+// pass is told by its context record instead: the sweep then skips each task
+// this start already read, and a rate limit ends it without an error, because
+// the record has written the line and no retry may follow.
 func (d *Dispatcher) reconcileMergeReadiness(ctx context.Context, stopOnRateLimit bool) (int, error) {
 	// Neither pass acts on a merged, closed, or parked task, so the store
 	// selects only the states either pass can act on (component-runtime,
@@ -1810,23 +1864,30 @@ func (d *Dispatcher) reconcileMergeReadiness(ctx context.Context, stopOnRateLimi
 	if err != nil {
 		return 0, err
 	}
+	run := startupPRRunFrom(ctx)
 	reconciled := 0
 	for _, task := range tasks {
 		if err := ctx.Err(); err != nil {
 			return reconciled, err
 		}
+		if run.alreadyRead(task.ID) {
+			continue
+		}
 		// A gate-on read failure is logged per task and never aborts the
 		// sweep: later tasks and the daemon's later steps still run.
 		changed, err := d.gateOnMergeReadiness(ctx, task)
+		if changed {
+			reconciled++
+		}
+		ended, err := run.settle(task.ID, err)
 		if err != nil {
 			if stopOnRateLimit && rateLimited(err) {
 				return reconciled, fmt.Errorf("task %s gate-on merge readiness: %w", task.ID, err)
 			}
 			log.Printf("[task %s] gate-on merge readiness: %v", task.ID, err)
-			continue
 		}
-		if changed {
-			reconciled++
+		if ended {
+			return reconciled, nil
 		}
 	}
 	for _, task := range tasks {
@@ -1836,16 +1897,22 @@ func (d *Dispatcher) reconcileMergeReadiness(ctx context.Context, stopOnRateLimi
 		if err := ctx.Err(); err != nil {
 			return reconciled, err
 		}
+		if run.alreadyRead(task.ID) {
+			continue
+		}
 		changed, err := d.gateOffMergeReadiness(ctx, task)
+		if changed {
+			reconciled++
+		}
+		ended, err := run.settle(task.ID, err)
 		if err != nil {
 			if stopOnRateLimit && rateLimited(err) {
 				return reconciled, fmt.Errorf("task %s merge readiness: %w", task.ID, err)
 			}
 			log.Printf("[task %s] merge readiness: %v", task.ID, err)
-			continue
 		}
-		if changed {
-			reconciled++
+		if ended {
+			return reconciled, nil
 		}
 	}
 	return reconciled, nil
@@ -2098,10 +2165,21 @@ func (d *Dispatcher) recordMergeFailureEvent(ctx context.Context, task core.Task
 	// A merge failure can open forge_failure (component-operator-
 	// notifications invariant 13).
 	if err := d.appendWatched(ctx, core.Event{TaskID: task.ID, Kind: "merge.failed", Payload: core.JSONPayload(payload)}); err != nil {
-		return fmt.Errorf("%v; record merge failure: %w", mergeErr, err)
+		return &unrecordedMergeFailureError{failure: mergeErr, err: err}
 	}
 	return mergeErr
 }
+
+// unrecordedMergeFailureError reports a merge failure whose merge.failed event
+// could not be written. It unwraps to the failed write alone, so the caller
+// answers it as a store failure. A start-up pass takes the two apart to report a
+// read once.
+type unrecordedMergeFailureError struct{ failure, err error }
+
+func (e *unrecordedMergeFailureError) Error() string {
+	return fmt.Sprintf("%v; record merge failure: %v", e.failure, e.err)
+}
+func (e *unrecordedMergeFailureError) Unwrap() error { return e.err }
 
 func addForgeAuthor(payload map[string]any, author core.ForgeAuthoringIdentity) {
 	payload["forge_author_class"] = author.Class

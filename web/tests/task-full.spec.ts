@@ -2195,18 +2195,26 @@ test.beforeEach(async ({ page }) => {
   await mockTaskAPIs(page)
 })
 test('task detail headers show the task name while routes and API lookup keep using the task ID', async ({ page }) => {
+  // The test loads both task views and walks two tables on fresh pages, so it
+  // takes the slow-test timeout under a loaded worker pool.
+  test.slow()
   const fullTaskID = 'full-header-id'
   const fullActivity = page.waitForRequest(
     (request) => new URL(request.url()).pathname === `/v1/tasks/${fullTaskID}/activity`,
   )
   await page.goto(`/w/demo/tasks/${fullTaskID}/full`)
   await fullActivity
-  // The full route's header is a breadcrumb naming the task ID; the title
-  // reads once, in the reading column.
+  // The breadcrumb adds the title only after the heading leaves view.
+  // Properties carries the ID.
+  const fullHeading = page.getByRole('heading', { name: 'Short task', level: 1 })
+  await expect(fullHeading).toHaveCount(1)
+  await expect(fullHeading).toBeVisible()
+  await expect(page.getByRole('region', { name: 'Properties' }).locator('[data-task-id-value]')).toHaveText(fullTaskID)
   const fullHeader = page.locator('header').filter({ has: page.getByRole('link', { name: 'Back to Tasks' }) })
-  await expect(fullHeader.getByRole('navigation', { name: 'Breadcrumb' })).toHaveText(`Tasks/${fullTaskID}`)
+  const breadcrumb = fullHeader.getByRole('navigation', { name: 'Breadcrumb' })
+  await expect(breadcrumb).toHaveText('Tasks')
+  await expect(breadcrumb).not.toContainText(fullTaskID)
   await expect(fullHeader).not.toContainText('Short task')
-  await expect(page.getByRole('heading', { name: 'Short task', level: 1 })).toHaveCount(1)
   // Relationships live in the explorer panel now, not in a card on the page;
   // the detail surfaces carry the affordance only.
   await expect(page.getByRole('button', { name: 'Knowledge explorer' })).toBeVisible()
@@ -2401,6 +2409,122 @@ test('task detail headers show the task name while routes and API lookup keep us
   ]
   for (const row of rows) await test.step(row.name, row.run)
   expect(preferenceReads).toBe(0)
+
+  // A first task read that fails. The page tells a missing task from every
+  // other failure by the answer's status and code, never by its words. The
+  // workspace stays listed in each row, so the address opens the task read.
+  const failure = page.getByRole('alert').filter({ has: page.getByRole('heading', { level: 2 }) })
+  const missingNote = 'It may have moved to another workspace, or the link may be wrong.'
+  const cachedFailure = (taskId: string) =>
+    withQueryClient(
+      page,
+      (client, key) => {
+        const state = client.getQueryState(key) as unknown as {
+          status: string
+          fetchStatus: string
+          error: { status?: number; code?: string; message: string } | null
+        }
+        return {
+          read: `${state.status}, ${state.fetchStatus}`,
+          status: state.error?.status,
+          code: state.error?.code,
+          message: state.error?.message,
+        }
+      },
+      ['task', 'demo', taskId],
+    )
+  const text = 'text/plain; charset=utf-8'
+  const json = 'application/json'
+  const failedReads = [
+    {
+      name: 'a plain 404 is a missing task, read once and offered no retry',
+      taskId: 'missing-plain',
+      answer: { status: 404, contentType: text, body: 'task not found\n' },
+      cached: { status: 404, code: undefined, message: 'task not found' },
+      missing: true,
+    },
+    {
+      name: 'a plain 404 with other text is a missing task',
+      taskId: 'missing-reworded',
+      answer: { status: 404, contentType: text, body: 'gone elsewhere\n' },
+      cached: { status: 404, code: undefined, message: 'gone elsewhere' },
+      missing: true,
+    },
+    {
+      name: 'a 404 that names a hidden workspace in its body can be read again',
+      taskId: 'hidden-body',
+      answer: {
+        status: 404,
+        contentType: json,
+        body: JSON.stringify({ error: 'workspace_not_found', detail: 'Not visible.' }),
+      },
+      cached: { status: 404, code: 'workspace_not_found', message: 'Not visible.' },
+      missing: false,
+    },
+    {
+      name: 'a 404 that names a hidden workspace in its header can be read again',
+      taskId: 'hidden-header',
+      answer: { status: 404, headers: { 'X-Conveyor-Error-Code': 'workspace_not_found' }, body: '' },
+      cached: { status: 404, code: 'workspace_not_found', message: 'Not Found' },
+      missing: false,
+    },
+    {
+      name: 'a 500 that says "task not found" can be read again, and one press loads the task',
+      taskId: 'failed-server',
+      answer: { status: 500, contentType: text, body: 'task not found\n' },
+      cached: { status: 500, code: undefined, message: 'task not found' },
+      missing: false,
+      recovers: true,
+    },
+    {
+      name: 'a 404 with another code is a missing task, and the header code wins over the body',
+      taskId: 'missing-other-code',
+      answer: {
+        status: 404,
+        contentType: json,
+        headers: { 'X-Conveyor-Error-Code': 'future_code' },
+        body: JSON.stringify({ error: 'workspace_not_found', detail: 'Not visible.' }),
+      },
+      cached: { status: 404, code: 'future_code', message: 'Not visible.' },
+      missing: true,
+    },
+  ]
+  for (const row of failedReads) {
+    await test.step(row.name, async () => {
+      let reads = 0
+      const isTaskRead = (url: URL) =>
+        url.pathname === `/v1/tasks/${row.taskId}/activity` &&
+        url.searchParams.get('view') === 'bounded' &&
+        url.searchParams.get('workspace_id') === 'demo'
+      await page.route(isTaskRead, (route) => {
+        reads++
+        return route.fulfill(row.recovers && reads > 2 ? { json: activity(row.taskId, false) } : row.answer)
+      })
+      await page.goto(`/w/demo/tasks/${row.taskId}/full`)
+      await expect(failure.getByRole('heading', { level: 2 })).toBeVisible()
+      // An idle query in error has no automatic retry left, so the count is final.
+      await expect.poll(async () => (await cachedFailure(row.taskId)).read).toBe('error, idle')
+      const title = row.missing ? 'Task not found' : 'Could not load this task'
+      await expect(failure.getByRole('heading', { level: 2, name: title, exact: true })).toBeVisible()
+      const retry = failure.getByRole('button', { name: 'Try again', exact: true })
+      if (row.missing) {
+        await expect(failure).toContainText(missingNote)
+        await expect(failure.getByRole('button')).toHaveCount(0)
+      } else {
+        await expect(retry).toBeEnabled()
+      }
+      expect(reads).toBe(row.missing ? 1 : 2)
+      expect(await cachedFailure(row.taskId)).toEqual({ read: 'error, idle', ...row.cached })
+      await expect(breadcrumb).toHaveText('Tasks')
+      if (!row.recovers) return
+      const third = page.waitForResponse((response) => isTaskRead(new URL(response.url())) && response.ok())
+      await retry.click()
+      await third
+      await expect(fullHeading).toBeVisible()
+      await expect(failure).toHaveCount(0)
+      expect(reads).toBe(3)
+    })
+  }
 })
 
 test('recovery authorization refusal renders the API message instead of its JSON envelope', async ({ page }) => {
@@ -5904,8 +6028,8 @@ async function expectDecisionStopCards(page: Page) {
   }
 }
 
-// A blocked task with one waiting and one merged dependency, an agent prompt,
-// attached context, and a plan, served with a stated wait on another task.
+// The blocked task has two dependencies, a prompt, a plan, context and one text
+// attachment.
 const blockedSummary = 'Server summary: this task waits for Backend contract to merge.'
 async function routeBlockedLayout(page: Page, planActs?: PlanActs) {
   await page.route('**/v1/tasks/blocked-refresh/activity*', async (route) => {
@@ -5923,6 +6047,18 @@ async function routeBlockedLayout(page: Page, planActs?: PlanActs) {
         { id: 'design-layout', title: 'Task detail layout', version: 81 },
       ],
     }
+    item.attachments = [
+      {
+        id: 'note',
+        workspace: 'demo',
+        task_id: 'blocked-refresh',
+        role: 'task_context',
+        name: 'note.txt',
+        content_type: 'text/plain',
+        size_bytes: 4,
+        created_at: createdAt,
+      },
+    ]
     await route.fulfill({ json: item })
   })
   await page.route('**/v1/tasks/blocked-refresh/next-action', (route) =>
@@ -5940,14 +6076,58 @@ async function routeBlockedLayout(page: Page, planActs?: PlanActs) {
   )
 }
 
-// Both routes read in one order: title and description, next action, agent
-// prompt, properties, dependency list, plan, context, attachments, activity.
-// From lg up the full page keeps properties, dependencies, and context in its
-// side column. A task that only waits on other tasks shows no next-action card
-// and no summary; its status and its dependency list, blocking rows first,
-// state the wait. Context starts closed and opens to its linked rows
-// (component-web-task-surfaces invariants 32, 76, 77, and 78; component-next-action
-// invariant 33; req-operator-next-action AC-7.1; DEC-192).
+// Tabs from the last control in the full page's header to the Timeline tab. It
+// returns the sections in the order that focus enters them, and one named
+// control of each section in the order that focus reaches it. A section that
+// focus returns to appears twice, and a stop outside every section keeps its own
+// name, so either one changes the result.
+async function tabWalk(page: Page) {
+  await page.evaluate(() => {
+    const controls = [
+      ...document.querySelectorAll<HTMLElement>('header:has([aria-label="Back to Tasks"]) :is(a, button)'),
+    ].filter((control) => control.tabIndex >= 0 && !control.matches(':disabled'))
+    controls.at(-1)!.focus()
+  })
+  const stops: { section: string; control: string }[] = []
+  for (let step = 0; step < 60 && stops.at(-1)?.control !== 'Timeline'; step++) {
+    await page.keyboard.press('Tab')
+    const stop = await page.evaluate(() => {
+      const focused = document.activeElement
+      // A scroll container can take focus itself, and it is no control.
+      if (!focused || focused.matches('[aria-label="Task content"], [data-task-rail]')) return null
+      const name = (focused.getAttribute('aria-label') ?? focused.textContent ?? '').trim()
+      const within = (selector: string) => focused.closest(selector) !== null
+      const section = document.querySelector('h1')?.parentElement?.contains(focused)
+        ? 'identity'
+        : within('[aria-label="Agent prompt"]')
+          ? 'prompt'
+          : within('[aria-label="Properties"]')
+            ? 'properties'
+            : within('[aria-label="Depends on"]')
+              ? 'dependencies'
+              : within('[aria-label="Execution plan"]')
+                ? 'plan'
+                : within('[aria-label="Attached context"]')
+                  ? 'context'
+                  : name === 'Expand note.txt'
+                    ? 'attachments'
+                    : within('[aria-label="Activity"]')
+                      ? 'activity'
+                      : `outside: ${name || focused.tagName}`
+      return { section, control: section === 'context' ? name.replace(/^Context.*/, 'Context') : name }
+    })
+    if (stop) stops.push(stop)
+  }
+  const named =
+    /^(Task status: .*|Show agent prompt|Copy task ID|.* · (Waiting|Satisfied)|Change plan state|Context|Expand note\.txt|Timeline)$/
+  return {
+    sections: stops.map((stop) => stop.section).filter((section, index, all) => section !== all[index - 1]),
+    controls: stops.map((stop) => stop.control).filter((control) => named.test(control)),
+  }
+}
+
+// Both routes follow the same reading order. Dependencies explain the wait
+// without a next-action card.
 test('task detail reads in one order on both routes, and a blocked task shows its dependency list instead of a card', async ({
   page,
 }) => {
@@ -5955,43 +6135,110 @@ test('task detail reads in one order on both routes, and a blocked task shows it
   await routeBlockedLayout(page, { set_needed: false, set_not_required: true, attach: false })
   const top = async (locator: Locator) => (await locator.boundingBox())?.y ?? Number.NaN
   const left = async (locator: Locator) => (await locator.boundingBox())?.x ?? Number.NaN
-  const sections = (scope: Page | Locator) => [
-    scope.getByRole('heading', { name: 'Short task' }),
-    scope.getByRole('region', { name: 'Agent prompt' }),
-    scope.getByText('Repository', { exact: true }),
-    scope.getByRole('region', { name: 'Depends on' }),
-    scope.getByRole('region', { name: 'Execution plan' }),
-    scope.getByRole('region', { name: 'Attached context' }),
-    scope.getByLabel('Task activity view'),
-  ]
+  const sections = (scope: Page | Locator): Record<string, Locator> => ({
+    title: scope.getByRole('heading', { name: 'Short task' }),
+    description: scope.getByText('A short description.', { exact: true }),
+    prompt: scope.getByRole('region', { name: 'Agent prompt' }),
+    properties: scope.getByText('Repository', { exact: true }),
+    dependencies: scope.getByRole('region', { name: 'Depends on' }),
+    plan: scope.getByRole('region', { name: 'Execution plan' }),
+    context: scope.getByRole('region', { name: 'Attached context' }),
+    attachments: scope.getByRole('button', { name: 'Expand note.txt' }),
+    activity: scope.getByLabel('Task activity view'),
+  })
+  await installQueryClientProbe(page)
   for (const [route, width] of [
     ['', 375],
     ['', 1440],
     ['/full', 375],
+    ['/full', 1440],
   ] as const) {
+    const at = `${route || 'sheet'} at ${width}`
     await page.setViewportSize({ width, height: 900 })
+    const answered = page.waitForResponse(
+      (response) => new URL(response.url()).pathname === '/v1/tasks/blocked-refresh/next-action',
+    )
     await page.goto(`/w/demo/tasks/blocked-refresh${route}`)
+    await answered
     const scope = route ? page : page.getByRole('dialog', { name: 'Task detail' })
-    const ordered = sections(scope)
-    for (const section of ordered) await expect(section, `${route || 'sheet'} at ${width}`).toBeVisible()
-    const tops: number[] = []
-    for (const section of ordered) tops.push(await top(section))
-    expect(tops, `${route || 'sheet'} at ${width} reads in order`).toEqual([...tops].sort((a, b) => a - b))
-    // The document holds the sections in the same order, so assistive
-    // technology reads them as they show; no CSS order reorders them.
-    const handles = await Promise.all(ordered.map((section) => section.elementHandle()))
-    expect(
+    const placed = sections(scope)
+    const order = Object.keys(placed)
+    for (const section of Object.values(placed)) await expect(section, at).toBeVisible()
+    await expect(scope.getByRole('button', { name: 'Change plan state' })).toBeVisible()
+    await expect(scope.getByRole('button', { name: 'Subscribe', exact: true })).toBeEnabled()
+    // The page holds the served wait, so a missing card is a choice and not a
+    // read still on its way.
+    await expect
+      .poll(() =>
+        withQueryClient(
+          page,
+          (client, key) =>
+            (
+              client
+                .getQueryCache()
+                .getAll()
+                .find((query) => JSON.stringify(query.queryKey) === JSON.stringify(key))?.state.data as
+                | { kind?: string }
+                | undefined
+            )?.kind,
+          ['next-action', 'demo', 'blocked-refresh'],
+        ),
+      )
+      .toBe('blocked')
+    if (!route) await waitForSheetSettled(page.getByRole('dialog', { name: 'Task detail' }))
+
+    // Check DOM order independently of column positions.
+    const handles = await Promise.all(Object.values(placed).map((section) => section.elementHandle()))
+    const dom = (
       await page.evaluate(
         (elements) =>
-          elements.every(
-            (element, index) =>
-              index === 0 ||
-              (elements[index - 1]!.compareDocumentPosition(element!) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0,
-          ),
+          elements
+            .map((element, index) => ({ element: element!, index }))
+            .sort((a, b) => (a.element.compareDocumentPosition(b.element) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1))
+            .map(({ index }) => index),
         handles,
-      ),
-      `${route || 'sheet'} at ${width} holds the sections in reading order in the DOM`,
-    ).toBe(true)
+      )
+    ).map((index) => order[index]!)
+    if (route) {
+      // At both widths Tab reaches the plan before context, attachments and
+      // activity. The walk starts at the last header control, and both traces
+      // are read before either is checked.
+      const tab = await tabWalk(page)
+      expect({ dom, sections: tab.sections, controls: tab.controls }, at).toEqual({
+        dom: order,
+        sections: ['identity', 'prompt', 'properties', 'dependencies', 'plan', 'context', 'attachments', 'activity'],
+        controls: [
+          'Task status: Blocked',
+          'Show agent prompt',
+          'Copy task ID',
+          'Backend contract · Waiting',
+          'Persistence · Satisfied',
+          'Change plan state',
+          'Context',
+          'Expand note.txt',
+          'Timeline',
+        ],
+      })
+    } else expect(dom, at).toEqual(order)
+
+    if (route && width === 1440) {
+      // Check the wide rail separately from reading order.
+      const reading = await left(placed.plan!)
+      for (const name of ['Properties', 'Depends on', 'Attached context'])
+        expect(await left(page.getByRole('region', { name })), name).toBeGreaterThan(reading + 400)
+      expect(await left(placed.attachments!), 'attachment').toBeGreaterThan(reading + 400)
+      expect(await top(placed.prompt!)).toBeLessThan(await top(placed.plan!))
+      expect(await top(placed.plan!)).toBeLessThan(await top(placed.activity!))
+      // Context sits directly under the dependencies, beside the reading column.
+      const above = (await placed.dependencies!.boundingBox())!
+      const gap = (await top(placed.context!)) - (above.y + above.height)
+      expect(gap, 'space between dependencies and context').toBeGreaterThan(0)
+      expect(gap, 'space between dependencies and context').toBeLessThanOrEqual(24)
+    } else {
+      const tops: number[] = []
+      for (const section of Object.values(placed)) tops.push(await top(section))
+      expect(tops, `${at} reads in order`).toEqual([...tops].sort((a, b) => a - b))
+    }
 
     await expect(scope.getByRole('region', { name: 'Next action' })).toHaveCount(0)
     await expect(scope.getByText(blockedSummary)).toHaveCount(0)
@@ -6015,47 +6262,7 @@ test('task detail reads in one order on both routes, and a blocked task shows it
     await expect(scope.getByRole('link', { name: 'Confirmed product outcome' })).toBeHidden()
   }
 
-  // Below lg, Tab follows the reading order on the full page: from the last
-  // dependency row, focus reaches the plan's act, then context, then the
-  // activity view, and never steps back to an earlier section.
-  await page.setViewportSize({ width: 375, height: 900 })
-  await page.goto('/w/demo/tasks/blocked-refresh/full')
-  await expect(page.getByRole('button', { name: 'Change plan state' })).toBeVisible()
-  await page.getByRole('link', { name: 'Persistence · Satisfied' }).focus()
-  const stops: string[] = []
-  for (let step = 0; step < 20 && stops.at(-1) !== 'activity'; step++) {
-    await page.keyboard.press('Tab')
-    stops.push(
-      await page.evaluate(() => {
-        const focused = document.activeElement
-        if (focused?.closest('[aria-label="Execution plan"]')) return 'plan'
-        if (focused?.closest('[aria-label="Attached context"]')) return 'context'
-        if (focused?.closest('[aria-label="Task activity view"]')) return 'activity'
-        return focused?.closest('[aria-label]')?.getAttribute('aria-label') ?? focused?.tagName ?? ''
-      }),
-    )
-  }
-  expect(
-    stops.filter((stop, index) => stop !== stops[index - 1]),
-    `Tab stops: ${stops.join(' → ')}`,
-  ).toEqual(['plan', 'context', 'activity'])
-
-  // From lg up the full page keeps properties, dependencies, and context in
-  // the side column, beside a reading column that holds the prompt and plan.
-  await page.setViewportSize({ width: 1440, height: 900 })
-  await page.goto('/w/demo/tasks/blocked-refresh/full')
-  const reading = await left(page.getByRole('region', { name: 'Execution plan' }))
-  for (const name of ['Properties', 'Depends on', 'Attached context'])
-    expect(await left(page.getByRole('region', { name })), name).toBeGreaterThan(reading + 400)
-  expect(await top(page.getByRole('region', { name: 'Agent prompt' }))).toBeLessThan(
-    await top(page.getByRole('region', { name: 'Execution plan' })),
-  )
-  expect(await top(page.getByRole('region', { name: 'Execution plan' }))).toBeLessThan(
-    await top(page.getByLabel('Task activity view')),
-  )
-
-  // The context section starts closed, headed by its counts of outcomes and
-  // guidance, and opens to its rows and their links (invariant 78).
+  // Context starts closed and opens to its document links.
   await page.goto('/w/demo/tasks/attached-context/full')
   const context = page.getByRole('region', { name: 'Attached context' })
   const toggle = context.getByRole('button', { name: /Context/ })
