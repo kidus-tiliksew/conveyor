@@ -644,6 +644,8 @@ func TestAccountStatusWaitIntegration(t *testing.T) {
 		events := countRows(t, st, `SELECT COUNT(*) FROM deployment_events`)
 		if result, err := act(ctx); !errors.Is(err, store.ErrRetryable) || !reflect.DeepEqual(result, store.AccountStatusResult{}) {
 			t.Fatalf("an act that cannot see a claimed row answered %+v, %v", result, err)
+		} else if strings.Contains(err.Error(), workspace) {
+			t.Fatal("the error of an act names a workspace that the administrator may not see")
 		}
 		if after := countRows(t, st, `SELECT COUNT(*) FROM deployment_events`); after != events {
 			t.Fatalf("an act that cannot see a claimed row recorded %d events", after-events)

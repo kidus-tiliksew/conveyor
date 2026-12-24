@@ -372,7 +372,13 @@ func (s *Store) setAccountStatus(ctx context.Context, email, status string) (sto
 				return err
 			}
 			for _, id := range operated {
-				if _, err := claimWorkspaceAccess(ctx, tx, id); err != nil {
+				_, err := claimWorkspaceAccess(ctx, tx, id)
+				if errors.Is(err, store.ErrRetryable) {
+					// The claim's own error names the workspace, and the
+					// administrator may have no role there.
+					return fmt.Errorf("%w: the last access change of an operated workspace is not visible", store.ErrRetryable)
+				}
+				if err != nil {
 					return translateBackendConflict(err)
 				}
 			}
