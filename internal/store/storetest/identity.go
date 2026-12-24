@@ -8,6 +8,7 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -187,6 +188,7 @@ func runInvitationSessions(t *testing.T, x Fixture) {
 	requireOK(t, err)
 	t.Run("HostLocalIssueLinkAdmission", func(t *testing.T) { runHostLocalIssueLinkAdmission(t, x, ctx, owner) })
 	t.Run("ScopedResend", func(t *testing.T) { runScopedResend(t, x, ctx, owner) })
+	t.Run("RevokedInvitationLinks", func(t *testing.T) { runRevokedInvitationLinks(t, x, ctx, owner) })
 	t.Run("RedemptionActor", func(t *testing.T) { runRedemptionActor(t, x, ctx, owner) })
 	t.Run("ResendSerialization", func(t *testing.T) { runResendSerialization(t, x, ctx) })
 	t.Run("SessionRefresh", func(t *testing.T) { runSessionRefresh(t, x, ctx) })
@@ -1049,6 +1051,500 @@ func runScopedResend(t *testing.T, x Fixture, ctx context.Context, owner core.Id
 	}
 	if got := len(workspaceEventsOf(t, x, x.Workspace, "workspace.invitation_resent")) - resentBefore; got != 1 {
 		t.Fatalf("resend events after consumption=%d", got)
+	}
+}
+
+// revocationCase reads the stored rows and both ledgers around each act of the
+// revoked-link cases, so a case proves what an act changed and what it left.
+type revocationCase struct {
+	x      Fixture
+	st     store.Backend
+	ctx    context.Context
+	owner  core.IdentityUser
+	second string
+}
+
+// revocationState is everything a revocation or a redemption of one email can
+// change: the email's rows, the deployment ledger, and the membership ledger of
+// both workspaces.
+type revocationState struct {
+	rows       []RevocationRow
+	deployment []core.Event
+	workspace  map[string][]core.Event
+}
+
+func (c revocationCase) state(t *testing.T, email string) revocationState {
+	t.Helper()
+	state := revocationState{
+		rows:       c.x.RevocationSnapshot(t, c.ctx, email),
+		deployment: c.x.DeploymentEvents(t, c.ctx, ""),
+		workspace:  map[string][]core.Event{},
+	}
+	for _, workspace := range []string{c.x.Workspace, c.second} {
+		events, err := c.x.WorkspaceEvents(store.WithWorkspace(c.x.Context, workspace), "workspace.")
+		requireOK(t, err)
+		state.workspace[workspace] = events
+	}
+	return state
+}
+
+func (s revocationState) table(name string) []RevocationRow {
+	var out []RevocationRow
+	for _, row := range s.rows {
+		if row.Table == name {
+			out = append(out, row)
+		}
+	}
+	return out
+}
+
+func (s revocationState) roles(table string) map[string]core.WorkspaceRole {
+	out := map[string]core.WorkspaceRole{}
+	for _, row := range s.table(table) {
+		out[row.ID] = core.WorkspaceRole(row.Value)
+	}
+	return out
+}
+
+// requireSameRows names the table and keys of rows that differ and never
+// prints a stored column, because a row holds digests.
+func requireSameRows(t *testing.T, what string, before, after []RevocationRow) {
+	t.Helper()
+	if slices.Equal(before, after) {
+		return
+	}
+	var changed []string
+	for _, row := range before {
+		if !slices.Contains(after, row) {
+			changed = append(changed, "before "+row.Table+" "+row.ID)
+		}
+	}
+	for _, row := range after {
+		if !slices.Contains(before, row) {
+			changed = append(changed, "after "+row.Table+" "+row.ID)
+		}
+	}
+	t.Fatalf("%s: stored rows differ: %v", what, changed)
+}
+
+// requireAppended returns the events after holds beyond before, and fails when
+// an earlier event is missing or changed.
+func requireAppended(t *testing.T, what string, before, after []core.Event) []core.Event {
+	t.Helper()
+	earlier := map[int64]core.Event{}
+	for _, event := range before {
+		earlier[event.ID] = event
+	}
+	var added []core.Event
+	for _, event := range after {
+		known, ok := earlier[event.ID]
+		if !ok {
+			added = append(added, event)
+			continue
+		}
+		if !reflect.DeepEqual(known, event) {
+			t.Fatalf("%s: recorded event %d changed", what, event.ID)
+		}
+		delete(earlier, event.ID)
+	}
+	if len(earlier) != 0 {
+		t.Fatalf("%s: %d recorded events disappeared", what, len(earlier))
+	}
+	return added
+}
+
+func requireSameState(t *testing.T, what string, before, after revocationState) {
+	t.Helper()
+	requireSameRows(t, what, before.rows, after.rows)
+	if added := requireAppended(t, what+" deployment ledger", before.deployment, after.deployment); len(added) != 0 {
+		t.Fatalf("%s: %d deployment events recorded, first %s", what, len(added), added[0].Kind)
+	}
+	for workspace := range before.workspace {
+		if added := requireAppended(t, what+" ledger of "+workspace, before.workspace[workspace], after.workspace[workspace]); len(added) != 0 {
+			t.Fatalf("%s: %d events recorded in %s, first %s", what, len(added), workspace, added[0].Kind)
+		}
+	}
+}
+
+func eventsNaming(t *testing.T, events []core.Event, kind, key, value string) []core.Event {
+	t.Helper()
+	var out []core.Event
+	for _, event := range events {
+		if event.Kind == kind && eventPayload(t, event)[key] == value {
+			out = append(out, event)
+		}
+	}
+	return out
+}
+
+func (c revocationCase) grant(t *testing.T, email, workspace string, role core.WorkspaceRole) {
+	t.Helper()
+	granted, err := c.st.GrantWorkspaceRole(c.ctx, email, workspace, role)
+	requireOK(t, err)
+	if !granted.Invitation {
+		t.Fatalf("grant to %s in %s left no pending invitation", email, workspace)
+	}
+}
+
+func (c revocationCase) pending(t *testing.T, email, workspace string) bool {
+	t.Helper()
+	invitations, err := c.st.ListWorkspaceInvitations(c.ctx, workspace)
+	requireOK(t, err)
+	return slices.ContainsFunc(invitations, func(item core.WorkspaceInvitation) bool { return item.Email == email })
+}
+
+// issued proves that the link just returned is the email's one unused stored
+// link, that it has not expired, and that the ledger names every stored link of
+// the email exactly once. It returns the stored row.
+func (c revocationCase) issued(t *testing.T, email string, link core.IssuedSignInLink) RevocationRow {
+	t.Helper()
+	state := c.state(t, email)
+	var live []RevocationRow
+	for _, row := range state.table(RevocationLinks) {
+		if row.RedeemedAt.IsZero() {
+			live = append(live, row)
+		}
+		if got := len(eventsNaming(t, state.deployment, "identity.signin_link_issued", "signin_link_id", row.ID)); got != 1 {
+			t.Fatalf("link %s has %d issued events, want 1", row.ID, got)
+		}
+	}
+	if named := eventsNaming(t, state.deployment, "identity.signin_link_issued", "email", email); len(named) != len(state.table(RevocationLinks)) {
+		t.Fatalf("%d issued events name %s, want one for each of %d links", len(named), email, len(state.table(RevocationLinks)))
+	}
+	if link.Email != email || link.Value == "" || len(live) != 1 || !live[0].ExpiresAt.After(time.Now()) {
+		t.Fatalf("issued link for %q has a value=%v and %d unused stored rows, want one that has not expired", link.Email, link.Value != "", len(live))
+	}
+	return live[0]
+}
+
+// revoke revokes the email's invitation in workspace through a padded,
+// mixed-case address, and returns a check of what the revocation stored. A case
+// tries the old link first and runs the check after it: the check reads the
+// state from before that attempt. It proves that the invitation is the only one
+// removed, that every unused link of the email ended and nothing else in a link
+// moved, and that exactly one revocation event was recorded.
+func (c revocationCase) revoke(t *testing.T, email, workspace string) func(*testing.T) {
+	t.Helper()
+	before := c.state(t, email)
+	name, _, _ := strings.Cut(email, "@")
+	requireOK(t, c.st.RevokeWorkspaceInvitation(c.ctx, "  "+strings.ToUpper(name)+"@Example.TEST ", workspace))
+	after := c.state(t, email)
+	return func(t *testing.T) {
+		t.Helper()
+		c.requireRevoked(t, email, workspace, before, after)
+	}
+}
+
+func (c revocationCase) requireRevoked(t *testing.T, email, workspace string, before, after revocationState) {
+	t.Helper()
+	for _, table := range []string{RevocationUsers, RevocationSessions, RevocationBindings} {
+		requireSameRows(t, "revocation", before.table(table), after.table(table))
+	}
+	kept := slices.DeleteFunc(before.table(RevocationInvitations), func(row RevocationRow) bool { return row.ID == workspace })
+	requireSameRows(t, "revocation in "+workspace, kept, after.table(RevocationInvitations))
+	if len(kept) != len(before.table(RevocationInvitations))-1 || c.pending(t, email, workspace) {
+		t.Fatalf("invitation for %s in %s was not the one removed", email, workspace)
+	}
+	links, ended := before.table(RevocationLinks), after.table(RevocationLinks)
+	if len(links) != len(ended) {
+		t.Fatalf("revocation left %d stored links of %d", len(ended), len(links))
+	}
+	for i, link := range links {
+		if !link.RedeemedAt.IsZero() {
+			requireSameRows(t, "revocation of a used link", links[i:i+1], ended[i:i+1])
+			continue
+		}
+		if ended[i].RedeemedAt.IsZero() {
+			t.Fatalf("link %s is still unused after the revocation", link.ID)
+		}
+		if ended[i].ID != link.ID || ended[i].UserID != link.UserID || !ended[i].ExpiresAt.Equal(link.ExpiresAt) {
+			t.Fatalf("revocation changed more than the use time of link %s", link.ID)
+		}
+	}
+
+	if added := requireAppended(t, "revocation deployment ledger", before.deployment, after.deployment); len(added) != 0 {
+		t.Fatalf("revocation recorded %d deployment events, first %s", len(added), added[0].Kind)
+	}
+	for scope := range before.workspace {
+		added := requireAppended(t, "revocation ledger of "+scope, before.workspace[scope], after.workspace[scope])
+		if scope != workspace {
+			if len(added) != 0 {
+				t.Fatalf("revocation recorded %d events in %s", len(added), scope)
+			}
+			continue
+		}
+		if len(added) != 1 || added[0].Kind != "workspace.membership_revoked" || added[0].ActorID != store.UserActorID(c.owner.ID) || added[0].ActorRole != core.ActorUser {
+			t.Fatalf("revocation events=%+v, want one revocation by the operator", added)
+		}
+		if payload := requirePayload(t, added[0], map[string]any{"workspace_id": workspace, "email": email, "invitation": true, "revoked_by": c.owner.ID}); len(payload) != 4 {
+			t.Fatalf("revocation payload=%v, want its four fields", payload)
+		}
+	}
+}
+
+// refused proves that link opens nothing: the answer of a used link, empty
+// results, and no change to any row or ledger.
+func (c revocationCase) refused(t *testing.T, email string, link core.IssuedSignInLink, row RevocationRow) revocationState {
+	t.Helper()
+	before := c.state(t, email)
+	session, user, err := c.st.RedeemSignInLink(c.ctx, link.Value)
+	if !errors.Is(err, core.ErrInvalidCredential) {
+		t.Fatalf("revoked link %s still redeems or fails otherwise: error=%v, want the invalid credential error", row.ID, err)
+	}
+	if session != (core.DashboardSession{}) || user != (core.IdentityUser{}) {
+		t.Fatalf("refused redemption of link %s returned session %q for account %q", row.ID, session.ID, user.ID)
+	}
+	after := c.state(t, email)
+	requireSameState(t, "refused redemption", before, after)
+	if got := len(eventsNaming(t, after.deployment, "identity.signin_link_redeemed", "signin_link_id", row.ID)); got != 0 {
+		t.Fatalf("refused link %s has %d redemption events", row.ID, got)
+	}
+	return after
+}
+
+// redeemed proves that link works: one active account, one new session that
+// verifies, the wanted bindings, one redemption grant for each consumed
+// invitation, and one event each for the redemption and the session.
+func (c revocationCase) redeemed(t *testing.T, email string, link core.IssuedSignInLink, row RevocationRow, bindings map[string]core.WorkspaceRole) {
+	t.Helper()
+	before := c.state(t, email)
+	session, user, err := c.st.RedeemSignInLink(c.ctx, link.Value)
+	requireOK(t, err)
+	after := c.state(t, email)
+
+	users := after.table(RevocationUsers)
+	if len(users) != 1 || users[0].ID != user.ID || users[0].Value != "active" || user.Email != email {
+		t.Fatalf("redemption for %s left %d accounts and returned account %q", email, len(users), user.ID)
+	}
+	var opened []RevocationRow
+	for _, stored := range after.table(RevocationSessions) {
+		if !slices.Contains(before.table(RevocationSessions), stored) {
+			opened = append(opened, stored)
+		}
+	}
+	if len(opened) != 1 || opened[0].ID != session.ID || opened[0].UserID != user.ID {
+		t.Fatalf("redemption for %s stored %d new sessions, want the returned one", email, len(opened))
+	}
+	auth, err := c.st.VerifyDashboardSession(c.ctx, session.Value)
+	requireOK(t, err)
+	if auth.OwnerUserID != user.ID {
+		t.Fatalf("session owner=%s want %s", auth.OwnerUserID, user.ID)
+	}
+	if got := after.roles(RevocationBindings); !maps.Equal(got, bindings) {
+		t.Fatalf("bindings after the redemption=%v want %v", got, bindings)
+	}
+	if left := after.roles(RevocationInvitations); len(left) != 0 {
+		t.Fatalf("invitations after the redemption=%v want none", left)
+	}
+	for _, stored := range after.table(RevocationLinks) {
+		if stored.ID == row.ID && (stored.RedeemedAt.IsZero() || stored.UserID != user.ID) {
+			t.Fatalf("redeemed link %s is unused=%v and names account %q", row.ID, stored.RedeemedAt.IsZero(), stored.UserID)
+		}
+	}
+
+	actor := store.UserActorID(user.ID)
+	invited := before.roles(RevocationInvitations)
+	for scope := range before.workspace {
+		added := requireAppended(t, "redemption ledger of "+scope, before.workspace[scope], after.workspace[scope])
+		role, consumed := invited[scope]
+		if !consumed {
+			if len(added) != 0 {
+				t.Fatalf("redemption recorded %d events in %s, which held no invitation", len(added), scope)
+			}
+			continue
+		}
+		if len(added) != 1 || added[0].Kind != "workspace.membership_granted" || added[0].ActorID != actor {
+			t.Fatalf("redemption events in %s=%+v, want one grant by the account", scope, added)
+		}
+		requirePayload(t, added[0], map[string]any{"workspace_id": scope, "user_id": user.ID, "email": email, "role": role, "redemption": true})
+	}
+	added := requireAppended(t, "redemption deployment ledger", before.deployment, after.deployment)
+	if len(added) != 2 || len(eventsNaming(t, added, "identity.signin_link_redeemed", "signin_link_id", row.ID)) != 1 ||
+		len(eventsNaming(t, added, "identity.dashboard_session_created", "session_id", session.ID)) != 1 ||
+		added[0].ActorID != actor || added[1].ActorID != actor {
+		t.Fatalf("redemption recorded %d deployment events, want one redemption and one session by the account", len(added))
+	}
+}
+
+// fresh redeems a new address through the same reads, so a case that proves a
+// refusal also proves that those reads see an account, a session and a role.
+func (c revocationCase) fresh(t *testing.T, email string) {
+	t.Helper()
+	c.grant(t, email, c.x.Workspace, core.WorkspaceRoleViewer)
+	link, err := c.st.IssueInvitationSignInLink(c.ctx, c.x.Workspace, email, store.SignInLinkInvitation)
+	requireOK(t, err)
+	c.redeemed(t, email, link, c.issued(t, email, link), map[string]core.WorkspaceRole{c.x.Workspace: core.WorkspaceRoleViewer})
+}
+
+// runRevokedInvitationLinks checks that revoking an invitation ends every
+// unused sign-in link of its email, whoever issued the link and whatever
+// account it names, and that it leaves other invitations and other addresses
+// alone. Each case uses its own address.
+func runRevokedInvitationLinks(t *testing.T, x Fixture, ctx context.Context, owner core.IdentityUser) {
+	if x.DeploymentEvents == nil || x.ReactivateUser == nil || x.RevocationSnapshot == nil || x.WorkspaceEvents == nil {
+		t.Fatal("conformance fixture must provide DeploymentEvents, ReactivateUser, RevocationSnapshot, and WorkspaceEvents for the revoked link cases")
+	}
+	c := revocationCase{x: x, st: x.Backend, ctx: ctx, owner: owner, second: newForeignWorkspace(t, x, "revoked-links")}
+	first := x.Workspace
+	for _, test := range []struct {
+		name, email string
+		// twin redeems a separate new address after the case.
+		twin bool
+		run  func(t *testing.T, email string)
+	}{
+		{"New", "revoked-new@example.test", true, func(t *testing.T, email string) {
+			c.grant(t, email, first, core.WorkspaceRoleViewer)
+			if !c.pending(t, email, first) {
+				t.Fatal("granted invitation is not pending")
+			}
+			link, err := c.st.IssueInvitationSignInLink(ctx, first, email, store.SignInLinkInvitation)
+			requireOK(t, err)
+			row := c.issued(t, email, link)
+			requireRevoked := c.revoke(t, email, first)
+			after := c.refused(t, email, link, row)
+			requireRevoked(t)
+			if users, sessions, bindings := after.table(RevocationUsers), after.table(RevocationSessions), after.table(RevocationBindings); len(users)+len(sessions)+len(bindings) != 0 {
+				t.Fatalf("revoked link left accounts=%d sessions=%d bindings=%d", len(users), len(sessions), len(bindings))
+			}
+		}},
+		{"Missing", "revoked-missing@example.test", true, func(t *testing.T, email string) {
+			c.grant(t, email, c.second, core.WorkspaceRoleContributor)
+			link, err := c.st.IssueInvitationSignInLink(ctx, c.second, email, store.SignInLinkInvitation)
+			requireOK(t, err)
+			row := c.issued(t, email, link)
+			before := c.state(t, email)
+			if err := c.st.RevokeWorkspaceInvitation(ctx, email, first); !errors.Is(err, store.ErrNotFound) {
+				t.Fatalf("revocation of an absent invitation error=%v, want not found", err)
+			}
+			requireSameState(t, "refused revocation", before, c.state(t, email))
+			c.redeemed(t, email, link, row, map[string]core.WorkspaceRole{c.second: core.WorkspaceRoleContributor})
+		}},
+		{"Two", "revoked-two@example.test", true, func(t *testing.T, email string) {
+			c.grant(t, email, first, core.WorkspaceRoleViewer)
+			c.grant(t, email, c.second, core.WorkspaceRoleExecutor)
+			old, err := c.st.IssueInvitationSignInLink(ctx, first, email, store.SignInLinkInvitation)
+			requireOK(t, err)
+			row := c.issued(t, email, old)
+			requireRevoked := c.revoke(t, email, first)
+			after := c.refused(t, email, old, row)
+			requireRevoked(t)
+			if got := after.roles(RevocationInvitations); !maps.Equal(got, map[string]core.WorkspaceRole{c.second: core.WorkspaceRoleExecutor}) || !c.pending(t, email, c.second) {
+				t.Fatalf("pending invitations after the revocation=%v, want only the other workspace's", got)
+			}
+			if got := len(after.table(RevocationUsers)) + len(after.table(RevocationBindings)); got != 0 {
+				t.Fatalf("revoked link left %d account and role rows", got)
+			}
+			fresh, err := c.st.IssueInvitationSignInLink(ctx, c.second, email, store.SignInLinkResend)
+			requireOK(t, err)
+			freshRow := c.issued(t, email, fresh)
+			if fresh.Value == old.Value || freshRow.ID == row.ID {
+				t.Fatalf("resend returned the ended link %s", row.ID)
+			}
+			c.refused(t, email, old, row)
+			c.redeemed(t, email, fresh, freshRow, map[string]core.WorkspaceRole{c.second: core.WorkspaceRoleExecutor})
+		}},
+		{"Named", "revoked-named@example.test", true, func(t *testing.T, email string) {
+			user, err := c.st.ProvisionIdentityUser(ctx, email, "Named")
+			requireOK(t, err)
+			deactivateUser(t, x, ctx, user.ID)
+			c.grant(t, email, first, core.WorkspaceRoleViewer)
+			x.ReactivateUser(t, ctx, user.ID)
+			link, err := c.st.IssueInvitationSignInLink(ctx, first, email, store.SignInLinkResend)
+			requireOK(t, err)
+			row := c.issued(t, email, link)
+			users := c.state(t, email).table(RevocationUsers)
+			if len(users) != 1 || users[0].ID != user.ID || users[0].Value != "active" || row.UserID != user.ID {
+				t.Fatalf("resent link names account %q, want the reactivated account %s of %d", row.UserID, user.ID, len(users))
+			}
+			requireRevoked := c.revoke(t, email, first)
+			after := c.refused(t, email, link, row)
+			requireRevoked(t)
+			if sessions, bindings := after.table(RevocationSessions), after.table(RevocationBindings); len(sessions)+len(bindings) != 0 {
+				t.Fatalf("revoked link opened sessions=%d bindings=%d for the named account", len(sessions), len(bindings))
+			}
+		}},
+		{"HostSame", "revoked-host@example.test", true, func(t *testing.T, email string) {
+			c.grant(t, email, first, core.WorkspaceRoleViewer)
+			link, err := c.st.IssueSignInLink(systemContext(x.Context), email)
+			requireOK(t, err)
+			row := c.issued(t, email, link)
+			issued := eventsNaming(t, c.state(t, email).deployment, "identity.signin_link_issued", "signin_link_id", row.ID)
+			if len(issued) != 1 || issued[0].ActorRole != core.ActorSystem {
+				t.Fatalf("host issuance events=%+v, want one by the system", issued)
+			}
+			requireRevoked := c.revoke(t, email, first)
+			after := c.refused(t, email, link, row)
+			requireRevoked(t)
+			if got := len(after.table(RevocationUsers)) + len(after.table(RevocationSessions)) + len(after.table(RevocationBindings)); got != 0 {
+				t.Fatalf("revoked host link left %d account, session and role rows", got)
+			}
+		}},
+		{"Control", "revoked-other@example.test", false, func(t *testing.T, email string) {
+			member := "revoked-control@example.test"
+			memberWith(t, c.st, ctx, member, first, core.WorkspaceRoleViewer)
+			link, err := c.st.IssueSignInLink(systemContext(x.Context), member)
+			requireOK(t, err)
+			row := c.issued(t, member, link)
+			c.grant(t, email, first, core.WorkspaceRoleViewer)
+			before := c.state(t, member)
+			requireRevoked := c.revoke(t, email, first)
+			requireSameRows(t, "another address after the revocation", before.rows, c.state(t, member).rows)
+			requireRevoked(t)
+			c.redeemed(t, member, link, row, map[string]core.WorkspaceRole{first: core.WorkspaceRoleViewer})
+		}},
+		{"Ledger", "revoked-ledger@example.test", false, func(t *testing.T, email string) {
+			c.grant(t, email, first, core.WorkspaceRoleViewer)
+			link, err := c.st.IssueInvitationSignInLink(ctx, first, email, store.SignInLinkInvitation)
+			requireOK(t, err)
+			row := c.issued(t, email, link)
+			c.redeemed(t, email, link, row, map[string]core.WorkspaceRole{first: core.WorkspaceRoleViewer})
+			if len(workspaceEventsOf(t, x, first, "workspace.membership_granted")) == 0 {
+				t.Fatal("the workspace ledger holds no grant to exclude")
+			}
+			all := x.DeploymentEvents(t, ctx, "")
+			for i, event := range all {
+				if !strings.HasPrefix(event.Kind, "identity.") {
+					t.Fatalf("the empty prefix returned %s, which is no deployment event", event.Kind)
+				}
+				if i > 0 && (event.At.Before(all[i-1].At) || event.At.Equal(all[i-1].At) && event.ID <= all[i-1].ID) {
+					t.Fatalf("deployment event %d is out of order after %d", event.ID, all[i-1].ID)
+				}
+			}
+			issued, redeemed := "identity.signin_link_issued", "identity.signin_link_redeemed"
+			for _, read := range []struct {
+				prefix string
+				kinds  []string
+			}{
+				{"", []string{issued, redeemed}},
+				{issued, []string{issued}},
+				{"identity.signin_link_", []string{issued, redeemed}},
+				{"identity.signinXlink", nil},
+				{"identity.signin_link_%", nil},
+				{"identity.s_gnin", nil},
+				{"identity.%", nil},
+			} {
+				got := x.DeploymentEvents(t, ctx, read.prefix)
+				if want := slices.DeleteFunc(slices.Clone(all), func(event core.Event) bool { return !strings.HasPrefix(event.Kind, read.prefix) }); !reflect.DeepEqual(got, want) && len(got)+len(want) != 0 {
+					t.Fatalf("prefix %q returned %d events, want %d", read.prefix, len(got), len(want))
+				}
+				for _, kind := range []string{issued, redeemed} {
+					want := 0
+					if slices.Contains(read.kinds, kind) {
+						want = 1
+					}
+					if found := len(eventsNaming(t, got, kind, "signin_link_id", row.ID)); found != want {
+						t.Fatalf("prefix %q returned %d %s events of link %s, want %d", read.prefix, found, kind, row.ID, want)
+					}
+				}
+			}
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			test.run(t, test.email)
+			if test.twin {
+				c.fresh(t, "fresh-"+test.email)
+			}
+		})
 	}
 }
 

@@ -20,6 +20,20 @@ const (
 	dashboardSessionLifetime = 7 * 24 * time.Hour
 )
 
+// signInLinkClaimNone is the holder of an address whose links have all ended.
+// A link ID starts with sil_, so no link can have this name.
+const signInLinkClaimNone = "none"
+
+// signInLinkClaimKey names the claim that records an address's one live link.
+// Link rows and the lock rows are on different partitions, so a transaction
+// that gets the lock can still miss a link that its predecessor committed or
+// ended. The holder commits on the lock row itself, so the next issuance,
+// revocation, or redemption always reads that decision. The holder is the live
+// link's ID, signInLinkClaimNone, or empty when no transaction has recorded
+// one. Every caller holds the workspace-registry and identity-registry locks
+// first.
+func signInLinkClaimKey(email string) string { return "signin-link:" + email }
+
 // IssueSignInLink admits any active account or pending invitation. It serves
 // only host-local issuance (req-invitations-and-sign-in REQ-3).
 func (s *Store) IssueSignInLink(ctx context.Context, email string) (core.IssuedSignInLink, error) {
@@ -116,10 +130,16 @@ func (s *Store) issueSignInLink(ctx context.Context, email string, admit, audit 
 		if n > 0 {
 			return errors.New("sign-in hash already exists")
 		}
+		if _, err := claimKey(ctx, tx, signInLinkClaimKey(email)); err != nil {
+			return translateBackendConflict(err)
+		}
 		if _, err := tx.ExecContext(ctx, "UPDATE invitation_signin_tokens SET redeemed_at=CURRENT_TIMESTAMP(6) WHERE email=? AND redeemed_at IS NULL", email); err != nil {
 			return translateBackendConflict(err)
 		}
 		if _, err := writeRow(ctx, tx, rowWrite{table: "invitation_signin_tokens", operation: "INSERT", values: map[string]any{"id": id, "email": email, "user_id": uid, "token_hash": hash[:], "expires_at": expires}}); err != nil {
+			return translateBackendConflict(err)
+		}
+		if err := setClaim(ctx, tx, signInLinkClaimKey(email), id); err != nil {
 			return translateBackendConflict(err)
 		}
 		if err := appendDeploymentEvent(ctx, tx, "identity.signin_link_issued", map[string]any{"signin_link_id": id, "email": email}); err != nil {
@@ -175,7 +195,20 @@ func (s *Store) RedeemSignInLink(ctx context.Context, candidate string) (core.Da
 		if err := tx.QueryRowContext(ctx, "SELECT id,email,user_id FROM invitation_signin_tokens WHERE token_hash=? AND redeemed_at IS NULL AND expires_at>CURRENT_TIMESTAMP(6)", hash[:]).Scan(&id, &email, &uid); err != nil {
 			return translateBackendConflict(err)
 		}
+		// The row can still look unused after a revocation, a newer link, or a
+		// redemption ended it, so the claim decides when it names something else.
+		// An empty holder records no decision, and the row alone decides.
+		holder, err := claimKey(ctx, tx, signInLinkClaimKey(email))
+		if err != nil {
+			return translateBackendConflict(err)
+		}
+		if holder != "" && holder != id {
+			return core.ErrInvalidCredential
+		}
 		if _, err := tx.ExecContext(ctx, "UPDATE invitation_signin_tokens SET redeemed_at=CURRENT_TIMESTAMP(6) WHERE id=?", id); err != nil {
+			return translateBackendConflict(err)
+		}
+		if err := setClaim(ctx, tx, signInLinkClaimKey(email), signInLinkClaimNone); err != nil {
 			return translateBackendConflict(err)
 		}
 		if !uid.Valid {
@@ -188,7 +221,6 @@ func (s *Store) RedeemSignInLink(ctx context.Context, candidate string) (core.Da
 				return translateBackendConflict(err)
 			}
 		}
-		var err error
 		user, err = scanIdentity(tx.QueryRowContext(ctx, "SELECT id,email,display_name,status,created_at FROM users WHERE id=? AND status='active'", uid.String))
 		if err != nil {
 			return translateBackendConflict(err)

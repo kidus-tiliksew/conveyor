@@ -1,7 +1,9 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -298,6 +300,62 @@ func TestDashboardSessionFreshVerificationSetsNoCookie(t *testing.T) {
 		if response.Code != http.StatusOK || response.Header().Values("Set-Cookie") != nil {
 			t.Fatalf("request %d status=%d set-cookie headers=%d", call, response.Code, len(response.Header().Values("Set-Cookie")))
 		}
+	}
+}
+
+// TestRevokedInvitationMatchesUsedLink proves over the real server and store
+// that the link of a revoked invitation gets the same answer as a used link,
+// byte for byte, and opens no session. No failure message prints a link.
+func TestRevokedInvitationMatchesUsedLink(t *testing.T) {
+	h := newScopedInvitationHarness(t)
+	issue := func(email string) string {
+		t.Helper()
+		h.grant(email, "alpha", core.WorkspaceRoleViewer)
+		link, err := h.st.IssueInvitationSignInLink(h.ownerCtx, "alpha", email, store.SignInLinkInvitation)
+		if err != nil {
+			t.Fatal("issuing the fixture sign-in link failed")
+		}
+		return link.Value
+	}
+	redeem := func(value string) *httptest.ResponseRecorder {
+		t.Helper()
+		body, err := json.Marshal(map[string]string{"token": value})
+		if err != nil {
+			t.Fatal("encoding the redemption request failed")
+		}
+		request := httptest.NewRequest(http.MethodPost, "/v1/sign-in/redeem", bytes.NewReader(body))
+		request.Header.Set("Content-Type", "application/json")
+		response := httptest.NewRecorder()
+		h.server.Handler().ServeHTTP(response, request)
+		return response
+	}
+
+	used := issue("used-link@example.test")
+	first := redeem(used)
+	cookies := first.Result().Cookies()
+	if first.Code != http.StatusOK || len(cookies) != 1 || cookies[0].Name != dashboardSessionCookie || cookies[0].Value == "" {
+		t.Fatalf("first redemption status=%d cookies=%d, want 200 with one session cookie", first.Code, len(cookies))
+	}
+	replay := redeem(used)
+
+	revoked := issue("revoked-link@example.test")
+	if response := h.call(http.MethodDelete, "/v1/workspaces/alpha/invitations/revoked-link@example.test", "", nil); response.Code != http.StatusNoContent {
+		t.Fatalf("revocation status=%d, want 204", response.Code)
+	}
+	refused := redeem(revoked)
+
+	const answer = "invalid or expired sign-in link\n"
+	for _, response := range []struct {
+		name string
+		got  *httptest.ResponseRecorder
+	}{{"used", replay}, {"revoked", refused}} {
+		if response.got.Code != http.StatusUnauthorized || response.got.Body.String() != answer || response.got.Header().Values("Set-Cookie") != nil {
+			t.Fatalf("%s link status=%d usual body=%v set-cookie headers=%d, want 401 with the usual body and no cookie",
+				response.name, response.got.Code, response.got.Body.String() == answer, len(response.got.Header().Values("Set-Cookie")))
+		}
+	}
+	if !bytes.Equal(replay.Body.Bytes(), refused.Body.Bytes()) {
+		t.Fatal("the revoked link's answer differs from the used link's")
 	}
 }
 
