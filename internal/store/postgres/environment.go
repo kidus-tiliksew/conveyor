@@ -352,6 +352,7 @@ func (s *Store) readEnvironmentKey(ctx context.Context, hash []byte) (store.Veri
 	var stored []byte
 	err := s.boundary.QueryRow(ctx, `SELECT k.key_hash, k.workspace_id, k.environment_id, k.id, k.label
 FROM environment_keys k JOIN environments e ON e.workspace_id=k.workspace_id AND e.id=k.environment_id
+JOIN workspaces w ON w.id=k.workspace_id AND NOT w.archived
 WHERE k.key_hash=$1 AND k.revoked_at IS NULL AND NOT e.archived`, hash).
 		Scan(&stored, &verified.Workspace, &verified.EnvironmentID, &verified.KeyID, &verified.Label)
 	if errors.Is(err, pgx.ErrNoRows) {

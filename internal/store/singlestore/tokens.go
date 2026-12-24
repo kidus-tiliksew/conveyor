@@ -37,7 +37,7 @@ func (s *Store) issueCredential(ctx context.Context, userID, label string) (core
 		}
 		scope := "user"
 		var operator bool
-		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM workspace_role_bindings WHERE user_id=? AND role='operator')", userID).Scan(&operator); err != nil {
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM workspace_role_bindings b"+liveWorkspaceJoin+"WHERE b.user_id=? AND b.role='operator')", userID).Scan(&operator); err != nil {
 			return translateBackendConflict(err)
 		}
 		if operator {

@@ -2098,7 +2098,7 @@ func lockRecoveryWaitTx(ctx context.Context, tx pgx.Tx, wait store.RecoveryWait)
 		return err
 	}
 	var role core.WorkspaceRole
-	err := tx.QueryRow(ctx, `SELECT b.role FROM workspace_role_bindings b JOIN users u ON u.id=b.user_id
+	err := tx.QueryRow(ctx, `SELECT b.role FROM workspace_role_bindings b JOIN users u ON u.id=b.user_id`+liveWorkspaceJoin+`
 		WHERE b.workspace_id=$1 AND b.user_id=$2 AND u.status='active'`, workspace(ctx), wait.UserID()).Scan(&role)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return err

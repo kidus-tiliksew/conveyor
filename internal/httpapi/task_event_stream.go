@@ -43,6 +43,10 @@ type taskEventStream struct {
 	// annotate sets a frame's read-only attribution on one page. Nil leaves it
 	// unset. A failure ends the poll as a read failure, with nothing marked sent.
 	annotate func(context.Context, []core.Event) error
+	// admit refuses a poll whose workspace was archived after the stream
+	// opened. It runs before the poll reads and again before the poll writes a
+	// page, so a page read during the archive stays unsent. Nil admits.
+	admit    func(context.Context) error
 	taskID   string
 	window   time.Duration
 	pageSize int
@@ -78,6 +82,9 @@ func (s *taskEventStream) lowerBound() time.Time {
 // is still found. A write or marshal failure stops the poll without marking
 // the unsent event delivered.
 func (s *taskEventStream) poll(ctx context.Context, w io.Writer) error {
+	if err := admitStream(ctx, s.admit); err != nil {
+		return err
+	}
 	redactor, err := s.redactor(ctx)
 	if err != nil {
 		return fmt.Errorf("%w: %v", errTaskEventStreamRead, err)
@@ -92,6 +99,11 @@ func (s *taskEventStream) poll(ctx context.Context, w io.Writer) error {
 		if s.annotate != nil {
 			if err := s.annotate(ctx, page.Events); err != nil {
 				return fmt.Errorf("%w: %v", errTaskEventStreamRead, err)
+			}
+		}
+		if len(page.Events) > 0 {
+			if err := admitStream(ctx, s.admit); err != nil {
+				return err
 			}
 		}
 		for _, event := range page.Events {
@@ -117,6 +129,20 @@ func (s *taskEventStream) poll(ctx context.Context, w io.Writer) error {
 	}
 	s.evict()
 	return nil
+}
+
+// admitStream runs a stream's admission check. A failed check of the state is
+// a read failure, which the client sees as an error frame, and an archived
+// workspace ends the stream with no further frame.
+func admitStream(ctx context.Context, admit func(context.Context) error) error {
+	if admit == nil {
+		return nil
+	}
+	err := admit(ctx)
+	if errors.Is(err, errWorkspaceStateRead) {
+		return fmt.Errorf("%w: %v", errTaskEventStreamRead, err)
+	}
+	return err
 }
 
 func (s *taskEventStream) evict() {
@@ -179,7 +205,9 @@ type taskEventFingerprintReader interface {
 // written frame (task 261015-3721c6; component-http-api "Live task event
 // stream").
 type taskEventNotifyStream struct {
-	reader  taskEventFingerprintReader
+	reader taskEventFingerprintReader
+	// admit is taskEventStream's admission check.
+	admit   func(context.Context) error
 	taskID  string
 	written *store.TaskEventBoundary
 }
@@ -190,6 +218,9 @@ func newTaskEventNotifyStream(reader taskEventFingerprintReader, taskID string) 
 
 // fingerprint transfers at most one event row and no payload.
 func (s *taskEventNotifyStream) fingerprint(ctx context.Context) (store.TaskEventBoundary, error) {
+	if err := admitStream(ctx, s.admit); err != nil {
+		return store.TaskEventBoundary{}, err
+	}
 	window, err := s.reader.ReadTaskEventWindow(ctx, store.TaskEventWindowQuery{
 		TaskID: s.taskID, Descending: true, Limit: 1, MaxBytes: store.TaskEventWindowMaxBytes, PayloadLimit: 1,
 	})
@@ -205,6 +236,9 @@ func (s *taskEventNotifyStream) fingerprint(ctx context.Context) (store.TaskEven
 func (s *taskEventNotifyStream) start(ctx context.Context, w io.Writer) error {
 	current, err := s.fingerprint(ctx)
 	if err != nil {
+		return err
+	}
+	if err := admitStream(ctx, s.admit); err != nil {
 		return err
 	}
 	if _, err := io.WriteString(w, "event: ready\ndata: {}\n\n"); err != nil {
@@ -224,6 +258,9 @@ func (s *taskEventNotifyStream) poll(ctx context.Context, w io.Writer) error {
 	}
 	if s.written != nil && *s.written == current {
 		return nil
+	}
+	if err := admitStream(ctx, s.admit); err != nil {
+		return err
 	}
 	if _, err := io.WriteString(w, "event: activity\ndata: {}\n\n"); err != nil {
 		return err
@@ -360,6 +397,7 @@ func taskStreamWorkspace(ctx context.Context, task core.Task) string {
 func (s *Server) streamTaskEventNotifications(w http.ResponseWriter, flusher http.Flusher, r *http.Request, taskID string, wake *streamWake) {
 	ctx := r.Context()
 	stream := newTaskEventNotifyStream(s.Store, taskID)
+	stream.admit = s.requireOpenWorkspace
 	fail := func(err error) {
 		if errors.Is(err, errTaskEventStreamRead) {
 			_, _ = w.Write([]byte("event: error\ndata: {}\n\n"))
@@ -378,8 +416,12 @@ func (s *Server) streamTaskEventNotifications(w http.ResponseWriter, flusher htt
 		}
 		if notice.Kind == readinessWake {
 			// The readiness change is not an event: the stream writes one
-			// activity frame and reads nothing, so the dashboard reads the
+			// activity frame and reads no task row, so the dashboard reads the
 			// task again (component-http-api invariants 26, 29).
+			if err := admitStream(ctx, stream.admit); err != nil {
+				fail(err)
+				return
+			}
 			if _, err := io.WriteString(w, "event: activity\ndata: {}\n\n"); err != nil {
 				return
 			}

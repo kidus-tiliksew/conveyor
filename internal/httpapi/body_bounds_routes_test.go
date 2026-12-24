@@ -380,6 +380,9 @@ func (f *boundsFixture) planningRows(add boundsAdd) {
 	}).ListPlanningSessionEvents), nil)
 }
 
+// boundsPlainRegistry is a workspace registry that has no archive state.
+type boundsPlainRegistry struct{ store.WorkspaceControlStore }
+
 // memberRows holds the account of each member with the member's role.
 func (f *boundsFixture) memberRows(add boundsAdd) {
 	f.t.Helper()
@@ -678,6 +681,12 @@ func boundsRoutes() []boundsRoute {
 	designs := func(f *boundsFixture) func(boundsAdd) { return f.designRows }
 	members := func(f *boundsFixture) func(boundsAdd) { return f.memberRows }
 	sessions := func(f *boundsFixture) func(boundsAdd) { return f.planningRows }
+	archived := func(f *boundsFixture) func(boundsAdd) {
+		return func(add boundsAdd) {
+			rows, err := f.st.ListArchivedWorkspaces(f.ownerContext())
+			add("archived workspaces", rows, err)
+		}
+	}
 	monitored := func(f *boundsFixture) func(boundsAdd) { return f.monitorRows }
 	onlyEvents := func(*boundsFixture) func(boundsAdd) { return nil }
 	mcpTask := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"create_task","arguments":{"workspace_id":"demo","body":"Bound the body.","repo":"conveyor","idempotency_key":"bounds"}}}`
@@ -757,6 +766,11 @@ func boundsRoutes() []boundsRoute {
 			}
 		})},
 		{key: "POST /v1/workspaces", limit: 2 << 20, status: 201, writes: []string{"configurations", "events", "members", "subforums", "workspaces"}, answer: []string{`"id":"fresh"`, `"config_version":1`}, setup: boundsWorkspaceCreate},
+		{key: "POST /v1/workspaces/{workspace_id}/archive", limit: 4096, status: 200, writes: []string{"archived workspaces", "events"}, answer: []string{`"id":"demo"`, `"archived":true`}, setup: owner("/v1/workspaces/demo/archive", `{"name":"demo"}`, nil, archived)},
+		{key: "POST /v1/archived-workspaces/{workspace_id}/restore", limit: 4096, status: 200, writes: []string{"archived workspaces", "events"}, answer: []string{`{"id":"demo","archived":false}`}, setup: owner("/v1/archived-workspaces/demo/restore", "", func(f *boundsFixture) {
+			_, err := f.st.ArchiveWorkspace(f.ownerContext(), "demo", "demo")
+			requireOKHTTP(f.t, err)
+		}, archived)},
 		{key: "PUT /v1/workspaces/{workspace_id}/config", limit: 2 << 20, status: 200, writes: []string{"configurations", "events", "workspaces"}, answer: []string{`"version":2`, `"implement":"45m"`}, setup: boundsConfigPut("/v1/workspaces/demo/config")},
 		{key: "PUT /v1/workspace/config", limit: 2 << 20, status: 200, writes: []string{"configurations", "events", "workspaces"}, answer: []string{`"version":2`, `"implement":"45m"`}, setup: boundsConfigPut("/v1/workspace/config" + demo)},
 		{key: "POST /v1/sign-in/password", limit: 4096, status: 200, writes: []string{"events", "sessions", "sign-in attempts"}, answer: []string{`"email":"owner@example.test"`, `"expires_at":`}, issuesCookie: true, setup: boundsPasswordSignIn},
@@ -943,6 +957,7 @@ func (route boundsRoute) requireSuccess(t *testing.T, label string, answer bound
 const boundsChangedRoutes = `
 POST /mcp
 POST /mcp tools/call
+POST /v1/archived-workspaces/{workspace_id}/restore
 POST /v1/artifacts
 POST /v1/artifacts/{id}/metadata-repair
 POST /v1/decisions
@@ -975,6 +990,7 @@ POST /v1/users
 POST /v1/work-orders/{id}/context-refresh
 POST /v1/work-orders/{id}/verification/{operation}
 POST /v1/workspaces
+POST /v1/workspaces/{workspace_id}/archive
 POST /v1/workspaces/{workspace_id}/members
 PUT /v1/me
 PUT /v1/workspace/config
@@ -1426,6 +1442,11 @@ func TestBodyBoundsReaderParity(t *testing.T) {
 		"POST /v1/workspaces": {
 			{name: "no workspace store", change: set(func(s *Server) { s.Workspaces = nil }), status: 404, text: "workspace creation unavailable\n"},
 			{name: "no deployment", change: set(func(s *Server) { s.Deployment = nil }), status: 404, text: "workspace creation unavailable\n"},
+		},
+		"POST /v1/workspaces/{workspace_id}/archive": {{name: "no archive store", change: set(func(s *Server) { s.Workspaces = boundsPlainRegistry{s.Workspaces} }), status: 404, text: canonicalWorkspaceNotFoundBody()}},
+		"POST /v1/archived-workspaces/{workspace_id}/restore": {
+			{name: "no archive store", change: set(func(s *Server) { s.Workspaces = boundsPlainRegistry{s.Workspaces} }), status: 404, text: canonicalWorkspaceNotFoundBody()},
+			{name: "two workspaces", change: func(_ *testing.T, r *boundsRequest) { r.header["X-Workspace-ID"] = "other" }, status: 400, text: `"error":"workspace_conflict"`},
 		},
 		"PUT /v1/workspaces/{workspace_id}/config": config,
 		"PUT /v1/workspace/config":                 config,

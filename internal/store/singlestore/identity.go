@@ -134,10 +134,19 @@ func provisionIdentity(ctx context.Context, tx *sql.Tx, email, name string, byLi
 		return u, translateBackendConflict(err)
 	}
 	for _, i := range items {
+		// A sign-in turns every pending invitation into a role, also one to an
+		// archived workspace, where the role grants nothing until the restore.
+		claim, err := claimWorkspaceAccess(ctx, tx, i.ws)
+		if err != nil {
+			return u, translateBackendConflict(err)
+		}
 		if err = identityWorkspace(ctx, tx, i.ws); err != nil {
 			return u, translateBackendConflict(err)
 		}
 		if _, err = activityExec(ctx, tx, i.ws, "INSERT INTO workspace_role_bindings(workspace_id,user_id,role) VALUES(?,?,?) ON DUPLICATE KEY UPDATE role=VALUES(role),updated_at=CURRENT_TIMESTAMP(6)", i.ws, u.ID, i.role); err != nil {
+			return u, translateBackendConflict(err)
+		}
+		if err = claim.recordRole(ctx, tx, u.ID, core.WorkspaceRole(i.role)); err != nil {
 			return u, translateBackendConflict(err)
 		}
 		if _, err = tx.ExecContext(ctx, "DELETE FROM workspace_membership_invitations WHERE workspace_id=? AND email=?", i.ws, email); err != nil {
@@ -319,7 +328,7 @@ func (s *Store) GetCallerIdentity(ctx context.Context, userID, workspaceID strin
 	if workspaceID == "" {
 		err = backendRow(ctx, s.db, "SELECT id,email,display_name FROM users WHERE id=? AND status='active'", userID).Scan(&r.ID, &r.Email, &r.DisplayName)
 	} else {
-		err = backendRow(ctx, s.db, "SELECT u.id,u.email,u.display_name,b.role FROM users u JOIN workspace_role_bindings b ON b.user_id=u.id WHERE u.id=? AND u.status='active' AND b.workspace_id=?", userID, workspaceID).Scan(&r.ID, &r.Email, &r.DisplayName, &r.Role)
+		err = backendRow(ctx, s.db, "SELECT u.id,u.email,u.display_name,b.role FROM users u JOIN workspace_role_bindings b ON b.user_id=u.id"+liveWorkspaceJoin+"WHERE u.id=? AND u.status='active' AND b.workspace_id=?", userID, workspaceID).Scan(&r.ID, &r.Email, &r.DisplayName, &r.Role)
 	}
 	return r, identityNotFound(err)
 }

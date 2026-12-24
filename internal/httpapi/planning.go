@@ -301,7 +301,16 @@ func (s *Server) streamPlanningMessage(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.Header().Set("X-Vercel-AI-UI-Message-Stream", "v1")
 	started := false
+	// withheld is set once the workspace is archived, or its state cannot be
+	// read, during the turn. The stream then writes nothing more.
+	var withheld error
 	emit := func(part map[string]any) error {
+		if withheld == nil {
+			withheld = s.requireOpenWorkspace(r.Context())
+		}
+		if withheld != nil {
+			return withheld
+		}
 		data, marshalErr := json.Marshal(part)
 		if marshalErr != nil {
 			return marshalErr
@@ -313,7 +322,20 @@ func (s *Server) streamPlanningMessage(w http.ResponseWriter, r *http.Request) {
 		flusher.Flush()
 		return nil
 	}
-	if err = s.Planning.Run(r.Context(), sessionID, message, emit); err != nil {
+	err = s.Planning.Run(r.Context(), sessionID, message, emit)
+	if withheld != nil {
+		if started {
+			return
+		}
+		clearPlanningStreamHeaders(w.Header())
+		if errors.Is(withheld, errWorkspaceStateRead) {
+			writeStoreFailure(w, r, withheld)
+			return
+		}
+		writeWorkspaceNotFound(w)
+		return
+	}
+	if err != nil {
 		if !started && errors.Is(err, store.ErrPlanningSessionRunConflict) {
 			clearPlanningStreamHeaders(w.Header())
 			http.Error(w, "planning session already has a message in progress", http.StatusConflict)

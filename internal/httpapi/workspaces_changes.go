@@ -19,8 +19,10 @@ type workspaceActivity struct {
 
 // streamWorkspaceChanges serves GET /v1/workspaces/{workspace_id}/changes:
 // ready once subscribed, then one activity frame per task notice and per
-// `workspace` notice in the workspace (component-http-api invariant 30). It reads nothing from the store; the middleware's credential
-// and workspace reads are its only statements (component-http-api,
+// `workspace` notice in the workspace (component-http-api invariant 30). Each
+// notice reads the workspace's archive state once, and an idle stream reads
+// nothing; the middleware's credential and workspace reads are its only other
+// statements (component-http-api,
 // "Workspace change stream"; feature-quiet-idle-runtime, "Pushed task
 // streams and `await_review`"; req-quiet-idle-runtime AC-1.2, AC-2.2).
 func (s *Server) streamWorkspaceChanges(w http.ResponseWriter, r *http.Request) {
@@ -42,6 +44,11 @@ func (s *Server) streamWorkspaceChanges(w http.ResponseWriter, r *http.Request) 
 	for {
 		notice, ok := wake.wait(r.Context(), w, flusher)
 		if !ok {
+			return
+		}
+		// The admission of this stream is older than the notice, so an archive
+		// since then ends the stream before the frame.
+		if s.requireOpenWorkspace(r.Context()) != nil {
 			return
 		}
 		taskID := notice.TaskID

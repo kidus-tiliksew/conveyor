@@ -260,7 +260,7 @@ func (m *volatileMemory) checkEnvironmentKeyLocked(value string) (VerifiedEnviro
 			continue
 		}
 		environment, ok := m.environmentState.environments[memoryScopedKey{workspace: key.workspace, id: record.EnvironmentID}]
-		if !ok || environment.Archived || record.RevokedAt != nil {
+		if !ok || environment.Archived || record.RevokedAt != nil || m.archivedLocked(key.workspace) {
 			return VerifiedEnvironmentKey{}, ErrInvalidEnvironmentKey
 		}
 		return VerifiedEnvironmentKey{Workspace: key.workspace, EnvironmentID: record.EnvironmentID, KeyID: record.ID, Label: record.Label}, nil
