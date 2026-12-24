@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -109,6 +110,30 @@ def _write_owner(path: Path, ownership: dict, *, create: bool = False) -> None:
         os.replace(target, path)
 
 
+def _store_fixture_url_key(state: Path, key: bytes) -> None:
+    """Store the key of the URL fingerprint in a new owner-only file."""
+    try:
+        # The exclusive open never follows, reads, or replaces an older key, and
+        # the file is closed to other users from the moment it exists.
+        descriptor = os.open(state / "url-fingerprint.key", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            # A strict umask also removes the owner's permissions, so set them
+            # before the first byte.
+            os.fchmod(descriptor, 0o600)
+            # A partial key stays in its private file: removing it could remove
+            # a file that something else put there since.
+            if os.write(descriptor, key) != 32:
+                raise FixtureError("the fixture URL key was not written completely; use a new state directory")
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+    except OSError as exc:
+        # The system's own message holds the path of the key, and this text
+        # reaches the phase record.
+        raise FixtureError(f"the fixture URL key could not be stored ({exc.strerror}); "
+                           "use a new state directory") from exc
+
+
 def _check_capacity(state: Path, minimum_bytes: int, backend: str) -> int:
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     free = shutil.disk_usage(state).free
@@ -174,10 +199,14 @@ def _prepare(config: dict, base_env: dict[str, str], state: Path, invocation, se
     helper_env = dict(base_env)
     helper_env["CONVEYOR_FIXTURE_ADMIN_DSN"] = dsn
     prepared = _replace_database(backend, dsn, database)
+    # The URL holds the password, and a plain hash of it lets a reader check
+    # guesses. The key stays out of the record and everything derived from it.
+    key = os.urandom(32)
+    _store_fixture_url_key(state, key)
     ownership = {
         "schema": 1, "backend": backend, "database": database, "token": token,
         "endpoint": endpoint, "url_env": url_env, "prepared_url_env": prepared_env,
-        "url_sha256": hashlib.sha256(prepared.encode()).hexdigest(),
+        "url_fingerprint": hmac.new(key, prepared.encode(), hashlib.sha256).hexdigest(),
         "external_network": base_env.get(config.get("external_network_env", "")) or None,
         "free_bytes_at_prepare": free, "created_at": time.time(), "state": "preparing",
     }

@@ -1,6 +1,9 @@
 """Deterministic tests for owned validation fixture lifecycle and diagnostics."""
 
+import base64
 import contextlib
+import hashlib
+import hmac
 import io
 import json
 import os
@@ -8,12 +11,15 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 import unittest
 from unittest.mock import Mock, patch
+from urllib.parse import quote
 
 import validation_fixtures as fixtures
 import validation_resources as resources
@@ -180,7 +186,274 @@ class FixtureTests(unittest.TestCase):
         self.assertNotEqual(first_env["CONVEYOR_TEST_DATABASE_URL"], second_env["CONVEYOR_TEST_DATABASE_URL"])
         for path in self.root.rglob("*"):
             if path.is_file():
-                self.assertNotIn("private", path.read_text())
+                # The key file holds random bytes, which are not text.
+                self.assertNotIn(b"private", path.read_bytes())
+
+    @staticmethod
+    def secret_forms(name, value):
+        """Return every form in which a record or a log could show the bytes."""
+        text = value.decode("latin-1")
+        forms = {"raw": value, "hex": value.hex().encode(), "base64": base64.b64encode(value),
+                 "json escape": json.dumps(text)[1:-1].encode(), "utf-8": text.encode(),
+                 "python escape": repr(value)[2:-1].encode()}
+        return {name + " as " + form: data for form, data in forms.items()}
+
+    @staticmethod
+    def shown_forms(data, forms):
+        """Name the secret forms in the bytes or in a value decoded from them."""
+        texts = [data]
+
+        def collect(value):
+            if isinstance(value, dict):
+                for key, item in value.items():
+                    collect(key)
+                    collect(item)
+            elif isinstance(value, list):
+                for item in value:
+                    collect(item)
+            elif isinstance(value, str):
+                texts.append(value.encode("utf-8", "surrogatepass"))
+
+        for document in (data, *data.splitlines()):
+            try:
+                collect(json.loads(document))
+            except ValueError:
+                continue
+        return sorted(name for name, form in forms.items() if any(form in text for text in texts))
+
+    def test_fixture_url_fingerprint_and_secret_boundaries(self):
+        password = "made-up p@ss/word%1"
+        encoded = quote(password, safe="")
+        self.assertNotEqual(encoded, password)
+        env = {"ROOT_URL": f"postgres://user:{encoded}@127.0.0.1:5432/conveyor_test?sslmode=disable"}
+        state = self.root / "fingerprint"
+        invocation = resources.Invocation.create("fingerprint-task", fixtures.ROOT, ["test"], tmp=False)
+        self.addCleanup(lambda: invocation.owner and invocation.finish())
+
+        def client(argv, client_env, capture=True):
+            print("client-stdout-marker")
+            print("client-stderr-marker", file=sys.stderr)
+            return self.completed(argv, client_env, capture)
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch.object(fixtures, "_run", side_effect=client), \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            ownership, child_env = fixtures.prepare(self.config, env, state, invocation=invocation)
+        self.assertIn("client-stdout-marker", stdout.getvalue())
+        self.assertIn("client-stderr-marker", stderr.getvalue())
+
+        database = ownership["database"]
+        prepared = child_env["CONVEYOR_TEST_DATABASE_URL"]
+        self.assertEqual([self.option(call, "--database") for call, _ in self.calls if "create" in call], [database])
+        self.assertTrue(prepared == f"postgres://user:{encoded}@127.0.0.1:5432/{database}?sslmode=disable",
+                        "the prepared URL does not name the owned database with the encoded password")
+
+        published = {name: path.read_bytes() for name, path in (
+            ("ownership.json", state / "ownership.json"), ("phases.jsonl", state / "phases.jsonl"),
+            ("inventory.json", invocation.path / "inventory.json"))}
+        for name, data in published.items():
+            self.assertTrue(database.encode() in data, name + " does not name the database")
+        record = json.loads(published["ownership.json"])
+        self.assertEqual((record["database"], record["state"]), (database, "owned"))
+        phases = [json.loads(line) for line in published["phases.jsonl"].splitlines()]
+        self.assertEqual([(p["phase"], p["outcome"]) for p in phases],
+                         [("prepare", "started"), ("prepare", "success")])
+        entry, = [e for e in json.loads(published["inventory.json"])["resources"] if e["kind"] == "database"]
+        self.assertEqual((entry["state"], entry["identity"]["database"]), ("sealed", database))
+
+        # The failures below name the broken rule and never print a value.
+        self.assertFalse("url_sha256" in record, "the ownership record still has the plain hash field")
+        self.assertTrue("url_fingerprint" in record, "the ownership record has no keyed fingerprint")
+        fingerprint = record["url_fingerprint"]
+        self.assertFalse(fingerprint == hashlib.sha256(prepared.encode()).hexdigest(),
+                         "the fingerprint is a plain SHA-256 of the prepared URL")
+        key_path = state / "url-fingerprint.key"
+        key = key_path.read_bytes()
+        self.assertTrue(fingerprint == hmac.new(key, prepared.encode(), hashlib.sha256).hexdigest(),
+                        "the fingerprint is not the HMAC of the prepared URL under the key file")
+        self.assertEqual(stat.S_IMODE(key_path.stat().st_mode), 0o600)
+        self.assertEqual(len(key), 32)
+
+        keys = self.secret_forms("key", key)
+        passwords = {**self.secret_forms("password", password.encode()),
+                     **self.secret_forms("encoded password", encoded.encode())}
+        # Each search must find a planted secret before its silence means anything.
+        for form, planted in {**keys, **passwords}.items():
+            self.assertIn(form, self.shown_forms(b"before " + planted + b" after", {**keys, **passwords}))
+        self.assertIn("key as utf-8", self.shown_forms(json.dumps({"k": key.decode("latin-1")}).encode(), keys))
+        self.assertIn("encoded password as raw", self.shown_forms(prepared.encode(), passwords))
+        published.update({"stdout": stdout.getvalue().encode(), "stderr": stderr.getvalue().encode(),
+                          "returned ownership": json.dumps(ownership).encode()})
+        for name, data in published.items():
+            self.assertEqual(self.shown_forms(data, {**keys, **passwords}), [], name + " shows a secret")
+            self.assertNotIn(b"url-fingerprint.key", data, name + " names the key file")
+        # The gate needs the prepared URL in its environment, but never the key.
+        self.assertEqual(self.shown_forms(json.dumps(child_env).encode(), keys), [], "the child environment shows the key")
+
+        with patch.object(fixtures, "_run", side_effect=self.completed):
+            fixtures.teardown(self.config, env, ownership, state, invocation=invocation)
+        released = json.loads((state / "ownership.json").read_text())
+        self.assertEqual(released["state"], "released")
+        self.assertTrue(released["url_fingerprint"] == fingerprint, "teardown changed the fingerprint")
+        self.assertTrue(key_path.read_bytes() == key, "teardown changed the key file")
+
+    @contextlib.contextmanager
+    def traced_key(self, state, write_limit=None):
+        """Record the real calls that store the key, the record and the database."""
+        events, draws, descriptors = [], [], set()
+        real = {name: getattr(os, name) for name in ("urandom", "open", "write", "close")}
+        real_owner = fixtures._write_owner
+
+        def urandom(size):
+            draws.append(real["urandom"](size))
+            return draws[-1]
+
+        def open_file(path, flags, *args, **kwargs):
+            tracked = Path(os.fsdecode(path)) == state / "url-fingerprint.key" if not isinstance(path, int) else False
+            if tracked:
+                events.append(("open", "exclusive" if flags & os.O_EXCL else "shared"))
+            descriptor = real["open"](path, flags, *args, **kwargs)
+            if tracked:
+                descriptors.add(descriptor)
+                events.append(("created", stat.S_IMODE(os.fstat(descriptor).st_mode)))
+            return descriptor
+
+        def write(descriptor, data):
+            if descriptor not in descriptors:
+                return real["write"](descriptor, data)
+            mode = stat.S_IMODE(os.fstat(descriptor).st_mode)
+            events.append(("write", mode, real["write"](descriptor, data[:write_limit])))
+            return events[-1][2]
+
+        def close(descriptor):
+            real["close"](descriptor)
+            if descriptor in descriptors:
+                descriptors.discard(descriptor)
+                events.append(("close",))
+
+        def owner(path, ownership, **kwargs):
+            events.append(("owner", ownership["state"]))
+            return real_owner(path, ownership, **kwargs)
+
+        def client(argv, env, capture=True):
+            events.append(("client", self.option(argv, "--action")))
+            return self.completed(argv, env, capture)
+
+        with patch.object(os, "urandom", side_effect=urandom), patch.object(os, "open", side_effect=open_file), \
+                patch.object(os, "write", side_effect=write), patch.object(os, "close", side_effect=close), \
+                patch.object(fixtures, "_write_owner", side_effect=owner), \
+                patch.object(fixtures, "_run", side_effect=client):
+            yield events, draws
+
+    def test_fixture_url_key_publication_order(self):
+        keys = []
+        for mask in (0o000, 0o777):
+            with self.subTest(umask=oct(mask)):
+                state = self.root / ("mask-" + oct(mask))
+                state.mkdir(mode=0o700)
+                with self.traced_key(state) as (events, draws):
+                    previous = os.umask(mask)
+                    try:
+                        fixtures.prepare(self.config, self.env, state)
+                    finally:
+                        os.umask(previous)
+                kinds = [event[0] for event in events]
+                self.assertIn("write", kinds, "no write of the key was observed")
+                self.assertIn("owner", kinds, "no ownership write was observed")
+                created = [event[1] for event in events if event[0] == "created"]
+                self.assertEqual([mode & 0o177 for mode in created], [0], "a new key file is open to other users")
+                writes = [event[1:] for event in events if event[0] == "write"]
+                self.assertEqual([oct(mode) for mode, _ in writes], [oct(0o600)],
+                                 "the key file is not owner-only at its first byte")
+                key_path = state / "url-fingerprint.key"
+                self.assertEqual(oct(stat.S_IMODE(key_path.stat().st_mode)), oct(0o600))
+                key = key_path.read_bytes()
+                self.assertEqual([len(draw) for draw in draws], [32], "the preparation did not draw 32 random bytes once")
+                self.assertTrue(draws == [key], "the key file does not hold the drawn bytes")
+                self.assertEqual([size for _, size in writes], [32])
+                self.assertLess(kinds.index("close"), kinds.index("owner"),
+                                "the ownership record precedes the closed key file")
+                self.assertEqual(kinds, ["open", "created", "write", "close", "owner", "client", "owner"])
+                keys.append(key)
+        self.assertEqual(len(keys), 2)
+        self.assertTrue(keys[0] != keys[1], "two preparations share one key")
+
+    def test_fixture_url_key_failure_stops_prepare(self):
+        sentinel = b"an older key that stays"
+        for case in ("control", "collision", "partial write"):
+            with self.subTest(case=case):
+                self.calls = []
+                state = self.root / case.replace(" ", "-")
+                state.mkdir(mode=0o700)
+                key_path = state / "url-fingerprint.key"
+                if case == "collision":
+                    key_path.write_bytes(sentinel)
+                    key_path.chmod(0o640)
+                invocation = resources.Invocation.create(state.name, fixtures.ROOT, ["test"], tmp=False)
+                self.addCleanup(lambda invocation=invocation: invocation.owner and invocation.finish())
+                register = invocation.register
+                with self.traced_key(state, write_limit=5 if case == "partial write" else None) as (events, _):
+                    def observed(*args, **kwargs):
+                        events.append(("register",))
+                        return register(*args, **kwargs)
+
+                    with patch.object(invocation, "register", side_effect=observed):
+                        if case == "control":
+                            fixtures.prepare(self.config, self.env, state, invocation=invocation)
+                        else:
+                            with self.assertRaisesRegex(fixtures.FixtureError, "preparation failed.*fixture URL key"):
+                                fixtures.prepare(self.config, self.env, state, invocation=invocation)
+                kinds = [event[0] for event in events]
+                phases = [json.loads(line) for line in (state / "phases.jsonl").read_text().splitlines()]
+                outcomes = [(p["phase"], p["outcome"]) for p in phases]
+                databases = [entry for entry in resources.load_inventory(invocation.path)["resources"]
+                             if entry["kind"] == "database"]
+                self.assertEqual(events[0], ("open", "exclusive"))
+                if case == "control":
+                    self.assertEqual(kinds, ["open", "created", "write", "close", "register",
+                                             "owner", "client", "owner", "client"])
+                    self.assertEqual(outcomes, [("prepare", "started"), ("prepare", "success")])
+                    self.assertTrue((state / "ownership.json").exists())
+                    self.assertEqual([entry["state"] for entry in databases], ["sealed"])
+                    continue
+                if case == "collision":
+                    self.assertEqual(kinds, ["open"])
+                    self.assertTrue(key_path.read_bytes() == sentinel, "the older key file changed")
+                    self.assertEqual(stat.S_IMODE(key_path.stat().st_mode), 0o640)
+                else:
+                    self.assertEqual(events[2], ("write", 0o600, 5))
+                    self.assertEqual(kinds, ["open", "created", "write", "close"])
+                    self.assertEqual(len(key_path.read_bytes()), 5)
+                    self.assertEqual(stat.S_IMODE(key_path.stat().st_mode), 0o600)
+                self.assertEqual(outcomes, [("prepare", "started"), ("prepare", "failure")])
+                self.assertNotIn(key_path.name, phases[-1]["detail"])
+                self.assertFalse((state / "ownership.json").exists(), "a record was written without a complete key")
+                self.assertEqual(databases, [])
+                self.assertEqual(self.calls, [])
+
+    def test_fixture_legacy_owner_needs_no_url_key(self):
+        for name, extra in (("plain-hash", {"url_sha256": "0" * 64}), ("no-field", {})):
+            with self.subTest(record=name):
+                self.calls = []
+                state = self.root / name
+                state.mkdir(mode=0o700)
+                database = "conveyor_" + name.replace("-", "_") + "_test"
+                ownership = {
+                    "schema": 1, "backend": "postgres", "database": database, "token": "0123456789ab",
+                    "endpoint": "127.0.0.1:5432", "url_env": "ROOT_URL",
+                    "prepared_url_env": "CONVEYOR_TEST_DATABASE_URL", "external_network": None,
+                    "free_bytes_at_prepare": 1, "created_at": 1.0, "state": "owned", **extra,
+                }
+                owner = state / "ownership.json"
+                owner.write_text(json.dumps(ownership))
+                with patch.object(fixtures, "_run", side_effect=self.completed):
+                    fixtures.teardown(self.config, self.env, ownership, state)
+                self.assertEqual([(self.option(call, "--action"), self.option(call, "--database"))
+                                  for call, _ in self.calls], [("drop", database)])
+                released = json.loads(owner.read_text())
+                self.assertGreater(released.pop("released_at"), 1.0)
+                self.assertEqual(released, dict(ownership, state="released"))
+                self.assertFalse((state / "url-fingerprint.key").exists())
 
     def test_missing_configuration_and_capacity_are_distinct(self):
         with self.assertRaisesRegex(fixtures.FixtureError, "required configuration.*unset"):
