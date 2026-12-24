@@ -217,7 +217,8 @@ func TestWebhookConnectionRace(t *testing.T) {
 				Blocked: func(call func() error) func() error {
 					t.Helper()
 					done := race.start(call)
-					race.awaitBlockedBy(t, holder, "SELECT id FROM workspaces WHERE id=$1 FOR UPDATE", done)
+					waiter := race.awaitBlockedBy(t, holder, "SELECT id FROM workspaces WHERE id=$1 FOR UPDATE", done)
+					t.Logf("backend %d waits for the workspace lock that backend %d holds", waiter, holder)
 					return func() error { return race.finish(t, done, "the waiting call") }
 				},
 				Commit: func() {

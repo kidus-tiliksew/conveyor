@@ -263,6 +263,7 @@ func TestWebhookConnectionRace(t *testing.T) {
 					t.Helper()
 					call := c.start("the waiting call", func(context.Context, *Store) error { return run() })
 					c.awaitWait(call, id, step)
+					t.Logf("session %d waits for the workspace lock that session %d holds", call.session, id)
 					return func() error { return c.awaitDone(call) }
 				},
 				Commit: func() { t.Helper(); c.must("commit the holder", tx.Commit()) },
