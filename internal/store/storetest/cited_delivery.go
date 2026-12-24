@@ -570,7 +570,7 @@ func RunCitedDeliveryReads(t *testing.T, factory Factory, reads CitedDeliveryRea
 	// A child without a plan of its own follows the approved parent plan.
 	requireOK(t, st.ApproveSpecVersion(f.Context, parent.ID, plan.Version))
 	children := 0
-	child := func(t *testing.T, stage core.Stage) core.WorkOrder {
+	child := func(t *testing.T, stage core.Stage, change ...func(*core.Task)) core.WorkOrder {
 		t.Helper()
 		// One live task can come from each entry of a parent plan.
 		children++
@@ -580,6 +580,9 @@ func RunCitedDeliveryReads(t *testing.T, factory Factory, reads CitedDeliveryRea
 			if stage == core.StageVerify {
 				task.ReviewedHeadSHA = "submitted-head"
 				task.SetupContract.VerifyStage = true
+			}
+			for _, apply := range change {
+				apply(task)
 			}
 		})
 		_, err := st.UpdateTaskContext(f.Context, task.ID, store.TaskContextChange{Add: store.TaskContextInput{DesignIDs: []string{design}}})
@@ -803,6 +806,62 @@ func RunCitedDeliveryReads(t *testing.T, factory Factory, reads CitedDeliveryRea
 		if _, found, err := st.GetClaimDelivery(f.Context, order.ID, claimed.AttemptID); err != nil || !found {
 			t.Fatalf("the granted claim saved no list: found=%t, %v", found, err)
 		}
+	})
+
+	t.Run("blocked claims", func(t *testing.T) {
+		// Nobody can claim these orders now. The store refuses, and the service
+		// has read no plan before it.
+		const planRead = `from\s+task_specs`
+		refuse := func(label string, order core.WorkOrder, code string) {
+			t.Helper()
+			before := observe(order)
+			reads.Reset()
+			_, err := reads.Claim(person, order.ID, request("blocked-"+order.ID))
+			if store.RefusalCode(err) != code {
+				t.Fatalf("claim %s = %v, want %s", label, err, code)
+			}
+			if at := statementIndex(reads.Statements(), planRead); at >= 0 {
+				t.Fatalf("the refused claim %s reads a plan: %s", label, reads.Statements()[at])
+			}
+			if after := observe(order); after != before {
+				t.Fatalf("the refused claim %s left\n%s\nwant\n%s", label, after, before)
+			}
+		}
+
+		order := child(t, core.StageImplement)
+		blocker := citedDeliveryTask(t, f.Fixture, core.StageImplement, func(task *core.Task) { task.State = core.TaskQueued })
+		_, err := st.AddTaskDependency(f.Context, store.DependencyAdditionRequest{TaskID: order.TaskID, DependsOnTaskID: blocker.ID, RequestID: order.ID + "-dependency", Reason: "The fixture waits."})
+		requireOK(t, err)
+		refuse("behind an unmerged dependency", order, store.RefusalDependenciesUnmerged)
+		transitionBlueprintTaskToMerged(t, f.Context, st, blocker.ID)
+		reads.Reset()
+		claimed, err := reads.Claim(person, order.ID, request("merged-"+order.ID))
+		requireOK(t, err)
+		if statementIndex(reads.Statements(), planRead) < 0 {
+			t.Fatal("the granted claim shows no plan read, so the checks above prove nothing")
+		}
+		if _, found, err := st.GetClaimDelivery(f.Context, order.ID, claimed.AttemptID); err != nil || !found {
+			t.Fatalf("the granted claim saved no list: found=%t, %v", found, err)
+		}
+
+		// A held implement order stops the verify order, also after its lease
+		// has lapsed and before the expiry is saved.
+		held := child(t, core.StageImplement, func(task *core.Task) {
+			task.ReviewedHeadSHA, task.SetupContract.VerifyStage = "submitted-head", true
+		})
+		holder, err := reads.Claim(person, held.ID, request("holder-"+held.ID))
+		requireOK(t, err)
+		requireOK(t, ProjectTaskNextStage(f.Context, st, held.TaskID, core.StageVerify))
+		job := core.Job{ID: held.TaskID + "-verify-1", TaskID: held.TaskID, Stage: core.StageVerify, State: core.JobPending}
+		at := held.CreatedAt.Add(time.Second)
+		verify := core.WorkOrder{ID: job.ID, TaskID: held.TaskID, JobID: job.ID, Stage: core.StageVerify, State: core.WorkOrderQueued, HeadSHA: "submitted-head", QueueEnteredAt: at, QueueDeadline: at.Add(time.Hour), CreatedAt: at}
+		_, err = CreateStageWorkOrder(f.Context, st, job, verify)
+		requireOK(t, err)
+		refuse("beside a held implement order", verify, store.RefusalExecutorClaimConflict)
+		holder.PreparedDelivery = nil
+		holder.LeaseExpiresAt = time.Now().UTC().Add(-time.Minute).Truncate(time.Microsecond)
+		requireOK(t, UpdateWorkOrder(person, st, holder))
+		refuse("beside a lapsed implement lease", verify, store.RefusalExecutorClaimConflict)
 	})
 
 	t.Run("companion", func(t *testing.T) {

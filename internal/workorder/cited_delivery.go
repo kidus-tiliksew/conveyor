@@ -24,8 +24,8 @@ var errReviewDiffTooLarge = errors.New("review diff exceeds the 25 MiB input lim
 // failed read fails the claim, because a list built without it would be
 // wrong. An order that nobody can claim now is left to the store's refusal
 // without any read.
-func (s *Service) claimDeliveryInputs(ctx context.Context, cfg *config.Config, task core.Task, order core.WorkOrder) (*core.ClaimDeliveryInputs, error) {
-	if !s.claimableNow(order, time.Now().UTC()) {
+func (s *Service) claimDeliveryInputs(ctx context.Context, cfg *config.Config, task core.Task, order core.WorkOrder, taskOrders []core.WorkOrder, timeout time.Duration) (*core.ClaimDeliveryInputs, error) {
+	if !s.claimableNow(order, task, taskOrders, timeout, time.Now().UTC()) {
 		return &core.ClaimDeliveryInputs{Skipped: true}, nil
 	}
 	parent, err := lineagecontext.DescribeParentItem(ctx, s.Store, task)
@@ -65,21 +65,47 @@ func (s *Service) claimDeliveryInputs(ctx context.Context, cfg *config.Config, t
 	return inputs, nil
 }
 
-// claimableNow reports whether the store can grant a claim of this order by its
-// state, its retry suppression, and its backoff time. The order comes from a
-// store read, which already shows a stale order and a lapsed lease as queued.
+// claimableNow reports whether the store can grant a claim of this order to
+// anyone, by what the claim has already read: the order, its task, the task's
+// orders, and the execution timeout. A refusal that depends on who claims is
+// left to the store, because another caller can claim the order. The order
+// comes from a store read, which already shows a stale order and a lapsed
+// lease as queued.
 // The projection repeats that for the clock of this check. A SQL store refuses
 // the claim that finds a lapsed lease, and the memory store grants it.
 // WorkOrder.Claimable is not used: it is also false for an order whose
 // dependencies have merged since, which a claim does get.
-func (s *Service) claimableNow(order core.WorkOrder, now time.Time) bool {
+func (s *Service) claimableNow(order core.WorkOrder, task core.Task, taskOrders []core.WorkOrder, timeout time.Duration, now time.Time) bool {
 	order = store.ProjectWorkOrderAt(order, now)
 	if order.ClaimExpiryUnpersisted {
 		if refuser, ok := s.Store.(store.LapsedLeaseRefuser); ok && refuser.RefusesLapsedLease() {
 			return false
 		}
 	}
-	return order.ClaimableAt(now)
+	if !order.ClaimableAt(now) {
+		return false
+	}
+	// An order that started without a stored deadline gets one from its start,
+	// and a claim after that deadline is refused.
+	if !order.ExecutionStartedAt.IsZero() && order.ExecutionDeadline.IsZero() && timeout > 0 && !order.ExecutionStartedAt.Add(timeout).After(now) {
+		return false
+	}
+	// The task's current blockers count, and an old QueueBlockedAt does not:
+	// the claim after the last merge clears it.
+	if (order.Stage == core.StageImplement || order.Stage == core.StageVerify) && len(task.BlockingTaskIDs) > 0 {
+		return false
+	}
+	for _, other := range taskOrders {
+		// Every store compares with the stored state, so a claim whose lease
+		// has lapsed still holds the stage until its expiry is saved.
+		if other.ClaimExpiryUnpersisted {
+			other.State = core.WorkOrderClaimed
+		}
+		if core.ConflictingExecutorClaims(order, other) {
+			return false
+		}
+	}
+	return true
 }
 
 // claimReviewPaths reads the same comparison that get_work_order delivers and

@@ -572,7 +572,7 @@ func (s *Service) claim(ctx context.Context, id string, claim core.WorkOrderClai
 			claim.Governance = &governance
 		}
 	}
-	if claim.Delivery, err = s.claimDeliveryInputs(ctx, cfg, task, order); err != nil {
+	if claim.Delivery, err = s.claimDeliveryInputs(ctx, cfg, task, order, taskOrders, timeout); err != nil {
 		return core.WorkOrder{}, err
 	}
 	claimed, err := taskops.New(s.Store).ClaimWorkOrder(ctx, order.TaskID, id, claim)

@@ -2,7 +2,9 @@ package workorder
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -13,6 +15,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/pack"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/store/storetest"
+	"github.com/kidus-tiliksew/conveyor/internal/taskops"
 )
 
 // citedClaimStore serves a chosen task body and fails one chosen read, so a
@@ -23,6 +26,16 @@ type citedClaimStore struct {
 	body string
 	fail string
 	err  error
+	// beforeClaim runs once between the service's reads and the claim command.
+	beforeClaim func()
+}
+
+func (s *citedClaimStore) ClaimWorkOrderCommand(ctx context.Context, lease taskops.TaskLease, id string, claim core.WorkOrderClaim) (core.WorkOrder, error) {
+	if act := s.beforeClaim; act != nil {
+		s.beforeClaim = nil
+		act()
+	}
+	return s.Store.ClaimWorkOrderCommand(ctx, lease, id, claim)
 }
 
 func (s *citedClaimStore) GetTask(ctx context.Context, id string) (core.Task, error) {
@@ -269,11 +282,303 @@ func TestCitedClaimableNow(t *testing.T) {
 		// The service reads an order that is already projected. Both forms must
 		// give the same answer.
 		for form, order := range map[string]core.WorkOrder{"stored": tc.order, "projected": store.ProjectWorkOrderAt(tc.order, now)} {
-			memory := (&Service{Store: store.NewMemory()}).claimableNow(order, now)
-			sql := (&Service{Store: lapsedLeaseStore{}}).claimableNow(order, now)
+			memory := (&Service{Store: store.NewMemory()}).claimableNow(order, core.Task{}, nil, 0, now)
+			sql := (&Service{Store: lapsedLeaseStore{}}).claimableNow(order, core.Task{}, nil, 0, now)
 			if memory != tc.memory || sql != tc.sql {
 				t.Errorf("%s, %s: claimable on memory=%t and SQL=%t, want %t and %t", tc.name, form, memory, sql, tc.memory, tc.sql)
 			}
 		}
+	}
+}
+
+// TestCitedClaimableNowTask adds what the task, its orders, and the timeout
+// say about the order.
+func TestCitedClaimableNowTask(t *testing.T) {
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	past := now.Add(-time.Second)
+	queued := func(stage core.Stage) core.WorkOrder {
+		return core.WorkOrder{ID: "target", TaskID: "task", Stage: stage, State: core.WorkOrderQueued}
+	}
+	held := func(stage core.Stage, lease time.Time) core.WorkOrder {
+		return core.WorkOrder{ID: "other", TaskID: "task", Stage: stage, State: core.WorkOrderClaimed, ClaimantID: core.TaskRunClaimantID("other"), LeaseExpiresAt: lease}
+	}
+	started := func(at time.Time) core.WorkOrder {
+		order := queued(core.StageImplement)
+		order.ExecutionStartedAt = at
+		return order
+	}
+	resumed := queued(core.StageImplement)
+	resumed.QueueBlockedAt = past
+	blocked := core.Task{ID: "task", BlockingTaskIDs: []string{"blocker"}}
+	released := held(core.StageVerify, time.Time{})
+	released.State = core.WorkOrderQueued
+	for _, tc := range []struct {
+		name    string
+		order   core.WorkOrder
+		task    core.Task
+		other   core.WorkOrder
+		timeout time.Duration
+		want    bool
+	}{
+		{name: "implement behind a dependency", order: queued(core.StageImplement), task: blocked},
+		{name: "verify behind a dependency", order: queued(core.StageVerify), task: blocked},
+		{name: "plan behind a dependency", order: queued(core.StageSpec), task: blocked, want: true},
+		{name: "review behind a dependency", order: queued(core.StageReview), task: blocked, want: true},
+		{name: "risk behind a dependency", order: queued(core.StageRisk), task: blocked, want: true},
+		{name: "implement after the last merge", order: resumed, want: true},
+		{name: "implement beside a held verify order", order: queued(core.StageImplement), other: held(core.StageVerify, now.Add(time.Hour))},
+		{name: "verify beside a held implement order", order: queued(core.StageVerify), other: held(core.StageImplement, now.Add(time.Hour))},
+		{name: "implement beside a held implement order", order: queued(core.StageImplement), other: held(core.StageImplement, now.Add(time.Hour))},
+		{name: "verify beside a lapsed implement lease", order: queued(core.StageVerify), other: held(core.StageImplement, past)},
+		{name: "implement beside a released verify order", order: queued(core.StageImplement), other: released, want: true},
+		{name: "review beside a held seat", order: queued(core.StageReview), other: held(core.StageReview, now.Add(time.Hour)), want: true},
+		{name: "review beside a held implement order", order: queued(core.StageReview), other: held(core.StageImplement, now.Add(time.Hour)), want: true},
+		{name: "risk beside a held risk order", order: queued(core.StageRisk), other: held(core.StageRisk, now.Add(time.Hour)), want: true},
+		{name: "started longer ago than the timeout", order: started(now.Add(-time.Hour)), timeout: time.Hour},
+		{name: "started within the timeout", order: started(now.Add(-time.Hour)), timeout: time.Hour + time.Second, want: true},
+		{name: "started without a timeout", order: started(now.Add(-time.Hour)), want: true},
+	} {
+		// The task's orders arrive projected, so a lapsed lease reads as queued.
+		others := []core.WorkOrder{store.ProjectWorkOrderAt(tc.order, now), store.ProjectWorkOrderAt(tc.other, now)}
+		if got := (&Service{Store: store.NewMemory()}).claimableNow(tc.order, tc.task, others, tc.timeout, now); got != tc.want {
+			t.Errorf("%s: claimable=%t, want %t", tc.name, got, tc.want)
+		}
+	}
+}
+
+// savedLists returns the attempts of the fixture's order that hold a saved
+// decision list. A refused claim returns no attempt to read by, so the test
+// walks the memory store's own records.
+func (f *citedClaimFixture) savedLists() []string {
+	f.t.Helper()
+	records := reflect.Indirect(reflect.ValueOf(f.store.Store)).FieldByName("claimDeliveries")
+	if records.Kind() != reflect.Map {
+		f.t.Fatalf("%T keeps no saved lists", f.store.Store)
+	}
+	attempts := []string{}
+	for _, key := range records.MapKeys() {
+		if key.FieldByName("workOrderID").String() == f.order {
+			attempts = append(attempts, key.FieldByName("attemptID").String())
+		}
+	}
+	return attempts
+}
+
+func (f *citedClaimFixture) must(err error) {
+	f.t.Helper()
+	if err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// state is the stored order and its task's events.
+func (f *citedClaimFixture) state() string {
+	f.t.Helper()
+	order, err := f.store.Store.GetWorkOrder(f.ctx, f.order)
+	f.must(err)
+	events, err := f.store.ListEvents(f.ctx, order.TaskID)
+	f.must(err)
+	return string(core.JSONPayload(map[string]any{"order": order, "events": events}))
+}
+
+func (f *citedClaimFixture) taskID() string {
+	f.t.Helper()
+	order, err := f.store.Store.GetWorkOrder(f.ctx, f.order)
+	f.must(err)
+	return order.TaskID
+}
+
+// block makes the fixture's task wait for a new task that has not merged.
+func (f *citedClaimFixture) block() string {
+	f.t.Helper()
+	task := f.taskID()
+	blocker := task + "-blocker"
+	f.must(f.store.CreateTask(f.ctx, core.Task{ID: blocker, Workspace: "demo", Repo: "app", State: core.TaskQueued, NextStage: core.StageImplement, CreatedAt: time.Now().UTC()}))
+	_, err := f.store.AddTaskDependency(f.ctx, store.DependencyAdditionRequest{TaskID: task, DependsOnTaskID: blocker, RequestID: blocker, Reason: "The fixture waits."})
+	f.must(err)
+	return blocker
+}
+
+func (f *citedClaimFixture) merge(taskID string) {
+	f.t.Helper()
+	for _, command := range []taskops.Command{
+		{Kind: core.TaskDispatchStart}, {Kind: core.TaskStageAdvance, NextStage: core.StageReview, ProjectStages: true},
+		{Kind: core.TaskDispatchStart}, {Kind: core.TaskGateMerge}, {Kind: core.TaskInterventionApproveReview}, {Kind: core.TaskMergeConfirm},
+	} {
+		_, err := taskops.New(f.store.Store).Perform(store.WithActor(f.ctx, store.SystemActor()), taskID, command)
+		f.must(err)
+	}
+}
+
+// add queues one more order of the fixture's task.
+func (f *citedClaimFixture) add(stage core.Stage) string {
+	f.t.Helper()
+	id := f.taskID() + "-" + string(stage) + "-added"
+	f.must(f.store.CreateJob(f.ctx, core.Job{ID: id, TaskID: f.taskID(), Stage: stage, State: core.JobPending}))
+	f.must(storetest.For(f.store.Store).CreateWorkOrder(f.ctx, core.WorkOrder{ID: id, TaskID: f.taskID(), JobID: id, Stage: stage, CreatedAt: time.Now().UTC().Add(time.Second)}))
+	return id
+}
+
+// edit changes the stored order.
+func (f *citedClaimFixture) edit(id string, change func(*core.WorkOrder)) {
+	f.t.Helper()
+	order, err := f.store.Store.GetWorkOrder(f.ctx, id)
+	f.must(err)
+	change(&order)
+	f.must(storetest.For(f.store.Store).UpdateWorkOrder(f.ctx, order))
+}
+
+// direct claims at the store, past the service and its reads.
+func (f *citedClaimFixture) direct(id, session string) (core.WorkOrder, error) {
+	return storetest.For(f.store.Store).ClaimWorkOrder(f.ctx, id, core.WorkOrderClaim{ClaimantID: core.TaskRunClaimantID("owner"), OwnerUserID: "owner", SessionID: session, ClientToken: session + "-token", Agent: "codex", Model: "model", Lease: time.Hour, ExecutionTimeout: 4 * time.Hour})
+}
+
+func refusalText(t *testing.T, err error) string {
+	t.Helper()
+	var refusal *core.Refusal
+	if !errors.As(err, &refusal) {
+		t.Fatalf("claim = %v, want a refusal", err)
+	}
+	body, marshalErr := json.Marshal(refusal.Body())
+	if marshalErr != nil {
+		t.Fatal(marshalErr)
+	}
+	return string(body)
+}
+
+// TestCitedClaimKeepsTheStoreRefusal claims an order that nobody can claim
+// now, once with healthy reads and once with each read broken. Every answer is
+// the refusal that the store gives by itself, and no claim saves a list.
+func TestCitedClaimKeepsTheStoreRefusal(t *testing.T) {
+	// beside queues a later order of the stage while the first one is held.
+	beside := func(lease time.Duration) func(*citedClaimFixture) {
+		return func(f *citedClaimFixture) {
+			_, err := f.direct(f.order, "holder-session")
+			f.must(err)
+			f.edit(f.order, func(o *core.WorkOrder) { o.LeaseExpiresAt = time.Now().UTC().Add(lease) })
+			f.order = f.add(core.StageImplement)
+		}
+	}
+	for _, tc := range []struct {
+		name    string
+		prepare func(*citedClaimFixture)
+		code    string
+		// writes is true when the store itself saves the end of the attempt
+		// with its refusal.
+		writes bool
+	}{
+		{"unmerged dependency", func(f *citedClaimFixture) { f.block() }, store.RefusalDependenciesUnmerged, false},
+		{"held order of the stage", beside(time.Hour), store.RefusalSameStageClaimActive, false},
+		{"lapsed lease of the held order", beside(-time.Hour), store.RefusalSameStageClaimActive, false},
+		{"passed deadline of a started order", func(f *citedClaimFixture) {
+			f.edit(f.order, func(o *core.WorkOrder) { o.ExecutionStartedAt = time.Now().Add(-5 * time.Hour) })
+		}, store.RefusalExecutionDeadlinePassed, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			alone := newCitedClaimFixture(t, "cited-refusal")
+			tc.prepare(alone)
+			_, err := alone.direct(alone.order, "refused-session")
+			want := refusalText(t, err)
+			if store.RefusalCode(err) != tc.code {
+				t.Fatalf("the store refuses with %s, want %s", want, tc.code)
+			}
+			for _, read := range []string{"", "parent plan", "approved plan", "design attachments", "live governance"} {
+				f := newCitedClaimFixture(t, "cited-refusal")
+				tc.prepare(f)
+				before := f.state()
+				f.store.fail, f.store.err = read, errors.New("injected "+read+" failure")
+				_, err := f.claim("refused-session")
+				if errors.Is(err, f.store.err) {
+					t.Fatalf("the claim reads the %s: %v", read, err)
+				}
+				if got := refusalText(t, err); got != want {
+					t.Fatalf("with a broken %q read the claim answers %s, want %s", read, got, want)
+				}
+				if lists := f.savedLists(); len(lists) != 0 {
+					t.Fatalf("the refused claim saved a list for %q", lists)
+				}
+				if after := f.state(); !tc.writes && after != before {
+					t.Fatalf("the refused claim left\n%s\nwant\n%s", after, before)
+				}
+			}
+		})
+	}
+}
+
+// TestCitedClaimAfterTheLastMerge claims an order whose dependency has merged.
+// Its old blocked time says nothing, so the claim reads and is granted.
+func TestCitedClaimAfterTheLastMerge(t *testing.T) {
+	f := newCitedClaimFixture(t, "cited-merged")
+	f.merge(f.block())
+	f.edit(f.order, func(o *core.WorkOrder) { o.QueueBlockedAt = time.Now().UTC().Add(-time.Hour) })
+	for _, read := range []string{"parent plan", "approved plan", "design attachments", "live governance"} {
+		f.store.fail, f.store.err = read, errors.New("injected "+read+" failure")
+		if _, err := f.claim("broken-session"); !errors.Is(err, f.store.err) {
+			t.Fatalf("claim with a broken %s read = %v, want that failure", read, err)
+		}
+	}
+	f.store.fail = ""
+	claimed, err := f.claim("granted-session")
+	f.must(err)
+	record, found, err := f.store.GetClaimDelivery(f.ctx, claimed.ID, claimed.AttemptID)
+	if err != nil || !found || !slices.Equal(record.SelectedIDs, []string{"DEC-4"}) {
+		t.Fatalf("the granted claim saved %+v (found=%t), %v", record, found, err)
+	}
+}
+
+// TestCitedClaimRace lets the last dependency merge after the service has
+// skipped its reads. The claim ends as retryable and saves nothing, and the
+// next one is granted.
+func TestCitedClaimRace(t *testing.T) {
+	f := newCitedClaimFixture(t, "cited-race")
+	blocker := f.block()
+	var merged string
+	f.store.beforeClaim = func() {
+		f.merge(blocker)
+		merged = f.state()
+	}
+	if claimed, err := f.claim("early-session"); !errors.Is(err, store.ErrRetryable) {
+		t.Fatalf("claim during the merge = state %s, %v; want retryable", claimed.State, err)
+	}
+	if lists := f.savedLists(); len(lists) != 0 {
+		t.Fatalf("the failed claim saved a list for %q", lists)
+	}
+	if after := f.state(); merged == "" || after != merged {
+		t.Fatalf("the failed claim left\n%s\nwant\n%s", after, merged)
+	}
+	claimed, err := f.claim("next-session")
+	f.must(err)
+	if lists := f.savedLists(); !slices.Equal(lists, []string{claimed.AttemptID}) {
+		t.Fatalf("the next claim saved lists for %q, want only %q", lists, claimed.AttemptID)
+	}
+}
+
+// TestCitedClaimOfAnAnsweredSeat claims a review seat whose verdict is
+// recorded. Such a seat is completed, so GitHub is not called and the store's
+// refusal arrives.
+func TestCitedClaimOfAnAnsweredSeat(t *testing.T) {
+	f := newCitedClaimFixture(t, "cited-answered")
+	f.must(storetest.ProjectTaskNextStage(f.ctx, f.store.Store, f.taskID(), core.StageReview))
+	f.order = f.add(core.StageReview)
+	f.edit(f.order, func(o *core.WorkOrder) {
+		o.ReviewRound, o.ReviewSeat, o.BaselineSHA, o.HeadSHA = 1, 1, strings.Repeat("a", 40), strings.Repeat("b", 40)
+	})
+	cfg := &config.Config{Workspace: "demo", Repos: []config.Repo{{Name: "app", Base: "main", GitHub: "org/app"}}, Routing: config.Routing{Stages: map[string]config.StageRoute{"review": {Timeout: 4 * time.Hour}}}}
+	f.service.ConfigProvider = func(context.Context) (*config.Config, error) { return cfg, nil }
+	reads := 0
+	f.service.ReviewDiffBetween = func(context.Context, string, string, string) (string, error) {
+		reads++
+		return "", errors.New("GitHub is down")
+	}
+	if _, err := f.claim("first-session"); store.RefusalCode(err) != "review_diff_unavailable" || reads != 1 {
+		t.Fatalf("claim of the open seat = %v after %d diff reads, want the failed read", err, reads)
+	}
+	claimed, err := f.direct(f.order, "reviewer-session")
+	f.must(err)
+	claimed.State = core.WorkOrderCompleted
+	f.must(storetest.For(f.store.Store).UpdateWorkOrder(f.ctx, claimed, core.WorkOrderCmdSubmitReviewVerdict))
+	f.must(storetest.For(f.store.Store).AcceptReviewDecision(store.WithActor(f.ctx, store.SystemActor()), core.ReviewDecision{TaskID: claimed.TaskID, JobID: claimed.JobID, ReviewWorkOrderID: claimed.ID, ReviewRound: 1, ReviewSeat: 1, Verdict: "approve", ReasonCode: "verified", Summary: "The fixture approves."}))
+	if _, err := f.claim("late-session"); store.RefusalCode(err) != store.RefusalReviewVerdictRecorded || reads != 1 {
+		t.Fatalf("claim of the answered seat = %v after %d diff reads, want %s and no new read", err, reads, store.RefusalReviewVerdictRecorded)
 	}
 }
