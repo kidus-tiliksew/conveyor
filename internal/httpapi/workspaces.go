@@ -99,6 +99,12 @@ func (s *Server) requireInstanceAdministration(next http.Handler) http.Handler {
 func (s *Server) requireHumanAdministration(operation string, authorize func(context.Context, string) (bool, error), next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		credential, err := s.authenticateHumanCredential(w, r)
+		if err != nil && !errors.Is(err, core.ErrInvalidCredential) {
+			// A failed read decides nothing about the credential, so it is a
+			// server error and never a refusal.
+			writeStoreFailure(w, r, err)
+			return
+		}
 		if err != nil {
 			writeCredentialVerificationError(w, err)
 			return
@@ -115,8 +121,7 @@ func (s *Server) requireHumanAdministration(operation string, authorize func(con
 		ctx = store.WithActor(ctx, store.Actor{ID: store.UserActorID(credential.OwnerUserID), Role: core.ActorUser})
 		allowed, err := authorize(ctx, credential.OwnerUserID)
 		if err != nil {
-			log.Printf("%s: %v", operation, err)
-			http.Error(w, "internal server error", http.StatusInternalServerError)
+			writeStoreFailure(w, r, fmt.Errorf("%s: %w", operation, err))
 			return
 		}
 		if !allowed {

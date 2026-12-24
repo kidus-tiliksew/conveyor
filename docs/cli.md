@@ -681,13 +681,22 @@ from events are preserved and reported, never deleted.
 
 ```sh
 conveyor user issue-link <email> [--public-url <url>]
+conveyor user reactivate <email>
 ```
 
-Issue a fresh sign-in link for an existing account or pending invitation.
-Host-local: it needs `CONVEYOR_DATABASE_URL` and talks to the PostgreSQL or
-SingleStore database directly, which is what makes it work as the
-lockout-recovery path. It needs the [public address](#public-address) too, and
-prints one full link.
+`conveyor user issue-link <email>` issues a fresh sign-in link for an existing
+account or pending invitation. Host-local: it needs `CONVEYOR_DATABASE_URL` and
+talks to the PostgreSQL or SingleStore database directly, which is what makes it
+work as the lockout-recovery path. It needs the
+[public address](#public-address) too, and prints one full link.
+
+`conveyor user reactivate <email>` turns a deactivated account on again. It
+also needs `CONVEYOR_DATABASE_URL`, but no sign-in and no public address, so it
+is the way back when the account of the deployment owner is off. It prints the
+account status, and an account that is already active stays as it is. The act is
+recorded under `conveyor-cli`. See
+[auth.md](auth.md#turn-an-account-off-and-on) for the routes that turn an
+account off and on.
 
 ### Public address
 

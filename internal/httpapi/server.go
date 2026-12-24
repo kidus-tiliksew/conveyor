@@ -441,6 +441,10 @@ func (s *Server) Handler() http.Handler {
 		// workspace and whose single policy function also serves /v1/me
 		// can_create_workspaces (req-accounts-and-membership AC-1.4).
 		r.With(s.requireInstanceAdministration).Post("/users", s.provisionIdentityUser)
+		// Turning another account off and on again is the same owner-only
+		// class, so nobody else learns whether an account exists.
+		r.With(s.requireInstanceAdministration).Post("/users/deactivate", s.deactivateAccount)
+		r.With(s.requireInstanceAdministration).Post("/users/reactivate", s.reactivateAccount)
 		// The deployment owner's synchronous test send keeps the same
 		// owner-only class: every other signed-in caller gets the uniform
 		// 404 (req-outbound-email AC-4.2; component-email-delivery

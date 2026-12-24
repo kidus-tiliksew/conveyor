@@ -297,6 +297,8 @@ var fa2ddeLeftOut = []struct{ reason, routes string }{
 		DELETE /v1/oauth/grants/{grant_id}`},
 	{"it selects no workspace", `
 		POST /v1/users
+		POST /v1/users/deactivate
+		POST /v1/users/reactivate
 		POST /v1/mail/test
 		GET /v1/workspaces
 		POST /v1/workspaces`},
