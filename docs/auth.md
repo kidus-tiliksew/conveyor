@@ -122,6 +122,49 @@ pending invitations stay pending. For an admitted creator,
 when the ID or the case- and space-insensitive name is taken, including by a
 workspace the creator cannot see. The response does not say which.
 
+### Turn an account off and on
+
+The deployment owner can turn another person's account off and on again:
+
+- `POST /v1/users/deactivate` with `{"email":"person@example.com"}`
+- `POST /v1/users/reactivate` with `{"email":"person@example.com"}`
+
+Both routes accept the same credentials as `POST /v1/users`, and everyone else
+gets the same `404 workspace_not_found`. The body can hold at most 4096 bytes.
+
+While an account is off, its tokens, sessions, MCP connections and password
+are refused at their next use. Conveyor removes nothing: roles, invitations,
+credentials, sessions and task assignments stay stored. After you reactivate
+the account, each credential works again, unless it expired or someone revoked
+it.
+
+The answer to both routes is `200`:
+
+```json
+{"status":"deactivated","workspaces_without_active_operator":["alpha"],"other_workspaces_without_active_operator":1}
+```
+
+- `workspaces_without_active_operator` names each workspace that the person
+  operates and that now has no active operator. It names only the workspaces
+  where you hold a role.
+- `other_workspaces_without_active_operator` is the number of such workspaces
+  where you hold no role.
+- After a reactivation, the list is empty and the number is 0.
+
+You can send the same request again. It changes nothing, and it reads the
+workspaces again. An email address without an account answers
+`404 account_not_found`. Your own account answers
+`409 instance_administrator_protected`, because nobody could turn it on again
+through the API.
+
+Each real change records one deployment event,
+`identity.account_deactivated` or `identity.account_reactivated`, with the
+person who made it and the user ID and email address of the account.
+
+If the deployment owner's own account is off, run
+`conveyor user reactivate <email>` on the server host
+(see [cli.md](cli.md#user)). The event then names `conveyor-cli`.
+
 ## Roles and capabilities
 
 Authorization is per workspace. Every check names a capability, and roles are
@@ -481,7 +524,8 @@ in these sections is a fixed client error and never hides a store failure.
   spelling, is refused with 401, also when it comes with a valid session
   cookie. A `DELETE` needs the session's CSRF proof.
 - **By deactivation.** When the instance administrator deactivates an
-  account, all of its OAuth tokens are refused at their next use.
+  account, all of its OAuth tokens are refused at their next use. They are not
+  revoked: after a reactivation, a token that has not expired works again.
 
 A revoked token is refused at its next request. A workspace role change
 applies to the next MCP call.

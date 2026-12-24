@@ -740,6 +740,10 @@ func TestSingleStoreConformanceIntegration(t *testing.T) {
 				}
 			}, RevocationSnapshot: func(t *testing.T, ctx context.Context, email string) []storetest.RevocationRow {
 				return revocationRows(t, ctx, st, email)
+			}, AccountTokenRows: func(t *testing.T, ctx context.Context, userID string) []string {
+				return accountTokenRows(t, ctx, st, userID)
+			}, AwaitIdentityWait: func(t *testing.T, ctx context.Context, wait storetest.IdentityWait, done <-chan struct{}) {
+				awaitIdentityWait(t, ctx, st, wait, done)
 			}, AgeOAuthRecord: func(t *testing.T, ctx context.Context, table storetest.OAuthTable, id string, by time.Duration) {
 				ageOAuthRecord(t, ctx, st, table, id, by)
 			}, OAuthStoredRows: func(t *testing.T, ctx context.Context) []storetest.OAuthStoredRow {
@@ -888,6 +892,56 @@ func deploymentEvents(t *testing.T, ctx context.Context, st *Store, kindPrefix s
 		t.Fatal(err)
 	}
 	return events
+}
+
+// accountTokenRows returns every stored access token of one account, with each
+// column.
+func accountTokenRows(t *testing.T, ctx context.Context, st *Store, userID string) []string {
+	t.Helper()
+	rows, err := st.db.QueryContext(ctx, `SELECT id,user_id,label,HEX(token_hash),kind,scope,deployment_credential,last_used_at,revoked_at,created_at FROM user_tokens WHERE user_id=? ORDER BY id`, userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var id, user, label, hash, kind, scope string
+		var deployment bool
+		var used, revoked sql.NullTime
+		var created time.Time
+		if err := rows.Scan(&id, &user, &label, &hash, &kind, &scope, &deployment, &used, &revoked, &created); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, fmt.Sprintf("%q %q %q %s %q %q %v %v %v %v", id, user, label, hash, kind, scope, deployment, used, revoked, created.UTC()))
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// awaitIdentityWait returns once a statement waits for the first registry
+// lock row. Every identity write takes that row first, so all of them wait
+// there for the act that the test holds, whatever they need later.
+func awaitIdentityWait(t *testing.T, ctx context.Context, st *Store, wait storetest.IdentityWait, done <-chan struct{}) {
+	t.Helper()
+	pattern := "%conveyor_locks%" + lockRowKey("workspace-registry") + "%FOR UPDATE%"
+	for {
+		select {
+		case <-done:
+			t.Fatalf("the write finished without waiting for %s", wait)
+		case <-ctx.Done():
+			t.Fatalf("the write never waited for %s: %v", wait, ctx.Err())
+		default:
+		}
+		var waiting int
+		if err := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.MV_BLOCKED_QUERIES WHERE BLOCKING_ID IS NOT NULL AND QUERY_TEXT LIKE ?`, pattern).Scan(&waiting); err != nil {
+			t.Fatalf("read the waiting write: %v", err)
+		}
+		if waiting > 0 {
+			return
+		}
+	}
 }
 
 // revocationRows reads every stored identity row that belongs to email,

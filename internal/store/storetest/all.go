@@ -245,6 +245,17 @@ type Fixture struct {
 	// exposes link or session rows, so each test binary supplies it. The
 	// InvitationSessions cases require it and never skip.
 	RevocationSnapshot func(t *testing.T, ctx context.Context, email string) []RevocationRow
+	// AccountTokenRows returns every stored access token of one account as text
+	// that holds each stored column, digests included, ordered by ID. No public
+	// read exposes a digest, so each test binary supplies it. A failure message
+	// never prints a row. The AccountDeactivation cases require it.
+	AccountTokenRows func(t *testing.T, ctx context.Context, userID string) []string
+	// AwaitIdentityWait returns once the database reports that an identity
+	// write waits, in the statement that wait names, for a transaction that an
+	// account status act holds open. It fails when done closes first. The
+	// in-memory backend reports the wait through its own test hook and leaves
+	// it nil.
+	AwaitIdentityWait func(t *testing.T, ctx context.Context, wait IdentityWait, done <-chan struct{})
 	// AgeEnvironmentKey moves one environment key's stored last use back by
 	// the given duration, and StoredEnvironmentKey returns the key's stored
 	// row. No public writer or read exposes either, so each test binary
@@ -287,6 +298,17 @@ type Fixture struct {
 	// nil. The TaskMapFinishedBound cases require it on a durable backend.
 	SetMapFinishedTimes func(t *testing.T, ctx context.Context, times map[string]time.Time)
 }
+
+// IdentityWait names the lock that an identity write waits for while an
+// account status act holds its locks.
+type IdentityWait string
+
+const (
+	IdentityWaitAct       IdentityWait = "another account status act"
+	IdentityWaitEmail     IdentityWait = "the email address"
+	IdentityWaitWorkspace IdentityWait = "the workspace"
+	IdentityWaitAccount   IdentityWait = "the account"
+)
 
 // The tables a RevocationRow comes from.
 const (
@@ -422,6 +444,7 @@ func RunAll(t *testing.T, factory Factory) {
 	run("FeedbackReportFixCheck", func(t *testing.T) { runFeedbackReportFixCheck(t, factory) })
 	run("FeedbackReportReplyMessages", func(t *testing.T) { runFeedbackReportReplyMessages(t, factory) })
 	run("OAuth", func(t *testing.T) { runOAuth(t, factory) })
+	run("AccountDeactivation", func(t *testing.T) { runAccountDeactivation(t, factory) })
 	run("Notifications", func(t *testing.T) {
 		if !factory.Capabilities.Identity || !factory.Capabilities.Membership {
 			t.Skip("factory does not report this capability")

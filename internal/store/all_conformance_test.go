@@ -170,6 +170,8 @@ func TestMemoryConformance(t *testing.T) {
 					rows = append(rows, storetest.RevocationRow(row))
 				}
 				return rows
+			}, AccountTokenRows: func(t *testing.T, _ context.Context, userID string) []string {
+				return store.AccountTokenRowsForTest(t, st, userID)
 			}, AgeOAuthRecord: func(t *testing.T, _ context.Context, table storetest.OAuthTable, id string, by time.Duration) {
 				store.AgeOAuthRecordForTest(t, st, string(table), id, by)
 			}, OAuthStoredRows: func(t *testing.T, ctx context.Context) []storetest.OAuthStoredRow {

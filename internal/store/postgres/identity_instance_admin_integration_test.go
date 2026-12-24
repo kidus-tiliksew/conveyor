@@ -6,11 +6,15 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
@@ -424,5 +428,322 @@ func TestFreshDeploymentBootstrapIntegration(t *testing.T) {
 		DeploymentEvents: func(t *testing.T, backend store.Backend, kind string) int {
 			return countRows(t, backend.(*Store), `SELECT count(*) FROM deployment_events WHERE kind=$1`, kind)
 		},
+	})
+}
+
+func accountOwnerFixture(t *testing.T, st *Store, token string) (context.Context, core.IdentityUser) {
+	t.Helper()
+	ctx := instanceSystemContext(t.Context())
+	if _, err := st.BootstrapIdentity(ctx, instanceOwnerIdentity, token); err != nil {
+		t.Fatal(err)
+	}
+	owner, err := st.VerifyPersonalAccessToken(ctx, token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ctx, owner
+}
+
+// TestAccountHostRecoveryIntegration proves that the host command brings back
+// a deactivated instance administrator, also when the deployment token itself
+// is revoked, and that the administrator is protected again afterwards.
+// case: AC-1.6
+func TestAccountHostRecoveryIntegration(t *testing.T) {
+	st := newIdentityIntegrationStore(t, 0)
+	ctx, owner := accountOwnerFixture(t, st, "account-recovery")
+	pat, err := st.IssuePersonalAccessToken(ctx, owner.ID, "separate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tag, err := st.pool.Exec(ctx, `UPDATE user_tokens SET revoked_at=now() WHERE deployment_credential`); err != nil || tag.RowsAffected() != 1 {
+		t.Fatalf("revoke the deployment token: rows=%d err=%v", tag.RowsAffected(), err)
+	}
+	if _, err := st.DeactivateIdentityUser(ctx, owner.ID); err != nil {
+		t.Fatal(err)
+	}
+	ownerCtx := instanceUserContext(t.Context(), owner.ID)
+	if admin, err := st.AuthorizeInstanceAdministration(ctx, owner.ID); err != nil || admin {
+		t.Fatalf("the deactivated owner administers=%v err=%v", admin, err)
+	}
+	if _, err := st.VerifyPersonalAccessToken(ctx, pat.Value); !errors.Is(err, core.ErrInvalidCredential) {
+		t.Fatalf("the deactivated owner's token: %v", err)
+	}
+	if _, err := st.ReactivateAccount(ownerCtx, owner.Email); !errors.Is(err, store.ErrInstanceAdministrationRequired) {
+		t.Fatalf("the deactivated owner's own reactivation: %v", err)
+	}
+	if events := countRows(t, st, `SELECT count(*) FROM deployment_events WHERE kind LIKE 'identity.account_%'`); events != 0 {
+		t.Fatalf("refused acts recorded %d events", events)
+	}
+
+	result, err := st.ReactivateAccount(store.WithActor(t.Context(), store.HostAccountActor()), owner.Email)
+	if err != nil || result.Status != "active" || result.WorkspacesWithoutActiveOperator == nil || len(result.WorkspacesWithoutActiveOperator) != 0 || result.OtherWorkspacesWithoutActiveOperator != 0 {
+		t.Fatalf("host recovery answered %+v, %v", result, err)
+	}
+	if events := countRows(t, st, `SELECT count(*) FROM deployment_events WHERE kind='identity.account_reactivated' AND actor_id='conveyor-cli' AND actor_role='system' AND payload_json=jsonb_build_object('user_id',$1::text,'email',$2::text)`, owner.ID, owner.Email); events != 1 {
+		t.Fatalf("host recovery recorded %d matching events, want 1", events)
+	}
+	if admin, err := st.AuthorizeInstanceAdministration(ctx, owner.ID); err != nil || !admin {
+		t.Fatalf("the recovered owner administers=%v err=%v", admin, err)
+	}
+	if _, err := st.VerifyPersonalAccessToken(ctx, pat.Value); err != nil {
+		t.Fatalf("the recovered owner's token: %v", err)
+	}
+	if _, err := st.DeactivateAccount(ownerCtx, owner.Email); !errors.Is(err, store.ErrInstanceAdministratorProtected) {
+		t.Fatalf("the recovered owner's own deactivation: %v", err)
+	}
+}
+
+// TestAccountLedgerRebuildIntegration migrates a ledger that holds a retired
+// kind, records both acts in it, and rebuilds the lineage projection. The
+// ledger admits the two kinds and refuses an unknown one, no workspace ledger
+// holds a copy, and the projection keeps the same links.
+func TestAccountLedgerRebuildIntegration(t *testing.T) {
+	st := newIdentityIntegrationStore(t, 124)
+	system := instanceSystemContext(t.Context())
+	if _, err := st.pool.Exec(system, `INSERT INTO deployment_events(kind,actor_id,actor_role,payload_json) VALUES('identity.forge_token_stored','historical','user','{}')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := Migrate(system, st.pool); err != nil {
+		t.Fatal(err)
+	}
+	system, owner := accountOwnerFixture(t, st, "account-ledger")
+	workspace := "account-" + core.NewTaskID()
+	ctx := store.WithWorkspace(instanceUserContext(t.Context(), owner.ID), workspace)
+	if _, err := st.CreateWorkspace(store.WithWorkspace(system, workspace), workspace, "Account Workspace", isolationConfig(workspace)); err != nil {
+		t.Fatal(err)
+	}
+	member, err := st.ProvisionIdentityUser(ctx, "account-ledger@example.test", "Ledger")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.GrantWorkspaceRole(ctx, member.Email, workspace, core.WorkspaceRoleOperator); err != nil {
+		t.Fatal(err)
+	}
+	links := func() []core.LineageLink {
+		t.Helper()
+		found, err := st.ListLineageLinks(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		slices.SortFunc(found, func(a, b core.LineageLink) int {
+			return strings.Compare(a.Kind+a.SrcID+a.DstID, b.Kind+b.SrcID+b.DstID)
+		})
+		return found
+	}
+	first, second := core.NewTaskID(), core.NewTaskID()
+	task := func(id string) core.Task {
+		return core.Task{ID: id, Workspace: workspace, Repo: "conveyor", BaseBranch: "main", Branch: "conveyor/task-" + id, Title: id, State: core.TaskQueued, NextStage: core.StageImplement, CreatedAt: time.Now().UTC().Truncate(time.Microsecond)}
+	}
+	if err := st.CreateTask(ctx, task(first)); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateTaskWithDependencies(ctx, task(second), []string{first}); err != nil {
+		t.Fatal(err)
+	}
+	projected := links()
+	if len(projected) == 0 {
+		t.Fatal("the projector made no link from a task dependency")
+	}
+	workspaceEvents := countRows(t, st, `SELECT count(*) FROM events`)
+	for _, act := range []struct {
+		run  func(context.Context, string) (store.AccountStatusResult, error)
+		kind string
+	}{{st.DeactivateAccount, "identity.account_deactivated"}, {st.ReactivateAccount, "identity.account_reactivated"}} {
+		if _, err := act.run(ctx, member.Email); err != nil {
+			t.Fatal(err)
+		}
+		if events := countRows(t, st, `SELECT count(*) FROM deployment_events WHERE kind=$1 AND actor_id=$2`, act.kind, "user:"+owner.ID); events != 1 {
+			t.Fatalf("%s: %d events, want 1", act.kind, events)
+		}
+		if after := links(); !reflect.DeepEqual(after, projected) {
+			t.Fatalf("%s changed the links from %d to %d", act.kind, len(projected), len(after))
+		}
+	}
+	if after := countRows(t, st, `SELECT count(*) FROM events`); after != workspaceEvents {
+		t.Fatalf("the acts changed the workspace ledger from %d to %d events", workspaceEvents, after)
+	}
+	result, err := st.RebuildLineage(ctx, core.LineageRebuildRequest{Reason: "account status", RequestID: core.NewTaskID()})
+	if err != nil || result.Projected == 0 {
+		t.Fatalf("rebuild=%+v err=%v", result, err)
+	}
+	if after := links(); !reflect.DeepEqual(after, projected) {
+		t.Fatalf("the rebuild changed the links from %d to %d", len(projected), len(after))
+	}
+	var refused *pgconn.PgError
+	if _, err := st.pool.Exec(ctx, `INSERT INTO deployment_events(kind,actor_id,actor_role,payload_json) VALUES('identity.account_removed','system','system','{}')`); !errors.As(err, &refused) || refused.Code != "23514" {
+		t.Fatalf("an unknown kind: %v, want a check violation", err)
+	}
+	if kept := countRows(t, st, `SELECT count(*) FROM deployment_events WHERE kind='identity.forge_token_stored'`); kept != 1 {
+		t.Fatalf("%d historical rows are left, want 1", kept)
+	}
+}
+
+// accountSession is a store on one connection, so its backend PID names the
+// one session that a call runs on.
+func accountSession(t *testing.T, st *Store) (*Store, int32) {
+	t.Helper()
+	cfg := st.pool.Config()
+	cfg.MaxConns, cfg.MinConns = 1, 0
+	pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	var pid int32
+	if err := pool.QueryRow(t.Context(), `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
+		t.Fatal(err)
+	}
+	return newStore(pool), pid
+}
+
+// awaitAccountBlocked returns the statement in which waiting waits for
+// exactly the session blocker, and fails when done closes first.
+func awaitAccountBlocked(t *testing.T, ctx context.Context, st *Store, waiting, blocker int32, done <-chan struct{}) string {
+	t.Helper()
+	for {
+		select {
+		case <-done:
+			t.Fatal("the call finished without waiting")
+		case <-ctx.Done():
+			t.Fatalf("the call never waited: %v", ctx.Err())
+		default:
+		}
+		var statement string
+		var blockers []int32
+		err := st.pool.QueryRow(ctx, `SELECT a.query,pg_blocking_pids(a.pid) FROM pg_locks l JOIN pg_stat_activity a ON a.pid=l.pid WHERE a.pid=$1 AND NOT l.granted`, waiting).Scan(&statement, &blockers)
+		if errors.Is(err, pgx.ErrNoRows) || err == nil && len(blockers) == 0 {
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(blockers, []int32{blocker}) {
+			t.Fatalf("session %d waits for %v in %q, want session %d", waiting, blockers, statement, blocker)
+		}
+		return statement
+	}
+}
+
+// TestAccountStatusWaitIntegration names the session and the statement of the
+// waits that keep two status acts, and an act and a workspace writer, apart.
+func TestAccountStatusWaitIntegration(t *testing.T) {
+	type fixture struct {
+		st             *Store
+		ctx            context.Context
+		workspace      string
+		member, second core.IdentityUser
+	}
+	setup := func(t *testing.T) fixture {
+		t.Helper()
+		st := newIdentityIntegrationStore(t, 0)
+		system, owner := accountOwnerFixture(t, st, "account-wait")
+		ctx, cancel := context.WithTimeout(instanceUserContext(t.Context(), owner.ID), 60*time.Second)
+		t.Cleanup(cancel)
+		f := fixture{st: st, ctx: ctx, workspace: "account-" + core.NewTaskID()}
+		if _, err := st.CreateWorkspace(store.WithWorkspace(system, f.workspace), f.workspace, "Wait", isolationConfig(f.workspace)); err != nil {
+			t.Fatal(err)
+		}
+		grant := func(email string, role core.WorkspaceRole) core.IdentityUser {
+			user, err := st.ProvisionIdentityUser(ctx, email, "Wait")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := st.GrantWorkspaceRole(ctx, email, f.workspace, role); err != nil {
+				t.Fatal(err)
+			}
+			return user
+		}
+		grant(owner.Email, core.WorkspaceRoleViewer)
+		f.member, f.second = grant("account-wait-a@example.test", core.WorkspaceRoleOperator), grant("account-wait-b@example.test", core.WorkspaceRoleOperator)
+		return f
+	}
+
+	t.Run("two operators", func(t *testing.T) {
+		f := setup(t)
+		first, blocker := accountSession(t, f.st)
+		other, waiting := accountSession(t, f.st)
+		locked, release := make(chan struct{}), make(chan struct{})
+		releaseOnce := sync.OnceFunc(func() { close(release) })
+		defer releaseOnce()
+		held := store.WithIdentityTestHook(f.ctx, func(stage string) error {
+			if stage == store.IdentityHookAccountStatusLocked {
+				close(locked)
+				<-release
+			}
+			return nil
+		})
+		type outcome struct {
+			result store.AccountStatusResult
+			err    error
+		}
+		firstDone := make(chan outcome, 1)
+		go func() {
+			result, err := first.DeactivateAccount(held, f.member.Email)
+			firstDone <- outcome{result, err}
+		}()
+		select {
+		case <-locked:
+		case got := <-firstDone:
+			t.Fatalf("the first act finished without its locks: %+v", got)
+		}
+		done := make(chan struct{})
+		var last outcome
+		go func() {
+			defer close(done)
+			last.result, last.err = other.DeactivateAccount(f.ctx, f.second.Email)
+		}()
+		if statement := awaitAccountBlocked(t, f.ctx, f.st, waiting, blocker, done); statement != "SELECT pg_advisory_xact_lock(hashtext('conveyor:identity-bootstrap'))" {
+			t.Fatalf("the second act waits in %q", statement)
+		}
+		releaseOnce()
+		if got := <-firstDone; got.err != nil || len(got.result.WorkspacesWithoutActiveOperator) != 0 {
+			t.Fatalf("the first act answered %+v, %v", got.result, got.err)
+		}
+		<-done
+		if last.err != nil || !slices.Equal(last.result.WorkspacesWithoutActiveOperator, []string{f.workspace}) {
+			t.Fatalf("the last operator's act answered %+v, %v", last.result, last.err)
+		}
+	})
+
+	// A writer that holds the workspace and then refers to the person, such as
+	// an assignment or an invitation by that person, must not meet the act the
+	// other way around. So the act waits for the workspace before it locks the
+	// person, and the writer goes on.
+	t.Run("a workspace writer", func(t *testing.T) {
+		f := setup(t)
+		acting, waiting := accountSession(t, f.st)
+		tx, err := f.st.pool.Begin(f.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback(context.Background()) //nolint:errcheck
+		var blocker int32
+		if err := tx.QueryRow(f.ctx, `SELECT pg_backend_pid() FROM workspaces WHERE id=$1 FOR KEY SHARE`, f.workspace).Scan(&blocker); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan struct{})
+		var actErr error
+		go func() {
+			defer close(done)
+			_, actErr = acting.DeactivateAccount(f.ctx, f.member.Email)
+		}()
+		if statement := awaitAccountBlocked(t, f.ctx, f.st, waiting, blocker, done); !strings.HasPrefix(statement, "SELECT w.id FROM workspaces w") {
+			t.Fatalf("the act waits in %q", statement)
+		}
+		for _, user := range []core.IdentityUser{f.member, f.second} {
+			if _, err := tx.Exec(f.ctx, `SELECT 1 FROM users WHERE id=$1 FOR KEY SHARE NOWAIT`, user.ID); err != nil {
+				t.Fatalf("the writer cannot refer to %s: %v", user.Email, err)
+			}
+		}
+		if err := tx.Commit(f.ctx); err != nil {
+			t.Fatal(err)
+		}
+		<-done
+		if actErr != nil {
+			t.Fatal(actErr)
+		}
+		if status := countRows(t, f.st, `SELECT count(*) FROM users WHERE id=$1 AND status='deactivated'`, f.member.ID); status != 1 {
+			t.Fatal("the act did not finish after the writer")
+		}
 	})
 }

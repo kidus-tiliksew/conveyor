@@ -443,7 +443,7 @@ func (m *volatileMemory) IssuePersonalAccessToken(ctx context.Context, userID, l
 	if err != nil {
 		return core.IssuedPersonalAccessToken{}, err
 	}
-	m.lockIdentity(ctx)
+	m.takeIdentityLock(ctx)
 	defer m.unlock()
 	user, ok := m.users[userID]
 	if !ok {
@@ -675,7 +675,7 @@ func (m *volatileMemory) storeSignInLinkLocked(ctx context.Context, id, email, v
 // repeated redemption finds the link already consumed.
 func (m *volatileMemory) RedeemSignInLink(ctx context.Context, candidate string) (core.DashboardSession, core.IdentityUser, error) {
 	hash := sha256.Sum256([]byte(candidate))
-	m.lockIdentity(ctx)
+	m.takeIdentityLock(ctx)
 	defer m.unlock()
 	now := time.Now().UTC()
 	var link signInLink
@@ -722,7 +722,10 @@ func (m *volatileMemory) SignInWithPassword(ctx context.Context, email, password
 	encoded := dummyHash
 	var candidateID string
 	if normalizeErr == nil {
-		m.mu.RLock()
+		if !m.mu.TryRLock() {
+			noteStoreLockWait(ctx)
+			m.mu.RLock()
+		}
 		if user, ok := m.userByEmail(normalized); ok && user.Status == "active" && user.PasswordHash != "" {
 			candidateID, encoded = user.ID, user.PasswordHash
 		}
@@ -731,7 +734,7 @@ func (m *volatileMemory) SignInWithPassword(ctx context.Context, email, password
 	if !verifyVolatilePassword(encoded, password) || encoded == dummyHash {
 		return core.DashboardSession{}, core.IdentityUser{}, core.ErrInvalidCredential
 	}
-	m.lockIdentity(ctx)
+	m.takeIdentityLock(ctx)
 	defer m.unlock()
 	user, ok := m.users[candidateID]
 	if !ok || user.Status != "active" || subtle.ConstantTimeCompare([]byte(user.PasswordHash), []byte(encoded)) != 1 {
@@ -940,11 +943,17 @@ func (m *volatileMemory) RevokeOwnPersonalAccessToken(ctx context.Context, userI
 
 // DeactivateAccount implements IdentityProvisioner.
 func (m *volatileMemory) DeactivateAccount(ctx context.Context, email string) (AccountStatusResult, error) {
+	if _, err := RequireActor(ctx); err != nil {
+		return AccountStatusResult{}, err
+	}
 	return m.setAccountStatus(ctx, email, AccountDeactivated)
 }
 
 // ReactivateAccount implements IdentityProvisioner.
 func (m *volatileMemory) ReactivateAccount(ctx context.Context, email string) (AccountStatusResult, error) {
+	if _, err := RequireActor(ctx); err != nil {
+		return AccountStatusResult{}, err
+	}
 	return m.setAccountStatus(ctx, email, AccountActive)
 }
 
@@ -956,7 +965,7 @@ func (m *volatileMemory) setAccountStatus(ctx context.Context, email, status str
 	if email, err = normalizeIdentityEmail(email); err != nil {
 		return AccountStatusResult{}, err
 	}
-	m.lockIdentity(ctx)
+	m.takeIdentityLock(ctx)
 	defer m.unlock()
 	if err := RunIdentityTestHook(ctx, IdentityHookAccountStatusLocked); err != nil {
 		return AccountStatusResult{}, err
@@ -1009,15 +1018,21 @@ func (m *volatileMemory) accountVacanciesLocked(targetID, callerID string) []Acc
 	return vacancies
 }
 
-// lockIdentity takes the store lock for an identity write that must not
+// takeIdentityLock takes the store lock for an identity write that must not
 // overlap an account status act. The hook runs only when the lock is taken, so
 // a test sees the write wait instead of guessing that it does.
-func (m *volatileMemory) lockIdentity(ctx context.Context) {
+func (m *volatileMemory) takeIdentityLock(ctx context.Context) {
 	if m.mu.TryLock() {
 		return
 	}
-	_ = RunIdentityTestHook(ctx, IdentityHookStoreLockWaiting)
+	noteStoreLockWait(ctx)
 	m.mu.Lock()
+}
+
+// noteStoreLockWait tells a test that a call is about to wait for the store
+// lock. The call goes on in any case, so the hook's error has no meaning here.
+func noteStoreLockWait(ctx context.Context) {
+	_ = RunIdentityTestHook(ctx, IdentityHookStoreLockWaiting)
 }
 
 // DeactivateIdentityUser closes the account.
@@ -1206,7 +1221,7 @@ func (m *volatileMemory) GrantWorkspaceRole(ctx context.Context, email, workspac
 	if !ok {
 		return core.MembershipGrant{}, errors.New("authenticated user credential is required")
 	}
-	m.lockIdentity(ctx)
+	m.takeIdentityLock(ctx)
 	defer m.unlock()
 	if _, ok := m.workspaces[workspaceID]; !ok {
 		return core.MembershipGrant{}, fmt.Errorf("%w: workspace membership", ErrNotFound)
@@ -1251,7 +1266,7 @@ func (m *volatileMemory) RevokeWorkspaceInvitation(ctx context.Context, email, w
 	if !ok {
 		return errors.New("authenticated user credential is required")
 	}
-	m.lockIdentity(ctx)
+	m.takeIdentityLock(ctx)
 	defer m.unlock()
 	if err := RunIdentityTestHook(ctx, IdentityHookInvitationRevokeLocked); err != nil {
 		return err
@@ -1284,7 +1299,7 @@ func (m *volatileMemory) RevokeWorkspaceRole(ctx context.Context, userID, worksp
 	if _, err := RequireActor(ctx); err != nil {
 		return err
 	}
-	m.lockIdentity(ctx)
+	m.takeIdentityLock(ctx)
 	defer m.unlock()
 	if _, ok := m.workspaces[workspaceID]; !ok {
 		return fmt.Errorf("%w: workspace membership", ErrNotFound)

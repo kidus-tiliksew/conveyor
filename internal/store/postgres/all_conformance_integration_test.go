@@ -604,6 +604,10 @@ func TestPostgresConformanceIntegration(t *testing.T) {
 				}
 			}, RevocationSnapshot: func(t *testing.T, ctx context.Context, email string) []storetest.RevocationRow {
 				return revocationRows(t, ctx, st, email)
+			}, AccountTokenRows: func(t *testing.T, ctx context.Context, userID string) []string {
+				return accountTokenRows(t, ctx, st, userID)
+			}, AwaitIdentityWait: func(t *testing.T, ctx context.Context, wait storetest.IdentityWait, done <-chan struct{}) {
+				awaitIdentityWait(t, ctx, st, wait, done)
 			}, AgeOAuthRecord: func(t *testing.T, ctx context.Context, table storetest.OAuthTable, id string, by time.Duration) {
 				ageOAuthRecord(t, ctx, st, table, id, by)
 			}, OAuthStoredRows: func(t *testing.T, ctx context.Context) []storetest.OAuthStoredRow {
@@ -793,6 +797,69 @@ ORDER BY source, key, account`, email)
 		t.Fatal(err)
 	}
 	return out
+}
+
+// accountTokenRows returns every stored access token of one account, with each
+// column.
+func accountTokenRows(t *testing.T, ctx context.Context, st *Store, userID string) []string {
+	t.Helper()
+	rows, err := st.pool.Query(ctx, `SELECT to_jsonb(t)::text FROM user_tokens t WHERE t.user_id=$1 ORDER BY t.id`, userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var row string
+		if err := rows.Scan(&row); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, row)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// identityWaitStatements holds the statement in which a write waits for each
+// lock of an account status act.
+var identityWaitStatements = map[storetest.IdentityWait]string{
+	storetest.IdentityWaitAct:       `SELECT pg_advisory_xact_lock(hashtext('conveyor:identity-bootstrap'))%`,
+	storetest.IdentityWaitEmail:     `SELECT pg_advisory_xact_lock(hashtext('conveyor:identity-email:'%`,
+	storetest.IdentityWaitWorkspace: `SELECT id FROM workspaces WHERE id=$1 FOR UPDATE%`,
+	storetest.IdentityWaitAccount:   `SELECT %FROM users WHERE id=$1%FOR UPDATE%`,
+}
+
+// awaitIdentityWait returns once a session waits in wait's statement for a
+// session whose open transaction last ran the locking read of an account
+// status act, so the reported blocker is the act that the test holds.
+func awaitIdentityWait(t *testing.T, ctx context.Context, st *Store, wait storetest.IdentityWait, done <-chan struct{}) {
+	t.Helper()
+	statement, ok := identityWaitStatements[wait]
+	if !ok {
+		t.Fatalf("no statement is known for a wait for %s", wait)
+	}
+	for {
+		select {
+		case <-done:
+			t.Fatalf("the write finished without waiting for %s", wait)
+		case <-ctx.Done():
+			t.Fatalf("the write never waited for %s: %v", wait, ctx.Err())
+		default:
+		}
+		var waiting int
+		if err := st.pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity a
+			JOIN pg_locks l ON l.pid=a.pid AND NOT l.granted
+			JOIN pg_stat_activity b ON b.pid=ANY(pg_blocking_pids(a.pid))
+			WHERE a.datname=current_database() AND a.query LIKE $1
+			AND b.state='idle in transaction' AND b.query LIKE 'SELECT id,status FROM users WHERE email=%FOR UPDATE'`, statement).Scan(&waiting); err != nil {
+			t.Fatalf("read the waiting write: %v", err)
+		}
+		if waiting > 0 {
+			return
+		}
+	}
 }
 
 // oauthTimeColumns lists every stored time of each OAuth table.
