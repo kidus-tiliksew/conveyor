@@ -12,6 +12,53 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/store/dbmetrics"
 )
 
+// claimRowTx reads only what a claim check compares: the order's identity,
+// stage, state, owner, attempt, and clocks. The caller holds the task lock that
+// every writer of the row takes.
+func claimRowTx(ctx context.Context, tx *sql.Tx, workOrderID string) (core.WorkOrder, error) {
+	var order core.WorkOrder
+	var lease, deadline sql.NullTime
+	err := documentRow(ctx, tx, `SELECT id,task_id,job_id,stage,state,claimant_id,session_id,attempt_id,worker_id,
+		COALESCE(companion_id,''),COALESCE(owner_user_id,''),COALESCE(agent_handle,''),lease_expires_at,execution_deadline
+		FROM work_orders WHERE workspace_id=? AND id=?`, documentWorkspace(ctx), workOrderID).
+		Scan(&order.ID, &order.TaskID, &order.JobID, &order.Stage, &order.State, &order.ClaimantID, &order.SessionID, &order.AttemptID, &order.WorkerID,
+			&order.CompanionID, &order.OwnerUserID, &order.AgentHandle, &lease, &deadline)
+	if err != nil {
+		return core.WorkOrder{}, notFound(err, "work order %s", workOrderID)
+	}
+	if lease.Valid {
+		order.LeaseExpiresAt = lease.Time.UTC()
+	}
+	if deadline.Valid {
+		order.ExecutionDeadline = deadline.Time.UTC()
+	}
+	return order, nil
+}
+
+// attemptObservationsTx reads the observations of one kind that an attempt
+// already recorded. A replay repeats one of them exactly.
+func attemptObservationsTx(ctx context.Context, tx *sql.Tx, taskID string, observation core.ContextObservation) ([]core.Event, error) {
+	rows, err := documentRows(ctx, tx, `SELECT kind,payload_json FROM events_columnstore
+		WHERE workspace_id=? AND event_shard_key=? AND task_id=event_shard_key AND kind=? AND JSON_EXTRACT_STRING(payload_json,'attempt_id')=? ORDER BY at,id`,
+		documentWorkspace(ctx), taskID, observation.Kind, observation.AttemptID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	events := []core.Event{}
+	for rows.Next() {
+		var event core.Event
+		if err = rows.Scan(&event.Kind, &event.Payload); err != nil {
+			return nil, err
+		}
+		events = append(events, event)
+	}
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return events, nil
+}
+
 // insertClaimDeliveryTx saves one claim's record in the claim transaction, so
 // a failed write also undoes the claim.
 func insertClaimDeliveryTx(ctx context.Context, tx *sql.Tx, workOrderID, attemptID string, record core.ClaimDelivery) error {

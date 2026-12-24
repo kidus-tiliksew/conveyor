@@ -1842,10 +1842,7 @@ func (s *Service) lineageForOrder(ctx context.Context, order core.WorkOrder) (li
 	if order.Stage == core.StageReview || order.Stage == core.StageVerify {
 		options.PinnedRequirements = order.ServedRequirementSnapshot
 	}
-	result, err := lineagecontext.AssembleWithOptions(ctx, s.Store, lineagecontext.BudgetFromConfig(cfg), []core.LineageNode{
-		{Type: core.LineageTask, ID: order.TaskID},
-		{Type: core.LineageWorkOrder, ID: order.ID},
-	}, order.TaskID, true, options)
+	result, err := lineagecontext.AssembleWithOptions(ctx, s.Store, lineagecontext.BudgetFromConfig(cfg), workOrderLineageRoots(order), order.TaskID, true, options)
 	if err != nil {
 		return lineagecontext.Result{}, fmt.Errorf("assemble lineage context for work order %s: %w", order.ID, err)
 	}
@@ -2494,6 +2491,11 @@ type claimMode struct {
 var (
 	// claimClaimed admits only a claimed order with a live lease.
 	claimClaimed = claimMode{ownClaim: true, check: func(ctx context.Context, order core.WorkOrder, id, session string) error {
+		return authorizedSession(ctx, order, id, session, false)
+	}}
+	// claimRefresh is claimClaimed for a context refresh, which reads no
+	// snapshot.
+	claimRefresh = claimMode{snapshotFree: true, ownClaim: true, check: func(ctx context.Context, order core.WorkOrder, id, session string) error {
 		return authorizedSession(ctx, order, id, session, false)
 	}}
 	// claimOwnObserved also admits the submitted order its own session and

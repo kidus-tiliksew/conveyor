@@ -54,6 +54,8 @@ type Item struct {
 	Content         string             `json:"content,omitempty"`
 	ArtifactID      string             `json:"artifact_id,omitempty"`
 	Origin          string             `json:"origin,omitempty"`
+	// saved holds the digest and sizes of an item whose text was not read.
+	saved *core.ParentItemDescriptor
 }
 
 // Omissions reports each context budget axis on its own; OmittedCount keeps
@@ -72,8 +74,17 @@ type Omissions struct {
 // requirement snapshot a claimed review or verify order pinned; a requirement
 // in it renders at its pinned version (component-lineage;
 // component-work-orders).
+//
+// Task and ParentItem serve a refresh, which reads neither the task body nor
+// the parent plan. Task replaces the read of the local task and needs only its
+// identity, parent, origin, and dependency IDs. ParentItem replaces the read of
+// the parent plan with the digest and sizes that the claim saved, so the
+// selection and its budget come out the same. The parent item of such a result
+// has no content, so the result serves a comparison and no session.
 type Options struct {
 	PinnedRequirements []core.ServedRequirementContext
+	Task               *core.Task
+	ParentItem         *core.ParentItemDescriptor
 }
 
 type Result struct {
@@ -139,12 +150,9 @@ func AssembleWithOptions(ctx context.Context, st store.Store, budget Budget, roo
 	}
 	candidates := []candidate{}
 	seen := map[string]bool{}
-	add := func(node core.LineageNode, reason, content string, priority int, artifact *core.Artifact) {
-		content = strings.TrimSpace(content)
-		if content == "" {
-			return
-		}
-		key := string(node.Type) + "\x00" + node.ID + "\x00" + reason
+	addItem := func(item Item, priority int, artifact *core.Artifact) {
+		node := item.Node
+		key := string(node.Type) + "\x00" + node.ID + "\x00" + item.SelectionReason
 		if artifact != nil {
 			key += "\x00" + artifact.ID
 		}
@@ -153,36 +161,52 @@ func AssembleWithOptions(ctx context.Context, st store.Store, budget Budget, roo
 		}
 		seen[key] = true
 		path := append([]core.LineageLink(nil), graph.Paths[core.LineageNode{Type: node.Type, ID: node.ID}]...)
-		var eventID int64
 		var at time.Time
 		relation := 99
 		if len(path) > 0 {
 			last := path[len(path)-1]
-			eventID, at, relation = last.CreatedByEventID, last.CreatedAt, core.LineageRelationPriority(last.Kind)
+			item.SourceEventID, at, relation = last.CreatedByEventID, last.CreatedAt, core.LineageRelationPriority(last.Kind)
 		}
-		item := Item{Node: node, EdgePath: path, SourceEventID: eventID, SelectionReason: reason, ByteCount: len([]byte(content)), Content: content, Origin: "source"}
-		if reason == "parent_blueprint_rationale" {
-			item.Origin = "synthesized"
-		}
+		item.EdgePath = path
 		if artifact != nil {
 			item.ArtifactID = artifact.ID
 		}
 		candidates = append(candidates, candidate{item: item, priority: priority, at: at, relation: relation, artifact: artifact})
 	}
+	add := func(node core.LineageNode, reason, content string, priority int, artifact *core.Artifact) {
+		content = strings.TrimSpace(content)
+		if content == "" {
+			return
+		}
+		origin := "source"
+		if reason == parentItemReason {
+			origin = "synthesized"
+		}
+		addItem(Item{Node: node, SelectionReason: reason, ByteCount: len([]byte(content)), Content: content, Origin: origin}, priority, artifact)
+	}
 
 	var local core.Task
-	if localTaskID != "" {
+	if options.Task != nil {
+		local = *options.Task
+	} else if localTaskID != "" {
 		local, err = st.GetTask(ctx, localTaskID)
 		if err != nil {
 			return Result{}, err
 		}
-		if local.ParentTaskID != "" && local.OriginSpecVersion > 0 {
+	}
+	if localTaskID != "" && HasParentItem(local) {
+		node := core.LineageNode{Type: core.LineageBlueprintVersion, ID: core.BlueprintVersionLineageID(local.ParentTaskID, local.OriginSpecVersion)}
+		if saved := options.ParentItem; saved != nil {
+			if saved.Present {
+				addItem(Item{Node: node, SelectionReason: parentItemReason, ByteCount: saved.Bytes, Origin: "synthesized", saved: saved}, 1, nil)
+			}
+		} else {
 			content, ok, parentErr := parentItemContent(ctx, st, local)
 			if parentErr != nil {
 				return Result{}, parentErr
 			}
 			if ok {
-				add(core.LineageNode{Type: core.LineageBlueprintVersion, ID: core.BlueprintVersionLineageID(local.ParentTaskID, local.OriginSpecVersion)}, "parent_blueprint_rationale", content, 1, nil)
+				add(node, parentItemReason, content, 1, nil)
 			}
 		}
 	}
@@ -319,7 +343,7 @@ func AssembleWithOptions(ctx context.Context, st store.Store, budget Budget, roo
 	})
 	used := 0
 	for _, selected := range candidates {
-		renderedBytes := len(renderItem(selected.item))
+		renderedBytes := renderedItemBytes(selected.item)
 		if used+renderedBytes > budget.RenderableBytes {
 			result.OmittedCount++
 			result.Omissions.RenderableBytes++
@@ -347,6 +371,15 @@ func AssembleWithOptions(ctx context.Context, st store.Store, budget Budget, roo
 	return result, nil
 }
 
+// parentItemReason selects the text taken from a child task's parent plan.
+const parentItemReason = "parent_blueprint_rationale"
+
+// HasParentItem reports whether the context of a task takes text from a parent
+// plan.
+func HasParentItem(task core.Task) bool {
+	return task.ParentTaskID != "" && task.OriginSpecVersion > 0
+}
+
 // parentItemContent is the text that a child task's context takes from its
 // parent plan. It reports false when that plan version does not exist.
 func parentItemContent(ctx context.Context, st store.Store, local core.Task) (string, bool, error) {
@@ -362,7 +395,7 @@ func parentItemContent(ctx context.Context, st store.Store, local core.Task) (st
 // a claim to save. A task without a parent plan, or whose plan version is
 // missing, gets an empty descriptor.
 func DescribeParentItem(ctx context.Context, st store.Store, local core.Task) (core.ParentItemDescriptor, error) {
-	if local.ParentTaskID == "" || local.OriginSpecVersion <= 0 {
+	if !HasParentItem(local) {
 		return core.ParentItemDescriptor{}, nil
 	}
 	content, ok, err := parentItemContent(ctx, st, local)
@@ -436,6 +469,16 @@ func RenderUntrustedBlock(label, origin, body string) string {
 func renderItem(item Item) string {
 	fence := SafeBacktickFence(item.Content)
 	return fmt.Sprintf("\n## %s %s (%s; origin %s; event %d; path %s)\n\n%stext\n%s\n%s\n", item.Node.Type, item.Node.ID, item.SelectionReason, item.Origin, item.SourceEventID, pathLabel(item.EdgePath), fence, item.Content, fence)
+}
+
+// renderedItemBytes is len(renderItem(item)). For an item that has only its
+// saved sizes, it adds them to the frame that renderItem puts around them.
+func renderedItemBytes(item Item) int {
+	if item.saved == nil {
+		return len(renderItem(item))
+	}
+	frame := len(renderItem(item)) - 2*len(SafeBacktickFence(item.Content))
+	return frame + 2*item.saved.FenceBytes + item.saved.Bytes
 }
 
 func blueprintSection(content, subID string) string {

@@ -35,6 +35,30 @@ func lockClaimRowTx(ctx context.Context, tx pgx.Tx, workOrderID string) (core.Wo
 	return order, nil
 }
 
+// attemptObservationsTx reads the observations of one kind that an attempt
+// already recorded. A replay repeats one of them exactly.
+func attemptObservationsTx(ctx context.Context, tx pgx.Tx, taskID string, observation core.ContextObservation) ([]core.Event, error) {
+	rows, err := tx.Query(ctx, `SELECT kind,payload_json FROM events
+		WHERE workspace_id=$1 AND task_id=$2 AND kind=$3 AND payload_json->>'attempt_id'=$4 ORDER BY at,id`,
+		workspace(ctx), taskID, observation.Kind, observation.AttemptID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	events := []core.Event{}
+	for rows.Next() {
+		var event core.Event
+		if err = rows.Scan(&event.Kind, &event.Payload); err != nil {
+			return nil, err
+		}
+		events = append(events, event)
+	}
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return events, nil
+}
+
 // insertClaimDeliveryTx saves one claim's record in the claim transaction, so
 // a failed write also undoes the claim.
 func insertClaimDeliveryTx(ctx context.Context, tx pgx.Tx, workOrderID, attemptID string, record core.ClaimDelivery) error {

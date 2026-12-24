@@ -16,19 +16,27 @@ func (s *Store) RecordContextObservation(ctx context.Context, lease taskops.Task
 	ctx = dbmetrics.WithReadLabel(ctx, "RecordContextObservation")
 	var result core.ContextObservation
 	id := observation.WorkOrderID
-	err := s.orderTx(ctx, id, func(tx *sql.Tx, order core.WorkOrder) error {
-		if !lease.ValidForCommand(order.TaskID, string(store.ContextObservationCommand)) {
+	var taskID string
+	if err := documentRow(ctx, s.db, `SELECT task_id FROM work_orders WHERE workspace_id=? AND id=?`, documentWorkspace(ctx), id).Scan(&taskID); err != nil {
+		return result, notFound(err, "work order %s", id)
+	}
+	err := s.taskTx(ctx, taskID, func(tx *sql.Tx) error {
+		if !lease.ValidForCommand(taskID, string(store.ContextObservationCommand)) {
 			return fmt.Errorf("context observation requires taskops lease")
 		}
-		task, err := getTaskRow(ctx, tx, order.TaskID)
+		// The checks compare the claim's identity and clocks, and the replay
+		// check reads this attempt's earlier observations of the same kind, so
+		// the transaction selects nothing else.
+		order, err := claimRowTx(ctx, tx, id)
 		if err != nil {
 			return err
 		}
-		key, err := awaitContextObservations(ctx, tx, order.TaskID)
+		task := core.Task{ID: taskID, Workspace: documentWorkspace(ctx)}
+		key, err := awaitContextObservations(ctx, tx, taskID)
 		if err != nil {
 			return err
 		}
-		events, err := documentTaskEvents(ctx, tx, order.TaskID)
+		events, err := attemptObservationsTx(ctx, tx, taskID, observation)
 		if err != nil {
 			return err
 		}

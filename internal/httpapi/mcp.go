@@ -591,7 +591,7 @@ func (s *Server) callMCPTool(r *http.Request, name string, args map[string]any) 
 		contract.Order = projectAssigneeClaimability(ctx, []core.WorkOrder{contract.Order})[0]
 		return contract.Outbound(), nil
 	case "refresh_work_order_context":
-		if _, err := s.authorizeClaimMutation(ctx, stringArg("work_order_id"), session); err != nil {
+		if err := s.authorizeClaimRefresh(ctx, stringArg("work_order_id"), session); err != nil {
 			return nil, err
 		}
 		freshness, err := s.WorkOrders.RefreshContext(ctx, stringArg("work_order_id"), session, stringArg("prior_revision"))
@@ -1042,6 +1042,20 @@ func (s *Server) authorizeClaimMutation(ctx context.Context, workOrderID, sessio
 		return core.WorkOrderClaimIdentity{}, store.ErrWorkOrderClaimLost
 	}
 	return claim, nil
+}
+
+// authorizeClaimRefresh admits the live claim of the authenticated owner, as
+// authorizeClaimMutation does, from the one snapshot-free row that the session
+// check read.
+func (s *Server) authorizeClaimRefresh(ctx context.Context, workOrderID, sessionID string) error {
+	order, err := s.claimantSessionOrder(ctx, workOrderID, sessionID)
+	if err != nil {
+		return err
+	}
+	if !liveWorkOrderClaim(order, time.Now()) {
+		return store.ErrWorkOrderClaimLost
+	}
+	return nil
 }
 
 func claimIdentity(order core.WorkOrder) core.WorkOrderClaimIdentity {
