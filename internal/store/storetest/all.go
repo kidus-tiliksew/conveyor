@@ -90,14 +90,15 @@ type Fixture struct {
 	// ID. An empty TaskID seeds a workspace-level event such as a proposal.
 	// The stored events are returned. Committed rows are never rewritten.
 	SeedEvents func(t *testing.T, ctx context.Context, base int64, events []core.Event) []core.Event
-	// DeactivateUser marks one account inactive for backends that expose no
-	// deactivation operation, such as SingleStore. Others use their
-	// DeactivateIdentityUser method (component-identity-membership).
+	// DeactivateUser marks one account inactive by a direct write, for a
+	// backend without a DeactivateIdentityUser method, such as SingleStore.
+	// The cases need it to turn off the instance administrator, which
+	// DeactivateAccount refuses, and to leave no event.
 	DeactivateUser func(t *testing.T, ctx context.Context, userID string)
 	// ReactivateUser marks one deactivated account active again by a direct
-	// write, and fails unless exactly one deactivated account changed. No
-	// backend offers reactivation yet. The InvitationSessions cases require it
-	// and never skip.
+	// write that leaves no event, and fails unless exactly one deactivated
+	// account changed. The InvitationSessions and AccountDeactivation cases
+	// require it and never skip.
 	ReactivateUser func(t *testing.T, ctx context.Context, userID string)
 	// SeedTaskIntakeKey writes key as one task's intake key directly, without
 	// the command's uniqueness check, as a SingleStore row an older writer
