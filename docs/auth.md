@@ -149,6 +149,7 @@ The answer to both routes is `200`:
   where you hold a role.
 - `other_workspaces_without_active_operator` is the number of such workspaces
   where you hold no role.
+- An archived workspace is in neither.
 - After a reactivation, the list is empty and the number is 0.
 
 You can send the same request again. It changes nothing, and it reads the

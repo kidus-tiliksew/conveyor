@@ -1471,5 +1471,18 @@ func TestAccountStatusHTTP(t *testing.T) {
 			act("/v1/users/deactivate", target.Email, accountAnswer("deactivated", 1, "alpha"))
 		}
 		act("/v1/users/reactivate", target.Email, accountAnswer("active", 0))
+		// An archived workspace is neither named nor counted.
+		archiver := store.WithActor(store.WithCredential(t.Context(), core.AuthenticatedCredential{ID: "fixture", OwnerUserID: target.ID, Kind: core.CredentialUser, Scope: core.CredentialScopeUser}),
+			store.Actor{ID: store.UserActorID(target.ID), Role: core.ActorUser})
+		for _, workspace := range []struct {
+			id, name string
+			named    []string
+		}{{"beta", "Beta", []string{"alpha"}}, {"alpha", "Alpha", nil}} {
+			if state, err := h.st.ArchiveWorkspace(archiver, workspace.id, workspace.name); err != nil || !state.Changed {
+				t.Fatalf("archive of %s: %+v, %v", workspace.id, state, err)
+			}
+			act("/v1/users/deactivate", target.Email, accountAnswer("deactivated", 0, workspace.named...))
+			act("/v1/users/reactivate", target.Email, accountAnswer("active", 0))
+		}
 	})
 }

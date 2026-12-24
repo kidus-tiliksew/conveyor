@@ -222,8 +222,11 @@ func bumpCompanionRevisionTx(ctx context.Context, tx *sql.Tx, workspaceID string
 	return err
 }
 
-const companionOwnerStateSQL = `SELECT u.status, b.role FROM users u
+// companionOwnerStateSQL reads no role in an archived workspace, where a role
+// grants nothing.
+const companionOwnerStateSQL = `SELECT u.status, CASE WHEN w.archived=FALSE THEN b.role END FROM users u
 LEFT JOIN workspace_role_bindings b ON b.user_id=u.id AND b.workspace_id=?
+LEFT JOIN workspaces w ON w.id=b.workspace_id
 WHERE u.id=?`
 
 func companionOwnerResult(row interface{ Scan(...any) error }) (bool, error) {
@@ -282,13 +285,14 @@ func scanCompanionRecord(row interface{ Scan(...any) error }, extra ...any) (sto
 
 // companionOwnerSelect reads each connection with its owner's live account
 // status and workspace role in the same statement, so the active check and
-// the owner check see one snapshot.
+// the owner check see one snapshot. The role is NULL in an archived workspace.
 const companionOwnerSelect = `SELECT c.workspace_id, c.id, c.name, c.owner_user_id, c.token_salt, c.token_hash, c.webhook_secret_ciphertext,
 c.webhook_url, c.capabilities, c.allowed_stages, c.subscribed_event_types, c.last_delivery_http_status, c.last_delivery_error_class,
-c.last_delivery_at, c.last_delivery_id, c.revoked_at, c.created_at, c.updated_at, u.status, b.role
+c.last_delivery_at, c.last_delivery_id, c.revoked_at, c.created_at, c.updated_at, u.status, CASE WHEN w.archived=FALSE THEN b.role END
 FROM companion_connections c
 LEFT JOIN users u ON u.id=c.owner_user_id
-LEFT JOIN workspace_role_bindings b ON b.user_id=c.owner_user_id AND b.workspace_id=c.workspace_id`
+LEFT JOIN workspace_role_bindings b ON b.user_id=c.owner_user_id AND b.workspace_id=c.workspace_id
+LEFT JOIN workspaces w ON w.id=c.workspace_id`
 
 // companionOwnedRecord is a connection read with its owner's live state in
 // the same statement.

@@ -2385,6 +2385,7 @@ func runAccountDeactivation(t *testing.T, factory Factory) {
 		{"Protected", accountProtected},
 		{"Refused", accountRefused},
 		{"Operators", accountOperators},
+		{"Archived", accountArchived},
 		{"Rebuild", accountRebuild},
 	} {
 		t.Run(test.name, func(t *testing.T) { test.run(t, newAccountCase(t, factory)) })
@@ -2794,6 +2795,69 @@ func accountOperators(t *testing.T, c *accountCase) {
 	}
 }
 
+// accountArchived proves that a deactivation neither names nor counts an
+// archived workspace, and that both acts still work for a person who has a
+// role in one.
+func accountArchived(t *testing.T, c *accountCase) {
+	user := c.user(t, "account-archived@example.test")
+	workspace := map[string]string{}
+	for _, name := range []string{"archived-named", "archived-hidden", "live-named", "live-hidden"} {
+		workspace[name] = newForeignWorkspace(t, c.x, "account-"+name)
+		c.grantIn(t, user.Email, workspace[name], core.WorkspaceRoleOperator)
+		if strings.HasSuffix(name, "named") {
+			c.grantIn(t, c.owner.Email, workspace[name], core.WorkspaceRoleViewer)
+		}
+	}
+	archived := []string{workspace["archived-named"], workspace["archived-hidden"]}
+	live := []string{workspace["live-named"], workspace["live-hidden"]}
+	as := userContext(c.x.Context, user.ID)
+	archive := func(ids []string) {
+		t.Helper()
+		for _, id := range ids {
+			state, err := c.st.ArchiveWorkspace(as, id, id)
+			requireOK(t, err)
+			if !state.Changed || !state.Archived {
+				t.Fatalf("archive of %s = %+v", id, state)
+			}
+		}
+	}
+	restore := func(ids []string) {
+		t.Helper()
+		for _, id := range ids {
+			state, err := c.st.RestoreWorkspace(as, id)
+			requireOK(t, err)
+			if !state.Changed || state.Archived {
+				t.Fatalf("restore of %s = %+v", id, state)
+			}
+		}
+	}
+	// Each step turns the account off, repeats that, and turns it on again. The
+	// roles in the archived workspaces stay stored through every act.
+	step := func(want store.AccountStatusResult) {
+		t.Helper()
+		before := c.snapshot(t, user)
+		if roles := before.roles(RevocationBindings); len(roles) != 4 {
+			t.Fatalf("the account has %d roles, want 4", len(roles))
+		}
+		c.act(t, deactivateAct, c.ctx, user.Email, want)
+		off := c.snapshot(t, user)
+		c.requireStatusOnly(t, deactivateAct, c.ownerActor(), user, before, off)
+		c.act(t, deactivateAct, c.ctx, user.Email, want)
+		requireSameAccount(t, "repeat", off, c.snapshot(t, user))
+		c.act(t, reactivateAct, c.ctx, user.Email, accountResult("active", 0))
+		c.requireStatusOnly(t, reactivateAct, c.ownerActor(), user, off, c.snapshot(t, user))
+	}
+	both := []string{workspace["archived-named"], workspace["live-named"]}
+	slices.Sort(both)
+	step(accountResult("deactivated", 2, both...))
+	archive(archived)
+	step(accountResult("deactivated", 1, workspace["live-named"]))
+	archive(live)
+	step(accountResult("deactivated", 0))
+	restore(append(archived, live...))
+	step(accountResult("deactivated", 2, both...))
+}
+
 // accountRebuild proves that the two events belong to the deployment alone and
 // give the lineage projector nothing to project.
 func accountRebuild(t *testing.T, c *accountCase) {
@@ -2973,6 +3037,17 @@ func accountConcurrent(t *testing.T, factory Factory) {
 					t.Fatalf("%d roles are left", len(left))
 				}
 			}},
+		{name: "an archive", wait: IdentityWaitWorkspace, setup: operated, first: vacant,
+			contend: func(c *accountCase, ctx context.Context, user core.IdentityUser) error {
+				_, err := c.st.ArchiveWorkspace(userContext(ctx, user.ID), c.second, c.second)
+				return err
+			},
+			// The person who asks for the archive is off when it runs.
+			check: func(t *testing.T, c *accountCase, _ core.IdentityUser, err error) {
+				if archived, readErr := c.st.WorkspaceArchived(c.ctx, c.second); !errors.Is(err, store.ErrNotFound) || readErr != nil || archived {
+					t.Fatalf("an archive by a deactivated person: err=%v archived=%v read=%v", err, archived, readErr)
+				}
+			}},
 		{name: "a link's use", wait: IdentityWaitEmail, first: plain,
 			setup: func(t *testing.T, c *accountCase, user core.IdentityUser) {
 				var err error
@@ -3048,7 +3123,9 @@ func accountConcurrent(t *testing.T, factory Factory) {
 			waiting := make(chan struct{})
 			var waitingOnce sync.Once
 			contending := store.WithIdentityTestHook(ctx, func(stage string) error {
-				if stage == store.IdentityHookStoreLockWaiting {
+				// The in-memory archive tells of its own step right before it
+				// asks for the store lock, which the held act has.
+				if stage == store.IdentityHookStoreLockWaiting || stage == store.IdentityHookWorkspaceArchiveLocking {
 					waitingOnce.Do(func() { close(waiting) })
 				}
 				return nil

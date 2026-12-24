@@ -298,6 +298,11 @@ type Fixture struct {
 	// it. The volatile backend derives the time from its ledger and leaves it
 	// nil. The TaskMapFinishedBound cases require it on a durable backend.
 	SetMapFinishedTimes func(t *testing.T, ctx context.Context, times map[string]time.Time)
+	// AwaitWorkspaceLockWait returns once the database reports that a command
+	// waits for the lock that an archive of workspace holds, and fails when
+	// done closes first. The in-memory backend reports the wait through the
+	// archive's own locking step and leaves it nil.
+	AwaitWorkspaceLockWait func(t *testing.T, ctx context.Context, workspace string, done <-chan struct{})
 }
 
 // IdentityWait names the lock that an identity write waits for while an
@@ -428,6 +433,7 @@ func RunAll(t *testing.T, factory Factory) {
 			return BlueprintFixture{x.Backend, x.Context, x.Workspace, x.SeedStoredTaskHold}
 		})
 	})
+	run("WorkspaceArchive", func(t *testing.T) { runWorkspaceArchive(t, factory) })
 	run("ChangeNotices", func(t *testing.T) { RunChangeNoticeConformance(t, factory.fresh(t, nil)) })
 	run("Crates", func(t *testing.T) { runCrates(t, factory) })
 	run("Environments", func(t *testing.T) { runEnvironments(t, factory) })

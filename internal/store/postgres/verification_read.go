@@ -77,7 +77,7 @@ type verificationReadMembership struct {
 
 func (m verificationReadMembership) AuthorizeWorkspace(ctx context.Context, userID, workspaceID string, capability core.Capability) (bool, error) {
 	var role core.WorkspaceRole
-	err := m.tx.QueryRow(ctx, `SELECT role FROM workspace_role_bindings WHERE workspace_id=$1 AND user_id=$2`, workspaceID, userID).Scan(&role)
+	err := m.tx.QueryRow(ctx, `SELECT b.role FROM workspace_role_bindings b`+liveWorkspaceJoin+`WHERE b.workspace_id=$1 AND b.user_id=$2`, workspaceID, userID).Scan(&role)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}
@@ -95,7 +95,7 @@ func (m verificationReadMembership) AuthorizeWorkspaceUsers(ctx context.Context,
 	if len(userIDs) == 0 {
 		return out, nil
 	}
-	rows, err := m.tx.Query(ctx, `SELECT user_id,role FROM workspace_role_bindings WHERE workspace_id=$1 AND user_id=ANY($2::text[])`, workspaceID, userIDs)
+	rows, err := m.tx.Query(ctx, `SELECT b.user_id,b.role FROM workspace_role_bindings b`+liveWorkspaceJoin+`WHERE b.workspace_id=$1 AND b.user_id=ANY($2::text[])`, workspaceID, userIDs)
 	if err != nil {
 		return nil, err
 	}

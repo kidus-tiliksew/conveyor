@@ -44,8 +44,8 @@ const (
 // WorkspacesWithoutActiveOperator names, in order, each workspace the account
 // operates that has no active operator, but only where the caller holds a role.
 // OtherWorkspacesWithoutActiveOperator counts the rest, because a person must
-// not learn the ID of a workspace they cannot see. A reactivation answers an
-// empty list and 0.
+// not learn the ID of a workspace they cannot see. An archived workspace is in
+// neither. A reactivation answers an empty list and 0.
 type AccountStatusResult struct {
 	Status                               string   `json:"status"`
 	WorkspacesWithoutActiveOperator      []string `json:"workspaces_without_active_operator"`

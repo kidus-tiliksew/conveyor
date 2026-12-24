@@ -719,6 +719,33 @@ func TestAccountStatusWaitIntegration(t *testing.T) {
 		}
 	})
 
+	t.Run("archived workspace", func(t *testing.T) {
+		st, ctx, owner := ownedIdentityFixture(t)
+		user := member(t, st, ctx, "account-lag-archive@example.test")
+		if _, err := st.GrantWorkspaceRole(ctx, owner.Email, workspace, core.WorkspaceRoleViewer); err != nil {
+			t.Fatal(err)
+		}
+		if state, err := st.ArchiveWorkspace(instanceUserContext(ctx, user.ID), workspace, workspace); err != nil || !state.Changed {
+			t.Fatalf("archive=%+v err=%v", state, err)
+		}
+		access := claimHolder(t, st, workspaceAccessClaimKey(workspace))
+		// The row still reads live, as it does before the archive arrives. A
+		// deactivation that trusted it would name an archived workspace.
+		exec(t, st, `UPDATE workspaces SET archived=FALSE WHERE id=?`, workspace)
+		deactivate := func(ctx context.Context) (store.AccountStatusResult, error) {
+			return st.DeactivateAccount(ctx, user.Email)
+		}
+		unseen(t, st, ctx, deactivate)
+		limit(t, 60*time.Second)
+		result, err := lagging(t, ctx, deactivate, func() { exec(t, st, `UPDATE workspaces SET archived=TRUE WHERE id=?`, workspace) })
+		if err != nil || !reflect.DeepEqual(result, store.NewAccountStatusResult(store.AccountDeactivated, nil)) {
+			t.Fatalf("the waiting deactivation answered %+v, %v", result, err)
+		}
+		if after := claimHolder(t, st, workspaceAccessClaimKey(workspace)); after != access || access == "" {
+			t.Fatalf("the act moved the access claim from %q to %q", access, after)
+		}
+	})
+
 	t.Run("deployment marker", func(t *testing.T) {
 		st, ctx, owner := ownedIdentityFixture(t)
 		user := member(t, st, ctx, "account-marker@example.test")

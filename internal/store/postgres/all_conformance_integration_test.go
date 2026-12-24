@@ -313,6 +313,29 @@ func TestPostgresConformanceIntegration(t *testing.T) {
 					Blobs:   column(`SELECT id FROM artifacts WHERE workspace_id=$1`),
 					Links:   column(`SELECT artifact_id||'|'||COALESCE(task_id,'')||'|'||role FROM artifact_links WHERE workspace_id=$1`),
 				}
+			}, AwaitWorkspaceLockWait: func(t *testing.T, ctx context.Context, workspace string, done <-chan struct{}) {
+				t.Helper()
+				// The row lock on the workspace is the first lock that an
+				// archive and a role change share, so a session that waits in
+				// that statement for another session is the second command. The
+				// relation lock names this fixture's own schema.
+				for {
+					select {
+					case <-done:
+						t.Fatal("the second command finished without waiting for the workspace lock")
+					case <-ctx.Done():
+						t.Fatalf("the second command never waited: %v", ctx.Err())
+					default:
+					}
+					var waiting int
+					if err := st.pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity a WHERE a.query LIKE 'SELECT name,archived%FROM workspaces%FOR UPDATE%' AND cardinality(pg_blocking_pids(a.pid))>0
+						AND EXISTS (SELECT 1 FROM pg_locks l WHERE l.pid=a.pid AND l.relation='workspaces'::regclass AND l.database=(SELECT oid FROM pg_database WHERE datname=current_database()))`).Scan(&waiting); err != nil {
+						t.Fatalf("read the waiting command: %v", err)
+					}
+					if waiting > 0 {
+						return
+					}
+				}
 			}, AwaitImplementerEvidenceWait: func(t *testing.T, ctx context.Context, taskID string, done <-chan struct{}) {
 				t.Helper()
 				// The upload's first statement is the task-operation lock, so
@@ -827,7 +850,7 @@ func accountTokenRows(t *testing.T, ctx context.Context, st *Store, userID strin
 var identityWaitStatements = map[storetest.IdentityWait]string{
 	storetest.IdentityWaitAct:       `SELECT pg_advisory_xact_lock(hashtext('conveyor:identity-bootstrap'))%`,
 	storetest.IdentityWaitEmail:     `SELECT pg_advisory_xact_lock(hashtext('conveyor:identity-email:'%`,
-	storetest.IdentityWaitWorkspace: `SELECT id FROM workspaces WHERE id=$1 FOR UPDATE%`,
+	storetest.IdentityWaitWorkspace: `SELECT %FROM workspaces WHERE id=$1 FOR UPDATE%`,
 	storetest.IdentityWaitAccount:   `SELECT %FROM users WHERE id=$1%FOR UPDATE%`,
 }
 

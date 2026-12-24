@@ -108,6 +108,9 @@ func (s *Store) BootstrapWorkspaceConfig(ctx context.Context, cfg *config.Config
 				if _, err = activityExec(ctx, tx, cfg.Workspace, `INSERT INTO workspace_role_bindings(workspace_id,user_id,role) VALUES(?,?,'operator')`, cfg.Workspace, owner); err != nil {
 					return err
 				}
+				if err = recordFirstOperator(ctx, tx, cfg.Workspace, owner); err != nil {
+					return err
+				}
 			}
 		}
 		seeded = true
@@ -153,6 +156,9 @@ func (s *Store) CreateWorkspace(ctx context.Context, id, name string, cfg *confi
 			if _, err := activityExec(ctx, tx, id, `INSERT INTO workspace_role_bindings(workspace_id,user_id,role) VALUES(?,?,'operator')`, id, credential.OwnerUserID); err != nil {
 				return err
 			}
+			if err := recordFirstOperator(ctx, tx, id, credential.OwnerUserID); err != nil {
+				return err
+			}
 		}
 		if _, err := appendWorkspaceEvent(ctx, tx, id, "workspace.created", map[string]any{"id": id, "name": name, "config_version": 1}); err != nil {
 			return err
@@ -162,6 +168,16 @@ func (s *Store) CreateWorkspace(ctx context.Context, id, name string, cfg *confi
 		return nil
 	})
 	return w, err
+}
+
+// recordFirstOperator names the operator role of a new workspace on its access
+// claim, so an archive that follows at once waits until it can see that role.
+func recordFirstOperator(ctx context.Context, tx *sql.Tx, ws, userID string) error {
+	claim, err := claimWorkspaceAccess(ctx, tx, ws)
+	if err != nil {
+		return err
+	}
+	return claim.recordRole(ctx, tx, userID, core.WorkspaceRoleOperator)
 }
 func (s *Store) configRow(ctx context.Context) (string, int64, error) {
 	ws, err := workspace(ctx)

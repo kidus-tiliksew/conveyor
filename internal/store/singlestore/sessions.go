@@ -408,7 +408,7 @@ func (s *Store) VerifyDashboardSession(ctx context.Context, candidate string) (c
 		}
 	}
 	var operator bool
-	if err = backendRow(ctx, s.db, "SELECT EXISTS(SELECT 1 FROM workspace_role_bindings WHERE user_id=? AND role='operator')", session.userID).Scan(&operator); err != nil {
+	if err = backendRow(ctx, s.db, "SELECT EXISTS(SELECT 1 FROM workspace_role_bindings b"+liveWorkspaceJoin+"WHERE b.user_id=? AND b.role='operator')", session.userID).Scan(&operator); err != nil {
 		return core.AuthenticatedCredential{}, translateBackendConflict(err)
 	}
 	scope := core.CredentialScopeUser

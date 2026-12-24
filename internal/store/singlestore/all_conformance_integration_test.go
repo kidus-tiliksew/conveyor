@@ -450,6 +450,27 @@ func TestSingleStoreConformanceIntegration(t *testing.T) {
 					Blobs:   column(`SELECT id FROM artifacts WHERE workspace_id=?`),
 					Links:   column(`SELECT CONCAT(artifact_id,'|',COALESCE(task_id,''),'|',role) FROM artifact_links WHERE workspace_id=?`),
 				}
+			}, AwaitWorkspaceLockWait: func(t *testing.T, ctx context.Context, workspace string, done <-chan struct{}) {
+				t.Helper()
+				// Every archive and role change takes the registry lock first, so
+				// a blocked read of that lock row is the second command.
+				pattern := "%conveyor_locks%" + lockRowKey("workspace-registry") + "%FOR UPDATE%"
+				for {
+					select {
+					case <-done:
+						t.Fatal("the second command finished without waiting for the workspace lock")
+					case <-ctx.Done():
+						t.Fatalf("the second command never waited: %v", ctx.Err())
+					default:
+					}
+					var waiting int
+					if err := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.MV_BLOCKED_QUERIES WHERE BLOCKING_ID IS NOT NULL AND QUERY_TEXT LIKE ?`, pattern).Scan(&waiting); err != nil {
+						t.Fatalf("read the waiting command: %v", err)
+					}
+					if waiting > 0 {
+						return
+					}
+				}
 			}, AwaitImplementerEvidenceWait: func(t *testing.T, ctx context.Context, taskID string, done <-chan struct{}) {
 				t.Helper()
 				// The upload's first statement locks the task-operation row,

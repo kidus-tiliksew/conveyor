@@ -99,7 +99,7 @@ func NewVolatileBackend() Backend {
 	}
 	backend.operateGatesLocked = func(workspace, userID string) bool {
 		binding, ok := backend.memberships[memoryScopedKey{workspace: workspace, id: userID}]
-		return ok && core.RoleAllows(binding.Role, core.CapabilityOperateGates)
+		return ok && !backend.archivedLocked(workspace) && core.RoleAllows(binding.Role, core.CapabilityOperateGates)
 	}
 	return backend
 }
@@ -110,11 +110,13 @@ func (m *volatileMemory) lock()               { m.mu.Lock() }
 
 func (m *volatileMemory) unlock() {
 	// The existing task store reads these fixture maps for assignment and
-	// worker eligibility. Update them under the same mutex as membership.
+	// worker eligibility. Update them under the same mutex as membership. A
+	// member of an archived workspace is no active member, and the role stays
+	// so that the restore gives it back.
 	clear(m.workspaceMembers)
 	clear(m.workspaceMemberRoles)
 	for key, binding := range m.memberships {
-		m.workspaceMembers[key] = m.userActive(key.id)
+		m.workspaceMembers[key] = m.userActive(key.id) && !m.archivedLocked(key.workspace)
 		m.workspaceMemberRoles[key] = binding.Role
 	}
 	m.mu.Unlock()

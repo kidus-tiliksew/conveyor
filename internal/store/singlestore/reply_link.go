@@ -256,7 +256,8 @@ WHERE c.workspace_id=? AND c.id=? ORDER BY l.created_at DESC, l.id DESC LIMIT 1`
 
 // ReplyLinkByDigest implements store.ReplyLinkStore. The digest key finds the
 // row in any workspace, and the stored digest is compared again in constant
-// time (component-reply-links invariant 3).
+// time (component-reply-links invariant 3). A link of an archived workspace
+// reads as an unknown one.
 func (s *Store) ReplyLinkByDigest(ctx context.Context, digest []byte) (store.ReplyLinkRecord, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ReplyLinkByDigest")
 	if len(digest) != store.ReplyLinkDigestSize {
@@ -266,7 +267,8 @@ func (s *Store) ReplyLinkByDigest(ctx context.Context, digest []byte) (store.Rep
 	var revokedBy sql.NullString
 	var createdAt time.Time
 	var revokedAt sql.NullTime
-	err := backendRow(ctx, s.db, `SELECT workspace_id, id, crate_id, digest, created_by, created_at, revoked_by, revoked_at FROM crate_reply_links WHERE digest=? LIMIT 1`, digest).
+	err := backendRow(ctx, s.db, `SELECT l.workspace_id, l.id, l.crate_id, l.digest, l.created_by, l.created_at, l.revoked_by, l.revoked_at
+FROM crate_reply_links l JOIN workspaces w ON w.id=l.workspace_id WHERE l.digest=? AND w.archived=FALSE LIMIT 1`, digest).
 		Scan(&record.Workspace, &record.ID, &record.CrateID, &record.Digest, &record.CreatedBy, &createdAt, &revokedBy, &revokedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return store.ReplyLinkRecord{}, store.ErrNotFound

@@ -46,7 +46,7 @@ func (s *Store) GetCallerIdentity(ctx context.Context, userID, workspaceID strin
 		return identity, err
 	}
 	err := s.boundary.QueryRow(ctx, `SELECT u.id,u.email,u.display_name,b.role
-		FROM users u JOIN workspace_role_bindings b ON b.user_id=u.id
+		FROM users u JOIN workspace_role_bindings b ON b.user_id=u.id`+liveWorkspaceJoin+`
 		WHERE u.id=$1 AND u.status='active' AND b.workspace_id=$2`, userID, workspaceID).
 		Scan(&identity.ID, &identity.Email, &identity.DisplayName, &identity.Role)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -402,7 +402,7 @@ func (s *Store) IssuePersonalAccessToken(ctx context.Context, userID, label stri
 		}
 		scope := core.CredentialScopeUser
 		var operator bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM workspace_role_bindings WHERE user_id=$1 AND role='operator')`, userID).Scan(&operator); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM workspace_role_bindings b`+liveWorkspaceJoin+`WHERE b.user_id=$1 AND b.role='operator')`, userID).Scan(&operator); err != nil {
 			return err
 		}
 		if operator {
@@ -772,7 +772,7 @@ type dashboardSessionRead struct {
 // last use is older than the refresh interval by the database clock.
 func (s *Store) readDashboardSession(ctx context.Context, hash []byte) (dashboardSessionRead, error) {
 	var r dashboardSessionRead
-	err := s.boundary.QueryRow(ctx, `SELECT s.id,s.user_id,s.established_by_link,COALESCE(s.last_used_at,s.created_at)<now()-$2::bigint*interval '1 microsecond',EXISTS(SELECT 1 FROM workspace_role_bindings b WHERE b.user_id=s.user_id AND b.role='operator') FROM dashboard_sessions s JOIN users u ON u.id=s.user_id WHERE s.session_hash=$1 AND s.revoked_at IS NULL AND s.expires_at>now() AND u.status='active'`,
+	err := s.boundary.QueryRow(ctx, `SELECT s.id,s.user_id,s.established_by_link,COALESCE(s.last_used_at,s.created_at)<now()-$2::bigint*interval '1 microsecond',EXISTS(SELECT 1 FROM workspace_role_bindings b`+liveWorkspaceJoin+`WHERE b.user_id=s.user_id AND b.role='operator') FROM dashboard_sessions s JOIN users u ON u.id=s.user_id WHERE s.session_hash=$1 AND s.revoked_at IS NULL AND s.expires_at>now() AND u.status='active'`,
 		hash, dashboardSessionRefreshInterval.Microseconds()).Scan(&r.id, &r.userID, &r.establishedByLink, &r.stale, &r.operator)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return dashboardSessionRead{}, core.ErrInvalidCredential
@@ -1091,7 +1091,9 @@ func lockDeploymentOwner(ctx context.Context, tx pgx.Tx) (string, bool, error) {
 }
 
 // lockOperatedWorkspaces locks, in ID order, each workspace that the account
-// operates, so no role there changes before the act commits. It runs before
+// operates, so no role there changes and no archive or restore happens before
+// the act commits. An archived workspace is locked too, because a restore would
+// otherwise change the answer. It runs before
 // the account's own row is locked: a transaction that writes a role or a task
 // takes the workspace first and the person after it.
 func lockOperatedWorkspaces(ctx context.Context, tx pgx.Tx, email string) error {
@@ -1115,12 +1117,13 @@ func lockOperatedWorkspaces(ctx context.Context, tx pgx.Tx, email string) error 
 	return nil
 }
 
-// accountVacancies returns each workspace that targetID operates and that has
-// no active operator.
+// accountVacancies returns each live workspace that targetID operates and that
+// has no active operator. Nobody can work in an archived workspace, so it is
+// neither named nor counted.
 func accountVacancies(ctx context.Context, tx pgx.Tx, targetID, callerID string) ([]store.AccountVacancy, error) {
 	rows, err := tx.Query(ctx, `SELECT b.workspace_id,
 			EXISTS (SELECT 1 FROM workspace_role_bindings c WHERE c.workspace_id=b.workspace_id AND c.user_id=$2)
-		FROM workspace_role_bindings b
+		FROM workspace_role_bindings b`+liveWorkspaceJoin+`
 		WHERE b.user_id=$1 AND b.role='operator' AND NOT EXISTS (
 			SELECT 1 FROM workspace_role_bindings o JOIN users u ON u.id=o.user_id
 			WHERE o.workspace_id=b.workspace_id AND o.role='operator' AND u.status='active'
