@@ -108,21 +108,36 @@ func (f *GitHubFallback) anyWatched(ctx context.Context, workspace string) bool 
 
 // evaluateSilence recomputes the silence due time over every watched task
 // and, when start is set, starts the silence fallback once that time has
-// passed. It reports whether the silence fallback started. A failed read
-// keeps the previous due time.
+// passed. It reports whether the silence fallback started. A failed read must
+// not cost a waiting task its timed check, so it always leaves a due time for
+// the next evaluation (rereadSilence). It never starts the silence fallback for
+// the task whose time is unknown. A failed task list keeps a due time that is
+// still set.
 func (f *GitHubFallback) evaluateSilence(ctx context.Context, workspace string, st *fallbackState, now time.Time, start bool) bool {
 	tasks, err := f.watchedTasks(ctx)
 	if err != nil {
 		f.logf(`level=error msg="timed GitHub check failed" workspace=%s step=watched_tasks err=%v`, workspace, err)
+		if st.silenceDue.IsZero() {
+			for _, memo := range st.since {
+				if memo.at.After(st.lastDelivery) {
+					st.rereadSilence(now, memo.at)
+				}
+			}
+			if st.silenceDue.IsZero() {
+				st.rereadSilence(now, time.Time{})
+			}
+		}
 		return false
 	}
 	st.silenceDue, st.silenceSince = time.Time{}, time.Time{}
+	var unread []time.Time
 	watched := make(map[string]bool, len(tasks))
 	for _, task := range tasks {
 		watched[task.ID] = true
 		since, err := f.waitingSince(ctx, st, task)
 		if err != nil {
 			f.logf(`level=error msg="timed GitHub check failed" workspace=%s step=waiting_since task=%s err=%v`, workspace, task.ID, err)
+			unread = append(unread, st.since[task.ID].at)
 			continue
 		}
 		st.considerSilence(since)
@@ -133,12 +148,30 @@ func (f *GitHubFallback) evaluateSilence(ctx context.Context, workspace string, 
 		}
 	}
 	if !start || st.silent || st.silenceDue.IsZero() || now.Before(st.silenceDue) {
+		for _, since := range unread {
+			st.rereadSilence(now, since)
+		}
 		return false
 	}
 	st.silent, st.waiting = true, true
 	f.logf(`level=warn msg="GitHub webhook deliveries silent; timed GitHub checks started" workspace=%s last_delivery_at=%s waiting_since=%s`,
 		workspace, st.lastDelivery.UTC().Format(time.RFC3339Nano), st.silenceSince.UTC().Format(time.RFC3339Nano))
 	return true
+}
+
+// rereadSilence brings the due time forward for a task whose waiting time could
+// not be read, so that the next evaluation reads it again. since is its
+// remembered waiting time, zero when none is known. The due time is the
+// remembered deadline while that is still ahead, and one minute from now
+// otherwise. That evaluation reads only the database.
+func (st *fallbackState) rereadSilence(now, since time.Time) {
+	at := now.Add(GitHubFallbackInterval)
+	if due := since.Add(GitHubSilenceWindow); since.After(st.lastDelivery) && due.After(now) {
+		at = due
+	}
+	if st.silenceDue.IsZero() || at.Before(st.silenceDue) {
+		st.silenceDue = at
+	}
 }
 
 // onSilenceTask handles a task notice for a webhook workspace whose silence

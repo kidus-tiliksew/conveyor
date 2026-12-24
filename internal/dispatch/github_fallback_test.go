@@ -81,6 +81,9 @@ type fallbackStep struct {
 type failingTasksStore struct {
 	store.Store
 	fail atomic.Bool
+	// failEvents, when set, fails the event reads of the task it names, or of
+	// every task when it is empty.
+	failEvents atomic.Pointer[string]
 	// lists counts the task lists that were read, and taskReads every task and
 	// event read.
 	lists, taskReads atomic.Int32
@@ -107,6 +110,14 @@ func (s *failingTasksStore) read(taskID string) func() {
 		s.write.RLock()
 	}
 	return s.write.RUnlock
+}
+
+// eventsFail returns the error of an event read that failEvents covers.
+func (s *failingTasksStore) eventsFail(taskID string) error {
+	if failed := s.failEvents.Load(); failed != nil && (*failed == "" || *failed == taskID) {
+		return errors.New("events unavailable")
+	}
+	return nil
 }
 
 func (s *failingTasksStore) observe(r gatedRead) {
@@ -136,12 +147,18 @@ func (s *failingTasksStore) GetTask(ctx context.Context, id string) (core.Task, 
 func (s *failingTasksStore) ListCompactEvents(ctx context.Context, taskID string) ([]core.Event, error) {
 	defer s.observe(gatedRead{taskID: taskID})
 	defer s.read(taskID)()
+	if err := s.eventsFail(taskID); err != nil {
+		return nil, err
+	}
 	return s.Store.ListCompactEvents(ctx, taskID)
 }
 
 func (s *failingTasksStore) ListEventsAfter(ctx context.Context, taskID string, afterID int64) ([]core.Event, error) {
 	defer s.observe(gatedRead{taskID: taskID})
 	defer s.read(taskID)()
+	if err := s.eventsFail(taskID); err != nil {
+		return nil, err
+	}
 	return s.Store.ListEventsAfter(ctx, taskID, afterID)
 }
 
@@ -1081,6 +1098,42 @@ func TestGitHubFallbackSignalKeepsSilence(t *testing.T) {
 		f.deliveredAt(f.start.Add(-time.Second))
 		requireDue(t, f, signal(f), f.start.Add(GitHubSilenceWindow))
 	})
+	t.Run("first delivery beside an unseen approval", func(t *testing.T) {
+		// The approval is written after the fire found no waiting task, so the
+		// worker handles the first delivery and the approval's notice in either
+		// order. Fresh fixtures run until both orders were seen.
+		seen := map[string]bool{}
+		for try := 0; len(seen) < 2; try++ {
+			if try == 100 {
+				t.Fatalf("only the order %v was seen", seen)
+			}
+			f := newFallbackFixture(t)
+			f.createWaitingTask("first", core.TaskQueued)
+			f.run()
+			f.closeTask("first")
+			f.awaitTask(true)
+			approved := f.start.Add(time.Minute)
+			hook := func() {
+				f.approveTask("approved", false, f.start, approved)
+				f.deliveredAt(approved.Add(-time.Second))
+				f.fallback.WebhookDelivered("test")
+			}
+			f.onMonitor.Store(&hook)
+			if s, fired := f.advance(time.Minute); !fired || s.armed {
+				t.Fatalf("fire=%+v fired=%t, want no waiting task", s, fired)
+			}
+			first := <-f.steps
+			last := <-f.steps
+			if first.event == last.event {
+				t.Fatalf("steps=%+v and %+v, want one signal and one notice", first, last)
+			}
+			seen[first.event] = true
+			if !last.armed || !last.due.Equal(approved.Add(GitHubSilenceWindow)) {
+				t.Fatalf("%s first: step=%+v, want the silence due at %s", first.event, last, approved.Add(GitHubSilenceWindow))
+			}
+			f.cancel()
+		}
+	})
 	t.Run("running silence", func(t *testing.T) {
 		f := silentFixture(t)
 		approved := f.clock.Now()
@@ -1089,9 +1142,13 @@ func TestGitHubFallbackSignalKeepsSilence(t *testing.T) {
 		f.deliveredAt(approved.Add(-time.Second))
 		requireDue(t, f, signal(f), approved.Add(GitHubSilenceWindow))
 	})
-	t.Run("nothing waiting", func(t *testing.T) {
+	// Without an earlier delivery, the first signal of the loop is the first
+	// delivery of the workspace.
+	nothingWaiting := func(t *testing.T, delivered bool) {
 		f := newFallbackFixture(t)
-		f.deliveredAt(f.start.Add(-time.Hour))
+		if delivered {
+			f.deliveredAt(f.start.Add(-time.Hour))
+		}
 		if s := f.run(); s.armed {
 			t.Fatalf("start step=%+v, want no timer", s)
 		}
@@ -1115,7 +1172,9 @@ func TestGitHubFallbackSignalKeepsSilence(t *testing.T) {
 		if s := signal(f); s.armed || f.st.taskReads.Load() == taskReads {
 			t.Fatalf("signal beside a waiting task=%+v task reads=%d, want a read and no timer", s, f.st.taskReads.Load()-taskReads)
 		}
-	})
+	}
+	t.Run("nothing waiting", func(t *testing.T) { nothingWaiting(t, true) })
+	t.Run("nothing waiting at the first delivery", func(t *testing.T) { nothingWaiting(t, false) })
 	t.Run("fire spacing", func(t *testing.T) {
 		f := silentFixture(t)
 		fired := f.clock.Now()
@@ -1147,5 +1206,190 @@ func TestGitHubFallbackSignalKeepsSilence(t *testing.T) {
 		}
 		f.st.fail.Store(false)
 		requireDue(t, f, s, f.start.Add(GitHubSilenceWindow))
+	})
+}
+
+// TestGitHubFallbackSilenceRereads: a failed database read never costs a
+// waiting task its timed check. The worker reads again at the remembered
+// deadline, or after one minute, and the check still comes 15 minutes after the
+// approval.
+func TestGitHubFallbackSilenceRereads(t *testing.T) {
+	failEvents := func(f *fallbackFixture) { f.st.failEvents.Store(new(string)) }
+	failLists := func(f *fallbackFixture) { f.st.fail.Store(true) }
+	recover := func(f *fallbackFixture) { f.st.failEvents.Store(nil); f.st.fail.Store(false) }
+	signal := func(f *fallbackFixture) fallbackStep {
+		f.fallback.WebhookDelivered("test")
+		return f.await("delivered")
+	}
+	settings := func(f *fallbackFixture) fallbackStep {
+		f.hub.Publish(changes.Notice{Workspace: "test", Kind: changes.Workspace})
+		return f.await("settings")
+	}
+	fire := func(f *fallbackFixture) fallbackStep {
+		s, fired := f.advance(40 * time.Second)
+		if !fired {
+			f.t.Fatal("the timed checks did not fire")
+		}
+		return s
+	}
+	// approved seeds an approval at start, with an old delivery when delivered.
+	approved := func(t *testing.T, delivered bool) *fallbackFixture {
+		f := newFallbackFixture(t)
+		if delivered {
+			f.deliveredAt(f.start.Add(-time.Hour))
+		}
+		f.approveTask("approved", false, f.start.Add(-2*time.Hour), f.start)
+		return f
+	}
+	running := func(delivered bool) func(*testing.T) (*fallbackFixture, time.Time) {
+		return func(t *testing.T) (*fallbackFixture, time.Time) {
+			f := approved(t, delivered)
+			if s := f.run(); !s.armed {
+				t.Fatalf("start step=%+v, want armed", s)
+			}
+			f.clock.Advance(20 * time.Second)
+			f.deliveredAt(f.start.Add(-time.Second))
+			return f, f.start
+		}
+	}
+	// checking approves a task while the timed checks run, so the worker never
+	// read when it began waiting.
+	checking := func(t *testing.T) (*fallbackFixture, time.Time) {
+		f := silentFixture(t)
+		at := f.clock.Now()
+		f.approveTask("later", false, f.start.Add(-2*time.Hour), at)
+		f.clock.Advance(20 * time.Second)
+		f.deliveredAt(at.Add(-time.Second))
+		return f, at
+	}
+	starting := func(t *testing.T) (*fallbackFixture, time.Time) {
+		f := approved(t, true)
+		return f, f.start
+	}
+	// joined loses the approval's own notice to a failed read, and then handles
+	// a notice that names no task.
+	joined := func(t *testing.T) (*fallbackFixture, time.Time) {
+		f := newFallbackFixture(t)
+		f.deliveredAt(f.start.Add(-time.Hour))
+		f.run()
+		failEvents(f)
+		f.approveTask("approved", false, f.start.Add(-2*time.Hour), f.start)
+		f.awaitTask(false)
+		return f, f.start
+	}
+	notice := func(f *fallbackFixture) fallbackStep {
+		f.hub.Publish(changes.Notice{Workspace: "test", Kind: changes.Task})
+		return f.awaitTask(true)
+	}
+	for _, c := range []struct {
+		name string
+		// start returns the fixture and when its task was approved.
+		start func(*testing.T) (*fallbackFixture, time.Time)
+		fail  func(*fallbackFixture)
+		act   func(*fallbackFixture) fallbackStep
+		// remembered is whether the worker read the approval before.
+		remembered bool
+	}{
+		{"signal", running(true), failEvents, signal, true},
+		{"signal, task list", running(true), failLists, signal, true},
+		{"first delivery", running(false), failEvents, signal, false},
+		{"first delivery, task list", running(false), failLists, signal, false},
+		{"approved during timed checks", checking, failEvents, signal, false},
+		{"settings", running(true), failEvents, settings, true},
+		{"timer", checking, failEvents, fire, false},
+		{"timer, task list", checking, failLists, fire, false},
+		{"server start", starting, failEvents, (*fallbackFixture).run, false},
+		{"server start, task list", starting, failLists, (*fallbackFixture).run, false},
+		{"notice without a task", joined, failEvents, notice, false},
+		{"notice without a task, task list", joined, failLists, notice, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f, at := c.start(t)
+			deadline := at.Add(GitHubSilenceWindow)
+			c.fail(f)
+			reads := f.reads.Load()
+			s := c.act(f)
+			due := deadline
+			if !c.remembered {
+				due = f.clock.Now().Add(time.Minute)
+			}
+			if !s.armed || !s.due.Equal(due) || f.fallback.SilenceActive("test") {
+				t.Fatalf("step after the failed read=%+v silence active=%t, want due %s", s, f.fallback.SilenceActive("test"), due)
+			}
+			if len(f.errorLines("unavailable")) == 0 {
+				t.Fatal("no read failed")
+			}
+			recover(f)
+			if !c.remembered {
+				again, fired := f.advance(time.Minute)
+				if !fired || !again.armed || !again.due.Equal(deadline) || f.fallback.SilenceActive("test") {
+					t.Fatalf("second read=%+v fired=%t silence active=%t, want due at the deadline %s", again, fired, f.fallback.SilenceActive("test"), deadline)
+				}
+			}
+			if _, fired := f.advance(deadline.Sub(f.clock.Now()) - time.Second); fired || f.reads.Load() != reads {
+				t.Fatalf("fired=%t reads=%d before the deadline", fired, f.reads.Load()-reads)
+			}
+			if _, fired := f.advance(time.Second); !fired || f.reads.Load() == reads || !f.fallback.SilenceActive("test") {
+				t.Fatalf("at the deadline fired=%t reads=%d silence active=%t, want a timed check", fired, f.reads.Load()-reads, f.fallback.SilenceActive("test"))
+			}
+		})
+	}
+
+	t.Run("past the deadline", func(t *testing.T) {
+		f, at := running(true)(t)
+		failEvents(f)
+		signal(f)
+		reads := f.reads.Load()
+		s, fired := f.advance(at.Add(GitHubSilenceWindow).Sub(f.clock.Now()))
+		for try := range 5 {
+			due := f.clock.Now().Add(time.Minute)
+			if !fired || !s.armed || !s.due.Equal(due) || f.reads.Load() != reads || f.fallback.SilenceActive("test") {
+				t.Fatalf("try %d=%+v fired=%t reads=%d silence active=%t, want due %s and no GitHub read", try, s, fired, f.reads.Load()-reads, f.fallback.SilenceActive("test"), due)
+			}
+			if _, early := f.advance(59 * time.Second); early {
+				t.Fatalf("try %d came again within a minute", try)
+			}
+			lists := f.st.lists.Load()
+			s, fired = f.advance(time.Second)
+			if got := f.st.lists.Load() - lists; got != 1 {
+				t.Fatalf("try %d read the task list %d times, want 1", try, got)
+			}
+		}
+		recover(f)
+		if _, fired := f.advance(time.Minute); !fired || f.reads.Load() == reads || !f.fallback.SilenceActive("test") {
+			t.Fatalf("after the recovery fired=%t reads=%d silence active=%t, want the timed checks", fired, f.reads.Load()-reads, f.fallback.SilenceActive("test"))
+		}
+	})
+	t.Run("another task", func(t *testing.T) {
+		f := approved(t, true)
+		f.approveTask("unread", false, f.start.Add(-2*time.Hour), f.start.Add(-time.Minute))
+		unread := "unread"
+		f.st.failEvents.Store(&unread)
+		if s := f.run(); !s.armed || !s.due.Equal(f.start.Add(time.Minute)) {
+			t.Fatalf("start step=%+v, want the second read after one minute", s)
+		}
+		// The deadline of the unread task passes first and starts nothing. The
+		// deadline of the task that was read starts the timed checks.
+		for minute := 1; minute < 15; minute++ {
+			if s, fired := f.advance(time.Minute); !fired || !s.armed || f.reads.Load() != 0 || f.fallback.SilenceActive("test") {
+				t.Fatalf("minute %d=%+v fired=%t reads=%d silence active=%t, want no timed check", minute, s, fired, f.reads.Load(), f.fallback.SilenceActive("test"))
+			}
+		}
+		if _, fired := f.advance(time.Minute); !fired || f.reads.Load() == 0 || !f.fallback.SilenceActive("test") {
+			t.Fatalf("at the read deadline fired=%t reads=%d silence active=%t, want the timed checks", fired, f.reads.Load(), f.fallback.SilenceActive("test"))
+		}
+	})
+	t.Run("nothing waits after the recovery", func(t *testing.T) {
+		f, _ := starting(t)
+		failLists(f)
+		if s := f.run(); !s.armed {
+			t.Fatalf("start step=%+v, want a second read", s)
+		}
+		f.closeTask("approved")
+		recover(f)
+		if s, fired := f.advance(time.Minute); !fired || s.armed || f.reads.Load() != 0 {
+			t.Fatalf("second read=%+v fired=%t reads=%d, want no timer and no GitHub read", s, fired, f.reads.Load())
+		}
+		f.requireStopped("after the recovery")
 	})
 }

@@ -94,8 +94,9 @@ type fallbackState struct {
 	// the workspace's last accepted delivery; silent is set while timed
 	// checks run for a webhook workspace; silenceDue is when the earliest
 	// watched task that began waiting after lastDelivery reaches
-	// GitHubSilenceWindow, and silenceSince is when that task began
-	// waiting; since memoizes each watched task's stored waiting time.
+	// GitHubSilenceWindow, or when a failed read is tried again, and
+	// silenceSince is when that task began waiting; since memoizes each
+	// watched task's stored waiting time.
 	lastDelivery time.Time
 	silent       bool
 	silenceDue   time.Time
@@ -310,17 +311,14 @@ func (f *GitHubFallback) readDelivery(ctx context.Context, workspace string, st 
 // onDelivered handles a delivery signal. A signal can be handled after a later
 // approval, and an accepted delivery clears every silence deadline. The deadline
 // of a task that began waiting after the delivery is therefore computed again.
-// Deliveries arrive often, so this reads tasks only when one can be waiting: a
-// silence was due or running, or this is the first delivery that counts.
+// Deliveries arrive often, so this reads tasks only when one can be waiting:
+// timed checks ran for a waiting task, or a silence was due. A task approved
+// after this decision raises its own notice, which sets its deadline.
 func (f *GitHubFallback) onDelivered(ctx context.Context, workspace string, st *fallbackState) {
 	now := f.now()
-	waiting := !st.webhook || st.silent || !st.silenceDue.IsZero()
+	waiting := st.waiting || !st.silenceDue.IsZero()
 	if newer, _ := f.readDelivery(ctx, workspace, st); !newer || !waiting {
 		return
-	}
-	// The remembered waiting times keep a deadline when the read below fails.
-	for _, memo := range st.since {
-		st.considerSilence(memo.at)
 	}
 	f.evaluateSilence(ctx, workspace, st, now, false)
 	f.schedule(st, now)
