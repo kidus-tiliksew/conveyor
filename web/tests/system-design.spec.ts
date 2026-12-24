@@ -286,9 +286,12 @@ test('System Design renders a category tree, one attention surface, and authenti
   await expect(deliveryHistory).toContainText('Pinned version 1 · task 260813-delivery · merge reviewed-head')
   await expect(deliveryHistory).toContainText('Pinned version 2 · task 260814-delivery · merge judged-head')
   await expect(deliveryHistory).not.toContainText('Consulted')
-  await expect(attention).toContainText('Version 2 is waiting for you')
   await expect(attention).not.toContainText(mergeJudgmentLabel)
   await expect(attention).not.toContainText('Consulted at delivery')
+  // The surface still holds the drift and the pending version, and no more.
+  await expect(attention).toContainText('Code changed in conveyor without a matching update here')
+  await expect(attention).toContainText('Version 2 is waiting for you')
+  await expect(attention).toContainText(/Needs your attention\s*2/)
   await expect(tree.getByRole('button', { name: /Dispatch ownership/ })).toContainText('2')
 
   // AC-1.2: the retired duplicate renderings of those same signals.
