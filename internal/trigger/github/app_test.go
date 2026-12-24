@@ -12,8 +12,10 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -66,8 +68,21 @@ func TestAppJWT(t *testing.T) {
 		}
 	}
 }
+
+// signedByApp reports whether credential is a JWT that this App key signed.
+// Callers never print the credential.
+func signedByApp(key *rsa.PublicKey, credential string) bool {
+	parts := strings.Split(credential, ".")
+	if len(parts) != 3 {
+		return false
+	}
+	digest := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
+	signature, err := base64.RawURLEncoding.DecodeString(parts[2])
+	return err == nil && rsa.VerifyPKCS1v15(key, crypto.SHA256, digest[:], signature) == nil
+}
+
 func TestAppManifestInstallationTokensAndCoverage(t *testing.T) {
-	_, private := appTestKey(t)
+	key, private := appTestKey(t)
 	now := time.Now().UTC().Truncate(time.Second)
 	var exchanges atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -77,14 +92,12 @@ func TestAppManifestInstallationTokensAndCoverage(t *testing.T) {
 				t.Error("conversion credential or method")
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"id": 41, "slug": "conveyor-fixture", "client_id": "client", "pem": private})
-		case "/app/installations/12":
-			if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer eyJ") {
-				t.Error("installation lacks JWT")
-			}
-			fmt.Fprint(w, `{"id":12,"app_id":41,"account":{"login":"org"},"suspended_at":null}`)
 		case "/app/installations/12/access_tokens":
 			if r.Method != "POST" {
 				t.Error("exchange method")
+			}
+			if !signedByApp(&key.PublicKey, strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")) {
+				t.Error("exchange lacks JWT")
 			}
 			n := exchanges.Add(1)
 			_ = json.NewEncoder(w).Encode(map[string]any{"token": fmt.Sprintf("installation-runtime-secret-%d", n), "expires_at": now.Add(time.Hour)})
@@ -166,39 +179,39 @@ func TestAppManifestInstallationTokensAndCoverage(t *testing.T) {
 		}
 	}
 }
+
+// TestAppPermissionAndMalformedResponses: GitHub itself refuses a token for
+// another App's, a suspended or a deleted installation. Each refusal names the
+// remedy and leaves no token behind, and the same client then mints normally.
 func TestAppPermissionAndMalformedResponses(t *testing.T) {
 	_, private := appTestKey(t)
 	now := time.Now().UTC().Truncate(time.Second)
 	app := core.WorkspaceGitHubAppCredential{WorkspaceGitHubAppStatus: core.WorkspaceGitHubAppStatus{Connected: true, WorkspaceID: "demo", AppID: 41, InstallationID: 12}, PrivateKey: private}
 	for _, tc := range []struct {
-		name                       string
-		readStatus, exchangeStatus int
-		readBody                   string
-		expiry                     time.Time
-		want                       ForgeErrorCategory
+		name   string
+		status int
+		expiry time.Time
+		want   ForgeErrorCategory
 	}{
-		{"unauthorized", 401, 200, "", now.Add(time.Hour), ForgePermission},
-		{"not found", 404, 200, "", now.Add(time.Hour), ForgePermission},
-		{"suspended", 200, 200, `{"id":12,"app_id":41,"account":{"login":"org"},"suspended_at":"2026-01-01T00:00:00Z"}`, now.Add(time.Hour), ForgePermission},
-		{"foreign app", 200, 200, `{"id":12,"app_id":99,"account":{"login":"org"}}`, now.Add(time.Hour), ForgePermission},
-		{"exchange unauthorized", 200, 401, "", now.Add(time.Hour), ForgePermission},
-		{"exchange missing", 200, 404, "", now.Add(time.Hour), ForgePermission},
-		{"expired", 200, 200, "", now, ForgeResponse},
-		{"too long", 200, 200, "", now.Add(2 * time.Hour), ForgeResponse},
+		{"unauthorized", 401, now.Add(time.Hour), ForgePermission},
+		{"foreign app", 404, now.Add(time.Hour), ForgePermission},
+		{"deleted", 404, now.Add(time.Hour), ForgePermission},
+		{"suspended", 403, now.Add(time.Hour), ForgePermission},
+		{"expired", 201, now, ForgeResponse},
+		{"too long", 201, now.Add(2 * time.Hour), ForgeResponse},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			var requests []string
+			healthy := false
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if strings.HasSuffix(r.URL.Path, "/access_tokens") {
-					w.WriteHeader(tc.exchangeStatus)
-					_ = json.NewEncoder(w).Encode(map[string]any{"token": "invalid-candidate-private-token", "expires_at": tc.expiry})
+				requests = append(requests, r.Method+" "+r.URL.Path)
+				if healthy {
+					w.WriteHeader(201)
+					_ = json.NewEncoder(w).Encode(map[string]any{"token": "healthy-private-token", "expires_at": now.Add(time.Hour)})
 					return
 				}
-				w.WriteHeader(tc.readStatus)
-				body := tc.readBody
-				if body == "" {
-					body = `{"id":12,"app_id":41,"account":{"login":"org"}}`
-				}
-				fmt.Fprint(w, body)
+				w.WriteHeader(tc.status)
+				_ = json.NewEncoder(w).Encode(map[string]any{"token": "invalid-candidate-private-token", "expires_at": tc.expiry})
 			}))
 			defer server.Close()
 			client := &AppClient{Now: func() time.Time { return now }, Runner: func(token, identity string) AppRunner {
@@ -213,6 +226,23 @@ func TestAppPermissionAndMalformedResponses(t *testing.T) {
 			}
 			if strings.Contains(err.Error(), "invalid-candidate-private-token") || strings.Contains(err.Error(), private) {
 				t.Fatal("error contains secret")
+			}
+			// GitHub answered 201 with a token that is still live, so it is a
+			// secret although Conveyor refuses to use it.
+			clean, _, redactErr := redact.Text(t.Context(), nil, "invalid-candidate-private-token")
+			if redactErr != nil || (tc.name == "too long" && strings.Contains(clean, "invalid-candidate-private-token")) {
+				t.Fatal("a refused candidate token escaped redaction")
+			}
+			if len(client.cache) != 0 {
+				t.Fatal("a refused mint left a cached token")
+			}
+			healthy = true
+			token, err := client.Token(t.Context(), "demo", app)
+			if err != nil || token != "healthy-private-token" || len(client.cache) != 1 {
+				t.Fatalf("mint after the refusal: err=%v cached=%d", err, len(client.cache))
+			}
+			if mint := "POST /app/installations/12/access_tokens"; !slices.Equal(requests, []string{mint, mint}) {
+				t.Fatalf("requests=%q, want two mints", requests)
 			}
 		})
 	}
@@ -264,4 +294,131 @@ func TestRequireRepositoryCoverageReadFailures(t *testing.T) {
 			}
 		})
 	}
+}
+
+// appCall is one GitHub request with the kind of credential it carried.
+type appCall struct{ method, endpoint, credential string }
+
+// TestAppMintOnlyTrace records every request of the client. The App's signed
+// identity reaches the token endpoint and nothing else.
+func TestAppMintOnlyTrace(t *testing.T) {
+	key, private := appTestKey(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	app := core.WorkspaceGitHubAppCredential{WorkspaceGitHubAppStatus: core.WorkspaceGitHubAppStatus{Connected: true, WorkspaceID: "demo", AppID: 41, InstallationID: 12}, PrivateKey: private}
+	const installationToken = "trace-installation-private-token"
+	mintBody := fmt.Sprintf(`{"token":%q,"expires_at":%q,"permissions":{"metadata":"read","deployments":"read"}}`, installationToken, now.Add(time.Hour).Format(time.RFC3339))
+	newTrace := func(mint func() ([]byte, error)) (*AppClient, func() []appCall) {
+		var calls []appCall
+		client := &AppClient{Now: func() time.Time { return now }, Runner: func(token, _ string) AppRunner {
+			credential := "other"
+			switch {
+			case token == installationToken:
+				credential = "installation"
+			case signedByApp(&key.PublicKey, token):
+				credential = "app"
+			}
+			return func(_ context.Context, args ...string) ([]byte, error) {
+				method := "GET"
+				if i := slices.Index(args, "--method"); i >= 0 {
+					method = args[i+1]
+				}
+				endpoint, _, _ := strings.Cut(args[1], "?")
+				calls = append(calls, appCall{method, endpoint, credential})
+				switch endpoint {
+				case "/app/installations/12/access_tokens":
+					return mint()
+				case "/installation/repositories":
+					return []byte(`[{"repositories":[{"full_name":"Org/Repo"}]}]`), nil
+				}
+				return []byte(`{}`), nil
+			}
+		}}
+		return client, func() []appCall { return calls }
+	}
+	mint := appCall{"POST", "/app/installations/12/access_tokens", "app"}
+	list := appCall{"GET", "/installation/repositories", "installation"}
+	good := func() ([]byte, error) { return []byte(mintBody), nil }
+
+	t.Run("cold", func(t *testing.T) {
+		client, calls := newTrace(good)
+		token, err := client.Token(t.Context(), "demo", app)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(calls()) == 0 {
+			t.Fatal("the runner received no call")
+		}
+		if got := calls(); !slices.Equal(got, []appCall{mint}) {
+			t.Fatalf("cold token calls=%v, want one mint", got)
+		}
+		repositories, err := client.Repositories(t.Context(), "demo", token)
+		if err != nil || !repositories["org/repo"] {
+			t.Fatalf("repositories=%v err=%v", repositories, err)
+		}
+		if got := calls(); !slices.Equal(got, []appCall{mint, list}) {
+			t.Fatalf("calls=%v, want one mint and one listing", got)
+		}
+	})
+	t.Run("hit", func(t *testing.T) {
+		client, calls := newTrace(good)
+		want := map[string]string{"metadata": "read", "deployments": "read"}
+		first, permissions, err := client.TokenWithPermissions(t.Context(), "demo", app)
+		if err != nil || first != installationToken || !maps.Equal(permissions, want) {
+			t.Fatalf("mint: permissions=%v err=%v", permissions, err)
+		}
+		// Each caller owns its map, so a change reaches no later caller.
+		permissions["deployments"] = "changed"
+		for range 2 {
+			second, again, err := client.TokenWithPermissions(t.Context(), "demo", app)
+			if err != nil || second != first || !maps.Equal(again, want) {
+				t.Fatalf("cache hit: permissions=%v err=%v, want %v", again, err, want)
+			}
+			again["metadata"] = "changed"
+		}
+		if got := calls(); !slices.Equal(got, []appCall{mint}) {
+			t.Fatalf("calls=%v, want one mint for three reads", got)
+		}
+	})
+	t.Run("errors", func(t *testing.T) {
+		reset := now.Add(20 * time.Minute)
+		detail := errors.New("private GitHub body")
+		answer := func(body string, err error) func() ([]byte, error) {
+			return func() ([]byte, error) { return []byte(body), err }
+		}
+		for _, c := range []struct {
+			name string
+			mint func() ([]byte, error)
+			want ForgeErrorCategory
+		}{
+			{"permission", answer("", PermissionError(detail)), ForgePermission},
+			{"rate limit", answer("", RateLimitedError(reset, detail)), ForgeRateLimited},
+			{"status", answer("", StatusError(502, detail)), ForgeStatus},
+			{"transport", answer("", &Error{Category: ForgeRequest, Err: detail}), ForgeRequest},
+			{"unreadable", answer("{", nil), ForgeResponse},
+			{"no token", answer("{}", nil), ForgeResponse},
+			{"expired", answer(fmt.Sprintf(`{"token":"expired-private-token","expires_at":%q}`, now.Format(time.RFC3339)), nil), ForgeResponse},
+		} {
+			t.Run(c.name, func(t *testing.T) {
+				next := c.mint
+				client, calls := newTrace(func() ([]byte, error) { return next() })
+				token, permissions, err := client.TokenWithPermissions(t.Context(), "demo", app)
+				if ErrorCategory(err) != c.want || token != "" || permissions != nil || strings.Contains(err.Error(), "private") {
+					t.Fatalf("category=%s, want %s", ErrorCategory(err), c.want)
+				}
+				if retryAt, limited := RateLimitRetryAt(err); limited != (c.want == ForgeRateLimited) || (limited && !retryAt.Equal(reset)) {
+					t.Fatalf("limited=%t retry at %v, want %v", limited, retryAt, reset)
+				}
+				if got := calls(); !slices.Equal(got, []appCall{mint}) || len(client.cache) != 0 {
+					t.Fatalf("calls=%v cached=%d, want one mint and no cached token", got, len(client.cache))
+				}
+				next = good
+				if token, err = client.Token(t.Context(), "demo", app); err != nil || token != installationToken {
+					t.Fatalf("mint after the failure: %v", err)
+				}
+				if got := calls(); !slices.Equal(got, []appCall{mint, mint}) {
+					t.Fatalf("calls=%v, want a second mint", got)
+				}
+			})
+		}
+	})
 }

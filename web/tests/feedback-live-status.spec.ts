@@ -1101,6 +1101,9 @@ test('the task page shows a line that arrives on the second read without reopeni
 
 const deploymentReportsText: Record<DeploymentReportsState, string[]> = {
   on: ['Deployment reports: on. GitHub sends deployment reports to Conveyor.'],
+  event_unknown: [
+    'Deployment reports: not confirmed. The App has read access to Deployments. Conveyor has not yet seen which events this installation sends.',
+  ],
   missing_permission: [
     'The App does not have read access to Deployments.',
     'The App owner must give the App read access to Deployments on GitHub.',
@@ -1252,19 +1255,16 @@ test.describe('visual check', () => {
     test(`GitHub App deployment reports at ${width} px`, async ({ page }) => {
       await page.setViewportSize({ width, height: 900 })
       const state = await mockSettingsPage(page)
-      state.githubApp = { ...settingsGitHubApp, deployment_reports: 'missing_permission_and_event' }
-      await page.goto('/w/demo/settings')
-      // The Settings page scrolls inside itself, so the open row is captured
-      // as an element.
-      let region = await openSettingsRow(page, 'GitHub App')
-      await region.locator('[data-deployment-reports]').scrollIntoViewIfNeeded()
-      await capture(page, 'github-app-deployment-reports-missing', width)
-      await region.screenshot({ path: join(outputDir as string, `github-app-card-missing-${width}.png`) })
-      state.githubApp = { ...settingsGitHubApp, deployment_reports: 'on' }
-      await page.reload()
-      region = await openSettingsRow(page, 'GitHub App')
-      await region.locator('[data-deployment-reports]').scrollIntoViewIfNeeded()
-      await region.screenshot({ path: join(outputDir as string, `github-app-card-on-${width}.png`) })
+      for (const served of Object.keys(deploymentReportsText) as DeploymentReportsState[]) {
+        state.githubApp = { ...settingsGitHubApp, deployment_reports: served }
+        await page.goto('/w/demo/settings')
+        // The Settings page scrolls inside itself, so the open row is captured
+        // as an element.
+        const region = await openSettingsRow(page, 'GitHub App')
+        await region.locator('[data-deployment-reports]').scrollIntoViewIfNeeded()
+        await capture(page, `github-app-deployment-reports-${served}`, width)
+        await region.screenshot({ path: join(outputDir as string, `github-app-card-${served}-${width}.png`) })
+      }
     })
   }
 })
