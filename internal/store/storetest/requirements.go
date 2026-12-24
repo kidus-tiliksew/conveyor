@@ -71,6 +71,10 @@ func RunRequirementConformance(t *testing.T, factory RequirementFactory) {
 
 	t.Run("requirement and system design archive lifecycle", func(t *testing.T) {
 		fixture := factory(t, requirementConformanceRepos)
+		// This case runs in workspaces of its own on the same database.
+		t.Run("ArchiveDrift", func(t *testing.T) {
+			runRequirementArchiveDrift(t, newArchiveWorld(t, fixture.Store, fixture.Context, "drift"), newArchiveWorld(t, fixture.Store, fixture.Context, "drift-foreign"), false)
+		})
 		ctx := store.WithActor(fixture.Context, store.Actor{ID: requirementConformanceActor, Role: core.ActorUser})
 		requirement, version, err := fixture.Store.CreateRequirement(ctx, core.Requirement{ID: "req-" + core.NewTaskID(), Title: "Archived requirement"}, core.RequirementVersion{Content: "# Archived requirement", Origin: core.RequirementOriginOperator, Statements: []core.RequirementStatement{{ID: "REQ-1", Statement: "Archive intent safely."}}})
 		if err != nil {
@@ -165,10 +169,6 @@ func RunRequirementConformance(t *testing.T, factory RequirementFactory) {
 		if _, err = fixture.Store.ProposeSystemDesignVersion(ctx, core.SystemDesignVersion{DocumentID: design.ID, Content: designVersion.Content, Origin: core.SystemDesignOriginOperator}); err != nil {
 			t.Fatalf("design proposal after restore: %v", err)
 		}
-		// This case runs in workspaces of its own on the same database.
-		t.Run("ArchiveDrift", func(t *testing.T) {
-			runRequirementArchiveDrift(t, newArchiveWorld(t, fixture.Store, fixture.Context, "drift"), newArchiveWorld(t, fixture.Store, fixture.Context, "drift-foreign"), false)
-		})
 	})
 
 	t.Run("archive superseding documents are validated persisted and exposed", func(t *testing.T) {

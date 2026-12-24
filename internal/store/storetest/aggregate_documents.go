@@ -1004,9 +1004,14 @@ func runArchiveFlags(t *testing.T, x Fixture) {
 		})
 	})
 
-	// Each round races one confirmation on fresh rows. Whichever act commits
-	// first, no open flag stays on an archived document, and a restored one is
-	// flagged exactly once.
+	t.Run("beside a confirmation", func(t *testing.T) { runArchiveConfirmationRace(t, x) })
+}
+
+// runArchiveConfirmationRace confirms a replacing decision beside an archive
+// and beside a restore.
+func runArchiveConfirmationRace(t *testing.T, x Fixture) {
+	// Each round uses fresh rows. Whichever act commits first, no open flag
+	// stays on an archived document, and a restored one is flagged once.
 	eachArchiveTier(t, x, "flag-race", func(t *testing.T, w *archiveWorld, tier string) {
 		for round := range 4 {
 			old := w.decide(t, "setup", "")
