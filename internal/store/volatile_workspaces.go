@@ -197,7 +197,7 @@ func (m *volatileMemory) UpdateWorkspaceConfig(ctx context.Context, expectedVers
 		return config.UpdateReceipt{}, config.ErrVersionConflict
 	}
 	var previous config.WorkspaceDocument
-	if err := yaml.Unmarshal([]byte(record.ConfigYAML), &previous); err != nil {
+	if err := yaml.Unmarshal(config.DropRetiredPlanApprovalSetting([]byte(record.ConfigYAML)), &previous); err != nil {
 		return config.UpdateReceipt{}, fmt.Errorf("decode previous workspace config: %w", err)
 	}
 	// The turn-on time is stamped from the stored document under the same

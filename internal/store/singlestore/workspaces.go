@@ -235,7 +235,7 @@ func (s *Store) UpdateWorkspaceConfig(ctx context.Context, expected int64, next 
 			return config.ErrVersionConflict
 		}
 		var before config.WorkspaceDocument
-		if err = yaml.Unmarshal([]byte(previous), &before); err != nil {
+		if err = yaml.Unmarshal(config.DropRetiredPlanApprovalSetting([]byte(previous)), &before); err != nil {
 			return err
 		}
 		// The row lock above holds the document this update replaces, so the

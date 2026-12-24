@@ -1471,10 +1471,7 @@ func decodeStoredWorkspaceDocument(data []byte) (WorkspaceDocument, bool, error)
 		return WorkspaceDocument{}, false, locatedYAMLError[WorkspaceDocument](canonicalData, err)
 	}
 	logStoredExecutionDetail(ignored)
-	canonicalData, err = stripStoredPlanApprovalSetting(stripped)
-	if err != nil {
-		return WorkspaceDocument{}, false, locatedYAMLError[WorkspaceDocument](stripped, err)
-	}
+	canonicalData = DropRetiredPlanApprovalSetting(stripped)
 	var document WorkspaceDocument
 	if err := decodeKnown(canonicalData, &document); err != nil {
 		return WorkspaceDocument{}, false, err
@@ -1520,16 +1517,19 @@ func logStoredNamesOnce(format, names string) {
 // approve a plan. Only a person approves a plan now.
 const retiredPlanApprovalSetting = "auto_approve_plan"
 
-// stripStoredPlanApprovalSetting drops the retired setting from each tier row
-// of a stored workspace row, so the row still loads. A new save and a
-// deployment file are never stripped, so both refuse the key by name. The
-// drop is not reported as a legacy shape, because that report makes startup
-// rewrite the row. Only a person's save rewrites it. The log line holds the
-// fixed setting name and no stored value.
-func stripStoredPlanApprovalSetting(data []byte) ([]byte, error) {
+// DropRetiredPlanApprovalSetting returns a stored workspace row without the
+// retired setting in its tier rows, so the row still loads and a person can
+// still save the workspace. A new save and a deployment file never pass
+// through here, so both refuse the key by name. The drop is not reported as a
+// legacy shape, because that report makes startup rewrite the row. The log
+// line holds the fixed setting name and no stored value.
+//
+// Any other row comes back as the same bytes, one that is not valid YAML
+// included. The caller's own decode then answers it as before.
+func DropRetiredPlanApprovalSetting(data []byte) []byte {
 	var root yaml.Node
 	if err := unmarshalYAML(data, &root); err != nil {
-		return nil, err
+		return data
 	}
 	document := &root
 	if root.Kind == yaml.DocumentNode && len(root.Content) == 1 {
@@ -1541,10 +1541,14 @@ func stripStoredPlanApprovalSetting(data []byte) ([]byte, error) {
 		removed = removeDirectMappingKey(mappingValue(tiers, string(tier)), retiredPlanApprovalSetting) || removed
 	}
 	if !removed {
-		return data, nil
+		return data
+	}
+	stripped, err := yaml.Marshal(&root)
+	if err != nil {
+		return data
 	}
 	logStoredNamesOnce("config: stored workspace configuration: ignoring retired setting: %s", "risk_policy.tiers.<tier>."+retiredPlanApprovalSetting)
-	return yaml.Marshal(&root)
+	return stripped
 }
 
 // stripLegacyBudgetFields lets an existing v1.5 Postgres workspace document

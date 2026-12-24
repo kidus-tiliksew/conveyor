@@ -413,3 +413,27 @@ func TestStoredPersonGatePolicy(t *testing.T) {
 		}
 	}
 }
+
+// The removal that a workspace save shares with the read returns every row
+// without the retired setting as the same bytes, so the save's own decode
+// answers it as before.
+func TestDropRetiredPlanApprovalSettingKeepsOtherRows(t *testing.T) {
+	current := fmt.Sprintf(currentWorkspaceRow, "", "")
+	for name, row := range map[string]string{
+		"current row":      "# kept   exactly\n" + current,
+		"legacy row":       legacyExecutorWorkspaceRow,
+		"no risk policy":   "workspace: demo\n",
+		"empty row":        "",
+		"not valid YAML":   "workspace: [demo\n",
+		"not a mapping":    "- demo\n",
+		"another position": "auto_approve_plan: true\nrisk_policy: {mode: enforce, auto_approve_plan: true}\n",
+	} {
+		if got := DropRetiredPlanApprovalSetting([]byte(row)); string(got) != row {
+			t.Errorf("%s changed:\n%s\nwant\n%s", name, got, row)
+		}
+	}
+	retired := fmt.Sprintf(currentWorkspaceRow, ", auto_approve_plan: true", "")
+	if got := DropRetiredPlanApprovalSetting([]byte(retired)); bytes.Contains(got, []byte("auto_approve_plan")) || !bytes.Contains(got, []byte("human_approvals")) {
+		t.Errorf("retired setting stayed:\n%s", got)
+	}
+}

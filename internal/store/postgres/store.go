@@ -460,7 +460,7 @@ func (s *Store) UpdateWorkspaceConfig(ctx context.Context, expectedVersion int64
 			return notFound(err, "workspace %s", workspace(ctx))
 		}
 		var previous config.WorkspaceDocument
-		if err := yaml.Unmarshal([]byte(before.ConfigYaml), &previous); err != nil {
+		if err := yaml.Unmarshal(config.DropRetiredPlanApprovalSetting([]byte(before.ConfigYaml)), &previous); err != nil {
 			return fmt.Errorf("decode previous workspace config: %w", err)
 		}
 		stamped, data, err := store.StampPolicyDocument(previous.IssuePublication, next)

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"reflect"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -336,7 +337,8 @@ func runLegacyWorkspaceRowLoads(t *testing.T, x Fixture) {
 
 // runRetiredPlanSettingRow holds every backend to the stored-row contract for
 // the retired plan approval setting: startup reads a row that holds it and is
-// otherwise current, and changes neither its bytes nor its version.
+// otherwise current, and changes neither its bytes nor its version. A
+// person's save writes the row without the setting.
 func runRetiredPlanSettingRow(t *testing.T, x Fixture, original string) {
 	st, ctx := x.Backend, x.Context
 	var document map[string]any
@@ -374,10 +376,40 @@ func runRetiredPlanSettingRow(t *testing.T, x Fixture, original string) {
 	if raw := x.WorkspaceConfigYAML(t, ctx); seeded || raw != stored || !reflect.DeepEqual(before, after) {
 		t.Fatalf("startup changed the stored row: seeded=%t\n%s\nwant\n%s\nbefore %+v\nafter  %+v", seeded, raw, stored, before, after)
 	}
-	// Startup parses the row: a broken one in its place is an error.
+	// Startup and a save parse the row: a broken one in its place is an error.
+	next, err := st.RuntimeConfig(ctx, x.Config)
+	requireOK(t, err)
 	x.SeedWorkspaceConfigYAML(t, ctx, row(", unknown_member: true"))
 	if _, err := st.BootstrapWorkspaceConfig(ctx, x.Config); err == nil {
 		t.Fatal("startup accepted a row with an unknown member")
+	}
+	if _, err := st.UpdateWorkspaceConfig(ctx, after.Version, next); err == nil {
+		t.Fatal("a save accepted a previous row with an unknown member")
+	}
+
+	// A save over the row with the setting writes the bytes and reports the
+	// sections that a save over the same row without it does.
+	save := func(over string, version int64) (config.UpdateReceipt, string) {
+		t.Helper()
+		x.SeedWorkspaceConfigYAML(t, ctx, over)
+		changed := *next
+		changed.MaxBounces = before.Document.MaxBounces + 1
+		receipt, err := st.UpdateWorkspaceConfig(ctx, version, &changed)
+		if err != nil {
+			t.Fatalf("save over\n%s\nerr=%v", over, err)
+		}
+		if receipt.Version != version+1 {
+			t.Fatalf("save moved version %d to %d, want one more", version, receipt.Version)
+		}
+		return receipt, x.WorkspaceConfigYAML(t, ctx)
+	}
+	plain, plainRow := save(row(""), after.Version)
+	saved, savedRow := save(stored, plain.Version)
+	if savedRow != plainRow || !slices.Equal(saved.Sections, plain.Sections) || len(saved.Sections) == 0 {
+		t.Fatalf("save over the retired setting: sections=%v, want %v; row\n%s\nwant\n%s", saved.Sections, plain.Sections, savedRow, plainRow)
+	}
+	if strings.Contains(savedRow, "auto_approve_plan") || !strings.Contains(savedRow, "risk_policy") {
+		t.Fatalf("saved row:\n%s", savedRow)
 	}
 }
 
