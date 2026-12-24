@@ -57,6 +57,12 @@ def main():
     provider = http.server.ThreadingHTTPServer(("127.0.0.1", 0), TitleFixture)
     threading.Thread(target=provider.serve_forever, daemon=True).start()
     environment["CONVEYOR_LLM_BASE_URL"] = "http://127.0.0.1:" + str(provider.server_port)
+    # Both host commands print a sign-in link under the daemon's address, so the
+    # port is chosen before the first of them runs.
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    address = "http://127.0.0.1:" + str(port)
     started = time.monotonic()
     timings = {}
     responses = []
@@ -64,17 +70,14 @@ def main():
     daemon = None
     try:
         before = time.monotonic()
-        init = subprocess.run([str(binaries / "conveyor"), "init", "--config", str(config)],
+        init = subprocess.run([str(binaries / "conveyor"), "init", "--config", str(config),
+                               "--public-url", address],
                               input="Admission fixture\nOperator\nowner@example.test\nbootstrap\nBootstrap\nbootstrap\nhttps://example.test/bootstrap\nmain\n",
                               env=environment, text=True, capture_output=True, timeout=60)
         if init.returncode:
             raise RuntimeError("conveyor init failed: " + init.stderr.replace(database_url, "[DATABASE URL]"))
         timings["init_seconds"] = round(time.monotonic() - before, 3)
         # The sign-in link printed by init is deliberately not recorded.
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1", 0))
-            port = sock.getsockname()[1]
-        address = "http://127.0.0.1:" + str(port)
         before = time.monotonic()
         with (output / "daemon.log").open("w") as log:
             daemon = subprocess.Popen([str(binaries / "conveyord"), "-config", str(config),
@@ -141,9 +144,10 @@ def main():
             if task_activity.get("task", {}).get("id") != task_id or not any(
                     event.get("kind") == "task.created" for event in task_activity.get("events", [])):
                 raise RuntimeError("task activity omitted the creation event")
-            issued = subprocess.run([str(binaries / "conveyor"), "user", "issue-link", "owner@example.test"],
+            issued = subprocess.run([str(binaries / "conveyor"), "user", "issue-link", "owner@example.test",
+                                     "--public-url", address],
                                     env=environment, text=True, capture_output=True, timeout=30)
-            if issued.returncode or "sign" not in issued.stdout.lower():
+            if issued.returncode or address + "/sign-in#token=" not in issued.stdout:
                 raise RuntimeError("conveyor user issue-link failed")
             timings["total_seconds"] = round(time.monotonic() - started, 3)
             result = {"task_id": task_id, "workspace": "admission", "timings": timings, "requests": responses,

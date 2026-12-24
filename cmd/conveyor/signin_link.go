@@ -2,25 +2,80 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
 	"strings"
+	"unicode"
 
+	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
+	"github.com/spf13/cobra"
 )
 
-const hostLocalSignInLinkActorID = "conveyor-cli"
+const (
+	hostLocalSignInLinkActorID = "conveyor-cli"
+	publicURLFlag              = "public-url"
+	// publicAddressRefusal never repeats the refused value, which can hold a
+	// password.
+	publicAddressRefusal = "Set --public-url or CONVEYOR_PUBLIC_URL to an absolute HTTP or HTTPS address with a host and no credentials, query or fragment."
+)
 
 type signInLinkIssuer interface {
 	IssueSignInLink(context.Context, string) (core.IssuedSignInLink, error)
 	RecordInvitationDelivery(context.Context, string, string) error
 }
 
-// issueAndPrintSignInLink is the host-local recovery and bootstrap delivery
-// boundary required by req-invitations-and-sign-in REQ-3/AC-3.1, AC-3.2.
-func issueAndPrintSignInLink(ctx context.Context, output io.Writer, issuer signInLinkIssuer, email, publicURL string) error {
+func addPublicURLFlag(command *cobra.Command, value *string) {
+	command.Flags().StringVar(value, publicURLFlag, "", "public address of the dashboard for the sign-in link; defaults to $"+config.PublicURLEnv)
+}
+
+// givenPublicURL returns the flag's value, or nil when the person did not give
+// the flag. An empty value counts as given, so an unset variable in the caller's
+// command is refused instead of replaced by the environment's address.
+func givenPublicURL(command *cobra.Command, value *string) *string {
+	if !command.Flags().Changed(publicURLFlag) {
+		return nil
+	}
+	return value
+}
+
+// hostSignInBase returns the address that a host command puts in front of a
+// sign-in link: the given one, or CONVEYOR_PUBLIC_URL when none was given. It
+// falls back to nothing else and changes only surrounding whitespace and
+// trailing slashes, because the link signs its reader in at whatever site the
+// address names.
+func hostSignInBase(given *string) (string, error) {
+	base := config.InvitationDeliveryFromEnvironment().PublicURL
+	if given != nil {
+		base = strings.TrimRight(strings.TrimSpace(*given), "/")
+	}
+	if !validPublicAddress(base) {
+		return "", errors.New(publicAddressRefusal)
+	}
+	return base, nil
+}
+
+// validPublicAddress reports whether a path can follow the address. The parser
+// drops an empty query or fragment, so their marks are looked for in the text: a
+// path after a bare ? would land in the query.
+func validPublicAddress(address string) bool {
+	if strings.ContainsAny(address, "?#") || strings.ContainsFunc(address, func(r rune) bool {
+		return unicode.IsSpace(r) || !unicode.IsPrint(r)
+	}) {
+		return false
+	}
+	parsed, err := url.Parse(address)
+	return err == nil && (parsed.Scheme == "http" || parsed.Scheme == "https") &&
+		parsed.Opaque == "" && parsed.User == nil && parsed.Hostname() != ""
+}
+
+// issueAndPrintSignInLink issues one sign-in link on the server host, records
+// that it was handed over by hand, and only then prints it. base comes from
+// hostSignInBase, and the output holds the value in the link alone.
+func issueAndPrintSignInLink(ctx context.Context, output io.Writer, issuer signInLinkIssuer, email, base string) error {
 	ctx = store.WithActor(ctx, store.SystemActor(hostLocalSignInLinkActorID))
 	issued, err := issuer.IssueSignInLink(ctx, email)
 	if err != nil {
@@ -29,12 +84,6 @@ func issueAndPrintSignInLink(ctx context.Context, output io.Writer, issuer signI
 	if err = issuer.RecordInvitationDelivery(ctx, issued.Email, "fallback"); err != nil {
 		return fmt.Errorf("record manual sign-in-link delivery: %w", err)
 	}
-
-	base := strings.TrimRight(strings.TrimSpace(publicURL), "/")
-	if base != "" {
-		_, err = fmt.Fprintf(output, "Sign-in link for %s:\n%s/sign-in#token=%s\n", issued.Email, base, url.QueryEscape(issued.Value))
-		return err
-	}
-	_, err = fmt.Fprintf(output, "Sign-in token for %s (CONVEYOR_PUBLIC_URL is not configured; deliver this token securely and enter it on the deployment sign-in page):\n%s\n", issued.Email, issued.Value)
+	_, err = fmt.Fprintf(output, "Sign-in link for %s:\n%s/sign-in#token=%s\n", issued.Email, base, url.QueryEscape(issued.Value))
 	return err
 }

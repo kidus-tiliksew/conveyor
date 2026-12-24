@@ -11,10 +11,10 @@ explicitly when a host also runs agent sessions.
 ## Deployment config (server)
 
 Read by `conveyord` (and written by `conveyor init`). It holds pipeline
-policy and the settings of the stages that run inside `conveyord` (triage,
-title generation, and planning). It holds no agent harness, model, or effort
-for any stage (DEC-132). The person who starts an agent session chooses its
-harness and model.
+policy and, when you state them, the settings of the stages that run inside
+`conveyord` (triage, title generation, and planning). It holds no agent
+harness, model, or effort for any stage (DEC-132). The person who starts an
+agent session chooses its harness and model.
 The annotated [conveyor.example.yaml](../conveyor.example.yaml) documents
 every field inline; the shape:
 
@@ -30,7 +30,7 @@ database:
   # max_conns: 32                # PostgreSQL pool size; see Database selection
   # singlestore_compress: true   # SingleStore wire compression; see Database selection
 
-execution_settings:
+execution_settings:              # optional; conveyor init writes none
   control_plane:                 # in-process stages; the server configuring itself
     triage: {model: gpt-5.6-luna, effort: high, timeout: 20m}
     planning: {model: gpt-5.6-luna, effort: high, timeout: 20m}
@@ -69,6 +69,18 @@ monitor:
 `planning_models` optionally lists the planning models the dashboard may
 select. The `workspace:` and `repos:` entries are optional; leave them out to
 create the workspace from the dashboard's first-run prompt instead.
+
+`execution_settings` is optional, and a file that `conveyor init` writes has
+none. The server then uses these values:
+
+- A file that names no triage model runs triage with `gpt-5.6-luna`. Where the
+  file states no triage effort or timeout either, the effort is `high` and the
+  timeout is 20 minutes.
+- A file that names a triage model but no effort or timeout sends no effort and
+  uses a two-hour timeout.
+- Planning takes each value it does not state from triage.
+- The stage timeouts are 30 minutes for spec, 4 hours for implementation, and
+  1 hour each for review and verification.
 
 Every workspace uses these control-plane settings, including a workspace whose
 stored configuration is policy only: `conveyord` composes `triage`,
@@ -315,7 +327,7 @@ Server (read by `conveyord`):
 | `CONVEYOR_API_TOKEN` | Bound as the first operator's token at bootstrap. Required. |
 | `CONVEYOR_LLM_API_KEY` | Key for the in-process triage and planning stages. Required. |
 | `CONVEYOR_LLM_BASE_URL` | OpenAI-compatible endpoint override. |
-| `CONVEYOR_PUBLIC_URL` | External dashboard URL; used for sign-in links and origin checks. |
+| `CONVEYOR_PUBLIC_URL` | External dashboard URL; used for sign-in links and origin checks. `conveyor init` and `conveyor user issue-link` read it too, and [refuse to run](cli.md#public-address) without it unless `--public-url` gives the address. |
 | `CONVEYOR_LISTEN_ADDR` | Daemon listen address as `host:port`; used when `-addr` is not explicitly set. |
 | `PORT` | Daemon listen port; resolves to `0.0.0.0:<PORT>` when neither `-addr` nor `CONVEYOR_LISTEN_ADDR` is set. |
 | `CONVEYOR_SHUTDOWN_TIMEOUT` | Total daemon shutdown budget (default `25s`); used when `-shutdown-timeout` is not explicitly set. Must be positive. |
