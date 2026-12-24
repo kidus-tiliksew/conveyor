@@ -106,6 +106,18 @@ func feedbackNotificationLogf(router *notifications.Router) func(string, ...any)
 	return log.Printf
 }
 
+// acceptFeedbackNotification reads the run of the workspace that a notification
+// belongs to. An archived workspace starts none. The router asks again before
+// it routes, so an archive after this read still ends the notification. The
+// read is outside the job, because the job's deadline is for its own reads.
+func (s *Server) acceptFeedbackNotification(workspaceID string) (store.WorkspaceRun, bool) {
+	archives, _ := s.workspaceArchives()
+	ctx, cancel := context.WithTimeout(context.Background(), feedbackOpenTimeout)
+	defer cancel()
+	run, err := acceptWorkspaceRun(ctx, archives, workspaceID)
+	return run, err == nil
+}
+
 // dispatchFeedbackReportNotifications hands a committed report request's
 // created report IDs to the server's bounded notification runner. It checks
 // Enabled and the created-ID guard before taking a slot, clones the IDs, and
@@ -118,7 +130,10 @@ func (s *Server) dispatchFeedbackReportNotifications(reader notifications.Feedba
 	}
 	reportIDs := slices.Clone(created)
 	joinedIDs := strings.Join(reportIDs, ",")
-	archives, _ := s.workspaceArchives()
+	run, accepted := s.acceptFeedbackNotification(workspaceID)
+	if !accepted {
+		return false
+	}
 	logf := feedbackNotificationLogf(router)
 	return s.feedbackNotifier().start(
 		logf,
@@ -127,14 +142,8 @@ func (s *Server) dispatchFeedbackReportNotifications(reader notifications.Feedba
 		"Conveyor stopped feedback report notifications after an internal fault. workspace=%s environment_id=%s report_id=%s",
 		[]any{workspaceID, environmentID, joinedIDs},
 		func(ctx context.Context) {
-			// The router asks again before it routes, in the run that this read
-			// finds, so nothing goes out after an archive that commits here.
-			scoped := store.WithWorkspace(store.WithActor(ctx, store.SystemActor("notifications")), workspaceID)
-			run, err := acceptWorkspaceRun(scoped, archives, workspaceID)
-			if err != nil {
-				return
-			}
-			router.NotifyFeedbackReports(store.WithWorkspaceRun(scoped, run), reader, workspaceID, environmentID, reportIDs)
+			scoped := store.WithWorkspaceRun(store.WithWorkspace(store.WithActor(ctx, store.SystemActor("notifications")), workspaceID), run)
+			router.NotifyFeedbackReports(scoped, reader, workspaceID, environmentID, reportIDs)
 		},
 	)
 }
@@ -151,7 +160,10 @@ func (s *Server) dispatchReplyMessageNotification(crates notifications.CrateName
 	}
 	logf := feedbackNotificationLogf(router)
 	reportID := report.ID
-	archives, _ := s.workspaceArchives()
+	run, accepted := s.acceptFeedbackNotification(workspaceID)
+	if !accepted {
+		return false
+	}
 	return s.feedbackNotifier().start(
 		logf,
 		"Conveyor skipped reply message notifications because all notification slots are busy. workspace=%s crate_id=%s report_id=%s",
@@ -159,14 +171,8 @@ func (s *Server) dispatchReplyMessageNotification(crates notifications.CrateName
 		"Conveyor stopped reply message notifications after an internal fault. workspace=%s crate_id=%s report_id=%s",
 		[]any{workspaceID, crateID, reportID},
 		func(ctx context.Context) {
-			// The router asks again before it routes, in the run that this read
-			// finds, so nothing goes out after an archive that commits here.
-			scoped := store.WithWorkspace(store.WithActor(ctx, store.SystemActor("notifications")), workspaceID)
-			run, err := acceptWorkspaceRun(scoped, archives, workspaceID)
-			if err != nil {
-				return
-			}
-			router.NotifyReplyMessage(store.WithWorkspaceRun(scoped, run), crates, workspaceID, report, crateID)
+			scoped := store.WithWorkspaceRun(store.WithWorkspace(store.WithActor(ctx, store.SystemActor("notifications")), workspaceID), run)
+			router.NotifyReplyMessage(scoped, crates, workspaceID, report, crateID)
 		},
 	)
 }

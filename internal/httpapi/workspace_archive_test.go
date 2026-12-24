@@ -1438,42 +1438,48 @@ func TestArchiveDetachedWork(t *testing.T) {
 		} {
 			state := newArchiveAtCheck(h.st)
 			h.server.Workspaces = state
-			run := func(want int32, phase string, during func()) {
+			run := func(phase string, want bool) {
 				t.Helper()
-				if !start() {
-					t.Fatalf("%s %s: the job did not start", name, phase)
-				}
-				if during != nil {
-					during()
+				if started := start(); started != want {
+					t.Fatalf("%s %s: a notification job started=%t, want %t", name, phase, started, want)
 				}
 				h.server.feedbackNotifier().wait()
-				if got := reader.reads.Swap(0); got != want {
-					t.Fatalf("%s %s: %d reads for a notification, want %d", name, phase, got, want)
+				if got := reader.reads.Swap(0); got != 0 != want {
+					t.Fatalf("%s %s: %d reads for a notification, want any=%t", name, phase, got, want)
 				}
 			}
-			run(1, "while live", nil)
-			state.at(1)
-			run(0, "queued before the archive", func() { state.overtake(t, func() { state.set(true) }) })
+			run("while live", true)
+			state.set(true)
+			run("during the archive", false)
 			state.set(false)
-			run(1, "after the restore", nil)
+			run("after the restore", true)
 		}
 		// The router checks again before it routes, in the run that accepted
 		// the notification.
-		state := newArchiveAtCheck(h.st)
-		h.server.Workspaces = state
-		routed := make(chan bool, 1)
-		notifier.Open = func(ctx context.Context, id string) (bool, error) {
-			state.cycle()
-			open, err := store.WorkspaceOpen(ctx, state, id)
-			routed <- open
-			return open, err
-		}
-		if !h.server.dispatchReplyMessageNotification(reader, "alpha", reply, "crate") {
-			t.Fatal("the job did not start")
-		}
-		h.server.feedbackNotifier().wait()
-		if len(routed) != 1 || <-routed {
-			t.Fatal("a notification from before the archive is routed after the restore, or the router did not check")
+		for name, change := range map[string]func(*archiveAtCheck){
+			"live":                func(*archiveAtCheck) {},
+			"archive":             func(state *archiveAtCheck) { state.set(true) },
+			"archive and restore": (*archiveAtCheck).cycle,
+		} {
+			state := newArchiveAtCheck(h.st)
+			h.server.Workspaces = state
+			routed := make(chan bool, 1)
+			notifier.Open = func(ctx context.Context, id string) (bool, error) {
+				change(state)
+				open, err := store.WorkspaceOpen(ctx, state, id)
+				routed <- open
+				return open, err
+			}
+			if !h.server.dispatchReplyMessageNotification(reader, "alpha", reply, "crate") {
+				t.Fatal("the job did not start")
+			}
+			h.server.feedbackNotifier().wait()
+			if len(routed) != 1 {
+				t.Fatalf("%s: the router checked %d times, want once", name, len(routed))
+			}
+			if got := <-routed; got != (name == "live") {
+				t.Fatalf("%s after the acceptance: the notification is routed=%t", name, got)
+			}
 		}
 	})
 	t.Run("briefing", func(t *testing.T) {
