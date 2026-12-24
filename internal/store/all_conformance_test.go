@@ -157,6 +157,16 @@ func TestMemoryConformance(t *testing.T) {
 				return store.CredentialLastUsedForTest(t, st, credentialID)
 			}, OAuthDeploymentEvents: func(t *testing.T, _ context.Context) []core.Event {
 				return store.OAuthDeploymentEventsForTest(t, st)
+			}, DeploymentEvents: func(t *testing.T, _ context.Context, kindPrefix string) []core.Event {
+				return store.DeploymentEventsForTest(t, st, kindPrefix)
+			}, ReactivateUser: func(t *testing.T, _ context.Context, userID string) {
+				store.ReactivateUserForTest(t, st, userID)
+			}, RevocationSnapshot: func(t *testing.T, _ context.Context, email string) []storetest.RevocationRow {
+				var rows []storetest.RevocationRow
+				for _, row := range store.RevocationRowsForTest(t, st, email) {
+					rows = append(rows, storetest.RevocationRow(row))
+				}
+				return rows
 			}, AgeOAuthRecord: func(t *testing.T, _ context.Context, table storetest.OAuthTable, id string, by time.Duration) {
 				store.AgeOAuthRecordForTest(t, st, string(table), id, by)
 			}, OAuthStoredRows: func(t *testing.T, ctx context.Context) []storetest.OAuthStoredRow {
