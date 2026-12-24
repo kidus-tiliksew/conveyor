@@ -14,6 +14,7 @@ import { createPortal } from 'react-dom'
 import { insertMention, type MentionOption, mentionAtCaret, mentionOptions } from '../../lib/forum'
 import type { ForumAgent, ForumMember } from '../../lib/types'
 import { cn } from '../../lib/utils'
+import { usePickerMovement } from '../ui/use-picker-movement'
 
 // The `@` mention picker (req-forum AC-6.3; component-forum invariant 10). It
 // lists active members and registered agent handles that match the typed
@@ -176,6 +177,7 @@ export function MentionTextarea({
   const [active, setActive] = useState(0)
   const [placement, setPlacement] = useState<PanelPlacement | undefined>(undefined)
   const pendingCaret = useRef<number | undefined>(undefined)
+  const isMovement = usePickerMovement()
 
   const token = focused && !props.readOnly && !props.disabled ? mentionAtCaret(value, caret) : undefined
   const options = token && token.start !== dismissedAt ? mentionOptions(token.query, members, agents) : []
@@ -368,7 +370,9 @@ export function MentionTextarea({
                   onKeyDown={(event) => {
                     if (event.key === 'Enter') choose(option)
                   }}
-                  onMouseEnter={() => setActive(index)}
+                  onPointerMove={(event) => {
+                    if (isMovement(event)) setActive(index)
+                  }}
                   className={cn(
                     'flex min-w-0 cursor-pointer items-start gap-2 rounded px-2 py-1 text-sm',
                     index === activeIndex ? 'bg-raised' : '',
