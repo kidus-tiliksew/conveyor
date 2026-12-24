@@ -19,6 +19,11 @@ type LineageEventProjection struct {
 
 func projectLineageEvent(workspace string, event core.Event) LineageEventProjection {
 	var result LineageEventProjection
+	// A history correction describes a fault in an earlier event and names no
+	// relation, so a replay with corrections equals the replay without them.
+	if event.Kind == TaskHistoryCorrected {
+		return result
+	}
 	link := func(srcType core.LineageNodeType, srcID string, dstType core.LineageNodeType, dstID, kind string) core.LineageLink {
 		return core.LineageLink{Workspace: workspace, SrcType: srcType, SrcID: srcID,
 			DstType: dstType, DstID: dstID, Kind: kind,

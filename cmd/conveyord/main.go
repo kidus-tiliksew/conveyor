@@ -309,12 +309,7 @@ func main() {
 		// (component-runtime, Start-up checks and background loops).
 		startupWorkspaceIDs = workspaceIDs
 		startupChecks.RunDrift(ctx, startupWorkspaceIDs)
-		for _, workspaceID := range workspaceIDs {
-			repairCtx := store.WithWorkspace(store.WithActor(ctx, store.SystemActor("startup-check")), workspaceID)
-			if repairErr := st.CloseArchivedSystemDesignDrift(repairCtx); repairErr != nil {
-				log.Printf("close archived system design drift workspace=%s: %v", workspaceID, repairErr)
-			}
-		}
+		repairWorkspaceHistories(ctx, st, workspaceIDs, historyCorrectionTimeout, log.Printf)
 
 		// The peer check's first statement runs before the runtime's first
 		// catch-up and before the server serves, so every first read follows
@@ -700,5 +695,38 @@ func newNotificationService(st store.Backend, mailEnabled bool, publicURL string
 		}),
 		Now:  now,
 		Logf: log.Printf,
+	}
+}
+
+// historyCorrectionTimeout bounds the history check of one workspace. The
+// check waits for locks before the daemon serves, so a lock that never clears
+// must end as a logged failure instead of a daemon that never starts.
+const historyCorrectionTimeout = 60 * time.Second
+
+type workspaceHistoryRepairer interface {
+	CloseArchivedSystemDesignDrift(context.Context) error
+	RecordLifecycleHistoryCorrections(context.Context) (int, error)
+}
+
+// repairWorkspaceHistories runs the start-up repairs of each workspace. A
+// failure is logged and the next repair or workspace still runs, because the
+// next start tries again and a damaged history must not stop the daemon.
+func repairWorkspaceHistories(ctx context.Context, st workspaceHistoryRepairer, workspaceIDs []string, timeout time.Duration, logf func(string, ...any)) {
+	for _, workspaceID := range workspaceIDs {
+		repairCtx := store.WithWorkspace(store.WithActor(ctx, store.SystemActor("startup-check")), workspaceID)
+		if err := st.CloseArchivedSystemDesignDrift(repairCtx); err != nil {
+			logf("close archived system design drift workspace=%s: %v", workspaceID, err)
+		}
+		correctionCtx, cancel := context.WithTimeout(repairCtx, timeout)
+		written, err := st.RecordLifecycleHistoryCorrections(correctionCtx)
+		cancel()
+		if err != nil {
+			// A store error can name the task of a damaged event, and that ID
+			// can hold any text.
+			message, _ := redact.New(nil).Redact(err.Error())
+			logf("record task history corrections workspace=%s: %s", workspaceID, message)
+		} else if written > 0 {
+			logf("recorded %d task history correction(s) workspace=%s", written, workspaceID)
+		}
 	}
 }

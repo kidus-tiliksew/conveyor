@@ -55,6 +55,11 @@ func NoteCommittedTaskEvent(ctx context.Context, event core.Event) {
 	if event.TaskID == "" || event.ID == 0 {
 		return
 	}
+	// A history correction is a technical record of an old fault, never news
+	// for a person or a connected agent.
+	if event.Kind == TaskHistoryCorrected {
+		return
+	}
 	committed := CommittedTaskEvent{
 		TaskID: event.TaskID, ID: event.ID, Kind: event.Kind, JobID: event.JobID, ActorID: event.ActorID, Role: event.ActorRole,
 	}

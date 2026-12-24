@@ -402,6 +402,9 @@ func TestPostgresConformanceIntegration(t *testing.T) {
 				}); err != nil {
 					t.Fatal(err)
 				}
+			}, SeedLifecycleCorrectionEdge: func(t *testing.T, ctx context.Context, event core.Event) core.Event {
+				event.ID = 1
+				return postgresSeedEvents(t, st, ctx, 0, []core.Event{event})[0]
 			}, SeedStoredStaleWorkOrder: func(t *testing.T, ctx context.Context, orderID string, exhausted bool, scheduledAt time.Time) {
 				// A row the retired queue clock left; no command writes stale
 				// any more (component-work-orders invariant 5).
