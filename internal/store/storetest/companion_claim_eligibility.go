@@ -1301,17 +1301,17 @@ func runBoundRenewalAcknowledgement(t *testing.T, f companionFixture, options Bo
 			if options.HydratesAssignee && (reply.Assignee == nil || reply.Assignee.UserID != owner) {
 				t.Fatalf("acknowledgement assignee = %v, want %s", reply.Assignee, owner)
 			}
-			// Both snapshots are compared whole, so a partial hydration (a
-			// design without its body or version) fails as a missing one does.
-			for name, pair := range map[string][2]any{
-				"requirements": {reply.ServedRequirementSnapshot, order.ServedRequirementSnapshot},
-				"governance":   {reply.GovernanceSnapshot, order.GovernanceSnapshot},
-			} {
-				got, gotErr := json.Marshal(pair[0])
-				want, wantErr := json.Marshal(pair[1])
-				if gotErr != nil || wantErr != nil || string(got) != string(want) {
-					t.Fatalf("acknowledgement %s snapshot = %s, want %s (errors %v, %v)", name, got, want, gotErr, wantErr)
-				}
+			// The reply carries neither snapshot, whole or in part, and names
+			// the pin by its digest. The stored order keeps both unchanged.
+			if reply.ServedRequirementSnapshot != nil || reply.GovernanceSnapshot != nil || reply.GovernanceSnapshotDigest != order.GovernanceSnapshotDigest {
+				t.Fatalf("acknowledgement carries snapshots or another digest: %d bytes, digest %q, want none and %q", encodedSnapshotBytes([]core.WorkOrder{reply}), reply.GovernanceSnapshotDigest, order.GovernanceSnapshotDigest)
+			}
+			stored, err := f.Backend.GetWorkOrder(base, order.ID)
+			requireOK(t, err)
+			requireSameJSON(t, "stored requirements after the acknowledgement", stored.ServedRequirementSnapshot, order.ServedRequirementSnapshot)
+			requireSameJSON(t, "stored governance after the acknowledgement", stored.GovernanceSnapshot, order.GovernanceSnapshot)
+			if stored.GovernanceSnapshot == nil || !stored.LeaseExpiresAt.Equal(order.LeaseExpiresAt) {
+				t.Fatalf("the acknowledgement changed the stored order: pin=%t lease %s, want %s", stored.GovernanceSnapshot != nil, stored.LeaseExpiresAt, order.LeaseExpiresAt)
 			}
 		})
 	}
@@ -1599,6 +1599,41 @@ func runCompanionAssignment(t *testing.T, f companionFixture) {
 			if !c.event && (task.State != beforeTask.State || !task.Assignee.SameIdentity(beforeTask.Assignee)) {
 				t.Fatalf("%s: a refused or unchanged assignment changed the task", c.name)
 			}
+		}
+	})
+
+	t.Run("RenewalAfterReassignment", func(t *testing.T) {
+		// The holder renews while the task is its own. Once the task moves to a
+		// person or to another connection, the renewal is refused and changes
+		// neither the order nor the events.
+		for _, c := range []struct{ name, userID, companionID string }{
+			{"to a member", memberA, ""},
+			{"to another connection", "", connectionD.ID},
+		} {
+			order := newAggregateOrder(t, f.Fixture, core.StageImplement)
+			assign(t, order.TaskID, "", connectionC.ID)
+			claimed, err := ClaimWorkOrder(ctx, st, order.ID, connectionClaim(connectionC))
+			requireOK(t, err)
+			renewed, err := RenewWorkerClaim(ctx, st, order.ID, "worker", claimed.SessionID, 2*time.Minute)
+			requireOK(t, err)
+			if !renewed.LeaseExpiresAt.After(claimed.LeaseExpiresAt) {
+				t.Fatalf("%s: the holder's renewal left lease %s", c.name, renewed.LeaseExpiresAt)
+			}
+			assign(t, order.TaskID, c.userID, c.companionID)
+			before, err := st.GetWorkOrder(ctx, order.ID)
+			requireOK(t, err)
+			eventsBefore, err := st.ListEvents(ctx, order.TaskID)
+			requireOK(t, err)
+			_, err = RenewWorkerClaim(ctx, st, order.ID, "worker", claimed.SessionID, 3*time.Minute)
+			if !errors.Is(err, store.ErrCompanionClaimRefused) || !strings.Contains(err.Error(), "is assigned to "+c.userID+c.companionID) {
+				t.Fatalf("%s: renewal = %v, want the assignment refusal", c.name, err)
+			}
+			after, err := st.GetWorkOrder(ctx, order.ID)
+			requireOK(t, err)
+			eventsAfter, err := st.ListEvents(ctx, order.TaskID)
+			requireOK(t, err)
+			requireSameJSON(t, c.name+" order after the refused renewal", after, before)
+			requireSameJSON(t, c.name+" events after the refused renewal", eventsAfter, eventsBefore)
 		}
 	})
 

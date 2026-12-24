@@ -29,23 +29,17 @@ func (s *Store) RecordContextObservation(ctx context.Context, lease taskops.Task
 		if err = lockWorkOrderTaskTx(ctx, tx, workspace(ctx), taskID); err != nil {
 			return err
 		}
-		order, err := scanWorkOrder(tx.QueryRow(ctx, "SELECT "+workOrderColumns+" FROM work_orders WHERE workspace_id=$1 AND id=$2 FOR UPDATE", workspace(ctx), id))
+		// The checks compare the claim's identity and clocks, and the replay
+		// check reads this attempt's earlier observations of the same kind, so
+		// the transaction selects nothing else.
+		order, err := lockClaimRowTx(ctx, tx, id)
 		if err != nil {
 			return err
 		}
-		var task core.Task
-		task.ID = taskID
-		task.Workspace = workspace(ctx)
-		if err = tx.QueryRow(ctx, "SELECT repo_name,branch FROM tasks WHERE workspace_id=$1 AND id=$2", workspace(ctx), taskID).Scan(&task.Repo, &task.Branch); err != nil {
-			return err
-		}
-		rows, err := q.ListEvents(ctx, db.ListEventsParams{TaskID: nullableText(taskID), WorkspaceID: workspace(ctx)})
+		task := core.Task{ID: taskID, Workspace: workspace(ctx)}
+		events, err := attemptObservationsTx(ctx, tx, taskID, observation)
 		if err != nil {
 			return err
-		}
-		events := make([]core.Event, len(rows))
-		for i := range rows {
-			events[i] = eventFromDB(rows[i])
 		}
 		var event *core.Event
 		result, event, err = store.EvaluateContextObservation(ctx, task, order, events, observation, time.Now().UTC())

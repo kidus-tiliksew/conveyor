@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -2544,6 +2546,161 @@ func TestInProcessReviewUsesTaskScopedGovernanceForPromptAndValidation(t *testin
 	}
 	if err = d.applyReview(ctx, cfg, task, job, review, "in-process", job.ID, "", job.ModelTier, nil, nil, false, nil); err != nil {
 		t.Fatalf("task-scoped live governance validation failed: %v", err)
+	}
+}
+
+// citedStageFixture is an in-process review of a task whose body, plan,
+// attached design, and diff-covering design each cite one decision. The fifth
+// decision is superseded, and only a repository design cites the sixth.
+func citedStageFixture(t *testing.T, id string) (context.Context, store.Store, *Dispatcher, *config.Config, core.Task) {
+	t.Helper()
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "test")
+	st := store.NewMemory()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	for index := 1; index <= 7; index++ {
+		supersedes := ""
+		if index == 7 {
+			supersedes = "DEC-5"
+		}
+		decision, err := st.ProposeDecision(ctx, core.Decision{Statement: fmt.Sprintf("Rule number %d.", index), Context: "Fixture.", AlternativesRejected: "None.", Origin: core.DecisionOriginOperator, Supersedes: supersedes})
+		must(err)
+		_, err = st.ConfirmDecision(ctx, decision.ID)
+		must(err)
+	}
+	design := func(name, path, cites string) string {
+		document, version, err := st.CreateSystemDesign(ctx, core.SystemDesign{ID: "DESIGN-" + name, Title: name, Category: "Architecture"}, core.SystemDesignVersion{Content: "# " + name + "\n\n" + cites + "\n\n```conveyor:governs\n- repo: app\n  paths:\n    - " + path + "/**\n```", Origin: core.SystemDesignOriginOperator})
+		must(err)
+		_, _, err = st.ConfirmSystemDesignVersion(ctx, document.ID, version.Version)
+		must(err)
+		return document.ID
+	}
+	attached := design("attached", "attached", "DEC-3 DEC-5")
+	design("covering", "covered", "DEC-4")
+	design("repository", "elsewhere", "DEC-6")
+	task := core.Task{ID: id, Workspace: "test", Repo: "app", Body: "Follow DEC-1.", PlanState: core.PlanCompleted, State: core.TaskRunning, NextStage: core.StageReview, CreatedAt: time.Now().UTC()}
+	must(st.CreateTaskWithDependenciesAndContext(ctx, task, nil, store.TaskContextInput{DesignIDs: []string{attached}}))
+	must(st.AppendEvent(ctx, core.Event{TaskID: id, Kind: "pull_request.opened", Payload: core.JSONPayload(map[string]string{"base_sha": "cited-base", "head_sha": "cited-head"})}))
+	spec, err := st.CreateSpecVersion(ctx, core.SpecVersion{TaskID: id, Content: "## Approach\nFollow DEC-2.\n"})
+	must(err)
+	must(st.ApproveSpecVersion(ctx, id, spec.Version))
+	bundle, err := pack.Load("../../pack")
+	must(err)
+	cfg := &config.Config{Workspace: "test", MaxBounces: 2}
+	d := New(st, cfg, nil)
+	d.Pack = bundle
+	d.ReviewDiff = func(context.Context, *config.Config, core.Task) (string, error) {
+		return "diff --git a/covered/a.go b/covered/a.go\n--- a/covered/a.go\n+++ b/covered/a.go\n@@ -1 +1 @@\n-old\n+new\n", nil
+	}
+	d.DisableMemoryQueueForTest()
+	return ctx, st, d, cfg, task
+}
+
+// requireStageDecisions checks the decisions that one built prompt lists, its
+// count, and that it names no read tool.
+func requireStageDecisions(t *testing.T, label string, input inprocess.Input, want []string, inactive string, omitted int) {
+	t.Helper()
+	got := []string{}
+	for _, match := range regexp.MustCompile(`(?m)^- (DEC-\d+): Rule number \d+\.$`).FindAllStringSubmatch(input.Prompt, -1) {
+		got = append(got, match[1])
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("%s lists decisions %v, want %v", label, got, want)
+	}
+	if line := "Not active authority: DEC-5 [superseded by DEC-7]"; strings.Contains(input.Prompt, line) != (inactive != "") {
+		t.Fatalf("%s superseded line presence differs from %q", label, inactive)
+	}
+	if line := fmt.Sprintf("Confirmed decisions left out of this list: %d. This call cannot read other decisions.\n", omitted); strings.Count(input.Prompt, line) != 1 {
+		t.Fatalf("%s lacks %q", label, line)
+	}
+	for _, forbidden := range []string{"list_decisions", "get_decision"} {
+		if strings.Contains(input.Prompt, forbidden) {
+			t.Fatalf("%s names the read tool %s", label, forbidden)
+		}
+	}
+	if input.GovernanceSnapshot == nil || len(input.GovernanceSnapshot.Decisions) != 7 {
+		t.Fatalf("%s validation input lost a decision: %+v", label, input.GovernanceSnapshot)
+	}
+}
+
+// TestCitedStageMemo builds the input of one in-process session twice. The
+// second build shows the first list although the body, the plan, and the
+// designs cite other decisions by then. A new session reads the edits.
+func TestCitedStageMemo(t *testing.T) {
+	ctx, st, d, cfg, task := citedStageFixture(t, "cited-stage-memo")
+	session := withStageDecisionMemo(ctx)
+	build := func(ctx context.Context) inprocess.Input {
+		t.Helper()
+		input, err := d.buildStageInput(ctx, cfg, core.StageReview, task)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return input
+	}
+	first := []string{"DEC-1", "DEC-2", "DEC-3", "DEC-4"}
+	requireStageDecisions(t, "first build", build(session), first, "DEC-5", 2)
+
+	task.Body = "EDITED-BODY follows DEC-6."
+	revised, err := st.CreateSpecVersion(ctx, core.SpecVersion{TaskID: task.ID, Content: "## Approach\nEDITED-PLAN cites nothing.\n"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = st.ApproveSpecVersion(ctx, task.ID, revised.Version); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = st.UpdateTaskContext(ctx, task.ID, store.TaskContextChange{Remove: store.TaskContextInput{DesignIDs: []string{"DESIGN-attached"}}}); err != nil {
+		t.Fatal(err)
+	}
+	rebuilt := build(session)
+	if !strings.Contains(rebuilt.Prompt, "EDITED-BODY") || !strings.Contains(rebuilt.Prompt, "EDITED-PLAN") {
+		t.Fatal("the rebuilt prompt does not show the edits")
+	}
+	requireStageDecisions(t, "second build", rebuilt, first, "DEC-5", 2)
+	requireStageDecisions(t, "new session", build(withStageDecisionMemo(ctx)), []string{"DEC-4", "DEC-6"}, "", 4)
+
+	// An implement build has no diff, so the covering design does not count.
+	implement, err := d.buildStageInput(withStageDecisionMemo(ctx), cfg, core.StageImplement, task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(implement.Prompt, "- DEC-6: Rule number 6.") || strings.Contains(implement.Prompt, "- DEC-4:") || !strings.Contains(implement.Prompt, "Confirmed decisions left out of this list: 5. This call cannot read other decisions.") {
+		t.Fatalf("implement build lists other decisions: %s", implement.Prompt)
+	}
+}
+
+// TestCitedPinVerdict accepts a verdict that cites a confirmed decision which
+// the prompt left out. The list is shorter, and the authority is whole.
+func TestCitedPinVerdict(t *testing.T) {
+	ctx, st, d, cfg, task := citedStageFixture(t, "cited-pin-verdict")
+	job := core.Job{ID: task.ID + "-review", TaskID: task.ID, Stage: core.StageReview, State: core.JobDone, ModelTier: "reviewer", StartedAt: time.Now().UTC()}
+	if err := st.CreateJob(ctx, job); err != nil {
+		t.Fatal(err)
+	}
+	input, err := d.buildStageInput(withStageDecisionMemo(ctx), cfg, core.StageReview, task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(input.Prompt, "- DEC-6:") {
+		t.Fatal("the prompt lists the uncited decision, so the verdict proves nothing")
+	}
+	verdict := func(id string) pipeline.Review {
+		return pipeline.Review{GovernanceAssessment: &core.GovernanceAssessment{DesignApplicable: boolRef(true), DecisionCitable: boolRef(true), CitedIDs: []string{id}, UnknownIDs: []string{}, UngovernedIDs: []string{}, SupersededIDs: []string{"DEC-5"}, Conflicts: []string{}}}
+	}
+	for id, refused := range map[string]bool{"DEC-6": false, "DEC-1": false, "DEC-99": true} {
+		review := verdict(id)
+		if err := validateGovernanceAssessment(*input.GovernanceSnapshot, &review); (err != nil) != refused {
+			t.Fatalf("verdict citing %s: %v, want refused=%t", id, err, refused)
+		}
+	}
+	// decision_citable speaks of the whole pin, also when nothing is cited.
+	review := verdict("DEC-6")
+	review.GovernanceAssessment.DecisionCitable = boolRef(false)
+	if err := validateGovernanceAssessment(*input.GovernanceSnapshot, &review); err == nil {
+		t.Fatal("a verdict denied that the pin holds confirmed decisions")
 	}
 }
 

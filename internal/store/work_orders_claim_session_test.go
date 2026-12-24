@@ -2,6 +2,7 @@ package store_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -95,14 +96,18 @@ func TestRenewalDeliveryReadsAtScale(t *testing.T) {
 
 // renewAndDeliverThroughService is MCP renew_work_order's service path:
 // renewal, then the response DeliverOrder builds.
-func renewAndDeliverThroughService(st store.Store) func(context.Context, core.WorkOrderClaimIdentity, string, time.Duration) (core.WorkOrder, *core.GovernanceReferences, string, error) {
+func renewAndDeliverThroughService(st store.Store) func(context.Context, core.WorkOrderClaimIdentity, string, time.Duration) (core.WorkOrder, json.RawMessage, string, error) {
 	service := &workorder.Service{Store: st}
-	return func(ctx context.Context, claim core.WorkOrderClaimIdentity, workOrderID string, lease time.Duration) (core.WorkOrder, *core.GovernanceReferences, string, error) {
+	return func(ctx context.Context, claim core.WorkOrderClaimIdentity, workOrderID string, lease time.Duration) (core.WorkOrder, json.RawMessage, string, error) {
 		order, err := service.RenewClaimWithLease(ctx, claim, workOrderID, lease)
 		if err != nil {
 			return order, nil, "", err
 		}
-		delivery := service.DeliverOrder(ctx, order)
-		return delivery.WorkOrder, delivery.GovernanceReferences, delivery.GovernanceReferencesError, nil
+		delivery := service.DeliverOrder(ctx, order, workorder.RenewalDeliveryMode(order.State))
+		if delivery.GovernanceReferences == nil {
+			return delivery.WorkOrder, nil, delivery.GovernanceReferencesError, nil
+		}
+		references, err := json.Marshal(delivery.GovernanceReferences)
+		return delivery.WorkOrder, references, delivery.GovernanceReferencesError, err
 	}
 }

@@ -984,6 +984,7 @@ func (d *Dispatcher) runTriage(ctx context.Context, cfg *config.Config, task cor
 	now := time.Now().UTC()
 	job := core.Job{ID: jobID, TaskID: task.ID, Stage: task.NextStage, Harness: "openai-responses", ModelTier: route.Model, AuthMode: "deployment-key", Runner: "in-process", Confinement: "control-plane", State: core.JobRunning, StartedAt: now}
 	ctx = context.WithValue(ctx, lineageContextMemoKey{}, map[string]lineageContextMemoEntry{})
+	ctx = withStageDecisionMemo(ctx)
 	input, err := d.buildStageInput(ctx, cfg, task.NextStage, task)
 	if err != nil {
 		attachmentCount, attachmentTypes := d.modelInputArtifactSummary(ctx, cfg, task)
@@ -1057,6 +1058,64 @@ func (d *Dispatcher) modelInputArtifactSummary(ctx context.Context, cfg *config.
 	return len(types), types
 }
 
+type stageDecisionMemoKey struct{}
+
+// withStageDecisionMemo starts the memory of one in-process session. The
+// session chooses its decisions at its first build, and each rebuild of its
+// input shows the same ones. A new session starts empty.
+func withStageDecisionMemo(ctx context.Context) context.Context {
+	return context.WithValue(ctx, stageDecisionMemoKey{}, map[string][]string{})
+}
+
+// stageDecisionIDs returns the decisions that this session chose for one stage
+// of a task, and chooses them on the first call. A context without the memory
+// chooses each time.
+func stageDecisionIDs(ctx context.Context, stage core.Stage, taskID string, choose func() []string) []string {
+	memo, ok := ctx.Value(stageDecisionMemoKey{}).(map[string][]string)
+	if !ok {
+		return choose()
+	}
+	key := string(stage) + "\x00" + taskID
+	if chosen, found := memo[key]; found {
+		return chosen
+	}
+	memo[key] = choose()
+	return memo[key]
+}
+
+// stageReviewDiff is the change that an in-process review judges and the paths
+// it touches.
+type stageReviewDiff struct {
+	comparison ReviewComparison
+	diff       string
+	paths      []string
+}
+
+// stageReviewDiff reads the recorded comparison and its diff. A missing or
+// oversized diff fails before any model call, because a review without the
+// change would judge nothing.
+func (d *Dispatcher) stageReviewDiff(ctx context.Context, cfg *config.Config, task core.Task) (stageReviewDiff, error) {
+	if d.ReviewDiff == nil {
+		return stageReviewDiff{}, fmt.Errorf("in-process review for task %s requires a branch diff resolver", task.ID)
+	}
+	events, err := d.Store.ListCompactEvents(ctx, task.ID)
+	if err != nil {
+		return stageReviewDiff{}, fmt.Errorf("resolve review comparison for task %s: %w", task.ID, err)
+	}
+	comparison, err := RecordedReviewComparisonContext(task, events)
+	if err != nil {
+		return stageReviewDiff{}, fmt.Errorf("resolve review comparison for task %s: %w", task.ID, err)
+	}
+	diff, err := d.ReviewDiff(ctx, cfg, task)
+	if err != nil {
+		return stageReviewDiff{}, fmt.Errorf("resolve branch diff for task %s: %w", task.ID, err)
+	}
+	if len(diff) > maxModelDiffBytes {
+		return stageReviewDiff{}, fmt.Errorf("branch diff for task %s (%d bytes) exceeds the %d-byte model input limit", task.ID, len(diff), maxModelDiffBytes)
+	}
+	return stageReviewDiff{comparison: comparison, diff: diff, paths: core.DiffChangedPaths(diff)}, nil
+}
+
 func (d *Dispatcher) buildStageInput(ctx context.Context, cfg *config.Config, stage core.Stage, task core.Task) (inprocess.Input, error) {
 	role, err := d.Pack.Role(stage)
 	if err != nil {
@@ -1098,6 +1157,21 @@ func (d *Dispatcher) buildStageInput(ctx context.Context, cfg *config.Config, st
 		input.ServedRequirementSnapshot = append([]core.ServedRequirementContext{}, servedRequirements...)
 	}
 	role = pack.WithRequirementCitationContract(role, stage, servedRequirements)
+	// The plan and the review diff are read once, before the governance list is
+	// rendered, because the list names the decisions that they cite or reach.
+	var plan core.SpecVersion
+	var hasPlan bool
+	if stage == core.StageImplement || stage == core.StageReview {
+		if plan, hasPlan, err = DeliveredApprovedPlan(ctx, d.Store, task); err != nil {
+			return input, err
+		}
+	}
+	var review stageReviewDiff
+	if stage == core.StageReview {
+		if review, err = d.stageReviewDiff(ctx, cfg, task); err != nil {
+			return input, err
+		}
+	}
 	var contextGovernance *core.GovernanceSnapshot
 	if stage == core.StageImplement || stage == core.StageReview {
 		governance, governanceErr := store.GovernanceForTask(ctx, d.Store, task.ID, task.Repo)
@@ -1109,11 +1183,17 @@ func (d *Dispatcher) buildStageInput(ctx context.Context, cfg *config.Config, st
 			input.GovernanceSnapshot = &pinned
 		}
 		contextGovernance = &governance
-		// Submission attached every design its diff reached before review
-		// dispatch (req-task-centric-delivery AC-6.2), so provenance orders the
-		// list here without reading the forge (req-design-delivery AC-1.2).
-		events, _ := d.Store.ListCompactEvents(ctx, task.ID)
-		role = pack.WithGovernanceContract(role, stage, core.ProjectGovernanceReferences(governance, task.Repo, store.TaskDesignProvenance(events), nil), pack.GovernanceDeliveryInProcess)
+		events, eventsErr := d.Store.ListTaskDesignContextEvents(ctx, task.ID)
+		if eventsErr != nil {
+			return input, fmt.Errorf("read the design attachments of task %s: %w", task.ID, eventsErr)
+		}
+		// The prompt lists the cited decisions only. The snapshot above keeps
+		// every decision, so the verdict is checked against all of them.
+		references := core.ProjectGovernanceReferences(governance, task.Repo, store.TaskDesignProvenance(events), review.paths)
+		selected := stageDecisionIDs(ctx, stage, task.ID, func() []string {
+			return core.SelectClaimDecisionIDs(governance, references.Designs, task.Body, plan.Content)
+		})
+		role = pack.WithGovernanceView(role, stage, core.CitedDecisionView(references, selected, core.InProcessDecisionNote), pack.GovernanceDeliveryInProcess)
 	}
 	if stage == core.StageReview {
 		evidence, evidenceErr := d.Store.GetDocumentationGateEvidence(ctx, task.ID, task.ReviewedHeadSHA)
@@ -1152,36 +1232,17 @@ func (d *Dispatcher) buildStageInput(ctx context.Context, cfg *config.Config, st
 		break
 	}
 	if stage == core.StageImplement || stage == core.StageReview {
-		spec, exists, getErr := DeliveredApprovedPlan(ctx, d.Store, task)
-		if getErr != nil {
-			return input, getErr
-		}
-		if exists {
-			fmt.Fprintf(&prompt, "\n# Approved specification v%d\n\n%s\n", spec.Version, spec.Content)
-			prompt.WriteString(pack.DoneCriteriaContract(stage, spec.Content, task.Body, task.Source, len(servedRequirements) > 0))
+		if hasPlan {
+			fmt.Fprintf(&prompt, "\n# Approved specification v%d\n\n%s\n", plan.Version, plan.Content)
+			prompt.WriteString(pack.DoneCriteriaContract(stage, plan.Content, task.Body, task.Source, len(servedRequirements) > 0))
 		} else {
 			prompt.WriteString(pack.DoneCriteriaContract(stage, "", task.Body, task.Source, len(servedRequirements) > 0))
 		}
 	}
 	if stage == core.StageReview {
 		// The in-process reviewer has no checkout, so the change under review
-		// must travel in the prompt itself; a missing or oversized diff fails
-		// before model execution instead of degrading to a diff-less review
-		// (component-work-orders).
-		if d.ReviewDiff == nil {
-			return input, fmt.Errorf("in-process review for task %s requires a branch diff resolver", task.ID)
-		}
-		comparison, comparisonErr := RecordedReviewComparisonContext(task, events)
-		if comparisonErr != nil {
-			return input, fmt.Errorf("resolve review comparison for task %s: %w", task.ID, comparisonErr)
-		}
-		diff, diffErr := d.ReviewDiff(ctx, cfg, task)
-		if diffErr != nil {
-			return input, fmt.Errorf("resolve branch diff for task %s: %w", task.ID, diffErr)
-		}
-		if len(diff) > maxModelDiffBytes {
-			return input, fmt.Errorf("branch diff for task %s (%d bytes) exceeds the %d-byte model input limit", task.ID, len(diff), maxModelDiffBytes)
-		}
+		// travels in the prompt itself.
+		comparison, diff := review.comparison, review.diff
 		fmt.Fprintf(&prompt, "\n# Authoritative review comparison\n\nSource: GitHub base...head compare (`%s`)\nScope: %s\nBaseline SHA: `%s`\nReviewed head SHA: `%s`\n\nUse this immutable comparison as the scope of change. Reconcile any local comparison discrepancy against this SHA pair, its merge base, and supporting changed-path evidence before alleging a deletion. A path present only on the baseline side is not a deletion by this change.\n", comparison.Source, comparison.Scope, comparison.BaselineSHA, comparison.HeadSHA)
 		if strings.TrimSpace(diff) == "" {
 			fmt.Fprint(&prompt, "\n# Branch diff\n\nThe authoritative comparison completed successfully and contains no changes.\n")

@@ -1719,6 +1719,10 @@ func (s *Store) ClaimWorkOrderCommand(ctx context.Context, lifecycleLease taskop
 		}
 	}
 	store.PinClaimGovernance(&order, claimGovernance, repin)
+	prepared, err := store.PrepareClaimDelivery(order, claim.Delivery)
+	if err != nil {
+		return core.WorkOrder{}, err
+	}
 	// Only a Companion claim stores the claim attribution; a claim by a
 	// person stores NULL in all three columns, also when OwnerUserID names
 	// that person (component-companions; component-work-orders).
@@ -1789,9 +1793,15 @@ func (s *Store) ClaimWorkOrderCommand(ctx context.Context, lifecycleLease taskop
 			return core.WorkOrder{}, err
 		}
 	}
+	if prepared != nil {
+		if err := insertClaimDeliveryTx(ctx, tx, order.ID, order.AttemptID, prepared.ClaimDelivery); err != nil {
+			return core.WorkOrder{}, err
+		}
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return core.WorkOrder{}, err
 	}
+	order.PreparedDelivery = prepared
 	return order, nil
 }
 

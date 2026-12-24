@@ -52,7 +52,8 @@ func newCrateBranchClaimFixture(t *testing.T) *crateBranchClaimFixture {
 		EnsureBranch: func(_ context.Context, repo, branch, fromBase string) (bool, error) {
 			f.calls = append(f.calls, ensureBranchCall{repo, branch, fromBase})
 			return f.ensureErr == nil, f.ensureErr
-		}}
+		},
+		ReviewDiffBetween: func(context.Context, string, string, string) (string, error) { return "", nil }}
 	return f
 }
 
@@ -75,6 +76,7 @@ func (f *crateBranchClaimFixture) order(id, crateID, baseBranch string, stage co
 		order.ServedRequirementSnapshot = []core.ServedRequirementContext{}
 		order.GovernanceSnapshot = &core.GovernanceSnapshot{Designs: []core.GovernanceDesignContext{}, Decisions: []core.Decision{}}
 		order.ReviewRound, order.ReviewSeat = 1, 1
+		order.BaselineSHA, order.HeadSHA = "base", "head"
 	}
 	if err := storetest.For(f.st).CreateWorkOrder(f.ctx, order); err != nil {
 		f.t.Fatal(err)

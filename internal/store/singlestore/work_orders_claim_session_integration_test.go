@@ -70,15 +70,19 @@ func TestRenewalDeliveryReadsAtScaleSingleStoreIntegration(t *testing.T) {
 	if _, err := st.BootstrapWorkspaceConfig(ctx, cfg); err != nil {
 		t.Fatal(err)
 	}
-	storetest.RunRenewalDeliveryReads(t, storetest.Fixture{Backend: st, Context: ctx, Workspace: workspace, Config: cfg}, claimSessionScaleSingleStore(st, workspace), func(st store.Store) func(context.Context, core.WorkOrderClaimIdentity, string, time.Duration) (core.WorkOrder, *core.GovernanceReferences, string, error) {
+	storetest.RunRenewalDeliveryReads(t, storetest.Fixture{Backend: st, Context: ctx, Workspace: workspace, Config: cfg}, claimSessionScaleSingleStore(st, workspace), func(st store.Store) func(context.Context, core.WorkOrderClaimIdentity, string, time.Duration) (core.WorkOrder, json.RawMessage, string, error) {
 		service := &workorder.Service{Store: st}
-		return func(ctx context.Context, claim core.WorkOrderClaimIdentity, workOrderID string, lease time.Duration) (core.WorkOrder, *core.GovernanceReferences, string, error) {
+		return func(ctx context.Context, claim core.WorkOrderClaimIdentity, workOrderID string, lease time.Duration) (core.WorkOrder, json.RawMessage, string, error) {
 			order, err := service.RenewClaimWithLease(ctx, claim, workOrderID, lease)
 			if err != nil {
 				return order, nil, "", err
 			}
-			delivery := service.DeliverOrder(ctx, order)
-			return delivery.WorkOrder, delivery.GovernanceReferences, delivery.GovernanceReferencesError, nil
+			delivery := service.DeliverOrder(ctx, order, workorder.RenewalDeliveryMode(order.State))
+			if delivery.GovernanceReferences == nil {
+				return delivery.WorkOrder, nil, delivery.GovernanceReferencesError, nil
+			}
+			references, err := json.Marshal(delivery.GovernanceReferences)
+			return delivery.WorkOrder, references, delivery.GovernanceReferencesError, err
 		}
 	})
 }
