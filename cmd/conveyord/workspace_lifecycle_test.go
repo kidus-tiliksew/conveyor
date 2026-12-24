@@ -1,9 +1,21 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"runtime"
 	"slices"
@@ -18,9 +30,11 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/dispatch"
 	"github.com/kidus-tiliksew/conveyor/internal/eventlog/jobindex"
+	"github.com/kidus-tiliksew/conveyor/internal/httpapi"
 	"github.com/kidus-tiliksew/conveyor/internal/monitor"
 	"github.com/kidus-tiliksew/conveyor/internal/queue"
 	"github.com/kidus-tiliksew/conveyor/internal/queue/logqueue"
+	"github.com/kidus-tiliksew/conveyor/internal/riskpolicy"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	githubtrigger "github.com/kidus-tiliksew/conveyor/internal/trigger/github"
 )
@@ -259,6 +273,9 @@ type rigOptions struct {
 	seed bool
 	// holdJobs keeps each job of alpha in its handler until hold is sent to.
 	holdJobs bool
+	// forge, when set, answers every GitHub request, and nothing before the
+	// request is replaced.
+	forge *gateForge
 }
 
 func rigDeployment() *config.Config {
@@ -303,23 +320,27 @@ func newLifecycleRig(t *testing.T, options rigOptions) *lifecycleRig {
 		}
 	}
 	r.checks = &tracedChecks{Backend: r.st, trace: r.trace, fail: map[string]error{}}
-	r.d = dispatch.New(scopedTasks{r.st}, deployment, nil)
+	r.d = dispatch.New(endedStore{scopedTasks{r.st}, r.trace}, deployment, nil)
 	r.d.DisableMemoryQueueForTest()
 	r.d.ConfigProvider = func(ctx context.Context) (*config.Config, error) {
 		r.reads.Add(1)
 		return r.st.RuntimeConfig(ctx, deployment)
 	}
-	r.d.ReadCommitChecks = dispatch.NoChecksReportedForTest
-	r.d.RequestMerge = func(context.Context, string, int) error {
-		t.Error("a merge was requested")
-		return nil
-	}
-	r.d.ViewPullRequest = func(ctx context.Context, _, branch string) (githubtrigger.PullRequest, error) {
-		r.trace.note(ctx, "github")
-		if !r.merged.Load() {
-			return githubtrigger.PullRequest{}, githubtrigger.ErrPullRequestNotFound
+	if options.forge != nil {
+		options.forge.install(r)
+	} else {
+		r.d.ReadCommitChecks = dispatch.NoChecksReportedForTest
+		r.d.RequestMerge = func(context.Context, string, int) error {
+			t.Error("a merge was requested")
+			return nil
 		}
-		return githubtrigger.PullRequest{Number: 41, State: "closed", Merged: true, Mergeable: "UNKNOWN", HeadSHA: "approved-head", HeadRef: branch, MergeCommitSHA: "landed", MergedBy: "octocat"}, nil
+		r.d.ViewPullRequest = func(ctx context.Context, _, branch string) (githubtrigger.PullRequest, error) {
+			r.trace.note(ctx, "github")
+			if !r.merged.Load() {
+				return githubtrigger.PullRequest{}, githubtrigger.ErrPullRequestNotFound
+			}
+			return githubtrigger.PullRequest{Number: 41, State: "closed", Merged: true, Mergeable: "UNKNOWN", HeadSHA: "approved-head", HeadRef: branch, MergeCommitSHA: "landed", MergedBy: "octocat"}, nil
+		}
 	}
 
 	r.lifecycle = (&workspaceLifecycle{
@@ -334,20 +355,23 @@ func newLifecycleRig(t *testing.T, options rigOptions) *lifecycleRig {
 		repair: func(ctx context.Context, id string) { r.trace.add("history", id) },
 	}).prepare()
 	r.lifecycle.newChecks = func() *dispatch.StartupChecks {
-		return &dispatch.StartupChecks{Dispatcher: r.d, Store: r.checks, Logf: t.Logf, Open: r.lifecycle.open, Sleep: func(ctx context.Context, _ time.Duration) error {
+		return &dispatch.StartupChecks{Dispatcher: r.d, Store: r.checks, Logf: t.Logf, Sleep: func(ctx context.Context, _ time.Duration) error {
 			// A retry waits until its workspace stops.
 			<-ctx.Done()
 			return ctx.Err()
 		}}
 	}
-	r.d.WorkspaceOpen, r.d.ArchivedWorkspaceOf = r.lifecycle.open, r.lifecycle.archivedOf
+	r.d.ArchivedWorkspaceOf = r.lifecycle.archivedOf
 	reader, ok := jobindex.ReaderOf(r.st.Log())
 	if !ok {
 		t.Fatal("the store's log keeps no job index")
 	}
-	queueOptions := logqueue.Options{WorkerID: "server", Changes: r.hub, Deadlines: r.observer.deadlines(dispatch.StoreDeadlines(r.st)), Admit: r.lifecycle.open}
+	queueOptions := logqueue.Options{WorkerID: "server", Changes: r.hub, Deadlines: r.observer.deadlines(dispatch.StoreDeadlines(r.st)), Admit: r.lifecycle.open, AdmitClock: r.lifecycle.accept}
 	if options.noticeOnly {
-		queueOptions.Admit = nil
+		queueOptions.Admit, queueOptions.AdmitClock = nil, nil
+	}
+	if options.forge != nil {
+		queueOptions.Now = options.forge.now
 	}
 	live, _, err := r.lifecycle.startupWorkspaces(r.ctx, r.d.ConfigProvider)
 	if err != nil {
@@ -367,8 +391,14 @@ func newLifecycleRig(t *testing.T, options rigOptions) *lifecycleRig {
 		}
 		return nil
 	}})
+	if options.forge != nil {
+		options.forge.register(r)
+	}
 	r.lifecycle.runtime = &tracedRuntime{r.runtime, r.trace}
 	r.fallback = &dispatch.GitHubFallback{Dispatcher: r.d, Hub: r.hub, Webhooks: r.st.GitHubWebhookStatus, Accept: r.lifecycle.accept, Logf: t.Logf}
+	if options.forge != nil {
+		options.forge.time(r.fallback)
+	}
 	r.lifecycle.fallback = &tracedFallback{r.fallback, r.trace}
 
 	// The order of a daemon start.
@@ -1172,170 +1202,717 @@ func TestArchiveRestoreCheck(t *testing.T) {
 	}
 }
 
-// A poll of the repository monitor asks the stored state before each GitHub
-// request, so an archive during a request or during the wait for a retry ends
-// the poll. A restore during that wait does not bring it back.
-func TestArchiveMonitorPoll(t *testing.T) {
-	r := newLifecycleRig(t, rigOptions{})
-	r.awaitRunning()
-	cfg := rigSettings("alpha")
-	cfg.Monitor = config.MonitorConfig{Enabled: true, Repositories: []string{"app"}, PollInterval: time.Minute, StartupWindow: time.Hour}
-	var requests, tokens int
-	var answer func() error
-	var sleeps func()
-	records := &monitorRecords{Backend: r.st}
-	polls := &monitorPoller{Store: r.st, Dispatcher: r.d, Open: r.lifecycle.open,
-		Service: &monitor.Service{Store: records, WorkspaceID: "alpha", Enabled: true, Repositories: map[string]struct{}{"app": {}}},
-		Config:  func(context.Context) (*config.Config, error) { return cfg, nil },
-		Runner: func(context.Context, string, string) (func(context.Context, ...string) ([]byte, error), error) {
-			tokens++
-			return func(_ context.Context, args ...string) ([]byte, error) {
-				requests++
-				if err := answer(); err != nil {
-					return nil, err
-				}
-				return quietMonitorRead(args...), nil
-			}, nil
-		},
-		Sleep: func(ctx context.Context, _ time.Duration) error {
-			if act := sleeps; act != nil && ctx.Err() == nil {
-				sleeps = nil
-				act()
-			}
-			return ctx.Err()
-		},
-	}
-	failed := errors.New("GitHub does not answer")
-	none := func() {}
-	cycle := func() {
-		r.archive("alpha", "alpha")
-		r.restore("alpha")
-	}
-	for _, c := range []struct {
-		name string
-		// answer runs at each request, and sleeps during the first wait for a
-		// retry.
-		answer func() error
-		sleeps func()
-		// requests is the number of requests that reach GitHub.
-		requests int
-		failures int
-		archived bool
-	}{
-		{"live after one failure", func() error {
-			if requests == 1 {
-				return failed
-			}
-			return nil
-		}, none, 3, 1, false},
-		{"archive during the wait for a retry", func() error { return failed }, func() { r.archive("alpha", "alpha") }, 1, 1, true},
-		{"archive and restore during the wait for a retry", func() error { return failed }, cycle, 1, 1, false},
-		{"archive during a request", func() error {
-			if requests == 1 {
-				r.archive("alpha", "alpha")
-			}
-			return nil
-		}, none, 1, 0, true},
-	} {
-		requests, tokens, answer, sleeps, records.failures = 0, 0, c.answer, c.sleeps, 0
-		ctx, open, err := r.lifecycle.accept(store.WithWorkspace(r.ctx, "alpha"), "alpha")
-		if err != nil || !open {
-			t.Fatalf("%s: the push is not accepted: open=%t err=%v", c.name, open, err)
-		}
-		err = polls.PushedRef(ctx, "acme/app", "refs/heads/main")
-		if requests != c.requests || tokens != 1 {
-			t.Fatalf("%s: %d GitHub requests with %d tokens, want %d and 1", c.name, requests, tokens, c.requests)
-		}
-		if err != nil {
-			t.Fatalf("%s: err=%v, want none, so nothing tries the push again", c.name, err)
-		}
-		if records.failures != c.failures {
-			t.Fatalf("%s: %d recorded failures, want the %d that GitHub gave", c.name, records.failures, c.failures)
-		}
-		if c.archived {
-			r.restore("alpha")
-		}
-	}
+// Commits of the gate cases. The pull request is at gateMoved or at the
+// approved gateHead.
+var (
+	gateHead  = strings.Repeat("a", 40)
+	gateMoved = strings.Repeat("b", 40)
+	gateBase  = strings.Repeat("c", 40)
+	gateTree  = strings.Repeat("d", 40)
+	gateDir   = strings.Repeat("e", 40)
+)
 
-	// An unreadable state sends no request, records no failure of GitHub, and
-	// is an error, so the push is tried again. The first read is the poll's own
-	// check.
-	requests, answer = 0, func() error { return nil }
-	records.failures = 0
-	reads := 0
-	polls.Open = func(ctx context.Context, id string) (bool, error) {
-		if reads++; reads == 2 {
-			return false, errors.New("state unavailable")
+// Requests that the entries of the gate cases must make, in their order. Each of
+// the two policy reads takes three, and the last three of an issue intake
+// write.
+var (
+	gatePolicyRead  = []string{"GET /repos/acme/app/git/commits/" + gateBase, "GET /repos/acme/app/git/trees/" + gateTree, "GET /repos/acme/app/git/trees/" + gateDir}
+	gateChecks      = "GET /repos/acme/app/commits/" + gateHead
+	gateMerge       = "PUT /repos/acme/app/pulls/41/merge"
+	gateIssueWrites = []string{"POST /repos/acme/app/labels", "GET /repos/acme/app/issues/7", "PATCH /repos/acme/app/issues/7", "POST /repos/acme/app/issues/7/comments"}
+)
+
+var gateAppKey = sync.OnceValue(func() string {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		panic(err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}))
+})
+
+// gateForge is GitHub for the cases of the request gate. It stands behind the
+// default HTTP transport, so every request of the server reaches it, whichever
+// client sends it.
+type gateForge struct {
+	mu       sync.Mutex
+	requests []string
+	// at is the number of the request whose answer waits, and held takes it
+	// until release.
+	at      int
+	held    chan struct{}
+	release chan struct{}
+	// head is the commit of the pull request, and merged is set by a merge.
+	head   string
+	merged bool
+	// answer, when set, answers a request instead.
+	answer func(request string) *httptest.ResponseRecorder
+
+	offset  atomic.Int64
+	fires   chan time.Time
+	stepped chan string
+	clocks  chan error
+}
+
+func newGateForge(t *testing.T, head string) *gateForge {
+	f := &gateForge{head: head, held: make(chan struct{}, 1), release: make(chan struct{}), fires: make(chan time.Time), stepped: make(chan string, 1024), clocks: make(chan error, 1024)}
+	original := http.DefaultTransport
+	http.DefaultTransport = appTestTransport(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Host != "api.github.com" {
+			t.Errorf("a request left for %s", req.URL)
 		}
-		return r.lifecycle.open(ctx, id)
+		return f.serve(req), nil
+	})
+	t.Cleanup(func() { http.DefaultTransport = original })
+	return f
+}
+
+// now is the clock of the queue and of the timed reads. advance moves it, so no
+// case waits for a spacing or an interval.
+func (f *gateForge) now() time.Time { return time.Now().Add(time.Duration(f.offset.Load())) }
+
+func (f *gateForge) advance(by time.Duration) { f.offset.Add(int64(by)) }
+
+func (f *gateForge) install(r *lifecycleRig) {
+	ctx := store.WithWorkspace(r.ctx, "alpha")
+	r.st.ConfigureGitHubAppKeyEncryptionKey(bytes.Repeat([]byte{41}, 32))
+	app := core.WorkspaceGitHubAppCredential{WorkspaceGitHubAppStatus: core.WorkspaceGitHubAppStatus{AppID: 41, AppSlug: "conveyor-alpha", ClientID: "client"}, PrivateKey: gateAppKey(), WebhookSecret: replaySecret}
+	if _, err := r.st.StoreWorkspaceGitHubApp(ctx, "alpha", app); err != nil {
+		r.t.Fatal(err)
 	}
-	push := func() error {
-		return polls.PushedRef(store.WithWorkspace(r.ctx, "alpha"), "acme/app", "refs/heads/main")
+	if _, err := r.st.RecordWorkspaceGitHubAppInstallation(ctx, "alpha", 41, 12, "acme"); err != nil {
+		r.t.Fatal(err)
 	}
-	if err := push(); !errors.Is(err, errMonitorStateRead) || requests != 0 || records.failures != 0 {
-		t.Fatalf("unreadable state: err=%v requests=%d recorded failures=%d, want the read error and neither", err, requests, records.failures)
-	}
-	if err := push(); err != nil || requests == 0 {
-		t.Fatalf("the push tried again: err=%v requests=%d, want the poll", err, requests)
+	r.d.WorkspaceGitHubApps, r.d.GitHubApps = r.st, &githubtrigger.AppClient{}
+}
+
+// register adds the order clock as the dispatcher registers it and reports each
+// pass of alpha.
+func (f *gateForge) register(r *lifecycleRig) {
+	for _, registration := range r.d.Registrations(&dispatch.ShutdownMarker{}) {
+		if registration.Kind != (queue.OrderClockArgs{}).Kind() {
+			continue
+		}
+		handle := registration.Handle
+		registration.Handle = func(ctx context.Context, job queue.Job) error {
+			err := handle(ctx, job)
+			if job.WorkspaceID == "alpha" {
+				f.clocks <- err
+			}
+			return err
+		}
+		r.runtime.Register(registration)
 	}
 }
 
-// monitorRecords counts the failures that a poll records. A database refuses a
-// write under a cancelled context, and the in-memory store does not.
-type monitorRecords struct {
+func (f *gateForge) time(fallback *dispatch.GitHubFallback) {
+	fallback.Now = f.now
+	fallback.Timer = func(time.Duration) (<-chan time.Time, func()) { return f.fires, func() {} }
+	fallback.Stepped = func(workspace, event string, _ bool, _ time.Time) { f.stepped <- workspace + " " + event }
+}
+
+// hold makes the answer of the nth request from now wait.
+func (f *gateForge) hold(n int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.at = n
+}
+
+func (f *gateForge) seen() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.requests)
+}
+
+func (f *gateForge) serve(req *http.Request) *http.Response {
+	request := req.Method + " " + req.URL.Path
+	if page := req.URL.Query().Get("page"); page != "" {
+		request += " page " + page
+	}
+	if req.Body != nil {
+		_, _ = io.Copy(io.Discard, req.Body)
+	}
+	f.mu.Lock()
+	f.requests = append(f.requests, request)
+	waits := len(f.requests) == f.at
+	w := f.reply(request)
+	f.mu.Unlock()
+	if waits {
+		f.held <- struct{}{}
+		<-f.release
+	}
+	response := w.Result()
+	response.Request = req
+	return response
+}
+
+func (f *gateForge) reply(request string) *httptest.ResponseRecorder {
+	if f.answer != nil {
+		if w := f.answer(request); w != nil {
+			return w
+		}
+	}
+	w := httptest.NewRecorder()
+	pull := map[string]any{"number": 41, "html_url": "https://github.com/acme/app/pull/41", "state": "open", "mergeable": true, "mergeable_state": "clean",
+		"head": map[string]any{"sha": f.head, "ref": "conveyor/alpha-task"}, "base": map[string]any{"sha": gateBase, "ref": "main"}}
+	if f.merged {
+		pull["state"], pull["merged"], pull["merged_at"], pull["merge_commit_sha"], pull["merged_by"] = "closed", true, "2026-12-24T10:00:00Z", gateMoved, map[string]any{"login": "conveyor[bot]"}
+	}
+	var body any = map[string]any{}
+	method, path, _ := strings.Cut(request, " ")
+	switch rest := strings.TrimPrefix(path, "/repos/acme/app/"); {
+	case path == "/app/installations/12/access_tokens":
+		body = map[string]any{"token": "gate-installation-token", "expires_at": time.Now().Add(time.Hour).Truncate(time.Second)}
+	case path == "/installation/repositories":
+		// The repository is on the second page.
+		w.Header().Set("Link", `<https://api.github.com/installation/repositories?per_page=100&page=2>; rel="next"`)
+		body = map[string]any{"repositories": []any{}}
+	case path == "/installation/repositories page 2":
+		body = map[string]any{"repositories": []any{map[string]any{"full_name": "acme/app"}}}
+	case rest == "pulls":
+		body = []any{pull}
+	case rest == "pulls/41":
+		body = pull
+	case rest == "pulls/41/merge" && method == http.MethodPut:
+		f.merged = true
+		body = map[string]any{"merged": true, "sha": gateMoved}
+	case rest == "pulls/41/files":
+		body = []any{map[string]any{"filename": "internal/change.go"}}
+	case strings.HasPrefix(rest, "git/commits/"):
+		body = map[string]any{"sha": strings.TrimPrefix(rest, "git/commits/"), "tree": map[string]any{"sha": gateTree}}
+	case rest == "git/trees/"+gateTree:
+		body = map[string]any{"sha": gateTree, "tree": []any{map[string]any{"path": ".conveyor", "mode": "040000", "type": "tree", "sha": gateDir}}}
+	case rest == "git/trees/"+gateDir:
+		body = map[string]any{"sha": gateDir, "tree": []any{}}
+	case strings.HasSuffix(rest, "/check-runs"):
+		body = map[string]any{"total_count": 0, "check_runs": []any{}}
+	case strings.HasSuffix(rest, "/status"):
+		body = map[string]any{"state": "success", "statuses": []any{}}
+	case strings.HasPrefix(rest, "compare/"):
+		body = map[string]any{"status": "diverged", "ahead_by": 1, "behind_by": 1, "total_commits": 0, "commits": []any{}, "files": []any{map[string]any{"filename": "internal/change.go"}}, "merge_base_commit": map[string]any{"sha": gateBase}, "base_commit": map[string]any{"sha": gateBase}}
+	case strings.HasPrefix(rest, "commits/"):
+		body = map[string]any{"sha": gateBase}
+	case rest == "issues" && method == http.MethodGet:
+		body = []any{map[string]any{"number": 7, "title": "Ready", "body": "Text", "html_url": "https://github.com/acme/app/issues/7"}}
+	case rest == "issues/7" && method == http.MethodGet:
+		body = map[string]any{"number": 7, "labels": []any{map[string]any{"name": githubtrigger.ReadyLabel}}}
+	case rest == "commits page 1":
+		body = []any{}
+	}
+	_ = json.NewEncoder(w).Encode(body)
+	return w
+}
+
+// gateRig is one server whose GitHub is a gateForge. It hears no notice of the
+// store, so only the stored state can stop its work.
+type gateRig struct {
+	*lifecycleRig
+	forge    *gateForge
+	server   *httpapi.Server
+	receiver http.Handler
+	applier  *githubtrigger.WebhookApplier
+	polls    *monitorPoller
+	sent     atomic.Int64
+	// unread fails the state reads of deliveries.
+	unread atomic.Bool
+}
+
+// deliveryStates is the stored state as the receiver and its deliveries read
+// it.
+type deliveryStates struct {
 	store.Backend
-	failures int
+	unread *atomic.Bool
 }
 
-func (m *monitorRecords) RecordMonitorFailure(ctx context.Context, repository, category, detail string, until time.Time) error {
+func (d deliveryStates) WorkspaceRunStates(ctx context.Context, ids ...string) (map[string]store.WorkspaceRunState, error) {
+	if d.unread.Load() {
+		return nil, errors.New("states unavailable")
+	}
+	return d.Backend.WorkspaceRunStates(ctx, ids...)
+}
+
+// heldDeliveries runs after each recorded delivery, before the receiver goes
+// on.
+type heldDeliveries struct {
+	store.GitHubWebhookStore
+	after func()
+}
+
+func (h heldDeliveries) RecordGitHubWebhookDelivery(ctx context.Context, workspace, id, event string, received, verified time.Time) (bool, error) {
+	accepted, err := h.GitHubWebhookStore.RecordGitHubWebhookDelivery(ctx, workspace, id, event, received, verified)
+	h.after()
+	return accepted, err
+}
+
+func newGateRig(t *testing.T, head string) *gateRig {
+	t.Helper()
+	g := &gateRig{forge: newGateForge(t, head)}
+	g.lifecycleRig = newLifecycleRig(t, rigOptions{hub: changes.NewHub(), forge: g.forge})
+	settings := rigSettings("alpha")
+	settings.Monitor = config.MonitorConfig{Enabled: true, Repositories: []string{"app"}, PollInterval: time.Minute, StartupWindow: time.Hour}
+	g.polls = &monitorPoller{Store: g.st, Dispatcher: g.d,
+		Service: &monitor.Service{Store: endedStore{scopedTasks{g.st}, g.trace}, WorkspaceID: "alpha", Enabled: true, Repositories: map[string]struct{}{"app": {}}},
+		Config:  func(context.Context) (*config.Config, error) { return settings, nil },
+		Sleep:   func(ctx context.Context, _ time.Duration) error { return ctx.Err() },
+	}
+	server := httpapi.NewServer(g.st)
+	g.server = server
+	server.Workspaces, server.GitHubApps = deliveryStates{g.st, &g.unread}, g.d.GitHubApps
+	g.applier = newGitHubWebhookApplier(g.st, g.d, g.polls.PushedRef, g.polls.ChecksCompleted, server.FeedbackDeploymentReports(), nil, t.Logf)
+	g.applier.RetryDelays = []time.Duration{0, 0}
+	g.applier.Start(g.ctx)
+	server.GitHubWebhookApplier = g.applier
+	g.receiver = server.Handler()
+	t.Cleanup(g.applier.Wait)
+	return g
+}
+
+// deliver sends one signed delivery to the receiver and waits for its work.
+func (g *gateRig) deliver(event, body string) int {
+	return g.deliverAs(fmt.Sprintf("gate-%d", g.sent.Add(1)), event, body)
+}
+
+func (g *gateRig) deliverAs(id, event, body string) int {
+	mac := hmac.New(sha256.New, []byte(replaySecret))
+	mac.Write([]byte(body))
+	req := httptest.NewRequest(http.MethodPost, "/v1/github/webhook/alpha", strings.NewReader(body))
+	req.Header.Set("X-Hub-Signature-256", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+	req.Header.Set("X-GitHub-Delivery", id)
+	req.Header.Set("X-GitHub-Event", event)
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	g.receiver.ServeHTTP(w, req)
+	g.applier.Wait()
+	return w.Code
+}
+
+// approved creates the task of the pull request, with its merge gate off and a
+// risk policy, and an approval of gateHead.
+func (g *gateRig) approved() {
+	g.t.Helper()
+	ctx := store.WithWorkspace(g.ctx, "alpha")
+	policy := riskpolicy.Policy{Mode: riskpolicy.ModeRecord, Tiers: riskpolicy.DefaultTable()}
+	if err := g.st.CreateTask(ctx, core.Task{ID: "alpha-task", Workspace: "alpha", Repo: "app", BaseBranch: "main", Branch: "conveyor/alpha-task", State: core.TaskApproved,
+		SetupContract: config.PolicyContract{RefreshReview: config.RefreshReviewDelta, Risk: &policy}, CreatedAt: time.Now().UTC()}); err != nil {
+		g.t.Fatal(err)
+	}
+	if err := g.st.BindTaskApproval(ctx, "alpha-task", gateHead); err != nil {
+		g.t.Fatal(err)
+	}
+	if err := g.st.AppendEvent(ctx, core.Event{TaskID: "alpha-task", Kind: "pull_request.opened", Payload: core.JSONPayload(map[string]any{"repository": "acme/app", "number": 41, "head_sha": gateHead})}); err != nil {
+		g.t.Fatal(err)
+	}
+}
+
+// endedStore refuses each write of background work whose context has ended, as
+// a database does. The in-memory store takes it.
+type endedStore struct {
+	scopedTasks
+	trace *workTrace
+}
+
+// ReconcileVerificationDeliveries is the first pass of the order clock after
+// the check-status deadlines.
+func (s endedStore) ReconcileVerificationDeliveries(ctx context.Context) error {
+	s.trace.note(ctx, "after the deadlines")
+	return s.scopedTasks.ReconcileVerificationDeliveries(ctx)
+}
+
+func (s endedStore) AppendEvent(ctx context.Context, event core.Event) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	m.failures++
-	return m.Backend.RecordMonitorFailure(ctx, repository, category, detail, until)
+	return s.scopedTasks.AppendEvent(ctx, event)
 }
 
-// Work that was accepted while the state was unreadable carries the last count
-// that the server read. It runs when that count still holds and never when the
-// workspace was restored since, and nobody takes it as archived either.
-func TestArchiveUnreadAcceptance(t *testing.T) {
-	r := newLifecycleRig(t, rigOptions{})
-	r.awaitRunning()
-	unreadable := failedStates{errors.New("states unavailable")}
-	accept := func(id string) context.Context {
-		t.Helper()
-		l := &workspaceLifecycle{state: unreadable, recheck: make(chan struct{}, 1)}
-		l.observed.Store(r.lifecycle.observed.Load())
-		ctx, open, err := l.accept(r.ctx, id)
-		if open || err == nil || len(l.recheck) != 1 {
-			t.Fatalf("open=%t err=%v rechecks=%d, want an error and one recheck", open, err, len(l.recheck))
+func (s endedStore) RecordRiskRating(ctx context.Context, rating core.RiskRating) (core.RiskRating, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return core.RiskRating{}, false, err
+	}
+	return s.scopedTasks.RecordRiskRating(ctx, rating)
+}
+
+func (s endedStore) RecordMonitorFailure(ctx context.Context, repository, category, detail string, until time.Time) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.scopedTasks.RecordMonitorFailure(ctx, repository, category, detail, until)
+}
+
+func (s endedStore) AuditMonitor(ctx context.Context, kind string, payload map[string]any) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.scopedTasks.AuditMonitor(ctx, kind, payload)
+}
+
+// step waits until the timed worker of alpha has handled the event.
+func (g *gateRig) step(event string) {
+	g.t.Helper()
+	for received(g.t, "the timed worker's "+event, g.forge.stepped) != "alpha "+event {
+	}
+}
+
+// readyIssue is the delivery of a ready issue.
+func readyIssue(number int) string {
+	return fmt.Sprintf(`{"action":"labeled","label":{"name":%q},"issue":{"number":%d,"title":"Ready","body":"Text","state":"open","html_url":"https://github.com/acme/app/issues/%d"},"repository":{"full_name":"acme/app"}}`, githubtrigger.ReadyLabel, number, number)
+}
+
+// issueTasks returns the state of each task that was taken in from an issue.
+func (g *gateRig) issueTasks() map[string]core.TaskState {
+	g.t.Helper()
+	tasks, err := scopedTasks{g.st}.ListTasksFiltered(store.WithWorkspace(g.ctx, "alpha"), store.TaskFilter{})
+	if err != nil {
+		g.t.Fatal(err)
+	}
+	states := map[string]core.TaskState{}
+	for _, task := range tasks {
+		states[task.Source] = task.State
+	}
+	return states
+}
+
+// record returns the kinds of the events of alpha's task, in their order, and
+// what the monitor stores of its polls.
+func (g *gateRig) record() []string {
+	g.t.Helper()
+	var kinds []string
+	ctx := store.WithWorkspace(g.ctx, "alpha")
+	tasks, err := scopedTasks{g.st}.ListTasksFiltered(ctx, store.TaskFilter{})
+	if err != nil {
+		g.t.Fatal(err)
+	}
+	for _, task := range tasks {
+		for _, event := range g.events("alpha", task.ID) {
+			kinds = append(kinds, event.Kind)
 		}
-		return ctx
 	}
-	known, unknown := accept("alpha"), accept("other")
-	if open, err := r.lifecycle.open(known, "alpha"); err != nil || !open {
-		t.Fatalf("in the same run: open=%t err=%v, want open", open, err)
+	status, err := g.st.MonitorStatus(ctx, true, time.Now())
+	if err != nil {
+		g.t.Fatal(err)
 	}
-	r.archive("alpha", "alpha")
-	if open, err := r.lifecycle.open(known, "alpha"); err != nil || open {
-		t.Fatalf("during the archive: open=%t err=%v, want closed", open, err)
+	for _, activity := range status.Activity {
+		kinds = append(kinds, activity.Kind)
 	}
-	r.restore("alpha")
-	if open, err := r.lifecycle.open(known, "alpha"); open || !errors.Is(err, store.ErrWorkspaceRunUnknown) {
-		t.Fatalf("after the restore: open=%t err=%v, want ErrWorkspaceRunUnknown", open, err)
+	if status.CurrentError != "" {
+		kinds = append(kinds, "monitor failure: "+status.CurrentError)
 	}
-	if _, err := r.st.CreateWorkspace(r.owner, "other", "Other", rigSettings("other")); err != nil {
+	return kinds
+}
+
+// Every GitHub request of background work asks the stored state right before it
+// goes out. Each row starts one background entry as the server does and lists
+// the requests that it makes in a live workspace. For each of these requests
+// the case then holds its answer, archives the workspace with no notice, lets
+// the answer go, and requires that no other request follows, also when a
+// restore came before the answer. What the entry recorded is then the start of
+// what the live entry records, so a refusal is never a failure of GitHub, a
+// result, or a success.
+func TestArchiveGitHubGate(t *testing.T) {
+	for _, entry := range []struct {
+		name string
+		// head is the commit of the pull request.
+		head  string
+		seed  func(*gateRig)
+		start func(*gateRig)
+		// among names requests that the live entry must make.
+		among []string
+		// kept is the request after which the entry finishes its record, although
+		// a later request is refused.
+		kept string
+	}{
+		{"start-up checks", gateMoved, (*gateRig).approved, func(g *gateRig) { g.lifecycle.startupReads() }, slices.Concat(gatePolicyRead, gatePolicyRead), ""},
+		{"timed read", gateMoved, func(g *gateRig) {
+			g.approved()
+			g.hub.Publish(changes.Notice{Workspace: "alpha", Kind: changes.Task, TaskID: "alpha-task"})
+			g.step("task")
+		}, func(g *gateRig) {
+			g.forge.advance(2 * dispatch.GitHubFallbackInterval)
+			g.forge.fires <- g.forge.now()
+			g.step("fire")
+		}, slices.Concat(gatePolicyRead, gatePolicyRead), ""},
+		{"monitor", gateHead, nil, func(g *gateRig) {
+			g.deliver("push", `{"ref":"refs/heads/main","repository":{"full_name":"acme/app"}}`)
+		}, []string{"GET /repos/acme/app/commits/main", "GET /repos/acme/app/commits page 1"}, ""},
+		{"clock pass", gateHead, func(g *gateRig) {
+			received(g.t, "the first clock pass", g.forge.clocks)
+			g.approved()
+			ctx := store.WithWorkspace(g.ctx, "alpha")
+			if _, err := g.st.RecordCheckStatusDeadline(ctx, "alpha-task", gateHead, time.Now().Add(-time.Minute), core.Event{TaskID: "alpha-task", Kind: store.EventCheckPending, Payload: core.JSONPayload(map[string]any{"head_sha": gateHead, "reason": "pending"})}); err != nil {
+				g.t.Fatal(err)
+			}
+		}, func(g *gateRig) {
+			g.forge.advance(time.Minute)
+			g.hub.Publish(changes.Notice{Workspace: "alpha", Kind: changes.Deadline})
+			received(g.t, "the clock pass", g.forge.clocks)
+		}, []string{gateChecks + "/check-runs", gateChecks + "/status", gateMerge}, ""},
+		{"checks delivery", gateHead, (*gateRig).approved, func(g *gateRig) {
+			g.deliver("check_suite", `{"action":"completed","check_suite":{"head_sha":"`+gateHead+`","head_branch":"conveyor/alpha-task","pull_requests":[{"head":{"ref":"conveyor/alpha-task"}}]},"repository":{"full_name":"acme/app"}}`)
+		}, []string{gateChecks + "/check-runs", gateChecks + "/status", gateMerge}, ""},
+		{"issue intake poll", gateHead, nil, func(g *gateRig) {
+			g.lifecycle.pollIssues(g.d.PollOnce)(store.WithWorkspace(g.ctx, "alpha"))
+		}, slices.Concat([]string{"GET /repos/acme/app/issues"}, gateIssueWrites), gateIssueWrites[2]},
+		{"ready issue delivery", gateHead, nil, func(g *gateRig) {
+			g.deliver("issues", readyIssue(7))
+		}, gateIssueWrites, gateIssueWrites[2]},
+		{"feedback of a deployment", gateHead, func(g *gateRig) {
+			ctx := store.WithWorkspace(g.owner, "alpha")
+			if _, err := g.st.CreateEnvironment(ctx, store.EnvironmentInput{Name: "Production", GitHubEnvironments: []string{"production"}, TrackedBranches: map[string]string{"app": "main"}}); err != nil {
+				g.t.Fatal(err)
+			}
+		}, func(g *gateRig) {
+			g.deliver("deployment_status", `{"deployment_status":{"state":"success","environment":"production","created_at":"2026-12-24T10:00:00Z"},"deployment":{"sha":"`+gateHead+`"},"repository":{"full_name":"acme/app"}}`)
+		}, []string{"GET /repos/acme/app/commits/heads/main", "GET /repos/acme/app/compare/" + gateHead + "..." + gateBase + " page 1"}, ""},
+	} {
+		t.Run(entry.name, func(t *testing.T) {
+			prepare := func(t *testing.T) *gateRig {
+				g := newGateRig(t, entry.head)
+				g.awaitRunning()
+				if entry.seed != nil {
+					entry.seed(g)
+				}
+				if early := g.forge.seen(); len(early) != 0 {
+					t.Fatalf("requests before the entry: %v", early)
+				}
+				return g
+			}
+			g := prepare(t)
+			entry.start(g)
+			live, recorded := g.forge.seen(), g.record()
+			g.stop()
+			rest := entry.among
+			for _, request := range live {
+				if len(rest) > 0 && request == rest[0] {
+					rest = rest[1:]
+				}
+			}
+			if len(live) < 3 || len(rest) != 0 {
+				t.Fatalf("the live entry made %v, and %v is missing", live, rest)
+			}
+			for at := 1; at < len(live); at++ {
+				for _, restored := range []bool{false, true} {
+					t.Run(fmt.Sprintf("%d restored=%t", at, restored), func(t *testing.T) {
+						g := prepare(t)
+						g.forge.hold(at)
+						done := make(chan struct{})
+						go func() {
+							defer close(done)
+							entry.start(g)
+						}()
+						received(t, "request "+live[at-1], g.forge.held)
+						g.archive("alpha", "alpha")
+						if restored {
+							g.restore("alpha")
+						}
+						close(g.forge.release)
+						received(t, "the end of the entry", done)
+						if got := g.forge.seen(); !slices.Equal(got, live[:at]) {
+							t.Fatalf("after an archive during %s the entry sent %v, want nothing more", live[at-1], got[min(at, len(got)):])
+						}
+						if got := g.record(); len(got) > len(recorded) || !slices.Equal(got, recorded[:len(got)]) {
+							t.Fatalf("after an archive during %s the entry recorded %v, want a start of %v", live[at-1], got, recorded)
+						} else if live[at-1] == entry.kept && len(got) != len(recorded) {
+							t.Fatalf("after an archive during %s the entry recorded %v, want all of %v: nothing lists the issue again", live[at-1], got, recorded)
+						}
+					})
+				}
+			}
+		})
+	}
+}
+
+// A clock pass that waits for a task through a whole archive and restore does
+// nothing for the old run: it reads no check, it keeps the deadline, and none of
+// its later passes runs. The next fire is admitted in the new run and reads the
+// check once. The pass and its run come from the queue's own alarm.
+func TestArchiveClockPass(t *testing.T) {
+	g := newGateRig(t, gateHead)
+	g.awaitRunning()
+	if err := received(t, "the first clock pass", g.forge.clocks); err != nil {
 		t.Fatal(err)
 	}
-	if open, err := r.lifecycle.open(unknown, "other"); open || !errors.Is(err, store.ErrWorkspaceRunUnknown) {
-		t.Fatalf("a workspace that the server had not read: open=%t err=%v, want ErrWorkspaceRunUnknown", open, err)
+	g.approved()
+	ctx := store.WithWorkspace(g.ctx, "alpha")
+	if _, err := g.st.RecordCheckStatusDeadline(ctx, "alpha-task", gateHead, time.Now().Add(-time.Minute), core.Event{TaskID: "alpha-task", Kind: store.EventCheckPending, Payload: core.JSONPayload(map[string]any{"head_sha": gateHead, "reason": "pending"})}); err != nil {
+		t.Fatal(err)
+	}
+	g.trace.clear()
+	fire := func() {
+		g.forge.advance(time.Minute)
+		g.hub.Publish(changes.Notice{Workspace: "alpha", Kind: changes.Deadline})
+	}
+	recorded := g.record()
+	err := g.st.WithTaskSideEffectLock(ctx, "alpha-task", func(context.Context) error {
+		fire()
+		reached(t, "the clock pass does not wait for the task", func() bool { return lifecycleStack("dispatch.(*Dispatcher).fireCheckStatusDeadline") })
+		g.archive("alpha", "alpha")
+		g.restore("alpha")
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := received(t, "the end of the old clock pass", g.forge.clocks); !store.WorkspaceWorkOver(err) {
+		t.Fatalf("the old clock pass = %v, want the refusal of an ended run", err)
+	}
+	task, err := g.st.GetTask(ctx, "alpha-task")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := g.record(); len(g.forge.seen()) != 0 || task.CheckStatusDeadline == nil || !slices.Equal(got, recorded) || slices.Contains(g.trace.of("alpha"), "after the deadlines") {
+		t.Fatalf("the old clock pass sent %v, left the deadline %v, recorded %v, and ran %v", g.forge.seen(), task.CheckStatusDeadline, got[len(recorded):], g.trace.of("alpha"))
+	}
+	fire()
+	if err := received(t, "the clock pass of the new run", g.forge.clocks); err != nil {
+		t.Fatal(err)
+	}
+	if task, err = g.st.GetTask(ctx, "alpha-task"); err != nil || task.State != core.TaskMerged || !slices.Contains(g.trace.of("alpha"), "after the deadlines") {
+		t.Fatalf("after the new pass the task is %s err=%v steps=%v", task.State, err, g.trace.of("alpha"))
+	}
+	if reads := slices.DeleteFunc(g.forge.seen(), func(request string) bool { return request != gateChecks+"/check-runs" }); len(reads) != 1 {
+		t.Fatalf("%d check reads after the restore, want 1", len(reads))
 	}
 }
 
-type failedStates struct{ err error }
+// An issue that waits for another one's intake through a whole archive and
+// restore creates no task and moves no label, whether a delivery or a poll
+// brought it. A fresh delivery takes it in once.
+func TestArchiveIssueWait(t *testing.T) {
+	for name, start := range map[string]func(*gateRig){
+		"delivery": func(g *gateRig) { g.deliver("issues", readyIssue(7)) },
+		"poll": func(g *gateRig) {
+			g.lifecycle.pollIssues(g.d.PollOnce)(store.WithWorkspace(g.ctx, "alpha"))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			g := newGateRig(t, gateHead)
+			g.awaitRunning()
+			// The first issue holds the intake while GitHub creates its label:
+			// a token, two pages of repositories, and the label.
+			g.forge.hold(4)
+			ended := make(chan struct{}, 2)
+			run := func(work func(*gateRig)) {
+				go func() {
+					work(g)
+					ended <- struct{}{}
+				}()
+			}
+			run(func(g *gateRig) { g.deliver("issues", readyIssue(8)) })
+			received(t, "the label of the first issue", g.forge.held)
+			run(start)
+			reached(t, "the second issue does not wait for the intake", func() bool { return stackCount("dispatch.(*Dispatcher).TakeInReadyIssue(") == 2 })
+			before := g.forge.seen()
+			g.archive("alpha", "alpha")
+			g.restore("alpha")
+			close(g.forge.release)
+			received(t, "the end of the first issue", ended)
+			received(t, "the end of the second issue", ended)
+			if got, tasks := g.forge.seen(), g.issueTasks(); !slices.Equal(got, before) || len(tasks) != 1 || tasks["github:acme/app#8"] == "" {
+				t.Fatalf("after the restore the old work sent %v and left the tasks %v, want no request and only the first issue's task", got[len(before):], tasks)
+			}
+			g.deliver("issues", readyIssue(7))
+			if tasks := g.issueTasks(); tasks["github:acme/app#7"] != core.TaskQueued || len(tasks) != 2 {
+				t.Fatalf("after a fresh delivery the tasks are %v, want the second issue taken in once", tasks)
+			}
+		})
+	}
+}
 
-func (f failedStates) WorkspaceArchived(context.Context, string) (bool, error) { return false, f.err }
+func stackCount(frame string) int {
+	buffer := make([]byte, 4<<20)
+	return strings.Count(string(buffer[:runtime.Stack(buffer, true)]), frame)
+}
 
-func (f failedStates) WorkspaceRunStates(context.Context, ...string) (map[string]store.WorkspaceRunState, error) {
-	return nil, f.err
+// A delivery belongs to the run in which the receiver took it, before it
+// recorded it. A whole archive and restore between the record and the work
+// therefore ends it. It stays recorded, and a new delivery works.
+func TestArchiveDeliveryRun(t *testing.T) {
+	g := newGateRig(t, gateHead)
+	g.awaitRunning()
+	deliveries := g.server.GitHubWebhooks
+	g.server.GitHubWebhooks = heldDeliveries{deliveries, func() {
+		g.archive("alpha", "alpha")
+		g.restore("alpha")
+	}}
+	if code := g.deliverAs("old", "issues", readyIssue(7)); code != http.StatusAccepted || len(g.forge.seen()) != 0 || len(g.issueTasks()) != 0 {
+		t.Fatalf("the old delivery: status=%d requests=%v tasks=%v, want 202 and no work", code, g.forge.seen(), g.issueTasks())
+	}
+	g.server.GitHubWebhooks = deliveries
+	if code := g.deliverAs("old", "issues", readyIssue(7)); code != http.StatusOK || len(g.issueTasks()) != 0 {
+		t.Fatalf("the old delivery again: status=%d tasks=%v, want 200 for a recorded one and no work", code, g.issueTasks())
+	}
+	if code := g.deliverAs("new", "issues", readyIssue(7)); code != http.StatusAccepted || g.issueTasks()["github:acme/app#7"] != core.TaskQueued {
+		t.Fatalf("a new delivery: status=%d tasks=%v, want the issue taken in", code, g.issueTasks())
+	}
+
+	// An unreadable state is neither live nor archived. A delivery that comes
+	// then is not recorded, and one whose work meets it is forgotten after its
+	// attempts, so GitHub can send both again.
+	for name, during := range map[string]func(){
+		"before":      func() { g.unread.Store(true) },
+		"at the work": func() { g.server.GitHubWebhooks = heldDeliveries{deliveries, func() { g.unread.Store(true) }} },
+	} {
+		sent := len(g.forge.seen())
+		during()
+		want := http.StatusInternalServerError
+		if name != "before" {
+			want = http.StatusAccepted
+		}
+		if code := g.deliverAs(name, "issues", readyIssue(9)); code != want || len(g.forge.seen()) != sent || len(g.issueTasks()) != 1 {
+			t.Fatalf("unreadable %s: status=%d requests=%v tasks=%v, want %d and no work", name, code, g.forge.seen()[sent:], g.issueTasks(), want)
+		}
+		g.unread.Store(false)
+		g.server.GitHubWebhooks = deliveries
+		if code := g.deliverAs(name, "ping", `{}`); code != http.StatusAccepted {
+			t.Fatalf("unreadable %s: the same delivery sent again answers %d, want 202", name, code)
+		}
+	}
+}
+
+// A push whose monitor poll waits for its retry sends nothing more after an
+// archive, also when a restore follows. An unreadable state is no failure of
+// GitHub.
+func TestArchiveMonitorPoll(t *testing.T) {
+	const push = `{"ref":"refs/heads/main","repository":{"full_name":"acme/app"}}`
+	for name, change := range map[string]func(*gateRig){
+		"live":                func(*gateRig) {},
+		"archive":             func(g *gateRig) { g.archive("alpha", "alpha") },
+		"archive and restore": func(g *gateRig) { g.archive("alpha", "alpha"); g.restore("alpha") },
+		"unreadable state":    func(g *gateRig) { g.unread.Store(true) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			g := newGateRig(t, gateHead)
+			g.awaitRunning()
+			failures := 1
+			g.forge.answer = func(request string) *httptest.ResponseRecorder {
+				if request != "GET /repos/acme/app/commits/main" || failures == 0 {
+					return nil
+				}
+				failures--
+				w := httptest.NewRecorder()
+				w.WriteHeader(http.StatusBadGateway)
+				return w
+			}
+			waited := 0
+			g.polls.Sleep = func(ctx context.Context, _ time.Duration) error {
+				if ctx.Err() == nil {
+					waited++
+					change(g)
+				}
+				return ctx.Err()
+			}
+			g.deliver("push", push)
+			want := []string{"POST /app/installations/12/access_tokens", "GET /installation/repositories", "GET /installation/repositories page 2", "GET /repos/acme/app/commits/main"}
+			if name == "live" {
+				want = append(want, "GET /repos/acme/app/commits/main", "GET /repos/acme/app/commits page 1")
+			}
+			recorded := g.record()
+			if got := g.forge.seen(); waited != 1 || !slices.Equal(got, want) {
+				t.Fatalf("after %d waits the push sent %v, want %v after one", waited, got, want)
+			}
+			// The one failure that GitHub did give stays recorded.
+			if retries := slices.DeleteFunc(recorded, func(kind string) bool { return kind != "monitor.retry" && kind != "monitor.terminal_failure" }); len(retries) != 1 {
+				t.Fatalf("recorded failures=%v, want the one that GitHub gave", retries)
+			}
+		})
+	}
 }
