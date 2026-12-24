@@ -5,8 +5,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
+	"github.com/kidus-tiliksew/conveyor/internal/store/postgres/db"
 )
 
 // postgresSeedEvents inserts test-only events with controlled identity
@@ -42,4 +45,11 @@ func postgresSeedEvents(t *testing.T, st *Store, ctx context.Context, base int64
 		out = append(out, e)
 	}
 	return out
+}
+
+// SeedMergeJudgmentHistory appends one task-less workspace event through the
+// normal writer, so a shared case can start from the judgment an earlier
+// release stored. AppendEvent takes only task events.
+func (s *Store) SeedMergeJudgmentHistory(ctx context.Context, event core.Event) error {
+	return s.inTx(ctx, func(_ pgx.Tx, q *db.Queries) error { return insertWorkspaceEvent(ctx, q, event) })
 }
