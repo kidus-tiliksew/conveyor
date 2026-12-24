@@ -1218,10 +1218,10 @@ func TestBackgroundPairTimed(t *testing.T) {
 	if _, fired := fallback.advance(time.Minute); !fired {
 		t.Fatal("the fallback did not fire")
 	}
-	f.requireFix(t, task.ID, backgroundPairHead)
 	// The fire's own pull request pass reads and then locks. It follows the sweep.
 	pass := []string{"read acme/app " + task.ID, "ask " + task.ID, "lock " + task.ID}
 	requireBackgroundPairSteps(t, f.take(), append(backgroundPairFixSteps(task.ID), pass...)...)
+	f.requireFix(t, task.ID, backgroundPairHead)
 	before := f.record(t, task.ID)
 	if _, fired := fallback.advance(time.Minute); !fired {
 		t.Fatal("the fallback did not fire again")
@@ -1303,7 +1303,26 @@ func TestBackgroundPairStart(t *testing.T) {
 					t.Fatalf("%s was not read, and its events are %+v", id, all.Events)
 				}
 			}
+			f.requireSpies(t)
 		})
+	}
+}
+
+// seedActiveFix files an open conflict fix beside a task that stays approved.
+func (f *backgroundPairFixture) seedActiveFix(t *testing.T, id string, claim bool) {
+	t.Helper()
+	job := core.Job{ID: id + "-implement-1", TaskID: id, Stage: core.StageImplement, State: core.JobPending}
+	if err := f.raw.CreateJob(f.ctx, job); err != nil {
+		t.Fatal(err)
+	}
+	if err := storetest.For(f.raw).CreateWorkOrder(f.ctx, core.WorkOrder{ID: job.ID, TaskID: id, JobID: job.ID, Stage: core.StageImplement, State: core.WorkOrderQueued, ReasonCode: "merge-conflict", BaselineSHA: backgroundPairHead}); err != nil {
+		t.Fatal(err)
+	}
+	if !claim {
+		return
+	}
+	if _, err := storetest.For(f.raw).ClaimWorkOrder(f.ctx, job.ID, core.WorkOrderClaim{SessionID: "fixer", ClientToken: "token", Lease: time.Hour}); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -1315,18 +1334,7 @@ func TestBackgroundPairActive(t *testing.T) {
 		t.Run(fmt.Sprintf("claimed=%t", claim), func(t *testing.T) {
 			f := newBackgroundPairFixture()
 			task := f.seed(t, "active", backgroundPairOn)
-			job := core.Job{ID: task.ID + "-implement-1", TaskID: task.ID, Stage: core.StageImplement, State: core.JobPending}
-			if err := f.raw.CreateJob(f.ctx, job); err != nil {
-				t.Fatal(err)
-			}
-			if err := storetest.For(f.raw).CreateWorkOrder(f.ctx, core.WorkOrder{ID: job.ID, TaskID: task.ID, JobID: job.ID, Stage: core.StageImplement, State: core.WorkOrderQueued, ReasonCode: "merge-conflict", BaselineSHA: backgroundPairHead}); err != nil {
-				t.Fatal(err)
-			}
-			if claim {
-				if _, err := storetest.For(f.raw).ClaimWorkOrder(f.ctx, job.ID, core.WorkOrderClaim{SessionID: "fixer", ClientToken: "token", Lease: time.Hour}); err != nil {
-					t.Fatal(err)
-				}
-			}
+			f.seedActiveFix(t, task.ID, claim)
 			if current, err := f.raw.GetTask(f.ctx, task.ID); err != nil || current.State != core.TaskApproved {
 				t.Fatalf("seeded task=%+v err=%v", current, err)
 			}
@@ -1362,6 +1370,7 @@ func TestBackgroundPairActive(t *testing.T) {
 			if orders, err = f.raw.ListTaskWorkOrders(f.ctx, task.ID); err != nil || len(orders) != 2 {
 				t.Fatalf("orders after the first fix ended=%+v err=%v", orders, err)
 			}
+			f.requireSpies(t)
 		})
 	}
 }
@@ -1529,6 +1538,9 @@ func TestBackgroundPairRelist(t *testing.T) {
 				t.Fatalf("readiness=%+v err=%v", readiness, err)
 			}
 		}},
+		{name: "fix already open", gate: backgroundPairOn, state: core.TaskApproved, change: func(t *testing.T, f *backgroundPairFixture, id string) {
+			f.seedActiveFix(t, id, false)
+		}},
 		{name: "listed at the gate, approved with the gate off", gate: backgroundPairOff, atGate: true, state: core.TaskApproved, change: func(t *testing.T, f *backgroundPairFixture, id string) {
 			perform(t, f, id, taskops.Command{Kind: core.TaskInterventionApproveReview})
 		}},
@@ -1554,6 +1566,7 @@ func TestBackgroundPairRelist(t *testing.T) {
 				f.sweep(t, 1)
 				requireBackgroundPairSteps(t, f.take(), append([]string{"changed relist"}, backgroundPairFixSteps(task.ID)[1:]...)...)
 				f.requireFix(t, task.ID, backgroundPairHead)
+				f.requireSpies(t)
 				return
 			}
 			if _, err := f.d.ReconcileMergeReadiness(f.ctx); err != nil {
@@ -1564,6 +1577,7 @@ func TestBackgroundPairRelist(t *testing.T) {
 			if current, err := f.raw.GetTask(f.ctx, task.ID); err != nil || current.State != tc.state {
 				t.Fatalf("task=%+v err=%v, want %s", current, err, tc.state)
 			}
+			f.requireSpies(t)
 		})
 	}
 }

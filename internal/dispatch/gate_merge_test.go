@@ -911,7 +911,7 @@ func TestBackgroundPairBasePush(t *testing.T) {
 				}
 				want := []store.TaskFilter{{States: []core.TaskState{core.TaskApproved, core.TaskAwaiting}, Repositories: []string{local}}}
 				if !reflect.DeepEqual(f.filters, want) {
-					t.Fatalf("filters=%+v, want %+v", f.filters, want)
+					t.Errorf("filters=%+v, want %+v", f.filters, want)
 				}
 				return f.take()
 			}
@@ -941,6 +941,11 @@ func TestBackgroundPairBasePush(t *testing.T) {
 			f.requireFix(t, "other-base", backgroundPairHead)
 			steps = push("acme/other", "refs/heads/main", "other")
 			requireBackgroundPairSteps(t, steps, "ask other-repository", "lock other-repository", "read acme/other other-repository", "merge.blocked other-repository", "create other-repository")
+			// Their repeated pushes start nothing more.
+			others = f.record(t, "other-base", "other-repository")
+			requireBackgroundPairSteps(t, push("acme/app", "refs/heads/main-old", "app"))
+			requireBackgroundPairSteps(t, push("acme/other", "refs/heads/main", "other"))
+			f.requireUnchanged(t, others, "other-base", "other-repository")
 			f.requireUnchanged(t, before, "pushed")
 			f.requireSpies(t)
 		})
@@ -993,6 +998,7 @@ func TestBackgroundPairPushErrors(t *testing.T) {
 		requireBackgroundPairSteps(t, f.take(), backgroundPairFixSteps("first")...)
 		f.requireFix(t, "first", backgroundPairHead)
 		f.requireUnchanged(t, before, "second")
+		f.requireSpies(t)
 	})
 
 	t.Run("only transient failures are joined", func(t *testing.T) {
