@@ -79,6 +79,22 @@ func (s *Store) AuthorizeWorkspaceUsers(ctx context.Context, userIDs []string, w
 	if err != nil {
 		return nil, translateBackendConflict(err)
 	}
+	return readS2BatchPermissions(rows, out, capability)
+}
+
+// s2BatchPermissionRows is the part of a query result that a batch permission
+// read uses, so a test can supply rows that fail partway.
+type s2BatchPermissionRows interface {
+	Next() bool
+	Scan(...any) error
+	Err() error
+	Close() error
+}
+
+// readS2BatchPermissions fills out from one role row per person. A read can
+// stop on an error after it already allowed some people, so an error returns
+// no map: a caller must never act on part of the answers.
+func readS2BatchPermissions(rows s2BatchPermissionRows, out map[string]bool, capability core.Capability) (map[string]bool, error) {
 	defer rows.Close()
 	for rows.Next() {
 		var userID string
@@ -88,7 +104,10 @@ func (s *Store) AuthorizeWorkspaceUsers(ctx context.Context, userIDs []string, w
 		}
 		out[userID] = core.RoleAllows(role, capability)
 	}
-	return out, translateBackendConflict(rows.Err())
+	if err := rows.Err(); err != nil {
+		return nil, translateBackendConflict(err)
+	}
+	return out, nil
 }
 
 // AuthorizeWorkspaceCapabilities issues AuthorizeWorkspace's single binding
