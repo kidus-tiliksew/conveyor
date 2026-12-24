@@ -46,7 +46,142 @@ func (s documentationRefreshNoneStore) CreateTask(ctx context.Context, task core
 	return s.Store.CreateTask(ctx, task)
 }
 
-// Each SQL case owns an isolated schema/database, including cleanup after failure.
+// documentationSingleStore is the one SingleStore database that this test
+// binary creates and migrates. That takes most of a minute on SingleStore, so
+// the cases, which run one after another, share it. Every table but the
+// migration ledger is emptied before each case.
+var documentationSingleStore struct {
+	once   sync.Once
+	err    error
+	admin  *sql.DB
+	name   string
+	tables []string
+	store  *singlestore.Store
+}
+
+// TestMain drops the shared SingleStore database after the last test.
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if err := dropDocumentationSingleStore(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		if code == 0 {
+			code = 1
+		}
+	}
+	os.Exit(code)
+}
+
+func openDocumentationSingleStore(raw string) error {
+	db := &documentationSingleStore
+	cfg, err := mysql.ParseDSN(raw)
+	if err != nil {
+		return err
+	}
+	if !strings.HasSuffix(cfg.DBName, "_test") {
+		return errors.New("SingleStore test database must end in _test")
+	}
+	connector, err := mysql.NewConnector(cfg)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	db.admin = sql.OpenDB(connector)
+	db.admin.SetMaxOpenConns(documentationResetWorkers)
+	db.admin.SetMaxIdleConns(documentationResetWorkers)
+	name := fmt.Sprintf("docgate_%d_test", time.Now().UnixNano())
+	if _, err = db.admin.ExecContext(ctx, "CREATE DATABASE `"+name+"` PARTITIONS 2"); err != nil {
+		return err
+	}
+	db.name = name
+	cfg.DBName = name
+	preparationConnector, err := mysql.NewConnector(cfg)
+	if err != nil {
+		return err
+	}
+	preparation := sql.OpenDB(preparationConnector)
+	defer preparation.Close()
+	createEvents, err := os.ReadFile("../../docs/sql/events-columnstore/01-create.sql")
+	if err != nil {
+		return err
+	}
+	if _, err = preparation.ExecContext(ctx, string(createEvents)); err != nil {
+		return err
+	}
+	if db.store, err = singlestore.Open(ctx, cfg.FormatDSN()); err != nil {
+		return err
+	}
+	rows, err := db.admin.QueryContext(ctx, "SELECT table_name FROM information_schema.tables WHERE table_schema=? AND table_name<>'conveyor_singlestore_migrations' ORDER BY table_name", name)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var table string
+		if err = rows.Scan(&table); err != nil {
+			return err
+		}
+		db.tables = append(db.tables, table)
+	}
+	if err = rows.Err(); err == nil && len(db.tables) == 0 {
+		err = errors.New("the shared SingleStore database has no table to empty")
+	}
+	return err
+}
+
+// documentationResetWorkers bounds the tables that one reset empties at the
+// same time.
+const documentationResetWorkers = 8
+
+// resetDocumentationSingleStore empties every table but the migration ledger.
+// It waits for every started statement, so none can empty a table under the
+// case that follows, and returns every failure.
+func resetDocumentationSingleStore(ctx context.Context) error {
+	db := &documentationSingleStore
+	errs := make([]error, len(db.tables))
+	next := make(chan int)
+	var workers sync.WaitGroup
+	for range documentationResetWorkers {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			for i := range next {
+				if _, err := db.admin.ExecContext(ctx, "DELETE FROM `"+db.name+"`.`"+db.tables[i]+"`"); err != nil {
+					errs[i] = fmt.Errorf("empty %s: %w", db.tables[i], err)
+				}
+			}
+		}()
+	}
+	for i := range db.tables {
+		next <- i
+	}
+	close(next)
+	workers.Wait()
+	return errors.Join(errs...)
+}
+
+func dropDocumentationSingleStore() error {
+	db := &documentationSingleStore
+	if db.admin == nil {
+		return nil
+	}
+	defer db.admin.Close()
+	if db.store != nil {
+		db.store.Close()
+	}
+	if db.name == "" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if _, err := db.admin.ExecContext(ctx, "DROP DATABASE `"+db.name+"`"); err != nil {
+		return fmt.Errorf("drop shared SingleStore test database %s: %w", db.name, err)
+	}
+	return nil
+}
+
+// Each SQL case starts on empty tables: a PostgreSQL case in its own schema,
+// and a SingleStore case in the emptied shared database.
 func documentationCorrectionStore(t *testing.T, backend string) store.Store {
 	t.Helper()
 	if backend == "memory" {
@@ -93,51 +228,14 @@ func documentationCorrectionStore(t *testing.T, backend string) store.Store {
 		if raw == "" {
 			t.Skip("CONVEYOR_TEST_SINGLESTORE_URL is not set")
 		}
-		cfg, err := mysql.ParseDSN(raw)
-		if err != nil {
+		documentationSingleStore.once.Do(func() { documentationSingleStore.err = openDocumentationSingleStore(raw) })
+		if documentationSingleStore.err != nil {
+			t.Fatal(documentationSingleStore.err)
+		}
+		if err := resetDocumentationSingleStore(t.Context()); err != nil {
 			t.Fatal(err)
 		}
-		if !strings.HasSuffix(cfg.DBName, "_test") {
-			t.Fatal("SingleStore test database must end in _test")
-		}
-		connector, err := mysql.NewConnector(cfg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		admin := sql.OpenDB(connector)
-		name := fmt.Sprintf("docgate_%d_test", time.Now().UnixNano())
-		if _, err = admin.ExecContext(t.Context(), "CREATE DATABASE `"+name+"` PARTITIONS 2"); err != nil {
-			admin.Close()
-			t.Fatal(err)
-		}
-		t.Cleanup(func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			if _, err := admin.ExecContext(ctx, "DROP DATABASE `"+name+"`"); err != nil {
-				t.Error(err)
-			}
-			admin.Close()
-		})
-		cfg.DBName = name
-		preparationConnector, err := mysql.NewConnector(cfg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		preparation := sql.OpenDB(preparationConnector)
-		createEvents, err := os.ReadFile("../../docs/sql/events-columnstore/01-create.sql")
-		if err == nil {
-			_, err = preparation.ExecContext(t.Context(), string(createEvents))
-		}
-		preparation.Close()
-		if err != nil {
-			t.Fatal(err)
-		}
-		opened, err := singlestore.Open(t.Context(), cfg.FormatDSN())
-		if err != nil {
-			t.Fatal(err)
-		}
-		st = opened
-		t.Cleanup(opened.Close)
+		st = documentationSingleStore.store
 	}
 	for _, workspace := range []string{"demo", "test"} {
 		ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), workspace)
