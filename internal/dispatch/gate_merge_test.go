@@ -907,7 +907,7 @@ func TestBackgroundPairBasePush(t *testing.T) {
 				t.Helper()
 				f.filters = nil
 				if err := f.d.ApplyBasePushDelivery(f.ctx, repository, ref); err != nil {
-					t.Fatal(err)
+					t.Error(err)
 				}
 				want := []store.TaskFilter{{States: []core.TaskState{core.TaskApproved, core.TaskAwaiting}, Repositories: []string{local}}}
 				if !reflect.DeepEqual(f.filters, want) {

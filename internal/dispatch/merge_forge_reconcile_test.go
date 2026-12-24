@@ -1042,8 +1042,10 @@ func (f *backgroundPairFixture) advance(by time.Duration) {
 
 func (f *backgroundPairFixture) sweep(t *testing.T, want int) {
 	t.Helper()
+	// The steps and the record that the caller reads next say more, so a wrong
+	// count does not end the test.
 	if reconciled, err := f.d.ReconcileMergeReadiness(f.ctx); err != nil || reconciled != want {
-		t.Fatalf("sweep reconciled=%d err=%v, want %d", reconciled, err, want)
+		t.Errorf("sweep reconciled=%d err=%v, want %d", reconciled, err, want)
 	}
 }
 
