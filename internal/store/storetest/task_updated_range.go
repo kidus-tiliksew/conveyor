@@ -197,7 +197,9 @@ func RunTaskUpdatedRangeConformance(t *testing.T, x Fixture) {
 	// pages, and joins pages by position, so both reads must order tasks of
 	// one creation instant by ID and count every match.
 	t.Run("BoardLaneOrder", func(t *testing.T) {
-		const repo = "board-lane-order"
+		// Every task above is in the fixture's other repository, so this one
+		// separates the case. The databases accept only a configured name.
+		const repo = "app"
 		tie := base.Add(-48 * time.Hour).Add(123456 * time.Microsecond)
 		add := func(id string, state core.TaskState, at time.Time, parent string) {
 			t.Helper()
