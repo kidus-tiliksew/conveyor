@@ -135,11 +135,13 @@ for a person (AC-2.4; DEC-125(6)).
   the task's plan work order to match, and keeps every earlier plan version
   readable (AC-3.1).
 - An operator attaches an execution plan to a task at no plan required or
-  planning needed. It becomes the next plan version, the task moves to plan
-  awaiting approval, and any open plan work order is cancelled (AC-3.2).
+  planning needed, with a required reason. It becomes the next plan version,
+  the task moves to plan awaiting approval, and any open plan work order is
+  cancelled (AC-3.2).
 
 Both operator acts need `operate_gates` and are refused while an
-implementation work order of the task is claimed. A change to the workspace
+implementation work order of the task is claimed. A request with a blank or
+missing reason is refused. An act that is refused or fails changes nothing. A change to the workspace
 default never moves an existing task's plan state (AC-3.5; DEC-125(7)).
 
 **Plan versions.** Each plan version records its origin: `plan_order` for a

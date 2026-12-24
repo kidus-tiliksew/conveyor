@@ -17,9 +17,14 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/taskops"
 )
 
+// blankReasonMessage answers a policy change or a plan attach that gives no
+// reason. The route refuses before it looks up the request ID, so nothing is
+// recorded.
+const blankReasonMessage = "A nonblank reason is required. Nothing changed. Send the request again with a reason."
+
 // attachTaskPlan is POST /v1/tasks/{id}/plan under operate_gates. Its strict
-// body is {plan, base_commit, reason, request_id}, base_commit optional. The
-// plan passes the content rules of a submitted plan and base_commit is a full
+// body is {plan, base_commit, reason, request_id}, base_commit optional and
+// reason nonblank. The plan passes the content rules of a submitted plan and base_commit is a full
 // commit ID, as at intake; each refusal answers 400 and records nothing. The
 // backend applies component-plan-state invariant 5's predicate, answering
 // 409, and records the next plan version, cancels the orders the act
@@ -71,6 +76,12 @@ func (s *Server) attachTaskPlan(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		request.BaseCommit = *input.BaseCommit
+	}
+	// The reason comes last among the body checks, so a request that an earlier
+	// check refuses keeps the answer it had before a reason was required.
+	if strings.TrimSpace(input.Reason) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": blankReasonMessage})
+		return
 	}
 	r, releaseRouting := s.holdRouting(r)
 	defer releaseRouting()

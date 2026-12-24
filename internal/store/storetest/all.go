@@ -286,6 +286,17 @@ type Fixture struct {
 	// it. The volatile backend derives the time from its ledger and leaves it
 	// nil. The TaskMapFinishedBound cases require it on a durable backend.
 	SetMapFinishedTimes func(t *testing.T, ctx context.Context, times map[string]time.Time)
+	// PlanActAtomicFault makes the next plan act on one task fail at one step.
+	// PlanActAtomicRows returns every stored record of one task, or, for an
+	// empty task ID, the workspace's own records that a plan act can reach.
+	// Its tables come in a fixed order: the task, its plan versions, orders,
+	// events, jobs, risk records, and replay records. SeedPlanActAtomicReplay
+	// stores a replay record with a blank reason, as an earlier release did. No
+	// public writer or read offers any of them, so each test binary supplies
+	// all three. The PlanStateActs cases require them and never skip.
+	PlanActAtomicFault      func(t *testing.T, ctx context.Context, request PlanActAtomicFaultRequest) PlanActAtomicFault
+	PlanActAtomicRows       func(t *testing.T, ctx context.Context, taskID string) []PlanActAtomicRow
+	SeedPlanActAtomicReplay func(t *testing.T, ctx context.Context, replay PlanActAtomicReplay)
 }
 
 // The tables a RevocationRow comes from.
@@ -494,6 +505,7 @@ func RunAll(t *testing.T, factory Factory) {
 	run("PlanRiskOrders", func(t *testing.T) {
 		RunPlanRiskOrderConformance(t, factory.fresh(t, nil))
 	})
+	run("PlanStateActs", func(t *testing.T) { RunPlanStateActConformance(t, factory.fresh(t, nil)) })
 	run("LifecycleCorrections", func(t *testing.T) { runLifecycleCorrections(t, factory) })
 	run("LifecycleRules", func(t *testing.T) { RunLifecycleRules(t, factory.fresh(t, nil)) })
 	run("TaskApprovals", func(t *testing.T) {
