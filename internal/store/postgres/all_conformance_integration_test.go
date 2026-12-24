@@ -19,7 +19,9 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/changes"
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/dispatch"
 	"github.com/kidus-tiliksew/conveyor/internal/httpapi"
+	"github.com/kidus-tiliksew/conveyor/internal/queue"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/store/dbmetrics"
 	"github.com/kidus-tiliksew/conveyor/internal/store/postgres/db"
@@ -231,7 +233,27 @@ func TestPostgresConformanceIntegration(t *testing.T) {
 				if err != nil || tag.RowsAffected() == 0 {
 					t.Fatalf("restore superseded delivery: %v, rows %d", err, tag.RowsAffected())
 				}
-			}, DeliveryPassSkipsHeldKeys: true, RestoreHistoricalDelivery: func(t *testing.T, ctx context.Context, taskID string, generation int, state, errorClass string, next *time.Time) {
+			}, DeliveryPassSkipsHeldKeys: true, HoldDeliveryKey: func(t *testing.T, ctx context.Context, key string) func() {
+				t.Helper()
+				tx, err := st.pool.Begin(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err = lockVerificationDeliveryTx(ctx, tx, key); err != nil {
+					t.Fatal(err)
+				}
+				return func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }
+			}, SummaryWorker: func(st store.Store, cfg *config.Config, forge storetest.SummaryForge) queue.Registration {
+				d := dispatch.New(st, cfg, nil)
+				d.ReadVerificationPR, d.WriteVerificationPR = forge.Read, forge.Write
+				d.WorkspaceGitHubApps, d.GitHubApps = forge.Apps, forge.Client
+				for _, registration := range d.Registrations(nil) {
+					if registration.Kind == (queue.VerificationPublicationArgs{}).Kind() {
+						return registration
+					}
+				}
+				panic("the daemon registers no verification summary job")
+			}, RestoreHistoricalDelivery: func(t *testing.T, ctx context.Context, taskID string, generation int, state, errorClass string, next *time.Time) {
 				t.Helper()
 				var raw []byte
 				if err := st.pool.QueryRow(ctx, `SELECT body FROM verification_publication_deliveries WHERE workspace_id=$1 AND task_id=$2 AND generation=$3 AND state='superseded'`, workspace, taskID, generation).Scan(&raw); err != nil {

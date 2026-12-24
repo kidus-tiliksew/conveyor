@@ -589,6 +589,13 @@ func roundChoices() []ChoiceSpec {
 	}
 }
 
+// deliveryRetryChoices is the act that answers a stopped verification summary.
+func deliveryRetryChoices() []ChoiceSpec {
+	return []ChoiceSpec{
+		{ID: "retry_delivery", Label: "Retry summary", Effect: "Retries every failed verification summary of this task.", Method: "POST", Path: "/v1/tasks/{id}/verification/deliveries/retry", Capability: core.CapabilityRecoverWork},
+	}
+}
+
 func dependencyChoices() []ChoiceSpec {
 	return []ChoiceSpec{
 		{ID: "remove_dependency", Label: "Remove dependency", Effect: "Removes the blocking dependency.", Method: "DELETE", Path: "/v1/tasks/{id}/dependencies/{dependency_id}", Capability: core.CapabilityOperateGates},

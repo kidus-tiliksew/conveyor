@@ -123,9 +123,9 @@ var observeTaskEventCounterRecovery atomic.Pointer[func(ws string, err error)]
 
 // commitTx is the only commit of a store transaction that registered notice
 // state (change_notices_positions_test.go, TestTaskEventCommitSites): withTx,
-// RunVerificationDelivery, the per-key transactions of a verification
-// delivery pass, and the dismissal archive repair. It advances every
-// workspace the transaction wrote a task event in, then commits. The caller
+// the per-key transactions of a verification delivery pass, and the dismissal
+// archive repair. It advances every workspace the transaction wrote a task
+// event in, then commits. The caller
 // publishes or drops the notices with finishNotices.
 func commitTx(ctx context.Context, tx *sql.Tx) error {
 	if err := flushTaskActivityMarkers(ctx, tx); err != nil {

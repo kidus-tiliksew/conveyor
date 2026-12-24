@@ -185,19 +185,37 @@ type DispositionInput struct {
 
 // Markers are the activity facts the assembler already folded.
 type Markers struct {
-	ForgeFailure             bool
-	ReviewRecovery           bool
-	InterruptedReview        bool
-	UserChangesRequested     bool
-	ParkCommand              string
-	VerificationHoldDeadline *time.Time
-	VerificationDisposition  bool
-	CheckpointDecision       bool
-	Checkpoint               string
-	CheckpointClass          string
-	Citations                []core.WorkOrderAuthorityConflictCitation
-	ReleaseOutcome           string
+	ForgeFailure bool
+	// StoppedVerificationDelivery is set when the forge failure is a
+	// verification summary that Conveyor stopped retrying.
+	StoppedVerificationDelivery *StoppedVerificationDelivery
+	ReviewRecovery              bool
+	InterruptedReview           bool
+	UserChangesRequested        bool
+	ParkCommand                 string
+	VerificationHoldDeadline    *time.Time
+	VerificationDisposition     bool
+	CheckpointDecision          bool
+	Checkpoint                  string
+	CheckpointClass             string
+	Citations                   []core.WorkOrderAuthorityConflictCitation
+	ReleaseOutcome              string
 }
+
+// StoppedVerificationDelivery is a verification summary that did not reach the
+// pull request and that Conveyor no longer retries. ErrorMessage is the fixed
+// text of the class, never GitHub's own.
+type StoppedVerificationDelivery struct {
+	ErrorClass   string `json:"error_class"`
+	ErrorMessage string `json:"error_message"`
+	// AutomaticRounds is how many automatic rounds the delivery had in its
+	// recovery window before it stopped: none or one.
+	AutomaticRounds int `json:"automatic_rounds"`
+}
+
+// StoppedDelivery is the reason code and catalogue variant of a forge failure
+// that is a stopped verification summary.
+const StoppedDelivery = "verification_delivery_stopped"
 
 // Reason codes and catalogue variants of a merging task whose last check-status
 // read went unanswered.
@@ -499,6 +517,9 @@ type Details struct {
 	CheckHoldReason  string     `json:"check_hold_reason,omitempty"`
 	CheckReadFailure string     `json:"check_read_failure,omitempty"`
 	CheckRemedy      string     `json:"check_remedy,omitempty"`
+	// VerificationDelivery is present only on a forge failure that is a stopped
+	// verification summary.
+	VerificationDelivery *StoppedVerificationDelivery `json:"verification_delivery,omitempty"`
 }
 
 // Compact is the list-item shape. Label is the same catalogue entry as the full shape.

@@ -98,7 +98,9 @@ type deadlineFields struct {
 //     alarm fires at once. A dismissal can remove the last proposal that held
 //     an answered stop (component-durable-queue rule 7);
 //   - a merge.check_pending event raises the deadline its payload records
-//     (req-quiet-idle-runtime AC-2.4), a failed read's included.
+//     (req-quiet-idle-runtime AC-2.4), a failed read's included;
+//   - a verification summary's failed round raises the time of its automatic
+//     round. A stopped one raises none.
 //
 // The time is in-process only; a peer receives the notice without it.
 func EventDeadlineNotice(workspace, kind string, payload json.RawMessage, at time.Time) (changes.Notice, bool) {
@@ -121,6 +123,14 @@ func EventDeadlineNotice(workspace, kind string, payload json.RawMessage, at tim
 			at = time.Now().UTC()
 		}
 		return notice(at.Add(VerificationUploadLifetime))
+	case VerificationDeliveryFailedEvent:
+		var failed struct {
+			NextAttemptAt time.Time `json:"next_attempt_at"`
+		}
+		if json.Unmarshal(payload, &failed) != nil || failed.NextAttemptAt.IsZero() {
+			return changes.Notice{}, false
+		}
+		return notice(failed.NextAttemptAt)
 	case EventCheckPending:
 		var recorded struct {
 			Deadline time.Time `json:"deadline"`

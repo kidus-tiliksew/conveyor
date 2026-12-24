@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -237,5 +238,44 @@ func TestLatestForgeFailureMergeTakeoverKeepsIndependentFailures(t *testing.T) {
 				t.Fatalf("failure=%+v, want the issue publication failure", failure)
 			}
 		})
+	}
+}
+
+// A stopped verification summary is read per pull request, and its own retry,
+// publication or newer summary ends it. It stands before another failure, which
+// stays open behind it.
+func TestLatestForgeFailureStoppedSummary(t *testing.T) {
+	base := time.Date(2026, 12, 24, 9, 0, 0, 0, time.UTC)
+	var id int64
+	at := func(kind string, payload map[string]any) core.Event {
+		id++
+		return core.Event{ID: id, Kind: kind, At: base.Add(time.Duration(id) * time.Minute), Payload: core.JSONPayload(payload)}
+	}
+	stop := func(pr string, generation int) core.Event {
+		return at(VerificationDeliveryFailedEvent, map[string]any{"pr_key": pr, "generation": generation, "error_class": "auth", "automatic_rounds": 1})
+	}
+	issue := at("github_issue.publication_failed", map[string]any{"forge_error_category": "transport", "last_error": "issue"})
+	first, second := stop("pr-1", 1), stop("pr-2", 1)
+	laterIssue := at("github_issue.publication_failed", map[string]any{"forge_error_category": "transport", "last_error": "issue"})
+	open := []core.Event{issue, first, second, laterIssue}
+	requireStop := func(label string, events []core.Event, pr string) {
+		t.Helper()
+		got := LatestForgeFailure(events)
+		if got == nil || got.VerificationDelivery == nil || got.VerificationDelivery.PRKey != pr || got.Category != "auth" || got.Detail != "Workspace GitHub App access is unavailable." || !got.AutomaticRetryExhausted || got.VerificationDelivery.AutomaticRounds != 1 {
+			t.Fatalf("%s: %+v", label, got)
+		}
+	}
+	requireStop("newest stop first", open, "pr-2")
+	for _, kind := range []string{VerificationDeliveryRetryEvent, VerificationDeliveryPublishedEvent} {
+		requireStop(kind+" ends one pull request's stop", append(slices.Clone(open), at(kind, map[string]any{"pr_key": "pr-2", "generation": 1})), "pr-1")
+	}
+	replaced := append(slices.Clone(open), at(VerificationDeliveryPlannedEvent, map[string]any{"pr_key": "pr-2", "generation": 2}))
+	requireStop("a newer summary ends the older one's stop", replaced, "pr-1")
+	requireStop("a late stop of a replaced summary counts for nothing", append(slices.Clone(replaced), stop("pr-2", 1)), "pr-1")
+	requireStop("a stop of the newer summary counts", append(slices.Clone(replaced), stop("pr-2", 2)), "pr-2")
+	timed := at(VerificationDeliveryFailedEvent, map[string]any{"pr_key": "pr-1", "generation": 1, "error_class": "forge", "next_attempt_at": base})
+	rest := append(slices.Clone(replaced), timed)
+	if got := LatestForgeFailure(rest); got == nil || got.VerificationDelivery != nil || got.Surface != "GitHub issue publication" {
+		t.Fatalf("with no stop left: %+v", got)
 	}
 }

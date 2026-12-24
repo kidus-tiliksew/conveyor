@@ -19,16 +19,26 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/eventlog"
 	"github.com/kidus-tiliksew/conveyor/internal/queue"
 	"github.com/kidus-tiliksew/conveyor/internal/queue/logqueue"
+	"github.com/kidus-tiliksew/conveyor/internal/taskops"
 )
 
-// VerificationDeliveryStore owns PR delivery (component-verification-publication) independently of verification
-// execution. Every callback holds the same backend lock used by intent creation.
-// Forge failures are saved with a fixed public classification, never raw errors.
+// VerificationDeliveryStore owns the delivery of verification summaries to pull
+// requests, apart from verification execution. Forge failures are saved with a
+// fixed public classification, never raw errors.
 type VerificationDeliveryStore interface {
 	RecordVerificationPullRequest(context.Context, core.Event) error
 	TranslateVerificationPublication(context.Context, VerificationPublication) error
+	// RunVerificationDelivery gives the callback the pull request's newest
+	// delivery. The callback holds no lock, so it may call GitHub. Each save,
+	// the "check" save included, takes the pull request's lock for one short
+	// transaction and returns ErrVerificationConflict when the stored row is
+	// no longer the one the callback last saw.
 	RunVerificationDelivery(context.Context, queue.VerificationPublicationArgs, func(*core.VerificationDelivery, func(string, core.VerificationDelivery) error) error) error
 	ReconcileVerificationDeliveries(context.Context) error
+	// RetryVerificationDeliveriesCommand is a person's retry of every failed
+	// newest delivery of the task. It returns the retried delivery IDs, and a
+	// repeated request ID of the same person returns the first answer.
+	RetryVerificationDeliveriesCommand(ctx context.Context, lease taskops.TaskLease, taskID, requestID string) ([]string, error)
 }
 
 type VerificationPR struct {
@@ -162,6 +172,7 @@ func PrepareVerificationDelivery(ws, task string, pr VerificationPR, rows []Veri
 					return nil, nil, err
 				}
 				prev.State = nextState
+				prev.NextAttemptAt = nil
 				prev.UpdatedAt = now
 				updates = append(updates, prev)
 			}
@@ -255,23 +266,32 @@ func AdvanceVerificationDelivery(old core.VerificationDelivery, command string, 
 	if len(next.ObservedHead) > 160 || len(next.ObservedDigest) > 64 {
 		return old, ErrVerificationInvalid
 	}
-	switch next.ErrorClass {
-	case "":
-		next.ErrorMessage = ""
-	case "auth":
-		next.ErrorMessage = "Workspace GitHub App access is unavailable."
-	case "head_mismatch":
-		next.ErrorMessage = "Pull request head differs from the publication target."
-	case "readback_mismatch":
-		next.ErrorMessage = "The managed verification region did not match on readback."
-	case "forge":
-		next.ErrorMessage = "GitHub publication could not be verified."
-	default:
+	message, known := verificationDeliveryErrorMessage(next.ErrorClass)
+	if !known {
 		return old, ErrVerificationInvalid
 	}
+	next.ErrorMessage = message
 	next.State = state
 	next.UpdatedAt = now
 	return next, nil
+}
+
+// verificationDeliveryErrorMessage is the one fixed text of an error class, so
+// no caller ever repeats GitHub's own text.
+func verificationDeliveryErrorMessage(class string) (string, bool) {
+	switch class {
+	case "":
+		return "", true
+	case "auth":
+		return "Workspace GitHub App access is unavailable.", true
+	case "head_mismatch":
+		return "Pull request head differs from the publication target.", true
+	case "readback_mismatch":
+		return "The managed verification region did not match on readback.", true
+	case "forge":
+		return "GitHub publication could not be verified.", true
+	}
+	return "", false
 }
 
 func JoinVerificationDelivery(item *VerificationReadItem, d core.VerificationDelivery) error {
@@ -299,6 +319,9 @@ func JoinVerificationDelivery(item *VerificationReadItem, d core.VerificationDel
 	meta["error_message"] = d.ErrorMessage
 	if d.NextAttemptAt != nil {
 		meta["next_attempt_at"] = d.NextAttemptAt.UTC().Format(time.RFC3339Nano)
+	}
+	if !d.AutomaticReenqueueAt.IsZero() {
+		meta["automatic_reenqueue_at"] = d.AutomaticReenqueueAt.UTC().Format(time.RFC3339Nano)
 	}
 	for k, v := range meta {
 		bounded, cut := verificationReadBound(v)
@@ -334,10 +357,11 @@ func VerificationDeliveryMaxGeneration(ds []core.VerificationDelivery) int {
 
 // ConvergeVerificationDelivery moves one due row given the newest generation
 // for its pull-request key. Older pending, retrying and failed rows supersede
-// and drop any scheduled retry, so they leave the due window for good
-// (component-verification-publication invariants 5, 19 and 27); a terminal
-// head mismatch never schedules another automatic retry.
-func ConvergeVerificationDelivery(d core.VerificationDelivery, latestGeneration int, now time.Time) (core.VerificationDelivery, bool, error) {
+// and drop any scheduled retry, so they leave the due window for good; a
+// head mismatch never schedules another automatic retry. A due failed row gets
+// its automatic round only when rule still allows one, and otherwise drops its
+// retry time, so it stops and never comes due again.
+func ConvergeVerificationDelivery(d core.VerificationDelivery, latestGeneration int, rule VerificationDeliveryRule, now time.Time) (core.VerificationDelivery, bool, error) {
 	if d.Generation < latestGeneration {
 		switch d.State {
 		case "pending", "retrying", "failed":
@@ -366,10 +390,16 @@ func ConvergeVerificationDelivery(d core.VerificationDelivery, latestGeneration 
 		if d.NextAttemptAt == nil || d.NextAttemptAt.After(now) {
 			return d, false, nil
 		}
+		if !rule.AutomaticRoundDue(d, now) {
+			d.NextAttemptAt = nil
+			d.UpdatedAt = now
+			return d, false, nil
+		}
 		updated, err := AdvanceVerificationDelivery(d, "retry", d, now)
 		if err != nil {
 			return d, false, err
 		}
+		updated.AutomaticReenqueueAt = now.UTC().Truncate(time.Microsecond)
 		return updated, true, nil
 	}
 	return d, false, nil
@@ -393,14 +423,25 @@ func VerificationDeliveryDiscardStops(read core.VerificationDelivery, job logque
 
 // ReconcileVerificationDeliveryRow converges one delivery row that a reconcile
 // pass read again under its pull-request lock, given the newest generation of
-// that key. put saves a changed row. Every log call uses ctx, so a SQL backend
-// passes its transaction-bound context and the row write, the enqueue and the
-// queue reads commit together. repaired reports a pending or retrying row that
-// had no unfinished job and got one; discarded reports a row a discarded job
-// stopped. Both are reported after the commit
-// (component-verification-publication invariants 19, 26 and 27).
-func ReconcileVerificationDeliveryRow(ctx context.Context, log eventlog.Store, read core.VerificationDelivery, latestGeneration int, now time.Time, put func(core.VerificationDelivery) error) (repaired, discarded bool, err error) {
-	next, enqueue, err := ConvergeVerificationDelivery(read, latestGeneration, now)
+// that key. rule answers whether an automatic round is allowed and is read only
+// for a due failed row or a stop. write saves a changed row together with the task event
+// that records the change, or with nil when the change needs none. Every log
+// call uses ctx, so a SQL backend passes its transaction-bound context and the
+// row write, the event, the enqueue and the queue reads commit together.
+// repaired reports a pending or retrying row that had no unfinished job and got
+// one; discarded reports a row a discarded job stopped. Both are reported after
+// the commit.
+//
+// The enqueue comes before the write: the memory store cannot roll back, and an
+// automatic round whose old job is still finishing must change nothing.
+func ReconcileVerificationDeliveryRow(ctx context.Context, log eventlog.Store, read core.VerificationDelivery, latestGeneration int, now time.Time, rule func() (VerificationDeliveryRule, error), write func(core.VerificationDelivery, *core.Event) error) (repaired, discarded bool, err error) {
+	var allowed VerificationDeliveryRule
+	if read.Generation >= latestGeneration && read.State == "failed" && read.ErrorClass != "head_mismatch" && read.NextAttemptAt != nil && !read.NextAttemptAt.After(now) {
+		if allowed, err = rule(); err != nil {
+			return false, false, err
+		}
+	}
+	next, enqueue, err := ConvergeVerificationDelivery(read, latestGeneration, allowed, now)
 	if err != nil {
 		return false, false, err
 	}
@@ -416,45 +457,52 @@ func ReconcileVerificationDeliveryRow(ctx context.Context, log eventlog.Store, r
 			if err != nil {
 				return false, false, err
 			}
+			if allowed, err = rule(); err != nil {
+				return false, false, err
+			}
 			enqueue = false
 			discarded = true
 		}
 	}
+	if enqueue {
+		// Enqueue reads the stream again and adds no job while one is
+		// unfinished, so a row whose job became active after the due read
+		// gets no second job.
+		inserted, enqueueErr := logqueue.Enqueue(ctx, log, read.WorkspaceID, a.Kind(), a.UniqueKey(), a, 5, now)
+		if enqueueErr != nil {
+			return false, false, enqueueErr
+		}
+		if read.State == "failed" && !inserted {
+			return false, false, ErrVerificationDeliveryBusy
+		}
+		repaired = inserted && read.State != "failed"
+	}
 	if VerificationDeliveryNeedsWrite(read, next) {
-		if err = put(next); err != nil {
+		if err = write(next, verificationDeliveryReconcileEvent(read, next, allowed, now)); err != nil {
 			return false, false, err
 		}
 	}
-	if !enqueue {
-		return false, discarded, nil
-	}
-	// Enqueue reads the stream again and adds no job while one is unfinished,
-	// so a row whose job became active after the due read gets no second job.
-	inserted, err := logqueue.Enqueue(ctx, log, read.WorkspaceID, a.Kind(), a.UniqueKey(), a, 5, now)
-	if err != nil {
-		return false, false, err
-	}
-	return inserted && read.State != "failed", discarded, nil
+	return repaired, discarded, nil
 }
 
 // ErrVerificationDeliveryBusy reports a reconcile pass that skipped at least
-// one pull-request key because another transaction held its lock, such as a
-// delivery handler waiting on GitHub. The pass finished every other key. The
+// one pull-request key, because another transaction held its lock or because
+// the key's old job was still finishing. The pass finished every other key. The
 // caller retries the pass: the order clock job returns the error so the queue
 // runs it again, and the start-up check retries a failed pass in the
-// background (component-verification-publication invariant 12).
-var ErrVerificationDeliveryBusy = errors.New("verification delivery: a pull request's delivery lock is held; the pass will run again")
+// background.
+var ErrVerificationDeliveryBusy = errors.New("verification delivery: a pull request's delivery is busy; the pass will run again")
 
 type verificationDeliveryClockKey struct{}
 
-// WithVerificationDeliveryClock binds the clock a reconcile pass reads to
-// decide which failed rows are due. Tests use it to move past a scheduled
-// next_attempt_at; production leaves it unset and the pass reads time.Now.
+// WithVerificationDeliveryClock binds the clock that every delivery write and
+// the reconcile pass read. Tests use it to move past a scheduled
+// next_attempt_at; production leaves it unset, and time.Now answers.
 func WithVerificationDeliveryClock(ctx context.Context, now func() time.Time) context.Context {
 	return context.WithValue(ctx, verificationDeliveryClockKey{}, now)
 }
 
-// VerificationDeliveryNow is the reconcile pass's current time in UTC.
+// VerificationDeliveryNow is the delivery code's current time in UTC.
 func VerificationDeliveryNow(ctx context.Context) time.Time {
 	if now, ok := ctx.Value(verificationDeliveryClockKey{}).(func() time.Time); ok && now != nil {
 		return now().UTC()
@@ -487,7 +535,7 @@ func VerificationDeliveryNeedsWrite(old, next core.VerificationDelivery) bool {
 	if old.State != next.State {
 		return true
 	}
-	if old.ErrorClass != next.ErrorClass || old.ErrorMessage != next.ErrorMessage {
+	if old.ErrorClass != next.ErrorClass || old.ErrorMessage != next.ErrorMessage || !old.AutomaticReenqueueAt.Equal(next.AutomaticReenqueueAt) {
 		return true
 	}
 	switch {

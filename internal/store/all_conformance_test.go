@@ -10,7 +10,9 @@ import (
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/dispatch"
 	"github.com/kidus-tiliksew/conveyor/internal/httpapi"
+	"github.com/kidus-tiliksew/conveyor/internal/queue"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/store/storetest"
 	githubtrigger "github.com/kidus-tiliksew/conveyor/internal/trigger/github"
@@ -103,6 +105,16 @@ func TestMemoryConformance(t *testing.T) {
 				return store.SeedTaskIntakeKeyForTest(t, st, taskID, key)
 			}, RestoreSupersededDeliveries: func(t *testing.T, _ context.Context, taskID string) {
 				store.RestoreSupersededDeliveriesForTest(t, st, taskID)
+			}, SummaryWorker: func(st store.Store, cfg *config.Config, forge storetest.SummaryForge) queue.Registration {
+				d := dispatch.New(st, cfg, nil)
+				d.ReadVerificationPR, d.WriteVerificationPR = forge.Read, forge.Write
+				d.WorkspaceGitHubApps, d.GitHubApps = forge.Apps, forge.Client
+				for _, registration := range d.Registrations(nil) {
+					if registration.Kind == (queue.VerificationPublicationArgs{}).Kind() {
+						return registration
+					}
+				}
+				panic("the daemon registers no verification summary job")
 			}, RestoreHistoricalDelivery: func(t *testing.T, _ context.Context, taskID string, generation int, state, errorClass string, next *time.Time) {
 				store.RestoreHistoricalDeliveryForTest(t, st, taskID, generation, state, errorClass, next)
 			}, SeedForeignVerificationOperation: func(t *testing.T, _ context.Context, taskID string) {

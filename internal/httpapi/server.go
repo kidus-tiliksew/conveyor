@@ -679,6 +679,9 @@ func (s *Server) Handler() http.Handler {
 			// REQ-6; component-risk-review invariant 18).
 			r.With(s.requireMutationCapability(core.CapabilityOperateGates)).Post("/tasks/{id}/risk-tier", s.raiseTaskRiskTier)
 			r.With(s.requireMutationCapability(core.CapabilityRecoverWork)).Post("/tasks/{id}/review-round/recover", s.recoverInterruptedReviewRound)
+			// A person's retry of the task's failed verification summaries. The
+			// request names no pull request and carries no content.
+			r.With(s.requireMutationCapability(core.CapabilityRecoverWork)).Post("/tasks/{id}/verification/deliveries/retry", s.retryVerificationDeliveries)
 			r.With(s.requireMutationCapability(core.CapabilityClaimWork)).Post("/tasks/{id}/review-rounds/{round}/summaries", s.recordReviewSummary)
 			r.With(s.requireMutationCapability(core.CapabilityOperateGates)).Post("/tasks/{id}/review", s.reviewTask)
 			r.With(s.requireMutationCapability(core.CapabilityOperateGates)).Post("/tasks/{id}/close", s.closeTask)

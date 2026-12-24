@@ -8,8 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/go-sql-driver/mysql"
 
 	"github.com/kidus-tiliksew/conveyor/internal/queue"
 
@@ -472,11 +475,104 @@ func deliveryRowsTx(ctx context.Context, tx *sql.Tx, ws, key string) ([]core.Ver
 	return ds, rows.Err()
 }
 
-// putDelivery updates the delivery row with d's ID or inserts it. The table
-// can be columnstore with no unique key (DEC-139(2)), so every caller holds the
-// "verification-publication:" lock of d's pull-request key: deliveryIntentTx,
-// RunVerificationDelivery, and ReconcileVerificationDeliveries.
+// verificationDeliveryLockName is the lock key of one pull request's deliveries.
+func verificationDeliveryLockName(ws, key string) string {
+	return "verification-publication:" + ws + ":" + key
+}
+
+// verificationDeliveryClaim is the delivery row the last writer under a pull
+// request's lock wrote. The writer names it on the lock row, because the lock
+// can be released before the delivery row, which lives on another partition, is
+// visible to the next holder.
+type verificationDeliveryClaim struct {
+	id       string
+	attempts int
+	state    string
+	updated  int64
+}
+
+func verificationDeliveryClaimOf(d core.VerificationDelivery) verificationDeliveryClaim {
+	return verificationDeliveryClaim{id: d.ID, attempts: d.Attempts, state: d.State, updated: d.UpdatedAt.UnixMicro()}
+}
+
+func (c verificationDeliveryClaim) holder() string {
+	return "delivery:" + c.id + ":" + strconv.Itoa(c.attempts) + ":" + c.state + ":" + strconv.FormatInt(c.updated, 10)
+}
+
+func parseVerificationDeliveryClaim(holder string) (verificationDeliveryClaim, error) {
+	parts := strings.Split(holder, ":")
+	if len(parts) != 5 || parts[0] != "delivery" || parts[1] == "" {
+		return verificationDeliveryClaim{}, fmt.Errorf("claim holder %q names no verification delivery", holder)
+	}
+	attempts, err := strconv.Atoi(parts[2])
+	if err != nil {
+		return verificationDeliveryClaim{}, fmt.Errorf("claim holder %q names no verification delivery", holder)
+	}
+	updated, err := strconv.ParseInt(parts[4], 10, 64)
+	if err != nil {
+		return verificationDeliveryClaim{}, fmt.Errorf("claim holder %q names no verification delivery", holder)
+	}
+	return verificationDeliveryClaim{id: parts[1], attempts: attempts, state: parts[3], updated: updated}, nil
+}
+
+// shows reports whether d is the claimed version of the row or a later one. A
+// server of an earlier release writes the row without naming it, so a later
+// version counts too.
+func (c verificationDeliveryClaim) shows(d core.VerificationDelivery) bool {
+	seen := verificationDeliveryClaimOf(d)
+	return seen == c || seen.attempts > c.attempts || seen.updated > c.updated
+}
+
+// claimVerificationDeliveryTx takes the pull request's lock until the
+// transaction ends and waits until the row its last writer named is visible.
+// When that row stays invisible it returns store.ErrRetryable, and the caller's
+// transaction rolls back. A transaction that also changes the task's row, as
+// every task event does at commit, must lock that row first: an evidence write
+// holds the row when it asks for this lock.
+func claimVerificationDeliveryTx(ctx context.Context, tx *sql.Tx, ws, key string) error {
+	holder, err := claimKey(ctx, tx, verificationDeliveryLockName(ws, key))
+	if err != nil || holder == "" {
+		return err
+	}
+	claim, err := parseVerificationDeliveryClaim(holder)
+	if err != nil {
+		return err
+	}
+	visible, err := awaitClaimedVisibility(ctx, func() (bool, error) {
+		var raw []byte
+		err := tx.QueryRowContext(ctx, `SELECT body FROM verification_publication_deliveries WHERE workspace_id=? AND id=? LIMIT 1`, ws, claim.id).Scan(&raw)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		var d core.VerificationDelivery
+		if err = json.Unmarshal(raw, &d); err != nil {
+			return false, err
+		}
+		return claim.shows(d), nil
+	})
+	if err != nil {
+		return err
+	}
+	if !visible {
+		return fmt.Errorf("%w: claimed verification delivery %s is not visible", store.ErrRetryable, claim.id)
+	}
+	return nil
+}
+
+// putDelivery updates the delivery row with d's ID or inserts it, and names the
+// written version on the pull request's lock row for the next holder. The table
+// can be columnstore with no unique key, so every caller holds that lock.
 func putDelivery(ctx context.Context, tx *sql.Tx, d core.VerificationDelivery) error {
+	if err := writeDeliveryRow(ctx, tx, d); err != nil {
+		return err
+	}
+	return setClaim(ctx, tx, verificationDeliveryLockName(d.WorkspaceID, store.VerificationDeliveryKey(d.Repository, d.PullRequestNumber)), verificationDeliveryClaimOf(d).holder())
+}
+
+func writeDeliveryRow(ctx context.Context, tx *sql.Tx, d core.VerificationDelivery) error {
 	body, err := json.Marshal(d)
 	if err != nil {
 		return err
@@ -506,7 +602,7 @@ func (s *Store) deliveryIntentTx(ctx context.Context, tx *sql.Tx, task string, r
 	if !found {
 		return nil
 	}
-	if err = lockKey(ctx, tx, "verification-publication:"+ws+":"+store.VerificationDeliveryKey(pr.Repository, pr.Number)); err != nil {
+	if err = claimVerificationDeliveryTx(ctx, tx, ws, store.VerificationDeliveryKey(pr.Repository, pr.Number)); err != nil {
 		return err
 	}
 	prior, err := deliveryRowsTx(ctx, tx, ws, store.VerificationDeliveryKey(pr.Repository, pr.Number))
@@ -528,9 +624,16 @@ func (s *Store) deliveryIntentTx(ctx context.Context, tx *sql.Tx, task string, r
 		}
 		if d.State == "pending" {
 			a := store.VerificationDeliveryArgs(d)
-			if _, err = logqueue.Enqueue(logTx(ctx, tx), s.log, ws, a.Kind(), a.UniqueKey(), a, 5, time.Now().UTC()); err != nil {
+			// A job that runs now may be delivering the older summary, so it is
+			// asked to run again and then reads this one.
+			if _, err = logqueue.EnqueueOrRerun(logTx(ctx, tx), s.log, ws, a.Kind(), a.UniqueKey(), a, 5, time.Now().UTC()); err != nil {
 				return err
 			}
+		}
+	}
+	for _, event := range store.VerificationDeliveryPlannedEvents(updates) {
+		if err = insertEvent(ctx, tx, event); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -579,92 +682,110 @@ func (s *Store) TranslateVerificationPublication(ctx context.Context, p store.Ve
 		return s.deliveryIntentTx(ctx, tx, p.TaskID, rows, p.ID)
 	})
 }
+
+// verificationDeliveryRuleTx reads what decides an automatic round, once the
+// caller locked the task's row and read its state.
+func verificationDeliveryRuleTx(ctx context.Context, tx *sql.Tx, state core.TaskState) (store.VerificationDeliveryRule, error) {
+	policy, _, err := readClockPolicyTx(ctx, tx)
+	return store.VerificationDeliveryRule{Policy: policy, TaskState: state}, err
+}
+
+// RunVerificationDelivery gives fn the pull request's newest delivery with no
+// lock held, so fn may call GitHub while an evidence write commits. The first
+// read, each check and each save is its own short transaction under the pull
+// request's lock.
 func (s *Store) RunVerificationDelivery(ctx context.Context, a queue.VerificationPublicationArgs, fn func(*core.VerificationDelivery, func(string, core.VerificationDelivery) error) error) error {
 	ctx = dbmetrics.WithReadLabel(ctx, "RunVerificationDelivery")
 	ws, err := workspace(ctx)
 	if err != nil || !a.ValidWorkspace(ws) {
 		return store.ErrVerificationAccess
 	}
-	var tx *sql.Tx
 	key := store.VerificationDeliveryKey(a.Repository, a.PullRequestNumber)
-	begin := func() error {
-		var e error
-		tx, e = s.db.BeginTx(ctx, nil)
-		if e != nil {
-			return translateBackendConflict(e)
+	var seen core.VerificationDelivery
+	found := false
+	if err = s.withTx(ctx, func(tx *sql.Tx) error {
+		if err := claimVerificationDeliveryTx(ctx, tx, ws, key); err != nil {
+			return err
 		}
-		s.beginNotices(tx)
-		return translateBackendConflict(lockKey(ctx, tx, "verification-publication:"+ws+":"+key))
-	}
-	defer func() {
-		if tx != nil {
-			_ = tx.Rollback()
-			finishNotices(tx, false)
-		}
-	}()
-	// commit publishes the transaction's notices only after it committed.
-	commit := func() error {
-		e := commitTx(ctx, tx)
-		finishNotices(tx, e == nil)
-		return translateBackendConflict(e)
-	}
-	if err = begin(); err != nil {
+		var err error
+		seen, found, err = deliveryLatestRowTx(ctx, tx, ws, key)
+		return err
+	}); err != nil || !found {
 		return err
 	}
-	load := func() (core.VerificationDelivery, bool, error) {
-		d, ok, e := deliveryLatestRowTx(ctx, tx, ws, key)
-		if e != nil {
-			return core.VerificationDelivery{}, false, translateBackendConflict(e)
+	view := seen
+	return translateBackendConflict(fn(&view, func(command string, next core.VerificationDelivery) error {
+		updated := seen
+		if err := s.withTx(ctx, func(tx *sql.Tx) error {
+			var state string
+			if store.VerificationDeliverySaveRecords(command) {
+				if err := tx.QueryRowContext(ctx, `SELECT state FROM tasks WHERE workspace_id=? AND id=? FOR UPDATE`, ws, seen.TaskID).Scan(&state); err != nil {
+					return notFound(err, "task %s", seen.TaskID)
+				}
+			}
+			if err := claimVerificationDeliveryTx(ctx, tx, ws, key); err != nil {
+				return err
+			}
+			latest, ok, err := deliveryLatestRowTx(ctx, tx, ws, key)
+			if err != nil {
+				return err
+			}
+			if !ok || !store.VerificationDeliverySnapshotCurrent(seen, latest) {
+				return store.ErrVerificationConflict
+			}
+			if command == "check" {
+				return nil
+			}
+			saved, event, err := store.SaveVerificationDelivery(seen, command, next, func() (store.VerificationDeliveryRule, error) {
+				return verificationDeliveryRuleTx(ctx, tx, core.TaskState(state))
+			}, store.VerificationDeliveryNow(ctx))
+			if err != nil {
+				return err
+			}
+			if err = putDelivery(ctx, tx, saved); err != nil {
+				return err
+			}
+			if event != nil {
+				if err = insertEvent(ctx, tx, *event); err != nil {
+					return err
+				}
+			}
+			updated = saved
+			return nil
+		}); err != nil {
+			return err
 		}
-		return d, ok, nil
-	}
-	current, ok, err := load()
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return commit()
-	}
-	view := current
-	check := func() error {
-		latest, ok, e := load()
-		if e != nil {
-			return e
-		}
-		if !ok || latest.ID != current.ID || latest.Generation != current.Generation {
-			return store.ErrVerificationConflict
+		// Only a committed save moves the snapshot, so a failed one is compared
+		// with the stored row again.
+		if command != "check" {
+			seen, view = updated, updated
 		}
 		return nil
+	}))
+}
+
+// tryVerificationDeliveryTaskTx locks the task's row and returns its state, or
+// store.ErrVerificationDeliveryBusy when another transaction keeps the row past
+// keyLockWait. The pass holds the pull request's lock here, and an evidence
+// write may hold the row while it waits for that lock, so the pass gives up
+// instead of waiting. The ended deadline drops the pass's own connection, whose
+// transaction rolls back.
+func tryVerificationDeliveryTaskTx(ctx context.Context, tx *sql.Tx, ws, taskID string) (core.TaskState, error) {
+	acquireCtx, cancel := context.WithTimeout(ctx, keyLockWait)
+	defer cancel()
+	var state string
+	err := tx.QueryRowContext(acquireCtx, `SELECT state FROM tasks WHERE workspace_id=? AND id=? FOR UPDATE`, ws, taskID).Scan(&state)
+	if err == nil {
+		return core.TaskState(state), nil
 	}
-	save := func(command string, next core.VerificationDelivery) error {
-		if command == "check" {
-			return check()
-		}
-		updated, e := store.AdvanceVerificationDelivery(current, command, next, time.Now().UTC())
-		if e != nil {
-			return e
-		}
-		if e = putDelivery(ctx, tx, updated); e != nil {
-			return translateBackendConflict(e)
-		}
-		current = updated
-		view = updated
-		if command == "attempt" {
-			if e = commit(); e != nil {
-				return e
-			}
-			tx = nil
-			if e = begin(); e != nil {
-				return e
-			}
-			return check()
-		}
-		return nil
+	if ctx.Err() != nil {
+		return "", ctx.Err()
 	}
-	if err = fn(&view, save); err != nil {
-		return translateBackendConflict(err)
+	var driverErr *mysql.MySQLError
+	if errors.Is(acquireCtx.Err(), context.DeadlineExceeded) || errors.As(err, &driverErr) && driverErr.Number == 1205 {
+		return "", store.ErrVerificationDeliveryBusy
 	}
-	return commit()
+	return "", notFound(err, "task %s", taskID)
 }
 
 // ReconcileVerificationDeliveries converges due deliveries for each
@@ -672,14 +793,14 @@ func (s *Store) RunVerificationDelivery(ctx context.Context, a queue.Verificatio
 // not retried. A pending or retrying delivery whose job it enqueues is drift
 // and is reported after the commit.
 //
-// The pass never waits on a delivery lock (component-verification-publication
-// invariant 12). It reads the due window without a lock, then gives each key
-// its own short transaction on its own connection that tries the key's lock
-// for at most keyLockWait and skips the key when another transaction keeps
-// it, such as a handler waiting on GitHub. No transaction of the pass holds an
-// event-log position lock while it waits for a key. After every other key
-// commits, a skipped key makes the pass return ErrVerificationDeliveryBusy, so
-// its caller runs it again.
+// The pass never waits on a delivery lock. It reads the due window without a
+// lock, then gives each key its own short transaction on its own connection
+// that tries the key's lock for at most keyLockWait and skips the key when
+// another transaction keeps it. A change that records a task event tries the
+// task's row the same way. No transaction of the pass holds an event-log
+// position lock while it waits for a key. After every other key commits, a
+// skipped key makes the pass return ErrVerificationDeliveryBusy, so its caller
+// runs it again.
 func (s *Store) ReconcileVerificationDeliveries(ctx context.Context) error {
 	ctx = dbmetrics.WithReadLabel(ctx, "ReconcileVerificationDeliveries")
 	ws, err := workspace(ctx)
@@ -706,7 +827,10 @@ func (s *Store) ReconcileVerificationDeliveries(ctx context.Context) error {
 	busy := false
 	for _, key := range keys {
 		var repaired, discarded []string
-		held, err := s.withKeyTx(ctx, "verification-publication:"+ws+":"+key, func(tx *sql.Tx) error {
+		held, err := s.withKeyTx(ctx, verificationDeliveryLockName(ws, key), func(tx *sql.Tx) error {
+			if err := claimVerificationDeliveryTx(ctx, tx, ws, key); err != nil {
+				return err
+			}
 			latest, err := verificationDeliveryLatestGenerationTx(ctx, tx, ws, key)
 			if err != nil {
 				return err
@@ -716,9 +840,23 @@ func (s *Store) ReconcileVerificationDeliveries(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
-			put := func(d core.VerificationDelivery) error { return putDelivery(ctx, tx, d) }
 			for _, d := range ds {
-				rowRepaired, rowDiscarded, err := store.ReconcileVerificationDeliveryRow(logTx(ctx, tx), s.log, d, latest, now, put)
+				rule := func() (store.VerificationDeliveryRule, error) {
+					state, err := tryVerificationDeliveryTaskTx(ctx, tx, ws, d.TaskID)
+					if err != nil {
+						return store.VerificationDeliveryRule{}, err
+					}
+					return verificationDeliveryRuleTx(ctx, tx, state)
+				}
+				write := func(d core.VerificationDelivery, event *core.Event) error {
+					if err := putDelivery(ctx, tx, d); err != nil || event == nil {
+						return err
+					}
+					// The pass runs for a whole workspace and no person, so its
+					// events name the system act.
+					return insertEvent(store.WithActor(ctx, store.AutomaticPublicationActor(d.TaskID)), tx, *event)
+				}
+				rowRepaired, rowDiscarded, err := store.ReconcileVerificationDeliveryRow(logTx(ctx, tx), s.log, d, latest, now, rule, write)
 				if err != nil {
 					return err
 				}
@@ -731,12 +869,12 @@ func (s *Store) ReconcileVerificationDeliveries(ctx context.Context) error {
 			}
 			return nil
 		})
-		if err != nil {
-			return err
-		}
-		if !held {
+		if errors.Is(err, store.ErrVerificationDeliveryBusy) || err == nil && !held {
 			busy = true
 			continue
+		}
+		if err != nil {
+			return err
 		}
 		for _, taskID := range repaired {
 			store.ReportDriftRepair(ctx, store.DriftVerificationDeliveryWithoutJob.For(taskID))
