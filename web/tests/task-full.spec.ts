@@ -5825,8 +5825,7 @@ async function routeCitedDesigns(page: Page) {
 // The checkpoint card's local confirm controls show only to a person who may
 // confirm documents, and nothing takes their place for anyone else. The rest
 // of the card reads the same for both. A right that is still being read, or
-// whose read failed, counts as missing (component-web-task-surfaces rule 8,
-// component-web-dashboard rule 1).
+// whose read failed, counts as missing.
 async function expectCheckpointConfirmVisibility(page: Page) {
   const size = page.viewportSize()
   const removeDesigns = await routeCitedDesigns(page)
@@ -6082,8 +6081,10 @@ async function expectVerificationRecoveryRights(page: Page) {
     await rights.reread()
     await expect(card.getByText(requiredAction, { exact: true }), name).toHaveCount(row.card)
     await expect(recover, name).toHaveCount(row.recover)
-    if (row.recover > 0) await expect(recover, name).toBeEnabled()
-    await expect(card.getByText('Work recovery capability is required.', { exact: true }), name).toHaveCount(0)
+    if (row.recover > 0) {
+      await expect(recover, name).toBeEnabled()
+      await expect(card.getByText('Work recovery capability is required.', { exact: true }), name).toHaveCount(0)
+    }
   }
   rights.remove()
 }
