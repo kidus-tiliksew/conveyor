@@ -2,8 +2,8 @@ package httpapi
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 
@@ -43,8 +43,12 @@ func contextRefreshArgsError(args map[string]any) error {
 	return nil
 }
 func (s *Server) refreshWorkOrderContext(w http.ResponseWriter, r *http.Request) {
-	b, e := io.ReadAll(io.LimitReader(r.Body, 8193))
-	if e != nil || len(b) > 8192 {
+	b, e := readBoundedBody(w, r, 8192)
+	if errors.Is(e, errBodyTooLarge) {
+		writeBodyTooLarge(w)
+		return
+	}
+	if e != nil {
 		http.Error(w, "invalid context refresh arguments", http.StatusBadRequest)
 		return
 	}

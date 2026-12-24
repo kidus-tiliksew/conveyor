@@ -386,7 +386,12 @@ func (s *Server) operatorRequirementVersion(r *http.Request, id string, input re
 
 func (s *Server) createRequirement(w http.ResponseWriter, r *http.Request) {
 	var input requirementMutation
-	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+	reader, err := boundedJSONReader(w, r, taskCreateBodyLimit)
+	if err != nil {
+		writeBodyTooLarge(w)
+		return
+	}
+	if err := json.NewDecoder(reader).Decode(&input); err != nil {
 		http.Error(w, "invalid JSON body", http.StatusBadRequest)
 		return
 	}
@@ -413,7 +418,12 @@ func (s *Server) createRequirement(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) proposeRequirementVersion(w http.ResponseWriter, r *http.Request) {
 	var input requirementMutation
-	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+	reader, err := boundedJSONReader(w, r, taskCreateBodyLimit)
+	if err != nil {
+		writeBodyTooLarge(w)
+		return
+	}
+	if err := json.NewDecoder(reader).Decode(&input); err != nil {
 		http.Error(w, "invalid JSON body", http.StatusBadRequest)
 		return
 	}
@@ -459,9 +469,9 @@ func requirementMutationStatus(err error) int {
 
 func (s *Server) confirmRequirementVersion(w http.ResponseWriter, r *http.Request) {
 	var decodeErr error
-	r, decodeErr = decodeDocumentDismissalNote(r)
+	r, decodeErr = decodeDocumentDismissalNote(w, r)
 	if decodeErr != nil {
-		http.Error(w, decodeErr.Error(), http.StatusBadRequest)
+		writeBodyDecodeError(w, decodeErr)
 		return
 	}
 	version, err := strconv.Atoi(chi.URLParam(r, "version"))
@@ -533,7 +543,12 @@ func (s *Server) setRequirementArchiveState(w http.ResponseWriter, r *http.Reque
 		var input struct {
 			SupersededBy []string `json:"superseded_by"`
 		}
-		if decodeErr := json.NewDecoder(r.Body).Decode(&input); decodeErr != nil && !errors.Is(decodeErr, io.EOF) {
+		reader, readErr := boundedJSONReader(w, r, taskRouteBodyLimit)
+		if readErr != nil {
+			writeBodyTooLarge(w)
+			return
+		}
+		if decodeErr := json.NewDecoder(reader).Decode(&input); decodeErr != nil && !errors.Is(decodeErr, io.EOF) {
 			http.Error(w, decodeErr.Error(), http.StatusBadRequest)
 			return
 		}
@@ -565,9 +580,9 @@ func (s *Server) setRequirementArchiveState(w http.ResponseWriter, r *http.Reque
 
 func (s *Server) dismissRequirementVersion(w http.ResponseWriter, r *http.Request) {
 	var decodeErr error
-	r, decodeErr = decodeDocumentDismissalNote(r)
+	r, decodeErr = decodeDocumentDismissalNote(w, r)
 	if decodeErr != nil {
-		http.Error(w, decodeErr.Error(), http.StatusBadRequest)
+		writeBodyDecodeError(w, decodeErr)
 		return
 	}
 	version, err := strconv.Atoi(chi.URLParam(r, "version"))
