@@ -848,6 +848,8 @@ type DismissalState =
 class DismissalStage {
   readonly dialog: Locator
   readonly footer: Locator
+  // Held reads that a row leaves open end with its page.
+  readonly held: (() => void)[] = []
   constructor(
     readonly page: Page,
     readonly harness: Harness,
@@ -880,9 +882,13 @@ class DismissalStage {
   // Opens the dialog and returns the one document read that it starts.
   async open(via: 'click' | 'd' = 'click') {
     const reads = this.harness.documentRequests.length
+    const acts = this.sent()
     await this.press(via)
+    await expect
+      .poll(() => this.harness.documentRequests.length, 'opening the dialog reads the document')
+      .toBe(reads + 1)
+    expect(this.sent(), 'opening the dialog sends no dismissal').toEqual(acts)
     await this.expectTitle()
-    await expect.poll(() => this.harness.documentRequests.length).toBe(reads + 1)
     const request = this.harness.documentRequests[reads]
     const url = new URL(request.url())
     expect(url.pathname + url.search).toBe(`${dismissalTargets[this.id].read}?workspace_id=demo`)
@@ -897,6 +903,7 @@ class DismissalStage {
     })
     const request = await this.open()
     this.harness.holdDocuments = undefined
+    this.held.push(release)
     return { request, release }
   }
 
@@ -954,11 +961,6 @@ class DismissalStage {
     const { state } = expected
     const message = 'message' in expected ? expected.message : undefined
     if (message) await expect(this.dialog.locator('p.text-failure')).toHaveText(message)
-    if (state === 'ready' || state === 'refused') await expect(this.dismiss).toBeEnabled()
-    else await expect(this.dismiss).toBeDisabled()
-    await expect(this.dismiss).toHaveText(
-      state === 'sending' ? 'Dismissing…' : `Dismiss version ${dismissalTargets[this.id].version}`,
-    )
     if (state === 'sending') {
       await expect(this.cancel).toBeDisabled()
       await expect(this.note).toBeDisabled()
@@ -966,21 +968,26 @@ class DismissalStage {
       await expect(this.cancel).toBeEnabled()
       await expect(this.note).toBeEditable()
     }
-    await expect(this.dialog.getByText(archiveWarning, { exact: true })).toHaveCount(
+    if (state === 'ready' || state === 'refused') await expect(this.dismiss).toBeEnabled()
+    else await expect(this.dismiss).toBeDisabled()
+    await expect(this.dismiss).toHaveText(
+      state === 'sending' ? 'Dismissing…' : `Dismiss version ${dismissalTargets[this.id].version}`,
+    )
+    await expect(this.dialog.getByText(archiveWarning, { exact: true }), 'the archive warning').toHaveCount(
       'warning' in expected && expected.warning ? 1 : 0,
     )
     if (!message) await expect(this.dialog.locator('p.text-failure')).toHaveCount(0)
   }
 
   // Close is the backdrop: a click outside the dialog's panel.
-  async leave(way: 'Cancel' | 'Close' | 'Escape') {
+  async leave(way: (typeof dismissalWays)[number]) {
     if (way === 'Cancel') await this.cancel.click()
     else if (way === 'Close') await this.page.mouse.click(4, 4)
     else await this.page.keyboard.press('Escape')
   }
 
-  async expectClosed() {
-    await expect(this.dialog).toHaveCount(0)
+  async expectClosed(after = 'the act') {
+    await expect(this.dialog, `no dialog after ${after}`).toHaveCount(0)
     await expect(this.page.getByText(archiveWarning)).toHaveCount(0)
   }
 
@@ -1009,6 +1016,7 @@ function dismissalView(id: DismissalTarget, current: number | null, ...pending: 
 
 async function runDismissalRow(context: BrowserContext, row: DismissalRow) {
   const page = await context.newPage()
+  let held: DismissalStage['held'] = []
   try {
     await installBoundedDetail(page)
     const stream = await controlWorkspaceChanges(page)
@@ -1049,12 +1057,14 @@ async function runDismissalRow(context: BrowserContext, row: DismissalRow) {
       return undefined
     })
     const stage = new DismissalStage(page, harness, stream, row.id)
+    held = stage.held
     if (row.served) stage.serve(row.served.current, ...row.served.pending)
     await page.goto('/w/demo/inbox')
     await stage.show(row.id)
     await row.run(stage)
   } finally {
     await page.close()
+    for (const release of held) release()
   }
 }
 
@@ -1070,7 +1080,7 @@ const dismissalRows: DismissalRow[] = [
         await at.open()
         await at.expectState({ state: 'ready', warning: true })
         await at.leave(way)
-        await at.expectClosed()
+        await at.expectClosed(way)
       }
       await at.open()
       await at.expectState({ state: 'ready', warning: true })
@@ -1107,7 +1117,7 @@ const dismissalRows: DismissalRow[] = [
         await at.open()
         await at.expectState({ state: 'ready', warning: false })
         await at.leave(way)
-        await at.expectClosed()
+        await at.expectClosed(way)
       }
       await at.open()
       await at.expectState({ state: 'ready', warning: false })
@@ -1151,11 +1161,10 @@ const dismissalRows: DismissalRow[] = [
     id: 'req-other',
     run: async (at) => {
       for (const way of dismissalWays) {
-        const held = await at.openHeld()
+        await at.openHeld()
         await at.expectState({ state: 'reading' })
         await at.leave(way)
-        await at.expectClosed()
-        held.release()
+        await at.expectClosed(way)
       }
       const held = await at.openHeld()
       await at.expectState({ state: 'reading' })
@@ -1179,7 +1188,7 @@ const dismissalRows: DismissalRow[] = [
         await at.openFailing('The document store is busy')
         await at.expectState(failed)
         await at.leave(way)
-        await at.expectClosed()
+        await at.expectClosed(way)
       }
       expect(at.sent()).toEqual([])
       await at.open()
@@ -1215,7 +1224,7 @@ const dismissalRows: DismissalRow[] = [
         // Nothing sent the refused dismissal again.
         expect(at.sent()).toEqual(Array(index + 1).fill(path))
         await at.leave(way)
-        await at.expectClosed()
+        await at.expectClosed(way)
       }
       at.harness.holdPosts = undefined
       await at.open()
@@ -1250,7 +1259,7 @@ const dismissalRows: DismissalRow[] = [
   },
   // The late answer is the opposite of the answer on screen, in both
   // directions: it neither adds a warning nor hides one.
-  ...[true, false].map(
+  ...[false, true].map(
     (warning): DismissalRow => ({
       name: `a late answer after a new opening that ${warning ? 'warns' : 'does not warn'}`,
       id: 'req-other',
