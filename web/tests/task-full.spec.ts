@@ -1,6 +1,7 @@
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { expect, type Locator, type Page, type Request, type Route, type TestInfo } from '@playwright/test'
+import { fulfillBoardLanes, isBoardLanePath } from './helpers/board-lanes'
 import { choiceBody } from '../src/components/inbox/choice-bodies'
 import { buildTimeline, deriveCurrentExecutionState, historyNoteEntries, type TimelineEntry } from '../src/lib/activity'
 import type {
@@ -2163,11 +2164,10 @@ async function mockTaskAPIs(page: Page) {
       await route.fulfill({ json: blueprintProjection() })
       return
     }
-    if (url.pathname === '/v1/activity') {
+    if (isBoardLanePath(url.pathname)) {
       const item = activity('diagnostics', false)
-      const parent = activity('blueprint-parent', false)
-      await route.fulfill({
-        json: [
+      await fulfillBoardLanes(route, {
+        review: [
           {
             task: item.task,
             latest_stage: 'review',
@@ -2175,7 +2175,6 @@ async function mockTaskAPIs(page: Page) {
             needs_attention: false,
             review_diagnostics: item.review_diagnostics,
           },
-          { task: parent.task, latest_stage: 'implement', last_event_at: createdAt, needs_attention: false },
         ],
       })
       return
@@ -2527,6 +2526,30 @@ test('task detail headers show the task name while routes and API lookup keep us
       expect(reads).toBe(3)
     })
   }
+
+  // Over the Board, the sheet names its neighbours. The full page does not,
+  // even while the columns that the Board loaded are still in the cache.
+  await page.route('**/v1/board/lanes*', (route) =>
+    fulfillBoardLanes(route, {
+      implement: ['before-header-id', sheetTaskID].map((id) => ({
+        task: activity(id, false).task,
+        latest_stage: 'implement',
+        last_event_at: createdAt,
+        needs_attention: false,
+      })),
+    }),
+  )
+  await page.goto(`/w/demo/tasks/${sheetTaskID}`)
+  await expect(sheet.getByRole('link', { name: 'Previous task' })).toHaveAttribute(
+    'href',
+    '/w/demo/tasks/before-header-id',
+  )
+  await expect(sheet.getByRole('note')).toHaveText('This is the last task on the loaded board.')
+  await sheet.getByRole('link', { name: 'Open full task page' }).click()
+  await expect(page).toHaveURL(`/w/demo/tasks/${sheetTaskID}/full`)
+  await expect(fullHeader.getByRole('button', { name: 'Next task' })).toBeDisabled()
+  await expect(fullHeader.getByRole('button', { name: 'Previous task' })).toBeDisabled()
+  await expect(fullHeader.getByRole('note')).toHaveCount(0)
 })
 
 test('recovery authorization refusal renders the API message instead of its JSON envelope', async ({ page }) => {
@@ -6930,6 +6953,68 @@ test('merge gate stays pending until the post-success task and activity refreshe
 
   releaseRefresh()
   await expect(gate).toHaveCount(0)
+
+  // Over the Board, the accepted merge also waits for the columns behind the
+  // sheet to be read again. It uses another task, because the next-action stub
+  // still answers for the first one.
+  await installQueryClientProbe(page)
+  let accepted = false
+  let boardReads = 0
+  let releaseDetail = () => {}
+  let releaseBoard = () => {}
+  const detailReleased = new Promise<void>((resolve) => {
+    releaseDetail = resolve
+  })
+  const boardReleased = new Promise<void>((resolve) => {
+    releaseBoard = resolve
+  })
+  await page.route('**/v1/**', async (route) => {
+    const path = new URL(route.request().url()).pathname
+    if (path === '/v1/tasks/merge-failure/merge') {
+      accepted = true
+      return route.fulfill({ json: { id: 'merge-failure', state: 'approved' } })
+    }
+    const item = activity('merge-failure', false)
+    if (accepted) item.task.state = 'merged'
+    if (path === '/v1/tasks/merge-failure/activity' && accepted) {
+      await detailReleased
+      return route.fulfill({ json: item })
+    }
+    if (!isBoardLanePath(path)) return route.fallback()
+    const row = { task: item.task, latest_stage: 'merge', last_event_at: createdAt, needs_attention: false }
+    if (!accepted) return fulfillBoardLanes(route, { merge: [row] })
+    boardReads++
+    await boardReleased
+    return fulfillBoardLanes(route, { done: [row] })
+  })
+  await page.goto('/w/demo/tasks/merge-failure')
+  // The sheet makes the Board behind it inert, so the card is found by its link.
+  const cardIn = (lane: string) => page.locator(`section[data-lane="${lane}"] a[href$="/tasks/merge-failure"]`)
+  await expect(cardIn('merge')).toHaveCount(1)
+  const sheetGate = page.getByRole('dialog', { name: 'Task detail' }).getByRole('region', { name: 'Human gate' })
+  await sheetGate.getByRole('button', { name: 'Merge', exact: true }).click()
+  await dialog.locator('[data-confirm-merge]').click()
+  await expect(dialog).toHaveCount(0)
+  const mergeStatus = () =>
+    withQueryClient(
+      page,
+      (client) =>
+        client
+          .getMutationCache()
+          .getAll()
+          .map(({ state }) => (state as unknown as { status: string }).status)
+          .at(-1),
+      null,
+    )
+  releaseDetail()
+  await expect(sheetGate).toHaveCount(0)
+  await expect.poll(() => boardReads).toBe(1)
+  expect(await mergeStatus()).toBe('pending')
+  await expect(cardIn('merge')).toHaveCount(1)
+  releaseBoard()
+  await expect(cardIn('done')).toHaveCount(1)
+  await expect(cardIn('merge')).toHaveCount(0)
+  await expect.poll(mergeStatus).toBe('success')
 })
 
 test('failed merge restores the existing error and retry action', async ({ page }) => {

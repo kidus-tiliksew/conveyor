@@ -11,10 +11,25 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/store/postgres/db"
 )
 
-// archiveDismissedDocumentTx shares the document lock with proposal and
-// confirmation writes. Projection and ordered audit events commit together
-// (req-document-archive REQ-1; component-document-corpus).
+// archiveDismissedDocumentTx archives a document whose only proposal was
+// dismissed and applies the archive effects. The document stays locked from the
+// dismissal, so no drift outcome that checks the document runs in between.
 func archiveDismissedDocumentTx(ctx context.Context, tx pgx.Tx, q *db.Queries, kind, id string, now time.Time) (bool, error) {
+	archived, err := markDismissedDocumentArchivedTx(ctx, tx, q, kind, id, now)
+	if err != nil || !archived {
+		return false, err
+	}
+	if err = applyArchiveEffectsTx(ctx, tx, q, kind, id, now); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// markDismissedDocumentArchivedTx shares the document lock with proposal and
+// confirmation writes. The archive record and its audit event commit together.
+// The historical migration calls this step alone, because its schema can
+// predate the flag and drift columns. The start-up repair covers those rows.
+func markDismissedDocumentArchivedTx(ctx context.Context, tx pgx.Tx, q *db.Queries, kind, id string, now time.Time) (bool, error) {
 	table, versions, idKey, flag := "requirements", "requirement_versions", "requirement_id", "retired"
 	switch kind {
 	case "requirement":

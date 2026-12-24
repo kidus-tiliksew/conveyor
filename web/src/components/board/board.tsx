@@ -1,12 +1,9 @@
 import { Link, useNavigate, useParams, useSearch } from '@tanstack/react-router'
-import { ChevronLeft, ChevronRight, Plus } from 'lucide-react'
-import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react'
-import { boardColumnFor } from '../../lib/activity'
-import { isBlueprintAnchor } from '../../lib/blueprint'
-import { type GroupKey, stageGroups } from '../../lib/contracts'
-import type { ActivitySummary } from '../../lib/types'
+import { Plus } from 'lucide-react'
+import { lazy, Suspense, useCallback, useEffect, useState } from 'react'
+import { stageGroups } from '../../lib/contracts'
 import { cn } from '../../lib/utils'
-import { useActivity, useWorkspaceCapability } from '../app-shell'
+import { useBoardLanes, useWorkspaceCapability } from '../app-shell'
 import { MCPSetup } from '../mcp/mcp-setup-dialog'
 import { TaskCreateSheet } from '../task/task-create-sheet'
 import {
@@ -18,7 +15,7 @@ import {
   useTaskFilters,
 } from '../task/task-filters'
 import { Button } from '../ui/button'
-import { ErrorState, readableError } from '../ui/error-state'
+import { ErrorState } from '../ui/error-state'
 import { PageHeader } from '../ui/page-header'
 import { Skeleton } from '../ui/skeleton'
 import { EmptyRepositoryNotice } from '../workspace/empty-repository-notice'
@@ -135,102 +132,28 @@ function Kanban() {
     })
   }, [arrivalKey, setFilter, navigate])
   const params = taskFilterParams(filter)
-  const [offset, setOffset] = useState(0)
   const filterKey = JSON.stringify(params)
   // A range no task can satisfy is a half-typed date; the filter says so in
   // place rather than emptying the board behind a request the server refuses.
   const rangeError = taskFilterRangeError(filter)
-  const { data, isLoading, isFetching, error, refetch } = useActivity(params, !rangeError && !arrivalKey, offset)
+  const board = useBoardLanes(params, !rangeError && !arrivalKey)
+  const { data, isFetching, error, refetch } = board
   // With nothing loaded, empty lanes would claim the board has no work.
   const loadFailed = error != null && !data
   const filtered = filterKey !== JSON.stringify(taskFilterParams(boardDefaultTaskFilter))
   // Highlight the card whose sheet is open (child route /tasks/$taskId).
   const { taskId: selectedId } = useParams({ strict: false }) as { taskId?: string }
 
-  const grouped = useMemo(() => {
-    const byGroup = new Map<GroupKey, ActivitySummary[]>()
-    for (const item of data?.items ?? []) {
-      // The board represents claimable, executable work. A blueprint anchor
-      // takes no orders and moves through no stage, so it lives on the
-      // Blueprints surface instead. The feed already excludes
-      // anchors; applying the same predicate here keeps the column counts
-      // honest for any caller that hands the board a wider list.
-      if (isBlueprintAnchor(item.task)) continue
-      const key = boardColumnFor(item)
-      byGroup.set(key, [...(byGroup.get(key) ?? []), item])
-    }
-    for (const items of byGroup.values()) {
-      items.sort((a, b) => {
-        const createdOrder = new Date(b.task.created_at).getTime() - new Date(a.task.created_at).getTime()
-        return createdOrder || a.task.id.localeCompare(b.task.id)
-      })
-    }
-    return byGroup
-  }, [data])
-
-  useEffect(() => setOffset(0), [filterKey])
-  useEffect(() => {
-    if (!data || data.total === 0 || offset < data.total) return
-    setOffset(Math.floor((data.total - 1) / data.limit) * data.limit)
-  }, [data, offset])
-
-  // The feed excludes blueprint anchors before it pages, so its total counts
-  // only rows the Board shows and the served total alone ends the list
-  // (component-web-task-surfaces invariant 15).
-  const shown = data ? data.offset + data.items.length : 0
-  const lastPage = Boolean(data && shown >= data.total)
-  const singlePage = lastPage && data?.offset === 0
-
   const { fadeStart, fadeEnd, measure, ref: scroller } = useLaneFades()
   // The lanes mount with the first read.
-  useEffect(measure, [isLoading, measure])
+  useEffect(measure, [data === undefined, measure])
 
   return (
     <>
-      <BoardToolbar
-        pager={
-          data &&
-          !isLoading &&
-          !singlePage && (
-            <nav aria-label="Task pages" className="flex h-8 items-center rounded-md border border-border bg-surface">
-              <span className="whitespace-nowrap px-2.5">
-                <span className="font-medium text-foreground">
-                  {data.total === 0 ? 0 : data.offset + 1}–{Math.min(shown, data.total)}
-                </span>{' '}
-                of {data.total}
-              </span>
-              <Button
-                size="icon"
-                variant="ghost"
-                aria-label="Previous"
-                title="Previous"
-                className="h-full rounded-none border-l border-border"
-                disabled={data.offset === 0 || isFetching}
-                onClick={() => setOffset(Math.max(0, data.offset - data.limit))}
-              >
-                <ChevronLeft />
-              </Button>
-              <Button
-                size="icon"
-                variant="ghost"
-                aria-label="Next"
-                title="Next"
-                className="h-full rounded-r-md rounded-l-none border-l border-border"
-                disabled={lastPage || isFetching}
-                onClick={() => setOffset(data.offset + data.limit)}
-              >
-                <ChevronRight />
-              </Button>
-            </nav>
-          )
-        }
-      >
+      <BoardToolbar>
         <TaskFilters
           value={filter}
-          onChange={(next) => {
-            setOffset(0)
-            setFilter(next)
-          }}
+          onChange={setFilter}
           fallback={boardDefaultTaskFilter}
           className="min-w-0 flex-1"
           iconOnly
@@ -238,8 +161,8 @@ function Kanban() {
         />
       </BoardToolbar>
       {error != null && !loadFailed && (
-        <p className="mx-4 mt-4 rounded-lg lg:mx-6 bg-failure-soft p-3 text-sm text-failure">
-          Activity feed unavailable: {readableError(error, 'Check your connection and try again.')}
+        <p role="alert" className="mx-4 mt-4 rounded-lg lg:mx-6 bg-failure-soft p-3 text-sm text-failure">
+          Could not update tasks. You still see the last update.
         </p>
       )}
       {loadFailed ? (
@@ -251,16 +174,20 @@ function Kanban() {
             aria-label="Task columns"
             className="relative flex min-h-0 min-w-0 flex-1 gap-3 overflow-x-auto px-4 py-4 lg:px-6"
           >
-            {isLoading
+            {!data
               ? stageGroups.map(({ key }) => <Skeleton key={key} className="h-full w-72 shrink-0 rounded-xl" />)
               : stageGroups.map(({ key, label }) => (
                   <BoardColumn
                     key={key}
                     groupKey={key}
                     label={label}
-                    items={grouped.get(key) ?? []}
+                    lane={data.lanes[key]}
                     selectedId={selectedId}
                     filtered={filtered}
+                    canPage={board.canPage}
+                    loading={board.laneLoading(key)}
+                    failed={board.laneFailed(key)}
+                    onShowMore={() => board.showMore(key)}
                   />
                 ))}
           </section>

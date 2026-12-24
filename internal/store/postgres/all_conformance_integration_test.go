@@ -382,25 +382,7 @@ func TestPostgresConformanceIntegration(t *testing.T) {
 					result = append(result, e)
 				}
 				return result, rows.Err()
-			}, WorkspaceEvents: func(ctx context.Context, kindPrefix string) ([]core.Event, error) {
-				ws, _ := store.WorkspaceFromContext(ctx)
-				rows, err := st.pool.Query(ctx, `SELECT id,kind,actor_id,actor_role,payload_json,at FROM events WHERE workspace_id=$1 AND task_id IS NULL AND starts_with(kind,$2) ORDER BY at,id`, ws, kindPrefix)
-				if err != nil {
-					return nil, err
-				}
-				defer rows.Close()
-				var result []core.Event
-				for rows.Next() {
-					var e core.Event
-					var role string
-					if err := rows.Scan(&e.ID, &e.Kind, &e.ActorID, &role, &e.Payload, &e.At); err != nil {
-						return nil, err
-					}
-					e.ActorRole = core.ActorRole(role)
-					result = append(result, e)
-				}
-				return result, rows.Err()
-			}, SeedLegacy: postgresConformanceLegacySeed(st, ctx, workspace), SeedHistoricalLink: func(t *testing.T, ctx context.Context, link core.LineageLink) {
+			}, WorkspaceEvents: st.WorkspaceEventsForTest, SeedLegacy: postgresConformanceLegacySeed(st, ctx, workspace), SeedHistoricalLink: func(t *testing.T, ctx context.Context, link core.LineageLink) {
 				if _, err := st.pool.Exec(ctx, `INSERT INTO links (workspace_id,src_type,src_id,dst_type,dst_id,kind,legacy_created_by_event,created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
 					link.Workspace, string(link.SrcType), link.SrcID, string(link.DstType), link.DstID, link.Kind, link.LegacyCreatedByEvent, link.CreatedAt); err != nil {
 					t.Fatal(err)
@@ -477,6 +459,13 @@ func TestPostgresConformanceIntegration(t *testing.T) {
 					WHERE workspace_id=$1 AND id=$2`, workspace, orderID, exhausted, scheduled)
 				if err != nil || tag.RowsAffected() != 1 {
 					t.Fatalf("seed stored stale rows=%d err=%v", tag.RowsAffected(), err)
+				}
+			}, SeedStoredArchive: func(t *testing.T, ctx context.Context, tier, documentID string) {
+				ws, _ := store.WorkspaceFromContext(ctx)
+				table := map[string]string{core.DecisionSweepTierRequirement: "requirements", core.DecisionSweepTierSystemDesign: "system_designs"}[tier]
+				tag, err := st.pool.Exec(ctx, `UPDATE `+table+` SET archived_at=now(),archived_by='earlier-release',updated_at=now() WHERE workspace_id=$1 AND id=$2 AND archived_at IS NULL`, ws, documentID)
+				if err != nil || tag.RowsAffected() != 1 {
+					t.Fatalf("seed stored archive rows=%d err=%v", tag.RowsAffected(), err)
 				}
 			}, ClaimIdentities: func(ctx context.Context, taskID string) ([]store.ClaimIdentity, error) {
 				rows, err := st.pool.Query(ctx, `SELECT task_id,work_order_id,attempt_id,stage,session_id,client_token_hash,claimed_at
@@ -1451,4 +1440,75 @@ WHERE tasks.workspace_id=$1 AND tasks.id=ranked.id AND tasks.state IN ('merged',
 	if err = rows.Err(); err != nil || stored != len(times) {
 		t.Fatalf("stored finish times=%d want %d: %v", stored, len(times), err)
 	}
+}
+
+// WorkspaceEventsForTest returns the bound workspace's events without a task
+// whose kind starts with kindPrefix, ascending by time and then ID.
+func (s *Store) WorkspaceEventsForTest(ctx context.Context, kindPrefix string) ([]core.Event, error) {
+	ws, _ := store.WorkspaceFromContext(ctx)
+	rows, err := s.pool.Query(ctx, `SELECT id,kind,actor_id,actor_role,payload_json,at FROM events WHERE workspace_id=$1 AND task_id IS NULL AND starts_with(kind,$2) ORDER BY at,id`, ws, kindPrefix)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var result []core.Event
+	for rows.Next() {
+		var e core.Event
+		var role string
+		if err := rows.Scan(&e.ID, &e.Kind, &e.ActorID, &role, &e.Payload, &e.At); err != nil {
+			return nil, err
+		}
+		e.ActorRole = core.ActorRole(role)
+		result = append(result, e)
+	}
+	return result, rows.Err()
+}
+
+// SelectArchiveRepairForTest runs the start-up repair's read and returns its
+// write step, so a shared case can restore a document in between.
+func (s *Store) SelectArchiveRepairForTest(ctx context.Context) (func(context.Context) error, error) {
+	refs, err := s.archivedDocumentsToRepair(ctx)
+	return func(ctx context.Context) error { return s.repairArchivedDocuments(ctx, refs) }, err
+}
+
+// HoldDocumentRowForTest locks one document's row in a transaction of its own.
+// waiting reads from the server that a locking read of the document's table
+// waits for this transaction, so no timing decides that the wait happened.
+func (s *Store) HoldDocumentRowForTest(t *testing.T, ctx context.Context, tier, documentID string) (waiting func(done <-chan error), release func()) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	t.Cleanup(cancel)
+	ws, _ := store.WorkspaceFromContext(ctx)
+	table := map[string]string{core.DecisionSweepTierRequirement: "requirements", core.DecisionSweepTierSystemDesign: "system_designs"}[tier]
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release = sync.OnceFunc(func() { _ = tx.Rollback(context.WithoutCancel(ctx)) })
+	t.Cleanup(release)
+	var held string
+	if err = tx.QueryRow(ctx, `SELECT id FROM `+table+` WHERE workspace_id=$1 AND id=$2 FOR UPDATE`, ws, documentID).Scan(&held); err != nil {
+		t.Fatal(err)
+	}
+	holder := int64(tx.Conn().PgConn().PID())
+	waiting = func(done <-chan error) {
+		t.Helper()
+		for {
+			select {
+			case err := <-done:
+				t.Fatalf("the call returned (%v) without waiting for the held row", err)
+			case <-ctx.Done():
+				t.Fatalf("no statement waited for the held row: %v", ctx.Err())
+			default:
+			}
+			var blocked bool
+			if err := s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1::integer=ANY(pg_blocking_pids(pid)) AND query LIKE $2)`, holder, "%FROM "+table+" WHERE%FOR UPDATE%").Scan(&blocked); err != nil {
+				t.Fatalf("read the waiting statements: %v", err)
+			}
+			if blocked {
+				return
+			}
+		}
+	}
+	return waiting, release
 }

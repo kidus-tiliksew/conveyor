@@ -137,6 +137,9 @@ func (s *Store) RestoreSystemDesign(ctx context.Context, id, actor string) error
 }
 func (s *Store) setSystemDesignArchived(ctx context.Context, id, actor string, archived bool, supersededBy []string) error {
 	return s.documentTx(ctx, func(tx *sql.Tx) error {
+		if err := lockArchiveAndDecisionsTx(ctx, tx); err != nil {
+			return err
+		}
 		var current *int
 		var archivedAt *time.Time
 		var storedSupersedingIDs []string
@@ -149,7 +152,7 @@ func (s *Store) setSystemDesignArchived(ctx context.Context, id, actor string, a
 		}
 		if (archivedAt != nil) == archived {
 			if archived {
-				return closeOpenSystemDesignDriftTx(ctx, tx, id, time.Now().UTC())
+				return applyArchiveEffectsTx(ctx, tx, core.DecisionSweepTierSystemDesign, id, time.Now().UTC())
 			}
 			return nil
 		}
@@ -182,10 +185,9 @@ func (s *Store) setSystemDesignArchived(ctx context.Context, id, actor string, a
 			return err
 		}
 		if archived {
-			return closeOpenSystemDesignDriftTx(ctx, tx, id, now)
+			return applyArchiveEffectsTx(ctx, tx, core.DecisionSweepTierSystemDesign, id, now)
 		}
-		return nil
-
+		return recheckRestoredDocumentSweepsTx(ctx, tx, core.DecisionSweepTierSystemDesign, id, version)
 	})
 }
 
@@ -511,30 +513,157 @@ func closeOpenSystemDesignDriftTx(ctx context.Context, tx *sql.Tx, documentID st
 	return nil
 }
 
-func (s *Store) CloseArchivedSystemDesignDrift(ctx context.Context) error {
-	ctx = dbmetrics.WithReadLabel(ctx, "CloseArchivedSystemDesignDrift")
-	return s.documentTx(ctx, func(tx *sql.Tx) error {
-		rows, err := documentRows(ctx, tx, `SELECT id FROM system_designs WHERE workspace_id=? AND archived_at IS NOT NULL`, documentWorkspace(ctx))
-		if err != nil {
-			return err
-		}
-		var ids []string
-		for rows.Next() {
-			var id string
-			if err = rows.Scan(&id); err != nil {
-				rows.Close()
-				return err
-			}
-			ids = append(ids, id)
-		}
-		if err = rows.Err(); err != nil {
+// closeOpenRequirementDriftTx closes the open drift that names an archived
+// requirement. Drift linked by an amendment also names a design. That design's
+// history gets its own closure under the design's ID, never the requirement's.
+func closeOpenRequirementDriftTx(ctx context.Context, tx *sql.Tx, requirementID string, resolvedAt time.Time) error {
+	rows, err := documentRows(ctx, tx, `SELECT id,task_id,COALESCE(system_design_id,'') FROM repository_drift WHERE workspace_id=? AND requirement_id=? AND resolved_at IS NULL FOR UPDATE`, documentWorkspace(ctx), requirementID)
+	if err != nil {
+		return err
+	}
+	type openDrift struct{ id, taskID, designID string }
+	var open []openDrift
+	for rows.Next() {
+		var drift openDrift
+		if err = rows.Scan(&drift.id, &drift.taskID, &drift.designID); err != nil {
 			rows.Close()
 			return err
 		}
-		rows.Close()
+		open = append(open, drift)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return err
+	}
+	for _, drift := range open {
+		result, err := documentExec(ctx, tx, `UPDATE repository_drift SET resolved_at=?,outcome='document_archived' WHERE workspace_id=? AND id=? AND resolved_at IS NULL`, resolvedAt, documentWorkspace(ctx), drift.id)
+		if err != nil {
+			return err
+		}
+		changed, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if changed == 0 {
+			continue
+		}
+		if err = insertEvent(ctx, tx, core.Event{TaskID: drift.taskID, Kind: "monitor.drift_reconciled", At: resolvedAt, Payload: core.JSONPayload(map[string]any{
+			"drift_id": drift.id, "outcome": "document_archived", "resolved_at": resolvedAt,
+			"requirement_id": requirementID,
+		})}); err != nil {
+			return err
+		}
+		if drift.designID == "" {
+			continue
+		}
+		if err = insertWorkspaceEvent(ctx, tx, core.Event{Kind: "system_design.drift_resolved", At: resolvedAt, Payload: core.JSONPayload(map[string]any{
+			"workspace_id": documentWorkspace(ctx), "document_id": drift.designID, "drift_id": drift.id,
+			"outcome": "document_archived", "resolved_at": resolvedAt,
+		})}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// applyArchiveEffectsTx clears the open flags and closes the open drift of one
+// archived document that the transaction has locked. Every archive path and the
+// start-up repair call it, so they all leave the same state and events. It
+// changes only open rows, so a repeat with nothing open writes nothing.
+func applyArchiveEffectsTx(ctx context.Context, tx *sql.Tx, tier, documentID string, now time.Time) error {
+	if err := clearArchivedDecisionSweepsTx(ctx, tx, tier, documentID, now); err != nil {
+		return err
+	}
+	if tier == core.DecisionSweepTierRequirement {
+		return closeOpenRequirementDriftTx(ctx, tx, documentID, now)
+	}
+	return closeOpenSystemDesignDriftTx(ctx, tx, documentID, now)
+}
+
+// CloseArchivedSystemDesignDrift repairs the documents that an earlier release
+// archived without the archive effects.
+func (s *Store) CloseArchivedSystemDesignDrift(ctx context.Context) error {
+	ctx = dbmetrics.WithReadLabel(ctx, "CloseArchivedSystemDesignDrift")
+	refs, err := s.archivedDocumentsToRepair(ctx)
+	if err != nil {
+		return err
+	}
+	return s.repairArchivedDocuments(ctx, refs)
+}
+
+// archivedDocumentRef names one archived document that still has open rows.
+type archivedDocumentRef struct{ tier, id string }
+
+// archivedDocumentsToRepair lists the archived documents that still have an
+// open flag or open drift. It reads outside a transaction, so a start with
+// nothing to repair takes no lock and writes nothing, not even a lock row.
+// Requirements come first, so drift that names both an archived requirement and
+// an archived design closes under the requirement.
+func (s *Store) archivedDocumentsToRepair(ctx context.Context) ([]archivedDocumentRef, error) {
+	ws := documentWorkspace(ctx)
+	rows, err := documentRows(ctx, s.db, `SELECT tier,id FROM (
+SELECT 'requirement' AS tier,r.id AS id FROM requirements r
+  JOIN decision_supersession_sweeps s ON s.workspace_id=r.workspace_id AND s.document_id=r.id
+  WHERE r.workspace_id=? AND r.archived_at IS NOT NULL AND s.document_tier='requirement' AND s.status='open'
+UNION
+SELECT 'requirement' AS tier,r.id AS id FROM requirements r
+  JOIN repository_drift f ON f.workspace_id=r.workspace_id AND f.requirement_id=r.id
+  WHERE r.workspace_id=? AND r.archived_at IS NOT NULL AND f.resolved_at IS NULL
+UNION
+SELECT 'system_design' AS tier,d.id AS id FROM system_designs d
+  JOIN decision_supersession_sweeps s ON s.workspace_id=d.workspace_id AND s.document_id=d.id
+  WHERE d.workspace_id=? AND d.archived_at IS NOT NULL AND s.document_tier='system_design' AND s.status='open'
+UNION
+SELECT 'system_design' AS tier,d.id AS id FROM system_designs d
+  JOIN repository_drift f ON f.workspace_id=d.workspace_id AND f.system_design_id=d.id
+  WHERE d.workspace_id=? AND d.archived_at IS NOT NULL AND f.resolved_at IS NULL
+) candidates ORDER BY tier,id`, ws, ws, ws, ws)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var refs []archivedDocumentRef
+	for rows.Next() {
+		var ref archivedDocumentRef
+		if err = rows.Scan(&ref.tier, &ref.id); err != nil {
+			return nil, err
+		}
+		refs = append(refs, ref)
+	}
+	return refs, rows.Err()
+}
+
+// repairArchivedDocuments applies the archive effects to the listed documents.
+// A person can restore a document after the list was read, so each one is
+// locked and checked again, and a restored document is left alone. Every
+// document is locked before the first effect, because drift rows come after
+// documents in the lock order.
+func (s *Store) repairArchivedDocuments(ctx context.Context, refs []archivedDocumentRef) error {
+	if len(refs) == 0 {
+		return nil
+	}
+	return s.documentTx(ctx, func(tx *sql.Tx) error {
+		if err := lockArchiveAndDecisionsTx(ctx, tx); err != nil {
+			return err
+		}
+		archived := make([]archivedDocumentRef, 0, len(refs))
+		for _, ref := range refs {
+			table := "requirements"
+			if ref.tier == core.DecisionSweepTierSystemDesign {
+				table = "system_designs"
+			}
+			var archivedAt *time.Time
+			if err := documentRow(ctx, tx, "SELECT archived_at FROM "+table+" WHERE workspace_id=? AND id=? FOR UPDATE", documentWorkspace(ctx), ref.id).Scan(&archivedAt); err != nil {
+				return notFound(err, "%s %s", ref.tier, ref.id)
+			}
+			if archivedAt != nil {
+				archived = append(archived, ref)
+			}
+		}
 		now := time.Now().UTC()
-		for _, id := range ids {
-			if err = closeOpenSystemDesignDriftTx(ctx, tx, id, now); err != nil {
+		for _, ref := range archived {
+			if err := applyArchiveEffectsTx(ctx, tx, ref.tier, ref.id, now); err != nil {
 				return err
 			}
 		}
