@@ -534,3 +534,16 @@ func ImplementerEvidenceRowsForTest(t *testing.T, st Backend, workspace string) 
 	}
 	return staging, blobs, links
 }
+
+// SeedMergeJudgmentHistory appends one task-less workspace event through the
+// normal writer, so a shared case can start from the judgment an earlier
+// release stored. AppendEvent takes only task events.
+func (m *memory) SeedMergeJudgmentHistory(ctx context.Context, event core.Event) error {
+	if _, err := RequireActor(ctx); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.appendEventLocked(ctx, event)
+	return nil
+}

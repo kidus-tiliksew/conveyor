@@ -380,8 +380,11 @@ function DesignCanvas({
       ])
     },
   })
-  const deliveryConsultations = history.events.filter(
-    (event) => event.kind === 'system_design.consulted' && event.payload?.consultation === 'delivery_no_revision',
+  // Earlier releases stored a merge judgment as a consultation with this marker.
+  const mergeJudgments = history.events.filter(
+    (event) =>
+      event.kind === 'system_design.merge_judged' ||
+      (event.kind === 'system_design.consulted' && event.payload?.consultation === 'delivery_no_revision'),
   )
   const archiveActivity = history.events.filter(
     (event) => event.kind === 'system_design.archived' || event.kind === 'system_design.restored',
@@ -661,13 +664,13 @@ function DesignCanvas({
         history={
           <>
             {' '}
-            {deliveryConsultations.length > 0 && (
+            {mergeJudgments.length > 0 && (
               <section className="mt-8 border-t border-border pt-5" aria-label="Delivery history">
                 <h3 className="flex items-center gap-1.5 text-xs font-medium text-muted">
                   <History className="size-3.5" /> Delivery history
                 </h3>
                 <ol className="mt-3 divide-y divide-border rounded-md border border-border">
-                  {deliveryConsultations.map((event) => {
+                  {mergeJudgments.map((event) => {
                     const taskID = String(event.payload?.delivery_task_id ?? '')
                     const mergeSHA = String(event.payload?.merge_head_sha ?? '')
                     const version = Number(event.payload?.version ?? 0)
@@ -720,9 +723,12 @@ function DesignCanvas({
   )
 }
 
+const mergeJudgmentLabel = 'Conveyor judged this merge against this design'
+
 function systemDesignEventLabel(kind: string) {
   const labels: Record<string, string> = {
-    'system_design.consulted': 'Consulted at delivery — no revision warranted',
+    'system_design.merge_judged': mergeJudgmentLabel,
+    'system_design.consulted': mergeJudgmentLabel,
     'system_design.archived': 'System Design document archived',
     'system_design.restored': 'System Design document restored',
   }

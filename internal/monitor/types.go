@@ -310,7 +310,7 @@ type SystemDesignMergeJudgment struct {
 	CausalEventValid bool
 	Proposal         ProposalSuppression
 	AttachedVersion  int
-	Consulted        bool
+	Judged           bool
 }
 
 type TaskRequest struct {
@@ -404,9 +404,9 @@ type Store interface {
 	GetSystemDesignVersion(context.Context, string, int) (core.SystemDesignVersion, error)
 	// ResolveCausalSystemDesignMerge atomically resolves the delivering task's
 	// same-task proposal and merge-time pinned design attachment. When requested,
-	// an attached/no-proposal result appends one retry-safe consulted event. The
-	// commit is the PR head SHA recorded in merge.confirmed, not the landed squash
-	// or merge-commit SHA.
+	// a design the task held gets one retry-safe merge_judged event, whether or
+	// not the task also proposed a version of it. The commit is the PR head SHA
+	// recorded in merge.confirmed, not the landed squash or merge-commit SHA.
 	ResolveCausalSystemDesignMerge(context.Context, string, string, string, int64, string, []string, bool) (SystemDesignMergeJudgment, error)
 }
 
@@ -863,14 +863,22 @@ func (s *Service) recordSystemDesignDrift(ctx context.Context, observation Obser
 	if fileLimit {
 		matches = withRepositoryGovernors(matches, designs, observation.Repository)
 	}
+	handoff := observation.Kind == LineagedMerge
 	for _, match := range matches {
 		design := match.Design
 		id := "design:" + design.ID + ":" + observation.Identity()
-		judgment, judgmentErr := s.Store.ResolveCausalSystemDesignMerge(ctx, design.ID, observation.Repository, observation.CommitSHA, observation.CausalEventID, id, match.MatchingPaths, observation.Kind == LineagedMerge)
+		judgment, judgmentErr := s.Store.ResolveCausalSystemDesignMerge(ctx, design.ID, observation.Repository, observation.CommitSHA, observation.CausalEventID, id, match.MatchingPaths, handoff)
 		if judgmentErr != nil {
 			return judgmentErr
 		}
-		if judgment.Proposal.EventID != 0 || judgment.Consulted {
+		if handoff {
+			// In a hand-off only a judgment of a design the task held spares
+			// the drift. A proposal does not, so it cannot hide a change to a
+			// design the task never held.
+			if judgment.CausalEventValid && judgment.AttachedVersion > 0 && judgment.Judged {
+				continue
+			}
+		} else if judgment.Proposal.EventID != 0 {
 			continue
 		}
 		causalEventID := int64(0)
