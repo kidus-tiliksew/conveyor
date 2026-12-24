@@ -46,11 +46,14 @@ A second `DELETE` of one key answers 204 and records nothing.
 | 404 `environment_not_found` | The environment, or its key, is missing or belongs to another workspace. `environment_id` names the environment of the request |
 | 409 `environment_archived` | The environment is archived and the request edits a field other than `archived`, or issues a key. `environment_id` names the environment |
 | 409 `environment_key_limit` | The environment holds five keys that are not revoked. `environment_id` names the environment |
-| 503 `retryable` | A `POST`, `PATCH`, or `DELETE` that the store asks to be sent again, for example on SingleStore when the previous environment change is not visible yet. `Retry-After` is `1`. Nothing was recorded, so send the same request again after that second |
+
+A store that fails answers 500 with the plain text `internal server error`, for
+example on SingleStore when the previous environment change is not visible yet.
+The answer does not say whether the change was recorded. Read the environment
+before you send the request again.
 
 Each refusal in this table is JSON with `error` and `message`. A 400 refusal
-also holds `field`. A 404 or 409 refusal also holds `environment_id`. The 503
-refusal holds only `error` and `message`. A body that is not one JSON object
+also holds `field`. A 404 or 409 refusal also holds `environment_id`. A body that is not one JSON object
 gets the plain-text 400 that [Routes](#routes) describes, and a larger body gets
 413. A refused request records nothing. `PATCH` checks the JSON fields and their
 types first, then that the environment exists, then that it is not archived, and

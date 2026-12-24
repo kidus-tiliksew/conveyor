@@ -87,6 +87,17 @@ authorization headers, and binary attachment bytes are omitted and the
 transcript still passes through normal redaction. Transport failures, HTTP 429
 responses, and retryable 5xx responses retain the bounded three-attempt policy.
 
+## A failed store answers one server error
+
+A request whose store fails gets 500 with no detail, also when the store could
+take the same request a moment later. Earlier versions answered some of these
+failures with 503 `retryable` and `Retry-After: 1`, on the feedback signal and
+report routes, the environment, crate and reply link routes, and the restart of
+a task. A sender that waited for that answer now gets the 500. The answer does
+not say whether anything was recorded, so read the current state before you send
+a write again. A full rate table and a spent limit keep their own answers with
+`Retry-After`.
+
 ## Mechanical verification is repository-owned
 
 Conveyor opens the pull request and audits review, but repository CI performs
