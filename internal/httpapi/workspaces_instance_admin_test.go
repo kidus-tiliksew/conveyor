@@ -1,11 +1,15 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -39,6 +43,26 @@ type countingProvisioner struct {
 	store.IdentityProvisioner
 	calls int
 	err   error
+	// statusCalls counts the account status acts that reached the store, and
+	// statusErr fails them.
+	statusCalls int
+	statusErr   error
+}
+
+func (c *countingProvisioner) DeactivateAccount(ctx context.Context, email string) (store.AccountStatusResult, error) {
+	c.statusCalls++
+	if c.statusErr != nil {
+		return store.AccountStatusResult{}, c.statusErr
+	}
+	return c.IdentityProvisioner.DeactivateAccount(ctx, email)
+}
+
+func (c *countingProvisioner) ReactivateAccount(ctx context.Context, email string) (store.AccountStatusResult, error) {
+	c.statusCalls++
+	if c.statusErr != nil {
+		return store.AccountStatusResult{}, c.statusErr
+	}
+	return c.IdentityProvisioner.ReactivateAccount(ctx, email)
 }
 
 func (c *countingProvisioner) ProvisionIdentityUser(ctx context.Context, email, displayName string) (core.IdentityUser, error) {
@@ -261,7 +285,7 @@ func (h *instanceAdminHarness) do(request instanceRequest) *httptest.ResponseRec
 }
 
 func (h *instanceAdminHarness) sideEffects() int {
-	return h.control.creates + h.provisioner.calls + h.queued
+	return h.control.creates + h.provisioner.calls + h.provisioner.statusCalls + h.queued
 }
 
 // role reads the account's binding in workspace, or "" without one.
@@ -315,6 +339,8 @@ func TestInstanceAdministrationRouteAdmission(t *testing.T) {
 	routes := []struct{ path, body string }{
 		{"/v1/users", `{"email":"new-person@example.test","display_name":"New Person"}`},
 		{"/v1/workspaces", `{"id":"gamma","name":"Gamma"}`},
+		{"/v1/users/deactivate", `{"email":"alpha-viewer@example.test"}`},
+		{"/v1/users/reactivate", `{"email":"alpha-viewer@example.test"}`},
 	}
 	t.Run("OwnerCredentialsWithoutBindingsOrOperatorScope", func(t *testing.T) {
 		for index, credential := range []string{"pat", "session"} {
@@ -356,19 +382,24 @@ func TestInstanceAdministrationRouteAdmission(t *testing.T) {
 		creates, queued := h.control.creates, h.queued
 		for _, name := range creatorNames {
 			for _, credential := range []string{"pat", "session"} {
-				for _, variant := range refusedVariants(h.owner.ID) {
-					body := routes[0].body
-					if variant.body != "" {
-						body = variant.body
+				for _, route := range routes {
+					if route.path == "/v1/workspaces" {
+						continue
 					}
-					request := h.asCredential(name, credential, instanceRequest{method: http.MethodPost, path: "/v1/users" + variant.path, body: body, headers: variant.headers})
-					if response := h.do(request); response.Code != http.StatusNotFound || response.Body.String() != uniformNotFound {
-						t.Fatalf("%s %s provisioning%s body=%q status=%d response=%q", name, credential, variant.path, body, response.Code, response.Body.String())
+					for _, variant := range refusedVariants(h.owner.ID) {
+						body := route.body
+						if variant.body != "" {
+							body = variant.body
+						}
+						request := h.asCredential(name, credential, instanceRequest{method: http.MethodPost, path: route.path + variant.path, body: body, headers: variant.headers})
+						if response := h.do(request); response.Code != http.StatusNotFound || response.Body.String() != uniformNotFound {
+							t.Fatalf("%s %s %s%s body=%q status=%d response=%q", name, credential, route.path, variant.path, body, response.Code, response.Body.String())
+						}
 					}
 				}
 			}
 		}
-		if h.provisioner.calls != 0 || h.control.creates != creates || h.queued != queued {
+		if h.provisioner.calls != 0 || h.provisioner.statusCalls != 0 || h.control.creates != creates || h.queued != queued {
 			t.Fatalf("refused provisioning reached the store: provisions=%d creates=%d queued=%d", h.provisioner.calls, h.control.creates-creates, h.queued-queued)
 		}
 	})
@@ -485,8 +516,8 @@ func TestInstanceAdministrationRouteAdmission(t *testing.T) {
 				}
 			}
 		}
-		if ownerFailure.instanceCalls != 4 || ownerFailure.deploymentCalls != 0 {
-			t.Fatalf("owner-check error consulted instance=%d deployment=%d, want 4 and 0", ownerFailure.instanceCalls, ownerFailure.deploymentCalls)
+		if want := 2 * len(routes); ownerFailure.instanceCalls != want || ownerFailure.deploymentCalls != 0 {
+			t.Fatalf("owner-check error consulted instance=%d deployment=%d, want %d and 0", ownerFailure.instanceCalls, ownerFailure.deploymentCalls, want)
 		}
 		// A workspace-creator-check error answers the generic 500 for a
 		// nonowner; the owner short-circuits before that check.
@@ -576,11 +607,14 @@ func TestAdminRuleVerifiedOwnerKind(t *testing.T) {
 		name, path, body              string
 		status, accounts, workspaces  int
 		provisions, creations, queued int
+		statusActs                    int
 	}{
 		{name: "users", path: "/v1/users", body: `{"email":"new-person@example.test","display_name":"New Person"}`,
 			status: http.StatusOK, accounts: 1, provisions: 1},
 		{name: "workspaces", path: "/v1/workspaces", body: `{"id":"gamma","name":"Gamma"}`,
 			status: http.StatusCreated, workspaces: 1, creations: 1, queued: 1},
+		{name: "deactivate", path: "/v1/users/deactivate", body: `{"email":"alpha-viewer@example.test"}`, status: http.StatusOK, statusActs: 1},
+		{name: "reactivate", path: "/v1/users/reactivate", body: `{"email":"alpha-viewer@example.test"}`, status: http.StatusOK, statusActs: 1},
 	} {
 		t.Run(route.name, func(t *testing.T) {
 			h := newInstanceAdminHarness(t)
@@ -622,6 +656,9 @@ func TestAdminRuleVerifiedOwnerKind(t *testing.T) {
 			}
 			if added := adminRuleWorkspaceCount(t, h.st) - workspaces; added != route.workspaces {
 				t.Fatalf("%s: owner user added %d workspaces, want %d", route.name, added, route.workspaces)
+			}
+			if h.provisioner.statusCalls != route.statusActs {
+				t.Fatalf("%s: owner user caused %d account status acts, want %d", route.name, h.provisioner.statusCalls, route.statusActs)
 			}
 			if h.provisioner.calls != route.provisions || h.control.creates != route.creations || h.queued != route.queued {
 				t.Fatalf("%s: owner user calls provisions=%d creations=%d queued=%d, want %d, %d and %d", route.name,
@@ -959,4 +996,480 @@ func TestWorkspaceCreationFollowsOperatorBinding(t *testing.T) {
 	if effects := h.sideEffects(); effects != 0 {
 		t.Fatalf("binding transition caused %d store or queue calls", effects)
 	}
+}
+
+// accountActs are the two account status routes with the status and the event
+// each one leaves.
+var accountActs = []struct{ name, path, status, kind string }{
+	{"deactivate", "/v1/users/deactivate", "deactivated", "identity.account_deactivated"},
+	{"reactivate", "/v1/users/reactivate", "active", "identity.account_reactivated"},
+}
+
+const (
+	accountNotFoundBody  = "{\"error\":\"account_not_found\",\"message\":\"No account has this email address.\",\"unchanged\":\"This request changed no account.\",\"next_step\":{\"actor\":\"operator\",\"text\":\"Check the email address and try again.\"}}\n"
+	accountProtectedBody = "{\"error\":\"instance_administrator_protected\",\"message\":\"This account is the instance administrator, and Conveyor cannot deactivate it.\",\"unchanged\":\"This request changed no account.\",\"next_step\":{\"actor\":\"operator\",\"text\":\"Choose another account.\"}}\n"
+)
+
+// accountAnswer is the whole answer of a successful act.
+func accountAnswer(status string, others int, named ...string) string {
+	quoted := make([]string, 0, len(named))
+	for _, id := range named {
+		quoted = append(quoted, strconv.Quote(id))
+	}
+	return `{"status":"` + status + `","workspaces_without_active_operator":[` + strings.Join(quoted, ",") + `],"other_workspaces_without_active_operator":` + strconv.Itoa(others) + "}\n"
+}
+
+// accountState is every taskless event of the store and whether each account
+// is active, so a refused request can be shown to change neither.
+type accountState struct {
+	events []core.Event
+	active map[string]bool
+}
+
+func (h *instanceAdminHarness) accountState() accountState {
+	h.t.Helper()
+	ctx := store.WithWorkspace(h.t.Context(), "alpha")
+	events, err := h.st.ListEvents(ctx, "")
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	state := accountState{events: events, active: map[string]bool{}}
+	for name, user := range h.users {
+		state.active[name] = h.accountActive(user.ID)
+	}
+	state.active["owner"] = h.accountActive(h.owner.ID)
+	return state
+}
+
+func (h *instanceAdminHarness) accountActive(userID string) bool {
+	h.t.Helper()
+	_, err := h.st.GetCallerIdentity(h.t.Context(), userID, "")
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		h.t.Fatal(err)
+	}
+	return err == nil
+}
+
+// requireAccountsUnchanged compares the ledger first and the accounts second.
+func (h *instanceAdminHarness) requireAccountsUnchanged(what string, before accountState) {
+	h.t.Helper()
+	after := h.accountState()
+	if !reflect.DeepEqual(after.events, before.events) {
+		h.t.Fatalf("%s: the ledger went from %d to %d events", what, len(before.events), len(after.events))
+	}
+	if !reflect.DeepEqual(after.active, before.active) {
+		h.t.Fatalf("%s: active accounts went from %v to %v", what, before.active, after.active)
+	}
+}
+
+// requireAccountEvent requires exactly one new event, by the owner, that names
+// the account and holds no other key.
+func (h *instanceAdminHarness) requireAccountEvent(what, kind string, target core.IdentityUser, before accountState) {
+	h.t.Helper()
+	after := h.accountState()
+	if len(after.events) != len(before.events)+1 || !reflect.DeepEqual(after.events[:len(before.events)], before.events) {
+		h.t.Fatalf("%s: the ledger went from %d to %d events, want one more", what, len(before.events), len(after.events))
+	}
+	event := after.events[len(before.events)]
+	if event.Kind != kind || event.ActorID != "user:"+h.owner.ID || event.ActorRole != core.ActorUser {
+		h.t.Fatalf("%s: event kind=%s actor=%s role=%s", what, event.Kind, event.ActorID, event.ActorRole)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(event.Payload, &payload); err != nil {
+		h.t.Fatal(err)
+	}
+	if want := (map[string]any{"user_id": target.ID, "email": target.Email}); !reflect.DeepEqual(payload, want) {
+		h.t.Fatalf("%s: the payload has %d keys or other values than the account's ID and email", what, len(payload))
+	}
+}
+
+// countedBody counts the bytes that a handler reads.
+type countedBody struct {
+	*strings.Reader
+	read int
+}
+
+func (b *countedBody) Read(p []byte) (int, error) {
+	n, err := b.Reader.Read(p)
+	b.read += n
+	return n, err
+}
+
+// doCounted sends request and reports how much of its body was read.
+func (h *instanceAdminHarness) doCounted(request instanceRequest) (*httptest.ResponseRecorder, int) {
+	h.t.Helper()
+	body := &countedBody{Reader: strings.NewReader(request.body)}
+	r := httptest.NewRequest(http.MethodPost, request.path, body)
+	if request.bearer != "" {
+		r.Header.Set("Authorization", "Bearer "+request.bearer)
+	}
+	if request.session != "" {
+		r.AddCookie(&http.Cookie{Name: dashboardSessionCookie, Value: request.session})
+	}
+	for key, value := range request.headers {
+		r.Header.Set(key, value)
+	}
+	w := httptest.NewRecorder()
+	h.server.Handler().ServeHTTP(w, r)
+	return w, body.read
+}
+
+func accountRequest(path, email string) instanceRequest {
+	body, _ := json.Marshal(map[string]string{"email": email})
+	return instanceRequest{method: http.MethodPost, path: path, body: string(body)}
+}
+
+// failingCredentials cannot read any credential.
+type failingCredentials struct{ err error }
+
+func (f failingCredentials) VerifyCredential(context.Context, string) (core.AuthenticatedCredential, error) {
+	return core.AuthenticatedCredential{}, f.err
+}
+
+// TestAccountStatusHTTP covers POST /v1/users/deactivate and
+// POST /v1/users/reactivate over the volatile backend.
+// case: AC-1.6
+func TestAccountStatusHTTP(t *testing.T) {
+	t.Run("Acts", func(t *testing.T) {
+		for _, credential := range []string{"pat", "session"} {
+			h := newInstanceAdminHarness(t)
+			target := h.users["alpha-viewer"]
+			// Each act runs twice: the first changes the account, and the repeat
+			// answers the same bytes and changes nothing. The client-named actor
+			// never reaches the event.
+			for _, act := range accountActs {
+				for repeat := range 2 {
+					what := credential + " " + act.name + " " + strconv.Itoa(repeat)
+					before := h.accountState()
+					request := accountRequest(act.path, "  ALPHA-Viewer@example.test ")
+					request.headers = map[string]string{"X-Conveyor-Actor": "user:someone-else"}
+					response := h.do(h.asCredential("owner", credential, request))
+					if response.Code != http.StatusOK || response.Body.String() != accountAnswer(act.status, 0) {
+						t.Fatalf("%s: status=%d body=%q", what, response.Code, response.Body.String())
+					}
+					if repeat == 0 {
+						h.requireAccountEvent(what, act.kind, target, before)
+					} else {
+						h.requireAccountsUnchanged(what, before)
+					}
+					if active := h.accountActive(target.ID); active != (act.status == "active") {
+						t.Fatalf("%s: account active=%v", what, active)
+					}
+					// The person's own token follows the account at once.
+					want := http.StatusUnauthorized
+					if act.status == "active" {
+						want = http.StatusOK
+					}
+					if got := h.do(instanceRequest{method: http.MethodGet, path: "/v1/me", bearer: h.nonowners["alpha-viewer"]}); got.Code != want {
+						t.Fatalf("%s: the account's token answers %d, want %d", what, got.Code, want)
+					}
+				}
+			}
+			if h.provisioner.statusCalls != 4 {
+				t.Fatalf("%s: %d acts reached the store, want 4", credential, h.provisioner.statusCalls)
+			}
+		}
+	})
+
+	t.Run("Credential", func(t *testing.T) {
+		for _, act := range accountActs {
+			h := newInstanceAdminHarness(t)
+			h.deactivate(h.users["beta-operator"].ID)
+			before := h.accountState()
+			for name, request := range map[string]instanceRequest{
+				"no credential":    {},
+				"bad token":        {bearer: "not-a-credential"},
+				"bad session":      {session: "not-a-session", headers: sessionProof()},
+				"inactive token":   {bearer: h.nonowners["beta-operator"]},
+				"inactive session": {session: h.sessions["beta-operator"], headers: sessionProof()},
+			} {
+				request.path, request.body = act.path, `{"email":"alpha-viewer@example.test"}`
+				response, read := h.doCounted(request)
+				if response.Code != http.StatusUnauthorized || response.Body.String() != "unauthorized\n" || response.Header().Get("WWW-Authenticate") != "Bearer" {
+					t.Fatalf("%s %s: status=%d body=%q", act.name, name, response.Code, response.Body.String())
+				}
+				if read != 0 {
+					t.Fatalf("%s %s: read %d bytes of the body before the refusal", act.name, name, read)
+				}
+			}
+			h.requireAccountsUnchanged(act.name, before)
+			if h.provisioner.statusCalls != 0 {
+				t.Fatalf("%s: refused credentials reached the store %d times", act.name, h.provisioner.statusCalls)
+			}
+			request := accountRequest(act.path, "alpha-viewer@example.test")
+			request.bearer = h.ownerPAT
+			if response, read := h.doCounted(request); response.Code != http.StatusOK || read != len(request.body) || h.provisioner.statusCalls != 1 {
+				t.Fatalf("%s by the owner: status=%d read=%d of %d calls=%d", act.name, response.Code, read, len(request.body), h.provisioner.statusCalls)
+			}
+		}
+	})
+
+	t.Run("Proof", func(t *testing.T) {
+		for _, act := range accountActs {
+			h := newInstanceAdminHarness(t)
+			authority := &countingCreationAuthority{MembershipStore: h.st}
+			h.server.Memberships = authority
+			before := h.accountState()
+			for _, name := range []string{"alpha-viewer", "alpha-operator", "owner"} {
+				for proof, want := range map[string]struct {
+					headers map[string]string
+					body    string
+				}{
+					"no proof":       {map[string]string{"Origin": "http://example.com"}, "CSRF proof required\n"},
+					"foreign origin": {map[string]string{"X-Conveyor-CSRF": "1", "Origin": "http://attacker.test"}, "invalid request origin\n"},
+				} {
+					request := h.asCredential(name, "session", accountRequest(act.path, "alpha-executor@example.test"))
+					request.headers = want.headers
+					response, read := h.doCounted(request)
+					if response.Code != http.StatusForbidden || response.Body.String() != want.body {
+						t.Fatalf("%s %s %s: status=%d body=%q", act.name, name, proof, response.Code, response.Body.String())
+					}
+					if read != 0 || authority.instanceCalls != 0 {
+						t.Fatalf("%s %s %s: read %d bytes and asked the authority %d times", act.name, name, proof, read, authority.instanceCalls)
+					}
+				}
+			}
+			h.requireAccountsUnchanged(act.name, before)
+			// The same sessions with the proof reach the authority check, which
+			// hides the route from the viewer and admits the owner.
+			if response := h.do(h.asCredential("alpha-viewer", "session", accountRequest(act.path, "alpha-executor@example.test"))); response.Code != http.StatusNotFound || response.Body.String() != uniformNotFound || authority.instanceCalls != 1 {
+				t.Fatalf("%s proved viewer: status=%d body=%q authority calls=%d", act.name, response.Code, response.Body.String(), authority.instanceCalls)
+			}
+			if response := h.do(h.asCredential("owner", "session", accountRequest(act.path, "alpha-executor@example.test"))); response.Code != http.StatusOK || authority.instanceCalls != 2 {
+				t.Fatalf("%s proved owner: status=%d authority calls=%d", act.name, response.Code, authority.instanceCalls)
+			}
+		}
+	})
+
+	t.Run("Hidden", func(t *testing.T) {
+		for _, act := range accountActs {
+			h := newInstanceAdminHarness(t)
+			h.deactivate(h.users["alpha-executor"].ID)
+			before := h.accountState()
+			for name := range h.nonowners {
+				if name == "alpha-executor" {
+					continue
+				}
+				for _, credential := range []string{"pat", "session"} {
+					// The caller's own account, the owner, an active account, a
+					// deactivated account and an address with no account.
+					for _, email := range []string{name + "@example.test", "owner@example.test", "beta-operator@example.test", "alpha-executor@example.test", "nobody@example.test"} {
+						response, read := h.doCounted(h.asCredential(name, credential, accountRequest(act.path, email)))
+						if response.Code != http.StatusNotFound || response.Body.String() != uniformNotFound {
+							t.Fatalf("%s by %s %s for %s: status=%d body=%q", act.name, name, credential, email, response.Code, response.Body.String())
+						}
+						if read != 0 {
+							t.Fatalf("%s by %s %s for %s: read %d bytes before the refusal", act.name, name, credential, email, read)
+						}
+					}
+				}
+			}
+			if h.provisioner.statusCalls != 0 {
+				t.Fatalf("%s: hidden requests reached the store %d times", act.name, h.provisioner.statusCalls)
+			}
+			// A caller that loses the authority after admission is refused by the
+			// store, with the same answer for a known and an unknown address.
+			h.server.Memberships = &membershipFixture{instanceAdmins: map[string]bool{h.users["alpha-operator"].ID: true}}
+			for _, email := range []string{"alpha-viewer@example.test", "alpha-executor@example.test", "nobody@example.test"} {
+				if response := h.do(h.asCredential("alpha-operator", "pat", accountRequest(act.path, email))); response.Code != http.StatusNotFound || response.Body.String() != uniformNotFound {
+					t.Fatalf("%s without the authority for %s: status=%d body=%q", act.name, email, response.Code, response.Body.String())
+				}
+			}
+			if h.provisioner.statusCalls != 3 {
+				t.Fatalf("%s: %d requests reached the store's own check, want 3", act.name, h.provisioner.statusCalls)
+			}
+			h.requireAccountsUnchanged(act.name, before)
+			h.server.Memberships = h.st
+			if response := h.do(h.asCredential("owner", "pat", accountRequest(act.path, "nobody@example.test"))); response.Code != http.StatusNotFound || response.Body.String() != accountNotFoundBody {
+				t.Fatalf("%s by the owner for no account: status=%d body=%q", act.name, response.Code, response.Body.String())
+			}
+			if response := h.do(h.asCredential("owner", "pat", accountRequest(act.path, "alpha-viewer@example.test"))); response.Code != http.StatusOK {
+				t.Fatalf("%s by the owner: status=%d body=%q", act.name, response.Code, response.Body.String())
+			}
+		}
+	})
+
+	t.Run("Failure", func(t *testing.T) {
+		const secret = "ghp_0123456789abcdefghijklmnopqrstuvwxyz"
+		failure := errors.New("store-detail-marker " + secret)
+		for _, act := range accountActs {
+			for step, fail := range map[string]func(*instanceAdminHarness){
+				"verification": func(h *instanceAdminHarness) { h.server.Credentials = failingCredentials{failure} },
+				"authority": func(h *instanceAdminHarness) {
+					h.server.Memberships = &countingCreationAuthority{MembershipStore: h.st, instanceErr: failure}
+				},
+				"act": func(h *instanceAdminHarness) { h.provisioner.statusErr = failure },
+			} {
+				h := newInstanceAdminHarness(t)
+				credentials := h.server.Credentials
+				before := h.accountState()
+				fail(h)
+				var logged bytes.Buffer
+				previous := log.Writer()
+				log.SetOutput(&logged)
+				response := h.do(h.asCredential("owner", "pat", accountRequest(act.path, "alpha-viewer@example.test")))
+				log.SetOutput(previous)
+				if response.Code != http.StatusInternalServerError || response.Body.String() != "internal server error\n" {
+					t.Fatalf("%s %s: status=%d, or a body that is not the generic one", act.name, step, response.Code)
+				}
+				var lines []string
+				for _, line := range strings.Split(logged.String(), "\n") {
+					if strings.Contains(line, "store failure") {
+						lines = append(lines, line)
+					}
+				}
+				if len(lines) != 1 || !strings.Contains(lines[0], "store-detail-marker") || !strings.Contains(lines[0], act.path) || strings.Contains(lines[0], `request_id=""`) || !strings.Contains(lines[0], "request_id=") {
+					t.Fatalf("%s %s: %d failure lines, want one with the cause, the path and the request ID", act.name, step, len(lines))
+				}
+				if strings.Contains(logged.String(), secret) {
+					t.Fatalf("%s %s: the log holds the credential", act.name, step)
+				}
+				h.requireAccountsUnchanged(act.name+" "+step, before)
+				h.server.Credentials, h.server.Memberships, h.provisioner.statusErr = credentials, h.st, nil
+				if response := h.do(h.asCredential("owner", "pat", accountRequest(act.path, "alpha-viewer@example.test"))); response.Code != http.StatusOK {
+					t.Fatalf("%s after the %s failure: status=%d", act.name, step, response.Code)
+				}
+			}
+		}
+	})
+
+	t.Run("Unknown", func(t *testing.T) {
+		for _, act := range accountActs {
+			h := newInstanceAdminHarness(t)
+			before := h.accountState()
+			response := h.do(h.asCredential("owner", "pat", accountRequest(act.path, "nobody@example.test")))
+			if response.Code != http.StatusNotFound || response.Body.String() != accountNotFoundBody || response.Header().Get("X-Conveyor-Error-Code") != "account_not_found" {
+				t.Fatalf("%s: status=%d body=%q", act.name, response.Code, response.Body.String())
+			}
+			h.requireAccountsUnchanged(act.name, before)
+			if h.provisioner.statusCalls != 1 {
+				t.Fatalf("%s: the act reached the store %d times, want 1", act.name, h.provisioner.statusCalls)
+			}
+			if response := h.do(h.asCredential("owner", "pat", accountRequest(act.path, "alpha-viewer@example.test"))); response.Code != http.StatusOK {
+				t.Fatalf("%s of a known account: status=%d", act.name, response.Code)
+			}
+		}
+	})
+
+	t.Run("Invalid", func(t *testing.T) {
+		for _, act := range accountActs {
+			h := newInstanceAdminHarness(t)
+			before := h.accountState()
+			for name, invalid := range map[string]struct{ body, field, message string }{
+				"no address":    {`{}`, "email", "must be a valid email address"},
+				"bad address":   {`{"email":"not-an-address"}`, "email", "must be a valid email address"},
+				"named address": {`{"email":"Viewer <alpha-viewer@example.test>"}`, "email", "must be a valid email address"},
+				"extra field":   {`{"email":"alpha-viewer@example.test","user_id":"x"}`, "account", "must be valid JSON with only an email field"},
+				"second value":  {`{"email":"alpha-viewer@example.test"}{}`, "account", "must be valid JSON with only an email field"},
+				"a list":        {`["alpha-viewer@example.test"]`, "account", "must be valid JSON with only an email field"},
+			} {
+				request := accountRequest(act.path, "")
+				request.body = invalid.body
+				want := `{"error":"validation_failed","fields":[{"field":"` + invalid.field + `","message":"` + invalid.message + `"}]}` + "\n"
+				if response := h.do(h.asCredential("owner", "pat", request)); response.Code != http.StatusUnprocessableEntity || response.Body.String() != want {
+					t.Fatalf("%s %s: status=%d body=%q", act.name, name, response.Code, response.Body.String())
+				}
+			}
+			large := accountRequest(act.path, "alpha-viewer@example.test")
+			large.body += strings.Repeat(" ", accountRouteBodyLimit+1-len(large.body))
+			if response := h.do(h.asCredential("owner", "pat", large)); response.Code != http.StatusRequestEntityTooLarge {
+				t.Fatalf("%s of %d bytes: status=%d", act.name, len(large.body), response.Code)
+			}
+			h.requireAccountsUnchanged(act.name, before)
+			if h.provisioner.statusCalls != 0 {
+				t.Fatalf("%s: invalid requests reached the store %d times", act.name, h.provisioner.statusCalls)
+			}
+			// The reader matches the field name in any case and keeps the last
+			// value of a repeated field.
+			for _, body := range []string{`{"EMAIL":"alpha-viewer@example.test"}`, `{"email":"nobody@example.test","email":"alpha-viewer@example.test"}`, large.body[:accountRouteBodyLimit]} {
+				request := accountRequest(act.path, "")
+				request.body = body
+				if response := h.do(h.asCredential("owner", "pat", request)); response.Code != http.StatusOK {
+					t.Fatalf("%s of an accepted shape: status=%d body=%q", act.name, response.Code, response.Body.String())
+				}
+			}
+		}
+	})
+
+	t.Run("Protected", func(t *testing.T) {
+		h := newInstanceAdminHarness(t)
+		for _, marker := range []string{"live", "revoked"} {
+			if marker == "revoked" {
+				// The administrator stays the administrator after the deployment
+				// token itself is revoked.
+				ctx := store.WithActor(t.Context(), store.Actor{ID: store.UserActorID(h.owner.ID), Role: core.ActorUser})
+				tokens, err := h.st.ListOwnPersonalAccessTokens(ctx, h.owner.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				revoked := 0
+				for _, token := range tokens {
+					if token.DeploymentCredential {
+						if _, err := h.st.RevokeOwnPersonalAccessToken(ctx, h.owner.ID, token.ID); err != nil {
+							t.Fatal(err)
+						}
+						revoked++
+					}
+				}
+				if revoked != 1 {
+					t.Fatalf("revoked %d deployment tokens, want 1", revoked)
+				}
+			}
+			before := h.accountState()
+			response := h.do(h.asCredential("owner", "pat", accountRequest(accountActs[0].path, " Owner@Example.test")))
+			if response.Code != http.StatusConflict || response.Body.String() != accountProtectedBody || response.Header().Get("X-Conveyor-Error-Code") != "instance_administrator_protected" {
+				t.Fatalf("%s marker: status=%d body=%q", marker, response.Code, response.Body.String())
+			}
+			h.requireAccountsUnchanged(marker+" marker", before)
+			// Reactivating the active administrator is an ordinary repeat.
+			if response := h.do(h.asCredential("owner", "pat", accountRequest(accountActs[1].path, "owner@example.test"))); response.Code != http.StatusOK || response.Body.String() != accountAnswer("active", 0) {
+				t.Fatalf("%s marker, own reactivation: status=%d body=%q", marker, response.Code, response.Body.String())
+			}
+			h.requireAccountsUnchanged(marker+" marker, own reactivation", before)
+			if response := h.do(h.asCredential("owner", "pat", accountRequest(accountActs[0].path, "alpha-viewer@example.test"))); response.Code != http.StatusOK {
+				t.Fatalf("%s marker, another account: status=%d", marker, response.Code)
+			}
+		}
+	})
+
+	t.Run("Operators", func(t *testing.T) {
+		h := newInstanceAdminHarness(t)
+		target := h.users["alpha-operator"]
+		granter := store.WithActor(store.WithCredential(t.Context(), core.AuthenticatedCredential{ID: "fixture", OwnerUserID: h.owner.ID, Kind: core.CredentialUser, Scope: core.CredentialScopeOperator}),
+			store.Actor{ID: store.UserActorID(h.owner.ID), Role: core.ActorUser})
+		grant := func(email, workspace string, role core.WorkspaceRole) {
+			t.Helper()
+			if _, err := h.st.GrantWorkspaceRole(granter, email, workspace, role); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// The owner has a role in alpha and none in beta. The target operates
+		// both, and beta-operator still operates beta.
+		grant(h.owner.Email, "alpha", core.WorkspaceRoleViewer)
+		grant(target.Email, "beta", core.WorkspaceRoleOperator)
+		act := func(path, email, want string) {
+			t.Helper()
+			var logged bytes.Buffer
+			previous := log.Writer()
+			log.SetOutput(&logged)
+			response := h.do(h.asCredential("owner", "pat", accountRequest(path, email)))
+			log.Print("the log is watched")
+			log.SetOutput(previous)
+			if response.Code != http.StatusOK || response.Body.String() != want {
+				t.Fatalf("%s %s: status=%d body=%q, want %q", path, email, response.Code, response.Body.String(), want)
+			}
+			if !strings.Contains(logged.String(), "the log is watched") || strings.Contains(logged.String(), "beta") {
+				t.Fatalf("%s %s: the log is not watched or names the hidden workspace", path, email)
+			}
+		}
+		act("/v1/users/deactivate", target.Email, accountAnswer("deactivated", 0, "alpha"))
+		act("/v1/users/reactivate", target.Email, accountAnswer("active", 0))
+		act("/v1/users/deactivate", "beta-operator@example.test", accountAnswer("deactivated", 0))
+		// Both of the target's workspaces now lose their last active operator.
+		// The answer names the one the owner is in and only counts the other.
+		for range 2 {
+			act("/v1/users/deactivate", target.Email, accountAnswer("deactivated", 1, "alpha"))
+		}
+		act("/v1/users/reactivate", target.Email, accountAnswer("active", 0))
+	})
 }

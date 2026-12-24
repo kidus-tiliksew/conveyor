@@ -443,7 +443,7 @@ func (m *volatileMemory) IssuePersonalAccessToken(ctx context.Context, userID, l
 	if err != nil {
 		return core.IssuedPersonalAccessToken{}, err
 	}
-	m.lock()
+	m.lockIdentity(ctx)
 	defer m.unlock()
 	user, ok := m.users[userID]
 	if !ok {
@@ -675,7 +675,7 @@ func (m *volatileMemory) storeSignInLinkLocked(ctx context.Context, id, email, v
 // repeated redemption finds the link already consumed.
 func (m *volatileMemory) RedeemSignInLink(ctx context.Context, candidate string) (core.DashboardSession, core.IdentityUser, error) {
 	hash := sha256.Sum256([]byte(candidate))
-	m.lock()
+	m.lockIdentity(ctx)
 	defer m.unlock()
 	now := time.Now().UTC()
 	var link signInLink
@@ -716,7 +716,7 @@ func (m *volatileMemory) RedeemSignInLink(ctx context.Context, candidate string)
 
 // SignInWithPassword never provisions an account. Unknown, deactivated, and
 // passwordless accounts all take the same Argon2id path and the same error.
-func (m *volatileMemory) SignInWithPassword(_ context.Context, email, password string) (core.DashboardSession, core.IdentityUser, error) {
+func (m *volatileMemory) SignInWithPassword(ctx context.Context, email, password string) (core.DashboardSession, core.IdentityUser, error) {
 	normalized, normalizeErr := normalizeIdentityEmail(email)
 	dummyHash := volatileDummyPasswordHash()
 	encoded := dummyHash
@@ -731,7 +731,7 @@ func (m *volatileMemory) SignInWithPassword(_ context.Context, email, password s
 	if !verifyVolatilePassword(encoded, password) || encoded == dummyHash {
 		return core.DashboardSession{}, core.IdentityUser{}, core.ErrInvalidCredential
 	}
-	m.lock()
+	m.lockIdentity(ctx)
 	defer m.unlock()
 	user, ok := m.users[candidateID]
 	if !ok || user.Status != "active" || subtle.ConstantTimeCompare([]byte(user.PasswordHash), []byte(encoded)) != 1 {
@@ -938,6 +938,88 @@ func (m *volatileMemory) RevokeOwnPersonalAccessToken(ctx context.Context, userI
 	return m.revokePersonalTokenLocked(ctx, credential), nil
 }
 
+// DeactivateAccount implements IdentityProvisioner.
+func (m *volatileMemory) DeactivateAccount(ctx context.Context, email string) (AccountStatusResult, error) {
+	return m.setAccountStatus(ctx, email, AccountDeactivated)
+}
+
+// ReactivateAccount implements IdentityProvisioner.
+func (m *volatileMemory) ReactivateAccount(ctx context.Context, email string) (AccountStatusResult, error) {
+	return m.setAccountStatus(ctx, email, AccountActive)
+}
+
+func (m *volatileMemory) setAccountStatus(ctx context.Context, email, status string) (AccountStatusResult, error) {
+	callerID, err := AccountStatusCaller(ctx, status)
+	if err != nil {
+		return AccountStatusResult{}, err
+	}
+	if email, err = normalizeIdentityEmail(email); err != nil {
+		return AccountStatusResult{}, err
+	}
+	m.lockIdentity(ctx)
+	defer m.unlock()
+	if err := RunIdentityTestHook(ctx, IdentityHookAccountStatusLocked); err != nil {
+		return AccountStatusResult{}, err
+	}
+	ownerID, ownerActive := m.deploymentOwnerLocked()
+	if callerID != "" && (!ownerActive || ownerID != callerID) {
+		return AccountStatusResult{}, ErrInstanceAdministrationRequired
+	}
+	user, ok := m.userByEmail(email)
+	if !ok {
+		return AccountStatusResult{}, fmt.Errorf("%w: account", ErrNotFound)
+	}
+	if status == AccountDeactivated && ownerActive && ownerID == user.ID {
+		return AccountStatusResult{}, ErrInstanceAdministratorProtected
+	}
+	if user.Status != status {
+		// The in-memory store commits by writing its maps, so the status is
+		// published only after the last step that can fail.
+		user.Status = status
+		if err := RunIdentityTestHook(ctx, IdentityHookAccountStatusAudit); err != nil {
+			return AccountStatusResult{}, err
+		}
+		m.users[user.ID] = user
+		kind, payload := AccountStatusEvent(status, user.ID, user.Email)
+		m.deploymentEventLocked(ctx, kind, payload)
+	}
+	if status == AccountActive {
+		return NewAccountStatusResult(status, nil), nil
+	}
+	return NewAccountStatusResult(status, m.accountVacanciesLocked(user.ID, callerID)), nil
+}
+
+// accountVacanciesLocked returns each workspace that targetID operates and
+// that has no active operator.
+func (m *volatileMemory) accountVacanciesLocked(targetID, callerID string) []AccountVacancy {
+	staffed := map[string]bool{}
+	for key, binding := range m.memberships {
+		if binding.Role == core.WorkspaceRoleOperator && m.userActive(key.id) {
+			staffed[key.workspace] = true
+		}
+	}
+	var vacancies []AccountVacancy
+	for key, binding := range m.memberships {
+		if key.id != targetID || binding.Role != core.WorkspaceRoleOperator || staffed[key.workspace] {
+			continue
+		}
+		_, visible := m.memberships[memoryScopedKey{workspace: key.workspace, id: callerID}]
+		vacancies = append(vacancies, AccountVacancy{WorkspaceID: key.workspace, Visible: visible})
+	}
+	return vacancies
+}
+
+// lockIdentity takes the store lock for an identity write that must not
+// overlap an account status act. The hook runs only when the lock is taken, so
+// a test sees the write wait instead of guessing that it does.
+func (m *volatileMemory) lockIdentity(ctx context.Context) {
+	if m.mu.TryLock() {
+		return
+	}
+	_ = RunIdentityTestHook(ctx, IdentityHookStoreLockWaiting)
+	m.mu.Lock()
+}
+
 // DeactivateIdentityUser closes the account.
 func (m *volatileMemory) DeactivateIdentityUser(ctx context.Context, userID string) (core.IdentityUser, error) {
 	if _, err := RequireActor(ctx); err != nil {
@@ -1124,7 +1206,7 @@ func (m *volatileMemory) GrantWorkspaceRole(ctx context.Context, email, workspac
 	if !ok {
 		return core.MembershipGrant{}, errors.New("authenticated user credential is required")
 	}
-	m.lock()
+	m.lockIdentity(ctx)
 	defer m.unlock()
 	if _, ok := m.workspaces[workspaceID]; !ok {
 		return core.MembershipGrant{}, fmt.Errorf("%w: workspace membership", ErrNotFound)
@@ -1169,7 +1251,7 @@ func (m *volatileMemory) RevokeWorkspaceInvitation(ctx context.Context, email, w
 	if !ok {
 		return errors.New("authenticated user credential is required")
 	}
-	m.lock()
+	m.lockIdentity(ctx)
 	defer m.unlock()
 	if err := RunIdentityTestHook(ctx, IdentityHookInvitationRevokeLocked); err != nil {
 		return err
@@ -1202,7 +1284,7 @@ func (m *volatileMemory) RevokeWorkspaceRole(ctx context.Context, userID, worksp
 	if _, err := RequireActor(ctx); err != nil {
 		return err
 	}
-	m.lock()
+	m.lockIdentity(ctx)
 	defer m.unlock()
 	if _, ok := m.workspaces[workspaceID]; !ok {
 		return fmt.Errorf("%w: workspace membership", ErrNotFound)

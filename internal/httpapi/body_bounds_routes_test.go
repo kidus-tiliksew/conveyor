@@ -389,6 +389,39 @@ func (f *boundsFixture) memberRows(add boundsAdd) {
 	add("invitations", invitations, err)
 }
 
+// accountStatus makes member@example.test the only operator of demo, and turns
+// the account off when the request turns it back on.
+func (f *boundsFixture) accountStatus(deactivated bool) {
+	f.t.Helper()
+	member, err := f.st.ProvisionIdentityUser(f.ctx, "member@example.test", "Member")
+	requireOKHTTP(f.t, err)
+	_, err = f.st.GrantWorkspaceRole(f.ownerContext(), member.Email, "demo", core.WorkspaceRoleOperator)
+	requireOKHTTP(f.t, err)
+	_, err = f.st.GrantWorkspaceRole(f.ownerContext(), f.owner.Email, "demo", core.WorkspaceRoleViewer)
+	requireOKHTTP(f.t, err)
+	if deactivated {
+		_, err = f.st.DeactivateAccount(f.ownerContext(), member.Email)
+		requireOKHTTP(f.t, err)
+	}
+}
+
+// accountStatusRows holds whether each member of demo has an active account.
+func (f *boundsFixture) accountStatusRows(add boundsAdd) {
+	f.t.Helper()
+	members, err := f.st.ListWorkspaceMembers(f.ownerContext(), f.owner.ID, "demo")
+	requireOKHTTP(f.t, err)
+	active := map[string]bool{}
+	for _, member := range members {
+		_, err := f.st.GetCallerIdentity(f.ctx, member.UserID, "")
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			f.t.Fatal(err)
+		}
+		active[member.Email] = err == nil
+	}
+	add("account status", active, nil)
+	f.memberRows(add)
+}
+
 // configRows holds the records that a workspace starts with. The stored
 // configuration names its version, which rises with every write.
 func (f *boundsFixture) configRows(add boundsAdd) {
@@ -677,6 +710,7 @@ func boundsRoutes() []boundsRoute {
 	requirements := func(f *boundsFixture) func(boundsAdd) { return f.requirementRows }
 	designs := func(f *boundsFixture) func(boundsAdd) { return f.designRows }
 	members := func(f *boundsFixture) func(boundsAdd) { return f.memberRows }
+	statuses := func(f *boundsFixture) func(boundsAdd) { return f.accountStatusRows }
 	sessions := func(f *boundsFixture) func(boundsAdd) { return f.planningRows }
 	monitored := func(f *boundsFixture) func(boundsAdd) { return f.monitorRows }
 	onlyEvents := func(*boundsFixture) func(boundsAdd) { return nil }
@@ -705,6 +739,8 @@ func boundsRoutes() []boundsRoute {
 			_, err := f.st.GrantWorkspaceRole(f.ownerContext(), "new@example.test", "demo", core.WorkspaceRoleViewer)
 			requireOKHTTP(f.t, err)
 		}, members)},
+		{key: "POST /v1/users/deactivate", limit: 4096, status: 200, writes: []string{"account status", "events"}, answer: []string{`{"status":"deactivated","workspaces_without_active_operator":["demo"],"other_workspaces_without_active_operator":0}`}, setup: owner("/v1/users/deactivate", `{"email":"member@example.test"}`, func(f *boundsFixture) { f.accountStatus(false) }, statuses)},
+		{key: "POST /v1/users/reactivate", limit: 4096, status: 200, writes: []string{"account status", "events"}, answer: []string{`{"status":"active","workspaces_without_active_operator":[],"other_workspaces_without_active_operator":0}`}, setup: owner("/v1/users/reactivate", `{"email":"member@example.test"}`, func(f *boundsFixture) { f.accountStatus(true) }, statuses)},
 		{key: "POST /v1/workspaces/{workspace_id}/members", limit: 4096, status: 201, writes: []string{"events", "members"}, answer: []string{`"email":"member@example.test"`, `"role":"viewer"`}, setup: owner("/v1/workspaces/demo/members", `{"email":"member@example.test","role":"viewer"}`, func(f *boundsFixture) {
 			_, err := f.st.ProvisionIdentityUser(f.ctx, "member@example.test", "Member")
 			requireOKHTTP(f.t, err)
@@ -972,6 +1008,8 @@ POST /v1/tasks/{id}/review-rounds/{round}/summaries
 POST /v1/tasks/{id}/verification/observations
 POST /v1/tokens
 POST /v1/users
+POST /v1/users/deactivate
+POST /v1/users/reactivate
 POST /v1/work-orders/{id}/context-refresh
 POST /v1/work-orders/{id}/verification/{operation}
 POST /v1/workspaces
@@ -1392,6 +1430,7 @@ func TestBodyBoundsReaderParity(t *testing.T) {
 		empty bool
 	}
 	noSignIn := check{name: "no sign-in service", change: set(func(s *Server) { s.InvitationSessions = nil }), status: 404, text: "sign-in unavailable\n"}
+	noAccounts := check{name: "no account service", change: set(func(s *Server) { s.IdentityProvisioner = nil }), status: 404, text: "account administration unavailable\n"}
 	noMonitor := check{name: "no monitor", change: set(func(s *Server) { s.Monitor = nil }), status: 501, text: "monitor is not configured\n"}
 	noOrders := check{name: "no work-order service", change: set(func(s *Server) { s.WorkOrders = nil }), status: 503, text: "work-order service unavailable\n"}
 	noSession := check{name: "access token", change: bearer, status: 400, text: "session required\n"}
@@ -1417,6 +1456,8 @@ func TestBodyBoundsReaderParity(t *testing.T) {
 			{name: "no origin", change: drop("Origin"), status: 403, text: "invalid request origin\n"},
 		},
 		"POST /v1/users":                          {{name: "no account service", change: set(func(s *Server) { s.IdentityProvisioner = nil }), status: 404, text: "user provisioning unavailable\n"}},
+		"POST /v1/users/deactivate":               {noAccounts},
+		"POST /v1/users/reactivate":               {noAccounts},
 		"POST /v1/tokens":                         {{name: "no token service", change: set(func(s *Server) { s.PersonalTokens = nil }), status: 404, text: "personal access tokens unavailable\n"}},
 		"POST /v1/monitor/observations":           {noMonitor},
 		"POST /v1/monitor/drift/{id}/resolve":     {noMonitor},
@@ -1467,7 +1508,7 @@ func TestBodyBoundsReaderParity(t *testing.T) {
 		all = append(all,
 			check{name: "session without proof", change: session(map[string]string{}), status: 403, text: "CSRF proof required\n"},
 			check{name: "session without origin", change: session(map[string]string{"X-Conveyor-CSRF": "1"}), status: 403, text: "invalid request origin\n"})
-		if route.key == "POST /v1/users" || route.key == "POST /v1/workspaces" {
+		if strings.HasPrefix(route.key, "POST /v1/users") || route.key == "POST /v1/workspaces" {
 			return append(all, check{name: "not an administrator", change: as(core.WorkspaceRoleViewer), status: 404, text: canonicalWorkspaceNotFoundBody()})
 		}
 		for _, selector := range []string{"/v1/workspaces/demo/", "workspace_id=demo", "workspace_id=alpha"} {
@@ -1598,6 +1639,26 @@ var boundsAnswers = map[string][]string{
 		"200",
 		"200",
 		`422 {"error":"validation_failed","fields":[{"field":"user","message":"must be valid JSON with only email and display_name fields"}]}`,
+	},
+	"POST /v1/users/deactivate": {
+		`422 {"error":"validation_failed","fields":[{"field":"account","message":"must be valid JSON with only an email field"}]}`,
+		`422 {"error":"validation_failed","fields":[{"field":"account","message":"must be valid JSON with only an email field"}]}`,
+		`422 {"error":"validation_failed","fields":[{"field":"email","message":"must be a valid email address"}]}`,
+		`422 {"error":"validation_failed","fields":[{"field":"account","message":"must be valid JSON with only an email field"}]}`,
+		"200",
+		`422 {"error":"validation_failed","fields":[{"field":"account","message":"must be valid JSON with only an email field"}]}`,
+		`422 {"error":"validation_failed","fields":[{"field":"account","message":"must be valid JSON with only an email field"}]}`,
+		`422 {"error":"validation_failed","fields":[{"field":"account","message":"must be valid JSON with only an email field"}]}`,
+	},
+	"POST /v1/users/reactivate": {
+		`422 {"error":"validation_failed","fields":[{"field":"account","message":"must be valid JSON with only an email field"}]}`,
+		`422 {"error":"validation_failed","fields":[{"field":"account","message":"must be valid JSON with only an email field"}]}`,
+		`422 {"error":"validation_failed","fields":[{"field":"email","message":"must be a valid email address"}]}`,
+		`422 {"error":"validation_failed","fields":[{"field":"account","message":"must be valid JSON with only an email field"}]}`,
+		"200",
+		`422 {"error":"validation_failed","fields":[{"field":"account","message":"must be valid JSON with only an email field"}]}`,
+		`422 {"error":"validation_failed","fields":[{"field":"account","message":"must be valid JSON with only an email field"}]}`,
+		`422 {"error":"validation_failed","fields":[{"field":"account","message":"must be valid JSON with only an email field"}]}`,
 	},
 	"POST /v1/workspaces/{workspace_id}/members": {
 		`422 {"error":"validation_failed","fields":[{"field":"membership","message":"EOF"}]}`,

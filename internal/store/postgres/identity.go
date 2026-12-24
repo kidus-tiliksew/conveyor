@@ -986,6 +986,163 @@ func (s *Store) RevokeOwnPersonalAccessToken(ctx context.Context, userID, tokenI
 	return personalAccessToken(row), nil
 }
 
+// DeactivateAccount implements store.IdentityProvisioner.
+func (s *Store) DeactivateAccount(ctx context.Context, email string) (store.AccountStatusResult, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "DeactivateAccount")
+	return s.setAccountStatus(ctx, email, store.AccountDeactivated)
+}
+
+// ReactivateAccount implements store.IdentityProvisioner.
+func (s *Store) ReactivateAccount(ctx context.Context, email string) (store.AccountStatusResult, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "ReactivateAccount")
+	return s.setAccountStatus(ctx, email, store.AccountActive)
+}
+
+func (s *Store) setAccountStatus(ctx context.Context, email, status string) (store.AccountStatusResult, error) {
+	callerID, err := store.AccountStatusCaller(ctx, status)
+	if err != nil {
+		return store.AccountStatusResult{}, err
+	}
+	if email, err = normalizeIdentityEmail(email); err != nil {
+		return store.AccountStatusResult{}, err
+	}
+	var result store.AccountStatusResult
+	err = s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
+		// Every status act takes the bootstrap lock first. Two acts on two
+		// operators of one workspace therefore run one after the other, and the
+		// second one sees that the workspace lost its first operator. The email
+		// lock orders the act with a grant, a redemption, and an invitation.
+		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtext('conveyor:identity-bootstrap'))"); err != nil {
+			return fmt.Errorf("lock identity bootstrap: %w", err)
+		}
+		if err := lockIdentityEmail(ctx, tx, email); err != nil {
+			return err
+		}
+		ownerID, ownerActive, err := lockDeploymentOwner(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if callerID != "" && (!ownerActive || ownerID != callerID) {
+			return store.ErrInstanceAdministrationRequired
+		}
+		if status == store.AccountDeactivated {
+			if err := lockOperatedWorkspaces(ctx, tx, email); err != nil {
+				return err
+			}
+		}
+		var userID, current string
+		if err := tx.QueryRow(ctx, `SELECT id,status FROM users WHERE email=$1 FOR UPDATE`, email).Scan(&userID, &current); err != nil {
+			return notFound(err, "account")
+		}
+		if err := store.RunIdentityTestHook(ctx, store.IdentityHookAccountStatusLocked); err != nil {
+			return err
+		}
+		if status == store.AccountDeactivated && ownerActive && ownerID == userID {
+			return store.ErrInstanceAdministratorProtected
+		}
+		if current != status {
+			if _, err := tx.Exec(ctx, `UPDATE users SET status=$2 WHERE id=$1`, userID, status); err != nil {
+				return fmt.Errorf("change account status: %w", err)
+			}
+		}
+		var vacancies []store.AccountVacancy
+		if status == store.AccountDeactivated {
+			if vacancies, err = accountVacancies(ctx, tx, userID, callerID); err != nil {
+				return err
+			}
+		}
+		if current != status {
+			if err := store.RunIdentityTestHook(ctx, store.IdentityHookAccountStatusAudit); err != nil {
+				return err
+			}
+			kind, payload := store.AccountStatusEvent(status, userID, email)
+			actor := store.ActorFromContext(ctx)
+			if err := insertDeploymentEvent(ctx, q, db.InsertDeploymentEventParams{
+				Kind: kind, ActorID: actor.ID, ActorRole: string(actor.Role),
+				PayloadJson: core.JSONPayload(payload), At: pgtype.Timestamptz{Time: time.Now().UTC(), Valid: true},
+			}); err != nil {
+				return fmt.Errorf("audit account status: %w", err)
+			}
+		}
+		result = store.NewAccountStatusResult(status, vacancies)
+		return nil
+	})
+	if err != nil {
+		return store.AccountStatusResult{}, err
+	}
+	return result, nil
+}
+
+// lockDeploymentOwner locks the deployment marker and its owner, and returns
+// the owner. A share lock keeps both unchanged and still lets another
+// transaction refer to the owner, so a grant to the owner that already holds a
+// workspace never waits here for an act that needs the workspace.
+func lockDeploymentOwner(ctx context.Context, tx pgx.Tx) (string, bool, error) {
+	var ownerID, status string
+	err := tx.QueryRow(ctx, `SELECT u.id,u.status FROM user_tokens t JOIN users u ON u.id=t.user_id
+		WHERE t.deployment_credential FOR SHARE OF t,u`).Scan(&ownerID, &status)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("lock deployment owner: %w", err)
+	}
+	return ownerID, status == store.AccountActive, nil
+}
+
+// lockOperatedWorkspaces locks, in ID order, each workspace that the account
+// operates, so no role there changes before the act commits. It runs before
+// the account's own row is locked: a transaction that writes a role or a task
+// takes the workspace first and the person after it.
+func lockOperatedWorkspaces(ctx context.Context, tx pgx.Tx, email string) error {
+	rows, err := tx.Query(ctx, `SELECT w.id FROM workspaces w WHERE w.id IN (
+			SELECT b.workspace_id FROM workspace_role_bindings b JOIN users u ON u.id=b.user_id
+			WHERE u.email=$1 AND b.role='operator'
+		) ORDER BY w.id FOR UPDATE OF w`, email)
+	if err != nil {
+		return fmt.Errorf("lock operated workspaces: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return fmt.Errorf("lock operated workspaces: %w", err)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("lock operated workspaces: %w", err)
+	}
+	return nil
+}
+
+// accountVacancies returns each workspace that targetID operates and that has
+// no active operator.
+func accountVacancies(ctx context.Context, tx pgx.Tx, targetID, callerID string) ([]store.AccountVacancy, error) {
+	rows, err := tx.Query(ctx, `SELECT b.workspace_id,
+			EXISTS (SELECT 1 FROM workspace_role_bindings c WHERE c.workspace_id=b.workspace_id AND c.user_id=$2)
+		FROM workspace_role_bindings b
+		WHERE b.user_id=$1 AND b.role='operator' AND NOT EXISTS (
+			SELECT 1 FROM workspace_role_bindings o JOIN users u ON u.id=o.user_id
+			WHERE o.workspace_id=b.workspace_id AND o.role='operator' AND u.status='active'
+		)`, targetID, callerID)
+	if err != nil {
+		return nil, fmt.Errorf("read workspaces without an active operator: %w", err)
+	}
+	defer rows.Close()
+	var vacancies []store.AccountVacancy
+	for rows.Next() {
+		var vacancy store.AccountVacancy
+		if err := rows.Scan(&vacancy.WorkspaceID, &vacancy.Visible); err != nil {
+			return nil, fmt.Errorf("read workspaces without an active operator: %w", err)
+		}
+		vacancies = append(vacancies, vacancy)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read workspaces without an active operator: %w", err)
+	}
+	return vacancies, nil
+}
+
 func (s *Store) DeactivateIdentityUser(ctx context.Context, userID string) (IdentityUser, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "DeactivateIdentityUser")
 	var row db.User

@@ -63,6 +63,16 @@ func (f *identityProvisioningFixture) ProvisionIdentityUser(_ context.Context, e
 	return core.IdentityUser{ID: "usr_provisioned", Email: email, DisplayName: displayName, Status: "active"}, nil
 }
 
+func (f *identityProvisioningFixture) DeactivateAccount(context.Context, string) (store.AccountStatusResult, error) {
+	f.calls++
+	return store.NewAccountStatusResult(store.AccountDeactivated, nil), f.provisionErr
+}
+
+func (f *identityProvisioningFixture) ReactivateAccount(context.Context, string) (store.AccountStatusResult, error) {
+	f.calls++
+	return store.NewAccountStatusResult(store.AccountActive, nil), f.provisionErr
+}
+
 func (f *membershipFixture) ListWorkspaces(context.Context) ([]core.Workspace, error) {
 	return f.workspaces, nil
 }
@@ -382,7 +392,9 @@ func TestAuthorizationStoreFailuresDoNotLeakErrorText(t *testing.T) {
 
 	// Instance administration: requireInstanceAdministration's authority.
 	fixture.instanceAdminErr = errors.New(rawError)
-	assertGeneric("instance administration", call(http.MethodPost, "/v1/users"))
+	for _, path := range []string{"/v1/users", "/v1/users/deactivate", "/v1/users/reactivate"} {
+		assertGeneric("instance administration "+path, call(http.MethodPost, path))
+	}
 	fixture.instanceAdminErr = nil
 
 	// Workspace-scoped mutation authority failures.

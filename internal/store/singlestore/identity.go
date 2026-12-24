@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"net/mail"
+	"slices"
 	"strings"
 	"time"
 
@@ -312,6 +313,247 @@ func deploymentOwner(ctx context.Context, tx *sql.Tx) (string, bool, error) {
 	}
 	return owner, true, nil
 }
+
+// DeactivateAccount implements store.IdentityProvisioner.
+func (s *Store) DeactivateAccount(ctx context.Context, email string) (store.AccountStatusResult, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "DeactivateAccount")
+	return s.setAccountStatus(ctx, email, store.AccountDeactivated)
+}
+
+// ReactivateAccount implements store.IdentityProvisioner.
+func (s *Store) ReactivateAccount(ctx context.Context, email string) (store.AccountStatusResult, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "ReactivateAccount")
+	return s.setAccountStatus(ctx, email, store.AccountActive)
+}
+
+func (s *Store) setAccountStatus(ctx context.Context, email, status string) (store.AccountStatusResult, error) {
+	callerID, err := store.AccountStatusCaller(ctx, status)
+	if err != nil {
+		return store.AccountStatusResult{}, err
+	}
+	if email, err = normalizeIdentityEmail(email); err != nil {
+		return store.AccountStatusResult{}, err
+	}
+	var result store.AccountStatusResult
+	err = s.identityTx(ctx, func(tx *sql.Tx) error {
+		// The email's lock row orders this act with a link's issue, use and
+		// end. It names the link and not the account, so this act never
+		// changes its holder.
+		if _, err := claimKey(ctx, tx, signInLinkClaimKey(email)); err != nil {
+			return translateBackendConflict(err)
+		}
+		ownerID, err := claimedDeploymentOwner(ctx, tx)
+		if err != nil {
+			return err
+		}
+		var userID string
+		err = tx.QueryRowContext(ctx, "SELECT id FROM users WHERE email=?", email).Scan(&userID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return translateBackendConflict(err)
+		}
+		// An earlier act can release the registry locks before its status
+		// reaches this transaction, so every status that this act decides from
+		// waits for the value that its own claim names.
+		accounts := []string{ownerID, userID}
+		if status == store.AccountDeactivated {
+			operators, err := operatorsBeside(ctx, tx, userID)
+			if err != nil {
+				return err
+			}
+			accounts = append(accounts, operators...)
+		}
+		slices.Sort(accounts)
+		for _, id := range slices.Compact(accounts) {
+			if id == "" {
+				continue
+			}
+			if err := awaitAccountStatus(ctx, tx, id); err != nil {
+				return err
+			}
+		}
+		if err := store.RunIdentityTestHook(ctx, store.IdentityHookAccountStatusLocked); err != nil {
+			return err
+		}
+		ownerStatus, err := accountStatus(ctx, tx, ownerID)
+		if err != nil {
+			return err
+		}
+		ownerActive := ownerStatus == store.AccountActive
+		if callerID != "" && (!ownerActive || ownerID != callerID) {
+			return store.ErrInstanceAdministrationRequired
+		}
+		var current string
+		if err := tx.QueryRowContext(ctx, "SELECT status FROM users WHERE id=? AND email=? FOR UPDATE", userID, email).Scan(&current); err != nil {
+			return identityNotFound(err)
+		}
+		if status == store.AccountDeactivated && ownerActive && ownerID == userID {
+			return store.ErrInstanceAdministratorProtected
+		}
+		if current != status {
+			if _, err := tx.ExecContext(ctx, "UPDATE users SET status=? WHERE id=?", status, userID); err != nil {
+				return translateBackendConflict(err)
+			}
+			if err := setClaim(ctx, tx, accountStatusClaimKey(userID), status); err != nil {
+				return translateBackendConflict(err)
+			}
+		}
+		var vacancies []store.AccountVacancy
+		if status == store.AccountDeactivated {
+			if vacancies, err = accountVacancies(ctx, tx, userID, callerID); err != nil {
+				return err
+			}
+		}
+		if current != status {
+			if err := store.RunIdentityTestHook(ctx, store.IdentityHookAccountStatusAudit); err != nil {
+				return err
+			}
+			kind, payload := store.AccountStatusEvent(status, userID, email)
+			if err := appendDeploymentEvent(ctx, tx, kind, payload); err != nil {
+				return err
+			}
+		}
+		result = store.NewAccountStatusResult(status, vacancies)
+		return nil
+	})
+	if err != nil {
+		return store.AccountStatusResult{}, translateBackendConflict(err)
+	}
+	return result, nil
+}
+
+// accountStatusClaimKey names the claim whose holder is the status that the
+// last status act gave an account. It is empty until the first act.
+func accountStatusClaimKey(userID string) string { return "account-status:" + userID }
+
+// awaitAccountStatus locks an account's status claim and waits until this
+// transaction reads the status that the claim names.
+func awaitAccountStatus(ctx context.Context, tx *sql.Tx, userID string) error {
+	holder, err := claimKey(ctx, tx, accountStatusClaimKey(userID))
+	if err != nil {
+		return translateBackendConflict(err)
+	}
+	if holder == "" {
+		return nil
+	}
+	visible, err := awaitClaimedVisibility(ctx, func() (bool, error) {
+		status, err := accountStatus(ctx, tx, userID)
+		return status == holder, err
+	})
+	if err != nil {
+		return translateBackendConflict(err)
+	}
+	if !visible {
+		return fmt.Errorf("%w: the claimed account status is not visible", store.ErrRetryable)
+	}
+	return nil
+}
+
+// accountStatus reads one account's status, empty when no account has the ID.
+func accountStatus(ctx context.Context, tx *sql.Tx, userID string) (string, error) {
+	var status string
+	err := tx.QueryRowContext(ctx, "SELECT status FROM users WHERE id=?", userID).Scan(&status)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return status, translateBackendConflict(err)
+}
+
+// claimedDeploymentOwner returns the user that owns the deployment marker,
+// active or not, and an empty ID when there is no marker. The marker's claim
+// names its row, and the row can still be on its way to this transaction. A
+// marker written before claims existed has no holder, and its row decides.
+func claimedDeploymentOwner(ctx context.Context, tx *sql.Tx) (string, error) {
+	holder, err := claimKey(ctx, tx, "one-deployment-credential")
+	if err != nil {
+		return "", translateBackendConflict(err)
+	}
+	var ownerID string
+	if holder == "" {
+		err := tx.QueryRowContext(ctx, "SELECT user_id FROM user_tokens WHERE deployment_credential=TRUE").Scan(&ownerID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", nil
+		}
+		return ownerID, translateBackendConflict(err)
+	}
+	visible, err := awaitClaimedVisibility(ctx, func() (bool, error) {
+		err := tx.QueryRowContext(ctx, "SELECT user_id FROM user_tokens WHERE id=? AND deployment_credential=TRUE", holder).Scan(&ownerID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return err == nil, err
+	})
+	if err != nil {
+		return "", translateBackendConflict(err)
+	}
+	if !visible {
+		return "", fmt.Errorf("%w: the claimed deployment credential is not visible", store.ErrRetryable)
+	}
+	return ownerID, nil
+}
+
+// operatorsBeside returns every other operator of the workspaces that userID
+// operates.
+func operatorsBeside(ctx context.Context, tx *sql.Tx, userID string) ([]string, error) {
+	return identityColumn(ctx, tx, `SELECT DISTINCT o.user_id
+		FROM workspace_role_bindings b JOIN workspace_role_bindings o ON o.workspace_id=b.workspace_id
+		WHERE b.user_id=? AND b.role='operator' AND o.role='operator' AND o.user_id<>?`, userID, userID)
+}
+
+// identityColumn reads the one text column that query selects.
+func identityColumn(ctx context.Context, tx *sql.Tx, query string, args ...any) ([]string, error) {
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, translateBackendConflict(err)
+	}
+	defer rows.Close()
+	var values []string
+	for rows.Next() {
+		var value string
+		if err := rows.Scan(&value); err != nil {
+			return nil, translateBackendConflict(err)
+		}
+		values = append(values, value)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, translateBackendConflict(err)
+	}
+	return values, nil
+}
+
+// accountVacancies returns each workspace that targetID operates and that has
+// no other active operator. The target itself is deactivated here.
+func accountVacancies(ctx context.Context, tx *sql.Tx, targetID, callerID string) ([]store.AccountVacancy, error) {
+	staffed, err := identityColumn(ctx, tx, `SELECT DISTINCT o.workspace_id
+		FROM workspace_role_bindings b JOIN workspace_role_bindings o ON o.workspace_id=b.workspace_id
+		JOIN users u ON u.id=o.user_id
+		WHERE b.user_id=? AND b.role='operator' AND o.role='operator' AND o.user_id<>? AND u.status='active'`, targetID, targetID)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT b.workspace_id,c.user_id IS NOT NULL
+		FROM workspace_role_bindings b
+		LEFT JOIN workspace_role_bindings c ON c.workspace_id=b.workspace_id AND c.user_id=?
+		WHERE b.user_id=? AND b.role='operator'`, callerID, targetID)
+	if err != nil {
+		return nil, translateBackendConflict(err)
+	}
+	defer rows.Close()
+	var vacancies []store.AccountVacancy
+	for rows.Next() {
+		var vacancy store.AccountVacancy
+		if err := rows.Scan(&vacancy.WorkspaceID, &vacancy.Visible); err != nil {
+			return nil, translateBackendConflict(err)
+		}
+		if !slices.Contains(staffed, vacancy.WorkspaceID) {
+			vacancies = append(vacancies, vacancy)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, translateBackendConflict(err)
+	}
+	return vacancies, nil
+}
+
 func (s *Store) GetCallerIdentity(ctx context.Context, userID, workspaceID string) (core.CallerIdentity, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "GetCallerIdentity")
 	var r core.CallerIdentity
