@@ -1275,13 +1275,15 @@ func runOAuthGrantAuditOrigin(t *testing.T, factory Factory) {
 		{"Revoke", auditOriginRevoke},
 	}
 	for _, act := range acts {
-		t.Run(act.name+"/Bare", func(t *testing.T) {
-			c := newOAuthCase(t, factory)
-			act.run(t, c, c.bareContext(t))
-		})
-		t.Run(act.name+"/OtherPerson", func(t *testing.T) {
-			c := newOAuthCase(t, factory)
-			act.run(t, c, c.otherPersonContext(t))
+		t.Run(act.name, func(t *testing.T) {
+			t.Run("Bare", func(t *testing.T) {
+				c := newOAuthCase(t, factory)
+				act.run(t, c, c.bareContext(t))
+			})
+			t.Run("OtherPerson", func(t *testing.T) {
+				c := newOAuthCase(t, factory)
+				act.run(t, c, c.otherPersonContext(t))
+			})
 		})
 	}
 	t.Run("SpentExpired", func(t *testing.T) { auditOriginSpentExpired(t, newOAuthCase(t, factory)) })
@@ -1570,8 +1572,8 @@ func auditOriginRepeat(t *testing.T, c *oauthCase) {
 	before, state := c.hooks.events(t, c.ctx), c.oauthState(t, client.ID)
 	for _, token := range []string{pair.AccessToken, pair.RefreshToken} {
 		requireOK(t, c.st.RevokeOAuthToken(ctx, client.ID, token))
-		requireSameOAuthState(t, c.oauthState(t, client.ID), state, "a repeated revocation")
 		c.requireNoGrantEvent(t, before, "a repeated revocation")
+		requireSameOAuthState(t, c.oauthState(t, client.ID), state, "a repeated revocation")
 	}
 	c.requireGone(t, ctx, pair)
 }
