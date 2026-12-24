@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"unicode"
 
@@ -69,7 +71,42 @@ func validPublicAddress(address string) bool {
 	}
 	parsed, err := url.Parse(address)
 	return err == nil && (parsed.Scheme == "http" || parsed.Scheme == "https") &&
-		parsed.Opaque == "" && parsed.User == nil && parsed.Hostname() != ""
+		parsed.Opaque == "" && parsed.User == nil && validPublicHost(parsed)
+}
+
+// validPublicHost completes the parser's check of the host and port. The parser
+// accepts some that no browser opens, and a link under one of them is useless.
+func validPublicHost(address *url.URL) bool {
+	host := address.Hostname()
+	if port := address.Port(); port != "" {
+		if _, err := strconv.ParseUint(port, 10, 16); err != nil {
+			return false
+		}
+	}
+	if strings.HasPrefix(address.Host, "[") {
+		ip, err := netip.ParseAddr(host)
+		return err == nil && ip.Is6() && ip.Zone() == ""
+	}
+	// The parser has decoded the host. It refuses the other characters that the
+	// URL standard forbids there, or ends the host at them. A colon that is left
+	// belongs to a second port or to an IPv6 address without brackets.
+	return host != "" && !strings.ContainsAny(host, ":<>[]%") && !ipv4PartTooLarge(host)
+}
+
+// ipv4PartTooLarge reports whether host has the form of an IPv4 address, four
+// parts of digits, with a part above 255.
+func ipv4PartTooLarge(host string) bool {
+	parts := strings.Split(host, ".")
+	tooLarge := false
+	for _, part := range parts {
+		if part == "" || strings.Trim(part, "0123456789") != "" {
+			return false
+		}
+		if _, err := strconv.ParseUint(part, 10, 8); err != nil {
+			tooLarge = true
+		}
+	}
+	return tooLarge && len(parts) == 4
 }
 
 // issueAndPrintSignInLink issues one sign-in link on the server host, records

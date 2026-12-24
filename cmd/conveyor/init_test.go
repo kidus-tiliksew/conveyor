@@ -1480,7 +1480,7 @@ func publicAddressCases() []publicAddressCase {
 		}
 	}
 	valid := text("https://variable.example")
-	for name, address := range map[string]string{
+	refused := map[string]string{
 		"whitespace only": " \t\n", "space inside": "https://h.example/a b", "space before the path": "https://h.example /", "tab inside": "https://h.exam\tple",
 		"line break inside": "https://h.example/a\nb", "control character": "https://h.example/a\x01b", "delete character": "https://h.example/a\x7fb",
 		"no-break space": "https://h.example/a\u00a0b", "direction mark": "https://h.example/\u202egro",
@@ -1490,7 +1490,23 @@ func publicAddressCases() []publicAddressCase {
 		"query": "https://h.example/?next=" + addressSecret, "bare question mark": "https://h.example/?", "bare question mark after the host": "https://h.example?",
 		"fragment": "https://h.example/#" + addressSecret, "bare number sign": "https://h.example/#", "bare number sign after the host": "https://h.example#",
 		"malformed escape": "https://h.example/%zz",
+	}
+	// Each of these hosts or ports is one that no browser opens. The path holds
+	// the secret, so a refusal that repeats any part of the address shows.
+	for name, host := range map[string]string{
+		"name in brackets": "[example.com]", "IPv4 in brackets": "[1.2.3.4]", "empty brackets": "[]", "double brackets": "[[::1]]",
+		"IPv6 with a zone": "[fe80::1%25eth0]", "open bracket": "[::1", "text after the bracket": "[::1]x",
+		"repeated port": "example.com:443:443", "repeated port after IPv6": "[::1]:443:443", "IPv6 without brackets": "::1", "IPv6 without brackets with a port": "::1:443",
+		"port above the limit": "h.example:65536", "very long port": "h.example:99999999999999999999", "port with a letter": "h.example:8a", "negative port": "h.example:-1",
+		"less-than sign in the host": "h<.example", "greater-than sign in the host": "h>.example", "caret in the host": "h^.example", "vertical bar in the host": "h|.example",
+		"backslash in the host": "h\\.example", "opening bracket in the host": "h[.example", "closing bracket in the host": "h].example",
+		"percent sign in the host": "h%.example", "encoded percent sign in the host": "h%25.example", "encoded less-than sign in the host": "h%3C.example",
+		"encoded control character in the host": "h%01.example", "encoded delete character in the host": "h%7F.example",
+		"first IPv4 part too large": "256.1.1.1", "last IPv4 part too large": "1.2.3.256", "very long IPv4 part": "1.2.99999999999999999999.4",
 	} {
+		refused[name] = "https://" + host + "/" + addressSecret
+	}
+	for name, address := range refused {
 		cases = append(cases,
 			publicAddressCase{"refused/" + name + " by flag over a valid variable", text(address), valid, ""},
 			publicAddressCase{"refused/" + name + " by variable", nil, text(address), ""})
@@ -1500,6 +1516,13 @@ func publicAddressCases() []publicAddressCase {
 		"IPv6 host": {"http://[::1]:8080/", "http://[::1]:8080"}, "outer whitespace": {" \t https://h.example/ \n", "https://h.example"},
 		"MCP path": {"https://h.example/mcp", "https://h.example/mcp"}, "escaped prefix and host case": {"https://Host.Example/a%2Fb/", "https://Host.Example/a%2Fb"},
 		"repeated trailing slashes": {"https://h.example/team//", "https://h.example/team"},
+		"IPv6 host without a port":  {"https://[2001:db8::1]", "https://[2001:db8::1]"}, "IPv6 host with a prefix": {"https://[2001:DB8::1]/team/", "https://[2001:DB8::1]/team"},
+		"IPv6 host that holds an IPv4 address": {"https://[::ffff:1.2.3.4]", "https://[::ffff:1.2.3.4]"},
+		"highest port":                         {"https://h.example:65535/", "https://h.example:65535"}, "highest IPv4 address": {"http://255.255.255.255", "http://255.255.255.255"},
+		"large number in a longer name": {"https://1.2.3.256.example/", "https://1.2.3.256.example"},
+		"hyphen":                        {"https://my-host.example", "https://my-host.example"}, "underscore": {"https://my_host.example", "https://my_host.example"},
+		"non-ASCII letters": {"https://m\u00fcnchen.example/", "https://m\u00fcnchen.example"}, "encoded non-ASCII letters": {"https://m%C3%BCnchen.example", "https://m%C3%BCnchen.example"},
+		"upper-case letters": {"HTTPS://HOST.EXAMPLE/Team/", "HTTPS://HOST.EXAMPLE/Team"},
 	} {
 		cases = append(cases,
 			publicAddressCase{"accepted/" + name + " by flag", text(address[0]), valid, address[1]},
