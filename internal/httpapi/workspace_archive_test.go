@@ -307,7 +307,6 @@ func testArchiveRoutes(t *testing.T) {
 	})
 }
 
-// case: req-workspace-archive REQ-2
 func testArchiveConfirm(t *testing.T) {
 	h := newArchiveHarness(t)
 	for _, body := range []string{`{"name":"Alpha"}`, `{"name":" alpha"}`, `{"name":"alpha "}`, `{"name":"beta"}`, `{"name":""}`, `{}`} {
@@ -334,7 +333,6 @@ func testArchiveConfirm(t *testing.T) {
 	}
 }
 
-// case: req-workspace-archive REQ-3
 func testArchiveRestore(t *testing.T) {
 	h := newArchiveHarness(t)
 	_, second := h.member("second-operator@example.test", "Second", "alpha", core.WorkspaceRoleOperator)
@@ -368,8 +366,6 @@ func testArchiveRestore(t *testing.T) {
 
 // testArchiveClaim holds a live claim across an archive. The session and its
 // client token are no credential, so the next call of each kind is refused.
-//
-// case: req-workspace-archive AC-4.1
 func testArchiveClaim(t *testing.T) {
 	h := newArchiveHarness(t)
 	user := h.users[core.WorkspaceRoleExecutor]
@@ -809,8 +805,6 @@ func testArchiveCreator(t *testing.T) {
 
 // testArchiveCredentials sends the four credentials that carry no person's
 // role through their public routes.
-//
-// case: req-workspace-archive AC-6.1
 func testArchiveCredentials(t *testing.T) {
 	t.Run("environment key", func(t *testing.T) {
 		h := newFeedbackHarness(t)

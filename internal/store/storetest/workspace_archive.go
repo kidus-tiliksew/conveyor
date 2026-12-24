@@ -134,7 +134,6 @@ func requireArchiveNotFound(t *testing.T, what string, err error) {
 	}
 }
 
-// case: req-workspace-archive REQ-1
 func runArchiveState(t *testing.T, f archiveFixture) {
 	st := f.Backend
 	require := func(phase string, id string, want bool) {
@@ -186,7 +185,6 @@ func runArchiveState(t *testing.T, f archiveFixture) {
 	}
 }
 
-// case: req-workspace-archive REQ-1
 func runArchiveEvent(t *testing.T, f archiveFixture) {
 	second := f.member(t, "second-operator", f.Workspace, core.WorkspaceRoleOperator)
 	before := time.Now().UTC().Truncate(time.Microsecond)
@@ -438,7 +436,6 @@ func archiveRace(t *testing.T, f archiveFixture, first, second func(context.Cont
 	return <-firstDone, <-secondDone
 }
 
-// case: req-workspace-archive REQ-1
 func runArchiveRace(t *testing.T, factory Factory) {
 	for _, archiving := range []bool{true, false} {
 		t.Run(fmt.Sprintf("archive=%t", archiving), func(t *testing.T) {
@@ -561,7 +558,6 @@ func runArchiveLastOperator(t *testing.T, f archiveFixture) {
 	}
 }
 
-// case: req-workspace-archive REQ-5
 func runArchivePreserve(t *testing.T, f archiveFixture) {
 	st := f.Backend
 	executor := f.member(t, "preserve-executor", f.Workspace, core.WorkspaceRoleExecutor)
@@ -622,7 +618,6 @@ func runArchivePreserve(t *testing.T, f archiveFixture) {
 	}
 }
 
-// case: req-workspace-archive REQ-3
 func runArchiveRole(t *testing.T, f archiveFixture) {
 	st := f.Backend
 	roles := map[core.WorkspaceRole]core.IdentityUser{core.WorkspaceRoleOperator: f.owner}
@@ -860,7 +855,6 @@ func runArchiveRecipients(t *testing.T, f archiveFixture) {
 	})
 }
 
-// case: req-workspace-archive AC-6.1
 func runArchiveKey(t *testing.T, f archiveFixture) {
 	st := f.Backend
 	environment := newFeedbackEnvironment(t, f.Fixture, "Production", "kept")
@@ -905,7 +899,6 @@ func runArchiveKey(t *testing.T, f archiveFixture) {
 	refused("a key revoked during the archive", late.Value)
 }
 
-// case: req-workspace-archive AC-6.1
 func runArchiveReply(t *testing.T, f archiveFixture) {
 	st := f.Backend
 	link := func() (string, store.IssuedReplyLink) {
@@ -953,7 +946,6 @@ func runArchiveReply(t *testing.T, f archiveFixture) {
 	active("a link revoked during the archive", late, lateCrate, false)
 }
 
-// case: req-workspace-archive AC-6.1
 func runArchiveHook(t *testing.T, f archiveFixture) {
 	st := f.Backend
 	st.ConfigureGitHubAppKeyEncryptionKey(bytes.Repeat([]byte{47}, 32))
@@ -1060,7 +1052,6 @@ func runArchiveInvite(t *testing.T, f archiveFixture) {
 	may("after the restore", operator, f.Workspace, core.CapabilityManageWorkspace, true)
 }
 
-// case: req-workspace-archive REQ-2
 func runArchivePreview(t *testing.T, f archiveFixture) {
 	st := f.Backend
 	require := func(what string, at time.Time, unfinished, claims int) {
@@ -1115,7 +1106,6 @@ func runArchivePreview(t *testing.T, f archiveFixture) {
 	require("after the restore", leased.LeaseExpiresAt.Add(-tick), 8, 2)
 }
 
-// case: req-workspace-archive REQ-5
 func runArchiveNames(t *testing.T, f archiveFixture) {
 	st := f.Backend
 	id, name := f.Workspace+"-named", "Quiet Harbor"
@@ -1261,8 +1251,6 @@ func (f archiveFixture) acceptedRound(t *testing.T, author core.IdentityUser) co
 // runArchiveCompanion proves that a Companion connection keeps its record and
 // loses its token, its assignment, and its claim while the workspace is
 // archived.
-//
-// case: req-workspace-archive AC-6.1
 func runArchiveCompanion(t *testing.T, factory Factory) {
 	c := newCascadeFixture(t, factory)
 	st := c.Backend
