@@ -1184,6 +1184,11 @@ func runSummaryAppAccess(t *testing.T, fresh func(*testing.T) Fixture) {
 		if meta := metadata(label); meta["error_class"] != "auth" || meta["error_message"] != message || meta["delivery_state"] != "failed" {
 			t.Fatalf("%s: page item %v", label, meta)
 		}
+		// alert also proves that the store's marker equals the fold of the whole
+		// ledger.
+		if got := c.alert(t); got == nil || got.VerificationDelivery == nil || got.Category != "auth" || got.Detail != message {
+			t.Fatalf("%s: marker %s, want %q", label, verificationBytes(got), message)
+		}
 		failed := c.events(t, store.VerificationDeliveryFailedEvent)
 		var payload map[string]any
 		requireOK(t, json.Unmarshal(failed[len(failed)-1].Payload, &payload))
@@ -1193,11 +1198,6 @@ func runSummaryAppAccess(t *testing.T, fresh func(*testing.T) Fixture) {
 		}
 		if payload["error_class"] != "auth" || payload["repository"] != summaryRepository || payload["app_permission"] != wantMark || payload["workspace_id"] != wantWorkspace {
 			t.Fatalf("%s: event %s", label, failed[len(failed)-1].Payload)
-		}
-		// alert also proves that the store's marker equals the fold of the whole
-		// ledger.
-		if got := c.alert(t); got == nil || got.VerificationDelivery == nil || got.Category != "auth" || got.Detail != message {
-			t.Fatalf("%s: marker %s, want %q", label, verificationBytes(got), message)
 		}
 		got := action()
 		if got.Details.VerificationDelivery == nil || got.Details.VerificationDelivery.ErrorClass != "auth" || got.Details.VerificationDelivery.ErrorMessage != message || !strings.Contains(got.Summary, message) ||
