@@ -202,7 +202,7 @@ func (f *GitHubFallback) run(ctx context.Context, workspace string, worker *fall
 			return
 		case <-worker.delivered:
 			event = "delivered"
-			f.readDelivery(ctx, workspace, st)
+			f.onDelivered(ctx, workspace, st)
 		case notice := <-tasks.C():
 			event = "task"
 			f.onTask(ctx, workspace, st, notice)
@@ -305,6 +305,25 @@ func (f *GitHubFallback) readDelivery(ctx context.Context, workspace string, st 
 	}
 	f.deliveryAccepted(workspace, st, *status.LastDeliveryAt)
 	return true, false
+}
+
+// onDelivered handles a delivery signal. A signal can be handled after a later
+// approval, and an accepted delivery clears every silence deadline. The deadline
+// of a task that began waiting after the delivery is therefore computed again.
+// Deliveries arrive often, so this reads tasks only when one can be waiting: a
+// silence was due or running, or this is the first delivery that counts.
+func (f *GitHubFallback) onDelivered(ctx context.Context, workspace string, st *fallbackState) {
+	now := f.now()
+	waiting := !st.webhook || st.silent || !st.silenceDue.IsZero()
+	if newer, _ := f.readDelivery(ctx, workspace, st); !newer || !waiting {
+		return
+	}
+	// The remembered waiting times keep a deadline when the read below fails.
+	for _, memo := range st.since {
+		st.considerSilence(memo.at)
+	}
+	f.evaluateSilence(ctx, workspace, st, now, false)
+	f.schedule(st, now)
 }
 
 // loseDelivery forgets everything the goroutine derived from the deliveries of

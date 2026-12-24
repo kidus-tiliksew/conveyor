@@ -81,8 +81,9 @@ type fallbackStep struct {
 type failingTasksStore struct {
 	store.Store
 	fail atomic.Bool
-	// lists counts the task lists that were read.
-	lists atomic.Int32
+	// lists counts the task lists that were read, and taskReads every task and
+	// event read.
+	lists, taskReads atomic.Int32
 	// write is held by a fixture write that spans several store calls.
 	write sync.RWMutex
 	// observed, when set before the fallback starts, receives each read
@@ -100,6 +101,7 @@ type gatedRead struct {
 
 // read takes the read side of write for one task or event read.
 func (s *failingTasksStore) read(taskID string) func() {
+	s.taskReads.Add(1)
 	if !s.write.TryRLock() {
 		s.observe(gatedRead{taskID: taskID, waited: true})
 		s.write.RLock()
@@ -845,20 +847,20 @@ func TestGitHubFallbackResetStates(t *testing.T) {
 		{webhook, "empty settings", empty, settings, func(_, now time.Time) time.Time { return now.Add(time.Minute) }, false, 1, 2},
 		{webhook, "unchanged settings", same, settings, func(due, _ time.Time) time.Time { return due }, false, 0, 0},
 		{webhook, "late signal", same, signal, func(due, _ time.Time) time.Time { return due }, false, 0, 0},
-		{webhook, "counting signal", fresh, signal, func(_, _ time.Time) time.Time { return time.Time{} }, false, 0, 0},
+		{webhook, "counting signal", fresh, signal, func(_, _ time.Time) time.Time { return time.Time{} }, false, 0, 1},
 		{webhook, "counting settings", fresh, settings, func(_, _ time.Time) time.Time { return time.Time{} }, false, 0, 1},
 		{silent, "empty settings", empty, settings, func(due, _ time.Time) time.Time { return due }, false, 1, 2},
 		{silent, "unchanged settings", same, settings, func(due, _ time.Time) time.Time { return due }, true, 1, 0},
 		{silent, "late signal", same, signal, func(due, _ time.Time) time.Time { return due }, true, 0, 0},
-		{silent, "counting signal", fresh, signal, func(_, _ time.Time) time.Time { return time.Time{} }, false, 0, 0},
+		{silent, "counting signal", fresh, signal, func(_, _ time.Time) time.Time { return time.Time{} }, false, 0, 1},
 		{polling, "empty settings", same, settings, func(due, _ time.Time) time.Time { return due }, false, 1, 0},
 		{polling, "late signal", same, signal, func(due, _ time.Time) time.Time { return due }, false, 0, 0},
-		{polling, "counting signal", fresh, signal, func(_, _ time.Time) time.Time { return time.Time{} }, false, 0, 0},
+		{polling, "counting signal", fresh, signal, func(_, _ time.Time) time.Time { return time.Time{} }, false, 0, 1},
 		{polling, "counting settings", fresh, settings, func(_, _ time.Time) time.Time { return time.Time{} }, false, 0, 1},
 		{paused, "empty settings", empty, settings, func(due, _ time.Time) time.Time { return due }, false, 1, 2},
 		{paused, "unchanged settings", same, settings, func(due, _ time.Time) time.Time { return due }, true, 1, 0},
 		{paused, "late signal", same, signal, func(due, _ time.Time) time.Time { return due }, true, 0, 0},
-		{paused, "counting signal", fresh, signal, func(_, _ time.Time) time.Time { return time.Time{} }, false, 0, 0},
+		{paused, "counting signal", fresh, signal, func(_, _ time.Time) time.Time { return time.Time{} }, false, 0, 1},
 		{monitored, "empty settings", empty, settings, func(_, now time.Time) time.Time { return now.Add(3 * time.Minute) }, false, 1, 2},
 		{monitored, "unchanged settings", same, settings, func(_, _ time.Time) time.Time { return time.Time{} }, false, 0, 0},
 		{monitored, "late signal", same, signal, func(_, _ time.Time) time.Time { return time.Time{} }, false, 0, 0},
@@ -1010,5 +1012,140 @@ func TestGitHubFallbackResetStates(t *testing.T) {
 		if got := f.statusReads.Load() - statusReads; got != 0 {
 			t.Fatalf("a task notice and idle time read the status %d times", got)
 		}
+	})
+}
+
+// TestGitHubFallbackSignalKeepsSilence: a delivery signal never costs a task its
+// timed check. A task that began waiting after the delivery is checked 15
+// minutes after its own approval, whatever the order of the signal and the
+// approval.
+func TestGitHubFallbackSignalKeepsSilence(t *testing.T) {
+	signal := func(f *fallbackFixture) fallbackStep {
+		f.fallback.WebhookDelivered("test")
+		return f.await("delivered")
+	}
+	// requireDue requires the step's due time, then that the timer fires exactly
+	// then and that the timed checks run.
+	requireDue := func(t *testing.T, f *fallbackFixture, s fallbackStep, due time.Time) {
+		t.Helper()
+		if !s.armed || !s.due.Equal(due) || f.fallback.SilenceActive("test") {
+			t.Fatalf("step=%+v silence active=%t, want the silence due at %s", s, f.fallback.SilenceActive("test"), due)
+		}
+		reads := f.reads.Load()
+		if _, fired := f.advance(due.Sub(f.clock.Now()) - time.Second); fired || f.reads.Load() != reads {
+			t.Fatalf("fired=%t reads=%d before the deadline", fired, f.reads.Load()-reads)
+		}
+		if _, fired := f.advance(time.Second); !fired || f.reads.Load() == reads || !f.fallback.SilenceActive("test") {
+			t.Fatalf("at the deadline fired=%t reads=%d silence active=%t, want a timed check", fired, f.reads.Load()-reads, f.fallback.SilenceActive("test"))
+		}
+	}
+	// webhook starts a worker with an old delivery and a task approved at start.
+	webhook := func(t *testing.T) *fallbackFixture {
+		f := newFallbackFixture(t)
+		f.deliveredAt(f.start.Add(-time.Hour))
+		f.approveTask("approved", false, f.start.Add(-2*time.Hour), f.start)
+		if s := f.run(); !s.armed || !s.due.Equal(f.start.Add(GitHubSilenceWindow)) {
+			t.Fatalf("start step=%+v, want armed for the silence", s)
+		}
+		f.clock.Advance(2 * time.Minute)
+		return f
+	}
+
+	t.Run("approval before the signal", func(t *testing.T) {
+		f := webhook(t)
+		f.deliveredAt(f.start.Add(-time.Second))
+		requireDue(t, f, signal(f), f.start.Add(GitHubSilenceWindow))
+	})
+	t.Run("signal before the approval", func(t *testing.T) {
+		f := newFallbackFixture(t)
+		f.deliveredAt(f.start.Add(-time.Hour))
+		if s := f.run(); s.armed {
+			t.Fatalf("start step=%+v, want no timer", s)
+		}
+		f.deliveredAt(f.start)
+		if s := signal(f); s.armed {
+			t.Fatalf("signal step=%+v, want no timer", s)
+		}
+		f.clock.Advance(time.Minute)
+		approved := f.clock.Now()
+		f.approveTask("approved", false, f.start.Add(-2*time.Hour), approved)
+		requireDue(t, f, f.awaitTask(true), approved.Add(GitHubSilenceWindow))
+	})
+	t.Run("first delivery", func(t *testing.T) {
+		f := newFallbackFixture(t)
+		f.approveTask("approved", false, f.start.Add(-2*time.Hour), f.start)
+		if s := f.run(); !s.armed || !s.due.Equal(f.start.Add(time.Minute)) {
+			t.Fatalf("start step=%+v, want the timer of a workspace without webhooks", s)
+		}
+		f.clock.Advance(20 * time.Second)
+		f.deliveredAt(f.start.Add(-time.Second))
+		requireDue(t, f, signal(f), f.start.Add(GitHubSilenceWindow))
+	})
+	t.Run("running silence", func(t *testing.T) {
+		f := silentFixture(t)
+		approved := f.clock.Now()
+		f.approveTask("later", false, f.start.Add(-2*time.Hour), approved)
+		f.clock.Advance(20 * time.Second)
+		f.deliveredAt(approved.Add(-time.Second))
+		requireDue(t, f, signal(f), approved.Add(GitHubSilenceWindow))
+	})
+	t.Run("nothing waiting", func(t *testing.T) {
+		f := newFallbackFixture(t)
+		f.deliveredAt(f.start.Add(-time.Hour))
+		if s := f.run(); s.armed {
+			t.Fatalf("start step=%+v, want no timer", s)
+		}
+		for range 3 {
+			f.clock.Advance(time.Minute)
+			f.deliveredAt(f.clock.Now())
+			statusReads, taskReads := f.statusReads.Load(), f.st.taskReads.Load()
+			if s := signal(f); s.armed {
+				t.Fatalf("signal step=%+v, want no timer", s)
+			}
+			if status, tasks := f.statusReads.Load()-statusReads, f.st.taskReads.Load()-taskReads; status != 1 || tasks != 0 {
+				t.Fatalf("a signal with nothing waiting made %d status reads and %d task reads, want 1 and 0", status, tasks)
+			}
+		}
+		// The counter sees the read that a waiting task causes.
+		taskReads := f.st.taskReads.Load()
+		f.approveTask("approved", false, f.start, f.clock.Now().Add(time.Second))
+		f.awaitTask(true)
+		f.clock.Advance(2 * time.Second)
+		f.deliveredAt(f.clock.Now())
+		if s := signal(f); s.armed || f.st.taskReads.Load() == taskReads {
+			t.Fatalf("signal beside a waiting task=%+v task reads=%d, want a read and no timer", s, f.st.taskReads.Load()-taskReads)
+		}
+	})
+	t.Run("fire spacing", func(t *testing.T) {
+		f := silentFixture(t)
+		fired := f.clock.Now()
+		// This task's deadline has already passed when the late signal comes.
+		f.approveTask("later", false, f.start.Add(-2*time.Hour), f.start.Add(5*time.Second))
+		f.clock.Advance(20 * time.Second)
+		f.deliveredAt(f.start.Add(time.Second))
+		requireDue(t, f, signal(f), fired.Add(GitHubFallbackInterval))
+	})
+	t.Run("rate-limit pause", func(t *testing.T) {
+		f := silentFixture(t)
+		reset := f.clock.Now().Add(11 * time.Minute)
+		f.limited.Store(&reset)
+		if s, fired := f.advance(time.Minute); !fired || !s.due.Equal(reset) {
+			t.Fatalf("rate-limited fire=%+v fired=%t, want armed for the reset %s", s, fired, reset)
+		}
+		f.limited.Store(nil)
+		f.approveTask("later", false, f.start.Add(-2*time.Hour), f.start.Add(5*time.Minute))
+		f.deliveredAt(f.start.Add(time.Minute))
+		requireDue(t, f, signal(f), reset)
+	})
+	t.Run("failed read", func(t *testing.T) {
+		f := webhook(t)
+		f.deliveredAt(f.start.Add(-time.Second))
+		f.st.fail.Store(true)
+		s := signal(f)
+		if lines := f.errorLines(`level=error msg="timed GitHub check failed" workspace=test step=watched_tasks`); len(lines) != 1 {
+			t.Fatalf("lines=%v, want one failed read", f.errorLines("level=error"))
+		}
+		f.st.fail.Store(false)
+		requireDue(t, f, s, f.start.Add(GitHubSilenceWindow))
 	})
 }
