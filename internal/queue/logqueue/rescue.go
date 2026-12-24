@@ -85,14 +85,13 @@ func (rt *Runtime) rescue(ctx context.Context, ws *workspace) error {
 		}
 	}
 	rt.mu.Unlock()
-	if len(stuck) == 0 {
-		return nil
-	}
-	if open, err := rt.admit(ctx, ws); err != nil || !open {
-		return err
-	}
 	var errs []error
 	for _, c := range stuck {
+		// Each rescue is a claim of its own, and a discard handler before it can
+		// take long, so an archive in between must stop the next one.
+		if open, err := rt.admit(ctx, ws); err != nil || !open {
+			return errors.Join(append(errs, err)...)
+		}
 		job := c.job
 		reason := "rescued: claim exceeded " + rt.opts.RescueStuckAfter.String()
 		if c.pending.reason != "" {

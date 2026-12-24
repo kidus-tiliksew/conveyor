@@ -46,6 +46,21 @@ func received[T any](t *testing.T, what string, c <-chan T) T {
 	}
 }
 
+// calledBy reports whether the named method is on the caller's stack.
+func calledBy(method string) bool {
+	callers := make([]uintptr, 32)
+	frames := runtime.CallersFrames(callers[:runtime.Callers(2, callers)])
+	for {
+		frame, more := frames.Next()
+		if strings.HasSuffix(frame.Function, "."+method) {
+			return true
+		}
+		if !more {
+			return false
+		}
+	}
+}
+
 func hubSubscriptions(hub *changes.Hub) int {
 	fields := reflect.ValueOf(hub).Elem()
 	mu := (*sync.Mutex)(fields.FieldByName("mu").Addr().UnsafePointer())
@@ -183,7 +198,9 @@ type lifecycleRig struct {
 	// stepAnswer, when set, answers one read of the states that a start step
 	// makes, and is then gone.
 	stepAnswer atomic.Pointer[func(map[string]store.WorkspaceRunState) error]
-	converged  chan error
+	// failHistory fails the next state read that the history repair makes.
+	failHistory atomic.Bool
+	converged   chan error
 	// notices is the watcher's subscription. begun and ended count its
 	// convergences.
 	notices      *changes.Subscription
@@ -294,6 +311,9 @@ func newLifecycleRig(t *testing.T, options rigOptions) *lifecycleRig {
 		},
 		archived: func(ctx context.Context, id string) (bool, error) {
 			r.reads.Add(1)
+			if calledBy("repairHistory") && r.failHistory.CompareAndSwap(true, false) {
+				return false, errors.New("state unavailable")
+			}
 			return r.st.WorkspaceArchived(ctx, id)
 		},
 		settings: func(context.Context, string) error {
@@ -742,6 +762,26 @@ func TestArchiveConvergence(t *testing.T) {
 		})
 		requireSteps(t, "the retry after "+name, r.trace.of("alpha"), append([]string{"drop"}, resumeSteps...)...)
 	}
+
+	// A history repair that cannot read the state must not be skipped, so the
+	// workspace works only after a start that repaired it.
+	r.archive("alpha", "alpha")
+	r.awaitStopped()
+	r.noise()
+	r.trace.clear()
+	for len(r.delays) > 0 {
+		<-r.delays
+	}
+	r.failHistory.Store(true)
+	r.restore("alpha")
+	reached(t, "the workspace does not run after an unread history repair", func() bool {
+		select {
+		case r.retries <- time.Now():
+		default:
+		}
+		return slices.Contains(r.trace.of("alpha"), "timed reads")
+	})
+	requireSteps(t, "work started without the history repair", r.trace.of("alpha"), append([]string{"hold", "drift", "drop"}, resumeSteps...)...)
 
 	// A create that conflicts starts nothing. A new workspace starts at once
 	// and has nothing to repair.

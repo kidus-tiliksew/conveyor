@@ -549,3 +549,56 @@ func TestDropRescue(t *testing.T) {
 		})
 	}
 }
+
+// Two jobs wait for their discard handlers when an archive commits during the
+// first one. The first finishes. The second keeps its claim and its events
+// until the workspace is live again.
+func TestDropRescueChecksEachJob(t *testing.T) {
+	log := notifyingLog()
+	streams := []eventlog.StreamID{stuckExhaustedJob(t, log, "one"), stuckExhaustedJob(t, log, "two")}
+	open := true
+	var handled []string
+	rt := NewRuntime(log, Options{Workspaces: []string{"ws"}, RescueStuckAfter: time.Minute, WorkerID: "replica",
+		Admit: func(context.Context, string) (bool, error) { return open, nil }})
+	rt.Register(queue.Registration{Kind: "demo", Handle: func(context.Context, queue.Job) error { return nil },
+		Discarded: func(_ context.Context, job queue.Job, _ string) error {
+			handled = append(handled, job.ID)
+			open = false
+			return nil
+		}})
+	ctx, ws := context.Background(), rt.spaces["ws"]
+	if err := rt.catchUp(ctx, ws); err != nil {
+		t.Fatal(err)
+	}
+	finished := func() (count int) {
+		for _, stream := range streams {
+			switch kinds := streamKinds(t, log, stream); kinds {
+			case "enqueued,claimed,claimed,discarded":
+				count++
+			case "enqueued,claimed":
+			default:
+				t.Fatalf("job %s has the events %s, want it finished or untouched", stream, kinds)
+			}
+		}
+		return count
+	}
+	if err := rt.rescue(ctx, ws); err != nil {
+		t.Fatal(err)
+	}
+	if got := finished(); got != 1 || len(handled) != 1 {
+		t.Fatalf("a rescue began after the archive: %d jobs finished and %d handlers ran, want 1 of each", got, len(handled))
+	}
+	if err := rt.rescue(ctx, ws); err != nil || len(handled) != 1 {
+		t.Fatalf("a rescue while archived: err=%v handlers=%d, want nothing new", err, len(handled))
+	}
+	open = true
+	if err := rt.catchUp(ctx, ws); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.rescue(ctx, ws); err != nil {
+		t.Fatal(err)
+	}
+	if got := finished(); got != 2 || len(handled) != 2 {
+		t.Fatalf("after the restore %d jobs finished and %d handlers ran, want 2 of each", got, len(handled))
+	}
+}

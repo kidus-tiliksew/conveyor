@@ -259,8 +259,11 @@ func (l *workspaceLifecycle) resume(run *workspaceRun) {
 		return
 	}
 	run.checks.RunDrift(run.ctx, []string{run.id})
-	l.repairHistory(run)
+	unread := l.repairHistory(run)
 	if !l.step(run, func() error {
+		if unread != nil {
+			return unread
+		}
 		release()
 		return nil
 	}) {
@@ -376,19 +379,23 @@ func (l *workspaceLifecycle) use(id string) *workspaceRun {
 // repairs of every workspace.
 func (l *workspaceLifecycle) startupRepairs() {
 	l.each(func(run *workspaceRun) { run.checks.RunDrift(run.ctx, []string{run.id}) })
-	l.each(l.repairHistory)
+	l.each(func(run *workspaceRun) {
+		// As after a repair that fails, the server starts and the next start
+		// tries again.
+		if err := l.repairHistory(run); err != nil && run.ctx.Err() == nil {
+			l.logf(`level=error msg="workspace history not repaired: its state could not be read" workspace=%s`, run.id)
+		}
+	})
 }
 
 // repairHistory runs the history repairs of a run whose workspace is still
-// live. The next start tries again when the state cannot be read.
-func (l *workspaceLifecycle) repairHistory(run *workspaceRun) {
+// live. It returns the error of the state read when it could not tell.
+func (l *workspaceLifecycle) repairHistory(run *workspaceRun) error {
 	open, err := l.open(run.ctx, run.id)
-	if err != nil && run.ctx.Err() == nil {
-		l.logf(`level=error msg="workspace history not repaired: its state could not be read" workspace=%s`, run.id)
-	}
 	if err == nil && open {
 		l.repair(run.ctx, run.id)
 	}
+	return err
 }
 
 // startupReads makes the first GitHub read of every workspace and then starts
