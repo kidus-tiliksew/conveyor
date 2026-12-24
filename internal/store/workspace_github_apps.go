@@ -18,6 +18,27 @@ func ValidateWorkspaceGitHubApp(workspace string, app core.WorkspaceGitHubAppCre
 	return nil
 }
 
+// CheckSecretReaderWorkspace is the first step of every reader that returns a
+// stored secret in plaintext. It compares the workspace the caller names with
+// the workspace bound to ctx, so a wrong or missing binding is refused before
+// any lock, query, or decryption. A context without a binding is
+// ErrWorkspaceRequired, and another workspace is ErrNotFound. An empty ID under
+// a binding answers emptyID, because the readers differ there. The comparison
+// is exact: a reader that accepts a padded ID trims it before the call.
+func CheckSecretReaderWorkspace(ctx context.Context, workspaceID string, emptyID error) error {
+	bound, ok := WorkspaceFromContext(ctx)
+	if !ok {
+		return ErrWorkspaceRequired
+	}
+	if workspaceID == "" {
+		return emptyID
+	}
+	if workspaceID != bound {
+		return ErrNotFound
+	}
+	return nil
+}
+
 func WorkspaceGitHubAppEvent(app core.WorkspaceGitHubAppStatus) map[string]any {
 	return map[string]any{"workspace_id": app.WorkspaceID, "app_id": app.AppID, "app_slug": app.AppSlug, "installation_id": app.InstallationID, "installation_account": app.InstallationAccount}
 }

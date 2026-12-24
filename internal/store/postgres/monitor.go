@@ -561,10 +561,11 @@ func proposeDriftAmendmentTx(ctx context.Context, tx pgx.Tx, q *db.Queries, id, 
 	}
 	var currentVersion *int32
 	var highWaterMark int
+	var archived bool
 	if target != "" {
-		if err = tx.QueryRow(ctx, `SELECT current_version,statement_high_water_mark FROM requirements
+		if err = tx.QueryRow(ctx, `SELECT current_version,statement_high_water_mark,archived_at IS NOT NULL AS archived FROM requirements
 			WHERE workspace_id=$1 AND id=$2 FOR UPDATE`, workspace(ctx), target).
-			Scan(&currentVersion, &highWaterMark); err != nil {
+			Scan(&currentVersion, &highWaterMark, &archived); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return monitor.Drift{}, fmt.Errorf("%w: %s", monitor.ErrUnknownRequirementID, target)
 			}
@@ -585,6 +586,13 @@ func proposeDriftAmendmentTx(ctx context.Context, tx pgx.Tx, q *db.Queries, id, 
 		return monitor.Drift{}, fmt.Errorf("%w: drift %s is already linked to requirement %s", monitor.ErrRequirementIDInvalid, id, drift.RequirementID)
 	}
 	drift.RequirementID = target
+	// The locked requirement read supplies the flag, and only the locked drift
+	// read shows that the drift is still open: a closed drift replays above
+	// even when its requirement is archived now. Refusing before the version
+	// checks keeps a pending amendment from passing as a retry.
+	if archived {
+		return monitor.Drift{}, &store.RequirementArchivedError{RequirementID: target}
+	}
 	if currentVersion == nil {
 		return monitor.Drift{}, fmt.Errorf("%w: requirement %s has no confirmed current version", monitor.ErrRequirementIDInvalid, target)
 	}
