@@ -2385,6 +2385,15 @@ func (m *memory) claimWorkOrderLocked(ctx context.Context, lifecycleLease taskop
 	if claim.ClientToken != "" {
 		order.ClientTokenHash = tokenHash(claim.ClientToken)
 	}
+	// This backend has no transaction to roll back, so the record is checked
+	// before the claim's first write.
+	prepared := PrepareClaimDelivery(order, claim.Delivery)
+	if prepared != nil {
+		if err := ValidateClaimDelivery(order.ID, order.AttemptID, prepared.ClaimDelivery); err != nil {
+			return core.WorkOrder{}, err
+		}
+		m.claimDeliveries[memoryClaimDeliveryKey{m.tasks[order.TaskID].Workspace, order.ID, order.AttemptID}] = prepared.ClaimDelivery.Clone()
+	}
 	if order.ExecutionStartedAt.IsZero() {
 		order.ExecutionStartedAt = now
 		if claim.ExecutionTimeout > 0 {
@@ -2433,6 +2442,7 @@ func (m *memory) claimWorkOrderLocked(ctx context.Context, lifecycleLease taskop
 	if event, incomplete := RiskTokenHistoryIncomplete(order, tokenHistoryGaps, now); incomplete {
 		m.appendEventLocked(ctx, event)
 	}
+	order.PreparedDelivery = prepared
 	return order, nil
 }
 

@@ -60,12 +60,90 @@ func ValidateClaimDelivery(workOrderID, attemptID string, record core.ClaimDeliv
 	return nil
 }
 
+// PrepareClaimDelivery selects what one claim lists. A claim transaction calls
+// it after it has decided which pin wins, so a sealed or kept pin is never
+// judged by the live authority that the caller read. An implement claim pins
+// nothing and selects from the live authority. Other stages list no document
+// and save only the parent plan descriptor. It returns nil for a claim that
+// carries no inputs.
+func PrepareClaimDelivery(order core.WorkOrder, inputs *core.ClaimDeliveryInputs) *core.PreparedClaimDelivery {
+	if inputs == nil {
+		return nil
+	}
+	prepared := &core.PreparedClaimDelivery{ClaimDelivery: core.ClaimDelivery{SelectedIDs: []string{}, DiffDesignIDs: []string{}, Parent: inputs.Parent}}
+	var snapshot *core.GovernanceSnapshot
+	switch order.Stage {
+	case core.StageReview, core.StageVerify:
+		snapshot = order.GovernanceSnapshot
+	case core.StageImplement:
+		snapshot = inputs.Live
+	}
+	if snapshot == nil {
+		return prepared
+	}
+	references := core.ProjectGovernanceReferences(*snapshot, inputs.Repository, inputs.Provenance, inputs.ChangedPaths)
+	prepared.References = &references
+	prepared.SelectedIDs = core.SelectClaimDecisionIDs(*snapshot, references.Designs, inputs.Body, inputs.Plan)
+	if order.Stage != core.StageReview {
+		return prepared
+	}
+	submitted := make(map[string]bool, len(inputs.Provenance.DiffScoped))
+	for _, id := range inputs.Provenance.DiffScoped {
+		submitted[id] = true
+	}
+	for _, design := range references.Designs {
+		if design.Group == core.GovernanceDesignDiffScoped && !submitted[design.ID] {
+			prepared.DiffDesignIDs = append(prepared.DiffDesignIDs, design.ID)
+		}
+	}
+	return prepared
+}
+
+// ClaimGovernanceForTask is GovernanceForTask at the design versions that an
+// implement claim delivers. The claim moves each attached design to its
+// current version, so the citations must come from that version's text.
+func ClaimGovernanceForTask(ctx context.Context, st Store, taskID, repository string) (core.GovernanceSnapshot, error) {
+	snapshot, err := GovernanceForTask(ctx, st, taskID, repository)
+	if err != nil {
+		return snapshot, err
+	}
+	events, err := st.ListTaskContextEvents(ctx, taskID)
+	if err != nil {
+		return snapshot, err
+	}
+	_, attached := ActiveTaskContextReferences(events)
+	for i, design := range snapshot.Designs {
+		if _, ok := attached[design.ID]; !ok {
+			continue
+		}
+		document, err := st.GetSystemDesign(ctx, design.ID)
+		if err != nil {
+			return snapshot, err
+		}
+		if document.CurrentVersion <= design.Version {
+			continue
+		}
+		version, err := st.GetSystemDesignVersion(ctx, design.ID, document.CurrentVersion)
+		if err != nil {
+			return snapshot, err
+		}
+		design.Version, design.Content, design.PinnedAtAttachment = version.Version, version.Content, false
+		design.Governs = append([]core.GovernedScope(nil), version.Governs...)
+		snapshot.Designs[i] = design
+	}
+	return snapshot, nil
+}
+
 // GetClaimDelivery returns what the named attempt's claim saved. False means
 // that the claim saved nothing, because an older server made it.
 func (m *memory) GetClaimDelivery(ctx context.Context, workOrderID, attemptID string) (core.ClaimDelivery, bool, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	record, ok := m.claimDeliveries[memoryClaimDeliveryKey{workspaceOrDefault(ctx, ""), workOrderID, attemptID}]
+	workspace := m.tasks[m.workOrders[workOrderID].TaskID].Workspace
+	if selected, present := WorkspaceFromContext(ctx); present && selected != "" && selected != workspace {
+		return core.ClaimDelivery{}, false, nil
+	}
+	record, ok := m.claimDeliveries[memoryClaimDeliveryKey{workspace, workOrderID, attemptID}]
 	if !ok {
 		return core.ClaimDelivery{}, false, nil
 	}

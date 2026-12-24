@@ -177,11 +177,12 @@ func AssembleWithOptions(ctx context.Context, st store.Store, budget Budget, roo
 			return Result{}, err
 		}
 		if local.ParentTaskID != "" && local.OriginSpecVersion > 0 {
-			if spec, ok, specErr := st.GetSpecVersion(ctx, local.ParentTaskID, local.OriginSpecVersion); specErr != nil {
-				return Result{}, specErr
-			} else if ok {
-				content := fmt.Sprintf("Parent blueprint %s v%d; child section %s\n\n%s", local.ParentTaskID, spec.Version, local.OriginSubID, blueprintSection(spec.Content, local.OriginSubID))
-				add(core.LineageNode{Type: core.LineageBlueprintVersion, ID: core.BlueprintVersionLineageID(local.ParentTaskID, spec.Version)}, "parent_blueprint_rationale", content, 1, nil)
+			content, ok, parentErr := parentItemContent(ctx, st, local)
+			if parentErr != nil {
+				return Result{}, parentErr
+			}
+			if ok {
+				add(core.LineageNode{Type: core.LineageBlueprintVersion, ID: core.BlueprintVersionLineageID(local.ParentTaskID, local.OriginSpecVersion)}, "parent_blueprint_rationale", content, 1, nil)
 			}
 		}
 	}
@@ -344,6 +345,31 @@ func AssembleWithOptions(ctx context.Context, st store.Store, budget Budget, roo
 	result.RenderedBytes = used
 	result.Snapshot = selectionSnapshot(workspace, roots, localTaskID, includeLocalEvidence, result, omissions)
 	return result, nil
+}
+
+// parentItemContent is the text that a child task's context takes from its
+// parent plan. It reports false when that plan version does not exist.
+func parentItemContent(ctx context.Context, st store.Store, local core.Task) (string, bool, error) {
+	spec, ok, err := st.GetSpecVersion(ctx, local.ParentTaskID, local.OriginSpecVersion)
+	if err != nil || !ok {
+		return "", false, err
+	}
+	content := fmt.Sprintf("Parent blueprint %s v%d; child section %s\n\n%s", local.ParentTaskID, spec.Version, local.OriginSubID, blueprintSection(spec.Content, local.OriginSubID))
+	return strings.TrimSpace(content), true, nil
+}
+
+// DescribeParentItem returns the digest and sizes of the parent plan text for
+// a claim to save. A task without a parent plan, or whose plan version is
+// missing, gets an empty descriptor.
+func DescribeParentItem(ctx context.Context, st store.Store, local core.Task) (core.ParentItemDescriptor, error) {
+	if local.ParentTaskID == "" || local.OriginSpecVersion <= 0 {
+		return core.ParentItemDescriptor{}, nil
+	}
+	content, ok, err := parentItemContent(ctx, st, local)
+	if err != nil || !ok {
+		return core.ParentItemDescriptor{}, err
+	}
+	return core.ParentItemDescriptor{Present: true, Digest: core.ContextBytesDigest([]byte(content)), Bytes: len(content), FenceBytes: len(SafeBacktickFence(content))}, nil
 }
 
 // Outbound is the view a work-order response carries. A served requirement's
