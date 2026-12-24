@@ -531,13 +531,10 @@ func TestAccountLedgerRebuildIntegration(t *testing.T) {
 		return found
 	}
 	first, second := core.NewTaskID(), core.NewTaskID()
-	task := func(id string) core.Task {
-		return core.Task{ID: id, Workspace: workspace, Repo: "conveyor", BaseBranch: "main", Branch: "conveyor/task-" + id, Title: id, State: core.TaskQueued, NextStage: core.StageImplement, CreatedAt: time.Now().UTC().Truncate(time.Microsecond)}
-	}
-	if err := st.CreateTask(ctx, task(first)); err != nil {
+	if err := st.CreateTask(ctx, isolationTask(workspace, first)); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.CreateTaskWithDependencies(ctx, task(second), []string{first}); err != nil {
+	if err := st.CreateTaskWithDependencies(ctx, isolationTask(workspace, second), []string{first}); err != nil {
 		t.Fatal(err)
 	}
 	projected := links()
