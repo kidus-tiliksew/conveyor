@@ -154,6 +154,7 @@ func reviewDiffClaimRefusal(order core.WorkOrder, cause error, now time.Time) er
 	step := &core.RefusalStep{Actor: core.RefusalThisAgent, Tool: `claim_work_order({"work_order_id":"` + order.ID + `"})`}
 	code, message := "review_diff_unavailable", "Conveyor could not read the review diff of work order "+order.ID+" from GitHub."
 	retryAt, limited := github.RateLimitRetryAt(cause)
+	access, appAccess := core.AppRepositoryAccessText(cause)
 	switch {
 	case errors.Is(cause, errReviewDiffTooLarge):
 		code, message = "review_diff_too_large", "The review diff of work order "+order.ID+" is larger than the 25 MiB limit."
@@ -171,6 +172,9 @@ func reviewDiffClaimRefusal(order core.WorkOrder, cause error, now time.Time) er
 			after = after.Add(time.Second)
 		}
 		step.After = &after
+	case appAccess:
+		message += " " + access
+		step = &core.RefusalStep{Actor: core.RefusalOperator, Text: core.AppRepositoryAccessStep}
 	default:
 		step.Text = "Claim the order again. If that fails too, ask the operator to check the GitHub connection of the workspace."
 	}

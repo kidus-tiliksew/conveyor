@@ -537,8 +537,11 @@ func CrateRepositoryUnconfiguredRefusal(order core.WorkOrder, repo string, cause
 // CrateBranchUnavailableRefusal refuses a claim whose crate branch could not
 // be ensured.
 func CrateBranchUnavailableRefusal(order core.WorkOrder, branch, repo string, cause error) error {
-	return refusal(cause, RefusalCrateBranchUnavailable,
-		"Conveyor could not make crate branch "+branch+" on "+repo+".", OpClaim.Unchanged(),
+	message := "Conveyor could not make crate branch " + branch + " on " + repo + "."
+	if access, ok := core.AppRepositoryAccessText(cause); ok {
+		return refusal(cause, RefusalCrateBranchUnavailable, message+" "+access, OpClaim.Unchanged(), operatorStep(core.AppRepositoryAccessStep, ""))
+	}
+	return refusal(cause, RefusalCrateBranchUnavailable, message, OpClaim.Unchanged(),
 		operatorStep("Check crate branch "+branch+" and the access of Conveyor to "+repo+".", ""))
 }
 

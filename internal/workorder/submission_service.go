@@ -1814,8 +1814,17 @@ func refuseChange(cause error, code string, actor core.RefusalActor, step, uncha
 }
 
 // refuseChangeSafe is a refused change submission whose message states the
-// cause without the forge, driver, or token text that cause carries.
+// cause without the forge, driver, or token text that cause carries. The codes
+// listed here first get the workspace's GitHub access. When the App gives none,
+// no step about the pull request or the commits can help, so the refusal names
+// the repository and the settings instead.
 func refuseChangeSafe(cause error, code, message string, actor core.RefusalActor, step string) error {
+	switch code {
+	case "refresh_forge", "submission_diff", "governance_paths", "docs_paths":
+		if access, ok := core.AppRepositoryAccessText(cause); ok {
+			message, actor, step = access, core.RefusalOperator, core.AppRepositoryAccessStep
+		}
+	}
 	return core.RefuseActor(cause, code, message, core.RefusalUnchangedChange, actor, step)
 }
 
@@ -1835,9 +1844,13 @@ func refuseRejectedHead(cause error, headSHA string) error {
 
 // refuseForgeContext refuses a submission or preview when Conveyor cannot
 // resolve the workspace's GitHub access. The forge text stays in the cause.
+// Missing App access has fixed text of its own, which names the repository.
 func refuseForgeContext(cause error, unchanged string) error {
-	return core.RefuseActor(cause, "forge_context", "Conveyor cannot reach GitHub with the workspace's GitHub connection.",
-		unchanged, core.RefusalOperator, "Check the GitHub connection of the workspace.")
+	message, step := "Conveyor cannot reach GitHub with the workspace's GitHub connection.", "Check the GitHub connection of the workspace."
+	if access, ok := core.AppRepositoryAccessText(cause); ok {
+		message, step = access, core.AppRepositoryAccessStep
+	}
+	return core.RefuseActor(cause, "forge_context", message, unchanged, core.RefusalOperator, step)
 }
 
 // The step that a used-up GitHub request limit leaves to the calling agent,

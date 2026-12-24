@@ -570,8 +570,18 @@ func TestSubmissionLimit(t *testing.T) {
 						t.Errorf("the repository read used tokens %q", f.tokens)
 					}
 					want := core.RefusalBody{Error: row.code, Message: row.message, Unchanged: row.unchanged, NextStep: &core.RefusalStep{Actor: row.actor, Text: row.step}}
-					if kind.limited {
+					switch {
+					case kind.limited:
 						want = limitBody(t, row.unchanged, row.again, kind.after)
+					case row.access != nil && kind.category == githubtrigger.ForgePermission:
+						// The App gave no access, so no step about the pull request
+						// or the commits can help.
+						workspace := "demo"
+						if isFix {
+							workspace = "test"
+						}
+						want.Message = "workspace " + workspace + " GitHub App is missing, revoked, suspended, or lacks access to repository acme/app; connect the GitHub App in workspace settings"
+						want.NextStep = &core.RefusalStep{Actor: person, Text: "Connect the GitHub App in workspace settings."}
 					}
 					checkLimitRefusal(t, err, want)
 					if at, limited := githubtrigger.RateLimitRetryAt(err); limited != kind.limited || !at.Equal(kind.at) || githubtrigger.ErrorCategory(err) != kind.category {
