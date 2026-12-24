@@ -764,3 +764,174 @@ func TestIssuePublicationReenableSkipsEarlierQueuedPublication(t *testing.T) {
 		t.Fatalf("later approval publishes=%d lifecycle=%+v", publishes, lifecycle)
 	}
 }
+
+// TestTaskPRTitleKinds states which tag a pull request title gets. Each row
+// gives the whole title, and rows that get no tag sit beside a close variant
+// that gets one.
+func TestTaskPRTitleKinds(t *testing.T) {
+	member := PullRequestCrateFacts{TargetsCrateBranch: true}
+	linked := PullRequestCrateFacts{Linked: true}
+	unread := PullRequestCrateFacts{LookupFailed: true}
+	for _, tc := range []struct {
+		name string
+		// title and class are the stored task's. summary defaults to title.
+		title, class string
+		// head, base and repoBase default to an ordinary task branch into main.
+		head, base, repoBase string
+		crate                PullRequestCrateFacts
+		summary              string
+		want                 string
+	}{
+		// An existing tag wins over every other rule and is not changed.
+		{name: "lower-case tag", title: "Repair login", class: "bug", summary: "[fix] x", want: "[fix] x"},
+		{name: "unknown tag", title: "Repair login", class: "bug", summary: "[x] text", want: "[x] text"},
+		{name: "tag with a space", title: "Repair login", class: "bug", summary: "[team A] x", want: "[team A] x"},
+		{name: "tagged task title", title: "[fix] x", class: "feature", want: "[fix] x"},
+		{name: "tag in a crate pull request", title: "Ship June", class: "bug", head: "crate/june", crate: linked, summary: "[fix] x", want: "[fix] x"},
+		{name: "tag in a release pull request", title: "Release", class: "chore", head: "develop", base: "master", summary: "[fix] x", want: "[fix] x"},
+		{name: "own tag again", title: "Repair login", class: "bug", summary: "[FIX] Repair login", want: "[FIX] Repair login"},
+		{name: "own release tag again", title: "Release", head: "develop", base: "master", summary: "[DEVELOP>MASTER] Release", want: "[DEVELOP>MASTER] Release"},
+
+		// Text that only looks like a tag.
+		{name: "Markdown link", title: "Repair login", class: "bug", summary: "[x](url)", want: "[FIX] [x](url)"},
+		{name: "brackets alone", title: "Repair login", class: "bug", summary: "[x]", want: "[FIX] [x]"},
+		{name: "empty brackets", title: "Repair login", class: "bug", summary: "[] x", want: "[FIX] [] x"},
+		{name: "nested brackets", title: "Repair login", class: "bug", summary: "[a [b]] x", want: "[FIX] [a [b]] x"},
+		{name: "leading space", title: "Repair login", class: "bug", summary: " [fix] x", want: "[FIX]  [fix] x"},
+		{name: "line break in brackets", title: "Repair login", class: "bug", summary: "[a\nb] x", want: "[FIX] [a b] x"},
+		{name: "line separator in brackets", title: "Repair login", class: "bug", summary: "[a\u2028b] x", want: "[FIX] [a b] x"},
+		{name: "tag later in the title", title: "Repair login", class: "bug", summary: "Repair [fix] x", want: "[FIX] Repair [fix] x"},
+
+		// The crate's record decides first, on any branch.
+		{name: "linked custom branch", title: "Ship June", class: "chore", head: "train/june", crate: linked, want: "[CRATE] Ship June"},
+		{name: "linked crate branch", title: "Ship June", class: "chore", head: "crate/june", crate: linked, want: "[CRATE] Ship June"},
+		{name: "linked release branches", title: "Ship June", class: "chore", head: "develop", base: "master", repoBase: "master", crate: linked, want: "[CRATE] Ship June"},
+		{name: "linked into the crate branch", title: "Ship June", class: "chore", head: "train/june", base: "crate/june", crate: PullRequestCrateFacts{Linked: true, TargetsCrateBranch: true}, want: "[CRATE] Ship June"},
+		{name: "linked typed title", title: "fix: june", class: "bug", head: "train/june", crate: linked, want: "[CRATE] fix: june"},
+
+		// The branch name counts only for a merge into the configured base.
+		{name: "crate branch into main", title: "Ship June", class: "chore", head: "crate/june", want: "[CRATE] Ship June"},
+		{name: "crate branch into a configured develop", title: "Ship June", class: "chore", head: "crate/june", base: "develop", repoBase: "develop", want: "[CRATE] Ship June"},
+		{name: "crate branch into another develop", title: "Ship June", class: "chore", head: "crate/june", base: "develop", want: "[CHORE] Ship June"},
+		{name: "crate topic into staging", title: "Add export", class: "feature", head: "crate/topic", base: "staging", want: "[FEAT] Add export"},
+		{name: "crate topic into a crate branch", title: "Add export", class: "feature", head: "crate/topic", base: "crate/june", crate: member, want: "[FEAT] Add export"},
+		{name: "crate topic into a crate branch that is the base", title: "Add export", class: "feature", head: "crate/topic", base: "crate/june", repoBase: "crate/june", crate: member, want: "[FEAT] Add export"},
+		{name: "no name after crate/", title: "Ship June", class: "chore", head: "crate/", want: "[CHORE] Ship June"},
+		{name: "crate/ inside a branch", title: "Ship June", class: "chore", head: "topic/crate/june", want: "[CHORE] Ship June"},
+		{name: "ordinary member", title: "Add export", class: "feature", head: "topic", base: "train/june", crate: member, want: "[FEAT] Add export"},
+
+		// An unread crate gives no guess, except from the branch name.
+		{name: "unread crate, crate branch", title: "Ship June", class: "chore", head: "crate/june", crate: unread, want: "[CRATE] Ship June"},
+		{name: "unread crate, class", title: "Ship June", class: "bug", head: "train/june", crate: unread, want: "Ship June"},
+		{name: "unread crate, type", title: "fix: june", class: "bug", head: "train/june", crate: unread, want: "fix: june"},
+		{name: "unread crate, release", title: "Ship June", class: "bug", head: "develop", base: "master", crate: unread, want: "Ship June"},
+
+		// Only the exact branch pair is a release.
+		{name: "release", title: "Release 4", class: "chore", head: "develop", base: "master", want: "[DEVELOP>MASTER] Release 4"},
+		{name: "release before type", title: "fix: release", class: "bug", head: "develop", base: "master", want: "[DEVELOP>MASTER] fix: release"},
+		{name: "develop into main", title: "Release 4", class: "chore", head: "develop", base: "main", want: "[CHORE] Release 4"},
+		{name: "other branch into master", title: "Release 4", class: "chore", head: "develop-2", base: "master", want: "[CHORE] Release 4"},
+
+		// The type in the task title wins over the class.
+		{name: "fix", title: "fix: x", class: "feature", want: "[FIX] fix: x"},
+		{name: "feat", title: "feat: x", class: "bug", want: "[FEAT] feat: x"},
+		{name: "chore", title: "chore: x", class: "bug", want: "[CHORE] chore: x"},
+		{name: "refactor", title: "refactor: x", class: "bug", want: "[REFACTOR] refactor: x"},
+		{name: "docs", title: "docs: x", class: "bug", want: "[DOCS] docs: x"},
+		{name: "test", title: "test: x", class: "bug", want: "[TEST] test: x"},
+		{name: "perf", title: "perf: x", class: "bug", want: "[PERF] perf: x"},
+		{name: "ci", title: "ci: x", class: "bug", want: "[CI] ci: x"},
+		{name: "scope and breaking mark", title: "docs(api)!: x", class: "bug", want: "[DOCS] docs(api)!: x"},
+		{name: "scope", title: "perf(store): x", class: "bug", want: "[PERF] perf(store): x"},
+		{name: "breaking mark", title: "refactor!: x", class: "bug", want: "[REFACTOR] refactor!: x"},
+		{name: "colon without a space", title: "docs:x", class: "bug", want: "[DOCS] docs:x"},
+		{name: "type without a class", title: "docs: x", want: "[DOCS] docs: x"},
+
+		// Prose and near misses state no type.
+		{name: "missing colon", title: "fix the build", class: "chore", want: "[CHORE] fix the build"},
+		{name: "scope without a colon", title: "fix(api) the build", class: "chore", want: "[CHORE] fix(api) the build"},
+		{name: "empty scope", title: "fix(): x", class: "chore", want: "[CHORE] fix(): x"},
+		{name: "upper case", title: "Fix: x", class: "chore", want: "[CHORE] Fix: x"},
+		{name: "longer word", title: "fixes: x", class: "chore", want: "[CHORE] fixes: x"},
+		{name: "unlisted type", title: "style: x", class: "chore", want: "[CHORE] style: x"},
+		{name: "type later in the title", title: "Then fix: x", class: "chore", want: "[CHORE] Then fix: x"},
+		{name: "space before the type", title: " fix: x", class: "chore", want: "[CHORE]  fix: x"},
+
+		// The author's wording is kept and does not choose the kind.
+		{name: "author's own type", title: "Add export", class: "feature", summary: "fix: my words", want: "[FEAT] fix: my words"},
+		{name: "author's own wording", title: "docs: guide", class: "bug", summary: "My words", want: "[DOCS] My words"},
+
+		{name: "bug", title: "Repair login", class: "bug", want: "[FIX] Repair login"},
+		{name: "feature", title: "Add export", class: "feature", want: "[FEAT] Add export"},
+		{name: "chore class", title: "Bump tools", class: "chore", want: "[CHORE] Bump tools"},
+		{name: "no class", title: "Bump tools", want: "Bump tools"},
+		{name: "unknown class", title: "Bump tools", class: "epic", want: "Bump tools"},
+	} {
+		task := core.Task{Title: tc.title, Class: tc.class, Branch: "conveyor/task-1", BaseBranch: "main"}
+		repoBase, summary := "main", tc.title
+		if tc.head != "" {
+			task.Branch = tc.head
+		}
+		if tc.base != "" {
+			task.BaseBranch = tc.base
+		}
+		if tc.repoBase != "" {
+			repoBase = tc.repoBase
+		}
+		if tc.summary != "" {
+			summary = tc.summary
+		}
+		got := TaskPullRequestTitle(task, repoBase, tc.crate, summary)
+		if got != tc.want {
+			t.Errorf("%s: title %q, want %q", tc.name, got, tc.want)
+		}
+		if again := TaskPullRequestTitle(task, repoBase, tc.crate, got); again != got {
+			t.Errorf("%s: a second pass changed %q to %q", tc.name, got, again)
+		}
+	}
+}
+
+// TestTaskPRTitleBounds keeps a title on one line and within 256 characters,
+// and takes away nothing else from the summary.
+func TestTaskPRTitleBounds(t *testing.T) {
+	// Each of these letters has two bytes, so a cut by bytes shows.
+	letters := func(n int) string { return strings.Repeat("é", n) }
+	typed := core.Task{Title: "Repair login", Class: "bug", Branch: "conveyor/task-1", BaseBranch: "main"}
+	plain := typed
+	plain.Class = ""
+	for _, tc := range []struct {
+		name          string
+		task          core.Task
+		summary, want string
+		length        int
+	}{
+		{"NUL", typed, "a\x00b", "[FIX] a b", 9},
+		{"one run of breaks", typed, "a\r\n\t\u2028\u2029\u0085b", "[FIX] a b", 9},
+		{"two runs", typed, "a\nb\nc", "[FIX] a b c", 11},
+		{"ordinary spaces stay", typed, "  a  b \n c  ", "[FIX]   a  b   c  ", 18},
+		{"break after a kept tag", typed, "[fix] a\nb", "[fix] a b", 9},
+		{"break without a tag", plain, "a\nb", "a b", 3},
+		{"joined emoji and symbols stay", typed, "Ship 👩‍💻 “now” – 100%", "[FIX] Ship 👩‍💻 “now” – 100%", 27},
+
+		{"255 with a tag", typed, letters(249), "[FIX] " + letters(249), 255},
+		{"256 with a tag", typed, letters(250), "[FIX] " + letters(250), 256},
+		{"257 with a tag", typed, letters(251), "[FIX] " + letters(249) + "…", 256},
+		{"255 without a tag", plain, letters(255), letters(255), 255},
+		{"256 without a tag", plain, letters(256), letters(256), 256},
+		{"257 without a tag", plain, letters(257), letters(255) + "…", 256},
+		{"257 with a kept tag", typed, "[team A] " + letters(248), "[team A] " + letters(246) + "…", 256},
+		{"breaks count after they are joined", typed, letters(249) + "\r\n", "[FIX] " + letters(249) + " ", 256},
+		{"blank", typed, "", "", 0},
+	} {
+		got := TaskPullRequestTitle(tc.task, "main", PullRequestCrateFacts{}, tc.summary)
+		if got != tc.want {
+			t.Errorf("%s: title %q, want %q", tc.name, got, tc.want)
+		}
+		if length := len([]rune(got)); length != tc.length {
+			t.Errorf("%s: %d characters, want %d", tc.name, length, tc.length)
+		}
+		if again := TaskPullRequestTitle(tc.task, "main", PullRequestCrateFacts{}, got); again != got {
+			t.Errorf("%s: a second pass changed %q to %q", tc.name, got, again)
+		}
+	}
+}
