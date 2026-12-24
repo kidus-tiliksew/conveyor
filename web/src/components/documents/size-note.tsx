@@ -6,12 +6,22 @@ import { cn } from '../../lib/utils'
 // quiet note in the comparison caption style, not an attention signal, and it
 // hides or disables no act. With no sentence, or from an older server that
 // sends no list, it renders nothing.
-export function SizeNote({ warnings, className }: { warnings?: readonly string[]; className?: string }) {
+// The New task form shows its description advice in the same note, under a
+// label of its own, because a draft task is not a document.
+export function SizeNote({
+  warnings,
+  className,
+  label = 'Document size',
+}: {
+  warnings?: readonly string[]
+  className?: string
+  label?: string
+}) {
   if (!warnings || warnings.length === 0) return null
   return (
     <div
       role="note"
-      aria-label="Document size"
+      aria-label={label}
       data-size-note
       className={cn('mt-1 min-w-0 max-w-full space-y-0.5 text-xs text-muted [overflow-wrap:anywhere]', className)}
     >

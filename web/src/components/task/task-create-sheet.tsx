@@ -22,10 +22,12 @@ import {
 } from '../../lib/api'
 import { planStateLabels } from '../../lib/contracts'
 import { crateQueryKey } from '../../lib/query-keys'
+import { taskDescriptionWarnings } from '../../lib/task-description-warnings'
 import type { CrateDetail, PlanState } from '../../lib/types'
 import { cn, formatBytes } from '../../lib/utils'
 import { useWorkspace, useWorkspaceCapability, useWorkspaceSelection } from '../app-shell'
 import type { BoardSearch } from '../board/board-search'
+import { SizeNote } from '../documents/size-note'
 import {
   clearFixTaskIntake,
   type FixTaskFlow,
@@ -387,9 +389,15 @@ function TaskCreateForm({
         )}
         <Field
           label="Description"
-          hint="AI generates the task title from this context, which also becomes the triage and plan prompt."
+          hint="Explain what changes and why in plain words, in under 200 words. Leave technical detail for the plan. Conveyor writes the task title."
         >
           <MarkdownEditor value={body} onChange={setBody} placeholder={descriptionScaffold} />
+          {/* The region stays mounted while the note comes and goes, because a
+              screen reader announces changes only in a region it already
+              knows. The note is advice, so Create never reads it. */}
+          <div aria-live="polite" aria-atomic="true">
+            <SizeNote label="Task description advice" warnings={taskDescriptionWarnings(body)} />
+          </div>
         </Field>
 
         <div className="grid gap-4 md:grid-cols-2">
