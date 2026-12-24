@@ -122,18 +122,27 @@ on a different entry. After five such conflicts it stops and saves nothing.
 `conveyor init` initializes an organization and first workspace interactively:
 organization name, first operator identity, workspace id, and the target
 repository. It requires `CONVEYOR_DATABASE_URL` and `CONVEYOR_API_TOKEN` in
-the environment plus `CONVEYOR_LLM_API_KEY` for in-process triage and
-planning. It registers the repository by name, URL, and default branch without
-requiring a local clone or forge tool, writes a policy-only deployment
-`conveyor.yaml` (mode 0600) with no harnesses, executor models, or database
-URL, and prints the first operator's sign-in link. `--config` names that server
-file and picks a different output path. `conveyord` then needs
+the environment, plus `CONVEYOR_LLM_API_KEY` when the server will run triage or
+planning itself, which it does by default. It also requires the
+[public address](#public-address) of the dashboard. It registers the repository
+by name, URL, and default branch without requiring a local clone or forge tool.
+It writes a policy-only deployment `conveyor.yaml` (mode 0600) with no models,
+time limits, harnesses, or database URL; the server
+[supplies the models and time limits](configuration.md#deployment-config-server).
+It then prints the first operator's full sign-in link. `--config` names that
+server file and picks a different output path. `conveyord` then needs
 `CONVEYOR_DATABASE_URL`; see
 [Database selection](configuration.md#database-selection).
 
+Init checks the answers first, then `CONVEYOR_DATABASE_URL`,
+`CONVEYOR_API_TOKEN`, the public address, the deployment file, and
+`CONVEYOR_LLM_API_KEY`. Each refusal comes before init writes anything.
+
 Init exits nonzero, publishes no file, and issues no sign-in link when the
 workspace name is taken by another workspace or the workspace ID exists under a
-different name. A rerun with the same workspace ID and name stays safe.
+different name. A rerun with the same workspace ID and name stays safe and
+prints a fresh link. The link always belongs to the account that owns the
+deployment token, also when the rerun gives another operator email.
 
 Each prompted answer also has a flag:
 
@@ -149,10 +158,12 @@ Each prompted answer also has a flag:
 | `--default-branch` | Default branch | `main` |
 
 With no answer flag, `conveyor init` prompts for each answer and also accepts
-the eight answers piped line by line on standard input. With at least one
-answer flag, it reads nothing from standard input: each answer comes from its
-flag or, when the flag is absent, from the default above. A flag given with a
-blank value is not replaced by a default. When any answer is empty, init exits
+the eight answers piped line by line on standard input. Input that ends early
+gives each remaining answer its default. `--public-url` is not an answer flag,
+so it leaves the prompts on. With at least one answer flag, it reads nothing
+from standard input: each answer comes from its flag or, when the flag is
+absent, from the default above. A flag given with a blank value is not replaced
+by a default. When any answer is empty, init exits
 nonzero, names every empty answer's flag, and writes nothing. No answer flag
 carries a secret; the database URL, operator token, and LLM key stay in the
 environment variables above. `--workspace-id` names the workspace init creates
@@ -669,14 +680,27 @@ from events are preserved and reported, never deleted.
 ## user
 
 ```sh
-conveyor user issue-link <email>
+conveyor user issue-link <email> [--public-url <url>]
 ```
 
 Issue a fresh sign-in link for an existing account or pending invitation.
-Host-local: it needs `CONVEYOR_DATABASE_URL` and talks to Postgres directly,
-which is what makes it work as the lockout-recovery path. With
-`CONVEYOR_PUBLIC_URL` set it prints a complete link; otherwise it prints the
-raw token for you to deliver.
+Host-local: it needs `CONVEYOR_DATABASE_URL` and talks to the PostgreSQL or
+SingleStore database directly, which is what makes it work as the
+lockout-recovery path. It needs the [public address](#public-address) too, and
+prints one full link.
+
+### Public address
+
+`conveyor init` and `conveyor user issue-link` print a full sign-in link,
+`<public address>/sign-in#token=<value>`. Both take the address from
+`--public-url`, or from `CONVEYOR_PUBLIC_URL` when the flag is absent. A given
+flag always wins: an empty or invalid one is refused even when the variable is
+valid.
+
+The address is an absolute `http` or `https` URL with a host. A path is allowed
+and stays in the link. Credentials, a query, a fragment, a bare `?` or `#`, and
+spaces inside the address are refused. Without a valid address both commands
+stop before they open the database, and the message does not repeat the address.
 
 ## conveyord
 

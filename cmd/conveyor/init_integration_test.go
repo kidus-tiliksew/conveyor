@@ -35,22 +35,43 @@ func TestFreshStoreInitServesAPIAndCreatesFirstTaskIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(admin.Close)
-	schema := "cli_init_" + strings.ReplaceAll(core.NewTaskID(), "-", "_")
-	if _, err = admin.Exec(t.Context(), "CREATE SCHEMA "+pgx.Identifier{schema}.Sanitize()); err != nil {
-		t.Fatal(err)
+	createSchema := func(t *testing.T, prefix string) string {
+		t.Helper()
+		schema := prefix + strings.ReplaceAll(core.NewTaskID(), "-", "_")
+		if _, err := admin.Exec(t.Context(), "CREATE SCHEMA "+pgx.Identifier{schema}.Sanitize()); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_, _ = admin.Exec(context.Background(), "DROP SCHEMA "+pgx.Identifier{schema}.Sanitize()+" CASCADE")
+		})
+		location := *parsed
+		query := location.Query()
+		query.Set("search_path", schema)
+		location.RawQuery = query.Encode()
+		return location.String()
 	}
-	t.Cleanup(func() {
-		_, _ = admin.Exec(context.Background(), "DROP SCHEMA "+pgx.Identifier{schema}.Sanitize()+" CASCADE")
-	})
-	query := parsed.Query()
-	query.Set("search_path", schema)
-	parsed.RawQuery = query.Encode()
-	databaseURL := parsed.String()
+	databaseURL := createSchema(t, "cli_init_")
 	t.Setenv("CONVEYOR_DATABASE_URL", databaseURL)
 	t.Setenv("CONVEYOR_API_TOKEN", "fresh-init-operator-token")
 	t.Setenv(config.LLMAPIKeyEnv, "fresh-init-api-key")
 	t.Setenv(config.PublicURLEnv, "https://conveyor.example/")
 	t.Setenv("PATH", t.TempDir())
+	t.Run("PublicOwnerLink", func(t *testing.T) {
+		linkURL := createSchema(t, "cli_link_")
+		direct, err := pgxpool.New(t.Context(), linkURL)
+		if err != nil {
+			t.Fatal(scrubInitError(err, linkURL, ""))
+		}
+		defer direct.Close()
+		assertInitPublicOwnerLink(t, linkURL, "postgres", func(t *testing.T, query string) int {
+			t.Helper()
+			var count int
+			if err := direct.QueryRow(t.Context(), query).Scan(&count); err != nil {
+				t.Fatal(scrubInitError(err, linkURL, ""))
+			}
+			return count
+		})
+	})
 	answers := initAnswers{
 		Organization: "Fresh Org", OperatorName: "Fresh Operator", OperatorEmail: "owner@example.test",
 		WorkspaceID: "fresh", WorkspaceName: "Fresh", RepositoryName: "app",
@@ -75,7 +96,7 @@ func TestFreshStoreInitServesAPIAndCreatesFirstTaskIntegration(t *testing.T) {
 	assertGeneratedConfigHoldsBackendOnly(t, configPath, "postgres", databaseURL)
 	assertNoDatabaseSecret(t, "fresh init output", output.String(), databaseURL)
 	var rerunOutput strings.Builder
-	if err = initializeDeployment(store.WithActor(t.Context(), store.SystemActor()), &rerunOutput, configPath, answers); err != nil {
+	if err = initializeDeployment(store.WithActor(t.Context(), store.SystemActor()), &rerunOutput, configPath, answers, nil); err != nil {
 		t.Fatalf("safe rerun: %v", err)
 	}
 	secondInitToken := signInTokenFromOutput(t, rerunOutput.String())
@@ -110,7 +131,7 @@ func TestFreshStoreInitServesAPIAndCreatesFirstTaskIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	var legacyOutput strings.Builder
-	if err = initializeDeployment(store.WithActor(t.Context(), store.SystemActor()), &legacyOutput, legacyPath, answers); err != nil {
+	if err = initializeDeployment(store.WithActor(t.Context(), store.SystemActor()), &legacyOutput, legacyPath, answers, nil); err != nil {
 		t.Fatalf("rerun over a legacy executor config: %v", err)
 	}
 	if after, readErr := os.ReadFile(legacyPath); readErr != nil || string(after) != string(legacy) {
@@ -274,7 +295,7 @@ func assertInitRerunToleratesPaddedURL(t *testing.T, databaseURL, path string, a
 		t.Setenv("CONVEYOR_DATABASE_URL", padded)
 		ctx := store.WithActor(t.Context(), store.SystemActor())
 		var output strings.Builder
-		if err = initializeDeployment(ctx, &output, path, answers); err != nil {
+		if err = initializeDeployment(ctx, &output, path, answers, nil); err != nil {
 			t.Fatal("rerun with a padded environment value was refused: ", err)
 		}
 		assertNoDatabaseSecret(t, "padded rerun output", output.String(), databaseURL)
@@ -395,6 +416,107 @@ func assertInitCollisionsRefused(t *testing.T, databaseURL, backendName string, 
 		assertGeneratedConfigHoldsBackendOnly(t, path, backendName, databaseURL)
 		assertOnlyDirectoryEntries(t, directory, "conveyor.yaml")
 	})
+}
+
+// assertInitPublicOwnerLink proves the address and recipient rules on a durable
+// backend. databaseURL names an empty database, and count runs one counting
+// query against it without the store.
+func assertInitPublicOwnerLink(t *testing.T, databaseURL, backendName string, count func(*testing.T, string) int) {
+	t.Helper()
+	t.Setenv("CONVEYOR_DATABASE_URL", databaseURL)
+	const token = "public-owner-link-operator-token"
+	t.Setenv("CONVEYOR_API_TOKEN", token)
+	ctx := store.WithActor(t.Context(), store.SystemActor())
+	// Opening the store applies the schema, so the queries below find the tables
+	// that a refused init must leave empty.
+	st, err := backend.Open(ctx, config.DatabaseForURL(databaseURL))
+	if err != nil {
+		t.Fatalf("open %s store: %v", backendName, scrubInitError(err, databaseURL, ""))
+	}
+	defer st.Close()
+	// The PostgreSQL schema starts with one organization row under a default
+	// name, which bootstrap renames. Every other name is one that init wrote.
+	totals := map[string]string{
+		"organizations": "SELECT count(*) FROM orgs WHERE name<>'Conveyor'",
+		"accounts":      "SELECT count(*) FROM users",
+		"workspaces":    "SELECT count(*) FROM workspaces",
+	}
+	matching := map[string]string{
+		"organizations": "SELECT count(*) FROM orgs WHERE name='Link Org'",
+		"accounts":      "SELECT count(*) FROM users WHERE email='link-owner@example.test'",
+		"workspaces":    "SELECT count(*) FROM workspaces WHERE id='link' AND name='Link'",
+	}
+	requireRows := func(t *testing.T, want int, queries ...map[string]string) {
+		t.Helper()
+		for _, set := range queries {
+			for table, query := range set {
+				if got := count(t, query); got != want {
+					t.Fatalf("the database holds %d %s, want %d", got, table, want)
+				}
+			}
+		}
+	}
+	answers := initAnswers{
+		Organization: "Link Org", OperatorName: "Link Owner", OperatorEmail: "link-owner@example.test",
+		WorkspaceID: "link", WorkspaceName: "Link", RepositoryName: "app",
+		RepositoryURL: "https://github.com/example/app", BaseBranch: "main",
+	}
+	directory := filepath.Join(t.TempDir(), "nested")
+	path := filepath.Join(directory, "conveyor.yaml")
+	for _, tc := range publicAddressCases() {
+		if tc.base != "" {
+			continue
+		}
+		t.Run(tc.name, func(t *testing.T) {
+			stdout, stderr, err := runInitCommand(t, failingReader{t}, append(initCommandArgs(path, answers), setPublicAddress(t, tc)...)...)
+			requireAddressRefusal(t, err, stdout, stderr)
+			if _, statErr := os.Stat(directory); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("the refusal left the config directory: %v", statErr)
+			}
+			requireRows(t, 0, totals, matching)
+		})
+	}
+	flag, variable := "https://flag.example/team/", "https://variable.example/"
+	address := setPublicAddress(t, publicAddressCase{flag: &flag, variable: &variable})
+	run := func(answers initAnswers) (string, string) {
+		t.Helper()
+		stdout, stderr, err := runInitCommand(t, failingReader{t}, append(initCommandArgs(path, answers), address...)...)
+		if err != nil {
+			t.Fatal(scrubInitError(err, databaseURL, token))
+		}
+		assertNoDatabaseSecret(t, "init output", stdout+stderr, databaseURL)
+		return stdout, stderr
+	}
+	stdout, stderr := run(answers)
+	first := signInTokenFromOutput(t, stdout)
+	requireOnlyFullLink(t, stdout, stderr, answers.OperatorEmail, "https://flag.example/team", first)
+	assertOnlyDirectoryEntries(t, directory, "conveyor.yaml")
+	assertGeneratedConfigHoldsBackendOnly(t, path, backendName, databaseURL)
+	requireRows(t, 1, totals, matching)
+	owner, err := st.VerifyPersonalAccessToken(ctx, token)
+	if err != nil {
+		t.Fatal(scrubInitError(err, databaseURL, token))
+	}
+
+	other := answers
+	other.OperatorEmail = "someone-else@example.test"
+	stdout, stderr = run(other)
+	if !strings.Contains(stdout, "already initialized; issuing a fresh") {
+		t.Fatal("the rerun did not report the completed deployment")
+	}
+	second := signInTokenFromOutput(t, stdout)
+	requireOnlyFullLink(t, stdout, stderr, answers.OperatorEmail, "https://flag.example/team", second)
+	if second == first {
+		t.Fatal("the rerun printed the earlier link")
+	}
+	requireRows(t, 1, totals, matching)
+	_, redeemed, err := st.RedeemSignInLink(ctx, second)
+	if err != nil {
+		t.Fatalf("redeem the rerun's link: %v", scrubInitError(err, databaseURL, second))
+	}
+	if redeemed.ID != owner.ID || redeemed.Email != answers.OperatorEmail {
+		t.Fatalf("the link signed in %q, want the owner %q", redeemed.ID, owner.ID)
+	}
 }
 
 func signInTokenFromOutput(t *testing.T, output string) string {
