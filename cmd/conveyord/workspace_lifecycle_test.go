@@ -334,6 +334,9 @@ func newLifecycleRig(t *testing.T, options rigOptions) *lifecycleRig {
 	if err := r.runtime.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	// The watcher's subscription and the two of each queue are open before the
+	// start goes on, so a case can count them.
+	reached(t, "the queue does not subscribe", func() bool { return hubSubscriptions(r.hub) >= 1+2*len(live) })
 	r.fallback.Manage(r.ctx)
 	r.watching = startWorkspaceRegistrationWatcher(r.ctx, workspaceRegistrationWatcher{
 		notices: r.notices, recheck: r.lifecycle.recheck, logf: t.Logf,
@@ -726,9 +729,7 @@ func TestArchiveDrain(t *testing.T) {
 		defer r.lifecycle.mu.Unlock()
 		return r.lifecycle.runs["alpha"] != nil, r.lifecycle.ending["alpha"] != nil
 	}
-	if running, draining := state(); running || !draining {
-		t.Fatalf("while its job runs the archived workspace is running=%t draining=%t, want it draining", running, draining)
-	}
+	running, draining := state()
 	r.hold <- struct{}{}
 	reached(t, "the archived workspace does not finish its drain", func() bool {
 		if len(r.jobs) != 0 {
@@ -737,6 +738,9 @@ func TestArchiveDrain(t *testing.T) {
 		running, draining := state()
 		return !running && !draining
 	})
+	if running || !draining {
+		t.Fatalf("while its job ran the archived workspace was running=%t draining=%t, want it draining", running, draining)
+	}
 	if first, second := r.jobKinds("alpha", "first"), r.jobKinds("alpha", "second"); first != "enqueued,claimed,completed" || second != "enqueued" {
 		t.Fatalf("after the archive first=%s second=%s, want the running job finished and the second queued", first, second)
 	}

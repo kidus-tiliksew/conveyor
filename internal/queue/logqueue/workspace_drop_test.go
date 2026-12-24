@@ -101,6 +101,11 @@ func (l *dropLog) traced(prefix string) []string {
 
 func (l *dropLog) Append(ctx context.Context, workspace string, stream eventlog.StreamID, expected eventlog.Version, events []eventlog.NewEvent) (eventlog.Version, error) {
 	kind := strings.TrimPrefix(events[0].Kind, "job.")
+	// A database refuses a write under a cancelled context. The in-memory log
+	// does not, so this wrapper does.
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	if l.gate != nil {
 		l.gate(workspace, kind)
 	}
@@ -163,6 +168,12 @@ func newDropRun(t *testing.T, opts Options, prepare func(*dropRun)) *dropRun {
 		t.Fatal(err)
 	}
 	stopRuntimes(t, r.rt)
+	// Each workspace has a poll loop and an alarm, with one subscription each,
+	// and one worker for each of the two kinds. The cases count them, so all
+	// of them run before a case begins.
+	reach(t, "the loops do not start", func() bool {
+		return subscriptions(r.log.Changes()) == 4 && loopsIn("pollLoop", "alarmLoop", "workerLoop") == 8
+	})
 	return r
 }
 
@@ -422,9 +433,7 @@ func TestDropRestoreBarrier(t *testing.T) {
 		}
 		return loopsIn("awaitStart") == 4
 	})
-	if got := subscriptions(r.log.Changes()); got != 2 {
-		t.Fatalf("%d subscriptions during the wait, want the 2 of the live workspace", got)
-	}
+	reach(t, "the wait holds more subscriptions than the 2 of the live workspace", func() bool { return subscriptions(r.log.Changes()) == 2 })
 	close(write)
 	if key := receive(t, "the second job", r.entered); key != "second" {
 		t.Fatalf("job %s runs after the restart, want second", key)
