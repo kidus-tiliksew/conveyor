@@ -1,0 +1,160 @@
+{
+  "task": "261011-aaaaaa",
+  "order": "261011-aaaaaa-implement-1",
+  "statements": [
+    {"name": "plan approval", "kind": "plan_approval", "gate": "plan_approval", "current_order": "", "choices": [
+      {"id": "approve", "method": "POST", "route": "/v1/tasks/{id}/review", "path": "/v1/tasks/261011-aaaaaa/review", "command": "conveyor task approve 261011-aaaaaa"},
+      {"id": "redirect", "method": "POST", "route": "/v1/tasks/{id}/review", "path": "/v1/tasks/261011-aaaaaa/review", "command": "conveyor task redirect 261011-aaaaaa --reason changes-requested -m <direction>"},
+      {"id": "reject", "method": "POST", "route": "/v1/tasks/{id}/review", "path": "/v1/tasks/261011-aaaaaa/review", "command": "conveyor task reject 261011-aaaaaa --reason <reason>"}
+    ]},
+    {"name": "review bounce limit", "kind": "review_bounce_limit", "gate": "review_bounce_limit", "current_order": "", "choices": [
+      {"id": "approve", "method": "POST", "route": "/v1/tasks/{id}/review", "path": "/v1/tasks/261011-aaaaaa/review", "command": "conveyor task approve 261011-aaaaaa"},
+      {"id": "redirect", "method": "POST", "route": "/v1/tasks/{id}/review", "path": "/v1/tasks/261011-aaaaaa/review", "command": "conveyor task redirect 261011-aaaaaa --reason changes-requested -m <direction>"},
+      {"id": "reject", "method": "POST", "route": "/v1/tasks/{id}/review", "path": "/v1/tasks/261011-aaaaaa/review", "command": "conveyor task reject 261011-aaaaaa --reason <reason>"}
+    ]},
+    {"name": "job failure", "kind": "job_failure", "gate": "job_failure", "current_order": "", "choices": [
+      {"id": "approve", "method": "POST", "route": "/v1/tasks/{id}/review", "path": "/v1/tasks/261011-aaaaaa/review", "command": "conveyor task approve 261011-aaaaaa"},
+      {"id": "redirect", "method": "POST", "route": "/v1/tasks/{id}/review", "path": "/v1/tasks/261011-aaaaaa/review", "command": "conveyor task redirect 261011-aaaaaa --reason changes-requested -m <direction>"},
+      {"id": "reject", "method": "POST", "route": "/v1/tasks/{id}/review", "path": "/v1/tasks/261011-aaaaaa/review", "command": "conveyor task reject 261011-aaaaaa --reason <reason>"}
+    ]},
+    {"name": "finding dispute", "kind": "finding_dispute", "gate": "finding_dispute", "current_order": "", "choices": [
+      {"id": "adjudicate_findings", "method": "POST", "route": "/v1/tasks/{id}/adjudicate-findings", "path": "/v1/tasks/261011-aaaaaa/adjudicate-findings", "command": "conveyor task adjudicate 261011-aaaaaa --finding <id> --resolution <upheld|overruled|wont_fix> --rationale \"<rationale>\""},
+      {"id": "reject", "method": "POST", "route": "/v1/tasks/{id}/review", "path": "/v1/tasks/261011-aaaaaa/review", "command": "conveyor task reject 261011-aaaaaa --reason <reason>"}
+    ]},
+    {"name": "plan revision", "kind": "plan_revision", "gate": "plan_revision", "current_order": "", "choices": [
+      {"id": "approve_revision", "method": "POST", "route": "/v1/tasks/{id}/review", "path": "/v1/tasks/261011-aaaaaa/review", "command": "conveyor task plan-revision approve 261011-aaaaaa"},
+      {"id": "decline", "method": "POST", "route": "/v1/tasks/{id}/review", "path": "/v1/tasks/261011-aaaaaa/review", "command": "conveyor task plan-revision decline 261011-aaaaaa -m <direction>"},
+      {"id": "reject", "method": "POST", "route": "/v1/tasks/{id}/review", "path": "/v1/tasks/261011-aaaaaa/review", "command": "conveyor task plan-revision reject 261011-aaaaaa"}
+    ]},
+    {"name": "merge approval", "kind": "merge_approval", "gate": "merge_approval", "current_order": "", "choices": [
+      {"id": "merge", "method": "POST", "route": "/v1/tasks/{id}/merge", "path": "/v1/tasks/261011-aaaaaa/merge", "command": "conveyor task merge 261011-aaaaaa"},
+      {"id": "approve", "method": "POST", "route": "/v1/tasks/{id}/review", "path": "/v1/tasks/261011-aaaaaa/review", "command": "conveyor task approve 261011-aaaaaa"},
+      {"id": "request_changes", "method": "POST", "route": "/v1/tasks/{id}/request-changes", "path": "/v1/tasks/261011-aaaaaa/request-changes", "command": "conveyor task request-changes 261011-aaaaaa -f <feedback>"}
+    ]},
+    {"name": "merge execution", "kind": "merge_execution", "gate": "", "current_order": "261011-aaaaaa-implement-1", "choices": [
+      {"id": "merge", "method": "POST", "route": "/v1/tasks/{id}/merge", "path": "/v1/tasks/261011-aaaaaa/merge", "command": "conveyor task merge 261011-aaaaaa"},
+      {"id": "request_changes", "method": "POST", "route": "/v1/tasks/{id}/request-changes", "path": "/v1/tasks/261011-aaaaaa/request-changes", "command": "conveyor task request-changes 261011-aaaaaa -f <feedback>"},
+      {"id": "close", "method": "POST", "route": "/v1/tasks/{id}/close", "path": "/v1/tasks/261011-aaaaaa/close", "command": "conveyor task close 261011-aaaaaa"}
+    ]},
+    {"name": "check hold", "kind": "check_hold", "gate": "", "current_order": "261011-aaaaaa-implement-1", "choices": [
+      {"id": "merge", "method": "POST", "route": "/v1/tasks/{id}/merge", "path": "/v1/tasks/261011-aaaaaa/merge", "command": "conveyor task merge 261011-aaaaaa"},
+      {"id": "request_changes", "method": "POST", "route": "/v1/tasks/{id}/request-changes", "path": "/v1/tasks/261011-aaaaaa/request-changes", "command": "conveyor task request-changes 261011-aaaaaa -f <feedback>"},
+      {"id": "close", "method": "POST", "route": "/v1/tasks/{id}/close", "path": "/v1/tasks/261011-aaaaaa/close", "command": "conveyor task close 261011-aaaaaa"}
+    ]},
+    {"name": "merge conflict", "kind": "merge_conflict", "gate": "", "current_order": "261011-aaaaaa-implement-1", "choices": [
+      {"id": "fix_merge_conflict", "method": "POST", "route": "/v1/tasks/{id}/merge-conflict-fix", "path": "/v1/tasks/261011-aaaaaa/merge-conflict-fix", "command": ""}
+    ]},
+    {"name": "parked without an order", "kind": "parked", "gate": "", "current_order": "", "choices": [
+      {"id": "recover", "method": "POST", "route": "/v1/tasks/{id}/redispatch", "path": "/v1/tasks/261011-aaaaaa/redispatch", "command": "conveyor task redispatch 261011-aaaaaa"},
+      {"id": "close", "method": "POST", "route": "/v1/tasks/{id}/close", "path": "/v1/tasks/261011-aaaaaa/close", "command": "conveyor task close 261011-aaaaaa"},
+      {"id": "start_over", "method": "POST", "route": "/v1/tasks/{id}/restart", "path": "/v1/tasks/261011-aaaaaa/restart", "command": "conveyor task restart 261011-aaaaaa --reason <reason>"}
+    ]},
+    {"name": "parked with an order", "kind": "parked", "gate": "", "current_order": "261011-aaaaaa-implement-1", "choices": [
+      {"id": "recover", "method": "POST", "route": "/v1/tasks/{id}/redispatch", "path": "/v1/tasks/261011-aaaaaa/redispatch", "command": "conveyor order redispatch 261011-aaaaaa-implement-1"},
+      {"id": "close", "method": "POST", "route": "/v1/tasks/{id}/close", "path": "/v1/tasks/261011-aaaaaa/close", "command": "conveyor task close 261011-aaaaaa"},
+      {"id": "start_over", "method": "POST", "route": "/v1/tasks/{id}/restart", "path": "/v1/tasks/261011-aaaaaa/restart", "command": "conveyor task restart 261011-aaaaaa --reason <reason>"}
+    ]},
+    {"name": "dispatch exhausted without an order", "kind": "dispatch_exhausted", "gate": "", "current_order": "", "choices": [
+      {"id": "redispatch", "method": "POST", "route": "/v1/tasks/{id}/redispatch", "path": "/v1/tasks/261011-aaaaaa/redispatch", "command": "conveyor task redispatch 261011-aaaaaa"},
+      {"id": "start_over", "method": "POST", "route": "/v1/tasks/{id}/restart", "path": "/v1/tasks/261011-aaaaaa/restart", "command": "conveyor task restart 261011-aaaaaa --reason <reason>"}
+    ]},
+    {"name": "dispatch exhausted with an order", "kind": "dispatch_exhausted", "gate": "", "current_order": "261011-aaaaaa-implement-1", "choices": [
+      {"id": "recover", "method": "POST", "route": "/v1/work-orders/{order_id}/recover", "path": "/v1/work-orders/261011-aaaaaa-implement-1/recover", "command": "conveyor order recover 261011-aaaaaa-implement-1"},
+      {"id": "redispatch", "method": "POST", "route": "/v1/tasks/{id}/redispatch", "path": "/v1/tasks/261011-aaaaaa/redispatch", "command": "conveyor order redispatch 261011-aaaaaa-implement-1"},
+      {"id": "start_over", "method": "POST", "route": "/v1/tasks/{id}/restart", "path": "/v1/tasks/261011-aaaaaa/restart", "command": "conveyor task restart 261011-aaaaaa --reason <reason>"},
+      {"id": "change_policy", "method": "POST", "route": "/v1/tasks/{id}/policy", "path": "/v1/tasks/261011-aaaaaa/policy", "command": ""}
+    ]},
+    {"name": "stalled", "kind": "stalled", "gate": "", "current_order": "261011-aaaaaa-implement-1", "choices": [
+      {"id": "recover", "method": "POST", "route": "/v1/work-orders/{order_id}/recover", "path": "/v1/work-orders/261011-aaaaaa-implement-1/recover", "command": "conveyor order recover 261011-aaaaaa-implement-1"},
+      {"id": "redispatch", "method": "POST", "route": "/v1/tasks/{id}/redispatch", "path": "/v1/tasks/261011-aaaaaa/redispatch", "command": "conveyor order redispatch 261011-aaaaaa-implement-1"},
+      {"id": "start_over", "method": "POST", "route": "/v1/tasks/{id}/restart", "path": "/v1/tasks/261011-aaaaaa/restart", "command": "conveyor task restart 261011-aaaaaa --reason <reason>"},
+      {"id": "change_policy", "method": "POST", "route": "/v1/tasks/{id}/policy", "path": "/v1/tasks/261011-aaaaaa/policy", "command": ""}
+    ]},
+    {"name": "stalled on a repeated failure", "kind": "stalled", "gate": "", "current_order": "261011-aaaaaa-implement-1", "choices": [
+      {"id": "recover", "method": "POST", "route": "/v1/work-orders/{order_id}/recover", "path": "/v1/work-orders/261011-aaaaaa-implement-1/recover", "command": "conveyor order recover 261011-aaaaaa-implement-1"},
+      {"id": "wait_for_task", "method": "POST", "route": "/v1/work-orders/{order_id}/recover", "path": "/v1/work-orders/261011-aaaaaa-implement-1/recover", "command": ""},
+      {"id": "close", "method": "POST", "route": "/v1/tasks/{id}/close", "path": "/v1/tasks/261011-aaaaaa/close", "command": "conveyor task close 261011-aaaaaa"}
+    ]},
+    {"name": "forge failure", "kind": "forge_failure", "gate": "", "current_order": "", "choices": [
+      {"id": "retry_round", "method": "POST", "route": "/v1/tasks/{id}/review-round/retry", "path": "/v1/tasks/261011-aaaaaa/review-round/retry", "command": ""},
+      {"id": "recover_round", "method": "POST", "route": "/v1/tasks/{id}/review-round/recover", "path": "/v1/tasks/261011-aaaaaa/review-round/recover", "command": ""}
+    ]},
+    {"name": "review recovery", "kind": "review_recovery", "gate": "", "current_order": "", "choices": [
+      {"id": "retry_round", "method": "POST", "route": "/v1/tasks/{id}/review-round/retry", "path": "/v1/tasks/261011-aaaaaa/review-round/retry", "command": ""},
+      {"id": "recover_round", "method": "POST", "route": "/v1/tasks/{id}/review-round/recover", "path": "/v1/tasks/261011-aaaaaa/review-round/recover", "command": ""}
+    ]},
+    {"name": "dependency cannot be met", "kind": "dependency_unsatisfiable", "gate": "", "current_order": "261011-aaaaaa-implement-1", "choices": [
+      {"id": "remove_dependency", "method": "DELETE", "route": "/v1/tasks/{id}/dependencies/{dependency_id}", "path": "/v1/tasks/261011-aaaaaa/dependencies/261011-bbbbbb", "command": "conveyor task unlink 261011-aaaaaa 261011-bbbbbb"},
+      {"id": "close", "method": "POST", "route": "/v1/tasks/{id}/close", "path": "/v1/tasks/261011-aaaaaa/close", "command": "conveyor task close 261011-aaaaaa"}
+    ]},
+    {"name": "dependency route without its ID", "kind": "dependency_unsatisfiable", "gate": "", "current_order": "261011-aaaaaa-implement-1", "choices": [
+      {"id": "remove_dependency", "method": "DELETE", "route": "/v1/tasks/{id}/dependencies/{dependency_id}", "path": "/v1/tasks/261011-aaaaaa/dependencies/{dependency_id}", "command": "conveyor task unlink 261011-aaaaaa {dependency_id}"},
+      {"id": "close", "method": "POST", "route": "/v1/tasks/{id}/close", "path": "/v1/tasks/261011-aaaaaa/close", "command": "conveyor task close 261011-aaaaaa"}
+    ]},
+    {"name": "verification disposition", "kind": "verification_disposition", "gate": "", "current_order": "261011-aaaaaa-implement-1", "choices": [
+      {"id": "record_dispositions", "method": "POST", "route": "/v1/work-orders/{order_id}/recover", "path": "/v1/work-orders/261011-aaaaaa-implement-1/recover", "command": "conveyor order recover 261011-aaaaaa-implement-1 --disposition <applied|not_applied> --reason \"<reason>\""}
+    ]},
+    {"name": "agent question", "kind": "agent_question", "gate": "", "current_order": "261011-aaaaaa-implement-1", "choices": [
+      {"id": "answer", "method": "POST", "route": "/v1/work-orders/{order_id}/recover", "path": "/v1/work-orders/261011-aaaaaa-implement-1/recover", "command": "conveyor order recover 261011-aaaaaa-implement-1 --direction \"<answer>\""}
+    ]},
+    {"name": "agent question with proposals", "kind": "agent_question", "gate": "", "current_order": "261011-aaaaaa-implement-1", "choices": [
+      {"id": "confirm:decision:DEC-3", "method": "POST", "route": "/v1/decisions/DEC-3/confirm", "path": "/v1/decisions/DEC-3/confirm", "command": ""},
+      {"id": "dismiss:decision:DEC-3", "method": "POST", "route": "/v1/decisions/DEC-3/dismiss", "path": "/v1/decisions/DEC-3/dismiss", "command": ""},
+      {"id": "confirm:requirement:req/x:2", "method": "POST", "route": "/v1/requirements/req%2Fx/versions/2/confirm", "path": "/v1/requirements/req%2Fx/versions/2/confirm", "command": ""},
+      {"id": "dismiss:requirement:req/x:2", "method": "POST", "route": "/v1/requirements/req%2Fx/versions/2/dismiss", "path": "/v1/requirements/req%2Fx/versions/2/dismiss", "command": ""},
+      {"id": "confirm:system_design:design-x:3", "method": "POST", "route": "/v1/system-designs/design-x/versions/3/confirm", "path": "/v1/system-designs/design-x/versions/3/confirm", "command": ""},
+      {"id": "dismiss:system_design:design-x:3", "method": "POST", "route": "/v1/system-designs/design-x/versions/3/dismiss", "path": "/v1/system-designs/design-x/versions/3/dismiss", "command": ""},
+      {"id": "answer", "method": "POST", "route": "/v1/work-orders/{order_id}/recover", "path": "/v1/work-orders/261011-aaaaaa-implement-1/recover", "command": "conveyor order recover 261011-aaaaaa-implement-1 --direction \"<answer>\""}
+    ]},
+    {"name": "agent question that offers only document choices", "kind": "agent_question", "gate": "", "current_order": "261011-aaaaaa-implement-1", "choices": [
+      {"id": "confirm:decision:DEC-3", "method": "POST", "route": "/v1/decisions/DEC-3/confirm", "path": "/v1/decisions/DEC-3/confirm", "command": ""},
+      {"id": "dismiss:decision:DEC-3", "method": "POST", "route": "/v1/decisions/DEC-3/dismiss", "path": "/v1/decisions/DEC-3/dismiss", "command": ""},
+      {"id": "confirm:requirement:req/x:2", "method": "POST", "route": "/v1/requirements/req%2Fx/versions/2/confirm", "path": "/v1/requirements/req%2Fx/versions/2/confirm", "command": ""},
+      {"id": "dismiss:requirement:req/x:2", "method": "POST", "route": "/v1/requirements/req%2Fx/versions/2/dismiss", "path": "/v1/requirements/req%2Fx/versions/2/dismiss", "command": ""},
+      {"id": "confirm:system_design:design-x:3", "method": "POST", "route": "/v1/system-designs/design-x/versions/3/confirm", "path": "/v1/system-designs/design-x/versions/3/confirm", "command": ""},
+      {"id": "dismiss:system_design:design-x:3", "method": "POST", "route": "/v1/system-designs/design-x/versions/3/dismiss", "path": "/v1/system-designs/design-x/versions/3/dismiss", "command": ""}
+    ]},
+    {"name": "agent question that offers nothing", "kind": "agent_question", "gate": "", "current_order": "261011-aaaaaa-implement-1", "choices": []},
+    {"name": "agent question that suggests a sentence", "kind": "agent_question", "gate": "", "current_order": "261011-aaaaaa-implement-1", "choices": [
+      {"id": "answer", "method": "POST", "route": "/v1/work-orders/{order_id}/recover", "path": "/v1/work-orders/261011-aaaaaa-implement-1/recover", "direction": "Continue under the newly confirmed authority: req-x v2, DEC-1 by DEC-2.", "command": "conveyor order recover 261011-aaaaaa-implement-1 --direction 'Continue under the newly confirmed authority: req-x v2, DEC-1 by DEC-2.'"}
+    ]},
+    {"name": "agent question that suggests shell characters", "kind": "agent_question", "gate": "", "current_order": "261011-aaaaaa-implement-1", "choices": [
+      {"id": "answer", "method": "POST", "route": "/v1/work-orders/{order_id}/recover", "path": "/v1/work-orders/261011-aaaaaa-implement-1/recover", "direction": "it's \"$HOME\" `id` \\ $(id); id\nnext", "command": "conveyor order recover 261011-aaaaaa-implement-1 --direction 'it'\\''s \"$HOME\" `id` \\ $(id); id\nnext'"}
+    ]},
+    {"name": "agent question that suggests one plain word", "kind": "agent_question", "gate": "", "current_order": "261011-aaaaaa-implement-1", "choices": [
+      {"id": "answer", "method": "POST", "route": "/v1/work-orders/{order_id}/recover", "path": "/v1/work-orders/261011-aaaaaa-implement-1/recover", "direction": "continue", "command": "conveyor order recover 261011-aaaaaa-implement-1 --direction continue"}
+    ]},
+    {"name": "agent question that suggests a leading dash", "kind": "agent_question", "gate": "", "current_order": "261011-aaaaaa-implement-1", "choices": [
+      {"id": "answer", "method": "POST", "route": "/v1/work-orders/{order_id}/recover", "path": "/v1/work-orders/261011-aaaaaa-implement-1/recover", "direction": "--json", "command": "conveyor order recover 261011-aaaaaa-implement-1 --direction --json"}
+    ]},
+    {"name": "agent question that suggests a leading dash and shell characters", "kind": "agent_question", "gate": "", "current_order": "261011-aaaaaa-implement-1", "choices": [
+      {"id": "answer", "method": "POST", "route": "/v1/work-orders/{order_id}/recover", "path": "/v1/work-orders/261011-aaaaaa-implement-1/recover", "direction": "-x; id", "command": "conveyor order recover 261011-aaaaaa-implement-1 --direction '-x; id'"}
+    ]}
+  ],
+  "unusual_paths": [
+    {"name": "escaped slash in a dependency ID", "kind": "dependency_unsatisfiable", "gate": "", "current_order": "261011-aaaaaa-implement-1", "choices": [
+      {"id": "remove_dependency", "method": "DELETE", "route": "/v1/tasks/{id}/dependencies/{dependency_id}", "path": "/v1/tasks/261011-aaaaaa/dependencies/dep%2F1", "command": "conveyor task unlink 261011-aaaaaa dep/1"}
+    ]},
+    {"name": "escaped percent sign is decoded once", "kind": "dependency_unsatisfiable", "gate": "", "current_order": "261011-aaaaaa-implement-1", "choices": [
+      {"id": "remove_dependency", "method": "DELETE", "route": "/v1/tasks/{id}/dependencies/{dependency_id}", "path": "/v1/tasks/261011-aaaaaa/dependencies/dep%252F1", "command": "conveyor task unlink 261011-aaaaaa dep%2F1"}
+    ]},
+    {"name": "escape that does not decode", "kind": "dependency_unsatisfiable", "gate": "", "current_order": "261011-aaaaaa-implement-1", "choices": [
+      {"id": "remove_dependency", "method": "DELETE", "route": "/v1/tasks/{id}/dependencies/{dependency_id}", "path": "/v1/tasks/261011-aaaaaa/dependencies/dep%zz", "command": "conveyor task unlink 261011-aaaaaa dep%zz"}
+    ]},
+    {"name": "absent dependency ID", "kind": "dependency_unsatisfiable", "gate": "", "current_order": "261011-aaaaaa-implement-1", "choices": [
+      {"id": "remove_dependency", "method": "DELETE", "route": "/v1/tasks/{id}/dependencies/{dependency_id}", "path": "/v1/tasks/261011-aaaaaa/dependencies/", "command": ""},
+      {"id": "close", "method": "POST", "route": "/v1/tasks/{id}/close", "path": "/v1/tasks/261011-aaaaaa/close", "command": "conveyor task close 261011-aaaaaa"}
+    ]},
+    {"name": "absent order ID", "kind": "stalled", "gate": "", "current_order": "261011-aaaaaa-implement-1", "choices": [
+      {"id": "recover", "method": "POST", "route": "/v1/work-orders/{order_id}/recover", "path": "/v1/work-orders//recover", "command": ""},
+      {"id": "redispatch", "method": "POST", "route": "/v1/tasks/{id}/redispatch", "path": "/v1/tasks/261011-aaaaaa/redispatch", "command": "conveyor order redispatch 261011-aaaaaa-implement-1"}
+    ]},
+    {"name": "escaped slash in an order ID", "kind": "agent_question", "gate": "", "current_order": "261011-aaaaaa-implement-1", "choices": [
+      {"id": "answer", "method": "POST", "route": "/v1/work-orders/{order_id}/recover", "path": "/v1/work-orders/a%2Fb/recover", "command": "conveyor order recover a/b --direction \"<answer>\""}
+    ]},
+    {"name": "choices without a method", "kind": "stalled", "gate": "", "current_order": "261011-aaaaaa-implement-1", "choices": [
+      {"id": "recover", "method": "", "route": "/v1/work-orders/{order_id}/recover", "path": "/v1/work-orders/261011-aaaaaa-implement-1/recover", "command": "conveyor order recover 261011-aaaaaa-implement-1"},
+      {"id": "close", "method": "", "route": "/v1/tasks/{id}/close", "path": "/v1/tasks/261011-aaaaaa/close", "command": "conveyor task close 261011-aaaaaa"}
+    ]}
+  ]
+}
