@@ -74,17 +74,21 @@ GO_INTEGRATION_FLAGS ?=
 # Two tests of the documentation declaration run each case on the store that
 # their subtest names. make test-go clears the database URLs and covers only
 # the memory store, so one PostgreSQL and one SingleStore shard run the other
-# two. The cases skip without a URL, so a skip fails here. $(1) is the store,
-# $(2) the URL variable, and $(3) the timeout.
-DOCS_DECLARATION_TESTS = ^(TestDocumentationCorrectionRegressions|TestProductionConflictFixDocumentationDiscovery)$$
+# two. The cases skip without a URL, so a skip fails here, and so does a test
+# that has no subtest for the store. $(1) is the store, $(2) the URL variable,
+# and $(3) the timeout.
+DOCS_DECLARATION_TESTS = TestDocumentationCorrectionRegressions TestProductionConflictFixDocumentationDiscovery
 define docs_declaration_tests
 @test -n "$${$(2):-}" || (echo "$(2) is required" >&2; exit 1)
 $(call go_test_compile,./internal/workorder)
 @status=0; \
-	out=$$($(GO_TEST_REQUIRE_TESTS) -v -p=1 ./internal/workorder -run '$(DOCS_DECLARATION_TESTS)/^$(1)$$' -count=1 -timeout=$(3) $(GO_INTEGRATION_FLAGS) 2>&1) || status=$$?; \
+	out=$$($(GO_TEST_REQUIRE_TESTS) -v -p=1 ./internal/workorder -run '^($(call singlestore_pattern_list,$(DOCS_DECLARATION_TESTS)))$$/^$(1)$$' -count=1 -timeout=$(3) $(GO_INTEGRATION_FLAGS) 2>&1) || status=$$?; \
 	printf '%s\n' "$$out"; \
 	case "$$out" in *'--- SKIP'*) echo "a documentation declaration case was skipped on $(1)" >&2; exit 1;; esac; \
-	exit $$status
+	test "$$status" = 0 || exit "$$status"; \
+	for name in $(DOCS_DECLARATION_TESTS); do \
+		case "$$out" in *"--- PASS: $$name/$(1) "*) ;; *) echo "$$name ran no case on $(1)" >&2; exit 1;; esac; \
+	done
 endef
 DEV_COMPOSE := docker compose --env-file $(ENV_FILE) -f compose.dev.yaml
 
