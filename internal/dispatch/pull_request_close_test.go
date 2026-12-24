@@ -268,9 +268,14 @@ func TestStartOverPullRequestCloseForgeEndToEnd(t *testing.T) {
 				}
 			}
 			if scenario == "missing_app" || scenario == "revoked" || scenario == "no_repository" {
-				if p.ForgeErrorCategory != "forge_permission" || !strings.Contains(p.LastError, "workspace settings") || posts != 0 || closes != 0 {
+				if p.ForgeErrorCategory != "forge_permission" || p.LastError != "workspace demo repository org/repo: connect or repair the GitHub App in workspace settings" || posts != 0 || closes != 0 {
 					t.Fatalf("credential failure=%+v", p)
 				}
+				if (scenario == "missing_app") != (mints == 0) {
+					t.Fatalf("%s asked GitHub for %d tokens", scenario, mints)
+				}
+			} else if strings.Contains(p.LastError, "workspace settings") {
+				t.Fatalf("another failure names the settings: %+v", p)
 			}
 			beforePosts, beforeCloses, beforeMints := posts, closes, mints
 			if _, err = d.ReconcileGitHubLifecycles(ctx); err != nil {

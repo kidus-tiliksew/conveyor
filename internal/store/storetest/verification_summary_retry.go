@@ -21,6 +21,7 @@ import (
 
 	"github.com/kidus-tiliksew/conveyor/internal/changes"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/nextaction"
 	"github.com/kidus-tiliksew/conveyor/internal/queue"
 	"github.com/kidus-tiliksew/conveyor/internal/queue/logqueue"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
@@ -60,6 +61,7 @@ func runVerificationSummaryRetry(t *testing.T, fresh func(*testing.T) Fixture) {
 		{"SummaryBlockedReader", runSummaryBlockedReader},
 		{"SummaryAttempt", runSummaryAttempt},
 		{"SummaryHandoff", runSummaryHandoff},
+		{"SummaryAppAccess", runSummaryAppAccess},
 	} {
 		t.Run(c.name, func(t *testing.T) { c.run(t, fresh) })
 	}
@@ -82,12 +84,15 @@ var summaryAppKey = sync.OnceValues(func() (string, error) {
 
 // summaryRemote is the GitHub of one case: the pull request bodies, the head
 // they are at, and every call in order. hook runs inside each call with nothing
-// locked.
+// locked. access is the status of the App's repository list, where zero serves
+// it, and refused counts the lists that it refused.
 type summaryRemote struct {
 	mu      sync.Mutex
 	bodies  map[int]string
 	head    string
 	failing bool
+	access  int
+	refused int
 	calls   []string
 	hook    func(call string)
 }
@@ -134,7 +139,18 @@ func newSummaryRemote(t *testing.T, x Fixture) (*summaryRemote, queue.Registrati
 	}
 	key, err := summaryAppKey()
 	requireOK(t, err)
+	remote := &summaryRemote{bodies: map[int]string{}, head: strings.Repeat("a", 40)}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		remote.mu.Lock()
+		access := remote.access
+		if access != 0 && r.URL.Path == "/installation/repositories" {
+			remote.refused++
+			remote.mu.Unlock()
+			w.WriteHeader(access)
+			fmt.Fprintf(w, `{"message":%q}`, summaryProviderText)
+			return
+		}
+		remote.mu.Unlock()
 		switch r.URL.Path {
 		case "/app/installations/12":
 			fmt.Fprint(w, `{"id":12,"app_id":41,"account":{"login":"fixture"}}`)
@@ -148,7 +164,6 @@ func newSummaryRemote(t *testing.T, x Fixture) (*summaryRemote, queue.Registrati
 		}
 	}))
 	t.Cleanup(server.Close)
-	remote := &summaryRemote{bodies: map[int]string{}, head: strings.Repeat("a", 40)}
 	registration := x.SummaryWorker(x.Backend, x.Config, SummaryForge{
 		Read: func(_ context.Context, _ string, number int) (github.VerificationPullRequest, error) {
 			remote.called("read")
@@ -1114,6 +1129,99 @@ func runSummaryHandoff(t *testing.T, fresh func(*testing.T) Fixture) {
 	if published := c.events(t, store.VerificationDeliveryPublishedEvent); len(published) != 1 {
 		t.Fatalf("%d summaries published, want only the newer one", len(published))
 	}
+}
+
+// A summary that the App has no access for states the workspace and the
+// repository in its row, its page item, its event, its marker and the stopped
+// task's next action. Another failure to get a credential keeps the fixed text
+// of its class in all of them, and a published summary leaves neither.
+func runSummaryAppAccess(t *testing.T, fresh func(*testing.T) Fixture) {
+	c := newSummaryCase(t, fresh(t), 0)
+	named := "workspace " + c.x.Workspace + " GitHub App is missing, revoked, suspended, or lacks access to repository " + summaryRepository + "; connect the GitHub App in workspace settings"
+	const plain = "Workspace GitHub App access is unavailable."
+	reader, owner := bootstrapOwner(t, c.x)
+	metadata := func(label string) map[string]string {
+		t.Helper()
+		page, err := c.x.Backend.(store.VerificationReader).ReadVerificationPage(reader, store.VerificationAccess{TaskID: c.v.access.TaskID, UserID: owner.ID}, store.VerificationPageRequest{Kind: "publications", ContextID: c.v.contextID, Limit: 10})
+		requireOK(t, err)
+		source := c.read(t).SourcePublicationID
+		for _, item := range page.Items {
+			if item.ID == source {
+				var meta map[string]string
+				requireOK(t, json.Unmarshal(item.Metadata, &meta))
+				return meta
+			}
+		}
+		t.Fatalf("%s: the page lacks the summary", label)
+		return nil
+	}
+	action := func() nextaction.NextAction {
+		t.Helper()
+		got, err := store.ReadNextAction(c.v.ctx, c.x.Backend, c.v.access.TaskID, store.NextActionOptions{Now: summaryStart(), Capabilities: map[core.Capability]bool{core.CapabilityRecoverWork: true}})
+		requireOK(t, err)
+		return got
+	}
+	round := func(label string, now time.Time, status int, permission bool, message string) {
+		t.Helper()
+		c.remote.set(func(r *summaryRemote) { r.access, r.refused, r.calls = status, 0, nil })
+		for attempt := 1; attempt <= 5; attempt++ {
+			if err := c.try(now, attempt); err == nil || strings.Contains(err.Error(), summaryProviderText) {
+				t.Fatalf("%s: attempt %d returned %v", label, attempt, err)
+			}
+			state := "retrying"
+			if attempt == 5 {
+				state = "failed"
+			}
+			if d := c.read(t); d.State != state || d.CycleAttempts != attempt || d.ErrorClass != "auth" || d.AppPermission != permission || d.ErrorMessage != message {
+				t.Fatalf("%s: after attempt %d: %+v", label, attempt, d)
+			}
+		}
+		// GitHub refused the App in each attempt, and no attempt went further.
+		if trace := c.remote.trace(); trace != "app app app app app" || c.remote.refused < 5 {
+			t.Fatalf("%s: calls %q, refused %d", label, trace, c.remote.refused)
+		}
+		c.settle(t)
+		if meta := metadata(label); meta["error_class"] != "auth" || meta["error_message"] != message || meta["delivery_state"] != "failed" {
+			t.Fatalf("%s: page item %v", label, meta)
+		}
+		failed := c.events(t, store.VerificationDeliveryFailedEvent)
+		var payload map[string]any
+		requireOK(t, json.Unmarshal(failed[len(failed)-1].Payload, &payload))
+		wantMark, wantWorkspace := any(nil), any(nil)
+		if permission {
+			wantMark, wantWorkspace = true, c.x.Workspace
+		}
+		if payload["error_class"] != "auth" || payload["repository"] != summaryRepository || payload["app_permission"] != wantMark || payload["workspace_id"] != wantWorkspace {
+			t.Fatalf("%s: event %s", label, failed[len(failed)-1].Payload)
+		}
+		// alert also proves that the store's marker equals the fold of the whole
+		// ledger.
+		if got := c.alert(t); got == nil || got.VerificationDelivery == nil || got.Category != "auth" || got.Detail != message {
+			t.Fatalf("%s: marker %s, want %q", label, verificationBytes(got), message)
+		}
+		got := action()
+		if got.Details.VerificationDelivery == nil || got.Details.VerificationDelivery.ErrorClass != "auth" || got.Details.VerificationDelivery.ErrorMessage != message || !strings.Contains(got.Summary, message) ||
+			!slices.ContainsFunc(got.Choices, func(choice nextaction.Choice) bool { return choice.ID == "retry_delivery" && choice.Allowed }) {
+			t.Fatalf("%s: next action %s", label, verificationBytes(got))
+		}
+	}
+	start := summaryStart()
+	round("missing access", start, http.StatusForbidden, true, named)
+	_, err := c.retry(c.person("usr-access"), "access-1")
+	requireOK(t, err)
+	c.requireNoAlert(t, "a retried summary")
+	round("another auth failure", start.Add(time.Hour), http.StatusBadGateway, false, plain)
+	_, err = c.retry(c.person("usr-access"), "access-2")
+	requireOK(t, err)
+	c.remote.set(func(r *summaryRemote) { r.access, r.calls = 0, nil })
+	requireOK(t, c.try(start.Add(2*time.Hour), 1))
+	if d := c.read(t); d.State != "published" || d.ErrorClass != "" || d.AppPermission || d.ErrorMessage != "" || c.remote.trace() != "app read write read" {
+		t.Fatalf("with access: %+v after %q", d, c.remote.trace())
+	}
+	if meta := metadata("with access"); meta["error_message"] != "" || meta["delivery_state"] != "published" {
+		t.Fatalf("with access: page item %v", meta)
+	}
+	c.requireNoAlert(t, "a published summary")
 }
 
 // SummarySeed is one task with delivered-to-be verification summaries, for the
