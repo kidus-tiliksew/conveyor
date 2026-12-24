@@ -64,11 +64,12 @@ const cards: Record<Workspace, ReturnType<typeof card>[]> = {
 }
 
 // A long column in server order: one minute apart, newest first, from 001.
-function column(prefix: string, count: number, workspace: Workspace = 'demo') {
+// minute sets how old the first card is, so two columns can interleave.
+function column(prefix: string, count: number, workspace: Workspace = 'demo', minute = 0) {
   const newest = Date.parse('2026-12-01T09:00:00Z')
   return Array.from({ length: count }, (_, index) => {
     const id = `${prefix}${String(index + 1).padStart(3, '0')}`
-    return card(workspace, id, `Task ${id}`, 'Working', new Date(newest - index * 60_000).toISOString())
+    return card(workspace, id, `Task ${id}`, 'Working', new Date(newest - (minute + index) * 60_000).toISOString())
   })
 }
 
@@ -423,6 +424,11 @@ test('saved and arriving filters keep their IDs and titles', async ({ browser, b
     await test.step(item.name, async () => {
       const { context, page, changes, board } = await openBoard(browser, baseURL, { demo: item.saved })
       await page.goto(`/w/demo${item.address ?? ''}`)
+      // The read of all columns names no offset. The server refuses one, so the
+      // log is checked before the cards.
+      await expect.poll(() => board.server.reads.length).toBeGreaterThan(0)
+      expect(board.server.reads.map((read) => read.offset)).toContain(null)
+      expect(board.server.reads.filter((read) => read.offset !== null)).toEqual([])
       await cardShown(page, 'Newer demo task')
       await expect
         .poll(() => board.lastActivity('demo')?.getAll('serves_requirement'))
@@ -516,6 +522,7 @@ test('saved and arriving filters keep their IDs and titles', async ({ browser, b
       await openCategory(page, 'Requirement').then((list) =>
         list.getByRole('option', { name: 'Alpha intake rules' }).click(),
       )
+      if (!decode) await expect.poll(() => server.cancelled).toEqual(['implement 30 from 30'])
       await expect.poll(() => reads(board).slice(2)).toContain('all 30')
       await page.keyboard.press('Escape')
       await page.keyboard.press('Escape')
@@ -523,7 +530,6 @@ test('saved and arriving filters keep their IDs and titles', async ({ browser, b
       await cardShown(page, 'Task B001')
       await expect(moreIn(page, 'Implement')).toHaveAttribute('aria-disabled', 'true')
       await expect(moreIn(page, 'Implement')).toHaveText('Show more (45 remaining)')
-      if (!decode) await expect.poll(() => server.cancelled).toEqual(['implement 30 from 30'])
       server.rows.demo = { implement: column('A', 75) }
       all.open()
       await cardShown(page, 'Task A001')
@@ -643,9 +649,9 @@ test('workspace switch and ready preserve activity', async ({ browser, baseURL }
       if (decode) await expect.poll(decode.decoded).toBe(1)
       else await expect.poll(() => reads(board)).toEqual(['all 30', 'implement 30 from 30'])
       await page.getByRole('button', { name: 'Switch to Other' }).click()
+      if (!decode) await expect.poll(() => server.cancelled).toEqual(['implement 30 from 30'])
       await expect.poll(() => board.activity('other')).toBe(1)
       await expect(page.locator('a[href*="/tasks/"]')).toHaveCount(0)
-      if (!decode) await expect.poll(() => server.cancelled).toEqual(['implement 30 from 30'])
       expect(await boardEntries(page, 'demo')).toEqual([])
       all.open()
       await cardShown(page, 'Task O001')
@@ -693,6 +699,54 @@ test('Expanded columns follow workspace changes', async ({ browser, baseURL }) =
     row,
     ...rows.slice(index),
   ]
+
+  await test.step('one read refreshes columns at different depths, and a moved card shows once', async () => {
+    const plan = column('P', 75)
+    const implement = column('I', 75)
+    const { page, changes, board, server, open, close } = await openLanes({ spec: plan, implement })
+    await open('Plan', 60)
+    await open('Plan', 75)
+    await open('Implement', 60)
+    await settledAt(page, board, 4)
+
+    // A new task takes the top, one task finishes, and the column shrinks.
+    const created = card('demo', 'P000', 'Task P000', 'Working', '2026-12-01T10:00:00Z')
+    const planNow = [created, ...plan.slice(1, 62)]
+    server.rows.demo = { spec: planNow, implement, done: [plan[0]] }
+    await changes.activity('P000')
+    await expect.poll(() => reads(board)[4]).toBe('all 90')
+    await cardShown(page, 'Task P000')
+    expect(await laneIds(page, 'Plan')).toEqual(ids(planNow))
+    expect(await laneIds(page, 'Implement')).toEqual(ids(implement.slice(0, 60)))
+    expect(await laneIds(page, 'Completed')).toEqual(['P001'])
+    await expect(moreIn(page, 'Plan')).toHaveCount(0)
+    await settledAt(page, board, 5)
+
+    // A task moves to the other opened column, at its place in the order.
+    const moved = plan[9]
+    const planLeft = planNow.filter((row) => row !== moved)
+    const implementNow = place(implement, 10, moved)
+    server.rows.demo = { spec: planLeft, implement: implementNow, done: [plan[0]] }
+    await changes.activity(moved.task.id)
+    await expect(laneOf(page, 'Plan').locator('[data-lane-total]')).toHaveText('61')
+    expect(await laneIds(page, 'Plan')).toEqual(ids(planLeft))
+    expect(await laneIds(page, 'Implement')).toEqual(ids(implementNow.slice(0, 60)))
+    await expect(page.locator(`a[href$="/${moved.task.id}"]`)).toHaveCount(1)
+    await expect(moreIn(page, 'Implement')).toHaveText('Show more (16 remaining)')
+    await settledAt(page, board, 6)
+    expect(reads(board)[5]).toBe('all 90')
+
+    // An empty column says so, and no longer needs its old depth.
+    server.rows.demo = { implement: implementNow }
+    await changes.activity('P000')
+    await expect(laneOf(page, 'Plan').getByText('No tasks')).toBeVisible()
+    await expect(page.locator('[data-lane-total]')).toHaveText(['0', '0', '76', '0', '0', '0', '0'])
+    await settledAt(page, board, 7)
+    await changes.activity('P000')
+    await settledAt(page, board, 8)
+    expect(reads(board)[7]).toBe('all 60')
+    await close()
+  })
 
   await test.step('the tag goes out only for the same read, and only when the last answer had one', async () => {
     const { page, changes, board, server, open, close } = await openLanes({ spec: column('P', 45) }, '"one"')
@@ -824,57 +878,18 @@ test('Expanded columns follow workspace changes', async ({ browser, baseURL }) =
     await close()
   })
 
-  await test.step('one read refreshes columns at different depths, and a moved card shows once', async () => {
-    const plan = column('P', 75)
-    const implement = column('I', 75)
-    const { page, changes, board, server, open, close } = await openLanes({ spec: plan, implement })
-    await open('Plan', 60)
-    await open('Plan', 75)
-    await open('Implement', 60)
-    await settledAt(page, board, 4)
-
-    const moved = plan[9]
-    const planLeft = plan.filter((row) => row !== moved)
-    const implementNow = place(implement, 9, moved)
-    server.rows.demo = { spec: planLeft, implement: implementNow }
-    await changes.activity(moved.task.id)
-    await expect(laneOf(page, 'Plan').locator('[data-lane-total]')).toHaveText('74')
-    await settledAt(page, board, 5)
-    expect(reads(board)[4]).toBe('all 90')
-    expect(await laneIds(page, 'Plan')).toEqual(ids(planLeft))
-    expect(await laneIds(page, 'Implement')).toEqual(ids(implementNow.slice(0, 60)))
-    await expect(moreIn(page, 'Implement')).toHaveText('Show more (16 remaining)')
-    await expect(page.locator(`a[href$="/${moved.task.id}"]`)).toHaveCount(1)
-
-    // A new task takes the top, one task finishes, and the column shrinks.
-    const created = card('demo', 'P000', 'Task P000', 'Working', '2026-12-01T10:00:00Z')
-    server.rows.demo = { spec: [created, ...planLeft.slice(1, 40)], implement: implementNow, done: [planLeft[0]] }
-    await changes.activity('P000')
-    await expect(laneOf(page, 'Completed').locator('[data-lane-total]')).toHaveText('1')
-    await settledAt(page, board, 6)
-    expect(await laneIds(page, 'Plan')).toEqual(['P000', ...ids(planLeft.slice(1, 40))])
-    expect(await laneIds(page, 'Completed')).toEqual(['P001'])
-    await expect(moreIn(page, 'Plan')).toHaveCount(0)
-
-    // The smaller column no longer needs its old depth, and an empty one says so.
-    server.rows.demo = { implement: implementNow }
-    await changes.activity('P000')
-    await expect(laneOf(page, 'Plan').getByText('No tasks')).toBeVisible()
-    await settledAt(page, board, 7)
-    expect(reads(board)[6]).toBe('all 60')
-    await expect(page.locator('[data-lane-total]')).toHaveText(['0', '0', '76', '0', '0', '0', '0'])
-    await close()
-  })
-
   await test.step('a column past the largest page reads its rest, and crossed reads repair once', async () => {
     const plan = column('P', 215)
-    const implement = column('I', 5)
+    // As old as the cards at the end of the opened part of Plan.
+    const implement = column('I', 5, 'demo', 202)
     const { page, changes, board, server, open, close } = await openLanes({ spec: plan, implement }, '"deep"')
     for (const shown of [60, 90, 120, 150, 180, 210]) await open('Plan', shown)
+    plan[0].task.title = 'Renamed task'
     await changes.activity('P001')
+    await cardShown(page, 'Renamed task')
+    expect(await laneIds(page, 'Plan')).toEqual(ids(plan.slice(0, 210)))
     await settledAt(page, board, 9)
     expect(reads(board).slice(7)).toEqual(['all 200', 'spec 10 from 200'])
-    expect(await laneIds(page, 'Plan')).toEqual(ids(plan.slice(0, 210)))
 
     // A task moves into the rest of the column between the two reads. Both
     // answers hold it, and the Board shows it once while the repair waits.

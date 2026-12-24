@@ -1287,6 +1287,11 @@ test('Columns load more and recover independently', async ({ browser, baseURL })
       next.hold.open()
       await expect(lane.getByRole('status')).toHaveText('Plan: 30 more tasks. 60 of 75 tasks shown.')
       expect(await laneIds(lane)).toEqual(idsFrom('P', 1, 60))
+      // The failed page and its retry: the double press sent no extra request.
+      expect(pages()).toEqual([
+        ['spec', '30'],
+        ['spec', '30'],
+      ])
       await expect(lane.locator('a[href$="/P31"]')).toBeFocused()
       await expect(waiting).toHaveAccessibleName(partly(60))
       await expect(more).toHaveText('Show more (15 remaining)')
