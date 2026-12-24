@@ -750,7 +750,17 @@ type RateLimitStatus struct {
 // nil when it declared none; only the submission path writes it
 // (feature-review-seat-minimum RS-2, RS-4).
 type WorkOrder struct {
-	VerificationContextID string         `json:"verification_context_id,omitempty"`
+	VerificationContextID string `json:"verification_context_id,omitempty"`
+	// PolishFailureReviewEnabled is set on a verify order when it is created for
+	// an active polish pass. Only such an order sends a failure to a review
+	// round, so an order that was open at an upgrade keeps its old route.
+	PolishFailureReviewEnabled bool `json:"polish_failure_review_enabled,omitempty"`
+	// FailedPolishContextID names the sealed verification that a polished
+	// commit failed. The verify order that sealed it and every seat of the
+	// round it opened carry it, with the delivered text of the failure in
+	// FailedPolishFeedback. No caller can set either value.
+	FailedPolishContextID string         `json:"failed_polish_context_id,omitempty"`
+	FailedPolishFeedback  string         `json:"failed_polish_feedback,omitempty"`
 	ID                    string         `json:"id"`
 	TaskID                string         `json:"task_id"`
 	JobID                 string         `json:"job_id"`

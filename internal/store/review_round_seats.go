@@ -790,6 +790,12 @@ func PlanReviewSeatAddition(in ReviewSeatAdditionInputs) (ReviewSeatAdditionPlan
 	plan.Result = plan.Ledger.Result()
 	plan.Payload = map[string]any{"request_id": request.RequestID, "workspace_id": in.Workspace, "task_id": task.ID, "review_round": round,
 		"prior_seat_count": prior, "seat_count": seatCount, "reason": request.Reason, "actor": in.ActorID, "work_order_ids": ids}
+	// The added seat judges the failure that the round's other seats judge.
+	if binding, failed := FailedPolishRound(members, task.ID, round, template.ID); failed {
+		for i := range plan.Orders {
+			binding.Apply(&plan.Orders[i])
+		}
+	}
 	return plan, nil
 }
 

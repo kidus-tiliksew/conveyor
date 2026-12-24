@@ -293,7 +293,16 @@ func PlanTaskPolicyChange(task core.Task, orders []core.WorkOrder, r SetupChange
 	now := time.Now().UTC()
 	count := 1
 	timeout := r.Setup.StageTimeouts.Verify
+	var failure ReviewRoundBinding
 	if target == core.StageReview {
+		// A polished commit that failed its newest completed verification keeps
+		// that failure when the verify stage goes off, so approvals of the new
+		// seats do not bind either.
+		atReview := task
+		atReview.NextStage = core.StageReview
+		if failed, ok := core.FailedPolishVerifyOrder(atReview, orders); ok {
+			failure = FailedPolishBinding(failed)
+		}
 		minimum := ReviewSeatMinimum(r.Setup, r.WorkspaceReviewSeats)
 		in := ReviewRoundSeatInputsFor(minimum, reviewRound, orders, seats.Events, seats.Records, seats.PlannedSeatCount)
 		ApplyRiskSeatInputs(&in, task, seats.RiskRatings)
@@ -318,6 +327,9 @@ func PlanTaskPolicyChange(task core.Task, orders []core.WorkOrder, r SetupChange
 			if task.ApprovalStale {
 				order.ReviewKind = "refresh"
 			}
+			failure.Apply(&order)
+		} else {
+			FreezePolishFailureReview(task, &order)
 		}
 		r.NewJobs = append(r.NewJobs, job)
 		r.NewWorkOrders = append(r.NewWorkOrders, order)

@@ -754,6 +754,31 @@ func (s *Store) ReadVerificationReviews(ctx context.Context, refs []store.Verifi
 		if err != nil {
 			return err
 		}
+		// The same order failedPolishOrdersTx reads for one task, for each
+		// requested task whose cleared polish pass names a commit.
+		rows, err = tx.Query(ctx, "SELECT DISTINCT ON (task_id) "+activityWorkOrderColumns+` FROM work_orders
+			JOIN (SELECT workspace_id AS polish_ws, id AS polish_task, polish_head_sha AS polish_head FROM tasks
+				WHERE workspace_id=$1 AND id=ANY($2::text[]) AND polish_fallback_delta AND polish_head_sha<>'') polished
+				ON polished.polish_ws=work_orders.workspace_id AND polished.polish_task=work_orders.task_id
+			WHERE (stage='verify' AND state='completed' AND head_sha=polished.polish_head) OR (stage='implement' AND state IN ('submitted','completed'))
+			ORDER BY task_id, created_at DESC, id DESC`, ws, taskIDs)
+		if err != nil {
+			return err
+		}
+		verifyOrders := map[string][]core.WorkOrder{}
+		for rows.Next() {
+			order, err := scanWorkOrder(rows)
+			if err != nil {
+				rows.Close()
+				return err
+			}
+			verifyOrders[order.TaskID] = []core.WorkOrder{order}
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return err
+		}
 		for _, ref := range refs {
 			order, ok := orders[ref.OrderID]
 			if !ok {
@@ -762,7 +787,7 @@ func (s *Store) ReadVerificationReviews(ctx context.Context, refs []store.Verifi
 			if order.TaskID != ref.TaskID {
 				return store.ErrVerificationAccess
 			}
-			out[ref.OrderID] = store.VerificationReviewState{Rows: verificationRows(byTask[ref.TaskID]), Order: order}
+			out[ref.OrderID] = store.VerificationReviewState{Rows: verificationRows(byTask[ref.TaskID]), Order: order, VerifyOrders: verifyOrders[ref.TaskID]}
 		}
 		return nil
 	})

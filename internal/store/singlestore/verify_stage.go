@@ -4,21 +4,91 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
 
+// verifyReviewReadyTx reports whether the submitted commit passed
+// verification. It guards an approval or a merge, so a polish pass that failed
+// verification answers no, also when the commit passed an earlier one.
 func verifyReviewReadyTx(ctx context.Context, tx *sql.Tx, task core.Task) (bool, error) {
+	failed, err := failedPolishReviewTx(ctx, tx, task)
+	if err != nil || failed {
+		return false, err
+	}
 	if !task.SetupContract.VerifyStage {
 		return true, nil
 	}
 	var ready bool
-	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM work_orders WHERE workspace_id=? AND task_id=? AND stage='verify' AND state='completed' AND head_sha=? AND head_sha<>'' AND verification_context_id<>'')`, documentWorkspace(ctx), task.ID, core.VerifyStageHead(task)).Scan(&ready)
+	err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM work_orders WHERE workspace_id=? AND task_id=? AND stage='verify' AND state='completed' AND head_sha=? AND head_sha<>'' AND verification_context_id<>'')`, documentWorkspace(ctx), task.ID, core.VerifyStageHead(task)).Scan(&ready)
 	return ready, err
 }
+
+// failedPolishReviewTx reports whether the task stands at the review of a
+// polished commit that failed verification. It admits a review only.
+func failedPolishReviewTx(ctx context.Context, tx *sql.Tx, task core.Task) (bool, error) {
+	deciding, err := failedPolishOrdersTx(ctx, tx, task)
+	if err != nil {
+		return false, err
+	}
+	_, failed := core.FailedPolishVerifyOrder(task, deciding)
+	return failed, nil
+}
+
+// failedPolishOrdersTx reads the one order that decides
+// core.FailedPolishVerifyOrder: the newest of the commit's completed verify
+// orders and the task's submissions. A task with no cleared polish pass needs
+// no read.
+func failedPolishOrdersTx(ctx context.Context, tx *sql.Tx, task core.Task) ([]core.WorkOrder, error) {
+	if !task.PolishFallbackDelta || task.PolishHeadSHA == "" {
+		return nil, nil
+	}
+	return scannedOrdersTx(ctx, tx, `SELECT `+activityWorkOrderColumns+` FROM work_orders WHERE workspace_id=? AND task_id=? AND ((stage='verify' AND state='completed' AND head_sha=?) OR (stage='implement' AND state IN ('submitted','completed'))) ORDER BY created_at DESC, id DESC LIMIT 1`, documentWorkspace(ctx), task.ID, task.PolishHeadSHA)
+}
+
+// failedPolishRoundTx reads the failure that the seats of the decision's round
+// recorded, as store.FailedPolishRound selects it.
+func failedPolishRoundTx(ctx context.Context, tx *sql.Tx, decision core.ReviewDecision) (store.ReviewRoundBinding, bool, error) {
+	seats, err := scannedOrdersTx(ctx, tx, `SELECT `+activityWorkOrderColumns+` FROM work_orders WHERE workspace_id=? AND task_id=? AND stage='review' AND review_round=? AND failed_polish_context_id<>'' ORDER BY review_seat, id`, documentWorkspace(ctx), decision.TaskID, decision.ReviewRound)
+	if err != nil {
+		return store.ReviewRoundBinding{}, false, err
+	}
+	binding, failed := store.FailedPolishRound(seats, decision.TaskID, decision.ReviewRound, decision.ReviewWorkOrderID)
+	return binding, failed, nil
+}
+
+// scannedOrdersTx returns every order of a query over the activity columns, or
+// the first query, scan or iteration error and no order.
+func scannedOrdersTx(ctx context.Context, tx *sql.Tx, query string, args ...any) ([]core.WorkOrder, error) {
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var orders []core.WorkOrder
+	for rows.Next() {
+		order, scanErr := scanWorkOrder(rows)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		orders = append(orders, order)
+	}
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return orders, nil
+}
+
 func requireVerifyReviewTx(ctx context.Context, tx *sql.Tx, task core.Task) error {
 	ready, err := verifyReviewReadyTx(ctx, tx, task)
 	if err != nil {
 		return err
+	}
+	if !ready {
+		if ready, err = failedPolishReviewTx(ctx, tx, task); err != nil {
+			return err
+		}
 	}
 	if !ready {
 		return fmt.Errorf("review requires completed verification for the submitted head")

@@ -376,7 +376,10 @@ func insertReviewSeatAdditionOrderTx(ctx context.Context, tx pgx.Tx, workspaceID
 		harnessSnapshotJSON(order.RequiredHarnessConfig), order.ExecutionTimeoutText,
 		order.ReasonCode, order.ReviewKind, order.ReviewScope, order.BaselineSHA, order.HeadSHA,
 		order.QueueEnteredAt, order.QueueDeadline, order.CreatedAt, servedRequirementSnapshotJSON(order.ServedRequirementSnapshot), digest, order.VerificationContextID)
-	return err
+	if err != nil {
+		return err
+	}
+	return writeFailedPolishTx(ctx, tx, workspaceID, order)
 }
 
 // applyReviewSeatAdditionTx writes one planned addition in the caller's

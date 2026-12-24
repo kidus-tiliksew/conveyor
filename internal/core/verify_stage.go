@@ -1,6 +1,9 @@
 package core
 
-import "fmt"
+import (
+	"fmt"
+	"time"
+)
 
 // VerifyStageHead binds verification to the submitted revision, including refresh
 // submissions (DEC-43; component-verification-service).
@@ -27,6 +30,61 @@ func VerifyReviewReady(task Task, orders []WorkOrder) bool {
 		}
 	}
 	return false
+}
+
+// FailedPolishVerifyOrder returns the verify order whose failure the task's
+// polish review round judges. The task must stand at review, or be parked with
+// a return to review, for the commit that its cleared polish pass submitted.
+// The newest completed verify order of that commit decides alone: a later
+// verification of the commit ends the failure, and an earlier success never
+// stands in for it. A later submission ends it too, also when it returns to
+// the same commit. The result admits a review and never an approval, so it
+// stays apart from VerifyReviewReady. It does not read the verify stage
+// setting, because the failure stands after an operator turns the stage off.
+func FailedPolishVerifyOrder(task Task, orders []WorkOrder) (WorkOrder, bool) {
+	atReview := task.NextStage == StageReview || (task.NextStage == "" && task.RecoveryStage == StageReview)
+	head := task.PolishHeadSHA
+	if !atReview || !task.PolishFallbackDelta || task.PolishFastCloseActive || head == "" || head != VerifyStageHead(task) {
+		return WorkOrder{}, false
+	}
+	var newest *WorkOrder
+	for i := range orders {
+		order := &orders[i]
+		verified := order.Stage == StageVerify && order.State == WorkOrderCompleted && order.HeadSHA == head
+		submitted := order.Stage == StageImplement && (order.State == WorkOrderSubmitted || order.State == WorkOrderCompleted)
+		if order.TaskID != task.ID || (!verified && !submitted) {
+			continue
+		}
+		if newest == nil || verifyOrderCreatedAfter(*order, *newest) {
+			newest = order
+		}
+	}
+	if newest == nil || newest.Stage != StageVerify || !newest.PolishFailureReviewEnabled || newest.FailedPolishContextID == "" || newest.VerificationContextID != "" {
+		return WorkOrder{}, false
+	}
+	return *newest, true
+}
+
+// verifyOrderCreatedAfter orders two orders as the SQL stores do, by
+// creation time at the microsecond they store and then by ID.
+func verifyOrderCreatedAfter(a, b WorkOrder) bool {
+	left, right := a.CreatedAt.Truncate(time.Microsecond), b.CreatedAt.Truncate(time.Microsecond)
+	if left.Equal(right) {
+		return a.ID > b.ID
+	}
+	return left.After(right)
+}
+
+// ReviewRoundReady reports whether a review round can open for the submitted
+// commit: its verification passed, or its polish pass failed verification and
+// the round judges that failure. An approval or a merge asks VerifyReviewReady
+// instead.
+func ReviewRoundReady(task Task, orders []WorkOrder) bool {
+	if VerifyReviewReady(task, orders) {
+		return true
+	}
+	_, failed := FailedPolishVerifyOrder(task, orders)
+	return failed
 }
 
 func ValidateVerifyDispatch(task Task, order WorkOrder) error {

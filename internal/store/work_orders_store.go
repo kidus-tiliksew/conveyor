@@ -22,7 +22,8 @@ import (
 // duplicating execution authority. The event names the work order, the
 // content-addressed governance digest, and, when the order holds a pin, each
 // pinned document and decision by identity; persisted snapshots supply the
-// bodies (req-design-delivery REQ-1; DEC-103).
+// bodies (req-design-delivery REQ-1; DEC-103). The text of a failed polish
+// verification stays on the order, so its events name the context only.
 func WorkOrderEventPayload(order core.WorkOrder) json.RawMessage {
 	digest := order.GovernanceSnapshotDigest
 	if digest == "" {
@@ -35,6 +36,7 @@ func WorkOrderEventPayload(order core.WorkOrder) json.RawMessage {
 	}
 	order.GovernanceSnapshot = nil
 	order.ServedRequirementSnapshot = nil
+	order.FailedPolishFeedback = ""
 	order.GovernanceSnapshotDigest = digest
 	payload := core.JSONPayload(order)
 	if references == nil {
@@ -763,7 +765,7 @@ func (m *memory) AcceptReviewDecisionCommand(ctx context.Context, lease taskops.
 	if !ok {
 		return fmt.Errorf("task %s: %w", decision.TaskID, ErrNotFound)
 	}
-	if !m.verifyReviewReadyLocked(task) {
+	if !m.reviewRoundReadyLocked(task) {
 		return fmt.Errorf("review requires completed verification for the submitted head")
 	}
 	lookup := ExecutionDocumentLookup(func(ctx context.Context, id string, version int) (core.SpecVersion, bool, error) {
@@ -885,8 +887,15 @@ func (m *memory) AcceptReviewDecisionCommand(ctx context.Context, lease taskops.
 	if len(decision.Findings) > 0 {
 		m.recordTaskFindingsLocked(decision, time.Now().UTC())
 	}
+	failedPolish, judgesFailure := FailedPolishRound(m.taskOrdersLocked(task.ID), task.ID, decision.ReviewRound, decision.ReviewWorkOrderID)
 	if decision.ReviewRound > 0 && decision.ReviewSeat > 0 {
-		switch decision.Verdict {
+		covering := decision.Verdict
+		if judgesFailure {
+			// An approval of a commit that failed verification covers no later
+			// round, and it ends what the seat covered before.
+			covering = "changes_requested"
+		}
+		switch covering {
 		case "approve":
 			approvedHead := decision.ReviewedCommitSHA
 			if approvedHead == "" {
@@ -954,6 +963,10 @@ func (m *memory) AcceptReviewDecisionCommand(ctx context.Context, lease taskops.
 		}
 		sort.Ints(aggregate.CancelledSeats)
 	}
+	if judgesFailure {
+		resolved := FailedPolishResolution(failedPolish.FailedPolishFeedback, RoundVerdict{aggregate.Verdict, aggregate.ReasonCode, aggregate.Summary, aggregate.Feedback, aggregate.ApprovedHeadSHA})
+		aggregate.Verdict, aggregate.ReasonCode, aggregate.Summary, aggregate.Feedback, aggregate.ApprovedHeadSHA = resolved.Verdict, resolved.ReasonCode, resolved.Summary, resolved.Feedback, resolved.ApprovedHeadSHA
+	}
 	m.appendEventLocked(ctx, core.Event{TaskID: task.ID, JobID: decision.JobID, Kind: "review.round_completed", Payload: core.JSONPayload(aggregate)})
 
 	command, next, recovery := core.TaskGateMerge, core.Stage(""), core.StageImplement
@@ -976,7 +989,7 @@ func (m *memory) AcceptReviewDecisionCommand(ctx context.Context, lease taskops.
 			ReasonCode: aggregate.ReasonCode, Feedback: aggregate.Feedback, Source: "mcp-review-panel",
 			Count: count, Window: window, MaxBounces: decision.MaxBounces, ReviewRound: decision.ReviewRound,
 			Reviews: aggregate.Reviews, ReviewPolicy: FrozenReviewPolicySummaryFor(task.SetupContract),
-			Requeue: core.TaskStageAdvance, EnforceLimit: true,
+			Requeue: core.TaskStageAdvance, EnforceLimit: true, VerificationFeedback: failedPolish.FailedPolishFeedback,
 		})
 		if task.State == core.TaskAwaiting && plan.Command == core.TaskStageBounceLimit {
 			return nil
@@ -1293,6 +1306,7 @@ func (m *memory) CreateWorkOrderCommand(ctx context.Context, lease taskops.TaskL
 		order.Claimable = false
 	}
 	order.OperatorDirection = m.firstOrderDirectionLocked(order.TaskID, order.OperatorDirection)
+	FreezePolishFailureReview(task, &order)
 	m.persistGovernanceSnapshotLocked(&order)
 
 	m.workOrders[order.ID] = order
@@ -1317,15 +1331,12 @@ func (m *memory) CreateReviewRoundCommand(ctx context.Context, lease taskops.Tas
 	if selected, present := WorkspaceFromContext(ctx); present && selected != "" && task.Workspace != selected {
 		return fmt.Errorf("task %s belongs to workspace %s, not %s", taskID, task.Workspace, selected)
 	}
-	var verifyOrders []core.WorkOrder
-	for _, order := range m.workOrders {
-		verifyOrders = append(verifyOrders, order)
-	}
-	if !core.VerifyReviewReady(task, verifyOrders) {
+	verifyOrders := m.taskOrdersLocked(taskID)
+	if !core.ReviewRoundReady(task, verifyOrders) {
 		return fmt.Errorf("review requires completed verification for the submitted head")
 	}
 	// Every seat names the sealed context it reviews (component-verification-service).
-	contextID := ReviewVerificationContextID(task, verifyOrders)
+	binding := ReviewRoundBindingFor(task, verifyOrders)
 	if len(jobs) == 0 || len(jobs) != len(orders) {
 		return fmt.Errorf("review round requires one job per work order")
 	}
@@ -1391,7 +1402,7 @@ func (m *memory) CreateReviewRoundCommand(ctx context.Context, lease taskops.Tas
 		}
 		order.State, order.Claimable, order.UpdatedAt = created, true, now
 		order.DeclaredReviewSeats = nil
-		order.VerificationContextID = contextID
+		binding.Apply(&order)
 		m.workOrders[order.ID] = order
 		m.appendEventLocked(ctx, core.Event{TaskID: taskID, JobID: job.ID, Kind: "work_order.created", Payload: WorkOrderEventPayload(order)})
 	}
@@ -1466,6 +1477,7 @@ func (m *memory) CreateStageWorkOrderCommand(ctx context.Context, lease taskops.
 		order.QueueBlockedAt, order.Claimable = order.QueueEnteredAt, false
 	}
 	order.OperatorDirection = m.firstOrderDirectionLocked(order.TaskID, order.OperatorDirection)
+	FreezePolishFailureReview(task, &order)
 	m.workOrders[order.ID] = order
 	m.appendEventLocked(ctx, core.Event{TaskID: job.TaskID, JobID: job.ID, Kind: "work_order.created", Payload: WorkOrderEventPayload(order)})
 	m.retireWorkOrderSiblingsLocked(ctx, order, "superseded by stage re-entry", now, true)
@@ -1582,11 +1594,7 @@ func (m *memory) RetryReviewRoundCommand(ctx context.Context, lease taskops.Task
 		return ReviewRoundRetryResult{}, err
 	}
 	// The retried round reviews the same sealed context (component-verification-service).
-	var allOrders []core.WorkOrder
-	for _, order := range m.workOrders {
-		allOrders = append(allOrders, order)
-	}
-	contextID := ReviewVerificationContextID(task, allOrders)
+	binding := ReviewRoundBindingFor(task, m.taskOrdersLocked(request.TaskID))
 	created := make([]core.WorkOrder, 0, len(orders))
 	for i, job := range jobs {
 		m.jobs[request.TaskID] = append(m.jobs[request.TaskID], job)
@@ -1603,7 +1611,7 @@ func (m *memory) RetryReviewRoundCommand(ctx context.Context, lease taskops.Task
 		}
 		order.State, order.Claimable, order.UpdatedAt = createdState, true, now
 		order.DeclaredReviewSeats = nil
-		order.VerificationContextID = contextID
+		binding.Apply(&order)
 		m.workOrders[order.ID] = order
 		created = append(created, order)
 		m.appendEventLocked(ctx, core.Event{TaskID: request.TaskID, JobID: job.ID, Kind: "work_order.created", Payload: WorkOrderEventPayload(order), At: now})

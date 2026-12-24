@@ -362,6 +362,11 @@ func (s *Store) migrateFiles(ctx context.Context, files []migration) error {
 				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)
 			}
 		}
+		if file.version == failedPolishReviewMigrationVersion {
+			if err := s.addNullableColumns(ctx, failedPolishReviewColumns...); err != nil {
+				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)
+			}
+		}
 		if file.version == forumMigrationVersion {
 			// After every 0064 statement and before the ledger row, so a stop
 			// in between replays both the DDL and this seed step.
@@ -636,6 +641,18 @@ var advisoryPolishColumns = []nullableColumn{
 const reviewSeatCoverageMigrationVersion = 71
 
 var reviewRoundSeatsCarriedColumn = nullableColumn{"review_round_seats", "carried_seats", "JSON"}
+
+// failedPolishReviewMigrationVersion adds the columns that tie a review round to
+// the polish pass that failed verification.
+const failedPolishReviewMigrationVersion = 74
+
+// failedPolishReviewColumns stay NULL on every order stored before them. A read
+// returns NULL as false or empty, so such an order keeps its old route.
+var failedPolishReviewColumns = []nullableColumn{
+	{"work_orders", "polish_failure_review_enabled", "TINYINT(1) NULL"},
+	{"work_orders", "failed_polish_context_id", "VARCHAR(256) NULL"},
+	{"work_orders", "failed_polish_feedback", "LONGTEXT NULL"},
+}
 
 // addNullableColumns adds each missing column behind an information_schema
 // check, because SingleStore DDL commits implicitly and has no ADD COLUMN IF

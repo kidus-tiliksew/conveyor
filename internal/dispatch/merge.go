@@ -1811,6 +1811,13 @@ func (d *Dispatcher) observeConfirmedMerge(ctx context.Context, task core.Task, 
 }
 
 func (d *Dispatcher) hasRecoverableApprovedReview(ctx context.Context, task core.Task) (bool, error) {
+	if task.PolishFastCloseActive || task.PolishFallbackDelta {
+		// The latest completed round approved the commit before the polish
+		// pass, and the reviewed head is already the polished commit. That
+		// approval must not merge a commit that still waits for verification or
+		// for the round that follows a failed one.
+		return false, nil
+	}
 	if task.ApprovedHeadSHA == "" && task.ReviewedHeadSHA == "" {
 		return false, nil
 	}

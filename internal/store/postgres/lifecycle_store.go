@@ -221,10 +221,16 @@ func (s *Store) applyTaskCommandTx(ctx context.Context, tx pgx.Tx, q *db.Queries
 			if state == core.TaskApproved || state == core.TaskMerged {
 				return fmt.Errorf("verification is required before approval or merge")
 			}
-			if command.NextStage == core.StageReview {
+			// A polished commit that failed verification stays at review for
+			// the round that judges the failure.
+			admitted, admitErr := failedPolishReviewTx(ctx, tx, taskFromDB(before))
+			if admitErr != nil {
+				return admitErr
+			}
+			if command.NextStage == core.StageReview && !admitted {
 				command.NextStage = core.StageVerify
 			}
-			if command.RecoveryStage == core.StageReview {
+			if command.RecoveryStage == core.StageReview && !admitted {
 				command.RecoveryStage = core.StageVerify
 			}
 		}

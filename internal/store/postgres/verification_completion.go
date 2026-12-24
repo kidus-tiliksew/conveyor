@@ -50,6 +50,9 @@ func (s *Store) completeVerificationTx(ctx context.Context, tx pgx.Tx, q *db.Que
 	if err != nil {
 		return err
 	}
+	if err = writeFailedPolishTx(ctx, tx, workspace(ctx), o); err != nil {
+		return err
+	}
 	if o.State == core.WorkOrderQueued {
 		// A checkpoint release re-enters the queue without execution pins
 		// (req-worker AC-2.2).

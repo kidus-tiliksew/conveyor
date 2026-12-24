@@ -778,10 +778,13 @@ func (m *memory) applyTaskCommandLocked(ctx context.Context, id string, command 
 		if state == core.TaskApproved || state == core.TaskMerged {
 			return core.Task{}, fmt.Errorf("verification is required before approval or merge")
 		}
-		if command.NextStage == core.StageReview {
+		// A polished commit that failed verification stays at review for the
+		// round that judges the failure.
+		admitted := m.reviewRoundReadyLocked(task)
+		if command.NextStage == core.StageReview && !admitted {
 			command.NextStage = core.StageVerify
 		}
-		if command.RecoveryStage == core.StageReview {
+		if command.RecoveryStage == core.StageReview && !admitted {
 			command.RecoveryStage = core.StageVerify
 		}
 	}

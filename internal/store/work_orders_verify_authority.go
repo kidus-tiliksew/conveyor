@@ -19,7 +19,7 @@ import (
 // component-verification-service; req-verification-kits AC-2.1). Review
 // seats never re-pin: their verdict binds to the sealed context's pins.
 func VerifyClaimRepinsAuthority(order core.WorkOrder, rows []VerificationRow) bool {
-	if order.Stage != core.StageVerify || order.VerificationContextID != "" || (order.Checkpoint != nil && order.Checkpoint.Verification != nil) {
+	if order.Stage != core.StageVerify || order.VerificationContextID != "" || order.FailedPolishContextID != "" || (order.Checkpoint != nil && order.Checkpoint.Verification != nil) {
 		return false
 	}
 	contexts := map[string]bool{}
@@ -114,7 +114,9 @@ func VerifiedReviewSeatSourceMissing(seat core.WorkOrder) error {
 // among the task's context rows and checks it the way sealed review
 // acceptance does: the row is the task's own and sealed, and its body is the
 // same context with a successful result whose binding matches the body
-// (ValidateSealedVerificationReview). A missing, foreign, unsealed, or
+// (ValidateSealedVerificationReview). A seat of a failed polish pass names the
+// failed result instead, and that must still be the task's newest context.
+// VerifiedReviewSeatPins then checks the order that sealed it. A missing, foreign, unsealed, or
 // inconsistent context is refused. The caller then reads the verify order the
 // context names.
 func VerifiedReviewSeatContext(task core.Task, seat core.WorkOrder, rows []VerificationRow) (VerificationContext, error) {
@@ -132,8 +134,19 @@ func VerifiedReviewSeatContext(task core.Task, seat core.WorkOrder, rows []Verif
 	if vc.ID != row.ID || vc.TaskID != task.ID || (vc.WorkspaceID != "" && vc.WorkspaceID != task.Workspace) || vc.WorkOrderID == "" {
 		return VerificationContext{}, reviewSeatPinRefusal(seat, "the verification context record names another task or no verify order")
 	}
-	if vc.SealedAt == nil || vc.Result == nil || vc.Result.Submission.Outcome != "succeeded" || vc.Result.Binding.ContextID != vc.ID || vc.Result.Binding.ReviewScope != vc.ReviewScope || vc.Result.Binding.BaselineSHA != vc.BaselineSHA || !verificationEqual(vc.Result.Binding.Revisions, vc.Revisions) || !verificationEqual(vc.Result.Binding.GoverningPins, vc.GoverningPins) {
+	failed := seat.FailedPolishContextID != ""
+	if vc.SealedAt == nil || vc.Result == nil || (vc.Result.Submission.Outcome == "feedback") != failed || (!failed && vc.Result.Submission.Outcome != "succeeded") || vc.Result.Binding.ContextID != vc.ID || vc.Result.Binding.ReviewScope != vc.ReviewScope || vc.Result.Binding.BaselineSHA != vc.BaselineSHA || !verificationEqual(vc.Result.Binding.Revisions, vc.Revisions) || !verificationEqual(vc.Result.Binding.GoverningPins, vc.GoverningPins) {
 		return VerificationContext{}, reviewSeatPinRefusal(seat, "the verification context has no successful sealed result that matches it")
+	}
+	if failed {
+		if seat.FailedPolishContextID != vc.ID {
+			return VerificationContext{}, reviewSeatPinRefusal(seat, "the seat names a different failed verification context")
+		}
+		for _, other := range rows {
+			if other.Table == "verification_contexts" && other.TaskID == task.ID && verificationDecode[VerificationContext](other).CreatedAt.After(vc.CreatedAt) {
+				return VerificationContext{}, reviewSeatPinRefusal(seat, "a newer verification context replaced the failed one")
+			}
+		}
 	}
 	return vc, nil
 }
@@ -147,7 +160,11 @@ func VerifiedReviewSeatContext(task core.Task, seat core.WorkOrder, rows []Verif
 // a later claim cannot fill it from live documents. Live text is never a
 // fallback (DEC-185(4); feature-stops-clear-themselves change 4).
 func VerifiedReviewSeatPins(task core.Task, seat core.WorkOrder, vc VerificationContext, source core.WorkOrder) ([]core.ServedRequirementContext, *core.GovernanceSnapshot, error) {
-	if source.ID != vc.WorkOrderID || source.TaskID != task.ID || source.Stage != core.StageVerify || source.State != core.WorkOrderCompleted || source.VerificationContextID != vc.ID {
+	bound := source.VerificationContextID == vc.ID
+	if seat.FailedPolishContextID != "" {
+		bound = failedPolishSource(seat, vc, source)
+	}
+	if !bound || source.ID != vc.WorkOrderID || source.TaskID != task.ID || source.Stage != core.StageVerify || source.State != core.WorkOrderCompleted {
 		return nil, nil, reviewSeatPinRefusal(seat, "the verify order of the verification context is not its completed verify order")
 	}
 	if !verificationEqual(verificationOrderPins(source), sortedVerificationPins(vc.GoverningPins)) {

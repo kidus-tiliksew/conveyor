@@ -34,7 +34,8 @@ automatic_retry_count, next_retry_at, retry_suppressed, retry_suppression_reason
 COALESCE(automatic_recovery_count, 0), automatic_recovery_window_started_at, next_automatic_recovery_at, base_conflict_checked_at,
 redispatch_count, operator_direction, checkpoint, progress, cost_usd, tokens_in, tokens_out, cost_reported, cache_read_tokens, cache_write_tokens, resolved_model, usage_reported, self_reported,
 rate_limit, rate_limit_observed_at, created_at, updated_at, served_requirement_snapshot, governance_snapshot_digest, ` + governanceSnapshotContentSQL + ` AS governance_snapshot, declared_review_seats,
-companion_id, owner_user_id, agent_handle`
+companion_id, owner_user_id, agent_handle,
+COALESCE(polish_failure_review_enabled, 0), COALESCE(failed_polish_context_id, ''), COALESCE(failed_polish_feedback, '')`
 
 func servedRequirementSnapshotJSON(snapshot []core.ServedRequirementContext) any {
 	if snapshot == nil {
@@ -88,7 +89,8 @@ func scanWorkOrder(row interface{ Scan(...any) error }) (core.WorkOrder, error) 
 		&order.AutomaticRecoveryCount, &recoveryWindow, &nextAutomaticRecovery, &baseConflictChecked,
 		&order.RedispatchCount, &order.OperatorDirection, &checkpoint, &order.Progress, &order.CostUSD, &order.TokensIn,
 		&order.TokensOut, &order.CostReported, &order.CacheReadTokens, &order.CacheWriteTokens, &resolvedModel, &order.UsageReported, &order.SelfReported, &rateLimit, &rateLimitObservedAt, &order.CreatedAt, &order.UpdatedAt, &servedRequirementSnapshot, &digest, &governanceSnapshot,
-		&order.DeclaredReviewSeats, &companionID, &ownerUserID, &agentHandle)
+		&order.DeclaredReviewSeats, &companionID, &ownerUserID, &agentHandle,
+		&order.PolishFailureReviewEnabled, &order.FailedPolishContextID, &order.FailedPolishFeedback)
 	order.CompanionID, order.OwnerUserID, order.AgentHandle = companionID.String, ownerUserID.String, agentHandle.String
 	order.ResolvedModel = resolvedModel.String
 
@@ -228,6 +230,9 @@ func orderValues(o core.WorkOrder) map[string]any {
 		"baseline_sha":                         o.BaselineSHA,
 		"head_sha":                             o.HeadSHA,
 		"verification_context_id":              o.VerificationContextID,
+		"polish_failure_review_enabled":        nullableTrue(o.PolishFailureReviewEnabled),
+		"failed_polish_context_id":             nullableText(o.FailedPolishContextID),
+		"failed_polish_feedback":               nullableText(o.FailedPolishFeedback),
 		"queue_entered_at":                     nullableTimeValue(o.QueueEnteredAt),
 		"queue_deadline":                       nullableTimeValue(o.QueueDeadline),
 		"queue_blocked_at":                     nullableTimeValue(o.QueueBlockedAt),
@@ -268,6 +273,16 @@ func orderValues(o core.WorkOrder) map[string]any {
 		"governance_snapshot_digest":           governanceSnapshotDigestValue(o.GovernanceSnapshot),
 	}
 }
+
+// nullableTrue stores false as NULL, the value of every order written before
+// the column existed.
+func nullableTrue(value bool) any {
+	if !value {
+		return nil
+	}
+	return true
+}
+
 func getOrderRow(ctx context.Context, db s2log.Executor, id string) (core.WorkOrder, error) {
 	return getOrderRowColumns(ctx, db, workOrderColumns, id)
 }
@@ -685,6 +700,13 @@ func (s *Store) insertOrderTx(ctx context.Context, tx *sql.Tx, o core.WorkOrder,
 	}
 	values := orderValues(o)
 	values["workspace_id"] = documentWorkspace(ctx)
+	for _, column := range []string{"polish_failure_review_enabled", "failed_polish_context_id", "failed_polish_feedback"} {
+		// Only an order of a failed polish pass names these columns, so every
+		// other insert keeps them NULL.
+		if values[column] == nil {
+			delete(values, column)
+		}
+	}
 	usage := takeUsageTelemetry(values, "cost_reported", "cache_read_tokens", "cache_write_tokens", "resolved_model")
 	if _, err := writeRow(ctx, tx, rowWrite{table: "work_orders", operation: "INSERT", values: values}); err != nil {
 		return err
@@ -717,6 +739,11 @@ func (s *Store) CreateWorkOrderCommand(ctx context.Context, lease taskops.TaskLe
 				return err
 			}
 		}
+		task, err := getTaskRow(ctx, tx, o.TaskID)
+		if err != nil {
+			return err
+		}
+		store.FreezePolishFailureReview(task, &o)
 		if err := s.insertOrderTx(ctx, tx, o, true); err != nil {
 			return err
 		}
@@ -762,6 +789,7 @@ func (s *Store) CreateStageWorkOrderCommand(ctx context.Context, lease taskops.T
 		}
 		o = orderDefaults(o)
 		o.State = core.WorkOrderQueued
+		store.FreezePolishFailureReview(task, &o)
 		if err := s.insertOrderTx(ctx, tx, o, false); err != nil {
 			return err
 		}

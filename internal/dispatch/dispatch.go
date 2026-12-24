@@ -447,7 +447,7 @@ func (d *Dispatcher) dispatchSnapshot(ctx context.Context, task core.Task, check
 		if err != nil {
 			return err
 		}
-		if !core.VerifyReviewReady(task, orders) {
+		if !core.ReviewRoundReady(task, orders) {
 			return fmt.Errorf("review requires completed verification for the submitted head")
 		}
 	}

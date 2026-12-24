@@ -262,6 +262,9 @@ func (s *Store) ChangeTaskPolicyCommand(ctx context.Context, lease taskops.TaskL
 		if err != nil {
 			return store.SetupChangeResult{}, err
 		}
+		if err = writeFailedPolishTx(ctx, tx, workspaceID, order); err != nil {
+			return store.SetupChangeResult{}, err
+		}
 		result.CreatedWorkOrders = append(result.CreatedWorkOrders, order.ID)
 		if err = insertEvent(ctx, q, core.Event{TaskID: task.ID, JobID: job.ID, Kind: "work_order.created", Payload: store.WorkOrderEventPayload(order), At: now}); err != nil {
 			return store.SetupChangeResult{}, err

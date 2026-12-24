@@ -79,7 +79,11 @@ type ChangesRequestedInput struct {
 	ReviewPolicy *nextaction.FrozenReviewPolicySummary
 	Requeue      core.TaskCommand
 	EnforceLimit bool
-	At           time.Time
+	// VerificationFeedback is the failure that a polished commit's review
+	// round judged. It is empty for every other bounce. Feedback already holds
+	// it in full, and only the bounded text at the bounce limit reads it here.
+	VerificationFeedback string
+	At                   time.Time
 }
 
 // FrozenReviewPolicySummaryFor returns a summary of contract's effective frozen
@@ -98,26 +102,48 @@ func FrozenReviewPolicySummaryFor(contract config.PolicyContract) *nextaction.Fr
 	}
 }
 
+// escalationFeedbackLimit bounds, in runes, the feedback shown at the bounce
+// limit.
+const escalationFeedbackLimit = 512
+
 func boundedEscalationFeedback(feedback string) string {
-	trimmed := strings.TrimSpace(feedback)
-	if trimmed == "" {
-		return ""
-	}
-	runes := []rune(trimmed)
-	const limit = 512
+	return boundedText(strings.TrimSpace(feedback), escalationFeedbackLimit)
+}
+
+// boundedText cuts text to limit runes, the ellipsis included.
+func boundedText(text string, limit int) string {
+	runes := []rune(text)
 	if len(runes) <= limit {
-		return trimmed
+		return text
 	}
 	return string(runes[:limit-3]) + "..."
 }
 
 func prioritizedEscalationFeedback(input ChangesRequestedInput) string {
-	if input.Reviews == nil {
+	rejecting, other := escalationSeatFeedback(input.Reviews)
+	if input.VerificationFeedback != "" {
+		review := strings.Join(append(rejecting, other...), "\n")
+		if input.ReasonCode == FailedPolishReasonCode {
+			review = ""
+		}
+		return failedPolishEscalationFeedback(input.VerificationFeedback, review)
+	}
+	if len(rejecting) == 0 {
 		return boundedEscalationFeedback(input.Feedback)
 	}
-	raw, err := json.Marshal(input.Reviews)
+	return boundedEscalationFeedback(strings.Join(append(rejecting, other...), "\n"))
+}
+
+// escalationSeatFeedback returns the labeled feedback of the seats that
+// requested changes, and of the other seats, in seat order. Both are empty when
+// the round's reviews cannot be read.
+func escalationSeatFeedback(input any) (rejecting, other []string) {
+	if input == nil {
+		return nil, nil
+	}
+	raw, err := json.Marshal(input)
 	if err != nil {
-		return boundedEscalationFeedback(input.Feedback)
+		return nil, nil
 	}
 	var reviews []struct {
 		Verdict          string `json:"verdict"`
@@ -126,8 +152,8 @@ func prioritizedEscalationFeedback(input ChangesRequestedInput) string {
 		RequiredModel    string `json:"required_model"`
 		ModelEnforcement string `json:"model_enforcement"`
 	}
-	if json.Unmarshal(raw, &reviews) != nil || len(reviews) == 0 {
-		return boundedEscalationFeedback(input.Feedback)
+	if json.Unmarshal(raw, &reviews) != nil {
+		return nil, nil
 	}
 	formatSeat := func(r struct {
 		Verdict          string `json:"verdict"`
@@ -145,7 +171,6 @@ func prioritizedEscalationFeedback(input ChangesRequestedInput) string {
 		}
 		return fb
 	}
-	var rejecting, other []string
 	for _, r := range reviews {
 		line := formatSeat(r)
 		if line == "" {
@@ -157,11 +182,7 @@ func prioritizedEscalationFeedback(input ChangesRequestedInput) string {
 			other = append(other, line)
 		}
 	}
-	if len(rejecting) == 0 {
-		return boundedEscalationFeedback(input.Feedback)
-	}
-	combined := append(rejecting, other...)
-	return boundedEscalationFeedback(strings.Join(combined, "\n"))
+	return rejecting, other
 }
 
 type ChangesRequestedPlan struct {
