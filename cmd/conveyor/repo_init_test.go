@@ -512,8 +512,8 @@ func TestRepoInitRollsBackAfterSkillInstallation(t *testing.T) {
 			}
 		}
 		before := repoFixtureSnapshot(t, root)
-		installer := func(base string, destinations []skillDestination, version string, adopt, force bool) ([]skillInstallFile, []skillInstallReport, error) {
-			files, reports, err := installEmbeddedSkillsForDestinationsWithForce(base, destinations, version, adopt, force)
+		installer := func(base string, destinations []skillDestination, version string, force bool) ([]skillInstallFile, []skillInstallReport, error) {
+			files, reports, err := installEmbeddedSkillsForDestinationsWithForce(base, destinations, version, force)
 			if err != nil {
 				return files, reports, err
 			}
@@ -546,8 +546,8 @@ func TestRepoInitRollsBackFirstGuidanceWriteWhenSecondChanges(t *testing.T) {
 	}
 	before := repoFixtureSnapshot(t, root)
 	before["CLAUDE.md"] = "Concurrent operator rules"
-	installer := func(base string, destinations []skillDestination, version string, adopt, force bool) ([]skillInstallFile, []skillInstallReport, error) {
-		files, reports, err := installEmbeddedSkillsForDestinationsWithForce(base, destinations, version, adopt, force)
+	installer := func(base string, destinations []skillDestination, version string, force bool) ([]skillInstallFile, []skillInstallReport, error) {
+		files, reports, err := installEmbeddedSkillsForDestinationsWithForce(base, destinations, version, force)
 		if err == nil {
 			writeRepoFixture(t, root, "CLAUDE.md", "Concurrent operator rules")
 		}
@@ -1175,7 +1175,7 @@ func TestRepoInitGuidanceOnlySkipsInstallerAndWritesTargetOnce(t *testing.T) {
 					}
 					return os.Rename(from, to)
 				}}
-				installer := func(string, []skillDestination, string, bool, bool) ([]skillInstallFile, []skillInstallReport, error) {
+				installer := func(string, []skillDestination, string, bool) ([]skillInstallFile, []skillInstallReport, error) {
 					t.Fatal("called skill installer")
 					return nil, nil, nil
 				}
@@ -1210,7 +1210,7 @@ func TestRepoInitPreservedLinkPreimage(t *testing.T) {
 		if err := os.Symlink(target, filepath.Join(root, link)); err != nil {
 			t.Fatal(err)
 		}
-		installer := func(string, []skillDestination, string, bool, bool) ([]skillInstallFile, []skillInstallReport, error) {
+		installer := func(string, []skillDestination, string, bool) ([]skillInstallFile, []skillInstallReport, error) {
 			if err := os.Remove(filepath.Join(root, link)); err != nil {
 				t.Fatal(err)
 			}

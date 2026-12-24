@@ -91,7 +91,7 @@ func TestVerificationKitSkillsInstallWithSiblingPlaybooks(t *testing.T) {
 	t.Parallel()
 	base := t.TempDir()
 	destinations := skillDestinations(base, supportedSkillTools, true)
-	if _, _, err := installEmbeddedSkillsForDestinations(base, destinations, "v1", false); err != nil {
+	if _, _, err := installEmbeddedSkillsForDestinations(base, destinations, "v1"); err != nil {
 		t.Fatal(err)
 	}
 	for _, destination := range destinations {
@@ -502,7 +502,7 @@ func TestPlainEnglishGuidanceShipsPersonTextRules(t *testing.T) {
 	}
 	base := t.TempDir()
 	destinations := skillDestinations(base, supportedSkillTools, false)
-	if _, _, err := installEmbeddedSkillsForDestinations(base, destinations, "v1", false); err != nil {
+	if _, _, err := installEmbeddedSkillsForDestinations(base, destinations, "v1"); err != nil {
 		t.Fatal(err)
 	}
 	for _, destination := range destinations {
@@ -527,7 +527,7 @@ func TestInstalledSkillRelativeLinksResolve(t *testing.T) {
 	for _, project := range []bool{false, true} {
 		base := t.TempDir()
 		destinations := skillDestinations(base, supportedSkillTools, project)
-		if _, _, err := installEmbeddedSkillsForDestinations(base, destinations, "v1", false); err != nil {
+		if _, _, err := installEmbeddedSkillsForDestinations(base, destinations, "v1"); err != nil {
 			t.Fatal(err)
 		}
 		for _, destination := range destinations {
@@ -570,7 +570,7 @@ func TestConveyorWorkSkillOmitsRepositoryValidationProcedure(t *testing.T) {
 	t.Parallel()
 	base := t.TempDir()
 	destinations := skillDestinations(base, supportedSkillTools, false)
-	if _, _, err := installEmbeddedSkillsForDestinations(base, destinations, "v1", false); err != nil {
+	if _, _, err := installEmbeddedSkillsForDestinations(base, destinations, "v1"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -690,7 +690,7 @@ func TestConveyorWorkSkillShipsForumObservationRule(t *testing.T) {
 	for _, project := range []bool{false, true} {
 		base := t.TempDir()
 		destinations := skillDestinations(base, supportedSkillTools, project)
-		if _, _, err := installEmbeddedSkillsForDestinations(base, destinations, "v1", false); err != nil {
+		if _, _, err := installEmbeddedSkillsForDestinations(base, destinations, "v1"); err != nil {
 			t.Fatal(err)
 		}
 		playbookRequired := []string{
@@ -752,7 +752,7 @@ func TestConveyorWorkSkillShipsSealedReviewAssessment(t *testing.T) {
 	t.Parallel()
 	base := t.TempDir()
 	destinations := skillDestinations(base, supportedSkillTools, false)
-	if _, _, err := installEmbeddedSkillsForDestinations(base, destinations, "v1", false); err != nil {
+	if _, _, err := installEmbeddedSkillsForDestinations(base, destinations, "v1"); err != nil {
 		t.Fatal(err)
 	}
 	playbookRequired := []string{
@@ -803,7 +803,7 @@ func TestConveyorWorkSkillShipsStageCheckoutAndSessionModeDiscipline(t *testing.
 	t.Parallel()
 	base := t.TempDir()
 	destinations := skillDestinations(base, supportedSkillTools, false)
-	if _, _, err := installEmbeddedSkillsForDestinations(base, destinations, "v1", false); err != nil {
+	if _, _, err := installEmbeddedSkillsForDestinations(base, destinations, "v1"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1087,7 +1087,7 @@ func TestClaimingSkillsShipClaimIdentityAndUsageReporting(t *testing.T) {
 	t.Parallel()
 	base := t.TempDir()
 	destinations := skillDestinations(base, supportedSkillTools, false)
-	if _, _, err := installEmbeddedSkillsForDestinations(base, destinations, "v1", false); err != nil {
+	if _, _, err := installEmbeddedSkillsForDestinations(base, destinations, "v1"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1252,7 +1252,7 @@ func TestQueueOversightSkillsShipFrozenPolicyAndExactHeadDiscipline(t *testing.T
 	t.Parallel()
 	base := t.TempDir()
 	destinations := skillDestinations(base, supportedSkillTools, false)
-	if _, _, err := installEmbeddedSkillsForDestinations(base, destinations, "v1", false); err != nil {
+	if _, _, err := installEmbeddedSkillsForDestinations(base, destinations, "v1"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1396,26 +1396,158 @@ func TestInstallEmbeddedSkillsCreateNoopAndRefresh(t *testing.T) {
 
 func TestInstallEmbeddedSkillsRefusesCollisionBeforeWriting(t *testing.T) {
 	t.Parallel()
-	base := t.TempDir()
-	root := filepath.Join(base, ".claude", "skills")
-	collision := filepath.Join(root, "conveyor-file-tasks", "SKILL.md")
-	if err := os.MkdirAll(filepath.Dir(collision), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(collision, []byte("operator content\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	t.Run("one root", func(t *testing.T) {
+		t.Parallel()
+		base := resolvedTempDir(t)
+		root := filepath.Join(base, ".claude", "skills")
+		collision := filepath.Join(root, "conveyor-file-tasks", "SKILL.md")
+		if err := os.MkdirAll(filepath.Dir(collision), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(collision, []byte("operator content\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
 
-	_, err := installEmbeddedSkills(base, root, "v1")
-	if err == nil || !strings.Contains(err.Error(), "not owned by Conveyor") || !strings.Contains(err.Error(), collision) {
-		t.Fatalf("collision error = %v", err)
+		_, err := installEmbeddedSkills(base, root, "v1")
+		if err == nil || err.Error() != unownedSkillRefusal(collision) {
+			t.Fatalf("collision error = %v", err)
+		}
+		content, readErr := os.ReadFile(collision)
+		if readErr != nil || string(content) != "operator content\n" {
+			t.Fatalf("collision changed: content=%q err=%v", content, readErr)
+		}
+		if _, statErr := os.Stat(filepath.Join(root, "conveyor-plan", "SKILL.md")); !os.IsNotExist(statErr) {
+			t.Fatalf("preflight collision allowed another write: %v", statErr)
+		}
+	})
+
+	t.Run("every root", func(t *testing.T) {
+		t.Parallel()
+		base := resolvedTempDir(t)
+		destinations := skillDestinations(base, supportedSkillTools, false)
+		collision := seedUnownedSkill(t, base, "v1")
+		before := skillsTreeSnapshot(t, base)
+
+		_, _, err := installEmbeddedSkillsForDestinations(base, destinations, "v2")
+		if err == nil || err.Error() != unownedSkillRefusal(collision) {
+			t.Fatalf("collision error = %v", err)
+		}
+		if after := skillsTreeSnapshot(t, base); !reflect.DeepEqual(before, after) {
+			t.Fatalf("refusal changed %v", changedSkillPaths(before, after))
+		}
+
+		// The same call writes every destination once the file is out of the way,
+		// so the unchanged tree above is the work of the refusal.
+		moveSkillAside(t, base, collision)
+		items, _, err := installEmbeddedSkillsForDestinations(base, destinations, "v2")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := len(supportedSkillTools) * len(embeddedSkillManifest); len(items) != want {
+			t.Fatalf("installed %d files, want %d", len(items), want)
+		}
+		checkSkillsWritten(t, destinations, "v2")
+	})
+}
+
+// unownedSkillRefusal is the exact message for a skill file that Conveyor did
+// not write. It names the file and gives moving it aside as the only way on.
+func unownedSkillRefusal(target string) string {
+	return "Conveyor did not write " + target + " and will not replace it. Move the file aside. Then run the command again."
+}
+
+// seedUnownedSkill puts a skill file that Conveyor did not write at the last
+// target of the last tool and returns its path. The first tool gets a managed
+// file of managedVersion, which an install can refresh. The other tools have no
+// directory, so an install that writes before it checks leaves a visible trace.
+func seedUnownedSkill(t *testing.T, base, managedVersion string) string {
+	t.Helper()
+	assets := append([]embeddedSkillFile(nil), embeddedSkillManifest...)
+	sort.Slice(assets, func(i, j int) bool { return assets[i].relative < assets[j].relative })
+	destinations := skillDestinations(base, supportedSkillTools, false)
+	write := func(target string, content []byte, mode os.FileMode) {
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(target, content, mode); err != nil {
+			t.Fatal(err)
+		}
 	}
-	content, readErr := os.ReadFile(collision)
-	if readErr != nil || string(content) != "operator content\n" {
-		t.Fatalf("collision changed: content=%q err=%v", content, readErr)
+	managed, err := renderEmbeddedSkill(assets[0], managedVersion)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, statErr := os.Stat(filepath.Join(root, "conveyor-plan", "SKILL.md")); !os.IsNotExist(statErr) {
-		t.Fatalf("preflight collision allowed another write: %v", statErr)
+	write(filepath.Join(destinations[0].root, filepath.FromSlash(assets[0].relative)), managed, 0o644)
+	collision := filepath.Join(destinations[len(destinations)-1].root, filepath.FromSlash(assets[len(assets)-1].relative))
+	write(collision, []byte("operator content\n"), 0o600)
+	return collision
+}
+
+// skillsTreeSnapshot holds the mode and the content of every path under base:
+// file bytes, link targets, and directories.
+func skillsTreeSnapshot(t *testing.T, base string) map[string]string {
+	t.Helper()
+	snapshot := repoFixtureSnapshot(t, base)
+	for relative, content := range snapshot {
+		info, err := os.Lstat(filepath.Join(base, relative))
+		if err != nil {
+			t.Fatal(err)
+		}
+		snapshot[relative] = info.Mode().String() + " " + content
+	}
+	return snapshot
+}
+
+// changedSkillPaths names the paths that differ, because whole skill files
+// would hide them in a failure message.
+func changedSkillPaths(before, after map[string]string) []string {
+	var changed []string
+	for relative, content := range after {
+		if before[relative] != content {
+			changed = append(changed, relative)
+		}
+	}
+	for relative := range before {
+		if _, ok := after[relative]; !ok {
+			changed = append(changed, relative)
+		}
+	}
+	sort.Strings(changed)
+	return changed
+}
+
+// moveSkillAside does what the refusal asks for and checks that the moved file
+// still holds the operator's bytes.
+func moveSkillAside(t *testing.T, base, target string) {
+	t.Helper()
+	aside := filepath.Join(base, "moved-aside.md")
+	if err := os.Rename(target, aside); err != nil {
+		t.Fatal(err)
+	}
+	if content, err := os.ReadFile(aside); err != nil || string(content) != "operator content\n" {
+		t.Fatalf("refused file changed: %q, %v", content, err)
+	}
+}
+
+// checkSkillsWritten fails unless every destination holds each embedded skill
+// as this version renders it, with a marker that names the version.
+func checkSkillsWritten(t *testing.T, destinations []skillDestination, version string) {
+	t.Helper()
+	for _, destination := range destinations {
+		for _, asset := range embeddedSkillManifest {
+			target := filepath.Join(destination.root, filepath.FromSlash(asset.relative))
+			want, err := renderEmbeddedSkill(asset, version)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := os.ReadFile(target)
+			if err != nil || !bytes.Equal(want, got) {
+				t.Fatalf("%s does not hold the %s skill: %v", target, version, err)
+			}
+			if installed, owned := managedSkillVersion(got, asset.sourcePath); !owned || installed != version {
+				t.Fatalf("%s marker = %q, owned %v; want %s", target, installed, owned, version)
+			}
+		}
 	}
 }
 
@@ -1667,7 +1799,7 @@ func TestAntigravityDestinationRefusesUnsafeFiles(t *testing.T) {
 			}
 			before := repoFixtureSnapshot(t, base)
 			output, err := runSkillsInstall(t, scope.args...)
-			if err == nil || !strings.Contains(err.Error(), "not owned by Conveyor") || !strings.Contains(err.Error(), collision) {
+			if err == nil || err.Error() != unownedSkillRefusal(collision) {
 				t.Fatalf("antigravity collision error = %v\n%s", err, output)
 			}
 			if after := repoFixtureSnapshot(t, base); !reflect.DeepEqual(before, after) {
@@ -1742,13 +1874,13 @@ func TestInstallEmbeddedSkillsRefusesDowngradeUnlessForced(t *testing.T) {
 	t.Parallel()
 	base := t.TempDir()
 	destination := skillDestination{tool: supportedSkillTools[0], root: filepath.Join(base, ".claude", "skills")}
-	if _, _, err := installEmbeddedSkillsForDestinations(base, []skillDestination{destination}, "v2.0.0", false); err != nil {
+	if _, _, err := installEmbeddedSkillsForDestinations(base, []skillDestination{destination}, "v2.0.0"); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := installEmbeddedSkillsForDestinations(base, []skillDestination{destination}, "v1.9.0", false); err == nil || !strings.Contains(err.Error(), "refusing to downgrade") || !strings.Contains(err.Error(), "--force") {
+	if _, _, err := installEmbeddedSkillsForDestinations(base, []skillDestination{destination}, "v1.9.0"); err == nil || !strings.Contains(err.Error(), "refusing to downgrade") || !strings.Contains(err.Error(), "--force") {
 		t.Fatalf("downgrade error = %v", err)
 	}
-	items, _, err := installEmbeddedSkillsForDestinationsWithForce(base, []skillDestination{destination}, "v1.9.0", false, true)
+	items, _, err := installEmbeddedSkillsForDestinationsWithForce(base, []skillDestination{destination}, "v1.9.0", true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1981,7 +2113,7 @@ func TestOpenCodeDestinationRefusesUnsafeFiles(t *testing.T) {
 	opencode := skillToolNamed(t, "opencode")
 
 	t.Run("unowned collision", func(t *testing.T) {
-		base := t.TempDir()
+		base := resolvedTempDir(t)
 		destination := skillDestinations(base, []skillTool{opencode}, false)[0]
 		collision := filepath.Join(destination.root, "conveyor-plan", "SKILL.md")
 		if err := os.MkdirAll(filepath.Dir(collision), 0o755); err != nil {
@@ -1990,7 +2122,7 @@ func TestOpenCodeDestinationRefusesUnsafeFiles(t *testing.T) {
 		if err := os.WriteFile(collision, []byte("operator content\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := installEmbeddedSkillsForDestinations(base, []skillDestination{destination}, "v1", false); err == nil || !strings.Contains(err.Error(), "not owned by Conveyor") {
+		if _, _, err := installEmbeddedSkillsForDestinations(base, []skillDestination{destination}, "v1"); err == nil || err.Error() != unownedSkillRefusal(collision) {
 			t.Fatalf("OpenCode collision error = %v", err)
 		}
 	})
@@ -2004,7 +2136,7 @@ func TestOpenCodeDestinationRefusesUnsafeFiles(t *testing.T) {
 		if err := os.Symlink(t.TempDir(), filepath.Join(destination.root, "conveyor-plan")); err != nil {
 			t.Skipf("symlink unavailable: %v", err)
 		}
-		if _, _, err := installEmbeddedSkillsForDestinations(base, []skillDestination{destination}, "v1", false); err == nil || !strings.Contains(err.Error(), "refusing symlink") {
+		if _, _, err := installEmbeddedSkillsForDestinations(base, []skillDestination{destination}, "v1"); err == nil || !strings.Contains(err.Error(), "refusing symlink") {
 			t.Fatalf("OpenCode symlink error = %v", err)
 		}
 	})
@@ -2016,7 +2148,7 @@ func TestOpenCodeDestinationRefusesUnsafeFiles(t *testing.T) {
 		if err := os.WriteFile(configPath, []byte("operator content\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := installEmbeddedSkillsForDestinations(base, []skillDestination{destination}, "v1", false); err == nil || !strings.Contains(err.Error(), "non-directory") {
+		if _, _, err := installEmbeddedSkillsForDestinations(base, []skillDestination{destination}, "v1"); err == nil || !strings.Contains(err.Error(), "non-directory") {
 			t.Fatalf("OpenCode non-directory error = %v", err)
 		}
 	})
@@ -2140,7 +2272,7 @@ func TestCodexLegacyArtifactIsReportOnlyForDefaultMultiToolInstall(t *testing.T)
 		t.Fatal(err)
 	}
 
-	items, reports, err := installEmbeddedSkillsForDestinations(base, destinations, "v1", false)
+	items, reports, err := installEmbeddedSkillsForDestinations(base, destinations, "v1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2163,55 +2295,131 @@ func TestCodexLegacyArtifactIsReportOnlyForDefaultMultiToolInstall(t *testing.T)
 	}
 }
 
-func TestAdoptReplacesOnlyUnmarkedNativeSkillFiles(t *testing.T) {
-	base := resolvedTempDir(t)
-	destination := skillDestinations(base, []skillTool{supportedSkillTools[1]}, false)[0]
-	collision := filepath.Join(destination.root, "conveyor-plan", "SKILL.md")
-	if err := os.MkdirAll(filepath.Dir(collision), 0o755); err != nil {
-		t.Fatal(err)
+// No `conveyor skills install` call replaces a skill file that Conveyor did not
+// write. Each case runs the whole command, compares the home directory before
+// and after the refusal, and then shows that the same command writes once the
+// refused file is moved aside.
+func TestSkillsInstallRejectsAdoptAndProtectsUnmarkedFiles(t *testing.T) {
+	previous := releaseinfo.Version
+	t.Cleanup(func() { releaseinfo.Version = previous })
+	newHome := func(t *testing.T) (string, []skillDestination) {
+		t.Helper()
+		home := resolvedTempDir(t)
+		t.Setenv("HOME", home)
+		installToolStubs(t, "claude", "codex", "cursor-agent", "opencode", "agy")
+		return home, skillDestinations(home, supportedSkillTools, false)
 	}
-	if err := os.WriteFile(collision, []byte("operator content\n"), 0o600); err != nil {
-		t.Fatal(err)
+	run := func(args ...string) (string, error) {
+		command := newRootCmd()
+		command.SetArgs(append([]string{"skills", "install"}, args...))
+		var output bytes.Buffer
+		command.SetOut(&output)
+		command.SetErr(&output)
+		err := command.Execute()
+		return output.String(), err
 	}
-	if _, _, err := installEmbeddedSkillsForDestinations(base, []skillDestination{destination}, "v1", false); err == nil || !strings.Contains(err.Error(), "--adopt") {
-		t.Fatalf("collision error = %v", err)
-	}
-	content, err := os.ReadFile(collision)
-	if err != nil || string(content) != "operator content\n" {
-		t.Fatalf("collision changed before adoption: %q, %v", content, err)
-	}
-	items, _, err := installEmbeddedSkillsForDestinations(base, []skillDestination{destination}, "v1", true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var adopted bool
-	for _, item := range items {
-		if item.target == collision && item.status == "adopted" {
-			adopted = true
+	refused := func(t *testing.T, home, want string, args ...string) {
+		t.Helper()
+		before := skillsTreeSnapshot(t, home)
+		output, err := run(args...)
+		if err == nil || err.Error() != want {
+			t.Fatalf("skills install %v error = %v, want %q\n%s", args, err, want, output)
+		}
+		if after := skillsTreeSnapshot(t, home); !reflect.DeepEqual(before, after) {
+			t.Fatalf("skills install %v refusal changed %v", args, changedSkillPaths(before, after))
 		}
 	}
-	if !adopted {
-		t.Fatal("unmarked native skill was not reported adopted")
+	installed := func(t *testing.T, destinations []skillDestination, args ...string) {
+		t.Helper()
+		output, err := run(args...)
+		if err != nil {
+			t.Fatalf("skills install %v after the move: %v\n%s", args, err, output)
+		}
+		if want := len(supportedSkillTools)*len(embeddedSkillManifest) - 1; strings.Count(output, "\tcreated\t") != want || strings.Count(output, "\trefresh v1.0.0 -> v1.9.0\t") != 1 {
+			t.Fatalf("skills install %v after the move, want %d created and 1 refreshed:\n%s", args, want, output)
+		}
+		checkSkillsWritten(t, destinations, "v1.9.0")
 	}
-	content, err = os.ReadFile(collision)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, owned := managedSkillVersion(content, ".claude/skills/conveyor-plan/SKILL.md"); !owned {
-		t.Fatal("adopted native skill has no ownership marker")
-	}
+
+	t.Run("adopt is an unknown flag", func(t *testing.T) {
+		releaseinfo.Version = "v1.9.0"
+		home, destinations := newHome(t)
+		collision := seedUnownedSkill(t, home, "v1.0.0")
+		refused(t, home, "unknown flag: --adopt", "--adopt")
+		refused(t, home, unownedSkillRefusal(collision))
+		moveSkillAside(t, home, collision)
+		installed(t, destinations)
+	})
+
+	t.Run("list reports the collision", func(t *testing.T) {
+		releaseinfo.Version = "v1.9.0"
+		home, destinations := newHome(t)
+		collision := seedUnownedSkill(t, home, "v1.0.0")
+		before := skillsTreeSnapshot(t, home)
+		output, err := run("--list")
+		if err != nil {
+			t.Fatalf("list error = %v\n%s", err, output)
+		}
+		if strings.Count(output, "\t"+collision+"\tcollision\n") != 1 || strings.Count(output, "\tcollision\n") != 1 {
+			t.Fatalf("list does not report exactly the unmarked file as a collision:\n%s", output)
+		}
+		absent := filepath.Join(destinations[1].root, "conveyor-plan", "SKILL.md")
+		if strings.Count(output, "\t"+absent+"\tnot installed (would create)\n") != 1 {
+			t.Fatalf("list does not report %s as a file to create:\n%s", absent, output)
+		}
+		if after := skillsTreeSnapshot(t, home); !reflect.DeepEqual(before, after) {
+			t.Fatalf("list changed %v", changedSkillPaths(before, after))
+		}
+		moveSkillAside(t, home, collision)
+		installed(t, destinations)
+	})
+
+	t.Run("force does not claim the file", func(t *testing.T) {
+		releaseinfo.Version = "v1.9.0"
+		home, destinations := newHome(t)
+		collision := seedUnownedSkill(t, home, "v1.0.0")
+		refused(t, home, unownedSkillRefusal(collision), "--force")
+		moveSkillAside(t, home, collision)
+		installed(t, destinations, "--force")
+	})
+
+	t.Run("force downgrades managed files", func(t *testing.T) {
+		releaseinfo.Version = "v2.0.0"
+		home, destinations := newHome(t)
+		if output, err := run(); err != nil {
+			t.Fatalf("first install: %v\n%s", err, output)
+		}
+		checkSkillsWritten(t, destinations, "v2.0.0")
+
+		releaseinfo.Version = "v1.9.0"
+		first := filepath.Join(destinations[0].root, filepath.FromSlash(embeddedSkillManifest[0].relative))
+		refused(t, home, "refusing to downgrade managed skill "+first+" from v2.0.0 to v1.9.0; rerun with --force to override")
+		output, err := run("--force")
+		if err != nil {
+			t.Fatalf("forced downgrade: %v\n%s", err, output)
+		}
+		for _, destination := range destinations {
+			for _, asset := range embeddedSkillManifest {
+				row := destination.tool.name + "\tdowngrade v2.0.0 -> v1.9.0 (forced)\t" + filepath.Join(destination.root, filepath.FromSlash(asset.relative)) + "\n"
+				if strings.Count(output, row) != 1 {
+					t.Fatalf("missing downgrade row %q:\n%s", row, output)
+				}
+			}
+		}
+		checkSkillsWritten(t, destinations, "v1.9.0")
+	})
 }
 
 func TestManagedCodexInstallRefreshesAlongsideLegacyArtifact(t *testing.T) {
 	base := t.TempDir()
 	destination := skillDestinations(base, []skillTool{supportedSkillTools[1]}, false)[0]
-	if _, _, err := installEmbeddedSkillsForDestinations(base, []skillDestination{destination}, "v1", false); err != nil {
+	if _, _, err := installEmbeddedSkillsForDestinations(base, []skillDestination{destination}, "v1"); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.MkdirAll(destination.legacyPath, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	items, reports, err := installEmbeddedSkillsForDestinations(base, []skillDestination{destination}, "v2", false)
+	items, reports, err := installEmbeddedSkillsForDestinations(base, []skillDestination{destination}, "v2")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2245,7 +2453,7 @@ func TestConveyorWorkSkillShipsApproveThenMergeSequence(t *testing.T) {
 	t.Parallel()
 	base := t.TempDir()
 	destinations := skillDestinations(base, supportedSkillTools, false)
-	if _, _, err := installEmbeddedSkillsForDestinations(base, destinations, "v1", false); err != nil {
+	if _, _, err := installEmbeddedSkillsForDestinations(base, destinations, "v1"); err != nil {
 		t.Fatal(err)
 	}
 	required := []string{
@@ -2282,7 +2490,7 @@ func TestConveyorWorkSkillShipsStructuredGateChoices(t *testing.T) {
 	t.Parallel()
 	base := t.TempDir()
 	destinations := skillDestinations(base, supportedSkillTools, false)
-	if _, _, err := installEmbeddedSkillsForDestinations(base, destinations, "v1", false); err != nil {
+	if _, _, err := installEmbeddedSkillsForDestinations(base, destinations, "v1"); err != nil {
 		t.Fatal(err)
 	}
 	playbookRequired := []string{
@@ -2450,7 +2658,7 @@ func TestExecutionPlaybooksShipOutOfBandGateRules(t *testing.T) {
 		base := t.TempDir()
 		destinations := skillDestinations(base, supportedSkillTools, project)
 		checkEverySkillDestination(t, base, destinations, project)
-		if _, _, err := installEmbeddedSkillsForDestinations(base, destinations, "v1", false); err != nil {
+		if _, _, err := installEmbeddedSkillsForDestinations(base, destinations, "v1"); err != nil {
 			t.Fatal(err)
 		}
 		for _, destination := range destinations {
@@ -2489,7 +2697,7 @@ func TestConveyorWorkSkillShipsEvidenceReviewBotBaseMergeAndSeatFailureRules(t *
 	t.Parallel()
 	base := t.TempDir()
 	destinations := skillDestinations(base, supportedSkillTools, false)
-	if _, _, err := installEmbeddedSkillsForDestinations(base, destinations, "v1", false); err != nil {
+	if _, _, err := installEmbeddedSkillsForDestinations(base, destinations, "v1"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -2551,7 +2759,7 @@ func TestConveyorWorkSkillShipsReadableTimelineText(t *testing.T) {
 	t.Parallel()
 	base := t.TempDir()
 	destinations := skillDestinations(base, supportedSkillTools, false)
-	if _, _, err := installEmbeddedSkillsForDestinations(base, destinations, "v1", false); err != nil {
+	if _, _, err := installEmbeddedSkillsForDestinations(base, destinations, "v1"); err != nil {
 		t.Fatal(err)
 	}
 	required := []string{
@@ -2782,7 +2990,7 @@ func TestWorkAndCoordinateSkillsShipRiskAgentRules(t *testing.T) {
 		base := t.TempDir()
 		destinations := skillDestinations(base, supportedSkillTools, project)
 		checkEverySkillDestination(t, base, destinations, project)
-		if _, _, err := installEmbeddedSkillsForDestinations(base, destinations, "v1", false); err != nil {
+		if _, _, err := installEmbeddedSkillsForDestinations(base, destinations, "v1"); err != nil {
 			t.Fatal(err)
 		}
 		for _, destination := range destinations {
@@ -2876,7 +3084,7 @@ func TestConveyorPlanSkillShipsDirectPush(t *testing.T) {
 	}
 	base := t.TempDir()
 	destinations := skillDestinations(base, supportedSkillTools, false)
-	if _, _, err := installEmbeddedSkillsForDestinations(base, destinations, "v1", false); err != nil {
+	if _, _, err := installEmbeddedSkillsForDestinations(base, destinations, "v1"); err != nil {
 		t.Fatal(err)
 	}
 	for _, destination := range destinations {
@@ -2899,7 +3107,7 @@ func TestRefusalGuidanceShipsInWorkAndCoordinateSkills(t *testing.T) {
 	t.Parallel()
 	base := t.TempDir()
 	destinations := skillDestinations(base, supportedSkillTools, false)
-	if _, _, err := installEmbeddedSkillsForDestinations(base, destinations, "v1", false); err != nil {
+	if _, _, err := installEmbeddedSkillsForDestinations(base, destinations, "v1"); err != nil {
 		t.Fatal(err)
 	}
 	playbookRule := []string{
