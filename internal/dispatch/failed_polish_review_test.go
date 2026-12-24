@@ -199,12 +199,10 @@ func TestFailedPolishDispatch(t *testing.T) {
 				return NoChecksReportedForTest(ctx, repo, head)
 			}
 			d.RequestMerge = func(_ context.Context, _ string, number int) error { merges[number]++; return nil }
-			if err = d.ApplyChecksDelivery(ctx, "acme/conveyor", "", []string{before.Branch, control.Branch}); err != nil {
-				t.Fatal(err)
-			}
-			if _, err = d.ReconcileMergeReadiness(ctx); err != nil {
-				t.Fatal(err)
-			}
+			// GitHub would have merged before a later refusal in Conveyor, so
+			// the counts are read before either error.
+			deliveryErr := d.ApplyChecksDelivery(ctx, "acme/conveyor", "", []string{before.Branch, control.Branch})
+			_, sweepErr := d.ReconcileMergeReadiness(ctx)
 			if merges[2] != 1 || checks["accepted-head"] == 0 || reads[control.Branch] == 0 {
 				t.Fatalf("control merges=%v checks=%v reads=%v, want one merge of the accepted commit", merges, checks, reads)
 			}
@@ -213,6 +211,9 @@ func TestFailedPolishDispatch(t *testing.T) {
 			}
 			if merges[1] != 0 || checks[polish.PolishedHead] != 0 || reads[before.Branch] != 0 {
 				t.Fatalf("polished commit merges=%d checks=%d reads=%d, want none", merges[1], checks[polish.PolishedHead], reads[before.Branch])
+			}
+			if deliveryErr != nil || sweepErr != nil {
+				t.Fatalf("check delivery err=%v, readiness sweep err=%v", deliveryErr, sweepErr)
 			}
 			if after, getErr := st.GetTask(ctx, polish.TaskID); getErr != nil || after.State != before.State || after.NextStage != before.NextStage || after.ApprovedHeadSHA != "" {
 				t.Fatalf("polished task=%+v err=%v, want it unchanged", after, getErr)
