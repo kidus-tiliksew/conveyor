@@ -165,8 +165,8 @@ func TestDiscoverDocumentationPolicy(t *testing.T) {
 	}
 }
 
-// Every read of a discovery and of a branch head reports a used-up GitHub
-// request limit with its reset time and nothing else of the answer.
+// Every read of a discovery reports a used-up GitHub request limit with its
+// reset time and nothing else of the answer.
 func TestDocsReadGuardRequestLimit(t *testing.T) {
 	_, private := github.SecretScopeTestKey(t)
 	sha, treeSHA, dirSHA, blobSHA := strings.Repeat("a", 40), strings.Repeat("b", 40), strings.Repeat("c", 40), strings.Repeat("d", 40)
@@ -175,7 +175,6 @@ func TestDocsReadGuardRequestLimit(t *testing.T) {
 	answers := map[string]string{
 		"/app/installations/12/access_tokens":  fmt.Sprintf(`{"token":"fixture-secret","expires_at":%q}`, time.Now().Add(30*time.Minute).Format(time.RFC3339)),
 		"/installation/repositories":           `{"repositories":[{"full_name":"org/repo"}]}`,
-		"/repos/org/repo/git/ref/heads/main":   fmt.Sprintf(`{"object":{"sha":%q,"type":"commit"}}`, sha),
 		"/repos/org/repo/git/commits/" + sha:   fmt.Sprintf(`{"sha":%q,"tree":{"sha":%q}}`, sha, treeSHA),
 		"/repos/org/repo/git/trees/" + treeSHA: fmt.Sprintf(`{"sha":%q,"tree":[{"path":".conveyor","mode":"040000","type":"tree","sha":%q}]}`, treeSHA, dirSHA),
 		"/repos/org/repo/git/trees/" + dirSHA:  fmt.Sprintf(`{"sha":%q,"tree":[{"path":"docs.yaml","mode":"100644","type":"blob","sha":%q}]}`, dirSHA, blobSHA),
@@ -183,20 +182,16 @@ func TestDocsReadGuardRequestLimit(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		path, state, reason string
-		branch              bool
 	}{
-		{"/app/installations/12/access_tokens", "unknown", "the workspace GitHub App token is unavailable", false},
-		{"/installation/repositories", "unknown", "the workspace GitHub App cannot read the repository", false},
-		{"/repos/org/repo/git/commits/" + sha, "unknown", "the base commit could not be read", false},
-		{"/repos/org/repo/git/trees/" + treeSHA, "unknown", "the base commit's tree could not be read", false},
-		{"/repos/org/repo/git/trees/" + dirSHA, "unknown", "the .conveyor directory could not be read", false},
-		{"/repos/org/repo/git/blobs/" + blobSHA, "unavailable", "the declaration blob could not be read", false},
-		{"/app/installations/12/access_tokens", "rate_limited", "", true},
-		{"/installation/repositories", "rate_limited", "", true},
-		{"/repos/org/repo/git/ref/heads/main", "rate_limited", "", true},
+		{"/app/installations/12/access_tokens", "unknown", "the workspace GitHub App token is unavailable"},
+		{"/installation/repositories", "unknown", "the workspace GitHub App cannot read the repository"},
+		{"/repos/org/repo/git/commits/" + sha, "unknown", "the base commit could not be read"},
+		{"/repos/org/repo/git/trees/" + treeSHA, "unknown", "the base commit's tree could not be read"},
+		{"/repos/org/repo/git/trees/" + dirSHA, "unknown", "the .conveyor directory could not be read"},
+		{"/repos/org/repo/git/blobs/" + blobSHA, "unavailable", "the declaration blob could not be read"},
 	} {
 		for _, timed := range []bool{true, false} {
-			t.Run(fmt.Sprintf("branch=%t%s/timed=%t", tc.branch, tc.path, timed), func(t *testing.T) {
+			t.Run(fmt.Sprintf("%s/timed=%t", tc.path, timed), func(t *testing.T) {
 				limited := 0
 				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					if r.URL.Path != tc.path {
@@ -221,12 +216,7 @@ func TestDocsReadGuardRequestLimit(t *testing.T) {
 				app.credential.WorkspaceID, app.credential.Connected = "demo", true
 				ctx := store.WithWorkspace(t.Context(), "demo")
 				client := github.NewAppClient(server.Client(), server.URL)
-				var got github.DocumentationPolicyDiscovery
-				if tc.branch {
-					_, got.State, got.Limit = client.ResolveBranchHeadWithRetries(ctx, app, "demo", "org/repo", "main")
-				} else {
-					got = client.DiscoverDocumentationPolicy(ctx, app, "demo", "org/repo", sha)
-				}
+				got := client.DiscoverDocumentationPolicy(ctx, app, "demo", "org/repo", sha)
 				want := &github.RequestLimit{}
 				if timed {
 					want.RetryAt = reset

@@ -327,7 +327,13 @@ func (s capabilityStore) AuthorizeWorkspace(ctx context.Context, userID, workspa
 }
 
 func (s capabilityStore) AuthorizeWorkspaceUsers(ctx context.Context, userIDs []string, workspaceID string, capability core.Capability) (map[string]bool, error) {
-	return s.authorizer.AuthorizeWorkspaceUsers(ctx, userIDs, workspaceID, capability)
+	answers, err := s.authorizer.AuthorizeWorkspaceUsers(ctx, userIDs, workspaceID, capability)
+	if err != nil {
+		// A failed read can still carry some answers. They are not the whole
+		// answer, so none of them passes on.
+		return nil, err
+	}
+	return answers, nil
 }
 
 // WithCapabilityAuthorizer returns st answering capability questions through
