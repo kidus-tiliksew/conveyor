@@ -484,6 +484,22 @@ func (s *Store) ResolveDrift(ctx context.Context, id, outcome, requirementID str
 			return err
 		}
 		var err error
+		// Archive and dismissal lock the design before its drift. This outcome
+		// also needs both, so it finds the design without a lock, locks it, and
+		// then locks and checks the drift again.
+		var designVersion *int
+		designID := ""
+		if outcome == "design_document_updated" {
+			discovered, err := scanResolutionDrift(ctx, tx, id, "")
+			if err != nil {
+				return err
+			}
+			if designID = discovered.SystemDesignID; designID != "" && discovered.ResolvedAt.IsZero() {
+				if err = tx.QueryRow(ctx, `SELECT current_version FROM system_designs WHERE workspace_id=$1 AND id=$2 FOR UPDATE`, workspace(ctx), designID).Scan(&designVersion); err != nil {
+					return err
+				}
+			}
+		}
 		if drift, err = scanResolutionDrift(ctx, tx, id, " FOR UPDATE"); err != nil {
 			return err
 		}
@@ -495,15 +511,15 @@ func (s *Store) ResolveDrift(ctx context.Context, id, outcome, requirementID str
 			if drift.SystemDesignID == "" {
 				return fmt.Errorf("drift %s cannot resolve as design_document_updated without a system design", id)
 			}
-			var currentVersion *int
-			if err := tx.QueryRow(ctx, `SELECT current_version FROM system_designs WHERE workspace_id=$1 AND id=$2 FOR UPDATE`, workspace(ctx), drift.SystemDesignID).Scan(&currentVersion); err != nil {
-				return err
+			if drift.SystemDesignID != designID {
+				// The locked design is not the one this drift names now.
+				return store.ErrRetryable
 			}
-			if currentVersion == nil || *currentVersion <= drift.SystemDesignVersion {
+			if designVersion == nil || *designVersion <= drift.SystemDesignVersion {
 				return fmt.Errorf("drift %s requires a confirmed replacement version for system design %s", id, drift.SystemDesignID)
 			}
 			var confirmed bool
-			if err := tx.QueryRow(ctx, `SELECT confirmed FROM system_design_versions WHERE workspace_id=$1 AND document_id=$2 AND version=$3`, workspace(ctx), drift.SystemDesignID, *currentVersion).Scan(&confirmed); err != nil {
+			if err := tx.QueryRow(ctx, `SELECT confirmed FROM system_design_versions WHERE workspace_id=$1 AND document_id=$2 AND version=$3`, workspace(ctx), drift.SystemDesignID, *designVersion).Scan(&confirmed); err != nil {
 				return err
 			}
 			if !confirmed {

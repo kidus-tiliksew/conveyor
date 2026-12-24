@@ -695,9 +695,10 @@ func newNotificationService(st store.Backend, mailEnabled bool, publicURL string
 	}
 }
 
-// historyCorrectionTimeout bounds the history check of one workspace. The
-// check waits for locks before the daemon serves, so a lock that never clears
-// must end as a logged failure instead of a daemon that never starts.
+// historyCorrectionTimeout bounds each start-up repair of one workspace: the
+// archive repair, and then the history check. Both wait for locks before the
+// daemon serves, so a lock that never clears must end as a logged failure
+// instead of a daemon that never starts.
 const historyCorrectionTimeout = 60 * time.Second
 
 type workspaceHistoryRepairer interface {
@@ -707,11 +708,16 @@ type workspaceHistoryRepairer interface {
 
 // repairWorkspaceHistories runs the start-up repairs of each workspace. A
 // failure is logged and the next repair or workspace still runs, because the
-// next start tries again and a damaged history must not stop the daemon.
+// next start tries again and a damaged history must not stop the daemon. Each
+// repair has a deadline of its own that starts when it does, so a repair that
+// used all its time takes none from the next one.
 func repairWorkspaceHistories(ctx context.Context, st workspaceHistoryRepairer, workspaceIDs []string, timeout time.Duration, logf func(string, ...any)) {
 	for _, workspaceID := range workspaceIDs {
 		repairCtx := store.WithWorkspace(store.WithActor(ctx, store.SystemActor("startup-check")), workspaceID)
-		if err := st.CloseArchivedSystemDesignDrift(repairCtx); err != nil {
+		archiveCtx, cancel := context.WithTimeout(repairCtx, timeout)
+		err := st.CloseArchivedSystemDesignDrift(archiveCtx)
+		cancel()
+		if err != nil {
 			logf("close archived system design drift workspace=%s: %v", workspaceID, err)
 		}
 		correctionCtx, cancel := context.WithTimeout(repairCtx, timeout)

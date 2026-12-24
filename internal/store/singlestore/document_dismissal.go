@@ -10,14 +10,25 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
 
-// archiveDismissedDocumentTx shares the document lock with proposal and
-// confirmation writes. Projection and ordered audit events commit together
-// (req-document-archive REQ-1; component-document-corpus).
+// archiveDismissedDocumentTx archives a document whose only proposal was
+// dismissed and applies the archive effects. The document stays locked from the
+// dismissal, so no drift outcome that checks the document runs in between.
 func archiveDismissedDocumentTx(ctx context.Context, tx *sql.Tx, kind, id string, now time.Time) (bool, error) {
-	return archiveDismissedDocumentWithEventTx(ctx, tx, kind, id, now, insertWorkspaceEvent)
+	archived, err := archiveDismissedDocumentWithEventTx(ctx, tx, kind, id, now, insertWorkspaceEvent)
+	if err != nil || !archived {
+		return false, err
+	}
+	if err = applyArchiveEffectsTx(ctx, tx, kind, id, now); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
-// The migration-only writer preserves the pre-shard-key legacy event schema.
+// archiveDismissedDocumentWithEventTx shares the document lock with proposal
+// and confirmation writes. The archive record and its audit event commit
+// together. The migration calls it alone with its own event writer, because its
+// schema predates the current event table. The start-up repair covers the open
+// flags and drift of those documents.
 func archiveDismissedDocumentWithEventTx(ctx context.Context, tx *sql.Tx, kind, id string, now time.Time, appendEvent func(context.Context, *sql.Tx, core.Event) error) (bool, error) {
 	table, versions, idKey, flag := "requirements", "requirement_versions", "requirement_id", "retired"
 	switch kind {
