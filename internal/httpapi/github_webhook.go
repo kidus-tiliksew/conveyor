@@ -74,9 +74,15 @@ func (s *Server) receiveGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 	if installationMessage && workspace != "" {
 		connection, connectionErr = s.WorkspaceGitHubApps.GetWorkspaceGitHubAppStatus(ctx, workspace)
 	}
+	// The receipt time is taken before the secret is read. If the App is replaced
+	// in between, its connection is then later than this receipt, and the
+	// delivery does not count for the new App.
+	received := time.Now().UTC()
 	secret := ""
+	// verified is the App connection that the secret belongs to.
+	var verified time.Time
 	if workspace != "" {
-		secret, err = s.GitHubWebhooks.GetWorkspaceGitHubWebhookSecretForUse(ctx, workspace)
+		secret, verified, err = s.GitHubWebhooks.GetWorkspaceGitHubWebhookSecretForUse(ctx, workspace)
 		if err != nil && !errors.Is(err, store.ErrNotFound) {
 			log.Printf("GitHub webhook: workspace=%s read webhook secret: %v", workspace, err)
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal_error"})
@@ -99,8 +105,7 @@ func (s *Server) receiveGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal_error"})
 		return
 	}
-	received := time.Now().UTC()
-	accepted, err := s.GitHubWebhooks.RecordGitHubWebhookDelivery(ctx, workspace, deliveryID, event, received)
+	accepted, err := s.GitHubWebhooks.RecordGitHubWebhookDelivery(ctx, workspace, deliveryID, event, received, verified)
 	if err != nil {
 		log.Printf("GitHub webhook: workspace=%s delivery=%s event=%s record: %v", workspace, deliveryID, event, err)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal_error"})

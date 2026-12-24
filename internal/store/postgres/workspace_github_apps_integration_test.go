@@ -2,13 +2,17 @@ package postgres
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"github.com/jackc/pgx/v5"
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/store/storetest"
 	"reflect"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestWorkspaceGitHubAppEncryptedLedgerIntegration(t *testing.T) {
@@ -181,4 +185,115 @@ func TestWorkspaceGitHubAppMigrationGuard(t *testing.T) {
 		t.Fatal(err)
 	}
 	requireApp(newStore(old.pool), "restart", []string{"deployment_status"})
+}
+
+// TestWebhookConnectionRace runs a replacement and a delivery against each
+// other on the workspace lock, with every wait read from the server's lock view.
+func TestWebhookConnectionRace(t *testing.T) {
+	st := conformanceStore(t)
+	ctx, cancel := context.WithTimeout(store.WithActor(t.Context(), store.SystemActor()), time.Minute)
+	t.Cleanup(cancel)
+	race := &decisionClockRace{st: st, ctx: ctx}
+	storetest.RunWebhookConnectionRace(t, storetest.WebhookConnectionRace{
+		Fixture: storetest.Fixture{Backend: st, Context: ctx, Workspace: "hook-race-" + strings.ToLower(core.NewTaskID())},
+		Hold: func(t *testing.T, workspace string, connectedAt time.Time) storetest.WebhookConnectionHold {
+			t.Helper()
+			tx, err := st.pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = tx.Rollback(context.WithoutCancel(ctx)) })
+			var held string
+			if err = tx.QueryRow(ctx, `SELECT id FROM workspaces WHERE id=$1 FOR UPDATE`, workspace).Scan(&held); err != nil {
+				t.Fatal(err)
+			}
+			if !connectedAt.IsZero() {
+				if tag, err := tx.Exec(ctx, `UPDATE workspace_github_apps SET connected_at=$2 WHERE workspace_id=$1`, workspace, connectedAt); err != nil || tag.RowsAffected() != 1 {
+					t.Fatalf("stage the connection: rows=%d err=%v", tag.RowsAffected(), err)
+				}
+			}
+			holder := tx.Conn().PgConn().PID()
+			return storetest.WebhookConnectionHold{
+				Blocked: func(call func() error) func() error {
+					t.Helper()
+					done := race.start(call)
+					waiter := race.awaitBlockedBy(t, holder, "SELECT id FROM workspaces WHERE id=$1 FOR UPDATE", done)
+					t.Logf("backend %d waits for the workspace lock that backend %d holds", waiter, holder)
+					return func() error { return race.finish(t, done, "the waiting call") }
+				},
+				Commit: func() {
+					t.Helper()
+					if err := tx.Commit(ctx); err != nil {
+						t.Fatal(err)
+					}
+				},
+			}
+		},
+		Mark: func(t *testing.T, workspace, deliveryID string) *time.Time {
+			t.Helper()
+			var mark *time.Time
+			if err := st.pool.QueryRow(ctx, `SELECT verified_connected_at FROM github_webhook_deliveries WHERE workspace_id=$1 AND delivery_id=$2`, workspace, deliveryID).Scan(&mark); err != nil {
+				t.Fatal(err)
+			}
+			return mark
+		},
+	})
+}
+
+// TestWebhookConnectionUpgrade upgrades a schema of its own from the previous
+// release.
+func TestWebhookConnectionUpgrade(t *testing.T) {
+	const version = 211
+	const workspace = "hook-upgrade"
+	st := newIdentityIntegrationStore(t, version-1)
+	st.ConfigureGitHubAppKeyEncryptionKey(bytes.Repeat([]byte{47}, 32))
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), workspace)
+	if _, err := st.BootstrapWorkspaceConfig(ctx, &config.Config{Workspace: workspace}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.StoreWorkspaceGitHubApp(ctx, workspace, core.WorkspaceGitHubAppCredential{WorkspaceGitHubAppStatus: core.WorkspaceGitHubAppStatus{AppID: 41, AppSlug: "upgrade-fixture", ClientID: "client"}, PrivateKey: "upgrade-app-private-key-material", WebhookSecret: "upgrade-webhook-secret-material"}); err != nil {
+		t.Fatal(err)
+	}
+	columns := func() (count int) {
+		t.Helper()
+		if err := st.pool.QueryRow(ctx, `SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='github_webhook_deliveries' AND column_name='verified_connected_at'`).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		return count
+	}
+	if columns() != 0 {
+		t.Fatal("the previous schema already holds the new column")
+	}
+	storetest.RunWebhookConnectionUpgrade(t, storetest.WebhookConnectionUpgrade{
+		Fixture: storetest.Fixture{Backend: st, Context: ctx, Workspace: workspace},
+		Insert: func(t *testing.T, workspace, deliveryID string, receivedAt time.Time) {
+			t.Helper()
+			if _, err := st.pool.Exec(ctx, `INSERT INTO github_webhook_deliveries (workspace_id,delivery_id,event,received_at) VALUES ($1,$2,'pull_request',$3)`, workspace, deliveryID, receivedAt); err != nil {
+				t.Fatal(err)
+			}
+		},
+		Migrate: func(t *testing.T) {
+			t.Helper()
+			if err := migrateControlPlaneToVersion(ctx, st.pool, 0); err != nil {
+				t.Fatal(err)
+			}
+			if columns() != 1 {
+				t.Fatal("the upgrade did not add the column")
+			}
+		},
+		Marks: func(t *testing.T, workspace string) map[string]*time.Time {
+			t.Helper()
+			rows, err := st.pool.Query(ctx, `SELECT delivery_id,verified_connected_at FROM github_webhook_deliveries WHERE workspace_id=$1`, workspace)
+			if err != nil {
+				t.Fatal(err)
+			}
+			marks := map[string]*time.Time{}
+			var id string
+			var mark *time.Time
+			if _, err = pgx.ForEachRow(rows, []any{&id, &mark}, func() error { marks[id] = mark; return nil }); err != nil {
+				t.Fatal(err)
+			}
+			return marks
+		},
+	})
 }

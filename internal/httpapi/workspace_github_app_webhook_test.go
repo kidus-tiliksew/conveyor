@@ -101,7 +101,7 @@ func TestWorkspaceGitHubWebhookSettings(t *testing.T) {
 	if len(first.Secret) != 64 || first.ReceiverURL != before.Webhook.ReceiverURL || len(first.Events) != 7 {
 		t.Fatalf("created secret response=%+v", first)
 	}
-	stored, err := st.GetWorkspaceGitHubWebhookSecretForUse(store.WithWorkspace(t.Context(), "alpha"), "alpha")
+	stored, connectedAt, err := st.GetWorkspaceGitHubWebhookSecretForUse(store.WithWorkspace(t.Context(), "alpha"), "alpha")
 	if err != nil || stored != first.Secret {
 		t.Fatalf("stored secret differs: err=%v", err)
 	}
@@ -109,7 +109,7 @@ func TestWorkspaceGitHubWebhookSettings(t *testing.T) {
 	if !afterSecret.Webhook.SecretConfigured || afterSecret.Webhook.Configured {
 		t.Fatalf("webhook after a secret=%+v", afterSecret.Webhook)
 	}
-	if _, err := st.RecordGitHubWebhookDelivery(t.Context(), "alpha", "first-delivery", "ping", time.Now()); err != nil {
+	if _, err := st.RecordGitHubWebhookDelivery(store.WithWorkspace(t.Context(), "alpha"), "alpha", "first-delivery", "ping", time.Now(), connectedAt); err != nil {
 		t.Fatal(err)
 	}
 	if delivered := read(); !delivered.Webhook.Configured || delivered.Webhook.LastDeliveryAt == nil || delivered.Webhook.SilenceActive == nil || *delivered.Webhook.SilenceActive {

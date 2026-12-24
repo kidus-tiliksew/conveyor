@@ -66,7 +66,7 @@ func (s *Store) StoreWorkspaceGitHubApp(ctx context.Context, id string, app core
 		return core.WorkspaceGitHubAppStatus{}, translateBackendConflict(err)
 	}
 	ciphertext := a.Seal(nil, nonce, []byte(app.PrivateKey), []byte("workspace-app:"+id))
-	result := core.WorkspaceGitHubAppStatus{Connected: true, WorkspaceID: id, AppID: app.AppID, AppSlug: app.AppSlug, ClientID: app.ClientID, ConnectedBy: store.ActorFromContext(ctx).ID, ConnectedAt: time.Now().UTC().Truncate(time.Microsecond)}
+	result := core.WorkspaceGitHubAppStatus{Connected: true, WorkspaceID: id, AppID: app.AppID, AppSlug: app.AppSlug, ClientID: app.ClientID, ConnectedBy: store.ActorFromContext(ctx).ID}
 	err = s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
 		var locked string
 		if err := tx.QueryRow(ctx, `SELECT id FROM workspaces WHERE id=$1 FOR UPDATE`, id).Scan(&locked); err != nil {
@@ -75,11 +75,20 @@ func (s *Store) StoreWorkspaceGitHubApp(ctx context.Context, id string, app core
 			}
 			return err
 		}
-		var count int
-		if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM workspace_github_apps WHERE workspace_id=$1`, id).Scan(&count); err != nil {
+		kind := "workspace.github_app_replaced"
+		var replaced time.Time
+		err := tx.QueryRow(ctx, `SELECT connected_at FROM workspace_github_apps WHERE workspace_id=$1`, id).Scan(&replaced)
+		if errors.Is(err, pgx.ErrNoRows) {
+			kind = "workspace.github_app_connected"
+		} else if err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, `INSERT INTO workspace_github_apps (workspace_id,app_id,app_slug,client_id,private_key_nonce,private_key_ciphertext,connected_by,connected_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (workspace_id) DO UPDATE SET app_id=EXCLUDED.app_id,app_slug=EXCLUDED.app_slug,client_id=EXCLUDED.client_id,private_key_nonce=EXCLUDED.private_key_nonce,private_key_ciphertext=EXCLUDED.private_key_ciphertext,connected_by=EXCLUDED.connected_by,connected_at=EXCLUDED.connected_at,installation_id=NULL,installation_account=NULL,installation_recorded_at=NULL,installation_events=NULL,pending_installation_id=NULL`, id, app.AppID, app.AppSlug, app.ClientID, nonce, ciphertext, result.ConnectedBy, result.ConnectedAt)
+		// The time is taken under the lock, so every delivery that an earlier
+		// lock holder recorded is older than this connection.
+		if result.ConnectedAt, err = store.NextGitHubAppConnectedAt(ctx, time.Now, replaced); err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `INSERT INTO workspace_github_apps (workspace_id,app_id,app_slug,client_id,private_key_nonce,private_key_ciphertext,connected_by,connected_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (workspace_id) DO UPDATE SET app_id=EXCLUDED.app_id,app_slug=EXCLUDED.app_slug,client_id=EXCLUDED.client_id,private_key_nonce=EXCLUDED.private_key_nonce,private_key_ciphertext=EXCLUDED.private_key_ciphertext,connected_by=EXCLUDED.connected_by,connected_at=EXCLUDED.connected_at,installation_id=NULL,installation_account=NULL,installation_recorded_at=NULL,installation_events=NULL,pending_installation_id=NULL`, id, app.AppID, app.AppSlug, app.ClientID, nonce, ciphertext, result.ConnectedBy, result.ConnectedAt)
 		if err != nil {
 			return err
 		}
@@ -87,10 +96,6 @@ func (s *Store) StoreWorkspaceGitHubApp(ctx context.Context, id string, app core
 		// replacement without one removes it (component-identity-membership).
 		if err := s.storeWebhookSecretTx(ctx, tx, id, app.WebhookSecret, result.ConnectedAt); err != nil {
 			return err
-		}
-		kind := "workspace.github_app_connected"
-		if count > 0 {
-			kind = "workspace.github_app_replaced"
 		}
 		return s.appendAppEvent(ctx, q, kind, result)
 	})

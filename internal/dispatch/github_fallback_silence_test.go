@@ -106,6 +106,7 @@ func TestGitHubFallbackSilenceStartsAndLocalDeliveryStopsIt(t *testing.T) {
 	if lines := f.errorLines(silenceStartedLine); len(lines) != 1 {
 		t.Fatalf("start lines=%v, want one warning", f.lines)
 	}
+	f.deliveredAt(f.clock.Now())
 	f.fallback.WebhookDelivered("test")
 	if s := f.await("delivered"); s.armed || f.fallback.SilenceActive("test") {
 		t.Fatalf("delivered step=%+v active=%t, want stopped", s, f.fallback.SilenceActive("test"))

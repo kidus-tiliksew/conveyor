@@ -377,6 +377,11 @@ func (s *Store) migrateFiles(ctx context.Context, files []migration) error {
 				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)
 			}
 		}
+		if file.version == webhookDeliveryConnectionMigrationVersion {
+			if err := s.migrateWebhookDeliveryConnection(ctx); err != nil {
+				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)
+			}
+		}
 		if file.version == forumMigrationVersion {
 			// After every 0064 statement and before the ledger row, so a stop
 			// in between replays both the DDL and this seed step.
@@ -662,6 +667,18 @@ var failedPolishReviewColumns = []nullableColumn{
 	{"work_orders", "polish_failure_review_enabled", "TINYINT(1) NULL"},
 	{"work_orders", "failed_polish_context_id", "VARCHAR(256) NULL"},
 	{"work_orders", "failed_polish_feedback", "LONGTEXT NULL"},
+}
+
+// migrateWebhookDeliveryConnection adds the connection column and marks the
+// deliveries that the current App has received. An older delivery stays NULL,
+// because nothing shows which App sent it. Both steps are safe to repeat, so an
+// interrupted startup runs them again.
+func (s *Store) migrateWebhookDeliveryConnection(ctx context.Context) error {
+	if err := s.addNullableColumns(ctx, webhookDeliveryConnectionColumn); err != nil {
+		return err
+	}
+	_, err := s.db.ExecContext(ctx, `UPDATE github_webhook_deliveries d JOIN workspace_github_apps a ON a.workspace_id=d.workspace_id SET d.verified_connected_at=a.connected_at WHERE d.verified_connected_at IS NULL AND d.received_at>=a.connected_at`)
+	return err
 }
 
 // addNullableColumns adds each missing column behind an information_schema
