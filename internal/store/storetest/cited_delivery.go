@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
 	"regexp"
 	"slices"
@@ -476,14 +477,14 @@ type CitedDeliveryReads struct {
 }
 
 // citedTextColumns match the columns that hold a task body, a plan, a design
-// text, or a snapshot, and the forms that select every column.
+// text, or a snapshot, and the forms that select every column of such a table.
 var citedTextColumns = map[string]*regexp.Regexp{
 	"task body":            regexp.MustCompile(`(?i)\bbody\b`),
 	"plan":                 regexp.MustCompile(`(?i)\btask_specs\b`),
 	"document content":     regexp.MustCompile(`(?i)\bcontent\b`),
 	"requirement snapshot": regexp.MustCompile(`(?i)\bserved_requirement_snapshot\b`),
 	"governance snapshot":  regexp.MustCompile(`(?i)\bgovernance_snapshots\b`),
-	"every column":         regexp.MustCompile(`(?i)(select|returning)\s+(\w+\.)?\*`),
+	"every column":         regexp.MustCompile(`(?i)(select[^;()]*[\s.,]\*[^;()]*\bfrom\s+(tasks|work_orders|task_specs|system_design_versions|governance_snapshots)\b|returning\s+(\w+\.)?\*)`),
 }
 
 // requireNoTextColumns fails when a statement selects one of the named text
@@ -526,10 +527,14 @@ func RunCitedDeliveryReads(t *testing.T, factory Factory, reads CitedDeliveryRea
 	requireOK(t, err)
 	// A child without a plan of its own follows the approved parent plan.
 	requireOK(t, st.ApproveSpecVersion(f.Context, parent.ID, plan.Version))
-	child := func(stage core.Stage) core.WorkOrder {
+	children := 0
+	child := func(t *testing.T, stage core.Stage) core.WorkOrder {
 		t.Helper()
+		// One live task can come from each entry of a parent plan.
+		children++
+		origin := fmt.Sprintf("SUB-%d", children)
 		task := citedDeliveryTask(t, f.Fixture, stage, func(task *core.Task) {
-			task.ParentTaskID, task.OriginSpecVersion, task.OriginSubID = parent.ID, 1, "SUB-1"
+			task.ParentTaskID, task.OriginSpecVersion, task.OriginSubID = parent.ID, 1, origin
 			if stage == core.StageVerify {
 				task.ReviewedHeadSHA = "submitted-head"
 				task.SetupContract.VerifyStage = true
@@ -546,6 +551,7 @@ func RunCitedDeliveryReads(t *testing.T, factory Factory, reads CitedDeliveryRea
 	request := func(session string) core.WorkOrderClaim {
 		return core.WorkOrderClaim{ClaimantID: claimant, OwnerUserID: f.operator, SessionID: session, ClientToken: session + "-token", Agent: "codex", Model: "model", Lease: time.Hour, ExecutionTimeout: 2 * time.Hour}
 	}
+	const eventInsert = "insert\\s+into\\s+`?events"
 	observe := func(order core.WorkOrder) string {
 		t.Helper()
 		stored, err := st.GetWorkOrder(f.Context, order.ID)
@@ -560,7 +566,7 @@ func RunCitedDeliveryReads(t *testing.T, factory Factory, reads CitedDeliveryRea
 	t.Run("control", func(t *testing.T) {
 		// The full reads select every column that the cases below forbid, so
 		// the recorder and the patterns do see them.
-		order := child(core.StageVerify)
+		order := child(t, core.StageVerify)
 		reads.Reset()
 		_, err := reads.Recorded.GetWorkOrder(f.Context, order.ID)
 		requireOK(t, err)
@@ -579,7 +585,7 @@ func RunCitedDeliveryReads(t *testing.T, factory Factory, reads CitedDeliveryRea
 	})
 
 	t.Run("rollback", func(t *testing.T) {
-		order := child(core.StageImplement)
+		order := child(t, core.StageImplement)
 		before := observe(order)
 		repair := reads.FailRecords(t)
 		claimed, err := reads.Claim(person, order.ID, request("rollback-"+order.ID))
@@ -602,7 +608,7 @@ func RunCitedDeliveryReads(t *testing.T, factory Factory, reads CitedDeliveryRea
 	})
 
 	t.Run("observation", func(t *testing.T) {
-		order := child(core.StageImplement)
+		order := child(t, core.StageImplement)
 		claimed, err := reads.Claim(person, order.ID, request("observed-"+order.ID))
 		requireOK(t, err)
 		snapshot := core.ContextSnapshot{Schema: 1, Workspace: f.Workspace, TaskID: order.TaskID}
@@ -624,12 +630,12 @@ func RunCitedDeliveryReads(t *testing.T, factory Factory, reads CitedDeliveryRea
 		}
 		first, statements := write()
 		requireNoTextColumns(t, "observation write", statements)
-		if first.ID == "" || statementIndex(statements, `insert\s+into\s+events`) < 0 {
+		if first.ID == "" || statementIndex(statements, eventInsert) < 0 {
 			t.Fatalf("observation %q inserted no event: %q", first.ID, statements)
 		}
 		replay, statements := write()
 		requireNoTextColumns(t, "observation replay", statements)
-		if replay.ID != first.ID || !replay.ObservedAt.Equal(first.ObservedAt) || statementIndex(statements, `insert\s+into\s+events`) >= 0 {
+		if replay.ID != first.ID || !replay.ObservedAt.Equal(first.ObservedAt) || statementIndex(statements, eventInsert) >= 0 {
 			t.Fatalf("replay = %q at %s with %q, want the first receipt and no insert", replay.ID, replay.ObservedAt, statements)
 		}
 		events, err := st.ListEvents(f.Context, order.TaskID)
@@ -649,7 +655,7 @@ func RunCitedDeliveryReads(t *testing.T, factory Factory, reads CitedDeliveryRea
 		// Both claims exist before the recorded store reads them, as after a
 		// restart. The older one saved no record.
 		for _, saved := range []bool{true, false} {
-			order := child(core.StageImplement)
+			order := child(t, core.StageImplement)
 			session := "restart-" + order.ID
 			var claimed core.WorkOrder
 			var err error
@@ -702,7 +708,7 @@ func RunCitedDeliveryReads(t *testing.T, factory Factory, reads CitedDeliveryRea
 	}
 
 	t.Run("acknowledgement", func(t *testing.T) {
-		order := child(core.StageVerify)
+		order := child(t, core.StageVerify)
 		claimed, err := reads.Claim(person, order.ID, request("acknowledged-"+order.ID))
 		requireOK(t, err)
 		claimed.PreparedDelivery = nil
@@ -733,7 +739,7 @@ func RunCitedDeliveryReads(t *testing.T, factory Factory, reads CitedDeliveryRea
 		other := f.member(t, f.Workspace, "cited-other", core.WorkspaceRoleExecutor)
 		claimed := func() core.WorkOrder {
 			t.Helper()
-			order := child(core.StageImplement)
+			order := child(t, core.StageImplement)
 			_, err := taskops.New(st).SetAssignee(f.ctx, order.TaskID, "", connection.ID)
 			requireOK(t, err)
 			claim := request("companion-" + order.ID)
