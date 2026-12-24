@@ -13,8 +13,9 @@ import (
 )
 
 // AuthorizeDeployment derives deployment authority from the active account's
-// current operator bindings in workspaces that are not archived. Persisted credential scope is only a protocol
-// boundary and never sufficient authority on its own.
+// current operator bindings in workspaces that are not archived. Persisted
+// credential scope is only a protocol boundary and never sufficient authority
+// on its own.
 func (s *Store) AuthorizeDeployment(ctx context.Context, userID string, capability core.Capability) (bool, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "AuthorizeDeployment")
 	// Deployment-scoped calls are restricted to live workspace operators, but

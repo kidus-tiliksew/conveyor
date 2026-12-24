@@ -22,9 +22,9 @@ type workspaceActivity struct {
 // `workspace` notice in the workspace (component-http-api invariant 30). Each
 // notice reads the workspace's archive state once, and an idle stream reads
 // nothing; the middleware's credential and workspace reads are its only other
-// statements (component-http-api,
-// "Workspace change stream"; feature-quiet-idle-runtime, "Pushed task
-// streams and `await_review`"; req-quiet-idle-runtime AC-1.2, AC-2.2).
+// statements (component-http-api, "Workspace change stream";
+// feature-quiet-idle-runtime, "Pushed task streams and `await_review`";
+// req-quiet-idle-runtime AC-1.2, AC-2.2).
 func (s *Server) streamWorkspaceChanges(w http.ResponseWriter, r *http.Request) {
 	workspace, _ := store.WorkspaceFromContext(r.Context())
 	flusher, ok := w.(http.Flusher)
