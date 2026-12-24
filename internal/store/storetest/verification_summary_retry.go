@@ -55,6 +55,7 @@ func runVerificationSummaryRetry(t *testing.T, fresh func(*testing.T) Fixture) {
 		{"SummaryMarkers", runSummaryMarkers},
 		{"SummaryReplay", runSummaryReplay},
 		{"SummaryBusy", runSummaryBusy},
+		{"SummaryHeldTask", runSummaryHeldTask},
 		{"SummaryRaces", runSummaryRaces},
 		{"SummaryBlockedReader", runSummaryBlockedReader},
 		{"SummaryAttempt", runSummaryAttempt},
@@ -827,6 +828,41 @@ func runSummaryBusy(t *testing.T, fresh func(*testing.T) Fixture) {
 	})
 }
 
+// While an evidence write holds the task's row, a repair pass with a due round
+// reports the key as busy and leaves nothing locked, so the write can still take
+// the pull request's lock. The other order would have the two wait for each
+// other. The pass starts the round once the row is free.
+func runSummaryHeldTask(t *testing.T, fresh func(*testing.T) Fixture) {
+	x := fresh(t)
+	if !x.DeliveryPassSkipsHeldKeys {
+		t.Skip("the memory store serializes every delivery command on one mutex")
+	}
+	if x.HoldTaskRow == nil || x.HoldDeliveryKey == nil {
+		t.Fatal("fixture cannot hold a task's row and a delivery key")
+	}
+	c := newSummaryCase(t, x, 1)
+	scheduled := c.failRound(t, summaryStart())
+	before := c.snapshotAll(t)
+	releaseRow := sync.OnceFunc(x.HoldTaskRow(t, c.v.ctx, c.v.access.TaskID))
+	defer releaseRow()
+	if err, _ := c.reconcile(t, *scheduled.NextAttemptAt); !errors.Is(err, store.ErrVerificationDeliveryBusy) {
+		t.Fatalf("a pass beside a held task row returned %v, want the busy error", err)
+	}
+	// Well under the database's own lock timeout, so a lock the pass left
+	// behind fails the case here.
+	bounded, cancel := context.WithTimeout(c.v.ctx, 10*time.Second)
+	defer cancel()
+	x.HoldDeliveryKey(t, bounded, store.VerificationDeliveryKey(c.args.Repository, c.args.PullRequestNumber))()
+	releaseRow()
+	if after := c.snapshotAll(t); after != before {
+		t.Fatalf("a busy pass changed\n%s\nto\n%s", before, after)
+	}
+	c.reconcileOK(t, *scheduled.NextAttemptAt)
+	if d := c.read(t); d.State != "pending" || !c.job(t).Active() {
+		t.Fatalf("after the row was free: %+v", d)
+	}
+}
+
 // Concurrent acts on one failed summary start one round.
 func runSummaryRaces(t *testing.T, fresh func(*testing.T) Fixture) {
 	race := func(acts ...func() error) []error {
@@ -873,8 +909,7 @@ func runSummaryRaces(t *testing.T, fresh func(*testing.T) Fixture) {
 		c := newSummaryCase(t, fresh(t), 1)
 		scheduled := c.failRound(t, summaryStart())
 		job := c.job(t)
-		// The two writers take the same locks. A deadline well under the
-		// database's own lock timeout fails the case if one blocks the other.
+		// The two writers take the same locks, so neither may wait long.
 		person, cancel := context.WithTimeout(c.person("usr-one"), 20*time.Second)
 		defer cancel()
 		errs := race(

@@ -364,6 +364,17 @@ func TestSingleStoreConformanceIntegration(t *testing.T) {
 					t.Fatal(err)
 				}
 				if err = lockKey(ctx, tx, verificationDeliveryLockName(ws, key)); err != nil {
+					t.Fatalf("take the delivery lock: %v", err)
+				}
+				return func() { _ = tx.Rollback() }
+			}, HoldTaskRow: func(t *testing.T, ctx context.Context, taskID string) func() {
+				t.Helper()
+				tx, err := st.db.BeginTx(ctx, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var id string
+				if err = tx.QueryRowContext(ctx, `SELECT id FROM tasks WHERE workspace_id=? AND id=? FOR UPDATE`, ws, taskID).Scan(&id); err != nil {
 					t.Fatal(err)
 				}
 				return func() { _ = tx.Rollback() }

@@ -240,6 +240,17 @@ func TestPostgresConformanceIntegration(t *testing.T) {
 					t.Fatal(err)
 				}
 				if err = lockVerificationDeliveryTx(ctx, tx, key); err != nil {
+					t.Fatalf("take the delivery lock: %v", err)
+				}
+				return func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }
+			}, HoldTaskRow: func(t *testing.T, ctx context.Context, taskID string) func() {
+				t.Helper()
+				tx, err := st.pool.Begin(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var id string
+				if err = tx.QueryRow(ctx, `SELECT id FROM tasks WHERE workspace_id=$1 AND id=$2 FOR UPDATE`, workspace, taskID).Scan(&id); err != nil {
 					t.Fatal(err)
 				}
 				return func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }

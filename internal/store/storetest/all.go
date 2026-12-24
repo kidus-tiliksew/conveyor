@@ -47,6 +47,9 @@ type Fixture struct {
 	// of its own and returns once it holds the lock; release ends that
 	// transaction. A backend that sets DeliveryPassSkipsHeldKeys provides it.
 	HoldDeliveryKey func(t *testing.T, ctx context.Context, key string) (release func())
+	// HoldTaskRow locks one task's row the same way, as an evidence write does
+	// before it asks for the pull request's delivery lock.
+	HoldTaskRow func(t *testing.T, ctx context.Context, taskID string) (release func())
 	// SummaryWorker returns the daemon's registration of the verification
 	// summary job over st, with GitHub and its App replaced by forge. storetest
 	// cannot import dispatch, because dispatch tests import storetest. The
