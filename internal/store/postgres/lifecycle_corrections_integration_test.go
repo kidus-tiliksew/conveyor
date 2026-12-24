@@ -67,7 +67,9 @@ func refuseCorrectionInserts(t *testing.T, pool *pgxpool.Pool, nth int) (attempt
 	exec(`CREATE SEQUENCE correction_attempts`)
 	exec(fmt.Sprintf(`CREATE FUNCTION refuse_correction() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-	IF NEW.kind = '%s' AND nextval('correction_attempts') >= %d THEN RAISE EXCEPTION 'correction insert refused by the fixture'; END IF;
+	IF NEW.kind = '%s' THEN
+		IF nextval('correction_attempts') >= %d THEN RAISE EXCEPTION 'correction insert refused by the fixture'; END IF;
+	END IF;
 	RETURN NEW;
 END $$`, store.TaskHistoryCorrected, nth))
 	exec(`CREATE TRIGGER refuse_correction BEFORE INSERT ON events FOR EACH ROW EXECUTE FUNCTION refuse_correction()`)
@@ -101,8 +103,9 @@ func TestLifecycleCorrectionRollbackIntegration(t *testing.T) {
 }
 
 // awaitCorrectionWaiter returns once a session waits for the workspace's
-// correction lock, and fails when done answers first.
-func awaitCorrectionWaiter[T any](t *testing.T, st *Store, workspace string, done <-chan T) {
+// correction lock, and fails when done answers first. Without done it returns
+// once no session waits, so a cancelled waiter is not taken for the next one.
+func awaitCorrectionWaiter(t *testing.T, st *Store, workspace string, done <-chan correctionOutcome) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
@@ -111,7 +114,7 @@ func awaitCorrectionWaiter[T any](t *testing.T, st *Store, workspace string, don
 		case result := <-done:
 			t.Fatalf("the repair finished without waiting for the workspace lock: %+v", result)
 		case <-ctx.Done():
-			t.Fatal("no session waited for the workspace lock")
+			t.Fatalf("the workspace lock never reached the state waited=%t", done != nil)
 		default:
 		}
 		var waiting bool
@@ -122,7 +125,7 @@ func awaitCorrectionWaiter[T any](t *testing.T, st *Store, workspace string, don
 				AND objid::bigint=(hashtextextended($1,0)&4294967295))`, "conveyor:lifecycle-corrections:"+workspace).Scan(&waiting); err != nil {
 			t.Fatal(err)
 		}
-		if waiting {
+		if waiting == (done != nil) {
 			return
 		}
 	}
@@ -164,6 +167,7 @@ func TestLifecycleCorrectionLockIntegration(t *testing.T) {
 	if got := <-ended; got.err == nil || got.written != 0 {
 		t.Fatalf("a run whose context ended returned %+v, want an error", got)
 	}
+	awaitCorrectionWaiter(t, st, workspace, nil)
 
 	waiting := run(ctx)
 	awaitCorrectionWaiter(t, st, workspace, waiting)
