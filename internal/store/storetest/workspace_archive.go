@@ -1291,6 +1291,17 @@ func runArchiveCompanion(t *testing.T, factory Factory) {
 	_, err = st.RevokeCompanionConnection(c.ctx, c.Workspace, early.ID)
 	requireOK(t, err)
 	requireToken("a live token", kept.BearerToken, &kept)
+	hooked, err := st.CreateCompanionConnection(c.ctx, c.Workspace, store.CompanionConnectionInput{Name: "Hooked", OwnerUserID: c.operator, WebhookURL: "https://hooks.example.test/archive", SubscribedEventTypes: []string{store.CompanionEventGateResolved}})
+	requireOK(t, err)
+	// A webhook delivery reads its target right before each request.
+	requireTarget := func(phase string, want bool) {
+		t.Helper()
+		targets, err := st.ListCompanionWebhookTargets(c.Context, c.Workspace, store.CompanionEventGateResolved)
+		if err != nil || len(targets) != 0 != want || want && targets[0].ID != hooked.ID {
+			t.Fatalf("%s: webhook targets = %+v err=%v, want the connection: %t", phase, targets, err, want)
+		}
+	}
+	requireTarget("before the archive", true)
 
 	state, err := st.ArchiveWorkspace(owner, c.Workspace, c.Workspace)
 	if err != nil || !state.Changed {
@@ -1300,6 +1311,7 @@ func runArchiveCompanion(t *testing.T, factory Factory) {
 		requireToken("a token of an archived workspace", token, nil)
 	}
 	requireToken("a token of another workspace", foreign.BearerToken, &foreign)
+	requireTarget("during the archive", false)
 	_, err = ClaimWorkOrder(c.Context, st, waiting.ID, c.companionClaim(kept, ""))
 	c.requireClaimRefused(t, "a claim during the archive", err)
 	if _, err := st.GetCompanionConnection(c.Context, c.Workspace, kept.ID); err != nil {
@@ -1315,6 +1327,7 @@ func runArchiveCompanion(t *testing.T, factory Factory) {
 		t.Fatalf("restore = %+v err=%v", state, err)
 	}
 	requireToken("the untouched token after the restore", kept.BearerToken, &kept)
+	requireTarget("after the restore", true)
 	requireToken("the new token after the restore", next.BearerToken, &rotated)
 	requireToken("a token revoked before the archive", early.BearerToken, nil)
 	requireToken("a token revoked during the archive", late.BearerToken, nil)
