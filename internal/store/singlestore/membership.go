@@ -288,6 +288,21 @@ func (s *Store) RevokeWorkspaceInvitation(ctx context.Context, email, workspaceI
 		if n == 0 {
 			return store.ErrNotFound
 		}
+		// The person's link must stop working with the invitation, and a link
+		// does not record which invitation or act issued it. So every unused link
+		// of the address ends, also one that names an account. Another workspace
+		// that still invites the address can send a fresh link. The claim also
+		// ends a link that was committed a moment ago and that the update cannot
+		// see yet.
+		if _, err := claimKey(ctx, tx, signInLinkClaimKey(email)); err != nil {
+			return translateBackendConflict(err)
+		}
+		if _, err := tx.ExecContext(ctx, "UPDATE invitation_signin_tokens SET redeemed_at=CURRENT_TIMESTAMP(6) WHERE email=? AND redeemed_at IS NULL", email); err != nil {
+			return translateBackendConflict(err)
+		}
+		if err := setClaim(ctx, tx, signInLinkClaimKey(email), signInLinkClaimNone); err != nil {
+			return translateBackendConflict(err)
+		}
 		_, err = appendWorkspaceEvent(ctx, tx, workspaceID, "workspace.membership_revoked", map[string]any{"workspace_id": workspaceID, "email": email, "invitation": true, "revoked_by": c.OwnerUserID})
 		return translateBackendConflict(err)
 	})

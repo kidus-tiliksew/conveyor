@@ -1179,6 +1179,17 @@ func (m *volatileMemory) RevokeWorkspaceInvitation(ctx context.Context, email, w
 		return fmt.Errorf("%w: workspace membership invitation", ErrNotFound)
 	}
 	delete(m.invitations, key)
+	// The person's link must stop working with the invitation, and a link does
+	// not record which invitation or act issued it. So every unused link of the
+	// address ends, also one that names an account. Another workspace that still
+	// invites the address can send a fresh link.
+	now := time.Now().UTC()
+	for linkID, link := range m.signInLinks {
+		if link.Email == email && link.RedeemedAt == nil {
+			link.RedeemedAt = timePtr(now)
+			m.signInLinks[linkID] = link
+		}
+	}
 	m.workspaceEventLocked(ctx, workspaceID, core.Event{Kind: "workspace.membership_revoked", Payload: core.JSONPayload(map[string]any{
 		"workspace_id": workspaceID, "email": email, "invitation": true, "revoked_by": credential.OwnerUserID,
 	})})
