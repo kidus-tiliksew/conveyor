@@ -661,13 +661,21 @@ func (d *Dispatcher) ReadMergeReadiness(ctx context.Context, task core.Task) (Me
 	return result, err
 }
 
-// mergedOnly selects reconciliation, the gate-on sweep and a check delivery:
-// it never dispatches a conflict fix, begins an approved-task refresh, or
-// appends merge.blocked (component-submission-merge). Past the merged
-// short-circuit it applies only the gate step to a task waiting at
-// merge_approval (refreshMovedGateHeadLocked). Without it the read is the
-// public readiness read, which starts nothing at the gate.
-func (d *Dispatcher) readMergeReadinessLocked(ctx context.Context, task core.Task, mergedOnly bool) (MergeReadiness, error) {
+// readMergeReadinessLocked reads one task's pull request and acts on the
+// answer. background selects the read that no person asked for: the gate-on
+// sweep, a check delivery and a push to the base branch. Both reads complete
+// a merge that already happened, and both start the conflict fix of an
+// approved task, because a conflict needs an agent whoever finds it. Past
+// that they differ:
+//
+//   - A task waiting at merge_approval gets the gate step from a background
+//     read (refreshMovedGateHeadLocked) and a side-effect-free peek from a
+//     person's read. Neither starts a conflict fix there.
+//   - A background read acts on an unmerged task only while the task loaded
+//     here is approved with its merge gate on and has a recorded approved
+//     commit. It never starts the refresh of a moved head and never binds an
+//     approval, because a person decides that merge.
+func (d *Dispatcher) readMergeReadinessLocked(ctx context.Context, task core.Task, background bool) (MergeReadiness, error) {
 	var result MergeReadiness
 	current, err := d.Store.GetTask(ctx, task.ID)
 	if err != nil {
@@ -720,23 +728,26 @@ func (d *Dispatcher) readMergeReadinessLocked(ctx context.Context, task core.Tas
 	}
 	// A merge_approval gate answers the side-effect-free peek, which offers
 	// the one-act merge only at MERGEABLE (DEC-64(2,3)).
-	if !mergedOnly && current.State == core.TaskAwaiting && current.GateKind == core.GateKindMergeApproval {
+	if !background && current.State == core.TaskAwaiting && current.GateKind == core.GateKindMergeApproval {
 		result.State, err = d.peekGateMergeReadinessLocked(ctx, current, pr)
 		return result, err
 	}
-	// The gate-on sweep (mergedOnly) and a merge-gate wait start no conflict
-	// fix and bind no approval: a conflict fix or an approved-task refresh
-	// would bind an approval the operator never gave. The sweep and a check
-	// delivery reconcile a task waiting at merge_approval through the one
-	// gate step, which starts the refresh of a moved head and records no
-	// approval (req-review-gates-evidence AC-4.7; DEC-185(3)). The public
-	// read above answers the gate peek and starts nothing. Other reads keep
-	// the existing conflict and refresh path.
-	if mergedOnly || current.State == core.TaskAwaiting {
-		if mergedOnly {
+	// A task waiting for a person starts no conflict fix and binds no
+	// approval: either one would act on an approval the person never gave. A
+	// background read still applies the one gate step, which starts the
+	// refresh of a moved head and records no approval.
+	if current.State == core.TaskAwaiting {
+		if background {
 			_, err = d.refreshMovedGateHeadLocked(ctx, current, pr)
 		}
 		return result, err
+	}
+	// The caller listed the task before it took the lock, so only the task
+	// loaded here decides whether a background read can write. An old row
+	// approved without a recorded commit also stays as it is: the fix needs
+	// an approved commit to start from, and this read must not choose one.
+	if background && (current.State != core.TaskApproved || !current.MergeApproval || current.ApprovedHeadSHA == "") {
+		return result, nil
 	}
 	// A queued or claimed conflict-fix order owns the conflict episode and its
 	// refresh: readiness stays pending and mutates nothing until the order's
@@ -764,6 +775,12 @@ func (d *Dispatcher) readMergeReadinessLocked(ctx context.Context, task core.Tas
 	}
 	if err = d.clearMergeConflictEpisode(ctx, current, result.State, pr.HeadSHA); err != nil {
 		return result, err
+	}
+	// The episode ends above on every read, or a retry budget that a
+	// background read spent would hold back the fix of a later conflict. The
+	// refresh of a moved head waits for a person's read or merge act.
+	if background {
+		return result, nil
 	}
 	if approved != "" && pr.HeadSHA != "" && approved != pr.HeadSHA {
 		rebound, refreshErr := d.beginRefreshLocked(ctx, current, pr, "head-changed", false)
@@ -1839,7 +1856,8 @@ func (d *Dispatcher) hasRecoverableApprovedReview(ctx context.Context, task core
 var mergeReadinessTaskStates = []core.TaskState{core.TaskClaiming, core.TaskQueued, core.TaskRunning, core.TaskAwaiting, core.TaskApproved}
 
 // ReconcileMergeReadiness sweeps gate-on approved and merge-gate tasks for an
-// already-merged pull request, then recovers gate-off accepted reviews whose
+// already-merged pull request, an approved task's conflict and a moved head at
+// the merge gate, then recovers gate-off accepted reviews whose
 // approved-to-merge edge was interrupted. The gate-on pass never requests a
 // merge. Every candidate is revalidated under the task side-effect lock. A
 // failed task is logged and the sweep continues.
@@ -1919,10 +1937,11 @@ func (d *Dispatcher) reconcileMergeReadiness(ctx context.Context, stopOnRateLimi
 }
 
 // reconcileMergeReadinessTask runs both passes of ReconcileMergeReadiness for
-// one task, unchanged; a check delivery applies it to each task whose head
-// matches (component-submission-merge, Merge readiness from webhook
-// deliveries). It reports whether the task's state changed and the error of
-// the pass that failed, prefixed as the sweep logs it.
+// one task, unchanged. A check delivery applies it to each task whose head
+// matches, and a push to a base branch applies it to each approved task on
+// that branch. Either pass can start the conflict fix of an approved task. It
+// reports whether the task's state changed and the error of the pass that
+// failed, prefixed as the sweep logs it.
 func (d *Dispatcher) reconcileMergeReadinessTask(ctx context.Context, task core.Task) (bool, error) {
 	changed, err := d.gateOnMergeReadiness(ctx, task)
 	if err != nil {
@@ -1938,10 +1957,12 @@ func (d *Dispatcher) reconcileMergeReadinessTask(ctx context.Context, task core.
 	return changed, nil
 }
 
-// gateOnMergeReadiness reads the merged short-circuit for a gate-on approved
-// or merge-gate task under the task side-effect lock and reports whether the
-// task's state changed. A failure is returned for the caller to log or
-// retry.
+// gateOnMergeReadiness runs the background read for a gate-on approved or
+// merge-gate task under the task side-effect lock and reports whether the
+// task's state changed. The read completes a merge that already happened,
+// starts the conflict fix of an approved task, and applies the gate step to a
+// task at the merge gate. It never requests a merge. A failure is returned for
+// the caller to log or retry.
 func (d *Dispatcher) gateOnMergeReadiness(ctx context.Context, task core.Task) (bool, error) {
 	// A task waiting at the merge gate takes the gate-on read whatever its
 	// frozen gate: an enforcing gate-off task that needs a person waits there

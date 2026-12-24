@@ -621,13 +621,20 @@ func (d *Dispatcher) refuseApproveOnMovedHeadLocked(ctx context.Context, task co
 	return nil
 }
 
-// ApplyBasePushDelivery applies a push delivery to the merge_approval gates
-// of the repository: a push to refs/heads/<base> reads the pull request of
-// each repository task waiting at merge_approval whose base branch is
-// exactly that branch, and starts the gate refresh when its head moved. It
-// starts no sweep and requests no merge. The retryable failures are
-// returned joined, so the webhook applier retries the delivery
-// (req-review-gates-evidence AC-4.7; DEC-185(3)).
+// ApplyBasePushDelivery applies a push to refs/heads/<base> to the tasks of
+// the repository whose base branch is exactly that branch, because a new base
+// commit is what makes an open pull request conflict:
+//
+//   - An approved task gets the per-task read that a check delivery gives it
+//     (reconcileMergeReadinessTask). That read starts the fix of a conflict,
+//     gate on or off. With the gate on it requests no merge. With the gate off
+//     it is the sweep's own read, which can merge an eligible task.
+//   - A task waiting at merge_approval gets the gate step alone, which starts
+//     the refresh of a moved head and no conflict fix.
+//
+// A failure on one task is logged and the remaining tasks still apply. The
+// retryable failures are returned joined, so the webhook applier retries the
+// delivery.
 func (d *Dispatcher) ApplyBasePushDelivery(ctx context.Context, githubRepo, ref string) error {
 	branch, ok := strings.CutPrefix(ref, "refs/heads/")
 	if !ok || branch == "" {
@@ -637,20 +644,27 @@ func (d *Dispatcher) ApplyBasePushDelivery(ctx context.Context, githubRepo, ref 
 	if err != nil || !ok {
 		return err
 	}
-	tasks, err := d.Store.ListTasksFiltered(ctx, store.TaskFilter{States: []core.TaskState{core.TaskAwaiting}, Repositories: []string{repo.Name}})
+	tasks, err := d.Store.ListTasksFiltered(ctx, store.TaskFilter{States: []core.TaskState{core.TaskApproved, core.TaskAwaiting}, Repositories: []string{repo.Name}})
 	if err != nil {
 		return err
 	}
 	var failures []error
 	for _, task := range tasks {
-		if !store.AtMergeApprovalGate(task) || task.Repo != repo.Name || task.BaseBranch != branch {
+		approved := task.State == core.TaskApproved
+		if (!approved && !store.AtMergeApprovalGate(task)) || task.Repo != repo.Name || task.BaseBranch != branch {
 			continue
 		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := d.gateMergeReadinessFromPush(ctx, task, repo.GitHub); err != nil {
-			log.Printf("[task %s] gate refresh after base push: %v", task.ID, err)
+		var err error
+		if approved {
+			_, err = d.reconcileMergeReadinessTask(ctx, task)
+		} else {
+			err = d.gateMergeReadinessFromPush(ctx, task, repo.GitHub)
+		}
+		if err != nil {
+			log.Printf("[task %s] base push: %v", task.ID, err)
 			if retryableMergeError(err) {
 				failures = append(failures, fmt.Errorf("task %s: %w", task.ID, err))
 			}

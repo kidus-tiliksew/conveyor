@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -822,6 +823,218 @@ func TestGateRefreshReadsStartNothing(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestBackgroundPairBasePush: a push to a base branch reads each approved task
+// on exactly that branch of that repository, gate on or off, and starts the one
+// fix of a conflict. A task at the merge gate keeps its gate step, and a task
+// held for a person's approval stays held. A repeated delivery starts nothing.
+func TestBackgroundPairBasePush(t *testing.T) {
+	approved := func(gate backgroundPairGate, mergeable, head string) func(*testing.T) *backgroundPairFixture {
+		return func(t *testing.T) *backgroundPairFixture {
+			f := newBackgroundPairFixture()
+			f.seed(t, "pushed", gate)
+			f.answer("pushed", mergeable, head)
+			return f
+		}
+	}
+	atGate := func(head string) func(*testing.T) *backgroundPairFixture {
+		return func(t *testing.T) *backgroundPairFixture {
+			f := newBackgroundPairFixture()
+			enterMergeGate(t, f.raw, f.ctx, "pushed", backgroundPairHead, "", true)
+			f.answer("pushed", "CONFLICTING", head)
+			return f
+		}
+	}
+	enforced := func(tier riskpolicy.Tier, mergeable string) func(*testing.T) *backgroundPairFixture {
+		return func(t *testing.T) *backgroundPairFixture {
+			ctx, st, _, d, _ := riskApprovedTask(t, "pushed", riskMergeCase{riskpolicy.ModeEnforce, tier, 0})
+			f := wrapBackgroundPair(ctx, st, d)
+			f.answer("pushed", mergeable, gateHead)
+			return f
+		}
+	}
+	fixed := func(head string) func(*testing.T, *backgroundPairFixture) {
+		return func(t *testing.T, f *backgroundPairFixture) { f.requireFix(t, "pushed", head) }
+	}
+	merged := func(t *testing.T, f *backgroundPairFixture) {
+		if current, err := f.raw.GetTask(f.ctx, "pushed"); err != nil || current.State != core.TaskMerged {
+			t.Fatalf("task=%+v err=%v", current, err)
+		}
+	}
+	read := backgroundPairReadSteps("pushed")
+	for _, tc := range []struct {
+		name  string
+		setup func(*testing.T) *backgroundPairFixture
+		// steps are what the push does first, and exact states that it does
+		// nothing more. again is what the repeated push does.
+		steps []string
+		exact bool
+		again []string
+		// check judges the task; nil means that the push changed nothing.
+		check func(*testing.T, *backgroundPairFixture)
+	}{
+		{name: "gate on, conflict", setup: approved(backgroundPairOn, "CONFLICTING", backgroundPairHead), steps: backgroundPairFixSteps("pushed"), exact: true, check: fixed(backgroundPairHead)},
+		{name: "gate on, conflict at a moved head", setup: approved(backgroundPairOn, "CONFLICTING", movedHead), steps: backgroundPairFixSteps("pushed"), exact: true, check: fixed(movedHead)},
+		{name: "gate on, mergeable", setup: approved(backgroundPairOn, "MERGEABLE", backgroundPairHead), steps: read, exact: true, again: read},
+		{name: "gate off, conflict", setup: approved(backgroundPairOff, "CONFLICTING", backgroundPairHead), steps: backgroundPairFixSteps("pushed"), exact: true, check: fixed(backgroundPairHead)},
+		{name: "gate off, green", setup: approved(backgroundPairOff, "MERGEABLE", backgroundPairHead), steps: append(slices.Clone(read), "checks "+backgroundPairHead, "merge.requested pushed", "merge pushed"), check: merged},
+		{name: "at the gate, conflict", setup: atGate(backgroundPairHead), steps: read, exact: true, again: read},
+		{name: "at the gate, conflict at a moved head", setup: atGate(movedHead), steps: read, check: func(t *testing.T, f *backgroundPairFixture) {
+			all := gateProofRead(t, f.raw, f.ctx, "pushed")
+			if all.Task.State != core.TaskQueued || all.Task.NextStage != core.StageReview || all.Task.RefreshHeadSHA != movedHead || len(all.payloads(t, "approval.stale")) != 1 || len(all.payloads(t, "merge.blocked")) != 0 {
+				t.Fatalf("task=%s events=%+v", all.TaskText, all.Events)
+			}
+			for _, order := range all.Orders {
+				if order.Stage != core.StageReview {
+					t.Fatalf("orders=%s, want review alone", all.OrdersText)
+				}
+			}
+		}},
+		{name: "held for a person, green", setup: enforced(riskpolicy.TierMedium, "MERGEABLE"), steps: read, exact: true, again: read},
+		{name: "held for a person, conflict", setup: enforced(riskpolicy.TierMedium, "CONFLICTING"), steps: read, exact: true, again: read},
+		{name: "enforced, no person needed", setup: enforced(riskpolicy.TierLow, "MERGEABLE"), steps: append(slices.Clone(read), "checks "+gateHead), check: merged},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := tc.setup(t)
+			f.d.Cfg.Repos = append(f.d.Cfg.Repos, config.Repo{Name: "other", GitHub: "acme/other"})
+			f.seed(t, "other-base", backgroundPairOn, func(task *core.Task) { task.BaseBranch = "main-old" })
+			f.seed(t, "other-repository", backgroundPairOn, func(task *core.Task) { task.Repo = "other" })
+			f.answer("other-base", "CONFLICTING", backgroundPairHead)
+			f.answer("other-repository", "CONFLICTING", backgroundPairHead)
+			f.take()
+			push := func(repository, ref, local string) []string {
+				t.Helper()
+				f.filters = nil
+				if err := f.d.ApplyBasePushDelivery(f.ctx, repository, ref); err != nil {
+					t.Fatal(err)
+				}
+				want := []store.TaskFilter{{States: []core.TaskState{core.TaskApproved, core.TaskAwaiting}, Repositories: []string{local}}}
+				if !reflect.DeepEqual(f.filters, want) {
+					t.Fatalf("filters=%+v, want %+v", f.filters, want)
+				}
+				return f.take()
+			}
+			others := f.record(t, "other-base", "other-repository")
+			before := f.record(t, "pushed")
+			steps := push("ACME/App", "refs/heads/main", "app")
+			if !tc.exact && len(steps) > len(tc.steps) {
+				for _, step := range steps[len(tc.steps):] {
+					if strings.HasPrefix(step, "create ") || strings.HasPrefix(step, "bind ") || strings.Contains(step, "other-") {
+						t.Fatalf("steps=%v", steps)
+					}
+				}
+				steps = steps[:len(tc.steps)]
+			}
+			requireBackgroundPairSteps(t, steps, tc.steps...)
+			if tc.check == nil {
+				f.requireUnchanged(t, before, "pushed")
+			} else {
+				tc.check(t, f)
+			}
+			before = f.record(t, "pushed")
+			requireBackgroundPairSteps(t, push("acme/app", "refs/heads/main", "app"), tc.again...)
+			f.requireUnchanged(t, before, "pushed")
+			f.requireUnchanged(t, others, "other-base", "other-repository")
+			// Their own pushes do reach the two other tasks.
+			requireBackgroundPairSteps(t, push("acme/app", "refs/heads/main-old", "app"), backgroundPairFixSteps("other-base")...)
+			f.requireFix(t, "other-base", backgroundPairHead)
+			steps = push("acme/other", "refs/heads/main", "other")
+			requireBackgroundPairSteps(t, steps, "ask other-repository", "lock other-repository", "read acme/other other-repository", "merge.blocked other-repository", "create other-repository")
+			f.requireUnchanged(t, before, "pushed")
+			f.requireSpies(t)
+		})
+	}
+}
+
+// TestBackgroundPairPushErrors: a failure on one approved task does not keep a
+// push from the others. The transient failures come back joined, each with its
+// task, a permanent one is only logged, and a cancelled delivery stops before
+// the next task.
+func TestBackgroundPairPushErrors(t *testing.T) {
+	transient := func(text string) error { return githubtrigger.StatusError(http.StatusBadGateway, errors.New(text)) }
+	push := func(f *backgroundPairFixture, ctx context.Context) error {
+		return f.d.ApplyBasePushDelivery(ctx, "acme/app", "refs/heads/main")
+	}
+	setup := func(t *testing.T, ids ...string) (*backgroundPairFixture, *lines) {
+		f, standard := newBackgroundPairFixture(), &lines{}
+		startupPRProcessLog(t, standard)
+		for _, id := range ids {
+			f.seed(t, id, backgroundPairOn)
+			f.answer(id, "CONFLICTING", backgroundPairHead)
+		}
+		return f, standard
+	}
+	joined := func(err error) []error {
+		if many, ok := err.(interface{ Unwrap() []error }); ok {
+			return many.Unwrap()
+		}
+		return nil
+	}
+
+	t.Run("the others still apply", func(t *testing.T) {
+		f, _ := setup(t, "first", "second")
+		cause := transient("bad gateway")
+		f.failRead("first", cause)
+		before := f.record(t, "first")
+		err := push(f, f.ctx)
+		requireBackgroundPairSteps(t, f.take(), append(backgroundPairReadSteps("first"), backgroundPairFixSteps("second")...)...)
+		f.requireFix(t, "second", backgroundPairHead)
+		f.requireUnchanged(t, before, "first")
+		if parts := joined(err); len(parts) != 1 || !strings.HasPrefix(parts[0].Error(), "task first: ") || !errors.Is(err, cause) || !retryableMergeError(err) {
+			t.Fatalf("err=%v, want the first task's read failure alone", err)
+		}
+		// The retried delivery reads what is left to do.
+		f.failRead("first", nil)
+		before = f.record(t, "second")
+		if err = push(f, f.ctx); err != nil {
+			t.Fatal(err)
+		}
+		requireBackgroundPairSteps(t, f.take(), backgroundPairFixSteps("first")...)
+		f.requireFix(t, "first", backgroundPairHead)
+		f.requireUnchanged(t, before, "second")
+	})
+
+	t.Run("only transient failures are joined", func(t *testing.T) {
+		f, standard := setup(t, "first", "missing", "third")
+		one, three := transient("bad gateway one"), transient("bad gateway three")
+		f.failRead("first", one)
+		f.failRead("missing", githubtrigger.ErrPullRequestNotFound)
+		f.failRead("third", three)
+		err := push(f, f.ctx)
+		requireBackgroundPairSteps(t, f.take(), slices.Concat(backgroundPairReadSteps("first"), backgroundPairReadSteps("missing"), backgroundPairReadSteps("third"))...)
+		parts := joined(err)
+		if len(parts) != 2 || !strings.HasPrefix(parts[0].Error(), "task first: ") || !errors.Is(parts[0], one) ||
+			!strings.HasPrefix(parts[1].Error(), "task third: ") || !errors.Is(parts[1], three) || errors.Is(err, githubtrigger.ErrPullRequestNotFound) {
+			t.Fatalf("joined=%v", parts)
+		}
+		for _, id := range []string{"first", "missing", "third"} {
+			if logged := standard.matching("[task " + id + "] base push: "); len(logged) != 1 {
+				t.Fatalf("%s log lines=%v", id, logged)
+			}
+		}
+	})
+
+	t.Run("a cancelled delivery stops", func(t *testing.T) {
+		f, _ := setup(t, "first", "second")
+		cause := transient("bad gateway")
+		f.failRead("first", cause)
+		ctx, cancel := context.WithCancel(f.ctx)
+		defer cancel()
+		f.afterLock = func(string) { cancel() }
+		before := f.record(t, "first", "second")
+		if err := push(f, ctx); err != context.Canceled {
+			t.Fatalf("err=%v, want the cancellation alone", err)
+		}
+		requireBackgroundPairSteps(t, f.take(), backgroundPairReadSteps("first")...)
+		f.requireUnchanged(t, before, "first", "second")
+		// Without the cancellation the same push reaches the second task.
+		f.afterLock = nil
+		if err := push(f, f.ctx); !errors.Is(err, cause) {
+			t.Fatalf("err=%v", err)
+		}
+		requireBackgroundPairSteps(t, f.take(), append(backgroundPairReadSteps("first"), backgroundPairFixSteps("second")...)...)
+	})
 }
 
 // TestGateRefreshMovedHeadOutranksConflict: a moved head that also
