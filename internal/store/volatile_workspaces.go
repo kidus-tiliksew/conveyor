@@ -112,6 +112,11 @@ func (m *volatileMemory) BootstrapWorkspaceConfig(_ context.Context, cfg *config
 	m.lock()
 	defer m.unlock()
 	if record, exists := m.workspaces[cfg.Workspace]; exists {
+		if record.Archived {
+			// An archived workspace does not run, so its settings must not
+			// stop a start.
+			return false, nil
+		}
 		stored, legacy, parseErr := config.ParseStoredWorkspaceDocument([]byte(record.ConfigYAML), cfg, "stored workspace config")
 		if parseErr != nil {
 			return false, parseErr

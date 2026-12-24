@@ -85,6 +85,12 @@ func (rt *Runtime) rescue(ctx context.Context, ws *workspace) error {
 		}
 	}
 	rt.mu.Unlock()
+	if len(stuck) == 0 {
+		return nil
+	}
+	if open, err := rt.admit(ctx, ws); err != nil || !open {
+		return err
+	}
 	var errs []error
 	for _, c := range stuck {
 		job := c.job
@@ -118,6 +124,18 @@ func (rt *Runtime) rescue(ctx context.Context, ws *workspace) error {
 		rt.opts.Logf("logqueue: rescued %s attempt %d/%d as %s", rt.logJobID(job), job.Attempt, job.MaxAttempts, kind)
 	}
 	return errors.Join(errs...)
+}
+
+// admit asks whether the workspace may do delayed work now.
+func (rt *Runtime) admit(ctx context.Context, ws *workspace) (bool, error) {
+	if rt.opts.Admit == nil {
+		return true, nil
+	}
+	open, err := rt.opts.Admit(ctx, ws.id)
+	if err != nil {
+		return false, fmt.Errorf("workspace check: %w", err)
+	}
+	return open, nil
 }
 
 // checkMovedDiscards applies the ownership test to each remembered retry whose
@@ -175,7 +193,7 @@ func (rt *Runtime) rescueWithDiscardHandler(ws *workspace, reg queue.Registratio
 	} else if current, ok := ws.jobs[job.Stream]; ok {
 		trusted = current.Head
 	}
-	if ws.running[key] || trusted != job.Head {
+	if ws.dropped || ws.running[key] || trusted != job.Head {
 		rt.mu.Unlock()
 		return nil
 	}

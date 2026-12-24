@@ -118,6 +118,7 @@ func (s *Server) dispatchFeedbackReportNotifications(reader notifications.Feedba
 	}
 	reportIDs := slices.Clone(created)
 	joinedIDs := strings.Join(reportIDs, ",")
+	archives, _ := s.workspaceArchives()
 	logf := feedbackNotificationLogf(router)
 	return s.feedbackNotifier().start(
 		logf,
@@ -127,6 +128,9 @@ func (s *Server) dispatchFeedbackReportNotifications(reader notifications.Feedba
 		[]any{workspaceID, environmentID, joinedIDs},
 		func(ctx context.Context) {
 			scoped := store.WithWorkspace(store.WithActor(ctx, store.SystemActor("notifications")), workspaceID)
+			if workspaceOpen(scoped, archives, workspaceID) != nil {
+				return
+			}
 			router.NotifyFeedbackReports(scoped, reader, workspaceID, environmentID, reportIDs)
 		},
 	)
@@ -144,6 +148,7 @@ func (s *Server) dispatchReplyMessageNotification(crates notifications.CrateName
 	}
 	logf := feedbackNotificationLogf(router)
 	reportID := report.ID
+	archives, _ := s.workspaceArchives()
 	return s.feedbackNotifier().start(
 		logf,
 		"Conveyor skipped reply message notifications because all notification slots are busy. workspace=%s crate_id=%s report_id=%s",
@@ -152,6 +157,9 @@ func (s *Server) dispatchReplyMessageNotification(crates notifications.CrateName
 		[]any{workspaceID, crateID, reportID},
 		func(ctx context.Context) {
 			scoped := store.WithWorkspace(store.WithActor(ctx, store.SystemActor("notifications")), workspaceID)
+			if workspaceOpen(scoped, archives, workspaceID) != nil {
+				return
+			}
 			router.NotifyReplyMessage(scoped, crates, workspaceID, report, crateID)
 		},
 	)

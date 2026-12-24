@@ -18,6 +18,10 @@ import (
 const (
 	workspaceNameMismatchCode    = "workspace_name_mismatch"
 	workspaceNameMismatchMessage = "The typed name does not match the workspace name. The workspace is not archived. Send the exact workspace name."
+
+	// The restore clients read this code, so it must not change.
+	workspaceSettingsNotLoadedCode    = "workspace_settings_not_loaded"
+	workspaceSettingsNotLoadedMessage = "The workspace was not restored and stays archived. Its settings do not load on this server. The person who runs the server has to look at the server log."
 )
 
 // workspaceArchives returns the archive store of the configured workspace
@@ -150,7 +154,17 @@ func (s *Server) restoreWorkspace(w http.ResponseWriter, r *http.Request) {
 		writeBodyDecodeError(w, err)
 		return
 	}
-	state, err := archives.RestoreWorkspace(r.Context(), workspaceID)
+	ctx := r.Context()
+	if s.CheckWorkspaceRestore != nil {
+		ctx = store.WithWorkspaceRestoreCheck(ctx, s.CheckWorkspaceRestore)
+	}
+	state, err := archives.RestoreWorkspace(ctx, workspaceID)
+	if errors.Is(err, store.ErrWorkspaceSettingsNotLoaded) {
+		log.Printf(`level=error msg="workspace not restored: its settings do not load on this server" workspace=%s reason=%q`, workspaceID, redactedErrorLogText(err))
+		w.Header().Set(refusalErrorCodeHeader, workspaceSettingsNotLoadedCode)
+		writeJSON(w, http.StatusConflict, map[string]string{"error": workspaceSettingsNotLoadedCode, "message": workspaceSettingsNotLoadedMessage})
+		return
+	}
 	if err != nil {
 		writeWorkspaceArchiveFailure(w, r, err)
 		return
@@ -186,9 +200,20 @@ var errWorkspaceStateRead = fmt.Errorf("workspace state: %w", store.ErrBackendOp
 // A server without a workspace registry, or with one that has no archive
 // state, holds no archived workspace.
 func (s *Server) requireOpenWorkspace(ctx context.Context) error {
-	archives, ok := s.workspaceArchives()
+	archives, _ := s.workspaceArchives()
 	workspaceID, scoped := store.WorkspaceFromContext(ctx)
-	if !ok || !scoped {
+	if !scoped {
+		return nil
+	}
+	return workspaceOpen(ctx, archives, workspaceID)
+}
+
+// workspaceOpen is the check of requireOpenWorkspace for work that keeps the
+// archive store itself, so a running job reads no server field. Work that
+// starts after a request ends calls it before it starts and again before it
+// calls a model or GitHub.
+func workspaceOpen(ctx context.Context, archives store.WorkspaceArchiveStore, workspaceID string) error {
+	if archives == nil {
 		return nil
 	}
 	archived, err := archives.WorkspaceArchived(ctx, workspaceID)
@@ -196,7 +221,7 @@ func (s *Server) requireOpenWorkspace(ctx context.Context) error {
 		return errWorkspaceNotVisible
 	}
 	if err != nil {
-		log.Printf("httpapi: open request workspace check: error=%q", redactedErrorLogText(err))
+		log.Printf("httpapi: open workspace check: error=%q", redactedErrorLogText(err))
 		return errWorkspaceStateRead
 	}
 	return nil

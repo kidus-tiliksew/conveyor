@@ -27,6 +27,9 @@ type monitorPoller struct {
 	Service    *monitor.Service
 	// Config reads the workspace bound to the context.
 	Config func(context.Context) (*config.Config, error)
+	// Open reads whether the workspace may do background work now. A poll asks
+	// it before each repository. Nil means that every workspace may.
+	Open func(ctx context.Context, workspace string) (bool, error)
 	// Runner resolves the workspace App's REST runner for a repository;
 	// nil uses the workspace App installation identity.
 	Runner func(ctx context.Context, workspace, slug string) (func(context.Context, ...string) ([]byte, error), error)
@@ -129,6 +132,11 @@ func monitoredBase(repository config.Repo) string {
 // five-second loop ran it. A timed poll stops at a rate-limited answer
 // instead of retrying it; a push delivery's poll keeps the bounded retries.
 func (p *monitorPoller) pollRepository(workspaceCtx context.Context, workspaceID string, current *config.Config, repositoryName string, timed bool) error {
+	if p.Open != nil {
+		if open, err := p.Open(workspaceCtx, workspaceID); err != nil || !open {
+			return err
+		}
+	}
 	st, d := p.Store, p.Dispatcher
 	repository, ok := current.Repo(repositoryName)
 	if !ok || repository.GitHub == "" {

@@ -52,6 +52,10 @@ type StartupChecks struct {
 	// Sleep waits before a retry and returns ctx's error when it ends
 	// first; nil waits on a timer.
 	Sleep func(context.Context, time.Duration) error
+	// Open reads whether the workspace may do background work now. Each
+	// attempt asks it first, so a workspace that stops ends its checks and
+	// their retries. Nil means that every workspace may.
+	Open func(ctx context.Context, workspace string) (bool, error)
 
 	retries sync.WaitGroup
 }
@@ -351,6 +355,9 @@ func (c *StartupChecks) readPullRequests(ctx context.Context) (int, error) {
 		if run.alreadyRead(task.ID) {
 			continue
 		}
+		if open, err := d.workspaceOpen(ctx, workspace); err != nil || !open {
+			return read, err
+		}
 		run.reading(task.ID)
 		pr, viewErr := d.ViewPullRequest(ctx, repo.GitHub, task.Branch)
 		switch {
@@ -492,14 +499,25 @@ func (c *StartupChecks) run(ctx context.Context, workspace string, pass startupP
 func (c *StartupChecks) attempt(ctx context.Context, workspace string, pass startupPass, attempt int, retryIn time.Duration) error {
 	var mu sync.Mutex
 	var repairs []store.DriftRepair
-	passCtx := store.WithWorkspace(store.WithActor(ctx, store.SystemActor("startup-check")), workspace)
+	passCtx := WithBackgroundWork(store.WithWorkspace(store.WithActor(ctx, store.SystemActor("startup-check")), workspace))
 	recordCtx := passCtx
 	passCtx = store.WithDriftRecorder(passCtx, func(repair store.DriftRepair) {
 		mu.Lock()
 		repairs = append(repairs, repair)
 		mu.Unlock()
 	})
-	_, err := pass.run(passCtx)
+	open, err := true, error(nil)
+	if c.Open != nil {
+		if open, err = c.Open(ctx, workspace); err != nil {
+			err = fmt.Errorf("read the workspace state: %w", err)
+		}
+	}
+	if err == nil && !open {
+		return nil
+	}
+	if err == nil {
+		_, err = pass.run(passCtx)
+	}
 	mu.Lock()
 	reported := repairs
 	mu.Unlock()

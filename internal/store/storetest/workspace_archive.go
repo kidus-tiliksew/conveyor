@@ -50,6 +50,9 @@ func runWorkspaceArchive(t *testing.T, factory Factory) {
 		{"Invite", runArchiveInvite},
 		{"Preview", runArchivePreview},
 		{"Names", runArchiveNames},
+		{"RunStates", runArchiveRunStates},
+		{"Validate", runArchiveValidate},
+		{"Bootstrap", runArchiveBootstrap},
 	} {
 		t.Run(c.name, func(t *testing.T) { c.run(t, newArchiveFixture(t, factory)) })
 	}
@@ -1315,5 +1318,141 @@ func runArchiveCompanion(t *testing.T, factory Factory) {
 	}
 	if _, err := ClaimWorkOrder(c.Context, st, waiting.ID, c.companionClaim(kept, "")); err != nil {
 		t.Fatalf("a claim after the restore: %v", err)
+	}
+}
+
+// runArchiveRunStates proves the read a server starts and stops work on: every
+// workspace is in it, the state follows each command, and only a committed
+// restore of the same workspace raises that workspace's count.
+func runArchiveRunStates(t *testing.T, f archiveFixture) {
+	require := func(phase string, want store.WorkspaceRunState) {
+		t.Helper()
+		states, err := f.Backend.WorkspaceRunStates(f.ctx)
+		requireOK(t, err)
+		if got, ok := states[f.Workspace]; !ok || got != want {
+			t.Fatalf("%s: run state = %+v (present=%t), want %+v", phase, got, ok, want)
+		}
+		if got, ok := states[f.live]; !ok || got != (store.WorkspaceRunState{}) {
+			t.Fatalf("%s: run state of the other workspace = %+v (present=%t), want live with no restore", phase, got, ok)
+		}
+	}
+	require("before the archive", store.WorkspaceRunState{})
+	f.archive(t)
+	require("during the archive", store.WorkspaceRunState{Archived: true})
+	f.restore(t)
+	require("after the restore", store.WorkspaceRunState{Restores: 1})
+	if state, err := f.Backend.RestoreWorkspace(f.ctx, f.Workspace); err != nil || state.Changed {
+		t.Fatalf("restore of a live workspace = %+v err=%v, want no change", state, err)
+	}
+	require("after a repeated restore", store.WorkspaceRunState{Restores: 1})
+	f.archive(t)
+	stop := errors.New("stop before the commit")
+	if _, err := f.Backend.RestoreWorkspace(store.WithIdentityTestHook(f.ctx, func(stage string) error {
+		if stage == store.IdentityHookWorkspaceArchiveBeforeCommit {
+			return stop
+		}
+		return nil
+	}), f.Workspace); !errors.Is(err, stop) {
+		t.Fatalf("restore that stops before the commit: err=%v, want the injected error", err)
+	}
+	require("after a restore that did not commit", store.WorkspaceRunState{Archived: true, Restores: 1})
+	f.restore(t)
+	require("after the second cycle", store.WorkspaceRunState{Restores: 2})
+
+	cancelled, cancel := context.WithCancel(f.ctx)
+	cancel()
+	if f.Backend.IsDurable() {
+		if states, err := f.Backend.WorkspaceRunStates(cancelled); err == nil || states != nil {
+			t.Fatalf("a failed read = %v err=%v, want an error and no states", states, err)
+		}
+	}
+}
+
+// runArchiveValidate proves that a restore tests the stored settings after it
+// knows the caller and before it writes, and that a refusal changes nothing.
+func runArchiveValidate(t *testing.T, f archiveFixture) {
+	operator := f.member(t, "restore-operator", f.Workspace, core.WorkspaceRoleOperator)
+	member := f.member(t, "restore-member", f.Workspace, core.WorkspaceRoleMaintainer)
+	calls := 0
+	var refusal error
+	checked := func(ctx context.Context) context.Context {
+		return store.WithWorkspaceRestoreCheck(ctx, func(id string, configYAML []byte) error {
+			calls++
+			if id != f.Workspace || len(configYAML) == 0 {
+				t.Errorf("the check got workspace %q and %d bytes, want %q and its settings", id, len(configYAML), f.Workspace)
+			}
+			return refusal
+		})
+	}
+	if state, err := f.Backend.RestoreWorkspace(checked(f.ctx), f.Workspace); err != nil || state.Changed || calls != 0 {
+		t.Fatalf("restore of a live workspace = %+v err=%v after %d checks, want no change and no check", state, err, calls)
+	}
+	f.archive(t)
+	_, err := f.Backend.RestoreWorkspace(checked(f.as(member)), f.Workspace)
+	requireArchiveNotFound(t, "restore by a member who is no operator", err)
+	if calls != 0 {
+		t.Fatalf("the settings were checked %d times for a person who may not restore", calls)
+	}
+	notices := f.Backend.Changes().Subscribe(f.Workspace, changes.Workspace)
+	defer notices.Close()
+	before := len(f.archiveEvents(t, f.Workspace))
+	archived, err := f.Backend.ListArchivedWorkspaces(f.ctx)
+	requireOK(t, err)
+	refusal = errors.New("the settings name a limit that this server does not allow")
+	state, err := f.Backend.RestoreWorkspace(checked(f.as(operator)), f.Workspace)
+	if !errors.Is(err, store.ErrWorkspaceSettingsNotLoaded) || !errors.Is(err, refusal) || state != (store.WorkspaceArchiveState{}) || calls != 1 {
+		t.Fatalf("refused restore = %+v err=%v after %d checks, want the settings refusal after one", state, err, calls)
+	}
+	if still, err := f.Backend.WorkspaceArchived(f.ctx, f.Workspace); err != nil || !still {
+		t.Fatalf("after the refusal archived=%t err=%v, want still archived", still, err)
+	}
+	if after := len(f.archiveEvents(t, f.Workspace)); after != before {
+		t.Fatalf("the refused restore left %d archive events, want %d", after, before)
+	}
+	if raised := takeWorkspaceNotices(notices); len(raised) != 0 {
+		t.Fatalf("the refused restore raised %v, want no notice", raised)
+	}
+	if rows, err := f.Backend.ListArchivedWorkspaces(f.ctx); err != nil || !reflect.DeepEqual(rows, archived) {
+		t.Fatalf("after the refusal the archived list = %+v err=%v, want %+v", rows, err, archived)
+	}
+	refusal = nil
+	if state, err = f.Backend.RestoreWorkspace(checked(f.as(operator)), f.Workspace); err != nil || !state.Changed || calls != 2 {
+		t.Fatalf("restore after the correction = %+v err=%v after %d checks, want a change after two", state, err, calls)
+	}
+	if after := len(f.archiveEvents(t, f.Workspace)); after != before+1 {
+		t.Fatalf("the restore left %d archive events, want %d", after, before+1)
+	}
+	if raised := takeWorkspaceNotices(notices); len(raised) == 0 {
+		t.Fatal("the restore raised no notice")
+	}
+}
+
+// runArchiveBootstrap proves that a server start never parses the settings of
+// an archived default workspace. The same unreadable settings stop the start
+// while the workspace is live.
+func runArchiveBootstrap(t *testing.T, f archiveFixture) {
+	if f.SeedWorkspaceConfigYAML == nil || f.WorkspaceConfigYAML == nil {
+		t.Fatal("conformance fixture must provide SeedWorkspaceConfigYAML and WorkspaceConfigYAML for the archived start")
+	}
+	const unreadable = "schema_version: [unreadable"
+	deployment := *f.Config
+	deployment.Workspace = f.Workspace
+	f.SeedWorkspaceConfigYAML(t, f.ctx, unreadable)
+	if seeded, err := f.Backend.BootstrapWorkspaceConfig(f.ctx, &deployment); err == nil || seeded {
+		t.Fatalf("a start with unreadable live settings: seeded=%t err=%v, want an error", seeded, err)
+	}
+	f.archive(t)
+	events := len(f.archiveEvents(t, f.Workspace))
+	if seeded, err := f.Backend.BootstrapWorkspaceConfig(f.ctx, &deployment); err != nil || seeded {
+		t.Fatalf("a start with unreadable archived settings: seeded=%t err=%v, want neither", seeded, err)
+	}
+	if stored := f.WorkspaceConfigYAML(t, f.ctx); stored != unreadable {
+		t.Fatalf("the start changed the archived settings to %q", stored)
+	}
+	if after := len(f.archiveEvents(t, f.Workspace)); after != events {
+		t.Fatalf("the start left %d archive events, want %d", after, events)
+	}
+	if archived, err := f.Backend.WorkspaceArchived(f.ctx, f.Workspace); err != nil || !archived {
+		t.Fatalf("after the start archived=%t err=%v, want archived", archived, err)
 	}
 }

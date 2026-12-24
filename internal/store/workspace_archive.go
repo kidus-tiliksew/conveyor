@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -106,6 +107,45 @@ type WorkspaceArchiveStore interface {
 	// WorkspaceArchivePreview counts one live workspace at one time. An
 	// archived or missing workspace is ErrNotFound.
 	WorkspaceArchivePreview(ctx context.Context, id string) (WorkspaceArchivePreview, error)
+	// WorkspaceRunStates reads the run state of every workspace in one
+	// snapshot, keyed by workspace ID. A failed read returns no states, so a
+	// caller never mistakes a partial answer for a removed workspace.
+	WorkspaceRunStates(ctx context.Context) (map[string]WorkspaceRunState, error)
+}
+
+// WorkspaceRunState is what a server needs to know to run or stop the
+// background work of one workspace. Restores counts the committed restores.
+// Change notices can merge, so a server that finds a live workspace with a
+// higher count than before has missed a whole archive.
+type WorkspaceRunState struct {
+	Archived bool
+	Restores int64
+}
+
+// ErrWorkspaceSettingsNotLoaded refuses a restore because this server cannot
+// run the workspace with its stored settings.
+var ErrWorkspaceSettingsNotLoaded = errors.New("the workspace settings do not load on this server")
+
+type workspaceRestoreCheckKey struct{}
+
+// WithWorkspaceRestoreCheck makes a restore under ctx test the stored settings
+// document before it writes anything. The command calls check while it holds
+// the workspace lock, so check must not read or write the store.
+func WithWorkspaceRestoreCheck(ctx context.Context, check func(id string, configYAML []byte) error) context.Context {
+	return context.WithValue(ctx, workspaceRestoreCheckKey{}, check)
+}
+
+// CheckWorkspaceRestore runs the check of ctx, if it has one, on the settings
+// that the caller read under the workspace lock.
+func CheckWorkspaceRestore(ctx context.Context, id string, configYAML []byte) error {
+	check, _ := ctx.Value(workspaceRestoreCheckKey{}).(func(string, []byte) error)
+	if check == nil {
+		return nil
+	}
+	if err := check(id, configYAML); err != nil {
+		return fmt.Errorf("%w: %w", ErrWorkspaceSettingsNotLoaded, err)
+	}
+	return nil
 }
 
 // WorkspaceArchiveActor returns the ID of the person who acts in ctx. An
@@ -265,6 +305,9 @@ func (m *volatileMemory) RestoreWorkspace(ctx context.Context, id string) (Works
 	if len(m.archivedOperatorRowsLocked(userID, id)) == 0 {
 		return WorkspaceArchiveState{}, WorkspaceArchiveNotFound(id)
 	}
+	if err := CheckWorkspaceRestore(ctx, id, []byte(record.ConfigYAML)); err != nil {
+		return WorkspaceArchiveState{}, err
+	}
 	record.Archived, record.ArchivedAt, record.ArchivedBy = false, nil, ""
 	if err := RunIdentityTestHook(ctx, IdentityHookWorkspaceArchiveBeforeCommit); err != nil {
 		return WorkspaceArchiveState{}, err
@@ -294,6 +337,32 @@ func (m *volatileMemory) WorkspaceArchived(_ context.Context, id string) (bool, 
 		return false, WorkspaceArchiveNotFound(id)
 	}
 	return record.Archived, nil
+}
+
+// WorkspaceRunStates implements WorkspaceArchiveStore.
+func (m *volatileMemory) WorkspaceRunStates(context.Context) (map[string]WorkspaceRunState, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	// Events without a task share one list for every workspace, so the payload
+	// says which workspace a restore belongs to.
+	restores := map[string]int64{}
+	for _, event := range m.events[""] {
+		if event.Kind != WorkspaceRestoredEvent {
+			continue
+		}
+		var restored struct {
+			WorkspaceID string `json:"workspace_id"`
+		}
+		if err := json.Unmarshal(event.Payload, &restored); err != nil {
+			return nil, fmt.Errorf("read a restore event: %w", err)
+		}
+		restores[restored.WorkspaceID]++
+	}
+	states := make(map[string]WorkspaceRunState, len(m.workspaces))
+	for id, record := range m.workspaces {
+		states[id] = WorkspaceRunState{Archived: record.Archived, Restores: restores[id]}
+	}
+	return states, nil
 }
 
 // WorkspaceArchivePreview implements WorkspaceArchiveStore. Both counts come

@@ -365,6 +365,11 @@ type WebhookApplier struct {
 	// Delivered tells the timed GitHub fallback that the workspace has
 	// webhook delivery (component-runtime, Timed GitHub fallback).
 	Delivered func(workspace string)
+	// Open reads whether the workspace may do background work now. A delivery
+	// asks it before each attempt. A delivery of an archived workspace is
+	// dropped and stays recorded, because the restore reads GitHub instead.
+	// Nil means that every workspace may.
+	Open func(ctx context.Context, workspace string) (bool, error)
 	// Logf writes error-level lines; nil uses log.Printf.
 	Logf func(string, ...any)
 	// RetryDelays are the waits before the second and later attempts; nil
@@ -404,6 +409,12 @@ func (a *WebhookApplier) init() {
 // Submit applies one delivery on its own goroutine.
 func (a *WebhookApplier) Submit(delivery WebhookDelivery) {
 	a.init()
+	if a.Open != nil {
+		// A failed read decides nothing here: the attempt asks again.
+		if open, err := a.Open(a.ctx, delivery.Workspace); err == nil && !open {
+			return
+		}
+	}
 	if a.Delivered != nil {
 		a.Delivered(delivery.Workspace)
 	}
@@ -443,7 +454,19 @@ func (a *WebhookApplier) apply(ctx context.Context, delivery WebhookDelivery) {
 		delays = []time.Duration{time.Second, 2 * time.Second}
 	}
 	for attempt := 0; ; attempt++ {
-		err = action(ctx, a.Handlers)
+		open := true
+		err = nil
+		if a.Open != nil {
+			if open, err = a.Open(ctx, delivery.Workspace); err != nil {
+				err = fmt.Errorf("read the workspace state: %w", err)
+			}
+		}
+		if err == nil && !open {
+			return
+		}
+		if err == nil {
+			err = action(ctx, a.Handlers)
+		}
 		if err == nil || ctx.Err() != nil {
 			return
 		}

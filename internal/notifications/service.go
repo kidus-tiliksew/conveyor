@@ -158,8 +158,19 @@ type Router struct {
 	Enqueue            EnqueueFunc
 	Subjects           SubjectCheck
 	Tasks              TaskStateReader
-	Now                func() time.Time
-	Logf               func(format string, args ...any)
+	// Open reads whether a workspace may do background work now. An archived
+	// workspace routes no event and shows no digest entry. Nil means that
+	// every workspace may.
+	Open func(ctx context.Context, workspaceID string) (bool, error)
+	Now  func() time.Time
+	Logf func(format string, args ...any)
+}
+
+func (s *Router) open(ctx context.Context, workspaceID string) (bool, error) {
+	if s.Open == nil {
+		return true, nil
+	}
+	return s.Open(ctx, workspaceID)
 }
 
 // Enabled reports whether the service routes events: it is wired and the
@@ -301,6 +312,14 @@ func (s *Router) deliver(ctx context.Context, e Event) {
 		return
 	}
 	ctx = store.WithWorkspace(store.WithActor(ctx, store.SystemActor("notifications")), e.WorkspaceID)
+	if open, err := s.open(ctx, e.WorkspaceID); err != nil {
+		if ctx.Err() == nil {
+			s.logf("notification not routed: the workspace state read failed. workspace=%s category=%s%s", e.WorkspaceID, e.Category, errorField(e.Category, err))
+		}
+		return
+	} else if !open {
+		return
+	}
 	recipients, err := s.Store.ListNotificationRecipients(ctx, e.WorkspaceID)
 	if err != nil {
 		if ctx.Err() != nil {

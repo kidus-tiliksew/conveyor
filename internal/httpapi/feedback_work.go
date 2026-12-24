@@ -65,6 +65,9 @@ type feedbackJobEnv struct {
 	// worker is the queue a job hands further jobs to. A further job takes
 	// this environment, so a running job reads no server field.
 	worker *feedbackWorker
+	// archives holds the archive state that a job checks before it is queued
+	// and before it runs. Nil means that no workspace is archived.
+	archives store.WorkspaceArchiveStore
 }
 
 func (s *Server) feedbackJobEnv() feedbackJobEnv {
@@ -75,6 +78,7 @@ func (s *Server) feedbackJobEnv() feedbackJobEnv {
 			return githubFeedbackForge{token: token, identity: identity}
 		}
 	}
+	env.archives, _ = s.workspaceArchives()
 	if s.WorkspaceGitHubApps != nil {
 		env.apps = s.WorkspaceGitHubApps
 	}
@@ -102,7 +106,11 @@ func (s *Server) feedbackWorker() *feedbackWorker {
 		for range feedbackWorkers {
 			go func() {
 				for job := range worker.jobs {
-					runFeedbackJob(job)
+					// An archive can commit while the job waits. The job is then
+					// dropped, and the next signal or read asks for its work.
+					if job.open() {
+						runFeedbackJob(job)
+					}
 					worker.mu.Lock()
 					delete(worker.pending, job.key)
 					worker.mu.Unlock()
@@ -115,8 +123,22 @@ func (s *Server) feedbackWorker() *feedbackWorker {
 	return s.feedbackWork
 }
 
-// enqueue adds a job unless the same job is queued or running.
+// feedbackOpenTimeout bounds the workspace check of a job.
+const feedbackOpenTimeout = 5 * time.Second
+
+// open reports whether the job's workspace may do background work now.
+func (job feedbackJob) open() bool {
+	ctx, cancel := context.WithTimeout(context.Background(), feedbackOpenTimeout)
+	defer cancel()
+	return workspaceOpen(ctx, job.env.archives, job.workspace) == nil
+}
+
+// enqueue adds a job unless the same job is queued or running, or its
+// workspace is archived.
 func (w *feedbackWorker) enqueue(job feedbackJob) {
+	if !job.open() {
+		return
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.pending[job.key] {

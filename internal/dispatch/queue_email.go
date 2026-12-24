@@ -20,6 +20,9 @@ import (
 //   - the arguments name another workspace than the queue's: one log line,
 //     then complete with no recipient check and no send, mail disabled or not;
 //   - mail disabled: one log line, then complete with no send;
+//   - the job's workspace, or one whose content the email shows, is archived:
+//     one log line, then complete with no send;
+//   - the archive state cannot be read: a transient failure;
 //   - the recipient check refuses: one log line, then complete with no send;
 //   - the recipient check cannot read: a transient failure;
 //   - sent: complete;
@@ -82,15 +85,25 @@ func (w *emailSendWorker) Work(ctx context.Context, job queue.Job) error {
 		return w.failed(job, emailUnknown, emailUnknown, errEmailJobInvalid)
 	}
 	domain := recipientDomain(args.To)
+	allowed := true
 	if args.RecipientUserID != "" && w.dispatcher.CheckEmailRecipient != nil {
-		allowed, err := w.dispatcher.CheckEmailRecipient(ctx, args.RecipientUserID, args.RecipientWorkspaceIDs)
-		if err != nil {
+		if allowed, err = w.dispatcher.CheckEmailRecipient(ctx, args.RecipientUserID, args.RecipientWorkspaceIDs); err != nil {
 			return w.failed(job, domain, emailUnknown, errEmailRecipientCheck)
 		}
-		if !allowed {
-			w.logf("email not sent: the recipient check refused the email, so the email job completes with no send. workspace=%s recipient_domain=%s", job.WorkspaceID, domain)
-			return nil
-		}
+	}
+	// The text is already written, so an email that shows an archived
+	// workspace cannot be sent in part. This is the last read before the send,
+	// because an archive can commit during the recipient check.
+	archived, err := w.archivedWorkspace(ctx, job.WorkspaceID, args.RecipientWorkspaceIDs)
+	switch {
+	case err != nil:
+		return w.failed(job, domain, emailUnknown, errWorkspaceStateRead)
+	case archived != "":
+		w.logf("email not sent: the workspace that sends it, or one whose content it shows, is archived, so the email job completes with no send, and every other entry of a digest is lost with it. workspace=%s archived_workspace=%s recipient_domain=%s", job.WorkspaceID, archived, domain)
+		return nil
+	case !allowed:
+		w.logf("email not sent: the recipient check refused the email, so the email job completes with no send. workspace=%s recipient_domain=%s", job.WorkspaceID, domain)
+		return nil
 	}
 	_, err = sender.Send(ctx, mailer.Message{
 		To: args.To, Subject: args.Subject, Text: args.Text, HTML: args.HTML,
@@ -119,6 +132,21 @@ func (w *emailSendWorker) Work(ctx context.Context, job queue.Job) error {
 	default:
 		return w.failed(job, domain, provider, errEmailSendUnclassified)
 	}
+}
+
+// archivedWorkspace names the first archived workspace among the job's own and
+// the ones whose content the email shows, or nothing when all are live.
+func (w *emailSendWorker) archivedWorkspace(ctx context.Context, own string, shown []string) (string, error) {
+	for _, workspace := range append([]string{own}, shown...) {
+		open, err := w.dispatcher.workspaceOpen(ctx, workspace)
+		if err != nil {
+			return "", err
+		}
+		if !open {
+			return workspace, nil
+		}
+	}
+	return "", nil
 }
 
 // failed returns a counted failure. After the last attempt the queue

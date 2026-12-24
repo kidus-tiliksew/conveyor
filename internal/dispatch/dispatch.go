@@ -105,6 +105,10 @@ type Dispatcher struct {
 	// transient error (component-email-delivery invariant 8;
 	// component-operator-notifications invariants 7 and 9).
 	CheckEmailRecipient func(ctx context.Context, recipientUserID string, workspaceIDs []string) (allowed bool, err error)
+	// WorkspaceOpen reads whether a workspace may do background work now. The
+	// daemon binds it to the stored archive state. Nil means that every
+	// workspace may.
+	WorkspaceOpen func(ctx context.Context, workspace string) (bool, error)
 	// Notifications routes committed workspace events to people and flushes
 	// scheduled digests (component-operator-notifications). Nil routes
 	// nothing, and every hook call is then a no-op.
@@ -271,8 +275,18 @@ func (d *Dispatcher) workspaceForgeContext(ctx context.Context, repositories ...
 	return github.WithCredential(ctx, token, github.AppIdentity(workspaceID)), nil
 }
 
+// workspaceCredential returns the token that every GitHub call of the
+// dispatcher needs first. Background work therefore asks here, before each
+// call, whether its workspace still runs.
 func (d *Dispatcher) workspaceCredential(ctx context.Context, repositories ...string) (string, error) {
 	workspaceID, _ := store.WorkspaceFromContext(ctx)
+	if background, _ := ctx.Value(backgroundWorkKey{}).(bool); background {
+		if open, err := d.workspaceOpen(ctx, workspaceID); err != nil {
+			return "", err
+		} else if !open {
+			return "", errWorkspaceStopped
+		}
+	}
 	return d.appClient().RepositoryToken(ctx, d.WorkspaceGitHubApps, workspaceID, repositories...)
 }
 
@@ -2759,6 +2773,34 @@ func (d *Dispatcher) sourceTaskExists(ctx context.Context, source string) bool {
 
 // PollOnce runs one explicit-workspace GitHub intake pass.
 func (d *Dispatcher) PollOnce(ctx context.Context) { d.pollOnce(ctx) }
+
+// workspaceOpen reports whether the workspace may do background work now. The
+// error holds no text of the failed read, because a job outcome can store it.
+func (d *Dispatcher) workspaceOpen(ctx context.Context, workspace string) (bool, error) {
+	if d.WorkspaceOpen == nil {
+		return true, nil
+	}
+	open, err := d.WorkspaceOpen(ctx, workspace)
+	if err != nil {
+		return false, errWorkspaceStateRead
+	}
+	return open, nil
+}
+
+var (
+	errWorkspaceStateRead = errors.New("the state of the workspace could not be read")
+	errWorkspaceStopped   = errors.New("the workspace is archived, so its background work stopped")
+)
+
+type backgroundWorkKey struct{}
+
+// WithBackgroundWork marks work that no queue job and no request carries, such
+// as a start-up check or a webhook delivery. An archive stops it before its
+// next GitHub call. A queue job that already runs is not marked, because it
+// may finish.
+func WithBackgroundWork(ctx context.Context) context.Context {
+	return context.WithValue(ctx, backgroundWorkKey{}, true)
+}
 
 func workspaceGitHubAppStore(st store.Store) store.WorkspaceGitHubAppStore {
 	apps, _ := st.(store.WorkspaceGitHubAppStore)

@@ -29,6 +29,9 @@ type WorkspaceQueueRegistrar struct {
 	known map[string]struct{}
 	add   func(string) error
 	logf  func(string, ...any)
+	// Drop stops the scheduling of a registered workspace that a convergence
+	// no longer lists. Nil keeps it. It must not wait for running work.
+	Drop func(string)
 }
 
 func NewWorkspaceQueueRegistrar(known []string, add func(string) error, logf func(string, ...any)) *WorkspaceQueueRegistrar {
@@ -53,13 +56,48 @@ func (r *WorkspaceQueueRegistrar) Ensure(workspace string) (bool, error) {
 	return true, nil
 }
 
+// Converge drops each registered workspace that is not listed and then adds
+// each listed one that is missing. One workspace's failure does not stop the
+// others.
 func (r *WorkspaceQueueRegistrar) Converge(workspaces []core.Workspace) error {
+	listed := make(map[string]struct{}, len(workspaces))
+	for _, workspace := range workspaces {
+		listed[workspace.ID] = struct{}{}
+	}
+	r.dropUnlisted(listed)
+	var errs []error
 	for _, workspace := range workspaces {
 		if _, err := r.Ensure(workspace.ID); err != nil {
-			return fmt.Errorf("register queue scheduling for workspace %s: %w", workspace.ID, err)
+			errs = append(errs, fmt.Errorf("register queue scheduling for workspace %s: %w", workspace.ID, err))
 		}
 	}
-	return nil
+	return errors.Join(errs...)
+}
+
+// Remove drops one workspace, so a later convergence adds it again.
+func (r *WorkspaceQueueRegistrar) Remove(workspace string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.dropLocked(workspace)
+}
+
+func (r *WorkspaceQueueRegistrar) dropLocked(workspace string) {
+	if _, ok := r.known[workspace]; !ok || r.Drop == nil {
+		return
+	}
+	r.Drop(workspace)
+	delete(r.known, workspace)
+	r.logf("stopped queue scheduling for workspace %s", workspace)
+}
+
+func (r *WorkspaceQueueRegistrar) dropUnlisted(listed map[string]struct{}) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for workspace := range r.known {
+		if _, ok := listed[workspace]; !ok {
+			r.dropLocked(workspace)
+		}
+	}
 }
 
 type dispatchTaskWorker struct {
@@ -135,7 +173,7 @@ func (w *orderClockWorker) Work(ctx context.Context, job queue.Job) error {
 		return nil
 	}
 	ctx = store.WithActor(ctx, store.SystemActor(fmt.Sprintf("queue:%s", job.ID)))
-	ctx = store.WithWorkspace(ctx, job.WorkspaceID)
+	ctx = WithBackgroundWork(store.WithWorkspace(ctx, job.WorkspaceID))
 	st := w.dispatcher.Store
 	var errs []error
 	now := time.Now().UTC()
@@ -158,7 +196,11 @@ func (w *orderClockWorker) Work(ctx context.Context, job queue.Job) error {
 		}
 	}
 	// A due check-status deadline reads that head once
-	// (component-submission-merge invariant 61).
+	// (component-submission-merge invariant 61). It asks GitHub, so it checks
+	// again that the workspace did not stop during the passes before it.
+	if open, openErr := w.dispatcher.workspaceOpen(ctx, job.WorkspaceID); openErr != nil || !open {
+		return errors.Join(append(errs, openErr)...)
+	}
 	if deadlineErr := w.dispatcher.ApplyDueCheckStatusDeadlines(ctx); deadlineErr != nil {
 		log.Printf("check-status deadlines in workspace %s: %v", job.WorkspaceID, deadlineErr)
 		errs = append(errs, fmt.Errorf("check-status deadlines: %w", deadlineErr))

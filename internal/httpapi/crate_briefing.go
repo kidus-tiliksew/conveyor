@@ -373,7 +373,10 @@ func (s *Server) startCrateBriefingAfterJoin(ctx context.Context, crateID string
 	go func() {
 		defer s.crateBriefingJobs.Done()
 		defer cancel()
-		if _, err := s.runCrateBriefing(jobCtx, backend, crateID, true, nil); err != nil {
+		// The generation can wait for another one of the same crate, so the
+		// workspace is checked directly before the model call.
+		_, err := s.runCrateBriefing(jobCtx, backend, crateID, true, func() error { return s.requireOpenWorkspace(jobCtx) })
+		if err != nil && !errors.Is(err, errWorkspaceNotVisible) {
 			log.Printf("crate briefing after a join for %s: %s", crateID, s.redactedFailureDetail(jobCtx, err, crateBriefingFailureWithheld))
 		}
 	}()
