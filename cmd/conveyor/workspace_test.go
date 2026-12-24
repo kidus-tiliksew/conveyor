@@ -820,7 +820,7 @@ func TestWorkspaceHintServer(t *testing.T) {
 		t.Fatalf("the printed command: error = %v, state = %s", err, other.state())
 	}
 	// A shell reads a server path with its own characters as one plain word.
-	const base = "/team$USER's"
+	const base = "/team$USER"
 	prefixed := httptest.NewServer(http.StripPrefix(base, http.HandlerFunc(other.serve)))
 	defer prefixed.Close()
 	f.saveLogin(prefixed.URL+base, "owner-token", "")

@@ -63,8 +63,8 @@ func workspaceCommand(use, text string, args cobra.PositionalArgs, run func(*cob
 
 // workspaceArgs accepts exactly count arguments. An ID becomes one path
 // segment, so an ID that a server or proxy could read as another path is
-// refused before any request. The server trims an ID, so one with space around
-// it would name another workspace than the answer does.
+// refused before any request. The server trims an ID, so its answer would not
+// match one with space around it.
 func workspaceArgs(count int) cobra.PositionalArgs {
 	return func(_ *cobra.Command, args []string) error {
 		if len(args) != count {
