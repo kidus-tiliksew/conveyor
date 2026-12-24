@@ -1,6 +1,14 @@
 import { join } from 'node:path'
-import { expect, type Locator, type Page, type TestInfo, test } from '@playwright/test'
+import { expect, type Locator, type Page, type Route, type TestInfo, test } from '@playwright/test'
 import type { TaskFlow, TaskFlowStage, TaskFlowStatus } from '../src/lib/types'
+import {
+  type BoardLaneName,
+  type BoardLaneRead,
+  boardLaneNames,
+  boardLaneRead,
+  fulfillBoardLanes,
+  isBoardLanePath,
+} from './helpers/board-lanes'
 import { callerIdentity } from './helpers/caller-identity'
 import { installQueryClientProbe, withQueryClient } from './helpers/query-client'
 
@@ -20,8 +28,12 @@ function card(
   nextAction: Record<string, unknown> | undefined,
   extra: Record<string, unknown> = {},
   task: Record<string, unknown> = {},
+  // The column that the server puts the card in. The fixture states it, and
+  // the mock never sends it as a field of the card.
+  lane = stage as BoardLaneName,
 ) {
   return {
+    lane,
     task: {
       id,
       workspace: 'demo',
@@ -107,18 +119,9 @@ const planApproval = {
   deadline: null,
 }
 
+// In the order the server sends a column: these share one creation time, so by
+// ID.
 const items = [
-  card('task-proposal', 'Confirm the dashboard proposal', 'spec', proposal),
-  card(
-    'task-working',
-    'Build the opt-in stripe',
-    'implement',
-    working,
-    {},
-    { assignee: { user_id: 'usr_kt', display_name: 'Kidus Tiliksew' } },
-  ),
-  card('task-merging', 'Ship touch tooltips', 'merge', merging, {}, { state: 'approved' }),
-  card('task-queued', 'Paginate lineage reads', 'implement', queued),
   card(
     'task-blocked',
     'Wire the timeline attempt',
@@ -133,17 +136,6 @@ const items = [
       ],
     },
   ),
-  card(
-    'task-unsatisfiable',
-    'Retire the stage chart',
-    'implement',
-    blocked,
-    { stalled: { blocking_task_ids: ['task-gone'], unsatisfiable_edge: true } },
-    { dependencies: [{ id: 'task-gone', title: 'Abandoned prerequisite', state: 'closed' }] },
-  ),
-  card('task-failed', 'Recover the stalled order', 'implement', stalled, {
-    stalled: { last_failure: 'claim refused: no live claimant' },
-  }),
   // A deliberate checkpoint release also matches the stalled row, so the
   // activity item carries its release message (component-web-task-surfaces,
   // Board and Tasks list).
@@ -154,6 +146,28 @@ const items = [
     stalled: { needed: true, reason: 'retry suppressed', last_failure: 'operator checkpoint reached' },
     forge_failure: { surface: 'pull request comment', detail: 'GitHub refused the comment', category: 'forge' },
   }),
+  card('task-failed', 'Recover the stalled order', 'implement', stalled, {
+    stalled: { last_failure: 'claim refused: no live claimant' },
+  }),
+  card('task-merging', 'Ship touch tooltips', 'merge', merging, {}, { state: 'approved' }),
+  card('task-proposal', 'Confirm the dashboard proposal', 'spec', proposal),
+  card('task-queued', 'Paginate lineage reads', 'implement', queued),
+  card(
+    'task-unsatisfiable',
+    'Retire the stage chart',
+    'implement',
+    blocked,
+    { stalled: { blocking_task_ids: ['task-gone'], unsatisfiable_edge: true } },
+    { dependencies: [{ id: 'task-gone', title: 'Abandoned prerequisite', state: 'closed' }] },
+  ),
+  card(
+    'task-working',
+    'Build the opt-in stripe',
+    'implement',
+    working,
+    {},
+    { assignee: { user_id: 'usr_kt', display_name: 'Kidus Tiliksew' } },
+  ),
 ]
 
 // The fixture carries the whole wire contract; the stripe reads only id, gate,
@@ -245,7 +259,7 @@ async function mockBoard(
     cards = items,
     capabilities,
     assignable = { status: 200, json: { companions: [] } },
-    total,
+    boardAnswer,
   }: {
     stageProgress?: string
     stream?: () => Promise<string | null>
@@ -255,17 +269,16 @@ async function mockBoard(
     capabilities?: string[]
     // The answer to GET /v1/workspaces/demo/companions/assignable.
     assignable?: { status: number; json: unknown }
-    // The served total, so the Board shows its pager.
-    total?: number
+    // Answers a Board read itself when it returns true, after any hold.
+    boardAnswer?: (read: BoardLaneRead, route: Route) => Promise<boolean>
   } = {},
 ) {
   const counts = {
     flow: 0,
     detail: 0,
     flowTasks: new Set<string>(),
-    activityQueries: [] as string[],
-    // Each /v1/activity read's assignee and offset parameters.
-    activityReads: [] as Array<{ assignee: string | null; offset: string | null }>,
+    // Every Board read, in the order the page sent them.
+    boardReads: [] as BoardLaneRead[],
     assignableReads: 0,
   }
   await page.addInitScript((value) => {
@@ -324,11 +337,12 @@ async function mockBoard(
       if (body !== null) return route.fulfill({ contentType: 'text/event-stream', body })
       return route.fulfill({ status: 204 })
     }
-    if (path === '/v1/activity') {
-      const q = url.searchParams.get('q') ?? ''
-      const assignee = url.searchParams.get('assignee')
-      counts.activityQueries.push(q)
-      counts.activityReads.push({ assignee, offset: url.searchParams.get('offset') })
+    if (isBoardLanePath(path)) {
+      const read = boardLaneRead(route.request())
+      counts.boardReads.push(read)
+      if (await boardAnswer?.(read, route)) return
+      const q = read.params.get('q') ?? ''
+      const assignee = read.params.get('assignee')
       const matching = cards.filter((item) => {
         const held = item.task.assignee as { user_id?: string; companion_id?: string } | undefined
         const assigned =
@@ -336,19 +350,59 @@ async function mockBoard(
           (assignee === 'unassigned' ? !held : held?.user_id === assignee || held?.companion_id === assignee)
         return assigned && (!q || item.task.id.includes(q) || item.task.title.includes(q))
       })
-      return route.fulfill({
-        json: matching,
-        headers: {
-          'X-Conveyor-Total': String(total ?? matching.length),
-          'X-Conveyor-Limit': '100',
-          'X-Conveyor-Offset': url.searchParams.get('offset') ?? '0',
-        },
-      })
+      const rows = Object.fromEntries(
+        boardLaneNames.map((name) => [
+          name,
+          matching.filter((item) => item.lane === name).map(({ lane: _, ...row }) => row),
+        ]),
+      )
+      return fulfillBoardLanes(route, rows)
     }
     return route.fulfill({ json: [] })
   })
   return counts
 }
+
+// The latest Board read, as the parts that the filter tests check.
+function lastRead(counts: { boardReads: BoardLaneRead[] }) {
+  const read = counts.boardReads.at(-1)
+  return read && { lane: read.lane, assignee: read.params.get('assignee'), limit: read.limit, offset: read.offset }
+}
+
+// Cards the way the server sends a long column: one minute apart, newest first
+// from 11:59, numbered from 01.
+function numberedCards(
+  prefix: string,
+  count: number,
+  lane: BoardLaneName,
+  action: (index: number) => Record<string, unknown> = () => working,
+  task: Record<string, unknown> = {},
+) {
+  const newest = Date.parse('2026-12-24T11:59:00Z')
+  return Array.from({ length: count }, (_, index) => {
+    const id = `${prefix}${String(index + 1).padStart(2, '0')}`
+    const created = new Date(newest - index * 60_000).toISOString()
+    return card(id, `Task ${id}`, lane, action(index), { last_event_at: created }, { created_at: created, ...task })
+  })
+}
+
+const idsFrom = (prefix: string, from: number, to: number) =>
+  Array.from({ length: to - from + 1 }, (_, index) => `${prefix}${String(from + index).padStart(2, '0')}`)
+
+// A promise that the test settles itself, so a wait ends by an act and not by time.
+function gate() {
+  let open = () => {}
+  const opened = new Promise<void>((resolve) => {
+    open = resolve
+  })
+  return { opened, open }
+}
+
+const laneOf = (page: Page, name: string) => page.getByRole('region', { name, exact: true })
+const laneIds = (lane: Locator) =>
+  lane
+    .locator('a[href*="/tasks/"]')
+    .evaluateAll((links) => links.map((link) => link.getAttribute('href')?.split('/').pop()))
 
 const cardFor = (page: Page, title: string) => page.getByRole('link', { name: new RegExp(`^${title}`) })
 
@@ -463,6 +517,69 @@ test('a selected card keeps the primary border', async ({ page }) => {
   await page.route('**/v1/tasks/task-queued/**', (route) => route.fulfill({ status: 404, json: {} }))
   await calm.click()
   await expect(calm).not.toHaveCSS('border-color', resting)
+  await page.unrouteAll({ behavior: 'ignoreErrors' })
+
+  // Previous and Next follow the loaded cards, column by column, and send no
+  // Board request.
+  const counts = await mockBoard(page, {
+    cards: [
+      ...numberedCards('P', 45, 'spec'),
+      ...numberedCards('I', 2, 'implement'),
+      ...numberedCards('C', 31, 'done', () => ({ ...working, kind: 'terminal' }), { state: 'merged' }),
+    ],
+  })
+  const moreInPlan = 'Choose Show more in Plan to see more tasks there.'
+  const moreInCompleted = 'Choose Show more in Completed to see more tasks there.'
+  const last = 'This is the last task on the loaded board.'
+  const outside = 'This task is not on the loaded board.'
+  const sheet = page.getByRole('dialog', { name: 'Task detail' })
+  const neighbour = (label: string) => sheet.getByRole('link', { name: label, exact: true })
+  const expectOrder = async (previous: string | undefined, next: string | undefined, note: string) => {
+    if (note) await expect(sheet.getByRole('note')).toHaveText(note)
+    else await expect(sheet.getByRole('note')).toHaveCount(0)
+    for (const [label, id] of [
+      ['Previous task', previous],
+      ['Next task', next],
+    ] as const) {
+      if (id) await expect(neighbour(label)).toHaveAttribute('href', `/w/demo/tasks/${id}`)
+      else await expect(sheet.getByRole('button', { name: label, exact: true })).toBeDisabled()
+    }
+  }
+  await page.goto('/w/demo/tasks/P30')
+  await expect(sheet.getByRole('heading', { name: 'Task P30' })).toBeVisible()
+  // The end of the loaded Plan cards leads to the first Implement card.
+  await expect(neighbour('Next task')).toHaveAttribute('href', '/w/demo/tasks/I01')
+  await expectOrder('P29', 'I01', moreInPlan)
+  // The one read that opened the Board proves that the log records reads.
+  expect(counts.boardReads).toHaveLength(1)
+  await neighbour('Next task').click()
+  await expect(sheet.getByRole('heading', { name: 'Task I01' })).toBeVisible()
+  await expectOrder('P30', 'I02', '')
+  await neighbour('Next task').click()
+  await expect(sheet.getByRole('heading', { name: 'Task I02' })).toBeVisible()
+  await expectOrder('I01', 'C01', '')
+  await neighbour('Previous task').click()
+  await neighbour('Previous task').click()
+  await expect(sheet.getByRole('heading', { name: 'Task P30' })).toBeVisible()
+  await expectOrder('P29', 'I01', moreInPlan)
+  expect(counts.boardReads).toHaveLength(1)
+
+  for (const [id, previous, next, note] of [
+    ['C30', 'C29', undefined, `${moreInCompleted} ${last}`],
+    ['P31', undefined, undefined, outside],
+    ['P01', undefined, 'P02', ''],
+  ] as const) {
+    await page.goto(`/w/demo/tasks/${id}`)
+    await expect(sheet.getByRole('heading', { name: `Task ${id}` })).toBeVisible()
+    await expectOrder(previous, next, note)
+  }
+  // With every column complete, only the end of the Board has a note.
+  await sheet.getByRole('button', { name: 'Close' }).click()
+  await laneOf(page, 'Completed').getByRole('button').click()
+  await expect(laneOf(page, 'Completed').locator('a[href$="/C31"]')).toBeFocused()
+  await page.keyboard.press('Enter')
+  await expect(sheet.getByRole('heading', { name: 'Task C31' })).toBeVisible()
+  await expectOrder('C30', undefined, last)
 })
 
 test('the dependency mark names every blocker on hover and focus, and reads attention for a closed blocker', async ({
@@ -528,7 +645,7 @@ test('Board search still matches a task ID', async ({ page }) => {
   const counts = await mockBoard(page)
   await page.goto('/')
   await page.getByRole('searchbox', { name: 'Search tasks' }).fill('task-merging')
-  await expect.poll(() => counts.activityQueries.at(-1)).toBe('task-merging')
+  await expect.poll(() => counts.boardReads.at(-1)?.params.get('q')).toBe('task-merging')
   await expect(cardFor(page, 'Ship touch tooltips')).toBeVisible()
   await expect(cardFor(page, 'Paginate lineage reads')).toHaveCount(0)
 })
@@ -719,7 +836,7 @@ test('the stripe prints a held merge and a finished merge as the flow serves the
     },
     cards: [
       card('held', 'Hold the merge on a failed check', 'merge', checkHold, {}, { state: 'approved' }),
-      card('merged', 'Finish the merge', 'merge', terminal, {}, { state: 'merged' }),
+      card('merged', 'Finish the merge', 'merge', terminal, {}, { state: 'merged' }, 'done'),
     ],
   })
   await page.goto('/')
@@ -819,14 +936,13 @@ test('a Companion assignee shows on the card and the assignee filter sends membe
 }, testInfo) => {
   test.setTimeout(90_000)
   const cards = [
-    ...items,
     card(
       'task-relay',
       'Rotate the payment keys',
       'implement',
       working,
       {},
-      { assignee: { companion_id: 'cmp_relay', name: relayName } },
+      { assignee: { companion_id: 'cmp_relay', name: relayName }, created_at: '2026-10-15T11:00:00Z' },
     ),
     // The server keeps the ID of a connection whose row is gone and omits its
     // empty name.
@@ -836,14 +952,19 @@ test('a Companion assignee shows on the card and the assignee filter sends membe
       'implement',
       working,
       {},
-      { assignee: { companion_id: 'cmp_gone' } },
+      { assignee: { companion_id: 'cmp_gone' }, created_at: '2026-10-15T10:00:00Z' },
+    ),
+    ...items,
+    // More tasks than the column shows first, so it has a second page.
+    ...Array.from({ length: 30 }, (_, index) =>
+      card(`task-zz-${10 + index}`, `More work ${index}`, 'implement', queued),
     ),
   ]
   const relayRows = { companions: [{ id: 'cmp_relay', name: relayName }] }
   // The test changes this answer between opens of the filter.
   const assignable: { status: number; json: unknown } = { status: 500, json: { error: 'internal error' } }
   await installQueryClientProbe(page)
-  const counts = await mockBoard(page, { cards, total: 250, assignable })
+  const counts = await mockBoard(page, { cards, assignable })
   await page.goto('/')
   const relay = cardFor(page, 'Rotate the payment keys')
   const chip = relay.getByRole('button', { name: `Assigned to ${relayLabel}` })
@@ -881,11 +1002,13 @@ test('a Companion assignee shows on the card and the assignee filter sends membe
   }
   await page.setViewportSize({ width: 1280, height: 900 })
 
-  // The closed filter reads no connections. On the second page, each assignee
-  // choice sends its ID as it is and returns to the first page.
+  // The closed filter reads no connections. With a second page open in one
+  // column, each assignee choice sends its ID as it is and returns every column
+  // to its first page.
   expect(counts.assignableReads).toBe(0)
-  await page.getByRole('button', { name: 'Next' }).click()
-  await expect.poll(() => counts.activityReads.at(-1)).toEqual({ assignee: null, offset: '100' })
+  await page.getByRole('button', { name: /^Show more .*, Implement$/ }).click()
+  await expect.poll(() => lastRead(counts)).toEqual({ lane: 'implement', assignee: null, limit: 30, offset: '30' })
+  await expect(cardFor(page, 'More work 29')).toBeAttached()
   const openAssigneeFilter = async () => {
     await page.getByRole('button', { name: 'Filters', exact: true }).click()
     await page.getByRole('tab', { name: /Assignee/ }).click()
@@ -911,23 +1034,25 @@ test('a Companion assignee shows on the card and the assignee filter sends membe
   ]) {
     await page.getByRole('option', { name: choice.option, exact: true }).click()
     await expect
-      .poll(() => counts.activityReads.at(-1), choice.option)
-      .toEqual({ assignee: choice.assignee, offset: '0' })
+      .poll(() => lastRead(counts), choice.option)
+      .toEqual({ lane: '', assignee: choice.assignee, limit: 30, offset: null })
     await expect(page.getByRole('option', { name: choice.option, exact: true })).toHaveAttribute(
       'aria-selected',
       'true',
     )
     for (const title of choice.shown) await expect(cardFor(page, title), choice.option).toBeVisible()
   }
-  // Any assignee drops the value. The unfiltered first page can come from the
-  // cache, so a read after the reset, if any, names no assignee.
-  const readsAtReset = counts.activityReads.length
+  // Any assignee drops the value. The unfiltered columns were opened further
+  // above, so the Board reads their first pages again, with no assignee.
+  const readsAtReset = counts.boardReads.length
   await page.getByRole('option', { name: 'Any assignee', exact: true }).click()
   await expect(page.getByRole('option', { name: 'Any assignee', exact: true })).toHaveAttribute('aria-selected', 'true')
   for (const title of ['Rotate the payment keys', 'Build the opt-in stripe', 'Confirm the dashboard proposal']) {
     await expect(cardFor(page, title), 'Any assignee').toBeVisible()
   }
-  expect(counts.activityReads.slice(readsAtReset).filter((read) => read.assignee !== null)).toEqual([])
+  await expect.poll(() => counts.boardReads.length).toBeGreaterThan(readsAtReset)
+  expect(lastRead(counts)).toEqual({ lane: '', assignee: null, limit: 30, offset: null })
+  expect(counts.boardReads.slice(readsAtReset).filter((read) => read.params.has('assignee'))).toEqual([])
   await page.getByRole('option', { name: relayLabel, exact: true }).click()
   await expect(cardFor(page, 'Rotate the payment keys')).toBeVisible()
   await expect(cardFor(page, 'Build the opt-in stripe')).toHaveCount(0)
@@ -1010,11 +1135,8 @@ test('a Companion assignee shows on the card and the assignee filter sends membe
       await page.goto(`/?assignee=${scenario.value}`)
     }
     await expect
-      .poll(() => fresh.activityReads.at(-1), scenario.name)
-      .toEqual({
-        assignee: scenario.value,
-        offset: '0',
-      })
+      .poll(() => lastRead(fresh), scenario.name)
+      .toEqual({ lane: '', assignee: scenario.value, limit: 30, offset: null })
     // The filtered result has rendered: the Board shows exactly these cards,
     // and with none, every lane says it has no matching task.
     await expect(lanes.first(), scenario.name).toBeVisible()
@@ -1035,11 +1157,205 @@ test('a Companion assignee shows on the card and the assignee filter sends membe
     ).toHaveCount(0)
     await expect(page.locator('[data-filter-panel]'), scenario.name).not.toContainText(scenario.value)
     await page.getByRole('option', { name: 'Any assignee', exact: true }).click()
-    await expect.poll(() => fresh.activityReads.at(-1), scenario.name).toEqual({ assignee: null, offset: '0' })
+    await expect
+      .poll(() => lastRead(fresh), scenario.name)
+      .toEqual({ lane: '', assignee: null, limit: 30, offset: null })
     await expect(page.getByText('Assignee filter active'), scenario.name).toHaveCount(0)
     await page.keyboard.press('Escape')
     expect(fresh.assignableReads, scenario.name).toBe(0)
   }
+})
+
+// The Board has more tasks than one page in two columns. Each column loads on
+// its own, a failed load keeps every card, and a phone and a desktop show the
+// same states. With CONVEYOR_SCREENSHOT_DIR set, each state is captured.
+// case: req-operator-next-action REQ-6
+test('Columns load more and recover independently', async ({ browser, baseURL }) => {
+  test.setTimeout(120_000)
+  const plan = numberedCards('P', 75, 'spec', (index) => (index < 2 ? planApproval : working))
+  // Two tasks of the second page share a creation time, so the ID orders them.
+  plan[40].task.created_at = plan[39].task.created_at
+  const cards = [
+    ...plan,
+    ...numberedCards('I', 1, 'implement'),
+    ...numberedCards('C', 75, 'done', () => ({ ...working, kind: 'terminal', label: 'Merged' }), { state: 'merged' }),
+  ]
+  const screenshots = process.env.CONVEYOR_SCREENSHOT_DIR
+  for (const size of [
+    { width: 375, height: 812 },
+    { width: 1280, height: 900 },
+  ]) {
+    await test.step(`${size.width} px`, async () => {
+      const context = await browser.newContext({ baseURL, viewport: size })
+      const page = await context.newPage()
+      await page.clock.setFixedTime('2026-12-24T12:00:00Z')
+      // The answer to the next column page: held, then failed or served.
+      let next = { hold: gate(), fail: false }
+      const counts = await mockBoard(page, {
+        cards,
+        boardAnswer: async (read, route) => {
+          if (read.lane === '') return false
+          const { hold, fail } = next
+          await hold.opened
+          if (fail) await route.fulfill({ status: 500, body: 'internal error' })
+          return fail
+        },
+      })
+      const pages = () => counts.boardReads.filter((read) => read.lane !== '').map((read) => [read.lane, read.offset])
+      const shot = async (name: string) => {
+        if (screenshots) {
+          await page.screenshot({ path: join(screenshots, `board-columns-${name}-${size.width}.png`) })
+        }
+      }
+      await page.goto('/')
+
+      const lane = laneOf(page, 'Plan')
+      const completed = laneOf(page, 'Completed')
+      await expect(lane.getByRole('link', { name: /^Task P01/ })).toBeVisible()
+      const names = await page.locator('section[data-lane]').evaluateAll((lanes) => lanes.map((el) => el.ariaLabel))
+      expect(names).toEqual(['Triage', 'Plan', 'Implement', 'Verify', 'Review', 'Merge', 'Completed'])
+      await expect(page.getByRole('navigation', { name: 'Task pages' })).toHaveCount(0)
+      await expect(page.getByText('more completed')).toHaveCount(0)
+      expect(counts.boardReads.map(({ lane, limit, offset }) => ({ lane, limit, offset }))).toEqual([
+        { lane: '', limit: 30, offset: null },
+      ])
+
+      // The header states the server's count, and the badge says that it covers
+      // only the loaded cards.
+      await expect(page.locator('[data-lane-total]')).toHaveText(['0', '75', '1', '0', '0', '0', '75'])
+      expect(await laneIds(lane)).toEqual([...idsFrom('P', 1, 30)])
+      expect(await laneIds(completed)).toEqual(idsFrom('C', 1, 30))
+      const waiting = lane.locator('[data-operator-count]')
+      const partly = (shown: number) => `2 of the ${shown} tasks shown wait for a person. Open the Inbox.`
+      await expect(waiting).toHaveText('2')
+      await expect(waiting).toHaveAccessibleName(partly(30))
+      await expect(waiting).toHaveAttribute('title', partly(30))
+
+      // At the end of the scroll the button is in view, below the last card.
+      const more = lane.getByRole('button')
+      const scrollToEnd = async (last: string) => {
+        await page.mouse.move(0, 0)
+        await lane.evaluate((el) => el.scrollIntoView({ block: 'nearest', inline: 'center' }))
+        await lane.locator('> div').evaluate((scroller) => scroller.scrollTo({ top: scroller.scrollHeight }))
+        const [cardBox, buttonBox, laneBox] = [
+          await lane.locator(`a[href$="/${last}"]`).boundingBox(),
+          await more.boundingBox(),
+          await lane.boundingBox(),
+        ]
+        if (!cardBox || !buttonBox || !laneBox) throw new Error('the end of the column is not rendered')
+        expect(buttonBox.y).toBeGreaterThanOrEqual(cardBox.y + cardBox.height)
+        expect(buttonBox.y + buttonBox.height).toBeLessThanOrEqual(laneBox.y + laneBox.height)
+        expect(buttonBox.x).toBeGreaterThanOrEqual(0)
+        expect(buttonBox.x + buttonBox.width).toBeLessThanOrEqual(size.width)
+        expect(await lane.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true)
+      }
+      await expect(more).toHaveText('Show more (45 remaining)')
+      await expect(more).toHaveAccessibleName('Show more (45 remaining), Plan')
+      await scrollToEnd('P30')
+      await shot('1-first')
+
+      // Two presses in one turn send one request.
+      const others = ['Triage', 'Implement', 'Verify', 'Review', 'Merge', 'Completed'].map((name) => laneOf(page, name))
+      const contents = (lanes: Locator[]) => Promise.all(lanes.map((other) => other.innerHTML()))
+      const before = await contents(others)
+      const firstPage = await lane.locator('a[href*="/tasks/"]').allInnerTexts()
+      next.fail = true
+      await more.focus()
+      await more.evaluate((button: HTMLButtonElement) => {
+        button.click()
+        button.click()
+      })
+      await expect(more).toHaveText('Loading…')
+      await expect(more).toHaveAccessibleName('Loading… Plan')
+      await expect(more).toHaveAttribute('aria-disabled', 'true')
+      await expect.poll(pages).toEqual([['spec', '30']])
+      await scrollToEnd('P30')
+      await shot('2-loading')
+
+      // The failure keeps every card and the focus, and offers another try.
+      next.hold.open()
+      await expect(lane.getByRole('alert')).toHaveText('Could not load more tasks. Choose Show more to try again.')
+      expect(await lane.locator('a[href*="/tasks/"]').allInnerTexts()).toEqual(firstPage)
+      await expect(more).toHaveText('Show more (45 remaining)')
+      await expect(more).toHaveAttribute('aria-disabled', 'false')
+      await expect(more).toBeFocused()
+      expect(await contents(others)).toEqual(before)
+      await expect(page.getByText('Could not update tasks.')).toHaveCount(0)
+      await scrollToEnd('P30')
+      await shot('3-failed')
+
+      next = { hold: gate(), fail: false }
+      await page.keyboard.press('Enter')
+      await expect(more).toHaveText('Loading…')
+      await expect(lane.getByRole('alert')).toHaveCount(0)
+      next.hold.open()
+      await expect(lane.getByRole('status')).toHaveText('Plan: 30 more tasks. 60 of 75 tasks shown.')
+      expect(await laneIds(lane)).toEqual(idsFrom('P', 1, 60))
+      // The failed page and its retry: the double press sent no extra request.
+      expect(pages()).toEqual([
+        ['spec', '30'],
+        ['spec', '30'],
+      ])
+      await expect(lane.locator('a[href$="/P31"]')).toBeFocused()
+      await expect(waiting).toHaveAccessibleName(partly(60))
+      await expect(more).toHaveText('Show more (15 remaining)')
+      expect(await contents(others)).toEqual(before)
+      await scrollToEnd('P60')
+      await shot('4-more')
+
+      // The last page removes the button, and the focus moves to its first card.
+      await more.focus()
+      await page.keyboard.press('Enter')
+      await expect(lane.getByRole('status')).toHaveText('Plan: 15 more tasks. 75 of 75 tasks shown.')
+      expect(await laneIds(lane)).toEqual(idsFrom('P', 1, 75))
+      await expect(more).toHaveCount(0)
+      await expect(lane.locator('a[href$="/P61"]')).toBeFocused()
+      await expect(waiting).toHaveAccessibleName('2 waiting on an operator — open the Inbox')
+      await expect(waiting).not.toHaveAttribute('title')
+
+      // Finished work pages too. A person who moved on keeps the focus.
+      next = { hold: gate(), fail: false }
+      const search = page.getByRole('searchbox', { name: 'Search tasks' })
+      await completed.getByRole('button').click()
+      await expect(completed.getByRole('button')).toHaveText('Loading…')
+      await search.focus()
+      next.hold.open()
+      await expect(completed.getByRole('status')).toHaveText('Completed: 30 more tasks. 60 of 75 tasks shown.')
+      expect(await laneIds(completed)).toEqual(idsFrom('C', 1, 60))
+      await expect(search).toBeFocused()
+      await expect(page.locator('[data-lane-total]')).toHaveText(['0', '75', '1', '0', '0', '0', '75'])
+      expect(pages()).toEqual([
+        ['spec', '30'],
+        ['spec', '30'],
+        ['spec', '60'],
+        ['done', '30'],
+      ])
+      await context.close()
+    })
+  }
+
+  await test.step('a Board that cannot open offers Retry', async () => {
+    const context = await browser.newContext({ baseURL })
+    const page = await context.newPage()
+    let failing = true
+    const counts = await mockBoard(page, {
+      cards,
+      boardAnswer: async (_, route) => {
+        if (failing) await route.fulfill({ status: 500, body: 'internal error' })
+        return failing
+      },
+    })
+    await page.goto('/')
+    await expect(page.getByRole('button', { name: 'Try again' })).toBeVisible()
+    await expect(page.getByRole('heading', { name: 'Could not load tasks' })).toBeVisible()
+    // The first read and its one automatic retry.
+    expect(counts.boardReads).toHaveLength(2)
+    failing = false
+    await page.getByRole('button', { name: 'Try again' }).click()
+    await expect(cardFor(page, 'Task P01')).toBeVisible()
+    expect(counts.boardReads).toHaveLength(3)
+    await context.close()
+  })
 })
 
 async function expectCardsInTheme(page: Page, theme: 'light' | 'dark') {

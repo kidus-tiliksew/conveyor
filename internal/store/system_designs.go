@@ -146,11 +146,11 @@ func (m *memory) setSystemDesignArchived(ctx context.Context, id, actor string, 
 	}
 	if document.Archived == archived {
 		if archived {
-			m.closeOpenSystemDesignDriftLocked(ctx, id, time.Now().UTC())
+			m.applyArchiveEffectsLocked(ctx, core.DecisionSweepTierSystemDesign, id, time.Now().UTC())
 		}
 		return nil
 	}
-	accepted := []string{}
+	accepted, restoredContent := []string{}, ""
 	if archived {
 		var err error
 		accepted, err = m.validateSupersededByLocked(workspace, id, supersededBy)
@@ -159,6 +159,13 @@ func (m *memory) setSystemDesignArchived(ctx context.Context, id, actor string, 
 		}
 	} else {
 		accepted = append([]string(nil), document.SupersededBy...)
+		if document.CurrentVersion > 0 {
+			versions := m.systemDesignVersions[key]
+			if document.CurrentVersion > len(versions) || !versions[document.CurrentVersion-1].Confirmed {
+				return fmt.Errorf("system design %s current version %d is not confirmed", id, document.CurrentVersion)
+			}
+			restoredContent = versions[document.CurrentVersion-1].Content
+		}
 	}
 	now := time.Now().UTC()
 	document.Archived, document.UpdatedAt = archived, now
@@ -181,7 +188,9 @@ func (m *memory) setSystemDesignArchived(ctx context.Context, id, actor string, 
 	}
 	m.appendEventLocked(ctx, core.Event{Kind: kind, Payload: core.JSONPayload(payload)})
 	if archived {
-		m.closeOpenSystemDesignDriftLocked(ctx, id, now)
+		m.applyArchiveEffectsLocked(ctx, core.DecisionSweepTierSystemDesign, id, now)
+	} else if document.CurrentVersion > 0 {
+		m.recomputeDecisionSweepsForDocumentLocked(ctx, core.DecisionSweepTierSystemDesign, id, restoredContent)
 	}
 	return nil
 
@@ -368,6 +377,7 @@ func (m *memory) dismissSystemDesignVersionLocked(ctx context.Context, documentI
 			document.SupersededBy = nil
 			m.systemDesigns[key] = document
 			m.appendEventLocked(ctx, core.Event{Kind: "system_design.archived", Payload: core.JSONPayload(DismissalArchiveEventPayload(ctx, workspace, "document_id", documentID, actor.ID, now))})
+			m.applyArchiveEffectsLocked(ctx, core.DecisionSweepTierSystemDesign, documentID, now)
 		}
 	}
 	return document, dismissed, nil
@@ -773,6 +783,21 @@ func (m *memory) recomputeDecisionSweepEntryLocked(ctx context.Context, decision
 	}
 	if !matches && exists && entry.Status == core.DecisionSweepOpen {
 		entry.Status, entry.ResolvedBy, entry.ResolvedAt = core.DecisionSweepAutoCleared, actor.ID, now
+		m.decisionSupersessionSweeps[key] = entry
+		m.appendEventLocked(ctx, core.Event{Kind: "decision.supersession_sweep_auto_cleared", Payload: core.JSONPayload(entry)})
+	}
+}
+
+// clearArchivedDecisionSweepsLocked clears the open flags of one archived
+// document. An archived document governs nothing, so nobody has to answer them.
+// Dismissed and cleared flags keep their recorded state.
+func (m *memory) clearArchivedDecisionSweepsLocked(ctx context.Context, tier, documentID string, resolvedAt time.Time) {
+	workspace, actor := workspaceOrDefault(ctx, ""), ActorFromContext(ctx)
+	for key, entry := range m.decisionSupersessionSweeps {
+		if key.workspace != workspace || key.documentTier != tier || key.documentID != documentID || entry.Status != core.DecisionSweepOpen {
+			continue
+		}
+		entry.Status, entry.ResolvedBy, entry.ResolvedAt = core.DecisionSweepAutoCleared, actor.ID, resolvedAt
 		m.decisionSupersessionSweeps[key] = entry
 		m.appendEventLocked(ctx, core.Event{Kind: "decision.supersession_sweep_auto_cleared", Payload: core.JSONPayload(entry)})
 	}

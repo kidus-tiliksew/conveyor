@@ -122,18 +122,27 @@ on a different entry. After five such conflicts it stops and saves nothing.
 `conveyor init` initializes an organization and first workspace interactively:
 organization name, first operator identity, workspace id, and the target
 repository. It requires `CONVEYOR_DATABASE_URL` and `CONVEYOR_API_TOKEN` in
-the environment plus `CONVEYOR_LLM_API_KEY` for in-process triage and
-planning. It registers the repository by name, URL, and default branch without
-requiring a local clone or forge tool, writes a policy-only deployment
-`conveyor.yaml` (mode 0600) with no harnesses, executor models, or database
-URL, and prints the first operator's sign-in link. `--config` names that server
-file and picks a different output path. `conveyord` then needs
+the environment, plus `CONVEYOR_LLM_API_KEY` when the server will run triage or
+planning itself, which it does by default. It also requires the
+[public address](#public-address) of the dashboard. It registers the repository
+by name, URL, and default branch without requiring a local clone or forge tool.
+It writes a policy-only deployment `conveyor.yaml` (mode 0600) with no models,
+time limits, harnesses, or database URL; the server
+[supplies the models and time limits](configuration.md#deployment-config-server).
+It then prints the first operator's full sign-in link. `--config` names that
+server file and picks a different output path. `conveyord` then needs
 `CONVEYOR_DATABASE_URL`; see
 [Database selection](configuration.md#database-selection).
 
+Init checks the answers first, then `CONVEYOR_DATABASE_URL`,
+`CONVEYOR_API_TOKEN`, the public address, the deployment file, and
+`CONVEYOR_LLM_API_KEY`. Each refusal comes before init writes anything.
+
 Init exits nonzero, publishes no file, and issues no sign-in link when the
 workspace name is taken by another workspace or the workspace ID exists under a
-different name. A rerun with the same workspace ID and name stays safe.
+different name. A rerun with the same workspace ID and name stays safe and
+prints a fresh link. The link always belongs to the account that owns the
+deployment token, also when the rerun gives another operator email.
 
 Each prompted answer also has a flag:
 
@@ -149,10 +158,12 @@ Each prompted answer also has a flag:
 | `--default-branch` | Default branch | `main` |
 
 With no answer flag, `conveyor init` prompts for each answer and also accepts
-the eight answers piped line by line on standard input. With at least one
-answer flag, it reads nothing from standard input: each answer comes from its
-flag or, when the flag is absent, from the default above. A flag given with a
-blank value is not replaced by a default. When any answer is empty, init exits
+the eight answers piped line by line on standard input. Input that ends early
+gives each remaining answer its default. `--public-url` is not an answer flag,
+so it leaves the prompts on. With at least one answer flag, it reads nothing
+from standard input: each answer comes from its flag or, when the flag is
+absent, from the default above. A flag given with a blank value is not replaced
+by a default. When any answer is empty, init exits
 nonzero, names every empty answer's flag, and writes nothing. No answer flag
 carries a secret; the database URL, operator token, and LLM key stay in the
 environment variables above. `--workspace-id` names the workspace init creates
@@ -174,9 +185,9 @@ Create and inspect tasks. Titles are generated from the body when `--title` is o
 | `conveyor task list` | List one page of tasks, newest first: ID, state, repo, source, title. Without `--limit` the server returns its default page of 100. Optional repeated `--state <state>`, `--limit <1-200>`, and `--offset <n>` (requires `--limit`). When more tasks match, standard error names the shown range and the total. |
 | `conveyor task events <task-id>` | List one page of a task's recorded events, oldest first: time, kind, actor ID, actor role, actor owner, and payload. Each value is as the server sends it, and the payload is compact JSON. Without `--limit` the server returns its default page of 100. Optional `--limit <1-200>` and `--offset <n>` (requires `--limit`). When more events match, standard error names the shown range and the total. |
 | `conveyor task show <id>` | Show a task and its jobs as JSON on stdout, including `plan_state` and `usage`. Stderr names the plan state, and supersession links and successor operator reason/note also appear there. `usage` holds token totals by source. `provider` holds the counts from the model provider. `self_reported` holds the counts that agents report about themselves. The totals cover only counts whose source is known. The command leaves out the figures of a job when no matching work order names their source. A source with no usage is absent. A total has `cost_usd` only when the cost of every job of that source is known. A total is not limited to the range of a 64-bit integer or a double. |
-| `conveyor task plan-state <id> needed\|not-required` | Set whether a task requires a plan (`POST /v1/tasks/{id}/policy` with `plan_state`, `operate_gates`). `--reason` is optional; each run sends a fresh request ID. The server opens or cancels the task's plan work order to match and refuses the change while an implementation order is claimed. Prints the request ID; a refusal prints the server's message and exits non-zero. |
+| `conveyor task plan-state <id> needed\|not-required` | Set whether a task requires a plan (`POST /v1/tasks/{id}/policy` with `plan_state`, `operate_gates`). `--reason` is required, and the command refuses a blank one before any request. Each run sends a fresh request ID. The server opens or cancels the task's plan work order to match and refuses the change while an implementation order is claimed. Prints the request ID; a refusal prints the server's message and exits non-zero. |
 | `conveyor task set-later-round-review <id> --full\|--delta` | Set what the task's later review rounds compare (`POST /v1/tasks/{id}/policy` with `later_round_review`, `operate_gates`). `--full` reviews the whole change in a round after a bounce. `--delta` reviews only the changes since the last complete round. `--reason` is required, and the command checks it and the flags before any request. Each run sends a fresh request ID. The new value applies only to the next implementation submission. It opens no review round and changes no verdict or recorded comparison. The server accepts the change while an order is claimed and refuses it only for a merged or closed task. Prints the request ID. A refusal prints the server's message and exits non-zero. |
-| `conveyor task attach-plan <id>` | Attach an execution plan for approval (`POST /v1/tasks/{id}/plan`, `operate_gates`). `--plan-file <path\|->` is required, `--reason` is optional, and `--plan-base <commit>` names the full commit ID the plan was read against. The plan becomes the next plan version, the plan state becomes plan awaiting approval, and approval comes only through the plan approval gate. Prints the plan version and request ID; a refusal prints the server's message and exits non-zero. |
+| `conveyor task attach-plan <id>` | Attach an execution plan for approval (`POST /v1/tasks/{id}/plan`, `operate_gates`). `--plan-file <path\|->` and `--reason` are required, and the command refuses a blank reason before it reads the plan or sends a request. `--plan-base <commit>` names the full commit ID the plan was read against. The plan becomes the next plan version, the plan state becomes plan awaiting approval, and approval comes only through the plan approval gate. Prints the plan version and request ID; a refusal prints the server's message and exits non-zero. |
 | `conveyor task status <id>` | Print the server's next-action statement for the task (`GET /v1/tasks/{id}/next-action`). `--json` prints the server body verbatim. See [task status](#task-status). |
 | `conveyor task wait <id>` | Block until the task's state, pending gate, or next claimable order changes, the task is merged, closed, or parked, or the timeout elapses. `--timeout` (default `5m`, must be positive), `--json`, and `--until operator\|terminal\|stage=<stage>`. See [task wait](#task-wait). |
 | `conveyor task restart <id>` | Start a non-terminal task over. Required `--reason <text>`; optional `--note <text>` or `--note-file <path>`, `--request-id <id>`, and `--yes`. Preview affected orders and the open pull request, then require terminal confirmation. |
@@ -669,14 +680,27 @@ from events are preserved and reported, never deleted.
 ## user
 
 ```sh
-conveyor user issue-link <email>
+conveyor user issue-link <email> [--public-url <url>]
 ```
 
 Issue a fresh sign-in link for an existing account or pending invitation.
-Host-local: it needs `CONVEYOR_DATABASE_URL` and talks to Postgres directly,
-which is what makes it work as the lockout-recovery path. With
-`CONVEYOR_PUBLIC_URL` set it prints a complete link; otherwise it prints the
-raw token for you to deliver.
+Host-local: it needs `CONVEYOR_DATABASE_URL` and talks to the PostgreSQL or
+SingleStore database directly, which is what makes it work as the
+lockout-recovery path. It needs the [public address](#public-address) too, and
+prints one full link.
+
+### Public address
+
+`conveyor init` and `conveyor user issue-link` print a full sign-in link,
+`<public address>/sign-in#token=<value>`. Both take the address from
+`--public-url`, or from `CONVEYOR_PUBLIC_URL` when the flag is absent. A given
+flag always wins: an empty or invalid one is refused even when the variable is
+valid.
+
+The address is an absolute `http` or `https` URL with a host. A path is allowed
+and stays in the link. Credentials, a query, a fragment, a bare `?` or `#`, and
+spaces inside the address are refused. Without a valid address both commands
+stop before they open the database, and the message does not repeat the address.
 
 ## conveyord
 

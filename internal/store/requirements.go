@@ -243,9 +243,14 @@ func (m *memory) setRequirementArchived(ctx context.Context, id, actor string, a
 		return &DocumentRestoreConflict{DocumentID: id}
 	}
 	if document.Archived == archived {
+		if archived {
+			// The monitor can record drift on an archived requirement, so a
+			// repeat archive still closes what arrived since.
+			m.applyArchiveEffectsLocked(ctx, core.DecisionSweepTierRequirement, id, time.Now().UTC())
+		}
 		return nil
 	}
-	accepted := []string{}
+	accepted, restoredContent := []string{}, ""
 	if archived {
 		var err error
 		accepted, err = m.validateSupersededByLocked(workspace, id, supersededBy)
@@ -254,6 +259,13 @@ func (m *memory) setRequirementArchived(ctx context.Context, id, actor string, a
 		}
 	} else {
 		accepted = append([]string(nil), document.SupersededBy...)
+		if document.CurrentVersion > 0 {
+			versions := m.requirementVersions[key]
+			if document.CurrentVersion > len(versions) || !versions[document.CurrentVersion-1].Confirmed {
+				return fmt.Errorf("requirement %s current version %d is not confirmed", id, document.CurrentVersion)
+			}
+			restoredContent = versions[document.CurrentVersion-1].Content
+		}
 	}
 	now := time.Now().UTC()
 	document.Archived, document.UpdatedAt = archived, now
@@ -275,6 +287,11 @@ func (m *memory) setRequirementArchived(ctx context.Context, id, actor string, a
 		"actor": actor, "at": now, "superseded_by": accepted,
 	}
 	m.appendEventLocked(ctx, core.Event{Kind: kind, Payload: core.JSONPayload(payload)})
+	if archived {
+		m.applyArchiveEffectsLocked(ctx, core.DecisionSweepTierRequirement, id, now)
+	} else if document.CurrentVersion > 0 {
+		m.recomputeDecisionSweepsForDocumentLocked(ctx, core.DecisionSweepTierRequirement, id, restoredContent)
+	}
 	return nil
 }
 
@@ -540,6 +557,7 @@ func (m *memory) dismissRequirementVersionLocked(ctx context.Context, requiremen
 			requirement.SupersededBy = nil
 			m.requirements[key] = requirement
 			m.appendEventLocked(ctx, core.Event{Kind: "requirement.archived", Payload: core.JSONPayload(DismissalArchiveEventPayload(ctx, workspace, "requirement_id", requirementID, actor.ID, now))})
+			m.applyArchiveEffectsLocked(ctx, core.DecisionSweepTierRequirement, requirementID, now)
 		}
 	}
 	return requirement, dismissed, nil

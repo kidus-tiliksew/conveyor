@@ -32,35 +32,58 @@ func TestSingleStoreInitAndUserIntegration(t *testing.T) {
 	}
 	admin := sql.OpenDB(connector)
 	t.Cleanup(func() { admin.Close() })
-	database := fmt.Sprintf("cli_init_%d_test", time.Now().UnixNano())
-	if _, err = admin.ExecContext(t.Context(), "CREATE DATABASE `"+database+"` PARTITIONS 2"); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(store.WithActor(context.Background(), store.SystemActor()), 30*time.Second)
-		defer cancel()
-		if _, err := admin.ExecContext(ctx, "DROP DATABASE `"+database+"`"); err != nil {
-			t.Error(err)
+	createDatabase := func(t *testing.T, prefix string) *mysql.Config {
+		t.Helper()
+		database := fmt.Sprintf("%s_%d_test", prefix, time.Now().UnixNano())
+		if _, err := admin.ExecContext(t.Context(), "CREATE DATABASE `"+database+"` PARTITIONS 2"); err != nil {
+			t.Fatal(err)
 		}
-	})
-	cfg.DBName = database
-	preparationConnector, err := mysql.NewConnector(cfg)
-	if err != nil {
-		t.Fatal(err)
+		t.Cleanup(func() {
+			ctx, cancel := context.WithTimeout(store.WithActor(context.Background(), store.SystemActor()), 30*time.Second)
+			defer cancel()
+			if _, err := admin.ExecContext(ctx, "DROP DATABASE `"+database+"`"); err != nil {
+				t.Error(err)
+			}
+		})
+		created := cfg.Clone()
+		created.DBName = database
+		preparationConnector, err := mysql.NewConnector(created)
+		if err != nil {
+			t.Fatal(err)
+		}
+		preparation := sql.OpenDB(preparationConnector)
+		defer preparation.Close()
+		createEvents, err := os.ReadFile("../../docs/sql/events-columnstore/01-create.sql")
+		if err == nil {
+			_, err = preparation.ExecContext(t.Context(), string(createEvents))
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return created
 	}
-	preparation := sql.OpenDB(preparationConnector)
-	createEvents, err := os.ReadFile("../../docs/sql/events-columnstore/01-create.sql")
-	if err == nil {
-		_, err = preparation.ExecContext(t.Context(), string(createEvents))
-	}
-	preparation.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("CONVEYOR_DATABASE_URL", cfg.FormatDSN())
 	t.Setenv("CONVEYOR_API_TOKEN", "singlestore-init-fixture-token")
 	t.Setenv(config.LLMAPIKeyEnv, "unused-fixture-key")
 	t.Setenv(config.PublicURLEnv, "https://conveyor.example/")
+	t.Run("PublicOwnerLink", func(t *testing.T) {
+		link := createDatabase(t, "cli_link")
+		connector, err := mysql.NewConnector(link)
+		if err != nil {
+			t.Fatal(err)
+		}
+		direct := sql.OpenDB(connector)
+		defer direct.Close()
+		assertInitPublicOwnerLink(t, link.FormatDSN(), "singlestore", func(t *testing.T, query string) int {
+			t.Helper()
+			var count int
+			if err := direct.QueryRowContext(t.Context(), query).Scan(&count); err != nil {
+				t.Fatal(scrubInitError(err, link.FormatDSN(), ""))
+			}
+			return count
+		})
+	})
+	cfg = createDatabase(t, "cli_init")
+	t.Setenv("CONVEYOR_DATABASE_URL", cfg.FormatDSN())
 	// CLI opens report no compression; only conveyord logs the summary
 	// once per start (component-runtime invariant 43). The default logger
 	// also carries the log package's output.
@@ -71,7 +94,7 @@ func TestSingleStoreInitAndUserIntegration(t *testing.T) {
 	answers := initAnswers{Organization: "SingleStore fixture", OperatorName: "Owner", OperatorEmail: "owner@example.test", WorkspaceID: "fresh", WorkspaceName: "Fresh", RepositoryName: "app", RepositoryURL: "https://github.com/example/app", BaseBranch: "main"}
 	path := filepath.Join(t.TempDir(), "conveyor.yaml")
 	var output strings.Builder
-	if err = initializeDeployment(store.WithActor(t.Context(), store.SystemActor()), &output, path, answers); err != nil {
+	if err = initializeDeployment(store.WithActor(t.Context(), store.SystemActor()), &output, path, answers, nil); err != nil {
 		t.Fatal(err)
 	}
 	first := signInTokenFromOutput(t, output.String())
@@ -81,7 +104,7 @@ func TestSingleStoreInitAndUserIntegration(t *testing.T) {
 	assertGeneratedConfigHoldsBackendOnly(t, path, "singlestore", cfg.FormatDSN())
 	assertNoDatabaseSecret(t, "fresh init output", output.String(), cfg.FormatDSN())
 	output.Reset()
-	if err = initializeDeployment(store.WithActor(t.Context(), store.SystemActor()), &output, path, answers); err != nil {
+	if err = initializeDeployment(store.WithActor(t.Context(), store.SystemActor()), &output, path, answers, nil); err != nil {
 		t.Fatal(err)
 	}
 	if next := signInTokenFromOutput(t, output.String()); next == "" || next == first {
@@ -103,7 +126,7 @@ func TestSingleStoreInitAndUserIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	output.Reset()
-	if err = initializeDeployment(store.WithActor(t.Context(), store.SystemActor()), &output, legacyPath, answers); err != nil {
+	if err = initializeDeployment(store.WithActor(t.Context(), store.SystemActor()), &output, legacyPath, answers, nil); err != nil {
 		t.Fatalf("rerun over a legacy executor config: %v", err)
 	}
 	if after, readErr := os.ReadFile(legacyPath); readErr != nil || string(after) != string(legacy) {

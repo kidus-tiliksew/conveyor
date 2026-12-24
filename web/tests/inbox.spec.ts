@@ -1,4 +1,5 @@
 import { type BrowserContext, expect, type Locator, type Page, type Request, type Route } from '@playwright/test'
+import { fulfillBoardLanes, isBoardLanePath } from './helpers/board-lanes'
 import { installBoundedDetail, test } from './helpers/bounded-detail'
 import { callerIdentity } from './helpers/caller-identity'
 import { expectNoNextActionOmissions } from './helpers/next-action-omissions'
@@ -158,6 +159,7 @@ async function serve(page: Page, fixture: Fixture, onPost?: Harness['onPost']): 
       const status = typeof body?.status === 'number' ? body.status : 200
       return route.fulfill({ status, json: body ?? {} }).catch(() => {})
     }
+    if (isBoardLanePath(path)) return fulfillBoardLanes(route)
     return route.fulfill({ json: [] })
   })
   return harness

@@ -272,6 +272,9 @@ func (s *Store) RestoreRequirement(ctx context.Context, id, actor string) error 
 
 func (s *Store) setRequirementArchived(ctx context.Context, id, actor string, archived bool, supersededBy []string) error {
 	return s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
+		if err := lockArchiveAndDecisionsTx(ctx, tx); err != nil {
+			return err
+		}
 		var current *int
 		var archivedAt *time.Time
 		var storedSupersedingIDs []string
@@ -283,6 +286,11 @@ func (s *Store) setRequirementArchived(ctx context.Context, id, actor string, ar
 			return &store.DocumentRestoreConflict{DocumentID: id}
 		}
 		if (archivedAt != nil) == archived {
+			if archived {
+				// The monitor can record drift on an archived requirement, so
+				// a repeat archive still closes what arrived since.
+				return applyArchiveEffectsTx(ctx, tx, q, core.DecisionSweepTierRequirement, id, time.Now().UTC())
+			}
 			return nil
 		}
 		accepted := append([]string{}, storedSupersedingIDs...)
@@ -310,7 +318,13 @@ func (s *Store) setRequirementArchived(ctx context.Context, id, actor string, ar
 			kind = "requirement.archived"
 		}
 		payload := map[string]any{"workspace_id": workspace(ctx), "requirement_id": id, "version": version, "actor": actor, "at": now, "superseded_by": accepted}
-		return insertRequirementEvent(ctx, q, kind, payload)
+		if err := insertRequirementEvent(ctx, q, kind, payload); err != nil {
+			return err
+		}
+		if archived {
+			return applyArchiveEffectsTx(ctx, tx, q, core.DecisionSweepTierRequirement, id, now)
+		}
+		return recheckRestoredDocumentSweepsTx(ctx, tx, q, core.DecisionSweepTierRequirement, id, version)
 	})
 }
 

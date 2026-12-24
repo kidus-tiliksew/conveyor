@@ -5,13 +5,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strings"
 	"testing"
+	"testing/iotest"
+	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
@@ -76,9 +81,58 @@ func TestDefaultInitConfigValidatesWithoutHandEditing(t *testing.T) {
 	}
 }
 
-// DEC-56(1)-(3); component-identity-membership: the file init writes holds
-// policy and the in-process control-plane settings, and no executor key at
-// any path.
+// forbiddenInitConfigKeys returns the path of every key that a generated file
+// must not hold: server models and time limits, and anything an agent session
+// chooses for itself. It visits mappings and lists at any depth.
+func forbiddenInitConfigKeys(path string, node any) []string {
+	var found []string
+	switch typed := node.(type) {
+	case map[string]any:
+		for key, child := range typed {
+			childPath := strings.TrimPrefix(path+"."+key, ".")
+			switch key {
+			case "execution_settings", "routing", "model", "effort", "model_tier", "planning_models",
+				"harness", "harnesses", "setups", "default_setup", "model_policy", "argv", "command",
+				"model_args", "effort_args", "probe_command", "mcp_transport", "fallback_model", "fallback_harness",
+				"first_activity_timeout", "verify_concurrency":
+				found = append(found, childPath)
+			}
+			found = append(found, forbiddenInitConfigKeys(childPath, child)...)
+		}
+	case []any:
+		for _, child := range typed {
+			found = append(found, forbiddenInitConfigKeys(path+"[]", child)...)
+		}
+	}
+	sort.Strings(found)
+	return found
+}
+
+// initHostStage is the model, effort, and time limit of one stage that runs
+// inside the server.
+type initHostStage struct{ model, effort, timeout string }
+
+// requireInitHostSettings checks the settings the server takes from a file:
+// triage and planning, and the time limits of the four policy stages.
+func requireInitHostSettings(t *testing.T, loaded *config.Config, triage, planning initHostStage) {
+	t.Helper()
+	gotTriage := initHostStage{loaded.Routing.Triage.Model, loaded.Routing.Triage.Effort, loaded.Routing.Triage.TimeoutText}
+	stated := loaded.ExecutionSettings.ControlPlane.Planning
+	if gotPlanning := (initHostStage{stated.Model, stated.Effort, stated.TimeoutText}); gotTriage != triage || gotPlanning != planning {
+		t.Fatalf("triage=%+v planning=%+v, want %+v and %+v", gotTriage, gotPlanning, triage, planning)
+	}
+	if limit, err := time.ParseDuration(triage.timeout); err != nil || loaded.Routing.Triage.Timeout != limit {
+		t.Fatalf("triage limit = %s, want %s", loaded.Routing.Triage.Timeout, triage.timeout)
+	}
+	for stage, want := range map[string]time.Duration{"spec": 30 * time.Minute, "implement": 4 * time.Hour, "review": time.Hour, "verify": time.Hour} {
+		if got := loaded.Routing.Stages[stage].Timeout; got != want {
+			t.Fatalf("%s limit = %s, want %s", stage, got, want)
+		}
+	}
+}
+
+// The file init writes holds policy alone. It loads without hand editing, and
+// the server supplies the models and time limits that earlier files stated.
 func TestDefaultInitConfigWritesPolicyOnly(t *testing.T) {
 	t.Setenv("CONVEYOR_DATABASE_URL", "postgres://init@db.invalid/conveyor")
 	answers := initAnswers{WorkspaceID: "demo", RepositoryName: "app", RepositoryURL: "https://github.com/example/app", BaseBranch: "trunk"}
@@ -91,67 +145,78 @@ func TestDefaultInitConfigWritesPolicyOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertDatabaseNodeIsBackendOnly(t, data, "postgres")
-	var root any
-	if err = yaml.Unmarshal(data, &root); err != nil {
-		t.Fatal(err)
+	decode := func() map[string]any {
+		var root map[string]any
+		if err := yaml.Unmarshal(data, &root); err != nil {
+			t.Fatal(err)
+		}
+		return root
 	}
-	var walk func(string, any)
-	walk = func(path string, node any) {
-		switch typed := node.(type) {
-		case map[string]any:
-			for key, child := range typed {
-				childPath := strings.TrimPrefix(path+"."+key, ".")
-				switch key {
-				case "harness", "harnesses", "setups", "default_setup", "routing", "model_policy", "argv", "command",
-					"model_args", "effort_args", "probe_command", "mcp_transport", "fallback_model", "fallback_harness",
-					"first_activity_timeout", "verify_concurrency", "planning_models":
-					t.Fatalf("generated deployment config carries %s:\n%s", childPath, data)
-				case "model", "effort", "model_tier":
-					if !strings.HasPrefix(childPath, "execution_settings.control_plane.triage.") && !strings.HasPrefix(childPath, "execution_settings.control_plane.planning.") {
-						t.Fatalf("generated deployment config carries executor %s:\n%s", childPath, data)
-					}
-				}
-				walk(childPath, child)
-			}
-		case []any:
-			for _, child := range typed {
-				walk(path+"[]", child)
-			}
+	root := decode()
+	if found := forbiddenInitConfigKeys("", root); len(found) != 0 {
+		t.Fatalf("generated file holds %v:\n%s", found, data)
+	}
+	// The same walk finds each kind of key when the file does hold it.
+	for path, inject := range map[string]func(map[string]any){
+		"execution_settings": func(root map[string]any) { root["execution_settings"] = map[string]any{} },
+		"model":              func(root map[string]any) { root["model"] = "fixture" },
+		"monitor.effort":     func(root map[string]any) { root["monitor"].(map[string]any)["effort"] = "high" },
+		"repos[].model":      func(root map[string]any) { root["repos"].([]any)[0].(map[string]any)["model"] = "fixture" },
+		"routing": func(root map[string]any) {
+			root["routing"] = map[string]any{"stages": map[string]any{"spec": map[string]any{"timeout": "30m"}}}
+		},
+	} {
+		control := decode()
+		inject(control)
+		if found := forbiddenInitConfigKeys("", control); !reflect.DeepEqual(found, []string{path}) {
+			t.Fatalf("the walk found %v after %s was added", found, path)
 		}
 	}
-	walk("", root)
-	// The file states the plan-state default and the merge gate, and never the
-	// retired spec_approval key (component-identity-membership invariant 14).
-	execution, _ := root.(map[string]any)["execution"].(map[string]any)
-	if execution["default_plan_state"] != "needed" || execution["merge_approval"] != true {
-		t.Fatalf("generated execution = %+v, want default_plan_state needed and merge_approval true:\n%s", execution, data)
+	for path, want := range map[string]any{
+		"workspace": "demo", "max_bounces": 3, "work_order_queue_timeout": "24h",
+		"review":  map[string]any{"seats": []any{map[string]any{}}},
+		"repos":   []any{map[string]any{"name": "app", "url": "https://github.com/example/app", "github": "example/app", "base": "trunk"}},
+		"monitor": map[string]any{"enabled": false, "poll_interval": "1m", "startup_window": "24h"},
+	} {
+		if !reflect.DeepEqual(root[path], want) {
+			t.Fatalf("generated %s = %#v, want %#v:\n%s", path, root[path], want, data)
+		}
+	}
+	execution, _ := root["execution"].(map[string]any)
+	for key, want := range map[string]any{"default_plan_state": "needed", "merge_approval": true, "implement_concurrency": 1, "review_concurrency": 1} {
+		if execution[key] != want {
+			t.Fatalf("generated execution.%s = %#v, want %#v:\n%s", key, execution[key], want, data)
+		}
 	}
 	if _, present := execution["spec_approval"]; present {
-		t.Fatalf("generated deployment config carries spec_approval:\n%s", data)
+		t.Fatalf("generated file holds the retired plan gate key:\n%s", data)
 	}
 	loaded, err := config.ParseDeployment(data, "generated.yaml", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if loaded.Execution.DefaultPlanState != "needed" || !loaded.Execution.MergeApproval {
-		t.Fatalf("generated gates = %+v, want both on", loaded.Execution)
+	builtIn := initHostStage{"gpt-5.6-luna", "high", "20m"}
+	requireInitHostSettings(t, loaded, builtIn, builtIn)
+	if loaded.Execution.DefaultPlanState != "needed" || !loaded.Execution.MergeApproval || loaded.WorkOrderQueueTimeout != 24*time.Hour {
+		t.Fatalf("loaded gates = %+v queue limit = %s", loaded.Execution, loaded.WorkOrderQueueTimeout)
 	}
-	triage := loaded.Routing.Triage
-	planning := loaded.ExecutionSettings.ControlPlane.Planning
-	if triage.Model != "gpt-5.6-luna" || triage.Effort != "high" || triage.TimeoutText != "20m" || planning.Model != "gpt-5.6-luna" || planning.Effort != "high" {
-		t.Fatalf("control-plane settings were not retained: triage=%+v planning=%+v", triage, planning)
-	}
-	for stage, want := range map[string]string{"spec": "30m", "implement": "4h", "review": "1h"} {
-		if got := loaded.Routing.Stages[stage].TimeoutText; got != want {
-			t.Fatalf("%s timeout = %q, want %q", stage, got, want)
-		}
-	}
-	if len(loaded.Review.Seats) != 1 || loaded.MaxBounces != 3 || loaded.Review.Seats[0] != (config.ReviewSeat{}) {
-		t.Fatalf("generated policy = seats %+v bounces %d", loaded.Review.Seats, loaded.MaxBounces)
+	if len(loaded.Review.Seats) != 1 || loaded.MaxBounces != 3 {
+		t.Fatalf("loaded policy = seats %+v bounces %d", loaded.Review.Seats, loaded.MaxBounces)
 	}
 	if loaded.Database.URL != "postgres://init@db.invalid/conveyor" || loaded.Workspace != "demo" || loaded.Repos[0].Base != "trunk" || loaded.Repos[0].GitHub != "example/app" {
 		t.Fatalf("deployment identity = database %+v workspace %q repos %+v", loaded.Database, loaded.Workspace, loaded.Repos)
 	}
+}
+
+// A file an earlier init wrote with executor keys gives the server the same
+// settings as before.
+func TestInitLegacyExecutorConfigKeepsHostSettings(t *testing.T) {
+	loaded, err := config.ParseDeployment(legacyExecutorInitConfig(t, initFixtureURL, initFixtureAnswers()), "legacy.yaml", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stated := initHostStage{"gpt-5.6-luna", "high", "20m"}
+	requireInitHostSettings(t, loaded, stated, stated)
 }
 
 // legacyExecutorInitConfig renders the configuration that init wrote before
@@ -214,6 +279,7 @@ func legacyExecutorInitConfig(t *testing.T, databaseURL string, answers initAnsw
 func TestInitializeDeploymentLoadsLegacyExecutorConfig(t *testing.T) {
 	t.Setenv("CONVEYOR_DATABASE_URL", "postgres://example")
 	t.Setenv("CONVEYOR_API_TOKEN", "operator-token")
+	t.Setenv(config.PublicURLEnv, "https://conveyor.example/")
 	t.Setenv(config.LLMAPIKeyEnv, "present")
 	answers := initAnswers{WorkspaceID: "demo", RepositoryName: "app", RepositoryURL: "https://github.com/example/app", BaseBranch: "main"}
 	path := filepath.Join(t.TempDir(), "conveyor.yaml")
@@ -221,7 +287,7 @@ func TestInitializeDeploymentLoadsLegacyExecutorConfig(t *testing.T) {
 	if err := os.WriteFile(path, legacy, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	err := initializeDeployment(t.Context(), &strings.Builder{}, path, answers)
+	err := initializeDeployment(t.Context(), &strings.Builder{}, path, answers, nil)
 	if err == nil || !strings.Contains(err.Error(), "does not match these initialization answers") {
 		t.Fatalf("legacy config error = %v, want the mismatch refusal after a successful load", err)
 	}
@@ -236,11 +302,14 @@ func TestInitializeDeploymentLoadsLegacyExecutorConfig(t *testing.T) {
 
 func TestInitPrerequisitesAllowNoPackAndRequireConditionalAPIKey(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
-	answers := initAnswers{RepositoryName: "app", RepositoryURL: "https://github.com/example/app"}
+	parsed, err := config.ParseDeployment([]byte("workspace: demo\n"), "policy-only.yaml", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	prerequisites := initPrerequisites{
 		getenv: func(string) string { return "" },
 	}
-	if err := checkInitPrerequisites(prerequisites, answers); err == nil || !strings.Contains(err.Error(), config.LLMAPIKeyEnv) {
+	if err := checkInitPrerequisites(prerequisites, *parsed); err == nil || !strings.Contains(err.Error(), config.LLMAPIKeyEnv) {
 		t.Fatalf("missing API key error=%v", err)
 	}
 	prerequisites.getenv = func(name string) string {
@@ -249,31 +318,60 @@ func TestInitPrerequisitesAllowNoPackAndRequireConditionalAPIKey(t *testing.T) {
 		}
 		return ""
 	}
-	if err := checkInitPrerequisites(prerequisites, answers); err != nil {
+	if err := checkInitPrerequisites(prerequisites, *parsed); err != nil {
 		t.Fatalf("prerequisites without host repository tools or clone: %v", err)
 	}
+	warned := false
+	prerequisites.warnf = func(string, ...any) { warned = true }
 	prerequisites.getenv = func(name string) string {
 		if name == config.DeprecatedLLMAPIKeyEnv {
 			return "legacy-present"
 		}
 		return ""
 	}
-	if err := checkInitPrerequisites(prerequisites, answers); err != nil {
-		t.Fatalf("legacy API key fallback: %v", err)
+	if err := checkInitPrerequisites(prerequisites, *parsed); err != nil || !warned {
+		t.Fatalf("legacy API key fallback: err=%v warned=%t", err, warned)
 	}
-	if configUsesInProcessExecution(config.Config{Routing: config.Routing{Stages: map[string]config.StageRoute{"implement": {Execution: config.ExecutionMCP}}}}) {
-		t.Fatal("API key required for a config with no in-process routes")
+	// Every agent stage of a parsed file runs over MCP, so its normalized
+	// settings are what tells init that the server runs triage and planning.
+	stages := func(modes ...config.ExecutionMode) config.Config {
+		routes := map[string]config.StageRoute{}
+		for i, mode := range modes {
+			routes[fmt.Sprintf("stage-%d", i)] = config.StageRoute{Execution: mode}
+		}
+		return config.Config{Routing: config.Routing{Stages: routes}}
+	}
+	for _, tc := range []struct {
+		name      string
+		candidate config.Config
+		want      bool
+	}{
+		{"normalized settings over MCP routes", *parsed, true},
+		{"in-process route", stages(config.ExecutionMCP, config.ExecutionInProcess), true},
+		{"route with no mode", stages(config.ExecutionMCP, ""), true},
+		{"MCP routes only", stages(config.ExecutionMCP, config.ExecutionMCP), false},
+		{"no routes", config.Config{}, false},
+	} {
+		if got := configUsesInProcessExecution(tc.candidate); got != tc.want {
+			t.Errorf("%s: needs a key = %t, want %t", tc.name, got, tc.want)
+		}
+	}
+	for stage, route := range parsed.Routing.Stages {
+		if route.Execution != config.ExecutionMCP {
+			t.Errorf("parsed %s route runs %q, want MCP", stage, route.Execution)
+		}
 	}
 }
 
 func TestInitializeDeploymentRejectsMissingAPIKeyBeforeWriting(t *testing.T) {
 	t.Setenv("CONVEYOR_DATABASE_URL", "postgres://example")
 	t.Setenv("CONVEYOR_API_TOKEN", "operator-token")
+	t.Setenv(config.PublicURLEnv, "https://conveyor.example/")
 	t.Setenv(config.LLMAPIKeyEnv, "")
 	t.Setenv(config.DeprecatedLLMAPIKeyEnv, "")
 	configPath := filepath.Join(t.TempDir(), "nested", "conveyor.yaml")
 	answers := initAnswers{WorkspaceID: "demo", RepositoryName: "app", RepositoryURL: "https://github.com/example/app", BaseBranch: "main"}
-	err := initializeDeployment(t.Context(), &strings.Builder{}, configPath, answers)
+	err := initializeDeployment(t.Context(), &strings.Builder{}, configPath, answers, nil)
 	if err == nil || !strings.Contains(err.Error(), config.LLMAPIKeyEnv) {
 		t.Fatalf("missing API key error=%v", err)
 	}
@@ -365,9 +463,13 @@ func assertDatabaseNodeIsBackendOnly(t *testing.T, data []byte, backend string) 
 }
 
 // initFixtureStore shares one volatile store across init runs, and counts the
-// sign-in links issued. Each hook replaces one store method with a failure.
+// sign-in links issued. calls records each open and each act init takes, with its
+// argument or result, and issued the links. Each hook replaces one store method
+// with a failure.
 type initFixtureStore struct {
 	store.Backend
+	calls            []string
+	issued           []core.IssuedSignInLink
 	linksIssued      int
 	failBootstrap    error
 	failVerify       error
@@ -378,7 +480,10 @@ type initFixtureStore struct {
 
 func (s *initFixtureStore) Close() {}
 
+func (s *initFixtureStore) record(call string) { s.calls = append(s.calls, call) }
+
 func (s *initFixtureStore) BootstrapIdentity(ctx context.Context, identity config.FirstOperatorIdentity, token string) (bool, error) {
+	s.record("bootstrap " + identity.Email)
 	if s.failBootstrap != nil {
 		return false, s.failBootstrap
 	}
@@ -387,12 +492,16 @@ func (s *initFixtureStore) BootstrapIdentity(ctx context.Context, identity confi
 
 func (s *initFixtureStore) VerifyPersonalAccessToken(ctx context.Context, token string) (core.IdentityUser, error) {
 	if s.failVerify != nil {
+		s.record("verify failed")
 		return core.IdentityUser{}, s.failVerify
 	}
-	return s.Backend.VerifyPersonalAccessToken(ctx, token)
+	owner, err := s.Backend.VerifyPersonalAccessToken(ctx, token)
+	s.record("verify " + owner.Email)
+	return owner, err
 }
 
 func (s *initFixtureStore) CreateWorkspace(ctx context.Context, id, name string, cfg *config.Config) (core.Workspace, error) {
+	s.record("create " + id)
 	if s.failCreate != nil {
 		return core.Workspace{}, s.failCreate
 	}
@@ -407,11 +516,19 @@ func (s *initFixtureStore) GetWorkspace(ctx context.Context, id string) (core.Wo
 }
 
 func (s *initFixtureStore) IssueSignInLink(ctx context.Context, email string) (core.IssuedSignInLink, error) {
+	s.record("issue " + email)
 	if s.failIssue != nil {
 		return core.IssuedSignInLink{}, s.failIssue
 	}
 	s.linksIssued++
-	return s.Backend.IssueSignInLink(ctx, email)
+	link, err := s.Backend.IssueSignInLink(ctx, email)
+	s.issued = append(s.issued, link)
+	return link, err
+}
+
+func (s *initFixtureStore) RecordInvitationDelivery(ctx context.Context, email, outcome string) error {
+	s.record("deliver " + email + " " + outcome)
+	return s.Backend.RecordInvitationDelivery(ctx, email, outcome)
 }
 
 // useInitFixtureStore sets the environment init requires and opens the volatile
@@ -421,6 +538,7 @@ func useInitFixtureStore(t *testing.T, observe func()) *initFixtureStore {
 	t.Helper()
 	t.Setenv("CONVEYOR_DATABASE_URL", initFixtureURL)
 	t.Setenv("CONVEYOR_API_TOKEN", initFixtureToken)
+	t.Setenv(config.PublicURLEnv, "https://conveyor.example/")
 	t.Setenv(config.LLMAPIKeyEnv, "fixture-llm-key")
 	t.Setenv(config.PublicURLEnv, "https://conveyor.example/")
 	fixture := &initFixtureStore{Backend: store.NewVolatileBackend()}
@@ -429,6 +547,7 @@ func useInitFixtureStore(t *testing.T, observe func()) *initFixtureStore {
 		if observe != nil {
 			observe()
 		}
+		fixture.record("open")
 		return fixture, nil
 	}
 	t.Cleanup(func() { initOpenStore = previous })
@@ -505,7 +624,7 @@ func TestInitGeneratedConfigHoldsNoDatabaseURL(t *testing.T) {
 			t.Setenv("CONVEYOR_DATABASE_URL", tc.raw)
 			logged := captureInitLog(t)
 			var output strings.Builder
-			if err := initializeDeployment(t.Context(), &output, path, initFixtureAnswers()); err != nil {
+			if err := initializeDeployment(t.Context(), &output, path, initFixtureAnswers(), nil); err != nil {
 				t.Fatalf("init failed: %v", err)
 			}
 			if stagedFiles != 1 {
@@ -558,7 +677,7 @@ func TestInitGeneratedConfigHoldsNoDatabaseURL(t *testing.T) {
 			for _, rerun := range []struct{ name, value string }{{"same value", tc.raw}, {"padded value", "  " + tc.raw + " \n"}} {
 				t.Setenv("CONVEYOR_DATABASE_URL", rerun.value)
 				output.Reset()
-				if err = initializeDeployment(t.Context(), &output, path, initFixtureAnswers()); err != nil {
+				if err = initializeDeployment(t.Context(), &output, path, initFixtureAnswers(), nil); err != nil {
 					t.Fatalf("%s rerun failed: %v", rerun.name, err)
 				}
 				assertNoInitSecret(t, rerun.name+" rerun output", output.String())
@@ -602,7 +721,7 @@ func TestInitRerunOverLegacyURLFile(t *testing.T) {
 			t.Setenv("CONVEYOR_DATABASE_URL", tc.value)
 			logged := captureInitLog(t)
 			var output strings.Builder
-			if err := initializeDeployment(t.Context(), &output, path, answers); err != nil {
+			if err := initializeDeployment(t.Context(), &output, path, answers, nil); err != nil {
 				t.Fatalf("legacy rerun failed: %v", err)
 			}
 			text := output.String()
@@ -647,7 +766,7 @@ func TestInitRiskModePresence(t *testing.T) {
 		return riskpolicy.SettingsFor(riskpolicy.Policy{Mode: riskpolicy.ModeRecord, Tiers: tiers})
 	}
 	run := func(path string) error {
-		return initializeDeployment(t.Context(), &strings.Builder{}, path, answers)
+		return initializeDeployment(t.Context(), &strings.Builder{}, path, answers, nil)
 	}
 	stored := func(t *testing.T, fixture *initFixtureStore) *riskpolicy.Settings {
 		t.Helper()
@@ -796,7 +915,7 @@ func TestInitRefusalsHoldNoSecret(t *testing.T) {
 			}
 			logged := captureInitLog(t)
 			var output strings.Builder
-			err := initializeDeployment(t.Context(), &output, path, answers)
+			err := initializeDeployment(t.Context(), &output, path, answers, nil)
 			if err == nil {
 				t.Fatal("refusal returned no error")
 			}
@@ -833,6 +952,7 @@ func TestInitRefusalsHoldNoSecret(t *testing.T) {
 // error text, which must hold no password, and leaves no staged file.
 func TestInitDriverFailuresHoldNoPassword(t *testing.T) {
 	t.Setenv("CONVEYOR_API_TOKEN", initFixtureToken)
+	t.Setenv(config.PublicURLEnv, "https://conveyor.example/")
 	t.Setenv(config.LLMAPIKeyEnv, "fixture-llm-key")
 	const head, tail = "fixture-pw-head-a1", "fixture-pw-tail-b2"
 	for _, tc := range []struct{ name, raw string }{
@@ -849,7 +969,7 @@ func TestInitDriverFailuresHoldNoPassword(t *testing.T) {
 			t.Setenv("CONVEYOR_DATABASE_URL", tc.raw)
 			logged := captureInitLog(t)
 			var output strings.Builder
-			err := initializeDeployment(t.Context(), &output, filepath.Join(directory, "conveyor.yaml"), initFixtureAnswers())
+			err := initializeDeployment(t.Context(), &output, filepath.Join(directory, "conveyor.yaml"), initFixtureAnswers(), nil)
 			if err == nil {
 				t.Fatal("init reached a store through a broken connection string")
 			}
@@ -886,7 +1006,7 @@ func TestInitRefusesWorkspaceCollision(t *testing.T) {
 			fixture := useInitFixtureStore(t, nil)
 			logged := captureInitLog(t)
 			var output strings.Builder
-			if err := initializeDeployment(t.Context(), &output, filepath.Join(t.TempDir(), "conveyor.yaml"), first); err != nil {
+			if err := initializeDeployment(t.Context(), &output, filepath.Join(t.TempDir(), "conveyor.yaml"), first, nil); err != nil {
 				t.Fatalf("first init failed: %v", err)
 			}
 			issuedBefore := fixture.linksIssued
@@ -895,7 +1015,7 @@ func TestInitRefusesWorkspaceCollision(t *testing.T) {
 			directory := t.TempDir()
 			path := filepath.Join(directory, "conveyor.yaml")
 			output.Reset()
-			err := initializeDeployment(t.Context(), &output, path, answers)
+			err := initializeDeployment(t.Context(), &output, path, answers, nil)
 			if err == nil {
 				t.Fatal("collision returned no error")
 			}
@@ -918,7 +1038,7 @@ func TestInitRefusesWorkspaceCollision(t *testing.T) {
 			}
 			// The same ID and name stays a safe rerun, even at a new config path.
 			output.Reset()
-			if err = initializeDeployment(t.Context(), &output, path, first); err != nil {
+			if err = initializeDeployment(t.Context(), &output, path, first, nil); err != nil {
 				t.Fatalf("safe rerun after the refusal failed: %v", err)
 			}
 			if !strings.Contains(output.String(), "already initialized; issuing a fresh") || signInTokenFromOutput(t, output.String()) == "" {
@@ -940,7 +1060,7 @@ func TestInitReportsWorkspaceReadFailureAfterConflict(t *testing.T) {
 	fixture.failGetWorkspace = errors.New("connection reset")
 	directory := t.TempDir()
 	var output strings.Builder
-	err := initializeDeployment(t.Context(), &output, filepath.Join(directory, "conveyor.yaml"), initFixtureAnswers())
+	err := initializeDeployment(t.Context(), &output, filepath.Join(directory, "conveyor.yaml"), initFixtureAnswers(), nil)
 	if err == nil || !strings.Contains(err.Error(), "connection reset") || strings.Contains(err.Error(), "is taken") {
 		t.Fatalf("error = %v", err)
 	}
@@ -989,15 +1109,20 @@ func TestInitProcessHelper(t *testing.T) {
 	os.Exit(0)
 }
 
+// initCommandArgs gives every answer as a flag.
+func initCommandArgs(configPath string, answers initAnswers) []string {
+	return []string{
+		"--config", configPath, "--organization", answers.Organization, "--operator-name", answers.OperatorName,
+		"--operator-email", answers.OperatorEmail, "--workspace-id", answers.WorkspaceID, "--workspace-name", answers.WorkspaceName,
+		"--repository-name", answers.RepositoryName, "--repository-url", answers.RepositoryURL, "--default-branch", answers.BaseBranch,
+	}
+}
+
 // runInitProcess runs `conveyor init` in a child process with the parent's
 // environment and returns its exit status and output streams.
 func runInitProcess(t *testing.T, configPath string, answers initAnswers) (int, string, string) {
 	t.Helper()
-	args := []string{
-		"init", "--config", configPath, "--organization", answers.Organization, "--operator-name", answers.OperatorName,
-		"--operator-email", answers.OperatorEmail, "--workspace-id", answers.WorkspaceID, "--workspace-name", answers.WorkspaceName,
-		"--repository-name", answers.RepositoryName, "--repository-url", answers.RepositoryURL, "--default-branch", answers.BaseBranch,
-	}
+	args := append([]string{"init"}, initCommandArgs(configPath, answers)...)
 	command := exec.Command(os.Args[0], "-test.run=^TestInitProcessHelper$")
 	command.Dir = t.TempDir()
 	home := t.TempDir()
@@ -1020,6 +1145,7 @@ func runInitProcess(t *testing.T, configPath string, answers initAnswers) (int, 
 func TestInitProcessExitsNonzeroWithoutPassword(t *testing.T) {
 	t.Setenv("CONVEYOR_DATABASE_URL", "postgres://"+initFixtureUser+":fixture-pw-head-a1:fixture-pw-tail-b2@"+initFixtureHost+":notaport/db")
 	t.Setenv("CONVEYOR_API_TOKEN", initFixtureToken)
+	t.Setenv(config.PublicURLEnv, "https://conveyor.example/")
 	t.Setenv(config.LLMAPIKeyEnv, "fixture-llm-key")
 	directory := t.TempDir()
 	status, stdout, stderr := runInitProcess(t, filepath.Join(directory, "conveyor.yaml"), initFixtureAnswers())
@@ -1048,6 +1174,7 @@ const yamlUnrecognizedText = "unrecognized YAML decode error"
 func TestInitProcessTypeErrorDropsMisplacedValue(t *testing.T) {
 	t.Setenv("CONVEYOR_DATABASE_URL", initFixtureURL)
 	t.Setenv("CONVEYOR_API_TOKEN", initFixtureToken)
+	t.Setenv(config.PublicURLEnv, "https://conveyor.example/")
 	t.Setenv(config.LLMAPIKeyEnv, "fixture-llm-key")
 	for _, tc := range []struct{ name, value, printed string }{
 		{name: "value yaml.v3 prints in full", value: "Zq7Kp3x-pw", printed: "Zq7Kp3x-pw"},
@@ -1085,6 +1212,7 @@ func TestInitProcessTypeErrorDropsMisplacedValue(t *testing.T) {
 func TestInitProcessTaggedValueDropsMisplacedValue(t *testing.T) {
 	t.Setenv("CONVEYOR_DATABASE_URL", initFixtureURL)
 	t.Setenv("CONVEYOR_API_TOKEN", initFixtureToken)
+	t.Setenv(config.PublicURLEnv, "https://conveyor.example/")
 	t.Setenv(config.LLMAPIKeyEnv, "fixture-llm-key")
 	const value = "Zq7Kp3x-pw"
 	run := func(t *testing.T, line string) (int, string, string) {
@@ -1134,6 +1262,7 @@ func TestInitProcessTaggedValueDropsMisplacedValue(t *testing.T) {
 func TestInitProcessValidatorRefusalDropsMisplacedValue(t *testing.T) {
 	t.Setenv("CONVEYOR_DATABASE_URL", initFixtureURL)
 	t.Setenv("CONVEYOR_API_TOKEN", initFixtureToken)
+	t.Setenv(config.PublicURLEnv, "https://conveyor.example/")
 	t.Setenv(config.LLMAPIKeyEnv, "fixture-llm-key")
 	const value = "sk-live-FAKE0123456789"
 	const effortRule = "must be minimal, low, medium, or high"
@@ -1231,7 +1360,7 @@ func TestInitGeneratedConfigWithPaddedURLReachesTheDatabaseInitUsed(t *testing.T
 			}
 			t.Setenv("CONVEYOR_DATABASE_URL", padded)
 			var output strings.Builder
-			if err := initializeDeployment(t.Context(), &output, path, initFixtureAnswers()); err != nil {
+			if err := initializeDeployment(t.Context(), &output, path, initFixtureAnswers(), nil); err != nil {
 				t.Fatalf("init refused a padded URL: %v", err)
 			}
 			if initDatabase.URL != raw || initDatabase.Backend != tc.backendName {
@@ -1271,6 +1400,7 @@ func TestInitGeneratedConfigWithPaddedURLReachesTheDatabaseInitUsed(t *testing.T
 // through its real open path with a padded value, and prints no password.
 func TestHostLocalCommandsReachConnectionSetupWithPaddedURL(t *testing.T) {
 	t.Setenv("CONVEYOR_API_TOKEN", initFixtureToken)
+	t.Setenv(config.PublicURLEnv, "https://conveyor.example/")
 	t.Setenv(config.LLMAPIKeyEnv, "fixture-llm-key")
 	want := connprobe.Handshake{User: initFixtureUser, Database: initFixtureDatabase}
 	for _, tc := range paddedHandoffCases() {
@@ -1280,7 +1410,7 @@ func TestHostLocalCommandsReachConnectionSetupWithPaddedURL(t *testing.T) {
 			logged := captureInitLog(t)
 			directory := t.TempDir()
 			var initOutput strings.Builder
-			initErr := initializeDeployment(t.Context(), &initOutput, filepath.Join(directory, "conveyor.yaml"), initFixtureAnswers())
+			initErr := initializeDeployment(t.Context(), &initOutput, filepath.Join(directory, "conveyor.yaml"), initFixtureAnswers(), nil)
 			if initErr == nil {
 				t.Fatal("init: the probe accepted no session, so the open must fail")
 			}
@@ -1303,5 +1433,536 @@ func TestHostLocalCommandsReachConnectionSetupWithPaddedURL(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// addressRefusal is written out here, so a change to the message the two host
+// commands share shows up as a failure.
+const addressRefusal = "Set --public-url or CONVEYOR_PUBLIC_URL to an absolute HTTP or HTTPS address with a host and no credentials, query or fragment."
+
+// addressSecret stands for a password in a refused address. No refusal repeats it.
+const addressSecret = "fixture-address-pw-6d0"
+
+// publicAddressCase is one combination of the flag and the environment variable.
+// A nil value means not given. base is what the link starts with, and is empty
+// when the command must refuse.
+type publicAddressCase struct {
+	name           string
+	flag, variable *string
+	base           string
+}
+
+func publicAddressCases() []publicAddressCase {
+	text := func(value string) *string { return &value }
+	type source struct {
+		name  string
+		value *string
+		base  string
+	}
+	flags := []source{
+		{"absent", nil, ""}, {"empty", text(""), ""},
+		{"invalid", text("https://person:" + addressSecret + "@flag.example"), ""},
+		{"valid", text("https://flag.example/team/"), "https://flag.example/team"},
+	}
+	variables := []source{
+		{"absent", nil, ""}, {"empty", text(""), ""},
+		{"invalid", text("https://person:" + addressSecret + "@variable.example"), ""},
+		{"valid", text("https://variable.example/"), "https://variable.example"},
+	}
+	var cases []publicAddressCase
+	for _, flag := range flags {
+		for _, variable := range variables {
+			base := flag.base
+			if flag.value == nil {
+				base = variable.base
+			}
+			cases = append(cases, publicAddressCase{"flag " + flag.name + ", variable " + variable.name, flag.value, variable.value, base})
+		}
+	}
+	valid := text("https://variable.example")
+	refused := map[string]string{
+		"whitespace only": " \t\n", "space inside": "https://h.example/a b", "space before the path": "https://h.example /", "tab inside": "https://h.exam\tple",
+		"line break inside": "https://h.example/a\nb", "control character": "https://h.example/a\x01b", "delete character": "https://h.example/a\x7fb",
+		"no-break space": "https://h.example/a\u00a0b", "direction mark": "https://h.example/\u202egro",
+		"relative": "/conveyor", "no scheme": "h.example", "no scheme with a port": "h.example:8080", "scheme-relative": "//h.example",
+		"scheme only": "https://", "no host": "https:///x", "port without a host": "https://:443", "opaque": "https:h.example", "ftp": "ftp://h.example", "javascript": "javascript:alert(1)",
+		"user": "https://" + addressSecret + "@h.example", "user and password": "https://person:" + addressSecret + "@h.example", "empty user": "https://@h.example",
+		"query": "https://h.example/?next=" + addressSecret, "bare question mark": "https://h.example/?", "bare question mark after the host": "https://h.example?",
+		"fragment": "https://h.example/#" + addressSecret, "bare number sign": "https://h.example/#", "bare number sign after the host": "https://h.example#",
+		"malformed escape": "https://h.example/%zz",
+	}
+	// Each of these hosts or ports is one that no browser opens. The path holds
+	// the secret, so a refusal that repeats any part of the address shows.
+	for name, host := range map[string]string{
+		"name in brackets": "[example.com]", "IPv4 in brackets": "[1.2.3.4]", "empty brackets": "[]", "double brackets": "[[::1]]",
+		"IPv6 with a zone": "[fe80::1%25eth0]", "open bracket": "[::1", "text after the bracket": "[::1]x",
+		"repeated port": "example.com:443:443", "repeated port after IPv6": "[::1]:443:443", "IPv6 without brackets": "::1", "IPv6 without brackets with a port": "::1:443",
+		"port above the limit": "h.example:65536", "very long port": "h.example:99999999999999999999", "port with a letter": "h.example:8a", "negative port": "h.example:-1",
+		"less-than sign in the host": "h<.example", "greater-than sign in the host": "h>.example", "caret in the host": "h^.example", "vertical bar in the host": "h|.example",
+		"backslash in the host": "h\\.example", "opening bracket in the host": "h[.example", "closing bracket in the host": "h].example",
+		"percent sign in the host": "h%.example", "encoded percent sign in the host": "h%25.example", "encoded less-than sign in the host": "h%3C.example",
+		"encoded control character in the host": "h%01.example", "encoded delete character in the host": "h%7F.example",
+		"first IPv4 part too large": "256.1.1.1", "last IPv4 part too large": "1.2.3.256", "very long IPv4 part": "1.2.99999999999999999999.4",
+	} {
+		refused[name] = "https://" + host + "/" + addressSecret
+	}
+	for name, address := range refused {
+		cases = append(cases,
+			publicAddressCase{"refused/" + name + " by flag over a valid variable", text(address), valid, ""},
+			publicAddressCase{"refused/" + name + " by variable", nil, text(address), ""})
+	}
+	for name, address := range map[string][2]string{
+		"HTTP loopback address": {"http://127.0.0.1:8080", "http://127.0.0.1:8080"}, "HTTP loopback name": {"http://localhost:8080/", "http://localhost:8080"},
+		"IPv6 host": {"http://[::1]:8080/", "http://[::1]:8080"}, "outer whitespace": {" \t https://h.example/ \n", "https://h.example"},
+		"MCP path": {"https://h.example/mcp", "https://h.example/mcp"}, "escaped prefix and host case": {"https://Host.Example/a%2Fb/", "https://Host.Example/a%2Fb"},
+		"repeated trailing slashes": {"https://h.example/team//", "https://h.example/team"},
+		"IPv6 host without a port":  {"https://[2001:db8::1]", "https://[2001:db8::1]"}, "IPv6 host with a prefix": {"https://[2001:DB8::1]/team/", "https://[2001:DB8::1]/team"},
+		"IPv6 host that holds an IPv4 address": {"https://[::ffff:1.2.3.4]", "https://[::ffff:1.2.3.4]"},
+		"highest port":                         {"https://h.example:65535/", "https://h.example:65535"}, "highest IPv4 address": {"http://255.255.255.255", "http://255.255.255.255"},
+		"large number in a longer name": {"https://1.2.3.256.example/", "https://1.2.3.256.example"},
+		"hyphen":                        {"https://my-host.example", "https://my-host.example"}, "underscore": {"https://my_host.example", "https://my_host.example"},
+		"non-ASCII letters": {"https://m\u00fcnchen.example/", "https://m\u00fcnchen.example"}, "encoded non-ASCII letters": {"https://m%C3%BCnchen.example", "https://m%C3%BCnchen.example"},
+		"upper-case letters": {"HTTPS://HOST.EXAMPLE/Team/", "HTTPS://HOST.EXAMPLE/Team"},
+	} {
+		cases = append(cases,
+			publicAddressCase{"accepted/" + name + " by flag", text(address[0]), valid, address[1]},
+			publicAddressCase{"accepted/" + name + " by variable", nil, text(address[0]), address[1]})
+	}
+	return cases
+}
+
+// setPublicAddress sets or removes the variable for one test and returns the
+// arguments that carry the flag.
+func setPublicAddress(t *testing.T, tc publicAddressCase) []string {
+	t.Helper()
+	t.Setenv(config.PublicURLEnv, "")
+	if tc.variable == nil {
+		if err := os.Unsetenv(config.PublicURLEnv); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		t.Setenv(config.PublicURLEnv, *tc.variable)
+	}
+	if tc.flag == nil {
+		return nil
+	}
+	return []string{"--public-url", *tc.flag}
+}
+
+// requireAddressRefusal requires the shared message and nothing else, and checks
+// that neither stream repeats the refused address or holds a link value.
+func requireAddressRefusal(t *testing.T, err error, stdout, stderr string) {
+	t.Helper()
+	if err == nil || err.Error() != addressRefusal {
+		if err != nil && strings.Contains(err.Error(), addressSecret) {
+			t.Fatal("the refusal repeats the given address")
+		}
+		t.Fatalf("error = %v, want %q", err, addressRefusal)
+	}
+	for stream, text := range map[string]string{"standard output": stdout, "standard error": stderr} {
+		if strings.Contains(text, addressSecret) {
+			t.Fatalf("%s repeats the given address", stream)
+		}
+		if strings.Contains(text, "cv_signin_") || strings.Contains(text, "/sign-in#") {
+			t.Fatalf("%s holds a sign-in link or its value", stream)
+		}
+	}
+}
+
+// requireOnlyFullLink requires exactly one complete link for email, and no other
+// copy of its value on either stream. It never prints the value.
+func requireOnlyFullLink(t *testing.T, stdout, stderr, email, base, value string) {
+	t.Helper()
+	if value == "" {
+		t.Fatal("no link was issued")
+	}
+	encoded := url.QueryEscape(value)
+	printed := "Sign-in link for " + email + ":\n" + base + "/sign-in#token=" + encoded + "\n"
+	if count := strings.Count(stdout, printed); count != 1 {
+		t.Fatalf("standard output holds the full link for %s under %s %d times, want 1", email, base, count)
+	}
+	rest := strings.Replace(stdout, printed, "", 1) + stderr
+	if strings.Contains(rest, value) || strings.Contains(rest, encoded) || strings.Contains(rest, "cv_signin_") {
+		t.Fatal("the output holds a link value outside the one full link")
+	}
+}
+
+// runInitCommand runs the command in this process and returns both streams.
+func runInitCommand(t *testing.T, input io.Reader, args ...string) (string, string, error) {
+	t.Helper()
+	command := initCmd()
+	command.SetIn(input)
+	var stdout, stderr strings.Builder
+	command.SetOut(&stdout)
+	command.SetErr(&stderr)
+	command.SetArgs(args)
+	err := command.ExecuteContext(t.Context())
+	return stdout.String(), stderr.String(), err
+}
+
+// Init needs the address before it writes anything, prints one full link under
+// it, and sends that link to the account that owns the deployment token.
+func TestInitPublicOwnerLink(t *testing.T) {
+	answers := initFixtureAnswers()
+	freshCalls := []string{"open", "bootstrap owner@example.test", "verify owner@example.test", "create demo", "issue owner@example.test", "deliver owner@example.test fallback"}
+	valid := "https://flag.example/team/"
+	overOther := publicAddressCase{flag: &valid, variable: new(string)}
+	*overOther.variable = "https://variable.example/"
+	for _, tc := range publicAddressCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := useInitFixtureStore(t, nil)
+			logged := captureInitLog(t)
+			directory := filepath.Join(t.TempDir(), "nested")
+			path := filepath.Join(directory, "conveyor.yaml")
+			args, base := initCommandArgs(path, answers), tc.base
+			stdout, stderr, err := runInitCommand(t, failingReader{t}, append(args, setPublicAddress(t, tc)...)...)
+			if base == "" {
+				requireAddressRefusal(t, err, stdout, stderr+logged.String())
+				if _, statErr := os.Stat(directory); !errors.Is(statErr, os.ErrNotExist) {
+					t.Fatalf("the refusal left the config directory: %v", statErr)
+				}
+				workspaces, listErr := fixture.ListWorkspaces(store.WithActor(t.Context(), store.SystemActor()))
+				if len(fixture.calls) != 0 || listErr != nil || len(workspaces) != 0 {
+					t.Fatalf("the refusal reached the store: calls=%q workspaces=%d err=%v", fixture.calls, len(workspaces), listErr)
+				}
+				// The same observers see a run that gets an address.
+				base = "https://flag.example/team"
+				stdout, stderr, err = runInitCommand(t, failingReader{t}, append(args, setPublicAddress(t, overOther)...)...)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(fixture.calls, freshCalls) {
+				t.Fatalf("calls = %q, want %q", fixture.calls, freshCalls)
+			}
+			requireOnlyFullLink(t, stdout, stderr+logged.String(), "owner@example.test", base, fixture.issued[0].Value)
+			assertOnlyDirectoryEntries(t, directory, "conveyor.yaml")
+		})
+	}
+	t.Run("rerun", func(t *testing.T) {
+		fixture := useInitFixtureStore(t, nil)
+		captureInitLog(t)
+		directory := t.TempDir()
+		path := filepath.Join(directory, "conveyor.yaml")
+		if _, _, err := runInitCommand(t, failingReader{t}, initCommandArgs(path, answers)...); err != nil {
+			t.Fatal(err)
+		}
+		ctx := store.WithActor(t.Context(), store.SystemActor())
+		owner, err := fixture.Backend.VerifyPersonalAccessToken(ctx, initFixtureToken)
+		if err != nil {
+			t.Fatal(err)
+		}
+		published, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		before, err := fixture.ListWorkspaces(ctx)
+		if err != nil || len(before) != 1 {
+			t.Fatalf("workspaces=%d err=%v", len(before), err)
+		}
+		invalid := "https://h.example/?"
+		stdout, stderr, err := runInitCommand(t, failingReader{t}, append(initCommandArgs(path, answers), "--public-url", invalid)...)
+		requireAddressRefusal(t, err, stdout, stderr)
+		after, listErr := fixture.ListWorkspaces(ctx)
+		if !reflect.DeepEqual(fixture.calls, freshCalls) || listErr != nil || !reflect.DeepEqual(after, before) {
+			t.Fatalf("the refused rerun changed the records: calls=%q err=%v", fixture.calls, listErr)
+		}
+		if data, readErr := os.ReadFile(path); readErr != nil || !bytes.Equal(data, published) {
+			t.Fatalf("the refused rerun changed the file (read err %v)", readErr)
+		}
+		assertOnlyDirectoryEntries(t, directory, "conveyor.yaml")
+
+		other := answers
+		other.OperatorEmail = "someone-else@example.test"
+		stdout, stderr, err = runInitCommand(t, failingReader{t}, initCommandArgs(path, other)...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(stdout, "already initialized; issuing a fresh") {
+			t.Fatal("the rerun did not report the completed deployment")
+		}
+		want := append(append([]string{}, freshCalls...), "open", "bootstrap someone-else@example.test", "verify owner@example.test", "create demo", "issue owner@example.test", "deliver owner@example.test fallback")
+		if !reflect.DeepEqual(fixture.calls, want) {
+			t.Fatalf("calls = %q, want %q", fixture.calls, want)
+		}
+		if fixture.issued[1].Value == fixture.issued[0].Value {
+			t.Fatal("the rerun printed the earlier link")
+		}
+		requireOnlyFullLink(t, stdout, stderr, "owner@example.test", "https://conveyor.example", fixture.issued[1].Value)
+		_, redeemed, err := fixture.RedeemSignInLink(ctx, signInTokenFromOutput(t, stdout))
+		if err != nil || redeemed.ID != owner.ID {
+			t.Fatalf("the link signed in %q, want the owner %q: %v", redeemed.ID, owner.ID, err)
+		}
+	})
+}
+
+// A failed check of the deployment token leaves nobody to send the link to, so
+// init stops before it creates a workspace, publishes a file, or issues a link.
+func TestInitOwnerVerificationStopsLink(t *testing.T) {
+	fixture := useInitFixtureStore(t, nil)
+	captureInitLog(t)
+	answers := initFixtureAnswers()
+	if _, _, err := runInitCommand(t, failingReader{t}, initCommandArgs(filepath.Join(t.TempDir(), "conveyor.yaml"), answers)...); err != nil {
+		t.Fatal(err)
+	}
+	answers.OperatorEmail = "someone-else@example.test"
+	directory := t.TempDir()
+	path := filepath.Join(directory, "conveyor.yaml")
+	fixture.calls, fixture.issued, fixture.linksIssued = nil, nil, 0
+	fixture.failVerify = errors.New("token check unavailable")
+	stdout, stderr, err := runInitCommand(t, failingReader{t}, initCommandArgs(path, answers)...)
+	if err == nil || !errors.Is(err, fixture.failVerify) {
+		t.Fatalf("error = %v, want the failed token check", err)
+	}
+	if want := []string{"open", "bootstrap someone-else@example.test", "verify failed"}; fixture.linksIssued != 0 || !reflect.DeepEqual(fixture.calls, want) {
+		t.Fatalf("links=%d calls=%q, want no link and %q", fixture.linksIssued, fixture.calls, want)
+	}
+	if strings.Contains(stdout+stderr, "Sign-in link") || strings.Contains(stdout+stderr, "cv_signin_") {
+		t.Fatal("the failed run printed a link")
+	}
+	assertOnlyDirectoryEntries(t, directory)
+
+	fixture.failVerify, fixture.calls = nil, nil
+	stdout, stderr, err = runInitCommand(t, failingReader{t}, initCommandArgs(path, answers)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"open", "bootstrap someone-else@example.test", "verify owner@example.test", "create demo", "issue owner@example.test", "deliver owner@example.test fallback"}; !reflect.DeepEqual(fixture.calls, want) {
+		t.Fatalf("calls = %q, want %q", fixture.calls, want)
+	}
+	requireOnlyFullLink(t, stdout, stderr, "owner@example.test", "https://conveyor.example", fixture.issued[0].Value)
+	assertOnlyDirectoryEntries(t, directory, "conveyor.yaml")
+}
+
+// endedInput fails the test when init reads again after the input ended.
+type endedInput struct {
+	t     *testing.T
+	text  io.Reader
+	ended bool
+}
+
+func (r *endedInput) Read(buffer []byte) (int, error) {
+	if r.ended {
+		r.t.Error("init read standard input after it ended")
+	}
+	count, err := r.text.Read(buffer)
+	r.ended = errors.Is(err, io.EOF)
+	return count, err
+}
+
+// The address flag is no answer, so init still prompts. Input that ends early
+// gives the remaining answers their defaults, and the refusal names what is
+// still missing before it looks at the environment.
+func TestInitPublicFlagPrompts(t *testing.T) {
+	const address = "https://flag.example"
+	run := func(t *testing.T, path, input string) (string, string, error) {
+		t.Helper()
+		return runInitCommand(t, &endedInput{t: t, text: strings.NewReader(input)}, "--config", path, "--public-url", address)
+	}
+	fixture := useInitFixtureStore(t, nil)
+	captureInitLog(t)
+	directory := filepath.Join(t.TempDir(), "nested")
+	path := filepath.Join(directory, "conveyor.yaml")
+	t.Run("ends after two answers", func(t *testing.T) {
+		for _, name := range []string{"CONVEYOR_DATABASE_URL", "CONVEYOR_API_TOKEN", config.PublicURLEnv, config.LLMAPIKeyEnv, config.DeprecatedLLMAPIKeyEnv} {
+			t.Setenv(name, "")
+		}
+		stdout, _, err := run(t, path, "Prompt Org\nPrompt Operator\n")
+		if err == nil || err.Error() != "missing required init answers: --repository-url (repository URL)" {
+			t.Fatalf("error = %v, want only the repository URL named", err)
+		}
+		if !strings.Contains(stdout, "Organization name [") || !strings.Contains(stdout, "First operator email [") {
+			t.Fatal("the address flag turned the prompts off")
+		}
+		if _, statErr := os.Stat(directory); !errors.Is(statErr, os.ErrNotExist) || len(fixture.calls) != 0 {
+			t.Fatalf("the refusal wrote state: directory err=%v calls=%q", statErr, fixture.calls)
+		}
+	})
+	complete := "Prompt Org\nPrompt Operator\nowner@example.test\nprompt\nPrompt\napp\nhttps://github.com/example/app"
+	for _, tc := range []struct{ name, input, branch string }{
+		{"last line without a line break", complete + "\ntrunk", "trunk"},
+		{"ends in the repository URL", complete, "main"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			own := useInitFixtureStore(t, nil)
+			target := path
+			if tc.branch == "main" {
+				target = filepath.Join(t.TempDir(), "conveyor.yaml")
+			}
+			stdout, stderr, err := run(t, target, tc.input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			loaded, err := config.LoadDeployment(target, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if loaded.Workspace != "prompt" || loaded.Repos[0].URL != "https://github.com/example/app" || loaded.Repos[0].Base != tc.branch {
+				t.Fatalf("written answers = workspace %q repository %+v, want branch %q", loaded.Workspace, loaded.Repos[0], tc.branch)
+			}
+			requireOnlyFullLink(t, stdout, stderr, "owner@example.test", address, own.issued[0].Value)
+		})
+	}
+	t.Run("a read failure is not an end", func(t *testing.T) {
+		broken := errors.New("input device failed")
+		_, _, err := runInitCommand(t, io.MultiReader(strings.NewReader("Prompt Org\n"), iotest.ErrReader(broken)), "--config", filepath.Join(t.TempDir(), "conveyor.yaml"))
+		if !errors.Is(err, broken) || !strings.Contains(err.Error(), "read first operator display name") {
+			t.Fatalf("error = %v, want the read failure", err)
+		}
+	})
+}
+
+// One refusal names every empty answer in the order init asks for them.
+func TestInitMissingFieldsInOrder(t *testing.T) {
+	fields := append([]initAnswerField(nil), initAnswerFields()...)
+	for i := range fields {
+		switch fields[i].flag {
+		case "organization", "operator-email", "workspace-name", "default-branch":
+			fields[i].defaultValue = ""
+		}
+	}
+	answers := initAnswers{}
+	for _, field := range fields {
+		*field.destination(&answers) = field.defaultValue
+	}
+	answers.OperatorName, answers.WorkspaceID, answers.RepositoryName = "Fixture Operator", "demo", "app"
+	answers.WorkspaceName = " \t"
+	err := missingInitAnswersInOrder(fields, answers)
+	const want = "missing required init answers: --organization (organization name), --operator-email (first operator email), --workspace-name (workspace name), --repository-url (repository URL), --default-branch (default branch)"
+	if err == nil || err.Error() != want {
+		t.Fatalf("error = %v, want %q", err, want)
+	}
+	if err := missingInitAnswersInOrder(fields, initFixtureAnswers()); err != nil {
+		t.Fatalf("complete answers were refused: %v", err)
+	}
+}
+
+// Init decides whether the server needs a model key from the settings the
+// server will load, for a new file and for an existing one.
+func TestInitLoadedHostKey(t *testing.T) {
+	answers := initFixtureAnswers()
+	generated, err := defaultInitConfig(initFixtureURL, answers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policyOnly, err := config.MarshalDeployment(&generated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	explicit := append(append([]byte{}, policyOnly...), []byte("execution_settings: {control_plane: {triage: {model: fixture-triage}, planning: {model: fixture-planning}}}\n")...)
+	for _, tc := range []struct {
+		name     string
+		existing []byte
+	}{
+		{"new file", nil}, {"existing file with policy only", policyOnly}, {"existing file with explicit models", explicit},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := useInitFixtureStore(t, nil)
+			captureInitLog(t)
+			t.Setenv(config.LLMAPIKeyEnv, "")
+			t.Setenv(config.DeprecatedLLMAPIKeyEnv, "")
+			directory := filepath.Join(t.TempDir(), "nested")
+			path := filepath.Join(directory, "conveyor.yaml")
+			if tc.existing != nil {
+				if err := os.Mkdir(directory, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, tc.existing, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, _, err := runInitCommand(t, failingReader{t}, initCommandArgs(path, answers)...)
+			if err == nil || !strings.Contains(err.Error(), "CONVEYOR_LLM_API_KEY is required for in-process triage and planning") {
+				t.Fatalf("error = %v, want the missing key", err)
+			}
+			if len(fixture.calls) != 0 {
+				t.Fatalf("init reached the store without a key: %q", fixture.calls)
+			}
+			if tc.existing == nil {
+				if _, statErr := os.Stat(directory); !errors.Is(statErr, os.ErrNotExist) {
+					t.Fatalf("init staged a file without a key: %v", statErr)
+				}
+			} else {
+				assertOnlyDirectoryEntries(t, directory, "conveyor.yaml")
+			}
+			t.Setenv(config.LLMAPIKeyEnv, "fixture-llm-key")
+			if _, _, err = runInitCommand(t, failingReader{t}, initCommandArgs(path, answers)...); err != nil {
+				t.Fatalf("init with a key: %v", err)
+			}
+			if len(fixture.calls) == 0 || fixture.calls[0] != "open" || fixture.linksIssued != 1 {
+				t.Fatalf("calls with a key = %q", fixture.calls)
+			}
+			after, readErr := os.ReadFile(path)
+			if readErr != nil || (tc.existing != nil && !bytes.Equal(after, tc.existing)) {
+				t.Fatalf("existing file changed (read err %v)", readErr)
+			}
+		})
+	}
+	t.Run("a file that does not load is reported first", func(t *testing.T) {
+		fixture := useInitFixtureStore(t, nil)
+		t.Setenv(config.LLMAPIKeyEnv, "")
+		t.Setenv(config.DeprecatedLLMAPIKeyEnv, "")
+		path := filepath.Join(t.TempDir(), "conveyor.yaml")
+		if err := os.WriteFile(path, []byte("workspace: demo\nmax_bounces: many\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, _, err := runInitCommand(t, failingReader{t}, initCommandArgs(path, answers)...)
+		if err == nil || !strings.Contains(err.Error(), "load existing deployment config") || strings.Contains(err.Error(), "API_KEY") || len(fixture.calls) != 0 {
+			t.Fatalf("error = %v calls=%q, want the file named before the key", err, fixture.calls)
+		}
+	})
+}
+
+// The setup guide shows one block that states the models. Added to the file init
+// wrote, the published bytes load and take effect.
+func TestInitGuideControlPlaneExample(t *testing.T) {
+	useInitFixtureStore(t, nil)
+	captureInitLog(t)
+	path := filepath.Join(t.TempDir(), "conveyor.yaml")
+	if _, _, err := runInitCommand(t, failingReader{t}, initCommandArgs(path, initFixtureAnswers())...); err != nil {
+		t.Fatal(err)
+	}
+	generated, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := config.ParseDeployment(generated, path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	builtIn := initHostStage{"gpt-5.6-luna", "high", "20m"}
+	requireInitHostSettings(t, loaded, builtIn, builtIn)
+	var published []byte
+	for _, guide := range []string{
+		filepath.Join("..", "..", "docs", "playbooks", "conveyor-install.md"),
+		filepath.Join("skills_assets", "conveyor-install", "conveyor-install.md"),
+	} {
+		text, err := os.ReadFile(guide)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if published == nil {
+			published = text
+		} else if !bytes.Equal(text, published) {
+			t.Fatal("the two copies of the setup guide differ")
+		}
+		_, section, found := strings.Cut(string(text), "\n### 6.3 ")
+		section, _, ended := strings.Cut(section, "\n### 6.4 ")
+		if !found || !ended {
+			t.Fatalf("%s has no section 6.3 followed by 6.4", guide)
+		}
+		parts := strings.Split(section, "```yaml\n")
+		if len(parts) != 2 {
+			t.Fatalf("%s section 6.3 shows %d YAML blocks, want 1", guide, len(parts)-1)
+		}
+		block, _, closed := strings.Cut(parts[1], "```\n")
+		if !closed {
+			t.Fatalf("%s section 6.3 does not close its YAML block", guide)
+		}
+		edited, err := config.ParseDeployment(append(append([]byte{}, generated...), block...), path, nil)
+		if err != nil {
+			t.Fatalf("the file with the block from %s does not load: %v", guide, err)
+		}
+		requireInitHostSettings(t, edited, initHostStage{"your-triage-model", "low", "10m"}, initHostStage{"your-planning-model", "medium", "30m"})
 	}
 }

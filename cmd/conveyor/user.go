@@ -28,6 +28,7 @@ func userCmd() *cobra.Command {
 
 func newUserCmd(openStore openSignInLinkStore) *cobra.Command {
 	command := &cobra.Command{Use: "user", Short: "Manage deployment users from the Conveyor host"}
+	var publicURL string
 	issueLink := &cobra.Command{
 		Use:   "issue-link <email>",
 		Short: "Issue a fresh sign-in link for an existing account or pending invitation",
@@ -37,12 +38,16 @@ func newUserCmd(openStore openSignInLinkStore) *cobra.Command {
 			if databaseURL == "" {
 				return errors.New("CONVEYOR_DATABASE_URL is required; set it to the deployment PostgreSQL or SingleStore database and retry")
 			}
+			signInBase, err := hostSignInBase(givenPublicURL(cmd, &publicURL))
+			if err != nil {
+				return err
+			}
 			st, err := openStore(cmd.Context(), databaseURL)
 			if err != nil {
 				return fmt.Errorf("open deployment database: %w", err)
 			}
 			defer st.Close()
-			if err = issueAndPrintSignInLink(cmd.Context(), cmd.OutOrStdout(), st, args[0], config.InvitationDeliveryFromEnvironment().PublicURL); err != nil {
+			if err = issueAndPrintSignInLink(cmd.Context(), cmd.OutOrStdout(), st, args[0], signInBase); err != nil {
 				if errors.Is(err, store.ErrNotFound) {
 					return errors.New("cannot issue sign-in link: no active account or pending invitation has that email")
 				}
@@ -51,6 +56,7 @@ func newUserCmd(openStore openSignInLinkStore) *cobra.Command {
 			return nil
 		},
 	}
+	addPublicURLFlag(issueLink, &publicURL)
 	command.AddCommand(issueLink)
 	return command
 }

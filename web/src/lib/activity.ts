@@ -1,4 +1,4 @@
-import { type GroupKey, stageLabels, taskStateLabels, workOrderStageLabels } from './contracts'
+import { stageLabels, taskStateLabels, workOrderStageLabels } from './contracts'
 import type {
   ActivityItem,
   ActivitySummary,
@@ -137,40 +137,6 @@ function assigneeForUser(
   if (!userID) return undefined
   if (assignee && !isCompanionAssignee(assignee) && assignee.user_id === userID) return assignee
   return members.find((member) => member.user_id === userID)
-}
-
-// The Board column a task occupies, read from server fields only
-// (component-web-task-surfaces invariant 5): the
-// next action's kind places merge work and recovery holds, and otherwise the
-// stage the task is in or about to enter. A plan approval therefore lands
-// under Plan and a failed job under the stage that failed.
-const mergeKinds = new Set(['merge_approval', 'merge_execution', 'check_hold', 'merge_conflict', 'merging'])
-const triageKinds = new Set(['parked', 'dispatch_exhausted'])
-
-export function boardColumnFor(item: ActivitySummary): GroupKey {
-  const { state } = item.task
-  if (state === 'merged' || state === 'closed') return 'done'
-  const kind = item.next_action?.kind ?? ''
-  if (mergeKinds.has(kind)) return 'merge'
-  if (triageKinds.has(kind)) return 'triage'
-  const stage =
-    state === 'queued' || state === 'running'
-      ? (item.task.next_stage ?? item.latest_stage)
-      : (item.latest_stage ?? item.task.next_stage)
-  switch (stage) {
-    case 'spec':
-      return 'spec'
-    case 'implement':
-      return 'implement'
-    case 'verify':
-      return 'verify'
-    case 'review':
-      return 'review'
-    case 'merge':
-      return 'merge'
-    default:
-      return 'triage'
-  }
 }
 
 // Provenance chip: "github:<owner>/<repo>#<n>" links out; every

@@ -77,8 +77,8 @@ func (s *Server) changeTaskPolicy(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "nonblank request_id is required"})
 		return
 	}
-	if policy.PlanState == nil && strings.TrimSpace(input.Reason) == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "nonblank reason is required unless plan_state is the change"})
+	if strings.TrimSpace(input.Reason) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": blankReasonMessage})
 		return
 	}
 	r, releaseRouting := s.holdRouting(r)

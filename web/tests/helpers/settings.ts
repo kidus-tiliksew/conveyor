@@ -1,4 +1,5 @@
 import { expect, type Locator, type Page } from '@playwright/test'
+import { fulfillBoardLanes, isBoardLanePath } from './board-lanes'
 import { callerIdentity } from './caller-identity'
 
 // Settings rows open in place (component-web-dashboard, Settings). A row's
@@ -175,6 +176,7 @@ export async function mockSettingsPage(page: Page, { role = 'operator' }: { role
     if (path === '/v1/workspace') return route.fulfill({ json: { workspace: 'demo', repos: [] } })
     if (path === '/v1/pending-proposals')
       return route.fulfill({ json: { items: [], attention: { total: 0, task_count: 0, pending_proposal_count: 0 } } })
+    if (isBoardLanePath(path)) return fulfillBoardLanes(route)
     return route.fulfill({ json: [] })
   })
   return state
