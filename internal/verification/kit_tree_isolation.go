@@ -86,7 +86,8 @@ func (t *IsolatedTree) target(e TreeEntry) (string, error) {
 // a time, as the operating system does. Joining a target as text instead would
 // let a "link/.." step hide an escape. The path may be new below a folder, also
 // below a link to a folder, and then the error is fs.ErrNotExist. A link that
-// does not lead to a committed entry gives another error.
+// does not lead to a committed entry, and a path below a file, give another
+// error.
 func (t *IsolatedTree) CheckPath(boundary, relative string) error {
 	escape := errors.New("path escapes the kit folder")
 	if boundary == "." {
@@ -146,12 +147,17 @@ func (t *IsolatedTree) CheckPath(boundary, relative string) error {
 			at = next
 		case !inTreeFolder(boundary, next) && !inTreeFolder(next, boundary):
 			return escape
-		case !fromLink:
-			// Every link before this part led to a folder, so the path itself
-			// is new. A declared write destination may be new.
-			return &fs.PathError{Op: "find in the commit", Path: next, Err: fs.ErrNotExist}
-		case listed:
+		case listed && fromLink:
 			return fmt.Errorf("%q is a file, and the link needs a folder there", next)
+		case listed:
+			// Nothing can ever lie below a file, so the rest of the path is
+			// not new.
+			return fmt.Errorf("%q is a file, and the path goes on below it", next)
+		case !fromLink:
+			// The commit has no such part, and every link before it led to a
+			// folder, so the path itself is new. A declared write destination
+			// may be new.
+			return &fs.PathError{Op: "find in the commit", Path: next, Err: fs.ErrNotExist}
 		default:
 			return fmt.Errorf("%q is missing from the commit", next)
 		}

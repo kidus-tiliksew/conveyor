@@ -2175,6 +2175,21 @@ func TestPrepareIsolatedKitEntries(t *testing.T) {
 		})
 	}
 
+	for _, shape := range kitisolation.RefusedOutputs() {
+		t.Run("refused/"+shape.Name, func(t *testing.T) {
+			got := newIsolationPrepareFixture(t, private, shape.Commit(kitisolation.Script), nil).snapshot("prepare_verification", prepare)
+			receipt := got.Selections[0].Receipt
+			if subjects := isolationSubjects(got); !slices.Equal(subjects, valid) {
+				t.Fatalf("frozen subjects = %v, want %v", subjects, valid)
+			}
+			if len(receipt.Kits) != 3 || receipt.Kits[1].Eligibility != "invalid" || !slices.Equal(summaries(got), []string{"kit_entries.repo=malformed"}) || !slices.ContainsFunc(receipt.Diagnostics, func(d verification.Diagnostic) bool {
+				return d.Path == "discovery.repo."+shape.Field && strings.Contains(d.Message, shape.Cause)
+			}) {
+				t.Fatalf("output accepted: %+v", receipt)
+			}
+		})
+	}
+
 	for _, tc := range []struct {
 		name     string
 		manifest string

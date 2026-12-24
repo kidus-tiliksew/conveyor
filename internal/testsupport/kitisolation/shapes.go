@@ -157,9 +157,9 @@ func ValidShapes() []Shape {
 	}
 }
 
-// RefusedOutputs returns kits whose declared output lies below a link that does
-// not lead to a folder. Field names the declaration. The last kit holds no other
-// problem, because a link to its own file is valid.
+// RefusedOutputs returns kits whose declared output can never exist, because it
+// lies below a link that leads to no folder, or below a file. Field names the
+// declaration. The kits without a dangling link hold no other problem.
 func RefusedOutputs() []Shape {
 	folder := "kits/" + Broken
 	check, field := file(folder+"/check.sh"), "manifest.kits[1].exercises[0].permissions[0].path"
@@ -168,6 +168,8 @@ func RefusedOutputs() []Shape {
 		{Name: "output-below-dangling-link", Kit: writeKit("latest/result.json"), Files: []File{check, link(folder+"/latest", "absent")}, Field: field, Cause: `"kits/broken/absent" is missing from the commit`},
 		{Name: "output-below-dangling-chain", Kit: writeKit("latest/result.json"), Files: []File{check, link(folder+"/latest", "next"), link(folder+"/next", "absent")}, Field: field, Cause: `"kits/broken/absent" is missing from the commit`},
 		{Name: "output-below-file-link", Kit: writeKit("latest/result.json"), Files: []File{check, link(folder+"/latest", "check.sh")}, Field: field, Cause: `"kits/broken/check.sh" is a file, and the link needs a folder there`},
+		{Name: "output-below-file-behind-link", Kit: writeKit("latest/report/result.json"), Files: []File{check, file(folder + "/out/report"), link(folder+"/latest", "out")}, Field: field, Cause: `"kits/broken/out/report" is a file, and the path goes on below it`},
+		{Name: "output-below-file", Kit: writeKit("check.sh/result.json"), Files: []File{check}, Field: field, Cause: `"kits/broken/check.sh" is a file, and the path goes on below it`},
 	}
 }
 

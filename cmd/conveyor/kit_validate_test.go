@@ -334,6 +334,129 @@ func TestKitValidateIsolatedEntries(t *testing.T) {
 		}
 	})
 }
+
+// TestKitPathCheckMatchesCheckout compares the check of the committed tree with
+// the check of the real checkout on one commit, for every kind of path part, in
+// the last place and with more path after it. The two must agree. Where they
+// differ, the committed tree check must be the stricter one, for the reason
+// that the row names.
+func TestKitPathCheckMatchesCheckout(t *testing.T) {
+	const accepted, isNew, refused = "accepted", "new", "refused"
+	const folder = "kits/" + kitisolation.Broken
+	rows := []struct {
+		kind, part string
+		// last is the answer for the part in the last place, and below the
+		// answer for a missing path after it.
+		last, below string
+		// stricter gives the reason why the checkout may accept more.
+		stricter string
+	}{
+		{kind: "file", part: "check.sh", last: accepted, below: refused},
+		{kind: "folder", part: "out", last: accepted, below: isNew},
+		{kind: "missing", part: "absent", last: isNew, below: isNew},
+		{kind: "link to a file", part: "to-file", last: accepted, below: refused},
+		{kind: "link to a folder", part: "to-folder", last: accepted, below: isNew},
+		{kind: "link to nothing", part: "to-nothing", last: refused, below: refused},
+		{kind: "chain to a file", part: "chain-file", last: accepted, below: refused},
+		{kind: "chain to a folder", part: "chain-folder", last: accepted, below: isNew},
+		{kind: "chain to nothing", part: "chain-nothing", last: refused, below: refused},
+		{kind: "link through a file", part: "through-file", last: refused, below: refused},
+		{kind: "gitlink", part: "vendor", last: refused, below: refused, stricter: "a checkout holds an empty folder for a gitlink"},
+		{kind: "link to a gitlink", part: "to-vendor", last: refused, below: refused, stricter: "a checkout holds an empty folder for a gitlink"},
+		{kind: "link out of the kit", part: "leaves", last: refused, below: refused, stricter: "the checkout calls a missing path behind the link new, and its rule for outputs refuses the link itself"},
+		{kind: "detour to a file", part: "detour-file", last: refused, below: refused, stricter: "the way back depends on folders that the digest does not cover"},
+		{kind: "detour to a folder", part: "detour-folder", last: refused, below: refused, stricter: "the way back depends on folders that the digest does not cover"},
+	}
+	// The kit folder and its folder out hold the same parts. up leads from the
+	// place to the folder that holds the kits.
+	files := kitisolation.Files(kitisolation.Manifest(kitisolation.Kit(kitisolation.Broken, folder)), kitisolation.Script)
+	for place, up := range map[string]string{folder: "..", folder + "/out": "../.."} {
+		back := up + "/" + kitisolation.GoodB + "/../" + strings.TrimPrefix(place, "kits/")
+		files = append(files,
+			kitisolation.File{Path: place + "/check.sh", Mode: "100755", Body: kitisolation.Script},
+			kitisolation.File{Path: place + "/out/.keep", Mode: "100644", Body: "kept"},
+			kitisolation.File{Path: place + "/vendor", Mode: "160000"})
+		for part, target := range map[string]string{
+			"to-file": "check.sh", "to-folder": "out", "to-nothing": "gone", "to-vendor": "vendor",
+			"chain-file": "to-file", "chain-folder": "to-folder", "chain-nothing": "to-nothing",
+			"through-file": "check.sh/more", "leaves": up + "/" + kitisolation.GoodB, "detour-file": back + "/check.sh", "detour-folder": back + "/out",
+		} {
+			files = append(files, kitisolation.File{Path: place + "/" + part, Mode: "120000", Body: target})
+		}
+	}
+	root, _ := kitCLIRepo(t)
+	isolationCommit(t, root, files, true)
+	checkout, err := verification.FilesystemPathCheck(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := localKitEntries(t.Context(), root, "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree := verification.NewIsolatedTree(entries, func(e verification.TreeEntry) ([]byte, error) {
+		return localKitGit(t.Context(), root, "cat-file", "blob", e.BlobOID)
+	})
+	answer := func(check verification.PathCheck, p string) string {
+		err := check(folder, folder+"/"+p)
+		switch {
+		case err == nil:
+			return accepted
+		case os.IsNotExist(err):
+			return isNew
+		}
+		return refused
+	}
+	// allows runs the manifest rule for one declared path.
+	allows := func(check verification.PathCheck, kind, p string) bool {
+		kit := strings.Replace(kitisolation.Kit(kitisolation.Broken, folder), "        required_assertions:", "        permissions: [{kind: "+kind+", path: "+p+"}]\n        required_assertions:", 1)
+		m, _ := verification.Parse(strings.NewReader(kitisolation.Manifest(kit)), check)
+		for _, d := range m.Kits[0].Diagnostics {
+			if d.Path != "manifest.kits[0].exercises[0].permissions[0].path" {
+				t.Fatalf("%s %s: another field failed: %v", kind, p, d)
+			}
+		}
+		return len(m.Kits[0].Diagnostics) == 0
+	}
+	seen := map[string]int{}
+	for _, row := range rows {
+		differs := false
+		for _, place := range []string{"", "out/", "to-folder/", "chain-folder/"} {
+			for after, want := range map[string]string{"": row.last, "/new": row.below, "/new/deeper": row.below} {
+				p := place + row.part + after
+				server, local := answer(tree.CheckPath, p), answer(checkout, p)
+				seen[server]++
+				if server != want {
+					t.Errorf("%s at %s: the tree check says %s, want %s (the checkout says %s)", row.kind, p, server, want, local)
+				}
+				if server != local {
+					differs = true
+					if row.stricter == "" || server != refused {
+						t.Errorf("%s at %s: the tree check says %s and the checkout says %s", row.kind, p, server, local)
+					}
+				}
+				for kind, want := range map[string]bool{"filesystem_read": want == accepted, "filesystem_write": want != refused} {
+					server, local := allows(tree.CheckPath, kind, p), allows(checkout, kind, p)
+					if server != want {
+						t.Errorf("%s at %s: %s allowed on the server: %t, want %t", row.kind, p, kind, server, want)
+					}
+					if server != local && (row.stricter == "" || server) {
+						t.Errorf("%s at %s: %s allowed on the server: %t, in the checkout: %t", row.kind, p, kind, server, local)
+					}
+				}
+			}
+		}
+		if differs != (row.stricter != "") {
+			t.Errorf("%s: the checks differ: %t, but the row gives the reason %q", row.kind, differs, row.stricter)
+		}
+	}
+	if err := tree.ReadFailure(); err != nil {
+		t.Fatal(err)
+	}
+	if seen[accepted] == 0 || seen[isNew] == 0 || seen[refused] == 0 {
+		t.Fatalf("the paths do not reach every answer: %v", seen)
+	}
+}
 func TestKitValidatePins(t *testing.T) {
 	for _, pin := range []string{"req-sample:1", "unknown:req:1", "requirement::1", "requirement:req:0", "requirement:req:no"} {
 		if _, err := parseKitPins([]string{pin}); err == nil {
