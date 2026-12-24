@@ -1,0 +1,320 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/kidus-tiliksew/conveyor/internal/core"
+)
+
+// The workspace events that record an archive and a restore. Each one is
+// written in the transaction that changes the workspace row, so the row and
+// its history cannot disagree.
+const (
+	WorkspaceArchivedEvent = "workspace.archived"
+	WorkspaceRestoredEvent = "workspace.restored"
+)
+
+// The stages of an archive or a restore at which a store calls the identity
+// test hook.
+const (
+	// IdentityHookWorkspaceArchiveLocking runs immediately before the command
+	// asks for the workspace lock, with nothing read yet.
+	IdentityHookWorkspaceArchiveLocking = "workspace_archive_locking"
+	// IdentityHookWorkspaceArchiveLocked runs after the command locked the
+	// workspace and before it reads the state or the caller's role.
+	IdentityHookWorkspaceArchiveLocked = "workspace_archive_locked"
+	// IdentityHookWorkspaceArchiveBeforeCommit runs after the command prepared
+	// every write and before any of them becomes visible.
+	IdentityHookWorkspaceArchiveBeforeCommit = "workspace_archive_before_commit"
+)
+
+type workspaceArchiveClockKey struct{}
+
+// WithWorkspaceArchiveClockForTest fixes the clock of the preview read, so a
+// test can place a deadline exactly at the time of the read. No production
+// caller sets it.
+func WithWorkspaceArchiveClockForTest(ctx context.Context, now time.Time) context.Context {
+	return context.WithValue(ctx, workspaceArchiveClockKey{}, now)
+}
+
+// WorkspaceArchiveNow is the one clock reading of a preview.
+func WorkspaceArchiveNow(ctx context.Context) time.Time {
+	if now, ok := ctx.Value(workspaceArchiveClockKey{}).(time.Time); ok {
+		return now
+	}
+	return time.Now().UTC().Truncate(time.Microsecond)
+}
+
+// ErrWorkspaceNameMismatch refuses an archive whose typed name is not exactly
+// the name of the workspace.
+var ErrWorkspaceNameMismatch = errors.New("the typed name does not match the workspace name")
+
+// WorkspaceArchiveState is the archive state of one workspace after a command.
+// Changed is false when the workspace was already in the requested state, and
+// the command then wrote nothing. ArchivedAt and ArchivedBy are set exactly
+// while the workspace is archived.
+type WorkspaceArchiveState struct {
+	ID         string
+	Archived   bool
+	ArchivedAt time.Time
+	ArchivedBy string
+	Changed    bool
+}
+
+// ArchivedWorkspace is one row of a person's list of archived workspaces.
+// ArchivedByName is the display name of the person who archived it, or empty
+// when that account has none.
+type ArchivedWorkspace struct {
+	ID             string    `json:"id"`
+	Name           string    `json:"name"`
+	ArchivedAt     time.Time `json:"archived_at"`
+	ArchivedBy     string    `json:"archived_by"`
+	ArchivedByName string    `json:"archived_by_name"`
+}
+
+// WorkspaceArchivePreview is what an operator sees before an archive: the
+// tasks that are neither merged nor closed, and the orders whose claim is
+// still live.
+type WorkspaceArchivePreview struct {
+	UnfinishedTasks int `json:"unfinished_tasks"`
+	LiveClaims      int `json:"live_claims"`
+}
+
+// WorkspaceArchiveStore owns the archive state of workspaces. It is separate
+// from WorkspaceControlStore, whose reads keep returning every workspace.
+type WorkspaceArchiveStore interface {
+	// ArchiveWorkspace archives the workspace for the person in ctx, who must
+	// hold a role there that manages the workspace. It commits the state, one
+	// workspace event, and the change notice together. A workspace that is
+	// already archived returns its stored state with Changed false. A missing
+	// workspace or right is ErrNotFound, and a name that differs from the
+	// stored one is ErrWorkspaceNameMismatch.
+	ArchiveWorkspace(ctx context.Context, id, name string) (WorkspaceArchiveState, error)
+	// RestoreWorkspace makes an archived workspace live again for a person who
+	// holds the operator role there. A live workspace returns Changed false.
+	RestoreWorkspace(ctx context.Context, id string) (WorkspaceArchiveState, error)
+	// ListArchivedWorkspaces returns the archived workspaces in which the
+	// person in ctx holds the operator role, in the order of
+	// ListWorkspacesForUser.
+	ListArchivedWorkspaces(ctx context.Context) ([]ArchivedWorkspace, error)
+	// WorkspaceArchived reads the current state of one workspace. An unknown
+	// ID is ErrNotFound, and a caller never treats an error as live.
+	WorkspaceArchived(ctx context.Context, id string) (bool, error)
+	// WorkspaceArchivePreview counts one live workspace at one time. An
+	// archived or missing workspace is ErrNotFound.
+	WorkspaceArchivePreview(ctx context.Context, id string) (WorkspaceArchivePreview, error)
+}
+
+// WorkspaceArchiveActor returns the ID of the person who acts in ctx. An
+// archive command records that person, so the actor and the owner of the
+// verified credential must be the same person.
+func WorkspaceArchiveActor(ctx context.Context) (string, error) {
+	actor, err := RequireActor(ctx)
+	if err != nil {
+		return "", err
+	}
+	credential, ok := CredentialFromContext(ctx)
+	if !ok || credential.Kind != core.CredentialUser {
+		return "", errors.New("authenticated user credential is required")
+	}
+	if actor.Role != core.ActorUser || actor.ID != UserActorID(credential.OwnerUserID) {
+		return "", errors.New("the actor must be the owner of the credential")
+	}
+	return credential.OwnerUserID, nil
+}
+
+// WorkspaceArchiveNotFound is the one refusal for a missing workspace and for
+// a person without the needed right there.
+func WorkspaceArchiveNotFound(id string) error {
+	return fmt.Errorf("%w: workspace %s", ErrNotFound, id)
+}
+
+// WorkspaceArchivedPayload is the payload of workspace.archived.
+func WorkspaceArchivedPayload(id, name, userID string, at time.Time) map[string]any {
+	return map[string]any{"workspace_id": id, "name": name, "archived_by": userID, "archived_at": at}
+}
+
+// WorkspaceRestoredPayload is the payload of workspace.restored.
+func WorkspaceRestoredPayload(id, name, userID string) map[string]any {
+	return map[string]any{"workspace_id": id, "name": name, "restored_by": userID}
+}
+
+// LiveClaimSQL is the condition under which a stored order holds a live claim
+// at the bound time, as ProjectWorkOrderAt decides it: the order is claimed,
+// and neither its execution deadline nor its lease has passed. A deadline
+// equal to the time has passed. now is the placeholder of the bound time.
+func LiveClaimSQL(now string) string {
+	return "state='claimed' AND (execution_deadline IS NULL OR execution_deadline > " + now + ")" +
+		" AND (lease_expires_at IS NULL OR lease_expires_at > " + now + ")"
+}
+
+// archivedLocked reports whether the workspace is archived. A role map entry
+// without a workspace row belongs to no archived workspace. The caller holds
+// m.mu for reading or writing.
+func (m *volatileMemory) archivedLocked(workspaceID string) bool {
+	return m.workspaces[workspaceID].Archived
+}
+
+// archivedOperatorRowsLocked is the only read that lets a role in an archived
+// workspace count, and only the list and the restore call it. It returns the
+// archived workspaces in which the active person holds the operator role, or
+// only the one named by id.
+func (m *volatileMemory) archivedOperatorRowsLocked(userID, id string) []ArchivedWorkspace {
+	if !m.userActive(userID) {
+		return nil
+	}
+	var records []core.Workspace
+	for key, binding := range m.memberships {
+		record := m.workspaces[key.workspace]
+		if key.id != userID || binding.Role != core.WorkspaceRoleOperator || !record.Archived || id != "" && record.ID != id {
+			continue
+		}
+		records = append(records, record.Workspace)
+	}
+	sortWorkspaces(records)
+	var rows []ArchivedWorkspace
+	for _, workspace := range records {
+		record := m.workspaces[workspace.ID]
+		rows = append(rows, ArchivedWorkspace{
+			ID: record.ID, Name: record.Name, ArchivedAt: *record.ArchivedAt, ArchivedBy: record.ArchivedBy,
+			ArchivedByName: m.users[record.ArchivedBy].DisplayName,
+		})
+	}
+	return rows
+}
+
+func (r workspaceRecord) archiveState(changed bool) WorkspaceArchiveState {
+	state := WorkspaceArchiveState{ID: r.ID, Archived: r.Archived, ArchivedBy: r.ArchivedBy, Changed: changed}
+	if r.ArchivedAt != nil {
+		state.ArchivedAt = *r.ArchivedAt
+	}
+	return state
+}
+
+// ArchiveWorkspace implements WorkspaceArchiveStore. One hold of the mutex
+// covers the state read, the role check, the row, the event, the notice, and
+// the rebuild of the derived membership maps.
+func (m *volatileMemory) ArchiveWorkspace(ctx context.Context, id, name string) (WorkspaceArchiveState, error) {
+	if _, err := RequireActor(ctx); err != nil {
+		return WorkspaceArchiveState{}, err
+	}
+	userID, err := WorkspaceArchiveActor(ctx)
+	if err != nil {
+		return WorkspaceArchiveState{}, err
+	}
+	if err := RunIdentityTestHook(ctx, IdentityHookWorkspaceArchiveLocking); err != nil {
+		return WorkspaceArchiveState{}, err
+	}
+	m.lock()
+	defer m.unlock()
+	if err := RunIdentityTestHook(ctx, IdentityHookWorkspaceArchiveLocked); err != nil {
+		return WorkspaceArchiveState{}, err
+	}
+	record, ok := m.workspaces[id]
+	binding, bound := m.memberships[memoryScopedKey{workspace: id, id: userID}]
+	if !ok || !bound || !m.userActive(userID) || !core.RoleAllows(binding.Role, core.CapabilityManageWorkspace) {
+		return WorkspaceArchiveState{}, WorkspaceArchiveNotFound(id)
+	}
+	if record.Archived {
+		return record.archiveState(false), nil
+	}
+	if record.Name != name {
+		return WorkspaceArchiveState{}, ErrWorkspaceNameMismatch
+	}
+	at := time.Now().UTC().Truncate(time.Microsecond)
+	record.Archived, record.ArchivedAt, record.ArchivedBy = true, &at, userID
+	if err := RunIdentityTestHook(ctx, IdentityHookWorkspaceArchiveBeforeCommit); err != nil {
+		return WorkspaceArchiveState{}, err
+	}
+	m.workspaces[id] = record
+	m.workspaceEventLocked(ctx, id, core.Event{Kind: WorkspaceArchivedEvent, At: at, Payload: core.JSONPayload(WorkspaceArchivedPayload(id, record.Name, userID, at))})
+	return record.archiveState(true), nil
+}
+
+// RestoreWorkspace implements WorkspaceArchiveStore.
+func (m *volatileMemory) RestoreWorkspace(ctx context.Context, id string) (WorkspaceArchiveState, error) {
+	if _, err := RequireActor(ctx); err != nil {
+		return WorkspaceArchiveState{}, err
+	}
+	userID, err := WorkspaceArchiveActor(ctx)
+	if err != nil {
+		return WorkspaceArchiveState{}, err
+	}
+	if err := RunIdentityTestHook(ctx, IdentityHookWorkspaceArchiveLocking); err != nil {
+		return WorkspaceArchiveState{}, err
+	}
+	m.lock()
+	defer m.unlock()
+	if err := RunIdentityTestHook(ctx, IdentityHookWorkspaceArchiveLocked); err != nil {
+		return WorkspaceArchiveState{}, err
+	}
+	record, ok := m.workspaces[id]
+	if !ok {
+		return WorkspaceArchiveState{}, WorkspaceArchiveNotFound(id)
+	}
+	if !record.Archived {
+		binding, bound := m.memberships[memoryScopedKey{workspace: id, id: userID}]
+		if !bound || !m.userActive(userID) || binding.Role != core.WorkspaceRoleOperator {
+			return WorkspaceArchiveState{}, WorkspaceArchiveNotFound(id)
+		}
+		return record.archiveState(false), nil
+	}
+	if len(m.archivedOperatorRowsLocked(userID, id)) == 0 {
+		return WorkspaceArchiveState{}, WorkspaceArchiveNotFound(id)
+	}
+	record.Archived, record.ArchivedAt, record.ArchivedBy = false, nil, ""
+	if err := RunIdentityTestHook(ctx, IdentityHookWorkspaceArchiveBeforeCommit); err != nil {
+		return WorkspaceArchiveState{}, err
+	}
+	m.workspaces[id] = record
+	m.workspaceEventLocked(ctx, id, core.Event{Kind: WorkspaceRestoredEvent, Payload: core.JSONPayload(WorkspaceRestoredPayload(id, record.Name, userID))})
+	return record.archiveState(true), nil
+}
+
+// ListArchivedWorkspaces implements WorkspaceArchiveStore.
+func (m *volatileMemory) ListArchivedWorkspaces(ctx context.Context) ([]ArchivedWorkspace, error) {
+	userID, err := WorkspaceArchiveActor(ctx)
+	if err != nil {
+		return nil, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.archivedOperatorRowsLocked(userID, ""), nil
+}
+
+// WorkspaceArchived implements WorkspaceArchiveStore.
+func (m *volatileMemory) WorkspaceArchived(_ context.Context, id string) (bool, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	record, ok := m.workspaces[id]
+	if !ok {
+		return false, WorkspaceArchiveNotFound(id)
+	}
+	return record.Archived, nil
+}
+
+// WorkspaceArchivePreview implements WorkspaceArchiveStore. Both counts come
+// from one hold of the mutex and one clock reading.
+func (m *volatileMemory) WorkspaceArchivePreview(ctx context.Context, id string) (WorkspaceArchivePreview, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if record, ok := m.workspaces[id]; !ok || record.Archived {
+		return WorkspaceArchivePreview{}, WorkspaceArchiveNotFound(id)
+	}
+	now := WorkspaceArchiveNow(ctx)
+	var preview WorkspaceArchivePreview
+	for _, task := range m.tasks {
+		if task.Workspace == id && !core.TaskTerminal(task.State) {
+			preview.UnfinishedTasks++
+		}
+	}
+	for _, order := range m.workOrders {
+		if m.tasks[order.TaskID].Workspace == id && ProjectWorkOrderAt(order, now).State == core.WorkOrderClaimed {
+			preview.LiveClaims++
+		}
+	}
+	return preview, nil
+}

@@ -33,6 +33,7 @@ type Backend interface {
 	PersonalAccessTokenStore
 	AgentActorOwnerStore
 	WorkspaceControlStore
+	WorkspaceArchiveStore
 	StagePreferenceStore
 	NotificationStore
 	ForumSubscriptionStore

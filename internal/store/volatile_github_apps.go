@@ -222,7 +222,7 @@ func (m *volatileMemory) GetWorkspaceGitHubWebhookSecretForUse(ctx context.Conte
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	r, ok := m.workspaceGitHubApps[id]
-	if !ok || r.webhook == nil {
+	if !ok || r.webhook == nil || m.archivedLocked(id) {
 		return "", time.Time{}, ErrNotFound
 	}
 	secret, err := m.openGitHubAppKey(*r.webhook)

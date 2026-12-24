@@ -2,11 +2,14 @@ package store
 
 import (
 	"context"
+	"maps"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/nextaction"
 )
 
 func TestMemoryGitHubLifecycleOnlyEmitsActivityForOutcomesAndRealRetries(t *testing.T) {
@@ -277,5 +280,60 @@ func TestLatestForgeFailureStoppedSummary(t *testing.T) {
 	rest := append(slices.Clone(replaced), timed)
 	if got := LatestForgeFailure(rest); got == nil || got.VerificationDelivery != nil || got.Surface != "GitHub issue publication" {
 		t.Fatalf("with no stop left: %+v", got)
+	}
+
+	// A marked stop names the workspace and the repository of its own event. The
+	// text comes from those names alone. SingleStore cuts the event to the
+	// listed keys before this fold reads it, and the cut changes no text.
+	var keys []string
+	for _, projection := range MarkerPayloadProjections {
+		if slices.Contains(projection.Kinds, VerificationDeliveryFailedEvent) {
+			keys = projection.Keys
+		}
+	}
+	const (
+		plain = "Workspace GitHub App access is unavailable."
+		named = "workspace demo GitHub App is missing, revoked, suspended, or lacks access to repository acme/rocket; connect the GitHub App in workspace settings"
+	)
+	for name, tc := range map[string]struct {
+		change map[string]any
+		want   string
+	}{
+		"marked":                       {map[string]any{"app_permission": true, "workspace_id": "demo", "repository": "acme/rocket"}, named},
+		"marked with a supplied text":  {map[string]any{"app_permission": true, "workspace_id": "demo", "repository": "acme/rocket", "error_message": "supplied", "error": "supplied", "last_error": "supplied"}, named},
+		"without the mark":             {map[string]any{"workspace_id": "demo", "repository": "acme/rocket"}, plain},
+		"an event before the mark":     {map[string]any{"repository": "acme/rocket"}, plain},
+		"marked without a workspace":   {map[string]any{"app_permission": true, "repository": "acme/rocket"}, plain},
+		"marked without a repository":  {map[string]any{"app_permission": true, "workspace_id": "demo"}, plain},
+		"another class with the mark":  {map[string]any{"error_class": "forge", "app_permission": true, "workspace_id": "demo", "repository": "acme/rocket"}, "GitHub publication could not be verified."},
+		"an unknown class with a mark": {map[string]any{"error_class": "other", "app_permission": true, "workspace_id": "demo", "repository": "acme/rocket"}, ""},
+	} {
+		payload := map[string]any{"delivery_id": "delivery", "pr_key": "pr-1", "generation": 1, "error_class": "auth", "automatic_rounds": 1}
+		maps.Copy(payload, tc.change)
+		cut := maps.Clone(payload)
+		maps.DeleteFunc(cut, func(key string, _ any) bool { return !slices.Contains(keys, key) })
+		if _, kept := cut["delivery_id"]; kept || len(cut) >= len(payload) {
+			t.Fatalf("%s: the cut kept %v", name, cut)
+		}
+		full := at(VerificationDeliveryFailedEvent, payload)
+		short := full
+		short.Payload = core.JSONPayload(cut)
+		for label, event := range map[string]core.Event{"full event": full, "cut event": short} {
+			got := LatestForgeFailure([]core.Event{event})
+			if got == nil || got.VerificationDelivery == nil || got.Detail != tc.want || got.Category != payload["error_class"] {
+				t.Fatalf("%s, %s: %+v, want %q", name, label, got, tc.want)
+			}
+			// The stopped task states the same text, and the its own retry
+			// stays the choice that answers it.
+			markers := markersFromHistory(ActivityMarker{ForgeFailure: got}, "", nil)
+			if markers.StoppedVerificationDelivery == nil || markers.StoppedVerificationDelivery.ErrorMessage != tc.want || markers.StoppedVerificationDelivery.ErrorClass != payload["error_class"] {
+				t.Fatalf("%s, %s: marker %+v", name, label, markers.StoppedVerificationDelivery)
+			}
+			action := nextaction.Project(nextaction.Input{Task: core.Task{ID: "task", State: core.TaskRunning}, Markers: markers, Now: base.Add(time.Hour)})
+			retry := func(c nextaction.Choice) bool { return c.ID == "retry_delivery" }
+			if action.Details.VerificationDelivery == nil || action.Details.VerificationDelivery.ErrorMessage != tc.want || !strings.Contains(action.Summary, tc.want) || !slices.ContainsFunc(action.Choices, retry) {
+				t.Fatalf("%s, %s: next action %+v", name, label, action)
+			}
+		}
 	}
 }

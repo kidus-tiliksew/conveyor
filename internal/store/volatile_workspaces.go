@@ -20,6 +20,11 @@ import (
 type workspaceRecord struct {
 	core.Workspace
 	ConfigYAML string `json:"config_yaml"`
+	// ArchivedAt and ArchivedBy are set exactly while Archived is true. They
+	// stay out of core.Workspace, whose JSON the workspace routes serve.
+	Archived   bool       `json:"archived"`
+	ArchivedAt *time.Time `json:"archived_at,omitempty"`
+	ArchivedBy string     `json:"archived_by,omitempty"`
 }
 
 // ListWorkspaces implements WorkspaceControlStore.

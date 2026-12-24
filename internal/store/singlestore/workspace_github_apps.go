@@ -32,7 +32,7 @@ var githubInstallationEventsColumns = []nullableColumn{
 
 // webhookDeliveryConnectionMigrationVersion adds the App connection that each
 // webhook delivery was verified under.
-const webhookDeliveryConnectionMigrationVersion = 76
+const webhookDeliveryConnectionMigrationVersion = 77
 
 var webhookDeliveryConnectionColumn = nullableColumn{"github_webhook_deliveries", "verified_connected_at", "DATETIME(6) NULL"}
 

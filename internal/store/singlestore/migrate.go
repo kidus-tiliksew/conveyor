@@ -372,6 +372,11 @@ func (s *Store) migrateFiles(ctx context.Context, files []migration) error {
 				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)
 			}
 		}
+		if file.version == workspaceArchiveMigrationVersion {
+			if err := s.addNullableColumns(ctx, workspaceArchiveColumns...); err != nil {
+				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)
+			}
+		}
 		if file.version == webhookDeliveryConnectionMigrationVersion {
 			if err := s.migrateWebhookDeliveryConnection(ctx); err != nil {
 				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)

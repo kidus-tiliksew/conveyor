@@ -608,11 +608,8 @@ func resolveConveyordGitHubAppKey(getenv func(string) string, logf func(string, 
 // DEC-59: production monitor polling resolves the same workspace app identity
 // as dispatch and work-order reads, before constructing GitHubSource.
 func workspaceMonitorGitHubRunner(ctx context.Context, st githubtrigger.AppStore, workspace, repo string, client *githubtrigger.AppClient) (func(context.Context, ...string) ([]byte, error), error) {
-	token, err := client.WorkspaceToken(ctx, st, workspace)
+	token, err := client.RepositoryToken(ctx, st, workspace, repo)
 	if err != nil {
-		return nil, err
-	}
-	if err = client.RequireRepository(ctx, workspace, token, repo); err != nil {
 		return nil, err
 	}
 	return githubtrigger.RESTRunner(token, githubtrigger.AppIdentity(workspace)), nil

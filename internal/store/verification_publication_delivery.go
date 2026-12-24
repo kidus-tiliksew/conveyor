@@ -266,11 +266,11 @@ func AdvanceVerificationDelivery(old core.VerificationDelivery, command string, 
 	if len(next.ObservedHead) > 160 || len(next.ObservedDigest) > 64 {
 		return old, ErrVerificationInvalid
 	}
-	message, known := verificationDeliveryErrorMessage(next.ErrorClass)
-	if !known {
+	if _, known := verificationDeliveryErrorMessage(next.ErrorClass); !known {
 		return old, ErrVerificationInvalid
 	}
-	next.ErrorMessage = message
+	next.AppPermission = next.AppPermission && next.ErrorClass == "auth"
+	next.ErrorMessage = verificationDeliveryFailureMessage(next.ErrorClass, next.AppPermission, old.WorkspaceID, old.Repository)
 	next.State = state
 	next.UpdatedAt = now
 	return next, nil
@@ -292,6 +292,18 @@ func verificationDeliveryErrorMessage(class string) (string, bool) {
 		return "GitHub publication could not be verified.", true
 	}
 	return "", false
+}
+
+// verificationDeliveryFailureMessage is the text of a stored failure. A marked
+// auth failure names the delivery's own workspace and repository, so it is
+// rebuilt from the record and never taken from an error. A mark without both
+// names, and every other failure, keeps the fixed text of its class.
+func verificationDeliveryFailureMessage(class string, appPermission bool, workspace, repository string) string {
+	if class == "auth" && appPermission && workspace != "" && repository != "" {
+		return (&core.AppRepositoryAccessError{Workspace: workspace, Repository: repository}).Error()
+	}
+	message, _ := verificationDeliveryErrorMessage(class)
+	return message
 }
 
 func JoinVerificationDelivery(item *VerificationReadItem, d core.VerificationDelivery) error {

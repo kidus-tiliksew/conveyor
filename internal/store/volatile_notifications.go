@@ -150,7 +150,8 @@ func (m *volatileMemory) MarkNotificationDigestEntriesDelivered(_ context.Contex
 }
 
 // ListNotificationRecipients implements NotificationStore: the workspace's
-// bound members whose accounts are active, ordered by user ID.
+// bound members whose accounts are active, ordered by user ID. An archived
+// workspace has no recipients, because it sends no mail.
 func (m *volatileMemory) ListNotificationRecipients(_ context.Context, workspaceID string) ([]NotificationRecipient, error) {
 	if strings.TrimSpace(workspaceID) == "" {
 		return nil, ErrWorkspaceRequired
@@ -159,7 +160,7 @@ func (m *volatileMemory) ListNotificationRecipients(_ context.Context, workspace
 	defer m.mu.RUnlock()
 	var recipients []NotificationRecipient
 	for key, binding := range m.memberships {
-		if key.workspace != workspaceID {
+		if key.workspace != workspaceID || m.archivedLocked(workspaceID) {
 			continue
 		}
 		user, ok := m.users[key.id]

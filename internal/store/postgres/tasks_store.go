@@ -842,7 +842,7 @@ func (s *Store) SetTaskAssigneeCommand(ctx context.Context, lease taskops.TaskLe
 		case target != nil:
 			var active bool
 			var role core.WorkspaceRole
-			err := tx.QueryRow(ctx, `SELECT u.status='active',b.role FROM workspace_role_bindings b JOIN users u ON u.id=b.user_id
+			err := tx.QueryRow(ctx, `SELECT u.status='active',b.role FROM workspace_role_bindings b JOIN users u ON u.id=b.user_id`+liveWorkspaceJoin+`
 				WHERE b.workspace_id=$1 AND b.user_id=$2`, workspace(ctx), target.UserID).Scan(&active, &role)
 			if errors.Is(err, pgx.ErrNoRows) || (err == nil && !active) {
 				return fmt.Errorf("assignee %s is not an active member of workspace %s: %w", target.UserID, workspace(ctx), store.ErrAssigneeNotMember)

@@ -5,7 +5,7 @@ package store
 // version, System Design version, or decision proposed, confirmed, or
 // dismissed, a workspace role granted, changed, or revoked, including an
 // invitation redeemed at sign-up, a crate created, renamed, closed, or
-// reopened, each reply link created or revoked, each feedback report
+// reopened, a workspace archived or restored, each reply link created or revoked, each feedback report
 // change, and each Forum audit event. Each raises one `workspace` notice for its
 // workspace when it commits, so a response memo that holds the pending
 // proposals or the caller's capabilities is dropped at once (DEC-140(3);
@@ -35,6 +35,10 @@ var workspaceNoticeEventKinds = map[string]bool{
 	// webhook secret keeps the connection and raises nothing.
 	"workspace.github_app_connected": true,
 	"workspace.github_app_replaced":  true,
+	// An archive or a restore changes what every member and agent can read, so
+	// an open page and a waiting stream learn of it at once.
+	WorkspaceArchivedEvent: true,
+	WorkspaceRestoredEvent: true,
 	// A crate's name and state reach task rows and inbox items.
 	CrateCreatedEvent:  true,
 	CrateUpdatedEvent:  true,

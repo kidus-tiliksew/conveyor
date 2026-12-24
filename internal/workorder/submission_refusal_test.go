@@ -20,6 +20,7 @@ import (
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/dispatch"
 	"github.com/kidus-tiliksew/conveyor/internal/docsconfig"
 	"github.com/kidus-tiliksew/conveyor/internal/pipeline"
 	"github.com/kidus-tiliksew/conveyor/internal/riskpolicy"
@@ -570,8 +571,18 @@ func TestSubmissionLimit(t *testing.T) {
 						t.Errorf("the repository read used tokens %q", f.tokens)
 					}
 					want := core.RefusalBody{Error: row.code, Message: row.message, Unchanged: row.unchanged, NextStep: &core.RefusalStep{Actor: row.actor, Text: row.step}}
-					if kind.limited {
+					switch {
+					case kind.limited:
 						want = limitBody(t, row.unchanged, row.again, kind.after)
+					case row.access != nil && kind.category == githubtrigger.ForgePermission:
+						// The App gave no access, so no step about the pull request
+						// or the commits can help.
+						workspace := "demo"
+						if isFix {
+							workspace = "test"
+						}
+						want.Message = "workspace " + workspace + " GitHub App is missing, revoked, suspended, or lacks access to repository acme/app; connect the GitHub App in workspace settings."
+						want.NextStep = &core.RefusalStep{Actor: person, Text: "Connect the GitHub App in workspace settings."}
 					}
 					checkLimitRefusal(t, err, want)
 					if at, limited := githubtrigger.RateLimitRetryAt(err); limited != kind.limited || !at.Equal(kind.at) || githubtrigger.ErrorCategory(err) != kind.category {
@@ -751,5 +762,143 @@ func TestSubmissionLimit(t *testing.T) {
 			}
 			checkLimitRefusal(t, err, limitBody(t, change, submit, "2026-12-23T07:07:36Z"))
 		})
+	}
+}
+
+// TestSubmissionAppAccess takes the App's access away from each GitHub read of
+// a submission, a preview and a conflict fix. The refusal that the caller reads
+// names the workspace, the repository and the settings fix, keeps its code and
+// leaves the claim. The same act then succeeds over the same requests once the
+// App has access.
+func TestSubmissionAppAccess(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	privateKey := string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}))
+	const (
+		change  = "Conveyor did not hand this change to review."
+		applied = "Conveyor applied no design dispositions."
+	)
+	noPR := func(s *Service) { s.SubmissionPR = nil }
+	noPaths := func(s *Service) { s.SubmissionChangedPaths = nil }
+	noDiff := func(s *Service) { s.ReviewDiffBetween = nil }
+	noBody := func(s *Service) { s.ReconcileSubmissionPR = nil }
+	for _, row := range []struct {
+		name      string
+		access    func(*Service)
+		before    []string
+		code      string
+		unchanged string
+		added     []string
+	}{
+		{"submission", noPR, nil, "forge_context", change, nil},
+		{"submission paths", noPaths, []string{"pr"}, "governance_paths", change, nil},
+		{"submission diff", noDiff, []string{"pr", "paths"}, "submission_diff", change, nil},
+		// Conveyor has rated the head and attached the design by then.
+		{"submission body", noBody, []string{"pr", "paths", "diff", "policy", "risk"}, "forge_context", change, []string{"risk.rated", "task.context_design_added"}},
+		{"preview", noPR, nil, "forge_context", applied, nil},
+		{"preview paths", noPaths, []string{"pr"}, "governance_paths", change, nil},
+		// The declaration of a conflict fix is read only after its pull request.
+		{"fix", noPR, nil, "refresh_forge", change, nil},
+		{"fix paths", noPaths, []string{"pr", "policy"}, "docs_paths", change, nil},
+	} {
+		for _, denial := range []string{"no App", "uncovered repository"} {
+			t.Run(row.name+"/"+denial, func(t *testing.T) {
+				isPreview, isFix := strings.HasPrefix(row.name, "preview"), strings.HasPrefix(row.name, "fix")
+				f := newLimitFixture(t, isFix, privateKey)
+				workspace, connected := "demo", f.service.WorkspaceGitHubApps
+				if isFix {
+					workspace = "test"
+				}
+				row.access(f.service)
+				covered := "acme/app"
+				client := &githubtrigger.AppClient{Runner: func(_, _ string) githubtrigger.AppRunner {
+					return func(_ context.Context, args ...string) ([]byte, error) {
+						if strings.HasSuffix(args[1], "/access_tokens") {
+							_ = f.call("token")
+							return json.Marshal(map[string]any{"token": limitToken, "expires_at": time.Now().Add(30 * time.Minute)})
+						}
+						_ = f.call("repositories")
+						return json.Marshal([]map[string]any{{"repositories": []map[string]string{{"full_name": covered}}}})
+					}
+				}}
+				apps := func(st store.WorkspaceGitHubAppStore) {
+					f.service.GitHubApps, f.service.WorkspaceGitHubApps = client, st
+					if f.service.Dispatcher == nil {
+						f.service.Dispatcher = dispatch.New(f.st, &config.Config{}, nil)
+					}
+					f.service.Dispatcher.GitHubApps, f.service.Dispatcher.WorkspaceGitHubApps = client, st
+				}
+				// GitHub itself answers the reads whose seam this row removed.
+				original := http.DefaultTransport
+				t.Cleanup(func() { http.DefaultTransport = original })
+				http.DefaultTransport = appTestTransport(func(r *http.Request) (*http.Response, error) {
+					name, body := "", ""
+					switch path := r.URL.Path; {
+					case r.Header.Get("Authorization") != "Bearer "+limitToken:
+						t.Errorf("%s lacks the App's token", path)
+					case path == "/repos/acme/app/pulls":
+						name, body = "GET pr", fmt.Sprintf(`[{"number":54,"html_url":"https://github.com/acme/app/pull/54","head":{"sha":%q,"ref":%q},"base":{"sha":%q,"ref":"main"}}]`, f.head, strings.TrimPrefix(r.URL.Query().Get("head"), "acme:"), strings.Repeat("b", 40))
+					case strings.HasPrefix(path, "/repos/acme/app/compare/") && strings.Contains(r.Header.Get("Accept"), "diff"):
+						name, body = "GET diff", "diff"
+					case strings.HasPrefix(path, "/repos/acme/app/compare/"):
+						name, body = "GET paths", `{"files":[{"filename":"README.md"}]}`
+						if !isFix {
+							body = `{"files":[{"filename":"internal/server.go"}]}`
+						}
+					case path == "/repos/acme/app/pulls/54" && r.Method == http.MethodPatch:
+						name, body = "PATCH body", "{}"
+					default:
+						t.Errorf("unexpected GitHub request %s %s", r.Method, path)
+					}
+					_ = f.call(name)
+					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+				})
+				wantCalls := slices.Clone(row.before)
+				if denial == "no App" {
+					apps(documentationAppStore{})
+				} else {
+					apps(connected)
+					covered = "acme/other"
+					wantCalls = append(wantCalls, "token", "repositories")
+				}
+				before := f.state(t)
+				result, err := f.act(isPreview)
+				if result != nil || err == nil {
+					t.Fatalf("result=%v err=%v", result, err)
+				}
+				if !slices.Equal(f.calls, wantCalls) {
+					t.Fatalf("GitHub calls %q, want %q", f.calls, wantCalls)
+				}
+				checkLimitRefusal(t, err, core.RefusalBody{Error: row.code, Unchanged: row.unchanged,
+					Message:  "workspace " + workspace + " GitHub App is missing, revoked, suspended, or lacks access to repository acme/app; connect the GitHub App in workspace settings.",
+					NextStep: &core.RefusalStep{Actor: core.RefusalOperator, Text: "Connect the GitHub App in workspace settings."}})
+				if githubtrigger.ErrorCategory(err) != githubtrigger.ForgePermission {
+					t.Fatalf("category %q", githubtrigger.ErrorCategory(err))
+				}
+				after := f.state(t)
+				if !after.running(f.order) || !reflect.DeepEqual(after.order, before.order) || !reflect.DeepEqual(after.jobs, before.jobs) || !reflect.DeepEqual(after.task, before.task) {
+					t.Fatalf("the refusal changed the claim:\nbefore %+v\n after %+v", before, after)
+				}
+				if added := after.added(t, before); !slices.Equal(added, append([]string{}, row.added...)) {
+					t.Fatalf("the refusal added events %q, want %q", added, row.added)
+				}
+
+				covered = "acme/app"
+				apps(connected)
+				f.calls = nil
+				if result, err = f.act(isPreview); err != nil {
+					t.Fatal(err)
+				}
+				if last := slices.IndexFunc(f.calls, func(call string) bool { return strings.Contains(call, " ") }); last < 1 || f.calls[last-1] != "repositories" {
+					t.Fatalf("with access: GitHub calls %q, want the removed read after the coverage read", f.calls)
+				}
+				done := f.state(t)
+				if added := done.added(t, after); isPreview != (len(added) == 0) || !isPreview && (done.order.State != core.WorkOrderSubmitted || !slices.Contains(added, "work_order.updated")) || len(result) == 0 {
+					t.Fatalf("with access: result=%v state=%s added %q", result, done.order.State, added)
+				}
+			})
+		}
 	}
 }

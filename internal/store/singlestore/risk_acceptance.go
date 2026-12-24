@@ -34,7 +34,7 @@ func riskAcceptanceHoldTx(ctx context.Context, tx *sql.Tx, task core.Task, ratin
 		},
 		OperateGates: func(userID string) (bool, error) {
 			var role core.WorkspaceRole
-			err := backendRow(ctx, tx, `SELECT role FROM workspace_role_bindings WHERE workspace_id=? AND user_id=?`, ws, userID).Scan(&role)
+			err := backendRow(ctx, tx, `SELECT b.role FROM workspace_role_bindings b`+liveWorkspaceJoin+`WHERE b.workspace_id=? AND b.user_id=?`, ws, userID).Scan(&role)
 			if errors.Is(err, sql.ErrNoRows) {
 				return false, nil
 			}

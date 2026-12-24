@@ -13,13 +13,15 @@ last_delivery_at, last_delivery_id, revoked_at, created_at, updated_at`
 // CompanionConnectionOwnerSelect reads each connection with its owner's live
 // account status and workspace role in the same statement, so the active
 // check and the owner check see one snapshot. status and role are NULL for
-// a missing account or binding.
+// a missing account or binding, and role is NULL in an archived workspace,
+// where a role grants nothing.
 const CompanionConnectionOwnerSelect = `SELECT c.workspace_id, c.id, c.name, c.owner_user_id, c.token_salt, c.token_hash, c.webhook_secret_ciphertext,
 c.webhook_url, c.capabilities, c.allowed_stages, c.subscribed_event_types, c.last_delivery_http_status, c.last_delivery_error_class,
-c.last_delivery_at, c.last_delivery_id, c.revoked_at, c.created_at, c.updated_at, u.status, b.role
+c.last_delivery_at, c.last_delivery_id, c.revoked_at, c.created_at, c.updated_at, u.status, CASE WHEN NOT w.archived THEN b.role END
 FROM companion_connections c
 LEFT JOIN users u ON u.id=c.owner_user_id
-LEFT JOIN workspace_role_bindings b ON b.user_id=c.owner_user_id AND b.workspace_id=c.workspace_id`
+LEFT JOIN workspace_role_bindings b ON b.user_id=c.owner_user_id AND b.workspace_id=c.workspace_id
+LEFT JOIN workspaces w ON w.id=c.workspace_id`
 
 // CompanionConnectionNameKey is the unique constraint of a workspace's
 // connection names.
@@ -44,9 +46,10 @@ const (
 	ReadCompanionEventSeq = `SELECT event_seq FROM companion_workspace_state WHERE workspace_id=$1`
 
 	// CompanionOwnerState reads an account's status and its role in the
-	// workspace; role is NULL without a binding.
-	CompanionOwnerState = `SELECT u.status, b.role FROM users u
+	// workspace; role is NULL without a binding and in an archived workspace.
+	CompanionOwnerState = `SELECT u.status, CASE WHEN NOT w.archived THEN b.role END FROM users u
 LEFT JOIN workspace_role_bindings b ON b.user_id=u.id AND b.workspace_id=$1
+LEFT JOIN workspaces w ON w.id=b.workspace_id
 WHERE u.id=$2`
 
 	CompanionNameTaken = `SELECT EXISTS (SELECT 1 FROM companion_connections WHERE workspace_id=$1 AND name=$2)`
