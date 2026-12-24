@@ -1185,15 +1185,22 @@ func insertEventWithID(ctx context.Context, q *db.Queries, event core.Event) (in
 			return 0, err
 		}
 	}
+	// A history correction is no activity, so its append leaves the task row
+	// untouched.
+	if event.Kind == store.TaskHistoryCorrected {
+		return inserted.ID, nil
+	}
 	if err = refreshTaskActivityColumns(ctx, q.DB(), event.TaskID); err != nil {
 		return 0, err
 	}
 	return inserted.ID, nil
 }
 
+// The two event columns skip history corrections, so a refresh that an ordinary
+// write causes later does not turn an old correction into activity.
 const refreshTaskActivityColumnsSQL = `UPDATE tasks t SET
-	last_event_at=COALESCE((SELECT e.at FROM events e WHERE e.task_id=t.id ORDER BY e.at DESC,e.id DESC LIMIT 1), t.created_at),
-	last_event_id=COALESCE((SELECT e.id FROM events e WHERE e.task_id=t.id ORDER BY e.at DESC,e.id DESC LIMIT 1), 0),
+	last_event_at=COALESCE((SELECT e.at FROM events e WHERE e.task_id=t.id AND e.kind<>'` + store.TaskHistoryCorrected + `' ORDER BY e.at DESC,e.id DESC LIMIT 1), t.created_at),
+	last_event_id=COALESCE((SELECT e.id FROM events e WHERE e.task_id=t.id AND e.kind<>'` + store.TaskHistoryCorrected + `' ORDER BY e.at DESC,e.id DESC LIMIT 1), 0),
 	latest_job_stage=COALESCE((SELECT j.stage FROM jobs j WHERE j.task_id=t.id ORDER BY j.started_at DESC,j.id DESC LIMIT 1), ''),
 	latest_claim_stage=COALESCE((SELECT w.stage FROM work_orders w WHERE w.workspace_id=t.workspace_id AND w.task_id=t.id AND w.state='claimed' ORDER BY w.execution_started_at DESC NULLS LAST,w.created_at DESC,w.id DESC LIMIT 1), '')
 WHERE t.workspace_id=$1 AND t.id=$2`

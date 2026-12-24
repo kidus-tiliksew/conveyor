@@ -53,6 +53,10 @@ type Backend interface {
 	VerifyCredential(context.Context, string) (core.AuthenticatedCredential, error)
 	ReconcileQueuedTasks(context.Context) (int, error)
 	ReconcileBlueprintClosures(context.Context) (int, error)
+	// RecordLifecycleHistoryCorrections audits the bound workspace's lifecycle
+	// history and appends one task.history_corrected event for each violation
+	// that has none. It returns how many it appended, and appends all or none.
+	RecordLifecycleHistoryCorrections(context.Context) (int, error)
 	Log() eventlog.Store
 	// Changes is the hub on which the backend publishes committed change
 	// notices (component-persistence, Change notices; DEC-99(1)).

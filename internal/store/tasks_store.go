@@ -1465,10 +1465,10 @@ func (m *memory) taskHasChildrenLocked(task core.Task) bool {
 }
 
 // taskLastActivityLocked is the instant the surfaces label "Updated": the time
-// of the task's newest event by (at, id), or its creation time until one
-// arrives. It is the same instant ListActivityMarkers reports as LastEventAt.
+// of the task's newest event by (at, id) that is not a history correction, or
+// its creation time until one arrives. It is the same instant ListActivityMarkers reports as LastEventAt.
 func (m *memory) taskLastActivityLocked(task core.Task) time.Time {
-	if latest, ok := LatestTaskEvent(m.events[task.ID], ""); ok {
+	if latest, ok := latestTaskActivity(m.events[task.ID]); ok {
 		return latest.At
 	}
 	return task.CreatedAt

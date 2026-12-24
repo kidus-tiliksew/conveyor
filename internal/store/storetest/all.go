@@ -106,6 +106,11 @@ type Fixture struct {
 	// time. No command writes stale any more (component-work-orders
 	// invariant 5).
 	SeedStoredStaleWorkOrder func(t *testing.T, ctx context.Context, orderID string, exhausted bool, scheduledAt time.Time)
+	// SeedLifecycleCorrectionEdge appends one task or work-order event whose
+	// edge no lifecycle command would record, and returns it as stored. Every
+	// public writer checks its edge, so each test binary seeds it directly. The
+	// LifecycleCorrections cases require it and never skip.
+	SeedLifecycleCorrectionEdge func(t *testing.T, ctx context.Context, event core.Event) core.Event
 	// ClaimIdentities returns every row that the claim-identity ledger holds
 	// for one task of the bound workspace, in no stated order. No public read
 	// exposes the ledger, because it holds client-token hashes, so each test
@@ -436,6 +441,7 @@ func RunAll(t *testing.T, factory Factory) {
 	run("PlanRiskOrders", func(t *testing.T) {
 		RunPlanRiskOrderConformance(t, factory.fresh(t, nil))
 	})
+	run("LifecycleCorrections", func(t *testing.T) { runLifecycleCorrections(t, factory) })
 	run("LifecycleRules", func(t *testing.T) { RunLifecycleRules(t, factory.fresh(t, nil)) })
 	run("TaskApprovals", func(t *testing.T) {
 		RunTaskApprovalConformance(t, factory.fresh(t, nil))

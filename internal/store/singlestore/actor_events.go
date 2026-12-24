@@ -45,6 +45,11 @@ func insertEventWithID(ctx context.Context, tx *sql.Tx, e core.Event) (int64, er
 	if err != nil {
 		return 0, err
 	}
+	// A history correction is no activity, so it leaves the task's stored event
+	// columns as they are.
+	if e.Kind == store.TaskHistoryCorrected {
+		return id, nil
+	}
 	if err = noteTaskEventActivity(ctx, tx, e.TaskID, e.At, id); err != nil {
 		return 0, err
 	}

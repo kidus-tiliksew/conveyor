@@ -111,6 +111,9 @@ func TestMemoryConformance(t *testing.T) {
 				store.SeedStoredTaskHoldForTest(t, st, taskID)
 			}, SeedLegacySpecGate: func(t *testing.T, _ context.Context, taskID string, version int) {
 				store.SeedLegacySpecGateForTest(t, st, taskID, version)
+			}, SeedLifecycleCorrectionEdge: func(t *testing.T, ctx context.Context, event core.Event) core.Event {
+				event.ID = 1
+				return store.SeedEventsForTest(t, st, ctx, 0, []core.Event{event})[0]
 			}, SeedStoredStaleWorkOrder: func(t *testing.T, _ context.Context, orderID string, exhausted bool, scheduledAt time.Time) {
 				store.SeedStoredStaleWorkOrderForTest(t, st, orderID, exhausted, scheduledAt)
 			}, ClaimIdentities: func(ctx context.Context, taskID string) ([]store.ClaimIdentity, error) {
