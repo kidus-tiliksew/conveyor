@@ -1407,8 +1407,13 @@ func (s *Store) ApproveSpecVersionAndMaterialize(ctx context.Context, taskID str
 	titleSecrets := store.ReadTaskTitleSecrets(ctx, s)
 	err := s.taskTx(ctx, taskID, func(tx *sql.Tx) error {
 		var err error
-		children, _, err = s.approveAndMaterializeTx(ctx, tx, taskID, version, titleSecrets)
-		return err
+		if children, _, err = s.approveAndMaterializeTx(ctx, tx, taskID, version, titleSecrets); err != nil {
+			return err
+		}
+		// Only this explicit approval records a missing person's approval.
+		// Recovery can run in a request that a person started for another
+		// reason, so it never writes one.
+		return recordPersonPlanApprovalTx(ctx, tx, taskID, version)
 	})
 	if err != nil {
 		return nil, err
@@ -1577,7 +1582,7 @@ func (s *Store) approveAndMaterializeTx(ctx context.Context, tx *sql.Tx, taskID 
 		if err = approveSpecTx(ctx, tx, taskID, version); err != nil {
 			return nil, nil, err
 		}
-		if err = taskEvent(ctx, tx, core.Event{TaskID: taskID, Kind: "spec.version_approved", Payload: core.JSONPayload(map[string]int{"version": version})}); err != nil {
+		if err = appendPlanApprovalTx(ctx, tx, taskID, version); err != nil {
 			return nil, nil, err
 		}
 	}

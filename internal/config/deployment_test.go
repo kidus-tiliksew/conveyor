@@ -952,3 +952,18 @@ func mustMarshalJSON(t *testing.T, value any) []byte {
 	}
 	return data
 }
+
+// A deployment file with the retired plan approval setting is refused by name.
+// Only a stored workspace row drops it.
+func TestDeploymentRejectsRetiredPlanSetting(t *testing.T) {
+	file := func(extra string) []byte {
+		return append(legacyInitShapedDeployment(t), []byte("risk_policy:\n  mode: enforce\n  tiers:\n    low: {agent_reviews: 1, human_approvals: 0"+extra+"}\n    medium: {agent_reviews: 1, human_approvals: 1}\n    high: {agent_reviews: 2, human_approvals: 2}\n")...)
+	}
+	cfg, err := LoadDeployment(writeDeploymentFixture(t, file("")), nil)
+	if err != nil || cfg.RiskPolicy == nil {
+		t.Fatalf("deployment without the retired setting err=%v", err)
+	}
+	if _, err := LoadDeployment(writeDeploymentFixture(t, file(", auto_approve_plan: true")), nil); err == nil || !strings.Contains(err.Error(), "field auto_approve_plan not found") {
+		t.Fatalf("deployment with the retired setting err=%v, want a refusal that names it", err)
+	}
+}

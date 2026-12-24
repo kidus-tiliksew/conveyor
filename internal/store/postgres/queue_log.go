@@ -11,7 +11,6 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/eventlog"
 	"github.com/kidus-tiliksew/conveyor/internal/queue"
 	"github.com/kidus-tiliksew/conveyor/internal/queue/logqueue"
-	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/store/postgres/db"
 )
 
@@ -114,7 +113,7 @@ func blockingOrderSQL(task string) string {
 // repair. A held error rolls the reconcile back.
 func (q *logDispatchQueue) queuedTasksWithoutActiveDispatch(ctx context.Context, tx pgx.Tx, workspace string, held func(taskID string) (bool, error)) ([]string, error) {
 	rows, err := tx.Query(ctx, `
-SELECT t.id, t.next_stage
+SELECT t.id, t.next_stage, t.state = 'awaiting_human' AS at_plan_gate
 FROM tasks t
 WHERE t.workspace_id = $1
   AND (
@@ -134,35 +133,11 @@ WHERE t.workspace_id = $1
       OR (
           t.state = 'awaiting_human'
           AND t.gate_kind = 'plan_approval'
-          AND (
-              EXISTS (
-                  SELECT 1 FROM task_specs s
-                  WHERE s.task_id = t.id
-                    AND s.version = (SELECT MAX(s2.version) FROM task_specs s2 WHERE s2.task_id = t.id)
-                    AND s.approved
-              )
-              OR (
-                  EXISTS (
-                      SELECT 1 FROM work_orders wo
-                      JOIN risk_orders ro ON ro.workspace_id = wo.workspace_id AND ro.work_order_id = wo.id
-                      JOIN task_specs s ON s.task_id = t.id AND s.version = ro.plan_version
-                      WHERE wo.workspace_id = t.workspace_id
-                        AND wo.task_id = t.id
-                        AND wo.stage = 'risk'
-                        AND wo.state = 'completed'
-                        AND ro.plan_version > 0
-                        AND s.version = (SELECT MAX(s2.version) FROM task_specs s2 WHERE s2.task_id = t.id)
-                  )
-                  AND NOT EXISTS (
-                      SELECT 1 FROM work_orders wo_open
-                      JOIN risk_orders ro_open ON ro_open.workspace_id = wo_open.workspace_id AND ro_open.work_order_id = wo_open.id
-                      WHERE wo_open.workspace_id = t.workspace_id
-                        AND wo_open.task_id = t.id
-                        AND wo_open.stage = 'risk'
-                        AND wo_open.state IN ('queued', 'claimed', 'stale', 'timed_out')
-                        AND ro_open.plan_version > 0
-                  )
-              )
+          AND EXISTS (
+              SELECT 1 FROM task_specs s
+              WHERE s.task_id = t.id
+                AND s.version = (SELECT MAX(s2.version) FROM task_specs s2 WHERE s2.task_id = t.id)
+                AND s.approved
           )
       )
   )
@@ -171,13 +146,14 @@ ORDER BY t.created_at, t.id`, workspace)
 		return nil, err
 	}
 	type candidate struct {
-		id        string
-		nextStage core.Stage
+		id         string
+		nextStage  core.Stage
+		atPlanGate bool
 	}
 	var candidates []candidate
 	for rows.Next() {
 		var c candidate
-		if err := rows.Scan(&c.id, &c.nextStage); err != nil {
+		if err := rows.Scan(&c.id, &c.nextStage, &c.atPlanGate); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -205,30 +181,13 @@ ORDER BY t.created_at, t.id`, workspace)
 				continue
 			}
 		}
-		if c.nextStage == "" {
-			queries := db.New(tx)
-			taskRow, taskErr := queries.GetTask(ctx, db.GetTaskParams{ID: taskID, WorkspaceID: workspace})
-			if taskErr != nil {
-				return nil, taskErr
+		if c.atPlanGate {
+			ready, err := personPlanAwaitsDispatchTx(ctx, tx, workspace, taskID)
+			if err != nil {
+				return nil, err
 			}
-			task := taskFromDB(taskRow)
-			if task.State == core.TaskAwaiting && task.GateKind == core.GateKindPlanApproval {
-				if !task.SetupContract.Risk.Enforcing() {
-					continue
-				}
-				specRow, specErr := queries.GetLatestSpecVersion(ctx, db.GetLatestSpecVersionParams{TaskID: taskID, WorkspaceID: workspace})
-				if specErr != nil {
-					return nil, specErr
-				}
-				if !specRow.Approved {
-					ratings, ratingErr := listRiskRatings(ctx, tx, taskID)
-					if ratingErr != nil {
-						return nil, ratingErr
-					}
-					if !store.PlanAutoApproveAllowed(task, int(specRow.Version), ratings) {
-						continue
-					}
-				}
+			if !ready {
+				continue
 			}
 		}
 		unfinished, err := logqueue.StreamUnfinished(logCtx, q.log, workspace, logqueue.StreamFor(kind, taskID))
@@ -240,6 +199,31 @@ ORDER BY t.created_at, t.id`, workspace)
 		}
 	}
 	return out, nil
+}
+
+// personPlanAwaitsDispatchTx reports whether a task that was at the plan gate
+// still waits there with its latest version approved by a person, so its next
+// dispatch can finish that approval. A task that left the gate got its own
+// dispatch job from the act that moved it. A version that only the retired
+// automatic path approved waits for a person, so it gets no job.
+func personPlanAwaitsDispatchTx(ctx context.Context, tx pgx.Tx, workspace, taskID string) (bool, error) {
+	queries := db.New(tx)
+	taskRow, err := queries.GetTask(ctx, db.GetTaskParams{ID: taskID, WorkspaceID: workspace})
+	if err != nil {
+		return false, err
+	}
+	task := taskFromDB(taskRow)
+	if task.State != core.TaskAwaiting || task.GateKind != core.GateKindPlanApproval || !task.SetupContract.Risk.Enforcing() {
+		return false, nil
+	}
+	specRow, err := queries.GetLatestSpecVersion(ctx, db.GetLatestSpecVersionParams{TaskID: taskID, WorkspaceID: workspace})
+	if err != nil {
+		return false, err
+	}
+	if !specRow.Approved {
+		return false, nil
+	}
+	return personPlanApprovalTx(ctx, tx, workspace, taskID, int(specRow.Version))
 }
 
 func (q *logDispatchQueue) exhaustedDispatches(ctx context.Context, workspace string) ([]exhaustedDispatch, error) {

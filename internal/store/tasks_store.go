@@ -339,7 +339,14 @@ func (m *memory) approveSpecVersionAndMaterialize(ctx context.Context, taskID st
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	children, _, err := m.approveSpecVersionAndMaterializeLocked(ctx, taskID, version, secrets)
-	return children, err
+	if err != nil {
+		return nil, err
+	}
+	// Only this explicit approval records a missing person's approval. The
+	// recovery above can run in a request that a person started for another
+	// reason, so it never writes one.
+	m.recordPersonPlanApprovalLocked(ctx, taskID, version)
+	return children, nil
 }
 
 // approveSpecVersionAndMaterializeLocked approves a materializing version

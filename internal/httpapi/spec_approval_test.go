@@ -1,7 +1,9 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +14,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/dispatch"
+	"github.com/kidus-tiliksew/conveyor/internal/riskpolicy"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/taskops"
 )
@@ -228,5 +231,140 @@ func planningLimitEvents() []core.Event {
 	return []core.Event{
 		{Kind: "spec.output_invalid", Payload: core.JSONPayload(map[string]string{"error": "plan markdown is required"})},
 		{Kind: "pipeline.bounce_limit", Payload: core.JSONPayload(map[string]any{"source": "spec.output_invalid", "window": 1, "max_bounces": 1})},
+	}
+}
+
+// planGateRouteStore observes the move that a person's plan approval asks for,
+// and can fail it once.
+type planGateRouteStore struct {
+	store.Store
+	failOnce      bool
+	moves         int
+	approvedFirst bool
+}
+
+func (s *planGateRouteStore) ApplyTaskCommand(ctx context.Context, lease taskops.TaskLease, id string, command taskops.Command) (core.Task, error) {
+	if command.Kind == core.TaskInterventionApproveSpec {
+		s.moves++
+		events, err := s.Store.ListEvents(ctx, id)
+		if err != nil {
+			return core.Task{}, err
+		}
+		s.approvedFirst = store.HasPersonPlanApproval(events, id, 1)
+		if s.failOnce {
+			s.failOnce = false
+			return core.Task{}, errors.New("injected move failure")
+		}
+	}
+	return s.Store.ApplyTaskCommand(ctx, lease, id, command)
+}
+
+// A person's approval through the review route records that person on the
+// plan version and on the intervention, and moves the task to implementation.
+// A move that fails after the approval committed answers an error, records no
+// intervention, and is finished by the next dispatch.
+func TestPersonGateApprovalRoute(t *testing.T) {
+	const plan = "# Plan\n\n- AC-1: a person approves."
+	for _, tc := range []struct {
+		name     string
+		stranded bool
+		fail     bool
+	}{
+		{name: "waiting plan"},
+		{name: "plan that only the retired path approved", stranded: true},
+		{name: "failed move", fail: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
+			st := &planGateRouteStore{Store: store.NewMemory()}
+			task := core.Task{
+				ID: core.NewTaskID(), Workspace: "demo", Repo: "conveyor", PolicyVersion: 1, State: core.TaskRunning, NextStage: core.StageSpec, PlanState: core.PlanNeeded,
+				SetupContract: config.PolicyContract{Risk: &riskpolicy.Policy{Mode: riskpolicy.ModeEnforce, Tiers: riskpolicy.DefaultTable()}}, CreatedAt: time.Now(),
+			}
+			if err := st.CreateTask(ctx, task); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := taskops.New(st).Perform(ctx, task.ID, taskops.Command{Kind: core.TaskGateSpec, RecoveryStage: core.StageImplement, ProjectStages: true,
+				PlanState:   &taskops.PlanStateMove{To: core.PlanAwaitingApproval, Cause: core.PlanCausePlanSubmitted},
+				PlanVersion: &core.SpecVersion{Content: plan, Acceptance: []byte(`[]`), Decomposition: []byte(`[]`)}}); err != nil {
+				t.Fatal(err)
+			}
+			orders, err := st.ListTaskRiskOrders(ctx, task.ID)
+			if err != nil || len(orders) != 1 {
+				t.Fatalf("risk orders=%+v err=%v", orders, err)
+			}
+			if _, err := taskops.ExecuteWorkOrder(ctx, st, task.ID, core.WorkOrderCmdCancel, func(lease taskops.TaskLease) (core.WorkOrder, error) {
+				order, _, err := st.CancelRiskOrderCommand(ctx, lease, store.RiskOrderCancelRequest{WorkOrderID: orders[0].Order.ID, Reason: "cancelled"})
+				return order, err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			systemApprovals := 0
+			if tc.stranded {
+				if err := st.ApproveSpecVersion(ctx, task.ID, 1); err != nil {
+					t.Fatal(err)
+				}
+				systemApprovals = 1
+			}
+			st.failOnce = tc.fail
+
+			dispatcher := dispatch.New(st, &config.Config{Workspace: "demo", Repos: []config.Repo{{Name: "conveyor", Base: "main"}}}, nil)
+			dispatcher.DisableMemoryQueueForTest()
+			server := NewServer(st)
+			server.Workspace, server.BearerToken = "demo", "token"
+			server.OnIntervention = dispatcher.HandleIntervention
+			response := httptest.NewRecorder()
+			server.Handler().ServeHTTP(response, authenticatedSpecApprovalRequest(http.MethodPost, "/v1/tasks/"+task.ID+"/review", `{"action":"approve","reason_code":"approved"}`))
+
+			person := store.UserActorID("local-operator")
+			state := func() (current core.Task, people, others int, interventions []core.Intervention) {
+				t.Helper()
+				current, err := st.GetTask(ctx, task.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				events, err := st.ListEvents(ctx, task.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, event := range events {
+					if event.Kind != store.PlanApprovedEventKind || !store.PlanApprovedPayloadNames(event.Payload, 1) {
+						continue
+					}
+					if event.ActorRole == core.ActorUser && event.ActorID == person {
+						people++
+					} else {
+						others++
+					}
+				}
+				if interventions, err = st.ListInterventions(ctx, task.ID); err != nil {
+					t.Fatal(err)
+				}
+				return current, people, others, interventions
+			}
+			current, people, others, interventions := state()
+			if people != 1 || others != systemApprovals || st.moves != 1 || !st.approvedFirst {
+				t.Fatalf("person's approvals=%d others=%d moves=%d approval before the move=%t", people, others, st.moves, st.approvedFirst)
+			}
+			if !tc.fail {
+				if response.Code != http.StatusAccepted || current.State != core.TaskQueued || current.NextStage != core.StageImplement {
+					t.Fatalf("status=%d task=%+v body=%s", response.Code, current, response.Body)
+				}
+				if len(interventions) != 1 || interventions[0].Action != core.InterventionApprove || interventions[0].ActorID != person || interventions[0].ActorRole != core.ActorUser {
+					t.Fatalf("interventions=%+v, want the person's approve", interventions)
+				}
+				return
+			}
+			if response.Code != http.StatusInternalServerError || len(interventions) != 0 || current.State != core.TaskAwaiting || current.GateKind != core.GateKindPlanApproval {
+				t.Fatalf("failed move status=%d interventions=%+v task=%+v", response.Code, interventions, current)
+			}
+			if err := dispatcher.DispatchNow(ctx, task.ID); err != nil {
+				t.Fatal(err)
+			}
+			current, people, others, _ = state()
+			if current.State != core.TaskQueued || current.NextStage != core.StageImplement || people != 1 || others != 0 {
+				t.Fatalf("recovered task=%+v people=%d others=%d", current, people, others)
+			}
+		})
 	}
 }

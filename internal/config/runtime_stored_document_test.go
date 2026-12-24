@@ -2,6 +2,7 @@ package config
 
 import (
 	"bytes"
+	"fmt"
 	"reflect"
 	"strings"
 	"sync"
@@ -328,5 +329,87 @@ func TestCanonicalStoredRowLogsNothing(t *testing.T) {
 	}
 	if got := lines.all(); len(got) != 0 {
 		t.Fatalf("canonical row logged %q", got)
+	}
+}
+
+// currentWorkspaceRow is a stored row that holds no retired or missing member,
+// so reading it reports no legacy shape. %s takes extra members of the low and
+// high tiers.
+const currentWorkspaceRow = `workspace: demo
+max_bounces: 3
+work_order_queue_timeout: 24h
+stage_timeouts: {implement: 2h}
+execution: {default_plan_state: needed, merge_approval: true, implement_concurrency: 1, review_concurrency: 1, first_activity_timeout: 5m}
+review: {seats: [{}]}
+execution_settings:
+  implementation: {timeout: 2h}
+risk_policy:
+  mode: enforce
+  tiers:
+    low: {agent_reviews: 1, human_approvals: 0%s}
+    medium: {agent_reviews: 1, human_approvals: 1}
+    high: {agent_reviews: 3, human_approvals: 2%s}
+repos:
+  - {name: conveyor, url: "https://github.com/example/conveyor", base: main}
+`
+
+// A stored row with the retired plan approval setting loads as the same row
+// without it, is not reported as a legacy shape, and logs the setting's fixed
+// name once. Every other unknown key is still refused.
+func TestStoredPersonGatePolicy(t *testing.T) {
+	deployment := runtimeDeployment(t)
+	row := func(low, high string) []byte { return fmt.Appendf(nil, currentWorkspaceRow, low, high) }
+	want, legacy, err := ParseStoredWorkspaceDocument(row("", ""), deployment, "current row")
+	if err != nil || legacy {
+		t.Fatalf("current row legacy=%t err=%v", legacy, err)
+	}
+	if want.RiskPolicy == nil || *want.RiskPolicy.Tiers.High.AgentReviews != 3 {
+		t.Fatalf("current row policy=%+v", want.RiskPolicy)
+	}
+
+	lines := storedRowLog(t)
+	stored := row(", auto_approve_plan: true", ", auto_approve_plan: false")
+	original := bytes.Clone(stored)
+	for range 2 {
+		got, legacy, err := ParseStoredWorkspaceDocument(stored, deployment, "stored row")
+		if err != nil || legacy {
+			t.Fatalf("row with the retired setting legacy=%t err=%v", legacy, err)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("row with the retired setting=%+v, want %+v", got, want)
+		}
+		canonical, err := MarshalPolicyDocument(got)
+		if err != nil || bytes.Contains(canonical, []byte("auto_approve_plan")) {
+			t.Fatalf("canonical document err=%v:\n%s", err, canonical)
+		}
+	}
+	if !bytes.Equal(stored, original) {
+		t.Fatal("reading changed the stored row")
+	}
+	if got := lines.all(); len(got) != 1 || got[0] != "config: stored workspace configuration: ignoring retired setting: risk_policy.tiers.<tier>.auto_approve_plan" {
+		t.Fatalf("log=%q, want the fixed name once", got)
+	}
+
+	// A retired value never reaches the log, beside another retired key whose
+	// value is distinct.
+	const sentinel = "stored-value-sentinel"
+	mixed := append(row(", auto_approve_plan: "+sentinel, ""), []byte("default_setup: "+sentinel+"\n")...)
+	lines = storedRowLog(t)
+	if _, legacy, err := ParseStoredWorkspaceDocument(mixed, deployment, "mixed row"); err != nil || !legacy {
+		t.Fatalf("mixed row legacy=%t err=%v, want the other key's legacy report", legacy, err)
+	}
+	if got := lines.all(); len(got) != 2 || !strings.HasSuffix(got[0], ": default_setup") || !strings.HasSuffix(got[1], ": risk_policy.tiers.<tier>.auto_approve_plan") || strings.Contains(strings.Join(got, "\n"), sentinel) {
+		t.Fatalf("mixed row log=%q, want both names and no value", got)
+	}
+
+	// Only the retired member of a known tier row is dropped.
+	for name, broken := range map[string][]byte{
+		"another tier member": row(", auto_approve_plans: true", ""),
+		"policy member":       bytes.Replace(row("", ""), []byte("  mode: enforce\n"), []byte("  mode: enforce\n  auto_approve_plan: true\n"), 1),
+		"unknown tier":        bytes.Replace(row("", ""), []byte("  tiers:\n"), []byte("  tiers:\n    critical: {auto_approve_plan: true}\n"), 1),
+	} {
+		if _, _, err := ParseStoredWorkspaceDocument(broken, deployment, name); err == nil {
+			t.Errorf("%s was accepted", name)
+		}
 	}
 }

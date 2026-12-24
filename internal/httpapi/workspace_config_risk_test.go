@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -187,5 +188,60 @@ func TestWorkspaceConfigRiskPolicy(t *testing.T) {
 	before := f.backend.updates
 	if failed := f.call(t, "operator", http.MethodPut, demanding, ""); failed.Code != http.StatusInternalServerError || f.backend.updates != before || strings.Contains(failed.Body.String(), "membership store down") {
 		t.Fatalf("failed count status=%d updates=%d body=%s", failed.Code, f.backend.updates, failed.Body)
+	}
+}
+
+// A save with the retired plan approval setting in an otherwise valid table is
+// refused by name and writes neither a row nor an event. The same version then
+// saves the table without the setting.
+func TestWorkspaceConfigRejectsRetiredPlanSetting(t *testing.T) {
+	document := contextualWorkspaceDocument()
+	document.Workspace = "alpha"
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "alpha")
+	cfg := &config.Config{Workspace: "alpha", MaxBounces: document.MaxBounces, Repos: document.Repos, Database: config.Database{Backend: "memory"}}
+	st := store.NewMemoryWithConfig(cfg)
+	configs, ok := st.(WorkspaceConfigStore)
+	if !ok {
+		t.Fatalf("%T stores no workspace configuration", st)
+	}
+	f := newRiskConfigFixture(t)
+	server := NewServer(st)
+	server.Workspaces, server.Memberships, server.ConfigStore, server.Deployment = f.members, f.members, configs, cfg
+	server.Credentials = staticCredentialVerifier{"operator-token": {ID: "pat_operator", OwnerUserID: "operator", Kind: core.CredentialUser, Scope: core.CredentialScopeUser}}
+	f.handler = server.Handler()
+	type saved struct {
+		Record config.VersionedDocument
+		Events []core.Event
+	}
+	read := func() saved {
+		t.Helper()
+		record, err := configs.WorkspaceConfig(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		events, err := st.ListEvents(ctx, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return saved{Record: record, Events: events}
+	}
+	before := read()
+	f.backend.record = before.Record
+	version := fmt.Sprintf("%d", before.Record.Version)
+	table := func(extra string) string {
+		return f.riskBody(t, `{"mode":"enforce","tiers":{"low":{"agent_reviews":1,"human_approvals":0`+extra+`},"medium":{"agent_reviews":1,"human_approvals":1},"high":{"agent_reviews":2,"human_approvals":2}}}`)
+	}
+	refused := f.call(t, "operator", http.MethodPut, table(`,"auto_approve_plan":true`), version)
+	if refused.Code != http.StatusUnprocessableEntity || !strings.Contains(refused.Body.String(), "auto_approve_plan") ||
+		!strings.Contains(refused.Body.String(), "validation_failed") || !strings.Contains(refused.Body.String(), `"field":"document"`) {
+		t.Fatalf("retired setting status=%d body=%s", refused.Code, refused.Body)
+	}
+	if after := read(); !reflect.DeepEqual(before, after) {
+		t.Fatalf("a refused save changed the workspace:\nbefore %+v\nafter  %+v", before, after)
+	}
+	accepted := f.call(t, "operator", http.MethodPut, table(""), version)
+	after := read()
+	if accepted.Code != http.StatusOK || after.Record.Version != before.Record.Version+1 || after.Record.Document.RiskPolicy == nil || len(after.Events) != len(before.Events)+1 {
+		t.Fatalf("valid save status=%d version=%d policy=%+v events=%d body=%s", accepted.Code, after.Record.Version, after.Record.Document.RiskPolicy, len(after.Events), accepted.Body)
 	}
 }

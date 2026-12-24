@@ -71,7 +71,7 @@ func strictMapping(node *yaml.Node, typeName string, allowed []string, integers 
 
 // UnmarshalYAML refuses unknown keys and non-integer counts in a tier row.
 func (r *SettingsRow) UnmarshalYAML(node *yaml.Node) error {
-	if err := strictMapping(node, "riskpolicy.SettingsRow", []string{"agent_reviews", "human_approvals", "auto_approve_plan"}, "agent_reviews", "human_approvals"); err != nil {
+	if err := strictMapping(node, "riskpolicy.SettingsRow", []string{"agent_reviews", "human_approvals"}, "agent_reviews", "human_approvals"); err != nil {
 		return err
 	}
 	type plain SettingsRow

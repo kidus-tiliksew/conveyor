@@ -1261,8 +1261,13 @@ func (s *Store) ApproveSpecVersionAndMaterialize(ctx context.Context, taskID str
 			return err
 		}
 		var err error
-		children, _, err = s.approveAndMaterializeTx(ctx, tx, q, taskID, version, titleSecrets)
-		return err
+		if children, _, err = s.approveAndMaterializeTx(ctx, tx, q, taskID, version, titleSecrets); err != nil {
+			return err
+		}
+		// Only this explicit approval records a missing person's approval.
+		// Recovery can run in a request that a person started for another
+		// reason, so it never writes one.
+		return recordPersonPlanApprovalTx(ctx, tx, q, taskID, version)
 	})
 	if err != nil {
 		return nil, err

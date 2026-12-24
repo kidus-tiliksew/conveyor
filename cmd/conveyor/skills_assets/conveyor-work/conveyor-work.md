@@ -1424,11 +1424,7 @@ verifier, or reviewer that the session started never runs the fast-forward.
 
 A plan approval, merge approval, pending merge act, plan-revision decision,
 finding-dispute gate, or authority-conflict checkpoint can block the task's next
-order. Risk tiers with `auto_approve_plan: true` auto-approve at
-`plan_approval` without human intervention only when the risk policy is in
-enforce mode and a matching risk order has completed for the current plan
-version; otherwise the task stays at `plan_approval` and needs an operator
-decision. A pending
+order. A person must always approve a plan. A pending
 document proposal is not a task gate and blocks nothing (DEC-102(6)). Read the
 gate from `get_task` (state `awaiting_human`, or state `approved` with
 `merge_approval: true` for the pending merge act), from the `pending_gate` field

@@ -315,11 +315,6 @@ type TaskStore interface {
 	GetLatestSpecVersion(ctx context.Context, taskID string) (core.SpecVersion, bool, error)
 	GetApprovedSpecVersion(ctx context.Context, taskID string) (core.SpecVersion, bool, error)
 	ApproveSpecVersion(ctx context.Context, taskID string, version int) error
-	// AutoApproveSpecVersionIfUnapproved atomically approves the latest spec
-	// version when the task is still waiting at plan_approval, version is still
-	// latest, spec is unapproved, and no open plan risk order blocks approval.
-	// It returns committed=false with nil error if any precondition no longer holds.
-	AutoApproveSpecVersionIfUnapproved(ctx context.Context, taskID string, version int, payload map[string]any) (bool, error)
 	// ApproveCratePlanCommand approves the plan of one task as a member of a
 	// crate, in one transaction under the task's operation lock. It reads
 	// membership, the plan state, the gate, and the latest plan version again

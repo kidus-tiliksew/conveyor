@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/gitx"
 	"github.com/kidus-tiliksew/conveyor/internal/planning"
+	"github.com/kidus-tiliksew/conveyor/internal/riskpolicy"
 	"github.com/kidus-tiliksew/conveyor/internal/trigger/github"
 	"gopkg.in/yaml.v3"
 )
@@ -274,6 +276,10 @@ func runLegacyWorkspaceRowLoads(t *testing.T, x Fixture) {
 	requireOK(t, err)
 	original := x.WorkspaceConfigYAML(t, ctx)
 	t.Cleanup(func() { x.SeedWorkspaceConfigYAML(t, ctx, original) })
+	t.Run("PersonGateBytes", func(t *testing.T) { runRetiredPlanSettingRow(t, x, original) })
+	x.SeedWorkspaceConfigYAML(t, ctx, original)
+	before, err = st.WorkspaceConfig(ctx)
+	requireOK(t, err)
 	var document map[string]any
 	if err := yaml.Unmarshal([]byte(original), &document); err != nil {
 		t.Fatal(err)
@@ -325,6 +331,53 @@ func runLegacyWorkspaceRowLoads(t *testing.T, x Fixture) {
 	requireOK(t, err)
 	if again.Version != before.Version {
 		t.Fatalf("reads advanced the configuration version %d -> %d", before.Version, again.Version)
+	}
+}
+
+// runRetiredPlanSettingRow holds every backend to the stored-row contract for
+// the retired plan approval setting: startup reads a row that holds it and is
+// otherwise current, and changes neither its bytes nor its version.
+func runRetiredPlanSettingRow(t *testing.T, x Fixture, original string) {
+	st, ctx := x.Backend, x.Context
+	var document map[string]any
+	requireOK(t, yaml.Unmarshal([]byte(original), &document))
+	// The members that a current row holds and a saved policy leaves out.
+	execution, ok := document["execution"].(map[string]any)
+	if !ok {
+		t.Fatalf("stored row has no execution block:\n%s", original)
+	}
+	execution["first_activity_timeout"] = "5m"
+	document["execution_settings"] = map[string]any{"implementation": map[string]any{"timeout": "2h"}}
+	delete(document, "risk_policy")
+	encoded, err := yaml.Marshal(document)
+	requireOK(t, err)
+	row := func(extra string) string {
+		return "# kept   exactly\n" + string(encoded) + "risk_policy:   {mode: enforce, tiers: {low: {agent_reviews: 1,   human_approvals: 0" + extra +
+			"}, medium: {agent_reviews: 1, human_approvals: 1}, high: {agent_reviews: 2, human_approvals: 2}}}\n"
+	}
+	stored := row(", auto_approve_plan: true")
+	if _, legacy, err := config.ParseStoredWorkspaceDocument([]byte(stored), x.Config, "stored row"); err != nil || legacy {
+		t.Fatalf("stored row legacy=%t err=%v, want a current row", legacy, err)
+	}
+	x.SeedWorkspaceConfigYAML(t, ctx, stored)
+	before, err := st.WorkspaceConfig(ctx)
+	requireOK(t, err)
+	policy, err := before.Document.RiskPolicy.Resolve()
+	requireOK(t, err)
+	if policy != (riskpolicy.Policy{Mode: riskpolicy.ModeEnforce, Tiers: riskpolicy.DefaultTable()}) {
+		t.Fatalf("stored row policy=%+v", policy)
+	}
+	seeded, err := st.BootstrapWorkspaceConfig(ctx, x.Config)
+	requireOK(t, err)
+	after, err := st.WorkspaceConfig(ctx)
+	requireOK(t, err)
+	if raw := x.WorkspaceConfigYAML(t, ctx); seeded || raw != stored || !reflect.DeepEqual(before, after) {
+		t.Fatalf("startup changed the stored row: seeded=%t\n%s\nwant\n%s\nbefore %+v\nafter  %+v", seeded, raw, stored, before, after)
+	}
+	// Startup parses the row: a broken one in its place is an error.
+	x.SeedWorkspaceConfigYAML(t, ctx, row(", unknown_member: true"))
+	if _, err := st.BootstrapWorkspaceConfig(ctx, x.Config); err == nil {
+		t.Fatal("startup accepted a row with an unknown member")
 	}
 }
 

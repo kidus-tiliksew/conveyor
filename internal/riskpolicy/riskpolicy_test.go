@@ -10,8 +10,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-func intp(v int) *int    { return &v }
-func boolp(v bool) *bool { return &v }
+func intp(v int) *int { return &v }
 
 func row(agent, human int) *SettingsRow {
 	return &SettingsRow{AgentReviews: intp(agent), HumanApprovals: intp(human)}
@@ -32,25 +31,6 @@ func TestSettingsResolve(t *testing.T) {
 		{name: "off keeps stated table", settings: Settings{Mode: ModeOff, Tiers: full()}, want: &Policy{Mode: ModeOff, Tiers: Table{Requirement{AgentReviews: 1, HumanApprovals: 0}, Requirement{AgentReviews: 2, HumanApprovals: 1}, Requirement{AgentReviews: 3, HumanApprovals: 2}}}},
 		{name: "explicit table", settings: Settings{Mode: ModeEnforce, Tiers: full()}, want: &Policy{Mode: ModeEnforce, Tiers: Table{Requirement{AgentReviews: 1, HumanApprovals: 0}, Requirement{AgentReviews: 2, HumanApprovals: 1}, Requirement{AgentReviews: 3, HumanApprovals: 2}}}},
 		{name: "equal tiers", settings: Settings{Mode: ModeEnforce, Tiers: &SettingsTable{Low: row(1, 1), Medium: row(1, 1), High: row(1, 1)}}, want: &Policy{Mode: ModeEnforce, Tiers: Table{Requirement{AgentReviews: 1, HumanApprovals: 1}, Requirement{AgentReviews: 1, HumanApprovals: 1}, Requirement{AgentReviews: 1, HumanApprovals: 1}}}},
-		{name: "auto approve plan low only", settings: Settings{Mode: ModeEnforce, Tiers: &SettingsTable{
-			Low:    &SettingsRow{AgentReviews: intp(1), HumanApprovals: intp(0), AutoApprovePlan: boolp(true)},
-			Medium: &SettingsRow{AgentReviews: intp(1), HumanApprovals: intp(1), AutoApprovePlan: boolp(false)},
-			High:   row(2, 2),
-		}}, want: &Policy{Mode: ModeEnforce, Tiers: Table{
-			Requirement{AgentReviews: 1, HumanApprovals: 0, AutoApprovePlan: true},
-			Requirement{AgentReviews: 1, HumanApprovals: 1, AutoApprovePlan: false},
-			Requirement{AgentReviews: 2, HumanApprovals: 2, AutoApprovePlan: false},
-		}}},
-		{name: "auto approve plan non-monotonic medium", settings: Settings{Mode: ModeEnforce, Tiers: &SettingsTable{
-			Low:    row(1, 0),
-			Medium: &SettingsRow{AgentReviews: intp(1), HumanApprovals: intp(1), AutoApprovePlan: boolp(true)},
-			High:   row(2, 2),
-		}}, err: "risk_policy.tiers.medium.auto_approve_plan must not be true when low is false"},
-		{name: "auto approve plan non-monotonic high", settings: Settings{Mode: ModeEnforce, Tiers: &SettingsTable{
-			Low:    &SettingsRow{AgentReviews: intp(1), HumanApprovals: intp(0), AutoApprovePlan: boolp(true)},
-			Medium: row(1, 1),
-			High:   &SettingsRow{AgentReviews: intp(2), HumanApprovals: intp(2), AutoApprovePlan: boolp(true)},
-		}}, err: "risk_policy.tiers.high.auto_approve_plan must not be true when medium is false"},
 		{name: "empty mode", settings: Settings{}, err: "risk_policy.mode"},
 		{name: "unknown mode", settings: Settings{Mode: "strict"}, err: "risk_policy.mode"},
 		{name: "missing row", settings: Settings{Mode: ModeRecord, Tiers: &SettingsTable{Low: row(1, 0), High: row(2, 2)}}, err: "risk_policy.tiers.medium is required"},
@@ -118,30 +98,33 @@ func TestSettingsDecoding(t *testing.T) {
 		t.Fatal("YAML accepted an unknown row key")
 	}
 
-	var autoApprove Settings
-	if err := yaml.Unmarshal([]byte("mode: enforce\ntiers:\n  low: {agent_reviews: 1, human_approvals: 0, auto_approve_plan: true}\n  medium: {agent_reviews: 1, human_approvals: 1, auto_approve_plan: false}\n  high: {agent_reviews: 2, human_approvals: 2}\n"), &autoApprove); err != nil {
-		t.Fatalf("YAML auto_approve_plan decode err=%v", err)
+	// The retired plan approval setting is an unknown row key by name, beside
+	// the same table without it.
+	const table = "mode: enforce\ntiers:\n  low: {agent_reviews: 1, human_approvals: 0%s}\n  medium: {agent_reviews: 1, human_approvals: 1}\n  high: {agent_reviews: 2, human_approvals: 2}\n"
+	var current Settings
+	if err := yaml.Unmarshal([]byte(strings.Replace(table, "%s", "", 1)), &current); err != nil {
+		t.Fatalf("table without the retired setting err=%v", err)
 	}
-	resolved, err := autoApprove.Resolve()
-	if err != nil {
-		t.Fatalf("YAML auto_approve_plan resolve err=%v", err)
+	if policy, err := current.Resolve(); err != nil || policy != (Policy{Mode: ModeEnforce, Tiers: DefaultTable()}) {
+		t.Fatalf("table without the retired setting=%+v err=%v", policy, err)
 	}
-	if !resolved.Tiers.Low.AutoApprovePlan || resolved.Tiers.Medium.AutoApprovePlan || resolved.Tiers.High.AutoApprovePlan {
-		t.Fatalf("unexpected resolved auto_approve_plan: %+v", resolved.Tiers)
+	var retired Settings
+	if err := yaml.Unmarshal([]byte(strings.Replace(table, "%s", ", auto_approve_plan: true", 1)), &retired); err == nil || !strings.Contains(err.Error(), "field auto_approve_plan not found") {
+		t.Fatalf("retired setting err=%v, want a refusal that names it", err)
 	}
 }
 
 func TestSettingsCloneIsIndependent(t *testing.T) {
 	source := &Settings{Mode: ModeEnforce, Tiers: &SettingsTable{
-		Low:    &SettingsRow{AgentReviews: intp(1), HumanApprovals: intp(0), AutoApprovePlan: boolp(true)},
+		Low:    row(1, 0),
 		Medium: row(1, 1),
 		High:   row(2, 2),
 	}}
 	clone := source.Clone()
 	*clone.Tiers.High.AgentReviews = 9
-	*clone.Tiers.Low.AutoApprovePlan = false
+	*clone.Tiers.High.HumanApprovals = 8
 	clone.Tiers.Low = nil
-	if *source.Tiers.High.AgentReviews != 2 || source.Tiers.Low == nil || !*source.Tiers.Low.AutoApprovePlan {
+	if *source.Tiers.High.AgentReviews != 2 || *source.Tiers.High.HumanApprovals != 2 || source.Tiers.Low == nil {
 		t.Fatalf("clone aliases its source: %+v", source.Tiers)
 	}
 	if (*Settings)(nil).Clone() != nil {

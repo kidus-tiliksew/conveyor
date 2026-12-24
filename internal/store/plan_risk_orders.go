@@ -2,8 +2,10 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
@@ -47,37 +49,50 @@ func (e *PlanRiskRatingOpenError) Error() string {
 // Is makes errors.Is(err, ErrPlanRiskRatingOpen) match.
 func (e *PlanRiskRatingOpenError) Is(target error) bool { return target == ErrPlanRiskRatingOpen }
 
-// PlanAutoApproveTier reports the effective risk tier for automatic approval
-// of plan version and whether task's frozen risk policy permits it.
-func PlanAutoApproveTier(task core.Task, version int, ratings []core.RiskRating) (riskpolicy.Tier, bool) {
-	if !task.SetupContract.Risk.Enforcing() {
-		return "", false
-	}
-	var planTier riskpolicy.Tier
-	for _, rating := range ratings {
-		if rating.PlanVersion == version && rating.Tier.Valid() {
-			planTier = riskpolicy.MaxTier(planTier, rating.Tier)
-		}
-	}
-	if !planTier.Valid() {
-		return "", false
-	}
-	effective := planTier
-	if current, ok := core.RiskTierOf(ratings); ok {
-		effective = riskpolicy.MaxTier(effective, current.Tier)
-	}
-	row, ok := task.SetupContract.Risk.Tiers.Row(effective)
-	if !ok || !row.AutoApprovePlan {
-		return "", false
-	}
-	return effective, true
+// PlanApprovedEventKind names the event every plan approval writes in the
+// commit that approves the version.
+const PlanApprovedEventKind = "spec.version_approved"
+
+// PlanApprovedEvent is the event of an approval of plan version. The writer
+// fills the acting context's actor.
+func PlanApprovedEvent(taskID string, version int) core.Event {
+	return core.Event{TaskID: taskID, Kind: PlanApprovedEventKind, Payload: core.JSONPayload(map[string]int{"version": version})}
 }
 
-// PlanAutoApproveAllowed reports whether task's frozen risk policy permits
-// automatic approval of plan version given its recorded risk ratings.
-func PlanAutoApproveAllowed(task core.Task, version int, ratings []core.RiskRating) bool {
-	_, ok := PlanAutoApproveTier(task, version, ratings)
-	return ok
+// PlanApprovedPayloadNames reports whether an approval event's payload names
+// exactly plan version. A payload without a whole-number version names none.
+func PlanApprovedPayloadNames(payload []byte, version int) bool {
+	var decoded struct {
+		Version *int `json:"version"`
+	}
+	return version > 0 && json.Unmarshal(payload, &decoded) == nil && decoded.Version != nil && *decoded.Version == version
+}
+
+// HasPersonPlanApproval reports whether events hold a person's approval of
+// exactly plan version of taskID. The approved bit cannot answer this: a
+// retired automatic path set the same bit under a system actor. An
+// intervention cannot either, because it names no version and is written only
+// after the task leaves the gate. The caller returns a failed event read as an
+// error and never calls this with partial events.
+func HasPersonPlanApproval(events []core.Event, taskID string, version int) bool {
+	return slices.ContainsFunc(events, func(event core.Event) bool {
+		return event.TaskID == taskID && event.Kind == PlanApprovedEventKind && event.ActorRole == core.ActorUser &&
+			PlanApprovedPayloadNames(event.Payload, version)
+	})
+}
+
+// PersonActs reports whether ctx acts under a person's credential.
+func PersonActs(ctx context.Context) bool {
+	return ActorFromContext(ctx).Role == core.ActorUser
+}
+
+// recordPersonPlanApprovalLocked gives an already approved version the
+// approval event of the acting person when it has none, under m.mu. It keeps
+// the version's approval time and every earlier event.
+func (m *memory) recordPersonPlanApprovalLocked(ctx context.Context, taskID string, version int) {
+	if PersonActs(ctx) && !HasPersonPlanApproval(m.events[taskID], taskID, version) {
+		m.appendEventLocked(ctx, PlanApprovedEvent(taskID, version))
+	}
 }
 
 // PlanApprovalRiskRefusal returns *PlanRiskRatingOpenError when the task's

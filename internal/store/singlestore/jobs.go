@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
@@ -270,57 +271,6 @@ func (s *Store) ApproveSpecVersion(ctx context.Context, id string, version int) 
 	return s.taskTx(ctx, id, func(tx *sql.Tx) error { return approveSpecVersionTx(ctx, tx, id, version) })
 }
 
-func (s *Store) AutoApproveSpecVersionIfUnapproved(ctx context.Context, id string, version int, payload map[string]any) (bool, error) {
-	ctx = dbmetrics.WithReadLabel(ctx, "AutoApproveSpecVersionIfUnapproved")
-	var committed bool
-	err := s.taskTx(ctx, id, func(tx *sql.Tx) error {
-		task, err := lockedTaskRow(ctx, tx, id)
-		if err != nil {
-			return err
-		}
-		if task.State != core.TaskAwaiting || task.GateKind != core.GateKindPlanApproval {
-			return nil
-		}
-		var latestVersion int
-		var approved bool
-		err = tx.QueryRowContext(ctx, `SELECT version, approved FROM task_specs WHERE workspace_id=? AND task_id=? ORDER BY version DESC LIMIT 1`, documentWorkspace(ctx), id).Scan(&latestVersion, &approved)
-		if err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return nil
-			}
-			return err
-		}
-		if latestVersion != version || approved {
-			return nil
-		}
-		if err := planApprovalRiskRefusalTx(ctx, tx, id, version); err != nil {
-			return err
-		}
-		ratings, err := listRiskRatings(ctx, tx, id)
-		if err != nil {
-			return err
-		}
-		if !store.PlanAutoApproveAllowed(task, version, ratings) {
-			return nil
-		}
-		if err := approveSpecTx(ctx, tx, id, version); err != nil {
-			return err
-		}
-		if err := taskEvent(ctx, tx, core.Event{TaskID: id, Kind: "spec.version_approved", Payload: core.JSONPayload(map[string]int{"version": version})}); err != nil {
-			return err
-		}
-		if err := taskEvent(ctx, tx, core.Event{TaskID: id, Kind: "plan.auto_approved", Payload: core.JSONPayload(payload)}); err != nil {
-			return err
-		}
-		if err := finishSpecApprovalTx(ctx, tx, id); err != nil {
-			return err
-		}
-		committed = true
-		return nil
-	})
-	return committed, err
-}
-
 // approveSpecVersionTx approves the latest plan version in a transaction that
 // holds the task's operation lock.
 func approveSpecVersionTx(ctx context.Context, tx *sql.Tx, id string, version int) error {
@@ -330,13 +280,101 @@ func approveSpecVersionTx(ctx context.Context, tx *sql.Tx, id string, version in
 	if err := planApprovalRiskRefusalTx(ctx, tx, id, version); err != nil {
 		return err
 	}
+	// An approved version keeps its time and its completed plan state. A
+	// person's repeat adds only the approval event that is still missing. A
+	// superseded version finds no row here, and approveSpecTx refuses it.
+	if store.PersonActs(ctx) {
+		var approved bool
+		err := tx.QueryRowContext(ctx, `SELECT approved FROM task_specs
+			WHERE task_id=? AND version=? AND workspace_id=?
+			  AND version=(SELECT MAX(version) FROM task_specs WHERE task_id=? AND workspace_id=?)
+			FOR UPDATE`, id, version, documentWorkspace(ctx), id, documentWorkspace(ctx)).Scan(&approved)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if approved {
+			return recordPersonPlanApprovalTx(ctx, tx, id, version)
+		}
+	}
 	if err := approveSpecTx(ctx, tx, id, version); err != nil {
 		return err
 	}
-	if err := taskEvent(ctx, tx, core.Event{TaskID: id, Kind: "spec.version_approved", Payload: core.JSONPayload(map[string]int{"version": version})}); err != nil {
+	if err := appendPlanApprovalTx(ctx, tx, id, version); err != nil {
 		return err
 	}
 	return finishSpecApprovalTx(ctx, tx, id)
+}
+
+// personPlanApprovalClaimKey names the claim row that names the task's last
+// approval event of a person. The parts are length-framed, so no other
+// workspace and task name the same key.
+func personPlanApprovalClaimKey(ws, taskID string) string {
+	return "person-plan-approval:" + strconv.Itoa(len(ws)) + ":" + ws + ":" + strconv.Itoa(len(taskID)) + ":" + taskID
+}
+
+// appendPlanApprovalTx appends the approval event of version. A person's event
+// is also named on the task's claim row, so the next approval sees it even
+// when the commit released the task lock before the event was visible.
+func appendPlanApprovalTx(ctx context.Context, tx *sql.Tx, id string, version int) error {
+	event := store.PlanApprovedEvent(id, version)
+	if !store.PersonActs(ctx) {
+		return taskEvent(ctx, tx, event)
+	}
+	ws := documentWorkspace(ctx)
+	key := personPlanApprovalClaimKey(ws, id)
+	if _, _, err := awaitClaimedRecord(ctx, tx, key, ws, id); err != nil {
+		return err
+	}
+	if err := taskEvent(ctx, tx, event); err != nil {
+		return err
+	}
+	appended, err := lastInsertedRecord(ctx, tx, claimedEventsTable, ws, true)
+	if err != nil {
+		return err
+	}
+	return recordClaimedRecord(ctx, tx, key, appended)
+}
+
+// recordPersonPlanApprovalTx gives an already approved version the approval
+// event of the acting person when it has none. The caller holds the task's
+// operation lock. A claimed event that stays invisible is an error, never
+// read as a missing approval.
+func recordPersonPlanApprovalTx(ctx context.Context, tx *sql.Tx, id string, version int) error {
+	if !store.PersonActs(ctx) {
+		return nil
+	}
+	ws := documentWorkspace(ctx)
+	if _, _, err := awaitClaimedRecord(ctx, tx, personPlanApprovalClaimKey(ws, id), ws, id); err != nil {
+		return err
+	}
+	recorded, err := personPlanApprovalTx(ctx, tx, ws, id, version)
+	if err != nil || recorded {
+		return err
+	}
+	return appendPlanApprovalTx(ctx, tx, id, version)
+}
+
+// personPlanApprovalTx reports whether the task's history holds a person's
+// approval of exactly version. A failed read is an error, never an answer.
+func personPlanApprovalTx(ctx context.Context, tx *sql.Tx, ws, taskID string, version int) (bool, error) {
+	rows, err := documentRows(ctx, tx, `SELECT payload_json FROM events_columnstore WHERE workspace_id=? AND event_shard_key=? AND task_id=event_shard_key AND kind=? AND actor_role=?`,
+		ws, taskID, store.PlanApprovedEventKind, string(core.ActorUser))
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	found := false
+	for rows.Next() {
+		var payload []byte
+		if err := rows.Scan(&payload); err != nil {
+			return false, err
+		}
+		found = found || store.PlanApprovedPayloadNames(payload, version)
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	return found, nil
 }
 
 // finishSpecApprovalTx applies what every plan approval does after its version

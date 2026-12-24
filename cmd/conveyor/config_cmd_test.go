@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
@@ -83,6 +84,51 @@ func TestConfigExportImportRoundTripsContextualSettings(t *testing.T) {
 		t.Fatalf("import output = %q", output.String())
 	}
 	assertContextualCLIConfig(t, imported, "import")
+}
+
+// The import reads its file strictly, so the retired plan approval setting is
+// refused by name before any request. The same file without it is sent.
+func TestConfigImportRejectsRetiredPlanSetting(t *testing.T) {
+	document := cliContextualWorkspaceDocument()
+	var requests, saves atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if r.Method == http.MethodPut {
+			saves.Add(1)
+			_ = json.NewEncoder(w).Encode(config.UpdateReceipt{VersionedDocument: config.VersionedDocument{Document: document, Version: 8}, EventID: 9})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(config.VersionedDocument{Document: document, Version: 7})
+	}))
+	defer srv.Close()
+	isolateConveyorEnv(t)
+	t.Setenv("CONVEYOR_ADDR", srv.URL)
+	t.Setenv("CONVEYOR_API_TOKEN", "secret-token")
+	previousWorkspace := workspaceFlag
+	workspaceFlag = "demo"
+	defer func() { workspaceFlag = previousWorkspace }()
+
+	clean, err := yaml.Marshal(document)
+	if err != nil {
+		t.Fatal(err)
+	}
+	importFile := func(extra string) error {
+		policy := "risk_policy:\n  mode: enforce\n  tiers:\n    low: {agent_reviews: 1, human_approvals: 0" + extra + "}\n    medium: {agent_reviews: 1, human_approvals: 1}\n    high: {agent_reviews: 2, human_approvals: 2}\n"
+		command := configCmd()
+		command.SetArgs([]string{"import", "-"})
+		command.SetIn(strings.NewReader(string(clean) + policy))
+		command.SetOut(&bytes.Buffer{})
+		return command.Execute()
+	}
+	if err := importFile(", auto_approve_plan: true"); err == nil || !strings.Contains(err.Error(), "field auto_approve_plan not found") {
+		t.Fatalf("import with the retired setting err=%v, want a refusal that names it", err)
+	}
+	if requests.Load() != 0 {
+		t.Fatalf("refused import sent %d requests", requests.Load())
+	}
+	if err := importFile(""); err != nil || saves.Load() != 1 {
+		t.Fatalf("clean import err=%v saves=%d, want one", err, saves.Load())
+	}
 }
 
 func TestConfigImportRefusesInvalidRecovery(t *testing.T) {

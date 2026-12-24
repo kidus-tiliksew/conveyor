@@ -413,9 +413,9 @@ func (d *Dispatcher) dispatchSnapshot(ctx context.Context, task core.Task, check
 		return err
 	}
 	if task.State == core.TaskAwaiting && task.GateKind == core.GateKindPlanApproval {
-		updated, advanced, autoErr := d.maybeAutoApprovePlanAtGate(ctx, task)
-		if autoErr != nil {
-			return autoErr
+		updated, advanced, recoverErr := d.recoverPersonPlanAtGate(ctx, task)
+		if recoverErr != nil {
+			return recoverErr
 		}
 		if !advanced {
 			return nil
@@ -2347,9 +2347,8 @@ func (d *Dispatcher) handleIntervention(ctx context.Context, task core.Task, lat
 // never keeps the task at the gate: the transition and the dispatch come
 // first, and the failure is returned after them.
 func (d *Dispatcher) approvePlanAtGate(ctx context.Context, task core.Task, spec core.SpecVersion, committed *bool) error {
-	// Recovery path when spec.Approved is already true: this also finishes
-	// operator approvals that already committed before transitioning out of
-	// plan_approval.
+	// The version can already be approved without a person's approval event.
+	// This act then adds that event and keeps the earlier history.
 	var children []core.Task
 	var err, childRead error
 	if spec.LegacyGate {
@@ -2368,7 +2367,13 @@ func (d *Dispatcher) approvePlanAtGate(ctx context.Context, task core.Task, spec
 	// The approval recorded planning completed with the version; the
 	// command's move covers a legacy materializing approval and is a
 	// no-op otherwise (component-task-lifecycle invariant 54).
-	if err = d.transitionPlan(ctx, task.ID, core.TaskInterventionApproveSpec, core.StageImplement, "", &taskops.PlanStateMove{To: core.PlanCompleted, Cause: core.PlanCausePlanApproved}); err != nil {
+	// The move names the approved version, so a plan that replaced it after
+	// the approval stays at the gate for its own decision.
+	outcome, err := d.transitionPlanVersionOutcome(ctx, task.ID, core.TaskInterventionApproveSpec, core.StageImplement, "", &taskops.PlanStateMove{To: core.PlanCompleted, Cause: core.PlanCausePlanApproved}, nil, spec.Version)
+	if err == nil && outcome.NoOp {
+		err = d.planApprovalOvertaken(ctx, outcome.Task, spec.Version)
+	}
+	if err != nil {
 		if childRead == nil {
 			return err
 		}
@@ -2383,79 +2388,44 @@ func (d *Dispatcher) approvePlanAtGate(ctx context.Context, task core.Task, spec
 	return errors.Join(childRead, err)
 }
 
-// maybeAutoApprovePlanAtGate evaluates whether an enforcing task waiting at
-// plan_approval qualifies for opt-in auto_approve_plan advancement and, if so,
-// atomically approves the latest spec version and transitions the task to
-// implementation. It returns (updatedTask, true, nil) only when it advanced
-// the task out of plan_approval.
-func (d *Dispatcher) maybeAutoApprovePlanAtGate(ctx context.Context, task core.Task) (core.Task, bool, error) {
+// planApprovalOvertaken names why the move after a plan approval changed
+// nothing. A replaced version gets the refusal that a stale approval gets. A
+// task that already left the gate gets the ordinary transition refusal.
+func (d *Dispatcher) planApprovalOvertaken(ctx context.Context, current core.Task, version int) error {
+	latest, found, err := d.Store.GetLatestSpecVersion(ctx, current.ID)
+	if err != nil {
+		return err
+	}
+	if found && latest.Version == version {
+		if _, err := core.TransitionTask(current.State, core.TaskInterventionApproveSpec); err != nil {
+			return err
+		}
+	}
+	return fmt.Errorf("spec version %d for task %s not found or superseded", version, current.ID)
+}
+
+// recoverPersonPlanAtGate finishes a person's plan approval that committed
+// before the task left the plan gate. It approves nothing itself: it advances
+// only when the latest version is approved and the task's history holds a
+// person's approval of exactly that version. A failed read of that history is
+// returned and never taken as an answer. It returns (updatedTask, true, nil)
+// only when it moved the task out of the gate.
+func (d *Dispatcher) recoverPersonPlanAtGate(ctx context.Context, task core.Task) (core.Task, bool, error) {
 	if !task.SetupContract.Risk.Enforcing() {
 		return task, false, nil
 	}
 	spec, found, err := d.Store.GetLatestSpecVersion(ctx, task.ID)
-	if err != nil || !found {
+	if err != nil || !found || !spec.Approved {
 		return task, false, err
 	}
-	if !spec.Approved {
-		orders, err := d.Store.ListTaskRiskOrders(ctx, task.ID)
-		if err != nil {
-			return task, false, err
-		}
-		if store.PlanApprovalRiskRefusal(task, orders, spec.Version) != nil {
-			return task, false, nil
-		}
-		hasCompletedPlanOrder := false
-		for _, ro := range orders {
-			if ro.Subject.Kind() == riskpolicy.RiskSubjectPlan && ro.Subject.PlanVersion == spec.Version && ro.Order.State == core.WorkOrderCompleted {
-				hasCompletedPlanOrder = true
-				break
-			}
-		}
-		if !hasCompletedPlanOrder {
-			return task, false, nil
-		}
-		ratings, err := d.Store.ListTaskRiskRatings(ctx, task.ID)
-		if err != nil {
-			return task, false, err
-		}
-		planTier, ok := store.PlanAutoApproveTier(task, spec.Version, ratings)
-		if !ok {
-			return task, false, nil
-		}
-		committed, err := d.Store.AutoApproveSpecVersionIfUnapproved(ctx, task.ID, spec.Version, map[string]any{
-			"plan_version": spec.Version,
-			"tier":         string(planTier),
-			"policy":       "auto_approve_plan",
-		})
-		if err != nil {
-			var refusal *store.PlanRiskRatingOpenError
-			if errors.As(err, &refusal) {
-				return task, false, nil
-			}
-			return task, false, err
-		}
-		if !committed {
-			current, getErr := d.Store.GetTask(ctx, task.ID)
-			if getErr != nil {
-				return task, false, getErr
-			}
-			if current.State != core.TaskAwaiting || current.GateKind != core.GateKindPlanApproval {
-				return current, false, nil
-			}
-			latest, latestFound, latestErr := d.Store.GetLatestSpecVersion(ctx, task.ID)
-			if latestErr != nil {
-				return current, false, latestErr
-			}
-			if !latestFound || latest.Version != spec.Version || !latest.Approved {
-				return current, false, nil
-			}
-			spec = latest
-		}
+	events, err := d.Store.ListCompactEvents(ctx, task.ID)
+	if err != nil {
+		return task, false, err
+	}
+	if !store.HasPersonPlanApproval(events, task.ID, spec.Version) {
+		return task, false, nil
 	}
 
-	// Recovery path when spec.Approved is already true: this also finishes
-	// operator approvals that already committed before transitioning out of
-	// plan_approval.
 	var children []core.Task
 	var childRead error
 	if spec.LegacyGate {
@@ -2616,7 +2586,9 @@ func (d *Dispatcher) pendingSpecGate(
 	if !ok {
 		return core.SpecVersion{}, false, nil
 	}
-	if spec.Approved {
+	// A version that no person approved still waits for one, even when the
+	// retired automatic path set its approved bit.
+	if spec.Approved && store.HasPersonPlanApproval(events, task.ID, spec.Version) {
 		return core.SpecVersion{}, false, nil
 	}
 	return spec, true, nil

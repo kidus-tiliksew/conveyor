@@ -487,41 +487,178 @@ func RunPlanRiskOrderConformance(t *testing.T, x Fixture) {
 		}
 	})
 
-	t.Run("AutoApproveSpecVersionIfUnapproved", func(t *testing.T) {
-		task := newTask(riskpolicy.ModeEnforce, core.TaskRunning, core.StageSpec)
-		task.SetupContract.Risk.Tiers.Low.AutoApprovePlan = true
-		requireOK(t, st.CreateTask(ctx, task))
-		mustSubmit(t, task.ID)
-		order := requireOrders(t, task.ID, 1)[0]
-		rate(t, task.ID, order.Order.ID, "auto-approve", riskpolicy.TierLow)
-
-		committed, err := st.AutoApproveSpecVersionIfUnapproved(ctx, task.ID, 1, map[string]any{
-			"plan_version": 1,
-			"tier":         "low",
-			"policy":       "auto_approve_plan",
-		})
+	// planHistory is everything a repeated approval must leave alone.
+	type planHistory struct {
+		Task   core.Task
+		Spec   core.SpecVersion
+		Events []core.Event
+	}
+	history := func(t *testing.T, taskID string) planHistory {
+		t.Helper()
+		task, err := st.GetTask(ctx, taskID)
 		requireOK(t, err)
-		if !committed {
-			t.Fatal("expected AutoApproveSpecVersionIfUnapproved to commit on unapproved plan_approval task")
+		spec, found, err := st.GetLatestSpecVersion(ctx, taskID)
+		requireOK(t, err)
+		if !found {
+			t.Fatalf("task %s has no plan version", taskID)
 		}
-		committedAgain, err := st.AutoApproveSpecVersionIfUnapproved(ctx, task.ID, 1, map[string]any{
-			"plan_version": 1,
-			"tier":         "low",
-			"policy":       "auto_approve_plan",
-		})
+		events, err := st.ListEvents(ctx, taskID)
 		requireOK(t, err)
-		if committedAgain {
-			t.Fatal("expected repeated AutoApproveSpecVersionIfUnapproved to return committed=false")
+		return planHistory{Task: task, Spec: spec, Events: events}
+	}
+	// approvals counts the approval events of one version by role.
+	approvals := func(events []core.Event, version int) (people, others int) {
+		for _, event := range events {
+			if event.Kind != store.PlanApprovedEventKind || !store.PlanApprovedPayloadNames(event.Payload, version) {
+				continue
+			}
+			if event.ActorRole == core.ActorUser {
+				people++
+			} else {
+				others++
+			}
+		}
+		return people, others
+	}
+	// addedApproval requires that after is before plus one approval of version
+	// by the suite's person, with every other record unchanged.
+	addedApproval := func(t *testing.T, before, after planHistory, version int) {
+		t.Helper()
+		if len(after.Events) != len(before.Events)+1 {
+			t.Fatalf("events %d -> %d, want one more", len(before.Events), len(after.Events))
+		}
+		added := after.Events[len(after.Events)-1]
+		if added.Kind != store.PlanApprovedEventKind || added.ActorID != store.UserActorID(person.OwnerUserID) || added.ActorRole != core.ActorUser || !store.PlanApprovedPayloadNames(added.Payload, version) {
+			t.Fatalf("added event=%+v, want the person's approval of version %d", added, version)
+		}
+		after.Events = after.Events[:len(before.Events)]
+		if !reflect.DeepEqual(before, after) {
+			t.Fatalf("the person's approval changed an earlier record:\nbefore %+v\nafter  %+v", before, after)
+		}
+	}
+
+	t.Run("PersonEvidenceOnce", func(t *testing.T) {
+		// A version that only a system actor approved keeps its approval
+		// time, plan state, and history, and gains one event of the person.
+		task := planningTask(t, riskpolicy.ModeEnforce)
+		mustSubmit(t, task.ID)
+		rate(t, task.ID, requireOrders(t, task.ID, 1)[0].Order.ID, "evidence-once", riskpolicy.TierLow)
+		requireOK(t, st.ApproveSpecVersion(ctx, task.ID, 1))
+		seeded := history(t, task.ID)
+		if people, others := approvals(seeded.Events, 1); people != 0 || others != 1 || !seeded.Spec.Approved || seeded.Task.PlanState != core.PlanCompleted {
+			t.Fatalf("system approval: people=%d others=%d spec=%+v plan=%s", people, others, seeded.Spec, seeded.Task.PlanState)
+		}
+		requireOK(t, st.ApproveSpecVersion(personCtx, task.ID, 1))
+		once := history(t, task.ID)
+		addedApproval(t, seeded, once, 1)
+		requireOK(t, st.ApproveSpecVersion(personCtx, task.ID, 1))
+		if twice := history(t, task.ID); !reflect.DeepEqual(once, twice) {
+			t.Fatalf("a repeated approval changed a record:\nbefore %+v\nafter  %+v", once, twice)
+		}
+
+		// A first approval by a person writes the whole approval once.
+		first := planningTask(t, riskpolicy.ModeRecord)
+		mustSubmit(t, first.ID)
+		requireOK(t, st.ApproveSpecVersion(personCtx, first.ID, 1))
+		approved := history(t, first.ID)
+		if people, others := approvals(approved.Events, 1); people != 1 || others != 0 || !approved.Spec.Approved || approved.Spec.ApprovedAt.IsZero() || approved.Task.PlanState != core.PlanCompleted {
+			t.Fatalf("person's approval: people=%d others=%d spec=%+v plan=%s", people, others, approved.Spec, approved.Task.PlanState)
+		}
+		requireOK(t, st.ApproveSpecVersion(personCtx, first.ID, 1))
+		if again := history(t, first.ID); !reflect.DeepEqual(approved, again) {
+			t.Fatalf("a repeated first approval changed a record:\nbefore %+v\nafter  %+v", approved, again)
+		}
+
+		// A task that already left the gate after a system approval keeps its
+		// state and history on a fresh read, and gets no person's event.
+		departed := planningTask(t, riskpolicy.ModeEnforce)
+		mustSubmit(t, departed.ID)
+		rate(t, departed.ID, requireOrders(t, departed.ID, 1)[0].Order.ID, "evidence-departed", riskpolicy.TierLow)
+		requireOK(t, st.ApproveSpecVersion(ctx, departed.ID, 1))
+		outcome, err := taskops.New(st).Perform(ctx, departed.ID, taskops.Command{Kind: core.TaskInterventionApproveSpec, NextStage: core.StageImplement, ProjectStages: true,
+			PlanState: &taskops.PlanStateMove{To: core.PlanCompleted, Cause: core.PlanCausePlanApproved}, ApprovedPlanVersion: 1})
+		requireOK(t, err)
+		if outcome.NoOp {
+			t.Fatal("the seeded task did not leave the gate")
+		}
+		left := history(t, departed.ID)
+		if people, others := approvals(left.Events, 1); people != 0 || others != 1 || left.Task.State != core.TaskQueued || left.Task.NextStage != core.StageImplement {
+			t.Fatalf("departed task: people=%d others=%d task=%+v", people, others, left.Task)
+		}
+		if x.Backend.IsDurable() {
+			_, err := st.ReconcileQueuedTasks(ctx)
+			requireOK(t, err)
+		}
+		if fresh := history(t, departed.ID); !reflect.DeepEqual(left, fresh) {
+			t.Fatalf("a departed task changed:\nbefore %+v\nafter  %+v", left, fresh)
+		}
+	})
+
+	t.Run("LegacyPersonEvidenceOnce", func(t *testing.T) {
+		for _, tc := range []struct {
+			name          string
+			decomposition string
+			children      int
+		}{
+			{name: "empty", decomposition: `[]`},
+			{name: "two children", children: 2, decomposition: `[{"id":"SUB-1","repo":"` + repo + `","summary":"First child"},{"id":"SUB-2","repo":"` + repo + `","summary":"Second child"}]`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				task := planningTask(t, riskpolicy.ModeEnforce)
+				spec, err := st.CreateSpecVersion(ctx, core.SpecVersion{TaskID: task.ID, Content: plan, Acceptance: []byte(`[]`), Decomposition: []byte(tc.decomposition), LegacyGate: true})
+				requireOK(t, err)
+				_, err = taskops.New(st).Perform(ctx, task.ID, taskops.Command{Kind: core.TaskGateSpec, RecoveryStage: core.StageImplement, ProjectStages: true,
+					PlanState: &taskops.PlanStateMove{To: core.PlanAwaitingApproval, Cause: core.PlanCausePlanSubmitted}})
+				requireOK(t, err)
+				rate(t, task.ID, requireOrders(t, task.ID, spec.Version)[0].Order.ID, "legacy-evidence-"+tc.name, riskpolicy.TierLow)
+				childIDs := func(children []core.Task) []string {
+					ids := make([]string, 0, len(children))
+					for _, child := range children {
+						ids = append(ids, child.ID)
+					}
+					return ids
+				}
+				seededChildren, err := st.ApproveSpecVersionAndMaterialize(ctx, task.ID, spec.Version)
+				requireOK(t, err)
+				want := childIDs(seededChildren)
+				if len(want) != tc.children {
+					t.Fatalf("children=%v, want %d", want, tc.children)
+				}
+				seeded := history(t, task.ID)
+				if people, others := approvals(seeded.Events, spec.Version); people != 0 || others != 1 {
+					t.Fatalf("system approval: people=%d others=%d", people, others)
+				}
+				// Recovery under a person's request finishes an approval and
+				// never records one.
+				recovered, materialized, err := st.MaterializeApprovedSpecVersionAtGate(personCtx, task.ID, spec.Version)
+				requireOK(t, err)
+				if !materialized || !slices.Equal(childIDs(recovered), want) {
+					t.Fatalf("recovery materialized=%t children=%v, want %v", materialized, childIDs(recovered), want)
+				}
+				if after := history(t, task.ID); !reflect.DeepEqual(seeded, after) {
+					t.Fatalf("recovery changed a record:\nbefore %+v\nafter  %+v", seeded, after)
+				}
+				approved, err := st.ApproveSpecVersionAndMaterialize(personCtx, task.ID, spec.Version)
+				requireOK(t, err)
+				once := history(t, task.ID)
+				addedApproval(t, seeded, once, spec.Version)
+				repeated, err := st.ApproveSpecVersionAndMaterialize(personCtx, task.ID, spec.Version)
+				requireOK(t, err)
+				if !slices.Equal(childIDs(approved), want) || !slices.Equal(childIDs(repeated), want) {
+					t.Fatalf("children changed: first %v, repeat %v, want %v", childIDs(approved), childIDs(repeated), want)
+				}
+				if twice := history(t, task.ID); !reflect.DeepEqual(once, twice) {
+					t.Fatalf("a repeated approval changed a record:\nbefore %+v\nafter  %+v", once, twice)
+				}
+			})
 		}
 	})
 
 	t.Run("ConditionalPlanApprovalCompletion", func(t *testing.T) {
-		task := newTask(riskpolicy.ModeEnforce, core.TaskRunning, core.StageSpec)
-		task.SetupContract.Risk.Tiers.Low.AutoApprovePlan = true
-		requireOK(t, st.CreateTask(ctx, task))
+		task := planningTask(t, riskpolicy.ModeEnforce)
 		mustSubmit(t, task.ID)
 		order := requireOrders(t, task.ID, 1)[0]
-		rate(t, task.ID, order.Order.ID, "auto-approve-v1", riskpolicy.TierLow)
+		rate(t, task.ID, order.Order.ID, "conditional-v1", riskpolicy.TierLow)
 
 		// Before approval, MaterializeApprovedSpecVersionAtGate is a no-op.
 		children, materialized, err := st.MaterializeApprovedSpecVersionAtGate(ctx, task.ID, 1)
@@ -530,15 +667,7 @@ func RunPlanRiskOrderConformance(t *testing.T, x Fixture) {
 			t.Fatalf("expected no-op before approval, materialized=%v children=%d", materialized, len(children))
 		}
 
-		committed, err := st.AutoApproveSpecVersionIfUnapproved(ctx, task.ID, 1, map[string]any{
-			"plan_version": 1,
-			"tier":         "low",
-			"policy":       "auto_approve_plan",
-		})
-		requireOK(t, err)
-		if !committed {
-			t.Fatal("expected v1 auto-approval to commit")
-		}
+		requireOK(t, st.ApproveSpecVersion(personCtx, task.ID, 1))
 
 		// Redirect and attach replacement plan v2 before completion runs.
 		_, err = taskops.New(st).Perform(ctx, task.ID, taskops.Command{
@@ -580,13 +709,33 @@ func RunPlanRiskOrderConformance(t *testing.T, x Fixture) {
 		if after.State != core.TaskAwaiting || after.GateKind != core.GateKindPlanApproval || after.PlanState != core.PlanAwaitingApproval {
 			t.Fatalf("expected task to remain awaiting v2 approval, got=%+v", after)
 		}
+
+		// The same two calls for the approved current version do their work.
+		current := planningTask(t, riskpolicy.ModeEnforce)
+		mustSubmit(t, current.ID)
+		rate(t, current.ID, requireOrders(t, current.ID, 1)[0].Order.ID, "conditional-current", riskpolicy.TierLow)
+		requireOK(t, st.ApproveSpecVersion(personCtx, current.ID, 1))
+		if _, materialized, err = st.MaterializeApprovedSpecVersionAtGate(ctx, current.ID, 1); err != nil || !materialized {
+			t.Fatalf("current version materialized=%t err=%v", materialized, err)
+		}
+		outcome, err = taskops.New(st).Perform(ctx, current.ID, taskops.Command{
+			Kind:                core.TaskInterventionApproveSpec,
+			NextStage:           core.StageImplement,
+			ProjectStages:       true,
+			PlanState:           &taskops.PlanStateMove{To: core.PlanCompleted, Cause: core.PlanCausePlanApproved},
+			ApprovedPlanVersion: 1,
+		})
+		requireOK(t, err)
+		if outcome.NoOp || outcome.Task.State != core.TaskQueued || outcome.Task.NextStage != core.StageImplement {
+			t.Fatalf("current version outcome=%+v, want the move to implementation", outcome)
+		}
 	})
 
 	if !st.IsDurable() {
 		return
 	}
 
-	t.Run("ReconcileQueuedTasksPicksUpPlanApprovalWithCompletedLowRating", func(t *testing.T) {
+	t.Run("ReconcilePersonPlanOnly", func(t *testing.T) {
 		dispatchJob := func(t *testing.T, taskID string) (logqueue.Job, eventlog.StreamID) {
 			t.Helper()
 			stream := logqueue.StreamFor(queue.DispatchTaskArgs{}.Kind(), taskID)
@@ -604,51 +753,91 @@ func RunPlanRiskOrderConformance(t *testing.T, x Fixture) {
 			requireOK(t, err)
 		}
 
-		eligible := newTask(riskpolicy.ModeEnforce, core.TaskRunning, core.StageSpec)
-		eligible.SetupContract.Risk.Tiers.Low.AutoApprovePlan = true
-		requireOK(t, st.CreateTask(ctx, eligible))
-		mustSubmit(t, eligible.ID)
-		eligibleOrder := requireOrders(t, eligible.ID, 1)[0]
-		rate(t, eligible.ID, eligibleOrder.Order.ID, "reconcile-low", riskpolicy.TierLow)
-		finishDispatch(t, eligible.ID)
-		if job, _ := dispatchJob(t, eligible.ID); job.Active() {
-			t.Fatalf("expected no active dispatch job before reconcile, got %+v", job)
+		// atGate files an enforcing task whose current plan has a completed
+		// low rating, and drains the wake that the rating enqueued.
+		atGate := func(t *testing.T, session string) core.Task {
+			t.Helper()
+			task := planningTask(t, riskpolicy.ModeEnforce)
+			mustSubmit(t, task.ID)
+			rate(t, task.ID, requireOrders(t, task.ID, 1)[0].Order.ID, session, riskpolicy.TierLow)
+			if job, _ := dispatchJob(t, task.ID); !job.Active() {
+				t.Fatalf("the completed rating enqueued no dispatch for %s: %+v", task.ID, job)
+			}
+			finishDispatch(t, task.ID)
+			return task
+		}
+		// replaced redirects a task and attaches the next plan version, rated
+		// low, then drains the wakes.
+		replaced := func(t *testing.T, taskID, session string) {
+			t.Helper()
+			_, err := taskops.New(st).Perform(ctx, taskID, taskops.Command{Kind: core.TaskInterventionRedirect, NextStage: core.StageSpec, ProjectStages: true,
+				PlanState: &taskops.PlanStateMove{To: core.PlanNeeded, Cause: core.PlanCausePlanRedirected}})
+			requireOK(t, err)
+			attach(t, taskID, "replacement-"+taskID)
+			rate(t, taskID, requireOrders(t, taskID, 1, 2)[1].Order.ID, session, riskpolicy.TierLow)
+			finishDispatch(t, taskID)
+		}
+		systemApproval := func(t *testing.T, taskID string, version int) {
+			t.Helper()
+			requireOK(t, st.ApproveSpecVersion(ctx, taskID, version))
+			requireOK(t, st.AppendEvent(ctx, core.Event{TaskID: taskID, Kind: "plan.auto_approved", Payload: core.JSONPayload(map[string]any{"plan_version": version, "tier": "low"})}))
 		}
 
-		held := newTask(riskpolicy.ModeEnforce, core.TaskRunning, core.StageSpec)
-		held.SetupContract.Risk.Tiers.Low.AutoApprovePlan = false
-		requireOK(t, st.CreateTask(ctx, held))
-		mustSubmit(t, held.ID)
-		heldOrder := requireOrders(t, held.ID, 1)[0]
-		rate(t, held.ID, heldOrder.Order.ID, "reconcile-held", riskpolicy.TierLow)
-		finishDispatch(t, held.ID)
+		unapproved := atGate(t, "reconcile-unapproved")
+		approved := atGate(t, "reconcile-person")
+		requireOK(t, st.ApproveSpecVersion(personCtx, approved.ID, 1))
+		stranded := atGate(t, "reconcile-stranded")
+		systemApproval(t, stranded.ID, 1)
+		// A person approved version 1 only, and version 2 holds the approved
+		// bit without a person.
+		earlier := atGate(t, "reconcile-earlier-1")
+		requireOK(t, st.ApproveSpecVersion(personCtx, earlier.ID, 1))
+		replaced(t, earlier.ID, "reconcile-earlier-2")
+		systemApproval(t, earlier.ID, 2)
+		// A person approved version 1 only, and version 2 is unapproved.
+		superseded := atGate(t, "reconcile-superseded-1")
+		requireOK(t, st.ApproveSpecVersion(personCtx, superseded.ID, 1))
+		replaced(t, superseded.ID, "reconcile-superseded-2")
 
+		waiting := map[string]string{"unapproved": unapproved.ID, "stranded": stranded.ID, "earlier version only": earlier.ID, "replaced": superseded.ID}
+		heads := map[string]eventlog.Version{}
+		for name, id := range waiting {
+			job, _ := dispatchJob(t, id)
+			if job.Active() {
+				t.Fatalf("%s task %s has an active dispatch before reconcile: %+v", name, id, job)
+			}
+			heads[id] = job.Head
+		}
+		if job, _ := dispatchJob(t, approved.ID); job.Active() {
+			t.Fatalf("approved task has an active dispatch before reconcile: %+v", job)
+		}
 		reconcileCtx, repairs := countReconciled(ctx, st)
+		for pass := 1; pass <= 2; pass++ {
+			_, err := st.ReconcileQueuedTasks(reconcileCtx)
+			requireOK(t, err)
+			if got, err := repairs(approved.ID); err != nil || got != 1 {
+				t.Fatalf("pass %d: person-approved repairs=%d err=%v, want 1", pass, got, err)
+			}
+			if job, _ := dispatchJob(t, approved.ID); !job.Active() {
+				t.Fatalf("pass %d: person-approved task has no active dispatch: %+v", pass, job)
+			}
+			for name, id := range waiting {
+				if got, err := repairs(id); err != nil || got != 0 {
+					t.Fatalf("pass %d: %s repairs=%d err=%v, want 0", pass, name, got, err)
+				}
+				if job, _ := dispatchJob(t, id); job.Active() || job.Head != heads[id] {
+					t.Fatalf("pass %d: %s dispatch stream moved: %+v, want head %v", pass, name, job, heads[id])
+				}
+				finishDispatch(t, id)
+			}
+		}
+
+		// The person's own approval of the stranded version is what admits it.
+		requireOK(t, st.ApproveSpecVersion(personCtx, stranded.ID, 1))
 		_, err := st.ReconcileQueuedTasks(reconcileCtx)
 		requireOK(t, err)
-
-		gotEligible, err := repairs(eligible.ID)
-		requireOK(t, err)
-		if gotEligible != 1 {
-			t.Fatalf("eligible task %s repairs=%d, want 1", eligible.ID, gotEligible)
-		}
-		if job, _ := dispatchJob(t, eligible.ID); !job.Active() {
-			t.Fatalf("expected active dispatch job after reconcile for %s, got %+v", eligible.ID, job)
-		}
-		gotHeld, err := repairs(held.ID)
-		requireOK(t, err)
-		if gotHeld != 0 {
-			t.Fatalf("held task %s repairs=%d, want 0", held.ID, gotHeld)
-		}
-		if job, _ := dispatchJob(t, held.ID); job.Active() {
-			t.Fatalf("expected no active dispatch job for held task %s, got %+v", held.ID, job)
-		}
-
-		// Reconciling again must not report a second repair.
-		_, err = st.ReconcileQueuedTasks(reconcileCtx)
-		requireOK(t, err)
-		if gotAfter, err := repairs(eligible.ID); err != nil || gotAfter != 1 {
-			t.Fatalf("eligible task %s repairs after second reconcile=%d err=%v, want 1", eligible.ID, gotAfter, err)
+		if got, err := repairs(stranded.ID); err != nil || got != 1 {
+			t.Fatalf("stranded repairs after the person's approval=%d err=%v, want 1", got, err)
 		}
 	})
 }
