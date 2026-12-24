@@ -76,11 +76,6 @@ const (
 	oauthClientKindDynamicRegistration = "dynamic_registration"
 )
 
-// oauthActor is the actor of an open OAuth route. A token or revocation
-// request carries no signed-in person, so the authorization server itself
-// records the act (component-persistence invariant 17).
-func oauthActor() store.Actor { return store.SystemActor("oauth") }
-
 // oauthIssuerFromPublicURL returns the issuer that publicURL names, or false
 // when publicURL is not exactly its own canonical origin (req-mcp-oauth
 // AC-1.1, AC-1.4; component-identity-membership invariant 50; DEC-146(1)).
@@ -1414,7 +1409,6 @@ func (s *Server) exchangeOAuthToken(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	ctx := store.WithActor(r.Context(), oauthActor())
 	grantType := form.Get("grant_type")
 	switch grantType {
 	case "authorization_code", "refresh_token":
@@ -1457,7 +1451,7 @@ func (s *Server) exchangeOAuthToken(w http.ResponseWriter, r *http.Request) {
 		// A metadata-document client is verified again at exchange; the
 		// store holds no registration for it (req-mcp-oauth AC-2.1).
 		if core.IsOAuthMetadataDocumentClientID(clientID) {
-			client, err := s.verifyOAuthClient(ctx, provider, clientID)
+			client, err := s.verifyOAuthClient(r.Context(), provider, clientID)
 			var lookup errOAuthClientLookup
 			if errors.As(err, &lookup) {
 				writeStoreFailure(w, r, lookup.err)
@@ -1472,7 +1466,7 @@ func (s *Server) exchangeOAuthToken(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		pair, err := provider.store.ExchangeOAuthAuthorizationCode(ctx, store.OAuthCodeExchange{Code: code, ClientID: clientID, RedirectURI: redirectURI, Resource: provider.audience(), CodeVerifier: verifier})
+		pair, err := provider.store.ExchangeOAuthAuthorizationCode(r.Context(), store.OAuthCodeExchange{Code: code, ClientID: clientID, RedirectURI: redirectURI, Resource: provider.audience(), CodeVerifier: verifier})
 		if err != nil {
 			// A refused code, and secret-shaped metadata that the process
 			// secret registry now refuses, answer the same OAuth error with
@@ -1495,7 +1489,7 @@ func (s *Server) exchangeOAuthToken(w http.ResponseWriter, r *http.Request) {
 			writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "the refresh token is invalid, expired, or revoked")
 			return
 		}
-		pair, err := provider.store.RefreshOAuthTokens(ctx, store.OAuthRefreshExchange{RefreshToken: refreshToken, ClientID: clientID, Resource: provider.audience()})
+		pair, err := provider.store.RefreshOAuthTokens(r.Context(), store.OAuthRefreshExchange{RefreshToken: refreshToken, ClientID: clientID, Resource: provider.audience()})
 		if err != nil {
 			switch {
 			case errors.Is(err, store.ErrOAuthRefreshTokenReused):
@@ -1537,7 +1531,7 @@ func (s *Server) revokeOAuthToken(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		return
 	}
-	if err := provider.store.RevokeOAuthToken(store.WithActor(r.Context(), oauthActor()), clientID, token); err != nil {
+	if err := provider.store.RevokeOAuthToken(r.Context(), clientID, token); err != nil {
 		writeStoreFailure(w, r, err)
 		return
 	}
