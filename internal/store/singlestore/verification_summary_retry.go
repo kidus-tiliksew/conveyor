@@ -111,7 +111,10 @@ func verificationDeliveryTaskKeysTx(ctx context.Context, tx *sql.Tx, ws, taskID 
 		}
 		keys = append(keys, key)
 	}
-	return keys, rows.Err()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return keys, nil
 }
 
 // verificationDeliveryRetryEventsTx reads the audit events of one person's
@@ -130,5 +133,8 @@ func verificationDeliveryRetryEventsTx(ctx context.Context, tx *sql.Tx, ws, task
 		}
 		events = append(events, event)
 	}
-	return events, rows.Err()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return events, nil
 }
