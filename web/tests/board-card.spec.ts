@@ -1042,14 +1042,16 @@ test('a Companion assignee shows on the card and the assignee filter sends membe
     )
     for (const title of choice.shown) await expect(cardFor(page, title), choice.option).toBeVisible()
   }
-  // Any assignee drops the value. The unfiltered first page can come from the
-  // cache, so a read after the reset, if any, names no assignee.
+  // Any assignee drops the value. The unfiltered columns were opened further
+  // above, so the Board reads their first pages again, with no assignee.
   const readsAtReset = counts.boardReads.length
   await page.getByRole('option', { name: 'Any assignee', exact: true }).click()
   await expect(page.getByRole('option', { name: 'Any assignee', exact: true })).toHaveAttribute('aria-selected', 'true')
   for (const title of ['Rotate the payment keys', 'Build the opt-in stripe', 'Confirm the dashboard proposal']) {
     await expect(cardFor(page, title), 'Any assignee').toBeVisible()
   }
+  await expect.poll(() => counts.boardReads.length).toBeGreaterThan(readsAtReset)
+  expect(lastRead(counts)).toEqual({ lane: '', assignee: null, limit: 30, offset: null })
   expect(counts.boardReads.slice(readsAtReset).filter((read) => read.params.has('assignee'))).toEqual([])
   await page.getByRole('option', { name: relayLabel, exact: true }).click()
   await expect(cardFor(page, 'Rotate the payment keys')).toBeVisible()

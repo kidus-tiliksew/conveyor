@@ -517,7 +517,9 @@ test('saved and arriving filters keep their IDs and titles', async ({ browser, b
       else await expect.poll(() => reads(board)).toEqual(['all 30', 'implement 30 from 30'])
       // A column page carries the same filter as the read of all columns.
       expect(server.reads[1].params.getAll('serves_requirement')).toEqual(['req-beta'])
-      expect(server.reads[1].params.get('updated_after')).toBe(server.reads[0].params.get('updated_after'))
+      const since = server.reads[0].params.get('updated_from')
+      expect(since).toMatch(/^\d{4}-\d{2}-\d{2}T/)
+      expect(server.reads[1].params.get('updated_from')).toBe(since)
 
       await openCategory(page, 'Requirement').then((list) =>
         list.getByRole('option', { name: 'Alpha intake rules' }).click(),
@@ -534,6 +536,8 @@ test('saved and arriving filters keep their IDs and titles', async ({ browser, b
       all.open()
       await cardShown(page, 'Task A001')
       const fresh = await boardEntries(page, 'demo')
+      // The checks below compare with these entries, so one must hold the new cards.
+      expect(fresh.filter((entry) => entry.data?.includes('A001'))).toHaveLength(1)
       page1.open()
       await decode?.release()
       expect(await boardEntries(page, 'demo')).toEqual(fresh)
@@ -656,6 +660,7 @@ test('workspace switch and ready preserve activity', async ({ browser, baseURL }
       all.open()
       await cardShown(page, 'Task O001')
       const fresh = await boardEntries(page, 'other')
+      expect(fresh.filter((entry) => entry.data?.includes('O001'))).toHaveLength(1)
       page1.open()
       await decode?.release()
       expect(await boardEntries(page, 'demo')).toEqual([])
@@ -1036,6 +1041,30 @@ test('Expanded columns follow workspace changes', async ({ browser, baseURL }) =
     await expect(warning(page)).toHaveCount(0)
     await settledAt(page, board, 19)
     expect(server.reads[17].tag).toBeUndefined()
+
+    // The reads are crossed again, and this time the repair fails. The Board
+    // keeps the newest rows that it read, each task once, and says so. The next
+    // refresh reads in full.
+    const planNext = place(planLast, 202, implement[0])
+    server.answer = async (_, route) => {
+      if (server.reads.length === 21) {
+        server.rows.demo = { spec: planNext, implement: [implement[1], implement[4]] }
+        server.etag = '"next"'
+      }
+      if (server.reads.length !== 22) return false
+      await route.fulfill({ status: 500, body: 'internal error' })
+      return true
+    }
+    await changes.activity('I001')
+    await expect(warning(page)).toBeVisible()
+    await settledAt(page, board, 22)
+    expect(await laneIds(page, 'Plan')).toEqual(ids(planNext.slice(0, 210)))
+    await expect(page.locator('a[href$="/I001"]')).toHaveCount(1)
+    await changes.activity('I001')
+    await expect(warning(page)).toHaveCount(0)
+    await settledAt(page, board, 24)
+    expect(server.reads[22].tag).toBeUndefined()
+    expect(await laneIds(page, 'Implement')).toEqual(['I002', 'I005'])
     await close()
   })
 
