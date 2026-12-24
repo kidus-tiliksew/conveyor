@@ -1863,7 +1863,21 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		writeTaskCreateError(w, r, err)
 		return
 	}
-	s.writeTaskJSON(w, r, http.StatusCreated, result.Task)
+	s.writeTaskJSON(w, r, http.StatusCreated, newTaskCreateResponse(result.Task, req.Body))
+}
+
+// taskCreateResponse is the task-creation reply: the task's own fields at the
+// top level, as clients have always read them, and advice on the submitted
+// description when there is any.
+type taskCreateResponse struct {
+	core.Task
+	SizeWarnings []string `json:"size_warnings,omitempty"`
+}
+
+// newTaskCreateResponse measures the submitted body, not the stored one, so a
+// repeated request gets the same advice as the first.
+func newTaskCreateResponse(task core.Task, submittedBody string) taskCreateResponse {
+	return taskCreateResponse{Task: task, SizeWarnings: core.TaskDescriptionWarnings(submittedBody)}
 }
 
 func (s *Server) createTaskWithAttachments(w http.ResponseWriter, r *http.Request) {
@@ -1907,7 +1921,7 @@ func (s *Server) createTaskWithAttachments(w http.ResponseWriter, r *http.Reques
 	if !result.Created {
 		status = http.StatusOK
 	}
-	s.writeTaskJSON(w, r, status, result.Task)
+	s.writeTaskJSON(w, r, status, newTaskCreateResponse(result.Task, req.Body))
 }
 
 func readTaskAttachment(header *multipart.FileHeader) (store.ArtifactUpload, error) {

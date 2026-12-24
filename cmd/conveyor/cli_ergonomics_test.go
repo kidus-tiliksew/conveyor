@@ -7,6 +7,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -268,6 +271,60 @@ func TestTaskNewFlagsAndOmittedBaseBranch(t *testing.T) {
 			}
 			if gotBody != nil {
 				t.Fatalf("expected no HTTP request, got %v", gotBody)
+			}
+		})
+	}
+}
+
+// The command prints what the server said and nothing of its own: an old server
+// sends no advice, so even a detailed description stays quiet. The created line
+// and the exit status never change.
+func TestTaskNewWarnings(t *testing.T) {
+	const created = "created task task-99 (branch feat/x)\n"
+	for _, tc := range []struct {
+		name, reply    string
+		status, exit   int
+		stdout, stderr string
+	}{
+		{"advice", `{"id":"task-99","branch":"feat/x","size_warnings":["First advice.","Second 100% advice."]}`, http.StatusCreated, 0, created, "warning: First advice.\nwarning: Second 100% advice.\n"},
+		{"server without advice", `{"id":"task-99","branch":"feat/x"}`, http.StatusCreated, 0, created, ""},
+		{"refusal", "no such repository\n", http.StatusBadRequest, 1, "", "error: 400 Bad Request: no such repository\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			posts := make(chan string, 4)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				raw, _ := io.ReadAll(r.Body)
+				posts <- r.Method + " " + r.URL.Path + " " + string(raw)
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.reply)
+			}))
+			defer srv.Close()
+			home := t.TempDir()
+			command := exec.Command(os.Args[0], "-test.run=^TestTaskWaitProcessHelper$")
+			command.Dir = t.TempDir()
+			command.Env = append(taskWaitChildEnvironment(),
+				taskWaitHelperEnv+"=1",
+				taskWaitHelperArgsEnv+"="+strings.Join([]string{"--workspace", "demo", "task", "new", "--repo", "conveyor", "-m", "See src/app.ts:42 first."}, "\x1f"),
+				"HOME="+home, "XDG_CONFIG_HOME="+filepath.Join(home, ".config"),
+				"CONVEYOR_ADDR="+srv.URL, "CONVEYOR_API_TOKEN=token",
+			)
+			var stdout, stderr bytes.Buffer
+			command.Stdout, command.Stderr = &stdout, &stderr
+			exit := 0
+			var exitErr *exec.ExitError
+			if err := command.Run(); errors.As(err, &exitErr) {
+				exit = exitErr.ExitCode()
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			if len(posts) != 1 {
+				t.Fatalf("the command sent %d requests, want 1", len(posts))
+			}
+			if post := <-posts; !strings.HasPrefix(post, "POST /v1/tasks ") || !strings.Contains(post, `"body":"See src/app.ts:42 first."`) {
+				t.Fatalf("request = %s", post)
+			}
+			if exit != tc.exit || stdout.String() != tc.stdout || stderr.String() != tc.stderr {
+				t.Errorf("exit %d\nstdout %q\nstderr %q\nwant exit %d\nstdout %q\nstderr %q", exit, stdout.String(), stderr.String(), tc.exit, tc.stdout, tc.stderr)
 			}
 		})
 	}

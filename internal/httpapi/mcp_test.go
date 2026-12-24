@@ -840,6 +840,92 @@ func TestMCPCreateTaskBranchAndConsolidation(t *testing.T) {
 	}
 }
 
+// mcpToolText posts one tools/call through the full handler and returns the
+// text a client reads.
+func (f *crateFixture) mcpToolText(t *testing.T, args map[string]any) (string, bool) {
+	t.Helper()
+	payload := jsonText(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": "create_task", "arguments": args}})
+	request := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(payload))
+	request.Header.Set("Authorization", "Bearer "+f.editor)
+	response := httptest.NewRecorder()
+	f.handler.ServeHTTP(response, request)
+	var envelope struct {
+		Result struct {
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+			IsError bool `json:"isError"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &envelope); err != nil || response.Code != http.StatusOK || len(envelope.Result.Content) != 1 {
+		t.Fatalf("status=%d err=%v body=%s", response.Code, err, response.Body)
+	}
+	return envelope.Result.Content[0].Text, envelope.Result.IsError
+}
+
+// The advice sits beside the task and the created flag. Everything else in the
+// reply stays as clients knew it, on the first call and on a retry.
+func TestMCPTaskWarnings(t *testing.T) {
+	f := newCrateFixture(t)
+	crate := f.createCrate(t, f.editor, map[string]any{"name": "Label work"})
+	require := func(t *testing.T, text string, advice []string, created bool) string {
+		t.Helper()
+		reply, got, present := splitTaskAdvice(t, []byte(text))
+		if present != (advice != nil) || !slices.Equal(got, advice) {
+			t.Fatalf("size_warnings present=%v %q, want %q in %s", present, got, advice, text)
+		}
+		if len(reply) != 2 || string(reply["created"]) != fmt.Sprint(created) || reply["task"] == nil {
+			t.Fatalf("reply holds more than task and created=%v: %s", created, text)
+		}
+		var task core.Task
+		if err := json.Unmarshal(reply["task"], &task); err != nil {
+			t.Fatal(err)
+		}
+		stored, err := f.store.GetTask(f.ctx, task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		requireLegacyTask(t, reply["task"], stored, crate.ID, "Label work", "mcp")
+		return task.ID
+	}
+	args := func(key, body string) map[string]any {
+		return map[string]any{"workspace_id": "alpha", "body": body, "repo": "api", "crate_id": crate.ID, "idempotency_key": key}
+	}
+	records := map[string]taskWarningRecord{}
+	create := func(t *testing.T, key, body string, advice []string) {
+		t.Helper()
+		before := f.notified.Load()
+		text, isError := f.mcpToolText(t, args(key, body))
+		if isError {
+			t.Fatal(text)
+		}
+		records[key] = f.requireCreated(t, before, require(t, text, advice, true), body)
+	}
+	create(t, "warned", warnedTaskBody, warnedTaskAdvice)
+	t.Run("quiet", func(t *testing.T) { create(t, "quiet", quietTaskBody, nil) })
+	t.Run("replay", func(t *testing.T) {
+		for _, call := range []struct {
+			key, body string
+			advice    []string
+		}{{"warned", warnedTaskBody, warnedTaskAdvice}, {"quiet", quietTaskBody, nil}} {
+			record := f.taskWarningRecord(t, records[call.key].task.ID)
+			text, isError := f.mcpToolText(t, args(call.key, call.body))
+			if isError {
+				t.Fatal(text)
+			}
+			if id := require(t, text, call.advice, false); id != record.task.ID {
+				t.Fatalf("retry named task %s, want %s", id, record.task.ID)
+			}
+			f.requireUnchanged(t, call.key+" retry", record)
+			text, isError = f.mcpToolText(t, args(call.key, call.body+"Another src/app.ts.\n"))
+			if !isError || !strings.Contains(text, "idempotency_key is already used by a different task") || strings.Contains(text, "size_warnings") {
+				t.Fatalf("conflicting body: error=%v %s", isError, text)
+			}
+			f.requireUnchanged(t, call.key+" conflict", record)
+		}
+	})
+}
+
 func TestMCPAttachTaskBranchRunsUnderAPersonsCredential(t *testing.T) {
 	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
 	st := store.NewMemory()
@@ -2141,6 +2227,11 @@ func TestMCPToolSchemasNeverEmitNullRequired(t *testing.T) {
 			description, _ := body["description"].(string)
 			if !strings.Contains(description, "GitHub-flavored Markdown") || !strings.Contains(description, "headings and lists") {
 				t.Fatalf("create_task body does not publish structured GFM guidance: %s", data)
+			}
+			for _, requiredText := range []string{"short, plain", "for people", "200 words", "25 words per sentence", "execution plan"} {
+				if !strings.Contains(description, requiredText) {
+					t.Errorf("create_task body help lacks %q: %s", requiredText, description)
+				}
 			}
 		}
 		if tool["name"] == "get_work_order" {
