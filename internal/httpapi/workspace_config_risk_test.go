@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/riskpolicy"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
+	"gopkg.in/yaml.v3"
 )
 
 type riskConfigFixture struct {
@@ -230,13 +232,16 @@ func TestWorkspaceConfigRiskPolicy(t *testing.T) {
 	} {
 		t.Run("refused/"+tc.name, func(t *testing.T) {
 			f := newRiskConfigFixture(t)
-			before := f.backend.record
+			before, beforeBytes := f.backend.record, storedRecordBytes(t, f.backend.record)
 			refused := f.call(t, "operator", http.MethodPut, f.riskBody(t, tc.raw), "")
 			if refused.Code != http.StatusUnprocessableEntity || !strings.Contains(refused.Body.String(), `"field":"`+tc.field+`"`) || strings.Contains(refused.Body.String(), "strict") {
 				t.Fatalf("status=%d body=%s, want 422 naming %s", refused.Code, refused.Body, tc.field)
 			}
 			if f.backend.updates != 0 || !reflect.DeepEqual(f.backend.record, before) {
 				t.Fatalf("a refused save changed the record: updates=%d record=%+v", f.backend.updates, f.backend.record)
+			}
+			if after := storedRecordBytes(t, f.backend.record); !bytes.Equal(after, beforeBytes) {
+				t.Fatalf("a refused save changed the stored record:\n%s\nwant:\n%s", after, beforeBytes)
 			}
 			saved := f.call(t, "operator", http.MethodPut, f.riskBody(t, `{}`), "")
 			if saved.Code != http.StatusOK || f.backend.updates != 1 {
@@ -260,6 +265,23 @@ func TestWorkspaceConfigRiskPolicy(t *testing.T) {
 			}
 		}
 	})
+}
+
+// storedRecordBytes returns a complete versioned record as bytes, which share no
+// map, slice, or pointer with the store, so a later comparison also shows an
+// edit in place. JSON leaves out the fields of older rows and YAML leaves out
+// the install task, so the bytes hold both forms.
+func storedRecordBytes(t *testing.T, record config.VersionedDocument) []byte {
+	t.Helper()
+	asJSON, err := json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	asYAML, err := yaml.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return append(append(asJSON, '\n'), asYAML...)
 }
 
 // requireServedRiskPolicy compares the risk_policy member that a response

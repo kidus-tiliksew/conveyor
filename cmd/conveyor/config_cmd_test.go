@@ -322,7 +322,11 @@ func TestConfigImportRiskModePresence(t *testing.T) {
 		{name: "unknown key", policy: "risk_policy: {mode: record, trusted: true}\n", refusal: "field trusted not found", requests: 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			backend := &cliInstallConfigStore{record: config.VersionedDocument{Version: 5, Document: config.WorkspaceDocument{Workspace: "demo", MaxBounces: 9}}}
+			backend := &cliInstallConfigStore{record: config.VersionedDocument{Version: 5, Document: config.WorkspaceDocument{
+				Workspace: "demo", MaxBounces: 9, StageTimeouts: map[string]string{"implement": "3h"},
+				Repos: []config.Repo{{Name: "app", URL: "https://github.com/owner/before", Base: "main"}},
+			}}}
+			before := configRecordBytes(t, backend.record)
 			server := httpapi.NewServer(store.NewMemory())
 			server.Workspace, server.BearerToken = "demo", "secret-token"
 			server.Deployment = &config.Config{Workspace: "demo", Database: config.Database{Backend: "memory"}}
@@ -364,8 +368,8 @@ func TestConfigImportRiskModePresence(t *testing.T) {
 				if err == nil || !strings.Contains(err.Error(), tc.refusal) {
 					t.Fatalf("import err=%v, want %q", err, tc.refusal)
 				}
-				if len(backend.updates) != 0 || backend.record.Version != 5 || backend.record.Document.MaxBounces != 9 {
-					t.Fatalf("a refused import changed the record: %+v", backend.record)
+				if after := configRecordBytes(t, backend.record); len(backend.updates) != 0 || !bytes.Equal(after, before) {
+					t.Fatalf("a refused import changed the stored record: updates=%d\n%s\nwant:\n%s", len(backend.updates), after, before)
 				}
 				return
 			}
@@ -391,6 +395,23 @@ func TestConfigImportRiskModePresence(t *testing.T) {
 			requireRiskPolicyMember(t, "returned document", read, tc.stored)
 		})
 	}
+}
+
+// configRecordBytes returns a complete versioned record as bytes, which share no
+// map, slice, or pointer with the store, so a later comparison also shows an
+// edit in place. JSON leaves out the fields of older rows and YAML leaves out
+// the install task, so the bytes hold both forms.
+func configRecordBytes(t *testing.T, record config.VersionedDocument) []byte {
+	t.Helper()
+	asJSON, err := json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	asYAML, err := yaml.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return append(append(asJSON, '\n'), asYAML...)
 }
 
 // requireRiskPolicyMember compares the document's risk_policy member with want,

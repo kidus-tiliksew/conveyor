@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -105,10 +106,19 @@ func TestRESTIntakeFreezesRiskPolicy(t *testing.T) {
 		if want := (riskpolicy.Policy{Mode: riskpolicy.ModeRecord, Tiers: tc.tiers}); recorded.SetupContract.Risk == nil || *recorded.SetupContract.Risk != want {
 			t.Fatalf("task filed after saving %s froze %+v, want %+v", tc.raw, recorded.SetupContract.Risk, want)
 		}
+		// The store returns a task that shares its frozen policy with the stored
+		// one, so the bytes are what shows an edit in place.
+		recordedBytes, err := json.Marshal(recorded)
+		if err != nil {
+			t.Fatal(err)
+		}
 		save(`{"mode":"enforce"}`)
 		again, err := st.GetTask(store.WithWorkspace(t.Context(), "demo"), recorded.ID)
 		if err != nil || !reflect.DeepEqual(again, recorded) {
 			t.Fatalf("a later save changed the filed task to %+v, want %+v, err=%v", again, recorded, err)
+		}
+		if againBytes, err := json.Marshal(again); err != nil || !bytes.Equal(againBytes, recordedBytes) {
+			t.Fatalf("a later save changed the stored task:\n%s\nwant:\n%s\nerr=%v", againBytes, recordedBytes, err)
 		}
 		if enforced := createTask(); enforced.SetupContract.Risk == nil || enforced.SetupContract.Risk.Mode != riskpolicy.ModeEnforce {
 			t.Fatalf("the later save did not reach a new task: %+v", enforced.SetupContract.Risk)
