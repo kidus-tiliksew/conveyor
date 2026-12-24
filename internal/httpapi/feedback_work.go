@@ -578,14 +578,18 @@ type lazyFeedbackForge struct {
 	err       error
 }
 
-// admit refuses a GitHub request of a workspace that no longer runs and ends
-// the job that asked for it.
+// admit refuses a GitHub request of a workspace that no longer runs, or whose
+// state is unreadable, and ends the job that asked for it. The refusal reads as
+// a cancelled request, because GitHub gave no answer to keep.
 func (f *lazyFeedbackForge) admit(ctx context.Context) error {
 	err := workspaceOpen(ctx, f.env.archives, f.workspace)
-	if errors.Is(err, errWorkspaceNotVisible) && f.env.stop != nil {
+	if err == nil {
+		return nil
+	}
+	if f.env.stop != nil {
 		f.env.stop()
 	}
-	return err
+	return fmt.Errorf("%w: %w", err, context.Canceled)
 }
 
 func (f *lazyFeedbackForge) acquire(ctx context.Context) (feedback.Forge, error) {

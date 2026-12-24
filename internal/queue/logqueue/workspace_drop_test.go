@@ -135,13 +135,14 @@ type dropRun struct {
 	release chan error
 	live    chan string
 	other   chan string
+	ending  chan struct{}
 	overlap atomic.Int32
 	most    atomic.Int32
 }
 
 func newDropRun(t *testing.T, opts Options, prepare func(*dropRun)) *dropRun {
 	t.Helper()
-	r := &dropRun{log: &dropLog{NotifyingLog: notifyingLog()}, entered: make(chan string, 8), release: make(chan error, 8), live: make(chan string, 8), other: make(chan string, 8)}
+	r := &dropRun{log: &dropLog{NotifyingLog: notifyingLog()}, entered: make(chan string, 8), release: make(chan error, 8), live: make(chan string, 8), other: make(chan string, 8), ending: make(chan struct{})}
 	opts.Workspaces, opts.WorkerID = []string{"ws", "live"}, "replica"
 	r.rt = NewRuntime(r.log, opts)
 	r.rt.Register(queue.Registration{Kind: "demo", RetryDelay: func(int) time.Duration { return time.Nanosecond }, Handle: func(_ context.Context, job queue.Job) error {
@@ -155,7 +156,12 @@ func newDropRun(t *testing.T, opts Options, prepare func(*dropRun)) *dropRun {
 		for most := r.most.Load(); now > most && !r.most.CompareAndSwap(most, now); most = r.most.Load() {
 		}
 		r.entered <- key
-		return <-r.release
+		select {
+		case err := <-r.release:
+			return err
+		case <-r.ending:
+			return nil
+		}
 	}})
 	r.rt.Register(queue.Registration{Kind: "other", Handle: func(_ context.Context, job queue.Job) error {
 		r.other <- job.WorkspaceID
@@ -168,6 +174,8 @@ func newDropRun(t *testing.T, opts Options, prepare func(*dropRun)) *dropRun {
 		t.Fatal(err)
 	}
 	stopRuntimes(t, r.rt)
+	// A case that failed can leave a job held. It ends before the runtime stops.
+	t.Cleanup(func() { close(r.ending) })
 	// Each workspace has a poll loop and an alarm, with one subscription each,
 	// and one worker for each of the two kinds. The cases count them, so all
 	// of them run before a case begins.
@@ -175,6 +183,14 @@ func newDropRun(t *testing.T, opts Options, prepare func(*dropRun)) *dropRun {
 		return subscriptions(r.log.Changes()) == 4 && loopsIn("pollLoop", "alarmLoop", "workerLoop") == 8
 	})
 	return r
+}
+
+// await holds a write until the case releases it, or until the case ends.
+func (r *dropRun) await(write <-chan struct{}) {
+	select {
+	case <-write:
+	case <-r.ending:
+	}
 }
 
 func (r *dropRun) enqueue(t *testing.T, workspace, kind, key string) {
@@ -274,7 +290,7 @@ func TestDropRunning(t *testing.T) {
 			r.log.gate = func(workspace, kind string) {
 				if workspace == "ws" && kind == "claimed" {
 					writing <- struct{}{}
-					<-write
+					r.await(write)
 				}
 			}
 		})
@@ -406,7 +422,7 @@ func TestDropRestoreBarrier(t *testing.T) {
 		r.log.gate = func(workspace, kind string) {
 			if workspace == "ws" && kind == "completed" && held.CompareAndSwap(false, true) {
 				writing <- struct{}{}
-				<-write
+				r.await(write)
 			}
 		}
 	})

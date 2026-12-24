@@ -121,8 +121,10 @@ type startupPRRun struct {
 	// permit admits one pass at a time. Without it a retried pass could read a
 	// task, or read after a rate limit, while the other pass still runs.
 	permit chan struct{}
-	// read holds the tasks GitHub was asked about, whatever it answered.
+	// read holds the tasks GitHub was asked about, whatever it answered. last is
+	// the newest of them.
 	read map[string]bool
+	last string
 	// failed is the latest readiness read that got no answer.
 	failed startupPRFailure
 	// limit is GitHub's own first rate-limited answer.
@@ -166,7 +168,14 @@ func (r *startupPRRun) pass(body func(context.Context) (int, error)) func(contex
 		if r.stopped {
 			return 0, nil
 		}
-		return body(context.WithValue(ctx, startupPRRunKey{}, r))
+		read, err := body(context.WithValue(ctx, startupPRRunKey{}, r))
+		if errors.Is(context.Cause(ctx), errWorkspaceStateRead) {
+			// The refusal ended the pass inside the work of its last task. The
+			// retry must read that task again.
+			delete(r.read, r.last)
+			r.failed = startupPRFailure{}
+		}
+		return read, err
 	}
 }
 
@@ -180,7 +189,7 @@ func (r *startupPRRun) alreadyRead(taskID string) bool { return r != nil && r.re
 // own work fails earlier stays unread for the other pass.
 func (r *startupPRRun) reading(taskID string) {
 	if r != nil {
-		r.read[taskID] = true
+		r.read[taskID], r.last = true, taskID
 	}
 }
 

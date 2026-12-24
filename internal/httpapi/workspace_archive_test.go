@@ -1655,6 +1655,11 @@ func testArchiveFeedbackRequests(t *testing.T) {
 	if calls := h.forge.count(); calls != 0 || h.provider.count() != 0 {
 		t.Fatalf("unreadable state: requests=%d tokens=%d, want none", calls, h.provider.count())
 	}
+	// The refusal is no answer of GitHub, so a fix check keeps no reason for it.
+	_, err := h.server.feedbackJobEnv().lazyForge("alpha").ReadCommit(h.ctx, "acme/app", "heads/main")
+	if _, saves := feedbackFixFailure(h.ctx, err); !errors.Is(err, errWorkspaceStateRead) || saves {
+		t.Fatalf("unreadable state: err=%v saved=%t, want the read error and nothing saved", err, saves)
+	}
 	failing.after.Store(1 << 30)
 	h.server.requestFeedbackAnswers("alpha", missing)
 	h.settle()

@@ -86,7 +86,8 @@ func TestArchivePendingWebhook(t *testing.T) {
 		t.Run(event, func(t *testing.T) {
 			var state webhookState
 			f := newApplierFixture(nil)
-			f.applier.MaxConcurrent = 1
+			// The fixture has started the applier, so its one slot is set here.
+			f.applier.slots = make(chan struct{}, 1)
 			f.archives(&state)
 			delivery := WebhookDelivery{Workspace: "demo", ID: "kept", Event: event, Body: []byte(body)}
 

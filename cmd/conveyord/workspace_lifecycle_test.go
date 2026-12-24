@@ -700,6 +700,8 @@ func TestArchiveConvergence(t *testing.T) {
 	// finds a live workspace both times.
 	r.trace.clear()
 	reading, proceed := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(proceed) })
+	t.Cleanup(release)
 	var once sync.Once
 	gate := func() error {
 		once.Do(func() {
@@ -713,7 +715,7 @@ func TestArchiveConvergence(t *testing.T) {
 	received(t, "the held read", reading)
 	r.archive("alpha", "alpha")
 	r.restore("alpha")
-	close(proceed)
+	release()
 	reached(t, "coalesced cycle misses one catch-up", func() bool { return slices.Contains(r.trace.of("alpha"), "timed reads") })
 	r.beforeStates.Store(nil)
 	r.noise()
@@ -1181,8 +1183,9 @@ func TestArchiveMonitorPoll(t *testing.T) {
 	var requests, tokens int
 	var answer func() error
 	var sleeps func()
+	records := &monitorRecords{Backend: r.st}
 	polls := &monitorPoller{Store: r.st, Dispatcher: r.d, Open: r.lifecycle.open,
-		Service: &monitor.Service{Store: r.st, WorkspaceID: "alpha", Enabled: true, Repositories: map[string]struct{}{"app": {}}},
+		Service: &monitor.Service{Store: records, WorkspaceID: "alpha", Enabled: true, Repositories: map[string]struct{}{"app": {}}},
 		Config:  func(context.Context) (*config.Config, error) { return cfg, nil },
 		Runner: func(context.Context, string, string) (func(context.Context, ...string) ([]byte, error), error) {
 			tokens++
@@ -1216,6 +1219,7 @@ func TestArchiveMonitorPoll(t *testing.T) {
 		sleeps func()
 		// requests is the number of requests that reach GitHub.
 		requests int
+		failures int
 		archived bool
 	}{
 		{"live after one failure", func() error {
@@ -1223,17 +1227,17 @@ func TestArchiveMonitorPoll(t *testing.T) {
 				return failed
 			}
 			return nil
-		}, none, 3, false},
-		{"archive during the wait for a retry", func() error { return failed }, func() { r.archive("alpha", "alpha") }, 1, true},
-		{"archive and restore during the wait for a retry", func() error { return failed }, cycle, 1, false},
+		}, none, 3, 1, false},
+		{"archive during the wait for a retry", func() error { return failed }, func() { r.archive("alpha", "alpha") }, 1, 1, true},
+		{"archive and restore during the wait for a retry", func() error { return failed }, cycle, 1, 1, false},
 		{"archive during a request", func() error {
 			if requests == 1 {
 				r.archive("alpha", "alpha")
 			}
 			return nil
-		}, none, 1, true},
+		}, none, 1, 0, true},
 	} {
-		requests, tokens, answer, sleeps = 0, 0, c.answer, c.sleeps
+		requests, tokens, answer, sleeps, records.failures = 0, 0, c.answer, c.sleeps, 0
 		ctx, open, err := r.lifecycle.accept(store.WithWorkspace(r.ctx, "alpha"), "alpha")
 		if err != nil || !open {
 			t.Fatalf("%s: the push is not accepted: open=%t err=%v", c.name, open, err)
@@ -1245,14 +1249,19 @@ func TestArchiveMonitorPoll(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: err=%v, want none, so nothing tries the push again", c.name, err)
 		}
+		if records.failures != c.failures {
+			t.Fatalf("%s: %d recorded failures, want the %d that GitHub gave", c.name, records.failures, c.failures)
+		}
 		if c.archived {
 			r.restore("alpha")
 		}
 	}
 
-	// An unreadable state sends no request, and the poll asks again after its
-	// usual wait. The first read is the poll's own check.
+	// An unreadable state sends no request, records no failure of GitHub, and
+	// is an error, so the push is tried again. The first read is the poll's own
+	// check.
 	requests, answer = 0, func() error { return nil }
+	records.failures = 0
 	reads := 0
 	polls.Open = func(ctx context.Context, id string) (bool, error) {
 		if reads++; reads == 2 {
@@ -1260,15 +1269,30 @@ func TestArchiveMonitorPoll(t *testing.T) {
 		}
 		return r.lifecycle.open(ctx, id)
 	}
-	waits := 0
-	sleeps = func() {
-		if waits++; requests != 0 {
-			t.Errorf("%d GitHub requests with an unreadable state, want none", requests)
-		}
+	push := func() error {
+		return polls.PushedRef(store.WithWorkspace(r.ctx, "alpha"), "acme/app", "refs/heads/main")
 	}
-	if err := polls.PushedRef(store.WithWorkspace(r.ctx, "alpha"), "acme/app", "refs/heads/main"); err != nil || waits != 1 || requests == 0 {
-		t.Fatalf("unreadable state: err=%v waits=%d requests=%d, want one wait and then the poll", err, waits, requests)
+	if err := push(); !errors.Is(err, errMonitorStateRead) || requests != 0 || records.failures != 0 {
+		t.Fatalf("unreadable state: err=%v requests=%d recorded failures=%d, want the read error and neither", err, requests, records.failures)
 	}
+	if err := push(); err != nil || requests == 0 {
+		t.Fatalf("the push tried again: err=%v requests=%d, want the poll", err, requests)
+	}
+}
+
+// monitorRecords counts the failures that a poll records. A database refuses a
+// write under a cancelled context, and the in-memory store does not.
+type monitorRecords struct {
+	store.Backend
+	failures int
+}
+
+func (m *monitorRecords) RecordMonitorFailure(ctx context.Context, repository, category, detail string, until time.Time) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.failures++
+	return m.Backend.RecordMonitorFailure(ctx, repository, category, detail, until)
 }
 
 // Work that was accepted while the state was unreadable carries the last count

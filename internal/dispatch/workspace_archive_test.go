@@ -285,6 +285,8 @@ func TestArchiveFallbackCycles(t *testing.T) {
 	var reads atomic.Int32
 	var hold atomic.Bool
 	reading, answer := make(chan context.Context, 1), make(chan struct{})
+	release := sync.OnceFunc(func() { close(answer) })
+	t.Cleanup(release)
 	view := f.fallback.Dispatcher.ViewPullRequest
 	f.fallback.Dispatcher.ViewPullRequest = func(ctx context.Context, repository, branch string) (githubtrigger.PullRequest, error) {
 		if workspace, _ := store.WorkspaceFromContext(ctx); workspace != "test" {
@@ -372,7 +374,7 @@ func TestArchiveFallbackCycles(t *testing.T) {
 	if f.fallback.SilenceActive("test") {
 		t.Fatal("a dropped workspace still reports its silence fallback")
 	}
-	close(answer)
+	release()
 	arrives(t, "the end of the worker", done)
 	f.cancel()
 	f.fallback.Wait()
@@ -774,5 +776,39 @@ func TestArchiveRefusedRead(t *testing.T) {
 				t.Fatalf("%s, %s: err=%v, want the read error only for an unreadable state", name, change, err)
 			}
 		}
+	}
+}
+
+// A start-up read that an unreadable state refuses never reached GitHub, so the
+// retry makes it. Both start-up passes share one record of the tasks they read,
+// so the task is read once and not twice.
+func TestArchiveStartupRetry(t *testing.T) {
+	ctx, st, task, d := approvedMergeFixture(t, "acme/app")
+	if err := st.BindTaskApproval(ctx, task.ID, "head"); err != nil {
+		t.Fatal(err)
+	}
+	states := newArchiveStates()
+	d.WorkspaceOpen = states.open
+	// The state becomes unreadable at the first pull request read, after every
+	// earlier check, and readable again when a pass waits for its retry.
+	var refused, views atomic.Int32
+	d.ViewPullRequest = func(ctx context.Context, _, _ string) (githubtrigger.PullRequest, error) {
+		if refused.CompareAndSwap(0, 1) {
+			states.set("test", false, errors.New("state unavailable"))
+		}
+		if err := d.requireBackgroundOpen(ctx); err != nil {
+			return githubtrigger.PullRequest{}, err
+		}
+		views.Add(1)
+		return githubtrigger.PullRequest{}, githubtrigger.ErrPullRequestNotFound
+	}
+	checks := &StartupChecks{Dispatcher: d, Logf: t.Logf, Open: states.open, Sleep: func(context.Context, time.Duration) error {
+		states.set("test", false, nil)
+		return nil
+	}}
+	checks.RunGitHub(ctx, []string{"test"})
+	checks.Wait()
+	if refused.Load() != 1 || views.Load() != 1 {
+		t.Fatalf("refused=%d reads=%d, want one refused read and then one that reaches GitHub", refused.Load(), views.Load())
 	}
 }
