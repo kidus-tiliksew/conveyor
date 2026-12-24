@@ -1524,12 +1524,12 @@ func lockedClaimAssigneeTx(ctx context.Context, tx *sql.Tx, claim core.WorkOrder
 // (component-companions invariant 2). The caller has already locked the
 // connection and owner rows and decided the rest of the rule.
 func lockedCompanionAssigneeRecheckTx(ctx context.Context, tx *sql.Tx, taskID, companionID string) error {
-	locked, err := lockedTaskRow(ctx, tx, taskID)
+	assignee, err := taskAssigneePairTx(ctx, tx, taskID, true)
 	if err != nil {
 		return err
 	}
-	if locked.Assignee != nil && locked.Assignee.CompanionID != strings.TrimSpace(companionID) {
-		return store.CompanionAssignedRefusal(locked.Assignee)
+	if assignee != nil && assignee.CompanionID != strings.TrimSpace(companionID) {
+		return store.CompanionAssignedRefusal(assignee)
 	}
 	return nil
 }
@@ -1822,6 +1822,10 @@ func (s *Store) ClaimWorkOrderCommand(ctx context.Context, lease taskops.TaskLea
 				store.PinClaimGovernance(&o, claim.Governance, repin)
 			}
 		}
+		prepared, err := store.PrepareClaimDelivery(o, claim.Delivery)
+		if err != nil {
+			return err
+		}
 		if err = orderWrite(ctx, tx, o); err != nil {
 			return err
 		}
@@ -1884,7 +1888,13 @@ func (s *Store) ClaimWorkOrderCommand(ctx context.Context, lease taskops.TaskLea
 				return err
 			}
 		}
+		if prepared != nil {
+			if err = insertClaimDeliveryTx(ctx, tx, o.ID, o.AttemptID, prepared.ClaimDelivery); err != nil {
+				return err
+			}
+		}
 		result = o
+		result.PreparedDelivery = prepared
 		result.Claimable = result.ClaimableAt(now)
 		return nil
 	})

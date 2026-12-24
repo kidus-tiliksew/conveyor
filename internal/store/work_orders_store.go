@@ -454,6 +454,11 @@ func (m *memory) renewWorkerClaimLocked(ctx context.Context, taskLease taskops.T
 		return core.WorkOrder{}, err
 	}
 	if order.State == core.WorkOrderSubmitted || order.State == core.WorkOrderCompleted {
+		// The acknowledgement keeps the digest that names the pin and leaves
+		// the pin's text in the store.
+		digest := order.GovernanceSnapshotDigest
+		order = withoutAuthoritySnapshots(order)
+		order.GovernanceSnapshotDigest = digest
 		return order, nil
 	}
 	if order.State != core.WorkOrderClaimed {
@@ -2389,6 +2394,18 @@ func (m *memory) claimWorkOrderLocked(ctx context.Context, lifecycleLease taskop
 	if claim.ClientToken != "" {
 		order.ClientTokenHash = tokenHash(claim.ClientToken)
 	}
+	// This backend has no transaction to roll back, so the record is checked
+	// before the claim's first write.
+	prepared, err := PrepareClaimDelivery(order, claim.Delivery)
+	if err != nil {
+		return core.WorkOrder{}, err
+	}
+	if prepared != nil {
+		if err := ValidateClaimDelivery(order.ID, order.AttemptID, prepared.ClaimDelivery); err != nil {
+			return core.WorkOrder{}, err
+		}
+		m.claimDeliveries[memoryClaimDeliveryKey{m.tasks[order.TaskID].Workspace, order.ID, order.AttemptID}] = prepared.ClaimDelivery.Clone()
+	}
 	if order.ExecutionStartedAt.IsZero() {
 		order.ExecutionStartedAt = now
 		if claim.ExecutionTimeout > 0 {
@@ -2437,6 +2454,7 @@ func (m *memory) claimWorkOrderLocked(ctx context.Context, lifecycleLease taskop
 	if event, incomplete := RiskTokenHistoryIncomplete(order, tokenHistoryGaps, now); incomplete {
 		m.appendEventLocked(ctx, event)
 	}
+	order.PreparedDelivery = prepared
 	return order, nil
 }
 

@@ -349,6 +349,8 @@ func TestRenewCompanionClaimInTxFaults(t *testing.T) {
 		{read: "locked order", match: "FROM work_orders", kind: companionScanFault},
 		{read: "assignee", match: "assignee_user_id, assignee_companion_id FROM tasks", kind: companionQueryFault},
 		{read: "assignee", match: "assignee_user_id, assignee_companion_id FROM tasks", kind: companionScanFault},
+		{read: "locked assignee", match: "FROM tasks WHERE workspace_id=$1 AND id=$2 FOR SHARE", kind: companionQueryFault},
+		{read: "locked assignee", match: "FROM tasks WHERE workspace_id=$1 AND id=$2 FOR SHARE", kind: companionScanFault},
 	}, companionCheckFaults...)
 	for _, tc := range cases {
 		t.Run(tc.name(), func(t *testing.T) {
@@ -370,5 +372,16 @@ func TestRenewCompanionClaimInTxFaults(t *testing.T) {
 	}
 	if lock := tx.index("pg_advisory_xact_lock"); lock < 0 || lock > tx.index("FROM work_orders") {
 		t.Fatalf("the task-operation lock must come before the order row lock: %q", tx.statements)
+	}
+	// The assignee is checked once without a lock and once under the row lock.
+	const assigneeRead = "SELECT assignee_user_id, assignee_companion_id FROM tasks WHERE workspace_id=$1 AND id=$2 "
+	var locks []string
+	for _, statement := range tx.statements {
+		if lock, ok := strings.CutPrefix(statement, assigneeRead); ok {
+			locks = append(locks, lock)
+		}
+	}
+	if !reflect.DeepEqual(locks, []string{"", "FOR SHARE"}) {
+		t.Fatalf("assignee reads take the locks %q, want none and then FOR SHARE: %q", locks, tx.statements)
 	}
 }

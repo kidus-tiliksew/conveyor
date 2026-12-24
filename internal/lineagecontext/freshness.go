@@ -7,7 +7,11 @@ import (
 )
 
 func itemDescriptor(item Item) core.ContextDescriptor {
-	return core.ContextDescriptor{Node: item.Node, ArtifactID: item.ArtifactID, ContentDigest: core.ContextBytesDigest([]byte(item.Content)), SourceEventID: item.SourceEventID, EdgePath: item.EdgePath, SelectionReason: item.SelectionReason, Origin: item.Origin}
+	digest := core.ContextBytesDigest([]byte(item.Content))
+	if item.saved != nil {
+		digest = item.saved.Digest
+	}
+	return core.ContextDescriptor{Node: item.Node, ArtifactID: item.ArtifactID, ContentDigest: digest, SourceEventID: item.SourceEventID, EdgePath: item.EdgePath, SelectionReason: item.SelectionReason, Origin: item.Origin}
 }
 func artifactDescriptor(a core.Artifact, graph core.LineageTraversal, task string) core.ContextDescriptor {
 	node := artifactNode(a)
