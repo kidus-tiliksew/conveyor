@@ -1,6 +1,7 @@
 package github
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"crypto/rand"
@@ -12,6 +13,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"log"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -581,7 +583,9 @@ func (s *statusStore) GetWorkspaceGitHubAppStatus(context.Context, string) (core
 func TestWorkspaceTokenRetainsStoreCause(t *testing.T) {
 	_, private := appTestKey(t)
 	connected := core.WorkspaceGitHubAppCredential{WorkspaceGitHubAppStatus: core.WorkspaceGitHubAppStatus{Connected: true, WorkspaceID: "acme-space", AppID: 41, InstallationID: 12}, PrivateKey: private}
-	cause := errors.New("store read failed")
+	const credential = "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+	const fixed = "Conveyor could not read the GitHub App settings of the workspace"
+	cause := errors.New("relation workspace_github_apps: dial postgres://conveyor:" + credential + "@db.internal/prod " + strings.Repeat("é", appReadLogLimit))
 	for name, tc := range map[string]struct {
 		store      func(*accessStore) AppStore
 		permission bool
@@ -605,9 +609,29 @@ func TestWorkspaceTokenRetainsStoreCause(t *testing.T) {
 				"workspace":  func() (string, error) { return client.WorkspaceToken(t.Context(), st, "acme-space") },
 				"repository": func() (string, error) { return client.RepositoryToken(t.Context(), st, "acme-space", "org/first") },
 			} {
+				var logged bytes.Buffer
+				previous := log.Writer()
+				log.SetOutput(&logged)
 				token, err := read()
+				log.SetOutput(previous)
 				if token != "" || err == nil || errors.Is(err, cause) == tc.permission || (ErrorCategory(err) == ForgePermission) != tc.permission {
 					t.Fatalf("%s token: returned=%t category=%q err=%v", label, token != "", ErrorCategory(err), err)
+				}
+				line := logged.String()
+				if tc.permission {
+					if line != "" {
+						t.Fatalf("%s token: a missing App logged a failure: %q", label, line)
+					}
+					continue
+				}
+				if err.Error() != fixed {
+					t.Fatalf("%s token: the error is %q, want the fixed sentence", label, err)
+				}
+				if strings.Count(line, "github: App settings read failed:") != 1 || strings.Count(line, "\n") != 1 || !strings.Contains(line, `workspace="acme-space"`) || !strings.Contains(line, "relation workspace_github_apps") {
+					t.Fatalf("%s token: log = %.300q, want one line with the workspace and the cause", label, line)
+				}
+				if strings.Contains(line, credential) || strings.ContainsRune(line, '\uFFFD') || len(line) > appReadLogLimit+300 {
+					t.Fatalf("%s token: the line holds the credential or is not cut (%d bytes)", label, len(line))
 				}
 			}
 			if got := remote.take(); len(got) != 0 {

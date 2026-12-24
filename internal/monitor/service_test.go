@@ -698,6 +698,52 @@ func TestOutOfPipelineKindsCreateDriftUntilAuditedOutcome(t *testing.T) {
 	}
 }
 
+// TestProcessNamesItsRefusals: Process marks the refusals it decides itself with
+// a type and keeps their text and their order. A failure of its store carries no
+// such mark. The same observation is then accepted.
+func TestProcessNamesItsRefusals(t *testing.T) {
+	valid := monitor.Observation{Repository: "conveyor", Kind: monitor.DirectPush, OccurrenceID: "1", SourceURL: "https://example.test/1"}
+	foreign, incomplete := valid, valid
+	foreign.Repository, incomplete.SourceURL = "other", ""
+	both := foreign
+	both.SourceURL = ""
+	for _, tc := range []struct {
+		name        string
+		disabled    bool
+		observation monitor.Observation
+		reason      monitor.ObservationRefusalReason
+		text        string
+	}{
+		{"disabled comes first", true, both, monitor.ObservationDisabled, "monitor is disabled for this workspace"},
+		{"input comes before scope", false, both, monitor.ObservationInvalid, "repository, supported kind, occurrence_id, and source_url are required"},
+		{"incomplete input", false, incomplete, monitor.ObservationInvalid, "repository, supported kind, occurrence_id, and source_url are required"},
+		{"outside the scope", false, foreign, monitor.ObservationOutsideScope, `repository "other" is outside configured monitor scope`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service, _, ctx := testService(t)
+			service.Enabled = !tc.disabled
+			_, err := service.Process(ctx, tc.observation)
+			var refusal *monitor.ObservationRefusal
+			if !errors.As(err, &refusal) || refusal.Reason != tc.reason || err.Error() != tc.text {
+				t.Fatalf("refusal=%+v err=%v, want %s: %s", refusal, err, tc.reason, tc.text)
+			}
+			service.Enabled = true
+			if status, err := service.Status(ctx); err != nil || len(status.Observations) != 0 {
+				t.Fatalf("a refused observation left %+v err=%v", status, err)
+			}
+			if _, err := service.Process(ctx, valid); err != nil {
+				t.Fatalf("a valid observation: %v", err)
+			}
+		})
+	}
+	service, _, ctx := testService(t)
+	failure := errors.New("configuration read failed")
+	service.ResolveScope = func(context.Context) (string, bool, map[string]struct{}, error) { return "", false, nil, failure }
+	if _, err := service.Process(ctx, valid); !errors.Is(err, failure) || errors.As(err, new(*monitor.ObservationRefusal)) {
+		t.Fatalf("a failed read: %v, want the failure without a refusal", err)
+	}
+}
+
 func TestWorkspaceAndRepositoryScopeFailClosed(t *testing.T) {
 	service, _, ctx := testService(t)
 	for _, observation := range []monitor.Observation{

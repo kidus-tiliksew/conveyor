@@ -1704,7 +1704,7 @@ var boundsAnswers = map[string][]string{
 	"POST /v1/workspaces/{workspace_id}/members": {
 		`422 {"error":"validation_failed","fields":[{"field":"membership","message":"EOF"}]}`,
 		`422 {"error":"validation_failed","fields":[{"field":"membership","message":"unexpected EOF"}]}`,
-		`422 {"error":"validation_failed","fields":[{"field":"membership","message":"email must be a valid normalized address"}]}`,
+		`422 {"error":"validation_failed","fields":[{"field":"email","message":"email must be a valid normalized address"}]}`,
 		`422 {"error":"validation_failed","fields":[{"field":"membership","message":"json: unknown field \"unknown_field\""}]}`,
 		"201",
 		"201",
@@ -1764,7 +1764,7 @@ var boundsAnswers = map[string][]string{
 	"POST /v1/monitor/observations": {
 		"400 EOF",
 		"400 unexpected EOF",
-		"500 observe signal: repository, supported kind, occurrence_id, and source_url are required",
+		"400 observe signal: repository, supported kind, occurrence_id, and source_url are required",
 		"202",
 		"202",
 		"202",
