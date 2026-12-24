@@ -818,7 +818,8 @@ func (f *docsReadGuardFixture) unchanged(t *testing.T, before docsReadGuardState
 }
 
 // refused submits, and requires exactly want after exactly the reads calls.
-func (f *docsReadGuardFixture) refused(t *testing.T, want core.RefusalBody, calls ...string) {
+// It returns the message that the caller saw.
+func (f *docsReadGuardFixture) refused(t *testing.T, want core.RefusalBody, calls ...string) string {
 	t.Helper()
 	before := f.state(t)
 	result, err := f.submit(f.ctx)
@@ -830,6 +831,7 @@ func (f *docsReadGuardFixture) refused(t *testing.T, want core.RefusalBody, call
 	}
 	checkLimitRefusal(t, err, want)
 	f.unchanged(t, before)
+	return err.Error()
 }
 
 // passed submits the same claim and head, and shows that every record a
@@ -1078,12 +1080,11 @@ func docsReadGuardCorrections(t *testing.T, backend string) {
 				f := newDocsReadGuard(t, backend, false)
 				g := f.github(t)
 				g.failing(tc.read, http.StatusServiceUnavailable, false, time.Time{})
-				want := docsReadGuardAtBase(tc.state, f.base, tc.reason)
-				f.refused(t, want, "pr", "paths")
+				message := f.refused(t, docsReadGuardAtBase(tc.state, f.base, tc.reason), "pr", "paths")
 				if g.hits[tc.read] != 3 || tc.other != "" && g.hits[tc.other] != 0 {
 					t.Fatalf("GitHub reads=%v", g.hits)
 				}
-				messages[want.Message] = tc.read
+				messages[message] = tc.read
 				g.healthy()
 				f.passed(t, true, "pr", "paths")
 				if g.hits[tc.read] != 4 || g.hits["blob"] == 0 {
