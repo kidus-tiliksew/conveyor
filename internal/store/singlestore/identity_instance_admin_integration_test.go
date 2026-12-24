@@ -458,7 +458,7 @@ func TestFreshDeploymentBootstrapIntegration(t *testing.T) {
 // case: AC-1.6
 func TestAccountHostRecoveryIntegration(t *testing.T) {
 	st, ctx, owner := ownedIdentityFixture(t)
-	pat, err := st.IssuePersonalAccessToken(ctx, owner.ID, "separate")
+	pat, err := st.IssueOwnPersonalAccessToken(ctx, owner.ID, "separate")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -710,7 +710,9 @@ func TestAccountStatusWaitIntegration(t *testing.T) {
 		}
 		exec(t, st, `UPDATE users SET status='active' WHERE id=?`, peer.ID)
 		limit(t, 60*time.Second)
-		result, err := lagging(t, ctx, func(ctx context.Context) (store.AccountStatusResult, error) { return st.DeactivateAccount(ctx, user.Email) },
+		result, err := lagging(t, ctx, func(ctx context.Context) (store.AccountStatusResult, error) {
+			return st.DeactivateAccount(ctx, user.Email)
+		},
 			func() { exec(t, st, `UPDATE users SET status='deactivated' WHERE id=?`, peer.ID) })
 		if err != nil || !slices.Equal(result.WorkspacesWithoutActiveOperator, []string{workspace}) {
 			t.Fatalf("the last operator's act answered %+v, %v", result, err)

@@ -674,10 +674,10 @@ conveyor user reactivate <email>
 ```
 
 `conveyor user issue-link <email>` issues a fresh sign-in link for an existing
-account or pending invitation. Host-local: it needs `CONVEYOR_DATABASE_URL` and talks to Postgres directly,
-which is what makes it work as the lockout-recovery path. With
-`CONVEYOR_PUBLIC_URL` set it prints a complete link; otherwise it prints the
-raw token for you to deliver.
+account or pending invitation. Host-local: it needs `CONVEYOR_DATABASE_URL` and
+talks to the database directly, which is what makes it work as the
+lockout-recovery path. With `CONVEYOR_PUBLIC_URL` set it prints a complete
+link; otherwise it prints the raw token for you to deliver.
 
 `conveyor user reactivate <email>` turns a deactivated account on again. It
 also needs `CONVEYOR_DATABASE_URL` and no sign-in, so it is the way back when
