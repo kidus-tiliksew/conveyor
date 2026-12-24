@@ -1093,5 +1093,8 @@ func (s *Store) MonitorOriginsForTasks(ctx context.Context, taskIDs []string) (m
 		}
 		result[record.TaskID] = record
 	}
-	return result, translateBackendConflict(rows.Err())
+	if err = rows.Err(); err != nil {
+		return nil, translateBackendConflict(err)
+	}
+	return result, nil
 }

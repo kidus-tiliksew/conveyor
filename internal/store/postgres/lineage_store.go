@@ -602,7 +602,10 @@ func (s *Store) ListRequirementDeliveryEventsForTasks(ctx context.Context, taskI
 		converted := eventFromDB(event)
 		result[converted.TaskID] = append(result[converted.TaskID], converted)
 	}
-	return result, rows.Err()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return result, nil
 }
 
 func (s *Store) ListLineageLinks(ctx context.Context) ([]core.LineageLink, error) {

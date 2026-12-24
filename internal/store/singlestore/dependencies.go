@@ -109,7 +109,10 @@ func (s *Store) ListDependencyBlockers(ctx context.Context, taskIDs []string) (m
 		}
 		result[taskID] = blockers
 	}
-	return result, rows.Err()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return result, nil
 }
 
 func (s *Store) AddTaskDependency(ctx context.Context, request store.DependencyAdditionRequest) (store.DependencyAdditionResult, error) {

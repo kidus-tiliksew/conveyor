@@ -883,7 +883,10 @@ func (s *Store) ListRequirementDeliveryEventsForTasks(ctx context.Context, ids [
 		}
 		out[e.TaskID] = append(out[e.TaskID], e)
 	}
-	return out, rows.Err()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 func (s *Store) ListMonitorPullRequestEventsForTasks(ctx context.Context, ids []string) (map[string][]core.Event, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ListMonitorPullRequestEventsForTasks")
@@ -904,7 +907,10 @@ func (s *Store) ListMonitorPullRequestEventsForTasks(ctx context.Context, ids []
 		}
 		out[e.TaskID] = append(out[e.TaskID], e)
 	}
-	return out, rows.Err()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 func (s *Store) ListLatestPullRequestEventsForTasks(ctx context.Context, ids []string) (map[string]core.Event, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ListLatestPullRequestEventsForTasks")
@@ -925,7 +931,10 @@ func (s *Store) ListLatestPullRequestEventsForTasks(ctx context.Context, ids []s
 		}
 		out[e.TaskID] = e
 	}
-	return out, rows.Err()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 func (s *Store) ListDocumentEventPage(ctx context.Context, kind core.LineageNodeType, id string, q store.DocumentEventQuery) (store.DocumentEventPage, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ListDocumentEventPage")

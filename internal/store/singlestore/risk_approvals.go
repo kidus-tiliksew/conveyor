@@ -85,10 +85,13 @@ func (s *Store) ListTaskApprovalsForTasks(ctx context.Context, taskIDs []string)
 		}
 		out[taskID] = append(out[taskID], approval)
 	}
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
 	for _, approvals := range out {
 		slices.SortStableFunc(approvals, func(a, b core.TaskApproval) int { return a.CreatedAt.Compare(b.CreatedAt) })
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 func listTaskApprovals(ctx context.Context, db interface {

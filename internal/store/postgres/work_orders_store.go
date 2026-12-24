@@ -1295,7 +1295,10 @@ func (s *Store) listWorkOrdersForTasks(ctx context.Context, taskIDs []string) ([
 		}
 		orders = append(orders, store.ProjectWorkOrderAt(order, time.Now().UTC()))
 	}
-	return orders, rows.Err()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return orders, nil
 }
 
 // ListTaskWorkOrders is the projected per-task read of detail and next-action

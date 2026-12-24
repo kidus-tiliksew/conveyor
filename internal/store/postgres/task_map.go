@@ -334,7 +334,10 @@ GROUP BY s.task_id`, workspace(ctx), taskIDs)
 		}
 		out[taskID] = version
 	}
-	return out, rows.Err()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // ListTaskHeads reads the requested tasks' identity, title, and state in one
@@ -360,7 +363,10 @@ func (s *Store) ListTaskHeads(ctx context.Context, taskIDs []string) (map[string
 		head.State = core.TaskState(state)
 		out[head.ID] = head
 	}
-	return out, rows.Err()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // positiveInt64SQL accepts a JSON number token that Go decodes into a
@@ -634,7 +640,10 @@ ORDER BY t.id`, workspace(ctx), taskIDs)
 		head.State = core.TaskState(state)
 		out = append(out, head)
 	}
-	return out, rows.Err()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // designPinsSQL selects the latest decodable design add or remove per task
@@ -682,7 +691,10 @@ func (s *Store) ListTaskContextDesignPins(ctx context.Context, taskIDs, document
 		}
 		out[taskID][designID] = int(version)
 	}
-	return out, rows.Err()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // ListDocumentHeads reads requirement and System Design heads in one query;
@@ -713,7 +725,10 @@ WHERE workspace_id=$1 AND id=ANY($2::text[])`, workspace(ctx), ids)
 		}
 		out[head.ID] = head
 	}
-	return out, rows.Err()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // ReadVerificationReviews reads ReadVerificationReview's verification tables
@@ -791,5 +806,10 @@ func (s *Store) ReadVerificationReviews(ctx context.Context, refs []store.Verifi
 		}
 		return nil
 	})
-	return out, err
+	// The orders are checked one by one as they are added, so a refusal leaves
+	// the earlier ones in the map.
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }

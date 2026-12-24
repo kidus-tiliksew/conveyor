@@ -832,7 +832,10 @@ func scanPendingProposals(rows ssBatchRows) ([]core.PendingProposal, error) {
 		}
 		out = append(out, item)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func scanPendingProposal(row documentScanner) (core.PendingProposal, error) {

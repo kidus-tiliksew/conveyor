@@ -424,7 +424,10 @@ WHERE workspace_id=? AND task_id IN (`+taskMapMarks(len(taskIDs))+`) GROUP BY ta
 		}
 		out[taskID] = version
 	}
-	return out, rows.Err()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // ListTaskHeads reads the requested tasks' identity, title, and state in one
@@ -454,7 +457,10 @@ func (s *Store) ListTaskHeads(ctx context.Context, taskIDs []string) (map[string
 		head.State = core.TaskState(state)
 		out[head.ID] = head
 	}
-	return out, rows.Err()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func scanNextActionRows(rows ssBatchRows) ([]core.Event, error) {
@@ -467,7 +473,10 @@ func scanNextActionRows(rows ssBatchRows) ([]core.Event, error) {
 		}
 		out = append(out, event)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // positiveInt64SQL accepts a JSON number token that Go decodes into a
@@ -756,7 +765,10 @@ ORDER BY t.id`, append([]any{ws}, taskMapArgs(taskIDs)...)...)
 		head.State = core.TaskState(state)
 		out = append(out, head)
 	}
-	return out, rows.Err()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // ListTaskContextDesignPins selects, in one query, the latest decodable
@@ -805,7 +817,10 @@ WHERE position=1 AND kind=?`, args...)
 		}
 		out[taskID][designID] = int(pinned)
 	}
-	return out, rows.Err()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // ListDocumentHeads reads requirement and System Design heads in one query;
@@ -843,7 +858,10 @@ WHERE workspace_id=? AND id IN (`+marks+`)`, args...)
 		}
 		out[head.ID] = head
 	}
-	return out, rows.Err()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // ReadVerificationReviews reads ReadVerificationReview's verification tables
@@ -920,5 +938,10 @@ func (s *Store) ReadVerificationReviews(ctx context.Context, refs []store.Verifi
 		}
 		return nil
 	})
-	return out, err
+	// The orders are checked one by one as they are added, so a refusal leaves
+	// the earlier ones in the map.
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }

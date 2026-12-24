@@ -367,7 +367,10 @@ func (s *Store) listOrderColumns(ctx context.Context, db s2log.Executor, columns
 		}
 		out = append(out, o)
 	}
-	return out, rows.Err()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 func (s *Store) ListWorkOrders(ctx context.Context) ([]core.WorkOrder, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ListWorkOrders")
@@ -2726,7 +2729,10 @@ func (s *Store) ListWorkOrderClaimFailures(ctx context.Context, workOrderIDs []s
 		record.FirstFailedAt, record.LastFailedAt = record.FirstFailedAt.UTC(), record.LastFailedAt.UTC()
 		out = append(out, record)
 	}
-	return out, rows.Err()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // companionClaimCheckTx reads the live Companion claim state inside the claim
