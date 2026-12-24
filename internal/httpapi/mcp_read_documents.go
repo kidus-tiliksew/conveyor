@@ -27,7 +27,7 @@ func (s *Server) mcpDocumentList(ctx context.Context, a map[string]any) ([]any, 
 		for _, v := range values {
 			if (v.CurrentVersion > 0 || (archived && v.Archived)) && readMatches(a, v.ID+" "+v.Title) {
 				identity := documentReadIdentity(kind, v.ID, v.Title, v.CurrentVersion, v.Archived, v.SupersededBy)
-				addDocumentArchiveReason(identity, v.ArchiveReason, v.ArchiveNote)
+				addDocumentArchiveReason(identity, v.ArchiveReason)
 				result = append(result, identity)
 			}
 		}
@@ -39,7 +39,7 @@ func (s *Server) mcpDocumentList(ctx context.Context, a map[string]any) ([]any, 
 		for _, v := range values {
 			if (v.CurrentVersion > 0 || (archived && v.Archived)) && readMatches(a, v.ID+" "+v.Title) {
 				identity := documentReadIdentity(kind, v.ID, v.Title, v.CurrentVersion, v.Archived, v.SupersededBy)
-				addDocumentArchiveReason(identity, v.ArchiveReason, v.ArchiveNote)
+				addDocumentArchiveReason(identity, v.ArchiveReason)
 				result = append(result, identity)
 			}
 		}
@@ -69,14 +69,14 @@ func (s *Server) mcpDocumentIdentity(ctx context.Context, a map[string]any) (map
 			return nil, store.ErrNotFound
 		}
 		p = documentReadIdentity(kind, v.ID, v.Title, v.CurrentVersion, v.Archived, v.SupersededBy)
-		addDocumentArchiveReason(p, v.ArchiveReason, v.ArchiveNote)
+		addDocumentArchiveReason(p, v.ArchiveReason)
 	case "system_design":
 		v, e := s.Store.GetSystemDesign(ctx, id)
 		if e != nil {
 			return nil, store.ErrNotFound
 		}
 		p = documentReadIdentity(kind, v.ID, v.Title, v.CurrentVersion, v.Archived, v.SupersededBy)
-		addDocumentArchiveReason(p, v.ArchiveReason, v.ArchiveNote)
+		addDocumentArchiveReason(p, v.ArchiveReason)
 	case "reference":
 		v, e := s.Store.GetReferenceDocument(ctx, id)
 		if e != nil {
@@ -185,11 +185,11 @@ func applyDocumentVersionStatus(p map[string]any, kind string, confirmed, retire
 	p["active_authority"] = p["active_authority"] == true && confirmed && !retired && p["historical"] == false
 }
 
-func addDocumentArchiveReason(p map[string]any, reason, note string) {
+// addDocumentArchiveReason says why a document was archived. The stored archive
+// note stays out: after a dismissal it is the note the person wrote for other
+// people, and no agent may read it.
+func addDocumentArchiveReason(p map[string]any, reason string) {
 	if reason != "" {
 		p["archive_reason"] = reason
-	}
-	if note != "" {
-		p["archive_note"] = note
 	}
 }
