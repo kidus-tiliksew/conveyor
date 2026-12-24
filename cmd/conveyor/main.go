@@ -355,7 +355,7 @@ func taskCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			t, err := newClient().createTaskWithOptions(taskCreateOptions{
+			t, warnings, err := newClient().createTaskWithWarnings(taskCreateOptions{
 				Title:         title,
 				Body:          body,
 				Repo:          repo,
@@ -371,6 +371,9 @@ func taskCmd() *cobra.Command {
 				return err
 			}
 			fmt.Printf("created task %s (branch %s)\n", t.ID, t.Branch)
+			for _, warning := range warnings {
+				fmt.Fprintf(cmd.ErrOrStderr(), "warning: %s\n", warning)
+			}
 			return nil
 		},
 	}

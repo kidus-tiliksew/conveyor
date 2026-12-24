@@ -87,8 +87,16 @@ func (c *client) createTaskWithDependencies(body, repo, base string, plan taskIn
 }
 
 func (c *client) createTaskWithOptions(opts taskCreateOptions) (core.Task, error) {
+	task, _, err := c.createTaskWithWarnings(opts)
+	return task, err
+}
+
+// createTaskWithWarnings creates a task and returns the server's advice on its
+// description. A server that predates the advice sends none, and the client
+// does not work it out by itself.
+func (c *client) createTaskWithWarnings(opts taskCreateOptions) (core.Task, []string, error) {
 	if c.token == "" {
-		return core.Task{}, fmt.Errorf("a credential is required for task creation; run `conveyor auth login`")
+		return core.Task{}, nil, fmt.Errorf("a credential is required for task creation; run `conveyor auth login`")
 	}
 	payload := map[string]any{"body": opts.Body, "repo": opts.Repo, "source": "cli"}
 	if strings.TrimSpace(opts.Base) != "" {
@@ -114,9 +122,12 @@ func (c *client) createTaskWithOptions(opts taskCreateOptions) (core.Task, error
 		payload["merge_approval"] = *opts.MergeApproval
 	}
 	data, _ := json.Marshal(payload)
-	var task core.Task
-	err := c.do(http.MethodPost, "/v1/tasks", data, &task)
-	return task, err
+	var reply struct {
+		core.Task
+		SizeWarnings []string `json:"size_warnings"`
+	}
+	err := c.do(http.MethodPost, "/v1/tasks", data, &reply)
+	return reply.Task, reply.SizeWarnings, err
 }
 
 // openTaskStates are the task states other than merged and closed.

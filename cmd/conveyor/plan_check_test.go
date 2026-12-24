@@ -11,7 +11,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1016,39 +1018,110 @@ kits:
 }
 
 func TestShortDocTaskLength(t *testing.T) {
+	const (
+		header = "---\nrepo: conveyor\nrequirement_ids: [req-demo]\nsystem_design_ids: [feature-demo]\n---\n"
+		lead   = "Implement req-demo AC-1.1 as feature-demo describes, following draft:dec/use-cli. " // 8 words
+		prefix = "warning: draft:task/build: short-docs: "
+		detail = prefix + "The task description holds implementation detail, such as a file path, a route list or a code value. Move it to the execution plan."
+		long26 = prefix + "1 sentence is longer than 25 words. The longest has 26."
+	)
+	words := func(count int) string {
+		return prefix + "The task description has " + strconv.Itoa(count) + " words. The limit is 200."
+	}
+	short := func(sentences int) string { return strings.Repeat("Short task detail stays readable. ", sentences) }
+	long := strings.TrimSpace(strings.Repeat("word ", 26))
 	_, draft := newPlanRepo(t, true)
-	body := "---\nrepo: conveyor\nrequirement_ids: [req-demo]\nsystem_design_ids: [feature-demo]\n---\n" +
-		"Implement req-demo AC-1.1 as feature-demo describes, following draft:dec/use-cli. " +
-		strings.Repeat("Short task detail stays readable. ", 82) + "\n"
-	writePlanFile(t, draft, "tasks/build.md", body)
-	out, err := runPlanCommand(t, "check", draft)
-	if err != nil {
-		t.Fatalf("overlong task failed check: %v\n%s", err, out)
-	}
-	if !strings.Contains(out, "warning: draft:task/build: short-docs: task description has ") || !strings.Contains(out, "; the limit is 400") {
-		t.Fatalf("missing task length warning:\n%s", out)
-	}
-
-	head, _, _ := strings.Cut(body, "Short task detail")
-	words := strings.Repeat("Short task detail stays readable. ", 82)
 	for _, tc := range []struct {
-		name, detail string
-		warns        bool
+		name, body string
+		want       []string
 	}{
-		{"words after a block on a list item line", "\n\n- ~~~text\n  code\n  ~~~\n\n" + words, true},
+		{"200 words", lead + short(38) + "End now.", nil},
+		{"201 words", lead + short(38) + "End right now.", []string{words(201)}},
+		{"words after a block on a list item line", lead + "\n\n- ~~~text\n  code\n  ~~~\n\n" + short(82), []string{words(420)}},
 		// The nested backtick lines keep the words inside the block: a tilde
-		// block closes only on tildes.
-		{"words inside a block on a list item line", "\n\n- ~~~text\n  ```text\n  " + words + "\n  ```\n  ~~~\n", false},
+		// block closes only on tildes. A block's words count like any others.
+		{"words inside a block on a list item line", lead + "\n\n- ~~~text\n  ```text\n  " + short(82) + "\n  ```\n  ~~~\n", []string{words(420)}},
+		{"long sentence", lead + long + ".", []string{long26}},
+		{"long sentence inside a block on a list item line", lead + "\n\n- ```\n  " + long + ".\n  ```\n", nil},
+		{"detail", lead + "\n\nSee docs/tasks.md first.", []string{detail}},
+		{"all three", lead + short(38) + long + ". See docs/tasks.md first.", []string{words(227), long26, detail}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			writePlanFile(t, draft, "tasks/build.md", head+tc.detail+"\n")
+			writePlanFile(t, draft, "tasks/build.md", header+tc.body+"\n")
 			out, err := runPlanCommand(t, "check", draft)
 			if err != nil {
-				t.Fatalf("warning failed the check: %v\n%s", err, out)
+				t.Fatalf("a warning failed the check: %v\n%s", err, out)
 			}
-			got := strings.Contains(out, "warning: draft:task/build: short-docs: task description has ") && strings.Contains(out, "; the limit is 400")
-			if got != tc.warns || (!tc.warns && strings.Contains(out, "task description has")) {
-				t.Errorf("length warning = %v, want %v:\n%s", got, tc.warns, out)
+			var got []string
+			for _, line := range strings.Split(out, "\n") {
+				if strings.Contains(line, "short-docs") {
+					got = append(got, line)
+				}
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("short-docs lines:\n got %q\nwant %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// The task rule reads code blocks, file paths, and checklists. Requirements,
+// designs, and decisions keep their own exact sentences, and none of the task
+// additions reach them.
+func TestShortDocDocumentParity(t *testing.T) {
+	const (
+		api      = "possible excluded detail: API endpoint or RPC list belongs in code/contracts rather than short docs"
+		schema   = "possible excluded detail: table or column schema belongs in migrations/code rather than short docs"
+		constant = "possible excluded detail: code-level constant or threshold assignment belongs in code rather than short docs"
+		step     = "possible excluded detail: implementation step citing source files or functions belongs in task plans rather than short docs"
+
+		loud  = "GET /v1/a\nPOST /v1/b\n\nCREATE TABLE tasks (id TEXT);\n\nMAX_RETRY_COUNT = 5\n\nEdit main.go to wire it.\n"
+		quiet = "```text\n" + loud + "```\n\nSee docs/tasks.md and app.go:42.\n\n- [ ] One.\n- [x] Two.\n"
+	)
+	indent := func(text string) string {
+		return "  " + strings.ReplaceAll(strings.TrimSpace(text), "\n", "\n  ") + "\n"
+	}
+	for _, document := range []struct {
+		id, file string
+		text     func(prose string) string
+	}{
+		{"req-demo", "requirements/req-demo.md", func(prose string) string {
+			return strings.Replace(planFixtureRequirement, "```conveyor:requirements", prose+"\n```conveyor:requirements", 1)
+		}},
+		{"feature-demo", "system-designs/feature-demo.md", func(prose string) string {
+			return "---\nmode: create\ntitle: Demo design\ncategory: Feature design\n---\n# Demo design\n\n" + prose +
+				"\nLinks: req-demo REQ-1, draft:dec/use-cli.\n\n```conveyor:governs\n- repo: elsewhere\n  paths:\n    - src/**\n```\n"
+		}},
+		{"draft:dec/use-cli", "decisions/use-cli.yaml", func(prose string) string {
+			return "statement: Drafts are pushed by the CLI for req-demo REQ-1.\ncontext: |\n" + indent(prose) + "alternatives_rejected: None.\n"
+		}},
+	} {
+		t.Run(document.id, func(t *testing.T) {
+			_, draft := newPlanRepo(t, true)
+			for _, tc := range []struct {
+				prose string
+				want  []string
+			}{
+				{loud, []string{api, schema, constant, step}},
+				{quiet, nil},
+			} {
+				writePlanFile(t, draft, document.file, document.text(tc.prose))
+				out, err := runPlanCommand(t, "check", draft)
+				if err != nil {
+					t.Fatalf("a warning failed the check: %v\n%s", err, out)
+				}
+				var got, want []string
+				for _, line := range strings.Split(out, "\n") {
+					if strings.Contains(line, "short-docs") {
+						got = append(got, line)
+					}
+				}
+				for _, sentence := range tc.want {
+					want = append(want, "warning: "+document.id+": short-docs: "+sentence)
+				}
+				if !slices.Equal(got, want) {
+					t.Errorf("short-docs lines:\n got %q\nwant %q", got, want)
+				}
 			}
 		})
 	}
