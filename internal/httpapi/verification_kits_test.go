@@ -25,6 +25,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
+	"github.com/kidus-tiliksew/conveyor/internal/testsupport/kitisolation"
 	"github.com/kidus-tiliksew/conveyor/internal/trigger/github"
 )
 
@@ -39,9 +40,12 @@ type kitForgeRepo struct {
 	// limitedSymlink adds a symlink to each kit root whose blob read
 	// answers rate limited.
 	limitedSymlink bool
-	head           string
-	manifests      map[string]string
-	roots          map[string][]string
+	// files, when set, is the whole commit at head. It replaces manifests
+	// and roots.
+	files     []kitisolation.File
+	head      string
+	manifests map[string]string
+	roots     map[string][]string
 }
 
 type kitForge struct {
@@ -114,6 +118,10 @@ func newKitForge(t *testing.T, private string, repos map[string]*kitForgeRepo) *
 				f.kitsTrees.Add(1)
 			}
 			tree := strings.TrimPrefix(tail, "/git/trees/")
+			if repo.files != nil && fixtureSHA("tree", slug, repo.head) == tree {
+				_ = json.NewEncoder(w).Encode(map[string]any{"sha": tree, "truncated": false, "tree": kitisolation.Listing(repo.files)})
+				return
+			}
 			for sha, manifest := range repo.manifests {
 				if fixtureSHA("tree", slug, sha) != tree {
 					continue
@@ -144,6 +152,12 @@ func newKitForge(t *testing.T, private string, repos map[string]*kitForgeRepo) *
 							return
 						}
 					}
+				}
+			}
+			for _, file := range repo.files {
+				if file.Mode != "160000" && file.OID() == blob {
+					_ = json.NewEncoder(w).Encode(map[string]any{"encoding": "base64", "content": base64.StdEncoding.EncodeToString([]byte(file.Body)), "size": len(file.Body)})
+					return
 				}
 			}
 			for sha, manifest := range repo.manifests {
@@ -276,6 +290,8 @@ func TestWorkspaceVerificationKits(t *testing.T) {
 		{Name: "limited", GitHub: "org/limited", Base: "main"},
 		{Name: "limited-manifest", GitHub: "org/limited-manifest", Base: "main"},
 		{Name: "limited-symlink", GitHub: "org/limited-symlink", Base: "main"},
+		{Name: "isolated-link", GitHub: "org/isolated-link", Base: "main"},
+		{Name: "isolated-gitlink", GitHub: "org/isolated-gitlink", Base: "main"},
 	}}
 	if _, err := st.BootstrapWorkspaceConfig(store.WithActor(t.Context(), store.SystemActor()), cfg); err != nil {
 		t.Fatal(err)
@@ -347,7 +363,27 @@ func TestWorkspaceVerificationKits(t *testing.T) {
 	kitRegistryRepositoryLimit = 2 * time.Second
 	t.Cleanup(func() { kitRegistryRepositoryLimit = previousLimit })
 	legacyHead, emptyHead, brokenHead, futureHead := fixtureSHA("legacy"), fixtureSHA("empty"), fixtureSHA("broken"), fixtureSHA("future")
+	// One broken kit stands between two valid kits, which pin a current and an
+	// unknown document, so each keeps a status of its own.
+	isolated := func(name string) *kitForgeRepo {
+		for _, shape := range kitisolation.Shapes() {
+			if shape.Name != name {
+				continue
+			}
+			files := shape.Commit(kitisolation.Script)
+			for i := range files {
+				if files[i].Path == ".conveyor/kits/manifest.yaml" {
+					files[i].Body = strings.Replace(files[i].Body, "{document_id: "+kitisolation.Requirement+", version: 1}", "{document_id: req-a, version: 2}", 1)
+				}
+			}
+			return &kitForgeRepo{head: fixtureSHA("isolated", name), files: files}
+		}
+		t.Fatalf("no shape %s", name)
+		return nil
+	}
 	forge := newKitForge(t, private, map[string]*kitForgeRepo{
+		"org/isolated-link":       isolated("escape"),
+		"org/isolated-gitlink":    isolated("gitlink"),
 		"org/kits":                {head: headA, manifests: map[string]string{headA: kitsV2, headB: strings.Replace(kitsV2, "id: k-current\n    name: Kit k-current", "id: k-current\n    name: Kit k-current advanced", 1)}, roots: map[string][]string{headA: roots, headB: roots}},
 		"org/legacy":              {head: legacyHead, manifests: map[string]string{legacyHead: kitManifest(1, [2]string{"k-legacy", pinsYAML("{document_id: req-a, version: 2}", "")})}, roots: map[string][]string{legacyHead: {".conveyor/kits/k-legacy"}}},
 		"org/empty":               {head: emptyHead, manifests: map[string]string{emptyHead: ""}, roots: map[string][]string{}},
@@ -485,6 +521,29 @@ func TestWorkspaceVerificationKits(t *testing.T) {
 		}
 	})
 
+	t.Run("IsolatedKits", func(t *testing.T) {
+		for name, cause := range map[string]string{
+			"isolated-link":    `"kits/broken/link": path escapes the kit folder`,
+			"isolated-gitlink": `"kits/broken/vendor": gitlink is not supported`,
+		} {
+			repo := byName[name]
+			if repo.State != "invalid" || repo.Reason != "" || len(repo.Diagnostics) != 0 || len(repo.Kits) != 3 {
+				t.Fatalf("%s: %+v", name, repo)
+			}
+			for i, want := range [][2]string{{kitisolation.GoodA, "current"}, {kitisolation.Broken, "invalid"}, {kitisolation.GoodB, "unresolved"}} {
+				if kit := repo.Kits[i]; kit.ID != want[0] || kit.Status != want[1] || (kit.Digest == "") != (want[1] == "invalid") {
+					t.Fatalf("%s kit %d = %+v, want %v", name, i, kit, want)
+				}
+			}
+			if d := repo.Kits[1].Diagnostics; len(d) != 1 || d[0].Path != "manifest.kits[1].path" || !strings.Contains(d[0].Message, cause) {
+				t.Fatalf("%s lost its cause: %+v", name, d)
+			}
+			if len(repo.Kits[0].Diagnostics) != 0 || len(repo.Kits[2].Diagnostics) != 0 {
+				t.Fatalf("%s blamed a valid kit: %+v", name, repo.Kits)
+			}
+		}
+	})
+
 	t.Run("KitStatus", func(t *testing.T) {
 		kits := map[string]kitRegistryKit{}
 		for _, k := range byName["kits"].Kits {
@@ -555,7 +614,7 @@ func TestWorkspaceVerificationKits(t *testing.T) {
 		if advanced.Repositories[0].CommitSHA != headB || advanced.Repositories[0].Kits[0].Name != "Kit k-current advanced" {
 			t.Fatalf("base advance not read: %+v", advanced.Repositories[0])
 		}
-		if server.verificationKitMemo.size() != 10 {
+		if server.verificationKitMemo.size() != 12 {
 			t.Fatalf("memo holds %d entries", server.verificationKitMemo.size())
 		}
 	})
