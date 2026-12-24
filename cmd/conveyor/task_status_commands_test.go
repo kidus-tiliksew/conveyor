@@ -184,32 +184,45 @@ func commandExamples02f0(table statusTable02f0) map[string]commandExample02f0 {
 	return examples
 }
 
-// Each command that the table prints resolves in the real command tree, and
+// Each command that the status prints resolves in the real command tree, and
 // it does the act that the choice promises when a person fills in the
 // placeholders. A renamed command, flag, or one-letter flag fails here, and
 // so does a printed command that leaves out an input the command requires.
 func TestChoiceCobra02f0(t *testing.T) {
 	table := readStatusTable02f0(t)
 	examples := commandExamples02f0(table)
-	printed := []string{"conveyor task status " + table.Task}
+	// The table's command names the example, and the real output is what runs.
+	status := "conveyor task status " + table.Task
+	listed, printed := []string{status}, map[string]string{status: status}
 	for _, statement := range table.Statements {
+		action := nextActionView{Details: nextActionDetails{GateKind: statement.Gate}}
+		if statement.CurrentOrder != "" {
+			action.CurrentOrder = &nextActionOrder{ID: statement.CurrentOrder}
+		}
 		for _, choice := range statement.Choices {
-			if choice.Command != "" && !slices.Contains(printed, choice.Command) {
-				printed = append(printed, choice.Command)
+			if choice.Command == "" || slices.Contains(listed, choice.Command) {
+				continue
 			}
+			command, ok := choiceCommand(table.Task, action, nextActionChoice{ID: choice.ID, Method: choice.Method, Path: choice.Path, Direction: choice.Direction})
+			if !ok {
+				t.Errorf("%s: %s prints no command, want %s", statement.Name, choice.ID, choice.Command)
+				continue
+			}
+			listed, printed[choice.Command] = append(listed, choice.Command), command
 		}
 	}
 	for command := range examples {
-		if !slices.Contains(printed, command) {
+		if !slices.Contains(listed, command) {
 			t.Errorf("the example command is not in the table: %s", command)
 		}
 	}
-	for _, command := range printed {
-		example, ok := examples[command]
+	for _, name := range listed {
+		example, ok := examples[name]
 		if !ok {
-			t.Errorf("the printed command has no example: %s", command)
+			t.Errorf("the printed command has no example: %s", name)
 			continue
 		}
+		command := printed[name]
 		for alternative, argv := range exampleArguments02f0(t, command) {
 			name := command
 			if alternative != "" {
@@ -217,8 +230,8 @@ func TestChoiceCobra02f0(t *testing.T) {
 			}
 			t.Run(name, func(t *testing.T) {
 				example := example.with(alternative)
-				example.requireResolves(t, argv)
-				example.requireActs(t, table, argv)
+				t.Run("resolves", func(t *testing.T) { example.requireResolves(t, argv) })
+				t.Run("acts", func(t *testing.T) { example.requireActs(t, table, argv) })
 			})
 		}
 	}
