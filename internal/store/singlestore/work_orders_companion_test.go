@@ -160,6 +160,9 @@ func companionScriptRows(query string) [][]driver.Value {
 	switch {
 	case strings.Contains(query, "FROM companion_workspace_state"):
 		return [][]driver.Value{{int64(0)}}
+	case strings.Contains(query, "SELECT COALESCE(assignee_user_id"):
+		// A renewal reads the assignee columns alone; both are empty here.
+		return [][]driver.Value{{"", ""}}
 	case strings.Contains(query, "FROM tasks"):
 		row := make([]driver.Value, companionColumnCount(taskColumns))
 		for i := range row {

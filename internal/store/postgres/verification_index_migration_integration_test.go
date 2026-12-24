@@ -32,7 +32,7 @@ func TestVerificationIndexMigrationIntegration(t *testing.T) {
 	if _, err = st.pool.Exec(ctx, string(polish)); err != nil {
 		t.Fatal(err)
 	}
-	failedPolish, err := migrationFiles.ReadFile("migrations/207_failed_polish_review.sql")
+	failedPolish, err := migrationFiles.ReadFile("migrations/208_failed_polish_review.sql")
 	if err != nil {
 		t.Fatal(err)
 	}

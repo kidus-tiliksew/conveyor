@@ -239,6 +239,230 @@ func GovernanceEventReferences(snapshot GovernanceSnapshot) GovernanceReferences
 	return GovernanceReferences{Designs: designs, Decisions: decisions}
 }
 
+// ClaimDecisionReadNote tells an MCP session how to read a decision that a
+// list leaves out. The claim response and the instructions share the text, so
+// the two cannot give different advice.
+const ClaimDecisionReadNote = "Use list_decisions to find decisions. Use get_decision with an ID for the full record. Pass include_history: true for a superseded decision. A Companion connection cannot call either tool."
+
+// UnlistedDecisionNote is the note of a renewal, an acknowledgement, or a
+// refresh, which list no decision.
+const UnlistedDecisionNote = "The claim response and get_work_order instructions list cited decisions. " + ClaimDecisionReadNote
+
+// UnsavedDecisionNote replaces both notes for a claim that an older server
+// made. That claim saved no list, which differs from a saved empty list.
+const UnsavedDecisionNote = ClaimDecisionReadNote + " This claim predates saved lists."
+
+// QueuedDecisionNote is the note of a preview of an order that nobody has
+// claimed. Only a claim selects decisions.
+const QueuedDecisionNote = ClaimDecisionReadNote + " No claim has saved a list for this order yet."
+
+// InProcessDecisionNote is the note of a model call that has no tools.
+const InProcessDecisionNote = "This call cannot read other decisions."
+
+// SelectClaimDecisionIDs returns the decisions that one claim lists: those
+// that the task body, the approved plan, or a listed attached or
+// diff-covering design names as a whole ID. A design that only governs the
+// repository does not count, because every task of the repository lists it. An
+// ID outside the snapshot's authority is left out. The order is the order the
+// instructions print: confirmed decisions, then superseded ones, each in the
+// order of the full list. The result is never nil, so a claim that cites
+// nothing differs from a claim that saved no list.
+func SelectClaimDecisionIDs(snapshot GovernanceSnapshot, designs []GovernanceDesignReference, body, plan string) []string {
+	cited := map[string]bool{}
+	cite := func(text string) {
+		for _, id := range DecisionTokens(text) {
+			cited[id] = true
+		}
+	}
+	cite(body)
+	cite(plan)
+	type version struct {
+		id      string
+		version int
+	}
+	counted := map[version]bool{}
+	for _, design := range designs {
+		if design.Group == GovernanceDesignAttached || design.Group == GovernanceDesignDiffScoped {
+			counted[version{design.ID, design.Version}] = true
+		}
+	}
+	for _, design := range snapshot.Designs {
+		if counted[version{design.ID, design.Version}] {
+			cite(design.Content)
+		}
+	}
+	selected := []string{}
+	for _, status := range []DecisionStatus{DecisionConfirmed, DecisionSuperseded} {
+		for _, decision := range sortedGovernanceDecisions(snapshot.Decisions) {
+			if decision.Status == status && cited[decision.ID] {
+				selected = append(selected, decision.ID)
+			}
+		}
+	}
+	return selected
+}
+
+// ParentItemDescriptor describes the text that lineage context takes from a
+// child task's parent plan. A claim saves it, so a later refresh can compare
+// the context without reading the plan again. Present is false when the parent
+// plan version does not exist, which is a different fact from a claim that
+// saved no descriptor.
+type ParentItemDescriptor struct {
+	Present    bool
+	Digest     string
+	Bytes      int
+	FenceBytes int
+}
+
+// ClaimDelivery is what one claim saves for the attempt it starts: the
+// decisions it lists, the designs that only the review diff put in the
+// diff-covering group, and the parent plan descriptor. It holds IDs and sizes
+// and no document text.
+type ClaimDelivery struct {
+	SelectedIDs   []string
+	DiffDesignIDs []string
+	Parent        ParentItemDescriptor
+}
+
+// Clone copies the record, so a caller cannot change the saved one.
+func (d ClaimDelivery) Clone() ClaimDelivery {
+	d.SelectedIDs = append([]string{}, d.SelectedIDs...)
+	d.DiffDesignIDs = append([]string{}, d.DiffDesignIDs...)
+	return d
+}
+
+// ClaimDeliveryInputs are the texts and paths that the service read for one
+// claim. They never come from the client. Live is the authority of an
+// implement claim, which pins none. A review or verify claim selects from the
+// pin that the store keeps, so it sends none.
+type ClaimDeliveryInputs struct {
+	Body         string
+	Plan         string
+	Repository   string
+	Provenance   GovernanceDesignProvenance
+	ChangedPaths []string
+	Live         *GovernanceSnapshot
+	Parent       ParentItemDescriptor
+	// Skipped is set when the order was not claimable at the service's read,
+	// so the service read nothing and expects the store to refuse.
+	Skipped bool
+}
+
+// PreparedClaimDelivery is what a committed claim answers with: its saved
+// record and, for a stage that lists documents, the full references that the
+// record selects from.
+type PreparedClaimDelivery struct {
+	ClaimDelivery
+	References *GovernanceReferences
+}
+
+// GovernanceView is what one response or one set of instructions shows of an
+// order's authority. It is built for delivery only. The pinned snapshot keeps
+// every decision, and verdicts are checked against that snapshot. Its count
+// and its note are always present, so a reader can tell a short list from a
+// complete one.
+type GovernanceView struct {
+	GovernanceReferences
+	OmittedDecisionCount int    `json:"omitted_decision_count"`
+	DecisionListNote     string `json:"decision_list_note"`
+	hasDecisions         bool
+	selected             bool
+}
+
+// HasDecisions reports whether the authority behind the view holds a confirmed
+// or superseded decision, listed or not.
+func (v GovernanceView) HasDecisions() bool { return v.hasDecisions }
+
+// Selected reports whether the view shows a saved selection. An empty selection
+// means that nothing is cited. A view without a selection cannot say that.
+func (v GovernanceView) Selected() bool { return v.selected }
+
+// CitedDecisionView lists the selected decisions of the full references in the
+// selection's order and counts the confirmed ones that it leaves out.
+func CitedDecisionView(references GovernanceReferences, selected []string, note string) GovernanceView {
+	byID := make(map[string]GovernanceDecisionReference, len(references.Decisions))
+	omitted := 0
+	for _, decision := range references.Decisions {
+		byID[decision.ID] = decision
+		if decision.Status == DecisionConfirmed {
+			omitted++
+		}
+	}
+	view := GovernanceView{GovernanceReferences: references, DecisionListNote: note, hasDecisions: len(references.Decisions) > 0, selected: true}
+	view.Decisions = make([]GovernanceDecisionReference, 0, len(selected))
+	// The saved order is kept inside each status. A decision that was
+	// superseded after the claim moves behind the confirmed ones, because it
+	// is no longer active authority.
+	for _, confirmed := range []bool{true, false} {
+		for _, id := range selected {
+			decision, ok := byID[id]
+			if !ok || (decision.Status == DecisionConfirmed) != confirmed {
+				continue
+			}
+			view.Decisions = append(view.Decisions, decision)
+			if confirmed {
+				omitted--
+			}
+		}
+	}
+	view.OmittedDecisionCount = omitted
+	return view
+}
+
+// FullDecisionView lists every decision of the references.
+func FullDecisionView(references GovernanceReferences, note string) GovernanceView {
+	ids := make([]string, 0, len(references.Decisions))
+	for _, decision := range references.Decisions {
+		ids = append(ids, decision.ID)
+	}
+	return CitedDecisionView(references, ids, note)
+}
+
+// WithRecordedDiffGroup moves the designs that a review claim found through its
+// diff from the repository group to the diff-covering group. A renewal has no
+// diff to read, so it takes the group from the claim's record.
+func WithRecordedDiffGroup(references GovernanceReferences, diffDesignIDs []string) GovernanceReferences {
+	recorded := make(map[string]bool, len(diffDesignIDs))
+	for _, id := range diffDesignIDs {
+		recorded[id] = true
+	}
+	var before, diff, repository []GovernanceDesignReference
+	for _, design := range references.Designs {
+		switch {
+		case design.Group == GovernanceDesignDiffScoped:
+			diff = append(diff, design)
+		case design.Group == GovernanceDesignRepository && recorded[design.ID]:
+			design.Group = GovernanceDesignDiffScoped
+			diff = append(diff, design)
+		case design.Group == GovernanceDesignRepository:
+			repository = append(repository, design)
+		default:
+			before = append(before, design)
+		}
+	}
+	sort.SliceStable(diff, func(i, j int) bool { return diff[i].ID < diff[j].ID })
+	references.Designs = append(append(append([]GovernanceDesignReference{}, before...), diff...), repository...)
+	return references
+}
+
+// UnlistedDecisionView lists no decision and counts every confirmed one.
+// Decisions is an empty list and not nil, so its JSON is [] and never null.
+func UnlistedDecisionView(references GovernanceReferences, confirmed int, hasDecisions bool, note string) GovernanceView {
+	references.Decisions = []GovernanceDecisionReference{}
+	return GovernanceView{GovernanceReferences: references, OmittedDecisionCount: confirmed, DecisionListNote: note, hasDecisions: hasDecisions}
+}
+
+// ConfirmedDecisionCount counts the confirmed decisions of the references.
+func (r GovernanceReferences) ConfirmedDecisionCount() int {
+	count := 0
+	for _, decision := range r.Decisions {
+		if decision.Status == DecisionConfirmed {
+			count++
+		}
+	}
+	return count
+}
+
 func sortedGovernanceDecisions(decisions []Decision) []Decision {
 	sorted := append([]Decision(nil), decisions...)
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i].ID < sorted[j].ID })

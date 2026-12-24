@@ -872,6 +872,11 @@ type WorkOrder struct {
 	// persisted the expiry, so the claim still holds its stage. It is never
 	// stored or emitted (WorkOrderHoldsStage).
 	ClaimExpiryUnpersisted bool `json:"-"`
+
+	// PreparedDelivery is set only on the order that a successful claim
+	// returns, so the claim response does not select a second time. It never
+	// reaches the wire, the stored row, or an event.
+	PreparedDelivery *PreparedClaimDelivery `json:"-"`
 }
 
 // ClearExecutionPins removes every harness, model, and effort pin, including a
@@ -965,6 +970,9 @@ type WorkOrderClaim struct {
 	AgentHandle  string
 	Requirements []ServedRequirementContext
 	Governance   *GovernanceSnapshot
+	// Delivery is set by the work-order service only. A claim without it
+	// saves no delivery record.
+	Delivery *ClaimDeliveryInputs
 }
 
 // WorkOrderClaimIdentity names the authenticated owner of one active claim.

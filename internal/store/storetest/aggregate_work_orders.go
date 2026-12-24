@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"regexp"
 	"slices"
@@ -1097,6 +1098,54 @@ func runWorkOrderEventsNameAuthority(t *testing.T, x Fixture) {
 	}
 	if seen == 0 {
 		t.Fatal("the update persisted no work_order.updated event")
+	}
+	// A claim that saves a decision list writes the same event as one that
+	// saves none: its references name the whole pin, listed or left out, and no
+	// new key appears.
+	const golden = `{"decisions":[{"id":"DEC-77","status":"confirmed"},{"id":"DEC-78","status":"superseded","superseded_by":"DEC-77"}],"designs":[{"id":"component-event-names","title":"Event names","version":3}]}`
+	pair := governance
+	pair.Decisions = append(append([]core.Decision{}, governance.Decisions...), core.Decision{ID: "DEC-78", Status: core.DecisionSuperseded, SupersededBy: "DEC-77", Statement: decisionBody})
+	var plainKeys []string
+	for _, c := range []struct {
+		name     string
+		delivery *core.ClaimDeliveryInputs
+		selected []string
+	}{
+		{"no saved list", nil, nil},
+		{"every decision cited", &core.ClaimDeliveryInputs{Body: "DEC-77 DEC-78", Repository: "conveyor"}, []string{"DEC-77", "DEC-78"}},
+		{"no decision cited", &core.ClaimDeliveryInputs{Body: "Nothing.", Repository: "conveyor"}, []string{}},
+	} {
+		order := newAggregateOrder(t, x, core.StageVerify)
+		session := "event-list-" + order.ID
+		claimed, err := ClaimWorkOrder(ctx, st, order.ID, core.WorkOrderClaim{ClaimantID: core.TaskRunClaimantID("worker"), SessionID: session, ClientToken: session, Lease: time.Hour, ExecutionTimeout: time.Hour, Governance: &pair, Requirements: []core.ServedRequirementContext{}, Delivery: c.delivery})
+		requireOK(t, err)
+		if c.delivery != nil && !reflect.DeepEqual(claimed.PreparedDelivery.SelectedIDs, c.selected) {
+			t.Fatalf("%s selected %v, want %v", c.name, claimed.PreparedDelivery.SelectedIDs, c.selected)
+		}
+		unprepared := claimed
+		unprepared.PreparedDelivery = nil
+		if got, want := string(store.WorkOrderEventPayload(claimed)), string(store.WorkOrderEventPayload(unprepared)); got != want {
+			t.Fatalf("%s changes the event bytes:\n%s\nwant\n%s", c.name, got, want)
+		}
+		events, err := st.ListEvents(ctx, claimed.TaskID)
+		requireOK(t, err)
+		index := slices.IndexFunc(events, func(event core.Event) bool { return event.Kind == "work_order.claimed" })
+		if index < 0 {
+			t.Fatalf("%s recorded no claim event", c.name)
+		}
+		// Decoding into maps orders the keys, because a database can store the
+		// payload in its own key order.
+		var fields map[string]any
+		requireOK(t, json.Unmarshal(events[index].Payload, &fields))
+		if got := string(core.JSONPayload(fields["governance_references"])); got != golden {
+			t.Fatalf("%s event references = %s, want %s", c.name, got, golden)
+		}
+		keys := slices.Sorted(maps.Keys(fields))
+		if c.delivery == nil {
+			plainKeys = keys
+		} else if !slices.Equal(keys, plainKeys) {
+			t.Fatalf("%s event keys = %v, want %v", c.name, keys, plainKeys)
+		}
 	}
 	// A snapshot-free order still names its pin by digest.
 	withoutSnapshot := stored

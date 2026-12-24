@@ -649,7 +649,7 @@ var reviewRoundSeatsCarriedColumn = nullableColumn{"review_round_seats", "carrie
 
 // failedPolishReviewMigrationVersion adds the columns that tie a review round to
 // the polish pass that failed verification.
-const failedPolishReviewMigrationVersion = 74
+const failedPolishReviewMigrationVersion = 75
 
 // failedPolishReviewColumns stay NULL on every order stored before them. A read
 // returns NULL as false or empty, so such an order keeps its old route.

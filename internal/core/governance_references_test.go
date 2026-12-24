@@ -3,6 +3,7 @@ package core
 import (
 	"encoding/json"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -237,4 +238,72 @@ func jsonForCompare(t *testing.T, value any) string {
 		t.Fatal(err)
 	}
 	return string(encoded)
+}
+
+// TestSelectClaimDecisionIDs covers each text that can cite a decision and
+// each text that cannot. Every row also holds one decision that only the texts
+// that do not count name.
+func TestSelectClaimDecisionIDs(t *testing.T) {
+	t.Parallel()
+	decisions := []Decision{
+		{ID: "DEC-9", Status: DecisionConfirmed, Statement: "Uncited. It names DEC-1."},
+		{ID: "DEC-3", Status: DecisionSuperseded, SupersededBy: "DEC-1", Statement: "Old rule."},
+		{ID: "DEC-10", Status: DecisionConfirmed, Statement: "Tenth."},
+		{ID: "DEC-1", Status: DecisionConfirmed, Statement: "First."},
+		{ID: "DEC-2", Status: DecisionConfirmed, Statement: "Second."},
+		{ID: "DEC-12", Status: DecisionStatus("proposed"), Statement: "Not authority."},
+	}
+	governs := func(path string) []GovernedScope {
+		return []GovernedScope{{Repository: "conveyor", Paths: []string{path}}}
+	}
+	designs := func(attached, diff, repository string) []GovernanceDesignContext {
+		return []GovernanceDesignContext{
+			{ID: "design-attached", Title: "Names DEC-9", Version: 2, Content: attached, Governs: governs("other/**")},
+			{ID: "design-diff", Title: "Diff", Version: 4, Content: diff, Governs: governs("internal/pack/**")},
+			{ID: "design-repository", Title: "Repository", Version: 1, Content: repository + " DEC-9", Governs: governs("web/**")},
+		}
+	}
+	attached := GovernanceDesignProvenance{Attached: []string{"design-attached"}}
+	skipped := GovernanceDesignProvenance{Attached: []string{"design-attached"}, Skipped: []GovernanceSkippedDesign{{ID: "design-diff", Version: 4, Reason: "DEC-9"}}}
+	paths := []string{"internal/pack/pack.go"}
+	for _, tc := range []struct {
+		name       string
+		body, plan string
+		designs    []GovernanceDesignContext
+		provenance GovernanceDesignProvenance
+		paths      []string
+		want       []string
+	}{
+		{"task body", "Follow DEC-1.", "", designs("", "", ""), attached, nil, []string{"DEC-1"}},
+		{"plan only", "", "DEC-2 applies.", designs("", "", ""), attached, nil, []string{"DEC-2"}},
+		{"attached design", "", "", designs("See DEC-1", "", ""), attached, nil, []string{"DEC-1"}},
+		{"design found from the diff", "", "", designs("", "See (DEC-2).", ""), attached, paths, []string{"DEC-2"}},
+		{"design that only governs the repository", "", "", designs("", "", "See DEC-2"), attached, paths, []string{}},
+		{"superseded", "DEC-3", "", designs("", "", ""), attached, nil, []string{"DEC-3"}},
+		{"no citation", "Nothing here.", "Nothing here.", designs("", "", ""), attached, paths, []string{}},
+		{"skipped design", "", "", designs("", "See DEC-2", ""), skipped, paths, []string{}},
+		{"range names its two ends", "DEC-1 to DEC-10", "", designs("", "", ""), attached, nil, []string{"DEC-1", "DEC-10"}},
+		{"IDs outside the authority", "DEC-1, DEC-12, DEC-100, DEC-90, DEC-9a and XDEC-9", "", designs("", "", ""), attached, nil, []string{"DEC-1"}},
+		{"mixed list", "DEC-3, DEC-2, DEC-2", "DEC-10 and DEC-1", designs("DEC-1", "DEC-3", ""), attached, paths, []string{"DEC-1", "DEC-10", "DEC-2", "DEC-3"}},
+	} {
+		snapshot := GovernanceSnapshot{Designs: tc.designs, Decisions: decisions}
+		references := ProjectGovernanceReferences(snapshot, "conveyor", tc.provenance, tc.paths)
+		if len(references.Decisions) != len(decisions) {
+			t.Fatalf("%s: the full list holds %d decisions, want the uncited ones too", tc.name, len(references.Decisions))
+		}
+		got := SelectClaimDecisionIDs(snapshot, references.Designs, tc.body, tc.plan)
+		if got == nil || !slices.Equal(got, tc.want) {
+			t.Fatalf("%s: selected %#v, want %#v", tc.name, got, tc.want)
+		}
+	}
+	// A design at another version than the listed one does not count.
+	snapshot := GovernanceSnapshot{Designs: designs("DEC-1", "", ""), Decisions: decisions}
+	references := ProjectGovernanceReferences(snapshot, "conveyor", attached, nil)
+	if got := SelectClaimDecisionIDs(snapshot, references.Designs, "", ""); !slices.Equal(got, []string{"DEC-1"}) {
+		t.Fatalf("listed version selected %v", got)
+	}
+	references.Designs[0].Version++
+	if got := SelectClaimDecisionIDs(snapshot, references.Designs, "", ""); len(got) != 0 {
+		t.Fatalf("another version selected %v", got)
+	}
 }
