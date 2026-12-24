@@ -1005,12 +1005,12 @@ func TestArchivePeerWake(t *testing.T) {
 	wake := changes.Notice{Workspace: "alpha", Kind: changes.Workspace}
 
 	first.archive("alpha", "alpha")
-	first.awaitStopped()
 	requireSteps(t, "the peer before the notice", peer.trace.of(""))
 	peer.hub.Publish(wake)
 	reached(t, "the second server stays active", func() bool { return len(peer.trace.of("alpha")) == 1 })
 	peer.awaitStopped()
 	requireSteps(t, "the peer after the archive", peer.trace.of(""), "drop alpha")
+	first.awaitStopped()
 	peer.trace.clear()
 	first.restore("alpha")
 	first.awaitRunning()
