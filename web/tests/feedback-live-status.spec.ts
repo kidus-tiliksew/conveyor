@@ -22,7 +22,7 @@ import type {
 import { withLine } from './crate-line-fixtures'
 import { test } from './helpers/bounded-detail'
 import { callerIdentity } from './helpers/caller-identity'
-import { mockSettingsPage, openSettingsRow, settingsGitHubApp } from './helpers/settings'
+import { mockSettingsPage, openSettingsRow, settingsGitHubApp, settingsRowHeader } from './helpers/settings'
 
 const createdAt = '2026-11-01T09:00:00Z'
 
