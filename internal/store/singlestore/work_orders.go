@@ -2098,7 +2098,7 @@ func isRefusal(err error) bool {
 // workspace role holds both rights.
 func recoveryWaitAllowed(ctx context.Context, db s2log.Executor, wait store.RecoveryWait) error {
 	var role core.WorkspaceRole
-	err := documentRow(ctx, db, `SELECT b.role FROM workspace_role_bindings b JOIN users u ON u.id=b.user_id
+	err := documentRow(ctx, db, `SELECT b.role FROM workspace_role_bindings b JOIN users u ON u.id=b.user_id`+liveWorkspaceJoin+`
 		WHERE b.workspace_id=? AND b.user_id=? AND u.status='active'`, documentWorkspace(ctx), wait.UserID()).Scan(&role)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err

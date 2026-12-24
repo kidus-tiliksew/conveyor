@@ -713,7 +713,14 @@ func (s *Server) callMCPTool(r *http.Request, name string, args map[string]any) 
 		if value, ok := floatArg(args["timeout_seconds"]); ok {
 			seconds = value
 		}
-		return s.WorkOrders.AwaitReview(ctx, stringArg("work_order_id"), session, time.Duration(seconds*float64(time.Second)))
+		answer, err := s.WorkOrders.AwaitReview(ctx, stringArg("work_order_id"), session, time.Duration(seconds*float64(time.Second)))
+		// The wait outlives the call's admission, so an archive during it
+		// withholds the verdict and the pending answer alike. A state that
+		// cannot be read withholds them too and answers as a store failure.
+		if admitErr := s.requireOpenWorkspace(ctx); admitErr != nil {
+			return nil, admitErr
+		}
+		return answer, err
 	case "submit_review_verdict":
 		// A verdict states no tier: a supplied risk_tier or risk_reason, null
 		// and every other JSON value included, is refused by presence before

@@ -46,7 +46,7 @@ func (s *Store) GetCallerIdentity(ctx context.Context, userID, workspaceID strin
 		return identity, err
 	}
 	err := s.boundary.QueryRow(ctx, `SELECT u.id,u.email,u.display_name,b.role
-		FROM users u JOIN workspace_role_bindings b ON b.user_id=u.id
+		FROM users u JOIN workspace_role_bindings b ON b.user_id=u.id`+liveWorkspaceJoin+`
 		WHERE u.id=$1 AND u.status='active' AND b.workspace_id=$2`, userID, workspaceID).
 		Scan(&identity.ID, &identity.Email, &identity.DisplayName, &identity.Role)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -402,7 +402,7 @@ func (s *Store) IssuePersonalAccessToken(ctx context.Context, userID, label stri
 		}
 		scope := core.CredentialScopeUser
 		var operator bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM workspace_role_bindings WHERE user_id=$1 AND role='operator')`, userID).Scan(&operator); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM workspace_role_bindings b`+liveWorkspaceJoin+`WHERE b.user_id=$1 AND b.role='operator')`, userID).Scan(&operator); err != nil {
 			return err
 		}
 		if operator {
@@ -772,7 +772,7 @@ type dashboardSessionRead struct {
 // last use is older than the refresh interval by the database clock.
 func (s *Store) readDashboardSession(ctx context.Context, hash []byte) (dashboardSessionRead, error) {
 	var r dashboardSessionRead
-	err := s.boundary.QueryRow(ctx, `SELECT s.id,s.user_id,s.established_by_link,COALESCE(s.last_used_at,s.created_at)<now()-$2::bigint*interval '1 microsecond',EXISTS(SELECT 1 FROM workspace_role_bindings b WHERE b.user_id=s.user_id AND b.role='operator') FROM dashboard_sessions s JOIN users u ON u.id=s.user_id WHERE s.session_hash=$1 AND s.revoked_at IS NULL AND s.expires_at>now() AND u.status='active'`,
+	err := s.boundary.QueryRow(ctx, `SELECT s.id,s.user_id,s.established_by_link,COALESCE(s.last_used_at,s.created_at)<now()-$2::bigint*interval '1 microsecond',EXISTS(SELECT 1 FROM workspace_role_bindings b`+liveWorkspaceJoin+`WHERE b.user_id=s.user_id AND b.role='operator') FROM dashboard_sessions s JOIN users u ON u.id=s.user_id WHERE s.session_hash=$1 AND s.revoked_at IS NULL AND s.expires_at>now() AND u.status='active'`,
 		hash, dashboardSessionRefreshInterval.Microseconds()).Scan(&r.id, &r.userID, &r.establishedByLink, &r.stale, &r.operator)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return dashboardSessionRead{}, core.ErrInvalidCredential

@@ -14,8 +14,9 @@ import (
 )
 
 // AuthorizeDeployment derives deployment authority from the active account's
-// current operator bindings. Persisted credential scope is only a protocol
-// boundary and never sufficient authority on its own.
+// current operator bindings in workspaces that are not archived. Persisted
+// credential scope is only a protocol boundary and never sufficient authority
+// on its own.
 func (s *Store) AuthorizeDeployment(ctx context.Context, userID string, capability core.Capability) (bool, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "AuthorizeDeployment")
 	// Deployment-scoped calls are restricted to live workspace operators, but
@@ -29,7 +30,7 @@ func (s *Store) AuthorizeDeployment(ctx context.Context, userID string, capabili
 	err := backendRow(ctx, s.db, `SELECT EXISTS (
 		SELECT 1
 		FROM users u
-		JOIN workspace_role_bindings b ON b.user_id=u.id
+		JOIN workspace_role_bindings b ON b.user_id=u.id`+liveWorkspaceJoin+`
 		WHERE u.id=? AND u.status='active' AND b.role='operator'
 	)`, userID).Scan(&allowed)
 	return allowed, translateBackendConflict(err)
@@ -75,7 +76,7 @@ func (s *Store) AuthorizeWorkspaceUsers(ctx context.Context, userIDs []string, w
 		return out, nil
 	}
 	marks := strings.TrimSuffix(strings.Repeat("?,", len(userIDs)), ",")
-	rows, err := backendRows(ctx, s.db, `SELECT user_id,role FROM workspace_role_bindings WHERE workspace_id=? AND user_id IN (`+marks+`)`, args...)
+	rows, err := backendRows(ctx, s.db, `SELECT b.user_id,b.role FROM workspace_role_bindings b`+liveWorkspaceJoin+`WHERE b.workspace_id=? AND b.user_id IN (`+marks+`)`, args...)
 	if err != nil {
 		return nil, translateBackendConflict(err)
 	}
@@ -132,7 +133,7 @@ func (s *Store) AuthorizeWorkspaceCapabilities(ctx context.Context, userID, work
 func (s *Store) workspaceRole(ctx context.Context, userID, workspaceID string) (core.WorkspaceRole, bool, error) {
 	return store.MemoizeWorkspaceRole(ctx, userID, workspaceID, func() (core.WorkspaceRole, bool, error) {
 		var role core.WorkspaceRole
-		err := backendRow(ctx, s.db, `SELECT role FROM workspace_role_bindings WHERE workspace_id=? AND user_id=?`, workspaceID, userID).Scan(&role)
+		err := backendRow(ctx, s.db, `SELECT b.role FROM workspace_role_bindings b`+liveWorkspaceJoin+`WHERE b.workspace_id=? AND b.user_id=?`, workspaceID, userID).Scan(&role)
 		if errors.Is(err, sql.ErrNoRows) {
 			return "", false, nil
 		}
@@ -147,7 +148,7 @@ func (s *Store) ListWorkspacesForUser(ctx context.Context, userID string) ([]cor
 	ctx = dbmetrics.WithReadLabel(ctx, "ListWorkspacesForUser")
 	rows, err := backendRows(ctx, s.db, `SELECT w.id,w.name,w.config_version,w.created_at
 		FROM workspaces w JOIN workspace_role_bindings b ON b.workspace_id=w.id
-		WHERE b.user_id=? ORDER BY lower(w.name),w.id`, userID)
+		WHERE b.user_id=? AND w.archived=FALSE ORDER BY lower(w.name),w.id`, userID)
 	if err != nil {
 		return nil, translateBackendConflict(err)
 	}
@@ -226,7 +227,10 @@ func (s *Store) GrantWorkspaceRole(ctx context.Context, email, workspaceID strin
 	}
 	r := core.MembershipGrant{Email: email, Role: role}
 	err = s.identityTx(ctx, func(tx *sql.Tx) error {
-		if err := identityWorkspace(ctx, tx, workspaceID); err != nil {
+		// The claim comes before the invitation branch, because an invitation to
+		// an archived workspace would also change who can restore it.
+		claim, err := claimLiveWorkspace(ctx, tx, workspaceID)
+		if err != nil {
 			return translateBackendConflict(err)
 		}
 		var actorID string
@@ -257,6 +261,9 @@ func (s *Store) GrantWorkspaceRole(ctx context.Context, email, workspaceID strin
 			if _, err := activityExec(ctx, tx, workspaceID, "INSERT INTO workspace_role_bindings(workspace_id,user_id,role) VALUES(?,?,?) ON DUPLICATE KEY UPDATE role=VALUES(role),updated_at=CURRENT_TIMESTAMP(6)", workspaceID, uid, role); err != nil {
 				return translateBackendConflict(err)
 			}
+			if err := claim.recordRole(ctx, tx, uid, role); err != nil {
+				return translateBackendConflict(err)
+			}
 			if core.RoleAllows(previous, core.CapabilityClaimWork) && !core.RoleAllows(role, core.CapabilityClaimWork) {
 				if err := clearMemberAssignments(ctx, tx, workspaceID, uid); err != nil {
 					return translateBackendConflict(err)
@@ -266,7 +273,7 @@ func (s *Store) GrantWorkspaceRole(ctx context.Context, email, workspaceID strin
 				return translateBackendConflict(err)
 			}
 		}
-		_, err := appendWorkspaceEvent(ctx, tx, workspaceID, "workspace.membership_granted", map[string]any{"workspace_id": workspaceID, "email": email, "role": role, "invitation": invitation, "granted_by": c.OwnerUserID})
+		_, err = appendWorkspaceEvent(ctx, tx, workspaceID, "workspace.membership_granted", map[string]any{"workspace_id": workspaceID, "email": email, "role": role, "invitation": invitation, "granted_by": c.OwnerUserID})
 		r.Invitation = invitation
 		return translateBackendConflict(err)
 	})
@@ -329,7 +336,9 @@ func (s *Store) RevokeWorkspaceInvitation(ctx context.Context, email, workspaceI
 func (s *Store) RevokeWorkspaceRole(ctx context.Context, userID, workspaceID string) error {
 	ctx = dbmetrics.WithReadLabel(ctx, "RevokeWorkspaceRole")
 	return s.identityTx(ctx, func(tx *sql.Tx) error {
-		if err := identityWorkspace(ctx, tx, workspaceID); err != nil {
+		// An archived workspace refuses the removal as a missing one does.
+		claim, err := claimLiveWorkspace(ctx, tx, workspaceID)
+		if err != nil {
 			return translateBackendConflict(err)
 		}
 		var role core.WorkspaceRole
@@ -344,10 +353,13 @@ func (s *Store) RevokeWorkspaceRole(ctx context.Context, userID, workspaceID str
 		if _, err := activityExec(ctx, tx, workspaceID, "DELETE FROM workspace_role_bindings WHERE workspace_id=? AND user_id=?", workspaceID, userID); err != nil {
 			return translateBackendConflict(err)
 		}
+		if err := claim.recordRole(ctx, tx, userID, ""); err != nil {
+			return translateBackendConflict(err)
+		}
 		if err := clearMemberAssignments(ctx, tx, workspaceID, userID); err != nil {
 			return translateBackendConflict(err)
 		}
-		_, err := appendWorkspaceEvent(ctx, tx, workspaceID, "workspace.membership_revoked", map[string]any{"workspace_id": workspaceID, "user_id": userID})
+		_, err = appendWorkspaceEvent(ctx, tx, workspaceID, "workspace.membership_revoked", map[string]any{"workspace_id": workspaceID, "user_id": userID})
 		return translateBackendConflict(err)
 	})
 }

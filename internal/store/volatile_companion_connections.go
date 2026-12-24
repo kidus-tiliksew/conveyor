@@ -122,10 +122,11 @@ func (m *volatileMemory) companionKeyLocked() []byte {
 }
 
 // companionOwnerEligibleLocked is the live owner rule over the identity maps.
+// No owner is eligible in an archived workspace, so its tokens are refused.
 func (m *volatileMemory) companionOwnerEligibleLocked(workspaceID, userID string) bool {
 	user, ok := m.users[userID]
 	binding, bound := m.memberships[memoryScopedKey{workspace: workspaceID, id: userID}]
-	return ok && CompanionOwnerEligible(user.Status, binding.Role, bound)
+	return ok && CompanionOwnerEligible(user.Status, binding.Role, bound && !m.archivedLocked(workspaceID))
 }
 
 // companionSummaryLocked returns the secret-free summary with the active
