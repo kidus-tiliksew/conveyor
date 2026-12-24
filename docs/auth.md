@@ -54,17 +54,43 @@ created at bootstrap.
 Sign-in links have the shape `<public-url>/sign-in#token=...` (the token
 rides in the URL fragment, so it never reaches server logs). They live 30
 minutes, are single use, and issuing a new one invalidates prior unredeemed
-links for that email. Delivery is by SMTP when configured; otherwise the link
-is surfaced in the dashboard, or printed on the host by
-`conveyor user issue-link <email>`.
+links for that email.
 
-The dashboard and API issue a link only for a pending invitation in the
-workspace being managed: inviting an email that has no account, or resending
-that workspace's pending invitation. Granting a role to an existing account
-records the binding and issues no link. A resend for an email without a
-pending invitation in that workspace answers `404 workspace_not_found`, and a
-successful resend is recorded as `workspace.invitation_resent`. Recovery for
-an existing account is the host-local `conveyor user issue-link <email>`.
+With an email provider set (Resend or SMTP), Conveyor emails the link. The
+answer and the dashboard then never show it, also when the send fails. With
+email off, the answer shows the link and the operator passes it on. On the
+host, `conveyor user issue-link <email>` prints a link.
+
+An operator can have Conveyor send a link in three ways:
+
+- **Invite.** Give a role to an email that has no active account. A role for
+  an active account changes the role and sends no link.
+- **Resend an invitation.** Conveyor sends a new link for a pending invitation
+  of this workspace and records `workspace.invitation_resent`.
+- **Send a recovery link.** Use it for an active member who cannot sign in:
+  `POST /v1/workspaces/{workspace_id}/members/{user_id}/recovery-link`. It
+  takes no body, changes no role, and leaves the member's pending invitations
+  pending. Conveyor records `workspace.member_recovery_link_sent` with the
+  workspace, the member, and the operator. The API has this route. The
+  dashboard has no button for it.
+
+The member opens a recovery link like any sign-in link and can set a new
+password without the old one. With email off, the operator holds that link
+until the member uses it, so the operator could use it too.
+
+A resend without a pending invitation and a recovery link for anyone who is
+not an active member of the workspace both answer `404 workspace_not_found`.
+The answer does not say whether the person has an account elsewhere.
+
+`delivery` in the answer is `sent`, `failed`, or `fallback`. `fallback` means
+that email is off. Conveyor records each outcome in the deployment's audit
+events, for a recovery link too, as `identity.invitation_delivery_sent`,
+`_failed`, or `_fallback`. After `failed`, send the link again: resend the
+invitation, or send a new recovery link.
+
+When Conveyor cannot store a link or an outcome, it answers `500` and shows no
+link. The role, the invitation, and a sent email stay. Send the link again
+with a resend or a new recovery link. Conveyor does not retry by itself.
 
 First sign-in routes to onboarding: set a display name and a password of at
 least 12 characters. Password sign-in is rate limited to 5 attempts per 15

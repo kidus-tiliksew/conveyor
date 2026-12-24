@@ -691,14 +691,27 @@ rm -f response.json
 ```
 
 Expect `HTTP 201`. A grant to an existing account reports no `delivery` and
-issues no link. For an invitation, `delivery` is `sent` when SMTP emailed
-the link, `fallback` when no SMTP is configured, and `failed` when sending
-failed. For `fallback` or `failed`, the person copies the invitation link
-from the Workspace page in the dashboard and delivers it, or resends the
-invitation there. Never read the link yourself, from the response or the
-dashboard. Each
-invitee then follows section 11 on their own machine. Roles and capabilities
-are in [Authentication](https://github.com/kidus-tiliksew/conveyor/blob/main/docs/auth.md#roles-and-capabilities).
+issues no link. For an invitation, `delivery` has one of these values:
+
+- `sent`: Conveyor emailed the link through Resend or SMTP.
+- `failed`: the email provider is set, and the send failed. No answer and no
+  dashboard page shows the link. The person resends the invitation from the
+  Workspace page in the dashboard.
+- `fallback`: email is off. The person resends the invitation from the
+  Workspace page, copies the link that the page then shows, and delivers it.
+
+After `HTTP 500`, the role or the invitation can already be stored. The person
+opens the Workspace page and resends the invitation that it lists.
+
+An active member who cannot sign in needs a recovery link, not an invitation.
+An operator sends it with the API, because the dashboard has no button for it:
+`POST /v1/workspaces/<workspace-id>/members/<user-id>/recovery-link`. It
+changes no role. After a failed send, the operator sends a new one. With email
+off, the answer holds the link in `sign_in_url`, so the person runs this
+request in their own terminal.
+
+Never read a link yourself, from an answer or the dashboard. Each invitee then
+follows section 11 on their own machine. Roles and capabilities are in [Authentication](https://github.com/kidus-tiliksew/conveyor/blob/main/docs/auth.md#roles-and-capabilities).
 
 ## 9. Work tasks in agent sessions
 

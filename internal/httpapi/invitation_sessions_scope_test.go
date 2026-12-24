@@ -10,6 +10,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -20,10 +22,12 @@ import (
 )
 
 // countingInvitationSessions wraps a real store and counts every issuance and
-// delivery the HTTP layer requests.
+// delivery the HTTP layer requests. recoveries holds the workspace and the
+// user ID of each recovery link request, before the store answers it.
 type countingInvitationSessions struct {
 	store.InvitationSessionStore
 	scoped     []string
+	recoveries []string
 	attempts   int
 	unscoped   int
 	deliveries []string
@@ -39,6 +43,15 @@ func (c *countingInvitationSessions) IssueInvitationSignInLink(ctx context.Conte
 	issued, err := c.InvitationSessionStore.IssueInvitationSignInLink(ctx, workspaceID, email, purpose)
 	if err == nil {
 		c.scoped = append(c.scoped, workspaceID+"|"+issued.Email+"|"+string(purpose))
+	}
+	return issued, err
+}
+
+func (c *countingInvitationSessions) IssueMemberRecoveryLink(ctx context.Context, workspaceID, userID string) (core.IssuedSignInLink, error) {
+	c.recoveries = append(c.recoveries, workspaceID+"|"+userID)
+	issued, err := c.InvitationSessionStore.IssueMemberRecoveryLink(ctx, workspaceID, userID)
+	if err == nil {
+		c.scoped = append(c.scoped, workspaceID+"|"+issued.Email+"|recovery")
 	}
 	return issued, err
 }
@@ -367,14 +380,17 @@ func TestMaintainerMembershipMutationRefusals(t *testing.T) {
 		server.Handler().ServeHTTP(response, request)
 		return response
 	}
+	// issues is the one link that a route without a membership mutation asks
+	// for when the operator calls it.
 	routes := []struct {
-		name, method, path, body, mutation string
+		name, method, path, body, mutation, issues string
 	}{
-		{"grant", http.MethodPost, "/v1/workspaces/alpha/members", `{"email":"invitee@example.test","role":"viewer"}`, "grant"},
-		{"member revoke", http.MethodDelete, "/v1/workspaces/alpha/members/usr_member", "", "revoke-member"},
-		{"invitation revoke", http.MethodDelete, "/v1/workspaces/alpha/invitations/invitee@example.test", "", "revoke-invitation"},
-		{"invitation resend", http.MethodPost, "/v1/workspaces/alpha/invitations/invitee@example.test/resend", "", ""},
-		{"invitation listing", http.MethodGet, "/v1/workspaces/alpha/invitations", "", "list-invitations"},
+		{"grant", http.MethodPost, "/v1/workspaces/alpha/members", `{"email":"invitee@example.test","role":"viewer"}`, "grant", ""},
+		{"member revoke", http.MethodDelete, "/v1/workspaces/alpha/members/usr_member", "", "revoke-member", ""},
+		{"invitation revoke", http.MethodDelete, "/v1/workspaces/alpha/invitations/invitee@example.test", "", "revoke-invitation", ""},
+		{"invitation resend", http.MethodPost, "/v1/workspaces/alpha/invitations/invitee@example.test/resend", "", "", "alpha|invitee@example.test|resend"},
+		{"recovery link", http.MethodPost, "/v1/workspaces/alpha/members/usr_member/recovery-link", "", "", "alpha|usr_member|recovery"},
+		{"invitation listing", http.MethodGet, "/v1/workspaces/alpha/invitations", "", "list-invitations", ""},
 	}
 	for _, route := range routes {
 		t.Run(route.name, func(t *testing.T) {
@@ -403,8 +419,160 @@ func TestMaintainerMembershipMutationRefusals(t *testing.T) {
 			if route.mutation != "" && (len(fixture.mutations) != 1 || fixture.mutations[0] != route.mutation) {
 				t.Fatalf("operator mutations=%d, first is the expected %s=%v", len(fixture.mutations), route.mutation, len(fixture.mutations) > 0 && fixture.mutations[0] == route.mutation)
 			}
-			if route.mutation == "" && (len(sessions.scoped) != 1 || sessions.scoped[0] != "alpha|invitee@example.test|resend") {
-				t.Fatalf("operator resend issuances=%d, first is the expected resend=%v", len(sessions.scoped), len(sessions.scoped) > 0 && sessions.scoped[0] == "alpha|invitee@example.test|resend")
+			if route.mutation == "" && (len(sessions.scoped) != 1 || sessions.scoped[0] != route.issues) {
+				t.Fatalf("operator issuances=%d, first is the expected %s=%v", len(sessions.scoped), route.issues, len(sessions.scoped) > 0 && sessions.scoped[0] == route.issues)
+			}
+		})
+	}
+}
+
+// personToken gives an active account a bearer token of its own.
+func (h *scopedInvitationHarness) personToken(user core.IdentityUser) string {
+	h.t.Helper()
+	ctx := store.WithActor(store.WithCredential(h.t.Context(), core.AuthenticatedCredential{ID: "person", OwnerUserID: user.ID, Kind: core.CredentialUser, Scope: core.CredentialScopeUser}),
+		store.Actor{ID: store.UserActorID(user.ID), Role: core.ActorUser})
+	issued, err := h.st.IssueOwnPersonalAccessToken(ctx, user.ID, "scope test")
+	if err != nil {
+		h.t.Fatal("issuing a fixture token failed")
+	}
+	return issued.Value
+}
+
+// person makes an active account with a role in each named workspace.
+func (h *scopedInvitationHarness) person(email string, roles map[string]core.WorkspaceRole) core.IdentityUser {
+	h.t.Helper()
+	user, err := h.st.ProvisionIdentityUser(h.ownerCtx, email, "Person")
+	if err != nil {
+		h.t.Fatal("provisioning a fixture account failed")
+	}
+	for workspace, role := range roles {
+		h.grant(email, workspace, role)
+	}
+	return user
+}
+
+// TestMemberLinkUniformRefusals proves that the recovery route answers every
+// refused person and every caller without the permission with the bytes and
+// headers of a resend for a missing invitation. Each case first sends a link
+// with the change left out, so the refusal comes from that one change.
+func TestMemberLinkUniformRefusals(t *testing.T) {
+	route := func(workspace, segment string) string {
+		return "/v1/workspaces/" + workspace + "/members/" + segment + "/recovery-link"
+	}
+	viewer := map[string]core.WorkspaceRole{"alpha": core.WorkspaceRoleViewer}
+	const targetEmail = "link-target@example.test"
+	for _, test := range []struct {
+		name string
+		// roles are the target's roles. refuse makes the one change and
+		// returns the refused path and the caller's token.
+		roles  map[string]core.WorkspaceRole
+		refuse func(t *testing.T, h *scopedInvitationHarness, target core.IdentityUser) (path, token string)
+		// asked is the store request that the refusal comes from. It is empty
+		// when the middleware stops the request.
+		asked func(target core.IdentityUser) string
+	}{
+		{"unknown account", viewer, func(*testing.T, *scopedInvitationHarness, core.IdentityUser) (string, string) {
+			return route("alpha", "usr_nobody"), scopedOwnerToken
+		}, func(core.IdentityUser) string { return "alpha|usr_nobody" }},
+		{"deactivated account that keeps its role", viewer, func(t *testing.T, h *scopedInvitationHarness, target core.IdentityUser) (string, string) {
+			if _, err := h.st.DeactivateAccount(h.ownerCtx, target.Email); err != nil {
+				t.Fatal("deactivating the target failed")
+			}
+			members, err := h.st.ListWorkspaceMembers(h.ownerCtx, h.owner.ID, "alpha")
+			if err != nil || !slices.ContainsFunc(members, func(member core.WorkspaceMembership) bool { return member.UserID == target.ID }) {
+				t.Fatalf("the deactivated target lost its role, read failed=%v", err != nil)
+			}
+			return route("alpha", target.ID), scopedOwnerToken
+		}, func(target core.IdentityUser) string { return "alpha|" + target.ID }},
+		{"account that lost its role", viewer, func(t *testing.T, h *scopedInvitationHarness, target core.IdentityUser) (string, string) {
+			if err := h.st.RevokeWorkspaceRole(h.ownerCtx, target.ID, "alpha"); err != nil {
+				t.Fatal("removing the target failed")
+			}
+			return route("alpha", target.ID), scopedOwnerToken
+		}, func(target core.IdentityUser) string { return "alpha|" + target.ID }},
+		{"member of another workspace that the caller operates", map[string]core.WorkspaceRole{"beta": core.WorkspaceRoleOperator}, func(_ *testing.T, _ *scopedInvitationHarness, target core.IdentityUser) (string, string) {
+			return route("alpha", target.ID), scopedOwnerToken
+		}, func(target core.IdentityUser) string { return "alpha|" + target.ID }},
+		{"segment that is no user ID", viewer, func(*testing.T, *scopedInvitationHarness, core.IdentityUser) (string, string) {
+			return route("alpha", "not%20a%2Fuser%0A"), scopedOwnerToken
+		}, func(core.IdentityUser) string { return "alpha|not a/user\n" }},
+		{"user ID with a space after it", viewer, func(_ *testing.T, _ *scopedInvitationHarness, target core.IdentityUser) (string, string) {
+			return route("alpha", target.ID+"%20"), scopedOwnerToken
+		}, func(target core.IdentityUser) string { return "alpha|" + target.ID + " " }},
+		{"user ID that is encoded twice", viewer, func(_ *testing.T, _ *scopedInvitationHarness, target core.IdentityUser) (string, string) {
+			return route("alpha", "%2575"+target.ID[1:]), scopedOwnerToken
+		}, func(target core.IdentityUser) string { return "alpha|%75" + target.ID[1:] }},
+		{"archived workspace", viewer, func(t *testing.T, h *scopedInvitationHarness, target core.IdentityUser) (string, string) {
+			workspace, err := h.st.GetWorkspace(h.ownerCtx, "alpha")
+			if err != nil {
+				t.Fatal("reading the workspace failed")
+			}
+			if _, err := h.st.ArchiveWorkspace(h.ownerCtx, "alpha", workspace.Name); err != nil {
+				t.Fatal("archiving the workspace failed")
+			}
+			return route("alpha", target.ID), scopedOwnerToken
+		}, nil},
+		{"workspace that the caller cannot see", viewer, func(_ *testing.T, h *scopedInvitationHarness, target core.IdentityUser) (string, string) {
+			return route("alpha", target.ID), h.personToken(h.person("beta-operator@example.test", map[string]core.WorkspaceRole{"beta": core.WorkspaceRoleOperator}))
+		}, nil},
+		{"maintainer", viewer, func(_ *testing.T, h *scopedInvitationHarness, target core.IdentityUser) (string, string) {
+			return route("alpha", target.ID), h.personToken(h.person("maintainer@example.test", map[string]core.WorkspaceRole{"alpha": core.WorkspaceRoleMaintainer}))
+		}, nil},
+		{"contributor", viewer, func(_ *testing.T, h *scopedInvitationHarness, target core.IdentityUser) (string, string) {
+			return route("alpha", target.ID), h.personToken(h.person("contributor@example.test", map[string]core.WorkspaceRole{"alpha": core.WorkspaceRoleContributor}))
+		}, nil},
+		{"the member as a viewer", viewer, func(_ *testing.T, h *scopedInvitationHarness, target core.IdentityUser) (string, string) {
+			return route("alpha", target.ID), h.personToken(target)
+		}, nil},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			h := newScopedInvitationHarness(t)
+			target := h.person(targetEmail, test.roles)
+			home := "alpha"
+			if _, ok := test.roles[home]; !ok {
+				home = "beta"
+			}
+			post := func(path, token string) *httptest.ResponseRecorder {
+				return h.call(http.MethodPost, path, "", map[string]string{"Authorization": "Bearer " + token})
+			}
+
+			// The same person in the same workspace gets a link from an
+			// operator, and the counters see it.
+			allowed := post(route(home, "%75"+target.ID[1:]), scopedOwnerToken)
+			if allowed.Code != http.StatusOK || !strings.Contains(allowed.Body.String(), "/sign-in#token=cv_signin_") {
+				t.Fatalf("the allowed request answered %d with a link=%v", allowed.Code, strings.Contains(allowed.Body.String(), "cv_signin_"))
+			}
+			if want := []string{home + "|" + target.ID}; !slices.Equal(h.sessions.recoveries, want) || !slices.Equal(h.sessions.scoped, []string{home + "|" + target.Email + "|recovery"}) || !slices.Equal(h.sessions.deliveries, []string{"fallback"}) {
+				t.Fatalf("the allowed request asked %v, issued %d links and recorded %v", h.sessions.recoveries, len(h.sessions.scoped), invitationDeliveryLabels(h.sessions.deliveries))
+			}
+			// The in-memory reader returns the events of every workspace.
+			sent := func() int { return len(h.workspaceEvents(home, store.EventMemberRecoveryLinkSent)) }
+			if sent() != 1 {
+				t.Fatalf("the allowed request recorded %d recovery links, want 1", sent())
+			}
+
+			missing := post("/v1/workspaces/alpha/invitations/missing@example.test/resend", scopedOwnerToken)
+			path, token := test.refuse(t, h, target)
+			h.sessions.recoveries, h.sessions.scoped, h.sessions.deliveries = nil, nil, nil
+			refused := post(path, token)
+			if missing.Code != http.StatusNotFound || refused.Code != missing.Code {
+				t.Fatalf("the refusal answered %d and the missing resend %d, want 404 for both", refused.Code, missing.Code)
+			}
+			if !reflect.DeepEqual(refused.Header(), missing.Header()) || refused.Header().Get(refusalErrorCodeHeader) != workspaceNotFoundCode {
+				t.Fatalf("the refusal's headers are %v, want those of the missing resend %v", refused.Header(), missing.Header())
+			}
+			if refused.Body.String() != missing.Body.String() || refused.Body.String() != canonicalWorkspaceNotFoundBody() {
+				t.Fatal("the refusal's body differs from the missing resend's or from the usual one")
+			}
+			var asked []string
+			if test.asked != nil {
+				asked = []string{test.asked(target)}
+			}
+			if !slices.Equal(h.sessions.recoveries, asked) {
+				t.Fatalf("the refused request asked the store %q, want %q", h.sessions.recoveries, asked)
+			}
+			if len(h.sessions.scoped) != 0 || len(h.sessions.deliveries) != 0 || h.sessions.unscoped != 0 || sent() != 1 {
+				t.Fatalf("the refusal issued %d links and recorded %d outcomes, with %d recovery events in total", len(h.sessions.scoped), len(h.sessions.deliveries), sent())
 			}
 		})
 	}
