@@ -539,7 +539,8 @@ const (
 
 // hidePrivateLogin keeps a leaked marker out of a test's own failure text.
 func hidePrivateLogin(text string) string {
-	return strings.NewReplacer(privateLoginToken, "(leaked token)", refusedFileMarker, "(leaked content)").Replace(text)
+	return strings.NewReplacer(privateLoginToken, "(leaked token)", refusedFileMarker, "(leaked content)",
+		"old-stored-token", "(leaked stored token)", "other-stored-token", "(leaked stored token)").Replace(text)
 }
 
 // privateLoginFixture runs the real command tree against its own server, home
@@ -896,11 +897,15 @@ func TestPrivateLoginFileServer(t *testing.T) {
 		if environmentRequests != 0 || len(f.bearers) != 1 || f.storedToken() != privateLoginToken {
 			t.Fatalf("requests: environment=%d explicit=%d", environmentRequests, len(f.bearers))
 		}
+	})
+	t.Run("environment", func(t *testing.T) {
+		f := newPrivateLoginFixture(t)
+		t.Setenv("CONVEYOR_ADDR", f.server.URL)
 		if err := f.run("--token-file", f.write("token", privateLoginToken)); err != nil {
 			t.Fatal(hidePrivateLogin(err.Error()))
 		}
-		if environmentRequests != 1 || len(f.bearers) != 1 || f.stdin.calls != 0 {
-			t.Fatalf("requests without --server: environment=%d explicit=%d stdin reads=%d", environmentRequests, len(f.bearers), f.stdin.calls)
+		if len(f.bearers) != 1 || f.storedToken() != privateLoginToken || f.stdin.calls != 0 || f.stderr.Len() != 0 {
+			t.Fatalf("requests=%d stdin reads=%d stderr=%d bytes", len(f.bearers), f.stdin.calls, f.stderr.Len())
 		}
 	})
 	t.Run("invalid", func(t *testing.T) {
@@ -947,7 +952,7 @@ func TestPrivateLoginFileRefuse(t *testing.T) {
 			return path
 		}
 	}
-	for _, test := range []refusal{
+	tests := []refusal{
 		{name: "relative", prepare: func(t *testing.T, f *privateLoginFixture) (string, string) {
 			f.write("token", refusedFileMarker)
 			t.Chdir(f.dir)
@@ -1067,7 +1072,17 @@ func TestPrivateLoginFileRefuse(t *testing.T) {
 		{name: "whitespace", opens: 1, read: true, prepare: func(t *testing.T, f *privateLoginFixture) (string, string) {
 			return f.write("token", " \n\t \n"), "token is empty"
 		}},
-	} {
+	}
+	for _, mode := range []fs.FileMode{0o640, 0o620, 0o610, 0o604, 0o602, 0o601} {
+		tests = append(tests, refusal{name: fmt.Sprintf("mode %o", mode), prepare: func(t *testing.T, f *privateLoginFixture) (string, string) {
+			path := f.write("it's a token", refusedFileMarker)
+			if err := os.Chmod(path, mode); err != nil {
+				t.Fatal(err)
+			}
+			return path, "group or other permissions set. Run chmod 600 '" + strings.ReplaceAll(path, "'", `'"'"'`) + "'"
+		}})
+	}
+	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			f := newPrivateLoginFixture(t)
 			f.seed()
@@ -1077,8 +1092,20 @@ func TestPrivateLoginFileRefuse(t *testing.T) {
 				state := privateLoginState(t, f.credentials())
 				stored = &state
 			}
+			input, inputErr := readPrivateLoginState(path)
+			if change := f.beforeOpen; change != nil {
+				f.beforeOpen = func(path string) {
+					change(path)
+					input, inputErr = readPrivateLoginState(path)
+				}
+			}
 			err := f.run("--server", f.server.URL, "--token-file", path)
 			f.refused(err, fmt.Sprintf("token file %q: %s", path, reason))
+			if inputErr == nil {
+				input.unchanged(t, path)
+			} else if _, err := os.Lstat(path); !errors.Is(inputErr, fs.ErrNotExist) || !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("missing token file: before=%v after=%v", inputErr, err)
+			}
 			f.reached(test.opens, test.read)
 			f.secret(err, refusedFileMarker, "old-stored-token", "other-stored-token")
 			if stored != nil {
@@ -1088,31 +1115,6 @@ func TestPrivateLoginFileRefuse(t *testing.T) {
 			}
 		})
 	}
-	t.Run("mode", func(t *testing.T) {
-		f := newPrivateLoginFixture(t)
-		f.seed()
-		stored := privateLoginState(t, f.credentials())
-		for _, mode := range []fs.FileMode{0o640, 0o620, 0o610, 0o604, 0o602, 0o601} {
-			f.reset()
-			path := f.write("it's a token", refusedFileMarker)
-			if err := os.Chmod(path, mode); err != nil {
-				t.Fatal(err)
-			}
-			before := privateLoginState(t, path)
-			err := f.run("--server", f.server.URL, "--token-file", path)
-			f.refused(err, fmt.Sprintf(`token file %q: group or other permissions set. Run chmod 600 '%s'`, path, strings.ReplaceAll(path, "'", `'"'"'`)))
-			if t.Failed() {
-				t.Fatalf("mode %o was not refused as unsafe", mode)
-			}
-			f.reached(0, false)
-			f.secret(err, refusedFileMarker)
-			before.unchanged(t, path)
-			stored.unchanged(t, f.credentials())
-			if err := os.Remove(path); err != nil {
-				t.Fatal(err)
-			}
-		}
-	})
 }
 
 // privateLoginInfo overrides the owner, mode or stat data of a real file.
