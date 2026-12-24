@@ -555,6 +555,126 @@ func (a archivingPlanningAgent) Run(context.Context, string, inprocess.Input) (i
 	return inprocess.Result{Output: `{"response_text":"A private answer.","tool_calls":[]}`}, nil
 }
 
+// hookedRecorder runs after with each chunk that was written.
+type hookedRecorder struct {
+	*httptest.ResponseRecorder
+	after func(written string)
+}
+
+func (r *hookedRecorder) Write(p []byte) (int, error) {
+	n, err := r.ResponseRecorder.Write(p)
+	r.after(string(p))
+	return n, err
+}
+
+// pausedWriter holds its first write until resume closes, as a slow client
+// does, and keeps every frame.
+type pausedWriter struct {
+	writing, resume chan struct{}
+	frames          []string
+}
+
+func (w *pausedWriter) Write(p []byte) (int, error) {
+	if len(w.frames) == 0 {
+		close(w.writing)
+		<-w.resume
+	}
+	w.frames = append(w.frames, string(p))
+	return len(p), nil
+}
+
+// countedEventPages counts the event pages that a stream reads.
+type countedEventPages struct {
+	taskEventStreamReader
+	reads int
+}
+
+func (c *countedEventPages) ReadTaskEventStream(ctx context.Context, query store.TaskEventStreamQuery) (store.TaskEventStreamPage, error) {
+	c.reads++
+	return c.taskEventStreamReader.ReadTaskEventStream(ctx, query)
+}
+
+// testArchivePausedFrame changes the workspace while the first of two frames
+// is held up in its write. Both events are in one page, or each in its own.
+func testArchivePausedFrame(t *testing.T) {
+	for _, pageSize := range []int{2, 1} {
+		for _, change := range []string{"none", "archive", "unreadable state"} {
+			t.Run(fmt.Sprintf("page of %d, %s", pageSize, change), func(t *testing.T) {
+				h := newArchiveHarness(t)
+				ctx := store.WithWorkspace(h.system, "alpha")
+				const taskID = "paused-task"
+				requireOKHTTP(t, h.st.CreateTask(ctx, core.Task{ID: taskID, Workspace: "alpha", Repo: "app", State: core.TaskRunning, CreatedAt: time.Now().UTC()}))
+				events, err := h.st.ListEvents(ctx, taskID)
+				requireOKHTTP(t, err)
+				for len(events) < 2 {
+					requireOKHTTP(t, h.st.AppendEvent(ctx, core.Event{TaskID: taskID, Kind: "archive.paused"}))
+					events, err = h.st.ListEvents(ctx, taskID)
+					requireOKHTTP(t, err)
+				}
+				if len(events) != 2 {
+					t.Fatalf("the task has %d events, want two", len(events))
+				}
+				var readErr error
+				h.server.Workspaces = archiveStateProbe{h.st, func(ctx context.Context, id string) (bool, error) {
+					if readErr != nil {
+						return false, readErr
+					}
+					return h.st.WorkspaceArchived(ctx, id)
+				}}
+				pages := &countedEventPages{taskEventStreamReader: h.st}
+				stream := newTaskEventStream(pages, taskID, h.server.mcpReadRedactor)
+				stream.pageSize, stream.admit = pageSize, h.server.requireOpenWorkspace
+				out := &pausedWriter{writing: make(chan struct{}), resume: make(chan struct{})}
+				done := make(chan error, 1)
+				go func() { done <- stream.poll(ctx, out) }()
+				limit := time.After(10 * time.Second)
+				select {
+				case <-out.writing:
+				case err := <-done:
+					t.Fatalf("the poll ended before its first write: %v", err)
+				case <-limit:
+					t.Fatal("the poll never reached its first write")
+				}
+				switch change {
+				case "archive":
+					h.archive()
+				case "unreadable state":
+					readErr = errArchiveStore
+				}
+				close(out.resume)
+				select {
+				case err = <-done:
+				case <-limit:
+					t.Fatal("the poll never ended")
+				}
+				if change == "none" {
+					// Every event arrives once and in order, over as many pages
+					// as the page size needs.
+					if err != nil || len(out.frames) != 2 || pages.reads < 3-pageSize {
+						t.Fatalf("a live workspace: frames=%q pages=%d err=%v, want both frames", out.frames, pages.reads, err)
+					}
+					for i, event := range events {
+						if !strings.Contains(out.frames[i], fmt.Sprintf(`"id":%d,`, event.ID)) {
+							t.Fatalf("frame %d = %q, want event %d", i, out.frames[i], event.ID)
+						}
+					}
+					return
+				}
+				if len(out.frames) != 1 {
+					t.Fatalf("a second frame was sent after the change: %q", out.frames)
+				}
+				if pages.reads != 1 {
+					t.Fatalf("event pages read=%d, want no page read after the change", pages.reads)
+				}
+				want := errWorkspaceNotVisible
+				if change == "archive" && !errors.Is(err, want) || change != "archive" && !errors.Is(err, errTaskEventStreamRead) {
+					t.Fatalf("the poll ended with %v after the change", err)
+				}
+			})
+		}
+	}
+}
+
 func testArchiveOpen(t *testing.T) {
 	// openStream opens path as the viewer and hands over its frames one by one.
 	openStream := func(t *testing.T, h archiveHarness, path string) *notifyConnection {
@@ -699,6 +819,41 @@ func testArchiveOpen(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("task frame paused in its write", func(t *testing.T) { testArchivePausedFrame(t) })
+
+	// The archive commits after the last part of the turn and before the end
+	// marker, for a turn that ends well and for one that fails.
+	t.Run("planning end marker", func(t *testing.T) {
+		for part, failure := range map[string]error{`"type":"finish"}`: nil, `"type":"error"`: errors.New("the model failed")} {
+			for _, archiving := range []bool{false, true} {
+				h := newArchiveHarness(t)
+				h.server.Planning = &planning.Service{Store: h.st, Model: "planner", Prompt: planningHTTPPrompt, Agent: archivingPlanningAgent{func() {}, failure}}
+				h.handler = h.server.Handler()
+				session := h.want(http.StatusCreated, h.operator(), http.MethodPost, "/v1/planning-sessions?workspace_id=alpha", `{"title":"Plan retries"}`)
+				request := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/v1/planning-sessions/%v/messages?workspace_id=alpha", session["id"]), strings.NewReader(`{"message":{"role":"user","parts":[{"type":"text","text":"Plan a retry."}]}}`))
+				request.Header.Set("Authorization", "Bearer "+h.operator())
+				reached := false
+				response := &hookedRecorder{httptest.NewRecorder(), func(written string) {
+					if !strings.Contains(written, part) {
+						return
+					}
+					reached = true
+					if archiving {
+						h.archive()
+					}
+				}}
+				h.handler.ServeHTTP(response, request)
+				body := response.Body.String()
+				if !reached || !strings.Contains(body, part) {
+					t.Fatalf("the turn never wrote %s: %s", part, body)
+				}
+				if strings.Contains(body, "[DONE]") == archiving {
+					t.Fatalf("archived after the last part=%t, model failure=%v: body=%s, want an end marker only in a live workspace", archiving, failure, body)
+				}
+			}
+		}
+	})
 
 	t.Run("planning", func(t *testing.T) {
 		for _, failure := range []error{nil, errors.New("the model failed")} {

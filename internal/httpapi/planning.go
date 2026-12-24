@@ -350,10 +350,14 @@ func (s *Server) streamPlanningMessage(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_ = emit(map[string]any{"type": "error", "errorText": s.planningTurnFailureText(context.WithoutCancel(r.Context()), err)})
-		// A turn that failed during the archive finds it out only here.
-		if withheld != nil {
-			return
-		}
+	}
+	// The end marker is one more frame, so it takes its own check. A turn that
+	// failed during the archive can also find it out only here.
+	if withheld == nil {
+		withheld = s.requireOpenWorkspace(r.Context())
+	}
+	if withheld != nil {
+		return
 	}
 	_, _ = io.WriteString(w, "data: [DONE]\n\n")
 	flusher.Flush()

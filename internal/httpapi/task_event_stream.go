@@ -44,8 +44,10 @@ type taskEventStream struct {
 	// unset. A failure ends the poll as a read failure, with nothing marked sent.
 	annotate func(context.Context, []core.Event) error
 	// admit refuses a poll whose workspace was archived after the stream
-	// opened. It runs before the poll reads and again before the poll writes a
-	// page, so a page read during the archive stays unsent. Nil admits.
+	// opened. It runs before each page read and before each frame, because one
+	// page holds many frames and a slow client can hold up any of them. An
+	// archive therefore withholds every frame that is not yet being written.
+	// Nil admits.
 	admit    func(context.Context) error
 	taskID   string
 	window   time.Duration
@@ -82,9 +84,6 @@ func (s *taskEventStream) lowerBound() time.Time {
 // is still found. A write or marshal failure stops the poll without marking
 // the unsent event delivered.
 func (s *taskEventStream) poll(ctx context.Context, w io.Writer) error {
-	if err := admitStream(ctx, s.admit); err != nil {
-		return err
-	}
 	redactor, err := s.redactor(ctx)
 	if err != nil {
 		return fmt.Errorf("%w: %v", errTaskEventStreamRead, err)
@@ -92,6 +91,9 @@ func (s *taskEventStream) poll(ctx context.Context, w io.Writer) error {
 	since := s.lowerBound()
 	var after *store.TaskEventPosition
 	for {
+		if err := admitStream(ctx, s.admit); err != nil {
+			return err
+		}
 		page, err := s.reader.ReadTaskEventStream(ctx, store.TaskEventStreamQuery{TaskID: s.taskID, Since: since, After: after, Limit: s.pageSize})
 		if err != nil {
 			return fmt.Errorf("%w: %v", errTaskEventStreamRead, err)
@@ -101,11 +103,6 @@ func (s *taskEventStream) poll(ctx context.Context, w io.Writer) error {
 				return fmt.Errorf("%w: %v", errTaskEventStreamRead, err)
 			}
 		}
-		if len(page.Events) > 0 {
-			if err := admitStream(ctx, s.admit); err != nil {
-				return err
-			}
-		}
 		for _, event := range page.Events {
 			after = &store.TaskEventPosition{At: event.At, ID: event.ID}
 			if _, seen := s.sent[event.ID]; seen {
@@ -113,6 +110,9 @@ func (s *taskEventStream) poll(ctx context.Context, w io.Writer) error {
 			}
 			clean, err := redactEventForRead(event, redactor)
 			if err != nil {
+				return err
+			}
+			if err := admitStream(ctx, s.admit); err != nil {
 				return err
 			}
 			if err := writeTaskActivityFrame(w, clean); err != nil {
