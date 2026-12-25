@@ -1146,7 +1146,9 @@ class DismissalStage {
   // The confirm dialog and all it says, with nothing sent yet.
   async expectWarning(lower: number[], acts: string[] = []) {
     const { version, title } = dismissalTargets[this.id]
-    await expect(this.dialog).toHaveAccessibleName(`Confirm version ${version} of ${title}`)
+    await expect(this.dialog, 'a dialog asks before anything is sent').toHaveAccessibleName(
+      `Confirm version ${version} of ${title}`,
+    )
     await expect(this.dialog.getByRole('heading', { name: `Confirm version ${version}?` })).toBeVisible()
     await expect(this.dialog.getByText(title, { exact: true })).toBeVisible()
     await expect(this.dialog.getByRole('listitem')).toHaveText(lower.map((dismissed) => `Version ${dismissed}`))
@@ -1572,6 +1574,7 @@ const dismissalRows: DismissalRow[] = [
       const reads = at.harness.documentRequests.length
       await at.leave('Cancel')
       await at.expectClosed()
+      expect(at.sent(), 'Cancel sends nothing').toEqual([])
       await expect(at.confirm).toBeFocused()
       for (const way of ['Close', 'Escape'] as const) {
         await at.check()
@@ -1593,9 +1596,9 @@ const dismissalRows: DismissalRow[] = [
         await at.footer.getByRole('button', { name: 'Cancel' }).click()
         await expect(at.confirm).toBeFocused()
         await at.answerLate(held, 2, ...pending)
+        expect(await at.dialogs(), 'a late answer opens no dialog').toEqual(seen)
+        expect(at.sent(), 'a late answer confirms nothing').toEqual([])
         await expect(at.confirm).toBeEnabled()
-        expect(at.sent()).toEqual([])
-        expect(await at.dialogs()).toEqual(seen)
       }
       at.serve(2, 3, 4)
       await at.check()
@@ -1685,6 +1688,7 @@ const dismissalRows: DismissalRow[] = [
       release()
       at.harness.holdPosts = undefined
       await at.expectConfirmRefused(changed)
+      await expect.poll(() => at.harness.documentRequests.length, 'the refusal reads the document').toBe(reads + 1)
       await expect(decisionDetail(at.page).locator('[data-comparison-base]')).toContainText('Confirmed v1')
       expect(at.harness.documentRequests, 'the refusal reads the document once').toHaveLength(reads + 1)
       expect(at.sent()).toEqual([path])

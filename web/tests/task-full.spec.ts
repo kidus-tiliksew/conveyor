@@ -5790,7 +5790,9 @@ async function expectSingleConfirms(page: Page) {
   const ask = async (served: Served, version: number, lower: number[]) => {
     const before = { posts: [...served.posts], log: [...served.log] }
     await single(version).click()
-    await expect(dialog).toHaveAccessibleName(`Confirm version ${version} of HTTP API`)
+    await expect(dialog, 'a dialog asks before anything is sent').toHaveAccessibleName(
+      `Confirm version ${version} of HTTP API`,
+    )
     await expect(dialog.getByRole('heading', { name: `Confirm version ${version}?` })).toBeVisible()
     await expect(dialog.getByText('HTTP API', { exact: true })).toBeVisible()
     await expect(dialog.getByRole('listitem')).toHaveText(lower.map((dismissed) => `Version ${dismissed}`))
@@ -5821,8 +5823,8 @@ async function expectSingleConfirms(page: Page) {
     await note.fill('Never sent.')
     await dialog.getByRole('button', { name: 'Cancel' }).click()
     await expect(dialog).toHaveCount(0)
-    await expect(single(46)).toBeFocused()
     expect({ posts: served.posts, log: served.log }, 'Cancel sends and reads nothing').toEqual({ posts: [], log: [] })
+    await expect(single(46)).toBeFocused()
     // A reload that changes the versions ends an opening that was not sent.
     await ask(served, 46, [44, 45])
     served.documents[httpAPI] = { current: 43, pending: [44, 45] }
@@ -5927,9 +5929,9 @@ async function expectSingleConfirms(page: Page) {
     const all = card.getByRole('button', { name: 'Confirm 5 revisions & resume' })
     await all.click()
     await expect(card.getByRole('alert')).toHaveText(refusal)
-    await expect(card.getByText('Now confirmed at v45', { exact: true })).toBeVisible()
     const upToRefusal = [sent(httpAPI, 44, 43), sent(httpAPI, 45, 44), sent('component-web-task-surfaces', 8, 7)]
     expect(served.posts).toEqual(upToRefusal)
+    await expect(card.getByText('Now confirmed at v45', { exact: true })).toBeVisible()
     expect(served.log).toEqual(['confirm 44', 'confirm 45', 'confirm 8', 'read'])
     expect(await dialogs()).toEqual([])
     expect(served.recoveries).toEqual([])

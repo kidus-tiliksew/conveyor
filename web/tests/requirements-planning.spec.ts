@@ -1274,7 +1274,9 @@ class ConfirmStage {
   async open(version: number, lower: number[]) {
     const before = { posts: [...this.posts], log: [...this.log] }
     await this.confirm(version).click()
-    await expect(this.dialog).toHaveAccessibleName(`Confirm version ${version} of Retry behavior`)
+    await expect(this.dialog, 'a dialog asks before anything is sent').toHaveAccessibleName(
+      `Confirm version ${version} of Retry behavior`,
+    )
     await expect(this.dialog.getByRole('heading', { name: `Confirm version ${version}?` })).toBeVisible()
     await expect(this.dialog.getByText('Retry behavior', { exact: true })).toBeVisible()
     await expect(this.dialog.getByRole('listitem')).toHaveText(lower.map((dismissed) => `Version ${dismissed}`))
@@ -1442,6 +1444,7 @@ const confirmRows: ConfirmRow[] = [
         else if (way === 'Close') await at.page.mouse.click(4, 4)
         else await at.page.keyboard.press('Escape')
         await expect(at.dialog).toHaveCount(0)
+        expect(at.posts, `${way} sends nothing`).toEqual([])
         await expect(at.confirm(3), way).toBeFocused()
       }
       expect({ posts: at.posts, log: at.log }, 'leaving the dialog sends and reads nothing').toEqual({

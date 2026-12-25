@@ -453,7 +453,9 @@ class ConfirmStage {
   async open(version: number, lower: number[]) {
     const before = { posts: [...this.posts], log: [...this.log] }
     await this.confirm(version).click()
-    await expect(this.dialog).toHaveAccessibleName(`Confirm version ${version} of Dispatch ownership`)
+    await expect(this.dialog, 'a dialog asks before anything is sent').toHaveAccessibleName(
+      `Confirm version ${version} of Dispatch ownership`,
+    )
     await expect(this.dialog.getByRole('heading', { name: `Confirm version ${version}?` })).toBeVisible()
     await expect(this.dialog.getByText('Dispatch ownership', { exact: true })).toBeVisible()
     await expect(this.dialog.getByRole('listitem')).toHaveText(lower.map((dismissed) => `Version ${dismissed}`))
@@ -504,8 +506,8 @@ const confirmRows: ConfirmRow[] = [
       await at.note.fill('Never sent.')
       await at.dialog.getByRole('button', { name: 'Cancel' }).click()
       await expect(at.dialog).toHaveCount(0)
-      await expect(at.confirm(3)).toBeFocused()
       expect({ posts: at.posts, log: at.log }, 'Cancel sends and reads nothing').toEqual({ posts: [], log: [] })
+      await expect(at.confirm(3)).toBeFocused()
       await at.open(3, [2])
       await at.note.fill('  Version 3 covers the same change.  ')
       const shots = process.env.CONVEYOR_SCREENSHOT_DIR
