@@ -1,0 +1,288 @@
+package singlestore
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/store"
+)
+
+// The statements of a start-up check's page. events_columnstore has no ordered
+// index on id, so a read of new events examines the id column of the
+// workspace, and only the rows it returns have their payload read. The progress
+// row is read under its lock: a commit that spans partitions can release the
+// workspace row before this one shows.
+const (
+	lifecycleAuditMarkSQL     = `SELECT progress,checksum FROM lifecycle_audit_heads WHERE workspace_id=? FOR UPDATE`
+	lifecycleAuditCountersSQL = `SELECT 0 AS source,event_count AS n,event_max_id AS highest FROM workspace_activity_revisions WHERE workspace_id=?
+UNION ALL
+SELECT 1 AS source,position AS n,0 AS highest FROM task_event_positions WHERE workspace_id=?`
+	// An ordinary commit takes these two rows last and in this order, so the
+	// page does too.
+	lifecycleAuditLockPositionSQL = `SELECT position FROM task_event_positions WHERE workspace_id=? FOR UPDATE`
+	lifecycleAuditLockCountersSQL = `SELECT event_count,event_max_id FROM workspace_activity_revisions WHERE workspace_id=? FOR UPDATE`
+	lifecycleAuditWitnessesSQL    = `SELECT COUNT(*) FROM task_event_witnesses w WHERE w.workspace_id=? AND w.position>? AND w.position<=?`
+	lifecycleAuditVisibleSQL      = `SELECT COUNT(*) FROM task_event_witnesses w
+JOIN events_columnstore e FORCE INDEX (events_task_event_idx) ON e.event_shard_key=w.event_shard_key AND e.workspace_id=w.workspace_id AND e.id=w.event_id
+WHERE w.workspace_id=? AND w.position>? AND w.position<=?`
+	lifecycleAuditMaxIDSQL   = `SELECT COALESCE(MAX(id),0) FROM events_columnstore WHERE workspace_id=?`
+	lifecycleAuditKeysSQL    = `SELECT id,COALESCE(task_id,''),COALESCE(job_id,''),kind FROM events_columnstore WHERE workspace_id=? AND id>? AND id<=?`
+	lifecycleAuditPrefixSQL  = `SELECT COUNT(*) FROM events_columnstore WHERE workspace_id=? AND task_id IS NOT NULL AND id<=? AND (at<? OR (at=? AND id<=?)) AND kind IN (`
+	lifecycleAuditHistorySQL = `SELECT id,task_id,COALESCE(job_id,''),kind,payload_json,at FROM events_columnstore
+WHERE workspace_id=? AND task_id IS NOT NULL AND id>? AND id<=? AND kind IN (`
+	lifecycleAuditBehindSQL = ` AND (at>? OR (at=? AND id>?))`
+	lifecycleAuditOrderSQL  = ` ORDER BY at,id`
+	lifecycleAuditStatesSQL = `SELECT space,entity,state,last_at,last_id,checksum FROM lifecycle_audit_states WHERE workspace_id=? AND generation=?`
+	lifecycleAuditTouchSQL  = lifecycleAuditStatesSQL + ` AND space=? AND entity_digest IN (`
+	lifecycleAuditSaveSQL   = `INSERT INTO lifecycle_audit_states (workspace_id,generation,space,entity_digest,entity,state,last_at,last_id,checksum) VALUES `
+	lifecycleAuditUpsertSQL = ` ON DUPLICATE KEY UPDATE entity=VALUES(entity),generation=VALUES(generation),state=VALUES(state),last_at=VALUES(last_at),last_id=VALUES(last_id),checksum=VALUES(checksum)`
+
+	lifecycleAuditSaveMarkSQL = `INSERT INTO lifecycle_audit_heads (workspace_id,progress,checksum) VALUES (?,?,?) ON DUPLICATE KEY UPDATE progress=VALUES(progress),checksum=VALUES(checksum)`
+)
+
+// lifecycleAuditTx runs a page's statements in its transaction.
+type lifecycleAuditTx struct {
+	db        *sql.DB
+	tx        *sql.Tx
+	workspace string
+}
+
+func lifecycleAuditEntityDigest(entity string) string {
+	sum := sha256.Sum256([]byte(entity))
+	return hex.EncodeToString(sum[:])
+}
+
+func (t lifecycleAuditTx) Mark(ctx context.Context) (mark store.LifecycleAuditMark, err error) {
+	err = t.tx.QueryRowContext(ctx, lifecycleAuditMarkSQL, t.workspace).Scan(&mark.Progress, &mark.Checksum)
+	if errors.Is(err, sql.ErrNoRows) {
+		return mark, nil
+	}
+	return mark, err
+}
+
+func (t lifecycleAuditTx) Counters(ctx context.Context) (store.LifecycleAuditCounters, error) {
+	counters := store.LifecycleAuditCounters{Positioned: true}
+	err := t.each(ctx, lifecycleAuditCountersSQL, []any{t.workspace, t.workspace}, func(rows *sql.Rows) (bool, error) {
+		var source int
+		var n, highest int64
+		if err := rows.Scan(&source, &n, &highest); err != nil {
+			return false, err
+		}
+		if source == 0 {
+			counters.Found, counters.Count, counters.MaxID = true, n, highest
+		} else {
+			counters.Position = n
+		}
+		return true, nil
+	})
+	return counters, err
+}
+
+// LockCounters waits for a commit that shows an event before its counter,
+// because that commit still holds the rows.
+func (t lifecycleAuditTx) LockCounters(ctx context.Context) (store.LifecycleAuditCounters, error) {
+	counters := store.LifecycleAuditCounters{Positioned: true}
+	if err := t.tx.QueryRowContext(ctx, lifecycleAuditLockPositionSQL, t.workspace).Scan(&counters.Position); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return counters, err
+	}
+	err := t.tx.QueryRowContext(ctx, lifecycleAuditLockCountersSQL, t.workspace).Scan(&counters.Count, &counters.MaxID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return counters, nil
+	}
+	counters.Found = err == nil
+	return counters, err
+}
+
+// AwaitVisible compares the witnesses of the positions with those that join a
+// visible event. The witnesses are counted first: a prune between the two reads
+// removes only witnesses of visible events, so it can only make the comparison
+// fail and the wait go on.
+func (t lifecycleAuditTx) AwaitVisible(ctx context.Context, after, through int64) error {
+	visible, err := awaitClaimedVisibility(ctx, func() (bool, error) {
+		var witnesses, joined int64
+		if err := t.tx.QueryRowContext(ctx, lifecycleAuditWitnessesSQL, t.workspace, after, through).Scan(&witnesses); err != nil {
+			return false, err
+		}
+		if err := t.tx.QueryRowContext(ctx, lifecycleAuditVisibleSQL, t.workspace, after, through).Scan(&joined); err != nil {
+			return false, err
+		}
+		return joined >= witnesses, nil
+	})
+	if err == nil && !visible {
+		err = fmt.Errorf("%w: a committed task event is not visible yet", store.ErrRetryable)
+	}
+	return err
+}
+
+func (t lifecycleAuditTx) MaxEventID(ctx context.Context) (id int64, err error) {
+	err = t.tx.QueryRowContext(ctx, lifecycleAuditMaxIDSQL, t.workspace).Scan(&id)
+	return id, err
+}
+
+// each passes the rows of one read in the page's transaction until scan
+// returns false.
+func (t lifecycleAuditTx) each(ctx context.Context, query string, args []any, scan func(*sql.Rows) (bool, error)) error {
+	rows, err := t.tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	if err := scanLifecycleAuditRows(rows, scan); err != nil {
+		return err
+	}
+	return rows.Close()
+}
+
+func scanLifecycleAuditRows(rows *sql.Rows, scan func(*sql.Rows) (bool, error)) error {
+	for rows.Next() {
+		if more, err := scan(rows); err != nil || !more {
+			return err
+		}
+	}
+	return rows.Err()
+}
+
+func (t lifecycleAuditTx) Keys(ctx context.Context, after, through int64, pass func(store.LifecycleAuditKey)) error {
+	return t.each(ctx, lifecycleAuditKeysSQL, []any{t.workspace, after, through}, func(rows *sql.Rows) (bool, error) {
+		var key store.LifecycleAuditKey
+		err := rows.Scan(&key.ID, &key.TaskID, &key.JobID, &key.Kind)
+		if err == nil {
+			pass(key)
+		}
+		return true, err
+	})
+}
+
+func lifecycleAuditMarks(values []string, args []any) (string, []any) {
+	for _, value := range values {
+		args = append(args, value)
+	}
+	return "?" + strings.Repeat(",?", len(values)-1) + ")", args
+}
+
+func (t lifecycleAuditTx) CountHistory(ctx context.Context, through int64, cursor store.LifecycleAuditCursor) (count int64, err error) {
+	marks, args := lifecycleAuditMarks(store.LifecycleAuditEventKinds(), []any{t.workspace, through, cursor.At, cursor.At, cursor.ID})
+	err = t.tx.QueryRowContext(ctx, lifecycleAuditPrefixSQL+marks, args...).Scan(&count)
+	return count, err
+}
+
+func (t lifecycleAuditTx) Recorded(ctx context.Context) (map[store.LifecycleCorrectionKey]bool, error) {
+	return recordedLifecycleCorrectionsTx(ctx, t.tx, t.workspace)
+}
+
+// lifecycleAuditHistoryStatement returns the one ordered read of a page.
+func lifecycleAuditHistoryStatement(ws string, events store.LifecycleAuditRange) (string, []any) {
+	kinds := store.LifecycleAuditEventKinds()
+	if events.Corrections {
+		kinds = append(kinds, store.TaskHistoryCorrected)
+	}
+	marks, args := lifecycleAuditMarks(kinds, []any{ws, events.After, events.Through})
+	query := lifecycleAuditHistorySQL + marks
+	if events.Cursor.ID != 0 {
+		query += lifecycleAuditBehindSQL
+		args = append(args, events.Cursor.At, events.Cursor.At, events.Cursor.ID)
+	}
+	return query + lifecycleAuditOrderSQL, args
+}
+
+// History reads new events in the page's transaction. The full check reads on a
+// connection of its own: it can stop in the middle of a long history, and
+// closing a read delivers every row that is left first. Ending that connection
+// does not. The page has written nothing yet and holds the workspace's
+// corrections, so both connections read the same committed events.
+func (t lifecycleAuditTx) History(ctx context.Context, events store.LifecycleAuditRange, pass func(core.Event) (bool, error)) error {
+	query, args := lifecycleAuditHistoryStatement(t.workspace, events)
+	more := true
+	scan := func(rows *sql.Rows) (_ bool, err error) {
+		var event core.Event
+		if err = rows.Scan(&event.ID, &event.TaskID, &event.JobID, &event.Kind, &event.Payload, &event.At); err != nil {
+			return false, err
+		}
+		more, err = pass(event)
+		return more, err
+	}
+	if events.After > 0 {
+		return t.each(ctx, query, args, scan)
+	}
+	readCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	rows, err := t.db.QueryContext(readCtx, query, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	if err = scanLifecycleAuditRows(rows, scan); err != nil {
+		stop()
+		return err
+	}
+	if !more {
+		stop()
+		return nil
+	}
+	return rows.Close()
+}
+
+func (t lifecycleAuditTx) States(ctx context.Context, generation string, entities []store.LifecycleAuditEntity, all bool) ([]store.LifecycleAuditState, error) {
+	var states []store.LifecycleAuditState
+	read := func(query string, args ...any) error {
+		return t.each(ctx, query, args, func(rows *sql.Rows) (bool, error) {
+			var state store.LifecycleAuditState
+			var at int64
+			err := rows.Scan(&state.Entity.Space, &state.Entity.ID, &state.State, &at, &state.Last.ID, &state.Checksum)
+			state.Last.At = time.UnixMicro(at).UTC()
+			states = append(states, state)
+			return true, err
+		})
+	}
+	if all {
+		return states, read(lifecycleAuditStatesSQL, t.workspace, generation)
+	}
+	digests := map[core.LifecycleSpace][]string{}
+	for _, entity := range entities {
+		digests[entity.Space] = append(digests[entity.Space], lifecycleAuditEntityDigest(entity.ID))
+	}
+	for space, wanted := range digests {
+		for batch := range slices.Chunk(wanted, queryBucketSizes[len(queryBucketSizes)-1]) {
+			marks, args := lifecycleAuditMarks(padStrings(batch), []any{t.workspace, generation, string(space)})
+			if err := read(lifecycleAuditTouchSQL+marks, args...); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return states, nil
+}
+
+func (t lifecycleAuditTx) Append(ctx context.Context, pending store.PendingLifecycleCorrection) (int64, error) {
+	return appendLifecycleCorrectionTx(ctx, t.tx, t.workspace, pending)
+}
+
+// SaveStates writes the rows in a few fixed widths, so the server compiles few
+// plans.
+func (t lifecycleAuditTx) SaveStates(ctx context.Context, generation string, states []store.LifecycleAuditState) error {
+	for i := len(queryBucketSizes) - 1; i >= 0; i-- {
+		for width := queryBucketSizes[i]; len(states) >= width; states = states[width:] {
+			args := make([]any, 0, 9*width)
+			for _, state := range states[:width] {
+				args = append(args, t.workspace, generation, string(state.Entity.Space), lifecycleAuditEntityDigest(state.Entity.ID), state.Entity.ID,
+					state.State, state.Last.At.UnixMicro(), state.Last.ID, state.Checksum)
+			}
+			if _, err := t.tx.ExecContext(ctx, lifecycleAuditSaveSQL+"(?,?,?,?,?,?,?,?,?)"+strings.Repeat(",(?,?,?,?,?,?,?,?,?)", width-1)+lifecycleAuditUpsertSQL, args...); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (t lifecycleAuditTx) SaveMark(ctx context.Context, mark store.LifecycleAuditMark) error {
+	_, err := t.tx.ExecContext(ctx, lifecycleAuditSaveMarkSQL, t.workspace, mark.Progress, mark.Checksum)
+	return err
+}

@@ -1,0 +1,720 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"math/rand"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/kidus-tiliksew/conveyor/internal/core"
+)
+
+const auditTailWorkspace = "audit-tail"
+
+func auditTailStore(t *testing.T, tasks ...string) (Backend, *memory, context.Context) {
+	t.Helper()
+	st := NewVolatileBackend()
+	ctx := WithWorkspace(WithActor(t.Context(), SystemActor("startup-check")), auditTailWorkspace)
+	for _, id := range tasks {
+		if err := st.CreateTask(ctx, core.Task{ID: id, Workspace: auditTailWorkspace, State: core.TaskRunning}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return st, st.(*volatileMemory).memory, ctx
+}
+
+// auditTailMove is a task move at the given second after a fixed time.
+func auditTailMove(id int64, task string, second int, from, to core.TaskState, command core.TaskCommand) core.Event {
+	move := map[string]any{"from": from, "to": to}
+	if command != "" {
+		move["command"] = command
+	}
+	return core.Event{ID: id, TaskID: task, Kind: "task.state_changed", At: time.Date(2030, 1, 1, 0, 0, second, 0, time.UTC), Payload: core.JSONPayload(move)}
+}
+
+type auditTailSteps []LifecycleAuditStep
+
+func (s auditTailSteps) full() bool { return slices.Contains(s, LifecycleAuditReadMaxID) }
+
+func auditTailStart(t *testing.T, ctx context.Context, st LifecycleHistoryCorrector, want int) auditTailSteps {
+	t.Helper()
+	var steps auditTailSteps
+	written, err := ResumeLifecycleHistoryCorrections(ctx, st, LifecycleAuditOptions{Observe: func(step LifecycleAuditStep, _ int) { steps = append(steps, step) }})
+	if err != nil || written != want {
+		t.Fatalf("written=%d err=%v steps=%v, want %d corrections", written, err, steps, want)
+	}
+	return steps
+}
+
+func requireAuditTailIdle(t *testing.T, ctx context.Context, st LifecycleHistoryCorrector) {
+	t.Helper()
+	if steps := auditTailStart(t, ctx, st, 0); len(steps) != 2 {
+		t.Fatalf("a start with nothing new took the steps %v", steps)
+	}
+}
+
+// auditTailCorrections returns the corrected event IDs of the workspace.
+func auditTailCorrections(t *testing.T, m *memory) []int64 {
+	t.Helper()
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var ids []int64
+	for _, events := range m.events {
+		for _, event := range events {
+			if event.Kind == TaskHistoryCorrected {
+				key, err := DecodeLifecycleCorrectionKey(event.Payload)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ids = append(ids, key.EventID)
+			}
+		}
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+// auditTailFacts is everything a refused page must leave alone.
+func auditTailFacts(m *memory) string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	facts := []any{m.events, m.nextEventID}
+	if audit := m.lifecycleAudits[auditTailWorkspace]; audit != nil {
+		facts = append(facts, audit.mark, len(audit.states))
+		for _, entity := range slices.SortedFunc(maps.Keys(audit.states), func(a, b LifecycleAuditEntity) int {
+			return strings.Compare(string(a.Space)+a.ID, string(b.Space)+b.ID)
+		}) {
+			saved := audit.states[entity]
+			facts = append(facts, saved.generation, saved.state)
+		}
+	}
+	raw, err := json.Marshal(facts)
+	if err != nil {
+		panic(err)
+	}
+	return string(raw)
+}
+
+// auditTailTx runs a page of the volatile store with some of its reads
+// replaced, for states that only a database can be in.
+type auditTailTx struct {
+	*memoryLifecyclePage
+	counters func(LifecycleAuditCounters) LifecycleAuditCounters
+	visible  func(after, through int64) error
+}
+
+func (p auditTailTx) Counters(ctx context.Context) (LifecycleAuditCounters, error) {
+	counters, err := p.memoryLifecyclePage.Counters(ctx)
+	if p.counters != nil {
+		counters = p.counters(counters)
+	}
+	return counters, err
+}
+
+func (p auditTailTx) LockCounters(ctx context.Context) (LifecycleAuditCounters, error) {
+	return p.Counters(ctx)
+}
+
+func (p auditTailTx) AwaitVisible(_ context.Context, after, through int64) error {
+	if p.visible == nil {
+		return nil
+	}
+	return p.visible(after, through)
+}
+
+type auditTailCorrector struct {
+	m    *memory
+	wrap func(*memoryLifecyclePage) LifecycleAuditTx
+}
+
+func (c auditTailCorrector) RecordLifecycleHistoryCorrections(ctx context.Context) (int, error) {
+	c.m.mu.Lock()
+	defer c.m.mu.Unlock()
+	audit := c.m.lifecycleAudits[auditTailWorkspace]
+	if audit == nil {
+		audit = &memoryLifecycleAudit{states: map[LifecycleAuditEntity]memoryLifecycleState{}, lengths: map[string]int{}, covered: map[string]int{}}
+	}
+	p := &memoryLifecyclePage{m: c.m, workspace: auditTailWorkspace, audit: audit, stage: c.m.stageLifecycleCorrectionLocked}
+	written, err := RunLifecycleAuditPage(ctx, auditTailWorkspace, LifecycleAuditPageFrom(ctx), c.wrap(p))
+	if err != nil {
+		return 0, err
+	}
+	p.commitLocked(ctx)
+	return written, nil
+}
+
+// TestAuditTailDigest: a mark is good only for the rules that wrote it. Each
+// part of the rules alone changes the digest, and a mark of other rules leads
+// to a full check that finds what those rules had passed.
+func TestAuditTailDigest(t *testing.T) {
+	base := currentLifecycleAuditRules()
+	if base.digest() != lifecycleAuditRulesDigest || currentLifecycleAuditRules().digest() != lifecycleAuditRulesDigest {
+		t.Fatal("the digest of unchanged rules is not stable")
+	}
+	seen := map[string]string{lifecycleAuditRulesDigest: "the current rules"}
+	for name, change := range map[string]func(*lifecycleAuditRules){
+		"kind":    func(r *lifecycleAuditRules) { r.Kinds = append(slices.Clone(r.Kinds), "work_order.invented") },
+		"command": func(r *lifecycleAuditRules) { r.Commands["work_order.updated"] = core.WorkOrderCmdClaim },
+		"task transition": func(r *lifecycleAuditRules) {
+			r.Tasks[core.TaskMerged] = []core.TransitionAlternative{{Command: "x", To: "queued"}}
+		},
+		"order transition": func(r *lifecycleAuditRules) {
+			r.Orders[core.WorkOrderCompleted] = []core.TransitionAlternative{{Command: "x", To: "queued"}}
+		},
+		"audit reason":       func(r *lifecycleAuditRules) { r.Sources[0] = auditTailReworded(t, r.Sources[0], "edge is absent") },
+		"correction source":  func(r *lifecycleAuditRules) { r.Sources[1] = auditTailReworded(t, r.Sources[1], "corrected_event_id") },
+		"transition message": func(r *lifecycleAuditRules) { r.Sources[2] = auditTailReworded(t, r.Sources[2], "ErrInvalidTransition") },
+	} {
+		rules := currentLifecycleAuditRules()
+		rules.Commands, rules.Sources = maps.Clone(rules.Commands), slices.Clone(rules.Sources)
+		change(&rules)
+		if other, dup := seen[rules.digest()]; dup {
+			t.Fatalf("a changed %s has the digest of %s", name, other)
+		}
+		seen[rules.digest()] = name
+	}
+
+	st, m, ctx := auditTailStore(t, "task")
+	if err := st.AppendEvent(ctx, auditTailMove(0, "task", 1, core.TaskRunning, core.TaskClaiming, "")); err != nil {
+		t.Fatal(err)
+	}
+	// An older release that accepted the edge left a mark that covers it.
+	auditTailRewriteMark(t, m, ctx, st, 1, func(head *lifecycleAuditHead) { head.Rules = "older rules" })
+	events := m.events["task"]
+	if events[len(events)-1].Kind != TaskHistoryCorrected {
+		t.Fatal("the newest event is not the correction")
+	}
+	m.events["task"] = events[:len(events)-1]
+	m.lifecycleAuditSeeds++
+	if steps := auditTailStart(t, ctx, st, 1); !steps.full() {
+		t.Fatalf("steps=%v, want a full check under the new rules", steps)
+	}
+	requireAuditTailIdle(t, ctx, st)
+}
+
+func auditTailReworded(t *testing.T, source []byte, text string) []byte {
+	t.Helper()
+	changed := strings.Replace(string(source), text, text+"-reworded", 1)
+	if changed == string(source) {
+		t.Fatalf("the embedded source does not hold %q", text)
+	}
+	return []byte(changed)
+}
+
+// auditTailRewriteMark checks the history and then stores a changed mark with a
+// right checksum.
+func auditTailRewriteMark(t *testing.T, m *memory, ctx context.Context, st Backend, want int, change func(*lifecycleAuditHead)) {
+	t.Helper()
+	auditTailStart(t, ctx, st, want)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	audit := m.lifecycleAudits[auditTailWorkspace]
+	head := decodeLifecycleAuditHead(audit.mark, auditTailWorkspace, lifecycleAuditRulesDigest)
+	if head == nil {
+		t.Fatal("the stored mark is not readable")
+	}
+	change(head)
+	mark, err := head.mark()
+	if err != nil {
+		t.Fatal(err)
+	}
+	audit.mark = mark
+}
+
+// TestAuditTailLowID: an event can commit after one with a higher ID. The
+// highest ID does not move then, and the count alone shows the event.
+func TestAuditTailLowID(t *testing.T) {
+	st, m, ctx := auditTailStore(t, "early", "late")
+	const base = 1000
+	SeedEventsForTest(t, st, ctx, base, []core.Event{auditTailMove(20, "early", 1, core.TaskRunning, core.TaskQueued, "stage.advance")})
+	auditTailStart(t, ctx, st, 0)
+	requireAuditTailIdle(t, ctx, st)
+	late := SeedEventsForTest(t, st, ctx, base, []core.Event{auditTailMove(10, "late", 2, core.TaskRunning, core.TaskClaiming, "")})[0]
+	if steps := auditTailStart(t, ctx, st, 1); !steps.full() {
+		t.Fatalf("steps=%v, want a full check", steps)
+	}
+	if got := auditTailCorrections(t, m); !slices.Equal(got, []int64{late.ID}) {
+		t.Fatalf("corrected events=%v, want %d", got, late.ID)
+	}
+	requireAuditTailIdle(t, ctx, st)
+
+	// One low and one high event together: the count of events above the
+	// floor is one short, so the low one is not passed over.
+	pair := SeedEventsForTest(t, st, ctx, base, []core.Event{
+		auditTailMove(11, "late", 3, core.TaskClaiming, core.TaskMerged, ""), auditTailMove(30, "early", 3, core.TaskQueued, core.TaskRunning, "dispatch.start"),
+	})
+	if steps := auditTailStart(t, ctx, st, 1); !steps.full() {
+		t.Fatalf("steps=%v, want a full check", steps)
+	}
+	if got := auditTailCorrections(t, m); !slices.Equal(got, []int64{late.ID, pair[0].ID}) {
+		t.Fatalf("corrected events=%v, want %d and %d", got, late.ID, pair[0].ID)
+	}
+}
+
+// TestAuditTailHidden: while a counted event cannot be read, a page changes
+// nothing. The next start finds the event and corrects it. This is the twin of
+// the SingleStore case, where the counter's partition commits first.
+func TestAuditTailHidden(t *testing.T) {
+	st, m, ctx := auditTailStore(t, "task")
+	position, asked := int64(0), []string{}
+	hidden := false
+	corrector := auditTailCorrector{m: m, wrap: func(p *memoryLifecyclePage) LifecycleAuditTx {
+		return auditTailTx{memoryLifecyclePage: p, counters: func(c LifecycleAuditCounters) LifecycleAuditCounters {
+			c.Positioned, c.Position = true, position
+			if hidden {
+				c.Count, c.MaxID = c.Count+1, c.MaxID+1
+			}
+			return c
+		}, visible: func(after, through int64) error {
+			asked = append(asked, fmt.Sprintf("%d-%d", after, through))
+			if hidden {
+				return fmt.Errorf("%w: hidden", ErrRetryable)
+			}
+			return nil
+		}}
+	}}
+	position = 3
+	auditTailStart(t, ctx, corrector, 0)
+	requireAuditTailIdle(t, ctx, corrector)
+
+	position, hidden = 4, true
+	before := auditTailFacts(m)
+	var steps auditTailSteps
+	written, err := ResumeLifecycleHistoryCorrections(ctx, corrector, LifecycleAuditOptions{Observe: func(step LifecycleAuditStep, _ int) { steps = append(steps, step) }})
+	if written != 0 || !errors.Is(err, ErrRetryable) || slices.Contains(steps, LifecycleAuditSaveHead) {
+		t.Fatalf("written=%d err=%v steps=%v, want a refusal that saves nothing", written, err, steps)
+	}
+	if want := append([]string{"0-3"}, slices.Repeat([]string{"3-4"}, lifecycleAuditAttempts)...); !slices.Equal(asked, want) {
+		t.Fatalf("waited for the positions %v, want %v", asked, want)
+	}
+	if auditTailFacts(m) != before {
+		t.Fatal("a page that could not see an event changed the mark, the states or the ledger")
+	}
+
+	hidden = false
+	if err := st.AppendEvent(ctx, auditTailMove(0, "task", 1, core.TaskRunning, core.TaskClaiming, "")); err != nil {
+		t.Fatal(err)
+	}
+	if steps := auditTailStart(t, ctx, corrector, 1); steps.full() {
+		t.Fatalf("steps=%v, want only the new event read", steps)
+	}
+}
+
+// TestAuditTailAtomic: a refused correction takes the page's states and mark
+// with it, and the next start writes all of them.
+func TestAuditTailAtomic(t *testing.T) {
+	st, m, ctx := auditTailStore(t, "first", "second")
+	auditTailStart(t, ctx, st, 0)
+	for _, id := range []string{"first", "second"} {
+		if err := st.AppendEvent(ctx, auditTailMove(0, id, 1, core.TaskRunning, core.TaskClaiming, "")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before, refused, staged := auditTailFacts(m), errors.New("refused"), 0
+	page := &LifecycleAuditPage{passes: new(int)}
+	written, err := m.recordLifecycleHistoryCorrections(context.WithValue(ctx, lifecycleAuditPageKey{}, page), func(pending PendingLifecycleCorrection) (core.Event, error) {
+		if staged++; staged == 2 {
+			return core.Event{}, refused
+		}
+		return m.stageLifecycleCorrectionLocked(pending)
+	})
+	if staged != 2 || written != 0 || !errors.Is(err, refused) {
+		t.Fatalf("staged=%d written=%d err=%v, want the second of two refused", staged, written, err)
+	}
+	if auditTailFacts(m) != before {
+		t.Fatal("a refused page changed the mark, the states or the ledger")
+	}
+
+	// A start that ends after its last write and before its commit.
+	stopped, stop := context.WithCancel(ctx)
+	defer stop()
+	saved := 0
+	written, err = ResumeLifecycleHistoryCorrections(stopped, st, LifecycleAuditOptions{Observe: func(step LifecycleAuditStep, _ int) {
+		if step == LifecycleAuditSaveHead {
+			saved++
+			stop()
+		}
+	}})
+	if saved != 1 || written != 0 || !errors.Is(err, context.Canceled) || auditTailFacts(m) != before {
+		t.Fatalf("saved=%d written=%d err=%v, want an end that changes nothing", saved, written, err)
+	}
+	auditTailStart(t, ctx, st, 2)
+	if got := auditTailCorrections(t, m); len(got) != 2 {
+		t.Fatalf("corrected events=%v, want 2", got)
+	}
+	requireAuditTailIdle(t, ctx, st)
+}
+
+// TestAuditTailDamage: a mark or a state that cannot be trusted, and a counter
+// that is missing or went back, all lead to a full check. The sentinel is a bad
+// edge that the damaged mark claims to have covered.
+func TestAuditTailDamage(t *testing.T) {
+	reseal := func(change func(*lifecycleAuditHead)) func(*testing.T, *memoryLifecycleAudit) {
+		return func(t *testing.T, audit *memoryLifecycleAudit) {
+			head := decodeLifecycleAuditHead(audit.mark, auditTailWorkspace, lifecycleAuditRulesDigest)
+			change(head)
+			mark, err := head.mark()
+			if err != nil {
+				t.Fatal(err)
+			}
+			audit.mark = mark
+		}
+	}
+	for _, c := range []struct {
+		name   string
+		damage func(*testing.T, *memoryLifecycleAudit)
+		// touched damages a state, which only a new event of its task reads.
+		touched bool
+	}{
+		{"control", func(*testing.T, *memoryLifecycleAudit) {}, false},
+		{"missing", func(_ *testing.T, audit *memoryLifecycleAudit) { audit.mark = LifecycleAuditMark{} }, false},
+		{"checksum", func(_ *testing.T, audit *memoryLifecycleAudit) {
+			audit.mark.Progress = strings.Replace(audit.mark.Progress, `"judged":`, `"judged": `, 1)
+		}, false},
+		{"malformed", func(_ *testing.T, audit *memoryLifecycleAudit) {
+			audit.mark = LifecycleAuditMark{Progress: "{", Checksum: "021fb596db81e6d02bf3d2586ee3981fe519f275c0ac9ca76bbcf2ebb4097d96"}
+		}, false},
+		{"workspace", reseal(func(head *lifecycleAuditHead) { head.Workspace = "another" }), false},
+		{"format", reseal(func(head *lifecycleAuditHead) { head.Format++ }), false},
+		{"floor", reseal(func(head *lifecycleAuditHead) { head.Floor = 0 }), false},
+		{"count went back", reseal(func(head *lifecycleAuditHead) { head.Counters.Count += 5 }), false},
+		{"highest ID went back", reseal(func(head *lifecycleAuditHead) { head.Counters.MaxID += 5; head.Floor += 5 }), false},
+		{"counter was missing", reseal(func(head *lifecycleAuditHead) { head.Counters.Found = false }), false},
+		{"state", func(_ *testing.T, audit *memoryLifecycleAudit) {
+			for entity, saved := range audit.states {
+				saved.state.State = string(core.TaskClaiming)
+				audit.states[entity] = saved
+			}
+		}, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			st, m, ctx := auditTailStore(t, "task")
+			auditTailStart(t, ctx, st, 0)
+			// The sentinel stands in the ledger as if the mark covered it.
+			sentinel := SeedEventsForTest(t, st, ctx, 0, []core.Event{auditTailMove(1, "task", 1, core.TaskRunning, core.TaskClaiming, "")})[0]
+			auditTailCover(t, m)
+			if c.touched {
+				if err := st.AppendEvent(ctx, auditTailMove(0, "task", 2, core.TaskClaiming, core.TaskQueued, "")); err != nil {
+					t.Fatal(err)
+				}
+				auditTailRaiseMark(t, m)
+			}
+			m.mu.Lock()
+			c.damage(t, m.lifecycleAudits[auditTailWorkspace])
+			m.mu.Unlock()
+			if c.name == "control" {
+				requireAuditTailIdle(t, ctx, st)
+				if got := auditTailCorrections(t, m); len(got) != 0 {
+					t.Fatalf("corrected events=%v: the sentinel is not covered, so the cases prove nothing", got)
+				}
+				return
+			}
+			var steps auditTailSteps
+			if _, err := ResumeLifecycleHistoryCorrections(ctx, st, LifecycleAuditOptions{Observe: func(step LifecycleAuditStep, _ int) { steps = append(steps, step) }}); err != nil {
+				t.Fatal(err)
+			}
+			if got := auditTailCorrections(t, m); !steps.full() || !slices.Contains(got, sentinel.ID) {
+				t.Fatalf("steps=%v corrected events=%v, want a full check that finds %d", steps, got, sentinel.ID)
+			}
+			requireAuditTailIdle(t, ctx, st)
+		})
+	}
+
+	// A counter that the store does not have proves nothing, start after start.
+	st, m, ctx := auditTailStore(t, "task")
+	missing := auditTailCorrector{m: m, wrap: func(p *memoryLifecyclePage) LifecycleAuditTx {
+		return auditTailTx{memoryLifecyclePage: p, counters: func(LifecycleAuditCounters) LifecycleAuditCounters { return LifecycleAuditCounters{} }}
+	}}
+	auditTailStart(t, ctx, missing, 0)
+	if err := st.AppendEvent(ctx, auditTailMove(0, "task", 1, core.TaskRunning, core.TaskClaiming, "")); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []int{1, 0} {
+		if steps := auditTailStart(t, ctx, missing, want); !steps.full() {
+			t.Fatalf("steps=%v, want a full check without a counter", steps)
+		}
+	}
+}
+
+// auditTailCover makes the stored mark claim every event that is in the ledger.
+func auditTailCover(t *testing.T, m *memory) {
+	t.Helper()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	audit := m.lifecycleAudits[auditTailWorkspace]
+	head := decodeLifecycleAuditHead(audit.mark, auditTailWorkspace, lifecycleAuditRulesDigest)
+	page := &memoryLifecyclePage{m: m, workspace: auditTailWorkspace, audit: audit}
+	page.count()
+	head.Counters, head.Floor = audit.counters, audit.counters.MaxID
+	mark, err := head.mark()
+	if err != nil {
+		t.Fatal(err)
+	}
+	audit.mark, audit.covered = mark, maps.Clone(audit.lengths)
+}
+
+// auditTailRaiseMark lowers the floor to the event before the newest one, whose
+// ordinary ID lies below the seeded sentinel, so the newest event is the only
+// one the mark does not cover.
+func auditTailRaiseMark(t *testing.T, m *memory) {
+	t.Helper()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	events := m.events["task"]
+	newest := &events[len(events)-1]
+	newest.ID = events[len(events)-2].ID + 1
+	m.lifecycleAuditSeeds++
+}
+
+// TestAuditTailBusy: while other servers write, a start neither saves a mark
+// that its comparison did not prove nor tries for ever. It keeps the parts it
+// committed.
+func TestAuditTailBusy(t *testing.T) {
+	st, m, ctx := auditTailStore(t, "task")
+	auditTailStart(t, ctx, st, 0)
+	if err := st.AppendEvent(ctx, auditTailMove(0, "task", 1, core.TaskRunning, core.TaskClaiming, "")); err != nil {
+		t.Fatal(err)
+	}
+	reads := int64(0)
+	// The counter moves with every read, as if another server wrote between
+	// any two of them.
+	busy := auditTailCorrector{m: m, wrap: func(p *memoryLifecyclePage) LifecycleAuditTx {
+		return auditTailTx{memoryLifecyclePage: p, counters: func(c LifecycleAuditCounters) LifecycleAuditCounters {
+			reads++
+			c.Count, c.MaxID = c.Count+reads, c.MaxID+reads
+			return c
+		}}
+	}}
+	before := auditTailFacts(m)
+	pages := 0
+	written, err := ResumeLifecycleHistoryCorrections(ctx, busy, LifecycleAuditOptions{Observe: func(step LifecycleAuditStep, _ int) {
+		if step == LifecycleAuditReadHead {
+			pages++
+		}
+	}})
+	if written != 0 || !errors.Is(err, ErrRetryable) || pages != lifecycleAuditAttempts || auditTailFacts(m) != before {
+		t.Fatalf("written=%d err=%v pages=%d, want %d tries that change nothing", written, err, pages, lifecycleAuditAttempts)
+	}
+
+	// The deadline ends the tries too, and the error says so.
+	short, stop := context.WithCancel(ctx)
+	defer stop()
+	pages = 0
+	if _, err = ResumeLifecycleHistoryCorrections(short, busy, LifecycleAuditOptions{Observe: func(step LifecycleAuditStep, _ int) {
+		if step == LifecycleAuditReadHead {
+			if pages++; pages == 2 {
+				stop()
+			}
+		}
+	}}); pages != 2 || !errors.Is(err, context.Canceled) {
+		t.Fatalf("err=%v pages=%d, want an end at the second try", err, pages)
+	}
+
+	// Events below the floor keep coming. A start begins two full checks at
+	// most, keeps the last one and leaves the rest.
+	st, m, ctx = auditTailStore(t, "task", "other")
+	rank, passes := int64(900), 0
+	SeedEventsForTest(t, st, ctx, 1000, []core.Event{auditTailMove(rank, "other", 1, core.TaskRunning, core.TaskQueued, "stage.advance")})
+	low := auditTailLowWriter{Backend: st, after: func() {
+		passes++
+		rank--
+		SeedEventsForTest(t, st, ctx, 1000, []core.Event{{ID: rank, TaskID: "other", Kind: "fixture.low", At: time.Now()}})
+	}}
+	written, err = ResumeLifecycleHistoryCorrections(ctx, low, LifecycleAuditOptions{PartEvents: 2})
+	if !errors.Is(err, ErrLifecycleAuditUnfinished) || written != 0 || passes < 2 {
+		t.Fatalf("written=%d err=%v pages=%d, want an unfinished check", written, err, passes)
+	}
+	m.mu.RLock()
+	head := decodeLifecycleAuditHead(m.lifecycleAudits[auditTailWorkspace].mark, auditTailWorkspace, lifecycleAuditRulesDigest)
+	m.mu.RUnlock()
+	if head == nil {
+		t.Fatal("the start did not keep its last part")
+	}
+	auditTailStart(t, ctx, st, 0)
+	requireAuditTailIdle(t, ctx, st)
+}
+
+// auditTailLowWriter lets another writer in after each page.
+type auditTailLowWriter struct {
+	Backend
+	after func()
+}
+
+func (w auditTailLowWriter) RecordLifecycleHistoryCorrections(ctx context.Context) (int, error) {
+	written, err := w.Backend.RecordLifecycleHistoryCorrections(ctx)
+	w.after()
+	return written, err
+}
+
+// TestAuditTailShare: a part stops reading when it has used three quarters of
+// the time that is left, commits what it judged, and the start ends there.
+func TestAuditTailShare(t *testing.T) {
+	st, m, ctx := auditTailStore(t, "task")
+	var events []core.Event
+	for i := range 3 * lifecycleAuditClockEvents {
+		from, to, command := core.TaskRunning, core.TaskQueued, core.TaskCommand("stage.advance")
+		if i%2 == 1 {
+			from, to, command = core.TaskQueued, core.TaskRunning, "dispatch.start"
+		}
+		events = append(events, auditTailMove(int64(i+1), "task", i, from, to, command))
+	}
+	SeedEventsForTest(t, st, ctx, 0, events)
+	now := time.Now()
+	for _, c := range []struct {
+		name  string
+		start time.Time
+		want  bool
+	}{{"share used", now.Add(-time.Hour), true}, {"share left", now, false}} {
+		bounded, cancel := context.WithDeadline(ctx, now.Add(10*time.Minute))
+		if got := lifecycleAuditShare(bounded, c.start)(); got != c.want {
+			t.Fatalf("%s: expired=%t, want %t", c.name, got, c.want)
+		}
+		cancel()
+	}
+	if lifecycleAuditShare(ctx, now.Add(-time.Hour))() {
+		t.Fatal("a call without a deadline has a time share")
+	}
+
+	// The deadline context below reports a time that is nearly over, so the
+	// first look at the clock ends the part.
+	late := auditTailDeadline{ctx, time.Now().Add(time.Nanosecond)}
+	rows := 0
+	written, err := ResumeLifecycleHistoryCorrections(late, st, LifecycleAuditOptions{Observe: func(step LifecycleAuditStep, n int) {
+		if step == LifecycleAuditReadHistory {
+			rows += n
+		}
+	}})
+	if !errors.Is(err, ErrLifecycleAuditUnfinished) || written != 0 || rows != lifecycleAuditClockEvents+1 {
+		t.Fatalf("written=%d err=%v rows=%d, want one part of %d events", written, err, rows, lifecycleAuditClockEvents)
+	}
+	m.mu.RLock()
+	head := decodeLifecycleAuditHead(m.lifecycleAudits[auditTailWorkspace].mark, auditTailWorkspace, lifecycleAuditRulesDigest)
+	m.mu.RUnlock()
+	if head == nil || head.Complete || head.Judged != lifecycleAuditClockEvents {
+		t.Fatalf("mark=%+v, want an unfinished one behind %d events", head, lifecycleAuditClockEvents)
+	}
+	if steps := auditTailStart(t, ctx, st, 0); steps.full() {
+		t.Fatalf("steps=%v, want the next start to go on", steps)
+	}
+	requireAuditTailIdle(t, ctx, st)
+}
+
+// auditTailDeadline reports a deadline and does not end at it.
+type auditTailDeadline struct {
+	context.Context
+	at time.Time
+}
+
+func (d auditTailDeadline) Deadline() (time.Time, bool) { return d.at, true }
+
+// TestAuditTailSeeded compares repeated starts with one audit of the whole
+// history. The histories mix valid and invalid moves, damaged payloads, equal
+// times, orders on two tasks, events that arrive late in ID or in time, and
+// starts that stop between parts.
+func TestAuditTailSeeded(t *testing.T) {
+	for seed := range int64(60) {
+		random := rand.New(rand.NewSource(seed))
+		tasks := []string{"a", "b", "c"}
+		st, m, ctx := auditTailStore(t, tasks...)
+		at, rank := 0, int64(1000)
+		covered := map[LifecycleCorrectionKey]bool{}
+		used := map[int64]bool{}
+		for range 12 {
+			var events []core.Event
+			for range random.Intn(6) {
+				at += random.Intn(3)
+				second := at
+				if random.Intn(8) == 0 {
+					second = random.Intn(at + 1)
+				}
+				id := rank
+				rank += 2
+				if random.Intn(8) == 0 {
+					id = int64(random.Intn(int(rank))) | 1
+				}
+				if id == 0 || used[id] {
+					continue
+				}
+				used[id] = true
+				states := core.TaskStates()
+				event := auditTailMove(id, tasks[random.Intn(3)], second, states[random.Intn(len(states))], states[random.Intn(len(states))], "")
+				switch random.Intn(5) {
+				case 0:
+					event.Payload = json.RawMessage(`{"from":7,"to":"queued"}`)
+				case 1, 2:
+					kinds := LifecycleAuditEventKinds()
+					event.Kind, event.JobID = kinds[random.Intn(len(kinds))], []string{"one", "two"}[random.Intn(2)]
+					event.Payload = core.JSONPayload(map[string]any{"state": core.WorkOrderStates()[random.Intn(len(core.WorkOrderStates()))]})
+				case 3:
+					event.Kind = "fixture.unrelated"
+				}
+				events = append(events, event)
+			}
+			SeedEventsForTest(t, st, ctx, 1<<41, events)
+			for key := range auditTailExpected(m) {
+				covered[key] = true
+			}
+			options := LifecycleAuditOptions{PartEvents: int64(1 + random.Intn(5))}
+			if random.Intn(2) == 0 {
+				options.PartEvents = 0
+			}
+			written, err := ResumeLifecycleHistoryCorrections(ctx, st, options)
+			if err != nil {
+				t.Fatalf("seed %d: written=%d err=%v", seed, written, err)
+			}
+			got := map[LifecycleCorrectionKey]bool{}
+			for _, key := range auditTailStoredKeys(t, m) {
+				if got[key] {
+					t.Fatalf("seed %d: event %d has the reason %q twice", seed, key.EventID, key.Reason)
+				}
+				got[key] = true
+			}
+			if !reflect.DeepEqual(got, covered) {
+				t.Fatalf("seed %d: corrected %v\nwant %v", seed, got, covered)
+			}
+			requireAuditTailIdle(t, ctx, st)
+		}
+	}
+}
+
+// auditTailExpected is what one audit of the whole ledger finds, computed
+// without any part of the resumed check.
+func auditTailExpected(m *memory) map[LifecycleCorrectionKey]bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var history []core.Event
+	for _, events := range m.events {
+		history = append(history, events...)
+	}
+	want := map[LifecycleCorrectionKey]bool{}
+	for _, pending := range PendingLifecycleCorrections(AuditLifecycleHistory(history), nil) {
+		want[pending.Correction.Key()] = true
+	}
+	return want
+}
+
+func auditTailStoredKeys(t *testing.T, m *memory) []LifecycleCorrectionKey {
+	t.Helper()
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var keys []LifecycleCorrectionKey
+	for _, events := range m.events {
+		for _, event := range events {
+			if event.Kind == TaskHistoryCorrected {
+				key, err := DecodeLifecycleCorrectionKey(event.Payload)
+				if err != nil {
+					t.Fatal(err)
+				}
+				keys = append(keys, key)
+			}
+		}
+	}
+	return keys
+}
