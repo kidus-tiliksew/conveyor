@@ -282,8 +282,10 @@ var admissionGenerated = map[string]bool{
 	"records.Events[verification.evidence.write, evidence].payload.Digest": true,
 	"records.Verification.Evidence[].Digest":                               true,
 	// A published summary names its context.
-	"records.Verification.Publications[].BodyDigest":            true,
-	"records.Verification.Publications[].Delivery.TargetDigest": true,
+	"get_verification_publication answer[].BodyDigest":            true,
+	"get_verification_publication answer[].Delivery.TargetDigest": true,
+	"records.Verification.Publications[].BodyDigest":              true,
+	"records.Verification.Publications[].Delivery.TargetDigest":   true,
 }
 
 var admissionIdentifier = regexp.MustCompile(`^(attempt-)?([0-9a-f]{32}|[0-9a-f]{64})$`)
@@ -475,8 +477,9 @@ func TestAdmissionDelivery(t *testing.T) {
 					t.Fatalf("%s by the claim holder's %s: %d %s after %+v, want 200 after %+v", pair.tool, method, rest.status, rest.text, rest.asked, asked)
 				}
 				// TestVerificationMCPRESTParityAndScope already compares the whole
-				// answers of the four reads, which change nothing.
-				if slices.Contains(fa2ddeVerificationReads, pair.tool) {
+				// answers of the other three reads. It has no publication to read.
+				read := slices.Contains(fa2ddeVerificationReads, pair.tool)
+				if read && pair.tool != "get_verification_publication" {
 					continue
 				}
 				for surface, answer := range map[string]string{"route": rest.text, "tool": tool.text} {
@@ -491,8 +494,8 @@ func TestAdmissionDelivery(t *testing.T) {
 					}
 				}
 				mine, theirs := f.records(), other.records()
-				if reflect.DeepEqual(mine, before) {
-					t.Fatalf("%s by the route changed no record", pair.tool)
+				if changed := !reflect.DeepEqual(mine, before); changed == read || rest.text == "null\n" {
+					t.Fatalf("%s by the route changed the records=%t and answers %s, want records changed=%t and an answer", pair.tool, changed, rest.text, !read)
 				}
 				same := &admissionComparison{act: pair.tool, toolOf: map[string]string{}, routeOf: map[string]string{}}
 				same.compare("answer", admissionDecode(t, rest.text), admissionDecode(t, tool.text))
