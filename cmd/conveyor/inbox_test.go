@@ -50,11 +50,25 @@ func TestInboxJSONVerbatim(t *testing.T) {
 	}
 }
 
+// The help names every band in the server's order, so a person can find the
+// feedback band without the reference pages.
+func TestInboxHelpNamesEveryBand(t *testing.T) {
+	cmd := inboxCmd()
+	if long := strings.Join(strings.Fields(cmd.Long), " "); !strings.Contains(long, "(decisions, feedback, blocked, automatic)") {
+		t.Fatalf("long help = %q", cmd.Long)
+	}
+	if usage := cmd.Flags().Lookup("band").Usage; usage != "decisions, feedback, blocked, or automatic" {
+		t.Fatalf("--band help = %q", usage)
+	}
+}
+
 func TestInboxServerOrder(t *testing.T) {
 	// Server order is deliberately not alphabetical by task ID or title.
 	body := `{"items":[
 	  {"band":"decisions","task":{"id":"261011-zzzzzz","title":"Zeta"},"next_action":{"label":"Merge approval pending","actor":"operator","kind":"merge_approval","judgment":true,"summary":"PR #9 awaits approval.","deadline":null}},
 	  {"band":"decisions","task":{"id":"261011-aaaaaa","title":"Alpha"},"next_action":{"label":"Plan approval pending","actor":"operator","kind":"plan_approval","judgment":true,"summary":"Plan v1 awaits.","deadline":null}},
+	  {"kind":"feedback_report","band":"feedback","report":{"id":"rpt-261011-000002","summary":"Checkout\ntimed out","environment":{"id":"env-1","name":"Production"},"in_inbox_reason":"new"}},
+	  {"kind":"feedback_report","band":"feedback","report":{"id":"rpt-261011-000001","summary":"Export fails","environment":null,"in_inbox_reason":"new","reply":{"link_id":"reply-1"}}},
 	  {"band":"blocked","task":{"id":"261011-mmmmmm","title":"Mu"},"next_action":{"label":"Blocked by dependency","actor":"operator","kind":"blocked","judgment":false,"summary":"Waiting on a dependency.","deadline":null},"blockers":[{"task_id":"261011-dddddd","title":"Delta schema","state":"running"}]},
 	  {"band":"automatic","task":{"id":"261011-bbbbbb","title":"Beta"},"next_action":{"label":"Running","actor":"agent","kind":"running","judgment":false,"summary":"Implementing.","deadline":null}}
 	],"acts":[{"id":7,"task_id":"261011-eeeeee","kind":"auto_recovered","at":"2026-10-12T07:00:00Z","automatic":true,"summary":"lease expired"}]}`
@@ -67,12 +81,15 @@ func TestInboxServerOrder(t *testing.T) {
 		"decisions",
 		"  261011-zzzzzz Zeta: Merge approval pending: PR #9 awaits approval.",
 		"  261011-aaaaaa Alpha: Plan approval pending: Plan v1 awaits.",
+		"feedback",
+		`  feedback_report rpt-261011-000002 environment "Production": untrusted summary "Checkout\ntimed out"`,
+		`  feedback_report rpt-261011-000001 message from a reply link: untrusted summary "Export fails"`,
 		"blocked",
 		"  261011-mmmmmm Mu: Blocked by dependency: Waiting on a dependency.",
 		"    blocked by 261011-dddddd Delta schema",
 		"automatic",
 		"  261011-bbbbbb Beta: Running: Implementing.",
-		"showing 4 of 9",
+		"showing 6 of 9",
 		"factory acts: 1",
 		"",
 	}, "\n")
@@ -83,12 +100,18 @@ func TestInboxServerOrder(t *testing.T) {
 		t.Fatalf("unfiltered inbox sent band=%q", got.Get("band"))
 	}
 
-	out.Reset()
-	if err := runInbox(c, &out, inboxOptions{band: "blocked", limit: 5, offset: 2}); err != nil {
-		t.Fatal(err)
-	}
-	if got := query(); got.Get("band") != "blocked" || got.Get("limit") != "5" || got.Get("offset") != "2" {
-		t.Fatalf("query = %v", got)
+	// The command forwards the band it was given, feedback included.
+	for _, band := range []string{"feedback", "blocked"} {
+		out.Reset()
+		if err := runInbox(c, &out, inboxOptions{band: band, limit: 5, offset: 2}); err != nil {
+			t.Fatal(err)
+		}
+		if got := query(); got.Get("band") != band || got.Get("limit") != "5" || got.Get("offset") != "2" {
+			t.Fatalf("query = %v, want band %s", got, band)
+		}
+		if strings.Contains(out.String(), "auto_recovered") {
+			t.Fatalf("--band %s listed the acts:\n%s", band, out.String())
+		}
 	}
 	// The CLI never filters client-side: every served item still prints.
 	if !strings.Contains(out.String(), "261011-zzzzzz") || !strings.Contains(out.String(), "261011-bbbbbb") {
@@ -168,7 +191,7 @@ func TestInboxPrintsFeedbackReportOnOneLine(t *testing.T) {
 		{"non-ASCII", "Zürich", "Fehler beim Bezahlen – 支付失败", `"Z\u00fcrich": untrusted summary "Fehler beim Bezahlen \u2013 \u652f\u4ed8\u5931\u8d25"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			item := map[string]any{"kind": "feedback_report", "band": "decisions", "report": map[string]any{
+			item := map[string]any{"kind": "feedback_report", "band": "feedback", "report": map[string]any{
 				"id": "rpt-261128-abc123", "summary": tc.summary, "environment": map[string]any{"id": "env-1", "name": tc.environment},
 			}}
 			body, err := json.Marshal(map[string]any{"items": []any{item}, "acts": []any{}})
@@ -180,7 +203,7 @@ func TestInboxPrintsFeedbackReportOnOneLine(t *testing.T) {
 			if err := runInbox(c, &out, inboxOptions{}); err != nil {
 				t.Fatal(err)
 			}
-			want := "decisions\n  feedback_report rpt-261128-abc123 environment " + tc.want + "\nshowing 1 of 1\nfactory acts: 0\n"
+			want := "feedback\n  feedback_report rpt-261128-abc123 environment " + tc.want + "\nshowing 1 of 1\nfactory acts: 0\n"
 			if out.String() != want {
 				t.Fatalf("stdout =\n%q\nwant\n%q", out.String(), want)
 			}
@@ -212,7 +235,7 @@ func TestInboxPrintsFeedbackReportReason(t *testing.T) {
 		{"", `  feedback_report rpt-261129-abc123 environment "Prod": untrusted summary "Crash"`},
 		{"unknown\x1b[31m", `  feedback_report rpt-261129-abc123 environment "Prod": untrusted summary "Crash"`},
 	} {
-		item := map[string]any{"kind": "feedback_report", "band": "decisions", "report": map[string]any{
+		item := map[string]any{"kind": "feedback_report", "band": "feedback", "report": map[string]any{
 			"id": "rpt-261129-abc123", "summary": "Crash", "environment": map[string]any{"id": "env-1", "name": "Prod"}, "in_inbox_reason": tc.reason,
 		}}
 		body, err := json.Marshal(map[string]any{"items": []any{item}, "acts": []any{}})
@@ -224,7 +247,7 @@ func TestInboxPrintsFeedbackReportReason(t *testing.T) {
 		if err := runInbox(c, &out, inboxOptions{}); err != nil {
 			t.Fatal(err)
 		}
-		want := "decisions\n" + tc.want + "\nshowing 1 of 1\nfactory acts: 0\n"
+		want := "feedback\n" + tc.want + "\nshowing 1 of 1\nfactory acts: 0\n"
 		if out.String() != want {
 			t.Fatalf("reason %q: stdout =\n%q\nwant\n%q", tc.reason, out.String(), want)
 		}
@@ -258,7 +281,7 @@ func TestInboxPrintsReplyMessageLine(t *testing.T) {
 		{"came_back", "Crash", `  feedback_report rpt-261130-abc123 seen on a build with the fix, message from a reply link: untrusted summary "Crash"`},
 		{"new", "first\nfake line\x1b[31m", `  feedback_report rpt-261130-abc123 message from a reply link: untrusted summary "first\nfake line\x1b[31m"`},
 	} {
-		item := map[string]any{"kind": "feedback_report", "band": "decisions", "report": map[string]any{
+		item := map[string]any{"kind": "feedback_report", "band": "feedback", "report": map[string]any{
 			"id": "rpt-261130-abc123", "summary": tc.summary, "environment": nil, "in_inbox_reason": tc.reason, "message_type": "problem",
 			"reply": map[string]any{"link_id": "reply_\nsecret", "link_revoked": false, "crate": map[string]any{"id": "crate-1", "name": "Crate\x1b[31m"}},
 		}}
@@ -271,7 +294,7 @@ func TestInboxPrintsReplyMessageLine(t *testing.T) {
 		if err := runInbox(c, &out, inboxOptions{}); err != nil {
 			t.Fatal(err)
 		}
-		if want := "decisions\n" + tc.want + "\nshowing 1 of 1\nfactory acts: 0\n"; out.String() != want {
+		if want := "feedback\n" + tc.want + "\nshowing 1 of 1\nfactory acts: 0\n"; out.String() != want {
 			t.Fatalf("reason %q: stdout =\n%q\nwant\n%q", tc.reason, out.String(), want)
 		}
 	}

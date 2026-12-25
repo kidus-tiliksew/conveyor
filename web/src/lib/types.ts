@@ -2021,7 +2021,7 @@ export interface NextAction extends NextActionCompact {
   details: NextActionDetails
 }
 
-export type InboxBand = 'decisions' | 'blocked' | 'automatic'
+export type InboxBand = 'decisions' | 'feedback' | 'blocked' | 'automatic'
 
 // One GET /v1/next-actions item: a task item carries `task` and its compact
 // next action; a document proposal carries `kind: 'document_proposal'` and

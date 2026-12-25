@@ -755,14 +755,14 @@ export async function mockReportServer(page: Page, options: ServerOptions = {}):
       const status = monitorStatus()
       return route.fulfill({ json: status, headers: monitorHeaders(status) })
     }
-    // The Inbox: one decision for each open report in the Inbox, newest entry
-    // last, as component-next-action lists them.
+    // The Inbox: one item of the feedback band for each open report in the
+    // Inbox, newest entry last, as the server lists them.
     if (path === '/v1/next-actions') {
       const items = state.reports
         .filter((item) => item.state === 'open' && item.in_inbox)
         .map((item) => ({
           kind: 'feedback_report',
-          band: 'decisions',
+          band: 'feedback',
           report: item,
           last_event_at: item.in_inbox_since ?? item.created_at,
         }))

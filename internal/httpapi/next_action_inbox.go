@@ -5,12 +5,30 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/nextaction"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
+
+// The bands of the Inbox, in the order the server lists them. The dashboard,
+// the terminal command, and the agent tool all show this order.
+const (
+	inboxBandDecisions = "decisions"
+	inboxBandFeedback  = "feedback"
+	inboxBandBlocked   = "blocked"
+	inboxBandAutomatic = "automatic"
+)
+
+var inboxBands = []string{inboxBandDecisions, inboxBandFeedback, inboxBandBlocked, inboxBandAutomatic}
+
+// validInboxBand reports whether a read can ask for band. An empty band asks
+// for every item.
+func validInboxBand(band string) bool {
+	return band == "" || slices.Contains(inboxBands, band)
+}
 
 const dismissEarlierVersions = "Confirming a later one dismisses the earlier ones."
 
@@ -58,9 +76,7 @@ type inboxProposal struct {
 
 func (s *Server) listNextActions(w http.ResponseWriter, r *http.Request) {
 	band := r.URL.Query().Get("band")
-	switch band {
-	case "", "decisions", "blocked", "automatic":
-	default:
+	if !validInboxBand(band) {
 		http.Error(w, "invalid band", http.StatusBadRequest)
 		return
 	}
@@ -81,9 +97,7 @@ const factoryActWindow = 24 * time.Hour
 
 func (s *Server) listNextActionsUncached(w http.ResponseWriter, r *http.Request) {
 	band := r.URL.Query().Get("band")
-	switch band {
-	case "", "decisions", "blocked", "automatic":
-	default:
+	if !validInboxBand(band) {
 		http.Error(w, "invalid band", http.StatusBadRequest)
 		return
 	}
@@ -227,9 +241,9 @@ func (s *Server) readInboxUncached(ctx context.Context, opts store.NextActionOpt
 		return nil, err
 	}
 	items = append(items, documentProposalItems(proposals, opts.Now)...)
-	// Reports sit only in the decisions band, so a read of another band
-	// reads none (component-feedback-reports invariant 19).
-	if band == "" || band == "decisions" {
+	// Reports sit only in the feedback band, so a read of another band reads
+	// none. Such a read also does not depend on the report store.
+	if band == "" || band == inboxBandFeedback {
 		reports, err := s.readInboxFeedbackReports(ctx)
 		if err != nil {
 			return nil, err
@@ -276,11 +290,11 @@ func inboxTaskItems(candidates []core.Task, projected map[string]nextaction.Next
 		}
 		switch {
 		case store.TaskIsInboxDecision(action):
-			item.Band = "decisions"
+			item.Band = inboxBandDecisions
 		case action.Actor == nextaction.ActorDependency:
-			item.Band = "blocked"
+			item.Band = inboxBandBlocked
 		case action.Actor == nextaction.ActorFactory || (action.Actor == nextaction.ActorOperator && !action.Judgment):
-			item.Band = "automatic"
+			item.Band = inboxBandAutomatic
 			item.NoJudgmentNeeded = action.Actor == nextaction.ActorOperator && !action.Judgment
 		default:
 			continue
@@ -357,7 +371,7 @@ func documentProposalItems(proposals []core.PendingProposal, now time.Time) []in
 		}
 		label, question, ifIgnored := nextaction.DocumentProposalCopy(proposal.Tier)
 		item := inboxItem{
-			Kind: "document_proposal", Band: "decisions",
+			Kind: "document_proposal", Band: inboxBandDecisions,
 			Proposal: &inboxProposal{PendingProposal: proposal, AgeSeconds: proposalAge(proposal.ProposedAt, now)},
 			Label:    label, Question: question, IfIgnored: ifIgnored,
 			LastEventAt: proposal.ProposedAt, SortID: proposal.ID,
@@ -420,22 +434,16 @@ func hasDependents(item inboxItem) bool {
 }
 
 func bandRank(band string) int {
-	switch band {
-	case "decisions":
-		return 0
-	case "blocked":
-		return 1
-	default:
-		return 2
+	if rank := slices.Index(inboxBands, band); rank >= 0 {
+		return rank
 	}
+	return len(inboxBands)
 }
 
-// The Inbox items of feedback reports (component-feedback-reports invariant
-// 19; component-next-action invariants 21, 22, 24; req-production-feedback
-// AC-6.5; req-operator-next-action AC-2.7, AC-2.12). One report is one
-// decision while its in_inbox is true. The Inbox items and the attention
-// count both come from the store's ListInboxFeedbackReports, the one read of
-// that membership, so the count equals the membership.
+// The Inbox items of feedback reports. One report is one item of the feedback
+// band while its in_inbox is true. The Inbox items and the attention count
+// both come from the store's ListInboxFeedbackReports, the one read of that
+// membership, so the count equals the membership.
 
 // feedbackReportInboxKind is the kind of a report's Inbox item.
 const feedbackReportInboxKind = "feedback_report"
@@ -489,10 +497,10 @@ func (s *Server) inboxFeedbackReportCount(ctx context.Context) (int, error) {
 	return page.Total, err
 }
 
-// readInboxFeedbackReports builds one decision item for each report in the
-// Inbox, with the served report built from the same store answer, and asks
-// the linking job again for each pending report it serves
-// (component-feedback-reports invariants 15, 21).
+// readInboxFeedbackReports builds one feedback item for each report in the
+// Inbox, a reply message included, with the served report built from the same
+// store answer, and asks the linking job again for each pending report it
+// serves.
 func (s *Server) readInboxFeedbackReports(ctx context.Context) ([]inboxItem, error) {
 	reports, details, err := s.inboxFeedbackReports(ctx)
 	if err != nil || len(reports) == 0 {
@@ -505,7 +513,7 @@ func (s *Server) readInboxFeedbackReports(ctx context.Context) ([]inboxItem, err
 	items := make([]inboxItem, 0, len(served))
 	for i := range served {
 		items = append(items, inboxItem{
-			Kind: feedbackReportInboxKind, Band: "decisions", Report: &served[i],
+			Kind: feedbackReportInboxKind, Band: inboxBandFeedback, Report: &served[i],
 			LastEventAt: feedbackReportInboxEntry(reports[i]), SortID: inboxFeedbackReportSortPrefix + reports[i].ID,
 		})
 	}

@@ -899,8 +899,8 @@ function WorkspaceProvider({ workspaces, children }: { workspaces: WorkspaceReco
 const ShellNavContext = createContext<{ closeDrawer: () => void }>({ closeDrawer: () => {} })
 
 // The narrow-viewport shell: a slim bar carrying the workspace name, the
-// operator-decision count linking to the Inbox, and the menu that opens the
-// rail and sidebar as a drawer.
+// count of decisions and feedback linking to the Inbox, and the menu that
+// opens the rail and sidebar as a drawer.
 function MobileNav({ signOutRequest }: { signOutRequest: SignOutRequest }) {
   const [open, setOpen] = useState(false)
   const { workspace: selected } = useWorkspaceSelection()
@@ -926,7 +926,7 @@ function MobileNav({ signOutRequest }: { signOutRequest: SignOutRequest }) {
           <Link
             to="/w/$workspaceId/inbox"
             params={{ workspaceId: selected }}
-            aria-label={`${operatorDecisions} decisions waiting in the Inbox`}
+            aria-label={`${operatorDecisions} ${operatorDecisions === 1 ? 'item' : 'items'} waiting in the Inbox`}
           >
             <Badge variant="attention">{operatorDecisions}</Badge>
           </Link>
@@ -1025,12 +1025,11 @@ function NavSidebar({ className, signOutRequest }: { className?: string; signOut
   const { data: workspace } = useWorkspace()
   const { data: proposals } = usePendingProposals()
   // The bounded pending-proposals projection owns the workspace's count of
-  // operator decisions (AC-2.7). Reading it here avoids mounting a second
-  // unfiltered query beside the Board's filter-keyed activity request. Inbox
-  // is the only primary-navigation entry with a badge: a pending document
-  // proposal is already one of these decisions, and its per-document signal
-  // lives on the document's own attention surface (req-operator-next-action
-  // AC-2.7; req-document-operating-surfaces AC-1.2).
+  // Inbox decisions and feedback reports together. Reading it here avoids
+  // mounting a second unfiltered query beside the Board's filter-keyed
+  // activity request. Inbox is the only primary-navigation entry with a badge:
+  // a pending document proposal is already one of these items, and its
+  // per-document signal lives on the document's own attention surface.
   const operatorDecisions = proposals?.attention?.operator_decisions ?? 0
 
   const currentName = workspaces?.find((item) => item.id === selected)?.name ?? workspace?.workspace ?? 'Conveyor'

@@ -54,6 +54,7 @@ type fullBodyFixture struct {
 //     with a recovery deadline;
 //   - fb-pr-opened: a merge-gate task with a recorded pull_request.opened event;
 //   - fb-risk-record: a record-mode task with a medium-tier rating and a head risk order
+//   - two linked reports in the Inbox, both older than every task;
 //   - req-fb-cited: a confirmed requirement with a pending implementation
 //     proposal from gate's origin, and a task_context proposal on the gate.
 //
@@ -141,6 +142,11 @@ func newFullBodyFixture(t *testing.T) *fullBodyFixture {
 			"contributor": {"alpha": core.WorkspaceRoleContributor},
 		},
 	}
+	st = struct {
+		store.Store
+		store.CapabilityAuthorizer
+		store.ReportStore
+	}{st, membership, inboxReportFixture(t, ctx, clock)}
 	return &fullBodyFixture{st: st, ctx: ctx, membership: membership, cfg: cfg, clock: clock,
 		rest: fullBodyServer(t, st, membership, cfg, clock),
 		// A separate NewServer has its own read memo, so the MCP read is not
@@ -223,8 +229,9 @@ func (f *fullBodyFixture) oracleTasks(t *testing.T) []fullBodyRow {
 }
 
 // oracleInbox is the full, sorted, band-filtered inbox before any page is cut.
-// It uses retained reads for open tasks, their markers, and pending proposals,
-// then the shared item builders.
+// It uses retained reads for open tasks, their markers, pending proposals, and
+// open reports, then the shared item builders. It states the band of a report
+// itself, so the served band is compared with a fixed value.
 func (f *fullBodyFixture) oracleInbox(t *testing.T, band string) []inboxItem {
 	t.Helper()
 	candidates, err := f.st.ListTasksFiltered(f.ctx, store.TaskFilter{Open: true})
@@ -248,6 +255,18 @@ func (f *fullBodyFixture) oracleInbox(t *testing.T, band string) []inboxItem {
 	items := inboxTaskItems(candidates, projected, lastEvent)
 	requireOKHTTP(t, (&Server{Store: f.st}).attachInboxPullRequests(f.ctx, items))
 	items = append(items, documentProposalItems(proposals, f.clock)...)
+	backend, ok := f.st.(store.ReportStore)
+	if !ok {
+		t.Fatalf("store %T keeps no reports", f.st)
+	}
+	page, err := backend.ListInboxFeedbackReports(f.ctx, false)
+	requireOKHTTP(t, err)
+	served, _, err := (&Server{Store: f.st}).buildServedFeedbackReports(f.ctx, page.Reports, page.Details)
+	requireOKHTTP(t, err)
+	for i := range served {
+		items = append(items, inboxItem{Kind: "feedback_report", Band: "feedback", Report: &served[i],
+			LastEventAt: page.Reports[i].CreatedAt, SortID: "feedback_report/" + served[i].ID})
+	}
 	if band != "" {
 		filtered := make([]inboxItem, 0, len(items))
 		for _, item := range items {
@@ -402,10 +421,13 @@ func TestReadMemoBaselineFoldServedTasksBody(t *testing.T) {
 
 func TestReadMemoBaselineFoldServedInboxBodies(t *testing.T) {
 	f := newFullBodyFixture(t)
-	for _, band := range []string{"", "decisions", "blocked", "automatic"} {
+	for _, band := range []string{"", "decisions", "feedback", "blocked", "automatic"} {
 		all := f.oracleInbox(t, band)
 		if band == "" && len(all) < 3 {
 			t.Fatalf("unfiltered inbox oracle has %d items; the parity check is vacuous", len(all))
+		}
+		if band == "feedback" && len(all) != 2 {
+			t.Fatalf("feedback oracle has %d items, want the two reports", len(all))
 		}
 		page := all[:min(defaultInboxPageLimit, len(all))]
 		path := "/v1/next-actions?workspace_id=alpha"
