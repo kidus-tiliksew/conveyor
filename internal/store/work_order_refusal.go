@@ -456,7 +456,9 @@ func RiskNotIndependentRefusal(order core.WorkOrder, cause error) error {
 
 // ReviewSeatModelClaimRefusal wraps ReviewSeatModelRefusal at a claim site:
 // a blank model and a model another seat of the round holds are two causes.
-// The model sentinel stays in the chain.
+// The model sentinel stays in the chain. Both steps tell this agent to stop
+// and name no tool, because the session that started it decides who takes the
+// seat next. The second sentence is for that session.
 func ReviewSeatModelClaimRefusal(order core.WorkOrder, model string, cause error) error {
 	if cause == nil || !errors.Is(cause, ErrReviewSeatModelNotDistinct) {
 		return cause
@@ -470,12 +472,12 @@ func ReviewSeatModelClaimRefusal(order core.WorkOrder, model string, cause error
 		return refusal(cause, RefusalReviewModelMissing,
 			fmt.Sprintf("Review round %d of task %s needs the reported model of each seat, and this claim reports none. %s", order.ReviewRound, order.TaskID, holds),
 			OpClaim.Unchanged(),
-			agentStep("Claim review seat "+order.ID+" again with model set to the model that runs the session.", orderTool(OpClaim, order.ID)))
+			agentStep("Stop, report this refusal to the session that started you, and exit without releasing anything. For the starting session: a reviewer whose harness reports its model can claim review seat "+order.ID+".", ""))
 	}
 	return refusal(cause, RefusalReviewSeatModelNotDistinct,
 		fmt.Sprintf("Model %s repeats the model of another seat of review round %d of task %s. %s", strings.TrimSpace(model), order.ReviewRound, order.TaskID, holds),
 		OpClaim.Unchanged(),
-		takeStep(core.RefusalAnyAgent, order.ID, "An agent that runs on a different model can claim review seat "+order.ID+"."))
+		agentStep("Stop, report this refusal to the session that started you, and exit without releasing anything. For the starting session: a reviewer on a different model can claim review seat "+order.ID+".", ""))
 }
 
 // AssignedElsewhereRefusal wraps MemberClaimRefusal at a claim site. The
