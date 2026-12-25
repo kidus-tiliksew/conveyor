@@ -1040,3 +1040,60 @@ func TestRepositoryInstallActionSerializesWithConfigurationSave(t *testing.T) {
 		}
 	})
 }
+
+// TestAdmissionInstall files the same install task in two workspaces with
+// opposite defaults. Each task takes the default of its own workspace, so the
+// request that files it states no plan state, plan, approval or assignee.
+func TestAdmissionInstall(t *testing.T) {
+	s, f, ctx := installationServer(t)
+	defaults := map[string]config.ExecutionPolicy{
+		"demo":  {DefaultPlanState: string(core.PlanNeeded), MergeApproval: true},
+		"other": {DefaultPlanState: string(core.PlanNotRequired), MergeApproval: false},
+	}
+	s.ConfigProvider = func(ctx context.Context) (*config.Config, error) {
+		workspace, _ := store.WorkspaceFromContext(ctx)
+		return &config.Config{Workspace: workspace, Repos: f.record.Document.Repos, Execution: defaults[workspace]}, nil
+	}
+	read := func(ctx context.Context, id string) (core.Task, bool) {
+		t.Helper()
+		task, err := s.Store.GetTask(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, planned, err := s.Store.GetLatestSpecVersion(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return task, planned
+	}
+	for workspace, policy := range defaults {
+		ctx := store.WithWorkspace(ctx, workspace)
+		if w := postInstall(t, s, ctx, "conveyor", ""); w.Code != http.StatusCreated {
+			t.Fatalf("%s: install=%d %s", workspace, w.Code, w.Body)
+		}
+		attempts := installAttempts(t, s, ctx, "conveyor")
+		if len(attempts) != 1 {
+			t.Fatalf("%s: attempts=%+v, want its own one", workspace, attempts)
+		}
+		task, planned := read(ctx, attempts[0].TaskID)
+		if string(task.PlanState) != policy.DefaultPlanState || task.SpecApproval != (task.PlanState == core.PlanNeeded) || task.MergeApproval != policy.MergeApproval {
+			t.Fatalf("%s: plan state %q, plan approval %t and merge approval %t, want the workspace's own default %+v", workspace, task.PlanState, task.SpecApproval, task.MergeApproval, policy)
+		}
+		if planned || task.Assignee != nil {
+			t.Fatalf("%s: the task has a plan=%t and assignee %+v, want neither", workspace, planned, task.Assignee)
+		}
+		if task.Workspace != workspace || task.Source != core.RepositoryRegistrationSource || task.BaseBranch != "main" {
+			t.Fatalf("%s: task=%+v", workspace, task)
+		}
+		assertInstallBody(t, task, "conveyor", "main")
+	}
+	// A task that has a plan and an assignee shows both through the same reads.
+	control := core.Task{ID: "control", Workspace: "demo", Repo: "conveyor", State: core.TaskQueued, PlanState: core.PlanAwaitingApproval,
+		IntakePlan: &core.IntakePlan{Content: fa2ddePlan}, Assignee: &core.TaskAssignee{UserID: "registrar"}}
+	if err := s.Store.CreateTask(ctx, control); err != nil {
+		t.Fatal(err)
+	}
+	if task, planned := read(ctx, "control"); !planned || task.Assignee == nil {
+		t.Fatalf("the control shows a plan=%t and assignee %+v, want both", planned, task.Assignee)
+	}
+}

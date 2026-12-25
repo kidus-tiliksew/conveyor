@@ -2,16 +2,20 @@ package httpapi
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"maps"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
@@ -434,5 +438,553 @@ func TestAdmissionSessions(t *testing.T) {
 		if !covered[capability] {
 			t.Fatalf("no route of permission %s was compared", capability)
 		}
+	}
+}
+
+// admissionBackend is the whole store of a server. A test sets Backend to nil
+// after setup, so a handler that then calls any store method panics and its
+// request answers 500. A refusal without a 500 has therefore read nothing.
+type admissionBackend struct{ store.Backend }
+
+// admissionSessions keeps the session check while the store is out, because
+// that check is part of the credential check. It notes each password that the
+// store accepted, because the store lists none.
+type admissionSessions struct {
+	store.InvitationSessionStore
+	check     store.InvitationSessionStore
+	passwords map[string]string
+}
+
+func (s *admissionSessions) VerifyDashboardSession(ctx context.Context, value string) (core.AuthenticatedCredential, error) {
+	return s.check.VerifyDashboardSession(ctx, value)
+}
+
+func (s *admissionSessions) SetOwnPassword(ctx context.Context, userID, sessionID, current, next string) error {
+	err := s.InvitationSessionStore.SetOwnPassword(ctx, userID, sessionID, current, next)
+	if err == nil {
+		s.passwords[userID] = next
+	}
+	return err
+}
+
+// admissionStoreHarness is an OAuth harness whose server reads one removable
+// store. Only the credential checks go around it.
+type admissionStoreHarness struct {
+	*oauthHarness
+	backend  *admissionBackend
+	sessions *admissionSessions
+}
+
+func newAdmissionStoreHarness(t *testing.T) *admissionStoreHarness {
+	t.Helper()
+	captureOAuthLogs(t)
+	h := &admissionStoreHarness{oauthHarness: newOAuthHarness(t)}
+	h.backend = &admissionBackend{h.st}
+	h.sessions = &admissionSessions{InvitationSessionStore: h.backend, check: h.st, passwords: map[string]string{}}
+	server := NewServer(h.backend)
+	server.Credentials, server.InvitationSessions = h.st, h.sessions
+	server.Workspaces, server.ConfigStore = h.st, h.st
+	server.InvitationDelivery.PublicURL, server.oauthResolver = oauthTestIssuer, h.server.oauthResolver
+	h.oauth = &recordingOAuthStore{OAuthStore: h.backend, expiredClients: map[string]bool{}}
+	server.OAuth = h.oauth
+	h.server = server
+	return h
+}
+
+// without sends a request while the server's store is out.
+func (h *admissionStoreHarness) without(request oauthRequest) *httptest.ResponseRecorder {
+	h.t.Helper()
+	h.backend.Backend = nil
+	defer func() { h.backend.Backend = h.st }()
+	return h.do(request)
+}
+
+func admissionJSON(t *testing.T, value any, err error) string {
+	t.Helper()
+	requireOKHTTP(t, err)
+	data, err := json.Marshal(value)
+	requireOKHTTP(t, err)
+	return string(data)
+}
+
+// admissionOwnHarness gives two people the same kinds of own records, each
+// with a value that names its owner.
+type admissionOwnHarness struct {
+	*admissionStoreHarness
+	client   string
+	sessions map[string]string
+	tokens   map[string]string
+	grants   map[string]string
+	pats     map[string]string
+}
+
+func newAdmissionOwnHarness(t *testing.T) *admissionOwnHarness {
+	t.Helper()
+	h := &admissionOwnHarness{admissionStoreHarness: newAdmissionStoreHarness(t), tokens: map[string]string{}, grants: map[string]string{}}
+	h.client = h.register(oauthTestRedirect)
+	h.sessions = map[string]string{h.member.ID: h.memberSession, h.other.ID: h.otherSession}
+	h.pats = map[string]string{h.member.ID: h.memberPAT}
+	for name, user := range map[string]core.IdentityUser{"member": h.member, "other": h.other} {
+		session := h.sessions[user.ID]
+		target := h.approve(session, h.client, oauthTestRedirect, name)
+		decodeTokenPair(t, h.token(codeExchangeForm(target.Query().Get("code"), h.client, oauthTestRedirect)))
+		grants, err := h.st.ListOwnOAuthGrants(t.Context(), user.ID)
+		requireOKHTTP(t, err)
+		h.grants[user.ID] = grants[0].ID
+		token, err := h.st.IssueOwnPersonalAccessToken(store.WithActor(t.Context(), store.Actor{ID: store.UserActorID(user.ID), Role: core.ActorUser}), user.ID, name+" spare")
+		requireOKHTTP(t, err)
+		h.tokens[user.ID] = token.ID
+		if h.pats[user.ID] == "" {
+			h.pats[user.ID] = token.Value
+		}
+		for path, body := range map[string]string{
+			"/v1/me/stage-preferences": admissionStages(name),
+			"/v1/me/notifications":     admissionNotifications(map[string]int{"member": 7, "other": 9}[name]),
+		} {
+			if response := h.do(oauthRequest{method: http.MethodPut, path: path, body: body, session: session, proof: true, header: map[string]string{"If-Match": "0"}}); response.Code != http.StatusOK {
+				t.Fatalf("seed %s: %d %s", path, response.Code, response.Body)
+			}
+		}
+	}
+	return h
+}
+
+func admissionStages(harness string) string {
+	return fmt.Sprintf(`{"stages":{"verify":{"harness":%q,"model":"m"}}}`, harness+" harness")
+}
+
+func admissionNotifications(hour int) string {
+	return fmt.Sprintf(`{"categories":{"approvals":"digest","failures":"immediate","proposals":"off","feedback":"off","completions":"immediate","forum":"off"},"default_task_scope":"all","digest":{"cadence":"daily","utc_hour":%d},"workspace_task_scopes":{}}`, hour)
+}
+
+// records reads everything of one person that an own-resource route can touch.
+func (h *admissionOwnHarness) records(t *testing.T, userID string) map[string]string {
+	t.Helper()
+	records := map[string]string{"password": h.admissionStoreHarness.sessions.passwords[userID]}
+	add := func(name string, value any, err error) { records[name] = admissionJSON(t, value, err) }
+	identity, err := h.st.GetCallerIdentity(t.Context(), userID, "")
+	add("identity", identity, err)
+	stages, err := h.st.GetStagePreferences(t.Context(), userID)
+	add("stage preferences", stages, err)
+	notifications, err := h.st.GetNotificationPreferences(t.Context(), userID)
+	add("notifications", notifications, err)
+	tokens, err := h.st.ListOwnPersonalAccessTokens(t.Context(), userID)
+	for index := range tokens {
+		// A token notes when it last opened a request.
+		tokens[index].LastUsedAt = nil
+	}
+	add("tokens", tokens, err)
+	grants, err := h.st.ListOwnOAuthGrants(t.Context(), userID)
+	add("grants", grants, err)
+	codes := 0
+	for _, code := range h.oauth.issued {
+		if code.UserID == userID {
+			codes++
+		}
+	}
+	add("codes", codes, nil)
+	_, err = h.st.VerifyDashboardSession(t.Context(), h.sessions[userID])
+	add("session", err == nil, nil)
+	return records
+}
+
+// admissionOwnRoutes are the routes that act on the credential's owner. token
+// is the answer to a personal access token where only a session may act, and
+// changes names the one record of the owner that the act changes. A read
+// answers with mine and never with theirs.
+var admissionOwnRoutes = []struct {
+	key, path, body, match string
+	ok, token              int
+	changes, mine, theirs  string
+}{
+	{key: "POST /v1/sign-out", ok: http.StatusNoContent, token: http.StatusBadRequest, changes: "session"},
+	{key: "POST /v1/password", body: `{"current_password":"","new_password":"correct horse battery"}`, ok: http.StatusNoContent, token: http.StatusBadRequest, changes: "password"},
+	{key: "GET /v1/me", ok: http.StatusOK, mine: "member@example.test", theirs: "other@example.test"},
+	{key: "PUT /v1/me", body: `{"display_name":"Renamed"}`, ok: http.StatusOK, token: http.StatusBadRequest, changes: "identity"},
+	{key: "GET /v1/me/stage-preferences", ok: http.StatusOK, mine: "member harness", theirs: "other harness"},
+	{key: "PUT /v1/me/stage-preferences", body: admissionStages("changed"), match: "1", ok: http.StatusOK, changes: "stage preferences"},
+	{key: "GET /v1/me/notifications", ok: http.StatusOK, mine: `"utc_hour":7`, theirs: `"utc_hour":9`},
+	{key: "PUT /v1/me/notifications", body: admissionNotifications(11), match: "1", ok: http.StatusOK, changes: "notifications"},
+	{key: "GET /v1/tokens", ok: http.StatusOK, mine: "member spare", theirs: "other spare"},
+	{key: "POST /v1/tokens", body: `{"label":"new"}`, ok: http.StatusCreated, changes: "tokens"},
+	{key: "DELETE /v1/tokens/{token_id}", ok: http.StatusNoContent, changes: "tokens"},
+	{key: "GET /v1/oauth/authorize", ok: http.StatusOK, token: http.StatusUnauthorized, mine: "member@example.test", theirs: "other@example.test"},
+	{key: "POST /v1/oauth/authorize", ok: http.StatusOK, token: http.StatusUnauthorized, changes: "codes"},
+	{key: "GET /v1/oauth/grants", ok: http.StatusOK, token: http.StatusUnauthorized, mine: "GRANT", theirs: "OTHER GRANT"},
+	{key: "DELETE /v1/oauth/grants/{grant_id}", ok: http.StatusOK, token: http.StatusUnauthorized, changes: "grants"},
+}
+
+// TestAdmissionOwn proves for each own-resource route that a missing or bad
+// credential stops it before any read, and that each kind of credential it
+// takes acts on its owner alone, also when the request names another person.
+func TestAdmissionOwn(t *testing.T) {
+	named := map[string]bool{}
+	for _, route := range admissionOwnRoutes {
+		named[route.key] = true
+		for _, credential := range []string{"token", "session"} {
+			t.Run(route.key+" "+credential, func(t *testing.T) {
+				h := newAdmissionOwnHarness(t)
+				method, pattern, _ := strings.Cut(route.key, " ")
+				path := strings.NewReplacer("{token_id}", h.tokens[h.member.ID], "{grant_id}", h.grants[h.member.ID]).Replace(pattern) + "?user_id=" + h.other.ID
+				request := oauthRequest{method: method, path: path, body: route.body, proof: true, header: map[string]string{"If-Match": route.match}}
+				switch route.key {
+				case "GET /v1/oauth/authorize":
+					request.path += "&" + oauthAuthorizeQuery(h.client, oauthTestRedirect, "s")
+				case "POST /v1/oauth/authorize":
+					// The decision takes no query, so it can name nobody else.
+					request.path, request.contentType = pattern, "application/json"
+					request.body = oauthDecisionBody("approve", h.client, oauthTestRedirect, "s")
+				}
+				mine, theirs := h.records(t, h.member.ID), h.records(t, h.other.ID)
+
+				refusals := map[string]oauthRequest{"no credential": request, "a bad token": request, "a bad session": request}
+				for name, refused := range refusals {
+					switch name {
+					case "a bad token":
+						refused.bearer = "not-a-token"
+					case "a bad session":
+						refused.session = "not-a-session"
+					}
+					if response := h.without(refused); response.Code != http.StatusUnauthorized || response.Header().Get("WWW-Authenticate") != "Bearer" {
+						t.Fatalf("%s: %d challenge %q %s, want 401 with no store read", name, response.Code, response.Header().Get("WWW-Authenticate"), response.Body)
+					}
+				}
+
+				if credential == "token" {
+					request.bearer = h.memberPAT
+				} else {
+					request.session = h.memberSession
+				}
+				if credential == "token" && route.token != 0 {
+					if response := h.without(request); response.Code != route.token {
+						t.Fatalf("a personal access token: %d %s, want %d with no store read", response.Code, response.Body, route.token)
+					}
+					if after := h.records(t, h.member.ID); !maps.Equal(after, mine) {
+						t.Fatalf("a refused token changed its owner's records from %v to %v", mine, after)
+					}
+					return
+				}
+				// The same request with the store out proves that the store is what
+				// the refusals above did not read.
+				if response := h.without(request); response.Code != http.StatusInternalServerError {
+					t.Fatalf("the valid request without a store: %d %s, want 500", response.Code, response.Body)
+				}
+				response := h.do(request)
+				if response.Code != route.ok {
+					t.Fatalf("the valid request: %d %s, want %d", response.Code, response.Body, route.ok)
+				}
+				grant := strings.NewReplacer("OTHER GRANT", h.grants[h.other.ID], "GRANT", h.grants[h.member.ID])
+				if route.mine != "" && (!strings.Contains(response.Body.String(), grant.Replace(route.mine)) || strings.Contains(response.Body.String(), grant.Replace(route.theirs))) {
+					t.Fatalf("the read answered %s, want %q and not %q", response.Body, grant.Replace(route.mine), grant.Replace(route.theirs))
+				}
+				if after := h.records(t, h.other.ID); !maps.Equal(after, theirs) {
+					t.Fatalf("the request changed the other person's records from %v to %v", theirs, after)
+				}
+				after := h.records(t, h.member.ID)
+				for name := range mine {
+					if (after[name] != mine[name]) != (name == route.changes) {
+						t.Fatalf("the owner's %s went from %s to %s, and the act changes %q alone", name, mine[name], after[name], route.changes)
+					}
+				}
+			})
+		}
+	}
+	for _, group := range fa2ddeLeftOut {
+		if group.reason != "it serves the credential owner's own records" {
+			continue
+		}
+		for _, key := range regexp.MustCompile(`[A-Z]+ /\S+`).FindAllString(group.routes, -1) {
+			if !named[key] {
+				t.Errorf("%s serves its owner's records but is not tested here", key)
+			}
+			delete(named, key)
+		}
+	}
+	if len(named) != 0 {
+		t.Errorf("these routes are not own-resource routes: %v", named)
+	}
+
+	t.Run("another person's token", func(t *testing.T) {
+		for _, credential := range []string{"token", "session"} {
+			h := newAdmissionOwnHarness(t)
+			remove := func(userID, tokenID string) *httptest.ResponseRecorder {
+				request := oauthRequest{method: http.MethodDelete, path: "/v1/tokens/" + tokenID, proof: true}
+				if credential == "token" {
+					request.bearer = h.pats[userID]
+				} else {
+					request.session = h.sessions[userID]
+				}
+				return h.do(request)
+			}
+			theirs := h.records(t, h.other.ID)
+			foreign, missing := remove(h.member.ID, h.tokens[h.other.ID]), remove(h.member.ID, "pat_missing")
+			if foreign.Code != http.StatusNotFound || missing.Code != http.StatusNotFound || foreign.Body.String() != missing.Body.String() {
+				t.Fatalf("with a %s another person's token answers %d %s, want the 404 of a missing one: %d %s", credential, foreign.Code, foreign.Body, missing.Code, missing.Body)
+			}
+			if after := h.records(t, h.other.ID); !maps.Equal(after, theirs) {
+				t.Fatalf("with a %s the refusal changed the other person's records from %v to %v", credential, theirs, after)
+			}
+			if own := remove(h.other.ID, h.tokens[h.other.ID]); own.Code != http.StatusNoContent {
+				t.Fatalf("with a %s its owner revokes the token: %d %s", credential, own.Code, own.Body)
+			}
+		}
+	})
+}
+
+// TestAdmissionPassword proves that only the person's own session sets their
+// password: the same request with their personal access token changes nothing.
+func TestAdmissionPassword(t *testing.T) {
+	h := newAdmissionStoreHarness(t)
+	request := oauthRequest{method: http.MethodPost, path: "/v1/password", body: `{"current_password":"","new_password":"correct horse battery"}`, proof: true}
+	request.bearer = h.memberPAT
+	if response := h.do(request); response.Code != http.StatusBadRequest || response.Body.String() != "session required\n" || len(h.sessions.passwords) != 0 {
+		t.Fatalf("a personal access token: %d %q, passwords set for %d people, want 400 and none", response.Code, response.Body, len(h.sessions.passwords))
+	}
+	request.bearer, request.session = "", h.memberSession
+	if response := h.do(request); response.Code != http.StatusNoContent || !maps.Equal(h.sessions.passwords, map[string]string{h.member.ID: "correct horse battery"}) {
+		t.Fatalf("the person's session: %d %q, passwords set for %d people, want 204 and the session's owner alone", response.Code, response.Body, len(h.sessions.passwords))
+	}
+}
+
+// admissionPanicStore measures its requests and fails inside a task read.
+type admissionPanicStore struct{ measuredStore }
+
+func (admissionPanicStore) GetTask(context.Context, string) (core.Task, error) {
+	panic("task read failed")
+}
+
+// TestAdmissionOrder reads the access line and the timing header of one
+// request at a time. The two early refusals come before the timing and after
+// the access log, and a panic is recovered inside both.
+func TestAdmissionOrder(t *testing.T) {
+	st := store.NewVolatileBackend()
+	t.Cleanup(st.Close)
+	server := NewServer(admissionPanicStore{measuredStore{Backend: st, capability: allMetrics}})
+	server.Credentials = staticCredentialVerifier{"person-token": {ID: "pat", OwnerUserID: "person", Kind: core.CredentialUser, Scope: core.CredentialScopeUser}}
+	handler := server.Handler()
+	logs := captureOAuthLogs(t)
+	line := regexp.MustCompile(`(?m)^\[[^\]\s]+\] "GET http://example\.com/v1/tasks/t HTTP/1\.1" from \S+ - (\d{3}) `)
+	for _, step := range []struct {
+		name, bearer string
+		status       int
+		timed        bool
+	}{
+		{"an OAuth token outside the agent connection", "cv_oat_unknown_value", http.StatusUnauthorized, false},
+		{"an environment key outside its two routes", store.EnvironmentKeyPrefix + "x", http.StatusUnauthorized, false},
+		{"a panic in the handler", "person-token", http.StatusInternalServerError, true},
+	} {
+		written := len(logs.String())
+		request := httptest.NewRequest(http.MethodGet, "/v1/tasks/t", nil)
+		request.Header.Set("Authorization", "Bearer "+step.bearer)
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, request)
+		// Result holds the headers as they were when the status was written.
+		response := recorder.Result()
+		if response.StatusCode != step.status || (response.Header.Get("Server-Timing") != "") != step.timed {
+			t.Fatalf("%s: %d with timing %q, want %d and timing=%t", step.name, response.StatusCode, response.Header.Get("Server-Timing"), step.status, step.timed)
+		}
+		if step.status == http.StatusUnauthorized && response.Header.Get("WWW-Authenticate") != "Bearer" {
+			t.Fatalf("%s: challenge %q, want Bearer", step.name, response.Header.Get("WWW-Authenticate"))
+		}
+		text := logs.String()[written:]
+		if lines := line.FindAllStringSubmatch(text, -1); len(lines) != 1 || lines[0][1] != fmt.Sprint(step.status) {
+			t.Fatalf("%s: the log holds %q, want one access line with a request ID and status %d", step.name, text, step.status)
+		}
+	}
+}
+
+// TestAdmissionHold proves that the retired hold route still checks the
+// credential and the permission before it says that it is gone.
+func TestAdmissionHold(t *testing.T) {
+	h := newOAuthHarness(t)
+	request := oauthRequest{method: http.MethodPut, path: "/v1/tasks/t/hold", body: `{"hold":true}`, proof: true, header: map[string]string{"X-Workspace-ID": "alpha"}}
+	if response := h.do(request); response.Code != http.StatusUnauthorized {
+		t.Fatalf("no credential: %d %s, want 401", response.Code, response.Body)
+	}
+	request.session = h.otherSession
+	if response := h.do(request); response.Code != http.StatusNotFound || response.Body.String() != canonicalWorkspaceNotFoundBody() {
+		t.Fatalf("a viewer: %d %s, want the 404 of an unknown workspace", response.Code, response.Body)
+	}
+	request.session = h.memberSession
+	if response := h.do(request); response.Code != http.StatusGone || !strings.Contains(response.Body.String(), taskHoldRetired) {
+		t.Fatalf("a person who may operate gates: %d %s, want 410", response.Code, response.Body)
+	}
+}
+
+// TestAdmissionReplyPaths proves that a reply link opens its two routes only.
+// Any other GET under the same path is an unknown API path, with or without
+// the link, and never the dashboard page.
+func TestAdmissionReplyPaths(t *testing.T) {
+	h := newReplyPublicHarness(t, 0, roomy)
+	link := replyFormBody(h.link.Value)
+	requireReplyStatus(t, "the live link on its form route", h.post("/v1/reply/form", link, "", nil), http.StatusOK)
+	if len(h.double.takeCalls()) == 0 {
+		t.Fatal("the form route read no link, so an empty read list below proves nothing")
+	}
+	for _, body := range []string{link, ""} {
+		for _, path := range []string{"/v1/reply/other", "/v1/reply/"} {
+			response := h.serve(httptest.NewRequest(http.MethodGet, path, strings.NewReader(body)))
+			if response.Code != http.StatusNotFound || response.Body.String() != "404 page not found\n" || response.Header().Get("Content-Type") != "text/plain; charset=utf-8" {
+				t.Fatalf("GET %s (link sent=%t): %d %q %s, want the plain 404", path, body != "", response.Code, response.Header().Get("Content-Type"), response.Body)
+			}
+		}
+	}
+	if calls := h.double.takeCalls(); len(calls) != 0 {
+		t.Fatalf("a request outside the two routes read %v", calls)
+	}
+}
+
+// admissionAuthority records every authority question that administration and
+// workspace creation ask.
+type admissionAuthority struct {
+	store.MembershipStore
+	asked []string
+}
+
+func (a *admissionAuthority) AuthorizeInstanceAdministration(ctx context.Context, userID string) (bool, error) {
+	a.asked = append(a.asked, "owner? "+userID)
+	return a.MembershipStore.AuthorizeInstanceAdministration(ctx, userID)
+}
+
+func (a *admissionAuthority) AuthorizeDeployment(ctx context.Context, userID string, capability core.Capability) (bool, error) {
+	a.asked = append(a.asked, string(capability)+"? "+userID)
+	return a.MembershipStore.AuthorizeDeployment(ctx, userID, capability)
+}
+
+func (a *admissionAuthority) AuthorizeWorkspace(ctx context.Context, userID, workspaceID string, capability core.Capability) (bool, error) {
+	a.asked = append(a.asked, string(capability)+"? "+userID+" "+workspaceID)
+	return a.MembershipStore.AuthorizeWorkspace(ctx, userID, workspaceID, capability)
+}
+
+// TestAdmissionAuthority proves that instance administration and workspace
+// creation refuse a missing or bad credential before they ask who may act.
+func TestAdmissionAuthority(t *testing.T) {
+	h := newInstanceAdminHarness(t)
+	authority := &admissionAuthority{MembershipStore: h.server.Memberships}
+	h.server.Memberships = authority
+	send := func(path, body, bearer, session string) (int, []string) {
+		authority.asked = nil
+		response := h.do(instanceRequest{method: http.MethodPost, path: path, body: body, bearer: bearer, session: session, headers: sessionProof()})
+		return response.Code, authority.asked
+	}
+	for _, route := range []struct {
+		path, body string
+		ok         int
+	}{
+		{"/v1/users", `{"email":"new@example.test","display_name":"New"}`, http.StatusOK},
+		{"/v1/users/deactivate", `{"email":"alpha-viewer@example.test"}`, http.StatusOK},
+		{"/v1/users/reactivate", `{"email":"alpha-viewer@example.test"}`, http.StatusOK},
+		// The server has no mail, which its handler says after admission.
+		{"/v1/mail/test", mailTestBody, http.StatusBadRequest},
+		{"/v1/workspaces", `{"id":"%s","name":"%s"}`, http.StatusCreated},
+	} {
+		for name, refused := range map[string][2]string{"no credential": {}, "a bad token": {"not-a-token", ""}, "a bad session": {"", "not-a-session"}} {
+			if status, asked := send(route.path, route.body, refused[0], refused[1]); status != http.StatusUnauthorized || len(asked) != 0 {
+				t.Fatalf("%s with %s: %d after %v, want 401 before any question", route.path, name, status, asked)
+			}
+		}
+		for name, valid := range map[string][2]string{"token": {h.ownerPAT, ""}, "session": {"", h.session}} {
+			body := strings.ReplaceAll(route.body, "%s", "made-by-"+name)
+			if status, asked := send(route.path, body, valid[0], valid[1]); status != route.ok || !slices.Equal(asked, []string{"owner? " + h.owner.ID}) {
+				t.Fatalf("%s with the owner's %s: %d after %v, want %d after one question", route.path, name, status, asked, route.ok)
+			}
+		}
+	}
+	creator := h.users["beta-operator"].ID
+	want := []string{"owner? " + creator, string(core.CapabilityManageWorkspace) + "? " + creator}
+	if status, asked := send("/v1/workspaces", `{"id":"made-by-operator","name":"Made by operator"}`, h.nonowners["beta-operator"], ""); status != http.StatusCreated || !slices.Equal(asked, want) {
+		t.Fatalf("an operator creates a workspace: %d after %v, want 201 after %v", status, asked, want)
+	}
+}
+
+// TestAdmissionOrigin sends one session change under many addresses. Without a
+// public URL the request's own scheme and host count, and with one only it does.
+func TestAdmissionOrigin(t *testing.T) {
+	const public = "https://public.test:9443"
+	h := newOAuthHarness(t)
+	for index, step := range []struct {
+		public, target, forwarded, origin string
+		admitted                          bool
+	}{
+		{"", "http://app.test:8080", "", "http://app.test:8080", true},
+		{"", "http://app.test:8080", "", "http://other.test:8080", false},
+		{"", "http://app.test:8080", "", "https://app.test:8080", false},
+		{"", "http://app.test:8080", "", "http://app.test:8081", false},
+		{"", "https://app.test:8080", "", "https://app.test:8080", true},
+		{"", "https://app.test:8080", "", "http://app.test:8080", false},
+		{"", "http://app.test:8080", "https", "https://app.test:8080", true},
+		{"", "http://app.test:8080", "https", "http://app.test:8080", false},
+		{public, "https://app.test:8080", "", public, true},
+		{public, "https://app.test:8080", "", "https://app.test:8080", false},
+		{public, "https://app.test:8080", "", "http://public.test:9443", false},
+		{public, "https://app.test:8080", "", "https://public.test:9444", false},
+	} {
+		what := fmt.Sprintf("public URL %q, request to %s forwarded as %q, origin %s", step.public, step.target, step.forwarded, step.origin)
+		h.server.InvitationDelivery.PublicURL = step.public
+		before, err := h.st.GetCallerIdentity(t.Context(), h.member.ID, "")
+		requireOKHTTP(t, err)
+		name := fmt.Sprintf("Name %d", index)
+		header := map[string]string{"X-Conveyor-CSRF": "1", "Origin": step.origin}
+		if step.forwarded != "" {
+			header["X-Forwarded-Proto"] = step.forwarded
+		}
+		response := h.do(oauthRequest{method: http.MethodPut, path: step.target + "/v1/me", body: fmt.Sprintf(`{"display_name":%q}`, name), session: h.memberSession, header: header})
+		after, err := h.st.GetCallerIdentity(t.Context(), h.member.ID, "")
+		requireOKHTTP(t, err)
+		status, want := http.StatusForbidden, before.DisplayName
+		if step.admitted {
+			status, want = http.StatusOK, name
+		}
+		if response.Code != status || after.DisplayName != want {
+			t.Fatalf("%s: %d %s and the saved name %q, want %d and %q", what, response.Code, response.Body, after.DisplayName, status, want)
+		}
+	}
+}
+
+// TestAdmissionWorkspace proves that a request with two different workspaces,
+// or with one the person cannot reach, is refused before its task or
+// requirement is read.
+func TestAdmissionWorkspace(t *testing.T) {
+	h := newAdmissionStoreHarness(t)
+	h.server.Memberships = h.st
+	system := store.WithActor(t.Context(), store.SystemActor())
+	_, err := h.st.BootstrapWorkspaceConfig(store.WithWorkspace(system, "beta"), &config.Config{Workspace: "beta"})
+	requireOKHTTP(t, err)
+	alpha := store.WithWorkspace(system, "alpha")
+	requireOKHTTP(t, h.st.CreateTask(alpha, core.Task{ID: "t", Workspace: "alpha", Repo: "app", State: core.TaskQueued, NextStage: core.StageTriage}))
+	_, _, err = h.st.CreateRequirement(alpha, core.Requirement{ID: "r", Title: "Rules"}, core.RequirementVersion{Content: boundsRequirement, Statements: []core.RequirementStatement{{ID: "REQ-1", Statement: "Bodies are bounded."}}, Origin: core.RequirementOriginOperator})
+	requireOKHTTP(t, err)
+	for _, path := range []string{"/v1/tasks/t", "/v1/requirements/r"} {
+		request := func(query, header string) oauthRequest {
+			return oauthRequest{method: http.MethodGet, path: path + "?workspace_id=" + query, bearer: h.memberPAT, header: map[string]string{"X-Workspace-ID": header}}
+		}
+		if response := h.without(request("alpha", "beta")); response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), `"workspace_conflict"`) {
+			t.Fatalf("%s with two workspaces: %d %s, want 400 with no read", path, response.Code, response.Body)
+		}
+		if response := h.without(request("beta", "beta")); response.Code != http.StatusNotFound || response.Body.String() != canonicalWorkspaceNotFoundBody() {
+			t.Fatalf("%s in a workspace the person cannot reach: %d %s, want 404 with no read", path, response.Code, response.Body)
+		}
+		if response := h.without(request("alpha", "alpha")); response.Code != http.StatusInternalServerError {
+			t.Fatalf("%s without a store: %d %s, want the 500 that shows its read", path, response.Code, response.Body)
+		}
+		if response := h.do(request("alpha", "alpha")); response.Code != http.StatusOK {
+			t.Fatalf("%s: %d %s, want 200", path, response.Code, response.Body)
+		}
+	}
+}
+
+// TestAdmissionNoWorkspace covers a person who never had a membership and who
+// names no workspace.
+func TestAdmissionNoWorkspace(t *testing.T) {
+	h := newOAuthHarness(t)
+	user, err := h.st.ProvisionIdentityUser(h.ownerCtx, "new@example.test", "New Person")
+	requireOKHTTP(t, err)
+	token, err := h.st.IssueOwnPersonalAccessToken(store.WithActor(t.Context(), store.Actor{ID: store.UserActorID(user.ID), Role: core.ActorUser}), user.ID, "new")
+	requireOKHTTP(t, err)
+	if response := h.do(oauthRequest{method: http.MethodGet, path: "/v1/tasks", bearer: token.Value}); response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), `"workspace_unavailable"`) {
+		t.Fatalf("a person with no membership: %d %s, want 409 workspace_unavailable", response.Code, response.Body)
+	}
+	if response := h.do(oauthRequest{method: http.MethodGet, path: "/v1/tasks", bearer: h.memberPAT}); response.Code != http.StatusOK {
+		t.Fatalf("a person with one membership: %d %s, want 200", response.Code, response.Body)
 	}
 }
