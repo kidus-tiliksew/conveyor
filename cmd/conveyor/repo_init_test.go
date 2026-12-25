@@ -1590,6 +1590,9 @@ func (f *repoInitFixture) requireSuccess(t *testing.T, only bool) {
 	if err != nil {
 		t.Fatalf("run failed: %v\n%s", err, probe)
 	}
+	if found := repoInitLeaks(probe.String()); found != nil {
+		t.Errorf("the report holds %q:\n%s", found, probe)
+	}
 	line := repoInitTestLines[f.state]
 	files := repoInitFileLines(t, probe.String(), line[0]+line[1])
 	requireRepoInitDisk(t, "disk when the context line was printed", repoInitDisk(t, f.root), probe.disk)
@@ -1613,9 +1616,6 @@ func (f *repoInitFixture) requireSuccess(t *testing.T, only bool) {
 	}
 	if len(files) != 2+skills || f.installs != installs {
 		t.Fatalf("file lines = %d and installer calls = %d, want %d and %d:\n%s", len(files), f.installs, 2+skills, installs, probe)
-	}
-	if found := repoInitLeaks(probe.String()); found != nil {
-		t.Fatalf("the report holds %q:\n%s", found, probe)
 	}
 }
 
