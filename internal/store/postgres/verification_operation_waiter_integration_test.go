@@ -34,7 +34,8 @@ func (verificationWaitTracer) TraceQueryStart(ctx context.Context, conn *pgx.Con
 func (verificationWaitTracer) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
 
 func TestVerificationOperationWaiterReadCommittedIntegration(t *testing.T) {
-	base := newIdentityIntegrationStore(t, 0)
+	// This test changes the pool's default isolation and tracer.
+	base := newInstalledIdentityStore(t, 0)
 	cfg := base.pool.Config()
 	cfg.ConnConfig.RuntimeParams["default_transaction_isolation"] = "repeatable read"
 	cfg.ConnConfig.Tracer = verificationWaitTracer{}

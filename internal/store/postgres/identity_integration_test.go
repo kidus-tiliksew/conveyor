@@ -137,7 +137,7 @@ func TestIdentityBootstrapAndPersonalAccessTokenLifecycleIntegration(t *testing.
 }
 
 func TestFailedInvitationRevocationLeavesInvitationRedeemableIntegration(t *testing.T) {
-	st := newIdentityIntegrationStore(t, 0)
+	st := newInstalledIdentityStore(t, 0)
 	legacy := "revocation-failure-token"
 	if _, err := st.BootstrapIdentity(store.WithActor(t.Context(), store.SystemActor()), config.FirstOperatorIdentity{
 		OrganizationName: "Revocation Org", Email: "owner@example.test", DisplayName: "Owner",
@@ -462,7 +462,7 @@ func TestAdminRuleMarkerRepairPostgresIntegration(t *testing.T) {
 // first insert completed and that the second one started. The second trigger
 // also requires the first row to be a write of its own open transaction.
 func TestAdminRuleInvitationRollbackPostgresIntegration(t *testing.T) {
-	st := newIdentityIntegrationStore(t, 0)
+	st := newInstalledIdentityStore(t, 0)
 	ctx := store.WithActor(t.Context(), store.SystemActor())
 	inviter, err := st.ProvisionIdentityUser(ctx, "admin-rule-inviter@example.test", "Inviter")
 	if err != nil {
@@ -1226,7 +1226,27 @@ func TestSelfServicePersonalAccessTokensAreOwnerScopedIntegration(t *testing.T) 
 	}
 }
 
+// identityFixtureShared says which stores can share the one migrated schema: a
+// store at every migration. A bound names a history that the shared schema has
+// already passed.
+func identityFixtureShared(maxVersion int) bool { return maxVersion == 0 }
+
+// newIdentityIntegrationStore returns an empty store at maxVersion, or at every
+// migration for zero. A test at every migration gets the shared schema, reset.
+// It must not change the schema, because the reset restores rows and sequences
+// only. A test that does, or that reads how its schema was installed, calls
+// newInstalledIdentityStore instead.
 func newIdentityIntegrationStore(t *testing.T, maxVersion int) *Store {
+	t.Helper()
+	if identityFixtureShared(maxVersion) {
+		return conformanceStore(t)
+	}
+	return newInstalledIdentityStore(t, maxVersion)
+}
+
+// newInstalledIdentityStore runs the real migrations up to maxVersion, or all
+// of them for zero, in a new schema that only this test uses.
+func newInstalledIdentityStore(t *testing.T, maxVersion int) *Store {
 	t.Helper()
 	databaseURL := integrationDatabaseURL(t)
 	admin, err := pgxpool.New(t.Context(), databaseURL)
@@ -1252,4 +1272,61 @@ func newIdentityIntegrationStore(t *testing.T, maxVersion int) *Store {
 		t.Fatalf("migrate identity fixture to %d: %v", maxVersion, err)
 	}
 	return newStore(pool)
+}
+
+// TestIdentityRouteModel checks the routing decision without a database.
+func TestIdentityRouteModel(t *testing.T) {
+	files, err := migrationFiles.ReadDir("migrations")
+	if err != nil {
+		t.Fatal(err)
+	}
+	checked := 0
+	for _, file := range files {
+		if !strings.HasSuffix(file.Name(), ".sql") {
+			continue
+		}
+		version, err := migrationVersion(file.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if checked++; identityFixtureShared(version) {
+			t.Fatalf("a store bound to migration %d uses the shared schema", version)
+		}
+	}
+	if checked == 0 || !identityFixtureShared(0) {
+		t.Fatalf("checked %d migrations, shared at every migration = %t", checked, identityFixtureShared(0))
+	}
+}
+
+// TestIdentityFixtureRoutes proves which schema and which migration ledger
+// each kind of fixture gets.
+func TestIdentityFixtureRoutes(t *testing.T) {
+	type route struct {
+		schema string
+		newest int
+	}
+	read := func(st *Store) (got route) {
+		t.Helper()
+		if err := st.pool.QueryRow(t.Context(), `SELECT current_schema()::text, max(version) FROM conveyor_schema_migrations`).Scan(&got.schema, &got.newest); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	const bound = 80
+	shared := read(newIdentityIntegrationStore(t, 0))
+	if shared.schema != conformanceSchema.name || shared.newest <= bound {
+		t.Fatalf("an ordinary fixture has %+v, want schema %s at every migration", shared, conformanceSchema.name)
+	}
+	again := read(newIdentityIntegrationStore(t, 0))
+	if again != shared {
+		t.Fatalf("a second ordinary fixture has %+v, want %+v", again, shared)
+	}
+	bounded := read(newIdentityIntegrationStore(t, bound))
+	if bounded.newest != bound || bounded.schema == shared.schema {
+		t.Fatalf("a fixture bound to %d has %+v", bound, bounded)
+	}
+	installed := read(newInstalledIdentityStore(t, 0))
+	if installed.newest != shared.newest || installed.schema == shared.schema || installed.schema == bounded.schema {
+		t.Fatalf("an installed fixture has %+v, want migration %d in a schema of its own", installed, shared.newest)
+	}
 }

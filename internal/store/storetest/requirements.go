@@ -1251,8 +1251,11 @@ func RunRequirementConformance(t *testing.T, factory RequirementFactory) {
 		}
 	})
 
+	// The next two cases share a store: each writes and reads one document of
+	// its own.
+	identifiers, identifiersCtx, _ := newRequirementFixture(t, factory)
 	t.Run("REQ-n identifiers are never reissued", func(t *testing.T) {
-		st, ctx, _ := newRequirementFixture(t, factory)
+		st, ctx := identifiers, identifiersCtx
 		// v1 issues REQ-1 and REQ-5, so the mark is 5 while REQ-2..REQ-4 were
 		// never issued by this document.
 		requirement, _ := createRequirement(t, ctx, st, "Stable Statement Identity",
@@ -1315,7 +1318,7 @@ func RunRequirementConformance(t *testing.T, factory RequirementFactory) {
 	})
 
 	t.Run("acceptance-criterion identifiers are never reissued", func(t *testing.T) {
-		st, ctx, _ := newRequirementFixture(t, factory)
+		st, ctx := identifiers, identifiersCtx
 		firstStatement := requirementStatement("REQ-1", "Stable requirement.")
 		firstStatement.AcceptanceCriteria = []core.AcceptanceCriterion{
 			{ID: "AC-1.1", Statement: "First criterion."},
@@ -1697,8 +1700,10 @@ func RunRequirementConformance(t *testing.T, factory RequirementFactory) {
 		}
 	})
 
+	// The next two cases share a store: each claims one session of its own.
+	claims, claimsCtx, _ := newRequirementFixture(t, factory)
 	t.Run("planning run claims fail fast and release on every terminal path", func(t *testing.T) {
-		st, ctx, _ := newRequirementFixture(t, factory)
+		st, ctx := claims, claimsCtx
 		session := createPlanningSession(t, ctx, st)
 		entered := make(chan struct{})
 		release := make(chan struct{})
@@ -1745,7 +1750,7 @@ func RunRequirementConformance(t *testing.T, factory RequirementFactory) {
 	})
 
 	t.Run("planning run claims do not block abandonment", func(t *testing.T) {
-		st, ctx, _ := newRequirementFixture(t, factory)
+		st, ctx := claims, claimsCtx
 		session := createPlanningSession(t, ctx, st)
 		entered := make(chan struct{})
 		release := make(chan struct{})

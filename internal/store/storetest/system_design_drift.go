@@ -28,7 +28,6 @@ func RunSystemDesignDriftConformance(t *testing.T, factory SystemDesignDriftFact
 		attachBefore     bool
 		submissionAttach bool
 		attachAfter      bool
-		proposal         bool
 		wantDrift        bool
 		wantJudgment     bool
 		// readBeforeMerge records a session's read of the design under the
@@ -38,7 +37,6 @@ func RunSystemDesignDriftConformance(t *testing.T, factory SystemDesignDriftFact
 		{name: "submission-attached lineaged merge records a merge judgment", attachBefore: true, submissionAttach: true, wantJudgment: true},
 		{name: "unattached lineaged merge records drift", wantDrift: true},
 		{name: "attachment after merge does not rewrite causal context", attachAfter: true, wantDrift: true},
-		{name: "same task proposal keeps the judgment of the held version", attachBefore: true, proposal: true, wantJudgment: true},
 		{name: "session read does not suppress drift for an unattached design", readBeforeMerge: true, wantDrift: true},
 		{name: "session read does not replace attached delivery judgment", attachBefore: true, submissionAttach: true, readBeforeMerge: true, wantJudgment: true},
 	} {
@@ -62,9 +60,6 @@ func RunSystemDesignDriftConformance(t *testing.T, factory SystemDesignDriftFact
 			}
 			if test.attachBefore {
 				attach()
-			}
-			if test.proposal {
-				proposeDesignRevision(t, st, ctx, document.ID, delivery.ID)
 			}
 			if test.readBeforeMerge {
 				deliveryOrder := delivery.ID + "-implement-read"
@@ -152,12 +147,8 @@ func RunSystemDesignDriftConformance(t *testing.T, factory SystemDesignDriftFact
 				if err != nil {
 					t.Fatal(err)
 				}
-				wantSuppressions := 0
-				if test.proposal {
-					wantSuppressions = 1
-				}
-				if got := suppressions(status); got != wantSuppressions {
-					t.Fatalf("%s suppression records=%d want=%d: %+v", pass, got, wantSuppressions, status.Activity)
+				if got := suppressions(status); got != 0 {
+					t.Fatalf("%s suppression records=%d want none: %+v", pass, got, status.Activity)
 				}
 				drifts := 0
 				for _, drift := range status.Drift {
@@ -1943,7 +1934,15 @@ func runMergeJudgmentConformance(t *testing.T, factory SystemDesignDriftFactory)
 		f := newMergeJudgmentFixture(t, factory)
 		f.hold(t, f.subject)
 		proposeDesignRevision(t, f.st, f.ctx, f.subject, f.delivery.ID)
-		f.handOff(t, "first merge", f.merge(t, 1), mergeJudgmentOutcome{judged: true, suppressed: true}, true)
+		first := f.merge(t, 1)
+		f.handOff(t, "first merge", first, mergeJudgmentOutcome{judged: true, suppressed: true}, true)
+		// The judgment answers in its own workspace and not in a sibling.
+		for workspace, want := range map[string]bool{f.workspace: true, f.workspace + "-sibling": false} {
+			judgment, err := f.st.(monitor.Store).ResolveCausalSystemDesignMerge(store.WithWorkspace(f.ctx, workspace), f.subject, "conveyor", first.CommitSHA, first.CausalEventID, "sibling-drift", f.matchingPaths, true)
+			if err != nil || judgment.CausalEventValid != want || judgment.Judged != want {
+				t.Fatalf("judgment read in %s = %+v err=%v, want it judged = %t", workspace, judgment, err, want)
+			}
+		}
 		// One proposal serves one drift, so the next merge gets its own
 		// judgment and no second suppression record.
 		f.handOff(t, "second merge", f.merge(t, 2), mergeJudgmentOutcome{judged: true}, false)

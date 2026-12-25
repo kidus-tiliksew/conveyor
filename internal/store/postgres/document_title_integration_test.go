@@ -55,10 +55,15 @@ func newDocumentTitleStore(t *testing.T) (*Store, context.Context) {
 	if err = migrateControlPlaneToVersion(store.WithActor(t.Context(), store.SystemActor()), pool, 0); err != nil {
 		t.Fatal(err)
 	}
-	st := newStore(pool)
+	return documentTitleStoreOn(t, newStore(pool))
+}
+
+// documentTitleStoreOn gives st a workspace for the title tests.
+func documentTitleStoreOn(t *testing.T, st *Store) (*Store, context.Context) {
+	t.Helper()
 	workspace := "document-title-" + core.NewTaskID()
 	ctx := store.WithActor(store.WithWorkspace(t.Context(), workspace), store.Actor{ID: "user:title-operator", Role: core.ActorHuman})
-	if _, err = st.BootstrapWorkspaceConfig(ctx, &config.Config{Workspace: workspace, Repos: []config.Repo{{Name: "conveyor", Base: "main"}}}); err != nil {
+	if _, err := st.BootstrapWorkspaceConfig(ctx, &config.Config{Workspace: workspace, Repos: []config.Repo{{Name: "conveyor", Base: "main"}}}); err != nil {
 		t.Fatal(err)
 	}
 	return st, ctx
@@ -173,7 +178,7 @@ func TestDocumentTitleRollsBackWithConfirmationIntegration(t *testing.T) {
 }
 
 func TestConcurrentConfirmationsChainTitlesIntegration(t *testing.T) {
-	st, ctx := newDocumentTitleStore(t)
+	st, ctx := documentTitleStoreOn(t, conformanceStore(t))
 	for round := range 4 {
 		for _, tier := range []string{"requirement", "system design"} {
 			id := "title-race-" + core.NewTaskID()

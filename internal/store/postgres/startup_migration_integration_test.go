@@ -7,7 +7,7 @@ import (
 )
 
 func TestStartupMigrationRejectsStoreNewerThanBinaryIntegration(t *testing.T) {
-	store := newIdentityIntegrationStore(t, 0)
+	store := newInstalledIdentityStore(t, 0)
 	if _, err := store.pool.Exec(t.Context(), `INSERT INTO conveyor_schema_migrations(version,name,checksum) VALUES(999,'999_future.sql','future')`); err != nil {
 		t.Fatal(err)
 	}

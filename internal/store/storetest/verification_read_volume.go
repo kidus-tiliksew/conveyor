@@ -469,7 +469,8 @@ func reviewRowSet(rows []store.VerificationRow) string {
 // (req-verification-evidence; component-persistence, Metrics and database read
 // accounting).
 func runVerificationTaskIndependence(t *testing.T, x Fixture) {
-	const otherTasks = 198
+	// The comparison is exact, so the rows of one other task already fail it.
+	const otherTasks = 2
 	flow := func(v *verificationFixture, key string) {
 		t.Helper()
 		_, err := x.Backend.ReadVerification(v.ctx, v.access, v.contextID)

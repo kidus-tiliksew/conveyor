@@ -15,14 +15,7 @@ import (
 
 func TestAttachTaskBranchSingleConnectionPoolIntegration(t *testing.T) {
 	base := conformanceStore(t)
-	poolConfig := *base.pool.Config()
-	poolConfig.MaxConns = 1
-	pool, err := pgxpool.NewWithConfig(t.Context(), &poolConfig)
-	if err != nil {
-		t.Fatal(err)
-	}
-	st := newStore(pool)
-	t.Cleanup(st.Close)
+	st := conformanceSchema.extraStore(t, base, func(config *pgxpool.Config) { config.MaxConns = 1 })
 
 	workspace := "attach-single-" + core.NewTaskID()
 	ctx := store.WithActor(store.WithWorkspace(t.Context(), workspace), store.SystemActor())

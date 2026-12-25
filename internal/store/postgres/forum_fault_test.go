@@ -23,7 +23,7 @@ import (
 // (component-forum invariants 5, 12, 14, and 15; component-persistence
 // invariant 23). A trigger in a private schema raises the fault.
 func TestForumWriteFaultsRollBackIntegration(t *testing.T) {
-	st := newIdentityIntegrationStore(t, 0)
+	st := newInstalledIdentityStore(t, 0)
 	workspace := "forum-fault-" + core.NewTaskID()
 	system := store.WithActor(store.WithWorkspace(t.Context(), workspace), store.SystemActor())
 	if _, err := st.CreateWorkspace(system, workspace, workspace, &config.Config{Workspace: workspace, Repos: []config.Repo{{Name: "repo", URL: "https://example.test/repo.git", Base: "main"}}}); err != nil {
