@@ -406,18 +406,27 @@ func TestReportBurst(t *testing.T) {
 				defer func() { ended <- struct{}{} }()
 				return apply(ctx, repository, sha, branches)
 			}
-			sent, early, waiting := 0, 0, false
-			send := func(event, body string) {
-				t.Helper()
+			sent, answered, early, waiting := 0, 0, 0, false
+			submit := func(event, body string) {
 				sent++
 				f.applier.Submit(githubtrigger.WebhookDelivery{Workspace: "demo", ID: fmt.Sprintf("report-%d", sent), Event: event, Body: []byte(body)})
-				select {
-				case <-w.joined:
-				case <-ended:
-					return
-				case <-time.After(lifecycleLimit):
-					t.Fatalf("report %d neither waits nor ended", sent)
+			}
+			// Every report joins a group before it can end, so a sender waits for
+			// that alone. The results are collected only here, each of them once.
+			joined := func() {
+				t.Helper()
+				received(t, fmt.Sprintf("the joining of report %d", sent), w.joined)
+			}
+			results := func() {
+				t.Helper()
+				for ; answered < sent; answered++ {
+					received(t, fmt.Sprintf("result %d of %d reports", answered+1, sent), ended)
 				}
+			}
+			send := func(event, body string) {
+				t.Helper()
+				submit(event, body)
+				joined()
 				if !waiting {
 					// The clock must not move before the group's timer runs.
 					received(t, "the timer of a group", w.armed)
@@ -430,11 +439,13 @@ func TestReportBurst(t *testing.T) {
 					send("check_run", passedBaseRun)
 					continue
 				}
-				send("check_run", baseCheckRun)
+				// The early read can end before the sender goes on. The test
+				// always takes that order: the read ends first, and only then
+				// are the join and the results collected.
+				submit("check_run", baseCheckRun)
 				received(t, "the end of the early read", w.idle)
-				for range sent {
-					received(t, "the result of a report that the early read answers", ended)
-				}
+				joined()
+				results()
 				waiting = false
 				var kinds map[string]int
 				early, kinds, _ = h.take()
@@ -454,6 +465,7 @@ func TestReportBurst(t *testing.T) {
 			}
 			w.fire(time.Second)
 			w.drained()
+			results()
 			count, kinds, _ := h.take()
 			requireCounts(t, "the shared read", kinds, repeatReadRequests)
 			if early+count != test.cost {
@@ -464,8 +476,13 @@ func TestReportBurst(t *testing.T) {
 			w.open("late", "check_run", passedBaseRun)
 			w.fire(checkReadWait)
 			w.drained()
+			sent++
+			results()
 			if late, _, _ := h.take(); late != repeatReadCost {
 				t.Fatalf("a report across the cut made %d requests, want %d", late, repeatReadCost)
+			}
+			if len(w.joined) != 0 || len(w.armed) != 0 || len(ended) != 0 {
+				t.Fatalf("signals left behind: %d joined, %d timers, %d results", len(w.joined), len(w.armed), len(ended))
 			}
 			if f.lines.Load() != 0 {
 				t.Fatalf("%d error lines", f.lines.Load())
@@ -949,7 +966,8 @@ func TestReportRepos(t *testing.T) {
 			<-release
 		}
 	}
-	defer sync.OnceFunc(func() { close(release) })()
+	end := sync.OnceFunc(func() { close(release) })
+	defer end()
 	q.report("demo", "acme/app", "main")
 	q.fire(checkReadWait)
 	if read := received(t, "the first repository's read", q.reads); read != "demo acme/app" {
@@ -960,6 +978,8 @@ func TestReportRepos(t *testing.T) {
 	if read := received(t, "the second repository's read during the first", q.reads); read != "demo acme/web" {
 		t.Fatalf("read %s", read)
 	}
+	end()
+	q.drained()
 }
 
 // The settings that count are those at the end of the wait. A monitor that was
@@ -1209,6 +1229,7 @@ func TestFailedReportsShareTheirReads(t *testing.T) {
 func TestReportOutlivesItsGroup(t *testing.T) {
 	settings := monitoredSettings("demo", config.Repo{Name: "app", GitHub: "acme/app", Base: "main"})
 	q := newQuietReports(t, func(string) *config.Config { return settings })
+	q.applier.RetryDelays = []time.Duration{0, 0}
 	ctx, end := context.WithCancel(store.WithWorkspace(q.ctx, "demo"))
 	first := make(chan error, 1)
 	go func() { first <- q.polls.ChecksCompleted(ctx, "acme/app", []string{"main"}) }()
