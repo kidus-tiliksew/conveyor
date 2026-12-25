@@ -1582,10 +1582,10 @@ func TestGitHubFallbackSilenceNoticeRetry(t *testing.T) {
 			f.t.Fatalf("fire=%+v fired=%t task lists=%d before the retry", s, fired, f.st.lists.Load()-lists)
 		}
 		s, fired := f.advance(time.Second)
+		f.requireNoCheck("at the retry")
 		if got := f.st.lists.Load() - lists; !fired || got != 1 {
 			f.t.Fatalf("at the retry fire=%+v fired=%t task lists=%d, want one evaluation", s, fired, got)
 		}
-		f.requireNoCheck("at the retry")
 		return s
 	}
 
