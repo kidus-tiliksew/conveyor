@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -918,6 +919,19 @@ func TestWebhookBoundaryBinding(t *testing.T) {
 				}
 			}
 			applier.Wait()
+			for i, delivery := range deliveries {
+				switch delivery.event {
+				case "check_suite", "check_run", "status":
+					// Merge readiness and the monitor apply a check report side
+					// by side, because the monitor can wait for minutes and no
+					// merge may wait with it. Either call can therefore come
+					// first. The sorted lists still differ when a call is
+					// missing, comes twice, or lost its run.
+					workspace := fmt.Sprintf("bound-%d", i)
+					slices.Sort(got.calls[workspace])
+					slices.Sort(wantCalls[workspace])
+				}
+			}
 			if !reflect.DeepEqual(got.calls, wantCalls) || len(got.wrong) != 0 {
 				t.Fatalf("calls by workspace=%v, under another actor=%q, want %v and none", got.calls, got.wrong, wantCalls)
 			}
