@@ -126,6 +126,110 @@ func TestReleaseCheckpointDecisionValidationAndCitations(t *testing.T) {
 		return service.ReleaseClaim(ctx, identity, job.ID, core.WorkOrderRelease{SessionID: identity.SessionID, Reason: core.WorkOrderReleaseReasonOperatorCheckpointReached, Cause: core.WorkOrderReleaseCauseOperatorAction, Outcome: core.WorkOrderOutcomeReleased,
 			Checkpoint: &core.WorkOrderCheckpoint{DecisionRequest: "Resolve the cited conflict.", Class: core.WorkOrderCheckpointClassAuthorityConflict, Citations: citations}})
 	}
+
+	// Documents. A whole document does not tell the reader which rule is in
+	// conflict, so a citation of a known document must name a clause.
+	design, designVersion, err := st.CreateSystemDesign(ctx, core.SystemDesign{ID: "component-checkpoint", Title: "Checkpoint design", Category: "Component design"}, core.SystemDesignVersion{
+		Content: "# Checkpoint design\n\n## Skill file\n\nShips the skill.\n\n```conveyor:governs\n- repo: conveyor\n  paths:\n    - packages/checkpoint/**\n```\n", Origin: core.SystemDesignOriginOperator,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = st.ConfirmSystemDesignVersion(ctx, design.ID, designVersion.Version); err != nil {
+		t.Fatal(err)
+	}
+	// requireReleased reads the stored order and the newest release event, and
+	// it expects exactly the wanted citations in both.
+	requireReleased := func(name string, want ...core.WorkOrderAuthorityConflictCitation) {
+		t.Helper()
+		stored, err := st.GetWorkOrder(ctx, job.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stored.State == core.WorkOrderClaimed || stored.SessionID != "" || stored.LastAttemptOutcome != core.WorkOrderOutcomeReleased || stored.Checkpoint == nil || !reflect.DeepEqual(stored.Checkpoint.Citations, want) {
+			t.Fatalf("%s: stored order = %+v checkpoint %+v, want a release with citations %+v", name, stored, stored.Checkpoint, want)
+		}
+		events, err := st.ListEvents(ctx, task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var recorded struct {
+			Checkpoint core.WorkOrderCheckpoint `json:"checkpoint"`
+		}
+		for _, event := range events {
+			if event.Kind != "work_order.released" {
+				continue
+			}
+			recorded.Checkpoint = core.WorkOrderCheckpoint{}
+			if err := json.Unmarshal(event.Payload, &recorded); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if !reflect.DeepEqual(recorded.Checkpoint.Citations, want) {
+			t.Fatalf("%s: release event citations = %+v, want %+v", name, recorded.Checkpoint.Citations, want)
+		}
+	}
+	validCitation := core.WorkOrderAuthorityConflictCitation{DocumentID: requirement.ID, CitedVersion: version.Version, StatementOrSectionID: "REQ-1"}
+	for _, tc := range []struct {
+		name      string
+		citations []core.WorkOrderAuthorityConflictCitation
+	}{
+		{"requirement without a clause", []core.WorkOrderAuthorityConflictCitation{{DocumentID: requirement.ID, CitedVersion: version.Version}}},
+		{"requirement with a clause of spaces", []core.WorkOrderAuthorityConflictCitation{{DocumentID: requirement.ID, CitedVersion: version.Version, StatementOrSectionID: "  "}}},
+		{"design without a clause", []core.WorkOrderAuthorityConflictCitation{{DocumentID: design.ID, CitedVersion: designVersion.Version}}},
+		{"design with a clause of spaces", []core.WorkOrderAuthorityConflictCitation{{DocumentID: design.ID, CitedVersion: designVersion.Version, StatementOrSectionID: "  "}}},
+		{"second citation without a clause", []core.WorkOrderAuthorityConflictCitation{validCitation, {DocumentID: design.ID, CitedVersion: designVersion.Version}}},
+	} {
+		identity := claimAgain("clause-refused")
+		before, err := st.GetWorkOrder(ctx, job.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if before.State != core.WorkOrderClaimed || before.SessionID != identity.SessionID {
+			t.Fatalf("%s: order before the call = %+v, want a live claim", tc.name, before)
+		}
+		field := fmt.Sprintf("checkpoint.citations[%d].statement_or_section_id", len(tc.citations)-1)
+		_, err = cite(identity, tc.citations...)
+		var refusal *core.Refusal
+		if !errors.As(err, &refusal) || refusal.Code != store.RefusalCitationClauseRequired {
+			t.Fatalf("%s: error = %v, want code citation_clause_required", tc.name, err)
+		}
+		wantStep := &core.RefusalStep{
+			Actor: core.RefusalThisAgent,
+			Text:  "Give the statement, criterion or section ID in conflict in " + field + ". Then release work order " + job.ID + " again with the session_id that claimed it.",
+			Tool:  `release_work_order({"work_order_id":"` + job.ID + `"})`,
+		}
+		if refusal.Message != "Citation "+field+" is empty." || refusal.Unchanged != "This call did not release the order." || !reflect.DeepEqual(refusal.NextStep, wantStep) || !strings.Contains(store.RefusalCauseText(err), field+" is required") {
+			t.Fatalf("%s: refusal = %+v next %+v cause %q, want field %s", tc.name, refusal, refusal.NextStep, store.RefusalCauseText(err), field)
+		}
+		if order, getErr := st.GetWorkOrder(ctx, job.ID); getErr != nil || !reflect.DeepEqual(order, before) {
+			t.Fatalf("%s: refused release changed the claim: %+v err=%v", tc.name, order, getErr)
+		}
+	}
+	// The agent corrects the citation and releases with the claim it kept.
+	corrected := core.WorkOrderAuthorityConflictCitation{DocumentID: design.ID, CitedVersion: designVersion.Version, StatementOrSectionID: "Skill file"}
+	if _, err = cite(core.WorkOrderClaimIdentity{ClaimantID: claim.ClaimantID, SessionID: "clause-refused"}, validCitation, corrected); err != nil {
+		t.Fatalf("corrected release: %v", err)
+	}
+	requireReleased("corrected release", validCitation, corrected)
+	for i, tc := range []struct {
+		name           string
+		citation, want core.WorkOrderAuthorityConflictCitation
+	}{
+		{"known statement", core.WorkOrderAuthorityConflictCitation{DocumentID: requirement.ID, CitedVersion: version.Version, StatementOrSectionID: " REQ-1 "}, core.WorkOrderAuthorityConflictCitation{DocumentID: requirement.ID, CitedVersion: version.Version, StatementOrSectionID: "REQ-1"}},
+		{"known criterion", core.WorkOrderAuthorityConflictCitation{DocumentID: requirement.ID, CitedVersion: version.Version, StatementOrSectionID: " AC-1.1 "}, core.WorkOrderAuthorityConflictCitation{DocumentID: requirement.ID, CitedVersion: version.Version, StatementOrSectionID: "AC-1.1"}},
+		{"known heading", core.WorkOrderAuthorityConflictCitation{DocumentID: design.ID, CitedVersion: designVersion.Version, StatementOrSectionID: " Skill file "}, core.WorkOrderAuthorityConflictCitation{DocumentID: design.ID, CitedVersion: designVersion.Version, StatementOrSectionID: "Skill file"}},
+		{"unknown criterion", core.WorkOrderAuthorityConflictCitation{DocumentID: requirement.ID, CitedVersion: version.Version, StatementOrSectionID: "AC-9.9"}, core.WorkOrderAuthorityConflictCitation{DocumentID: requirement.ID, CitedVersion: version.Version}},
+		{"unknown heading", core.WorkOrderAuthorityConflictCitation{DocumentID: design.ID, CitedVersion: designVersion.Version, StatementOrSectionID: "Absent heading"}, core.WorkOrderAuthorityConflictCitation{DocumentID: design.ID, CitedVersion: designVersion.Version}},
+		{"unreadable version", core.WorkOrderAuthorityConflictCitation{DocumentID: requirement.ID, CitedVersion: 99, StatementOrSectionID: "REQ-1"}, core.WorkOrderAuthorityConflictCitation{DocumentID: requirement.ID, CitedVersion: 99}},
+	} {
+		if _, err := cite(claimAgain(fmt.Sprintf("document-%d", i)), tc.citation); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		requireReleased(tc.name, tc.want)
+	}
+
+	// A decision can stand alone, so its clause stays optional.
 	for i, tc := range []struct{ clause, kept string }{
 		{"", ""}, {"1", "1"}, {"(1)", "(1)"}, {" 2 ", "2"}, {confirmed + "(3)", confirmed + "(3)"},
 		{"4", ""}, {"10", ""}, {"0", ""}, {"01", ""}, {"First clause", ""}, {successor + "(1)", ""}, {"1.", ""},
@@ -178,109 +282,6 @@ func TestReleaseCheckpointDecisionValidationAndCitations(t *testing.T) {
 			t.Fatalf("%s: refused release changed the claim: %+v err=%v", tc.name, order, getErr)
 		}
 	}
-
-	// Documents. A whole document does not tell the reader which rule is in
-	// conflict, so a citation of a known document must name a clause.
-	design, designVersion, err := st.CreateSystemDesign(ctx, core.SystemDesign{ID: "component-checkpoint", Title: "Checkpoint design", Category: "Component design"}, core.SystemDesignVersion{
-		Content: "# Checkpoint design\n\n## Skill file\n\nShips the skill.\n\n```conveyor:governs\n- repo: conveyor\n  paths:\n    - packages/checkpoint/**\n```\n", Origin: core.SystemDesignOriginOperator,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err = st.ConfirmSystemDesignVersion(ctx, design.ID, designVersion.Version); err != nil {
-		t.Fatal(err)
-	}
-	// requireReleased reads the stored order and the newest release event, and
-	// it expects exactly the wanted citations in both.
-	requireReleased := func(name string, want ...core.WorkOrderAuthorityConflictCitation) {
-		t.Helper()
-		stored, err := st.GetWorkOrder(ctx, job.ID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if stored.State == core.WorkOrderClaimed || stored.SessionID != "" || stored.LastAttemptOutcome != core.WorkOrderOutcomeReleased || stored.Checkpoint == nil || !reflect.DeepEqual(stored.Checkpoint.Citations, want) {
-			t.Fatalf("%s: stored order = %+v checkpoint %+v, want a release with citations %+v", name, stored, stored.Checkpoint, want)
-		}
-		events, err := st.ListEvents(ctx, task.ID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var recorded struct {
-			Checkpoint core.WorkOrderCheckpoint `json:"checkpoint"`
-		}
-		for _, event := range events {
-			if event.Kind != "work_order.released" {
-				continue
-			}
-			recorded.Checkpoint = core.WorkOrderCheckpoint{}
-			if err := json.Unmarshal(event.Payload, &recorded); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if !reflect.DeepEqual(recorded.Checkpoint.Citations, want) {
-			t.Fatalf("%s: release event citations = %+v, want %+v", name, recorded.Checkpoint.Citations, want)
-		}
-	}
-	for i, tc := range []struct {
-		name           string
-		citation, want core.WorkOrderAuthorityConflictCitation
-	}{
-		{"known statement", core.WorkOrderAuthorityConflictCitation{DocumentID: requirement.ID, CitedVersion: version.Version, StatementOrSectionID: " REQ-1 "}, core.WorkOrderAuthorityConflictCitation{DocumentID: requirement.ID, CitedVersion: version.Version, StatementOrSectionID: "REQ-1"}},
-		{"known criterion", core.WorkOrderAuthorityConflictCitation{DocumentID: requirement.ID, CitedVersion: version.Version, StatementOrSectionID: " AC-1.1 "}, core.WorkOrderAuthorityConflictCitation{DocumentID: requirement.ID, CitedVersion: version.Version, StatementOrSectionID: "AC-1.1"}},
-		{"known heading", core.WorkOrderAuthorityConflictCitation{DocumentID: design.ID, CitedVersion: designVersion.Version, StatementOrSectionID: " Skill file "}, core.WorkOrderAuthorityConflictCitation{DocumentID: design.ID, CitedVersion: designVersion.Version, StatementOrSectionID: "Skill file"}},
-		{"unknown criterion", core.WorkOrderAuthorityConflictCitation{DocumentID: requirement.ID, CitedVersion: version.Version, StatementOrSectionID: "AC-9.9"}, core.WorkOrderAuthorityConflictCitation{DocumentID: requirement.ID, CitedVersion: version.Version}},
-		{"unknown heading", core.WorkOrderAuthorityConflictCitation{DocumentID: design.ID, CitedVersion: designVersion.Version, StatementOrSectionID: "Absent heading"}, core.WorkOrderAuthorityConflictCitation{DocumentID: design.ID, CitedVersion: designVersion.Version}},
-		{"unreadable version", core.WorkOrderAuthorityConflictCitation{DocumentID: requirement.ID, CitedVersion: 99, StatementOrSectionID: "REQ-1"}, core.WorkOrderAuthorityConflictCitation{DocumentID: requirement.ID, CitedVersion: 99}},
-	} {
-		if _, err := cite(claimAgain(fmt.Sprintf("document-%d", i)), tc.citation); err != nil {
-			t.Fatalf("%s: %v", tc.name, err)
-		}
-		requireReleased(tc.name, tc.want)
-	}
-	validCitation := core.WorkOrderAuthorityConflictCitation{DocumentID: requirement.ID, CitedVersion: version.Version, StatementOrSectionID: "REQ-1"}
-	for _, tc := range []struct {
-		name      string
-		citations []core.WorkOrderAuthorityConflictCitation
-	}{
-		{"requirement without a clause", []core.WorkOrderAuthorityConflictCitation{{DocumentID: requirement.ID, CitedVersion: version.Version}}},
-		{"requirement with a clause of spaces", []core.WorkOrderAuthorityConflictCitation{{DocumentID: requirement.ID, CitedVersion: version.Version, StatementOrSectionID: "  "}}},
-		{"design without a clause", []core.WorkOrderAuthorityConflictCitation{{DocumentID: design.ID, CitedVersion: designVersion.Version}}},
-		{"design with a clause of spaces", []core.WorkOrderAuthorityConflictCitation{{DocumentID: design.ID, CitedVersion: designVersion.Version, StatementOrSectionID: "  "}}},
-		{"second citation without a clause", []core.WorkOrderAuthorityConflictCitation{validCitation, {DocumentID: design.ID, CitedVersion: designVersion.Version}}},
-	} {
-		identity := claimAgain("clause-refused")
-		before, err := st.GetWorkOrder(ctx, job.ID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if before.State != core.WorkOrderClaimed || before.SessionID != identity.SessionID {
-			t.Fatalf("%s: order before the call = %+v, want a live claim", tc.name, before)
-		}
-		field := fmt.Sprintf("checkpoint.citations[%d].statement_or_section_id", len(tc.citations)-1)
-		_, err = cite(identity, tc.citations...)
-		var refusal *core.Refusal
-		if !errors.As(err, &refusal) || refusal.Code != store.RefusalCitationClauseRequired {
-			t.Fatalf("%s: error = %v, want code citation_clause_required", tc.name, err)
-		}
-		wantStep := &core.RefusalStep{
-			Actor: core.RefusalThisAgent,
-			Text:  "Give the statement, criterion or section ID in conflict in " + field + ". Then release work order " + job.ID + " again with the session_id that claimed it.",
-			Tool:  `release_work_order({"work_order_id":"` + job.ID + `"})`,
-		}
-		if refusal.Message != "Citation "+field+" is empty." || refusal.Unchanged != "This call did not release the order." || !reflect.DeepEqual(refusal.NextStep, wantStep) || !strings.Contains(store.RefusalCauseText(err), field+" is required") {
-			t.Fatalf("%s: refusal = %+v next %+v cause %q, want field %s", tc.name, refusal, refusal.NextStep, store.RefusalCauseText(err), field)
-		}
-		if order, getErr := st.GetWorkOrder(ctx, job.ID); getErr != nil || !reflect.DeepEqual(order, before) {
-			t.Fatalf("%s: refused release changed the claim: %+v err=%v", tc.name, order, getErr)
-		}
-	}
-	// The agent corrects the citation and releases with the claim it kept.
-	corrected := core.WorkOrderAuthorityConflictCitation{DocumentID: design.ID, CitedVersion: designVersion.Version, StatementOrSectionID: "Skill file"}
-	if _, err = cite(core.WorkOrderClaimIdentity{ClaimantID: claim.ClaimantID, SessionID: "clause-refused"}, validCitation, corrected); err != nil {
-		t.Fatalf("corrected release: %v", err)
-	}
-	requireReleased("corrected release", validCitation, corrected)
-
 	// A store failure is not a refusal, and it releases nothing.
 	service.Store = failingDecisionStore{st}
 	identity := claimAgain("store-failure")

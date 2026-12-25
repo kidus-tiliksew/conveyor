@@ -298,24 +298,26 @@ func TestAgentQuestionPartialConfirmationKeepsAuthorshipQuestion(t *testing.T) {
 		"v2 and v4 cited, v5 confirmed": {citations: twoVersions, documents: map[string]CitedDocument{"req-checkpoints": {CurrentVersion: 5}}, direction: ready},
 		"v4 cited first, v3 confirmed":  {citations: highestFirst, documents: map[string]CitedDocument{"req-checkpoints": {CurrentVersion: 3}}},
 	} {
-		in := checkpointInput(now, core.WorkOrderCheckpointClassAuthorityConflict, tc.citations, nil)
-		in.Capabilities = allCaps()
-		in.CitedDocuments = tc.documents
-		got := Project(in)
-		if len(got.Choices) != 1 || got.Choices[0].ID != "answer" {
-			t.Fatalf("%s: choices %+v, want one answer", name, got.Choices)
-		}
-		answer := got.Choices[0]
-		if answer.Direction != tc.direction {
-			t.Fatalf("%s: direction %q, want %q", name, answer.Direction, tc.direction)
-		}
-		wantQuestion, wantLabel, wantEffect := "Cited documents need a revision", "Answer…", "Recovers the order with direction."
-		if tc.direction != "" {
-			wantQuestion, wantLabel, wantEffect = "Cited revisions are confirmed", "Recover with direction…", "Recovers the order. Suggested direction: "+tc.direction
-		}
-		if got.Label != wantQuestion || answer.Label != wantLabel || answer.Effect != wantEffect+tc.repin {
-			t.Fatalf("%s: %q answer %+v, want %q / %q / %q", name, got.Label, answer, wantQuestion, wantLabel, wantEffect+tc.repin)
-		}
+		t.Run(name, func(t *testing.T) {
+			in := checkpointInput(now, core.WorkOrderCheckpointClassAuthorityConflict, tc.citations, nil)
+			in.Capabilities = allCaps()
+			in.CitedDocuments = tc.documents
+			got := Project(in)
+			if len(got.Choices) != 1 || got.Choices[0].ID != "answer" {
+				t.Fatalf("choices %+v, want one answer", got.Choices)
+			}
+			answer := got.Choices[0]
+			if answer.Direction != tc.direction {
+				t.Fatalf("direction %q, want %q", answer.Direction, tc.direction)
+			}
+			wantQuestion, wantLabel, wantEffect := "Cited documents need a revision", "Answer…", "Recovers the order with direction."
+			if tc.direction != "" {
+				wantQuestion, wantLabel, wantEffect = "Cited revisions are confirmed", "Recover with direction…", "Recovers the order. Suggested direction: "+tc.direction
+			}
+			if got.Label != wantQuestion || answer.Label != wantLabel || answer.Effect != wantEffect+tc.repin {
+				t.Fatalf("%q answer %+v, want %q / %q / %q", got.Label, answer, wantQuestion, wantLabel, wantEffect+tc.repin)
+			}
+		})
 	}
 }
 
@@ -370,7 +372,7 @@ func TestConfirmedAuthorityDirectionNamesEachDocumentOnce(t *testing.T) {
 	// A decision beside the documents changes nothing about the versions: each
 	// document must pass every version that its citations name.
 	for name, cited := range map[string][]core.WorkOrderAuthorityConflictCitation{"documents only": citations, "with a replaced decision": mixed} {
-		for _, b := range []int{1, 2} {
+		for _, b := range []int{2, 1} {
 			if CitedRevisionsConfirmed(cited, documents(3, b)) {
 				t.Fatalf("%s: b v%d is not newer than its citation at v3, want unconfirmed", name, b)
 			}
