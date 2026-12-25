@@ -344,7 +344,7 @@ func TestMCPSubmitForReviewAdmitsSubmissionWithoutVerificationEvidence(t *testin
 	server := NewServer(st)
 	server.Workspace = "demo"
 	server.WorkOrders = &workorder.Service{
-		Store: st, Dispatcher: dispatcher,
+		Store: st, Dispatcher: dispatcher, PublicURL: "https://conveyor.example",
 		ConfigProvider: func(context.Context) (*config.Config, error) { return cfg, nil },
 		DiscoverDocumentationPolicy: func(_ context.Context, _, revision string) githubtrigger.DocumentationPolicyDiscovery {
 			return githubtrigger.DocumentationPolicyDiscovery{Revision: revision, State: "absent"}
@@ -3195,7 +3195,7 @@ func newClaimSessionFixture(t *testing.T) claimSessionFixture {
 	server := NewServer(recorder)
 	server.Workspace = "demo"
 	cfg := &config.Config{Workspace: "demo", Repos: []config.Repo{{Name: "app", URL: "https://github.com/acme/app.git", GitHub: "acme/app", Base: "main"}}}
-	server.WorkOrders = &workorder.Service{Store: recorder, ConfigProvider: func(context.Context) (*config.Config, error) { return cfg, nil }}
+	server.WorkOrders = &workorder.Service{Store: recorder, PublicURL: "https://conveyor.example", ConfigProvider: func(context.Context) (*config.Config, error) { return cfg, nil }}
 	server.Credentials = staticCredentialVerifier{"owner-token": {ID: "pat-owner", OwnerUserID: "usr-owner", Kind: core.CredentialUser, Scope: core.CredentialScopeUser}}
 	request := httptest.NewRequest(http.MethodPost, "/mcp", nil).WithContext(withCredentialActor(ctx, core.AuthenticatedCredential{ID: "pat-owner", OwnerUserID: "usr-owner", Kind: core.CredentialUser, Scope: core.CredentialScopeUser}))
 	return claimSessionFixture{memory: memory, recorder: recorder, server: server, request: request, named: "named-implement-1"}

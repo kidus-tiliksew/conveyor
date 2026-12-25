@@ -313,7 +313,8 @@ func newLimitFixture(t *testing.T, conflictFix bool, privateKey string) *limitFi
 			if err := f.call("pr"); err != nil {
 				return githubtrigger.SubmissionPullRequest{}, err
 			}
-			pr := githubtrigger.SubmissionPullRequest{Number: 54, URL: "https://github.com/acme/app/pull/54"}
+			// The conflict fix is already linked, so it makes no "body" call.
+			pr := githubtrigger.SubmissionPullRequest{Number: 54, URL: "https://github.com/acme/app/pull/54", Body: conflictSubmissionLinked}
 			pr.Head.SHA, pr.Head.Ref, pr.Base.SHA, pr.Base.Ref = f.head, branch, base, "main"
 			return pr, nil
 		}
