@@ -112,7 +112,7 @@ func TestRepoInitGuidanceStatesAndRepeatability(t *testing.T) {
 			if after := repoFixtureSnapshot(t, root); !reflect.DeepEqual(before, after) {
 				t.Fatal("repeat changed file bytes or symlinks")
 			}
-			lines := strings.Split(strings.TrimSpace(output.String()), "\n")
+			lines := repoInitFileLines(t, output.String(), "repo\tcontext unresolved\tno verified server and workspace")
 			if len(lines) != len(f.report)+len(supportedSkillTools)*len(embeddedSkillManifest) {
 				t.Fatalf("missing reports: %s", output.String())
 			}
@@ -142,6 +142,17 @@ func TestRepoInitGuidanceStatesAndRepeatability(t *testing.T) {
 			}
 		})
 	}
+}
+
+// repoInitFileLines checks that a successful run prints the wanted context line
+// once, before every file line, and returns the file lines.
+func repoInitFileLines(t *testing.T, output, context string) []string {
+	t.Helper()
+	lines := strings.Split(strings.TrimSpace(output), "\n")
+	if lines[0] != context || strings.Count(output, "repo\tcontext ") != 1 {
+		t.Fatalf("context lines differ, want only %q first:\n%s", context, output)
+	}
+	return lines[1:]
 }
 
 // repoInitGuidanceReport maps each root guidance file named by a "repo" file
@@ -491,7 +502,7 @@ func TestRepoInitCommandCheckoutBoundary(t *testing.T) {
 		t.Fatal("repeat changed semantic Git state")
 	}
 	assertRepoInitSnapshot(t, remoteBefore, repoFixtureSnapshot(t, remote))
-	lines := strings.Split(strings.TrimSpace(output.String()), "\n")
+	lines := repoInitFileLines(t, output.String(), "repo\tcontext unresolved\tno verified server and workspace")
 	if len(lines) != 1+len(supportedSkillTools)*len(embeddedSkillManifest) {
 		t.Fatalf("missing repeat command reports: %s", output.String())
 	}
@@ -720,7 +731,7 @@ func TestRepoInitVerifiedRefresh(t *testing.T) {
 				}
 				return out.String()
 			}
-			run("v1", first)
+			repoInitFileLines(t, run("v1", first), "repo\tcontext verified\thttps://conveyor.example.com workspace demo")
 			snapshot := repoFixtureSnapshot(t, root)
 			run("v1", first)
 			if !reflect.DeepEqual(snapshot, repoFixtureSnapshot(t, root)) {
@@ -732,10 +743,8 @@ func TestRepoInitVerifiedRefresh(t *testing.T) {
 					t.Fatalf("unavailable refresh changed %s", file)
 				}
 			}
-			if !strings.Contains(report, "retained without reverification") {
-				t.Fatal("missing retained-context report")
-			}
-			run("v2", second)
+			repoInitFileLines(t, report, "repo\tcontext retained without reverification\tprior verified guidance")
+			repoInitFileLines(t, run("v2", second), "repo\tcontext verified\thttps://factory.example.org:8443/team workspace other")
 			for _, file := range files {
 				data, err := os.ReadFile(filepath.Join(root, file))
 				if err != nil {
@@ -923,6 +932,7 @@ func TestRepoInitRetainedContextMissingPeer(t *testing.T) {
 			} else if _, err := os.Lstat(filepath.Join(root, "CLAUDE.md")); !os.IsNotExist(err) {
 				t.Fatalf("created CLAUDE.md: %v", err)
 			}
+			repoInitFileLines(t, out.String(), "repo\tcontext retained without reverification\tprior verified guidance")
 			for name := range want {
 				content, err := os.ReadFile(filepath.Join(root, name))
 				if err != nil || !bytes.Equal(content, section) {
@@ -965,7 +975,7 @@ func TestRepoInitGuidanceOnlySourceWrappers(t *testing.T) {
 		if err := command.Execute(); err != nil {
 			t.Fatal(err)
 		}
-		if len(strings.Split(strings.TrimSpace(out.String()), "\n")) != 2 || strings.Contains(out.String(), "skills") {
+		if len(repoInitFileLines(t, out.String(), "repo\tcontext unresolved\tno verified server and workspace")) != 2 || strings.Contains(out.String(), "skills") {
 			t.Fatalf("unexpected reports: %s", out.String())
 		}
 		after := repoFixtureSnapshot(t, root)
@@ -1403,5 +1413,1090 @@ func TestRepoInitIntoEmptyDirectoryWritesRiskAgentRules(t *testing.T) {
 			}
 		}
 		checkRiskAgentRules(t, "repo init "+destination.tool.name, destination.root)
+	}
+}
+
+const (
+	repoInitTestToken  = "tok-5d1f-private"
+	repoInitTestServer = "https://conveyor.example.com/team"
+	repoInitTestRaw    = "raw lookup text 7731"
+)
+
+// repoInitLeaks returns each private text that an output holds.
+func repoInitLeaks(text string) []string {
+	var found []string
+	for _, private := range []string{repoInitTestToken, "/credentials.json", "auth token", repoInitTestRaw, "userinfo-name"} {
+		if strings.Contains(text, private) {
+			found = append(found, private)
+		}
+	}
+	return found
+}
+
+// repoInitDisk maps every path below root to its type, permissions and bytes or
+// link target. It covers .git, so a changed ref, index or config also shows.
+func repoInitDisk(t *testing.T, root string) map[string]string {
+	t.Helper()
+	disk := map[string]string{}
+	for path, content := range repoFixtureSnapshot(t, root) {
+		info, err := os.Lstat(filepath.Join(root, path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			disk[path] = content
+			continue
+		}
+		disk[path] = info.Mode().String() + " " + content
+	}
+	return disk
+}
+
+func requireRepoInitDisk(t *testing.T, when string, want, got map[string]string) {
+	t.Helper()
+	short := func(value string) string {
+		if len(value) > 90 {
+			return value[:90] + "..."
+		}
+		return value
+	}
+	for path, content := range want {
+		if value, exists := got[path]; !exists {
+			t.Errorf("%s: %s is gone", when, path)
+		} else if value != content {
+			t.Errorf("%s: %s = %q, want %q", when, path, short(value), short(content))
+		}
+	}
+	for path, content := range got {
+		if _, exists := want[path]; !exists {
+			t.Errorf("%s: %s is left behind: %q", when, path, short(content))
+		}
+	}
+}
+
+// repoInitProbe keeps the output and the disk as it was when the first line was
+// printed, which shows what had finished by then.
+type repoInitProbe struct {
+	bytes.Buffer
+	t    *testing.T
+	root string
+	disk map[string]string
+}
+
+func (probe *repoInitProbe) Write(data []byte) (int, error) {
+	if probe.disk == nil && probe.root != "" {
+		probe.disk = repoInitDisk(probe.t, probe.root)
+	}
+	return probe.Buffer.Write(data)
+}
+
+type repoInitFixture struct {
+	root, outside  string
+	state, version string
+	connection     repoInitContext
+	options        repoInitOptions
+	install        repoSkillInstaller
+	installs       int
+	skillRenamed   func(staged string)
+
+	// What a refused run must show. An empty target means the root.
+	tool, target string
+	incomplete   bool
+	wantInstalls int
+	messages     []string
+	// changed edits the disk from before the run into the disk it must leave.
+	changed func(disk map[string]string)
+	verify  func()
+}
+
+func (f *repoInitFixture) path(relative string) string {
+	return filepath.Join(f.root, filepath.FromSlash(relative))
+}
+
+func repoInitTestSection(t *testing.T, workspace string) string {
+	t.Helper()
+	c := repoInitContext{Server: "https://prior.example.com", Workspace: workspace, Name: "example", Base: "main"}
+	section, err := renderRepoInit("v1.0.0", c.Name, c.Base, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(section)
+}
+
+func repoInitChmod(t *testing.T, path string, mode os.FileMode) {
+	t.Helper()
+	if err := os.Chmod(path, mode); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// newRepoInitFixture makes a checkout with a real origin and reads its context
+// through repoInitConnection. A lone fixture holds CLAUDE.md only.
+func newRepoInitFixture(t *testing.T, git, state string, lone bool) *repoInitFixture {
+	t.Helper()
+	f := &repoInitFixture{root: t.TempDir(), outside: t.TempDir(), state: state, version: "v2.0.0", tool: "repo"}
+	if err := os.CopyFS(f.root, os.DirFS(git)); err != nil {
+		t.Fatal(err)
+	}
+	first := "Operator rules\n"
+	if state == "retained" {
+		first = "Before\n" + repoInitTestSection(t, "prior") + "After\n"
+	}
+	if lone {
+		writeRepoFixture(t, f.root, "CLAUDE.md", first)
+	} else {
+		writeRepoFixture(t, f.root, "AGENTS.md", first)
+		repoInitChmod(t, f.path("AGENTS.md"), 0o600)
+		writeRepoFixture(t, f.root, "CLAUDE.md", "Claude rules\n")
+	}
+	repoInitChmod(t, f.path("CLAUDE.md"), 0o640)
+	lookups := 0
+	c := &client{base: repoInitTestServer, workspace: "demo", token: repoInitTestToken, resolved: resolvedClientConfig{Server: resolvedValue{Source: "flag"}}}
+	f.connection = repoInitConnection(t.Context(), f.root, c, func() (config.VersionedDocument, error) {
+		lookups++
+		if state != "verified" {
+			return config.VersionedDocument{}, errors.New(repoInitTestRaw + " " + repoInitTestToken + " /home/me/credentials.json conveyor auth token")
+		}
+		return config.VersionedDocument{Document: config.WorkspaceDocument{Workspace: "demo", Repos: []config.Repo{{Name: "example", Base: "trunk", URL: "https://github.com/example/repo"}}}}, nil
+	})
+	if lookups != 1 {
+		t.Fatalf("lookups = %d, want 1", lookups)
+	}
+	f.install = installEmbeddedSkillsForDestinationsWithForce
+	return f
+}
+
+func (f *repoInitFixture) run(t *testing.T, only bool) (*repoInitProbe, error) {
+	t.Helper()
+	probe := &repoInitProbe{t: t, root: f.root}
+	f.options.guidanceOnly = only
+	install := func(root string, destinations []skillDestination, version string, force bool) ([]skillInstallFile, []skillInstallReport, error) {
+		f.installs++
+		return f.install(root, destinations, version, force)
+	}
+	err := prepareRepositoryWithOptions(f.root, f.version, f.connection.Name, f.connection.Base, probe, f.options, install, f.connection)
+	return probe, err
+}
+
+var repoInitTestLines = map[string][2]string{
+	"verified":   {"repo\tcontext verified", "\thttps://conveyor.example.com/team workspace demo"},
+	"unresolved": {"repo\tcontext unresolved", "\tno verified server and workspace"},
+	"retained":   {"repo\tcontext retained without reverification", "\tprior verified guidance"},
+}
+
+// requireSuccess runs the fixture and checks its whole report and its guidance.
+func (f *repoInitFixture) requireSuccess(t *testing.T, only bool) {
+	t.Helper()
+	probe, err := f.run(t, only)
+	if err != nil {
+		t.Fatalf("run failed: %v\n%s", err, probe)
+	}
+	if found := repoInitLeaks(probe.String()); found != nil {
+		t.Errorf("the report holds %q:\n%s", found, probe)
+	}
+	line := repoInitTestLines[f.state]
+	files := repoInitFileLines(t, probe.String(), line[0]+line[1])
+	requireRepoInitDisk(t, "disk when the context line was printed", repoInitDisk(t, f.root), probe.disk)
+	text := map[string]string{
+		"verified":   "Server: `https://conveyor.example.com/team`. Workspace: `demo`.",
+		"unresolved": "Connection context is unresolved.",
+		"retained":   "Server: `https://prior.example.com`. Workspace: `prior`.",
+	}[f.state]
+	for index, name := range []string{"AGENTS.md", "CLAUDE.md"} {
+		if index >= len(files) || !strings.HasPrefix(files[index], "repo\t") || !strings.HasSuffix(files[index], "\t"+f.path(name)) {
+			t.Fatalf("file line %d does not report %s:\n%s", index, name, probe)
+		}
+		content, err := os.ReadFile(f.path(name))
+		if err != nil || !strings.Contains(string(content), text) {
+			t.Fatalf("%s does not hold %q: %v", name, text, err)
+		}
+	}
+	skills, installs := len(supportedSkillTools)*len(embeddedSkillManifest), 1
+	if only {
+		skills, installs = 0, 0
+	}
+	if len(files) != 2+skills || f.installs != installs {
+		t.Fatalf("file lines = %d and installer calls = %d, want %d and %d:\n%s", len(files), f.installs, 2+skills, installs, probe)
+	}
+}
+
+// oldClaudeSkills installs an earlier release for one tool. Its files hold a
+// private note and have two different modes, neither of them the default.
+func (f *repoInitFixture) oldClaudeSkills(t *testing.T) {
+	t.Helper()
+	files, _, err := installEmbeddedSkillsForDestinations(f.root, skillDestinations(f.root, supportedSkillTools[:1], true), "v1.0.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for index, file := range files {
+		content, err := os.ReadFile(file.target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file.target, append(content, "private operator note\n"...), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		repoInitChmod(t, file.target, []os.FileMode{0o600, 0o640}[index%2])
+	}
+}
+
+// failSkillRename makes the numbered skill publication fail, after act has seen
+// the paths published so far.
+func (f *repoInitFixture) failSkillRename(number int, act func(published []string)) {
+	f.install = func(base string, destinations []skillDestination, version string, force bool) ([]skillInstallFile, []skillInstallReport, error) {
+		var published []string
+		return installEmbeddedSkillsWithRename(base, destinations, version, force, func(from, to string) error {
+			if len(published) == number-1 {
+				act(published)
+				return errors.New("injected skill rename failure")
+			}
+			published = append(published, to)
+			if f.skillRenamed != nil {
+				f.skillRenamed(from)
+			}
+			return os.Rename(from, to)
+		})
+	}
+	f.wantInstalls, f.messages = 1, append(f.messages, "injected skill rename failure")
+}
+
+// failGuidanceRename makes the last guidance publication fail, after act has run.
+func (f *repoInitFixture) failGuidanceRename(act func()) {
+	calls, last := 0, 2
+	if f.state == "retained" {
+		last = 1
+	}
+	f.options.rename = func(from, to string) error {
+		calls++
+		if calls == last {
+			act()
+			return errors.New("injected guidance rename failure")
+		}
+		return os.Rename(from, to)
+	}
+	f.target, f.wantInstalls, f.messages = "CLAUDE.md", 1, append(f.messages, "injected guidance rename failure")
+}
+
+// guidanceStaged notes the staged file of each guidance rename before it runs.
+func (f *repoInitFixture) guidanceStaged(staged *string) {
+	rename := f.options.rename
+	f.options.rename = func(from, to string) error {
+		*staged = from
+		return rename(from, to)
+	}
+}
+
+// Every run of repo init prints one context line. A refused run prints it before
+// its refused line and states whether anything the run wrote is still there.
+func TestRepoInitContextReport(t *testing.T) {
+	git := t.TempDir()
+	mustGit(t, git, "init", "-b", "main")
+	mustGit(t, git, "remote", "add", "origin", "git@github.com:Example/Repo.git")
+	must := func(t *testing.T, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	// blocked replaces a path with a folder that holds someone else's file.
+	blocked := func(t *testing.T, path string) {
+		t.Helper()
+		must(t, os.RemoveAll(path))
+		must(t, os.Mkdir(path, 0o755))
+		must(t, os.WriteFile(filepath.Join(path, "keep"), []byte("keep\n"), 0o644))
+		repoInitChmod(t, path, 0o755)
+	}
+	blockedDisk := func(disk map[string]string, path string) {
+		disk[path] = "drwxr-xr-x directory"
+		disk[path+"/keep"] = "-rw-r--r-- keep\n"
+	}
+	published := func(t *testing.T, path string) {
+		t.Helper()
+		if content, err := os.ReadFile(path); err != nil || !strings.Contains(string(content), "version=v2.0.0") {
+			t.Fatalf("%s was not published before the failure: %v", path, err)
+		}
+	}
+	// moveIn replaces a file the way an editor does: a new file takes its path.
+	moveIn := func(t *testing.T, path, content string) {
+		t.Helper()
+		must(t, os.WriteFile(path+".new", []byte(content), 0o644))
+		must(t, os.Rename(path+".new", path))
+	}
+	// Permission bits do not stop a privileged user, so such a run cannot make
+	// these steps fail.
+	needsPermissions := func(t *testing.T) {
+		t.Helper()
+		folder := t.TempDir()
+		repoInitChmod(t, folder, 0o555)
+		defer repoInitChmod(t, folder, 0o755)
+		if file, err := os.CreateTemp(folder, "probe"); err == nil {
+			file.Close()
+			t.Skip("this user can write to a read-only folder")
+		}
+	}
+	changeBeforeCheck := func(t *testing.T, f *repoInitFixture, second bool) {
+		calls := 0
+		f.options.check = func(item repoGuidanceFile) error {
+			calls++
+			if item.target == f.path("CLAUDE.md") && calls > 2 == second {
+				if second && f.state != "retained" {
+					published(t, f.path("AGENTS.md"))
+				}
+				must(t, os.WriteFile(item.target, []byte("Concurrent rules\n"), 0o640))
+			}
+			return checkRepoInitPrior(item)
+		}
+		f.target, f.wantInstalls, f.messages = "CLAUDE.md", 1, []string{"guidance changed during preparation"}
+		f.changed = func(disk map[string]string) { disk["CLAUDE.md"] = "-rw-r----- Concurrent rules\n" }
+	}
+	const skill = ".claude/skills/conveyor-coordinate/SKILL.md"
+
+	// Each refused run below starts from one of these checkouts and adds one
+	// obstacle. Without the obstacle, the same checkout succeeds.
+	for _, only := range []bool{false, true} {
+		for _, state := range []string{"verified", "unresolved", "retained"} {
+			for _, lone := range []bool{false, true} {
+				t.Run(fmt.Sprintf("twin/only=%v/%s/lone=%v", only, state, lone), func(t *testing.T) {
+					t.Parallel()
+					newRepoInitFixture(t, git, state, lone).requireSuccess(t, only)
+				})
+			}
+		}
+	}
+
+	for _, test := range []struct {
+		name string
+		// full marks an exit that only full mode reaches. input marks a refusal
+		// before the prior context is checked. fresh marks a case that needs two
+		// guidance writes, which a run that keeps its context never makes.
+		full, input, fresh, lone bool
+		arrange                  func(t *testing.T, f *repoInitFixture)
+	}{
+		{name: "badVersion", input: true, arrange: func(t *testing.T, f *repoInitFixture) {
+			f.version, f.messages = "v2\n", []string{"invalid release version"}
+		}},
+		{name: "unsafePair", input: true, arrange: func(t *testing.T, f *repoInitFixture) {
+			must(t, os.Remove(f.path("CLAUDE.md")))
+			must(t, os.Symlink(filepath.Join(f.outside, "rules"), f.path("CLAUDE.md")))
+			f.target, f.messages = "CLAUDE.md", []string{"unsafe guidance symlink"}
+		}},
+		{name: "conflict", input: true, arrange: func(t *testing.T, f *repoInitFixture) {
+			writeRepoFixture(t, f.root, "AGENTS.md", repoInitTestSection(t, "prior"))
+			writeRepoFixture(t, f.root, "CLAUDE.md", repoInitTestSection(t, "other"))
+			f.messages = []string{"conflicting prior Conveyor connection contexts"}
+		}},
+		{name: "malformed", input: true, arrange: func(t *testing.T, f *repoInitFixture) {
+			writeRepoFixture(t, f.root, "CLAUDE.md", strings.ReplaceAll(repoInitTestSection(t, "prior"), "Workspace: `prior`", "Workspace: prior"))
+			f.messages = []string{"malformed prior Conveyor connection context"}
+		}},
+		{name: "unsafePrior", input: true, arrange: func(t *testing.T, f *repoInitFixture) {
+			writeRepoFixture(t, f.root, "CLAUDE.md", strings.ReplaceAll(repoInitTestSection(t, "prior"), "https://prior.example.com", "http://localhost:8080"))
+			f.messages = []string{"unsafe prior Conveyor connection context"}
+		}},
+		{name: "unsafeTool", full: true, arrange: func(t *testing.T, f *repoInitFixture) {
+			must(t, os.Symlink(f.outside, f.path(".claude")))
+			f.tool, f.target, f.messages = "claude", ".claude/skills", []string{"refusing symlink"}
+		}},
+		{name: "downgrade", full: true, arrange: func(t *testing.T, f *repoInitFixture) {
+			_, _, err := installEmbeddedSkillsForDestinations(f.root, skillDestinations(f.root, supportedSkillTools[:1], true), "v3.0.0")
+			must(t, err)
+			f.tool, f.target, f.messages = "claude", ".claude/skills", []string{"refusing to downgrade"}
+		}},
+		{name: "retainedCollision", full: true, arrange: func(t *testing.T, f *repoInitFixture) {
+			writeRepoFixture(t, f.root, ".cursor/skills/conveyor-work/SKILL.md", "Operator skill\n")
+			f.tool, f.target, f.messages = "cursor", ".cursor/skills/conveyor-work/SKILL.md", []string{"not owned by Conveyor"}
+			f.verify = func() {
+				// The same file does not matter to a run that installs no skill.
+				f.requireSuccess(t, true)
+			}
+		}},
+		{name: "readOnly", arrange: func(t *testing.T, f *repoInitFixture) {
+			needsPermissions(t)
+			repoInitChmod(t, f.root, 0o555)
+			t.Cleanup(func() { repoInitChmod(t, f.root, 0o755) })
+			f.target, f.messages = "AGENTS.md", []string{"permission denied"}
+			if f.state == "retained" {
+				f.target = "CLAUDE.md"
+			}
+		}},
+		{name: "createFails", arrange: func(t *testing.T, f *repoInitFixture) {
+			f.options.createTemp = func(dir, pattern string) (*os.File, error) {
+				if staged, err := filepath.Glob(filepath.Join(dir, ".conveyor-repo-init-*")); err != nil || len(staged) == 0 && f.state != "retained" {
+					return os.CreateTemp(dir, pattern)
+				}
+				return nil, errors.New("injected create failure")
+			}
+			f.target, f.messages = "CLAUDE.md", []string{"injected create failure"}
+		}},
+		{name: "stageWrite", arrange: func(t *testing.T, f *repoInitFixture) {
+			f.options.createTemp = func(dir, pattern string) (*os.File, error) {
+				file, err := os.CreateTemp(dir, pattern)
+				must(t, err)
+				must(t, file.Close())
+				return os.Open(file.Name())
+			}
+			f.target, f.messages = "AGENTS.md", []string{"bad file descriptor"}
+			if f.state == "retained" {
+				f.target = "CLAUDE.md"
+			}
+		}},
+		{name: "tempLeft", arrange: func(t *testing.T, f *repoInitFixture) {
+			needsPermissions(t)
+			staged := ""
+			f.options.createTemp = func(dir, pattern string) (*os.File, error) {
+				file, err := os.CreateTemp(dir, pattern)
+				must(t, err)
+				must(t, file.Close())
+				staged = file.Name()
+				repoInitChmod(t, f.root, 0o555)
+				return os.Open(staged)
+			}
+			t.Cleanup(func() { repoInitChmod(t, f.root, 0o755) })
+			f.target, f.incomplete, f.messages = "AGENTS.md", true, []string{"bad file descriptor", "permission denied", "could not undo the change to " + f.root + "/.conveyor-repo-init-"}
+			mode := "-rw------- "
+			if f.state == "retained" {
+				f.target, mode = "CLAUDE.md", "-rw-r----- "
+			}
+			f.changed = func(disk map[string]string) { disk[filepath.Base(staged)] = mode }
+		}},
+		{name: "installClean", full: true, arrange: func(t *testing.T, f *repoInitFixture) {
+			f.oldClaudeSkills(t)
+			// The third publication fails, so a 0600 file and a 0640 file go back.
+			f.failSkillRename(3, func(paths []string) {
+				for _, path := range paths {
+					published(t, path)
+				}
+			})
+		}},
+		{name: "installBroken", full: true, arrange: func(t *testing.T, f *repoInitFixture) {
+			f.oldClaudeSkills(t)
+			f.failSkillRename(3, func(paths []string) {
+				published(t, paths[0])
+				if paths[0] != f.path(skill) {
+					t.Fatalf("first published skill = %s", paths[0])
+				}
+				blocked(t, paths[0])
+			})
+			f.incomplete, f.messages = true, append(f.messages, "could not undo the change to "+f.path(skill))
+			f.changed = func(disk map[string]string) { blockedDisk(disk, skill) }
+		}},
+		{name: "dirLeft", full: true, arrange: func(t *testing.T, f *repoInitFixture) {
+			f.failSkillRename(1, func([]string) { writeRepoFixture(t, f.root, ".cursor/skills/note", "keep\n") })
+			f.incomplete, f.messages = true, append(f.messages, "could not undo the change to "+f.path(".cursor")+":", "could not undo the change to "+f.path(".cursor/skills")+":")
+			f.changed = func(disk map[string]string) {
+				disk[".cursor"], disk[".cursor/skills"] = "drwxr-xr-x directory", "drwxr-xr-x directory"
+				disk[".cursor/skills/note"] = "-rw-r--r-- keep\n"
+			}
+		}},
+		{name: "dirLeftLate", full: true, arrange: func(t *testing.T, f *repoInitFixture) {
+			f.failGuidanceRename(func() { writeRepoFixture(t, f.root, ".cursor/skills/note", "keep\n") })
+			f.incomplete, f.messages = true, append(f.messages, "could not undo the change to "+f.path(".cursor")+":", "could not undo the change to "+f.path(".cursor/skills")+":")
+			f.changed = func(disk map[string]string) {
+				disk[".cursor"], disk[".cursor/skills"] = "drwxr-xr-x directory", "drwxr-xr-x directory"
+				disk[".cursor/skills/note"] = "-rw-r--r-- keep\n"
+			}
+		}},
+		{name: "firstCheck", arrange: func(t *testing.T, f *repoInitFixture) { changeBeforeCheck(t, f, false) }},
+		{name: "secondCheck", arrange: func(t *testing.T, f *repoInitFixture) { changeBeforeCheck(t, f, true) }},
+		{name: "linkFail", lone: true, arrange: func(t *testing.T, f *repoInitFixture) {
+			checks := 0
+			f.options.check = func(item repoGuidanceFile) error {
+				checks++
+				return checkRepoInitPrior(item)
+			}
+			f.options.symlink = func(string, string) error {
+				if checks != 3 {
+					t.Errorf("the link step ran after %d checks, want 3", checks)
+				}
+				return errors.New("injected link failure")
+			}
+			f.target, f.wantInstalls, f.messages = "AGENTS.md", 1, []string{"injected link failure"}
+		}},
+		{name: "renameClean", arrange: func(t *testing.T, f *repoInitFixture) {
+			f.failGuidanceRename(func() {
+				if f.state != "retained" {
+					published(t, f.path("AGENTS.md"))
+				}
+			})
+		}},
+		{name: "linkUndo", lone: true, fresh: true, arrange: func(t *testing.T, f *repoInitFixture) {
+			f.options.rename = func(string, string) error {
+				if link, err := os.Readlink(f.path("AGENTS.md")); err != nil || link != "CLAUDE.md" {
+					t.Errorf("AGENTS.md link before the failure = %q, %v", link, err)
+				}
+				return errors.New("injected guidance rename failure")
+			}
+			f.target, f.wantInstalls, f.messages = "CLAUDE.md", 1, []string{"injected guidance rename failure"}
+		}},
+		{name: "renameBroken", fresh: true, arrange: func(t *testing.T, f *repoInitFixture) {
+			f.oldClaudeSkills(t)
+			f.failGuidanceRename(func() {
+				published(t, f.path("AGENTS.md"))
+				blocked(t, f.path("AGENTS.md"))
+				if !f.options.guidanceOnly {
+					published(t, f.path(skill))
+					blocked(t, f.path(skill))
+				}
+			})
+			f.incomplete, f.messages = true, append(f.messages, "could not undo the change to "+f.path("AGENTS.md"))
+			f.changed = func(disk map[string]string) {
+				blockedDisk(disk, "AGENTS.md")
+				if !f.options.guidanceOnly {
+					blockedDisk(disk, skill)
+					f.messages = append(f.messages, "could not undo the change to "+f.path(skill))
+				}
+			}
+		}},
+		{name: "replacedGuidance", fresh: true, arrange: func(t *testing.T, f *repoInitFixture) {
+			f.failGuidanceRename(func() {
+				published(t, f.path("AGENTS.md"))
+				must(t, os.Remove(f.path("AGENTS.md")))
+				must(t, os.Symlink(filepath.Join(f.outside, "rules"), f.path("AGENTS.md")))
+			})
+			f.incomplete, f.messages = true, append(f.messages, "could not undo the change to "+f.path("AGENTS.md"))
+			f.changed = func(disk map[string]string) { disk["AGENTS.md"] = "link:" + filepath.Join(f.outside, "rules") }
+		}},
+		{name: "replacedSkill", full: true, arrange: func(t *testing.T, f *repoInitFixture) {
+			f.oldClaudeSkills(t)
+			f.failSkillRename(3, func(paths []string) {
+				published(t, f.path(skill))
+				must(t, os.Remove(f.path(skill)))
+				must(t, os.Symlink(filepath.Join(f.outside, "rules"), f.path(skill)))
+			})
+			f.incomplete, f.messages = true, append(f.messages, "could not undo the change to "+f.path(skill))
+			f.changed = func(disk map[string]string) { disk[skill] = "link:" + filepath.Join(f.outside, "rules") }
+		}},
+		{name: "replacedFolder", full: true, arrange: func(t *testing.T, f *repoInitFixture) {
+			f.oldClaudeSkills(t)
+			folder := filepath.Dir(skill)
+			f.failSkillRename(3, func(paths []string) {
+				published(t, f.path(skill))
+				must(t, os.RemoveAll(f.path(folder)))
+				must(t, os.Symlink(f.outside, f.path(folder)))
+			})
+			f.incomplete, f.messages = true, append(f.messages, "could not undo the change to "+f.path(skill), f.path(folder)+" is no longer a folder")
+			f.changed = func(disk map[string]string) {
+				for path := range disk {
+					if strings.HasPrefix(path, folder+"/") {
+						delete(disk, path)
+					}
+				}
+				disk[folder] = "link:" + f.outside
+			}
+		}},
+		{name: "replacedFile", fresh: true, arrange: func(t *testing.T, f *repoInitFixture) {
+			f.failGuidanceRename(func() {
+				published(t, f.path("AGENTS.md"))
+				moveIn(t, f.path("AGENTS.md"), "Editor rules\n")
+			})
+			f.incomplete, f.messages = true, append(f.messages, "could not undo the change to "+f.path("AGENTS.md")+": another program replaced or changed it")
+			f.changed = func(disk map[string]string) { disk["AGENTS.md"] = "-rw-r--r-- Editor rules\n" }
+		}},
+		{name: "copiedFile", fresh: true, arrange: func(t *testing.T, f *repoInitFixture) {
+			// The bytes are the same, but the file is another program's.
+			copied := ""
+			f.failGuidanceRename(func() {
+				published(t, f.path("AGENTS.md"))
+				content, err := os.ReadFile(f.path("AGENTS.md"))
+				must(t, err)
+				copied = string(content)
+				moveIn(t, f.path("AGENTS.md"), copied)
+			})
+			f.incomplete, f.messages = true, append(f.messages, "could not undo the change to "+f.path("AGENTS.md"))
+			f.changed = func(disk map[string]string) { disk["AGENTS.md"] = "-rw-r--r-- " + copied }
+		}},
+		{name: "editedFile", fresh: true, arrange: func(t *testing.T, f *repoInitFixture) {
+			// The file is the same, but another program wrote new text into it.
+			f.failGuidanceRename(func() {
+				published(t, f.path("AGENTS.md"))
+				must(t, os.WriteFile(f.path("AGENTS.md"), []byte("Editor rules\n"), 0o600))
+			})
+			f.incomplete, f.messages = true, append(f.messages, "could not undo the change to "+f.path("AGENTS.md"))
+			f.changed = func(disk map[string]string) { disk["AGENTS.md"] = "-rw------- Editor rules\n" }
+		}},
+		{name: "replacedSkillFile", full: true, arrange: func(t *testing.T, f *repoInitFixture) {
+			f.oldClaudeSkills(t)
+			const second = ".claude/skills/conveyor-coordinate/conveyor-coordinate.md"
+			f.failSkillRename(4, func(paths []string) {
+				published(t, f.path(skill))
+				moveIn(t, f.path(skill), "Editor skill\n")
+				if paths[1] != f.path(second) {
+					t.Fatalf("second published skill = %s", paths[1])
+				}
+				published(t, f.path(second))
+				must(t, os.WriteFile(f.path(second), []byte("Editor playbook\n"), 0o644))
+			})
+			f.incomplete, f.messages = true, append(f.messages, "could not undo the change to "+f.path(skill)+":", "could not undo the change to "+f.path(second)+":")
+			f.changed = func(disk map[string]string) {
+				disk[skill], disk[second] = "-rw-r--r-- Editor skill\n", "-rw-r--r-- Editor playbook\n"
+			}
+		}},
+		{name: "replacedSkillFileLate", full: true, fresh: true, arrange: func(t *testing.T, f *repoInitFixture) {
+			// One skill existed before the run and one is new, so the undo would
+			// overwrite the first and remove the second.
+			f.oldClaudeSkills(t)
+			folder := ".cursor/skills/conveyor-coordinate"
+			f.failGuidanceRename(func() {
+				for _, path := range []string{skill, folder + "/SKILL.md"} {
+					published(t, f.path(path))
+					moveIn(t, f.path(path), "Editor skill\n")
+				}
+			})
+			f.incomplete, f.messages = true, append(f.messages, "could not undo the change to "+f.path(skill)+":", "could not undo the change to "+f.path(folder)+"/SKILL.md:")
+			f.changed = func(disk map[string]string) {
+				disk[skill], disk[folder+"/SKILL.md"] = "-rw-r--r-- Editor skill\n", "-rw-r--r-- Editor skill\n"
+				for ; folder != "."; folder = filepath.Dir(folder) {
+					disk[folder] = "drwxr-xr-x directory"
+				}
+			}
+		}},
+		{name: "replacedEmptyFolder", full: true, arrange: func(t *testing.T, f *repoInitFixture) {
+			folder := ".cursor/skills/conveyor-coordinate"
+			f.failSkillRename(1, func([]string) {
+				// The new folder exists before the old one goes, so it is a different one.
+				must(t, os.Mkdir(f.path("other"), 0o755))
+				must(t, os.RemoveAll(f.path(folder)))
+				must(t, os.Rename(f.path("other"), f.path(folder)))
+			})
+			f.incomplete, f.messages = true, append(f.messages, "could not undo the change to "+f.path(folder)+": another program replaced or changed it")
+			f.changed = func(disk map[string]string) {
+				for ; folder != "."; folder = filepath.Dir(folder) {
+					disk[folder] = "drwxr-xr-x directory"
+				}
+			}
+		}},
+		{name: "reusedStagedName", fresh: true, arrange: func(t *testing.T, f *repoInitFixture) {
+			// Once a staged file is published, its old name is free for others.
+			staged := ""
+			f.failGuidanceRename(func() {
+				published(t, f.path("AGENTS.md"))
+				must(t, os.WriteFile(staged, []byte("Other program\n"), 0o644))
+			})
+			rename := f.options.rename
+			f.options.rename = func(from, to string) error {
+				if to == f.path("AGENTS.md") {
+					staged = from
+				}
+				return rename(from, to)
+			}
+			f.changed = func(disk map[string]string) { disk[filepath.Base(staged)] = "-rw-r--r-- Other program\n" }
+		}},
+		{name: "reusedStagedSkillName", full: true, arrange: func(t *testing.T, f *repoInitFixture) {
+			f.oldClaudeSkills(t)
+			staged := ""
+			f.failSkillRename(2, func([]string) {
+				published(t, f.path(skill))
+				must(t, os.WriteFile(staged, []byte("Other program\n"), 0o644))
+			})
+			f.skillRenamed = func(from string) { staged = from }
+			f.changed = func(disk map[string]string) {
+				disk[filepath.Dir(skill)+"/"+filepath.Base(staged)] = "-rw-r--r-- Other program\n"
+			}
+		}},
+		{name: "editedStaged", arrange: func(t *testing.T, f *repoInitFixture) {
+			// The file that never got published is complete, and another program
+			// wrote new text into it.
+			staged := ""
+			f.failGuidanceRename(func() {
+				if content, err := os.ReadFile(staged); err != nil || !strings.Contains(string(content), repoInitClose) {
+					t.Fatalf("the staged file is not complete: %v", err)
+				}
+				must(t, os.WriteFile(staged, []byte("Other program\n"), 0o640))
+			})
+			f.guidanceStaged(&staged)
+			f.incomplete = true
+			f.changed = func(disk map[string]string) {
+				disk[filepath.Base(staged)] = "-rw-r----- Other program\n"
+				f.messages = append(f.messages, "could not undo the change to "+staged+":")
+			}
+		}},
+		{name: "copiedStaged", arrange: func(t *testing.T, f *repoInitFixture) {
+			staged, copied := "", ""
+			f.failGuidanceRename(func() {
+				content, err := os.ReadFile(staged)
+				must(t, err)
+				if copied = string(content); !strings.Contains(copied, repoInitClose) {
+					t.Fatal("the staged file is not complete")
+				}
+				moveIn(t, staged, copied)
+			})
+			f.guidanceStaged(&staged)
+			f.incomplete = true
+			f.changed = func(disk map[string]string) {
+				disk[filepath.Base(staged)] = "-rw-r--r-- " + copied
+				f.messages = append(f.messages, "could not undo the change to "+staged+":")
+			}
+		}},
+		{name: "editedStagedSkill", full: true, arrange: func(t *testing.T, f *repoInitFixture) {
+			f.oldClaudeSkills(t)
+			staged := ""
+			f.failSkillRename(1, func([]string) {
+				found, err := filepath.Glob(f.path(".claude/skills/conveyor-work/.conveyor-skills-*"))
+				must(t, err)
+				if len(found) == 0 {
+					t.Fatal("no staged skill")
+				}
+				staged = found[0]
+				published(t, staged)
+				must(t, os.WriteFile(staged, []byte("Other program\n"), 0o644))
+			})
+			f.incomplete = true
+			f.changed = func(disk map[string]string) {
+				disk[".claude/skills/conveyor-work/"+filepath.Base(staged)] = "-rw-r--r-- Other program\n"
+				f.messages = append(f.messages, "could not undo the change to "+staged+":")
+			}
+		}},
+		{name: "copiedLink", lone: true, fresh: true, arrange: func(t *testing.T, f *repoInitFixture) {
+			// The new link reads the same, but it is another program's.
+			f.options.rename = func(string, string) error {
+				must(t, os.Symlink("CLAUDE.md", f.path("other")))
+				must(t, os.Rename(f.path("other"), f.path("AGENTS.md")))
+				return errors.New("injected guidance rename failure")
+			}
+			f.target, f.wantInstalls, f.incomplete = "CLAUDE.md", 1, true
+			f.messages = []string{"injected guidance rename failure", "could not undo the change to " + f.path("AGENTS.md") + ":"}
+			f.changed = func(disk map[string]string) { disk["AGENTS.md"] = "link:CLAUDE.md" }
+		}},
+		{name: "privateFiles", fresh: true, arrange: func(t *testing.T, f *repoInitFixture) {
+			f.oldClaudeSkills(t)
+			// A program that opened the published file keeps reading that file. It
+			// must never see the old text, which only the owner could read.
+			var open *os.File
+			f.failGuidanceRename(func() {
+				path := f.path("AGENTS.md")
+				if !f.options.guidanceOnly {
+					path = f.path(skill)
+					info, err := os.Stat(path)
+					must(t, err)
+					if info.Mode() != 0o644 {
+						t.Errorf("published skill mode = %v, want -rw-r--r--", info.Mode())
+					}
+				}
+				published(t, path)
+				var err error
+				open, err = os.Open(path)
+				must(t, err)
+				t.Cleanup(func() { open.Close() })
+			})
+			f.verify = func() {
+				content, err := io.ReadAll(open)
+				if err != nil || !strings.Contains(string(content), "version=v2.0.0") || strings.Contains(string(content), "private operator note") {
+					t.Errorf("the file opened before the undo changed: %v", err)
+				}
+				for _, path := range []string{"AGENTS.md", skill} {
+					info, err := os.Lstat(f.path(path))
+					must(t, err)
+					if info.Mode() != 0o600 {
+						t.Errorf("%s mode = %v, want -rw-------", path, info.Mode())
+					}
+				}
+			}
+		}},
+	} {
+		for _, only := range []bool{false, true} {
+			if only && test.full {
+				continue
+			}
+			for _, state := range []string{"verified", "unresolved", "retained"} {
+				if test.fresh && state == "retained" {
+					continue
+				}
+				t.Run(fmt.Sprintf("%s/only=%v/%s", test.name, only, state), func(t *testing.T) {
+					t.Parallel()
+					f := newRepoInitFixture(t, git, state, test.lone)
+					must(t, os.WriteFile(filepath.Join(f.outside, "rules"), []byte("Outside rules\n"), 0o644))
+					must(t, os.WriteFile(filepath.Join(f.outside, "SKILL.md"), []byte("Outside skill\n"), 0o604))
+					f.options.guidanceOnly = only
+					test.arrange(t, f)
+					want, outside := repoInitDisk(t, f.root), repoInitDisk(t, f.outside)
+					probe, err := f.run(t, only)
+					if err == nil {
+						t.Fatalf("run succeeded:\n%s", probe)
+					}
+					if f.changed != nil {
+						f.changed(want)
+					}
+					after := repoInitDisk(t, f.root)
+					requireRepoInitDisk(t, "disk after the run", want, after)
+					requireRepoInitDisk(t, "disk when the context line was printed", after, probe.disk)
+					requireRepoInitDisk(t, "files outside the checkout", outside, repoInitDisk(t, f.outside))
+					reported := state
+					if test.input && state == "retained" {
+						reported = "unresolved"
+					}
+					ending := ", nothing written"
+					if f.incomplete {
+						ending = ", rollback incomplete"
+					}
+					line := repoInitTestLines[reported]
+					report := line[0] + ending + line[1] + "\n" + f.tool + "\trefused\t" + f.path(f.target) + "\n"
+					if probe.String() != report {
+						t.Errorf("report = %q, want %q", probe, report)
+					}
+					for _, message := range f.messages {
+						if !strings.Contains(err.Error(), message) {
+							t.Errorf("error does not hold %q: %v", message, err)
+						}
+					}
+					if found := repoInitLeaks(probe.String() + err.Error()); found != nil {
+						t.Errorf("the output holds %q", found)
+					}
+					installs := f.wantInstalls
+					if only {
+						installs = 0
+					}
+					if f.installs != installs {
+						t.Errorf("installer calls = %d, want %d", f.installs, installs)
+					}
+					if f.verify != nil {
+						f.verify()
+					}
+				})
+			}
+		}
+	}
+
+	for _, only := range []bool{false, true} {
+		t.Run(fmt.Sprintf("verified/only=%v", only), func(t *testing.T) {
+			t.Parallel()
+			newRepoInitFixture(t, git, "verified", false).requireSuccess(t, only)
+		})
+		t.Run(fmt.Sprintf("retained/only=%v", only), func(t *testing.T) {
+			t.Parallel()
+			f := newRepoInitFixture(t, git, "retained", false)
+			before := repoInitDisk(t, f.root)["AGENTS.md"]
+			f.requireSuccess(t, only)
+			if after := repoInitDisk(t, f.root)["AGENTS.md"]; after != before {
+				t.Errorf("a retained run changed AGENTS.md: %q", after)
+			}
+			// A later verified run replaces the kept context.
+			f.connection, f.state, f.installs = newRepoInitFixture(t, git, "verified", false).connection, "verified", 0
+			f.requireSuccess(t, only)
+			if after := repoInitDisk(t, f.root)["AGENTS.md"]; strings.Contains(after, "prior.example.com") {
+				t.Errorf("a verified run kept the earlier context: %q", after)
+			}
+		})
+		t.Run(fmt.Sprintf("unresolved/only=%v", only), func(t *testing.T) {
+			t.Parallel()
+			if found := repoInitLeaks("x " + repoInitTestToken + " " + repoInitTestRaw + " /credentials.json auth token userinfo-name"); len(found) != 5 {
+				t.Fatalf("the leak check finds only %q", found)
+			}
+			private := repoInitTestRaw + " " + repoInitTestToken + " /home/me/credentials.json conveyor auth token"
+			for name, spoil := range map[string]func(c *client, repo *config.Repo) error{
+				"lookup error":       func(*client, *config.Repo) error { return errors.New(private) },
+				"config error":       func(c *client, _ *config.Repo) error { c.configErr = errors.New(private); return nil },
+				"token in server":    func(c *client, _ *config.Repo) error { c.base += "/" + repoInitTestToken; return nil },
+				"token in workspace": func(c *client, _ *config.Repo) error { c.workspace = repoInitTestToken; return nil },
+				"token in name":      func(_ *client, repo *config.Repo) error { repo.Name = repoInitTestToken; return nil },
+				"token in base":      func(_ *client, repo *config.Repo) error { repo.Base = repoInitTestToken; return nil },
+				"user in server": func(c *client, _ *config.Repo) error {
+					c.base = "https://userinfo-name:" + repoInitTestToken + "@conveyor.example.com"
+					return nil
+				},
+			} {
+				f := newRepoInitFixture(t, git, "unresolved", false)
+				c := &client{base: repoInitTestServer, workspace: "demo", token: repoInitTestToken, resolved: resolvedClientConfig{Server: resolvedValue{Source: "flag"}}}
+				repo := config.Repo{Name: "example", Base: "trunk", URL: "https://github.com/example/repo"}
+				lookupErr := spoil(c, &repo)
+				f.connection = repoInitConnection(t.Context(), f.root, c, func() (config.VersionedDocument, error) {
+					return config.VersionedDocument{Document: config.WorkspaceDocument{Workspace: c.workspace, Repos: []config.Repo{repo}}}, lookupErr
+				})
+				if t.Run(strings.ReplaceAll(name, " ", "_"), func(t *testing.T) {
+					f.requireSuccess(t, only)
+					for _, file := range []string{"AGENTS.md", "CLAUDE.md"} {
+						content, err := os.ReadFile(f.path(file))
+						if found := repoInitLeaks(string(content)); err != nil || found != nil {
+							t.Errorf("%s holds %q, %v", file, found, err)
+						}
+					}
+				}); t.Failed() {
+					return
+				}
+			}
+		})
+	}
+
+	// Another program acts between the two steps of a restore. The restore moves
+	// or removes only its own complete file, and names every path that changed.
+	const oldSkill, newSkill, otherText = "Old skill\n", "New skill\n", "Other program\n"
+	for _, test := range []struct {
+		name string
+		act  func(t *testing.T, root, outside string, restored *stagedRestore)
+		// want is the disk after the restore. STAGED stands for the name of the
+		// restored file, and {} stands for the root in a message.
+		want     map[string]string
+		messages []string
+		// cleanup runs only the cleanup, as after a rename that failed.
+		cleanup bool
+	}{
+		{name: "restoreClean", want: map[string]string{"skill/SKILL.md": "-rw------- " + oldSkill}},
+		{name: "restoreSource", act: func(t *testing.T, root, _ string, restored *stagedRestore) {
+			moveIn(t, restored.path(), otherText)
+		}, want: map[string]string{"skill/SKILL.md": "-rw-r--r-- " + newSkill, "skill/STAGED": "-rw-r--r-- " + otherText},
+			messages: []string{"{}/skill/STAGED: another program replaced or changed it"}},
+		{name: "restoreSourceLink", act: func(t *testing.T, root, outside string, restored *stagedRestore) {
+			must(t, os.Symlink(filepath.Join(outside, "rules"), filepath.Join(root, "link")))
+			must(t, os.Rename(filepath.Join(root, "link"), restored.path()))
+		}, want: map[string]string{"skill/SKILL.md": "-rw-r--r-- " + newSkill, "skill/STAGED": "link:{outside}/rules"},
+			messages: []string{"{}/skill/STAGED: another program replaced or changed it"}},
+		{name: "restoreSourceCopy", act: func(t *testing.T, root, _ string, restored *stagedRestore) {
+			moveIn(t, restored.path(), oldSkill)
+		}, want: map[string]string{"skill/SKILL.md": "-rw-r--r-- " + newSkill, "skill/STAGED": "-rw-r--r-- " + oldSkill},
+			messages: []string{"{}/skill/STAGED: another program replaced or changed it"}},
+		{name: "restoreSourceEdit", act: func(t *testing.T, root, _ string, restored *stagedRestore) {
+			must(t, os.WriteFile(restored.path(), []byte(otherText), 0o600))
+		}, want: map[string]string{"skill/SKILL.md": "-rw-r--r-- " + newSkill, "skill/STAGED": "-rw------- " + otherText},
+			messages: []string{"{}/skill/STAGED: another program replaced or changed it"}},
+		{name: "restoreSourceGone", act: func(t *testing.T, root, _ string, restored *stagedRestore) {
+			must(t, os.Remove(restored.path()))
+		}, want: map[string]string{"skill/SKILL.md": "-rw-r--r-- " + newSkill},
+			messages: []string{"another program removed {}/skill/STAGED"}},
+		{name: "restoreTarget", act: func(t *testing.T, root, _ string, restored *stagedRestore) {
+			moveIn(t, restored.write.target, otherText)
+		}, want: map[string]string{"skill/SKILL.md": "-rw-r--r-- " + otherText},
+			messages: []string{"another program replaced or changed it"}},
+		{name: "restoreName", act: func(t *testing.T, root, _ string, restored *stagedRestore) {
+			moveIn(t, restored.write.target, "Editor skill\n")
+			moveIn(t, restored.path(), otherText)
+		}, want: map[string]string{"skill/SKILL.md": "-rw-r--r-- Editor skill\n", "skill/STAGED": "-rw-r--r-- " + otherText},
+			messages: []string{"could not undo the change to {}/skill/SKILL.md: another program replaced or changed it", "{}/skill/STAGED: another program replaced or changed it"}},
+		{name: "restoreNameEdit", act: func(t *testing.T, root, _ string, restored *stagedRestore) {
+			moveIn(t, restored.write.target, "Editor skill\n")
+			must(t, os.WriteFile(restored.path(), []byte(otherText), 0o600))
+		}, want: map[string]string{"skill/SKILL.md": "-rw-r--r-- Editor skill\n", "skill/STAGED": "-rw------- " + otherText},
+			messages: []string{"could not undo the change to {}/skill/SKILL.md: another program replaced or changed it", "{}/skill/STAGED: another program replaced or changed it"}},
+		{name: "restoreFolder", act: func(t *testing.T, root, outside string, restored *stagedRestore) {
+			must(t, os.WriteFile(filepath.Join(outside, restored.name), []byte("Outside file\n"), 0o644))
+			must(t, os.Rename(filepath.Join(root, "skill"), filepath.Join(root, "moved")))
+			must(t, os.Symlink(outside, filepath.Join(root, "skill")))
+		}, want: map[string]string{"skill": "link:{outside}", "moved": "drwxr-xr-x directory", "moved/SKILL.md": "-rw-r--r-- " + newSkill},
+			messages: []string{"{}/skill is no longer a folder"}},
+		{name: "restoreOtherFolder", act: func(t *testing.T, root, _ string, restored *stagedRestore) {
+			must(t, os.Rename(filepath.Join(root, "skill"), filepath.Join(root, "moved")))
+			writeRepoFixture(t, root, "skill/"+restored.name, otherText)
+		}, want: map[string]string{"skill/STAGED": "-rw-r--r-- " + otherText, "moved": "drwxr-xr-x directory", "moved/SKILL.md": "-rw-r--r-- " + newSkill},
+			messages: []string{"{}/skill: another program replaced or changed it"}},
+		{name: "cleanupClean", cleanup: true, want: map[string]string{"skill/SKILL.md": "-rw-r--r-- " + newSkill}},
+		{name: "cleanupCopy", cleanup: true, act: func(t *testing.T, root, _ string, restored *stagedRestore) {
+			moveIn(t, restored.path(), oldSkill)
+		}, want: map[string]string{"skill/SKILL.md": "-rw-r--r-- " + newSkill, "skill/STAGED": "-rw-r--r-- " + oldSkill},
+			messages: []string{"{}/skill/STAGED: another program replaced or changed it"}},
+		{name: "cleanupEdit", cleanup: true, act: func(t *testing.T, root, _ string, restored *stagedRestore) {
+			must(t, os.WriteFile(restored.path(), []byte(otherText), 0o600))
+		}, want: map[string]string{"skill/SKILL.md": "-rw-r--r-- " + newSkill, "skill/STAGED": "-rw------- " + otherText},
+			messages: []string{"{}/skill/STAGED: another program replaced or changed it"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			root, outside := t.TempDir(), t.TempDir()
+			writeRepoFixture(t, root, "skill/SKILL.md", newSkill)
+			writeRepoFixture(t, outside, "rules", "Outside rules\n")
+			write := installWrite{base: root, target: filepath.Join(root, "skill", "SKILL.md"), content: []byte(newSkill), prior: []byte(oldSkill), mode: 0o600, existed: true}.identified()
+			restored, err := write.stageRestore()
+			must(t, err)
+			defer restored.folder.Close()
+			if disk := repoInitDisk(t, root); disk["skill/"+restored.name] != "-rw------- "+oldSkill {
+				t.Fatalf("disk before the change = %q", disk)
+			}
+			if test.act != nil {
+				test.act(t, root, outside, restored)
+			}
+			before := repoInitDisk(t, outside)
+			if test.cleanup {
+				err = restored.discard()
+			} else {
+				err = restored.finish()
+			}
+			fill := strings.NewReplacer("STAGED", restored.name, "{outside}", outside, "{}", root)
+			if len(test.messages) == 0 {
+				must(t, err)
+			} else if err == nil {
+				t.Error("the restore reports no error")
+			} else {
+				text := (&undoFailure{path: write.target, err: err}).Error()
+				for _, message := range test.messages {
+					if !strings.Contains(text, fill.Replace(message)) {
+						t.Errorf("error does not hold %q: %v", fill.Replace(message), text)
+					}
+				}
+			}
+			want := map[string]string{"skill": "drwxr-xr-x directory"}
+			for path, content := range test.want {
+				want[fill.Replace(path)] = fill.Replace(content)
+			}
+			requireRepoInitDisk(t, "disk after the restore", want, repoInitDisk(t, root))
+			requireRepoInitDisk(t, "files outside the checkout", before, repoInitDisk(t, outside))
+		})
+	}
+	t.Run("restoreUnfinished", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		writeRepoFixture(t, root, "SKILL.md", newSkill)
+		restored, err := installWrite{base: root, target: filepath.Join(root, "SKILL.md"), prior: []byte(oldSkill), mode: 0o600, existed: true}.stageRestore()
+		must(t, err)
+		defer restored.folder.Close()
+		// A write that stopped early leaves only a part of the old bytes.
+		must(t, os.Truncate(restored.path(), 3))
+		restored.complete = false
+		must(t, restored.discard())
+		requireRepoInitDisk(t, "disk after the cleanup", map[string]string{"SKILL.md": "-rw-r--r-- " + newSkill}, repoInitDisk(t, root))
+	})
+
+	command := func(t *testing.T, only bool) (string, error) {
+		t.Helper()
+		command := repoCmd()
+		command.SetArgs([]string{"init"})
+		if only {
+			command.SetArgs([]string{"init", "--guidance-only"})
+		}
+		command.SilenceErrors, command.SilenceUsage = true, true
+		var out bytes.Buffer
+		command.SetOut(&out)
+		command.SetErr(&out)
+		err := command.Execute()
+		if found := repoInitLeaks(out.String()); found != nil {
+			t.Errorf("the output holds %q", found)
+		}
+		return out.String(), err
+	}
+	isolate := func(t *testing.T) {
+		t.Helper()
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	}
+	const noCheckout = "repo\tcontext unresolved, nothing written\tno repository checkout\n"
+	for _, only := range []bool{false, true} {
+		t.Run(fmt.Sprintf("outside/only=%v", only), func(t *testing.T) {
+			isolate(t)
+			root := t.TempDir()
+			t.Chdir(root)
+			out, err := command(t, only)
+			if err == nil || !strings.Contains(err.Error(), "requires a repository checkout") || out != noCheckout {
+				t.Fatalf("output = %q, error = %v", out, err)
+			}
+			if left := repoInitDisk(t, root); len(left) != 0 {
+				t.Fatalf("the run wrote %v", left)
+			}
+			mustGit(t, root, "init", "-b", "main")
+			out, err = command(t, only)
+			must(t, err)
+			repoInitFileLines(t, out, "repo\tcontext unresolved\tno verified server and workspace")
+		})
+		t.Run(fmt.Sprintf("missingRoot/only=%v", only), func(t *testing.T) {
+			isolate(t)
+			tools, root := t.TempDir(), filepath.Join(t.TempDir(), "gone")
+			must(t, os.WriteFile(filepath.Join(tools, "git"), []byte("#!/bin/sh\necho '"+root+"'\n"), 0o755))
+			t.Setenv("PATH", tools)
+			out, err := command(t, only)
+			if !errors.Is(err, fs.ErrNotExist) || out != noCheckout {
+				t.Fatalf("output = %q, error = %v", out, err)
+			}
+			must(t, os.Mkdir(root, 0o755))
+			out, err = command(t, only)
+			must(t, err)
+			repoInitFileLines(t, out, "repo\tcontext unresolved\tno verified server and workspace")
+			assertFile(t, filepath.Join(root, "AGENTS.md"))
+		})
 	}
 }

@@ -45,6 +45,23 @@ type GitHubSource struct {
 	// against recorded and in-flight Conveyor merges. Nil keeps today's
 	// classification (component-monitor-drift; req-260811-228be6).
 	MergeCommitState func(context.Context, string, string, time.Time) (MergeState, string, error)
+	// RecordedMerge looks up Conveyor's own record of one base branch commit
+	// before any pull request lookup. Conveyor already knows which task a
+	// recorded merge commit landed, so asking GitHub again only spends the
+	// hourly request limit. Nil looks up every commit on GitHub.
+	RecordedMerge func(ctx context.Context, commitSHA string, committedAt time.Time) (RecordedMerge, error)
+}
+
+// RecordedMerge is what Conveyor's own records say about one commit.
+type RecordedMerge struct {
+	// State is MergeRecorded only for the exact merge commit of a merged task
+	// of this repository. A matching head, a branch name, or a merge that is
+	// still in flight proves nothing, so it changes no lookup.
+	State MergeState
+	// LookUpSides keeps the pull request lookup of the commits that the merge
+	// brought in, because one of them can carry the merge of another task
+	// whose own report was lost.
+	LookUpSides bool
 }
 
 type githubCommitParent struct {
@@ -344,12 +361,19 @@ func (s GitHubSource) Observations(ctx context.Context, from ReadFrom) (Read, er
 	if ancestryErr != nil {
 		return Read{}, ancestryErr
 	}
+	proved, covered, recordErr := s.recordedMerges(ctx, commits, firstParent)
+	if recordErr != nil {
+		return Read{}, recordErr
+	}
 	for _, commit := range commits {
-		pulls, pullErr := s.pulls(ctx, commit.SHA)
-		if pullErr != nil {
-			return Read{}, pullErr
+		_, lineaged := proved[commit.SHA]
+		var pulls []githubPull
+		if _, known := covered[commit.SHA]; !lineaged && !known {
+			var pullErr error
+			if pulls, pullErr = s.pulls(ctx, commit.SHA); pullErr != nil {
+				return Read{}, pullErr
+			}
 		}
-		lineaged := false
 		for _, pull := range pulls {
 			if pull.MergedAt == nil {
 				continue
@@ -605,6 +629,67 @@ func (s GitHubSource) Observations(ctx context.Context, from ReadFrom) (Read, er
 		})
 	}
 	return Read{Observations: observations, NextTip: listing.nextTip(firstParent, deferred)}, nil
+}
+
+// recordedMerges returns the listed commits that need no pull request lookup:
+// the merge commits that Conveyor recorded, and the commits that only those
+// merges brought in. It reads Conveyor's records alone, and a failed read fails
+// the pass, because treating it as "not recorded" would hide the failure.
+func (s GitHubSource) recordedMerges(ctx context.Context, commits []githubCommit, firstParent map[string]struct{}) (proved, covered map[string]struct{}, err error) {
+	if s.RecordedMerge == nil {
+		return nil, nil, nil
+	}
+	listed := make(map[string]githubCommit, len(commits))
+	for _, commit := range commits {
+		listed[commit.SHA] = commit
+	}
+	proved, covered = make(map[string]struct{}), make(map[string]struct{})
+	// kept holds the commits that some other merge brought in. A commit that
+	// two merges reach keeps its lookup when one of them needs it.
+	kept := make(map[string]struct{})
+	for _, commit := range commits {
+		if _, onFirstParent := firstParent[commit.SHA]; !onFirstParent {
+			continue
+		}
+		record, recordErr := s.RecordedMerge(ctx, commit.SHA, commit.Commit.Committer.Date)
+		if recordErr != nil {
+			return nil, nil, fmt.Errorf("read the recorded merge of commit %s: %w", commit.SHA, recordErr)
+		}
+		sides := kept
+		if record.State == MergeRecorded {
+			proved[commit.SHA] = struct{}{}
+			if !record.LookUpSides {
+				sides = covered
+			}
+		}
+		markSideCommits(commit, listed, firstParent, sides)
+	}
+	for sha := range kept {
+		delete(covered, sha)
+	}
+	return proved, covered, nil
+}
+
+// markSideCommits adds the listed commits that merge brought in to sides. The
+// walk stops at the base branch's own history, which no merge brought in, and at
+// a commit that GitHub did not list, because nothing is known behind it.
+func markSideCommits(merge githubCommit, listed map[string]githubCommit, firstParent, sides map[string]struct{}) {
+	if len(merge.Parents) < 2 {
+		return
+	}
+	open := slices.Clone(merge.Parents[1:])
+	for len(open) > 0 {
+		sha := open[len(open)-1].SHA
+		open = open[:len(open)-1]
+		commit, isListed := listed[sha]
+		_, onFirstParent := firstParent[sha]
+		_, visited := sides[sha]
+		if !isListed || onFirstParent || visited {
+			continue
+		}
+		sides[sha] = struct{}{}
+		open = append(open, commit.Parents...)
+	}
 }
 
 // commitListing is what one pass reads from the base branch, newest first with

@@ -694,7 +694,8 @@ type workspaceHistoryRepairer interface {
 // failure is logged and the next repair or workspace still runs, because the
 // next start tries again and a damaged history must not stop the daemon. Each
 // repair has a deadline of its own that starts when it does, so a repair that
-// used all its time takes none from the next one.
+// used all its time takes none from the next one. The history check reads only
+// what the last start did not check, and its deadline covers all of its parts.
 func repairWorkspaceHistories(ctx context.Context, st workspaceHistoryRepairer, workspaceIDs []string, timeout time.Duration, logf func(string, ...any)) {
 	for _, workspaceID := range workspaceIDs {
 		repairCtx := store.WithWorkspace(store.WithActor(ctx, store.SystemActor("startup-check")), workspaceID)
@@ -705,14 +706,16 @@ func repairWorkspaceHistories(ctx context.Context, st workspaceHistoryRepairer, 
 			logf("close archived system design drift workspace=%s: %v", workspaceID, err)
 		}
 		correctionCtx, cancel := context.WithTimeout(repairCtx, timeout)
-		written, err := st.RecordLifecycleHistoryCorrections(correctionCtx)
+		written, err := store.ResumeLifecycleHistoryCorrections(correctionCtx, st, store.LifecycleAuditOptions{})
 		cancel()
 		if err != nil {
 			// A store error can name the task of a damaged event, and that ID
 			// can hold any text.
 			message, _ := redact.New(nil).Redact(err.Error())
 			logf("record task history corrections workspace=%s: %s", workspaceID, message)
-		} else if written > 0 {
+		}
+		// The check commits in parts, so one that failed can have written some.
+		if written > 0 {
 			logf("recorded %d task history correction(s) workspace=%s", written, workspaceID)
 		}
 	}

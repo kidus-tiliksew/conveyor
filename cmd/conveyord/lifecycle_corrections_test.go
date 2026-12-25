@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/redact"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
@@ -119,5 +120,88 @@ func TestLifecycleCorrectionStartupOrder(t *testing.T) {
 				t.Fatalf("logs=%q, want %q", logs, want)
 			}
 		})
+	}
+}
+
+// TestAuditTailOrderOfRepairs: the history check of a workspace runs after its
+// drift repair, also when the check needs another try.
+func TestAuditTailOrderOfRepairs(t *testing.T) {
+	tries := 0
+	spy := &historyRepairSpy{drift: func(context.Context, string) error { return nil }, correct: func(context.Context, string) (int, error) {
+		if tries++; tries == 1 {
+			return 0, store.ErrRetryable
+		}
+		return 0, nil
+	}}
+	repairWorkspaceHistories(t.Context(), spy, []string{"one", "two"}, time.Minute, func(format string, args ...any) {
+		t.Errorf("unexpected log line: "+format, args...)
+	})
+	if want := []string{"drift one as startup-check", "corrections one as startup-check", "corrections one as startup-check", "drift two as startup-check", "corrections two as startup-check"}; !slices.Equal(spy.calls, want) {
+		t.Fatalf("calls=%q, want %q", spy.calls, want)
+	}
+}
+
+// TestAuditTailDeadline: all parts and tries of one workspace's check share one
+// deadline, and the next workspace gets its own.
+func TestAuditTailDeadline(t *testing.T) {
+	deadlines := map[string][]time.Time{}
+	spy := &historyRepairSpy{drift: func(context.Context, string) error { return nil }, correct: func(ctx context.Context, workspace string) (int, error) {
+		deadline, bounded := ctx.Deadline()
+		if !bounded {
+			t.Error("the check has no deadline")
+		}
+		if deadlines[workspace] = append(deadlines[workspace], deadline); len(deadlines[workspace]) < 3 {
+			return 0, store.ErrRetryable
+		}
+		return 0, nil
+	}}
+	repairWorkspaceHistories(t.Context(), spy, []string{"one", "two"}, time.Minute, func(string, ...any) {})
+	for _, workspace := range []string{"one", "two"} {
+		if got := deadlines[workspace]; len(got) != 3 || !got[0].Equal(got[1]) || !got[0].Equal(got[2]) {
+			t.Fatalf("deadlines of %s=%v, want one deadline for three tries", workspace, got)
+		}
+	}
+	if !deadlines["two"][0].After(deadlines["one"][0]) {
+		t.Fatalf("deadlines=%v, want a later one for the second workspace", deadlines)
+	}
+}
+
+// nearlyOver is a context whose deadline is close and that does not end at it,
+// so a check stops at its time share and can still commit.
+type nearlyOver struct{ context.Context }
+
+func (nearlyOver) Deadline() (time.Time, bool) { return time.Now(), true }
+
+// TestAuditTailUnfinishedLog: a check that runs out of time serves with what it
+// committed. The log names the unfinished check and the corrections that stay.
+func TestAuditTailUnfinishedLog(t *testing.T) {
+	st := store.NewVolatileBackend()
+	defer st.Close()
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor("startup-check")), "one")
+	if err := st.CreateTask(ctx, core.Task{ID: "task", Workspace: "one", State: core.TaskRunning}); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 600 {
+		from, to := core.TaskRunning, core.TaskQueued
+		if i%2 == 1 {
+			from, to = to, from
+		}
+		if i == 0 {
+			from = core.TaskMerged
+		}
+		if err := st.AppendEvent(ctx, core.Event{TaskID: "task", Kind: "task.state_changed", Payload: core.JSONPayload(map[string]any{"from": from, "to": to})}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	spy := &historyRepairSpy{drift: func(context.Context, string) error { return nil }, correct: func(ctx context.Context, _ string) (int, error) {
+		return st.RecordLifecycleHistoryCorrections(nearlyOver{ctx})
+	}}
+	var logs []string
+	repairWorkspaceHistories(t.Context(), spy, []string{"one"}, time.Minute, func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) })
+	if want := []string{
+		"record task history corrections workspace=one: " + store.ErrLifecycleAuditUnfinished.Error(),
+		"recorded 2 task history correction(s) workspace=one",
+	}; !slices.Equal(logs, want) || len(spy.calls) != 2 {
+		t.Fatalf("logs=%q calls=%q, want %q after one part", logs, spy.calls, want)
 	}
 }

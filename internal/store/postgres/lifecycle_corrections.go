@@ -13,7 +13,9 @@ import (
 
 // RecordLifecycleHistoryCorrections implements store.Backend. The workspace
 // lock comes first and each read after it is a new READ COMMITTED statement,
-// so a run that waited sees every correction the earlier run committed.
+// so a run that waited sees every correction the earlier run committed. The
+// start-up check asks for one page and resumes from its mark. Every other call
+// judges the whole history.
 func (s *Store) RecordLifecycleHistoryCorrections(ctx context.Context) (int, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "RecordLifecycleHistoryCorrections")
 	workspaceID, err := store.LifecycleCorrectionScope(ctx)
@@ -23,6 +25,11 @@ func (s *Store) RecordLifecycleHistoryCorrections(ctx context.Context) (int, err
 	written := 0
 	err = s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
 		if err := lockLifecycleCorrections(ctx, tx, workspaceID); err != nil {
+			return err
+		}
+		if page := store.LifecycleAuditPageFrom(ctx); page != nil {
+			var err error
+			written, err = store.RunLifecycleAuditPage(ctx, workspaceID, page, lifecycleAuditTx{tx: tx, q: q, workspace: workspaceID})
 			return err
 		}
 		recorded, err := recordedLifecycleCorrectionsTx(ctx, tx, workspaceID)

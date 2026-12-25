@@ -42,6 +42,10 @@ type WebhookHandlers struct {
 	PullRequest func(ctx context.Context, repository string, pr PullRequest) error
 	// Checks applies a completed check_suite or check_run, or a status.
 	Checks func(ctx context.Context, repository, sha string, branches []string) error
+	// ChecksMonitor applies the same reports to the repository monitor. It can
+	// wait for minutes to read for many reports at once, so it runs beside
+	// Checks, without a slot of the applier and with retries of its own.
+	ChecksMonitor func(ctx context.Context, repository, sha string, branches []string) error
 	// Push applies a push of ref, such as refs/heads/main.
 	Push func(ctx context.Context, repository, ref string) error
 	// ReadyIssue takes in an open issue labeled conveyor:ready.
@@ -96,6 +100,25 @@ type webhookPullRequestRef struct {
 	} `json:"head"`
 }
 
+type failedCheckKey struct{}
+
+// FailedCheckReported reports whether ctx applies a check_run or check_suite
+// report whose own conclusion is a failure. A rerun can replace that conclusion
+// on GitHub at any time, so a reader that waits must know it from the report.
+func FailedCheckReported(ctx context.Context) bool {
+	failed, _ := ctx.Value(failedCheckKey{}).(bool)
+	return failed
+}
+
+// retriesSpentError is a failure that its handler has already retried.
+type retriesSpentError struct{ error }
+
+func (e retriesSpentError) Unwrap() error { return e.error }
+
+// RetriesSpent marks the failure of a handler that has retried its work itself.
+// The applier then ends the application instead of retrying it again.
+func RetriesSpent(err error) error { return retriesSpentError{err} }
+
 // webhookPayload decodes a JSON body, or a form body's payload field, as
 // GitHub sends for a webhook configured with the form content type.
 func webhookPayload(body []byte, into any) error {
@@ -144,10 +167,12 @@ func parseWebhook(event string, body []byte) (webhookAction, error) {
 			CheckSuite struct {
 				HeadSHA      string                  `json:"head_sha"`
 				HeadBranch   string                  `json:"head_branch"`
+				Conclusion   string                  `json:"conclusion"`
 				PullRequests []webhookPullRequestRef `json:"pull_requests"`
 			} `json:"check_suite"`
 			CheckRun struct {
 				HeadSHA    string `json:"head_sha"`
+				Conclusion string `json:"conclusion"`
 				CheckSuite struct {
 					HeadBranch string `json:"head_branch"`
 				} `json:"check_suite"`
@@ -161,14 +186,20 @@ func parseWebhook(event string, body []byte) (webhookAction, error) {
 		if payload.Action != "completed" {
 			return nil, nil
 		}
-		sha, branches, refs := payload.CheckSuite.HeadSHA, []string{payload.CheckSuite.HeadBranch}, payload.CheckSuite.PullRequests
+		sha, branches, refs, conclusion := payload.CheckSuite.HeadSHA, []string{payload.CheckSuite.HeadBranch}, payload.CheckSuite.PullRequests, payload.CheckSuite.Conclusion
 		if event == "check_run" {
-			sha, branches, refs = payload.CheckRun.HeadSHA, []string{payload.CheckRun.CheckSuite.HeadBranch}, payload.CheckRun.PullRequests
+			sha, branches, refs, conclusion = payload.CheckRun.HeadSHA, []string{payload.CheckRun.CheckSuite.HeadBranch}, payload.CheckRun.PullRequests, payload.CheckRun.Conclusion
 		}
 		for _, ref := range refs {
 			branches = append(branches, ref.Head.Ref)
 		}
-		return checksAction(payload.Repository.FullName, sha, branches), nil
+		apply := checksAction(payload.Repository.FullName, sha, branches)
+		if conclusion != "failure" && conclusion != "timed_out" {
+			return apply, nil
+		}
+		return func(ctx context.Context, h WebhookHandlers) error {
+			return apply(context.WithValue(ctx, failedCheckKey{}, true), h)
+		}, nil
 	case "status":
 		var payload struct {
 			SHA      string `json:"sha"`
@@ -424,20 +455,66 @@ func (a *WebhookApplier) Submit(delivery WebhookDelivery) {
 	a.pending.Add(1)
 	go func() {
 		defer a.pending.Done()
-		select {
-		case a.slots <- struct{}{}:
-		case <-ctx.Done():
-			return
+		switch delivery.Event {
+		case "check_suite", "check_run", "status":
+			if a.Handlers.ChecksMonitor != nil {
+				a.applyChecks(ctx, delivery)
+				return
+			}
 		}
-		defer func() { <-a.slots }()
-		a.apply(ctx, delivery)
+		if release, ok := a.slot(ctx); ok {
+			defer release()
+			a.apply(ctx, delivery)
+		}
 	}()
+}
+
+// slot waits for a free slot of the applier. ok is false when ctx ended first.
+func (a *WebhookApplier) slot(ctx context.Context) (release func(), ok bool) {
+	select {
+	case a.slots <- struct{}{}:
+		return func() { <-a.slots }, true
+	case <-ctx.Done():
+		return nil, false
+	}
 }
 
 // Wait returns once every submitted delivery has finished.
 func (a *WebhookApplier) Wait() { a.pending.Wait() }
 
 func (a *WebhookApplier) apply(ctx context.Context, delivery WebhookDelivery) {
+	ctx, action := a.parse(ctx, delivery)
+	if action == nil {
+		return
+	}
+	a.settle(ctx, delivery, a.try(ctx, action, a.Handlers))
+}
+
+// applyChecks applies a check report to merge readiness and to the monitor at
+// the same time. Neither waits for the other or repeats the other's work, and
+// only merge readiness takes a slot. The delivery ends when both have ended, so
+// a report that failed in both is logged and forgotten once.
+func (a *WebhookApplier) applyChecks(ctx context.Context, delivery WebhookDelivery) {
+	if ctx.Err() != nil {
+		return
+	}
+	ctx, action := a.parse(ctx, delivery)
+	if action == nil {
+		return
+	}
+	monitored := make(chan application, 1)
+	go func() { monitored <- a.try(ctx, action, WebhookHandlers{Checks: a.Handlers.ChecksMonitor}) }()
+	ready := application{over: true}
+	if release, ok := a.slot(ctx); ok {
+		ready = a.try(ctx, action, a.Handlers)
+		release()
+	}
+	a.settle(ctx, delivery, ready, <-monitored)
+}
+
+// parse binds ctx to the delivery and maps the delivery to its action, which is
+// nil when there is nothing to apply.
+func (a *WebhookApplier) parse(ctx context.Context, delivery WebhookDelivery) (context.Context, webhookAction) {
 	if a.Bind != nil {
 		ctx = a.Bind(ctx, delivery.Workspace)
 	}
@@ -446,29 +523,65 @@ func (a *WebhookApplier) apply(ctx context.Context, delivery WebhookDelivery) {
 		// The same bytes would fail again, so a malformed payload is not
 		// retried or forgotten.
 		a.logf(`level=error msg="GitHub webhook delivery not applied" workspace=%s delivery=%s event=%s err=%v`, delivery.Workspace, delivery.ID, delivery.Event, err)
-		return
+		return ctx, nil
 	}
-	if action == nil {
-		return
+	return ctx, action
+}
+
+// application is how the handlers of one delivery ended.
+type application struct {
+	// err is the failure of the last attempt, nil when an attempt succeeded.
+	err error
+	// over is set when the server stopped or the workspace was archived. The
+	// delivery then stays recorded, because the next start or the restore reads
+	// GitHub instead.
+	over bool
+}
+
+func (a *WebhookApplier) retryDelays() []time.Duration {
+	if a.RetryDelays != nil {
+		return a.RetryDelays
 	}
-	delays := a.RetryDelays
-	if delays == nil {
-		delays = []time.Duration{time.Second, 2 * time.Second}
-	}
+	return []time.Duration{time.Second, 2 * time.Second}
+}
+
+// try runs the action with handlers until an attempt succeeds, the attempts are
+// used up, or the work is over.
+func (a *WebhookApplier) try(ctx context.Context, action webhookAction, handlers WebhookHandlers) application {
+	delays := a.retryDelays()
 	for attempt := 0; ; attempt++ {
-		err = a.attempt(ctx, action)
-		if refused := RequestRefused(err); err == nil || ctx.Err() != nil || refused != nil && !refused.Unread {
-			return
+		err := a.attempt(ctx, action, handlers)
+		if err == nil {
+			return application{}
 		}
-		if attempt >= len(delays) {
-			break
+		if refused := RequestRefused(err); ctx.Err() != nil || refused != nil && !refused.Unread {
+			return application{over: true}
+		}
+		var spent retriesSpentError
+		if attempt >= len(delays) || errors.As(err, &spent) {
+			return application{err: err}
 		}
 		if a.sleep(ctx, delays[attempt]) != nil {
-			return
+			return application{over: true}
 		}
 	}
-	a.logf(`level=error msg="GitHub webhook delivery not applied" workspace=%s delivery=%s event=%s attempts=%d err=%v`, delivery.Workspace, delivery.ID, delivery.Event, len(delays)+1, err)
-	if a.Forget == nil {
+}
+
+// settle writes one error line for a delivery that failed for good and forgets
+// it, so that GitHub can send it again.
+func (a *WebhookApplier) settle(ctx context.Context, delivery WebhookDelivery, applications ...application) {
+	var failures []error
+	over := false
+	for _, applied := range applications {
+		failures = append(failures, applied.err)
+		over = over || applied.over
+	}
+	err := errors.Join(failures...)
+	if err == nil {
+		return
+	}
+	a.logf(`level=error msg="GitHub webhook delivery not applied" workspace=%s delivery=%s event=%s attempts=%d err=%v`, delivery.Workspace, delivery.ID, delivery.Event, len(a.retryDelays())+1, err)
+	if over || a.Forget == nil {
 		return
 	}
 	if forgetErr := a.Forget(ctx, delivery.Workspace, delivery.ID); forgetErr != nil {
@@ -478,12 +591,12 @@ func (a *WebhookApplier) apply(ctx context.Context, delivery WebhookDelivery) {
 
 // attempt applies the delivery once. A handler can write before its first
 // GitHub request, so the gate is asked first.
-func (a *WebhookApplier) attempt(ctx context.Context, action webhookAction) error {
+func (a *WebhookApplier) attempt(ctx context.Context, action webhookAction, handlers WebhookHandlers) error {
 	apply := func(ctx context.Context) error {
 		if err := CheckRequestGate(ctx); err != nil {
 			return err
 		}
-		return action(ctx, a.Handlers)
+		return action(ctx, handlers)
 	}
 	if a.Run != nil {
 		return a.Run(ctx, apply)

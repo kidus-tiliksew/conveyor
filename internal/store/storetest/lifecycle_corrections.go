@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -31,6 +32,9 @@ func runLifecycleCorrections(t *testing.T, factory Factory) {
 		{"JobIdentity", runCorrectionJobIdentity},
 		{"Parity", runCorrectionParity},
 		{"Repeat", runCorrectionRepeat},
+		{"AuditTail", runAuditTail},
+		{"AuditTailResume", runAuditTailResume},
+		{"AuditTailOrder", runAuditTailOrder},
 		{"Scope", runCorrectionScope},
 		{"Concurrent", runCorrectionConcurrent},
 		{"Mismatch", runCorrectionMismatch},
@@ -554,4 +558,513 @@ func runCorrectionNotices(t *testing.T, x Fixture) {
 		t.Fatalf("enqueue inserted=%t err=%v", inserted, err)
 	}
 	awaitNotice(t, jobs, "job notice after an enqueue")
+}
+
+// auditTrace is what one start-up check did, step by step.
+type auditTrace struct {
+	steps []store.LifecycleAuditStep
+	rows  map[store.LifecycleAuditStep][]int
+}
+
+func (a *auditTrace) observe(step store.LifecycleAuditStep, rows int) {
+	if a.rows == nil {
+		a.rows = map[store.LifecycleAuditStep][]int{}
+	}
+	a.steps, a.rows[step] = append(a.steps, step), append(a.rows[step], rows)
+}
+
+func (a *auditTrace) count(step store.LifecycleAuditStep) int { return len(a.rows[step]) }
+
+// full reports whether the check began a full check, which alone asks for the
+// highest event ID.
+func (a *auditTrace) full() bool { return a.count(store.LifecycleAuditReadMaxID) > 0 }
+
+// startAudit runs one start-up check as the daemon does, and requires the
+// number of corrections it wrote.
+func startAudit(t *testing.T, x Fixture, want int) *auditTrace {
+	t.Helper()
+	trace := &auditTrace{}
+	written, err := store.ResumeLifecycleHistoryCorrections(correctionContext(x), x.Backend, store.LifecycleAuditOptions{Observe: trace.observe})
+	if err != nil || written != want {
+		t.Fatalf("the start wrote %d corrections, err=%v, want %d; steps=%v", written, err, want, trace.steps)
+	}
+	// An ordinary commit takes the counters last. A start does too, so nothing
+	// but its mark may follow the lock.
+	for i, step := range trace.steps {
+		if step == store.LifecycleAuditLockCounters && (i+1 >= len(trace.steps) || trace.steps[i+1] != store.LifecycleAuditSaveHead) {
+			t.Fatalf("the start locked the counters before another step: %v", trace.steps)
+		}
+	}
+	return trace
+}
+
+// requireIdleStart requires that a start reads the mark and the counters and
+// nothing else.
+func requireIdleStart(t *testing.T, x Fixture) {
+	t.Helper()
+	trace := startAudit(t, x, 0)
+	if want := []store.LifecycleAuditStep{store.LifecycleAuditReadHead, store.LifecycleAuditReadCounters}; !slices.Equal(trace.steps, want) {
+		t.Fatalf("a start with nothing new took the steps %v, want %v", trace.steps, want)
+	}
+}
+
+// requireDelta requires that a start read only what the mark did not cover:
+// the given number of events, without the payload of an earlier one.
+func requireDelta(t *testing.T, trace *auditTrace, events, folded, states int) {
+	t.Helper()
+	got := [][]int{trace.rows[store.LifecycleAuditReadKeys], trace.rows[store.LifecycleAuditReadHistory], trace.rows[store.LifecycleAuditReadStates]}
+	if want := [][]int{{events}, {folded}, {states}}; trace.full() || trace.count(store.LifecycleAuditReadRecorded) != 0 || !reflect.DeepEqual(got, want) {
+		t.Fatalf("the start read keys, events and states %v in the steps %v, want %v and no full check", got, trace.steps, want)
+	}
+}
+
+// appendAudited writes one event as a server does, so every store counts it,
+// and returns it with its ID.
+func appendAudited(t *testing.T, x Fixture, event core.Event) core.Event {
+	t.Helper()
+	known := map[int64]bool{}
+	for _, stored := range mustEvents(t, x.Context, x.Backend, event.TaskID) {
+		known[stored.ID] = true
+	}
+	requireOK(t, x.Backend.AppendEvent(x.Context, event))
+	for _, stored := range mustEvents(t, x.Context, x.Backend, event.TaskID) {
+		if !known[stored.ID] {
+			return stored
+		}
+	}
+	t.Fatalf("event %+v was not stored", event)
+	return core.Event{}
+}
+
+func taskMove(taskID string, at time.Time, from, to core.TaskState, command core.TaskCommand) core.Event {
+	move := map[string]any{"from": from, "to": to}
+	if command != "" {
+		move["command"] = command
+	}
+	return core.Event{TaskID: taskID, Kind: "task.state_changed", At: at, Payload: core.JSONPayload(move)}
+}
+
+// requireFullAudit requires the stored corrections of the tasks to be exactly
+// what one audit of their whole history finds. No case here removes a
+// violation that an earlier start corrected.
+func requireFullAudit(t *testing.T, x Fixture, taskIDs ...string) {
+	t.Helper()
+	var history []core.Event
+	stored := map[store.LifecycleCorrection]int{}
+	for _, id := range taskIDs {
+		history = append(history, mustEvents(t, x.Context, x.Backend, id)...)
+		for _, record := range storedCorrections(t, x, id) {
+			stored[record.payload]++
+		}
+	}
+	want := map[store.LifecycleCorrection]int{}
+	for _, pending := range store.PendingLifecycleCorrections(store.AuditLifecycleHistory(history), nil) {
+		want[pending.Correction]++
+	}
+	if !maps.Equal(stored, want) {
+		t.Fatalf("stored corrections=%+v\nthe full audit finds %+v", stored, want)
+	}
+}
+
+// runAuditTail proves that a repeated start reads only new history and still
+// corrects each new violation once. The cases share one fixture, so each one
+// starts from the mark that the case before it left.
+func runAuditTail(t *testing.T, x Fixture) {
+	// Before any task exists the first check covers an empty history.
+	if trace := startAudit(t, x, 0); !trace.full() || !slices.Equal(trace.rows[store.LifecycleAuditReadHistory], []int{0}) {
+		t.Fatalf("the first start took the steps %v, want a full check of nothing", trace.steps)
+	}
+	for _, c := range []struct {
+		name string
+		run  func(*testing.T, Fixture)
+	}{
+		{"Idle", runAuditTailIdle},
+		{"Task", runAuditTailTask},
+		{"Keys", runAuditTailKeys},
+		{"Named", runAuditTailNamed},
+		{"Cost", runAuditTailCost},
+		{"Race", runAuditTailRace},
+		{"Scope", runAuditTailScope},
+		{"Archive", runAuditTailArchive},
+		{"Middle", runAuditTailMiddle},
+	} {
+		if !t.Run(c.name, func(t *testing.T) { c.run(t, x) }) {
+			return
+		}
+	}
+}
+
+func runAuditTailIdle(t *testing.T, x Fixture) {
+	// A store that counts in a row has none before the first event, and then
+	// each start checks the empty history again.
+	newAggregateTask(t, x)
+	startAudit(t, x, 0)
+	requireIdleStart(t, x)
+	task := newAggregateTask(t, x)
+	if trace := startAudit(t, x, 0); trace.full() || trace.count(store.LifecycleAuditReadHistory) != 1 {
+		t.Fatalf("a start after a valid task took the steps %v, want one read of new events", trace.steps)
+	}
+	requireIdleStart(t, x)
+	// A start that corrects something covers its own corrections too.
+	bad := appendAudited(t, x, badTaskEdge(task.ID))
+	startAudit(t, x, 1)
+	if got := storedCorrections(t, x, task.ID); len(got) != 1 || got[0].payload.CorrectedEventID != bad.ID {
+		t.Fatalf("corrections=%+v, want one of event %d", got, bad.ID)
+	}
+	requireIdleStart(t, x)
+	requireFullAudit(t, x, task.ID)
+}
+
+// runAuditTailTask: a new event of a task and of an order is judged against the
+// state that events before the mark left, also when nothing touched them since.
+func runAuditTailTask(t *testing.T, x Fixture) {
+	order, other := newAggregateOrder(t, x), newAggregateTask(t, x)
+	at := correctionSeedTime()
+	appendAudited(t, x, taskMove(order.TaskID, at, core.TaskRunning, core.TaskQueued, "stage.advance"))
+	startAudit(t, x, 0)
+	appendAudited(t, x, core.Event{TaskID: other.ID, Kind: "fixture.unrelated"})
+	startAudit(t, x, 0)
+	before := snapshotCorrections(t, x, other.ID)
+
+	wrong := appendAudited(t, x, taskMove(order.TaskID, at.Add(time.Microsecond), core.TaskRunning, core.TaskQueued, "stage.advance"))
+	expired := appendAudited(t, x, core.Event{TaskID: order.TaskID, JobID: order.JobID, Kind: "work_order.updated", At: at.Add(2 * time.Microsecond),
+		Payload: core.JSONPayload(map[string]any{"state": core.WorkOrderCompleted})})
+	requireDelta(t, startAudit(t, x, 2), 2, 2, 2)
+	got := map[int64]store.LifecycleCorrection{}
+	for _, record := range storedCorrections(t, x, order.TaskID) {
+		got[record.payload.CorrectedEventID] = record.payload
+	}
+	if got[wrong.ID].PriorState != string(core.TaskQueued) || got[expired.ID].PriorState != string(core.WorkOrderQueued) {
+		t.Fatalf("corrections=%+v, want the states that the checked history left", got)
+	}
+	requireFullAudit(t, x, order.TaskID, other.ID)
+	requireSameSnapshot(t, "the start changed another task", before, snapshotCorrections(t, x, other.ID))
+	requireIdleStart(t, x)
+}
+
+// runAuditTailKeys: a correction that some other run already wrote is not
+// written again, and a second reason on the same event still is.
+func runAuditTailKeys(t *testing.T, x Fixture) {
+	task := newAggregateTask(t, x)
+	startAudit(t, x, 0)
+	edge := appendAudited(t, x, taskMove(task.ID, correctionSeedTime(), core.TaskQueued, core.TaskClaiming, ""))
+	recordCorrections(t, x, 2)
+	recorded := storedCorrections(t, x, task.ID)
+	trace := startAudit(t, x, 0)
+	requireDelta(t, trace, 3, 3, 1)
+	if trace.count(store.LifecycleAuditAppend) != 0 {
+		t.Fatalf("the start appended known corrections again: %v", trace.steps)
+	}
+
+	second := newAggregateTask(t, x)
+	edge = appendAudited(t, x, taskMove(second.ID, correctionSeedTime(), core.TaskQueued, core.TaskClaiming, ""))
+	known := recorded[0].payload
+	known.CorrectedEventID, known.Entity = edge.ID, second.ID
+	ctx := correctionContext(x)
+	requireOK(t, x.Backend.AppendEvent(ctx, core.Event{TaskID: second.ID, Kind: store.TaskHistoryCorrected, Payload: core.JSONPayload(known)}))
+	startAudit(t, x, 1)
+	requireFullAudit(t, x, task.ID, second.ID)
+	requireIdleStart(t, x)
+}
+
+// runAuditTailNamed: a damaged ledger can hold a correction that names an event
+// ID before that event exists. The start that reads the correction finds no
+// violation, and the start that finds the violation still knows the correction.
+func runAuditTailNamed(t *testing.T, x Fixture) {
+	// The next event ID is not promised, so the case tries until the event gets
+	// the ID that its correction names.
+	for range 10 {
+		task := newAggregateTask(t, x)
+		startAudit(t, x, 0)
+		first := appendAudited(t, x, core.Event{TaskID: task.ID, Kind: "fixture.first"})
+		gap := appendAudited(t, x, core.Event{TaskID: task.ID, Kind: "fixture.second"}).ID - first.ID
+		target := first.ID + 3*gap
+		early := store.LifecycleCorrection{CorrectedEventID: target, Space: core.TaskLifecycle, Entity: task.ID,
+			From: string(core.TaskRunning), To: string(core.TaskClaiming), PriorState: string(core.TaskRunning), Reason: "edge is absent from the canonical table"}
+		requireOK(t, x.Backend.AppendEvent(correctionContext(x), core.Event{TaskID: task.ID, Kind: store.TaskHistoryCorrected, Payload: core.JSONPayload(early)}))
+		if trace := startAudit(t, x, 0); trace.full() || trace.count(store.LifecycleAuditAppend) != 0 {
+			t.Fatalf("the start that read the early correction took the steps %v, want the new events alone", trace.steps)
+		}
+		if edge := appendAudited(t, x, badTaskEdge(task.ID)); edge.ID != target {
+			startAudit(t, x, 1)
+			continue
+		}
+		if trace := startAudit(t, x, 0); trace.full() || trace.count(store.LifecycleAuditReadRecorded) != 1 {
+			t.Fatalf("the start that found the named event took the steps %v, want one read of the stored corrections", trace.steps)
+		}
+		requireOneCorrection(t, x, task.ID, early)
+		requireFullAudit(t, x, task.ID)
+		requireIdleStart(t, x)
+		return
+	}
+	t.Fatal("no event got the ID that its early correction named")
+}
+
+// runAuditTailCost: the same change after a short and after a long history
+// reads the same number of rows in every step.
+func runAuditTailCost(t *testing.T, x Fixture) {
+	grow := func(events int) {
+		t.Helper()
+		const tasks = 8
+		var ids []string
+		for range tasks {
+			ids = append(ids, newAggregateTask(t, x).ID)
+		}
+		at := correctionSeedTime()
+		failed := make(chan error, tasks)
+		for _, id := range ids {
+			go func() {
+				var err error
+				for i := 0; i < events/tasks && err == nil; i++ {
+					move := taskMove(id, at.Add(time.Duration(i)*time.Microsecond), core.TaskRunning, core.TaskQueued, "stage.advance")
+					if i%2 == 1 {
+						move = taskMove(id, at.Add(time.Duration(i)*time.Microsecond), core.TaskQueued, core.TaskRunning, "dispatch.start")
+					}
+					err = x.Backend.AppendEvent(x.Context, move)
+				}
+				failed <- err
+			}()
+		}
+		for range tasks {
+			requireOK(t, <-failed)
+		}
+	}
+	change := func() [2]map[store.LifecycleAuditStep][]int {
+		t.Helper()
+		// A new task and a new order have no stored state. The question whether
+		// they have earlier events finds none and starts no full check.
+		task := newAggregateTask(t, x)
+		newAggregateOrder(t, x)
+		appendAudited(t, x, badTaskEdge(task.ID))
+		added := startAudit(t, x, 1)
+		if added.full() || !slices.Equal(added.rows[store.LifecycleAuditReadPrior], []int{0, 0}) || !slices.Equal(added.rows[store.LifecycleAuditReadStates], []int{0}) {
+			t.Fatalf("a new task and a new order took the steps %v and rows %v, want no state, no earlier event and no full check", added.steps, added.rows)
+		}
+		requireIdleStart(t, x)
+		appendAudited(t, x, badTaskEdge(task.ID))
+		trace := startAudit(t, x, 2)
+		requireDelta(t, trace, 1, 1, 1)
+		if trace.count(store.LifecycleAuditReadPrior) != 0 {
+			t.Fatalf("a task with a stored state took the steps %v, want no question about earlier events", trace.steps)
+		}
+		return [2]map[store.LifecycleAuditStep][]int{added.rows, trace.rows}
+	}
+	grow(8)
+	startAudit(t, x, 0)
+	short := change()
+	grow(512)
+	startAudit(t, x, 0)
+	if long := change(); !reflect.DeepEqual(long, short) {
+		t.Fatalf("after 512 more events the same change read %v, and before them %v", long, short)
+	}
+}
+
+// enteredContext reports its first use. A store asks it for the workspace and
+// the actor before it does anything else.
+type enteredContext struct {
+	context.Context
+	entered func()
+}
+
+func (c enteredContext) Value(key any) any {
+	value := c.Context.Value(key)
+	if _, ok := value.(core.Actor); ok {
+		c.entered()
+	}
+	return value
+}
+
+// runAuditTailRace: two servers that start together record each violation once,
+// and the later one continues from the mark of the earlier one.
+func runAuditTailRace(t *testing.T, x Fixture) {
+	task, order := newAggregateTask(t, x), newAggregateOrder(t, x)
+	appendAudited(t, x, badTaskEdge(task.ID))
+	appendAudited(t, x, badOrderEdge(order))
+	type result struct {
+		written int
+		err     error
+		trace   *auditTrace
+	}
+	// The first start stops while it holds the workspace, after it judged the
+	// events. The second one begins only then.
+	reached, release := make(chan struct{}), make(chan struct{})
+	first, second := make(chan result, 1), make(chan result, 1)
+	run := func(ctx context.Context, done chan<- result, pause bool) {
+		trace := &auditTrace{}
+		written, err := store.ResumeLifecycleHistoryCorrections(ctx, x.Backend, store.LifecycleAuditOptions{Observe: func(step store.LifecycleAuditStep, rows int) {
+			trace.observe(step, rows)
+			if pause && step == store.LifecycleAuditReadHistory && trace.count(step) == 1 {
+				close(reached)
+				<-release
+			}
+		}})
+		done <- result{written, err, trace}
+	}
+	go run(correctionContext(x), first, true)
+	select {
+	case <-reached:
+	case r := <-first:
+		t.Fatalf("the first start ended before it judged an event: %+v", r)
+	}
+	entered := make(chan struct{})
+	go run(enteredContext{correctionContext(x), sync.OnceFunc(func() { close(entered) })}, second, false)
+	<-entered
+	close(release)
+	a, b := <-first, <-second
+	requireOK(t, a.err)
+	requireOK(t, b.err)
+	if a.written != 2 || b.written != 0 || b.trace.count(store.LifecycleAuditReadHistory) != 0 {
+		t.Fatalf("the starts wrote %d and %d corrections and the second took the steps %v, want 2, 0 and no event read", a.written, b.written, b.trace.steps)
+	}
+	requireFullAudit(t, x, task.ID, order.TaskID)
+	requireIdleStart(t, x)
+}
+
+// runAuditTailScope: a workspace's mark covers its own events alone.
+func runAuditTailScope(t *testing.T, x Fixture) {
+	foreign := foreignCorrectionFixture(t, x)
+	away := newAggregateTask(t, foreign)
+	appendAudited(t, foreign, badTaskEdge(away.ID))
+	requireIdleStart(t, x)
+	home := newAggregateTask(t, x)
+	appendAudited(t, x, badTaskEdge(home.ID))
+	startAudit(t, x, 1)
+	if got := storedCorrections(t, foreign, away.ID); len(got) != 0 {
+		t.Fatalf("a start of %s corrected %s: %+v", x.Workspace, foreign.Workspace, got)
+	}
+	if trace := startAudit(t, foreign, 1); !trace.full() {
+		t.Fatalf("the first start of %s took the steps %v, want a full check", foreign.Workspace, trace.steps)
+	}
+	requireIdleStart(t, x)
+	requireIdleStart(t, foreign)
+	requireFullAudit(t, x, home.ID)
+	requireFullAudit(t, foreign, away.ID)
+}
+
+// runAuditTailArchive: an archive keeps the mark, so the start after a restore
+// reads only what is new.
+func runAuditTailArchive(t *testing.T, x Fixture) {
+	task := newAggregateTask(t, x)
+	startAudit(t, x, 0)
+	ctx, _ := bootstrapOwner(t, x)
+	workspace, err := x.Backend.GetWorkspace(ctx, x.Workspace)
+	requireOK(t, err)
+	archived, err := x.Backend.ArchiveWorkspace(ctx, x.Workspace, workspace.Name)
+	requireOK(t, err)
+	restored, err := x.Backend.RestoreWorkspace(ctx, x.Workspace)
+	requireOK(t, err)
+	if !archived.Changed || !restored.Changed {
+		t.Fatalf("archive=%+v restore=%+v, want both to change the workspace", archived, restored)
+	}
+	appendAudited(t, x, badTaskEdge(task.ID))
+	if trace := startAudit(t, x, 1); trace.full() || !slices.Equal(trace.rows[store.LifecycleAuditReadHistory], []int{1}) || !slices.Equal(trace.rows[store.LifecycleAuditReadStates], []int{1}) {
+		t.Fatalf("the start after a restore took the steps %v and read %v events, want the one new event", trace.steps, trace.rows[store.LifecycleAuditReadHistory])
+	}
+	requireFullAudit(t, x, task.ID)
+	requireIdleStart(t, x)
+}
+
+// runAuditTailMiddle: a new event that sorts before a checked event of its task
+// changes what that checked event is judged against, so the history is checked
+// again.
+func runAuditTailMiddle(t *testing.T, x Fixture) {
+	task := newAggregateTask(t, x)
+	at := correctionSeedTime()
+	successor := appendAudited(t, x, taskMove(task.ID, at.Add(time.Second), core.TaskRunning, core.TaskQueued, "stage.advance"))
+	startAudit(t, x, 0)
+	requireIdleStart(t, x)
+	appendAudited(t, x, taskMove(task.ID, at, core.TaskRunning, core.TaskAwaiting, "triage.route_human"))
+	if trace := startAudit(t, x, 1); !trace.full() || trace.count(store.LifecycleAuditReadKeys) != 1 {
+		t.Fatalf("the start took the steps %v, want the new event found and then a full check", trace.steps)
+	}
+	got := storedCorrections(t, x, task.ID)
+	if len(got) != 1 || got[0].payload.CorrectedEventID != successor.ID || got[0].payload.PriorState != string(core.TaskAwaiting) {
+		t.Fatalf("corrections=%+v, want one of the later event %d", got, successor.ID)
+	}
+	requireFullAudit(t, x, task.ID)
+	requireIdleStart(t, x)
+}
+
+// runAuditTailResume: a full check that stops keeps the parts it committed. The
+// next start goes on behind them and judges no event twice.
+func runAuditTailResume(t *testing.T, x Fixture) {
+	task, order := newAggregateTask(t, x), newAggregateOrder(t, x)
+	at := correctionSeedTime()
+	appendAudited(t, x, badTaskEdge(task.ID))
+	appendAudited(t, x, badOrderEdge(order))
+	for i := range 4 {
+		appendAudited(t, x, core.Event{TaskID: order.TaskID, JobID: order.JobID, Kind: "work_order.updated", At: at.Add(time.Duration(i+1) * time.Second),
+			Payload: core.JSONPayload(map[string]any{"state": core.WorkOrderQueued})})
+	}
+	kinds := store.LifecycleAuditEventKinds()
+	audited := 0
+	for _, id := range []string{task.ID, order.TaskID} {
+		for _, event := range mustEvents(t, x.Context, x.Backend, id) {
+			if slices.Contains(kinds, event.Kind) {
+				audited++
+			}
+		}
+	}
+
+	// The start ends in its third part, after that part judged its events and
+	// before it commits them.
+	const part = 2
+	ctx, stop := context.WithCancel(correctionContext(x))
+	defer stop()
+	trace := &auditTrace{}
+	kept, err := store.ResumeLifecycleHistoryCorrections(ctx, x.Backend, store.LifecycleAuditOptions{PartEvents: part, Observe: func(step store.LifecycleAuditStep, rows int) {
+		trace.observe(step, rows)
+		if step == store.LifecycleAuditReadHistory && trace.count(step) == 3 {
+			stop()
+		}
+	}})
+	if err == nil || trace.count(store.LifecycleAuditReadHistory) != 3 {
+		t.Fatalf("err=%v steps=%v, want an end in the third part", err, trace.steps)
+	}
+	if stored := len(storedCorrections(t, x, task.ID)) + len(storedCorrections(t, x, order.TaskID)); stored != kept {
+		t.Fatalf("the stopped start reported %d corrections and stored %d", kept, stored)
+	}
+
+	// An event that joined since is left to the comparison after the full
+	// check, and does not start it again.
+	later := newAggregateTask(t, x)
+	appendAudited(t, x, badTaskEdge(later.ID))
+	trace = &auditTrace{}
+	rest, err := store.ResumeLifecycleHistoryCorrections(correctionContext(x), x.Backend, store.LifecycleAuditOptions{Observe: trace.observe})
+	requireOK(t, err)
+	if trace.full() || !slices.Equal(trace.rows[store.LifecycleAuditReadPrefix], []int{2 * part, 2 * part}) {
+		t.Fatalf("the next start took the steps %v and counted %v checked events, want %d before and after its read and no new full check", trace.steps, trace.rows[store.LifecycleAuditReadPrefix], 2*part)
+	}
+	if got := trace.rows[store.LifecycleAuditReadHistory]; len(got) != 2 || got[0] != audited-2*part {
+		t.Fatalf("the next start read %v events, want the %d that were left and then the new ones", got, audited-2*part)
+	}
+	stored := 0
+	for _, id := range []string{task.ID, order.TaskID, later.ID} {
+		stored += len(storedCorrections(t, x, id))
+	}
+	if stored != kept+rest {
+		t.Fatalf("the starts reported %d and %d corrections and stored %d", kept, rest, stored)
+	}
+	requireFullAudit(t, x, task.ID, order.TaskID, later.ID)
+	requireIdleStart(t, x)
+}
+
+// runAuditTailOrder: a corrupt history can hold one order's events on two
+// tasks. The state that the first part of a full check stores for the order
+// also judges the event on the other task in the next part.
+func runAuditTailOrder(t *testing.T, x Fixture) {
+	order, other := newAggregateOrder(t, x), newAggregateTask(t, x)
+	// Seeded IDs lie far above the ordinary ones, so this event is there before
+	// the first check fixes its floor.
+	stray := x.SeedEvents(t, x.Context, 0, []core.Event{{ID: 1, TaskID: other.ID, JobID: order.JobID, Kind: "work_order.updated", At: correctionSeedTime().Add(time.Minute),
+		Payload: core.JSONPayload(map[string]any{"state": core.WorkOrderCompleted})}})[0]
+	trace := &auditTrace{}
+	written, err := store.ResumeLifecycleHistoryCorrections(correctionContext(x), x.Backend, store.LifecycleAuditOptions{PartEvents: 1, Observe: trace.observe})
+	if err != nil || written != 1 || trace.count(store.LifecycleAuditReadHistory) < 3 {
+		t.Fatalf("written=%d err=%v steps=%v, want one correction from several parts", written, err, trace.steps)
+	}
+	requireOneCorrection(t, x, other.ID, store.LifecycleCorrection{CorrectedEventID: stray.ID, Space: core.WorkOrderLifecycle, Entity: order.JobID,
+		To: string(core.WorkOrderCompleted), PriorState: string(core.WorkOrderQueued), Reason: "edge is absent from the canonical table"})
+	requireFullAudit(t, x, order.TaskID, other.ID)
+	requireIdleStart(t, x)
 }

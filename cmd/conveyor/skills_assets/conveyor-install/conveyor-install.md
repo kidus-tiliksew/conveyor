@@ -669,6 +669,25 @@ run it like any task in section 9; its plan and merge gates stay with the
 person. The person also installs the workspace GitHub App on each new
 repository, as in section 6.5.
 
+Each `conveyor repo init` run prints one line about its connection context. Find
+that line in the output that the install task's agent reports. After a successful
+run, its second column is one of these statuses:
+
+- `context verified`: the server confirmed the server and workspace that the line
+  names, and the guidance records them.
+- `context unresolved`: the guidance records no server and workspace.
+- `context retained without reverification`: the run could not verify the context
+  and kept the earlier verified details.
+
+A refused run adds an ending to the status, and the status then does not describe
+the guidance on disk. It names the context that the run was given. If the run had
+already checked the earlier context, it names the one it would have used.
+
+With `, nothing written`, nothing that the run wrote is left. With `, rollback
+incomplete`, the error names each path that is still changed. The install task's
+agent must correct those paths in the task worktree before it runs the command
+again.
+
 ### 8.4 Invite people
 
 Invite each member by email with a role: `viewer`, `executor`,
@@ -694,9 +713,10 @@ Expect `HTTP 201`. A grant to an existing account reports no `delivery` and
 issues no link. For an invitation, `delivery` has one of these values:
 
 - `sent`: Conveyor emailed the link through Resend or SMTP.
-- `failed`: the email provider is set, and the send failed. No answer and no
-  dashboard page shows the link. The person resends the invitation from the
-  Workspace page in the dashboard.
+- `failed`: the email provider is set, and Conveyor sent no email. The send
+  failed, or `CONVEYOR_PUBLIC_URL` is not set. No answer and no dashboard page
+  shows the link. The invitation stays pending. The person corrects the cause
+  and resends the invitation from the Workspace page in the dashboard.
 - `fallback`: email is off. The person resends the invitation from the
   Workspace page, copies the link that the page then shows, and delivers it.
 
@@ -710,11 +730,10 @@ changes no role. After a failed send, the operator sends a new one. With email
 off, the answer holds the link in `sign_in_url`, so the person runs this
 request in their own terminal.
 
-A recovery email needs `CONVEYOR_PUBLIC_URL`. When email is on and that address
-is not set, Conveyor sends no recovery email and `delivery` is `failed`. The
-person sets the address, restarts `conveyord`, and sends a new link. An
-invitation email still uses the address of the operator's own request when
-`CONVEYOR_PUBLIC_URL` is not set.
+An invitation email and a recovery email both need `CONVEYOR_PUBLIC_URL`. When
+email is on and that address is not set, Conveyor sends no email and `delivery`
+is `failed`. The person sets the address and restarts `conveyord`. Then the
+person resends the invitation or sends a new recovery link.
 
 Never read a link yourself, from an answer or the dashboard. Each invitee then
 follows section 11 on their own machine. Roles and capabilities are in [Authentication](https://github.com/kidus-tiliksew/conveyor/blob/main/docs/auth.md#roles-and-capabilities).
@@ -773,6 +792,11 @@ each result to the person (AC-3.7):
   Claude Code, `claude mcp list` reports each connection's state.
   For an OAuth registration, the person signs in from the client first.
   `conveyor mcp install --list` reports the registration on disk only.
+- **Repository guidance.** For each finished install task, read the context line
+  that its agent reported, as section 8.3 describes. Only `context verified`
+  with no ending shows that the server confirmed the recorded server and
+  workspace in that run.
+  Do not run `conveyor repo init` on the base branch to check this.
 
 A healthy server and a sign-in do not prove that agents can deliver. Suggest
 a first small task, such as the repository's install task, worked in an agent

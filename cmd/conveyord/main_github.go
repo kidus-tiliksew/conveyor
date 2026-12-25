@@ -31,14 +31,19 @@ type gitHubWebhookDispatcher interface {
 // deployed applies deployment_status deliveries to production feedback, and
 // nil skips them (feature-production-feedback-live FB-4).
 func newGitHubWebhookApplier(webhooks store.GitHubWebhookStore, d gitHubWebhookDispatcher, pushed func(ctx context.Context, repository, ref string) error, checked func(ctx context.Context, repository string, branches []string) error, deployed func(ctx context.Context, repository string, status githubtrigger.DeploymentStatus) error, delivered func(workspace string), logf func(string, ...any)) *githubtrigger.WebhookApplier {
+	var checksMonitor func(ctx context.Context, repository, sha string, branches []string) error
+	if checked != nil {
+		checksMonitor = func(ctx context.Context, repository, _ string, branches []string) error {
+			return checked(ctx, repository, branches)
+		}
+	}
 	return &githubtrigger.WebhookApplier{
 		Handlers: githubtrigger.WebhookHandlers{
 			PullRequest: d.ApplyPullRequestDelivery,
-			// Merge readiness and the monitor poll each run whatever the
-			// other's result, and either failure retries the delivery.
-			Checks: func(ctx context.Context, repository, sha string, branches []string) error {
-				return errors.Join(d.ApplyChecksDelivery(ctx, repository, sha, branches), checked(ctx, repository, branches))
-			},
+			// The monitor waits to read once for many check reports. Merge
+			// readiness runs beside it, so that no merge waits with it.
+			Checks:        d.ApplyChecksDelivery,
+			ChecksMonitor: checksMonitor,
 			// A push to a task's base branch reads the merge approval gates
 			// of that base, whatever the monitor settings, and the monitor
 			// poll runs whatever its result; either failure retries the
