@@ -23,6 +23,8 @@ func TestAuditTailQueries(t *testing.T) {
 		"lock counters": {lifecycleAuditLockCountersSQL, []string{"FROM workspace_activity_revisions", "FOR UPDATE"}, []string{"FROM events"}},
 		"keys":          {lifecycleAuditKeysSQL, []string{"workspace_id=$1", "id>$2", "id<=$3"}, []string{"payload_json", "ORDER BY"}},
 		"touched":       {lifecycleAuditTouchSQL, []string{"workspace_id=$1", "generation=$2", "entity_digest=ANY($4)"}, []string{"events"}},
+		"prior tasks":   {lifecycleAuditPriorTasksSQL, []string{"count(*)", "workspace_id=$1", "id<=$2", "kind=ANY($3)", "task_id=ANY($4)"}, []string{"payload_json", "EXISTS", "LIMIT"}},
+		"prior orders":  {lifecycleAuditPriorOrdersSQL, []string{"count(*)", "workspace_id=$1", "id<=$2", "kind=ANY($3)", "job_id=ANY($4)"}, []string{"payload_json", "EXISTS", "LIMIT"}},
 		"prefix":        {lifecycleAuditPrefixSQL, []string{"count(*)", "id<=$3", "(at,id)<=($4,$5)"}, []string{"payload_json"}},
 	} {
 		for _, want := range c.wants {

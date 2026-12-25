@@ -585,6 +585,58 @@ func TestAuditTailPrefix(t *testing.T) {
 	}
 }
 
+// TestAuditTailLostState: a task or an order whose stored state is gone is not
+// taken for a new one, also when the order's earlier events are on another task.
+// A new one starts no full check.
+func TestAuditTailLostState(t *testing.T) {
+	order := func(id int64, task string, second int, kind, payload string) core.Event {
+		return core.Event{ID: id, TaskID: task, JobID: "order", Kind: kind, At: time.Date(2030, 1, 1, 0, 0, second, 0, time.UTC), Payload: json.RawMessage(payload)}
+	}
+	created := order(10, "task", 1, "work_order.created", `{"state":"queued"}`)
+	for _, c := range []struct {
+		name          string
+		before, after core.Event
+		lost          LifecycleAuditEntity
+		corrections   int
+	}{
+		{"task", auditTailMove(10, "task", 1, core.TaskQueued, core.TaskRunning, "dispatch.start"), auditTailMove(20, "task", 2, core.TaskQueued, core.TaskRunning, "dispatch.start"),
+			LifecycleAuditEntity{Space: core.TaskLifecycle, ID: "task"}, 1},
+		{"order", created, order(20, "task", 2, "work_order.claimed", `{}`), LifecycleAuditEntity{Space: core.WorkOrderLifecycle, ID: "order"}, 0},
+		{"order on another task", created, order(20, "other", 2, "work_order.created", `{}`), LifecycleAuditEntity{Space: core.WorkOrderLifecycle, ID: "order"}, 1},
+	} {
+		for _, lose := range []bool{false, true} {
+			st, m, ctx := auditTailStore(t, "task", "other")
+			if err := st.AppendEvent(ctx, auditTailMove(0, "task", 0, core.TaskRunning, core.TaskQueued, "stage.advance")); err != nil {
+				t.Fatal(err)
+			}
+			SeedEventsForTest(t, st, ctx, 1000, []core.Event{c.before})
+			auditTailStart(t, ctx, st, 0)
+			if lose {
+				m.mu.Lock()
+				states := m.lifecycleAudits[auditTailWorkspace].states
+				if _, stored := states[c.lost]; !stored {
+					t.Fatalf("%s: the check stored no state to lose", c.name)
+				}
+				delete(states, c.lost)
+				m.mu.Unlock()
+			}
+			SeedEventsForTest(t, st, ctx, 1000, []core.Event{c.after})
+			steps := auditTailStart(t, ctx, st, c.corrections)
+			if steps.full() != lose || slices.Contains(steps, LifecycleAuditReadPrior) != lose {
+				t.Fatalf("%s: state lost=%t: steps=%v", c.name, lose, steps)
+			}
+			got := map[LifecycleCorrectionKey]bool{}
+			for _, key := range auditTailStoredKeys(t, m) {
+				got[key] = true
+			}
+			if want := auditTailExpected(m); !maps.Equal(got, want) {
+				t.Fatalf("%s: state lost=%t: corrected %v, the full audit finds %v", c.name, lose, got, want)
+			}
+			requireAuditTailIdle(t, ctx, st)
+		}
+	}
+}
+
 // auditTailLowWriter lets another writer in after each page.
 type auditTailLowWriter struct {
 	Backend

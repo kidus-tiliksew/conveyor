@@ -681,6 +681,7 @@ func runAuditTail(t *testing.T, x Fixture) {
 		{"Idle", runAuditTailIdle},
 		{"Task", runAuditTailTask},
 		{"Keys", runAuditTailKeys},
+		{"Named", runAuditTailNamed},
 		{"Cost", runAuditTailCost},
 		{"Race", runAuditTailRace},
 		{"Scope", runAuditTailScope},
@@ -766,6 +767,39 @@ func runAuditTailKeys(t *testing.T, x Fixture) {
 	requireIdleStart(t, x)
 }
 
+// runAuditTailNamed: a damaged ledger can hold a correction that names an event
+// ID before that event exists. The start that reads the correction finds no
+// violation, and the start that finds the violation still knows the correction.
+func runAuditTailNamed(t *testing.T, x Fixture) {
+	// The next event ID is not promised, so the case tries until the event gets
+	// the ID that its correction names.
+	for range 10 {
+		task := newAggregateTask(t, x)
+		startAudit(t, x, 0)
+		first := appendAudited(t, x, core.Event{TaskID: task.ID, Kind: "fixture.first"})
+		gap := appendAudited(t, x, core.Event{TaskID: task.ID, Kind: "fixture.second"}).ID - first.ID
+		target := first.ID + 3*gap
+		early := store.LifecycleCorrection{CorrectedEventID: target, Space: core.TaskLifecycle, Entity: task.ID,
+			From: string(core.TaskRunning), To: string(core.TaskClaiming), PriorState: string(core.TaskRunning), Reason: "edge is absent from the canonical table"}
+		requireOK(t, x.Backend.AppendEvent(correctionContext(x), core.Event{TaskID: task.ID, Kind: store.TaskHistoryCorrected, Payload: core.JSONPayload(early)}))
+		if trace := startAudit(t, x, 0); trace.full() || trace.count(store.LifecycleAuditAppend) != 0 {
+			t.Fatalf("the start that read the early correction took the steps %v, want the new events alone", trace.steps)
+		}
+		if edge := appendAudited(t, x, badTaskEdge(task.ID)); edge.ID != target {
+			startAudit(t, x, 1)
+			continue
+		}
+		if trace := startAudit(t, x, 0); trace.full() || trace.count(store.LifecycleAuditReadRecorded) != 1 {
+			t.Fatalf("the start that found the named event took the steps %v, want one read of the stored corrections", trace.steps)
+		}
+		requireOneCorrection(t, x, task.ID, early)
+		requireFullAudit(t, x, task.ID)
+		requireIdleStart(t, x)
+		return
+	}
+	t.Fatal("no event got the ID that its early correction named")
+}
+
 // runAuditTailCost: the same change after a short and after a long history
 // reads the same number of rows in every step.
 func runAuditTailCost(t *testing.T, x Fixture) {
@@ -795,18 +829,28 @@ func runAuditTailCost(t *testing.T, x Fixture) {
 			requireOK(t, <-failed)
 		}
 	}
-	change := func() map[store.LifecycleAuditStep][]int {
+	change := func() [2]map[store.LifecycleAuditStep][]int {
 		t.Helper()
+		// A new task and a new order have no stored state. The question whether
+		// they have earlier events finds none and starts no full check.
 		task := newAggregateTask(t, x)
+		newAggregateOrder(t, x)
 		appendAudited(t, x, badTaskEdge(task.ID))
-		startAudit(t, x, 1)
+		added := startAudit(t, x, 1)
+		if added.full() || !slices.Equal(added.rows[store.LifecycleAuditReadPrior], []int{0, 0}) || !slices.Equal(added.rows[store.LifecycleAuditReadStates], []int{0}) {
+			t.Fatalf("a new task and a new order took the steps %v and rows %v, want no state, no earlier event and no full check", added.steps, added.rows)
+		}
 		requireIdleStart(t, x)
 		appendAudited(t, x, badTaskEdge(task.ID))
 		trace := startAudit(t, x, 2)
 		requireDelta(t, trace, 1, 1, 1)
-		return trace.rows
+		if trace.count(store.LifecycleAuditReadPrior) != 0 {
+			t.Fatalf("a task with a stored state took the steps %v, want no question about earlier events", trace.steps)
+		}
+		return [2]map[store.LifecycleAuditStep][]int{added.rows, trace.rows}
 	}
 	grow(8)
+	startAudit(t, x, 0)
 	short := change()
 	grow(512)
 	startAudit(t, x, 0)

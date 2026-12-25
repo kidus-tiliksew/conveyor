@@ -33,7 +33,12 @@ const (
 	lifecycleAuditMaxIDSQL        = `SELECT COALESCE(max(id),0) FROM events WHERE workspace_id=$1`
 	lifecycleAuditKeysSQL         = `SELECT id,COALESCE(task_id,''),COALESCE(job_id,''),kind FROM events WHERE workspace_id=$1 AND id>$2 AND id<=$3`
 	lifecycleAuditPrefixSQL       = `SELECT count(*) FROM events WHERE workspace_id=$1 AND task_id IS NOT NULL AND kind=ANY($2) AND id<=$3 AND (at,id)<=($4,$5)`
-	lifecycleAuditHistorySQL      = `SELECT id,task_id,COALESCE(job_id,''),kind,payload_json,at FROM events
+	// An exact count, not an existence test: a planner that expects an early
+	// match walks the whole workspace when there is none. The indexes on task_id
+	// and job_id reach only the events of the named entities.
+	lifecycleAuditPriorTasksSQL  = `SELECT count(*) FROM events WHERE workspace_id=$1 AND id<=$2 AND kind=ANY($3) AND task_id=ANY($4)`
+	lifecycleAuditPriorOrdersSQL = `SELECT count(*) FROM events WHERE workspace_id=$1 AND id<=$2 AND kind=ANY($3) AND task_id IS NOT NULL AND job_id=ANY($4)`
+	lifecycleAuditHistorySQL     = `SELECT id,task_id,COALESCE(job_id,''),kind,payload_json,at FROM events
 WHERE workspace_id=$1 AND task_id IS NOT NULL AND kind=ANY($2) AND id>$3 AND id<=$4`
 	lifecycleAuditBehindSQL = ` AND (at,id)>($5,$6)`
 	lifecycleAuditOrderSQL  = ` ORDER BY at,id`
@@ -119,6 +124,15 @@ func (t lifecycleAuditTx) Keys(ctx context.Context, after, through int64, each f
 
 func (t lifecycleAuditTx) CountHistory(ctx context.Context, through int64, cursor store.LifecycleAuditCursor) (count int64, err error) {
 	err = t.tx.QueryRow(ctx, lifecycleAuditPrefixSQL, t.workspace, store.LifecycleAuditEventKinds(), through, cursor.At, cursor.ID).Scan(&count)
+	return count, err
+}
+
+func (t lifecycleAuditTx) CountPrior(ctx context.Context, through int64, space core.LifecycleSpace, ids []string) (count int64, err error) {
+	query := lifecycleAuditPriorOrdersSQL
+	if space == core.TaskLifecycle {
+		query = lifecycleAuditPriorTasksSQL
+	}
+	err = t.tx.QueryRow(ctx, query, t.workspace, through, store.LifecycleAuditSpaceKinds(space), ids).Scan(&count)
 	return count, err
 }
 

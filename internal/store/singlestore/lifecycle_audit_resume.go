@@ -33,10 +33,16 @@ SELECT 1 AS source,position AS n,0 AS highest FROM task_event_positions WHERE wo
 	lifecycleAuditVisibleSQL      = `SELECT COUNT(*) FROM task_event_witnesses w
 JOIN events_columnstore e FORCE INDEX (events_task_event_idx) ON e.event_shard_key=w.event_shard_key AND e.workspace_id=w.workspace_id AND e.id=w.event_id
 WHERE w.workspace_id=? AND w.position>? AND w.position<=?`
-	lifecycleAuditMaxIDSQL   = `SELECT COALESCE(MAX(id),0) FROM events_columnstore WHERE workspace_id=?`
-	lifecycleAuditKeysSQL    = `SELECT id,COALESCE(task_id,''),COALESCE(job_id,''),kind FROM events_columnstore WHERE workspace_id=? AND id>? AND id<=?`
-	lifecycleAuditPrefixSQL  = `SELECT COUNT(*) FROM events_columnstore WHERE workspace_id=? AND task_id IS NOT NULL AND id<=? AND (at<? OR (at=? AND id<=?)) AND kind IN (`
-	lifecycleAuditHistorySQL = `SELECT id,task_id,COALESCE(job_id,''),kind,payload_json,at FROM events_columnstore
+	lifecycleAuditMaxIDSQL  = `SELECT COALESCE(MAX(id),0) FROM events_columnstore WHERE workspace_id=?`
+	lifecycleAuditKeysSQL   = `SELECT id,COALESCE(task_id,''),COALESCE(job_id,''),kind FROM events_columnstore WHERE workspace_id=? AND id>? AND id<=?`
+	lifecycleAuditPrefixSQL = `SELECT COUNT(*) FROM events_columnstore WHERE workspace_id=? AND task_id IS NOT NULL AND id<=? AND (at<? OR (at=? AND id<=?)) AND kind IN (`
+	// The hash index on task_id reaches a task's events. job_id has no index in
+	// this table, so a new order costs a look at the kind, id and job_id columns
+	// of the workspace, and never at a payload.
+	lifecycleAuditPriorSQL       = `SELECT COUNT(*) FROM events_columnstore WHERE workspace_id=? AND id<=? AND kind IN (`
+	lifecycleAuditPriorTasksSQL  = ` AND task_id IN (`
+	lifecycleAuditPriorOrdersSQL = ` AND task_id IS NOT NULL AND job_id IN (`
+	lifecycleAuditHistorySQL     = `SELECT id,task_id,COALESCE(job_id,''),kind,payload_json,at FROM events_columnstore
 WHERE workspace_id=? AND task_id IS NOT NULL AND id>? AND id<=? AND kind IN (`
 	lifecycleAuditBehindSQL = ` AND (at>? OR (at=? AND id>?))`
 	lifecycleAuditOrderSQL  = ` ORDER BY at,id`
@@ -178,6 +184,27 @@ func (t lifecycleAuditTx) CountHistory(ctx context.Context, through int64, curso
 	marks, args := lifecycleAuditMarks(store.LifecycleAuditEventKinds(), []any{t.workspace, through, cursor.At, cursor.At, cursor.ID})
 	err = t.tx.QueryRowContext(ctx, lifecycleAuditPrefixSQL+marks, args...).Scan(&count)
 	return count, err
+}
+
+func lifecycleAuditPriorStatement(ws string, through int64, space core.LifecycleSpace, ids []string) (string, []any) {
+	kinds, args := lifecycleAuditMarks(store.LifecycleAuditSpaceKinds(space), []any{ws, through})
+	entities := lifecycleAuditPriorOrdersSQL
+	if space == core.TaskLifecycle {
+		entities = lifecycleAuditPriorTasksSQL
+	}
+	marks, args := lifecycleAuditMarks(padStrings(ids), args)
+	return lifecycleAuditPriorSQL + kinds + entities + marks, args
+}
+
+func (t lifecycleAuditTx) CountPrior(ctx context.Context, through int64, space core.LifecycleSpace, ids []string) (int64, error) {
+	for batch := range slices.Chunk(ids, queryBucketSizes[len(queryBucketSizes)-1]) {
+		var count int64
+		query, args := lifecycleAuditPriorStatement(t.workspace, through, space, batch)
+		if err := t.tx.QueryRowContext(ctx, query, args...).Scan(&count); err != nil || count > 0 {
+			return count, err
+		}
+	}
+	return 0, nil
 }
 
 func (t lifecycleAuditTx) Recorded(ctx context.Context) (map[store.LifecycleCorrectionKey]bool, error) {

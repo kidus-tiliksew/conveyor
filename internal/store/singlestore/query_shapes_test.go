@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
 
@@ -120,5 +121,16 @@ func TestAuditTailQueries(t *testing.T) {
 	rest, args := lifecycleAuditHistoryStatement("ws", store.LifecycleAuditRange{Through: 9, Cursor: store.LifecycleAuditCursor{At: at, ID: 3}})
 	if !strings.HasSuffix(rest, " AND (at>? OR (at=? AND id>?)) ORDER BY at,id") || len(args) != 3+kinds+3 || strings.Count(rest, "?") != len(args) || args[len(args)-3] != at || args[len(args)-1] != int64(3) {
 		t.Errorf("read behind a cursor=%q %v", rest, args)
+	}
+
+	// The question about earlier events names the entities, their kinds and the
+	// floor, and it widens in the fixed buckets.
+	for space, column := range map[core.LifecycleSpace]string{core.TaskLifecycle: " AND task_id IN (", core.WorkOrderLifecycle: " AND job_id IN ("} {
+		own := store.LifecycleAuditSpaceKinds(space)
+		prior, args := lifecycleAuditPriorStatement("ws", 9, space, []string{"a", "b"})
+		if !strings.HasPrefix(prior, "SELECT COUNT(*) FROM events_columnstore WHERE workspace_id=? AND id<=? AND kind IN (") || !strings.HasSuffix(prior, column+"?,?,?,?)") ||
+			strings.Contains(prior, "payload_json") || len(args) != 2+len(own)+4 || strings.Count(prior, "?") != len(args) || args[1] != int64(9) || args[2] != own[0] || args[2+len(own)] != "a" {
+			t.Errorf("earlier events of a %s=%q %v", space, prior, args)
+		}
 	}
 }

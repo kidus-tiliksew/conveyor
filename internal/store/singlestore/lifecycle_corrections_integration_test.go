@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"maps"
 	"strings"
 	"testing"
 	"time"
@@ -502,6 +503,66 @@ func runAuditTailIntegration(t *testing.T, st *Store) {
 			}
 			if steps := auditTailStart(t, st, ctx, 1); steps[store.LifecycleAuditReadMaxID] == nil || steps[store.LifecycleAuditReadKeys] != nil {
 				t.Fatalf("steps=%v after %q, want a full check", steps, change)
+			}
+		}
+	})
+
+	// A stored state can be lost while the mark is good. The change is then not
+	// judged as the first event of a new task or order.
+	t.Run("AuditTailLostState", func(t *testing.T) {
+		for _, c := range []struct {
+			space       core.LifecycleSpace
+			corrections int
+		}{{core.TaskLifecycle, 1}, {core.WorkOrderLifecycle, 0}} {
+			ctx, ws, task := workspace(t)
+			job := task.ID + "-order"
+			if err := st.CreateJob(ctx, core.Job{ID: job, TaskID: task.ID, Stage: core.StageImplement, State: core.JobPending}); err != nil {
+				t.Fatal(err)
+			}
+			auditTailAppend(t, st, ctx, core.Event{TaskID: task.ID, JobID: job, Kind: "work_order.created", Payload: core.JSONPayload(map[string]any{"state": core.WorkOrderQueued})})
+			auditTailStart(t, st, ctx, 0)
+			mark := auditTailMark(t, st, ws)
+			result, err := st.db.ExecContext(ctx, `DELETE FROM lifecycle_audit_states WHERE workspace_id=? AND space=?`, ws, string(c.space))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n, err := result.RowsAffected(); err != nil || n != 1 {
+				t.Fatalf("%d states of %s lost err=%v, want 1", n, c.space, err)
+			}
+			if after := auditTailMark(t, st, ws); after != mark {
+				t.Fatalf("the mark changed from %s to %s", mark, after)
+			}
+			change := core.Event{TaskID: task.ID, JobID: job, Kind: "work_order.claimed"}
+			if c.space == core.TaskLifecycle {
+				change = auditTailMove(task.ID, core.TaskQueued, core.TaskRunning)
+			}
+			auditTailAppend(t, st, ctx, change)
+			steps := auditTailStart(t, st, ctx, c.corrections)
+			if prior := steps[store.LifecycleAuditReadPrior]; len(prior) != 1 || prior[0] == 0 || steps[store.LifecycleAuditReadMaxID] == nil {
+				t.Fatalf("a lost %s state took the steps %v, want its earlier events found and then a full check", c.space, steps)
+			}
+			events, err := st.ListEvents(ctx, task.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want, got := map[store.LifecycleCorrectionKey]bool{}, map[store.LifecycleCorrectionKey]bool{}
+			for _, pending := range store.PendingLifecycleCorrections(store.AuditLifecycleHistory(events), nil) {
+				want[pending.Correction.Key()] = true
+			}
+			for _, event := range events {
+				if event.Kind == store.TaskHistoryCorrected {
+					key, err := store.DecodeLifecycleCorrectionKey(event.Payload)
+					if err != nil {
+						t.Fatal(err)
+					}
+					got[key] = true
+				}
+			}
+			if len(want) != c.corrections || !maps.Equal(got, want) {
+				t.Fatalf("corrected %v after a lost %s state, the full audit finds %v", got, c.space, want)
+			}
+			if steps := auditTailStart(t, st, ctx, 0); len(steps) != 2 {
+				t.Fatalf("steps=%v, want the full check to cover everything", steps)
 			}
 		}
 	})

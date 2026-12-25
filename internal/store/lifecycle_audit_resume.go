@@ -86,6 +86,7 @@ const (
 	LifecycleAuditReadPrefix   LifecycleAuditStep = "prefix"
 	LifecycleAuditReadRecorded LifecycleAuditStep = "recorded"
 	LifecycleAuditReadStates   LifecycleAuditStep = "states"
+	LifecycleAuditReadPrior    LifecycleAuditStep = "prior"
 	LifecycleAuditReadHistory  LifecycleAuditStep = "history"
 	LifecycleAuditAppend       LifecycleAuditStep = "append"
 	LifecycleAuditSaveStates   LifecycleAuditStep = "save-states"
@@ -288,6 +289,10 @@ type LifecycleAuditTx interface {
 	// States returns the stored rows of a generation: those of the entities, or
 	// every one when all is true.
 	States(ctx context.Context, generation string, entities []LifecycleAuditEntity, all bool) ([]LifecycleAuditState, error)
+	// CountPrior counts the audited events of these entities of one space whose
+	// ID is at most through. It reads no payload, and it may stop at the first
+	// batch of entities that has one.
+	CountPrior(ctx context.Context, through int64, space core.LifecycleSpace, ids []string) (int64, error)
 	// History passes the range's audited events by ascending (at, id) from one
 	// read, until each returns false.
 	History(ctx context.Context, events LifecycleAuditRange, each func(core.Event) (bool, error)) error
@@ -416,6 +421,15 @@ func lifecycleAuditEntityOf(taskID, jobID, kind string) (LifecycleAuditEntity, b
 	}
 	_, audited := workOrderEventCommands[kind]
 	return LifecycleAuditEntity{Space: core.WorkOrderLifecycle, ID: jobID}, audited && jobID != ""
+}
+
+// LifecycleAuditSpaceKinds returns, sorted, the audited kinds that belong to the
+// entities of one space.
+func LifecycleAuditSpaceKinds(space core.LifecycleSpace) []string {
+	return slices.DeleteFunc(LifecycleAuditEventKinds(), func(kind string) bool {
+		entity, _ := lifecycleAuditEntityOf("", "", kind)
+		return entity.Space != space
+	})
 }
 
 // lifecycleAuditFolder is the audit fold with the last event of each entity.
@@ -556,6 +570,37 @@ func (r *lifecycleAuditRun) states(ctx context.Context, generation string, entit
 	return states, true, nil
 }
 
+// newEntities reports whether every entity without a stored state is new to the
+// audit. An entity with a judged event always has a state, so one with an
+// audited event at or below the floor has lost it. Folding on would judge its
+// next event against no state and hide that from every later start.
+func (r *lifecycleAuditRun) newEntities(ctx context.Context, floor int64, wanted map[LifecycleAuditEntity]bool, states []LifecycleAuditState) (bool, error) {
+	stored := map[LifecycleAuditEntity]bool{}
+	for _, state := range states {
+		stored[state.Entity] = true
+	}
+	missing := map[core.LifecycleSpace][]string{}
+	for entity := range wanted {
+		if !stored[entity] {
+			missing[entity.Space] = append(missing[entity.Space], entity.ID)
+		}
+	}
+	for _, space := range []core.LifecycleSpace{core.TaskLifecycle, core.WorkOrderLifecycle} {
+		if len(missing[space]) == 0 {
+			continue
+		}
+		prior, err := r.tx.CountPrior(ctx, floor, space, missing[space])
+		if err != nil {
+			return false, err
+		}
+		r.page.observe(LifecycleAuditReadPrior, int(prior))
+		if prior > 0 {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 // delta judges the events the mark does not cover. It returns false, with
 // nothing written, when it cannot prove which events those are.
 func (r *lifecycleAuditRun) delta(ctx context.Context, head lifecycleAuditHead, now LifecycleAuditCounters) (int, bool, error) {
@@ -605,15 +650,19 @@ func (r *lifecycleAuditRun) delta(ctx context.Context, head lifecycleAuditHead, 
 		if states, trusted, err = r.states(ctx, head.Generation, wanted, false); err != nil || !trusted {
 			return 0, false, err
 		}
+		if trusted, err = r.newEntities(ctx, head.Floor, entities, states); err != nil || !trusted {
+			return 0, false, err
+		}
 	}
 	folder := newLifecycleAuditFolder(states)
 	recorded := map[LifecycleCorrectionKey]bool{}
+	named := head.MaxCorrected
 	var judged int64
 	ordered := true
 	if err := r.history(ctx, LifecycleAuditRange{After: head.Floor, Through: now.highest, Corrections: true}, func(event core.Event) (bool, error) {
 		if event.Kind == TaskHistoryCorrected {
 			key, err := DecodeLifecycleCorrectionKey(event.Payload)
-			recorded[key] = true
+			recorded[key], named = true, max(named, key.EventID)
 			return true, err
 		}
 		judged++
@@ -630,7 +679,9 @@ func (r *lifecycleAuditRun) delta(ctx context.Context, head lifecycleAuditHead, 
 	}
 	// A correction follows the event it names, so the corrections of new events
 	// are new themselves. An older one can still name an ID above the floor
-	// when a damaged ledger holds it, and then every stored key counts.
+	// when a damaged ledger holds it, and then every stored key counts. The
+	// bound here is the one of the earlier corrections, because this read already
+	// holds the keys of the new ones.
 	for _, violation := range folder.fold.Violations() {
 		if violation.EventID <= head.MaxCorrected {
 			stored, err := r.recorded(ctx)
@@ -643,6 +694,7 @@ func (r *lifecycleAuditRun) delta(ctx context.Context, head lifecycleAuditHead, 
 	}
 	head.Counters = now
 	head.Floor = max(head.Floor, now.highest)
+	head.MaxCorrected = named
 	// An event that was visible before its counter could have taken the place of
 	// one below the floor in the comparison above, so the counters must not have
 	// moved.
@@ -999,6 +1051,17 @@ func (p *memoryLifecyclePage) CountHistory(_ context.Context, through int64, cur
 	kinds, count := LifecycleAuditEventKinds(), int64(0)
 	p.each(nil, func(event *core.Event) {
 		if event.ID <= through && slices.Contains(kinds, event.Kind) && !cursor.before(LifecycleAuditCursor{At: event.At, ID: event.ID}) {
+			count++
+		}
+	})
+	return count, nil
+}
+
+func (p *memoryLifecyclePage) CountPrior(_ context.Context, through int64, space core.LifecycleSpace, ids []string) (int64, error) {
+	count := int64(0)
+	p.each(nil, func(event *core.Event) {
+		entity, folded := lifecycleAuditEntityOf(event.TaskID, event.JobID, event.Kind)
+		if folded && event.ID <= through && entity.Space == space && slices.Contains(ids, entity.ID) {
 			count++
 		}
 	})
