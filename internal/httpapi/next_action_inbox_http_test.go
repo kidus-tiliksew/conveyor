@@ -1204,7 +1204,8 @@ func inboxKeys(t *testing.T, items []map[string]json.RawMessage) []string {
 			t.Fatalf("band of %v: %v", item, err)
 		}
 		if (band == "feedback") != (item["report"] != nil) || (item["report"] != nil && (item["task"] != nil || item["proposal"] != nil || string(item["kind"]) != `"feedback_report"`)) {
-			t.Fatalf("band %s item = %v", band, item)
+			raw, _ := json.Marshal(item)
+			t.Fatalf("band %s item = %s", band, raw)
 		}
 		for _, member := range []string{"task", "proposal", "report"} {
 			if item[member] == nil {
@@ -1247,7 +1248,10 @@ func TestInboxFeedbackBandMixed(t *testing.T) {
 	h.server.Store = st
 	h.server.attention.clock = h.clock
 
+	// Linking has ended, so no background job changes the report between the
+	// two reads that the cases below compare.
 	watcher := h.storeReport("oldest", nil)
+	h.endLinking(watcher, nil, nil)
 	reply, _ := h.storeReplyMessage(h.crate("Spring"), store.ReplyMessageProblem, "The export button does nothing")
 	later := h.clock().Add(24 * time.Hour)
 	create := func(id, title string, state core.TaskState, gate core.GateKind) {

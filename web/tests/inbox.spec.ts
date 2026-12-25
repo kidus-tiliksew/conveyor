@@ -1883,10 +1883,6 @@ test('with no decisions the header and the automatic groups follow the band, and
     oneAct: RegExp[]
     factory: RegExp[]
     logs: number
-    // What the review list says when it is empty, or the reports it holds.
-    empty?: [title: string, text: string]
-    reports?: string[]
-    query?: string
     // Run the visibility checks at every width.
     widths?: boolean
   }[] = [
@@ -1932,44 +1928,6 @@ test('with no decisions the header and the automatic groups follow the band, and
       logs: 1,
     },
     { name: 'empty', items: [], acts: [], header: nothing, headings: [], oneAct: [], factory: [], logs: 0 },
-    // While only feedback waits, no view says that nothing needs the person.
-    ...(
-      [
-        { query: '', header: 'Nothing urgent', reports: [REPORT_A] },
-        { query: '?band=feedback', header: 'No urgent feedback', reports: [REPORT_A] },
-        {
-          query: '?band=decisions',
-          header: 'Nothing urgent',
-          empty: ['No decisions are waiting.', 'Open Feedback to see what waits for you.'],
-        },
-        {
-          query: '?document=req-gone&tier=requirement',
-          header: 'Nothing urgent',
-          empty: ['Nothing matches this filter', 'Select Show all to see every item.'],
-        },
-      ] as { query: string; header: string; reports?: string[]; empty?: [string, string] }[]
-    ).map((view) => ({
-      ...view,
-      name: `feedback only ${view.query}`,
-      items: [reportItem(servedReport(REPORT_A), '2026-11-27T11:00:00Z')],
-      acts: [],
-      headings: [],
-      oneAct: [],
-      factory: [],
-      logs: 0,
-    })),
-    {
-      name: 'decisions only, feedback view',
-      query: '?band=feedback',
-      items: full.items.filter((item) => item.band === 'decisions'),
-      acts: [],
-      header: 'No urgent feedback',
-      headings: [],
-      oneAct: [],
-      factory: [],
-      logs: 0,
-      empty: ['No feedback is waiting.', 'Open Decisions to see what waits for you.'],
-    },
   ]
   for (const entry of cases) {
     await test.step(entry.name, async () => {
@@ -1980,25 +1938,17 @@ test('with no decisions the header and the automatic groups follow the band, and
       fixture.acts = entry.acts
       fixture.operatorDecisions = 0
       await serve(page, fixture)
-      await page.goto(`/w/demo/inbox${entry.query ?? ''}`)
+      await page.goto('/w/demo/inbox')
 
       // The header is visible, not merely mounted.
       const summary = page.locator('[data-inbox-summary]')
       await expect(summary).toHaveText(entry.header)
       await expect(summary).toBeVisible()
       const empty = page.locator('[data-no-decisions]')
-      if (entry.reports) {
-        await expect(decisionRows(page)).toHaveCount(entry.reports.length)
-        expect(await reviewHeadings(page)).toEqual([`Feedback ${entry.reports.length}`])
-        await expect(reportDetail(page).locator(`[data-report-card="${entry.reports[0]}"]`)).toBeVisible()
-        await expect(empty).toHaveCount(0)
-      } else {
-        const [title, text] = entry.empty ?? [
-          "You're clear",
-          'No decisions or feedback are waiting. Conveyor will put the next one here.',
-        ]
-        await expect(empty.locator('p')).toHaveText([title, text])
-      }
+      await expect(empty.locator('p')).toHaveText([
+        "You're clear",
+        'No decisions or feedback are waiting. Conveyor will put the next one here.',
+      ])
       await expect(page.getByRole('region', { name: 'Blocked' })).toHaveCount(
         entry.items.some((item) => item.band === 'blocked') ? 1 : 0,
       )
@@ -2054,6 +2004,48 @@ test('with no decisions the header and the automatic groups follow the band, and
       await page.close()
     })
   }
+
+  // While one of the two review bands has items, no view says that nothing
+  // needs the person, and an empty view names the band where something waits.
+  await test.step('one band has items', async () => {
+    const page = await context.newPage()
+    await installBoundedDetail(page)
+    const fixture = decisionsFixture()
+    const waiting = {
+      feedback: [reportItem(servedReport(REPORT_A), '2026-11-27T11:00:00Z')] as Fixture['items'],
+      decisions: full.items.filter((item) => item.band === 'decisions'),
+    }
+    fixture.acts = []
+    await serve(page, fixture)
+    const summary = page.locator('[data-inbox-summary]')
+    const text = page.locator('[data-no-decisions] p')
+    const chip = (band: string) => page.locator(`[data-band-chip="${band}"]`)
+
+    fixture.items = waiting.feedback
+    await page.goto('/w/demo/inbox?document=req-gone&tier=requirement')
+    await expect(text).toHaveText(['Nothing matches this filter', 'Select Show all to see every item.'])
+    await expect(summary).toHaveText('Nothing urgent')
+    await page.getByRole('link', { name: 'Show all' }).click()
+    for (const [band, header] of [
+      ['all', 'Nothing urgent'],
+      ['feedback', 'No urgent feedback'],
+    ]) {
+      await chip(band).click()
+      await expect(summary).toHaveText(header)
+      expect(await reviewHeadings(page)).toEqual(['Feedback 1'])
+      await expect(reportDetail(page).locator(`[data-report-card="${REPORT_A}"]`)).toBeVisible()
+      await expect(text).toHaveCount(0)
+    }
+    await chip('decisions').click()
+    await expect(text).toHaveText(['No decisions are waiting.', 'Open Feedback to see what waits for you.'])
+    await expect(summary).toHaveText('Nothing urgent')
+
+    fixture.items = waiting.decisions
+    await page.goto('/w/demo/inbox?band=feedback')
+    await expect(text).toHaveText(['No feedback is waiting.', 'Open Decisions to see what waits for you.'])
+    await expect(summary).toHaveText('No urgent feedback')
+    await page.close()
+  })
 })
 
 // A document read as the server answers it: the current version as an object
@@ -2704,22 +2696,23 @@ test.describe('reports from production in the Inbox', () => {
       )
     })
     await test.step('the keys cross the band boundary in Everything and stop at the ends of the rows shown', async () => {
-      const walks: { query: string; start: string; keys: string[]; ends: string[] }[] = [
+      const walks: { band: string; start: string; keys: string[]; ends: string[] }[] = [
         {
-          query: '',
+          band: 'all',
           start: 'T-mid',
           keys: ['j', 'j', 'j', 'k', 'ArrowUp', 'ArrowDown'],
           ends: [REPORT_A, REPORT_B, REPORT_B, REPORT_A, 'T-mid', REPORT_A],
         },
-        { query: 'band=feedback&', start: REPORT_A, keys: ['k', 'j', 'j'], ends: [REPORT_A, REPORT_B, REPORT_B] },
-        { query: 'band=decisions&', start: 'T-mid', keys: ['j', 'k'], ends: ['T-mid', 'T-alpha'] },
+        { band: 'feedback', start: REPORT_A, keys: ['k', 'j', 'j'], ends: [REPORT_A, REPORT_B, REPORT_B] },
+        { band: 'decisions', start: 'T-mid', keys: ['j', 'k'], ends: ['T-mid', 'T-alpha'] },
       ]
       for (const walk of walks) {
-        await page.goto(`/w/demo/inbox?${walk.query}selected=${walk.start}`)
+        await page.locator(`[data-band-chip="${walk.band}"]`).click()
+        await reportRow(page, walk.start).click()
         await expect(reportRow(page, walk.start)).toHaveAttribute('aria-current', /.+/)
         for (const [index, key] of walk.keys.entries()) {
           await page.keyboard.press(key)
-          await expect.poll(selected, `${walk.query} ${index} ${key}`).toBe(walk.ends[index])
+          await expect.poll(selected, `${walk.band} ${index} ${key}`).toBe(walk.ends[index])
           await expect(reportRow(page, walk.ends[index])).toHaveAttribute('aria-current', /.+/)
         }
         // The last move put the focus on the row it selected.
@@ -2729,12 +2722,18 @@ test.describe('reports from production in the Inbox', () => {
     await test.step('on a phone a link opens the report detail, and Back returns to the list shown', async () => {
       await page.setViewportSize({ width: 375, height: 900 })
       for (const view of [
-        { query: '', back: 'Back to the Inbox', rows: 5 },
-        { query: 'band=feedback&', back: 'Back to feedback', rows: 2 },
-        { query: 'band=decisions&', back: 'Back to decisions', rows: 3 },
+        { band: 'all', id: REPORT_B, back: 'Back to the Inbox', rows: 5 },
+        { band: 'feedback', id: REPORT_B, back: 'Back to feedback', rows: 2 },
+        { band: 'decisions', id: 'T-mid', back: 'Back to decisions', rows: 3 },
       ]) {
-        const id = view.query.includes('decisions') ? 'T-mid' : REPORT_B
-        await page.goto(`/w/demo/inbox?${view.query}selected=${id}`)
+        const { id } = view
+        // The address a notification sends opens the first detail, and a
+        // click on the row opens the others.
+        if (view.band === 'all') await page.goto(`/w/demo/inbox?selected=${id}`)
+        else {
+          await page.locator(`[data-band-chip="${view.band}"]`).click()
+          await reportRow(page, id).click()
+        }
         await expect(decisionDetail(page).locator('[data-detail-title]')).toBeFocused()
         await expect(reportRow(page, id)).toBeHidden()
         const back = page.locator('[data-inbox-back]')
