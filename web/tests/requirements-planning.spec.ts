@@ -1413,7 +1413,12 @@ const confirmRows: ConfirmRow[] = [
       await expect(at.page.getByRole('button', { name: /^Confirm version/ })).toHaveCount(0)
       at.failReads = false
       at.refusal = undefined
+      const again = heldUntilReleased()
+      at.holdRead = again.held
       await refresh.click()
+      await expect(refresh, 'the failure stays while the next read runs').toHaveAttribute('aria-disabled', 'true')
+      await expect(failure).toBeVisible()
+      again.release()
       await expect(failure).toHaveCount(0)
       expect(at.log).toEqual(['confirm 4', 'failed read', 'failed read', 'read'])
 

@@ -231,7 +231,8 @@ export function useVersionConfirm({
       refresh(sent.target, { here: sent.place === place, refusalOpen: openRefusal.current === sent.target }),
   })
   const reloading = Boolean(read && reload?.place === place && read.dataUpdatedAt === reload.since)
-  const reloadFailed = reloading && read?.isError && !read.isFetching
+  // The failure stays while the next read runs, so its button keeps the focus.
+  const reloadFailed = reloading && read?.isError
   const settling = send.isPending && send.variables.place === place
   const busy = phase.name !== 'closed' || reloading || settling
 
@@ -341,7 +342,12 @@ export function useVersionConfirm({
                     <span>
                       {errorMessage(read?.error, 'Could not load this document.')} Refresh it before you confirm again.
                     </span>
-                    <Button variant="secondary" size="sm" onClick={() => void read?.refetch()}>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      aria-disabled={read?.isFetching}
+                      onClick={() => !read?.isFetching && void read?.refetch()}
+                    >
                       <RotateCcw aria-hidden /> Refresh
                     </Button>
                   </div>
