@@ -3086,13 +3086,11 @@ test.describe('reports from production in the Inbox', () => {
   })
 })
 
-// The order of events on the Inbox page for a selected report (review
-// finding 2; component-next-action invariant 37; req-operator-next-action
-// AC-2.10). The report follows the decisions: T-zeta, T-alpha, T-mid, report
-// A, report B. Its next surviving neighbour in the order the person saw is
-// report B; the stale-selection fallback is the first item, T-zeta; the
-// selection a person makes meanwhile is T-alpha. Every act request waits
-// until the `answer` step.
+// The order of events on the Inbox page for a selected report. The report
+// follows the decisions: T-zeta, T-alpha, T-mid, report A, report B. Its next
+// surviving neighbour in the order the person saw is report B; the
+// stale-selection fallback is the first item, T-zeta; the selection a person
+// makes meanwhile is T-alpha. Every act request waits until the `answer` step.
 type OrderStep = 'send' | 'answer 200' | 'answer 409'
 type OrderEnd = 'neighbour' | 'fallback'
 
