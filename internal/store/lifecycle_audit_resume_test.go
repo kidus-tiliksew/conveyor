@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"maps"
 	"math/rand"
-	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -529,9 +528,14 @@ func TestAuditTailBusy(t *testing.T) {
 		rank--
 		SeedEventsForTest(t, st, ctx, 1000, []core.Event{{ID: rank, TaskID: "other", Kind: "fixture.low", At: time.Now()}})
 	}}
-	written, err = ResumeLifecycleHistoryCorrections(ctx, low, LifecycleAuditOptions{PartEvents: 2})
-	if !errors.Is(err, ErrLifecycleAuditUnfinished) || written != 0 || passes < 2 {
-		t.Fatalf("written=%d err=%v pages=%d, want an unfinished check", written, err, passes)
+	begun := 0
+	written, err = ResumeLifecycleHistoryCorrections(ctx, low, LifecycleAuditOptions{PartEvents: 2, Observe: func(step LifecycleAuditStep, _ int) {
+		if step == LifecycleAuditReadMaxID {
+			begun++
+		}
+	}})
+	if !errors.Is(err, ErrLifecycleAuditUnfinished) || written != 0 || passes < 2 || begun != 2 {
+		t.Fatalf("written=%d err=%v pages=%d full checks=%d, want an unfinished check after two", written, err, passes, begun)
 	}
 	m.mu.RLock()
 	head := decodeLifecycleAuditHead(m.lifecycleAudits[auditTailWorkspace].mark, auditTailWorkspace, lifecycleAuditRulesDigest)
@@ -541,6 +545,44 @@ func TestAuditTailBusy(t *testing.T) {
 	}
 	auditTailStart(t, ctx, st, 0)
 	requireAuditTailIdle(t, ctx, st)
+}
+
+// TestAuditTailPrefix: an event that joined the judged part of a stopped full
+// check makes the next start judge the history from its beginning, before it
+// reads on behind that part.
+func TestAuditTailPrefix(t *testing.T) {
+	for _, joins := range []bool{false, true} {
+		st, m, ctx := auditTailStore(t, "task", "other")
+		SeedEventsForTest(t, st, ctx, 1000, []core.Event{
+			auditTailMove(10, "task", 1, core.TaskRunning, core.TaskQueued, "stage.advance"), auditTailMove(20, "task", 3, core.TaskQueued, core.TaskRunning, "dispatch.start"),
+			auditTailMove(30, "task", 4, core.TaskRunning, core.TaskQueued, "stage.advance"), auditTailMove(40, "task", 5, core.TaskQueued, core.TaskRunning, "dispatch.start"),
+		})
+		stopped, stop := context.WithCancel(ctx)
+		reads := 0
+		_, err := ResumeLifecycleHistoryCorrections(stopped, st, LifecycleAuditOptions{PartEvents: 4, Observe: func(step LifecycleAuditStep, _ int) {
+			if step == LifecycleAuditReadHistory {
+				if reads++; reads == 2 {
+					stop()
+				}
+			}
+		}})
+		if !errors.Is(err, context.Canceled) || reads != 2 {
+			t.Fatalf("err=%v reads=%d, want an end in the second part", err, reads)
+		}
+		want := auditTailSteps{LifecycleAuditReadHead, LifecycleAuditReadPrefix, LifecycleAuditReadStates}
+		corrections := 0
+		if joins {
+			SeedEventsForTest(t, st, ctx, 1000, []core.Event{auditTailMove(5, "other", 2, core.TaskRunning, core.TaskClaiming, "")})
+			want, corrections = auditTailSteps{LifecycleAuditReadHead, LifecycleAuditReadPrefix, LifecycleAuditReadCounters, LifecycleAuditReadMaxID}, 1
+		}
+		if steps := auditTailStart(t, ctx, st, corrections); !slices.Equal(steps[:len(want)], want) {
+			t.Fatalf("an event joined=%t: steps=%v, want them to begin with %v", joins, steps, want)
+		}
+		if got := auditTailCorrections(t, m); len(got) != corrections {
+			t.Fatalf("corrected events=%v, want %d", got, corrections)
+		}
+		requireAuditTailIdle(t, ctx, st)
+	}
 }
 
 // auditTailLowWriter lets another writer in after each page.
@@ -666,7 +708,10 @@ func TestAuditTailSeeded(t *testing.T) {
 		tasks := []string{"a", "b", "c"}
 		st, m, ctx := auditTailStore(t, tasks...)
 		at, rank := 0, int64(1000)
-		covered := map[LifecycleCorrectionKey]bool{}
+		// A finished start must have corrected every violation of the ledger it
+		// saw. A start that stopped can have corrected any of its own, and an
+		// event that arrives before the next start can remove one of those.
+		required, allowed := map[LifecycleCorrectionKey]bool{}, map[LifecycleCorrectionKey]bool{}
 		used := map[int64]bool{}
 		for range 12 {
 			var events []core.Event
@@ -700,13 +745,36 @@ func TestAuditTailSeeded(t *testing.T) {
 				events = append(events, event)
 			}
 			SeedEventsForTest(t, st, ctx, 1<<41, events)
-			for key := range auditTailExpected(m) {
-				covered[key] = true
-			}
+			maps.Copy(allowed, auditTailExpected(m))
 			options := LifecycleAuditOptions{PartEvents: int64(1 + random.Intn(5))}
 			if random.Intn(2) == 0 {
 				options.PartEvents = 0
 			}
+			if random.Intn(3) == 0 {
+				// This start stops in some part. The next one goes on.
+				stopped, stop := context.WithCancel(ctx)
+				left := 1 + random.Intn(4)
+				partial := LifecycleAuditOptions{PartEvents: options.PartEvents, Observe: func(step LifecycleAuditStep, _ int) {
+					if step == LifecycleAuditReadHistory {
+						if left--; left == 0 {
+							stop()
+						}
+					}
+				}}
+				if _, err := ResumeLifecycleHistoryCorrections(stopped, st, partial); err != nil && !errors.Is(err, context.Canceled) {
+					t.Fatalf("seed %d: err=%v", seed, err)
+				}
+				stop()
+				// What it committed is part of the ledger the next start sees, and
+				// more events can arrive in between.
+				if id := rank; len(events) > 0 {
+					rank += 2
+					used[id] = true
+					SeedEventsForTest(t, st, ctx, 1<<41, []core.Event{auditTailMove(id, "a", random.Intn(at+1), core.TaskMerged, core.TaskRunning, "")})
+				}
+			}
+			maps.Copy(required, auditTailExpected(m))
+			maps.Copy(allowed, required)
 			written, err := ResumeLifecycleHistoryCorrections(ctx, st, options)
 			if err != nil {
 				t.Fatalf("seed %d: written=%d err=%v", seed, written, err)
@@ -718,8 +786,15 @@ func TestAuditTailSeeded(t *testing.T) {
 				}
 				got[key] = true
 			}
-			if !reflect.DeepEqual(got, covered) {
-				t.Fatalf("seed %d: corrected %v\nwant %v", seed, got, covered)
+			for key := range required {
+				if !got[key] {
+					t.Fatalf("seed %d: event %d has no correction for %q", seed, key.EventID, key.Reason)
+				}
+			}
+			for key := range got {
+				if !allowed[key] {
+					t.Fatalf("seed %d: event %d has a correction for %q that no full audit finds", seed, key.EventID, key.Reason)
+				}
 			}
 			requireAuditTailIdle(t, ctx, st)
 		}
