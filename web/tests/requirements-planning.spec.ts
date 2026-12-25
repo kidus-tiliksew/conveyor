@@ -1413,7 +1413,7 @@ test('reference documents upload safely, load history on demand, compare both si
   listFailure = 'The overview list is unavailable.'
   page.once('dialog', (dialog) => dialog.accept())
   await namesake.getByRole('button', { name: 'Delete' }).click()
-  await expect(namesake.getByRole('alert')).toContainText(listFailure)
+  await expect(namesake.getByRole('alert')).toContainText(`Could not load product overviews: ${listFailure}`)
   await expect(fileActions(namesake)).toHaveCount(2)
   for (const action of await fileActions(namesake).all()) await expect(action).toBeDisabled()
   listFailure = ''

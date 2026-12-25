@@ -269,7 +269,7 @@ export function RequirementsPage() {
   })
   const overviewListError = overviewList.error && (
     <OverviewListError
-      message={errorMessage(overviewList.error, 'Could not load product overviews.')}
+      reason={errorMessage(overviewList.error, 'No reason was given.')}
       retrying={overviewList.isFetching}
       retry={() => void overviewList.refetch()}
     />
@@ -290,7 +290,7 @@ export function RequirementsPage() {
                 onClick={() => setOpenOverview({ id: document.id })}
               />
             ))}
-            {!openOverviewDocument && overviewListError}
+            {!openOverviewDocument && overviewListError && <div className="px-2 py-1.5">{overviewListError}</div>}
             {overviewsLoaded && liveOverviews.length === 0 && (
               <DocumentTreeNote>Add a product overview, personas, or a glossary.</DocumentTreeNote>
             )}
@@ -463,10 +463,10 @@ function readOverviewAnchor(hash: string) {
   return match ? { id: match[1], version: Number(match[2]) } : undefined
 }
 
-function OverviewListError({ message, retrying, retry }: { message: string; retrying: boolean; retry: () => void }) {
+function OverviewListError({ reason, retrying, retry }: { reason: string; retrying: boolean; retry: () => void }) {
   return (
-    <div role="alert" className="my-2 flex flex-wrap items-center gap-2 px-2 text-xs text-failure">
-      <span className="min-w-0 break-words">{message}</span>
+    <div role="alert" className="flex flex-wrap items-center gap-2 text-xs text-failure">
+      <span className="min-w-0 break-words">Could not load product overviews: {reason}</span>
       <Button variant="outline" size="sm" disabled={retrying} onClick={retry}>
         <RotateCcw className="size-3.5" /> {retrying ? 'Loading…' : 'Try again'}
       </Button>
