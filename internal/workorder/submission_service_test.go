@@ -2154,10 +2154,16 @@ func TestSubmissionPublicAddress(t *testing.T) {
 			queue := &queueReads{Store: f.st}
 			f.service.Dispatcher.Store, f.service.PublicURL = queue, tc.publicURL
 			before := readSubmissionRecords(t, f.ctx, f.st, f.task, f.head)
-			// The empty call list also proves that GitHub was not asked.
-			f.refused(t, publicAddressRefusal(tc.reason))
+			result, err := f.submit(f.ctx)
+			if err == nil || result != nil {
+				t.Fatalf("result=%v err=%v", result, err)
+			}
+			checkLimitRefusal(t, err, publicAddressRefusal(tc.reason))
 			if after := readSubmissionRecords(t, f.ctx, f.st, f.task, f.head); !reflect.DeepEqual(after, before) || queue.count != 0 {
-				t.Fatalf("the refusal changed records or queued work (%d):\nbefore %+v\n after %+v", queue.count, before, after)
+				t.Errorf("the refusal changed records or queued work (%d): ratings %+v, events %d->%d", queue.count, after.Ratings, len(before.Events), len(after.Events))
+			}
+			if len(f.calls) != 0 || f.bodyWrites != 0 {
+				t.Fatalf("the refusal asked GitHub: %q and %d writes", f.calls, f.bodyWrites)
 			}
 			// The corrected address records the rating, the design, the pull
 			// request and the completion that the refusal must not leave.
