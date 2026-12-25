@@ -392,9 +392,9 @@ func invitationDeliveryLabels(values []string) []string {
 const memberLinkCanary = "cv_pat_canaryid_Ab3dE6gH9jK2mN5pQ8sT1vW4y"
 
 // memberLinkProbe sits between the server and the real store. It notes the
-// order of the steps, and it can fail the store's own issue step or the record
-// step. A failed step names the sign-in link in its error, as a careless
-// driver could.
+// order of the steps, and it can fail the grant, the store's own issue step or
+// the record step. A failed issue or record step names the sign-in link in its
+// error, as a careless driver could.
 type memberLinkProbe struct {
 	store.InvitationSessionStore
 	store.MembershipStore
@@ -403,15 +403,20 @@ type memberLinkProbe struct {
 	issued      []core.IssuedSignInLink
 	records     []string
 	beforeIssue func()
-	failIssue   bool
-	failLookup  bool
-	failRecord  bool
+	// beforeRecord, when set, runs before the store records an outcome.
+	beforeRecord func()
+	failGrant    bool
+	failIssue    bool
+	failLookup   bool
+	failRecord   bool
 }
 
 func (p *memberLinkProbe) GrantWorkspaceRole(ctx context.Context, email, workspaceID string, role core.WorkspaceRole) (core.MembershipGrant, error) {
-	granted, err := p.MembershipStore.GrantWorkspaceRole(ctx, email, workspaceID, role)
 	p.trace = append(p.trace, "grant")
-	return granted, err
+	if p.failGrant {
+		return core.MembershipGrant{}, errors.New("grant step broke with " + memberLinkCanary)
+	}
+	return p.MembershipStore.GrantWorkspaceRole(ctx, email, workspaceID, role)
 }
 
 func (p *memberLinkProbe) issue(ctx context.Context, act func(context.Context) (core.IssuedSignInLink, error)) (core.IssuedSignInLink, error) {
@@ -457,6 +462,9 @@ func (p *memberLinkProbe) Send(ctx context.Context, message mailer.Message) (mai
 func (p *memberLinkProbe) RecordInvitationDelivery(ctx context.Context, email, outcome string) error {
 	p.trace = append(p.trace, "record")
 	p.records = append(p.records, email+"|"+outcome)
+	if p.beforeRecord != nil {
+		p.beforeRecord()
+	}
 	if p.failRecord {
 		link := "no link"
 		if len(p.issued) > 0 {
@@ -703,21 +711,217 @@ func TestMemberLinkDeliveryMatrix(t *testing.T) {
 }
 
 // TestMemberLinkEmailAddress sends each request to a foreign host with a
-// forwarded protocol, as an operator could to receive a member's link. A
-// recovery email starts with the configured public address or is not sent. A
-// grant and a resend keep the address they used before, in every mail setting.
+// forwarded protocol, as a caller could to receive another person's link. Every
+// emailed link starts with the configured public address, and without that
+// address Conveyor sends no email. With email off, the answer keeps the
+// address that it used before.
 func TestMemberLinkEmailAddress(t *testing.T) {
 	const (
 		public, foreign = "https://conveyor.example", "https://foreign.example"
 		memberEmail     = "address-member@example.test"
-		notSent         = "recovery email: not sent because CONVEYOR_PUBLIC_URL is not set"
+		invitedEmail    = "address-invited@example.test"
+		notSent         = "sign-in email: not sent because CONVEYOR_PUBLIC_URL is not set"
+		generic         = "internal server error\n"
 	)
 	refusedMail := &mailer.SendError{Provider: mailer.ProviderSMTP, Class: mailer.Permanent, Reason: "the SMTP server refused the recipient", SMTPCode: 550}
+	// kind is the workspace event of the act.
 	acts := []memberLinkAct{
-		{name: "grant", email: "address-new@example.test", path: "/v1/workspaces/alpha/members", body: `{"email":"address-new@example.test","role":"viewer"}`, success: http.StatusCreated, role: "viewer"},
-		{name: "resend", email: "address-invited@example.test", path: "/v1/workspaces/alpha/invitations/address-invited@example.test/resend", success: http.StatusOK},
-		{name: "recovery", email: memberEmail, success: http.StatusOK},
+		{name: "grant", email: "address-new@example.test", path: "/v1/workspaces/alpha/members", body: `{"email":"address-new@example.test","role":"viewer"}`, kind: "workspace.membership_granted", success: http.StatusCreated, role: "viewer"},
+		{name: "resend", email: invitedEmail, path: "/v1/workspaces/alpha/invitations/" + invitedEmail + "/resend", kind: "workspace.invitation_resent", success: http.StatusOK},
+		{name: "recovery", email: memberEmail, kind: store.EventMemberRecoveryLinkSent, success: http.StatusOK},
 	}
+
+	type deployment struct {
+		*scopedInvitationHarness
+		probe  *memberLinkProbe
+		member core.IdentityUser
+		log    *lockedLogBuffer
+		// atIssue and atRecord run at the start of the store's own step.
+		atIssue, atRecord func()
+	}
+	// start serves a fresh deployment with one member and one invitation.
+	start := func(t *testing.T, address string, mailOn bool, mailErr error) *deployment {
+		t.Helper()
+		h := newScopedInvitationHarness(t)
+		member := h.person(memberEmail, map[string]core.WorkspaceRole{"alpha": core.WorkspaceRoleContributor, "beta": core.WorkspaceRoleViewer})
+		h.grant(invitedEmail, "alpha", core.WorkspaceRoleViewer)
+		probe := &memberLinkProbe{InvitationSessionStore: h.st, MembershipStore: h.st, mail: &fakeMailSender{err: mailErr}}
+		h.server.InvitationSessions, h.server.Memberships = probe, probe
+		h.server.InvitationDelivery = config.InvitationDelivery{PublicURL: address}
+		if mailOn {
+			h.server.MailSender = probe
+		}
+		return &deployment{scopedInvitationHarness: h, probe: probe, member: member, log: captureStandardLog(t)}
+	}
+	recovery := func(userID string) string { return "/v1/workspaces/alpha/members/" + userID + "/recovery-link" }
+	send := func(d *deployment, act memberLinkAct, token string) *httptest.ResponseRecorder {
+		path := act.path
+		if path == "" {
+			path = recovery(d.member.ID)
+		}
+		return d.call(http.MethodPost, "http://foreign.example"+path, act.body, map[string]string{"X-Forwarded-Proto": "https", "Authorization": "Bearer " + token})
+	}
+	logged := func(d *deployment) []string {
+		return strings.FieldsFunc(d.log.String(), func(r rune) bool { return r == '\n' })
+	}
+
+	type kept struct {
+		invitations, betaInvitations []core.WorkspaceInvitation
+		members, betaMembers         []core.WorkspaceMembership
+	}
+	state := func(t *testing.T, d *deployment) kept {
+		t.Helper()
+		var got kept
+		var errs [4]error
+		got.invitations, errs[0] = d.st.ListWorkspaceInvitations(d.ownerCtx, "alpha")
+		got.betaInvitations, errs[1] = d.st.ListWorkspaceInvitations(d.ownerCtx, "beta")
+		got.members, errs[2] = d.st.ListWorkspaceMembers(d.ownerCtx, d.owner.ID, "alpha")
+		got.betaMembers, errs[3] = d.st.ListWorkspaceMembers(d.ownerCtx, d.owner.ID, "beta")
+		if err := errors.Join(errs[:]...); err != nil || len(got.members) < 2 || len(got.betaMembers) != 2 {
+			t.Fatalf("the fixture shows %d and %d members, read failed=%v", len(got.members), len(got.betaMembers), err != nil)
+		}
+		return got
+	}
+	pending := func(got kept, email string, role core.WorkspaceRole, invitedBy string) bool {
+		return slices.ContainsFunc(got.invitations, func(item core.WorkspaceInvitation) bool {
+			return item.Email == email && item.Role == role && item.InvitedBy == invitedBy
+		})
+	}
+	// events reads the ledger and fails when any event holds a link or the
+	// foreign host. The in-memory reader returns the deployment's events too.
+	events := func(t *testing.T, d *deployment) []core.Event {
+		t.Helper()
+		items, err := d.st.ListEvents(store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "alpha"), "")
+		if err != nil || len(items) == 0 {
+			t.Fatalf("the ledger shows %d events, read failed=%v", len(items), err != nil)
+		}
+		for _, item := range items {
+			if payload := string(item.Payload); strings.Contains(payload, "cv_signin_") || strings.Contains(payload, "foreign.example") || strings.Contains(payload, memberLinkCanary) {
+				t.Errorf("event %s holds a secret or the foreign host", item.Kind)
+			}
+		}
+		return items
+	}
+	// added returns the sorted kinds of the events that before does not hold,
+	// and fails unless each delivery event names exactly the recipient.
+	added := func(t *testing.T, d *deployment, before []core.Event, email string) []string {
+		t.Helper()
+		var kinds []string
+		for _, item := range events(t, d) {
+			if slices.ContainsFunc(before, func(old core.Event) bool { return old.ID == item.ID }) {
+				continue
+			}
+			kinds = append(kinds, item.Kind)
+			if strings.HasPrefix(item.Kind, "identity.invitation_delivery_") {
+				var payload map[string]any
+				if err := json.Unmarshal(item.Payload, &payload); err != nil || !reflect.DeepEqual(payload, map[string]any{"email": email}) {
+					t.Errorf("event %s does not name exactly the recipient", item.Kind)
+				}
+			}
+		}
+		slices.Sort(kinds)
+		return kinds
+	}
+	sorted := func(kinds ...string) []string { slices.Sort(kinds); return kinds }
+
+	type outcome struct {
+		// delivery is what the answer and the record say.
+		delivery string
+		// link is the address of the link in the one message or in the answer.
+		link string
+		// mailed is true when one message goes out.
+		mailed bool
+		logs   []string
+	}
+	withheldOutcome := outcome{delivery: "failed", logs: []string{notSent}}
+	sentOutcome := outcome{delivery: "sent", link: public, mailed: true}
+
+	// deliver runs one admitted request and checks, in order, the email, the
+	// answer, the record, the log and the kept state. It returns the issued link.
+	deliver := func(t *testing.T, d *deployment, act memberLinkAct, want outcome) core.IssuedSignInLink {
+		t.Helper()
+		p := d.probe
+		p.trace, p.records, p.issued, p.mail.messages = nil, nil, nil, nil
+		seen := len(logged(d))
+		before, held := events(t, d), state(t, d)
+		p.beforeIssue = func() {
+			if act.name == "grant" {
+				held = state(t, d)
+				if !pending(held, act.email, core.WorkspaceRole(act.role), d.owner.ID) {
+					t.Error("the invitation was not stored before the link was issued")
+				}
+			}
+			if d.atIssue != nil {
+				d.atIssue()
+			}
+		}
+		p.beforeRecord = d.atRecord
+		response := send(d, act, scopedOwnerToken)
+		if len(p.issued) != 1 {
+			t.Fatalf("status %d after %d issued links, want one", response.Code, len(p.issued))
+		}
+		issued := p.issued[0]
+
+		// Email. The whole message is compared, so no other field can carry an
+		// address from the request.
+		var messages []mailer.Message
+		if want.mailed {
+			messages = []mailer.Message{{To: act.email, Subject: "Sign in to Conveyor", Text: "Use this one-time sign-in link:\r\n" + want.link + "/sign-in#token=" + issued.Value + "\r\n"}}
+		}
+		if sent := p.mail.sent(); !reflect.DeepEqual(sent, messages) {
+			t.Errorf("%d messages were sent and the first names the foreign host=%v, want %d and only the public address", len(sent), len(sent) > 0 && strings.Contains(sent[0].Text, "foreign.example"), len(messages))
+		}
+
+		// Answer.
+		body := map[string]any{"email": act.email, "role": act.role, "delivery": want.delivery}
+		if want.delivery == "fallback" {
+			body["sign_in_url"] = want.link + "/sign-in#token=" + issued.Value
+		}
+		var answer map[string]any
+		if err := json.Unmarshal(response.Body.Bytes(), &answer); err != nil || response.Code != act.success || !reflect.DeepEqual(answer, body) {
+			got, _ := answer["delivery"].(string)
+			t.Errorf("the answer has status %d, delivery %q and a link=%v, want %d, %q and a link=%v", response.Code, invitationDeliveryLabel(got), answer["sign_in_url"] != nil, act.success, want.delivery, body["sign_in_url"] != nil)
+		}
+		if want.delivery != "fallback" && (strings.Contains(response.Body.String(), "foreign.example") || strings.Contains(response.Body.String(), "cv_signin_")) {
+			t.Error("the answer holds a link or the foreign host")
+		}
+
+		// Record.
+		if !slices.Equal(p.records, []string{act.email + "|" + want.delivery}) {
+			t.Errorf("%d outcomes were given to the store, want one that says %s", len(p.records), want.delivery)
+		}
+		if got, kinds := added(t, d, before, act.email), sorted(act.kind, "identity.signin_link_issued", "identity.invitation_delivery_"+want.delivery); !slices.Equal(got, kinds) {
+			t.Errorf("the ledger gained %v, want %v", got, kinds)
+		}
+		steps := []string{"issue", "record"}
+		if want.mailed {
+			steps = []string{"issue", "send", "record"}
+		}
+		if act.name == "grant" {
+			steps = append([]string{"grant"}, steps...)
+		}
+		if !slices.Equal(p.trace, steps) {
+			t.Errorf("the steps ran as %v, want %v", p.trace, steps)
+		}
+
+		// Log.
+		if lines := logged(d)[seen:]; !slices.Equal(lines, want.logs) {
+			t.Errorf("the log has %d lines and exactly the missing-setting line=%v, want %d lines", len(lines), slices.Equal(lines, []string{notSent}), len(want.logs))
+		}
+
+		// Kept state.
+		if !reflect.DeepEqual(state(t, d), held) {
+			t.Error("the delivery changed an invitation or a role")
+		}
+		return issued
+	}
+	redeem := func(t *testing.T, d *deployment, link core.IssuedSignInLink, email string) {
+		t.Helper()
+		if _, user, err := d.st.RedeemSignInLink(t.Context(), link.Value); err != nil || user.Email != email {
+			t.Error("the test's first redemption of the stored link failed")
+		}
+	}
+
 	cells := []struct {
 		name    string
 		mailOn  bool
@@ -728,188 +932,226 @@ func TestMemberLinkEmailAddress(t *testing.T) {
 		{"sent", true, nil, "sent"},
 		{"sendError", true, refusedMail, "failed"},
 	}
-	// start serves a fresh deployment with one member and one invitation.
-	start := func(t *testing.T, address string, mailOn bool, mailErr error) (*scopedInvitationHarness, *memberLinkProbe, core.IdentityUser) {
-		t.Helper()
-		h := newScopedInvitationHarness(t)
-		member := h.person(memberEmail, map[string]core.WorkspaceRole{"alpha": core.WorkspaceRoleContributor})
-		h.grant("address-invited@example.test", "alpha", core.WorkspaceRoleViewer)
-		probe := &memberLinkProbe{InvitationSessionStore: h.st, MembershipStore: h.st, mail: &fakeMailSender{err: mailErr}}
-		h.server.InvitationSessions, h.server.Memberships = probe, probe
-		h.server.InvitationDelivery = config.InvitationDelivery{PublicURL: address}
-		if mailOn {
-			h.server.MailSender = probe
-		}
-		return h, probe, member
-	}
-	send := func(h *scopedInvitationHarness, path, body string) *httptest.ResponseRecorder {
-		return h.call(http.MethodPost, "http://foreign.example"+path, body, map[string]string{"X-Forwarded-Proto": "https"})
-	}
-	recovery := func(userID string) string { return "/v1/workspaces/alpha/members/" + userID + "/recovery-link" }
-	members := func(t *testing.T, h *scopedInvitationHarness) []core.WorkspaceMembership {
-		t.Helper()
-		items, err := h.st.ListWorkspaceMembers(h.ownerCtx, h.owner.ID, "alpha")
-		if err != nil || len(items) != 2 {
-			t.Fatalf("alpha lists %d members, read failed=%v", len(items), err != nil)
-		}
-		return items
-	}
-	// stored counts the recorded outcomes of one kind and fails when any
-	// recorded event holds a link or the foreign host. The in-memory reader
-	// returns the deployment's events too.
-	stored := func(t *testing.T, h *scopedInvitationHarness, outcome string) int {
-		t.Helper()
-		events, err := h.st.ListEvents(store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "alpha"), "")
-		if err != nil || len(events) == 0 {
-			t.Fatalf("the ledger shows %d events, read failed=%v", len(events), err != nil)
-		}
-		count := 0
-		for _, event := range events {
-			if payload := string(event.Payload); strings.Contains(payload, "cv_signin_") || strings.Contains(payload, "foreign.example") {
-				t.Fatalf("event %s holds a link or the foreign host", event.Kind)
-			}
-			if event.Kind == "identity.invitation_delivery_"+outcome {
-				count++
-			}
-		}
-		return count
-	}
-
 	for _, act := range acts {
 		for _, address := range []struct{ name, value string }{{"address unset", ""}, {"address set", public}} {
 			for _, cell := range cells {
 				t.Run(act.name+"/"+address.name+"/"+cell.name, func(t *testing.T) {
-					h, probe, member := start(t, address.value, cell.mailOn, cell.mailErr)
-					path := act.path
-					if act.name == "recovery" {
-						path = recovery(member.ID)
+					d := start(t, address.value, cell.mailOn, cell.mailErr)
+					// Every email without the public address is held back.
+					withheld := cell.mailOn && address.value == ""
+					want := outcome{delivery: cell.outcome, link: public, mailed: cell.mailOn}
+					if address.value == "" {
+						want.link = foreign
 					}
-					held := members(t, h)
-					// Only a recovery email without the public address is held back.
-					withheld := act.name == "recovery" && cell.mailOn && address.value == ""
-					base, outcome := foreign, cell.outcome
-					if address.value != "" {
-						base = public
+					if cell.mailErr != nil {
+						want.logs = []string{"invitation email: " + refusedMail.Error()}
 					}
 					if withheld {
-						outcome = "failed"
+						want = withheldOutcome
 					}
-					captured := captureStandardLog(t)
-					response := send(h, path, act.body)
-					if len(probe.issued) != 1 {
-						t.Fatalf("status %d after %d issued links, want one", response.Code, len(probe.issued))
-					}
-					link := base + "/sign-in#token=" + probe.issued[0].Value
-
-					sent := probe.mail.sent()
-					if !cell.mailOn || withheld {
-						if len(sent) != 0 {
-							t.Fatalf("%d messages were sent and the first names the foreign host=%v, want none", len(sent), strings.Contains(sent[0].Text, "foreign.example"))
-						}
-					} else if len(sent) != 1 || sent[0].To != act.email || !strings.Contains(sent[0].Text, "\n"+link+"\r\n") {
-						t.Fatalf("%d messages were sent, want one to the person whose link starts with %s", len(sent), base)
-					}
-					want := map[string]any{"email": act.email, "role": act.role, "delivery": outcome}
-					if !cell.mailOn {
-						want["sign_in_url"] = link
-					}
-					var answer map[string]any
-					if err := json.Unmarshal(response.Body.Bytes(), &answer); err != nil || response.Code != act.success || !reflect.DeepEqual(answer, want) {
-						got, _ := answer["delivery"].(string)
-						t.Fatalf("the answer has status %d, delivery %q and a link=%v, want %d, %q and a link=%v", response.Code, invitationDeliveryLabel(got), answer["sign_in_url"] != nil, act.success, outcome, !cell.mailOn)
-					}
-					if cell.mailOn && (strings.Contains(response.Body.String(), "foreign.example") || strings.Contains(response.Body.String(), "cv_signin_")) {
-						t.Fatal("the answer holds a link or the foreign host")
-					}
-					if !slices.Equal(probe.records, []string{act.email + "|" + outcome}) || stored(t, h, outcome) != 1 {
-						t.Fatalf("%d outcomes were given to the store, want one %s record", len(probe.records), outcome)
-					}
-
-					var lines []string
-					for _, line := range strings.Split(captured.String(), "\n") {
-						if line != "" {
-							lines = append(lines, line)
-						}
-					}
-					var wantLines []string
-					if withheld {
-						wantLines = []string{notSent}
-					} else if cell.mailErr != nil {
-						wantLines = []string{"invitation email: " + refusedMail.Error()}
-					}
-					if !slices.Equal(lines, wantLines) {
-						t.Fatalf("the log has %d lines and names the missing setting=%v, want %d lines and %v", len(lines), slices.Contains(lines, notSent), len(wantLines), withheld)
-					}
-					if after := members(t, h); !reflect.DeepEqual(after, held) {
-						t.Fatal("the delivery changed a role")
-					}
-					if act.name == "recovery" {
-						if got := len(h.workspaceEvents("alpha", store.EventMemberRecoveryLinkSent)); got != 1 {
-							t.Fatalf("the workspace records %d recovery links, want 1", got)
-						}
-					}
-					if _, user, err := h.st.RedeemSignInLink(t.Context(), probe.issued[0].Value); err != nil || user.Email != act.email {
-						t.Fatal("the stored link does not sign the person in")
-					}
+					redeem(t, d, deliver(t, d, act, want), act.email)
 				})
 			}
 		}
+		t.Run(act.name+"/order", func(t *testing.T) {
+			// The store finds the recipient first, then the log names the
+			// setting, and then the store records the failure.
+			d := start(t, "", true, nil)
+			var atIssue, atRecord []string
+			issues, records := 0, 0
+			d.atIssue = func() { issues++; atIssue = logged(d) }
+			d.atRecord = func() { records++; atRecord = logged(d) }
+			deliver(t, d, act, withheldOutcome)
+			if issues != 1 || records != 1 || len(atIssue) != 0 || !slices.Equal(atRecord, []string{notSent}) {
+				t.Errorf("%d issue steps saw %d log lines and %d record steps saw the setting line=%v, want one step each, no line and then the line", issues, len(atIssue), records, slices.Equal(atRecord, []string{notSent}))
+			}
+
+			// The setting that counts is the one after the issue.
+			d = start(t, public, true, nil)
+			d.atIssue = func() { d.server.InvitationDelivery.PublicURL = "" }
+			deliver(t, d, act, withheldOutcome)
+			// The same request goes out while the setting stays.
+			d = start(t, public, true, nil)
+			deliver(t, d, act, sentOutcome)
+		})
 	}
 
-	t.Run("refusals do not name the setting", func(t *testing.T) {
-		var answers []*httptest.ResponseRecorder
-		for _, address := range []string{"", public} {
-			h, probe, member := start(t, address, true, nil)
-			if _, err := h.st.DeactivateAccount(h.ownerCtx, member.Email); err != nil {
-				t.Fatal("deactivating the member failed")
-			}
-			captured := captureStandardLog(t)
-			answers = append(answers, send(h, "/v1/workspaces/alpha/invitations/missing@example.test/resend", ""), send(h, recovery("usr_nobody"), ""), send(h, recovery(member.ID), ""))
-			if len(probe.trace) != 3 || len(probe.issued) != 0 || len(probe.records) != 0 || len(probe.mail.sent()) != 0 || captured.String() != "" {
-				t.Fatalf("the refusals ran %v, issued %d links, recorded %d outcomes and logged=%v", probe.trace, len(probe.issued), len(probe.records), captured.String() != "")
-			}
-			// The same member gets an outcome once the account is active.
-			if _, err := h.st.ReactivateAccount(h.ownerCtx, member.Email); err != nil {
-				t.Fatal("reactivating the member failed")
-			}
-			if response := send(h, recovery(member.ID), ""); response.Code != http.StatusOK || len(probe.records) != 1 {
-				t.Fatalf("the active member's link answered %d with %d records", response.Code, len(probe.records))
+	t.Run("retry", func(t *testing.T) {
+		const email = "address-retry@example.test"
+		d := start(t, "", true, nil)
+		grant := memberLinkAct{name: "grant", email: email, path: "/v1/workspaces/alpha/members", body: `{"email":"` + email + `","role":"executor"}`, kind: "workspace.membership_granted", success: http.StatusCreated, role: "executor"}
+		resend := memberLinkAct{name: "resend", email: email, path: "/v1/workspaces/alpha/invitations/" + email + "/resend", kind: "workspace.invitation_resent", success: http.StatusOK}
+		first := deliver(t, d, grant, withheldOutcome)
+		held := state(t, d)
+		second := deliver(t, d, resend, withheldOutcome)
+		d.server.InvitationDelivery.PublicURL = public
+		third := deliver(t, d, resend, sentOutcome)
+		if after := state(t, d); !pending(after, email, core.WorkspaceRoleExecutor, d.owner.ID) || !reflect.DeepEqual(after, held) {
+			t.Error("the invitation did not stay pending as it was granted")
+		}
+		if first.Value == second.Value || second.Value == third.Value || first.Value == third.Value {
+			t.Error("a resend reused an earlier link")
+		}
+		for _, old := range []core.IssuedSignInLink{first, second} {
+			if _, _, err := d.st.RedeemSignInLink(t.Context(), old.Value); !errors.Is(err, core.ErrInvalidCredential) {
+				t.Error("an earlier link still signs in after the resend")
 			}
 		}
-		for _, answer := range answers {
-			if answer.Code != http.StatusNotFound || answer.Body.String() != canonicalWorkspaceNotFoundBody() || !reflect.DeepEqual(answer.Header(), answers[0].Header()) {
-				t.Fatalf("a refusal answered %d or differs from the missing resend", answer.Code)
+		redeem(t, d, third, email)
+		after := state(t, d)
+		if pending(after, email, core.WorkspaceRoleExecutor, d.owner.ID) || !slices.ContainsFunc(after.members, func(item core.WorkspaceMembership) bool {
+			return item.Email == email && item.Role == core.WorkspaceRoleExecutor
+		}) {
+			t.Error("the redeemed invitation did not become the granted role")
+		}
+	})
+
+	t.Run("refusals", func(t *testing.T) {
+		var answers []*httptest.ResponseRecorder
+		for _, address := range []string{"", public} {
+			d := start(t, address, true, nil)
+			inactive := d.person("address-inactive@example.test", map[string]core.WorkspaceRole{"alpha": core.WorkspaceRoleViewer})
+			if _, err := d.st.DeactivateAccount(d.ownerCtx, inactive.Email); err != nil {
+				t.Fatal("deactivating the member failed")
+			}
+			maintainer := d.personToken(d.person("address-maintainer@example.test", map[string]core.WorkspaceRole{"alpha": core.WorkspaceRoleMaintainer}))
+			missing := func(act memberLinkAct) memberLinkAct {
+				if act.path == "" {
+					act.path = recovery(d.member.ID)
+				}
+				act.path = strings.Replace(act.path, "/alpha/", "/missing/", 1)
+				return act
+			}
+			type refusal struct {
+				name, token string
+				act         memberLinkAct
+				// steps names the store steps that the request reaches.
+				steps []string
+			}
+			refusals := []refusal{
+				{"resend without an invitation", scopedOwnerToken, memberLinkAct{path: "/v1/workspaces/alpha/invitations/missing@example.test/resend"}, []string{"issue"}},
+				{"recovery of an unknown member", scopedOwnerToken, memberLinkAct{path: recovery("usr_nobody")}, []string{"issue"}},
+				{"recovery of a deactivated member", scopedOwnerToken, memberLinkAct{path: recovery(inactive.ID)}, []string{"issue"}},
+			}
+			for _, act := range acts {
+				refusals = append(refusals, refusal{act.name + " in a missing workspace", scopedOwnerToken, missing(act), nil}, refusal{act.name + " by a maintainer", maintainer, act, nil})
+			}
+			for _, test := range refusals {
+				d.probe.trace, d.probe.beforeIssue, d.probe.beforeRecord = nil, nil, nil
+				before, held := events(t, d), state(t, d)
+				answer := send(d, test.act, test.token)
+				answers = append(answers, answer)
+				if answer.Code != http.StatusNotFound || answer.Body.String() != canonicalWorkspaceNotFoundBody() || !reflect.DeepEqual(answer.Header(), answers[0].Header()) {
+					t.Errorf("%s with the address set=%v answered %d, or differs from the first refusal, want the uniform 404", test.name, address != "", answer.Code)
+				}
+				if !slices.Equal(d.probe.trace, test.steps) || len(d.probe.issued) != 0 || len(d.probe.records) != 0 || len(d.probe.mail.sent()) != 0 {
+					t.Errorf("%s ran %v, issued %d links, recorded %d outcomes and sent %d messages, want only the steps %v", test.name, d.probe.trace, len(d.probe.issued), len(d.probe.records), len(d.probe.mail.sent()), test.steps)
+				}
+				if lines := logged(d); len(lines) != 0 {
+					t.Errorf("%s logged %d lines, want none", test.name, len(lines))
+				}
+				if !reflect.DeepEqual(events(t, d), before) || !reflect.DeepEqual(state(t, d), held) {
+					t.Errorf("%s changed the ledger, an invitation or a role", test.name)
+				}
+			}
+			// The same observers see an admitted request of each route.
+			want := sentOutcome
+			if address == "" {
+				want = withheldOutcome
+			}
+			for _, act := range acts {
+				deliver(t, d, act, want)
 			}
 		}
 	})
 
-	t.Run("store failures keep their answer", func(t *testing.T) {
+	t.Run("store failures", func(t *testing.T) {
 		for _, failure := range []struct {
-			name   string
-			set    func(*memberLinkProbe)
-			causes []string
+			name string
+			// only names the one route that can fail this way.
+			only                         string
+			grant, lookup, issue, record bool
+			causes                       []string
 		}{
-			{"issue", func(p *memberLinkProbe) { p.failIssue = true }, []string{"issue step broke"}},
-			{"record", func(p *memberLinkProbe) { p.failRecord = true }, []string{notSent, "record step broke"}},
+			{name: "grant", only: "grant", grant: true, causes: []string{"grant step broke"}},
+			{name: "lookup", only: "recovery", lookup: true, causes: []string{"issue step broke"}},
+			{name: "issue", issue: true, causes: []string{"issue step broke"}},
+			{name: "record", record: true, causes: []string{notSent, "record step broke"}},
+			{name: "issue and record", issue: true, record: true, causes: []string{"issue step broke", "record step broke"}},
 		} {
-			h, probe, member := start(t, "", true, nil)
-			failure.set(probe)
-			captured := captureStandardLog(t)
-			response := send(h, recovery(member.ID), "")
-			if response.Code != http.StatusInternalServerError || response.Body.String() != "internal server error\n" {
-				t.Fatalf("%s: status %d, want the generic 500", failure.name, response.Code)
-			}
-			if !slices.Equal(probe.trace, []string{"issue", "record"}) || !slices.Equal(probe.records, []string{memberEmail + "|failed"}) {
-				t.Fatalf("%s: the steps ran as %v with %d records, want one failed record and no send", failure.name, probe.trace, len(probe.records))
-			}
-			lines := strings.Split(strings.TrimSpace(captured.String()), "\n")
-			if len(lines) != len(failure.causes) {
-				t.Fatalf("%s: the log has %d lines, want %d", failure.name, len(lines), len(failure.causes))
-			}
-			for index, cause := range failure.causes {
-				if !strings.Contains(lines[index], cause) || strings.Contains(lines[index], "cv_signin_") || strings.Contains(lines[index], "foreign.example") {
-					t.Fatalf("%s: log line %d does not name its cause, or holds a link or the foreign host", failure.name, index+1)
+			for _, act := range acts {
+				if failure.only != "" && failure.only != act.name {
+					continue
 				}
+				t.Run(act.name+"/"+failure.name, func(t *testing.T) {
+					d := start(t, "", true, nil)
+					p := d.probe
+					before, held := events(t, d), state(t, d)
+					p.failGrant, p.failLookup, p.failIssue, p.failRecord = failure.grant, failure.lookup, failure.issue, failure.record
+					p.beforeIssue = func() {
+						if act.name == "grant" {
+							held = state(t, d)
+							if !pending(held, act.email, core.WorkspaceRole(act.role), d.owner.ID) {
+								t.Error("the invitation was not stored before the link was issued")
+							}
+						}
+					}
+					response := send(d, act, scopedOwnerToken)
+					if response.Code != http.StatusInternalServerError || response.Body.String() != generic {
+						t.Errorf("the answer has status %d and the generic text=%v, want a generic 500", response.Code, response.Body.String() == generic)
+					}
+
+					var steps, records, kinds []string
+					if act.name == "grant" {
+						steps = []string{"grant"}
+						if !failure.grant {
+							kinds = append(kinds, act.kind)
+						}
+					}
+					if !failure.grant {
+						steps = append(steps, "issue")
+					}
+					if !failure.grant && !failure.lookup {
+						steps, records = append(steps, "record"), []string{act.email + "|failed"}
+						if !failure.issue {
+							kinds = append(kinds, "identity.signin_link_issued")
+							if act.name != "grant" {
+								kinds = append(kinds, act.kind)
+							}
+						}
+						if !failure.record {
+							kinds = append(kinds, "identity.invitation_delivery_failed")
+						}
+					}
+					if sent := p.mail.sent(); len(sent) != 0 {
+						t.Errorf("%d messages were sent, want none", len(sent))
+					}
+					if !slices.Equal(p.trace, steps) || !slices.Equal(p.records, records) {
+						t.Errorf("the steps ran as %v with %d record attempts, want %v with %d that say failed", p.trace, len(p.records), steps, len(records))
+					}
+					if got := added(t, d, before, act.email); !slices.Equal(got, sorted(kinds...)) {
+						t.Errorf("the ledger gained %v, want %v", got, kinds)
+					}
+					if !reflect.DeepEqual(state(t, d), held) {
+						t.Error("the failure changed a stored invitation or a role")
+					}
+					lines := logged(d)
+					if len(lines) != len(failure.causes) {
+						t.Errorf("the log has %d lines, want %d: a cause is missing or repeated", len(lines), len(failure.causes))
+					}
+					for index, line := range lines {
+						if index < len(failure.causes) && strings.Count(line, failure.causes[index]) != 1 {
+							t.Errorf("log line %d does not name its cause %q once", index+1, failure.causes[index])
+						}
+						if strings.Contains(line, memberLinkCanary) || strings.Contains(line, "cv_signin_") || strings.Contains(line, "foreign.example") {
+							t.Errorf("log line %d holds a secret or the foreign host", index+1)
+						}
+					}
+
+					// The same request succeeds once the store works again.
+					p.failGrant, p.failLookup, p.failIssue, p.failRecord = false, false, false, false
+					deliver(t, d, act, withheldOutcome)
+				})
 			}
 		}
 	})

@@ -327,7 +327,7 @@ Server (read by `conveyord`):
 | `CONVEYOR_API_TOKEN` | Bound as the first operator's token at bootstrap. Required. |
 | `CONVEYOR_LLM_API_KEY` | Key for the in-process triage and planning stages. Required. |
 | `CONVEYOR_LLM_BASE_URL` | OpenAI-compatible endpoint override. |
-| `CONVEYOR_PUBLIC_URL` | External dashboard URL; used for sign-in links and origin checks. `conveyor init` and `conveyor user issue-link` read it too, and [refuse to run](cli.md#public-address) without it unless `--public-url` gives the address. |
+| `CONVEYOR_PUBLIC_URL` | External dashboard URL; used for sign-in links and origin checks. Invitation and recovery emails [need it](#outbound-email). `conveyor init` and `conveyor user issue-link` read it too, and [refuse to run](cli.md#public-address) without it unless `--public-url` gives the address. |
 | `CONVEYOR_LISTEN_ADDR` | Daemon listen address as `host:port`; used when `-addr` is not explicitly set. |
 | `PORT` | Daemon listen port; resolves to `0.0.0.0:<PORT>` when neither `-addr` nor `CONVEYOR_LISTEN_ADDR` is set. |
 | `CONVEYOR_SHUTDOWN_TIMEOUT` | Total daemon shutdown budget (default `25s`); used when `-shutdown-timeout` is not explicitly set. Must be positive. |
@@ -384,6 +384,11 @@ port. Use `none` only for a local development relay.
 When email is off, an invitation answer shows the sign-in link for manual
 delivery. When a configured send fails, the invitation stays pending and the
 answer reports `failed` without the link. Resend the invitation to try again.
+
+Invitation and recovery emails also need `CONVEYOR_PUBLIC_URL`. When email is on
+and that address is not set, Conveyor sends neither email and reports `failed`.
+The server log names the missing setting. Set the address, restart `conveyord`,
+and send the link again.
 
 A deployment that set only `CONVEYOR_SMTP_HOST`, `CONVEYOR_SMTP_PORT`, and
 `CONVEYOR_SMTP_FROM` keeps the same relay with no change. One case now stops
