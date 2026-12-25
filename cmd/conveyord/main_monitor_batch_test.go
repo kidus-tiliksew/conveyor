@@ -381,51 +381,96 @@ func TestRecordedBudget(t *testing.T) {
 	t.Logf("requests: first read %d, each later read %d, commits %d", coldReadCost, repeatReadCost, h.total)
 }
 
-// One test run reports 15 checks, its suite, and a status. All of them wait for
-// one read, which starts four minutes after the first. A report that comes
-// after that read started causes one more read, and no other.
+// One CI run reports 15 checks and then their suite. All 16 reports wait for one
+// read, which starts four minutes after the first, and a status joins them. When
+// the eighth check fails, its report starts a read at once, and the reports after
+// it share a second one. A report that comes after the last read started causes
+// one more read, and no other.
 func TestReportBurst(t *testing.T) {
-	f, h, w := newReplay(t)
-	ended := make(chan struct{}, 64)
-	apply := f.applier.Handlers.ChecksMonitor
-	f.applier.Handlers.ChecksMonitor = func(ctx context.Context, repository, sha string, branches []string) error {
-		defer func() { ended <- struct{}{} }()
-		return apply(ctx, repository, sha, branches)
-	}
-	send := func(id, event, body string) {
-		t.Helper()
-		f.applier.Submit(githubtrigger.WebhookDelivery{Workspace: "demo", ID: id, Event: event, Body: []byte(body)})
-		select {
-		case <-w.joined:
-		case <-ended:
-		case <-time.After(lifecycleLimit):
-			t.Fatalf("report %s neither waits nor ended", id)
-		}
-	}
-	for i := range 15 {
-		send(fmt.Sprintf("run-%d", i), "check_run", passedBaseRun)
-	}
-	send("suite", "check_suite", passedBaseSuite)
-	send("status", "status", baseStatus)
-	w.Advance(checkReadWait - time.Second)
-	if count, kinds, _ := h.take(); count != 0 {
-		t.Fatalf("17 reports made %d reads with %d requests before the wait was over, want one read after it", kinds["comparison"]/4, count)
-	}
-	received(t, "the timer of the group", w.armed)
-	w.fire(time.Second)
-	w.drained()
-	count, kinds, _ := h.take()
-	requireCounts(t, "the burst", kinds, repeatReadRequests)
-	t.Logf("requests: 17 reports of one test run %d", count)
+	for _, test := range []struct {
+		name    string
+		failed  int
+		status  bool
+		reports int
+		cost    int
+	}{
+		{name: "every check passes", failed: -1, reports: 16, cost: 129},
+		{name: "the eighth check fails", failed: 7, reports: 16, cost: 258},
+		{name: "with a status", failed: -1, status: true, reports: 17, cost: 129},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f, h, w := newReplay(t)
+			ended := make(chan struct{}, 64)
+			apply := f.applier.Handlers.ChecksMonitor
+			f.applier.Handlers.ChecksMonitor = func(ctx context.Context, repository, sha string, branches []string) error {
+				defer func() { ended <- struct{}{} }()
+				return apply(ctx, repository, sha, branches)
+			}
+			sent, early, waiting := 0, 0, false
+			send := func(event, body string) {
+				t.Helper()
+				sent++
+				f.applier.Submit(githubtrigger.WebhookDelivery{Workspace: "demo", ID: fmt.Sprintf("report-%d", sent), Event: event, Body: []byte(body)})
+				select {
+				case <-w.joined:
+				case <-ended:
+					return
+				case <-time.After(lifecycleLimit):
+					t.Fatalf("report %d neither waits nor ended", sent)
+				}
+				if !waiting {
+					// The clock must not move before the group's timer runs.
+					received(t, "the timer of a group", w.armed)
+					waiting = true
+				}
+			}
+			suite := passedBaseSuite
+			for i := range 15 {
+				if i != test.failed {
+					send("check_run", passedBaseRun)
+					continue
+				}
+				send("check_run", baseCheckRun)
+				received(t, "the end of the early read", w.idle)
+				for range sent {
+					received(t, "the result of a report that the early read answers", ended)
+				}
+				waiting = false
+				var kinds map[string]int
+				early, kinds, _ = h.take()
+				requireCounts(t, "the early read", kinds, repeatReadRequests)
+				suite = strings.Replace(passedBaseSuite, `"success"`, `"failure"`, 1)
+			}
+			send("check_suite", suite)
+			if test.status {
+				send("status", baseStatus)
+			}
+			if sent != test.reports {
+				t.Fatalf("sent %d reports, want %d", sent, test.reports)
+			}
+			w.Advance(checkReadWait - time.Second)
+			if count, kinds, _ := h.take(); count != 0 {
+				t.Fatalf("%d reports made %d reads with %d requests before the wait was over, want one read after it", sent, kinds["comparison"]/4, count)
+			}
+			w.fire(time.Second)
+			w.drained()
+			count, kinds, _ := h.take()
+			requireCounts(t, "the shared read", kinds, repeatReadRequests)
+			if early+count != test.cost {
+				t.Fatalf("%d reports made %d requests, want %d", sent, early+count, test.cost)
+			}
+			t.Logf("requests: %d reports of one CI run, %s: %d", sent, test.name, early+count)
 
-	w.open("late", "check_run", passedBaseRun)
-	w.fire(checkReadWait)
-	w.drained()
-	if late, _, _ := h.take(); count+late != 2*repeatReadCost {
-		t.Fatalf("a burst across a cut made %d requests, want %d", count+late, 2*repeatReadCost)
-	}
-	if f.lines.Load() != 0 {
-		t.Fatalf("%d error lines", f.lines.Load())
+			w.open("late", "check_run", passedBaseRun)
+			w.fire(checkReadWait)
+			w.drained()
+			if late, _, _ := h.take(); late != repeatReadCost {
+				t.Fatalf("a report across the cut made %d requests, want %d", late, repeatReadCost)
+			}
+			if f.lines.Load() != 0 {
+				t.Fatalf("%d error lines", f.lines.Load())
+			}
+		})
 	}
 }
 
@@ -919,7 +964,8 @@ func TestReportRepos(t *testing.T) {
 
 // The settings that count are those at the end of the wait. A monitor that was
 // turned off, or whose base branch or repository changed during the wait, makes
-// no request.
+// no request. That includes a repository that is now configured under another
+// name: only a new report reads it, and under that name.
 func TestReportSettings(t *testing.T) {
 	original := monitoredSettings("demo", config.Repo{Name: "app", GitHub: "acme/app", Base: "main"})
 	off := monitoredSettings("demo", config.Repo{Name: "app", GitHub: "acme/app", Base: "main"})
@@ -928,11 +974,14 @@ func TestReportSettings(t *testing.T) {
 		name  string
 		after *config.Config
 		reads []string
+		// fresh is the configured name under which a new report then reads.
+		fresh string
 	}{
-		{"unchanged", original, []string{"demo acme/app"}},
-		{"turned off", off, []string{}},
-		{"another base branch", monitoredSettings("demo", config.Repo{Name: "app", GitHub: "acme/app", Base: "release"}), []string{}},
-		{"another repository", monitoredSettings("demo", config.Repo{Name: "app", GitHub: "acme/moved", Base: "main"}), []string{}},
+		{"unchanged", original, []string{"demo acme/app"}, ""},
+		{"turned off", off, []string{}, ""},
+		{"another base branch", monitoredSettings("demo", config.Repo{Name: "app", GitHub: "acme/app", Base: "release"}), []string{}, ""},
+		{"another repository", monitoredSettings("demo", config.Repo{Name: "app", GitHub: "acme/moved", Base: "main"}), []string{}, ""},
+		{"another configured name", monitoredSettings("demo", config.Repo{Name: "renamed", GitHub: "acme/app", Base: "main"}), []string{}, "renamed"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var current atomic.Pointer[config.Config]
@@ -944,6 +993,20 @@ func TestReportSettings(t *testing.T) {
 			q.drained()
 			if got := q.taken(); !slices.Equal(got, test.reads) {
 				t.Fatalf("reads=%v want %v", got, test.reads)
+			}
+			if test.fresh == "" {
+				return
+			}
+			q.report("demo", "acme/app", "main")
+			q.fire(checkReadWait)
+			q.drained()
+			if got, want := q.taken(), []string{"demo acme/app"}; !slices.Equal(got, want) {
+				t.Fatalf("reads of a new report=%v want %v", got, want)
+			}
+			for name, want := range map[string]string{"app": "", test.fresh: "quiet-head"} {
+				if tip, err := q.polls.Store.MonitorTip(store.WithWorkspace(q.ctx, "demo"), name); err != nil || tip != want {
+					t.Fatalf("the read position of %s is %q, err=%v, want %q", name, tip, err, want)
+				}
 			}
 		})
 	}
@@ -1019,9 +1082,9 @@ func TestReportPush(t *testing.T) {
 	}
 }
 
-// A failed check is filed although a rerun replaces it within the wait: the
-// failed report ends the wait at once. The same history without a failed report
-// is the control, and files nothing.
+// A failed report ends the wait at once. Its failure is filed when that read
+// still finds it, although a rerun replaces it later in the four minutes. The
+// same history without a failed report is the control, and files nothing.
 func TestFailedReportReadsBeforeTheRerun(t *testing.T) {
 	for _, test := range []struct {
 		name, event, body string

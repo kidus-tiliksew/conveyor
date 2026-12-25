@@ -108,10 +108,11 @@ func (r *checkReads) step(step string) {
 }
 
 // joinCheckRead adds one check report to the next shared read of key and
-// returns the result of that read. A failed report ends the wait of its group,
-// because a rerun can replace the failure before the wait is over. That happens
-// at most once in checkReadWait for each key, so constant failures don't bring
-// back a read for each report.
+// returns the result of that read. A failed report ends the wait of its group.
+// A rerun can still replace the failure before the read reaches its commit, but
+// that time is then the length of a read and not the whole wait. An early read
+// happens at most once in checkReadWait for each key, so constant failures don't
+// bring back a read for each report.
 func (p *monitorPoller) joinCheckRead(ctx context.Context, key checkReadKey, failed bool) error {
 	r := &p.checkReads
 	r.mu.Lock()
@@ -220,15 +221,25 @@ func (p *monitorPoller) awaitCheckRead(group *checkReadGroup) error {
 
 // readChecks reads the repository of key once for a whole group and retries a
 // failed read. It owns the retries, because each report retrying for itself
-// would start a read of its own. The settings are read again here: the monitor
-// can have been turned off, or its base branch changed, during the wait.
+// would start a read of its own. Each attempt takes the settings once and reads
+// only when they still name the repository of key, because the monitor can have
+// been turned off or changed during the wait. A repository that was configured
+// under another name since then has its own tasks and drift, and its own reports.
 func (p *monitorPoller) readChecks(ctx context.Context, key checkReadKey) error {
 	for attempt := 0; ; attempt++ {
 		err := store.RunWorkspaceWork(ctx, func(ctx context.Context) error {
 			if err := store.CheckWorkspaceRun(ctx); err != nil {
 				return err
 			}
-			return p.pollForBranches(ctx, key.slug, func(base string) bool { return base == key.base })
+			current, err := p.Config(ctx)
+			if err != nil {
+				return err
+			}
+			repositoryName, _, ok := monitoredFor(current, key.slug, func(base string) bool { return base == key.base })
+			if !ok || repositoryName != key.repository {
+				return nil
+			}
+			return p.pollRepository(ctx, key.workspace, current, key.repository, false)
 		})
 		if err == nil || ctx.Err() != nil || store.WorkspaceWorkOver(err) {
 			return err
