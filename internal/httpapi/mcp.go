@@ -14,7 +14,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-chi/chi/v5/middleware"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/nextaction"
 	"github.com/kidus-tiliksew/conveyor/internal/pipeline"
@@ -121,7 +120,7 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		// invariant 43). callMCPTool repeats the check for a direct caller.
 		if connection, ok := mcpCompanionFromContext(r.Context()); ok {
 			if _, err := admitMCPCompanionTool(r.Context(), connection, call.Name, call.Arguments); err != nil {
-				response.Result = mcpToolErrorResult(middleware.GetReqID(r.Context()), call.Name, err)
+				response.Result = mcpToolErrorResult(loggedRequestID(r), call.Name, err)
 				break
 			}
 		}
@@ -137,7 +136,7 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		}
 		if call.Name == "list_work_orders" {
 			if err := mcpExactWorkOrderPageArguments(request.Params, call.Arguments); err != nil {
-				response.Result = mcpToolErrorResult(middleware.GetReqID(r.Context()), call.Name, invalidToolArgument(err))
+				response.Result = mcpToolErrorResult(loggedRequestID(r), call.Name, invalidToolArgument(err))
 				break
 			}
 		}
@@ -152,7 +151,7 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 			result, err = boundMCPResult(request.ID, call.Name, result)
 		}
 		if err != nil {
-			response.Result = mcpToolErrorResult(middleware.GetReqID(r.Context()), call.Name, err)
+			response.Result = mcpToolErrorResult(loggedRequestID(r), call.Name, err)
 		} else {
 			data, _ := json.Marshal(result)
 			response.Result = map[string]any{"content": []map[string]string{{"type": "text", "text": string(data)}}}
@@ -165,7 +164,7 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 
 // mcpToolErrorLogLimit bounds the error text one tool-error log line carries.
 // mcpToolErrorResult logs a tool error under the request ID that
-// middleware.RequestID assigned and returns it in-band. A backend-operation
+// loggedRequestID gives and returns it in-band. A backend-operation
 // failure's text also names the request ID, so the agent can report the ID
 // that finds the server's log lines for the call; the driver detail stays in
 // the store's log line (component-mcp-protocol; component-persistence;

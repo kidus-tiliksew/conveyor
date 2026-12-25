@@ -919,12 +919,18 @@ func TestConveyorWorkSkillShipsStageCheckoutAndSessionModeDiscipline(t *testing.
 		"The session awaits the verdicts itself",
 		"Claim no order, submit no verdict, and do not call await_review. Write no stage preference, ask the operator nothing, and record no gate or proposal decision.",
 		"A review primary that a self-claimed session started holds no order and submits nothing",
-		// A blank name and a repeated name are two refusal codes, and the
-		// refusal carries the next step (req-refusal-next-step AC-1.3, AC-2.1).
-		"A claim with a blank name is refused with `review_model_missing`. A claim with a name that another seat of the round holds is refused with `review_seat_model_not_distinct`. In both cases the seat stays claimable.",
-		// A blank-model refusal's step belongs to the same reviewer, so the
-		// playbook defers to the refusal instead of telling it to exit.
-		"A refused reviewer acts on the refusal as [When Conveyor refuses an act](#when-conveyor-refuses-an-act) describes. It never changes its reported name to pass the comparison (req-review-gates-evidence AC-2.10; req-agent-skills AC-3.5; DEC-132(4))",
+		// Agents start only for open orders, and never twice for one order.
+		"Start agents only for orders that are claimable now; never start a second agent for an order whose agent holds its claim or has submitted its result (AC-2.5; DEC-77(2)). When the task's frozen `review.distinct_models` policy is true, give each seat a different model when you start it. When the stored entries would put two seats on one model, ask the operator before you start them",
+		// The whole paragraph on a refused seat claim, in its order: the two
+		// codes, what each refusal leaves, and one rule for every code. The
+		// reviewer stops because only its starter can choose who comes next.
+		"A claim with a blank name is refused with `review_model_missing`. A claim with a name that another seat of the round holds is refused with `review_seat_model_not_distinct`. After a model or independence refusal, another agent can still claim the seat. After `review_verdict_recorded`, the seat is final and needs no new reviewer. For every seat claim refusal, the reviewer stops, reports the refusal and code to the session that started it, and exits. It submits no verdict. It releases no order with `release_work_order` because the refused claim gave it none. It never changes its reported name to pass the comparison (req-review-gates-evidence AC-2.10; req-agent-skills AC-3.5; DEC-132(4))",
+		// The starter owns the seat after a refusal, and it checks that the
+		// order is still open first, so no seat gets two reviewers.
+		"#### A seat that cannot finish The starting session handles a reported seat refusal like a seat that cannot finish. It checks `list_work_orders` before it starts a replacement. It starts a reviewer only if the order is claimable now. It never starts another reviewer for a held order, a submitted result or an accepted verdict. If the seat preference would repeat a model under the distinct-model rule, it asks the operator before starting a reviewer. A verifier or reviewer agent can stop before it submits",
+		// A refused agent holds no order, so the launch prompt limits the
+		// release to an agent that holds its claim.
+		"Do not claim any other order. If you hold the claim and stop before submitting, release the order with release_work_order and a truthful reason that names the failure. Submit no result when you stop early. Report only to the session that started you, and use no operator notification or decision channel.",
 		// Harness-neutral agent start: the harness owns its launch mechanism.
 		"Start each agent through its harness's own subagent or separate-process mechanism, with a fresh context and the launch prompt as its only input. Never pass a token as an argument.",
 		// Waiting, bounces, approval, and gates.

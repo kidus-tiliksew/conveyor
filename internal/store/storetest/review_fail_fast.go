@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/nextaction"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/taskops"
 )
@@ -599,11 +601,12 @@ func runFailFastSummary(t *testing.T, x Fixture) {
 	}
 }
 
-// runFailFastDistinctModelRefusal keeps one claim refusal of the retired
-// ReviewDistinctModels suite on every backend (req-review-gates-evidence
-// AC-2.10): under a frozen distinct_models policy, a seat claim whose model
-// matches a held seat's model, ignoring case and surrounding space, fails
-// with the held name, writes nothing, and leaves the seat claimable.
+// runFailFastDistinctModelRefusal keeps the model claim refusals of the
+// retired ReviewDistinctModels suite on every backend. Under a frozen
+// distinct_models policy, a seat claim fails when it reports no model or a
+// held seat's model, ignoring case and surrounding space. The refusal names
+// the held model, writes nothing, tells the refused agent to stop and report,
+// and offers it no call. The seat stays open to a reviewer on another model.
 func runFailFastDistinctModelRefusal(t *testing.T, x Fixture) {
 	task := core.Task{ID: core.NewTaskID(), Workspace: x.Workspace, Repo: "conveyor", BaseBranch: "main", State: core.TaskRunning, NextStage: core.StageReview, ReviewedHeadSHA: seatFixtureHead, CreatedAt: time.Now().UTC()}
 	task.Branch = "conveyor/task-" + task.ID
@@ -612,22 +615,72 @@ func runFailFastDistinctModelRefusal(t *testing.T, x Fixture) {
 	resolution := resolveSeats(t, x, task.ID, 1)
 	jobs, orders := seatMembers(task.ID, 1, resolution.SeatCount)
 	requireOK(t, createSeatRound(x, task.ID, resolution, jobs, orders))
-	claim := func(order core.WorkOrder, model string) error {
+	const held = "claude-sonnet-5-5"
+	seat := orders[1]
+	identity := func(order core.WorkOrder, model string) core.WorkOrderClaim {
 		session := order.ID + "-" + core.NewTaskID()
-		_, err := ClaimWorkOrder(x.Context, x.Backend, order.ID, core.WorkOrderClaim{ClaimantID: ffWorker, SessionID: session, ClientToken: session + "-token", Model: model, Agent: "conformance", Lease: time.Hour, ExecutionTimeout: time.Hour})
-		return err
+		return core.WorkOrderClaim{ClaimantID: ffWorker, SessionID: session, ClientToken: session + "-token", Model: model, Agent: "conformance", Lease: time.Hour, ExecutionTimeout: time.Hour}
 	}
-	requireOK(t, claim(orders[0], "claude-sonnet-5-5"))
-	before := ffSnapshot(t, x, task.ID)
-	err := claim(orders[1], "  Claude-Sonnet-5-5\t")
-	if !errors.Is(err, store.ErrReviewSeatModelNotDistinct) || store.RefusalCode(err) != store.RefusalReviewSeatModelNotDistinct || !strings.Contains(store.RefusalCauseText(err), "claude-sonnet-5-5") {
-		t.Fatalf("repeated model claim err=%v", err)
+	status := func() nextaction.NextAction {
+		t.Helper()
+		action, err := store.ReadNextAction(x.Context, x.Backend, task.ID, store.NextActionOptions{Now: time.Now().UTC()})
+		requireOK(t, err)
+		return action
 	}
-	ffRequireUnchanged(t, "refused claim", ffSnapshot(t, x, task.ID), before)
-	if seat := ffOrder(t, x, orders[1].ID); seat.State != core.WorkOrderQueued || !seat.Claimable || seat.SessionID != "" {
-		t.Fatalf("refused seat state=%s claimable=%t session=%q", seat.State, seat.Claimable, seat.SessionID)
+	// The same formatter does show a claim call when a step names one, so an
+	// absent call below is a real absence.
+	const claimCall = "claim_work_order("
+	var offered *core.Refusal
+	if err := store.ReviewNotIndependentRefusal(seat, errors.New("self review")); !errors.As(err, &offered) || !strings.Contains(offered.Body().ToolText(""), claimCall) || !strings.Contains(offered.Body().CommandText(), claimCall) {
+		t.Fatalf("independence refusal %v shows no claim call", err)
 	}
-	requireOK(t, claim(orders[1], "gpt-6"))
+	refuse := func(what, model, code, message, eligible string) {
+		t.Helper()
+		before := claimRulesRead(t, x, task.ID)
+		_, err := ClaimWorkOrder(x.Context, x.Backend, seat.ID, identity(seat, model))
+		var refusal *core.Refusal
+		if !errors.Is(err, store.ErrReviewSeatModelNotDistinct) || !errors.As(err, &refusal) || !strings.Contains(store.RefusalCauseText(err), held) {
+			t.Fatalf("%s claim err=%v cause=%q, want a coded model refusal that names %s", what, err, store.RefusalCauseText(err), held)
+		}
+		text := "Stop, report this refusal to the session that started you, and exit without releasing anything. For the starting session: " + eligible + " can claim review seat " + seat.ID + "."
+		message += " The other seats of the round report " + held + "."
+		const unchanged = "This call did not grant a claim."
+		want := core.RefusalBody{Error: code, Message: message, Unchanged: unchanged, NextStep: &core.RefusalStep{Actor: "this_agent", Text: text}}
+		body := refusal.Body()
+		if !reflect.DeepEqual(body, want) {
+			t.Fatalf("%s refusal=%+v step=%+v, want %+v step=%+v", what, body, body.NextStep, want, want.NextStep)
+		}
+		printed := message + " " + unchanged + " Next: You: " + text
+		if tool, command := body.ToolText(""), body.CommandText(); tool != code+": "+printed || command != printed || strings.Contains(tool+command, claimCall) {
+			t.Fatalf("%s tool text=%q command text=%q, want %q with no claim call", what, tool, command, printed)
+		}
+		claimRulesUnchanged(t, what, before, claimRulesRead(t, x, task.ID))
+		if open := ffOrder(t, x, seat.ID); open.State != core.WorkOrderQueued || !open.Claimable || open.SessionID != "" {
+			t.Fatalf("%s left the seat state=%s claimable=%t session=%q", what, open.State, open.Claimable, open.SessionID)
+		}
+	}
+	blankMessage := "Review round 1 of task " + task.ID + " needs the reported model of each seat, and this claim reports none."
+	repeatMessage := "Model Claude-Sonnet-5-5 repeats the model of another seat of review round 1 of task " + task.ID + "."
+
+	first := claimRulesAdmit(t, x, "first seat", orders[0], identity(orders[0], held))
+	refuse("blank model", " \t", "review_model_missing", blankMessage, "a reviewer whose harness reports its model")
+	refuse("repeated model", "  Claude-Sonnet-5-5\t", "review_seat_model_not_distinct", repeatMessage, "a reviewer on a different model")
+	// The status names the seat under review first, and still lists the queued
+	// order that an agent can claim beside it.
+	if action := status(); action.Actor != nextaction.ActorAgent || action.Summary != "An agent is reviewing this task." || !slices.Contains(action.Details.Secondary, nextaction.Secondary{Kind: nextaction.KindQueued}) {
+		t.Fatalf("status beside the held seat actor=%s summary=%q secondary=%+v, want the open review order offered to an agent too", action.Actor, action.Summary, action.Details.Secondary)
+	}
+
+	// Once the first seat has its verdict, the refused seat is the one order
+	// left, so the status offers exactly the order that the refusal names.
+	requireOK(t, ffAccept(x, ffDecision(orders[0], "approve", first.SessionID)))
+	refuse("repeated model after the verdict", held, "review_seat_model_not_distinct", strings.Replace(repeatMessage, "Claude-Sonnet-5-5", held, 1), "a reviewer on a different model")
+	if action := status(); action.Actor != nextaction.ActorAgent || action.Kind != nextaction.KindQueued || action.Summary != "The review order is waiting for an agent." || action.CurrentOrder == nil || action.CurrentOrder.ID != seat.ID {
+		t.Fatalf("status after the refusal actor=%s kind=%s summary=%q order=%+v, want review order %s offered to an agent", action.Actor, action.Kind, action.Summary, action.CurrentOrder, seat.ID)
+	}
+	if claimed := claimRulesAdmit(t, x, "another model", seat, identity(seat, "gpt-6")); claimed.Model != "gpt-6" {
+		t.Fatalf("the seat stored model %q, want gpt-6", claimed.Model)
+	}
 }
 
 // runFailFastDeltaRetryKeepsPair keeps the delta pair cases of the retired
