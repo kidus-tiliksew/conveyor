@@ -256,7 +256,7 @@ func newReviewEvidenceServer(t *testing.T, ctx context.Context) (store.Store, *d
 		evidenceOutsider: {ID: "outsider-pat", OwnerUserID: "outsider", Kind: core.CredentialUser},
 	}
 	server.WorkOrders = &workorder.Service{
-		Store: st, Pack: bundle, Dispatcher: dispatcher, ConfigProvider: provideConfig,
+		Store: st, Pack: bundle, Dispatcher: dispatcher, PublicURL: "https://conveyor.example", ConfigProvider: provideConfig,
 		DiscoverDocumentationPolicy: func(_ context.Context, _, revision string) githubtrigger.DocumentationPolicyDiscovery {
 			return githubtrigger.DocumentationPolicyDiscovery{Revision: revision, State: "absent"}
 		},

@@ -250,7 +250,7 @@ func initFixture(t *testing.T, b store.Backend, cfg *config.Config, repoRoots ma
 	pk, err := pack.Load("")
 	must(t, err)
 	f.d.Pack = pk
-	f.s = &workorder.Service{Store: b, Dispatcher: f.d, Pack: pk, ConfigProvider: func(context.Context) (*config.Config, error) { return f.cfg, nil }, WorkspaceGitHubApps: b, GitHubApps: apps}
+	f.s = &workorder.Service{Store: b, Dispatcher: f.d, PublicURL: "https://conveyor.example", Pack: pk, ConfigProvider: func(context.Context) (*config.Config, error) { return f.cfg, nil }, WorkspaceGitHubApps: b, GitHubApps: apps}
 	f.s.SubmissionPR = func(context.Context, string, string) (github.SubmissionPullRequest, error) {
 		f.mu.Lock()
 		defer f.mu.Unlock()

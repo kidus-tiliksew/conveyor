@@ -3748,6 +3748,11 @@ func TestWarmSessionBounceClaimsNextOrderReusesPRAndCannotSelfReview(t *testing.
 }
 
 func prepareSubmissionTest(service *Service) {
+	// A GitHub submission needs a public address for the task link. A test of
+	// a missing or unusable address changes this field after the setup.
+	if service.PublicURL == "" {
+		service.PublicURL = "https://conveyor.example"
+	}
 	if service.DiscoverDocumentationPolicy == nil {
 		service.DiscoverDocumentationPolicy = func(_ context.Context, _, revision string) githubtrigger.DocumentationPolicyDiscovery {
 			return githubtrigger.DocumentationPolicyDiscovery{Revision: revision, State: "absent"}

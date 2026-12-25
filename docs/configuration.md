@@ -327,7 +327,7 @@ Server (read by `conveyord`):
 | `CONVEYOR_API_TOKEN` | Bound as the first operator's token at bootstrap. Required. |
 | `CONVEYOR_LLM_API_KEY` | Key for the in-process triage and planning stages. Required. |
 | `CONVEYOR_LLM_BASE_URL` | OpenAI-compatible endpoint override. |
-| `CONVEYOR_PUBLIC_URL` | External dashboard URL; used for sign-in links and origin checks. `conveyor init` and `conveyor user issue-link` read it too, and [refuse to run](cli.md#public-address) without it unless `--public-url` gives the address. |
+| `CONVEYOR_PUBLIC_URL` | External dashboard URL; used for sign-in links and origin checks. GitHub submissions need this public dashboard address. On an existing deployment, set `CONVEYOR_PUBLIC_URL` on the daemon and restart it before the next GitHub submission. `conveyor init` and `conveyor user issue-link` read it too, and [refuse to run](cli.md#public-address) without it unless `--public-url` gives the address. |
 | `CONVEYOR_LISTEN_ADDR` | Daemon listen address as `host:port`; used when `-addr` is not explicitly set. |
 | `PORT` | Daemon listen port; resolves to `0.0.0.0:<PORT>` when neither `-addr` nor `CONVEYOR_LISTEN_ADDR` is set. |
 | `CONVEYOR_SHUTDOWN_TIMEOUT` | Total daemon shutdown budget (default `25s`); used when `-shutdown-timeout` is not explicitly set. Must be positive. |

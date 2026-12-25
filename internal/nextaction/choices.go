@@ -392,12 +392,12 @@ func citesDecision(citations []core.WorkOrderAuthorityConflictCitation) bool {
 }
 
 // CitedRevisionsConfirmed reports whether every cited item has a confirmed
-// answer. When only documents are cited, each one's confirmed version is
-// compared with the lowest version its citations name, because a checkpoint
-// may also cite the version it proposed. When a decision is cited too, every
-// document citation must be answered, as the order clock requires. It selects
-// presentation only and never recovers the order (req-260820-394cac AC-2.4,
-// AC-2.5; feature-operator-next-action NA-4; DEC-199).
+// answer. A document can be cited at more than one version. Its confirmed
+// version must be newer than the highest of them, because the agent already
+// knew each version that it cited and still stopped. The card and the order
+// clock wait for the same version, so the next action never suggests a
+// direction before they do. A cited decision needs a confirmed replacement.
+// The answer selects presentation only and never recovers the order.
 func CitedRevisionsConfirmed(citations []core.WorkOrderAuthorityConflictCitation, facts CitedAuthorityFacts) bool {
 	if len(citations) == 0 {
 		return false
@@ -410,13 +410,13 @@ func CitedRevisionsConfirmed(citations []core.WorkOrderAuthorityConflictCitation
 		}
 		return true
 	}
-	lowest := map[string]int{}
+	highest := map[string]int{}
 	for _, citation := range citations {
-		if cited, ok := lowest[citation.DocumentID]; !ok || citation.CitedVersion < cited {
-			lowest[citation.DocumentID] = citation.CitedVersion
+		if cited, ok := highest[citation.DocumentID]; !ok || citation.CitedVersion > cited {
+			highest[citation.DocumentID] = citation.CitedVersion
 		}
 	}
-	for id, cited := range lowest {
+	for id, cited := range highest {
 		document, ok := facts.Documents[id]
 		if !ok || document.CurrentVersion <= cited {
 			return false

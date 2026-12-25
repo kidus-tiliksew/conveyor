@@ -74,13 +74,21 @@ func TestSubmitTaskPushCreateReuseAndRedaction(t *testing.T) {
 	// Xcode's system gitconfig sets credential.helper=osxkeychain, which would
 	// answer before the fixture helper.
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
-	exists, failSubmit, failPR := false, true, false
-	creates, submits := 0, 0
+	exists, failSubmit, failPR, refuseTemplate := false, true, false, true
+	creates, submits, forgeCalls, templates := 0, 0, 0, 0
+	const addressRefusal = `{"error":"submission_public_url","message":"Conveyor cannot link this pull request to its task because CONVEYOR_PUBLIC_URL is not set.","unchanged":"This request changed nothing.","next_step":{"actor":"operator","text":"The person who runs the server must set CONVEYOR_PUBLIC_URL on the daemon to a safe public HTTP or HTTPS dashboard address and restart it."}}`
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/pull-request-template"):
 			if r.URL.Query().Get("session_id") != "session" || r.URL.Query().Get("workspace_id") != "demo" {
 				t.Errorf("template query %s", r.URL)
+			}
+			templates++
+			if refuseTemplate {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusConflict)
+				fmt.Fprint(w, addressRefusal)
+				return
 			}
 			json.NewEncoder(w).Encode(workorder.PullRequestTemplate{TaskID: "one", Repository: "acme/app", RepositoryURL: "file://" + origin, Branch: "conveyor/task-one", Base: "main", Title: "Task", Body: "Task body"})
 		case strings.HasSuffix(r.URL.Path, "/submit-for-review"):
@@ -96,6 +104,7 @@ func TestSubmitTaskPushCreateReuseAndRedaction(t *testing.T) {
 			}
 			fmt.Fprint(w, `{"pr_url":"https://github.com/acme/app/pull/7","await_review":true}`)
 		case r.URL.Path == "/repos/acme/app/pulls":
+			forgeCalls++
 			if r.Header.Get("Authorization") != "Bearer "+secret {
 				t.Errorf("wrong local credential")
 			}
@@ -130,8 +139,33 @@ func TestSubmitTaskPushCreateReuseAndRedaction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Git writes one line to the trace for each command, so an attempted push
+	// shows even when it fails. The refs prove that nothing reached the origin.
+	trace := filepath.Join(directory, "git-trace")
+	t.Setenv("GIT_TRACE", trace)
+	pushes := func() int {
+		t.Helper()
+		raw, readErr := os.ReadFile(trace)
+		if readErr != nil && !os.IsNotExist(readErr) {
+			t.Fatal(readErr)
+		}
+		return strings.Count(string(raw), "built-in: git push")
+	}
+	refs := git(origin, "for-each-ref")
+	_, err = c.submitTask(t.Context(), "one", "order", "session", taskdir, nil)
+	want := "Conveyor cannot link this pull request to its task because CONVEYOR_PUBLIC_URL is not set. This request changed nothing. Next: The operator: The person who runs the server must set CONVEYOR_PUBLIC_URL on the daemon to a safe public HTTP or HTTPS dashboard address and restart it."
+	if err == nil || !strings.HasSuffix(err.Error(), want) || templates != 1 {
+		t.Fatalf("refused template err=%v templates=%d", err, templates)
+	}
+	if pushes() != 0 || git(origin, "for-each-ref") != refs || forgeCalls != 0 || submits != 0 {
+		t.Fatalf("a refused template led to %d pushes, %d GitHub calls and %d submissions; refs %q", pushes(), forgeCalls, submits, git(origin, "for-each-ref"))
+	}
+	refuseTemplate = false
 	if _, err = c.submitTask(context.Background(), "one", "order", "session", taskdir, nil); err == nil || !strings.Contains(err.Error(), "retry submission") {
 		t.Fatalf("first err=%v", err)
+	}
+	if pushes() == 0 || git(origin, "for-each-ref") == refs || forgeCalls == 0 || creates != 1 {
+		t.Fatalf("the accepted template led to %d pushes, %d GitHub calls and %d new pull requests", pushes(), forgeCalls, creates)
 	}
 	failSubmit = false
 	result, err := c.submitTask(t.Context(), "one", "order", "session", taskdir, nil)
@@ -174,6 +208,30 @@ func TestSubmitTaskPushCreateReuseAndRedaction(t *testing.T) {
 	if _, err = c.submitTask(t.Context(), "one", "order", "session", primary, nil); err == nil || !strings.Contains(err.Error(), "dedicated task worktree") {
 		t.Fatalf("primary err=%v", err)
 	}
+}
+
+// The shipped configuration guide tells operators that GitHub submissions
+// need the public address, and how to set it on a server that already runs.
+func TestSubmissionAddressGuide(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "docs", "configuration.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		if !strings.HasPrefix(line, "| `CONVEYOR_PUBLIC_URL` |") {
+			continue
+		}
+		for _, sentence := range []string{
+			"GitHub submissions need this public dashboard address.",
+			"On an existing deployment, set `CONVEYOR_PUBLIC_URL` on the daemon and restart it before the next GitHub submission.",
+		} {
+			if !strings.Contains(line, sentence) {
+				t.Errorf("the CONVEYOR_PUBLIC_URL row does not say %q: %s", sentence, line)
+			}
+		}
+		return
+	}
+	t.Fatal("the guide has no CONVEYOR_PUBLIC_URL row")
 }
 
 // TestSubmitReviewSeatsFlag proves --review-seats is an optional integer flag
