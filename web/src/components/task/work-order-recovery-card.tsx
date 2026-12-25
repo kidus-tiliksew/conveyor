@@ -283,7 +283,7 @@ function WorkOrderRecoveryState({ item, state }: { item: ActivityItem; state: Cu
     onSend: () => setProjection('refreshing'),
     // Another task can take this card's place while a confirm runs. Its own
     // refresh unlocks it, and the confirmed task's reads refresh as well.
-    refresh: (target, here) =>
+    refresh: (target, { here }) =>
       Promise.all([
         refreshDocumentFamilies(),
         !here &&

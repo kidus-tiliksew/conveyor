@@ -119,6 +119,7 @@ export function useVersionConfirm({
   document: read,
   onSend,
   onConfirmed,
+  onRefusalClosed,
   refresh,
 }: {
   // The card or document this belongs to, with its workspace. Leaving it ends
@@ -136,8 +137,12 @@ export function useVersionConfirm({
   document?: DocumentRead
   onSend?: () => void
   onConfirmed?: (target: VersionConfirmTarget) => void
-  // Runs after every answer. `here` is false when the person has moved on.
-  refresh: (target: VersionConfirmTarget, here: boolean) => Promise<unknown>
+  // Runs once when a dialog that shows a refusal goes away, for reads that
+  // could remove the surface and its dialog before the person has read it.
+  onRefusalClosed?: (target: VersionConfirmTarget) => void
+  // Runs after every answer. `here` is false when the person has moved on, and
+  // `refusalOpen` is true while a dialog shows the refusal.
+  refresh: (target: VersionConfirmTarget, at: { here: boolean; refusalOpen: boolean }) => Promise<unknown>
 }): VersionConfirm {
   const scope = `${place}\n${allowed}`
   // State alone would let a second click in before React renders again.
@@ -149,17 +154,27 @@ export function useVersionConfirm({
   const [reload, setReload] = useState<{ place: string; since: number } | null>(null)
   const returnFocus = useRef<string | null>(null)
   const focusedRefusal = useRef<unknown>(null)
+  const openRefusal = useRef<VersionConfirmTarget | null>(null)
+  const refusalClosed = useRef(onRefusalClosed)
+  refusalClosed.current = onRefusalClosed
+  const endRefusal = useRef(() => {
+    const target = openRefusal.current
+    openRefusal.current = null
+    if (target) refusalClosed.current?.(target)
+  })
 
   const close = () => {
     if (!opening.current || phase.name === 'sending') return
     returnFocus.current = opening.current.trigger
     opening.current = null
     show(closed)
+    endRefusal.current()
   }
 
   useEffect(
     () => () => {
       opening.current = null
+      endRefusal.current()
       setState({ scope, phase: closed })
       setRefusal(null)
     },
@@ -202,14 +217,18 @@ export function useVersionConfirm({
       if (opening.current !== sent.opening) return
       const message = errorMessage(error, 'Could not confirm this version.')
       if (read) setReload({ place: sent.place, since: read.dataUpdatedAt })
-      if (sent.dialog) return show({ name: 'refused', target: sent.target, message })
+      if (sent.dialog) {
+        openRefusal.current = sent.target
+        return show({ name: 'refused', target: sent.target, message })
+      }
       opening.current = null
       setRefusal({ scope, version: sent.target.version, message })
       show(closed)
     },
     // The request belongs to the workspace it was sent in, so that workspace's
     // reads refresh even when the person has moved on.
-    onSettled: (_answer, _error, sent) => refresh(sent.target, sent.place === place),
+    onSettled: (_answer, _error, sent) =>
+      refresh(sent.target, { here: sent.place === place, refusalOpen: openRefusal.current === sent.target }),
   })
   const reloading = Boolean(read && reload?.place === place && read.dataUpdatedAt === reload.since)
   const reloadFailed = reloading && read?.isError && !read.isFetching

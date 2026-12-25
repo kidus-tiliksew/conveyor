@@ -1789,6 +1789,47 @@ const dismissalRows: DismissalRow[] = [
     },
   },
   {
+    name: 'a refused confirm of a version that another person settled: the item leaves only after Close',
+    id: 'req-attention',
+    served: { current: 1, pending: [2, 3] },
+    run: async (at) => {
+      const { fixture, inboxRequests, documentRequests } = at.harness
+      const accept = at.harness.onPost
+      await at.check()
+      await at.expectWarning([2])
+      at.harness.onPost = () => {
+        fixture.items = fixture.items.filter((item) => item.proposal?.id !== 'req-attention')
+        at.serve(4)
+        return { status: 409, error: 'requirement_version_superseded', message: 'stale' }
+      }
+      const lists = inboxRequests.length
+      const reads = documentRequests.length
+      await at.send.click()
+      const superseded =
+        'This requirement version was superseded by a newer confirmed version and can no longer be confirmed.'
+      await at.expectConfirmRefused(superseded)
+      // The document read after the refusal has reached the card, and the card
+      // and its dialog are still there.
+      await expect(decisionDetail(at.page)).toContainText('Version 3 is no longer pending on this document.')
+      expect(documentRequests).toHaveLength(reads + 1)
+      await at.expectConfirmRefused(superseded)
+      expect(inboxRequests, 'the list waits for the person').toHaveLength(lists)
+      await at.dialog.getByRole('button', { name: 'Close' }).click()
+      await expect(decisionRows(at.page)).toHaveCount(4)
+      await at.expectClosed()
+      expect(inboxRequests, 'closing reads the list once').toHaveLength(lists + 1)
+      at.expectConfirms({ ifMatch: 1 })
+      // The page's rule for an item that left without an act from here: the
+      // first item shows and the address stays.
+      await expect(decisionDetail(at.page).locator('[data-detail-title]')).toHaveText('Dashboard architecture')
+      expect(new URL(at.page.url()).searchParams.get('selected')).toBe(dismissalTargets['req-attention'].key)
+      at.harness.onPost = accept
+      await at.confirm.click()
+      await expect(decisionRows(at.page)).toHaveCount(3)
+      expect(at.sent()).toHaveLength(2)
+    },
+  },
+  {
     name: 'a confirm without a dialog that is refused: the reason in the footer of a phone',
     id: 'design-dashboard',
     served: { current: 3, pending: [4] },

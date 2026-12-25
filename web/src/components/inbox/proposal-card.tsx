@@ -133,9 +133,10 @@ export function ProposalDetail({
   }
   const dismissing = dismissal.state !== 'closed'
   const [reviseTarget, setReviseTarget] = useState<ReviseTarget | null>(null)
-  const refreshProposals = (acted: string) =>
+  const refreshList = (acted: string) => client.invalidateQueries({ queryKey: nextActionsQueryKey(acted) })
+  const refreshProposals = (acted: string, list = true) =>
     Promise.all([
-      client.invalidateQueries({ queryKey: nextActionsQueryKey(acted) }),
+      list && refreshList(acted),
       client.invalidateQueries({ queryKey: ['pending-proposals', acted] }),
       client.invalidateQueries({ queryKey: ['activity', acted] }),
       client.invalidateQueries({ queryKey: ['task', acted] }),
@@ -177,9 +178,12 @@ export function ProposalDetail({
         : undefined,
     document: preview,
     onConfirmed: onActed,
-    refresh: (target) =>
+    // The list can lack this proposal after a refusal, and the dialog would go
+    // with the card. The list therefore reads again when the person closes it.
+    onRefusalClosed: (target) => void refreshList(target.workspace),
+    refresh: (target, { refusalOpen }) =>
       Promise.all([
-        refreshProposals(target.workspace),
+        refreshProposals(target.workspace, !refusalOpen),
         client.invalidateQueries({
           queryKey: [target.kind === 'requirement' ? 'requirement' : 'system-design', target.workspace, target.id],
           exact: true,
