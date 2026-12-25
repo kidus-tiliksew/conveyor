@@ -1096,22 +1096,312 @@ func runMembershipAuditEvents(t *testing.T, x Fixture, ctx context.Context, owne
 	}
 }
 
-// runHostLocalIssueLinkAdmission keeps the deployment-wide admission of
-// IssueSignInLink for the host-local act (req-invitations-and-sign-in REQ-3).
+// hostLinkCase issues links as the host command does: under its system actor,
+// with no credential, and with the fixture workspace bound, so an event that
+// follows the bound workspace shows in the wrong ledger.
+type hostLinkCase struct {
+	// grants acts as the operator and only gives invitations. reads carries the
+	// host context, for every issuance and every read around it.
+	grants, reads revocationCase
+	actor         store.Actor
+}
+
+const hostLinkSeed = "hostlocal-seed@example.test"
+
+// runHostLocalIssueLinkAdmission checks whom the host-local act admits and what
+// it records: one resend in each workspace with a pending invitation, or the
+// host as the source of the issue event when there is none.
 func runHostLocalIssueLinkAdmission(t *testing.T, x Fixture, ctx context.Context, owner core.IdentityUser) {
-	st := x.Backend
-	if _, err := st.IssueSignInLink(ctx, owner.Email); err != nil {
-		t.Fatalf("active account refused: %v", err)
+	if x.DeploymentEvents == nil || x.ReactivateUser == nil || x.RevocationSnapshot == nil || x.WorkspaceEvents == nil {
+		t.Fatal("conformance fixture must provide DeploymentEvents, ReactivateUser, RevocationSnapshot, and WorkspaceEvents for the host link cases")
 	}
 	foreign := newForeignWorkspace(t, x, "hostlocal")
-	_, err := st.GrantWorkspaceRole(ctx, "hostlocal-invitee@example.test", foreign, core.WorkspaceRoleViewer)
+	_, err := x.Backend.GrantWorkspaceRole(ctx, owner.Email, foreign, core.WorkspaceRoleOperator)
 	requireOK(t, err)
-	if _, err := st.IssueSignInLink(ctx, "HostLocal-Invitee@example.test"); err != nil {
-		t.Fatalf("pending invitation refused: %v", err)
+	actor := store.SystemActor("conveyor-cli")
+	host := store.WithActor(x.Context, actor)
+	if _, ok := store.CredentialFromContext(host); ok {
+		t.Fatal("the host context carries a user credential")
 	}
-	if _, err := st.IssueSignInLink(ctx, "hostlocal-unknown@example.test"); !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("unknown email error=%v", err)
+	if bound, _ := store.WorkspaceFromContext(host); bound != x.Workspace {
+		t.Fatalf("the host context is bound to %q, want %s", bound, x.Workspace)
 	}
+	c := hostLinkCase{
+		grants: revocationCase{x: x, st: x.Backend, ctx: ctx, owner: owner, second: foreign},
+		reads:  revocationCase{x: x, st: x.Backend, ctx: host, owner: owner, second: foreign},
+		actor:  actor,
+	}
+	c.invite(t, hostLinkSeed, x.Workspace, foreign)
+	c.issue(t, hostLinkSeed, x.Workspace, foreign)
+
+	for _, test := range []struct {
+		name string
+		run  func(*testing.T, hostLinkCase)
+	}{
+		{"HostAuditTwo", hostAuditTwo},
+		{"HostAuditOne", hostAuditOne},
+		{"HostAuditActive", hostAuditActive},
+		{"HostAuditUnknown", hostAuditUnknown},
+		{"HostAuditRollback", hostAuditRollback},
+		// The last case archives the second workspace.
+		{"HostAuditArchived", hostAuditArchived},
+	} {
+		t.Run(test.name, func(t *testing.T) { test.run(t, c) })
+	}
+}
+
+func (c hostLinkCase) invite(t *testing.T, email string, workspaces ...string) {
+	t.Helper()
+	for _, workspace := range workspaces {
+		c.grants.grant(t, email, workspace, core.WorkspaceRoleViewer)
+	}
+}
+
+// ledgers returns every taskless event of both workspaces, whatever its kind.
+// The in-memory store lists its deployment events beside them, so an event that
+// the deployment ledger holds is left out, and only that one.
+func (c hostLinkCase) ledgers(t *testing.T) map[string][]core.Event {
+	t.Helper()
+	deployment := map[int64]core.Event{}
+	for _, event := range c.reads.x.DeploymentEvents(t, c.reads.ctx, "") {
+		deployment[event.ID] = event
+	}
+	out := map[string][]core.Event{}
+	for _, workspace := range []string{c.reads.x.Workspace, c.reads.second} {
+		events, err := c.reads.x.WorkspaceEvents(store.WithWorkspace(c.reads.ctx, workspace), "")
+		requireOK(t, err)
+		out[workspace] = slices.DeleteFunc(events, func(event core.Event) bool {
+			held, ok := deployment[event.ID]
+			return ok && reflect.DeepEqual(held, event)
+		})
+	}
+	return out
+}
+
+// seen proves that the reads of a case see what a host link records: both
+// grants, both resends, the live link and the issue event of the seed.
+func (c hostLinkCase) seen(t *testing.T) {
+	t.Helper()
+	for workspace, events := range c.ledgers(t) {
+		for _, kind := range []string{"workspace.membership_granted", "workspace.invitation_resent"} {
+			if got := len(eventsNaming(t, events, kind, "email", hostLinkSeed)); got != 1 {
+				t.Fatalf("the ledger of %s shows %d %s events of the seed, want 1", workspace, got, kind)
+			}
+		}
+	}
+	state := c.reads.state(t, hostLinkSeed)
+	links := state.table(RevocationLinks)
+	if len(links) != 1 || !links[0].RedeemedAt.IsZero() {
+		t.Fatalf("the reads show %d links of the seed, want one unused", len(links))
+	}
+	if got := len(eventsNaming(t, state.deployment, "identity.signin_link_issued", "signin_link_id", links[0].ID)); got != 1 {
+		t.Fatalf("the deployment ledger shows %d issue events of the seed, want 1", got)
+	}
+}
+
+// attempt issues a host link and returns the steps that the store reached. The
+// step numbered failAt among the resends fails with broken, and zero fails none.
+func (c hostLinkCase) attempt(typed string, failAt int, broken error) ([]string, core.IssuedSignInLink, error) {
+	var steps []string
+	resends := 0
+	ctx := store.WithIdentityTestHook(c.reads.ctx, func(stage string) error {
+		steps = append(steps, stage)
+		if stage == store.IdentityHookInvitationResentAudit {
+			if resends++; resends == failAt {
+				return broken
+			}
+		}
+		return nil
+	})
+	link, err := c.reads.st.IssueSignInLink(ctx, typed)
+	return steps, link, err
+}
+
+func hostLinkSteps(resends int) []string {
+	return append([]string{store.IdentityHookSignInLinkStored}, slices.Repeat([]string{store.IdentityHookInvitationResentAudit}, resends)...)
+}
+
+// issue issues one host link for an address with a pending invitation in
+// exactly the workspaces invitedTo, and proves everything that the act recorded
+// in both workspaces and in the deployment ledger. It returns the link and its
+// stored row.
+func (c hostLinkCase) issue(t *testing.T, typed string, invitedTo ...string) (core.IssuedSignInLink, RevocationRow) {
+	t.Helper()
+	email := strings.ToLower(typed)
+	before, ledgers := c.reads.state(t, email), c.ledgers(t)
+	pending := before.roles(RevocationInvitations)
+	if len(pending) != len(invitedTo) {
+		t.Fatalf("%s has pending invitations %v, want them in %v", email, pending, invitedTo)
+	}
+	for _, workspace := range invitedTo {
+		if _, ok := pending[workspace]; !ok || len(eventsNaming(t, ledgers[workspace], "workspace.membership_granted", "email", email)) != 1 {
+			t.Fatalf("%s has no pending invitation with its grant event in %s", email, workspace)
+		}
+	}
+
+	steps, link, err := c.attempt(typed, 0, nil)
+	requireOK(t, err)
+	after := c.ledgers(t)
+	added, counts := map[string][]core.Event{}, map[string]int{}
+	for workspace := range ledgers {
+		added[workspace] = requireAppended(t, "host link ledger of "+workspace, ledgers[workspace], after[workspace])
+		counts[workspace] = len(added[workspace])
+	}
+	if want := hostLinkSteps(len(invitedTo)); !slices.Equal(steps, want) {
+		t.Fatalf("the host link ran the steps %v and recorded the events %v, want %v", steps, counts, want)
+	}
+	for workspace, events := range added {
+		want := 0
+		if slices.Contains(invitedTo, workspace) {
+			want = 1
+		}
+		if len(events) != want {
+			t.Fatalf("the host link recorded %v events, want %d in %s", counts, want, workspace)
+		}
+		for _, event := range events {
+			if event.Kind != "workspace.invitation_resent" {
+				t.Fatalf("the host link recorded %s in %s, want a resend", event.Kind, workspace)
+			}
+			if event.ActorID != c.actor.ID || event.ActorRole != core.ActorSystem {
+				t.Fatalf("the resend's actor is %s with role %s, want %s with role system", event.ActorID, event.ActorRole, c.actor.ID)
+			}
+			// The exact map holds the invited workspace, the normalized address
+			// and the system sender, and so leaves no room for a user.
+			if payload, want := eventPayload(t, event), map[string]any{"workspace_id": workspace, "email": email, "resent_by": c.actor.ID}; !reflect.DeepEqual(payload, want) {
+				t.Fatalf("the resend's payload is %v, want %v", payload, want)
+			}
+		}
+	}
+
+	row := c.reads.issued(t, email, link)
+	issued := requireAppended(t, "host link deployment ledger", before.deployment, c.reads.state(t, email).deployment)
+	if len(issued) != 1 || issued[0].Kind != "identity.signin_link_issued" {
+		t.Fatalf("the host link recorded %d deployment events, want one issue event", len(issued))
+	}
+	if issued[0].ActorID != c.actor.ID || issued[0].ActorRole != core.ActorSystem {
+		t.Fatalf("the issue event's actor is %s with role %s, want %s with role system", issued[0].ActorID, issued[0].ActorRole, c.actor.ID)
+	}
+	want := map[string]any{"signin_link_id": row.ID, "email": email}
+	if len(invitedTo) == 0 {
+		want["source"] = "host"
+	}
+	if payload := eventPayload(t, issued[0]); !reflect.DeepEqual(payload, want) {
+		t.Fatalf("the issue event's payload is %v, want %v", payload, want)
+	}
+	return link, row
+}
+
+func hostAuditTwo(t *testing.T, c hostLinkCase) {
+	const email = "hostlocal-two@example.test"
+	c.invite(t, email, c.reads.x.Workspace, c.reads.second)
+	c.issue(t, email, c.reads.x.Workspace, c.reads.second)
+}
+
+// hostAuditOne invites an address only to the workspace that is not bound. The
+// bound workspace's whole ledger stays as it was, so the address never reaches
+// a workspace that did not invite it.
+func hostAuditOne(t *testing.T, c hostLinkCase) {
+	c.seen(t)
+	c.invite(t, "hostlocal-invitee@example.test", c.reads.second)
+	c.issue(t, "HostLocal-Invitee@example.test", c.reads.second)
+
+	// The same holds for an active account that keeps a pending invitation.
+	const email = "hostlocal-named@example.test"
+	owner := userContext(c.reads.x.Context, c.reads.owner.ID)
+	user, err := c.reads.st.ProvisionIdentityUser(owner, email, "Named")
+	requireOK(t, err)
+	deactivateUser(t, c.reads.x, owner, user.ID)
+	c.invite(t, email, c.reads.second)
+	c.reads.x.ReactivateUser(t, owner, user.ID)
+	if users := c.reads.state(t, email).table(RevocationUsers); len(users) != 1 || users[0].ID != user.ID || users[0].Value != "active" {
+		t.Fatalf("%s has %d accounts, want the one active account %s", email, len(users), user.ID)
+	}
+	if _, row := c.issue(t, email, c.reads.second); row.UserID != user.ID {
+		t.Fatalf("the link names account %q, want %s", row.UserID, user.ID)
+	}
+}
+
+func hostAuditActive(t *testing.T, c hostLinkCase) {
+	c.seen(t)
+	if _, row := c.issue(t, c.reads.owner.Email); row.UserID != c.reads.owner.ID {
+		t.Fatalf("the link names account %q, want the owner %s", row.UserID, c.reads.owner.ID)
+	}
+}
+
+func hostAuditUnknown(t *testing.T, c hostLinkCase) {
+	const email = "hostlocal-unknown@example.test"
+	c.seen(t)
+	c.issue(t, c.reads.owner.Email)
+	before, ledgers := c.reads.state(t, email), c.ledgers(t)
+	_, link, err := c.attempt(email, 0, nil)
+	if !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("a host link for an unknown address answered %v, want not found", err)
+	}
+	if link != (core.IssuedSignInLink{}) {
+		t.Fatalf("the refusal answered an email=%v and a link=%v", link.Email != "", link.Value != "")
+	}
+	c.requireSameLedgers(t, "a refused host link", ledgers)
+	requireSameState(t, "a refused host link", before, c.reads.state(t, email))
+}
+
+func (c hostLinkCase) requireSameLedgers(t *testing.T, what string, before map[string][]core.Event) {
+	t.Helper()
+	after := c.ledgers(t)
+	for workspace := range before {
+		if added := requireAppended(t, what+" ledger of "+workspace, before[workspace], after[workspace]); len(added) != 0 {
+			t.Fatalf("%s: %d events recorded in %s, first %s", what, len(added), workspace, added[0].Kind)
+		}
+	}
+}
+
+// hostAuditRollback fails the second workspace's resend. The first resend, the
+// issue event, the new link and the end of the earlier link all go with it.
+func hostAuditRollback(t *testing.T, c hostLinkCase) {
+	const email = "hostlocal-rollback@example.test"
+	workspaces := []string{c.reads.x.Workspace, c.reads.second}
+	c.seen(t)
+	c.invite(t, email, workspaces...)
+	earlier, row := c.issue(t, email, workspaces...)
+	before, ledgers := c.reads.state(t, email), c.ledgers(t)
+
+	broken := errors.New("the second resend cannot be recorded")
+	steps, link, err := c.attempt(email, 2, broken)
+	if want := hostLinkSteps(2); !slices.Equal(steps, want) {
+		t.Fatalf("the failed host link ran the steps %v, want %v", steps, want)
+	}
+	if !errors.Is(err, broken) || link != (core.IssuedSignInLink{}) {
+		t.Fatalf("the failed host link answered error=%v and a link=%v, want the failure alone", err, link.Value != "")
+	}
+	c.requireSameLedgers(t, "a failed host link", ledgers)
+	after := c.reads.state(t, email)
+	if added := requireAppended(t, "a failed host link deployment ledger", before.deployment, after.deployment); len(added) != 0 {
+		t.Fatalf("a failed host link recorded %d deployment events, first %s", len(added), added[0].Kind)
+	}
+	requireSameRows(t, "a failed host link", before.rows, after.rows)
+	c.reads.redeemed(t, email, earlier, row, map[string]core.WorkspaceRole{workspaces[0]: core.WorkspaceRoleViewer, workspaces[1]: core.WorkspaceRoleViewer})
+}
+
+// hostAuditArchived proves that an archived workspace records the resend too,
+// because the link still turns its invitation into a role, and that the act
+// does not bring the workspace back.
+func hostAuditArchived(t *testing.T, c hostLinkCase) {
+	const email = "hostlocal-archived@example.test"
+	owner := userContext(c.reads.x.Context, c.reads.owner.ID)
+	opens := func(want bool) {
+		t.Helper()
+		if got, err := c.reads.st.AuthorizeWorkspace(owner, c.reads.owner.ID, c.reads.second, core.CapabilityViewWorkspace); err != nil || got != want {
+			t.Fatalf("the operator opens %s=%v err=%v, want %v", c.reads.second, got, err, want)
+		}
+	}
+	c.invite(t, email, c.reads.x.Workspace, c.reads.second)
+	opens(true)
+	archived, err := c.reads.st.ArchiveWorkspace(owner, c.reads.second, c.reads.second)
+	requireOK(t, err)
+	if !archived.Archived || !archived.Changed {
+		t.Fatalf("archive of %s = %+v", c.reads.second, archived)
+	}
+	c.issue(t, email, c.reads.x.Workspace, c.reads.second)
+	opens(false)
 }
 
 // runScopedResend checks that IssueInvitationSignInLink issues only for a
@@ -1120,19 +1410,37 @@ func runHostLocalIssueLinkAdmission(t *testing.T, x Fixture, ctx context.Context
 func runScopedResend(t *testing.T, x Fixture, ctx context.Context, owner core.IdentityUser) {
 	st := x.Backend
 	foreign := newForeignWorkspace(t, x, "scoped")
+	c := revocationCase{x: x, st: st, ctx: ctx, owner: owner, second: foreign}
+	// issued proves that one issuance by the operator recorded one issue event,
+	// which names the stored link and the address and nothing else.
+	issued := func(what string, before []core.Event, link core.IssuedSignInLink) {
+		t.Helper()
+		row := c.issued(t, "scoped@example.test", link)
+		added := requireAppended(t, what, before, x.DeploymentEvents(t, ctx, ""))
+		if len(added) != 1 || added[0].Kind != "identity.signin_link_issued" || added[0].ActorID != store.UserActorID(owner.ID) || added[0].ActorRole != core.ActorUser {
+			t.Fatalf("%s recorded the deployment events %+v, want one issue event by the operator", what, added)
+		}
+		if payload, want := eventPayload(t, added[0]), map[string]any{"signin_link_id": row.ID, "email": "scoped@example.test"}; !reflect.DeepEqual(payload, want) {
+			t.Fatalf("%s: the issue event's payload is %v, want %v", what, payload, want)
+		}
+	}
 	resentBefore := len(workspaceEventsOf(t, x, x.Workspace, "workspace.invitation_resent"))
 	_, err := st.GrantWorkspaceRole(ctx, "scoped@example.test", x.Workspace, core.WorkspaceRoleViewer)
 	requireOK(t, err)
+	deployment := x.DeploymentEvents(t, ctx, "")
 	initial, err := st.IssueInvitationSignInLink(ctx, x.Workspace, "scoped@example.test", store.SignInLinkInvitation)
 	requireOK(t, err)
+	issued("the first invitation", deployment, initial)
 	if got := len(workspaceEventsOf(t, x, x.Workspace, "workspace.invitation_resent")); got != resentBefore {
 		t.Fatalf("initial invitation issuance recorded a resend: %d", got-resentBefore)
 	}
+	deployment = x.DeploymentEvents(t, ctx, "")
 	resent, err := st.IssueInvitationSignInLink(ctx, x.Workspace, "Scoped@Example.TEST", store.SignInLinkResend)
 	requireOK(t, err)
 	if resent.Email != "scoped@example.test" || resent.Value == "" || resent.Value == initial.Value {
 		t.Fatalf("resent link=%+v", resent)
 	}
+	issued("the operator's resend", deployment, resent)
 	events := workspaceEventsOf(t, x, x.Workspace, "workspace.invitation_resent")[resentBefore:]
 	if len(events) != 1 || events[0].ActorID != store.UserActorID(owner.ID) || events[0].ActorRole != core.ActorUser {
 		t.Fatalf("resend events=%+v", events)
@@ -1163,6 +1471,12 @@ func runScopedResend(t *testing.T, x Fixture, ctx context.Context, owner core.Id
 	}
 	if got := len(workspaceEventsOf(t, x, x.Workspace, "workspace.invitation_resent")) - resentBefore; got != 1 {
 		t.Fatalf("refusals appended resend events: %d", got-1)
+	}
+	// The foreign ledger shows a grant of its own, so its missing resend is not
+	// a read that sees nothing.
+	c.grant(t, "scoped-unrelated@example.test", foreign, core.WorkspaceRoleViewer)
+	if got := len(eventsNaming(t, workspaceEventsOf(t, x, foreign, "workspace.membership_granted"), "workspace.membership_granted", "email", "scoped-unrelated@example.test")); got != 1 {
+		t.Fatalf("the foreign ledger shows %d grants of its own invitation, want 1", got)
 	}
 	if got := len(workspaceEventsOf(t, x, foreign, "workspace.invitation_resent")); got != 0 {
 		t.Fatalf("foreign workspace resend events=%d", got)

@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"maps"
 	"net/mail"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -595,16 +596,31 @@ func (m *volatileMemory) IssueSignInLink(ctx context.Context, email string) (cor
 	defer m.unlock()
 	user, hasUser := m.userByEmail(email)
 	hasUser = hasUser && user.Status == "active"
-	invited := false
+	// One link turns every pending invitation into a role, also one to an
+	// archived workspace, so the read leaves none out.
+	host := &hostLinkAudit{}
 	for key := range m.invitations {
 		if key.id == email {
-			invited = true
+			host.invitedTo = append(host.invitedTo, key.workspace)
 		}
 	}
-	if !hasUser && !invited {
+	slices.Sort(host.invitedTo)
+	if !hasUser && len(host.invitedTo) == 0 {
 		return core.IssuedSignInLink{}, ErrNotFound
 	}
-	return m.storeSignInLinkLocked(ctx, id, email, value, hash, nil)
+	return m.storeSignInLinkLocked(ctx, id, email, value, hash, host, nil)
+}
+
+// hostLinkAudit is what a link issued on the server host records beyond the
+// link itself. A nil *hostLinkAudit is any other issuance: the first
+// invitation, an operator's resend or a recovery link. A value with no
+// workspaces is a host link for an active account that nobody invited, and
+// only that one marks its issue event with the host as its source.
+type hostLinkAudit struct {
+	// invitedTo holds the sorted IDs of the workspaces with a pending
+	// invitation for the address. The admission reads it once, and both the
+	// source mark and the resend events use that one list.
+	invitedTo []string
 }
 
 // IssueInvitationSignInLink implements InvitationSessionStore. It issues a
@@ -651,7 +667,7 @@ func (m *volatileMemory) IssueInvitationSignInLink(ctx context.Context, workspac
 			return core.IssuedSignInLink{}, err
 		}
 	}
-	issued, err := m.storeSignInLinkLocked(ctx, id, email, value, hash, nil)
+	issued, err := m.storeSignInLinkLocked(ctx, id, email, value, hash, nil, nil)
 	if err != nil {
 		return core.IssuedSignInLink{}, err
 	}
@@ -690,7 +706,7 @@ func (m *volatileMemory) IssueMemberRecoveryLink(ctx context.Context, workspaceI
 		return core.IssuedSignInLink{}, fmt.Errorf("%w: workspace member", ErrNotFound)
 	}
 	email := m.users[userID].Email
-	issued, err := m.storeSignInLinkLocked(ctx, id, email, value, hash, func() error {
+	issued, err := m.storeSignInLinkLocked(ctx, id, email, value, hash, nil, func() error {
 		return RunIdentityTestHook(ctx, IdentityHookRecoveryLinkAudit)
 	})
 	if err != nil {
@@ -705,9 +721,11 @@ func (m *volatileMemory) IssueMemberRecoveryLink(ctx context.Context, workspaceI
 
 // storeSignInLinkLocked rotates earlier unredeemed links for email, stores the
 // new link, and records identity.signin_link_issued. The in-memory store
-// commits by writing its maps, so the changed rows are staged and published
-// only after ready, the caller's last step that can fail, succeeds.
-func (m *volatileMemory) storeSignInLinkLocked(ctx context.Context, id, email, value string, hash []byte, ready func() error) (core.IssuedSignInLink, error) {
+// commits by writing its maps, so the changed rows and a host link's resend
+// events are staged, and published only after every step that can fail. ready
+// is the caller's last such step. host is nil for every issuance except the
+// one on the server host.
+func (m *volatileMemory) storeSignInLinkLocked(ctx context.Context, id, email, value string, hash []byte, host *hostLinkAudit, ready func() error) (core.IssuedSignInLink, error) {
 	now := time.Now().UTC()
 	staged := map[string]signInLink{}
 	for linkID, link := range m.signInLinks {
@@ -724,13 +742,35 @@ func (m *volatileMemory) storeSignInLinkLocked(ctx context.Context, id, email, v
 	if err := RunIdentityTestHook(ctx, IdentityHookSignInLinkStored); err != nil {
 		return core.IssuedSignInLink{}, err
 	}
+	payload := map[string]any{"signin_link_id": id, "email": email}
+	var resends []core.Event
+	if host != nil {
+		if len(host.invitedTo) == 0 {
+			payload["source"] = "host"
+		}
+		// The resend names the actor of the call and no user, because nobody
+		// signs in to the server host.
+		actor := ActorFromContext(ctx)
+		for _, workspaceID := range host.invitedTo {
+			if err := RunIdentityTestHook(ctx, IdentityHookInvitationResentAudit); err != nil {
+				return core.IssuedSignInLink{}, err
+			}
+			resends = append(resends, core.Event{
+				Kind: "workspace.invitation_resent", ActorID: actor.ID, ActorRole: actor.Role,
+				Payload: core.JSONPayload(map[string]any{"workspace_id": workspaceID, "email": email, "resent_by": actor.ID}),
+			})
+		}
+	}
 	if ready != nil {
 		if err := ready(); err != nil {
 			return core.IssuedSignInLink{}, err
 		}
 	}
 	maps.Copy(m.signInLinks, staged)
-	m.deploymentEventLocked(ctx, "identity.signin_link_issued", map[string]any{"signin_link_id": id, "email": email})
+	m.deploymentEventLocked(ctx, "identity.signin_link_issued", payload)
+	for i, resend := range resends {
+		m.workspaceEventLocked(ctx, host.invitedTo[i], resend)
+	}
 	return core.IssuedSignInLink{Email: email, Value: value, ExpiresAt: link.ExpiresAt}, nil
 }
 
