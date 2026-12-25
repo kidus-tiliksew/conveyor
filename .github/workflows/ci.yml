@@ -144,6 +144,11 @@ jobs:
     name: PostgreSQL integration tests (${{ matrix.shard }})
     needs: plan
     runs-on: ubuntu-latest
+    # The Makefile gives each shard its own go test limit. This limit must stay
+    # longer, because only go test names the test that hangs. A store shard
+    # runs one test binary. The runtime shard can run five in a row, of up to
+    # 10 minutes each. The rest is for setup, builds, cleanup and uploads.
+    timeout-minutes: ${{ matrix.shard == 'runtime' && 65 || 40 }}
     strategy:
       fail-fast: false
       matrix:

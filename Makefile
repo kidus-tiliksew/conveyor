@@ -199,6 +199,12 @@ test-validation:
 	PYTHONDONTWRITEBYTECODE=1 $(VALIDATION_CHILD_ENV) python3 -m unittest discover -s scripts -p 'test_validation_resources.py'
 	$(VALIDATION_CHILD_ENV) go test ./scripts/validation-fixture-sql
 
+# Focused checks of the PostgreSQL shards' commands and time limits, with a
+# fake go. They start no database and are also part of make test-validation.
+.PHONY: test-postgres-limits
+test-postgres-limits:
+	PYTHONDONTWRITEBYTECODE=1 $(VALIDATION_CHILD_ENV) python3 -m unittest discover -v -s scripts -p 'test_validation_evidence.py' -k test_postgres_
+
 # Real Docker and PostgreSQL lifecycle fixtures for owned containers. Missing
 # Docker fails this target as missing evidence; it is never a skip.
 test-validation-docker:
@@ -340,14 +346,26 @@ compose-check:
 # every shard in order. No shard runs the VK-10 browser scenario, so no shard
 # builds the CLI or installs Chromium. VK-10 runs on the memory backend in
 # make test-go.
+#
+# Each shard names its own go test limit. A limit that is too short fails a
+# slow machine when nothing is wrong. A normal run needs at most 600, 550 and
+# 180 seconds, in the order of the shards. Each limit covers a machine that is
+# twice as slow, with 25% more tests. The limit counts for each test binary,
+# and a binary that reaches it fails and prints the names of the tests that
+# still run. go test refuses an empty limit, so a shard without one fails. A
+# zero would switch the limit off, so never use one. The job limits in
+# .github/workflows/ci.yml must stay longer than these.
 POSTGRES_INTEGRATION_SHARDS = store-conformance store runtime
 POSTGRES_CONFORMANCE_TEST = ^TestPostgresConformanceIntegration$$
 POSTGRES_INTEGRATION_PACKAGES_store-conformance = ./internal/store/postgres
 POSTGRES_INTEGRATION_RUN_store-conformance = $(POSTGRES_CONFORMANCE_TEST)
+POSTGRES_INTEGRATION_TIMEOUT_store-conformance = 26m
 POSTGRES_INTEGRATION_PACKAGES_store = ./internal/store/postgres
 POSTGRES_INTEGRATION_SKIP_store = $(POSTGRES_CONFORMANCE_TEST)
+POSTGRES_INTEGRATION_TIMEOUT_store = 24m
 POSTGRES_INTEGRATION_PACKAGES_runtime = ./cmd/conveyor ./cmd/conveyord ./internal/dispatch
 POSTGRES_INTEGRATION_RUN_runtime = Integration
+POSTGRES_INTEGRATION_TIMEOUT_runtime = 10m
 postgres_integration_args = $(POSTGRES_INTEGRATION_PACKAGES_$(1))$(if $(POSTGRES_INTEGRATION_RUN_$(1)), -run '$(POSTGRES_INTEGRATION_RUN_$(1))')$(if $(POSTGRES_INTEGRATION_SKIP_$(1)), -skip '$(POSTGRES_INTEGRATION_SKIP_$(1))')
 POSTGRES_INTEGRATION_SHARD ?=
 postgres_integration_selected = $(or $(POSTGRES_INTEGRATION_SHARD),$(POSTGRES_INTEGRATION_SHARDS))
@@ -383,8 +401,8 @@ _test-integration-postgres:
 _test-postgres-shard:
 	@test -n "$(POSTGRES_INTEGRATION_PACKAGES_$(POSTGRES_INTEGRATION_SHARD))" || (echo "unknown POSTGRES_INTEGRATION_SHARD '$(POSTGRES_INTEGRATION_SHARD)'; expected one of: $(POSTGRES_INTEGRATION_SHARDS)" >&2; exit 1)
 	$(call go_test_compile,$(POSTGRES_INTEGRATION_PACKAGES_$(POSTGRES_INTEGRATION_SHARD)))
-	$(GO_TEST_REQUIRE_TESTS) -v -p=1 $(call postgres_integration_args,$(POSTGRES_INTEGRATION_SHARD)) -count=1 -timeout=10m $(GO_INTEGRATION_FLAGS)
-	$(if $(filter runtime,$(POSTGRES_INTEGRATION_SHARD)),$(call docs_declaration_tests,postgres,CONVEYOR_TEST_DATABASE_URL,10m))
+	$(GO_TEST_REQUIRE_TESTS) -v -p=1 $(call postgres_integration_args,$(POSTGRES_INTEGRATION_SHARD)) -count=1 -timeout=$(POSTGRES_INTEGRATION_TIMEOUT_$(POSTGRES_INTEGRATION_SHARD)) $(GO_INTEGRATION_FLAGS)
+	$(if $(filter runtime,$(POSTGRES_INTEGRATION_SHARD)),$(call docs_declaration_tests,postgres,CONVEYOR_TEST_DATABASE_URL,$(POSTGRES_INTEGRATION_TIMEOUT_$(POSTGRES_INTEGRATION_SHARD))))
 
 # Keep the accepted work-order validation command explicit while sharing the
 # integration suite's isolated Postgres lifecycle.

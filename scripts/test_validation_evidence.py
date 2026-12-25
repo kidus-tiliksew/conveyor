@@ -6,6 +6,7 @@ import itertools
 import json
 import os
 from pathlib import Path
+import re
 import select
 import shutil
 import signal
@@ -2552,6 +2553,11 @@ if call == 'npm run build':
         (assets/'new.js').write_text('new')
 if name == 'go' and (sys.argv[1] in ['build', 'vet']):
     if os.environ.get('EXPECT_UI'): assert (root/'built').exists(), 'raced dashboard generation'
+if name == 'go' and sys.argv[1] == 'test' and '-exec=true' not in sys.argv:
+    for selection, output, status in json.loads(os.environ.get('GO_TEST_RESULTS', '[]')):
+        if selection in call:
+            print(output)
+            sys.exit(status)
 '''
         for tool in ("npm", "npx", "go", "gofmt", "python3"):
             path = self.root / "tools" / tool
@@ -2660,6 +2666,213 @@ if name == 'go' and (sys.argv[1] in ['build', 'vet']):
                         self.assertEqual(result.returncode, 0, output)
                 finally:
                     reset()
+
+    # The commands of each PostgreSQL shard, in the order in which Make runs
+    # them: the packages, the selection and the go test limit.
+    postgres_conformance = "^TestPostgresConformanceIntegration$"
+    postgres_docs = ("./internal/workorder", "-run ^(TestDocumentationCorrectionRegressions|"
+                     "TestProductionConflictFixDocumentationDiscovery)$/^postgres$", "10m")
+    postgres_shards = {
+        "store-conformance": [("./internal/store/postgres", f"-run {postgres_conformance}", "26m")],
+        "store": [("./internal/store/postgres", f"-skip {postgres_conformance}", "24m")],
+        "runtime": [("./cmd/conveyor ./cmd/conveyord ./internal/dispatch", "-run Integration", "10m"), postgres_docs],
+    }
+    postgres_docs_passed = ("--- PASS: TestDocumentationCorrectionRegressions (0.02s)\n"
+                            "    --- PASS: TestDocumentationCorrectionRegressions/postgres (0.01s)\n"
+                            "--- PASS: TestProductionConflictFixDocumentationDiscovery (0.02s)\n"
+                            "    --- PASS: TestProductionConflictFixDocumentationDiscovery/postgres (0.01s)")
+
+    def make_postgres(self, shard="", *results, target="test-integration-ci"):
+        """Run the prepared PostgreSQL target with a fake go and no database.
+
+        Each result is a part of a go test command, its output and its exit
+        status. The first match answers, and any other command passes.
+        """
+        # A person or a parent Make can set these, and each one changes the
+        # commands under test.
+        for name in ("MAKEFLAGS", "MFLAGS", "MAKEOVERRIDES", "MAKELEVEL", "GO_INTEGRATION_FLAGS", "FAIL"):
+            self.env.pop(name, None)
+        self.log.unlink(missing_ok=True)
+        # The real wrapper runs, because it carries go test's status to Make.
+        shutil.copyfile(REPO / "scripts/go-test-require-tests.sh", self.root / "scripts/go-test-require-tests.sh")
+        answers = [*results, (self.postgres_docs[0], self.postgres_docs_passed, 0)]
+        return self.make(target, POSTGRES_INTEGRATION_SHARD=shard, CONVEYOR_FIXTURE_PREPARED="1",
+                         CONVEYOR_TEST_DATABASE_URL="postgres://unused.invalid/fixture_test",
+                         GO_TEST_RESULTS=json.dumps(answers))
+
+    def go_calls(self):
+        return [call for call in self.calls() if call.startswith("go ")]
+
+    def postgres_commands(self, *shards):
+        """Return the go commands that the named shards must run, in order."""
+        commands = []
+        for shard in shards:
+            for packages, selection, limit in self.postgres_shards[shard]:
+                commands.append(f"go test -exec=true -count=1 {packages}")
+                commands.append(f"go test -v -p=1 {packages} {selection} -count=1 -timeout={limit}")
+        return commands
+
+    def postgres_matrix(self):
+        """Return the shards that the workflow's plan job reads from Make."""
+        result = self.make("-s", "ci-shard-matrix")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(dict(line.split("=", 1) for line in result.stdout.splitlines())["postgres"])
+
+    def test_postgres_limits(self):
+        shards = self.postgres_matrix()
+        self.assertEqual(shards, list(self.postgres_shards))
+        for shard in shards:
+            with self.subTest(shard=shard):
+                result = self.make_postgres(shard)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                runs = [call for call in self.go_calls() if "-exec=true" not in call]
+                self.assertEqual(len(runs), len(self.postgres_shards[shard]), runs)
+                for call, (packages, _, want) in zip(runs, self.postgres_shards[shard]):
+                    limits = re.findall(r"-timeout(?:=| )(\S*)", call)
+                    self.assertEqual(limits, [want], f"{packages}: expected {want}, got {' '.join(limits)}")
+                    # go test refuses an empty limit and takes zero as no limit.
+                    self.assertRegex(limits[0], r"^[1-9][0-9]*m$", f"{packages} runs without a limit")
+
+    def workflow_job(self, name):
+        """Return the text of one job of the CI workflow."""
+        workflow = (REPO / ".github/workflows/ci.yml").read_text()
+        jobs = re.split(r"(?m)^  (?=[a-z][a-z-]*:$)", workflow.split("\njobs:\n", 1)[1])
+        found = [job for job in jobs if job.startswith(name + ":\n")]
+        self.assertEqual(len(found), 1, f"the workflow has {len(found)} jobs named {name}")
+        return found[0]
+
+    def test_postgres_job_limits(self):
+        shards = self.postgres_matrix()
+        self.assertEqual(shards, list(self.postgres_shards))
+        plan = self.workflow_job("plan")
+        self.assertIn("\n      postgres: ${{ steps.matrix.outputs.postgres }}\n", plan)
+        self.assertIn('\n        run: make -s ci-shard-matrix | tee -a "$GITHUB_OUTPUT"\n', plan)
+        job = self.workflow_job("postgres-integration")
+        for line in ("        shard: ${{ fromJSON(needs.plan.outputs.postgres) }}",
+                     "      POSTGRES_INTEGRATION_SHARD: ${{ matrix.shard }}",
+                     "      - run: make test-integration-ci"):
+            self.assertEqual(job.count(f"\n{line}\n"), 1, line)
+        self.assertEqual(job.count("make test-kit-engines-ci"), 1)
+        self.assertIn("\n        if: matrix.shard == 'runtime'\n        run: make test-kit-engines-ci\n", job)
+
+        # Only the job's own key counts, so a step's limit cannot stand in.
+        limits = re.findall(r"(?m)^    timeout-minutes: (.+)$", job)
+        self.assertEqual(len(limits), 1, limits)
+        choice = re.fullmatch(r"\$\{\{ matrix\.shard == '([a-z-]+)' && ([0-9]+) \|\| ([0-9]+) \}\}", limits[0])
+        # Each package is one test binary, and each binary can use the whole
+        # limit. The kit is one more and uses Go's default of 10 minutes.
+        needed = {shard: sum(int(limit[:-1]) * len(packages.split()) for packages, _, limit in commands)
+                  for shard, commands in self.postgres_shards.items()}
+        needed["runtime"] += 10
+        for shard, want in (("store-conformance", 40), ("store", 40), ("runtime", 65)):
+            with self.subTest(shard=shard):
+                if choice:
+                    minutes = int(choice[2] if shard == choice[1] else choice[3])
+                else:
+                    self.assertRegex(limits[0], r"^[0-9]+$")
+                    minutes = int(limits[0])
+                self.assertEqual(minutes, want, f"{shard}: expected {want} job minutes, got {minutes}")
+                self.assertGreaterEqual(minutes - needed[shard], 14, f"{shard} leaves no time for setup")
+
+    def test_postgres_partition(self):
+        # The parent of every conformance suite runs in one store shard, and
+        # its exact complement runs in the other one.
+        parent = "TestPostgresConformanceIntegration"
+        selected = []
+        for shard in self.postgres_matrix():
+            with self.subTest(shard=shard):
+                result = self.make_postgres(shard)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                calls = self.go_calls()
+                run = calls[1]
+                if " ./internal/store/postgres " in run:
+                    only = re.search(r" -run (\S+)", run)
+                    skip = re.search(r" -skip (\S+)", run)
+                    if (not only or re.search(only[1], parent)) and not (skip and re.search(skip[1], parent)):
+                        selected.append(shard)
+                self.assertEqual(calls, self.postgres_commands(shard))
+        self.assertEqual(selected, ["store-conformance"], f"{parent} must run in exactly one shard")
+
+    def test_postgres_all(self):
+        order = ["store-conformance", "store", "runtime"]
+        for target in ("test-integration-ci", "test-integration"):
+            with self.subTest(target=target):
+                result = self.make_postgres(target=target)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                calls = self.go_calls()
+                groups = [shard for call in calls for shard in order if call == self.postgres_commands(shard)[1]]
+                self.assertEqual(groups, order, f"the call groups are {groups}")
+                self.assertEqual(calls, self.postgres_commands(*order))
+        # One CI job runs exactly its own part of that list.
+        start = 0
+        for shard in order:
+            with self.subTest(shard=shard):
+                result = self.make_postgres(shard)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                selected = self.go_calls()
+                self.assertEqual(selected, calls[start:start + len(selected)])
+                start += len(selected)
+        self.assertEqual(start, len(calls))
+
+    def test_postgres_empty(self):
+        for shard, commands in self.postgres_shards.items():
+            for packages, selection, _ in commands:
+                with self.subTest(shard=shard, packages=packages):
+                    control = self.make_postgres(shard)
+                    self.assertEqual(control.returncode, 0, control.stdout + control.stderr)
+                    package = packages.split()[-1].replace("./", "example.invalid/")
+                    empty = f"ok  \t{package}\t0.012s [no tests to run]"
+                    # The documentation passes stay, so only the wrapper can
+                    # refuse the empty package.
+                    if packages == self.postgres_docs[0]:
+                        empty = f"{self.postgres_docs_passed}\n{empty}"
+                    result = self.make_postgres(shard, (f"{packages} {selection}", empty, 0))
+                    output = result.stdout + result.stderr
+                    self.assertEqual(sum(f"{packages} {selection}" in call for call in self.go_calls()), 1)
+                    self.assertIn("[no tests to run]", output)
+                    self.assertNotEqual(result.returncode, 0, f"the empty package passes: {output}")
+                    self.assertIn(f"go test selected no test in:\n{package}\n", output)
+
+    def test_postgres_timeout(self):
+        # This proves that Make reports go test's own timeout and stops. The
+        # fake go prints the timeout, so the test measures no elapsed time.
+        for shard, commands in self.postgres_shards.items():
+            for packages, selection, limit in commands:
+                with self.subTest(shard=shard, packages=packages):
+                    control = self.make_postgres()
+                    self.assertEqual(control.returncode, 0, control.stdout + control.stderr)
+                    self.assertEqual(self.go_calls(), self.postgres_commands(*self.postgres_shards))
+                    active = "TestStillRunning/postgres (3m7s)"
+                    marker = "goroutine 41 [chan receive]:"
+                    timeout = (f"panic: test timed out after {limit}0s\n\trunning tests:\n\t\t{active}\n\n{marker}\n"
+                               f"FAIL\t{packages.split()[-1]}\t600.0s\nFAIL")
+                    result = self.make_postgres("", (f"{packages} {selection}", timeout, 1))
+                    output = result.stdout + result.stderr
+                    calls = self.go_calls()
+                    self.assertEqual(sum(f"{packages} {selection}" in call for call in calls), 1)
+                    self.assertIn(active, output)
+                    self.assertIn(marker, output)
+                    self.assertNotEqual(result.returncode, 0, f"the timeout is visible but Make succeeds: {output}")
+                    self.assertIn(f"{packages} {selection}", calls[-1])
+
+    def test_postgres_docs(self):
+        packages, selection, _ = self.postgres_docs
+        command = f"{packages} {selection}"
+        control = self.make_postgres("runtime", (command, self.postgres_docs_passed, 0))
+        self.assertEqual(control.returncode, 0, control.stdout + control.stderr)
+        skipped = f"{self.postgres_docs_passed}\n    --- SKIP: TestDocumentationCorrectionRegressions/postgres#01 (0.00s)"
+        missing = self.postgres_docs_passed.split("\n--- PASS: TestProduction")[0]
+        for name, output, diagnostic in (
+            ("skip", skipped, "a documentation declaration case was skipped on postgres"),
+            ("missing", missing, "TestProductionConflictFixDocumentationDiscovery ran no case on postgres"),
+        ):
+            with self.subTest(case=name):
+                result = self.make_postgres("runtime", (command, output, 0))
+                shown = result.stdout + result.stderr
+                self.assertIn(command, self.go_calls()[-1])
+                self.assertIn(output, shown)
+                self.assertIn(diagnostic, shown)
+                self.assertNotEqual(result.returncode, 0, f"the documentation checks accept a {name} case: {shown}")
 
 
 if __name__ == "__main__":
