@@ -294,6 +294,11 @@ func TestWorkOrderRefusalTable(t *testing.T) {
 			if strings.Contains(refusal.Message+refusal.Unchanged+text, "claimant_id is required") || strings.Contains(text, "requires redispatch") || strings.Contains(text, "operator recovery is required") {
 				t.Fatalf("text keeps a retired sentence: %s", text)
 			}
+			// Every other refusal has its own step, so the stop, report, and
+			// exit text must not spread to one of them.
+			if carries := strings.Contains(text, strings.TrimSpace(stopReportExit)); carries != (row.code == RefusalReviewModelMissing || row.code == RefusalReviewSeatModelNotDistinct) {
+				t.Fatalf("code %s carries the stop, report, and exit text = %t: %s", row.code, carries, text)
+			}
 			want, ok := exact[row.name]
 			if !ok {
 				return
