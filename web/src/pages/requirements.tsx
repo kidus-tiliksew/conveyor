@@ -509,13 +509,20 @@ function OverviewCanvas({
   // A link that names version 0 names no version, so it opens the current one.
   const openingVersion = initialVersion || document.current_version
   const [selectedVersion, setSelectedVersion] = useState(openingVersion)
-  useEffect(
-    () => setSelectedVersion(openingVersion),
-    [initialVersion, openingVersion, document.id, document.current_version],
-  )
   const heading = useRef<HTMLHeadingElement>(null)
   const actionsHeldFocus = useRef(false)
   const shownLive = useRef(!document.deleted)
+  const openedAddress = useRef(initialVersion)
+  // A new current version or a new address opens its version. The read that
+  // reports the overview as deleted can carry a new current version too, and a
+  // person who reads one version then must not end up in another. This effect
+  // stands before the next one, which ends the live state that it asks about.
+  useEffect(() => {
+    const addressChanged = openedAddress.current !== initialVersion
+    openedAddress.current = initialVersion
+    if (document.deleted && shownLive.current && !addressChanged) return
+    setSelectedVersion(openingVersion)
+  }, [initialVersion, openingVersion, document.id, document.current_version, document.deleted])
   // The file actions leave when the overview becomes deleted. The heading takes
   // the focus that they held, so a keyboard keeps its place on this canvas.
   useEffect(() => {
@@ -524,13 +531,22 @@ function OverviewCanvas({
     if (removed || actionsHeldFocus.current) heading.current?.focus()
   }, [document.deleted, removed])
   const {
-    data: versions = [],
-    isLoading,
+    data: history,
+    isPending,
+    isPlaceholderData,
     error,
   } = useQuery({
     queryKey: ['reference-document-versions', workspace, document.id, document.current_version],
     queryFn: () => fetchReferenceDocumentVersions(workspace, document.id),
+    // The history on screen stays while the longer one of a deleted overview
+    // loads, so the text, the comparison and the picker keep their place.
+    placeholderData: (previous, previousQuery) =>
+      document.deleted && previousQuery?.queryKey[1] === workspace ? previous : undefined,
   })
+  // The earlier history cannot tell that a version does not exist.
+  const waiting = isPlaceholderData && !history?.some((version) => version.version === selectedVersion)
+  const versions = (!waiting && history) || []
+  const isLoading = isPending || waiting
   // A missing version stays missing. Another version in its place would show a
   // reader of a link text that the link does not name.
   const selected = versions.find((version) => version.version === selectedVersion)

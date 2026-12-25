@@ -1196,7 +1196,14 @@ function overviewRow(id: string, name: string, version: number, deletedAt = zero
   }
 }
 
-const overviewSections = ['', 'First section.', 'Second section.', 'Third section.']
+const overviewSections = [
+  '',
+  'First section.',
+  'Second section.',
+  'Third section.',
+  'Fourth section.',
+  'Fifth section.',
+]
 
 function overviewVersions(id: string, count: number) {
   return Array.from({ length: count }, (_, index) => ({
@@ -1240,9 +1247,12 @@ test('reference documents upload safely, load history on demand, compare both si
   const versionReads: { id: string; authorization: string }[] = []
   const uploads: string[] = []
   const deletes: string[] = []
-  const deleted = (id: string) => {
-    rows = rows.map((row) => (row.id === id ? overviewRow(id, row.name, row.current_version, overviewDeletedAt) : row))
+  const newer = (id: string, deletedAt?: string) => {
+    rows = rows.map((row) => (row.id === id ? overviewRow(id, row.name, row.current_version + 1, deletedAt) : row))
   }
+  // Somebody uploaded one more version just before the delete, so the read that
+  // reports the delete also reports a higher current version.
+  const deleted = (id: string) => newer(id, overviewDeletedAt)
   await page.route('**/v1/**', async (route) => {
     const shell = shellResponse(route)
     if (shell) return await shell
@@ -1263,6 +1273,7 @@ test('reference documents upload safely, load history on demand, compare both si
     if (method === 'POST' && (url.pathname === '/v1/reference-documents' || versions)) {
       uploads.push(url.pathname)
       await heldUpload?.promise
+      if (id && !uploadAnswer) newer(id)
       return route.fulfill(uploadAnswer ?? { status: 201, json: {} })
     }
     if (versions) {
@@ -1340,13 +1351,29 @@ test('reference documents upload safely, load history on demand, compare both si
   await picker.selectOption('1')
   await expect(page.getByText('First section.')).toBeVisible()
   await picker.selectOption('3')
-  // The comparison of the open version shows the removed and the added text.
+  // The open comparison shows the removed and the added text.
+  const comparisonWith = (article: ReturnType<typeof canvas>, prior: number) =>
+    article.locator('details').filter({ hasText: `Compared with v${prior}` })
+  const openComparison = (article: ReturnType<typeof canvas>, prior: number) =>
+    comparisonWith(article, prior).getByText(`Compared with v${prior}`).click()
   const expectComparison = async (article: ReturnType<typeof canvas>, prior: number) => {
-    const comparison = article.locator('details').filter({ hasText: `Compared with v${prior}` })
-    await comparison.getByText(`Compared with v${prior}`).click()
-    await expect(comparison.locator('span').filter({ hasText: overviewSections[prior] })).toBeVisible()
-    await expect(comparison.locator('span').filter({ hasText: overviewSections[prior + 1] })).toBeVisible()
+    const texts = comparisonWith(article, prior).locator('span')
+    await expect(texts.filter({ hasText: overviewSections[prior] })).toBeVisible()
+    await expect(texts.filter({ hasText: overviewSections[prior + 1] })).toBeVisible()
   }
+  // The version on screen stays chosen with its text and its comparison, and
+  // the picker offers every version up to the newest.
+  const expectChosen = async (id: string, version: number, newest: number) => {
+    const article = canvas(id, version)
+    await expect(picker.locator('option')).toHaveText(
+      Array.from({ length: newest }, (_, index) => `v${newest - index} · overview.md`),
+    )
+    await expect(picker).toHaveValue(String(version))
+    await expect(prose(article, overviewSections[version])).toBeVisible()
+    await expectComparison(article, version - 1)
+    await expect(fileActions(article)).toHaveCount(0)
+  }
+  await openComparison(canvas('ref-overview', 3), 2)
   await expectComparison(canvas('ref-overview', 3), 2)
 
   await picker.selectOption('2')
@@ -1384,25 +1411,28 @@ test('reference documents upload safely, load history on demand, compare both si
   expect([liveNames[0], liveNames[1], liveNames[199]]).toEqual(['Early note 001', 'Early note 003', 'Product overview'])
   await expect(canvas('ref-overview', 2).getByText(deletedTime)).toBeVisible()
   await expect(heading).toBeFocused()
-  await expect(picker).toHaveValue('2')
+  await expectChosen('ref-overview', 2, 4)
 
   // The live overview with the same name keeps its actions, and a re-upload
-  // there reaches that overview.
+  // there reaches that overview and opens the new version.
   await live.getByRole('button', { name: 'Product overview' }).click()
-  const namesake = canvas('ref-namesake', 3)
-  await expect(fileActions(namesake)).toHaveCount(2)
-  await expect(namesake.getByText(deletedTime)).toHaveCount(0)
-  await namesake
+  const uploadTarget = canvas('ref-namesake', 3)
+  const namesake = canvas('ref-namesake', 4)
+  await expect(fileActions(uploadTarget)).toHaveCount(2)
+  await expect(uploadTarget.getByText(deletedTime)).toHaveCount(0)
+  await uploadTarget
     .locator('input[type=file]')
     .setInputFiles({ name: 'again.md', mimeType: 'text/markdown', buffer: Buffer.from('# Again') })
   await expect.poll(() => uploads.at(-1)).toBe('/v1/reference-documents/ref-namesake/versions')
+  await expect(prose(namesake, 'Fourth section.')).toBeVisible()
   await expect(namesake.locator('input[type=file]')).toBeEnabled()
 
   await deletedGroup.getByRole('button', { name: 'Product overview' }).click()
-  await expect(prose(canvas('ref-overview', 3), 'Third section.')).toBeVisible()
+  await expect(prose(canvas('ref-overview', 4), 'Fourth section.')).toBeVisible()
   await picker.selectOption('2')
   const reopened = canvas('ref-overview', 2)
   await expect(prose(reopened, 'Second section.')).toBeVisible()
+  await openComparison(reopened, 1)
   await expectComparison(reopened, 1)
   await expect(reopened.getByText(deletedTime)).toBeVisible()
   await expect(fileActions(reopened)).toHaveCount(0)
@@ -1410,6 +1440,7 @@ test('reference documents upload safely, load history on demand, compare both si
   // When the list cannot be read after a delete, the page offers to read it
   // again. It offers no second delete.
   await live.getByRole('button', { name: 'Product overview' }).click()
+  await openComparison(namesake, 3)
   listFailure = 'The overview list is unavailable.'
   page.once('dialog', (dialog) => dialog.accept())
   await namesake.getByRole('button', { name: 'Delete' }).click()
@@ -1420,8 +1451,8 @@ test('reference documents upload safely, load history on demand, compare both si
   await namesake.getByRole('button', { name: 'Try again' }).click()
   await expect(namesake.getByText(deletedTime)).toBeVisible()
   await expect(namesake.getByRole('alert')).toHaveCount(0)
-  await expect(fileActions(namesake)).toHaveCount(0)
   await expect(heading).toBeFocused()
+  await expectChosen('ref-namesake', 4, 5)
   expect(deletes).toEqual(['ref-overview', 'ref-namesake'])
 
   // The hint speaks about live overviews, so deleted ones do not hide it.
@@ -1450,7 +1481,9 @@ test('reference documents upload safely, load history on demand, compare both si
   ]
   await readAgain(page, 'requirements')
   await tree.getByRole('button', { name: 'Retry behavior' }).click()
-  await page.getByRole('link', { name: 'Product overview · version 2' }).click()
+  const source = page.getByRole('link', { name: 'Product overview · version 2' })
+  await expect(source).toBeVisible()
+  await source.click()
   await expect(prose(reopened, 'Second section.')).toBeVisible()
   // A link without a version opens the current one, and a link to a version
   // that does not exist says so.
@@ -1462,59 +1495,80 @@ test('reference documents upload safely, load history on demand, compare both si
   await page.evaluate(() => {
     window.location.hash = 'reference-ref-overview-v0'
   })
-  await expect(prose(canvas('ref-overview', 3), 'Third section.')).toBeVisible()
+  await expect(prose(canvas('ref-overview', 4), 'Fourth section.')).toBeVisible()
 
   // Somebody else deletes the open overview. The next read of the list takes
-  // the actions away and leaves the history open. Focus moves only when the
-  // control that held it is gone.
-  for (const { id, focus } of [
-    { id: 'ref-remote-reading', focus: 'picker' },
-    { id: 'ref-remote-acting', focus: 'Delete' },
+  // the actions away and leaves the chosen version open, whether the person
+  // picked it or it opened by default. A refused re-upload reads the list too.
+  // Focus moves only when the control that held it is gone.
+  const refusal = { status: 404, body: 'resource not found: reference document' }
+  for (const { id, version, focus, refused } of [
+    { id: 'ref-remote-reading', version: 2, focus: 'picker', refused: false },
+    { id: 'ref-remote-acting', version: 3, focus: 'Delete', refused: false },
+    { id: 'ref-remote-refused', version: 2, focus: 'picker', refused: true },
   ]) {
-    rows = [overviewRow(id, 'Remote notes', 2)]
+    rows = [overviewRow(id, 'Remote notes', 3)]
     await readAgain(page, 'reference-documents')
     await live.getByRole('button', { name: 'Remote notes' }).click()
-    const remote = canvas(id, 2)
+    await expect(prose(canvas(id, 3), 'Third section.')).toBeVisible()
+    if (version !== 3) await picker.selectOption(String(version))
+    const remote = canvas(id, version)
+    await openComparison(remote, version - 1)
     await expect(fileActions(remote)).toHaveCount(2)
     const control = focus === 'picker' ? picker : remote.getByRole('button', { name: 'Delete' })
     await control.focus()
     await expect(control).toBeFocused()
     deleted(id)
-    await readAgain(page, 'reference-documents')
+    if (refused) {
+      uploadAnswer = refusal
+      await remote
+        .locator('input[type=file]')
+        .setInputFiles({ name: 'late.md', mimeType: 'text/markdown', buffer: Buffer.from('# Late') })
+      await expect.poll(() => uploads.at(-1)).toBe(`/v1/reference-documents/${id}/versions`)
+      await expect(remote.getByRole('alert')).toHaveText(refusal.body)
+      uploadAnswer = undefined
+    } else await readAgain(page, 'reference-documents')
     await expect(remote.getByText(deletedTime)).toBeVisible()
-    await expect(fileActions(remote)).toHaveCount(0)
-    await expect(prose(remote, 'Second section.')).toBeVisible()
+    await expectChosen(id, version, 4)
     await expect(
       focus === 'picker' ? picker : page.getByRole('heading', { level: 2, name: 'Remote notes', exact: true }),
     ).toBeFocused()
   }
 
-  // The same delete arrives while a re-upload is under way. The refusal shows
-  // beside that overview only, and the page sends nothing in its place.
+  // The same delete arrives while a re-upload is under way and another overview
+  // is open. The refusal shows beside its own overview only, and the page sends
+  // nothing in its place.
   rows = [overviewRow('ref-held', 'Held notes', 2), overviewRow('ref-other', 'Other notes', 3)]
   await readAgain(page, 'reference-documents')
   await live.getByRole('button', { name: 'Held notes' }).click()
   const held = canvas('ref-held', 2)
   await expect(fileActions(held)).toHaveCount(2)
   heldUpload = Promise.withResolvers<void>()
-  uploadAnswer = { status: 404, body: 'resource not found: reference document ref-held' }
+  uploadAnswer = refusal
   const uploadsBefore = uploads.length
   await held
     .locator('input[type=file]')
     .setInputFiles({ name: 'late.md', mimeType: 'text/markdown', buffer: Buffer.from('# Late') })
   await expect.poll(() => uploads.slice(uploadsBefore)).toEqual(['/v1/reference-documents/ref-held/versions'])
   await live.getByRole('button', { name: 'Other notes' }).click()
-  const other = canvas('ref-other', 3)
+  const other = canvas('ref-other', 1)
+  // A link opens the version that it names on a live overview too.
+  await page.evaluate(() => {
+    window.location.hash = 'reference-ref-other-v1'
+  })
+  await expect(prose(other, 'First section.')).toBeVisible()
   await expect(other.locator('input[type=file]')).toBeDisabled()
   deleted('ref-held')
   heldUpload.resolve()
   await expect(deletedGroup.getByRole('button', { name: 'Held notes' })).toBeVisible()
   await expect(other.locator('input[type=file]')).toBeEnabled()
   await expect(fileActions(other)).toHaveCount(2)
-  await expect(page.getByText(uploadAnswer.body)).toHaveCount(0)
+  await expect(page.getByText(refusal.body)).toHaveCount(0)
+  // Opening it again starts at its current version.
   await deletedGroup.getByRole('button', { name: 'Held notes' }).click()
-  await expect(held.getByRole('alert')).toHaveText(uploadAnswer.body)
-  await expect(prose(held, 'Second section.')).toBeVisible()
-  await expect(fileActions(held)).toHaveCount(0)
+  const heldDeleted = canvas('ref-held', 3)
+  await expect(heldDeleted.getByRole('alert')).toHaveText(refusal.body)
+  await expect(prose(heldDeleted, 'Third section.')).toBeVisible()
+  await expect(fileActions(heldDeleted)).toHaveCount(0)
   expect(uploads.slice(uploadsBefore)).toEqual(['/v1/reference-documents/ref-held/versions'])
 })
