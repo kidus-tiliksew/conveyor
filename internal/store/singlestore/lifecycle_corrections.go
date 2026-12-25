@@ -44,7 +44,7 @@ func (s *Store) RecordLifecycleHistoryCorrections(ctx context.Context) (int, err
 		}
 		if page := store.LifecycleAuditPageFrom(ctx); page != nil {
 			var err error
-			written, err = store.RunLifecycleAuditPage(ctx, ws, page, lifecycleAuditTx{db: s.db, tx: tx, workspace: ws})
+			written, err = store.RunLifecycleAuditPage(ctx, ws, page, lifecycleAuditTx{st: s, tx: tx, workspace: ws})
 			return err
 		}
 		recorded, err := recordedLifecycleCorrectionsTx(ctx, tx, ws)

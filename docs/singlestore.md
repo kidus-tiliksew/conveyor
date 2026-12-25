@@ -27,6 +27,19 @@ It walks the witnessed positions up to the counter in order and accepts each one
 A writer prunes witnesses only when its new position is a multiple of 64, while it holds the workspace's counter row lock and before it writes its own witnesses.
 That prune deletes, oldest first, at most 1000 earlier witnesses of the workspace whose event rows the writer can read.
 A witness whose event the writer cannot see stays for a later prune, and the counter's latest position keeps its witnesses until a later commit, so the rows a workspace keeps depend on its workload.
+At each start, `conveyord` checks the lifecycle history of each workspace and records one correction for each new fault.
+`lifecycle_audit_heads` and `lifecycle_audit_states` (migration 0078) are rowstore support tables that hold the progress of that check, so a repeated start reads only new events.
+The check finds new events through the counters in `workspace_activity_revisions` and `task_event_positions`, which every Conveyor commit advances.
+An event that you insert into `events_columnstore` yourself does not advance them, so a start cannot see it.
+Before you import events, stop every Conveyor process that writes to the database, and wait until the import has committed and a new connection can read its rows.
+Then clear the progress of each affected workspace before you start Conveyor again:
+
+```sql
+DELETE FROM lifecycle_audit_heads WHERE workspace_id = '<workspace-id>';
+```
+
+The next start then checks the whole history of that workspace.
+The two tables hold no history of their own, so this statement loses no record.
 For existing databases and fresh installations, see the [events preparation guide](singlestore-events-cutover.md).
 Startup applies pending numbered migrations and refuses a missing or incompatible event table.
 It does not copy, rename, or drop event tables or synchronize allocators.

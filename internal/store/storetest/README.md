@@ -36,6 +36,13 @@ through fixture hooks, never through shared assertions on backend tables. The
 event-log pack remains in `internal/eventlog/logtest` and is not invoked by
 `RunAll`.
 
+The `LifecycleCorrections` suite runs the start-up check of lifecycle history
+in two forms. A direct call judges the whole history. The `AuditTail` cases call
+`store.ResumeLifecycleHistoryCorrections`, as the daemon does, and observe which
+steps each start takes. They append events through the store, because only then
+does every backend count them. An event from `SeedEvents` passes SingleStore's
+counters and stands for an import.
+
 `component-verification-strategy` owns the harness, its orchestration, and the
 method coverage check. Each domain component owns the conformance cases for its
 own store methods.

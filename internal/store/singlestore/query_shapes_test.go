@@ -79,3 +79,46 @@ func TestRemainingDynamicINCallersArePadded(t *testing.T) {
 		t.Fatalf("taskStatePredicate(2) = (%q, %d args), want 4 placeholders", pred, len(predArgs))
 	}
 }
+
+// TestAuditTailQueries keeps the bounds that make a repeated start cheap. The
+// read of new events starts above the floor and asks for no payload, a start
+// with nothing new names no event at all, and the full check has one order and
+// one set of kinds.
+func TestAuditTailQueries(t *testing.T) {
+	for name, c := range map[string]struct {
+		query         string
+		wants, avoids []string
+	}{
+		"mark":          {lifecycleAuditMarkSQL, []string{"FROM lifecycle_audit_heads WHERE workspace_id=?", "FOR UPDATE"}, []string{"events"}},
+		"counters":      {lifecycleAuditCountersSQL, []string{"workspace_activity_revisions", "task_event_positions"}, []string{"events_columnstore", "FOR UPDATE"}},
+		"lock position": {lifecycleAuditLockPositionSQL, []string{"task_event_positions", "FOR UPDATE"}, []string{"events_columnstore"}},
+		"lock counters": {lifecycleAuditLockCountersSQL, []string{"workspace_activity_revisions", "FOR UPDATE"}, []string{"events_columnstore"}},
+		"keys":          {lifecycleAuditKeysSQL, []string{"workspace_id=?", "id>?", "id<=?"}, []string{"payload_json", "ORDER BY"}},
+		"witnesses":     {lifecycleAuditWitnessesSQL, []string{"w.workspace_id=? AND w.position>? AND w.position<=?"}, []string{"events_columnstore"}},
+		"visible":       {lifecycleAuditVisibleSQL, []string{"FORCE INDEX (events_task_event_idx)", "e.event_shard_key=w.event_shard_key", "w.position>? AND w.position<=?"}, []string{"payload_json", "LEFT JOIN"}},
+		"touched":       {lifecycleAuditTouchSQL, []string{"workspace_id=?", "generation=?", "entity_digest IN ("}, []string{"events"}},
+	} {
+		for _, want := range c.wants {
+			if !strings.Contains(c.query, want) {
+				t.Errorf("%s: %q misses %q", name, c.query, want)
+			}
+		}
+		for _, avoid := range c.avoids {
+			if strings.Contains(c.query, avoid) {
+				t.Errorf("%s: %q holds %q", name, c.query, avoid)
+			}
+		}
+	}
+
+	at := time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)
+	kinds := len(store.LifecycleAuditEventKinds())
+	delta, args := lifecycleAuditHistoryStatement("ws", store.LifecycleAuditRange{After: 7, Through: 9, Corrections: true})
+	if !strings.Contains(delta, "id>? AND id<=?") || !strings.HasSuffix(delta, ") ORDER BY at,id") || strings.Contains(delta, "at>?") ||
+		len(args) != 3+kinds+1 || strings.Count(delta, "?") != len(args) || args[1] != int64(7) || args[2] != int64(9) || args[len(args)-1] != store.TaskHistoryCorrected {
+		t.Errorf("read of new events=%q %v", delta, args)
+	}
+	rest, args := lifecycleAuditHistoryStatement("ws", store.LifecycleAuditRange{Through: 9, Cursor: store.LifecycleAuditCursor{At: at, ID: 3}})
+	if !strings.HasSuffix(rest, " AND (at>? OR (at=? AND id>?)) ORDER BY at,id") || len(args) != 3+kinds+3 || strings.Count(rest, "?") != len(args) || args[len(args)-3] != at || args[len(args)-1] != int64(3) {
+		t.Errorf("read behind a cursor=%q %v", rest, args)
+	}
+}

@@ -167,15 +167,47 @@ func ResumeLifecycleHistoryCorrections(ctx context.Context, st LifecycleHistoryC
 	}
 }
 
-// LifecycleAuditCounters are a workspace's committed event counters. Position
-// counts the commits that wrote a task event on a store that keeps one, and
-// Positioned says that this store does.
+// LifecycleAuditCounters are a workspace's committed event counters. The zero
+// value is a workspace without them. A store only builds the value: the highest
+// ID is no bound for any other read, because a lower one can commit later.
 type LifecycleAuditCounters struct {
-	Found      bool
-	Count      int64
-	MaxID      int64
-	Position   int64
-	Positioned bool
+	found          bool
+	count, highest int64
+	// position counts the commits that wrote a task event on a store that keeps
+	// one, and positioned says that this store does.
+	position   int64
+	positioned bool
+}
+
+// CountedLifecycleEvents returns the counters of a workspace with count events
+// and the highest event ID among them.
+func CountedLifecycleEvents(count, highest int64) LifecycleAuditCounters {
+	return LifecycleAuditCounters{found: true, count: count, highest: highest}
+}
+
+// At returns the counters with the workspace's task-event position.
+func (c LifecycleAuditCounters) At(position int64) LifecycleAuditCounters {
+	c.position, c.positioned = position, true
+	return c
+}
+
+type lifecycleAuditCounterText struct {
+	Found      bool  `json:"found"`
+	Count      int64 `json:"count"`
+	Highest    int64 `json:"highest"`
+	Position   int64 `json:"position"`
+	Positioned bool  `json:"positioned"`
+}
+
+func (c LifecycleAuditCounters) MarshalJSON() ([]byte, error) {
+	return json.Marshal(lifecycleAuditCounterText{c.found, c.count, c.highest, c.position, c.positioned})
+}
+
+func (c *LifecycleAuditCounters) UnmarshalJSON(raw []byte) error {
+	var text lifecycleAuditCounterText
+	err := json.Unmarshal(raw, &text)
+	*c = LifecycleAuditCounters{text.Found, text.Count, text.Highest, text.Position, text.Positioned}
+	return err
 }
 
 // LifecycleAuditCursor is the place of an event in the order of the audit.
@@ -319,7 +351,7 @@ func decodeLifecycleAuditHead(mark LifecycleAuditMark, workspace, rules string) 
 	if head.Workspace != workspace || head.Format != lifecycleAuditFormat || head.Rules != rules || head.Generation == "" {
 		return nil
 	}
-	if head.Floor < head.Counters.MaxID || head.Counters.Count < 0 || head.Judged < 0 {
+	if head.Floor < head.Counters.highest || head.Counters.count < 0 || head.Judged < 0 {
 		return nil
 	}
 	return &head
@@ -462,7 +494,7 @@ func RunLifecycleAuditPage(ctx context.Context, workspace string, page *Lifecycl
 		return 0, err
 	}
 	// A missing counter never proves that nothing changed.
-	if now.Found && head.Counters == now {
+	if now.found && head.Counters == now {
 		return 0, nil
 	}
 	written, judged, err := r.delta(ctx, *head, now)
@@ -521,8 +553,8 @@ func (r *lifecycleAuditRun) states(ctx context.Context, generation string, entit
 // nothing written, when it cannot prove which events those are.
 func (r *lifecycleAuditRun) delta(ctx context.Context, head lifecycleAuditHead, now LifecycleAuditCounters) (int, bool, error) {
 	before := head.Counters
-	growth := now.Count - before.Count
-	if !before.Found || !now.Found || now.Positioned != before.Positioned || growth <= 0 || now.MaxID < before.MaxID || now.Position < before.Position {
+	growth := now.count - before.count
+	if !before.found || !now.found || now.positioned != before.positioned || growth <= 0 || now.highest < before.highest || now.position < before.position {
 		// The full check follows, unless the counters were read while they
 		// changed.
 		return 0, false, r.unmoved(ctx, now)
@@ -532,14 +564,14 @@ func (r *lifecycleAuditRun) delta(ctx context.Context, head lifecycleAuditHead, 
 	if growth > r.page.partEvents() {
 		return 0, false, nil
 	}
-	if err := r.visible(ctx, before.Position, now.Position); err != nil {
+	if err := r.visible(ctx, before.position, now.position); err != nil {
 		return 0, false, err
 	}
 	var found, audited int64
 	entities := map[LifecycleAuditEntity]bool{}
-	if now.MaxID > head.Floor {
+	if now.highest > head.Floor {
 		kinds := LifecycleAuditEventKinds()
-		if err := r.tx.Keys(ctx, head.Floor, now.MaxID, func(key LifecycleAuditKey) {
+		if err := r.tx.Keys(ctx, head.Floor, now.highest, func(key LifecycleAuditKey) {
 			found++
 			if key.TaskID != "" && slices.Contains(kinds, key.Kind) {
 				audited++
@@ -573,7 +605,7 @@ func (r *lifecycleAuditRun) delta(ctx context.Context, head lifecycleAuditHead, 
 	recorded := map[LifecycleCorrectionKey]bool{}
 	var judged int64
 	ordered := true
-	if err := r.history(ctx, LifecycleAuditRange{After: head.Floor, Through: now.MaxID, Corrections: true}, func(event core.Event) (bool, error) {
+	if err := r.history(ctx, LifecycleAuditRange{After: head.Floor, Through: now.highest, Corrections: true}, func(event core.Event) (bool, error) {
 		if event.Kind == TaskHistoryCorrected {
 			key, err := DecodeLifecycleCorrectionKey(event.Payload)
 			recorded[key] = true
@@ -605,7 +637,7 @@ func (r *lifecycleAuditRun) delta(ctx context.Context, head lifecycleAuditHead, 
 		}
 	}
 	head.Counters = now
-	head.Floor = max(head.Floor, now.MaxID)
+	head.Floor = max(head.Floor, now.highest)
 	written, unmoved, err := r.publish(ctx, head, folder, recorded)
 	if err == nil && !unmoved {
 		// An event that was visible before its counter could have taken the
@@ -725,7 +757,7 @@ func (r *lifecycleAuditRun) begin(ctx context.Context) (*lifecycleAuditHead, err
 	if err != nil {
 		return nil, err
 	}
-	if err = r.visible(ctx, 0, counters.Position); err != nil {
+	if err = r.visible(ctx, 0, counters.position); err != nil {
 		return nil, err
 	}
 	// The ledger can hold a higher ID than the counter, because an import that
@@ -744,7 +776,7 @@ func (r *lifecycleAuditRun) begin(ctx context.Context) (*lifecycleAuditHead, err
 		return nil, err
 	}
 	return &lifecycleAuditHead{Workspace: r.workspace, Format: lifecycleAuditFormat, Rules: lifecycleAuditRulesDigest, Generation: generation,
-		Counters: counters, Floor: max(counters.MaxID, highest)}, nil
+		Counters: counters, Floor: max(counters.highest, highest)}, nil
 }
 
 // lifecycleAuditShare returns whether a part has used its share of the time
@@ -798,14 +830,14 @@ func (r *lifecycleAuditRun) publish(ctx context.Context, head lifecycleAuditHead
 	for _, id := range ids {
 		if unmoved {
 			head.Floor = max(head.Floor, id)
-			head.Counters.MaxID = max(head.Counters.MaxID, id)
+			head.Counters.highest = max(head.Counters.highest, id)
 		}
 		if id <= head.Floor {
-			head.Counters.Count++
+			head.Counters.count++
 		}
 	}
-	if unmoved && len(ids) > 0 && head.Counters.Positioned {
-		head.Counters.Position++
+	if unmoved && len(ids) > 0 && head.Counters.positioned {
+		head.Counters.position++
 	}
 	mark, err := head.mark()
 	if err != nil {
@@ -895,20 +927,20 @@ func (p *memoryLifecyclePage) commitLocked(ctx context.Context) {
 // what joined it is read.
 func (p *memoryLifecyclePage) count() {
 	signal := [2]int64{p.m.nextEventID, p.m.lifecycleAuditSeeds}
-	if p.audit.counters.Found && p.audit.signal == signal {
+	if p.audit.counters.found && p.audit.signal == signal {
 		return
 	}
-	counters := LifecycleAuditCounters{Found: true, MaxID: p.audit.counters.MaxID}
+	counters := CountedLifecycleEvents(0, p.audit.counters.highest)
 	for id, task := range p.m.tasks {
 		if task.Workspace != p.workspace {
 			continue
 		}
 		events := p.m.events[id]
 		for _, event := range events[min(p.audit.lengths[id], len(events)):] {
-			counters.MaxID = max(counters.MaxID, event.ID)
+			counters.highest = max(counters.highest, event.ID)
 		}
 		p.audit.lengths[id] = len(events)
-		counters.Count += int64(len(events))
+		counters.count += int64(len(events))
 	}
 	p.audit.counters, p.audit.signal = counters, signal
 }
@@ -930,7 +962,7 @@ func (p *memoryLifecyclePage) AwaitVisible(context.Context, int64, int64) error 
 
 func (p *memoryLifecyclePage) MaxEventID(context.Context) (int64, error) {
 	p.count()
-	return p.audit.counters.MaxID, nil
+	return p.audit.counters.highest, nil
 }
 
 // each passes a reference to every event of the workspace that lies behind the

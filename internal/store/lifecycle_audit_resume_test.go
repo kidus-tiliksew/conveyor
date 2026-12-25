@@ -168,9 +168,11 @@ func TestAuditTailDigest(t *testing.T) {
 		"order transition": func(r *lifecycleAuditRules) {
 			r.Orders[core.WorkOrderCompleted] = []core.TransitionAlternative{{Command: "x", To: "queued"}}
 		},
-		"audit reason":       func(r *lifecycleAuditRules) { r.Sources[0] = auditTailReworded(t, r.Sources[0], "edge is absent") },
-		"correction source":  func(r *lifecycleAuditRules) { r.Sources[1] = auditTailReworded(t, r.Sources[1], "corrected_event_id") },
-		"transition message": func(r *lifecycleAuditRules) { r.Sources[2] = auditTailReworded(t, r.Sources[2], "ErrInvalidTransition") },
+		"audit reason":      func(r *lifecycleAuditRules) { r.Sources[0] = auditTailReworded(t, r.Sources[0], "edge is absent") },
+		"correction source": func(r *lifecycleAuditRules) { r.Sources[1] = auditTailReworded(t, r.Sources[1], "corrected_event_id") },
+		"transition message": func(r *lifecycleAuditRules) {
+			r.Sources[2] = auditTailReworded(t, r.Sources[2], "ErrInvalidTransition")
+		},
 	} {
 		rules := currentLifecycleAuditRules()
 		rules.Commands, rules.Sources = maps.Clone(rules.Commands), slices.Clone(rules.Sources)
@@ -267,9 +269,9 @@ func TestAuditTailHidden(t *testing.T) {
 	hidden := false
 	corrector := auditTailCorrector{m: m, wrap: func(p *memoryLifecyclePage) LifecycleAuditTx {
 		return auditTailTx{memoryLifecyclePage: p, counters: func(c LifecycleAuditCounters) LifecycleAuditCounters {
-			c.Positioned, c.Position = true, position
+			c = c.At(position)
 			if hidden {
-				c.Count, c.MaxID = c.Count+1, c.MaxID+1
+				c.count, c.highest = c.count+1, c.highest+1
 			}
 			return c
 		}, visible: func(after, through int64) error {
@@ -384,9 +386,9 @@ func TestAuditTailDamage(t *testing.T) {
 		{"workspace", reseal(func(head *lifecycleAuditHead) { head.Workspace = "another" }), false},
 		{"format", reseal(func(head *lifecycleAuditHead) { head.Format++ }), false},
 		{"floor", reseal(func(head *lifecycleAuditHead) { head.Floor = 0 }), false},
-		{"count went back", reseal(func(head *lifecycleAuditHead) { head.Counters.Count += 5 }), false},
-		{"highest ID went back", reseal(func(head *lifecycleAuditHead) { head.Counters.MaxID += 5; head.Floor += 5 }), false},
-		{"counter was missing", reseal(func(head *lifecycleAuditHead) { head.Counters.Found = false }), false},
+		{"count went back", reseal(func(head *lifecycleAuditHead) { head.Counters.count += 5 }), false},
+		{"highest ID went back", reseal(func(head *lifecycleAuditHead) { head.Counters.highest += 5; head.Floor += 5 }), false},
+		{"counter was missing", reseal(func(head *lifecycleAuditHead) { head.Counters.found = false }), false},
 		{"state", func(_ *testing.T, audit *memoryLifecycleAudit) {
 			for entity, saved := range audit.states {
 				saved.state.State = string(core.TaskClaiming)
@@ -452,7 +454,7 @@ func auditTailCover(t *testing.T, m *memory) {
 	head := decodeLifecycleAuditHead(audit.mark, auditTailWorkspace, lifecycleAuditRulesDigest)
 	page := &memoryLifecyclePage{m: m, workspace: auditTailWorkspace, audit: audit}
 	page.count()
-	head.Counters, head.Floor = audit.counters, audit.counters.MaxID
+	head.Counters, head.Floor = audit.counters, audit.counters.highest
 	mark, err := head.mark()
 	if err != nil {
 		t.Fatal(err)
@@ -488,7 +490,7 @@ func TestAuditTailBusy(t *testing.T) {
 	busy := auditTailCorrector{m: m, wrap: func(p *memoryLifecyclePage) LifecycleAuditTx {
 		return auditTailTx{memoryLifecyclePage: p, counters: func(c LifecycleAuditCounters) LifecycleAuditCounters {
 			reads++
-			c.Count, c.MaxID = c.Count+reads, c.MaxID+reads
+			c.count, c.highest = c.count+reads, c.highest+reads
 			return c
 		}}
 	}}

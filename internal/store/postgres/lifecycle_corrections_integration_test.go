@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -74,9 +76,9 @@ func TestLifecycleCorrectionGateErrors(t *testing.T) {
 
 // correctionStore migrates a fresh schema and seeds two bad task edges in one
 // workspace. It returns the store, the start-up context and the two tasks.
-func correctionStore(t *testing.T) (*Store, context.Context, []string) {
+func correctionStore(t *testing.T, tracer pgx.QueryTracer) (*Store, context.Context, []string) {
 	t.Helper()
-	pool, _ := isolatedPool(t, "history_corrections", nil)
+	pool, _ := isolatedPool(t, "history_corrections", tracer)
 	base := store.WithActor(t.Context(), store.SystemActor("startup-check"))
 	if err := migrateControlPlane(base, pool); err != nil {
 		t.Fatal(err)
@@ -143,7 +145,7 @@ END $$`, store.TaskHistoryCorrected, nth, correctionSecret))
 // TestLifecycleCorrectionRollbackIntegration: a refused second insert takes
 // the first correction with it, and the run without the refusal writes both.
 func TestLifecycleCorrectionRollbackIntegration(t *testing.T) {
-	st, ctx, _ := correctionStore(t)
+	st, ctx, _ := correctionStore(t, nil)
 	attempts, remove := refuseCorrectionInserts(t, st.pool, 2)
 	captured := captureDriverLog(t)
 	written, err := st.RecordLifecycleHistoryCorrections(ctx)
@@ -198,7 +200,8 @@ type correctionOutcome struct {
 // and reads the stored corrections only after it holds it. A run whose
 // context ends while it waits returns, so a held lock cannot stop start-up.
 func TestLifecycleCorrectionLockIntegration(t *testing.T) {
-	st, ctx, tasks := correctionStore(t)
+	statements := &auditTailStatements{}
+	st, ctx, tasks := correctionStore(t, statements)
 	workspace, _ := store.WorkspaceFromContext(ctx)
 	holder, err := st.begin(ctx)
 	if err != nil {
@@ -249,6 +252,7 @@ func TestLifecycleCorrectionLockIntegration(t *testing.T) {
 			t.Fatalf("task %s has %d corrections err=%v, want 1", id, count, err)
 		}
 	}
+	runAuditTailIntegration(t, st, statements)
 }
 
 // gateWorkspaces are the two workspaces of a blocked upgrade.
@@ -473,4 +477,291 @@ func TestLifecycleCorrectionGateFailureIntegration(t *testing.T) {
 	if got := countCorrections(t, pool); got != 3 || gateVersion(t, ctx, pool) != 34 {
 		t.Fatalf("corrections=%d version=%d, want 3 and 34", got, gateVersion(t, ctx, pool))
 	}
+}
+
+// auditTailStatements records the text of every statement of a pool.
+type auditTailStatements struct {
+	mu  sync.Mutex
+	sql []string
+}
+
+func (s *auditTailStatements) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sql = append(s.sql, data.SQL)
+	return ctx
+}
+
+func (*auditTailStatements) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+func (s *auditTailStatements) drain() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	drained := s.sql
+	s.sql = nil
+	return drained
+}
+
+// auditTailWorkspace makes a workspace with running tasks for one case, so no
+// case depends on the mark another one left.
+func auditTailWorkspace(t *testing.T, st *Store, tasks int) (context.Context, string, []string) {
+	t.Helper()
+	workspace := "audit-tail-" + core.NewTaskID()
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor("startup-check")), workspace)
+	if _, err := st.BootstrapWorkspaceConfig(ctx, &config.Config{Workspace: workspace, Repos: []config.Repo{{Name: "repo", URL: "https://example.test/repo", Base: "main"}}}); err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for range tasks {
+		id := core.NewTaskID()
+		if err := st.CreateTask(ctx, core.Task{ID: id, Workspace: workspace, Repo: "repo", BaseBranch: "main", Branch: "conveyor/task-" + id, State: core.TaskRunning, NextStage: core.StageImplement, CreatedAt: time.Now().UTC()}); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+	return ctx, workspace, ids
+}
+
+func auditTailMove(taskID string, from, to core.TaskState) core.Event {
+	return core.Event{TaskID: taskID, Kind: "task.state_changed", At: time.Now().UTC(), Payload: core.JSONPayload(map[string]any{"from": from, "to": to})}
+}
+
+func auditTailAppend(t *testing.T, st *Store, ctx context.Context, event core.Event) {
+	t.Helper()
+	if err := st.AppendEvent(ctx, event); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func auditTailStart(t *testing.T, st *Store, ctx context.Context, want int) map[store.LifecycleAuditStep][]int {
+	t.Helper()
+	steps := map[store.LifecycleAuditStep][]int{}
+	written, err := store.ResumeLifecycleHistoryCorrections(ctx, st, store.LifecycleAuditOptions{Observe: func(step store.LifecycleAuditStep, rows int) { steps[step] = append(steps[step], rows) }})
+	if err != nil || written != want {
+		t.Fatalf("the start wrote %d corrections, err=%v, want %d; steps=%v", written, err, want, steps)
+	}
+	return steps
+}
+
+func auditTailCorrected(t *testing.T, st *Store, ctx context.Context, workspace string) []int64 {
+	t.Helper()
+	rows, err := st.pool.Query(ctx, `SELECT (payload_json->>'corrected_event_id')::bigint FROM events WHERE workspace_id=$1 AND kind=$2 ORDER BY 1`, workspace, store.TaskHistoryCorrected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[int64])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ids
+}
+
+// auditTailFacts is the stored mark, states and ledger of a workspace.
+func auditTailFacts(t *testing.T, st *Store, ctx context.Context, workspace string) []string {
+	t.Helper()
+	rows, err := st.pool.Query(ctx, `SELECT 'head '||h::text FROM lifecycle_audit_heads h WHERE workspace_id=$1
+UNION ALL SELECT 'state '||s::text FROM lifecycle_audit_states s WHERE workspace_id=$1
+UNION ALL SELECT 'event '||e::text FROM events e WHERE workspace_id=$1
+UNION ALL SELECT 'counter '||r::text FROM workspace_activity_revisions r WHERE workspace_id=$1 ORDER BY 1`, workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	facts, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return facts
+}
+
+func runAuditTailIntegration(t *testing.T, st *Store, statements *auditTailStatements) {
+	t.Run("AuditTailIdle", func(t *testing.T) {
+		ctx, workspace, tasks := auditTailWorkspace(t, st, 1)
+		auditTailAppend(t, st, ctx, auditTailMove(tasks[0], core.TaskRunning, core.TaskClaiming))
+		auditTailStart(t, st, ctx, 1)
+		before := auditTailFacts(t, st, ctx, workspace)
+		statements.drain()
+		auditTailStart(t, st, ctx, 0)
+		sent := statements.drain()
+		read := map[string]int{}
+		for _, query := range sent {
+			read[query]++
+			if strings.Contains(query, " events") || strings.Contains(query, "lifecycle_audit_states") {
+				t.Fatalf("a start with nothing new sent %q", query)
+			}
+		}
+		if read[lifecycleAuditMarkSQL] != 1 || read[lifecycleAuditCountersSQL] != 1 || len(sent) != 5 {
+			t.Fatalf("a start with nothing new sent %q, want its lock, the mark and the counters in one transaction", sent)
+		}
+		if after := auditTailFacts(t, st, ctx, workspace); !slices.Equal(after, before) {
+			t.Fatalf("a start with nothing new changed\n%q\nto\n%q", before, after)
+		}
+	})
+
+	// The first check of thousands of events sends the same statements as the
+	// check of a few, and only one of them reads the history in order.
+	t.Run("AuditTailCost", func(t *testing.T) {
+		counts := map[int][2]int{}
+		for _, events := range []int{8, 4000} {
+			ctx, workspace, tasks := auditTailWorkspace(t, st, 8)
+			if _, err := st.pool.Exec(ctx, `INSERT INTO events (workspace_id,task_id,kind,actor_id,actor_role,payload_json,at)
+SELECT $1,($2::text[])[1+n%8],'task.state_changed','fixture','system',
+	CASE WHEN (n/8)%2=0 THEN '{"from":"running","to":"queued","command":"stage.advance"}' ELSE '{"from":"queued","to":"running","command":"dispatch.start"}' END::jsonb,
+	clock_timestamp()+n*interval '1 microsecond' FROM generate_series(0,$3::int-1) AS n`, workspace, tasks, events); err != nil {
+				t.Fatal(err)
+			}
+			// It follows the seeded events, which lie up to some milliseconds ahead.
+			change := func(taskID string) core.Event {
+				event := auditTailMove(taskID, core.TaskMerged, core.TaskRunning)
+				event.At = event.At.Add(time.Minute)
+				return event
+			}
+			auditTailAppend(t, st, ctx, change(tasks[0]))
+			statements.drain()
+			steps := auditTailStart(t, st, ctx, 2)
+			if read := steps[store.LifecycleAuditReadHistory]; len(read) != 1 || read[0] < events {
+				t.Fatalf("the first check read the history in parts of %v events, want one part with at least %d", read, events)
+			}
+			sent, ordered := statements.drain(), 0
+			for _, query := range sent {
+				if strings.Contains(query, lifecycleAuditOrderSQL) {
+					ordered++
+				}
+			}
+			counts[events] = [2]int{len(sent), ordered}
+
+			// The same change afterwards reads the same, whatever is behind it.
+			auditTailAppend(t, st, ctx, change(tasks[1]))
+			steps = auditTailStart(t, st, ctx, 2)
+			for _, step := range []store.LifecycleAuditStep{store.LifecycleAuditReadKeys, store.LifecycleAuditReadHistory, store.LifecycleAuditReadStates} {
+				if !slices.Equal(steps[step], []int{1}) {
+					t.Fatalf("after %d events one change read %v, want one row in %s", events, steps, step)
+				}
+			}
+		}
+		if counts[8] != counts[4000] || counts[8][1] != 1 {
+			t.Fatalf("statements and ordered reads of the history by its size=%v, want equal counts and one ordered read", counts)
+		}
+	})
+
+	// A transaction takes a low event ID and commits after a higher one was
+	// checked.
+	t.Run("AuditTailHeld", func(t *testing.T) {
+		for _, commits := range []bool{true, false} {
+			ctx, workspace, tasks := auditTailWorkspace(t, st, 2)
+			auditTailStart(t, st, ctx, 0)
+			held, err := st.begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer held.Rollback(t.Context()) //nolint:errcheck
+			low, err := insertEventWithID(ctx, st.queries.WithTx(held), auditTailMove(tasks[0], core.TaskRunning, core.TaskClaiming))
+			if err != nil {
+				t.Fatal(err)
+			}
+			auditTailAppend(t, st, ctx, core.Event{TaskID: tasks[1], Kind: "fixture.higher"})
+			var highest int64
+			var visible bool
+			if err = st.pool.QueryRow(ctx, `SELECT max(id), bool_or(id=$2) FROM events WHERE workspace_id=$1`, workspace, low).Scan(&highest, &visible); err != nil || visible || highest <= low {
+				t.Fatalf("held event %d visible=%t highest=%d err=%v, want it hidden below a higher one", low, visible, highest, err)
+			}
+			if steps := auditTailStart(t, st, ctx, 0); len(steps[store.LifecycleAuditReadKeys]) != 1 || steps[store.LifecycleAuditReadMaxID] != nil {
+				t.Fatalf("steps=%v, want only the higher event read", steps)
+			}
+			if steps := auditTailStart(t, st, ctx, 0); steps[store.LifecycleAuditReadKeys] != nil {
+				t.Fatalf("steps=%v, want the mark to cover the higher event", steps)
+			}
+			if !commits {
+				if err = held.Rollback(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if steps := auditTailStart(t, st, ctx, 0); len(steps) != 2 {
+					t.Fatalf("steps=%v after the rollback, want nothing new", steps)
+				}
+				continue
+			}
+			if err = held.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+			auditTailStart(t, st, ctx, 1)
+			if got := auditTailCorrected(t, st, ctx, workspace); !slices.Equal(got, []int64{low}) {
+				t.Fatalf("corrected events=%v, want %d", got, low)
+			}
+			auditTailStart(t, st, ctx, 0)
+		}
+	})
+
+	// A writer holds the task row that a correction has to refer to, and then
+	// commits its own event through the counter row.
+	t.Run("AuditTailLocks", func(t *testing.T) {
+		ctx, workspace, tasks := auditTailWorkspace(t, st, 1)
+		auditTailStart(t, st, ctx, 0)
+		auditTailAppend(t, st, ctx, auditTailMove(tasks[0], core.TaskRunning, core.TaskClaiming))
+		writer, err := st.begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer writer.Rollback(t.Context()) //nolint:errcheck
+		if _, err = writer.Exec(ctx, `SELECT 1 FROM tasks WHERE id=$1 FOR UPDATE`, tasks[0]); err != nil {
+			t.Fatal(err)
+		}
+		if err = insertEvent(ctx, st.queries.WithTx(writer), core.Event{TaskID: tasks[0], Kind: "fixture.writer"}); err != nil {
+			t.Fatal(err)
+		}
+		holder := int32(0)
+		if err = writer.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&holder); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan correctionOutcome, 1)
+		go func() {
+			written, err := store.ResumeLifecycleHistoryCorrections(ctx, st, store.LifecycleAuditOptions{})
+			done <- correctionOutcome{written, err}
+		}()
+		bounded, cancel := context.WithTimeout(ctx, time.Minute)
+		defer cancel()
+		for waiting := ""; !strings.Contains(waiting, "INSERT INTO events"); {
+			select {
+			case got := <-done:
+				t.Fatalf("the start finished while the writer held the task row: %+v", got)
+			default:
+			}
+			if err = st.pool.QueryRow(bounded, `SELECT COALESCE(max(query),'') FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid))`, holder).Scan(&waiting); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err = writer.Commit(bounded); err != nil {
+			t.Fatalf("the writer did not commit beside the start: %v", err)
+		}
+		if got := <-done; got.err != nil || got.written != 1 {
+			t.Fatalf("the start returned %+v, want one correction", got)
+		}
+		if got := auditTailCorrected(t, st, ctx, workspace); len(got) != 1 {
+			t.Fatalf("corrected events=%v, want one", got)
+		}
+		auditTailStart(t, st, ctx, 0)
+	})
+
+	// It comes last, because its trigger and sequence stay in the schema.
+	t.Run("AuditTailRefusal", func(t *testing.T) {
+		ctx, workspace, tasks := auditTailWorkspace(t, st, 2)
+		auditTailStart(t, st, ctx, 0)
+		for _, id := range tasks {
+			auditTailAppend(t, st, ctx, auditTailMove(id, core.TaskRunning, core.TaskClaiming))
+		}
+		before := auditTailFacts(t, st, ctx, workspace)
+		attempts, remove := refuseCorrectionInserts(t, st.pool, 2)
+		captured := captureDriverLog(t)
+		written, err := store.ResumeLifecycleHistoryCorrections(ctx, st, store.LifecycleAuditOptions{})
+		if err == nil || written != 0 || attempts() != 2 {
+			t.Fatalf("written=%d attempts=%d failed=%t, want the second insert refused", written, attempts(), err != nil)
+		}
+		requireSafeDriverFailure(t, err, captured)
+		if after := auditTailFacts(t, st, ctx, workspace); !slices.Equal(after, before) {
+			t.Fatalf("a refused page changed\n%q\nto\n%q", before, after)
+		}
+		remove()
+		auditTailStart(t, st, ctx, 2)
+		if after := auditTailFacts(t, st, ctx, workspace); slices.Equal(after, before) {
+			t.Fatal("the page without the refusal stored nothing, so the comparison above proves nothing")
+		}
+	})
 }

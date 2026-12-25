@@ -50,9 +50,17 @@ WHERE workspace_id=? AND task_id IS NOT NULL AND id>? AND id<=? AND kind IN (`
 
 // lifecycleAuditTx runs a page's statements in its transaction.
 type lifecycleAuditTx struct {
-	db        *sql.DB
+	st        *Store
 	tx        *sql.Tx
 	workspace string
+}
+
+// lifecycleAuditRows is a result of the page's transaction or of the full
+// check's own connection.
+type lifecycleAuditRows interface {
+	documentScanner
+	Next() bool
+	Err() error
 }
 
 func lifecycleAuditEntityDigest(entity string) string {
@@ -69,36 +77,34 @@ func (t lifecycleAuditTx) Mark(ctx context.Context) (mark store.LifecycleAuditMa
 }
 
 func (t lifecycleAuditTx) Counters(ctx context.Context) (store.LifecycleAuditCounters, error) {
-	counters := store.LifecycleAuditCounters{Positioned: true}
-	err := t.each(ctx, lifecycleAuditCountersSQL, []any{t.workspace, t.workspace}, func(rows *sql.Rows) (bool, error) {
+	var counters store.LifecycleAuditCounters
+	var position int64
+	err := t.each(ctx, lifecycleAuditCountersSQL, []any{t.workspace, t.workspace}, func(rows lifecycleAuditRows) (bool, error) {
 		var source int
 		var n, highest int64
-		if err := rows.Scan(&source, &n, &highest); err != nil {
-			return false, err
-		}
+		err := rows.Scan(&source, &n, &highest)
 		if source == 0 {
-			counters.Found, counters.Count, counters.MaxID = true, n, highest
+			counters = store.CountedLifecycleEvents(n, highest)
 		} else {
-			counters.Position = n
+			position = n
 		}
-		return true, nil
+		return true, err
 	})
-	return counters, err
+	return counters.At(position), err
 }
 
 // LockCounters waits for a commit that shows an event before its counter,
 // because that commit still holds the rows.
 func (t lifecycleAuditTx) LockCounters(ctx context.Context) (store.LifecycleAuditCounters, error) {
-	counters := store.LifecycleAuditCounters{Positioned: true}
-	if err := t.tx.QueryRowContext(ctx, lifecycleAuditLockPositionSQL, t.workspace).Scan(&counters.Position); err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return counters, err
+	var position, count, highest int64
+	if err := t.tx.QueryRowContext(ctx, lifecycleAuditLockPositionSQL, t.workspace).Scan(&position); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return store.LifecycleAuditCounters{}, err
 	}
-	err := t.tx.QueryRowContext(ctx, lifecycleAuditLockCountersSQL, t.workspace).Scan(&counters.Count, &counters.MaxID)
+	err := t.tx.QueryRowContext(ctx, lifecycleAuditLockCountersSQL, t.workspace).Scan(&count, &highest)
 	if errors.Is(err, sql.ErrNoRows) {
-		return counters, nil
+		return store.LifecycleAuditCounters{}.At(position), nil
 	}
-	counters.Found = err == nil
-	return counters, err
+	return store.CountedLifecycleEvents(count, highest).At(position), err
 }
 
 // AwaitVisible compares the witnesses of the positions with those that join a
@@ -129,7 +135,7 @@ func (t lifecycleAuditTx) MaxEventID(ctx context.Context) (id int64, err error) 
 
 // each passes the rows of one read in the page's transaction until scan
 // returns false.
-func (t lifecycleAuditTx) each(ctx context.Context, query string, args []any, scan func(*sql.Rows) (bool, error)) error {
+func (t lifecycleAuditTx) each(ctx context.Context, query string, args []any, scan func(lifecycleAuditRows) (bool, error)) error {
 	rows, err := t.tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return err
@@ -141,7 +147,7 @@ func (t lifecycleAuditTx) each(ctx context.Context, query string, args []any, sc
 	return rows.Close()
 }
 
-func scanLifecycleAuditRows(rows *sql.Rows, scan func(*sql.Rows) (bool, error)) error {
+func scanLifecycleAuditRows(rows lifecycleAuditRows, scan func(lifecycleAuditRows) (bool, error)) error {
 	for rows.Next() {
 		if more, err := scan(rows); err != nil || !more {
 			return err
@@ -151,7 +157,7 @@ func scanLifecycleAuditRows(rows *sql.Rows, scan func(*sql.Rows) (bool, error)) 
 }
 
 func (t lifecycleAuditTx) Keys(ctx context.Context, after, through int64, pass func(store.LifecycleAuditKey)) error {
-	return t.each(ctx, lifecycleAuditKeysSQL, []any{t.workspace, after, through}, func(rows *sql.Rows) (bool, error) {
+	return t.each(ctx, lifecycleAuditKeysSQL, []any{t.workspace, after, through}, func(rows lifecycleAuditRows) (bool, error) {
 		var key store.LifecycleAuditKey
 		err := rows.Scan(&key.ID, &key.TaskID, &key.JobID, &key.Kind)
 		if err == nil {
@@ -201,7 +207,7 @@ func lifecycleAuditHistoryStatement(ws string, events store.LifecycleAuditRange)
 func (t lifecycleAuditTx) History(ctx context.Context, events store.LifecycleAuditRange, pass func(core.Event) (bool, error)) error {
 	query, args := lifecycleAuditHistoryStatement(t.workspace, events)
 	more := true
-	scan := func(rows *sql.Rows) (_ bool, err error) {
+	scan := func(rows lifecycleAuditRows) (_ bool, err error) {
 		var event core.Event
 		if err = rows.Scan(&event.ID, &event.TaskID, &event.JobID, &event.Kind, &event.Payload, &event.At); err != nil {
 			return false, err
@@ -214,7 +220,7 @@ func (t lifecycleAuditTx) History(ctx context.Context, events store.LifecycleAud
 	}
 	readCtx, stop := context.WithCancel(ctx)
 	defer stop()
-	rows, err := t.db.QueryContext(readCtx, query, args...)
+	rows, err := backendRows(readCtx, t.st.db, query, args...)
 	if err != nil {
 		return err
 	}
@@ -233,7 +239,7 @@ func (t lifecycleAuditTx) History(ctx context.Context, events store.LifecycleAud
 func (t lifecycleAuditTx) States(ctx context.Context, generation string, entities []store.LifecycleAuditEntity, all bool) ([]store.LifecycleAuditState, error) {
 	var states []store.LifecycleAuditState
 	read := func(query string, args ...any) error {
-		return t.each(ctx, query, args, func(rows *sql.Rows) (bool, error) {
+		return t.each(ctx, query, args, func(rows lifecycleAuditRows) (bool, error) {
 			var state store.LifecycleAuditState
 			var at int64
 			err := rows.Scan(&state.Entity.Space, &state.Entity.ID, &state.State, &at, &state.Last.ID, &state.Checksum)

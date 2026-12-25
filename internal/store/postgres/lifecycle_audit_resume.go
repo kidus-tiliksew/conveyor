@@ -83,13 +83,13 @@ func (t lifecycleAuditTx) LockCounters(ctx context.Context) (store.LifecycleAudi
 	return t.counters(ctx, lifecycleAuditLockCountersSQL)
 }
 
-func (t lifecycleAuditTx) counters(ctx context.Context, query string) (counters store.LifecycleAuditCounters, err error) {
-	err = t.tx.QueryRow(ctx, query, t.workspace).Scan(&counters.Count, &counters.MaxID)
+func (t lifecycleAuditTx) counters(ctx context.Context, query string) (store.LifecycleAuditCounters, error) {
+	var count, highest int64
+	err := t.tx.QueryRow(ctx, query, t.workspace).Scan(&count, &highest)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return counters, nil
+		return store.LifecycleAuditCounters{}, nil
 	}
-	counters.Found = err == nil
-	return counters, err
+	return store.CountedLifecycleEvents(count, highest), err
 }
 
 // AwaitVisible has nothing to wait for: this store counts no positions, because
