@@ -31,152 +31,506 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/workorder"
 )
 
-// conformanceSchema is the one migrated schema the conformance run shares.
-// Applying every migration costs about half a second per fixture locally and
-// several seconds on a slow CI runner, and RunAll asks for 86 fixtures, so the
-// schema is migrated once per test binary and every table but the migration
-// ledger is truncated before each fixture instead. The conformance subtests
-// run serially, and the other integration tests keep their own schemas.
+// conformanceSchema is the one migrated schema that the conformance run and
+// the ordinary identity tests share. The migrations take seconds on a slow CI
+// runner, so the schema is migrated once per test binary, and each fixture
+// starts with a reset that undoes only what the last one changed. Tests that
+// use it run serially. A test that changes the schema itself, or that reads
+// how it was installed, takes a schema of its own (newInstalledIdentityStore).
 var conformanceSchema struct {
-	once   sync.Once
-	err    error
+	once sync.Once
+	err  error
+	*fixtureSchema
+}
+
+const (
+	// fixtureResetLimit bounds one reset, so a blocked reset fails long before
+	// the test binary's own limit.
+	fixtureResetLimit = 30 * time.Second
+	// fixtureLockLimit bounds the reset's wait for one lock. Every session of
+	// the last fixture has ended by then, so any wait is a leak.
+	fixtureLockLimit = 3 * time.Second
+	// fixtureCloseLimit bounds the wait for a finished fixture's connections.
+	fixtureCloseLimit = 5 * time.Second
+)
+
+// fixtureSchema is one migrated schema and the store that uses it now.
+type fixtureSchema struct {
 	admin  *pgxpool.Pool
-	pool   *pgxpool.Pool
+	config *pgxpool.Config
 	name   string
-	tables string
-	org    string
+	// fresh is what the reset restores, read right after the migrations.
+	fresh fixtureState
+	// broken is the first failure to close or reset a fixture. No later test
+	// gets a store, because nobody knows what the schema holds.
+	broken error
+	opened int
 	store  *Store
+	pool   *pgxpool.Pool
+	// holder names the current fixture and its test in a leak report. tag is
+	// the application name of its connections.
+	holder, tag string
+}
+
+// fixtureSequence is a sequence's stored position. A sequence that handed out
+// its first value differs from an unused one only in called.
+type fixtureSequence struct {
+	last   int64
+	called bool
+}
+
+// fixtureState is the part of a schema that ordinary test writes change.
+type fixtureState struct {
+	populated []string
+	sequences map[string]fixtureSequence
+	// org and ledger hold whole rows as JSON.
+	org    string
+	ledger string
+}
+
+// fixtureResetPlan is the work that turns one state back into the fresh one.
+type fixtureResetPlan struct {
+	empty     []string
+	sequences map[string]fixtureSequence
+	org       bool
+}
+
+// fixtureOrgColumns are the organization columns that production writes. The
+// singleton row itself stays, because a trigger forbids deleting it.
+var fixtureOrgColumns = []string{"name", "created_at"}
+
+// planFixtureReset compares a used schema with the fresh one. A sequence that
+// the fresh schema did not have restarts at its catalog start.
+func planFixtureReset(fresh, used fixtureState, starts map[string]int64) fixtureResetPlan {
+	plan := fixtureResetPlan{empty: used.populated, sequences: map[string]fixtureSequence{}, org: used.org != fresh.org}
+	for name, at := range used.sequences {
+		want, known := fresh.sequences[name]
+		if !known {
+			want = fixtureSequence{last: starts[name]}
+		}
+		if at != want {
+			plan.sequences[name] = want
+		}
+	}
+	return plan
 }
 
 func TestMain(m *testing.M) {
 	code := m.Run()
-	if conformanceSchema.admin != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		if conformanceSchema.pool != nil {
-			conformanceSchema.pool.Close()
-		}
-		if _, err := conformanceSchema.admin.Exec(ctx, "DROP SCHEMA "+pgx.Identifier{conformanceSchema.name}.Sanitize()+" CASCADE"); err != nil {
+	if conformanceSchema.fixtureSchema != nil {
+		if err := conformanceSchema.drop(); err != nil {
 			fmt.Fprintf(os.Stderr, "drop conformance schema %s: %v\n", conformanceSchema.name, err)
 			if code == 0 {
 				code = 1
 			}
 		}
-		cancel()
-		conformanceSchema.admin.Close()
 	}
 	os.Exit(code)
 }
 
-func openConformanceSchema(databaseURL string) error {
+// openFixtureSchema migrates a new schema and records its fresh state. It
+// returns the schema with an error once the schema exists, so that the caller
+// can still drop it.
+func openFixtureSchema(databaseURL string) (*fixtureSchema, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	admin, err := pgxpool.New(ctx, databaseURL)
-	if err != nil {
-		return err
-	}
-	name := "conformance_" + strings.ReplaceAll(core.NewTaskID(), "-", "_")
-	if _, err = admin.Exec(ctx, "CREATE SCHEMA "+pgx.Identifier{name}.Sanitize()); err != nil {
-		admin.Close()
-		return err
-	}
-	conformanceSchema.admin = admin
-	conformanceSchema.name = name
 	poolConfig, err := pgxpool.ParseConfig(databaseURL)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	poolConfig.ConnConfig.RuntimeParams["search_path"] = name
-	// The production tracer and counting dialer feed the read ledger the
-	// conformance byte bounds drain (component-persistence, Metrics and database
-	// read accounting).
+	admin, err := pgxpool.New(ctx, databaseURL)
+	if err != nil {
+		return nil, err
+	}
+	f := &fixtureSchema{admin: admin, config: poolConfig, name: "conformance_" + strings.ReplaceAll(core.NewTaskID(), "-", "_")}
+	if _, err = admin.Exec(ctx, "CREATE SCHEMA "+pgx.Identifier{f.name}.Sanitize()); err != nil {
+		admin.Close()
+		return nil, err
+	}
+	poolConfig.ConnConfig.RuntimeParams["search_path"] = f.name
+	pool, err := pgxpool.NewWithConfig(ctx, poolConfig.Copy())
+	if err != nil {
+		return f, err
+	}
+	defer pool.Close()
+	if err = migrateControlPlaneToVersion(ctx, pool, 0); err != nil {
+		return f, fmt.Errorf("migrate conformance schema: %w", err)
+	}
+	if err = pgx.BeginFunc(ctx, admin, func(tx pgx.Tx) error {
+		f.fresh, _, err = f.read(ctx, tx)
+		return err
+	}); err != nil {
+		return f, err
+	}
+	// The reset empties tables, so refuse a migration set that seeds rows into
+	// an empty database.
+	if len(f.fresh.populated) > 0 {
+		return f, fmt.Errorf("fresh schema holds seeded rows in %s", strings.Join(f.fresh.populated, ", "))
+	}
+	var orgs []json.RawMessage
+	if err = json.Unmarshal([]byte(f.fresh.org), &orgs); err != nil {
+		return f, err
+	}
+	if len(orgs) != 1 {
+		return f, fmt.Errorf("fresh schema holds %d organization rows, want the one seeded by migration 081", len(orgs))
+	}
+	return f, nil
+}
+
+// read returns what the schema holds now. It finds the tables and sequences in
+// the catalog each time, so a new table needs no entry here. starts holds each
+// sequence's catalog start.
+func (f *fixtureSchema) read(ctx context.Context, tx pgx.Tx) (state fixtureState, starts map[string]int64, err error) {
+	rows, err := tx.Query(ctx, `SELECT c.relname::text, c.relkind='S', coalesce(s.seqstart,0) FROM pg_class c
+		JOIN pg_namespace n ON n.oid=c.relnamespace LEFT JOIN pg_sequence s ON s.seqrelid=c.oid
+		WHERE n.nspname=$1 AND c.relkind IN ('r','p','S') AND c.relname NOT IN ('orgs','conveyor_schema_migrations') ORDER BY c.relname`, f.name)
+	if err != nil {
+		return state, nil, err
+	}
+	var tables, sequences []string
+	starts = map[string]int64{}
+	var name string
+	var sequence bool
+	var start int64
+	if _, err = pgx.ForEachRow(rows, []any{&name, &sequence, &start}, func() error {
+		if sequence {
+			sequences = append(sequences, name)
+			starts[name] = start
+		} else {
+			tables = append(tables, name)
+		}
+		return nil
+	}); err != nil {
+		return state, nil, err
+	}
+	if state.populated, err = f.populated(ctx, tx, tables); err != nil {
+		return state, nil, err
+	}
+	state.sequences = map[string]fixtureSequence{}
+	if len(sequences) > 0 {
+		probes := make([]string, len(sequences))
+		for i, sequence := range sequences {
+			probes[i] = fmt.Sprintf("SELECT %d, last_value, is_called FROM %s", i, f.quoted(sequence))
+		}
+		if rows, err = tx.Query(ctx, strings.Join(probes, " UNION ALL ")); err != nil {
+			return state, nil, err
+		}
+		var i int
+		var at fixtureSequence
+		if _, err = pgx.ForEachRow(rows, []any{&i, &at.last, &at.called}, func() error {
+			state.sequences[sequences[i]] = at
+			return nil
+		}); err != nil {
+			return state, nil, err
+		}
+	}
+	err = tx.QueryRow(ctx, `SELECT (SELECT coalesce(json_agg(o ORDER BY o.id),'[]')::text FROM `+f.quoted("orgs")+` o),
+		(SELECT coalesce(json_agg(m ORDER BY m.version),'[]')::text FROM `+f.quoted("conveyor_schema_migrations")+` m)`).Scan(&state.org, &state.ledger)
+	return state, starts, err
+}
+
+func (f *fixtureSchema) quoted(name string) string {
+	return pgx.Identifier{f.name, name}.Sanitize()
+}
+
+// populated returns the tables that hold a row.
+func (f *fixtureSchema) populated(ctx context.Context, tx pgx.Tx, tables []string) ([]string, error) {
+	if len(tables) == 0 {
+		return nil, nil
+	}
+	probes := make([]string, len(tables))
+	for i, table := range tables {
+		probes[i] = fmt.Sprintf("SELECT %d WHERE EXISTS (SELECT 1 FROM %s)", i, f.quoted(table))
+	}
+	rows, err := tx.Query(ctx, strings.Join(probes, " UNION ALL "))
+	if err != nil {
+		return nil, err
+	}
+	var held []string
+	var i int
+	_, err = pgx.ForEachRow(rows, []any{&i}, func() error {
+		held = append(held, tables[i])
+		return nil
+	})
+	return held, err
+}
+
+// reset returns the schema to its fresh state in one transaction. Any error
+// rolls all of it back.
+func (f *fixtureSchema) reset(ctx context.Context) error {
+	return pgx.BeginFunc(ctx, f.admin, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, fmt.Sprintf("SET LOCAL lock_timeout=%d; SET LOCAL search_path=%s", fixtureLockLimit.Milliseconds(), pgx.Identifier{f.name}.Sanitize())); err != nil {
+			return err
+		}
+		// Replica mode turns off foreign keys, append-only guards and row
+		// triggers for this transaction alone, so the delete order is free and
+		// a delete writes no other row.
+		if _, err := tx.Exec(ctx, "SET LOCAL session_replication_role=replica"); err != nil {
+			return fmt.Errorf("the test database user cannot turn triggers off for the reset: %w", err)
+		}
+		used, starts, err := f.read(ctx, tx)
+		if err != nil {
+			return err
+		}
+		plan := planFixtureReset(f.fresh, used, starts)
+		if statements := f.statements(plan); len(statements) > 0 {
+			if _, err = tx.Exec(ctx, strings.Join(statements, "; ")); err != nil {
+				return err
+			}
+		}
+		if plan.org {
+			assignments := make([]string, len(fixtureOrgColumns))
+			for i, column := range fixtureOrgColumns {
+				assignments[i] = column + "=seeded." + column
+			}
+			orgs := f.quoted("orgs")
+			if _, err = tx.Exec(ctx, `UPDATE `+orgs+` o SET `+strings.Join(assignments, ", ")+` FROM json_populate_recordset(NULL::`+orgs+`, $1::json) AS seeded WHERE o.id=seeded.id`, f.fresh.org); err != nil {
+				return err
+			}
+		}
+		// Read everything again, so a table that kept a row or a changed
+		// ledger stops the run instead of reaching a test.
+		now, starts, err := f.read(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if left := planFixtureReset(f.fresh, now, starts); len(left.empty) > 0 || len(left.sequences) > 0 || left.org || now.ledger != f.fresh.ledger {
+			return fmt.Errorf("the reset left a changed schema: rows in %v, sequences %v, organization changed %t, migration ledger changed %t", left.empty, left.sequences, left.org, now.ledger != f.fresh.ledger)
+		}
+		return nil
+	})
+}
+
+// statements renders the deletes and the sequence restarts. RESTART alone
+// leaves a sequence unused, so one nextval marks a used one.
+func (f *fixtureSchema) statements(plan fixtureResetPlan) []string {
+	var statements []string
+	for _, table := range plan.empty {
+		statements = append(statements, "DELETE FROM "+f.quoted(table))
+	}
+	for name, want := range plan.sequences {
+		statements = append(statements, fmt.Sprintf("ALTER SEQUENCE %s RESTART WITH %d", f.quoted(name), want.last))
+		if want.called {
+			statements = append(statements, "SELECT nextval("+quoteLiteral(f.quoted(name))+")")
+		}
+	}
+	return statements
+}
+
+func quoteLiteral(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", "''") + "'"
+}
+
+// next closes the current fixture, resets the schema and connects a new store
+// for holder.
+func (f *fixtureSchema) next(holder string) (*Store, error) {
+	if f.broken != nil {
+		return nil, f.broken
+	}
+	if err := f.closeStore(); err != nil {
+		return nil, err
+	}
+	// A test can hold an idle pool of its own while its subtests take new
+	// fixtures. Such a session blocks nothing, but one that holds a lock, a
+	// transaction or a listener does.
+	if err := f.awaitSessions(f.name+":", true); err != nil {
+		return nil, f.fail(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), fixtureResetLimit)
+	defer cancel()
+	if err := f.reset(ctx); err != nil {
+		return nil, f.fail(fmt.Errorf("reset schema %s for %s: %w%s", f.name, holder, err, f.lockDetail()))
+	}
+	f.opened++
+	tag := fmt.Sprintf("%s:%d", f.name, f.opened)
+	// A new pool, tracer, read ledger, hub and store carry nothing over from
+	// the last test: no session setting, prepared statement, encryption key,
+	// subscription or read count.
+	poolConfig := f.config.Copy()
+	poolConfig.ConnConfig.RuntimeParams["application_name"] = tag
 	reads := dbmetrics.NewReadLedger()
 	poolConfig.ConnConfig.Tracer = newRequestTracer(poolConfig.ConnConfig.Tracer, time.Now, nil)
 	poolConfig.ConnConfig.DialFunc = countingDialFunc(poolConfig.ConnConfig.DialFunc, reads)
 	pool, err := pgxpool.NewWithConfig(ctx, poolConfig)
 	if err != nil {
-		return err
+		return nil, f.fail(err)
 	}
-	conformanceSchema.pool = pool
-	if err = migrateControlPlaneToVersion(ctx, pool, 0); err != nil {
-		return fmt.Errorf("migrate conformance schema: %w", err)
-	}
-	// orgs is excluded: migration 081 seeds the singleton deployment row and a
-	// trigger forbids deleting or re-keying it, so the reset restores the seeded
-	// row's other columns instead of truncating the table.
-	rows, err := admin.Query(ctx, `SELECT table_name FROM information_schema.tables WHERE table_schema=$1 AND table_type='BASE TABLE' AND table_name NOT IN ('conveyor_schema_migrations','orgs') ORDER BY table_name`, name)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	var tables []string
-	for rows.Next() {
-		var table string
-		if err = rows.Scan(&table); err != nil {
-			return err
-		}
-		tables = append(tables, pgx.Identifier{name, table}.Sanitize())
-	}
-	if err = rows.Err(); err != nil {
-		return err
-	}
-	// Truncation must reproduce a freshly migrated schema, so refuse a
-	// migration set that seeds rows into an empty database.
-	var seeded []string
-	for _, table := range tables {
-		var count int
-		if err = admin.QueryRow(ctx, "SELECT count(*) FROM "+table).Scan(&count); err != nil {
-			return err
-		}
-		if count != 0 {
-			seeded = append(seeded, fmt.Sprintf("%s=%d", table, count))
-		}
-	}
-	if len(seeded) > 0 {
-		return fmt.Errorf("fresh schema holds seeded rows: %s", strings.Join(seeded, ", "))
-	}
-	conformanceSchema.tables = strings.Join(tables, ", ")
-	var orgCount int
-	if err = pool.QueryRow(ctx, `SELECT count(*) FROM orgs`).Scan(&orgCount); err != nil {
-		return err
-	}
-	if orgCount != 1 {
-		return fmt.Errorf("fresh schema holds %d organization rows, want the one seeded by migration 081", orgCount)
-	}
-	if err = pool.QueryRow(ctx, `SELECT row_to_json(orgs)::text FROM orgs`).Scan(&conformanceSchema.org); err != nil {
-		return err
-	}
-	conformanceSchema.store = newStore(pool)
-	conformanceSchema.store.reads = reads
-	return nil
+	st := newStore(pool)
+	st.reads = reads
+	f.store, f.pool, f.tag, f.holder = st, pool, tag, holder
+	return st, nil
 }
 
-// resetConformanceSchema empties every table but the ledger and the singleton
-// organization, whose seeded columns it restores.
-func resetConformanceSchema(ctx context.Context) error {
-	if _, err := conformanceSchema.admin.Exec(ctx, "TRUNCATE "+conformanceSchema.tables+" RESTART IDENTITY CASCADE"); err != nil {
-		return err
+// fail keeps the first failure, which every later request for a store returns.
+func (f *fixtureSchema) fail(err error) error {
+	if f.broken == nil {
+		f.broken = err
 	}
-	_, err := conformanceSchema.pool.Exec(ctx, `UPDATE orgs SET name = seeded.name, created_at = seeded.created_at FROM json_populate_record(NULL::orgs, $1::json) AS seeded`, conformanceSchema.org)
 	return err
 }
 
-// conformanceStore returns the shared store with every table empty and no
-// forge encryption key configured.
+// closeStore closes the current store and its listener. Closing a pool waits
+// for every borrowed connection, so a leaked one would block it for good; the
+// wait here is bounded, and the leaked sessions are reported and ended.
+func (f *fixtureSchema) closeStore() error {
+	st := f.store
+	if st == nil {
+		return nil
+	}
+	f.store = nil
+	closed := make(chan struct{})
+	go func() { defer close(closed); st.Close() }()
+	limit := time.NewTimer(fixtureCloseLimit)
+	defer limit.Stop()
+	select {
+	case <-closed:
+		return nil
+	case <-limit.C:
+	}
+	borrowed := st.pool.Stat().AcquiredConns()
+	detail, err := f.endSessions(f.tag)
+	return f.fail(errors.Join(fmt.Errorf("fixture %s of %s still had %d borrowed connections: %s", f.tag, f.holder, borrowed, detail), err))
+}
+
+// finish ends a fixture when its test ends. Unlike a handover to a subtest it
+// accepts no session at all, not even an idle one.
+func (f *fixtureSchema) finish(st *Store, tag string) error {
+	if f.store == st {
+		if err := f.closeStore(); err != nil {
+			return err
+		}
+	}
+	if f.broken != nil {
+		return nil
+	}
+	if err := f.awaitSessions(tag, false); err != nil {
+		return f.fail(err)
+	}
+	return nil
+}
+
+// fixtureSessions lists the sessions of one fixture, or of every fixture when
+// $1 ends with a colon, with the locks that each one holds or waits for.
+const fixtureSessions = `SELECT a.pid, a.application_name, coalesce(a.state,'')||' '||left(coalesce(a.query,''),120)||' ['||coalesce(string_agg(l.locktype||' '||coalesce(l.relation::regclass::text,'')||' '||l.mode||CASE WHEN l.granted THEN '' ELSE ' waiting' END, ', '),'no locks')||']'
+	FROM pg_stat_activity a LEFT JOIN pg_locks l ON l.pid=a.pid
+	WHERE a.datname=current_database() AND a.pid<>pg_backend_pid()
+	AND (CASE WHEN right($1,1)=':' THEN starts_with(a.application_name,$1) ELSE a.application_name=$1 OR starts_with(a.application_name,$1||':') END)
+	GROUP BY a.pid, a.application_name, a.state, a.query
+	HAVING NOT $2 OR a.state IS DISTINCT FROM 'idle' OR count(l.pid)>0 OR right(a.application_name,17)=':changes-listener'
+	ORDER BY a.pid`
+
+func (f *fixtureSchema) sessions(ctx context.Context, tag string, onlyBusy bool) (pids []int32, detail string, err error) {
+	rows, err := f.admin.Query(ctx, fixtureSessions, tag, onlyBusy)
+	if err != nil {
+		return nil, "", err
+	}
+	var lines []string
+	var pid int32
+	var application, state string
+	_, err = pgx.ForEachRow(rows, []any{&pid, &application, &state}, func() error {
+		pids = append(pids, pid)
+		lines = append(lines, fmt.Sprintf("pid %d (%s) %s", pid, application, state))
+		return nil
+	})
+	return pids, strings.Join(lines, "; "), err
+}
+
+// awaitSessions waits until the tag has no session left, or no busy one. A
+// server process ends a moment after its client disconnects, so the first
+// look can still see it.
+func (f *fixtureSchema) awaitSessions(tag string, onlyBusy bool) error {
+	ctx, cancel := context.WithTimeout(context.Background(), fixtureResetLimit)
+	defer cancel()
+	for deadline := time.Now().Add(fixtureCloseLimit); ; {
+		pids, _, err := f.sessions(ctx, tag, onlyBusy)
+		if err != nil || len(pids) == 0 {
+			return err
+		}
+		if time.Now().After(deadline) {
+			detail, err := f.endSessions(tag)
+			return errors.Join(fmt.Errorf("fixture %s, last used by %s, left sessions open: %s", tag, f.holder, detail), err)
+		}
+		if _, err = f.admin.Exec(ctx, "SELECT pg_sleep(0.002)"); err != nil {
+			return err
+		}
+	}
+}
+
+// endSessions describes the tag's sessions and ends them, so that a leak in
+// one test cannot block the drop of the schema.
+func (f *fixtureSchema) endSessions(tag string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), fixtureCloseLimit)
+	defer cancel()
+	pids, detail, err := f.sessions(ctx, tag, false)
+	if err != nil {
+		return "", err
+	}
+	_, err = f.admin.Exec(ctx, "SELECT pg_terminate_backend(pid, 2000) FROM unnest($1::int[]) AS pid", pids)
+	return detail, err
+}
+
+// lockDetail names the sessions that hold locks in the schema when a reset
+// fails, also those of a test's own connections.
+func (f *fixtureSchema) lockDetail() string {
+	ctx, cancel := context.WithTimeout(context.Background(), fixtureCloseLimit)
+	defer cancel()
+	var detail *string
+	if err := f.admin.QueryRow(ctx, `SELECT string_agg(DISTINCT 'pid '||l.pid||' '||coalesce(a.state,'')||' '||l.relation::regclass::text||' '||l.mode, '; ')
+		FROM pg_locks l JOIN pg_class c ON c.oid=l.relation JOIN pg_namespace n ON n.oid=c.relnamespace LEFT JOIN pg_stat_activity a ON a.pid=l.pid
+		WHERE n.nspname=$1 AND l.pid<>pg_backend_pid() AND l.database=(SELECT oid FROM pg_database WHERE datname=current_database())`, f.name).Scan(&detail); err != nil || detail == nil {
+		return ""
+	}
+	return " (locks held: " + *detail + ")"
+}
+
+// drop closes the last store and removes the schema.
+func (f *fixtureSchema) drop() error {
+	err := f.closeStore()
+	ctx, cancel := context.WithTimeout(context.Background(), fixtureResetLimit)
+	defer cancel()
+	_, dropErr := f.admin.Exec(ctx, fmt.Sprintf("SET lock_timeout=%d; DROP SCHEMA %s CASCADE", fixtureResetLimit.Milliseconds()/2, pgx.Identifier{f.name}.Sanitize()))
+	closed := make(chan struct{})
+	go func() { defer close(closed); f.admin.Close() }()
+	select {
+	case <-closed:
+	case <-ctx.Done():
+		err = errors.Join(err, errors.New("the admin pool still had borrowed connections"))
+	}
+	return errors.Join(err, dropErr)
+}
+
+// open hands t a store on the freshly reset schema. The cleanup runs after
+// every cleanup that the test itself adds, also when the test fails or
+// panics, and blames a leaked session on the test that left it.
+func (f *fixtureSchema) open(t testing.TB) *Store {
+	t.Helper()
+	started := time.Now()
+	st, err := f.next(t.Name())
+	if err != nil {
+		t.Fatalf("no store on the shared test schema: %v", err)
+	}
+	tag := f.tag
+	t.Cleanup(func() {
+		started := time.Now()
+		if err := f.finish(st, tag); err != nil {
+			t.Errorf("close the test's store: %v", err)
+		}
+		t.Logf("fixture closed in %s", time.Since(started).Round(time.Millisecond))
+	})
+	t.Logf("fixture reset in %s", time.Since(started).Round(time.Millisecond))
+	return st
+}
+
+// conformanceStore returns a new store on the shared schema with every table
+// empty and no forge encryption key configured.
 func conformanceStore(t *testing.T) *Store {
 	t.Helper()
 	databaseURL := integrationDatabaseURL(t)
-	conformanceSchema.once.Do(func() { conformanceSchema.err = openConformanceSchema(databaseURL) })
+	conformanceSchema.once.Do(func() { conformanceSchema.fixtureSchema, conformanceSchema.err = openFixtureSchema(databaseURL) })
 	if conformanceSchema.err != nil {
 		t.Fatal(conformanceSchema.err)
 	}
-	started := time.Now()
-	if err := resetConformanceSchema(t.Context()); err != nil {
-		t.Fatalf("reset conformance schema: %v", err)
-	}
-	st := conformanceSchema.store
-	st.ConfigureGitHubAppKeyEncryptionKey(nil)
-	t.Logf("fixture reset in %s", time.Since(started).Round(time.Millisecond))
-	return st
+	return conformanceSchema.open(t)
 }
 
 func TestPostgresConformanceIntegration(t *testing.T) {
