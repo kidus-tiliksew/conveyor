@@ -250,7 +250,7 @@ func drain(started chan *dbmetrics.Collector) {
 }
 
 func TestServerTimingIsolationIntegration(t *testing.T) {
-	st := openServerTimingStore(t, serverTimingSchemaURL(t), nil)
+	st := conformanceStore(t)
 	handler := serverTimingHandler(t, st, true)
 	alone := func() uint64 {
 		recorder := httptest.NewRecorder()

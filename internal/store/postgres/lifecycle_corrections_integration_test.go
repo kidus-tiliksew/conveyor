@@ -72,16 +72,22 @@ func TestLifecycleCorrectionGateErrors(t *testing.T) {
 	}
 }
 
-// correctionStore migrates a fresh schema and seeds two bad task edges in one
-// workspace. It returns the store, the start-up context and the two tasks.
+// correctionStore migrates a fresh schema, which a test can then change, and
+// seeds it as correctionStoreOn does.
 func correctionStore(t *testing.T) (*Store, context.Context, []string) {
 	t.Helper()
 	pool, _ := isolatedPool(t, "history_corrections", nil)
-	base := store.WithActor(t.Context(), store.SystemActor("startup-check"))
-	if err := migrateControlPlane(base, pool); err != nil {
+	if err := migrateControlPlane(store.WithActor(t.Context(), store.SystemActor("startup-check")), pool); err != nil {
 		t.Fatal(err)
 	}
-	st := newStore(pool)
+	return correctionStoreOn(t, newStore(pool))
+}
+
+// correctionStoreOn seeds two bad task edges in one workspace of st. It
+// returns the store, the start-up context and the two tasks.
+func correctionStoreOn(t *testing.T, st *Store) (*Store, context.Context, []string) {
+	t.Helper()
+	base := store.WithActor(t.Context(), store.SystemActor("startup-check"))
 	workspace := "corrections-" + core.NewTaskID()
 	ctx := store.WithWorkspace(base, workspace)
 	if _, err := st.BootstrapWorkspaceConfig(ctx, &config.Config{Workspace: workspace, Repos: []config.Repo{{Name: "repo", URL: "https://example.test/repo", Base: "main"}}}); err != nil {
@@ -198,7 +204,7 @@ type correctionOutcome struct {
 // and reads the stored corrections only after it holds it. A run whose
 // context ends while it waits returns, so a held lock cannot stop start-up.
 func TestLifecycleCorrectionLockIntegration(t *testing.T) {
-	st, ctx, tasks := correctionStore(t)
+	st, ctx, tasks := correctionStoreOn(t, conformanceStore(t))
 	workspace, _ := store.WorkspaceFromContext(ctx)
 	holder, err := st.begin(ctx)
 	if err != nil {

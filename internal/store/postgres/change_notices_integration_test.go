@@ -79,6 +79,24 @@ func (x *noticeSchema) daemon(t *testing.T, name string) *Store {
 	return st
 }
 
+// sharedNoticeStores returns count stores with a pool each, standing in for as
+// many daemons, on the shared schema. A test that changes the schema, or that
+// finds a daemon by its application name, uses newNoticeSchema instead.
+func sharedNoticeStores(t *testing.T, count int) []*Store {
+	t.Helper()
+	stores := []*Store{conformanceStore(t)}
+	for len(stores) < count {
+		pool, err := pgxpool.NewWithConfig(t.Context(), stores[0].pool.Config())
+		if err != nil {
+			t.Fatal(err)
+		}
+		st := newStore(pool)
+		t.Cleanup(st.Close)
+		stores = append(stores, st)
+	}
+	return stores
+}
+
 // seedTask bootstraps a workspace and creates one task in it.
 func seedNoticeTask(t *testing.T, st *Store) (context.Context, string, string) {
 	t.Helper()
@@ -119,8 +137,7 @@ func arrives(t *testing.T, s *changes.Subscription, d time.Duration, what string
 // notice is published until it commits; a failed callback and a rolled-back
 // savepoint raise none (component-persistence, Change notices).
 func TestNoticesPublishOnlyAfterCommitIntegration(t *testing.T) {
-	x := newNoticeSchema(t)
-	st := x.daemon(t, "")
+	st := sharedNoticeStores(t, 1)[0]
 	ctx, ws, taskID := seedNoticeTask(t, st)
 	tasks := st.Changes().SubscribeTask(ws, taskID)
 	defer tasks.Close()
@@ -200,8 +217,8 @@ func TestNoticesPublishOnlyAfterCommitIntegration(t *testing.T) {
 // daemon hears a notice only after the committing transaction commits
 // (DEC-99(2)).
 func TestPeerNotifySentInsideTransactionIntegration(t *testing.T) {
-	x := newNoticeSchema(t)
-	a, b := x.daemon(t, ""), x.daemon(t, "")
+	daemons := sharedNoticeStores(t, 2)
+	a, b := daemons[0], daemons[1]
 	ctx, ws, taskID := seedNoticeTask(t, a)
 	if !a.EnablePeers(ctx) || !b.EnablePeers(ctx) {
 		t.Fatal("PostgreSQL EnablePeers reported no notification")
@@ -442,8 +459,7 @@ func startedWithin(t *testing.T, started <-chan time.Time, committed time.Time, 
 // TestJobStartsWithinOneSecondOfCommitIntegration: the committing daemon
 // starts the job on its own notice (req-quiet-idle-runtime AC-2.1).
 func TestJobStartsWithinOneSecondOfCommitIntegration(t *testing.T) {
-	x := newNoticeSchema(t)
-	st := x.daemon(t, "")
+	st := sharedNoticeStores(t, 1)[0]
 	ctx, ws, taskID := seedNoticeTask(t, st)
 	started := noticeRuntime(t, st, ws)
 	committed := commitProbeJob(t, st, ctx, ws, taskID)
@@ -454,8 +470,8 @@ func TestJobStartsWithinOneSecondOfCommitIntegration(t *testing.T) {
 // second daemon sharing the database starts a job the first committed
 // (req-quiet-idle-runtime AC-2.1).
 func TestPeerDaemonStartsJobWithinTwoSecondsIntegration(t *testing.T) {
-	x := newNoticeSchema(t)
-	committer, peer := x.daemon(t, ""), x.daemon(t, "")
+	daemons := sharedNoticeStores(t, 2)
+	committer, peer := daemons[0], daemons[1]
 	ctx, ws, taskID := seedNoticeTask(t, committer)
 	committer.EnablePeers(ctx)
 	if !peer.EnablePeers(ctx) || !peer.peers.listening() {
