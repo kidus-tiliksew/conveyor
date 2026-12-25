@@ -199,6 +199,7 @@ func TestGitHubWebhookReplayAgainstFakeForge(t *testing.T) {
 			// The default branch has no commit in the startup window.
 			return func(_ context.Context, args ...string) ([]byte, error) { return quietMonitorRead(args...), nil }, nil
 		},
+		Timer: instantCheckWait,
 	}
 	var delivered []string
 	applier := newGitHubWebhookApplier(st, d, polls.PushedRef, polls.ChecksCompleted, nil, func(workspace string) { delivered = append(delivered, workspace) }, t.Logf)
@@ -472,6 +473,7 @@ func newRetryFixture(t *testing.T) *retryFixture {
 			}
 			return func(_ context.Context, args ...string) ([]byte, error) { return quietMonitorRead(args...), nil }, nil
 		},
+		Timer: instantCheckWait,
 	}
 	f.deployForge = &deployBranchForge{head: recordedDeployCommit}
 	deployments := feedback.DeploymentReports{
