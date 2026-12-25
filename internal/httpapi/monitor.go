@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -118,7 +119,29 @@ func (s *Server) observeMonitorSignal(w http.ResponseWriter, r *http.Request) {
 		writeBodyTooLarge(w)
 		return
 	}
-	if err := json.NewDecoder(reader).Decode(&observation); err != nil {
+	var raw json.RawMessage
+	if err := json.NewDecoder(reader).Decode(&raw); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	// A named merge can spare a design its drift, so only the merge step names
+	// one, and it calls the monitor without this route. The decoder itself finds
+	// the key here, because it also matches other spellings of the field name.
+	// The raw value tells a null or a zero apart from a missing key.
+	if bytes.HasPrefix(raw, []byte("{")) {
+		var submitted struct {
+			Cause json.RawMessage `json:"causal_event_id"`
+		}
+		if err := json.Unmarshal(raw, &submitted); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if submitted.Cause != nil {
+			http.Error(w, "Do not submit causal_event_id.", http.StatusBadRequest)
+			return
+		}
+	}
+	if err := json.NewDecoder(bytes.NewReader(raw)).Decode(&observation); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
