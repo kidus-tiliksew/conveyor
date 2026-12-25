@@ -72,7 +72,7 @@ func newPreReview(t *testing.T, verify bool) *preReview {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.service = &workorder.Service{Store: f.st, Dispatcher: f.d, Pack: bundle, ConfigProvider: func(context.Context) (*config.Config, error) { return cfg, nil },
+	f.service = &workorder.Service{Store: f.st, Dispatcher: f.d, PublicURL: "https://conveyor.example", Pack: bundle, ConfigProvider: func(context.Context) (*config.Config, error) { return cfg, nil },
 		DiscoverDocumentationPolicy: func(_ context.Context, _, revision string) githubtrigger.DocumentationPolicyDiscovery {
 			return githubtrigger.DocumentationPolicyDiscovery{Revision: revision, State: "absent"}
 		},
