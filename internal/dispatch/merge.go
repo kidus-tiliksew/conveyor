@@ -155,14 +155,15 @@ func mergedHeadMismatchRecorded(events []core.Event, pr github.PullRequest) bool
 	return false
 }
 
-// refuseUnrecordedMergeLocked is the first step of a webhook delivery that
-// finds a merged pull request. The delivery looks the pull request up by branch
-// name, and GitHub can answer with another one from the same branch and commit
-// that landed somewhere else. Only a pull request that Conveyor recorded for
-// the task in this repository, from the task's current branch, says anything
-// about the task. The head is not compared here, so a recorded pull request
-// that merged at another head still records its mismatch. A person's read and a
-// merge act do not take this step.
+// refuseUnrecordedMergeLocked is the first step of a webhook delivery, a
+// start-up read, or a timed read that finds a merged pull request. Each looks
+// the pull request up by branch name, and GitHub can answer with another one
+// from the same branch and commit that landed somewhere else. Only a pull
+// request that Conveyor recorded for the task in this repository, from the
+// task's current branch, says anything about the task. The head is not compared
+// here, so a recorded pull request that merged at another head still records
+// its mismatch. A person's read, the ordinary sweep, and a merge act do not
+// take this step (readinessReader.needsRecordedPullRequest).
 func (d *Dispatcher) refuseUnrecordedMergeLocked(ctx context.Context, task core.Task, githubRepo string, pr github.PullRequest) error {
 	events, err := d.Store.ListCompactEvents(ctx, task.ID)
 	if err != nil {
@@ -694,17 +695,49 @@ func (d *Dispatcher) ReadMergeReadiness(ctx context.Context, task core.Task) (Me
 	return result, err
 }
 
-// readinessReader names who reads a task's merge readiness.
+// readinessReader names who reads a task's pull request to learn whether it
+// merged or can merge. The zero value names nobody and is refused, so a caller
+// that forgets its origin fails instead of getting a looser rule.
 type readinessReader int
 
 const (
 	// readByPerson is the public read of a person who opens the task.
-	readByPerson readinessReader = iota
-	// readBySweep is the start-up, timed, or ordinary sweep.
+	readByPerson readinessReader = iota + 1
+	// readBySweep is the ordinary sweep, ReconcileMergeReadiness.
 	readBySweep
+	// readByStartup is the sweep of a start or a workspace restore.
+	readByStartup
+	// readByTimer is the sweep of the timed GitHub fallback.
+	readByTimer
 	// readByDelivery is a check delivery or a push to the base branch.
 	readByDelivery
+	// readByAct is a merge act: an operator's merge, the automatic merge after
+	// a review, its retry, or its check-status deadline.
+	readByAct
 )
+
+// validate refuses a reader that names no known origin.
+func (r readinessReader) validate() error {
+	if r < readByPerson || r > readByAct {
+		return fmt.Errorf("merge readiness reader %d names no known origin", int(r))
+	}
+	return nil
+}
+
+// needsRecordedPullRequest reports whether the reader completes a task only
+// from the pull request that Conveyor recorded for it. These readers find the
+// pull request by branch name with nobody watching the answer.
+func (r readinessReader) needsRecordedPullRequest() bool {
+	return r == readByDelivery || r == readByStartup || r == readByTimer
+}
+
+// unrecordedMergeReadError marks a start-up or timed read that could not tie a
+// merged pull request to the task. Such a read writes nothing, so the merge
+// path skips the policy status that follows every other outcome.
+type unrecordedMergeReadError struct{ err error }
+
+func (e *unrecordedMergeReadError) Error() string { return e.err.Error() }
+func (e *unrecordedMergeReadError) Unwrap() error { return e.err }
 
 // readMergeReadinessLocked reads one task's pull request and acts on the
 // answer. A read that no person asked for is a background read: the gate-on
@@ -720,10 +753,14 @@ const (
 //     here is approved with its merge gate on and has a recorded approved
 //     commit. It never starts the refresh of a moved head and never binds an
 //     approval, because a person decides that merge.
-//   - A delivery completes only a merge of the pull request that Conveyor
-//     recorded for the task (refuseUnrecordedMergeLocked).
+//   - A delivery, a start-up read, and a timed read complete only a merge of
+//     the pull request that Conveyor recorded for the task
+//     (refuseUnrecordedMergeLocked).
 func (d *Dispatcher) readMergeReadinessLocked(ctx context.Context, task core.Task, reader readinessReader) (MergeReadiness, error) {
 	var result MergeReadiness
+	if err := reader.validate(); err != nil {
+		return result, err
+	}
 	background := reader != readByPerson
 	current, err := d.Store.GetTask(ctx, task.ID)
 	if err != nil {
@@ -763,7 +800,7 @@ func (d *Dispatcher) readMergeReadinessLocked(ctx context.Context, task core.Tas
 			result.State = "MERGED_HEAD_MISMATCH"
 			return result, nil
 		}
-		if reader == readByDelivery {
+		if reader.needsRecordedPullRequest() {
 			if err = d.refuseUnrecordedMergeLocked(ctx, current, repo.GitHub, pr); err != nil {
 				return result, err
 			}
@@ -1277,13 +1314,9 @@ func (d *Dispatcher) gateOnConflictMergeError(ctx context.Context, current core.
 // checkStatus is the status a check-status deadline's read already found, which
 // merge.requested carries in place of a second read
 // (req-quiet-idle-runtime AC-3.9).
-//
-// delivery marks the merge that a webhook delivery starts, which completes the
-// task from an already merged pull request only when it is the task's own.
 type mergeAct struct {
 	operator    *core.Actor
 	checkStatus string
-	delivery    bool
 }
 
 // MergeApprovedTask is the operator's merge act on an approved task, attributed
@@ -1294,7 +1327,7 @@ type mergeAct struct {
 // (component-work-orders).
 func (d *Dispatcher) MergeApprovedTask(ctx context.Context, task core.Task, actor core.Actor) error {
 	return d.withTaskSideEffectLock(ctx, task.ID, func(lockedCtx context.Context) error {
-		err := d.mergeApprovedTaskLocked(lockedCtx, task, mergeAct{operator: &actor})
+		err := d.mergeApprovedTaskLocked(lockedCtx, task, mergeAct{operator: &actor}, readByAct)
 		d.syncReviewPolicyStatusAfter(lockedCtx, task, true)
 		return err
 	})
@@ -1307,11 +1340,11 @@ func (d *Dispatcher) MergeApprovedTask(ctx context.Context, task core.Task, acto
 // caller shares one answer to an unanswered read: it arranges the task's job,
 // whose attempts bound the retries.
 func (d *Dispatcher) MergeApprovedTaskAutomatically(ctx context.Context, task core.Task) error {
-	return d.mergeAutomatically(ctx, task, mergeAct{})
+	return d.mergeAutomatically(ctx, task, mergeAct{}, readByAct)
 }
 
-func (d *Dispatcher) mergeAutomatically(ctx context.Context, task core.Task, act mergeAct) error {
-	err := d.readAndMerge(ctx, task, act)
+func (d *Dispatcher) mergeAutomatically(ctx context.Context, task core.Task, act mergeAct, reader readinessReader) error {
+	err := d.readAndMerge(ctx, task, act, reader)
 	if errors.Is(err, ErrCheckStatusUnread) {
 		if retryErr := d.arrangeCheckReadRetry(ctx, task.ID, err); retryErr != nil {
 			return errors.Join(err, fmt.Errorf("arrange check-status retry: %w", retryErr))
@@ -1322,18 +1355,33 @@ func (d *Dispatcher) mergeAutomatically(ctx context.Context, task core.Task, act
 
 // readAndMergeAutomatically is one read and merge, which arranges no retry.
 func (d *Dispatcher) readAndMergeAutomatically(ctx context.Context, task core.Task) error {
-	return d.readAndMerge(ctx, task, mergeAct{})
+	return d.readAndMerge(ctx, task, mergeAct{}, readByAct)
 }
 
-func (d *Dispatcher) readAndMerge(ctx context.Context, task core.Task, act mergeAct) error {
+func (d *Dispatcher) readAndMerge(ctx context.Context, task core.Task, act mergeAct, reader readinessReader) error {
+	if err := reader.validate(); err != nil {
+		return err
+	}
 	return d.withTaskSideEffectLock(ctx, task.ID, func(lockedCtx context.Context) error {
-		err := d.mergeApprovedTaskLocked(lockedCtx, task, act)
-		d.syncReviewPolicyStatusAfter(lockedCtx, task, true)
+		err := d.mergeApprovedTaskLocked(lockedCtx, task, act, reader)
+		// A merge that is not the task's own says nothing about the task, so
+		// the read leaves the policy status alone too.
+		var unrecorded *unrecordedMergeReadError
+		if !errors.As(err, &unrecorded) {
+			d.syncReviewPolicyStatusAfter(lockedCtx, task, true)
+		}
 		return err
 	})
 }
 
-func (d *Dispatcher) mergeApprovedTaskLocked(ctx context.Context, task core.Task, act mergeAct) error {
+// mergeApprovedTaskLocked reads the approved task's pull request and merges it,
+// or completes the task from a merge that already happened. reader names who
+// asks: a delivery, a start-up read, and a timed read complete the task only
+// from its own recorded pull request.
+func (d *Dispatcher) mergeApprovedTaskLocked(ctx context.Context, task core.Task, act mergeAct, reader readinessReader) error {
+	if err := reader.validate(); err != nil {
+		return err
+	}
 	current, err := d.Store.GetTask(ctx, task.ID)
 	if err != nil {
 		return err
@@ -1387,8 +1435,11 @@ func (d *Dispatcher) mergeApprovedTaskLocked(ctx context.Context, task core.Task
 		if current.ApprovalStale {
 			return staleReconciliationRefusal(ineligibleMerge(fmt.Errorf("approval is stale for task %s; refresh review before reconciling the merged pull request", current.ID)), current.ID)
 		}
-		if act.delivery {
+		if reader.needsRecordedPullRequest() {
 			if err = d.refuseUnrecordedMergeLocked(ctx, current, repo.GitHub, pr); err != nil {
+				if reader != readByDelivery {
+					err = &unrecordedMergeReadError{err: err}
+				}
 				return err
 			}
 		}
@@ -1974,19 +2025,24 @@ var mergeReadinessTaskStates = []core.TaskState{core.TaskClaiming, core.TaskQueu
 // merge. Every candidate is revalidated under the task side-effect lock. A
 // failed task is logged and the sweep continues.
 func (d *Dispatcher) ReconcileMergeReadiness(ctx context.Context) (int, error) {
-	return d.reconcileMergeReadiness(ctx, false)
+	return d.reconcileMergeReadiness(ctx, readBySweep)
 }
 
-// reconcileMergeReadiness runs the ReconcileMergeReadiness sweep. With
-// stopOnRateLimit set, the first task whose read GitHub answers rate limited
-// ends the sweep, and that error is returned, because every later GitHub read
-// for the workspace would fail until GitHub's reset. Only the timed GitHub
-// fallback sets it (component-runtime, Timed GitHub fallback). Eligibility
-// and every other failure are handled as the sweep handles them. A start-up
-// pass is told by its context record instead: the sweep then skips each task
-// this start already read, and a rate limit ends it without an error, because
-// the record has written the line and no retry may follow.
-func (d *Dispatcher) reconcileMergeReadiness(ctx context.Context, stopOnRateLimit bool) (int, error) {
+// reconcileMergeReadiness runs the ReconcileMergeReadiness sweep for reader,
+// which decides whether a merged pull request must be the task's recorded one.
+// For the timed GitHub fallback, the first task whose read GitHub answers rate
+// limited ends the sweep, and that error is returned, because every later
+// GitHub read for the workspace would fail until GitHub's reset
+// (component-runtime, Timed GitHub fallback). Eligibility and every other
+// failure are handled as the sweep handles them. A start-up pass is told by its
+// context record instead: the sweep then skips each task this start already
+// read, and a rate limit ends it without an error, because the record has
+// written the line and no retry may follow.
+func (d *Dispatcher) reconcileMergeReadiness(ctx context.Context, reader readinessReader) (int, error) {
+	if err := reader.validate(); err != nil {
+		return 0, err
+	}
+	stopOnRateLimit := reader == readByTimer
 	// Neither pass acts on a merged, closed, or parked task, so the store
 	// selects only the states either pass can act on (component-runtime,
 	// Reconcile tick).
@@ -2005,7 +2061,7 @@ func (d *Dispatcher) reconcileMergeReadiness(ctx context.Context, stopOnRateLimi
 		}
 		// A gate-on read failure is logged per task and never aborts the
 		// sweep: later tasks and the daemon's later steps still run.
-		changed, err := d.gateOnMergeReadiness(ctx, task)
+		changed, err := d.gateOnMergeReadinessFor(ctx, task, reader)
 		if changed {
 			reconciled++
 		}
@@ -2030,7 +2086,7 @@ func (d *Dispatcher) reconcileMergeReadiness(ctx context.Context, stopOnRateLimi
 		if run.alreadyRead(task.ID) {
 			continue
 		}
-		changed, err := d.gateOffMergeReadiness(ctx, task)
+		changed, err := d.gateOffMergeReadinessFor(ctx, task, reader)
 		if changed {
 			reconciled++
 		}
@@ -2069,16 +2125,12 @@ func (d *Dispatcher) reconcileMergeReadinessTask(ctx context.Context, task core.
 	return changed, nil
 }
 
-// gateOnMergeReadiness runs the background read for a gate-on approved or
+// gateOnMergeReadinessFor runs reader's background read for a gate-on approved or
 // merge-gate task under the task side-effect lock and reports whether the
 // task's state changed. The read completes a merge that already happened,
 // starts the conflict fix of an approved task, and applies the gate step to a
 // task at the merge gate. It never requests a merge. A failure is returned for
 // the caller to log or retry.
-func (d *Dispatcher) gateOnMergeReadiness(ctx context.Context, task core.Task) (bool, error) {
-	return d.gateOnMergeReadinessFor(ctx, task, readBySweep)
-}
-
 func (d *Dispatcher) gateOnMergeReadinessFor(ctx context.Context, task core.Task, reader readinessReader) (bool, error) {
 	// A task waiting at the merge gate takes the gate-on read whatever its
 	// frozen gate: an enforcing gate-off task that needs a person waits there
@@ -2113,16 +2165,12 @@ func gateOffMergeReadinessCandidate(task core.Task) bool {
 	return !task.MergeApproval && task.State != core.TaskMerged && task.State != core.TaskClosed && task.State != core.TaskParked && task.State != core.TaskAwaiting
 }
 
-// gateOffMergeReadiness recovers or merges a gate-off task with an accepted
+// gateOffMergeReadinessFor recovers or merges a gate-off task with an accepted
 // review through the automatic merge and reports whether the task's
 // state changed. A pending conflict fix, a check-status hold or wait, and a
 // refresh the merge began are handled outcomes; any other failure, an
 // unanswered check-status read included, is returned for the caller to log or
 // retry.
-func (d *Dispatcher) gateOffMergeReadiness(ctx context.Context, task core.Task) (bool, error) {
-	return d.gateOffMergeReadinessFor(ctx, task, readBySweep)
-}
-
 func (d *Dispatcher) gateOffMergeReadinessFor(ctx context.Context, task core.Task, reader readinessReader) (bool, error) {
 	if task.State != core.TaskApproved {
 		recoverable, err := d.hasRecoverableApprovedReview(ctx, task)
@@ -2131,7 +2179,7 @@ func (d *Dispatcher) gateOffMergeReadinessFor(ctx context.Context, task core.Tas
 		}
 	}
 	before := task.State
-	if mergeErr := d.mergeAutomatically(ctx, task, mergeAct{delivery: reader == readByDelivery}); mergeErr != nil {
+	if mergeErr := d.mergeAutomatically(ctx, task, mergeAct{}, reader); mergeErr != nil {
 		if errors.Is(mergeErr, ErrConflictFixPending) || errors.Is(mergeErr, ErrCheckStatusHeld) || errors.Is(mergeErr, ErrCheckStatusPending) || errors.Is(mergeErr, store.ErrRiskApprovalsRequired) {
 			return false, nil
 		}

@@ -205,7 +205,7 @@ func TestRateLimitedCheckReadStopsTheTimedSweep(t *testing.T) {
 	d.ReadCommitChecks = func(context.Context, string, string) (github.CheckStatus, error) {
 		return github.CheckStatus{}, limited
 	}
-	_, err := d.reconcileMergeReadiness(ctx, true)
+	_, err := d.reconcileMergeReadiness(ctx, readByTimer)
 	if !rateLimited(err) {
 		t.Fatalf("err = %v, want the rate-limited answer", err)
 	}
@@ -453,7 +453,7 @@ func TestGateOnApprovedTaskReadsNoCheckStatus(t *testing.T) {
 		return github.PullRequest{Number: 41, State: "open", Mergeable: "MERGEABLE", HeadSHA: "head", BaseSHA: "base"}, nil
 	}
 	d.RequestMerge = func(context.Context, string, int) error { merged = true; return nil }
-	if _, err := d.reconcileMergeReadiness(ctx, false); err != nil {
+	if _, err := d.reconcileMergeReadiness(ctx, readBySweep); err != nil {
 		t.Fatal(err)
 	}
 	if merged {

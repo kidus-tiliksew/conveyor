@@ -170,7 +170,7 @@ func (d *Dispatcher) mergeAtCheckStatusDeadline(ctx context.Context, task core.T
 	if len(read.Checks) > 0 {
 		status = "passed"
 	}
-	mergeErr := d.mergeApprovedTaskLocked(ctx, task, mergeAct{checkStatus: status})
+	mergeErr := d.mergeApprovedTaskLocked(ctx, task, mergeAct{checkStatus: status}, readByAct)
 	if ctx.Err() != nil {
 		return errors.Join(mergeErr, ctx.Err())
 	}
