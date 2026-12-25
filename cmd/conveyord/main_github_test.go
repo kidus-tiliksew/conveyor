@@ -809,25 +809,24 @@ func TestGitHubWebhookDeploymentStatusRetriesAndRedelivery(t *testing.T) {
 
 // webhookBoundaryCalls is a dispatcher and the daemon's two callbacks. Each
 // call must run as the github-webhook system actor in the workspace of its
-// delivery, and calls holds the names by workspace.
+// delivery, and calls holds the names by workspace, each with whether the call
+// still carried the workspace's run.
 type webhookBoundaryCalls struct {
 	mu        sync.Mutex
 	calls     map[string][]string
 	wrong     []string
 	delivered []string
-	runs      map[string]bool
 }
 
 func (c *webhookBoundaryCalls) note(ctx context.Context, name string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	workspace, _ := store.WorkspaceFromContext(ctx)
-	c.calls[workspace] = append(c.calls[workspace], name)
+	_, carried := store.WorkspaceRunFrom(ctx, workspace)
+	c.calls[workspace] = append(c.calls[workspace], fmt.Sprintf("%s run=%t", name, carried))
 	if actor := store.ActorFromContext(ctx); actor != store.SystemActor("github-webhook") {
 		c.wrong = append(c.wrong, fmt.Sprintf("%s by %+v", name, actor))
 	}
-	_, carried := store.WorkspaceRunFrom(ctx, workspace)
-	c.runs[workspace] = carried
 	return nil
 }
 
@@ -881,7 +880,7 @@ func TestWebhookBoundaryBinding(t *testing.T) {
 			backend := store.NewVolatileBackend()
 			t.Cleanup(backend.Close)
 			runs := &webhookBoundaryRuns{Backend: backend}
-			got := &webhookBoundaryCalls{calls: map[string][]string{}, runs: map[string]bool{}}
+			got := &webhookBoundaryCalls{calls: map[string][]string{}}
 			applier := newGitHubWebhookApplier(runs, got,
 				func(ctx context.Context, _, _ string) error { return got.note(ctx, "pushed") },
 				func(ctx context.Context, _ string, _ []string) error { return got.note(ctx, "checked") },
@@ -892,7 +891,7 @@ func TestWebhookBoundaryBinding(t *testing.T) {
 				func(format string, args ...any) { t.Errorf(format, args...) })
 			applier.Start(t.Context())
 			var workspaces []string
-			wantCalls, wantRuns := map[string][]string{}, map[string]bool{}
+			wantCalls := map[string][]string{}
 			for i, delivery := range deliveries {
 				workspace := fmt.Sprintf("bound-%d", i)
 				submission := githubtrigger.WebhookDelivery{Workspace: workspace, ID: delivery.event, Event: delivery.event, Body: []byte(delivery.body)}
@@ -910,14 +909,16 @@ func TestWebhookBoundaryBinding(t *testing.T) {
 				}
 				applier.Submit(submission)
 				workspaces = append(workspaces, workspace)
-				wantCalls[workspace], wantRuns[workspace] = delivery.calls, carried
+				for _, call := range delivery.calls {
+					wantCalls[workspace] = append(wantCalls[workspace], fmt.Sprintf("%s run=%t", call, carried))
+				}
 			}
 			applier.Wait()
 			if !reflect.DeepEqual(got.calls, wantCalls) || len(got.wrong) != 0 {
 				t.Fatalf("calls by workspace=%v, under another actor=%q, want %v and none", got.calls, got.wrong, wantCalls)
 			}
-			if !reflect.DeepEqual(got.runs, wantRuns) || (runs.reads.Load() > 0) != carried {
-				t.Fatalf("carried runs=%v with %d reads, want %v", got.runs, runs.reads.Load(), wantRuns)
+			if reads := runs.reads.Load(); (reads > 0) != carried {
+				t.Fatalf("%d reads of a run, want some only for deliveries that carry one", reads)
 			}
 			if !reflect.DeepEqual(got.delivered, workspaces) {
 				t.Fatalf("reported deliveries of %q, want %q", got.delivered, workspaces)

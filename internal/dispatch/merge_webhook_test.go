@@ -526,7 +526,7 @@ func TestWebhookBoundaryScope(t *testing.T) {
 				after, tasks := webhookBoundaryRecord(t, st, ctx)
 				kinds := mergeEventKinds(t, st, ctx, task.ID)
 				if len(tasks) != 1 || tasks[0].State != tc.state || !slices.Equal(kinds, tc.kinds) || (after == before) != (tc.kinds == nil) {
-					t.Fatalf("tasks=%+v merge events=%v record unchanged=%t, want one %s task and %v", tasks, kinds, after == before, tc.state, tc.kinds)
+					t.Fatalf("tasks=%d merge events=%v record unchanged=%t, want one %s task and %v", len(tasks), kinds, after == before, tc.state, tc.kinds)
 				}
 				if len(forge.calls) != 0 {
 					t.Fatalf("forge calls=%q, want none", forge.calls)
