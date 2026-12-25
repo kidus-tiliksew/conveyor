@@ -237,6 +237,16 @@ func (s *Service) normalizeCheckpoint(ctx context.Context, orderID, reason strin
 				"Check the document ID in "+field+".document_id.",
 				fmt.Errorf("checkpoint.citations[%d].document_id %q does not exist in this workspace", i, citation.DocumentID))
 		}
+		// An empty clause would make the card and the recovery check read the
+		// whole document as the conflict. A clause that names nothing in the
+		// cited version still falls back to the whole document below.
+		if citation.StatementOrSectionID == "" {
+			clause := field + ".statement_or_section_id"
+			return nil, store.ReleaseInputRefusal(orderID, store.RefusalCitationClauseRequired,
+				"Citation "+clause+" is empty.",
+				"Give the statement, criterion or section ID in conflict in "+clause+".",
+				fmt.Errorf("%s is required for a requirement or a System Design", clause))
+		}
 		if !clauseKnown {
 			citation.StatementOrSectionID = ""
 		}

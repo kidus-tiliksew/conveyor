@@ -108,6 +108,7 @@ const (
 	RefusalCitationDocumentRequired     = "citation_document_required"
 	RefusalCitationVersionInvalid       = "citation_version_invalid"
 	RefusalCitationDocumentUnknown      = "citation_document_unknown"
+	RefusalCitationClauseRequired       = "citation_clause_required"
 	RefusalReleaseCauseInvalid          = "release_cause_invalid"
 	RefusalReleaseOutcomeInvalid        = "release_outcome_invalid"
 	refusalOrderNotClaimableStateFormat = "Work order %s is %s, so no agent can claim it."
