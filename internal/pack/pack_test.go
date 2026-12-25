@@ -278,19 +278,28 @@ func TestGovernanceContractDirectsReadsThroughTheLiveClaim(t *testing.T) {
 	for _, stage := range []core.Stage{core.StageImplement, core.StageReview} {
 		contract := RenderGovernanceContract(stage, references, GovernanceDeliveryMCP)
 		for _, required := range []string{"`search_documents`", "`get_document`", "`outline: true`", "`section_id`", "`next_byte_offset`", "`version`", "`work_order_id`", "`session_id`", "- DEC-1: Statement one spans lines.",
-			"Use list_decisions to find decisions.", "Use get_decision with an ID for the full record.", "Pass include_history: true for a superseded decision.", "A Companion connection cannot call either tool."} {
+			"Use list_decisions to find decisions.", "Use get_decision with an ID for the full record.", "Pass include_history: true for a superseded decision.", "A Companion connection cannot call either tool.",
+			"Pass the listed `version` and this order's `work_order_id` and `session_id` on every such call. Conveyor uses your live claim to record your consultation when you read design text. A person with workspace read access can still read if either or both claim fields are missing. Conveyor does not record that consultation. A Companion connection cannot call `search_documents` or `get_document`."} {
 			if !strings.Contains(contract, required) {
 				t.Fatalf("%s contract missing %q: %s", stage, required, contract)
 			}
 		}
+		// The access rules name a person and a Companion connection. A third
+		// kind of credential in the text would describe a limit nobody meets.
+		if strings.Contains(strings.ToLower(contract), "agent credential") {
+			t.Fatalf("%s contract carries %q: %s", stage, "agent credential", contract)
+		}
 	}
-	// req-design-delivery AC-6.1: a review reads each governing document whole.
+	// A verdict covers the whole design, so a review reads every page of it.
 	review := RenderGovernanceContract(core.StageReview, references, GovernanceDeliveryMCP)
 	if !strings.Contains(review, "read every section, including every page of a large one, of each design listed as attached to the task or covering the diff") {
 		t.Fatalf("review contract does not require full reads: %s", review)
 	}
 	// An in-process call has no tools, so it is not told to use them.
 	inProcess := RenderGovernanceContract(core.StageReview, references, GovernanceDeliveryInProcess)
+	if !strings.Contains(inProcess, "no document read tools") || !strings.Contains(inProcess, "design-a v3") || !strings.Contains(inProcess, "- DEC-1: Statement one spans lines.") {
+		t.Fatalf("in-process contract lost its lists or its limit: %s", inProcess)
+	}
 	if !strings.Contains(inProcess, "Confirmed decisions left out of this list: 0. This call cannot read other decisions.") {
 		t.Fatalf("in-process contract does not state its count and limit: %s", inProcess)
 	}
@@ -298,9 +307,6 @@ func TestGovernanceContractDirectsReadsThroughTheLiveClaim(t *testing.T) {
 		if strings.Contains(inProcess, forbidden) {
 			t.Fatalf("in-process contract carries %q: %s", forbidden, inProcess)
 		}
-	}
-	if !strings.Contains(inProcess, "no document read tools") || !strings.Contains(inProcess, "design-a v3") {
-		t.Fatalf("in-process contract lost its list or its limit: %s", inProcess)
 	}
 }
 
