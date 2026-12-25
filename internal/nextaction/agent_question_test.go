@@ -215,12 +215,11 @@ func checkpointInput(now time.Time, class string, citations []core.WorkOrderAuth
 	}
 }
 
-// The 261020-f4e5e6 shape after the operator confirmed every cited proposal:
-// the checkpoint cited both the confirmed versions in conflict and the
-// proposed versions, and one cited design's task pin lags. The question asks
-// for recovery only, the answer choice suggests the direction naming the
-// confirmed versions, and its effect names the re-pin recovery performs
-// (req-260820-394cac AC-2.4, AC-2.5; feature-operator-next-action NA-4).
+// The checkpoint cites each document at two versions, a newer version of each
+// document than the highest cited one is confirmed, and the task pin of one
+// cited design lags. The question then asks for recovery only, the answer
+// choice suggests the direction naming the confirmed versions, and its effect
+// names the re-pin that recovery performs.
 func TestAgentQuestionConfirmedCitedRevisionsAsksForRecovery(t *testing.T) {
 	now := time.Date(2026, 10, 22, 14, 22, 0, 0, time.UTC)
 	citations := []core.WorkOrderAuthorityConflictCitation{
@@ -234,9 +233,9 @@ func TestAgentQuestionConfirmedCitedRevisionsAsksForRecovery(t *testing.T) {
 	in := checkpointInput(now, core.WorkOrderCheckpointClassAuthorityConflict, citations, []ProposalRef{{Tier: "system_design", ID: "component-unrelated", Version: 2}})
 	in.Capabilities = allCaps()
 	in.CitedDocuments = map[string]CitedDocument{
-		"req-installation-and-agent-guidance": {CurrentVersion: 8},
-		"component-installer":                 {CurrentVersion: 10, PinnedVersion: 10},
-		"component-agent-skill":               {CurrentVersion: 9, PinnedVersion: 5},
+		"req-installation-and-agent-guidance": {CurrentVersion: 9},
+		"component-installer":                 {CurrentVersion: 11, PinnedVersion: 11},
+		"component-agent-skill":               {CurrentVersion: 10, PinnedVersion: 5},
 	}
 	got := Project(in)
 	if got.Kind != KindAgentQuestion || got.Actor != ActorOperator || !got.Judgment || got.Label != "Cited revisions are confirmed" ||
@@ -247,10 +246,10 @@ func TestAgentQuestionConfirmedCitedRevisionsAsksForRecovery(t *testing.T) {
 	if strings.Contains(got.Question, "author") || len(got.Details.PendingProposals) != 0 || !reflect.DeepEqual(got.Details.Citations, documentCitationRefs(citations)) {
 		t.Fatalf("question %q proposals %+v citations %+v", got.Question, got.Details.PendingProposals, got.Details.Citations)
 	}
-	direction := "Continue under the newly confirmed authority: req-installation-and-agent-guidance v8, component-installer v10, component-agent-skill v9."
+	direction := "Continue under the newly confirmed authority: req-installation-and-agent-guidance v9, component-installer v11, component-agent-skill v10."
 	want := []Choice{{
 		ID: "answer", Label: "Recover with direction…",
-		Effect: "Recovers the order. Suggested direction: " + direction + " Recovery also re-pins component-agent-skill from v5 to v9.",
+		Effect: "Recovers the order. Suggested direction: " + direction + " Recovery also re-pins component-agent-skill from v5 to v10.",
 		Method: "POST", Path: "/v1/work-orders/question/recover", Capability: string(core.CapabilityRecoverWork), Allowed: true, Direction: direction,
 	}}
 	if !reflect.DeepEqual(got.Choices, want) {
@@ -268,34 +267,54 @@ func TestAgentQuestionConfirmedCitedRevisionsAsksForRecovery(t *testing.T) {
 }
 
 // A partial confirmation, a missing cited document, or a cited document whose
-// confirmed version is not newer than its lowest citation keeps the
-// authorship question; a lagging pin still names its re-pin
-// (req-260820-394cac AC-2.7; feature-operator-next-action NA-4).
+// confirmed version is not newer than its highest citation keeps the
+// authorship question, because the agent already knew that version when it
+// stopped. A lagging pin still names its re-pin. Once the confirmed version
+// passes every cited version, the answer suggests the direction.
 func TestAgentQuestionPartialConfirmationKeepsAuthorshipQuestion(t *testing.T) {
 	now := time.Date(2026, 10, 22, 14, 22, 0, 0, time.UTC)
-	citations := []core.WorkOrderAuthorityConflictCitation{
+	twoDocuments := []core.WorkOrderAuthorityConflictCitation{
 		{DocumentID: "req-checkpoints", CitedVersion: 2},
 		{DocumentID: "component-http-api", CitedVersion: 43},
 	}
-	for name, documents := range map[string]map[string]CitedDocument{
-		"one unconfirmed": {"req-checkpoints": {CurrentVersion: 3}, "component-http-api": {CurrentVersion: 43, PinnedVersion: 41}},
-		"one missing":     {"req-checkpoints": {CurrentVersion: 3}},
-		"none read":       nil,
+	twoVersions := []core.WorkOrderAuthorityConflictCitation{
+		{DocumentID: "req-checkpoints", CitedVersion: 2},
+		{DocumentID: "req-checkpoints", CitedVersion: 4},
+	}
+	highestFirst := []core.WorkOrderAuthorityConflictCitation{twoVersions[1], twoVersions[0]}
+	const ready = "Continue under the newly confirmed authority: req-checkpoints v5."
+	for name, tc := range map[string]struct {
+		citations []core.WorkOrderAuthorityConflictCitation
+		documents map[string]CitedDocument
+		repin     string
+		direction string
+	}{
+		"one unconfirmed": {citations: twoDocuments, documents: map[string]CitedDocument{"req-checkpoints": {CurrentVersion: 3}, "component-http-api": {CurrentVersion: 43, PinnedVersion: 41}},
+			repin: " Recovery also re-pins component-http-api from v41 to v43."},
+		"one missing":                   {citations: twoDocuments, documents: map[string]CitedDocument{"req-checkpoints": {CurrentVersion: 3}}},
+		"none read":                     {citations: twoDocuments},
+		"v2 and v4 cited, v3 confirmed": {citations: twoVersions, documents: map[string]CitedDocument{"req-checkpoints": {CurrentVersion: 3}}},
+		"v2 and v4 cited, v4 confirmed": {citations: twoVersions, documents: map[string]CitedDocument{"req-checkpoints": {CurrentVersion: 4}}},
+		"v2 and v4 cited, v5 confirmed": {citations: twoVersions, documents: map[string]CitedDocument{"req-checkpoints": {CurrentVersion: 5}}, direction: ready},
+		"v4 cited first, v3 confirmed":  {citations: highestFirst, documents: map[string]CitedDocument{"req-checkpoints": {CurrentVersion: 3}}},
 	} {
-		in := checkpointInput(now, core.WorkOrderCheckpointClassAuthorityConflict, citations, nil)
+		in := checkpointInput(now, core.WorkOrderCheckpointClassAuthorityConflict, tc.citations, nil)
 		in.Capabilities = allCaps()
-		in.CitedDocuments = documents
+		in.CitedDocuments = tc.documents
 		got := Project(in)
-		if got.Label != "Cited documents need a revision" || len(got.Choices) != 1 || got.Choices[0].ID != "answer" ||
-			got.Choices[0].Label != "Answer…" || got.Choices[0].Direction != "" {
-			t.Fatalf("%s: %q choices %+v", name, got.Label, got.Choices)
+		if len(got.Choices) != 1 || got.Choices[0].ID != "answer" {
+			t.Fatalf("%s: choices %+v, want one answer", name, got.Choices)
 		}
-		wantEffect := "Recovers the order with direction."
-		if name == "one unconfirmed" {
-			wantEffect += " Recovery also re-pins component-http-api from v41 to v43."
+		answer := got.Choices[0]
+		if answer.Direction != tc.direction {
+			t.Fatalf("%s: direction %q, want %q", name, answer.Direction, tc.direction)
 		}
-		if got.Choices[0].Effect != wantEffect {
-			t.Fatalf("%s: effect %q, want %q", name, got.Choices[0].Effect, wantEffect)
+		wantQuestion, wantLabel, wantEffect := "Cited documents need a revision", "Answer…", "Recovers the order with direction."
+		if tc.direction != "" {
+			wantQuestion, wantLabel, wantEffect = "Cited revisions are confirmed", "Recover with direction…", "Recovers the order. Suggested direction: "+tc.direction
+		}
+		if got.Label != wantQuestion || answer.Label != wantLabel || answer.Effect != wantEffect+tc.repin {
+			t.Fatalf("%s: %q answer %+v, want %q / %q / %q", name, got.Label, answer, wantQuestion, wantLabel, wantEffect+tc.repin)
 		}
 	}
 }
@@ -348,14 +367,17 @@ func TestConfirmedAuthorityDirectionNamesEachDocumentOnce(t *testing.T) {
 	if got := ResolveCitedAuthority(mixed, documents(3, 4)); !got.Answered || got.Direction != "Continue under the newly confirmed authority: b v4, DEC-1 by DEC-2, a v3." {
 		t.Fatalf("mixed answer = %+v", got)
 	}
-	if !CitedRevisionsConfirmed(citations, documents(3, 2)) {
-		t.Fatal("every document is newer than its lowest citation, want confirmed")
-	}
-	if CitedRevisionsConfirmed(citations, documents(3, 1)) {
-		t.Fatal("b v1 is not newer than its lowest citation v1, want unconfirmed")
-	}
-	if CitedRevisionsConfirmed(mixed, documents(3, 2)) {
-		t.Fatal("a stop that also cites a decision needs every document citation answered, want unconfirmed")
+	// A decision beside the documents changes nothing about the versions: each
+	// document must pass every version that its citations name.
+	for name, cited := range map[string][]core.WorkOrderAuthorityConflictCitation{"documents only": citations, "with a replaced decision": mixed} {
+		for _, b := range []int{1, 2} {
+			if CitedRevisionsConfirmed(cited, documents(3, b)) {
+				t.Fatalf("%s: b v%d is not newer than its citation at v3, want unconfirmed", name, b)
+			}
+		}
+		if !CitedRevisionsConfirmed(cited, documents(3, 4)) {
+			t.Fatalf("%s: every document is newer than each of its citations, want confirmed", name)
+		}
 	}
 	if CitedRevisionsConfirmed(nil, documents(3, 0)) {
 		t.Fatal("a checkpoint without citations is never confirmed")

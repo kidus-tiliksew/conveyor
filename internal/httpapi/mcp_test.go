@@ -2857,9 +2857,9 @@ func TestMCPExactReviewSeatsArguments(t *testing.T) {
 }
 
 // The release schema states the decision request's rune limit, its fixed
-// reason condition, and the first-sentence and person-text guidance, and asks
-// for confirmed citation versions (component-mcp-protocol; req-260820-394cac
-// REQ-1, AC-2.6; req-readable-agent-text AC-1.2, AC-2.1 to AC-2.3).
+// reason condition, and the first-sentence and person-text guidance. It asks
+// for confirmed citation versions and for the clause of a cited document, so
+// that an agent sends a complete citation in its first call.
 func TestMCPReleaseSchemaStatesCheckpointContract(t *testing.T) {
 	properties := func(tool map[string]any) map[string]any {
 		return tool["inputSchema"].(map[string]any)["properties"].(map[string]any)
@@ -2891,6 +2891,14 @@ func TestMCPReleaseSchemaStatesCheckpointContract(t *testing.T) {
 			// A decision citation has no version, so only the ID is required.
 			if required := checkpoint["citations"].(map[string]any)["items"].(map[string]any)["required"]; !reflect.DeepEqual(required, []string{"document_id"}) || !strings.Contains(version["description"].(string), "Omit it for a decision (DEC-n)") {
 				t.Fatalf("citation requires %v with cited_version %q, want only document_id", required, version["description"])
+			}
+			const releaseClauseRule = "A citation of a requirement or a System Design requires statement_or_section_id. A citation of a decision (DEC-n) can omit it."
+			if text := tool["description"].(string); !strings.Contains(text, releaseClauseRule) {
+				t.Fatalf("release description = %q, want %q", text, releaseClauseRule)
+			}
+			clause, ok := citation["statement_or_section_id"].(map[string]any)
+			if !ok || clause["type"] != "string" || clause["description"] != "The statement, criterion or section ID in conflict. Required for a requirement or a System Design. You can omit it for a decision (DEC-n)." {
+				t.Fatalf("statement_or_section_id schema = %+v", citation["statement_or_section_id"])
 			}
 			if data, err := json.Marshal(tool); err != nil || !json.Valid(data) {
 				t.Fatalf("release schema does not marshal: %v", err)

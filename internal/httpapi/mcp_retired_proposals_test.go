@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -324,10 +325,21 @@ func TestMCPAuthorityConflictReleaseNeedsNoProposal(t *testing.T) {
 		name       string
 		checkpoint map[string]any
 		want       string
+		// remedy is the instruction that the refusal gives, and corrected is
+		// the checkpoint that follows it on the same claim.
+		remedy    string
+		corrected map[string]any
 	}{
-		{"missing document", checkpoint("design-missing", 1, "Clause"), "citation_document_unknown: "},
-		{"nonpositive cited version", checkpoint(governanceDesignID, 0, "Clause"), "citation_version_invalid: "},
-		{"no decision request", map[string]any{"class": core.WorkOrderCheckpointClassAuthorityConflict, "citations": []any{map[string]any{"document_id": governanceDesignID, "cited_version": 1}}}, "decision"},
+		{name: "missing document", checkpoint: checkpoint("design-missing", 1, "Clause"), want: "citation_document_unknown: "},
+		{name: "nonpositive cited version", checkpoint: checkpoint(governanceDesignID, 0, "Clause"), want: "citation_version_invalid: "},
+		{name: "no decision request", checkpoint: map[string]any{"class": core.WorkOrderCheckpointClassAuthorityConflict, "citations": []any{map[string]any{"document_id": governanceDesignID, "cited_version": 1}}}, want: "decision"},
+		{
+			name:       "design citation without a clause",
+			checkpoint: map[string]any{"decision_request": request, "class": core.WorkOrderCheckpointClassAuthorityConflict, "citations": []any{map[string]any{"document_id": governanceDesignID, "cited_version": 1}}},
+			want:       "citation_clause_required: ",
+			remedy:     "Give the statement, criterion or section ID in conflict in checkpoint.citations[0].statement_or_section_id.",
+			corrected:  checkpoint(governanceDesignID, 1, "Governance"),
+		},
 	} {
 		t.Run("refuses "+refusal.name, func(t *testing.T) {
 			t.Parallel()
@@ -341,8 +353,109 @@ func TestMCPAuthorityConflictReleaseNeedsNoProposal(t *testing.T) {
 				t.Fatalf("isError=%v text=%q, want %q", isErr, text, refusal.want)
 			}
 			f.requireUnchanged(refusal.name, before)
+			if refusal.corrected == nil {
+				return
+			}
+			if !strings.HasPrefix(text, refusal.want) || !strings.Contains(text, refusal.remedy) {
+				t.Fatalf("text=%q, want prefix %q and remedy %q", text, refusal.want, refusal.remedy)
+			}
+			// The refusal kept the claim, so the corrected call releases it.
+			if text, isErr := f.call(agentToken, "release_work_order", map[string]any{
+				"workspace_id": governanceWorkspace, "work_order_id": orderID, "session_id": "checkpoint-session",
+				"reason": reason, "checkpoint": refusal.corrected,
+			}); isErr {
+				t.Fatalf("corrected release refused: %s", text)
+			}
+			after := f.snapshot(orderID)
+			want := []core.WorkOrderAuthorityConflictCitation{{DocumentID: governanceDesignID, CitedVersion: 1, StatementOrSectionID: "Governance"}}
+			if after.order.State == core.WorkOrderClaimed || after.order.Checkpoint == nil || !reflect.DeepEqual(after.order.Checkpoint.Citations, want) {
+				t.Fatalf("corrected release stored %+v, want citations %+v", after.order, want)
+			}
+			events, err := f.store.ListEvents(f.ctx, after.order.TaskID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.ContainsFunc(events, func(event core.Event) bool {
+				return event.Kind == "work_order.released" && strings.Contains(string(event.Payload), `"statement_or_section_id":"Governance"`)
+			}) {
+				t.Fatalf("no release event records the clause: %+v", events)
+			}
 		})
 	}
+
+	// An order released before a clause was required keeps its empty clause.
+	// The store accepts it, the card shows it, and a person can answer it.
+	t.Run("legacyEmptyClauseCardRecovery", func(t *testing.T) {
+		t.Parallel()
+		f, token, orderID := setup(t)
+		claimed, err := f.store.GetWorkOrder(f.ctx, orderID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		citation := core.WorkOrderAuthorityConflictCitation{DocumentID: governanceDesignID, CitedVersion: 1}
+		if _, err = storetest.ReleaseWorkerClaim(f.ctx, f.store, orderID, claimed.ClaimantID, core.WorkOrderRelease{
+			SessionID: claimed.SessionID, Reason: reason, Cause: core.WorkOrderReleaseCauseOperatorAction, Outcome: core.WorkOrderOutcomeReleased,
+			Checkpoint: &core.WorkOrderCheckpoint{DecisionRequest: request, Class: core.WorkOrderCheckpointClassAuthorityConflict, Citations: []core.WorkOrderAuthorityConflictCitation{citation}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		before, err := f.store.GetWorkOrder(f.ctx, orderID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if before.Checkpoint == nil || !reflect.DeepEqual(before.Checkpoint.Citations, []core.WorkOrderAuthorityConflictCitation{citation}) {
+			t.Fatalf("seeded checkpoint=%+v, want an empty clause", before.Checkpoint)
+		}
+
+		httpRequest := httptest.NewRequest(http.MethodGet, "/v1/tasks/"+before.TaskID+"/activity", nil)
+		httpRequest.Header.Set("Authorization", "Bearer "+token)
+		httpRequest.Header.Set("X-Workspace-ID", governanceWorkspace)
+		response := httptest.NewRecorder()
+		f.handler.ServeHTTP(response, httpRequest)
+		if response.Code != http.StatusOK {
+			t.Fatalf("activity status=%d body=%s", response.Code, response.Body.String())
+		}
+		var activity struct {
+			WorkOrders []struct {
+				ID         string                  `json:"id"`
+				Checkpoint *checkpointActivityView `json:"checkpoint"`
+			} `json:"work_orders"`
+		}
+		if err = json.Unmarshal(response.Body.Bytes(), &activity); err != nil {
+			t.Fatal(err)
+		}
+		if len(activity.WorkOrders) != 1 || activity.WorkOrders[0].ID != orderID || activity.WorkOrders[0].Checkpoint == nil || len(activity.WorkOrders[0].Checkpoint.Citations) != 1 {
+			t.Fatalf("activity orders=%+v, want the stop with its citation", activity.WorkOrders)
+		}
+		if got := activity.WorkOrders[0].Checkpoint.Citations[0]; got.DocumentID != governanceDesignID || got.DocumentKind != "system_design" || got.DocumentTitle != "Governance" || got.CitedVersion != 1 || got.StatementOrSectionID != "" {
+			t.Fatalf("card citation=%+v", got)
+		}
+		if after, getErr := f.store.GetWorkOrder(f.ctx, orderID); getErr != nil || !reflect.DeepEqual(after, before) {
+			t.Fatalf("the card read changed the order: before=%+v after=%+v err=%v", before, after, getErr)
+		}
+
+		const direction = "Continue under the approved plan."
+		if _, err = storetest.RecoverWorkOrderWithDirection(f.ctx, f.store, orderID, "recover-legacy-clause", direction, time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		recovered, err := f.store.GetWorkOrder(f.ctx, orderID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if recovered.State != core.WorkOrderQueued || recovered.LastAttemptOutcome != "" || recovered.OperatorDirection != direction || recovered.Checkpoint == nil || !reflect.DeepEqual(recovered.Checkpoint.Citations, before.Checkpoint.Citations) {
+			t.Fatalf("recovered order=%+v checkpoint=%+v, want queued work with the direction and the citation", recovered, recovered.Checkpoint)
+		}
+		status, isErr := f.call(token, "get_task_status", map[string]any{"workspace_id": governanceWorkspace, "task_id": before.TaskID})
+		var action struct {
+			Kind string `json:"kind"`
+		}
+		if isErr {
+			t.Fatalf("task status: %s", status)
+		}
+		if err = json.Unmarshal([]byte(status), &action); err != nil || action.Kind != "queued" {
+			t.Fatalf("next action=%s err=%v, want queued work", status, err)
+		}
+	})
 }
 
 // AC-1.3 and AC-1.4: retiring the tools leaves the document surfaces alone. A
