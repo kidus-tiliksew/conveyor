@@ -45,6 +45,12 @@ import { DriftResolutionForm } from '../components/documents/drift-resolution-fo
 import { pendingSizeWarnings, SizeNote } from '../components/documents/size-note'
 import { SuccessorLinks } from '../components/documents/successor-links'
 import { VersionDiff } from '../components/documents/version-diff'
+import {
+  confirmTriggerKey,
+  useVersionConfirm,
+  type VersionConfirm,
+  VersionConfirmNotice,
+} from '../components/documents/version-confirm-dialog'
 import { VersionDismissDialog } from '../components/documents/version-dismiss-dialog'
 import { VersionReviseDialog } from '../components/documents/version-revise-dialog'
 import { LineageExplorer } from '../components/lineage/lineage-explorer'
@@ -58,7 +64,6 @@ import { PageHeader } from '../components/ui/page-header'
 import {
   acknowledgeRequirementStaleness,
   archiveRequirement,
-  confirmRequirementVersion,
   createRequirementStalenessFollowUp,
   deleteReferenceDocument,
   dismissRequirementVersion,
@@ -730,20 +735,70 @@ function RequirementCanvas({
 }) {
   const { workspace } = useWorkspaceSelection()
   const reviewSearch = useSearch({ from: '/w/$workspaceId/requirements' })
+  const client = useQueryClient()
+  const canConfirm = useWorkspaceCapability('confirm_documents')
   const { data: item, error, isLoading } = detail
-
-  if (isLoading) return <EmptyMessage>Loading requirement…</EmptyMessage>
-  if (error)
-    return <EmptyMessage tone="failure">{errorMessage(error, 'Could not load this requirement.')}</EmptyMessage>
-  if (!item) return <EmptyMessage tone="failure">Could not load this requirement.</EmptyMessage>
+  const requirementId = item?.requirement.id ?? reviewSearch.requirement ?? ''
+  const place = `requirement:${workspace}:${requirementId}`
+  const view = `${workspace}:${requirementId}:${reviewSearch.tab}:${reviewSearch.base}:${reviewSearch.target}`
+  // The confirmed version of the view that offers to attach the requirement.
+  const [attachmentOffer, setAttachmentOffer] = useState<string | null>(null)
+  // A failed read of the document replaces the canvas below, so the confirm
+  // and its refusal live here.
+  const confirm = useVersionConfirm({
+    place,
+    allowed: canConfirm,
+    view,
+    shown:
+      item && !error && !item.requirement.archived
+        ? { expected: item.current_version?.version ?? 0, pending: item.pending_versions }
+        : null,
+    document: detail,
+    onConfirmed: (target) => {
+      if (target.workspace === workspace && target.id === requirementId) setAttachmentOffer(view)
+    },
+    refresh: (target) =>
+      Promise.all([
+        client.invalidateQueries({ queryKey: ['pending-proposals', target.workspace] }),
+        client.invalidateQueries({ queryKey: ['activity', target.workspace] }),
+        client.invalidateQueries({ queryKey: ['task', target.workspace] }),
+        client.invalidateQueries({ queryKey: ['requirements', target.workspace] }),
+        client.invalidateQueries({ queryKey: ['requirement', target.workspace, target.id] }),
+        client.invalidateQueries({ queryKey: ['document-events', target.workspace, 'requirement', target.id] }),
+        client.invalidateQueries({ queryKey: ['requirement-versions', target.workspace, target.id] }),
+      ]),
+  })
 
   return (
-    <RequirementDetailCanvas
-      key={`${workspace}:${item.requirement.id}:${reviewSearch.tab}:${reviewSearch.base}:${reviewSearch.target}`}
-      item={item}
-      requirements={requirements}
-      search={reviewSearch}
-    />
+    <>
+      {confirm.dialog}
+      {isLoading ? (
+        <EmptyMessage>Loading requirement…</EmptyMessage>
+      ) : error && confirm.notice ? (
+        <section className="rounded-lg border border-border bg-card px-4 py-3.5">
+          <h2 data-confirm-heading={place} tabIndex={-1} className="mb-1 text-sm font-medium outline-none">
+            {item ? `${item.requirement.title} · ` : ''}
+            {confirm.notice.title}
+          </h2>
+          {confirm.notice.body}
+        </section>
+      ) : error || !item ? (
+        <EmptyMessage tone="failure">
+          {error ? errorMessage(error, 'Could not load this requirement.') : 'Could not load this requirement.'}
+        </EmptyMessage>
+      ) : (
+        <RequirementDetailCanvas
+          key={view}
+          item={item}
+          requirements={requirements}
+          search={reviewSearch}
+          confirm={confirm}
+          headingKey={place}
+          offersAttachment={attachmentOffer === view}
+          onAttachmentClose={() => setAttachmentOffer(null)}
+        />
+      )}
+    </>
   )
 }
 
@@ -751,10 +806,18 @@ function RequirementDetailCanvas({
   item,
   requirements,
   search,
+  confirm,
+  headingKey,
+  offersAttachment,
+  onAttachmentClose,
 }: {
   item: RequirementView
   requirements: RequirementSummary[]
   search: ReviewSearch & { requirement?: string; session?: string }
+  confirm: VersionConfirm
+  headingKey: string
+  offersAttachment: boolean
+  onAttachmentClose: () => void
 }) {
   const history = useDocumentEvents('requirement', item.requirement.id, search.tab === 'history')
   const { workspace } = useWorkspaceSelection()
@@ -835,27 +898,10 @@ function RequirementDetailCanvas({
     const id = window.location.hash.slice(1).toLowerCase()
     requestAnimationFrame(() => documentGlobalByID(id)?.scrollIntoView())
   }, [displayed, versionsLoading, search.tab])
-  const currentVersion = item.current_version?.version ?? 0
-  const [attachmentOffer, setAttachmentOffer] = useState<number | null>(null)
   const [dismissTarget, setDismissTarget] = useState<RequirementVersion | null>(null)
   const canPropose = useWorkspaceCapability('propose_documents')
   const [reviseTarget, setReviseTarget] = useState<RequirementVersion | null>(null)
   const [archiveDialogOpen, setArchiveDialogOpen] = useState(false)
-  const confirm = useMutation({
-    mutationFn: (version: number) => confirmRequirementVersion(workspace, item.requirement.id, version, currentVersion),
-    onSuccess: ({ version }) => setAttachmentOffer(version.version),
-    onSettled: async () => {
-      await Promise.all([
-        client.invalidateQueries({ queryKey: ['pending-proposals', workspace] }),
-        client.invalidateQueries({ queryKey: ['activity', workspace] }),
-        client.invalidateQueries({ queryKey: ['task', workspace] }),
-        client.invalidateQueries({ queryKey: ['requirements', workspace] }),
-        client.invalidateQueries({ queryKey: ['requirement', workspace, item.requirement.id] }),
-        client.invalidateQueries({ queryKey: ['document-events', workspace, 'requirement', item.requirement.id] }),
-        client.invalidateQueries({ queryKey: ['requirement-versions', workspace, item.requirement.id] }),
-      ])
-    },
-  })
   const dismiss = useMutation({
     mutationFn: ({ version, note }: { version: number; note: string }) =>
       dismissRequirementVersion(workspace, item.requirement.id, version, note),
@@ -916,6 +962,10 @@ function RequirementDetailCanvas({
   const routineDeliveries = deliveries.filter((delivery) => !delivery.needs_attention)
   // Every entry below already exists as machinery state; this surface only
   // decides where it is voiced, and it is the only place it is voiced (AC-1.2).
+  // A refusal shows in the row of its version. The reload can remove that row,
+  // and the refusal then shows above the list.
+  const noticeInRow =
+    !item.requirement.archived && item.pending_versions.some((version) => version.version === confirm.notice?.version)
   const attention: AttentionItem[] = [
     ...suspectDeliveries.map((delivery) => ({
       id: `staleness-${delivery.task_id}-${delivery.at}`,
@@ -1083,6 +1133,7 @@ function RequirementDetailCanvas({
           {version.derived_from && (
             <RequirementDerivationNotice derivation={version.derived_from} documents={referenceDocuments} />
           )}
+          {noticeInRow && confirm.notice?.version === version.version && confirm.notice.body}
         </>
       ),
       action: (
@@ -1105,19 +1156,27 @@ function RequirementDetailCanvas({
               (search.target === undefined || displayed?.version === version.version))) ? (
             <>
               <Button
-                disabled={confirm.isPending || dismiss.isPending || !item.confirmation_eligible}
+                data-confirm-trigger={confirmTriggerKey('requirement', item.requirement.id, version.version)}
+                disabled={confirm.busy || dismiss.isPending || !item.confirmation_eligible}
                 title={!item.confirmation_eligible ? 'Revise this migrated seed before confirming it.' : undefined}
-                onClick={() => confirm.mutate(version.version)}
+                onClick={() =>
+                  confirm.start({
+                    workspace,
+                    kind: 'requirement',
+                    id: item.requirement.id,
+                    title: item.requirement.title,
+                    version: version.version,
+                    versions: { expected: item.current_version?.version ?? 0, pending: item.pending_versions },
+                  })
+                }
               >
                 <Check />
-                {confirm.isPending && confirm.variables === version.version
-                  ? 'Confirming…'
-                  : `Confirm version ${version.version}`}
+                {confirm.sending?.version === version.version ? 'Confirming…' : `Confirm version ${version.version}`}
               </Button>
               {canPropose && (
                 <Button
                   variant="secondary"
-                  disabled={confirm.isPending || dismiss.isPending}
+                  disabled={confirm.busy || dismiss.isPending}
                   onClick={() => setReviseTarget(version)}
                 >
                   Revise
@@ -1125,7 +1184,7 @@ function RequirementDetailCanvas({
               )}
               <Button
                 variant="destructive"
-                disabled={confirm.isPending || dismiss.isPending}
+                disabled={confirm.busy || dismiss.isPending}
                 onClick={() => setDismissTarget(version)}
               >
                 <X /> Dismiss
@@ -1134,10 +1193,6 @@ function RequirementDetailCanvas({
           ) : null}
         </>
       ),
-      error:
-        confirm.error && confirm.variables === version.version
-          ? errorMessage(confirm.error, 'Could not confirm this version.')
-          : undefined,
     })),
   ]
 
@@ -1179,11 +1234,11 @@ function RequirementDetailCanvas({
           onConfirm={(supersededBy) => archive.mutate(supersededBy)}
         />
       )}
-      {!item.requirement.archived && canOperate && attachmentOffer != null && (
+      {!item.requirement.archived && canOperate && offersAttachment && (
         <CheckpointContextOffer
           requirementId={item.requirement.id}
           requirementTitle={item.requirement.title}
-          onClose={() => setAttachmentOffer(null)}
+          onClose={onAttachmentClose}
         />
       )}
       <header className="mb-8 flex flex-wrap items-start gap-4 border-b border-border pb-6">
@@ -1191,7 +1246,13 @@ function RequirementDetailCanvas({
           <span className="inline-flex items-center rounded-md border border-border bg-surface px-2 py-0.5 text-xs text-muted">
             {item.requirement.slug}
           </span>
-          <h2 className="mt-2.5 text-2xl font-semibold tracking-tight">{item.requirement.title}</h2>
+          <h2
+            data-confirm-heading={headingKey}
+            tabIndex={-1}
+            className="mt-2.5 text-2xl font-semibold tracking-tight outline-none"
+          >
+            {item.requirement.title}
+          </h2>
           {!item.current_version && <p className="mt-2 text-sm text-muted">No confirmed version</p>}
           {displayed && (
             <div className="mt-3 flex flex-wrap items-center gap-1.5">
@@ -1257,6 +1318,7 @@ function RequirementDetailCanvas({
         canActOnPending={canConfirm && !item.requirement.archived}
         attention={
           <>
+            {confirm.notice && !noticeInRow && <VersionConfirmNotice notice={confirm.notice} />}
             {item.requirement.archived ? (
               <section
                 aria-label="Needs your attention"

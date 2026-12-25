@@ -1,4 +1,4 @@
-import { expect, type Locator, type Page, type Route, type TestInfo, test } from '@playwright/test'
+import { type BrowserContext, expect, type Locator, type Page, type Route, type TestInfo, test } from '@playwright/test'
 import { fulfillBoardLanes, isBoardLanePath } from './helpers/board-lanes'
 import { compareDocuments, reviewText } from '../src/components/documents/document-review-model'
 import { callerIdentity } from './helpers/caller-identity'
@@ -178,7 +178,10 @@ const proposedDecisions = [
 
 test('System Design renders a category tree, one attention surface, and authenticated confirmation', async ({
   page,
+  context,
 }) => {
+  // The confirm rows at the end open their own pages.
+  test.setTimeout(120_000)
   await initialize(page)
   let confirmed = false
   let dismissAttempts = 0
@@ -322,7 +325,287 @@ test('System Design renders a category tree, one attention surface, and authenti
   expect(revisionInput).toEqual({})
   // DEC-121: the page reads its own documents and never the decision list.
   await expect.poll(() => [...new Set(protectedReads)].sort()).toEqual(['/v1/system-designs'])
+
+  for (const row of confirmRows) await test.step(row.name, () => runConfirmRow(context, row))
 })
+
+// What a System Design page does when a person confirms a version, one row per
+// case over fresh mocked state. `served` holds the versions at the start, and
+// a confirm that the mock accepts changes them as the server does.
+interface ServedVersions {
+  current: number
+  pending: number[]
+  archived?: boolean
+}
+
+interface ConfirmRow {
+  name: string
+  served: ServedVersions
+  run: (at: ConfirmStage) => Promise<void>
+}
+
+const changedConflict = {
+  error: 'system_design_version_conflict',
+  shown: 'This design changed while you were reviewing it. The latest versions are loading; review them and try again.',
+}
+const archivedConflict = {
+  error: 'system_design_archived',
+  shown: 'This System Design document is archived. Restore it before confirming a version.',
+}
+
+function confirmView({ current, pending: waiting, archived = false }: ServedVersions) {
+  const version = (number: number) => ({ ...pending, version: number, confirmed: number === current })
+  return {
+    ...design,
+    document: { ...design.document, current_version: current, archived },
+    current_version: version(current),
+    pending_versions: waiting.map(version),
+    versions: [current, ...waiting].map(version),
+    drift: [],
+  }
+}
+
+class ConfirmStage {
+  readonly dialog: Locator
+  readonly attention: Locator
+  readonly posts: { address: string; ifMatch?: string; proof: boolean; body: unknown }[] = []
+  // Each read of the document and each confirm, in the order of the answers.
+  readonly log: string[] = []
+  refusal?: { error: string; shown: string }
+  holdConfirm?: Promise<void>
+  failReads = false
+  constructor(
+    readonly page: Page,
+    public served: ServedVersions,
+  ) {
+    this.dialog = page.getByRole('dialog')
+    this.attention = page.getByRole('region', { name: 'Needs your attention' })
+  }
+
+  async route() {
+    // Every dialog that enters the page, also one that leaves at once.
+    await this.page.addInitScript(() => {
+      const seen: string[] = []
+      Object.assign(window, { seenDialogs: seen })
+      new MutationObserver((records) => {
+        for (const node of records.flatMap((record) => [...record.addedNodes])) {
+          if (!(node instanceof Element)) continue
+          const dialog = node.matches('[role="dialog"]') ? node : node.querySelector('[role="dialog"]')
+          if (dialog) seen.push(dialog.getAttribute('aria-label') ?? '')
+        }
+      }).observe(document, { childList: true, subtree: true })
+    })
+    await this.page.route('**/v1/**', async (route) => {
+      const handled = shell(route)
+      if (handled) return await handled
+      const request = route.request()
+      const url = new URL(request.url())
+      if (url.pathname === '/v1/system-designs')
+        return route.fulfill({ json: [summarizeDesign(confirmView(this.served))] })
+      if (url.pathname === '/v1/system-designs/design-dispatch') {
+        this.log.push(this.failReads ? 'failed read' : 'read')
+        if (this.failReads) return route.fulfill({ status: 503, json: { message: 'The document store is busy.' } })
+        return route.fulfill({ json: confirmView(this.served) })
+      }
+      const target = Number(/^\/v1\/system-designs\/design-dispatch\/versions\/(\d+)\/confirm$/.exec(url.pathname)?.[1])
+      if (target && request.method() === 'POST') {
+        this.posts.push({
+          address: url.pathname + url.search,
+          ifMatch: request.headers()['if-match'],
+          proof: Boolean(request.headers()['x-conveyor-csrf']),
+          body: request.postDataJSON(),
+        })
+        await this.holdConfirm
+        this.log.push(`confirm ${target}`)
+        if (this.refusal)
+          return route.fulfill({ status: 409, json: { error: this.refusal.error, message: 'the server refused' } })
+        this.served = { current: target, pending: this.served.pending.filter((version) => version > target) }
+        const view = confirmView(this.served)
+        return route.fulfill({ json: { document: view.document, version: view.current_version } })
+      }
+      return route.fulfill({ json: [] })
+    })
+  }
+
+  confirm(version: number) {
+    return this.attention.getByRole('button', { name: `Confirm version ${version}`, exact: true })
+  }
+  get send() {
+    return this.dialog.getByRole('button', { name: /^Confirm/ })
+  }
+  get note() {
+    return this.dialog.getByRole('textbox', { name: 'Why are you dismissing earlier versions?' })
+  }
+  dialogs() {
+    return this.page.evaluate(() => (window as unknown as { seenDialogs: string[] }).seenDialogs)
+  }
+
+  sent(version: number, ifMatch: number, note?: string) {
+    return {
+      address: `/v1/system-designs/design-dispatch/versions/${version}/confirm?workspace_id=demo`,
+      ifMatch: `"${ifMatch}"`,
+      proof: true,
+      body: note === undefined ? null : { note },
+    }
+  }
+
+  // Opens the dialog and checks all it says before anything is sent.
+  async open(version: number, lower: number[]) {
+    const before = { posts: [...this.posts], log: [...this.log] }
+    await this.confirm(version).click()
+    await expect(this.dialog).toHaveAccessibleName(`Confirm version ${version} of Dispatch ownership`)
+    await expect(this.dialog.getByRole('heading', { name: `Confirm version ${version}?` })).toBeVisible()
+    await expect(this.dialog.getByText('Dispatch ownership', { exact: true })).toBeVisible()
+    await expect(this.dialog.getByRole('listitem')).toHaveText(lower.map((dismissed) => `Version ${dismissed}`))
+    await expect(
+      this.dialog.getByText('These versions will stay in history. You can never confirm them.', { exact: true }),
+    ).toBeVisible()
+    await expect(this.note).toHaveValue('')
+    await expect(this.send).toBeEnabled()
+    expect({ posts: this.posts, log: this.log }, 'the dialog opens before anything is sent').toEqual(before)
+  }
+
+  // The dialog after a refusal: the reason, and Close as the only control.
+  async expectRefused(version: number, message: string) {
+    await expect(this.dialog.getByRole('alert')).toHaveText(message)
+    await expect(this.dialog.getByRole('alert')).toBeFocused()
+    await expect(this.dialog.getByRole('heading')).toHaveText(`Version ${version} was not confirmed`)
+    await expect(this.dialog.getByRole('listitem')).toHaveCount(0)
+    await expect(this.dialog.getByRole('textbox')).toHaveCount(0)
+    await expect(this.dialog.getByRole('button')).toHaveText(['Close'])
+  }
+
+  close() {
+    return this.dialog.getByRole('button', { name: 'Close' }).click()
+  }
+}
+
+async function runConfirmRow(context: BrowserContext, row: ConfirmRow) {
+  const page = await context.newPage()
+  try {
+    await initialize(page)
+    const stage = new ConfirmStage(page, row.served)
+    await stage.route()
+    await page.goto('/w/demo/system-design?document=design-dispatch')
+    await expect(stage.confirm(row.served.pending[0])).toBeEnabled()
+    stage.log.length = 0
+    await row.run(stage)
+  } finally {
+    await page.close()
+  }
+}
+
+const confirmRows: ConfirmRow[] = [
+  {
+    name: 'an earlier version waits: the warning, Cancel, then one confirm with the note',
+    served: { current: 1, pending: [2, 3] },
+    run: async (at) => {
+      await at.open(3, [2])
+      await at.note.fill('Never sent.')
+      await at.dialog.getByRole('button', { name: 'Cancel' }).click()
+      await expect(at.dialog).toHaveCount(0)
+      await expect(at.confirm(3)).toBeFocused()
+      expect({ posts: at.posts, log: at.log }, 'Cancel sends and reads nothing').toEqual({ posts: [], log: [] })
+      await at.open(3, [2])
+      await at.note.fill('  Version 3 covers the same change.  ')
+      const shots = process.env.CONVEYOR_SCREENSHOT_DIR
+      if (shots)
+        for (const [width, height] of [
+          [375, 812],
+          [1280, 900],
+        ]) {
+          await at.page.setViewportSize({ width, height })
+          await at.page.screenshot({ path: `${shots}/confirm-design-${width}.png`, animations: 'disabled' })
+        }
+      await at.send.click()
+      await expect(at.dialog).toHaveCount(0)
+      await expect(at.attention).toContainText('Nothing needs your attention')
+      expect(at.posts).toEqual([at.sent(3, 1, 'Version 3 covers the same change.')])
+      expect(at.log).toEqual(['confirm 3', 'read'])
+      expect(at.served).toEqual({ current: 3, pending: [] })
+    },
+  },
+  {
+    name: 'a refusal: the reason, one reload, and every earlier version in the next dialog',
+    served: { current: 1, pending: [2, 3] },
+    run: async (at) => {
+      let release = () => {}
+      at.holdConfirm = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      at.refusal = changedConflict
+      await at.open(3, [2])
+      await at.send.dblclick()
+      await expect(at.send).toHaveText('Confirming…')
+      await expect(at.send).toBeDisabled()
+      at.served = { current: 2, pending: [3, 4, 5] }
+      release()
+      await at.expectRefused(3, changedConflict.shown)
+      await expect(at.confirm(5)).toBeAttached()
+      expect(at.log).toEqual(['confirm 3', 'read'])
+      await at.close()
+      await expect(at.dialog).toHaveCount(0)
+      await expect(at.confirm(3)).toBeFocused()
+      at.refusal = undefined
+      await at.open(5, [3, 4])
+      expect(at.posts, 'nothing sent the refused confirm again').toEqual([at.sent(3, 1)])
+      await at.note.fill(' \t\n\u00a0 ')
+      await at.send.click()
+      await expect(at.attention).toContainText('Nothing needs your attention')
+      expect(at.posts).toEqual([at.sent(3, 1), at.sent(5, 2)])
+    },
+  },
+  {
+    name: 'nothing earlier waits: sent at once, and a refusal shows in the row of the version',
+    served: { current: 1, pending: [2, 3] },
+    run: async (at) => {
+      at.refusal = changedConflict
+      await at.confirm(2).click()
+      const row = at.attention.getByRole('listitem').filter({ hasText: 'Version 2 is waiting for you' })
+      await expect(row.getByRole('alert')).toHaveText(changedConflict.shown)
+      await expect(row.getByRole('alert')).toBeFocused()
+      await expect(at.confirm(2)).toBeEnabled()
+      expect(at.log).toEqual(['confirm 2', 'read'])
+      at.refusal = undefined
+      await at.confirm(2).click()
+      await expect(at.confirm(2)).toHaveCount(0)
+      await expect(at.confirm(3)).toBeEnabled()
+      expect(at.posts).toEqual([at.sent(2, 1), at.sent(2, 1)])
+      expect(await at.dialogs()).toEqual([])
+    },
+  },
+  {
+    name: 'a refusal whose reload fails, then an archived document',
+    served: { current: 1, pending: [2, 3] },
+    run: async (at) => {
+      await at.page.setViewportSize({ width: 375, height: 812 })
+      at.refusal = changedConflict
+      at.failReads = true
+      await at.open(3, [2])
+      await at.send.click()
+      await at.expectRefused(3, changedConflict.shown)
+      await at.close()
+      const failure = at.page.getByRole('alert').filter({ hasText: 'The document store is busy.' })
+      await expect(failure).toBeInViewport()
+      for (const version of [2, 3]) await expect(at.confirm(version)).toBeDisabled()
+      at.failReads = false
+      await failure.getByRole('button', { name: 'Refresh' }).click()
+      await expect(at.confirm(3)).toBeEnabled()
+      await expect(failure).toHaveCount(0)
+      expect(at.posts).toHaveLength(1)
+      // Archived by another person before a confirm that has no dialog. Its
+      // row goes with the reload, and the reason stays.
+      at.served = { ...at.served, archived: true }
+      at.refusal = archivedConflict
+      await at.confirm(2).click()
+      await expect(at.page.getByText('This System Design document is archived.', { exact: true })).toBeVisible()
+      await expect(at.page.getByRole('alert')).toHaveText(archivedConflict.shown)
+      await expect(at.page.getByRole('alert')).toBeInViewport()
+      await expect(at.page.getByRole('button', { name: /^Confirm version/ })).toHaveCount(0)
+      expect(at.posts).toEqual([at.sent(3, 1), at.sent(2, 1)])
+    },
+  },
+]
 
 test('System Design search and deterministic sorting preserve categories and the selected canvas', async ({ page }) => {
   await initialize(page)

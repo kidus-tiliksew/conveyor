@@ -28,6 +28,12 @@ import {
 import { DriftResolutionForm } from '../components/documents/drift-resolution-form'
 import { pendingSizeWarnings, SizeNote } from '../components/documents/size-note'
 import { SuccessorLinks } from '../components/documents/successor-links'
+import {
+  confirmTriggerKey,
+  useVersionConfirm,
+  type VersionConfirm,
+  VersionConfirmNotice,
+} from '../components/documents/version-confirm-dialog'
 import { VersionDismissDialog } from '../components/documents/version-dismiss-dialog'
 import { VersionReviseDialog } from '../components/documents/version-revise-dialog'
 import { LineageExplorer } from '../components/lineage/lineage-explorer'
@@ -38,13 +44,11 @@ import { MarkdownProse, withoutLeadingTitle } from '../components/ui/markdown-pr
 import { PageHeader } from '../components/ui/page-header'
 import {
   archiveSystemDesign,
-  confirmSystemDesignVersion,
   dismissSystemDesignVersion,
   fetchRequirements,
   fetchSystemDesign,
   fetchSystemDesigns,
   restoreSystemDesign,
-  SystemDesignConflictError,
 } from '../lib/api'
 import { errorMessage } from '../lib/errors'
 import type { SystemDesignSummary, SystemDesignVersion, SystemDesignView } from '../lib/types'
@@ -87,6 +91,31 @@ export function SystemDesignPage() {
     enabled: Boolean(workspace && selected?.document.id),
     staleTime: 60_000,
   })
+  const client = useQueryClient()
+  const canConfirm = useWorkspaceCapability('confirm_documents')
+  const place = `system_design:${workspace}:${selected?.document.id ?? ''}`
+  const canvasKey = `${workspace}:${selected?.document.id}:${search.tab}:${search.base}:${search.target}`
+  // The canvas starts anew with each view, so the confirm lives beside its
+  // read and a refusal holds until that read succeeds.
+  const confirm = useVersionConfirm({
+    place,
+    allowed: canConfirm,
+    view: canvasKey,
+    shown:
+      detail.data && !detail.data.document.archived
+        ? { expected: detail.data.document.current_version ?? 0, pending: detail.data.pending_versions }
+        : null,
+    document: detail,
+    refresh: (target) =>
+      Promise.all([
+        client.invalidateQueries({ queryKey: ['pending-proposals', target.workspace] }),
+        client.invalidateQueries({ queryKey: ['activity', target.workspace] }),
+        client.invalidateQueries({ queryKey: ['task', target.workspace] }),
+        client.invalidateQueries({ queryKey: ['document-events', target.workspace, 'system_design', target.id] }),
+        client.invalidateQueries({ queryKey: ['system-designs', target.workspace] }),
+        client.invalidateQueries({ queryKey: ['system-design', target.workspace, target.id] }),
+      ]),
+  })
   useEffect(() => {
     if (!designs.data?.length || selected) return
     const fallback = designs.data.find((item) => !item.document.archived) ?? designs.data[0]
@@ -124,6 +153,7 @@ export function SystemDesignPage() {
 
   return (
     <div className="flex h-full min-h-0 flex-col">
+      {confirm.dialog}
       <PageHeader title="System Design" description="How this system works today, written down and confirmed." />
       <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
         <DocumentTree>
@@ -232,10 +262,12 @@ export function SystemDesignPage() {
         <main className="min-w-0 flex-1 overflow-y-auto">
           {detail.data ? (
             <DesignCanvas
-              key={`${workspace}:${detail.data.document.id}:${search.tab}:${search.base}:${search.target}`}
+              key={canvasKey}
               search={search}
               item={detail.data}
               workspace={workspace}
+              confirm={confirm}
+              headingKey={place}
             />
           ) : selected && detail.isLoading ? (
             <div className="px-4 py-6 text-sm text-muted sm:px-8 sm:py-8">Loading document…</div>
@@ -269,10 +301,14 @@ function DesignCanvas({
   search,
   item,
   workspace,
+  confirm,
+  headingKey,
 }: {
   search: ReviewSearch & { document?: string; session?: string }
   item: SystemDesignView
   workspace: string
+  confirm: VersionConfirm
+  headingKey: string
 }) {
   const history = useDocumentEvents('system_design', item.document.id, search.tab === 'history')
   const client = useQueryClient()
@@ -330,26 +366,6 @@ function DesignCanvas({
     ],
     [item.document.id, successorDesigns, successorRequirements],
   )
-  const confirm = useMutation({
-    mutationFn: (version: number) =>
-      confirmSystemDesignVersion(workspace, item.document.id, version, item.document.current_version ?? 0),
-    onSettled: () => {
-      void client.invalidateQueries({ queryKey: ['pending-proposals', workspace] })
-      void client.invalidateQueries({ queryKey: ['activity', workspace] })
-      void client.invalidateQueries({ queryKey: ['task', workspace] })
-      void client.invalidateQueries({ queryKey: ['document-events', workspace, 'system_design', item.document.id] })
-    },
-    onSuccess: () => {
-      void client.invalidateQueries({ queryKey: ['system-designs', workspace] })
-      void client.invalidateQueries({ queryKey: ['system-design', workspace, item.document.id] })
-    },
-    onError: (error) => {
-      if (error instanceof SystemDesignConflictError) {
-        void client.invalidateQueries({ queryKey: ['system-designs', workspace] })
-        void client.invalidateQueries({ queryKey: ['system-design', workspace, item.document.id] })
-      }
-    },
-  })
   const dismiss = useMutation({
     mutationFn: ({ version, note }: { version: number; note: string }) =>
       dismissSystemDesignVersion(workspace, item.document.id, version, note),
@@ -392,6 +408,10 @@ function DesignCanvas({
 
   // Every signal below is already produced by unchanged machinery; the surface
   // only decides where it is voiced. Nothing here re-derives state (AC-1.1).
+  // A refusal shows in the row of its version. The reload can remove that row,
+  // and the refusal then shows above the list.
+  const noticeInRow =
+    !item.document.archived && item.pending_versions.some((version) => version.version === confirm.notice?.version)
   const attention: AttentionItem[] = [
     ...item.drift.map((entry) => ({
       id: `drift-${entry.id}`,
@@ -445,6 +465,7 @@ function DesignCanvas({
           )}
           {originLabels[version.origin]} · {formatDate(version.created_at)}
           {item.pending_versions.length > 1 && '. Confirming a later version drops the earlier ones.'}
+          {noticeInRow && confirm.notice?.version === version.version && confirm.notice.body}
         </>
       ),
       action: (
@@ -466,16 +487,27 @@ function DesignCanvas({
             ((!search.tab || search.tab === 'document') &&
               (search.target === undefined || displayed?.version === version.version))) ? (
             <>
-              <Button disabled={confirm.isPending || dismiss.isPending} onClick={() => confirm.mutate(version.version)}>
+              <Button
+                data-confirm-trigger={confirmTriggerKey('system_design', item.document.id, version.version)}
+                disabled={confirm.busy || dismiss.isPending}
+                onClick={() =>
+                  confirm.start({
+                    workspace,
+                    kind: 'system_design',
+                    id: item.document.id,
+                    title: item.document.title,
+                    version: version.version,
+                    versions: { expected: item.document.current_version ?? 0, pending: item.pending_versions },
+                  })
+                }
+              >
                 <Check />
-                {confirm.isPending && confirm.variables === version.version
-                  ? 'Confirming…'
-                  : `Confirm version ${version.version}`}
+                {confirm.sending?.version === version.version ? 'Confirming…' : `Confirm version ${version.version}`}
               </Button>
               {canPropose && (
                 <Button
                   variant="secondary"
-                  disabled={confirm.isPending || dismiss.isPending}
+                  disabled={confirm.busy || dismiss.isPending}
                   onClick={() => setReviseTarget(version)}
                 >
                   Revise
@@ -483,7 +515,7 @@ function DesignCanvas({
               )}
               <Button
                 variant="destructive"
-                disabled={confirm.isPending || dismiss.isPending}
+                disabled={confirm.busy || dismiss.isPending}
                 onClick={() => setDismissTarget(version)}
               >
                 <X /> Dismiss
@@ -492,10 +524,6 @@ function DesignCanvas({
           ) : null}
         </>
       ),
-      error:
-        confirm.error && confirm.variables === version.version
-          ? errorMessage(confirm.error, 'Could not confirm this version.')
-          : undefined,
     })),
   ]
 
@@ -547,7 +575,13 @@ function DesignCanvas({
           >
             {item.document.category}
           </span>
-          <h2 className="mt-2.5 text-2xl font-semibold tracking-tight">{item.document.title}</h2>
+          <h2
+            data-confirm-heading={headingKey}
+            tabIndex={-1}
+            className="mt-2.5 text-2xl font-semibold tracking-tight outline-none"
+          >
+            {item.document.title}
+          </h2>
           {!item.current_version && <p className="mt-2 text-sm text-muted">No confirmed version</p>}
           {displayed ? (
             <div className="mt-3 flex flex-wrap items-center gap-1.5">
@@ -614,6 +648,7 @@ function DesignCanvas({
         canActOnPending={canConfirm && !item.document.archived}
         attention={
           <>
+            {confirm.notice && !noticeInRow && <VersionConfirmNotice notice={confirm.notice} />}
             {item.document.archived ? (
               <section
                 aria-label="Needs your attention"

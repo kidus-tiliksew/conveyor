@@ -16,6 +16,7 @@ import type {
 } from '../../lib/types'
 import { cn } from '../../lib/utils'
 import { useWorkspaceCapability, useWorkspaceSelection } from '../app-shell'
+import { confirmTriggerKey, useVersionConfirm, type VersionConfirmTarget } from '../documents/version-confirm-dialog'
 import { Badge } from '../ui/badge'
 import { Button } from '../ui/button'
 import { readableError } from '../ui/error-state'
@@ -270,31 +271,28 @@ function WorkOrderRecoveryState({ item, state }: { item: ActivityItem; state: Cu
   const retryProjection = async () => {
     if (await refreshProjection()) setResume((current) => (current === 'resuming' ? 'refreshed' : current))
   }
-  const confirmProposal = useMutation({
-    mutationFn: ({
-      citation,
-      proposal,
-    }: {
-      citation: WorkOrderCheckpointDocumentCitation
-      proposal: WorkOrderCheckpointPendingProposal
-    }) => {
-      if (proposal.version == null) throw new Error('This proposal did not include a version.')
-      return citation.document_kind === 'requirement'
-        ? confirmRequirementVersion(
-            workspace,
-            citation.document_id,
-            proposal.version,
-            citation.current_confirmed_version,
-          )
-        : confirmSystemDesignVersion(
-            workspace,
-            citation.document_id,
-            proposal.version,
-            citation.current_confirmed_version,
-          )
-    },
-    onMutate: () => setProjection('refreshing'),
-    onSettled: refreshDocumentFamilies,
+  // One Confirm acts on the versions this card shows. A refresh that changes
+  // them ends an opening that was not sent yet.
+  const [confirming, setConfirming] = useState('')
+  const shownDocument = citedDocuments.find((document) => document.key === confirming)
+  const place = `checkpoint:${workspace}:${item.task.id}:${order.id}`
+  const confirm = useVersionConfirm({
+    place,
+    allowed: canConfirmDocuments,
+    shown: shownDocument ? shownVersions(shownDocument) : null,
+    onSend: () => setProjection('refreshing'),
+    // Another task can take this card's place while a confirm runs. Its own
+    // refresh unlocks it, and the confirmed task's reads refresh as well.
+    refresh: (target, here) =>
+      Promise.all([
+        refreshDocumentFamilies(),
+        !here &&
+          Promise.all(
+            ['task', 'pending-proposals', 'requirements', 'system-designs'].map((family) =>
+              queryClient.invalidateQueries({ queryKey: [family, target.workspace] }),
+            ),
+          ),
+      ]),
   })
   // Competing replacements of one decision are never picked in bulk, so a card
   // that cites a decision has no confirm and resume.
@@ -322,7 +320,7 @@ function WorkOrderRecoveryState({ item, state }: { item: ActivityItem; state: Cu
     },
   })
   const documentDecisionPending =
-    confirmProposal.isPending || confirmAll.isPending || decideProposal.isPending || projection !== 'current'
+    confirm.busy || confirmAll.isPending || decideProposal.isPending || projection !== 'current'
   // On a card that cites a decision, a proposal act and a recovery exclude each
   // other: neither starts while the other runs, and a recovery also waits until
   // the state after an act has been read. A card that cites documents only
@@ -410,20 +408,20 @@ function WorkOrderRecoveryState({ item, state }: { item: ActivityItem; state: Cu
                 key={document.key}
                 document={document}
                 canConfirm={canConfirmDocuments}
-                activeKey={
-                  confirmProposal.variables
-                    ? `${confirmProposal.variables.citation.document_id}:${confirmProposal.variables.proposal.version ?? 0}`
-                    : ''
-                }
                 isPending={proposalActsLocked}
-                inFlight={documentDecisionPending}
-                error={confirmProposal.error}
-                onConfirm={(proposal) =>
-                  confirmProposal.mutate({
-                    citation: { ...document.citations[0], current_confirmed_version: document.currentConfirmedVersion },
-                    proposal,
+                sent={confirm.sending || projection !== 'current' ? confirm.lastSent : undefined}
+                onConfirm={(version) => {
+                  const [first] = document.citations
+                  setConfirming(document.key)
+                  confirm.start({
+                    workspace,
+                    kind: first.document_kind,
+                    id: first.document_id,
+                    title: documentName(document),
+                    version,
+                    versions: shownVersions(document),
                   })
-                }
+                }}
               />
             ))}
           </section>
@@ -507,16 +505,28 @@ function WorkOrderRecoveryState({ item, state }: { item: ActivityItem; state: Cu
     </>
   )
 
+  // Outside the drawer, which a person can close while a confirm runs.
+  const confirmNotice = confirm.notice && (
+    <div className="text-xs">
+      <p className="font-medium text-foreground">{confirm.notice.title}</p>
+      {confirm.notice.body}
+    </div>
+  )
+
   if (!requestedDecision) {
     return (
       <section aria-label="Work order recovery" className="space-y-3 rounded-lg border border-border bg-card px-3 py-3">
+        {confirm.dialog}
         <div className="flex items-start gap-2">
           <TriangleAlert className="mt-0.5 size-4 shrink-0 text-attention" aria-hidden />
           <div className="min-w-0 space-y-1 text-xs leading-5 text-muted">
-            <p className="font-medium text-attention">{state.title}</p>
+            <p data-confirm-heading={place} tabIndex={-1} className="font-medium text-attention outline-none">
+              {state.title}
+            </p>
             <p>{state.nextAction}</p>
           </div>
         </div>
+        {confirmNotice}
         {projectionAlert}
         {recoveryForm}
       </section>
@@ -539,10 +549,13 @@ function WorkOrderRecoveryState({ item, state }: { item: ActivityItem; state: Cu
       aria-label="Checkpoint decision and recovery"
       className="space-y-3 rounded-lg border border-border bg-card px-3 py-3"
     >
+      {confirm.dialog}
       <div className="flex flex-wrap items-start gap-x-3 gap-y-2">
         <span aria-hidden className="mt-1.5 size-2 shrink-0 rounded-full bg-attention-dot" />
         <div className="min-w-0 flex-1 basis-56 leading-5">
-          <p className="text-sm font-semibold text-foreground">{state.title}</p>
+          <p data-confirm-heading={place} tabIndex={-1} className="text-sm font-semibold text-foreground outline-none">
+            {state.title}
+          </p>
           <p
             data-testid="checkpoint-decision-request"
             className={cn('whitespace-pre-wrap break-words text-xs text-muted', !drawerOpen && 'line-clamp-2')}
@@ -586,6 +599,7 @@ function WorkOrderRecoveryState({ item, state }: { item: ActivityItem; state: Cu
           )}
         </div>
       </div>
+      {confirmNotice}
       {projectionAlert}
       {confirmAll.error != null && (
         <p role="alert" className="text-xs text-failure">
@@ -726,6 +740,11 @@ export function citedDecisionsOf(citations: WorkOrderCheckpointCitation[]): Cite
   return [...decisions.values()]
 }
 
+// The versions a confirm of this document depends on, over all its citations.
+function shownVersions(document: CitedDocument) {
+  return { expected: document.currentConfirmedVersion, pending: document.proposals }
+}
+
 export function documentName(document: CitedDocument) {
   return document.citations[0].document_title || document.citations[0].document_id
 }
@@ -803,19 +822,15 @@ function checkpointResolvedDirection(checkpointClass: string | undefined, docume
 function CitedDocumentBlock({
   document,
   canConfirm,
-  activeKey,
   isPending,
-  inFlight,
-  error,
+  sent,
   onConfirm,
 }: {
   document: CitedDocument
   canConfirm: boolean
-  activeKey: string
   isPending: boolean
-  inFlight: boolean
-  error: Error | null
-  onConfirm: (proposal: WorkOrderCheckpointPendingProposal) => void
+  sent: VersionConfirmTarget | undefined
+  onConfirm: (version: number) => void
 }) {
   const { workspace } = useWorkspaceSelection()
   const [first] = document.citations
@@ -871,13 +886,20 @@ function CitedDocumentBlock({
           </p>
           <div className="space-y-2">
             {document.proposals.map((proposal) => {
-              const key = `${first.document_id}:${proposal.version ?? 0}`
+              const { version } = proposal
               return (
-                <div key={key} className="flex flex-wrap items-center gap-2">
+                <div key={version ?? 0} className="flex flex-wrap items-center gap-2">
                   {canConfirm && (
-                    <Button size="sm" disabled={isPending} onClick={() => onConfirm(proposal)}>
+                    <Button
+                      size="sm"
+                      data-confirm-trigger={confirmTriggerKey(first.document_kind, first.document_id, version)}
+                      disabled={isPending || version == null}
+                      onClick={() => version != null && onConfirm(version)}
+                    >
                       <Check aria-hidden />
-                      {inFlight && activeKey === key ? 'Confirming…' : `Confirm v${proposal.version}`}
+                      {sent?.id === first.document_id && sent.version === version
+                        ? 'Confirming…'
+                        : `Confirm v${version}`}
                     </Button>
                   )}
                   {canConfirm && (
@@ -902,9 +924,6 @@ function CitedDocumentBlock({
               )
             })}
           </div>
-          {error != null && activeKey.startsWith(`${first.document_id}:`) && (
-            <p className="text-xs text-failure">{errorMessage(error, 'Could not confirm this revision.')}</p>
-          )}
         </div>
       )}
     </div>

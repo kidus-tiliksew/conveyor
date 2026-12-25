@@ -1,4 +1,4 @@
-import { expect, type Page, type Route, test } from '@playwright/test'
+import { type BrowserContext, expect, type Locator, type Page, type Route, test } from '@playwright/test'
 import type { QueryClient } from '@tanstack/react-query'
 import { fulfillBoardLanes, isBoardLanePath } from './helpers/board-lanes'
 import { callerIdentity } from './helpers/caller-identity'
@@ -1103,55 +1103,438 @@ for (const width of [375, 1280]) {
   })
 }
 
-test('requirement confirmation explains superseded versions separately from If-Match races', async ({ page }) => {
-  await initShell(page)
-  const current = {
-    ...requirement.pending_versions[0],
-    confirmed: true,
-    confirmed_at: '2026-07-30T10:06:00Z',
-  }
-  const pending2 = { ...requirement.pending_versions[0], version: 2 }
-  const pending3 = { ...requirement.pending_versions[0], version: 3 }
-  const view = {
-    ...requirement,
-    current_version: current,
-    pending_versions: [pending2, pending3],
-  }
-  await page.route('**/v1/**', async (route) => {
-    const shell = shellResponse(route)
-    if (shell) return await shell
-    const url = new URL(route.request().url())
-    if (url.pathname === '/v1/requirements') return route.fulfill({ json: [summarizeRequirement(view)] })
-    if (url.pathname === '/v1/requirements/req-retries') return route.fulfill({ json: view })
-    if (url.pathname === '/v1/requirements/req-retries/versions')
-      return route.fulfill({ json: [current, pending2, pending3] })
-    if (url.pathname.endsWith('/versions/2/confirm'))
-      return route.fulfill({
-        status: 409,
-        json: {
-          error: 'requirement_version_superseded',
-          message: 'requirement req-retries version 2 was superseded by newer confirmed version 4',
-        },
-      })
-    if (url.pathname.endsWith('/versions/3/confirm'))
-      return route.fulfill({
-        status: 409,
-        json: { error: 'requirement_current_version_mismatch', message: 'stale If-Match' },
-      })
-    return route.fulfill({ json: [] })
-  })
-
-  await page.goto('/w/demo/requirements?requirement=req-retries')
-  const attention = page.getByRole('region', { name: 'Needs your attention' })
-  await attention.getByRole('button', { name: 'Confirm version 2' }).click()
-  await expect(attention).toContainText(
-    'This requirement version was superseded by a newer confirmed version and can no longer be confirmed.',
-  )
-  await attention.getByRole('button', { name: 'Confirm version 3' }).click()
-  await expect(attention).toContainText(
-    'This requirement changed while you were reviewing it. Refresh and choose the version again.',
-  )
+test('requirement confirmation explains superseded versions separately from If-Match races', async ({ context }) => {
+  // Each row opens its own page over fresh mocked state.
+  test.setTimeout(150_000)
+  for (const row of confirmRows) await test.step(row.name, () => runConfirmRow(context, row))
 })
+
+// What a requirement page does when a person confirms a version, one row per
+// case. `served` holds the versions of the mocked document at the start. A
+// confirm that the mock accepts changes them as the server does.
+interface ServedVersions {
+  current: number
+  pending: number[]
+  retired?: number[]
+  archived?: boolean
+}
+
+interface ConfirmRow {
+  name: string
+  served: ServedVersions
+  run: (at: ConfirmStage) => Promise<void>
+}
+
+const confirmConflicts = {
+  superseded: {
+    error: 'requirement_version_superseded',
+    shown: 'This requirement version was superseded by a newer confirmed version and can no longer be confirmed.',
+  },
+  changed: {
+    error: 'requirement_current_version_mismatch',
+    shown: 'This requirement changed while you were reviewing it. Refresh and choose the version again.',
+  },
+  archived: {
+    error: 'requirement_archived',
+    shown: 'This requirement is archived. Restore it before confirming a version.',
+  },
+}
+
+const permanence = 'These versions will stay in history. You can never confirm them.'
+
+function confirmView({ current, pending, retired = [], archived = false }: ServedVersions) {
+  const version = (number: number) => ({
+    ...requirement.pending_versions[0],
+    version: number,
+    confirmed: number === current,
+    retired: retired.includes(number),
+  })
+  return {
+    view: {
+      ...requirement,
+      requirement: { ...requirement.requirement, current_version: current, archived },
+      current_version: version(current),
+      pending_versions: pending.map(version),
+      staleness: { delivery_after_intent: false, deliveries: [], active_drift: [] },
+    },
+    versions: [current, ...retired, ...pending].sort((left, right) => left - right).map(version),
+  }
+}
+
+function heldUntilReleased() {
+  let release = () => {}
+  const held = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  return { held, release }
+}
+
+class ConfirmStage {
+  readonly dialog: Locator
+  readonly attention: Locator
+  readonly posts: { address: string; ifMatch?: string; proof: boolean; body: unknown }[] = []
+  // Each read of the document and each confirm, in the order of the answers.
+  readonly log: string[] = []
+  refusal?: { error: string; shown: string }
+  holdConfirm?: Promise<void>
+  holdRead?: Promise<void>
+  failReads = false
+  candidates: { id: string; title: string }[] = []
+  constructor(
+    readonly page: Page,
+    public served: ServedVersions,
+  ) {
+    this.dialog = page.getByRole('dialog')
+    this.attention = page.getByRole('region', { name: 'Needs your attention' })
+  }
+
+  async route() {
+    // Every dialog that enters the page, also one that leaves at once.
+    await this.page.addInitScript(() => {
+      const seen: string[] = []
+      Object.assign(window, { seenDialogs: seen })
+      new MutationObserver((records) => {
+        for (const node of records.flatMap((record) => [...record.addedNodes])) {
+          if (!(node instanceof Element)) continue
+          const dialog = node.matches('[role="dialog"]') ? node : node.querySelector('[role="dialog"]')
+          if (dialog) seen.push(dialog.getAttribute('aria-label') ?? '')
+        }
+      }).observe(document, { childList: true, subtree: true })
+    })
+    await this.page.route('**/v1/**', async (route) => {
+      const shell = shellResponse(route)
+      if (shell) return await shell
+      const request = route.request()
+      const url = new URL(request.url())
+      if (url.pathname === '/v1/requirements')
+        return route.fulfill({ json: [summarizeRequirement(confirmView(this.served).view)] })
+      if (url.pathname === '/v1/requirements/req-retries') {
+        await this.holdRead
+        this.log.push(this.failReads ? 'failed read' : 'read')
+        if (this.failReads) return route.fulfill({ status: 503, json: { message: 'The document store is busy.' } })
+        return route.fulfill({ json: confirmView(this.served).view })
+      }
+      if (url.pathname === '/v1/requirements/req-retries/versions')
+        return route.fulfill({ json: confirmView(this.served).versions })
+      if (url.pathname === '/v1/requirements/req-retries/checkpoint-context-candidates') {
+        this.log.push('candidates')
+        return route.fulfill({ json: this.candidates })
+      }
+      const target = Number(/^\/v1\/requirements\/req-retries\/versions\/(\d+)\/confirm$/.exec(url.pathname)?.[1])
+      if (target && request.method() === 'POST') {
+        this.posts.push({
+          address: url.pathname + url.search,
+          ifMatch: request.headers()['if-match'],
+          proof: Boolean(request.headers()['x-conveyor-csrf']),
+          body: request.postDataJSON(),
+        })
+        await this.holdConfirm
+        this.log.push(`confirm ${target}`)
+        if (this.refusal)
+          return route.fulfill({ status: 409, json: { error: this.refusal.error, message: 'the server refused' } })
+        const { pending, retired = [] } = this.served
+        this.served = {
+          current: target,
+          pending: pending.filter((version) => version > target),
+          retired: [...retired, ...pending.filter((version) => version < target)],
+        }
+        const { view } = confirmView(this.served)
+        return route.fulfill({ json: { requirement: view.requirement, version: view.current_version } })
+      }
+      return route.fulfill({ json: [] })
+    })
+  }
+
+  confirm(version: number) {
+    return this.attention.getByRole('button', { name: `Confirm version ${version}`, exact: true })
+  }
+  get send() {
+    return this.dialog.getByRole('button', { name: /^Confirm/ })
+  }
+  get note() {
+    return this.dialog.getByRole('textbox', { name: 'Why are you dismissing earlier versions?' })
+  }
+  get heading() {
+    return this.page.getByRole('heading', { name: 'Retry behavior' })
+  }
+  dialogs() {
+    return this.page.evaluate(() => (window as unknown as { seenDialogs: string[] }).seenDialogs)
+  }
+
+  sent(version: number, ifMatch: number, note?: string) {
+    return {
+      address: `/v1/requirements/req-retries/versions/${version}/confirm?workspace_id=demo`,
+      ifMatch: `"${ifMatch}"`,
+      proof: true,
+      body: note === undefined ? null : { note },
+    }
+  }
+
+  // Opens the dialog and checks all it says before anything is sent.
+  async open(version: number, lower: number[]) {
+    const before = { posts: [...this.posts], log: [...this.log] }
+    await this.confirm(version).click()
+    await expect(this.dialog).toHaveAccessibleName(`Confirm version ${version} of Retry behavior`)
+    await expect(this.dialog.getByRole('heading', { name: `Confirm version ${version}?` })).toBeVisible()
+    await expect(this.dialog.getByText('Retry behavior', { exact: true })).toBeVisible()
+    await expect(this.dialog.getByRole('listitem')).toHaveText(lower.map((dismissed) => `Version ${dismissed}`))
+    await expect(this.dialog.getByText(permanence, { exact: true })).toBeVisible()
+    await expect(this.note).toHaveValue('')
+    await expect(this.send).toBeEnabled()
+    expect({ posts: this.posts, log: this.log }, 'the dialog opens before anything is sent').toEqual(before)
+  }
+
+  // The dialog after a refusal: the reason, and Close as the only control.
+  async expectRefused(version: number, message: string) {
+    await expect(this.dialog.getByRole('alert')).toHaveText(message)
+    await expect(this.dialog.getByRole('alert')).toBeFocused()
+    await expect(this.dialog.getByRole('heading')).toHaveText(`Version ${version} was not confirmed`)
+    await expect(this.dialog.getByText('Retry behavior', { exact: true })).toBeVisible()
+    await expect(this.dialog.getByRole('listitem')).toHaveCount(0)
+    await expect(this.dialog.getByRole('textbox')).toHaveCount(0)
+    await expect(this.dialog.getByRole('button')).toHaveText(['Close'])
+  }
+
+  async refresh() {
+    await this.page.evaluate(() =>
+      (window as unknown as { __conveyorQueryClient: QueryClient }).__conveyorQueryClient.invalidateQueries({
+        queryKey: ['requirement', 'demo'],
+      }),
+    )
+  }
+}
+
+async function runConfirmRow(context: BrowserContext, row: ConfirmRow) {
+  const page = await context.newPage()
+  try {
+    await initShell(page)
+    const stage = new ConfirmStage(page, row.served)
+    await stage.route()
+    await page.goto('/w/demo/requirements?requirement=req-retries')
+    await expect(stage.confirm(row.served.pending[0])).toBeEnabled()
+    await row.run(stage)
+  } finally {
+    await page.close()
+  }
+}
+
+const confirmRows: ConfirmRow[] = [
+  {
+    name: 'a superseded version with nothing below it: refused at once, with no dialog',
+    served: { current: 1, pending: [2, 3] },
+    run: async (at) => {
+      const { attention, page } = at
+      // On a phone the message must be on screen too.
+      await page.setViewportSize({ width: 375, height: 812 })
+      const reload = heldUntilReleased()
+      at.refusal = confirmConflicts.superseded
+      const sending = heldUntilReleased()
+      at.holdConfirm = sending.held
+      at.log.length = 0
+      await at.confirm(2).dblclick()
+      await expect(attention.getByRole('button', { name: 'Confirming…' })).toBeDisabled()
+      for (const other of ['Confirm version 3', 'Revise', 'Dismiss'])
+        for (const control of await attention.getByRole('button', { name: other, exact: true }).all())
+          await expect(control, `${other} waits for the confirm`).toBeDisabled()
+      at.holdRead = reload.held
+      at.served = { current: 4, pending: [5, 6], retired: [2, 3] }
+      sending.release()
+      await expect(attention).toContainText(
+        'This requirement version was superseded by a newer confirmed version and can no longer be confirmed.',
+      )
+      await expect(at.confirm(3), 'nothing acts before the document is read again').toBeDisabled()
+      reload.release()
+      // The reload removes the row of the refused version, not its message.
+      await expect(at.confirm(6)).toBeEnabled()
+      await expect(attention).not.toContainText('Version 2 is waiting for you')
+      const message = page.getByRole('alert').filter({ hasText: confirmConflicts.superseded.shown })
+      await expect(message).toBeInViewport()
+      await expect(message).toBeFocused()
+      expect(at.log).toEqual(['confirm 2', 'read'])
+      expect(at.posts).toEqual([at.sent(2, 1)])
+      expect(await at.dialogs(), 'a confirm that dismisses nothing opens no dialog').toEqual([])
+      at.refusal = undefined
+      at.holdConfirm = undefined
+      await at.open(6, [5])
+      await expect(message, 'a new act removes the old message').toHaveCount(0)
+      await at.send.click()
+      await expect(at.dialog).toHaveCount(0)
+      expect(at.posts).toEqual([at.sent(2, 1), at.sent(6, 4)])
+      expect(await at.dialogs()).toEqual(['Confirm version 6 of Retry behavior'])
+    },
+  },
+  {
+    name: 'an If-Match race: the reason, one reload, and the new versions in the next dialog',
+    served: { current: 1, pending: [2, 3] },
+    run: async (at) => {
+      at.log.length = 0
+      at.refusal = confirmConflicts.changed
+      const sending = heldUntilReleased()
+      at.holdConfirm = sending.held
+      await at.open(3, [2])
+      await at.note.fill('Out of date.')
+      await at.send.dblclick()
+      await expect(at.send).toHaveText('Confirming…')
+      await expect(at.send).toBeDisabled()
+      await expect(at.dialog.getByRole('button', { name: 'Cancel' })).toBeDisabled()
+      await at.page.keyboard.press('Escape')
+      await at.page.mouse.click(4, 4)
+      await expect(at.note, 'the dialog stays while the confirm runs').toHaveValue('Out of date.')
+      at.served = { current: 2, pending: [3, 4] }
+      sending.release()
+      await at.expectRefused(3, confirmConflicts.changed.shown)
+      await expect(at.confirm(4)).toBeAttached()
+      expect(at.log).toEqual(['confirm 3', 'read'])
+      expect(at.posts).toEqual([at.sent(3, 1, 'Out of date.')])
+      await at.dialog.getByRole('button', { name: 'Close' }).click()
+      await expect(at.dialog).toHaveCount(0)
+      await expect(at.confirm(3)).toBeFocused()
+      at.refusal = undefined
+      at.holdConfirm = undefined
+      await at.open(4, [3])
+      expect(at.posts, 'nothing sent the refused confirm again').toHaveLength(1)
+      await at.send.click()
+      await expect(at.dialog).toHaveCount(0)
+      await expect(at.attention).toContainText('Nothing needs your attention')
+      expect(at.posts).toEqual([at.sent(3, 1, 'Out of date.'), at.sent(4, 2)])
+      expect(await at.dialogs()).toEqual(['Confirm version 3 of Retry behavior', 'Confirm version 4 of Retry behavior'])
+    },
+  },
+  {
+    name: 'a confirm that dismisses an earlier version: the note, then the attach offer',
+    served: { current: 1, pending: [2, 3] },
+    run: async (at) => {
+      at.candidates = [{ id: 'paused-task', title: 'Paused at a checkpoint' }]
+      at.log.length = 0
+      for (const way of ['Cancel', 'Close', 'Escape']) {
+        await at.open(3, [2])
+        await at.note.fill('Never sent.')
+        if (way === 'Cancel') await at.dialog.getByRole('button', { name: 'Cancel' }).click()
+        else if (way === 'Close') await at.page.mouse.click(4, 4)
+        else await at.page.keyboard.press('Escape')
+        await expect(at.dialog).toHaveCount(0)
+        await expect(at.confirm(3), way).toBeFocused()
+      }
+      expect({ posts: at.posts, log: at.log }, 'leaving the dialog sends and reads nothing').toEqual({
+        posts: [],
+        log: [],
+      })
+      await at.open(3, [2])
+      const shots = process.env.CONVEYOR_SCREENSHOT_DIR
+      await at.note.fill('  Version 3 covers the same change.\n\nSee the review.  ')
+      if (shots)
+        for (const [width, height] of [
+          [375, 812],
+          [1280, 900],
+        ]) {
+          await at.page.setViewportSize({ width, height })
+          await at.page.screenshot({ path: `${shots}/confirm-requirement-${width}.png`, animations: 'disabled' })
+        }
+      await at.send.click()
+      const offer = at.page.getByRole('dialog', { name: 'Attach confirmed requirement' })
+      await expect(offer).toContainText('Paused at a checkpoint')
+      expect(at.posts).toEqual([at.sent(3, 1, 'Version 3 covers the same change.\n\nSee the review.')])
+      await expect.poll(() => [...at.log].sort()).toEqual(['candidates', 'confirm 3', 'read'])
+      expect(at.served).toEqual({ current: 3, pending: [], retired: [2] })
+    },
+  },
+  {
+    name: 'no earlier version waits: one confirm, with no dialog and no note',
+    served: { current: 1, pending: [2] },
+    run: async (at) => {
+      at.log.length = 0
+      await at.confirm(2).click()
+      await expect(at.attention).toContainText('Nothing needs your attention')
+      expect(at.posts).toEqual([at.sent(2, 1)])
+      expect(await at.dialogs()).toEqual([])
+      expect(at.served).toEqual({ current: 2, pending: [], retired: [] })
+    },
+  },
+  {
+    name: 'every earlier version that waits is listed, and a dismissed one is not; a blank note is no note',
+    served: { current: 1, pending: [3, 4, 5], retired: [2] },
+    run: async (at) => {
+      await at.open(5, [3, 4])
+      await at.note.fill(' \t\n\u00a0 ')
+      await at.send.click()
+      await expect(at.attention).toContainText('Nothing needs your attention')
+      expect(at.posts).toEqual([at.sent(5, 1)])
+    },
+  },
+  {
+    name: 'a pasted note of 2,001 characters keeps 2,000, and an emoji counts once',
+    served: { current: 1, pending: [2, 3] },
+    run: async (at) => {
+      await at.open(3, [2])
+      const kept = `${'a'.repeat(1999)}\u{1F600}`
+      await at.note.focus()
+      await at.page.evaluate((text) => document.execCommand('insertText', false, text), `${kept}x`)
+      await expect(at.dialog.getByText('2000 / 2000 characters')).toBeVisible()
+      await expect(at.note).toHaveValue(kept)
+      await at.send.click()
+      await expect(at.dialog).toHaveCount(0)
+      expect(at.posts).toEqual([at.sent(3, 1, kept)])
+    },
+  },
+  {
+    name: 'a refusal whose reload fails: the reason stays, and nothing acts until a read succeeds',
+    served: { current: 1, pending: [2, 3] },
+    run: async (at) => {
+      await at.page.setViewportSize({ width: 375, height: 812 })
+      at.refusal = confirmConflicts.changed
+      await at.open(3, [2])
+      at.failReads = true
+      at.served = { current: 2, pending: [3, 4] }
+      at.log.length = 0
+      await at.send.click()
+      await at.expectRefused(3, confirmConflicts.changed.shown)
+      const refresh = at.page.getByRole('button', { name: 'Refresh', exact: true, includeHidden: true })
+      await expect(refresh).toHaveCount(1)
+      await at.expectRefused(3, confirmConflicts.changed.shown)
+      await at.dialog.getByRole('button', { name: 'Close' }).click()
+      const failure = at.page.getByRole('alert').filter({ hasText: 'The document store is busy.' })
+      await expect(failure).toBeInViewport()
+      await expect(at.heading).toBeFocused()
+      await expect(at.page.getByRole('button', { name: /^Confirm version/ })).toHaveCount(0)
+      at.failReads = false
+      at.refusal = undefined
+      await refresh.click()
+      await expect(failure).toHaveCount(0)
+      expect(at.log).toEqual(['confirm 3', 'failed read', 'failed read', 'read'])
+      await at.open(4, [3])
+      await at.send.click()
+      await expect(at.dialog).toHaveCount(0)
+      expect(at.posts).toEqual([at.sent(3, 1), at.sent(4, 2)])
+    },
+  },
+  {
+    name: 'another person acts while the dialog is open: it closes, or the server refuses',
+    served: { current: 1, pending: [2, 3] },
+    run: async (at) => {
+      await at.open(3, [2])
+      await at.note.fill('Still here.')
+      at.log.length = 0
+      await at.refresh()
+      expect(at.log).toEqual(['read'])
+      await expect(at.note, 'a reload with the same versions keeps the note').toHaveValue('Still here.')
+      at.served = { current: 1, pending: [2, 3, 4] }
+      await at.refresh()
+      await expect(at.dialog, 'an uploaded version changes the set').toHaveCount(0)
+      expect(at.posts).toEqual([])
+      await at.open(4, [2, 3])
+      at.served = { ...at.served, archived: true }
+      at.refusal = confirmConflicts.archived
+      await at.send.click()
+      await at.expectRefused(4, confirmConflicts.archived.shown)
+      await expect(at.page.getByText('This requirement is archived.', { exact: true })).toBeAttached()
+      await at.expectRefused(4, confirmConflicts.archived.shown)
+      await at.dialog.getByRole('button', { name: 'Close' }).click()
+      await expect(at.heading).toBeFocused()
+      await expect(at.page.getByRole('button', { name: /^Confirm version/ })).toHaveCount(0)
+      expect(at.posts).toEqual([at.sent(4, 1)])
+    },
+  },
+]
 
 test('requirements and planning render fetch failures instead of indefinite loading', async ({ page }) => {
   await initShell(page)

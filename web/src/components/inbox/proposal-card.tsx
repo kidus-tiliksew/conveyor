@@ -1,10 +1,8 @@
-import { useMutation, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { Check, X } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import {
-  confirmRequirementVersion,
-  confirmSystemDesignVersion,
   dismissRequirementVersion,
   dismissSystemDesignVersion,
   fetchRequirement,
@@ -13,9 +11,10 @@ import {
 } from '../../lib/api'
 import { errorMessage } from '../../lib/errors'
 import type { MutationWorkspace } from '../../lib/query-keys'
-import type { InboxItem, PendingProposal } from '../../lib/types'
+import type { InboxItem, PendingProposal, RequirementView, SystemDesignView } from '../../lib/types'
 import { relativeTime } from '../../lib/utils'
 import { useWorkspaceCapability, useWorkspaceSelection } from '../app-shell'
+import { ConfirmAlert, confirmTriggerKey, useVersionConfirm } from '../documents/version-confirm-dialog'
 import { VersionDismissDialog } from '../documents/version-dismiss-dialog'
 import { type ReviseTarget, VersionReviseDialog } from '../documents/version-revise-dialog'
 import { Button } from '../ui/button'
@@ -52,11 +51,27 @@ interface DismissalOpening {
   version: number
 }
 
+function readDocument(
+  { tier, id }: Pick<PendingProposal, 'tier' | 'id'>,
+  workspace: string,
+  signal?: AbortSignal,
+): Promise<RequirementView | SystemDesignView> {
+  return tier === 'requirement' ? fetchRequirement(id, workspace, signal) : fetchSystemDesign(id, workspace, signal)
+}
+
 // The document pages use the same test: with nothing confirmed, dismissing the
 // only pending version leaves the document with no version to show.
 async function dismissalArchivesDocument({ workspace, tier, id }: DismissalOpening) {
-  const view = await (tier === 'requirement' ? fetchRequirement(id, workspace) : fetchSystemDesign(id, workspace))
+  const view = await readDocument({ tier, id }, workspace)
   return !view.current_version && view.pending_versions.length === 1
+}
+
+// The versions a confirm depends on, both taken from one read. An answer
+// without them fails the read instead of confirming on a guess.
+function confirmVersions(view: RequirementView | SystemDesignView) {
+  const document = 'requirement' in view ? view.requirement : view.document
+  if (!document || !Array.isArray(view.pending_versions)) throw new Error('Could not load this document.')
+  return { expected: document.current_version ?? 0, pending: view.pending_versions }
 }
 
 // The selected pending document proposal in the Inbox's detail view
@@ -68,9 +83,9 @@ async function dismissalArchivesDocument({ workspace, tier, id }: DismissalOpeni
 // `onActed` runs after a confirm or dismiss succeeds and when the Revise
 // dialog closes; the page moves the selection only if the item then leaves
 // (AC-2.10). The acts keep the retired pending-proposals queue's
-// rules: Confirm reads the document's current version first and confirms
-// against it; Requirement and System Design Dismiss ask why, Decision Dismiss
-// sends at once; without confirm_documents, or for a tier this client does not
+// rules: Confirm reads the document first, confirms against the current
+// version of that read, and asks before it dismisses earlier versions;
+// Requirement and System Design Dismiss ask why, Decision Dismiss sends at once; without confirm_documents, or for a tier this client does not
 // know, the card is read-only. `sentence` is the server's multi-version note.
 export function ProposalDetail({
   item,
@@ -118,42 +133,74 @@ export function ProposalDetail({
   }
   const dismissing = dismissal.state !== 'closed'
   const [reviseTarget, setReviseTarget] = useState<ReviseTarget | null>(null)
+  const refreshProposals = (acted: string) =>
+    Promise.all([
+      client.invalidateQueries({ queryKey: nextActionsQueryKey(acted) }),
+      client.invalidateQueries({ queryKey: ['pending-proposals', acted] }),
+      client.invalidateQueries({ queryKey: ['activity', acted] }),
+      client.invalidateQueries({ queryKey: ['task', acted] }),
+      client.invalidateQueries({ queryKey: ['requirements', acted] }),
+      client.invalidateQueries({ queryKey: ['system-designs', acted] }),
+      client.invalidateQueries({ queryKey: ['decisions', acted] }),
+    ])
   const resolve = useMutation({
     onMutate: (): MutationWorkspace => ({ workspace }),
     mutationFn: async ({ action, note }: { action: 'confirm' | 'dismiss'; note?: string }) => {
       if (proposal.tier === 'decision') return resolveDecision(workspace, proposal.id, action)
-      if (proposal.version == null) throw new Error('The proposal did not include a version.')
-      if (proposal.tier === 'requirement') {
-        if (action === 'dismiss') return dismissRequirementVersion(workspace, proposal.id, proposal.version, note)
-        const view = await fetchRequirement(proposal.id, workspace)
-        return confirmRequirementVersion(
-          workspace,
-          proposal.id,
-          proposal.version,
-          view.requirement.current_version ?? 0,
-        )
-      }
-      if (action === 'dismiss') return dismissSystemDesignVersion(workspace, proposal.id, proposal.version, note)
-      const view = await fetchSystemDesign(proposal.id, workspace)
-      return confirmSystemDesignVersion(workspace, proposal.id, proposal.version, view.document.current_version ?? 0)
+      if (proposal.version == null || action === 'confirm') throw new Error('The proposal did not include a version.')
+      return proposal.tier === 'requirement'
+        ? dismissRequirementVersion(workspace, proposal.id, proposal.version, note)
+        : dismissSystemDesignVersion(workspace, proposal.id, proposal.version, note)
     },
     onSuccess: (_, variables) => {
       if (variables.action === 'dismiss') closeDismissal()
       onActed()
     },
-    onSettled: async (_data, _error, _variables, context) => {
-      const acted = context?.workspace ?? workspace
-      await Promise.all([
-        client.invalidateQueries({ queryKey: nextActionsQueryKey(acted) }),
-        client.invalidateQueries({ queryKey: ['pending-proposals', acted] }),
-        client.invalidateQueries({ queryKey: ['activity', acted] }),
-        client.invalidateQueries({ queryKey: ['task', acted] }),
-        client.invalidateQueries({ queryKey: ['requirements', acted] }),
-        client.invalidateQueries({ queryKey: ['system-designs', acted] }),
-        client.invalidateQueries({ queryKey: ['decisions', acted] }),
-      ])
-    },
+    onSettled: (_data, _error, _variables, context) => refreshProposals(context?.workspace ?? workspace),
   })
+  // Follows the preview's own read and starts none. It shows when a reload
+  // changes the versions, and when a read succeeds again after a refusal.
+  const previewKey = [proposal.tier === 'requirement' ? 'requirement' : 'system-design', workspace, proposal.id]
+  const preview = useQuery<RequirementView | SystemDesignView>({
+    queryKey: previewKey,
+    queryFn: ({ signal }) => readDocument(proposal, workspace, signal),
+    enabled: false,
+  })
+  const previewed = preview.data
+  const place = `inbox:${workspace}:${proposal.tier}:${proposal.id}:${proposal.version ?? 0}`
+  const confirm = useVersionConfirm({
+    place,
+    allowed: canConfirmDocuments,
+    shown:
+      previewed?.pending_versions && !preview.isError
+        ? { ...confirmVersions(previewed), at: preview.dataUpdatedAt }
+        : undefined,
+    document: preview,
+    onConfirmed: onActed,
+    refresh: (target) =>
+      Promise.all([
+        refreshProposals(target.workspace),
+        client.invalidateQueries({
+          queryKey: [target.kind === 'requirement' ? 'requirement' : 'system-design', target.workspace, target.id],
+          exact: true,
+        }),
+      ]),
+  })
+  const startConfirm = () => {
+    resolve.reset()
+    const { tier, id, title, version } = proposal
+    if (tier === 'decision' || version == null) return resolve.mutate({ action: 'confirm' })
+    // Each opening reads the document itself, so the dialog never lists
+    // versions from the preview's older answer.
+    confirm.start({
+      workspace,
+      kind: tier,
+      id,
+      title,
+      version,
+      versions: async () => confirmVersions(await readDocument(proposal, workspace)),
+    })
+  }
   const action = resolve.isPending ? resolve.variables?.action : undefined
   const known = knownTier(proposal.tier)
   const canAct = canConfirmDocuments && known
@@ -167,6 +214,7 @@ export function ProposalDetail({
       aria-label={proposal.title}
       className="flex min-h-0 min-w-0 flex-1 flex-col rounded-xl border border-border bg-card md:overflow-hidden"
     >
+      {confirm.dialog}
       {reviseTarget && (
         <VersionReviseDialog
           target={reviseTarget}
@@ -210,7 +258,12 @@ export function ProposalDetail({
             </time>
           )}
         </div>
-        <h2 data-detail-title tabIndex={-1} className="break-words text-lg font-semibold leading-snug outline-none">
+        <h2
+          data-detail-title
+          data-confirm-heading={place}
+          tabIndex={-1}
+          className="break-words text-lg font-semibold leading-snug outline-none"
+        >
           <InlineMarkdown>{proposal.title}</InlineMarkdown>
         </h2>
         <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted">
@@ -228,17 +281,42 @@ export function ProposalDetail({
         {resolve.error && !dismissing && (
           <p className="text-xs text-failure">{errorMessage(resolve.error, 'Could not resolve this proposal.')}</p>
         )}
-        {canAct && (
+        {confirm.notice && (
+          <div>
+            <p className="text-xs font-medium">{confirm.notice.title}</p>
+            {confirm.notice.body}
+          </div>
+        )}
+        {canAct && (confirm.phase === 'reading' || confirm.phase === 'failed') && (
+          <div className="flex flex-wrap items-center gap-2">
+            {confirm.failure ? (
+              <ConfirmAlert className="min-w-0 flex-1 text-xs text-failure">{confirm.failure}</ConfirmAlert>
+            ) : (
+              <p role="status" className="min-w-0 flex-1 text-xs text-muted">
+                Checking versions…
+              </p>
+            )}
+            <Button size="sm" variant="secondary" onClick={confirm.close}>
+              Cancel
+            </Button>
+          </div>
+        )}
+        {canAct && confirm.phase !== 'reading' && confirm.phase !== 'failed' && (
           <div className="flex flex-wrap items-center gap-2">
             <Button
               size="sm"
               className="max-md:flex-1"
               data-shortcut="c"
-              disabled={resolve.isPending}
-              onClick={() => resolve.mutate({ action: 'confirm' })}
+              data-confirm-trigger={
+                proposal.tier === 'decision'
+                  ? undefined
+                  : confirmTriggerKey(proposal.tier, proposal.id, proposal.version)
+              }
+              disabled={resolve.isPending || confirm.busy}
+              onClick={startConfirm}
             >
               <Check />
-              {action === 'confirm' ? 'Confirming…' : 'Confirm'}
+              {action === 'confirm' || confirm.sending ? 'Confirming…' : 'Confirm'}
             </Button>
             <Kbd>c</Kbd>
             {canRevise && (
@@ -247,7 +325,7 @@ export function ProposalDetail({
                 variant="secondary"
                 className="max-md:flex-1"
                 data-shortcut="r"
-                disabled={resolve.isPending}
+                disabled={resolve.isPending || confirm.busy}
                 onClick={() =>
                   setReviseTarget({
                     id: proposal.id,
@@ -266,7 +344,7 @@ export function ProposalDetail({
               variant="ghost"
               className="max-md:flex-1"
               data-shortcut="d"
-              disabled={resolve.isPending}
+              disabled={resolve.isPending || confirm.busy}
               onClick={() => {
                 resolve.reset()
                 if (proposal.tier === 'decision') resolve.mutate({ action: 'dismiss' })
