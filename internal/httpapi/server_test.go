@@ -5042,8 +5042,6 @@ func TestTaskDetailProjectionPreservesOperationalJSON(t *testing.T) {
 }
 
 func TestTaskDetailAuditSnapshots(t *testing.T) {
-	// Seed the reported event/order shape. All timing and size observations here
-	// are memory-store tests, not live deployment performance measurements.
 	t.Run("real clock without a fixture time", func(t *testing.T) {
 		// Every other caller of the memory store must still get the real time.
 		ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
@@ -5078,6 +5076,8 @@ func TestTaskDetailAuditSnapshots(t *testing.T) {
 			}
 		}
 	})
+	// Seed the reported event/order shape. All timing and size observations here
+	// are memory-store tests, not live deployment performance measurements.
 	var smallProjectionSize int
 	for _, snapshotSize := range []int{500_000, 1_000_000} {
 		t.Run(strconv.Itoa(snapshotSize), func(t *testing.T) {
