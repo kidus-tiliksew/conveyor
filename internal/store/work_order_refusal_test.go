@@ -2,6 +2,7 @@ package store
 
 import (
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -174,8 +175,8 @@ func TestWorkOrderRefusalTable(t *testing.T) {
 		// Independence and reported models.
 		{"self review", ReviewNotIndependentRefusal(base, cause), RefusalReviewNotIndependent, core.RefusalAnyAgent, OpClaim, cause, `claim_work_order({"work_order_id":"ord-1"})`, nil, ""},
 		{"risk independence", RiskNotIndependentRefusal(base, ErrRiskOrderNotIndependent), RefusalRiskNotIndependent, core.RefusalAnyAgent, OpClaim, ErrRiskOrderNotIndependent, `claim_work_order({"work_order_id":"ord-1"})`, nil, ""},
-		{"blank reported model", ReviewSeatModelClaimRefusal(base, " ", modelErr), RefusalReviewModelMissing, core.RefusalThisAgent, OpClaim, ErrReviewSeatModelNotDistinct, `claim_work_order({"work_order_id":"ord-1"})`, nil, ""},
-		{"model another seat holds", ReviewSeatModelClaimRefusal(base, "model-a", modelErr), RefusalReviewSeatModelNotDistinct, core.RefusalAnyAgent, OpClaim, ErrReviewSeatModelNotDistinct, `claim_work_order({"work_order_id":"ord-1"})`, nil, "model-a"},
+		{"blank reported model", ReviewSeatModelClaimRefusal(base, " ", modelErr), RefusalReviewModelMissing, core.RefusalThisAgent, OpClaim, ErrReviewSeatModelNotDistinct, "", nil, ""},
+		{"model another seat holds", ReviewSeatModelClaimRefusal(base, "model-a", modelErr), RefusalReviewSeatModelNotDistinct, core.RefusalThisAgent, OpClaim, ErrReviewSeatModelNotDistinct, "", nil, "model-a"},
 
 		// Crate branch.
 		{"store without crates", CrateStoreUnavailableRefusal(base, "crate-1", cause), RefusalCrateStoreUnavailable, core.RefusalOperator, OpClaim, cause, "", nil, "crate-1"},
@@ -196,6 +197,42 @@ func TestWorkOrderRefusalTable(t *testing.T) {
 		// Release input.
 		{"checkpoint not an object", ReleaseInputRefusal("ord-1", RefusalCheckpointInvalid, "The checkpoint is not a valid object.", "Fix.", cause), RefusalCheckpointInvalid, core.RefusalThisAgent, OpRelease, cause, `release_work_order({"work_order_id":"ord-1"})`, nil, ""},
 		{"release cause unsupported", ReleaseInputRefusal("ord-1", RefusalReleaseCauseInvalid, "The release cause is not a supported cause.", "Fix.", cause), RefusalReleaseCauseInvalid, core.RefusalThisAgent, OpRelease, cause, `release_work_order({"work_order_id":"ord-1"})`, nil, ""},
+	}
+	// The review seat refusals in full. Only the two model refusals tell the
+	// refused agent to stop, report, and exit, and they name no tool, so the
+	// agent finds nothing to call. The independence and accepted-seat rows
+	// keep the texts they had, and the independence row shows that a claim
+	// tool is visible in the same rendered texts when a step names one.
+	const stopReportExit = "Stop, report this refusal to the session that started you, and exit without releasing anything. "
+	exact := map[string]struct {
+		body             core.RefusalBody
+		toolSays, cliEnd string
+	}{
+		"blank reported model": {core.RefusalBody{
+			Error:     "review_model_missing",
+			Message:   "Review round 0 of task task-1 needs the reported model of each seat, and this claim reports none. The other seats of the round report no model.",
+			Unchanged: "This call did not grant a claim.",
+			NextStep:  &core.RefusalStep{Actor: "this_agent", Text: stopReportExit + "For the starting session: a reviewer whose harness reports its model can claim review seat ord-1."},
+		}, "", ""},
+		"model another seat holds": {core.RefusalBody{
+			Error:     "review_seat_model_not_distinct",
+			Message:   "Model model-a repeats the model of another seat of review round 0 of task task-1. The other seats of the round report no model.",
+			Unchanged: "This call did not grant a claim.",
+			NextStep:  &core.RefusalStep{Actor: "this_agent", Text: stopReportExit + "For the starting session: a reviewer on a different model can claim review seat ord-1."},
+		}, "", ""},
+		"self review": {core.RefusalBody{
+			Error:     "review_not_independent",
+			Message:   "This session or client token already claimed the implementation or another seat of this review round of task task-1.",
+			Unchanged: "This call did not grant a claim.",
+			NextStep: &core.RefusalStep{Actor: "any_agent", Text: "An independent session with a new session_id and a new client_token can claim review seat ord-1.",
+				Tool: `claim_work_order({"work_order_id":"ord-1"}) then get_work_order({"work_order_id":"ord-1"})`},
+		}, ` (tool claim_work_order({"work_order_id":"ord-1"}) then get_work_order({"work_order_id":"ord-1"}))`,
+			` (claim_work_order({"work_order_id":"ord-1"}) then get_work_order({"work_order_id":"ord-1"}))`},
+		"accepted review seat": {core.RefusalBody{
+			Error:     "review_verdict_recorded",
+			Message:   "Review seat ord-1 already has an accepted verdict.",
+			Unchanged: `This call did not release the order. This agent must stop. There is no next step for this agent. Read get_task_status({"task_id":"task-1"}) to see what the task awaits.`,
+		}, "", ""},
 	}
 	messages := map[string]string{}
 	for _, row := range rows {
@@ -257,12 +294,34 @@ func TestWorkOrderRefusalTable(t *testing.T) {
 			if strings.Contains(refusal.Message+refusal.Unchanged+text, "claimant_id is required") || strings.Contains(text, "requires redispatch") || strings.Contains(text, "operator recovery is required") {
 				t.Fatalf("text keeps a retired sentence: %s", text)
 			}
+			want, ok := exact[row.name]
+			if !ok {
+				return
+			}
+			delete(exact, row.name)
+			if !reflect.DeepEqual(body, want.body) {
+				t.Fatalf("refusal = %+v step %+v, want %+v step %+v", body, body.NextStep, want.body, want.body.NextStep)
+			}
+			said, printed := want.body.Error+": "+want.body.Message+" "+want.body.Unchanged, want.body.Message+" "+want.body.Unchanged
+			if want.body.NextStep != nil {
+				next := " Next: " + map[core.RefusalActor]string{"this_agent": "You", "any_agent": "Another agent"}[want.body.NextStep.Actor] + ": " + want.body.NextStep.Text
+				said, printed = said+next+want.toolSays, printed+next+want.cliEnd
+			}
+			if text != said {
+				t.Fatalf("tool text = %q, want %q", text, said)
+			}
+			if got := body.CommandText(); got != printed {
+				t.Fatalf("command text = %q, want %q", got, printed)
+			}
 		})
 		// AC-1.3: two causes never share a text.
 		if prior, ok := messages[row.err.Error()]; ok && prior != row.code {
 			t.Errorf("codes %s and %s share the text %q", prior, row.code, row.err.Error())
 		}
 		messages[row.err.Error()] = row.code
+	}
+	if len(exact) != 0 {
+		t.Errorf("no row checked these full texts: %v", exact)
 	}
 
 	// Exceptions keep their earlier answer and add no detail (AC-1.6;
