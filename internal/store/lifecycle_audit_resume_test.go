@@ -93,6 +93,12 @@ func auditTailFacts(m *memory) string {
 			saved := audit.states[entity]
 			facts = append(facts, saved.generation, saved.state)
 		}
+		var judged []string
+		for entity := range audit.judged {
+			judged = append(judged, string(entity.Space)+" "+entity.ID)
+		}
+		slices.Sort(judged)
+		facts = append(facts, judged)
 	}
 	raw, err := json.Marshal(facts)
 	if err != nil {
@@ -138,7 +144,7 @@ func (c auditTailCorrector) RecordLifecycleHistoryCorrections(ctx context.Contex
 	defer c.m.mu.Unlock()
 	audit := c.m.lifecycleAudits[auditTailWorkspace]
 	if audit == nil {
-		audit = &memoryLifecycleAudit{states: map[LifecycleAuditEntity]memoryLifecycleState{}, lengths: map[string]int{}, covered: map[string]int{}}
+		audit = newMemoryLifecycleAudit()
 	}
 	p := &memoryLifecyclePage{m: c.m, workspace: auditTailWorkspace, audit: audit, stage: c.m.stageLifecycleCorrectionLocked}
 	written, err := RunLifecycleAuditPage(ctx, auditTailWorkspace, LifecycleAuditPageFrom(ctx), c.wrap(p))
@@ -308,8 +314,8 @@ func TestAuditTailHidden(t *testing.T) {
 	}
 }
 
-// TestAuditTailAtomic: a refused correction takes the page's states and mark
-// with it, and the next start writes all of them.
+// TestAuditTailAtomic: a refused correction takes the page's states, its mark
+// and what it judged with it, and the next start writes all of them.
 func TestAuditTailAtomic(t *testing.T) {
 	st, m, ctx := auditTailStore(t, "first", "second")
 	auditTailStart(t, ctx, st, 0)
@@ -317,6 +323,14 @@ func TestAuditTailAtomic(t *testing.T) {
 		if err := st.AppendEvent(ctx, auditTailMove(0, id, 1, core.TaskRunning, core.TaskClaiming, "")); err != nil {
 			t.Fatal(err)
 		}
+	}
+	// The refused page is also the first one that judges this order.
+	order := LifecycleAuditEntity{Space: core.WorkOrderLifecycle, ID: "order"}
+	if err := st.CreateJob(ctx, core.Job{ID: order.ID, TaskID: "first", Stage: core.StageImplement, State: core.JobPending}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AppendEvent(ctx, core.Event{TaskID: "first", JobID: order.ID, Kind: "work_order.created", Payload: core.JSONPayload(map[string]any{"state": core.WorkOrderQueued})}); err != nil {
+		t.Fatal(err)
 	}
 	before, refused, staged := auditTailFacts(m), errors.New("refused"), 0
 	page := &LifecycleAuditPage{passes: new(int)}
@@ -350,7 +364,132 @@ func TestAuditTailAtomic(t *testing.T) {
 	if got := auditTailCorrections(t, m); len(got) != 2 {
 		t.Fatalf("corrected events=%v, want 2", got)
 	}
+	if !m.lifecycleAudits[auditTailWorkspace].judged[order] {
+		t.Fatal("the committed page did not keep what it judged, so the comparisons above prove nothing")
+	}
 	requireAuditTailIdle(t, ctx, st)
+}
+
+// TestAuditTailVisits counts the events that the volatile store really looks at,
+// step by step, and not only those a step returns. After a complete check no
+// step of an ordinary change looks at an old event, whatever their number. A
+// full check looks at each one, so the counter does see old events.
+func TestAuditTailVisits(t *testing.T) {
+	type visits struct{ old, added int }
+	measure := func(t *testing.T, old int, change func(st Backend, ctx context.Context) int, full bool) map[LifecycleAuditStep]visits {
+		t.Helper()
+		st, m, ctx := auditTailStore(t, "task", "settled")
+		if err := st.CreateJob(ctx, core.Job{ID: "old-order", TaskID: "task", Stage: core.StageImplement, State: core.JobPending}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.AppendEvent(ctx, core.Event{TaskID: "task", JobID: "old-order", Kind: "work_order.created", Payload: core.JSONPayload(map[string]any{"state": core.WorkOrderQueued})}); err != nil {
+			t.Fatal(err)
+		}
+		for i := range old {
+			event := auditTailMove(0, "task", i, core.TaskRunning, core.TaskQueued, "stage.advance")
+			if i%2 == 1 {
+				event = auditTailMove(0, "task", i, core.TaskQueued, core.TaskRunning, "dispatch.start")
+			}
+			if err := st.AppendEvent(ctx, event); err != nil {
+				t.Fatal(err)
+			}
+		}
+		auditTailStart(t, ctx, st, 0)
+		requireAuditTailIdle(t, ctx, st)
+		audit, known := m.lifecycleAudits[auditTailWorkspace], map[int64]bool{}
+		for _, events := range m.events {
+			for _, event := range events {
+				known[event.ID] = true
+			}
+		}
+		corrections := change(st, ctx)
+		if full {
+			audit.mark = LifecycleAuditMark{}
+		}
+		// The observer hears of a step after it ended. What follows the last step
+		// is the commit.
+		steps, pending := map[LifecycleAuditStep]visits{}, visits{}
+		flush := func(step LifecycleAuditStep) {
+			total := steps[step]
+			steps[step] = visits{total.old + pending.old, total.added + pending.added}
+			pending = visits{}
+		}
+		audit.visit = func(event *core.Event) {
+			if known[event.ID] {
+				pending.old++
+			} else {
+				pending.added++
+			}
+		}
+		began := false
+		written, err := ResumeLifecycleHistoryCorrections(ctx, st, LifecycleAuditOptions{Observe: func(step LifecycleAuditStep, _ int) {
+			began = began || step == LifecycleAuditReadMaxID
+			flush(step)
+		}})
+		flush("commit")
+		audit.visit = nil
+		if err != nil || written != corrections || began != full {
+			t.Fatalf("written=%d err=%v full check=%t, want %d and %t", written, err, began, corrections, full)
+		}
+		requireAuditTailIdle(t, ctx, st)
+		return steps
+	}
+	appendAll := func(events ...core.Event) func(Backend, context.Context) int {
+		return func(st Backend, ctx context.Context) int {
+			t.Helper()
+			for _, event := range events {
+				if err := st.AppendEvent(ctx, event); err != nil {
+					t.Fatal(err)
+				}
+			}
+			return 0
+		}
+	}
+	additions := func(st Backend, ctx context.Context) int {
+		t.Helper()
+		if err := st.CreateTask(ctx, core.Task{ID: "new", Workspace: auditTailWorkspace, State: core.TaskRunning}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.CreateJob(ctx, core.Job{ID: "new-order", TaskID: "new", Stage: core.StageImplement, State: core.JobPending}); err != nil {
+			t.Fatal(err)
+		}
+		return appendAll(core.Event{TaskID: "new", JobID: "new-order", Kind: "work_order.created", Payload: core.JSONPayload(map[string]any{"state": core.WorkOrderQueued})})(st, ctx)
+	}
+	for _, c := range []struct {
+		name   string
+		change func(Backend, context.Context) int
+		asks   bool
+	}{
+		{"new task and order", additions, true},
+		{"known task", appendAll(auditTailMove(0, "settled", 1000, core.TaskRunning, core.TaskQueued, "stage.advance")), false},
+		{"known order", appendAll(core.Event{TaskID: "task", JobID: "old-order", Kind: "work_order.claimed"}), false},
+		{"unaudited event", appendAll(core.Event{TaskID: "settled", Kind: "fixture.unrelated"}), false},
+		{"violation", func(st Backend, ctx context.Context) int {
+			appendAll(auditTailMove(0, "settled", 1000, core.TaskRunning, core.TaskClaiming, ""))(st, ctx)
+			return 1
+		}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			short, long := measure(t, 8, c.change, false), measure(t, 512, c.change, false)
+			for step, seen := range long {
+				if seen.old != 0 {
+					t.Errorf("the step %s looked at %d old events", step, seen.old)
+				}
+			}
+			if !maps.Equal(short, long) || long[LifecycleAuditReadKeys].added == 0 {
+				t.Errorf("visits by step after 8 old events=%v and after 512=%v, want the same and the new events seen", short, long)
+			}
+			if _, asked := long[LifecycleAuditReadPrior]; asked != c.asks {
+				t.Errorf("steps=%v, want the question about earlier events=%t", long, c.asks)
+			}
+			t.Logf("visits by step after 512 old events: %v", long)
+		})
+	}
+	for _, old := range []int{8, 512} {
+		if seen := measure(t, old, additions, true); seen[LifecycleAuditReadHistory].old < old {
+			t.Errorf("a full check looked at %d old events, want at least %d: the counter misses old events", seen[LifecycleAuditReadHistory].old, old)
+		}
+	}
 }
 
 // TestAuditTailDamage: a mark or a state that cannot be trusted, and a counter

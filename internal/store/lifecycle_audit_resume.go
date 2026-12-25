@@ -960,6 +960,23 @@ type memoryLifecycleAudit struct {
 	// empty after any other mark. A task's events only ever join the end of its
 	// list, so every later event is behind that length.
 	covered map[string]int
+	// judged holds every task and order that a committed page judged an event
+	// of. It is kept apart from states, so a state that is gone is still missed,
+	// and no old event has to be read to find that out. The ledger only grows,
+	// so an entry stays right under every later mark.
+	judged map[LifecycleAuditEntity]bool
+	// visit, when a test sets it, receives each event that a page looks at.
+	visit func(*core.Event)
+}
+
+func newMemoryLifecycleAudit() *memoryLifecycleAudit {
+	return &memoryLifecycleAudit{states: map[LifecycleAuditEntity]memoryLifecycleState{}, lengths: map[string]int{}, covered: map[string]int{}, judged: map[LifecycleAuditEntity]bool{}}
+}
+
+func (a *memoryLifecycleAudit) visited(event *core.Event) {
+	if a.visit != nil {
+		a.visit(event)
+	}
 }
 
 type memoryLifecycleState struct {
@@ -982,7 +999,7 @@ type memoryLifecyclePage struct {
 func (m *memory) runLifecycleAuditPageLocked(ctx context.Context, workspace string, page *LifecycleAuditPage, stage func(PendingLifecycleCorrection) (core.Event, error)) (int, error) {
 	audit := m.lifecycleAudits[workspace]
 	if audit == nil {
-		audit = &memoryLifecycleAudit{states: map[LifecycleAuditEntity]memoryLifecycleState{}, lengths: map[string]int{}, covered: map[string]int{}}
+		audit = newMemoryLifecycleAudit()
 	}
 	p := &memoryLifecyclePage{m: m, workspace: workspace, audit: audit, stage: stage}
 	written, err := RunLifecycleAuditPage(ctx, workspace, page, p)
@@ -1009,6 +1026,7 @@ func (p *memoryLifecyclePage) commitLocked(ctx context.Context) {
 	}
 	for _, saved := range p.saved {
 		p.audit.states[saved.state.Entity] = saved
+		p.audit.judged[saved.state.Entity] = true
 	}
 	p.audit.mark = *p.mark
 	p.count()
@@ -1032,8 +1050,9 @@ func (p *memoryLifecyclePage) count() {
 			continue
 		}
 		events := p.m.events[id]
-		for _, event := range events[min(p.audit.lengths[id], len(events)):] {
-			counters.highest = max(counters.highest, event.ID)
+		for i := min(p.audit.lengths[id], len(events)); i < len(events); i++ {
+			p.audit.visited(&events[i])
+			counters.highest = max(counters.highest, events[i].ID)
 		}
 		p.audit.lengths[id] = len(events)
 		counters.count += int64(len(events))
@@ -1072,6 +1091,7 @@ func (p *memoryLifecyclePage) each(from map[string]int, pass func(*core.Event)) 
 		}
 		events := p.m.events[id]
 		for i := min(from[id], len(events)); i < len(events); i++ {
+			p.audit.visited(&events[i])
 			pass(&events[i])
 		}
 	}
@@ -1096,14 +1116,17 @@ func (p *memoryLifecyclePage) CountHistory(_ context.Context, through int64, cur
 	return count, nil
 }
 
-func (p *memoryLifecyclePage) CountPrior(_ context.Context, through int64, space core.LifecycleSpace, ids []string) (int64, error) {
+// CountPrior answers from what earlier pages judged, and reads no event. A
+// complete mark judged every audited event at or below its floor, so an entity
+// has one there exactly when a page judged it. Each such entity counts once: the
+// caller only asks whether there is any.
+func (p *memoryLifecyclePage) CountPrior(_ context.Context, _ int64, space core.LifecycleSpace, ids []string) (int64, error) {
 	count := int64(0)
-	p.each(nil, func(event *core.Event) {
-		entity, folded := lifecycleAuditEntityOf(event.TaskID, event.JobID, event.Kind)
-		if folded && event.ID <= through && entity.Space == space && slices.Contains(ids, entity.ID) {
+	for _, id := range ids {
+		if p.audit.judged[LifecycleAuditEntity{Space: space, ID: id}] {
 			count++
 		}
-	})
+	}
 	return count, nil
 }
 
