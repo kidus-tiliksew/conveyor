@@ -616,6 +616,27 @@ type auditTailDeadline struct {
 
 func (d auditTailDeadline) Deadline() (time.Time, bool) { return d.at, true }
 
+// TestAuditTailParts: a full check of thousands of events is one part with one
+// ordered read. This is the twin of the statement counts on both databases.
+func TestAuditTailParts(t *testing.T) {
+	reads := map[int]auditTailSteps{}
+	for _, count := range []int{8, 4000} {
+		st, _, ctx := auditTailStore(t, "task")
+		events := make([]core.Event, count)
+		for i := range events {
+			events[i] = auditTailMove(int64(i+1), "task", i, core.TaskRunning, core.TaskQueued, "stage.advance")
+			if i%2 == 1 {
+				events[i] = auditTailMove(int64(i+1), "task", i, core.TaskQueued, core.TaskRunning, "dispatch.start")
+			}
+		}
+		SeedEventsForTest(t, st, ctx, 0, events)
+		reads[count] = auditTailStart(t, ctx, st, 0)
+	}
+	if !slices.Equal(reads[8], reads[4000]) || !reads[8].full() {
+		t.Fatalf("a full check of 8 events took %v and one of 4000 took %v", reads[8], reads[4000])
+	}
+}
+
 // TestAuditTailSeeded compares repeated starts with one audit of the whole
 // history. The histories mix valid and invalid moves, damaged payloads, equal
 // times, orders on two tasks, events that arrive late in ID or in time, and

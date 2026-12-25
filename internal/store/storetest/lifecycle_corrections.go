@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -587,6 +588,13 @@ func startAudit(t *testing.T, x Fixture, want int) *auditTrace {
 	if err != nil || written != want {
 		t.Fatalf("the start wrote %d corrections, err=%v, want %d; steps=%v", written, err, want, trace.steps)
 	}
+	// An ordinary commit takes the counters last. A start does too, so nothing
+	// but its mark may follow the lock.
+	for i, step := range trace.steps {
+		if step == store.LifecycleAuditLockCounters && (i+1 >= len(trace.steps) || trace.steps[i+1] != store.LifecycleAuditSaveHead) {
+			t.Fatalf("the start locked the counters before another step: %v", trace.steps)
+		}
+	}
 	return trace
 }
 
@@ -806,6 +814,21 @@ func runAuditTailCost(t *testing.T, x Fixture) {
 	}
 }
 
+// enteredContext reports its first use. A store asks it for the workspace and
+// the actor before it does anything else.
+type enteredContext struct {
+	context.Context
+	entered func()
+}
+
+func (c enteredContext) Value(key any) any {
+	value := c.Context.Value(key)
+	if _, ok := value.(core.Actor); ok {
+		c.entered()
+	}
+	return value
+}
+
 // runAuditTailRace: two servers that start together record each violation once,
 // and the later one continues from the mark of the earlier one.
 func runAuditTailRace(t *testing.T, x Fixture) {
@@ -821,9 +844,9 @@ func runAuditTailRace(t *testing.T, x Fixture) {
 	// events. The second one begins only then.
 	reached, release := make(chan struct{}), make(chan struct{})
 	first, second := make(chan result, 1), make(chan result, 1)
-	run := func(done chan<- result, pause bool) {
+	run := func(ctx context.Context, done chan<- result, pause bool) {
 		trace := &auditTrace{}
-		written, err := store.ResumeLifecycleHistoryCorrections(correctionContext(x), x.Backend, store.LifecycleAuditOptions{Observe: func(step store.LifecycleAuditStep, rows int) {
+		written, err := store.ResumeLifecycleHistoryCorrections(ctx, x.Backend, store.LifecycleAuditOptions{Observe: func(step store.LifecycleAuditStep, rows int) {
 			trace.observe(step, rows)
 			if pause && step == store.LifecycleAuditReadHistory && trace.count(step) == 1 {
 				close(reached)
@@ -832,13 +855,15 @@ func runAuditTailRace(t *testing.T, x Fixture) {
 		}})
 		done <- result{written, err, trace}
 	}
-	go run(first, true)
+	go run(correctionContext(x), first, true)
 	select {
 	case <-reached:
 	case r := <-first:
 		t.Fatalf("the first start ended before it judged an event: %+v", r)
 	}
-	go run(second, false)
+	entered := make(chan struct{})
+	go run(enteredContext{correctionContext(x), sync.OnceFunc(func() { close(entered) })}, second, false)
+	<-entered
 	close(release)
 	a, b := <-first, <-second
 	requireOK(t, a.err)
