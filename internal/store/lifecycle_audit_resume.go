@@ -35,13 +35,20 @@ import (
 // lifecycleAuditFormat names the layout of the stored mark and states.
 const lifecycleAuditFormat = 1
 
-// LifecycleAuditPartEvents bounds the audited events one transaction of a full
+// lifecycleAuditPartEvents bounds the audited events one transaction of a full
 // check judges before it commits. Each further part repeats the ordered read of
-// the history, and SingleStore sorts the workspace for each one. The bound is
-// therefore far above the history of the largest known workspace, which reads
-// in one part, and it only limits how much an interrupted check repeats and how
-// many rows one transaction writes. The time share below is the usual limit.
-const LifecycleAuditPartEvents = 500_000
+// the history, and SingleStore sorts the workspace for each one, so parts must
+// be few. The largest known server held just under a million events of all kinds
+// when this limit was set, and its history is one part. The limit only bounds
+// how much an interrupted check repeats and how many rows one transaction
+// writes. The time share below usually ends a part first.
+const lifecycleAuditPartEvents = 1_000_000
+
+// lifecycleAuditDeltaEvents bounds the new events a start judges on their own.
+// They commit as a whole, so they have to fit into the start's time limit with a
+// wide margin. After more of them the full check is safer, because it can stop
+// and go on.
+const lifecycleAuditDeltaEvents = 250_000
 
 // lifecycleAuditClockEvents is how many events a part judges between two looks
 // at the clock.
@@ -89,7 +96,7 @@ const (
 // LifecycleAuditOptions are the limits of one start-up check. The zero value is
 // what the daemon uses.
 type LifecycleAuditOptions struct {
-	// PartEvents replaces LifecycleAuditPartEvents when it is positive.
+	// PartEvents replaces both limits on events when it is positive.
 	PartEvents int64
 	// Observe receives each step that finished, with the rows it read or wrote.
 	Observe func(step LifecycleAuditStep, rows int)
@@ -120,11 +127,11 @@ func (p *LifecycleAuditPage) observe(step LifecycleAuditStep, rows int) {
 	}
 }
 
-func (p *LifecycleAuditPage) partEvents() int64 {
+func (p *LifecycleAuditPage) limit(events int64) int64 {
 	if p.options.PartEvents > 0 {
 		return p.options.PartEvents
 	}
-	return LifecycleAuditPartEvents
+	return events
 }
 
 // LifecycleHistoryCorrector is the store method the start-up check calls.
@@ -559,9 +566,7 @@ func (r *lifecycleAuditRun) delta(ctx context.Context, head lifecycleAuditHead, 
 		// changed.
 		return 0, false, r.unmoved(ctx, now)
 	}
-	// A delta commits as a whole. One larger than a part takes the full check,
-	// which can stop and go on.
-	if growth > r.page.partEvents() {
+	if growth > r.page.limit(lifecycleAuditDeltaEvents) {
 		return 0, false, nil
 	}
 	if err := r.visible(ctx, before.position, now.position); err != nil {
@@ -713,7 +718,7 @@ func (r *lifecycleAuditRun) full(ctx context.Context, head *lifecycleAuditHead) 
 		head.MaxCorrected = max(head.MaxCorrected, key.EventID)
 	}
 	folder := newLifecycleAuditFolder(states)
-	limit, expired := r.page.partEvents(), lifecycleAuditShare(ctx, started)
+	limit, expired := r.page.limit(lifecycleAuditPartEvents), lifecycleAuditShare(ctx, started)
 	var judged int64
 	stopped, late, ordered := false, false, true
 	events := LifecycleAuditRange{Through: head.Floor}

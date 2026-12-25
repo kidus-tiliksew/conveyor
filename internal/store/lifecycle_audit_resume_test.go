@@ -635,6 +635,25 @@ func TestAuditTailParts(t *testing.T) {
 	if !slices.Equal(reads[8], reads[4000]) || !reads[8].full() {
 		t.Fatalf("a full check of 8 events took %v and one of 4000 took %v", reads[8], reads[4000])
 	}
+
+	// New events above the limit take the full check, and as many as the limit
+	// do not.
+	st, _, ctx := auditTailStore(t, "task")
+	auditTailStart(t, ctx, st, 0)
+	for _, count := range []int{3, 4} {
+		for range count {
+			if err := st.AppendEvent(ctx, core.Event{TaskID: "task", Kind: "fixture.new"}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var steps auditTailSteps
+		if _, err := ResumeLifecycleHistoryCorrections(ctx, st, LifecycleAuditOptions{PartEvents: 3, Observe: func(step LifecycleAuditStep, _ int) { steps = append(steps, step) }}); err != nil {
+			t.Fatal(err)
+		}
+		if steps.full() != (count > 3) {
+			t.Fatalf("%d new events with a limit of 3 took the steps %v", count, steps)
+		}
+	}
 }
 
 // TestAuditTailSeeded compares repeated starts with one audit of the whole
