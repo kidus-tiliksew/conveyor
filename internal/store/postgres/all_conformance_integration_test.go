@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"net/url"
 	"os"
 	"regexp"
 	"runtime"
@@ -161,6 +162,9 @@ func openFixtureSchema(databaseURL string) (*fixtureSchema, error) {
 		return nil, err
 	}
 	poolConfig.ConnConfig.RuntimeParams["search_path"] = f.name
+	// A handover empties the pools of tests that still run. A minimum size in
+	// the database URL would refill them while the reset starts.
+	poolConfig.MinConns, poolConfig.MinIdleConns = 0, 0
 	pool, err := pgxpool.NewWithConfig(ctx, poolConfig.Copy())
 	if err != nil {
 		return f, err
@@ -454,13 +458,12 @@ func (f *fixtureSchema) disconnect() error {
 }
 
 // finish closes a store when its test ends. Closing a pool waits for every
-// borrowed connection, so the wait is bounded.
+// borrowed connection, so the wait is bounded. An earlier failure does not
+// stop it: a test can leak from more than one store, and each leak is reported
+// and ended.
 func (f *fixtureSchema) finish(last *fixtureStore) error {
 	f.live = slices.DeleteFunc(f.live, func(open *fixtureStore) bool { return open == last })
 	closed := f.bounded(last.Close)
-	if f.broken != nil {
-		return nil
-	}
 	stores := []*fixtureStore{last}
 	if !closed {
 		return f.fail(f.leak(last.tag, stores, fmt.Sprintf("%d borrowed connections", last.pool.Stat().AcquiredConns())))
@@ -853,7 +856,19 @@ func (p *fixtureProbe) run(body func()) (panicked any) {
 // listener and settings end with it, and that a leak is refused with its
 // session and lock instead of a wait. It leaks on a schema of its own.
 func TestFixtureSessions(t *testing.T) {
-	f, err := openFixtureSchema(integrationDatabaseURL(t))
+	// A minimum pool size in the URL must not reach the fixture's pools.
+	databaseURL, err := url.Parse(integrationDatabaseURL(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	values := databaseURL.Query()
+	values.Set("pool_min_conns", "2")
+	values.Set("pool_min_idle_conns", "1")
+	databaseURL.RawQuery = values.Encode()
+	if config, err := pgxpool.ParseConfig(databaseURL.String()); err != nil || config.MinConns != 2 || config.MinIdleConns != 1 {
+		t.Fatalf("the URL sets no minimum pool size: %v", err)
+	}
+	f, err := openFixtureSchema(databaseURL.String())
 	if f != nil {
 		t.Cleanup(func() {
 			if err := f.drop(); err != nil {
@@ -901,6 +916,9 @@ func TestFixtureSessions(t *testing.T) {
 	t.Run("a clean handover", func(t *testing.T) {
 		probe := &fixtureProbe{TB: t}
 		first := f.open(probe)
+		if config := first.pool.Config(); config.MinConns != 0 || config.MinIdleConns != 0 {
+			t.Fatalf("the fixture's pool refills itself to %d connections, %d idle", config.MinConns, config.MinIdleConns)
+		}
 		first.ConfigureGitHubAppKeyEncryptionKey([]byte("fixture key"))
 		if !first.EnablePeers(ctx) || !first.peers.listening() {
 			t.Fatal("the first store does not listen")
@@ -1057,55 +1075,84 @@ func TestFixtureSessions(t *testing.T) {
 		}
 	})
 
-	// The test fails while it holds a connection of its extra store. The
-	// cleanups run in their real order, the extra store's first.
-	t.Run("a failed test with a borrowed extra connection", func(t *testing.T) {
-		f.closeLimit = 250 * time.Millisecond
-		defer func() { f.broken, f.closeLimit = nil, fixtureCloseLimit }()
-		probe := &fixtureProbe{TB: t}
-		type borrowed struct {
-			conn *pgxpool.Conn
-			tag  string
-			err  error
+	// The test fails while it holds a connection of its extra store, or of both
+	// its stores. The cleanups run in their real order, the extra store's first.
+	for _, both := range []bool{false, true} {
+		name := "a failed test with a borrowed extra connection"
+		if both {
+			name = "a failed test with borrowed connections of both stores"
 		}
-		held, ended := make(chan borrowed, 1), make(chan struct{})
-		go func() {
-			defer close(ended)
-			probe.run(func() {
-				extra := f.extraStore(probe, f.open(probe), nil)
-				conn, err := extra.pool.Acquire(ctx)
-				held <- borrowed{conn, f.live[len(f.live)-1].tag, err}
-				probe.Fatalf("the test failed")
-			})
-		}()
-		var got borrowed
-		select {
-		case got = <-held:
-		case <-ended:
-			t.Fatalf("the test never borrowed a connection: %q", probe.failures)
-		}
-		if got.err != nil {
-			t.Fatal(got.err)
-		}
-		pid := got.conn.Conn().PgConn().PID()
-		select {
-		case <-ended:
-		case <-time.After(fixtureCloseLimit):
-			got.conn.Release()
-			<-ended
-			t.Fatalf("the cleanup waited for borrowed session %d until the test released it", pid)
-		}
-		if live(pid) {
-			t.Fatalf("session %d outlived the refusal", pid)
-		}
-		got.conn.Release()
-		if report := strings.Join(probe.failures, "\n"); len(probe.failures) != 2 || probe.failures[0] != "the test failed" || !strings.Contains(report, "1 borrowed") || !strings.Contains(report, got.tag) || !strings.Contains(report, fmt.Sprintf("pid %d", pid)) {
-			t.Fatalf("report %q, want the failure and one refusal of session %d of %s", probe.failures, pid, got.tag)
-		}
-		if len(f.live) != 0 || query(`SELECT count(*) FROM pg_stat_activity WHERE starts_with(application_name,$1)`, f.name+":") != 0 {
-			t.Fatalf("%d stores or a session stayed open", len(f.live))
-		}
-	})
+		t.Run(name, func(t *testing.T) {
+			f.closeLimit = 250 * time.Millisecond
+			defer func() { f.broken, f.closeLimit = nil, fixtureCloseLimit }()
+			probe := &fixtureProbe{TB: t}
+			type borrowed struct {
+				conn *pgxpool.Conn
+				tag  string
+				err  error
+			}
+			held, ended := make(chan []borrowed, 1), make(chan struct{})
+			go func() {
+				defer close(ended)
+				probe.run(func() {
+					parent := f.open(probe)
+					stores := []*Store{f.extraStore(probe, parent, nil)}
+					if both {
+						stores = append(stores, parent)
+					}
+					var all []borrowed
+					for _, st := range stores {
+						conn, err := st.pool.Acquire(ctx)
+						all = append(all, borrowed{conn, st.pool.Config().ConnConfig.RuntimeParams["application_name"], err})
+					}
+					held <- all
+					probe.Fatalf("the test failed")
+				})
+			}()
+			var leaks []borrowed
+			select {
+			case leaks = <-held:
+			case <-ended:
+				t.Fatalf("the test never borrowed a connection: %q", probe.failures)
+			}
+			var pids []uint32
+			release := func() {
+				for _, leak := range leaks {
+					leak.conn.Release()
+				}
+			}
+			for _, leak := range leaks {
+				if leak.err != nil {
+					t.Fatal(leak.err)
+				}
+				pids = append(pids, leak.conn.Conn().PgConn().PID())
+			}
+			select {
+			case <-ended:
+			case <-time.After(fixtureCloseLimit):
+				release()
+				<-ended
+				t.Fatalf("the cleanup waited for borrowed sessions %v until the test released them", pids)
+			}
+			for _, pid := range pids {
+				if live(pid) {
+					t.Errorf("session %d outlived the refusal", pid)
+				}
+			}
+			release()
+			if len(probe.failures) != 1+len(leaks) || probe.failures[0] != "the test failed" {
+				t.Fatalf("report %q, want the failure and %d refusals", probe.failures, len(leaks))
+			}
+			for i, leak := range leaks {
+				if report := probe.failures[1+i]; !strings.Contains(report, "1 borrowed") || !strings.Contains(report, "["+leak.tag+" of ") || !strings.Contains(report, fmt.Sprintf("pid %d ", pids[i])) {
+					t.Fatalf("report %q, want a refusal of session %d of %s", report, pids[i], leak.tag)
+				}
+			}
+			if len(f.live) != 0 || query(`SELECT count(*) FROM pg_stat_activity WHERE starts_with(application_name,$1)`, f.name+":") != 0 {
+				t.Fatalf("%d stores or a session stayed open", len(f.live))
+			}
+		})
+	}
 
 	// Each case ends a test in one way. A test that cleans up ends its session,
 	// and one that does not is refused.
