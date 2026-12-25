@@ -526,8 +526,17 @@ func TestMemberLinkDeliveryMatrix(t *testing.T) {
 				}
 				var earlier core.IssuedSignInLink
 				if act.name != "grant" {
+					system := store.WithActor(t.Context(), store.SystemActor())
+					issue := func() (core.IssuedSignInLink, error) { return h.st.IssueSignInLink(system, act.email) }
+					if act.name == "resend" {
+						// A host link to an invited address records a resend of its
+						// own, and this case counts the operator's resend alone.
+						issue = func() (core.IssuedSignInLink, error) {
+							return h.st.IssueInvitationSignInLink(system, "alpha", act.email, store.SignInLinkInvitation)
+						}
+					}
 					var err error
-					if earlier, err = h.st.IssueSignInLink(store.WithActor(t.Context(), store.SystemActor()), act.email); err != nil {
+					if earlier, err = issue(); err != nil {
 						t.Fatal("issuing the earlier link failed")
 					}
 				}

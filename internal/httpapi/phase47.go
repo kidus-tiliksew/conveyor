@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/go-chi/chi/v5/middleware"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/workorder"
@@ -206,7 +205,7 @@ func (s *Server) recoveryOrderTaskID(r *http.Request) string {
 	order, err := s.WorkOrders.Store.GetWorkOrder(r.Context(), chi.URLParam(r, "id"))
 	if err != nil {
 		if !errors.Is(err, store.ErrNotFound) {
-			log.Printf("httpapi: store failure: request_id=%q method=%s path=%q error=%q", middleware.GetReqID(r.Context()), r.Method, r.URL.Path, redactedErrorLogText(err))
+			log.Printf("httpapi: store failure: request_id=%q method=%s path=%q error=%q", loggedRequestID(r), r.Method, loggedPath(r), redactedErrorLogText(err))
 		}
 		return ""
 	}

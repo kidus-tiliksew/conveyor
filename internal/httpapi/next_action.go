@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/go-chi/chi/v5/middleware"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/nextaction"
@@ -101,7 +100,7 @@ func (s *Server) writeTasks(w http.ResponseWriter, r *http.Request, page store.T
 		// nothing, so the read fails (req-operator-next-action AC-1.7;
 		// component-next-action invariant 1; component-http-api invariant 16).
 		logged, _ := redact.New(nil).Redact(err.Error())
-		log.Printf("task list next action: request_id=%q error=%q", middleware.GetReqID(r.Context()), logged)
+		log.Printf("task list next action: request_id=%q error=%q", loggedRequestID(r), logged)
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return
 	}
