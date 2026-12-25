@@ -8,7 +8,6 @@ import (
 	"strings"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/go-chi/chi/v5/middleware"
 
 	"github.com/kidus-tiliksew/conveyor/internal/companions"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
@@ -78,7 +77,7 @@ func writeCompanionError(w http.ResponseWriter, status int, code string) {
 // writeCompanionInternal logs a backend failure redacted with the request ID
 // and answers the generic 500 (DEC-105(1)).
 func writeCompanionInternal(w http.ResponseWriter, r *http.Request, what string, err error) {
-	log.Printf("httpapi: companion %s failed: request_id=%q method=%s path=%q error=%q", what, middleware.GetReqID(r.Context()), r.Method, r.URL.Path, redactedErrorLogText(err))
+	log.Printf("httpapi: companion %s failed: request_id=%q method=%s path=%q error=%q", what, loggedRequestID(r), r.Method, loggedPath(r), redactedErrorLogText(err))
 	writeCompanionError(w, http.StatusInternalServerError, "internal_error")
 }
 

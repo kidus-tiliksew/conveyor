@@ -493,16 +493,58 @@ func (s *Store) IssueSignInLink(ctx context.Context, email string) (core.IssuedS
 	if err != nil {
 		return core.IssuedSignInLink{}, err
 	}
+	host := &hostLinkAudit{}
 	return s.issueSignInLink(ctx, email, func(tx pgx.Tx) error {
-		var allowed bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM users WHERE email=$1 AND status='active') OR EXISTS(SELECT 1 FROM workspace_membership_invitations WHERE email=$1)`, email).Scan(&allowed); err != nil {
+		// One link turns every pending invitation into a role, also one to an
+		// archived workspace, so the read leaves none out. The assignment
+		// drops whatever an earlier attempt of the transaction collected.
+		rows, err := tx.Query(ctx, `SELECT workspace_id FROM workspace_membership_invitations WHERE email=$1 ORDER BY workspace_id`, email)
+		if err != nil {
 			return err
 		}
-		if !allowed {
+		if host.invitedTo, err = pgx.CollectRows(rows, pgx.RowTo[string]); err != nil {
+			return err
+		}
+		if len(host.invitedTo) > 0 {
+			return nil
+		}
+		var active bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM users WHERE email=$1 AND status='active')`, email).Scan(&active); err != nil {
+			return err
+		}
+		if !active {
 			return store.ErrNotFound
 		}
 		return nil
-	}, nil)
+	}, host, func(q *db.Queries) error {
+		// The resend names the actor of the call and no user, because nobody
+		// signs in to the server host.
+		actor := store.ActorFromContext(ctx)
+		for _, workspaceID := range host.invitedTo {
+			if err := store.RunIdentityTestHook(ctx, store.IdentityHookInvitationResentAudit); err != nil {
+				return err
+			}
+			if err := insertWorkspaceEvent(store.WithWorkspace(ctx, workspaceID), q, core.Event{
+				Kind: "workspace.invitation_resent", ActorID: actor.ID, ActorRole: actor.Role,
+				Payload: core.JSONPayload(map[string]any{"workspace_id": workspaceID, "email": email, "resent_by": actor.ID}),
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// hostLinkAudit is what a link issued on the server host records beyond the
+// link itself. A nil *hostLinkAudit is any other issuance: the first
+// invitation, an operator's resend or a recovery link. A value with no
+// workspaces is a host link for an active account that nobody invited, and
+// only that one marks its issue event with the host as its source.
+type hostLinkAudit struct {
+	// invitedTo holds the sorted IDs of the workspaces with a pending
+	// invitation for the address. The admission reads it once, and both the
+	// source mark and the resend events use that one list.
+	invitedTo []string
 }
 
 // IssueInvitationSignInLink issues a link only while workspaceID holds a
@@ -535,7 +577,7 @@ func (s *Store) IssueInvitationSignInLink(ctx context.Context, workspaceID, emai
 			return fmt.Errorf("%w: workspace membership invitation", store.ErrNotFound)
 		}
 		return store.RunIdentityTestHook(ctx, store.IdentityHookInvitationLinkLocked)
-	}, func(q *db.Queries) error {
+	}, nil, func(q *db.Queries) error {
 		if purpose != store.SignInLinkResend {
 			return nil
 		}
@@ -584,7 +626,7 @@ func (s *Store) IssueMemberRecoveryLink(ctx context.Context, workspaceID, userID
 		}
 		admitted = true
 		return nil
-	}, func(q *db.Queries) error {
+	}, nil, func(q *db.Queries) error {
 		if err := store.RunIdentityTestHook(ctx, store.IdentityHookRecoveryLinkAudit); err != nil {
 			return err
 		}
@@ -604,8 +646,9 @@ func (s *Store) IssueMemberRecoveryLink(ctx context.Context, workspaceID, userID
 
 // issueSignInLink holds the identity email lock, runs admit, rotates earlier
 // unredeemed links, stores the new hash, appends identity.signin_link_issued,
-// and then runs audit, all in one transaction.
-func (s *Store) issueSignInLink(ctx context.Context, email string, admit func(pgx.Tx) error, audit func(*db.Queries) error) (core.IssuedSignInLink, error) {
+// and then runs audit, all in one transaction. host is nil for every issuance
+// except the one on the server host, whose admit fills it.
+func (s *Store) issueSignInLink(ctx context.Context, email string, admit func(pgx.Tx) error, host *hostLinkAudit, audit func(*db.Queries) error) (core.IssuedSignInLink, error) {
 	id, err := randomIdentityID("sil", 12)
 	if err != nil {
 		return core.IssuedSignInLink{}, err
@@ -640,14 +683,15 @@ func (s *Store) issueSignInLink(ctx context.Context, email string, admit func(pg
 		if err := store.RunIdentityTestHook(ctx, store.IdentityHookSignInLinkStored); err != nil {
 			return err
 		}
+		payload := map[string]any{"signin_link_id": id, "email": email}
+		if host != nil && len(host.invitedTo) == 0 {
+			payload["source"] = "host"
+		}
 		actor := store.ActorFromContext(ctx)
-		if err := insertDeploymentEvent(ctx, q, db.InsertDeploymentEventParams{Kind: "identity.signin_link_issued", ActorID: actor.ID, ActorRole: string(actor.Role), PayloadJson: core.JSONPayload(map[string]any{"signin_link_id": id, "email": email}), At: pgtype.Timestamptz{Time: time.Now().UTC(), Valid: true}}); err != nil {
+		if err := insertDeploymentEvent(ctx, q, db.InsertDeploymentEventParams{Kind: "identity.signin_link_issued", ActorID: actor.ID, ActorRole: string(actor.Role), PayloadJson: core.JSONPayload(payload), At: pgtype.Timestamptz{Time: time.Now().UTC(), Valid: true}}); err != nil {
 			return err
 		}
-		if audit != nil {
-			return audit(q)
-		}
-		return nil
+		return audit(q)
 	})
 	if err != nil {
 		return core.IssuedSignInLink{}, err

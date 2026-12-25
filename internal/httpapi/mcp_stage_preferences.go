@@ -9,8 +9,6 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/go-chi/chi/v5/middleware"
-
 	"github.com/kidus-tiliksew/conveyor/internal/stageprefs"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
@@ -170,7 +168,7 @@ func mcpStagePreferenceResult(ctx context.Context, tool string, set store.StageP
 	case errors.Is(err, store.ErrRetryable):
 		return nil, store.ErrRetryable
 	}
-	log.Printf("mcp: stage preferences store failure: request_id=%q tool=%q error=%q", middleware.GetReqID(ctx), tool, redactedErrorLogText(err))
+	log.Printf("mcp: stage preferences store failure: request_id=%q tool=%q error=%q", loggedHTTPContextRequestID(ctx), tool, redactedErrorLogText(err))
 	return nil, errStagePreferenceStore
 }
 
