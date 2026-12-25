@@ -32,6 +32,14 @@ type monitorPoller struct {
 	Runner func(ctx context.Context, workspace, slug string) (func(context.Context, ...string) ([]byte, error), error)
 	// Sleep waits between poll attempts; nil waits on a timer.
 	Sleep func(context.Context, time.Duration) error
+	// Now reads the clock of the shared check reads; nil uses the real clock.
+	Now func() time.Time
+	// Timer starts the one-shot timer of a shared check read and returns its
+	// channel and its stop function; nil uses a real timer.
+	Timer func(time.Duration) (<-chan time.Time, func())
+
+	// checkReads joins check reports so that a burst costs one read.
+	checkReads checkReads
 }
 
 // Settings reports whether the workspace's monitor is enabled and its poll
@@ -87,13 +95,22 @@ func (p *monitorPoller) PushedRef(ctx context.Context, githubRepo, ref string) e
 }
 
 // ChecksCompleted applies a completed check or a status delivery: one whose
-// branches include the base of a monitored repository polls that repository
-// once; any other does nothing. The push's own poll runs while the merge
-// commit's checks are unfinished, so this is the poll that reads their result
-// (component-runtime, GitHub webhooks; req-delivery-and-forge REQ-4). An error
-// returns to the applier, which retries the delivery.
+// branches include the base of a monitored repository joins the next shared
+// read of that repository and returns that read's result; any other does
+// nothing. The push's own poll runs while the merge commit's checks are
+// unfinished, so this is the poll that reads their result. One test run
+// finishes many checks, and a read for each of them spends the hourly request
+// limit of GitHub.
 func (p *monitorPoller) ChecksCompleted(ctx context.Context, githubRepo string, branches []string) error {
-	return p.pollForBranches(ctx, githubRepo, func(base string) bool { return slices.Contains(branches, base) })
+	current, err := p.Config(ctx)
+	if err != nil {
+		return err
+	}
+	repositoryName, base, ok := monitoredFor(current, githubRepo, func(base string) bool { return slices.Contains(branches, base) })
+	if !ok {
+		return nil
+	}
+	return p.joinCheckRead(ctx, newCheckReadKey(ctx, repositoryName, githubRepo, base), githubtrigger.FailedCheckReported(ctx))
 }
 
 // pollForBranches polls the monitored repository named by githubRepo once when
@@ -104,20 +121,28 @@ func (p *monitorPoller) pollForBranches(ctx context.Context, githubRepo string, 
 	if err != nil {
 		return err
 	}
-	if !current.Monitor.Enabled {
+	repositoryName, _, ok := monitoredFor(current, githubRepo, matches)
+	if !ok {
 		return nil
 	}
-	for _, repositoryName := range current.Monitor.Repositories {
-		repository, ok := current.Repo(repositoryName)
-		if !ok || repository.GitHub == "" || !strings.EqualFold(repository.GitHub, githubRepo) {
+	return p.pollRepository(ctx, workspace, current, repositoryName, false)
+}
+
+// monitoredFor names the monitored repository of githubRepo and its base branch
+// when the monitor is on and matches accepts that branch.
+func monitoredFor(current *config.Config, githubRepo string, matches func(base string) bool) (repositoryName, base string, ok bool) {
+	if !current.Monitor.Enabled {
+		return "", "", false
+	}
+	for _, name := range current.Monitor.Repositories {
+		repository, known := current.Repo(name)
+		if !known || repository.GitHub == "" || !strings.EqualFold(repository.GitHub, githubRepo) {
 			continue
 		}
-		if !matches(monitoredBase(repository)) {
-			return nil
-		}
-		return p.pollRepository(ctx, workspace, current, repositoryName, false)
+		base = monitoredBase(repository)
+		return name, base, matches(base)
 	}
-	return nil
+	return "", "", false
 }
 
 // monitoredBase is a repository's configured base branch.
@@ -159,9 +184,10 @@ func (p *monitorPoller) pollRepository(workspaceCtx context.Context, workspaceID
 		_ = p.Service.Store.RecordMonitorFailure(workspaceCtx, repositoryName, string(githubtrigger.ErrorCategory(tokenErr)), tokenErr.Error(), time.Now().Add(current.Monitor.PollInterval))
 		return fmt.Errorf("resolve GitHub runner for %s: %w", repository.GitHub, tokenErr)
 	}
+	tasks := &monitorTasks{st: st, repositoryName: repositoryName, githubSlug: repository.GitHub}
 	source := monitor.GitHubSource{
 		WorkspaceID: workspaceID, Repository: repositoryName, GitHubSlug: repository.GitHub, Base: monitoredBase(repository), Run: runGitHub,
-		NewTaskResolver: assignmentResolveTask(st, repositoryName, repository.GitHub),
+		NewTaskResolver: tasks.load,
 		ReconcileMerged: func(callCtx context.Context, taskID string, pr githubtrigger.PullRequest) (bool, error) {
 			return d.ReconcileObservedPullRequest(callCtx, repositoryName, repository.GitHub, taskID, pr)
 		},
@@ -171,6 +197,7 @@ func (p *monitorPoller) pollRepository(workspaceCtx context.Context, workspaceID
 	source.MergeCommitState = func(ctx context.Context, repository, commitSHA string, committedAt time.Time) (monitor.MergeState, string, error) {
 		return monitorStore.MonitorMergeCommitState(ctx, repository, commitSHA, committedAt, time.Now().UTC(), bound)
 	}
+	source.RecordedMerge = tasks.recordedMerge(source.MergeCommitState)
 	source.OnSuppressed = func(ctx context.Context, payload map[string]any) error {
 		return p.Service.Store.AuditMonitor(ctx, "monitor.suppressed", payload)
 	}
@@ -180,23 +207,25 @@ func (p *monitorPoller) pollRepository(workspaceCtx context.Context, workspaceID
 	source.LoadHints = func(ctx context.Context, revision string) (*monitor.HintContext, error) {
 		return monitor.FetchGitHubHints(ctx, repository.GitHub, revision, runGitHub)
 	}
-	sleep := p.Sleep
-	if sleep == nil {
-		sleep = func(ctx context.Context, delay time.Duration) error {
-			timer := time.NewTimer(delay)
-			defer timer.Stop()
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-timer.C:
-				return nil
-			}
-		}
-	}
 	poller := monitor.Poller{
 		Service: p.Service, Source: source, Repository: repositoryName, StartupWindow: current.Monitor.StartupWindow,
-		RetryInitial: time.Second, RetryMaximum: 30 * time.Second, Sleep: sleep,
+		RetryInitial: time.Second, RetryMaximum: 30 * time.Second, Sleep: p.sleep,
 		StopOnRateLimit: timed,
 	}
 	return poller.Poll(workspaceCtx)
+}
+
+// sleep waits between attempts and ends early with the context.
+func (p *monitorPoller) sleep(ctx context.Context, delay time.Duration) error {
+	if p.Sleep != nil {
+		return p.Sleep(ctx, delay)
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }

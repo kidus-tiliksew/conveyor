@@ -1481,6 +1481,7 @@ func newGateRigOn(t *testing.T, head string, options rigOptions) *gateRig {
 		Service: &monitor.Service{Store: endedStore{scopedTasks{g.st}, g.trace}, WorkspaceID: "alpha", Enabled: true, Repositories: map[string]struct{}{"app": {}}},
 		Config:  func(context.Context) (*config.Config, error) { return settings, nil },
 		Sleep:   func(ctx context.Context, _ time.Duration) error { return ctx.Err() },
+		Timer:   instantCheckWait,
 	}
 	server := httpapi.NewServer(g.st)
 	g.server = server
