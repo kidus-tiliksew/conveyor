@@ -575,8 +575,13 @@ func (h *admissionOwnHarness) records(t *testing.T, userID string) map[string]st
 	add := func(name string, value any, err error) { records[name] = admissionJSON(t, value, err) }
 	identity, err := h.st.GetCallerIdentity(t.Context(), userID, "")
 	add("identity", identity, err)
-	stages, err := h.st.GetStagePreferences(t.Context(), userID)
-	add("stage preferences", stages, err)
+	// Only the stage preference code may call its store, so these come from the
+	// person's own read.
+	stages := h.do(oauthRequest{method: http.MethodGet, path: "/v1/me/stage-preferences", bearer: h.pats[userID]})
+	if stages.Code != http.StatusOK {
+		t.Fatalf("read stage preferences: %d %s", stages.Code, stages.Body)
+	}
+	records["stage preferences"] = stages.Body.String()
 	notifications, err := h.st.GetNotificationPreferences(t.Context(), userID)
 	add("notifications", notifications, err)
 	tokens, err := h.st.ListOwnPersonalAccessTokens(t.Context(), userID)
