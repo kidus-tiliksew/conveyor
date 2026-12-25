@@ -1,4 +1,5 @@
-import { expect, type Page, type Route, test } from '@playwright/test'
+import { type Browser, expect, type Page, type Route, test } from '@playwright/test'
+import type { QueryClient } from '@tanstack/react-query'
 import { fulfillBoardLanes, isBoardLanePath } from './helpers/board-lanes'
 import { callerIdentity } from './helpers/caller-identity'
 import { openSettingsRow } from './helpers/settings'
@@ -664,4 +665,390 @@ test('a workspace-list 401 signs out on first load and on refetch, without a ret
   await expect(page.getByRole('form', { name: 'Password sign-in' })).toBeVisible()
   await page.clock.runFor(10_000)
   expect(shell.workspaceReads).toBe(3)
+})
+
+const signOutAlert = 'Could not sign out. Try again.'
+const unreadableAnswer = 'Injected text read failure'
+
+type SignOutAnswer = 'abort' | 'unreadable' | { status: number; body: string }
+
+// What the page records about its own sign-out, from before the app starts.
+interface SignOutProbe {
+  document: string
+  client?: QueryClient
+  fetches: number
+  unreadable: number
+  outcomes: string[]
+  added: string[]
+  removed: string[]
+  trace: string[]
+}
+
+type SignOutWindow = { __conveyorQueryClient: QueryClient; signOutProbe: SignOutProbe }
+
+function watchSignOut(unreadable: string) {
+  const probe: SignOutProbe = {
+    document: `${performance.timeOrigin}-${Math.random()}`,
+    fetches: 0,
+    unreadable: 0,
+    outcomes: [],
+    added: [],
+    removed: [],
+    trace: [],
+  }
+  Object.assign(window, { signOutProbe: probe })
+  localStorage.setItem('unrelated-choice', 'kept')
+  sessionStorage.setItem('unrelated-draft', 'kept')
+  const send = window.fetch
+  window.fetch = async (input, init) => {
+    const counted = String(input) === '/v1/sign-out'
+    if (counted) probe.fetches++
+    const response = await send(input, init)
+    if (counted && response.headers.has('X-Unreadable')) {
+      response.text = () => {
+        probe.unreadable++
+        return Promise.reject(new Error(unreadable))
+      }
+    }
+    return response
+  }
+  const remove = Storage.prototype.removeItem
+  Storage.prototype.removeItem = function (key) {
+    probe.trace.push(`remove ${key}`)
+    remove.call(this, key)
+  }
+}
+
+// Subscribes to the caches before it seeds an entry that no page observes, so
+// the seed itself proves that cache events arrive.
+function seedSignOutCache(value: string) {
+  const { __conveyorQueryClient: client, signOutProbe: probe } = window as unknown as SignOutWindow
+  probe.client = client
+  client.getQueryCache().subscribe((event) => {
+    if (event.type === 'added') probe.added.push(event.query.queryHash)
+    if (event.type === 'removed') probe.removed.push(event.query.queryHash)
+  })
+  client.getMutationCache().subscribe((event) => {
+    if (event.type === 'updated' && (event.action.type === 'success' || event.action.type === 'error'))
+      probe.outcomes.push(event.action.type)
+  })
+  const clear = client.clear.bind(client)
+  client.clear = () => {
+    probe.trace.push('clear')
+    clear()
+  }
+  probe.trace = []
+  client.setQueryData(['sign-out-seed'], value)
+}
+
+function readSignOutState() {
+  const { __conveyorQueryClient: client, signOutProbe: probe } = window as unknown as SignOutWindow
+  const cache = client.getQueryCache()
+  const { client: first, ...counts } = probe
+  return {
+    ...counts,
+    sameClient: client === first,
+    fetching: client.isFetching(),
+    local: { ...localStorage } as Record<string, string>,
+    session: { ...sessionStorage } as Record<string, string>,
+    list: client.getQueryData(['workspaces']),
+    seed: client.getQueryData(['sign-out-seed']),
+    seedObservers: cache.find({ queryKey: ['sign-out-seed'] })?.getObserversCount(),
+    queries: cache
+      .getAll()
+      .map((query) => [query.queryHash, query.state.data] as const)
+      .sort(([a], [b]) => (a < b ? -1 : 1)),
+  }
+}
+
+// One browser with its own shell, cache and sign-out mock. Every sign-out
+// request stays unanswered until the test answers it.
+async function openSignOutPage(
+  browser: Browser,
+  baseURL: string | undefined,
+  name: string,
+  { phone = false, workspaces = [demoWorkspace] } = {},
+) {
+  const viewport = phone ? { width: 375, height: 812 } : { width: 1280, height: 800 }
+  const context = await browser.newContext({ baseURL, viewport })
+  const page = await context.newPage()
+  const shell = await routeSessionShell(page, workspaces)
+  await page.addInitScript(watchSignOut, unreadableAnswer)
+  const posts: Array<{ method: string; proof?: string; authorization?: string }> = []
+  const answered: SignOutAnswer[] = []
+  const waiting: Array<(answer: SignOutAnswer) => Promise<void>> = []
+  await page.route('**/v1/sign-out', async (route) => {
+    const headers = route.request().headers()
+    posts.push({
+      method: route.request().method(),
+      proof: headers['x-conveyor-csrf'],
+      authorization: headers.authorization,
+    })
+    await new Promise<void>((done) => {
+      waiting.push(async (answer) => {
+        answered.push(answer)
+        if (answer === 'abort') await route.abort('failed')
+        else if (answer === 'unreadable') await route.fulfill({ status: 502, headers: { 'X-Unreadable': '1' } })
+        else await route.fulfill(answer)
+        done()
+      })
+    })
+  })
+
+  const primary = page.getByRole('navigation', { name: 'Primary' })
+  const drawer = page.getByRole('dialog', { name: 'Navigation' })
+  const opener = page.getByRole('button', { name: 'Open navigation' })
+  const heading = page.getByRole('heading', { name: 'Settings', level: 1 })
+  const button = primary.getByRole('button', { name: /^(Sign out|Signing out…)$/ })
+  const alert = primary.getByRole('alert')
+  const seed = `kept by ${name}`
+  const read = () => page.evaluate(readSignOutState)
+  const openDrawer = async () => {
+    await opener.click()
+    await expect(drawer.getByRole('navigation', { name: 'Primary' })).toBeVisible()
+  }
+  const closeDrawer = async () => {
+    await page.keyboard.press('Escape')
+    await expect(drawer).toHaveCount(0)
+    await expect(opener).toBeFocused()
+  }
+
+  await page.goto('/w/demo/settings')
+  await expect(heading).toBeVisible()
+  if (phone) await openDrawer()
+  await expect(button).toBeEnabled()
+  await expect.poll(async () => (await read()).fetching).toBe(0)
+  await page.evaluate(seedSignOutCache, seed)
+  const first = await read()
+  expect(first.added, `${name}: cache events arrive`).toEqual(['["sign-out-seed"]'])
+
+  // Clicks twice in one turn, before the page can show the button as disabled.
+  const click = async (label: string) => {
+    const before = await read()
+    await button.focus()
+    const clicks = await button.evaluate((element: HTMLButtonElement) => {
+      let seen = 0
+      const count = () => seen++
+      element.addEventListener('click', count)
+      element.click()
+      element.click()
+      element.removeEventListener('click', count)
+      return { seen, disabled: element.disabled }
+    })
+    expect(clicks, `${label}: both clicks reach an enabled button`).toEqual({ seen: 2, disabled: false })
+    await expect.poll(() => waiting.length, `${label}: the request is held`).toBeGreaterThan(0)
+    return before.fetches + 1
+  }
+  const expectHeld = async (label: string, requests: number) => {
+    await expect.soft(button, `${label}: held button name`).toHaveAccessibleName('Signing out…')
+    await expect.soft(button, `${label}: held button disabled`).toBeDisabled()
+    await expect.soft(alert, `${label}: no old alert while held`).toHaveCount(0)
+    await button.evaluate((element: HTMLButtonElement) => element.click())
+    await expectRequests(label, requests)
+  }
+  const expectRequests = async (label: string, requests: number) => {
+    expect.soft((await read()).fetches, `${label}: fetches started`).toBe(requests)
+    expect.soft(posts, `${label}: requests sent`).toHaveLength(requests)
+    stopOnFailure()
+  }
+  // The mutation's own end is the wait: only after it can a missing alert or
+  // an unchanged address mean something.
+  const answer = async (label: string, reply: SignOutAnswer) => {
+    const { outcomes } = await read()
+    await waiting.shift()?.(reply)
+    await expect.poll(async () => (await read()).outcomes.length, `${label}: ends`).toBe(outcomes.length + 1)
+    expect(answered.at(-1), `${label}: the mock answered`).toEqual(reply)
+  }
+  // What must hold before each click, so that a clear has something to clear.
+  const expectReady = async (label: string) => {
+    await expect.poll(async () => (await read()).fetching).toBe(0)
+    const state = await read()
+    expect(shell.workspaceReads, `${label}: the workspace list was read`).toBeGreaterThan(0)
+    expect(state.local['conveyor-workspace'], label).toBe('demo')
+    expect(state.list, label).toEqual(workspaces)
+    expect(state.seed, label).toBe(seed)
+    expect(state.seedObservers, `${label}: nothing observes the seed`).toBe(0)
+    expect([state.sameClient, state.document], label).toEqual([true, first.document])
+    return state
+  }
+
+  const refuse = async (reply: SignOutAnswer) => {
+    const label = `${name}, ${typeof reply === 'string' ? reply : reply.status}`
+    const before = await expectReady(label)
+    const requests = await click(label)
+    await expectHeld(label, requests)
+    if (phone) {
+      await closeDrawer()
+      await openDrawer()
+      await expectHeld(`${label}, reopened`, requests)
+    }
+    await answer(label, reply)
+    const after = await read()
+    await expect.soft(page, `${label}: workspace URL kept`).toHaveURL('/w/demo/settings')
+    await expect.soft(heading, `${label}: page kept`).toBeVisible()
+    await expect.soft(alert, `${label}: one exact alert`).toHaveText([signOutAlert])
+    await expect.soft(alert.first(), `${label}: alert visible`).toBeVisible()
+    expect.soft(after.local['conveyor-workspace'], `${label}: remembered workspace kept`).toBe('demo')
+    expect.soft(after.local, `${label}: local storage kept`).toEqual(before.local)
+    expect.soft(after.session, `${label}: session storage kept`).toEqual(before.session)
+    expect.soft(after.list, `${label}: workspace list kept`).toEqual(workspaces)
+    expect.soft(after.seed, `${label}: seeded entry kept`).toBe(seed)
+    expect.soft(after.queries, `${label}: whole cache kept`).toEqual(before.queries)
+    expect.soft(after.removed, `${label}: no cache removal`).toEqual([])
+    expect.soft(after.trace, `${label}: nothing cleared`).toEqual([])
+    expect.soft([after.sameClient, after.document], `${label}: same page`).toEqual([true, first.document])
+    await expect.soft(button, `${label}: retry enabled`).toBeEnabled()
+    await expect.soft(button, `${label}: retry name`).toHaveAccessibleName('Sign out')
+    await expect.soft(button, `${label}: retry focused`).toBeFocused()
+    await expectRequests(label, requests)
+    if (phone) {
+      await closeDrawer()
+      await expect(page.getByText(signOutAlert)).toHaveCount(0)
+      await openDrawer()
+      await expect.soft(alert, `${label}: alert after reopening`).toHaveText([signOutAlert])
+      await expect.soft(button, `${label}: retry enabled after reopening`).toBeEnabled()
+      stopOnFailure()
+    }
+  }
+
+  const accept = async (status: number) => {
+    const label = `${name}, accepted ${status}`
+    const before = await expectReady(label)
+    const requests = await click(label)
+    await expectHeld(label, requests)
+    await answer(label, { status, body: '' })
+    await expect.soft(page, `${label}: sign-in URL`).toHaveURL('/sign-in')
+    await expect.soft(page.getByRole('form', { name: 'Password sign-in' }), `${label}: sign-in form`).toBeVisible()
+    const after = await read()
+    const { 'conveyor-workspace': _, ...unrelated } = before.local
+    expect.soft(after.local['conveyor-workspace'], `${label}: remembered workspace removed`).toBeUndefined()
+    expect.soft(unrelated['unrelated-choice'], label).toBe('kept')
+    expect.soft(after.local, `${label}: only the remembered workspace removed`).toEqual(unrelated)
+    expect.soft(after.session, `${label}: session storage kept`).toEqual(before.session)
+    expect.soft(after.seed, `${label}: seeded entry cleared`).toBeUndefined()
+    expect.soft(after.queries, `${label}: cache empty`).toEqual([])
+    expect
+      .soft(after.removed, `${label}: every entry removed`)
+      .toEqual(expect.arrayContaining(before.queries.map(([hash]) => hash)))
+    expect.soft(after.trace, `${label}: cleanup order`).toEqual(['remove conveyor-workspace', 'clear'])
+    expect.soft([after.sameClient, after.document], `${label}: same page`).toEqual([true, first.document])
+    await expectRequests(label, requests)
+  }
+
+  return {
+    context,
+    page,
+    posts,
+    button,
+    alert,
+    opener,
+    heading,
+    openDrawer,
+    closeDrawer,
+    read,
+    click,
+    expectHeld,
+    expectRequests,
+    answer,
+    refuse,
+    accept,
+  }
+}
+
+// Soft checks name every broken rule of one step. The step after it would only
+// fail for the same reason, so the test ends here.
+function stopOnFailure() {
+  expect(test.info().errors.map((error) => error.message)).toEqual([])
+}
+
+// case: req-invitations-and-sign-in AC-4.3
+test('failed sign-out keeps workspace data until a successful retry', async ({ browser, baseURL }) => {
+  test.setTimeout(120_000)
+  const rows: Array<{ name: string; phone?: boolean; refusals: SignOutAnswer[]; accepted: number }> = [
+    { name: 'store failure', refusals: [{ status: 500, body: 'private store detail' }], accepted: 204 },
+    { name: 'network failure', phone: true, refusals: ['abort'], accepted: 204 },
+    {
+      name: 'two refusals',
+      refusals: [{ status: 403, body: 'private refusal detail' }, 'unreadable'],
+      accepted: 204,
+    },
+    { name: 'no session', refusals: [], accepted: 400 },
+    { name: 'ended session', refusals: [], accepted: 401 },
+  ]
+  for (const row of rows) {
+    await test.step(row.name, async () => {
+      const tab = await openSignOutPage(browser, baseURL, row.name, { phone: row.phone })
+      for (const refusal of row.refusals) await tab.refuse(refusal)
+      await tab.accept(row.accepted)
+      expect((await tab.read()).unreadable).toBe(row.refusals.includes('unreadable') ? 1 : 0)
+      expect(tab.posts).toEqual(
+        Array(row.refusals.length + 1).fill({ method: 'POST', proof: '1', authorization: undefined }),
+      )
+      await tab.context.close()
+    })
+  }
+
+  await test.step('the lock and the alert outlive the sidebar that sent the request', async () => {
+    const other = { id: 'other', name: 'Other' }
+    const tab = await openSignOutPage(browser, baseURL, 'moved', { phone: true, workspaces: [demoWorkspace, other] })
+    const { page, button, alert } = tab
+    // Wherever it stands: on the page or beside the button.
+    const warning = page.getByRole('alert').filter({ hasText: signOutAlert })
+
+    // The browser reports no network, and the request is still sent and fails.
+    await page.evaluate(() => window.dispatchEvent(new Event('offline')))
+    const first = await tab.click('offline')
+    await tab.closeDrawer()
+    await tab.answer('offline', 'abort')
+    await expect(page).toHaveURL('/w/demo/settings')
+    await expect(warning, 'offline: one alert on the page').toHaveText([signOutAlert])
+    await expect(warning).toBeVisible()
+    await expect(alert).toHaveCount(0)
+    await expect(tab.heading).toBeVisible()
+    await expect(tab.opener).toBeFocused()
+    await page.evaluate(() => window.dispatchEvent(new Event('online')))
+    await tab.openDrawer()
+    await expect(alert).toHaveText([signOutAlert])
+    await expect(warning, 'offline: one alert after opening').toHaveCount(1)
+    await tab.closeDrawer()
+    await expect(warning, 'offline: hidden after it was seen').toHaveCount(0)
+    await tab.openDrawer()
+    await expect(alert).toHaveText([signOutAlert])
+    await expect(button).toBeEnabled()
+    await tab.expectRequests('offline', first)
+
+    // Widening the page and choosing another workspace each mount a new sidebar.
+    const second = await tab.click('moved')
+    await page.setViewportSize({ width: 1280, height: 800 })
+    await expect(tab.opener).toHaveCount(0)
+    await tab.expectHeld('widened', second)
+    await page.getByRole('button', { name: 'Switch to Other' }).click()
+    await expect(page).toHaveURL('/w/other/')
+    await tab.expectHeld('switched', second)
+    const elsewhere = page.getByRole('button', { name: 'Switch to Demo' })
+    await elsewhere.focus()
+    await tab.answer('switched', { status: 500, body: 'private store detail' })
+    await expect(alert).toHaveText([signOutAlert])
+    await expect(button).toBeEnabled()
+    await expect(elsewhere).toBeFocused()
+    await elsewhere.click()
+    await expect(page).toHaveURL('/w/demo/')
+    await expect(alert).toHaveText([signOutAlert])
+    await page.setViewportSize({ width: 375, height: 812 })
+    await expect(tab.opener).toBeVisible()
+    await expect(warning).toHaveCount(0)
+    await tab.openDrawer()
+    await expect(alert).toHaveText([signOutAlert])
+    await tab.expectRequests('switched', second)
+
+    const third = await tab.click('accepted')
+    await tab.closeDrawer()
+    await tab.answer('accepted', { status: 204, body: '' })
+    await expect(page).toHaveURL('/sign-in')
+    const after = await tab.read()
+    expect(after.local['conveyor-workspace']).toBeUndefined()
+    expect(after.queries).toEqual([])
+    await tab.expectRequests('accepted', third)
+    await tab.context.close()
+  })
 })

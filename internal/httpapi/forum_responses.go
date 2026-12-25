@@ -10,8 +10,6 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/go-chi/chi/v5/middleware"
-
 	"github.com/kidus-tiliksew/conveyor/internal/forum"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
@@ -187,7 +185,7 @@ func writeForumError(w http.ResponseWriter, r *http.Request, err error) {
 		writeJSON(w, typed.Status, body)
 		return
 	}
-	log.Printf("httpapi: forum request failed: request_id=%q method=%s path=%q error=%q", middleware.GetReqID(r.Context()), r.Method, r.URL.Path, redactedErrorLogText(err))
+	log.Printf("httpapi: forum request failed: request_id=%q method=%s path=%q error=%q", loggedRequestID(r), r.Method, loggedPath(r), redactedErrorLogText(err))
 	writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal_error", "message": forumInternalMessage})
 }
 

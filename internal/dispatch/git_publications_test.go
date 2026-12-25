@@ -151,30 +151,69 @@ func TestPRBodyClosesDurablyAssociatedIssue(t *testing.T) {
 	}
 }
 
-// The managed region links the task ID to its workspace-scoped dashboard page
-// only under a valid public URL and names the plain ID otherwise
-// (req-delivery-and-forge AC-2.5; req-workspace-addresses AC-1.1, AC-1.10).
+// The check of the public address and the link that the managed region renders
+// are one answer. Each address either gives the exact link in both, or one
+// fixed reason and a plain task ID. A reason never repeats the address.
 func TestPRBodyLinksWorkspaceTaskPage(t *testing.T) {
-	task := core.Task{ID: "261029-c8c07f", Workspace: "demo", Source: "mcp"}
-	for _, publicURL := range []string{"https://conveyor.example", "https://conveyor.example/", " http://conveyor.example:8080/base/ "} {
-		base := strings.TrimRight(strings.TrimSpace(publicURL), "/")
-		want := "Conveyor task [`261029-c8c07f`](" + base + "/w/demo/tasks/261029-c8c07f)"
-		if body := PRBody(task, PRBodyContext{PublicURL: publicURL}); !strings.Contains(body, want) {
-			t.Fatalf("public URL %q body=%q, want %q", publicURL, body, want)
-		}
-	}
-	for _, publicURL := range []string{"", "conveyor.example", "ftp://conveyor.example", "https://", "https://user:pass@conveyor.example",
-		"https://conveyor.example?x=1", "https://conveyor.example/?", "https://conveyor.example#top", "https://conveyor.example/a)b", "https://conveyor.example/" + strings.Repeat("a", 600)} {
-		body := PRBody(task, PRBodyContext{PublicURL: publicURL})
-		if !strings.Contains(body, "Conveyor task `261029-c8c07f`\n") || strings.Contains(body, "](") || strings.Contains(body, "/tasks/") {
-			t.Fatalf("public URL %q body=%q, want the plain task ID", publicURL, body)
-		}
-	}
-	if body := PRBody(core.Task{ID: "no-workspace", Source: "mcp"}, PRBodyContext{PublicURL: "https://conveyor.example"}); strings.Contains(body, "](") {
-		t.Fatalf("task without a workspace linked: %q", body)
-	}
-	if got := TaskDashboardURL("https://conveyor.example", "demo", "a b"); got != "https://conveyor.example/w/demo/tasks/a%20b" {
-		t.Fatalf("escaped link=%q", got)
+	const suffix = "/w/demo/tasks/261029-c8c07f"
+	long := "https://conveyor.example/" + strings.Repeat("a", 487) // 512 bytes
+	valid := core.Task{ID: "261029-c8c07f", Workspace: "demo", Source: "mcp"}
+	unset := "CONVEYOR_PUBLIC_URL is not set"
+	notHTTP := "CONVEYOR_PUBLIC_URL is not an HTTP or HTTPS address with a host"
+	credentials := "CONVEYOR_PUBLIC_URL contains credentials"
+	query := "CONVEYOR_PUBLIC_URL has a query or a fragment"
+	markdown := "CONVEYOR_PUBLIC_URL is unsafe in a Markdown link"
+	identity := "the task record has no workspace ID or no task ID"
+	for _, tc := range []struct {
+		name, publicURL string
+		task            core.Task
+		link, reason    string
+	}{
+		{"missing", "", valid, "", unset},
+		{"only spaces and slashes", " // ", valid, "", unset},
+		{"FTP", "ftp://conveyor.example", valid, "", notHTTP},
+		{"no scheme", "conveyor.example", valid, "", notHTTP},
+		{"no host", "https://", valid, "", notHTTP},
+		{"path without a host", "https:///private-sentinel", valid, "", notHTTP},
+		{"broken escape", "https://conveyor.example/%zz-private-sentinel", valid, "", notHTTP},
+		{"512 bytes after trimming", " " + long + "/ ", valid, long + suffix, ""},
+		{"513 bytes after trimming", " " + long + "a/ ", valid, "", "CONVEYOR_PUBLIC_URL is longer than 512 bytes"},
+		{"parenthesis in the path", "https://conveyor.example/a)b", valid, "", markdown},
+		{"IPv6 host in brackets", "https://[::1]:8443", valid, "", markdown},
+		{"path prefix", " http://conveyor.example:8080/base/ ", valid, "http://conveyor.example:8080/base" + suffix, ""},
+		{"space in the path prefix", "https://conveyor.example/my base", valid, "https://conveyor.example/my%20base" + suffix, ""},
+		{"host", "https://conveyor.example", valid, "https://conveyor.example" + suffix, ""},
+		{"host with a last slash", "https://conveyor.example/", valid, "https://conveyor.example" + suffix, ""},
+		{"HTTP host", "http://conveyor.example", valid, "http://conveyor.example" + suffix, ""},
+		{"host with a port", "https://conveyor.example:8443", valid, "https://conveyor.example:8443" + suffix, ""},
+		{"password", "https://user:private-sentinel@conveyor.example", valid, "", credentials},
+		{"query", "https://conveyor.example?x=private-sentinel", valid, "", query},
+		{"empty query", "https://conveyor.example/?", valid, "", query},
+		{"fragment", "https://conveyor.example#private-sentinel", valid, "", query},
+		{"space in the task ID", "https://conveyor.example", core.Task{ID: "a b", Workspace: "demo"}, "https://conveyor.example/w/demo/tasks/a%20b", ""},
+		{"task without a workspace", "https://conveyor.example", core.Task{ID: "no-workspace"}, "", identity},
+		{"workspace without a task", "https://conveyor.example", core.Task{Workspace: "demo"}, "", identity},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			link, err := CheckedTaskDashboardURL(tc.publicURL, tc.task.Workspace, tc.task.ID)
+			reason := ""
+			if err != nil {
+				reason = err.Error()
+			}
+			if link != tc.link || reason != tc.reason || errors.Is(err, ErrTaskLinkIdentity) != (tc.reason == identity) {
+				t.Fatalf("link=%q reason=%q, want %q and %q", link, reason, tc.link, tc.reason)
+			}
+			if compatible := TaskDashboardURL(tc.publicURL, tc.task.Workspace, tc.task.ID); compatible != tc.link {
+				t.Fatalf("TaskDashboardURL=%q, want %q", compatible, tc.link)
+			}
+			want := "Conveyor task `" + tc.task.ID + "`\n"
+			if tc.link != "" {
+				want = "Conveyor task [`" + tc.task.ID + "`](" + tc.link + ")\n"
+			}
+			if body := PRBody(tc.task, PRBodyContext{PublicURL: tc.publicURL}); !strings.HasPrefix(body, "<!-- conveyor:task-link -->\n"+want) {
+				t.Fatalf("body=%q, want the line %q", body, want)
+			}
+		})
 	}
 }
 

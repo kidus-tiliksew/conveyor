@@ -9,8 +9,6 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/go-chi/chi/v5/middleware"
-
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/dispatch"
@@ -265,7 +263,7 @@ func (s *Server) authorizeIntakePlanApproval(ctx context.Context) error {
 		allowed = credential.Scope == core.CredentialScopeOperator
 	}
 	if err != nil {
-		log.Printf("httpapi: authorize intake plan approval: request_id=%q error=%q", middleware.GetReqID(ctx), redactedErrorLogText(err))
+		log.Printf("httpapi: authorize intake plan approval: request_id=%q error=%q", loggedHTTPContextRequestID(ctx), redactedErrorLogText(err))
 		return err
 	}
 	if !allowed {

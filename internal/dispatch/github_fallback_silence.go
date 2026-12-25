@@ -193,6 +193,7 @@ func (f *GitHubFallback) onSilenceTask(ctx context.Context, workspace string, st
 		return
 	case err != nil:
 		f.logf(`level=error msg="timed GitHub check failed" workspace=%s step=watched_tasks err=%v`, workspace, err)
+		f.retrySilenceNotice(ctx, st, notice, now, err)
 		return
 	case !silenceWatched(task):
 		delete(st.since, notice.TaskID)
@@ -201,6 +202,7 @@ func (f *GitHubFallback) onSilenceTask(ctx context.Context, workspace string, st
 	held, err := f.checkHeldTasks(ctx, []core.Task{task})
 	if err != nil {
 		f.logf(`level=error msg="timed GitHub check failed" workspace=%s step=watched_tasks err=%v`, workspace, err)
+		f.retrySilenceNotice(ctx, st, notice, now, err)
 		return
 	}
 	if held[task.ID] {
@@ -210,9 +212,23 @@ func (f *GitHubFallback) onSilenceTask(ctx context.Context, workspace string, st
 	since, err := f.waitingSince(ctx, st, task)
 	if err != nil {
 		f.logf(`level=error msg="timed GitHub check failed" workspace=%s step=waiting_since task=%s err=%v`, workspace, task.ID, err)
+		f.retrySilenceNotice(ctx, st, notice, now, err)
 		return
 	}
 	st.considerSilence(since)
+	f.schedule(st, now)
+}
+
+// retrySilenceNotice sets a second read after a failed read of a noticed task,
+// because no other notice may come for that task. The second read computes the
+// deadline from the database, and an earlier due time of another task stays. A
+// read that answered "not found" has nothing left to try, and a worker that is
+// ending arms no timer.
+func (f *GitHubFallback) retrySilenceNotice(ctx context.Context, st *fallbackState, notice changes.Notice, now time.Time, err error) {
+	if ctx.Err() != nil || errors.Is(err, store.ErrNotFound) {
+		return
+	}
+	st.rereadSilence(now, st.since[notice.TaskID].at)
 	f.schedule(st, now)
 }
 

@@ -190,7 +190,7 @@ func TestSubmissionTitleTemplate(t *testing.T) {
 		before := f.state(t)
 		got := f.template(t)
 		want := PullRequestTemplate{TaskID: f.task, Repository: "acme/app", RepositoryURL: "https://github.com/acme/app", Branch: "conveyor/task-title", Base: "main", Title: tc.want, Body: got.Body}
-		if got != want || !strings.Contains(got.Body, "Conveyor task `task-title`") {
+		if got != want || !strings.Contains(got.Body, "Conveyor task [`task-title`](https://conveyor.example/w/test/tasks/task-title)") {
 			t.Errorf("template %+v, want %+v", got, want)
 		}
 		if after := f.state(t); !reflect.DeepEqual(after, before) || after.task.Title != tc.title {
@@ -308,7 +308,7 @@ func TestSubmissionTitleReconcile(t *testing.T) {
 			if !reflect.DeepEqual(f.writes, want) {
 				t.Fatalf("submission wrote %+v, want %+v", f.writes, want)
 			}
-			if !strings.Contains(f.bodies[0], "Conveyor task `task-title`") {
+			if !strings.Contains(f.bodies[0], "Conveyor task [`task-title`](https://conveyor.example/w/test/tasks/task-title)") {
 				t.Errorf("body %q names no task", f.bodies[0])
 			}
 			state := f.state(t)

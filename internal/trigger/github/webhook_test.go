@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -364,5 +365,98 @@ func TestWebhookApplierStopsWithServiceContext(t *testing.T) {
 	f.applier.Wait()
 	if len(f.recorder.calls) != 0 {
 		t.Fatalf("calls=%d after the service context ended", len(f.recorder.calls))
+	}
+}
+
+// webhookBoundaryNumber carries the pull request number of a delivery to the
+// step that sees its application return.
+type webhookBoundaryNumber struct{}
+
+// TestWebhookBoundarySlots: Submit returns while an earlier delivery still
+// applies, and with one slot the second handler starts only after the first
+// application returned. The trace proves the order. The waits have a limit only
+// so that a blocked step fails the test instead of hanging it.
+func TestWebhookBoundarySlots(t *testing.T) {
+	var mu sync.Mutex
+	var trace []string
+	note := func(step string, number any) {
+		mu.Lock()
+		defer mu.Unlock()
+		trace = append(trace, fmt.Sprintf("%s %v", step, number))
+	}
+	steps := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(trace)
+	}
+	release, entered, submitted := make(chan struct{}), make(chan int, 2), make(chan int, 2)
+	applier := &WebhookApplier{
+		MaxConcurrent: 1,
+		Handlers: WebhookHandlers{PullRequest: func(_ context.Context, _ string, pr PullRequest) error {
+			note("enter", pr.Number)
+			entered <- pr.Number
+			if pr.Number == 1 {
+				<-release
+			}
+			return nil
+		}},
+		Run: func(ctx context.Context, attempt func(context.Context) error) error {
+			err := attempt(ctx)
+			note("return", ctx.Value(webhookBoundaryNumber{}))
+			return err
+		},
+	}
+	applier.Start(t.Context())
+	var submitters sync.WaitGroup
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer func() {
+		unblock()
+		submitters.Wait()
+		applier.Wait()
+	}()
+	submit := func(number int) {
+		submitters.Add(1)
+		go func() {
+			defer submitters.Done()
+			applier.Submit(WebhookDelivery{
+				Workspace: "demo", ID: fmt.Sprintf("slot-%d", number), Event: "pull_request",
+				Body: fmt.Appendf(nil, `{"action":"opened","pull_request":{"number":%d},"repository":{"full_name":"acme/app"}}`, number),
+				Carry: func(ctx context.Context) context.Context {
+					return context.WithValue(ctx, webhookBoundaryNumber{}, number)
+				},
+			})
+			submitted <- number
+		}()
+	}
+	limit := time.After(10 * time.Second)
+	await := func(step string, from <-chan int, want int) {
+		t.Helper()
+		select {
+		case got := <-from:
+			if got != want {
+				t.Fatalf("%s of delivery %d, want %d; trace=%q", step, got, want, steps())
+			}
+		case <-limit:
+			t.Fatalf("no %s of delivery %d; trace=%q", step, want, steps())
+		}
+	}
+	submit(1)
+	await("submission", submitted, 1)
+	await("handler entry", entered, 1)
+	if held, bound := len(applier.slots), cap(applier.slots); held != 1 || bound != 1 {
+		t.Fatalf("the first handler holds %d of %d slots, want 1 of 1", held, bound)
+	}
+	submit(2)
+	await("submission", submitted, 2)
+	// The first handler is inside until the release below.
+	if got, want := steps(), []string{"enter 1"}; !slices.Equal(got, want) {
+		t.Fatalf("trace while the first handler runs=%q, want %q", got, want)
+	}
+	unblock()
+	await("handler entry", entered, 2)
+	submitters.Wait()
+	applier.Wait()
+	if got, want := steps(), []string{"enter 1", "return 1", "enter 2", "return 2"}; !slices.Equal(got, want) {
+		t.Fatalf("trace=%q, want %q", got, want)
 	}
 }

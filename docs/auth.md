@@ -61,11 +61,12 @@ answer and the dashboard then never show it, also when the send fails. With
 email off, the answer shows the link and the operator passes it on. On the
 host, `conveyor user issue-link <email>` prints a link.
 
-A recovery email needs `CONVEYOR_PUBLIC_URL`. When email is on and that address
-is not set, Conveyor sends no recovery email and reports `failed`, and the
-server log names the missing setting. Set the address, then send a new link. An
-invitation email still uses the address of the operator's own request when
-`CONVEYOR_PUBLIC_URL` is not set.
+An invitation email and a recovery email both need `CONVEYOR_PUBLIC_URL`.
+Conveyor never builds an emailed link from the address of the request. When
+email is on and `CONVEYOR_PUBLIC_URL` is not set, Conveyor sends no email and
+reports `failed` without the link. The invitation stays pending, and the server
+log names the missing setting. Set the address and restart `conveyord`. Then
+resend the invitation, or send a new recovery link.
 
 An operator can have Conveyor send a link in three ways:
 
@@ -91,8 +92,8 @@ The answer does not say whether the person has an account elsewhere.
 `delivery` in the answer is `sent`, `failed`, or `fallback`. `fallback` means
 that email is off. Conveyor records each outcome in the deployment's audit
 events, for a recovery link too, as `identity.invitation_delivery_sent`,
-`_failed`, or `_fallback`. After `failed`, send the link again: resend the
-invitation, or send a new recovery link.
+`_failed`, or `_fallback`. After `failed`, make sure that `CONVEYOR_PUBLIC_URL`
+is set. Then resend the invitation, or send a new recovery link.
 
 When Conveyor cannot store a link or an outcome, it answers `500` and shows no
 link. The role, the invitation, and a sent email stay. Send the link again

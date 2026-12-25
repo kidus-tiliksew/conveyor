@@ -637,7 +637,7 @@ func newFa2ddeDelivery(t *testing.T, stage core.Stage) *fa2ddeDelivery {
 	server.Workspaces, server.Memberships, server.Credentials = memberships, memberships, credentials
 	server.ConfigProvider = provider
 	server.GenerateTaskTitle = func(context.Context, core.Task) (string, error) { return "Generated title", nil }
-	server.WorkOrders = &workorder.Service{Store: st, Dispatcher: f.dispatcher, ConfigProvider: provider,
+	server.WorkOrders = &workorder.Service{Store: st, Dispatcher: f.dispatcher, PublicURL: "https://conveyor.example", ConfigProvider: provider,
 		DiscoverDocumentationPolicy: func(_ context.Context, _, revision string) github.DocumentationPolicyDiscovery {
 			return github.DocumentationPolicyDiscovery{Revision: revision, State: "absent"}
 		},
@@ -1112,7 +1112,7 @@ func TestFa2ddeTemplate(t *testing.T) {
 				t.Fatalf("template %s mismatch: %q, want %q", field.name, field.got, field.want)
 			}
 		}
-		for _, marker := range []string{"<!-- conveyor:task-link -->", "Conveyor task `" + f.task.ID + "`", "Source: " + f.task.Source} {
+		for _, marker := range []string{"<!-- conveyor:task-link -->", "Conveyor task [`" + f.task.ID + "`](https://conveyor.example/w/alpha/tasks/" + f.task.ID + ")", "Source: " + f.task.Source} {
 			if !strings.Contains(template.Body, marker) {
 				t.Fatalf("template body %q lacks %q", template.Body, marker)
 			}

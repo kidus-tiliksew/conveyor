@@ -114,7 +114,7 @@ type signInLinkIssue func(context.Context) (issued core.IssuedSignInLink, refuse
 // (component-identity-membership). After a grant the invitation is already
 // stored, so a missing one is a failure there and not a refusal.
 func (s *Server) issueAndDeliverSignInLink(r *http.Request, workspaceID, email string, purpose store.SignInLinkPurpose) (core.MembershipGrant, error) {
-	return s.deliverSignInLink(r, false, func(ctx context.Context) (core.IssuedSignInLink, bool, error) {
+	return s.deliverSignInLink(r, func(ctx context.Context) (core.IssuedSignInLink, bool, error) {
 		issued, err := s.InvitationSessions.IssueInvitationSignInLink(ctx, workspaceID, email, purpose)
 		if err != nil {
 			refused := purpose == store.SignInLinkResend && errors.Is(err, store.ErrNotFound)
@@ -129,12 +129,12 @@ func (s *Server) issueAndDeliverSignInLink(r *http.Request, workspaceID, email s
 // even after the email went out: the link never reaches the answer then, and
 // nothing is issued or sent again.
 //
-// emailNeedsPublicURL keeps a link out of an email unless the deployment's own
-// public address is set. Without that address the link would start with the
-// host of the caller's request, and a caller who names another site there would
-// receive the secret when the recipient opens the email. The check comes after
-// the store found the recipient, so its outcome tells nothing about an account.
-func (s *Server) deliverSignInLink(r *http.Request, emailNeedsPublicURL bool, issue signInLinkIssue) (core.MembershipGrant, error) {
+// An email goes out only when the deployment's own public address is set.
+// Without that address the link would start with the host of the caller's
+// request, and a caller who names another site there would receive the secret
+// when the recipient opens the email. The check comes after the store found the
+// recipient, so its outcome tells nothing about an account.
+func (s *Server) deliverSignInLink(r *http.Request, issue signInLinkIssue) (core.MembershipGrant, error) {
 	issued, refused, err := issue(r.Context())
 	if refused {
 		return core.MembershipGrant{}, errNoSignInLinkRecipient
@@ -148,17 +148,24 @@ func (s *Server) deliverSignInLink(r *http.Request, emailNeedsPublicURL bool, is
 		}
 		return core.MembershipGrant{}, failure
 	}
-	link := s.signInURL(r, issued.Value)
-	result := core.MembershipGrant{Email: issued.Email, SignInURL: link, Delivery: "fallback"}
-	if s.MailConfigured() {
-		// Configured mail sends one invitation synchronously through the shared
+	result := core.MembershipGrant{Email: issued.Email}
+	missing := s.InvitationDelivery.PublicURL == ""
+	switch {
+	case !s.MailConfigured():
+		// The caller passes the link on, so it can start with the address that
+		// the caller used.
+		result.SignInURL, result.Delivery = s.signInURL(r, issued.Value), "fallback"
+	case missing:
+		// The caller must not choose where an emailed link leads. Nothing is
+		// sent, and the answer does not show the link either.
+		log.Printf("sign-in email: not sent because %s is not set", config.PublicURLEnv)
+		result.Delivery = "failed"
+	default:
+		// Configured mail sends one email synchronously through the shared
 		// sender. Neither outcome returns the link: a failed send changes no
 		// invitation or role and reports failed.
-		result.SignInURL, result.Delivery = "", "sent"
-		if emailNeedsPublicURL && s.InvitationDelivery.PublicURL == "" {
-			log.Printf("recovery email: not sent because %s is not set", config.PublicURLEnv)
-			result.Delivery = "failed"
-		} else if _, err := s.MailSender.Send(r.Context(), invitationMessage(issued.Email, link)); err != nil {
+		result.Delivery = "sent"
+		if _, err := s.MailSender.Send(r.Context(), invitationMessage(issued.Email, s.signInURL(r, issued.Value))); err != nil {
 			// A classified send error names no link, address, or credential.
 			log.Printf("invitation email: %s", safeMailError(err))
 			result.Delivery = "failed"
@@ -243,11 +250,10 @@ func (s *Server) resendWorkspaceInvitation(w http.ResponseWriter, r *http.Reques
 }
 
 // sendMemberRecoveryLink issues a sign-in link for an active member of the
-// request workspace and delivers it like an invitation, except that an email
-// needs the deployment's public address. The link lets the member sign in and
-// set a new password, and it changes no role. Every user ID
-// without an active member behind it gets the same 404 workspace_not_found, so
-// the route cannot confirm that an account exists elsewhere.
+// request workspace and delivers it like an invitation. The link lets the member
+// sign in and set a new password, and it changes no role. Every user ID without
+// an active member behind it gets the same 404 workspace_not_found, so the route
+// cannot confirm that an account exists elsewhere.
 func (s *Server) sendMemberRecoveryLink(w http.ResponseWriter, r *http.Request) {
 	if s.InvitationSessions == nil {
 		http.Error(w, "sign-in unavailable", http.StatusNotFound)
@@ -255,7 +261,7 @@ func (s *Server) sendMemberRecoveryLink(w http.ResponseWriter, r *http.Request) 
 	}
 	workspaceID, _ := store.WorkspaceFromContext(r.Context())
 	userID := exactURLParam(r, "user_id")
-	result, err := s.deliverSignInLink(r, true, func(ctx context.Context) (core.IssuedSignInLink, bool, error) {
+	result, err := s.deliverSignInLink(r, func(ctx context.Context) (core.IssuedSignInLink, bool, error) {
 		issued, err := s.InvitationSessions.IssueMemberRecoveryLink(ctx, workspaceID, userID)
 		// The store names the member's email once it has found the member, so a
 		// missing row after that point is a failure and not a refusal.

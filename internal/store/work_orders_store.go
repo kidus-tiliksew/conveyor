@@ -1283,7 +1283,7 @@ func (m *memory) CreateWorkOrderCommand(ctx context.Context, lease taskops.TaskL
 	if _, exists := m.workOrders[order.ID]; exists {
 		return fmt.Errorf("work order %s already exists", order.ID)
 	}
-	now := time.Now().UTC()
+	now := memoryAuditTime(ctx)
 	if order.CreatedAt.IsZero() {
 		order.CreatedAt = now
 	}

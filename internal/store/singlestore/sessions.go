@@ -42,16 +42,82 @@ func (s *Store) IssueSignInLink(ctx context.Context, email string) (core.IssuedS
 	if err != nil {
 		return core.IssuedSignInLink{}, translateBackendConflict(err)
 	}
+	host := &hostLinkAudit{}
 	return s.issueSignInLink(ctx, email, func(tx *sql.Tx) error {
-		var allowed bool
-		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM users WHERE email=? AND status='active') OR EXISTS(SELECT 1 FROM workspace_membership_invitations WHERE email=?)", email, email).Scan(&allowed); err != nil {
+		// The address is claimed before the read, as a recovery link does, so
+		// the read, the rotation and the events belong to one turn on it.
+		if _, err := claimKey(ctx, tx, signInLinkClaimKey(email)); err != nil {
 			return translateBackendConflict(err)
 		}
-		if !allowed {
+		// The assignment drops whatever an earlier attempt of the transaction
+		// collected.
+		var err error
+		if host.invitedTo, err = invitedWorkspaces(ctx, tx, email); err != nil {
+			return translateBackendConflict(err)
+		}
+		if len(host.invitedTo) > 0 {
+			return nil
+		}
+		var active bool
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM users WHERE email=? AND status='active')", email).Scan(&active); err != nil {
+			return translateBackendConflict(err)
+		}
+		if !active {
 			return store.ErrNotFound
 		}
 		return nil
-	}, nil)
+	}, host, func(tx *sql.Tx) error {
+		// The resend names the actor of the call and no user, because nobody
+		// signs in to the server host.
+		actor := store.ActorFromContext(ctx)
+		for _, workspaceID := range host.invitedTo {
+			if err := store.RunIdentityTestHook(ctx, store.IdentityHookInvitationResentAudit); err != nil {
+				return err
+			}
+			if _, err := appendWorkspaceEvent(store.WithWorkspace(ctx, workspaceID), tx, workspaceID, "workspace.invitation_resent", map[string]any{"workspace_id": workspaceID, "email": email, "resent_by": actor.ID}); err != nil {
+				return translateBackendConflict(err)
+			}
+		}
+		return nil
+	})
+}
+
+// hostLinkAudit is what a link issued on the server host records beyond the
+// link itself. A nil *hostLinkAudit is any other issuance: the first
+// invitation, an operator's resend or a recovery link. A value with no
+// workspaces is a host link for an active account that nobody invited, and
+// only that one marks its issue event with the host as its source.
+type hostLinkAudit struct {
+	// invitedTo holds the sorted IDs of the workspaces with a pending
+	// invitation for the address. The admission reads it once, and both the
+	// source mark and the resend events use that one list.
+	invitedTo []string
+}
+
+// invitedWorkspaces returns the sorted IDs of the workspaces with a pending
+// invitation for email. One link turns every one of them into a role, also one
+// to an archived workspace, so the read leaves none out.
+func invitedWorkspaces(ctx context.Context, tx *sql.Tx, email string) ([]string, error) {
+	rows, err := tx.QueryContext(ctx, "SELECT workspace_id FROM workspace_membership_invitations WHERE email=? ORDER BY workspace_id", email)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var workspaces []string
+	for rows.Next() {
+		var workspaceID string
+		if err := rows.Scan(&workspaceID); err != nil {
+			return nil, err
+		}
+		workspaces = append(workspaces, workspaceID)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	return workspaces, nil
 }
 
 // IssueInvitationSignInLink issues a link only while workspaceID holds a
@@ -84,7 +150,7 @@ func (s *Store) IssueInvitationSignInLink(ctx context.Context, workspaceID, emai
 			return store.ErrNotFound
 		}
 		return store.RunIdentityTestHook(ctx, store.IdentityHookInvitationLinkLocked)
-	}, func(tx *sql.Tx) error {
+	}, nil, func(tx *sql.Tx) error {
 		if purpose != store.SignInLinkResend {
 			return nil
 		}
@@ -144,7 +210,7 @@ func (s *Store) IssueMemberRecoveryLink(ctx context.Context, workspaceID, userID
 		}
 		admitted = true
 		return nil
-	}, func(tx *sql.Tx) error {
+	}, nil, func(tx *sql.Tx) error {
 		if err := store.RunIdentityTestHook(ctx, store.IdentityHookRecoveryLinkAudit); err != nil {
 			return err
 		}
@@ -162,8 +228,10 @@ func (s *Store) IssueMemberRecoveryLink(ctx context.Context, workspaceID, userID
 
 // issueSignInLink runs admit under identityTx, rotates earlier unredeemed
 // links, stores the new hash, appends identity.signin_link_issued, and then
-// runs audit in the same transaction.
-func (s *Store) issueSignInLink(ctx context.Context, email string, admit, audit func(*sql.Tx) error) (core.IssuedSignInLink, error) {
+// runs audit in the same transaction. host is nil for every issuance except the
+// one on the server host, whose admit fills it and already holds the claim on
+// the address.
+func (s *Store) issueSignInLink(ctx context.Context, email string, admit func(*sql.Tx) error, host *hostLinkAudit, audit func(*sql.Tx) error) (core.IssuedSignInLink, error) {
 	id, err := randomIdentityID("sil", 12)
 	if err != nil {
 		return core.IssuedSignInLink{}, translateBackendConflict(err)
@@ -193,8 +261,10 @@ func (s *Store) issueSignInLink(ctx context.Context, email string, admit, audit 
 		if n > 0 {
 			return errors.New("sign-in hash already exists")
 		}
-		if _, err := claimKey(ctx, tx, signInLinkClaimKey(email)); err != nil {
-			return translateBackendConflict(err)
+		if host == nil {
+			if _, err := claimKey(ctx, tx, signInLinkClaimKey(email)); err != nil {
+				return translateBackendConflict(err)
+			}
 		}
 		if _, err := tx.ExecContext(ctx, "UPDATE invitation_signin_tokens SET redeemed_at=CURRENT_TIMESTAMP(6) WHERE email=? AND redeemed_at IS NULL", email); err != nil {
 			return translateBackendConflict(err)
@@ -208,13 +278,14 @@ func (s *Store) issueSignInLink(ctx context.Context, email string, admit, audit 
 		if err := setClaim(ctx, tx, signInLinkClaimKey(email), id); err != nil {
 			return translateBackendConflict(err)
 		}
-		if err := appendDeploymentEvent(ctx, tx, "identity.signin_link_issued", map[string]any{"signin_link_id": id, "email": email}); err != nil {
+		payload := map[string]any{"signin_link_id": id, "email": email}
+		if host != nil && len(host.invitedTo) == 0 {
+			payload["source"] = "host"
+		}
+		if err := appendDeploymentEvent(ctx, tx, "identity.signin_link_issued", payload); err != nil {
 			return err
 		}
-		if audit != nil {
-			return audit(tx)
-		}
-		return nil
+		return audit(tx)
 	})
 	if err != nil {
 		return core.IssuedSignInLink{}, translateBackendConflict(err)
