@@ -624,7 +624,7 @@ func (f *GitHubFallback) readWaiting(ctx context.Context, workspace string) (boo
 	d := f.Dispatcher
 	// The merge-readiness sweep stops at its first rate-limited read and
 	// returns it, so no later task or pull-request read follows it.
-	if _, err := d.reconcileMergeReadiness(ctx, true); err != nil {
+	if _, err := d.reconcileMergeReadiness(ctx, readByTimer); err != nil {
 		return true, err
 	}
 	reader := &StartupChecks{Dispatcher: d, Logf: f.Logf}

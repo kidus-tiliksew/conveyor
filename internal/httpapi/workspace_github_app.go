@@ -442,6 +442,13 @@ func githubAppRequestLogger(next http.Handler) http.Handler {
 			logged.URL = &u
 			logged.RequestURI = u.RequestURI()
 		}
+		// The logger prints the ID that the caller chose, which can hold a
+		// credential, so it gets the ID that failure lines carry. Everything
+		// behind it reads the same one. The notification preference path comes
+		// here with an ID that its own, stricter rule already chose.
+		if r.URL.Path != notificationPreferencePath {
+			logged = logged.WithContext(context.WithValue(logged.Context(), middleware.RequestIDKey, loggedRequestID(r)))
+		}
 		middleware.Logger(http.HandlerFunc(func(w http.ResponseWriter, lr *http.Request) { next.ServeHTTP(w, r.WithContext(lr.Context())) })).ServeHTTP(w, logged)
 	})
 }

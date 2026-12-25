@@ -13,6 +13,9 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/charmbracelet/bubbles/key"
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/huh"
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/gitx"
@@ -34,26 +37,31 @@ type initPrerequisites struct {
 	warnf  func(string, ...any)
 }
 
-// initAnswerField is one initialization answer. The prompt path and the
-// answer-flag path read the same table in the same order, so both feed one
-// initAnswers value (req-agent-guided-setup AC-5.1; DEC-92(4)).
+// initAnswerField is one initialization answer. The form, the line prompts, and
+// the answer flags read the same table in the same order, so each feeds one
+// initAnswers value. Neighbors with the same group share one page of the form.
 type initAnswerField struct {
-	flag, label, defaultValue, defaultHelp string
-	destination                            func(*initAnswers) *string
+	group, flag, label, defaultValue, defaultHelp string
+	destination                                   func(*initAnswers) *string
 }
 
 func initAnswerFields() []initAnswerField {
 	identity := config.FirstOperatorIdentityFromEnvironment()
 	current, _ := os.Getwd()
+	const (
+		people     = "Organization and first operator"
+		workspace  = "Workspace"
+		repository = "Repository"
+	)
 	return []initAnswerField{
-		{"organization", "Organization name", identity.OrganizationName, "$" + config.OrganizationNameEnv + `, else "Conveyor"`, func(a *initAnswers) *string { return &a.Organization }},
-		{"operator-name", "First operator display name", identity.DisplayName, "$" + config.FirstOperatorDisplayNameEnv + `, else "Local Operator"`, func(a *initAnswers) *string { return &a.OperatorName }},
-		{"operator-email", "First operator email", identity.Email, "$" + config.FirstOperatorEmailEnv + `, else "operator@localhost"`, func(a *initAnswers) *string { return &a.OperatorEmail }},
-		{"workspace-id", "Workspace id", "default", `"default"`, func(a *initAnswers) *string { return &a.WorkspaceID }},
-		{"workspace-name", "Workspace name", "Default", `"Default"`, func(a *initAnswers) *string { return &a.WorkspaceName }},
-		{"repository-name", "Repository name", filepath.Base(current), "the working directory name", func(a *initAnswers) *string { return &a.RepositoryName }},
-		{"repository-url", "Repository URL", "", "", func(a *initAnswers) *string { return &a.RepositoryURL }},
-		{"default-branch", "Default branch", "main", `"main"`, func(a *initAnswers) *string { return &a.BaseBranch }},
+		{people, "organization", "Organization name", identity.OrganizationName, "$" + config.OrganizationNameEnv + `, else "Conveyor"`, func(a *initAnswers) *string { return &a.Organization }},
+		{people, "operator-name", "First operator display name", identity.DisplayName, "$" + config.FirstOperatorDisplayNameEnv + `, else "Local Operator"`, func(a *initAnswers) *string { return &a.OperatorName }},
+		{people, "operator-email", "First operator email", identity.Email, "$" + config.FirstOperatorEmailEnv + `, else "operator@localhost"`, func(a *initAnswers) *string { return &a.OperatorEmail }},
+		{workspace, "workspace-id", "Workspace id", "default", `"default"`, func(a *initAnswers) *string { return &a.WorkspaceID }},
+		{workspace, "workspace-name", "Workspace name", "Default", `"Default"`, func(a *initAnswers) *string { return &a.WorkspaceName }},
+		{repository, "repository-name", "Repository name", filepath.Base(current), "the working directory name", func(a *initAnswers) *string { return &a.RepositoryName }},
+		{repository, "repository-url", "Repository URL", "", "", func(a *initAnswers) *string { return &a.RepositoryURL }},
+		{repository, "default-branch", "Default branch", "main", `"main"`, func(a *initAnswers) *string { return &a.BaseBranch }},
 	}
 }
 
@@ -63,15 +71,18 @@ func initCmd() *cobra.Command {
 	command := &cobra.Command{
 		Use:   "init",
 		Short: "Initialize a Conveyor organization and first workspace",
-		Long:  "Initialize a Conveyor organization and first workspace. Without answer flags, init prompts for each answer on standard input. With any answer flag, init takes every answer from its flags, uses the prompt default for each absent flag, reads nothing from standard input, and exits nonzero naming each required answer that is empty or given blank. Init needs the public address of the dashboard for the first operator's sign-in link, from --public-url or CONVEYOR_PUBLIC_URL.",
+		Long:  "Initialize a Conveyor organization and first workspace. At a terminal, one form asks for every answer on three pages: organization and first operator, workspace, and repository. Each question shows its default. Enter or Tab goes to the next question, and Shift+Tab goes back. The form refuses an empty answer on its question. Ctrl+C or Escape cancels init, discards the answers, and writes nothing. When standard input or standard output is not a terminal, or when TERM is dumb, init asks line by line. A blank line takes the default. Input that ends early gives each remaining answer its default, and init then exits nonzero naming each required answer that is still empty. With any answer flag, init takes every answer from its flags, uses the default for each absent flag, reads nothing from standard input, and exits nonzero naming each required answer that is empty or given blank. Init needs the public address of the dashboard for the first operator's sign-in link, from --public-url or CONVEYOR_PUBLIC_URL.",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			var answers initAnswers
 			var err error
-			if initAnswerFlagsGiven(cmd) {
+			switch input, output := cmd.InOrStdin(), cmd.OutOrStdout(); {
+			case initAnswerFlagsGiven(cmd):
 				answers, err = initAnswersFromFlags(cmd, flagAnswers)
-			} else {
-				answers, err = readInitAnswers(cmd.InOrStdin(), cmd.OutOrStdout())
+			case initFormFits(input, output):
+				answers, err = askInitAnswers(cmd.Context(), input, output)
+			default:
+				answers, err = readInitAnswers(input, output)
 			}
 			if err != nil {
 				return err
@@ -127,6 +138,75 @@ func initAnswersFromFlags(cmd *cobra.Command, values map[string]*string) (initAn
 	return answers, nil
 }
 
+// initFormFits reports whether the person can use the form. The form redraws the
+// screen and reads single keys, so both of the command's own streams must be
+// terminals. A dumb terminal cannot redraw. The form library's own fallback for
+// it hides the defaults and offers no way back, so the line prompts serve it.
+func initFormFits(input io.Reader, output io.Writer) bool {
+	in, inIsFile := input.(*os.File)
+	out, outIsFile := output.(*os.File)
+	return inIsFile && outIsFile && streamIsTerminal(in) && streamIsTerminal(out) && os.Getenv("TERM") != "dumb"
+}
+
+// initFormInput checks its answer only when the person moves forward. The
+// library also checks a field that loses focus, and it does not leave a group
+// that holds an error. That would hold a person who goes back from an empty
+// Repository URL inside the last group.
+type initFormInput struct {
+	*huh.Input
+	refused error
+}
+
+func (i *initFormInput) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	_, cmd := i.Input.Update(msg)
+	if _, pressed := msg.(tea.KeyMsg); pressed {
+		i.refused = i.Input.Error()
+	}
+	return i, cmd
+}
+
+func (i *initFormInput) Error() error { return i.refused }
+
+// askInitAnswers asks every answer in one form, with one page for each group. A
+// canceled form returns no answers, so init stops before it writes anything.
+func askInitAnswers(ctx context.Context, input io.Reader, output io.Writer) (initAnswers, error) {
+	fields := initAnswerFields()
+	answers := initAnswers{}
+	var groups []*huh.Group
+	var page []huh.Field
+	for i, field := range fields {
+		value := field.destination(&answers)
+		*value = field.defaultValue
+		page = append(page, &initFormInput{Input: huh.NewInput().Key(field.flag).Title(field.label).Value(value).Validate(func(given string) error {
+			if initAnswerEmpty(given) {
+				return fmt.Errorf("Enter a value for %s.", field.label)
+			}
+			return nil
+		})})
+		if i == len(fields)-1 || fields[i+1].group != field.group {
+			groups = append(groups, huh.NewGroup(page...).Title(field.group))
+			page = nil
+		}
+	}
+	keys := huh.NewDefaultKeyMap()
+	keys.Quit = key.NewBinding(key.WithKeys("ctrl+c", "esc"))
+	err := huh.NewForm(groups...).WithKeyMap(keys).WithInput(input).WithOutput(output).RunWithContext(ctx)
+	if errors.Is(err, huh.ErrUserAborted) {
+		return initAnswers{}, errors.New("init canceled")
+	}
+	if err != nil {
+		return initAnswers{}, fmt.Errorf("ask for the init answers: %w", err)
+	}
+	for _, field := range fields {
+		value := field.destination(&answers)
+		*value = strings.TrimSpace(*value)
+	}
+	if err := missingInitAnswersInOrder(fields, answers); err != nil {
+		return initAnswers{}, err
+	}
+	return answers, nil
+}
+
 // readInitAnswers prompts for each answer. A blank line takes the default. Input
 // that ends early gives every remaining answer its default, so one run names all
 // answers that are still missing.
@@ -160,12 +240,14 @@ func readInitAnswers(input io.Reader, output io.Writer) (initAnswers, error) {
 	return answers, nil
 }
 
+func initAnswerEmpty(value string) bool { return strings.TrimSpace(value) == "" }
+
 // missingInitAnswersInOrder refuses once and names every empty answer by its
 // flag and label, in the order of fields.
 func missingInitAnswersInOrder(fields []initAnswerField, answers initAnswers) error {
 	var missing []string
 	for _, field := range fields {
-		if strings.TrimSpace(*field.destination(&answers)) == "" {
+		if initAnswerEmpty(*field.destination(&answers)) {
 			missing = append(missing, fmt.Sprintf("--%s (%s)", field.flag, initAnswerName(field)))
 		}
 	}

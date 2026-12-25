@@ -595,7 +595,7 @@ func (d *Dispatcher) readAndMergeIfRetryDue(ctx context.Context, taskID string) 
 		if err != nil || !due {
 			return err
 		}
-		return d.mergeApprovedTaskLocked(lockedCtx, current, mergeAct{})
+		return d.mergeApprovedTaskLocked(lockedCtx, current, mergeAct{}, readByAct)
 	})
 }
 
