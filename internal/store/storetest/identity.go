@@ -1132,7 +1132,8 @@ func runHostLocalIssueLinkAdmission(t *testing.T, x Fixture, ctx context.Context
 		actor:  actor,
 	}
 	c.invite(t, hostLinkSeed, x.Workspace, foreign)
-	c.issue(t, hostLinkSeed, x.Workspace, foreign)
+	_, err = x.Backend.IssueSignInLink(host, hostLinkSeed)
+	requireOK(t, err)
 
 	for _, test := range []struct {
 		name string
@@ -1301,7 +1302,6 @@ func hostAuditTwo(t *testing.T, c hostLinkCase) {
 // bound workspace's whole ledger stays as it was, so the address never reaches
 // a workspace that did not invite it.
 func hostAuditOne(t *testing.T, c hostLinkCase) {
-	c.seen(t)
 	c.invite(t, "hostlocal-invitee@example.test", c.reads.second)
 	c.issue(t, "HostLocal-Invitee@example.test", c.reads.second)
 
@@ -1319,6 +1319,7 @@ func hostAuditOne(t *testing.T, c hostLinkCase) {
 	if _, row := c.issue(t, email, c.reads.second); row.UserID != user.ID {
 		t.Fatalf("the link names account %q, want %s", row.UserID, user.ID)
 	}
+	c.seen(t)
 }
 
 func hostAuditActive(t *testing.T, c hostLinkCase) {
