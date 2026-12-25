@@ -953,3 +953,564 @@ func TestMonitorStatusPagingStoreFailure(t *testing.T) {
 		})
 	}
 }
+
+// TestMonitorSubmittedCauseBoundary: only the merge step can name the merge
+// behind a change, because a named merge can spare a design its drift. The
+// route refuses a submitted cause in every spelling that the observation
+// decoder reads, and it records nothing. The same request with no cause is
+// recorded as a change with no known merge.
+func TestMonitorSubmittedCauseBoundary(t *testing.T) {
+	const (
+		heldDesign, otherDesign = "DESIGN-held", "DESIGN-other"
+		changedPath             = "internal/dispatch/dispatch.go"
+		mergeHead               = "lineaged-head"
+		sourceURL               = "https://example.test/pull/520"
+		refusal                 = "Do not submit causal_event_id.\n"
+	)
+	now := time.Date(2026, 8, 13, 8, 0, 0, 0, time.UTC)
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
+	text := func(t *testing.T, value any) string {
+		t.Helper()
+		encoded, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(encoded)
+	}
+
+	type fixture struct {
+		st                         store.Store
+		server                     *Server
+		handler                    http.Handler
+		delivery                   string
+		merge                      int64
+		counting                   bool
+		intakeCalls, processStarts int
+	}
+	// The delivery holds only the first design. The second design is created
+	// after the attachment, so the same merge judges one and drifts the other.
+	newFixture := func(t *testing.T) *fixture {
+		t.Helper()
+		f := &fixture{st: store.NewMemory()}
+		f.server = NewServer(f.st)
+		f.server.Workspace, f.server.Repos, f.server.BearerToken = "demo", []string{"conveyor"}, "secret"
+		f.server.ConfigProvider = func(context.Context) (*config.Config, error) {
+			return &config.Config{
+				Workspace: "demo", MaxBounces: 4, Repos: []config.Repo{{Name: "conveyor", Base: "main"}},
+				Routing: config.Routing{Stages: map[string]config.StageRoute{
+					"spec": {TimeoutText: "30m"}, "implement": {TimeoutText: "4h"}, "review": {TimeoutText: "1h"},
+				}},
+				Review:    config.ReviewPanel{Seats: []config.ReviewSeat{{}}},
+				Execution: config.ExecutionPolicy{DefaultPlanState: "needed", MergeApproval: true},
+			}, nil
+		}
+		f.server.GenerateTaskTitle = func(context.Context, core.Task) (string, error) { return "Reconcile outside change", nil }
+		f.server.Monitor = &monitor.Service{
+			Store: f.st.(monitor.Store), Now: func() time.Time { return now },
+			// Processing starts by reading the scope. A status read does the same,
+			// so only calls made while counting is on are counted.
+			ResolveScope: func(context.Context) (string, bool, map[string]struct{}, error) {
+				if f.counting {
+					f.processStarts++
+				}
+				return "demo", true, map[string]struct{}{"conveyor": {}}, nil
+			},
+			Intake: func(ctx context.Context, request monitor.TaskRequest) (monitor.IntakeResult, error) {
+				if f.counting {
+					f.intakeCalls++
+				}
+				return f.server.CreateMonitorTask(ctx, request)
+			},
+		}
+		f.handler = f.server.Handler()
+
+		f.delivery = core.NewTaskID()
+		if err := f.st.CreateTask(ctx, core.Task{
+			ID: f.delivery, Workspace: "demo", Repo: "conveyor", BaseBranch: "main", Branch: "conveyor/task-" + f.delivery,
+			Title: "lineaged-delivery", State: core.TaskQueued, NextStage: core.StageTriage, CreatedAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		confirmDesign := func(id string) {
+			_, version, err := f.st.CreateSystemDesign(ctx, core.SystemDesign{ID: id, Title: id, Category: "Architecture"}, core.SystemDesignVersion{
+				Content: "# Design\n\n```conveyor:governs\n- repo: conveyor\n  paths:\n    - internal/dispatch/**\n```", Origin: core.SystemDesignOriginOperator,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err = f.st.ConfirmSystemDesignVersion(ctx, id, version.Version, 0); err != nil {
+				t.Fatal(err)
+			}
+		}
+		confirmDesign(heldDesign)
+		attached, err := f.st.AttachSubmissionGovernance(ctx, f.delivery, "conveyor", []string{changedPath}, store.SubmissionGovernanceAttribution{
+			WorkOrderID: f.delivery + "-implement", SessionID: "worker-session",
+		})
+		if err != nil || len(attached.Attached) != 1 || attached.Attached[0].ID != heldDesign {
+			t.Fatalf("attached=%+v err=%v", attached, err)
+		}
+		confirmDesign(otherDesign)
+		if err = f.st.AppendEvent(ctx, core.Event{TaskID: f.delivery, Kind: "merge.confirmed", Payload: core.JSONPayload(map[string]any{
+			"repository": "kidus-tiliksew/conveyor", "head_sha": mergeHead,
+		})}); err != nil {
+			t.Fatal(err)
+		}
+		events, err := f.st.ListEvents(ctx, f.delivery)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, event := range events {
+			if event.Kind == "merge.confirmed" {
+				f.merge = event.ID
+			}
+		}
+		if f.merge <= 0 {
+			t.Fatalf("the delivery has no merge event: %+v", events)
+		}
+		return f
+	}
+
+	// records holds copies of everything that a report can change.
+	type records struct {
+		page    string
+		headers []string
+		status  monitor.Status
+		// The JSON form of a task leaves some fields out, so tasks are kept both
+		// as values and as text.
+		tasks    []core.Task
+		taskText string
+		events   map[string][]string
+		designs  map[string][]string
+	}
+	read := func(t *testing.T, f *fixture) records {
+		t.Helper()
+		out := records{events: map[string][]string{}, designs: map[string][]string{}}
+		request := authenticatedMemoryRead(f.server, httptest.NewRequest(http.MethodGet, "/v1/monitor", nil))
+		response := httptest.NewRecorder()
+		f.handler.ServeHTTP(response, request)
+		if response.Code != http.StatusOK {
+			t.Fatalf("monitor status=%d body=%s", response.Code, response.Body.String())
+		}
+		out.page = response.Body.String()
+		for _, name := range []string{"X-Conveyor-Total", "X-Conveyor-Limit", "X-Conveyor-Offset"} {
+			out.headers = append(out.headers, response.Header().Get(name))
+		}
+		if err := json.Unmarshal([]byte(out.page), &out.status); err != nil {
+			t.Fatal(err)
+		}
+		// Each list must be whole, or a new row could hide outside the page.
+		if out.status.ObservationsTotal == nil || *out.status.ObservationsTotal != len(out.status.Observations) ||
+			out.status.ActivityTotal == nil || *out.status.ActivityTotal != len(out.status.Activity) ||
+			out.status.DriftCount != len(out.status.Drift) || out.headers[0] != fmt.Sprint(len(out.status.Observations)) {
+			t.Fatalf("the monitor page is not whole: headers=%q body=%s", out.headers, out.page)
+		}
+		var err error
+		if out.tasks, err = f.st.ListTasks(ctx); err != nil {
+			t.Fatal(err)
+		}
+		slices.SortFunc(out.tasks, func(a, b core.Task) int { return strings.Compare(a.ID, b.ID) })
+		out.taskText = text(t, out.tasks)
+		eventTexts := func(events []core.Event, err error) []string {
+			t.Helper()
+			if err != nil {
+				t.Fatal(err)
+			}
+			texts := make([]string, 0, len(events))
+			for _, event := range events {
+				texts = append(texts, text(t, event))
+			}
+			return texts
+		}
+		// The empty ID holds the events that belong to no task.
+		out.events[""] = eventTexts(f.st.ListEvents(ctx, ""))
+		for _, task := range out.tasks {
+			out.events[task.ID] = eventTexts(f.st.ListEvents(ctx, task.ID))
+		}
+		for _, id := range []string{heldDesign, otherDesign} {
+			out.designs[id] = eventTexts(f.st.ListSystemDesignEvents(ctx, id))
+		}
+		if len(out.events[""]) == 0 || !strings.Contains(strings.Join(out.events[f.delivery], "\n"), fmt.Sprintf(`{"id":%d,`, f.merge)) ||
+			len(out.designs[heldDesign]) == 0 || len(out.designs[otherDesign]) == 0 {
+			t.Fatalf("the seeded events are missing: events=%q designs=%q", out.events, out.designs)
+		}
+		return out
+	}
+	requireSameTasks := func(t *testing.T, before, after records) {
+		t.Helper()
+		if after.taskText != before.taskText || !reflect.DeepEqual(after.tasks, before.tasks) {
+			t.Fatalf("tasks changed: before=%s after=%s", before.taskText, after.taskText)
+		}
+	}
+	requireSameRecords := func(t *testing.T, before, after records) {
+		t.Helper()
+		if after.page != before.page || !slices.Equal(after.headers, before.headers) {
+			t.Fatalf("monitor page changed: before=%q %s after=%q %s", before.headers, before.page, after.headers, after.page)
+		}
+		requireSameTasks(t, before, after)
+		if !reflect.DeepEqual(after.events, before.events) {
+			t.Fatalf("task events changed: before=%q after=%q", before.events, after.events)
+		}
+		if !reflect.DeepEqual(after.designs, before.designs) {
+			t.Fatalf("design events changed: before=%q after=%q", before.designs, after.designs)
+		}
+	}
+	// addedEvents returns the events that follow the earlier ones, which must
+	// all still be there.
+	addedEvents := func(t *testing.T, before, after []string) []core.Event {
+		t.Helper()
+		if len(after) < len(before) || !slices.Equal(after[:len(before)], before) {
+			t.Fatalf("earlier events changed: before=%q after=%q", before, after)
+		}
+		var added []core.Event
+		for _, encoded := range after[len(before):] {
+			var event core.Event
+			if err := json.Unmarshal([]byte(encoded), &event); err != nil {
+				t.Fatal(err)
+			}
+			added = append(added, event)
+		}
+		return added
+	}
+
+	post := func(f *fixture, body string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(http.MethodPost, "/v1/monitor/observations", strings.NewReader(body))
+		request.Header.Set("Authorization", "Bearer secret")
+		request.Header.Set("Content-Type", "application/json")
+		response := httptest.NewRecorder()
+		f.intakeCalls, f.processStarts, f.counting = 0, 0, true
+		f.handler.ServeHTTP(response, request)
+		f.counting = false
+		return response
+	}
+	decode := func(t *testing.T, body string) monitor.Observation {
+		t.Helper()
+		var observation monitor.Observation
+		if err := json.NewDecoder(strings.NewReader(body)).Decode(&observation); err != nil {
+			t.Fatal(err)
+		}
+		return observation
+	}
+	// members is the literal request without its braces, so that a row can add
+	// a repeated key, an escaped key or a null.
+	members := func(kind monitor.SignalKind) string {
+		return fmt.Sprintf(`"repository":"conveyor","kind":%q,"occurrence_id":"pr:520","source_url":%q,"commit_sha":%q,"changed_paths":[%q]`, kind, sourceURL, mergeHead, changedPath)
+	}
+	requireDrift := func(t *testing.T, status monitor.Status, want ...monitor.Drift) {
+		t.Helper()
+		got := slices.Clone(status.Drift)
+		slices.SortFunc(got, func(a, b monitor.Drift) int { return strings.Compare(a.ID, b.ID) })
+		slices.SortFunc(want, func(a, b monitor.Drift) int { return strings.Compare(a.ID, b.ID) })
+		if text(t, got) != text(t, want) {
+			t.Fatalf("drift=%s, want %s", text(t, got), text(t, want))
+		}
+	}
+	requireActivity := func(t *testing.T, before, after monitor.Status, want ...string) {
+		t.Helper()
+		var kinds []string
+		for _, activity := range after.Activity[:len(after.Activity)-len(before.Activity)] {
+			kinds = append(kinds, activity.Kind)
+		}
+		slices.Sort(kinds)
+		slices.Sort(want)
+		if !slices.Equal(kinds, want) {
+			t.Fatalf("activity=%q, want %q", kinds, want)
+		}
+	}
+	requireDesignDrift := func(t *testing.T, added []core.Event, designID, driftID string, cause int64) {
+		t.Helper()
+		if len(added) != 1 || added[0].Kind != "system_design.drift_detected" {
+			t.Fatalf("%s events=%+v, want one drift", designID, added)
+		}
+		var payload struct {
+			DocumentID    string `json:"document_id"`
+			DriftID       string `json:"drift_id"`
+			CausalEventID int64  `json:"causal_event_id"`
+		}
+		if err := json.Unmarshal(added[0].Payload, &payload); err != nil || payload.DocumentID != designID || payload.DriftID != driftID || payload.CausalEventID != cause {
+			t.Fatalf("%s drift payload=%+v err=%v", designID, payload, err)
+		}
+	}
+
+	// requireAccepted posts a request that names no cause and proves that every
+	// watched record moves when a report is recorded.
+	requireAccepted := func(t *testing.T, f *fixture, kind monitor.SignalKind, body string) {
+		t.Helper()
+		before := read(t, f)
+		response := post(f, body)
+		intakeCalls, processStarts := f.intakeCalls, f.processStarts
+		if response.Code != http.StatusAccepted {
+			t.Fatalf("without a cause: status=%d body=%s, want 202", response.Code, response.Body.String())
+		}
+		after := read(t, f)
+		if len(after.status.Observations) != 1 {
+			t.Fatalf("observations=%+v, want one", after.status.Observations)
+		}
+		stored := after.status.Observations[0]
+		observation := monitor.Observation{
+			WorkspaceID: "demo", Repository: "conveyor", Kind: kind, OccurrenceID: "pr:520", SourceURL: sourceURL,
+			CommitSHA: mergeHead, ChangedPaths: []string{changedPath}, ObservedAt: now,
+		}
+		want := monitor.ObservationRecord{
+			Observation: observation, TaskID: stored.TaskID, TaskOutcome: "created", State: "task_linked",
+			CreatedAt: now, UpdatedAt: stored.UpdatedAt,
+		}
+		written := httptest.NewRecorder()
+		writeJSON(written, http.StatusAccepted, want)
+		if response.Body.String() != written.Body.String() {
+			t.Fatalf("body=%s, want %s", response.Body.String(), written.Body.String())
+		}
+		// The monitor itself gives the same record for the same report.
+		normal, err := newFixture(t).server.Monitor.Process(ctx, decode(t, body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		normal.TaskID, normal.UpdatedAt = stored.TaskID, stored.UpdatedAt
+		if text(t, normal) != text(t, want) {
+			t.Fatalf("service record=%s, want %s", text(t, normal), text(t, want))
+		}
+		if intakeCalls != 1 || processStarts != 1 {
+			t.Fatalf("intake calls=%d process starts=%d, want 1 and 1", intakeCalls, processStarts)
+		}
+
+		if text(t, stored) != text(t, want) || !slices.Equal(after.headers, []string{"1", "50", "0"}) {
+			t.Fatalf("stored observation=%s headers=%q, want %s", text(t, stored), after.headers, text(t, want))
+		}
+		requireActivity(t, before.status, after.status, "monitor.observed", "monitor.task_created", "monitor.drift_detected",
+			"system_design.drift_detected", "system_design.drift_detected")
+		identity := observation.Identity()
+		drift := monitor.Drift{
+			ID: identity, WorkspaceID: "demo", Repository: "conveyor", Kind: kind, SourceURL: sourceURL,
+			CommitSHA: mergeHead, TaskID: stored.TaskID, DetectedAt: now,
+		}
+		held, other := drift, drift
+		held.ID, held.SystemDesignID = "design:"+heldDesign+":"+identity, heldDesign
+		other.ID, other.SystemDesignID = "design:"+otherDesign+":"+identity, otherDesign
+		held.SystemDesignVersion, other.SystemDesignVersion = 1, 1
+		held.MatchingPaths, other.MatchingPaths = []string{changedPath}, []string{changedPath}
+		requireDrift(t, after.status, drift, held, other)
+
+		var kept []core.Task
+		for _, task := range after.tasks {
+			if task.ID != stored.TaskID {
+				kept = append(kept, task)
+			} else if task.Source != "monitor:"+string(kind) || task.Repo != "conveyor" {
+				t.Fatalf("monitor task=%+v", task)
+			}
+		}
+		if len(after.tasks) != len(before.tasks)+1 || !reflect.DeepEqual(kept, before.tasks) || text(t, kept) != before.taskText {
+			t.Fatalf("tasks=%s, want one more than %s", after.taskText, before.taskText)
+		}
+
+		if !slices.Equal(after.events[f.delivery], before.events[f.delivery]) {
+			t.Fatalf("delivery events changed: before=%q after=%q", before.events[f.delivery], after.events[f.delivery])
+		}
+		var taskKinds []string
+		for _, event := range addedEvents(t, nil, after.events[stored.TaskID]) {
+			if strings.HasPrefix(event.Kind, "monitor.") {
+				taskKinds = append(taskKinds, event.Kind)
+			}
+		}
+		wantKinds := []string{"monitor.classified", "monitor.drift_detected", "monitor.observed", "monitor.task_created"}
+		if kind.ReusesOpenTask() {
+			wantKinds = append(wantKinds, "monitor.occurrence_observed")
+		}
+		slices.Sort(taskKinds)
+		slices.Sort(wantKinds)
+		if !slices.Equal(taskKinds, wantKinds) {
+			t.Fatalf("monitor task events=%q, want %q", taskKinds, wantKinds)
+		}
+
+		// One drift event and nothing else also shows that no merge was judged.
+		requireDesignDrift(t, addedEvents(t, before.designs[heldDesign], after.designs[heldDesign]), heldDesign, held.ID, 0)
+		requireDesignDrift(t, addedEvents(t, before.designs[otherDesign], after.designs[otherDesign]), otherDesign, other.ID, 0)
+	}
+
+	// Each row posts to its own fixture. A refused row then posts the same
+	// report with no cause and no other fault to that fixture.
+	for _, row := range []struct {
+		name string
+		kind monitor.SignalKind
+		// body builds the request from its ordinary members and the ID of the
+		// merge. A nil body posts the members alone.
+		body func(members string, merge int64) string
+		// readsCause marks a body from which the observation decoder reads the
+		// merge, so that its refusal closes a way in that works.
+		readsCause bool
+		// status and answer are the refusal. A zero status is a recorded report.
+		status        int
+		answer        string
+		processStarts int
+		// control is the accepted twin, when it is not the members alone.
+		control func(members string) string
+	}{
+		{name: "real", kind: monitor.LineagedMerge, readsCause: true, status: http.StatusBadRequest, answer: refusal,
+			body: func(members string, merge int64) string {
+				return fmt.Sprintf(`{"causal_event_id":%d,%s}`, merge, members)
+			}},
+		{name: "zero", kind: monitor.LineagedMerge, status: http.StatusBadRequest, answer: refusal,
+			body: func(members string, _ int64) string { return `{"causal_event_id":0,` + members + `}` }},
+		{name: "null", kind: monitor.LineagedMerge, status: http.StatusBadRequest, answer: refusal,
+			body: func(members string, _ int64) string { return `{"causal_event_id":null,` + members + `}` }},
+		{name: "mixed case", kind: monitor.LineagedMerge, readsCause: true, status: http.StatusBadRequest, answer: refusal,
+			body: func(members string, merge int64) string {
+				return fmt.Sprintf(`{"Causal_Event_ID":%d,%s}`, merge, members)
+			}},
+		{name: "long s", kind: monitor.LineagedMerge, readsCause: true, status: http.StatusBadRequest, answer: refusal,
+			body: func(members string, merge int64) string {
+				return fmt.Sprintf("{\"cau\u017fal_event_id\":%d,%s}", merge, members)
+			}},
+		{name: "escaped", kind: monitor.LineagedMerge, readsCause: true, status: http.StatusBadRequest, answer: refusal,
+			body: func(members string, merge int64) string {
+				return fmt.Sprintf(`{"cau\u0073al_event_id":%d,%s}`, merge, members)
+			}},
+		{name: "duplicate", kind: monitor.LineagedMerge, readsCause: true, status: http.StatusBadRequest, answer: refusal,
+			body: func(members string, merge int64) string {
+				return fmt.Sprintf(`{"causal_event_id":%d,"causal_event_id":null,%s}`, merge, members)
+			}},
+		{name: "direct", kind: monitor.DirectPush, readsCause: true, status: http.StatusBadRequest, answer: refusal,
+			body: func(members string, merge int64) string {
+				return fmt.Sprintf(`{"causal_event_id":%d,%s}`, merge, members)
+			}},
+		{name: "object cause", kind: monitor.LineagedMerge, status: http.StatusBadRequest, answer: refusal,
+			body: func(members string, _ int64) string { return `{"causal_event_id":{},` + members + `}` }},
+		{name: "object cause with an invalid attempt", kind: monitor.LineagedMerge, status: http.StatusBadRequest, answer: refusal,
+			body: func(members string, _ int64) string {
+				return `{"attempt":"x","causal_event_id":{},` + members + `}`
+			}},
+		{name: "cause with an unknown requirement", kind: monitor.DirectPush, readsCause: true, status: http.StatusBadRequest, answer: refusal,
+			body: func(members string, merge int64) string {
+				return fmt.Sprintf(`{"requirement_id":"req-x","causal_event_id":%d,%s}`, merge, members)
+			}},
+
+		{name: "absent", kind: monitor.LineagedMerge},
+		{name: "nested", kind: monitor.LineagedMerge,
+			body: func(members string, merge int64) string {
+				return fmt.Sprintf(`{"extra":{"causal_event_id":%d},%s}`, merge, members)
+			}},
+		{name: "text", kind: monitor.LineagedMerge,
+			body: func(members string, _ int64) string { return `{"note":"causal_event_id",` + members + `}` }},
+		{name: "second object", kind: monitor.LineagedMerge,
+			body: func(members string, merge int64) string {
+				return fmt.Sprintf(`{%s} {"causal_event_id":%d}`, members, merge)
+			}},
+
+		{name: "unknown requirement", kind: monitor.DirectPush, status: http.StatusUnprocessableEntity,
+			answer: "observe signal: unknown monitor requirement_id: req-x\n", processStarts: 1,
+			body: func(members string, _ int64) string { return `{"requirement_id":"req-x",` + members + `}` }},
+		{name: "invalid attempt", kind: monitor.LineagedMerge, status: http.StatusBadRequest,
+			answer: "json: cannot unmarshal string into Go struct field Observation.attempt of type int\n",
+			body:   func(members string, _ int64) string { return `{"attempt":"x",` + members + `}` }},
+		{name: "oversized", kind: monitor.LineagedMerge, status: http.StatusRequestEntityTooLarge, answer: "request body exceeds the size limit\n",
+			body: func(members string, merge int64) string {
+				return fmt.Sprintf(`{"causal_event_id":%d,%s}`, merge, members) + strings.Repeat(" ", taskRouteBodyLimit)
+			},
+			control: func(members string) string {
+				return `{` + members + `}` + strings.Repeat(" ", taskRouteBodyLimit-len(members)-2)
+			}},
+		{name: "truncated after the cause", kind: monitor.LineagedMerge, status: http.StatusBadRequest, answer: "unexpected EOF\n",
+			body: func(members string, merge int64) string {
+				return fmt.Sprintf(`{%s,"causal_event_id":%d`, members, merge)
+			}},
+		{name: "empty", kind: monitor.LineagedMerge, status: http.StatusBadRequest, answer: "EOF\n",
+			body: func(string, int64) string { return "" }},
+		{name: "array", kind: monitor.LineagedMerge, status: http.StatusBadRequest,
+			answer: "json: cannot unmarshal array into Go value of type monitor.Observation\n",
+			body: func(members string, merge int64) string {
+				return fmt.Sprintf(`[{"causal_event_id":%d,%s}]`, merge, members)
+			}},
+		{name: "null body", kind: monitor.LineagedMerge, status: http.StatusBadRequest, processStarts: 1,
+			answer: "observe signal: repository, supported kind, occurrence_id, and source_url are required\n",
+			body:   func(string, int64) string { return "null" }},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newFixture(t)
+			plain := `{` + members(row.kind) + `}`
+			body := plain
+			if row.body != nil {
+				body = row.body(members(row.kind), f.merge)
+			}
+			if row.readsCause {
+				if cause := decode(t, body).CausalEventID; cause != f.merge {
+					t.Fatalf("the observation decoder reads cause %d from %s, want %d", cause, body, f.merge)
+				}
+			}
+			if row.status == 0 {
+				requireAccepted(t, f, row.kind, body)
+				return
+			}
+			before := read(t, f)
+			response := post(f, body)
+			if response.Code != row.status {
+				t.Fatalf("status=%d body=%s, want %d", response.Code, response.Body.String(), row.status)
+			}
+			if response.Body.String() != row.answer {
+				t.Fatalf("body=%q, want %q", response.Body.String(), row.answer)
+			}
+			if f.intakeCalls != 0 {
+				t.Fatalf("intake calls=%d, want 0", f.intakeCalls)
+			}
+			if f.processStarts != row.processStarts {
+				t.Fatalf("process starts=%d, want %d", f.processStarts, row.processStarts)
+			}
+			requireSameRecords(t, before, read(t, f))
+			control := plain
+			if row.control != nil {
+				control = row.control(members(row.kind))
+			}
+			requireAccepted(t, f, row.kind, control)
+		})
+	}
+
+	// The body that the first row refuses names a cause that works: from the
+	// merge step the same report spares the held design its drift.
+	t.Run("trusted twin", func(t *testing.T) {
+		f := newFixture(t)
+		observation := decode(t, fmt.Sprintf(`{"causal_event_id":%d,%s}`, f.merge, members(monitor.LineagedMerge)))
+		before := read(t, f)
+		f.counting = true
+		record, err := f.server.Monitor.ProcessDesignMerge(ctx, observation, f.delivery)
+		f.counting = false
+		if err != nil {
+			t.Fatal(err)
+		}
+		observation.WorkspaceID, observation.ObservedAt = "demo", now
+		want := monitor.ObservationRecord{Observation: observation, State: "observed", CreatedAt: now, UpdatedAt: now}
+		if observation.CausalEventID != f.merge || text(t, record) != text(t, want) {
+			t.Fatalf("record=%s, want %s", text(t, record), text(t, want))
+		}
+		if f.intakeCalls != 0 || f.processStarts != 1 {
+			t.Fatalf("intake calls=%d scope reads=%d, want 0 and 1", f.intakeCalls, f.processStarts)
+		}
+		after := read(t, f)
+		if text(t, after.status.Observations) != text(t, []monitor.ObservationRecord{want}) {
+			t.Fatalf("observations=%s, want %s", text(t, after.status.Observations), text(t, want))
+		}
+		requireActivity(t, before.status, after.status, "system_design.drift_evaluated", "system_design.drift_detected")
+		driftID := "design:" + otherDesign + ":" + observation.Identity()
+		requireDrift(t, after.status, monitor.Drift{
+			ID: driftID, WorkspaceID: "demo", Repository: "conveyor", Kind: monitor.LineagedMerge, SourceURL: sourceURL,
+			CommitSHA: mergeHead, SystemDesignID: otherDesign, SystemDesignVersion: 1, CausalEventID: f.merge,
+			MatchingPaths: []string{changedPath}, TaskID: f.delivery, DetectedAt: now,
+		})
+		requireSameTasks(t, before, after)
+		if !slices.Equal(after.events[f.delivery], before.events[f.delivery]) {
+			t.Fatalf("delivery events changed: before=%q after=%q", before.events[f.delivery], after.events[f.delivery])
+		}
+		judged := addedEvents(t, before.designs[heldDesign], after.designs[heldDesign])
+		if len(judged) != 1 || judged[0].Kind != "system_design.merge_judged" {
+			t.Fatalf("held design events=%+v, want one merge judgment", judged)
+		}
+		var payload struct {
+			Version        int      `json:"version"`
+			DeliveryTaskID string   `json:"delivery_task_id"`
+			MergeEventID   int64    `json:"merge_event_id"`
+			MergeHeadSHA   string   `json:"merge_head_sha"`
+			MatchingPaths  []string `json:"matching_paths"`
+		}
+		if err = json.Unmarshal(judged[0].Payload, &payload); err != nil || payload.Version != 1 || payload.DeliveryTaskID != f.delivery ||
+			payload.MergeEventID != f.merge || payload.MergeHeadSHA != mergeHead || !slices.Equal(payload.MatchingPaths, []string{changedPath}) {
+			t.Fatalf("judgment=%+v err=%v", payload, err)
+		}
+		requireDesignDrift(t, addedEvents(t, before.designs[otherDesign], after.designs[otherDesign]), otherDesign, driftID, f.merge)
+	})
+}

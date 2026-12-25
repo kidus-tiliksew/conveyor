@@ -14,6 +14,19 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
 
+// hostLinkCall is one call of the host command to its store, with the identity
+// that this call alone carried.
+type hostLinkCall struct {
+	operation, email, outcome string
+	actor                     store.Actor
+	hasCredential             bool
+}
+
+func newHostLinkCall(ctx context.Context, operation, email, outcome string) hostLinkCall {
+	_, hasCredential := store.CredentialFromContext(ctx)
+	return hostLinkCall{operation, email, outcome, store.ActorFromContext(ctx), hasCredential}
+}
+
 type fakeSignInLinkStore struct {
 	issued      core.IssuedSignInLink
 	issueErr    error
@@ -23,6 +36,7 @@ type fakeSignInLinkStore struct {
 	actor       store.Actor
 	closed      bool
 	calls       []string
+	hostCalls   []hostLinkCall
 
 	reactivated   string
 	reactivateErr error
@@ -32,6 +46,7 @@ type fakeSignInLinkStore struct {
 
 func (f *fakeSignInLinkStore) IssueSignInLink(ctx context.Context, email string) (core.IssuedSignInLink, error) {
 	f.calls = append(f.calls, "issue "+email)
+	f.hostCalls = append(f.hostCalls, newHostLinkCall(ctx, "issue", email, ""))
 	f.email = email
 	f.actor = store.ActorFromContext(ctx)
 	return f.issued, f.issueErr
@@ -39,6 +54,7 @@ func (f *fakeSignInLinkStore) IssueSignInLink(ctx context.Context, email string)
 
 func (f *fakeSignInLinkStore) RecordInvitationDelivery(ctx context.Context, email string, outcome string) error {
 	f.calls = append(f.calls, "deliver "+email+" "+outcome)
+	f.hostCalls = append(f.hostCalls, newHostLinkCall(ctx, "deliver", email, outcome))
 	f.actor = store.ActorFromContext(ctx)
 	f.outcome = outcome
 	return f.deliveryErr
@@ -64,8 +80,15 @@ func TestUserIssueLinkPrintsConfiguredURLAndAuditsManualDelivery(t *testing.T) {
 	if err := command.Execute(); err != nil {
 		t.Fatal(err)
 	}
-	if fake.email != " OWNER@example.test " || fake.outcome != "fallback" || fake.actor.ID != hostLocalSignInLinkActorID || fake.actor.Role != core.ActorSystem || !fake.closed {
-		t.Fatalf("store call email=%q outcome=%q actor=%+v closed=%v", fake.email, fake.outcome, fake.actor, fake.closed)
+	host := store.Actor{ID: "conveyor-cli", Role: core.ActorSystem}
+	if want := []hostLinkCall{
+		{operation: "issue", email: " OWNER@example.test ", actor: host},
+		{operation: "deliver", email: "owner@example.test", outcome: "fallback", actor: host},
+	}; !reflect.DeepEqual(fake.hostCalls, want) {
+		t.Fatalf("store calls=%+v, want %+v", fake.hostCalls, want)
+	}
+	if !fake.closed {
+		t.Fatal("the command left the store open")
 	}
 	if got := output.String(); !strings.Contains(got, "https://conveyor.example/sign-in#token=cv_signin_secret") {
 		t.Fatalf("output=%q", got)
