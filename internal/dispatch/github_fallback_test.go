@@ -1697,8 +1697,37 @@ func TestGitHubFallbackSilenceNoticeRetry(t *testing.T) {
 			if !reflect.DeepEqual(st.since, before) {
 				t.Fatalf("%s: memos=%+v, want %+v", r.name, st.since, before)
 			}
-			checkDirect(f, st)
+			// The remembered time gives only the time of the retry. While the
+			// approval cannot be read, that retry reads no GitHub.
+			f.st.failEvents.Store(new(string))
+			deadline, failed := f.start.Add(GitHubSilenceWindow), f.st.failedEvents.Load()
+			if got := f.clock.Advance(deadline.Sub(f.clock.Now())); got != 1 {
+				t.Fatalf("%s: %d timers fired at the remembered deadline, want 1", r.name, got)
+			}
+			f.fallback.fire(f.ctx, "test", st)
+			if got := f.st.failedEvents.Load() - failed; got != 1 || st.silent || f.reads.Load() != 0 {
+				t.Fatalf("%s: unreadable approval at the remembered deadline: failed reads=%d silent=%t GitHub reads=%d, want 1, false, and 0", r.name, got, st.silent, f.reads.Load())
+			}
+			f.requireTimers(r.name+": after the unreadable approval", deadline.Add(time.Minute))
+			f.st.failEvents.Store(nil)
+			f.clock.Advance(time.Minute)
+			f.fallback.fire(f.ctx, "test", st)
+			if !st.silent || f.reads.Load() == 0 {
+				t.Fatalf("%s: after the recovery silent=%t GitHub reads=%d, want a read", r.name, st.silent, f.reads.Load())
+			}
 		}
+	})
+
+	// Two fires stay one minute apart, also when the retry finds a deadline that
+	// is only 30 seconds away.
+	t.Run("Floor", func(t *testing.T) {
+		f := newNoticeFixture(t)
+		f.approveTask("approved", false, f.start.Add(-2*time.Hour), f.start)
+		f.clock.Advance(GitHubSilenceWindow - 90*time.Second)
+		retry := f.clock.Now().Add(time.Minute)
+		requireDue(f, "after the failed read", failNotice(f, taskRead, "approved"), retry)
+		requireDue(f, "30 seconds before the deadline", runRetry(f, retry), retry.Add(time.Minute))
+		f.requireCheckAt(retry.Add(time.Minute), "approved")
 	})
 
 	t.Run("Tie", func(t *testing.T) {
