@@ -72,6 +72,8 @@ const (
 // committed part and leaves the rest to the next start.
 var ErrLifecycleAuditUnfinished = errors.New("the check of old task history is not finished and continues at the next start")
 
+var errLifecycleAuditJoined = fmt.Errorf("an event joined the checked part of old task history: %w", ErrRetryable)
+
 var errLifecycleAuditMoved = fmt.Errorf("new events arrived while old task history was checked: %w", ErrRetryable)
 
 // LifecycleAuditStep names one read or write of a page for its observer.
@@ -278,6 +280,10 @@ type LifecycleAuditTx interface {
 	// AwaitVisible returns once this transaction can read every task event
 	// that the positions above after and up to through counted.
 	AwaitVisible(ctx context.Context, after, through int64) error
+	// AwaitCommits returns once every commit that has shown one of its events
+	// to this transaction shows all of them. after is a position whose events
+	// are known to be visible.
+	AwaitCommits(ctx context.Context, after int64) error
 	MaxEventID(context.Context) (int64, error)
 	// Keys passes every event of the range, of any kind and with or without a
 	// task.
@@ -730,6 +736,11 @@ func (r *lifecycleAuditRun) history(ctx context.Context, events LifecycleAuditRa
 // start finds above the floor, and an event above the floor is left to that
 // next comparison. The check therefore needs no lock on the counters and
 // commits its parts also while other servers write.
+//
+// A part that goes on behind an earlier one needs one more proof. Its states
+// come from the earlier part, so an event that joins that part must not go
+// unnoticed while a later event of the same task is read. The part counts the
+// earlier events before its read, to save a useless one, and again after it.
 func (r *lifecycleAuditRun) full(ctx context.Context, head *lifecycleAuditHead) (int, error) {
 	started := time.Now()
 	var states []LifecycleAuditState
@@ -791,6 +802,11 @@ func (r *lifecycleAuditRun) full(ctx context.Context, head *lifecycleAuditHead) 
 	if !ordered {
 		return 0, errors.New("the ordered read of the lifecycle history returned its events out of order")
 	}
+	if resumed {
+		if err = r.unjoined(ctx, *head); err != nil {
+			return 0, err
+		}
+	}
 	if judged > 0 {
 		head.Cursor = folder.cursor
 	}
@@ -804,6 +820,27 @@ func (r *lifecycleAuditRun) full(ctx context.Context, head *lifecycleAuditHead) 
 	r.page.outOfTime = late
 	r.page.more = stopped || !unmoved
 	return written, nil
+}
+
+// unjoined requires that the ordered read which just ended saw no event that
+// depends on one the earlier parts did not judge. The later event was visible to
+// that read, so the one it follows is visible to this count. A joined event
+// refuses the page before it writes anything, and the next try starts the check
+// again. An event that joins after this count was not needed by the read, and
+// the next start finds it.
+func (r *lifecycleAuditRun) unjoined(ctx context.Context, head lifecycleAuditHead) error {
+	if err := r.tx.AwaitCommits(ctx, head.Counters.position); err != nil {
+		return err
+	}
+	count, err := r.tx.CountHistory(ctx, head.Floor, head.Cursor)
+	if err != nil {
+		return err
+	}
+	r.page.observe(LifecycleAuditReadPrefix, int(count))
+	if count != head.Judged {
+		return errLifecycleAuditJoined
+	}
+	return nil
 }
 
 // begin fixes the counters and the floor of a new full check.
@@ -1018,6 +1055,8 @@ func (p *memoryLifecyclePage) LockCounters(ctx context.Context) (LifecycleAuditC
 }
 
 func (p *memoryLifecyclePage) AwaitVisible(context.Context, int64, int64) error { return nil }
+
+func (p *memoryLifecyclePage) AwaitCommits(context.Context, int64) error { return nil }
 
 func (p *memoryLifecyclePage) MaxEventID(context.Context) (int64, error) {
 	p.count()

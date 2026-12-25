@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"maps"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -143,6 +144,16 @@ func auditTailMark(t *testing.T, st *Store, workspace string) string {
 		t.Fatal(err)
 	}
 	return progress
+}
+
+// auditTailTask adds a running task to the workspace.
+func auditTailTask(t *testing.T, st *Store, ctx context.Context, ws string) string {
+	t.Helper()
+	id := core.NewTaskID()
+	if err := st.CreateTask(ctx, core.Task{ID: id, Workspace: ws, Repo: "repo", BaseBranch: "main", Branch: "conveyor/task-" + id, State: core.TaskRunning, NextStage: core.StageImplement, CreatedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+	return id
 }
 
 // auditTailHold writes a bad edge in a transaction that stays open.
@@ -564,6 +575,172 @@ func runAuditTailIntegration(t *testing.T, st *Store) {
 			if steps := auditTailStart(t, st, ctx, 0); len(steps) != 2 {
 				t.Fatalf("steps=%v, want the full check to cover everything", steps)
 			}
+		}
+	})
+
+	// One commit adds an event to the judged part of a full check and a later
+	// event of the same task behind it, exactly between the count of that part
+	// and the ordered read.
+	t.Run("AuditTailJoined", func(t *testing.T) {
+		ctx, ws, task := seedClaimTask(t, st, "audit-tail-joined")
+		ctx = store.WithActor(ctx, store.SystemActor("startup-check"))
+		joined, other := task.ID, auditTailTask(t, st, ctx, ws)
+		base := time.Now().UTC().Truncate(time.Microsecond).Add(time.Minute)
+		move := func(task string, second int, from, to core.TaskState) core.Event {
+			event := auditTailMove(task, from, to)
+			event.At = base.Add(time.Duration(second) * time.Second)
+			return event
+		}
+		auditTailAppend(t, st, ctx, move(other, 10, core.TaskRunning, core.TaskQueued))
+		held, err := st.db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st.beginNotices(held)
+		t.Cleanup(func() {
+			_ = held.Rollback()
+			finishNotices(held, false)
+		})
+		var pair [2]int64
+		for i, event := range []core.Event{move(joined, 5, core.TaskRunning, core.TaskQueued), move(joined, 20, core.TaskQueued, core.TaskRunning)} {
+			if pair[i], err = insertEventWithID(ctx, held, event); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// This event has a higher ID, so the pair lies below the check's floor.
+		auditTailAppend(t, st, ctx, move(other, 30, core.TaskQueued, core.TaskRunning))
+		visible := func() (n int64) {
+			t.Helper()
+			if err := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM events_columnstore WHERE id IN (?,?)`, pair[0], pair[1]).Scan(&n); err != nil {
+				t.Error(err)
+			}
+			return n
+		}
+		var prefixes []int
+		var steps []store.LifecycleAuditStep
+		written, err := store.ResumeLifecycleHistoryCorrections(ctx, st, store.LifecycleAuditOptions{PartEvents: 3, Observe: func(step store.LifecycleAuditStep, rows int) {
+			steps = append(steps, step)
+			if step != store.LifecycleAuditReadPrefix {
+				return
+			}
+			if prefixes = append(prefixes, rows); len(prefixes) == 1 {
+				if n := visible(); n != 0 {
+					t.Errorf("%d events of the pair are visible before their commit", n)
+				}
+				if err := commitTx(ctx, held); err != nil {
+					t.Error(err)
+				}
+				finishNotices(held, true)
+				if n := visible(); n != 2 {
+					t.Errorf("%d events of the pair are visible after their commit, want 2", n)
+				}
+			}
+		}})
+		if err != nil || written != 0 {
+			t.Fatalf("written=%d err=%v steps=%v, want no correction of a valid history", written, err, steps)
+		}
+		if want := []int{3, 4, 4}; len(prefixes) < 3 || !slices.Equal(prefixes[:3], want) {
+			t.Fatalf("counts of the judged part=%v, want %v: before the read, after it, and at the next try", prefixes, want)
+		}
+		first := slices.Index(steps, store.LifecycleAuditReadPrefix)
+		refused := []store.LifecycleAuditStep{store.LifecycleAuditReadPrefix, store.LifecycleAuditReadStates, store.LifecycleAuditReadRecorded, store.LifecycleAuditReadHistory, store.LifecycleAuditReadPrefix, store.LifecycleAuditReadHead}
+		if !slices.Equal(steps[first:first+len(refused)], refused) {
+			t.Fatalf("steps=%v, want the part to write nothing and to end with its second count", steps)
+		}
+		corrections := auditTailInt(t, st, `SELECT COUNT(*) FROM events_columnstore WHERE workspace_id=? AND kind=?`, ws, store.TaskHistoryCorrected)
+		last := auditTailInt(t, st, `SELECT last_id FROM lifecycle_audit_states WHERE workspace_id=? AND entity=?`, ws, joined)
+		if mark := auditTailMark(t, st, ws); corrections != 0 || last != pair[1] || !strings.Contains(mark, `"complete":true`) || !strings.Contains(mark, `"judged":6,`) {
+			t.Fatalf("corrections=%d last event of the task=%d mark=%s, want none, %d and all 6 events judged", corrections, last, mark, pair[1])
+		}
+		if steps := auditTailStart(t, st, ctx, 0); len(steps) != 2 {
+			t.Fatalf("steps=%v, want both events covered", steps)
+		}
+	})
+
+	// The events of one order can lie on two tasks and so on two partitions. The
+	// later one can show while the earlier one is still hidden, and then the
+	// count of the judged part misses it. The start waits for such a commit
+	// before it counts.
+	t.Run("AuditTailJoinedHidden", func(t *testing.T) {
+		shortClaimWait(t)
+		ctx, ws, early := seedClaimTask(t, st, "audit-tail-joined")
+		ctx = store.WithActor(ctx, store.SystemActor("startup-check"))
+		late := auditTailTask(t, st, ctx, ws)
+		base := time.Now().UTC().Truncate(time.Microsecond).Add(time.Minute)
+		job := early.ID + "-order"
+		if err := st.CreateJob(ctx, core.Job{ID: job, TaskID: early.ID, Stage: core.StageImplement, State: core.JobPending}); err != nil {
+			t.Fatal(err)
+		}
+		order := func(task string, second int, kind string, payload any) core.Event {
+			return core.Event{TaskID: task, JobID: job, Kind: kind, At: base.Add(time.Duration(second) * time.Second), Payload: core.JSONPayload(payload)}
+		}
+		auditTailAppend(t, st, ctx, order(early.ID, 10, "work_order.created", map[string]any{"state": core.WorkOrderQueued}))
+		write := func(event core.Event) (*sql.Tx, *txNoticeState, int64) {
+			t.Helper()
+			tx, err := st.db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			st.beginNotices(tx)
+			t.Cleanup(func() {
+				_ = tx.Rollback()
+				finishNotices(tx, false)
+			})
+			id, err := insertEventWithID(ctx, tx, event)
+			if err != nil {
+				t.Fatal(err)
+			}
+			value, _ := txBatches.Load(tx)
+			return tx, value.(*txNoticeState), id
+		}
+		// The two rows stand for one commit. The one on the second task shows
+		// with the counters of both, and the first task's partition lags.
+		firstTx, first, firstID := write(order(early.ID, 12, "work_order.claimed", map[string]any{}))
+		secondTx, second, _ := write(order(late, 20, "work_order.released", map[string]any{}))
+		second.taskEvents[ws] = append(second.taskEvents[ws], first.taskEvents[ws]...)
+		counted := second.eventCounters[ws]
+		counted.count += first.eventCounters[ws].count
+		second.eventCounters[ws] = counted
+		first.taskEvents, first.eventCounters, first.taskActivity = nil, nil, nil
+		for second, move := range map[int]core.Event{13: auditTailMove(early.ID, core.TaskRunning, core.TaskQueued), 30: auditTailMove(early.ID, core.TaskQueued, core.TaskRunning)} {
+			move.At = base.Add(time.Duration(second) * time.Second)
+			auditTailAppend(t, st, ctx, move)
+		}
+
+		waitCtx, obs := observeClaimedRecordWait(ctx)
+		prefixes := 0
+		written, err := store.ResumeLifecycleHistoryCorrections(waitCtx, st, store.LifecycleAuditOptions{PartEvents: 4, Observe: func(step store.LifecycleAuditStep, rows int) {
+			if step != store.LifecycleAuditReadPrefix {
+				return
+			}
+			if prefixes++; prefixes == 1 {
+				if err := commitTx(ctx, secondTx); err != nil {
+					t.Error(err)
+				}
+				finishNotices(secondTx, true)
+			}
+		}})
+		if written != 0 || !errors.Is(err, store.ErrRetryable) || prefixes == 0 {
+			t.Fatalf("written=%d err=%v counts=%d, want the part refused while an event is hidden", written, err, prefixes)
+		}
+		awaitClaimWait(t, obs)
+		hiddenFrom(t, firstID)
+		corrections := func() int64 {
+			t.Helper()
+			return auditTailInt(t, st, `SELECT COUNT(*) FROM events_columnstore WHERE workspace_id=? AND kind=?`, ws, store.TaskHistoryCorrected)
+		}
+		if n := corrections(); n != 0 || !strings.Contains(auditTailMark(t, st, ws), `"judged":4,`) {
+			t.Fatalf("corrections=%d mark=%s, want none and the first part's mark", n, auditTailMark(t, st, ws))
+		}
+		if err = commitTx(ctx, firstTx); err != nil {
+			t.Fatal(err)
+		}
+		finishNotices(firstTx, true)
+		if steps := auditTailStart(t, st, ctx, 0); steps[store.LifecycleAuditReadMaxID] == nil || corrections() != 0 {
+			t.Fatalf("steps=%v corrections=%d, want a new full check that finds nothing wrong", steps, corrections())
+		}
+		if steps := auditTailStart(t, st, ctx, 0); len(steps) != 2 {
+			t.Fatalf("steps=%v, want both events covered", steps)
 		}
 	})
 

@@ -1032,8 +1032,8 @@ func runAuditTailResume(t *testing.T, x Fixture) {
 	trace = &auditTrace{}
 	rest, err := store.ResumeLifecycleHistoryCorrections(correctionContext(x), x.Backend, store.LifecycleAuditOptions{Observe: trace.observe})
 	requireOK(t, err)
-	if trace.full() || !slices.Equal(trace.rows[store.LifecycleAuditReadPrefix], []int{2 * part}) {
-		t.Fatalf("the next start took the steps %v and counted %v checked events, want %d and no new full check", trace.steps, trace.rows[store.LifecycleAuditReadPrefix], 2*part)
+	if trace.full() || !slices.Equal(trace.rows[store.LifecycleAuditReadPrefix], []int{2 * part, 2 * part}) {
+		t.Fatalf("the next start took the steps %v and counted %v checked events, want %d before and after its read and no new full check", trace.steps, trace.rows[store.LifecycleAuditReadPrefix], 2*part)
 	}
 	if got := trace.rows[store.LifecycleAuditReadHistory]; len(got) != 2 || got[0] != audited-2*part {
 		t.Fatalf("the next start read %v events, want the %d that were left and then the new ones", got, audited-2*part)

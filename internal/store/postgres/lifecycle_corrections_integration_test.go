@@ -868,6 +868,82 @@ SELECT $1,($2::text[])[1+n%8],'task.state_changed','fixture','system',
 		}
 	})
 
+	// One commit adds an event to the judged part of a full check and a later
+	// event of the same task behind it, exactly between the count of that part
+	// and the ordered read.
+	t.Run("AuditTailJoined", func(t *testing.T) {
+		ctx, ws, tasks := auditTailWorkspace(t, st, 2)
+		joined, other := tasks[0], tasks[1]
+		base := time.Now().UTC().Truncate(time.Microsecond).Add(time.Minute)
+		move := func(task string, second int, from, to core.TaskState) core.Event {
+			event := auditTailMove(task, from, to)
+			event.At = base.Add(time.Duration(second) * time.Second)
+			return event
+		}
+		auditTailAppend(t, st, ctx, move(other, 10, core.TaskRunning, core.TaskQueued))
+		held, err := st.begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer held.Rollback(t.Context()) //nolint:errcheck
+		var pair [2]int64
+		for i, event := range []core.Event{move(joined, 5, core.TaskRunning, core.TaskQueued), move(joined, 20, core.TaskQueued, core.TaskRunning)} {
+			if pair[i], err = insertEventWithID(ctx, st.queries.WithTx(held), event); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// This event has a higher ID, so the pair lies below the check's floor.
+		auditTailAppend(t, st, ctx, move(other, 30, core.TaskQueued, core.TaskRunning))
+		visible := func() (n int64) {
+			t.Helper()
+			if err := st.pool.QueryRow(ctx, `SELECT count(*) FROM events WHERE id=ANY($1)`, pair[:]).Scan(&n); err != nil {
+				t.Error(err)
+			}
+			return n
+		}
+		var prefixes []int
+		var steps []store.LifecycleAuditStep
+		written, err := store.ResumeLifecycleHistoryCorrections(ctx, st, store.LifecycleAuditOptions{PartEvents: 3, Observe: func(step store.LifecycleAuditStep, rows int) {
+			steps = append(steps, step)
+			if step != store.LifecycleAuditReadPrefix {
+				return
+			}
+			if prefixes = append(prefixes, rows); len(prefixes) == 1 {
+				if n := visible(); n != 0 {
+					t.Errorf("%d events of the pair are visible before their commit", n)
+				}
+				if err := held.Commit(ctx); err != nil {
+					t.Error(err)
+				}
+				if n := visible(); n != 2 {
+					t.Errorf("%d events of the pair are visible after their commit, want 2", n)
+				}
+			}
+		}})
+		if err != nil || written != 0 {
+			t.Fatalf("written=%d err=%v steps=%v, want no correction of a valid history", written, err, steps)
+		}
+		if want := []int{3, 4, 4}; len(prefixes) < 3 || !slices.Equal(prefixes[:3], want) {
+			t.Fatalf("counts of the judged part=%v, want %v: before the read, after it, and at the next try", prefixes, want)
+		}
+		first := slices.Index(steps, store.LifecycleAuditReadPrefix)
+		refused := []store.LifecycleAuditStep{store.LifecycleAuditReadPrefix, store.LifecycleAuditReadStates, store.LifecycleAuditReadRecorded, store.LifecycleAuditReadHistory, store.LifecycleAuditReadPrefix, store.LifecycleAuditReadHead}
+		if !slices.Equal(steps[first:first+len(refused)], refused) {
+			t.Fatalf("steps=%v, want the part to write nothing and to end with its second count", steps)
+		}
+		var corrections, last int64
+		if err = st.pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM events WHERE workspace_id=$1 AND kind=$2),(SELECT last_id FROM lifecycle_audit_states WHERE workspace_id=$1 AND entity=$3)`,
+			ws, store.TaskHistoryCorrected, joined).Scan(&corrections, &last); err != nil {
+			t.Fatal(err)
+		}
+		if mark := auditTailMark(t, st, ws); corrections != 0 || last != pair[1] || !strings.Contains(mark, `"complete":true`) || !strings.Contains(mark, `"judged":6,`) {
+			t.Fatalf("corrections=%d last event of the task=%d mark=%s, want none, %d and all 6 events judged", corrections, last, mark, pair[1])
+		}
+		if steps := auditTailStart(t, st, ctx, 0); len(steps) != 2 {
+			t.Fatalf("steps=%v, want both events covered", steps)
+		}
+	})
+
 	// It comes last, because its trigger and sequence stay in the schema.
 	t.Run("AuditTailRefusal", func(t *testing.T) {
 		ctx, workspace, tasks := auditTailWorkspace(t, st, 2)

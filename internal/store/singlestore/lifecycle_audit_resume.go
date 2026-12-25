@@ -134,6 +134,30 @@ func (t lifecycleAuditTx) AwaitVisible(ctx context.Context, after, through int64
 	return err
 }
 
+// AwaitCommits covers a commit that spans partitions. The events of one task
+// share a partition and show together, but a corrupt history can hold one
+// order's events on two tasks, and the later one can show first. Every commit
+// holds the position row until that row's partition commits. The locking read
+// therefore waits for a commit in flight, and the position it returns counts
+// all commits that have shown an event. It runs in a transaction of its own, so
+// the page never holds the row while it still has to write.
+func (t lifecycleAuditTx) AwaitCommits(ctx context.Context, after int64) error {
+	var position int64
+	if err := t.st.withTx(ctx, func(tx *sql.Tx) error {
+		err := tx.QueryRowContext(ctx, lifecycleAuditLockPositionSQL, t.workspace).Scan(&position)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return err
+	}); err != nil {
+		return err
+	}
+	if position <= after {
+		return nil
+	}
+	return t.AwaitVisible(ctx, after, position)
+}
+
 func (t lifecycleAuditTx) MaxEventID(ctx context.Context) (id int64, err error) {
 	err = t.tx.QueryRowContext(ctx, lifecycleAuditMaxIDSQL, t.workspace).Scan(&id)
 	return id, err

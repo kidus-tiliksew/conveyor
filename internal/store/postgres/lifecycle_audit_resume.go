@@ -101,6 +101,10 @@ func (t lifecycleAuditTx) counters(ctx context.Context, query string) (store.Lif
 // a counter never shows before its events.
 func (lifecycleAuditTx) AwaitVisible(context.Context, int64, int64) error { return nil }
 
+// AwaitCommits has nothing to wait for either: a commit shows all of its events
+// at once.
+func (lifecycleAuditTx) AwaitCommits(context.Context, int64) error { return nil }
+
 func (t lifecycleAuditTx) MaxEventID(ctx context.Context) (id int64, err error) {
 	err = t.tx.QueryRow(ctx, lifecycleAuditMaxIDSQL, t.workspace).Scan(&id)
 	return id, err

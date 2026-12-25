@@ -585,6 +585,55 @@ func TestAuditTailPrefix(t *testing.T) {
 	}
 }
 
+// TestAuditTailJoined: one commit adds an event to the judged part of a stopped
+// full check and a later event of the same task behind it, between the count of
+// that part and the ordered read. Judged from the stored state, the later event
+// looks wrong. The part writes nothing, and the check starts again and covers
+// both events.
+func TestAuditTailJoined(t *testing.T) {
+	st, m, ctx := auditTailStore(t, "task", "other")
+	SeedEventsForTest(t, st, ctx, 1000, []core.Event{
+		auditTailMove(10, "other", 10, core.TaskRunning, core.TaskQueued, "stage.advance"), auditTailMove(90, "other", 30, core.TaskQueued, core.TaskRunning, "dispatch.start"),
+	})
+	pair := []core.Event{auditTailMove(1050, "task", 5, core.TaskRunning, core.TaskQueued, "stage.advance"), auditTailMove(1051, "task", 20, core.TaskQueued, core.TaskRunning, "dispatch.start")}
+	var steps auditTailSteps
+	var prefixes []int
+	written, err := ResumeLifecycleHistoryCorrections(ctx, st, LifecycleAuditOptions{PartEvents: 3, Observe: func(step LifecycleAuditStep, rows int) {
+		steps = append(steps, step)
+		if step != LifecycleAuditReadPrefix {
+			return
+		}
+		if prefixes = append(prefixes, rows); len(prefixes) == 1 {
+			// The page holds the mutex and calls this between its two reads.
+			m.events["task"] = append(m.events["task"], pair...)
+			m.lifecycleAuditSeeds++
+		}
+	}})
+	if err != nil || written != 0 {
+		t.Fatalf("written=%d err=%v steps=%v, want no correction of a valid history", written, err, steps)
+	}
+	if want := []int{3, 4, 4}; len(prefixes) < 3 || !slices.Equal(prefixes[:3], want) {
+		t.Fatalf("counts of the judged part=%v, want %v: before the read, after it, and at the next try", prefixes, want)
+	}
+	first := slices.Index(steps, LifecycleAuditReadPrefix)
+	refused := auditTailSteps{LifecycleAuditReadPrefix, LifecycleAuditReadStates, LifecycleAuditReadRecorded, LifecycleAuditReadHistory, LifecycleAuditReadPrefix, LifecycleAuditReadHead}
+	if !slices.Equal(steps[first:first+len(refused)], refused) {
+		t.Fatalf("steps=%v, want the part to write nothing and to end with its second count", steps)
+	}
+	if got := auditTailStoredKeys(t, m); len(got) != 0 || len(auditTailExpected(m)) != 0 {
+		t.Fatalf("corrections=%v and the full audit finds %v, want none", got, auditTailExpected(m))
+	}
+	m.mu.RLock()
+	audit := m.lifecycleAudits[auditTailWorkspace]
+	head := decodeLifecycleAuditHead(audit.mark, auditTailWorkspace, lifecycleAuditRulesDigest)
+	last := audit.states[LifecycleAuditEntity{Space: core.TaskLifecycle, ID: "task"}].state.Last.ID
+	m.mu.RUnlock()
+	if head == nil || !head.Complete || head.Judged != 6 || last != pair[1].ID {
+		t.Fatalf("mark=%+v last event of the task=%d, want all 6 events judged and %d the last", head, last, pair[1].ID)
+	}
+	requireAuditTailIdle(t, ctx, st)
+}
+
 // TestAuditTailLostState: a task or an order whose stored state is gone is not
 // taken for a new one, also when the order's earlier events are on another task.
 // A new one starts no full check.
