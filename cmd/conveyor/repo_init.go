@@ -462,12 +462,7 @@ func installRepoSkills(install repoSkillInstaller, root string, destinations []s
 		return nil, nil, nil, err
 	}
 	for _, item := range results {
-		for _, directory := range item.directories {
-			writes = append(writes, installWrite{base: root, target: directory, kind: os.ModeDir})
-		}
-		if item.status != "unchanged" {
-			writes = append(writes, item.published(root))
-		}
+		writes = append(writes, item.writes...)
 	}
 	return results, reports, writes, nil
 }
@@ -542,13 +537,13 @@ func prepareRepositoryWithOptions(root, version, name, base string, out io.Write
 			return refuse("repo", item.target, err)
 		}
 		item.staged = file.Name()
-		// After publication the staged name is gone and there is nothing to undo.
-		writes = append(writes, installWrite{base: root, target: item.staged})
+		writes = append(writes, stagedWrite(root, file))
 		_, writeErr := file.Write(item.content)
 		err = errors.Join(writeErr, file.Chmod(item.mode.Perm()), file.Sync(), file.Close())
 		if err != nil {
 			return refuse("repo", item.target, err)
 		}
+		writes[len(writes)-1].content = item.content
 	}
 	var results []skillInstallFile
 	var reports []skillInstallReport
@@ -581,18 +576,17 @@ func prepareRepositoryWithOptions(root, version, name, base string, out io.Write
 			if err := options.check(item); err != nil {
 				return refuse("repo", item.target, err)
 			}
-			write := installWrite{base: root, target: item.target, prior: item.prior, mode: item.mode, existed: item.exists}
-			var publishErr error
 			if item.link != "" {
-				write.kind, write.link = os.ModeSymlink, item.link
-				publishErr = options.symlink(item.link, item.target)
-			} else {
-				publishErr = options.rename(item.staged, item.target)
+				if err := options.symlink(item.link, item.target); err != nil {
+					return refuse("repo", item.target, err)
+				}
+				writes = append(writes, installWrite{base: root, target: item.target, kind: os.ModeSymlink, link: item.link}.identified())
+				continue
 			}
-			if publishErr != nil {
-				return refuse("repo", item.target, publishErr)
+			if err := options.rename(item.staged, item.target); err != nil {
+				return refuse("repo", item.target, err)
 			}
-			writes = append(writes, write)
+			writes = publishWrite(writes, item.staged, installWrite{base: root, target: item.target, prior: item.prior, mode: item.mode, existed: item.exists})
 		}
 		return nil
 	}

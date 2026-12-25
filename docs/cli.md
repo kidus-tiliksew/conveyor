@@ -518,19 +518,24 @@ Every run also prints one `repo` line about its connection context. A successful
 run prints it before the file lines. The second column holds the status, and the
 third column holds the detail:
 
-| Status | Detail | Meaning |
+| Status | Detail | Meaning after a successful run |
 |---|---|---|
 | `context verified` | `<server> workspace <workspace-id>` | The server confirmed this server and workspace, and the guidance records them. |
 | `context unresolved` | `no verified server and workspace` | The guidance records no server and workspace. |
 | `context retained without reverification` | `prior verified guidance` | The run could not verify the context and kept the earlier verified details. |
 
-A refused run prints its context line before its `refused` line. The end of the
-status shows whether the run left anything behind:
+A refused run prints its context line before its `refused` line. The status then
+does not describe the guidance on disk. A run that stops before it has checked
+the earlier context reports the context that it was given. This context is
+verified or unresolved. A run that stops later reports the context that it would
+have recorded or kept.
+
+The end of the status shows whether the run left anything behind:
 
 - `, nothing written`: nothing that the run wrote is left.
 - `, rollback incomplete`: the run could not undo all its changes. The error names
-  each path that is still changed. The run does not touch a path that another
-  program replaced with a link or a different kind of file.
+  each path that is still changed. The run leaves a path alone when another
+  program replaced it or changed its content after the run wrote it.
 
 A run outside a repository checkout prints only `context unresolved, nothing
 written` with the detail `no repository checkout`, and then the error. The

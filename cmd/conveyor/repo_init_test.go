@@ -1497,6 +1497,7 @@ type repoInitFixture struct {
 	options        repoInitOptions
 	install        repoSkillInstaller
 	installs       int
+	skillRenamed   func(staged string)
 
 	// What a refused run must show. An empty target means the root.
 	tool, target string
@@ -1650,6 +1651,9 @@ func (f *repoInitFixture) failSkillRename(number int, act func(published []strin
 				return errors.New("injected skill rename failure")
 			}
 			published = append(published, to)
+			if f.skillRenamed != nil {
+				f.skillRenamed(from)
+			}
 			return os.Rename(from, to)
 		})
 	}
@@ -1702,6 +1706,12 @@ func TestRepoInitContextReport(t *testing.T) {
 		if content, err := os.ReadFile(path); err != nil || !strings.Contains(string(content), "version=v2.0.0") {
 			t.Fatalf("%s was not published before the failure: %v", path, err)
 		}
+	}
+	// moveIn replaces a file the way an editor does: a new file takes its path.
+	moveIn := func(t *testing.T, path, content string) {
+		t.Helper()
+		must(t, os.WriteFile(path+".new", []byte(content), 0o644))
+		must(t, os.Rename(path+".new", path))
 	}
 	// Permission bits do not stop a privileged user, so such a run cannot make
 	// these steps fail.
@@ -1830,14 +1840,15 @@ func TestRepoInitContextReport(t *testing.T) {
 				must(t, file.Close())
 				staged = file.Name()
 				repoInitChmod(t, f.root, 0o555)
-				return file, nil
+				return os.Open(staged)
 			}
 			t.Cleanup(func() { repoInitChmod(t, f.root, 0o755) })
-			f.target, f.incomplete, f.messages = "AGENTS.md", true, []string{"file already closed", "could not undo the change to " + f.root + "/.conveyor-repo-init-"}
+			f.target, f.incomplete, f.messages = "AGENTS.md", true, []string{"bad file descriptor", "permission denied", "could not undo the change to " + f.root + "/.conveyor-repo-init-"}
+			mode := "-rw------- "
 			if f.state == "retained" {
-				f.target = "CLAUDE.md"
+				f.target, mode = "CLAUDE.md", "-rw-r----- "
 			}
-			f.changed = func(disk map[string]string) { disk[filepath.Base(staged)] = "-rw------- " }
+			f.changed = func(disk map[string]string) { disk[filepath.Base(staged)] = mode }
 		}},
 		{name: "installClean", full: true, arrange: func(t *testing.T, f *repoInitFixture) {
 			f.oldClaudeSkills(t)
@@ -1962,6 +1973,115 @@ func TestRepoInitContextReport(t *testing.T) {
 					}
 				}
 				disk[folder] = "link:" + f.outside
+			}
+		}},
+		{name: "replacedFile", fresh: true, arrange: func(t *testing.T, f *repoInitFixture) {
+			f.failGuidanceRename(func() {
+				published(t, f.path("AGENTS.md"))
+				moveIn(t, f.path("AGENTS.md"), "Editor rules\n")
+			})
+			f.incomplete, f.messages = true, append(f.messages, "could not undo the change to "+f.path("AGENTS.md")+": another program replaced or changed it")
+			f.changed = func(disk map[string]string) { disk["AGENTS.md"] = "-rw-r--r-- Editor rules\n" }
+		}},
+		{name: "copiedFile", fresh: true, arrange: func(t *testing.T, f *repoInitFixture) {
+			// The bytes are the same, but the file is another program's.
+			copied := ""
+			f.failGuidanceRename(func() {
+				published(t, f.path("AGENTS.md"))
+				content, err := os.ReadFile(f.path("AGENTS.md"))
+				must(t, err)
+				copied = string(content)
+				moveIn(t, f.path("AGENTS.md"), copied)
+			})
+			f.incomplete, f.messages = true, append(f.messages, "could not undo the change to "+f.path("AGENTS.md"))
+			f.changed = func(disk map[string]string) { disk["AGENTS.md"] = "-rw-r--r-- " + copied }
+		}},
+		{name: "editedFile", fresh: true, arrange: func(t *testing.T, f *repoInitFixture) {
+			// The file is the same, but another program wrote new text into it.
+			f.failGuidanceRename(func() {
+				published(t, f.path("AGENTS.md"))
+				must(t, os.WriteFile(f.path("AGENTS.md"), []byte("Editor rules\n"), 0o600))
+			})
+			f.incomplete, f.messages = true, append(f.messages, "could not undo the change to "+f.path("AGENTS.md"))
+			f.changed = func(disk map[string]string) { disk["AGENTS.md"] = "-rw------- Editor rules\n" }
+		}},
+		{name: "replacedSkillFile", full: true, arrange: func(t *testing.T, f *repoInitFixture) {
+			f.oldClaudeSkills(t)
+			const second = ".claude/skills/conveyor-coordinate/conveyor-coordinate.md"
+			f.failSkillRename(4, func(paths []string) {
+				published(t, f.path(skill))
+				moveIn(t, f.path(skill), "Editor skill\n")
+				if paths[1] != f.path(second) {
+					t.Fatalf("second published skill = %s", paths[1])
+				}
+				published(t, f.path(second))
+				must(t, os.WriteFile(f.path(second), []byte("Editor playbook\n"), 0o644))
+			})
+			f.incomplete, f.messages = true, append(f.messages, "could not undo the change to "+f.path(skill)+":", "could not undo the change to "+f.path(second)+":")
+			f.changed = func(disk map[string]string) {
+				disk[skill], disk[second] = "-rw-r--r-- Editor skill\n", "-rw-r--r-- Editor playbook\n"
+			}
+		}},
+		{name: "replacedSkillFileLate", full: true, fresh: true, arrange: func(t *testing.T, f *repoInitFixture) {
+			// One skill existed before the run and one is new, so the undo would
+			// overwrite the first and remove the second.
+			f.oldClaudeSkills(t)
+			folder := ".cursor/skills/conveyor-coordinate"
+			f.failGuidanceRename(func() {
+				for _, path := range []string{skill, folder + "/SKILL.md"} {
+					published(t, f.path(path))
+					moveIn(t, f.path(path), "Editor skill\n")
+				}
+			})
+			f.incomplete, f.messages = true, append(f.messages, "could not undo the change to "+f.path(skill)+":", "could not undo the change to "+f.path(folder)+"/SKILL.md:")
+			f.changed = func(disk map[string]string) {
+				disk[skill], disk[folder+"/SKILL.md"] = "-rw-r--r-- Editor skill\n", "-rw-r--r-- Editor skill\n"
+				for ; folder != "."; folder = filepath.Dir(folder) {
+					disk[folder] = "drwxr-xr-x directory"
+				}
+			}
+		}},
+		{name: "replacedEmptyFolder", full: true, arrange: func(t *testing.T, f *repoInitFixture) {
+			folder := ".cursor/skills/conveyor-coordinate"
+			f.failSkillRename(1, func([]string) {
+				// The new folder exists before the old one goes, so it is a different one.
+				must(t, os.Mkdir(f.path("other"), 0o755))
+				must(t, os.RemoveAll(f.path(folder)))
+				must(t, os.Rename(f.path("other"), f.path(folder)))
+			})
+			f.incomplete, f.messages = true, append(f.messages, "could not undo the change to "+f.path(folder)+": another program replaced or changed it")
+			f.changed = func(disk map[string]string) {
+				for ; folder != "."; folder = filepath.Dir(folder) {
+					disk[folder] = "drwxr-xr-x directory"
+				}
+			}
+		}},
+		{name: "reusedStagedName", fresh: true, arrange: func(t *testing.T, f *repoInitFixture) {
+			// Once a staged file is published, its old name is free for others.
+			staged := ""
+			f.failGuidanceRename(func() {
+				published(t, f.path("AGENTS.md"))
+				must(t, os.WriteFile(staged, []byte("Other program\n"), 0o644))
+			})
+			rename := f.options.rename
+			f.options.rename = func(from, to string) error {
+				if to == f.path("AGENTS.md") {
+					staged = from
+				}
+				return rename(from, to)
+			}
+			f.changed = func(disk map[string]string) { disk[filepath.Base(staged)] = "-rw-r--r-- Other program\n" }
+		}},
+		{name: "reusedStagedSkillName", full: true, arrange: func(t *testing.T, f *repoInitFixture) {
+			f.oldClaudeSkills(t)
+			staged := ""
+			f.failSkillRename(2, func([]string) {
+				published(t, f.path(skill))
+				must(t, os.WriteFile(staged, []byte("Other program\n"), 0o644))
+			})
+			f.skillRenamed = func(from string) { staged = from }
+			f.changed = func(disk map[string]string) {
+				disk[filepath.Dir(skill)+"/"+filepath.Base(staged)] = "-rw-r--r-- Other program\n"
 			}
 		}},
 		{name: "privateFiles", fresh: true, arrange: func(t *testing.T, f *repoInitFixture) {
@@ -2120,6 +2240,48 @@ func TestRepoInitContextReport(t *testing.T) {
 					return
 				}
 			}
+		})
+	}
+
+	// Another program acts between the two steps of a restore, so the cleanup
+	// finds something else at the path of the restored file.
+	for _, name := range []string{"restoreFolder", "restoreName", "restoreClean"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			root, outside := t.TempDir(), t.TempDir()
+			writeRepoFixture(t, root, "skill/SKILL.md", "New skill\n")
+			target := filepath.Join(root, "skill", "SKILL.md")
+			write := installWrite{base: root, target: target, content: []byte("New skill\n"), prior: []byte("Old skill\n"), mode: 0o600, existed: true}.identified()
+			restored, err := write.stageRestore()
+			must(t, err)
+			defer restored.folder.Close()
+			staged := filepath.Join(root, "skill", restored.name)
+			if content, err := os.ReadFile(staged); err != nil || string(content) != "Old skill\n" {
+				t.Fatalf("the restored file before the change = %q, %v", content, err)
+			}
+			want, message := map[string]string{"skill": "drwxr-xr-x directory", "skill/SKILL.md": "-rw------- Old skill\n"}, ""
+			switch name {
+			case "restoreFolder":
+				must(t, os.WriteFile(filepath.Join(outside, restored.name), []byte("Outside file\n"), 0o644))
+				must(t, os.Rename(filepath.Join(root, "skill"), filepath.Join(root, "moved")))
+				must(t, os.Symlink(outside, filepath.Join(root, "skill")))
+				want = map[string]string{"skill": "link:" + outside, "moved": "drwxr-xr-x directory", "moved/SKILL.md": "-rw-r--r-- New skill\n"}
+				message = "skill is no longer a folder"
+			case "restoreName":
+				moveIn(t, target, "Editor skill\n")
+				moveIn(t, staged, "Other program\n")
+				want["skill/SKILL.md"], want["skill/"+restored.name] = "-rw-r--r-- Editor skill\n", "-rw-r--r-- Other program\n"
+				message = "remove " + staged + ": another program replaced or changed it"
+			}
+			before := repoInitDisk(t, outside)
+			err = restored.finish()
+			if message == "" {
+				must(t, err)
+			} else if err == nil || !strings.Contains(err.Error(), message) {
+				t.Errorf("error = %v, want %q", err, message)
+			}
+			requireRepoInitDisk(t, "disk after the restore", want, repoInitDisk(t, root))
+			requireRepoInitDisk(t, "files outside the checkout", before, repoInitDisk(t, outside))
 		})
 	}
 
