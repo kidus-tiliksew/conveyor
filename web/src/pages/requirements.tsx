@@ -743,6 +743,8 @@ function RequirementCanvas({
   const view = `${workspace}:${requirementId}:${reviewSearch.tab}:${reviewSearch.base}:${reviewSearch.target}`
   // The confirmed version of the view that offers to attach the requirement.
   const [attachmentOffer, setAttachmentOffer] = useState<string | null>(null)
+  // The offer ends with its view, so Back and Forward do not open it again.
+  useEffect(() => () => setAttachmentOffer(null), [view])
   // A failed read of the document replaces the canvas below, so the confirm
   // and its refusal live here.
   const confirm = useVersionConfirm({

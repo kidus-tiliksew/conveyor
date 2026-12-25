@@ -5916,6 +5916,7 @@ async function expectSingleConfirms(page: Page) {
     release()
     await expect(card.getByRole('alert')).toHaveText(refusal)
     await expect(card.getByRole('alert')).toBeInViewport()
+    await expect(card.getByText('HTTP API · Version 47 was not confirmed', { exact: true })).toBeVisible()
     expect(served.posts.slice(2)).toEqual([sent(httpAPI, 47, 46)])
     if (size) await page.setViewportSize(size)
   }

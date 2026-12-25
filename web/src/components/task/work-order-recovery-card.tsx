@@ -505,10 +505,14 @@ function WorkOrderRecoveryState({ item, state }: { item: ActivityItem; state: Cu
     </>
   )
 
-  // Outside the drawer, which a person can close while a confirm runs.
+  // Outside the drawer, which a person can close while a confirm runs. It names
+  // the document, because two cited documents can have the same version waiting.
   const confirmNotice = confirm.notice && (
     <div className="text-xs">
-      <p className="font-medium text-foreground">{confirm.notice.title}</p>
+      <p className="break-words font-medium text-foreground">
+        {confirm.lastSent && `${confirm.lastSent.title} · `}
+        {confirm.notice.title}
+      </p>
       {confirm.notice.body}
     </div>
   )

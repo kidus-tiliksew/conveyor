@@ -1220,6 +1220,7 @@ class ConfirmStage {
         this.log.push('candidates')
         return route.fulfill({ json: this.candidates })
       }
+      if (url.pathname === '/v1/requirements/req-retries/events') return route.fulfill({ json: documentEventPage([]) })
       const target = Number(/^\/v1\/requirements\/req-retries\/versions\/(\d+)\/confirm$/.exec(url.pathname)?.[1])
       if (target && request.method() === 'POST') {
         this.posts.push({
@@ -1441,6 +1442,10 @@ const confirmRows: ConfirmRow[] = [
     served: { current: 1, pending: [2, 3] },
     run: async (at) => {
       at.candidates = [{ id: 'paused-task', title: 'Paused at a checkpoint' }]
+      await at.page.getByRole('tab', { name: 'history', exact: true }).click()
+      await expect(at.page.getByRole('region', { name: 'Version history' })).toBeVisible()
+      await at.page.getByRole('tab', { name: 'document', exact: true }).click()
+      await expect(at.confirm(3)).toBeEnabled()
       at.log.length = 0
       for (const way of ['Cancel', 'Close', 'Escape']) {
         await at.open(3, [2])
@@ -1473,6 +1478,15 @@ const confirmRows: ConfirmRow[] = [
       expect(at.posts).toEqual([at.sent(3, 1, 'Version 3 covers the same change.\n\nSee the review.')])
       await expect.poll(() => [...at.log].sort()).toEqual(['candidates', 'confirm 3', 'read'])
       expect(at.served).toEqual({ current: 3, pending: [], retired: [2] })
+      // The offer ends with its view and does not come back with it.
+      const seen = await at.dialogs()
+      expect(seen.at(-1)).toBe('Attach confirmed requirement')
+      await at.page.goBack()
+      await expect(at.page.getByRole('region', { name: 'Version history' })).toBeVisible()
+      await expect(offer).toHaveCount(0)
+      await at.page.goForward()
+      await expect(at.page.getByRole('region', { name: 'Requirement statements' })).toBeVisible()
+      expect(await at.dialogs()).toEqual(seen)
     },
   },
   {
