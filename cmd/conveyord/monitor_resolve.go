@@ -18,14 +18,8 @@ type monitorTasks struct {
 	tasks                      []core.Task
 }
 
-// assignmentResolveTask loads one poll's repository candidates before any
-// matching (req-task-branch-assignment AC-3.4; component-monitor-drift).
-func assignmentResolveTask(st store.Store, repositoryName, githubSlug string) func(context.Context) (monitor.TaskResolver, error) {
-	return (&monitorTasks{st: st, repositoryName: repositoryName, githubSlug: githubSlug}).load
-}
-
-// load reads the tasks and their pull request events, and returns the resolver
-// that matches an observed pull request against them.
+// load reads the tasks and their pull request events before any matching, and
+// returns the resolver that matches an observed pull request against them.
 func (m *monitorTasks) load(ctx context.Context) (monitor.TaskResolver, error) {
 	tasks, err := m.st.ListTasksFiltered(ctx, store.TaskFilter{Repositories: []string{m.repositoryName}})
 	if err != nil {

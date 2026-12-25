@@ -15,6 +15,11 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
 
+// assignmentResolveTask is the task lookup of one monitor read.
+func assignmentResolveTask(st store.Store, repositoryName, githubSlug string) func(context.Context) (monitor.TaskResolver, error) {
+	return (&monitorTasks{st: st, repositoryName: repositoryName, githubSlug: githubSlug}).load
+}
+
 func TestAssignmentResolveTaskWiresRecordedOwnerLookup(t *testing.T) {
 	st := store.NewMemory()
 	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")

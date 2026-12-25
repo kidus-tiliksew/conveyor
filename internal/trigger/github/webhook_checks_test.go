@@ -180,7 +180,11 @@ func TestCheckMonitorHoldsNoSlot(t *testing.T) {
 	}
 	for _, id := range []string{"one", "two", "three"} {
 		f.applier.Submit(WebhookDelivery{Workspace: "demo", ID: id, Event: "check_run", Body: []byte(monitoredCheckRun)})
-		<-entered
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("report %s did not reach the monitor while the earlier reports wait", id)
+		}
 	}
 	f.applier.Submit(pushDelivery)
 	select {

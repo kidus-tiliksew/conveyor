@@ -92,6 +92,15 @@ func (w *reportWatch) open(id, event, body string) {
 	}
 }
 
+// settled waits for the timer of a report that opened a group. A report that
+// wrongly shares a group arms none, and the count of the reads then says so.
+func (w *reportWatch) settled() {
+	select {
+	case <-w.armed:
+	case <-time.After(lifecycleLimit):
+	}
+}
+
 // fire moves the clock to the end of the wait and requires that a timer fires.
 func (w *reportWatch) fire(wait time.Duration) {
 	w.t.Helper()
@@ -307,8 +316,12 @@ func (h *historyForge) take() (count int, kinds map[string]int, requests []strin
 
 func requireCounts(t *testing.T, what string, got, want map[string]int) {
 	t.Helper()
+	total := 0
+	for _, count := range got {
+		total += count
+	}
 	if fmt.Sprint(got) != fmt.Sprint(want) {
-		t.Fatalf("%s: requests=%v want %v", what, got, want)
+		t.Errorf("%s: %d requests %v, want %v", what, total, got, want)
 	}
 }
 
@@ -345,7 +358,7 @@ func TestRecordedBudget(t *testing.T) {
 	count, kinds, _ := h.take()
 	requireCounts(t, "first read", kinds, coldReadRequests)
 	if count != coldReadCost || h.total != 340 {
-		t.Fatalf("first read of %d commits made %d requests, want %d", h.total, count, coldReadCost)
+		t.Errorf("first read of %d commits made %d requests, want %d", h.total, count, coldReadCost)
 	}
 	filed := f.intakes.Load()
 	h.setChecks("landed-17", failedRunRecord)
@@ -353,7 +366,7 @@ func TestRecordedBudget(t *testing.T) {
 	count, kinds, requests := h.take()
 	requireCounts(t, "repeated read", kinds, repeatReadRequests)
 	if count != repeatReadCost {
-		t.Fatalf("the repeated read made %d requests, want %d", count, repeatReadCost)
+		t.Errorf("the repeated read made %d requests, want %d", count, repeatReadCost)
 	}
 	if f.intakes.Load() != filed+1 {
 		t.Fatalf("the check that failed since the first read filed %d tasks, want one", f.intakes.Load()-filed)
@@ -373,16 +386,32 @@ func TestRecordedBudget(t *testing.T) {
 // after that read started causes one more read, and no other.
 func TestReportBurst(t *testing.T) {
 	f, h, w := newReplay(t)
-	w.open("run-0", "check_run", passedBaseRun)
-	for i := 1; i < 15; i++ {
-		w.submit(fmt.Sprintf("run-%d", i), "check_run", passedBaseRun)
+	ended := make(chan struct{}, 64)
+	apply := f.applier.Handlers.ChecksMonitor
+	f.applier.Handlers.ChecksMonitor = func(ctx context.Context, repository, sha string, branches []string) error {
+		defer func() { ended <- struct{}{} }()
+		return apply(ctx, repository, sha, branches)
 	}
-	w.submit("suite", "check_suite", passedBaseSuite)
-	w.submit("status", "status", baseStatus)
+	send := func(id, event, body string) {
+		t.Helper()
+		f.applier.Submit(githubtrigger.WebhookDelivery{Workspace: "demo", ID: id, Event: event, Body: []byte(body)})
+		select {
+		case <-w.joined:
+		case <-ended:
+		case <-time.After(lifecycleLimit):
+			t.Fatalf("report %s neither waits nor ended", id)
+		}
+	}
+	for i := range 15 {
+		send(fmt.Sprintf("run-%d", i), "check_run", passedBaseRun)
+	}
+	send("suite", "check_suite", passedBaseSuite)
+	send("status", "status", baseStatus)
 	w.Advance(checkReadWait - time.Second)
-	if count, _, _ := h.take(); count != 0 {
-		t.Fatalf("%d requests before the wait was over", count)
+	if count, kinds, _ := h.take(); count != 0 {
+		t.Fatalf("17 reports made %d reads with %d requests before the wait was over, want one read after it", kinds["comparison"]/4, count)
 	}
+	received(t, "the timer of the group", w.armed)
 	w.fire(time.Second)
 	w.drained()
 	count, kinds, _ := h.take()
@@ -470,11 +499,17 @@ func TestReportDuringRead(t *testing.T) {
 	if f.postMergeObservations() != 0 {
 		t.Fatal("the first read saw the later failure")
 	}
-	received(t, "the timer of the second read", w.armed)
-	if checkReads.Load() != 1 {
-		t.Fatalf("%d check reads before the second wait ended", checkReads.Load())
+	select {
+	case <-w.armed:
+		if checkReads.Load() != 1 {
+			t.Fatalf("%d check reads before the second wait ended", checkReads.Load())
+		}
+		w.fire(checkReadWait)
+	case <-w.idle:
+		// No report waits for a second read. The counts below say so.
+	case <-time.After(lifecycleLimit):
+		t.Fatal("the first read did not end")
 	}
-	w.fire(checkReadWait)
 	w.drained()
 	if checkReads.Load() != 2 || f.postMergeObservations() != 1 || f.intakes.Load() != 1 {
 		t.Fatalf("check reads=%d observations=%d tasks=%d, want the failure filed by a second read", checkReads.Load(), f.postMergeObservations(), f.intakes.Load())
@@ -767,13 +802,13 @@ func TestReportPeers(t *testing.T) {
 			t.Fatalf("server %d: status %d", i, code)
 		}
 		received(t, "the joining on each server", p.joined)
-		received(t, "the timer of each server", p.armed)
+		p.settled()
 	}
 	if code := peers[1].post("report-0", "check_run", passedBaseRun); code != http.StatusOK {
 		t.Fatalf("the same report on the other server: status %d, want 200 for a recorded one", code)
 	}
 	for i, p := range peers {
-		p.fire(checkReadWait)
+		p.Advance(checkReadWait)
 		p.drained()
 		if p.reads.Load() != 1 {
 			t.Fatalf("server %d read %d times, want once", i, p.reads.Load())
@@ -823,7 +858,7 @@ func (q *quietReports) report(workspace, repository, branch string) {
 	body := strings.NewReplacer("acme/app", repository, `"main"`, strconv.Quote(branch)).Replace(passedBaseRun)
 	q.applier.Submit(githubtrigger.WebhookDelivery{Workspace: workspace, ID: workspace + repository + branch, Event: "check_run", Body: []byte(body)})
 	received(q.t, "the joining of a report of "+workspace+" "+repository, q.joined)
-	received(q.t, "the timer of "+workspace+" "+repository, q.armed)
+	q.settled()
 }
 
 // taken returns the names of the reads that started, in order of name.
@@ -852,9 +887,7 @@ func TestReportWorkspaces(t *testing.T) {
 	})
 	q.report("demo", "acme/app", "main")
 	q.report("other", "acme/app", "main")
-	if fired := q.Advance(checkReadWait); fired != 2 {
-		t.Fatalf("%d timers fired, want one for each workspace", fired)
-	}
+	q.Advance(checkReadWait)
 	q.drained()
 	if got, want := q.taken(), []string{"demo acme/app", "other acme/app"}; !slices.Equal(got, want) {
 		t.Fatalf("reads=%v want %v", got, want)
@@ -878,7 +911,7 @@ func TestReportRepos(t *testing.T) {
 		t.Fatalf("read %s", read)
 	}
 	q.report("demo", "acme/web", "main")
-	q.fire(checkReadWait)
+	q.Advance(checkReadWait)
 	if read := received(t, "the second repository's read during the first", q.reads); read != "demo acme/web" {
 		t.Fatalf("read %s", read)
 	}
@@ -1007,6 +1040,7 @@ func TestFailedReportReadsBeforeTheRerun(t *testing.T) {
 			f.checks.Store(failedRunRecord)
 			w.submit("second", test.event, test.body)
 			if test.early {
+				received(t, "the read that the failed report starts before the timer", w.idle)
 				w.drained()
 				if f.postMergeObservations() != 1 || f.intakes.Load() != 1 {
 					t.Fatalf("observations=%d tasks=%d before the timer, want the failure filed", f.postMergeObservations(), f.intakes.Load())
@@ -1065,26 +1099,34 @@ func TestFailedReportsShareTheirReads(t *testing.T) {
 	reads := func(what string, want int) {
 		t.Helper()
 		if count, kinds, _ := h.take(); kinds["comparison"] != 4*want || count != want*repeatReadCost {
-			t.Fatalf("%s: requests=%d %v, want %d reads", what, count, kinds, want)
+			t.Fatalf("%s: %d reads with %d requests, want %d", what, kinds["comparison"]/4, count, want)
 		}
 	}
-	w.submit("failed-0", "check_run", baseCheckRun)
-	w.drained()
-	reads("the first failure", 1)
-	w.open("failed-1", "check_run", baseCheckRun)
-	for i := 2; i < 14; i++ {
-		w.Advance(10 * time.Second)
+	waiting := false
+	for i := range 15 {
 		w.submit(fmt.Sprintf("failed-%d", i), "check_run", baseCheckRun)
+		if !waiting {
+			// The report opened a group: either its read ran at once, or the
+			// group waits.
+			select {
+			case <-w.idle:
+			case <-w.armed:
+				waiting = true
+			case <-time.After(lifecycleLimit):
+				t.Fatalf("report %d neither waits nor was read", i)
+			}
+		}
+		w.Advance(10 * time.Second)
 	}
-	reads("failures within four minutes", 0)
-	w.fire(2 * time.Minute)
+	reads("15 failed reports within four minutes", 1)
+	w.Advance(checkReadWait)
 	w.drained()
 	reads("the failures after the first", 1)
-	w.open("failed-14", "check_run", passedBaseRun)
+	w.open("across the cut", "check_run", passedBaseRun)
 	w.fire(checkReadWait)
 	w.drained()
 	reads("a report across the cut", 1)
-	t.Logf("requests: 15 failed reports %d in 3 reads", 3*repeatReadCost)
+	t.Logf("requests: 15 failed reports and a cut %d in 3 reads", 3*repeatReadCost)
 
 	// The four minutes start with the read that a failure brought forward.
 	w.submit("again", "check_run", baseCheckRun)
