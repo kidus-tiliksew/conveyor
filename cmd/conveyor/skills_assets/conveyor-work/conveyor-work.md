@@ -960,10 +960,11 @@ token, claim exactly this work order with agent set to your harness name and
 model set to your runtime's model ID or its reported value such as auto, call
 get_work_order, and judge the work independently from the delivered contract.
 Submit your result through the stage's registered tool, observe success,
-report, and exit. Do not claim any other order. If you stop before
-submitting, release the order with release_work_order and a truthful reason
-that names the failure, and submit no result. Report only to the session
-that started you, and use no operator notification or decision channel.
+report, and exit. Do not claim any other order. If you hold the claim and
+stop before submitting, release the order with release_work_order and a
+truthful reason that names the failure. Submit no result when you stop early.
+Report only to the session that started you, and use no operator notification
+or decision channel.
 ```
 
 Repeat step 1 after each stage result and after an operator adds seats: a
@@ -982,15 +983,25 @@ seats on one model, ask the operator before you start them, as
 seats report, ignoring letter case and surrounding whitespace. It verifies no
 name and chooses no model. A claim with a blank name is refused with
 `review_model_missing`. A claim with a name that another seat of the round
-holds is refused with `review_seat_model_not_distinct`. In both cases the seat
-stays claimable. A refused reviewer acts on the refusal as
-[When Conveyor refuses an act](#when-conveyor-refuses-an-act) describes. It
+holds is refused with `review_seat_model_not_distinct`. After a model or
+independence refusal, another agent can still claim the seat. After
+`review_verdict_recorded`, the seat is final and needs no new reviewer. For
+every seat claim refusal, the reviewer stops, reports the refusal and code to
+the session that started it, and exits. It submits no verdict. It releases no
+order with `release_work_order` because the refused claim gave it none. It
 never changes its reported name to pass the comparison
 (req-review-gates-evidence AC-2.10; req-agent-skills AC-3.5; DEC-132(4)).
 
 After a round settles, a session that coordinated its seats may optionally record an informative summary with `submit_review_summary` or `conveyor task review-summary <task-id> --round <n> --file <path|-> [--request-id <id>] [--author-model <model>]` (`--request-id` is auto-generated when omitted, as on `conveyor lineage rebuild`); every seat that requested changes must be cited by at least one finding, and the seat verdicts decide the round.
 
 #### A seat that cannot finish
+
+The starting session handles a reported seat refusal like a seat that cannot
+finish. It checks `list_work_orders` before it starts a replacement. It starts
+a reviewer only if the order is claimable now. It never starts another
+reviewer for a held order, a submitted result or an accepted verdict. If the
+seat preference would repeat a model under the distinct-model rule, it asks
+the operator before starting a reviewer.
 
 A verifier or reviewer agent can stop before it submits, for example when its
 model is at capacity or its environment is broken, such as a read-only
