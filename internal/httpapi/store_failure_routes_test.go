@@ -9,8 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"regexp"
 	"slices"
 	"strings"
@@ -21,6 +23,7 @@ import (
 	"github.com/go-chi/chi/v5/middleware"
 	"gopkg.in/yaml.v3"
 
+	"github.com/kidus-tiliksew/conveyor/internal/companions"
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/dispatch"
@@ -606,6 +609,17 @@ type failureSite struct {
 
 func (f *failureFixture) send(site failureSite) *httptest.ResponseRecorder {
 	f.t.Helper()
+	handler, request := f.request(site)
+	response := httptest.NewRecorder()
+	f.faults.take()
+	handler.ServeHTTP(response, request)
+	return response
+}
+
+// request is a site's request and the handler that answers it, not yet sent. A
+// request ID in the site's header takes the place of the usual one.
+func (f *failureFixture) request(site failureSite) (http.Handler, *http.Request) {
+	f.t.Helper()
 	pairs := []string{}
 	for name, value := range f.vars {
 		pairs = append(pairs, "{"+name+"}", value)
@@ -643,10 +657,7 @@ func (f *failureFixture) send(site failureSite) *httptest.ResponseRecorder {
 		})
 		handler = middleware.RequestID(site.guard(f.server)(probe))
 	}
-	response := httptest.NewRecorder()
-	f.faults.take()
-	handler.ServeHTTP(response, request)
-	return response
+	return handler, request
 }
 
 // failureRequestID is an ordinary ID, which a failure line keeps.
@@ -1564,5 +1575,674 @@ func gateTask(t *testing.T, f *failureFixture, gate core.GateKind) {
 	task := core.Task{ID: "gate-task", Workspace: "alpha", Repo: "app", Title: "Gate", Body: "Gate.", State: core.TaskAwaiting, GateKind: gate, BaseBranch: "main", Branch: "conveyor/gate-task", CreatedAt: time.Now().UTC()}
 	if err := f.st.CreateTask(f.ctx, task); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// httpIDPathCredential is the credential that a request names in its path. It
+// differs from the one in its request ID and from the one in a store's error, so
+// a check can tell which of the three a line let through.
+const httpIDPathCredential = "ghp_pathpathpathpathpathpathpathpath0123"
+
+// httpIDServerForm is an ID in the form that the request ID middleware makes.
+var httpIDServerForm = regexp.MustCompile(`^` + notificationServerIDPattern + `$`)
+
+// httpIDUnsafe are IDs that no line and no answer may hold: a credential, text
+// outside the characters of an ordinary ID, and an ID that is too long.
+var httpIDUnsafe = map[string]string{"credential": unsafeRequestID, "space": "request 1", "long": strings.Repeat("a", 129)}
+
+// httpIDOrdinary are the IDs of the command line, of a browser and of another
+// server, which stay as they are.
+var httpIDOrdinary = map[string]string{"command line": "0123456789abcdef0123456789abcdef", "browser": "5f0c6a52-7c1e-4b57-9d0c-2f6a3b8e1d47", "server": "host/abc-000042"}
+
+// httpIDCause is failingStoreDriverText as a log line may carry it.
+func httpIDCause() string { return redactedLogText(failingStoreDriverText) }
+
+// requireNoHTTPID fails when text holds the caller's ID as it was sent or as a
+// log line, a JSON answer or a URL would escape it.
+func requireNoHTTPID(t *testing.T, where, text, sent string) {
+	t.Helper()
+	quoted := fmt.Sprintf("%q", sent)
+	for _, form := range []string{sent, quoted[1 : len(quoted)-1], url.QueryEscape(sent), url.PathEscape(sent)} {
+		if strings.Contains(text, form) {
+			t.Fatalf("%s holds the request ID that the caller sent: %q", where, text)
+		}
+	}
+}
+
+// httpIDRoute is one route whose log lines or answer name the request.
+type httpIDRoute struct {
+	name string
+	// build makes a fresh server and one request that meets the failure. reached
+	// proves afterwards that the request took the branch under test.
+	build  func(*testing.T) (handler http.Handler, request *http.Request, reached func(*testing.T))
+	status int
+	// body is the whole answer to the request with the logged ID.
+	body func(id string) string
+	// lines are all lines of the request except the access line, in order.
+	lines func(id string) []string
+	// echo marks an answer that names the request in its header.
+	echo bool
+}
+
+func fixedBody(body string) func(string) string { return func(string) string { return body } }
+
+// mcpErrorAnswer is the whole answer of a tool call that failed with text.
+func mcpErrorAnswer(text string) string {
+	recorder := httptest.NewRecorder()
+	writeRPC(recorder, rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("1"), Result: map[string]any{"content": []map[string]string{{"type": "text", "text": text}}, "isError": true}})
+	return recorder.Body.String()
+}
+
+// httpIDAnswer is what one request of a route logged and answered.
+type httpIDAnswer struct {
+	request  *http.Request
+	response *httptest.ResponseRecorder
+	logged   string
+}
+
+// send serves the route's request on a fresh server with sent as the caller's
+// request ID, or without one when sent is empty. With pastLogger, everything
+// behind the access logger sees the ID that the router made of the header, so
+// only the line's own check can replace it.
+func (route httpIDRoute) send(t *testing.T, sent string, pastLogger bool) httpIDAnswer {
+	t.Helper()
+	handler, request, reached := route.build(t)
+	request.Header.Del("X-Request-Id")
+	if sent != "" {
+		request.Header.Set("X-Request-Id", sent)
+	}
+	captured := captureOAuthLogs(t)
+	if pastLogger {
+		logger := middleware.DefaultLogger
+		middleware.DefaultLogger = func(next http.Handler) http.Handler {
+			return logger(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), middleware.RequestIDKey, sent)))
+			}))
+		}
+	}
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if reached != nil {
+		reached(t)
+	}
+	return httpIDAnswer{request: request, response: response, logged: captured.String()}
+}
+
+// check requires the route's own answer, then one access line, then the
+// route's failure lines, then the echoed ID, all with the same ID: want when it
+// is given, and otherwise an ID that the server made. control is the answer to
+// an ordinary ID, whose headers do not change.
+func (route httpIDRoute) check(t *testing.T, got httpIDAnswer, sent, want string, control http.Header) {
+	t.Helper()
+	access := regexp.MustCompile(`(?m)^\[(.*)\] "` + regexp.QuoteMeta(got.request.Method+" http://example.com"+got.request.RequestURI+" HTTP/1.1") + `" from 192\.0\.2\.1:1234 - ` + fmt.Sprintf("%d %dB in ", route.status, got.response.Body.Len()) + `\S+\n`)
+	lines := access.FindAllStringSubmatch(got.logged, -1)
+	id := want
+	if id == "" && len(lines) == 1 {
+		id = lines[0][1]
+	}
+	if got.response.Code != route.status || got.response.Body.String() != route.body(id) {
+		t.Fatalf("status=%d body=%q, want %d %q", got.response.Code, got.response.Body, route.status, route.body(id))
+	}
+	if len(lines) != 1 || lines[0][1] != id || want == "" && !httpIDServerForm.MatchString(id) {
+		t.Fatalf("log=%q, want one access line with the ID %q", got.logged, id)
+	}
+	rest := strings.TrimSuffix(access.ReplaceAllString(got.logged, ""), "\n")
+	expected := ""
+	if route.lines != nil {
+		expected = strings.Join(route.lines(id), "\n")
+	}
+	if rest != expected {
+		t.Fatalf("failure lines=%q, want %q", rest, expected)
+	}
+	if echoed := got.response.Header().Get("X-Request-Id"); route.echo && echoed != id || !route.echo && echoed != "" {
+		t.Fatalf("the answer names request %q, want %q (echo=%t)", echoed, id, route.echo)
+	}
+	if headers := httpIDStableHeader(got.response.Header()); headers != httpIDStableHeader(control) {
+		t.Fatalf("headers=%s, want %s", headers, httpIDStableHeader(control))
+	}
+	if sent != "" && sent != id {
+		requireNoHTTPID(t, "the log", got.logged, sent)
+		requireNoHTTPID(t, "the answer", fmt.Sprint(got.response.Header())+got.response.Body.String(), sent)
+	}
+	for _, credential := range []string{failingStoreCredential, httpIDPathCredential} {
+		if strings.Contains(rest, credential) || strings.Contains(fmt.Sprint(got.response.Header())+got.response.Body.String(), credential) {
+			t.Fatalf("a failure line or the answer holds a credential: log=%q body=%q", rest, got.response.Body)
+		}
+	}
+}
+
+// httpIDStableHeader leaves out the timing, which differs for every request, and
+// the echoed ID, which has a check of its own.
+func httpIDStableHeader(header http.Header) string {
+	header = header.Clone()
+	header.Del("Server-Timing")
+	header.Del("X-Request-Id")
+	return fmt.Sprint(header)
+}
+
+// httpIDCompanions fails the act that names a connection in its path.
+type httpIDCompanions struct{ store.CompanionStore }
+
+func (httpIDCompanions) RevokeCompanionConnection(context.Context, string, string) (store.CompanionConnection, error) {
+	return store.CompanionConnection{}, errors.New(failingStoreDriverText)
+}
+
+// httpIDForum fails the act that names a thread in its path.
+type httpIDForum struct{ store.ForumStore }
+
+func (httpIDForum) AdvanceForumReadCursor(context.Context, string) (store.ForumReadCursor, error) {
+	return store.ForumReadCursor{}, errors.New(failingStoreDriverText)
+}
+
+// httpIDFixture builds a route on the failure matrix's server. prepare may
+// return a check that the request reached its branch.
+func httpIDFixture(site failureSite, prepare func(*testing.T, *failureFixture) func(*testing.T)) func(*testing.T) (http.Handler, *http.Request, func(*testing.T)) {
+	return func(t *testing.T) (http.Handler, *http.Request, func(*testing.T)) {
+		f := newFailureFixture(t)
+		var reached func(*testing.T)
+		if prepare != nil {
+			reached = prepare(t, f)
+		}
+		handler, request := f.request(site)
+		f.faults.take()
+		return handler, request, reached
+	}
+}
+
+// httpIDFailsAt fails step and requires that the request ran through it.
+func httpIDFailsAt(steps ...string) func(*testing.T, *failureFixture) func(*testing.T) {
+	return func(_ *testing.T, f *failureFixture) func(*testing.T) {
+		f.failAt(steps[len(steps)-1], errors.New(failingStoreDriverText))
+		return func(t *testing.T) {
+			t.Helper()
+			trace, at := f.faults.take(), 0
+			for _, step := range trace {
+				if at < len(steps) && step == steps[at] {
+					at++
+				}
+			}
+			if at != len(steps) || trace[len(trace)-1] != steps[len(steps)-1] {
+				t.Fatalf("the request ran %q, want it to pass %q and stop there", trace, steps)
+			}
+		}
+	}
+}
+
+// httpIDCompanionToken connects a Companion that may do nothing and stores its
+// token as {companion}.
+func httpIDCompanionToken(t *testing.T, f *failureFixture) {
+	t.Helper()
+	var created struct {
+		Token string `json:"bearer_token"`
+	}
+	decodeEnvironmentBody(t, f.want(http.StatusCreated, http.MethodPost, "/v1/workspaces/alpha/companions", `{"name":"Helper"}`), &created)
+	if created.Token == "" {
+		t.Fatal("the connection has no token")
+	}
+	f.vars["companion"] = created.Token
+}
+
+func httpIDTool(tool, arguments string) string {
+	return `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"` + tool + `","arguments":` + arguments + `}}`
+}
+
+func httpIDToolLine(id, tool, text string) string {
+	return fmt.Sprintf("mcp: tool call failed: request_id=%q tool=%q error=%q", id, tool, text)
+}
+
+// httpIDRoutes has one row for each line and answer that names the request
+// outside the notification routes.
+func httpIDRoutes() []httpIDRoute {
+	const companionBase, forumPath = "/v1/workspaces/alpha/companions", "/v1/workspaces/alpha/forum/threads"
+	asCompanion := map[string]string{"Authorization": "Bearer {companion}"}
+	companionRefused := matrixJSON(map[string]string{"error": "internal_error", "message": companionRefusalMessages["internal_error"]}) + "\n"
+	forumRefused := matrixJSON(map[string]string{"error": "internal_error", "message": forumInternalMessage}) + "\n"
+	approvedPlan := matrixJSON(map[string]any{"body": "Intake with a plan", "repo": "app", "plan": intakeTestPlan, "plan_base_commit": intakeTestCommit, "plan_approved": true})
+	stageError := errStagePreferenceStore.Error()
+	preferenceTool := func(tool, arguments string) httpIDRoute {
+		return httpIDRoute{
+			build: httpIDFixture(failureSite{method: http.MethodPost, path: "/mcp", body: httpIDTool(tool, arguments)}, func(_ *testing.T, f *failureFixture) func(*testing.T) {
+				f.server.StagePreferences = erroringStagePreferences{err: errors.New(failingStoreDriverText)}
+				return nil
+			}),
+			status: http.StatusOK,
+			body:   func(id string) string { return mcpErrorAnswer(stageError + " (request_id " + id + ")") },
+			lines: func(id string) []string {
+				return []string{
+					fmt.Sprintf("mcp: stage preferences store failure: request_id=%q tool=%q error=%q", id, tool, httpIDCause()),
+					"level=error " + httpIDToolLine(id, tool, stageError),
+				}
+			},
+		}
+	}
+	named := func(name string, route httpIDRoute) httpIDRoute {
+		route.name = name
+		return route
+	}
+	return []httpIDRoute{
+		{
+			name:   "access",
+			build:  httpIDFixture(failureSite{as: "nobody", method: http.MethodGet, path: "/v1/version"}, nil),
+			status: http.StatusOK,
+			body: func(string) string {
+				recorder := httptest.NewRecorder()
+				NewServer(store.NewMemory()).Handler().ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/v1/version", nil))
+				return recorder.Body.String()
+			},
+		},
+		{
+			name: "companion",
+			build: httpIDFixture(failureSite{method: http.MethodGet, path: companionBase}, func(_ *testing.T, f *failureFixture) func(*testing.T) {
+				f.server.Companions = &companions.Service{Store: listFailingStore{CompanionStore: f.st}, Members: f.server.Memberships}
+				return nil
+			}),
+			status: http.StatusInternalServerError,
+			body:   fixedBody(companionRefused),
+			lines: func(id string) []string {
+				return []string{fmt.Sprintf("httpapi: companion %s failed: request_id=%q method=GET path=%q error=%q", "list", id, companionBase, "list read failed")}
+			},
+		},
+		{
+			name: "companion path",
+			build: httpIDFixture(failureSite{method: http.MethodPost, path: companionBase + "/" + httpIDPathCredential + "/revoke"}, func(_ *testing.T, f *failureFixture) func(*testing.T) {
+				f.server.Companions = &companions.Service{Store: httpIDCompanions{CompanionStore: f.st}, Members: f.server.Memberships}
+				return nil
+			}),
+			status: http.StatusInternalServerError,
+			body:   fixedBody(companionRefused),
+			lines: func(id string) []string {
+				return []string{fmt.Sprintf("httpapi: companion revocation failed: request_id=%q method=POST path=%q error=%q", id, companionBase+"/[REDACTED:pattern]/revoke", httpIDCause())}
+			},
+		},
+		{
+			name: "forum",
+			build: httpIDFixture(failureSite{method: http.MethodPost, path: forumPath, body: `{"subforum_id":"default-general","title":"Never stored","body":"Never stored body"}`}, func(_ *testing.T, f *failureFixture) func(*testing.T) {
+				secrets := &failingForumSecrets{}
+				f.server.Forum.Secrets = secrets
+				return func(t *testing.T) {
+					t.Helper()
+					if secrets.calls.Load() != 1 {
+						t.Fatalf("the secret source was read %d times, want once", secrets.calls.Load())
+					}
+				}
+			}),
+			status: http.StatusInternalServerError,
+			body:   fixedBody(forumRefused),
+			lines: func(id string) []string {
+				return []string{fmt.Sprintf("httpapi: forum request failed: request_id=%q method=POST path=%q error=%q", id, forumPath, "forum redaction unavailable: key table unavailable: secret-host:5432")}
+			},
+		},
+		{
+			name: "forum path",
+			build: httpIDFixture(failureSite{method: http.MethodPost, path: forumPath + "/" + httpIDPathCredential + "/read"}, func(_ *testing.T, f *failureFixture) func(*testing.T) {
+				f.server.Forum.Store = httpIDForum{ForumStore: f.st}
+				return nil
+			}),
+			status: http.StatusInternalServerError,
+			body:   fixedBody(forumRefused),
+			lines: func(id string) []string {
+				return []string{fmt.Sprintf("httpapi: forum request failed: request_id=%q method=POST path=%q error=%q", id, forumPath+"/[REDACTED:pattern]/read", httpIDCause())}
+			},
+		},
+		{
+			name: "mcp-denied",
+			build: httpIDFixture(failureSite{method: http.MethodPost, path: "/mcp", body: httpIDTool("create_task", `{"workspace_id":"alpha"}`), header: asCompanion}, func(t *testing.T, f *failureFixture) func(*testing.T) {
+				httpIDCompanionToken(t, f)
+				return nil
+			}),
+			status: http.StatusOK,
+			body:   fixedBody(mcpErrorAnswer(errMCPCompanionToolRefused.Error())),
+			lines: func(id string) []string {
+				return []string{httpIDToolLine(id, "create_task", errMCPCompanionToolRefused.Error())}
+			},
+		},
+		{
+			name:   "mcp-page",
+			build:  httpIDFixture(failureSite{method: http.MethodPost, path: "/mcp", body: httpIDTool("list_work_orders", `{"workspace_id":"alpha","limit":1.5}`)}, nil),
+			status: http.StatusOK,
+			body:   fixedBody(mcpErrorAnswer(invalidToolArgument(errors.New("limit must be an integer in range")).Error())),
+			lines: func(id string) []string {
+				return []string{httpIDToolLine(id, "list_work_orders", invalidToolArgument(errors.New("limit must be an integer in range")).Error())}
+			},
+		},
+		named("mcp-result", preferenceTool(getStagePreferencesTool, `{"workspace_id":"alpha"}`)),
+		named("mcp-stage", preferenceTool(setStagePreferenceTool, `{"workspace_id":"alpha","stage":"plan","value":{"harness":"codex","model":"m"}}`)),
+		{
+			name: "mcp-companion",
+			build: httpIDFixture(failureSite{method: http.MethodPost, path: "/mcp", body: httpIDTool("list_work_orders", `{}`), header: asCompanion}, func(t *testing.T, f *failureFixture) func(*testing.T) {
+				httpIDCompanionToken(t, f)
+				f.server.CompanionStore = verifyFailingStore{CompanionStore: f.st}
+				return nil
+			}),
+			status: http.StatusInternalServerError,
+			body:   fixedBody(credentialFailure),
+			lines: func(id string) []string {
+				return []string{fmt.Sprintf("httpapi: mcp credential verification failed: request_id=%q error=%q", id, "verify read failed")}
+			},
+		},
+		{
+			name:   "tasks",
+			build:  httpIDTaskList,
+			status: http.StatusInternalServerError,
+			body:   fixedBody(genericFailure),
+			lines: func(id string) []string {
+				return []string{fmt.Sprintf("task list next action: request_id=%q error=%q", id, httpIDCause())}
+			},
+		},
+		{
+			name:   "oauth",
+			build:  httpIDFixture(failureSite{method: http.MethodPost, path: "/mcp", body: httpIDTool("list_work_orders", `{}`)}, httpIDFailsAt("VerifyCredential")),
+			status: http.StatusInternalServerError,
+			body:   fixedBody(credentialFailure),
+			lines: func(id string) []string {
+				return []string{fmt.Sprintf("httpapi: mcp credential verification failed: request_id=%q error=%q", id, httpIDCause())}
+			},
+		},
+		{
+			name: "recovery",
+			build: func(t *testing.T) (http.Handler, *http.Request, func(*testing.T)) {
+				f := newRecoveryRefusalFixture(t)
+				f.reads.orderErr = errors.New(failingStoreDriverText)
+				request := httptest.NewRequest(http.MethodPost, "/v1/work-orders/"+httpIDPathCredential+"/recover?workspace_id=demo", strings.NewReader(recoveryDirectionBody(4097)))
+				request.Header.Set("Authorization", "Bearer token")
+				return f.server.Handler(), request, func(t *testing.T) {
+					t.Helper()
+					if len(f.reads.orders) != 1 || f.reads.orders[0].id != httpIDPathCredential {
+						t.Fatalf("order reads=%d, want one of the order in the path", len(f.reads.orders))
+					}
+				}
+			},
+			status: http.StatusBadRequest,
+			body:   fixedBody(recoveryFormCauses()[2].textOnly),
+			lines: func(id string) []string {
+				return []string{fmt.Sprintf("httpapi: store failure: request_id=%q method=POST path=%q error=%q", id, "/v1/work-orders/[REDACTED:pattern]/recover", httpIDCause())}
+			},
+		},
+		{
+			name:   "intake",
+			build:  httpIDFixture(failureSite{method: http.MethodPost, path: "/v1/tasks", body: approvedPlan}, httpIDFailsAt("AuthorizeWorkspace create_tasks", "AuthorizeWorkspace operate_gates")),
+			status: http.StatusInternalServerError,
+			body:   fixedBody(genericFailure),
+			lines: func(id string) []string {
+				return []string{
+					fmt.Sprintf("httpapi: authorize intake plan approval: request_id=%q error=%q", id, httpIDCause()),
+					fmt.Sprintf("httpapi: store failure: request_id=%q method=POST path=%q error=%q", id, "/v1/tasks", httpIDCause()),
+				}
+			},
+		},
+		{
+			name: "preferences",
+			build: httpIDFixture(failureSite{method: http.MethodGet, path: stagePreferencePath}, func(_ *testing.T, f *failureFixture) func(*testing.T) {
+				f.server.StagePreferences = failingStagePreferences{}
+				return nil
+			}),
+			status: http.StatusInternalServerError,
+			body:   fixedBody(genericFailure),
+			lines: func(id string) []string {
+				return []string{fmt.Sprintf("httpapi: read stage preferences: request_id=%q error=%q", id, "pq: connection refused to secret-host")}
+			},
+		},
+		{
+			name:   "restart",
+			build:  httpIDFixture(failureSite{method: http.MethodPost, path: "/v1/tasks/{task}/restart", body: `{"request_id":"again","reason":"stuck"}`}, httpIDFailsAt("StartOverTaskCommand")),
+			status: http.StatusInternalServerError,
+			body:   fixedBody(genericFailure),
+			lines: func(id string) []string {
+				return []string{fmt.Sprintf("httpapi: store failure: request_id=%q method=POST path=%q error=%q", id, "/v1/tasks/matrix-task/restart", httpIDCause())}
+			},
+			echo: true,
+		},
+	}
+}
+
+// httpIDTaskList is a task list whose last read of the next actions fails: the
+// read of the proposals that a stopped order cites.
+func httpIDTaskList(t *testing.T) (http.Handler, *http.Request, func(*testing.T)) {
+	counter, handler, _ := seedTaskListWorkspace(t, 0)
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
+	fixture := &batchHTTPFixture{st: counter.Store, ctx: ctx, now: time.Now().UTC().Truncate(time.Second)}
+	cited := fixture.requirement(t, "cited", true)
+	task, err := counter.Store.GetTask(ctx, "open-running")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture.order(t, task, core.StageImplement, func(order *core.WorkOrder) {
+		order.LastAttemptOutcome = core.WorkOrderOutcomeReleased
+		order.Checkpoint = &core.WorkOrderCheckpoint{DecisionRequest: "Confirm the cited requirement.", Class: core.WorkOrderCheckpointClassAuthorityConflict, Citations: []core.WorkOrderAuthorityConflictCitation{{DocumentID: cited, CitedVersion: 1}}}
+	})
+	failing := &projectionFailingStore{Store: counter.Store, failing: "ListPendingProposalsForDocuments", err: errors.New(failingStoreDriverText)}
+	counter.Store = failing
+	return handler, httptest.NewRequest(http.MethodGet, "/v1/tasks", nil), func(t *testing.T) {
+		t.Helper()
+		if !slices.Equal(failing.proposalIDs, []string{cited}) {
+			t.Fatalf("proposal read of %q, want %q", failing.proposalIDs, cited)
+		}
+	}
+}
+
+// TestHTTPIDSafeRouteLines: the access line, each failure line and the answer of
+// one request name it by the same ID. An ID that can hold a credential becomes a
+// replacement, an ordinary one stays, and a request without one gets the
+// server's own. Each request also runs with the caller's ID put back behind the
+// access logger, so each line must replace it by itself.
+func TestHTTPIDSafeRouteLines(t *testing.T) {
+	for _, route := range httpIDRoutes() {
+		t.Run(route.name, func(t *testing.T) {
+			var control http.Header
+			t.Run("control", func(t *testing.T) {
+				got := route.send(t, failureRequestID, false)
+				control = got.response.Header().Clone()
+				route.check(t, got, failureRequestID, failureRequestID, control)
+			})
+			for name, sent := range httpIDUnsafe {
+				replaced := loggedRequestID(storeFailureRequest(sent))
+				if !replacedRequestID.MatchString(replaced) {
+					t.Fatalf("%s: %q is no replacement", name, replaced)
+				}
+				t.Run(name, func(t *testing.T) { route.check(t, route.send(t, sent, false), sent, replaced, control) })
+				t.Run(name+" past the logger", func(t *testing.T) { route.check(t, route.send(t, sent, true), sent, replaced, control) })
+			}
+			for name, sent := range httpIDOrdinary {
+				t.Run(name, func(t *testing.T) { route.check(t, route.send(t, sent, false), sent, sent, control) })
+			}
+			t.Run("none", func(t *testing.T) { route.check(t, route.send(t, "", false), "", "", control) })
+		})
+	}
+	// The two notification routes keep their stricter rule: any ID that a caller
+	// sends, also a harmless one in the server's own form, gives way to a new ID.
+	for _, sent := range []string{unsafeRequestID, "host/ABCDEFGHIJ-000042", failureRequestID, ""} {
+		t.Run("notification "+sent, func(t *testing.T) {
+			h := newNotificationHarness(t)
+			h.server.Notifications = leakingNotifications{h.server.Notifications}
+			seen := map[string]bool{}
+			for _, method := range []string{http.MethodGet, http.MethodPut} {
+				captured := captureOAuthLogs(t)
+				header := map[string]string{"If-Match": "0"}
+				if sent != "" {
+					header["X-Request-Id"] = sent
+				}
+				response := h.call(notificationRequest{method: method, token: notificationOwnerToken, body: notificationBody(`{}`), header: header})
+				if response.Code != http.StatusInternalServerError || response.Body.String() != genericFailure {
+					t.Fatalf("%s: status=%d body=%q", method, response.Code, response.Body)
+				}
+				logged := captured.String()
+				access := regexp.MustCompile(`(?m)^\[(`+notificationServerIDPattern+`)\] "`+method+` http://conveyord/v1/me/notifications HTTP/1\.1" from 192\.0\.2\.1:1234 - 500 `).FindAllStringSubmatch(logged, -1)
+				failure := regexp.MustCompile(`outcome=store_failure request_id=(\S+) failure=backend_operation cause=`).FindAllStringSubmatch(logged, -1)
+				if len(access) != 1 || len(failure) != 1 || access[0][1] != failure[0][1] {
+					t.Fatalf("%s: log=%q, want one access line and one failure line with one new ID", method, logged)
+				}
+				id := access[0][1]
+				if id == sent || seen[id] {
+					t.Fatalf("%s: the request keeps the ID %q", method, id)
+				}
+				seen[id] = true
+				if sent != "" {
+					requireNoHTTPID(t, "the log", logged, sent)
+					requireNoHTTPID(t, "the answer", fmt.Sprint(response.Header())+response.Body.String(), sent)
+				}
+				if strings.Contains(logged, "replaced-") {
+					t.Fatalf("%s: log=%q, want the server's own form", method, logged)
+				}
+			}
+		})
+	}
+}
+
+// TestHTTPIDSafeFailurePaths: the three failure lines that name a path keep a
+// credential in it out, cut a long one and leave out the query. They are called
+// without the router here, so the request still holds the caller's own ID. The
+// request itself keeps its path.
+func TestHTTPIDSafeFailurePaths(t *testing.T) {
+	cause := errors.New(failingStoreDriverText)
+	for _, line := range []struct {
+		name, want string
+		write      func(*testing.T, *http.Request)
+	}{
+		{"companion", "httpapi: companion revocation failed: ", func(t *testing.T, r *http.Request) {
+			response := httptest.NewRecorder()
+			writeCompanionInternal(response, r, "revocation", cause)
+			if response.Code != http.StatusInternalServerError {
+				t.Fatalf("status=%d", response.Code)
+			}
+		}},
+		{"forum", "httpapi: forum request failed: ", func(t *testing.T, r *http.Request) {
+			response := httptest.NewRecorder()
+			writeForumError(response, r, cause)
+			if response.Code != http.StatusInternalServerError {
+				t.Fatalf("status=%d", response.Code)
+			}
+		}},
+		{"recovery", "httpapi: store failure: ", func(t *testing.T, r *http.Request) {
+			f := newRecoveryRefusalFixture(t)
+			f.reads.orderErr = cause
+			if id := f.server.recoveryOrderTaskID(r); id != "" || len(f.reads.orders) != 1 {
+				t.Fatalf("task=%q after %d order reads, want none after one", id, len(f.reads.orders))
+			}
+		}},
+	} {
+		for name, segment := range map[string]string{"ordinary": "order-261221-abc123", "credential": httpIDPathCredential, "long": strings.Repeat("a", 2*errorLogLimit)} {
+			t.Run(line.name+"/"+name, func(t *testing.T) {
+				request := httptest.NewRequest(http.MethodPost, "/v1/example/"+segment+"?marker=query-marker", nil)
+				request = request.WithContext(context.WithValue(request.Context(), middleware.RequestIDKey, unsafeRequestID))
+				captured := captureStandardLog(t)
+				line.write(t, request)
+				path := "/v1/example/" + segment
+				switch name {
+				case "credential":
+					path = "/v1/example/[REDACTED:pattern]"
+				case "long":
+					path = path[:errorLogLimit]
+				}
+				want := line.want + fmt.Sprintf("request_id=%q method=POST path=%q error=%q\n", loggedRequestID(storeFailureRequest(unsafeRequestID)), path, httpIDCause())
+				if logged := captured.String(); logged != want {
+					t.Fatalf("log=%.900q, want %.900q", logged, want)
+				}
+				if request.URL.Path != "/v1/example/"+segment || request.URL.RawQuery != "marker=query-marker" {
+					t.Fatalf("the request changed to %q", request.URL)
+				}
+			})
+		}
+	}
+}
+
+// TestHTTPIDSafeQueryCopies: the handler behind the access logger gets the
+// caller's own request, query and header included, with the logged ID and the
+// logger's entry. The access line of an App or OAuth request has no query.
+func TestHTTPIDSafeQueryCopies(t *testing.T) {
+	const query = "?code=one-use-conversion-code&state=session-bound-state"
+	replaced := loggedRequestID(storeFailureRequest(unsafeRequestID))
+	for name, route := range map[string]struct{ path, logged string }{
+		"app":   {"/v1/workspaces/demo/github-app/callback", "/v1/workspaces/demo/github-app/callback"},
+		"oauth": {"/oauth/authorize", "/oauth/authorize"},
+		"other": {"/v1/version", "/v1/version" + query},
+	} {
+		t.Run(name, func(t *testing.T) {
+			captured := captureOAuthLogs(t)
+			request := httptest.NewRequest(http.MethodGet, route.path+query, nil)
+			request.Header.Set("X-Request-Id", unsafeRequestID)
+			calls := 0
+			middleware.RequestID(githubAppRequestLogger(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				if r.RequestURI != route.path+query || r.URL.String() != route.path+query {
+					t.Errorf("the handler got %q and %q", r.RequestURI, r.URL)
+				}
+				if r.Header.Get("X-Request-Id") != unsafeRequestID {
+					t.Error("the handler lost the caller's header")
+				}
+				if id := middleware.GetReqID(r.Context()); id != replaced {
+					t.Errorf("the handler reads the ID %q, want %q", id, replaced)
+				}
+				if middleware.GetLogEntry(r) == nil {
+					t.Error("the handler lost the log entry")
+				}
+				w.WriteHeader(http.StatusNoContent)
+			}))).ServeHTTP(httptest.NewRecorder(), request)
+			if want := "[" + replaced + `] "GET http://example.com` + route.logged + ` HTTP/1.1" from 192.0.2.1:1234 - 204 0B in `; calls != 1 || strings.Count(captured.String(), "\n") != 1 || !strings.HasPrefix(captured.String(), want) {
+				t.Fatalf("calls=%d log=%q, want one line that starts with %q", calls, captured.String(), want)
+			}
+		})
+	}
+}
+
+// TestHTTPIDSafeContext covers the rule itself and the two failure lines that
+// have only the request's context.
+func TestHTTPIDSafeContext(t *testing.T) {
+	logged := func(id string) string { return loggedRequestID(storeFailureRequest(id)) }
+	t.Run("ordinary", func(t *testing.T) {
+		made := ""
+		middleware.RequestID(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { made = middleware.GetReqID(r.Context()) })).
+			ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/v1/example", nil))
+		if !httpIDServerForm.MatchString(made) {
+			t.Fatalf("the middleware made %q", made)
+		}
+		for _, id := range append(slices.Collect(maps.Values(httpIDOrdinary)), made, "", strings.Repeat("a", 128)) {
+			if got := logged(id); got != id {
+				t.Fatalf("the ordinary ID %q became %q", id, got)
+			}
+		}
+	})
+	t.Run("unusual", func(t *testing.T) {
+		// The redactor finds the credentials. It finds nothing in the other
+		// values, so only their form gives them away.
+		seen := map[string]bool{}
+		for id, credential := range map[string]bool{unsafeRequestID: true, unsafeWebhookValue: true, strings.Repeat("a", 129): false, "request 1": false, "first\nsecond": false} {
+			if redactorKeeps(id) == credential {
+				t.Fatalf("the redactor keeps %q: %t", id, !credential)
+			}
+			got := logged(id)
+			if !replacedRequestID.MatchString(got) || got != logged(id) || seen[got] {
+				t.Fatalf("the ID %q became %q, want one replacement of its own", id, got)
+			}
+			if again := logged(got); again != got {
+				t.Fatalf("the replacement %q became %q", got, again)
+			}
+			seen[got] = true
+		}
+	})
+	cause := errors.New(failingStoreDriverText)
+	for id, want := range map[string]string{unsafeRequestID: logged(unsafeRequestID), failureRequestID: failureRequestID} {
+		ctx := storeFailureRequest(id).Context()
+		t.Run("stage preferences "+want, func(t *testing.T) {
+			captured := captureStandardLog(t)
+			if _, err := mcpStagePreferenceResult(ctx, getStagePreferencesTool, store.StagePreferences{}, cause); !errors.Is(err, errStagePreferenceStore) {
+				t.Fatalf("err=%v", err)
+			}
+			if line := fmt.Sprintf("mcp: stage preferences store failure: request_id=%q tool=%q error=%q\n", want, getStagePreferencesTool, httpIDCause()); captured.String() != line {
+				t.Fatalf("log=%q, want %q", captured.String(), line)
+			}
+		})
+		t.Run("plan approval "+want, func(t *testing.T) {
+			f := newFailureFixture(t)
+			f.failAt("AuthorizeWorkspace operate_gates", cause)
+			f.faults.take()
+			captured := captureStandardLog(t)
+			scoped := store.WithWorkspace(store.WithCredential(ctx, core.AuthenticatedCredential{ID: "pat", OwnerUserID: "usr_1", Kind: core.CredentialUser, Scope: core.CredentialScopeUser}), "alpha")
+			if err := f.server.authorizeIntakePlanApproval(scoped); !errors.Is(err, cause) {
+				t.Fatalf("err=%v", err)
+			}
+			if line := fmt.Sprintf("httpapi: authorize intake plan approval: request_id=%q error=%q\n", want, httpIDCause()); captured.String() != line {
+				t.Fatalf("log=%q, want %q", captured.String(), line)
+			}
+		})
 	}
 }

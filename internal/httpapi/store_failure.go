@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -65,8 +66,13 @@ var requestIDKey = sync.OnceValue(func() []byte {
 // a credential included. An ordinary ID stays as it is, so an operator can match
 // it with the caller's. Any other ID becomes a value that holds nothing of the
 // text and is the same on every line and answer of the request.
-func loggedRequestID(r *http.Request) string {
-	id := middleware.GetReqID(r.Context())
+func loggedRequestID(r *http.Request) string { return loggedHTTPContextRequestID(r.Context()) }
+
+// loggedHTTPContextRequestID is loggedRequestID for a line that has only the
+// request's context. A replacement is itself an ordinary ID, so a second use of
+// the rule keeps it, and every line and answer of a request agrees.
+func loggedHTTPContextRequestID(ctx context.Context) string {
+	id := middleware.GetReqID(ctx)
 	if id == "" || ordinaryRequestID.MatchString(id) && redactorKeeps(id) {
 		return id
 	}
