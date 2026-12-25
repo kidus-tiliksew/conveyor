@@ -1986,6 +1986,8 @@ const (
 	initHuhEscape    = "\x1b"
 	initHuhInterrupt = "\x03"
 	initHuhClear     = "\x15"
+	// initHuhPatience only ends a run that is stuck. No check waits for it.
+	initHuhPatience = 20 * time.Second
 	// initHuhLinePrompts is what the line prompts print when no answer is echoed.
 	initHuhLinePrompts = "Organization name [Env Org]: First operator display name [Env Operator]: First operator email [env@example.test]: " +
 		"Workspace id [default]: Workspace name [Default]: Repository name [fixture-repo]: Repository URL: Default branch [main]: "
@@ -2160,7 +2162,7 @@ func startInitHuhScreen(t *testing.T, input *os.File, inputIsTerminal, outputIsT
 		}
 		return previous(file)
 	}
-	s := &initHuhScreen{t: t, keys: keys, drawn: make(chan string), result: make(chan error, 1), stderr: &strings.Builder{}, ending: "the end of the command", deadline: time.After(time.Minute)}
+	s := &initHuhScreen{t: t, keys: keys, drawn: make(chan string), result: make(chan error, 1), stderr: &strings.Builder{}, ending: "the end of the command", deadline: time.After(initHuhPatience)}
 	ctx, cancel := context.WithCancel(t.Context())
 	command := initCmd()
 	// The installed command prints no usage text after a refusal.
@@ -2245,7 +2247,7 @@ func (s *initHuhScreen) read(waitingFor string) bool {
 
 func (s *initHuhScreen) press(keys string) {
 	s.t.Helper()
-	s.fresh = ""
+	s.fresh, s.deadline = "", time.After(initHuhPatience)
 	if _, err := s.keys.WriteString(keys); err != nil {
 		s.t.Fatal(err)
 	}
@@ -2732,15 +2734,15 @@ func TestInitHuhCancel(t *testing.T) {
 			}
 			screen := fill()
 			screen.press(tc.key)
-			screen.ending, screen.deadline = "the cancellation by "+tc.name, time.After(15*time.Second)
+			screen.ending = "the cancellation by " + tc.name
 			stdout, stderr, err := screen.finish()
+			run.requireNothingWritten(t, stdout, stderr)
 			if err == nil || err.Error() != "init canceled" {
 				t.Fatalf("%s returned %v, want the error %q", tc.name, err, "init canceled")
 			}
 			if stderr != "Error: init canceled\n" {
 				t.Fatalf("standard error = %q, want the cancellation", stderr)
 			}
-			run.requireNothingWritten(t, stdout, stderr)
 			// The same places show a run that the person submits.
 			screen = fill()
 			screen.press(initHuhEnter)
