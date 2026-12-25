@@ -615,7 +615,13 @@ type SignOutRequest = {
   /** Takes the one place for a request. False means that a request already runs. */
   begin: () => boolean
   fail: () => void
+  /** Whether a sidebar has shown the failure beside its button. */
+  seen: boolean
+  markSeen: () => void
 }
+
+// Fixed words, because the text of an answer can hold private details.
+const signOutFailure = 'Could not sign out. Try again.'
 
 // The sidebar goes away when the drawer closes or the window crosses the
 // breakpoint. The frame keeps the state of the sign-out, so a new sidebar
@@ -624,6 +630,7 @@ type SignOutRequest = {
 // An accepted sign-out leaves the frame, so nothing resets it.
 function useSignOutRequest(): SignOutRequest {
   const [status, setStatus] = useState<SignOutRequest['status']>('idle')
+  const [seen, setSeen] = useState(false)
   const running = useRef(false)
   const begin = () => {
     if (running.current) return false
@@ -633,9 +640,11 @@ function useSignOutRequest(): SignOutRequest {
   }
   const fail = () => {
     running.current = false
+    setSeen(false)
     setStatus('failed')
   }
-  return { status, begin, fail }
+  const markSeen = useCallback(() => setSeen(true), [])
+  return { status, begin, fail, seen, markSeen }
 }
 
 function WorkspaceProvider({ workspaces, children }: { workspaces: WorkspaceRecord[]; children: ReactNode }) {
@@ -903,6 +912,9 @@ function MobileNav({ signOutRequest }: { signOutRequest: SignOutRequest }) {
   const operatorDecisions = proposals?.attention?.operator_decisions ?? 0
   const currentName = workspaces?.find((item) => item.id === selected)?.name ?? 'Conveyor'
   const close = () => setOpen(false)
+  // A failure can arrive while no sidebar shows it. The session can still be
+  // alive then, so the page says so until a sidebar does.
+  const showFailure = signOutRequest.status === 'failed' && !signOutRequest.seen && !(open && selected)
   return (
     <>
       <header className="flex h-11 shrink-0 items-center gap-2 border-b border-border bg-rail px-2">
@@ -920,6 +932,11 @@ function MobileNav({ signOutRequest }: { signOutRequest: SignOutRequest }) {
           </Link>
         )}
       </header>
+      {showFailure && (
+        <p role="alert" className="shrink-0 border-b border-border bg-failure-soft px-3 py-2 text-sm text-failure">
+          {signOutFailure}
+        </p>
+      )}
       {open && (
         <ShellNavContext.Provider value={{ closeDrawer: close }}>
           {/* Rail plus sidebar at their desktop widths, so the drawer
@@ -1031,7 +1048,11 @@ function NavSidebar({ className, signOutRequest }: { className?: string; signOut
     },
     onError: signOutRequest.fail,
   })
-  const { status: signOutStatus } = signOutRequest
+  const { status: signOutStatus, markSeen } = signOutRequest
+  // Closing the drawer afterwards does not bring the failure back on the page.
+  useEffect(() => {
+    if (signOutStatus === 'failed') markSeen()
+  }, [signOutStatus, markSeen])
   const footer = useRef<HTMLDivElement>(null)
   const awaitingSignOut = useRef(false)
   // The browser takes the focus from a button that becomes disabled. After a
@@ -1080,7 +1101,7 @@ function NavSidebar({ className, signOutRequest }: { className?: string; signOut
         {/* Before the button, so the retry stays under the pointer. */}
         {signOutStatus === 'failed' && (
           <p role="alert" className="min-w-0 flex-1 text-xs leading-4 text-failure">
-            Could not sign out. Try again.
+            {signOutFailure}
           </p>
         )}
         <Button

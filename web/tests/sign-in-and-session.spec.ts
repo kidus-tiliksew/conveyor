@@ -992,6 +992,8 @@ test('failed sign-out keeps workspace data until a successful retry', async ({ b
     const other = { id: 'other', name: 'Other' }
     const tab = await openSignOutPage(browser, baseURL, 'moved', { phone: true, workspaces: [demoWorkspace, other] })
     const { page, button, alert } = tab
+    // Wherever it stands: on the page or beside the button.
+    const warning = page.getByRole('alert').filter({ hasText: signOutAlert })
 
     // The browser reports no network, and the request is still sent and fails.
     await page.evaluate(() => window.dispatchEvent(new Event('offline')))
@@ -999,9 +1001,17 @@ test('failed sign-out keeps workspace data until a successful retry', async ({ b
     await tab.closeDrawer()
     await tab.answer('offline', 'abort')
     await expect(page).toHaveURL('/w/demo/settings')
+    await expect(warning, 'offline: one alert on the page').toHaveText([signOutAlert])
+    await expect(warning).toBeVisible()
+    await expect(alert).toHaveCount(0)
     await expect(tab.heading).toBeVisible()
     await expect(tab.opener).toBeFocused()
     await page.evaluate(() => window.dispatchEvent(new Event('online')))
+    await tab.openDrawer()
+    await expect(alert).toHaveText([signOutAlert])
+    await expect(warning, 'offline: one alert after opening').toHaveCount(1)
+    await tab.closeDrawer()
+    await expect(warning, 'offline: hidden after it was seen').toHaveCount(0)
     await tab.openDrawer()
     await expect(alert).toHaveText([signOutAlert])
     await expect(button).toBeEnabled()
@@ -1025,6 +1035,8 @@ test('failed sign-out keeps workspace data until a successful retry', async ({ b
     await expect(page).toHaveURL('/w/demo/')
     await expect(alert).toHaveText([signOutAlert])
     await page.setViewportSize({ width: 375, height: 812 })
+    await expect(tab.opener).toBeVisible()
+    await expect(warning).toHaveCount(0)
     await tab.openDrawer()
     await expect(alert).toHaveText([signOutAlert])
     await tab.expectRequests('switched', second)
