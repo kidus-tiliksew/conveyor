@@ -407,16 +407,33 @@ func (s *sweepFixture) requireWhole(t *testing.T, before string, ids ...string) 
 func (s *sweepFixture) requireRefused(t *testing.T, id string, number int, line string, ids ...string) {
 	t.Helper()
 	ids = append([]string{id}, ids...)
-	before, was := s.whole(t, ids...), gateProofRead(t, s.raw, s.ctx, id)
+	policy := func() int {
+		rows, err := s.raw.ListReviewPolicyStatuses(s.ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(rows)
+	}
+	before, was, rows := s.whole(t, ids...), gateProofRead(t, s.raw, s.ctx, id), policy()
 	for range 2 {
 		s.standard.take()
 		steps := s.fire(t)
-		if now := s.current(t, id); now.State == core.TaskMerged {
-			t.Fatalf("pull request #%d, which is not the task's own, completed it; steps=%v", number, steps)
+		// The readiness read really ran: under the lock, for the task's branch,
+		// and with this pull request as its answer.
+		read := sweepReadinessSteps(id, number)
+		if len(steps) < len(read) || !slices.Equal(steps[:len(read)], read) {
+			t.Fatalf("steps=%v, want them to start with %v", steps, read)
 		}
 		now := gateProofRead(t, s.raw, s.ctx, id)
+		credit := fmt.Sprintf("interventions %d then %d, approvals %d then %d", len(was.Interventions), len(now.Interventions), len(was.Approvals), len(now.Approvals))
+		if now.Task.State == core.TaskMerged {
+			t.Fatalf("pull request #%d, which is not the task's own, completed it: %s; steps=%v", number, credit, steps)
+		}
 		if len(now.Approvals) != len(was.Approvals) || len(now.Interventions) != len(was.Interventions) || now.Task.ApprovedHeadSHA != was.Task.ApprovedHeadSHA {
-			t.Fatalf("pull request #%d earned credit: approvals=%s interventions=%s", number, now.ApprovalsText, now.InterventionsText)
+			t.Fatalf("pull request #%d, which is not the task's own, earned credit: %s; steps=%v", number, credit, steps)
+		}
+		if got := policy(); got != rows {
+			t.Fatalf("pull request #%d, which is not the task's own, wrote a policy status: rows %d then %d; steps=%v", number, rows, got, steps)
 		}
 		s.requireWhole(t, before, ids...)
 		requireBackgroundPairSteps(t, steps, s.idleSteps(id, number)...)
