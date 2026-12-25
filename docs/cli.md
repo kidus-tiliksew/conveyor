@@ -147,7 +147,7 @@ different name. A rerun with the same workspace ID and name stays safe and
 prints a fresh link. The link always belongs to the account that owns the
 deployment token, also when the rerun gives another operator email.
 
-Each prompted answer also has a flag:
+Each answer also has a flag:
 
 | Flag | Answer | Default when the flag is absent |
 |---|---|---|
@@ -160,14 +160,26 @@ Each prompted answer also has a flag:
 | `--repository-url` | Repository URL | none; required |
 | `--default-branch` | Default branch | `main` |
 
-With no answer flag, `conveyor init` prompts for each answer and also accepts
-the eight answers piped line by line on standard input. Input that ends early
-gives each remaining answer its default. `--public-url` is not an answer flag,
-so it leaves the prompts on. With at least one answer flag, it reads nothing
-from standard input: each answer comes from its flag or, when the flag is
-absent, from the default above. A flag given with a blank value is not replaced
-by a default. When any answer is empty, init exits
-nonzero, names every empty answer's flag, and writes nothing. No answer flag
+With no answer flag at a terminal, `conveyor init` asks the eight answers in
+one form. The form has a page for the organization and first operator, one for
+the workspace, and one for the repository. Each question shows its default.
+Enter or Tab goes to the next question. Shift+Tab goes back to any earlier
+question. An empty answer is refused on its question. Ctrl+C or Escape cancels:
+init discards the answers, writes nothing, prints `error: init canceled`, and
+exits nonzero.
+
+Init asks line by line when standard input or standard output is not a
+terminal. It also does so when `TERM` is `dumb`, because such a terminal cannot
+redraw a form. The line prompts accept the eight answers piped on standard
+input, and a blank line takes the default. Input that ends early gives each
+remaining answer its default. Init then exits nonzero, names the flag of every
+answer that is still empty, and writes nothing.
+
+`--public-url` is not an answer flag, so it leaves the questions on. With at
+least one answer flag, init reads nothing from standard input: each answer comes
+from its flag or, when the flag is absent, from the default above. A flag given
+with a blank value is not replaced by a default. When any answer is empty, init
+exits nonzero, names every empty answer's flag, and writes nothing. No answer flag
 carries a secret; the database URL, operator token, and LLM key stay in the
 environment variables above. `--workspace-id` names the workspace init creates
 and is separate from the global `--workspace` flag.
