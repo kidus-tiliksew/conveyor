@@ -116,7 +116,7 @@ func TestWorkspaceGitHubAppLegacyCiphertextIntegration(t *testing.T) {
 }
 func TestWorkspaceGitHubAppMigrationGuard(t *testing.T) {
 	// The embedded-version guard and the full migration run prove version 123.
-	st := newIdentityIntegrationStore(t, 0)
+	st := newInstalledIdentityStore(t, 0)
 	var exists bool
 	if err := st.pool.QueryRow(store.WithActor(t.Context(), store.SystemActor()), `SELECT to_regclass('workspace_github_apps') IS NOT NULL`).Scan(&exists); err != nil || !exists {
 		t.Fatal("app migration missing")

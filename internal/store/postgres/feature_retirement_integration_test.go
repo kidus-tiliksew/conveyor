@@ -83,7 +83,7 @@ func assertFeatureSchemaRetired(t *testing.T, ctx context.Context, pool *pgxpool
 }
 
 func TestFeatureRetirementFreshSchemaIntegration(t *testing.T) {
-	st := newIdentityIntegrationStore(t, 0)
+	st := newInstalledIdentityStore(t, 0)
 	workspace := "feature-retired-fresh-" + core.NewTaskID()
 	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), workspace)
 	if _, err := st.BootstrapWorkspaceConfig(ctx, isolationConfig(workspace)); err != nil {
@@ -360,7 +360,7 @@ func TestFeatureRetirementUpgradeFromPreviousHeadIntegration(t *testing.T) {
 }
 
 func TestFeatureRetirementRestartIntegration(t *testing.T) {
-	st := newIdentityIntegrationStore(t, 0)
+	st := newInstalledIdentityStore(t, 0)
 	// Restarts on a dropped schema skip every recorded version, so neither the
 	// historical 046 file nor its pending overlay reads the missing table.
 	for range 2 {

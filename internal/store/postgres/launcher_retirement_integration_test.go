@@ -27,7 +27,7 @@ import (
 // no new schema (DEC-116(3); req-security-boundaries AC-1.3;
 // component-identity-membership invariant 35).
 func TestLauncherRetirementMigrationIntegration(t *testing.T) {
-	st := newIdentityIntegrationStore(t, 0)
+	st := newInstalledIdentityStore(t, 0)
 	ctx := store.WithActor(t.Context(), store.SystemActor())
 	var present int
 	if err := st.pool.QueryRow(ctx, `SELECT count(*) FROM information_schema.tables
