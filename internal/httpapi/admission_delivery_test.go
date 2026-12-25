@@ -3,6 +3,7 @@ package httpapi
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -112,7 +113,13 @@ func newAdmissionDelivery(t *testing.T, tool string) *admissionDelivery {
 		v := newFa2ddeVerification(t)
 		server, f.user, f.workspace, f.order = v.server, "fixture", "demo", v.order.ID
 		f.args = v.claimed(t, admissionVerificationInput(t, v, tool))
-		f.records = func() any { return v.records(t) }
+		f.records = func() any {
+			records := v.records(t)
+			// The store lists runs and publications by their random ID.
+			slices.SortFunc(records.Verification.Attempts, func(a, b store.VerificationAttempt) int { return strings.Compare(a.StartKey, b.StartKey) })
+			slices.SortFunc(records.Verification.Publications, func(a, b store.VerificationPublication) int { return a.Generation - b.Generation })
+			return records
+		}
 	} else {
 		w := newWo49946cClaim(t, tool)
 		server, f.user, f.workspace, f.order = w.server, w.person.OwnerUserID, "alpha", w.order
@@ -139,6 +146,8 @@ func admissionVerificationInput(t *testing.T, v *fa2ddeVerification, tool string
 	dispatch := workorder.VerificationOperationRequest{ContextID: v.contextID, RunID: v.runID, Action: "dispatching", OperationID: operation, Source: "runner", CapturedAt: at}
 	outcome := workorder.VerificationOutcomeRequest{ContextID: v.contextID, RunID: v.runID, State: "failed", Explanation: "The fixture stopped."}
 	reconcile := workorder.VerificationReconcileRequest{ContextID: v.contextID, OperationID: operation, Outcome: "applied", Source: "provider read", CapturedAt: at}
+	obligation := workorder.VerificationObligationRequest{ContextID: v.contextID, ObligationID: "second", Description: "Observe it again",
+		Sources: []workorder.VerificationSource{{DocumentID: "req-fixture", Version: 1, SectionID: "REQ-1"}}, Contract: verification.Exercise{ID: "second", Kind: "script", Argv: []string{"fixture"}, TimeoutSeconds: 30, RequiredAssertions: []verification.Assertion{}, RetryPolicy: "reconciliation_required"}}
 	switch tool {
 	case "get_evidence_schemas":
 		return map[string]any{}
@@ -149,16 +158,23 @@ func admissionVerificationInput(t *testing.T, v *fa2ddeVerification, tool string
 	case "prepare_verification":
 		return workorder.VerificationPrepareRequest{RequestKey: "again"}
 	case "register_verification_obligation":
-		return workorder.VerificationObligationRequest{ContextID: v.contextID, ObligationID: "second", Description: "Observe it again",
-			Sources: []workorder.VerificationSource{{DocumentID: "req-fixture", Version: 1, SectionID: "REQ-1"}}, Contract: verification.Exercise{ID: "second", Kind: "script", Argv: []string{"fixture"}, TimeoutSeconds: 30, RequiredAssertions: []verification.Assertion{}, RetryPolicy: "reconciliation_required"}}
+		return obligation
 	case "start_verification_attempt":
-		return workorder.VerificationStartRequest{ContextID: v.contextID, StartKey: run.StartKey, Subject: run.Subject, EffectiveActions: []core.VerificationPermission{}, EffectivePermissions: []verification.Permission{},
-			SafeInputs: map[string]json.RawMessage{}, Environment: fa2ddeEnvironment(), Coverage: *coverage}
+		var second store.VerificationReceipt
+		v.post(t, "register_verification_obligation", obligation, &second)
+		subject := core.VerificationSubject{Kind: "ordinary", ObligationID: "second", ContractDigest: second.Digest}
+		coverage := store.VerificationCoverage{ObligationIDs: []string{"observe", "second"}, Justification: "Both obligations", Sources: []store.VerificationCoverageSource{{
+			Source: store.VerificationCoverageReference{DocumentID: "req-fixture", Version: 1, SectionID: "REQ-1"}, Disposition: "covered", Explanation: "Both cover it", Subjects: []core.VerificationSubject{run.Subject, subject}}}}
+		return workorder.VerificationStartRequest{ContextID: v.contextID, StartKey: "second", Subject: subject, EffectiveActions: []core.VerificationPermission{}, EffectivePermissions: []verification.Permission{},
+			SafeInputs: map[string]json.RawMessage{}, Environment: fa2ddeEnvironment(), Coverage: coverage}
 	case "submit_verification_evidence":
-		return map[string]any{"context_id": v.contextID, "run_id": v.runID, "submission_key": "captured", "evidence": []any{stored.Evidence[0].Envelope}}
+		envelope := stored.Evidence[0].Envelope
+		envelope.ID, envelope.SubmissionKey = "second-evidence", "second"
+		return map[string]any{"context_id": v.contextID, "run_id": v.runID, "submission_key": "second", "evidence": []any{envelope}}
 	case "upload_verification_artifact":
-		first := 0
-		return workorder.VerificationArtifactRequest{ContextID: v.contextID, RunID: v.runID, UploadID: "another", Index: &first, Content: []byte("chunk")}
+		// A finished upload stores an artifact, and a chunk alone shows nowhere.
+		return workorder.VerificationArtifactRequest{ContextID: v.contextID, RunID: v.runID, UploadID: "staged",
+			Finalize: &workorder.VerificationArtifactFinalize{Name: "staged.txt", ContentType: "text/plain", SizeBytes: int64(len(fa2ddeStaged)), SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(fa2ddeStaged)))}}
 	case "prepare_verification_operation":
 		return dispatch
 	case "report_verification_outcome":
@@ -235,16 +251,115 @@ func admissionBearer(token string) func(*http.Request) {
 	return func(r *http.Request) { r.Header.Set("Authorization", "Bearer "+token) }
 }
 
-// admissionVolatile matches what two equal runs name differently.
-var admissionVolatile = regexp.MustCompile(`attempt-[0-9a-f]{32}|\b[0-9a-f]{32,64}\b|\d{4}-\d\d-\d\dT[0-9:.]+(Z|[+-]\d\d:\d\d)`)
+// admissionReceipts states what the first accepted call of each receipt act
+// permits. Only a new run may launch, and only the first dispatching step may
+// dispatch.
+var admissionReceipts = map[string]store.VerificationReceipt{
+	"prepare_verification_operation":   {State: "dispatching", DispatchAuthorized: true},
+	"reconcile_verification_operation": {State: "applied"},
+	"submit_verification":              {State: "feedback"},
+	"start_verification_attempt":       {State: "running", LaunchAuthorized: true},
+	"report_verification_outcome":      {State: "failed"},
+}
 
-func admissionStable(text string) string { return admissionVolatile.ReplaceAllString(text, "*") }
+// admissionGenerated names the fields that hold an identifier which the server
+// makes up for each claim, and every digest that covers such an identifier. A
+// field that can also hold a fixed value stands with its whole path, so any
+// other digest, such as that of an artifact's content, must be equal.
+var admissionGenerated = map[string]bool{
+	"ID": true, "attempt_id": true, "work_order_attempt_id": true, "WorkOrderAttemptID": true, "context_id": true, "ContextID": true,
+	"run_id": true, "RunID": true, "observation_id": true, "delivery_id": true, "SourcePublicationID": true, "IdempotencyKey": true,
+	"records.fa2dde-delivery events[context.refresh_observed].payload.id":         true,
+	"records.fa2dde-delivery events[context.verdict_refresh_observed].payload.id": true,
+	// An obligation's digest covers its context, and its subjects repeat it.
+	"contract_digest": true,
+	"register_verification_obligation answer.Digest":                  true,
+	"records.Events[verification.obligation.register].payload.Digest": true,
+	"records.Verification.Obligations[].Digest":                       true,
+	"records.Verification.Attempts[].CoverageDigest":                  true,
+	// An evidence digest covers its context, run and times.
+	"submit_verification_evidence answer.Digest":                           true,
+	"records.Events[verification.evidence.write, evidence].payload.Digest": true,
+	"records.Verification.Evidence[].Digest":                               true,
+	// A published summary names its context.
+	"records.Verification.Publications[].BodyDigest":            true,
+	"records.Verification.Publications[].Delivery.TargetDigest": true,
+}
+
+var admissionIdentifier = regexp.MustCompile(`^(attempt-)?([0-9a-f]{32}|[0-9a-f]{64})$`)
+
+// admissionComparison compares what one act answers and stores on two equal
+// claims. Times and generated identifiers may differ, and one identifier of the
+// route must always stand for the same one of the tool.
+type admissionComparison struct {
+	act             string
+	toolOf, routeOf map[string]string
+	differences     []string
+}
+
+func (c *admissionComparison) compare(path string, route, tool any) {
+	switch left := route.(type) {
+	case map[string]any:
+		if right, ok := tool.(map[string]any); ok && slices.Equal(slices.Sorted(maps.Keys(left)), slices.Sorted(maps.Keys(right))) {
+			for _, key := range slices.Sorted(maps.Keys(left)) {
+				c.compare(path+"."+key, left[key], right[key])
+			}
+			return
+		}
+	case []any:
+		if right, ok := tool.([]any); ok && len(left) == len(right) {
+			for index := range left {
+				// An event stands with its kind, and with whether it stores evidence.
+				event, _ := left[index].(map[string]any)
+				kind, _ := event["kind"].(string)
+				payload, _ := event["payload"].(map[string]any)
+				if evidence, _ := payload["EvidenceIDs"].([]any); len(evidence) != 0 {
+					kind += ", evidence"
+				}
+				c.compare(path+"["+kind+"]", left[index], right[index])
+			}
+			return
+		}
+	case string:
+		if right, ok := tool.(string); ok && (c.sameTime(left, right) || c.sameIdentifier(path, left, right)) {
+			return
+		}
+	}
+	if !reflect.DeepEqual(route, tool) {
+		c.differences = append(c.differences, fmt.Sprintf("%s is %v by the route and %v by the tool", path, route, tool))
+	}
+}
+
+// sameTime accepts two times that are both set.
+func (c *admissionComparison) sameTime(route, tool string) bool {
+	left, leftErr := time.Parse(time.RFC3339Nano, route)
+	right, rightErr := time.Parse(time.RFC3339Nano, tool)
+	return leftErr == nil && rightErr == nil && left.IsZero() == right.IsZero()
+}
+
+func (c *admissionComparison) sameIdentifier(path, route, tool string) bool {
+	if !admissionGenerated[path[strings.LastIndex(path, ".")+1:]] && !admissionGenerated[path] && !admissionGenerated[c.act+" "+path] ||
+		!admissionIdentifier.MatchString(route) || !admissionIdentifier.MatchString(tool) {
+		return false
+	}
+	seenTool, routeSeen := c.toolOf[route]
+	seenRoute, toolSeen := c.routeOf[tool]
+	c.toolOf[route], c.routeOf[tool] = tool, route
+	return routeSeen == toolSeen && (!routeSeen || seenTool == tool && seenRoute == route)
+}
+
+func admissionDecode(t *testing.T, text string) any {
+	t.Helper()
+	var value any
+	requireOKHTTP(t, json.Unmarshal([]byte(text), &value))
+	return value
+}
 
 // TestAdmissionDelivery sends each delivery act to its REST route with a
 // personal access token and to its tool with an OAuth token of the same person.
 // Both ask for the same permissions and give the same refusals, which change
-// nothing, and both accept the claim holder. The route takes no other
-// credential of that person.
+// nothing. Each accepts the holder of a claim of its own, and both then answer
+// and store the same. The route takes no other credential of that person.
 func TestAdmissionDelivery(t *testing.T) {
 	captureOAuthLogs(t)
 	token := admissionBearer("admission-token")
@@ -352,23 +467,38 @@ func TestAdmissionDelivery(t *testing.T) {
 			other := newAdmissionDelivery(t, pair.tool)
 			tool := other.tool(t, pair.tool, other.args)
 			if tool.refused || !reflect.DeepEqual(tool.asked, asked) {
-				t.Fatalf("the claim holder's tool call: refused=%t %s after %+v, want it accepted after %+v", tool.refused, tool.text, tool.asked, asked)
+				t.Fatalf("%s by the claim holder's tool: refused=%t %s after %+v, want it accepted after %+v", pair.tool, tool.refused, tool.text, tool.asked, asked)
 			}
 			for _, method := range methods {
 				rest := f.rest(method, pair.suffix, f.args, token)
 				if rest.refused || !reflect.DeepEqual(rest.asked, asked) {
-					t.Fatalf("the claim holder's %s: %d %s after %+v, want 200 after %+v", method, rest.status, rest.text, rest.asked, asked)
+					t.Fatalf("%s by the claim holder's %s: %d %s after %+v, want 200 after %+v", pair.tool, method, rest.status, rest.text, rest.asked, asked)
 				}
-				// Only the verdict has no other test that compares its results.
-				if pair.tool != "submit_review_verdict" {
+				// TestVerificationMCPRESTParityAndScope already compares the whole
+				// answers of the four reads, which change nothing.
+				if slices.Contains(fa2ddeVerificationReads, pair.tool) {
 					continue
 				}
-				if admissionStable(rest.text) != admissionStable(tool.text)+"\n" {
-					t.Fatalf("the verdict answers %s on the route and %s from the tool", rest.text, tool.text)
+				for surface, answer := range map[string]string{"route": rest.text, "tool": tool.text} {
+					want, receipt := admissionReceipts[pair.tool], store.VerificationReceipt{}
+					if want.State == "" {
+						continue
+					}
+					requireOKHTTP(t, json.Unmarshal([]byte(answer), &receipt))
+					if receipt.State != want.State || receipt.DispatchAuthorized != want.DispatchAuthorized || receipt.LaunchAuthorized != want.LaunchAuthorized {
+						t.Fatalf("%s by the %s: state %q, dispatch permitted=%t, launch permitted=%t, want %q, %t and %t", pair.tool, surface,
+							receipt.State, receipt.DispatchAuthorized, receipt.LaunchAuthorized, want.State, want.DispatchAuthorized, want.LaunchAuthorized)
+					}
 				}
 				mine, theirs := f.records(), other.records()
-				if reflect.DeepEqual(mine, before) || admissionStable(admissionJSON(t, mine, nil)) != admissionStable(admissionJSON(t, theirs, nil)) {
-					t.Fatalf("the verdict stores %+v by the route and %+v by the tool, want the same change", mine, theirs)
+				if reflect.DeepEqual(mine, before) {
+					t.Fatalf("%s by the route changed no record", pair.tool)
+				}
+				same := &admissionComparison{act: pair.tool, toolOf: map[string]string{}, routeOf: map[string]string{}}
+				same.compare("answer", admissionDecode(t, rest.text), admissionDecode(t, tool.text))
+				same.compare("records", admissionDecode(t, admissionJSON(t, mine, nil)), admissionDecode(t, admissionJSON(t, theirs, nil)))
+				if len(same.differences) != 0 {
+					t.Fatalf("%s differs between the surfaces: %s", pair.tool, strings.Join(same.differences, "; "))
 				}
 			}
 		})
