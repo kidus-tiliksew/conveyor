@@ -527,8 +527,7 @@ third column holds the detail:
 A refused run prints its context line before its `refused` line. The end of the
 status shows whether the run left anything behind:
 
-- `, nothing written`: nothing that the run wrote is left. The guidance is as it
-  was before the run.
+- `, nothing written`: nothing that the run wrote is left.
 - `, rollback incomplete`: the run could not undo all its changes. The error names
   each path that is still changed. The run does not touch a path that another
   program replaced with a link or a different kind of file.

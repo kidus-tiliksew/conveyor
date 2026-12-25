@@ -1973,8 +1973,10 @@ func TestRepoInitContextReport(t *testing.T) {
 				path := f.path("AGENTS.md")
 				if !f.options.guidanceOnly {
 					path = f.path(skill)
-					if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o644 {
-						t.Errorf("published skill mode = %v, %v", info, err)
+					info, err := os.Stat(path)
+					must(t, err)
+					if info.Mode() != 0o644 {
+						t.Errorf("published skill mode = %v, want -rw-r--r--", info.Mode())
 					}
 				}
 				published(t, path)
@@ -1989,8 +1991,10 @@ func TestRepoInitContextReport(t *testing.T) {
 					t.Errorf("the file opened before the undo changed: %v", err)
 				}
 				for _, path := range []string{"AGENTS.md", skill} {
-					if info, err := os.Lstat(f.path(path)); err != nil || info.Mode() != 0o600 {
-						t.Errorf("%s mode = %v, %v, want 0600", path, info, err)
+					info, err := os.Lstat(f.path(path))
+					must(t, err)
+					if info.Mode() != 0o600 {
+						t.Errorf("%s mode = %v, want -rw-------", path, info.Mode())
 					}
 				}
 			}
