@@ -191,11 +191,14 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 				return nil, valErr
 			}
 		}
-		documentation, checked, gateErr := s.dispatchedRefreshDocumentationAdmission(ctx, cfg, task, headSHA)
+		if err = s.admitTaskLink(cfg, task); err != nil {
+			return nil, err
+		}
+		documentation, target, checked, gateErr := s.dispatchedRefreshDocumentationAdmission(ctx, cfg, task, headSHA)
 		if gateErr != nil {
 			return nil, gateErr
 		}
-		return s.completeDispatchedRefresh(ctx, cfg, task, order, headSHA, refresh, checked, documentation, reviewSeats, findingDispositions)
+		return s.completeDispatchedRefresh(ctx, cfg, task, order, headSHA, refresh, target, checked, documentation, reviewSeats, findingDispositions)
 	}
 	// Read-only admission: the task must accept stage.advance (or gate.finding_dispute
 	// for dispute escalation) and the order's own job must be completable before
@@ -305,6 +308,9 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 			Rationale:   store.SummarizeBounceFeedback(strings.Join(disputedRationales, "; ")),
 			ReviewRound: rejected.ReviewRound,
 		}
+		if err = s.admitTaskLink(cfg, task); err != nil {
+			return nil, err
+		}
 		if err = s.completeDisputeEscalation(ctx, order, headSHA, escalation, findingDispositions); err != nil {
 			return nil, err
 		}
@@ -349,6 +355,9 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 			Rationale:   store.SummarizeBounceFeedback(rationale),
 			ReviewRound: rejected.ReviewRound,
 		}
+		if err = s.admitTaskLink(cfg, task); err != nil {
+			return nil, err
+		}
 		if err = s.completeDisputeEscalation(ctx, order, headSHA, escalation, findingDispositions); err != nil {
 			return nil, err
 		}
@@ -389,6 +398,11 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 			}
 			return nil, refuseRejectedHead(store.Refusef("head_sha %s was already rejected; push a new commit, or pass dispute_escalation=true with dispute_rationale to escalate to an operator", headSHA), headSHA)
 		}
+	}
+	// Without a usable link the pull request would name the task in plain text.
+	// This refusal comes before the first write, so nothing needs undoing.
+	if err = s.admitTaskLink(cfg, task); err != nil {
+		return nil, err
 	}
 	// Eligible task-owned evidence reaches the review seats and the pull
 	// request; its absence never refuses the submission
@@ -1186,29 +1200,24 @@ func documentationSubmissionEvidence(ctx context.Context, taskID, headSHA string
 // branch can move while the fix is written, and its new head can hold other
 // rules. So the pull request is read and matched to the fix first, and the
 // declaration is read once, at that base.
-func (s *Service) dispatchedRefreshDocumentationAdmission(ctx context.Context, cfg *config.Config, task core.Task, head string) (*core.DocumentationGateEvidence, bool, error) {
+func (s *Service) dispatchedRefreshDocumentationAdmission(ctx context.Context, cfg *config.Config, task core.Task, head string) (*core.DocumentationGateEvidence, github.SubmissionPullRequest, bool, error) {
 	repo, ok := cfg.Repo(task.Repo)
 	if !ok {
-		return nil, false, refuseMissingRepository(task.Repo)
+		return nil, github.SubmissionPullRequest{}, false, refuseMissingRepository(task.Repo)
 	}
 	if repo.GitHub == "" {
-		return nil, false, nil
-	}
-	forgeCtx := ctx
-	lookup := s.SubmissionPR
-	if lookup == nil {
-		var err error
-		forgeCtx, err = s.workspaceForgeContext(ctx, repo.GitHub)
-		if err != nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return nil, true, ctxErr
-			}
-			return nil, true, submissionLimit(refuseChangeSafe(store.Refuse(fmt.Errorf("resolve conflict-fix forge context: %w", err)), "refresh_forge", "Conveyor cannot reach GitHub for the conflict fix.", core.RefusalOperator, "Check the GitHub access of the workspace for the conflict fix."), conflictFixStep)
-		}
-		lookup = github.SubmissionPRForBranch
+		return nil, github.SubmissionPullRequest{}, false, nil
 	}
 	var target github.SubmissionPullRequest
 	var err error
+	forgeCtx := ctx
+	lookup := s.SubmissionPR
+	if lookup == nil {
+		if forgeCtx, err = s.conflictFixForgeContext(ctx, repo.GitHub); err != nil {
+			return nil, target, true, err
+		}
+		lookup = github.SubmissionPRForBranch
+	}
 	for attempt := range 3 {
 		target, err = lookup(forgeCtx, repo.GitHub, task.Branch)
 		// A read before the reset time can only fail again.
@@ -1220,7 +1229,7 @@ func (s *Service) dispatchedRefreshDocumentationAdmission(ctx context.Context, c
 		}
 		select {
 		case <-ctx.Done():
-			return nil, true, ctx.Err()
+			return nil, target, true, ctx.Err()
 		case <-time.After(time.Duration(attempt+1) * 100 * time.Millisecond):
 		}
 	}
@@ -1229,26 +1238,26 @@ func (s *Service) dispatchedRefreshDocumentationAdmission(ctx context.Context, c
 	}
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, true, ctxErr
+			return nil, target, true, ctxErr
 		}
-		return nil, true, unreadable(err)
+		return nil, target, true, unreadable(err)
 	}
 	// The lookup answers a branch without an open pull request with a zero
 	// value and no error.
 	if target.Number <= 0 {
-		return nil, true, unreadable(errors.New("the branch has no open pull request"))
+		return nil, target, true, unreadable(errors.New("the branch has no open pull request"))
 	}
 	if target.Head.SHA != head || target.Head.Ref != task.Branch || target.Base.Ref != task.BaseBranch {
-		return nil, true, refuseChange(store.Refusef("submission refused before side effects: documentation declaration pull request does not match the conflict-fix head and branch"), "refresh_pr_binding", core.RefusalThisAgent, "Match the pull request head and branch to the conflict fix.", core.RefusalUnchangedChange)
+		return nil, target, true, refuseChange(store.Refusef("submission refused before side effects: documentation declaration pull request does not match the conflict-fix head and branch"), "refresh_pr_binding", core.RefusalThisAgent, "Match the pull request head and branch to the conflict fix.", core.RefusalUnchangedChange)
 	}
 	// Without a base commit there is no revision to read the rules at.
 	if target.Base.SHA == "" {
-		return nil, true, unreadable(errors.New("the pull request names no base commit"))
+		return nil, target, true, unreadable(errors.New("the pull request names no base commit"))
 	}
 	declaration := s.discoverDocumentationPolicy(ctx, repo.GitHub, target.Base.SHA)
 	if declaration.State != "present" {
 		evidence, err := documentationSubmissionEvidence(ctx, task.ID, head, target, nil, declaration, conflictFixStep)
-		return evidence, true, err
+		return evidence, target, true, err
 	}
 	comparison := task
 	comparison.ReviewedHeadSHA, comparison.BaseBranch = head, target.Base.SHA
@@ -1262,12 +1271,56 @@ func (s *Service) dispatchedRefreshDocumentationAdmission(ctx context.Context, c
 	paths, err := changedPaths(forgeCtx, cfg, comparison)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, true, ctxErr
+			return nil, target, true, ctxErr
 		}
-		return nil, true, submissionLimit(refuseChangeSafe(store.Refuse(fmt.Errorf("resolve documentation admission changed paths: %w", err)), "docs_paths", "Conveyor cannot list the changed paths for the documentation check.", core.RefusalThisAgent, "Check that GitHub can read the commits of the documentation comparison."), conflictFixStep)
+		return nil, target, true, submissionLimit(refuseChangeSafe(store.Refuse(fmt.Errorf("resolve documentation admission changed paths: %w", err)), "docs_paths", "Conveyor cannot list the changed paths for the documentation check.", core.RefusalThisAgent, "Check that GitHub can read the commits of the documentation comparison."), conflictFixStep)
 	}
 	evidence, err := documentationSubmissionEvidence(ctx, task.ID, head, target, paths, declaration, conflictFixStep)
-	return evidence, true, err
+	return evidence, target, true, err
+}
+
+// conflictFixForgeContext is the workspace's GitHub access for a conflict fix
+// whose refresh is already dispatched, or the refusal that names its remedy.
+func (s *Service) conflictFixForgeContext(ctx context.Context, repository string) (context.Context, error) {
+	forgeCtx, err := s.workspaceForgeContext(ctx, repository)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return nil, submissionLimit(refuseChangeSafe(store.Refuse(fmt.Errorf("resolve conflict-fix forge context: %w", err)), "refresh_forge", "Conveyor cannot reach GitHub for the conflict fix.", core.RefusalOperator, "Check the GitHub access of the workspace for the conflict fix."), conflictFixStep)
+	}
+	return forgeCtx, nil
+}
+
+// repairRefreshTaskLink writes the task link into the pull request that the
+// admission read when the managed region has none or a wrong one. The shortcut
+// for a dispatched refresh skips the ordinary body update, so an old plain
+// task ID would otherwise stay. A region that already names the task correctly
+// gets no write, even when its other generated lines are out of date.
+func (s *Service) repairRefreshTaskLink(ctx context.Context, task core.Task, repository string, target github.SubmissionPullRequest) error {
+	bodyContext := dispatch.PRBodyContext{PublicURL: s.PublicURL, Repository: repository}
+	if github.HasManagedTaskLink(target.Body, dispatch.PRBody(task, bodyContext)) {
+		return nil
+	}
+	evidence, err := s.taskVerificationEvidence(ctx, task.ID)
+	if err != nil {
+		return err
+	}
+	forgeCtx := ctx
+	reconcile := s.ReconcileSubmissionPR
+	if reconcile == nil {
+		if forgeCtx, err = s.conflictFixForgeContext(ctx, repository); err != nil {
+			return err
+		}
+		reconcile = github.ReconcileSubmissionPR
+	}
+	if err = reconcile(forgeCtx, repository, target, dispatch.PRBody(task, bodyContext, evidence...)); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		return submissionLimit(refuseChangeSafe(store.Refuse(fmt.Errorf("reconcile pull request body: %w", err)), "pr_body_sync", "Conveyor cannot update the task link in the pull request body.", core.RefusalThisAgent, "Check that Conveyor can update the pull request body."), conflictFixStep)
+	}
+	return nil
 }
 
 // observeSubmissionPR reads the branch PR immediately and re-reads a valid PR
@@ -1446,15 +1499,22 @@ func refreshScopeCovers(scope, minimum string) bool {
 // own job once. The existing refresh keeps its round, seats, and dispatch; an
 // admitted review seat count is recorded unused and never becomes the order's
 // declaration (feature-review-seat-minimum RS-4).
-func (s *Service) completeDispatchedRefresh(ctx context.Context, cfg *config.Config, task core.Task, order core.WorkOrder, head string, refresh dispatchedRefresh, documentationChecked bool, documentation *core.DocumentationGateEvidence, reviewSeats *int, findingDispositions []core.FindingDisposition) (map[string]any, error) {
+func (s *Service) completeDispatchedRefresh(ctx context.Context, cfg *config.Config, task core.Task, order core.WorkOrder, head string, refresh dispatchedRefresh, target github.SubmissionPullRequest, documentationChecked bool, documentation *core.DocumentationGateEvidence, reviewSeats *int, findingDispositions []core.FindingDisposition) (map[string]any, error) {
 	if err := s.submissionJobReady(ctx, order); err != nil {
 		return nil, err
+	}
+	repo, _ := cfg.Repo(task.Repo)
+	// The link is repaired while the claim is still live, so a failed write
+	// refuses and the same session can submit the same head again.
+	if repo.GitHub != "" {
+		if err := s.repairRefreshTaskLink(ctx, task, repo.GitHub, target); err != nil {
+			return nil, err
+		}
 	}
 	// The refresh that owns this head rated it when it began; a head without
 	// that rating is rated here before the order completes. Without the pull
 	// request's base commit the rating cannot be completed, so it is high
 	// (req-risk-based-review AC-5.1, AC-5.4; component-risk-review invariant 7).
-	repo, _ := cfg.Repo(task.Repo)
 	if err := s.recordSubmissionPathRisk(ctx, task, repo.GitHub, "", head, func(context.Context) ([]string, error) {
 		return nil, fmt.Errorf("the pull request base commit is unknown")
 	}); err != nil {
@@ -1736,11 +1796,35 @@ func (s *Service) PullRequestTemplate(ctx context.Context, id, session string) (
 	if !ok || repo.GitHub == "" {
 		return result, store.Refusef("GitHub repository is required for submission")
 	}
+	// The command reads the template before it pushes, so this refusal stops
+	// it before any push or pull request call.
+	if err = s.admitTaskLink(cfg, task); err != nil {
+		return result, err
+	}
 	evidence, err := s.taskVerificationEvidence(ctx, task.ID)
 	if err != nil {
 		return result, err
 	}
 	return PullRequestTemplate{TaskID: task.ID, Repository: repo.GitHub, RepositoryURL: repo.URL, Branch: task.Branch, Base: task.BaseBranch, Title: s.pullRequestTitle(ctx, task, repo.Base, task.Title), Body: dispatch.PRBody(task, dispatch.PRBodyContext{PublicURL: s.PublicURL, Repository: repo.GitHub}, evidence...)}, nil
+}
+
+// admitTaskLink refuses a GitHub submission whose pull request could not link
+// to its task. It uses the function that renders the link, so it stops exactly
+// the submissions that would write a plain task ID. A repository without
+// GitHub has no pull request and needs no address. It only reads.
+func (s *Service) admitTaskLink(cfg *config.Config, task core.Task) error {
+	if repo, ok := cfg.Repo(task.Repo); !ok || repo.GitHub == "" {
+		return nil
+	}
+	_, err := dispatch.CheckedTaskDashboardURL(s.PublicURL, task.Workspace, task.ID)
+	if err == nil {
+		return nil
+	}
+	code, step := "submission_public_url", "The person who runs the server must set "+config.PublicURLEnv+" on the daemon to a safe public HTTP or HTTPS dashboard address and restart it."
+	if errors.Is(err, dispatch.ErrTaskLinkIdentity) {
+		code, step = "submission_link_identity", "Check the task and workspace record."
+	}
+	return refuseChange(store.Refuse(fmt.Errorf("Conveyor cannot link this pull request to its task because %w.", err)), code, core.RefusalOperator, step, "This request changed nothing.")
 }
 
 // pullRequestTitle adds the kind of change to summary. Only a crate member

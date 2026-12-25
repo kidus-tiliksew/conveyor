@@ -277,7 +277,7 @@ func TestAutomaticMergeHoldsAnEnforcingTaskThatNeedsAPerson(t *testing.T) {
 				t.Fatalf("task state=%s", current.State)
 			}
 			// The gate-off readiness pass treats the hold as handled.
-			if changed, err := d.gateOffMergeReadiness(ctx, task); err != nil || changed {
+			if changed, err := d.gateOffMergeReadinessFor(ctx, task, readBySweep); err != nil || changed {
 				t.Fatalf("readiness changed=%t err=%v", changed, err)
 			}
 			// The hold is the operator's: the merge gate is on (DEC-124(2)).

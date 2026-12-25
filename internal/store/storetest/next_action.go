@@ -301,14 +301,15 @@ func runAgentQuestionCheckpoint(t *testing.T, st store.Store, ctx context.Contex
 	}
 }
 
-// runAgentQuestionConfirmedCitations reproduces task 261020-f4e5e6: a
-// checkpoint that cites the confirmed versions in conflict and the versions it
-// proposed, on a task whose design pin lags. While the proposals are pending
-// the question asks for their decision; once both are confirmed it asks for
-// recovery only, suggests the direction naming the confirmed versions, and
-// names the re-pin that the recovery then performs (component-work-orders,
-// Next action; feature-operator-next-action NA-3, NA-4; req-260820-394cac
-// AC-2.4, AC-2.5).
+// runAgentQuestionConfirmedCitations covers a checkpoint that cites the
+// confirmed versions in conflict and the versions proposed beside them, on a
+// task whose design pin lags. While the proposals are pending the question
+// asks for their decision. Confirming exactly the cited versions suggests no
+// direction, because the agent already knew those versions when it stopped.
+// Once both documents have a version newer than each cited one, the question
+// asks for recovery only, suggests the direction naming the newest versions,
+// and names the re-pin that the recovery then performs. The citations of the
+// proposed versions carry no clause, as older checkpoints do.
 func runAgentQuestionConfirmedCitations(t *testing.T, st store.Store, ctx context.Context, workspace string) {
 	t.Helper()
 	now := time.Now().UTC().Truncate(time.Second)
@@ -372,9 +373,36 @@ func runAgentQuestionConfirmedCitations(t *testing.T, st store.Store, ctx contex
 	requireOK(t, err)
 	_, _, err = st.ConfirmSystemDesignVersion(ctx, designID, proposedDesign.Version)
 	requireOK(t, err)
+	// requireNoDirection expects one allowed answer without a suggestion, whose
+	// effect names the design version that is current now.
+	requireNoDirection := func(name string) {
+		t.Helper()
+		action := read()
+		effect := fmt.Sprintf("Recovers the order with direction. Recovery also re-pins %s from v%d to v%d.", designID, initial.Version, proposedDesign.Version)
+		if len(action.Choices) != 1 || action.Choices[0].ID != "answer" || !action.Choices[0].Allowed || action.Choices[0].Direction != "" || action.Choices[0].Effect != effect {
+			t.Fatalf("%s: choices = %+v, want one allowed answer with no direction and effect %q", name, action.Choices, effect)
+		}
+		if action.Label != "Cited documents need a revision" || len(action.Details.PendingProposals) != 0 {
+			t.Fatalf("%s: question = %q proposals %+v", name, action.Label, action.Details.PendingProposals)
+		}
+	}
+	requireNoDirection("cited versions confirmed")
+
+	further := requirementVersion("A child session reports through its parent once.")
+	further.RequirementID, further.Origin = requirement.ID, core.RequirementOriginOperator
+	newestRequirement, err := st.ProposeRequirementVersion(ctx, further)
+	requireOK(t, err)
+	_, _, err = st.ConfirmRequirementVersion(ctx, requirement.ID, newestRequirement.Version)
+	requireOK(t, err)
+	requireNoDirection("only the requirement is newer")
+
+	newestDesign, err := st.ProposeSystemDesignVersion(ctx, core.SystemDesignVersion{DocumentID: designID, Content: designContent("child mode reports once"), Origin: core.SystemDesignOriginOperator})
+	requireOK(t, err)
+	_, _, err = st.ConfirmSystemDesignVersion(ctx, designID, newestDesign.Version)
+	requireOK(t, err)
 	confirmed := read()
-	direction := fmt.Sprintf("Continue under the newly confirmed authority: %s v%d, %s v%d.", requirement.ID, proposedRequirement.Version, designID, proposedDesign.Version)
-	repin := fmt.Sprintf(" Recovery also re-pins %s from v%d to v%d.", designID, initial.Version, proposedDesign.Version)
+	direction := fmt.Sprintf("Continue under the newly confirmed authority: %s v%d, %s v%d.", requirement.ID, newestRequirement.Version, designID, newestDesign.Version)
+	repin := fmt.Sprintf(" Recovery also re-pins %s from v%d to v%d.", designID, initial.Version, newestDesign.Version)
 	if confirmed.Label != "Cited revisions are confirmed" || confirmed.Question != "Recover the order with direction to continue under the confirmed versions?" || len(confirmed.Details.PendingProposals) != 0 {
 		t.Fatalf("confirmed question = %q / %q proposals %+v", confirmed.Label, confirmed.Question, confirmed.Details.PendingProposals)
 	}
@@ -383,14 +411,14 @@ func runAgentQuestionConfirmedCitations(t *testing.T, st store.Store, ctx contex
 		t.Fatalf("confirmed choices = %+v, want the suggested direction %q and re-pin %q", confirmed.Choices, direction, repin)
 	}
 
-	// Recovering with the suggested direction advances the lagging pin, as
-	// the effect says (component-task-lifecycle).
+	// Recovering with the suggested direction advances the lagging pin to the
+	// newest version, as the effect says.
 	_, err = RecoverWorkOrderWithDirection(ctx, st, orderID, "recover-confirmed-"+taskID, confirmed.Choices[0].Direction, time.Hour)
 	requireOK(t, err)
 	taskContext, err := store.TaskContextForTask(ctx, st, taskID)
 	requireOK(t, err)
-	if len(taskContext.Designs) != 1 || taskContext.Designs[0].ID != designID || taskContext.Designs[0].Version != proposedDesign.Version {
-		t.Fatalf("design pins after recovery = %+v, want %s v%d", taskContext.Designs, designID, proposedDesign.Version)
+	if len(taskContext.Designs) != 1 || taskContext.Designs[0].ID != designID || taskContext.Designs[0].Version != newestDesign.Version {
+		t.Fatalf("design pins after recovery = %+v, want %s v%d", taskContext.Designs, designID, newestDesign.Version)
 	}
 	requireResumedQueuedAction(t, st, ctx, taskID, orderID)
 }

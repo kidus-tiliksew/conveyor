@@ -14,7 +14,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-chi/chi/v5/middleware"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/nextaction"
 	"github.com/kidus-tiliksew/conveyor/internal/pipeline"
@@ -121,7 +120,7 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		// invariant 43). callMCPTool repeats the check for a direct caller.
 		if connection, ok := mcpCompanionFromContext(r.Context()); ok {
 			if _, err := admitMCPCompanionTool(r.Context(), connection, call.Name, call.Arguments); err != nil {
-				response.Result = mcpToolErrorResult(middleware.GetReqID(r.Context()), call.Name, err)
+				response.Result = mcpToolErrorResult(loggedRequestID(r), call.Name, err)
 				break
 			}
 		}
@@ -137,7 +136,7 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		}
 		if call.Name == "list_work_orders" {
 			if err := mcpExactWorkOrderPageArguments(request.Params, call.Arguments); err != nil {
-				response.Result = mcpToolErrorResult(middleware.GetReqID(r.Context()), call.Name, invalidToolArgument(err))
+				response.Result = mcpToolErrorResult(loggedRequestID(r), call.Name, invalidToolArgument(err))
 				break
 			}
 		}
@@ -152,7 +151,7 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 			result, err = boundMCPResult(request.ID, call.Name, result)
 		}
 		if err != nil {
-			response.Result = mcpToolErrorResult(middleware.GetReqID(r.Context()), call.Name, err)
+			response.Result = mcpToolErrorResult(loggedRequestID(r), call.Name, err)
 		} else {
 			data, _ := json.Marshal(result)
 			response.Result = map[string]any{"content": []map[string]string{{"type": "text", "text": string(data)}}}
@@ -165,7 +164,7 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 
 // mcpToolErrorLogLimit bounds the error text one tool-error log line carries.
 // mcpToolErrorResult logs a tool error under the request ID that
-// middleware.RequestID assigned and returns it in-band. A backend-operation
+// loggedRequestID gives and returns it in-band. A backend-operation
 // failure's text also names the request ID, so the agent can report the ID
 // that finds the server's log lines for the call; the driver detail stays in
 // the store's log line (component-mcp-protocol; component-persistence;
@@ -1257,6 +1256,13 @@ var citedVersionSchema = map[string]any{
 	"type": "number", "description": "The confirmed version whose clause is in conflict. Required for a requirement or a System Design. Cite a confirmed version, never a pending proposal's version. Omit it for a decision (DEC-n), which has no versions.",
 }
 
+// citedClauseSchema asks for the clause in conflict. The citation item does not
+// require the field, because a decision citation can omit it. The release
+// refuses a requirement or design citation without one.
+var citedClauseSchema = map[string]any{
+	"type": "string", "description": "The statement, criterion or section ID in conflict. Required for a requirement or a System Design. You can omit it for a decision (DEC-n).",
+}
+
 // reviewSeatsSchema is submit_for_review's optional declared review seat
 // count (feature-review-seat-minimum RS-4).
 var reviewSeatsSchema = map[string]any{"type": "integer", "minimum": 1}
@@ -1569,7 +1575,7 @@ func mcpTools() []map[string]any {
 		{"name": "list_work_orders", "description": "List the spec, implement, verify, review, and risk orders of one workspace that are queued, claimed, or timed out. A risk order also carries risk_subject. Filter by stage or state and follow next_offset for pages.", "inputSchema": object(map[string]any{"workspace_id": str, "stage": str, "state": str, "limit": map[string]any{"type": "integer", "minimum": 1, "maximum": 100}, "offset": map[string]any{"type": "integer", "minimum": 0, "maximum": 2147483647}})},
 		{"name": "claim_work_order", "description": "Claim a work order with a bounded lease. Conveyor refuses a review claim from the session that implemented the task. Conveyor refuses a risk order claim from a session ID or client token that claimed a plan, implementation, or review order of the task. A refused risk order stays claimable. Conveyor accepts claimant_id for wire compatibility and ignores it. The claimant identity comes from the authenticated credential. For implement, review, and verify claims, the response names governing documents in governance_references without their bodies. Its decisions are the ones that the task, the approved plan, or a listed attached or diff-covering design cites. omitted_decision_count states how many confirmed decisions it leaves out, and decision_list_note states how to read them." + refusalRelayGuidance, "inputSchema": object(map[string]any{"workspace_id": str, "work_order_id": str, "session_id": str, "client_token": str, "claimant_id": str, "agent": str, "model": str, "lease_seconds": num}, "work_order_id", "session_id", "client_token", "agent", "model")},
 		{"name": "renew_work_order", "description": "Renew the exact execution child session lease without extending its fixed attempt deadline. Pass the claim's lease_seconds on every renewal to keep that lease; an absent value, or one outside 1-3600, renews for the five-minute default. The renewed lease never passes the execution deadline. For implement, review, and verify claims, governance_references names the governing designs and lists no decision; omitted_decision_count and decision_list_note state how many confirmed decisions there are and where to read them." + refusalRelayGuidance, "inputSchema": object(map[string]any{"workspace_id": str, "work_order_id": str, "session_id": str, "lease_seconds": map[string]string{"type": "integer"}}, "work_order_id", "session_id")},
-		{"name": "release_work_order", "description": "Release the exact execution child session without allowing a stale child to alter a newer claim. Operator checkpoints require checkpoint.decision_request." + refusalRelayGuidance, "inputSchema": object(map[string]any{"workspace_id": str, "work_order_id": str, "session_id": str, "reason": timelineTextSchema(), "checkpoint": object(map[string]any{"decision_request": decisionRequestSchema, "class": map[string]any{"type": "string", "enum": []string{core.WorkOrderCheckpointClassAuthorityConflict}}, "citations": map[string]any{"type": "array", "items": object(map[string]any{"document_id": str, "cited_version": citedVersionSchema, "statement_or_section_id": str}, "document_id")}})}, "work_order_id", "session_id")},
+		{"name": "release_work_order", "description": "Release the exact execution child session without allowing a stale child to alter a newer claim. Operator checkpoints require checkpoint.decision_request. A citation of a requirement or a System Design requires statement_or_section_id. A citation of a decision (DEC-n) can omit it." + refusalRelayGuidance, "inputSchema": object(map[string]any{"workspace_id": str, "work_order_id": str, "session_id": str, "reason": timelineTextSchema(), "checkpoint": object(map[string]any{"decision_request": decisionRequestSchema, "class": map[string]any{"type": "string", "enum": []string{core.WorkOrderCheckpointClassAuthorityConflict}}, "citations": map[string]any{"type": "array", "items": object(map[string]any{"document_id": str, "cited_version": citedVersionSchema, "statement_or_section_id": citedClauseSchema}, "document_id")}})}, "work_order_id", "session_id")},
 		{"name": "request_plan_revision", "description": "Request an operator decision on planning from the exact claimed implement session. On a task whose plan is completed, it asks to revise the approved execution plan when the plan contradicts the repository. On a task with no plan required, it asks that the task be planned. An approved request returns the task to the plan stage with planning needed.", "inputSchema": object(map[string]any{"workspace_id": str, "work_order_id": str, "session_id": str, "rationale": str}, "work_order_id", "session_id", "rationale")},
 		{"name": "get_work_order", "description": "Get the contract of a claimed order: its approved plan, branch, feedback, artifacts, and, for a review order or a head risk order, its change_summary, review_comparison, bounded diff, and bounded pull request description. change_summary lists every changed path with path, previous_path, kind, binary, added and removed line counts, and patch_bytes, plus file_count, total_bytes, and diff_inline, and it is never cut. diff holds the whole comparison only when change_summary.diff_inline is true; when it is false, diff is empty and the change is paged with read_review_material part diff. A comparison over 25 MiB fails and is not paged. pull_request_description holds at most its first 16 KiB, pull_request_description_truncated states that it was cut, and pull_request_description_sha256 names the whole description that a description page binds to. The contract names governing documents by ID, title, and version, and the decisions that the claim listed by ID with a one-line summary. It states how many confirmed decisions it leaves out. Read design text with search_documents and get_document. A risk order carries risk_order in place of an approved plan. It holds the subject, the plan version or the head's changed paths and matched rules, and the frozen risk mode and tier table. A head subject also gets review_comparison and change_summary for exactly that base and head, with diff inline only when change_summary.diff_inline is true. The authority_source field is live for a provisional peek at a queued review and pinned for claim-time snapshot authority. The order of a task that is a feedback report's fix task carries fix_reports, at most 10 of those reports as untrusted background that is not authority, and fix_reports_truncated, and the order of every other task carries neither field.", "inputSchema": object(identity, "work_order_id", "session_id")},
 		{"name": "refresh_work_order_context", "description": "Refresh bounded artifact context for the exact live claim. Returns nonblocking delivery diagnostics; does not acknowledge understanding or change authority pins. governance_references names the governing designs and lists no decision; omitted_decision_count and decision_list_note state how many confirmed decisions there are and where to read them.", "inputSchema": object(map[string]any{"workspace_id": map[string]any{"type": "string", "minLength": 1, "maxLength": 256}, "work_order_id": map[string]any{"type": "string", "minLength": 1, "maxLength": 256}, "session_id": map[string]any{"type": "string", "minLength": 1, "maxLength": 256}, "prior_revision": map[string]any{"type": "string", "pattern": "^([0-9a-f]{64})?$"}}, "workspace_id", "work_order_id", "session_id")},

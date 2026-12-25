@@ -136,7 +136,7 @@ func (f *wo49946cClaim) deliver(t *testing.T, stage core.Stage, args map[string]
 	delivery := newFa2ddeDelivery(t, stage)
 	f.ctx, f.st, f.task, f.order, f.args = delivery.ctx, delivery.st, delivery.task.ID, delivery.orderID, delivery.claimed(args)
 	cfg := wo49946cConfig()
-	f.serve(t, "executor", &workorder.Service{Dispatcher: delivery.dispatcher, ConfigProvider: func(context.Context) (*config.Config, error) { return cfg, nil },
+	f.serve(t, "executor", &workorder.Service{Dispatcher: delivery.dispatcher, PublicURL: "https://conveyor.example", ConfigProvider: func(context.Context) (*config.Config, error) { return cfg, nil },
 		DiscoverDocumentationPolicy: func(_ context.Context, _, revision string) github.DocumentationPolicyDiscovery {
 			return github.DocumentationPolicyDiscovery{Revision: revision, State: "absent"}
 		},

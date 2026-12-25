@@ -7,8 +7,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/go-chi/chi/v5/middleware"
-
 	"github.com/kidus-tiliksew/conveyor/internal/stageprefs"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
@@ -124,6 +122,6 @@ func writeStagePreferenceValidation(w http.ResponseWriter, invalid *stageprefs.V
 // answers a generic 500, so no surface reports a cached set as current
 // (DEC-105(1); component-stage-preferences, State and failure).
 func writeStagePreferenceStoreError(w http.ResponseWriter, r *http.Request, action string, err error) {
-	log.Printf("httpapi: %s: request_id=%q error=%q", action, middleware.GetReqID(r.Context()), redactedErrorLogText(err))
+	log.Printf("httpapi: %s: request_id=%q error=%q", action, loggedRequestID(r), redactedErrorLogText(err))
 	http.Error(w, "internal server error", http.StatusInternalServerError)
 }

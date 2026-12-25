@@ -18,7 +18,19 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/trigger/github"
 )
 
-func TestSubmissionFindingDispositionsAndSameHeadAllDisputedRouting(t *testing.T) {
+// disputableSubmission is a claimed second implementation round. Review
+// rejected head with one blocking and one advisory finding, both still open.
+type disputableSubmission struct {
+	ctx     context.Context
+	st      store.Store
+	service *Service
+	task    core.Task
+	order   core.WorkOrder
+	head    string
+}
+
+func newDisputableSubmission(t *testing.T) *disputableSubmission {
+	t.Helper()
 	ctx := store.WithActor(store.WithWorkspace(context.Background(), "test"), store.Actor{ID: "user:owner", Role: core.ActorUser})
 	st := store.NewMemory()
 	task := core.Task{
@@ -134,6 +146,12 @@ func TestSubmissionFindingDispositionsAndSameHeadAllDisputedRouting(t *testing.T
 	}); err != nil {
 		t.Fatal(err)
 	}
+	return &disputableSubmission{ctx: ctx, st: st, service: service, task: task, order: impl2, head: head1}
+}
+
+func TestSubmissionFindingDispositionsAndSameHeadAllDisputedRouting(t *testing.T) {
+	f := newDisputableSubmission(t)
+	ctx, st, service, task, impl2, head1 := f.ctx, f.st, f.service, f.task, f.order, f.head
 
 	// Submitting a new head without addressing all open findings must be refused.
 	if _, err := service.SubmitForReview(ctx, impl2.ID, "impl-2", "head-new-sha"); err == nil || !strings.Contains(err.Error(), "finding_dispositions must address all open findings") {
@@ -353,6 +371,7 @@ func TestSubmissionDispositionsAtomicOnRefusalAndUpheldRequiresDisposition(t *te
 	service := &Service{
 		Store:          st,
 		Dispatcher:     dispatcher,
+		PublicURL:      "https://conveyor.example",
 		Pack:           bundle,
 		ConfigProvider: func(context.Context) (*config.Config, error) { return cfg, nil },
 		SubmissionPR: func(_ context.Context, _, branch string) (github.SubmissionPullRequest, error) {
