@@ -27,7 +27,9 @@ func lifecycleCorrectionClaimKey(workspaceID string, key store.LifecycleCorrecti
 // row lock serializes the runs of one workspace, but a commit that spans
 // partitions can release it before its events are visible. Each correction
 // therefore also has a claim row that names its event, and a run that finds
-// one waits for exactly that event before it decides.
+// one waits for exactly that event before it decides. The start-up check asks
+// for one page and resumes from its mark. Every other call judges the whole
+// history.
 func (s *Store) RecordLifecycleHistoryCorrections(ctx context.Context) (int, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "RecordLifecycleHistoryCorrections")
 	ws, err := store.LifecycleCorrectionScope(ctx)
@@ -40,6 +42,11 @@ func (s *Store) RecordLifecycleHistoryCorrections(ctx context.Context) (int, err
 		if err := tx.QueryRowContext(ctx, `SELECT id FROM workspaces WHERE id=? FOR UPDATE`, ws).Scan(&locked); err != nil {
 			return notFound(err, "workspace %s", ws)
 		}
+		if page := store.LifecycleAuditPageFrom(ctx); page != nil {
+			var err error
+			written, err = store.RunLifecycleAuditPage(ctx, ws, page, lifecycleAuditTx{st: s, tx: tx, workspace: ws})
+			return err
+		}
 		recorded, err := recordedLifecycleCorrectionsTx(ctx, tx, ws)
 		if err != nil {
 			return err
@@ -49,11 +56,11 @@ func (s *Store) RecordLifecycleHistoryCorrections(ctx context.Context) (int, err
 			return err
 		}
 		for _, pending := range store.PendingLifecycleCorrections(violations, recorded) {
-			appended, err := appendLifecycleCorrectionTx(ctx, tx, ws, pending)
+			id, err := appendLifecycleCorrectionTx(ctx, tx, ws, pending)
 			if err != nil {
 				return err
 			}
-			if appended {
+			if id != 0 {
 				written++
 			}
 		}
@@ -66,33 +73,33 @@ func (s *Store) RecordLifecycleHistoryCorrections(ctx context.Context) (int, err
 }
 
 // appendLifecycleCorrectionTx appends one correction unless its claim row
-// names an event that already holds it.
-func appendLifecycleCorrectionTx(ctx context.Context, tx *sql.Tx, ws string, pending store.PendingLifecycleCorrection) (bool, error) {
+// names an event that already holds it. It returns the new event's ID, or zero.
+func appendLifecycleCorrectionTx(ctx context.Context, tx *sql.Tx, ws string, pending store.PendingLifecycleCorrection) (int64, error) {
 	claim := lifecycleCorrectionClaimKey(ws, pending.Correction.Key())
 	record, found, err := awaitClaimedRecord(ctx, tx, claim, ws, pending.TaskID)
 	if err != nil {
-		return false, err
+		return 0, err
 	}
 	if found {
 		var payload []byte
 		if err := tx.QueryRowContext(ctx, `SELECT payload_json FROM events_columnstore WHERE workspace_id=? AND event_shard_key=? AND id=? AND kind=?`,
 			ws, record.Shard, record.ID, store.TaskHistoryCorrected).Scan(&payload); err != nil {
-			return false, notFound(err, "claimed lifecycle history correction %d", record.ID)
+			return 0, notFound(err, "claimed lifecycle history correction %d", record.ID)
 		}
 		key, err := store.DecodeLifecycleCorrectionKey(payload)
 		if err != nil {
-			return false, err
+			return 0, err
 		}
 		if key != pending.Correction.Key() {
-			return false, fmt.Errorf("claimed lifecycle history correction %d records another violation", record.ID)
+			return 0, fmt.Errorf("claimed lifecycle history correction %d records another violation", record.ID)
 		}
-		return false, nil
+		return 0, nil
 	}
 	id, err := insertEventWithID(ctx, tx, pending.Event())
 	if err != nil {
-		return false, err
+		return 0, err
 	}
-	return true, recordClaimedRecord(ctx, tx, claim, claimedRecord{Table: claimedEventsTable, ID: id, Shard: eventShardKey(pending.TaskID)})
+	return id, recordClaimedRecord(ctx, tx, claim, claimedRecord{Table: claimedEventsTable, ID: id, Shard: eventShardKey(pending.TaskID)})
 }
 
 func recordedLifecycleCorrectionsTx(ctx context.Context, tx *sql.Tx, ws string) (map[store.LifecycleCorrectionKey]bool, error) {

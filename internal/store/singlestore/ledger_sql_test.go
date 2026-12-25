@@ -137,3 +137,105 @@ func TestLegacyClaimedEventHolderUsesStableTable(t *testing.T) {
 		t.Fatal(record.holder())
 	}
 }
+
+var auditTailInsertSQL = regexp.MustCompile("(?i)\\bINTO\\s+`?events_columnstore\\b")
+
+// auditTailWriterProblems names every way in the given sources by which an
+// event could reach the ledger without its counters. The start-up check of
+// lifecycle history cannot see such an event. Each function of required must
+// hold a call of the named one, and no statement text may insert an event: the
+// row writer builds its statement from the table's name.
+func auditTailWriterProblems(sources map[string]string, required map[string][]string) ([]string, error) {
+	var problems []string
+	found := map[string]bool{}
+	for name, source := range sources {
+		positions := token.NewFileSet()
+		file, err := parser.ParseFile(positions, name, source, 0)
+		if err != nil {
+			return nil, err
+		}
+		for _, decl := range file.Decls {
+			function, isFunction := decl.(*ast.FuncDecl)
+			calls := map[string]bool{}
+			ast.Inspect(decl, func(node ast.Node) bool {
+				switch node := node.(type) {
+				case *ast.CallExpr:
+					if callee, ok := node.Fun.(*ast.Ident); ok {
+						calls[callee.Name] = true
+					}
+				case *ast.BasicLit:
+					if text, err := strconv.Unquote(node.Value); err == nil && node.Kind == token.STRING && auditTailInsertSQL.MatchString(text) {
+						problems = append(problems, positions.Position(node.Pos()).String()+": a statement inserts events past their counters")
+					}
+				}
+				return true
+			})
+			if !isFunction || required[function.Name.Name] == nil {
+				continue
+			}
+			found[function.Name.Name] = true
+			for _, call := range required[function.Name.Name] {
+				if !calls[call] {
+					problems = append(problems, function.Name.Name+" does not call "+call)
+				}
+			}
+		}
+	}
+	for name := range required {
+		if !found[name] {
+			problems = append(problems, name+" is gone")
+		}
+	}
+	return problems, nil
+}
+
+// TestAuditTailWriterGuard keeps every event writer of the package on the path
+// that counts: the row writer notes the event, and the commit flushes the notes
+// after the task rows.
+func TestAuditTailWriterGuard(t *testing.T) {
+	required := map[string][]string{
+		"writeRow": {"bumpActivityEventCounter", "markTaskEvent"},
+		"commitTx": {"flushTaskActivityMarkers", "prepareTaskEventPositions", "prepareActivityRevisions"},
+	}
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sources, writer := map[string]string{}, ""
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		raw, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sources[name] = string(raw)
+		if strings.Contains(string(raw), "bumpActivityEventCounter(ctx, tx, ws, 1, id)") {
+			writer = name
+		}
+	}
+	problems, err := auditTailWriterProblems(sources, required)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, problem := range problems {
+		t.Error(problem)
+	}
+	if writer == "" {
+		t.Fatal("no source counts an event insert")
+	}
+
+	// The guard sees a writer that stops counting and a statement of its own.
+	counted := sources[writer]
+	sources[writer] = strings.Replace(counted, "bumpActivityEventCounter(ctx, tx, ws, 1, id)", "error(nil)", 1)
+	if problems, err = auditTailWriterProblems(sources, required); err != nil || len(problems) != 1 || !strings.Contains(problems[0], "writeRow does not call bumpActivityEventCounter") {
+		t.Fatalf("problems=%q err=%v, want the uncounted insert", problems, err)
+	}
+	sources[writer] = counted
+	sources["stray.go"] = "package singlestore\nconst stray = `INSERT INTO events_columnstore (kind) VALUES (?)`\n"
+	if problems, err = auditTailWriterProblems(sources, required); err != nil || len(problems) != 1 || !strings.HasPrefix(problems[0], "stray.go:2") {
+		t.Fatalf("problems=%q err=%v, want the stray statement", problems, err)
+	}
+}

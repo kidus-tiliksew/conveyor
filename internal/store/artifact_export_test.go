@@ -43,6 +43,8 @@ func SeedEventsForTest(t *testing.T, st Backend, ctx context.Context, base int64
 		}
 		m.events[e.TaskID] = append(m.events[e.TaskID], e)
 		m.refreshMemoryTaskActivityLocked(e.TaskID)
+		// The seed leaves the allocator alone, so this is the only sign of it.
+		m.lifecycleAuditSeeds++
 		out = append(out, e)
 	}
 	return out

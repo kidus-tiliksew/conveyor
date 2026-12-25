@@ -994,6 +994,8 @@ type memory struct {
 	requirementInsightHeadlines map[memoryScopedKey]RequirementInsightHeadline
 	nextMonitorActivityID       int64
 	nextEventID                 int64
+	lifecycleAudits             map[string]*memoryLifecycleAudit
+	lifecycleAuditSeeds         int64
 	nextReviewID                int64
 	taskActivity                map[string]memoryTaskActivity
 	taskLocks                   sync.Map

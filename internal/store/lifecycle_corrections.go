@@ -158,6 +158,9 @@ func (m *memory) recordLifecycleHistoryCorrections(ctx context.Context, stage fu
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if page := LifecycleAuditPageFrom(ctx); page != nil {
+		return m.runLifecycleAuditPageLocked(ctx, workspace, page, stage)
+	}
 	audited := map[string]bool{}
 	for _, kind := range LifecycleAuditEventKinds() {
 		audited[kind] = true
