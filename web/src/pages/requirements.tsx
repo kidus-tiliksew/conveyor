@@ -17,7 +17,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
+import { type ReactNode, type RefObject, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useWorkspaceCapability, useWorkspaceSelection } from '../components/app-shell'
 import { ArchiveDocumentDialog, type SuccessorCandidate } from '../components/documents/archive-document-dialog'
 import { type AttentionItem, AttentionSurface } from '../components/documents/attention-surface'
@@ -98,6 +98,17 @@ const originLabels: Record<RequirementVersion['origin'], string> = {
   implementation: 'Proposed by an implementation task',
 }
 
+// The page and the requirement canvas share one list of overviews, deleted ones
+// included. One definition keeps either of them from storing a shorter list
+// under the key that the other reads.
+function referenceDocumentsQuery(workspace: string) {
+  return {
+    queryKey: ['reference-documents', workspace],
+    queryFn: () => fetchReferenceDocuments(workspace),
+    enabled: Boolean(workspace),
+  }
+}
+
 const referenceAnchor = /^reference-(.+)-v(\d+)$/
 
 export function visibleRequirements(
@@ -168,11 +179,10 @@ export function RequirementsPage() {
     ...requirementDetailQuery(workspace, selectedId),
     enabled: Boolean(workspace && selectedId && !openOverview),
   })
-  const { data: overviews = [], isSuccess: overviewsLoaded } = useQuery({
-    queryKey: ['reference-documents', workspace],
-    queryFn: () => fetchReferenceDocuments(workspace),
-    enabled: Boolean(workspace),
-  })
+  const overviewList = useQuery(referenceDocumentsQuery(workspace))
+  const { data: overviews = [], isSuccess: overviewsLoaded } = overviewList
+  const liveOverviews = overviews.filter((document) => !document.deleted)
+  const deletedOverviews = overviews.filter((document) => document.deleted)
   const [query, setQuery] = useState('')
   const [sort, setSort] = useState<DocumentSort>('updated')
   const [direction, setDirection] = useState<DocumentSortDirection>('descending')
@@ -235,17 +245,35 @@ export function RequirementsPage() {
     })
   }
 
+  // Each write carries the workspace and the overview it started from, so an
+  // answer that arrives after the person moved on never lands on another one.
+  const refreshOverviews = (target: { workspace: string }) =>
+    client.invalidateQueries({ queryKey: ['reference-documents', target.workspace] })
   const upload = useMutation({
-    mutationFn: ({ file, id }: { file: File; id?: string }) => uploadReferenceDocument(workspace, file, id),
-    onSuccess: () => client.invalidateQueries({ queryKey: ['reference-documents', workspace] }),
+    mutationFn: (target: { workspace: string; file: File; id?: string }) =>
+      uploadReferenceDocument(target.workspace, target.file, target.id),
+    // A refused re-upload can mean that somebody else deleted the overview, so
+    // the list is read again then too.
+    onSettled: (_version, failure, target) => (target.id || !failure ? refreshOverviews(target) : undefined),
   })
+  const uploadError = upload.variables?.workspace === workspace ? upload.error : null
+  // The list still shows a deleted overview as live until it is read again.
+  // Remembering the delete keeps its controls off, even when that read fails.
+  const [removedOverviews, setRemovedOverviews] = useState<{ workspace: string; id: string }[]>([])
   const remove = useMutation({
-    mutationFn: (id: string) => deleteReferenceDocument(workspace, id),
-    onSuccess: () => {
-      setOpenOverview(undefined)
-      return client.invalidateQueries({ queryKey: ['reference-documents', workspace] })
+    mutationFn: (target: { workspace: string; id: string }) => deleteReferenceDocument(target.workspace, target.id),
+    onSuccess: (_answer, target) => {
+      setRemovedOverviews((current) => [...current, target])
+      return refreshOverviews(target)
     },
   })
+  const overviewListError = overviewList.error && (
+    <OverviewListError
+      message={errorMessage(overviewList.error, 'Could not load product overviews.')}
+      retrying={overviewList.isFetching}
+      retry={() => void overviewList.refetch()}
+    />
+  )
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -254,7 +282,7 @@ export function RequirementsPage() {
       <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
         <DocumentTree>
           <DocumentTreeGroup label="Product overviews">
-            {overviews.map((document) => (
+            {liveOverviews.map((document) => (
               <DocumentTreeItem
                 key={document.id}
                 label={document.name}
@@ -262,7 +290,8 @@ export function RequirementsPage() {
                 onClick={() => setOpenOverview({ id: document.id })}
               />
             ))}
-            {overviewsLoaded && overviews.length === 0 && (
+            {!openOverviewDocument && overviewListError}
+            {overviewsLoaded && liveOverviews.length === 0 && (
               <DocumentTreeNote>Add a product overview, personas, or a glossary.</DocumentTreeNote>
             )}
             {canManageReferenceDocuments && (
@@ -276,19 +305,32 @@ export function RequirementsPage() {
                     disabled={upload.isPending}
                     onChange={(event) => {
                       const file = event.target.files?.[0]
-                      if (file) upload.mutate({ file })
+                      if (file) upload.mutate({ workspace, file })
                       event.currentTarget.value = ''
                     }}
                   />
                 </label>
-                {upload.error && (
+                {uploadError && !upload.variables?.id && (
                   <p className="mt-2 text-xs text-failure">
-                    {errorMessage(upload.error, 'Could not add that overview.')}
+                    {errorMessage(uploadError, 'Could not add that overview.')}
                   </p>
                 )}
               </div>
             )}
           </DocumentTreeGroup>
+          {deletedOverviews.length > 0 && (
+            <DocumentTreeGroup label="Deleted overviews">
+              {deletedOverviews.map((document) => (
+                <DocumentTreeItem
+                  key={document.id}
+                  label={document.name}
+                  meta={`Deleted ${formatDate(document.deleted_at)}`}
+                  selected={openOverview?.id === document.id}
+                  onClick={() => setOpenOverview({ id: document.id })}
+                />
+              ))}
+            </DocumentTreeGroup>
+          )}
 
           <DocumentTreeGroup label="Requirements">
             <DocumentTreeToolbar
@@ -374,10 +416,19 @@ export function RequirementsPage() {
                 document={openOverviewDocument}
                 workspace={workspace}
                 initialVersion={openOverview?.version}
-                upload={(file) => upload.mutate({ file, id: openOverviewDocument.id })}
+                upload={(file) => upload.mutate({ workspace, file, id: openOverviewDocument.id })}
                 uploading={upload.isPending}
-                remove={() => remove.mutate(openOverviewDocument.id)}
+                uploadError={
+                  uploadError && upload.variables?.id === openOverviewDocument.id
+                    ? errorMessage(uploadError, 'Could not re-upload this overview.')
+                    : undefined
+                }
+                remove={() => remove.mutate({ workspace, id: openOverviewDocument.id })}
                 removing={remove.isPending}
+                removed={removedOverviews.some(
+                  (target) => target.workspace === workspace && target.id === openOverviewDocument.id,
+                )}
+                listError={overviewListError}
               />
             ) : (
               <>
@@ -412,11 +463,23 @@ function readOverviewAnchor(hash: string) {
   return match ? { id: match[1], version: Number(match[2]) } : undefined
 }
 
+function OverviewListError({ message, retrying, retry }: { message: string; retrying: boolean; retry: () => void }) {
+  return (
+    <div role="alert" className="my-2 flex flex-wrap items-center gap-2 px-2 text-xs text-failure">
+      <span className="min-w-0 break-words">{message}</span>
+      <Button variant="outline" size="sm" disabled={retrying} onClick={retry}>
+        <RotateCcw className="size-3.5" /> {retrying ? 'Loading…' : 'Try again'}
+      </Button>
+    </div>
+  )
+}
+
 /**
  * A product overview reads on the same canvas as a requirement: the Markdown
  * is the hero, and its version history, comparison, and file actions sit under
  * it. Overviews are uploaded source material, so they
- * carry no machinery signals and no attention surface.
+ * carry no machinery signals and no attention surface. A deleted overview
+ * keeps its history here and offers no file action.
  */
 function OverviewCanvas({
   document,
@@ -424,23 +487,42 @@ function OverviewCanvas({
   initialVersion,
   upload,
   uploading,
+  uploadError,
   remove,
   removing,
+  removed,
+  listError,
 }: {
   document: ReferenceDocument
   workspace: string
   initialVersion?: number
   upload: (file: File) => void
   uploading: boolean
+  uploadError?: string
   remove: () => void
   removing: boolean
+  /** This page deleted the overview, although the list may still show it as live. */
+  removed: boolean
+  listError: ReactNode
 }) {
   const canManageReferenceDocuments = useWorkspaceCapability('manage_reference_documents')
-  const [selectedVersion, setSelectedVersion] = useState(initialVersion ?? document.current_version)
+  // A link that names version 0 names no version, so it opens the current one.
+  const openingVersion = initialVersion || document.current_version
+  const [selectedVersion, setSelectedVersion] = useState(openingVersion)
   useEffect(
-    () => setSelectedVersion(initialVersion ?? document.current_version),
-    [initialVersion, document.id, document.current_version],
+    () => setSelectedVersion(openingVersion),
+    [initialVersion, openingVersion, document.id, document.current_version],
   )
+  const heading = useRef<HTMLHeadingElement>(null)
+  const actionsHeldFocus = useRef(false)
+  const shownLive = useRef(!document.deleted)
+  // The file actions leave when the overview becomes deleted. The heading takes
+  // the focus that they held, so a keyboard keeps its place on this canvas.
+  useEffect(() => {
+    if (!document.deleted || !shownLive.current) return
+    shownLive.current = false
+    if (removed || actionsHeldFocus.current) heading.current?.focus()
+  }, [document.deleted, removed])
   const {
     data: versions = [],
     isLoading,
@@ -449,7 +531,10 @@ function OverviewCanvas({
     queryKey: ['reference-document-versions', workspace, document.id, document.current_version],
     queryFn: () => fetchReferenceDocumentVersions(workspace, document.id),
   })
-  const selected = versions.find((version) => version.version === selectedVersion) ?? versions.at(-1)
+  // A missing version stays missing. Another version in its place would show a
+  // reader of a link text that the link does not name.
+  const selected = versions.find((version) => version.version === selectedVersion)
+  const versionUnavailable = !isLoading && !error && !selected
   const prior = selected?.supersedes_version
     ? versions.find((version) => version.version === selected.supersedes_version)
     : undefined
@@ -460,47 +545,44 @@ function OverviewCanvas({
           <span className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface px-2 py-0.5 text-xs font-medium text-muted">
             <FileText className="size-3" /> Product overview
           </span>
-          <h2 className="mt-2.5 text-2xl font-semibold tracking-tight">{document.name}</h2>
+          <h2 ref={heading} tabIndex={-1} className="mt-2.5 text-2xl font-semibold tracking-tight">
+            {document.name}
+          </h2>
           <div className="mt-3 flex flex-wrap items-center gap-1.5">
             <Badge variant="mono">v{document.current_version}</Badge>
             <Badge variant="outline">Reference material</Badge>
+            {document.deleted && (
+              <Badge variant="outline">
+                <time dateTime={document.deleted_at}>Deleted {formatDate(document.deleted_at)}</time>
+              </Badge>
+            )}
           </div>
         </div>
-        {canManageReferenceDocuments && (
-          <div className="flex shrink-0 flex-wrap items-center gap-2">
-            <label
-              className={`inline-flex h-8 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md border border-edge bg-background px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-surface ${uploading ? 'pointer-events-none opacity-40' : ''}`}
-            >
-              <FileUp className="size-3.5" /> {uploading ? 'Uploading…' : 'Re-upload'}
-              <input
-                className="hidden"
-                type="file"
-                accept=".md,.markdown,text/markdown"
-                disabled={uploading}
-                onChange={(event) => {
-                  const file = event.target.files?.[0]
-                  if (file) upload(file)
-                  event.currentTarget.value = ''
-                }}
-              />
-            </label>
-            <Button
-              variant="destructive"
-              size="sm"
-              disabled={removing}
-              onClick={() => {
-                if (window.confirm(`Delete ${document.name}? Its saved versions will no longer appear here.`)) remove()
-              }}
-            >
-              <Trash2 className="size-3.5" /> Delete
-            </Button>
-          </div>
+        {canManageReferenceDocuments && !document.deleted && (
+          <OverviewActions
+            name={document.name}
+            upload={upload}
+            uploading={uploading}
+            uploadBlocked={uploading || removed}
+            remove={remove}
+            removeBlocked={removing || removed}
+            heldFocus={actionsHeldFocus}
+          />
         )}
+        {uploadError && (
+          <p role="alert" className="w-full text-xs text-failure">
+            {uploadError}
+          </p>
+        )}
+        {listError && <div className="w-full">{listError}</div>}
       </header>
       {isLoading && <p className="text-sm text-muted">Loading version history…</p>}
       {error && <p className="text-sm text-failure">{errorMessage(error, 'Could not load version history.')}</p>}
+      {versionUnavailable && (
+        <p className="text-sm text-muted">Version {selectedVersion} is unavailable for this overview.</p>
+      )}
       {selected && <MarkdownProse>{withoutLeadingTitle(selected.content, document.name)}</MarkdownProse>}
-      {versions.length > 1 && (
+      {(versions.length > 1 || (versions.length === 1 && versionUnavailable)) && (
         <label
           className="mt-8 block max-w-xs border-t border-border pt-4 text-xs font-medium"
           htmlFor="overview-version"
@@ -512,6 +594,11 @@ function OverviewCanvas({
             value={selected?.version ?? ''}
             onChange={(event) => setSelectedVersion(Number(event.target.value))}
           >
+            {!selected && (
+              <option value="" disabled>
+                v{selectedVersion} · unavailable
+              </option>
+            )}
             {[...versions].reverse().map((version) => (
               <option key={version.version} value={version.version}>
                 v{version.version} · {version.filename}
@@ -522,6 +609,66 @@ function OverviewCanvas({
       )}
       {prior && selected && <OverviewDiff prior={prior} current={selected} />}
     </article>
+  )
+}
+
+/** The file actions of a live overview, for a person who may manage overviews. */
+function OverviewActions({
+  name,
+  upload,
+  uploading,
+  uploadBlocked,
+  remove,
+  removeBlocked,
+  heldFocus,
+}: {
+  name: string
+  upload: (file: File) => void
+  uploading: boolean
+  uploadBlocked: boolean
+  remove: () => void
+  removeBlocked: boolean
+  heldFocus: RefObject<boolean>
+}) {
+  const actions = useRef<HTMLDivElement>(null)
+  // The browser drops focus without an event when a focused control leaves the
+  // page. This cleanup runs while the controls are still there, so it can tell.
+  useLayoutEffect(() => {
+    const node = actions.current
+    return () => {
+      heldFocus.current = Boolean(node?.contains(window.document.activeElement))
+    }
+  }, [heldFocus])
+  return (
+    <div ref={actions} className="flex shrink-0 flex-wrap items-center gap-2">
+      <label
+        className={`inline-flex h-8 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md border border-edge bg-background px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-surface ${uploadBlocked ? 'pointer-events-none opacity-40' : ''}`}
+      >
+        <FileUp className="size-3.5" /> {uploading ? 'Uploading…' : 'Re-upload'}
+        <input
+          className="hidden"
+          type="file"
+          accept=".md,.markdown,text/markdown"
+          disabled={uploadBlocked}
+          onChange={(event) => {
+            const file = event.target.files?.[0]
+            if (file) upload(file)
+            event.currentTarget.value = ''
+          }}
+        />
+      </label>
+      <Button
+        variant="destructive"
+        size="sm"
+        disabled={removeBlocked}
+        onClick={() => {
+          if (window.confirm(`Delete ${name}? It will leave the active list. You can still read its saved versions.`))
+            remove()
+        }}
+      >
+        <Trash2 className="size-3.5" /> Delete
+      </Button>
+    </div>
   )
 }
 
@@ -639,11 +786,7 @@ function RequirementDetailCanvas({
     ),
   )
   const reviewed = changesTargetVersion(reviewVersions, item.current_version, search)
-  const { data: referenceDocuments = [] } = useQuery({
-    queryKey: ['reference-documents', workspace],
-    queryFn: () => fetchReferenceDocuments(workspace),
-    enabled: Boolean(workspace),
-  })
+  const { data: referenceDocuments = [] } = useQuery(referenceDocumentsQuery(workspace))
   const { data: systemDesigns = [] } = useQuery({
     queryKey: ['system-designs', workspace],
     queryFn: () => fetchSystemDesigns(workspace),

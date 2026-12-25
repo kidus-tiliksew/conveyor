@@ -2259,6 +2259,9 @@ export interface ReferenceDocument {
   workspace: string
   name: string
   current_version: number
+  deleted: boolean
+  /** The zero time on a live document, so read `deleted` first. */
+  deleted_at: string
   created_at: string
   updated_at: string
 }

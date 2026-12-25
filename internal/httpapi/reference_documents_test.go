@@ -11,9 +11,11 @@ import (
 	"net/http/httptest"
 	"net/textproto"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
@@ -355,6 +357,15 @@ func (st *corpusReferencePageStore) ListReferenceDocumentVersionPage(ctx context
 	return corpusFixturePage(st.versions, page, st.err)
 }
 
+// listedDocumentJSON states one row of the document list as the wire carries it.
+// It is written out here, so a field that the server renames, drops, or leaves
+// out when it is false changes no expectation with it.
+func listedDocumentJSON(document core.ReferenceDocument, deleted bool) string {
+	return fmt.Sprintf(`{"id":%q,"workspace":%q,"name":%q,"current_version":%d,"deleted_at":%q,"created_at":%q,"updated_at":%q,"deleted":%t}`,
+		document.ID, document.Workspace, document.Name, document.CurrentVersion,
+		document.DeletedAt.Format(time.RFC3339Nano), document.CreatedAt.Format(time.RFC3339Nano), document.UpdatedAt.Format(time.RFC3339Nano), deleted)
+}
+
 // TestReferenceArrayPages also pins that these two routes answer a nil list
 // with an empty array, as the other document lists do.
 func TestReferenceArrayPages(t *testing.T) {
@@ -362,6 +373,10 @@ func TestReferenceArrayPages(t *testing.T) {
 		{ID: "ref-b", Name: "Second", CurrentVersion: 1},
 		{ID: "ref-c", Name: "Third", CurrentVersion: 1},
 		{ID: "ref-a", Name: "First", CurrentVersion: 1},
+	}
+	documentRows := make([]string, len(documents))
+	for i, document := range documents {
+		documentRows[i] = listedDocumentJSON(document, false)
 	}
 	versions := []core.ReferenceDocumentVersion{
 		{DocumentID: corpusPageReference, Version: 2, Content: "second"},
@@ -382,7 +397,7 @@ func TestReferenceArrayPages(t *testing.T) {
 		readCalls: []string{"ListReferenceDocumentVersionPage " + corpusPageReference}, defaultPage: true, serve: serve,
 	}
 	for _, route := range []corpusArrayPageRoute{
-		{name: "reference documents", path: "/v1/reference-documents", rows: corpusPageRows(t, documents), readCalls: []string{"ListReferenceDocumentPage false"}, defaultPage: true, serve: serve},
+		{name: "reference documents", path: "/v1/reference-documents", rows: documentRows, readCalls: []string{"ListReferenceDocumentPage false"}, defaultPage: true, serve: serve},
 		documentVersions,
 	} {
 		t.Run(route.name, func(t *testing.T) { requireCorpusArrayPages(t, route, "token") })
@@ -430,5 +445,150 @@ func TestCorpusWindowReferences(t *testing.T) {
 		},
 	} {
 		t.Run(route.name, func(t *testing.T) { requireCorpusWindow(t, route) })
+	}
+}
+
+// deletedOverviewPageSpy records each page read of the overview list and of a
+// version history, and answers it from the store behind it.
+type deletedOverviewPageSpy struct {
+	store.Store
+	calls []string
+}
+
+func (st *deletedOverviewPageSpy) ListReferenceDocumentPage(ctx context.Context, includeDeleted bool, page store.PageQuery) ([]core.ReferenceDocument, int, error) {
+	st.calls = append(st.calls, corpusPageCall("ListReferenceDocumentPage", includeDeleted, page))
+	return st.Store.ListReferenceDocumentPage(ctx, includeDeleted, page)
+}
+
+func (st *deletedOverviewPageSpy) ListReferenceDocumentVersionPage(ctx context.Context, id string, page store.PageQuery) ([]core.ReferenceDocumentVersion, int, error) {
+	st.calls = append(st.calls, corpusPageCall("ListReferenceDocumentVersionPage", id, page))
+	return st.Store.ListReferenceDocumentVersionPage(ctx, id, page)
+}
+
+// A person who may only read the workspace can ask the list for the deleted
+// overviews too and can read every saved version of one. The list without that
+// choice keeps its members.
+func TestDeletedOverviewListPages(t *testing.T) {
+	const listPath, deletedID, namesakeID = "/v1/reference-documents", "ref-overview", "ref-overview-again"
+	harness := newReferenceDocumentRoleHarness(t)
+	viewer := harness.member(core.WorkspaceRoleViewer)
+	version := func(content string) core.ReferenceDocumentVersion {
+		return core.ReferenceDocumentVersion{Filename: "overview.md", ContentType: "text/markdown", Content: content}
+	}
+	for _, content := range []string{"# Two", "# Three"} {
+		if _, err := harness.store.SupersedeReferenceDocument(harness.ctx, deletedID, version(content)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := harness.store.DeleteReferenceDocument(harness.ctx, deletedID); err != nil {
+		t.Fatal(err)
+	}
+	for _, live := range []core.ReferenceDocument{{ID: namesakeID, Name: "Overview"}, {ID: "ref-personas", Name: "Personas"}} {
+		if _, _, err := harness.store.CreateReferenceDocument(harness.ctx, live, version("# "+live.Name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// saved reads the whole stored state past the spy.
+	saved := func() ([]core.ReferenceDocument, map[string][]core.ReferenceDocumentVersion) {
+		t.Helper()
+		documents, _, err := harness.store.ListReferenceDocumentPage(harness.ctx, true, store.PageQuery{Limit: 200})
+		if err != nil {
+			t.Fatal(err)
+		}
+		versions := map[string][]core.ReferenceDocumentVersion{}
+		for _, document := range documents {
+			if versions[document.ID], err = harness.store.ListReferenceDocumentVersions(harness.ctx, document.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return documents, versions
+	}
+	documents, versions := saved()
+	if len(documents) != 3 || documents[0].ID != deletedID || documents[0].DeletedAt.IsZero() || documents[1].ID != namesakeID || documents[1].Name != documents[0].Name {
+		t.Fatalf("fixture = %+v, want the deleted overview first, then its live namesake, then one more", documents)
+	}
+	deletedRow, namesakeRow, personasRow := listedDocumentJSON(documents[0], true), listedDocumentJSON(documents[1], false), listedDocumentJSON(documents[2], false)
+
+	spy := &deletedOverviewPageSpy{Store: harness.store}
+	harness.server.Store = spy
+	get := func(path, query, bearer string) (*httptest.ResponseRecorder, []string) {
+		before := len(spy.calls)
+		response := corpusPageGet(harness.server, path, query, bearer)
+		return response, slices.Clone(spy.calls[before:])
+	}
+	served := func(includeDeleted bool, total, limit, offset string, rows ...string) corpusArrayPageAnswer {
+		return corpusArrayPageAnswer{
+			status: http.StatusOK, body: corpusPageBody(rows...), paging: []string{total, limit, offset},
+			calls: []string{fmt.Sprintf("ListReferenceDocumentPage %t %s %s", includeDeleted, limit, offset)},
+		}
+	}
+	require := func(t *testing.T, label, path, query string, want corpusArrayPageAnswer) {
+		t.Helper()
+		response, calls := get(path, query, viewer)
+		requireCorpusPageAnswer(t, label, response, calls, want)
+	}
+
+	for _, row := range []struct {
+		name, query string
+		want        corpusArrayPageAnswer
+	}{
+		{"no choice", "", served(false, "2", "100", "0", namesakeRow, personasRow)},
+		{"false", "include_deleted=false", served(false, "2", "100", "0", namesakeRow, personasRow)},
+		{"another parameter with an encoding error", "note=%zz", served(false, "2", "100", "0", namesakeRow, personasRow)},
+		{"true", "include_deleted=true", served(true, "3", "100", "0", deletedRow, namesakeRow, personasRow)},
+		{"true, first row", "include_deleted=true&limit=1", served(true, "3", "1", "0", deletedRow)},
+		{"true, second row", "include_deleted=true&limit=1&offset=1", served(true, "3", "1", "1", namesakeRow)},
+		{"true, past the end", "include_deleted=true&limit=1&offset=3", served(true, "3", "1", "3")},
+	} {
+		t.Run(row.name, func(t *testing.T) { require(t, row.name, listPath, row.query, row.want) })
+	}
+
+	const literal, once, encoding = "include_deleted must be true or false\n", "include_deleted must be supplied once\n", "include_deleted cannot be read because the query is not encoded correctly\n"
+	for _, row := range []struct{ name, query, body string }{
+		{"one", "include_deleted=1", literal},
+		{"zero", "include_deleted=0", literal},
+		{"capitals", "include_deleted=TRUE", literal},
+		{"space before the value", "include_deleted=%20true", literal},
+		{"another word", "include_deleted=yes", literal},
+		{"no value", "include_deleted", literal},
+		{"empty value", "include_deleted=", literal},
+		{"the same value twice", "include_deleted=true&include_deleted=true", once},
+		{"two values", "include_deleted=true&include_deleted=false", once},
+		{"value with an encoding error", "include_deleted=%zz", encoding},
+		{"encoded name, value with an encoding error", "include%5Fdeleted=%zz", encoding},
+		{"valid value beside an encoding error", "include_deleted=true&include_deleted=%zz", encoding},
+		{"semicolon", "include_deleted=true;limit=1", encoding},
+		{"page checked first", "include_deleted=1&limit=0", "limit must be between 1 and 200\n"},
+	} {
+		t.Run("refused "+row.name, func(t *testing.T) {
+			require(t, "control", listPath, "include_deleted=true&limit=1", served(true, "3", "1", "0", deletedRow))
+			require(t, row.name, listPath, row.query, corpusArrayPageAnswer{status: http.StatusBadRequest, body: row.body})
+		})
+	}
+	t.Run("refused no credential", func(t *testing.T) {
+		require(t, "control", listPath, "include_deleted=true&limit=1", served(true, "3", "1", "0", deletedRow))
+		response, calls := get(listPath, "include_deleted=1", "")
+		requireCorpusPageAnswer(t, "no credential", response, calls, corpusArrayPageAnswer{status: http.StatusUnauthorized, body: "unauthorized\n"})
+	})
+
+	t.Run("history of the deleted overview", func(t *testing.T) {
+		history := versions[deletedID]
+		contents := make([]string, len(history))
+		for i, version := range history {
+			contents[i] = version.Content
+		}
+		if !slices.Equal(contents, []string{"# One", "# Two", "# Three"}) {
+			t.Fatalf("fixture history = %q", contents)
+		}
+		require(t, "history", listPath+"/"+deletedID+"/versions", "", corpusArrayPageAnswer{
+			status: http.StatusOK, body: corpusPageBody(corpusPageRows(t, history)...), paging: []string{"3", "100", "0"},
+			calls: []string{"ListReferenceDocumentVersionPage " + deletedID + " 100 0"},
+		})
+	})
+
+	documentsAfter, versionsAfter := saved()
+	if !reflect.DeepEqual(documentsAfter, documents) || !reflect.DeepEqual(versionsAfter, versions) {
+		t.Fatalf("the reads changed the store: documents %+v, want %+v; versions %+v, want %+v", documentsAfter, documents, versionsAfter, versions)
 	}
 }

@@ -2163,9 +2163,11 @@ export async function uploadArtifact(
   return response.json() as Promise<Artifact>
 }
 
+// The list holds deleted overviews too, because their saved versions stay
+// readable and links still name them. Each row says whether it is deleted.
 export function fetchReferenceDocuments(workspace: string) {
   return readCorpusPages<import('./types').ReferenceDocument>(
-    workspaceURL('/v1/reference-documents', workspace),
+    workspaceURL('/v1/reference-documents?include_deleted=true', workspace),
     (document) => document.id,
   )
 }

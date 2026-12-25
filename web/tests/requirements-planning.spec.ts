@@ -1,4 +1,5 @@
 import { expect, type Page, type Route, test } from '@playwright/test'
+import type { QueryClient } from '@tanstack/react-query'
 import { fulfillBoardLanes, isBoardLanePath } from './helpers/board-lanes'
 import { callerIdentity } from './helpers/caller-identity'
 
@@ -1177,64 +1178,121 @@ test('requirements and planning render fetch failures instead of indefinite load
   await expect(page.getByText('Restoring sessions…')).toHaveCount(0)
 })
 
+const zeroTime = '0001-01-01T00:00:00Z'
+const overviewDeletedAt = '2026-08-03T14:25:00Z'
+
+// overviewRow is one row of the overview list. It was created and updated on
+// other days than it was deleted, so a page that shows the wrong time fails.
+function overviewRow(id: string, name: string, version: number, deletedAt = zeroTime) {
+  return {
+    id,
+    workspace: 'demo',
+    name,
+    current_version: version,
+    deleted_at: deletedAt,
+    created_at: '2026-07-01T08:05:00Z',
+    updated_at: '2026-07-02T09:15:00Z',
+    deleted: deletedAt !== zeroTime,
+  }
+}
+
+const overviewSections = ['', 'First section.', 'Second section.', 'Third section.']
+
+function overviewVersions(id: string, count: number) {
+  return Array.from({ length: count }, (_, index) => ({
+    document_id: id,
+    version: index + 1,
+    filename: 'overview.md',
+    content_type: 'text/markdown',
+    content: `# Overview\n\nKeep this line.\n\n${overviewSections[index + 1]}`,
+    supersedes_version: index || undefined,
+    workspace: 'demo',
+    created_by: 'user:usr_operator',
+    created_at: '2026-07-02T09:15:00Z',
+  }))
+}
+
+// readAgain asks for one list again, as a later read of the page does. The page
+// has no timer for it, so the test names the moment.
+async function readAgain(page: Page, list: 'reference-documents' | 'requirements') {
+  await page.evaluate(
+    (family) =>
+      (window as unknown as { __conveyorQueryClient: QueryClient }).__conveyorQueryClient.invalidateQueries({
+        queryKey: [family, 'demo'],
+      }),
+    list,
+  )
+}
+
 test('reference documents upload safely, load history on demand, compare both sides, and confirm deletion', async ({
   page,
 }) => {
+  // One journey reads two full pages of overviews several times, and each step
+  // waits for its own answer, so a loaded machine needs more than the default.
+  test.setTimeout(90_000)
   await initShell(page)
-  let versionRequests = 0
-  let listAuthorization = ''
-  let versionAuthorization = ''
-  let uploadRequests = 0
-  let deleteRequests = 0
+  let rows = [overviewRow('ref-overview', 'Product overview', 3)]
+  let requirements: (typeof requirement)[] = []
+  let listFailure = ''
+  let uploadAnswer: { status: number; body: string } | undefined
+  let heldUpload: PromiseWithResolvers<void> | undefined
+  const listReads: { query: string; authorization: string }[] = []
+  const versionReads: { id: string; authorization: string }[] = []
+  const uploads: string[] = []
+  const deletes: string[] = []
+  const deleted = (id: string) => {
+    rows = rows.map((row) => (row.id === id ? overviewRow(id, row.name, row.current_version, overviewDeletedAt) : row))
+  }
   await page.route('**/v1/**', async (route) => {
     const shell = shellResponse(route)
     if (shell) return await shell
     const url = new URL(route.request().url())
-    if (url.pathname === '/v1/reference-documents' && route.request().method() === 'GET') {
-      listAuthorization = route.request().headers().authorization ?? ''
-      expect(url.searchParams.get('workspace_id')).toBe('demo')
+    const method = route.request().method()
+    const authorization = route.request().headers().authorization ?? ''
+    const [, id, versions] = /^\/v1\/reference-documents(?:\/([^/]+))?(\/versions)?$/.exec(url.pathname) ?? []
+    if (url.pathname.startsWith('/v1/reference-documents')) expect(url.searchParams.get('workspace_id')).toBe('demo')
+    if (url.pathname === '/v1/reference-documents' && method === 'GET') {
+      listReads.push({ query: url.search, authorization })
+      if (listFailure) return route.fulfill({ status: 500, body: listFailure })
+      const offset = Number(url.searchParams.get('offset'))
       return route.fulfill({
-        json: [{ id: 'ref-overview', name: 'Product overview', current_version: 2, workspace: 'demo' }],
+        headers: { 'X-Conveyor-Total': String(rows.length) },
+        json: rows.slice(offset, offset + Number(url.searchParams.get('limit'))),
       })
     }
-    if (url.pathname === '/v1/reference-documents' && route.request().method() === 'POST') {
-      uploadRequests++
-      if (uploadRequests === 2)
-        return route.fulfill({ status: 400, body: 'reference document content is not Markdown' })
-      return route.fulfill({ status: 201, json: {} })
+    if (method === 'POST' && (url.pathname === '/v1/reference-documents' || versions)) {
+      uploads.push(url.pathname)
+      await heldUpload?.promise
+      return route.fulfill(uploadAnswer ?? { status: 201, json: {} })
     }
-    if (url.pathname === '/v1/reference-documents/ref-overview/versions') {
-      versionRequests++
-      versionAuthorization = route.request().headers().authorization ?? ''
-      expect(url.searchParams.get('workspace_id')).toBe('demo')
-      return route.fulfill({
-        json: [
-          {
-            document_id: 'ref-overview',
-            version: 1,
-            filename: 'overview.md',
-            content_type: 'text/markdown',
-            content: '# Overview\n\nKeep this line.\n\nRemoved section.',
-            workspace: 'demo',
-          },
-          {
-            document_id: 'ref-overview',
-            version: 2,
-            filename: 'overview.md',
-            content_type: 'text/plain',
-            content: '# Overview\n\nKeep this line.\n\nAdded section.',
-            supersedes_version: 1,
-            workspace: 'demo',
-          },
-        ],
-      })
+    if (versions) {
+      versionReads.push({ id, authorization })
+      const count = rows.find((row) => row.id === id)?.current_version ?? 0
+      return route.fulfill({ json: overviewVersions(id, count) })
     }
-    if (url.pathname === '/v1/reference-documents/ref-overview' && route.request().method() === 'DELETE') {
-      deleteRequests++
+    if (id && method === 'DELETE') {
+      deletes.push(id)
+      deleted(id)
+      if (id === 'ref-overview') {
+        // The name is free again after the delete, so another overview takes it.
+        // Enough rows stand before both that they arrive on the second page.
+        const early = Array.from({ length: 200 }, (_, index) => {
+          const number = String(index + 1).padStart(3, '0')
+          return overviewRow(
+            `ref-early-${number}`,
+            `Early note ${number}`,
+            1,
+            index === 1 ? overviewDeletedAt : zeroTime,
+          )
+        })
+        rows = [...early, ...rows, overviewRow('ref-namesake', 'Product overview', 3)]
+      }
       return route.fulfill({ status: 204 })
     }
-    if (url.pathname === '/v1/requirements') return route.fulfill({ json: [] })
-    if (url.pathname === '/v1/planning-sessions') return route.fulfill({ json: [] })
+    if (url.pathname === '/v1/requirements') return route.fulfill({ json: requirements.map(summarizeRequirement) })
+    if (url.pathname === '/v1/requirements/req-retries') return route.fulfill({ json: requirements[0] })
+    if (url.pathname === '/v1/requirements/req-retries/versions')
+      return route.fulfill({ json: requirements[0].pending_versions })
     return route.fulfill({ json: [] })
   })
 
@@ -1242,33 +1300,221 @@ test('reference documents upload safely, load history on demand, compare both si
   // AC-2.1: product overviews are their own group in the tree, and opening one
   // makes it the canvas — the version history it needs loads only then.
   const tree = page.getByRole('navigation', { name: 'Document tree' })
-  const overviewItem = tree.getByRole('button', { name: /Product overview/ })
-  await expect(overviewItem).toBeVisible()
-  expect(listAuthorization).toBe('')
-  expect(versionRequests).toBe(0)
+  const group = (name: string) =>
+    tree.locator('section').filter({ has: page.getByRole('heading', { level: 2, name, exact: true }) })
+  const live = group('Product overviews')
+  const deletedGroup = group('Deleted overviews')
+  const hint = tree.getByText('Add a product overview, personas, or a glossary.')
+  const canvas = (id: string, version: number) => page.locator(`article[id="reference-${id}-v${version}"]`)
+  const prose = (article: ReturnType<typeof canvas>, text: string) =>
+    article.getByRole('paragraph').filter({ hasText: text })
+  const fileActions = (article: ReturnType<typeof canvas>) =>
+    article.locator('input[type=file]').or(article.getByRole('button', { name: 'Delete', includeHidden: true }))
+  const heading = page.getByRole('heading', { level: 2, name: 'Product overview', exact: true })
+  const picker = page.getByLabel('Read version')
+
+  await expect(live.getByRole('button', { name: 'Product overview' })).toBeVisible()
+  expect(listReads.length).toBeGreaterThan(0)
+  expect(new Set(listReads.map((read) => read.query))).toEqual(
+    new Set(['?include_deleted=true&workspace_id=demo&limit=200&offset=0']),
+  )
+  expect(new Set(listReads.map((read) => read.authorization))).toEqual(new Set(['']))
+  await expect(hint).toHaveCount(0)
+  await expect(deletedGroup).toHaveCount(0)
+  expect(versionReads).toEqual([])
 
   const addInput = tree.locator('label').filter({ hasText: 'Add Markdown' }).locator('input[type=file]')
   await addInput.setInputFiles({ name: 'new.md', mimeType: 'application/octet-stream', buffer: Buffer.from('# New') })
-  await expect.poll(() => uploadRequests).toBe(1)
+  await expect.poll(() => uploads).toEqual(['/v1/reference-documents'])
+  uploadAnswer = { status: 400, body: 'reference document content is not Markdown' }
+  await expect(addInput).toBeEnabled()
   await addInput.setInputFiles({ name: 'bad.pdf', mimeType: 'application/pdf', buffer: Buffer.from('%PDF-1.7') })
   await expect(page.getByText('reference document content is not Markdown')).toBeVisible()
+  uploadAnswer = undefined
 
-  await overviewItem.click()
-  await expect.poll(() => versionRequests).toBe(1)
-  expect(versionAuthorization).toBe('')
-  await expect(page.getByRole('heading', { level: 2, name: 'Product overview', exact: true })).toBeVisible()
-  await page.getByLabel('Read version').selectOption('1')
-  await expect(page.getByText('Removed section.')).toBeVisible()
-  await page.getByLabel('Read version').selectOption('2')
-  const comparison = page.locator('details').filter({ hasText: 'Compared with v1' })
-  await comparison.getByText('Compared with v1').click()
-  await expect(comparison.locator('span').filter({ hasText: 'Removed section.' })).toBeVisible()
-  await expect(comparison.locator('span').filter({ hasText: 'Added section.' })).toBeVisible()
+  await live.getByRole('button', { name: 'Product overview' }).click()
+  await expect.poll(() => versionReads.length).toBeGreaterThan(0)
+  expect(new Set(versionReads.map((read) => read.id))).toEqual(new Set(['ref-overview']))
+  expect(new Set(versionReads.map((read) => read.authorization))).toEqual(new Set(['']))
+  await expect(heading).toBeVisible()
+  await picker.selectOption('1')
+  await expect(page.getByText('First section.')).toBeVisible()
+  await picker.selectOption('3')
+  // The comparison of the open version shows the removed and the added text.
+  const expectComparison = async (article: ReturnType<typeof canvas>, prior: number) => {
+    const comparison = article.locator('details').filter({ hasText: `Compared with v${prior}` })
+    await comparison.getByText(`Compared with v${prior}`).click()
+    await expect(comparison.locator('span').filter({ hasText: overviewSections[prior] })).toBeVisible()
+    await expect(comparison.locator('span').filter({ hasText: overviewSections[prior + 1] })).toBeVisible()
+  }
+  await expectComparison(canvas('ref-overview', 3), 2)
 
+  await picker.selectOption('2')
+  await expect(fileActions(canvas('ref-overview', 2))).toHaveCount(2)
+  const readsBeforeDelete = listReads.length
+  let prompt = ''
   page.once('dialog', async (dialog) => {
-    expect(dialog.message()).toContain('Delete Product overview?')
+    prompt = dialog.message()
     await dialog.accept()
   })
-  await page.getByRole('button', { name: 'Delete' }).click()
-  await expect.poll(() => deleteRequests).toBe(1)
+  await canvas('ref-overview', 2).getByRole('button', { name: 'Delete' }).click()
+  await expect.poll(() => deletes).toEqual(['ref-overview'])
+  expect(prompt).toBe('Delete Product overview? It will leave the active list. You can still read its saved versions.')
+  await expect
+    .poll(() => listReads.slice(readsBeforeDelete).map((read) => read.query))
+    .toEqual([0, 200].map((offset) => `?include_deleted=true&workspace_id=demo&limit=200&offset=${offset}`))
+
+  // The deleted overview moves to its own group with the time it was deleted.
+  // The canvas, the chosen version, and the keyboard stay with it.
+  const deletedTime = `Deleted ${await page.evaluate(
+    (at) => new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(at)),
+    overviewDeletedAt,
+  )}`
+  await expect(tree.getByRole('heading', { level: 2 })).toHaveText([
+    'Product overviews',
+    'Deleted overviews',
+    'Requirements',
+  ])
+  await expect(deletedGroup.getByRole('button')).toHaveText([
+    `Early note 002${deletedTime}`,
+    `Product overview${deletedTime}`,
+  ])
+  const liveNames = await live.getByRole('button').allTextContents()
+  expect(liveNames).toHaveLength(200)
+  expect([liveNames[0], liveNames[1], liveNames[199]]).toEqual(['Early note 001', 'Early note 003', 'Product overview'])
+  await expect(canvas('ref-overview', 2).getByText(deletedTime)).toBeVisible()
+  await expect(heading).toBeFocused()
+  await expect(picker).toHaveValue('2')
+
+  // The live overview with the same name keeps its actions, and a re-upload
+  // there reaches that overview.
+  await live.getByRole('button', { name: 'Product overview' }).click()
+  const namesake = canvas('ref-namesake', 3)
+  await expect(fileActions(namesake)).toHaveCount(2)
+  await expect(namesake.getByText(deletedTime)).toHaveCount(0)
+  await namesake
+    .locator('input[type=file]')
+    .setInputFiles({ name: 'again.md', mimeType: 'text/markdown', buffer: Buffer.from('# Again') })
+  await expect.poll(() => uploads.at(-1)).toBe('/v1/reference-documents/ref-namesake/versions')
+  await expect(namesake.locator('input[type=file]')).toBeEnabled()
+
+  await deletedGroup.getByRole('button', { name: 'Product overview' }).click()
+  await expect(prose(canvas('ref-overview', 3), 'Third section.')).toBeVisible()
+  await picker.selectOption('2')
+  const reopened = canvas('ref-overview', 2)
+  await expect(prose(reopened, 'Second section.')).toBeVisible()
+  await expectComparison(reopened, 1)
+  await expect(reopened.getByText(deletedTime)).toBeVisible()
+  await expect(fileActions(reopened)).toHaveCount(0)
+
+  // When the list cannot be read after a delete, the page offers to read it
+  // again. It offers no second delete.
+  await live.getByRole('button', { name: 'Product overview' }).click()
+  listFailure = 'The overview list is unavailable.'
+  page.once('dialog', (dialog) => dialog.accept())
+  await namesake.getByRole('button', { name: 'Delete' }).click()
+  await expect(namesake.getByRole('alert')).toContainText(listFailure)
+  await expect(fileActions(namesake)).toHaveCount(2)
+  for (const action of await fileActions(namesake).all()) await expect(action).toBeDisabled()
+  listFailure = ''
+  await namesake.getByRole('button', { name: 'Try again' }).click()
+  await expect(namesake.getByText(deletedTime)).toBeVisible()
+  await expect(namesake.getByRole('alert')).toHaveCount(0)
+  await expect(fileActions(namesake)).toHaveCount(0)
+  await expect(heading).toBeFocused()
+  expect(deletes).toEqual(['ref-overview', 'ref-namesake'])
+
+  // The hint speaks about live overviews, so deleted ones do not hide it.
+  await expect(live.getByRole('button').first()).toBeVisible()
+  await expect(hint).toHaveCount(0)
+  rows = rows.filter((row) => row.deleted)
+  await readAgain(page, 'reference-documents')
+  await expect(hint).toBeVisible()
+  await expect(deletedGroup.getByRole('button')).toHaveCount(3)
+
+  // A proposal written from a deleted overview names its source and opens the
+  // exact version that it was written from.
+  requirements = [
+    {
+      ...requirement,
+      pending_versions: requirement.pending_versions.map((version) => ({
+        ...version,
+        derived_from: {
+          document_id: 'ref-overview',
+          version: 2,
+          section_anchor: 'overview',
+          target_id: 'req-retries',
+        },
+      })),
+    },
+  ]
+  await readAgain(page, 'requirements')
+  await tree.getByRole('button', { name: 'Retry behavior' }).click()
+  await page.getByRole('link', { name: 'Product overview · version 2' }).click()
+  await expect(prose(reopened, 'Second section.')).toBeVisible()
+  // A link without a version opens the current one, and a link to a version
+  // that does not exist says so.
+  await page.evaluate(() => {
+    window.location.hash = 'reference-ref-overview-v9'
+  })
+  await expect(page.getByText('Version 9 is unavailable for this overview.')).toBeVisible()
+  await expect(page.getByText('Keep this line.')).toHaveCount(0)
+  await page.evaluate(() => {
+    window.location.hash = 'reference-ref-overview-v0'
+  })
+  await expect(prose(canvas('ref-overview', 3), 'Third section.')).toBeVisible()
+
+  // Somebody else deletes the open overview. The next read of the list takes
+  // the actions away and leaves the history open. Focus moves only when the
+  // control that held it is gone.
+  for (const { id, focus } of [
+    { id: 'ref-remote-reading', focus: 'picker' },
+    { id: 'ref-remote-acting', focus: 'Delete' },
+  ]) {
+    rows = [overviewRow(id, 'Remote notes', 2)]
+    await readAgain(page, 'reference-documents')
+    await live.getByRole('button', { name: 'Remote notes' }).click()
+    const remote = canvas(id, 2)
+    await expect(fileActions(remote)).toHaveCount(2)
+    const control = focus === 'picker' ? picker : remote.getByRole('button', { name: 'Delete' })
+    await control.focus()
+    await expect(control).toBeFocused()
+    deleted(id)
+    await readAgain(page, 'reference-documents')
+    await expect(remote.getByText(deletedTime)).toBeVisible()
+    await expect(fileActions(remote)).toHaveCount(0)
+    await expect(prose(remote, 'Second section.')).toBeVisible()
+    await expect(
+      focus === 'picker' ? picker : page.getByRole('heading', { level: 2, name: 'Remote notes', exact: true }),
+    ).toBeFocused()
+  }
+
+  // The same delete arrives while a re-upload is under way. The refusal shows
+  // beside that overview only, and the page sends nothing in its place.
+  rows = [overviewRow('ref-held', 'Held notes', 2), overviewRow('ref-other', 'Other notes', 3)]
+  await readAgain(page, 'reference-documents')
+  await live.getByRole('button', { name: 'Held notes' }).click()
+  const held = canvas('ref-held', 2)
+  await expect(fileActions(held)).toHaveCount(2)
+  heldUpload = Promise.withResolvers<void>()
+  uploadAnswer = { status: 404, body: 'resource not found: reference document ref-held' }
+  const uploadsBefore = uploads.length
+  await held
+    .locator('input[type=file]')
+    .setInputFiles({ name: 'late.md', mimeType: 'text/markdown', buffer: Buffer.from('# Late') })
+  await expect.poll(() => uploads.slice(uploadsBefore)).toEqual(['/v1/reference-documents/ref-held/versions'])
+  await live.getByRole('button', { name: 'Other notes' }).click()
+  const other = canvas('ref-other', 3)
+  await expect(other.locator('input[type=file]')).toBeDisabled()
+  deleted('ref-held')
+  heldUpload.resolve()
+  await expect(deletedGroup.getByRole('button', { name: 'Held notes' })).toBeVisible()
+  await expect(other.locator('input[type=file]')).toBeEnabled()
+  await expect(fileActions(other)).toHaveCount(2)
+  await expect(page.getByText(uploadAnswer.body)).toHaveCount(0)
+  await deletedGroup.getByRole('button', { name: 'Held notes' }).click()
+  await expect(held.getByRole('alert')).toHaveText(uploadAnswer.body)
+  await expect(prose(held, 'Second section.')).toBeVisible()
+  await expect(fileActions(held)).toHaveCount(0)
+  expect(uploads.slice(uploadsBefore)).toEqual(['/v1/reference-documents/ref-held/versions'])
 })
