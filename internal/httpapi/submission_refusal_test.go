@@ -45,7 +45,7 @@ func refusalDeliveryServer(t *testing.T, observedHead string, adjust ...func(*wo
 	cfg := &config.Config{Workspace: "demo", Repos: []config.Repo{{Name: "app", URL: "https://github.com/acme/app.git", GitHub: "acme/app", Base: "main"}}, Routing: config.Routing{Stages: map[string]config.StageRoute{"review": {Execution: config.ExecutionMCP}}}}
 	dispatcher := dispatch.New(st, cfg, nil)
 	dispatcher.DisableMemoryQueueForTest()
-	orders := &workorder.Service{Store: st, Dispatcher: dispatcher, ConfigProvider: func(context.Context) (*config.Config, error) { return cfg, nil },
+	orders := &workorder.Service{Store: st, Dispatcher: dispatcher, PublicURL: "https://conveyor.example", ConfigProvider: func(context.Context) (*config.Config, error) { return cfg, nil },
 		DiscoverDocumentationPolicy: func(_ context.Context, _, revision string) githubtrigger.DocumentationPolicyDiscovery {
 			return githubtrigger.DocumentationPolicyDiscovery{Revision: revision, State: "absent"}
 		},

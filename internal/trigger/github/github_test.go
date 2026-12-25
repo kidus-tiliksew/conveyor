@@ -144,6 +144,49 @@ func TestReconcilePullRequestBodyAddsTaskLinkInsideManagedRegionOnly(t *testing.
 	}
 }
 
+// Only the managed line decides whether an existing body already links its
+// task. The same link elsewhere, a missing end marker and an outdated field
+// around the line change nothing in the answer.
+func TestManagedTaskLink(t *testing.T) {
+	const (
+		line  = "Conveyor task [`task-1`](https://conveyor.example/w/demo/tasks/task-1)"
+		plain = "Conveyor task `task-1`"
+	)
+	lifecycle := pullRequestLifecycleMarker + "\n" + line + "\n\nSource: mcp\n"
+	region := func(first string) string {
+		return pullRequestLifecycleMarker + "\n" + first + "\n\nSource: mcp\n" + pullRequestLifecycleEndMarker
+	}
+	start, end := VerificationRegionMarkers("demo", "task-1")
+	for _, tc := range []struct {
+		name, existing string
+		want           bool
+	}{
+		{"linked", "Why.\n\n" + region(line) + "\n\nEvidence.", true},
+		{"linked without the end marker", "Why.\n\n" + lifecycle + "\nEvidence.", true},
+		{"linked with web line ends", strings.ReplaceAll("Why.\n\n"+region(line), "\n", "\r\n"), true},
+		{"linked with other outdated fields", strings.ReplaceAll(region(line), "Source: mcp", "Source: cli\n\nCloses #1"), true},
+		{"empty", "", false},
+		{"no managed region", "Why.", false},
+		{"plain", region(plain), false},
+		{"plain without the end marker", pullRequestLifecycleMarker + "\n" + plain + "\n\nSource: mcp", false},
+		{"wrong task page", region(strings.Replace(line, "tasks/task-1", "tasks/task-2", 1)), false},
+		{"wrong server", region(strings.Replace(line, "conveyor.example", "old.example", 1)), false},
+		{"empty region before the link", pullRequestLifecycleMarker + "\n" + pullRequestLifecycleEndMarker + "\n" + line, false},
+		{"link only before the region", line + "\n\n" + region(plain), false},
+		{"link only after the region", region(plain) + "\n\n" + line, false},
+		{"link without a region", "Why.\n\n" + line, false},
+		{"link only in a verification section", start + "\n" + region(line) + "\n" + end + "\n\n" + region(plain), false},
+		{"link in the second region", region(plain) + "\n\n" + region(line), false},
+	} {
+		if got := HasManagedTaskLink(tc.existing, lifecycle); got != tc.want {
+			t.Errorf("%s: linked=%t, want %t", tc.name, got, tc.want)
+		}
+	}
+	if HasManagedTaskLink("Why.", "") {
+		t.Error("two bodies without a managed region count as linked")
+	}
+}
+
 func TestReconcilePullRequestBodyMigratesLegacyBodies(t *testing.T) {
 	lifecycle := "<!-- conveyor:task-link -->\nConveyor task `task-1`\n\nSource: mcp\n\nCloses #42"
 	tests := []struct {

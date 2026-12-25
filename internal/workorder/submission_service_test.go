@@ -854,7 +854,14 @@ type conflictSubmission struct {
 	reconciled int
 	prHead     func(read int) string
 	prBase     string
+	// prBody is the pull request body that the lookup answers. The default
+	// already links the task, so a dispatched refresh writes nothing.
+	prBody string
 }
+
+// conflictSubmissionLinked is the managed region of a conflict-submit pull
+// request that already links the task.
+const conflictSubmissionLinked = "<!-- conveyor:task-link -->\nConveyor task [`conflict-submit`](https://conveyor.example/w/test/tasks/conflict-submit)\n\nSource: \n<!-- conveyor:lifecycle-end -->"
 
 func newConflictSubmission(t *testing.T, policy config.PolicyContract, wrap ...func(store.Store) store.Store) *conflictSubmission {
 	t.Helper()
@@ -863,7 +870,8 @@ func newConflictSubmission(t *testing.T, policy config.PolicyContract, wrap ...f
 	for _, apply := range wrap {
 		st = apply(st)
 	}
-	fixture := &conflictSubmission{ctx: ctx, st: st, prBase: "main", prHead: func(int) string { return "fix-head" }}
+	fixture := &conflictSubmission{ctx: ctx, st: st, prBase: "main", prHead: func(int) string { return "fix-head" },
+		prBody: conflictSubmissionLinked}
 	task := core.Task{ID: "conflict-submit", Workspace: "test", Repo: "app", Title: "Conflict fix", Branch: "conveyor/conflict-submit", BaseBranch: "main", State: core.TaskRunning, NextStage: core.StageImplement, PolicyVersion: 1, SetupContract: policy, ApprovedHeadSHA: "approved-head", ReviewedHeadSHA: "approved-head", CreatedAt: time.Now().Add(-time.Hour)}
 	if err := st.CreateTask(ctx, task); err != nil {
 		t.Fatal(err)
@@ -901,7 +909,7 @@ func newConflictSubmission(t *testing.T, policy config.PolicyContract, wrap ...f
 	fixture.service = &Service{Store: st, Dispatcher: d, ConfigProvider: func(context.Context) (*config.Config, error) { return fixture.cfg, nil },
 		SubmissionPR: func(_ context.Context, _ string, branch string) (githubtrigger.SubmissionPullRequest, error) {
 			fixture.reads++
-			pr := githubtrigger.SubmissionPullRequest{Number: 1098, URL: "https://github.com/acme/app/pull/1098"}
+			pr := githubtrigger.SubmissionPullRequest{Number: 1098, URL: "https://github.com/acme/app/pull/1098", Body: fixture.prBody}
 			pr.Head.Ref, pr.Head.SHA, pr.Base.Ref, pr.Base.SHA = branch, fixture.prHead(fixture.reads), fixture.prBase, "base-sha"
 			return pr, nil
 		},

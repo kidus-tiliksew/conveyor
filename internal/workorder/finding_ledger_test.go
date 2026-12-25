@@ -353,6 +353,7 @@ func TestSubmissionDispositionsAtomicOnRefusalAndUpheldRequiresDisposition(t *te
 	service := &Service{
 		Store:          st,
 		Dispatcher:     dispatcher,
+		PublicURL:      "https://conveyor.example",
 		Pack:           bundle,
 		ConfigProvider: func(context.Context) (*config.Config, error) { return cfg, nil },
 		SubmissionPR: func(_ context.Context, _, branch string) (github.SubmissionPullRequest, error) {
