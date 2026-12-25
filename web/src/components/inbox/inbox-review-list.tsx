@@ -41,7 +41,7 @@ export function InboxReviewList({
   return (
     <div className="min-w-0 space-y-5">
       {bandRuns(items).map((run, index) => (
-        <div key={`${run.band}:${index}`} data-review-band={run.band} className="min-w-0">
+        <div key={run.band} data-review-band={run.band} className="min-w-0">
           <div className="mb-2 flex items-center gap-2">
             <h2 className="text-sm font-semibold">{reviewBandLabels[run.band]}</h2>
             <span className="text-xs text-muted">{run.items.length}</span>

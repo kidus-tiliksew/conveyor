@@ -3381,6 +3381,16 @@ test.describe('the selection rule after an act on a report', () => {
     await expect(reportRow(page, REPORT_A)).toHaveCount(0)
     await expect(title(page)).toHaveText('Zeta plan everyone waits on')
     expect(actsSent(setup.harness)).toHaveLength(0)
+
+    // A refresh that takes the last decision away keeps the focus on the
+    // feedback row that a person reached by keyboard or click.
+    await reportRow(page, REPORT_B).click()
+    await expect(reportRow(page, REPORT_B)).toBeFocused()
+    expect(await reviewHeadings(page)).toEqual(['Decisions 3', 'Feedback 1'])
+    without(setup.fixture, ['T-zeta', 'T-alpha', 'T-mid'])
+    await frame(setup)
+    await expect.poll(() => reviewHeadings(page)).toEqual(['Feedback 1'])
+    await expect(reportRow(page, REPORT_B)).toBeFocused()
   })
 })
 
