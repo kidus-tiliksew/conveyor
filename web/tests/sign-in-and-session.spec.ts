@@ -921,6 +921,7 @@ async function openSignOutPage(
     await expect.soft(page.getByRole('form', { name: 'Password sign-in' }), `${label}: sign-in form`).toBeVisible()
     const after = await read()
     const { 'conveyor-workspace': _, ...unrelated } = before.local
+    expect.soft(after.local['conveyor-workspace'], `${label}: remembered workspace removed`).toBeUndefined()
     expect.soft(unrelated['unrelated-choice'], label).toBe('kept')
     expect.soft(after.local, `${label}: only the remembered workspace removed`).toEqual(unrelated)
     expect.soft(after.session, `${label}: session storage kept`).toEqual(before.session)
