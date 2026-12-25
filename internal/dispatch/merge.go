@@ -739,6 +739,21 @@ type unrecordedMergeReadError struct{ err error }
 func (e *unrecordedMergeReadError) Error() string { return e.err.Error() }
 func (e *unrecordedMergeReadError) Unwrap() error { return e.err }
 
+// refuseUnrecordedReadLocked is the check that a start-up or timed read makes
+// before it leaves early on a merged pull request, for example because the
+// approval is stale. Another pull request says nothing about the task whatever
+// its approval says, so such a read ends with its log line and must not pass
+// for progress of the task. Every other reader keeps the early answer.
+func (d *Dispatcher) refuseUnrecordedReadLocked(ctx context.Context, task core.Task, githubRepo string, pr github.PullRequest, reader readinessReader) error {
+	if reader != readByStartup && reader != readByTimer {
+		return nil
+	}
+	if err := d.refuseUnrecordedMergeLocked(ctx, task, githubRepo, pr); err != nil {
+		return &unrecordedMergeReadError{err: err}
+	}
+	return nil
+}
+
 // readMergeReadinessLocked reads one task's pull request and acts on the
 // answer. A read that no person asked for is a background read: the gate-on
 // sweep, a check delivery and a push to the base branch. Both reads complete
@@ -793,12 +808,12 @@ func (d *Dispatcher) readMergeReadinessLocked(ctx context.Context, task core.Tas
 		}
 		if pr.MergeCommitSHA == "" {
 			result.State = "UNKNOWN"
-			return result, nil
+			return result, d.refuseUnrecordedReadLocked(ctx, current, repo.GitHub, pr, reader)
 		}
 		head, eligible := d.observedMergeExpectedHead(ctx, current)
 		if !eligible {
 			result.State = "MERGED_HEAD_MISMATCH"
-			return result, nil
+			return result, d.refuseUnrecordedReadLocked(ctx, current, repo.GitHub, pr, reader)
 		}
 		if reader.needsRecordedPullRequest() {
 			if err = d.refuseUnrecordedMergeLocked(ctx, current, repo.GitHub, pr); err != nil {
@@ -1433,6 +1448,9 @@ func (d *Dispatcher) mergeApprovedTaskLocked(ctx context.Context, task core.Task
 	}
 	if pr.Merged {
 		if current.ApprovalStale {
+			if err = d.refuseUnrecordedReadLocked(ctx, current, repo.GitHub, pr, reader); err != nil {
+				return err
+			}
 			return staleReconciliationRefusal(ineligibleMerge(fmt.Errorf("approval is stale for task %s; refresh review before reconciling the merged pull request", current.ID)), current.ID)
 		}
 		if reader.needsRecordedPullRequest() {
@@ -2182,6 +2200,12 @@ func (d *Dispatcher) gateOffMergeReadinessFor(ctx context.Context, task core.Tas
 	if mergeErr := d.mergeAutomatically(ctx, task, mergeAct{}, reader); mergeErr != nil {
 		if errors.Is(mergeErr, ErrConflictFixPending) || errors.Is(mergeErr, ErrCheckStatusHeld) || errors.Is(mergeErr, ErrCheckStatusPending) || errors.Is(mergeErr, store.ErrRiskApprovalsRequired) {
 			return false, nil
+		}
+		// A stale approval or a queued task is no work of a read that met
+		// another pull request, so the refusal goes to the log.
+		var unrecorded *unrecordedMergeReadError
+		if errors.As(mergeErr, &unrecorded) {
+			return false, mergeErr
 		}
 		after, err := d.Store.GetTask(ctx, task.ID)
 		if err != nil {

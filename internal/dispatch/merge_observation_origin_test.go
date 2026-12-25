@@ -484,7 +484,10 @@ func (s *sweepFixture) requireCompleted(t *testing.T, id string, number int, sha
 	if len(merged) != 1 || len(all.payloads(t, other)) != 0 {
 		t.Fatalf("%s=%v %s=%v, want one completion", completion, merged, other, all.payloads(t, other))
 	}
-	if merged[0]["merged_by"] != "github-operator" || merged[0]["head_sha"] != gateHead || merged[0]["merge_commit_sha"] != "landed" || merged[0]["pull_request"] != float64(number) {
+	s.mu.Lock()
+	head := s.pulls["conveyor/"+id].HeadSHA
+	s.mu.Unlock()
+	if merged[0]["merged_by"] != "github-operator" || merged[0]["head_sha"] != head || merged[0]["merge_commit_sha"] != "landed" || merged[0]["pull_request"] != float64(number) {
 		t.Fatalf("%s=%v", completion, merged[0])
 	}
 	if shape.result != "" && merged[0]["result"] != shape.result {
@@ -828,6 +831,138 @@ func TestSweepIdentity(t *testing.T) {
 	})
 }
 
+// sweepStaleShapes are the tasks whose approval goes stale while a new review
+// of their latest commit runs. The gate-off task enforces a risk policy.
+func sweepStaleShapes() []sweepShape {
+	return []sweepShape{
+		{name: "off", state: "approved", tier: riskpolicy.TierLow, unsynced: true, command: core.TaskMergeRecover, result: "already_merged"},
+		{name: "gate approved", gate: true, state: "approved", command: core.TaskMergeConfirm, result: "merged_outside_conveyor"},
+		{name: "gate awaiting", gate: true, state: "awaiting", command: core.TaskMergeRecover, result: "merged_outside_conveyor"},
+	}
+}
+
+// seedStale files the task of shape, whose accepted review went stale when new
+// commits arrived. The gate-off task is back in the queue for their review, and
+// their risk is rated without a policy status.
+func (s *sweepFixture) seedStale(t *testing.T, id string, shape sweepShape) int {
+	t.Helper()
+	number := s.seedMissed(t, id, shape)
+	if created, err := s.raw.MarkTaskApprovalStale(s.ctx, id, gateHead, movedHead, "delta", "head-changed"); err != nil || !created {
+		t.Fatalf("stale approval created=%t err=%v", created, err)
+	}
+	if shape.tier != "" {
+		if _, _, err := s.raw.RecordRiskRating(s.ctx, core.RiskRating{TaskID: id, Key: core.PathRiskKey(movedHead), Source: core.RiskSourcePathRule, Tier: shape.tier,
+			HeadSHA: movedHead, BaseSHA: "base", DeclarationState: riskpolicy.DeclarationPresent, Reason: "path rule"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := taskops.New(s.raw).Perform(s.ctx, id, taskops.Command{Kind: core.TaskRefreshReview, NextStage: core.StageReview, ProjectStages: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if current := s.current(t, id); !current.ApprovalStale || shape.tier != "" && current.State != core.TaskQueued || s.policyRows(t, id) != 0 {
+		t.Fatalf("seeded task=%+v policy rows=%d, want a stale approval and no row", current, s.policyRows(t, id))
+	}
+	return number
+}
+
+func (s *sweepFixture) policyRows(t *testing.T, id string) int {
+	t.Helper()
+	rows, err := s.raw.ListReviewPolicyStatuses(s.ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(rows)
+}
+
+// renew records the accepted review of the new commits.
+func (s *sweepFixture) renew(t *testing.T, id string) {
+	t.Helper()
+	settleReviewRound(t, s.raw, s.ctx, id, 2, movedHead, 2)
+	if err := s.raw.BindTaskApproval(s.ctx, id, movedHead); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestSweepStaleApproval: while a new review runs, another pull request that
+// merged still leaves a start-up or timed read one log line and nothing else.
+// The recorded pull request keeps the answer that a stale approval gets, and it
+// completes the task once the approval names the merged commit.
+func TestSweepStaleApproval(t *testing.T) {
+	readers := map[string]readinessReader{"start": readByStartup, "timer": readByTimer}
+	for _, trigger := range sweepTriggers {
+		for _, shape := range sweepStaleShapes() {
+			t.Run(trigger+"/"+shape.name, func(t *testing.T) {
+				s := newSweepFixture(t, trigger)
+				recorded := s.seedStale(t, sweepWatched, shape)
+				dependent := s.seedDependent(t, sweepWatched)
+				s.answerMerged(sweepWatched, recorded+1, movedHead, "conveyor/"+sweepWatched)
+				s.requireRefused(t, sweepWatched, recorded+1, sweepForeignLine, dependent)
+
+				s.answerMerged(sweepWatched, recorded, movedHead, "conveyor/"+sweepWatched)
+				before := s.whole(t, sweepWatched, dependent)
+				steps, idle := s.fire(t), s.idleSteps(sweepWatched, recorded)
+				if shape.tier == "" {
+					requireBackgroundPairSteps(t, steps, idle...)
+					s.requireWhole(t, before, sweepWatched, dependent)
+				} else {
+					read := len(sweepReadinessSteps(sweepWatched, recorded))
+					requireBackgroundPairSteps(t, steps, slices.Insert(idle, read, "policy-queue "+sweepWatched)...)
+					if got := s.policyRows(t, sweepWatched); got != 1 {
+						t.Fatalf("policy rows=%d, want the stale refusal to queue one", got)
+					}
+					// The sweep hides the refusal, so the same read shows it.
+					task := s.current(t, sweepWatched)
+					if err := s.d.readAndMerge(s.ctx, task, mergeAct{}, readers[trigger]); err == nil || !strings.Contains(err.Error(), "the approval of the task is stale") {
+						t.Fatalf("err=%v, want the stale refusal", err)
+					}
+					if changed, err := s.d.gateOffMergeReadinessFor(s.ctx, task, readers[trigger]); err != nil || !changed {
+						t.Fatalf("changed=%t err=%v, want the stale approval counted as a change", changed, err)
+					}
+				}
+				if got := s.standard.take(); len(got) != 0 {
+					t.Fatalf("process log=%v, want none for the recorded pull request", got)
+				}
+				if got := s.current(t, sweepWatched); got.State == core.TaskMerged || !got.ApprovalStale {
+					t.Fatalf("task=%+v, want it open with its stale approval", got)
+				}
+
+				s.renew(t, sweepWatched)
+				s.requireCompleted(t, sweepWatched, recorded, shape)
+				if released := s.dependentOrder(t, dependent); !released.QueueBlockedAt.IsZero() {
+					t.Fatalf("dependent order=%+v, want its queue clock running", released)
+				}
+			})
+		}
+		// GitHub can say merged before it names the merge commit. The gate-on
+		// read then waits, but another pull request is refused all the same.
+		for _, name := range []string{"gate approved", "gate awaiting"} {
+			t.Run(trigger+"/no commit/"+name, func(t *testing.T) {
+				s, shape := newSweepFixture(t, trigger), sweepShapeNamed(t, name)
+				recorded := s.seedMissed(t, sweepWatched, shape)
+				answer := func(number int, commit string) {
+					s.answerMerged(sweepWatched, number, gateHead, "conveyor/"+sweepWatched)
+					s.mu.Lock()
+					defer s.mu.Unlock()
+					pr := s.pulls["conveyor/"+sweepWatched]
+					pr.MergeCommitSHA = commit
+					s.pulls["conveyor/"+sweepWatched] = pr
+				}
+				answer(recorded+1, "")
+				s.requireRefused(t, sweepWatched, recorded+1, sweepForeignLine)
+				answer(recorded, "")
+				before := s.whole(t, sweepWatched)
+				requireBackgroundPairSteps(t, s.fire(t), s.idleSteps(sweepWatched, recorded)...)
+				s.requireWhole(t, before, sweepWatched)
+				if got := s.standard.take(); len(got) != 0 {
+					t.Fatalf("process log=%v, want none for the recorded pull request", got)
+				}
+				answer(recorded, "landed")
+				s.requireCompleted(t, sweepWatched, recorded, shape)
+			})
+		}
+	}
+}
+
 // TestSweepOtherReads: the readers beside a start and the timer keep their
 // rule. A delivery needs the recorded pull request. The ordinary sweep, a
 // person's read, and every merge act compare only the head.
@@ -905,6 +1040,66 @@ func TestSweepOtherReads(t *testing.T) {
 				}
 			})
 		}
+	})
+	// With a stale approval, every other reader keeps its order: the stale
+	// answer comes first, also for another pull request, with its status update.
+	t.Run("stale", func(t *testing.T) {
+		stale := func(t *testing.T, shape sweepShape) *sweepFixture {
+			t.Helper()
+			s := newSweepFixture(t, "start")
+			s.answerMerged(sweepWatched, s.seedStale(t, sweepWatched, shape)+1, movedHead, "conveyor/"+sweepWatched)
+			s.take()
+			return s
+		}
+		shapes := sweepStaleShapes()
+		off := shapes[0]
+		for name, run := range map[string]func(*sweepFixture, core.Task) error{
+			"check delivery": func(s *sweepFixture, task core.Task) error {
+				return s.d.ApplyChecksDelivery(s.ctx, "acme/app", "", []string{task.Branch})
+			},
+			"ordinary sweep": func(s *sweepFixture, _ core.Task) error {
+				changed, err := s.d.ReconcileMergeReadiness(s.ctx)
+				if err == nil && changed != 1 {
+					err = fmt.Errorf("sweep changed %d tasks, want 1", changed)
+				}
+				return err
+			},
+		} {
+			t.Run(name, func(t *testing.T) {
+				s := stale(t, off)
+				if err := run(s, s.current(t, sweepWatched)); err != nil {
+					t.Fatal(err)
+				}
+				requireBackgroundPairSteps(t, s.take(), append(sweepReadinessSteps(sweepWatched, 21), "policy-queue "+sweepWatched)...)
+				if got := s.standard.take(); len(got) != 0 || s.policyRows(t, sweepWatched) != 1 {
+					t.Fatalf("process log=%v policy rows=%d, want no line and one row", got, s.policyRows(t, sweepWatched))
+				}
+			})
+		}
+		t.Run("refusal", func(t *testing.T) {
+			for _, reader := range []readinessReader{readByDelivery, readBySweep, readByAct} {
+				s := stale(t, off)
+				if err := s.d.readAndMerge(s.ctx, s.current(t, sweepWatched), mergeAct{}, reader); err == nil || !strings.Contains(err.Error(), "the approval of the task is stale") {
+					t.Fatalf("reader %d err=%v, want the stale refusal", reader, err)
+				}
+				if got := s.policyRows(t, sweepWatched); got != 1 {
+					t.Fatalf("reader %d policy rows=%d, want 1", reader, got)
+				}
+			}
+		})
+		t.Run("gate on", func(t *testing.T) {
+			for _, shape := range shapes[1:] {
+				for _, reader := range []readinessReader{readByPerson, readByDelivery, readBySweep} {
+					s := stale(t, shape)
+					before := s.whole(t, sweepWatched)
+					readiness, err := s.d.readMergeReadinessLocked(s.ctx, s.current(t, sweepWatched), reader)
+					if err != nil || readiness.State != "MERGED_HEAD_MISMATCH" || readiness.Number != 21 {
+						t.Fatalf("%s: reader %d readiness=%+v err=%v", shape.name, reader, readiness, err)
+					}
+					s.requireWhole(t, before, sweepWatched)
+				}
+			}
+		})
 	})
 	t.Run("act", func(t *testing.T) {
 		// due records an unanswered check read whose deadline has passed.
