@@ -19,7 +19,6 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/go-chi/chi/v5/middleware"
 
 	"github.com/kidus-tiliksew/conveyor/internal/companions"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
@@ -401,7 +400,7 @@ func (s *Server) requireMCPEndpointAuth(next http.Handler) http.Handler {
 		if verifyErr != nil {
 			if !errors.Is(verifyErr, core.ErrInvalidCredential) {
 				// A store failure stays distinct from a refused credential.
-				log.Printf("httpapi: mcp credential verification failed: request_id=%q error=%q", middleware.GetReqID(r.Context()), redactedErrorLogText(verifyErr))
+				log.Printf("httpapi: mcp credential verification failed: request_id=%q error=%q", loggedRequestID(r), redactedErrorLogText(verifyErr))
 				http.Error(w, "credential verification failed", http.StatusInternalServerError)
 				return
 			}

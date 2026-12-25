@@ -8,8 +8,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/go-chi/chi/v5/middleware"
-
 	"github.com/kidus-tiliksew/conveyor/internal/companions"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
@@ -150,7 +148,7 @@ func (s *Server) authenticateMCPCompanion(w http.ResponseWriter, r *http.Request
 		return r, false
 	}
 	if err != nil {
-		log.Printf("httpapi: mcp credential verification failed: request_id=%q error=%q", middleware.GetReqID(r.Context()), redactedErrorLogText(err))
+		log.Printf("httpapi: mcp credential verification failed: request_id=%q error=%q", loggedRequestID(r), redactedErrorLogText(err))
 		http.Error(w, "credential verification failed", http.StatusInternalServerError)
 		return r, false
 	}
